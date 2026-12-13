@@ -151,6 +151,8 @@ INPUT
   --ligands=GOL,ATP        ligands by CCD code
   --smiles='CCO|c1ccccc1'  ligands by SMILES, '|'-separated (the conformer is built here)
   --modify=SEP@3[@<chain>] modified residues or bases: CODE@position (1-based)[@chain (0-based)], comma-separated
+  --cyclic-chains=0,1      Chai-1 experimental cyclic sequence offsets on these protein chains (0-based);
+                           a job may instead carry "cyclicChains": ["PEP"] using its chain IDs
   --ccd=<components.cif>   read every CCD component from this local dictionary (wwPDB's components.cif, or .gz)
                            instead of fetching each from the RCSB; `fetch-weights ccd` downloads one into the weights
                            directory, which is then read by default
@@ -1141,7 +1143,7 @@ static const std::set<std::string>& readsInput(const std::string& port) {
   static const std::set<std::string> AF3 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "search-templates", "template",
                                             "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa", "no-span-chains", "ccd",
                                             "contacts", "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out",
-                                            "max-template-date", "prepared"};   // (contacts: helico's alone - af3_export.h refuses the rest)
+                                            "cyclic-chains", "max-template-date", "prepared"};   // (contacts: helico's alone - af3_export.h refuses the rest)
   static const std::set<std::string> AF2 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "template", "template-search-chains",
                                             "max-msa", "max-extra", "msa-mask", "template-pad", "ccd", "max-template-date", "prepared"};
   static const std::set<std::string> EF2 = {"job", "sequence", "a3m", "kinds", "ligands", "smiles", "modify", "ccd", "max-msa", "prepared"};
