@@ -637,10 +637,10 @@ static const std::set<std::string> BIOEMU2_INPUT = {"mode", "contacts", "propaga
 
 static const PortSpec& portSpec(const std::string& port) {
   // the flags a line may set are what the port's server takes per job, and colabfold-metal's servers take fewer: none of
-  // the fold settings its ports do not have yet (relax, motifs, embeddings: colabfold-metal's
+  // the fold settings its ports do not have yet (relax, embeddings: colabfold-metal's
   // dev/PARITY.md), so a Mac refuses those up front, by name, and its --help lists what it folds
 #ifdef __APPLE__
-  static const std::set<std::string> notHere = {"motif", "motif-until", "save-embeddings", "relax"};
+  static const std::set<std::string> notHere = {"save-embeddings", "relax"};
 #else
   static const std::set<std::string> notHere;
 #endif
