@@ -208,12 +208,13 @@ FOLD
                            RoseTTAFold3's 50; ESMFold2 21 passes and 200 steps
   --frames=<dir>           each intermediate result as it lands: contacts-PP-of-NN.u8 after every trunk
                            pass, frame-SSSS.pdb every diffusion step
-  --save-embeddings  --save-distogram
-  --motif=<file>           each diffusion step's denoised estimate has these atoms put at these coordinates - lines
+  --save-distogram         <stem>_distogram.npy, the distogram head's probabilities
+  --save-embeddings        (CUDA) the trunk's single and pair representations beside the fold
+  --motif=<file>           (CUDA) each diffusion step's denoised estimate has these atoms put at these coordinates - lines
                            "<token> <atom> <x> <y> <z>" (a token 0-based, or -<asym id> for a whole chain, a ligand's
                            atoms found by name), at least three; the target is fitted rigidly onto the estimate's own
                            atoms first, so the motif keeps its shape and the fold chooses where it sits
-  --motif-until=<A>        ...only while the step's noise level is above A, so the last steps are the model's own
+  --motif-until=<A>        (CUDA) ...only while the step's noise level is above A, so the last steps are the model's own
 
 {many}
 OUTPUT (for --out=fold.pdb)
@@ -305,7 +306,8 @@ FOLD
   --frames=<dir>           each pass as it lands: pass-PP-of-NN.pdb and .json, pae-PP-of-NN.u8,
                            contacts-PP-of-NN.u8
   --relax                  (CUDA) AlphaFold 2's amber relax on the fold: <stem>_relaxed.pdb beside it
-  --save-embeddings  --save-distogram
+  --save-distogram         <stem>_distogram.npy, the distogram head's probabilities
+  --save-embeddings        (CUDA) the trunk's single and pair representations beside the fold
 
 {many}
 OUTPUT (for --out=fold.pdb)

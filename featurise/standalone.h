@@ -195,16 +195,34 @@ inline void keepSearched(const std::string& dir, const std::string& out) {
 }
 
 // what the exit leaves behind: the searched alignment beside the structure, and no temporary directory
-// (an atexit hook, because a port ends with std::exit; it waits for the featuriser to stop writing)
+// (an atexit hook, because a port ends with std::exit)
 inline std::string CLEAN_DIR, KEEP_BESIDE;
 inline std::atomic<bool> FEATURISED{false};
+// (abandoned: a featuriser thread is still running and may create it again until this process is gone, so a detached
+// shell removes it once this process has ended)
+inline void removeInputDir(bool abandoned = false) {
+  if (CLEAN_DIR.empty()) return;
+  const std::string parent = search::shellQuote(CLEAN_DIR.substr(0, CLEAN_DIR.rfind('/')));
+  const std::string rm = abandoned ? "(while kill -0 " + std::to_string(getpid()) + " 2>/dev/null; do sleep 0.05; done; rm -rf " +
+                                         parent + ") >/dev/null 2>&1 &"
+                                   : "rm -rf " + parent;
+  if (system(rm.c_str())) {}
+}
+// 🔴 A FEATURISER STILL RUNNING AT EXIT IS ABANDONED, NEVER WAITED FOR. The tables it builds on first use (the dialects,
+// the conformers) are function statics constructed after this hook was registered, so the exit destroys them BEFORE it
+// runs: waiting here left the thread reading destroyed tables - "dialects.inc: preTrunkQuery has 9 cells for 0
+// families" after an unknown flag, and once a segfault (exit 139). A fold only ends before its input is ready when it
+// failed (a successful one returns through featuriseAndFold, which waits there instead), so: flush, drop the
+// directory, and end now, skipping the teardown - every exit from inside a fold is code 1.
 inline void cleanUp() {
-  for (int k = 0; !FEATURISED && k < 20000; ++k) usleep(1000);
-  // (a featuriser still running - the fold died first - keeps its directory: deleting it under the thread is a race)
-  if (CLEAN_DIR.empty() || !FEATURISED) return;
+  if (!FEATURISED) {
+    fflush(stdout); fflush(stderr);
+    removeInputDir(true);
+    _exit(1);
+  }
+  if (CLEAN_DIR.empty()) return;
   keepSearched(CLEAN_DIR, KEEP_BESIDE);
-  std::string parent = CLEAN_DIR.substr(0, CLEAN_DIR.rfind('/'));
-  if (system(("rm -rf " + search::shellQuote(parent)).c_str())) {}
+  removeInputDir();
 }
 
 // featurise on a thread into `run.dir`, then fold: `fold` is the port's own main, handed `foldArgs` with the
@@ -239,6 +257,14 @@ inline int featuriseAndFold(Run& run, const std::function<void(const std::string
   for (auto& s : a) argv.push_back(s.data());
   argv.push_back(nullptr);
   int code = fold((int)a.size(), argv.data());
+  if (code != 0 && !FEATURISED) {      // (the fold refused - an unknown flag, say - before its input was ready: as cleanUp)
+    fflush(stdout); fflush(stderr);
+    removeInputDir(true);
+    _exit(code);
+  }
+  // (a fold that read its input is past the featuriser's last write; its thread may not have said so yet - and must
+  // before the exit starts destroying what it uses)
+  for (int k = 0; !FEATURISED && k < 20000; ++k) usleep(1000);
   if (code == 0 && postFold && mgRank() <= 0) postFold(run.dir);
   return code;
 }
