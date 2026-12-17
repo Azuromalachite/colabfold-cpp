@@ -628,17 +628,29 @@ struct PortSpec {
 static const std::set<std::string> BIOEMU2_INPUT = {"mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"};
 
 static const PortSpec& portSpec(const std::string& port) {
+  // the flags a line may set are what the port's server takes per job, and colabfold-metal's servers take fewer: none of
+  // the fold settings its ports do not have (relax, motifs, embeddings, two sampler discretisations, ESMFold2's
+  // inference options), so a Mac refuses those up front, by name, and its --help lists what it folds
+#ifdef __APPLE__
+  static const std::set<std::string> notHere = {"schedule-split", "multistep-below", "motif", "motif-until", "save-embeddings", "relax",
+                                         "confidence-arrays", "distogram-logits", "lm-dropout", "lm-mask-rate",
+                                         "msa-column-mask-rate", "msa-max-depth"};
+#else
+  static const std::set<std::string> notHere;
+#endif
+  auto here = [](std::set<std::string> s) { for (auto& n : notHere) s.erase(n); return s; };
   static const PortSpec AF3 = {"af3",
-      {"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
+      here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
        "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "msa-draw", "recycle-tolerance",
-       "save-embeddings", "save-distogram", "chai-second-order", "frames"},
+       "save-embeddings", "save-distogram", "chai-second-order", "frames"}),
       {}, false, featuriseAf3Into};
   // (an AF2 --seed is the featuriser's: it draws the alignment and writes the dropout seed into the input, as a cold fold)
-  static const PortSpec AF2 = {"af2", {"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "frames"},
+  static const PortSpec AF2 = {"af2", here({"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "save-distogram",
+                                            "frames"}),
                                {"seed"}, false, featuriseAf2Into};
-  static const PortSpec EF2 = {"ef2", {"seed", "steps", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn", "frames",
-                                       "inputs-window", "confidence-arrays", "distogram-logits", "lm-dropout", "lm-mask-rate",
-                                       "msa-column-mask-rate", "msa-max-depth", "save-distogram"},
+  static const PortSpec EF2 = {"ef2", here({"seed", "steps", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn",
+                                            "frames", "inputs-window", "confidence-arrays", "distogram-logits", "lm-dropout",
+                                            "lm-mask-rate", "msa-column-mask-rate", "msa-max-depth", "save-distogram"}),
                                {}, true, featuriseEsmfold2Into};
   static const PortSpec BIOEMU2 = {"bioemu2",
       {"seed", "steps", "samples", "step-scale", "passes", "sampler", "potentials", "defaults", "frames"},
