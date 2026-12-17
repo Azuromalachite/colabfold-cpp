@@ -24,6 +24,8 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <map>
 #include <numeric>
 #include <set>
@@ -160,9 +162,11 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     auto list = it->second;
     std::vector<long long> product(list.size());
     for (size_t i = 0; i < list.size(); ++i) {
-      long long p = 1;
-      for (int r : list[i]) p *= r;
-      product[i] = p < 0 ? -p : p;
+      // (numpy's int64 product and abs: a product past 2^63 wraps, as np.prod's does, and abs leaves INT64_MIN negative)
+      uint64_t p = 1;
+      for (int r : list[i]) p *= (uint64_t)(int64_t)r;
+      const long long v = (long long)p;
+      product[i] = v < 0 && v != LLONG_MIN ? -v : v;
     }
     std::vector<size_t> order(list.size());
     std::iota(order.begin(), order.end(), 0);
