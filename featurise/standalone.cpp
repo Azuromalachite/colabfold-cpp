@@ -215,13 +215,7 @@ FOLD
                            atoms first, so the motif keeps its shape and the fold chooses where it sits
   --motif-until=<A>        ...only while the step's noise level is above A, so the last steps are the model's own
 
-MANY FOLDS
-  --batch=<file>           every line "<out> <input flags>" in this one process: the weights uploaded once, each
-                           fold after the first warm, each line featurised while the ones before it fold
-  --serve=<dir>            stay up with --model's weights resident, folding each job handed to <dir>
-  --server=<dir>           hand this fold to the cf-af3 serving <dir> and wait for it: the featurisation and a
-                           warm fold, not the weights and CUDA's start (its model is the server's)
-
+{many}
 OUTPUT (for --out=fold.pdb)
   fold.pdb                        the structure (the best sample), B-factors pLDDT
   fold_confidences.json           per-atom pLDDT, PAE, contact probabilities (AlphaFold 3's layout)
@@ -313,6 +307,7 @@ FOLD
   --relax                  (CUDA) AlphaFold 2's amber relax on the fold: <stem>_relaxed.pdb beside it
   --save-embeddings  --save-distogram
 
+{many}
 OUTPUT (for --out=fold.pdb)
   fold.pdb                        the structure, B-factors pLDDT
   fold_confidences.json           per-atom pLDDT, PAE, and (monomer models) contact probabilities
@@ -396,13 +391,7 @@ OUTPUT (for --out=fold.pdb)
   fold_distogram.npy              with --save-distogram: the distogram head's probabilities (tokens x tokens x bins,
                                   float32), as AlphaFold 3's --save_distogram writes them
 
-MANY FOLDS
-  --batch=<file>           every line "<out> <input flags>" in this one process: the weights uploaded once, each
-                           fold after the first warm, each line featurised while the ones before it fold. A line
-                           may also set its own --seed, --steps, --passes and sampler flags:
-                             fold_s1.cif --job=calmodulin.json --seed=1
-                             fold_s2.cif --job=calmodulin.json --seed=2
-
+{many}
 GPUS AND DIAGNOSTICS
   --gpus=N|all             the trunk across several GPUs (one process a GPU) - not with --batch or --frames
   --mem                    device memory in use at each phase, and the largest scratch buffers
@@ -469,6 +458,7 @@ FOLD
   --potentials=<file.yaml> the steered samplers' potentials, in BioEmu2's own --potentials format (its defaults
                            when absent)
 
+{many}
 OUTPUT (for --out=fold.pdb)
   fold.pdb, fold_sample-<k>.pdb   the samples
   fold_confidences.json           the contact probabilities (AlphaFold 3's layout); pLDDT and PAE null
@@ -493,10 +483,15 @@ A refusal is one line, 'Error: ...', and a nonzero exit. More: bioemu2/README.md
 )";
 
 // the help, its own command named as it was run (./cf-af3 from a checkout, cf-af3 on the PATH from LocalFold's wheel)
+struct PortSpec;
+static const PortSpec& portSpec(const std::string& port);
+static std::string manyFoldsHelp(const std::string& port);
+
 static std::string helpFor(const std::string& port, const std::string& cmd) {
   std::string h = port == "af3" ? AF3_HELP : port == "af2" ? AF2_HELP : port == "bioemu2" ? BIOEMU2_HELP : EF2_HELP;
   if (port == "af2") h.replace(h.find("{dropout}"), 9, AF2_DROPOUT ?
     "  --use-dropout            monomer inference dropout (off). One --seed=N (uint32) seeds both MSA and dropout\n" : "");
+  h.replace(h.find("{many}"), 6, manyFoldsHelp(port));
   for (size_t at = h.find("{cmd}"); at != std::string::npos; at = h.find("{cmd}", at + cmd.size())) h.replace(at, 5, cmd);
   return h;
 }
@@ -568,7 +563,7 @@ static void checkInputFlags(const std::vector<std::string>& flags) {
   }
 }
 
-// ---- AlphaFold 3: a fold, a batch of them in one process, or a resident server and the folds handed to it
+// ---- each port: a fold, a batch of them in one process, or a resident server and the folds handed to it
 
 // a --batch line as a shell splits it: words, with '...' and "..." each one word
 static std::vector<std::string> shellWords(const std::string& line) {
@@ -611,40 +606,322 @@ static std::vector<std::string> without(const std::vector<std::string>& flags, c
   return out;
 }
 
-// --server=<dir>: featurise here for the model a resident cf-af3 holds (--serve=<dir>), hand it the job, wait for it,
+// ---- many folds, every port alike: --batch=<file>, --serve=<dir> and --server=<dir>
+//
+// Every port's binary keeps a resident server (--serve: af3/src/common.cuh's serveJobs - a job is <dir>/<id>.job, its
+// input's directory then one flag a line, its output <id>.log and its status <id>.done), and all three are built on it:
+// --batch starts one and hands it each line's input, featurised on a thread while the lines before it fold; --serve
+// starts one for --server's commands to hand jobs to. Ports differ only in which flags a job takes (PortSpec), which
+// is each server's own list.
+struct PortSpec {
+  std::string port;
+  std::set<std::string> job;          // a line's own flags handed to its job: the fold's settings a server takes per job
+  std::set<std::string> featureOnly;  // ...and a line's own flags its featuriser alone reads
+  bool seedFromCif = false;           // a CIF job's first modelSeed becomes the job's --seed (a fold that takes it on argv)
+  std::function<void(const Args&, const std::string&)> featurise;
+  // the featuriser's flags a line's own add (BioEmu2: a steered sampler's tables)
+  std::function<std::vector<std::string>(const Args&)> lineExtra = [](const Args&) { return std::vector<std::string>{}; };
+};
+
+// BioEmu2: its featuriser's flags (bioemu2_export.h) stay out of the fold's command line, which refuses what it does
+// not know
+static const std::set<std::string> BIOEMU2_INPUT = {"mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"};
+
+static const PortSpec& portSpec(const std::string& port) {
+  static const PortSpec AF3 = {"af3",
+      {"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
+       "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "msa-draw", "recycle-tolerance",
+       "save-embeddings", "save-distogram", "chai-second-order", "frames"},
+      {}, false, featuriseAf3Into};
+  // (an AF2 --seed is the featuriser's: it draws the alignment and writes the dropout seed into the input, as a cold fold)
+  static const PortSpec AF2 = {"af2", {"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "frames"},
+                               {"seed"}, false, featuriseAf2Into};
+  static const PortSpec EF2 = {"ef2", {"seed", "steps", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn", "frames",
+                                       "inputs-window", "confidence-arrays", "distogram-logits", "lm-dropout", "lm-mask-rate",
+                                       "msa-column-mask-rate", "msa-max-depth", "save-distogram"},
+                               {}, true, featuriseEsmfold2Into};
+  static const PortSpec BIOEMU2 = {"bioemu2",
+      {"seed", "steps", "samples", "step-scale", "passes", "sampler", "potentials", "defaults", "frames"},
+      {"mode", "propagate-from", "lag-ns", "propagation-steps"}, true, featuriseBioemu2Into,
+      [](const Args& a) {
+        const std::string sampler = a.option("sampler", "edm");
+        return sampler == "edm_gd" || sampler == "edm_fk" || sampler == "edm_fkc" ? std::vector<std::string>{"--steering"}
+                                                                                  : std::vector<std::string>{};
+      }};
+  return port == "af3" ? AF3 : port == "af2" ? AF2 : port == "bioemu2" ? BIOEMU2 : EF2;
+}
+
+static std::vector<std::string> BATCH_DIRS;
+static std::atomic<int> BATCH_FAILED{0};
+static std::atomic<bool> BATCH_REPORTED{false};
+static const std::set<std::string>& readsInput(const std::string& port);
+
+static std::string flagList(const std::set<std::string>& names) {
+  std::string t;
+  for (auto& n : names) t += (t.empty() ? "--" : ", --") + n;
+  return t;
+}
+// a fold flag naming a path, made absolute: the server runs in its own working directory
+static std::string absoluteFlag(const std::string& f) {
+  const std::string n = flagName(f);
+  const size_t eq = f.find('=');
+  if ((n == "out" || n == "frames" || n == "motif") && eq != std::string::npos) return "--" + n + "=" + absolute(f.substr(eq + 1));
+  return f;
+}
+// a featuriser's flags with the line's own added to the port's
+static std::vector<std::string> plus(std::vector<std::string> a, const std::vector<std::string>& b) {
+  a.insert(a.end(), b.begin(), b.end());
+  return a;
+}
+
+// the help's MANY FOLDS, from the port's own spec: which flags a --batch line may set
+static std::string manyFoldsHelp(const std::string& port) {
+  const PortSpec& p = portSpec(port);
+  std::set<std::string> own = p.job;
+  own.insert(p.featureOnly.begin(), p.featureOnly.end());
+  const std::string pad(27, ' ');
+  std::string list = pad + "a line may set its own (they win over the command's):";
+  for (auto& n : own) {
+    const std::string word = " --" + n;
+    if (list.size() - list.rfind('\n') - 1 + word.size() > 118) list += "\n" + pad.substr(1);
+    list += word;
+  }
+  return "MANY FOLDS\n"
+         "  --batch=<file>           every line \"<out> <input flags> [its own settings]\" in this one process: the weights\n" +
+         pad + "uploaded once, each fold after the first warm, each line featurised while the ones before it\n" +
+         pad + "fold, the command's flags on every line. A line that fails is reported and the rest fold (exit 1)\n" +
+         list + "\n" +
+         pad + "  fold_1.pdb --job=a.json --seed=1\n" +
+         pad + "  fold_2.pdb --sequence=MKTAYIAKQR --seed=2\n"
+         "  --serve=<dir>            stay up with --model's weights resident, folding each job handed to <dir>\n"
+         "  --server=<dir>           hand this fold to the {cmd} serving <dir> and wait for it: the featurisation and a\n" +
+         pad + "warm fold, not the weights and CUDA's start (its model is the server's)\n";
+}
+
+// --batch=<file>: every line "<out> <input flags> [its own fold settings]" in ONE process - the weights uploaded once,
+// every fold after the first warm, each line featurised on a thread while the ones before it fold. The command's fold
+// flags start the server (each job's defaults) and its input flags reach every line after the line's own; a line's
+// own fold settings go to its job and win. A line whose featurisation or fold fails is reported and the batch goes
+// on; it exits 1 at the end if any did.
+// the experimental ESMFold2 tier reads no alignment (it zeroes the alignment's features and has no MSA encoder): an --a3m
+// there would be read by nothing, so it is refused rather than dropped
+static bool readsNoAlignment(const std::string& port, const std::string& model) {
+  return port == "ef2" && (model == "ef2-fast-600m" || model == "ef2-fast-300m");
+}
+
+static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::string>& serverArgs,
+                       const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
+  if (!run.args.option("prepared").empty())     // (the command's input flags reach every line: one file for all of them)
+    throw std::runtime_error("--prepared names one file and --batch folds many: put it on the CIF line it belongs to");
+  if (!run.args.option("out").empty()) throw std::runtime_error("--batch names each fold's output on its line: no --out");
+  std::ifstream file(run.args.option("batch"));
+  if (!file) throw std::runtime_error("cannot read " + run.args.option("batch"));
+  struct Line { std::string out; std::vector<std::string> feat, job; bool cif = false; int number = 0; };   // (number: its line in the file)
+  std::vector<Line> lines;
+  const std::vector<std::string> command = without(run.list, {"batch"});
+  const bool noAlignment = readsNoAlignment(p.port, run.model);
+  std::set<std::string> own = p.job;
+  own.insert(p.featureOnly.begin(), p.featureOnly.end());
+  int number = 0;
+  for (std::string text; std::getline(file, text);) {
+    ++number;
+    std::vector<std::string> w = shellWords(text);
+    if (w.empty() || w[0][0] == '#') continue;
+    w.erase(std::find_if(w.begin() + 1, w.end(), [](const std::string& f) { return f[0] == '#'; }), w.end());   // (a comment)
+    const std::string where = "--batch line " + std::to_string(number);
+    if (w[0].compare(0, 2, "--") == 0) throw std::runtime_error(where + ": a line starts with its output's path, then its flags");
+    Line l;
+    l.number = number;
+    l.out = absolute(w[0]);
+    outputFolder(l.out);
+    for (size_t i = 1; i < w.size(); ++i) {
+      const std::string n = flagName(w[i]);
+      if (inputFlags().count(n)) {
+        if (!readsInput(p.port).count(n) || (n == "a3m" && noAlignment))
+          throw std::runtime_error(where + ": " + run.model + " takes no --" + n);
+      } else if (!own.count(n)) {
+        throw std::runtime_error(where + ": " + w[i] + " is not a flag a line takes (its input's, and " + flagList(own) +
+                                 "; the rest go on the command)");
+      }
+      l.feat.push_back(w[i]);
+      if (p.job.count(n)) l.job.push_back(absoluteFlag(w[i]));
+    }
+    checkInputFlags(l.feat);
+    if (p.port == "af2" && Args(l.feat).has("use-dropout") && run.model.find("multimer") != std::string::npos)
+      throw std::runtime_error(where + ": --use-dropout is supported only for AF2 monomers");
+    for (auto& f : command) l.feat.push_back(f);   // (after the line's own, which win: a featuriser reads a flag's first)
+    l.cif = isCifJob(l.feat);
+    if (l.cif) checkCifJobFlags(l.feat, l.out, p.port);
+    else checkNonCifFlags(l.feat);
+    lines.push_back(l);
+  }
+  if (lines.empty()) throw std::runtime_error("no folds in " + run.args.option("batch"));
+  FEATURISED = false;
+  BATCH_FAILED = 0;
+  BATCH_REPORTED = false;
+  const std::string serve = tempDir();
+  fetch::makeDirs(serve);
+  for (size_t k = 0; k < lines.size(); ++k) BATCH_DIRS.push_back(tempDir());
+  BATCH_DIRS.push_back(serve);
+  // (the server sends each job's output to the job's log, through file descriptor 1: the logs are printed through a
+  // copy of it taken now)
+  FILE* console = fdopen(dup(1), "w");
+  // (the server ends at the last job, every line reported by then; ending sooner it failed - starting up, say - and the
+  // featuriser's thread may still be writing, so its directories stay, as a single fold's do)
+  std::atexit([] {
+    if (!BATCH_REPORTED) {
+      fprintf(stderr, "Error: the fold stopped before every line of the batch was folded\n");
+      fflush(stdout); fflush(stderr); _exit(1);
+    }
+    for (auto& d : BATCH_DIRS) if (system(("rm -rf " + search::shellQuote(d.substr(0, d.rfind('/')))).c_str())) {}
+    if (BATCH_FAILED) { fflush(stdout); fflush(stderr); _exit(1); }
+  });
+  const std::string model = run.model;
+  const PortSpec* spec = &p;
+  std::thread([lines, extra, serve, console, model, spec] {
+    const PortSpec& p = *spec;
+    std::thread reporter;
+    auto jobPath = [&serve](size_t k) { char id[16]; snprintf(id, sizeof id, "%06zu", k); return serve + "/" + id; };
+    const std::string family = lf::input::canonicalFamily(p.port, model);
+    reporter = std::thread([&] {
+      for (size_t k = 0; k < lines.size(); ++k) {
+        const std::string base = jobPath(k);
+        // (a line never handed - its featurisation failed - has no job: the next one is waited for instead)
+        while (!fetch::exists(base + ".done")) {
+          if (fetch::exists(base + ".skipped")) break;
+          usleep(2000);
+        }
+        if (fetch::exists(base + ".skipped")) { unlink((base + ".skipped").c_str()); continue; }
+        if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), console);
+        const int code = atoi(readFile(base + ".done").c_str());
+        if (code != 0) { fprintf(console, "Error (line %d, %s): the fold exited %d\n", lines[k].number, lines[k].out.c_str(), code); ++BATCH_FAILED; }
+        else if (lines[k].cif) {
+          try { lf::input::finalizeAll(BATCH_DIRS[k] + "/job.json", lines[k].out, family, Args(lines[k].feat).option("physicality", "high_quality")); }
+          catch (const std::exception& e) { fprintf(console, "Error (line %d, %s): %s\n", lines[k].number, lines[k].out.c_str(), e.what()); ++BATCH_FAILED; }
+        }
+        fflush(console);
+        unlink((base + ".log").c_str()); unlink((base + ".done").c_str());
+      }
+    });
+    for (size_t k = 0; k < lines.size(); ++k) {
+      const std::string dir = BATCH_DIRS[k], base = jobPath(k);
+      std::vector<std::string> job = lines[k].job;
+      try {
+        const Args a(lines[k].feat);
+        const std::vector<std::string> lineExtra = plus(extra, p.lineExtra(a));
+        std::vector<std::string> flags = lines[k].feat;
+        if (lines[k].cif) {
+          std::vector<int> seeds;
+          flags = prepareCifInDir(flags, dir, p.port, model, lineExtra, &seeds);
+          if (p.seedFromCif && a.option("seed").empty() && !seeds.empty()) job.push_back("--seed=" + std::to_string(seeds[0]));
+        }
+        p.featurise(withAll(flags, lineExtra)(dir), dir);
+        keepSearched(dir, lines[k].out);
+      } catch (const std::exception& e) {
+        fprintf(console, "Error (line %d, %s): %s\n", lines[k].number, lines[k].out.c_str(), e.what()); fflush(console);
+        ++BATCH_FAILED;
+        writeText(base + ".skipped", "");
+        continue;
+      }
+      std::string text = dir + "\n--out=" + lines[k].out + "\n";
+      for (auto& f : job) text += f + "\n";
+      writeText(base + ".tmp", text);
+      rename((base + ".tmp").c_str(), (base + ".job").c_str());
+    }
+    reporter.join();
+    FEATURISED = true;
+    BATCH_REPORTED = true;
+    writeText(serve + "/zzzzzz.tmp", "quit\n");     // (after every job's: the server takes jobs in name order)
+    rename((serve + "/zzzzzz.tmp").c_str(), (serve + "/zzzzzz.job").c_str());
+  }).detach();
+  std::vector<std::string> a = {argv0, "-"};
+  for (auto& f : serverArgs) a.push_back(f);
+  a.push_back("--serve=" + serve);
+  return runFold(fold, a);
+}
+
+// --serve=<dir>: stay up with this model's weights resident, folding each job handed to <dir> by --server=<dir>. Which
+// port, model and process serve there, and the featuriser's flags for that model, are written there for those commands.
+static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>& serverArgs,
+                     const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
+  for (auto& f : run.list)
+    if (inputFlags().count(flagName(f)))
+      throw std::runtime_error("--serve takes no input (--" + flagName(f) + "): hand it jobs with cf-" + p.port + " --server=<dir> --job=...");
+  const std::string dir = run.args.option("serve");
+  fetch::makeDirs(dir);
+  // (with what the server's own defaults need - a steered default sampler, its steering tables - since a client's command
+  // need not name them)
+  std::string featuriser;
+  for (auto& f : plus(extra, p.lineExtra(run.args))) featuriser += f + "\n";
+  writeText(dir + "/featurise", featuriser);
+  writeText(dir + "/port", p.port + "\n");
+  writeText(dir + "/model", run.model + "\n");
+  writeText(dir + "/pid", std::to_string(getpid()) + "\n");
+  std::vector<std::string> a = {argv0, "-"};
+  for (auto& f : serverArgs) a.push_back(f);
+  return runFold(fold, a);
+}
+
+static std::string firstLine(const std::string& path) {
+  std::string s = readFile(path);
+  s = s.substr(0, s.find('\n'));
+  while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+  return s;
+}
+
+// --server=<dir>: featurise here for the model a resident server holds (--serve=<dir>), hand it the job, wait for it,
 // and say what it said - each fold then pays the featurisation and a warm fold, not the weights and CUDA's start
-static int af3Client(Run& run) {
+static int serverClient(Run& run, const PortSpec& p) {
   const std::string dir = run.args.option("server");
+  const std::string start = "cf-" + p.port + " --serve=" + dir + " [--model=<model>]";
   if (!fetch::exists(dir + "/model") || !fetch::exists(dir + "/pid"))
-    throw std::runtime_error("nothing serves at " + dir + " - start one with: cf-af3 --serve=" + dir + " [--model=<model>]");
-  std::string model = readFile(dir + "/model"); while (!model.empty() && isspace((unsigned char)model.back())) model.pop_back();
+    throw std::runtime_error("nothing serves at " + dir + " - start one with: " + start);
+  // (a server started before the port was written there is cf-af3's: the only port that had one)
+  const std::string port = fetch::exists(dir + "/port") ? firstLine(dir + "/port") : "af3";
+  if (port != p.port) throw std::runtime_error(dir + " is served by cf-" + port + ", not cf-" + p.port);
+  const std::string model = firstLine(dir + "/model");
   const int pid = atoi(readFile(dir + "/pid").c_str());
   auto alive = [pid] { return pid > 0 && kill(pid, 0) == 0; };
-  if (!alive()) throw std::runtime_error("the cf-af3 that served " + dir + " has stopped - start one with --serve=" + dir);
+  if (!alive()) throw std::runtime_error("the cf-" + p.port + " that served " + dir + " has stopped - start one with " + start);
   if (!run.args.option("model").empty() && run.model != model)
     throw std::runtime_error(dir + " serves " + model + ", not " + run.model + " (one model a server)");
+  if (!run.args.option("a3m").empty() && readsNoAlignment(p.port, model))
+    throw std::runtime_error(model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
   const bool cifInput = isCifJob(run.list);
-  if (cifInput) checkCifJobFlags(run.list, run.out, "af3");
+  if (cifInput) checkCifJobFlags(run.list, run.out, p.port);
   else checkNonCifFlags(run.list);
-  // the input, featurised for the server's model, in a directory the server can read
+  if (p.port == "af2" && run.args.has("use-dropout") && model.find("multimer") != std::string::npos)
+    throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
+  // the featuriser's flags for the server's model, as the server wrote them (an older cf-af3's: AlphaFold 3's own)
+  std::vector<std::string> extra;
+  if (fetch::exists(dir + "/featurise")) {
+    std::istringstream in(readFile(dir + "/featurise"));
+    for (std::string l; std::getline(in, l);) if (!l.empty()) extra.push_back(l);
+  } else {
+    extra = {"--no-weights", "--family=" + model};
+    if (WIDE_TOKENS) extra.push_back("--wide-tokens");
+  }
+  for (auto& f : ccdFlag(run)) extra.push_back(f);
+  extra = plus(extra, p.lineExtra(run.args));
   TempDirGuard guard;
   guard.dir = tempDir();
   const std::string& in = guard.dir;
-  std::vector<std::string> extra = {"--no-weights", "--family=" + model};
-  if (WIDE_TOKENS) extra.push_back("--wide-tokens");
-  for (auto& f : ccdFlag(run)) extra.push_back(f);
-  std::vector<std::string> baseFlags = without(run.list, {"server"});
-  if (cifInput) baseFlags = prepareCifInDir(baseFlags, in, "af3", model, extra);
-  featuriseAf3Into(withAll(baseFlags, extra)(in), in);
+  std::vector<std::string> baseFlags = without(run.list, {"server"}), seededJob;
+  if (cifInput) {
+    std::vector<int> seeds;
+    baseFlags = prepareCifInDir(baseFlags, in, p.port, model, extra, &seeds);
+    if (p.seedFromCif && run.args.option("seed").empty() && !seeds.empty()) seededJob.push_back("--seed=" + std::to_string(seeds[0]));
+  }
+  p.featurise(withAll(baseFlags, extra)(in), in);
   keepSearched(in, run.out);
-  // the job: its input, then a flag a line (--out, --frames and --motif absolute: the server runs elsewhere)
+  // the job: its input, then a flag a line - the command's fold flags (a server refuses by name one a job cannot set)
   std::string flags = in + "\n";
   bool out = false;
-  for (auto& f : run.foldFlags()) {
-    std::string n = flagName(f);
-    if (n == "server") continue;
-    if (n == "out" || n == "frames" || n == "motif") { flags += "--" + n + "=" + absolute(run.args.option(n)) + "\n"; out |= n == "out"; continue; }
-    flags += f + "\n";
+  for (auto& f : plus(run.foldFlags(), seededJob)) {
+    const std::string n = flagName(f);
+    if (n == "server" || p.featureOnly.count(n)) continue;
+    flags += absoluteFlag(f) + "\n";
+    out |= n == "out";
   }
   if (!out) flags += "--out=" + absolute(run.out) + "\n";
   std::string id = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" + std::to_string(getpid());
@@ -655,7 +932,8 @@ static int af3Client(Run& run) {
   while (!fetch::exists(base + ".done")) {
     if (!alive()) {
       if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), stdout);
-      throw std::runtime_error("the cf-af3 serving " + dir + " stopped during this fold (its own output: " + dir + "/server.log, if it was started with one)");
+      throw std::runtime_error("the cf-" + p.port + " serving " + dir + " stopped during this fold (its own output: " + dir +
+                               "/server.log, if it was started with one)");
     }
     usleep(2000);
   }
@@ -663,90 +941,25 @@ static int af3Client(Run& run) {
   fflush(stdout);
   const int code = atoi(readFile(base + ".done").c_str());
   if (code == 0 && cifInput)
-    lf::input::finalizeAll(in + "/job.json", absolute(run.out), lf::input::canonicalFamily("af3", model));
+    lf::input::finalizeAll(in + "/job.json", absolute(run.out), lf::input::canonicalFamily(p.port, model),
+                           run.args.option("physicality", "high_quality"));
   return code;
 }
 
-// --batch=<file>: every line "<out> <input flags>" in ONE process - the weights uploaded once, every fold after the
-// first warm - each line featurised on a thread while the ones before it fold (the fold waits for each in turn, and
-// stops at one whose featurisation failed)
-static std::vector<std::string> BATCH_DIRS;
-static const std::set<std::string>& readsInput(const std::string& port);
-static int af3Batch(Run& run, const std::vector<std::string>& foldArgs, const std::vector<std::string>& extra,
-                    int (*fold)(int, char**), const char* argv0) {
-  if (!run.args.option("prepared").empty())     // (the command's input flags reach every line: one file for all of them)
-    throw std::runtime_error("--prepared names one file and --batch folds many: put it on the CIF line it belongs to");
-  std::ifstream file(run.args.option("batch"));
-  if (!file) throw std::runtime_error("cannot read " + run.args.option("batch"));
-  std::vector<std::vector<std::string>> lines;
-  std::vector<std::string> outs;
-  std::vector<bool> cifLines;
-  for (std::string line; std::getline(file, line);) {
-    std::vector<std::string> w = shellWords(line);
-    if (w.empty() || w[0][0] == '#') continue;
-    outputFolder(absolute(w[0]));
-    outs.push_back(w[0]);
-    w.erase(w.begin());
-    w.erase(std::find_if(w.begin(), w.end(), [](const std::string& f) { return f[0] == '#'; }), w.end());   // (a comment)
-    for (auto& f : w)
-      if (!readsInput("af3").count(flagName(f)))
-        throw std::runtime_error("--batch (" + outs.back() + "): " + f + " is not a flag a line takes (only its input's: the "
-                                 "fold's own, such as --seed and --samples, go on the command)");
-    checkInputFlags(w);
-    // (the command's own input flags apply to every line, after the line's own; and its seed/seeds, for the conformers' draw)
-    for (auto& f : run.list) if (inputFlags().count(flagName(f)) || flagName(f) == "seed" || flagName(f) == "seeds") w.push_back(f);
-    const bool isCif = isCifJob(w);
-    if (isCif) checkCifJobFlags(w, outs.back(), "af3");
-    else checkNonCifFlags(w);
-    cifLines.push_back(isCif);
-    lines.push_back(w);
-  }
-  if (lines.empty()) throw std::runtime_error("no folds in " + run.args.option("batch"));
-  FEATURISED = false;
-  for (size_t k = 0; k < lines.size(); ++k) BATCH_DIRS.push_back(tempDir());
-  std::atexit([] {
-    for (int k = 0; !FEATURISED && k < 20000; ++k) usleep(1000);
-    if (!FEATURISED) return;
-    for (auto& d : BATCH_DIRS) if (system(("rm -rf " + search::shellQuote(d.substr(0, d.rfind('/')))).c_str())) {}
-  });
-  const std::string model = run.model;
-  std::thread([lines, outs, cifLines, extra, model] {
-    for (size_t k = 0; k < lines.size(); ++k) {
-      try {
-        std::vector<std::string> flags = cifLines[k] ? prepareCifInDir(lines[k], BATCH_DIRS[k], "af3", model, extra) : lines[k];
-        featuriseAf3Into(withAll(flags, extra)(BATCH_DIRS[k]), BATCH_DIRS[k]);
-        keepSearched(BATCH_DIRS[k], outs[k]);
-      } catch (const std::exception& e) {
-        fprintf(stderr, "Error (line %zu): %s\n", k + 1, e.what()); fflush(stderr);
-        try { fetch::makeDirs(BATCH_DIRS[k]); writeText(BATCH_DIRS[k] + "/model.failed", std::string(e.what()) + "\n"); } catch (...) {}
-        break;                      // (the fold stops at this one; the folds before it stand)
-      }
-    }
-    FEATURISED = true;
-  }).detach();
-  std::string ins, os;
-  for (size_t k = 0; k < lines.size(); ++k) { ins += (k ? "," : "") + BATCH_DIRS[k]; os += (k ? "," : "") + outs[k]; }
-  std::vector<std::string> a = {argv0, ins};
-  for (auto& f : foldArgs) a.push_back(f);
-  a.push_back("--out=" + os);
-  a.push_back("--wait-input=0");
-  int code = runFold(fold, a);
-  // (each CIF line that folded is published - "the folds before it stand" - even when a later line failed: a line folded
-  // when its output is no older than the job it was prepared from)
-  const std::string family = lf::input::canonicalFamily("af3", run.model);
-  namespace fs = lf::input::fs;
-  for (size_t k = 0; k < lines.size(); ++k) {
-    if (!cifLines[k]) continue;
-    const std::string jobJson = BATCH_DIRS[k] + "/job.json";
-    std::error_code e1, e2;
-    const auto made = fs::last_write_time(outs[k], e1), prepared = fs::last_write_time(jobJson, e2);
-    if (e1 || e2 || made < prepared) continue;
-    try { lf::input::finalizeAll(jobJson, outs[k], family); }
-    catch (const std::exception& e) { fprintf(stderr, "Error (%s): %s\n", outs[k].c_str(), e.what()); code = 1; }
-  }
-  return code;
+// the many-folds modes, before a port fetches anything: --server (whose model is the server's), and the refusals
+static void manyFoldsChecks(const Run& run) {
+  const bool serve = !run.args.option("serve").empty(), batch = !run.args.option("batch").empty(),
+             client = !run.args.option("server").empty();
+  if ((serve ? 1 : 0) + (batch ? 1 : 0) + (client ? 1 : 0) > 1)
+    throw std::runtime_error("--batch, --serve and --server are three ways to fold many jobs: one at a time");
 }
-
+// ...and after it has its fold's flags: --serve or --batch, else -1 (one fold)
+static int manyFolds(Run& run, const PortSpec& p, const std::vector<std::string>& foldArgs,
+                     const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
+  if (!run.args.option("serve").empty()) return serveHere(run, p, without(foldArgs, {"out", "batch"}), extra, fold, argv0);
+  if (!run.args.option("batch").empty()) return servedBatch(run, p, without(foldArgs, {"out", "batch"}), extra, fold, argv0);
+  return -1;
+}
 
 static int runSinglePort(Run& run, const std::string& port, bool cifInput,
                          const std::vector<std::string>& extra, std::vector<std::string> foldArgs,
@@ -780,17 +993,13 @@ static int runSinglePort(Run& run, const std::string& port, bool cifInput,
 }
 
 static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
-  // (option(), not has(): has() matches a bare --flag, and each of these takes a value)
-  if (!run.args.option("server").empty()) return af3Client(run);
-  const bool serve = !run.args.option("serve").empty(), batch = !run.args.option("batch").empty();
-  if (serve && batch) throw std::runtime_error("--serve and --batch are two ways to fold many jobs: one at a time");
-  if (serve)
-    for (auto& f : run.list)
-      if (inputFlags().count(flagName(f)))
-        throw std::runtime_error("--serve takes no input (--" + flagName(f) + "): hand it jobs with cf-af3 --server=<dir> --job=...");
-  const bool cifInput = !batch && !serve && isCifJob(run.list);
+  manyFoldsChecks(run);
+  const PortSpec& p = portSpec("af3");
+  if (!run.args.option("server").empty()) return serverClient(run, p);
+  const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
+  const bool cifInput = !many && isCifJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, "af3");
-  else if (!batch && !serve) checkNonCifFlags(run.list);
+  else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "af3");
   std::vector<std::string> foldArgs = {"--weights=" + w.dirs[0], "--family=" + run.model};
   if (w.dirs.size() > 1) foldArgs.push_back("--esm-weights=" + w.dirs[1]);       // (chai-1's ESM2 3B)
@@ -799,23 +1008,15 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   std::vector<std::string> extra = {"--no-weights", "--family=" + run.model};
   if (WIDE_TOKENS) extra.push_back("--wide-tokens");
   for (auto& f : ccdFlag(run)) extra.push_back(f);
-  // --serve=<dir>: stay up with this model's weights resident, folding each job handed to <dir> (by --server=<dir>):
-  // which model, and which process, are written there for those commands to check
-  if (serve) {
-    const std::string dir = run.args.option("serve");
-    fetch::makeDirs(dir);
-    writeText(dir + "/model", run.model + "\n");
-    writeText(dir + "/pid", std::to_string(getpid()) + "\n");
-    std::vector<std::string> a = {argv0, "-"};
-    for (auto& f : foldArgs) a.push_back(f);
-    return runFold(fold, a);
-  }
-  if (batch) return af3Batch(run, foldArgs, extra, fold, argv0);
+  if (int code = manyFolds(run, p, foldArgs, extra, fold, argv0); code >= 0) return code;
   foldArgs.push_back("--out=" + run.out);
   return runSinglePort(run, "af3", cifInput, extra, foldArgs, fold, argv0, featuriseAf3Into);
 }
 
 static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
+  manyFoldsChecks(run);
+  const PortSpec& p = portSpec("af2");
+  if (!run.args.option("server").empty()) return serverClient(run, p);
   if (run.args.has("use-dropout") && run.model.find("multimer") != std::string::npos)
     throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   // --defaults: ColabFold's own settings for this model where the command sets none (run_defaults.h af2RunSettings)
@@ -832,197 +1033,64 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
     if (unset("max-extra")) list.push_back("--max-extra=" + std::to_string(d.maxExtra));
     run.list = list; run.args = Args(run.list);
   }
-  const bool cifInput = isCifJob(run.list);
+  const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
+  const bool cifInput = !many && isCifJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, "af2");
-  else checkNonCifFlags(run.list);
+  else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "af2");
   std::string bundle = w.dirs[0];
   std::vector<std::string> foldArgs = {"--weights=" + bundle};
-  std::string warm = af2WarmShape(run.args);
+  std::string warm = many ? "" : af2WarmShape(run.args);
   if (!warm.empty()) foldArgs.push_back("--warm=" + warm);
   // The exporter resolves --seed (including the job's modelSeeds fallback) once for both the alignment and dropout.
   for (auto& f : run.foldFlags({"recycles"})) if (flagName(f) != "seed") foldArgs.push_back(f);
   std::vector<std::string> extra = {"--weights=" + bundle};
   for (auto& f : ccdFlag(run)) extra.push_back(f);
+  if (int code = manyFolds(run, p, foldArgs, extra, fold, argv0); code >= 0) return code;
   return runSinglePort(run, "af2", cifInput, extra, foldArgs, fold, argv0, featuriseAf2Into);
 }
 
-// --batch=<file> for ESMFold2: every line "<out> <input flags> [--seed= --steps= --passes= and the sampler's]" in ONE
-// process - the weights uploaded once, every fold after the first warm, each line featurised on a thread while the
-// ones before it fold. The fold is the port's own resident server (--serve, which both backends' ESMFold2 has): each
-// featurised line is handed to it as a job, its output printed as it finishes, and a last job stops it. A line whose
-// featurisation fails is reported and skipped; the batch then exits 1 when every other line has folded.
-static const std::set<std::string> EF2_JOB_FLAGS = {"seed", "steps", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn"};
-static std::atomic<int> EF2_BATCH_FAILED{0};
-static std::atomic<bool> EF2_BATCH_REPORTED{false};
-static int ef2Batch(Run& run, const std::vector<std::string>& serverArgs, const std::vector<std::string>& extra,
-                    int (*fold)(int, char**), const char* argv0) {
-  if (!run.args.option("prepared").empty())     // (the command's input flags reach every line: one file for all of them)
-    throw std::runtime_error("--prepared names one file and --batch folds many: put it on the CIF line it belongs to");
-  std::ifstream file(run.args.option("batch"));
-  if (!file) throw std::runtime_error("cannot read " + run.args.option("batch"));
-  struct Line { std::string out; std::vector<std::string> input, job; bool cif = false; };
-  std::vector<Line> lines;
-  // (the command's own: its input flags apply to every line, after the line's own; its --seed, --steps... to every
-  // job, before the line's own - which then win)
-  std::vector<std::string> commandInput, commandJob;
-  for (auto& f : run.list) {
-    if (inputFlags().count(flagName(f))) commandInput.push_back(f);
-    else if (EF2_JOB_FLAGS.count(flagName(f))) commandJob.push_back(f);
-  }
-  int number = 0;
-  for (std::string text; std::getline(file, text);) {
-    ++number;
-    std::vector<std::string> w = shellWords(text);
-    if (w.empty() || w[0][0] == '#') continue;
-    Line l; l.out = absolute(w[0]); l.job = commandJob;
-    outputFolder(l.out);
-    for (size_t i = 1; i < w.size(); ++i) {
-      const std::string n = flagName(w[i]);
-      const bool noAlignment = run.model == "ef2-fast-600m" || run.model == "ef2-fast-300m";
-      if (inputFlags().count(n) && (!readsInput("ef2").count(n) || (n == "a3m" && noAlignment)))
-        throw std::runtime_error("--batch line " + std::to_string(number) + ": " + run.model + " takes no --" + n);
-      if (inputFlags().count(n)) l.input.push_back(w[i]);
-      else if (EF2_JOB_FLAGS.count(n)) l.job.push_back(w[i]);
-      else throw std::runtime_error("--batch line " + std::to_string(number) + ": " + w[i] + " is not a flag a line takes "
-                                    "(its input's, and --seed, --steps, --passes, --update, --schedule, --no-churn)");
-    }
-    checkInputFlags(l.input);
-    for (auto& f : commandInput) l.input.push_back(f);
-    l.cif = isCifJob(l.input);
-    if (l.cif) checkCifJobFlags(l.input, l.out, "ef2");
-    else checkNonCifFlags(l.input);
-    lines.push_back(l);
-  }
-  if (lines.empty()) throw std::runtime_error("no folds in " + run.args.option("batch"));
-  FEATURISED = false;
-  EF2_BATCH_FAILED = 0;
-  EF2_BATCH_REPORTED = false;
-  const std::string serve = tempDir();
-  fetch::makeDirs(serve);
-  for (size_t k = 0; k < lines.size(); ++k) BATCH_DIRS.push_back(tempDir());
-  BATCH_DIRS.push_back(serve);
-  // (the server sends each job's output to the job's log, through file descriptor 1: the logs are printed through a
-  // copy of it taken now)
-  FILE* console = fdopen(dup(1), "w");
-  // (the server ends at the last job, every line reported by then; ending sooner it failed - starting up, say - and the
-  // featuriser's thread may still be writing, so its directories stay, as a single fold's do)
-  std::atexit([] {
-    if (!EF2_BATCH_REPORTED) {
-      fprintf(stderr, "Error: the fold stopped before every line of the batch was folded\n");
-      fflush(stdout); fflush(stderr); _exit(1);
-    }
-    for (auto& d : BATCH_DIRS) if (system(("rm -rf " + search::shellQuote(d.substr(0, d.rfind('/')))).c_str())) {}
-    if (EF2_BATCH_FAILED) { fflush(stdout); fflush(stderr); _exit(1); }
-  });
-  const std::string model = run.model;
-  std::thread([lines, extra, serve, console, model] {
-    std::vector<std::string> handed;               // (each job's id, in order)
-    std::thread reporter;
-    std::atomic<bool> allHanded{false};
-    auto jobPath = [&serve](size_t k) { char id[16]; snprintf(id, sizeof id, "%06zu", k); return serve + "/" + id; };
-    const std::string family = lf::input::canonicalFamily("ef2", model);
-    reporter = std::thread([&] {
-      for (size_t k = 0; k < lines.size(); ++k) {
-        const std::string base = jobPath(k);
-        // (a line never handed - its featurisation failed - has no job: the next one is waited for instead)
-        while (!fetch::exists(base + ".done")) {
-          if (fetch::exists(base + ".skipped")) break;
-          usleep(2000);
-        }
-        if (fetch::exists(base + ".skipped")) { unlink((base + ".skipped").c_str()); continue; }
-        if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), console);
-        const int code = atoi(readFile(base + ".done").c_str());
-        if (code != 0) { fprintf(console, "Error (line %zu, %s): the fold exited %d\n", k + 1, lines[k].out.c_str(), code); ++EF2_BATCH_FAILED; }
-        else if (lines[k].cif) {
-          try { lf::input::finalizeAll(BATCH_DIRS[k] + "/job.json", lines[k].out, family); }
-          catch (const std::exception& e) { fprintf(console, "Error (line %zu, %s): %s\n", k + 1, lines[k].out.c_str(), e.what()); ++EF2_BATCH_FAILED; }
-        }
-        fflush(console);
-        unlink((base + ".log").c_str()); unlink((base + ".done").c_str());
-      }
-    });
-    for (size_t k = 0; k < lines.size(); ++k) {
-      const std::string dir = BATCH_DIRS[k], base = jobPath(k);
-      std::vector<std::string> job = lines[k].job;
-      try {
-        std::vector<std::string> inputFlags = lines[k].input;
-        if (lines[k].cif) {
-          std::string lastSeed;
-          for (const auto& f : job) if (flagName(f) == "seed") lastSeed = f;
-          if (!lastSeed.empty()) inputFlags.push_back(lastSeed);
-          std::vector<int> seeds;
-          inputFlags = prepareCifInDir(inputFlags, dir, "ef2", model, extra, &seeds);
-          if (lastSeed.empty() && !seeds.empty()) job.push_back("--seed=" + std::to_string(seeds[0]));
-        }
-        Args a = withAll(inputFlags, extra)(dir);
-        featuriseEsmfold2Into(a, dir);
-      } catch (const std::exception& e) {
-        fprintf(console, "Error (line %zu, %s): %s\n", k + 1, lines[k].out.c_str(), e.what()); fflush(console);
-        ++EF2_BATCH_FAILED;
-        writeText(base + ".skipped", "");
-        continue;
-      }
-      std::string text = dir + "\n--out=" + lines[k].out + "\n";
-      for (auto& f : job) text += f + "\n";
-      writeText(base + ".tmp", text);
-      rename((base + ".tmp").c_str(), (base + ".job").c_str());
-    }
-    reporter.join();
-    FEATURISED = true;
-    EF2_BATCH_REPORTED = true;
-    writeText(serve + "/zzzzzz.tmp", "quit\n");     // (after every job's: the server takes jobs in name order)
-    rename((serve + "/zzzzzz.tmp").c_str(), (serve + "/zzzzzz.job").c_str());
-  }).detach();
-  std::vector<std::string> a = {argv0, "-"};
-  for (auto& f : serverArgs) a.push_back(f);
-  a.push_back("--serve=" + serve);
-  return runFold(fold, a);
-}
-
 static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
-  if (!run.args.option("a3m").empty() && (run.model == "ef2-fast-600m" || run.model == "ef2-fast-300m"))    // (before fetching)
+  manyFoldsChecks(run);
+  const PortSpec& p = portSpec("ef2");
+  if (!run.args.option("server").empty()) return serverClient(run, p);
+  if (!run.args.option("a3m").empty() && readsNoAlignment("ef2", run.model))    // (before fetching)
     throw std::runtime_error(run.model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
-  const bool cifInput = run.args.option("batch").empty() && isCifJob(run.list);
+  const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
+  const bool cifInput = !many && isCifJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, "ef2");
-  else if (run.args.option("batch").empty()) checkNonCifFlags(run.list);
+  else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "ef2");
   const std::string trunk = w.dirs[0];
   // (the experimental tier zeroes the alignment's features and has no MSA encoder: an alignment there is read by
   // nothing, so it was refused above rather than dropped; the released ef2-fast reads its profile, ef2 also encodes it)
   std::vector<std::string> foldArgs = {"--weights=" + trunk};
   if (w.dirs.size() > 1) foldArgs.push_back("--esmc-weights=" + w.dirs[1]);   // (a float32 export carries its tower: none)
-  if (!run.args.option("batch").empty()) {          // (--batch: the server's flags only - a line's own go to its job)
-    if (!run.args.option("out").empty()) throw std::runtime_error("--batch names each fold's output on its line: no --out");
-    for (auto& f : run.foldFlags()) if (flagName(f) != "batch" && !EF2_JOB_FLAGS.count(flagName(f))) foldArgs.push_back(f);
-    std::vector<std::string> extra = {"--weights=" + trunk};
-    for (auto& f : ccdFlag(run)) extra.push_back(f);
-    return ef2Batch(run, foldArgs, extra, fold, argv0);
-  }
-  std::string warm = ef2WarmShape(run.args);
+  std::string warm = many ? "" : ef2WarmShape(run.args);
   if (!warm.empty()) foldArgs.push_back("--warm=" + warm);
   for (auto& f : run.foldFlags()) foldArgs.push_back(f);
   std::vector<std::string> extra = {"--weights=" + trunk};
   for (auto& f : ccdFlag(run)) extra.push_back(f);
+  if (int code = manyFolds(run, p, foldArgs, extra, fold, argv0); code >= 0) return code;
   return runSinglePort(run, "ef2", cifInput, extra, foldArgs, fold, argv0, featuriseEsmfold2Into);
 }
 
-// BioEmu2: its featuriser's flags (bioemu2_export.h) stay out of the fold's command line, which refuses what it does
-// not know
-static const std::set<std::string> BIOEMU2_INPUT = {"mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"};
-
 static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
-  const bool cifInput = isCifJob(run.list);
+  manyFoldsChecks(run);
+  const PortSpec& p = portSpec("bioemu2");
+  if (!run.args.option("server").empty()) return serverClient(run, p);
+  const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
+  const bool cifInput = !many && isCifJob(run.list);
   if (cifInput) checkCifJobFlags(run.list, run.out, "bioemu2");
-  else checkNonCifFlags(run.list);
+  else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "bioemu2");
   std::vector<std::string> foldArgs = {"--weights=" + w.dirs[0]};
   for (auto& f : run.foldFlags()) if (!BIOEMU2_INPUT.count(flagName(f))) foldArgs.push_back(f);
   std::vector<std::string> extra;
   for (auto& f : ccdFlag(run)) extra.push_back(f);
+  if (int code = manyFolds(run, p, foldArgs, extra, fold, argv0); code >= 0) return code;
   // (a steered sampler reads the steering tables, which the featuriser writes only when asked)
-  const std::string sampler = run.args.option("sampler", "edm");
-  if (sampler == "edm_gd" || sampler == "edm_fk" || sampler == "edm_fkc") extra.push_back("--steering");
+  extra = plus(extra, p.lineExtra(run.args));
   return runSinglePort(run, "bioemu2", cifInput, extra, foldArgs, fold, argv0, featuriseBioemu2Into,
                        run.args.option("physicality", "high_quality"));
 }
