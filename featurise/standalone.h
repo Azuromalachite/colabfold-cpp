@@ -34,6 +34,7 @@
 #include "bioemu2_export.h"
 #include "fetch.h"
 #include "rank.h"
+#include "species_pairing.h"
 
 namespace lf {
 
@@ -47,7 +48,38 @@ inline void writeText(const std::string& path, const std::string& text) {
   fclose(f);
 }
 
-inline void featuriseAf3Into(const Args& args, const std::string& dir) {
+// --pair-by=species|taxid with one --a3m a chain: AlphaFold-Multimer's pairing (species_pairing.h) builds each chain's
+// paired and unpaired rows, written beside the input as pair.<n>.paired.a3m / pair.<n>.unpaired.a3m, and the featuriser
+// reads them as --paired-a3m and --a3m - the same path a caller who paired them by hand takes
+inline Args withPairing(const Args& args, const std::string& dir) {
+  const std::string key = args.option("pair-by");
+  if (key.empty()) return args;
+  if (!args.option("paired-a3m").empty()) throw std::runtime_error("--pair-by makes the paired rows: give it no --paired-a3m");
+  const auto paths = splitNonEmpty(args.option("a3m"), ',');
+  if (paths.size() < 2) throw std::runtime_error("--pair-by pairs one alignment a chain: give --a3m=<a.a3m>,<b.a3m>,...");
+  std::vector<std::string> texts;
+  for (auto& p : paths) texts.push_back(readFile(trimWs(p)));
+  const pairing::Paired paired = pairing::pairBySpecies(texts, key);
+  fetch::makeDirs(dir);
+  std::string a3m, pairedA3m;
+  for (size_t c = 0; c < paths.size(); ++c) {
+    const std::string stem = dir + "/pair." + std::to_string(c + 1);
+    writeText(stem + ".paired.a3m", paired.paired[c]);
+    writeText(stem + ".unpaired.a3m", paired.unpaired[c]);
+    a3m += (c ? "," : "") + stem + ".unpaired.a3m";
+    pairedA3m += (c ? "," : "") + stem + ".paired.a3m";
+  }
+  std::vector<std::string> list;
+  for (auto& f : args.list)
+    if (f.compare(0, 6, "--a3m=") != 0 && f.compare(0, 10, "--pair-by=") != 0) list.push_back(f);
+  list.push_back("--a3m=" + a3m);
+  list.push_back("--paired-a3m=" + pairedA3m);
+  printf("paired by %s: %zu rows across %zu chains (AlphaFold-Multimer's pairing)\n", key.c_str(), paired.pairs, paths.size());
+  return Args(list);
+}
+
+inline void featuriseAf3Into(const Args& given, const std::string& dir) {
+  const Args args = withPairing(given, dir);
   Af3Export out = exportAf3(args);
   for (auto& line : out.said) printf("%s\n", line.c_str());
   fetch::makeDirs(dir);
@@ -64,7 +96,8 @@ inline void featuriseAf3Into(const Args& args, const std::string& dir) {
   fflush(stdout);
 }
 
-inline void featuriseAf2Into(const Args& args, const std::string& dir) {
+inline void featuriseAf2Into(const Args& given, const std::string& dir) {
+  const Args args = withPairing(given, dir);
   Af2Export out = exportAf2(args);
   fetch::makeDirs(dir);
   if (!out.searchA3m.empty()) writeText(dir + "/search.a3m", out.searchA3m);
@@ -83,7 +116,8 @@ inline void featuriseEsmfold2Into(const Args& args, const std::string& dir) {
   fflush(stdout);
 }
 
-inline void featuriseBioemu2Into(const Args& args, const std::string& dir) {
+inline void featuriseBioemu2Into(const Args& given, const std::string& dir) {
+  const Args args = withPairing(given, dir);
   Bioemu2Export out = exportBioemu2(args);
   fetch::makeDirs(dir);
   writeText(dir + "/pdb.template", out.pdb);                     // (BEFORE the entries: model.idx releases a waiting fold)
@@ -98,7 +132,7 @@ namespace standalone {
 
 // the flags only a featuriser reads (cpp/featurise/*_export.h's args.option/has), which a port's own parser refuses
 inline const std::set<std::string>& inputFlags() {
-  static const std::set<std::string> s = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template",
+  static const std::set<std::string> s = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "search-templates", "template",
                                           "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa",
                                           "max-extra", "msa-mask", "template-pad", "no-span-chains", "ccd", "contacts",
                                           "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out",

@@ -28,7 +28,7 @@ struct TempDirGuard {
 };
 
 static const std::set<std::string>& cifDisallowedFlags() {
-  static const std::set<std::string> s = {"sequence", "a3m", "paired-a3m", "search", "search-templates",
+  static const std::set<std::string> s = {"sequence", "a3m", "paired-a3m", "pair-by", "search", "search-templates",
                                           "template", "template-search-chains", "kinds", "ligands", "smiles", "modify"};
   return s;
 }
@@ -169,6 +169,8 @@ ALIGNMENT (none by default: single sequence)
                            https://api.colabfold.com - your own, for one
   --a3m=<a.a3m>[,<b.a3m>]  one alignment per protein chain
   --paired-a3m=<...>       a complex's paired rows
+  --pair-by=species|taxid  ...or pair them from one --a3m a chain, as AlphaFold-Multimer does: rows from one
+                           organism, labelled by a UniRef100 header's RepID mnemonic (species) or its TaxID
   --max-msa=1024           the rows a trunk pass reads, drawn afresh each pass (some models read more: af3/README.md)
 
 TEMPLATES (up to four slots)
@@ -282,6 +284,8 @@ ALIGNMENT (none by default: single sequence)
   --msa-server=<url>       the MMseqs2 server --search asks, in place of https://api.colabfold.com
   --a3m=<a.a3m>[,<b.a3m>]  one alignment per chain
   --paired-a3m=<...>       a complex's paired rows
+  --pair-by=species|taxid  ...or pair them from one --a3m a chain, as AlphaFold-Multimer does: rows from one
+                           organism, labelled by a UniRef100 header's RepID mnemonic (species) or its TaxID
   --max-msa=512            cluster centres
   --max-extra=1024         extra rows
   --seed=N                 seeds which rows are sampled (the first of the job's modelSeeds, else 0)
@@ -430,6 +434,8 @@ INPUT
   --sequence=<A>:<B>       protein chains, joined by ':'
   --a3m=<a.a3m>[,<b.a3m>]  an alignment: one merged over the protein chains, or one a protein chain
   --paired-a3m=<...>       ...and the paired rows of a complex, the same way
+  --pair-by=species|taxid  ...or pair them from one --a3m a chain, as AlphaFold-Multimer does: rows from one
+                           organism, labelled by a UniRef100 header's RepID mnemonic (species) or its TaxID
   --ccd=<components.cif>   read CCD components from this local dictionary instead of the RCSB
   --ccd-dir=<dir>          where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)
   (no templates and no search: bring an alignment with --a3m or in the job)
@@ -1110,14 +1116,14 @@ static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
 // the input flags each port's featuriser reads (cpp/featurise/<port>_export.h): any other input flag is refused by
 // name rather than dropped - a template handed to ESMFold2 must not fold as though it were not there
 static const std::set<std::string>& readsInput(const std::string& port) {
-  static const std::set<std::string> AF3 = {"job", "sequence", "a3m", "paired-a3m", "search", "search-templates", "template",
+  static const std::set<std::string> AF3 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "search-templates", "template",
                                             "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa", "no-span-chains", "ccd",
                                             "contacts", "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out",
                                             "max-template-date", "prepared"};   // (contacts: helico's alone - af3_export.h refuses the rest)
-  static const std::set<std::string> AF2 = {"job", "sequence", "a3m", "paired-a3m", "search", "template", "template-search-chains",
+  static const std::set<std::string> AF2 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "template", "template-search-chains",
                                             "max-msa", "max-extra", "msa-mask", "template-pad", "ccd", "max-template-date", "prepared"};
   static const std::set<std::string> EF2 = {"job", "sequence", "a3m", "kinds", "ligands", "smiles", "modify", "ccd", "max-msa", "prepared"};
-  static const std::set<std::string> BIOEMU2 = {"job", "sequence", "a3m", "paired-a3m", "ccd", "max-msa", "physicality", "prepared"};
+  static const std::set<std::string> BIOEMU2 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "ccd", "max-msa", "physicality", "prepared"};
   return port == "af3" ? AF3 : port == "af2" ? AF2 : port == "bioemu2" ? BIOEMU2 : EF2;
 }
 
