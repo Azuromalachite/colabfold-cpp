@@ -50,12 +50,14 @@ namespace lf::fetch {
 // featurise/check_blob_pins.py holds the table to Hugging Face: each file (and companion) the same bytes at the
 // revision as at its `since` - run it after moving either.
 inline const std::string AF3_ANY_MODEL = "https://huggingface.co/sokrypton/af3-any-model/resolve/";
-inline const std::string AF3_ANY_MODEL_REVISION = "e469ca1e7cb5c2fe0a86d80aeb873b2f4ded5438";
+inline const std::string AF3_ANY_MODEL_REVISION = "e576f94acc4282f6ef868fc6a08ff54b5293cd6a";
 inline const std::string AF3_ANY_MODEL_R2 = "98f787eacd6e49cdba88e044622773a8702f03fe";   // (a blob with no .source)
 struct BlobEntry { std::string name, file, since, companion = ""; };   // (companion: a file beside it, fetched with it)
 inline const std::vector<BlobEntry>& blobTable() {
   static const std::string r2 = AF3_ANY_MODEL_R2, r3 = "e9da26e648c80d7127d4fe31cd41deb288eb2c3a",
-                           boltzDn = "ba282d31e471ec044458e8653dcbbe22150ff346",
+                           // boltz2 with Boltz's DN rows (ba282d31) and, after every one of its records, Boltz-2's
+                           // affinity head (af3/src/affinity.cuh)
+                           boltzAffinity = "e576f94acc4282f6ef868fc6a08ff54b5293cd6a",
                            // chai1 with the trunk half of its restraint columns, for a job's pocket and contact
                            // constraints (af3-any-model PR #11; every r3 tensor unchanged, af3/src/constraints.cuh)
                            chaiRestraints = "409646dfb573f2b008a2c96537cf2d5aca82908a",
@@ -80,7 +82,7 @@ inline const std::vector<BlobEntry>& blobTable() {
   static const std::vector<BlobEntry> t = {
     {"af3", "alphafold3/af3.int8.bin.zst", r2},     // (Google DeepMind's: academic, non-commercial use, terms first)
     {"chai1", "chai1/chai1.int8.bin.zst", chaiRestraints},
-    {"boltz2", "boltz2/boltz2.int8.bin.zst", boltzDn},       // (Boltz's DN rows, the DNA unknown)
+    {"boltz2", "boltz2/boltz2.int8.bin.zst", boltzAffinity},
     {"protenix2", "protenix/protenix2.int8.bin.zst", r2},
     {"intellifold2", "intellifold2/intellifold2.int8.bin.zst", r2},
     {"rosettafold3", "rosettafold3/rosettafold3.int8.bin.zst", rf3Absent},   // (its absent s_inputs rows)

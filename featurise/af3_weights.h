@@ -283,6 +283,64 @@ inline void pairformerBlockWeights(Walk& w, const std::string& p, long long inde
   at(t + "transition1", "single_transition/transition1/weights"); at(t + "transition2", "single_transition/transition2/weights");
 }
 
+// Boltz-2's affinity head: two ensembles of a pair-only pairformer stack, each block's tensors stacked along the
+// leading axis of its own layer-stack root - colabfold-jax's converters/boltz2.py map_affinity, from boltz2_aff.ckpt
+// (`convert --model boltz2 --affinity-checkpoint`). Its pair blocks keep the trunk's incoming a/b order, so they run
+// on the trunk's own pair kernels.
+const std::string AFFINITY_STACK1 = "diffuser/affinity/__layer_stack_no_per_layer/affinity_pairformer";
+const std::string AFFINITY_STACK2 = "diffuser/affinity2/__layer_stack_no_per_layer/affinity_pairformer";
+
+inline bool hasAffinity(const Shapes& S) {
+  return S.has(AFFINITY_STACK1 + "/triangle_multiplication_outgoing/projection/weights");
+}
+
+// one ensemble: the stack (pairTrack per block: tri-mul out/in, the two triangle attentions, the pair
+// transition), the conditioner it opens with, and the readout it ends on
+inline void affinityModuleWeights(Walk& w, const std::string& p, const std::string& scope, const std::string& stack) {
+  auto M = [&](const std::string& path, const std::string& leaf) { w.whole(p + path, scope + "/" + leaf); };
+  const auto& ln = w.S.dims(stack + "/triangle_multiplication_outgoing/left_norm_input/scale");
+  const auto& in1 = w.S.dims(scope + "/s_to_z_prod_in1/weights");
+  long long blocks = ln[0];
+  w.num(p + ".pairChannels", ln[1]);
+  if (in1[1] != ln[1]) throw std::runtime_error(p + ": s_to_z must project single onto the pair width");
+  w.num(p + ".singleChannels", in1[0]);
+  w.num(p + ".blocks", blocks);
+  for (long long i = 0; i < blocks; ++i) pairTrack(w, p + ".pf." + std::to_string(i), stack, i);
+  M(".boundaries", "boundaries");                       // 63 learned-free bin edges, 2..22 A, equidistant
+  M(".distBinEmbed", "dist_bin_pairwise_embed/weights");
+  M(".sToZIn1", "s_to_z_prod_in1/weights");
+  M(".sToZIn2", "s_to_z_prod_in2/weights");
+  M(".zLinear", "z_linear/weights");
+  M(".zNormScale", "z_norm/scale");
+  M(".zNormOffset", "z_norm/offset");
+  M(".condNormScale", "pairwise_conditioner/init_norm/scale");       // over cat[z, distogram]: 256 wide
+  M(".condNormOffset", "pairwise_conditioner/init_norm/offset");
+  M(".condProj", "pairwise_conditioner/init_proj/weights");           // 256 -> 128, no bias
+  for (int t = 0; t < 2; ++t) {                                       // transition()'s own names, residual included
+    std::string t1 = std::to_string(t), q = ".cond" + t1;
+    M(q + ".inputLayerNormScale", "pairwise_conditioner/transitions." + t1 + "/input_layer_norm/scale");
+    M(q + ".inputLayerNormOffset", "pairwise_conditioner/transitions." + t1 + "/input_layer_norm/offset");
+    M(q + ".transition1", "pairwise_conditioner/transitions." + t1 + "/transition1/weights");
+    M(q + ".transition2", "pairwise_conditioner/transitions." + t1 + "/transition2/weights");
+  }
+  const std::string h = "affinity_heads/";
+  M(".outMlp0", h + "out_mlp0/weights");  M(".outMlp0Bias", h + "out_mlp0/bias");
+  M(".outMlp1", h + "out_mlp2/weights");  M(".outMlp1Bias", h + "out_mlp2/bias");
+  const int layers[3] = { 0, 2, 4 };
+  for (int k = 0; k < 3; ++k) {
+    std::string n = std::to_string(layers[k]), v = ".predValue" + std::to_string(k), s = ".predScore" + std::to_string(k);
+    M(v, h + "pred_value_" + n + "/weights");  M(v + "Bias", h + "pred_value_" + n + "/bias");
+    M(s, h + "pred_score_" + n + "/weights");  M(s + "Bias", h + "pred_score_" + n + "/bias");
+  }
+  M(".logitsBinary", h + "logits_binary/weights");
+  M(".logitsBinaryBias", h + "logits_binary/bias");
+}
+
+inline void affinityWeights(Walk& w, const std::string& p) {
+  affinityModuleWeights(w, p + ".m1", "diffuser/affinity/affinity_module1", AFFINITY_STACK1);
+  affinityModuleWeights(w, p + ".m2", "diffuser/affinity2/affinity_module2", AFFINITY_STACK2);
+}
+
 inline void distogramWeights(Walk& w, const std::string& p, const Dialect& d) {
   std::string name = "diffuser/distogram_head/half_logits/weights", biasName = "diffuser/distogram_head/half_logits/bias";
   const auto& shape = w.S.dims(name);
@@ -762,6 +820,9 @@ inline std::vector<std::string> af3WeightLines(const std::string& family, const 
   } else {
     confidenceWeights(w, "confidence");
   }
+  // (boltz2's affinity head is optional: a bundle built without it folds exactly as before, and --affinity says so)
+  if (family == "boltz2" && hasAffinity(shapes)) affinityWeights(w, "affinity");
+  else w.flag("affinity.absent", true);
   targetFeatureWeights(w, "targetFeat", d);
   atomReference(w, "atomReference");
   return w.lines;

@@ -16,6 +16,7 @@
 
 #include "af3_extras.h"
 #include "af3_weights.h"     // (dialectNamed: a family's own msaDepth)
+#include "boltz_affinity.h"
 #include "ccd.h"
 #include "entries.h"
 #include "featurise.h"
@@ -26,6 +27,7 @@
 #include "job.h"
 #include "msa.h"
 #include "pdb.h"
+#include "smiles_standardise.h"
 #include "tables.h"
 #include "search.h"
 #include "templates.h"
@@ -838,6 +840,20 @@ inline Af3Export exportAf3(const Args& args) {
   // the components: the request's (the page's own resolution), then --ligands / --modify
   FeaturiseOptions o;
   std::string kinds = args.option("kinds");
+  // Boltz-2 standardises an affinity binder's SMILES (smiles_standardise.h) before both of its passes, so its charges,
+  // hydrogens and atom names are the standardised molecule's: the binder is --affinity=<chain> on the first featurisation
+  // and --affinity-binder=<chain> on the second, ligand k being chain polymers + k + 1
+  const std::string binderChain = !args.option("affinity-binder").empty() ? args.option("affinity-binder") : args.option("affinity");
+  const int binderLigand = familyName == "boltz2" && !binderChain.empty()
+      ? affinityChainAsym(binderChain) - (int)splitNonEmpty(sequence, ':').size() - 1 : -1;
+  auto smilesLigand = [&](std::string smiles, const std::string& code) {
+    if ((int)o.ligands.size() == binderLigand) {
+      const std::string written = smiles;
+      smiles = chem::standardisedSmiles(smiles);
+      if (smiles != written) out.said.push_back("affinity: the binder standardised as Boltz-2 does, " + written + " -> " + smiles);
+    }
+    o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(smiles, code)) : chem::smilesComponent(smiles, code));
+  };
   if (haveJob) {
     for (auto& l : request.ligands) {
       if (l.kind == LigandRef::Code) o.ligands.push_back(components.get(l.code));
@@ -846,7 +862,7 @@ inline Af3Export exportAf3(const Args& args) {
         for (auto& c : l.codes) parts.push_back(components.get(c));
         o.ligands.push_back(ligandChain(parts));
       } else {
-        o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code)) : chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code));
+        smilesLigand(l.smiles, l.code.empty() ? "LIG" : l.code);
       }
     }
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
@@ -862,7 +878,7 @@ inline Af3Export exportAf3(const Args& args) {
     for (auto& s : list) {        // nameSmilesLigands: one name a distinct SMILES
       size_t at = std::find(seen.begin(), seen.end(), s) - seen.begin();
       if (at == seen.size()) seen.push_back(s);
-      o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(s, ligandName(at))) : chem::smilesComponent(s, ligandName(at)));
+      smilesLigand(s, ligandName(at));
     }
   }
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {
@@ -1008,6 +1024,24 @@ inline Af3Export exportAf3(const Args& args) {
   for (auto& k : msaColumnKinds) if (k != "protein") o.msaCoversNucleic = true;
   o.wideTokens = args.has("wide-tokens");
   Batch batch = featuriseProtein(sequence, o);
+  // Boltz-2's affinity pass: the first fold's best structure cropped around the binder, before any MSA rows are built
+  // (boltz_affinity.h), and no templates (Boltz replaces them with empty ones there)
+  const bool affinity = !args.option("affinity-coords").empty();
+  if (affinity != !args.option("affinity-binder").empty())
+    throw std::runtime_error("--affinity-coords and --affinity-binder go together");
+  int affinityAsym = 0;
+  if (affinity) {
+    if (familyName != "boltz2") throw std::runtime_error("only boltz2 predicts affinity (--affinity)");
+    if (!args.option("template").empty() || args.has("search-templates") || !args.option("template-search-chains").empty())
+      throw std::runtime_error("Boltz-2's affinity pass folds without templates: give it none");
+    affinityAsym = affinityChainAsym(args.option("affinity-binder"));
+    const int before = batch.tokens;
+    cropBatch(batch, boltzAffinityCrop(batch, readAffinityCoords(args.option("affinity-coords")), affinityAsym),
+              o.paddedAtomKeys, o.qblockAtomKeys);
+    out.said.push_back("affinity: " + std::to_string(batch.tokens) + " of " + std::to_string(before) + " tokens around chain " +
+                       args.option("affinity-binder") + ", " + std::to_string(batch.atomCount) + " atoms");
+    for (auto& list : jobTemplates) list.clear();
+  }
   // chai-1: with no alignment, or one holding nothing but each chain's query (ColabFold ebbd90d), an all-gap one; with
   // one, its own profile, single-sequence context and row deduplication (chai_msa.h)
   // Boltz-2 (and IntelliFold-2, its fork): their own MSA rows - and Boltz-2's per-cell msa_paired - as genuine Boltz-2 and
@@ -1199,6 +1233,13 @@ inline Af3Export exportAf3(const Args& args) {
   const auto sequencePositions = batch.residueIndex;
   batch.residueIndex = numberedResidues(batch, numbering.model);
   addBatch(E, batch, !D.chaiTokenEmbedding);
+  if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
+    std::vector<int> binder(batch.tokens, 0);
+    for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;
+    E.i("batch.affinityBinder", binder);
+    E.t("batch.affinityProfile", affinityProfile(batch));
+    E.m("batch.method", 4);
+  }
   E.i("batch.outputAsymId", batch.outputAsymId);
   if (D.chaiTokenEmbedding) addEsm2Inputs(E, batch, o);
   E.i("batch.contactClasses", af3ContactClasses(batch));

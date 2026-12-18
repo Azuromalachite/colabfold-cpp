@@ -20,6 +20,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <climits>
+#include <sstream>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -85,6 +87,24 @@ inline void featuriseAf3Into(const Args& given, const std::string& dir) {
   fetch::makeDirs(dir);
   if (!out.pdb.empty()) writeText(dir + "/template.pdb", out.pdb);
   writeText(dir + "/components.txt", out.components);   // (always: a served job's directory is reused)
+  // --affinity (boltz2): what featurising this input again needs, for Boltz-2's affinity pass (featuriseAffinityPass) - the
+  // working directory first, then this featurisation's own flags, but for its output directory and its templates (Boltz's
+  // pass folds without them). Read by whichever process folds the directory: the command, a resident server, a batch
+  if (!args.option("affinity").empty() && args.option("affinity-coords").empty()) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd)) throw std::runtime_error("--affinity: cannot read the working directory");
+    std::string text = std::string(cwd) + "\n";
+    for (auto& f : args.list) {
+      if (f.compare(0, 2, "--") != 0) continue;
+      const std::string n = f.substr(2, f.find('=') == std::string::npos ? std::string::npos : f.find('=') - 2);
+      if (n == "template" || n == "search-templates" || n == "template-search-chains") continue;
+      if (f.find('\n') != std::string::npos) throw std::runtime_error("--affinity: a flag holds a line break: " + n);
+      text += f + "\n";
+    }
+    writeText(dir + "/affinity.args", text);
+  } else if (args.option("affinity-coords").empty()) {
+    std::remove((dir + "/affinity.args").c_str());       // (a served job's directory is reused)
+  }
   if (!out.searchA3m.empty()) writeText(dir + "/search.a3m", out.searchA3m);
   if (out.searchBlocks) {
     if (out.searchHasPaired) writeText(dir + "/search.paired.a3m", out.searchPaired);
@@ -94,6 +114,48 @@ inline void featuriseAf3Into(const Args& given, const std::string& dir) {
   out.entries.write(dir);
   printf("%zu entries, %.0f MiB, tokens %d\n", out.entries.list.size(), out.entries.words() * 4 / 1048576.0, out.tokens);
   fflush(stdout);
+}
+
+// Boltz-2's affinity pass (boltz_affinity.h): the input folded in `first` featurised again into first/affinity, cropped
+// around `binder` from the first fold's best sample (`coords`), with the flags its featurisation recorded (affinity.args),
+// the search it saved in place of a new one, and no templates. Returns the directory; with no `coords`, only checks.
+inline std::string featuriseAffinityPass(const std::string& first, const std::string& coords, const std::string& binder) {
+  const std::string record = first + "/affinity.args";
+  if (!fetch::exists(record))
+    throw std::runtime_error("--affinity: " + first + " was featurised without --affinity=" + binder + " (af3-featurise takes "
+                             "the flag too: it standardises the binder's SMILES and records how to featurise the input again)");
+  auto absolute = [](const std::string& p) {
+    char buf[PATH_MAX];
+    if (!realpath(p.c_str(), buf)) throw std::runtime_error("--affinity: cannot resolve " + p);
+    return std::string(buf);
+  };
+  const std::string firstAbs = absolute(first), dir = firstAbs + "/affinity";
+  std::istringstream in(readFile(record));
+  std::string cwd; std::getline(in, cwd);
+  const bool searched = fetch::exists(firstAbs + "/search.a3m") || fetch::exists(firstAbs + "/search.unpaired.a3m");
+  std::vector<std::string> flags = {dir};
+  std::string recorded;
+  for (std::string f; std::getline(in, f);) {
+    if (f.empty()) continue;
+    if (!f.compare(0, 11, "--affinity=")) { recorded = f.substr(11); continue; }
+    if (f == "--search" && searched) continue;
+    flags.push_back(f);
+  }
+  if (recorded != binder)
+    throw std::runtime_error("--affinity=" + binder + ": " + first + " was featurised for --affinity=" + recorded);
+  if (coords.empty()) return "";       // (the check alone)
+  const std::string coordsAbs = absolute(coords);
+  if (searched) flags.push_back("--searched=" + firstAbs);
+  flags.push_back("--affinity-coords=" + coordsAbs);
+  flags.push_back("--affinity-binder=" + binder);
+  // (its relative paths are the first featurisation's: read from its working directory, and this process's restored)
+  char here[4096];
+  if (!getcwd(here, sizeof here)) throw std::runtime_error("--affinity: cannot read the working directory");
+  const bool move = cwd != here;
+  if (move && chdir(cwd.c_str()) != 0) throw std::runtime_error("--affinity: cannot enter " + cwd + ", where " + first + " was featurised");
+  struct Back { bool on; const char* to; ~Back() { if (on && chdir(to) != 0) { perror("chdir"); std::abort(); } } } back{move, here};
+  featuriseAf3Into(Args(flags), dir);
+  return dir;
 }
 
 inline void featuriseAf2Into(const Args& given, const std::string& dir) {

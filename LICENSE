@@ -13,6 +13,11 @@ This covers this repository's own code. Third-party code keeps its own licence:
   Naoaki Okazaki); the notice is in each file.
 - cpp/featurise/jsmath.h: derived from fdlibm 5.3 by way of V8; Sun Microsystems'
   fdlibm notice is reproduced in the file.
+- featurise/smiles_standardise.h: a port of Boltz's standardize() (MIT, Copyright (c) 2024
+  Jeremy Wohlwend, Gabriele Corso, Saro Passaro), the ChEMBL structure pipeline (MIT,
+  Copyright (c) 2019 Greg Landrum) and RDKit's MolStandardize and SMILES writer (BSD
+  3-Clause, Copyright (c) 2006-2015 Rational Discovery LLC, Greg Landrum, Julie Penzotti
+  and others); the three notices are reproduced in the file.
 - fixtures/af3-jobs/: AlphaFold 3's example jobs, Apache 2.0 (Google DeepMind);
   see fixtures/af3-jobs/LICENSE.
 

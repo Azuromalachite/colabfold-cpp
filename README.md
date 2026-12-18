@@ -115,6 +115,15 @@ c++ -std=c++17 -O2 -ffp-contract=off featurise/bioemu2_physicality_test.cpp -o /
 node --js-float16array featurise/bioemu2_physicality_test.mjs /path/to/localfold/js /tmp/bioemu2_physicality_test
 ```
 
+Boltz-2's affinity binder SMILES standardisation (`featurise/smiles_standardise.h`), held string for string to
+genuine Boltz-2's `standardize()` over 11,560 SMILES (`featurise/smiles_standardise_corpus.py` regenerates the corpus
+with Boltz installed; about four minutes):
+
+```sh
+c++ -std=c++17 -O2 -ffp-contract=off featurise/smiles_standardise_test.cpp -o /tmp/smiles_standardise_test -lz
+/tmp/smiles_standardise_test featurise/fixtures/boltz2_standardise.tsv.gz
+```
+
 The Node command is a differential test against LocalFold's unchanged reference.
 Node 22 needs `--js-float16array`; Node 26 and newer need no such flag. The native
 production path does not require Node.
