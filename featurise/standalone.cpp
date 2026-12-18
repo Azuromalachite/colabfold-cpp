@@ -309,9 +309,8 @@ FOLD
   --out=<path>             fold.pdb by default
   --recycles=N             N+1 passes (3)
 {dropout}  --tolerance=<A>          stop early once a pass moves the structure less than this
-  --defaults               Default monomer settings use 3 recycles, 512 rows (508 with templates) and
-                           5,120 extra (models 1, 3, 4) or 1,024; multimer v3 20 recycles stopping at 0.5 A, 508
-                           rows and 2,048 extra (models 1-3) or 1,152
+  --defaults               ColabFold 1.6.3's settings where unset: monomer 3 recycles, 512 rows (508 with a
+                           template, models 1 and 2) and 5,120 extra; multimer v3 20 recycles stopping at 0.5 A, 508 rows and 2,048 extra
   --frames=<dir>           each pass as it lands: pass-PP-of-NN.pdb and .json, pae-PP-of-NN.u8,
                            contacts-PP-of-NN.u8
   --relax                  AlphaFold 2's amber relax on the fold: <stem>_relaxed.pdb beside it

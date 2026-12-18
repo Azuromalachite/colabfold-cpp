@@ -36,20 +36,23 @@ inline bool nativeRunSettings(const std::string& dialect, RunDefaults& d) {
   return false;
 }
 // cf-af2 --defaults: what ColabFold 1.6.3's colabfold_batch folds a model with when nothing is set - its None recycles
-// and tolerance left to the model's config (colabfold/alphafold/models.py), and alphafold/model/config.py's own depths:
+// and tolerance left to the model's config (colabfold/alphafold/models.py), and the depths of the config it RUNS, which
+// is not always the model's own: load_models_and_params compiles model 3 (and model 1 with templates) and swaps every
+// other model's weights into one of those, and predict_structure processes a monomer's features once, with the first
+// model's runner. So every model folds at a compiled one's depths:
 //   model_N_ptm          num_recycle 3, recycle_early_stop_tolerance 0 (off); max_msa_clusters 512, max_extra_msa 5120
-//                        for models 1, 3 and 4 (CONFIG_DIFFS) and the base 1024 for 2 and 5 (with a template ColabFold
-//                        takes models 1 and 2 to 508 clusters, batch.py's pad_msa_clusters - see af2MsaLimit)
-//   model_N_multimer_v3  num_recycle 20, recycle_early_stop_tolerance 0.5; num_msa 508, num_extra_msa 2048 for 1-3 and
-//                        1152 for 4 and 5
+//                        for all five (model_3_ptm's and model_1_ptm's: config.py's 1024 for 2 and 5 is never run; with a
+//                        template ColabFold takes models 1 and 2 to 508 clusters, batch.py's pad_msa_clusters - see
+//                        af2MsaLimit)
+//   model_N_multimer_v3  num_recycle 20, recycle_early_stop_tolerance 0.5; num_msa 508, num_extra_msa 2048 for all five
+//                        (model_3_multimer_v3's: config.py's 1152 for 4 and 5 is never run)
 // ColabFold folds all five models of a family and ranks them; cf-af2 folds the one --model names
 struct Af2RunDefaults { int recycles; double tolerance; int maxMsa, maxExtra; };
 inline bool af2RunSettings(const std::string& model, Af2RunDefaults& d) {
   if (model.size() < 9 || model.compare(0, 6, "model_") || model[6] < '1' || model[6] > '5' || model[7] != '_') return false;
-  const int k = model[6] - '0';
   const std::string kind = model.substr(8);
-  if (kind == "ptm") { d = {3, 0.0, 512, k == 2 || k == 5 ? 1024 : 5120}; return true; }
-  if (kind == "multimer_v3") { d = {20, 0.5, 508, k >= 4 ? 1152 : 2048}; return true; }
+  if (kind == "ptm") { d = {3, 0.0, 512, 5120}; return true; }
+  if (kind == "multimer_v3") { d = {20, 0.5, 508, 2048}; return true; }
   return false;
 }
 
