@@ -332,6 +332,12 @@ inline void checkAf2Bonds(const Expanded& request, const Json& job) {
 
 constexpr size_t AF2_MAX_TEMPLATES = 4;
 
+// ColabFold reserves all four template rows even for one template. --max-msa is the
+// number of cluster centres requested by the caller and takes precedence.
+inline int af2MsaLimit(const Args& args, bool templated) {
+  return (int)jsNumberOf(args.option("max-msa", templated && args.has("defaults") ? "508" : "512"));
+}
+
 inline std::vector<std::string> af2TemplateSpecs(const Args& args) {
   const std::string text = args.option("template");
   // af2-featurise also calls this exporter directly, without the standalone CLI's duplicate-flag check.
@@ -480,7 +486,8 @@ inline Af2Export exportAf2(const Args& args) {
     o.chainSequences = chains;
   }
   o.recycles = (int)jsNumberOf(args.option("recycles", "3"));
-  o.maxMsa = (int)jsNumberOf(args.option("max-msa", "512"));
+  const size_t slotCount = std::max({specs.size(), jobTemplates.size(), size_t(!searchChains.empty())});
+  o.maxMsa = af2MsaLimit(args, slotCount != 0);
   o.maxExtra = (int)jsNumberOf(args.option("max-extra", "1024"));
   if (dropout) {
     o.seed = seed < 0 ? jobSeed : seed;
@@ -522,7 +529,6 @@ inline Af2Export exportAf2(const Args& args) {
   const std::string templatePad = args.option("template-pad", "zero");
   if (templatePad != "gap" && templatePad != "zero") throw std::runtime_error("--template-pad is gap or zero, not " + templatePad);
   if (!searchChains.empty() && !searched) throw std::runtime_error("--template-search-chains needs --search: the hits come from that search");
-  const size_t slotCount = std::max({specs.size(), jobTemplates.size(), size_t(!searchChains.empty())});
   if (slotCount) {
     std::vector<int> offsets;
     std::string joined;

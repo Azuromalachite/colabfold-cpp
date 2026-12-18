@@ -309,7 +309,7 @@ FOLD
   --out=<path>             fold.pdb by default
   --recycles=N             N+1 passes (3)
 {dropout}  --tolerance=<A>          stop early once a pass moves the structure less than this
-  --defaults               ColabFold 1.6.3's settings for the model where unset: monomer 3 recycles, 512 rows and
+  --defaults               Default monomer settings use 3 recycles, 512 rows (508 with templates) and
                            5,120 extra (models 1, 3, 4) or 1,024; multimer v3 20 recycles stopping at 0.5 A, 508
                            rows and 2,048 extra (models 1-3) or 1,152
   --frames=<dir>           each pass as it lands: pass-PP-of-NN.pdb and .json, pae-PP-of-NN.u8,
@@ -1050,15 +1050,16 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (run.args.has("defaults")) {
     Af2RunDefaults d;
     if (!af2RunSettings(run.model, d)) throw std::runtime_error("--defaults: no run settings recorded for " + run.model);
-    std::vector<std::string> list;
-    for (auto& a : run.list) if (a != "--defaults") list.push_back(a);
+    auto& list = run.list;
     auto unset = [&](const char* n) { return run.args.option(n).empty(); };
     char tol[32]; snprintf(tol, sizeof tol, "%g", d.tolerance);
     if (unset("recycles")) list.push_back("--recycles=" + std::to_string(d.recycles));
     if (unset("tolerance") && d.tolerance > 0) list.push_back(std::string("--tolerance=") + tol);
-    if (unset("max-msa")) list.push_back("--max-msa=" + std::to_string(d.maxMsa));
+    // Monomer 1/2: only the exporter knows which jobs in a batch carry templates.
+    if (unset("max-msa") && run.model != "model_1_ptm" && run.model != "model_2_ptm")
+      list.push_back("--max-msa=" + std::to_string(d.maxMsa));
     if (unset("max-extra")) list.push_back("--max-extra=" + std::to_string(d.maxExtra));
-    run.list = list; run.args = Args(run.list);
+    run.args = Args(run.list);
   }
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && isCifJob(run.list);
@@ -1070,7 +1071,7 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
   std::string warm = many ? "" : af2WarmShape(run.args);
   if (!warm.empty()) foldArgs.push_back("--warm=" + warm);
   // The exporter resolves --seed (including the job's modelSeeds fallback) once for both the alignment and dropout.
-  for (auto& f : run.foldFlags({"recycles"})) if (flagName(f) != "seed") foldArgs.push_back(f);
+  for (auto& f : run.foldFlags({"recycles"})) if (flagName(f) != "seed" && f != "--defaults") foldArgs.push_back(f);
   std::vector<std::string> extra = {"--weights=" + bundle};
   for (auto& f : ccdFlag(run)) extra.push_back(f);
   if (int code = manyFolds(run, p, foldArgs, extra, fold, argv0); code >= 0) return code;

@@ -39,7 +39,7 @@ inline bool nativeRunSettings(const std::string& dialect, RunDefaults& d) {
 // and tolerance left to the model's config (colabfold/alphafold/models.py), and alphafold/model/config.py's own depths:
 //   model_N_ptm          num_recycle 3, recycle_early_stop_tolerance 0 (off); max_msa_clusters 512, max_extra_msa 5120
 //                        for models 1, 3 and 4 (CONFIG_DIFFS) and the base 1024 for 2 and 5 (with a template ColabFold
-//                        takes models 1 and 2 to 508 clusters, batch.py's pad_msa_clusters - not reproduced here)
+//                        takes models 1 and 2 to 508 clusters, batch.py's pad_msa_clusters - see af2MsaLimit)
 //   model_N_multimer_v3  num_recycle 20, recycle_early_stop_tolerance 0.5; num_msa 508, num_extra_msa 2048 for 1-3 and
 //                        1152 for 4 and 5
 // ColabFold folds all five models of a family and ranks them; cf-af2 folds the one --model names

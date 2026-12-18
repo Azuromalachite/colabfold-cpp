@@ -386,10 +386,11 @@ inline std::string af2WarmShape(const Args& args) {
     if (residues.empty()) residues = first;
   }
   if (residues.empty()) return "";
-  int maxMsa = atoi(args.option("max-msa", "512").c_str()), maxExtra = atoi(args.option("max-extra", "1024").c_str());
+  const size_t templates = af2TemplateSpecs(args).size();
+  int maxMsa = af2MsaLimit(args, templates || !args.option("template-search-chains").empty());
+  int maxExtra = atoi(args.option("max-extra", "1024").c_str());
   if (args.has("search")) depth = maxMsa + maxExtra;          // (a search is usually deep)
   int n = std::min(depth, maxMsa), e = std::max(1, std::min(depth - n, maxExtra));
-  const size_t templates = af2TemplateSpecs(args).size();
   return std::to_string(residues.size()) + "," + std::to_string(n) + "," + std::to_string(e) + "," + std::to_string(templates);
 }
 

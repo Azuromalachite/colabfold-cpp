@@ -1,5 +1,6 @@
 """CPU gate for AF2's independent template slots. Build the featurisers, then run this script."""
 import argparse
+import itertools
 import json
 from pathlib import Path
 import subprocess
@@ -68,6 +69,17 @@ def main():
             arg = "--template=" + ",".join(names[:n])
             check_stack(export(seq, arg), empty, singles[:n])
             check_stack(export(job(records[:n])), empty, singles[:n])
+        # --defaults reserves four cluster rows for templates, even when only one slot is used.
+        deep = root / "deep.a3m"
+        deep.write_text(">query\nGSA\n" + "".join(f">{i}\n{a}{b}{c}\n"
+                        for i, (a, b, c) in enumerate(itertools.product("ACDEFGHI", repeat=3))))
+        msa = f"--a3m={deep}"
+        for n in (0, 1, 4):
+            flags = ["--sequence=GSA", msa]
+            if n:
+                flags.append("--template=" + ",".join(names[:n]))
+            assert export(*flags, "--defaults") == export(*flags, f"--max-msa={508 if n else 512}")
+            assert export(*flags, "--defaults", "--max-msa=512") == export(*flags)
         # Dropout carries the effective seed without changing any template or MSA feature.
         seeded = job(records, seed=71)
         for flags, seed in [([seq], 0), ([seeded], 71), ([seeded, "--seed=4294967295"], 4294967295)]:
