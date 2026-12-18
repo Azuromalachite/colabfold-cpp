@@ -10,6 +10,7 @@ as a git submodule at `cpp/`, pinned to a commit of this repository.
   from its colabfold-js submodule).
 - `featurise/chem.h`, `canon_rank.h` - SMILES parsing, distance-geometry conformers and RDKit's canonical atom ranking,
   written without RDKit and gated against it.
+- `relax/` - AlphaFold 2's amber relax, the procedure host-side; each port supplies the device half (`relax/README.md`).
 - `rfd4p/` - RFdiffusion-style design inputs; `af3/`, `bioemu2/` - host sources shared by the ports' builds.
 
 The featuriser's tables are this repository's, and data flows downstream only (af3-any-model, then the native ports,
