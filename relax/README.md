@@ -3,7 +3,7 @@
 AlphaFold 2's amber relax (`alphafold.relax.AmberRelaxation` with `run_alphafold.py`'s settings: PDBFixer's cleaning,
 amber99sb, heavy-atom restraints, L-BFGS, the violation-driven outer loop) as host C++ shared by the native ports. The
 force evaluation and the minimizer's vectors run on a device, which each port supplies as a backend: colabfold-cuda's
-is `omm/relax` (NVIDIA), colabfold-metal's is Apple's. What the relax does, step for step as AlphaFold's, and how it
+is `omm/relax` (NVIDIA), colabfold-metal's `af2/relax.metal` and `af2/relax_backend.h` (Apple). What the relax does, step for step as AlphaFold's, and how it
 compares with AlphaFold's own: colabfold-cuda's `omm/relax/README.md`.
 
 | file | what |
