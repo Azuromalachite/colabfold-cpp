@@ -309,7 +309,7 @@ FOLD
                            rows and 2,048 extra (models 1-3) or 1,152
   --frames=<dir>           each pass as it lands: pass-PP-of-NN.pdb and .json, pae-PP-of-NN.u8,
                            contacts-PP-of-NN.u8
-  --relax                  (CUDA) AlphaFold 2's amber relax on the fold: <stem>_relaxed.pdb beside it
+  --relax                  AlphaFold 2's amber relax on the fold: <stem>_relaxed.pdb beside it
   --save-distogram         <stem>_distogram.npy, the distogram head's probabilities
   --save-embeddings        the trunk's single and pair representations beside the fold
 
@@ -636,14 +636,10 @@ struct PortSpec {
 static const std::set<std::string> BIOEMU2_INPUT = {"mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"};
 
 static const PortSpec& portSpec(const std::string& port) {
-  // the flags a line may set are what the port's server takes per job, and colabfold-metal's servers take fewer: none of
-  // the fold settings its ports do not have yet (relax: colabfold-metal's
-  // dev/PARITY.md), so a Mac refuses those up front, by name, and its --help lists what it folds
-#ifdef __APPLE__
-  static const std::set<std::string> notHere = {"relax"};
-#else
+  // the flags a line may set are what the port's server takes per job; were colabfold-metal's servers to lack a fold
+  // setting colabfold-cuda's have, it would be named here, so a Mac refused it up front, by name (none now: the relax,
+  // the last, runs on Metal too)
   static const std::set<std::string> notHere;
-#endif
   auto here = [](std::set<std::string> s) { for (auto& n : notHere) s.erase(n); return s; };
   static const PortSpec AF3 = {"af3",
       here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
