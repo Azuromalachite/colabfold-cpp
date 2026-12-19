@@ -253,16 +253,15 @@ inline std::string blob(const std::string& root, const std::string& name) {
   makeDirs(dest);
   Lock lock(dest);
   if (current()) return dest;
-  // what goes before a fetch: this blob and its companion, and EVERY other *.bin.zst the directory holds - a re-pin
-  // may change the file's NAME (esmfold2_1.bin.zst -> esmfold2_1.int8.bin.zst), and a directory left holding two
-  // blobs is one the loader refuses (findBlob: "more than one *.bin.zst")
+  // what goes before a fetch: this blob and its companion, and the blob the LAST fetch wrote (the file its .source
+  // names) - a re-pin may change the file's NAME (esmfold2_1.bin.zst -> esmfold2_1.int8.bin.zst).
+  // 🔴 NOTHING ELSE: a *.bin.zst this fetch did not write is somebody's own (a float32 blob dropped in beside ours, #19)
+  // and was deleted as "stale". It stays, and the loader still selects ours by .source (findBlob).
   std::vector<std::string> stale = {path, companion};
-  if (DIR* d = opendir(dest.c_str())) {
-    while (dirent* e = readdir(d)) {
-      std::string n = e->d_name;
-      if (n.size() > 8 && !n.compare(n.size() - 8, 8, ".bin.zst") && dest + "/" + n != path) stale.push_back(dest + "/" + n);
-    }
-    closedir(d);
+  if (exists(source)) {
+    std::string previous = trimWs(readFile(source));
+    previous = dest + "/" + previous.substr(previous.rfind('/') + 1);
+    if (previous != path) stale.push_back(previous);
   }
   for (const std::string& old : stale) {
     if (old.empty() || !exists(old)) continue;
