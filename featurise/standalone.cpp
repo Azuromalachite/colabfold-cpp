@@ -245,8 +245,6 @@ DIAGNOSTICS
   --profile                the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's extras/CUPTI/lib64)
 
 PRECISION
-  --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
-                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
 
@@ -332,9 +330,6 @@ DIAGNOSTICS
   --profile                the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's extras/CUPTI/lib64)
 
 PRECISION
-  --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
-                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32 except in
-                           the attention and transition kernels (f16)
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
 
@@ -410,8 +405,6 @@ GPUS AND DIAGNOSTICS
   --profile                the trunk's busiest kernels, and the start-up's times (needs CUPTI)
 
 PRECISION
-  --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
-                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
 
@@ -482,8 +475,6 @@ DIAGNOSTICS
   --mem                    device memory in use at each phase, and the largest scratch buffers
 
 PRECISION
-  --exact                  float32 throughout, matching the float32 reference to ~1e-6; slower. The default
-                           is the fast path: f16/bf16 storage on the tensor cores, accumulation in float32
   --fp8                    on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the trunk's
                            FP8 forms - off by default: about 1% faster, but every sample shares the trunk, so its
                            error shifts the whole ensemble (a population read off it, not one structure); --no-fp8,
