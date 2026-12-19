@@ -48,8 +48,19 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
   }
   return out;
 }
-// A chain's label from its asymId (1-based), A ... Z, AA, AB ... - the confidence files' and AF3's
+// The fold's chain ids in asym order, as its input named them (<data dir>/chain_ids.txt, one a line, which the exporter
+// writes for a job): what chainLabel returns, so the structure and confidence files carry the job's own ids as AlphaFold 3's
+// do. Per thread, as a resident server's lanes each fold their own input. Empty: the positional labels.
+inline std::vector<std::string>& chainNames() { static thread_local std::vector<std::string> names; return names; }
+inline void loadChainNames(const std::string& dir) {
+  chainNames().clear();
+  std::ifstream in(dir + "/chain_ids.txt");
+  for (std::string line; std::getline(in, line);) if (!line.empty()) chainNames().push_back(line);
+}
+// A chain's label from its asymId (1-based): the input's id (chainNames), else A ... Z, AA, AB ... - the confidence
+// files' and AF3's
 inline std::string chainLabel(int asym) {
+  if (asym >= 1 && asym <= (int)chainNames().size()) return chainNames()[asym - 1];
   std::string s;
   for (int at = asym - 1; at >= 0; at = at / 26 - 1) s.insert(s.begin(), (char)('A' + at % 26));
   return s;
