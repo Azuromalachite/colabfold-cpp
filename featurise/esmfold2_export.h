@@ -24,7 +24,8 @@
 
 namespace lf {
 
-struct Esmfold2Export { Entries entries; std::string pdb, components; std::vector<std::string> said; };
+struct Esmfold2Export { Entries entries; std::string pdb, components; std::vector<std::string> said;
+                        std::vector<std::string> chainIds; };   // (chain_ids.txt: af3_export.h's)
 
 // Structural topology includes implicit polymer links. Only known single C-N
 // or O3'-P links between adjacent standard residues are implicit; public JSON bonds are
@@ -95,6 +96,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     if (job.hasAlignments && args.option("a3m").empty())
       throw std::runtime_error("the job's own alignments are AlphaFold 3's - fold it with cf-af3, or name an alignment with --a3m");
     request = expandEntities(job.entities);
+    out.chainIds = chainIdsByAsym(request);
     checkConstraints(request.constraints, "esmfold2", "ESMFold2");
     for (auto& t : request.templates)
       if (t.second.kind == "upload") throw std::runtime_error("ESMFold2 takes no template; this job has one");
@@ -446,7 +448,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       positions[(size_t)slot * 3 + 1] = (float)(atom % 1000);
     }
     applyOutputResidueNumbering(b, request, numbering.output);
-    out.pdb = pdbText(b, positions, haveJob ? &request.bonds : nullptr);   // (export_input.mjs passes the job's bonds)
+    out.pdb = pdbText(b, positions, haveJob ? &request.bonds : nullptr, &out.chainIds);   // (export_input.mjs passes the job's bonds)
   }
   for (auto& sp : b.ligandSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   for (auto& sp : b.modifiedSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";

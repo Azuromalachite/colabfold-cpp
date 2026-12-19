@@ -80,6 +80,14 @@ inline Args withPairing(const Args& args, const std::string& dir) {
   return Args(list);
 }
 
+// chain_ids.txt: the job's chain ids in asym order, which the port's writers name its chains by (structure.h
+// loadChainNames). Always written - empty for a --sequence input - so a reused directory does not keep a job's ids.
+inline void writeChainIds(const std::string& dir, const std::vector<std::string>& ids) {
+  std::string text;
+  for (auto& id : ids) text += id + "\n";
+  writeText(dir + "/chain_ids.txt", text);
+}
+
 inline void featuriseAf3Into(const Args& given, const std::string& dir) {
   const Args args = withPairing(given, dir);
   Af3Export out = exportAf3(args);
@@ -87,6 +95,7 @@ inline void featuriseAf3Into(const Args& given, const std::string& dir) {
   fetch::makeDirs(dir);
   if (!out.pdb.empty()) writeText(dir + "/template.pdb", out.pdb);
   writeText(dir + "/components.txt", out.components);   // (always: a served job's directory is reused)
+  writeChainIds(dir, out.chainIds);
   // --affinity (boltz2): what featurising this input again needs, for Boltz-2's affinity pass (featuriseAffinityPass) - the
   // working directory first, then this featurisation's own flags, but for its output directory and its templates (Boltz's
   // pass folds without them). Read by whichever process folds the directory: the command, a resident server, a batch
@@ -163,6 +172,7 @@ inline void featuriseAf2Into(const Args& given, const std::string& dir) {
   Af2Export out = exportAf2(args);
   fetch::makeDirs(dir);
   if (!out.searchA3m.empty()) writeText(dir + "/search.a3m", out.searchA3m);
+  writeChainIds(dir, out.chainIds);
   out.entries.write(dir);
   for (auto& line : out.said) printf("%s\n", line.c_str());
   fflush(stdout);
@@ -173,6 +183,7 @@ inline void featuriseEsmfold2Into(const Args& args, const std::string& dir) {
   fetch::makeDirs(dir);
   writeText(dir + "/pdb.template", out.pdb);       // (BEFORE the entries: model.idx is what releases a waiting fold)
   writeText(dir + "/components.txt", out.components);
+  writeChainIds(dir, out.chainIds);
   out.entries.write(dir);
   for (auto& line : out.said) printf("%s\n", line.c_str());
   fflush(stdout);

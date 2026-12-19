@@ -274,7 +274,14 @@ inline std::optional<std::string> entityProblem(const Entity& e) {
   if (value.find(':') != std::string::npos) return "One sequence per entity - use Add entity for another chain";
   std::string cleaned = cleanSequence(value);
   bool nucleic = e.type == "dna" || e.type == "rna";
-  auto fault = nucleic ? nucleicProblem(cleaned, e.type) : sequenceProblem(cleaned);
+  // a modified position's letter is not read: its modification's CCD code is the residue (AlphaFold 3's rule). AF3's own
+  // from_mmcif writes the component's one-letter code there - I for 2'-deoxyinosine (DI) - so only the letters of
+  // unmodified positions must be bases or amino acids (FoldBench 8t9u, 8ski)
+  std::string letters = cleaned;
+  for (auto& m : e.modifications)
+    if (jsIsInteger(m.position) && m.position >= 1 && m.position <= (double)letters.size())
+      letters[(size_t)m.position - 1] = nucleic ? 'N' : 'X';
+  auto fault = nucleic ? nucleicProblem(letters, e.type) : sequenceProblem(letters);
   if (fault) return fault;
   std::set<double> seen;
   for (auto& m : e.modifications) {
@@ -333,6 +340,9 @@ struct ChainModification { int chain; double position; std::string code; };
 struct Expanded {
   std::vector<std::string> chains, chainKinds;
   std::vector<LigandRef> ligands;
+  // every chain's id as the job names it, in asym order (the polymers, then the ligands: jobFromJson sorts them so),
+  // "" for a chain the job gives no id (a --sequence input, a count of copies) - chainIdsByAsym fills those
+  std::vector<std::string> polymerIds, ligandIds;
   std::vector<ChainModification> modifications;
   std::vector<std::pair<int, EntityTemplate>> templates;
   std::vector<DeclaredBond> bonds;
@@ -340,6 +350,21 @@ struct Expanded {
   std::string sequence;
 };
 
+// The chains' ids in asym order: the job's own, and for a chain it names none the first of A, B, ..., Z, AA, ... no
+// other chain holds - what AlphaFold 3 writes, so an output's chains are the input's (FoldBench pairs them by id)
+inline std::vector<std::string> chainIdsByAsym(const Expanded& x) {
+  std::vector<std::string> ids = x.polymerIds;
+  ids.insert(ids.end(), x.ligandIds.begin(), x.ligandIds.end());
+  size_t next = 0;
+  auto label = [](size_t a) { std::string s; for (long at = (long)a; at >= 0; at = at / 26 - 1) s.insert(s.begin(), (char)('A' + at % 26)); return s; };
+  for (auto& id : ids)
+    if (id.empty()) {
+      std::string l;
+      do { l = label(next++); } while (std::find(ids.begin(), ids.end(), l) != ids.end());
+      id = l;
+    }
+  return ids;
+}
 inline Expanded expandEntities(const std::vector<Entity>& entities) {
   if (auto p = entitiesProblem(entities)) throw Refusal(*p);
   Expanded x;
@@ -347,11 +372,22 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
   for (auto& e : entities) {
     if (e.type == "bond" || e.type == "crosslink" || e.type == "pocket" || e.type == "contact") continue;
     for (int copy = 0; copy < (int)e.copies; ++copy) {
+      const std::string id = copy < (int)e.ids.size() ? e.ids[copy] : std::string();
+      if (e.type == "protein" || e.type == "dna" || e.type == "rna") x.polymerIds.push_back(id);
+      else x.ligandIds.push_back(id);
       if (e.type == "protein" || e.type == "dna" || e.type == "rna") {
         for (auto& m : e.modifications) x.modifications.push_back({(int)x.chains.size(), m.position, upper(trimWs(m.code))});
         x.chainKinds.push_back(e.type);
         if (e.templ && e.type == "protein") x.templates.push_back({(int)x.chains.size(), *e.templ});
-        x.chains.push_back(cleanSequence(e.value));
+        std::string seq = cleanSequence(e.value);
+        // a modified nucleotide whose one-letter code is not a base (DI's I) is the unknown nucleotide as AlphaFold 3
+        // types it (fix_non_standard_polymer_res: DN / N), its modification's CCD code still its atoms
+        if (e.type != "protein")
+          for (auto& m : e.modifications) {
+            const size_t at = (size_t)m.position - 1;
+            if (at < seq.size() && std::string(e.type == "dna" ? "ACGTN" : "ACGUN").find(seq[at]) == std::string::npos) seq[at] = 'N';
+          }
+        x.chains.push_back(seq);
       } else if (e.type == "smiles") {
         std::string text = trimWs(e.value);
         std::string code;
