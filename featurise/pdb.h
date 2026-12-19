@@ -65,12 +65,19 @@ inline std::vector<std::string> pdbLinkRecords(const std::vector<std::string>& r
 
 // toPdb's options.links: a LINK record per declared bond both of whose ends name an atom the batch wrote, keyed by
 // (asymId - 1, residue_index, atom name) as shared/af3/structure/pdb.js linkRecords keys them; first, before the atoms
+// `ids`: the job's chain ids in asym order (chainIdsByAsym). A record holds one character of chain, so they name the
+// chains only when every one is a single letter; otherwise (and for a --sequence input) the positional letters.
 inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
-                           const std::vector<DeclaredBond>* links = nullptr) {
+                           const std::vector<DeclaredBond>* links = nullptr, const std::vector<std::string>* ids = nullptr) {
   static const std::map<char, std::string> THREE = {{'A', "ALA"}, {'R', "ARG"}, {'N', "ASN"}, {'D', "ASP"}, {'C', "CYS"},
     {'Q', "GLN"}, {'E', "GLU"}, {'G', "GLY"}, {'H', "HIS"}, {'I', "ILE"}, {'L', "LEU"}, {'K', "LYS"}, {'M', "MET"},
     {'F', "PHE"}, {'P', "PRO"}, {'S', "SER"}, {'T', "THR"}, {'W', "TRP"}, {'Y', "TYR"}, {'V', "VAL"}};
   static const std::string CHAINS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  bool own = ids && !ids->empty();
+  if (own) for (auto& id : *ids) own &= id.size() == 1;
+  auto chainChar = [&](int asym) {
+    return own && asym >= 1 && asym <= (int)ids->size() ? (*ids)[asym - 1][0] : CHAINS[(asym - 1) % (int)CHAINS.size()];
+  };
   const auto& symbols = elementSymbols();
   std::map<int, std::string> componentOf;
   for (auto& s : b.ligandSpans) for (int k = 0; k < s.count; ++k) componentOf[s.from + k] = s.code;
@@ -107,7 +114,7 @@ inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
       std::string symbol = element >= 1 && element <= (int)symbols.size() ? symbols[element - 1] : "C";
       std::string head = std::string(ligand == componentOf.end() ? "ATOM  " : "HETATM") + padStart(std::to_string(serial % 100000), 5) + " "
         + (name.size() < 4 ? padEnd(" " + name, 4) : name.substr(0, 4)) + " " + padEnd(resName, 3).substr(0, 3) + " "   // three columns (shared/af3/structure/pdb.js)
-        + CHAINS[(b.asymId[token] - 1) % (int)CHAINS.size()] + padEnd(padStart(std::to_string(b.residueIndex[token]), 4), 8);   // (a fifth digit takes the insertion code's column)
+        + chainChar(b.asymId[token]) + padEnd(padStart(std::to_string(b.residueIndex[token]), 4), 8);   // (a fifth digit takes the insertion code's column)
       if (links) headOf.emplace(std::to_string(b.asymId[token] - 1) + ":" + std::to_string(b.residueIndex[token]) + ":" + name, head);
       lines.push_back(head + padStart(toFixed(positions[slot * 3], 3), 8) + padStart(toFixed(positions[slot * 3 + 1], 3), 8)
                       + padStart(toFixed(positions[slot * 3 + 2], 3), 8)
@@ -160,10 +167,11 @@ inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
 }
 
 // the exporter's template.pdb: each atom's dense slot as its x coordinate
-inline std::string pdbTemplateText(const Batch& b, const std::vector<DeclaredBond>* links = nullptr) {
+inline std::string pdbTemplateText(const Batch& b, const std::vector<DeclaredBond>* links = nullptr,
+                                   const std::vector<std::string>* ids = nullptr) {
   std::vector<float> slots((size_t)b.tokens * b.dense * 3, 0.0f);
   for (size_t i = 0; i < (size_t)b.tokens * b.dense; ++i) slots[i * 3] = (float)i;
-  return pdbText(b, slots, links);
+  return pdbText(b, slots, links, ids);
 }
 
 }  // namespace lf

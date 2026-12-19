@@ -303,7 +303,8 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
   return F;
 }
 
-struct Af2Export { Entries entries; std::vector<std::string> said; std::string searchA3m; };
+struct Af2Export { Entries entries; std::vector<std::string> said; std::string searchA3m;
+                   std::vector<std::string> chainIds; };   // (chain_ids.txt: af3_export.h's)
 
 // Structural inputs carry observed topology, including the peptide bonds AF2
 // already implies. Only those redundant edges may be omitted; absent backbone
@@ -389,6 +390,7 @@ inline Af2Export exportAf2(const Args& args) {
     if (jobTemplates.size() > AF2_MAX_TEMPLATES) throw std::runtime_error("AlphaFold 2 takes at most four template slots");
     for (auto& note : job.notes) out.said.push_back("job: " + note);
     Expanded request = expandEntities(job.entities);
+    out.chainIds = chainIdsByAsym(request);
     std::vector<std::string> other;
     for (auto& k : request.chainKinds) if (k != "protein" && std::find(other.begin(), other.end(), k) == other.end()) other.push_back(k);
     if (!other.empty()) {
