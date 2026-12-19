@@ -381,6 +381,8 @@ INPUT
 FOLD
   --out=<path>             fold.pdb by default
   --seed=N                 the sampler's noise (the first of the job's modelSeeds, else 0)
+  --samples=N              diffusion samples from the one trunk, ranked by pTM (0.8 ipTM + 0.2 pTM for a complex);
+                           the best is --out, each beside it as <out>_sample<k> (1)
   --steps=N                scheduled sampler steps: 200 (134 run, the levels above sigma 256 dropped) - what
                            biohub's own fold() runs
   --passes=N               the trunk's passes (the checkpoint's: its recycles + 1, else 4)
@@ -654,7 +656,7 @@ static const PortSpec& portSpec(const std::string& port) {
   static const PortSpec AF2 = {"af2", here({"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "save-distogram",
                                             "frames"}),
                                {"seed"}, false, featuriseAf2Into};
-  static const PortSpec EF2 = {"ef2", here({"seed", "steps", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn",
+  static const PortSpec EF2 = {"ef2", here({"seed", "steps", "samples", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn",
                                             "frames", "inputs-window", "confidence-arrays", "distogram-logits", "lm-dropout",
                                             "lm-mask-rate", "msa-column-mask-rate", "msa-max-depth", "save-distogram"}),
                                {}, true, featuriseEsmfold2Into};
