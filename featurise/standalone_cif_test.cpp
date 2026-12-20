@@ -2,10 +2,16 @@
 #include "chem.h"
 #include "folding_output.h"
 #include "standalone_api.h"
+#include "standalone.h"
 #include <cstdlib>
 #include <iostream>
 
 static int unusedFold(int, char**) { return 0; }
+// Stop after preparation: no neural weights or GPU are needed for this boundary check.
+static int preparedFold(int, char**) {
+  while (!lf::standalone::FEATURISED) usleep(1000);
+  return 17;
+}
 
 int main() {
   using namespace lf::input;
@@ -104,11 +110,11 @@ int main() {
     // 4. Standalone CLI refusals (CIF flags, non-CIF flags, empty stem, non-AF3 --seeds).
     const fs::path dummyCif = tmp / "input.cif";
     write(dummyCif, "data_empty\n");
-    auto runCli = [](const char* port, std::vector<std::string> args) {
+    auto runCli = [](const char* port, std::vector<std::string> args, int (*fold)(int, char**) = unusedFold) {
       std::vector<char*> argv;
       for (auto& a : args) argv.push_back(a.data());
       argv.push_back(nullptr);
-      return lf::standalone::main(port, (int)args.size(), argv.data(), unusedFold);
+      return lf::standalone::main(port, (int)args.size(), argv.data(), fold);
     };
     if (runCli("af3", {"cf-af3", "--job=" + dummyCif.string(), "--out=" + (tmp / "out.pdb").string()}) == 0)
       throw std::runtime_error("Non-.cif --out with CIF --job was not refused");
@@ -118,8 +124,15 @@ int main() {
       throw std::runtime_error("--sequence with CIF --job was not refused");
     if (runCli("af3", {"cf-af3", "--job=" + inputJson.string(), "--max-template-date=2025-01-01", "--out=" + (tmp / "out.cif").string()}) == 0)
       throw std::runtime_error("--max-template-date with JSON --job was not refused");
-    if (runCli("af3", {"cf-af3", "--job=" + inputJson.string(), "--prepared=" + (tmp / "p.cif").string(), "--out=" + (tmp / "out.cif").string()}) == 0)
-      throw std::runtime_error("--prepared with JSON --job was not refused");
+    write(tmp / "empty_ccd.cif", "data_empty\n");
+    if (runCli("af3", {"cf-af3", "--job=" + inputJson.string(), "--prepared=" + (tmp / "p.cif").string(),
+                      "--out=" + (tmp / "out.cif").string(), "--weights=" + tmp.string(),
+                      "--ccd=" + (tmp / "empty_ccd.cif").string()}, preparedFold) != 17 || !fs::exists(tmp / "p.cif"))
+      throw std::runtime_error("--prepared JSON did not reach native preparation");
+    if (runCli("af2", {"cf-af2", "--model=model_1_ptm", "--weights=" + tmp.string(),
+                      "--serve=" + (tmp / "server").string(), "--recycles=7", "--seed=11"}) != 0 ||
+        read(tmp / "server/featurise").find("--recycles=7\n--seed=11\n") == std::string::npos)
+      throw std::runtime_error("AF2 resident feature defaults were lost");
     if (runCli("ef2", {"cf-ef2", "--job=" + dummyCif.string(), "--seeds=1,2", "--out=" + (tmp / "out.cif").string()}) == 0)
       throw std::runtime_error("--seeds on ef2 was not refused");
 
