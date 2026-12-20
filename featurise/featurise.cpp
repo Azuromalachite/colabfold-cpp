@@ -37,6 +37,7 @@
 static int inputMain(int argc, char** argv, bool publish) {
   try {
     lf::Args args(std::vector<std::string>(argv + 1, argv + argc));
+    lf::standalone::applyProcessFlags(args);
     const auto source = args.option("input"), out = args.option("out");
     if (source.empty() || out.empty()) throw std::runtime_error("--input=<path> and --out=<path> are required");
     if (publish) {

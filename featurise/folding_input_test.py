@@ -145,6 +145,8 @@ class BoundaryTest(unittest.TestCase):
     def test_reserved_topology_and_insertion_codes_refuse_early(self):
         job = request(); job['_bondsAreTopology'] = True
         self.prepare(job, error='reserved for structural')
+        self.prepare(CIF + '\n_folding_residue_aliases.comp_id L:1\n', '.cif',
+                     error='JAX-prepared residue aliases; use the original CIF')
         # The common CIF reader omits insertion codes; inspect original rows.
         text = CIF.replace('_atom_site.B_iso_or_equiv', '_atom_site.pdbx_PDB_ins_code\n_atom_site.B_iso_or_equiv')
         text = text.replace(' 1 0\n', ' 1 A 0\n')
@@ -175,10 +177,58 @@ class BoundaryTest(unittest.TestCase):
             with self.subTest(change=changed):
                 self.prepare(source.replace(original, changed), '.cif', flags=flags,
                              error='incomplete reference conflicts')
+        # A mixed CCD table gives non-stereo components null stereo cells.
+        # Missing labels make no claim; explicit N/R/S still must match.
+        for stereo in ('?', '.', 'N', 'R'):
+            with self.subTest(stereo=stereo):
+                labelled = source.replace('_chem_comp_atom.charge\n',
+                    '_chem_comp_atom.charge\n_chem_comp_atom.pdbx_stereo_config\n')
+                labelled = labelled.replace('CUS C1 C 0\n', f'CUS C1 C 0 {stereo}\n')
+                labelled = labelled.replace('CUS N1 N 0\n', f'CUS N1 N 0 {stereo}\n')
+                self.prepare(labelled, '.cif', flags=flags,
+                             error=None if stereo in ('?', '.') else 'incomplete reference conflicts')
         # An unknown charge in both sources still supplies no charge authority.
         dictionary.write_text(reference.replace('CUS C1 C 0', 'CUS C1 C ?'))
         self.prepare(source.replace('CUS C1 C 0', 'CUS C1 C ?'), '.cif', flags=flags,
                      error='incomplete reference conflicts')
+
+    def test_reference_letter_recovery_preserves_authored_chemistry(self):
+        atoms = ('loop_\n_chem_comp_atom.comp_id\n_chem_comp_atom.atom_id\n'
+                 '_chem_comp_atom.type_symbol\n_chem_comp_atom.charge\n'
+                 '_chem_comp_atom.model_Cartn_x\n_chem_comp_atom.model_Cartn_y\n_chem_comp_atom.model_Cartn_z\n'
+                 'CUS N N 0 0 0 0\nCUS CA C 0 1 0 0\nCUS C C 0 2 0 0\n'
+                 'CUS O O 0 3 0 0\nCUS CB C 0 1 1 0\n')
+        bonds = ('loop_\n_chem_comp_bond.comp_id\n_chem_comp_bond.atom_id_1\n'
+                 '_chem_comp_bond.atom_id_2\n_chem_comp_bond.value_order\n'
+                 'CUS N CA SING\nCUS CA C SING\nCUS C O DOUB\nCUS CA CB SING\n')
+        definition = ('_chem_comp.id CUS\n_chem_comp.type "L-PEPTIDE LINKING"\n'
+                      '_chem_comp.mon_nstd_parent_comp_id ALA\n' + atoms + bonds)
+        dictionary = self.root / 'components.cif'
+        dictionary.write_text('data_CUS\n_chem_comp.one_letter_code Q\n' + definition)
+        cases = [('reference', definition, 'Q'),
+                 ('coordinates', definition.replace('0 1 1 0', '0 1 2 0'), 'Q'),
+                 ('reordered_bond', definition.replace('CUS CA CB SING', 'CUS CB CA SING'), 'Q'),
+                 ('hydrogen', definition.replace('CUS CB C 0 1 1 0', 'CUS CB C 0 1 1 0\nCUS H H 0 0 1 0'), 'Q'),
+                 ('extra_atom', definition.replace('CUS CB C 0 1 1 0', 'CUS CB C 0 1 1 0\nCUS S S 0 0 1 0'), None),
+                 ('charge', definition.replace('CUS CB C 0', 'CUS CB C 1'), None),
+                 ('unknown_charge', definition.replace('CUS CB C 0', 'CUS CB C ?'), None),
+                 ('bond_order', definition.replace('CUS CA CB SING', 'CUS CA CB DOUB'), None),
+                 ('missing_bond', definition.replace('CUS CA CB SING\n', ''), None)]
+        cases += [(f'authored_{letter}', f'_chem_comp.one_letter_code {letter}\n' + definition, letter)
+                  for letter in ('C', 'X', '?', '.')]
+        (self.root / 'CUS.cif').write_text(dictionary.read_text())
+        for dictionary_flags in ((f'--ccd={dictionary}',), (f'--ccd-dir={self.root}',),
+                                 (f'--ccd-dir={self.root / "empty"}',)):
+            for name, reference, expected in cases:
+                with self.subTest(case=name, dictionary=dictionary_flags):
+                    out = self.prepare(CIF.replace('ALA', 'CUS') + reference, '.cif',
+                                       flags=dictionary_flags)['userCCD']
+                    if dictionary_flags[0].endswith('/empty') and not name.startswith('authored_'):
+                        expected = None
+                    if expected is None:
+                        self.assertNotIn('_chem_comp.one_letter_code', out)
+                    else:
+                        self.assertIn(f'_chem_comp.one_letter_code {expected}\n', out)
 
     def test_structural_sequence_numbering(self):
         out=self.prepare(CIF,'.cif')

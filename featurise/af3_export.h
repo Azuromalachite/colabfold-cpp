@@ -1003,7 +1003,8 @@ inline Af3Export exportAf3(const Args& args) {
   o.dnaGapMsa = D.dnaGapMsa; o.modifiedLeavingAtEnds = D.modifiedLeavingAtEnds;
   o.modifiedNucleotideKeepsOp3 = D.modifiedNucleotideKeepsOp3; o.modifiedProteinLetter = D.modifiedProteinLetter;
   { // the Protenix lineage's CCD restype and CCD-ligand caps (featurise.h ccdRestype, isCcdLigandEnd)
-    o.ccdRestype = o.ccdLigandBackboneBonds = D.ccdRestype;
+    o.ccdRestype = D.ccdRestype;
+    o.ccdLigandBackboneBonds = familyFor(familyBase(familyName)).ccdRestype;  // Helico keeps caps despite unknown restypes.
     o.typedQueryRow = o.ccdRestype && !D.unknownMasked;   // (this and the next: not checked against OpenDDE 2.0.0)
     o.ccdLigandRestype = o.typedQueryRow && args.option("template-slots").empty();   // (--template-slots: a training entry)
   }

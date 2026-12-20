@@ -22,6 +22,7 @@
 //               Helico's trunk loop none (model.eval(); model/helico.py predict) - inherited, it cost those seeds 3.5
 //               pLDDT. No alignment and no template either (af3_export.h refuses both): Helico's template embedder
 //               only ever builds Protenix's four empty slots (model/template.py)
+//               Modified residues and ligand atoms are UNK (20) in data.py to_features, not Protenix's CCD restype.
 // (included by dialect.h inside namespace lf)
 
 struct FamilyVariant {
@@ -34,6 +35,7 @@ inline const std::vector<FamilyVariant>& familyVariants() {
   static const std::vector<FamilyVariant> v = {
       {"opendde_v2", "opendde", {{"emptyTemplateGapAll", "true"}, {"unknownMasked", "true"}, {"ccdUnknownResidue", "false"}}},
       {"helico", "protenix2", {{"msaFree", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
+                              {"ccdRestype", "false"}, {"atomizedUnknownRestype", "s:nucleic"},
                               {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"}}},
   };
   return v;

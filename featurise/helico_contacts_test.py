@@ -106,6 +106,41 @@ class HelicoContactsTest(unittest.TestCase):
         expected[first * size + second] = expected[second * size + first] = 2
         self.assertEqual(features["batch.contactState"], tuple(expected))
 
+    def test_modified_residues_and_ligands_keep_unknown_restype(self):
+        # Helico data.py to_features assigns modified/ligand tokens UNK, even with a CCD letter.
+        for kind, code, sequence in (("protein", "CSD", "C"), ("protein", "SCY", "C"),
+                                     ("protein", "SEP", "S"), ("rna", "A3P", "A"), ("ligand", "GLY", None)):
+            with self.subTest(kind=kind, code=code):
+                fields = dict(id="X", ccdCodes=[code]) if kind == "ligand" else dict(
+                    id="X", sequence=sequence, modifications=[dict(ptmType=code, ptmPosition=1)] if kind == "protein"
+                    else [dict(modificationType=code, basePosition=1)])
+                job = request(); job["sequences"] = [{kind: fields}]
+                if kind == "ligand":
+                    job["sequences"].insert(0, {"protein": dict(id="P", sequence="A")})
+                features = self.export(self.prepare(job))
+                types = features["batch.aatype"][int(kind == "ligand"):]
+                self.assertGreater(len(types), 1)
+                self.assertEqual(set(types), {20})
+                if kind != "ligand":
+                    self.assertEqual(set(features["batch.msaPacked"]), {65536 + 20})
+
+    def test_caps_keep_declared_bonds_with_unknown_restypes(self):
+        for code, position, atom in (("ACE", 1, "C"), ("NME", 2, "N"), ("DIY", 2, "N1")):
+            with self.subTest(code=code):
+                job = request(); job["sequences"][0]["protein"].update(
+                    sequence="XG" if position == 1 else "GX",
+                    modifications=[dict(ptmType=code, ptmPosition=position)])
+                job["bondedAtomPairs"] = [[["X", position, atom], ["X", 3 - position, "N" if position == 1 else "C"]]]
+                features = self.export(self.prepare(job))
+                residues, types = features["batch.residueIndex"], features["batch.aatype"]
+                chars = features["batch.refAtomNameChars"]; dense = len(chars) // (4 * len(types))
+                names = ["".join(chr(v + 32) for v in chars[4*t*dense:4*t*dense+4]).strip() for t in range(len(types))]
+                cap = next(t for t, res in enumerate(residues) if res == position and names[t] == atom)
+                gly = residues.index(3 - position)
+                bonds = features["batch.bondMatrix"]
+                self.assertEqual(types[cap], 20)
+                self.assertEqual((bonds[len(types)*cap+gly], bonds[len(types)*gly+cap]), (1, 1))
+
     def test_contact_endpoint_without_consumed_token_refuses(self):
         job = request(); job["helicoContacts"] = self.contacts()
         job["sequences"][0]["protein"]["modifications"] = [dict(ptmType="CUS", ptmPosition=1)]

@@ -411,13 +411,14 @@ inline void setCcdCacheDir(const std::string& dir) {
   if (dir.empty()) throw std::runtime_error("--ccd-dir= names no directory");
   ccdCacheDir() = dir;
 }
-inline std::string ccdText(const std::string& code) {
+inline std::string ccdText(const std::string& code, bool fetch = true) {
   std::string u = ccdCode(code);
   std::string dir = !ccdCacheDir().empty() ? ccdCacheDir()
                     : std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/localfold/ccd";
   std::string path = dir + "/" + u + ".cif";
   struct stat st;
   if (stat(path.c_str(), &st) == 0 && st.st_size > 0) return readFile(path);
+  if (!fetch) return {}; // Optional metadata recovery must not fetch custom component names.
   std::string mk = "mkdir -p " + ccdQuote(dir);
   if (std::system(mk.c_str()) != 0) throw std::runtime_error("cannot create " + dir);
   std::string part = path + ".part" + std::to_string(::getpid());
