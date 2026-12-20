@@ -260,23 +260,47 @@ inline double familyIptm(double iptm) { return protenixScores() && std::isnan(ip
 // pair of chains clashes when more than 100 atom PAIRS sit closer than 1.1 A, or more than half the smaller chain's
 // atom count; one polymer chain never clashes
 inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::vector<ScoreChain>& chains, const float* x) {
-  std::vector<std::vector<std::array<float, 3>>> poly;
+  // (the close pairs counted through a grid of 1.1 A cells - each pair of chains' count the same as every-atom-against-every-
+  // atom's, the same rounded coordinates and the same double test - where the all-pairs loop was 222 ms a sample at 2,278
+  // tokens; merge review R55)
+  struct P { float x, y, z; int chain; };
+  std::vector<P> pts;
+  std::vector<size_t> sizes;
   for (auto& c : chains) {
     if (!c.polymer) continue;
-    poly.emplace_back();
+    const int ci = (int)sizes.size(); size_t k = 0;
     for (auto& r : c.residues) for (size_t i : r.atoms) {
       const size_t sl = atoms[i].slot;
-      poly.back().push_back({ pdbRound(x[sl * 3]), pdbRound(x[sl * 3 + 1]), pdbRound(x[sl * 3 + 2]) });
+      pts.push_back({ pdbRound(x[sl * 3]), pdbRound(x[sl * 3 + 1]), pdbRound(x[sl * 3 + 2]), ci }); ++k;
+    }
+    sizes.push_back(k);
+  }
+  const int nc = (int)sizes.size();
+  if (nc < 2) return false;
+  const float R = 1.1f;
+  auto cell = [&](float v) { return (long)std::floor(v / R); };
+  auto key = [](long a, long b, long c) { return ((a & 0x1FFFFF) << 42) | ((b & 0x1FFFFF) << 21) | (c & 0x1FFFFF); };
+  std::unordered_map<long long, std::vector<int>> grid;
+  for (int i = 0; i < (int)pts.size(); ++i) grid[key(cell(pts[i].x), cell(pts[i].y), cell(pts[i].z))].push_back(i);
+  std::vector<double> close((size_t)nc * nc, 0.0);
+  for (int i = 0; i < (int)pts.size(); ++i) {
+    const P& p = pts[i];
+    const long cx = cell(p.x), cy = cell(p.y), cz = cell(p.z);
+    for (long dx = -1; dx <= 1; ++dx) for (long dy = -1; dy <= 1; ++dy) for (long dz = -1; dz <= 1; ++dz) {
+      auto it = grid.find(key(cx + dx, cy + dy, cz + dz));
+      if (it == grid.end()) continue;
+      for (int j : it->second) {
+        const P& q = pts[j];
+        if (q.chain <= p.chain) continue;                // (each pair once, chain a before chain b)
+        const double ex = (double)p.x - q.x, ey = (double)p.y - q.y, ez = (double)p.z - q.z;
+        if (ex * ex + ey * ey + ez * ez < 1.1 * 1.1) close[(size_t)p.chain * nc + q.chain] += 1;
+      }
     }
   }
-  for (size_t a = 0; a + 1 < poly.size(); ++a)
-    for (size_t b = a + 1; b < poly.size(); ++b) {
-      double close = 0;
-      for (auto& p : poly[a]) for (auto& q : poly[b]) {
-        const double dx = (double)p[0] - q[0], dy = (double)p[1] - q[1], dz = (double)p[2] - q[2];
-        if (dx * dx + dy * dy + dz * dz < 1.1 * 1.1) close += 1;
-      }
-      if (close > 100 || close / (double)std::min(poly[a].size(), poly[b].size()) > 0.5) return true;
+  for (int a = 0; a + 1 < nc; ++a)
+    for (int b = a + 1; b < nc; ++b) {
+      const double c = close[(size_t)a * nc + b];
+      if (c > 100 || c / (double)std::min(sizes[a], sizes[b]) > 0.5) return true;
     }
   return false;
 }
