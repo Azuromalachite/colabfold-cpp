@@ -50,6 +50,12 @@ inline std::vector<std::pair<int, int>> residueSpans(const std::vector<int>& res
   return out;
 }
 
+// Dense residue IDs identify atoms within the retained structure. Model
+// positions additionally preserve internal crop gaps, even for atomised tokens.
+inline int modelPosition(const Features& f, size_t atom) {
+  return f.ints.at("residue_index").at(f.tokenIdxAtAtom.at(atom));
+}
+
 // BioEmu2Graph
 struct Graph {
   std::vector<std::pair<int, int>> bonds;          // (lower, higher), sorted
@@ -84,7 +90,8 @@ struct Graph {
     for (auto [lo, hi] : residues) if (F.molType[lo] == DNA || F.molType[lo] == RNA) nucleicChains.insert(F.atomAsym[lo]);
     std::pair<int, int> prev{-1, -1};
     for (auto [lo, hi] : residues) {
-      if (prev.first >= 0 && F.atomAsym[prev.first] == F.atomAsym[lo]) {
+      if (prev.first >= 0 && F.atomAsym[prev.first] == F.atomAsym[lo]
+          && modelPosition(F, lo) == modelPosition(F, prev.first) + 1LL) {
         std::map<std::string, int> pa, ca;
         for (int i = prev.first; i < prev.second; ++i) pa[names[i]] = i;
         for (int i = lo; i < hi; ++i) ca[names[i]] = i;
