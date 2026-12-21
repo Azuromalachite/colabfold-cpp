@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "../structure.h"
 #include "entries.h"
 #include "featurise.h"
 
@@ -53,12 +54,33 @@ inline const std::map<std::string, char>& chaiEsmLetters() {
   return m;
 }
 
+// ESM2 and ESM-C share this part of the vocabulary.
+inline int esmId(char letter) {
+  static const std::string letters = "LAGVSERTIDPKQNFYMHWCX";
+  const size_t i = letters.find(letter);
+  if (i == std::string::npos) throw std::runtime_error("Invalid ESM letter");
+  return 4 + (int)i;
+}
+
+// Append a full chain in place of the cropped one, leaving the retained
+// token IDs to the ordinary featuriser (including its treatment of PTMs).
+inline const ProteinContext* appendEsmContext(std::vector<int>& ids, const Expanded& request,
+                                               int chain, size_t retained, bool chai) {
+  auto it = request.proteinContexts.find(chain);
+  if (it == request.proteinContexts.end()) return nullptr;
+  const auto& context = it->second;
+  if (context.indices.size() != retained) throw std::runtime_error("proteinContext does not match protein rows");
+  for (const auto& code : context.residues) {
+    if (aminoAcids().count(code)) ids.push_back(esmId(aminoAcids().at(code)));
+    else if (chai && chaiEsmLetters().count(code)) ids.push_back(esmId(chaiEsmLetters().at(code)));
+    else ids.push_back(24);
+  }
+  return &context;
+}
+
 // esm2Inputs: each protein chain's [BOS, residues, EOS] in ESM2's vocabulary, and each token's row (-1: none)
-inline void addEsm2Inputs(Entries& e, const Batch& b, const FeaturiseOptions& o) {
+inline void addEsm2Inputs(Entries& e, const Batch& b, const FeaturiseOptions& o, const Expanded& request) {
   static const std::string LETTERS = "ARNDCQEGHILKMFPSTWYV";
-  static const std::map<char, int> VOCAB = {{'L', 4}, {'A', 5}, {'G', 6}, {'V', 7}, {'S', 8}, {'E', 9}, {'R', 10},
-    {'T', 11}, {'I', 12}, {'D', 13}, {'P', 14}, {'K', 15}, {'Q', 16}, {'N', 17}, {'F', 18}, {'Y', 19}, {'M', 20},
-    {'H', 21}, {'W', 22}, {'C', 23}, {'X', 24}};
   std::map<int, char> letterOf;
   for (int t = 0; t < b.tokens; ++t) {
     int r = b.residueOfToken[t];
@@ -74,7 +96,10 @@ inline void addEsm2Inputs(Entries& e, const Batch& b, const FeaturiseOptions& o)
     for (int r = 0; r < (int)b.chainOfResidue.size(); ++r) if ((int)b.chainOfResidue[r] == chain) residues.push_back(r);
     if (residues.empty()) continue;
     ids.push_back(0);
-    for (int r : residues) {
+    const int first = (int)ids.size();
+    const auto* context = appendEsmContext(ids, request, chain, residues.size(), true);
+    for (size_t i = 0; i < residues.size(); ++i) {
+      int r = residues[i];
       // (a modified residue's restype is unknown, but ESM2 reads the letter chai-lab's gemmi table gives its code: S for SEP,
       // X for a cap and for every code gemmi does not tabulate)
       for (auto& m : o.modifications)
@@ -83,11 +108,15 @@ inline void addEsm2Inputs(Entries& e, const Batch& b, const FeaturiseOptions& o)
           letterOf[r] = it == chaiEsmLetters().end() ? 'X' : it->second;
         }
       auto l = letterOf.find(r);
-      ids.push_back(VOCAB.at(l == letterOf.end() ? 'X' : l->second));
-      rowOfResidue[r] = row++;
+      const int id = esmId(l == letterOf.end() ? 'X' : l->second);
+      const int offset = context ? context->indices[i] : (int)i;
+      if (context) ids[first + offset] = id;
+      else ids.push_back(id);
+      rowOfResidue[r] = row + offset;  // ESM2 strips BOS and EOS before gathering.
     }
+    chainLengths.push_back((int)ids.size() - first);
+    row += chainLengths.back();
     ids.push_back(2);
-    chainLengths.push_back((int)residues.size());
   }
   for (int t = 0; t < b.tokens; ++t) {
     auto it = rowOfResidue.find(b.residueOfToken[t]);

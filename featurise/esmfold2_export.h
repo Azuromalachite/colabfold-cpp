@@ -463,12 +463,18 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       int index = 0;
       for (int chain : chains) {
         ids.push_back(0); sequenceId.push_back(index);
-        for (size_t r = 0; r < rows.size(); ++r) {
-          if (rows[r].chain != chain) continue;
-          positionOfRow[r] = (int)ids.size();
-          ids.push_back(rows[r].id); sequenceId.push_back(index);
+        const int first = (int)ids.size();
+        std::vector<int> retained;
+        for (size_t r = 0; r < rows.size(); ++r) if (rows[r].chain == chain) retained.push_back((int)r);
+        const auto* context = appendEsmContext(ids, request, chain, retained.size(), false);
+        for (size_t i = 0; i < retained.size(); ++i) {
+          const int r = retained[i];
+          positionOfRow[r] = first + (context ? context->indices[i] : (int)i);
+          if (context) ids[positionOfRow[r]] = rows[r].id;
+          else ids.push_back(rows[r].id);
         }
-        ids.push_back(2); sequenceId.push_back(index);
+        ids.push_back(2);
+        sequenceId.resize(ids.size(), index);
         ++index;
       }
       for (int t = 0; t < T; ++t) if (tokenToRow[t] >= 0) tokenToRow[t] = positionOfRow[tokenToRow[t]];

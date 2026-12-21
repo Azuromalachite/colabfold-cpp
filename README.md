@@ -86,6 +86,22 @@ templates per protein chain, including any template generated from coordinate
 annotations. A fifth template is rejected. ESMFold2 and BioEmu2 refuse
 coordinate templates.
 
+For a cropped protein, a structural chain control can carry the complete CCD
+sequence and zero-based source indices of the retained residues.
+
+```json
+{"chains": {"A": {"proteinContext": {
+  "residues": ["LYS", "ALA", "SEP", "GLY", "SER"], "indices": [1, 3]
+}}}}
+```
+
+All ESMFold2 variants embed the full chain with ESM-C and Chai-1 does the same
+with ESM2. The token map selects the rows for ALA and GLY in this example.
+The indices must increase strictly and match the cropped chain's CCD names.
+The optional `proteinContext` field is also accepted on a JSON `protein` entry.
+Without this information the tower uses the visible residues. Author numbering
+alone cannot identify missing residues.
+
 Null search requests and template-hit search files require a separate search
 pipeline and are refused here. Structural inputs also refuse residue insertion
 codes and components with declared metal coordination (for example HEM, HEC,
@@ -109,6 +125,7 @@ CPU boundary regressions (no weights or GPU):
 
 ```sh
 LOCALFOLD_TEST_NATIVE=/absolute/path/to/featurise python3 featurise/folding_input_test.py
+LOCALFOLD_TEST_NATIVE=/absolute/path/to/featurise python3 featurise/protein_crop_test.py
 c++ -std=c++17 -O2 -ffp-contract=off featurise/folding_output_test.cpp -o /tmp/folding_output_test -lz
 /tmp/folding_output_test
 c++ -std=c++17 -O2 -ffp-contract=off featurise/bioemu2_physicality_test.cpp -o /tmp/bioemu2_physicality_test

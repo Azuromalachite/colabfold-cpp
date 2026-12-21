@@ -1274,7 +1274,7 @@ inline Af3Export exportAf3(const Args& args) {
     E.m("batch.method", 4);
   }
   E.i("batch.outputAsymId", batch.outputAsymId);
-  if (D.chaiTokenEmbedding) addEsm2Inputs(E, batch, o);
+  if (D.chaiTokenEmbedding) addEsm2Inputs(E, batch, o, request);
   E.i("batch.contactClasses", af3ContactClasses(batch));
   if (D.structuralTokens) addStructural(E, batch);
   out.tokens = batch.tokens;
