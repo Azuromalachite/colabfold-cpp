@@ -457,21 +457,21 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
   std::set<std::string> distinct;
   for (auto& [i, s] : seqs) distinct.insert(s);
   bool heteromeric = distinct.size() > 1;
-  bool pairedGiven = heteromeric;
-  for (int i : protein) pairedGiven = pairedGiven && info[i].chain.hasPaired && !info[i].chain.pairedMsa.empty();
   int nChains = (int)info.size();
   std::map<int, std::vector<Row>> msas;
   std::vector<std::vector<int>> pairing, isPaired;
   auto all = [&](int v) { return std::vector<int>(nChains, v); };
-  if (pairedGiven) {
+  if (heteromeric) {
     std::map<int, std::vector<std::string>> pairedRows, unpaired;
     int depth = maxSeqs - 1;
     for (int i : protein) {
-      auto rows = a3mRows(info[i].chain.pairedMsa);
-      if ((int)rows.size() > MAX_PAIRED_SEQS + 1) rows.resize(MAX_PAIRED_SEQS + 1);
       std::vector<std::string> kept;
-      for (size_t k = 1; k < rows.size(); ++k) if (!noGaps(rows[k]).empty()) kept.push_back(rows[k]);
-      if ((int)kept.size() > MAX_PAIRED_SEQS) kept.resize(MAX_PAIRED_SEQS);
+      if (info[i].chain.hasPaired && !info[i].chain.pairedMsa.empty()) {
+        auto rows = a3mRows(info[i].chain.pairedMsa);
+        if ((int)rows.size() > MAX_PAIRED_SEQS + 1) rows.resize(MAX_PAIRED_SEQS + 1);
+        for (size_t k = 1; k < rows.size(); ++k) if (!noGaps(rows[k]).empty()) kept.push_back(rows[k]);
+        if ((int)kept.size() > MAX_PAIRED_SEQS) kept.resize(MAX_PAIRED_SEQS);
+      }
       pairedRows[i] = kept;
       auto u = unpairedRows(i);
       if ((int)u.size() > maxSeqs) u.resize(maxSeqs);

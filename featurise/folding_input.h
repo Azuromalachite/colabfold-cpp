@@ -55,6 +55,12 @@ inline std::string canonicalFamily(const std::string& port, const std::string& m
   if (model == "protenix_v2") return "protenix2";
   return model;
 }
+inline bool supportsRnaMsa(const std::string& model) {
+  if (af2(model) || ef2(model) || model == "bioemu2") return false;
+  const auto& D = familyFor(canonicalFamily("af3", model));
+  if (D.msaFree || D.chaiMsaFeatures) return false;
+  return !D.proteinOnlyMsa || D.familyMsa == "rosettafold3";
+}
 
 // RFD4 design annotations travel with predictions for downstream scoring. Only
 // coordinate targets below become folding features; model controls remain explicit.
@@ -179,7 +185,7 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
             ": null requests a database search; the native resident API requires resolved A3M (or '' for no search)");
         const auto text = string(msa, pair.first);
         if (ef2(model) && !text.empty()) throw std::runtime_error("Native ESMFold2 has no encoder for supplied MSA");
-        if (kind == "rna" && !text.empty() && model != "alphafold3" && model != "af3" && model != "rosettafold3")
+        if (kind == "rna" && !text.empty() && !supportsRnaMsa(model))
           throw std::runtime_error(model + " has no encoder for supplied RNA MSA");
         validateMsa(text, sequence.size(), pair.first);
       }

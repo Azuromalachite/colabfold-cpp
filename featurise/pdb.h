@@ -52,7 +52,7 @@ inline std::vector<std::string> pdbLinkRecords(const std::vector<std::string>& r
   std::map<std::string, std::string> byAtom;
   for (auto& r : records) {
     if (r.rfind("ATOM", 0) != 0 && r.rfind("HETATM", 0) != 0) continue;
-    std::string key = r.substr(21, 1) + ":" + std::to_string(std::stoi(r.substr(22, 4))) + ":" + trimWs(r.substr(12, 4));
+    std::string key = r.substr(21, 1) + ":" + std::to_string(std::stoi(r.substr(22, 5))) + ":" + trimWs(r.substr(12, 4));
     byAtom.emplace(key, r);
   }
   for (auto& [from, to] : bonds) {

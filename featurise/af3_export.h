@@ -508,6 +508,7 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
   const Json* numbering = job.get(field);
   if (Json::absent(numbering)) return {};
   if (!numbering->isObject()) throw std::runtime_error(field + " must map chain IDs to residue numbers");
+  const bool modelField = field == "modelResidueNumbering";
   std::map<int, std::vector<int>> byAsym;
   int asym = 0;
   for (auto& entry : job.get("sequences")->a) {
@@ -523,11 +524,19 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
       if (!values->isArray() || values->a.size() != body.get("sequence")->s.size())
         throw std::runtime_error(field + " length differs from sequence for " + chain.s);
       auto& numbers = byAsym[asym];
+      std::set<int> seen;
       for (auto& value : values->a) {
-        if (!value.isNumber() || !jsIsInteger(value.n) || value.n < 1 || value.n > 9999
-            || (!numbers.empty() && value.n <= numbers.back()))
-          throw std::runtime_error(field + " must contain increasing integers in 1..9999");
-        numbers.push_back((int)value.n);
+        if (!value.isNumber() || !jsIsInteger(value.n))
+          throw std::runtime_error(field + " must contain integers");
+        const int v = (int)value.n;
+        if (modelField) {
+          if (value.n < 1 || value.n > 99999 || (!numbers.empty() && v <= numbers.back()))
+            throw std::runtime_error(field + " must contain increasing integers in 1..99999");
+        } else {
+          if (value.n < -9999 || value.n > 99999 || !seen.insert(v).second)
+            throw std::runtime_error(field + " must contain distinct integers in -9999..99999");
+        }
+        numbers.push_back(v);
       }
     }
   }
