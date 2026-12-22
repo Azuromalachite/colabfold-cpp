@@ -214,7 +214,13 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   std::vector<float> flat;
   int missing = 0;
   std::string examples;
-  for (auto& [c, r, n] : F.atomKeys) {
+  for (auto& atomKey : F.atomKeys) {
+    // NOT `for (auto& [c, r, n] : ...)`: the lookup lambda below captures r and n, and capturing a structured
+    // binding is C++20 - which Apple clang 14 refuses even at -std=c++20 - so g++ builds this and the Metal
+    // ports' clang does not.
+    const std::string& c = std::get<0>(atomKey);
+    const int r = std::get<1>(atomKey);
+    const std::string& n = std::get<2>(atomKey);
     const int outR = outputResidue(c, r);
     auto lookup = [&](const std::string& ch) -> const std::array<double, 3>* {
       // an mmCIF's label_seq_id IS the position: it comes first unless the job renumbers this residue, or a file
