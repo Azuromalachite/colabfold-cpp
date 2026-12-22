@@ -12,6 +12,9 @@ inline bool WIDE_TOKENS = false;
 // model.failed: ended and neither there, the input was removed, and waiting on would be for ever. False where the input is
 // another process's (a second GPU's rank, a featurised directory still being written).
 bool inputMade();
+// The job queue a --batch made for its own server, before the server starts: gone when the server first looks is removed,
+// where another process's --serve directory may be made later.
+inline std::string OWN_QUEUE;
 // Boltz-2's affinity pass (cpp/featurise/boltz_affinity.h): the input folded in `first` featurised again, cropped around
 // `binder` from the first fold's best sample (`coords`, float32 tokens x dense x 3), from the flags its featurisation
 // recorded there (affinity.args: any featurisation given --affinity writes it) - so a cold fold, a resident server and a

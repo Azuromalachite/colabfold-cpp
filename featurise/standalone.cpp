@@ -775,6 +775,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   BATCH_REPORTED = false;
   const std::string serve = tempDir();
   fetch::makeDirs(serve);
+  OWN_QUEUE = serve;
   for (size_t k = 0; k < lines.size(); ++k) BATCH_DIRS.push_back(tempDir());
   BATCH_DIRS.push_back(serve);
   // (the server sends each job's output to the job's log, through file descriptor 1: the logs are printed through a
