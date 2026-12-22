@@ -515,5 +515,28 @@ _condition_coordinate_1_atom.val2
                           (CIF+'_extra.a\n;unterminated','Unterminated CIF multiline value')]:
             self.prepare(bad,'.cif',error=error)
 
+    def test_esmfold2_protein_msa_policy(self):
+        msa = '>query\nAG\n>hit\nA-\n'
+        (self.root / 'chain.a3m').write_text(msa)
+        for model in ('esmfold2', 'esmfold2_1', 'esmfold2_fast', 'esmfold2_1_fast'):
+            with self.subTest(model=model, kind='protein-json'):
+                job = request()
+                job['sequences'][0]['protein']['unpairedMsa'] = msa
+                out = self.prepare(job, model=model)
+                self.assertEqual(out['sequences'][0]['protein']['unpairedMsa'], msa)
+            with self.subTest(model=model, kind='protein-cif'):
+                source = CIF + '_msa_paths_by_chain_id.X chain.a3m\n'
+                out = self.prepare(source, '.cif', model=model)
+                self.assertEqual(out['sequences'][0]['protein']['unpairedMsa'], msa)
+            with self.subTest(model=model, kind='rna-json'):
+                job = request()
+                job['sequences'] = [{'rna': dict(id='R', sequence='AC', unpairedMsa='>q\nAC\n>h\nAU\n')}]
+                self.prepare(job, model=model, error='has no encoder for supplied RNA MSA')
+        for model in ('esmfold2_lm600m', 'esmfold2_lm300m'):
+            with self.subTest(model=model, kind='protein-json'):
+                job = request()
+                job['sequences'][0]['protein']['unpairedMsa'] = msa
+                self.prepare(job, model=model, error='has no encoder for supplied MSA')
+
 
 if __name__=='__main__': unittest.main(verbosity=2)

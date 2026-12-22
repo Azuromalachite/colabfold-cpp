@@ -114,7 +114,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.centreRefConformers = flag(r, "centreRefConformers");
   f.paddedAtomKeys = flag(r, "paddedAtomKeys");
   f.qblockAtomKeys = flag(r, "qblockAtomKeys");
-  f.dropTerminalAtoms = code(r, "dropTerminalAtoms", {{"false", 0}, {"true", 1}, {"s:nucleic", 2}});
+  f.dropTerminalAtoms = code(r, "dropTerminalAtoms", {{"false", 0}, {"true", 1}, {"s:nucleic", 2}, {"s:protein", 3}});
   f.dedupeSelfMsa = code(r, "dedupeSelfMsa", {{"", -1}, {"false", 0}, {"true", 1}});
   f.atomizedElementNames = flag(r, "atomizedElementNames");
   f.atomizedUnknownRestype = code(r, "atomizedUnknownRestype",
@@ -122,7 +122,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.atomizedUnknownMsa = flag(r, "atomizedUnknownMsa");
   f.atomizedBackboneBonds = code(r, "atomizedBackboneBonds", {{"false", 0}, {"true", 1}, {"s:both", 2}});
   f.modifiedAsOneToken = flag(r, "modifiedAsOneToken");
-  f.entityKey = code(r, "entityKey", {{"s:letters", 0}, {"s:kind", 1}, {"s:residues", 2}});
+  f.entityKey = code(r, "entityKey", {{"s:letters", 0}, {"s:kind", 1}, {"s:residues", 2}, {"s:helico", 3}});
   f.chaiMsaFeatures = flag(r, "chaiMsaFeatures");
   const bool fused = cell(r, "fusedTemplateLayout") != "null";
   f.fusedDistogramBins = fused ? number(r, "fusedTemplateLayout.distogramBins", 0) : 0;
@@ -190,6 +190,8 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.protenixTemplateSlots = flag(r, "protenixTemplateSlots");
   f.rdkitCcdBonds = flag(r, "rdkitCcdBonds");
   f.ccdRestype = flag(r, "ccdRestype");
+  f.targetDnClass = flag(r, "targetDnClass");
+  f.protenixDnClass = flag(r, "protenixDnClass");
   {
     std::string v = cell(r, "familyMsa");
     if (v == "null") f.familyMsa = "";
@@ -219,7 +221,8 @@ inline const FamilyFlags& familyFor(const std::string& model) {
 // The conventions the featuriser alone reads: not `trunk.dialect.*` lines.
 inline bool featuriserOnlyKey(const std::string& key) {
   static const char* const only[] = {"protenixConformers", "boltz2ConformerSets", "intellifold2Conformers",
-                                     "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers"};
+                                     "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers",
+                                     "protenixDnClass"};
   for (const char* k : only) if (key == k) return true;
   return false;
 }

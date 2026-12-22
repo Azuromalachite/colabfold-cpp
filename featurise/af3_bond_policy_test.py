@@ -56,11 +56,71 @@ class Af3BondPolicyTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return entries(path)
 
+    @unittest.skipUnless(os.environ.get("ATOMWORKS_CASES"), "requires the public AtomWorks matrix")
+    def test_opendde_single_sequence_ccd_ligands(self):
+        # Stock OpenDDE 1.1.0 and 2.0.0 with use_msa=false use the CCD type
+        # in restype, the single query row and its profile. The three A3P
+        # ligands in 4NDZ each contribute 27 adenine tokens (AF3 class 22).
+        source = Path(os.environ["ATOMWORKS_CASES"]) / "4ndz.cif"
+        for family in ("opendde", "opendde_v2"):
+            with self.subTest(family=family):
+                prepared = self.root / family
+                args = [str(BINARY), "prepare-input", f"--input={source}",
+                        f"--out={prepared}", f"--family={family}"]
+                if ccd := os.environ.get("LOCALFOLD_TEST_CCD"):
+                    args.append(f"--ccd={ccd}")
+                subprocess.run(args, check=True, capture_output=True, text=True)
+                job = json.loads((prepared / "job.json").read_text())
+                features = self.export(job, family)
+                types = integers(features, "batch.aatype")
+                self.assertEqual(len(types), 1927)
+                self.assertEqual(types.count(22), 81)
+                self.assertEqual(integers(features, "batch.msaPacked"),
+                                 tuple((1 << 16) | value for value in types))
+                profile = features["batch.profile"][1]
+                one_hot = [struct.pack("<31f", *(int(k == value) for k in range(31)))
+                           for value in range(31)]
+                self.assertEqual(profile, b"".join(one_hot[value] for value in types))
+
     def edge(self, features, expected):
         kind, data = features.get('batch.bondMatrix', ('t', bytes(16)))
         self.assertEqual(kind, 't')
         matrix = struct.unpack('<' + 'f' * (len(data) // 4), data)
         self.assertEqual(matrix, (0, expected, expected, 0))
+
+    def test_protenix_query_rows(self):
+        from folding_input_test import request as single_chain
+        for family in ('protenix2', 'mol1'):
+            with self.subTest(family=family):
+                features = self.export(single_chain(), family)
+                self.assertEqual(features['batch.sequences'], ('m', ('2',)))
+                rows = integers(features, 'batch.msaPacked')
+                self.assertEqual(rows[:2], rows[2:])
+                self.assertEqual([value & 255 for value in rows], [0, 7, 0, 7])
+                self.assertTrue(all(value & (1 << 16) for value in rows))
+        # Helico shares the base dialect and has no MSA stack.
+        self.assertEqual(self.export(single_chain(), 'helico')['batch.sequences'], ('m', ('1',)))
+
+    @unittest.skipUnless(os.environ.get("ATOMWORKS_CASES"), "requires the public AtomWorks matrix")
+    def test_protenix_modified_dna_msa(self):
+        # Mol-1 bfc01fa, Protenix v2.0.0, and OpenDDE 1.1/2.0 use the DNA
+        # unknown MSA slot (31) on all 21 tokens of 5HC at C:7.
+        source = Path(os.environ["ATOMWORKS_CASES"]) / "7psx.cif"
+        for family, expected_rows in (('protenix2', 2), ('mol1', 2), ('opendde', 1), ('opendde_v2', 1)):
+            with self.subTest(family=family):
+                prepared = self.root / family
+                args = [str(BINARY), "prepare-input", f"--input={source}",
+                        f"--out={prepared}", f"--family={family}"]
+                if ccd := os.environ.get("LOCALFOLD_TEST_CCD"):
+                    args.append(f"--ccd={ccd}")
+                subprocess.run(args, check=True, capture_output=True, text=True)
+                features = self.export(json.loads((prepared / "job.json").read_text()), family)
+                rows = integers(features, 'batch.msaPacked')
+                self.assertEqual(len(rows), expected_rows * 118)
+                if expected_rows == 2:
+                    self.assertEqual(rows[:118], rows[118:])
+                self.assertEqual([i for i, v in enumerate(rows[:118]) if v & 255 == 31],
+                                 list(range(85, 106)))
 
     def test_annotated_glycans_keep_reducing_end_oxygen(self):
         for topology in (False, True):
@@ -111,13 +171,16 @@ class Af3BondPolicyTest(unittest.TestCase):
                             self.assertTrue(any(actual[key][1]))
 
     def test_intellifold_connections_and_implicit_backbone(self):
-        for topology in (False, True):
-            with self.subTest(topology=topology):
-                self.edge(self.export(request(topology=topology), 'intellifold2'), int(topology))
-                canonical = request(atoms=('C', 'N'), topology=topology)
-                self.edge(self.export(canonical, 'intellifold2'), 0)
-                canonical['modelResidueNumbering']['A'] = [1, 5]
-                self.edge(self.export(canonical, 'intellifold2'), int(topology))
+        for topology, reverse in itertools.product((False, True), repeat=2):
+            for atoms, positions, expected in (
+                    (('SG', 'SG'), (1, 2), 1),
+                    (('C', 'N'), (1, 2), int(not topology)),
+                    (('C', 'N'), (1, 5), 1)):
+                with self.subTest(topology=topology, reverse=reverse, atoms=atoms, positions=positions):
+                    job = request(atoms=atoms, positions=positions, topology=topology)
+                    if reverse:
+                        job['bondedAtomPairs'][0].reverse()
+                    self.edge(self.export(job, 'intellifold2'), expected)
 
     def test_openbind_atomizes_only_annotated_nonbackbone_links(self):
         plain = self.export(request(), 'openbind0')
@@ -252,6 +315,82 @@ class Af3BondPolicyTest(unittest.TestCase):
                 for key in ('batch.bondMatrix', 'batch.residueIndex', 'batch.aatype'):
                     self.assertEqual(actual.get(key), control.get(key))
 
+
+    def test_opendde_unknown_dna_and_rna_msa_encoding(self):
+        # Unknown DNA ('N' -> DN, aatype 30) must map to MSA code 31 for both
+        # OpenDDE v1 (single-sequence overwrite) and OpenDDE v2 (unknownMasked
+        # clearUnknownMsa), while unknown RNA ('N', aatype 30) stays at code 30.
+        job = {
+            'name': 'dn_rn_msa',
+            'modelSeeds': [1],
+            'sequences': [
+                {'dna': {'id': 'A', 'sequence': 'ANC'}},
+                {'rna': {'id': 'B', 'sequence': 'ANC'}},
+            ],
+        }
+        for family in ('protenix2', 'mol1', 'opendde', 'opendde_v2'):
+            with self.subTest(family=family):
+                features = self.export(job, family)
+                aa = integers(features, 'batch.aatype')
+                is_dna = integers(features, 'batch.isDna')
+                is_rna = integers(features, 'batch.isRna')
+                rows = integers(features, 'batch.msaPacked')
+                n_tok = len(aa)
+                self.assertEqual(n_tok, 6)
+                self.assertEqual((aa[1], is_dna[1], is_rna[1]), (30, 1, 0))
+                self.assertEqual((aa[4], is_dna[4], is_rna[4]), (30, 0, 1))
+                self.assertEqual(rows[1] & 255, 31)
+                self.assertEqual(rows[4] & 255, 30)
+                _, prof_bytes = features['batch.profile']
+                prof = struct.unpack('<' + 'f' * (len(prof_bytes) // 4), prof_bytes)
+                self.assertAlmostEqual(prof[1 * 31 + 30], 1.0)
+                self.assertAlmostEqual(prof[4 * 31 + 30], 1.0)
+
+    def test_opendde_template_frame_epsilon(self):
+        # Protenix, Mol-1, and OpenDDE 1.1.0/2.0.0 all compute
+        # TemplateFeatures.compute_template_unit_vector with +1e-6 after each norm.
+        tmpl_cif = (
+            "data_T\nloop_\n"
+            "_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+            "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+            "_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n"
+            "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n"
+            "_atom_site.B_iso_or_equiv\n_atom_site.auth_seq_id\n_atom_site.auth_comp_id\n"
+            "_atom_site.auth_asym_id\n_atom_site.auth_atom_id\n_atom_site.pdbx_PDB_model_num\n"
+            "ATOM 1 N N . ALA A 1 1 ? 0.0 1.458 0.0 1.0 10.0 1 ALA A N 1\n"
+            "ATOM 2 C CA . ALA A 1 1 ? 0.0 0.0 0.0 1.0 10.0 1 ALA A CA 1\n"
+            "ATOM 3 C C . ALA A 1 1 ? 1.525 0.0 0.0 1.0 10.0 1 ALA A C 1\n"
+            "ATOM 4 C CB . ALA A 1 1 ? -0.529 -0.774 -1.205 1.0 10.0 1 ALA A CB 1\n"
+            "ATOM 5 N N . ALA A 1 2 ? 0.000001 1.458 0.0 1.0 10.0 2 ALA A N 1\n"
+            "ATOM 6 C CA . ALA A 1 2 ? 0.000001 0.0 0.0 1.0 10.0 2 ALA A CA 1\n"
+            "ATOM 7 C C . ALA A 1 2 ? 1.525001 0.0 0.0 1.0 10.0 2 ALA A C 1\n"
+            "ATOM 8 C CB . ALA A 1 2 ? -0.528999 -0.774 -1.205 1.0 10.0 2 ALA A CB 1\n"
+        )
+        job = dict(
+            name='tmpl_eps', dialect='alphafold3', version=4, modelSeeds=[7],
+            sequences=[{'protein': dict(
+                id='A', sequence='AA', unpairedMsa='', pairedMsa='',
+                templates=[dict(mmcif=tmpl_cif, queryIndices=[0, 1], templateIndices=[0, 1])],
+            )}],
+        )
+        af3 = struct.unpack('<12f', self.export(job, 'alphafold3')['template.0.unitVector'][1])
+        self.assertAlmostEqual(af3[3], 1.0, places=5)
+        ref = struct.unpack('<12f', self.export(job, 'opendde')['template.0.unitVector'][1])
+        self.assertAlmostEqual(ref[3], 0.5, places=5)
+        self.assertEqual(struct.unpack('<12f', self.export(job, 'opendde_v2')['template.0.unitVector'][1]), ref)
+        for family in ('protenix2', 'mol1'):
+            with self.subTest(family=family):
+                feat = self.export(job, family)
+                idx = integers(feat, 'template.0.featuresIdx')
+                vals = struct.unpack(f'<{len(feat["template.0.featuresVal"][1]) // 4}f',
+                                     feat['template.0.featuresVal'][1])
+                width = len(idx) // 4
+                got = []
+                for pair in range(4):
+                    cols = {idx[pair * width + q]: vals[pair * width + q]
+                            for q in range(width) if idx[pair * width + q] >= 0}
+                    got.extend([cols.get(104, 0.0), cols.get(105, 0.0), cols.get(106, 0.0)])
+                self.assertEqual(tuple(got), ref)
 
 if __name__ == '__main__':
     unittest.main()

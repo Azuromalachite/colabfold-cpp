@@ -50,7 +50,7 @@ namespace lf::fetch {
 // featurise/check_blob_pins.py holds the table to Hugging Face: each file (and companion) the same bytes at the
 // revision as at its `since` - run it after moving either.
 inline const std::string AF3_ANY_MODEL = "https://huggingface.co/sokrypton/af3-any-model/resolve/";
-inline const std::string AF3_ANY_MODEL_REVISION = "e576f94acc4282f6ef868fc6a08ff54b5293cd6a";
+inline const std::string AF3_ANY_MODEL_REVISION = "6174971c32c33c5b33ae57cc1d7b1a623b663854";
 inline const std::string AF3_ANY_MODEL_R2 = "98f787eacd6e49cdba88e044622773a8702f03fe";   // (a blob with no .source)
 struct BlobEntry { std::string name, file, since, companion = ""; };   // (companion: a file beside it, fetched with it)
 inline const std::vector<BlobEntry>& blobTable() {
@@ -61,6 +61,11 @@ inline const std::vector<BlobEntry>& blobTable() {
                            // chai1 with the trunk half of its restraint columns, for a job's pocket and contact
                            // constraints (af3-any-model PR #11; every r3 tensor unchanged, af3/src/constraints.cuh)
                            chaiRestraints = "409646dfb573f2b008a2c96537cf2d5aca82908a",
+                           // Protenix-2, Mol-1 and both OpenDDE releases with the DNA unknown's two target_feat rows
+                           // (protenix_dn / opendde_dn: a 449-wide target_feat, af3_weights.h withDnRows) and
+                           // per-layer int8 row blocks (colabfold-jax #47)
+                           protenix2Dn = "a801e597dc925ed648742ea2e5b06f3988b5c196", mol1Dn = "19e02f1a7c8998dc8b76fd91bf7a01e4bc221261",
+                           openddeDn = "47c4b67e37ed606c959f91502bf260087de28a43", opendde2Dn = "6174971c32c33c5b33ae57cc1d7b1a623b663854",
                            rf3Absent = "535beb5f1c0f3849d23dcdc9c28a3d2338173266",
                            // biohub's ESMFold2 and ESMFold2-Fast at blob convention 4 (451 s_inputs rows, DN kept),
                            // float32 - the walk's (ef2/make_walk.py) - with each one's language-model shim beside it
@@ -72,8 +77,6 @@ inline const std::vector<BlobEntry>& blobTable() {
                            // biohub's ESMFold2.1 and ESMFold2.1-Fast (2026-12-03): the two above with a retrained
                            // confidence head, every other record theirs (colabfold-jax converters/esmfold2.py)
                            ef21 = "a6d5b4833d57d5707dd1c22653e9de9e5da186be",
-                           // OpenDDE-v2 (Aureka, the OpenDDE-v2 Community License; colabfold-jax converters/opendde.py)
-                           opendde2 = "73fab36883c193147799069fe40ce9d3b7eb0b10",
                            af2 = "522ab4089e8ce7776f7aa023f337d6b0c312277a",
                            rfd4pBlob = "43ae45d2be12a7832c4105858ddf92a6277d25b2",
                            // ESM3 Small Open (biohub/esm3-sm-open-v1, MIT) with its structure encoder, written by
@@ -83,16 +86,17 @@ inline const std::vector<BlobEntry>& blobTable() {
     {"af3", "alphafold3/af3.int8.bin.zst", r2},     // (Google DeepMind's: academic, non-commercial use, terms first)
     {"chai1", "chai1/chai1.int8.bin.zst", chaiRestraints},
     {"boltz2", "boltz2/boltz2.int8.bin.zst", boltzAffinity},
-    {"protenix2", "protenix/protenix2.int8.bin.zst", r2},
+    {"protenix2", "protenix/protenix2.int8.bin.zst", protenix2Dn},
     {"intellifold2", "intellifold2/intellifold2.int8.bin.zst", r2},
     {"rosettafold3", "rosettafold3/rosettafold3.int8.bin.zst", rf3Absent},   // (its absent s_inputs rows)
     {"openbind0", "openfold3/openbind0.int8.bin.zst", r2},
-    {"opendde", "opendde/opendde.int8.bin.zst", r2},
-    {"opendde_v2", "opendde/opendde_v2.int8.bin.zst", opendde2},
+    {"opendde", "opendde/opendde.int8.bin.zst", openddeDn},
+    // (OpenDDE-v2: Aureka, the OpenDDE-v2 Community License; colabfold-jax converters/opendde.py)
+    {"opendde_v2", "opendde/opendde_v2.int8.bin.zst", opendde2Dn},
     // Helico (Open-Athena, Apache-2.0): int8 at the commit that published it (af3-any-model converters/helico.py)
     {"helico", "helico/helico.int8.bin.zst", "033ef45e33bfad72476e240ece6a8c78630399bb"},
-    // Mol-1 (Molence Bio, Apache-2.0): int8 at the commit that published it
-    {"mol1", "mol1/mol1.int8.bin.zst", "1b41e3337b861081c321420c3f4a40ff9e2a6044"},
+    // Mol-1 (Molence Bio, Apache-2.0)
+    {"mol1", "mol1/mol1.int8.bin.zst", mol1Dn},
     {"esm2", "lm/esm2.bin.zst", r2},                // (chai-1's ESM2 3B: int8 as published, its only form)
     {"esmc", "lm/esmc.bin.zst", ef2c4},             // (ESMFold2's ESM-C 6B: int8 as published, its only form)
     // (ESMFold2-fast's ESM-C 300M and 600M, int8 as published - 1.6e-2 relRMS from the float model)

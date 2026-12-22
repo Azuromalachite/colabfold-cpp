@@ -80,6 +80,12 @@ int main() {
     link("only_peptide", {"X",101,"C"}, {"X",205,"N"});
     publishCif(output, job, {{"X","X"},{"Y","Y"},{"Z","Z"}});
     if (output.count("struct_conn")) throw std::runtime_error("Empty connection category retained");
+    // A chain entry without an id is refused, never read through a null
+    bool refused = false;
+    try { auto unnamed = raw; publishCif(unnamed, json(R"({"sequences":[{"protein":{"sequence":"CCC"}},
+        {"protein":{"id":"Y","sequence":"C"}},{"rna":{"id":"Z","sequence":"ACG"}}]})"), {{"X","X"},{"Y","Y"},{"Z","Z"}}); }
+    catch (const std::runtime_error& e) { refused = std::string(e.what()) == "chain ID must be a string"; }
+    if (!refused) throw std::runtime_error("A chain without an id was not refused");
     std::cout << "Connection conventions, atom preservation and repeat publication passed\n";
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

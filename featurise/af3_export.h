@@ -466,7 +466,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     } else if (p.real) {
       TemplateSlot read = slots[p.slot].slot;   // (openbind0: a modified residue is typed UNK, its N, CA, C and CB in ALA's slots)
       if (D.templateModified == 3) std::replace(read.aatype.begin(), read.aatype.end(), UNK_AATYPE, 0);
-      Geometry g = templateGeometry(read, slots[p.slot].mask, tokens, D.chaiTemplates);
+      Geometry g = templateGeometry(read, slots[p.slot].mask, tokens, D.chaiTemplates,
+                                    D.name == "intellifold2" || familyBase(D.name) == "opendde");
       E.i(q + ".distogramBin", g.bin);
       E.m(q + ".distogramBins", g.bins);
       E.t(q + ".pseudoBetaMask2d", g.pseudoBetaMask2d);
@@ -507,6 +508,7 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
   const Json* numbering = job.get(field);
   if (Json::absent(numbering)) return {};
   if (!numbering->isObject()) throw std::runtime_error(field + " must map chain IDs to residue numbers");
+  const bool modelField = field == "modelResidueNumbering";
   std::map<int, std::vector<int>> byAsym;
   int asym = 0;
   for (auto& entry : job.get("sequences")->a) {
@@ -522,11 +524,19 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
       if (!values->isArray() || values->a.size() != body.get("sequence")->s.size())
         throw std::runtime_error(field + " length differs from sequence for " + chain.s);
       auto& numbers = byAsym[asym];
+      std::set<int> seen;
       for (auto& value : values->a) {
-        if (!value.isNumber() || !jsIsInteger(value.n) || value.n < 1 || value.n > 9999
-            || (!numbers.empty() && value.n <= numbers.back()))
-          throw std::runtime_error(field + " must contain increasing integers in 1..9999");
-        numbers.push_back((int)value.n);
+        if (!value.isNumber() || !jsIsInteger(value.n))
+          throw std::runtime_error(field + " must contain integers");
+        const int v = (int)value.n;
+        if (modelField) {
+          if (value.n < 1 || value.n > 99999 || (!numbers.empty() && v <= numbers.back()))
+            throw std::runtime_error(field + " must contain increasing integers in 1..99999");
+        } else {
+          if (value.n < -9999 || value.n > 99999 || !seen.insert(v).second)
+            throw std::runtime_error(field + " must contain distinct integers in -9999..99999");
+        }
+        numbers.push_back(v);
       }
     }
   }
@@ -1005,8 +1015,10 @@ inline Af3Export exportAf3(const Args& args) {
   { // the Protenix lineage's CCD restype and CCD-ligand caps (featurise.h ccdRestype, isCcdLigandEnd)
     o.ccdRestype = D.ccdRestype;
     o.ccdLigandBackboneBonds = familyFor(familyBase(familyName)).ccdRestype;  // Helico keeps caps despite unknown restypes.
-    o.typedQueryRow = o.ccdRestype && !D.unknownMasked;   // (this and the next: not checked against OpenDDE 2.0.0)
-    o.ccdLigandRestype = o.typedQueryRow && args.option("template-slots").empty();   // (--template-slots: a training entry)
+    o.typedQueryRow = o.ccdRestype;   // verified against OpenDDE 2.0.0: same as opendde v1
+    // Both OpenDDE releases read ligand identity from the CCD. The v2 mask
+    // only concerns unknown polymer residues (e.g. a ligand A3P is RNA A).
+    o.ccdLigandRestype = o.ccdRestype && args.option("template-slots").empty();   // (--template-slots: a training entry)
   }
   o.unresolvedLeavingAtoms = D.unresolvedLeavingAtoms; o.ligandMsaUnk = D.ligandMsaUnk;
   o.atomizeLigandBonded = D.atomizeLigandBonded; o.declaredBondCharge = D.declaredBondCharge;
@@ -1016,12 +1028,15 @@ inline Af3Export exportAf3(const Args& args) {
   o.atomizedElementNames = D.atomizedElementNames; o.atomizedUnknownRestype = D.atomizedUnknownRestype;
   o.atomizedUnknownMsa = D.atomizedUnknownMsa; o.atomizedBackboneBonds = D.atomizedBackboneBonds;
   o.modifiedAsOneToken = D.modifiedAsOneToken; o.entityKey = D.entityKey;
-  o.terminalAtoms = D.dropTerminalAtoms == 1 ? 1 : D.dropTerminalAtoms == 2 ? 2 : 0;
+  o.terminalAtoms = D.dropTerminalAtoms;
   // AlphaFold 3's query-only alignment (alphafold3/model/features.py:510-572): every chain's unpaired MSA is its query,
   // and so is its "paired" one; a monomer or homomer keeps both (no deduplication without pairing), a heteromer pairs
   // and deduplicate_unpaired_sequences drops the unpaired copy - one row - and a ligand-only job has its gap row alone
-  const bool af3Family = (D.base.empty() ? D.name : D.base) == "alphafold3";
-  o.duplicateQueryRow = D.dedupeSelfMsa == 0 && (!af3Family || (!sequence.empty() && proteinSeqs.size() <= 1));
+  // Protenix v2.0.0 and Mol-1 keep the paired and unpaired
+  // queries until cleanup_unpaired_features runs for distinct proteins.
+  const auto& base = D.base.empty() ? D.name : D.base;
+  const bool pairDistinct = base == "alphafold3" || base == "protenix2" || base == "mol1";
+  o.duplicateQueryRow = D.dedupeSelfMsa == 0 && (!pairDistinct || (!sequence.empty() && proteinSeqs.size() <= 1));
   o.queryOnce = D.dedupeSelfMsa == 1;
   o.nativeNonproteinMsa = D.nativeNonproteinMsa;
   for (auto& k : msaColumnKinds) if (k != "protein") o.msaCoversNucleic = true;
@@ -1197,7 +1212,22 @@ inline Af3Export exportAf3(const Args& args) {
       chai1ConstraintFeatures(t, request.constraints, batch.tokenDistanceRestraint, batch.tokenPairPocketRestraint);
     }
   }
+  // OpenDDE's make_dummy_feature copies the final restype into both the
+  // query and profile, including ligands. Real alignments use the MSA pool.
+  if (familyBase(familyName) == "opendde" && !alignment.present && args.option("template-slots").empty()) {
+    for (int t = 0; t < batch.tokens; ++t) {
+      batch.msa[t] = batch.aatype[t];
+      auto row = batch.profile.begin() + (size_t)t * RESTYPES;
+      std::fill_n(row, RESTYPES, 0.f);
+      row[batch.aatype[t]] = 1.f;
+    }
+  }
   if (D.unknownMasked) clearUnknownMsa(batch, unknownMaskedTokens(batch));   // (after every family's own MSA rows)
+  // Protenix, Mol-1, and both OpenDDE releases remap DNA unknown (class 30) to
+  // MSA alphabet slot 31, leaving the 31-class profile and RNA unknowns at 30
+  // (protenixDnClass: af3-any-model's PROTENIX_DN_CLASS, evoformer.protenix_msa_rows).
+  // Run after OpenDDE's single-sequence fill and unknownMasked query rewrite.
+  if (!D.msaFree && D.protenixDnClass) protenixMsaDnaUnknown(batch);
   // helico (msaFree): trained with no alignment by any route - the port skips the MSA module, and s_inputs' profile and
   // deletion mean are zero whatever the job's alignment held (Helico's model/features.py build_s_inputs, use_msa=False)
   if (D.msaFree) {

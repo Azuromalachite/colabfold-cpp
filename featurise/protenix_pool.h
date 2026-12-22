@@ -11,7 +11,8 @@
 //     dropped, and paired rows all gap over the chains dropped
 //   crop: paired to 8,192, unpaired to 16,384 less the paired; stacked side by side, row k beside row k; the paired rows
 //     first. A non-protein chain's rows that are all gap in its columns read its query
-// Its codes are mapped to AlphaFold 3's (gap 21; RNA 22-25; both nucleic unknowns 30); the profile likewise.
+// Build the alignment and profile in the shared alphabet (gap 21, RNA 22-25, both nucleic unknowns 30).
+// Export restores the distinct DNA unknown in the MSA after computing the 31-class profile.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -228,6 +229,16 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
     b.deletionMean[t] = (float)delMean[c][k];
   }
   return true;
+}
+
+// Protenix projections read the DNA unknown from the otherwise unused
+// MSA alphabet slot 31. Class 30 is the RNA unknown.
+inline void protenixMsaDnaUnknown(Batch& b) {
+  for (int t = 0; t < b.tokens; ++t) if (b.isDna[t])
+    for (int r = 0; r < b.sequences; ++r) {
+      auto& code = b.msa[(size_t)r * b.tokens + t];
+      if (code == 30) code = 31;
+    }
 }
 
 }  // namespace lf

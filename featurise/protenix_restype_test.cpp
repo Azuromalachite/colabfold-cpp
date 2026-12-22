@@ -1,11 +1,19 @@
 // CPU regression for Protenix add_cano_seq_resname, using real CCD components.
 // g++ -std=c++17 -O2 -pthread protenix_restype_test.cpp -o test && ./test components.cif
-#include "featurise.h"
+#include "protenix_pool.h"
 #include <cassert>
 #include <iostream>
 
 int main(int argc, char** argv) {
   assert(argc == 2);
+  // DNA N, RNA N and a gap in the same two-row pool.
+  lf::Batch pool;
+  pool.tokens = 3;
+  pool.sequences = 2;
+  pool.isDna = {1, 0, 1};
+  pool.msa = {30, 30, 21, 26, 30, 30};
+  lf::protenixMsaDnaUnknown(pool);
+  assert(pool.msa == std::vector<int8_t>({31, 30, 21, 26, 30, 31}));
   struct Case { const char* code; const char* sequence; const char* kind;
                 const char* letter; const char* type; int expected; };
   const Case cases[] = {

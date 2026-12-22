@@ -73,6 +73,16 @@ inline int esmfold2BlobBins(const std::string& dir) {
                            " (esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast, esmfold2_lm600m, esmfold2_lm300m)");
 }
 
+// The experimental tier (Synthyra/ESMFold2-600 and -300: msa_encoder.enabled false, disable_msa_features true) reads
+// no alignment at all, where the released ESMFold2-Fast reads its profile and ESMFold2 also encodes it. Named by the
+// selected checkpoint; a float32 export (or no --weights) cannot say which it is, and the port refuses there instead
+// (meta/msaFeatures 0 and no MSA encoder against an alignment of more than its query).
+inline std::string esmfold2NoAlignmentCheckpoint(const std::string& weightsDir) {
+  if (weightsDir.empty() || isFloat32Export(weightsDir)) return "";
+  const std::string base = checkpointName(weightsDir);
+  return base == "esmfold2_lm300m" || base == "esmfold2_lm600m" ? base : "";
+}
+
 inline Esmfold2Export exportEsmfold2(const Args& args) {
   Esmfold2Export out;
   std::string sequence = upper(trimWs(args.option("sequence")));
@@ -85,16 +95,17 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   std::vector<DeclaredBond> declaredBonds;
   bool haveJob = false;
   double jobSeed = -1;       // the job's modelSeeds[0], recorded as job.seed (af3's): the port folds with it unless --seed
+  std::vector<OptText> jobUnpaired, jobPaired;
   if (!args.option("job").empty()) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
     const std::string text = readFile(args.option("job"));
     Job job = jobFromJson(text);
     if (job.hasSeed) jobSeed = job.seed;
     for (auto& note : job.notes) out.said.push_back("job: " + note);
-    // the page's rule (web/app.js): a job's own alignments are AlphaFold 3's - refused, where they had been dropped in
-    // silence (the fold run from each chain's own row); --a3m names an alignment instead
-    if (job.hasAlignments && args.option("a3m").empty())
-      throw std::runtime_error("the job's own alignments are AlphaFold 3's - fold it with cf-af3, or name an alignment with --a3m");
+    if (job.hasAlignments && args.option("a3m").empty()) {
+      jobUnpaired = job.unpaired;
+      jobPaired = job.paired;
+    }
     request = expandEntities(job.entities);
     out.chainIds = chainIdsByAsym(request);
     checkConstraints(request.constraints, "esmfold2", "ESMFold2");
@@ -107,6 +118,10 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (size_t i = 0; i < request.chainKinds.size(); ++i) kinds += (i ? "," : "") + request.chainKinds[i];
     if (!job.userCcd.empty()) components.addUserCcd(job.userCcd);
   }
+  // an alignment handed to a model that reads none is refused, not dropped: the job's own or --a3m's
+  if (!jobUnpaired.empty() || !args.option("a3m").empty())
+    if (const std::string base = esmfold2NoAlignmentCheckpoint(args.option("weights")); !base.empty())
+      throw std::runtime_error(base + " folds from the sequence alone (it reads no alignment)");
   FeaturiseOptions o;
   if (haveJob) {
     for (auto& l : request.ligands) {
@@ -194,7 +209,10 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
              : esmfold2Aatype(b.aatype[t]);
     residueType[t] = code;
     aatype[(size_t)t * CLASSES + code] = 1;
-    int id = code >= 2 && code <= 21 ? ESM_ID[code] : code == UNKNOWN ? 3 : 24;
+    // Upstream biohub/esm (prepare_input.py:_compute_esm_input_id), Synthyra/FastPLMs
+    // (esmfold2_prepare_input.py), and colabfold-jax all omit UNK from PROTEIN_3TO1 and map
+    // UNK ('X') to token 24 (ESM-C's 'X' / DNA_RNA_LIGAND_INPUT_ID), not 3 (<unk>).
+    int id = code >= 2 && code <= 21 ? ESM_ID[code] : 24;
     inputIds[t] = molType[t] == MOL_PROTEIN && !atomised[t] ? id : 24;
   }
   auto zeroBase = [](const std::vector<int>& v) { std::vector<int> o(v.size()); for (size_t i = 0; i < v.size(); ++i) o[i] = v[i] - 1; return o; };
@@ -334,13 +352,36 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     std::map<int, Msa> chainMsa;
     size_t proteinAt = 0;
     for (size_t c = 0; c < chainSeqs.size(); ++c) {
-      if (c < chainKinds.size() && chainKinds[c] != "protein") continue;
+      const bool hasJobPaired = c < jobPaired.size() && jobPaired[c].present && !jobPaired[c].text.empty();
+      const bool hasJobUnpaired = c < jobUnpaired.size() && jobUnpaired[c].present && !jobUnpaired[c].text.empty();
+      if (c < chainKinds.size() && chainKinds[c] != "protein") {
+        if (hasJobPaired || hasJobUnpaired)
+          throw std::runtime_error("ESMFold2 has no encoder for supplied " + upper(chainKinds[c]) + " MSA");
+        continue;
+      }
       std::string path = proteinAt < a3ms.size() ? a3ms[proteinAt] : "";
       ++proteinAt;
       Msa m;
-      const size_t twin = std::find(chainSeqs.begin(), chainSeqs.end(), chainSeqs[c]) - chainSeqs.begin();
+      size_t twin = c;
+      for (size_t i = 0; i < c; ++i)
+        if ((i >= chainKinds.size() || chainKinds[i] == "protein") && chainSeqs[i] == chainSeqs[c]) { twin = i; break; }
+      const int twinAsym = twin < c && twin < firstToken.size() ? firstToken[twin].first : -1;
       if (!path.empty()) m = parse(readFile(path));
-      else if (proteinAt > a3ms.size() && chainMsa.count((int)twin)) m = chainMsa[(int)twin];   // (esm gives every copy its entry's)
+      else if (hasJobPaired || hasJobUnpaired) {
+        if (hasJobPaired) m = parse(jobPaired[c].text);
+        if (hasJobUnpaired) {
+          Msa u = parse(jobUnpaired[c].text);
+          if (m.rows.empty()) m = std::move(u);
+          else {
+            const size_t start = (!u.rows.empty() && u.rows[0] == m.rows[0]) ? 1 : 0;
+            for (size_t r = start; r < u.rows.size(); ++r) {
+              m.rows.push_back(std::move(u.rows[r]));
+              m.dels.push_back(std::move(u.dels[r]));
+            }
+          }
+        }
+      } else if (!args.option("a3m").empty() && proteinAt > a3ms.size() && twinAsym >= 0 && chainMsa.count(twinAsym))
+        m = chainMsa[twinAsym];   // (esm gives every copy its entry's)
       else {
         std::vector<int> r;
         for (char ch : chainSeqs[c]) r.push_back(code(ch));

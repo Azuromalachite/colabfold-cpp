@@ -114,9 +114,12 @@ inline std::string keyOf(const std::string& chain, double residue, const std::st
 }
 
 // the starting frame, every atom by (chain, residue, name) from a PDB or an mmCIF, as export_input.mjs reads it
-inline std::vector<float> propagationFrame(const std::string& path, const bioemu2::Features& F) {
+template <typename OutputResidue>
+inline std::vector<float> propagationFrame(const std::string& path, const bioemu2::Features& F,
+                                           const OutputResidue& outputResidue,
+                                           const std::map<std::string, std::string>& chainLetter = {}) {
   std::string text = readFile(path);
-  std::map<std::string, std::array<double, 3>> where;
+  std::map<std::string, std::array<double, 3>> where, whereLabel;
   bool cif = false;
   {
     bool data = false, site = false;
@@ -128,40 +131,83 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   }
   if (cif) {
     std::vector<std::string> columns;
-    for (auto& line : splitLines(text))
+    const auto lines = splitLines(text);
+    bool inAtomSite = false;
+    std::vector<std::string> rows;
+    for (auto& raw : lines) {
+      std::string line = trimWs(raw);
+      if (line.empty() || line[0] == '#') {
+        if (!rows.empty()) inAtomSite = false;
+        continue;
+      }
       if (line.compare(0, 11, "_atom_site.") == 0) {
+        if (!rows.empty()) break;
+        inAtomSite = true;
         std::string c = line.substr(11);
         size_t sp = c.find_first_of(" \t");
         columns.push_back(sp == std::string::npos ? c : c.substr(0, sp));
+        continue;
       }
+      if (!inAtomSite) continue;
+      if (line == "loop_" || line[0] == '_' || line.compare(0, 5, "data_") == 0) {
+        inAtomSite = false;
+        continue;
+      }
+      rows.push_back(line);
+    }
     auto col = [&](const std::string& name) {
       auto it = std::find(columns.begin(), columns.end(), name);
       return it == columns.end() ? -1 : (int)(it - columns.begin());
     };
-    for (auto& line : splitLines(text)) {
-      if (!(line.compare(0, 5, "ATOM ") == 0 || line.compare(0, 5, "ATOM\t") == 0 || line.compare(0, 7, "HETATM ") == 0
-            || line.compare(0, 7, "HETATM\t") == 0)) continue;
+    const int cGroup = col("group_PDB");
+    const int cAuthAsym = col("auth_asym_id"), cLabelAsym = col("label_asym_id");
+    const int cAuthSeq = col("auth_seq_id"), cLabelSeq = col("label_seq_id");
+    const int cAtom = col("label_atom_id"), cX = col("Cartn_x"), cY = col("Cartn_y"), cZ = col("Cartn_z");
+    for (auto& line : rows) {
       std::vector<std::string> v;
-      std::string cur;
-      for (char ch : trimWs(line)) {
-        if (ch == ' ' || ch == '\t') { if (!cur.empty()) { v.push_back(cur); cur.clear(); } }
-        else cur += ch;
+      for (size_t i = 0; i < line.size(); ) {
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        if (i >= line.size()) break;
+        if (line[i] == '\'' || line[i] == '"') {
+          char q = line[i++];
+          size_t start = i;
+          while (i < line.size() && !(line[i] == q && (i + 1 == line.size() || line[i + 1] == ' ' || line[i + 1] == '\t'))) ++i;
+          v.push_back(line.substr(start, i - start));
+          if (i < line.size()) ++i;
+        } else {
+          size_t start = i;
+          while (i < line.size() && line[i] != ' ' && line[i] != '\t') ++i;
+          v.push_back(line.substr(start, i - start));
+        }
       }
-      if (!cur.empty()) v.push_back(cur);
       auto at = [&](int i) { return i >= 0 && i < (int)v.size() ? v[i] : std::string(); };
-      std::string chain = at(col("auth_asym_id") >= 0 ? col("auth_asym_id") : col("label_asym_id"));
-      std::string seq = col("label_seq_id") >= 0 && at(col("label_seq_id")) != "." ? at(col("label_seq_id")) : at(col("auth_seq_id"));
-      std::string name = at(col("label_atom_id"));
-      if (name.size() >= 2 && name.front() == '"') name = name.substr(1);
-      if (!name.empty() && name.back() == '"') name.pop_back();
-      where[keyOf(chain, jsNumberOf(seq), name)] = {jsNumberOf(at(col("Cartn_x"))), jsNumberOf(at(col("Cartn_y"))), jsNumberOf(at(col("Cartn_z")))};
+      if (cGroup >= 0 && at(cGroup) != "ATOM" && at(cGroup) != "HETATM") continue;
+      if (v.size() < columns.size()) continue;
+      std::string chain = at(cAuthAsym >= 0 ? cAuthAsym : cLabelAsym);
+      std::string labelChain = cLabelAsym >= 0 ? at(cLabelAsym) : chain;
+      std::string authSeq = cAuthSeq >= 0 ? at(cAuthSeq) : std::string();
+      std::string labelSeq = cLabelSeq >= 0 ? at(cLabelSeq) : std::string();
+      std::string name = at(cAtom);
+      std::array<double, 3> xyz = {jsNumberOf(at(cX)), jsNumberOf(at(cY)), jsNumberOf(at(cZ))};
+      const bool haveAuth = !authSeq.empty() && authSeq != "." && authSeq != "?";
+      const bool haveLabel = !labelSeq.empty() && labelSeq != "." && labelSeq != "?";
+      if (haveAuth) {
+        where[keyOf(chain, jsNumberOf(authSeq), name)] = xyz;
+        if (labelChain != chain) where[keyOf(labelChain, jsNumberOf(authSeq), name)] = xyz;
+      }
+      if (haveLabel) {
+        whereLabel[keyOf(chain, jsNumberOf(labelSeq), name)] = xyz;
+        if (labelChain != chain) whereLabel[keyOf(labelChain, jsNumberOf(labelSeq), name)] = xyz;
+        if (!haveAuth) where[keyOf(chain, jsNumberOf(labelSeq), name)] = xyz;
+      }
     }
   } else {
     for (auto& line : splitLines(text)) {
       if (line.compare(0, 6, "ATOM  ") != 0 && line.compare(0, 6, "HETATM") != 0) continue;
       auto slice = [&](size_t a, size_t b) { return a >= line.size() ? std::string() : line.substr(a, b - a); };
       std::string chain = line.size() > 21 ? std::string(1, line[21]) : "undefined";
-      where[keyOf(chain, jsNumberOf(slice(22, 26)), trimWs(slice(12, 16)))] =
+      size_t seqEnd = line.size() > 26 && std::isdigit((unsigned char)line[26]) ? 27 : 26;
+      where[keyOf(chain, jsNumberOf(slice(22, seqEnd)), trimWs(slice(12, 16)))] =
           {jsNumberOf(slice(30, 38)), jsNumberOf(slice(38, 46)), jsNumberOf(slice(46, 54))};
     }
   }
@@ -169,13 +215,36 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   int missing = 0;
   std::string examples;
   for (auto& [c, r, n] : F.atomKeys) {
-    auto it = where.find(keyOf(c, r, n));
-    if (it == where.end()) {
-      if (missing < 3) examples += std::string(examples.empty() ? "" : ",") + "[\"" + c + "\"," + std::to_string(r) + ",\"" + n + "\"]";
+    const int outR = outputResidue(c, r);
+    auto lookup = [&](const std::string& ch) -> const std::array<double, 3>* {
+      // an mmCIF's label_seq_id IS the position: it comes first unless the job renumbers this residue, or a file
+      // whose auth_seq_id is offset from it (a deposited structure) reads its neighbours' atoms in silence
+      if (cif && outR == r) {
+        auto lit = whereLabel.find(keyOf(ch, r, n));
+        if (lit != whereLabel.end()) return &lit->second;
+      }
+      auto it = where.find(keyOf(ch, outR, n));
+      if (it != where.end()) return &it->second;
+      if (cif) {
+        auto lit = whereLabel.find(keyOf(ch, r, n));
+        if (lit != whereLabel.end()) return &lit->second;
+      } else if (outR != r) {
+        auto rit = where.find(keyOf(ch, r, n));
+        if (rit != where.end()) return &rit->second;
+      }
+      return nullptr;
+    };
+    const std::array<double, 3>* found = lookup(c);
+    if (!found && !cif) {
+      auto lit = chainLetter.find(c);
+      if (lit != chainLetter.end() && lit->second != c) found = lookup(lit->second);
+    }
+    if (!found) {
+      if (missing < 3) examples += std::string(examples.empty() ? "" : ",") + "[\"" + c + "\"," + std::to_string(outR) + ",\"" + n + "\"]";
       ++missing;
       continue;
     }
-    for (double v : it->second) flat.push_back((float)v);
+    for (double v : *found) flat.push_back((float)v);
   }
   if (missing)
     throw std::runtime_error(path + " lacks " + std::to_string(missing) + " atom(s) of this input, e.g. [" + examples + "]");
@@ -290,16 +359,20 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   if (haveUnpaired) {
     bool merged = splitNonEmpty(args.option("a3m"), ',').size() == 1;
     std::map<std::string, size_t> bySequence;
-    for (size_t at = 0; at < proteins.size(); ++at)     // (a homomer's alignment may be one copy wide: the later pieces are empty)
-      if (!bioemu2::detail::a3mRows(unpaired[at]).empty()) bySequence[upper(proteins[at]->sequence)] = at;
+    std::vector<bool> hasRows(proteins.size(), false);
+    for (size_t at = 0; at < proteins.size(); ++at) {     // (a homomer's alignment may be one copy wide: the later pieces are empty)
+      hasRows[at] = !bioemu2::detail::a3mRows(unpaired[at]).empty();
+      if (hasRows[at]) bySequence.emplace(upper(proteins[at]->sequence), at);
+    }
     for (size_t at = 0; at < proteins.size(); ++at) {
       if (merged && !bySequence.count(upper(proteins[at]->sequence)))
         throw std::runtime_error("the merged alignment has no columns for chain " + proteins[at]->id);
-      size_t from = merged ? bySequence[upper(proteins[at]->sequence)] : at;
+      size_t from = merged ? (hasRows[at] ? at : bySequence[upper(proteins[at]->sequence)]) : at;
+      size_t fromPaired = !havePaired ? 0 : (merged && bioemu2::detail::a3mRows(paired[at]).empty() ? from : at);
       proteins[at]->hasUnpaired = true;
       proteins[at]->unpairedMsa = unpaired[from];
       proteins[at]->hasPaired = havePaired;
-      proteins[at]->pairedMsa = havePaired ? paired[from] : "";
+      proteins[at]->pairedMsa = havePaired ? paired[fromPaired] : "";
     }
   }
 
@@ -333,14 +406,20 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     if (c == polymerAsym.end()) continue;
     auto n = numbering.model.find(c->second);
     if (n != numbering.model.end())
-      F.ints["residue_index"][F.tokenIdxAtAtom[atom]] = F.residueIdx[atom] + n->second.at(residue - 1) - residue;
+      F.ints["residue_index"][F.tokenIdxAtAtom[atom]] =
+          F.residueIdx[atom] + (n->second.at(residue - 1) - n->second.at(0)) - (residue - 1);
   }
 
   std::string propagateFrom = args.option("propagate-from");
   double propagationSteps = std::strtod(args.option("propagation-steps", "1").c_str(), nullptr);
   std::vector<float> x0;
   if (!propagateFrom.empty()) {
-    std::vector<float> flat = propagationFrame(propagateFrom, F);
+    static const std::string PROPAGATE_CHAINS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    std::map<std::string, std::string> letterOf;
+    for (size_t c = 0; c < job.chains.size(); ++c)
+      letterOf[job.chains[c].id] = job.chains[c].id.size() == 1
+          ? job.chains[c].id : std::string(1, PROPAGATE_CHAINS[c % PROPAGATE_CHAINS.size()]);
+    std::vector<float> flat = propagationFrame(propagateFrom, F, outputResidue, letterOf);
     std::vector<double> asDoubles(flat.begin(), flat.end());
     bioemu2::addPropagation(F, asDoubles, std::strtod(args.option("lag-ns", "1").c_str(), nullptr));
     x0.assign((size_t)N * 3, 0.f);
@@ -461,7 +540,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
         + "," + std::to_string(outputResidue(id, residue)) + "," + jsonQuote(resName) + "," + jsonQuote(name)
         + "," + jsonQuote(upper(symbol)) + "," + std::to_string(F.molType[atom] + 1) + "," + (het ? "1" : "0") + "]";
       pdb += std::string(het ? "HETATM" : "ATOM  ") + bxPadStart(std::to_string(serial % 100000), 5) + " " + field + " "
-           + bxPadStart(resName.substr(0, 3), 3) + " " + letter + bxPadStart(std::to_string(outputResidue(id, residue)), 4) + "    "
+           + bxPadStart(resName.substr(0, 3), 3) + " " + letter + bxPadEnd(bxPadStart(std::to_string(outputResidue(id, residue)), 4), 8)
            + bxPadStart(fixed3(std::floor(atom / 1000.0)), 8) + bxPadStart(fixed3(atom % 1000), 8) + bxPadStart(fixed3(0), 8)
            + "  1.00  0.00          " + bxPadStart(upper(symbol), 2) + "\n";
       serial += 1;
