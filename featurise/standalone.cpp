@@ -1041,6 +1041,8 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   return runSinglePort(run, "af3", cifInput, extra, foldArgs, fold, argv0, featuriseAf3Into);
 }
 
+bool inputMade() { return FEATURISED && mgRank() <= 0; }
+
 std::string affinityFeaturise(const std::string& first, const std::string& coords, const std::string& binder) {
   return featuriseAffinityPass(first, coords, binder);
 }
