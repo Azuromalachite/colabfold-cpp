@@ -27,7 +27,7 @@
 
 inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
   std::vector<ScoreAtom> out;
-  std::ifstream tf(dataDir + "/template.pdb");
+  std::ifstream tf(heldPath(dataDir + "/template.pdb"));
   if (tf) {
     // 🔴 THE CHAIN FROM THE BATCH, NOT THE PDB's ONE CHARACTER: past 62 chains (26 before) the PDB
     // wraps, and two chains sharing a letter were scored - and written to the mmCIF - as one
@@ -41,7 +41,7 @@ inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
     }
     // ...and each ligand's and modified residue's whole code from the featuriser's components.txt (A1J91, which the
     // PDB's three columns keep as A1J); absent from an older featuriser's directory, the three columns stand
-    std::ifstream cf(dataDir + "/components.txt");
+    std::ifstream cf(heldPath(dataDir + "/components.txt"));
     std::map<int, std::string> codeOf;
     for (int from, count; cf >> from >> count;) { std::string code; cf >> code; for (int k = 0; k < count; ++k) codeOf[from + k] = code; }
     for (auto& a : out) {
@@ -351,7 +351,7 @@ inline std::vector<float> writtenCoordinates(const std::vector<float>& x) {
   std::vector<std::pair<size_t, size_t>> links;
   const float *refPos = nullptr, *refMask = nullptr;
   if (opendde) {
-    links = pdbLinks(DATA_DIR + "/template.pdb");     // (declared bonds; a C terminus has no peptide bond onward)
+    links = pdbLinks(heldPath(DATA_DIR + "/template.pdb"));     // (declared bonds; a C terminus has no peptide bond onward)
     if (M.has("batch.refPos")) refPos = M.f("batch.refPos");
     if (M.has("batch.refMask")) refMask = M.f("batch.refMask");
     if (!refPos) return y;
@@ -431,5 +431,5 @@ inline std::vector<size_t> writeStructure(const std::string& path, const std::ve
     exit(1);
   }
   const std::vector<float> written = writtenCoordinates(x);
-  return cifPath(path) ? writeCif(path, written, bfactors, foldAtoms().atoms, pdbLinks(DATA_DIR + "/template.pdb")) : writePdb(path, written, bfactors);
+  return cifPath(path) ? writeCif(path, written, bfactors, foldAtoms().atoms, pdbLinks(heldPath(DATA_DIR + "/template.pdb"))) : writePdb(path, written, bfactors);
 }
