@@ -79,7 +79,7 @@ inline const std::vector<DialectKey>& dialectKeys() {
     {"confidenceGlobalNorm",               {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"chiralCentres",                      {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"confidenceCaDgram",                  {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
-    {"dedupeSelfMsa",                      {"false",      "false",         "true",     "true",         "true",         "false",      "true",            "true",            "true"}},
+    {"dedupeSelfMsa",                      {"false",      "false",         "true",     "true",         "true",         "false",      "false",           "false",           "true"}},
     {"dropTerminalAtoms",                  {"false",      "true",          "true",     "true",         "true",         "true",       "false",           "false",           "false"}},
     {"atomizedElementNames",               {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"atomizedUnknownRestype",             {"false",      "s:aatype",      "true",     "false",        "s:nucleic",    "s:chai",     "false",           "false",           "false"}},

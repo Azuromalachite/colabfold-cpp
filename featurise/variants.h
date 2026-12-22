@@ -34,7 +34,7 @@ struct FamilyVariant {
 inline const std::vector<FamilyVariant>& familyVariants() {
   static const std::vector<FamilyVariant> v = {
       {"opendde_v2", "opendde", {{"emptyTemplateGapAll", "true"}, {"unknownMasked", "true"}, {"ccdUnknownResidue", "false"}}},
-      {"helico", "protenix2", {{"msaFree", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
+      {"helico", "protenix2", {{"msaFree", "true"}, {"dedupeSelfMsa", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
                               {"ccdRestype", "false"}, {"atomizedUnknownRestype", "s:nucleic"},
                               {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"}}},
   };

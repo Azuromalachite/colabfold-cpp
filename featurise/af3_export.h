@@ -1006,8 +1006,10 @@ inline Af3Export exportAf3(const Args& args) {
   { // the Protenix lineage's CCD restype and CCD-ligand caps (featurise.h ccdRestype, isCcdLigandEnd)
     o.ccdRestype = D.ccdRestype;
     o.ccdLigandBackboneBonds = familyFor(familyBase(familyName)).ccdRestype;  // Helico keeps caps despite unknown restypes.
-    o.typedQueryRow = o.ccdRestype && !D.unknownMasked;   // (this and the next: not checked against OpenDDE 2.0.0)
-    o.ccdLigandRestype = o.typedQueryRow && args.option("template-slots").empty();   // (--template-slots: a training entry)
+    o.typedQueryRow = o.ccdRestype;   // verified against OpenDDE 2.0.0: same as opendde v1
+    // Both OpenDDE releases read ligand identity from the CCD. The v2 mask
+    // only concerns unknown polymer residues (e.g. a ligand A3P is RNA A).
+    o.ccdLigandRestype = o.ccdRestype && args.option("template-slots").empty();   // (--template-slots: a training entry)
   }
   o.unresolvedLeavingAtoms = D.unresolvedLeavingAtoms; o.ligandMsaUnk = D.ligandMsaUnk;
   o.atomizeLigandBonded = D.atomizeLigandBonded; o.declaredBondCharge = D.declaredBondCharge;
@@ -1021,8 +1023,11 @@ inline Af3Export exportAf3(const Args& args) {
   // AlphaFold 3's query-only alignment (alphafold3/model/features.py:510-572): every chain's unpaired MSA is its query,
   // and so is its "paired" one; a monomer or homomer keeps both (no deduplication without pairing), a heteromer pairs
   // and deduplicate_unpaired_sequences drops the unpaired copy - one row - and a ligand-only job has its gap row alone
-  const bool af3Family = (D.base.empty() ? D.name : D.base) == "alphafold3";
-  o.duplicateQueryRow = D.dedupeSelfMsa == 0 && (!af3Family || (!sequence.empty() && proteinSeqs.size() <= 1));
+  // Protenix v2.0.0 and Mol-1 keep the paired and unpaired
+  // queries until cleanup_unpaired_features runs for distinct proteins.
+  const auto& base = D.base.empty() ? D.name : D.base;
+  const bool pairDistinct = base == "alphafold3" || base == "protenix2" || base == "mol1";
+  o.duplicateQueryRow = D.dedupeSelfMsa == 0 && (!pairDistinct || (!sequence.empty() && proteinSeqs.size() <= 1));
   o.queryOnce = D.dedupeSelfMsa == 1;
   o.nativeNonproteinMsa = D.nativeNonproteinMsa;
   for (auto& k : msaColumnKinds) if (k != "protein") o.msaCoversNucleic = true;
@@ -1198,7 +1203,21 @@ inline Af3Export exportAf3(const Args& args) {
       chai1ConstraintFeatures(t, request.constraints, batch.tokenDistanceRestraint, batch.tokenPairPocketRestraint);
     }
   }
+  // OpenDDE's make_dummy_feature copies the final restype into both the
+  // query and profile, including ligands. Real alignments use the MSA pool.
+  if (familyBase(familyName) == "opendde" && !alignment.present && args.option("template-slots").empty()) {
+    for (int t = 0; t < batch.tokens; ++t) {
+      batch.msa[t] = batch.aatype[t];
+      auto row = batch.profile.begin() + (size_t)t * RESTYPES;
+      std::fill_n(row, RESTYPES, 0.f);
+      row[batch.aatype[t]] = 1.f;
+    }
+  }
   if (D.unknownMasked) clearUnknownMsa(batch, unknownMaskedTokens(batch));   // (after every family's own MSA rows)
+  // Protenix, Mol-1, and both OpenDDE releases remap DNA unknown (class 30) to
+  // MSA alphabet slot 31, leaving the 31-class profile and RNA unknowns at 30.
+  // Run after OpenDDE's single-sequence fill and unknownMasked query rewrite.
+  if (!D.msaFree && (base == "protenix2" || base == "mol1" || base == "opendde")) protenixMsaDnaUnknown(batch);
   // helico (msaFree): trained with no alignment by any route - the port skips the MSA module, and s_inputs' profile and
   // deletion mean are zero whatever the job's alignment held (Helico's model/features.py build_s_inputs, use_msa=False)
   if (D.msaFree) {
