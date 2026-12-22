@@ -10,6 +10,9 @@
 namespace lf::input {
 inline bool af2(const std::string& model) { return model == "af2_ptm" || model == "af2_multimer"; }
 inline bool ef2(const std::string& model) { return model.rfind("esmfold2", 0) == 0; }
+inline bool ef2ReadsNoAlignment(const std::string& model) {
+  return model == "esmfold2_lm600m" || model == "esmfold2_lm300m";
+}
 inline bool isCifPath(const std::string& path) {
   std::string lower = path;
   for (auto& c : lower) c = (char)std::tolower((unsigned char)c);
@@ -184,9 +187,12 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
         if (msa->isNull()) throw std::runtime_error(std::string(pair.first) +
             ": null requests a database search; the native resident API requires resolved A3M (or '' for no search)");
         const auto text = string(msa, pair.first);
-        if (ef2(model) && !text.empty()) throw std::runtime_error("Native ESMFold2 has no encoder for supplied MSA");
+        if (ef2ReadsNoAlignment(model) && !text.empty())
+          throw std::runtime_error(model + " has no encoder for supplied MSA");
         if (kind == "rna" && !text.empty() && !supportsRnaMsa(model))
           throw std::runtime_error(model + " has no encoder for supplied RNA MSA");
+        if (ef2(model) && kind != "protein" && !text.empty())
+          throw std::runtime_error(model + " has no encoder for supplied " + kind + " MSA");
         validateMsa(text, sequence.size(), pair.first);
       }
     }
