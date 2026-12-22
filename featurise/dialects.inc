@@ -20,7 +20,7 @@ inline const std::vector<DialectKey>& dialectKeys() {
     {"targetFeatAtomOnly",                 {"false",      "false",         "true",     "false",        "false",        "false",      "false",           "false",           "false"}},
     {"centreRefConformers",                {"false",      "true",          "true",     "false",        "false",        "false",      "true",            "true",            "true"}},
     {"rawLastConformer",                   {"false",      "false",         "true",     "false",        "false",        "false",      "false",           "false",           "false"}},
-    {"declaredPolymerBonds",               {"null",       "null",          "s:all",    "null",         "s:ligand",     "null",       "s:discontinuous", "s:discontinuous", "s:discontinuous"}},
+    {"declaredPolymerBonds",               {"null",       "null",          "s:all",    "s:all",        "s:ligand",     "null",       "s:discontinuous", "s:discontinuous", "s:discontinuous"}},
     {"nativeNonproteinMsa",                {"false",      "false",         "false",    "false",        "false",        "false",      "true",            "true",            "true"}},
     {"emptyTemplateAatype",                {"null",       "null",          "null",     "null",         "null",         "null",       "21",              "21",              "21"}},
     {"templateGapWhereNoAtoms",            {"false",      "true",          "false",    "false",        "false",        "false",      "false",           "false",           "false"}},

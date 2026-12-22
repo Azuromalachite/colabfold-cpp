@@ -111,13 +111,16 @@ class Af3BondPolicyTest(unittest.TestCase):
                             self.assertTrue(any(actual[key][1]))
 
     def test_intellifold_connections_and_implicit_backbone(self):
-        for topology in (False, True):
-            with self.subTest(topology=topology):
-                self.edge(self.export(request(topology=topology), 'intellifold2'), int(topology))
-                canonical = request(atoms=('C', 'N'), topology=topology)
-                self.edge(self.export(canonical, 'intellifold2'), 0)
-                canonical['modelResidueNumbering']['A'] = [1, 5]
-                self.edge(self.export(canonical, 'intellifold2'), int(topology))
+        for topology, reverse in itertools.product((False, True), repeat=2):
+            for atoms, positions, expected in (
+                    (('SG', 'SG'), (1, 2), 1),
+                    (('C', 'N'), (1, 2), int(not topology)),
+                    (('C', 'N'), (1, 5), 1)):
+                with self.subTest(topology=topology, reverse=reverse, atoms=atoms, positions=positions):
+                    job = request(atoms=atoms, positions=positions, topology=topology)
+                    if reverse:
+                        job['bondedAtomPairs'][0].reverse()
+                    self.edge(self.export(job, 'intellifold2'), expected)
 
     def test_openbind_atomizes_only_annotated_nonbackbone_links(self):
         plain = self.export(request(), 'openbind0')
@@ -252,6 +255,52 @@ class Af3BondPolicyTest(unittest.TestCase):
                 for key in ('batch.bondMatrix', 'batch.residueIndex', 'batch.aatype'):
                     self.assertEqual(actual.get(key), control.get(key))
 
+
+    def test_opendde_template_frame_epsilon(self):
+        # Protenix, Mol-1, and OpenDDE 1.1.0/2.0.0 all compute
+        # TemplateFeatures.compute_template_unit_vector with +1e-6 after each norm.
+        tmpl_cif = (
+            "data_T\nloop_\n"
+            "_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+            "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+            "_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n"
+            "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n"
+            "_atom_site.B_iso_or_equiv\n_atom_site.auth_seq_id\n_atom_site.auth_comp_id\n"
+            "_atom_site.auth_asym_id\n_atom_site.auth_atom_id\n_atom_site.pdbx_PDB_model_num\n"
+            "ATOM 1 N N . ALA A 1 1 ? 0.0 1.458 0.0 1.0 10.0 1 ALA A N 1\n"
+            "ATOM 2 C CA . ALA A 1 1 ? 0.0 0.0 0.0 1.0 10.0 1 ALA A CA 1\n"
+            "ATOM 3 C C . ALA A 1 1 ? 1.525 0.0 0.0 1.0 10.0 1 ALA A C 1\n"
+            "ATOM 4 C CB . ALA A 1 1 ? -0.529 -0.774 -1.205 1.0 10.0 1 ALA A CB 1\n"
+            "ATOM 5 N N . ALA A 1 2 ? 0.000001 1.458 0.0 1.0 10.0 2 ALA A N 1\n"
+            "ATOM 6 C CA . ALA A 1 2 ? 0.000001 0.0 0.0 1.0 10.0 2 ALA A CA 1\n"
+            "ATOM 7 C C . ALA A 1 2 ? 1.525001 0.0 0.0 1.0 10.0 2 ALA A C 1\n"
+            "ATOM 8 C CB . ALA A 1 2 ? -0.528999 -0.774 -1.205 1.0 10.0 2 ALA A CB 1\n"
+        )
+        job = dict(
+            name='tmpl_eps', dialect='alphafold3', version=4, modelSeeds=[7],
+            sequences=[{'protein': dict(
+                id='A', sequence='AA', unpairedMsa='', pairedMsa='',
+                templates=[dict(mmcif=tmpl_cif, queryIndices=[0, 1], templateIndices=[0, 1])],
+            )}],
+        )
+        af3 = struct.unpack('<12f', self.export(job, 'alphafold3')['template.0.unitVector'][1])
+        self.assertAlmostEqual(af3[3], 1.0, places=5)
+        ref = struct.unpack('<12f', self.export(job, 'opendde')['template.0.unitVector'][1])
+        self.assertAlmostEqual(ref[3], 0.5, places=5)
+        self.assertEqual(struct.unpack('<12f', self.export(job, 'opendde_v2')['template.0.unitVector'][1]), ref)
+        for family in ('protenix2', 'mol1'):
+            with self.subTest(family=family):
+                feat = self.export(job, family)
+                idx = integers(feat, 'template.0.featuresIdx')
+                vals = struct.unpack(f'<{len(feat["template.0.featuresVal"][1]) // 4}f',
+                                     feat['template.0.featuresVal'][1])
+                width = len(idx) // 4
+                got = []
+                for pair in range(4):
+                    cols = {idx[pair * width + q]: vals[pair * width + q]
+                            for q in range(width) if idx[pair * width + q] >= 0}
+                    got.extend([cols.get(104, 0.0), cols.get(105, 0.0), cols.get(106, 0.0)])
+                self.assertEqual(tuple(got), ref)
 
 if __name__ == '__main__':
     unittest.main()
