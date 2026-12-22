@@ -15,6 +15,7 @@
 #include <tuple>
 #include <vector>
 
+#include "helico_entities.h"
 #include "jsmath.h"
 #include "job.h"
 #include "ccd.h"
@@ -61,7 +62,7 @@ struct FeaturiseOptions {
   int translateConformers = 0; double conformerSeed = 0;   // 0 none, 1 Protenix U(-1, 1), 2 AF3 N(0, 1) (tables.h)
   bool declaredBondLeavingAtoms = false;          // opendde, protenix: the leaving group at each declared bond dropped   // opendde, protenix: each conformer moved by U(-1, 1)
   bool keepLigandLeavingAtoms = false;            // boltz2, intellifold2, chai1: a glycan ligand keeps its O1 (glycanO1Leaving)
-  int entityKey = 2;                              // what one entity's chains share: 0 their letters, 1 their kind too, 2 their modifications too
+  int entityKey = 2;                              // what one entity's chains share: 0 their letters, 1 their kind too, 2 their modifications too, 3 Helico
   bool dnaGapMsa = false;                         // openbind0: a DNA chain gap in every MSA row, DNA and ligand profiles zero
   bool modifiedLeavingAtEnds = false;             // openbind0: a modified residue's CCD leaving atoms at the chain ends too
   bool modifiedNucleotideKeepsOp3 = false;        // intellifold2, chai1: a modified nucleotide keeps its OP3 mid-chain
@@ -78,7 +79,7 @@ struct FeaturiseOptions {
   // RF3's training (atomworks' RandomAtomizeResidues; train-rf3 through af3-featurise --atomize)
   std::vector<std::pair<int, int>> atomize;
   bool modifiedTerminalLast = false;              // esmfold2: a modified residue keeps its leaving atoms only as the chain's last
-  int terminalAtoms = 0;                         // 0 the AF3 rule, 1 none (false), 2 a nucleotide's only ("nucleic")
+  int terminalAtoms = 0;                         // 0 the AF3 rule, 1 none (false), 2 a nucleotide's only ("nucleic"), 3 a protein's only ("protein")
   bool duplicateQueryRow = false, msaCoversNucleic = false;
   bool queryOnce = false;                         // dedupeSelfMsa true: an MSA that is all the query, one row (featurise.js)
   bool nativeNonproteinMsa = false;               // opendde, protenix: a ligand UNK in the MSA and profile, a nucleic chain's gap rows its query
@@ -524,8 +525,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       }
       char parent = r.modified && !o.typedQueryRow ? parentLetter(r.modification.parent, kinds[ci]) : 0;
       r.code = parent ? parent : chain[at];
-      r.terminal = (o.terminalAtoms == 1 || (o.terminalAtoms == 2 && protein) || dropsTerminal) ? false
-                 : (protein ? at == (int)chain.size() - 1 : at == 0);
+      const bool keepTerminal = o.terminalAtoms == 0 || o.terminalAtoms == (protein ? 3 : 2);
+      r.terminal = keepTerminal && !dropsTerminal && (protein ? at == (int)chain.size() - 1 : at == 0);
       r.tokens = !r.modified || o.modifiedAsOneToken ? 1 : (int)r.modification.atoms.size();
       residues.push_back(std::move(r));
       chainOfResidue.push_back(ci);
@@ -548,18 +549,31 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   std::vector<int> idAsym(residueCount), idEntity(residueCount), idSym(residueCount), withinChain(residueCount);
   {
     std::vector<std::string> entityKeys;
+    std::vector<std::string_view> proteinReps;
     std::map<int, int> copiesSeen;
     int residue = 0;
     for (size_t c = 0; c < chains.size(); ++c) {
       std::string key = o.entityKey > 0 ? kinds[c] + ":" : "";
+      bool nearMatch = o.entityKey == 3 && kinds[c] == "protein";
       for (size_t w = 0; w < chains[c].size(); ++w) {
         const Residue& r = residues[residue + w];
-        if (o.entityKey == 2 && r.modified && !r.modification.standard) key += "(" + r.modification.code + ")";
-        else key += chains[c][w];
+        if (o.entityKey >= 2 && r.modified && !r.modification.standard) {
+          key += "(" + r.modification.code + ")";
+          nearMatch = false;   // Helico's sequence API cannot represent modifications. Keep their exact identity.
+        } else key += chains[c][w];
       }
       int entity = -1;
-      for (size_t k = 0; k < entityKeys.size(); ++k) if (entityKeys[k] == key) entity = (int)k;
-      if (entity < 0) { entity = (int)entityKeys.size(); entityKeys.push_back(key); }
+      for (size_t k = 0; k < entityKeys.size(); ++k) {
+        if (entityKeys[k] == key || (nearMatch && !proteinReps[k].empty() && helicoSameEntity(proteinReps[k], chains[c]))) {
+          entity = (int)k;
+          break;
+        }
+      }
+      if (entity < 0) {
+        entity = (int)entityKeys.size();
+        entityKeys.push_back(key);
+        if (o.entityKey == 3) proteinReps.emplace_back(nearMatch ? std::string_view(chains[c]) : std::string_view{});
+      }
       int copy = copiesSeen[entity]++;
       for (size_t w = 0; w < chains[c].size(); ++w) {
         idAsym[residue] = (int)c; idEntity[residue] = entity; idSym[residue] = copy; withinChain[residue] = (int)w;
@@ -622,7 +636,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         for (auto& a : *atoms) if (std::string(a.name) == (purine ? "C4" : "C2")) { beta = &a; break; }
       }
       if (beta) pseudoBetaSlot[token] = beta->slot;
-      else if (!atoms->empty() && !(R.kind != "protein" && number == 1 && o.terminalAtoms == 1))
+      else if (!atoms->empty() && !(R.kind != "protein" && number == 1 && (o.terminalAtoms == 1 || o.terminalAtoms == 3)))
         pseudoBetaSlot[token] = (*atoms)[0].slot;      // (AF3's first held atom; masked at a dropped 5' OP3: featurise.js)
       for (int s = 0; s < DENSE; ++s) b.refSpaceUid[token * DENSE + s] = space;
       ++space; ++token;
@@ -1464,7 +1478,10 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       const std::string code = NAMES[b.aatype[t]];
       if (!standardComponentTexts().count(code)) continue;     // (UNK, N, DN, the gap: no entry, the shared conformer kept)
       auto it = entries.find(code);
-      if (it == entries.end()) it = entries.emplace(code, parseCcdComponent(standardComponentTexts().at(code))).first;
+      // Helico centers the retained atoms once, after removing leaving atoms.
+      // Rounding the full component first can change relative coordinates by 0.001 A.
+      if (it == entries.end())
+        it = entries.emplace(code, parseCcdComponent(standardComponentTexts().at(code), false, CcdCoordinates::RawIdeal)).first;
       for (int k = 0; k < DENSE; ++k) {
         const int flat = t * DENSE + k;
         if (b.refMask[flat] == 0) continue;

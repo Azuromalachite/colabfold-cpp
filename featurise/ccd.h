@@ -208,7 +208,9 @@ inline void rejectDeclaredCcdMetalBonds(const std::string& text) {
   }
 }
 
-inline Component parseCcdComponent(const std::string& text, bool annotated = false) {
+enum class CcdCoordinates { CentredRounded, RawIdeal };
+inline Component parseCcdComponent(const std::string& text, bool annotated = false,
+                                   CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
   if (annotated) rejectDeclaredCcdMetalBonds(text);
   Component c;
   c.code = cifValue(text, "_chem_comp.id");
@@ -255,6 +257,7 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
     std::string column = ideal ? std::string("pdbx_model_Cartn_") + axes[axis] + "_ideal" : std::string("model_Cartn_") + axes[axis];
     double parsed = num(row, column);
     if (monatomic) return 0.0;
+    if (ideal && coordinates == CcdCoordinates::RawIdeal) return parsed;
     if (std::isfinite(parsed)) return jsRound((parsed - centre[axis]) * 1000) / 1000;
     throw std::runtime_error(c.code + " has no usable " + axes[axis] + " coordinate");
   };
