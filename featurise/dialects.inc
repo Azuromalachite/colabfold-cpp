@@ -127,6 +127,8 @@ inline const std::vector<DialectKey>& dialectKeys() {
     {"protenixTemplateSlots",              {"false",      "false",         "false",    "false",        "false",        "false",      "true",            "true",            "true"}},
     {"rdkitCcdBonds",                      {"false",      "false",         "true",     "false",        "false",        "false",      "false",           "false",           "false"}},
     {"ccdRestype",                         {"false",      "false",         "false",    "false",        "false",        "false",      "true",            "true",            "true"}},
+    {"targetDnClass",                      {"false",      "false",         "false",    "false",        "false",        "false",      "true",            "true",            "true"}},
+    {"protenixDnClass",                    {"false",      "false",         "false",    "false",        "false",        "false",      "true",            "true",            "true"}},
     {"familyMsa",                          {"null",       "null",          "s:boltz2", "s:intellifold2","s:rosettafold3","null",       "s:protenix",      "s:protenix",      "s:protenix"}},
     {"sampler.gamma0",                     {"",           "",              "0.8",      "",             "",             "",           "",                "",                ""}},
     {"sampler.gammaMin",                   {"",           "",              "1",        "",             "",             "",           "",                "",                ""}},

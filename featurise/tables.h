@@ -77,6 +77,9 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool protenixTemplateSlots;       // protenix2, mol1, opendde: each chain's templates padded to the slot count before chains join
   bool rdkitCcdBonds;               // boltz2: the dictionary's bonds typed by RDKit's aromaticity
   bool ccdRestype;                  // protenix2, mol1, opendde: a component's restype from its own CCD type and letter
+  bool targetDnClass;               // protenix2, mol1, opendde: target_feat 449 wide - a DNA token's unknown (class 30)
+                                    // restype and profile moved to columns 447 and 448 (the weight walk, af3/atom.cuh)
+  bool protenixDnClass;             // protenix2, mol1, opendde: a DNA column's unknown (30) is MSA slot 31 (protenix_pool.h)
   std::string familyMsa;            // the family's own MSA rows: "boltz2", "intellifold2", "rosettafold3", "protenix", or ""
 };
 // shared/af3/featurise/boltz2-conformers.js: a residue's stored atoms in Boltz-2's raw frame

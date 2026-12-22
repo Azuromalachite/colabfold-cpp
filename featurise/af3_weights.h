@@ -48,6 +48,11 @@ struct Shapes {
     for (long long d : it->second) s *= d;
     return s;
   }
+  // a matrix with two rows (or, for OpenDDE's role embedding, two columns) appended from a second record: the DNA
+  // unknown's, which a 449-wide target_feat reads (withDnRows). Its shape here is the joined one; `whole` writes it
+  // as two views into one tensor.
+  struct Appended { std::string dn; long long rows, cols; bool columns; };
+  std::map<std::string, Appended> appended;
 };
 
 // the lines, in the walk's order
@@ -58,7 +63,20 @@ struct Walk {
   void num(const std::string& p, double v) { lines.push_back("m " + p + " " + jsNumber(v)); }
   void flag(const std::string& p, bool v) { lines.push_back("m " + p + (v ? " 1" : " 0")); }
   void whole(const std::string& p, const std::string& src) {        // store.tensor(src)
+    auto joined = S.appended.find(src);
+    if (joined != S.appended.end()) { appendedWhole(p, src, joined->second); return; }
     lines.push_back("b " + p + " " + src + " 0 " + std::to_string(S.size(src)));
+  }
+  // [rows, cols] and the appended record ([2, cols] under the rows, or [rows, 2] beside the columns), as two `p v`
+  // views of one tensor
+  void appendedWhole(const std::string& p, const std::string& src, const Shapes::Appended& a) {
+    const long long R = a.rows, C = a.cols, n = a.columns ? R * (C + 2) : (R + 2) * C;
+    auto view = [&](long long r, long long c, long long dst, long long dstRow, const std::string& from, long long fromRow) {
+      lines.push_back("p " + p + " " + std::to_string(n) + " v 2 " + std::to_string(r) + " " + std::to_string(c) + " " + std::to_string(dst)
+                      + " " + std::to_string(dstRow) + " 1 " + from + " 0 " + std::to_string(fromRow) + " 1");
+    };
+    if (a.columns) { view(R, C, 0, C + 2, src, C); view(R, 2, C, C + 2, a.dn, 2); }
+    else { view(R, C, 0, C, src, C); view(2, C, R * C, C, a.dn, C); }
   }
   void stacked(const std::string& p, const std::string& src, long long index, int dims = 1) {   // stacked(store, src, index)
     const auto& shape = S.dims(src);
@@ -805,10 +823,53 @@ inline void atomReference(Walk& w, const std::string& p) {
   constantAtomBias(w, p + ".embedAtomFeaturesBias", HEAD + "/diffusion_embed_atom_features_bias", HEAD + "/diffusion_conformer_embedding_bias");
 }
 
+// 🔴 THE DNA UNKNOWN'S TWO ROWS (targetDnClass: Protenix-2, Mol-1, both OpenDDE releases). AF3 shares one unknown
+// class (30) between RNA and DNA; these checkpoints keep a DNA unknown (DN) apart, so their target_feat is 449 wide:
+// on a DNA token the class-30 restype and profile entries move to columns 447 and 448 (af3/atom.cuh targetFeatK,
+// af3-any-model's model.hf3_dn_columns). af3-any-model's converters keep each target_feat projection's 447 rows as
+// `weights` and the two DN rows beside them as `protenix_dn` / `opendde_dn` ([2, out]; OpenDDE's role embedding
+// [roles, 2]), and its params.py joins them at load - as this does, so every width read off these shapes is 449.
+// A blob from before those records cannot fold these families as the checkpoint was trained: refused, never
+// stood in for (params.py _restore_protenix_dn_rows, _restore_opendde_dn_rows).
+inline Shapes withDnRows(const Shapes& in, const Dialect& d, const std::string& family) {
+  if (!d.is("targetDnClass")) return in;
+  const bool dde = d.is("structuralTokens");
+  const std::string record = dde ? "opendde_dn" : "protenix_dn";
+  std::vector<std::string> rows = dde
+      ? std::vector<std::string>{EVO + "/single_activations", EVO + "/extra_msa_target_feat", CONFIDENCE + "/linear_no_bias_s1",
+                                 CONFIDENCE + "/linear_no_bias_s2"}
+      : std::vector<std::string>{EVO + "/single_activations", EVO + "/left_single", EVO + "/right_single", EVO + "/extra_msa_target_feat",
+                                 CONFIDENCE + "/~_embed_features/left_target_feat_project",
+                                 CONFIDENCE + "/~_embed_features/right_target_feat_project"};
+  std::vector<std::string> scopes = rows;
+  if (dde) scopes.push_back(STRUCTURAL_EXPANDER);
+  int present = 0;
+  for (auto& scope : scopes) present += in.has(scope + "/" + record);
+  if (present == 0)
+    throw std::runtime_error(family + " reads a 449-wide target_feat and this blob has no DNA-unknown rows (" + record
+                             + "): it predates them. Fetch the current " + family + " blob from af3-any-model");
+  if (present != (int)scopes.size())
+    throw std::runtime_error("this " + family + " blob has DNA-unknown rows (" + record + ") for " + std::to_string(present) + " of its "
+                             + std::to_string(scopes.size()) + " target_feat projections: an incomplete conversion");
+  Shapes out = in;
+  auto join = [&](const std::string& matrix, const std::string& dn, bool columns) {
+    const auto& m = in.dims(matrix); const auto& x = in.dims(dn);
+    const bool ok = m.size() == 2 && m[columns ? 1 : 0] == 447 && x.size() == 2
+                    && (columns ? x[0] == m[0] && x[1] == 2 : x[0] == 2 && x[1] == m[1]);
+    if (!ok) throw std::runtime_error(matrix + " and its " + record + " rows have shapes a 447-wide target_feat projection does not");
+    out.shape[matrix] = columns ? std::vector<long long>{m[0], 449} : std::vector<long long>{449, m[1]};
+    out.appended[matrix] = {dn, m[0], m[1], columns};
+  };
+  for (auto& scope : rows) join(scope + "/weights", scope + "/" + record, false);
+  if (dde) join(STRUCTURAL_EXPANDER + "/single_input_role_embedding", STRUCTURAL_EXPANDER + "/" + record, true);
+  return out;
+}
+
 // every weight line of one family's bundle, in af3/export-model.mjs's order
-inline std::vector<std::string> af3WeightLines(const std::string& family, const Shapes& shapes) {
+inline std::vector<std::string> af3WeightLines(const std::string& family, const Shapes& blobShapes) {
   Dialect d = dialectNamed(family);
   std::string canonical = d.t->name;
+  const Shapes shapes = withDnRows(blobShapes, d, family);
   Walk w(shapes);
   bool dialectWritten = false;
   trunkWeights(w, d, dialectWritten);

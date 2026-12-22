@@ -1224,9 +1224,10 @@ inline Af3Export exportAf3(const Args& args) {
   }
   if (D.unknownMasked) clearUnknownMsa(batch, unknownMaskedTokens(batch));   // (after every family's own MSA rows)
   // Protenix, Mol-1, and both OpenDDE releases remap DNA unknown (class 30) to
-  // MSA alphabet slot 31, leaving the 31-class profile and RNA unknowns at 30.
+  // MSA alphabet slot 31, leaving the 31-class profile and RNA unknowns at 30
+  // (protenixDnClass: af3-any-model's PROTENIX_DN_CLASS, evoformer.protenix_msa_rows).
   // Run after OpenDDE's single-sequence fill and unknownMasked query rewrite.
-  if (!D.msaFree && (base == "protenix2" || base == "mol1" || base == "opendde")) protenixMsaDnaUnknown(batch);
+  if (!D.msaFree && D.protenixDnClass) protenixMsaDnaUnknown(batch);
   // helico (msaFree): trained with no alignment by any route - the port skips the MSA module, and s_inputs' profile and
   // deletion mean are zero whatever the job's alignment held (Helico's model/features.py build_s_inputs, use_msa=False)
   if (D.msaFree) {
