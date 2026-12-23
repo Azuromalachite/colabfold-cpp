@@ -231,7 +231,8 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
     }
   }
   fprintf(f, "#\n");
-  fclose(f);
+  const bool bad = ferror(f) != 0;
+  if (fclose(f) != 0 || bad) throw std::runtime_error("cannot write " + path);      // (a full disk shows at the close)
   return order;
 }
 inline bool cifPath(const std::string& p) { return p.size() > 4 && p.substr(p.size() - 4) == ".cif"; }

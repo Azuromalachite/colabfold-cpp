@@ -5,6 +5,7 @@
 // strings skipped, an object's keys in their insertion order). The index goes last and atomically, since a binary
 // may be waiting for it.
 #pragma once
+#include <cerrno>
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
@@ -48,6 +49,8 @@ struct Entries {
 
   void write(const std::string& dir) const {
     if (system(("mkdir -p '" + dir + "'").c_str()) != 0) throw std::runtime_error("cannot create " + dir);
+    // (a folder used before: its index goes first, or a failure below leaves it beside another job's bytes)
+    if (remove((dir + "/model.idx").c_str()) != 0 && errno != ENOENT) throw std::runtime_error("cannot replace " + dir + "/model.idx");
     FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
     if (!bin) throw std::runtime_error("cannot write " + dir + "/model.bin");
     std::string idx;
@@ -55,16 +58,18 @@ struct Entries {
     for (auto& e : list) {
       if (e.kind == 'm') { idx += "m " + e.name + " " + e.value + "\n"; continue; }
       idx += std::string(1, e.kind) + " " + e.name + " " + std::to_string(offset) + " " + std::to_string(e.size()) + "\n";
-      if (e.size() && fwrite(e.data(), 4, e.size(), bin) != e.size())
+      if (e.size() && fwrite(e.data(), 4, e.size(), bin) != e.size()) {
+        fclose(bin);
         throw std::runtime_error("short write to " + dir + "/model.bin");
+      }
       offset += e.size();
     }
-    fclose(bin);
+    if (fclose(bin) != 0) throw std::runtime_error("cannot write " + dir + "/model.bin");      // (a full disk shows at the close)
     std::string tmp = dir + "/model.idx.tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) throw std::runtime_error("cannot write " + tmp);
-    fwrite(idx.data(), 1, idx.size(), f);
-    fclose(f);
+    const bool whole = fwrite(idx.data(), 1, idx.size(), f) == idx.size();
+    if (fclose(f) != 0 || !whole) { remove(tmp.c_str()); throw std::runtime_error("cannot write " + tmp); }
     if (rename(tmp.c_str(), (dir + "/model.idx").c_str()) != 0) throw std::runtime_error("cannot rename " + tmp);
   }
   size_t words() const { size_t n = 0; for (auto& e : list) n += e.size(); return n; }
