@@ -2335,8 +2335,7 @@ int run(int argc, char** argv) try {
     //
     // 🔴 AND THE CHAIN IS ITS CHARACTERS, NOT AN INDEX. `chainName(i)` spells A..Z then AA..ZZ,
     // which is right for a chain the port NAMED and wrong for one a file did - an input with
-    // chains H and L would come out A and B. Two characters packed into an int covers every id
-    // `chainName` itself can spell.
+    // chains H and L would come out A and B. The writer reads only two bytes from g/outChain.
     {
       const vector<int> starts = rfd4p::atoms::tokenStarts(src);
       vector<int> outResId, outChain;
@@ -2344,8 +2343,11 @@ int run(int argc, char** argv) try {
         const int a0 = starts[tk];
         outResId.push_back(src.site.resId[a0]);
         const string& cid = src.site.chainId[a0];
+        if (cid.size() > 2) {
+          rfd4p::fresh::refuse("chain ID '" + cid + "' exceeds the 2-character g/outChain limit");
+        }
         int packed = 0;
-        for (size_t c = 0; c < cid.size() && c < 2; ++c) {
+        for (size_t c = 0; c < cid.size(); ++c) {
           packed |= (int)(unsigned char)cid[c] << (8 * c);
         }
         outChain.push_back(packed);
