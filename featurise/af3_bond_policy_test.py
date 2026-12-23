@@ -231,6 +231,119 @@ class Af3BondPolicyTest(unittest.TestCase):
         a = names.index('S')  # RF3 atomized-element naming.
         self.assertEqual((matrix[n*a+6], matrix[n*6+a]), (1, 1))
 
+    @staticmethod
+    def rf3_ligand_job():
+        job = request(atoms=('C', 'N'), topology=True)
+        job['sequences'].append({'ligand': dict(id='L', ccdCodes=['LIG'])})
+        job['userCCD'] = ("data_LIG\n_chem_comp.id LIG\n_chem_comp.type NON-POLYMER\n"
+                          "loop_\n_chem_comp_atom.atom_id\n_chem_comp_atom.type_symbol\n"
+                          "_chem_comp_atom.pdbx_model_Cartn_x_ideal\n_chem_comp_atom.pdbx_model_Cartn_y_ideal\n"
+                          "_chem_comp_atom.pdbx_model_Cartn_z_ideal\nC1 C 0 0 0\n")
+        return job
+
+    def test_rf3_copy_is_shared_only_within_the_merged_ligand_unit(self):
+        # Symmetry copies count instances of an entity. Links from two
+        # residues into one joined ligand must reuse the same copy.
+        for joined, reverse in itertools.product((False, True), repeat=2):
+            with self.subTest(joined=joined, reverse=reverse):
+                job = self.rf3_ligand_job()
+                job['sequences'].append({'ligand': dict(id='M', ccdCodes=['LIG'])})
+                if reverse:
+                    job['sequences'][1:] = job['sequences'][1:][::-1]
+                links = job['bondedAtomPairs']
+                links.extend([[['A', 1, 'SG'], ['L', 1, 'C1']], [['A', 2, 'SG'], ['M', 1, 'C1']]])
+                if joined:
+                    links.append([['L', 1, 'C1'], ['M', 1, 'C1']])
+                job['bondedAtomTypes'] = ['covale'] * len(links)
+                job['bondedAtomOrders'] = ['sing'] * len(links)
+                result = self.export(job, 'rosettafold3')
+                asym = integers(result, 'batch.asymId')
+                entity = integers(result, 'batch.entityId')
+                sym = integers(result, 'batch.symId')
+                polymer = [i for i, e in enumerate(entity) if e == 1]
+                self.assertEqual(len(polymer), 13)
+                self.assertEqual({asym[i] for i in polymer}, {1} if joined else {1, 2})
+                # Both residues move, so no unit named A survives. AtomWorks
+                # numbers L and M by their final identifiers, even for M,L input.
+                self.assertEqual([sym[i] for i in polymer], [1] * 6 + [1 if joined else 2] * 7)
+
+    def test_rf3_backbone_does_not_move_atomized_residue_out_of_ligand_unit(self):
+        # A sidechain linked to a ligand also has ordinary backbone neighbors.
+        # The order and direction of struct_conn rows carry no unit information.
+        job = self.rf3_ligand_job()
+        backbone, = job['bondedAtomPairs']
+        ligand = [['A', 1, 'SG'], ['L', 1, 'C1']]
+        job['bondedAtomTypes'].append('covale')
+        job['bondedAtomOrders'].append('sing')
+        for reverse, ligand_first in itertools.product((False, True), repeat=2):
+            with self.subTest(reverse=reverse, ligand_first=ligand_first):
+                pair = ligand[::-1] if reverse else ligand
+                job['bondedAtomPairs'] = [pair, backbone] if ligand_first else [backbone, pair]
+                result = self.export(job, 'rosettafold3')
+                # The six atom tokens join L and keep their polymer entity.
+                # The second Cys stays on A.
+                self.assertEqual(list(integers(result, 'batch.asymId')), [2] * 6 + [1, 2])
+                self.assertEqual(list(integers(result, 'batch.entityId')), [1] * 7 + [2])
+                self.assertEqual(list(integers(result, 'batch.symId')), [2] * 6 + [1, 1])
+
+    def test_rf3_units_are_numbered_by_their_ids_as_text(self):
+        # AtomWorks ranks pn_unit_iid (the chain id with "_1") as text for asym_id,
+        # and within each entity for sym_id - bonded or not. Expected values are
+        # stock rc-foundry 1.0.0 with atomworks 3.0.4 on the same chains.
+        ccd = self.rf3_ligand_job()['userCCD']
+        protein = lambda ids, sequence='GSA': {'protein': dict(id=ids, sequence=sequence, unpairedMsa='',
+                                                                pairedMsa='', templates=[])}
+        cases = [
+            ([protein(['B', 'A'])], [2, 1], [2, 1]),
+            ([protein(['C', 'A', 'B'])], [3, 1, 2], [3, 1, 2]),
+            ([protein(['C', 'A', 'B']), protein('D', 'GSHM')], [3, 1, 2, 4], [3, 1, 2, 1]),
+            ([protein(['AA', 'B', 'A'])], [1, 3, 2], [1, 3, 2]),   # "AA_1" < "A_1" < "B_1"
+            ([protein('A'), {'ligand': dict(id=['M', 'L'], ccdCodes=['LIG'])}], [1, 3, 2], [1, 2, 1]),
+        ]
+        for sequences, asym, sym in cases:
+            with self.subTest(ids=[e[k]['id'] for e in sequences for k in e]):
+                job = dict(name='units', dialect='alphafold3', version=4, modelSeeds=[7],
+                           sequences=sequences, userCCD=ccd)
+                result = self.export(job, 'rosettafold3')
+                source = integers(result, 'batch.outputAsymId')
+                tokens = len(integers(result, 'batch.features.asymId'))
+                for name, want in (('asym', asym), ('sym', sym)):
+                    got = integers(result, f'batch.features.{name}Id')
+                    self.assertEqual([got[source.index(c + 1)] for c in range(len(want))], want, name)
+                    self.assertEqual(len(set(source[:tokens])), len(want))
+
+    def test_rf3_alignment_follows_the_chain_not_its_asym(self):
+        # Renaming chains reorders asym_id but must not move an alignment to
+        # another chain: the MSA is placed by each token's own chain.
+        def job(first, second):
+            def chain(ids, sequence, depth):
+                rows = '>q\n%s\n' % sequence + ''.join(
+                    '>h%d\n%s\n' % (k, sequence[:k] + ('G' if sequence[k] != 'G' else 'A') + sequence[k + 1:])
+                    for k in range(depth))
+                return {'protein': dict(id=ids, sequence=sequence, unpairedMsa=rows, pairedMsa='', templates=[])}
+            return dict(name='msa', dialect='alphafold3', version=4, modelSeeds=[7],
+                        sequences=[chain(first, 'MKTAYIAKQRQISFV', 5), chain(second, 'GSHMLEDPV', 8)])
+        ordered, swapped = self.export(job('A', 'B'), 'rosettafold3'), self.export(job('B', 'A'), 'rosettafold3')
+        self.assertNotEqual(integers(ordered, 'batch.features.asymId'), integers(swapped, 'batch.features.asymId'))
+        for name in ('batch.msa', 'batch.msaPacked', 'batch.profile', 'batch.deletionMean', 'batch.msaMask'):
+            if name in ordered:
+                self.assertEqual(ordered[name], swapped[name], name)
+
+    def test_rf3_sequence_input_units_are_named_A_B(self):
+        # A --sequence input names its chains A, B, ... as AtomWorks' chain id
+        # generator does, so its units rank in chain order.
+        path = self.root / 'sequence'
+        path.mkdir()
+        result = subprocess.run([str(self.binary), str(path), '--no-weights', '--wide-tokens',
+                                 '--family=rosettafold3', '--sequence=GSA:GSHM:GSA', '--seed=7'],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        features = entries(path)
+        source = integers(features, 'batch.outputAsymId')
+        first = [source.index(c) for c in (1, 2, 3)]
+        self.assertEqual([integers(features, 'batch.features.asymId')[t] for t in first], [1, 2, 3])
+        self.assertEqual([integers(features, 'batch.features.symId')[t] for t in first], [1, 1, 2])
+
     def test_openbind_annotated_reversed_and_cyclic_peptides(self):
         for sequence, positions in [('CC', (1, 2)), ('CAC', (1, 3))]:
             for reverse in (False, True):

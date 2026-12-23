@@ -72,6 +72,7 @@ struct FeaturiseOptions {
   bool atomizedTopologyBonds = false;             // OpenBind annotated graph: both endpoints must be atomized
   std::map<int, std::vector<int>> modelResidueNumbers;  // one-based asym ID -> model positions, including crop gaps
   std::vector<std::string> chainKinds;
+  std::vector<std::string> chainIds;   // rf3: each chain's id in asym order ("" or missing: named A, B, ... as atomworks names it)
   bool symmetriseBonds = false, centreRefConformers = false, paddedAtomKeys = false, qblockAtomKeys = false;
   bool rawLastConformer = false;
   int declaredPolymerBonds = 0;
@@ -1378,10 +1379,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   b.msa.assign((size_t)sequences * tokens, 0);
   b.msaMask.assign((size_t)sequences * tokens, 1);
   b.deletionMatrix.assign((size_t)sequences * tokens, 0);
-  // ...and moves it into the ligand's unit: the ligand's asym, the entity's next copy (featurise.js; every declared bond
-  // with an atomised end is walked, as af3-any-model's loop does)
   // rf3: ligand chains a declared bond joins are one unit (atomworks' pn_unit): one asym_id - the first chain's - and an
-  // entity of their own, copies counted per entity in chain order (featurise.js)
+  // entity of their own; its copy is numbered below with every unit's (featurise.js)
   if (o.atomizeLigandBonded && ligands.size() > 1) {
     const int base = (int)chains.size(), L = (int)ligands.size();
     std::vector<int> root(L);
@@ -1397,64 +1396,76 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     if (merged) {
       std::map<int, std::string> keyOf;
       for (int k = 0; k < L; ++k) { int r = find(k); keyOf[r] += (keyOf[r].empty() ? "" : std::string("\x01")) + ligandIdentity[k]; }
-      std::vector<std::string> keys; std::map<int, int> copies, unitEntity, unitCopy;
+      std::vector<std::string> keys; std::map<int, int> unitEntity;
       for (int k = 0; k < L; ++k) {
         if (find(k) != k) continue;
         int e = -1;
         for (size_t q = 0; q < keys.size(); ++q) if (keys[q] == keyOf[k]) e = (int)q;
         if (e < 0) { e = (int)keys.size(); keys.push_back(keyOf[k]); }
-        int entity = polymerEntities + e + 1;
-        unitEntity[k] = entity; unitCopy[k] = ++copies[entity];
+        unitEntity[k] = polymerEntities + e + 1;
       }
       for (int k = 0; k < L; ++k) {
         int r = find(k), from = ligandStart[k], to = from + (int)ligands[k].atoms.size();
-        for (int t = from; t < to; ++t) { b.asymId[t] = b.asymId[ligandStart[r]]; b.entityId[t] = unitEntity[r]; b.symId[t] = unitCopy[r]; }
+        for (int t = from; t < to; ++t) { b.asymId[t] = b.asymId[ligandStart[r]]; b.entityId[t] = unitEntity[r]; }
       }
     }
   }
-  if (!ligandBonded.empty()) {
+  // rf3: a residue a declared bond ties to a ligand moves into the ligand's unit (atomworks'
+  // flag_and_reassign_covalent_modifications). Only polymer-ligand links assign it - a peptide bond declared at the same
+  // residue neither moves it back nor consumes a copy - and a residue bridging two ligands takes the unit of its LAST
+  // declared polymer-ligand bond (atomworks reassigns at each bond, in the job's order) (featurise.js)
+  if (o.atomizeLigandBonded && !ligandBonded.empty()) {
     std::vector<int> residueStart; { int at = 0; for (auto& c : chains) { residueStart.push_back(at); at += (int)c.size(); } }
-    std::set<std::pair<int, int>> atomised;
-    for (auto& lb : ligandBonded) atomised.insert({lb.chain, lb.position});
-    // one move a residue, to the unit of its LAST declared bond (atomworks reassigns at each bond, in the job's order),
-    // and its copy its unit's rank within its entity: by the unit, then in chain order (featurise.js)
-    struct Move { int chain, position, ligand, unit; };
-    std::vector<Move> moves;
-    for (auto& bond : o.bonds) {
-      bool fromAtomised = atomised.count({bond.from.asym, bond.from.residue}) > 0;
-      const BondEnd& p = fromAtomised ? bond.from : bond.to;
-      const BondEnd& other = fromAtomised ? bond.to : bond.from;
-      if (!atomised.count({p.asym, p.residue})) continue;
-      moves.erase(std::remove_if(moves.begin(), moves.end(), [&](const Move& m) { return m.chain == p.asym && m.position == p.residue; }), moves.end());
-      const int ligandAt = other.asym - (int)chains.size();   // (the unit it joins: its ligand's asym_id, merged above or not)
-      const int unit = ligandAt >= 0 && ligandAt < (int)ligandStart.size() ? b.asymId[ligandStart[ligandAt]] : other.asym + 1;
-      moves.push_back({p.asym, p.residue, other.asym, unit});
+    std::map<int, int> destinations;
+    for (const auto& mv : ligandBonded) {
+      const int ligandAt = mv.ligand - (int)chains.size();   // (the unit it joins: its ligand's asym_id, merged above or not)
+      destinations[residueStart[mv.chain] + mv.position - 1] =
+          ligandAt >= 0 && ligandAt < (int)ligandStart.size() ? b.asymId[ligandStart[ligandAt]] : mv.ligand + 1;
     }
-    std::stable_sort(moves.begin(), moves.end(), [](const Move& a, const Move& b) {
-      return a.unit != b.unit ? a.unit < b.unit : a.chain != b.chain ? a.chain < b.chain : a.position < b.position;
-    });
-    std::map<std::pair<int, int>, int> newSym;
-    for (auto& mv : moves) {
-      int residue = residueStart[mv.chain] + mv.position - 1;
-      const ModifiedSpan* span = nullptr;
-      for (auto& sp : b.modifiedSpans) if (sp.residue == residue) { span = &sp; break; }
-      if (!span) continue;
-      int entity = b.entityId[span->from];
-      std::pair<int, int> key{entity, mv.unit};
-      if (!newSym.count(key)) {
-        int most = 0;
-        for (int t = 0; t < tokens; ++t) if (b.entityId[t] == entity) most = std::max(most, b.symId[t]);
-        newSym[key] = most + 1;
-      }
-      for (int t = span->from; t < span->from + span->count; ++t) { b.asymId[t] = mv.unit; b.symId[t] = newSym[key]; }
+    for (auto& span : b.modifiedSpans) {
+      auto it = destinations.find(span.residue);
+      if (it != destinations.end()) std::fill_n(b.asymId.begin() + span.from, span.count, it->second);
     }
   }
-  // rf3's asym_ids are dense: atomworks ranks the pn_unit_iids, so a merged ligand chain leaves no hole (featurise.js)
+  // rf3 numbers its units as atomworks does (encoding.py): a unit is its pn_unit_iid - a chain's id with "_1", and a
+  // ligand unit its member chains' ids sorted, each with "_1", joined by commas - and asym_id is the unit's rank among
+  // every unit, sym_id its rank among the units of its entity, both by the iid AS TEXT. So a homodimer given as B, A is
+  // asym and copy 2, 1, a moved residue is a copy of its entity under the ligand's iid, and a chain whose every residue
+  // moved leaves no copy behind. A chain with no id (a --sequence input) is named as atomworks names one: the first of
+  // A, B, ..., Z, AA, ... no other chain holds (featurise.js)
   if (o.atomizeLigandBonded) {
-    std::vector<int> ranks(b.asymId.begin(), b.asymId.begin() + tokens);
-    std::sort(ranks.begin(), ranks.end());
-    ranks.erase(std::unique(ranks.begin(), ranks.end()), ranks.end());
-    for (int t = 0; t < tokens; ++t) b.asymId[t] = (int)(std::lower_bound(ranks.begin(), ranks.end(), b.asymId[t]) - ranks.begin()) + 1;
+    const int units = (int)(chains.size() + ligands.size());
+    std::vector<std::string> ids(o.chainIds.begin(), o.chainIds.begin() + std::min((int)o.chainIds.size(), units));
+    ids.resize(units);
+    auto label = [](int a) { std::string s; for (long at = a; at >= 0; at = at / 26 - 1) s.insert(s.begin(), (char)('A' + at % 26)); return s; };
+    int next = 0;
+    for (auto& id : ids)
+      if (id.empty()) {
+        std::string l;
+        do { l = label(next++); } while (std::find(ids.begin(), ids.end(), l) != ids.end());
+        id = l;
+      }
+    std::map<int, std::vector<std::string>> members;   // a ligand unit's asym_id here -> its chains' ids
+    for (int k = 0; k < (int)ligands.size(); ++k)
+      if (!ligands[k].atoms.empty()) members[b.asymId[ligandStart[k]]].push_back(ids[chains.size() + k]);
+    std::map<int, std::string> nameOf;
+    for (int a = 0; a < units; ++a) nameOf[a + 1] = ids[a] + "_1";
+    for (auto& unit : members) {
+      std::sort(unit.second.begin(), unit.second.end());
+      std::string name;
+      for (const auto& id : unit.second) name += (name.empty() ? "" : ",") + id + "_1";
+      nameOf[unit.first] = name;
+    }
+    std::vector<std::string> name(tokens);
+    for (int t = 0; t < tokens; ++t) name[t] = nameOf.at(b.asymId[t]);
+    std::vector<std::string> every(name);
+    std::map<int, std::vector<std::string>> ofEntity;
+    for (int t = 0; t < tokens; ++t) ofEntity[b.entityId[t]].push_back(name[t]);
+    auto ranked = [](std::vector<std::string>& v) { std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end()); };
+    auto rank = [](const std::vector<std::string>& v, const std::string& x) { return (int)(std::lower_bound(v.begin(), v.end(), x) - v.begin()) + 1; };
+    ranked(every);
+    for (auto& entity : ofEntity) ranked(entity.second);
+    for (int t = 0; t < tokens; ++t) { b.asymId[t] = rank(every, name[t]); b.symId[t] = rank(ofEntity[b.entityId[t]], name[t]); }
   }
   std::vector<int> queryRow = b.aatype;
   // (ccdRestype changes the token's restype, not the alignment: the query row keeps the chain's own residue)

@@ -229,10 +229,13 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     b.msa[t] = query[t]; padded[t] = 0; b.msaPaired[t] = 1;
     for (int r = 0; r < rows; ++r) if (b.seqMask[t] > 0) b.msaMask[(size_t)r * T + t] = 1;
   }
+  // (a fold chain's tokens by their ORIGINAL chain: rf3's asym_id ranks the units by their ids as text, so chain c is
+  // not asym c + 1 when the ids are out of order - featurise.h)
+  const std::vector<int>& chainOf = b.outputAsymId.size() >= (size_t)T ? b.outputAsymId : b.asymId;
   for (auto& [c, e] : chainEntity) {
     const Rf3Msa& m = entities[e];
     std::vector<int> sel;
-    for (int t = 0; t < T; ++t) if (b.seqMask[t] > 0 && b.asymId[t] == c + 1 && !atomised[t]) sel.push_back(t);
+    for (int t = 0; t < T; ++t) if (b.seqMask[t] > 0 && chainOf[t] == c + 1 && !atomised[t]) sel.push_back(t);
     int colMax = -1;
     for (int t : sel) colMax = std::max(colMax, b.residueIndex[t] - 1);
     for (int r = 1; r < m.rows; ++r) {

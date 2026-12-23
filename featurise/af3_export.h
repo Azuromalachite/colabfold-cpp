@@ -857,6 +857,7 @@ inline Af3Export exportAf3(const Args& args) {
 
   // the components: the request's (the page's own resolution), then --ligands / --modify
   FeaturiseOptions o;
+  if (D.atomizeLigandBonded) o.chainIds = out.chainIds;
   std::string kinds = args.option("kinds");
   // Boltz-2 standardises an affinity binder's SMILES (smiles_standardise.h) before both of its passes, so its charges,
   // hydrogens and atom names are the standardised molecule's: the binder is --affinity=<chain> on the first featurisation
