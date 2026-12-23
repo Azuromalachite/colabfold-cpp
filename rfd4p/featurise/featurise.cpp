@@ -37,6 +37,7 @@
 #include "../../featurise/blob.h"
 #include "../../featurise/checkpoint.h"
 #include "../../featurise/weights_dir.h"
+#include "../../featurise/run_flags.h"
 #include "yaml.h"
 #include "contig.h"
 #include "selection.h"
@@ -1424,7 +1425,11 @@ int run(int argc, char** argv) {
     else if (!a.compare(0, 9, "--select=")) selectStr = a.substr(9);
     else if (!a.compare(0, 13, "--conditions=")) condJson = a.substr(13);
     else if (!a.compare(0, 9, "--config=")) configPath = a.substr(9);
-    else if (!a.compare(0, 7, "--seed=")) seed = atoi(a.c_str() + 7);
+    else if (!a.compare(0, 7, "--seed=")) {   // (strict: featurise/run_flags.h)
+      uint64_t value = 0;
+      if (!lf::seedFlag(a.c_str() + 7, value, INT32_MAX)) return 1;
+      seed = (int)value;
+    }
     else if (!a.compare(0, 7, "--step=")) step = atoi(a.c_str() + 7);
     else if (!a.compare(0, 9, "--length=")) length = atoi(a.c_str() + 9);
     else if (a == "--generate") generate = true;
