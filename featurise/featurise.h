@@ -52,7 +52,11 @@ inline bool chaiNucleic(const std::string& code) {
 struct Gather { std::vector<int> indices; std::vector<float> mask; int count = 0; };
 inline Gather gather(int count) { Gather g; g.indices.assign(count, 0); g.mask.assign(count, 0); g.count = count; return g; }
 
-struct LigandSpan { int from, count; std::string code; std::vector<CompBond> bonds; };
+struct LigandSpan {
+  int from, count; std::string code; std::vector<CompBond> bonds;
+  // Exact IDs of atomised tokens, kept with the span through affinity crops. Never exported as model features.
+  std::vector<std::string> atomNames;
+};
 struct ModifiedSpan {
   int from, count; std::string code; int residue;
   std::vector<CompAtom> atoms; std::vector<CompBond> bonds; bool oneToken = false;
@@ -927,11 +931,13 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     auto parts = partsOf(ligand);
     const bool oneToken = freeResidue(index);
     for (auto& part : parts) {
-      if (oneToken) { b.ligandSpans.push_back({ligandToken, 1, part.code, {}}); break; }
-      LigandSpan span{ligandToken + part.from, part.count, part.code, {}};
+      if (oneToken) { b.ligandSpans.push_back({ligandToken, 1, part.code, {}, {}}); break; }
+      LigandSpan span{ligandToken + part.from, part.count, part.code, {}, {}};
+      span.atomNames.reserve(part.count);
+      for (int k = 0; k < part.count; ++k) span.atomNames.push_back(ligand.atoms[part.from + k].name);
       for (auto& bd : ligand.bonds)
         if (bd.from >= part.from && bd.from < part.from + part.count) span.bonds.push_back({bd.from - part.from, bd.to - part.from, bd.order});
-      b.ligandSpans.push_back(span);
+      b.ligandSpans.push_back(std::move(span));
     }
     // (the entity is the ligand as the job gives it, before a declared bond takes a leaving atom from one copy: AF3,
     // Protenix and Boltz keep every copy of a job entry one entity - 9sql's seven cacodylates, 9yrb's eight NAGs)

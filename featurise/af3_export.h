@@ -1227,8 +1227,7 @@ inline Af3Export exportAf3(const Args& args) {
   if (haveJob && !request.constraints.empty()) {
     const std::string family = D.constraintFamily;
     checkConstraints(request.constraints, family, familyName);
-    ConstraintTokens t = constraintTokens(batch.tokens, batch.dense, batch.asymId, batch.residueIndex, batch.refMask,
-                                          batch.refAtomNameChars, batch.chains, batch.chainKinds);
+    ConstraintTokens t = constraintTokens(batch);
     if (family == "boltz2") {
       std::vector<int> classes;
       boltz2ConstraintFeatures(t, request.constraints, classes, batch.contactThreshold);

@@ -2,14 +2,14 @@
 // contact rows in web/entities.js. boltz2's contact conditioning and chai-1's two distance restraints, built on the
 // finished batch from each token's chain, residue and atom names (af3-any-model model_features.py _boltz2_constraints,
 // _chai1_constraints); and the per-pair term as a table of a few rows and an index into it, which the CUDA and Metal
-// trunks add - see the JavaScript for the reasoning, which this follows line for line.
+// trunks add. Ligand constraints use the full atom IDs from the layout, as in model_features.py.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <map>
 #include <optional>
 #include <regex>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -32,7 +32,7 @@ inline std::optional<ConstraintEnd> constraintEnd(const std::string& text) {
   static const std::regex end(R"(^\s*([A-Za-z]+)\s*(\d+)\s*(?::\s*([A-Za-z0-9']+)\s*)?$)");
   std::smatch m;
   if (!std::regex_match(text, m, end)) return std::nullopt;
-  return ConstraintEnd{constraintUpper(m[1]), std::stoi(m[2]), m[3].matched, m[3].matched ? constraintUpper(m[3]) : ""};
+  return ConstraintEnd{constraintUpper(m[1]), std::stoi(m[2]), m[3].matched, m[3].str()};
 }
 // the `@ 6` ending a row: (the text before it, the distance), 6 when absent, nullopt when it is not a positive number
 inline std::optional<std::pair<std::string, double>> constraintDistance(const std::string& text) {
@@ -97,30 +97,25 @@ inline const int CC_UNSPECIFIED = 0, CC_UNSELECTED = 1, CC_POCKET_BINDER = 2, CC
 struct ConstraintTokens {
   int tokens = 0, polymerChains = 0;
   std::vector<int> asym, residue;                 // asym from 0, -1 for a token with no atom
-  std::vector<std::set<std::string>> names;
+  std::vector<std::string> ligandAtom;            // Boltz-2 has one token per ligand atom
   std::vector<std::string> chains, chainKinds;    // the polymer chains' sequences and kinds
 };
-inline ConstraintTokens constraintTokens(int tokens, int dense, const std::vector<int>& asymId,
-                                         const std::vector<int>& residueIndex, const std::vector<float>& refMask,
-                                         const std::vector<int>& refAtomNameChars, const std::vector<std::string>& chains,
-                                         const std::vector<std::string>& chainKinds) {
+template <class Batch> inline ConstraintTokens constraintTokens(const Batch& batch) {
   ConstraintTokens t;
-  t.tokens = tokens; t.polymerChains = (int)chains.size(); t.chains = chains; t.chainKinds = chainKinds;
-  t.asym.resize(tokens); t.residue.resize(tokens); t.names.resize(tokens);
-  for (int i = 0; i < tokens; ++i) {
-    for (int slot = 0; slot < dense; ++slot) {
-      size_t flat = (size_t)i * dense + slot;
-      if (refMask[flat] == 0) continue;
-      std::string name;
-      for (int c = 0; c < 4; ++c) {
-        int v = refAtomNameChars[flat * 4 + c];
-        if (v > 0 && v < 64) name += (char)(v + 32);
-      }
-      t.names[i].insert(constraintTrim(name));
+  t.tokens = batch.tokens; t.polymerChains = (int)batch.chains.size();
+  t.chains = batch.chains; t.chainKinds = batch.chainKinds; t.residue = batch.residueIndex;
+  t.asym.assign(t.tokens, -1);
+  for (int i = 0; i < t.tokens; ++i) {
+    for (int slot = 0; slot < batch.dense; ++slot) {
+      if (batch.refMask[(size_t)i * batch.dense + slot] == 0) continue;
+      t.asym[i] = batch.asymId[i] - 1;
+      break;
     }
-    t.asym[i] = t.names[i].empty() ? -1 : asymId[i] - 1;
-    t.residue[i] = residueIndex[i];
   }
+  // Decoding the four model characters can collapse distinct CCD atom IDs.
+  t.ligandAtom.resize(t.tokens);
+  for (const auto& span : batch.ligandSpans)
+    std::copy(span.atomNames.begin(), span.atomNames.end(), t.ligandAtom.begin() + span.from);
   return t;
 }
 inline std::string describeEnd(const ResolvedEnd& e) {
@@ -133,8 +128,10 @@ inline std::vector<int> boltzTokens(const ConstraintTokens& t, const ResolvedEnd
     throw std::runtime_error(where + " " + describeEnd(end) + ": boltz2 conditions polymer residues, not atoms");
   std::vector<int> hit;
   for (int i = 0; i < t.tokens; ++i)
-    if (t.asym[i] == end.asym && t.residue[i] == end.residue && (!ligand || t.names[i].count(end.atom))) hit.push_back(i);
+    if (t.asym[i] == end.asym && t.residue[i] == end.residue && (!ligand || t.ligandAtom[i] == end.atom)) hit.push_back(i);
   if (hit.empty()) throw std::runtime_error(where + " " + describeEnd(end) + " names no token of the input");
+  if (ligand && hit.size() > 1)
+    throw std::runtime_error(where + " " + describeEnd(end) + ": ambiguous ligand atom matches multiple tokens");
   return hit;
 }
 inline std::vector<int> binderTokens(const ConstraintTokens& t, int binder, const std::string& where) {
