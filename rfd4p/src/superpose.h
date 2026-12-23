@@ -13,6 +13,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace rfd4p {
@@ -28,7 +29,10 @@ struct Fit {
 };
 
 /**
- * `jacobiEigen3x3`, exactly as `output.js` has it.
+ * `jacobiEigen3x3` from `output.js`, with a scale-relative stopping tolerance.
+ *
+ * The sweep below describes the original, unscaled fit. The caller now scales H before
+ * forming H^T H, checks relative rank and completes both bases for a collinear fit.
  *
  * Three things here are the reference's and not the textbook's, and all three put together
  * disagree on 125 of the gate's 240 point sets - which is where this comment's old claim that
@@ -51,7 +55,7 @@ struct Fit {
  * eigenvalue comes up 41 times in that sweep. It lands in slot 2 thirty-seven times, whose vector
  * `superimpose` never reads because U's third column is a CROSS PRODUCT - the two conventions are
  * connected, and the second is what kills the first - and in slot 1 four times, where the clamped
- * 0 and the unclamped NaN both fail `sigma > 1e-9` and take the same complement branch. Kept
+ * 0 and the unclamped NaN both failed the old absolute cutoff and took the same branch. Kept
  * because the reference has it, written down as measured rather than as a 🔴 nobody can falsify.
  */
 inline void jacobiEigen(const double in[9], double values[3], double vectors[9]) {
@@ -59,14 +63,17 @@ inline void jacobiEigen(const double in[9], double values[3], double vectors[9])
   for (int i = 0; i < 9; ++i) a[i] = in[i];
   double v[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
+  // Resolve the second eigenvalue even close to the squared relative rank threshold.
+  const double tol = std::numeric_limits<double>::epsilon() *
+                     std::max({std::fabs(a[0]), std::fabs(a[4]), std::fabs(a[8])});
   for (int sweep = 0; sweep < 25; ++sweep) {
     double maxOff = 0;
     for (const auto& pq : pairs) maxOff = std::max(maxOff, std::fabs(a[pq[0] * 3 + pq[1]]));
-    if (maxOff < 1e-13) break;
+    if (maxOff <= tol) break;
     for (const auto& pq : pairs) {
       const int p = pq[0], q = pq[1];
       const double apq = a[p * 3 + q];
-      if (std::fabs(apq) < 1e-13) continue;
+      if (std::fabs(apq) <= tol) continue;
       const double app = a[p * 3 + p], aqq = a[q * 3 + q];
       const double tau = (aqq - app) / (2 * apq);
       const double t = tau >= 0 ? 1 / (tau + std::sqrt(1 + tau * tau))
@@ -107,6 +114,45 @@ inline double det3(const double m[9]) {
          m[2] * (m[3] * m[7] - m[4] * m[6]);
 }
 
+// Remove column 0's component from column 1, then normalize the requested column.
+// A small residual means the putative second direction carries no independent information.
+inline bool unitColumn(double a[9], int col, double tol) {
+  if (col == 1) {
+    const double dot = a[0] * a[1] + a[3] * a[4] + a[6] * a[7];
+    for (int i = 0; i < 9; i += 3) a[i + 1] -= dot * a[i];
+  }
+  const double norm = std::sqrt(a[col] * a[col] + a[3 + col] * a[3 + col] + a[6 + col] * a[6 + col]);
+  if (!std::isfinite(norm) || norm <= tol) return false;
+  for (int i = col; i < 9; i += 3) a[i] /= norm;
+  return true;
+}
+
+// With one direction fixed the twist is free. Project the least parallel coordinate axis.
+inline void complement(double a[9]) {
+  int axis = 0;
+  // Resolve ties on the unit vector in x,y,z order, independent of roundoff in the fit.
+  for (int i : {3, 6}) if (std::fabs(a[i]) + 1e-12 < std::fabs(a[axis])) axis = i;
+  a[1] = a[4] = a[7] = 0;
+  a[axis + 1] = 1;
+  unitColumn(a, 1, 0);
+}
+
+inline void rightHanded(double a[9]) {
+  a[2] = a[3] * a[7] - a[6] * a[4];
+  a[5] = a[6] * a[1] - a[0] * a[7];
+  a[8] = a[0] * a[4] - a[3] * a[1];
+}
+
+inline bool properRotation(const double R[9]) {
+  double error2 = 0;
+  for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
+    double d = i == j ? -1.0 : 0.0;
+    for (int k = 0; k < 9; k += 3) d += R[k + i] * R[k + j];
+    error2 += d * d;
+  }
+  return std::isfinite(error2) && error2 < 1e-12 && std::fabs(det3(R) - 1) < 1e-6;
+}
+
 /**
  * `superimposeCoords3D`: the rotation and the two centroids that put `mobile` onto `fixed`.
  *
@@ -128,13 +174,18 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
   Fit out;
   const size_t n = std::min(fixed.size(), mobile.size()) / 3;
   if (n == 0) return out;
+  // Accumulate relative to an anchor so repeated identical points have exactly zero variance.
   for (size_t i = 0; i < n; ++i) {
     for (int k = 0; k < 3; ++k) {
-      out.fixedCenter[k] += fixed[i * 3 + k];
-      out.mobileCenter[k] += mobile[i * 3 + k];
+      out.fixedCenter[k] += fixed[i * 3 + k] - fixed[k];
+      out.mobileCenter[k] += mobile[i * 3 + k] - mobile[k];
     }
   }
-  for (int k = 0; k < 3; ++k) { out.fixedCenter[k] /= (double)n; out.mobileCenter[k] /= (double)n; }
+  for (int k = 0; k < 3; ++k) {
+    out.fixedCenter[k] = fixed[k] + out.fixedCenter[k] / n;
+    out.mobileCenter[k] = mobile[k] + out.mobileCenter[k] / n;
+    if (!std::isfinite(out.fixedCenter[k]) || !std::isfinite(out.mobileCenter[k])) return Fit{};
+  }
 
   double h[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   for (size_t i = 0; i < n; ++i) {
@@ -144,6 +195,18 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
                          fixed[i * 3 + 2] - out.fixedCenter[2]};
     for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) h[r * 3 + c] += m[r] * f[c];
   }
+
+  double scale = 0;
+  for (double x : h) {
+    if (!std::isfinite(x)) return Fit{};
+    scale = std::max(scale, std::fabs(x));
+  }
+  if (scale == 0) {
+    // No direction is constrained. Keep the identity and translate between the centroids.
+    out.ok = properRotation(out.R);
+    return out;
+  }
+  for (double& x : h) x /= scale;
 
   double hth[9];
   for (int r = 0; r < 3; ++r) {
@@ -155,31 +218,27 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
   double values[3], V[9];
   jacobiEigen(hth, values, V);
 
-  double U[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-  for (int col = 0; col < 2; ++col) {
-    const double sigma = std::sqrt(values[col] > 0 ? values[col] : 0.0);
-    if (sigma > 1e-9) {
-      for (int row = 0; row < 3; ++row) {
-        U[row * 3 + col] = (h[row * 3 + 0] * V[0 * 3 + col] + h[row * 3 + 1] * V[1 * 3 + col] +
-                            h[row * 3 + 2] * V[2 * 3 + col]) / sigma;
-      }
-    } else if (col == 0) {
-      U[0] = 1;
-    } else {
-      const double u0x = U[0], u0y = U[3], u0z = U[6];
-      double vx = std::fabs(u0x) < 0.9 ? 1.0 : 0.0;
-      double vy = std::fabs(u0x) < 0.9 ? 0.0 : 1.0;
-      double vz = 0.0;
-      const double dot = vx * u0x + vy * u0y + vz * u0z;
-      vx -= dot * u0x; vy -= dot * u0y; vz -= dot * u0z;
-      double norm = std::sqrt(vx * vx + vy * vy + vz * vz);
-      if (norm == 0) norm = 1;
-      U[1] = vx / norm; U[4] = vy / norm; U[7] = vz / norm;
-    }
+  // H^T H can give a null direction a small positive eigenvalue. Check both its
+  // relative singular value and the independent part of H v before using it.
+  double U[9] = {};
+  for (int i = 0; i < 9; i += 3) for (int c = 0; c < 2; ++c) {
+    U[i + c] = h[i] * V[c] + h[i + 1] * V[3 + c] + h[i + 2] * V[6 + c];
   }
-  U[0 * 3 + 2] = U[1 * 3 + 0] * U[2 * 3 + 1] - U[2 * 3 + 0] * U[1 * 3 + 1];
-  U[1 * 3 + 2] = U[2 * 3 + 0] * U[0 * 3 + 1] - U[0 * 3 + 0] * U[2 * 3 + 1];
-  U[2 * 3 + 2] = U[0 * 3 + 0] * U[1 * 3 + 1] - U[1 * 3 + 0] * U[0 * 3 + 1];
+  if (!unitColumn(U, 0, 0) || !unitColumn(V, 0, 0)) return Fit{};
+  const double tol = 1e-7 * std::sqrt(values[0]);
+  bool haveSecond = std::sqrt(values[1]) > tol && unitColumn(U, 1, tol);
+  if (haveSecond) {
+    // Form v1 from H^T u1. For a nearly linear plane H^T H can lose the direction
+    // of v1 to roundoff even when H still resolves it.
+    for (int i = 0; i < 3; ++i) V[3 * i + 1] = h[i] * U[1] + h[3 + i] * U[4] + h[6 + i] * U[7];
+    haveSecond = unitColumn(V, 1, tol);
+  }
+  if (!haveSecond) {
+    complement(U);
+    complement(V);
+  }
+  rightHanded(U);
+  rightHanded(V);
 
   // 🔴 NO det(H) SIGN: V is right-handed and U's third column is a cross product, so V U^T is
   // the best PROPER rotation already. The sign this took from det(H) made it a reflection exactly
@@ -191,7 +250,7 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
                          V[r * 3 + 2] * U[c * 3 + 2];
     }
   }
-  out.ok = true;
+  out.ok = properRotation(out.R);
   return out;
 }
 
