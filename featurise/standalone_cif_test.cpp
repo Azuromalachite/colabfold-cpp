@@ -13,6 +13,23 @@ static int preparedFold(int, char**) {
   return 17;
 }
 
+// Check the last flag as delivered to the resident fold, then acknowledge the job.
+static int batchFold(int argc, char** argv) {
+  using namespace lf::input;
+  const fs::path dir = lf::Args(std::vector<std::string>(argv + 2, argv + argc)).option("serve");
+  bool ok = false;
+  for (int i = 0; i < 10000; ++i) {
+    if (fs::exists(dir / "zzzzzz.job")) return ok ? 0 : 1;
+    if (fs::exists(dir / "000000.job")) {
+      ok = read(dir / "000000.job").find("\n--samples=1\n") != std::string::npos;
+      fs::remove(dir / "000000.job");
+      write(dir / "000000.done", "0\n");
+    }
+    usleep(1000);
+  }
+  return 1;
+}
+
 int main() {
   using namespace lf::input;
   try {
@@ -135,6 +152,11 @@ int main() {
       throw std::runtime_error("AF2 resident feature defaults were lost");
     if (runCli("ef2", {"cf-ef2", "--job=" + dummyCif.string(), "--seeds=1,2", "--out=" + (tmp / "out.cif").string()}) == 0)
       throw std::runtime_error("--seeds on ef2 was not refused");
+
+    write(tmp / "jobs.txt", "fold.cif --sequence=AG --samples=1\r\n");
+    if (runCli("af3", {"cf-af3", "--batch=" + (tmp / "jobs.txt").string(), "--weights=" + tmp.string(),
+                       "--ccd=" + (tmp / "empty_ccd.cif").string()}, batchFold) != 0)
+      throw std::runtime_error("CRLF batch did not forward --samples=1 intact");
 
     fs::remove_all(tmp);
     std::cout << "Standalone CIF prepareToDir, multi-seed, finalizeAll and refusals passed\n";

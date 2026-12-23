@@ -13,3 +13,4 @@ rfd4p/featurise/assign-probe
 rfd4p/featurise/superpose-probe
 rfd4p/featurise/*.o
 rfd4p/featurise/*.stamp
+__pycache__/

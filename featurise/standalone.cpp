@@ -738,6 +738,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   int number = 0;
   for (std::string text; std::getline(file, text);) {
     ++number;
+    if (!text.empty() && text.back() == '\r') text.pop_back();
     std::vector<std::string> w = shellWords(text);
     if (w.empty() || w[0][0] == '#') continue;
     w.erase(std::find_if(w.begin() + 1, w.end(), [](const std::string& f) { return f[0] == '#'; }), w.end());   // (a comment)

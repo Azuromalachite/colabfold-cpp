@@ -11,6 +11,7 @@ int main(int argc, char** argv) {
   pool.tokens = 3;
   pool.sequences = 2;
   pool.isDna = {1, 0, 1};
+  pool.residueOfToken = {0, 1, 2};   // (DNA columns: a free DN ligand, residue -1, keeps 30)
   pool.msa = {30, 30, 21, 26, 30, 30};
   lf::protenixMsaDnaUnknown(pool);
   assert(pool.msa == std::vector<int8_t>({31, 30, 21, 26, 30, 31}));

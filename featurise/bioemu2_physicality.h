@@ -54,6 +54,9 @@ template<class Numbering> inline Json metadata(const Features& f,const Job& job,
   Json out=object();
   field(out,"names")=list(f.names); field(out,"labels")=list(f.labels);
   field(out,"residueIdx")=list(f.residueIdx); field(out,"atomAsym")=list(f.atomAsym); field(out,"element")=list(f.element);
+  std::vector<int> positions;
+  for(size_t i=0;i<f.atomKeys.size();++i) positions.push_back(modelPosition(f,i));
+  if(positions!=f.residueIdx) field(out,"modelResidueIdx")=list(positions);
   field(out,"bonds")=pairs(Graph(f).bonds);
   Json keys=array(); std::map<std::tuple<std::string,int,std::string>,int> index;
   for(size_t i=0;i<f.atomKeys.size();++i) {
@@ -62,18 +65,22 @@ template<class Numbering> inline Json metadata(const Features& f,const Job& job,
   }
   field(out,"atomKeys")=keys;
   std::vector<Pair> declared;
-  for(const auto& [a,b]:job.bonds) declared.push_back({index.at({a.chain,a.residue,a.atom}),index.at({b.chain,b.residue,b.atom})});
+  for(const auto* list:{&job.bonds,&job.coordination})   // (every declared bond, as colabfold-jax's bioemu2_physicality reads bonded_atom_pairs)
+    for(const auto& [a,b]:*list) declared.push_back({index.at({a.chain,a.residue,a.atom}),index.at({b.chain,b.residue,b.atom})});
   field(out,"declared")=pairs(declared);
   return out;
 }
 
 struct Protein {
-  std::vector<int> idx,res,chain,resOf;
+  std::vector<int> idx,res,chain,resOf,position;
   std::vector<std::string> names,labels,elements;
   std::vector<Pair> spans,bonds,declared;
   std::set<int> ligand,backbone;
   explicit Protein(const Json& data) {
     const auto& all=data.get("names")->a;
+    const auto* model=data.get("modelResidueIdx");
+    if(model && (!model->isArray() || model->a.size()!=all.size()))
+      throw std::runtime_error("Invalid physicality model residue positions");
     std::map<int,std::set<int>> chains; std::set<int> hasStandard;
     for(size_t i=0;i<all.size();++i) {
       int c=integer(data.get("atomAsym")->a.at(i),"physicality chain");
@@ -87,6 +94,7 @@ struct Protein {
       where[(int)i]=(int)idx.size();idx.push_back((int)i);
       names.push_back(all[i].s);labels.push_back(data.get("labels")->a[i].s);
       res.push_back((int)data.get("residueIdx")->a[i].n);chain.push_back(c);
+      position.push_back(model ? integer(model->a[i],"physicality model residue",INT32_MIN) : res.back());
       int z=integer(data.get("element")->a.at(i),"physicality element");
       elements.push_back(z ? elementSymbols().at(z-1) : "X");
     }
@@ -130,7 +138,7 @@ inline Stats topology(const Protein& p) {
   int duplicates=0,mismatch=0;
   std::set<std::pair<std::string,std::string>> expected,current;
   auto tag=[&](int r,const std::string& atom){return p.labels[p.spans[r].first]+std::to_string(r)+"-"+atom;};
-  std::map<int,std::string> previous;
+  std::map<int,int> previous;
   for(size_t k=0;k<p.spans.size();++k) {
     auto [lo,hi]=p.spans[k];int c=p.chain[lo];
     if(p.ligand.count((int)k)) {previous.erase(c);continue;}
@@ -142,8 +150,9 @@ inline Stats topology(const Protein& p) {
       auto add=[&](const std::string& a,const std::string& b){expected.insert(pair(tag((int)k,a),tag((int)k,b)));};
       add("N","CA");add("CA","C");add("C","O");
       if(standardResidue) for(const auto& [a,b]:references().at(p.labels[lo]).side) add(a,b);
-      if(previous.count(c)) expected.insert(pair(previous[c],tag((int)k,"N")));
-      previous[c]=tag((int)k,"C");
+      if(previous.count(c) && p.position[lo]==p.position[p.spans[previous[c]].first]+1LL)
+        expected.insert(pair(tag(previous[c],"C"),tag((int)k,"N")));
+      previous[c]=(int)k;
     } else previous.erase(c);
   }
   auto label=[&](int a){return tag(p.resOf[a],p.names[a]);};
@@ -182,7 +191,8 @@ inline Stats geometry(const Protein& p,const std::vector<Point>& c) {
         {"N","CA",{1.25,1.70}},{"CA","C",{1.35,1.70}},{"C","O",{.95,1.5}},{"C","OXT",{.95,1.5}}};
       auto add=[&](int a,int b,Window w){stats["bad_bonds_backbone"]+=outside(a,b,w);covered.insert(pair(a,b));};
       for(const auto& [a,b,w]:main) if(by.count(a) && by.count(b)) add(by[a],by[b],w);
-      if(previous.count(chain) && by.count("N")) add(previous[chain],by["N"],{1.05,1.65});
+      if(previous.count(chain) && by.count("N") && p.position[lo]==p.position[previous[chain]]+1LL)
+        add(previous[chain],by["N"],{1.05,1.65});
       if(by.count("C")) previous[chain]=by["C"];else previous.erase(chain);
     } else previous.erase(chain);
     if(!standardResidue) continue;

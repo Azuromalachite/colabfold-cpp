@@ -55,7 +55,9 @@ inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
   int n = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
   const int* aatype = M.i("batch.aatype"); const int* names = M.i("batch.refAtomNameChars");
   const int* elem = M.i("batch.refElement"); const float* mask = M.f("batch.predDenseAtomMask");
-  const int* chain = M.i("batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
+  // (the chains as written: rf3's batch.asymId numbers its units by their ids as text, so asym N is not the Nth
+  // chain of the job when its ids are out of order - batch.outputAsymId is)
+  const int* chain = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
   for (int t = 0; t < n; ++t) for (int k = 0; k < dense; ++k) {
     size_t i = (size_t)t * dense + k;
     if (!mask[i]) continue;
@@ -417,7 +419,13 @@ inline int scorePdbMain(const std::string& path) {
   std::ifstream in(path);
   if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); return 1; }
   std::vector<float> x;
-  std::vector<ScoreAtom> atoms = pdbAtoms(in, &x);
+  std::vector<ScoreAtom> atoms;
+  try {
+    atoms = pdbAtoms(in, &x, true);
+  } catch (const std::runtime_error& e) {
+    fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
+    return 1;
+  }
   std::vector<ScoreChain> chains = scoreChains(atoms);
   printf("%s: fraction_disordered %.6f  has_clash %d\n", path.c_str(), fractionDisordered(atoms, chains, x.data()),
          (int)hasClash(atoms, chains, x.data()));

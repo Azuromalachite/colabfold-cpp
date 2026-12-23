@@ -161,6 +161,8 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.modifiedProteinLetter = flag(r, "modifiedProteinLetter");
   f.unresolvedLeavingAtoms = flag(r, "unresolvedLeavingAtoms");
   f.ligandMsaUnk = flag(r, "ligandMsaUnk");
+  f.ligandResidueRestype = flag(r, "ligandResidueRestype");
+  f.mseResidue = code(r, "mseResidue", {{"s:met", 0}, {"s:atomised", 1}, {"null", 2}});
   f.proteinOnlyMsa = flag(r, "proteinOnlyMsa");
   f.zeroDeletions = flag(r, "zeroDeletions");
   f.profileOverAllRows = flag(r, "profileOverAllRows");
@@ -171,6 +173,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.if2ProfileMsa = flag(r, "if2ProfileMsa");
   f.templateModified = code(r, "templateModified", {{"null", 0}, {"s:parent", 0}, {"s:unk_n", 1}, {"s:drop_hit", 2}, {"s:unk_restype", 3}});
   f.templateAltlocFirst = flag(r, "templateAltlocFirst");
+  f.templateBoltzOffsets = flag(r, "templateBoltzOffsets");
   {
     std::string v = cell(r, "constraintFamily");
     if (v == "null") f.constraintFamily = "";
@@ -222,7 +225,7 @@ inline const FamilyFlags& familyFor(const std::string& model) {
 inline bool featuriserOnlyKey(const std::string& key) {
   static const char* const only[] = {"protenixConformers", "boltz2ConformerSets", "intellifold2Conformers",
                                      "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers",
-                                     "protenixDnClass"};
+                                     "protenixDnClass", "ligandResidueRestype", "templateBoltzOffsets"};
   for (const char* k : only) if (key == k) return true;
   return false;
 }

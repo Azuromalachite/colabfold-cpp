@@ -176,9 +176,14 @@ class Af2TopologyTest(unittest.TestCase):
                 job = request()
                 job['bondedAtomOrders'][0] = order
                 self.export(job, family, 'requires single peptide bonds')
+            # (a metalc bond is no peptide bond and no link: colabfold-jax leaves it out of covalent_bond_pairs, so it
+            # is the job without it)
             job = request()
             job['bondedAtomTypes'][0] = 'metalc'
-            self.export(job, family, 'coordination')
+            plain = request()
+            for key in ('bondedAtomPairs', 'bondedAtomTypes', 'bondedAtomOrders'):
+                plain[key] = plain[key][1:]
+            self.assertEqual(self.export(job, family), self.export(plain, family))
             job = request('ASG')
             job['sequences'][0]['protein']['modifications'] = [dict(ptmType='SEP', ptmPosition=2)]
             self.export(job, family, 'modified residue')

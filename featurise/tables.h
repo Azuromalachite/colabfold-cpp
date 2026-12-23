@@ -54,6 +54,8 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool modifiedNucleotideKeepsOp3;  // intellifold2, chai1: a modified nucleotide keeps its OP3 mid-chain
   bool modifiedProteinLetter;       // intellifold2: a modified residue's restype its CCD one-letter code
   bool unresolvedLeavingAtoms;      // chai1: a ligand's leaving group at a declared bond a token it does not place
+  int mseResidue;                   // selenomethionine: 0 methionine (s:met), 1 atomised (s:atomised), 2 AF3's one token (null: refused)
+  bool ligandResidueRestype;        // rosettafold3: a ligand token's restype is its residue name's, and its query row too
   bool ligandMsaUnk;                // boltz2: a ligand token's MSA query row the protein UNK, not the gap
   bool proteinOnlyMsa, zeroDeletions, profileOverAllRows;   // boltz2 (rf3: the first): its alignment, featurise.js
   bool protenixUnpairedMsa;         // protenix2, opendde: a protein chain's paired rows in its unpaired MSA (pairedIntoUnpaired)
@@ -61,6 +63,8 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool if2ProfileMsa;               // intellifold2: the profile over each chain's own sequences (msa-features.js)
   int templateModified;             // a template's modified residue: 0 parent, 1 unk_n, 2 drop_hit, 3 unk_restype
   bool templateAltlocFirst;         // boltz2, rf3: a template residue's first altloc
+  bool templateBoltzOffsets;        // boltz2: a template aligned as Boltz-2 aligns it, each optimal local alignment's offset
+                                    // over every residue the chains share (templates.h boltzTemplateMap)
   std::string constraintFamily;     // constraints.h: "boltz2", "chai1", or "" for a family trained on neither
   bool protenixConformers;          // protenix2, mol1, opendde: standard residues on Protenix's CCD-cache conformers
   bool boltz2ConformerSets;         // boltz2: each residue's conformer drawn from Boltz-2's ten stored (the fold's seed)

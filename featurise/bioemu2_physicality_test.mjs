@@ -18,12 +18,15 @@ const make=(chains,extra={})=>({sequences:chains.map(([id,sequence,kind='protein
 const jobs={gly:make([['A','GG']]),standard:make([['A','ARNDCEQGHILKMFPSTWYV']]),single:make([['A','A']]),
   multichain:make([['A','ACS'],['B','GYT']]),nucleic:make([['A','ACG','rna']]),mixed:make([['A','AA'],['B','ACG','rna']]),
   unknown:make([['A','AXG']]),disulfide:make([['A','CGC']],{bondedAtomPairs:[[['A',1,'SG'],['A',3,'SG']]]}),
-  modified:{sequences:[{protein:{id:'A',sequence:'ASG',modifications:[{ptmType:'SEP',ptmPosition:2}]}}]}};
+  modified:{sequences:[{protein:{id:'A',sequence:'ASG',modifications:[{ptmType:'SEP',ptmPosition:2}]}}]},
+  // a crop: model positions with internal gaps, across which no peptide link is expected or measured
+  cropped:make([['A','GASGVLGSAGT'],['B','ACG','dna']],{modelResidueNumbering:{A:[2,3,4,5,10,11,12,13,17,18,19],B:[1,2,5]}})};
 let state=17;const random=()=>{state=(Math.imul(state,1664525)+1013904223)>>>0;return state/2**32;};
 const cases=[];
 for(const [name,raw] of Object.entries(jobs)) {
   const job=bioemu2JobFromAf3Json(raw);const f=featuriseBioemu2(job,{ccd});const g=new BioEmu2Graph(f.topology);
-  const t=Object.fromEntries(['names','labels','residueIdx','atomAsym','element'].map(k=>[k,Array.from(f.topology[k])]));
+  const t=Object.fromEntries(['names','labels','residueIdx','atomAsym','element','modelResidueIdx']
+    .filter(k=>f.topology[k]!==undefined).map(k=>[k,Array.from(f.topology[k])]));
   const where=new Map(f.atomKeys.map((k,i)=>[k.join('|'),i]));
   t.bonds=g.bonds;t.declared=(job.bondedAtomPairs??[]).map(p=>p.map(e=>where.get(e.join('|'))));
   const n=t.names.length;

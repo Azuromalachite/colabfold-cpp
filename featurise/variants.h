@@ -38,7 +38,8 @@ inline const std::vector<FamilyVariant>& familyVariants() {
                               {"ccdRestype", "false"}, {"targetDnClass", "false"}, {"protenixDnClass", "false"},
                               {"atomizedUnknownRestype", "s:nucleic"}, {"entityKey", "s:helico"},
                               {"dropTerminalAtoms", "s:protein"},
-                              {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"}}},
+                              {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"},
+                              {"mseResidue", "null"}}},   // (Helico's MSE is not read against its featuriser: refused, as before)
   };
   return v;
 }

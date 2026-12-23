@@ -145,11 +145,18 @@ inline StructuralLayout structuralLayout(const Batch& b) {
     if (live.empty()) continue;
     std::vector<std::string> names;
     for (int s : live) names.push_back(atomNameAt(b, token, s));
+    // (structural-tokens.js kindOfToken: a polymer residue's chain's kind; a token of no residue a ligand's, or a free
+    // standard residue's by its CCD kind - stock OpenDDE splits a free DA, A and ALA; anything else refused)
     int r = b.residueOfToken[token];
-    std::string kind = "protein";
-    if (r >= 0 && r < (int)b.chainOfResidue.size()) {
-      int chain = (int)b.chainOfResidue[r];
-      if (chain >= 0 && chain < (int)b.chainKinds.size()) kind = b.chainKinds[chain];
+    std::string kind;
+    if (r >= 0) {
+      int chain = r < (int)b.chainOfResidue.size() ? (int)b.chainOfResidue[r] : -1;
+      if (chain < 0 || chain >= (int)b.chainKinds.size())
+        throw std::runtime_error("structural tokens: no chain kind for token " + std::to_string(token) + "'s residue " + std::to_string(r));
+      kind = b.chainKinds[chain];
+    } else {
+      if (token >= (int)b.isLigand.size()) throw std::runtime_error("structural tokens: token " + std::to_string(token) + " has no residue and no isLigand");
+      kind = b.isLigand[token] ? "ligand" : b.isDna[token] ? "dna" : b.isRna[token] ? "rna" : "protein";
     }
     int restype = b.aatype[token];
     bool polymer = kind == "protein" ? restype <= 20 : (kind == "dna" || kind == "rna") ? (restype >= 22 && restype <= 30) : false;

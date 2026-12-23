@@ -76,12 +76,13 @@ int main() {
     const float edge = std::string(c.name) == "explicit backbone" ? 0.f : 1.f;
     assert(bonds[c.a * n + c.b] == edge && bonds[c.b * n + c.a] == edge);
   }
+  // A metalc bond is no restraint (colabfold-jax's _restraint_bond_pairs is covale-only): the job without it.
   for (const std::string flag : {"", R"(,"_bondsAreTopology":false)", R"(,"_bondsAreTopology":true)"}) {
-    refused = false;
-    try { run(protein("CC"), R"([["A",1,"SG"],["A",2,"SG"]])",
-              flag + R"(,"bondedAtomTypes":["metalc"],"bondedAtomOrders":["sing"])"); }
-    catch (const std::runtime_error&) { refused = true; }
-    assert(refused);
+    const auto typed = run(protein("CC"), R"([["A",1,"SG"],["A",2,"SG"]])",
+                           flag + R"(,"bondedAtomTypes":["metalc"],"bondedAtomOrders":["sing"])");
+    const auto plain = run(protein("CC"), "", flag);
+    assert(values<float>(typed, "token_bonds") == values<float>(plain, "token_bonds"));
+    for (float value : values<float>(typed, "token_bonds")) assert(value == 0);
   }
   // Existing polymer-ligand and ligand-internal edges remain symmetric.
   // Annotated RNA/DNA topology must match sequence-only features. Explicit

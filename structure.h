@@ -49,12 +49,17 @@ struct ScoreAtom {
 // batch's own (writePdb's fallback)
 // A PDB's records: the slot from the x column (template.pdb), or (coords given) each record's own
 // coordinates, its slot its index
-inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coords) {
+inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coords, bool singleModel = false) {
   std::vector<ScoreAtom> out;
   auto trim = [](std::string s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' ');
                                    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1); };
   std::string line;
+  bool seenModel = false;
   while (std::getline(in, line)) {
+    if (singleModel && line.compare(0, 6, "MODEL ") == 0) {
+      if (seenModel) throw std::runtime_error("multiple MODEL records: split the PDB before scoring");
+      seenModel = true;
+    }
     if (line.size() < 54 || (line.compare(0, 4, "ATOM") && line.compare(0, 6, "HETATM"))) continue;
     ScoreAtom a;
     if (coords) {
@@ -84,14 +89,15 @@ inline void loadChainNames(const std::string& dir) {
   std::ifstream in(dir + "/chain_ids.txt");
   for (std::string line; std::getline(in, line);) if (!line.empty()) chainNames().push_back(line);
 }
-// A chain's label from its asymId (1-based): the input's id (chainNames), else A ... Z, AA, AB ... - the confidence
+// A chain's label from its asymId (1-based): the input's id, else A ... Z, AA, AB ... - the confidence
 // files' and AF3's
-inline std::string chainLabel(int asym) {
-  if (asym >= 1 && asym <= (int)chainNames().size()) return chainNames()[asym - 1];
+inline std::string outputChainLabel(int asym, const std::vector<std::string>& names) {
+  if (asym >= 1 && asym <= (int)names.size()) return names[asym - 1];
   std::string s;
   for (int at = asym - 1; at >= 0; at = at / 26 - 1) s.insert(s.begin(), (char)('A' + at % 26));
   return s;
 }
+inline std::string chainLabel(int asym) { return outputChainLabel(asym, chainNames()); }
 inline const std::map<std::string, char>& aminoAcids() {
   static const std::map<std::string, char> m = {
     {"ALA", 'A'}, {"ARG", 'R'}, {"ASN", 'N'}, {"ASP", 'D'}, {"CYS", 'C'}, {"GLN", 'Q'}, {"GLU", 'E'},

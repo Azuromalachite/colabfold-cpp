@@ -214,7 +214,13 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   std::vector<float> flat;
   int missing = 0;
   std::string examples;
-  for (auto& [c, r, n] : F.atomKeys) {
+  for (auto& atomKey : F.atomKeys) {
+    // NOT `for (auto& [c, r, n] : ...)`: the lookup lambda below captures r and n, and capturing a structured
+    // binding is C++20 - which Apple clang 14 refuses even at -std=c++20 - so g++ builds this and the Metal
+    // ports' clang does not.
+    const std::string& c = std::get<0>(atomKey);
+    const int r = std::get<1>(atomKey);
+    const std::string& n = std::get<2>(atomKey);
     const int outR = outputResidue(c, r);
     auto lookup = [&](const std::string& ch) -> const std::array<double, 3>* {
       // an mmCIF's label_seq_id IS the position: it comes first unless the job renumbers this residue, or a file
@@ -251,20 +257,7 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   return flat;
 }
 
-inline std::string jsonQuote(const std::string& s) {      // JSON.stringify of a string
-  std::string o = "\"";
-  for (unsigned char c : s) {
-    if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
-    else if (c == '\n') o += "\\n";
-    else if (c == '\r') o += "\\r";
-    else if (c == '\t') o += "\\t";
-    else if (c == '\b') o += "\\b";
-    else if (c == '\f') o += "\\f";
-    else if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
-    else o += (char)c;
-  }
-  return o + "\"";
-}
+using bioemu2::jsonQuote;
 
 inline std::string fixed3(double v) { char b[64]; snprintf(b, sizeof b, "%.3f", v); return b; }
 inline std::string bxPadStart(const std::string& s, size_t n) { return s.size() >= n ? s : std::string(n - s.size(), ' ') + s; }
@@ -547,6 +540,9 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     }
     pdb += "TER\n";
   }
+  // (every declared bond, a coordination bond's too: the model never read one, the structure states it)
+  auto declared = job.bonds;
+  declared.insert(declared.end(), job.coordination.begin(), job.coordination.end());
   // ...and a LINK record for each declared bond (a crosslink's two among them), first (export_input.mjs): the native
   // port copies every line that is not an atom record, so the fold's PDB carries them
   {
@@ -555,7 +551,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
       letterOf[chainOrder[c]] = chainOrder[c].size() == 1 ? chainOrder[c] : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]);
     auto letter = [&](const std::string& id) { auto it = letterOf.find(id); return it == letterOf.end() ? id : it->second; };
     std::vector<std::pair<LinkEnd, LinkEnd>> bonds;
-    for (auto& [a, b] : job.bonds)
+    for (auto& [a, b] : declared)
       bonds.push_back({LinkEnd{letter(a.chain), outputResidue(a.chain, a.residue), a.atom}, LinkEnd{letter(b.chain), outputResidue(b.chain, b.residue), b.atom}});
     std::vector<std::string> records;
     for (size_t at = 0; at < pdb.size();) {
@@ -576,7 +572,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   for (size_t i = 0; i < tokenResIds.size(); ++i) conf += (i ? "," : "") + std::to_string(tokenResIds[i]);
   conf += "],\"atoms\":[" + atomMetadata + "],\"bonds\":[";
   bool firstBond = true;
-  for (auto& [a, b] : job.bonds) {
+  for (auto& [a, b] : declared) {
     auto ai = atomOrder.find({a.chain, a.residue, a.atom}), bi = atomOrder.find({b.chain, b.residue, b.atom});
     if (ai == atomOrder.end() || bi == atomOrder.end()) throw std::runtime_error("Output bond references a missing atom");
     conf += std::string(firstBond ? "" : ",") + "[" + std::to_string(ai->second) + "," + std::to_string(bi->second) + "]";
