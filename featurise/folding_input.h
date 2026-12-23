@@ -555,7 +555,13 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       }
     }
   };
-  annotation("condition_coordinate_1_atom", 3, [&](int i, int k, const std::string& s) { coordinates[3*i+k] = absent(s) ? NAN : jsNumberOf(s); });
+  auto target = [](const std::string& s) -> double {
+    if (absent(s) || s == "nan" || s == "NaN") return NAN;
+    const double value = jsNumberOf(s);
+    if (!std::isfinite(value)) throw std::runtime_error("Invalid coordinate target: " + s);
+    return value;
+  };
+  annotation("condition_coordinate_1_atom", 3, [&](int i, int k, const std::string& s) { coordinates[3*i+k] = target(s); });
   const auto annotations = rfd4p::cif::readAnnotations(atoms, block, atoms.selected);
   if (block.at("atom_site").count("mask_coordinate_1_atom")) {
     auto it = annotations.floats.find("condition_coordinate_1_atom");
@@ -563,7 +569,13 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   }
   annotation("condition_CoordinateGroup_1_atom", 1, [&](int i, int, const std::string& s) { group[i] = integer(number(jsNumberOf(s)), "coordinate group", -1); });
   std::vector<double> internal(atoms.n * 3, NAN);
-  annotation("condition_InternalCoordinate_1_atom", 3, [&](int i, int k, const std::string& s) { internal[3*i+k] = absent(s) ? NAN : jsNumberOf(s); });
+  // Saved targets and source coordinates can be in unrelated frames. Fall back
+  // to the source only when the entire group has no saved coordinates.
+  std::set<int> savedGroups;
+  annotation("condition_InternalCoordinate_1_atom", 3, [&](int i, int k, const std::string& s) {
+    internal[3*i+k] = target(s);
+    if (std::isfinite(internal[3*i+k])) savedGroups.insert(group[i]);
+  });
   std::map<std::string, std::set<int>> frames;
   for (size_t i = 0; i < atoms.n; ++i) {
     int finite = 0, missing = 0;
@@ -574,11 +586,10 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     if (group[i] <= 0) {
       for (int k = 0; k < 3; ++k) if (!std::isnan(internal[3*i+k])) throw std::runtime_error("Internal coordinates outside internal group");
     } else {
-      bool none = true;
-      for (int k = 0; k < 3; ++k) none &= std::isnan(internal[3*i+k]);
+      const bool saved = savedGroups.count(group[i]);
       const double xyz[] = {atoms.x[i], atoms.y[i], atoms.z[i]};
       for (int k = 0; k < 3; ++k) {
-        coordinates[3*i+k] = none ? xyz[k] : internal[3*i+k];
+        coordinates[3*i+k] = saved ? internal[3*i+k] : xyz[k];
         if (!std::isfinite(coordinates[3*i+k])) throw std::runtime_error("Incomplete internal coordinate targets");
       }
     }

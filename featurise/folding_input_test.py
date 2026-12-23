@@ -376,6 +376,48 @@ _condition_coordinate_1_atom.val2
         self.assertEqual(t['mmcif'].count(' CA '),2)
         self.assertNotIn(' CB ',t['mmcif'])
 
+    def test_internal_template_uses_one_source_per_group(self):
+        group = CIF + '''loop_
+_condition_CoordinateGroup_1_atom.idx0
+_condition_CoordinateGroup_1_atom.val
+1 7
+6 7
+#
+'''
+        saved = '''loop_
+_condition_InternalCoordinate_1_atom.idx0
+_condition_InternalCoordinate_1_atom.val0
+_condition_InternalCoordinate_1_atom.val1
+_condition_InternalCoordinate_1_atom.val2
+'''
+        for rows in ('1 10 20 30', '6 40 50 60', '1 10 20 30\n6 . ? .',
+                     '1 10 20 30\n6 40 . 60'):
+            with self.subTest(rows=rows):
+                self.prepare(group + saved + rows + '\n', '.cif',
+                             error='Incomplete internal coordinate targets')
+
+        def template(extra):
+            job = self.prepare(group + extra, '.cif')
+            target, = job['sequences'][0]['protein']['templates']
+            self.assertEqual(target['queryIndices'], [0, 1])
+            return target['mmcif']
+
+        original = template('')
+        self.assertEqual(template(saved + '1 . ? .\n6 nan nan nan\n'), original)
+        translated = template(saved + '6 40 50 60\n1 10 20 30\n')
+        self.assertNotEqual(translated, original)
+        self.assertIn('10 20 30', translated)
+        self.assertIn('40 50 60', translated)
+
+    def test_bad_target_numbers_are_not_missing_coordinates(self):
+        for name in ('coordinate', 'InternalCoordinate'):
+            columns = ''.join(f'_condition_{name}_1_atom.{key}\n'
+                              for key in ('idx0', 'val0', 'val1', 'val2'))
+            for value in ('broken', '1x', 'inf', '1e400'):
+                with self.subTest(name=name, value=value):
+                    self.prepare(CIF + 'loop_\n' + columns + f'1 {value} {value} {value}\n',
+                                 '.cif', error='Invalid coordinate target')
+
     def test_af2_template_limit(self):
         templates = [dict(mmcif=CIF.replace('data_input', f'data_hit{i}'),
                           queryIndices=[i % 2], templateIndices=[i % 2]) for i in range(5)]
