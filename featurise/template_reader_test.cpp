@@ -1,0 +1,133 @@
+// c++ -std=c++17 -O2 -ffp-contract=off -Wall -Wextra featurise/template_reader_test.cpp -o template_reader_test
+#include "templates.h"
+#include <cassert>
+#include <iostream>
+
+using namespace lf;
+
+static void coordinates() {
+  const std::string head =
+      "data_coords\nloop_\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+      "_atom_site.label_seq_id\n_atom_site.occupancy\n";
+  const std::string axes = "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n";
+  for (char axis : std::string("xyz")) {
+    auto columns = axes;
+    auto pos = columns.find(std::string("_atom_site.Cartn_") + axis);
+    columns.erase(pos, columns.find('\n', pos) + 1 - pos);
+    assert(residuesFromCif(head + columns + "CA GLY 1 1 2 3\n", nullptr).residues.empty());
+
+    for (const char* bad : {"?", ".", "NaN", "Infinity", "-Infinity", "1e309", "1e39", "-1e39"}) {
+      std::string xyz[] = {"1", "2", "3"};
+      xyz[axis - 'x'] = bad;
+      BuildOptions o;
+      o.text = head + axes + "N GLY 1 1 0 0 0\nC GLY 1 1 2 1 0\nCA GLY 1 1 " +
+               xyz[0] + " " + xyz[1] + " " + xyz[2] + "\nCA GLY 2 0 4 5 6\n";
+      o.query = "GG"; o.tokens = 2;
+      for (bool atom37 : {false, true}) {
+        o.atom37 = atom37;
+        auto t = buildTemplate(o).slot;
+        assert(t.atoms == 3 && t.atomMask[1] == 0 && t.atomMask[t.slots + 1] == 1);
+        assert(t.atomPositions[(t.slots + 1) * 3] == 4);  // occupancy zero, all axes present
+        for (float v : t.atomPositions) assert(std::isfinite(v));
+        if (atom37) continue;
+        auto g = templateGeometry(t, {1, 1, 1, 1}, 2, false);
+        assert(g.backboneMask2d[0] == 0 && g.pseudoBetaMask2d[0] == 0 && g.pseudoBetaMask2d[3] == 1);
+        for (float v : g.unitVector) assert(std::isfinite(v));
+      }
+    }
+  }
+  // An invalid alternate must not displace a usable one, even with higher occupancy.
+  const auto s = residuesFromCif(head + axes + "_atom_site.label_alt_id\n"
+                                 "CA GLY 1 1 1 ? 3 A\nCA GLY 1 0 4 5 6 B\n", nullptr);
+  assert(s.sequence == "G" && s.residues[0].atom("CA"));
+  assert(s.residues[0].atom("CA")->at(1) == 5);
+}
+
+static const std::string poly =
+    "data_seq\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n";
+static const std::string atoms =
+    "loop_\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+    "_atom_site.label_entity_id\n_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n"
+    "_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n";
+static const std::string label = "_atom_site.label_seq_id\n";
+
+static void residueIds() {
+  // No label_seq_id column. As in a PDB, 101, 101A, 101B and 102 are four residues.
+  BuildOptions o;
+  o.text = "data_ins\n" + atoms +
+           "CA ALA X 1 A 101 ? 1 0 0\nCA GLY X 1 A 101 A 2 0 0\n"
+           "CA SER X 1 A 101 B 3 0 0\nCA THR X 1 A 102 . 4 0 0\n";
+  auto s = residuesFromCif(o.text, nullptr);
+  assert(s.sequence == "AGST" && s.residues[1].number == "101A" && s.residues[2].number == "101B");
+  std::vector<std::pair<int, int>> mapping = {{0, 0}, {1, 1}, {2, 2}, {3, 3}};
+  o.query = "AGST"; o.tokens = 4; o.mapping = &mapping;
+  auto t = buildTemplate(o).slot;
+  for (int i = 0; i < 4; ++i) assert(t.atomPositions[(i * NUM_DENSE + 1) * 3] == i + 1);
+
+  // Non-numeric author IDs with numbered labels, missing values or no column.
+  for (std::string mode : {"numbered", ".", "?", ""}) {
+    std::string text = "data_auth\n" + atoms + (mode.empty() ? "" : label);
+    const char* ids[] = {"101A", "101B", "AA", "BB"};
+    const char* names[] = {"ALA", "GLY", "SER", "THR"};
+    for (int i = 0; i < 4; ++i) {
+      text += std::string("CA ") + names[i] + " X 1 A " + ids[i] + " ? " + std::to_string(i + 1) +
+              " 0 0 " + (mode == "numbered" ? std::to_string(i + 1) : mode) + "\n";
+    }
+    o.text = text;
+    auto mapped = buildTemplate(o).slot;
+    assert(mapped.aatype == t.aatype && mapped.atomPositions == t.atomPositions && mapped.atomMask == t.atomMask);
+  }
+  s = residuesFromCif("data_pair\n" + atoms + "CA ALA X 1 A 101A ? 1 0 0\nCA GLY X 1 A 101 A 2 0 0\n", nullptr);
+  assert(s.sequence == "AG");
+
+  s = residuesFromCif("data_prime\n" + atoms + "CA ALA X 1 A AA ? 1 0 0\nCA GLY X 1 A AA' ? 2 0 0\n", nullptr);
+  assert(s.sequence == "AG" && s.residues[1].number == "AA'");
+
+  // X:1 and Y:1 share one author chain and number. Select alternates independently.
+  const std::string split = atoms + label + "_atom_site.label_alt_id\n_atom_site.occupancy\n"
+      "CA ALA X 1 A 42 ? 1 0 0 1 A 1\nCA ALA X 1 A 42 ? 2 0 0 1 B 0\n"
+      "CA GLY Y 2 A 42 ? 3 0 0 1 A 0\nCA GLY Y 2 A 42 ? 4 0 0 1 B 1\n"
+      "N ALA X 1 A 43 B 5 0 0 1 . 1\n";
+  o.text = "data_split\n" + split;
+  s = residuesFromCif(o.text, nullptr);
+  assert(s.sequence == "AG" && s.counted == 2 && s.residues[0].atom("N"));
+  mapping.resize(2); o.query = "AG"; o.tokens = 2;
+  t = buildTemplate(o).slot;
+  assert(t.atomPositions[3] == 1 && t.atomPositions[(NUM_DENSE + 1) * 3] == 4);
+  o.text = poly + "1 1 ALA\n1 2 SER\n2 1 GLY\n#\n" + split;
+  o.policy.seqres = true; o.query = "ASG"; o.tokens = 3;
+  mapping.push_back({2, 2});
+  assert((buildTemplate(o).slot.aatype == std::vector<int>{0, 15, 7}));
+  o.policy.seqres = false; o.policy.boltzOffsets = true;
+  s = residuesFromCif(o.text, nullptr, o.policy);
+  assert((s.fullSequence == std::vector<std::string>{"ALA", "SER", "GLY"}));
+}
+
+static void quotedSequence() {
+  const std::string a = "CA ALA X 1 A 101 ? 1 2 3 1\n";
+  const std::string g = "CA GLY X 1 A 102 ? 4 5 6 ";
+  BuildOptions o;
+  std::vector<std::pair<int, int>> map = {{0, 0}, {1, 1}, {2, 2}};
+  o.mapping = &map; o.query = "ASG"; o.tokens = 3; o.policy.seqres = true;
+  for (std::string row : {"1 2 SER", "1 2 \"SER\"", "1 2 'SER'", "'1' 2 SER", "1 '2' SER", "1 \"2\" SER"}) {
+    o.text = poly + "1 1 ALA\n" + row + "\n1 2 VAL\n1 3 GLY\n#\n" + atoms + label + a + g + "3\n";
+    auto t = buildTemplate(o).slot;
+    assert((t.aatype == std::vector<int>{0, 15, 7}));  // first monomer at position 2
+    assert(t.atomMask[1] && !t.atomMask[NUM_DENSE + 1] && t.atomMask[2 * NUM_DENSE + 1]);
+  }
+  // #73: Boltz-2 uses the full sequence even when every residue is resolved.
+  o.policy.seqres = false; o.policy.boltzOffsets = true;
+  o.query = "AG"; o.tokens = 2; o.mapping = nullptr;
+  for (std::string rows : {"1 1 ALA\n1 2 \"GLY\"", "\"1\" 1 ALA\n\"1\" 2 GLY", "'1' '1' ALA\n'1' '2' 'GLY'"}) {
+    o.text = poly + rows + "\n#\n" + atoms + label + a + g + "2\n";
+    auto t = buildTemplate(o).slot;
+    assert((t.aatype == std::vector<int>{0, 7}) && t.atoms == 2);
+  }
+}
+
+int main() {
+  coordinates();
+  residueIds();
+  quotedSequence();
+  std::cout << "Template reader passed\n";
+}

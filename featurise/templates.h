@@ -6,6 +6,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -205,7 +206,11 @@ inline TemplateStructure chainResidues(const std::string& text, const std::strin
 }
 
 // cpu/design/mpnn/pdb.js parseCIFAtoms: the first _atom_site loop's first model
-struct CifAtom { bool hetero; std::string name, altLoc, resName, chain; double resSeq, labelSeq; std::string iCode; double x, y, z, occupancy; std::string entity; };
+struct CifAtom {
+  bool hetero;
+  std::string name, altLoc, resName, chain, labelChain, entity, number, key;
+  double labelSeq, x, y, z, occupancy;
+};
 inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
   std::vector<std::string> lines;
   { size_t s = 0, e; while ((e = text.find('\n', s)) != std::string::npos) { lines.push_back(text.substr(s, e - s)); s = e + 1; } lines.push_back(text.substr(s)); }
@@ -235,12 +240,9 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
       std::string line = trimWs(lines[j]);
       if (line.empty() || line[0] == '#' || line.compare(0, 5, "loop_") == 0) break;
       std::vector<std::string> row;
-      for (auto it = std::sregex_iterator(line.begin(), line.end(), TOKEN); it != std::sregex_iterator(); ++it) {
-        std::string t = it->str();
-        if (!t.empty() && (t[0] == '\'' || t[0] == '"')) t.erase(0, 1);
-        if (!t.empty() && (t.back() == '\'' || t.back() == '"')) t.pop_back();
-        row.push_back(t);
-      }
+      // Only strip enclosing quotes. An unquoted author id can itself end in a prime.
+      for (auto it = std::sregex_iterator(line.begin(), line.end(), TOKEN); it != std::sregex_iterator(); ++it)
+        row.push_back(stripQuotes(it->str()));
       if (row.empty() || row.size() < columns.size()) continue;
       auto pick = [&](const std::string& key, const std::string& fallback) { auto it = col.find(key); return it == col.end() ? fallback : row[it->second]; };
       std::string model = pick("pdbx_PDB_model_num", "1");
@@ -253,11 +255,18 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
       a.altLoc = altLoc == "." || altLoc == "?" ? "" : altLoc;
       a.resName = upper(pick("auth_comp_id", pick("label_comp_id", "")));
       a.chain = pick("auth_asym_id", pick("label_asym_id", "A"));
-      a.resSeq = jsParseInt(pick("auth_seq_id", pick("label_seq_id", "0")));
-      a.labelSeq = jsParseInt(pick("label_seq_id", "."));
+      a.labelChain = pick("label_asym_id", a.chain);
       a.entity = pick("label_entity_id", "");
-      a.iCode = iCode == "." || iCode == "?" ? "" : iCode;
-      a.x = jsParseFloat(pick("Cartn_x", "0")); a.y = jsParseFloat(pick("Cartn_y", "0")); a.z = jsParseFloat(pick("Cartn_z", "0"));
+      const std::string label = pick("label_seq_id", ".");
+      const std::string auth = pick("auth_seq_id", label);
+      if (iCode == "." || iCode == "?") iCode.clear();
+      a.number = auth + iCode;
+      a.labelSeq = jsParseInt(label);
+      // A label position is local to its label chain. Without it, keep the full author id
+      // and the insertion code separate: ("101A", "") and ("101", "A") can coexist.
+      a.key = label.empty() || label == "." || label == "?" ? "A" + auth + '\0' + iCode
+                                                           : "L" + a.labelChain + '\0' + label;
+      a.x = jsParseFloat(pick("Cartn_x", "?")); a.y = jsParseFloat(pick("Cartn_y", "?")); a.z = jsParseFloat(pick("Cartn_z", "?"));
       double occ = jsParseFloat(pick("occupancy", "1"));
       a.occupancy = std::isnan(occ) || occ == 0 ? 0 : occ;
       atoms.push_back(a);
@@ -296,7 +305,7 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
       std::string line = trimWs(lines[j]);
       if (line.empty() || line[0] == '#' || line[0] == '_' || line.compare(0, 5, "loop_") == 0) break;
       std::vector<std::string> row;
-      for (auto it = std::sregex_iterator(line.begin(), line.end(), TOKEN); it != std::sregex_iterator(); ++it) row.push_back(it->str());
+      for (auto it = std::sregex_iterator(line.begin(), line.end(), TOKEN); it != std::sregex_iterator(); ++it) row.push_back(stripQuotes(it->str()));
       if (row.size() < columns.size()) continue;
       int num = (int)jsParseInt(row[cn]);
       if (!seen.insert({row[ce], num}).second) continue;
@@ -312,53 +321,76 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
   auto labelled = [](const CifAtom& a) { return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq; };
   std::vector<CifAtom> parsed = parseCifAtoms(text);
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i)
-  std::map<std::string, std::map<std::pair<double, std::string>, int>> rank;
+  std::map<std::string, std::map<std::string, int>> rank;
   if (text.find("_entity_poly_seq.") == std::string::npos && text.find("_pdbx_poly_seq_scheme.") == std::string::npos)
     for (auto& a : parsed)
-      if (labelled(a)) { auto& r = rank[a.chain]; a.labelSeq = r.insert({{a.labelSeq, a.iCode}, (int)r.size() + 1}).first->second; }
+      if (labelled(a)) { auto& r = rank[a.chain]; a.labelSeq = r.emplace(a.key, (int)r.size() + 1).first->second; }
   // (an atom at occupancy 0 is still an atom of the template, as AlphaFold 3 has it: its template atom mask is 1 for every
   // atom present and occupancy is only recorded beside it (structure.py to_res_arrays). Occupancy only chooses between
   // alternate locations below. colabfold-cpp#3: a template whose atoms were all 0.00 aborted the whole job.)
+  // A present atom needs three coordinates that stay finite in the float template slot.
   for (auto& a : parsed)
-    if ((!a.hetero || a.resName == "MSE" || (keepsHetero(a.resName) && labelled(a))) && std::isfinite(a.x))
+    if ((!a.hetero || a.resName == "MSE" || (keepsHetero(a.resName) && labelled(a)))
+        && std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z)
+        && std::isfinite((float)a.x) && std::isfinite((float)a.y) && std::isfinite((float)a.z))
       atoms.push_back(a);
   TemplateStructure s;
   bool hasWanted = chain != nullptr || !atoms.empty();
   std::string wanted = chain ? *chain : (atoms.empty() ? "" : atoms[0].chain);
   s.counted = (int)rank[wanted].size();
-  auto keyOf = [](const CifAtom& a) { return jsNumber(a.resSeq) + a.iCode; };
   std::vector<AltAtom> alts;
-  for (auto& a : atoms) if (hasWanted && a.chain == wanted) alts.push_back({keyOf(a), a.altLoc, a.occupancy});
+  for (auto& a : atoms) if (a.chain == wanted) alts.push_back({a.key, a.altLoc, a.occupancy});
   auto keep = chosenAltLocs(alts, policy.altlocFirst);
+  std::map<std::string, size_t> index;
+  struct Part { std::string chain, entity; std::vector<size_t> residues; };
+  std::vector<Part> parts;
   for (auto& a : atoms) {
-    if (!hasWanted || a.chain != wanted) continue;
-    if (!a.altLoc.empty()) { auto k = keep.find(keyOf(a)); if (k == keep.end() || k->second != a.altLoc) continue; }
-    std::string number = keyOf(a);
-    auto r = std::find_if(s.residues.begin(), s.residues.end(), [&](const TemplateResidue& x) { return x.number == number; });
-    if (r == s.residues.end()) {
+    if (a.chain != wanted) continue;
+    if (!a.altLoc.empty()) { auto k = keep.find(a.key); if (k == keep.end() || k->second != a.altLoc) continue; }
+    auto [it, inserted] = index.emplace(a.key, s.residues.size());
+    if (inserted) {
       TemplateResidue nr;
-      nr.number = number;
-      nr.hasLabel = std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq; nr.labelSeq = nr.hasLabel ? (int)a.labelSeq : 0;
+      nr.number = a.number;
+      nr.hasLabel = labelled(a); nr.labelSeq = nr.hasLabel ? (int)a.labelSeq : 0;
       nr.code = residueCode(a.resName);
       nr.resName = a.resName;
       s.residues.push_back(nr);
-      r = s.residues.end() - 1;
+      auto part = std::find_if(parts.begin(), parts.end(), [&](const Part& p) { return p.chain == a.labelChain; });
+      if (part == parts.end()) { parts.push_back({a.labelChain, a.entity, {}}); part = parts.end() - 1; }
+      part->residues.push_back(it->second);
     }
-    if (!r->atom(a.name)) r->atoms.push_back({a.name, {a.x, a.y, a.z}});
+    auto& r = s.residues[it->second];
+    if (!r.atom(a.name)) r.atoms.push_back({a.name, {a.x, a.y, a.z}});
   }
   for (auto& r : s.residues) finishResidue(r, policy.arginines);
-  // (AF3: the chain's unresolved residues too, from its entity's _entity_poly_seq - each with its restype and no atoms,
-  // numbered by label_seq_id so a job's templateIndices reach it; the resolved residues keep their order)
-  if (policy.seqres && !s.residues.empty()
-      && std::all_of(s.residues.begin(), s.residues.end(), [](const TemplateResidue& r) { return r.hasLabel; })) {
-    std::string entity;
-    for (auto& a : atoms) if (hasWanted && a.chain == wanted && !a.entity.empty()) { entity = a.entity; break; }
+  // templateIndices address one author chain. If it spans several label chains, append
+  // their sequences in encounter order so a second label 1 cannot overwrite the first.
+  const bool expand = policy.seqres && std::all_of(s.residues.begin(), s.residues.end(),
+                                                   [](const TemplateResidue& r) { return r.hasLabel; });
+  if (!s.counted && !parts.empty() && (expand || policy.boltzOffsets || parts.size() > 1)) {
     auto seq = parseCifPolySeq(text);
-    auto it = seq.find(entity);
-    if (!entity.empty() && it != seq.end()) {
+    std::vector<std::pair<int, std::string>> full;
+    int offset = 0;
+    for (const auto& part : parts) {
+      int end = offset;
+      auto position = [&](int num) {
+        if (num > INT_MAX - offset) throw std::runtime_error("template residue index out of range");
+        end = std::max(end, offset + num);
+        return offset + num;
+      };
+      for (size_t i : part.residues) {
+        auto& r = s.residues[i];
+        if (r.hasLabel) r.labelSeq = position(r.labelSeq);
+      }
+      if (!part.entity.empty())
+        for (const auto& [num, mon] : seq[part.entity]) full.emplace_back(position(num), mon);
+      offset = end;
+    }
+    // AF3 keeps unresolved positions with their restype and no atoms.
+    if (expand && !full.empty()) {
       std::set<int> have;
       for (auto& r : s.residues) have.insert(r.labelSeq);
-      for (auto& [num, mon] : it->second) {
+      for (auto& [num, mon] : full) {
         if (have.count(num)) continue;
         TemplateResidue nr;
         nr.number = "seqres:" + std::to_string(num);
@@ -369,17 +401,10 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
       std::stable_sort(s.residues.begin(), s.residues.end(),
                        [](const TemplateResidue& a, const TemplateResidue& b) { return a.labelSeq < b.labelSeq; });
     }
-  }
-  // (Boltz-2, policy.boltzOffsets: the chain's entity sequence, which it aligns the residues to - boltzTemplateMap; a row
-  // repeating a num is microheterogeneity, and gemmi's first_mon keeps the first, as parseCifPolySeq does)
-  if (policy.boltzOffsets) {
-    std::string entity;
-    for (auto& a : atoms) if (hasWanted && a.chain == wanted && !a.entity.empty()) { entity = a.entity; break; }
-    auto seq = parseCifPolySeq(text);
-    auto it = seq.find(entity);
-    if (!entity.empty() && it != seq.end()) {
+    // Boltz-2 aligns the resolved residues to the full sequence in boltzTemplateMap.
+    if (policy.boltzOffsets && !full.empty()) {
       s.hasFullSequence = true;
-      for (const auto& mon : it->second) s.fullSequence.push_back(mon.second);
+      for (const auto& mon : full) s.fullSequence.push_back(mon.second);
     }
   }
   s.hasChain = hasWanted;
