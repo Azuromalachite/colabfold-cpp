@@ -145,12 +145,25 @@ inline std::string variantOf(const Residue& r) {
 
 // Topology.createDisulfideBonds on n sulfurs at at(k): each in turn to the nearest earlier one still free, within 0.3 nm
 template <class At> std::vector<std::pair<int, int>> disulfidePairs(int n, At at) {
+    // Use cleanProtein's 0.001 A PDB grid on both sides of the round trip. The bounded
+    // integer differences and their squared sum are exact in double, including at 3.000 A.
+    constexpr double cutoff = 3000.0;
+    auto distance2 = [&](int a, int b) {
+        double d2 = 0;
+        for (int m = 0; m < 3; m++) {
+            const double d = std::round(at(a)[m] * 1e4) - std::round(at(b)[m] * 1e4);
+            if (!std::isfinite(d) || std::fabs(d) >= cutoff) return cutoff * cutoff;
+            d2 += d * d;
+        }
+        return d2;
+    };
     std::vector<std::pair<int, int>> out; std::vector<char> taken(n, 0);
     for (int b = 0; b < n; b++) {
-        int best = -1; double least = 0.3 * 0.3;
+        int best = -1; double least = cutoff * cutoff;
         for (int a = 0; a < b; a++) {
-            double d2 = 0; for (int m = 0; m < 3; m++) d2 += std::pow(at(a)[m] - at(b)[m], 2);
-            if (d2 < least && !taken[a]) { least = d2; best = a; }
+            if (taken[a]) continue;
+            const double d2 = distance2(a, b);
+            if (d2 < least) { least = d2; best = a; }
         }
         if (best >= 0) { taken[best] = taken[b] = 1; out.push_back({best, b}); }
     }

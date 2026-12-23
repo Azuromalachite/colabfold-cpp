@@ -1,5 +1,6 @@
 // omm's relax: the structure as AlphaFold2's clean_protein leaves it (alphafold/relax/cleanup.py: PDBFixer's
-// addMissingAtoms and addMissingHydrogens(pH 7), then single-residue chains removed), on a prediction's heavy atoms.
+// addMissingAtoms and addMissingHydrogens(pH 7)), on a prediction's heavy atoms.
+//   - drop single-residue chains first so they cannot affect the retained residues
 //   - OXT on each chain's last residue, where PDBFixer puts it: O + 2 v, v the part of CA->O across CA->C (PDBFixer then
 //     moves it in a soft force field with everything else fixed; not done here - it is restrained in the relax anyway)
 //   - the heavy-atom bonds (the templates', C-N between residues, SG-SG under 0.3 nm: Topology.createDisulfideBonds)
@@ -49,6 +50,11 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
     for (const auto& ch : s.chains) for (const Residue& R : ch) for (const Atom& a : R.atoms)
         if (!finiteCoordinates(a)) fail("non-finite coordinate in cleanProtein: " + R.name + " " + R.id + " " + a.name);
     const Tables& T = tables();
+    // No template covers both termini. Remove these chains before they can take a disulfide partner.
+    const auto keptEnd = std::remove_if(s.chains.begin(), s.chains.end(), [](const auto& ch) { return ch.size() <= 1; });
+    info.removedChains += s.chains.end() - keptEnd;
+    s.chains.erase(keptEnd, s.chains.end());
+    if (s.chains.empty()) return s;
     // OXT (only where it is missing: a structure that has one - a relax pass's output - keeps it where it is)
     std::vector<char> newOxt(s.chains.size(), 0);
     for (size_t ci = 0; ci < s.chains.size(); ci++) {
@@ -253,11 +259,9 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         for (double v : x) if (!std::isfinite(v)) fail("non-finite coordinate after hydrogen minimization");
         int k = 0; for (auto& ch : out.chains) for (auto& R : ch) for (auto& a : R.atoms) { if (mobile[k]) for (int m = 0; m < 3; m++) a.x[m] = x[3 * k + m]; k++; }
     }
-    // chains of one residue (no template is both termini): removed, as AlphaFold's clean_structure does
-    Structure kept; for (auto& ch : out.chains) { if (ch.size() > 1) kept.chains.push_back(ch); else info.removedChains++; }
     // the PDB text round trip: 0.001 A
-    for (auto& ch : kept.chains) for (auto& R : ch) for (auto& a : R.atoms) for (int m = 0; m < 3; m++) a.x[m] = std::round(a.x[m] * 1e4) / 1e4;
-    return kept;
+    for (auto& ch : out.chains) for (auto& R : ch) for (auto& a : R.atoms) for (int m = 0; m < 3; m++) a.x[m] = std::round(a.x[m] * 1e4) / 1e4;
+    return out;
 }
 
 }  // namespace omm_relax
