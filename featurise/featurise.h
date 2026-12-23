@@ -113,7 +113,7 @@ struct FeaturiseOptions {
   bool nativeNonproteinMsa = false;               // opendde, protenix: a ligand UNK in the MSA and profile, a nucleic chain's gap rows its query
   bool atomizedElementNames = false, atomizedUnknownMsa = false;
   int atomizedUnknownRestype = 0;                 // 0 false, 1 an amino acid's, 2 "nucleic" (a base's too), 3 "chai" (tabulated bases use 30), 4 "aatype" (2 on the restype alone)
-  int atomizedBackboneBonds = 0;                  // 0 none, 1 to every neighbour, 2 between two atomised residues alone, 3 as 1 in proteins alone
+  int atomizedBackboneBonds = 0;                  // 0 none, 1 to every neighbour, 2 between two atomised residues alone, 3 ESMFold2 protein UNK
   bool modifiedAsOneToken = false;
   bool wideTokens = false;                        // ...in more than DENSE slots where it needs them (--wide-tokens)
   // the alignment's rows (msa-features.js): a byte a code and a byte a deletion count (<= 127), as AF3 holds them
@@ -1310,6 +1310,29 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           if (n == name) for (int flat : flats) b.refCharge[flat] = (float)charge;
     }
   }
+  // ESMFold2 treats both an atomised amino acid and a single-token X as protein UNK.
+  // Resolve these links before allocating the matrices: they can be the only bonds.
+  if (o.atomizedBackboneBonds == 3) {
+    std::set<std::pair<int, int>> linked;
+    for (const auto& d : declared)
+      linked.insert(std::minmax(b.residueOfToken[d.from], b.residueOfToken[d.to]));
+    auto backboneToken = [&](int r, int first, const char* name) {
+      const auto& atoms = residues[r].modification.atoms;
+      if (residues[r].tokens > 1)
+        for (size_t k = 0; k < atoms.size(); ++k) if (atoms[k].name == name) return first + (int)k;
+      return first;  // single token, or the named atom is absent (e.g. a cap)
+    };
+    for (int t = 1; t < polymerTokens; ++t) {
+      const int prev = b.residueOfToken[t - 1], next = b.residueOfToken[t];
+      if (next != prev + 1 || b.asymId[t - 1] != b.asymId[t] || residues[prev].kind != "protein") continue;
+      if (!residues[prev].modified && !residues[next].modified &&
+          b.aatype[t - 1] != UNK_AATYPE && b.aatype[t] != UNK_AATYPE) continue;
+      if (linked.count({prev, next})) continue;  // a declared link supplies its own endpoints
+      auto it = o.modelResidueNumbers.find(b.asymId[t]);
+      if (it != o.modelResidueNumbers.end() && it->second.at(withinChain[next]) != it->second.at(withinChain[prev]) + 1) continue;
+      declared.push_back({backboneToken(prev, t - residues[prev].tokens, "C"), backboneToken(next, t, "N"), 1, true});
+    }
+  }
   // boltz2's one-token modified residue: one self-bond, its last bond's order (featurise.js selfBonds)
   std::vector<std::pair<int, int>> selfBonds;
   for (auto& span : b.modifiedSpans)
@@ -1333,14 +1356,13 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       set(d.from, d.to, d.order);
       if (o.symmetriseBonds || d.bothWays) set(d.to, d.from, d.order);
     }
-    if (o.atomizedBackboneBonds) {
+    if (o.atomizedBackboneBonds == 1 || o.atomizedBackboneBonds == 2) {
       for (auto& span : b.modifiedSpans) {
         auto slotOf = [&](const std::string& name) {
           for (size_t k = 0; k < span.atoms.size(); ++k) if (span.atoms[k].name == name) return (int)k;
           return -1;
         };
         bool nucleic = residues[span.residue].kind != "protein";
-        if (nucleic && o.atomizedBackboneBonds == 3) continue;
         int nitrogen = slotOf(nucleic ? "P" : "N"), carbon = slotOf(nucleic ? "O3'" : "C");
         auto sameChain = [&](int r) { return r >= 0 && r < residueCount && chainOfResidue[r] == chainOfResidue[span.residue]; };
         auto link = [&](int a, int c) {

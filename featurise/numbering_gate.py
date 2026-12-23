@@ -34,6 +34,38 @@ def integers(features, name):
     return struct.unpack("<" + "i" * (len(data) // 4), data)
 
 
+def esmfold2_gap_bonds(features, chain_ids, job):
+    """The synthetic gap breaks only implicit protein links between residues 1 and 2."""
+    declared = set()
+    types = job.get("bondedAtomTypes") or []
+    for k, (a, b) in enumerate(job.get("bondedAtomPairs") or []):
+        if types and types[k] == "metalc":
+            continue
+        if a[0] == b[0] and {a[1], b[1]} == {1, 2}:
+            declared.add(a[0])
+
+    tokens = {}
+    for t, (chain, pos, mol) in enumerate(zip(integers(features, "asym_id"), integers(features, "residue_index"),
+                                              integers(features, "mol_type"))):
+        if mol == 0 and pos in (0, 1):
+            tokens.setdefault((chain, pos), []).append(t)
+    restype = integers(features, "res_type")
+    n = len(restype)
+    kind, data = features["token_bonds"]
+    expected = bytearray(data)
+    for chain, name in enumerate(chain_ids):
+        left, right = tokens.get((chain, 0)), tokens.get((chain, 1))
+        if not left or not right or name in declared or 22 not in (restype[left[0]], restype[right[0]]):
+            continue
+        links = [(i, j) for i in left for j in right if struct.unpack_from("<f", data, 4 * (i * n + j))[0]]
+        assert len(links) == 1, (name, "expected one dense ESMFold2 backbone link", links)
+        i, j = links[0]
+        for index in (i * n + j, j * n + i):
+            assert struct.unpack_from("<f", data, 4 * index)[0] == 1, (name, i, j)
+            struct.pack_into("<f", expected, 4 * index, 0)
+    return kind, expected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", type=Path, required=True)
@@ -140,6 +172,10 @@ def main():
             expected = before + (4 if chain + zero <= len(dense) and before + zero > 1 else 0)
             assert after == expected, (before, after, chain)
         allowed = {residue_key, "batch.features.residueIndex", "sbatch.residueIndex", "sbatch.features.residueIndex"}
+        if args.fold_bundle:
+            expected_bonds = esmfold2_gap_bonds(dense_features, dense, source)
+            assert gap_features["token_bonds"] == expected_bonds, "Unexpected ESMFold2 bond change at model gap"
+            allowed.add("token_bonds")
         unexpected = [k for k in gap_features if gap_features[k] != dense_features[k] and k not in allowed]
         assert not unexpected, f"Model positions changed sequence-addressed features: {unexpected}"
         print(json.dumps(dict(status="passed", features=len(original), output_atoms=atoms, output_links=links,

@@ -164,11 +164,12 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   o.declaredBondLeavingAtoms = true; // (...and a ligand chain named by a declared bond drops EVERY CCD leaving atom:
   o.bondedLigandLeavingAll = true;   //  esm prepare_input tokenize_ligand_ccd, has_covalent_bond - CAC keeps AS C1 C2)
   o.modifiedTerminalLast = true;     // (a modified residue's leaving atoms kept only as the chain's last)
-  o.atomizedBackboneBonds = 3;       // (esm links an atomised amino acid to its neighbours, not an atomised nucleotide)
+  o.atomizedBackboneBonds = 3;       // (esm links protein UNK, including plain X, to consecutive neighbours)
   o.esmfold2Conformers = true;      // (every standard residue on biohub's ccd.pkl Computed conformer, raw)
   o.hasUnpairedFrom = false;
-  Batch b = featuriseProtein(sequence, o);
   const auto numbering = readResidueNumbering(args);
+  o.modelResidueNumbers = numbering.model;
+  Batch b = featuriseProtein(sequence, o);
   const int T = b.tokens, dense = b.dense, CLASSES = 33, UNKNOWN = 22;
   const int MOL_PROTEIN = 0, MOL_DNA = 1, MOL_RNA = 2, MOL_NONPOLYMER = 3;
   std::vector<int> molType(T, 0);
@@ -283,7 +284,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     E.i("contact_bins", counts);
     E.m("meta/contactBinsFor", bins);
   }
-  // representativeAtoms: CB (else CA) for a residue, C4 / C2 for a base, else the token's first atom
+  // esm compute_representative_atoms: a missing base atom falls back to C1', then the first valid atom.
   {
     auto named = [&](int atom, const std::string& want) {
       for (int i = 0; i < 4; ++i) {
@@ -292,19 +293,24 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       }
       return true;
     };
-    std::vector<int> alpha(T, -1), beta(T, -1), baseAtom(T, -1), first(T, -1), rep(T);
+    std::vector<int> preferred(T, -1), alternate(T, -1), first(T, -1), rep(T);
     for (int atom = 0; atom < atoms; ++atom) {
       if (mask[atom] == 0) continue;
       int t = atomToToken[atom];
       if (first[t] < 0) first[t] = atom;
-      if (named(atom, "CA")) alpha[t] = atom;
-      if (named(atom, "CB")) beta[t] = atom;
-      int rt = residueType[t];
-      if (named(atom, (rt == 23 || rt == 24 || rt == 28 || rt == 29) ? "C4" : "C2")) baseAtom[t] = atom;
+      if (molType[t] == MOL_PROTEIN) {
+        if (named(atom, "CB")) preferred[t] = atom;
+        if (named(atom, "CA")) alternate[t] = atom;
+      } else if (molType[t] == MOL_DNA || molType[t] == MOL_RNA) {
+        if (named(atom, "C1'")) alternate[t] = atom;
+        const int rt = residueType[t];
+        if (rt == 27 || rt == 32) continue;  // N and DN use C1' directly
+        const bool purine = rt == 23 || rt == 24 || rt == 28 || rt == 29;
+        if (named(atom, purine ? "C4" : "C2")) preferred[t] = atom;
+      }
     }
     for (int t = 0; t < T; ++t) {
-      bool nucleic = molType[t] == MOL_DNA || molType[t] == MOL_RNA;
-      int pick = nucleic ? baseAtom[t] : (beta[t] >= 0 ? beta[t] : alpha[t]);
+      const int pick = preferred[t] >= 0 ? preferred[t] : alternate[t];
       rep[t] = pick >= 0 ? pick : std::max(0, first[t]);
     }
     E.i("distogram_atom_idx", rep);
