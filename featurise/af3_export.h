@@ -208,9 +208,11 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     o.policy.seqres = !D.templateResolvedOnly;   // (AF3 reads a template chain's whole sequence: an unresolved residue keeps its restype)
     // Authored coordinates bypass search-hit rewriting; OpenBind's restype policy is model-facing.
     if (p.coordinateTarget && o.policy.modified != 3) o.policy.modified = 0;
+    // (Boltz-2 aligns a search hit or a job's template itself - colabfold-jax realigns every template but a coordinate target)
+    o.policy.boltzOffsets = D.templateBoltzOffsets && !p.coordinateTarget;
     Built b = buildTemplate(o);
     if (b.dropped) {
-      out.said.push_back("template " + std::to_string(k) + ": " + p.label + " dropped (this model reads no hit with a modified residue)");
+      out.said.push_back("template " + std::to_string(k) + ": " + p.label + " dropped (" + b.dropReason + ")");
       return std::optional<TemplateSlot>();
     }
     // An atomised query residue's atom tokens all read that residue's template row: AF3 and Protenix gather template
@@ -226,7 +228,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
       std::copy_n(b.slot.atomPositions.begin() + (size_t)first * n * 3, n * 3, b.slot.atomPositions.begin() + (size_t)t * n * 3);
     }
     out.said.push_back("template " + std::to_string(k) + ": " + p.label + " -> query chain " + std::to_string(p.queryChain) + ", "
-                       + std::to_string(b.residues) + "/" + std::to_string(b.of) + " residues" + (p.hasMapping ? " (the job's mapping)" : ""));
+                       + std::to_string(b.residues) + "/" + std::to_string(b.of) + " residues"
+                       + (!p.hasMapping ? "" : o.policy.boltzOffsets ? " (aligned as Boltz-2 aligns it, not by the job's mapping)" : " (the job's mapping)"));
     return std::optional<TemplateSlot>(b.slot);
   };
   // --template=<file>:<chain>[@<query chain>], comma-separated slots, "+"-joined parts sharing one

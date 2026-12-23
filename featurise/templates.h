@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <sstream>
 #include <memory>
 #include <optional>
 #include <regex>
@@ -58,12 +59,15 @@ struct TemplateResidue {
 struct TemplateStructure {
   bool hasChain = false; std::string chain; std::vector<TemplateResidue> residues; std::string sequence;
   int counted = 0;                      // an mmCIF that lists no sequence: how many residues its chain has (else 0)
+  bool hasFullSequence = false;         // policy.boltzOffsets: the chain's full sequence (SEQRES, _entity_poly_seq)
+  std::vector<std::string> fullSequence;
 };
 
 // a template's policy (template-input.js, dialect.js templatePolicyFor): how a modified residue reads - 0 its parent
 // (AF3), 1 an UNK holding its N ("unk_n"), 2 the hit dropped ("drop_hit"), 3 an UNK holding N/CA/C/CB ("unk_restype")
 // - and each residue's first altloc where altlocFirst
-struct TemplatePolicy { int modified = 0; bool altlocFirst = false; bool arginines = true; bool seqres = false; };
+// - and boltzOffsets: Boltz-2's own alignment of the template to its query (boltzTemplateMap)
+struct TemplatePolicy { int modified = 0; bool altlocFirst = false; bool arginines = true; bool seqres = false; bool boltzOffsets = false; };
 inline bool isStandardAmino(const std::string& name) {
   static const std::set<std::string> s = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU",
                                           "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
@@ -366,6 +370,18 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
                        [](const TemplateResidue& a, const TemplateResidue& b) { return a.labelSeq < b.labelSeq; });
     }
   }
+  // (Boltz-2, policy.boltzOffsets: the chain's entity sequence, which it aligns the residues to - boltzTemplateMap; a row
+  // repeating a num is microheterogeneity, and gemmi's first_mon keeps the first, as parseCifPolySeq does)
+  if (policy.boltzOffsets) {
+    std::string entity;
+    for (auto& a : atoms) if (hasWanted && a.chain == wanted && !a.entity.empty()) { entity = a.entity; break; }
+    auto seq = parseCifPolySeq(text);
+    auto it = seq.find(entity);
+    if (!entity.empty() && it != seq.end()) {
+      s.hasFullSequence = true;
+      for (const auto& mon : it->second) s.fullSequence.push_back(mon.second);
+    }
+  }
   s.hasChain = hasWanted;
   s.chain = wanted;
   for (auto& r : s.residues) s.sequence += r.code;
@@ -427,6 +443,186 @@ inline std::vector<std::pair<int, int>> alignPositions(const std::string& a, con
   return pairs;
 }
 
+// Biopython 1.84's PairwiseAligner(scoring="blastp") substitution matrix - BLOSUM62 over its alphabet, the 26 letters
+// and "*" - which Boltz-2's get_local_alignments scores with (align.js BLASTP_MATRIX)
+inline std::vector<int> blastpCodes(const std::string& s, const char* what) {
+  static const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ*";
+  std::vector<int> codes(s.size());
+  for (size_t k = 0; k < s.size(); ++k) {
+    size_t c = alphabet.find(s[k]);
+    if (c == std::string::npos)
+      throw std::runtime_error(std::string(what) + " has \"" + s[k] + "\" at " + std::to_string(k + 1) + ", outside Boltz-2's BLASTP alphabet");
+    codes[k] = (int)c;
+  }
+  return codes;
+}
+// Where each optimal local alignment of query against template starts, in the order Boltz-2 2.2.1 reads them: its
+// get_local_alignments (boltz/data/parse/schema.py) iterates Biopython's PairwiseAligner - scoring "blastp", mode
+// "local", every gap -1000 - and this is that aligner's Smith-Waterman fill and path generator
+// (Bio/Align/_pairwisealigner.c SMITHWATERMAN_ALIGN, PathGenerator_next_smithwaterman, Biopython 1.84) step for step:
+// the same ties, end points and order. Every score is an integer, so its epsilon comparisons are exact ones here.
+// align.js boltzLocalStarts is the twin.
+inline std::vector<std::pair<int, int>> boltzLocalStarts(const std::string& query, const std::string& tmpl) {
+  static const int8_t M[27][27] = {
+    { 4,-2, 0,-2,-1,-2, 0,-2,-1,-1,-1,-1,-1,-2,-1,-1,-1,-1, 1, 0, 0, 0,-3,-1,-2,-1,-4},
+    {-2, 4,-3, 4, 1,-3,-1, 0,-3,-3, 0,-4,-3, 4,-1,-2, 0,-1, 0,-1,-3,-3,-4,-1,-3, 0,-4},
+    { 0,-3, 9,-3,-4,-2,-3,-3,-1,-1,-3,-1,-1,-3,-1,-3,-3,-3,-1,-1, 9,-1,-2,-1,-2,-3,-4},
+    {-2, 4,-3, 6, 2,-3,-1,-1,-3,-3,-1,-4,-3, 1,-1,-1, 0,-2, 0,-1,-3,-3,-4,-1,-3, 1,-4},
+    {-1, 1,-4, 2, 5,-3,-2, 0,-3,-3, 1,-3,-2, 0,-1,-1, 2, 0, 0,-1,-4,-2,-3,-1,-2, 4,-4},
+    {-2,-3,-2,-3,-3, 6,-3,-1, 0, 0,-3, 0, 0,-3,-1,-4,-3,-3,-2,-2,-2,-1, 1,-1, 3,-3,-4},
+    { 0,-1,-3,-1,-2,-3, 6,-2,-4,-4,-2,-4,-3, 0,-1,-2,-2,-2, 0,-2,-3,-3,-2,-1,-3,-2,-4},
+    {-2, 0,-3,-1, 0,-1,-2, 8,-3,-3,-1,-3,-2, 1,-1,-2, 0, 0,-1,-2,-3,-3,-2,-1, 2, 0,-4},
+    {-1,-3,-1,-3,-3, 0,-4,-3, 4, 3,-3, 2, 1,-3,-1,-3,-3,-3,-2,-1,-1, 3,-3,-1,-1,-3,-4},
+    {-1,-3,-1,-3,-3, 0,-4,-3, 3, 3,-3, 3, 2,-3,-1,-3,-2,-2,-2,-1,-1, 2,-2,-1,-1,-3,-4},
+    {-1, 0,-3,-1, 1,-3,-2,-1,-3,-3, 5,-2,-1, 0,-1,-1, 1, 2, 0,-1,-3,-2,-3,-1,-2, 1,-4},
+    {-1,-4,-1,-4,-3, 0,-4,-3, 2, 3,-2, 4, 2,-3,-1,-3,-2,-2,-2,-1,-1, 1,-2,-1,-1,-3,-4},
+    {-1,-3,-1,-3,-2, 0,-3,-2, 1, 2,-1, 2, 5,-2,-1,-2, 0,-1,-1,-1,-1, 1,-1,-1,-1,-1,-4},
+    {-2, 4,-3, 1, 0,-3, 0, 1,-3,-3, 0,-3,-2, 6,-1,-2, 0, 0, 1, 0,-3,-3,-4,-1,-2, 0,-4},
+    {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-4},
+    {-1,-2,-3,-1,-1,-4,-2,-2,-3,-3,-1,-3,-2,-2,-1, 7,-1,-2,-1,-1,-3,-2,-4,-1,-3,-1,-4},
+    {-1, 0,-3, 0, 2,-3,-2, 0,-3,-2, 1,-2, 0, 0,-1,-1, 5, 1, 0,-1,-3,-2,-2,-1,-1, 4,-4},
+    {-1,-1,-3,-2, 0,-3,-2, 0,-3,-2, 2,-2,-1, 0,-1,-2, 1, 5,-1,-1,-3,-3,-3,-1,-2, 0,-4},
+    { 1, 0,-1, 0, 0,-2, 0,-1,-2,-2, 0,-2,-1, 1,-1,-1, 0,-1, 4, 1,-1,-2,-3,-1,-2, 0,-4},
+    { 0,-1,-1,-1,-1,-2,-2,-2,-1,-1,-1,-1,-1, 0,-1,-1,-1,-1, 1, 5,-1, 0,-2,-1,-2,-1,-4},
+    { 0,-3, 9,-3,-4,-2,-3,-3,-1,-1,-3,-1,-1,-3,-1,-3,-3,-3,-1,-1, 9,-1,-2,-1,-2,-3,-4},
+    { 0,-3,-1,-3,-2,-1,-3,-3, 3, 2,-2, 1, 1,-3,-1,-2,-2,-3,-2, 0,-1, 4,-3,-1,-1,-2,-4},
+    {-3,-4,-2,-4,-3, 1,-2,-2,-3,-2,-3,-2,-1,-4,-1,-4,-2,-3,-3,-2,-2,-3,11,-1, 2,-2,-4},
+    {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-4},
+    {-2,-3,-2,-3,-2, 3,-3, 2,-1,-1,-2,-1,-1,-2,-1,-3,-1,-2,-2,-2,-2,-1, 2,-1, 7,-2,-4},
+    {-1, 0,-3, 1, 4,-3,-2, 0,-3,-3, 1,-3,-1, 0,-1,-1, 4, 0, 0,-1,-3,-2,-2,-1,-2, 4,-4},
+    {-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4, 1},
+  };
+  const int nA = (int)query.size(), nB = (int)tmpl.size();
+  if (nA == 0 || nB == 0) return {};
+  const std::vector<int> sA = blastpCodes(query, "the query"), sB = blastpCodes(tmpl, "the template");
+  const int GAP = -1000;
+  const uint8_t H = 0x1, V = 0x2, D = 0x4, START = 0x8, END = 0x10, DONE = 0x3, NONE = 0x7;
+  const size_t width = (size_t)nB + 1;
+  std::vector<uint8_t> trace((size_t)(nA + 1) * width, 0), path((size_t)(nA + 1) * width, 0);
+  for (int i = 0; i <= nA; ++i) trace[(size_t)i * width] = START;
+  for (int j = 1; j <= nB; ++j) trace[j] = START;
+  std::vector<int> row((size_t)nB + 1, 0);
+  int im = nA, jm = nB, maximum = 0;
+  // (SELECT_TRACE_SMITH_WATERMAN_HVD: the interior; _D: the last row and column, which take no gap)
+  auto cell = [&](int i, int j, int diagonal, bool gaps) {
+    int score = diagonal + M[sA[i - 1]][sB[j - 1]];
+    uint8_t t = D;
+    if (gaps) {
+      int temp = row[j - 1] + GAP;
+      if (temp > score) { score = temp; t = H; } else if (temp == score) t |= H;
+      temp = row[j] + GAP;
+      if (temp > score) { score = temp; t = V; } else if (temp == score) t |= V;
+    }
+    if (score <= 0) {
+      score = 0;
+      if (gaps) t = START;
+    } else if ((t & D) && score >= maximum) {
+      if (score > maximum) {
+        for (; im < i; ++im, jm = 0) for (; jm <= nB; ++jm) trace[(size_t)im * width + jm] &= (uint8_t)~END;
+        for (; jm < j; ++jm) trace[(size_t)im * width + jm] &= (uint8_t)~END;
+        im = i;
+        jm = j;
+      }
+      t |= END;
+    }
+    trace[(size_t)i * width + j] = t;
+    if (score > maximum) maximum = score;
+    int old = row[j];
+    row[j] = score;
+    return old;
+  };
+  int i = 1;
+  for (; i < nA; ++i) {
+    int diagonal = 0;
+    for (int j = 1; j < nB; ++j) diagonal = cell(i, j, diagonal, true);
+    cell(i, nB, diagonal, false);
+  }
+  {
+    int diagonal = 0;
+    for (int j = 1; j < nB; ++j) diagonal = cell(i, j, diagonal, false);
+    cell(i, nB, diagonal, false);
+  }
+  // no zero-score extension: a point no START reaches loses its traces and cannot end a path, and nothing extends past
+  // an end point
+  for (int j = 0; j <= nB; ++j) path[j] = 1;
+  for (int a = 1; a <= nA; ++a) {
+    path[(size_t)a * width] = 1;
+    for (int b = 1; b <= nB; ++b) {
+      uint8_t t = trace[(size_t)a * width + b];
+      if (!path[(size_t)(a - 1) * width + b - 1]) t &= (uint8_t)~D;
+      if (!path[(size_t)a * width + b - 1]) t &= (uint8_t)~H;
+      if (!path[(size_t)(a - 1) * width + b]) t &= (uint8_t)~V;
+      if (t & (START | H | V | D)) path[(size_t)a * width + b] = (t & END) ? 0 : 1;
+      else { path[(size_t)a * width + b] = 0; t = 0; }
+      trace[(size_t)a * width + b] = t;
+    }
+  }
+  path[0] = maximum == 0 ? NONE : 0;
+  // PathGenerator_next_smithwaterman, until it is done
+  std::vector<std::pair<int, int>> starts;
+  int iA = 0, iB = 0;
+  auto at = [&](int a, int b) { return (size_t)a * width + b; };
+  for (;;) {
+    if (path[0] == DONE || path[0] == NONE) break;
+    int a = iA, b = iB;
+    uint8_t t = 0;
+    uint8_t p = path[at(a, b)];
+    if (p) {
+      for (;;) {
+        if (p == H) {
+          t = trace[at(a, ++b)];
+          if (t & V) { path[at(--a, b)] = V; break; }
+          if (t & D) { --a; --b; path[at(a, b)] = D; break; }
+        } else if (p == V) {
+          t = trace[at(++a, b)];
+          if (t & D) { --a; --b; path[at(a, b)] = D; break; }
+        } else { ++a; ++b; }
+        p = path[at(a, b)];
+        if (!p) break;
+      }
+    }
+    if (p) t = trace[at(a, b)];
+    else {
+      bool found = false;
+      for (;;) {
+        if (b < nB) ++b;
+        else if (a < nA) { ++a; b = 0; }
+        else break;
+        t = trace[at(a, b)];
+        if (t & END) { t &= D; found = true; break; }
+      }
+      if (!found) { path[0] = DONE; break; }
+      path[at(a, b)] = 0;
+    }
+    for (;;) {
+      if (t & H) { --b; path[at(a, b)] = H; }
+      else if (t & V) { --a; path[at(a, b)] = V; }
+      else if (t & D) { --a; --b; path[at(a, b)] = D; }
+      else if (t & START) { iA = a; iB = b; starts.push_back({a, b}); break; }
+      else throw std::runtime_error("boltzLocalStarts: a path with no start");
+      t = trace[at(a, b)];
+    }
+  }
+  return starts;
+}
+// Boltz-2's query-to-template map for a template it aligns itself (colabfold-jax template_policy.boltz_offset_map):
+// each optimal local alignment's offset, template start less query start, applied by process_template_features
+// (boltz/data/feature/featurizerv2.py) to every query residue with a template residue at that offset - inside the
+// aligned block or not - a later alignment overwriting an earlier one. Empty when nothing aligns: Boltz-2 then has no
+// template there. In insertion order, as align.js boltzOffsetMap's Map.
+inline std::vector<std::pair<int, int>> boltzOffsetMap(const std::string& query, const std::string& tmpl) {
+  std::vector<std::pair<int, int>> map;
+  std::vector<int> slot(query.size(), -1);
+  for (const auto& s : boltzLocalStarts(query, tmpl)) {
+    int offset = s.second - s.first;
+    for (int q = std::max(0, -offset); q < std::min((int)query.size(), (int)tmpl.size() - offset); ++q) {
+      if (slot[q] < 0) { slot[q] = (int)map.size(); map.push_back({q, q + offset}); }
+      else map[slot[q]].second = q + offset;
+    }
+  }
+  return map;
+}
+
 // a JS Map<number, number>, in insertion order (a re-set key keeps its place)
 struct IndexMap {
   std::vector<std::pair<int, int>> e;
@@ -435,6 +631,154 @@ struct IndexMap {
     e.push_back({k, v});
   }
 };
+
+// gemmi.one_letter_code, as Boltz-2's parse_polymer spells a template chain's sequence (gemmi 0.6.5): the twenty, and
+// SEC U, PYL O, ASX B, GLX Z, TRY W; every other name X - MSE and a modified residue among them
+inline char gemmiOneLetter(const std::string& name) {
+  static const std::map<std::string, char> letters = {
+      {"ALA", 'A'}, {"ARG", 'R'}, {"ASN", 'N'}, {"ASP", 'D'}, {"CYS", 'C'}, {"GLN", 'Q'}, {"GLU", 'E'}, {"GLY", 'G'},
+      {"HIS", 'H'}, {"ILE", 'I'}, {"LEU", 'L'}, {"LYS", 'K'}, {"MET", 'M'}, {"PHE", 'F'}, {"PRO", 'P'}, {"SER", 'S'},
+      {"THR", 'T'}, {"TRP", 'W'}, {"TYR", 'Y'}, {"VAL", 'V'},
+      {"SEC", 'U'}, {"PYL", 'O'}, {"ASX", 'B'}, {"GLX", 'Z'}, {"TRY", 'W'}};
+  auto it = letters.find(name);
+  return it == letters.end() ? 'X' : it->second;
+}
+// gemmi's are_connected3 for a polypeptide (gemmi 0.6.5 polyheur.hpp): C to the next N within 1.5 peptide bonds, else
+// CA to CA within 5 A, else not connected
+inline bool gemmiConnected(const TemplateResidue& r1, const TemplateResidue& r2) {
+  auto near = [](const std::array<double, 3>& a, const std::array<double, 3>& b, double limit) {
+    const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz < limit * limit;
+  };
+  const auto* c = r1.atom("C");
+  const auto* n = r2.atom("N");
+  if (c && n) return near(*c, *n, 1.341 * 1.5);
+  const auto* a = r1.atom("CA");
+  const auto* b = r2.atom("CA");
+  if (a && b) return near(*a, *b, 5.0);
+  return false;
+}
+
+// gemmi.align_sequence_to_polymer with gemmi.AlignmentScoring() (match 1, mismatch -1, gap open -1, extend -1, a gap
+// between two connected residues -2 to open, between two that are not 0), as Boltz-2's parse_polymer calls it: the full
+// sequence (query) aligned globally to the structure's residues (target), and its match string - '|' a residue on its own
+// name, '.' on another, ' ' a gap. A literal port of gemmi 0.6.5 seqalign.hpp align_sequences and AlignmentResult's
+// backtrack, ties included. template-source.js gemmiMatchString is the twin.
+inline std::string gemmiMatchString(const std::vector<std::string>& full, const std::vector<TemplateResidue>& residues) {
+  std::map<std::string, int> encoding;
+  for (const auto& r : residues) encoding.emplace(r.resName, (int)encoding.size());
+  for (const auto& name : full) encoding.emplace(name, (int)encoding.size());
+  if (encoding.size() > 255) return "";
+  std::vector<int> query, target;
+  for (const auto& name : full) query.push_back(encoding.at(name));
+  for (const auto& r : residues) target.push_back(encoding.at(r.resName));
+  std::vector<int> gapo{0};
+  for (size_t k = 0; k + 1 < residues.size(); ++k) gapo.push_back(gemmiConnected(residues[k], residues[k + 1]) ? -2 : 0);
+  gapo.push_back(0);
+  const int Q = (int)query.size(), T = (int)target.size(), gape = -1, gapoe = -1 + gape;
+  std::vector<int32_t> H(Q + 1), E(Q + 1);
+  const int32_t gap0 = gapo[0] + gape;
+  H[0] = 0; E[0] = gap0 + gapoe;
+  for (int j = 1; j <= Q; ++j) { H[j] = gap0 + gape * (j - 1); E[j] = gap0 + gapoe + gape * j; }
+  std::vector<uint8_t> z((size_t)Q * T);
+  for (int i = 0; i < T; ++i) {
+    int32_t h1 = gapoe + gape * i, f = gapoe + gapoe + gape * i;
+    const int32_t gapx = i + 1 < (int)gapo.size() ? gapo[i + 1] + gape : gapoe;
+    for (int j = 0; j < Q; ++j) {
+      int32_t h = H[j], e = E[j];
+      H[j] = h1;
+      h += query[j] == target[i] ? 1 : -1;
+      uint8_t direction = 0;
+      if (h < e) { direction = 1; h = e; }
+      if (h <= f) { direction = 2; h = f; }
+      h1 = h;
+      h += gapoe;
+      e += gape;
+      if (e > h) direction |= 0x08; else e = h;
+      h = h1 + gapx;
+      E[j] = e;
+      f += gape;
+      if (f > h) direction |= 0x10; else f = h;
+      z[(size_t)i * Q + j] = direction;
+    }
+    H[Q] = h1;
+    E[Q] = -0x40000000;
+  }
+  // the backtrack, as (op, length): 0 match, 1 the full sequence alone, 2 the structure alone
+  std::vector<std::pair<int, int>> cigar;
+  auto push = [&](int op, int length) {
+    if (cigar.empty() || cigar.back().first != op) cigar.push_back({op, length});
+    else cigar.back().second += length;
+  };
+  int i = T - 1, j = Q - 1, state = 0;
+  while (i >= 0 && j >= 0) {
+    const uint32_t tmp = z[(size_t)i * Q + j];
+    if (state == 0 || (tmp & (1u << (state + 2))) == 0) state = (int)(tmp & 7);
+    if (state == 0) { push(0, 1); --i; --j; }
+    else if (state == 1) { push(2, 1); --i; }
+    else { push(1, 1); --j; }
+  }
+  if (i >= 0) push(2, i + 1);
+  else if (j >= 0) push(1, j + 1);
+  std::reverse(cigar.begin(), cigar.end());
+  std::string out;
+  int p1 = 0, p2 = 0;
+  for (const auto& item : cigar) {
+    if (item.first == 0) {
+      for (int k = 0; k < item.second; ++k, ++p1, ++p2) out += query[p1] == target[p2] ? '|' : '.';
+    } else {
+      (item.first == 1 ? p1 : p2) += item.second;
+      out.append(item.second, ' ');
+    }
+  }
+  return out;
+}
+
+// Boltz-2's map of a template onto its query chain. Its parse_polymer aligns the chain's full sequence (SEQRES in a PDB,
+// _entity_poly_seq in an mmCIF) to the residues (gemmiMatchString) and walks the match string: position j of the
+// sequence takes the next unread residue at a '|' and is unresolved otherwise, and it fails - its IndexError and
+// "Alignment mismatch!" - where the walk runs past the sequence or reaches a residue of another name, which this refuses
+// in its place. The template's sequence, in gemmi's one-letter codes, is then aligned to the query (boltzOffsetMap); a
+// position the walk left unresolved maps to nothing. Empty (nullopt) when no local alignment scores above zero: Boltz-2
+// has no template there (the hit is dropped). template-source.js boltzTemplateMap is the twin.
+inline std::optional<IndexMap> boltzTemplateMap(const TemplateStructure& s, const std::string& query) {
+  if (!s.hasFullSequence || s.fullSequence.empty())
+    throw std::runtime_error("template chain " + s.chain + " lists no sequence (SEQRES, or _entity_poly_seq in an mmCIF), "
+                             "and Boltz-2 aligns a template through it");
+  const auto& full = s.fullSequence;
+  const std::string match = gemmiMatchString(full, s.residues);
+  std::vector<int> residueAt(full.size(), -1);
+  size_t next = 0;
+  for (size_t j = 0; j < match.size(); ++j) {
+    if (j >= full.size() || (match[j] == '|' && s.residues[next].resName != full[j]))
+      throw std::runtime_error("template chain " + s.chain + "'s residues do not align to its sequence as Boltz-2 reads "
+                               "them (its parse_polymer fails on this file)");
+    if (match[j] == '|') residueAt[j] = (int)next++;
+  }
+  std::string letters;
+  for (const auto& name : full) letters += gemmiOneLetter(name);
+  auto offsets = boltzOffsetMap(query, letters);
+  if (offsets.empty()) return std::nullopt;
+  IndexMap map;
+  for (const auto& qa : offsets) if (residueAt[qa.second] >= 0) map.set(qa.first, residueAt[qa.second]);
+  return map;
+}
+
+// a PDB's SEQRES records for one chain, as residue names (empty when it has none) - template-source.js pdbSeqres
+inline std::vector<std::string> pdbSeqres(const std::string& text, const std::string& chain) {
+  std::vector<std::string> out;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t nl = text.find('\n', at);
+    if (nl == std::string::npos) nl = text.size();
+    const std::string line = text.substr(at, nl - at);
+    at = nl + 1;
+    if (line.compare(0, 6, "SEQRES") != 0 || line.size() < 12 || std::string(1, line[11]) != chain) continue;
+    std::istringstream fields(line.size() > 19 ? line.substr(19, 61) : std::string());
+    for (std::string name; fields >> name;) out.push_back(name);
+  }
+  return out;
+}
 
 struct TemplateSlot {
   int slots = NUM_DENSE;
@@ -517,7 +861,7 @@ struct BuildOptions {
   bool atom37 = false;
   TemplatePolicy policy;
 };
-struct Built { TemplateSlot slot; int residues = 0, of = 0; std::string chain; bool dropped = false; };
+struct Built { TemplateSlot slot; int residues = 0, of = 0; std::string chain; bool dropped = false; std::string dropReason; };
 
 // /^\s*(data_|#|loop_|_)/m over the first 4096 characters, and an _atom_site. anywhere: an mmCIF, not a PDB
 // (a line scan rather than std::regex's multiline, which older libstdc++ lacks)
@@ -540,14 +884,23 @@ inline std::array<int, 3> backboneSlots(int code);
 inline Built buildTemplate(const BuildOptions& o) {
   TemplatePolicy read = o.policy;
   if (o.atom37) read.arginines = false;
-  TemplateStructure s = looksLikeCif(o.text) ? residuesFromCif(o.text, o.chain, read) : chainResidues(o.text, o.chain, read);
+  const bool cif = looksLikeCif(o.text);
+  TemplateStructure s = cif ? residuesFromCif(o.text, o.chain, read) : chainResidues(o.text, o.chain, read);
+  if (!cif && read.boltzOffsets) { s.fullSequence = pdbSeqres(o.text, s.chain); s.hasFullSequence = true; }
   if (s.residues.empty())
     throw std::runtime_error(o.chain == nullptr ? "that structure has no protein chain this can read" : "that structure has no chain " + *o.chain);
   if (o.policy.modified == 2)   // (chai1: a hit holding a residue outside its standard codes is dropped - buildTemplate)
     for (auto& r : s.residues)
-      if (!r.resName.empty() && r.resName != "UNK" && !isStandardAmino(r.resName)) { Built b; b.dropped = true; return b; }
+      if (!r.resName.empty() && r.resName != "UNK" && !isStandardAmino(r.resName)) {
+        Built b; b.dropped = true; b.dropReason = "this model reads no hit with a modified residue"; return b;
+      }
   IndexMap map;
-  if (o.mapping) {
+  if (o.policy.boltzOffsets && !o.query.empty()) {
+    // (Boltz-2 aligns every template itself, a job's mapping or not - colabfold-jax template_policy "boltz_offset")
+    auto aligned = boltzTemplateMap(s, o.query);
+    if (!aligned) { Built b; b.dropped = true; b.dropReason = "no local alignment to its query chain"; return b; }
+    map = *aligned;
+  } else if (o.mapping) {
     std::map<int, int> byLabel;
     // (a JS Map: a later residue of the same label overwrites)
     for (size_t at = 0; at < s.residues.size(); ++at) if (s.residues[at].hasLabel) byLabel[s.residues[at].labelSeq - 1] = (int)at;

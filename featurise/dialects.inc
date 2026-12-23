@@ -46,6 +46,7 @@ inline const std::vector<DialectKey>& dialectKeys() {
     {"declaredBondCharge",                 {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"templateModified",                   {"null",       "s:unk_restype", "s:unk_n",  "null",         "null",         "s:drop_hit", "s:unk_n",         "s:unk_n",         "s:unk_n"}},
     {"templateAltlocFirst",                {"false",      "false",         "true",     "false",        "true",         "false",      "false",           "false",           "false"}},
+    {"templateBoltzOffsets",               {"false",      "false",         "true",     "false",        "false",        "false",      "false",           "false",           "false"}},
     {"rf3ProfileMsa",                      {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"if2ProfileMsa",                      {"false",      "false",         "false",    "true",         "false",        "false",      "false",           "false",           "false"}},
     {"mainMsaCap",                         {"null",       "16384",         "null",     "null",         "null",         "null",       "null",            "null",            "null"}},

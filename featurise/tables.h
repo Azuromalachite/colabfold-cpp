@@ -63,6 +63,8 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool if2ProfileMsa;               // intellifold2: the profile over each chain's own sequences (msa-features.js)
   int templateModified;             // a template's modified residue: 0 parent, 1 unk_n, 2 drop_hit, 3 unk_restype
   bool templateAltlocFirst;         // boltz2, rf3: a template residue's first altloc
+  bool templateBoltzOffsets;        // boltz2: a template aligned as Boltz-2 aligns it, each optimal local alignment's offset
+                                    // over every residue the chains share (templates.h boltzTemplateMap)
   std::string constraintFamily;     // constraints.h: "boltz2", "chai1", or "" for a family trained on neither
   bool protenixConformers;          // protenix2, mol1, opendde: standard residues on Protenix's CCD-cache conformers
   bool boltz2ConformerSets;         // boltz2: each residue's conformer drawn from Boltz-2's ten stored (the fold's seed)
