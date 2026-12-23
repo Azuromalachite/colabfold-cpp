@@ -550,7 +550,8 @@ inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>&
   return keys;
 }
 
-inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o) {
+inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o,
+                              std::vector<DeclaredBond>* outputBonds = nullptr) {
   // a coordination bond (metalc) is left out of every model's features but RoseTTAFold3's, which keeps it in its
   // retained bond graph (colabfold-jax _declared_polymer_bonds 'ligand'): not built yet, so refused (featurise.js)
   if (!o.coordinationBonds.empty() && o.declaredPolymerBonds == 3)
@@ -568,9 +569,10 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     FeaturiseOptions met = o;
     met.modifications.clear();
     auto toSd = [&](int asym, int residue) {   // (a declared bond to its selenium is to methionine's SD)
-      for (auto& bond : met.bonds)
-        for (BondEnd* end : {&bond.from, &bond.to})
-          if (end->asym == asym && end->residue == residue && end->atom == "SE") end->atom = "SD";
+      for (auto* list : {&met.bonds, &met.coordinationBonds})
+        for (auto& bond : *list)
+          for (BondEnd* end : {&bond.from, &bond.to})
+            if (end->asym == asym && end->residue == residue && end->atom == "SE") end->atom = "SD";
     };
     std::vector<std::string> polymers;   // (the residue becomes MET whatever its letter: colabfold-jax _mse_to_met)
     {
@@ -595,7 +597,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     }
     std::string metSequence;
     for (size_t k = 0; k < polymers.size(); ++k) metSequence += (k ? ":" : "") + polymers[k];
-    return featuriseProtein(metSequence, met);
+    Batch result = featuriseProtein(metSequence, met);
+    if (outputBonds) *outputBonds = std::move(met.bonds);
+    return result;
   }
   Batch b;
   {

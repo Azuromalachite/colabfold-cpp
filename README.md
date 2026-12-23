@@ -114,6 +114,7 @@ c++ -std=c++17 -O2 -ffp-contract=off featurise/folding_output_test.cpp -o /tmp/f
 c++ -std=c++17 -O2 -ffp-contract=off featurise/bioemu2_physicality_test.cpp -o /tmp/bioemu2_physicality_test
 c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/bioemu2_crop_test.cpp -ldl -o /tmp/bioemu2_crop_test && /tmp/bioemu2_crop_test
 c++ -std=c++17 -O2 featurise/run_flags_test.cpp -o /tmp/run_flags_test && /tmp/run_flags_test
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/mse_bond_endpoints_test.cpp -o /tmp/mse_bond_endpoints_test && /tmp/mse_bond_endpoints_test
 node --js-float16array featurise/bioemu2_physicality_test.mjs /path/to/localfold/js /tmp/bioemu2_physicality_test
 ```
 

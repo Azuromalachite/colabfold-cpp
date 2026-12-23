@@ -1068,7 +1068,7 @@ inline Af3Export exportAf3(const Args& args) {
                                             "design position, which is not written");
     }
   }
-  Batch batch = featuriseProtein(sequence, o);
+  Batch batch = featuriseProtein(sequence, o, haveJob ? &request.bonds : nullptr);
   // Boltz-2's affinity pass: the first fold's best structure cropped around the binder, before any MSA rows are built
   // (boltz_affinity.h), and no templates (Boltz replaces them with empty ones there)
   const bool affinity = !args.option("affinity-coords").empty();
