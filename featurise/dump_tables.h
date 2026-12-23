@@ -9,6 +9,7 @@
 #include <string>
 #include "crosslinks.h"
 #include "fetch.h"
+#include "rf3_link_chemistry.h"
 #include "tables.h"
 
 namespace lf::dump {
@@ -139,6 +140,19 @@ inline int dumpTablesMain() {
   printf("], \"aliases\": "); pairs(crosslinkerAliases());
   printf(", \"nhsAtoms\": "); pairs(crosslinkNhsAtoms());
   printf(", \"diazirineAtoms\": "); pairs(crosslinkDiazirineAtoms());
+  printf("}");
+  // RDKit's valences for rosettafold3's link chemistry (rdkit_valence.inc; colabfold-js rdkit-valence.js)
+  key("rdkitValence", first);
+  printf("{");
+  {
+    size_t count = 0;
+    const RdkitValenceRow* rows = rdkitValenceRows(count);
+    for (size_t i = 0; i < count; ++i) {
+      printf(i ? ", " : ""); str(rows[i].element); printf(": {\"defaultValence\": %d, \"masks\": [", rows[i].defaultValence);
+      for (int c = 0; c < 9; ++c) printf(c ? ", %d" : "%d", rows[i].masks[c]);
+      printf("]}");
+    }
+  }
   printf("}");
   // af3-any-model's files: the one revision they are fetched from, and each file's identity commit (fetch.h)
   key("blobs", first);

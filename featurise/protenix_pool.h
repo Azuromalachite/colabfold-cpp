@@ -234,7 +234,7 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
 // Protenix projections read the DNA unknown from the otherwise unused
 // MSA alphabet slot 31. Class 30 is the RNA unknown.
 inline void protenixMsaDnaUnknown(Batch& b) {
-  for (int t = 0; t < b.tokens; ++t) if (b.isDna[t])
+  for (int t = 0; t < b.tokens; ++t) if (b.isDna[t] && b.residueOfToken[t] >= 0)   // (a DNA column: not a free DN ligand, OpenDDE 1.1.0)
     for (int r = 0; r < b.sequences; ++r) {
       auto& code = b.msa[(size_t)r * b.tokens + t];
       if (code == 30) code = 31;

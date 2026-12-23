@@ -657,13 +657,16 @@ inline Af3Export exportAf3(const Args& args) {
           const size_t count = Json::absent(pairs) ? 0 : pairs->a.size();
           const Json* orders = first->get("bondedAtomOrders");
           const Json* types = first->get("bondedAtomTypes");
-          // jobFromJson already validates typed-bond metadata.
-          topologyCovalentBonds.assign(count, false);
-          topologySingleBonds.assign(count, false);
+          // jobFromJson already validates typed-bond metadata - and keeps a metalc pair out of the expanded bonds
+          // (Expanded::coordinationBonds), so these run over the covalent ones, in order
+          topologyCovalentBonds.clear();
+          topologySingleBonds.clear();
           for (size_t i = 0; i < count; ++i) {
-            topologyCovalentBonds[i] = Json::absent(types) || (types->a[i].isString() &&
-                (types->a[i].s == "covale" || types->a[i].s == "disulf"));
-            topologySingleBonds[i] = Json::absent(orders) || (orders->a[i].isString() && orders->a[i].s == "sing");
+            if (!Json::absent(types) && types->a[i].s == "metalc") continue;
+            std::string order = Json::absent(orders) ? std::string("sing") : orders->a[i].s;
+            for (auto& c : order) c = (char)std::tolower((unsigned char)c);
+            topologyCovalentBonds.push_back(true);
+            topologySingleBonds.push_back(order == "sing");
           }
         }
       }
@@ -882,6 +885,7 @@ inline Af3Export exportAf3(const Args& args) {
     for (size_t i = 0; i < request.chainKinds.size(); ++i) k += (i ? "," : "") + request.chainKinds[i];
     kinds = k;
     o.bonds = request.bonds;
+    o.coordinationBonds = request.coordinationBonds;
   }
   for (auto& code : splitNonEmpty(args.option("ligands"), ',')) o.ligands.push_back(components.get(code));
   if (!args.option("smiles").empty()) {
@@ -1021,6 +1025,7 @@ inline Af3Export exportAf3(const Args& args) {
     o.ccdLigandRestype = o.ccdRestype && args.option("template-slots").empty();   // (--template-slots: a training entry)
   }
   o.unresolvedLeavingAtoms = D.unresolvedLeavingAtoms; o.ligandMsaUnk = D.ligandMsaUnk;
+  o.ligandResidueRestype = D.ligandResidueRestype; o.mseResidue = D.mseResidue;
   o.atomizeLigandBonded = D.atomizeLigandBonded; o.declaredBondCharge = D.declaredBondCharge;
   o.proteinOnlyMsa = D.proteinOnlyMsa; o.zeroDeletions = D.zeroDeletions; o.profileOverAllRows = D.profileOverAllRows;
   o.translateConformers = D.translateConformers; o.conformerSeed = jsParseFloat(args.option("seed", "20260831"));
@@ -1041,6 +1046,19 @@ inline Af3Export exportAf3(const Args& args) {
   o.nativeNonproteinMsa = D.nativeNonproteinMsa;
   for (auto& k : msaColumnKinds) if (k != "protein") o.msaCoversNucleic = true;
   o.wideTokens = args.has("wide-tokens");
+  // opendde_v2: OpenDDE 2.0.0 tokenises a free UNK, N or DN as one masked design position - UNK's backbone alone, a
+  // nucleotide without its OP3 - which is not written here: refused rather than folded with 1.1.0's atoms
+  if (D.unknownMasked && o.ccdLigandRestype) {
+    const int polymerCount = (int)splitNonEmpty(sequence, ':').size();
+    for (size_t k = 0; k < o.ligands.size(); ++k) {
+      const Component& l = o.ligands[k];
+      if (!l.residues.empty() || l.smiles || (l.code != "UNK" && l.code != "N" && l.code != "DN")) continue;
+      bool bonded = false;
+      for (auto& bond : o.bonds) bonded = bonded || bond.from.asym == polymerCount + (int)k || bond.to.asym == polymerCount + (int)k;
+      if (!bonded) throw std::runtime_error(D.name + " takes no free " + l.code + " ligand yet: OpenDDE 2.0.0 makes it a masked "
+                                            "design position, which is not written");
+    }
+  }
   Batch batch = featuriseProtein(sequence, o);
   // Boltz-2's affinity pass: the first fold's best structure cropped around the binder, before any MSA rows are built
   // (boltz_affinity.h), and no templates (Boltz replaces them with empty ones there)
@@ -1146,7 +1164,7 @@ inline Af3Export exportAf3(const Args& args) {
                  : alignment.hasUnpaired ? alignment.unpaired : "", false);
       P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
     }
-    applyRf3Msa(batch, seqs, kinds, P, U);
+    applyRf3Msa(batch, seqs, kinds, P, U, rf3ModificationKeys(o.modifications, seqs.size()));
   }
   if (D.chaiMsaFeatures) {
     bool applied = false;

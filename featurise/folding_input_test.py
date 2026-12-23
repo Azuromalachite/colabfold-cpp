@@ -478,18 +478,32 @@ _condition_coordinate_1_atom.val2
                     element, mask = ('batch.refElement', 'batch.refMask') if port == 'af3' else ('element', 'atom_pad_mask')
                     self.assertEqual([z for z, present in zip(fields[element], fields[mask]) if present], [atomic_number])
 
-    def test_direct_native_reader_refuses_typed_coordination(self):
-        job = request()
-        job.update(bondedAtomPairs=[[['X', 1, 'C'], ['X', 2, 'N']]],
-                   bondedAtomTypes=['metalc'], bondedAtomOrders=['sing'])
-        source = self.root / 'typed.json'
-        source.write_text(json.dumps(job))
-        for port in ('af3', 'bioemu2'):
-            with self.subTest(port=port):
-                result = subprocess.run([str(BINARY), f'{port}-featurise', str(self.root / 'features'),
-                                         '--no-weights', '--family=af3', f'--job={source}'], capture_output=True, text=True)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('coordination', result.stderr)
+    def test_direct_native_reader_keeps_coordination_out(self):
+        # (a metalc bond reaches no family's features but rosettafold3's - colabfold-jax leaves it out of
+        # covalent_bond_pairs and every covale-only gather, and rf3 keeps it in its retained bond graph, which is not built
+        # here and so is refused by name): the job's features are the job's without the bond
+        plain = request()
+        typed = request()
+        typed.update(bondedAtomPairs=[[['X', 1, 'C'], ['X', 2, 'N']]],
+                     bondedAtomTypes=['metalc'], bondedAtomOrders=['sing'])
+        for name, job in (('plain', plain), ('typed', typed)):
+            (self.root / f'{name}.json').write_text(json.dumps(job))
+        for port, family in (('af3', 'af3'), ('bioemu2', 'af3'), ('af3', 'rosettafold3')):
+            with self.subTest(port=port, family=family):
+                out = {}
+                for name in ('plain', 'typed'):
+                    dest = self.root / f'features-{port}-{family}-{name}'
+                    result = subprocess.run([str(BINARY), f'{port}-featurise', str(dest), '--no-weights', f'--family={family}',
+                                             f'--job={self.root / (name + ".json")}'], capture_output=True, text=True)
+                    out[name] = (result, dest)
+                result, dest = out['typed']
+                if family == 'rosettafold3':
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('coordination', result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for file in ('model.idx', 'model.bin'):
+                    self.assertEqual((dest / file).read_bytes(), (out['plain'][1] / file).read_bytes())
 
     def test_refusals(self):
         cases=[]
@@ -497,7 +511,10 @@ _condition_coordinate_1_atom.val2
             job=request();job['sequences'][0]['protein'][field]=None
             cases.append((job,'requests a database search'))
         job=request();job['sequences'][0]['protein']['unpairedMsa']='>q\nAG\n>bad\nAAA\n';cases.append((job,'aligned length 3'))
-        job=request();job['bondedAtomPairs']=[[['X',1,'SG'],['X',2,'N']]];job['bondedAtomTypes']=['metalc'];cases.append((job,'coordination'))
+        # (a metalc bond is read, as colabfold-jax's folding_input reads it, and carried to the featuriser, which leaves it
+        # out of every family's features but rosettafold3's - test_direct_native_reader_keeps_coordination_out)
+        job=request();job['bondedAtomPairs']=[[['X',1,'SG'],['X',2,'N']]];job['bondedAtomTypes']=['metalc']
+        self.assertEqual(self.prepare(job)['bondedAtomTypes'],['metalc'])
         job=request();job['modelSeeds']=[1,2]
         prepared_multi=self.prepare(job)
         self.assertEqual(prepared_multi['modelSeeds'],[1,2])

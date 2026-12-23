@@ -232,7 +232,9 @@ struct Chain {
   std::string unpairedMsa, pairedMsa;
 };
 struct AtomRef { std::string chain; int residue; std::string atom; };
-struct Job { std::vector<Chain> chains; std::vector<std::pair<AtomRef, AtomRef>> bonds; };
+// (`coordination`: the job's metalc bonds, kept apart - colabfold-jax's bioemu2_features reads covalent_bond_pairs,
+// which leaves them out, and only the physicality report and the output read every declared bond)
+struct Job { std::vector<Chain> chains; std::vector<std::pair<AtomRef, AtomRef>> bonds, coordination; };
 struct ContactToken { std::string chain; int residue; bool hasAtom; std::string atom; };
 struct Contact { ContactToken a, b; double distance; };
 
@@ -302,6 +304,27 @@ inline void crosslinkChains(const Json* crosslinks, Job& job) {
       job.bonds.push_back({ends[1], AtomRef{id, 1, xl->attach2}});
     }
   }
+}
+
+inline std::string jsonQuote(const std::string& s) {      // JSON.stringify of a string
+  std::string o = "\"";
+  for (unsigned char c : s) {
+    if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
+    else if (c == '\n') o += "\\n";
+    else if (c == '\r') o += "\\r";
+    else if (c == '\t') o += "\\t";
+    else if (c == '\b') o += "\\b";
+    else if (c == '\f') o += "\\f";
+    else if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+    else o += (char)c;
+  }
+  return o + "\"";
+}
+
+// a declared bond as the JavaScript's JSON.stringify([first, second]) writes it, for its refusal
+inline std::string declaredBondText(const AtomRef& a, const AtomRef& b) {
+  auto end = [](const AtomRef& e) { return "[" + jsonQuote(e.chain) + "," + std::to_string(e.residue) + "," + jsonQuote(e.atom) + "]"; };
+  return "[" + end(a) + "," + end(b) + "]";
 }
 
 // bioemu2JobFromAf3Json
@@ -377,13 +400,24 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
     for (size_t i = 0; i < bonds->a.size(); ++i) {
       auto end = [](const Json& p) { return AtomRef{p.a.at(0).s, (int)p.a.at(1).n, p.a.at(2).s}; };
       const AtomRef a = end(bonds->a[i].a.at(0)), b = end(bonds->a[i].a.at(1));
+      // (a ligand chain has as many residues as components - AlphaFold 3's "Invalid residue ID(s) in bond", the
+      // sentence job.h's jobFromJson gives every other family)
+      for (const auto& [e, which] : {std::pair<const AtomRef*, const char*>{&a, "from"}, {&b, "to"}}) {
+        const Chain* c = chainNamed(e->chain);
+        if (c == nullptr || c->kind != "ligand") continue;
+        const int residues = c->hasSmiles ? 1 : (int)c->ccdCodes.size();
+        if (e->residue > residues)
+          throw std::runtime_error("bondedAtomPairs[" + std::to_string(i) + "] " + which + ": Invalid residue ID(s) in bond - ligand "
+                                   + e->chain + " has " + std::to_string(residues) + " residue" + (residues == 1 ? "" : "s")
+                                   + ", not " + std::to_string(e->residue));
+      }
       const bool single = !Json::absent(orders) && orders->a.at(i).s == "sing" &&
                           (Json::absent(types) || types->a.at(i).s == "covale");
       const Chain* c = chainNamed(a.chain);
       if (isTopology && single && a.chain == b.chain && letter(c, a.residue) && letter(c, b.residue) &&
           implicitBackboneLink(c->kind, letter(c, a.residue), letter(c, b.residue), modified(c, a.residue),
                                modified(c, b.residue), a.residue, a.atom, b.residue, b.atom)) continue;
-      job.bonds.push_back({a, b});
+      (!Json::absent(types) && types->a.at(i).s == "metalc" ? job.coordination : job.bonds).push_back({a, b});
     }
   crosslinkChains(json.get("crosslinks"), job);
   return job;
@@ -764,12 +798,15 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
     auto& [c, r, n] = F.atomKeys[i];
     keyIndex[c + "\x1f" + std::to_string(r) + "\x1f" + n] = (int)i;
   }
-  for (auto& [a, b] : job.bonds) {
-    auto ia = keyIndex.find(a.chain + "\x1f" + std::to_string(a.residue) + "\x1f" + a.atom);
-    auto ib = keyIndex.find(b.chain + "\x1f" + std::to_string(b.residue) + "\x1f" + b.atom);
-    if (ia == keyIndex.end() || ib == keyIndex.end()) throw std::runtime_error("BioEmu2: a declared bond names an atom that is not there");
-    F.bondIndex.push_back({ia->second, ib->second});
-  }
+  // (a coordination bond is resolved as a covalent one is, and refused in the same words, then left out of the features)
+  for (const auto* list : {&job.bonds, &job.coordination})
+    for (auto& [a, b] : *list) {
+      auto ia = keyIndex.find(a.chain + "\x1f" + std::to_string(a.residue) + "\x1f" + a.atom);
+      auto ib = keyIndex.find(b.chain + "\x1f" + std::to_string(b.residue) + "\x1f" + b.atom);
+      if (ia == keyIndex.end() || ib == keyIndex.end())
+        throw std::runtime_error("BioEmu2: the declared bond " + declaredBondText(a, b) + " names an atom that is not there");
+      if (list == &job.bonds) F.bondIndex.push_back({ia->second, ib->second});
+    }
   int T = nTokens;
   F.tokens = T;
   F.atoms = nAtoms;

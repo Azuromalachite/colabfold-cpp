@@ -35,6 +35,8 @@ inline const std::vector<DialectKey>& dialectKeys() {
     {"modifiedNucleotideKeepsOp3",         {"false",      "false",         "false",    "true",         "false",        "true",       "false",           "false",           "false"}},
     {"modifiedProteinLetter",              {"false",      "false",         "false",    "true",         "false",        "false",      "false",           "false",           "false"}},
     {"unresolvedLeavingAtoms",             {"false",      "false",         "false",    "false",        "false",        "true",       "false",           "false",           "false"}},
+    {"mseResidue",                         {"null",        "s:atomised",   "s:met",    "s:met",        "s:atomised",   "s:atomised", "s:met",           "s:met",           "s:met"}},
+    {"ligandResidueRestype",               {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"ligandMsaUnk",                       {"false",      "false",         "true",     "false",        "true",         "false",      "false",           "false",           "false"}},
     {"proteinOnlyMsa",                     {"false",      "false",         "true",     "true",         "true",         "false",      "false",           "false",           "false"}},
     {"zeroDeletions",                      {"false",      "false",         "true",     "false",        "false",        "false",      "false",           "false",           "false"}},

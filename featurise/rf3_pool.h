@@ -172,12 +172,28 @@ inline std::vector<Rf3Msa> rf3JoinByTaxId(const std::vector<Rf3Msa>& msas) {
   return result;
 }
 
+// each fold chain's modifications as an entity key: (position, code) pairs in position order
+template <class Mods>
+inline std::vector<std::string> rf3ModificationKeys(const Mods& modifications, size_t chains) {
+  std::vector<std::vector<std::pair<int, std::string>>> per(chains);
+  for (auto& m : modifications)
+    if (m.chain >= 0 && (size_t)m.chain < chains) per[m.chain].push_back({m.position, m.component.code});
+  std::vector<std::string> out(chains);
+  for (size_t c = 0; c < chains; ++c) {
+    std::sort(per[c].begin(), per[c].end());
+    for (auto& [position, code] : per[c]) out[c] += std::to_string(position) + ":" + code + ";";
+  }
+  return out;
+}
+
 // replaces the batch's MSA with RoseTTAFold3's (b.msaPaired, packed with the rows); `paired`/`unpaired` one per fold
-// chain. False, the batch untouched, when no protein or RNA chain has an alignment
+// chain. False, the batch untouched, when no protein or RNA chain has an alignment. `modified` is each fold chain's
+// modifications, written as a key (rf3ModificationKeys)
 inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, const std::vector<std::string>& kinds,
-                        const std::vector<std::string>& paired, const std::vector<std::string>& unpaired) {
+                        const std::vector<std::string>& paired, const std::vector<std::string>& unpaired,
+                        const std::vector<std::string>& modified) {
   const int T = b.tokens;
-  std::vector<std::tuple<std::string, std::string, std::string>> keys;
+  std::vector<std::tuple<std::string, std::string, std::string, std::string, std::string>> keys;
   std::vector<Rf3Msa> entities;
   std::map<int, int> chainEntity;                     // fold chain -> entity
   for (size_t c = 0; c < sequences.size(); ++c) {
@@ -185,7 +201,9 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     if (kind != "protein" && kind != "rna") continue;
     const std::string pp = c < paired.size() ? paired[c] : "", up = c < unpaired.size() ? unpaired[c] : "";
     if (chaiFasta(pp).size() < 2 && chaiFasta(up).size() < 2) continue;
-    auto key = std::make_tuple(sequences[c], pp, up);
+    // (atomworks' entity is the chain's residue NAMES: a copy carrying a modified residue is an entity of its own,
+    // which pairs with its unmodified copies, and a protein never shares one with an RNA chain of the same letters)
+    auto key = std::make_tuple(kind, sequences[c], c < modified.size() ? modified[c] : std::string(), pp, up);
     auto it = std::find(keys.begin(), keys.end(), key);
     if (it == keys.end()) { keys.push_back(key); entities.push_back(rf3EntityMsa(pp, up, sequences[c], kind == "rna")); it = keys.end() - 1; }
     chainEntity[(int)c] = (int)(it - keys.begin());

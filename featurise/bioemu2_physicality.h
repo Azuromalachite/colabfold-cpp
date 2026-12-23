@@ -62,7 +62,8 @@ template<class Numbering> inline Json metadata(const Features& f,const Job& job,
   }
   field(out,"atomKeys")=keys;
   std::vector<Pair> declared;
-  for(const auto& [a,b]:job.bonds) declared.push_back({index.at({a.chain,a.residue,a.atom}),index.at({b.chain,b.residue,b.atom})});
+  for(const auto* list:{&job.bonds,&job.coordination})   // (every declared bond, as colabfold-jax's bioemu2_physicality reads bonded_atom_pairs)
+    for(const auto& [a,b]:*list) declared.push_back({index.at({a.chain,a.residue,a.atom}),index.at({b.chain,b.residue,b.atom})});
   field(out,"declared")=pairs(declared);
   return out;
 }

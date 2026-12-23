@@ -268,8 +268,13 @@ class Af3BondPolicyTest(unittest.TestCase):
         for atoms in [('N', 'C'), ('N', 'N'), ('C', 'C')]:
             job = request(atoms=atoms, topology=True)
             if atoms == ('N', 'C'):
+                # (a metalc bond is no link: colabfold-jax leaves it out of covalent_bond_pairs and the covale-only
+                # gathers, so it is the job without the bond)
                 job['bondedAtomTypes'] = ['metalc']
-                self.export(job, 'openbind0', 'does not yet encode coordination bonds')
+                plain = request(atoms=atoms, topology=True)
+                for key in ('bondedAtomPairs', 'bondedAtomTypes', 'bondedAtomOrders'):
+                    plain.pop(key, None)
+                self.assertEqual(self.export(job, 'openbind0'), self.export(plain, 'openbind0'))
             else:
                 self.export(job, 'openbind0', 'both endpoints must be atomized')
         self.edge(self.export(request(atoms=('N', 'C')), 'openbind0'), 0)

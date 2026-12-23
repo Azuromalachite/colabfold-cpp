@@ -36,7 +36,12 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
   if (topology && topology->kind != Json::Bool) throw std::runtime_error("_bondsAreTopology must be boolean");
   const bool isTopology = topology && topology->b;
   const Json *pairs = job.get("bondedAtomPairs"), *orders = job.get("bondedAtomOrders"), *types = job.get("bondedAtomTypes");
-  const size_t count = Json::absent(pairs) ? 0 : pairs->a.size();
+  // (a metalc pair is not among the expanded bonds - Expanded::coordinationBonds, which ESMFold2 leaves out as
+  // colabfold-jax's restraint pairs do - so the metadata is read over the others, in order)
+  std::vector<size_t> covalent;
+  for (size_t i = 0; !Json::absent(pairs) && i < pairs->a.size(); ++i)
+    if (Json::absent(types) || jsString(&types->a[i]) != "metalc") covalent.push_back(i);
+  const size_t count = covalent.size();
   if (count > request.bonds.size()) throw std::runtime_error("Topology bond metadata exceeds the expanded bond graph");
   // jobFromJson already validates typed-bond metadata.
   auto letter = [&](const BondEnd& e) {
@@ -51,9 +56,10 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
   for (size_t i = 0; i < request.bonds.size(); ++i) {
     const auto& bond = request.bonds[i];
     if (i < count) {
-      const std::string kind = Json::absent(types) ? "covale" : jsString(&types->a[i]);
-      if (kind != "covale" && kind != "disulf") throw std::runtime_error("ESMFold2 native export does not support coordination bonds");
-      const bool single = !Json::absent(orders) && jsString(&orders->a[i]) == "sing" && kind == "covale";
+      const std::string kind = Json::absent(types) ? "covale" : jsString(&types->a[covalent[i]]);
+      std::string order = Json::absent(orders) ? std::string() : jsString(&orders->a[covalent[i]]);
+      for (auto& c : order) c = (char)std::tolower((unsigned char)c);
+      const bool single = order == "sing" && kind == "covale";
       const auto &a = bond.from, &b = bond.to;
       if (isTopology && single && a.asym == b.asym && letter(a) && letter(b) && a.hasAtom && b.hasAtom &&
           implicitBackboneLink(request.chainKinds[a.asym], letter(a), letter(b), modified(a), modified(b),
@@ -149,12 +155,14 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
   if (haveJob) o.bonds = declaredBonds;
+  if (haveJob) o.coordinationBonds = request.coordinationBonds;   // (resolved, refused like a bond, read by no feature)
   // featuriseForEsmfold2: AF3's featuriser with no terminal atoms, symmetric bonds and an atomised residue bonded in
   o.terminalAtoms = 1;
   o.symmetriseBonds = true;
   o.declaredPolymerBonds = 1;        // (esm's compute_token_bonds adds every declared bond, polymer-polymer too)
   o.keepLigandLeavingAtoms = true;   // (featuriseForEsmfold2: an unbonded glycan keeps its O1)
-  o.declaredBondLeavingAtoms = true; // (...and the leaving group at a declared bond goes)
+  o.declaredBondLeavingAtoms = true; // (...and a ligand chain named by a declared bond drops EVERY CCD leaving atom:
+  o.bondedLigandLeavingAll = true;   //  esm prepare_input tokenize_ligand_ccd, has_covalent_bond - CAC keeps AS C1 C2)
   o.modifiedTerminalLast = true;     // (a modified residue's leaving atoms kept only as the chain's last)
   o.atomizedBackboneBonds = 3;       // (esm links an atomised amino acid to its neighbours, not an atomised nucleotide)
   o.esmfold2Conformers = true;      // (every standard residue on biohub's ccd.pkl Computed conformer, raw)
