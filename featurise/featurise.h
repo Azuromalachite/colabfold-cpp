@@ -36,6 +36,19 @@ inline int residueNameRestype(const std::string& code) {
   return code == "N" ? nucleicAatypeFor("rna", 'N') : code == "DN" ? nucleicAatypeFor("dna", 'N') : UNK_AATYPE;
 }
 
+// Chai-lab v0.6.1 get_restype uses RX/DX only for codes that Gemmi
+// recognises as nucleic acids. All other modified bases get X (20).
+// Generated with gemmi 0.6.7 find_tabulated_residue(code).is_nucleic_acid()
+// over all one- to three-character alphanumeric CCD codes.
+inline bool chaiNucleic(const std::string& code) {
+  static const std::set<std::string> bases = {
+      "1MA", "1MG", "2MA", "2MG", "3DR", "4OC", "4SU", "5BU", "5CM", "5MU", "6MZ", "7MG", "8OG",
+      "A", "BRU", "C", "CBR", "CCC", "DA", "DC", "DG", "DI", "DN", "DOC", "DT", "DU", "G", "H2U", "I",
+      "M2G", "MA6", "MIA", "N", "OMC", "OMG", "OMU", "PSU", "U", "UR3",
+  };
+  return bases.count(code) != 0;
+}
+
 struct Gather { std::vector<int> indices; std::vector<float> mask; int count = 0; };
 inline Gather gather(int count) { Gather g; g.indices.assign(count, 0); g.mask.assign(count, 0); g.count = count; return g; }
 
@@ -98,7 +111,7 @@ struct FeaturiseOptions {
   bool queryOnce = false;                         // dedupeSelfMsa true: an MSA that is all the query, one row (featurise.js)
   bool nativeNonproteinMsa = false;               // opendde, protenix: a ligand UNK in the MSA and profile, a nucleic chain's gap rows its query
   bool atomizedElementNames = false, atomizedUnknownMsa = false;
-  int atomizedUnknownRestype = 0;                 // 0 false, 1 an amino acid's, 2 "nucleic" (a base's too), 3 "chai" (a base's 30), 4 "aatype" (2 on the restype alone)
+  int atomizedUnknownRestype = 0;                 // 0 false, 1 an amino acid's, 2 "nucleic" (a base's too), 3 "chai" (tabulated bases use 30), 4 "aatype" (2 on the restype alone)
   int atomizedBackboneBonds = 0;                  // 0 none, 1 to every neighbour, 2 between two atomised residues alone, 3 as 1 in proteins alone
   bool modifiedAsOneToken = false;
   bool wideTokens = false;                        // ...in more than DENSE slots where it needs them (--wide-tokens)
@@ -879,7 +892,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
                       : o.ccdRestype ? ccdRestype(M)
                       : o.modifiedProteinLetter ? proteinLetterAatype(M.oneLetter)
                       : o.atomizedUnknownRestype == 2 || o.atomizedUnknownRestype == 4 || ((o.atomizedUnknownRestype == 1 || o.atomizedUnknownRestype == 3) && R.kind == "protein") ? UNK_AATYPE
-                      : o.atomizedUnknownRestype == 3 ? 30 : parentAatype(R.kind, R.code),
+                      : o.atomizedUnknownRestype == 3 ? (chaiNucleic(M.code) ? 30 : UNK_AATYPE) : parentAatype(R.kind, R.code),
                number, asym, entity, sym, residue);
       int flat = token * DENSE;
       setAtom(flat, s.element, s.charge, s.x, s.y, s.z);

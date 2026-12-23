@@ -759,10 +759,25 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
       g.unitVector[pair * 3 + 2] = (float)((z / norm) * backbone);
     }
   if (chai) {
+    // chai-lab 0.6.1 TemplateHit.indices_query includes internal gaps and
+    // trims the ends. LoadedTemplate gives a missing beta within that span
+    // distance 100 (class 37). align_2d leaves each flank at zero.
+    const auto covered = coverageOf(t, tokens);
+    std::vector<bool> aligned(tokens);
+    for (int i = 0; i < tokens; ++i) {
+      bool left = false, right = false;
+      for (int j = 0; j < tokens; ++j) {
+        if (!covered[j] || !multichain[(size_t)i * tokens + j]) continue;
+        left |= j <= i;
+        right |= j >= i;
+      }
+      aligned[i] = left && right;
+    }
     for (int i = 0; i < tokens; ++i)
       for (int j = 0; j < tokens; ++j) {
         size_t pair = (size_t)i * tokens + j;
-        int cls = 38;
+        // TemplateDistogramGenerator reserves 38 for different chains.
+        int cls = !multichain[pair] ? 38 : (aligned[i] && aligned[j] ? 37 : 0);
         if (g.pseudoBetaMask2d[pair] > 0) {
           double sq = 1e-10;
           for (int k = 0; k < 3; ++k) { double d = (double)beta[i * 3 + k] - beta[j * 3 + k]; sq += d * d; }
