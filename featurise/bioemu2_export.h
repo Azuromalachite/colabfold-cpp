@@ -32,33 +32,26 @@ namespace bioemu2x {
 
 // splitA3mByChains (shared/bioemu2/inputs.js)
 inline std::vector<std::string> splitA3mByChains(const std::string& a3m, const std::vector<int>& lengths) {
-  std::vector<std::vector<std::string>> out(lengths.size());
-  std::string header;
-  bool hasHeader = false;
-  for (auto& raw : splitLines(a3m)) {
-    std::string line = trimWs(raw);
-    if (line.empty()) continue;
-    if (line[0] == '>') { header = line; hasHeader = true; continue; }
-    if (line[0] == '#') continue;
-    std::vector<std::string> pieces(lengths.size());
+  std::vector<std::string> texts(lengths.size());
+  if (lengths.empty()) return texts;
+  size_t used = 0;
+  bioemu2::detail::forEachA3mRecord(a3m, [&](const std::string& header, const std::string& row) {
+    for (auto& text : texts) text += header + "\n";
     size_t chain = 0;
     int column = 0;
-    for (char c : line) {
-      bool insertion = c >= 'a' && c <= 'z';
-      if (!insertion) {
+    for (char c : row) {
+      if (!bioemu2::detail::a3mInsertion(c)) {
         while (chain < lengths.size() - 1 && column >= lengths[chain]) { chain += 1; column = 0; }
         column += 1;
       }
-      pieces[chain] += c;
+      texts[chain] += c;
     }
-    for (size_t at = 0; at < pieces.size(); ++at) out[at].push_back((hasHeader ? header : ">row") + "\n" + pieces[at]);
-  }
-  std::vector<std::string> texts;
-  for (auto& rows : out) {
-    std::string t;
-    for (size_t i = 0; i < rows.size(); ++i) t += (i ? "\n" : "") + rows[i];
-    texts.push_back(t + "\n");
-  }
+    for (auto& text : texts) text += '\n';
+    used = std::max(used, chain + 1);
+  });
+  // A one-copy homomer omits whole chains. A missing piece in just one
+  // record must remain an empty row so it fails the width check.
+  for (size_t i = used; i < texts.size(); ++i) texts[i].clear();
   return texts;
 }
 

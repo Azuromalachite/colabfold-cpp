@@ -9,6 +9,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ccd.h"
@@ -438,35 +439,60 @@ struct Features {
 };
 
 namespace detail {
-inline std::vector<std::string> a3mRows(const std::string& a3m) {
-  std::vector<std::string> out;
-  for (auto& line : splitLines(trimWs(a3m))) {
-    std::string l = trimWs(line);
-    if (l.empty() || l[0] == '>' || l[0] == '#') continue;
-    out.push_back(l);
+// Join before either encoding or splitting a merged alignment into chains. Keep
+// the historical one-row-per-line interpretation for input without headers.
+template <typename Emit>
+inline void forEachA3mRecord(const std::string& a3m, Emit emit) {
+  std::string header, row;
+  for (const auto& raw : splitLines(a3m)) {
+    auto line = trimWs(raw);
+    if (line.empty() || line[0] == '#') continue;
+    if (line[0] == '>') {
+      if (!header.empty()) emit(header, row);
+      header = std::move(line);
+      row.clear();
+    } else if (header.empty()) emit(">row", line);
+    else row += line;
   }
+  if (!header.empty()) emit(header, row);
+}
+inline bool a3mInsertion(char c) { return c >= 'a' && c <= 'z'; }
+inline void checkRowWidth(const Chain& chain, size_t row, size_t width) {
+  if (width != chain.sequence.size())
+    throw std::runtime_error("BioEmu2: MSA of chain " + chain.id + " row " + std::to_string(row)
+                             + " has aligned length " + std::to_string(width) + ", expected "
+                             + std::to_string(chain.sequence.size()));
+}
+inline std::vector<std::string> a3mRows(const std::string& a3m, const Chain* chain = nullptr) {
+  std::vector<std::string> out;
+  forEachA3mRecord(a3m, [&](const std::string&, const std::string& row) {
+    // Check input row numbers before pairing and depth limits drop or reorder rows.
+    if (chain) checkRowWidth(*chain, out.size() + 1, row.size() - std::count_if(row.begin(), row.end(), a3mInsertion));
+    out.push_back(row);
+  });
   return out;
 }
 inline std::string queryOf(const std::string& row) {
   std::string out;
-  for (char c : row) if (!(c >= 'a' && c <= 'z') && c != '-' && c != '.') out += c;
+  for (char c : row) if (!a3mInsertion(c) && c != '-' && c != '.') out += c;
   return upper(out);
 }
 inline std::string noGaps(std::string s) { s.erase(std::remove(s.begin(), s.end(), '-'), s.end()); return s; }
 struct Row { std::vector<int> res; std::map<int, int> dels; };
-inline std::vector<Row> encodeRows(const std::vector<std::string>& rows) {
+inline std::vector<Row> encodeRows(const std::vector<std::string>& rows, const Chain& chain) {
   std::vector<Row> out;
   for (auto& row : rows) {
     Row r;
     int count = 0;
     for (char c : row) {
-      if (c != '-' && c >= 'a' && c <= 'z') { count += 1; continue; }
+      if (a3mInsertion(c)) { count += 1; continue; }
       if (count) { r.dels[(int)r.res.size()] = count; count = 0; }
       int code = protCode(c);
       if (code < 0) throw std::runtime_error(std::string("BioEmu2: ") + c + " is not an MSA residue");
       r.res.push_back(code);
     }
-    out.push_back(r);
+    checkRowWidth(chain, out.size() + 1, r.res.size());
+    out.push_back(std::move(r));
   }
   return out;
 }
@@ -482,10 +508,11 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
   for (int i : protein) seqs[i] = info[i].payload;
   auto isProtein = [&](int c) { return std::find(protein.begin(), protein.end(), c) != protein.end(); };
   auto unpairedRows = [&](int i) {
-    std::vector<std::string> rows = info[i].chain.hasUnpaired && !info[i].chain.unpairedMsa.empty() ? a3mRows(info[i].chain.unpairedMsa)
-                                                                                                    : std::vector<std::string>();
+    const auto& chain = info[i].chain;
+    std::vector<std::string> rows;
+    if (chain.hasUnpaired && !chain.unpairedMsa.empty()) rows = a3mRows(chain.unpairedMsa, &chain);
     if (rows.empty()) rows = {seqs[i]};
-    if (queryOf(rows[0]) != upper(seqs[i])) throw std::runtime_error("MSA query of chain " + info[i].chain.id + " is not its sequence");
+    if (queryOf(rows[0]) != upper(seqs[i])) throw std::runtime_error("MSA query of chain " + chain.id + " is not its sequence");
     return rows;
   };
   std::set<std::string> distinct;
@@ -499,9 +526,10 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     std::map<int, std::vector<std::string>> pairedRows, unpaired;
     int depth = maxSeqs - 1;
     for (int i : protein) {
+      const auto& chain = info[i].chain;
       std::vector<std::string> kept;
-      if (info[i].chain.hasPaired && !info[i].chain.pairedMsa.empty()) {
-        auto rows = a3mRows(info[i].chain.pairedMsa);
+      if (chain.hasPaired && !chain.pairedMsa.empty()) {
+        auto rows = a3mRows(chain.pairedMsa, &chain);
         if ((int)rows.size() > MAX_PAIRED_SEQS + 1) rows.resize(MAX_PAIRED_SEQS + 1);
         for (size_t k = 1; k < rows.size(); ++k) if (!noGaps(rows[k]).empty()) kept.push_back(rows[k]);
         if ((int)kept.size() > MAX_PAIRED_SEQS) kept.resize(MAX_PAIRED_SEQS);
@@ -519,7 +547,7 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
       int start = !u.empty() && upper(noGaps(u[0])) == upper(seqs[i]) ? 1 : 0;
       int take = maxSeqs - (int)combined.size();
       for (int k = start; k < (int)u.size() && k < start + take; ++k) combined.push_back(u[k]);
-      msas[i] = encodeRows(combined);
+      msas[i] = encodeRows(combined, info[i].chain);
     }
     pairing.push_back(all(0));
     isPaired.push_back(all(1));
@@ -541,9 +569,12 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     }
   } else {
     for (int i : protein) {
+      const auto& chain = info[i].chain;
+      // Only heteromers consume paired hits, but supplied alignments still need valid widths.
+      if (chain.hasPaired && !chain.pairedMsa.empty()) a3mRows(chain.pairedMsa, &chain);
       auto rows = unpairedRows(i);
       if ((int)rows.size() > maxSeqs) rows.resize(maxSeqs);
-      msas[i] = encodeRows(rows);
+      msas[i] = encodeRows(rows, chain);
     }
     bool homomeric = distinct.size() == 1 && protein.size() > 1;
     int nSeqs = 1;
