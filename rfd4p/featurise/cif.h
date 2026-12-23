@@ -200,6 +200,13 @@ inline Block parseBlock(const string& text) {
     }
     ++i;
   }
+  // Validate the original tokens, even if an incomplete loop consumed a header as a value.
+  bool seenData = false;
+  for (const Token& t : tokens) {
+    if (t.quoted || t.value.size() < 5 || t.value[4] != '_' || links::upper(t.value.substr(0, 5)) != "DATA_") continue;
+    if (seenData) links::refuse("multiple data_ blocks: split the mmCIF before reading a single structure");
+    seenData = true;
+  }
   return block;
 }
 

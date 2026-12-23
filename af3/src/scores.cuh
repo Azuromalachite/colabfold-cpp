@@ -395,7 +395,13 @@ inline int scorePdbMain(const std::string& path) {
   std::ifstream in(path);
   if (!in) { fprintf(stderr, "cannot read %s\n", path.c_str()); return 1; }
   std::vector<float> x;
-  std::vector<ScoreAtom> atoms = pdbAtoms(in, &x);
+  std::vector<ScoreAtom> atoms;
+  try {
+    atoms = pdbAtoms(in, &x, true);
+  } catch (const std::runtime_error& e) {
+    fprintf(stderr, "%s: %s\n", path.c_str(), e.what());
+    return 1;
+  }
   std::vector<ScoreChain> chains = scoreChains(atoms);
   printf("%s: fraction_disordered %.6f  has_clash %d\n", path.c_str(), fractionDisordered(atoms, chains, x.data()),
          (int)hasClash(atoms, chains, x.data()));

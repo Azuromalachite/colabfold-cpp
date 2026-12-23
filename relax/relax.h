@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -28,7 +29,12 @@ inline std::string trim(const std::string& s) { size_t a = s.find_first_not_of('
 
 inline Structure readPdb(const std::string& text) {
     Structure s; std::istringstream in(text); std::string l; std::string lastChain = "\x01", lastRes = "";
+    bool seenModel = false;
     while (std::getline(in, l)) {
+        if (l.compare(0, 6, "MODEL ") == 0) {
+            if (seenModel) throw std::runtime_error("multiple MODEL records: split the PDB before relaxation");
+            seenModel = true;
+        }
         if (l.compare(0, 4, "ATOM") != 0 && l.compare(0, 6, "HETATM") != 0) { if (l.compare(0, 3, "TER") == 0) lastChain = "\x01"; continue; }
         if (l.size() < 54) fail("a short ATOM record: " + l);
         Atom a; a.name = trim(l.substr(12, 4));
