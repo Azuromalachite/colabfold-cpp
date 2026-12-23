@@ -799,8 +799,11 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     const PortSpec& p = *spec;
     std::thread reporter;
     // (a job the server never sees would leave the reporter, or the server itself, waiting for ever)
-    auto hand = [console](const std::string& base) {
-      if (rename((base + ".tmp").c_str(), (base + ".job").c_str()) == 0) return;
+    auto hand = [console](const std::string& base, const std::string& text) {
+      try {
+        writeText(base + ".tmp", text);
+        if (rename((base + ".tmp").c_str(), (base + ".job").c_str()) == 0) return;
+      } catch (const std::exception&) {}
       fprintf(console, "Error: cannot write %s.job: %s\n", base.c_str(), strerror(errno)); fflush(console); fflush(stderr); _exit(1);
     };
     auto jobPath = [&serve](size_t k) { char id[16]; snprintf(id, sizeof id, "%06zu", k); return serve + "/" + id; };
@@ -847,14 +850,12 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       }
       std::string text = dir + "\n--out=" + lines[k].out + "\n";
       for (auto& f : job) text += f + "\n";
-      writeText(base + ".tmp", text);
-      hand(base);
+      hand(base, text);
     }
     reporter.join();
     FEATURISED = true;
     BATCH_REPORTED = true;
-    writeText(serve + "/zzzzzz.tmp", "quit\n");     // (after every job's: the server takes jobs in name order)
-    hand(serve + "/zzzzzz");
+    hand(serve + "/zzzzzz", "quit\n");     // (after every job's: the server takes jobs in name order)
   }).detach();
   std::vector<std::string> a = {argv0, "-"};
   for (auto& f : serverArgs) a.push_back(f);

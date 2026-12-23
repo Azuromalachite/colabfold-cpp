@@ -46,8 +46,8 @@ namespace lf {
 inline void writeText(const std::string& path, const std::string& text) {
   FILE* f = fopen(path.c_str(), "wb");
   if (!f) throw std::runtime_error("cannot write " + path);
-  fwrite(text.data(), 1, text.size(), f);
-  fclose(f);
+  const bool whole = fwrite(text.data(), 1, text.size(), f) == text.size();
+  if (fclose(f) != 0 || !whole) throw std::runtime_error("cannot write " + path);      // (a full disk shows at the close)
 }
 
 // --pair-by=species|taxid with one --a3m a chain: AlphaFold-Multimer's pairing (species_pairing.h) builds each chain's
