@@ -7,21 +7,30 @@
 #pragma once
 #include "relax_backend.h"   // (the backend's: README.md, "A backend")
 #include "lbfgs/lbfgs.h"
+#include <cmath>
+#include <limits>
 
 namespace omm_relax {
 
 // the constraints made to hold, |r - d| / d < tol, by SHAKE (mass-weighted along the bonds as they are)
 inline void applyConstraints(const System& S, std::vector<double>& x, double tol) {
+    for (double v : x) if (!std::isfinite(v)) fail("non-finite coordinate before SHAKE");
     const std::vector<double> ref = x;
     for (int it = 0; it < 1000; it++) {
         double worst = 0;
         for (const Constraint& c : S.cons) {
             double d[3], r[3], r2 = 0, dot = 0;
             for (int m = 0; m < 3; m++) { d[m] = x[3 * c.i + m] - x[3 * c.j + m]; r[m] = ref[3 * c.i + m] - ref[3 * c.j + m]; r2 += d[m] * d[m]; }
-            worst = std::max(worst, std::fabs(std::sqrt(r2) - c.d) / c.d);
+            const double err = std::fabs(std::sqrt(r2) - c.d) / c.d;
             for (int m = 0; m < 3; m++) dot += d[m] * r[m];
+            if (!std::isfinite(r2) || !std::isfinite(dot) || !std::isfinite(err) || dot == 0)
+                fail("non-finite or singular constraint in SHAKE");
+            worst = std::max(worst, err);
             const double wi = 1 / S.mass[c.i], wj = 1 / S.mass[c.j], g = (c.d * c.d - r2) / (2 * (wi + wj) * dot);
-            for (int m = 0; m < 3; m++) { x[3 * c.i + m] += g * wi * r[m]; x[3 * c.j + m] -= g * wj * r[m]; }
+            for (int m = 0; m < 3; m++) {
+                x[3 * c.i + m] += g * wi * r[m]; x[3 * c.j + m] -= g * wj * r[m];
+                if (!std::isfinite(x[3 * c.i + m]) || !std::isfinite(x[3 * c.j + m])) fail("non-finite coordinate in SHAKE update");
+            }
         }
         if (worst < tol) return;
     }
@@ -29,7 +38,17 @@ inline void applyConstraints(const System& S, std::vector<double>& x, double tol
 }
 inline double constraintError(const System& S, const double* x) {
     double worst = 0;
-    for (const Constraint& c : S.cons) { double r2 = 0; for (int m = 0; m < 3; m++) r2 += std::pow(x[3 * c.i + m] - x[3 * c.j + m], 2); worst = std::max(worst, std::fabs(std::sqrt(r2) - c.d) / c.d); }
+    for (const Constraint& c : S.cons) {
+        double r2 = 0;
+        for (int m = 0; m < 3; m++) {
+            const double a = x[3 * c.i + m], b = x[3 * c.j + m];
+            if (!std::isfinite(a) || !std::isfinite(b)) return std::numeric_limits<double>::quiet_NaN();
+            r2 += std::pow(a - b, 2);
+        }
+        const double err = std::fabs(std::sqrt(r2) - c.d) / c.d;
+        if (!std::isfinite(err)) return std::numeric_limits<double>::quiet_NaN();
+        worst = std::max(worst, err);
+    }
     return worst;
 }
 
@@ -39,13 +58,17 @@ inline void minimize(const System& S, DeviceSystem& G, std::vector<double>& x, d
     applyConstraints(S, x, workingTol);
     const std::vector<double> initial = x;
     double norm = 0; for (double v : x) norm += v * v; norm /= n; norm = norm < 1 ? 1 : std::sqrt(norm);
+    if (!std::isfinite(norm)) fail("non-finite initial position norm in minimize");
     DeviceLbfgs lb(G);   // (the positions on the device throughout; back to the host after each pass for the constraints' test)
     G.putX(x.data());
     double prev1 = 1e10, prev2 = 1e10;
     while (true) {
         G.setConstraintK(k); st.status = lb.run(tolerance / norm, maxIterations, st.evaluations); st.passes++;
         G.getX(x.data());
+        if (st.status == LBFGSERR_UNKNOWNERROR) fail("non-finite energy or gradient in minimize");
+        for (double v : x) if (!std::isfinite(v)) fail("non-finite coordinate after L-BFGS in minimize");
         const double err = constraintError(S, x.data());
+        if (!std::isfinite(err)) fail("non-finite constraint error in minimize");
         if (err <= workingTol) break;
         if (err >= prev2) break;
         prev2 = prev1; prev1 = err; k *= 10;

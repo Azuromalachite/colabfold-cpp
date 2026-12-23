@@ -25,6 +25,10 @@ struct Atom { std::string name, element; double x[3]; double bfactor = 0; };
 struct Residue { std::string name, chain, id; std::vector<Atom> atoms; int find(const std::string& n) const { for (size_t k = 0; k < atoms.size(); k++) if (atoms[k].name == n) return k; return -1; } };
 struct Structure { std::vector<std::vector<Residue>> chains; };
 
+inline bool finiteCoordinates(const Atom& a) {
+    return std::isfinite(a.x[0]) && std::isfinite(a.x[1]) && std::isfinite(a.x[2]);
+}
+
 inline std::string trim(const std::string& s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' '); return a == std::string::npos ? "" : s.substr(a, b - a + 1); }
 
 inline Structure readPdb(const std::string& text) {
@@ -55,9 +59,12 @@ inline std::string writePdb(const Structure& s) {
     std::string out; char buf[128]; int serial = 1;
     for (const auto& ch : s.chains) {
         for (const Residue& R : ch) for (const Atom& a : R.atoms) {
+            const double x = a.x[0] * 10, y = a.x[1] * 10, z = a.x[2] * 10;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(a.bfactor))
+                fail("non-finite coordinate in writePdb");
             std::string an = a.name; if (an.size() < 4 && isalpha(an[0]) && a.element.size() < 2) an = " " + an;
             snprintf(buf, sizeof buf, "ATOM  %5d %-4s %3s %s%5s   %8.3f%8.3f%8.3f  1.00%6.2f          %2s  \n", serial++ % 100000, an.c_str(), R.name.c_str(), R.chain.c_str(), R.id.c_str(),
-                     a.x[0] * 10, a.x[1] * 10, a.x[2] * 10, a.bfactor, a.element.c_str());
+                     x, y, z, a.bfactor, a.element.c_str());
             out += buf;
         }
         const Residue& L = ch.back();

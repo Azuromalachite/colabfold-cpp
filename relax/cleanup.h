@@ -14,6 +14,7 @@
 #pragma once
 #include "relax_backend.h"   // (the backend's: README.md, "A backend")
 #include "lbfgs/lbfgs.h"
+#include <cmath>
 #include <random>
 #include <functional>
 
@@ -45,6 +46,8 @@ inline const std::vector<const HydrogenDef*>& hydrogensOn(const std::string& res
 inline std::string heavyVariant(const std::string& rn) { return rn == "HIS" ? "HIE" : rn; }   // (the heavy atoms and bonds are a residue's whatever its variant)
 
 inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
+    for (const auto& ch : s.chains) for (const Residue& R : ch) for (const Atom& a : R.atoms)
+        if (!finiteCoordinates(a)) fail("non-finite coordinate in cleanProtein: " + R.name + " " + R.id + " " + a.name);
     const Tables& T = tables();
     // OXT (only where it is missing: a structure that has one - a relax pass's output - keeps it where it is)
     std::vector<char> newOxt(s.chains.size(), 0);
@@ -56,9 +59,16 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         if (ca < 0 || c < 0 || o < 0) fail("residue " + R.name + " " + R.id + ": no CA, C and O to put an OXT by");
         double dco[3], dcc[3], v[3], nn = 0, dd = 0;
         for (int m = 0; m < 3; m++) { dco[m] = R.atoms[o].x[m] - R.atoms[ca].x[m]; dcc[m] = R.atoms[c].x[m] - R.atoms[ca].x[m]; nn += dcc[m] * dcc[m]; }
-        nn = std::sqrt(nn); for (int m = 0; m < 3; m++) { dcc[m] /= nn; dd += dcc[m] * dco[m]; }
+        nn = std::sqrt(nn);
+        if (!(nn > 0 && std::isfinite(nn))) fail("invalid CA-C distance for OXT placement");
+        // An exactly zero cross product can leave a small projection residual after normalizing CA-C.
+        const bool collinear = dcc[0] * dco[1] == dcc[1] * dco[0] && dcc[1] * dco[2] == dcc[2] * dco[1] &&
+                               dcc[2] * dco[0] == dcc[0] * dco[2];
+        for (int m = 0; m < 3; m++) { dcc[m] /= nn; dd += dcc[m] * dco[m]; }
         Atom a; a.name = "OXT"; a.element = "O"; a.bfactor = R.atoms[o].bfactor;
         for (int m = 0; m < 3; m++) { v[m] = dco[m] - dcc[m] * dd; a.x[m] = R.atoms[o].x[m] + 2 * v[m]; }
+        const double v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        if (collinear || !(v2 > 0 && std::isfinite(v2)) || !finiteCoordinates(a)) fail("degenerate CA-C-O geometry for OXT placement");
         R.atoms.push_back(a); info.oxt++;
     }
     // flat heavy atoms and their bonds
@@ -140,9 +150,12 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         for (int i = 0; i < nh; i++) for (int m = 0; m < 3; m++) { x[3 * i + m] = X(i)[m]; norm += X(i)[m] * X(i)[m]; }
         norm /= nh; norm = norm < 1 ? 1 : std::sqrt(norm);
         lbfgs_parameter_t prm; lbfgs_parameter_init(&prm); prm.max_iterations = 0; prm.linesearch = LBFGS_LINESEARCH_BACKTRACKING_STRONG_WOLFE; prm.epsilon = 10.0 / norm; prm.xtol = 1e-7;
-        lbfgsfloatval_t fx; lbfgs(3 * nh, x, &fx, soft, nullptr, &sd, &prm);
+        lbfgsfloatval_t fx; const int status = lbfgs(3 * nh, x, &fx, soft, nullptr, &sd, &prm);
         for (int o : oxts) for (int m = 0; m < 3; m++) X(o)[m] = x[3 * o + m];
         lbfgs_free(x);
+        if (status == LBFGSERR_UNKNOWNERROR || !std::isfinite(fx)) fail("non-finite energy or gradient in OXT minimization");
+        for (int o : oxts) for (int m = 0; m < 3; m++)
+            if (!std::isfinite(X(o)[m])) fail("non-finite OXT coordinate");
         }
         softDone:;
     }
@@ -152,12 +165,13 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         double h[3], del[3] = {0, 0, 0}, n = 0;
         for (int o : bonded[d]) for (int m = 0; m < 3; m++) del[m] += X(d)[m] - X(o)[m];
         for (int m = 0; m < 3; m++) n += del[m] * del[m]; n = std::sqrt(n);
+        if (!(n > 0)) return false;
         for (int m = 0; m < 3; m++) h[m] = X(d)[m] + 0.1 * del[m] / n;
         for (int a : acc) {
             if (flat[a].c == c && flat[a].r == r) continue;
             double da[3], dh[3], ha[3], l1 = 0, l2 = 0, l3 = 0, dt = 0;
             for (int m = 0; m < 3; m++) { da[m] = X(d)[m] - X(a)[m]; dh[m] = h[m] - X(d)[m]; ha[m] = X(a)[m] - h[m]; l1 += da[m] * da[m]; l2 += dh[m] * dh[m]; l3 += ha[m] * ha[m]; }
-            if (l1 > 0.35 * 0.35) continue;
+            if (l1 > 0.35 * 0.35 || !(l2 > 0 && l3 > 0)) continue;
             for (int m = 0; m < 3; m++) dt += dh[m] * ha[m];
             if (std::acos(std::max(-1.0, std::min(1.0, dt / std::sqrt(l2 * l3)))) < 50 * M_PI / 180) return true;
         }
@@ -197,9 +211,14 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
                     if (!bonded[old].empty()) { for (int o : bonded[old]) for (int m = 0; m < 3; m++) d[m] += X(old)[m] - X(o)[m]; }
                     else for (int m = 0; m < 3; m++) d[m] = U(rng);
                     for (int m = 0; m < 3; m++) n += d[m] * d[m]; n = std::sqrt(n);
-                    for (int m = 0; m < 3; m++) d[m] *= 0.1 / n;
+                    // If the bonds cancel, the usual three random offsets supply the direction.
+                    if (n > 0 && std::isfinite(n)) for (int m = 0; m < 3; m++) d[m] *= 0.1 / n;
                     for (int m = 0; m < 3; m++) d[m] += 0.05 * U(rng);
                     n = 0; for (int m = 0; m < 3; m++) n += d[m] * d[m]; n = std::sqrt(n);
+                    if (!(n > 0 && std::isfinite(n))) {
+                        if (n != 0) fail("non-finite hydrogen direction");
+                        d[0] = 1; d[1] = d[2] = 0; n = 1;
+                    }
                     Atom H; H.name = h.name; H.element = "H"; H.bfactor = R.atoms[a].bfactor;
                     for (int m = 0; m < 3; m++) H.x[m] = X(old)[m] + d[m] * 0.1 / n;
                     N.atoms.push_back(H); hParent.push_back({(int)pos.size(), me});
@@ -226,9 +245,12 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         std::vector<double> x(3 * na); double norm = 0;
         for (int i = 0; i < na; i++) for (int m = 0; m < 3; m++) { x[3 * i + m] = pos[i][m]; norm += pos[i][m] * pos[i][m]; }
         norm /= na; norm = norm < 1 ? 1 : std::sqrt(norm);
+        if (!std::isfinite(norm)) fail("non-finite position norm before hydrogen minimization");
         DeviceHydrogens G; G.setup(mobile, hb, ha, x);
-        DeviceLbfgs lb(G); int evals = 0; lb.run(1.0 / norm, 50, evals);   // (the fixed atoms' gradient zero: they do not move)
+        DeviceLbfgs lb(G); int evals = 0; const int status = lb.run(1.0 / norm, 50, evals);   // (the fixed atoms' gradient zero: they do not move)
         G.getX(x.data());
+        if (status == LBFGSERR_UNKNOWNERROR) fail("non-finite energy or gradient in hydrogen minimization");
+        for (double v : x) if (!std::isfinite(v)) fail("non-finite coordinate after hydrogen minimization");
         int k = 0; for (auto& ch : out.chains) for (auto& R : ch) for (auto& a : R.atoms) { if (mobile[k]) for (int m = 0; m < 3; m++) a.x[m] = x[3 * k + m]; k++; }
     }
     // chains of one residue (no template is both termini): removed, as AlphaFold's clean_structure does
