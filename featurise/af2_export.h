@@ -450,15 +450,17 @@ inline Af2Export exportAf2(const Args& args) {
       std::vector<std::string> paired, chainA3ms;
       for (size_t i = 0; i < chains.size(); ++i) paired.push_back(i < pairedPaths.size() && !pairedPaths[i].empty() ? readFile(pairedPaths[i]) : "");
       for (auto& p : paths) chainA3ms.push_back(readFile(p));
+      bool any = false;
       for (size_t i = 0; i < chains.size(); ++i) {
         validateA3mQuery(chainA3ms[i], chains[i]);
-        if (!trimWs(paired[i]).empty()) validateA3mQuery(paired[i], chains[i]);
+        if (!trimWs(paired[i]).empty()) {
+          validateA3mQuery(paired[i], chains[i]);
+          any = true;
+        }
       }
-      std::map<std::string, std::string> pairedBySequence;
-      bool any = false;
-      for (auto& t : paired) if (!trimWs(t).empty()) any = true;
-      if (any) for (size_t i = 0; i < chains.size(); ++i) pairedBySequence[chains[i]] = paired[i];
-      a3m = search::mergeSearchedChains(chains, chainA3ms, pairedBySequence, isMultimer ? "multimer" : "monomer").a3m;
+      // Explicit A3Ms belong to chain copies, even when their query sequences match.
+      a3m = search::mergeByChain(chainA3ms, isMultimer ? "multimer" : "monomer", any,
+                                 [&](size_t c) -> const std::string& { return paired[c]; }).a3m;
     } else if (!a3mPath.empty()) {
       a3m = readFile(a3mPath);
       // ColabFold's "#<lengths>\t<copies>" line is all that tells its complex's alignment from one chain's
