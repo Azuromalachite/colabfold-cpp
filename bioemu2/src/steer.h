@@ -14,6 +14,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
+#include <exception>
 #include <thread>
 #include <cmath>
 #include <cstring>
@@ -121,9 +123,19 @@ inline StepParams stepParameters(double t, const std::vector<Spec>& specs) {
     for (auto& s : specs) out.buffers[k].push_back(s.has(k) ? fr(s.params.at(k).at(t)) : std::numeric_limits<double>::quiet_NaN());
   return out;
 }
-inline std::vector<int> guidanceInterval(double t, const std::vector<Spec>& specs) {
-  std::vector<int> out;
-  for (auto& s : specs) out.push_back((int)std::trunc(s.has("guidance_interval") ? s.params.at("guidance_interval").at(t) : 1));
+inline std::vector<int> guidanceInterval(double t, const std::vector<Spec>& specs,
+                                         const StepParams* prm = nullptr, int step = 0) {
+  std::vector<int> out(specs.size());
+  for (size_t i = 0; i < specs.size(); ++i) {
+    if (prm && prm->guidance[i] == 0) continue;
+    const auto& s = specs[i];
+    const double value = s.has("guidance_interval") ? s.params.at("guidance_interval").at(t) : 1;
+    const double interval = std::trunc(value);
+    if (!std::isfinite(interval) || interval < INT_MIN || interval > INT_MAX || (prm && interval < 1))
+      throw std::runtime_error(s.kind + ": invalid guidance_interval " + std::to_string(value) +
+                               (prm ? " at step " + std::to_string(step) : "") + " (t=" + std::to_string(t) + ")");
+    out[i] = (int)interval;
+  }
   return out;
 }
 
@@ -293,20 +305,30 @@ inline void nearPairs(const double* c, const std::vector<int>& eligible, int nPa
   for (int a = 0; a < nPad; ++a) if (eligible[a]) atoms.push_back(a);
   if (atoms.empty() || !(reach > 0) || !std::isfinite(reach)) return;
   double lo[3] = {INF, INF, INF}, hi[3] = {-INF, -INF, -INF};
-  for (int a : atoms) for (int x = 0; x < 3; ++x) { lo[x] = std::min(lo[x], c[a * 3 + x]); hi[x] = std::max(hi[x], c[a * 3 + x]); }
-  long long dim[3];
-  for (int x = 0; x < 3; ++x) dim[x] = (long long)std::floor((hi[x] - lo[x]) / reach) + 1;
+  for (int a : atoms) for (int x = 0; x < 3; ++x) {
+    const double v = c[a * 3 + x];
+    if (!std::isfinite(v)) throw std::runtime_error("non-finite VDW coordinate at atom " + std::to_string(a));
+    lo[x] = std::min(lo[x], v); hi[x] = std::max(hi[x], v);
+  }
   const double reach2 = reach * reach;
   auto close = [&](int a, int b) {
     const double d0 = c[a * 3] - c[b * 3], d1 = c[a * 3 + 1] - c[b * 3 + 1], d2 = c[a * 3 + 2] - c[b * 3 + 2];
     return d0 * d0 + d1 * d1 + d2 * d2 < reach2;            // (further apart: an overlap of exactly 0)
   };
-  const long long cells = dim[0] * dim[1] * dim[2];
-  if (!std::isfinite(hi[0] - lo[0]) || cells > 8ll * (long long)atoms.size() + 4096) {
+  auto allPairs = [&] {
     // (spread out - an early sample - the grid would be mostly empty: every pair, in order)
     for (size_t i = 0; i < atoms.size(); ++i)
       for (size_t j = i + 1; j < atoms.size(); ++j) if (close(atoms[i], atoms[j])) out.push_back({atoms[i], atoms[j]});
-    return;
+  };
+  // Bound each conversion and the running product before forming the next dimension or cell count.
+  const long long limit = std::min<long long>(8ll * (long long)atoms.size() + 4096, INT_MAX - 1);
+  long long dim[3], cells = 1;
+  for (int x = 0; x < 3; ++x) {
+    const double last = std::floor((hi[x] - lo[x]) / reach);
+    if (!std::isfinite(last) || last < 0 || last >= limit) return allPairs();
+    dim[x] = (long long)last + 1;
+    if (cells > limit / dim[x]) return allPairs();
+    cells *= dim[x];
   }
   // a counting sort of the atoms by cell, ascending within each (the order the double loop meets them)
   cell.resize(atoms.size());
@@ -378,6 +400,7 @@ inline double energy(const std::string& kind, int i, const double* c, const Tabl
     const auto& eligible = same ? t.polyMask : t.interMask;
     const auto& ex = same ? t.polyEx : t.interEx;
     const double s = 1.0 - P("buffer");
+    if (std::isfinite(s) && s <= 0) return 0;  // nonnegative radii: the minimum cannot exceed any distance
     double maxR = 0;
     for (int a = 0; a < nPad; ++a) if (eligible[a]) maxR = std::max(maxR, radius[a]);
     static thread_local std::vector<std::pair<int, int>> pairs;
@@ -694,10 +717,16 @@ inline void forParticles(int P, const std::function<void(int)>& fn) {
   const int threads = std::max(1, std::min<int>(P, (int)std::thread::hardware_concurrency()));
   if (threads == 1) { for (int p = 0; p < P; ++p) fn(p); return; }
   std::vector<std::thread> pool;
+  // Report invalid coordinates on the calling thread, also for multi-particle runs.
+  std::vector<std::exception_ptr> errors(threads);
   std::atomic<int> next{0};
   for (int k = 0; k < threads; ++k)
-    pool.emplace_back([&] { for (int p; (p = next++) < P;) fn(p); });
+    pool.emplace_back([&, k] {
+      try { for (int p; (p = next++) < P;) fn(p); }
+      catch (...) { errors[k] = std::current_exception(); }
+    });
   for (auto& t : pool) t.join();
+  for (auto& e : errors) if (e) std::rethrow_exception(e);
 }
 
 // edm_steered_sampler: presets edm_gd (resamplingInterval 0) and edm_fk (3). The particles after the last step.
@@ -732,7 +761,6 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
     if (resample) uniformIndex += 1;
     const double tNorm = 1.0 - (double)(k + 1) / o.steps;
     const StepParams prm = stepParameters(tNorm, specs);
-    const std::vector<int> interval = guidanceInterval(tNorm, specs);
     draws.step(k, rot, trans, eps);
     for (int p = 0; p < P; ++p) x[p] = centreAndRotate(x[p], mask, rot[p], trans[p]);
     if (withComp) for (int p = 0; p < P; ++p) comp[p] = centreAndRotate(comp[p], mask, rot[p], trans[p]);
@@ -775,6 +803,7 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
     STEER_TIMES.energies += since(phase);
     phase = std::chrono::steady_clock::now();
     if (k < last && o.gdSteps > 0) {
+      const std::vector<int> interval = guidanceInterval(tNorm, specs, &prm, k + 1);
       Particles upd(P, std::vector<double>(n * 3, 0.0));
       std::vector<double> coef(specs.size()), at(n * 3), grad(n * 3);
       for (int gs = 0; gs < o.gdSteps; ++gs) {
