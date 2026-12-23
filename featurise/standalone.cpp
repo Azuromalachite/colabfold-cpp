@@ -3,6 +3,8 @@
 #include <sys/file.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <cerrno>
+#include <cstring>
 #include <chrono>
 #include <fstream>
 #include "run_defaults.h"
@@ -796,6 +798,11 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   std::thread([lines, extra, serve, console, model, spec] {
     const PortSpec& p = *spec;
     std::thread reporter;
+    // (a job the server never sees would leave the reporter, or the server itself, waiting for ever)
+    auto hand = [console](const std::string& base) {
+      if (rename((base + ".tmp").c_str(), (base + ".job").c_str()) == 0) return;
+      fprintf(console, "Error: cannot write %s.job: %s\n", base.c_str(), strerror(errno)); fflush(console); fflush(stderr); _exit(1);
+    };
     auto jobPath = [&serve](size_t k) { char id[16]; snprintf(id, sizeof id, "%06zu", k); return serve + "/" + id; };
     const std::string family = lf::input::canonicalFamily(p.port, model);
     reporter = std::thread([&] {
@@ -841,13 +848,13 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       std::string text = dir + "\n--out=" + lines[k].out + "\n";
       for (auto& f : job) text += f + "\n";
       writeText(base + ".tmp", text);
-      rename((base + ".tmp").c_str(), (base + ".job").c_str());
+      hand(base);
     }
     reporter.join();
     FEATURISED = true;
     BATCH_REPORTED = true;
     writeText(serve + "/zzzzzz.tmp", "quit\n");     // (after every job's: the server takes jobs in name order)
-    rename((serve + "/zzzzzz.tmp").c_str(), (serve + "/zzzzzz.job").c_str());
+    hand(serve + "/zzzzzz");
   }).detach();
   std::vector<std::string> a = {argv0, "-"};
   for (auto& f : serverArgs) a.push_back(f);
