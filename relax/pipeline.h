@@ -29,10 +29,18 @@ inline Structure heavyOnly(const Structure& s) {
 }
 inline void roundPdb(Structure& s) { for (auto& ch : s.chains) for (auto& R : ch) for (auto& a : R.atoms) for (int m = 0; m < 3; m++) a.x[m] = std::round(a.x[m] * 1e4) / 1e4; }
 
+// cleanProtein copies the prediction's heavy atoms but drops single-residue chains.
+// Read each surviving residue's own CA (or first atom) before overwriting its atoms.
+inline void setResidueBFactors(Structure& s) {
+    for (auto& ch : s.chains) for (auto& R : ch) {
+        const int ca = R.find("CA");
+        const double b = R.atoms[ca >= 0 ? ca : 0].bfactor;
+        for (auto& a : R.atoms) a.bfactor = b;
+    }
+}
+
 inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions& opt) {
     for (const auto& ch : prediction.chains) for (const Residue& R : ch) if (R.atoms.empty()) fail("residue " + R.name + " " + R.id + " has no atoms: AlphaFold's relax takes only well-defined residues");
-    // the prediction's per-residue B-factors (its CA's)
-    std::vector<double> bres; for (const auto& ch : prediction.chains) for (const Residue& R : ch) { const int k = R.find("CA"); bres.push_back(k >= 0 ? R.atoms[k].bfactor : R.atoms[0].bfactor); }
     RelaxResult out; CleanInfo ci;
     Structure clean = cleanProtein(prediction, opt.seed, ci);
     std::set<int> exclude;
@@ -57,7 +65,7 @@ inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions&
         out.excluded = exclude.size();
         if (violations > 0 && iter + 1 < opt.maxOuter) { CleanInfo c2; clean = cleanProtein(prot, ++seed, c2); }   // (fresh hydrogens, as AlphaFold places them every pass)
     }
-    { int r = 0; for (auto& ch : out.relaxed.chains) for (auto& R : ch) { for (auto& a : R.atoms) a.bfactor = bres[r]; r++; } }
+    setResidueBFactors(out.relaxed);
     return out;
 }
 
