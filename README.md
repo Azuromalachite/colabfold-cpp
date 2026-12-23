@@ -130,6 +130,14 @@ The Node command is a differential test against LocalFold's unchanged reference.
 Node 22 needs `--js-float16array`; Node 26 and newer need no such flag. The native
 production path does not require Node.
 
+Boltz-2's `--affinity=<chain>` selects a ligand by its output chain id. The id must match exactly and name a single
+ligand. Chains appended with `--ligands` or `--smiles` use their position in the full chain list (A, B, ..., AA).
+This offline test checks binder selection in both passes.
+
+```sh
+c++ -std=c++17 -O2 -pthread featurise/boltz_affinity_chain_test.cpp -o boltz_affinity_chain_test
+./boltz_affinity_chain_test
+```
 
 ## Working on it from a port
 

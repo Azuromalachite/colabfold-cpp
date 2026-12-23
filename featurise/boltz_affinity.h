@@ -6,7 +6,7 @@
 // (process_msa_features(max_seqs=1, affinity=True): a one-hot, the deletion mean zero).
 //
 //   --affinity-coords=<file>  the first fold's best sample, float32 tokens x dense x 3 (the port writes it)
-//   --affinity-binder=<chain> the binder, by the chain the output structure names (A, B, ..., AA): a ligand
+//   --affinity-binder=<chain> the binder, by its chain id in the output structure: a ligand
 //
 // The crop is AffinityCropper.crop on this featuriser's own tokens (each token's centre atom - CA, C1', a ligand's
 // atom - from those coordinates), applied to the Batch before any family's MSA rows are built, so Boltz-2's pool is
@@ -21,17 +21,23 @@
 #include <vector>
 
 #include "featurise.h"
+#include "../structure.h"
 
 namespace lf {
 
-inline int affinityChainAsym(const std::string& letters) {   // A -> 1, Z -> 26, AA -> 27 (the output's chain names)
-  if (letters.empty()) throw std::runtime_error("--affinity-binder names no chain");
-  int total = 0;
-  for (char c : letters) {
-    if (c < 'A' || c > 'Z') throw std::runtime_error("--affinity-binder=" + letters + ": a chain is named by capital letters");
-    total = total * 26 + (c - 64);
+// Use this input's ids: the thread's chainNames() may still hold a previous fold. A ligand appended on
+// the command line takes its positional label even when a chain in the job already has that name.
+inline int affinityChainAsym(const std::string& chain, const std::vector<std::string>& ids, int polymers, int ligands) {
+  int found = 0;
+  for (int asym = 1; asym <= polymers + ligands; ++asym) {
+    if (outputChainLabel(asym, ids) != chain) continue;
+    if (found) throw std::runtime_error("affinity: ambiguous binder chain " + chain + " (asym " +
+                                        std::to_string(found) + " and " + std::to_string(asym) + ")");
+    found = asym;
   }
-  return total;
+  if (!found) throw std::runtime_error("affinity: unknown binder chain " + chain);
+  if (found <= polymers) throw std::runtime_error("affinity: binder chain " + chain + " is a polymer, expected a ligand");
+  return found;
 }
 
 inline std::string atomNameAt(const Batch& b, size_t flat) {
