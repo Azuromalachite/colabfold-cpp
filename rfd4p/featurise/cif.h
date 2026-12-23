@@ -11,14 +11,18 @@
 // plausible is the worst kind: a mis-parsed occupancy or a dropped annotation reaches the model as
 // a number rather than as an error.
 #pragma once
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "tables.inc"
 #include "links.h"
@@ -34,6 +38,11 @@ struct Token {
   string value;
   bool quoted = false;
 };
+
+inline string asciiLower(string s) {
+  for (char& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+  return s;
+}
 
 /**
  * mmCIF's lexical rules, which are not a shell's:
@@ -100,7 +109,14 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
       if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#') break;
       ++j;
     }
-    out.push_back({text.substr(i, j - i), false});
+    // Only unquoted control words are reserved. Keep block/frame identifiers and values intact.
+    string word = text.substr(i, j - i);
+    if (word.size() >= 5 && word[4] == '_') {
+      const string prefix = asciiLower(word.substr(0, 5));
+      if (prefix == "data_" || prefix == "save_" ||
+          (word.size() == 5 && (prefix == "loop_" || prefix == "stop_"))) word.replace(0, 5, prefix);
+    } else if (word.size() == 7 && asciiLower(word) == "global_") word = "global_";
+    out.push_back({std::move(word), false});
     i = j;
   }
   return out;
@@ -109,19 +125,49 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
 /** `block[category][column]` -> the column's values, a single-valued item being a column of one. */
 using Block = std::map<string, std::map<string, vector<string>>>;
 
+// Fold at the text boundary. Keep the existing spelling of keys shared with BinaryCIF,
+// the raw structure builder, the CCD reader and the case-sensitive annotation registry.
+inline string dataName(const string& name) {
+  static const auto canonical = [] {
+    std::map<string, string> keys;
+    auto add = [&](const string& key) { keys[asciiLower(key)] = key; };
+    for (const char* key : {"group_PDB", "pdbx_PDB_model_num", "pdbx_PDB_ins_code", "B_iso_or_equiv",
+                            "Cartn_x", "Cartn_y", "Cartn_z", "database_PDB_rev",
+                            "model_Cartn_x", "model_Cartn_y", "model_Cartn_z",
+                            "pdbx_model_Cartn_x_ideal", "pdbx_model_Cartn_y_ideal", "pdbx_model_Cartn_z_ideal"})
+      add(key);
+    for (const auto& entry : tables::ANNOTATIONS_1BODY) add(entry.first);
+    for (const char* residue : tables::STANDARD_POLYMER_RESIDUES) {
+      add(string("condition_sequence-probability-") + residue + "_1_residue");
+      add(string("mask_sequence-probability-") + residue + "_1_residue");
+    }
+    return keys;
+  }();
+  const string lower = asciiLower(name);
+  const auto it = canonical.find(lower);
+  return it == canonical.end() ? lower : it->second;
+}
+
 inline Block parseBlock(const string& text) {
   const vector<Token> tokens = tokenize(text);
   Block block;
   const size_t n = tokens.size();
   size_t i = 0;
-  auto split = [](const string& name, string& cat, string& col) {
+  std::set<std::pair<string, string>> fields;
+  auto split = [&](const string& name, string& cat, string& col) {
     const size_t dot = name.find('.');
-    cat = name.substr(1, dot == string::npos ? string::npos : dot - 1);
+    cat = dataName(name.substr(1, dot == string::npos ? string::npos : dot - 1));
     col = dot == string::npos ? "" : name.substr(dot + 1);
+    // The standalone input adapter uses the chain ID itself as a key here.
+    if (cat != "msa_paths_by_chain_id") col = dataName(col);
+    if (!fields.emplace(cat, asciiLower(col)).second) throw std::runtime_error("Duplicate CIF field " + name);
+  };
+  auto boundary = [](const string& word) {
+    return word.rfind("data_", 0) == 0 || word.rfind("save_", 0) == 0 || word == "global_";
   };
   while (i < n) {
     const Token& tok = tokens[i];
-    if (!tok.quoted && tok.value.rfind("data_", 0) == 0) { ++i; continue; }
+    if (!tok.quoted && boundary(tok.value)) { fields.clear(); ++i; continue; }
     if (!tok.quoted && tok.value == "loop_") {
       ++i;
       vector<std::pair<string, string>> headers;
@@ -135,8 +181,8 @@ inline Block parseBlock(const string& text) {
       if (headers.empty()) continue;
       while (i < n) {
         const Token& t = tokens[i];
-        if (!t.quoted && (t.value == "loop_" || (!t.value.empty() && t.value[0] == '_') ||
-                          t.value.rfind("data_", 0) == 0)) {
+        if (!t.quoted && (t.value == "loop_" || t.value == "stop_" || boundary(t.value) ||
+                          (!t.value.empty() && t.value[0] == '_'))) {
           break;
         }
         for (size_t c = 0; c < headers.size() && i < n; ++c, ++i) {
@@ -159,6 +205,34 @@ inline Block parseBlock(const string& text) {
 
 // `.`, `?` and the empty string are mmCIF's "not given", and each kind has its own fallback.
 inline bool unset(const string& s) { return s.empty() || s == "." || s == "?"; }
+// A wrapped or partially parsed index could silently point at a different atom (often zero).
+inline int basepairIndex(std::string_view s) {
+  const auto first = s.find_first_not_of(" \t\r\n");
+  if (first == s.npos) return -1;
+  s = s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
+  if (s == "." || s == "?" || s == "-1") return -1;
+  int index = 0;
+  const char* end = s.data() + s.size();
+  // from_chars accepts a minus but not a plus. Only skip a plus followed by a digit.
+  const bool plus = s.size() > 1 && s[0] == '+' && s[1] >= '0' && s[1] <= '9';
+  const auto parsed = std::from_chars(s.data() + plus, end, index);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || index < 0)
+    throw std::runtime_error("Invalid basepair atom index '" + string(s) + "'");
+  return index;
+}
+
+inline vector<int> basepairPartners(std::string_view list) {
+  vector<int> partners;
+  while (!list.empty()) {
+    const auto comma = list.find(',');
+    const int index = basepairIndex(list.substr(0, comma));
+    if (index >= 0) partners.push_back(index);
+    if (comma == list.npos) break;
+    list.remove_prefix(comma + 1);
+  }
+  return partners;
+}
+
 inline int safeInt(const string& s, int fallback = 0) {
   if (unset(s)) return fallback;
   char* end = nullptr;
@@ -377,12 +451,21 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
 
 
 
+// Raw preparation rebuilds _atom_site, so check before it can manufacture a missing column.
+inline void requireCoordinates(const Block& block) {
+  const auto& site = block.at("atom_site");
+  for (const char* key : {"Cartn_x", "Cartn_y", "Cartn_z"}) {
+    if (!site.count(key)) throw std::runtime_error(string("Missing coordinate column _atom_site.") + key);
+  }
+}
+
 inline AtomSite readAtomSite(const Block& block) {
   auto cat = block.find("atom_site");
   if (cat == block.end()) {
     fprintf(stderr, "this mmCIF has no _atom_site loop\n");
     exit(1);
   }
+  requireCoordinates(block);
   const auto& cols = cat->second;
   auto column = [&](const char* name) -> const vector<string>* {
     auto it = cols.find(name);
@@ -554,9 +637,14 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
     const vector<string>& idx0 = loop.at("idx0");
     const vector<string>& val0 = loop.at("val0");
     vector<string>& column = cat->second[name];
+    const bool pair = name == "annotation_src-atom-index_1_atom" || name == "condition_basepair-partners_1_atom";
     for (size_t r = 0; r < idx0.size() && r < val0.size(); ++r) {
-      const int i = safeInt(idx0[r], -1);
-      if (i < 0 || i >= (int)selected.size()) continue;
+      const int i = pair ? basepairIndex(idx0[r]) : safeInt(idx0[r], -1);
+      if (i < 0) continue;
+      if ((size_t)i >= selected.size()) {
+        if (pair) throw std::runtime_error("Basepair atom index outside input");
+        continue;
+      }
       column.resize(selected.back() + 1);
       column[selected[i]] = val0[r];
     }
@@ -584,7 +672,8 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
     const string type = spec->type;
     for (size_t k = 0; k < selected.size(); ++k) {
       const string raw = selected[k] < values.size() ? values[selected[k]] : string();
-      if (type == "int") out.ints[name].push_back(safeInt(raw, (int)spec->fallback));
+      if (name == "annotation_src-atom-index_1_atom") out.ints[name].push_back(basepairIndex(raw));
+      else if (type == "int") out.ints[name].push_back(safeInt(raw, (int)spec->fallback));
       else if (type == "bool") out.ints[name].push_back(safeBool(raw, spec->fallback != 0) ? 1 : 0);
       else if (type == "float") out.floats[name].push_back(safeFloat(raw, spec->fallback));
       else out.strings[name].push_back(unset(raw) ? string(spec->text) : raw);
@@ -623,6 +712,7 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
   {
     auto c = block.find("condition_basepair_2_residue");
     if (c != block.end() && c->second.count("idx0") && c->second.count("idx1")) {
+      if (a.n > std::numeric_limits<int>::max()) throw std::runtime_error("Too many atoms for basepair indices");
       const vector<string>& i0 = c->second.at("idx0");
       const vector<string>& i1 = c->second.at("idx1");
       vector<string> partners(a.n);
@@ -631,8 +721,9 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
         partners[at] += std::to_string(other);
       };
       for (size_t r = 0; r < i0.size() && r < i1.size(); ++r) {
-        const int i = safeInt(i0[r], -1), j = safeInt(i1[r], -1);
-        if (i < 0 || j < 0 || i >= (int)a.n || j >= (int)a.n) continue;
+        const int i = basepairIndex(i0[r]), j = basepairIndex(i1[r]);
+        if (i < 0 || j < 0) continue;
+        if (i >= (int)a.n || j >= (int)a.n) throw std::runtime_error("Basepair atom index outside input");
         add(i, j);
         add(j, i);
       }

@@ -1062,13 +1062,8 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
       }
       for (int t = 0; t < nTokens; ++t) {
         const string& list = partIt->second[tokStarts[t]];
-        size_t at = 0;
-        while (at < list.size()) {
-          const size_t comma = list.find(',', at);
-          const string tok = list.substr(at, comma == string::npos ? string::npos : comma - at);
-          at = comma == string::npos ? list.size() : comma + 1;
-          if (tok.empty()) continue;
-          const auto u = tokenOfSrc.find(atoi(tok.c_str()));
+        for (const int partner : cif::basepairPartners(list)) {
+          const auto u = tokenOfSrc.find(partner);
           if (u == tokenOfSrc.end()) continue;
           b.naSsPair[(size_t)t * nTokens + u->second] = 1;
           b.naSsPairMask[(size_t)t * nTokens + u->second] = 1;
@@ -1386,7 +1381,43 @@ string componentDefinitions(const vector<rfd4p::cif::Block>& blocks) {
   return out;
 }
 
-int run(int argc, char** argv) {
+// readAnnotations numbers the selected atoms of each input from zero, before contigs and
+// filtering. Shift once per file. Slices of the same file must keep their common numbering.
+inline void remapBasepairSources(vector<atoms::AtomArray>& parts) {
+  int offset = 0;
+  for (auto& part : parts) {
+    const size_t n = part.n();
+    if (n > (size_t)(std::numeric_limits<int>::max() - offset))
+      throw std::runtime_error("Too many atoms for combined basepair indices");
+    auto shift = [&](int index) {
+      if (index == -1) return -1;
+      if (index < 0 || (size_t)index >= n) throw std::runtime_error("Basepair atom index outside input");
+      return index + offset;
+    };
+    auto src = part.ann.ints.find("annotation_src-atom-index_1_atom");
+    auto lists = part.ann.strings.find("condition_basepair-partners_1_atom");
+    if (src != part.ann.ints.end()) {
+      src->second.resize(n, -1);
+      for (int& index : src->second) index = shift(index);
+    }
+    if (lists != part.ann.strings.end()) {
+      lists->second.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        string& list = lists->second[i];
+        if (src == part.ann.ints.end() || src->second[i] < 0) { list.clear(); continue; }
+        string shifted;
+        for (const int index : cif::basepairPartners(list)) {
+          if (!shifted.empty()) shifted += ',';
+          shifted += std::to_string(shift(index));
+        }
+        list = std::move(shifted);
+      }
+    }
+    offset += (int)n;  // Even a file with no basepair columns occupies its full range.
+  }
+}
+
+int run(int argc, char** argv) try {
   lf::canonicalWeightsArgs(argc, argv);   // (--int8= and --bundle=: --weights='s old names)
   using lf::Json;
   using lf::parseJson;
@@ -2248,6 +2279,7 @@ int run(int argc, char** argv) {
           }
         }
         rfd4p::conditions::separateCoordinateGroups(parts);
+        if (annotated) remapBasepairSources(parts);
         src = rfd4p::atoms::concat(parts);
         src.ids = rfd4p::cif::computeIds(src.site, src.bonds);
       }
@@ -2826,6 +2858,9 @@ int run(int argc, char** argv) {
   }
   printf("%s: %d steps, %.1f MB\n", gen.c_str(), steps, g.offset * 4 / 1e6);
   return 0;
+} catch (const std::exception& e) {
+  fprintf(stderr, "%s\n", e.what());
+  return 1;
 }
 
 }  // namespace featurise

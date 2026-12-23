@@ -388,6 +388,7 @@ inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::B
 /** `prepareFreshBlock`: the block with its `_atom_site` rewritten as upstream prepares a raw structure. */
 inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::Block>& ccdBlocks) {
   if (!block.count("atom_site")) refuse("CIF block does not contain _atom_site category");
+  cif::requireCoordinates(block);
   validateLabelSeqIds(block);
   Lookup lookup;
   for (const cif::Block& b : ccdBlocks) lookup.add(b);
@@ -626,6 +627,10 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
  */
 inline vector<cif::Block> ccdBlocksForRawStructure(const string& text, const string& ccdFile) {
   const cif::Block b = bcif::parseStructure(text);
+  // Check structures before fetching components. A bare list of component IDs is also
+  // accepted here for dictionary lookup and has no atom rows to prepare.
+  if (col(b, "atom_site", "label_atom_id") || col(b, "atom_site", "auth_atom_id"))
+    cif::requireCoordinates(b);
   const vector<string>* names = col(b, "atom_site", "label_comp_id");
   if (!names) names = col(b, "atom_site", "auth_comp_id");
   std::set<string> ids;
