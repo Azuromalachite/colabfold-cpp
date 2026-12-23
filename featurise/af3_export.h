@@ -257,7 +257,7 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
       if (auto one = buildPart(p, (int)k)) parts.push_back(*one);
     }
     if (parts.empty()) continue;   // (every part dropped by the model's template policy)
-    TemplateSlot slot = parts.size() == 1 ? parts[0] : mergeTemplateSlots(parts);
+    TemplateSlot slot = parts.size() == 1 ? parts[0] : mergeTemplateSlots(parts, !D.templateResolvedOnly);
     bool spanChains = parts.size() > 1 && !packed && !args.has("no-span-chains");
     std::vector<float> coverage = coverageOf(slot, tokens);
     slots.push_back({slot, multichainMaskFor(batch.asymId, tokens, &coverage, spanChains)});
@@ -333,7 +333,7 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     std::vector<TemplateSlot> parts;
     for (auto& p : extra[k]) if (auto one = buildPart(p, (int)k)) parts.push_back(*one);
     if (parts.empty()) continue;
-    TemplateSlot slot = parts.size() == 1 ? parts[0] : mergeTemplateSlots(parts);
+    TemplateSlot slot = parts.size() == 1 ? parts[0] : mergeTemplateSlots(parts, !D.templateResolvedOnly);
     std::vector<float> coverage = coverageOf(slot, tokens);
     slots.push_back({slot, multichainMaskFor(batch.asymId, tokens, &coverage, false)});
   }

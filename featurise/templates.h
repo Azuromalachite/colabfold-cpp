@@ -980,8 +980,8 @@ inline Built buildTemplate(const BuildOptions& o) {
   return b;
 }
 
-// mergeTemplateSlots: several chains' dense slots as one, each token from the one part that covers it
-inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots) {
+// Merge dense slots. Only resolved atoms claim a token: fragments of one chain can cover complementary residues.
+inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots, bool keepSequence = false) {
   if (slots.empty()) throw std::runtime_error("no template slots to merge");
   if (slots.size() == 1) return slots[0];
   int tokens = (int)slots[0].aatype.size();
@@ -1008,6 +1008,13 @@ inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots) {
       }
       ++m.covered;
     }
+  }
+  // AF3 keeps mapped, unresolved residues. Without geometry, use the first non-gap restype in input order.
+  if (keepSequence) {
+    for (const auto& s : slots)
+      for (int t = 0; t < tokens; ++t)
+        if (!taken[t] && m.aatype[t] == GAP_AATYPE && s.aatype[t] != GAP_AATYPE)
+          m.aatype[t] = s.aatype[t];
   }
   return m;
 }

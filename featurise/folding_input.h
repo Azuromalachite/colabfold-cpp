@@ -682,6 +682,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
           const size_t row = sites.begin()->second.size() - 1;
           auto set = [&](const std::string& key, const std::string& v) { sites[key].resize(row+1, "?"); sites[key][row] = v; };
           set("label_seq_id", std::to_string(p+1)); set("auth_seq_id", std::to_string(p+1)); set("label_entity_id", "1");
+          if (sites.count("auth_atom_id")) set("auth_atom_id", name);  // the template reader prefers the author name
           set("occupancy", "1"); set("B_iso_or_equiv", "0");
           for (int k = 0; k < 3; ++k) set(std::string("Cartn_") + "xyz"[k], dump(number(coordinates[3*atom+k])));
           selected = true;

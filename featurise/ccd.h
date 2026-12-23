@@ -295,7 +295,7 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
     if (f == byName.end() || t == byName.end()) continue;
     int ia = bcol("pdbx_aromatic_flag"), io = bcol("value_order");
     bool aromatic = upper(ia < 0 ? "N" : row[ia]) == "Y";
-    std::string order = io < 0 ? "SING" : row[io];
+    std::string order = io < 0 ? "SING" : upper(row[io]);
     int o = order == "SING" ? 1 : order == "DOUB" ? 2 : order == "TRIP" ? 3 : order == "QUAD" ? 4 : 1;   // AROM and the rest: 1
     c.bonds.push_back({f->second, t->second, aromatic ? 4 : o});
   }
