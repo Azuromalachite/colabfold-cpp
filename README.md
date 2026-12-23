@@ -112,6 +112,7 @@ LOCALFOLD_TEST_NATIVE=/absolute/path/to/featurise python3 featurise/folding_inpu
 c++ -std=c++17 -O2 -ffp-contract=off featurise/folding_output_test.cpp -o /tmp/folding_output_test -lz
 /tmp/folding_output_test
 c++ -std=c++17 -O2 -ffp-contract=off featurise/bioemu2_physicality_test.cpp -o /tmp/bioemu2_physicality_test
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/bioemu2_crop_test.cpp -ldl -o /tmp/bioemu2_crop_test && /tmp/bioemu2_crop_test
 c++ -std=c++17 -O2 featurise/run_flags_test.cpp -o /tmp/run_flags_test && /tmp/run_flags_test
 node --js-float16array featurise/bioemu2_physicality_test.mjs /path/to/localfold/js /tmp/bioemu2_physicality_test
 ```
