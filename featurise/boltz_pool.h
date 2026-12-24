@@ -25,6 +25,8 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "featurise.h"
@@ -51,18 +53,23 @@ inline std::vector<BoltzSeq> boltzChainMsa(const std::string& paired, const std:
   if (un.size() > 16384 - havePaired) un.resize(16384 - havePaired);
   if (havePaired && !un.empty()) un.erase(un.begin());
   for (auto& s : un) csv.push_back({-1, s});
-  std::set<std::string> visited;
+  std::unordered_set<std::string> visited;
+  visited.reserve(std::min(csv.size(), maxSeqs));
   std::vector<BoltzSeq> out;
+  out.reserve(std::min(csv.size(), maxSeqs));
+  std::string flat;
   for (auto& [key, raw] : csv) {
-    std::string line;
-    { size_t a = raw.find_first_not_of(" \t\r"), z = raw.find_last_not_of(" \t\r");
-      line = a == std::string::npos ? "" : raw.substr(a, z - a + 1); }
-    if (line.empty()) continue;
-    std::string flat;
-    for (char c : line) if (c != '-') flat += (char)std::toupper((unsigned char)c);
-    if (!visited.insert(flat).second) continue;
+    size_t a = raw.find_first_not_of(" \t\r");
+    if (a == std::string::npos) continue;
+    size_t z = raw.find_last_not_of(" \t\r");
+    std::string_view line(raw.data() + a, z - a + 1);
+    flat.clear();
+    flat.reserve(line.size());
+    for (char c : line) if (c != '-') flat.push_back((char)std::toupper((unsigned char)c));
+    if (visited.find(flat) != visited.end()) continue;
+    visited.emplace(flat);
     ChaiRow row = chaiTokenise(line);
-    out.push_back({key, row.tokens, row.deletions});
+    out.push_back({key, std::move(row.tokens), std::move(row.deletions)});
     if (out.size() >= maxSeqs) break;
   }
   return out;
@@ -92,52 +99,79 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
     if (idx >= 0 && idx < (int)msas.size() && !msas[idx].empty()) { msa[c] = &msas[idx]; depth[c] = (int)msas[idx].size(); }
   }
   // taxonomy_map: key -> (chain, seq), in the order first met; kept where two or more sequences carry it
-  std::vector<int> keyOrder; std::map<int, std::vector<std::pair<int, int>>> taxa;
+  std::vector<int> keyOrder;
+  std::unordered_map<int, std::vector<std::pair<int, int>>> taxa;
   for (int c = 0; c < C; ++c) {
     if (!msa[c]) continue;
     for (int s = 0; s < depth[c]; ++s) {
       const int key = (*msa[c])[s].key;
       if (key == -1) continue;
-      if (!taxa.count(key)) keyOrder.push_back(key);
-      taxa[key].push_back({c, s});
+      auto [it, inserted] = taxa.try_emplace(key);
+      if (inserted) keyOrder.push_back(key);
+      it->second.push_back({c, s});
     }
   }
+  std::vector<std::pair<int, int>> keptWithChains;
+  keptWithChains.reserve(keyOrder.size());
+  for (int k : keyOrder) {
+    const auto& vec = taxa[k];
+    if (vec.size() <= 1) continue;
+    // vec entries are grouped by ascending chain c, so distinct chain count is linear without allocations.
+    int nChains = 0, lastC = -1;
+    for (auto& p : vec) if (p.first != lastC) { ++nChains; lastC = p.first; }
+    keptWithChains.push_back({k, nChains});
+  }
+  std::stable_sort(keptWithChains.begin(), keptWithChains.end(), [](const auto& a, const auto& b2) { return a.second > b2.second; });
   std::vector<int> kept;
-  for (int k : keyOrder) if (taxa[k].size() > 1) kept.push_back(k);
-  auto chainsOf = [&](int k) { std::set<int> s; for (auto& p : taxa[k]) s.insert(p.first); return s.size(); };
-  std::stable_sort(kept.begin(), kept.end(), [&](int a, int b2) { return chainsOf(a) > chainsOf(b2); });
+  kept.reserve(keptWithChains.size());
+  for (auto& p : keptWithChains) kept.push_back(p.first);
   std::vector<std::deque<int>> available(C);
   for (int c = 0; c < C; ++c) for (int s = 1; s < depth[c]; ++s) available[c].push_back(s);
   const size_t MAX_PAIRS = 8192, MAX_TOTAL = 16384;
-  std::vector<std::vector<int>> pairing{std::vector<int>(C, 0)}, flag{std::vector<int>(C, 1)};
+  std::vector<int> pairing(C, 0);
+  std::vector<uint8_t> flag(C, 1);
+  pairing.reserve(MAX_TOTAL * (size_t)C);
+  flag.reserve(MAX_TOTAL * (size_t)C);
+  size_t numRows = 1;
+  std::vector<std::vector<int>> occ(C);
+  std::vector<int> occOrder;
+  occOrder.reserve(C);
   for (int k : kept) {
-    std::map<int, std::vector<int>> occ;       // chain -> its sequences under the key (std::map: chain order, as Boltz's dict)
-    std::vector<int> occOrder;
-    for (auto& [c, s] : taxa[k]) { if (!occ.count(c)) occOrder.push_back(c); occ[c].push_back(s); }
-    size_t most = 0; for (auto& [c, v] : occ) most = std::max(most, v.size());
-    for (size_t i = 0; i < most; ++i) {
-      std::vector<int> row(C, -2), f(C, 0);
-      for (int c : occOrder) { row[c] = occ[c][i % occ[c].size()]; f[c] = 1; }
-      for (int c = 0; c < C; ++c) if (row[c] == -2) {
-        if (!available[c].empty()) { row[c] = available[c].front(); available[c].pop_front(); } else row[c] = -1;
-      }
-      pairing.push_back(row); flag.push_back(f);
-      if (pairing.size() >= MAX_PAIRS) break;
+    for (auto& v : occ) v.clear();
+    occOrder.clear();
+    for (auto& [c, s] : taxa[k]) {
+      if (occ[c].empty()) occOrder.push_back(c);
+      occ[c].push_back(s);
     }
-    if (pairing.size() >= MAX_PAIRS) break;
+    size_t most = 0; for (int c : occOrder) most = std::max(most, occ[c].size());
+    for (size_t i = 0; i < most; ++i) {
+      const size_t base = numRows * (size_t)C;
+      pairing.resize(base + (size_t)C, -2);
+      flag.resize(base + (size_t)C, 0);
+      for (int c : occOrder) { pairing[base + c] = occ[c][i % occ[c].size()]; flag[base + c] = 1; }
+      for (int c = 0; c < C; ++c) if (pairing[base + c] == -2) {
+        if (!available[c].empty()) { pairing[base + c] = available[c].front(); available[c].pop_front(); }
+        else pairing[base + c] = -1;
+      }
+      ++numRows;
+      if (numRows >= MAX_PAIRS) break;
+    }
+    if (numRows >= MAX_PAIRS) break;
   }
   size_t left = 0; for (auto& a : available) left = std::max(left, a.size());
-  const size_t unpairedRows = std::min(MAX_TOTAL - std::min(MAX_TOTAL, pairing.size()), left);   // (once, as Boltz's range)
+  const size_t unpairedRows = std::min(MAX_TOTAL - std::min(MAX_TOTAL, numRows), left);   // (once, as Boltz's range)
   for (size_t r = 0; r < unpairedRows; ++r) {
-    std::vector<int> row(C, -1);
-    for (int c = 0; c < C; ++c) if (!available[c].empty()) { row[c] = available[c].front(); available[c].pop_front(); }
-    pairing.push_back(row); flag.push_back(std::vector<int>(C, 0));
-    if (pairing.size() >= MAX_TOTAL) break;
+    const size_t base = numRows * (size_t)C;
+    pairing.resize(base + (size_t)C, -1);
+    flag.resize(base + (size_t)C, 0);
+    for (int c = 0; c < C; ++c) if (!available[c].empty()) { pairing[base + c] = available[c].front(); available[c].pop_front(); }
+    ++numRows;
+    if (numRows >= MAX_TOTAL) break;
   }
-  if (pairing.size() > MAX_TOTAL) { pairing.resize(MAX_TOTAL); flag.resize(MAX_TOTAL); }
+  if (numRows > MAX_TOTAL) { numRows = MAX_TOTAL; pairing.resize(MAX_TOTAL * (size_t)C); flag.resize(MAX_TOTAL * (size_t)C); }
   // the cells: each token's chain and residue column; the query row the batch's own (a ligand's UNK); a chain without
   // an alignment its query and then gaps
-  const int R = (int)pairing.size();
+  const int R = (int)numRows;
   std::vector<int> chainOf(T, -1);
   for (int t = 0; t < T; ++t) {
     auto it = std::find(chainIds.begin(), chainIds.end(), b.asymId[t]);
@@ -150,14 +184,17 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
   b.msaMask.assign((size_t)R * T, 0);
   b.deletionMatrix.assign((size_t)R * T, 0);
   b.msaPaired.assign((size_t)R * T, 0);
-  for (int r = 0; r < R; ++r)
+  for (int r = 0; r < R; ++r) {
+    const int* pRow = pairing.data() + (size_t)r * C;
+    const uint8_t* fRow = flag.data() + (size_t)r * C;
+    const size_t rOff = (size_t)r * T;
     for (int t = 0; t < T; ++t) {
       const int c = chainOf[t];
       if (c < 0 || !(b.seqMask[t] > 0)) continue;
-      const size_t at = (size_t)r * T + t;
+      const size_t at = rOff + t;
       b.msaMask[at] = 1;
-      b.msaPaired[at] = flag[r][c];
-      const int s = pairing[r][c];
+      b.msaPaired[at] = (int)fRow[c];
+      const int s = pRow[c];
       if (r == 0) { b.msa[at] = query[t]; continue; }
       if (s < 0 || !msa[c]) continue;
       const auto& tok = (*msa[c])[s].tokens;
@@ -167,29 +204,50 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
         if (if2) b.deletionMatrix[at] = (uint8_t)std::min((*msa[c])[s].deletions[col], 255);
       }
     }
+  }
   b.msaPairedBits = !if2;
   if (if2) b.msaPaired.clear();
   b.pairedRows = 0;
   if (if2) {
+    std::vector<int> tokenRows(T, 0);
+    int maxDepth = 0;
     for (int t = 0; t < T; ++t) {
       const int c = chainOf[t];
-      if (c < 0) continue;
-      const int rows = std::min(depth[c], R);
-      std::vector<double> counts(RESTYPES, 0.0); double del = 0;
-      for (int r = 0; r < rows; ++r) {
-        int v = b.msa[(size_t)r * T + t]; if (v >= 0 && v < RESTYPES) counts[v] += 1;
-        del += b.deletionMatrix[(size_t)r * T + t];
+      if (c >= 0) { tokenRows[t] = std::min(depth[c], R); maxDepth = std::max(maxDepth, tokenRows[t]); }
+    }
+    std::vector<int> counts((size_t)T * RESTYPES, 0);
+    std::vector<double> delSums(T, 0.0);
+    for (int r = 0; r < maxDepth; ++r) {
+      const int8_t* mRow = b.msa.data() + (size_t)r * T;
+      const uint8_t* dRow = b.deletionMatrix.data() + (size_t)r * T;
+      for (int t = 0; t < T; ++t) {
+        if (r >= tokenRows[t]) continue;
+        const int v = mRow[t];
+        if (v >= 0 && v < RESTYPES) counts[(size_t)t * RESTYPES + v] += 1;
+        delSums[t] += dRow[t];
       }
-      for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = (float)(counts[k] / rows);
-      b.deletionMean[t] = (float)(del / rows);
+    }
+    for (int t = 0; t < T; ++t) {
+      if (chainOf[t] < 0) continue;
+      const int rows = tokenRows[t];
+      const int* col = counts.data() + (size_t)t * RESTYPES;
+      for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = (float)((double)col[k] / rows);
+      b.deletionMean[t] = (float)(delSums[t] / rows);
     }
     return true;
   }
   // the profile over every row (a one-hot mean, the gap its own class); the deletion mean zero
+  std::vector<int> counts((size_t)T * RESTYPES, 0);
+  for (int r = 0; r < R; ++r) {
+    const int8_t* mRow = b.msa.data() + (size_t)r * T;
+    for (int t = 0; t < T; ++t) {
+      const int v = mRow[t];
+      if (v >= 0 && v < RESTYPES) counts[(size_t)t * RESTYPES + v] += 1;
+    }
+  }
   for (int t = 0; t < T; ++t) {
-    std::vector<double> counts(RESTYPES, 0.0);
-    for (int r = 0; r < R; ++r) { int v = b.msa[(size_t)r * T + t]; if (v >= 0 && v < RESTYPES) counts[v] += 1; }
-    for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = (float)(counts[k] / R);
+    const int* col = counts.data() + (size_t)t * RESTYPES;
+    for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = (float)((double)col[k] / R);
     b.deletionMean[t] = 0.f;
   }
   return true;
