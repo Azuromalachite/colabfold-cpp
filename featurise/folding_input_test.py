@@ -461,7 +461,9 @@ _condition_InternalCoordinate_1_atom.val2
         for mirror, tag, omit, error in [
                 (False, 'R', False, None), (True, 'S', False, None),
                 (False, 'S', False, 'conflicts'),
-                (False, 'R', True, 'four explicit')]:
+                # (three explicit neighbours: the missing hydrogen ranks lowest and points away, as a lone pair
+                # does - colabfold-jax's RDKit adds it implicitly and labels the centre the same way)
+                (False, 'R', True, None), (False, 'S', True, 'conflicts')]:
             with self.subTest(mirror=mirror, tag=tag, omit=omit):
                 atoms = [('C', 'C', 0, 0, 0), ('F', 'F', 1, -1, -1),
                          ('CL', 'Cl', -1, 1, -1), ('BR', 'Br', -1, -1, 1),
