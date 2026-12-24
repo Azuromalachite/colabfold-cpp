@@ -382,7 +382,7 @@ inline void validateStereo(const Block& block, bool annotated = true) {
     finite((int)i);
     const Vec3& last=neighbors.size()==4 ? xyz[neighbors[3]] : xyz[i];
     const double volume=determinant(minus(xyz[neighbors[0]],last),minus(xyz[neighbors[1]],last),minus(xyz[neighbors[2]],last));
-    if(std::abs(volume)<1e-8) throw std::runtime_error("Degenerate tetrahedral CCD reference geometry");
+    if(!std::isfinite(volume) || std::abs(volume)<1e-8) throw std::runtime_error("Degenerate tetrahedral CCD reference geometry");
     if(stereo[i]!=(volume<0?"R":"S"))
       throw std::runtime_error("Declared CCD stereochemistry conflicts with its reference geometry (" + label((int)i) +
                                " is declared " + stereo[i] + ", its geometry " + (volume<0?"R":"S") + ")");
@@ -407,11 +407,11 @@ inline void validateStereo(const Block& block, bool annotated = true) {
     const auto axis=minus(xyz[bond.to],xyz[bond.from]);
     auto left=minus(xyz[a],xyz[bond.from]),right=minus(xyz[b],xyz[bond.to]);
     const double length=dot(axis,axis);
-    if(length<1e-8) throw std::runtime_error("Degenerate double-bond CCD reference geometry");
+    if(!std::isfinite(length) || length<1e-8) throw std::runtime_error("Degenerate double-bond CCD reference geometry");
     const double l=dot(left,axis)/length,r=dot(right,axis)/length;
     for(int k=0;k<3;++k){left[k]-=l*axis[k];right[k]-=r*axis[k];}
     const double sign=dot(left,right);
-    if(std::abs(sign)<1e-8) throw std::runtime_error("Degenerate E/Z CCD reference geometry");
+    if(!std::isfinite(sign) || std::abs(sign)<1e-8) throw std::runtime_error("Degenerate E/Z CCD reference geometry");
     if(expected!=(sign>0?"Z":"E"))
       throw std::runtime_error("Declared CCD E/Z stereochemistry conflicts with its reference geometry (" + label(bond.from) +
                                "=" + at(atoms, "atom_id", (size_t)bond.to) + " is declared " + expected + ", its geometry " +
