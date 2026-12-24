@@ -6653,8 +6653,10 @@ inline void ingestStereo0D(InpAtoms& at, const std::vector<Stereo0D>& stereo0D) 
     const int inParity = parityOf(s.parity);
     if (!inParity) continue;
     const Ints& nb = s.neighbor;
+    if (nb.size() < 4) continue;
     if (s.type == 't') {
       const int a2 = s.central;
+      if (a2 < 0 || a2 >= n) continue;
       int j;
       int kPrev = -1;
       for (j = 0; j < 4; j += 1) {
