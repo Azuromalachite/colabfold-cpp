@@ -501,6 +501,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
     }
     LigandRef r; r.kind = LigandRef::Code; r.code = xl->code;
     x.ligands.push_back(r);
+    x.ligandIds.push_back("");
     x.bonds.push_back({ends[0], BondEnd{ligandAsym, 1, true, xl->attach1}});
     x.bonds.push_back({ends[1], BondEnd{ligandAsym, 1, true, xl->attach2}});
   }

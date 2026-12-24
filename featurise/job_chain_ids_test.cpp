@@ -39,5 +39,12 @@ int main() {
   std::vector<std::vector<JobTemplate>> lifted;
   jobFromJson(templ(R"("queryIndices": [], "templateIndices": null)"), &lifted);
   assert(lifted.size() == 1 && lifted[0].size() == 1 && lifted[0][0].hasMapping && lifted[0][0].mapping.empty());
+  // crosslink bridge ligands keep an empty ligandIds slot so chainIdsByAsym gives them a fresh unused id
+  Job xlJob = jobFromJson(open(R"({"protein": {"id": "C", "sequence": "KACDEFGHIK"}},)"
+                               R"({"protein": {"id": "B", "sequence": "KACDEFGHIK"}})"));
+  xlJob.entities.push_back(Entity{"crosslink", "DSSO: A1 - B1"});
+  Expanded xlEx = expandEntities(xlJob.entities);
+  std::vector<std::string> xlIds = chainIdsByAsym(xlEx);
+  assert(xlIds.size() == 3 && xlIds[0] == "C" && xlIds[1] == "B" && xlIds[2] == "A");
   std::cout << "job_chain_ids_test: ok\n";
 }
