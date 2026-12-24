@@ -60,7 +60,12 @@ inline Assignment minimize(const vector<double>& cost, int nRows, int nCols) {
   for (const double v : cost) {
     if (std::isfinite(v) && std::fabs(v) > maxFinite) maxFinite = std::fabs(v);
   }
-  const double infPenalty = (maxFinite + 1.0) * (nRows + 1) * 1e6;
+  double scale = 1.0;
+  double infPenalty = (maxFinite + 1.0) * (nRows + 1) * 1e6;
+  if (!std::isfinite(infPenalty) || infPenalty > 1e300) {
+    scale = 1.0 / maxFinite;
+    infPenalty = 2.0 * (nRows + 1) * 1e6;
+  }
   const double INF = std::numeric_limits<double>::infinity();
 
   vector<double> u(nRows + 1, 0.0), v(nCols + 1, 0.0), minv(nCols + 1, 0.0);
@@ -81,7 +86,7 @@ inline Assignment minimize(const vector<double>& cost, int nRows, int nCols) {
       for (int j = 1; j <= nCols; ++j) {
         if (used[j]) continue;
         const double raw = cost[rowOffset + (j - 1)];
-        const double c = std::isfinite(raw) ? raw : infPenalty;
+        const double c = std::isfinite(raw) ? raw * scale : infPenalty;
         const double cur = c - u[i0] - v[j];
         if (cur < minv[j]) { minv[j] = cur; way[j] = j0; }
         if (minv[j] < delta) { delta = minv[j]; j1 = j; }
