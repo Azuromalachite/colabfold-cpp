@@ -49,9 +49,18 @@ class JsonReader {
   }
 
  private:
+  static constexpr int MAX_DEPTH = 256;
   const std::string& t;
   bool strictKeys;
   size_t i = 0;
+  int depth = 0;
+  struct DepthGuard {
+    int& d;
+    explicit DepthGuard(int& d_, JsonReader& r) : d(d_) {
+      if (++d > MAX_DEPTH) r.fail("JSON nesting depth exceeds limit");
+    }
+    ~DepthGuard() { --d; }
+  };
   [[noreturn]] void fail(const std::string& what) {
     throw std::runtime_error(what + " at position " + std::to_string(i));
   }
@@ -72,6 +81,7 @@ class JsonReader {
     fail(std::string("Unexpected token ") + c);
   }
   Json object() {
+    DepthGuard guard(depth, *this);
     Json v; v.kind = Json::Object; ++i;
     space();
     if (i < t.size() && t[i] == '}') { ++i; return v; }
@@ -98,6 +108,7 @@ class JsonReader {
     }
   }
   Json array() {
+    DepthGuard guard(depth, *this);
     Json v; v.kind = Json::Array; ++i;
     space();
     if (i < t.size() && t[i] == ']') { ++i; return v; }
