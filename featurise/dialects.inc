@@ -50,6 +50,7 @@ inline const std::vector<DialectKey>& dialectKeys() {
     {"rf3ProfileMsa",                      {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"if2ProfileMsa",                      {"false",      "false",         "false",    "true",         "false",        "false",      "false",           "false",           "false"}},
     {"mainMsaCap",                         {"null",       "16384",         "null",     "null",         "null",         "null",       "null",            "null",            "null"}},
+    {"mainMsaKeepRepeats",                 {"false",      "false",         "false",    "false",        "false",        "false",      "false",           "false",           "false"}},
     {"rosettafold3TemplateFeatures",       {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"templateFeatureMeanOnePass",         {"false",      "false",         "false",    "false",        "true",         "false",      "false",           "false",           "false"}},
     {"boltz2TemplateFeatures",             {"false",      "false",         "true",     "false",        "false",        "false",      "false",           "false",           "false"}},

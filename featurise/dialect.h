@@ -149,6 +149,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.templateGapWhereNoAtoms = flag(r, "templateGapWhereNoAtoms");
   f.ccdUnknownResidue = code(r, "ccdUnknownResidue", {{"false", 0}, {"true", 1}, {"s:cb", 2}});
   f.mainMsaCap = number(r, "mainMsaCap", 0);
+  f.mainMsaKeepRepeats = flag(r, "mainMsaKeepRepeats");
   f.declaredBondFeature = flag(r, "declaredBondFeature");
   f.chaiConformers = flag(r, "chaiConformers");
   f.nativeNonproteinMsa = flag(r, "nativeNonproteinMsa");
@@ -225,7 +226,8 @@ inline const FamilyFlags& familyFor(const std::string& model) {
 inline bool featuriserOnlyKey(const std::string& key) {
   static const char* const only[] = {"protenixConformers", "boltz2ConformerSets", "intellifold2Conformers",
                                      "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers",
-                                     "protenixDnClass", "ligandResidueRestype", "templateBoltzOffsets"};
+                                     "protenixDnClass", "ligandResidueRestype", "templateBoltzOffsets",
+                                     "mainMsaKeepRepeats"};
   for (const char* k : only) if (key == k) return true;
   return false;
 }

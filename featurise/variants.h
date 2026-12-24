@@ -23,6 +23,14 @@
 //               pLDDT. No alignment and no template either (af3_export.h refuses both): Helico's template embedder
 //               only ever builds Protenix's four empty slots (model/template.py)
 //               Modified residues and ligand atoms are UNK (20) in data.py to_features, not Protenix's CCD restype.
+//   openfold3   OpenFold3 preview-2 (OpenFold3 0.4.5, AlQuraishi Lab, Apache-2.0): openbind0's network, featuriser and
+//               widths - openbind0 IS its next release, 0.5.0 - but for the three things 0.5.0 changed (af3-any-model
+//               model_config.py and model_registry.py, which hold both to their own releases): the token
+//               transformer's pair LayerNorm once per block (PER_BLOCK_PAIR_LAYER_NORM: 24 attention_pair_bias
+//               layer_norm_z, where 0.5.0 runs it once for the stack), the column attention's pair bias from the
+//               TRANSPOSED pair (TRANSPOSED_COLUMN_PAIR_BIAS; swapTransposedBias here), and the main MSA's first
+//               16,384 rows kept WITH their repeats (of3_main_msa_dedupe False: 0.5.0's sample_processing/msa.py
+//               added the np.unique)
 // (included by dialect.h inside namespace lf)
 
 struct FamilyVariant {
@@ -34,6 +42,7 @@ struct FamilyVariant {
 inline const std::vector<FamilyVariant>& familyVariants() {
   static const std::vector<FamilyVariant> v = {
       {"opendde_v2", "opendde", {{"emptyTemplateGapAll", "true"}, {"unknownMasked", "true"}, {"ccdUnknownResidue", "false"}}},
+      {"openfold3", "openbind0", {{"perBlockPairLayerNorm", "true"}, {"swapTransposedBias", "true"}, {"mainMsaKeepRepeats", "true"}}},
       {"helico", "protenix2", {{"msaFree", "true"}, {"dedupeSelfMsa", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
                               {"ccdRestype", "false"}, {"targetDnClass", "false"}, {"protenixDnClass", "false"},
                               {"atomizedUnknownRestype", "s:nucleic"}, {"entityKey", "s:helico"},

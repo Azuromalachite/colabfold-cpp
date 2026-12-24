@@ -90,6 +90,8 @@ inline const std::vector<BlobEntry>& blobTable() {
     {"intellifold2", "intellifold2/intellifold2.int8.bin.zst", r2},
     {"rosettafold3", "rosettafold3/rosettafold3.int8.bin.zst", rf3Absent},   // (its absent s_inputs rows)
     {"openbind0", "openfold3/openbind0.int8.bin.zst", r2},
+    // OpenFold3 preview-2 (AlQuraishi Lab, Apache-2.0): the release before openbind0 (OpenFold3 0.4.5)
+    {"openfold3", "openfold3/openfold3.int8.bin.zst", r2},
     {"opendde", "opendde/opendde.int8.bin.zst", openddeDn},
     // (OpenDDE-v2: Aureka, the OpenDDE-v2 Community License; colabfold-jax converters/opendde.py)
     {"opendde_v2", "opendde/opendde_v2.int8.bin.zst", opendde2Dn},
@@ -358,11 +360,11 @@ inline std::string ccd(const std::string& root) {
 // float32 blobs with its ESM-C 6B, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
-  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "mol1", "helico"};
+  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico"};
   return m;
 }
 inline std::string modelNames() {
-  return "af3, boltz2, chai1, protenix2, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
+  return "af3, boltz2, chai1, protenix2, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
          "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2, ef2.1-fast, ef2.1 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)

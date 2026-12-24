@@ -40,6 +40,7 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool templateGapWhereNoAtoms;     // openbind0: every (slot, token) without template atoms reads GAP
   int ccdUnknownResidue;            // an unknown amino acid's atoms: 0 glycine's, 1 the CCD's UNK (unkCcdConformer), 2 "cb" (UNK without CG)
   int mainMsaCap;                   // openbind0: each chain's first N unpaired rows, deduplicated (0 none)
+  bool mainMsaKeepRepeats;          // openfold3 (OpenFold3 0.4.5): those N rows NOT deduplicated (0.5.0 added the np.unique)
   bool declaredBondFeature;         // chai1: every declared bond as its own directed token matrix (declaredBondMatrix)
   bool chaiConformers;              // chai1: standard residues on chai-lab's conformers (chai1Conformers)
   bool nativeNonproteinMsa;         // opendde, protenix: a ligand UNK in the MSA, a nucleic chain's gap rows its query

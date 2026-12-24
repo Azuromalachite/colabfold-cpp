@@ -12,7 +12,7 @@ inline AnnotatedPolicy annotatedPolicy(std::string model) {
   if (model == "af3") model = "alphafold3";
   static const std::map<std::string, AnnotatedPolicy> policies{
     {"alphafold3", {true}}, {"intellifold2", {true}},
-    {"openbind0", {false, true}},
+    {"openbind0", {false, true}}, {"openfold3", {false, true}},
     {"boltz2", {false, false, true}}, {"chai1", {false, false, true}},
     {"bioemu2", {false, false, true, false, false, true}},
     {"esmfold2", {false, false, false, true, false}},

@@ -131,7 +131,7 @@ fold writes the structure and its confidences.
 MODELS (--model=)
   af3            AlphaFold 3 (default) - Google DeepMind's parameters, academic non-commercial use only: the
                  first download asks you to accept the terms, or pass --accept-model-terms=alphafold3
-  boltz2  chai1  protenix2  intellifold2  rosettafold3  opendde  openbind0  mol1
+  boltz2  chai1  protenix2  intellifold2  rosettafold3  opendde  openbind0  openfold3  mol1
                  (chai1 also downloads ESM2 3B, 2.5 GB)
   opendde_v2     OpenDDE-v2 (Aureka, OpenDDE-v2 Community License): free for research and internal use; running it
                  as a service for others needs prior notice to Aureka (ai@aureka.com)
