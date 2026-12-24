@@ -131,11 +131,24 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     }
     return 20;
   };
+  if (o.recycles < 0 || o.recycles > 1024)
+    throw std::runtime_error("AlphaFold 2 --recycles must be an integer between 0 and 1024");
+  if (o.maxMsa < 1) throw std::runtime_error("AlphaFold 2 --max-msa must be at least 1");
+  if (o.maxExtra < 0) throw std::runtime_error("AlphaFold 2 --max-extra must be at least 0");
+  if (!std::isfinite(o.maskFraction) || o.maskFraction < 0.0 || o.maskFraction > 1.0)
+    throw std::runtime_error("AlphaFold 2 --msa-mask must be a finite number in [0, 1]");
+  if (!std::isfinite(o.seed)) throw std::runtime_error("AlphaFold 2 --seed must be finite");
   int maxMsa = std::min(o.maxMsa, depth);
   struct Plan { std::vector<int> centers, extras, pool; std::vector<uint8_t> centerCodes; };
   std::vector<Plan> plans;
+  auto seed32 = [](double s) -> uint32_t {
+    if (!std::isfinite(s) || s == 0.0) return 0u;
+    double m = std::fmod(std::trunc(s), 4294967296.0);
+    if (m < 0.0) m += 4294967296.0;
+    return (uint32_t)m;
+  };
   for (int recycle = 0; recycle <= o.recycles; ++recycle) {
-    uint32_t seed = (uint32_t)(int64_t)o.seed ^ (uint32_t)((uint64_t)(uint32_t)(recycle + 1) * 0x9e3779b9u);
+    uint32_t seed = seed32(o.seed) ^ (uint32_t)((uint64_t)(uint32_t)(recycle + 1) * 0x9e3779b9u);
     Mulberry random(seed);
     auto shuffle = [&](std::vector<int>& v) {
       for (int i = (int)v.size() - 1; i > 0; --i) { int other = (int)std::floor(random() * (i + 1)); std::swap(v[i], v[other]); }
@@ -313,6 +326,8 @@ struct Af2Export { Entries entries; std::vector<std::string> said; std::string s
 // folds as the job without it (af2_topology_test.py test_unsupported_topology_is_refused; Expanded::coordinationBonds).
 // Ligands, the metals among them, are refused before this.
 inline void checkAf2Bonds(const Expanded& request, const Json& job) {
+  if (const auto* pairs = job.get("bondedAtomPairs"); !Json::absent(pairs) && !pairs->isArray())
+    throw std::runtime_error("bondedAtomPairs must be a list");
   const auto* topology = job.get("_bondsAreTopology");
   if (!topology || topology->kind != Json::Bool || !topology->b) {
     if (!request.bonds.empty()) throw std::runtime_error("AlphaFold 2 takes no declared bond; this job has one");
@@ -339,7 +354,11 @@ constexpr size_t AF2_MAX_TEMPLATES = 4;
 // ColabFold reserves all four template rows even for one template. --max-msa is the
 // number of cluster centres requested by the caller and takes precedence.
 inline int af2MsaLimit(const Args& args, bool templated) {
-  return (int)jsNumberOf(args.option("max-msa", templated && args.has("defaults") ? "508" : "512"));
+  const std::string raw = args.option("max-msa", templated && args.has("defaults") ? "508" : "512");
+  const double asked = jsNumberOf(raw);
+  if (!std::isfinite(asked) || asked < 1 || asked > INT32_MAX || asked != std::floor(asked))
+    throw std::runtime_error("AlphaFold 2 --max-msa=" + raw + ": want a whole number >= 1");
+  return (int)asked;
 }
 
 inline std::vector<std::string> af2TemplateSpecs(const Args& args) {
@@ -492,15 +511,38 @@ inline Af2Export exportAf2(const Args& args) {
     for (auto& c : chains) o.chainLengths.push_back((int)c.size());
     o.chainSequences = chains;
   }
-  o.recycles = (int)jsNumberOf(args.option("recycles", "3"));
+  {
+    const std::string raw = args.option("recycles", "3");
+    const double v = jsNumberOf(raw);
+    if (!std::isfinite(v) || v < 0 || v > 1024 || v != std::floor(v))
+      throw std::runtime_error("AlphaFold 2 --recycles=" + raw + ": want an integer in 0..1024");
+    o.recycles = (int)v;
+  }
   const size_t slotCount = std::max({specs.size(), jobTemplates.size(), size_t(!searchChains.empty())});
   o.maxMsa = af2MsaLimit(args, slotCount != 0);
-  o.maxExtra = (int)jsNumberOf(args.option("max-extra", "1024"));
+  {
+    const std::string raw = args.option("max-extra", "1024");
+    const double v = jsNumberOf(raw);
+    if (!std::isfinite(v) || v < 0 || v > INT32_MAX || v != std::floor(v))
+      throw std::runtime_error("AlphaFold 2 --max-extra=" + raw + ": want a whole number >= 0");
+    o.maxExtra = (int)v;
+  }
   if (dropout) {
     o.seed = seed < 0 ? jobSeed : seed;
     out.entries.m("meta/dropout_seed", o.seed);
-  } else o.seed = jsNumberOf(args.option("seed", jsNumber(jobSeed)));
-  o.maskFraction = jsNumberOf(args.option("msa-mask", "0.15"));
+  } else {
+    const std::string raw = args.option("seed", jsNumber(jobSeed));
+    const double v = jsNumberOf(raw);
+    if (!std::isfinite(v)) throw std::runtime_error("AlphaFold 2 --seed=" + raw + ": want a finite number");
+    o.seed = v;
+  }
+  {
+    const std::string raw = args.option("msa-mask", "0.15");
+    const double v = jsNumberOf(raw);
+    if (!std::isfinite(v) || v < 0.0 || v > 1.0)
+      throw std::runtime_error("AlphaFold 2 --msa-mask=" + raw + ": want a finite number in [0, 1]");
+    o.maskFraction = v;
+  }
   o.multimerClustering = isMultimer;    // (export_input.mjs: multimerClustering)
   Af2Features F = makeA3mFeatures(a3m, o);
   const auto numbering = readResidueNumbering(args);
