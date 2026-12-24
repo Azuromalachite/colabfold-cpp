@@ -147,41 +147,124 @@ class CipRanker {
 
 // A Kekule structure for value_order AROM bonds (a userCCD may write them; the wwPDB CCD writes none). Each aromatic
 // atom's valence - C 4, B, N and P 3, O, S and Se 2, shifted by the formal charge - less the bonds it has, an aromatic
-// bond counted once: one short, it must take exactly one aromatic bond as double; two or more short (an entry with no
-// hydrogens written), it may take one, and is offered it first. Refused when no assignment satisfies every atom.
+// bond counted once: atoms with remaining valence may take one aromatic double bond, and neutral aromatic carbons must
+// take one (whether hydrogens are explicit or omitted). Solved in polynomial time via Edmonds' blossom algorithm: first
+// augment from every required atom (by the matching matroid property, all are coverable iff greedy augmentation covers
+// all), then maximize matched optional atoms so pyridines/pyrazines take full double bonds while omitted-H pyrroles and
+// indoles leave their [nH] single-bonded. Refused when no assignment satisfies every required atom.
 inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& charge,
                              std::vector<std::array<int,3>>& bonds /* from, to, order; 0 = aromatic */) {
   const int n = (int)z.size();
-  std::vector<int> valence(n, 0), aromatic(n, 0), need(n, 0);
-  for (const auto& b : bonds) for (int end : {b[0], b[1]}) { valence[end] += b[2] ? b[2] : 1; aromatic[end] += !b[2]; }
-  std::vector<int> pending;
+  std::vector<int> order;
+  for (size_t i = 0; i < bonds.size(); ++i) if (!bonds[i][2]) order.push_back((int)i);
+  if (order.empty()) return;
+  std::vector<int64_t> valence(n, 0);
+  std::vector<int> aromatic(n, 0);
+  for (const auto& b : bonds) {
+    if (b[0] < 0 || b[0] >= n || b[1] < 0 || b[1] >= n)
+      throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
+    for (int end : {b[0], b[1]}) { valence[end] += b[2] ? b[2] : 1; aromatic[end] += !b[2]; }
+  }
+  std::vector<bool> cap(n, false), must(n, false);
   for (int i = 0; i < n; ++i) {
     if (!aromatic[i]) continue;
-    const int c = charge[i];
-    const int target = z[i] == 6 ? 4 - std::abs(c) : z[i] == 5 ? 3 - c : z[i] == 7 || z[i] == 15 ? 3 + c :
-                       z[i] == 8 || z[i] == 16 || z[i] == 34 ? 2 + c : -1;
-    need[i] = target - valence[i];   // 1 must, 2 may
-    if (need[i] > 1) need[i] = 2;
-    if (target < 0 || need[i] < 0)
+    const int64_t c = charge[i];
+    const int64_t target = z[i] == 6 ? 4 - std::llabs(c) : z[i] == 5 ? 3 - c : z[i] == 7 || z[i] == 15 ? 3 + c :
+                           z[i] == 8 || z[i] == 16 || z[i] == 34 ? 2 + c : -1;
+    const int64_t diff = target - valence[i];
+    if (target < 0 || diff < 0)
       throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
+    cap[i] = diff > 0;
+    must[i] = z[i] == 6 && c == 0 && diff > 0;
   }
-  std::vector<int> order;   // the aromatic bonds, assigned in turn
-  for (size_t i = 0; i < bonds.size(); ++i) if (!bonds[i][2]) order.push_back((int)i);
-  std::function<bool(size_t)> assign = [&](size_t k) -> bool {
-    if (k == order.size()) { for (int i = 0; i < n; ++i) if (need[i] == 1) return false; return true; }
-    auto& b = bonds[order[k]];
-    if (need[b[0]] && need[b[1]]) {
-      const int was0 = need[b[0]], was1 = need[b[1]];
-      need[b[0]] = need[b[1]] = 0; b[2] = 2;
-      if (assign(k + 1)) return true;
-      need[b[0]] = was0; need[b[1]] = was1;
+  // Each optional vertex o (cap && !must) gets a dummy leaf vertex n + optIdx[o] during Phase 1 so standard
+  // Edmonds' blossom can shift an optional vertex out of the matching when needed to cover all required carbons.
+  std::vector<int> optDummy(n, -1);
+  int totalN = n;
+  for (int i = 0; i < n; ++i) if (cap[i] && !must[i]) optDummy[i] = totalN++;
+  std::vector<std::vector<int>> adj(totalN);
+  for (int idx : order) {
+    const int u = bonds[idx][0], v = bonds[idx][1];
+    if (u != v && cap[u] && cap[v]) { adj[u].push_back(v); adj[v].push_back(u); }
+  }
+  std::vector<int> match(totalN, -1), parent(totalN, -1), base(totalN), q(totalN), used(totalN, 0), lcaMark(totalN, 0);
+  int lcaTick = 0;
+  auto lca = [&](int a, int b) {
+    ++lcaTick;
+    while (true) {
+      a = base[a]; lcaMark[a] = lcaTick;
+      if (match[a] == -1) break;
+      a = parent[match[a]];
     }
-    b[2] = 1;
-    if (assign(k + 1)) return true;
-    b[2] = 0;
+    while (true) {
+      b = base[b];
+      if (lcaMark[b] == lcaTick) return b;
+      b = parent[match[b]];
+    }
+  };
+  auto markPath = [&](int v, int b, int child, std::vector<bool>& blossom) {
+    while (base[v] != b) {
+      blossom[base[v]] = blossom[base[match[v]]] = true;
+      parent[v] = child;
+      child = match[v];
+      v = parent[match[v]];
+    }
+  };
+  auto augment = [&](int root, bool allowUnmatchOpt) -> bool {
+    std::fill(used.begin(), used.end(), 0);
+    std::fill(parent.begin(), parent.end(), -1);
+    for (int i = 0; i < totalN; ++i) base[i] = i;
+    used[root] = 1;
+    int qh = 0, qt = 0;
+    q[qt++] = root;
+    while (qh < qt) {
+      const int v = q[qh++];
+      auto visit = [&](int to) -> bool {
+        if (base[v] == base[to] || match[v] == to) return false;
+        if (to == root || (match[to] != -1 && parent[match[to]] != -1)) {
+          const int curbase = lca(v, to);
+          std::vector<bool> blossom(totalN, false);
+          markPath(v, curbase, to, blossom);
+          markPath(to, curbase, v, blossom);
+          for (int i = 0; i < totalN; ++i) if (blossom[base[i]]) {
+            base[i] = curbase;
+            if (!used[i]) { used[i] = 1; q[qt++] = i; }
+          }
+        } else if (parent[to] == -1) {
+          parent[to] = v;
+          if (match[to] == -1) {
+            for (int cur = to, pv, ppv; cur != -1; cur = ppv) {
+              pv = parent[cur]; ppv = match[pv];
+              match[cur] = pv; match[pv] = cur;
+            }
+            if (to >= n) { const int real = match[to]; match[real] = -1; match[to] = -1; }
+            return true;
+          }
+          const int nxt = match[to];
+          used[nxt] = 1;
+          q[qt++] = nxt;
+        }
+        return false;
+      };
+      for (int to : adj[v]) if (visit(to)) return true;
+      if (allowUnmatchOpt && v < n && optDummy[v] >= 0 && match[v] != -1) {
+        if (visit(optDummy[v])) return true;
+      }
+    }
     return false;
   };
-  if (!assign(0)) throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
+  for (int i = 0; i < n; ++i) if (must[i] && match[i] == -1 && !augment(i, true))
+    throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
+  for (int i = 0; i < n; ++i) if (cap[i] && !must[i] && match[i] == -1) augment(i, false);
+  for (int idx : order) {
+    auto& b = bonds[idx];
+    if (b[0] != b[1] && match[b[0]] == b[1]) {
+      b[2] = 2;
+      match[b[0]] = match[b[1]] = -1;
+    } else {
+      b[2] = 1;
+    }
+  }
 }
 // A P, S or As carrying two or more terminal oxygens (an O with no other heavy neighbour) is no stereocentre: =O and
 // OH/O- are one by resonance and proton exchange, so a declared R/S there depends on how the entry was drawn (G1G PB,
