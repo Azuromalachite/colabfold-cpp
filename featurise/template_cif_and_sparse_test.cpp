@@ -153,6 +153,35 @@ static void testPolySeqScopedToAtomSiteBlock() {
   const auto blockless = residuesFromCif(polySeq + atomSite, nullptr, policy);
   assert(blockless.counted == 0 && blockless.sequence == "AGS");
   assert(blockless.residues.size() == 3);
+
+  // Literal _entity_poly_seq. / _pdbx_poly_seq_scheme. inside a ';' text field, '#' comment, or quoted value
+  // in the active block must not disable local ranking (counted stays 2).
+  for (const std::string& decoy : {
+           std::string("_abc.text\n;\n_entity_poly_seq.\n;\n"),
+           std::string("_struct.title\n;\n_entity_poly_seq.entity_id\n;\n"),
+           std::string("_struct.title\n;\n_pdbx_poly_seq_scheme.asym_id\n;\n"),
+           std::string("# _entity_poly_seq.entity_id _pdbx_poly_seq_scheme.asym_id\n"),
+           std::string("_struct.title '_entity_poly_seq.entity_id'\n"),
+           std::string("_struct.title \"_pdbx_poly_seq_scheme.asym_id\"\n"),
+       }) {
+    const auto res = residuesFromCif(firstOnly + decoy, nullptr, policy);
+    assert(res.sequence == "AG");
+    assert(res.counted == 2);
+    assert(res.residues.size() == 2);
+  }
+
+  // Negative control: a real _entity_poly_seq loop in the active block (even for a different entity)
+  // still disables local ranking (counted == 0).
+  const std::string otherEntityPolySeq =
+      "loop_\n"
+      "_entity_poly_seq.entity_id\n"
+      "_entity_poly_seq.num\n"
+      "_entity_poly_seq.mon_id\n"
+      "2 1 VAL\n";
+  const auto realOther = residuesFromCif(firstOnly + otherEntityPolySeq, nullptr, policy);
+  assert(realOther.sequence == "AG");
+  assert(realOther.counted == 0);
+  assert(realOther.residues.size() == 2);
 }
 
 // templateIndices into a file that lists no sequence count every residue it lists, as AlphaFold 3 does: its own reader
