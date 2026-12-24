@@ -84,6 +84,7 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         resOf[c].push_back(lut.size()); lut.emplace_back();
         for (int a = 0; a < (int)s.chains[c][r].atoms.size(); a++) {
             const int id = nameId(s.chains[c][r].atoms[a].name); auto& L = lut.back(); if (id >= (int)L.size()) L.resize(id + 1, -1);
+            if (L[id] >= 0) fail("duplicate atom " + s.chains[c][r].atoms[a].name + " in residue " + s.chains[c][r].name + " " + s.chains[c][r].id);
             L[id] = flat.size(); flat.push_back({c, r, a});
         }
     }
