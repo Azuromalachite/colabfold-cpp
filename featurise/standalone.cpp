@@ -51,10 +51,7 @@ static void checkNonCifFlags(const std::vector<std::string>& flags) {
 }
 
 static void checkCifJobFlags(const std::vector<std::string>& flags, const std::string& out, const std::string& port) {
-  std::string lowerOut = out;
-  for (auto& c : lowerOut) c = (char)std::tolower((unsigned char)c);
-  const std::string fname = lf::input::fs::path(out).filename().string();
-  if (lowerOut.size() <= 4 || lowerOut.compare(lowerOut.size() - 4, 4, ".cif") != 0 || fname.size() <= 4)
+  if (!cifPath(lf::input::fs::path(out).filename().string()))
     throw std::runtime_error("a CIF --job writes a named .cif structure (--out=<name>.cif)");
   for (const auto& f : flags) {
     const std::string n = flagName(f);
