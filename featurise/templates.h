@@ -19,7 +19,18 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#ifndef LF_TEMPLATES_X86_AVX2
+#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_TEMPLATES_X86_AVX2 1
+#else
+#define LF_TEMPLATES_X86_AVX2 0
+#endif
+#endif
+#if LF_TEMPLATES_X86_AVX2
+#include <immintrin.h>
+#endif
 
 #include "ccd.h"
 #include "featurise.h"
@@ -37,12 +48,27 @@ inline const std::vector<std::string>& atom37Names() {
     "CZ2", "CZ3", "NZ", "OXT"};
   return a;
 }
+inline constexpr uint32_t packRes3(char a, char b, char c) {
+  return ((uint32_t)(unsigned char)a << 16) | ((uint32_t)(unsigned char)b << 8) | (uint32_t)(unsigned char)c;
+}
+inline char oneLetterView(std::string_view three) {
+  if (three.size() != 3) return 0;
+  switch (packRes3(three[0], three[1], three[2])) {
+    case packRes3('A','L','A'): return 'A'; case packRes3('A','R','G'): return 'R';
+    case packRes3('A','S','N'): return 'N'; case packRes3('A','S','P'): return 'D';
+    case packRes3('C','Y','S'): return 'C'; case packRes3('G','L','N'): return 'Q';
+    case packRes3('G','L','U'): return 'E'; case packRes3('G','L','Y'): return 'G';
+    case packRes3('H','I','S'): return 'H'; case packRes3('I','L','E'): return 'I';
+    case packRes3('L','E','U'): return 'L'; case packRes3('L','Y','S'): return 'K';
+    case packRes3('M','E','T'): return 'M'; case packRes3('P','H','E'): return 'F';
+    case packRes3('P','R','O'): return 'P'; case packRes3('S','E','R'): return 'S';
+    case packRes3('T','H','R'): return 'T'; case packRes3('T','R','P'): return 'W';
+    case packRes3('T','Y','R'): return 'Y'; case packRes3('V','A','L'): return 'V';
+    default: return 0;
+  }
+}
 inline char oneLetter(const std::string& three) {
-  static const std::map<std::string, char> m = {{"ALA", 'A'}, {"ARG", 'R'}, {"ASN", 'N'}, {"ASP", 'D'}, {"CYS", 'C'}, {"GLN", 'Q'},
-    {"GLU", 'E'}, {"GLY", 'G'}, {"HIS", 'H'}, {"ILE", 'I'}, {"LEU", 'L'}, {"LYS", 'K'}, {"MET", 'M'}, {"PHE", 'F'}, {"PRO", 'P'},
-    {"SER", 'S'}, {"THR", 'T'}, {"TRP", 'W'}, {"TYR", 'Y'}, {"VAL", 'V'}};
-  auto it = m.find(three);
-  return it == m.end() ? 0 : it->second;
+  return oneLetterView(three);
 }
 
 // ---------------------------------------------------------------- the structure's residues
@@ -72,17 +98,15 @@ struct TemplateStructure {
 // - and boltzOffsets: Boltz-2's own alignment of the template to its query (boltzTemplateMap)
 struct TemplatePolicy { int modified = 0; bool altlocFirst = false; bool arginines = true; bool seqres = false; bool boltzOffsets = false; };
 inline bool isStandardAmino(const std::string& name) {
-  static const std::set<std::string> s = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU",
-                                          "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
-  return s.count(name) > 0;
+  return oneLetterView(name) != 0;
 }
 inline bool keepsHetero(const std::string& name) { return name == "MSE" || modifiedParents().count(name) > 0; }
 inline char residueCode(const std::string& name) {
-  char one = oneLetter(name);
+  char one = oneLetterView(name);
   if (one) return one;
   if (name == "MSE") return 'M';
   auto it = modifiedParents().find(name);
-  if (it != modifiedParents().end()) { char p = oneLetter(it->second); if (p) return p; }
+  if (it != modifiedParents().end()) { char p = oneLetterView(it->second); if (p) return p; }
   return 'X';
 }
 // AF3's fix_mse_residues and fix_arginines (template-input.js finishResidue)
@@ -107,109 +131,39 @@ inline void finishResidue(TemplateResidue& r, bool arginines = true) {
 // its first (boltz's, atomworks')
 struct AltAtom { std::string key, altLoc; double occupancy; };
 inline std::map<std::string, std::string> chosenAltLocs(const std::vector<AltAtom>& atoms, bool first = false) {
+  if (atoms.empty()) return {};
   if (first) {
     std::map<std::string, std::string> chosen;
-    for (auto& a : atoms) if (!a.altLoc.empty() && !chosen.count(a.key)) chosen[a.key] = a.altLoc;
+    for (const auto& a : atoms) if (!a.altLoc.empty()) chosen.emplace(a.key, a.altLoc);
     return chosen;
   }
   std::unordered_map<std::string, std::vector<std::pair<std::string, std::array<double, 2>>>> totals;
-  for (auto& a : atoms) {
+  for (const auto& a : atoms) {
     if (a.altLoc.empty()) continue;
     auto& per = totals[a.key];
-    auto p = std::find_if(per.begin(), per.end(), [&](auto& e) { return e.first == a.altLoc; });
+    auto p = std::find_if(per.begin(), per.end(), [&](const auto& e) { return e.first == a.altLoc; });
     if (p == per.end()) per.push_back({a.altLoc, {a.occupancy, 1}});
     else { p->second[0] = p->second[0] + a.occupancy; p->second[1] += 1; }
   }
   std::map<std::string, std::string> chosen;
   for (auto& [key, per] : totals) {
-    std::stable_sort(per.begin(), per.end(), [](auto& a, auto& b) { return a.first < b.first; });
+    std::stable_sort(per.begin(), per.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::string best;
     double bestOccupancy = -INFINITY;
-    for (auto& [alt, sc] : per) if (sc[0] / sc[1] > bestOccupancy) { best = alt; bestOccupancy = sc[0] / sc[1]; }
-    chosen[key] = best;
+    for (const auto& [alt, sc] : per) if (sc[0] / sc[1] > bestOccupancy) { best = alt; bestOccupancy = sc[0] / sc[1]; }
+    chosen[key] = std::move(best);
   }
   return chosen;
 }
 
-// chainResidues over shared/heads/superpose-pdb.js coordinateAtoms: a PDB's ATOM/HETATM records by fixed column
-inline TemplateStructure chainResidues(const std::string& text, const std::string* chain, const TemplatePolicy& policy = {}) {
-  struct A { std::array<double, 3> p; std::string name; bool hasChain; char chain; std::string resName, residue; double b; bool hetero; std::string alt; double occ; };
-  std::vector<A> atoms;
-  size_t start = 0;
-  while (start <= text.size()) {
-    size_t end = text.find('\n', start);
-    if (end == std::string::npos) end = text.size();
-    std::string line = text.substr(start, end - start);
-    start = end + 1;
-    auto slice = [&](size_t a, size_t b) { return a >= line.size() ? std::string() : line.substr(a, b - a); };
-    std::string record = slice(0, 6);
-    if (record != "ATOM  " && record != "HETATM") { if (end == text.size()) break; continue; }
-    double x = jsNumberOf(slice(30, 38)), y = jsNumberOf(slice(38, 46)), z = jsNumberOf(slice(46, 54));
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) { if (end == text.size()) break; continue; }
-    A a;
-    a.p = {x, y, z};
-    a.name = trimWs(slice(12, 16));
-    a.hasChain = line.size() > 21; a.chain = a.hasChain ? line[21] : 0;
-    a.resName = trimWs(slice(17, 20));
-    a.residue = trimWs(slice(22, 27));
-    double b = jsNumberOf(slice(60, 66));
-    a.b = std::isfinite(b) ? b : 0;
-    a.hetero = record == "HETATM";
-    a.alt = line.size() > 16 ? trimWs(std::string(1, line[16])) : "";
-    double occ = jsNumberOf(slice(54, 60));
-    a.occ = std::isfinite(occ) ? occ : 1;
-    atoms.push_back(a);
-    if (end == text.size()) break;
-  }
-  TemplateStructure s;
-  bool hasWanted = false;
-  char wanted = 0;
-  if (chain) { hasWanted = true; wanted = chain->empty() ? 0 : (*chain)[0]; }
-  else if (!atoms.empty()) {
-    int first = -1;
-    for (size_t i = 0; i < atoms.size(); ++i) if (!atoms[i].hetero) { first = (int)i; break; }
-    const A& w = atoms[first >= 0 ? first : 0];
-    hasWanted = w.hasChain; wanted = w.chain;
-  }
-  bool wantedNamesOne = !chain || chain->size() == 1;      // a chain id of two letters matches no PDB column
-  // (a record too short for the column has no chain - undefined - which matches an undefined wanted chain)
-  auto inChain = [&](const A& a) { return wantedNamesOne && hasWanted == a.hasChain && (!hasWanted || a.chain == wanted); };
-  std::vector<AltAtom> alts;
-  for (auto& a : atoms) alts.push_back({a.residue, inChain(a) ? a.alt : "", a.occ});
-  auto keep = chosenAltLocs(alts, policy.altlocFirst);
-  std::vector<std::string> order;
-  for (auto& a : atoms) {
-    if (!inChain(a)) continue;
-    if (!a.alt.empty()) { auto k = keep.find(a.residue); if (k == keep.end() || k->second != a.alt) continue; }
-    if (a.hetero && !keepsHetero(a.resName)) continue;
-    auto r = std::find_if(s.residues.begin(), s.residues.end(), [&](const TemplateResidue& x) { return x.number == a.residue; });
-    if (r == s.residues.end()) {
-      TemplateResidue nr;
-      nr.number = a.residue;
-      nr.code = residueCode(a.resName);
-      nr.resName = a.resName;
-      s.residues.push_back(nr);
-      r = s.residues.end() - 1;
-    }
-    if (!r->atom(a.name)) {
-      r->atoms.push_back({a.name, a.p});
-      r->atomCount += 1;
-      r->confidence += (a.b - r->confidence) / r->atomCount;
-    }
-  }
-  for (auto& r : s.residues) finishResidue(r, policy.arginines);
-  s.hasChain = hasWanted;
-  s.chain = hasWanted ? std::string(1, wanted) : "";
-  if (chain) s.chain = *chain;
-  for (auto& r : s.residues) s.sequence += r.code;
-  return s;
-}
-
 namespace cif_detail {
+inline bool isAsciiWs(unsigned char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+inline unsigned char toLowerAscii(unsigned char c) { return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c; }
+inline unsigned char toUpperAscii(unsigned char c) { return (c >= 'a' && c <= 'z') ? (unsigned char)(c - 32) : c; }
 inline bool ciStartsWith(std::string_view s, std::string_view pfx) {
   if (s.size() < pfx.size()) return false;
   for (size_t i = 0; i < pfx.size(); ++i)
-    if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)pfx[i])) return false;
+    if (toLowerAscii((unsigned char)s[i]) != toLowerAscii((unsigned char)pfx[i])) return false;
   return true;
 }
 inline bool ciEq(std::string_view s, std::string_view rhs) {
@@ -217,8 +171,8 @@ inline bool ciEq(std::string_view s, std::string_view rhs) {
 }
 inline std::string_view trimView(std::string_view s) {
   size_t a = 0, b = s.size();
-  while (a < b && std::isspace((unsigned char)s[a])) ++a;
-  while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+  while (a < b && isAsciiWs((unsigned char)s[a])) ++a;
+  while (b > a && isAsciiWs((unsigned char)s[b - 1])) --b;
   return s.substr(a, b - a);
 }
 inline std::string_view nextRawLine(std::string_view text, size_t& pos) {
@@ -267,7 +221,7 @@ inline std::string_view firstAtomSiteBlock(std::string_view text) {
       if (firstCol) {
         firstCol = false;
         size_t sp = 0;
-        while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
+        while (sp < h.size() && !isAsciiWs((unsigned char)h[sp])) ++sp;
         if (h.substr(0, sp).compare(0, 11, "_atom_site.") == 0) foundAtomSite = true;
       }
     }
@@ -283,7 +237,7 @@ inline bool hasPolySeqTag(std::string_view block) {
     std::string_view raw = nextRawLine(block, pos);
     if (!raw.empty() && raw[0] == ';') { skipTextField(block, pos); continue; }
     std::string_view line = trimView(raw);
-    if (ciStartsWith(line, "loop_") && line.size() > 5 && std::isspace((unsigned char)line[5]))   // `loop_ _entity_poly_seq.num` (#172)
+    if (ciStartsWith(line, "loop_") && line.size() > 5 && isAsciiWs((unsigned char)line[5]))   // `loop_ _entity_poly_seq.num` (#172)
       line = trimView(line.substr(5));
     if (ciStartsWith(line, "_entity_poly_seq.") ||
         ciStartsWith(line, "_pdbx_poly_seq_scheme."))
@@ -292,22 +246,27 @@ inline bool hasPolySeqTag(std::string_view block) {
   return false;
 }
 inline bool isLoopTerminator(std::string_view line) {
-  return line.empty() || line[0] == '#' || line[0] == '_' ||
-         ciStartsWith(line, "loop_") || ciStartsWith(line, "data_") ||
-         ciStartsWith(line, "stop_") || ciStartsWith(line, "global_") ||
-         ciStartsWith(line, "save_");
+  if (line.empty()) return true;
+  const char c = line[0];
+  if (c == '#' || c == '_') return true;
+  if (c == 'l' || c == 'L') return ciStartsWith(line, "loop_");
+  if (c == 'd' || c == 'D') return ciStartsWith(line, "data_");
+  if (c == 's' || c == 'S') return ciStartsWith(line, "stop_") || ciStartsWith(line, "save_");
+  if (c == 'g' || c == 'G') return ciStartsWith(line, "global_");
+  return false;
 }
 // Tokenize one mmCIF row: a quoted value ends at the matching quote followed by whitespace or EOL
 // so quoted names with embedded primes (e.g. 'C1'') stay intact; unquoted tokens keep their primes.
 inline void splitFields(std::string_view line, std::vector<std::string_view>& out) {
   out.clear();
+  const char* p = line.data();
   size_t i = 0, n = line.size();
   while (i < n) {
-    unsigned char c = (unsigned char)line[i];
-    if (std::isspace(c)) { ++i; continue; }
+    unsigned char c = (unsigned char)p[i];
+    if (isAsciiWs(c)) { ++i; continue; }
     if (c == '\'' || c == '"') {
       size_t close = line.find((char)c, i + 1);
-      while (close != std::string_view::npos && close + 1 < n && !std::isspace((unsigned char)line[close + 1]))
+      while (close != std::string_view::npos && close + 1 < n && !isAsciiWs((unsigned char)p[close + 1]))
         close = line.find((char)c, close + 1);
       if (close != std::string_view::npos) {
         out.push_back(line.substr(i + 1, close - i - 1));
@@ -315,15 +274,54 @@ inline void splitFields(std::string_view line, std::vector<std::string_view>& ou
         continue;
       }
     }
-    size_t j = i;
-    while (j < n && !std::isspace((unsigned char)line[j])) ++j;
+    size_t j = i + 1;
+    while (j < n && !isAsciiWs((unsigned char)p[j])) ++j;
     out.push_back(line.substr(i, j - i));
     i = j;
   }
 }
+// Exact IEEE-754 double fast path (Clinger 1990 Theorem 1: <=15 sig digits and 10^frac <= 10^15 are exact in binary64,
+// so a single division is 0-ULP correctly rounded). Returns true iff fast path handled the entire trimmed string.
+inline bool tryParseFixedDouble(std::string_view sv, double& out) {
+  static constexpr double kPow10[16] = {
+      1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+  const size_t n = sv.size();
+  if (n == 0 || n > 24) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (sv[i] == '-') { neg = true; ++i; }
+  else if (sv[i] == '+') { ++i; }
+  uint64_t mant = 0;
+  int sig = 0, frac = 0;
+  bool seenDot = false, anyDigit = false;
+  for (; i < n; ++i) {
+    const unsigned char c = (unsigned char)sv[i];
+    const unsigned d = (unsigned)(c - '0');
+    if (d < 10u) {
+      anyDigit = true;
+      if (sig > 0 || d != 0u) {
+        if (++sig > 15) return false;
+        mant = mant * 10u + d;
+      }
+      if (seenDot) {
+        if (++frac > 15) return false;
+      }
+    } else if (c == '.' && !seenDot) {
+      seenDot = true;
+    } else {
+      return false;
+    }
+  }
+  if (!anyDigit) return false;
+  double v = frac == 0 ? (double)mant : (double)mant / kPow10[frac];
+  out = neg ? -v : v;
+  return true;
+}
 // Fast zero-alloc decimal float matching jsParseFloat semantics exactly on fallback.
 inline double parseFloat(std::string_view sv) {
   if (sv.empty() || sv == "?" || sv == ".") return NAN;
+  double fast = 0.0;
+  if (tryParseFixedDouble(sv, fast)) return fast;
   if (sv.size() < 64) {
     bool simple = true, anyDigit = false;
     size_t i = (sv[0] == '+' || sv[0] == '-') ? 1 : 0;
@@ -345,6 +343,14 @@ inline double parseFloat(std::string_view sv) {
   }
   return jsParseFloat(std::string(sv));
 }
+// Fast zero-alloc jsNumberOf matching JS Number(text) semantics (blank -> 0, exact fallback for hex/exp/etc.).
+inline double parseNumberView(std::string_view sv) {
+  sv = trimView(sv);
+  if (sv.empty()) return 0.0;
+  double fast = 0.0;
+  if (tryParseFixedDouble(sv, fast)) return fast;
+  return jsNumberOf(std::string(sv));
+}
 // Fast zero-alloc integer parser matching jsParseInt semantics exactly (exact <= 15 digits).
 inline double parseInt(std::string_view sv) {
   if (sv.empty() || sv == "?" || sv == ".") return NAN;
@@ -362,6 +368,141 @@ inline double parseInt(std::string_view sv) {
   return neg ? -(double)val : (double)val;
 }
 }  // namespace cif_detail
+
+// chainResidues over shared/heads/superpose-pdb.js coordinateAtoms: a PDB's ATOM/HETATM records by fixed column
+inline TemplateStructure chainResidues(const std::string& text, const std::string* chain, const TemplatePolicy& policy = {}) {
+  struct A {
+    std::array<double, 3> p;
+    std::string_view name, resName, residue, alt;
+    double b, occ;
+    bool hasChain, hetero;
+    char chain;
+  };
+  const bool wantedGiven = chain != nullptr;
+  const bool wantedNamesOne = !wantedGiven || chain->size() == 1;   // a chain id of two letters matches no PDB column
+  bool hasWanted = wantedGiven;
+  char wanted = (wantedGiven && !chain->empty()) ? (*chain)[0] : 0;
+  bool lockedChain = wantedGiven;
+  bool haveFirstAny = false;
+  bool firstAnyHasChain = false;
+  char firstAnyChain = 0;
+  std::vector<A> atoms;
+  std::vector<AltAtom> alts;
+  const std::string_view tv(text);
+  size_t start = 0;
+  auto sliceView = [](std::string_view line, size_t a, size_t b) -> std::string_view {
+    if (a >= line.size()) return {};
+    return line.substr(a, std::min(b, line.size()) - a);
+  };
+  while (start <= tv.size()) {
+    size_t end = tv.find('\n', start);
+    if (end == std::string_view::npos) end = tv.size();
+    std::string_view line = tv.substr(start, end - start);
+    start = end + 1;
+    if (line.size() < 6) { if (end == tv.size()) break; continue; }
+    const bool isAtom = (line.compare(0, 6, "ATOM  ") == 0);
+    const bool isHet = !isAtom && (line.compare(0, 6, "HETATM") == 0);
+    if (!isAtom && !isHet) { if (end == tv.size()) break; continue; }
+    const bool lineHasChain = line.size() > 21;
+    const char lineChain = lineHasChain ? line[21] : 0;
+    if (lockedChain) {
+      if (!wantedNamesOne || hasWanted != lineHasChain || (hasWanted && lineChain != wanted)) {
+        if (end == tv.size()) break;
+        continue;
+      }
+    }
+    const double x = cif_detail::parseNumberView(sliceView(line, 30, 38));
+    const double y = cif_detail::parseNumberView(sliceView(line, 38, 46));
+    const double z = cif_detail::parseNumberView(sliceView(line, 46, 54));
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) { if (end == tv.size()) break; continue; }
+    if (!lockedChain) {
+      if (!haveFirstAny) { haveFirstAny = true; firstAnyHasChain = lineHasChain; firstAnyChain = lineChain; }
+      if (!isHet) {
+        hasWanted = lineHasChain;
+        wanted = lineChain;
+        lockedChain = true;
+      }
+    }
+    A a;
+    a.p = {x, y, z};
+    a.name = cif_detail::trimView(sliceView(line, 12, 16));
+    a.hasChain = lineHasChain;
+    a.chain = lineChain;
+    a.resName = cif_detail::trimView(sliceView(line, 17, 20));
+    a.residue = cif_detail::trimView(sliceView(line, 22, 27));
+    const double b = cif_detail::parseNumberView(sliceView(line, 60, 66));
+    a.b = std::isfinite(b) ? b : 0;
+    a.hetero = isHet;
+    a.alt = line.size() > 16 ? cif_detail::trimView(line.substr(16, 1)) : std::string_view();
+    if (!a.alt.empty()) {
+      const double occ = cif_detail::parseNumberView(sliceView(line, 54, 60));
+      a.occ = std::isfinite(occ) ? occ : 1;
+    } else {
+      a.occ = 1;
+    }
+    atoms.push_back(a);
+    if (end == tv.size()) break;
+  }
+  if (!lockedChain && haveFirstAny) {
+    hasWanted = firstAnyHasChain;
+    wanted = firstAnyChain;
+  }
+  TemplateStructure s;
+  // (a record too short for the column has no chain - undefined - which matches an undefined wanted chain)
+  auto inChain = [&](const A& a) { return wantedNamesOne && hasWanted == a.hasChain && (!hasWanted || a.chain == wanted); };
+  for (const auto& a : atoms)
+    if (!a.alt.empty() && inChain(a)) alts.push_back({std::string(a.residue), std::string(a.alt), a.occ});
+  const auto keep = chosenAltLocs(alts, policy.altlocFirst);
+  std::unordered_map<std::string_view, size_t> resIdx;
+  resIdx.reserve(atoms.size() / 6 + 16);
+  std::string_view lastRes;
+  size_t lastPos = 0;
+  std::string tmpName, tmpResName;
+  for (const auto& a : atoms) {
+    if (!inChain(a)) continue;
+    if (!a.alt.empty()) {
+      tmpResName.assign(a.residue);
+      auto k = keep.find(tmpResName);
+      if (k == keep.end() || k->second != a.alt) continue;
+    }
+    if (a.hetero) {
+      tmpResName.assign(a.resName);
+      if (!keepsHetero(tmpResName)) continue;
+    }
+    size_t pos;
+    if (!s.residues.empty() && a.residue == lastRes) {
+      pos = lastPos;
+    } else {
+      auto [it, inserted] = resIdx.emplace(a.residue, s.residues.size());
+      if (inserted) {
+        TemplateResidue nr;
+        nr.number.assign(a.residue);
+        nr.resName.assign(a.resName);
+        nr.code = residueCode(nr.resName);
+        s.residues.push_back(std::move(nr));
+      }
+      pos = it->second;
+      lastRes = a.residue;
+      lastPos = pos;
+    }
+    TemplateResidue& r = s.residues[pos];
+    bool dup = false;
+    for (const auto& e : r.atoms) if (e.first == a.name) { dup = true; break; }
+    if (!dup) {
+      tmpName.assign(a.name);
+      r.atoms.push_back({std::move(tmpName), a.p});
+      r.atomCount += 1;
+      r.confidence += (a.b - r.confidence) / r.atomCount;
+    }
+  }
+  for (auto& r : s.residues) finishResidue(r, policy.arginines);
+  s.hasChain = hasWanted;
+  s.chain = hasWanted ? std::string(1, wanted) : "";
+  if (chain) s.chain = *chain;
+  s.sequence.reserve(s.residues.size());
+  for (const auto& r : s.residues) s.sequence += r.code;
+  return s;
+}
 
 // cpu/design/mpnn/pdb.js parseCIFAtoms: the first _atom_site loop's first model
 struct CifAtom {
@@ -388,7 +529,7 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
       std::string_view h = cif_detail::trimView(hr);
       if (h.empty() || h[0] != '_') { pos = saved; break; }
       size_t sp = 0;
-      while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
+      while (sp < h.size() && !cif_detail::isAsciiWs((unsigned char)h[sp])) ++sp;
       columns.push_back(h.substr(0, sp));
     }
     if (columns.empty() || columns[0].compare(0, 11, "_atom_site.") != 0) continue;
@@ -418,8 +559,9 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
     const int cZ = findCol("Cartn_z");
     const int cOcc = findCol("occupancy");
     const size_t ncols = columns.size();
+    atoms.reserve(std::min<size_t>(n / 80 + 16, 262144));
     bool haveFirst = false;
-    std::string firstModel;
+    std::string_view firstModel;
     while (pos <= n) {
       std::string_view line = cif_detail::nextLine(text, pos);
       if (cif_detail::isLoopTerminator(line)) break;
@@ -427,7 +569,7 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
       if (row.empty() || row.size() < ncols) continue;
       auto pick = [&](int col, std::string_view fb) -> std::string_view { return col < 0 ? fb : row[col]; };
       std::string_view model = pick(cModel, "1");
-      if (!haveFirst) { firstModel.assign(model); haveFirst = true; }
+      if (!haveFirst) { firstModel = model; haveFirst = true; }
       if (model != firstModel) break;
       CifAtom a;
       std::string_view iCode = pick(cIns, "");
@@ -438,7 +580,7 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
       if (altLoc != "." && altLoc != "?") a.altLoc.assign(altLoc);
       std::string_view comp = pick(cAuthComp, pick(cLabelComp, ""));
       a.resName.assign(comp);
-      for (char& ch : a.resName) ch = (char)std::toupper((unsigned char)ch);
+      for (char& ch : a.resName) ch = (char)cif_detail::toUpperAscii((unsigned char)ch);
       std::string_view ch = pick(cAuthAsym, pick(cLabelAsym, "A"));
       std::string_view lch = pick(cLabelAsym, ch);
       a.chain.assign(ch);
@@ -492,7 +634,7 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
       std::string_view h = cif_detail::trimView(hr);
       if (h.empty() || h[0] != '_') { pos = saved; break; }
       size_t sp = 0;
-      while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
+      while (sp < h.size() && !cif_detail::isAsciiWs((unsigned char)h[sp])) ++sp;
       columns.push_back(h.substr(0, sp));
     }
     if (columns.empty() || columns[0].compare(0, 17, "_entity_poly_seq.") != 0) continue;
@@ -503,75 +645,247 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
       if (columns[k] == "_entity_poly_seq.mon_id") cm = (int)k;
     }
     if (ce < 0 || cn < 0 || cm < 0) continue;
-    std::set<std::pair<std::string, int>> seen;
+    std::unordered_map<std::string_view, std::unordered_set<int>> seen;
     while (pos <= n) {
       const size_t saved = pos;
       std::string_view line = cif_detail::nextLine(text, pos);
       if (cif_detail::isLoopTerminator(line)) { if (saved < n) pos = saved; break; }
       cif_detail::splitFields(line, row);
       if (row.size() < columns.size()) continue;
-      const double raw = cif_detail::parseInt(row[cn]);
-      if (!std::isfinite(raw) || raw < 1 || raw > INT_MAX) continue;
-      const int num = (int)raw;
-      std::string entity(row[ce]);
-      if (!seen.insert({entity, num}).second) continue;
+      const double rawNum = cif_detail::parseInt(row[cn]);
+      if (!std::isfinite(rawNum) || rawNum < 1 || rawNum > INT_MAX) continue;
+      const int num = (int)rawNum;
+      if (!seen[row[ce]].insert(num).second) continue;
       std::string mon(row[cm]);
-      for (char& ch : mon) ch = (char)std::toupper((unsigned char)ch);
-      out[std::move(entity)].emplace_back(num, std::move(mon));
+      for (char& ch : mon) ch = (char)cif_detail::toUpperAscii((unsigned char)ch);
+      out[std::string(row[ce])].emplace_back(num, std::move(mon));
     }
   }
   return out;
 }
 
 inline TemplateStructure residuesFromCif(const std::string& text, const std::string* chain, const TemplatePolicy& policy = {}) {
-  std::vector<CifAtom> atoms;
-  auto labelled = [](const CifAtom& a) {
-    return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq && std::fabs(a.labelSeq) < INT_MAX;
+  auto isLabelledVal = [](double v) {
+    return std::isfinite(v) && std::floor(v) == v && std::fabs(v) < INT_MAX;
   };
-  const std::string_view block = cif_detail::firstAtomSiteBlock(text);
-  std::vector<CifAtom> parsed = parseCifAtoms(text);
-  // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i.
-  // Every residue the file lists counts, before the filter below: AlphaFold 3 reads an ACE cap as the chain's residue 0, 'X')
-  std::map<std::string, std::map<std::string, int>> rank;
-  if (!cif_detail::hasPolySeqTag(block))
-    for (auto& a : parsed)
-      if (labelled(a)) { auto& r = rank[a.chain]; a.labelSeq = r.emplace(a.key, (int)r.size() + 1).first->second; }
-  // (an atom at occupancy 0 is still an atom of the template, as AlphaFold 3 has it: its template atom mask is 1 for every
-  // atom present and occupancy is only recorded beside it (structure.py to_res_arrays). Occupancy only chooses between
-  // alternate locations below. colabfold-cpp#3: a template whose atoms were all 0.00 aborted the whole job.)
-  // A present atom needs three coordinates that stay finite in the float template slot.
-  for (auto& a : parsed)
-    if ((!a.hetero || a.resName == "MSE" || (keepsHetero(a.resName) && labelled(a)))
-        && std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z)
-        && std::isfinite((float)a.x) && std::isfinite((float)a.y) && std::isfinite((float)a.z))
-      atoms.push_back(std::move(a));
+  const std::string_view tv(text);
+  const std::string_view block = cif_detail::firstAtomSiteBlock(tv);
+  const bool hasPolySeq = cif_detail::hasPolySeqTag(block);
+  // Predicate-pushdown single-pass _atom_site scanner: skips non-target chains before float parsing or string alloc.
+  struct AtomRef {
+    std::string_view name, altLoc, comp, lch, entity, auth, iCode, label;
+    double x, y, z, occ;
+    int labelSeq;
+    bool hasLabel;
+  };
+  std::vector<AtomRef> atoms;
+  std::unordered_map<std::string, int> wantedRank;
+  std::unordered_map<std::string_view, std::unordered_map<std::string, int>> earlyRank;
+  bool haveWanted = chain != nullptr;
+  std::string_view wantedSv = chain ? std::string_view(*chain) : std::string_view();
+  bool anyAltLoc = false;
+
+  auto buildKey = [](std::string& dst, std::string_view lch, std::string_view label,
+                     std::string_view auth, std::string_view iCode) {
+    dst.clear();
+    if (label.empty() || label == "." || label == "?") {
+      dst.push_back('A'); dst.append(auth); dst.push_back('\0'); dst.append(iCode);
+    } else {
+      dst.push_back('L'); dst.append(lch); dst.push_back('\0'); dst.append(label);
+    }
+  };
+  std::string keyBuf, lastRankKey, tmpRes;
+  int lastRankVal = 0;
+  bool hasLastRank = false;
+  std::vector<std::string_view> row;
+  row.reserve(32);
+
+  size_t pos = 0;
+  const size_t n = tv.size();
+  while (pos <= n) {
+    std::string_view raw = cif_detail::nextRawLine(tv, pos);
+    if (!raw.empty() && raw[0] == ';') { cif_detail::skipTextField(tv, pos); continue; }
+    std::string_view t = cif_detail::trimView(raw);
+    if (!cif_detail::ciEq(t, "loop_")) continue;
+    std::vector<std::string_view> columns;
+    while (pos <= n) {
+      size_t saved = pos;
+      std::string_view hr = cif_detail::nextRawLine(tv, pos);
+      if (!hr.empty() && hr[0] == ';') { pos = saved; break; }
+      std::string_view h = cif_detail::trimView(hr);
+      if (h.empty() || h[0] != '_') { pos = saved; break; }
+      size_t sp = 0;
+      while (sp < h.size() && !cif_detail::isAsciiWs((unsigned char)h[sp])) ++sp;
+      columns.push_back(h.substr(0, sp));
+    }
+    if (columns.empty() || columns[0].compare(0, 11, "_atom_site.") != 0) continue;
+    auto findCol = [&](std::string_view suffix) -> int {
+      for (size_t k = 0; k < columns.size(); ++k) {
+        std::string_view c = columns[k];
+        size_t at = c.find("_atom_site.");
+        if (at != std::string_view::npos && c.substr(at + 11) == suffix) return (int)k;
+      }
+      return -1;
+    };
+    const int cModel = findCol("pdbx_PDB_model_num");
+    const int cIns = findCol("pdbx_PDB_ins_code");
+    const int cAlt = findCol("label_alt_id");
+    const int cGroup = findCol("group_PDB");
+    const int cAuthAtom = findCol("auth_atom_id");
+    const int cLabelAtom = findCol("label_atom_id");
+    const int cAuthComp = findCol("auth_comp_id");
+    const int cLabelComp = findCol("label_comp_id");
+    const int cAuthAsym = findCol("auth_asym_id");
+    const int cLabelAsym = findCol("label_asym_id");
+    const int cEntity = findCol("label_entity_id");
+    const int cLabelSeq = findCol("label_seq_id");
+    const int cAuthSeq = findCol("auth_seq_id");
+    const int cX = findCol("Cartn_x");
+    const int cY = findCol("Cartn_y");
+    const int cZ = findCol("Cartn_z");
+    const int cOcc = findCol("occupancy");
+    const size_t ncols = columns.size();
+    bool haveFirst = false;
+    std::string_view firstModel;
+    while (pos <= n) {
+      std::string_view line = cif_detail::nextLine(tv, pos);
+      if (cif_detail::isLoopTerminator(line)) break;
+      cif_detail::splitFields(line, row);
+      if (row.empty() || row.size() < ncols) continue;
+      auto pick = [&](int col, std::string_view fb) -> std::string_view { return col < 0 ? fb : row[col]; };
+      const std::string_view model = pick(cModel, "1");
+      if (!haveFirst) { firstModel = model; haveFirst = true; }
+      if (model != firstModel) break;
+      const std::string_view ch = pick(cAuthAsym, pick(cLabelAsym, "A"));
+      if (haveWanted && ch != wantedSv) continue;
+      const std::string_view lch = pick(cLabelAsym, ch);
+      const std::string_view label = pick(cLabelSeq, ".");
+      const std::string_view auth = pick(cAuthSeq, label);
+      std::string_view iCode = pick(cIns, "");
+      if (iCode == "." || iCode == "?") iCode = "";
+      double lseq = cif_detail::parseInt(label);
+      const bool lab = isLabelledVal(lseq);
+      // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i.
+      // Every residue the file lists counts, before the filter below: AlphaFold 3 reads an ACE cap as the chain's residue 0, 'X')
+      if (!hasPolySeq && lab) {
+        buildKey(keyBuf, lch, label, auth, iCode);
+        if (haveWanted) {
+          if (hasLastRank && keyBuf == lastRankKey) {
+            lseq = lastRankVal;
+          } else {
+            auto [it, ins] = wantedRank.emplace(keyBuf, (int)wantedRank.size() + 1);
+            lseq = it->second;
+            lastRankKey = keyBuf;
+            lastRankVal = it->second;
+            hasLastRank = true;
+          }
+        } else {
+          auto& r = earlyRank[ch];
+          lseq = r.emplace(keyBuf, (int)r.size() + 1).first->second;
+        }
+      }
+      const bool hetero = pick(cGroup, "ATOM") == "HETATM";
+      const std::string_view comp = pick(cAuthComp, pick(cLabelComp, ""));
+      if (hetero) {
+        tmpRes.assign(comp);
+        for (char& c : tmpRes) c = (char)cif_detail::toUpperAscii((unsigned char)c);
+        if (tmpRes != "MSE" && !(keepsHetero(tmpRes) && lab)) continue;
+      }
+      // (an atom at occupancy 0 is still an atom of the template, as AlphaFold 3 has it: its template atom mask is 1 for every
+      // atom present and occupancy is only recorded beside it (structure.py to_res_arrays). Occupancy only chooses between
+      // alternate locations below. colabfold-cpp#3: a template whose atoms were all 0.00 aborted the whole job.)
+      // A present atom needs three coordinates that stay finite in the float template slot.
+      const double x = cif_detail::parseFloat(pick(cX, "?"));
+      const double y = cif_detail::parseFloat(pick(cY, "?"));
+      const double z = cif_detail::parseFloat(pick(cZ, "?"));
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+          !std::isfinite((float)x) || !std::isfinite((float)y) || !std::isfinite((float)z))
+        continue;
+      if (!haveWanted) {
+        haveWanted = true;
+        wantedSv = ch;
+        if (!hasPolySeq) {
+          auto it = earlyRank.find(ch);
+          if (it != earlyRank.end()) wantedRank = std::move(it->second);
+          earlyRank.clear();
+        }
+      }
+      std::string_view altLoc = pick(cAlt, "");
+      if (altLoc == "." || altLoc == "?") altLoc = {};
+      double occ = 0.0;
+      if (!altLoc.empty()) {
+        anyAltLoc = true;
+        const double rawOcc = cif_detail::parseFloat(pick(cOcc, "1"));
+        occ = std::isnan(rawOcc) || rawOcc == 0 ? 0 : rawOcc;
+      }
+      atoms.push_back({pick(cAuthAtom, pick(cLabelAtom, "")), altLoc, comp, lch, pick(cEntity, ""),
+                       auth, iCode, label, x, y, z, occ, lab ? (int)lseq : 0, lab});
+    }
+    break;
+  }
+
   TemplateStructure s;
-  bool hasWanted = chain != nullptr || !atoms.empty();
-  std::string wanted = chain ? *chain : (atoms.empty() ? "" : atoms[0].chain);
-  s.counted = (int)rank[wanted].size();
-  std::vector<AltAtom> alts;
-  for (auto& a : atoms) if (a.chain == wanted) alts.push_back({a.key, a.altLoc, a.occupancy});
-  auto keep = chosenAltLocs(alts, policy.altlocFirst);
-  std::map<std::string, size_t> index;
+  const bool hasWanted = chain != nullptr || !atoms.empty();
+  const std::string wanted = chain ? *chain : (haveWanted ? std::string(wantedSv) : std::string());
+  if (!hasPolySeq) {
+    if (haveWanted) s.counted = (int)wantedRank.size();
+    else {
+      auto it = earlyRank.find(wanted);
+      s.counted = it != earlyRank.end() ? (int)it->second.size() : 0;
+    }
+  }
+  std::map<std::string, std::string> keep;
+  if (anyAltLoc) {
+    std::vector<AltAtom> alts;
+    for (const auto& a : atoms) {
+      if (a.altLoc.empty()) continue;
+      buildKey(keyBuf, a.lch, a.label, a.auth, a.iCode);
+      alts.push_back({keyBuf, std::string(a.altLoc), a.occ});
+    }
+    keep = chosenAltLocs(alts, policy.altlocFirst);
+  }
+  std::unordered_map<std::string, size_t> index;
+  index.reserve(atoms.size() / 6 + 16);
   struct Part { std::string chain, entity; std::vector<size_t> residues; };
   std::vector<Part> parts;
-  for (auto& a : atoms) {
-    if (a.chain != wanted) continue;
-    if (!a.altLoc.empty()) { auto k = keep.find(a.key); if (k == keep.end() || k->second != a.altLoc) continue; }
-    auto [it, inserted] = index.emplace(a.key, s.residues.size());
-    if (inserted) {
-      TemplateResidue nr;
-      nr.number = a.number;
-      nr.hasLabel = labelled(a); nr.labelSeq = nr.hasLabel ? (int)a.labelSeq : 0;
-      nr.code = residueCode(a.resName);
-      nr.resName = a.resName;
-      s.residues.push_back(nr);
-      auto part = std::find_if(parts.begin(), parts.end(), [&](const Part& p) { return p.chain == a.labelChain; });
-      if (part == parts.end()) { parts.push_back({a.labelChain, a.entity, {}}); part = parts.end() - 1; }
-      part->residues.push_back(it->second);
+  std::string lastKey;
+  size_t lastResIdx = 0;
+  bool hasLastKey = false;
+  for (const auto& a : atoms) {
+    buildKey(keyBuf, a.lch, a.label, a.auth, a.iCode);
+    if (!a.altLoc.empty()) {
+      auto k = keep.find(keyBuf);
+      if (k == keep.end() || k->second != a.altLoc) continue;
     }
-    auto& r = s.residues[it->second];
-    if (!r.atom(a.name)) r.atoms.push_back({a.name, {a.x, a.y, a.z}});
+    size_t resIdx;
+    if (hasLastKey && keyBuf == lastKey) {
+      resIdx = lastResIdx;
+    } else {
+      auto [it, inserted] = index.emplace(keyBuf, s.residues.size());
+      if (inserted) {
+        TemplateResidue nr;
+        nr.number.reserve(a.auth.size() + a.iCode.size());
+        nr.number.assign(a.auth);
+        nr.number.append(a.iCode);
+        nr.hasLabel = a.hasLabel;
+        nr.labelSeq = a.labelSeq;
+        nr.resName.assign(a.comp);
+        for (char& c : nr.resName) c = (char)cif_detail::toUpperAscii((unsigned char)c);
+        nr.code = residueCode(nr.resName);
+        s.residues.push_back(std::move(nr));
+        auto part = std::find_if(parts.begin(), parts.end(), [&](const Part& p) { return p.chain == a.lch; });
+        if (part == parts.end()) { parts.push_back({std::string(a.lch), std::string(a.entity), {}}); part = parts.end() - 1; }
+        part->residues.push_back(it->second);
+      }
+      resIdx = it->second;
+      lastKey = keyBuf;
+      lastResIdx = resIdx;
+      hasLastKey = true;
+    }
+    auto& r = s.residues[resIdx];
+    bool dup = false;
+    for (const auto& e : r.atoms) if (e.first == a.name) { dup = true; break; }
+    if (!dup) r.atoms.push_back({std::string(a.name), {a.x, a.y, a.z}});
   }
   for (auto& r : s.residues) finishResidue(r, policy.arginines);
   // templateIndices address one author chain. If it spans several label chains, append
@@ -599,15 +913,16 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
     }
     // AF3 keeps unresolved positions with their restype and no atoms.
     if (expand && !full.empty()) {
-      std::set<int> have;
-      for (auto& r : s.residues) have.insert(r.labelSeq);
-      for (auto& [num, mon] : full) {
+      std::unordered_set<int> have;
+      have.reserve(s.residues.size() * 2 + 8);
+      for (const auto& r : s.residues) have.insert(r.labelSeq);
+      for (const auto& [num, mon] : full) {
         if (have.count(num)) continue;
         TemplateResidue nr;
         nr.number = "seqres:" + std::to_string(num);
         nr.hasLabel = true; nr.labelSeq = num;
         nr.code = residueCode(mon); nr.resName = mon;
-        s.residues.push_back(nr);
+        s.residues.push_back(std::move(nr));
       }
       std::stable_sort(s.residues.begin(), s.residues.end(),
                        [](const TemplateResidue& a, const TemplateResidue& b) { return a.labelSeq < b.labelSeq; });
@@ -615,65 +930,245 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
     // Boltz-2 aligns the resolved residues to the full sequence in boltzTemplateMap.
     if (policy.boltzOffsets && !full.empty()) {
       s.hasFullSequence = true;
+      s.fullSequence.reserve(full.size());
       for (const auto& mon : full) s.fullSequence.push_back(mon.second);
     }
   }
   s.hasChain = hasWanted;
   s.chain = wanted;
-  for (auto& r : s.residues) s.sequence += r.code;
+  s.sequence.reserve(s.residues.size());
+  for (const auto& r : s.residues) s.sequence += r.code;
   return s;
 }
 
 // ---------------------------------------------------------------- the query map
-inline int blosum62(char a, char b) {
-  static const std::string order = "ARNDCQEGHILKMFPSTWYV";
-  static const int8_t S[20][20] = {
-    { 4,-1,-2,-2, 0,-1,-1, 0,-2,-1,-1,-1,-1,-2,-1, 1, 0,-3,-2, 0},
-    {-1, 5, 0,-2,-3, 1, 0,-2, 0,-3,-2, 2,-1,-3,-2,-1,-1,-3,-2,-3},
-    {-2, 0, 6, 1,-3, 0, 0, 0, 1,-3,-3, 0,-2,-3,-2, 1, 0,-4,-2,-3},
-    {-2,-2, 1, 6,-3, 0, 2,-1,-1,-3,-4,-1,-3,-3,-1, 0,-1,-4,-3,-3},
-    { 0,-3,-3,-3, 9,-3,-4,-3,-3,-1,-1,-3,-1,-2,-3,-1,-1,-2,-2,-1},
-    {-1, 1, 0, 0,-3, 5, 2,-2, 0,-3,-2, 1, 0,-3,-1, 0,-1,-2,-1,-2},
-    {-1, 0, 0, 2,-4, 2, 5,-2, 0,-3,-3, 1,-2,-3,-1, 0,-1,-3,-2,-2},
-    { 0,-2, 0,-1,-3,-2,-2, 6,-2,-4,-4,-2,-3,-3,-2, 0,-2,-2,-3,-3},
-    {-2, 0, 1,-1,-3, 0, 0,-2, 8,-3,-3,-1,-2,-1,-2,-1,-2,-2, 2,-3},
-    {-1,-3,-3,-3,-1,-3,-3,-4,-3, 4, 2,-3, 1, 0,-3,-2,-1,-3,-1, 3},
-    {-1,-2,-3,-4,-1,-2,-3,-4,-3, 2, 4,-2, 2, 0,-3,-2,-1,-2,-1, 1},
-    {-1, 2, 0,-1,-3, 1, 1,-2,-1,-3,-2, 5,-1,-3,-1, 0,-1,-3,-2,-2},
-    {-1,-1,-2,-3,-1, 0,-2,-3,-2, 1, 2,-1, 5, 0,-2,-1,-1,-1,-1, 1},
-    {-2,-3,-3,-3,-2,-3,-3,-3,-1, 0, 0,-3, 0, 6,-4,-2,-2, 1, 3,-1},
-    {-1,-2,-2,-1,-3,-1,-1,-2,-2,-3,-3,-1,-2,-4, 7,-1,-1,-4,-3,-2},
-    { 1,-1, 1, 0,-1, 0, 0, 0,-1,-2,-2, 0,-1,-2,-1, 4, 1,-3,-2,-2},
-    { 0,-1, 0,-1,-1,-1,-1,-2,-2,-1,-1,-1,-1,-2,-1, 1, 5,-2,-2, 0},
-    {-3,-3,-4,-4,-2,-2,-3,-2,-2,-3,-2,-3,-1, 1,-4,-3,-2,11, 2,-3},
-    {-2,-2,-2,-3,-2,-1,-2,-3, 2,-1,-1,-2,-1, 3,-3,-2,-2, 2, 7,-1},
-    { 0,-3,-3,-3,-1,-2,-2,-3,-3, 3, 1,-2, 1,-1,-2,-2, 0,-3,-1, 4}};
-  size_t i = order.find(a), j = order.find(b);
-  if (i == std::string::npos || j == std::string::npos) return a == b ? 1 : -1;   // (a run of X still aligns to a run of UNK)
-  return S[i][j];
+inline const std::array<int8_t, 256>& blosum62Lut() {
+  static const std::array<int8_t, 256> lut = [] {
+    std::array<int8_t, 256> t;
+    t.fill(-1);
+    const char order[21] = "ARNDCQEGHILKMFPSTWYV";
+    for (int i = 0; i < 20; ++i) t[(unsigned char)order[i]] = (int8_t)i;
+    return t;
+  }();
+  return lut;
 }
+inline constexpr int8_t BLOSUM62_TABLE[20][20] = {
+  { 4,-1,-2,-2, 0,-1,-1, 0,-2,-1,-1,-1,-1,-2,-1, 1, 0,-3,-2, 0},
+  {-1, 5, 0,-2,-3, 1, 0,-2, 0,-3,-2, 2,-1,-3,-2,-1,-1,-3,-2,-3},
+  {-2, 0, 6, 1,-3, 0, 0, 0, 1,-3,-3, 0,-2,-3,-2, 1, 0,-4,-2,-3},
+  {-2,-2, 1, 6,-3, 0, 2,-1,-1,-3,-4,-1,-3,-3,-1, 0,-1,-4,-3,-3},
+  { 0,-3,-3,-3, 9,-3,-4,-3,-3,-1,-1,-3,-1,-2,-3,-1,-1,-2,-2,-1},
+  {-1, 1, 0, 0,-3, 5, 2,-2, 0,-3,-2, 1, 0,-3,-1, 0,-1,-2,-1,-2},
+  {-1, 0, 0, 2,-4, 2, 5,-2, 0,-3,-3, 1,-2,-3,-1, 0,-1,-3,-2,-2},
+  { 0,-2, 0,-1,-3,-2,-2, 6,-2,-4,-4,-2,-3,-3,-2, 0,-2,-2,-3,-3},
+  {-2, 0, 1,-1,-3, 0, 0,-2, 8,-3,-3,-1,-2,-1,-2,-1,-2,-2, 2,-3},
+  {-1,-3,-3,-3,-1,-3,-3,-4,-3, 4, 2,-3, 1, 0,-3,-2,-1,-3,-1, 3},
+  {-1,-2,-3,-4,-1,-2,-3,-4,-3, 2, 4,-2, 2, 0,-3,-2,-1,-2,-1, 1},
+  {-1, 2, 0,-1,-3, 1, 1,-2,-1,-3,-2, 5,-1,-3,-1, 0,-1,-3,-2,-2},
+  {-1,-1,-2,-3,-1, 0,-2,-3,-2, 1, 2,-1, 5, 0,-2,-1,-1,-1,-1, 1},
+  {-2,-3,-3,-3,-2,-3,-3,-3,-1, 0, 0,-3, 0, 6,-4,-2,-2, 1, 3,-1},
+  {-1,-2,-2,-1,-3,-1,-1,-2,-2,-3,-3,-1,-2,-4, 7,-1,-1,-4,-3,-2},
+  { 1,-1, 1, 0,-1, 0, 0, 0,-1,-2,-2, 0,-1,-2,-1, 4, 1,-3,-2,-2},
+  { 0,-1, 0,-1,-1,-1,-1,-2,-2,-1,-1,-1,-1,-2,-1, 1, 5,-2,-2, 0},
+  {-3,-3,-4,-4,-2,-2,-3,-2,-2,-3,-2,-3,-1, 1,-4,-3,-2,11, 2,-3},
+  {-2,-2,-2,-3,-2,-1,-2,-3, 2,-1,-1,-2,-1, 3,-3,-2,-2, 2, 7,-1},
+  { 0,-3,-3,-3,-1,-2,-2,-3,-3, 3, 1,-2, 1,-1,-2,-2, 0,-3,-1, 4}};
+inline int blosum62(char a, char b) {
+  const auto& lut = blosum62Lut();
+  const int i = lut[(unsigned char)a], j = lut[(unsigned char)b];
+  if (i < 0 || j < 0) return a == b ? 1 : -1;   // (a run of X still aligns to a run of UNK)
+  return BLOSUM62_TABLE[i][j];
+}
+
+#if LF_TEMPLATES_X86_AVX2
+inline bool templatesHasAvx2() {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline void alignPositionsRowAvx2(int i, int m, const int* prevScore, const int* prevUp,
+                                  const int8_t* rowSub, int* curScore, int* curUp, uint8_t* tbRow,
+                                  int& bestScore, int& bestI, int& bestJ) {
+  const __m256i vOpen = _mm256_set1_epi32(12);
+  const __m256i vOne = _mm256_set1_epi32(1);
+  const __m256i vZero = _mm256_setzero_si256();
+  const __m256i vTwelve = _mm256_set1_epi32(12);
+  int leftScore = 0;
+  int leftGap = 0;
+  int j = 1;
+  alignas(32) int h0Arr[8], dArr[8], uArr[8], uoArr[8];
+  for (; j + 7 <= m; j += 8) {
+    const __m256i vPrevS = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prevScore + j));
+    const __m256i vPrevU = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prevUp + j));
+    const __m256i vDiagPrev = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prevScore + j - 1));
+    const __m128i vSub8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(rowSub + j - 1));
+    const __m256i vSub = _mm256_cvtepi8_epi32(vSub8);
+    const __m256i vUpOpen = _mm256_sub_epi32(vPrevS, vOpen);
+    const __m256i vUpExt = _mm256_sub_epi32(vPrevU, vOne);
+    const __m256i vUp = _mm256_max_epi32(vUpOpen, vUpExt);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(curUp + j), vUp);
+    const __m256i vDiag = _mm256_add_epi32(vDiagPrev, vSub);
+    const __m256i vH0 = _mm256_max_epi32(vZero, _mm256_max_epi32(vDiag, vUp));
+    const __m256i vUpIsOpen = _mm256_cmpeq_epi32(vUp, vUpOpen);
+    // Lazy-F fast path: when leftScore <= 12, leftGap <= 0, and every lane has h0 <= 12,
+    // left stays <= 0 across all 8 cells, so s == h0 and dir != 3 everywhere.
+    const __m256i vOver12 = _mm256_cmpgt_epi32(vH0, vTwelve);
+    if (leftScore <= 12 && leftGap <= 0 && _mm256_testz_si256(vOver12, vOver12)) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(curScore + j), vH0);
+      const __m256i vPos = _mm256_cmpgt_epi32(vH0, vZero);
+      const __m256i vEqD = _mm256_cmpeq_epi32(vH0, vDiag);
+      // dir = pos ? (eqD ? 1 : 2) : 0
+      const __m256i vDir = _mm256_and_si256(vPos, _mm256_blendv_epi8(_mm256_set1_epi32(2), vOne, vEqD));
+      const __m256i vCode32 = _mm256_or_si256(vDir, _mm256_and_si256(vUpIsOpen, _mm256_set1_epi32(4)));
+      // Pack 8 int32 codes (0..7) into 8 uint8 bytes
+      const __m128i lo = _mm256_castsi256_si128(vCode32);
+      const __m128i hi = _mm256_extracti128_si256(vCode32, 1);
+      const __m128i p16 = _mm_packs_epi32(lo, hi);
+      const __m128i p8 = _mm_packus_epi16(p16, p16);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(tbRow + j - 1), p8);
+      leftScore = curScore[j + 7];
+      leftGap = 0;
+      const __m256i vGtBest = _mm256_cmpgt_epi32(vH0, _mm256_set1_epi32(bestScore));
+      if (!_mm256_testz_si256(vGtBest, vGtBest)) {
+        for (int k = 0; k < 8; ++k) {
+          if (curScore[j + k] > bestScore) { bestScore = curScore[j + k]; bestI = i; bestJ = j + k; }
+        }
+      }
+      continue;
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i*>(h0Arr), vH0);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dArr), vDiag);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(uArr), vUp);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(uoArr), vUpIsOpen);
+    for (int k = 0; k < 8; ++k) {
+      const int lOpen = leftScore - 12;
+      const int lExt = leftGap - 1;
+      const int l = lOpen >= lExt ? lOpen : lExt;
+      const int h0 = h0Arr[k];
+      const int s = l > h0 ? l : h0;
+      uint8_t dir = 0;
+      if (s > 0) {
+        if (s == dArr[k]) dir = 1;
+        else if (s == uArr[k]) dir = 2;
+        else dir = 3;
+      }
+      tbRow[j + k - 1] = (uint8_t)(dir | (uoArr[k] ? 4u : 0u) | (l == lOpen ? 8u : 0u));
+      curScore[j + k] = s;
+      if (s > bestScore) { bestScore = s; bestI = i; bestJ = j + k; }
+      leftScore = s;
+      leftGap = l;
+    }
+  }
+  for (; j <= m; ++j) {
+    const int uOpen = prevScore[j] - 12;
+    const int uExt = prevUp[j] - 1;
+    const int u = uOpen >= uExt ? uOpen : uExt;
+    curUp[j] = u;
+    const int lOpen = leftScore - 12;
+    const int lExt = leftGap - 1;
+    const int l = lOpen >= lExt ? lOpen : lExt;
+    const int d = prevScore[j - 1] + (int)rowSub[j - 1];
+    int s = d > 0 ? d : 0;
+    if (u > s) s = u;
+    if (l > s) s = l;
+    uint8_t dir = 0;
+    if (s > 0) {
+      if (s == d) dir = 1;
+      else if (s == u) dir = 2;
+      else dir = 3;
+    }
+    tbRow[j - 1] = (uint8_t)(dir | (u == uOpen ? 4u : 0u) | (l == lOpen ? 8u : 0u));
+    curScore[j] = s;
+    if (s > bestScore) { bestScore = s; bestI = i; bestJ = j; }
+    leftScore = s;
+    leftGap = l;
+  }
+}
+#endif
+
 // Smith-Waterman as BLAST and MMseqs2 score it: BLOSUM62, a gap of k costing 11 + k; ties to the diagonal, then up
 inline std::vector<std::pair<int, int>> alignPositions(const std::string& a, const std::string& b) {
-  int n = (int)a.size(), m = (int)b.size();
+  const int n = (int)a.size(), m = (int)b.size();
   if (n == 0 || m == 0) return {};
   const int OPEN = 12, EXTEND = 1;
-  std::vector<int> score((size_t)(n + 1) * (m + 1), 0), up(score), left(score);
-  auto at = [&](int i, int j) { return (size_t)i * (m + 1) + j; };
-  auto diagonal = [&](int i, int j) { return score[at(i - 1, j - 1)] + blosum62(a[i - 1], b[j - 1]); };
-  int bestI = 0, bestJ = 0;
-  for (int i = 1; i <= n; ++i)
-    for (int j = 1; j <= m; ++j) {
-      up[at(i, j)] = std::max(score[at(i - 1, j)] - OPEN, up[at(i - 1, j)] - EXTEND);
-      left[at(i, j)] = std::max(score[at(i, j - 1)] - OPEN, left[at(i, j - 1)] - EXTEND);
-      score[at(i, j)] = std::max({0, diagonal(i, j), up[at(i, j)], left[at(i, j)]});
-      if (score[at(i, j)] > score[at(bestI, bestJ)]) { bestI = i; bestJ = j; }
+  const auto& lut = blosum62Lut();
+  std::vector<int8_t> bCode((size_t)m);
+  for (int j = 0; j < m; ++j) bCode[j] = lut[(unsigned char)b[j]];
+  // Rolling O(m) DP buffers + 1-byte-per-cell packed traceback (bits 0..1: dir 0/1/2/3, bit 2: upOpen, bit 3: leftOpen).
+  std::vector<int> prevScore((size_t)m + 1, 0), curScore((size_t)m + 1, 0);
+  std::vector<int> prevUp((size_t)m + 1, 0), curUp((size_t)m + 1, 0);
+  std::vector<int8_t> rowSub((size_t)m);
+  std::vector<uint8_t> tb((size_t)n * (size_t)m);
+  int bestScore = 0, bestI = 0, bestJ = 0;
+#if LF_TEMPLATES_X86_AVX2
+  const bool useAvx2 = templatesHasAvx2();
+#endif
+  for (int i = 1; i <= n; ++i) {
+    const char ac = a[i - 1];
+    const int ai = lut[(unsigned char)ac];
+    if (ai >= 0) {
+      const int8_t* sRow = BLOSUM62_TABLE[ai];
+      for (int j = 0; j < m; ++j) rowSub[j] = bCode[j] >= 0 ? sRow[bCode[j]] : (int8_t)-1;
+    } else {
+      for (int j = 0; j < m; ++j) rowSub[j] = (b[j] == ac) ? (int8_t)1 : (int8_t)-1;
     }
+    uint8_t* tbRow = tb.data() + (size_t)(i - 1) * (size_t)m;
+#if LF_TEMPLATES_X86_AVX2
+    if (useAvx2) {
+      alignPositionsRowAvx2(i, m, prevScore.data(), prevUp.data(), rowSub.data(),
+                            curScore.data(), curUp.data(), tbRow, bestScore, bestI, bestJ);
+    } else
+#endif
+    {
+      int leftScore = 0, leftGap = 0;
+      const int* pS = prevScore.data();
+      const int* pU = prevUp.data();
+      int* cS = curScore.data();
+      int* cU = curUp.data();
+      const int8_t* rSub = rowSub.data();
+      for (int j = 1; j <= m; ++j) {
+        const int uOpen = pS[j] - OPEN;
+        const int uExt = pU[j] - EXTEND;
+        const int u = uOpen >= uExt ? uOpen : uExt;
+        cU[j] = u;
+        const int lOpen = leftScore - OPEN;
+        const int lExt = leftGap - EXTEND;
+        const int l = lOpen >= lExt ? lOpen : lExt;
+        const int d = pS[j - 1] + (int)rSub[j - 1];
+        int s = d > 0 ? d : 0;
+        if (u > s) s = u;
+        if (l > s) s = l;
+        uint8_t dir = 0;
+        if (s > 0) {
+          if (s == d) dir = 1;
+          else if (s == u) dir = 2;
+          else dir = 3;
+        }
+        tbRow[j - 1] = (uint8_t)(dir | (u == uOpen ? 4u : 0u) | (l == lOpen ? 8u : 0u));
+        cS[j] = s;
+        if (s > bestScore) { bestScore = s; bestI = i; bestJ = j; }
+        leftScore = s;
+        leftGap = l;
+      }
+    }
+    std::swap(prevScore, curScore);
+    std::swap(prevUp, curUp);
+  }
   std::vector<std::pair<int, int>> pairs;
   int i = bestI, j = bestJ;
-  while (score[at(i, j)] > 0) {
-    if (score[at(i, j)] == diagonal(i, j)) { pairs.push_back({i - 1, j - 1}); --i; --j; }
-    else if (score[at(i, j)] == up[at(i, j)]) { while (up[at(i, j)] != score[at(i - 1, j)] - OPEN) --i; --i; }
-    else { while (left[at(i, j)] != score[at(i, j - 1)] - OPEN) --j; --j; }
+  while (i > 0 && j > 0) {
+    const uint8_t c = tb[(size_t)(i - 1) * (size_t)m + (size_t)(j - 1)];
+    const uint8_t dir = c & 3u;
+    if (dir == 0) break;
+    if (dir == 1) { pairs.push_back({i - 1, j - 1}); --i; --j; }
+    else if (dir == 2) { while (!(tb[(size_t)(i - 1) * (size_t)m + (size_t)(j - 1)] & 4u)) --i; --i; }
+    else { while (!(tb[(size_t)(i - 1) * (size_t)m + (size_t)(j - 1)] & 8u)) --j; --j; }
   }
   std::reverse(pairs.begin(), pairs.end());
   return pairs;
@@ -682,16 +1177,165 @@ inline std::vector<std::pair<int, int>> alignPositions(const std::string& a, con
 // Biopython 1.84's PairwiseAligner(scoring="blastp") substitution matrix - BLOSUM62 over its alphabet, the 26 letters
 // and "*" - which Boltz-2's get_local_alignments scores with (align.js BLASTP_MATRIX)
 inline std::vector<int> blastpCodes(const std::string& s, const char* what) {
-  static const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ*";
+  static const std::array<int8_t, 256> lut = [] {
+    std::array<int8_t, 256> t;
+    t.fill(-1);
+    for (int i = 0; i < 26; ++i) t[(unsigned char)('A' + i)] = (int8_t)i;
+    t[(unsigned char)'*'] = 26;
+    return t;
+  }();
   std::vector<int> codes(s.size());
   for (size_t k = 0; k < s.size(); ++k) {
-    size_t c = alphabet.find(s[k]);
-    if (c == std::string::npos)
+    const int c = lut[(unsigned char)s[k]];
+    if (c < 0)
       throw std::runtime_error(std::string(what) + " has \"" + s[k] + "\" at " + std::to_string(k + 1) + ", outside Boltz-2's BLASTP alphabet");
-    codes[k] = (int)c;
+    codes[k] = c;
   }
   return codes;
 }
+
+#if LF_TEMPLATES_X86_AVX2
+__attribute__((target("avx2")))
+inline int boltzFullRowAvx2(int i, int nB, const int* prevRow, const int8_t* rowSub,
+                            int* curRow, uint8_t* trRow, int& maximum,
+                            std::vector<std::pair<int, int>>& endCells) {
+  constexpr int GAP = -1000;
+  constexpr uint8_t H = 0x1, V = 0x2, D = 0x4, START = 0x8;
+  const __m256i vZero = _mm256_setzero_si256();
+  const __m256i v989 = _mm256_set1_epi32(989);
+  const __m256i vStart = _mm256_set1_epi32(START);
+  const __m256i vD = _mm256_set1_epi32(D);
+  int rowMax = 0;
+  int j = 1;
+  for (; j + 7 < nB; j += 8) {
+    const __m256i vPrevDiag = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prevRow + j - 1));
+    const __m256i vPrevUp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prevRow + j));
+    const __m256i vGt = _mm256_or_si256(_mm256_cmpgt_epi32(vPrevDiag, v989), _mm256_cmpgt_epi32(vPrevUp, v989));
+    if (curRow[j - 1] <= 1000 && _mm256_testz_si256(vGt, vGt)) {
+      // Every score entering this 8-column block is <= 989, so H/V gaps (-1000) stay <= 0 across all 8 cells.
+      const __m128i vSub8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(rowSub + j - 1));
+      const __m256i vSub = _mm256_cvtepi8_epi32(vSub8);
+      const __m256i vRaw = _mm256_add_epi32(vPrevDiag, vSub);
+      const __m256i vPos = _mm256_cmpgt_epi32(vRaw, vZero);
+      const __m256i vSc = _mm256_and_si256(vRaw, vPos);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(curRow + j), vSc);
+      const __m256i vTr = _mm256_blendv_epi8(vStart, vD, vPos);
+      const __m128i lo = _mm256_castsi256_si128(vTr);
+      const __m128i hi = _mm256_extracti128_si256(vTr, 1);
+      const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(trRow + j), p8);
+      const __m256i vGeMax = _mm256_and_si256(vPos, _mm256_cmpgt_epi32(vSc, _mm256_set1_epi32(maximum - 1)));
+      const __m256i vGtRow = _mm256_cmpgt_epi32(vSc, _mm256_set1_epi32(rowMax));
+      if (!_mm256_testz_si256(vGeMax, vGeMax) || !_mm256_testz_si256(vGtRow, vGtRow)) {
+        for (int k = 0; k < 8; ++k) {
+          const int sc = curRow[j + k];
+          if (sc > 0 && sc >= maximum) {
+            if (sc > maximum) { maximum = sc; endCells.clear(); }
+            endCells.push_back({i, j + k});
+          }
+          if (sc > rowMax) rowMax = sc;
+        }
+      }
+      continue;
+    }
+    for (int k = 0; k < 8; ++k) {
+      const int jj = j + k;
+      int score = prevRow[jj - 1] + (int)rowSub[jj - 1];
+      uint8_t t = D;
+      int temp = curRow[jj - 1] + GAP;
+      if (temp > score) { score = temp; t = H; } else if (temp == score) t |= H;
+      temp = prevRow[jj] + GAP;
+      if (temp > score) { score = temp; t = V; } else if (temp == score) t |= V;
+      if (score <= 0) {
+        score = 0;
+        t = START;
+      } else if ((t & D) && score >= maximum) {
+        if (score > maximum) { maximum = score; endCells.clear(); }
+        endCells.push_back({i, jj});
+      }
+      trRow[jj] = t;
+      if (score > maximum) maximum = score;
+      curRow[jj] = score;
+      if (score > rowMax) rowMax = score;
+    }
+  }
+  for (; j < nB; ++j) {
+    int score = prevRow[j - 1] + (int)rowSub[j - 1];
+    uint8_t t = D;
+    int temp = curRow[j - 1] + GAP;
+    if (temp > score) { score = temp; t = H; } else if (temp == score) t |= H;
+    temp = prevRow[j] + GAP;
+    if (temp > score) { score = temp; t = V; } else if (temp == score) t |= V;
+    if (score <= 0) {
+      score = 0;
+      t = START;
+    } else if ((t & D) && score >= maximum) {
+      if (score > maximum) { maximum = score; endCells.clear(); }
+      endCells.push_back({i, j});
+    }
+    trRow[j] = t;
+    if (score > maximum) maximum = score;
+    curRow[j] = score;
+    if (score > rowMax) rowMax = score;
+  }
+  return rowMax;
+}
+
+__attribute__((target("avx2")))
+inline int boltzGapFreeRowAvx2(int i, int nB, const int* prevRow, const int8_t* rowSub,
+                               int* curRow, uint8_t* trRow, int& maximum,
+                               std::vector<std::pair<int, int>>& endCells) {
+  const __m256i vZero = _mm256_setzero_si256();
+  const __m256i vStart = _mm256_set1_epi32(0x8);
+  const __m256i vD = _mm256_set1_epi32(0x4);
+  __m256i vRowMax = vZero;
+  int j = 1;
+  for (; j + 7 < nB; j += 8) {
+    const __m256i vPrev = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prevRow + j - 1));
+    const __m128i vSub8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(rowSub + j - 1));
+    const __m256i vSub = _mm256_cvtepi8_epi32(vSub8);
+    const __m256i vRaw = _mm256_add_epi32(vPrev, vSub);
+    const __m256i vPos = _mm256_cmpgt_epi32(vRaw, vZero);
+    const __m256i vSc = _mm256_and_si256(vRaw, vPos);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(curRow + j), vSc);
+    vRowMax = _mm256_max_epi32(vRowMax, vSc);
+    const __m256i vTr = _mm256_blendv_epi8(vStart, vD, vPos);
+    const __m128i lo = _mm256_castsi256_si128(vTr);
+    const __m128i hi = _mm256_extracti128_si256(vTr, 1);
+    const __m128i p8 = _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128());
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(trRow + j), p8);
+    const __m256i vGeMax = _mm256_and_si256(vPos, _mm256_cmpgt_epi32(vSc, _mm256_set1_epi32(maximum - 1)));
+    if (!_mm256_testz_si256(vGeMax, vGeMax)) {
+      for (int k = 0; k < 8; ++k) {
+        const int sc = curRow[j + k];
+        if (sc > 0 && sc >= maximum) {
+          if (sc > maximum) { maximum = sc; endCells.clear(); }
+          endCells.push_back({i, j + k});
+        }
+      }
+    }
+  }
+  alignas(32) int rm[8];
+  _mm256_store_si256(reinterpret_cast<__m256i*>(rm), vRowMax);
+  int rowMax = 0;
+  for (int k = 0; k < 8; ++k) if (rm[k] > rowMax) rowMax = rm[k];
+  for (; j < nB; ++j) {
+    int sc = prevRow[j - 1] + (int)rowSub[j - 1];
+    if (sc <= 0) { sc = 0; trRow[j] = 0x8; }
+    else {
+      trRow[j] = 0x4;
+      if (sc >= maximum) {
+        if (sc > maximum) { maximum = sc; endCells.clear(); }
+        endCells.push_back({i, j});
+      }
+      if (sc > rowMax) rowMax = sc;
+    }
+    curRow[j] = sc;
+  }
+  return rowMax;
+}
+#endif
+
 // Where each optimal local alignment of query against template starts, in the order Boltz-2 2.2.1 reads them: its
 // get_local_alignments (boltz/data/parse/schema.py) iterates Biopython's PairwiseAligner - scoring "blastp", mode
 // "local", every gap -1000 - and this is that aligner's Smith-Waterman fill and path generator
@@ -734,70 +1378,134 @@ inline std::vector<std::pair<int, int>> boltzLocalStarts(const std::string& quer
   const int GAP = -1000;
   const uint8_t H = 0x1, V = 0x2, D = 0x4, START = 0x8, END = 0x10, DONE = 0x3, NONE = 0x7;
   const size_t width = (size_t)nB + 1;
-  std::vector<uint8_t> trace((size_t)(nA + 1) * width, 0), path((size_t)(nA + 1) * width, 0);
+  std::vector<uint8_t> trace((size_t)(nA + 1) * width, 0);
   for (int i = 0; i <= nA; ++i) trace[(size_t)i * width] = START;
   for (int j = 1; j <= nB; ++j) trace[j] = START;
-  std::vector<int> row((size_t)nB + 1, 0);
-  int im = nA, jm = nB, maximum = 0;
+  std::vector<int> prevRow((size_t)nB + 1, 0), curRow((size_t)nB + 1, 0);
+  std::vector<int8_t> rowSub((size_t)nB);
+  std::vector<std::pair<int, int>> endCells;
+  int maximum = 0;
+  int prevRowMax = 0;
+#if LF_TEMPLATES_X86_AVX2
+  const bool useAvx2 = templatesHasAvx2();
+#endif
   // (SELECT_TRACE_SMITH_WATERMAN_HVD: the interior; _D: the last row and column, which take no gap)
-  auto cell = [&](int i, int j, int diagonal, bool gaps) {
-    int score = diagonal + M[sA[i - 1]][sB[j - 1]];
+  auto tailCell = [&](int i, int j, int diagonal, int8_t sub, uint8_t* trRow) {
+    int score = diagonal + (int)sub;
     uint8_t t = D;
-    if (gaps) {
-      int temp = row[j - 1] + GAP;
-      if (temp > score) { score = temp; t = H; } else if (temp == score) t |= H;
-      temp = row[j] + GAP;
-      if (temp > score) { score = temp; t = V; } else if (temp == score) t |= V;
-    }
     if (score <= 0) {
       score = 0;
-      if (gaps) t = START;
-    } else if ((t & D) && score >= maximum) {
-      if (score > maximum) {
-        for (; im < i; ++im, jm = 0) for (; jm <= nB; ++jm) trace[(size_t)im * width + jm] &= (uint8_t)~END;
-        for (; jm < j; ++jm) trace[(size_t)im * width + jm] &= (uint8_t)~END;
-        im = i;
-        jm = j;
-      }
-      t |= END;
+    } else if (score >= maximum) {
+      if (score > maximum) { maximum = score; endCells.clear(); }
+      endCells.push_back({i, j});
     }
-    trace[(size_t)i * width + j] = t;
-    if (score > maximum) maximum = score;
-    int old = row[j];
-    row[j] = score;
-    return old;
+    trRow[j] = t;
+    curRow[j] = score;
+    return score;
   };
-  int i = 1;
-  for (; i < nA; ++i) {
-    int diagonal = 0;
-    for (int j = 1; j < nB; ++j) diagonal = cell(i, j, diagonal, true);
-    cell(i, nB, diagonal, false);
+  for (int i = 1; i < nA; ++i) {
+    const int8_t* mRow = M[sA[i - 1]];
+    for (int j = 0; j < nB; ++j) rowSub[j] = mRow[sB[j]];
+    uint8_t* trRow = trace.data() + (size_t)i * width;
+    curRow[0] = 0;
+    int rowMax = 0;
+    // When max(prevRow) <= 989 (1000 - max(M)=11), neither H nor V gaps (-1000) can exceed 0 anywhere in row i.
+    if (prevRowMax <= 989) {
+#if LF_TEMPLATES_X86_AVX2
+      if (useAvx2) {
+        rowMax = boltzGapFreeRowAvx2(i, nB, prevRow.data(), rowSub.data(), curRow.data(), trRow, maximum, endCells);
+      } else
+#endif
+      {
+        const int* pR = prevRow.data();
+        int* cR = curRow.data();
+        const int8_t* rS = rowSub.data();
+        for (int j = 1; j < nB; ++j) {
+          int sc = pR[j - 1] + (int)rS[j - 1];
+          if (sc <= 0) { sc = 0; trRow[j] = START; }
+          else {
+            trRow[j] = D;
+            if (sc >= maximum) {
+              if (sc > maximum) { maximum = sc; endCells.clear(); }
+              endCells.push_back({i, j});
+            }
+            if (sc > rowMax) rowMax = sc;
+          }
+          cR[j] = sc;
+        }
+      }
+    } else {
+#if LF_TEMPLATES_X86_AVX2
+      if (useAvx2) {
+        rowMax = boltzFullRowAvx2(i, nB, prevRow.data(), rowSub.data(), curRow.data(), trRow, maximum, endCells);
+      } else
+#endif
+      {
+        const int* pR = prevRow.data();
+        int* cR = curRow.data();
+        const int8_t* rS = rowSub.data();
+        for (int j = 1; j < nB; ++j) {
+          int score = pR[j - 1] + (int)rS[j - 1];
+          uint8_t t = D;
+          int temp = cR[j - 1] + GAP;
+          if (temp > score) { score = temp; t = H; } else if (temp == score) t |= H;
+          temp = pR[j] + GAP;
+          if (temp > score) { score = temp; t = V; } else if (temp == score) t |= V;
+          if (score <= 0) {
+            score = 0;
+            t = START;
+          } else if ((t & D) && score >= maximum) {
+            if (score > maximum) { maximum = score; endCells.clear(); }
+            endCells.push_back({i, j});
+          }
+          trRow[j] = t;
+          if (score > maximum) maximum = score;
+          cR[j] = score;
+          if (score > rowMax) rowMax = score;
+        }
+      }
+    }
+    const int lastSc = tailCell(i, nB, prevRow[nB - 1], rowSub[nB - 1], trRow);
+    if (lastSc > rowMax) rowMax = lastSc;
+    prevRowMax = rowMax;
+    std::swap(prevRow, curRow);
   }
   {
-    int diagonal = 0;
-    for (int j = 1; j < nB; ++j) diagonal = cell(i, j, diagonal, false);
-    cell(i, nB, diagonal, false);
+    const int8_t* mRow = M[sA[nA - 1]];
+    uint8_t* trRow = trace.data() + (size_t)nA * width;
+    curRow[0] = 0;
+    for (int j = 1; j <= nB; ++j) tailCell(nA, j, prevRow[j - 1], mRow[sB[j - 1]], trRow);
   }
+  if (maximum == 0 || endCells.empty()) return {};
+  for (const auto& ec : endCells) trace[(size_t)ec.first * width + (size_t)ec.second] |= END;
+  const int firstEndI = endCells.front().first;
+  const int firstEndJ = endCells.front().second;
   // no zero-score extension: a point no START reaches loses its traces and cannot end a path, and nothing extends past
   // an end point
-  for (int j = 0; j <= nB; ++j) path[j] = 1;
-  for (int a = 1; a <= nA; ++a) {
-    path[(size_t)a * width] = 1;
-    for (int b = 1; b <= nB; ++b) {
-      uint8_t t = trace[(size_t)a * width + b];
-      if (!path[(size_t)(a - 1) * width + b - 1]) t &= (uint8_t)~D;
-      if (!path[(size_t)a * width + b - 1]) t &= (uint8_t)~H;
-      if (!path[(size_t)(a - 1) * width + b]) t &= (uint8_t)~V;
-      if (t & (START | H | V | D)) path[(size_t)a * width + b] = (t & END) ? 0 : 1;
-      else { path[(size_t)a * width + b] = 0; t = 0; }
-      trace[(size_t)a * width + b] = t;
+  // Every cell lexicographically before (firstEndI, firstEndJ) has path == 1 and unchanged trace.
+  std::vector<uint8_t> path((size_t)(nA + 1) * width, 1);
+  for (int a = firstEndI; a <= nA; ++a) {
+    const int bStart = (a == firstEndI) ? firstEndJ : 1;
+    uint8_t* trRow = trace.data() + (size_t)a * width;
+    uint8_t* pRow = path.data() + (size_t)a * width;
+    const uint8_t* pPrev = path.data() + (size_t)(a - 1) * width;
+    pRow[0] = 1;
+    for (int b = bStart; b <= nB; ++b) {
+      uint8_t t = trRow[b];
+      if (!pPrev[b - 1]) t &= (uint8_t)~D;
+      if (!pRow[b - 1]) t &= (uint8_t)~H;
+      if (!pPrev[b]) t &= (uint8_t)~V;
+      if (t & (START | H | V | D)) pRow[b] = (t & END) ? 0 : 1;
+      else { pRow[b] = 0; t = 0; }
+      trRow[b] = t;
     }
   }
   path[0] = maximum == 0 ? NONE : 0;
   // PathGenerator_next_smithwaterman, until it is done
   std::vector<std::pair<int, int>> starts;
   int iA = 0, iB = 0;
-  auto at = [&](int a, int b) { return (size_t)a * width + b; };
+  bool firstScan = true;
+  auto at = [&](int a, int b) { return (size_t)a * width + (size_t)b; };
   for (;;) {
     if (path[0] == DONE || path[0] == NONE) break;
     int a = iA, b = iB;
@@ -819,6 +1527,7 @@ inline std::vector<std::pair<int, int>> boltzLocalStarts(const std::string& quer
     }
     if (p) t = trace[at(a, b)];
     else {
+      if (firstScan) { a = firstEndI; b = firstEndJ - 1; firstScan = false; }
       bool found = false;
       for (;;) {
         if (b < nB) ++b;
@@ -862,8 +1571,19 @@ inline std::vector<std::pair<int, int>> boltzOffsetMap(const std::string& query,
 // a JS Map<number, number>, in insertion order (a re-set key keeps its place)
 struct IndexMap {
   std::vector<std::pair<int, int>> e;
+  std::unordered_map<int, size_t> pos;
   void set(int k, int v) {
-    for (auto& p : e) if (p.first == k) { p.second = v; return; }
+    if (pos.empty() && e.size() < 16) {
+      for (auto& p : e) if (p.first == k) { p.second = v; return; }
+      e.push_back({k, v});
+      return;
+    }
+    if (pos.empty()) {
+      pos.reserve(e.size() * 2 + 16);
+      for (size_t i = 0; i < e.size(); ++i) pos[e[i].first] = i;
+    }
+    auto [it, inserted] = pos.emplace(k, e.size());
+    if (!inserted) { e[it->second].second = v; return; }
     e.push_back({k, v});
   }
 };
@@ -871,13 +1591,19 @@ struct IndexMap {
 // gemmi.one_letter_code, as Boltz-2's parse_polymer spells a template chain's sequence (gemmi 0.6.5): the twenty, and
 // SEC U, PYL O, ASX B, GLX Z, TRY W; every other name X - MSE and a modified residue among them
 inline char gemmiOneLetter(const std::string& name) {
-  static const std::map<std::string, char> letters = {
-      {"ALA", 'A'}, {"ARG", 'R'}, {"ASN", 'N'}, {"ASP", 'D'}, {"CYS", 'C'}, {"GLN", 'Q'}, {"GLU", 'E'}, {"GLY", 'G'},
-      {"HIS", 'H'}, {"ILE", 'I'}, {"LEU", 'L'}, {"LYS", 'K'}, {"MET", 'M'}, {"PHE", 'F'}, {"PRO", 'P'}, {"SER", 'S'},
-      {"THR", 'T'}, {"TRP", 'W'}, {"TYR", 'Y'}, {"VAL", 'V'},
-      {"SEC", 'U'}, {"PYL", 'O'}, {"ASX", 'B'}, {"GLX", 'Z'}, {"TRY", 'W'}};
-  auto it = letters.find(name);
-  return it == letters.end() ? 'X' : it->second;
+  char one = oneLetterView(name);
+  if (one) return one;
+  if (name.size() == 3) {
+    switch (packRes3(name[0], name[1], name[2])) {
+      case packRes3('S','E','C'): return 'U';
+      case packRes3('P','Y','L'): return 'O';
+      case packRes3('A','S','X'): return 'B';
+      case packRes3('G','L','X'): return 'Z';
+      case packRes3('T','R','Y'): return 'W';
+      default: break;
+    }
+  }
+  return 'X';
 }
 // gemmi's are_connected3 for a polypeptide (gemmi 0.6.5 polyheur.hpp): C to the next N within 1.5 peptide bonds, else
 // CA to CA within 5 A, else not connected
@@ -901,29 +1627,39 @@ inline bool gemmiConnected(const TemplateResidue& r1, const TemplateResidue& r2)
 // name, '.' on another, ' ' a gap. A literal port of gemmi 0.6.5 seqalign.hpp align_sequences and AlignmentResult's
 // backtrack, ties included. template-source.js gemmiMatchString is the twin.
 inline std::string gemmiMatchString(const std::vector<std::string>& full, const std::vector<TemplateResidue>& residues) {
-  std::map<std::string, int> encoding;
+  std::unordered_map<std::string_view, int> encoding;
+  encoding.reserve(32);
   for (const auto& r : residues) encoding.emplace(r.resName, (int)encoding.size());
   for (const auto& name : full) encoding.emplace(name, (int)encoding.size());
   if (encoding.size() > 255) return "";
   std::vector<int> query, target;
+  query.reserve(full.size());
+  target.reserve(residues.size());
   for (const auto& name : full) query.push_back(encoding.at(name));
   for (const auto& r : residues) target.push_back(encoding.at(r.resName));
-  std::vector<int> gapo{0};
+  std::vector<int> gapo;
+  gapo.reserve(residues.size() + 2);
+  gapo.push_back(0);
   for (size_t k = 0; k + 1 < residues.size(); ++k) gapo.push_back(gemmiConnected(residues[k], residues[k + 1]) ? -2 : 0);
   gapo.push_back(0);
   const int Q = (int)query.size(), T = (int)target.size(), gape = -1, gapoe = -1 + gape;
-  std::vector<int32_t> H(Q + 1), E(Q + 1);
+  std::vector<int32_t> H((size_t)Q + 1), E((size_t)Q + 1);
   const int32_t gap0 = gapo[0] + gape;
   H[0] = 0; E[0] = gap0 + gapoe;
   for (int j = 1; j <= Q; ++j) { H[j] = gap0 + gape * (j - 1); E[j] = gap0 + gapoe + gape * j; }
-  std::vector<uint8_t> z((size_t)Q * T);
+  std::vector<uint8_t> z((size_t)Q * (size_t)T);
+  int32_t* hPtr = H.data();
+  int32_t* ePtr = E.data();
+  const int* qPtr = query.data();
   for (int i = 0; i < T; ++i) {
     int32_t h1 = gapoe + gape * i, f = gapoe + gapoe + gape * i;
     const int32_t gapx = i + 1 < (int)gapo.size() ? gapo[i + 1] + gape : gapoe;
+    const int ti = target[i];
+    uint8_t* zRow = z.data() + (size_t)i * (size_t)Q;
     for (int j = 0; j < Q; ++j) {
-      int32_t h = H[j], e = E[j];
-      H[j] = h1;
-      h += query[j] == target[i] ? 1 : -1;
+      int32_t h = hPtr[j], e = ePtr[j];
+      hPtr[j] = h1;
+      h += qPtr[j] == ti ? 1 : -1;
       uint8_t direction = 0;
       if (h < e) { direction = 1; h = e; }
       if (h <= f) { direction = 2; h = f; }
@@ -932,13 +1668,13 @@ inline std::string gemmiMatchString(const std::vector<std::string>& full, const 
       e += gape;
       if (e > h) direction |= 0x08; else e = h;
       h = h1 + gapx;
-      E[j] = e;
+      ePtr[j] = e;
       f += gape;
       if (f > h) direction |= 0x10; else f = h;
-      z[(size_t)i * Q + j] = direction;
+      zRow[j] = direction;
     }
-    H[Q] = h1;
-    E[Q] = -0x40000000;
+    hPtr[Q] = h1;
+    ePtr[Q] = -0x40000000;
   }
   // the backtrack, as (op, length): 0 match, 1 the full sequence alone, 2 the structure alone
   std::vector<std::pair<int, int>> cigar;
@@ -1003,15 +1739,25 @@ inline std::optional<IndexMap> boltzTemplateMap(const TemplateStructure& s, cons
 // a PDB's SEQRES records for one chain, as residue names (empty when it has none) - template-source.js pdbSeqres
 inline std::vector<std::string> pdbSeqres(const std::string& text, const std::string& chain) {
   std::vector<std::string> out;
+  if (chain.size() != 1) return out;
+  const char want = chain[0];
+  const std::string_view tv(text);
   size_t at = 0;
-  while (at < text.size()) {
-    size_t nl = text.find('\n', at);
-    if (nl == std::string::npos) nl = text.size();
-    const std::string line = text.substr(at, nl - at);
+  while (at < tv.size()) {
+    size_t nl = tv.find('\n', at);
+    if (nl == std::string_view::npos) nl = tv.size();
+    const std::string_view line = tv.substr(at, nl - at);
     at = nl + 1;
-    if (line.compare(0, 6, "SEQRES") != 0 || line.size() < 12 || std::string(1, line[11]) != chain) continue;
-    std::istringstream fields(line.size() > 19 ? line.substr(19, 61) : std::string());
-    for (std::string name; fields >> name;) out.push_back(name);
+    if (line.size() < 12 || line.compare(0, 6, "SEQRES") != 0 || line[11] != want) continue;
+    if (line.size() <= 19) continue;
+    const std::string_view body = line.substr(19, std::min<size_t>(61, line.size() - 19));
+    size_t i = 0;
+    while (i < body.size()) {
+      while (i < body.size() && cif_detail::isAsciiWs((unsigned char)body[i])) ++i;
+      const size_t s = i;
+      while (i < body.size() && !cif_detail::isAsciiWs((unsigned char)body[i])) ++i;
+      if (i > s) out.emplace_back(body.data() + s, i - s);
+    }
   }
   return out;
 }
@@ -1102,15 +1848,15 @@ struct Built { TemplateSlot slot; int residues = 0, of = 0; std::string chain; b
 // /^\s*(data_|#|loop_|_)/m over the first 4096 characters, and an _atom_site. anywhere: an mmCIF, not a PDB
 // (a line scan rather than std::regex's multiline, which older libstdc++ lacks)
 inline bool looksLikeCif(const std::string& text) {
-  std::string head = text.substr(0, 4096);
+  const std::string_view head = std::string_view(text).substr(0, std::min<size_t>(4096, text.size()));
   bool start = false;
   for (size_t at = 0; at < head.size() && !start; ) {
     size_t i = at;
-    while (i < head.size() && std::isspace((unsigned char)head[i])) ++i;   // (\s also crosses line ends, as in JS)
+    while (i < head.size() && cif_detail::isAsciiWs((unsigned char)head[i])) ++i;   // (\s also crosses line ends, as in JS)
     if (i < head.size() && (head.compare(i, 5, "data_") == 0 || head[i] == '#' || head.compare(i, 5, "loop_") == 0 || head[i] == '_'))
       start = true;
     size_t nl = head.find('\n', at);
-    if (nl == std::string::npos) break;
+    if (nl == std::string_view::npos) break;
     at = nl + 1;
   }
   return start && text.find("_atom_site.") != std::string::npos;
@@ -1137,7 +1883,8 @@ inline Built buildTemplate(const BuildOptions& o) {
     if (!aligned) { Built b; b.dropped = true; b.dropReason = "no local alignment to its query chain"; return b; }
     map = *aligned;
   } else if (o.mapping) {
-    std::map<int, int> byLabel;
+    std::unordered_map<int, int> byLabel;
+    byLabel.reserve(s.residues.size() * 2 + 8);
     // (a JS Map: a later residue of the same label overwrites)
     for (size_t at = 0; at < s.residues.size(); ++at) if (s.residues[at].hasLabel) byLabel[s.residues[at].labelSeq - 1] = (int)at;
     bool labelled = !byLabel.empty();
@@ -1213,10 +1960,13 @@ inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots, b
       m.aatype[t] = s.aatype[t];
       for (int k = 0; k < NUM_DENSE; ++k) {
         size_t at = (size_t)t * NUM_DENSE + k;
-        m.atomMask[at] = s.atomMask[at];
-        for (int x = 0; x < 3; ++x) m.atomPositions[at * 3 + x] = s.atomPositions[at * 3 + x];
         if (s.atomMask[at] > 0) ++m.atoms;
       }
+      std::memcpy(m.atomMask.data() + (size_t)t * NUM_DENSE, s.atomMask.data() + (size_t)t * NUM_DENSE,
+                  (size_t)NUM_DENSE * sizeof(float));
+      std::memcpy(m.atomPositions.data() + (size_t)t * NUM_DENSE * 3,
+                  s.atomPositions.data() + (size_t)t * NUM_DENSE * 3,
+                  (size_t)NUM_DENSE * 3 * sizeof(float));
       ++m.covered;
     }
   }
@@ -1262,13 +2012,20 @@ inline std::array<int, 3> backboneSlots(int code) {
 }
 
 inline std::vector<float> multichainMaskFor(const std::vector<int>& asymId, int tokens, const std::vector<float>* coverage, bool spanChains) {
-  std::vector<float> mask((size_t)tokens * tokens);
-  for (int i = 0; i < tokens; ++i)
-    for (int j = 0; j < tokens; ++j) {
-      bool same = asymId[i] == asymId[j];
-      bool spanned = spanChains && coverage && (*coverage)[i] > 0 && (*coverage)[j] > 0;
-      mask[(size_t)i * tokens + j] = same || spanned ? 1 : 0;
+  std::vector<float> mask((size_t)tokens * (size_t)tokens, 0.0f);
+  const int* aid = asymId.data();
+  const float* cov = (spanChains && coverage) ? coverage->data() : nullptr;
+  for (int i = 0; i < tokens; ++i) {
+    float* row = mask.data() + (size_t)i * (size_t)tokens;
+    const int ai = aid[i];
+    if (cov && cov[i] > 0.0f) {
+      for (int j = 0; j < tokens; ++j)
+        if (aid[j] == ai || cov[j] > 0.0f) row[j] = 1.0f;
+    } else {
+      for (int j = 0; j < tokens; ++j)
+        if (aid[j] == ai) row[j] = 1.0f;
     }
+  }
   return mask;
 }
 inline std::vector<float> coverageOf(const TemplateSlot& t, int tokens) {
@@ -1291,33 +2048,122 @@ inline void pseudoBeta(const std::vector<int>& aatype, const std::vector<float>&
   }
 }
 
-struct Geometry { std::vector<int> bin; int bins = 39; std::vector<float> pseudoBetaMask2d, unitVector, backboneMask2d; };
-
-// templateGeometry (dense): each pair's distogram bin (-1 for none), masks and unit vector; chai's own distogram
-inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>& multichain, int tokens, bool chai,
-                                 bool addFrameEpsilon = false) {
-  const int DGRAM_BINS = 39;
-  const double DGRAM_MIN = 3.25, DGRAM_MAX = 50.75;
-  std::vector<float> positions((size_t)tokens * NUM_DENSE * 3);
-  for (size_t slot = 0; slot < (size_t)tokens * NUM_DENSE; ++slot) {
-    float keep = t.atomMask[slot] > 0 ? 1 : 0;
-    for (int x = 0; x < 3; ++x) positions[slot * 3 + x] = (float)((double)t.atomPositions[slot * 3 + x] * keep);
-  }
-  std::vector<float> beta, betaMask;
-  pseudoBeta(t.aatype, positions, t.atomMask, tokens, beta, betaMask);
+namespace geom_detail {
+// Exact O(1) AF3/Protenix/OpenDDE/OpenBind0 39-bin distogram given precomputed sqrt(d2) (for AVX2 batched sqrt).
+inline int af3DistogramBinWithSqrt(double d2, double d, const double lower[39]) {
+  if (!(d2 > lower[0]) || !(d2 < 1e8)) return -1;
+  if (d2 > lower[38]) return 38;
+  if (d2 == lower[38]) return -1;
+  int b = (int)((d - 3.25) * 0.8);
+  if (b < 0) b = 0;
+  else if (b > 37) b = 37;
+  while (b < 37 && d2 >= lower[b + 1]) ++b;
+  while (b > 0 && d2 < lower[b]) --b;
+  return (d2 > lower[b] && d2 < lower[b + 1]) ? b : -1;
+}
+// Exact O(1) AF3/Protenix/OpenDDE/OpenBind0 39-bin distogram (bit-exact with 39-iteration scan over lower[]).
+inline int af3DistogramBin(double d2, const double lower[39]) {
+  if (!(d2 > lower[0]) || !(d2 < 1e8)) return -1;
+  if (d2 > lower[38]) return 38;
+  if (d2 == lower[38]) return -1;
+  return af3DistogramBinWithSqrt(d2, std::sqrt(d2), lower);
+}
+// Exact O(1) Chai-1 38-class distogram given precomputed sqrt(sq).
+inline int chaiDistogramClassWithSqrt(double sq, double d, const float edges[38]) {
+  if (std::isfinite(sq) && sq > 2575.57) return 37;
+  const float distance = (float)d;
+  if (!(distance > edges[1])) return 0;
+  if (distance > edges[37]) return 37;
+  int c = (int)((distance - 3.25f) * (37.0f / 47.5f));
+  if (c < 1) c = 1;
+  else if (c > 36) c = 36;
+  while (c < 37 && distance > edges[c + 1]) ++c;
+  while (c > 0 && !(distance > edges[c])) --c;
+  return c;
+}
+// Exact O(1) Chai-1 38-class distogram.
+inline int chaiDistogramClass(double sq, const float edges[38]) {
+  if (std::isfinite(sq) && sq > 2575.57) return 37;
+  return chaiDistogramClassWithSqrt(sq, std::sqrt(sq), edges);
+}
+// Exact O(1) Boltz-2 38-bin distogram given precomputed sqrt(d2).
+inline int boltz2DistogramBinWithSqrt(double d2, double distance, const double edges[37]) {
+  if (d2 > 2575.5626) return 37;
+  if (!(distance > edges[0])) return 0;
+  if (distance > edges[36]) return 37;
+  int b = (int)((distance - 3.25) * (36.0 / 47.5)) + 1;
+  if (b < 1) b = 1;
+  else if (b > 36) b = 36;
+  while (b < 36 && edges[b] < distance) ++b;
+  while (b > 1 && !(edges[b - 1] < distance)) --b;
+  return b;
+}
+// Exact O(1) Boltz-2 38-bin distogram (bit-exact with std::lower_bound over edges[37]).
+inline int boltz2DistogramBin(double d2, const double edges[37]) {
+  if (d2 > 2575.5626) return 37;
+  return boltz2DistogramBinWithSqrt(d2, std::sqrt(d2), edges);
+}
+// Exact O(1) RoseTTAFold-3 64-bin CA distogram (bit-exact with std::lower_bound over bounds[63]).
+inline int rf3DistogramBin(double squared, const double bounds[63]) {
+  if (!std::isfinite(squared) || squared > 400.01) return 63;
+  if (squared < 0.99) return 0;
+  const double distance = std::sqrt(squared);
+  if (distance <= bounds[0]) return 0;
+  if (distance > bounds[62]) return 63;
+  int b = distance < 4.0 ? (int)((distance - 1.0) * 10.0) + 1 : 30 + (int)((distance - 4.0) * 2.0) + 1;
+  if (b < 1) b = 1;
+  else if (b > 62) b = 62;
+  while (b < 62 && bounds[b] < distance) ++b;
+  while (b > 1 && !(bounds[b - 1] < distance)) --b;
+  return b;
+}
+struct SoaFrames {
+  std::vector<double> bx, by, bz, tx, ty, tz, rot;
+  std::vector<float> betaMask, frameMask;
+  std::vector<uint8_t> rotZero;
+  bool allSafe = true;
+  bool anyBeta = false;
+  bool anyFrame = false;
+};
+// Compact O(N) SoA frame & pseudo-beta extraction (float-rounded doubles matching templateGeometry 0-ULP).
+inline SoaFrames buildSoaFrames(const TemplateSlot& t, int tokens, bool addFrameEpsilon) {
+  SoaFrames f;
+  f.bx.resize((size_t)tokens); f.by.resize((size_t)tokens); f.bz.resize((size_t)tokens);
+  f.tx.resize((size_t)tokens); f.ty.resize((size_t)tokens); f.tz.resize((size_t)tokens);
+  f.rot.resize((size_t)tokens * 9);
+  f.betaMask.resize((size_t)tokens);
+  f.frameMask.resize((size_t)tokens);
+  f.rotZero.assign((size_t)tokens, 0);
   // backboneFrames
   // IntelliFold 2.0.4, Protenix, Mol-1, and OpenDDE
   // TemplateFeatures.compute_template_unit_vector add epsilon=1e-6 after each
   // norm, including the two frame axes.
   const double frameEpsilon = addFrameEpsilon ? 1e-6 : 0.;
-  std::vector<float> rot((size_t)tokens * 9), trans((size_t)tokens * 3), frameMask(tokens);
+  auto safeCoord = [](double v) { return std::isfinite(v) && std::fabs(v) < 1e100; };
   for (int token = 0; token < tokens; ++token) {
-    auto bb = backboneSlots(t.aatype[token]);
-    int c = bb[0], b = bb[1], a = bb[2];
-    auto at = [&](int slot, int axis) { return (double)positions[((size_t)token * NUM_DENSE + slot) * 3 + axis]; };
-    frameMask[token] = (t.atomMask[(size_t)token * NUM_DENSE + a] > 0 && t.atomMask[(size_t)token * NUM_DENSE + b] > 0
-                        && t.atomMask[(size_t)token * NUM_DENSE + c] > 0) ? 1 : 0;
-    for (int x = 0; x < 3; ++x) trans[token * 3 + x] = (float)at(b, x);
+    const int aa = t.aatype[token];
+    const int pslot = pseudoBetaSlot(aa);
+    const size_t pidx = (size_t)token * NUM_DENSE + (size_t)pslot;
+    const float pkeep = t.atomMask[pidx] > 0 ? 1.0f : 0.0f;
+    f.betaMask[token] = pkeep;
+    if (pkeep > 0.0f) f.anyBeta = true;
+    f.bx[token] = (double)(float)((double)t.atomPositions[pidx * 3 + 0] * (double)pkeep);
+    f.by[token] = (double)(float)((double)t.atomPositions[pidx * 3 + 1] * (double)pkeep);
+    f.bz[token] = (double)(float)((double)t.atomPositions[pidx * 3 + 2] * (double)pkeep);
+
+    const auto bb = backboneSlots(aa);
+    const int c = bb[0], b = bb[1], a = bb[2];
+    auto at = [&](int slot, int axis) {
+      const size_t idx = (size_t)token * NUM_DENSE + (size_t)slot;
+      const float keep = t.atomMask[idx] > 0 ? 1.0f : 0.0f;
+      return (double)(float)((double)t.atomPositions[idx * 3 + axis] * (double)keep);
+    };
+    const float fm = (t.atomMask[(size_t)token * NUM_DENSE + a] > 0 && t.atomMask[(size_t)token * NUM_DENSE + b] > 0
+                      && t.atomMask[(size_t)token * NUM_DENSE + c] > 0) ? 1.0f : 0.0f;
+    f.frameMask[token] = fm;
+    if (fm > 0.0f) f.anyFrame = true;
+    const double t0 = (double)(float)at(b, 0), t1 = (double)(float)at(b, 1), t2 = (double)(float)at(b, 2);
+    f.tx[token] = t0; f.ty[token] = t1; f.tz[token] = t2;
     double e1[3] = {at(c, 0) - at(b, 0), at(c, 1) - at(b, 1), at(c, 2) - at(b, 2)};
     double v2[3] = {at(a, 0) - at(b, 0), at(a, 1) - at(b, 1), at(a, 2) - at(b, 2)};
     double n1 = jsmath::hypot(e1[0], e1[1], e1[2]) + frameEpsilon;
@@ -1329,78 +2175,623 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
     if (n2 == 0 || std::isnan(n2)) n2 = 1;
     for (double& v : e2) v /= n2;
     double e3[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    double* r = f.rot.data() + (size_t)token * 9;
+    bool allPosZero = true;
     for (int x = 0; x < 3; ++x) {
-      rot[token * 9 + x * 3] = (float)e1[x]; rot[token * 9 + x * 3 + 1] = (float)e2[x]; rot[token * 9 + x * 3 + 2] = (float)e3[x];
+      r[x * 3 + 0] = (double)(float)e1[x];
+      r[x * 3 + 1] = (double)(float)e2[x];
+      r[x * 3 + 2] = (double)(float)e3[x];
     }
+    for (int k = 0; k < 9; ++k) {
+      if (r[k] != 0.0 || std::signbit(r[k])) allPosZero = false;
+      if (!safeCoord(r[k])) f.allSafe = false;
+    }
+    f.rotZero[token] = allPosZero ? 1 : 0;
+    if (!safeCoord(t0) || !safeCoord(t1) || !safeCoord(t2) ||
+        !safeCoord(f.bx[token]) || !safeCoord(f.by[token]) || !safeCoord(f.bz[token]))
+      f.allSafe = false;
   }
-  Geometry g;
-  size_t pairs = (size_t)tokens * tokens;
-  g.pseudoBetaMask2d.assign(pairs, 0); g.backboneMask2d.assign(pairs, 0); g.unitVector.assign(pairs * 3, 0); g.bin.assign(pairs, -1);
-  for (int i = 0; i < tokens; ++i)
-    for (int j = 0; j < tokens; ++j) {
-      size_t pair = (size_t)i * tokens + j;
-      double chain = multichain[pair];
-      g.pseudoBetaMask2d[pair] = (float)((double)betaMask[i] * betaMask[j] * chain);
-      float backbone = (float)((double)frameMask[i] * frameMask[j] * chain);
-      g.backboneMask2d[pair] = backbone;
-      double dx = (double)trans[j * 3] - trans[i * 3], dy = (double)trans[j * 3 + 1] - trans[i * 3 + 1], dz = (double)trans[j * 3 + 2] - trans[i * 3 + 2];
-      size_t row = (size_t)i * 9;
-      double x = (double)rot[row] * dx + (double)rot[row + 3] * dy + (double)rot[row + 6] * dz;
-      double y = (double)rot[row + 1] * dx + (double)rot[row + 4] * dy + (double)rot[row + 7] * dz;
-      double z = (double)rot[row + 2] * dx + (double)rot[row + 5] * dy + (double)rot[row + 8] * dz;
-      double length = std::sqrt(x * x + y * y + z * z);
-      double norm = addFrameEpsilon ? length + frameEpsilon : std::max(length, 1e-6);
-      g.unitVector[pair * 3] = (float)((x / norm) * backbone);
-      g.unitVector[pair * 3 + 1] = (float)((y / norm) * backbone);
-      g.unitVector[pair * 3 + 2] = (float)((z / norm) * backbone);
-    }
-  if (chai) {
-    // chai-lab 0.6.1 TemplateHit.indices_query includes internal gaps and
-    // trims the ends. LoadedTemplate gives a missing beta within that span
-    // distance 100 (class 37). align_2d leaves each flank at zero.
-    const auto covered = coverageOf(t, tokens);
-    std::vector<bool> aligned(tokens);
-    for (int i = 0; i < tokens; ++i) {
-      bool left = false, right = false;
-      for (int j = 0; j < tokens; ++j) {
-        if (!covered[j] || !multichain[(size_t)i * tokens + j]) continue;
-        left |= j <= i;
-        right |= j >= i;
+  return f;
+}
+
+#if LF_TEMPLATES_X86_AVX2
+// Exact IEEE-754 double 4-wide AVX2 tile kernel for templateGeometry (no FMA; bit-identical with -ffp-contract=off).
+__attribute__((target("avx2")))
+inline void templateGeometryTileAvx2(int i, int j0, int j1, bool chai, bool addFrameEpsilon,
+                                     const SoaFrames& f, const float* mcRow,
+                                     const double lower[39], const float chaiEdges[38],
+                                     const uint8_t* aligned,
+                                     float* pbmOut, float* bbmOut, float* uvOut, int* binOut) {
+  const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
+  const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
+  const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
+  const double* r = f.rot.data() + (size_t)i * 9;
+  const bool rZero = f.rotZero[i] != 0;
+  const __m256d vBmi = _mm256_set1_pd(bmi), vFmi = _mm256_set1_pd(fmi);
+  const __m256d vBxi = _mm256_set1_pd(bxi), vByi = _mm256_set1_pd(byi), vBzi = _mm256_set1_pd(bzi);
+  const __m256d vTxi = _mm256_set1_pd(txi), vTyi = _mm256_set1_pd(tyi), vTzi = _mm256_set1_pd(tzi);
+  const __m256d vr0 = _mm256_set1_pd(r[0]), vr3 = _mm256_set1_pd(r[3]), vr6 = _mm256_set1_pd(r[6]);
+  const __m256d vr1 = _mm256_set1_pd(r[1]), vr4 = _mm256_set1_pd(r[4]), vr7 = _mm256_set1_pd(r[7]);
+  const __m256d vr2 = _mm256_set1_pd(r[2]), vr5 = _mm256_set1_pd(r[5]), vr8 = _mm256_set1_pd(r[8]);
+  const __m256d vEps = _mm256_set1_pd(1e-6);
+  const __m256d vSignMask = _mm256_set1_pd(-0.0);
+  const __m256d vLow0 = _mm256_set1_pd(lower[0]);
+  const __m256d vLow38 = _mm256_set1_pd(lower[38]);
+  const __m128 vZeroF = _mm_setzero_ps();
+  const __m128i vNeg1 = _mm_set1_epi32(-1);
+  const double* bx = f.bx.data(); const double* by = f.by.data(); const double* bz = f.bz.data();
+  const double* tx = f.tx.data(); const double* ty = f.ty.data(); const double* tz = f.tz.data();
+  const float* betaMask = f.betaMask.data();
+  const float* frameMask = f.frameMask.data();
+  const bool alI = chai && aligned[i] != 0;
+  int j = j0;
+  alignas(32) double d2a[4], da[4];
+  for (; j + 3 < j1; j += 4) {
+    const int o = j - j0;
+    const __m128 vMcF = _mm_loadu_ps(mcRow + j);
+    const __m256d vChain = _mm256_cvtps_pd(vMcF);
+    const __m256d vBmj = _mm256_cvtps_pd(_mm_loadu_ps(betaMask + j));
+    const __m256d vFmj = _mm256_cvtps_pd(_mm_loadu_ps(frameMask + j));
+    const __m128 vPbmF = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vBmi, vBmj), vChain));
+    const __m128 vBbmF = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vFmi, vFmj), vChain));
+    _mm_storeu_ps(pbmOut + o, vPbmF);
+    _mm_storeu_ps(bbmOut + o, vBbmF);
+
+    const int anyBbm = _mm_movemask_ps(_mm_cmpneq_ps(vBbmF, vZeroF));
+    const int negBbm = _mm_movemask_ps(vBbmF);
+    const __m256d vDx = _mm256_sub_pd(_mm256_loadu_pd(tx + j), vTxi);
+    const __m256d vDy = _mm256_sub_pd(_mm256_loadu_pd(ty + j), vTyi);
+    const __m256d vDz = _mm256_sub_pd(_mm256_loadu_pd(tz + j), vTzi);
+    __m128 fx, fy, fz;
+    if (anyBbm == 0 && negBbm == 0) {
+      if (rZero) {
+        const __m256d vSz = _mm256_and_pd(_mm256_and_pd(_mm256_and_pd(vDx, vDy), vDz), vSignMask);
+        fx = fy = fz = _mm256_cvtpd_ps(vSz);
+      } else {
+        const __m256d vx = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr0, vDx), _mm256_mul_pd(vr3, vDy)), _mm256_mul_pd(vr6, vDz));
+        const __m256d vy = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr1, vDx), _mm256_mul_pd(vr4, vDy)), _mm256_mul_pd(vr7, vDz));
+        const __m256d vz = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr2, vDx), _mm256_mul_pd(vr5, vDy)), _mm256_mul_pd(vr8, vDz));
+        fx = _mm256_cvtpd_ps(_mm256_and_pd(vx, vSignMask));
+        fy = _mm256_cvtpd_ps(_mm256_and_pd(vy, vSignMask));
+        fz = _mm256_cvtpd_ps(_mm256_and_pd(vz, vSignMask));
       }
-      aligned[i] = left && right;
+    } else {
+      const __m256d vx = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr0, vDx), _mm256_mul_pd(vr3, vDy)), _mm256_mul_pd(vr6, vDz));
+      const __m256d vy = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr1, vDx), _mm256_mul_pd(vr4, vDy)), _mm256_mul_pd(vr7, vDz));
+      const __m256d vz = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr2, vDx), _mm256_mul_pd(vr5, vDy)), _mm256_mul_pd(vr8, vDz));
+      const __m256d vLen = _mm256_sqrt_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vx, vx), _mm256_mul_pd(vy, vy)), _mm256_mul_pd(vz, vz)));
+      const __m256d vNorm = addFrameEpsilon ? _mm256_add_pd(vLen, vEps) : _mm256_max_pd(vLen, vEps);
+      const __m256d vBbmD = _mm256_cvtps_pd(vBbmF);
+      fx = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vx, vNorm), vBbmD));
+      fy = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vy, vNorm), vBbmD));
+      fz = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vz, vNorm), vBbmD));
     }
-    for (int i = 0; i < tokens; ++i)
-      for (int j = 0; j < tokens; ++j) {
-        size_t pair = (size_t)i * tokens + j;
-        // TemplateDistogramGenerator reserves 38 for different chains.
-        int cls = !multichain[pair] ? 38 : (aligned[i] && aligned[j] ? 37 : 0);
-        if (g.pseudoBetaMask2d[pair] > 0) {
-          double sq = 1e-10;
-          for (int k = 0; k < 3; ++k) { double d = (double)beta[i * 3 + k] - beta[j * 3 + k]; sq += d * d; }
-          float distance = (float)std::sqrt(sq);
-          cls = 0;
-          for (int e = 1; e < 38; ++e) if (distance > (float)(3.25 + (47.5 * e) / 37)) ++cls;
+    // Register-only 4x3 SoA -> AoS interleave: [x0 y0 z0 x1], [y1 z1 x2 y2], [z2 x3 y3 z3]
+    const __m128 xy01 = _mm_unpacklo_ps(fx, fy);                  // x0 y0 x1 y1
+    const __m128 xy23 = _mm_unpackhi_ps(fx, fy);                  // x2 y2 x3 y3
+    const __m128 z0x1 = _mm_shuffle_ps(fz, fx, _MM_SHUFFLE(1, 1, 0, 0)); // z0 z0 x1 x1
+    const __m128 out0 = _mm_shuffle_ps(xy01, z0x1, _MM_SHUFFLE(2, 0, 1, 0)); // x0 y0 z0 x1
+    const __m128 y1z1 = _mm_shuffle_ps(fy, fz, _MM_SHUFFLE(1, 1, 1, 1)); // y1 y1 z1 z1
+    const __m128 out1 = _mm_shuffle_ps(y1z1, xy23, _MM_SHUFFLE(1, 0, 2, 0)); // y1 z1 x2 y2
+    const __m128 z2z3 = _mm_shuffle_ps(fz, fz, _MM_SHUFFLE(3, 3, 2, 2)); // z2 z2 z3 z3
+    const __m128 z2x3 = _mm_shuffle_ps(z2z3, xy23, _MM_SHUFFLE(2, 2, 0, 0)); // z2 z2 x3 x3
+    const __m128 y3z3 = _mm_shuffle_ps(xy23, z2z3, _MM_SHUFFLE(2, 2, 3, 3)); // y3 y3 z3 z3
+    const __m128 out2 = _mm_shuffle_ps(z2x3, y3z3, _MM_SHUFFLE(2, 0, 2, 0)); // z2 x3 y3 z3
+    float* uvDst = uvOut + (size_t)o * 3;
+    _mm_storeu_ps(uvDst + 0, out0);
+    _mm_storeu_ps(uvDst + 4, out1);
+    _mm_storeu_ps(uvDst + 8, out2);
+
+    if (!chai) {
+      const int anyPbm = _mm_movemask_ps(_mm_cmpneq_ps(vPbmF, vZeroF));
+      if (anyPbm == 0) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(binOut + o), vNeg1);
+      } else {
+        const __m256d bdx = _mm256_sub_pd(vBxi, _mm256_loadu_pd(bx + j));
+        const __m256d bdy = _mm256_sub_pd(vByi, _mm256_loadu_pd(by + j));
+        const __m256d bdz = _mm256_sub_pd(vBzi, _mm256_loadu_pd(bz + j));
+        const __m256d vd2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(bdx, bdx), _mm256_mul_pd(bdy, bdy)), _mm256_mul_pd(bdz, bdz));
+        _mm256_store_pd(d2a, vd2);
+        const int needSqrt = _mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(vd2, vLow0, _CMP_GT_OQ),
+                                                              _mm256_cmp_pd(vd2, vLow38, _CMP_LT_OQ))) & anyPbm;
+        if (needSqrt) _mm256_store_pd(da, _mm256_sqrt_pd(vd2));
+        for (int k = 0; k < 4; ++k) {
+          if (anyPbm & (1 << k))
+            binOut[o + k] = (needSqrt & (1 << k)) ? af3DistogramBinWithSqrt(d2a[k], da[k], lower)
+                                                  : af3DistogramBin(d2a[k], lower);
+          else
+            binOut[o + k] = -1;
         }
-        g.bin[pair] = cls;
       }
-    return g;
+    } else {
+      const int posPbm = _mm_movemask_ps(_mm_cmpgt_ps(vPbmF, vZeroF));
+      int needSqrt = 0;
+      if (posPbm != 0) {
+        const __m256d bdx = _mm256_sub_pd(vBxi, _mm256_loadu_pd(bx + j));
+        const __m256d bdy = _mm256_sub_pd(vByi, _mm256_loadu_pd(by + j));
+        const __m256d bdz = _mm256_sub_pd(vBzi, _mm256_loadu_pd(bz + j));
+        const __m256d vsq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_set1_pd(1e-10), _mm256_mul_pd(bdx, bdx)),
+                                                        _mm256_mul_pd(bdy, bdy)), _mm256_mul_pd(bdz, bdz));
+        _mm256_store_pd(d2a, vsq);
+        needSqrt = _mm256_movemask_pd(_mm256_cmp_pd(vsq, _mm256_set1_pd(2575.57), _CMP_LE_OQ)) & posPbm;
+        if (needSqrt) _mm256_store_pd(da, _mm256_sqrt_pd(vsq));
+      }
+      for (int k = 0; k < 4; ++k) {
+        if (posPbm & (1 << k))
+          binOut[o + k] = (needSqrt & (1 << k)) ? chaiDistogramClassWithSqrt(d2a[k], da[k], chaiEdges) : 37;
+        else
+          binOut[o + k] = !mcRow[j + k] ? 38 : (alI && aligned[j + k] ? 37 : 0);
+      }
+    }
   }
+  for (; j < j1; ++j) {
+    const int o = j - j0;
+    const double chain = mcRow[j];
+    const float pbm = (float)(bmi * (double)betaMask[j] * chain);
+    const float backbone = (float)(fmi * (double)frameMask[j] * chain);
+    pbmOut[o] = pbm;
+    bbmOut[o] = backbone;
+    const double dx = tx[j] - txi, dy = ty[j] - tyi, dz = tz[j] - tzi;
+    const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+    const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+    const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+    if (backbone == 0.0f && !std::signbit(backbone)) {
+      uvOut[(size_t)o * 3 + 0] = std::signbit(x) ? -0.0f : 0.0f;
+      uvOut[(size_t)o * 3 + 1] = std::signbit(y) ? -0.0f : 0.0f;
+      uvOut[(size_t)o * 3 + 2] = std::signbit(z) ? -0.0f : 0.0f;
+    } else {
+      const double length = std::sqrt((x * x + y * y) + z * z);
+      const double norm = addFrameEpsilon ? length + 1e-6 : std::max(length, 1e-6);
+      uvOut[(size_t)o * 3 + 0] = (float)((x / norm) * (double)backbone);
+      uvOut[(size_t)o * 3 + 1] = (float)((y / norm) * (double)backbone);
+      uvOut[(size_t)o * 3 + 2] = (float)((z / norm) * (double)backbone);
+    }
+    if (!chai) {
+      if (pbm != 0.0f) {
+        const double bdx = bxi - bx[j], bdy = byi - by[j], bdz = bzi - bz[j];
+        binOut[o] = af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
+      } else {
+        binOut[o] = -1;
+      }
+    } else {
+      if (pbm > 0.0f) {
+        const double bdx = bxi - bx[j], bdy = byi - by[j], bdz = bzi - bz[j];
+        binOut[o] = chaiDistogramClass(((1e-10 + bdx * bdx) + bdy * bdy) + bdz * bdz, chaiEdges);
+      } else {
+        binOut[o] = !mcRow[j] ? 38 : (alI && aligned[j] ? 37 : 0);
+      }
+    }
+  }
+}
+
+__attribute__((target("avx2")))
+inline int emitPair2Avx2(int* idxDst, float* valDst, int c0, int c1) {
+  if (c0 >= 0 && c1 >= 0) {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), _mm256_setr_epi32(c0, c1, -1, -1, -1, -1, -1, -1));
+    _mm256_storeu_ps(valDst, _mm256_setr_ps(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+    return 2;
+  }
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), _mm256_set1_epi32(-1));
+  _mm256_storeu_ps(valDst, _mm256_setzero_ps());
+  int m = 0;
+  if (c0 >= 0) { idxDst[m] = c0; valDst[m] = 1.0f; ++m; }
+  if (c1 >= 0) { idxDst[m] = c1; valDst[m] = 1.0f; ++m; }
+  return m;
+}
+
+// Exact IEEE-754 double 4-wide AVX2 tile kernel for fused zero-intermediate sparseProtenixRows (writes all 8 slots/pair).
+__attribute__((target("avx2")))
+inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, const float* mcRow,
+                                  const double lower[39], const int* colI, int colJi,
+                                  int distogramBins, int vectorAt,
+                                  int* idxOut, float* valOut) {
+  constexpr int MAX_NZ = 8;
+  const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
+  if (bmi == 0.0 && fmi == 0.0) {
+    bool allFinite = true;
+    int jj = j0;
+    const __m256i vExp = _mm256_set1_epi32(0x7f800000);
+    for (; jj + 7 < j1; jj += 8) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mcRow + jj));
+      const __m256i vInfNan = _mm256_cmpeq_epi32(_mm256_and_si256(v, vExp), vExp);
+      if (!_mm256_testz_si256(vInfNan, vInfNan)) { allFinite = false; break; }
+    }
+    if (allFinite) {
+      for (; jj < j1; ++jj) if (!std::isfinite(mcRow[jj])) { allFinite = false; break; }
+    }
+    if (allFinite) {
+      int maxK = 1;
+      for (int j = j0; j < j1; ++j) {
+        const size_t dst = (size_t)(j - j0) * MAX_NZ;
+        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colI[j], colJi);
+        if (m > maxK) maxK = m;
+      }
+      return maxK;
+    }
+  }
+  const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
+  const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
+  const double* r = f.rot.data() + (size_t)i * 9;
+  const __m256d vBmi = _mm256_set1_pd(bmi), vFmi = _mm256_set1_pd(fmi);
+  const __m256d vBxi = _mm256_set1_pd(bxi), vByi = _mm256_set1_pd(byi), vBzi = _mm256_set1_pd(bzi);
+  const __m256d vTxi = _mm256_set1_pd(txi), vTyi = _mm256_set1_pd(tyi), vTzi = _mm256_set1_pd(tzi);
+  const __m256d vr0 = _mm256_set1_pd(r[0]), vr3 = _mm256_set1_pd(r[3]), vr6 = _mm256_set1_pd(r[6]);
+  const __m256d vr1 = _mm256_set1_pd(r[1]), vr4 = _mm256_set1_pd(r[4]), vr7 = _mm256_set1_pd(r[7]);
+  const __m256d vr2 = _mm256_set1_pd(r[2]), vr5 = _mm256_set1_pd(r[5]), vr8 = _mm256_set1_pd(r[8]);
+  const __m256d vEps = _mm256_set1_pd(1e-6);
+  const __m256d vLow0 = _mm256_set1_pd(lower[0]);
+  const __m256d vLow38 = _mm256_set1_pd(lower[38]);
+  const __m128 vZeroF = _mm_setzero_ps();
+  const double* bx = f.bx.data(); const double* by = f.by.data(); const double* bz = f.bz.data();
+  const double* tx = f.tx.data(); const double* ty = f.ty.data(); const double* tz = f.tz.data();
+  const float* betaMask = f.betaMask.data();
+  const float* frameMask = f.frameMask.data();
+  int maxK = 1;
+  int j = j0;
+  alignas(32) float pbmA[4], bbmA[4], ux[4], uy[4], uz[4];
+  alignas(32) double d2a[4], da[4];
+  for (; j + 3 < j1; j += 4) {
+    const int o = j - j0;
+    const __m128 vMcF = _mm_loadu_ps(mcRow + j);
+    if (_mm_movemask_ps(_mm_cmpneq_ps(vMcF, vZeroF)) == 0) {
+      for (int k = 0; k < 4; ++k) {
+        const size_t dst = (size_t)(o + k) * MAX_NZ;
+        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colI[j + k], colJi);
+        if (m > maxK) maxK = m;
+      }
+      continue;
+    }
+    const __m256d vChain = _mm256_cvtps_pd(vMcF);
+    const __m128 vPbmF = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vBmi, _mm256_cvtps_pd(_mm_loadu_ps(betaMask + j))), vChain));
+    const __m128 vBbmF = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vFmi, _mm256_cvtps_pd(_mm_loadu_ps(frameMask + j))), vChain));
+    const int anyPbm = _mm_movemask_ps(_mm_cmpneq_ps(vPbmF, vZeroF));
+    const int anyBbm = _mm_movemask_ps(_mm_cmpneq_ps(vBbmF, vZeroF));
+    if (anyPbm == 0 && anyBbm == 0) {
+      for (int k = 0; k < 4; ++k) {
+        const size_t dst = (size_t)(o + k) * MAX_NZ;
+        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colI[j + k], colJi);
+        if (m > maxK) maxK = m;
+      }
+      continue;
+    }
+    _mm_store_ps(pbmA, vPbmF);
+    _mm_store_ps(bbmA, vBbmF);
+    int needSqrt = 0;
+    if (anyPbm != 0) {
+      const __m256d bdx = _mm256_sub_pd(vBxi, _mm256_loadu_pd(bx + j));
+      const __m256d bdy = _mm256_sub_pd(vByi, _mm256_loadu_pd(by + j));
+      const __m256d bdz = _mm256_sub_pd(vBzi, _mm256_loadu_pd(bz + j));
+      const __m256d vd2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(bdx, bdx), _mm256_mul_pd(bdy, bdy)), _mm256_mul_pd(bdz, bdz));
+      _mm256_store_pd(d2a, vd2);
+      needSqrt = _mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(vd2, vLow0, _CMP_GT_OQ),
+                                                  _mm256_cmp_pd(vd2, vLow38, _CMP_LT_OQ))) & anyPbm;
+      if (needSqrt) _mm256_store_pd(da, _mm256_sqrt_pd(vd2));
+    }
+    if (anyBbm != 0) {
+      const __m256d vDx = _mm256_sub_pd(_mm256_loadu_pd(tx + j), vTxi);
+      const __m256d vDy = _mm256_sub_pd(_mm256_loadu_pd(ty + j), vTyi);
+      const __m256d vDz = _mm256_sub_pd(_mm256_loadu_pd(tz + j), vTzi);
+      const __m256d vx = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr0, vDx), _mm256_mul_pd(vr3, vDy)), _mm256_mul_pd(vr6, vDz));
+      const __m256d vy = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr1, vDx), _mm256_mul_pd(vr4, vDy)), _mm256_mul_pd(vr7, vDz));
+      const __m256d vz = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr2, vDx), _mm256_mul_pd(vr5, vDy)), _mm256_mul_pd(vr8, vDz));
+      const __m256d vLen = _mm256_sqrt_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vx, vx), _mm256_mul_pd(vy, vy)), _mm256_mul_pd(vz, vz)));
+      const __m256d vNorm = _mm256_add_pd(vLen, vEps);
+      const __m256d vBbmD = _mm256_cvtps_pd(vBbmF);
+      _mm_store_ps(ux, _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vx, vNorm), vBbmD)));
+      _mm_store_ps(uy, _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vy, vNorm), vBbmD)));
+      _mm_store_ps(uz, _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vz, vNorm), vBbmD)));
+    }
+    for (int k = 0; k < 4; ++k) {
+      const size_t dst = (size_t)(o + k) * MAX_NZ;
+      int m = 0;
+      if (anyPbm & (1 << k)) {
+        const int b = (needSqrt & (1 << k)) ? af3DistogramBinWithSqrt(d2a[k], da[k], lower)
+                                            : af3DistogramBin(d2a[k], lower);
+        if (b >= 0) { idxOut[dst + m] = b; valOut[dst + m] = 1.0f; ++m; }
+        idxOut[dst + m] = distogramBins; valOut[dst + m] = pbmA[k]; ++m;
+      }
+      const int ci = colI[j + k];
+      if (ci >= 0) { idxOut[dst + m] = ci; valOut[dst + m] = 1.0f; ++m; }
+      if (colJi >= 0) { idxOut[dst + m] = colJi; valOut[dst + m] = 1.0f; ++m; }
+      if (anyBbm & (1 << k)) {
+        if (ux[k] != 0.0f) { idxOut[dst + m] = vectorAt + 0; valOut[dst + m] = ux[k]; ++m; }
+        if (uy[k] != 0.0f) { idxOut[dst + m] = vectorAt + 1; valOut[dst + m] = uy[k]; ++m; }
+        if (uz[k] != 0.0f) { idxOut[dst + m] = vectorAt + 2; valOut[dst + m] = uz[k]; ++m; }
+        idxOut[dst + m] = vectorAt + 3; valOut[dst + m] = bbmA[k]; ++m;
+      }
+      for (int z = m; z < MAX_NZ; ++z) { idxOut[dst + z] = -1; valOut[dst + z] = 0.0f; }
+      if (m > maxK) maxK = m;
+    }
+  }
+  for (; j < j1; ++j) {
+    const size_t dst = (size_t)(j - j0) * MAX_NZ;
+    const float ch = mcRow[j];
+    if (ch == 0.0f) {
+      const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colI[j], colJi);
+      if (m > maxK) maxK = m;
+      continue;
+    }
+    int m = 0;
+    const int ci = colI[j];
+    const double chain = (double)ch;
+    const float pbm = (float)(bmi * (double)betaMask[j] * chain);
+    if (pbm != 0.0f) {
+      const double bdx = bxi - bx[j], bdy = byi - by[j], bdz = bzi - bz[j];
+      const int b = af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
+      if (b >= 0) { idxOut[dst + m] = b; valOut[dst + m] = 1.0f; ++m; }
+      idxOut[dst + m] = distogramBins; valOut[dst + m] = pbm; ++m;
+    }
+    if (ci >= 0) { idxOut[dst + m] = ci; valOut[dst + m] = 1.0f; ++m; }
+    if (colJi >= 0) { idxOut[dst + m] = colJi; valOut[dst + m] = 1.0f; ++m; }
+    const float bbm = (float)(fmi * (double)frameMask[j] * chain);
+    if (bbm != 0.0f) {
+      const double dx = tx[j] - txi, dy = ty[j] - tyi, dz = tz[j] - tzi;
+      const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+      const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+      const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+      const double norm = std::sqrt((x * x + y * y) + z * z) + 1e-6;
+      const float ux0 = (float)((x / norm) * (double)bbm);
+      const float uy0 = (float)((y / norm) * (double)bbm);
+      const float uz0 = (float)((z / norm) * (double)bbm);
+      if (ux0 != 0.0f) { idxOut[dst + m] = vectorAt + 0; valOut[dst + m] = ux0; ++m; }
+      if (uy0 != 0.0f) { idxOut[dst + m] = vectorAt + 1; valOut[dst + m] = uy0; ++m; }
+      if (uz0 != 0.0f) { idxOut[dst + m] = vectorAt + 2; valOut[dst + m] = uz0; ++m; }
+      idxOut[dst + m] = vectorAt + 3; valOut[dst + m] = bbm; ++m;
+    }
+    for (int z = m; z < MAX_NZ; ++z) { idxOut[dst + z] = -1; valOut[dst + z] = 0.0f; }
+    if (m > maxK) maxK = m;
+  }
+  return maxK;
+}
+
+// Exact IEEE-754 double 4-wide AVX2 tile kernel for sparseBoltz2Rows (SoA rotation, zero-FLOP on asym == 0, writes all 8 slots/pair).
+__attribute__((target("avx2")))
+inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
+                                const double* cbX, const double* cbY, const double* cbZ,
+                                const double* caX, const double* caY, const double* caZ,
+                                const double* trX, const double* trY, const double* trZ,
+                                const double* r0, const double* r1, const double* r2,
+                                const double* r3, const double* r4, const double* r5,
+                                const double* r6, const double* r7, const double* r8,
+                                const float* cbMask, const float* frameMask,
+                                const float* asymRow, const double edges[37],
+                                int colTi, const int* colTj,
+                                int* idxOut, float* valOut) {
+  constexpr int BINS = 38, MAX_NZ = 8;
+  const double cbi0 = cbX[i], cbi1 = cbY[i], cbi2 = cbZ[i];
+  const double cai0 = caX[i], cai1 = caY[i], cai2 = caZ[i];
+  const double cbmi = (double)cbMask[i], fmi = (double)frameMask[i];
+  const __m256d vCbi0 = _mm256_set1_pd(cbi0), vCbi1 = _mm256_set1_pd(cbi1), vCbi2 = _mm256_set1_pd(cbi2);
+  const __m256d vCai0 = _mm256_set1_pd(cai0), vCai1 = _mm256_set1_pd(cai1), vCai2 = _mm256_set1_pd(cai2);
+  const __m256d vTiny = _mm256_set1_pd(1e-10);
+  const __m256d vMaxSq = _mm256_set1_pd(2575.5626);
+  const __m128 vZeroF = _mm_setzero_ps();
+  int maxK = 1;
+  int j = j0;
+  alignas(32) double d2a[4], da[4], v0a[4], v1a[4], v2a[4];
+  for (; j + 3 < j1; j += 4) {
+    const int o = j - j0;
+    const __m128 vAf = _mm_loadu_ps(asymRow + j);
+    const int anyAsym = _mm_movemask_ps(_mm_cmpneq_ps(vAf, vZeroF));
+    if (anyAsym == 0) {
+      for (int k = 0; k < 4; ++k) {
+        const size_t dst = (size_t)(o + k) * MAX_NZ;
+        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colTi, colTj[j + k]);
+        if (m > maxK) maxK = m;
+      }
+      continue;
+    }
+    const __m256d d0 = _mm256_sub_pd(vCbi0, _mm256_loadu_pd(cbX + j));
+    const __m256d d1 = _mm256_sub_pd(vCbi1, _mm256_loadu_pd(cbY + j));
+    const __m256d d2 = _mm256_sub_pd(vCbi2, _mm256_loadu_pd(cbZ + j));
+    const __m256d sq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vTiny, _mm256_mul_pd(d0, d0)),
+                                                   _mm256_mul_pd(d1, d1)), _mm256_mul_pd(d2, d2));
+    _mm256_store_pd(d2a, sq);
+    const int needSqrt = _mm256_movemask_pd(_mm256_cmp_pd(sq, vMaxSq, _CMP_LE_OQ)) & anyAsym;
+    if (needSqrt) _mm256_store_pd(da, _mm256_sqrt_pd(sq));
+    const __m256d p0 = _mm256_sub_pd(vCai0, _mm256_loadu_pd(trX + j));
+    const __m256d p1 = _mm256_sub_pd(vCai1, _mm256_loadu_pd(trY + j));
+    const __m256d p2 = _mm256_sub_pd(vCai2, _mm256_loadu_pd(trZ + j));
+    const __m256d vv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r0 + j), p0),
+                                                    _mm256_mul_pd(_mm256_loadu_pd(r3 + j), p1)),
+                                      _mm256_mul_pd(_mm256_loadu_pd(r6 + j), p2));
+    const __m256d vv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r1 + j), p0),
+                                                    _mm256_mul_pd(_mm256_loadu_pd(r4 + j), p1)),
+                                      _mm256_mul_pd(_mm256_loadu_pd(r7 + j), p2));
+    const __m256d vv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r2 + j), p0),
+                                                    _mm256_mul_pd(_mm256_loadu_pd(r5 + j), p1)),
+                                      _mm256_mul_pd(_mm256_loadu_pd(r8 + j), p2));
+    _mm256_store_pd(v0a, vv0); _mm256_store_pd(v1a, vv1); _mm256_store_pd(v2a, vv2);
+    for (int k = 0; k < 4; ++k) {
+      const size_t dst = (size_t)(o + k) * MAX_NZ;
+      const float af = asymRow[j + k];
+      if (af == 0.0f) {
+        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colTi, colTj[j + k]);
+        if (m > maxK) maxK = m;
+        continue;
+      }
+      int m = 0;
+      const double asym = (double)af;
+      const int bin = (needSqrt & (1 << k)) ? boltz2DistogramBinWithSqrt(d2a[k], da[k], edges) : 37;
+      idxOut[dst + m] = bin; valOut[dst + m] = af; ++m;
+      const float cbm = (float)(cbmi * (double)cbMask[j + k] * asym);
+      if (cbm != 0.0f) { idxOut[dst + m] = BINS; valOut[dst + m] = cbm; ++m; }
+      const double vs[3] = {v0a[k], v1a[k], v2a[k]};
+      for (int a = 0; a < 3; ++a) {
+        const double v = vs[a];
+        const double sgn = v > 0 ? 1.0 : v < 0 ? -1.0 : v;
+        const float sf = (float)(sgn * asym);
+        if (sf != 0.0f) { idxOut[dst + m] = BINS + 1 + a; valOut[dst + m] = sf; ++m; }
+      }
+      const float fm = (float)(fmi * (double)frameMask[j + k] * asym);
+      if (fm != 0.0f) { idxOut[dst + m] = BINS + 4; valOut[dst + m] = fm; ++m; }
+      if (colTi >= 0) { idxOut[dst + m] = colTi; valOut[dst + m] = 1.0f; ++m; }
+      const int cj = colTj[j + k];
+      if (cj >= 0) { idxOut[dst + m] = cj; valOut[dst + m] = 1.0f; ++m; }
+      for (int z = m; z < MAX_NZ; ++z) { idxOut[dst + z] = -1; valOut[dst + z] = 0.0f; }
+      if (m > maxK) maxK = m;
+    }
+  }
+  for (; j < j1; ++j) {
+    const size_t dst = (size_t)(j - j0) * MAX_NZ;
+    const float af = asymRow[j];
+    if (af == 0.0f) {
+      const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colTi, colTj[j]);
+      if (m > maxK) maxK = m;
+      continue;
+    }
+    int m = 0;
+    const double asym = (double)af;
+    const double d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2 = cbi2 - cbZ[j];
+    const int bin = boltz2DistogramBin(((1e-10 + d0 * d0) + d1 * d1) + d2 * d2, edges);
+    idxOut[dst + m] = bin; valOut[dst + m] = af; ++m;
+    const float cbm = (float)(cbmi * (double)cbMask[j] * asym);
+    if (cbm != 0.0f) { idxOut[dst + m] = BINS; valOut[dst + m] = cbm; ++m; }
+    const double p0 = cai0 - trX[j], p1 = cai1 - trY[j], p2 = cai2 - trZ[j];
+    const double vs[3] = {
+        (r0[j] * p0 + r3[j] * p1) + r6[j] * p2,
+        (r1[j] * p0 + r4[j] * p1) + r7[j] * p2,
+        (r2[j] * p0 + r5[j] * p1) + r8[j] * p2};
+    for (int a = 0; a < 3; ++a) {
+      const double v = vs[a];
+      const double sgn = v > 0 ? 1.0 : v < 0 ? -1.0 : v;
+      const float sf = (float)(sgn * asym);
+      if (sf != 0.0f) { idxOut[dst + m] = BINS + 1 + a; valOut[dst + m] = sf; ++m; }
+    }
+    const float fm = (float)(fmi * (double)frameMask[j] * asym);
+    if (fm != 0.0f) { idxOut[dst + m] = BINS + 4; valOut[dst + m] = fm; ++m; }
+    if (colTi >= 0) { idxOut[dst + m] = colTi; valOut[dst + m] = 1.0f; ++m; }
+    const int cj = colTj[j];
+    if (cj >= 0) { idxOut[dst + m] = cj; valOut[dst + m] = 1.0f; ++m; }
+    for (int z = m; z < MAX_NZ; ++z) { idxOut[dst + z] = -1; valOut[dst + z] = 0.0f; }
+    if (m > maxK) maxK = m;
+  }
+  return maxK;
+}
+#endif
+}  // namespace geom_detail
+
+struct Geometry { std::vector<int> bin; int bins = 39; std::vector<float> pseudoBetaMask2d, unitVector, backboneMask2d; };
+
+// templateGeometry (dense): each pair's distogram bin (-1 for none), masks and unit vector; chai's own distogram
+inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>& multichain, int tokens, bool chai,
+                                 bool addFrameEpsilon = false) {
+  const int DGRAM_BINS = 39;
+  const double DGRAM_MIN = 3.25, DGRAM_MAX = 50.75;
+  const geom_detail::SoaFrames f = geom_detail::buildSoaFrames(t, tokens, addFrameEpsilon);
+  Geometry g;
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  // Reserve without pre-zeroing and stream L1-resident tiles via insert() (single DRAM write pass).
+  g.pseudoBetaMask2d.reserve(pairs);
+  g.backboneMask2d.reserve(pairs);
+  g.unitVector.reserve(pairs * 3);
+  g.bin.reserve(pairs);
+
   double lower[39];
   for (int bin = 0; bin < DGRAM_BINS; ++bin) {
     double edge = DGRAM_MIN + (DGRAM_MAX - DGRAM_MIN) * ((double)bin / (DGRAM_BINS - 1));
     lower[bin] = edge * edge;
   }
-  for (int i = 0; i < tokens; ++i)
-    for (int j = 0; j < tokens; ++j) {
-      size_t pair = (size_t)i * tokens + j;
-      if (g.pseudoBetaMask2d[pair] == 0) continue;
-      double dx = (double)beta[i * 3] - beta[j * 3], dy = (double)beta[i * 3 + 1] - beta[j * 3 + 1], dz = (double)beta[i * 3 + 2] - beta[j * 3 + 2];
-      double d2 = dx * dx + dy * dy + dz * dz;
-      for (int bin = 0; bin < DGRAM_BINS; ++bin) {
-        double upperEdge = bin + 1 < DGRAM_BINS ? lower[bin + 1] : 1e8;
-        if (d2 > lower[bin] && d2 < upperEdge) { g.bin[pair] = bin; break; }
+  float chaiEdges[38] = {};
+  std::vector<uint8_t> aligned;
+  if (chai) {
+    for (int e = 1; e < 38; ++e) chaiEdges[e] = (float)(3.25 + (47.5 * e) / 37);
+    // chai-lab 0.6.1 TemplateHit.indices_query includes internal gaps and
+    // trims the ends. LoadedTemplate gives a missing beta within that span
+    // distance 100 (class 37). align_2d leaves each flank at zero.
+    const auto covered = coverageOf(t, tokens);
+    aligned.assign((size_t)tokens, 0);
+    for (int i = 0; i < tokens; ++i) {
+      const float* mcRow = multichain.data() + (size_t)i * (size_t)tokens;
+      bool left = false, right = false;
+      for (int j = 0; j <= i; ++j) if (covered[j] && mcRow[j]) { left = true; break; }
+      if (left) {
+        for (int j = tokens - 1; j >= i; --j) if (covered[j] && mcRow[j]) { right = true; break; }
       }
+      aligned[i] = (left && right) ? 1 : 0;
     }
+  }
+  const double frameEpsilon = addFrameEpsilon ? 1e-6 : 0.;
+#if LF_TEMPLATES_X86_AVX2
+  const bool useAvx2 = f.allSafe && templatesHasAvx2();
+#endif
+  constexpr int TILE = 256;
+  alignas(32) float rPbm[TILE], rBbm[TILE], rUv[TILE * 3];
+  alignas(32) int rBin[TILE];
+  for (int i = 0; i < tokens; ++i) {
+    const float* mcRow = multichain.data() + (size_t)i * (size_t)tokens;
+    const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
+    const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
+    const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
+    const double* r = f.rot.data() + (size_t)i * 9;
+    const bool rZero = f.allSafe && f.rotZero[i] != 0;
+    const bool alI = chai && aligned[i] != 0;
+    for (int j0 = 0; j0 < tokens; j0 += TILE) {
+      const int j1 = std::min(j0 + TILE, tokens);
+      const int cnt = j1 - j0;
+#if LF_TEMPLATES_X86_AVX2
+      if (useAvx2) {
+        geom_detail::templateGeometryTileAvx2(i, j0, j1, chai, addFrameEpsilon, f, mcRow, lower, chaiEdges,
+                                              aligned.data(), rPbm, rBbm, rUv, rBin);
+      } else
+#endif
+      {
+        for (int j = j0; j < j1; ++j) {
+          const int o = j - j0;
+          const double chain = mcRow[j];
+          const float pbm = (float)(bmi * (double)f.betaMask[j] * chain);
+          const float backbone = (float)(fmi * (double)f.frameMask[j] * chain);
+          rPbm[o] = pbm;
+          rBbm[o] = backbone;
+          const double dx = f.tx[j] - txi, dy = f.ty[j] - tyi, dz = f.tz[j] - tzi;
+          if (f.allSafe && backbone == 0.0f && !std::signbit(backbone)) {
+            if (rZero) {
+              const float sz = (std::signbit(dx) && std::signbit(dy) && std::signbit(dz)) ? -0.0f : 0.0f;
+              rUv[(size_t)o * 3 + 0] = sz;
+              rUv[(size_t)o * 3 + 1] = sz;
+              rUv[(size_t)o * 3 + 2] = sz;
+            } else {
+              const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+              const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+              const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+              rUv[(size_t)o * 3 + 0] = std::signbit(x) ? -0.0f : 0.0f;
+              rUv[(size_t)o * 3 + 1] = std::signbit(y) ? -0.0f : 0.0f;
+              rUv[(size_t)o * 3 + 2] = std::signbit(z) ? -0.0f : 0.0f;
+            }
+          } else {
+            const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+            const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+            const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+            const double length = std::sqrt((x * x + y * y) + z * z);
+            const double norm = addFrameEpsilon ? length + frameEpsilon : std::max(length, 1e-6);
+            rUv[(size_t)o * 3 + 0] = (float)((x / norm) * (double)backbone);
+            rUv[(size_t)o * 3 + 1] = (float)((y / norm) * (double)backbone);
+            rUv[(size_t)o * 3 + 2] = (float)((z / norm) * (double)backbone);
+          }
+          if (!chai) {
+            if (pbm != 0.0f) {
+              const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
+              rBin[o] = geom_detail::af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
+            } else {
+              rBin[o] = -1;
+            }
+          } else {
+            // TemplateDistogramGenerator reserves 38 for different chains.
+            if (pbm > 0.0f) {
+              const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
+              rBin[o] = geom_detail::chaiDistogramClass(((1e-10 + bdx * bdx) + bdy * bdy) + bdz * bdz, chaiEdges);
+            } else {
+              rBin[o] = !mcRow[j] ? 38 : (alI && aligned[j] ? 37 : 0);
+            }
+          }
+        }
+      }
+      g.pseudoBetaMask2d.insert(g.pseudoBetaMask2d.end(), rPbm, rPbm + cnt);
+      g.backboneMask2d.insert(g.backboneMask2d.end(), rBbm, rBbm + cnt);
+      g.unitVector.insert(g.unitVector.end(), rUv, rUv + cnt * 3);
+      g.bin.insert(g.bin.end(), rBin, rBin + cnt);
+    }
+  }
   return g;
 }
 
@@ -1532,9 +2923,14 @@ inline FusedRows protenixRows(const TemplateSlot& t, const std::vector<float>& m
 
 inline void compactSparseRows(std::vector<int>& idx, std::vector<float>& val, size_t rows, int maxNz, int K) {
   if (K < maxNz) {
+    int* ip = idx.data();
+    float* vp = val.data();
     for (size_t r = 1; r < rows; ++r) {
-      std::memmove(&idx[r * K], &idx[r * maxNz], (size_t)K * sizeof(int));
-      std::memmove(&val[r * K], &val[r * maxNz], (size_t)K * sizeof(float));
+      const size_t dst = r * (size_t)K, src = r * (size_t)maxNz;
+      for (int k = 0; k < K; ++k) {
+        ip[dst + (size_t)k] = ip[src + (size_t)k];
+        vp[dst + (size_t)k] = vp[src + (size_t)k];
+      }
     }
     idx.resize(rows * (size_t)K);
     val.resize(rows * (size_t)K);
@@ -1547,37 +2943,65 @@ inline void sparseRosettafold3Rows(const TemplateSlot& t, const std::vector<floa
   double bounds[63];
   for (int at = 0; at < 30; ++at) bounds[at] = 1.0 + at * 0.1;
   for (int at = 0; at < 33; ++at) bounds[30 + at] = 4.0 + at * 0.5;
-  std::vector<float> ca((size_t)tokens * 3), caMask(tokens);
+  std::vector<double> caX((size_t)tokens), caY((size_t)tokens), caZ((size_t)tokens);
+  std::vector<float> caMask((size_t)tokens);
+  bool anyCa = false;
   for (int token = 0; token < tokens; ++token) {
-    int slot = backboneSlots(t.aatype[token])[1];
-    caMask[token] = t.atomMask[(size_t)token * NUM_DENSE + slot];
-    for (int x = 0; x < 3; ++x) ca[token * 3 + x] = t.atomPositions[((size_t)token * NUM_DENSE + slot) * 3 + x];
+    const int slot = backboneSlots(t.aatype[token])[1];
+    const float cm = t.atomMask[(size_t)token * NUM_DENSE + (size_t)slot];
+    caMask[token] = cm;
+    if (cm != 0.0f) anyCa = true;
+    const size_t base = ((size_t)token * NUM_DENSE + (size_t)slot) * 3;
+    caX[token] = (double)t.atomPositions[base + 0];
+    caY[token] = (double)t.atomPositions[base + 1];
+    caZ[token] = (double)t.atomPositions[base + 2];
   }
   const double noiseLevel = (std::log(std::sqrt(2.0) * 1e-5 / 16.0) + 1.2) / 1.5;
-  const size_t pairs = (size_t)tokens * tokens;
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  if (!anyCa) {
+    K = 1;
+    idx.assign(pairs, -1);
+    val.assign(pairs, 0.0f);
+    return;
+  }
   constexpr int MAX_NZ = 3;
-  idx.assign(pairs * MAX_NZ, -1);
-  val.assign(pairs * MAX_NZ, 0.0f);
+  idx.clear(); idx.reserve(pairs * MAX_NZ);
+  val.clear(); val.reserve(pairs * MAX_NZ);
+  std::vector<int> emptyIdx((size_t)tokens * MAX_NZ, -1), rIdx((size_t)tokens * MAX_NZ);
+  std::vector<float> emptyVal((size_t)tokens * MAX_NZ, 0.0f), rVal((size_t)tokens * MAX_NZ);
   K = 1;
   for (int i = 0; i < tokens; ++i) {
-    const double ci = caMask[i];
-    const double xi = ca[i * 3], yi = ca[i * 3 + 1], zi = ca[i * 3 + 2];
-    const size_t rowOff = (size_t)i * tokens;
+    const double ci = (double)caMask[i];
+    if (ci == 0.0) {
+      idx.insert(idx.end(), emptyIdx.begin(), emptyIdx.end());
+      val.insert(val.end(), emptyVal.begin(), emptyVal.end());
+      continue;
+    }
+    const double xi = caX[i], yi = caY[i], zi = caZ[i];
+    const float* amRow = asymMask.data() + (size_t)i * (size_t)tokens;
+    int* idxRow = rIdx.data();
+    float* valRow = rVal.data();
     for (int j = 0; j < tokens; ++j) {
-      const size_t pair = rowOff + j;
-      double has = ci * (double)caMask[j] * asymMask[pair];
-      if (!(has > 0)) continue;
-      double dx = xi - (double)ca[j * 3], dy = yi - (double)ca[j * 3 + 1], dz = zi - (double)ca[j * 3 + 2];
-      double squared = 1e-10 + dx * dx + dy * dy + dz * dz;
-      double distance = std::isfinite(squared) ? std::sqrt(squared) : 1e9;
-      int bin = (int)(std::lower_bound(bounds, bounds + 63, distance) - bounds);
-      const size_t dst = pair * MAX_NZ;
+      const size_t dst = (size_t)j * MAX_NZ;
+      const float am = amRow[j];
+      const double has = am != 0.0f ? ci * (double)caMask[j] * (double)am : 0.0;
+      if (!(has > 0.0)) {
+        idxRow[dst + 0] = -1; idxRow[dst + 1] = -1; idxRow[dst + 2] = -1;
+        valRow[dst + 0] = 0.0f; valRow[dst + 1] = 0.0f; valRow[dst + 2] = 0.0f;
+        continue;
+      }
+      const double dx = xi - caX[j], dy = yi - caY[j], dz = zi - caZ[j];
+      const double squared = ((1e-10 + dx * dx) + dy * dy) + dz * dz;
+      const int bin = geom_detail::rf3DistogramBin(squared, bounds);
       const float hf = (float)has, nf = (float)(noiseLevel * has);
       int m = 0;
-      if (hf != 0.0f) { idx[dst + m] = bin; val[dst + m] = hf; ++m; idx[dst + m] = 64; val[dst + m] = hf; ++m; }
-      if (nf != 0.0f) { idx[dst + m] = 65; val[dst + m] = nf; ++m; }
+      if (hf != 0.0f) { idxRow[dst + m] = bin; valRow[dst + m] = hf; ++m; idxRow[dst + m] = 64; valRow[dst + m] = hf; ++m; }
+      if (nf != 0.0f) { idxRow[dst + m] = 65; valRow[dst + m] = nf; ++m; }
+      for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
       if (m > K) K = m;
     }
+    idx.insert(idx.end(), rIdx.begin(), rIdx.end());
+    val.insert(val.end(), rVal.begin(), rVal.end());
   }
   compactSparseRows(idx, val, pairs, MAX_NZ, K);
 }
@@ -1585,73 +3009,133 @@ inline void sparseRosettafold3Rows(const TemplateSlot& t, const std::vector<floa
 inline void sparseBoltz2Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
                              std::vector<int>& idx, std::vector<float>& val, int& K) {
   const int BINS = 38, RESTYPES = 33, restypeAt = BINS + 1 + 3 + 1;
-  std::vector<float> cb, cbMask;
-  pseudoBeta(t.aatype, t.atomPositions, t.atomMask, tokens, cb, cbMask);
-  std::vector<float> rotation((size_t)tokens * 9), translation((size_t)tokens * 3), frameMask(tokens), covered(tokens), ca((size_t)tokens * 3);
+  std::vector<double> cbX((size_t)tokens), cbY((size_t)tokens), cbZ((size_t)tokens);
+  std::vector<double> caX((size_t)tokens), caY((size_t)tokens), caZ((size_t)tokens);
+  std::vector<double> trX((size_t)tokens), trY((size_t)tokens), trZ((size_t)tokens);
+  std::vector<double> r0((size_t)tokens), r1((size_t)tokens), r2((size_t)tokens);
+  std::vector<double> r3((size_t)tokens), r4((size_t)tokens), r5((size_t)tokens);
+  std::vector<double> r6((size_t)tokens), r7((size_t)tokens), r8((size_t)tokens);
+  std::vector<float> cbMask((size_t)tokens), frameMask((size_t)tokens);
+  std::vector<int> colTi((size_t)tokens, -1), colTj((size_t)tokens, -1);
+  bool allFinite = true;
   for (int token = 0; token < tokens; ++token) {
+    const int aa = t.aatype[token];
+    const int pslot = pseudoBetaSlot(aa);
+    const size_t pbase = ((size_t)token * NUM_DENSE + (size_t)pslot) * 3;
+    cbX[token] = (double)t.atomPositions[pbase + 0];
+    cbY[token] = (double)t.atomPositions[pbase + 1];
+    cbZ[token] = (double)t.atomPositions[pbase + 2];
+    cbMask[token] = t.atomMask[(size_t)token * NUM_DENSE + (size_t)pslot] > 0 ? 1.0f : 0.0f;
+
     double any = 0;
-    for (int k = 0; k < NUM_DENSE; ++k) any += t.atomMask[(size_t)token * NUM_DENSE + k];
-    covered[token] = any > 0 ? 1 : 0;
-    auto bb = backboneSlots(t.aatype[token]);
-    auto at = [&](int slot, int axis) { return (double)t.atomPositions[((size_t)token * NUM_DENSE + slot) * 3 + axis]; };
-    frameMask[token] = (float)((double)t.atomMask[(size_t)token * NUM_DENSE + bb[0]] * t.atomMask[(size_t)token * NUM_DENSE + bb[1]]
-                               * t.atomMask[(size_t)token * NUM_DENSE + bb[2]]);
+    const float* am = t.atomMask.data() + (size_t)token * NUM_DENSE;
+    for (int k = 0; k < NUM_DENSE; ++k) any += am[k];
+    const int ti = any > 0 ? aa + 2 : 0;
+    if (ti >= 0 && ti < RESTYPES) {
+      colTi[token] = restypeAt + ti;
+      colTj[token] = restypeAt + RESTYPES + ti;
+    }
+
+    const auto bb = backboneSlots(aa);
+    auto at = [&](int slot, int axis) { return (double)t.atomPositions[((size_t)token * NUM_DENSE + (size_t)slot) * 3 + (size_t)axis]; };
+    frameMask[token] = (float)((double)am[bb[0]] * (double)am[bb[1]] * (double)am[bb[2]]);
     double v1[3], v2[3];
     for (int x = 0; x < 3; ++x) { v1[x] = at(bb[0], x) - at(bb[1], x); v2[x] = at(bb[2], x) - at(bb[1], x); }
-    auto norm = [](const double* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) + 1e-10; };
+    auto norm = [](const double* v) { return std::sqrt((v[0] * v[0] + v[1] * v[1]) + v[2] * v[2]) + 1e-10; };
     double e1[3];
     for (int x = 0; x < 3; ++x) e1[x] = v1[x] / norm(v1);
-    double dot = e1[0] * v2[0] + e1[1] * v2[1] + e1[2] * v2[2];
+    double dot = (e1[0] * v2[0] + e1[1] * v2[1]) + e1[2] * v2[2];
     double u2[3];
     for (int x = 0; x < 3; ++x) u2[x] = v2[x] - e1[x] * dot;
     double e2[3];
     for (int x = 0; x < 3; ++x) e2[x] = u2[x] / norm(u2);
     double e3[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
-    for (int d = 0; d < 3; ++d) {
-      rotation[token * 9 + d * 3] = (float)e1[d]; rotation[token * 9 + d * 3 + 1] = (float)e2[d]; rotation[token * 9 + d * 3 + 2] = (float)e3[d];
-    }
-    for (int x = 0; x < 3; ++x) { translation[token * 3 + x] = (float)at(bb[1], x); ca[token * 3 + x] = (float)at(bb[1], x); }
+    r0[token] = (double)(float)e1[0]; r1[token] = (double)(float)e2[0]; r2[token] = (double)(float)e3[0];
+    r3[token] = (double)(float)e1[1]; r4[token] = (double)(float)e2[1]; r5[token] = (double)(float)e3[1];
+    r6[token] = (double)(float)e1[2]; r7[token] = (double)(float)e2[2]; r8[token] = (double)(float)e3[2];
+    trX[token] = caX[token] = (double)(float)at(bb[1], 0);
+    trY[token] = caY[token] = (double)(float)at(bb[1], 1);
+    trZ[token] = caZ[token] = (double)(float)at(bb[1], 2);
+    if (!std::isfinite(cbX[token]) || !std::isfinite(cbY[token]) || !std::isfinite(cbZ[token]) ||
+        !std::isfinite(caX[token]) || !std::isfinite(caY[token]) || !std::isfinite(caZ[token]) ||
+        !std::isfinite(r0[token]) || !std::isfinite(r1[token]) || !std::isfinite(r2[token]) ||
+        !std::isfinite(r3[token]) || !std::isfinite(r4[token]) || !std::isfinite(r5[token]) ||
+        !std::isfinite(r6[token]) || !std::isfinite(r7[token]) || !std::isfinite(r8[token]) ||
+        !std::isfinite(cbMask[token]) || !std::isfinite(frameMask[token]))
+      allFinite = false;
   }
   double edges[37];
   for (int i = 0; i < 37; ++i) edges[i] = 3.25 + (50.75 - 3.25) * i / 36;
-  const size_t pairs = (size_t)tokens * tokens;
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
   constexpr int MAX_NZ = 8;
-  idx.assign(pairs * MAX_NZ, -1);
-  val.assign(pairs * MAX_NZ, 0.0f);
+  constexpr int TILE = 256;
+  idx.clear(); idx.reserve(pairs * MAX_NZ);
+  val.clear(); val.reserve(pairs * MAX_NZ);
+  alignas(32) int rIdx[TILE * MAX_NZ];
+  alignas(32) float rVal[TILE * MAX_NZ];
   K = 1;
+#if LF_TEMPLATES_X86_AVX2
+  const bool useAvx2 = allFinite && templatesHasAvx2();
+#endif
   for (int i = 0; i < tokens; ++i) {
-    const double cbi0 = cb[i * 3], cbi1 = cb[i * 3 + 1], cbi2 = cb[i * 3 + 2];
-    const double cbmi = cbMask[i], fmi = frameMask[i];
-    const double cai0 = ca[i * 3], cai1 = ca[i * 3 + 1], cai2 = ca[i * 3 + 2];
-    const int ti = covered[i] != 0 ? t.aatype[i] + 2 : 0;
-    const bool hasTi = ti >= 0 && ti < RESTYPES;
-    const size_t rowOff = (size_t)i * tokens;
-    for (int j = 0; j < tokens; ++j) {
-      const size_t pair = rowOff + j;
-      const double asym = asymMask[pair];
-      const double d0 = cbi0 - (double)cb[j * 3], d1 = cbi1 - (double)cb[j * 3 + 1], d2 = cbi2 - (double)cb[j * 3 + 2];
-      const double distance = std::sqrt(1e-10 + d0 * d0 + d1 * d1 + d2 * d2);
-      const int bin = std::isnan(distance) ? 0 : (int)(std::lower_bound(edges, edges + 37, distance) - edges);
-      const size_t dst = pair * MAX_NZ;
-      int m = 0;
-      const float af = (float)asym;
-      if (af != 0.0f) { idx[dst + m] = bin; val[dst + m] = af; ++m; }
-      const float cbm = (float)(cbmi * (double)cbMask[j] * asym);
-      if (cbm != 0.0f) { idx[dst + m] = BINS; val[dst + m] = cbm; ++m; }
-      const double r0 = cai0 - (double)translation[j * 3], r1 = cai1 - (double)translation[j * 3 + 1], r2 = cai2 - (double)translation[j * 3 + 2];
-      const float* rot = &rotation[(size_t)j * 9];
-      for (int k = 0; k < 3; ++k) {
-        double value = (double)rot[k] * r0 + (double)rot[3 + k] * r1 + (double)rot[6 + k] * r2;
-        double sign = value > 0 ? 1 : value < 0 ? -1 : value;
-        const float sf = (float)(sign * asym);
-        if (sf != 0.0f) { idx[dst + m] = BINS + 1 + k; val[dst + m] = sf; ++m; }
+    const float* asymRow = asymMask.data() + (size_t)i * (size_t)tokens;
+    const double cbi0 = cbX[i], cbi1 = cbY[i], cbi2 = cbZ[i];
+    const double cbmi = (double)cbMask[i], fmi = (double)frameMask[i];
+    const double cai0 = caX[i], cai1 = caY[i], cai2 = caZ[i];
+    const int ci = colTi[i];
+    for (int j0 = 0; j0 < tokens; j0 += TILE) {
+      const int j1 = std::min(j0 + TILE, tokens);
+      const size_t tileElems = (size_t)(j1 - j0) * MAX_NZ;
+#if LF_TEMPLATES_X86_AVX2
+      if (useAvx2) {
+        const int rk = geom_detail::sparseBoltz2TileAvx2(
+            i, j0, j1, cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
+            trX.data(), trY.data(), trZ.data(),
+            r0.data(), r1.data(), r2.data(), r3.data(), r4.data(), r5.data(), r6.data(), r7.data(), r8.data(),
+            cbMask.data(), frameMask.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
+        if (rk > K) K = rk;
+      } else
+#endif
+      {
+        for (int j = j0; j < j1; ++j) {
+          const size_t dst = (size_t)(j - j0) * MAX_NZ;
+          int m = 0;
+          const float af = asymRow[j];
+          const int cj = colTj[j];
+          if (allFinite && af == 0.0f) {
+            if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
+            if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
+            for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
+            if (m > K) K = m;
+            continue;
+          }
+          const double asym = (double)af;
+          const double d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2 = cbi2 - cbZ[j];
+          const int bin = geom_detail::boltz2DistogramBin(((1e-10 + d0 * d0) + d1 * d1) + d2 * d2, edges);
+          if (af != 0.0f) { rIdx[dst + m] = bin; rVal[dst + m] = af; ++m; }
+          const float cbm = (float)(cbmi * (double)cbMask[j] * asym);
+          if (cbm != 0.0f) { rIdx[dst + m] = BINS; rVal[dst + m] = cbm; ++m; }
+          const double p0 = cai0 - trX[j], p1 = cai1 - trY[j], p2 = cai2 - trZ[j];
+          const double vs[3] = {
+              (r0[j] * p0 + r3[j] * p1) + r6[j] * p2,
+              (r1[j] * p0 + r4[j] * p1) + r7[j] * p2,
+              (r2[j] * p0 + r5[j] * p1) + r8[j] * p2};
+          for (int a = 0; a < 3; ++a) {
+            const double value = vs[a];
+            const double sign = value > 0 ? 1 : value < 0 ? -1 : value;
+            const float sf = (float)(sign * asym);
+            if (sf != 0.0f) { rIdx[dst + m] = BINS + 1 + a; rVal[dst + m] = sf; ++m; }
+          }
+          const float fm = (float)(fmi * (double)frameMask[j] * asym);
+          if (fm != 0.0f) { rIdx[dst + m] = BINS + 4; rVal[dst + m] = fm; ++m; }
+          if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
+          if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
+          for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
+          if (m > K) K = m;
+        }
       }
-      const float fm = (float)(fmi * (double)frameMask[j] * asym);
-      if (fm != 0.0f) { idx[dst + m] = BINS + 4; val[dst + m] = fm; ++m; }
-      if (hasTi) { idx[dst + m] = restypeAt + ti; val[dst + m] = 1.0f; ++m; }
-      const int tj = covered[j] != 0 ? t.aatype[j] + 2 : 0;
-      if (tj >= 0 && tj < RESTYPES) { idx[dst + m] = restypeAt + RESTYPES + tj; val[dst + m] = 1.0f; ++m; }
-      if (m > K) K = m;
+      idx.insert(idx.end(), rIdx, rIdx + tileElems);
+      val.insert(val.end(), rVal, rVal + tileElems);
     }
   }
   compactSparseRows(idx, val, pairs, MAX_NZ, K);
@@ -1661,44 +3145,130 @@ inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& 
                                int distogramBins, int restypes,
                                std::vector<int>& idx, std::vector<float>& val, int& K) {
   if (distogramBins != 39) throw std::runtime_error("this dialect wants " + std::to_string(distogramBins) + " distogram bins and templateGeometry computes 39");
-  auto g = templateGeometry(t, mask, tokens, false, true);
   static constexpr int vendorRestype[] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
     31, 21, 22, 23, 24, 26, 27, 28, 29, 25
   };
   const int restypeI = distogramBins + 1, restypeJ = restypeI + restypes, vectorAt = restypeJ + restypes;
-  const size_t pairs = (size_t)tokens * tokens;
-  constexpr int MAX_NZ = 8;
-  idx.assign(pairs * MAX_NZ, -1);
-  val.assign(pairs * MAX_NZ, 0.0f);
-  std::vector<int> mapped(tokens);
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  std::vector<int> colI((size_t)tokens, -1), colJ((size_t)tokens, -1);
+  bool anyMapped = false;
   for (int i = 0; i < tokens; ++i) {
-    int c = t.aatype[i];
-    mapped[i] = (c >= 0 && c < 31) ? vendorRestype[c] : -1;
+    const int c = t.aatype[i];
+    const int m = (c >= 0 && c < 31) ? vendorRestype[c] : -1;
+    if (m >= 0 && m < restypes) {
+      colI[i] = restypeI + m;
+      colJ[i] = restypeJ + m;
+      anyMapped = true;
+    }
   }
+  // Single-pass zero-intermediate emission: compute O(N) SoA frames once without allocating O(N^2) Geometry.
+  const geom_detail::SoaFrames f = geom_detail::buildSoaFrames(t, tokens, true);
+  if (f.allSafe && !f.anyBeta && !f.anyFrame) {
+    bool maskFinite = true;
+    for (size_t k = 0; k < pairs; ++k) if (!std::isfinite(mask[k])) { maskFinite = false; break; }
+    if (maskFinite) {
+      K = anyMapped ? 2 : 1;
+      idx.resize(pairs * (size_t)K);
+      val.resize(pairs * (size_t)K);
+      if (pairs) {
+        std::memset(idx.data(), 0xff, pairs * (size_t)K * sizeof(int));
+        std::memset(val.data(), 0, pairs * (size_t)K * sizeof(float));
+      }
+      if (anyMapped) {
+        int* ip = idx.data();
+        float* vp = val.data();
+        for (int i = 0; i < tokens; ++i) {
+          const int cj = colJ[i];
+          int* idxRow = ip + (size_t)i * (size_t)tokens * (size_t)K;
+          float* valRow = vp + (size_t)i * (size_t)tokens * (size_t)K;
+          for (int j = 0; j < tokens; ++j) {
+            int m = 0;
+            if (colI[j] >= 0) { idxRow[(size_t)j * (size_t)K + m] = colI[j]; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
+            if (cj >= 0) { idxRow[(size_t)j * (size_t)K + m] = cj; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  double lower[39];
+  for (int bin = 0; bin < 39; ++bin) {
+    double edge = 3.25 + (50.75 - 3.25) * ((double)bin / 38.0);
+    lower[bin] = edge * edge;
+  }
+  constexpr int MAX_NZ = 8;
+  constexpr int TILE = 256;
+  idx.clear(); idx.reserve(pairs * MAX_NZ);
+  val.clear(); val.reserve(pairs * MAX_NZ);
+  alignas(32) int rIdx[TILE * MAX_NZ];
+  alignas(32) float rVal[TILE * MAX_NZ];
   K = 1;
+#if LF_TEMPLATES_X86_AVX2
+  const bool useAvx2 = f.allSafe && templatesHasAvx2();
+#endif
   for (int i = 0; i < tokens; ++i) {
-    const int cj = mapped[i];
-    const bool hasCj = cj >= 0 && cj < restypes;
-    const size_t rowOff = (size_t)i * tokens;
-    for (int j = 0; j < tokens; ++j) {
-      const size_t pair = rowOff + j;
-      const size_t dst = pair * MAX_NZ;
-      int m = 0;
-      const int b = g.bin[pair];
-      if (b >= 0) { idx[dst + m] = b; val[dst + m] = 1.0f; ++m; }
-      const float pbm = g.pseudoBetaMask2d[pair];
-      if (pbm != 0.0f) { idx[dst + m] = distogramBins; val[dst + m] = pbm; ++m; }
-      const int ci = mapped[j];
-      if (ci >= 0 && ci < restypes) { idx[dst + m] = restypeI + ci; val[dst + m] = 1.0f; ++m; }
-      if (hasCj) { idx[dst + m] = restypeJ + cj; val[dst + m] = 1.0f; ++m; }
-      const float* uv = &g.unitVector[pair * 3];
-      if (uv[0] != 0.0f) { idx[dst + m] = vectorAt + 0; val[dst + m] = uv[0]; ++m; }
-      if (uv[1] != 0.0f) { idx[dst + m] = vectorAt + 1; val[dst + m] = uv[1]; ++m; }
-      if (uv[2] != 0.0f) { idx[dst + m] = vectorAt + 2; val[dst + m] = uv[2]; ++m; }
-      const float bbm = g.backboneMask2d[pair];
-      if (bbm != 0.0f) { idx[dst + m] = vectorAt + 3; val[dst + m] = bbm; ++m; }
-      if (m > K) K = m;
+    const float* mcRow = mask.data() + (size_t)i * (size_t)tokens;
+    const int cj = colJ[i];
+    const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
+    const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
+    const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
+    const double* r = f.rot.data() + (size_t)i * 9;
+    for (int j0 = 0; j0 < tokens; j0 += TILE) {
+      const int j1 = std::min(j0 + TILE, tokens);
+      const size_t tileElems = (size_t)(j1 - j0) * MAX_NZ;
+#if LF_TEMPLATES_X86_AVX2
+      if (useAvx2) {
+        const int rk = geom_detail::sparseProtenixTileAvx2(
+            i, j0, j1, f, mcRow, lower, colI.data(), cj, distogramBins, vectorAt, rIdx, rVal);
+        if (rk > K) K = rk;
+      } else
+#endif
+      {
+        for (int j = j0; j < j1; ++j) {
+          const size_t dst = (size_t)(j - j0) * MAX_NZ;
+          int m = 0;
+          const float ch = mcRow[j];
+          const int ci = colI[j];
+          if (f.allSafe && (ch == 0.0f || (bmi == 0.0 && fmi == 0.0 && std::isfinite(ch)))) {
+            if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
+            if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
+            for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
+            if (m > K) K = m;
+            continue;
+          }
+          const double chain = (double)ch;
+          const float pbm = (float)(bmi * (double)f.betaMask[j] * chain);
+          if (pbm != 0.0f) {
+            const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
+            const int b = geom_detail::af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
+            if (b >= 0) { rIdx[dst + m] = b; rVal[dst + m] = 1.0f; ++m; }
+            rIdx[dst + m] = distogramBins; rVal[dst + m] = pbm; ++m;
+          }
+          if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
+          if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
+          const float bbm = (float)(fmi * (double)f.frameMask[j] * chain);
+          if (!f.allSafe || bbm != 0.0f) {
+            const double dx = f.tx[j] - txi, dy = f.ty[j] - tyi, dz = f.tz[j] - tzi;
+            const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+            const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+            const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+            const double norm = std::sqrt((x * x + y * y) + z * z) + 1e-6;
+            const float ux0 = (float)((x / norm) * (double)bbm);
+            const float uy0 = (float)((y / norm) * (double)bbm);
+            const float uz0 = (float)((z / norm) * (double)bbm);
+            if (ux0 != 0.0f) { rIdx[dst + m] = vectorAt + 0; rVal[dst + m] = ux0; ++m; }
+            if (uy0 != 0.0f) { rIdx[dst + m] = vectorAt + 1; rVal[dst + m] = uy0; ++m; }
+            if (uz0 != 0.0f) { rIdx[dst + m] = vectorAt + 2; rVal[dst + m] = uz0; ++m; }
+          }
+          if (bbm != 0.0f) { rIdx[dst + m] = vectorAt + 3; rVal[dst + m] = bbm; ++m; }
+          for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
+          if (m > K) K = m;
+        }
+      }
+      idx.insert(idx.end(), rIdx, rIdx + tileElems);
+      val.insert(val.end(), rVal, rVal + tileElems);
     }
   }
   compactSparseRows(idx, val, pairs, MAX_NZ, K);
