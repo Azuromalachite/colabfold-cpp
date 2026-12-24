@@ -2,6 +2,7 @@
 // c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/bioemu2_standalone_contacts_test.cpp featurise/standalone.cpp -ldl -o /tmp/bioemu2_standalone_contacts_test && /tmp/bioemu2_standalone_contacts_test
 #include "standalone_api.h"
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -35,10 +36,23 @@ static int runCli(const char* port, std::vector<std::string> args, int (*fold)(i
   return lf::standalone::main(port, (int)args.size(), argv.data(), fold);
 }
 
+// The real fold waits for the background featuriser. A clean argv alone
+// cannot distinguish successful input generation from a failed contacts read.
+static bool inputReady(const fs::path& dir) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  do {
+    if (fs::exists(dir / "model.failed")) return false;
+    if (fs::exists(dir / "model.idx")) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
+
 static int singleFold(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     if (std::string(argv[i]).rfind("--contacts", 0) == 0) return 2;
   }
+  if (argc < 2 || !inputReady(argv[1])) return 1;
   return 0;
 }
 
@@ -76,6 +90,13 @@ int main() {
     const fs::path contacts = tmp / "contacts.json";
     writeFile(ccd, "data_empty\n");
     writeFile(contacts, R"([{"token1":{"asym_id":"A","res_id":1},"token2":{"asym_id":"A","res_id":3},"max_distance":8.0}])");
+
+    // A mock fold must reject failed input even with no leaked flags.
+    writeFile(tmp / "model.failed", "missing contacts");
+    std::string failedDir = tmp.string(), cmd = "cf-bioemu2";
+    char* failedArgs[] = {cmd.data(), failedDir.data(), nullptr};
+    if (singleFold(2, failedArgs) == 0) throw std::runtime_error("mock accepted failed input");
+    fs::remove(tmp / "model.failed");
 
     // 1. Single-fold cf-bioemu2 accepts --contacts and keeps it out of fold argv.
     if (runCli("bioemu2", {"cf-bioemu2", "--sequence=AGA", "--contacts=" + contacts.string(),
