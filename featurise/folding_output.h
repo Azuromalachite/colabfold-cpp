@@ -166,19 +166,29 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
       if (!block.count("chem_comp")) continue;
       const auto code = at(block.at("chem_comp"), "id", 0);
       if (!present.count(code)) continue;
+      if (block.at("chem_comp").at("id").size() != 1)
+        throw std::runtime_error("Expected one _chem_comp.id per userCCD block");
       for (const auto* cat : {"chem_comp", "chem_comp_atom", "chem_comp_bond"}) {
         if (!block.count(cat)) continue;
-        const auto& replacement = block.at(cat);
+        auto& replacement = block.at(cat);
         const auto id = std::string(cat) == "chem_comp" ? "id" : "comp_id";
+        // A single-component block can leave the parent ID implicit in its atom and bond loops.
+        const size_t rows = replacement.begin()->second.size();
+        if (!replacement.count(id)) replacement[id].assign(rows, code);
+        for (const auto& owner : replacement.at(id))
+          if (owner != code) throw std::runtime_error(std::string(cat) + ".comp_id conflicts with _chem_comp.id " + code);
         auto& target = predicted[cat];
         std::set<std::string> columns;
         for (const auto& [k,v] : target) columns.insert(k);
-        for (const auto& [k,v] : replacement) columns.insert(k);
+        for (const auto& [k,v] : replacement) {
+          if (v.size() != rows) throw std::runtime_error(std::string("Ragged userCCD category ") + cat);
+          columns.insert(k);
+        }
         Category merged;
         size_t old = target.count(id) ? target.at(id).size() : 0;
         for (size_t i = 0; i < old; ++i) if (target.at(id)[i] != code)
           for (const auto& k : columns) merged[k].push_back(at(target, k, i));
-        for (size_t i = 0; i < replacement.at(id).size(); ++i)
+        for (size_t i = 0; i < rows; ++i)
           for (const auto& k : columns) merged[k].push_back(at(replacement, k, i));
         target = std::move(merged);
       }
