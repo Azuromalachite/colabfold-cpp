@@ -579,6 +579,7 @@ static std::vector<std::string> shellWords(const std::string& line) {
   bool any = false;
   for (size_t i = 0; i < line.size(); ++i) {
     char c = line[i];
+    if (c == '#' && !any) break;   // a comment starts a word, never inside one (SMILES C#N)
     if (c == '\'' || c == '"') {
       size_t end = line.find(c, i + 1);
       if (end == std::string::npos) throw std::runtime_error("an unclosed quote in: " + line);
