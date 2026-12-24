@@ -9,7 +9,9 @@
  * The arithmetic is float32 where upstream's is (a distance is `np.linalg.norm` of a float32
  * difference), and P-SEA's angles go through V8's acos and atan2 (`lf::jsmath`), as the page's do.
  */
+#ifndef RFD4P_GENERATE_STUB_INCLUDED
 #include "generate.cuh"
+#endif
 #include "metrics_tags.h"
 #include "superpose.h"
 #include "symmetry.h"
@@ -21,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <unordered_map>
 
 namespace rfd4p {
 namespace metrics {
@@ -127,32 +130,102 @@ inline std::string linkType(const Array& a, int i) {
 
 /** The array's bonds: the input's between surviving atoms, plus biotite's residue bonds and links. */
 inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inputs& in) {
-  std::map<std::pair<int, int>, size_t> seen;
+  struct EdgeTable {
+    std::vector<uint64_t> keys;
+    std::vector<size_t> vals;
+    size_t mask = 0;
+    size_t count = 0;
+    void init(size_t expected) {
+      size_t cap = 64;
+      while (cap < expected * 2 + 16) cap <<= 1;
+      keys.assign(cap, UINT64_MAX);
+      vals.assign(cap, 0);
+      mask = cap - 1;
+      count = 0;
+    }
+    void grow() {
+      std::vector<uint64_t> ok = std::move(keys);
+      std::vector<size_t> ov = std::move(vals);
+      const size_t cap = ok.empty() ? 64 : ok.size() * 2;
+      keys.assign(cap, UINT64_MAX);
+      vals.assign(cap, 0);
+      mask = cap - 1;
+      count = 0;
+      for (size_t i = 0; i < ok.size(); ++i) {
+        if (ok[i] == UINT64_MAX) continue;
+        size_t s = (size_t)symmetry::detail::mix64(ok[i]) & mask;
+        while (keys[s] != UINT64_MAX) s = (s + 1) & mask;
+        keys[s] = ok[i];
+        vals[s] = ov[i];
+        ++count;
+      }
+    }
+    size_t* findOrInsert(uint64_t key, size_t newVal, bool& inserted) {
+      if ((count + 1) * 2 >= keys.size()) grow();
+      size_t s = (size_t)symmetry::detail::mix64(key) & mask;
+      while (keys[s] != UINT64_MAX) {
+        if (keys[s] == key) { inserted = false; return &vals[s]; }
+        s = (s + 1) & mask;
+      }
+      keys[s] = key;
+      vals[s] = newVal;
+      ++count;
+      inserted = true;
+      return &vals[s];
+    }
+  };
+  EdgeTable seen;
+  seen.init(std::max<size_t>((size_t)a.n * 2, in.inBonds.size() / 3 + 16));
+  a.bonds.reserve(std::max<size_t>((size_t)a.n * 2, in.inBonds.size() / 3));
+  a.bondType.reserve(a.bonds.capacity());
+
   // A bond both lists carry takes the second list's type (biotite's `BondList.merge`).
   auto add = [&](int i, int j, int type) {
     if (i == j) return;
-    const std::pair<int, int> key = i < j ? std::make_pair(i, j) : std::make_pair(j, i);
-    const auto it = seen.find(key);
-    if (it != seen.end()) { a.bondType[it->second] = type; return; }
-    seen[key] = a.bonds.size();
-    a.bonds.push_back(key);
+    const int u = i < j ? i : j;
+    const int v = i < j ? j : i;
+    const uint64_t key = ((uint64_t)(uint32_t)u << 32) | (uint32_t)v;
+    bool inserted = false;
+    size_t* slot = seen.findOrInsert(key, a.bonds.size(), inserted);
+    if (!inserted) { a.bondType[*slot] = type; return; }
+    a.bonds.push_back({u, v});
     a.bondType.push_back(type);
   };
-  std::map<int, int> outOf;
-  for (int i = 0; i < a.n; ++i) if (rec[i].inAt >= 0) outOf[rec[i].inAt] = i;
-  for (size_t k = 0; k + 2 < in.inBonds.size(); k += 3) {
-    const int sp = in.inAtom[(size_t)in.inBonds[k] * IN_ATOM_WORDS];
-    const int sq = in.inAtom[(size_t)in.inBonds[k + 1] * IN_ATOM_WORDS];
-    if (sp < 0 || sq < 0) continue;
-    const auto p = outOf.find(sp), q = outOf.find(sq);
-    if (p != outOf.end() && q != outOf.end()) add(p->second, q->second, in.inBonds[k + 2]);
+
+  int maxInAt = -1;
+  for (int i = 0; i < a.n; ++i) if (rec[i].inAt > maxInAt) maxInAt = rec[i].inAt;
+  if (maxInAt >= 0 && !in.inBonds.empty()) {
+    if (maxInAt <= std::max(a.n * 8, 65536)) {
+      std::vector<int> outOf((size_t)maxInAt + 1, -1);
+      for (int i = 0; i < a.n; ++i) if (rec[i].inAt >= 0) outOf[rec[i].inAt] = i;
+      for (size_t k = 0; k + 2 < in.inBonds.size(); k += 3) {
+        const int sp = in.inAtom[(size_t)in.inBonds[k] * IN_ATOM_WORDS];
+        const int sq = in.inAtom[(size_t)in.inBonds[k + 1] * IN_ATOM_WORDS];
+        if (sp < 0 || sq < 0 || sp > maxInAt || sq > maxInAt) continue;
+        const int pi = outOf[sp], qi = outOf[sq];
+        if (pi >= 0 && qi >= 0) add(pi, qi, in.inBonds[k + 2]);
+      }
+    } else {
+      std::unordered_map<int, int> outOf;
+      outOf.reserve((size_t)a.n * 2 + 1);
+      for (int i = 0; i < a.n; ++i) if (rec[i].inAt >= 0) outOf[rec[i].inAt] = i;
+      for (size_t k = 0; k + 2 < in.inBonds.size(); k += 3) {
+        const int sp = in.inAtom[(size_t)in.inBonds[k] * IN_ATOM_WORDS];
+        const int sq = in.inAtom[(size_t)in.inBonds[k + 1] * IN_ATOM_WORDS];
+        if (sp < 0 || sq < 0) continue;
+        const auto p = outOf.find(sp), q = outOf.find(sq);
+        if (p != outOf.end() && q != outOf.end()) add(p->second, q->second, in.inBonds[k + 2]);
+      }
+    }
   }
   bool inserted = false;
-  for (int i = 0; i < a.n; ++i) if (rec[i].inAt < 0 && !a.atomize[i]) inserted = true;
+  for (int i = 0; i < a.n; ++i) if (rec[i].inAt < 0 && !a.atomize[i]) { inserted = true; break; }
   if (!inserted) return;
   std::vector<int> sub;
+  sub.reserve(a.n);
   for (int i = 0; i < a.n; ++i) if (!a.atomize[i]) sub.push_back(i);
   std::vector<int> st;
+  st.reserve(sub.size() / 4 + 2);
   for (size_t k = 0; k < sub.size(); ++k) {
     const int i = sub[k];
     if (k == 0 || a.chainId[i] != a.chainId[sub[k - 1]] || a.resId[i] != a.resId[sub[k - 1]] ||
@@ -161,15 +234,31 @@ inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inpu
     }
   }
   st.push_back((int)sub.size());
+
+  struct StdBondSpec { std::string p, q; int type; };
+  static const std::unordered_map<std::string, std::vector<StdBondSpec>> parsedStdBonds = [] {
+    std::unordered_map<std::string, std::vector<StdBondSpec>> tbl;
+    tbl.reserve(tables::STD_RESIDUE_BONDS.size() * 2 + 1);
+    for (const auto& [resName, bondMap] : tables::STD_RESIDUE_BONDS) {
+      std::vector<StdBondSpec> specs;
+      specs.reserve(bondMap.size());
+      for (const auto& [pair, type] : bondMap) {
+        const size_t colon = pair.find(':');
+        specs.push_back({pair.substr(0, colon), pair.substr(colon + 1), type});
+      }
+      tbl.emplace(resName, std::move(specs));
+    }
+    return tbl;
+  }();
+
   for (size_t r = 0; r + 1 < st.size(); ++r) {
-    const auto it = tables::STD_RESIDUE_BONDS.find(a.resName[sub[st[r]]]);
-    if (it == tables::STD_RESIDUE_BONDS.end()) continue;
-    for (const auto& [pair, type] : it->second) {
-      const size_t colon = pair.find(':');
-      const std::string p = pair.substr(0, colon), q = pair.substr(colon + 1);
-      for (int x = st[r]; x < st[r + 1]; ++x) {
-        if (a.atomName[sub[x]] != p) continue;
-        for (int y = st[r]; y < st[r + 1]; ++y) if (a.atomName[sub[y]] == q) add(sub[x], sub[y], type);
+    const auto it = parsedStdBonds.find(a.resName[sub[st[r]]]);
+    if (it == parsedStdBonds.end()) continue;
+    const int rStart = st[r], rEnd = st[r + 1];
+    for (const auto& spec : it->second) {
+      for (int x = rStart; x < rEnd; ++x) {
+        if (a.atomName[sub[x]] != spec.p) continue;
+        for (int y = rStart; y < rEnd; ++y) if (a.atomName[sub[y]] == spec.q) add(sub[x], sub[y], spec.type);
       }
     }
   }
@@ -177,7 +266,7 @@ inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inpu
     const int cur = sub[st[r]], nxt = sub[st[r + 1]];
     if (a.chainId[nxt] != a.chainId[cur] || a.resId[nxt] - a.resId[cur] > 1) continue;
     const std::string lc = linkType(a, cur), ln = linkType(a, nxt);
-    std::string c, nn;
+    const char *c = nullptr, *nn = nullptr;
     if (peptideLink(lc) && peptideLink(ln)) { c = "C"; nn = "N"; }
     else if (nucleicLink(lc) && nucleicLink(ln)) { c = "O3'"; nn = "P"; }
     else continue;
@@ -191,35 +280,61 @@ inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inpu
 inline Array designArray(const std::vector<AtomRecord>& rec, const Inputs& in) {
   Array a;
   a.n = (int)rec.size();
-  a.coord.resize((size_t)a.n * 3);
+  const size_t n = (size_t)a.n;
+  a.coord.resize(n * 3);
+  a.resName.reserve(n); a.atomName.reserve(n); a.element.reserve(n);
+  a.chainId.reserve(n); a.insCode.reserve(n); a.chainIid.reserve(n);
+  a.compType.reserve(n); a.cSeq.reserve(n); a.resId.reserve(n);
+  a.tokenId.reserve(n); a.cSec.reserve(n); a.isPolymer.reserve(n);
+  a.isProtein.reserve(n); a.atomize.reserve(n); a.crd.reserve(n);
+  a.internal.reserve(n); a.hot.reserve(n); a.uii.reserve(n);
+  a.hasInput.reserve(n); a.seqProb.reserve(n); a.charge.reserve(n);
+  a.coordGroup.reserve(n); a.molIid.reserve(n); a.molEntity.reserve(n);
+  a.condAt.reserve(n); a.crdsrc.reserve(n); a.grafted.reserve(n);
+  a.pnUnit.reserve(n); a.crdValue.reserve(n); a.intCrd.reserve(n);
+
+  // Cache unpacked per-token strings across consecutive atoms of the same token/resTok.
+  int prevTok = -1, prevResTok = -1;
+  std::string cachedChainIid, cachedCompType, cachedPnUnit, cachedCSeq;
+  std::array<float, 28> cachedSeqProb{};
+
   for (int i = 0; i < a.n; ++i) {
     const AtomRecord& r = rec[i];
     const int t = r.resTok;
-    a.coord[i * 3] = r.x;
-    a.coord[i * 3 + 1] = r.y;
-    a.coord[i * 3 + 2] = r.z;
-    a.resName.push_back(r.resName.empty() ? "UNK" : r.resName);
+    if (r.token != prevTok) {
+      prevTok = r.token;
+      cachedChainIid = unpackString(&in.chainIid[(size_t)r.token * 4], 4);
+      cachedCompType = unpackString(&in.compType[(size_t)r.token * 8], 8);
+      cachedPnUnit = in.pnUnit.empty() ? cachedChainIid : unpackString(&in.pnUnit[(size_t)r.token * 4], 4);
+    }
+    if (t != prevResTok) {
+      prevResTok = t;
+      cachedCSeq = unpackString(&in.seq[(size_t)t * 2], 2);
+      for (int k = 0; k < 28; ++k) cachedSeqProb[k] = in.seqProb[(size_t)t * 28 + k];
+    }
+    a.coord[(size_t)i * 3] = r.x;
+    a.coord[(size_t)i * 3 + 1] = r.y;
+    a.coord[(size_t)i * 3 + 2] = r.z;
+    a.resName.push_back(r.resName.empty() ? std::string("UNK") : r.resName);
     a.atomName.push_back(r.atomName);
     std::string el = r.element.empty() ? inferElement(r.atomName) : r.element;
     for (char& ch : el) ch = (char)toupper((unsigned char)ch);
-    a.element.push_back(el);
-    a.chainId.push_back(r.chain.empty() ? "A" : r.chain);
+    a.element.push_back(std::move(el));
+    a.chainId.push_back(r.chain.empty() ? std::string("A") : r.chain);
     a.insCode.push_back(r.insCode);
     a.resId.push_back(r.resId);
     a.tokenId.push_back(r.token);
-    a.chainIid.push_back(unpackString(&in.chainIid[(size_t)r.token * 4], 4));
+    a.chainIid.push_back(cachedChainIid);
     a.isPolymer.push_back((uint8_t)in.tok[(size_t)r.token * 3]);
     a.isProtein.push_back((uint8_t)in.tok[(size_t)r.token * 3 + 1]);
-    a.compType.push_back(unpackString(&in.compType[(size_t)r.token * 8], 8));
+    a.compType.push_back(cachedCompType);
     a.atomize.push_back(r.atomized);
     a.crd.push_back(r.crd);
     a.internal.push_back(r.internal);
     a.hot.push_back(r.condAt >= 0 ? (uint8_t)in.hot[r.condAt] : 0);
-    a.cSeq.push_back(unpackString(&in.seq[(size_t)t * 2], 2));
+    a.cSeq.push_back(cachedCSeq);
     a.cSec.push_back(in.tok[(size_t)t * 3 + 2]);
-    std::array<float, 28> p{};
-    for (int k = 0; k < 28; ++k) p[k] = in.seqProb[(size_t)t * 28 + k];
-    a.seqProb.push_back(p);
+    a.seqProb.push_back(cachedSeqProb);
     a.uii.push_back(r.unindexedInsertion);
     a.hasInput.push_back(r.inAt >= 0);
     a.charge.push_back(r.charge);
@@ -228,14 +343,14 @@ inline Array designArray(const std::vector<AtomRecord>& rec, const Inputs& in) {
     a.condAt.push_back(r.condAt);
     // `SA_CRDSRC` (metrics.js): a grafted motif atom's region, else its own residue's component
     // where it is coordinate-conditioned.
-    const std::string region = r.grafted && r.srcComp != "." ? r.srcComp : (r.crd || r.internal ? r.ownSrc : ".");
-    a.crdsrc.push_back(region != ".");
-    a.pnUnit.push_back(in.pnUnit.empty() ? a.chainIid.back() : unpackString(&in.pnUnit[(size_t)r.token * 4], 4));
+    const bool hasRegion = r.grafted && r.srcComp != "." ? true : ((r.crd || r.internal) && r.ownSrc != ".");
+    a.crdsrc.push_back(hasRegion);
+    a.pnUnit.push_back(cachedPnUnit);
     a.molIid.push_back(in.tokMol.empty() ? 0 : in.tokMol[(size_t)r.token * 2]);
     a.molEntity.push_back(in.tokMol.empty() ? 0 : in.tokMol[(size_t)r.token * 2 + 1]);
-    auto value = [&](const float* t, int at) {
-      if (!t || at < 0) return std::array<double, 3>{NAN, NAN, NAN};
-      return std::array<double, 3>{(double)t[(size_t)at * 3], (double)t[(size_t)at * 3 + 1], (double)t[(size_t)at * 3 + 2]};
+    auto value = [&](const float* ptr, int at) {
+      if (!ptr || at < 0) return std::array<double, 3>{NAN, NAN, NAN};
+      return std::array<double, 3>{(double)ptr[(size_t)at * 3], (double)ptr[(size_t)at * 3 + 1], (double)ptr[(size_t)at * 3 + 2]};
     };
     a.crdValue.push_back(value(in.condCoord, r.crdAt));
     a.intCrd.push_back(value(in.condIntCrd, r.intAt));
@@ -319,49 +434,218 @@ inline Values unindexedInsertionMapping(const Array& a, const Inputs& in, const 
 
 inline Values clashMetrics(const Array& a, double threshold = 1.5) {
   const int n = a.n;
-  std::set<std::pair<int, int>> bonded(a.bonds.begin(), a.bonds.end());
-  std::map<std::array<long, 3>, std::vector<int>> grid;
-  auto cellOf = [&](int i) {
-    return std::array<long, 3>{(long)std::floor(a.coord[i * 3] / threshold),
-                               (long)std::floor(a.coord[i * 3 + 1] / threshold),
-                               (long)std::floor(a.coord[i * 3 + 2] / threshold)};
+  const char* names[] = {"intra_residue_polymer", "intra_residue_ligand", "inter_residue_polymer_polymer",
+                         "inter_residue_polymer_ligand", "inter_residue_ligand_ligand"};
+  if (n == 0 || !(threshold > 0.0)) {
+    const double frac = (double)0 / n;
+    Values out = {{"frac_atoms_clashing_1p5A", frac}};
+    for (int c = 0; c < 5; ++c) out.push_back({std::string("frac_atoms_clashing_") + names[c] + "_1p5A", frac});
+    return out;
+  }
+
+  // Flat open-addressed hash set of directed bond keys (first, second), matching std::set(a.bonds).
+  size_t bCap = 64;
+  while (bCap < a.bonds.size() * 2 + 16) bCap <<= 1;
+  const size_t bMask = bCap - 1;
+  std::vector<uint64_t> bondedKeys(bCap, UINT64_MAX);
+  for (const auto& b : a.bonds) {
+    const uint64_t key = ((uint64_t)(uint32_t)b.first << 32) | (uint32_t)b.second;
+    size_t s = (size_t)symmetry::detail::mix64(key) & bMask;
+    while (bondedKeys[s] != UINT64_MAX && bondedKeys[s] != key) s = (s + 1) & bMask;
+    bondedKeys[s] = key;
+  }
+  auto isBonded = [&](int i, int j) -> bool {
+    const uint64_t key = ((uint64_t)(uint32_t)i << 32) | (uint32_t)j;
+    size_t s = (size_t)symmetry::detail::mix64(key) & bMask;
+    while (bondedKeys[s] != UINT64_MAX) {
+      if (bondedKeys[s] == key) return true;
+      s = (s + 1) & bMask;
+    }
+    return false;
   };
-  for (int i = 0; i < n; ++i) grid[cellOf(i)].push_back(i);
-  struct Pair { int i, j; float d; };
-  std::vector<Pair> pairs;
-  for (int i = 0; i < n; ++i) {
-    const auto c = cellOf(i);
-    for (long dx = -1; dx <= 1; ++dx) for (long dy = -1; dy <= 1; ++dy) for (long dz = -1; dz <= 1; ++dz) {
-      const auto it = grid.find({c[0] + dx, c[1] + dy, c[2] + dz});
-      if (it == grid.end()) continue;
-      for (const int j : it->second) {
-        if (j <= i || bonded.count({i, j}) || (a.crd[i] && a.crd[j])) continue;
-        const float d = dist32(a.coord, i, j);
-        if (d <= threshold) pairs.push_back({i, j, d});
+
+  // Compact integer chainIid IDs so sameRes avoids string compares in the inner loop.
+  std::vector<int> chainNum(n);
+  {
+    std::unordered_map<std::string, int> chMap;
+    chMap.reserve(32);
+    for (int i = 0; i < n; ++i) {
+      if (i > 0 && a.chainIid[i] == a.chainIid[i - 1]) {
+        chainNum[i] = chainNum[i - 1];
+      } else {
+        auto [it, ins] = chMap.emplace(a.chainIid[i], (int)chMap.size());
+        chainNum[i] = it->second;
       }
     }
   }
-  auto sameRes = [&](int i, int j) { return a.chainIid[i] == a.chainIid[j] && a.resId[i] == a.resId[j]; };
-  auto category = [&](int i, int j) {
-    const bool pi = a.isPolymer[i], pj = a.isPolymer[j];
-    if (sameRes(i, j)) return pi && pj ? 0 : (!pi && !pj ? 1 : -1);
-    return pi && pj ? 2 : (pi != pj ? 3 : 4);
-  };
-  auto fraction = [&](int cat) {
-    std::vector<double> best(n, INFINITY);
-    for (const Pair& p : pairs) {
-      if (cat >= 0 && category(p.i, p.j) != cat) continue;
-      best[p.i] = std::min(best[p.i], (double)p.d);
-      best[p.j] = std::min(best[p.j], (double)p.d);
+
+  // Flat spatial hash grid with singly-linked atom lists (zero per-cell heap allocations).
+  // Fast path: pack 3x21-bit biased cell coords into a single uint64_t (fits in L2 cache!).
+  const float* coord = a.coord.data();
+  std::vector<int64_t> cxyz((size_t)n * 3);
+  std::vector<uint8_t> finiteMask(n, 0);
+  bool fitsPacked = true;
+  constexpr int64_t PACK_LIM = (1LL << 20) - 2;
+  constexpr int64_t PACK_BIAS = 1LL << 20;
+  for (int i = 0; i < n; ++i) {
+    const float x = coord[(size_t)i * 3], y = coord[(size_t)i * 3 + 1], z = coord[(size_t)i * 3 + 2];
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
+    finiteMask[i] = 1;
+    const int64_t cx = (int64_t)std::floor(x / threshold);
+    const int64_t cy = (int64_t)std::floor(y / threshold);
+    const int64_t cz = (int64_t)std::floor(z / threshold);
+    cxyz[(size_t)i * 3 + 0] = cx;
+    cxyz[(size_t)i * 3 + 1] = cy;
+    cxyz[(size_t)i * 3 + 2] = cz;
+    if (cx < -PACK_LIM || cx > PACK_LIM || cy < -PACK_LIM || cy > PACK_LIM || cz < -PACK_LIM || cz > PACK_LIM) {
+      fitsPacked = false;
     }
-    int count = 0;
-    for (double b : best) count += b < threshold;
-    return (double)count / n;
+  }
+
+  // Single-pass 6-bit clash mask (bit 5 = overall, bits 0..4 = categories) using 13 forward half-shell offsets.
+  std::vector<uint8_t> clashMask(n, 0);
+  const double thresh2Safe = threshold * threshold * 1.0001 + 1e-5;
+  auto checkPair = [&](int u, int v) {
+    const int i = u < v ? u : v;
+    const int j = u < v ? v : u;
+    if (a.crd[i] && a.crd[j]) return;
+    const float dx = coord[(size_t)i * 3] - coord[(size_t)j * 3];
+    const float dy = coord[(size_t)i * 3 + 1] - coord[(size_t)j * 3 + 1];
+    const float dz = coord[(size_t)i * 3 + 2] - coord[(size_t)j * 3 + 2];
+    const float s = (dx * dx + dy * dy) + dz * dz;
+    if ((double)s > thresh2Safe) return;
+    const float d = (float)std::sqrt((double)s);
+    if (!((double)d < threshold)) return;
+    if (isBonded(i, j)) return;
+    uint8_t bit = 1u << 5;
+    const bool pi = a.isPolymer[i], pj = a.isPolymer[j];
+    int cat;
+    if (chainNum[i] == chainNum[j] && a.resId[i] == a.resId[j]) {
+      cat = pi && pj ? 0 : (!pi && !pj ? 1 : -1);
+    } else {
+      cat = pi && pj ? 2 : (pi != pj ? 3 : 4);
+    }
+    if (cat >= 0) bit |= (uint8_t)(1u << cat);
+    clashMask[i] |= bit;
+    clashMask[j] |= bit;
   };
-  Values out = {{"frac_atoms_clashing_1p5A", fraction(-1)}};
-  const char* names[] = {"intra_residue_polymer", "intra_residue_ligand", "inter_residue_polymer_polymer",
-                         "inter_residue_polymer_ligand", "inter_residue_ligand_ligand"};
-  for (int c = 0; c < 5; ++c) out.push_back({std::string("frac_atoms_clashing_") + names[c] + "_1p5A", fraction(c)});
+
+  static constexpr int8_t HALF_SHELL[13][3] = {
+      {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
+      {1,  0, -1}, {1,  0, 0}, {1,  0, 1},
+      {1,  1, -1}, {1,  1, 0}, {1,  1, 1},
+      {0,  1, -1}, {0,  1, 0}, {0,  1, 1},
+      {0,  0,  1}
+  };
+
+  size_t gCap = 64;
+  while (gCap < (size_t)n * 2 + 16) gCap <<= 1;
+  const size_t gMask = gCap - 1;
+  std::vector<int> nextAtom(n, -1);
+
+  if (fitsPacked) {
+    std::vector<uint64_t> cellKeys(gCap, UINT64_MAX);
+    std::vector<int> cellHeads(gCap, -1);
+    std::vector<int> occupied;
+    occupied.reserve((size_t)n);
+    auto packKey = [](int64_t x, int64_t y, int64_t z) -> uint64_t {
+      return ((uint64_t)(x + PACK_BIAS)) | ((uint64_t)(y + PACK_BIAS) << 21) | ((uint64_t)(z + PACK_BIAS) << 42);
+    };
+    auto hashKey = [](uint64_t k) -> size_t {
+      k ^= k >> 33;
+      k *= 0xff51afd7ed558ccdULL;
+      return (size_t)(k ^ (k >> 33));
+    };
+    for (int i = 0; i < n; ++i) {
+      if (!finiteMask[i]) continue;
+      const uint64_t key = packKey(cxyz[(size_t)i * 3], cxyz[(size_t)i * 3 + 1], cxyz[(size_t)i * 3 + 2]);
+      size_t s = hashKey(key) & gMask;
+      while (cellKeys[s] != UINT64_MAX && cellKeys[s] != key) s = (s + 1) & gMask;
+      if (cellKeys[s] == UINT64_MAX) {
+        cellKeys[s] = key;
+        cellHeads[s] = i;
+        occupied.push_back((int)s);
+      } else {
+        nextAtom[i] = cellHeads[s];
+        cellHeads[s] = i;
+      }
+    }
+    // Precompute signed packed-key deltas for the 13 forward half-shell offsets!
+    // Since all coords satisfy |c| <= PACK_LIM = (1<<20)-2, adding {-1,0,+1} never borrows across 21-bit lanes!
+    uint64_t deltaKeys[13];
+    for (int d = 0; d < 13; ++d) {
+      deltaKeys[d] = (uint64_t)(int64_t)HALF_SHELL[d][0] +
+                     ((uint64_t)(int64_t)HALF_SHELL[d][1] << 21) +
+                     ((uint64_t)(int64_t)HALF_SHELL[d][2] << 42);
+    }
+    for (const int slot : occupied) {
+      const uint64_t baseKey = cellKeys[slot];
+      const int head = cellHeads[slot];
+      for (int u = head; u != -1; u = nextAtom[u]) {
+        for (int v = nextAtom[u]; v != -1; v = nextAtom[v]) checkPair(u, v);
+      }
+      for (int d = 0; d < 13; ++d) {
+        const uint64_t nk = baseKey + deltaKeys[d];
+        size_t ns = hashKey(nk) & gMask;
+        while (cellKeys[ns] != UINT64_MAX && cellKeys[ns] != nk) ns = (ns + 1) & gMask;
+        if (cellKeys[ns] == UINT64_MAX) continue;
+        const int nHead = cellHeads[ns];
+        for (int u = head; u != -1; u = nextAtom[u]) {
+          for (int v = nHead; v != -1; v = nextAtom[v]) checkPair(u, v);
+        }
+      }
+    }
+  } else {
+    struct CellSlot { int64_t x, y, z; int head; };
+    std::vector<CellSlot> grid(gCap, {0, 0, 0, -1});
+    std::vector<int> occupied;
+    occupied.reserve((size_t)n);
+    auto cellHash = [](int64_t x, int64_t y, int64_t z) -> uint64_t {
+      uint64_t h = symmetry::detail::mix64((uint64_t)x * 0x9e3779b97f4a7c15ULL);
+      h = symmetry::detail::mix64(h ^ ((uint64_t)y * 0xbf58476d1ce4e5b9ULL));
+      return symmetry::detail::mix64(h ^ ((uint64_t)z * 0x94d049bb133111ebULL));
+    };
+    for (int i = 0; i < n; ++i) {
+      if (!finiteMask[i]) continue;
+      const int64_t cx = cxyz[(size_t)i * 3], cy = cxyz[(size_t)i * 3 + 1], cz = cxyz[(size_t)i * 3 + 2];
+      size_t s = (size_t)cellHash(cx, cy, cz) & gMask;
+      while (grid[s].head != -1 && (grid[s].x != cx || grid[s].y != cy || grid[s].z != cz)) s = (s + 1) & gMask;
+      if (grid[s].head == -1) {
+        grid[s] = {cx, cy, cz, i};
+        occupied.push_back((int)s);
+      } else {
+        nextAtom[i] = grid[s].head;
+        grid[s].head = i;
+      }
+    }
+    for (const int slot : occupied) {
+      const CellSlot& cell = grid[slot];
+      for (int u = cell.head; u != -1; u = nextAtom[u]) {
+        for (int v = nextAtom[u]; v != -1; v = nextAtom[v]) checkPair(u, v);
+      }
+      for (int d = 0; d < 13; ++d) {
+        const int64_t nx = cell.x + HALF_SHELL[d][0];
+        const int64_t ny = cell.y + HALF_SHELL[d][1];
+        const int64_t nz = cell.z + HALF_SHELL[d][2];
+        size_t ns = (size_t)cellHash(nx, ny, nz) & gMask;
+        while (grid[ns].head != -1 && (grid[ns].x != nx || grid[ns].y != ny || grid[ns].z != nz)) ns = (ns + 1) & gMask;
+        const int nHead = grid[ns].head;
+        if (nHead == -1) continue;
+        for (int u = cell.head; u != -1; u = nextAtom[u]) {
+          for (int v = nHead; v != -1; v = nextAtom[v]) checkPair(u, v);
+        }
+      }
+    }
+  }
+
+  int counts[6] = {0, 0, 0, 0, 0, 0};
+  for (int i = 0; i < n; ++i) {
+    const uint8_t m = clashMask[i];
+    if (!m) continue;
+    for (int c = 0; c < 6; ++c) counts[c] += (m >> c) & 1u;
+  }
+  Values out = {{"frac_atoms_clashing_1p5A", (double)counts[5] / n}};
+  for (int c = 0; c < 5; ++c) out.push_back({std::string("frac_atoms_clashing_") + names[c] + "_1p5A", (double)counts[c] / n});
   return out;
 }
 
@@ -434,15 +718,27 @@ inline std::vector<bool> extendRegion(const std::vector<bool>& base, const std::
 inline std::vector<bool> maskRegionsWithContacts(const std::vector<V3>& coord, const std::vector<bool>& cand,
                                                  int minContacts, double minD, double maxD) {
   std::vector<V3> ok;
+  ok.reserve(coord.size());
   for (const V3& c : coord) if (!bad3(c)) ok.push_back(c);
   if (ok.empty()) return std::vector<bool>(cand.size(), false);
   std::vector<int> contacts(coord.size(), 0);
+  const float maxHi = (float)(maxD * 1.0001 + 1e-4);
   for (size_t i = 0; i < cand.size(); ++i) {
     if (!cand[i]) continue;
+    const V3 ci = coord[i];
+    if (bad3(ci)) continue;
+    int cnt = 0;
     for (const V3& q : ok) {
-      const float d = distance(coord[i], q);
-      if (d <= maxD && d > minD) ++contacts[i];
+      const float dx = q[0] - ci[0];
+      if (maxD > 0.0 && std::fabs(dx) > maxHi) continue;
+      const float dy = q[1] - ci[1];
+      if (maxD > 0.0 && std::fabs(dy) > maxHi) continue;
+      const float dz = q[2] - ci[2];
+      if (maxD > 0.0 && std::fabs(dz) > maxHi) continue;
+      const float d = (float)std::sqrt((double)((dx * dx + dy * dy) + dz * dz));
+      if (d <= maxD && d > minD) ++cnt;
     }
+    contacts[i] = cnt;
   }
   std::vector<bool> out(cand.size(), false);
   std::vector<size_t> edges;
@@ -459,28 +755,38 @@ inline std::vector<bool> maskRegionsWithContacts(const std::vector<V3>& coord, c
 /** biotite's `annotate_sse`: 'a', 'b', 'c', or 0 for a residue with no CA. */
 inline std::vector<char> annotateSse(const Array& a) {
   const std::vector<int> st = residueStarts(a);
+  const int nRes = (int)st.size();
   const V3 nan3 = {NAN, NAN, NAN};
-  auto residueOf = [&](int i) {
-    int r = (int)st.size() - 1;
-    while (st[r] > i) --r;
-    return r;
-  };
   std::vector<V3> ca(st.size(), nan3);
+  int curRes = 0;
   for (int i = 0; i < a.n; ++i) {
-    const std::string link = standardLink(a.resName[i]);
-    const bool aa = !link.empty() ? peptideLink(link) : aminoAcidType(a.compType[i]);
-    if (!aa || a.atomName[i] != "CA") continue;
-    ca[residueOf(i)] = {a.coord[i * 3], a.coord[i * 3 + 1], a.coord[i * 3 + 2]};
+    while (curRes + 1 < nRes && st[curRes + 1] <= i) ++curRes;
+    if (a.atomName[i] != "CA") continue;
+    const std::string& rn = a.resName[i];
+    bool aa = false;
+    if (isStandardAa(rn) || rn == "UNK") {
+      aa = true;
+    } else if (rn == "A" || rn == "C" || rn == "G" || rn == "U" || rn == "N" ||
+               rn == "DA" || rn == "DC" || rn == "DG" || rn == "DT" || rn == "DN") {
+      aa = false;
+    } else {
+      aa = aminoAcidType(a.compType[i]);
+    }
+    if (!aa) continue;
+    ca[curRes] = {a.coord[(size_t)i * 3], a.coord[(size_t)i * 3 + 1], a.coord[(size_t)i * 3 + 2]};
   }
   if (ca.size() <= 5) {
     std::vector<char> out;
+    out.reserve(ca.size());
     for (const V3& c : ca) out.push_back(bad3(c) ? 0 : 'c');
     return out;
   }
   std::vector<int> breaks;
+  int brRes = 0;
   for (int i = 1; i < a.n; ++i) {
+    while (brRes + 1 < nRes && st[brRes + 1] <= i) ++brRes;
     const int d = a.resId[i] - a.resId[i - 1];
-    if (d != 0 && d != 1) breaks.push_back(residueOf(i));
+    if (d != 0 && d != 1) breaks.push_back(brRes);
   }
   std::vector<V3> c;
   std::vector<bool> real;
@@ -769,8 +1075,12 @@ inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertio
 inline symmetry::View sliceView(const Array& a, const std::vector<int>& atoms) {
   symmetry::View v;
   v.n = (int)atoms.size();
-  std::map<int, int> local;
+  std::vector<int> local(a.n, -1);
   for (size_t k = 0; k < atoms.size(); ++k) local[atoms[k]] = (int)k;
+  v.element.reserve(v.n); v.charge.reserve(v.n); v.isPolymer.reserve(v.n);
+  v.chainId.reserve(v.n); v.chainIid.reserve(v.n); v.resId.reserve(v.n);
+  v.insCode.reserve(v.n); v.resName.reserve(v.n); v.atomName.reserve(v.n);
+  v.pnUnit.reserve(v.n); v.molIid.reserve(v.n); v.molEntity.reserve(v.n);
   for (const int g : atoms) {
     v.element.push_back(a.element[g]);
     v.charge.push_back(a.charge[g]);
@@ -785,9 +1095,13 @@ inline symmetry::View sliceView(const Array& a, const std::vector<int>& atoms) {
     v.molIid.push_back(a.molIid[g]);
     v.molEntity.push_back(a.molEntity[g]);
   }
+  v.bonds.reserve(a.bonds.size());
   for (size_t k = 0; k < a.bonds.size(); ++k) {
-    const auto p = local.find(a.bonds[k].first), q = local.find(a.bonds[k].second);
-    if (p != local.end() && q != local.end()) v.bonds.push_back({p->second, q->second, a.bondType[k]});
+    const int b0 = a.bonds[k].first, b1 = a.bonds[k].second;
+    if (b0 >= 0 && b0 < a.n && b1 >= 0 && b1 < a.n) {
+      const int p = local[b0], q = local[b1];
+      if (p >= 0 && q >= 0) v.bonds.push_back({p, q, a.bondType[k]});
+    }
   }
   return v;
 }
@@ -878,29 +1192,49 @@ inline symmetry::View inputView(const Inputs& in, std::vector<double>& coord, st
   // Words: 0 slot, 1 flags, 2 chain type, 3 charge, 4 residue id, 5-7 coordinates, 8 atom name,
   // 9-10 residue name, 11 element, 12 chain, 13 insertion code, 14-17 chain instance,
   // 18-21 pn_unit, 22 molecule, 23 entity.
-  std::map<std::string, int> residues;
+  auto samePacked = [](const int* a, const int* b, int words) -> bool {
+    for (int k = 0; k < words * 4; ++k) {
+      const char ca = (char)(((uint32_t)a[k / 4] >> (8 * (k % 4))) & 0xffu);
+      const char cb = (char)(((uint32_t)b[k / 4] >> (8 * (k % 4))) & 0xffu);
+      if (ca != cb) return false;
+      if (!ca) return true;
+    }
+    return true;
+  };
+  std::unordered_map<std::string, int> residues;
+  residues.reserve(32);
   for (size_t k = 0; k < kept.size(); ++k) {
     const int i = kept[k];
-    if (k == 0 || text(i, 12, 1) != text(kept[k - 1], 12, 1) || row(i)[4] != row(kept[k - 1])[4] ||
-        text(i, 13, 1) != text(kept[k - 1], 13, 1)) {
+    const int* ri = row(i);
+    if (k == 0 || ri[4] != row(kept[k - 1])[4] ||
+        !samePacked(ri + 12, row(kept[k - 1]) + 12, 1) ||
+        !samePacked(ri + 13, row(kept[k - 1]) + 13, 1)) {
       ++residues[text(i, 14, 4)];
     }
   }
   auto protein = [](int t) { return t == 5 || t == 6 || t == 0; };
   auto nucleic = [](int t) { return t == 3 || t == 7 || t == 4; };
   std::vector<int> atoms;
+  atoms.reserve(kept.size());
   for (const int i : kept) {
-    const std::string name = text(i, 8, 1);
-    const int type = row(i)[2];
-    const bool terminal = (name == "OXT" && protein(type)) || (name == "OP3" && nucleic(type));
-    if (terminal && residues[text(i, 14, 4)] > 1 && !(row(i)[1] & 2)) continue;
+    const int* ri = row(i);
+    const int type = ri[2];
+    const uint32_t w8 = (uint32_t)ri[8];
+    const bool isOxt = ((w8 & 0x00ffffffu) == (uint32_t)('O' | ('X' << 8) | ('T' << 16))) && ((w8 >> 24) == 0);
+    const bool isOp3 = ((w8 & 0x00ffffffu) == (uint32_t)('O' | ('P' << 8) | ('3' << 16))) && ((w8 >> 24) == 0);
+    const bool terminal = (isOxt && protein(type)) || (isOp3 && nucleic(type));
+    if (terminal && residues[text(i, 14, 4)] > 1 && !(ri[1] & 2)) continue;
     atoms.push_back(i);
   }
   symmetry::View v;
   v.n = (int)atoms.size();
-  std::map<int, int> local;
+  std::vector<int> local(total, -1);
   coord.assign(atoms.size() * 3, NAN);
   isProtein.assign(atoms.size(), 0);
+  v.element.reserve(v.n); v.charge.reserve(v.n); v.isPolymer.reserve(v.n);
+  v.chainId.reserve(v.n); v.chainIid.reserve(v.n); v.resId.reserve(v.n);
+  v.insCode.reserve(v.n); v.resName.reserve(v.n); v.atomName.reserve(v.n);
+  v.pnUnit.reserve(v.n); v.molIid.reserve(v.n); v.molEntity.reserve(v.n);
   for (size_t k = 0; k < atoms.size(); ++k) {
     const int i = atoms[k];
     const int* r = row(i);
@@ -924,9 +1258,13 @@ inline symmetry::View inputView(const Inputs& in, std::vector<double>& coord, st
     v.molIid.push_back(r[22]);
     v.molEntity.push_back(r[23]);
   }
+  v.bonds.reserve(in.inBonds.size() / 3);
   for (size_t k = 0; k + 2 < in.inBonds.size(); k += 3) {
-    const auto p = local.find(in.inBonds[k]), q = local.find(in.inBonds[k + 1]);
-    if (p != local.end() && q != local.end()) v.bonds.push_back({p->second, q->second, in.inBonds[k + 2]});
+    const int b0 = in.inBonds[k], b1 = in.inBonds[k + 1];
+    if (b0 >= 0 && b0 < total && b1 >= 0 && b1 < total) {
+      const int p = local[b0], q = local[b1];
+      if (p >= 0 && q >= 0) v.bonds.push_back({p, q, in.inBonds[k + 2]});
+    }
   }
   return v;
 }

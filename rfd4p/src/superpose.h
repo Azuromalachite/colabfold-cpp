@@ -13,6 +13,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -169,39 +170,33 @@ inline bool properRotation(const double R[9]) {
  * reaches): the motif RMSD found it, at 16.85 where upstream's biotite fit gives 18.06 on the
  * same points. The sweep could not, holding this to the page's identical line;
  * test/rfd4p-superpose.test.js holds the page's to Horn's quaternion method instead.
+ *
+ * `fitFromCovariance` factors out the 3x3 cross-covariance Kabsch core so callers with
+ * pre-accumulated moments can reuse the exact same rotation solver.
  */
-inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile) {
+inline Fit fitFromCovariance(const double hIn[9], const double fixedCenter[3],
+                             const double mobileCenter[3], bool* uncertain = nullptr) {
   Fit out;
-  const size_t n = std::min(fixed.size(), mobile.size()) / 3;
-  if (n == 0) return out;
-  // Accumulate relative to an anchor so repeated identical points have exactly zero variance.
-  for (size_t i = 0; i < n; ++i) {
-    for (int k = 0; k < 3; ++k) {
-      out.fixedCenter[k] += fixed[i * 3 + k] - fixed[k];
-      out.mobileCenter[k] += mobile[i * 3 + k] - mobile[k];
+  for (int k = 0; k < 3; ++k) {
+    out.fixedCenter[k] = fixedCenter[k];
+    out.mobileCenter[k] = mobileCenter[k];
+    if (!std::isfinite(out.fixedCenter[k]) || !std::isfinite(out.mobileCenter[k])) {
+      if (uncertain) *uncertain = true;
+      return Fit{};
     }
   }
-  for (int k = 0; k < 3; ++k) {
-    out.fixedCenter[k] = fixed[k] + out.fixedCenter[k] / n;
-    out.mobileCenter[k] = mobile[k] + out.mobileCenter[k] / n;
-    if (!std::isfinite(out.fixedCenter[k]) || !std::isfinite(out.mobileCenter[k])) return Fit{};
-  }
-
-  double h[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-  for (size_t i = 0; i < n; ++i) {
-    const double m[3] = {mobile[i * 3] - out.mobileCenter[0], mobile[i * 3 + 1] - out.mobileCenter[1],
-                         mobile[i * 3 + 2] - out.mobileCenter[2]};
-    const double f[3] = {fixed[i * 3] - out.fixedCenter[0], fixed[i * 3 + 1] - out.fixedCenter[1],
-                         fixed[i * 3 + 2] - out.fixedCenter[2]};
-    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) h[r * 3 + c] += m[r] * f[c];
-  }
-
+  double h[9];
   double scale = 0;
-  for (double x : h) {
-    if (!std::isfinite(x)) return Fit{};
-    scale = std::max(scale, std::fabs(x));
+  for (int i = 0; i < 9; ++i) {
+    h[i] = hIn[i];
+    if (!std::isfinite(h[i])) {
+      if (uncertain) *uncertain = true;
+      return Fit{};
+    }
+    scale = std::max(scale, std::fabs(h[i]));
   }
   if (scale == 0) {
+    if (uncertain) *uncertain = true;
     // No direction is constrained. Keep the identity and translate between the centroids.
     out.ok = properRotation(out.R);
     return out;
@@ -217,6 +212,7 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
   }
   double values[3], V[9];
   jacobiEigen(hth, values, V);
+  if (uncertain && det3(h) <= 1e-6 && (values[1] - values[2]) <= 1e-4 * values[0]) *uncertain = true;
 
   // H^T H can give a null direction a small positive eigenvalue. Check both its
   // relative singular value and the independent part of H v before using it.
@@ -224,9 +220,14 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
   for (int i = 0; i < 9; i += 3) for (int c = 0; c < 2; ++c) {
     U[i + c] = h[i] * V[c] + h[i + 1] * V[3 + c] + h[i + 2] * V[6 + c];
   }
-  if (!unitColumn(U, 0, 0) || !unitColumn(V, 0, 0)) return Fit{};
-  const double tol = 1e-7 * std::sqrt(values[0]);
-  bool haveSecond = std::sqrt(values[1]) > tol && unitColumn(U, 1, tol);
+  if (!unitColumn(U, 0, 0) || !unitColumn(V, 0, 0)) {
+    if (uncertain) *uncertain = true;
+    return Fit{};
+  }
+  const double s0 = std::sqrt(values[0]), s1 = std::sqrt(values[1]);
+  const double tol = 1e-7 * s0;
+  if (uncertain && s1 <= 1e-4 * s0) *uncertain = true;
+  bool haveSecond = s1 > tol && unitColumn(U, 1, tol);
   if (haveSecond) {
     // Form v1 from H^T u1. For a nearly linear plane H^T H can lose the direction
     // of v1 to roundoff even when H still resolves it.
@@ -234,6 +235,7 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
     haveSecond = unitColumn(V, 1, tol);
   }
   if (!haveSecond) {
+    if (uncertain) *uncertain = true;
     complement(U);
     complement(V);
   }
@@ -251,7 +253,74 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
     }
   }
   out.ok = properRotation(out.R);
+  if (uncertain && !out.ok) *uncertain = true;
   return out;
+}
+
+inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile) {
+  const size_t n = std::min(fixed.size(), mobile.size()) / 3;
+  if (n == 0) return Fit{};
+  double fixedCenter[3] = {0, 0, 0}, mobileCenter[3] = {0, 0, 0};
+  // Accumulate relative to an anchor so repeated identical points have exactly zero variance.
+  for (size_t i = 0; i < n; ++i) {
+    for (int k = 0; k < 3; ++k) {
+      fixedCenter[k] += fixed[i * 3 + k] - fixed[k];
+      mobileCenter[k] += mobile[i * 3 + k] - mobile[k];
+    }
+  }
+  for (int k = 0; k < 3; ++k) {
+    fixedCenter[k] = fixed[k] + fixedCenter[k] / n;
+    mobileCenter[k] = mobile[k] + mobileCenter[k] / n;
+    if (!std::isfinite(fixedCenter[k]) || !std::isfinite(mobileCenter[k])) return Fit{};
+  }
+
+  double h[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  for (size_t i = 0; i < n; ++i) {
+    const double m[3] = {mobile[i * 3] - mobileCenter[0], mobile[i * 3 + 1] - mobileCenter[1],
+                         mobile[i * 3 + 2] - mobileCenter[2]};
+    const double f[3] = {fixed[i * 3] - fixedCenter[0], fixed[i * 3 + 1] - fixedCenter[1],
+                         fixed[i * 3 + 2] - fixedCenter[2]};
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) h[r * 3 + c] += m[r] * f[c];
+  }
+  return fitFromCovariance(h, fixedCenter, mobileCenter);
+}
+
+/** Zero-copy masked superposition matching superimpose(picked(fixed), picked(mobile)) to 0 ULP. */
+inline Fit superimposeMasked(const vector<double>& fixed, const vector<double>& mobile,
+                             const vector<uint8_t>& frame) {
+  const size_t m = std::min({frame.size(), fixed.size() / 3, mobile.size() / 3});
+  size_t first = m, n = 0;
+  for (size_t i = 0; i < m; ++i) {
+    if (!frame[i]) continue;
+    if (first == m) first = i;
+    ++n;
+  }
+  if (n == 0) return Fit{};
+  const double f0[3] = {fixed[first * 3], fixed[first * 3 + 1], fixed[first * 3 + 2]};
+  const double m0[3] = {mobile[first * 3], mobile[first * 3 + 1], mobile[first * 3 + 2]};
+  double fixedCenter[3] = {0, 0, 0}, mobileCenter[3] = {0, 0, 0};
+  for (size_t i = first; i < m; ++i) {
+    if (!frame[i]) continue;
+    for (int k = 0; k < 3; ++k) {
+      fixedCenter[k] += fixed[i * 3 + k] - f0[k];
+      mobileCenter[k] += mobile[i * 3 + k] - m0[k];
+    }
+  }
+  for (int k = 0; k < 3; ++k) {
+    fixedCenter[k] = f0[k] + fixedCenter[k] / n;
+    mobileCenter[k] = m0[k] + mobileCenter[k] / n;
+    if (!std::isfinite(fixedCenter[k]) || !std::isfinite(mobileCenter[k])) return Fit{};
+  }
+  double h[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  for (size_t i = first; i < m; ++i) {
+    if (!frame[i]) continue;
+    const double mv[3] = {mobile[i * 3] - mobileCenter[0], mobile[i * 3 + 1] - mobileCenter[1],
+                          mobile[i * 3 + 2] - mobileCenter[2]};
+    const double fv[3] = {fixed[i * 3] - fixedCenter[0], fixed[i * 3 + 1] - fixedCenter[1],
+                          fixed[i * 3 + 2] - fixedCenter[2]};
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) h[r * 3 + c] += mv[r] * fv[c];
+  }
+  return fitFromCovariance(h, fixedCenter, mobileCenter);
 }
 
 }  // namespace superpose
