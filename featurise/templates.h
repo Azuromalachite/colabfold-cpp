@@ -344,6 +344,22 @@ inline double parseInt(std::string_view sv) {
   if (i == start) return NAN;
   return neg ? -(double)val : (double)val;
 }
+inline bool hasCategoryTag(std::string_view block, std::string_view prefix) {
+  const size_t n = block.size();
+  size_t pos = 0;
+  while (pos <= n) {
+    std::string_view raw = nextRawLine(block, pos);
+    if (!raw.empty() && raw[0] == ';') { skipTextField(block, pos); continue; }
+    std::string_view t = trimView(raw);
+    if (t.empty() || t[0] == '#') continue;
+    if (t.compare(0, prefix.size(), prefix) == 0) return true;
+    if (ciStartsWith(t, "loop_") && t.size() > 5 && std::isspace((unsigned char)t[5])) {
+      std::string_view rest = trimView(t.substr(5));
+      if (rest.compare(0, prefix.size(), prefix) == 0) return true;
+    }
+  }
+  return false;
+}
 }  // namespace cif_detail
 
 // cpu/design/mpnn/pdb.js parseCIFAtoms: the first _atom_site loop's first model
@@ -515,8 +531,8 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i.
   // Every residue the file lists counts, before the filter below: AlphaFold 3 reads an ACE cap as the chain's residue 0, 'X')
   std::map<std::string, std::map<std::string, int>> rank;
-  if (block.find("_entity_poly_seq.") == std::string_view::npos &&
-      block.find("_pdbx_poly_seq_scheme.") == std::string_view::npos)
+  if (!cif_detail::hasCategoryTag(block, "_entity_poly_seq.") &&
+      !cif_detail::hasCategoryTag(block, "_pdbx_poly_seq_scheme."))
     for (auto& a : parsed)
       if (labelled(a)) { auto& r = rank[a.chain]; a.labelSeq = r.emplace(a.key, (int)r.size() + 1).first->second; }
   // (an atom at occupancy 0 is still an atom of the template, as AlphaFold 3 has it: its template atom mask is 1 for every
