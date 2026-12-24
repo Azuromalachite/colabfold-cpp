@@ -283,8 +283,8 @@ inline bool hasPolySeqTag(std::string_view block) {
     std::string_view raw = nextRawLine(block, pos);
     if (!raw.empty() && raw[0] == ';') { skipTextField(block, pos); continue; }
     std::string_view line = trimView(raw);
-    if (line.compare(0, 17, "_entity_poly_seq.") == 0 ||
-        line.compare(0, 22, "_pdbx_poly_seq_scheme.") == 0)
+    if (ciStartsWith(line, "_entity_poly_seq.") ||
+        ciStartsWith(line, "_pdbx_poly_seq_scheme."))
       return true;
   }
   return false;
