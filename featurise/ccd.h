@@ -4,6 +4,8 @@
 // fetches it, into a cache (--ccd-dir=<dir>, default ~/.cache/localfold/ccd) - or, given a local CCD file
 // (--ccd=<components.cif[.gz]>, wwPDB's whole dictionary; `fetch-weights ccd` downloads it), read from that alone.
 #pragma once
+#include <cerrno>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -214,6 +216,19 @@ inline void rejectDeclaredCcdMetalBonds(const std::string& text) {
   }
 }
 
+inline double parseCcdCharge(const std::string& raw, const std::string& code) {
+  const size_t a = raw.find_first_not_of(" \t\r\n"), b = raw.find_last_not_of(" \t\r\n");
+  if (a == std::string::npos) return 0.0;
+  const std::string q = raw.substr(a, b - a + 1);
+  if (q == "?" || q == ".") return 0.0;
+  char* end = nullptr;
+  errno = 0;
+  const double v = std::strtod(q.c_str(), &end);
+  if (end == q.c_str() || *end != '\0' || errno == ERANGE || !std::isfinite(v) || v < -100.0 || v > 100.0)
+    throw std::runtime_error(code + ": invalid formal charge \"" + q + "\"");
+  return v == 0.0 ? 0.0 : v;
+}
+
 enum class CcdCoordinates { CentredRounded, RawIdeal };
 inline Component parseCcdComponent(const std::string& text, bool annotated = false,
                                    CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
@@ -263,9 +278,15 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
     std::string column = ideal ? std::string("pdbx_model_Cartn_") + axes[axis] + "_ideal" : std::string("model_Cartn_") + axes[axis];
     double parsed = num(row, column);
     if (monatomic) return 0.0;
+    if (!std::isfinite(parsed) || std::fabs(parsed) > (double)FLT_MAX)
+      throw std::runtime_error(c.code + " has no usable " + axes[axis] + " coordinate");
     if (ideal && coordinates == CcdCoordinates::RawIdeal) return parsed;
-    if (std::isfinite(parsed)) return jsRound((parsed - centre[axis]) * 1000) / 1000;
+    const double centered = parsed - centre[axis];
+    if (std::isfinite(centered) && std::fabs(centered) <= (double)FLT_MAX) return jsRound(centered * 1000) / 1000;
     throw std::runtime_error(c.code + " has no usable " + axes[axis] + " coordinate");
+  };
+  auto parseCharge = [&](const std::vector<std::string>& row) -> double {
+    return parseCcdCharge(atOr(row, "charge", "0"), c.code);
   };
   std::map<std::string, int> byName;
   for (auto& row : atomLoop.rows) {
@@ -275,8 +296,7 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
     byName[a.name] = (int)c.atoms.size();
     a.element = elementNumber(upper(atOr(row, "type_symbol", "")));
     if (annotated && !a.element && upper(atOr(row, "type_symbol", "")) != "X") throw std::runtime_error(c.code + ": no atomic number for element " + atOr(row, "type_symbol", ""));
-    double q = jsParseFloat(atOr(row, "charge", "0"));
-    a.charge = (std::isnan(q) || q == 0) ? 0 : q;
+    a.charge = parseCharge(row);
     a.leaving = upper(atOr(row, "pdbx_leaving_atom_flag", "N")) == "Y";
     { std::string st = upper(atOr(row, "pdbx_stereo_config", "N")); a.stereo = st == "R" || st == "S"; }
     a.x = coordinate(row, 0); a.y = coordinate(row, 1); a.z = coordinate(row, 2);
@@ -334,12 +354,7 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
   for (auto& row : atomLoop.rows) {
     c.graph.names.push_back(atOr(row, "atom_id", "")); c.graph.elements.push_back(atOr(row, "type_symbol", ""));
     c.graph.leaving.push_back(upper(atOr(row, "pdbx_leaving_atom_flag", "N")) == "Y");
-    // (atomworks' parse_ccd_cif, unknown_charge_policy "zero": Python's int(float(c)), and 0 where that fails)
-    const std::string q = atOr(row, "charge", "0");
-    char* end = nullptr;
-    const bool numeric = !q.empty() && q.find_first_not_of("+-0123456789.eE") == std::string::npos;
-    const double v = numeric ? std::strtod(q.c_str(), &end) : NAN;
-    c.graph.charges.push_back(end != nullptr && *end == '\0' && std::isfinite(v) ? (int)std::trunc(v) : 0);
+    c.graph.charges.push_back((int)std::trunc(parseCharge(row)));
   }
   for (auto& row : bondLoop.rows) {
     int i1 = bcol("atom_id_1"), i2 = bcol("atom_id_2"), io = bcol("value_order");
