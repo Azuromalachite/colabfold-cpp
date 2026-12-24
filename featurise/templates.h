@@ -307,7 +307,9 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
       std::vector<std::string> row;
       for (auto it = std::sregex_iterator(line.begin(), line.end(), TOKEN); it != std::sregex_iterator(); ++it) row.push_back(stripQuotes(it->str()));
       if (row.size() < columns.size()) continue;
-      int num = (int)jsParseInt(row[cn]);
+      const double raw = jsParseInt(row[cn]);
+      if (!std::isfinite(raw) || raw < 1 || raw > INT_MAX) continue;
+      int num = (int)raw;
       if (!seen.insert({row[ce], num}).second) continue;
       out[row[ce]].push_back({num, upper(row[cm])});
     }
@@ -318,7 +320,9 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
 
 inline TemplateStructure residuesFromCif(const std::string& text, const std::string* chain, const TemplatePolicy& policy = {}) {
   std::vector<CifAtom> atoms;
-  auto labelled = [](const CifAtom& a) { return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq; };
+  auto labelled = [](const CifAtom& a) {
+    return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq && a.labelSeq >= 1 && a.labelSeq <= INT_MAX;
+  };
   std::vector<CifAtom> parsed = parseCifAtoms(text);
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i)
   std::map<std::string, std::map<std::string, int>> rank;
