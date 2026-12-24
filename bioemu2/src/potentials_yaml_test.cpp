@@ -1,0 +1,92 @@
+// Offline regression for BioEmu2 --potentials YAML flow-mapping list items and schedule edge cases.
+// c++ -std=c++17 -O2 bioemu2/src/potentials_yaml_test.cpp -o /tmp/potentials_yaml_test && /tmp/potentials_yaml_test
+#include "potentials_yaml.h"
+#include <cassert>
+#include <cmath>
+#include <iostream>
+#include <string>
+
+template <class F>
+static void expectThrows(F fn, const std::string& needle) {
+  try {
+    fn();
+  } catch (const std::runtime_error& e) {
+    assert(std::string(e.what()).find(needle) != std::string::npos);
+    return;
+  }
+  assert(false);
+}
+
+int main() {
+  // 1. Flow-mapping sequence items parse as objects rather than being misrouted to block mapping().
+  const auto flow = be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+      "potentials:\n"
+      "  - {_target_: bioemu2.steering.BondLengthPotential, sigma_tolerance: 0.25}\n"));
+  assert(flow.size() == 1 && flow[0].kind == "BondLengthPotential" && flow[0].sigmaTolerance == 0.25);
+
+  // Nested flow collection in a list item produces the intended nested-flow diagnostic.
+  expectThrows([] {
+    be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - {_target_: SymmetricChainCOMPotential, parameters: {buffer: 1.0}}\n");
+  }, "nested flow collection");
+
+  // 2. PiecewiseStepFunction validates values.size() == thresholds.size() + 1 at parse time.
+  expectThrows([] {
+    be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - _target_: SymmetricChainCOMPotential\n"
+        "    parameters:\n"
+        "      buffer:\n"
+        "        _target_: PiecewiseStepFunction\n"
+        "        thresholds: [0.4, 0.8]\n"
+        "        values: [0.1, 0.0]\n"));
+  }, "values.size() == thresholds.size() + 1");
+
+  expectThrows([] {
+    be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - _target_: SymmetricChainCOMPotential\n"
+        "    parameters:\n"
+        "      buffer:\n"
+        "        _target_: PiecewiseStepFunction\n"
+        "        thresholds: []\n"
+        "        values: []\n"));
+  }, "values.size() == thresholds.size() + 1");
+
+  // Valid PiecewiseStepFunction continues to resolve identically.
+  const auto validPw = be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+      "potentials:\n"
+      "  - _target_: SymmetricChainCOMPotential\n"
+      "    parameters:\n"
+      "      buffer:\n"
+      "        _target_: PiecewiseStepFunction\n"
+      "        thresholds: [0.4]\n"
+      "        values: [0.125, 0.0]\n"));
+  assert(validPw[0].params.at("buffer").at(0.2) == 0.125);
+  assert(validPw[0].params.at("buffer").at(0.6) == 0.0);
+
+  // 3. LinearInterpolation with start_t == end_t evaluates finite start_val at t == start_t instead of NaN.
+  const auto degLin = be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+      "potentials:\n"
+      "  - _target_: SymmetricChainCOMPotential\n"
+      "    parameters:\n"
+      "      buffer:\n"
+      "        _target_: LinearInterpolation\n"
+      "        start_t: 0.5\n"
+      "        end_t: 0.5\n"
+      "        start_val: 2.0\n"
+      "        end_val: 0.5\n"));
+  const auto& lin = degLin[0].params.at("buffer");
+  assert(std::isfinite(lin.at(0.5)) && lin.at(0.5) == 2.0);
+  assert(lin.at(0.6) == 0.0 && lin.at(0.4) == 0.0);
+
+  // Non-degenerate LinearInterpolation is unchanged.
+  be2steer::Param normal;
+  normal.kind = be2steer::Param::LINEAR;
+  normal.startT = 1.0; normal.endT = 0.0; normal.startVal = 2.0; normal.endVal = 0.0;
+  assert(std::fabs(normal.at(0.25) - 0.5) < 1e-12);
+
+  std::cout << "BioEmu2 potentials YAML and schedule tests passed\n";
+  return 0;
+}
