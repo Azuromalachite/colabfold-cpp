@@ -5,7 +5,11 @@
 // trunks add. Ligand constraints use the full atom IDs from the layout, as in model_features.py.
 #pragma once
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cmath>
+#include <cfloat>
 #include <cstdlib>
 #include <map>
 #include <optional>
@@ -29,10 +33,37 @@ inline std::string constraintTrim(const std::string& s) {
 }
 inline std::string constraintUpper(std::string s) { for (auto& c : s) c = (char)std::toupper((unsigned char)c); return s; }
 inline std::optional<ConstraintEnd> constraintEnd(const std::string& text) {
-  static const std::regex end(R"(^\s*([A-Za-z]+)\s*(\d+)\s*(?::\s*([A-Za-z0-9']+)\s*)?$)");
-  std::smatch m;
-  if (!std::regex_match(text, m, end)) return std::nullopt;
-  return ConstraintEnd{constraintUpper(m[1]), std::stoi(m[2]), m[3].matched, m[3].str()};
+  size_t i = 0, n = text.size();
+  auto skipWs = [&]() { while (i < n && std::isspace((unsigned char)text[i])) ++i; };
+  skipWs();
+  const size_t c0 = i;
+  while (i < n && std::isalpha((unsigned char)text[i])) ++i;
+  if (i == c0) return std::nullopt;
+  const std::string chain = text.substr(c0, i - c0);
+  skipWs();
+  const size_t d0 = i;
+  while (i < n && std::isdigit((unsigned char)text[i])) ++i;
+  if (i == d0) return std::nullopt;
+  const std::string digits = text.substr(d0, i - d0);
+  skipWs();
+  bool hasAtom = false;
+  std::string atom;
+  if (i < n && text[i] == ':') {
+    ++i;
+    skipWs();
+    const size_t a0 = i;
+    while (i < n && (std::isalnum((unsigned char)text[i]) || text[i] == '\'')) ++i;
+    if (i == a0) return std::nullopt;
+    hasAtom = true;
+    atom = text.substr(a0, i - a0);
+    skipWs();
+  }
+  if (i != n) return std::nullopt;
+  char* stop = nullptr;
+  errno = 0;
+  const long long num = std::strtoll(digits.c_str(), &stop, 10);
+  if (errno != 0 || stop != digits.c_str() + digits.size() || num < 1 || num > INT32_MAX) return std::nullopt;
+  return ConstraintEnd{constraintUpper(chain), (int)num, hasAtom, hasAtom ? atom : ""};
 }
 // the `@ 6` ending a row: (the text before it, the distance), 6 when absent, nullopt when it is not a positive number
 inline std::optional<std::pair<std::string, double>> constraintDistance(const std::string& text) {
@@ -41,7 +72,7 @@ inline std::optional<std::pair<std::string, double>> constraintDistance(const st
   std::string tail = constraintTrim(text.substr(at + 1));
   char* stop = nullptr;
   double v = tail.empty() ? 0 : std::strtod(tail.c_str(), &stop);
-  if (tail.empty() || *stop != '\0' || !std::isfinite(v) || !(v > 0)) return std::nullopt;
+  if (tail.empty() || *stop != '\0' || !std::isfinite(v) || !(v > 0) || v > (double)FLT_MAX) return std::nullopt;
   return std::make_pair(text.substr(0, at), v);
 }
 inline std::optional<PocketRow> parsePocket(const std::string& value) {

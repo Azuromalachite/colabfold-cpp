@@ -16,6 +16,8 @@
 // Residues are numbered 1.. within their chain. A residue the model atomises (a modified one) takes its first token.
 #pragma once
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -130,7 +132,10 @@ inline std::vector<ContactPair> readContactFile(const std::string& path, const s
     for (const Json& p : pairs->a) {
       if (!p.isArray() || p.a.size() < 2 || !p.a[0].isNumber() || !p.a[1].isNumber())
         throw std::runtime_error(path + ": every entry of \"pairs\" is [i, j]");
-      out.push_back({0, (int)p.a[0].n, 0, (int)p.a[1].n, 2});
+      const double a = p.a[0].n, b = p.a[1].n;
+      if (!jsIsInteger(a) || !jsIsInteger(b) || a < 1 || a > INT_MAX || b < 1 || b > INT_MAX)
+        throw std::runtime_error(path + ": \"pairs\" indices must be positive 32-bit integers");
+      out.push_back({0, (int)a, 0, (int)b, 2});
     }
     return out;
   }
@@ -149,8 +154,10 @@ inline std::vector<ContactPair> readContactFile(const std::string& path, const s
       number = field.substr(colon + 1);
     }
     char* end = nullptr;
-    long v = std::strtol(number.c_str(), &end, 10);
-    if (number.empty() || *end) throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": not a residue number: " + field);
+    errno = 0;
+    long long v = std::strtoll(number.c_str(), &end, 10);
+    if (number.empty() || *end || errno == ERANGE || v < 1 || v > INT_MAX)
+      throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": not a residue number: " + field);
     res = (int)v;
   };
   while (std::getline(in, line)) {
