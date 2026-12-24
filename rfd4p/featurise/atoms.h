@@ -260,7 +260,10 @@ inline AtomArray concat(const vector<AtomArray>& parts) {
     for (const auto& [k, v] : p.ann.floats) {
       floatKeys.insert(k);
       if (p.n() && v.size() == p.n() * 3) floatCols[k] = 3;
-      else if (!floatCols.count(k)) floatCols[k] = 1;
+      else if (!floatCols.count(k)) {
+        auto spec = tables::ANNOTATIONS_1BODY.find(k);
+        floatCols[k] = spec != tables::ANNOTATIONS_1BODY.end() && spec->second.cols > 1 ? spec->second.cols : 1;
+      }
     }
   }
   cif::Annotations joined;
