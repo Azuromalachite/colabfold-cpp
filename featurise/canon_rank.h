@@ -19,7 +19,7 @@ static const int DEFAULT_VALENCE[] = {-1, 1, 0, 1, 2, 3, 4, 3, 2, 1, 0, 1, 2, 3,
   -1, -1, -1, -1, -1, 3, 2, 3, 2, 1, 0, 1, 2, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, 3, 2, 1, 0, 1, 2, -1,
   -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
-  -1, -1, -1, -1, -1, -1, -1};
+  -1, -1, -1, -1, -1, -1, -1, -1};
 static const int OUTER_ELECTRONS[] = {0, 1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2,
   3, 4, 5, 6, 7, 8, 9, 10, 11, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
   2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5,
@@ -33,9 +33,9 @@ static const int COMMON_ISOTOPE[] = {0, 1, 4, 7, 9, 11, 12, 14, 16, 19, 20, 23, 
   232, 231, 238, 236, 238, 241, 243, 247, 249, 252, 257, 258, 259, 262, 267, 268, 271,
   270, 269, 278, 281, 281, 285, 284, 289, 288, 293, 292, 294};
 inline int tableAt(const int* table, int size, int z) { return z >= 0 && z < size ? table[z] : -1; }
-inline int defaultValence(int z) { return tableAt(DEFAULT_VALENCE, 119, z); }
-inline int outerElectrons(int z) { return tableAt(OUTER_ELECTRONS, 119, z); }
-inline int commonIsotope(int z) { return tableAt(COMMON_ISOTOPE, 119, z); }
+inline int defaultValence(int z) { return tableAt(DEFAULT_VALENCE, (int)(sizeof(DEFAULT_VALENCE) / sizeof(DEFAULT_VALENCE[0])), z); }
+inline int outerElectrons(int z) { return tableAt(OUTER_ELECTRONS, (int)(sizeof(OUTER_ELECTRONS) / sizeof(OUTER_ELECTRONS[0])), z); }
+inline int commonIsotope(int z) { return tableAt(COMMON_ISOTOPE, (int)(sizeof(COMMON_ISOTOPE) / sizeof(COMMON_ISOTOPE[0])), z); }
 
 enum { SINGLE = 1, DOUBLE = 2, TRIPLE = 3, AROMATIC = 12 };
 enum { STEREONONE = 0, STEREOANY = 1, STEREOZ = 2, STEREOE = 3 };
@@ -358,6 +358,7 @@ inline int twiceBondType(int type) {
 
 inline void iterateCIPRanks(const RMolecule& m, const std::vector<long long>& invars, std::vector<int>& ranks, bool seedWithInvars) {
   int numAtoms = (int)m.atoms.size();
+  if (numAtoms == 0) { ranks.clear(); return; }
   std::vector<std::vector<long long>> entries(numAtoms);
   for (int i = 0; i < numAtoms; ++i) entries[i] = {invars[i]};
   struct Sortable { int atom; int rank; };
