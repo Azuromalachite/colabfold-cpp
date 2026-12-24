@@ -503,8 +503,9 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
     if (ce < 0 || cn < 0 || cm < 0) continue;
     std::set<std::pair<std::string, int>> seen;
     while (pos <= n) {
+      const size_t saved = pos;
       std::string_view line = cif_detail::nextLine(text, pos);
-      if (cif_detail::isLoopTerminator(line)) break;
+      if (cif_detail::isLoopTerminator(line)) { if (saved < n) pos = saved; break; }
       cif_detail::splitFields(line, row);
       if (row.size() < columns.size()) continue;
       const double raw = cif_detail::parseInt(row[cn]);
