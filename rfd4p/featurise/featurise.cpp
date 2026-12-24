@@ -21,9 +21,12 @@
 // templates), so `cf-rfd4p --job=<spec>` needs no JavaScript for any job (rfd4p/gate.py folds forty).
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
@@ -63,9 +66,10 @@ using std::vector;
 // checkpoint changes, and the port's whole design is that the weights decide.
 struct Config {
   vector<string> featsSeq, featsCondSeq, featsPairRepr, featsPairCond;
-  int seqSepDim = 64, xtPairDistDim = 30, tEmbDim = 256, recycleDim = 1;
+  int seqSepDim = 64, xtPairDistDim = 30, tEmbDim = 256, recycleDim = 1, latentZDim = 32;
   double xtPairDistMin = 0.1, xtPairDistMax = 3.0;
-  bool noiseAlignChirality = true;
+  bool noiseAlignChirality = false;
+  bool noiseAlignChiralityTranslate = false;
 };
 
 // ---------------------------------------------------------------- the batch
@@ -160,7 +164,7 @@ struct Batch {
     condInternalCoord.assign(a * 3, std::nanf(""));
     chainCentroid.assign(t * 3, std::nanf(""));
     chirality.assign(t * 18, 0.f);
-    chiralFrameAtoms.assign(t * tables::N_TOKEN_TYPES, -1);   // resized by the caller that has F
+    chiralFrameAtoms.clear();   // sized by the caller that has F
     chiralSlotOwner.assign(t * 6, -1);
     naSsState.assign(t, 0);
     naSsStateMask.assign(t, 0);
@@ -202,14 +206,15 @@ inline vector<float> timeEmbedding(double t, int dim) {
 struct Weights {
   std::unordered_map<string, std::pair<size_t, size_t>> index;   // name -> (offset, count)
   vector<float> blob;
-  const float* operator()(const string& name) const {
+  std::pair<const float*, size_t> slice(const string& name) const {
     auto it = index.find(name);
     if (it == index.end()) {
       fprintf(stderr, "the weights have no %s\n", name.c_str());
       exit(1);
     }
-    return blob.data() + it->second.first;
+    return {blob.data() + it->second.first, it->second.second};
   }
+  const float* operator()(const string& name) const { return slice(name).first; }
   bool has(const string& name) const { return index.count(name) > 0; }
 };
 
@@ -252,6 +257,11 @@ inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
   while (fgets(line, sizeof line, idx)) {
     if (sscanf(line, "%7s %511s %lld %lld", kind, name, &off, &len) != 4) continue;
     if (kind[0] != 't' || !wanted.count(name)) continue;
+    if (off < 0 || len < 0 || off > (long long)(INT64_MAX / 4) || (size_t)len > 200000000) {
+      fprintf(stderr, "invalid weight entry %s in %s/model.idx\n", name, dir.c_str());
+      fclose(idx);
+      exit(1);
+    }
     keep.push_back({name, {off, len}});
     total += (size_t)len;
   }
@@ -321,7 +331,13 @@ inline vector<int> recycleDepths(const string& name, int nsteps, int fullNsteps 
 // Each is laid out from the bundle's own `feats_*` list, in that order, so a reordered list moves
 // the columns rather than silently mixing them. The widths are the reference's.
 
-inline void embedRow(const float* table, int dim, int idx, float* dst) {
+inline void embedRow(const Weights& w, const string& name, int dim, int idx, float* dst) {
+  const auto [table, count] = w.slice(name);
+  if (dim <= 0 || idx < 0 || (size_t)idx >= count / (size_t)dim) {
+    fprintf(stderr, "embedding index %d out of range for %s (rows=%zu, dim=%d)\n", idx, name.c_str(),
+            dim > 0 ? count / (size_t)dim : 0, dim);
+    exit(1);
+  }
   for (int k = 0; k < dim; ++k) dst[k] = table[(size_t)idx * dim + k];
 }
 
@@ -331,9 +347,9 @@ constexpr int TOKEN_TYPE_ATOMIZED = 3;
 
 // One sequence feature's width, which is all the row layout needs and what an offset into it
 // (`chirOff`, the chirality block the sampler rewrites every step) is summed from.
-inline int seqFeatureDim(const string& f) {
+inline int seqFeatureDim(const string& f, int latentZDim = 32) {
   if (f == "xt_bb_ca") return 3;
-  if (f == "xt_local_latents") return 32;
+  if (f == "xt_local_latents") return latentZDim;
   if (f == "token_type") return 32;
   if (f == "sequence_probabilities") return 2 * 28;
   if (f == "cond_a37coors_nm" || f == "cond_a37coors_internal_nm") return 148;
@@ -402,28 +418,31 @@ inline std::array<double, 9> properRotation(const double* C) {
   return {Q[0][0], Q[1][0], Q[2][0], Q[0][1], Q[1][1], Q[2][1], Q[0][2], Q[1][2], Q[2][2]};
 }
 
-// `alignChirality` (rotate only, the released config): each chiral frame's packed vectors rotated
-// onto the directions of its neighbours in the noisy CA state - the STEP-0 value of a feature the
-// sampler refits every step. 🔴 THIS COPIED THE CLEAN VECTORS, so a structure with a chiral
-// centre featurised 252 values away from the page on its first step.
-inline vector<float> alignedChirality(const Batch& b, const vector<float>& xBb) {
+// `alignChirality`: rotate each chiral frame's packed vectors onto the directions of its neighbours
+// in the noisy CA state, and optionally shift them by the frame's noisy origin when `translate` is
+// enabled (`noise_align_chirality_translate`).
+inline vector<float> alignedChirality(const Batch& b, const vector<float>& xBb,
+                                      bool translate = false) {
   const int n = b.n, S = 6;
   const int F = n ? (int)(b.chiralFrameAtoms.size() / ((size_t)n * S)) : 0, K = F - 2;
   vector<float> out(b.chirality.begin(), b.chirality.end());
+  if (F < 2) return out;
   std::map<int, std::array<double, 9>> rotations;
+  std::map<int, std::array<double, 3>> origins;
   for (int ci = 0; ci < n; ++ci) {
     if (!b.paddingMask[ci]) continue;
     for (int sl = 0; sl < S; ++sl) {
       const size_t fr = ((size_t)ci * S + sl) * F;
       if (b.chiralFrameAtoms[fr] < 0) continue;
       const int o0 = b.chiralFrameAtoms[fr], o1 = b.chiralFrameAtoms[fr + 1];
+      if (o0 < 0 || o0 >= n || o1 < 0 || o1 >= n) continue;
       const double ox = ((double)xBb[o0 * 3] + xBb[o1 * 3]) / 2;
       const double oy = ((double)xBb[o0 * 3 + 1] + xBb[o1 * 3 + 1]) / 2;
       const double oz = ((double)xBb[o0 * 3 + 2] + xBb[o1 * 3 + 2]) / 2;
       double C[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
       for (int k = 0; k < K; ++k) {
         const int nb = b.chiralFrameAtoms[fr + 2 + k];
-        if (nb < 0) continue;
+        if (nb < 0 || nb >= n) continue;
         const double sv[3] = {b.chirality[(size_t)nb * 18 + sl * 3],
                               b.chirality[(size_t)nb * 18 + sl * 3 + 1],
                               b.chirality[(size_t)nb * 18 + sl * 3 + 2]};
@@ -436,6 +455,7 @@ inline vector<float> alignedChirality(const Batch& b, const vector<float>& xBb) 
         for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) C[i * 3 + j] += sv[i] * tv[j];
       }
       rotations[ci * S + sl] = properRotation(C);
+      origins[ci * S + sl] = {ox, oy, oz};
     }
   }
   for (int i = 0; i < n; ++i) {
@@ -445,9 +465,13 @@ inline vector<float> alignedChirality(const Batch& b, const vector<float>& xBb) 
       const auto it = rotations.find(owner);
       if (it == rotations.end()) continue;
       const auto& R = it->second;
+      const auto& orig = origins.at(owner);
       const size_t o = (size_t)i * 18 + sl * 3;
       const double v[3] = {b.chirality[o], b.chirality[o + 1], b.chirality[o + 2]};
-      for (int j = 0; j < 3; ++j) out[o + j] = (float)(v[0] * R[j] + v[1] * R[3 + j] + v[2] * R[6 + j]);
+      for (int j = 0; j < 3; ++j) {
+        const double rot = v[0] * R[j] + v[1] * R[3 + j] + v[2] * R[6 + j];
+        out[o + j] = (float)(translate ? rot + orig[j] : rot);
+      }
     }
   }
   for (int i = 0; i < n; ++i) {
@@ -465,7 +489,7 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
   vector<std::pair<string, int>> blocks;
   for (size_t idx = 0; idx < cfg.featsSeq.size(); ++idx) {
     const string& f = cfg.featsSeq[idx];
-    blocks.push_back({f, seqFeatureDim(f)});
+    blocks.push_back({f, seqFeatureDim(f, cfg.latentZDim)});
   }
   int dim = 0;
   for (const auto& [f, d] : blocks) dim += d;
@@ -476,7 +500,9 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
   const bool wantsChirality =
       std::find(cfg.featsSeq.begin(), cfg.featsSeq.end(), "chirality") != cfg.featsSeq.end();
   const vector<float> chir =
-      wantsChirality && cfg.noiseAlignChirality ? alignedChirality(b, xBb) : b.chirality;
+      wantsChirality && cfg.noiseAlignChirality
+          ? alignedChirality(b, xBb, cfg.noiseAlignChiralityTranslate)
+          : b.chirality;
   for (int i = 0; i < n; ++i) {
     if (!b.paddingMask[i]) continue;
     size_t off = (size_t)i * dim;
@@ -487,9 +513,9 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
       if (f == "xt_bb_ca") {
         for (int k = 0; k < 3; ++k) d[k] = xBb[(size_t)i * 3 + k];
       } else if (f == "xt_local_latents") {
-        for (int k = 0; k < 32; ++k) d[k] = xLl[(size_t)i * 32 + k];
+        for (int k = 0; k < cfg.latentZDim; ++k) d[k] = xLl[(size_t)i * cfg.latentZDim + k];
       } else if (f == "token_type") {
-        embedRow(w(pre + tag + ".embedding.weight"), 32, b.tokenType[i], d);
+        embedRow(w, pre + tag + ".embedding.weight", 32, b.tokenType[i], d);
       } else if (f == "sequence_probabilities") {
         for (int c = 0; c < 28; ++c) {
           const float p = b.seqProb[(size_t)c * n + i];
@@ -526,7 +552,7 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
           d[a] = b.atom37Mask[(size_t)i * 37 + a] ? (float)b.rasaBinned[(size_t)i * 37 + a] : 0.f;
         }
       } else if (f == "secondary_structure") {
-        embedRow(w(pre + tag + ".ss_embedding.weight"), 16, b.secondaryStructure[i], d);
+        embedRow(w, pre + tag + ".ss_embedding.weight", 16, b.secondaryStructure[i], d);
       } else if (f == "hbond_modernized" || f == "pication") {
         const vector<int>& ann = f == "hbond_modernized" ? b.hbond : b.pication;
         for (int k = 0; k < 37; ++k) {
@@ -551,12 +577,12 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
       } else if (f == "atom_charge") {
         if (b.tokenType[i] == TOKEN_TYPE_ATOMIZED) {
           const int cls = std::min(10, std::max(0, b.charge[(size_t)i * 37 + 1] + 4));
-          embedRow(w(pre + tag + ".embedding.weight"), 16, cls, d);
+          embedRow(w, pre + tag + ".embedding.weight", 16, cls, d);
         }
       } else if (f == "atomic_element") {
         if (b.tokenType[i] == TOKEN_TYPE_ATOMIZED) {
           const int e = std::min(127, std::max(0, b.element[(size_t)i * 37 + 1]));
-          embedRow(w(pre + tag + ".embedding.weight"), 16, e, d);
+          embedRow(w, pre + tag + ".embedding.weight", 16, e, d);
         }
       } else if (f == "coord_group_seq") {
         // 🔴 THE LABELS ARE PERMUTED, NOT THE ATOMS. A coordinate group's id is arbitrary - it
@@ -615,7 +641,7 @@ inline vector<float> condFeatures(const Batch& b, const Config& cfg, const Weigh
       else if (f == "cath_code") {
         const char* which[3] = {".embedding_C.weight", ".embedding_A.weight", ".embedding_T.weight"};
         for (int k = 0; k < 3; ++k) {
-          embedRow(w(pre + std::to_string(idx) + which[k]), 32,
+          embedRow(w, pre + std::to_string(idx) + which[k], 32,
                    b.cathLabel[(size_t)i * 3 + k] + 1, d + 32 * k);
         }
       } else if (f == "recycle_remaining") {
@@ -1009,6 +1035,7 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
   // 🔴 A BOND COUNTS AT BOTH ENDS AND IS NOT DEDUPLICATED. Each end increments its own slot's
   // counter for that bond type, so a bond within one slot's atom counts twice there.
   for (const cif::Bond& bond : a.bonds) {
+    if (bond.type < 0 || bond.type >= 10) continue;
     for (const int end : {bond.u, bond.v}) {
       const int s = slots[end];
       if (s < 0) continue;
@@ -1092,11 +1119,13 @@ struct Dir {
   FILE* bin = nullptr;
   size_t offset = 0;
   explicit Dir(const string& p) : path(p) {
-    string cmd = "mkdir -p '" + p + "'";
-    if (system(cmd.c_str()) != 0) { fprintf(stderr, "cannot make %s\n", p.c_str()); exit(1); }
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    if (ec || !std::filesystem::is_directory(p, ec)) throw std::runtime_error("cannot make " + p);
     bin = fopen((p + "/model.bin").c_str(), "wb");
-    if (!bin) { fprintf(stderr, "cannot write %s/model.bin\n", p.c_str()); exit(1); }
+    if (!bin) throw std::runtime_error("cannot write " + p + "/model.bin");
   }
+  ~Dir() { if (bin) fclose(bin); }
   void meta(const string& key, double value) {
     char buf[256];
     // The exporter writes JavaScript's own number formatting, which prints an integral double
@@ -1108,22 +1137,26 @@ struct Dir {
     char buf[512];
     snprintf(buf, sizeof buf, "t %s %zu %zu", name.c_str(), offset, v.size());
     lines.push_back(buf);
-    fwrite(v.data(), 4, v.size(), bin);
+    if (!v.empty() && fwrite(v.data(), 4, v.size(), bin) != v.size())
+      throw std::runtime_error("short write to " + path + "/model.bin");
     offset += v.size();
   }
   void ints(const string& name, const vector<int>& v) {
     char buf[512];
     snprintf(buf, sizeof buf, "i %s %zu %zu", name.c_str(), offset, v.size());
     lines.push_back(buf);
-    fwrite(v.data(), 4, v.size(), bin);
+    if (!v.empty() && fwrite(v.data(), 4, v.size(), bin) != v.size())
+      throw std::runtime_error("short write to " + path + "/model.bin");
     offset += v.size();
   }
   void close() {
-    fclose(bin);
+    if (bin) { fclose(bin); bin = nullptr; }
     FILE* idx = fopen((path + "/model.idx.tmp").c_str(), "w");
+    if (!idx) throw std::runtime_error("cannot write " + path + "/model.idx.tmp");
     for (const string& l : lines) fprintf(idx, "%s\n", l.c_str());
     fclose(idx);
-    rename((path + "/model.idx.tmp").c_str(), (path + "/model.idx").c_str());
+    if (rename((path + "/model.idx.tmp").c_str(), (path + "/model.idx").c_str()) != 0)
+      throw std::runtime_error("cannot rename " + path + "/model.idx.tmp");
   }
 };
 
@@ -1436,6 +1469,18 @@ int run(int argc, char** argv) try {
   rfd4p::PartialRequest partialReq;
   vector<string> metricsTags;
   rfd4p::SamplerCfg sampler = rfd4p::defaultSampler();
+  auto parseStrictInt = [](const char* flag, const char* s, int lo, int hi, int& dst) -> bool {
+    if (!s || !*s) { fprintf(stderr, "%s requires an integer\n", flag); return false; }
+    errno = 0;
+    char* end = nullptr;
+    const long long v = strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0' || v < lo || v > hi) {
+      fprintf(stderr, "%s requires an integer in [%d, %d], got '%s'\n", flag, lo, hi, s);
+      return false;
+    }
+    dst = (int)v;
+    return true;
+  };
   for (int i = 1; i < argc; ++i) {
     const string a = argv[i];
     if (a.rfind("--", 0) != 0) { out = a; continue; }
@@ -1448,7 +1493,9 @@ int run(int argc, char** argv) try {
     }
     else if (!a.compare(0, 10, "--weights=")) weightsDir = a.substr(10);
     else if (!a.compare(0, 11, "--dump-cif=")) dumpCif = a.substr(11);
-    else if (!a.compare(0, 8, "--split=")) splitAt = atoi(a.c_str() + 8);
+    else if (!a.compare(0, 8, "--split=")) {
+      if (!parseStrictInt("--split", a.c_str() + 8, 0, INT32_MAX, splitAt)) return 1;
+    }
     else if (a == "--realize") realize = true;
     else if (a == "--atomize") { realize = true; atomize = true; }
     else if (a == "--unannotated") unannotated = true;
@@ -1461,8 +1508,12 @@ int run(int argc, char** argv) try {
       if (!lf::seedFlag(a.c_str() + 7, value, INT32_MAX)) return 1;
       seed = (int)value;
     }
-    else if (!a.compare(0, 7, "--step=")) step = atoi(a.c_str() + 7);
-    else if (!a.compare(0, 9, "--length=")) length = atoi(a.c_str() + 9);
+    else if (!a.compare(0, 7, "--step=")) {
+      if (!parseStrictInt("--step", a.c_str() + 7, 0, 100000, step)) return 1;
+    }
+    else if (!a.compare(0, 9, "--length=")) {
+      if (!parseStrictInt("--length", a.c_str() + 9, 1, 100000, length)) return 1;
+    }
     else if (a == "--generate") generate = true;
     else if (!a.compare(0, 10, "--recycle=")) recycleSchedule = a.substr(10);
     else { fprintf(stderr, "unknown flag %s\n", a.c_str()); return 1; }
@@ -1535,7 +1586,7 @@ int run(int argc, char** argv) try {
                 const Json* grp = e.get("group");
                 if (grp && !Json::absent(grp)) {
                   entry.hasGroup = true;
-                  entry.group = grp->isString() ? grp->s : std::to_string((long long)grp->n);
+                  entry.group = rfd4p::yaml::keyText(*grp);
                 }
                 list.push_back(entry);
               }
@@ -1933,15 +1984,56 @@ int run(int argc, char** argv) try {
     const Json* v = nn->get(k);
     return v && v->isNumber() ? v->n : fallback;
   };
+  auto cfgInt = [&](const Json* o, const char* k, int fallback, int lo, int hi) -> int {
+    const Json* v = o ? o->get(k) : nullptr;
+    if (!v || Json::absent(v)) return fallback;
+    if (!v->isNumber() || !std::isfinite(v->n) || v->n != std::floor(v->n) ||
+        v->n < (double)lo || v->n > (double)hi) {
+      fprintf(stderr, "%s: config '%s' must be an integer in [%d, %d]\n", configPath.c_str(), k, lo, hi);
+      exit(1);
+    }
+    return (int)v->n;
+  };
+  const Json* ae = root.get("config")->get("autoencoder_config");
+  const Json* nnAe = ae ? ae->get("nn_ae") : nullptr;
+  const Json* dec = nnAe ? nnAe->get("decoder") : nullptr;
+  if (!dec) { fprintf(stderr, "%s has no decoder config\n", configPath.c_str()); return 1; }
   Config cfg;
   cfg.featsSeq = strings(nn->get("feats_seq"));
   cfg.featsCondSeq = strings(nn->get("feats_cond_seq"));
   cfg.featsPairRepr = strings(nn->get("feats_pair_repr"));
   cfg.featsPairCond = strings(nn->get("feats_pair_cond"));
-  cfg.seqSepDim = (int)num("seq_sep_dim", 64);
-  cfg.xtPairDistDim = (int)num("xt_pair_dist_dim", 30);
+  cfg.seqSepDim = cfgInt(nn, "seq_sep_dim", 64, 1, 100000);
+  cfg.xtPairDistDim = cfgInt(nn, "xt_pair_dist_dim", 30, 3, 100000);
   cfg.xtPairDistMin = num("xt_pair_dist_min", 0.1);
   cfg.xtPairDistMax = num("xt_pair_dist_max", 3.0);
+  if (!std::isfinite(cfg.xtPairDistMin) || !std::isfinite(cfg.xtPairDistMax)) {
+    fprintf(stderr, "%s: xt_pair_dist_min/max must be finite\n", configPath.c_str());
+    return 1;
+  }
+  cfg.tEmbDim = cfgInt(nn, "t_emb_dim", 256, 4, 16384);
+  if (cfg.tEmbDim % 2 != 0) {
+    fprintf(stderr, "%s: config 't_emb_dim' must be even\n", configPath.c_str());
+    return 1;
+  }
+  auto cfgBool = [](const Json* o, const char* k, bool fallback) {
+    const Json* v = o ? o->get(k) : nullptr;
+    if (!v || Json::absent(v)) return fallback;
+    if (v->kind == Json::Bool) return v->b;
+    if (v->isNumber()) return v->n != 0.0;
+    return fallback;
+  };
+  cfg.noiseAlignChirality = cfgBool(nn, "noise_align_chirality", false);
+  cfg.noiseAlignChiralityTranslate = cfgBool(nn, "noise_align_chirality_translate", false);
+  if (const Json* rc = nn->get("recycle"); rc && rc->isObject()) {
+    int gradDepth = 1;
+    if (const Json* gr = rc->get("grad"); gr && gr->isString()) {
+      if (gr->s == "last2") gradDepth = 2;
+      else if (gr->s == "all") gradDepth = cfgInt(rc, "training_max_recycles", 1, 1, 1024);
+    }
+    cfg.recycleDim = cfgInt(rc, "conditioning_dim", gradDepth, 1, 1024);
+  }
+  cfg.latentZDim = cfgInt(nnAe, "latent_z_dim", 32, 1, 4096);
 
   // The job. `--length=N` is one unconditioned segment, the shape the exporter's own flag makes.
   string contig;
@@ -2050,7 +2142,11 @@ int run(int argc, char** argv) try {
     }
     if (!Json::absent(spec.get("contig"))) contig = spec.get("contig")->s;
     if (const Json* v = spec.get("nsteps"); !Json::absent(v)) {
-      if (!(v->n >= 1 && v->n <= 100000)) { fprintf(stderr, "nsteps must be a number from 1 to 100000\n"); return 1; }
+      if (!v->isNumber() || !std::isfinite(v->n) || v->n != std::floor(v->n) ||
+          !(v->n >= 1 && v->n <= 100000)) {
+        fprintf(stderr, "nsteps must be an integer from 1 to 100000\n");
+        return 1;
+      }
       nsteps = (int)v->n;
     }
     for (const char* k : {"recycleSchedule", "recycle_schedule"}) {
@@ -2150,12 +2246,18 @@ int run(int argc, char** argv) try {
         double tail = m.schedule.tailSteps, mult = m.schedule.tailMult;
         num(sc, "tail_steps", tail);
         num(sc, "tail_step_multiplier", mult);
-        if (tail != 0 && (mult != std::floor(mult) || mult < 2)) {
+        if (!std::isfinite(tail) || !std::isfinite(mult) ||
+            tail != std::floor(tail) || mult != std::floor(mult) ||
+            tail < 0.0 || mult < 0.0 || tail > 1e6 || mult > 1e6) {
+          fprintf(stderr, "tail_steps and tail_step_multiplier must be finite non-negative integers <= 1000000\n");
+          return 1;
+        }
+        if (tail != 0.0 && mult < 2.0) {
           fprintf(stderr, "tail_step_multiplier must be an integer >= 2\n");
           return 1;
         }
-        if (tail != 0 && !(tail >= 1)) { fprintf(stderr, "tail_steps must be positive\n"); return 1; }
-        if (tail * mult > 1e9) { fprintf(stderr, "tail_steps or tail_step_multiplier is too large\n"); return 1; }
+        if (tail != 0.0 && tail < 1.0) { fprintf(stderr, "tail_steps must be positive\n"); return 1; }
+        if (tail * mult > 1e7) { fprintf(stderr, "tail_steps or tail_step_multiplier is too large\n"); return 1; }
         m.schedule.tailSteps = (int)tail;
         m.schedule.tailMult = (int)mult;
         const Json* gt = mj->get("gt");
@@ -2207,7 +2309,7 @@ int run(int argc, char** argv) try {
               const Json* grp = e.get("group");
               if (grp && !Json::absent(grp)) {
                 entry.hasGroup = true;
-                entry.group = grp->isString() ? grp->s : std::to_string((long long)grp->n);
+                entry.group = rfd4p::yaml::keyText(*grp);
               }
               entries.push_back(entry);
             }
@@ -2358,6 +2460,14 @@ int run(int argc, char** argv) try {
     }
   }
   const int n = b.n;
+  if (n <= 0) {
+    fprintf(stderr, "empty batch (0 tokens)\n");
+    return 1;
+  }
+  if (step < 0 || step >= nsteps) {
+    fprintf(stderr, "--step=%d out of range [0, %d)\n", step, nsteps);
+    return 1;
+  }
 
   // The sampler's first step, exactly as the exporter reaches it.
   const Schedule schedBb = rfd4p::buildSchedule(sampler.m[0], nsteps),
@@ -2365,7 +2475,8 @@ int run(int argc, char** argv) try {
   const double tBb = (float)schedBb.ts[step], tLl = (float)schedLl.ts[step];
   Rng rng((uint64_t)seed);
   const Emit emit = emitMasks(b);
-  vector<float> xBb((size_t)n * 3), xLl((size_t)n * 32);
+  const int zDim = cfg.latentZDim;
+  vector<float> xBb((size_t)n * 3), xLl((size_t)n * zDim);
   rng.randn(xBb.data(), xBb.size());
   {
     double mean[3] = {0, 0, 0};
@@ -2406,26 +2517,36 @@ int run(int argc, char** argv) try {
     }
     rng.randn(xLl.data(), xLl.size());
     for (int i = 0; i < n; ++i) {
-      if (!emit.ll[i]) for (int k = 0; k < 32; ++k) xLl[(size_t)i * 32 + k] = 0.f;
+      if (!emit.ll[i]) for (int k = 0; k < zDim; ++k) xLl[(size_t)i * zDim + k] = 0.f;
     }
   }
 
-  const std::set<string> wantedWeights = {
-      "w/nn.init_repr_factory.feat_creators.2.embedding.weight",
-      "w/nn.init_repr_factory.feat_creators.7.ss_embedding.weight",
-      "w/nn.init_repr_factory.feat_creators.16.embedding.weight",
-      "w/nn.init_repr_factory.feat_creators.17.embedding.weight",
-      "w/nn.cond_factory.feat_creators.2.embedding_C.weight",
-      "w/nn.cond_factory.feat_creators.2.embedding_A.weight",
-      "w/nn.cond_factory.feat_creators.2.embedding_T.weight",
-  };
+  std::set<string> wantedWeights;
+  for (size_t idx = 0; idx < cfg.featsSeq.size(); ++idx) {
+    const string& f = cfg.featsSeq[idx];
+    const string pre = "w/nn.init_repr_factory.feat_creators." + std::to_string(idx);
+    if (f == "token_type" || f == "atom_charge" || f == "atomic_element")
+      wantedWeights.insert(pre + ".embedding.weight");
+    else if (f == "secondary_structure")
+      wantedWeights.insert(pre + ".ss_embedding.weight");
+  }
+  for (size_t idx = 0; idx < cfg.featsCondSeq.size(); ++idx) {
+    if (cfg.featsCondSeq[idx] == "cath_code") {
+      const string pre = "w/nn.cond_factory.feat_creators." + std::to_string(idx);
+      wantedWeights.insert(pre + ".embedding_C.weight");
+      wantedWeights.insert(pre + ".embedding_A.weight");
+      wantedWeights.insert(pre + ".embedding_T.weight");
+    }
+  }
   Weights w;
-  if (!int8Dir.empty()) {
-    std::set<string> bare;
-    for (const string& k : wantedWeights) bare.insert(k.substr(2));   // drop the `w/`
-    w = readBlobWeights(int8Dir, bare);
-  } else {
-    w = readWeights(weightsDir, wantedWeights);
+  if (!wantedWeights.empty()) {
+    if (!int8Dir.empty()) {
+      std::set<string> bare;
+      for (const string& k : wantedWeights) bare.insert(k.substr(2));   // drop the `w/`
+      w = readBlobWeights(int8Dir, bare);
+    } else {
+      w = readWeights(weightsDir, wantedWeights);
+    }
   }
 
   int seqDim = 0, condDim = 0, pairDim = 0;
@@ -2442,7 +2563,7 @@ int run(int argc, char** argv) try {
     // One stream, consumed exactly as `sample_noise` then the step loop do: the backbone, its
     // per-molecule offsets, the latents, then a permutation at the top of every step.
     Rng gp((uint64_t)seed);
-    vector<float> skip((size_t)std::max<size_t>(n * 32, 3));
+    vector<float> skip((size_t)std::max<size_t>((size_t)n * zDim, 3));
     gp.randn(skip.data(), (size_t)n * 3);
     vector<int> mgroups;
     for (int i = 0; i < n; ++i) {
@@ -2452,7 +2573,7 @@ int run(int argc, char** argv) try {
       }
     }
     for (size_t k = 0; k < mgroups.size(); ++k) gp.randn(skip.data(), 3);
-    gp.randn(skip.data(), (size_t)n * 32);
+    gp.randn(skip.data(), (size_t)n * zDim);
     for (int s2 = 0; s2 < nsteps; ++s2) {
       const vector<int> perm = gp.randperm((int)crdUniq.size());
       crdPerm.insert(crdPerm.end(), perm.begin(), perm.end());
@@ -2460,7 +2581,7 @@ int run(int argc, char** argv) try {
         const Schedule& sc = dm ? schedLl : schedBb;
         const double t2 = dm ? (float)schedLl.ts[s2] : (float)schedBb.ts[s2];
         if (rfd4p::isStochastic(t2, sc.step)) {
-          vector<float> tmp((size_t)n * (dm ? 32 : 3));
+          vector<float> tmp((size_t)n * (dm ? zDim : 3));
           gp.randn(tmp.data(), tmp.size());
         }
       }
@@ -2472,36 +2593,159 @@ int run(int argc, char** argv) try {
                                                                 crdPerm.begin() + crdUniq.size()));
   const vector<float> cond0 = condFeatures(b, cfg, w, tBb, tLl, -1, condDim);
   const vector<float> cond1 = condFeatures(b, cfg, w, tBb, tLl, 1, condDim);
+  int recycleCondOff = -1;
+  {
+    int off = 0;
+    for (const string& f : cfg.featsCondSeq) {
+      if (f == "recycle_remaining") { recycleCondOff = off; break; }
+      if (f == "time_emb_bb_ca" || f == "time_emb_local_latents") off += cfg.tEmbDim;
+      else if (f == "cath_code") off += 96;
+    }
+  }
+  const bool hasRecycleRemaining = recycleCondOff >= 0;
+  const bool emitRecycleBuckets = hasRecycleRemaining && cfg.recycleDim >= 1;
+  vector<vector<float>> condRem;
+  if (emitRecycleBuckets) {
+    condRem.resize((size_t)cfg.recycleDim);
+    for (int k = 0; k < cfg.recycleDim; ++k) {
+      if (k == 1) continue;
+      int dK = 0;
+      condRem[(size_t)k] = condFeatures(b, cfg, w, tBb, tLl, k, dK);
+    }
+  }
   const vector<float> pair = pairFeatures(b, cfg, xBb, false, pairDim);
   const vector<float> pairCond = pairCondFeatures(cfg, tBb, tLl);
 
-  // The decoder's shape, which the port sizes itself from; it lives beside the trunk's in the
-  // bundle's config and is written here because the input directory is where the port looks.
-  const Json* ae = root.get("config")->get("autoencoder_config");
-  const Json* nnAe = ae ? ae->get("nn_ae") : nullptr;
-  const Json* dec = nnAe ? nnAe->get("decoder") : nullptr;
-  if (!dec) { fprintf(stderr, "%s has no decoder config\n", configPath.c_str()); return 1; }
-  auto decNum = [&](const Json* o, const char* k, double fallback) {
-    const Json* v = o ? o->get(k) : nullptr;
-    return v && v->isNumber() ? v->n : fallback;
-  };
+  // Validate all decoder, partial-run, and encoder config dimensions BEFORE opening/truncating any output files.
+  const int decLayers = cfgInt(dec, "nlayers", 12, 1, 1024);
+  const int decTokenDim = cfgInt(dec, "token_dim", 768, 1, 65536);
+  const int decCondDim = cfgInt(dec, "dim_cond", 128, 1, 65536);
+  const int decHeads = cfgInt(dec, "nheads", 12, 1, 1024);
+  const int decTtDim = cfgInt(dec, "token_type_emb_dim", 32, 1, 65536);
+  const int decNResTypes = cfgInt(dec, "n_residue_types", 147, 1, 65536);
+  const int decSeqEmbDim = cfgInt(dec, "seq_emb_dim", decNResTypes, 1, 65536);
+  const int decSeqDim = cfgInt(dec, "cond_residue_type_emb_dim", decSeqEmbDim, 1, 65536);
+  const int decLatentDim = cfgInt(dec, "latent_z_dim", cfg.latentZDim, 1, 4096);
+  int decFeatDim = 3 + decLatentDim + decTtDim + decSeqDim;
+  if (const Json* df = dec ? dec->get("feats_seq") : nullptr; df && !Json::absent(df)) {
+    if (!df->isArray() || df->a.empty()) {
+      fprintf(stderr, "%s: decoder.feats_seq must be a non-empty array of strings\n", configPath.c_str());
+      return 1;
+    }
+    int sum = 0;
+    for (const Json& fj : df->a) {
+      if (!fj.isString()) {
+        fprintf(stderr, "%s: decoder.feats_seq entries must be strings\n", configPath.c_str());
+        return 1;
+      }
+      const string& f = fj.s;
+      if (f == "ca_coors_nm" || f == "xt_bb_ca") sum += 3;
+      else if (f == "z_latent_seq" || f == "xt_local_latents") sum += decLatentDim;
+      else if (f == "token_type") sum += decTtDim;
+      else if (f == "cond_residue_type") sum += decSeqDim;
+      else {
+        fprintf(stderr, "%s: unknown decoder.feats_seq entry '%s'\n", configPath.c_str(), f.c_str());
+        return 1;
+      }
+    }
+    decFeatDim = sum;
+  }
+
+  rfd4p::PartialT partialT{};
+  bool isPartial = false, inverseFolding = false, partialFrac = false;
+  int encLayers = 0, encTokenDim = 0, encCondDim = 0, encHeads = 0;
+  int encTtDim = 32, encElDim = 8, encChargeDim = 16, encWidth = 0;
+  std::map<string, int> encOffset, encCreator;
+  int baseNsteps = nsteps, steps = nsteps, fullNsteps = 0;
+  vector<int> depths;
+  Schedule genBb{}, genLl{};
+  if (generate) {
+    partialT = rfd4p::resolvePartialT(partialReq, nsteps, sampler);
+    isPartial = partialT.set;
+    inverseFolding = partialReq.inverseFolding;
+    partialFrac = isPartial && !inverseFolding && !std::isnan(partialReq.fraction);
+    if (isPartial && inputPath.empty()) {
+      fprintf(stderr, "partial diffusion and inverse folding start from a structure, and this job "
+                      "names no input\n");
+      return 1;
+    }
+    baseNsteps = nsteps;
+    steps = partialFrac ? rfd4p::partialStepCount(partialReq.fraction, baseNsteps) : baseNsteps;
+    fullNsteps = partialFrac ? baseNsteps : 0;
+    genBb = isPartial ? rfd4p::partialSchedule(0, partialT.bbCa, steps, fullNsteps, sampler)
+                      : rfd4p::buildSchedule(sampler.m[0], steps);
+    genLl = isPartial ? rfd4p::partialSchedule(1, partialT.localLatents, steps, fullNsteps, sampler)
+                      : rfd4p::buildSchedule(sampler.m[1], steps);
+  }
+  // Validate recycle_schedule and any present encoder config unconditionally BEFORE opening output Dir files.
+  depths = recycleDepths(recycleSchedule, steps, baseNsteps);
+  const Json* enc = nnAe ? nnAe->get("encoder") : nullptr;
+  if (isPartial && (!enc || Json::absent(enc))) {
+    fprintf(stderr, "%s has no encoder config\n", configPath.c_str());
+    return 1;
+  }
+  if (enc && !Json::absent(enc)) {
+    if (!enc->isObject()) {
+      fprintf(stderr, "%s: encoder config must be an object\n", configPath.c_str());
+      return 1;
+    }
+    encLayers = cfgInt(enc, "nlayers", 0, 0, 1024);
+    encTokenDim = cfgInt(enc, "token_dim", 0, 0, 65536);
+    encCondDim = cfgInt(enc, "dim_cond", 0, 0, 65536);
+    encHeads = cfgInt(enc, "nheads", 12, 1, 1024);
+    encTtDim = cfgInt(enc, "token_type_emb_dim", 32, 1, 65536);
+    encElDim = cfgInt(enc, "element_emb_dim", 8, 1, 65536);
+    encChargeDim = cfgInt(enc, "charge_emb_dim", 16, 1, 65536);
+    int idx = 0;
+    const Json* feats = enc->get("feats_seq");
+    if (feats && !Json::absent(feats)) {
+      if (!feats->isArray()) {
+        fprintf(stderr, "%s: encoder.feats_seq must be an array of strings\n", configPath.c_str());
+        return 1;
+      }
+      for (const Json& fj : feats->a) {
+        if (!fj.isString()) {
+          fprintf(stderr, "%s: encoder.feats_seq entries must be strings\n", configPath.c_str());
+          return 1;
+        }
+        const string& f = fj.s;
+        int d = -1;
+        if (f == "token_type") d = encTtDim;
+        else if (f == "x1_a37coors_nm" || f == "x1_a37coors_nm_rel") d = 37 * 4;
+        else if (f == "chain_idx_seq") d = 1;
+        else if (f == "incident_bond_type_counts") d = 37 * 10;
+        else if (f == "atom37_element_charge_embedding") d = 37 * (encElDim + encChargeDim);
+        else { fprintf(stderr, "encoder feature '%s' not implemented\n", f.c_str()); return 1; }
+        encOffset[f] = encWidth;
+        encCreator[f] = idx++;
+        encWidth += d;
+      }
+    }
+  }
 
   Dir dir(out);
   dir.meta("n", n);
   dir.meta("nRecycle", 1);
+  dir.meta("recycleDim", cfg.recycleDim);
+  if (hasRecycleRemaining) dir.meta("recycleCondOff", recycleCondOff);
   dir.meta("seqFeatDim", seqDim);
   dir.meta("condFeatDim", condDim);
   dir.meta("pairFeatDim", pairDim);
   dir.meta("pairCondFeatDim", (double)pairCond.size());
-  dir.meta("decLayers", decNum(dec, "nlayers", 12));
-  dir.meta("decTokenDim", decNum(dec, "token_dim", 768));
-  dir.meta("decCondDim", decNum(dec, "dim_cond", 128));
-  dir.meta("decHeads", decNum(dec, "nheads", 12));
-  dir.meta("decFeatDim", 3 + decNum(nnAe, "latent_z_dim", 32) + 32 +
-                             decNum(dec, "n_residue_types", 147));
+  dir.meta("decLayers", decLayers);
+  dir.meta("decTokenDim", decTokenDim);
+  dir.meta("decCondDim", decCondDim);
+  dir.meta("decHeads", decHeads);
+  dir.meta("decFeatDim", decFeatDim);
   dir.tensor("in/seq", seq);
   dir.tensor("in/cond0", cond0);
   dir.tensor("in/cond1", cond1);
+  if (emitRecycleBuckets) {
+    for (int k = 0; k < cfg.recycleDim; ++k) {
+      dir.tensor("in/condRem" + std::to_string(k), k == 1 ? cond1 : condRem[(size_t)k]);
+    }
+    dir.tensor("in/condLast", condRem[0]);
+  }
   dir.tensor("in/pair", pair);
   dir.tensor("in/pairCond", pairCond);
   {
@@ -2528,44 +2772,11 @@ int run(int argc, char** argv) try {
   if (!generate) return 0;
   const string gen = out + "-gen";
   Dir g(gen);
-  // 🔴 A PARTIAL RUN'S STEP COUNT, SCHEDULE AND RECYCLE DEPTHS ARE ALL DIFFERENT, derived exactly
-  // as `export_input.mjs` and `generateRfd4pCpu` derive them. A fraction runs `round(frac *
-  // nsteps)` steps off the TAIL of the full schedule; explicit start times expand a schedule
-  // until its tail starts there; inverse folding runs the whole schedule from t = 0 against a
-  // backbone resampled at every step. The depths are always the tail of the BASE run's.
-  const rfd4p::PartialT partialT = rfd4p::resolvePartialT(partialReq, nsteps, sampler);
-  const bool isPartial = partialT.set, inverseFolding = partialReq.inverseFolding;
-  const bool partialFrac = isPartial && !inverseFolding && !std::isnan(partialReq.fraction);
-  if (isPartial && inputPath.empty()) {
-    fprintf(stderr, "partial diffusion and inverse folding start from a structure, and this job "
-                    "names no input\n");
-    return 1;
-  }
   // 🔴 AND THE ENCODER'S INPUTS, BECAUSE A PARTIAL RUN'S CLEAN LATENTS ARE THE ENCODER'S OUTPUT.
   // Only `export_input.mjs --encoder` wrote these, so partial diffusion and inverse folding needed
   // Node however the rest of the job was featurised. The same tensors and the same offsets,
   // derived from the encoder's own `feats_seq` rather than typed in.
   if (isPartial) {
-    const Json* enc = nnAe ? nnAe->get("encoder") : nullptr;
-    if (!enc) { fprintf(stderr, "%s has no encoder config\n", configPath.c_str()); return 1; }
-    const int ttDim = (int)decNum(enc, "token_type_emb_dim", 32);
-    const int chargeDim = (int)decNum(enc, "charge_emb_dim", 16);
-    std::map<string, int> offset, creator;
-    int width = 0, idx = 0;
-    const Json* feats = enc->get("feats_seq");
-    for (const Json& fj : feats ? feats->a : vector<Json>{}) {
-      const string& f = fj.s;
-      int d = -1;
-      if (f == "token_type") d = ttDim;
-      else if (f == "x1_a37coors_nm" || f == "x1_a37coors_nm_rel") d = 37 * 4;
-      else if (f == "chain_idx_seq") d = 1;
-      else if (f == "incident_bond_type_counts") d = 37 * 10;
-      else if (f == "atom37_element_charge_embedding") d = 37 * (8 + chargeDim);
-      else { fprintf(stderr, "encoder feature '%s' not implemented\n", f.c_str()); return 1; }
-      offset[f] = width;
-      creator[f] = idx++;
-      width += d;
-    }
     auto at = [](const std::map<string, int>& m, const char* k) {
       const auto it = m.find(k);
       return it == m.end() ? -1 : it->second;
@@ -2584,37 +2795,32 @@ int run(int argc, char** argv) try {
     e.tensor("e/chainIid", chainIid);
     e.tensor("e/bondCounts", bondCounts);
     e.tensor("e/emit", aeEmit);
-    e.meta("encLayers", decNum(enc, "nlayers", 0));
-    e.meta("encTokenDim", decNum(enc, "token_dim", 0));
-    e.meta("encCondDim", decNum(enc, "dim_cond", 0));
-    e.meta("encHeads", decNum(enc, "nheads", 0));
-    e.meta("encFeatDim", width);
-    e.meta("encTtDim", ttDim);
-    e.meta("encChargeDim", chargeDim);
-    e.meta("encOffAbs", at(offset, "x1_a37coors_nm"));
-    e.meta("encOffRel", at(offset, "x1_a37coors_nm_rel"));
-    e.meta("encOffChain", at(offset, "chain_idx_seq"));
-    e.meta("encOffBonds", at(offset, "incident_bond_type_counts"));
-    e.meta("encOffElCh", at(offset, "atom37_element_charge_embedding"));
-    e.meta("encTtCreator", at(creator, "token_type"));
-    e.meta("encElChCreator", at(creator, "atom37_element_charge_embedding"));
+    e.meta("encLayers", encLayers);
+    e.meta("encTokenDim", encTokenDim);
+    e.meta("encCondDim", encCondDim);
+    e.meta("encHeads", encHeads);
+    e.meta("encFeatDim", encWidth);
+    e.meta("encTtDim", encTtDim);
+    e.meta("elDim", encElDim);
+    e.meta("encChargeDim", encChargeDim);
+    e.meta("encOffAbs", at(encOffset, "x1_a37coors_nm"));
+    e.meta("encOffRel", at(encOffset, "x1_a37coors_nm_rel"));
+    e.meta("encOffChain", at(encOffset, "chain_idx_seq"));
+    e.meta("encOffBonds", at(encOffset, "incident_bond_type_counts"));
+    e.meta("encOffElCh", at(encOffset, "atom37_element_charge_embedding"));
+    e.meta("encTtCreator", at(encCreator, "token_type"));
+    e.meta("encElChCreator", at(encCreator, "atom37_element_charge_embedding"));
     e.ints("e/element", b.groundTruthElement);
     e.ints("e/charge", b.charge);
     e.close();
-    printf("%s-enc: %d encoder columns\n", out.c_str(), width);
+    printf("%s-enc: %d encoder columns\n", out.c_str(), encWidth);
   }
-  const int baseNsteps = nsteps;
-  const int steps = partialFrac ? rfd4p::partialStepCount(partialReq.fraction, baseNsteps) : baseNsteps;
-  const int fullNsteps = partialFrac ? baseNsteps : 0;
-  const vector<int> depths = recycleDepths(recycleSchedule, steps, baseNsteps);
-  const Schedule genBb = isPartial ? rfd4p::partialSchedule(0, partialT.bbCa, steps, fullNsteps, sampler)
-                                   : rfd4p::buildSchedule(sampler.m[0], steps);
-  const Schedule genLl = isPartial ? rfd4p::partialSchedule(1, partialT.localLatents, steps, fullNsteps, sampler)
-                                   : rfd4p::buildSchedule(sampler.m[1], steps);
 
   int pairNoDistDim = 0;
   const vector<float> pairNoDist = pairFeatures(b, cfg, xBb, true, pairNoDistDim);
   vector<float> condAll, cond1All, pairCondAll;
+  vector<vector<float>> condRemAll;
+  if (emitRecycleBuckets) condRemAll.resize((size_t)cfg.recycleDim);
   vector<int> stochastic;
   for (int s2 = 0; s2 < steps; ++s2) {
     const double t2Bb = (float)genBb.ts[s2], t2Ll = (float)genLl.ts[s2];
@@ -2624,6 +2830,14 @@ int run(int argc, char** argv) try {
     const vector<float> pc = pairCondFeatures(cfg, t2Bb, t2Ll);
     condAll.insert(condAll.end(), c0.begin(), c0.end());
     cond1All.insert(cond1All.end(), c1.begin(), c1.end());
+    if (emitRecycleBuckets) {
+      for (int k = 0; k < cfg.recycleDim; ++k) {
+        if (k == 1) continue;
+        int dK = 0;
+        const vector<float> cK = condFeatures(b, cfg, w, t2Bb, t2Ll, k, dK);
+        condRemAll[(size_t)k].insert(condRemAll[(size_t)k].end(), cK.begin(), cK.end());
+      }
+    }
     pairCondAll.insert(pairCondAll.end(), pc.begin(), pc.end());
     for (int dm = 0; dm < 2; ++dm) {
       const Schedule& sc = dm ? genLl : genBb;
@@ -2658,18 +2872,18 @@ int run(int argc, char** argv) try {
     // encoder's reparameterisation comes first of all, because the generator hands it the rng
     // before `corrupt_batch` touches it.
     if (isPartial) {
-      take((size_t)n * 32);              // encodeLatentsCpu's reparameterisation
-      take((size_t)n * 3);               // corrupt_batch: zero-COM backbone noise
-      take((size_t)n * 32);              // corrupt_batch: latent noise
+      take((size_t)n * zDim);              // encodeLatentsCpu's reparameterisation
+      take((size_t)n * 3);                 // corrupt_batch: zero-COM backbone noise
+      take((size_t)n * zDim);              // corrupt_batch: latent noise
       for (size_t k = 0; k < groups.size(); ++k) take(3);
       if (inverseFolding) {
-        take((size_t)n * 3);             // the target backbone at ts[0]
+        take((size_t)n * 3);               // the target backbone at ts[0]
         for (size_t k = 0; k < groups.size(); ++k) take(3);
       }
     } else {
       take((size_t)n * 3);
       for (size_t k = 0; k < groups.size(); ++k) take(3);
-      take((size_t)n * 32);
+      take((size_t)n * zDim);
     }
     // 🔴 THE LABEL PERMUTATION IS DRAWN AT THE TOP OF EACH STEP, BEFORE THAT STEP'S NOISE.
     // `trunkSeqFeatures` is built before the forward and before the modality updates, so its
@@ -2683,7 +2897,7 @@ int run(int argc, char** argv) try {
       const vector<int> perm = g2.randperm((int)crdUniq.size());
       genPerm.insert(genPerm.end(), perm.begin(), perm.end());
       for (int dm = 0; dm < 2; ++dm) {
-        if (stochastic[s2 * 2 + dm]) take((size_t)n * (dm ? 32 : 3));
+        if (stochastic[s2 * 2 + dm]) take((size_t)n * (dm ? zDim : 3));
       }
       // The resampled target comes AFTER both modalities have stepped, and not after the last
       // step, where the clean target is used as it is.
@@ -2762,12 +2976,12 @@ int run(int argc, char** argv) try {
       if (f == "chirality") chirOff = off;
       // (the other block that the sampler rewrites, where there are coordinate groups to permute)
       if (f == "coord_group_seq" && crdUniq.size() > 1) g.meta("crdOff", off);
-      off += seqFeatureDim(f);
+      off += seqFeatureDim(f, cfg.latentZDim);
     }
   }
   const int frameWidth = n ? (int)(b.chiralFrameAtoms.size() / ((size_t)n * 6)) : 0;
   int activeFrames = 0;
-  if (cfg.noiseAlignChirality && chirOff >= 0 && frameWidth > 0) {
+  if (cfg.noiseAlignChirality && chirOff >= 0 && frameWidth >= 2) {
     for (int ci = 0; ci < n; ++ci) {
       if (!b.paddingMask[ci]) continue;
       for (int s3 = 0; s3 < 6; ++s3) {
@@ -2777,8 +2991,11 @@ int run(int argc, char** argv) try {
   }
   const bool alignsChirality = activeFrames > 0;
   g.meta("alignChirality", alignsChirality ? 1 : 0);
+  g.meta("alignChiralityTranslate", alignsChirality && cfg.noiseAlignChiralityTranslate ? 1 : 0);
   g.meta("chirOff", alignsChirality ? chirOff : -1);
   g.meta("chiralFrameWidth", alignsChirality ? frameWidth : 0);
+  g.meta("recycleDim", cfg.recycleDim);
+  if (hasRecycleRemaining) g.meta("recycleCondOff", recycleCondOff);
   g.meta("partial", isPartial ? 1 : 0);
   g.meta("inverseFolding", inverseFolding ? 1 : 0);
   g.meta("partialTBb", partialT.bbCa);
@@ -2793,6 +3010,12 @@ int run(int argc, char** argv) try {
   g.tensor("g/pairNoDist", pairNoDist);
   g.tensor("g/cond", condAll);
   g.tensor("g/cond1", cond1All);
+  if (emitRecycleBuckets) {
+    for (int k = 0; k < cfg.recycleDim; ++k) {
+      g.tensor("g/condRem" + std::to_string(k), k == 1 ? cond1All : condRemAll[(size_t)k]);
+    }
+    g.tensor("g/condLast", condRemAll[0]);
+  }
   g.tensor("g/pairCond", pairCondAll);
   g.tensor("g/noise", noise);
   {
@@ -2846,17 +3069,20 @@ int run(int argc, char** argv) try {
     const string components = componentDefinitions(inputBlocks);
     if (!components.empty()) {
       FILE* f = fopen((gen + "/input-components.cif").c_str(), "w");
-      fwrite(components.data(), 1, components.size(), f);
-      fclose(f);
+      if (!f || fwrite(components.data(), 1, components.size(), f) != components.size() || fclose(f) != 0) {
+        fprintf(stderr, "cannot write %s/input-components.cif\n", gen.c_str());
+        return 1;
+      }
     }
   }
   {
     FILE* f = fopen((gen + "/names.txt").c_str(), "w");
+    if (!f) { fprintf(stderr, "cannot write %s/names.txt\n", gen.c_str()); return 1; }
     for (int a = 0; a < 37; ++a) fprintf(f, a ? " %s" : "%s", tables::ATOM37_NAMES[a]);
     fprintf(f, "\n");
     for (int t = 0; t < tables::N_TOKENS; ++t) fprintf(f, t ? " %s" : "%s", tables::TOKENS[t]);
     fprintf(f, "\n");
-    fclose(f);
+    if (fclose(f) != 0) { fprintf(stderr, "cannot close %s/names.txt\n", gen.c_str()); return 1; }
   }
   printf("%s: %d steps, %.1f MB\n", gen.c_str(), steps, g.offset * 4 / 1e6);
   return 0;
@@ -2869,5 +3095,12 @@ int run(int argc, char** argv) try {
 }  // namespace rfd4p
 
 #ifndef RFD4P_FEATURISE_NO_MAIN
-int main(int argc, char** argv) { return rfd4p::featurise::run(argc, argv); }
+int main(int argc, char** argv) {
+  try {
+    return rfd4p::featurise::run(argc, argv);
+  } catch (const std::exception& e) {
+    fprintf(stderr, "error: %s\n", e.what());
+    return 1;
+  }
+}
 #endif
