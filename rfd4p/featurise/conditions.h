@@ -9,6 +9,7 @@
 #pragma once
 #include "atoms.h"
 #include "selection.h"
+#include <charconv>
 
 namespace rfd4p {
 namespace conditions {
@@ -331,13 +332,19 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
         } else if (dtype == "enum") {
           if (!a.ann.ints.count(full)) a.ann.ints[full].assign(n, (int)fallback);
           int enumVal = 0;
-          bool numeric = !value.empty();
-          for (size_t k = (value[0] == '-' ? 1u : 0u); k < value.size(); ++k) {
+          const size_t start = (!value.empty() && value[0] == '-') ? 1u : 0u;
+          bool numeric = start < value.size();
+          for (size_t k = start; k < value.size(); ++k) {
             if (!isdigit((unsigned char)value[k])) { numeric = false; break; }
           }
           if (numeric) {
             // `coerce_enum_value`: an integer must BE a member's value.
-            enumVal = atoi(value.c_str());
+            auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), enumVal);
+            if (ec != std::errc{} || ptr != value.data() + value.size()) {
+              fprintf(stderr, "Invalid enum value %s for %s\n", value.c_str(),
+                      annotationName.c_str());
+              exit(1);
+            }
             auto members = tables::CONDITION_ENUMS.find(enumName);
             bool member = false;
             if (members != tables::CONDITION_ENUMS.end()) {
@@ -367,16 +374,19 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
         } else if (dtype == "centroid") {
           if (!a.ann.floats.count(full)) a.ann.floats[full].assign(n * 3, NAN);
           vector<double> parts;
+          bool ok = true;
           for (const string& p : selection::splitTopLevel(value, ',')) {
-            parts.push_back(atof(selection::trim(p).c_str()));
+            const string t = selection::trim(p);
+            char* end = nullptr;
+            const double v = strtod(t.c_str(), &end);
+            if (t.empty() || !end || *end != '\0' || !std::isfinite(v)) ok = false;
+            parts.push_back(v);
           }
           // 🔴 EXACTLY THREE, AS UPSTREAM'S `parse_centroid_value` REQUIRES. Fewer was refused
           // here as a deliberate divergence from the page, which stored `slice(0, 3)` - two
           // numbers as a two-element "point" - and more were truncated on both sides. Upstream
           // refuses anything but three, and now so do both ports.
-          bool finite = true;
-          for (const double v : parts) finite = finite && std::isfinite(v);
-          if (parts.size() != 3 || !finite) {
+          if (parts.size() != 3 || !ok) {
             fprintf(stderr, "ChainCentroid value must have exactly 3 components (x, y, z), got "
                             "'%s'.\n", value.c_str());
             exit(1);
