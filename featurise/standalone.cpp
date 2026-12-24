@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <chrono>
 #include <fstream>
+#include <mutex>
 #include "run_defaults.h"
 #include "standalone.h"
 #include "standalone_api.h"
@@ -662,7 +663,14 @@ static const PortSpec& portSpec(const std::string& port) {
   return port == "af3" ? AF3 : port == "af2" ? AF2 : port == "bioemu2" ? BIOEMU2 : EF2;
 }
 
+// each line's input directory, made when its featurisation starts and removed once its fold is reported (empty until
+// then); the server's last. Read by the featuriser's thread, the reporter and the exit, hence the lock
 static std::vector<std::string> BATCH_DIRS;
+static std::mutex BATCH_DIRS_MU;
+static std::atomic<size_t> BATCH_RELEASED{0};   // lines reported and their directories removed
+// lines featurised and not yet reported at most - the one folding and the next ones ready, so each line's featurisation
+// still overlaps the folds before it while /dev/shm holds a few lines' features, not the whole batch's
+static constexpr size_t BATCH_AHEAD = 3;
 static std::atomic<int> BATCH_FAILED{0};
 static std::atomic<bool> BATCH_REPORTED{false};
 static const std::set<std::string>& readsInput(const std::string& port);
@@ -725,6 +733,11 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   if (!run.args.option("prepared").empty())     // (the command's input flags reach every line: one file for all of them)
     throw std::runtime_error("--prepared names one file and --batch folds many: put it on the CIF line it belongs to");
   if (!run.args.option("out").empty()) throw std::runtime_error("--batch names each fold's output on its line: no --out");
+  // (a fold's frames are files of fixed names in one folder: the command's would be every line's, each fold writing over
+  // the last - and the server the command's flags start forgets it at each job, so it was ignored in silence)
+  if (!run.args.option("frames").empty())
+    throw std::runtime_error("--frames on --batch would stream every line's fold into one folder: put --frames=<dir> on the "
+                             "lines it is for, a folder each");
   std::ifstream file(run.args.option("batch"));
   if (!file) throw std::runtime_error("cannot read " + run.args.option("batch"));
   struct Line { std::string out; std::vector<std::string> feat, job; bool cif = false; int number = 0; };   // (number: its line in the file)
@@ -776,8 +789,8 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   BATCH_REPORTED = false;
   const std::string serve = tempDir();
   fetch::makeDirs(serve);
-  for (size_t k = 0; k < lines.size(); ++k) BATCH_DIRS.push_back(tempDir());
-  BATCH_DIRS.push_back(serve);
+  BATCH_RELEASED = 0;
+  { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS.assign(lines.size(), ""); BATCH_DIRS.push_back(serve); }
   // (the server sends each job's output to the job's log, through file descriptor 1: the logs are printed through a
   // copy of it taken now)
   FILE* console = fdopen(dup(1), "w");
@@ -788,7 +801,8 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       fprintf(stderr, "Error: the fold stopped before every line of the batch was folded\n");
       fflush(stdout); fflush(stderr); _exit(1);
     }
-    for (auto& d : BATCH_DIRS) if (system(("rm -rf " + search::shellQuote(d.substr(0, d.rfind('/')))).c_str())) {}
+    std::lock_guard<std::mutex> hold(BATCH_DIRS_MU);
+    for (auto& d : BATCH_DIRS) if (!d.empty() && system(("rm -rf " + search::shellQuote(d.substr(0, d.rfind('/')))).c_str())) {}
     if (BATCH_FAILED) { fflush(stdout); fflush(stderr); _exit(1); }
   });
   const std::string model = run.model;
@@ -814,22 +828,38 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
           if (fetch::exists(base + ".skipped")) break;
           usleep(2000);
         }
-        if (fetch::exists(base + ".skipped")) { unlink((base + ".skipped").c_str()); continue; }
+        // 🔴 EACH LINE'S INPUT IS REMOVED ONCE ITS FOLD IS REPORTED, NOT AT THE END: the batch kept every line's features
+        // in /dev/shm until it exited - ~10 MB a line, a ligand screen of thousands filling it (reported by Anthropic) -
+        // and the featuriser ran as far ahead of the folds as it liked (BATCH_AHEAD now). Nothing reads a line's
+        // directory after this: the server is done with it (its .done is written after the fold has unloaded it), and
+        // finalizeAll, the last reader, runs before this is called
+        const std::string dir = [&] { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); return BATCH_DIRS[k]; }();
+        auto release = [&] {
+          if (!dir.empty() && system(("rm -rf " + search::shellQuote(dir.substr(0, dir.rfind('/')))).c_str())) {}
+          { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS[k].clear(); }
+          ++BATCH_RELEASED;
+        };
+        if (fetch::exists(base + ".skipped")) { unlink((base + ".skipped").c_str()); release(); continue; }
         if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), console);
         const int code = atoi(readFile(base + ".done").c_str());
         if (code != 0) { fprintf(console, "Error (line %d, %s): the fold exited %d\n", lines[k].number, lines[k].out.c_str(), code); ++BATCH_FAILED; }
         else if (lines[k].cif) {
-          try { lf::input::finalizeAll(BATCH_DIRS[k] + "/job.json", lines[k].out, family, Args(lines[k].feat).option("physicality", "high_quality")); }
+          try { lf::input::finalizeAll(dir + "/job.json", lines[k].out, family, Args(lines[k].feat).option("physicality", "high_quality")); }
           catch (const std::exception& e) { fprintf(console, "Error (line %d, %s): %s\n", lines[k].number, lines[k].out.c_str(), e.what()); ++BATCH_FAILED; }
         }
         fflush(console);
         unlink((base + ".log").c_str()); unlink((base + ".done").c_str());
+        release();
       }
     });
     for (size_t k = 0; k < lines.size(); ++k) {
-      const std::string dir = BATCH_DIRS[k], base = jobPath(k);
+      while (k >= BATCH_RELEASED + BATCH_AHEAD) usleep(2000);
+      const std::string base = jobPath(k);
+      std::string dir;
       std::vector<std::string> job = lines[k].job;
       try {
+        dir = tempDir();
+        { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS[k] = dir; }
         const Args a(lines[k].feat);
         const std::vector<std::string> lineExtra = plus(extra, p.lineExtra(a));
         std::vector<std::string> flags = lines[k].feat;
@@ -868,6 +898,11 @@ static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>
   for (auto& f : run.list)
     if (inputFlags().count(flagName(f)))
       throw std::runtime_error("--serve takes no input (--" + flagName(f) + "): hand it jobs with cf-" + p.port + " --server=<dir> --job=...");
+  // (a server forgets its own --frames at each job, as it must: every job's frames in one folder would write over each
+  // other - so it is refused here rather than ignored)
+  if (!run.args.option("frames").empty())
+    throw std::runtime_error("--frames is a job's, not a server's (every job's in one folder would write over each other): "
+                             "give it to each job, cf-" + p.port + " --server=<dir> --frames=<dir>");
   const std::string dir = run.args.option("serve");
   fetch::makeDirs(dir);
   // (with what the server's own defaults need - a steered default sampler, its steering tables - since a client's command
@@ -878,6 +913,11 @@ static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>
     for (auto& f : run.list)
       if (flagName(f) == "recycles" || flagName(f) == "use-dropout" || flagName(f) == "seed")
         featuriser += f + "\n";
+  // AF3's --seed seeds its featuriser's conformers as well as the fold (af3_export.h conformerSeed): a server's --seed,
+  // which every job takes where it names none (af3.cu), reaches each job's featurisation too, as a cold fold's does
+  if (p.port == "af3")
+    for (auto& f : run.list)
+      if (flagName(f) == "seed") featuriser += f + "\n";
   for (auto& f : plus(extra, p.lineExtra(run.args))) featuriser += f + "\n";
   writeText(dir + "/featurise", featuriser);
   writeText(dir + "/port", p.port + "\n");

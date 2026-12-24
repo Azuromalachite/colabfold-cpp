@@ -26,7 +26,7 @@
 namespace lf {
 
 // Use this input's ids: the thread's chainNames() may still hold a previous fold. A ligand appended on
-// the command line takes its positional label even when a chain in the job already has that name.
+// the command line to a job takes the first label no job chain holds (appendChainIds).
 inline int affinityChainAsym(const std::string& chain, const std::vector<std::string>& ids, int polymers, int ligands) {
   int found = 0;
   for (int asym = 1; asym <= polymers + ligands; ++asym) {

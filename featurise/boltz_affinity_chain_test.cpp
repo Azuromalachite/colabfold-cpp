@@ -133,29 +133,34 @@ int main() {
   }
 
   const std::string smiles = "--smiles=CC(=O)[O-]";
+  // A ligand the command line appends to a job takes the first id no job chain holds (appendChainIds)
   writeJob(x);
-  check({job, smiles}, "B", 2, {0, 0});
+  check({job, smiles}, "A", 2, {0, 0});
+  reject({job, smiles}, "B", "unknown binder chain B");
   check({"--sequence=AG", smiles}, "B", 2, {0, 0});
   std::string sequence = "--sequence=A";
   for (int i = 1; i < 26; ++i) sequence += ":A";
   check({sequence, smiles}, "AA", 27, std::vector<float>(27));
   writeJob(x + b);
-  check({job, smiles}, "C", 3, {0, 1, 0});
+  check({job, smiles}, "A", 3, {0, 1, 0});
   check({job, smiles}, "B", 2, {0, 0, -1});
   writeJob(x + c);
-  reject({job, smiles}, "C", "ambiguous binder chain C");
+  check({job, smiles}, "A", 3, {0, -1, 0});
+  check({job, smiles}, "C", 2, {0, 0, -1});
   reject({job, smiles}, "B", "unknown binder chain B");
   writeJob(R"({"protein":{"id":"B","sequence":"AG"}})");
-  reject({job, smiles}, "B", "ambiguous binder chain B");
+  check({job, smiles}, "A", 2, {0, 0});
+  reject({job, smiles}, "B", "chain B is a polymer");
 
-  // An unnamed job ligand gets the first unused id, then CLI CCD and SMILES chains are positional.
+  // An unnamed job ligand gets the first unused id, and so do CLI CCD and SMILES chains after it.
   writeJob(x + R"(,{"ligand":{"smiles":"CC(=O)[O-]"}})");
   std::ofstream(dir / "ccd.cif") << "data_ZN\n_chem_comp.id ZN\n_chem_comp.type NON-POLYMER\nloop_\n"
       "_chem_comp_atom.atom_id\n_chem_comp_atom.type_symbol\n_chem_comp_atom.charge\nZN ZN 2\n#\n";
   const Flags extra{job, "--ccd=" + (dir / "ccd.cif").string(), "--ligands=ZN", smiles + "|[NH3+]CCC"};
   check(extra, "A", 2, {0, 0, 2, -1, 1});
-  check(extra, "C", 3, {0, -1, 2, -1, 1}, 1);
-  check(extra, "E", 5, {0, -1, 2, -1, 0});
+  check(extra, "B", 3, {0, -1, 2, -1, 1}, 1);
+  check(extra, "D", 5, {0, -1, 2, -1, 0});
+  reject(extra, "E", "unknown binder chain E");
 
   const std::string copies = R"(,{"ligand":{"id":["C","D"],"smiles":"CC(=O)[O-]"}})";
   writeJob(x + copies);

@@ -141,6 +141,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
   }
   for (auto& code : splitNonEmpty(args.option("ligands"), ',')) o.ligands.push_back(components.get(code));
+  appendChainIds(out.chainIds, splitNonEmpty(args.option("ligands"), ',').size() + splitNonEmpty(args.option("smiles"), '|').size());
   {
     std::vector<std::string> seen;
     for (auto& s : splitNonEmpty(args.option("smiles"), '|')) {

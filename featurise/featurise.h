@@ -1115,6 +1115,10 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     std::string where = "bond " + std::to_string(i + 1);
     const BondEnd &f = o.bonds[i].from, &t = o.bonds[i].to;
     const int from = tokenOfEndpoint(f, where + " from"), to = tokenOfEndpoint(t, where + " to");
+    // openbind0: OpenFold3 drops a bond to a metal before tokenising, and its token bonds join atomised tokens alone
+    // (cleanup.py filter_fully_atomized_bonds) - so a declared bond to a metal atom is no token bond, as the residue it
+    // names stays one token (above). Kept, it collapsed a calcium-bonded Asp onto itself (featurise.js)
+    if (o.atomizedBackboneBonds == 2 && ((isLigandEnd(f) && !nonMetal(f)) || (isLigandEnd(t) && !nonMetal(t)))) continue;
     // Sequence inputs leave backbone links implicit only at adjacent model positions.
     // Project only their neural bond features; retain the complete o.bonds graph.
     if (o.annotated && (o.declaredBondFeature || o.declaredPolymerBonds == 1) &&
