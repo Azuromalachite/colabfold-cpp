@@ -9,7 +9,9 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <regex>
 #include <set>
@@ -131,17 +133,29 @@ inline std::vector<std::pair<std::string, std::string>> readTarFiles(const std::
     std::string name = field(offset, 100), prefix = field(offset + 345, 155);
     std::string path = prefix.empty() ? name : prefix + "/" + name;
     std::string size8 = trimWs(field(offset + 124, 12));
-    double size = size8.empty() ? 0 : (double)std::strtoull(size8.c_str(), nullptr, 8);
-    size_t dataStart = offset + 512, dataEnd = dataStart + (size_t)size;
-    if (path.empty() || dataEnd > bytes.size()) throw std::runtime_error("MMseqs2 result contains a truncated tar entry");
+    uint64_t size = 0;
+    for (char c : size8) {
+      if (c < '0' || c > '7') throw std::runtime_error("MMseqs2 result contains an invalid tar entry size");
+      if (size > (UINT64_MAX - (uint64_t)(c - '0')) / 8)
+        throw std::runtime_error("MMseqs2 result contains an invalid tar entry size");
+      size = size * 8 + (uint64_t)(c - '0');
+    }
+    const size_t dataStart = offset + 512;
+    if (path.empty() || size > bytes.size() - dataStart)
+      throw std::runtime_error("MMseqs2 result contains a truncated tar entry");
+    const size_t entrySize = (size_t)size;
+    const size_t dataEnd = dataStart + entrySize;
     unsigned char type = (unsigned char)bytes[offset + 156];
     if (type == 0 || type == '0') {
       std::string clean = path.compare(0, 2, "./") == 0 ? path.substr(2) : path;
       bool replaced = false;
-      for (auto& f : files) if (f.first == clean) { f.second = bytes.substr(dataStart, dataEnd - dataStart); replaced = true; }
-      if (!replaced) files.push_back({clean, bytes.substr(dataStart, dataEnd - dataStart)});
+      for (auto& f : files) if (f.first == clean) { f.second = bytes.substr(dataStart, entrySize); replaced = true; }
+      if (!replaced) files.push_back({clean, bytes.substr(dataStart, entrySize)});
     }
-    offset = dataStart + (size_t)std::ceil(size / 512) * 512;
+    const size_t rem = entrySize % 512;
+    const size_t pad = rem ? 512 - rem : 0;
+    if (pad > bytes.size() - dataEnd) break;
+    offset = dataEnd + pad;
   }
   return files;
 }
@@ -186,7 +200,7 @@ inline Hits extractTemplateHits(const std::vector<std::pair<std::string, std::st
     if (!cur.empty()) parts.push_back(cur);
     if (parts.size() < 12) continue;
     double chainIndex = jsNumberOf(parts[0]) - 101;
-    if (!(std::isfinite(chainIndex) && std::floor(chainIndex) == chainIndex) || chainIndex < 0) continue;
+    if (!(std::isfinite(chainIndex) && std::floor(chainIndex) == chainIndex) || chainIndex < 0 || chainIndex > (double)INT_MAX) continue;
     std::string target = parts[1];
     size_t us = target.find('_');
     Hit h;

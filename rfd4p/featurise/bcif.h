@@ -6,6 +6,8 @@
 #include "cif.h"
 #include "../../featurise/zstd.h"
 #include <charconv>
+#include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -75,8 +77,17 @@ class Unpacker {
   }
 
  private:
+  static constexpr int MAX_DEPTH = 128;
+  struct DepthGuard {
+    int& d;
+    explicit DepthGuard(int& depth) : d(depth) {
+      if (++d > MAX_DEPTH) throw std::runtime_error("BinaryCIF: nesting depth limit exceeded");
+    }
+    ~DepthGuard() { --d; }
+  };
   const uint8_t* d_;
   size_t n_, p_ = 0;
+  int depth_ = 0;
   uint8_t byte() {
     if (p_ >= n_) throw std::runtime_error("BinaryCIF: truncated");
     return d_[p_++];
@@ -91,8 +102,14 @@ class Unpacker {
     Msg v; v.k = Msg::Str; v.s.assign((const char*)d_ + p_, len); p_ += len; return v;
   }
   Msg bin(uint64_t len) { Msg v = str(len); v.k = Msg::Bin; return v; }
-  Msg arr(uint64_t len) { Msg v; v.k = Msg::Arr; for (uint64_t i = 0; i < len; ++i) v.a.push_back(value()); return v; }
+  Msg arr(uint64_t len) {
+    DepthGuard guard(depth_);
+    Msg v; v.k = Msg::Arr;
+    for (uint64_t i = 0; i < len; ++i) v.a.push_back(value());
+    return v;
+  }
   Msg map(uint64_t len) {
+    DepthGuard guard(depth_);
     Msg v; v.k = Msg::Map;
     for (uint64_t i = 0; i < len; ++i) {
       Msg key = value();
@@ -154,7 +171,8 @@ inline double reqNum(const Msg& m, const char* key) {
 }
 
 /** Undo a column's encodings, last applied first (bcif.js `decode`). */
-inline Column decode(const Msg& data, const Msg& encodings) {
+inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
+  if (depth > 32) throw std::runtime_error("BinaryCIF: encoding nesting depth limit exceeded");
   if (encodings.k != Msg::Arr) throw std::runtime_error("BinaryCIF: encoding must be an array");
   Column v;
   bool raw = true;   // `data` still the packed bytes
@@ -165,7 +183,10 @@ inline Column decode(const Msg& data, const Msg& encodings) {
     const string kind = req(e, "kind", Msg::Str).s;
     auto num = [&](const char* key) { return reqNum(e, key); };
     if (kind == "ByteArray") {
-      v = byteArray(bytes, (int)num("type"));
+      const double rawType = num("type");
+      if (!std::isfinite(rawType) || std::floor(rawType) != rawType || rawType < 0.0 || rawType > (double)INT_MAX)
+        throw std::runtime_error("BinaryCIF: invalid ByteArray type");
+      v = byteArray(bytes, (int)rawType);
     } else if (kind == "FixedPoint") {
       const double factor = num("factor");
       if (!std::isfinite(factor) || factor == 0.0) throw std::runtime_error("BinaryCIF: invalid FixedPoint factor");
@@ -177,10 +198,12 @@ inline Column decode(const Msg& data, const Msg& encodings) {
       for (double& x : v.num) x = lo + step * x;
     } else if (kind == "RunLength") {
       vector<double> out;
+      constexpr double MAX_RUNLENGTH_TOTAL = 1e8;
       for (size_t i = 0; i + 1 < v.num.size(); i += 2) {
         const double reps = v.num[i + 1];
-        if (!std::isfinite(reps) || reps < 0.0 || reps > 1e8) throw std::runtime_error("BinaryCIF: invalid RunLength count");
-        for (long long r = 0; r < (long long)reps; ++r) out.push_back(v.num[i]);
+        if (!std::isfinite(reps) || reps < 0.0 || reps > MAX_RUNLENGTH_TOTAL - (double)out.size())
+          throw std::runtime_error("BinaryCIF: invalid RunLength count");
+        out.insert(out.end(), (size_t)reps, v.num[i]);
       }
       v.num = std::move(out);
     } else if (kind == "Delta") {
@@ -188,7 +211,9 @@ inline Column decode(const Msg& data, const Msg& encodings) {
       for (double& x : v.num) { acc += x; x = acc; }
     } else if (kind == "IntegerPacking") {
       const bool unsign = req(e, "isUnsigned", Msg::Bool).b;
-      const int bc = (int)num("byteCount");
+      const double rawBc = num("byteCount");
+      if (rawBc != 1.0 && rawBc != 2.0) throw std::runtime_error("BinaryCIF: invalid IntegerPacking byteCount");
+      const int bc = (int)rawBc;
       // The upper limit continues a value, and for a signed packing the lower too.
       const double upper = unsign ? (bc == 1 ? 0xff : 0xffff) : (bc == 1 ? 0x7f : 0x7fff);
       const double lower = -upper - 1;
@@ -202,8 +227,8 @@ inline Column decode(const Msg& data, const Msg& encodings) {
     } else if (kind == "StringArray") {
       Msg offData; offData.k = Msg::Bin; offData.s = req(e, "offsets", Msg::Bin).s;
       Msg idxData; idxData.k = Msg::Bin; idxData.s = bytes;
-      const Column offsets = decode(offData, req(e, "offsetEncoding", Msg::Arr));
-      const Column indices = decode(idxData, req(e, "dataEncoding", Msg::Arr));
+      const Column offsets = decode(offData, req(e, "offsetEncoding", Msg::Arr), depth + 1);
+      const Column indices = decode(idxData, req(e, "dataEncoding", Msg::Arr), depth + 1);
       const string& text = req(e, "stringData", Msg::Str).s;
       vector<string> strings;
       for (size_t i = 0; i + 1 < offsets.num.size(); ++i) {
