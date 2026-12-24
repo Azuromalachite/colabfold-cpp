@@ -20,6 +20,11 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #include "ccd.h"
 #include "jsmath.h"
@@ -1258,25 +1263,84 @@ inline int smoothBounds(Bounds& B) {
   int n = B.n;
   auto& lower = B.lower;
   auto& upper = B.upper;
-  for (int k = 0; k < n; ++k)
-    for (int i = 0; i < n; ++i) {
-      double ik = upper[(size_t)i * n + k];
-      for (int j = i + 1; j < n; ++j) {
-        double through = ik + upper[(size_t)k * n + j];
-        if (through < upper[(size_t)i * n + j]) { upper[(size_t)i * n + j] = through; upper[(size_t)j * n + i] = through; }
+  bool fastPath = true;
+  for (int i = 0; i < n && fastPath; ++i) {
+    if (!(upper[(size_t)i * n + i] == 0.0 && lower[(size_t)i * n + i] == 0.0)) { fastPath = false; break; }
+    for (int j = i + 1; j < n; ++j) {
+      double lo = lower[(size_t)i * n + j], hi = upper[(size_t)i * n + j];
+      if (!(lo >= 0.0 && hi >= 0.0 && std::isfinite(lo) && std::isfinite(hi)
+            && lo == lower[(size_t)j * n + i] && hi == upper[(size_t)j * n + i])) {
+        fastPath = false;
+        break;
       }
     }
-  for (int k = 0; k < n; ++k)
-    for (int i = 0; i < n; ++i)
-      for (int j = i + 1; j < n; ++j) {
-        double a = lower[(size_t)i * n + k] - upper[(size_t)k * n + j], b = lower[(size_t)k * n + j] - upper[(size_t)i * n + k];
-        double best = jmax(a, b);
-        if (best > lower[(size_t)i * n + j]) { lower[(size_t)i * n + j] = best; lower[(size_t)j * n + i] = best; }
+  }
+  if (!fastPath) {
+    for (int k = 0; k < n; ++k)
+      for (int i = 0; i < n; ++i) {
+        double ik = upper[(size_t)i * n + k];
+        for (int j = i + 1; j < n; ++j) {
+          double through = ik + upper[(size_t)k * n + j];
+          if (through < upper[(size_t)i * n + j]) { upper[(size_t)i * n + j] = through; upper[(size_t)j * n + i] = through; }
+        }
       }
+    for (int k = 0; k < n; ++k)
+      for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j) {
+          double a = lower[(size_t)i * n + k] - upper[(size_t)k * n + j], b = lower[(size_t)k * n + j] - upper[(size_t)i * n + k];
+          double best = jmax(a, b);
+          if (best > lower[(size_t)i * n + j]) { lower[(size_t)i * n + j] = best; lower[(size_t)j * n + i] = best; }
+        }
+    int contradictions = 0;
+    for (int i = 0; i < n; ++i)
+      for (int j = i + 1; j < n; ++j)
+        if (lower[(size_t)i * n + j] > upper[(size_t)i * n + j] + 1e-9) ++contradictions;
+    return contradictions;
+  }
+  // Symmetric non-negative finite matrices: row/col k are invariant during step k (since diag == 0),
+  // so only the contiguous upper triangle is updated during O(N^3) smoothing and mirrored once at the end.
+  std::vector<double> uk(n), lk(n);
+  for (int k = 0; k < n; ++k) {
+    for (int m = 0; m < k; ++m) uk[m] = upper[(size_t)m * n + k];
+    uk[k] = 0.0;
+    for (int m = k + 1; m < n; ++m) uk[m] = upper[(size_t)k * n + m];
+    const double* ukp = uk.data();
+    for (int i = 0; i < n; ++i) {
+      if (i == k) continue;
+      const double ik = ukp[i];
+      double* uRow = upper.data() + (size_t)i * n;
+      for (int j = i + 1; j < n; ++j) {
+        const double through = ik + ukp[j];
+        if (through < uRow[j]) uRow[j] = through;
+      }
+    }
+  }
+  for (int k = 0; k < n; ++k) {
+    for (int m = 0; m < k; ++m) { lk[m] = lower[(size_t)m * n + k]; uk[m] = upper[(size_t)m * n + k]; }
+    lk[k] = 0.0; uk[k] = 0.0;
+    for (int m = k + 1; m < n; ++m) { lk[m] = lower[(size_t)k * n + m]; uk[m] = upper[(size_t)k * n + m]; }
+    const double* lkp = lk.data();
+    const double* ukp = uk.data();
+    for (int i = 0; i < n; ++i) {
+      if (i == k) continue;
+      const double lik = lkp[i], uik = ukp[i];
+      double* lRow = lower.data() + (size_t)i * n;
+      for (int j = i + 1; j < n; ++j) {
+        const double a = lik - ukp[j], b = lkp[j] - uik;
+        const double best = a > b ? a : b;
+        if (best > lRow[j]) lRow[j] = best;
+      }
+    }
+  }
   int contradictions = 0;
-  for (int i = 0; i < n; ++i)
-    for (int j = i + 1; j < n; ++j)
-      if (lower[(size_t)i * n + j] > upper[(size_t)i * n + j] + 1e-9) ++contradictions;
+  for (int i = 0; i < n; ++i) {
+    for (int j = i + 1; j < n; ++j) {
+      const double lo = lower[(size_t)i * n + j], hi = upper[(size_t)i * n + j];
+      lower[(size_t)j * n + i] = lo;
+      upper[(size_t)j * n + i] = hi;
+      if (lo > hi + 1e-9) ++contradictions;
+    }
+  }
   return contradictions;
 }
 
@@ -1337,94 +1401,881 @@ struct Xorshift {
   }
 };
 
-inline std::vector<double> embedBounds(const Bounds& B, double seed) {
-  int n = B.n;
-  Xorshift random(seed);
-  if (n == 1) return std::vector<double>(3, 0);
-  std::vector<double> chosen((size_t)n * n, 0);
-  for (int i = 0; i < n; ++i)
-    for (int j = i + 1; j < n; ++j) {
-      double low = B.lower[(size_t)i * n + j], high = jmin(B.upper[(size_t)i * n + j], low + 50);
-      double value = low + (high - low) * random();
-      chosen[(size_t)i * n + j] = value; chosen[(size_t)j * n + i] = value;
+inline void cross3(const double* p, const double* q, double* r) {
+  r[0] = p[1] * q[2] - p[2] * q[1]; r[1] = p[2] * q[0] - p[0] * q[2]; r[2] = p[0] * q[1] - p[1] * q[0];
+}
+struct Restraints { std::vector<std::array<int, 4>> planar; std::vector<std::array<int, 3>> linear; std::vector<Centre> chiral; };
+struct Refined { std::vector<double> coordinates; double error; int steps; };
+
+namespace detail {
+
+// Bit-exact Math.hypot over a contiguous array when max = max_i |v[i]| and hasNan are already known.
+inline double hypotPreMax(const double* v, int n, double maxVal, bool hasNan) {
+  if (maxVal == INFINITY) return INFINITY;
+  if (hasNan) return NAN;
+  if (maxVal == 0.0) return 0.0;
+  double sum = 0.0, compensation = 0.0;
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    // Computing 4 divisions/squares together lets the compiler vectorize divpd/mulpd
+    // while keeping the Kahan summation strictly sequential and bit-exact.
+    double q[4];
+    for (int k = 0; k < 4; ++k) {
+      double d = std::fabs(v[i + k]) / maxVal;
+      q[k] = d * d;
     }
-  auto squared = [&](int i, int j) { return chosen[(size_t)i * n + j] * chosen[(size_t)i * n + j]; };
-  double total = 0;
-  for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) total += squared(i, j);
-  total /= 2.0 * n * n;
-  std::vector<double> toCentre(n);
-  for (int i = 0; i < n; ++i) {
-    double row = 0;
-    for (int j = 0; j < n; ++j) row += squared(i, j);
-    toCentre[i] = row / n - total;
+    for (int k = 0; k < 4; ++k) {
+      double summand = q[k] - compensation;
+      double preliminary = sum + summand;
+      compensation = (preliminary - sum) - summand;
+      sum = preliminary;
+    }
   }
-  std::vector<double> metric((size_t)n * n);
-  for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) metric[(size_t)i * n + j] = (toCentre[i] + toCentre[j] - squared(i, j)) / 2;
-  double shift = 0;
+  for (; i < n; ++i) {
+    double d = std::fabs(v[i]) / maxVal;
+    double summand = d * d - compensation;
+    double preliminary = sum + summand;
+    compensation = (preliminary - sum) - summand;
+    sum = preliminary;
+  }
+  return std::sqrt(sum) * maxVal;
+}
+
+// Bit-exact Math.hypot over SoA (gx, gy, gz) in exact AoS order (gx[0], gy[0], gz[0], gx[1], ...).
+inline double hypotSoA(const double* gx, const double* gy, const double* gz, int n) {
+  if (n <= 0) return 0.0;
+  double maxVal = 0.0;
+  int hasNan = 0;
   for (int i = 0; i < n; ++i) {
-    double row = 0;
-    for (int j = 0; j < n; ++j) row += std::fabs(metric[(size_t)i * n + j]);
+    const double x = gx[i], y = gy[i], z = gz[i];
+    hasNan |= (x != x) | (y != y) | (z != z);
+    const double ax = std::fabs(x), ay = std::fabs(y), az = std::fabs(z);
+    if (ax > maxVal) maxVal = ax;
+    if (ay > maxVal) maxVal = ay;
+    if (az > maxVal) maxVal = az;
+  }
+  if (maxVal == INFINITY) return INFINITY;
+  if (hasNan) return NAN;
+  if (maxVal == 0.0) return 0.0;
+  double sum = 0.0, compensation = 0.0;
+  auto kahan = [&](double q) {
+    const double summand = q - compensation;
+    const double preliminary = sum + summand;
+    compensation = (preliminary - sum) - summand;
+    sum = preliminary;
+  };
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    double qx[4], qy[4], qz[4];
+    for (int k = 0; k < 4; ++k) { double d = std::fabs(gx[i + k]) / maxVal; qx[k] = d * d; }
+    for (int k = 0; k < 4; ++k) { double d = std::fabs(gy[i + k]) / maxVal; qy[k] = d * d; }
+    for (int k = 0; k < 4; ++k) { double d = std::fabs(gz[i + k]) / maxVal; qz[k] = d * d; }
+    for (int k = 0; k < 4; ++k) { kahan(qx[k]); kahan(qy[k]); kahan(qz[k]); }
+  }
+  for (; i < n; ++i) {
+    const double dx = std::fabs(gx[i]) / maxVal;
+    const double dy = std::fabs(gy[i]) / maxVal;
+    const double dz = std::fabs(gz[i]) / maxVal;
+    kahan(dx * dx); kahan(dy * dy); kahan(dz * dz);
+  }
+  return std::sqrt(sum) * maxVal;
+}
+
+inline void stripBlockDot8(const double* wp, const double* vec, int n, double s[8]) {
+#if defined(__AVX2__)
+  __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+  for (int j = 0; j < n; ++j, wp += 8) {
+    const __m256d vj = _mm256_set1_pd(vec[j]);
+    a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_loadu_pd(wp + 0), vj));
+    a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_loadu_pd(wp + 4), vj));
+  }
+  _mm256_storeu_pd(s + 0, a0);
+  _mm256_storeu_pd(s + 4, a1);
+#elif defined(__SSE2__)
+  __m128d a0 = _mm_setzero_pd(), a1 = _mm_setzero_pd(), a2 = _mm_setzero_pd(), a3 = _mm_setzero_pd();
+  for (int j = 0; j < n; ++j, wp += 8) {
+    const __m128d vj = _mm_set1_pd(vec[j]);
+    a0 = _mm_add_pd(a0, _mm_mul_pd(_mm_loadu_pd(wp + 0), vj));
+    a1 = _mm_add_pd(a1, _mm_mul_pd(_mm_loadu_pd(wp + 2), vj));
+    a2 = _mm_add_pd(a2, _mm_mul_pd(_mm_loadu_pd(wp + 4), vj));
+    a3 = _mm_add_pd(a3, _mm_mul_pd(_mm_loadu_pd(wp + 6), vj));
+  }
+  _mm_storeu_pd(s + 0, a0); _mm_storeu_pd(s + 2, a1);
+  _mm_storeu_pd(s + 4, a2); _mm_storeu_pd(s + 6, a3);
+#else
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
+  for (int j = 0; j < n; ++j, wp += 8) {
+    const double vj = vec[j];
+    s0 += wp[0] * vj; s1 += wp[1] * vj; s2 += wp[2] * vj; s3 += wp[3] * vj;
+    s4 += wp[4] * vj; s5 += wp[5] * vj; s6 += wp[6] * vj; s7 += wp[7] * vj;
+  }
+  s[0] = s0; s[1] = s1; s[2] = s2; s[3] = s3;
+  s[4] = s4; s[5] = s5; s[6] = s6; s[7] = s7;
+#endif
+}
+
+inline void stripMatvec8(const double* wpBase, const double* vec, double* nxt, int n, int nBlocks,
+                         double& maxVal, int& hasNan) {
+  maxVal = 0.0;
+  hasNan = 0;
+  for (int b = 0; b < nBlocks; ++b) {
+    double s[8];
+    stripBlockDot8(wpBase + (size_t)b * n * 8, vec, n, s);
+    const int base = b * 8, lim = (base + 8 <= n) ? 8 : (n - base);
+    for (int r = 0; r < lim; ++r) {
+      const double val = s[r];
+      nxt[base + r] = val;
+      hasNan |= (val != val);
+      const double a = std::fabs(val);
+      if (a > maxVal) maxVal = a;
+    }
+  }
+}
+
+inline double stripQuotient8(const double* wpBase, const double* vec, int n, int nBlocks) {
+  double quotient = 0.0;
+  for (int b = 0; b < nBlocks; ++b) {
+    double s[8];
+    stripBlockDot8(wpBase + (size_t)b * n * 8, vec, n, s);
+    const int base = b * 8, lim = (base + 8 <= n) ? 8 : (n - base);
+    for (int r = 0; r < lim; ++r) quotient += vec[base + r] * s[r];
+  }
+  return quotient;
+}
+
+struct EmbedWorkspace {
+  std::vector<double> chosen2, toCentre, metric, workP, vec, next;
+};
+
+inline void embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, std::vector<double>& coordinates) {
+  const int n = B.n;
+  Xorshift random(seed);
+  if (n == 1) { coordinates.assign(3, 0.0); return; }
+  const size_t nn = (size_t)n * n;
+  ws.chosen2.assign(nn, 0.0);
+  double* c2 = ws.chosen2.data();
+  for (int i = 0; i < n; ++i) {
+    const size_t row = (size_t)i * n;
+    for (int j = i + 1; j < n; ++j) {
+      const double low = B.lower[row + j], high = jmin(B.upper[row + j], low + 50);
+      const double value = low + (high - low) * random();
+      const double sq = value * value;
+      c2[row + j] = sq;
+      c2[(size_t)j * n + i] = sq;
+    }
+  }
+  double total = 0.0;
+  for (size_t k = 0; k < nn; ++k) total += c2[k];
+  total /= 2.0 * n * n;
+  ws.toCentre.resize(n);
+  double* tc = ws.toCentre.data();
+  for (int i = 0; i < n; ++i) {
+    const double* rowPtr = c2 + (size_t)i * n;
+    double row = 0.0;
+    for (int j = 0; j < n; ++j) row += rowPtr[j];
+    tc[i] = row / n - total;
+  }
+  ws.metric.resize(nn);
+  double* met = ws.metric.data();
+  double shift = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const double tci = tc[i];
+    const double* c2Row = c2 + (size_t)i * n;
+    double* mRow = met + (size_t)i * n;
+    double row = 0.0;
+    for (int j = 0; j < n; ++j) {
+      const double val = (tci + tc[j] - c2Row[j]) / 2;
+      mRow[j] = val;
+      row += std::fabs(val);
+    }
     if (row > shift) shift = row;
   }
-  std::vector<double> coordinates(3 * (size_t)n, 0), work((size_t)n * n);
-  for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) work[(size_t)i * n + j] = metric[(size_t)i * n + j] + (i == j ? shift : 0);
+  // Pack shifted work matrix into contiguous 8-row strips so 8 independent row dot products
+  // saturate SIMD FP pipelines while preserving exact left-to-right FP summation order.
+  const int nBlocks = (n + 7) / 8;
+  ws.workP.assign((size_t)nBlocks * n * 8, 0.0);
+  double* wpBase = ws.workP.data();
+  for (int b = 0; b < nBlocks; ++b) {
+    const int base = b * 8;
+    const int lim = (base + 8 <= n) ? 8 : (n - base);
+    double* strip = wpBase + (size_t)b * n * 8;
+    for (int r = 0; r < lim; ++r) {
+      const int i = base + r;
+      const double* mRow = met + (size_t)i * n;
+      for (int j = 0; j < n; ++j) strip[(size_t)j * 8 + r] = mRow[j] + (i == j ? shift : 0.0);
+    }
+  }
+  coordinates.assign(3 * (size_t)n, 0.0);
+  ws.vec.resize(n);
+  ws.next.resize(n);
   for (int axis = 0; axis < 3; ++axis) {
     // dominantEigenvector
-    std::vector<double> vector(n);
-    for (int i = 0; i < n; ++i) vector[i] = random() - 0.5;
-    { double length = hypotOf(vector); if (length > 0) for (auto& v : vector) v /= length; }
-    double value = 0;
-    std::vector<double> next(n);
+    double* vec = ws.vec.data();
+    double* nxt = ws.next.data();
+    double initMax = 0.0;
+    bool initNan = false;
+    for (int i = 0; i < n; ++i) {
+      const double v = random() - 0.5;
+      vec[i] = v;
+      if (std::isnan(v)) initNan = true;
+      else { double a = std::fabs(v); if (a > initMax) initMax = a; }
+    }
+    {
+      double length = hypotPreMax(vec, n, initMax, initNan);
+      if (length > 0) for (int i = 0; i < n; ++i) vec[i] /= length;
+    }
     for (int step = 0; step < 200; ++step) {
-      for (int i = 0; i < n; ++i) {
-        double sum = 0;
-        for (int j = 0; j < n; ++j) sum += work[(size_t)i * n + j] * vector[j];
-        next[i] = sum;
-      }
-      double length = hypotOf(next);
+      double maxVal = 0.0;
+      int hasNan = 0;
+      stripMatvec8(wpBase, vec, nxt, n, nBlocks, maxVal, hasNan);
+      const double length = hypotPreMax(nxt, n, maxVal, hasNan != 0);
       if (length < 1e-12) break;
-      for (auto& v : next) v /= length;
-      double change = 0;
-      for (int i = 0; i < n; ++i) change = jmax(change, std::fabs(next[i] - vector[i]));
-      vector.swap(next);
-      value = length;
+      // Separate pure division loop so the compiler emits vectorized divpd/vdivpd.
+      for (int i = 0; i < n; ++i) nxt[i] /= length;
+      double change = 0.0;
+      if (!hasNan && std::isfinite(length)) {
+        for (int i = 0; i < n; ++i) {
+          const double diff = std::fabs(nxt[i] - vec[i]);
+          if (diff > change) change = diff;
+        }
+      } else {
+        for (int i = 0; i < n; ++i) change = jmax(change, std::fabs(nxt[i] - vec[i]));
+      }
+      ws.vec.swap(ws.next);
+      vec = ws.vec.data();
+      nxt = ws.next.data();
       if (change < 1e-10) break;
     }
-    (void)value;
-    double quotient = 0;
-    for (int i = 0; i < n; ++i) {
-      double sum = 0;
-      for (int j = 0; j < n; ++j) sum += work[(size_t)i * n + j] * vector[j];
-      quotient += vector[i] * sum;
+    const double quotient = stripQuotient8(wpBase, vec, n, nBlocks);
+    const double original = quotient - shift, scale = original > 0 ? std::sqrt(original) : 0;
+    for (int i = 0; i < n; ++i) coordinates[(size_t)i * 3 + axis] = scale > 0 ? vec[i] * scale : (random() - 0.5) * 0.5;
+    if (axis < 2) {
+      for (int b = 0; b < nBlocks; ++b) {
+        const int base = b * 8;
+        const int lim = (base + 8 <= n) ? 8 : (n - base);
+        double qv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int r = 0; r < lim; ++r) qv[r] = quotient * vec[base + r];
+        double* wp = wpBase + (size_t)b * n * 8;
+        for (int j = 0; j < n; ++j, wp += 8) {
+          const double vj = vec[j];
+          wp[0] -= qv[0] * vj; wp[1] -= qv[1] * vj; wp[2] -= qv[2] * vj; wp[3] -= qv[3] * vj;
+          wp[4] -= qv[4] * vj; wp[5] -= qv[5] * vj; wp[6] -= qv[6] * vj; wp[7] -= qv[7] * vj;
+        }
+      }
     }
-    double original = quotient - shift, scale = original > 0 ? std::sqrt(original) : 0;
-    for (int i = 0; i < n; ++i) coordinates[(size_t)i * 3 + axis] = scale > 0 ? vector[i] * scale : (random() - 0.5) * 0.5;
-    for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) work[(size_t)i * n + j] -= quotient * vector[i] * vector[j];
   }
+}
+
+struct PackedBounds {
+  int n = 0;
+  std::vector<size_t> rowStart;
+  std::vector<double> low, high, low2, high2, lowGuard, highGuard;
+
+  explicit PackedBounds(const Bounds& B) : n(B.n), rowStart((size_t)B.n + 1, 0) {
+    const size_t m = (size_t)n * (n > 0 ? (size_t)(n - 1) : 0) / 2;
+    low.resize(m);
+    high.resize(m);
+    low2.resize(m);
+    high2.resize(m);
+    lowGuard.resize(m);
+    highGuard.resize(m);
+    size_t k = 0;
+    for (int i = 0; i < n; ++i) {
+      rowStart[i] = k;
+      const size_t row = (size_t)i * n;
+      for (int j = i + 1; j < n; ++j, ++k) {
+        const double lo = B.lower[row + j], hi = B.upper[row + j];
+        const double lo2 = lo * lo, hi2 = hi * hi;
+        low[k] = lo;
+        high[k] = hi;
+        low2[k] = lo2;
+        high2[k] = hi2;
+        // Conservative squared-distance guard: d2 > lowGuard && d2 < highGuard guarantees
+        // low < sqrt(d2) < high even across rounding/FMA differences.
+        lowGuard[k] = (std::isfinite(lo) && lo >= 0.0) ? (lo == 0.0 ? -1.0 : lo2 * (1.0 + 1e-12) + 1e-30) : INFINITY;
+        highGuard[k] = (std::isfinite(hi) && hi > 0.0) ? (hi2 * (1.0 - 1e-12) - 1e-30) : -INFINITY;
+      }
+    }
+    rowStart[n] = k;
+  }
+};
+
+struct PreparedChiral {
+  int n0, n1, n2, n3;
+  double wanted, target, weight;
+};
+struct PreparedTorsion {
+  int a, b, c, d;
+  double negHalfSame;
+};
+struct PreparedRestraints {
+  const std::vector<std::array<int, 4>>* planar = nullptr;
+  const std::vector<std::array<int, 3>>* linear = nullptr;
+  std::vector<PreparedTorsion> torsions;
+  std::vector<PreparedChiral> chiral;
+
+  PreparedRestraints(const Restraints& R, const std::vector<std::array<int, 5>>& rawTorsions)
+      : planar(&R.planar), linear(&R.linear) {
+    torsions.reserve(rawTorsions.size());
+    for (const auto& t : rawTorsions) torsions.push_back({t[0], t[1], t[2], t[3], -0.5 * t[4]});
+    chiral.reserve(R.chiral.size());
+    for (const auto& c : R.chiral) {
+      const double wanted = c.sign;
+      const double target = std::count(c.neighbours, c.neighbours + 4, c.atom) ? 2.0 : 8.0;
+      const double weight = 1.0 / (target * target);
+      chiral.push_back({c.neighbours[0], c.neighbours[1], c.neighbours[2], c.neighbours[3], wanted, target, weight});
+    }
+  }
+};
+
+struct ActiveProjList {
+  std::vector<size_t> rowStart;
+  std::vector<int> colJ;
+  std::vector<double> low, high, lowGuard, highGuard;
+};
+
+struct ActiveErrList {
+  std::vector<size_t> rowStart;
+  std::vector<int> colJ;
+  std::vector<double> low2, high2;
+};
+
+struct RefineWorkspace {
+  std::vector<double> px, py, pz;
+  std::vector<double> p0x, p0y, p0z, moved;
+  std::vector<double> tx, ty, tz;
+  std::vector<double> gx, gy, gz;
+  std::vector<double> tgx, tgy, tgz;
+  ActiveProjList projAct;
+  ActiveErrList errAct;
+};
+
+inline double projectOntoBoundsSoA(double* px, double* py, double* pz, const PackedBounds& PB,
+                                   int rounds, RefineWorkspace& ws) {
+  const int n = PB.n;
+  if (n <= 1 || rounds <= 0) return 0.0;
+  const size_t totalPairs = PB.low.size();
+  const double* pbLow = PB.low.data();
+  const double* pbHigh = PB.high.data();
+  const double* pbLowG = PB.lowGuard.data();
+  const double* pbHighG = PB.highGuard.data();
+  const size_t* pbRow = PB.rowStart.data();
+
+  auto runFullFrom = [&](int startI, int startJ, double& worstOut) {
+    double w = worstOut;
+    for (int i = startI; i < n; ++i) {
+      double xi = px[i], yi = py[i], zi = pz[i];
+      const int j0 = (i == startI) ? startJ : (i + 1);
+      size_t k = pbRow[i] + (size_t)(j0 - i - 1);
+      for (int j = j0; j < n; ++j, ++k) {
+        const double dx = xi - px[j], dy = yi - py[j], dz = zi - pz[j];
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        if ((d2 > pbLowG[k]) & (d2 < pbHighG[k])) continue;
+        const double distance = std::sqrt(d2);
+        const double low = pbLow[k], high = pbHigh[k];
+        const bool below = distance < low;
+        const bool above = distance > high;
+        if (!(below | above)) continue;
+        const double target = below ? low : high;
+        const double diff = target - distance;
+        const double violation = std::fabs(diff);
+        if (violation > w) w = violation;
+        if (distance < 1e-9) { xi += 0.01; continue; }
+        const double scale = (0.5 * diff) / distance;
+        xi += scale * dx; yi += scale * dy; zi += scale * dz;
+        px[j] -= scale * dx; py[j] -= scale * dy; pz[j] -= scale * dz;
+      }
+      px[i] = xi; py[i] = yi; pz[i] = zi;
+    }
+    worstOut = w;
+  };
+
+  if (n <= 12) {
+    double worst = 0.0;
+    for (int round = 0; round < rounds; ++round) {
+      worst = 0.0;
+      runFullFrom(0, 1, worst);
+      if (worst < 1e-6) break;
+    }
+    return worst;
+  }
+
+  // Exact Verlet active-pair list: any pair with d0 strictly inside (low + 2*skin, high - 2*skin)
+  // cannot violate while max_a |p[a] - p0[a]| < skin.
+  ws.p0x.resize(n); ws.p0y.resize(n); ws.p0z.resize(n);
+  ws.moved.resize(n);
+  auto& act = ws.projAct;
+  act.rowStart.resize((size_t)n + 1);
+
+  double skin = 0.0;
+  bool useActive = false;
+  int roundsSinceBuild = 0;
+  auto rebuildActive = [&](double prevWorst) {
+    roundsSinceBuild = 0;
+    skin = std::min(1.0, std::max(0.03, 2.5 * prevWorst));
+    std::copy(px, px + n, ws.p0x.data());
+    std::copy(py, py + n, ws.p0y.data());
+    std::copy(pz, pz + n, ws.p0z.data());
+    std::fill(ws.moved.begin(), ws.moved.end(), 0.0);
+    act.colJ.clear(); act.low.clear(); act.high.clear(); act.lowGuard.clear(); act.highGuard.clear();
+    const double twoSkin = 2.0 * skin;
+    for (int i = 0; i < n; ++i) {
+      act.rowStart[i] = act.colJ.size();
+      const double xi = px[i], yi = py[i], zi = pz[i];
+      size_t k = pbRow[i];
+      for (int j = i + 1; j < n; ++j, ++k) {
+        const double lo = pbLow[k], hi = pbHigh[k];
+        if (std::isfinite(lo) && std::isfinite(hi)) {
+          const double margin = twoSkin + 1e-6 * (1.0 + hi);
+          const double loCut = lo + margin, hiCut = hi - margin;
+          if (hiCut > loCut) {
+            const double dx = xi - px[j], dy = yi - py[j], dz = zi - pz[j];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if ((d2 > loCut * loCut) & (d2 < hiCut * hiCut)) continue;
+          }
+        }
+        act.colJ.push_back(j);
+        act.low.push_back(lo);
+        act.high.push_back(hi);
+        act.lowGuard.push_back(pbLowG[k]);
+        act.highGuard.push_back(pbHighG[k]);
+      }
+    }
+    act.rowStart[n] = act.colJ.size();
+    useActive = act.colJ.size() <= (totalPairs * 7) / 8;
+  };
+
+  double worst = 0.0;
+  for (int round = 0; round < rounds; ++round) {
+    worst = 0.0;
+    if (!useActive) {
+      runFullFrom(0, 1, worst);
+      if (worst < 1e-6) break;
+      if (round + 1 < rounds) rebuildActive(worst);
+      continue;
+    }
+
+    ++roundsSinceBuild;
+    bool bailed = false;
+    double* moved = ws.moved.data();
+    const double* p0x = ws.p0x.data();
+    const double* p0y = ws.p0y.data();
+    const double* p0z = ws.p0z.data();
+    const size_t* aRow = act.rowStart.data();
+    const int* aJ = act.colJ.data();
+    const double* aLow = act.low.data();
+    const double* aHigh = act.high.data();
+    const double* aLowG = act.lowGuard.data();
+    const double* aHighG = act.highGuard.data();
+    const double halfSkin = 0.5 * skin;
+
+    for (int i = 0; i < n; ++i) {
+      double xi = px[i], yi = py[i], zi = pz[i];
+      double mi = moved[i];
+      const size_t aEnd = aRow[i + 1];
+      for (size_t a = aRow[i]; a < aEnd; ++a) {
+        const int j = aJ[a];
+        const double dx = xi - px[j], dy = yi - py[j], dz = zi - pz[j];
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        if ((d2 > aLowG[a]) & (d2 < aHighG[a])) continue;
+        const double distance = std::sqrt(d2);
+        const double low = aLow[a], high = aHigh[a];
+        const bool below = distance < low;
+        const bool above = distance > high;
+        if (!(below | above)) continue;
+        const double target = below ? low : high;
+        const double diff = target - distance;
+        const double violation = std::fabs(diff);
+        if (violation > worst) worst = violation;
+        if (distance < 1e-9) {
+          xi += 0.01;
+          mi += 0.010001;
+        } else {
+          const double scale = (0.5 * diff) / distance;
+          xi += scale * dx; yi += scale * dy; zi += scale * dz;
+          px[j] -= scale * dx; py[j] -= scale * dy; pz[j] -= scale * dz;
+          const double delta = 0.500001 * violation + 1e-12;
+          mi += delta;
+          moved[j] += delta;
+        }
+        if (!((mi < skin) & (moved[j] < skin))) {
+          // Tighten to exact Euclidean displacement from p0 before bailing (handles in-place oscillation).
+          const double dxi = xi - p0x[i], dyi = yi - p0y[i], dzi = zi - p0z[i];
+          mi = std::sqrt(dxi * dxi + dyi * dyi + dzi * dzi) * (1.0 + 1e-12) + 1e-12;
+          const double dxj = px[j] - p0x[j], dyj = py[j] - p0y[j], dzj = pz[j] - p0z[j];
+          moved[j] = std::sqrt(dxj * dxj + dyj * dyj + dzj * dzj) * (1.0 + 1e-12) + 1e-12;
+          if (!((mi < skin) & (moved[j] < skin))) {
+            px[i] = xi; py[i] = yi; pz[i] = zi;
+            if (j + 1 < n) runFullFrom(i, j + 1, worst);
+            else if (i + 1 < n) runFullFrom(i + 1, i + 2, worst);
+            bailed = true;
+            break;
+          }
+        }
+      }
+      if (bailed) break;
+      px[i] = xi; py[i] = yi; pz[i] = zi;
+      moved[i] = mi;
+    }
+    if (worst < 1e-6) break;
+    if (round + 1 < rounds) {
+      if (bailed) {
+        rebuildActive(worst);
+      } else if (roundsSinceBuild >= 6 && skin > std::max(0.045, 6.25 * worst)) {
+        // Violations have settled substantially since the last build: shrink skin to drop inactive pairs.
+        rebuildActive(worst);
+      } else {
+        // Lazily tighten only atoms whose conservative displacement sum exceeded 0.5*skin.
+        bool needRebuild = false;
+        for (int a = 0; a < n; ++a) {
+          if (moved[a] > halfSkin) {
+            const double dxa = px[a] - p0x[a], dya = py[a] - p0y[a], dza = pz[a] - p0z[a];
+            const double d = std::sqrt(dxa * dxa + dya * dya + dza * dza) * (1.0 + 1e-12) + 1e-12;
+            moved[a] = d;
+            if (!(d < skin)) needRebuild = true;
+          }
+        }
+        if (needRebuild) rebuildActive(worst);
+      }
+    }
+  }
+  return worst;
+}
+
+inline void addTetVolGradSoA(double ux, double uy, double uz, double vx, double vy, double vz,
+                             double wx, double wy, double wz, double t0, double t2,
+                             int a, int b, int c, int d, double push,
+                             double* gx, double* gy, double* gz) {
+  const double dax = t0, day = vz * wx - vx * wz, daz = t2;
+  const double dbx = wy * uz - wz * uy, dby = wz * ux - wx * uz, dbz = wx * uy - wy * ux;
+  const double dcx = uy * vz - uz * vy, dcy = uz * vx - ux * vz, dcz = ux * vy - uy * vx;
+  gx[a] += push * dax; gy[a] += push * day; gz[a] += push * daz;
+  gx[b] += push * dbx; gy[b] += push * dby; gz[b] += push * dbz;
+  gx[c] += push * dcx; gy[c] += push * dcy; gz[c] += push * dcz;
+  gx[d] -= push * (dax + dbx + dcx);
+  gy[d] -= push * (day + dby + dcy);
+  gz[d] -= push * (daz + dbz + dcz);
+}
+
+template <bool WithGrad, bool UseActive, bool HasLimit>
+inline double boundsErrorSoA(const double* px, const double* py, const double* pz,
+                             const PackedBounds& PB, const ActiveErrList& act,
+                             const PreparedRestraints& PR, double errorLimit,
+                             double* gx, double* gy, double* gz) {
+  const double PLANARITY_WEIGHT = 0.05, LINEARITY_WEIGHT = 0.5;
+  const int n = PB.n;
+  if constexpr (WithGrad) {
+    std::fill(gx, gx + n, 0.0);
+    std::fill(gy, gy + n, 0.0);
+    std::fill(gz, gz + n, 0.0);
+  }
+  double error = 0.0;
+  auto evalPair = [&](double xi, double yi, double zi, int j, double low2, double high2,
+                      double& gxi, double& gyi, double& gzi) -> bool {
+    const double dx = xi - px[j], dy = yi - py[j], dz = zi - pz[j];
+    const double squared = dx * dx + dy * dy + dz * dz;
+    if ((squared > high2) | (squared < low2)) {
+      if (squared > high2) {
+        const double over = squared / high2 - 1.0;
+        error += over * over;
+        if constexpr (HasLimit) { if (!(error < errorLimit)) return false; }
+        if constexpr (WithGrad) {
+          const double scale = (4.0 * over) / high2;
+          gxi += scale * dx; gyi += scale * dy; gzi += scale * dz;
+          gx[j] -= scale * dx; gy[j] -= scale * dy; gz[j] -= scale * dz;
+        }
+      } else {
+        const double ratio = (2.0 * low2) / (low2 + squared), over = ratio - 1.0;
+        error += over * over;
+        if constexpr (HasLimit) { if (!(error < errorLimit)) return false; }
+        if constexpr (WithGrad) {
+          const double scale = (-2.0 * over * ratio * ratio) / low2;
+          gxi += scale * dx; gyi += scale * dy; gzi += scale * dz;
+          gx[j] -= scale * dx; gy[j] -= scale * dy; gz[j] -= scale * dz;
+        }
+      }
+    }
+    return true;
+  };
+  if constexpr (UseActive) {
+    const size_t* aRow = act.rowStart.data();
+    const int* aJ = act.colJ.data();
+    const double* aLow2 = act.low2.data();
+    const double* aHigh2 = act.high2.data();
+    for (int i = 0; i < n; ++i) {
+      const double xi = px[i], yi = py[i], zi = pz[i];
+      double gxi = 0.0, gyi = 0.0, gzi = 0.0;
+      if constexpr (WithGrad) { gxi = gx[i]; gyi = gy[i]; gzi = gz[i]; }
+      const size_t aEnd = aRow[i + 1];
+      for (size_t a = aRow[i]; a < aEnd; ++a)
+        if (!evalPair(xi, yi, zi, aJ[a], aLow2[a], aHigh2[a], gxi, gyi, gzi)) return error;
+      if constexpr (WithGrad) { gx[i] = gxi; gy[i] = gyi; gz[i] = gzi; }
+    }
+  } else {
+    const size_t* pbRow = PB.rowStart.data();
+    const double* pbLow2 = PB.low2.data();
+    const double* pbHigh2 = PB.high2.data();
+    for (int i = 0; i < n; ++i) {
+      const double xi = px[i], yi = py[i], zi = pz[i];
+      double gxi = 0.0, gyi = 0.0, gzi = 0.0;
+      if constexpr (WithGrad) { gxi = gx[i]; gyi = gy[i]; gzi = gz[i]; }
+      size_t k = pbRow[i];
+      for (int j = i + 1; j < n; ++j, ++k)
+        if (!evalPair(xi, yi, zi, j, pbLow2[k], pbHigh2[k], gxi, gyi, gzi)) return error;
+      if constexpr (WithGrad) { gx[i] = gxi; gy[i] = gyi; gz[i] = gzi; }
+    }
+  }
+  for (const auto& q : *PR.planar) {
+    const int a = q[0], b = q[1], c = q[2], d = q[3];
+    const double ux = px[a] - px[d], uy = py[a] - py[d], uz = pz[a] - pz[d];
+    const double vx = px[b] - px[d], vy = py[b] - py[d], vz = pz[b] - pz[d];
+    const double wx = px[c] - px[d], wy = py[c] - py[d], wz = pz[c] - pz[d];
+    const double t0 = vy * wz - vz * wy, t1 = vx * wz - vz * wx, t2 = vx * wy - vy * wx;
+    const double volume = ux * t0 - uy * t1 + uz * t2;
+    error += volume * volume * PLANARITY_WEIGHT;
+    if constexpr (HasLimit) { if (!(error < errorLimit)) return error; }
+    if constexpr (WithGrad)
+      addTetVolGradSoA(ux, uy, uz, vx, vy, vz, wx, wy, wz, t0, t2, a, b, c, d, 2.0 * volume * PLANARITY_WEIGHT, gx, gy, gz);
+  }
+  for (const auto& t : PR.torsions) {
+    const int a = t.a, b = t.b, c = t.c, d = t.d;
+    const double u[3] = {px[a] - px[b], py[a] - py[b], pz[a] - pz[b]};
+    const double v[3] = {px[c] - px[b], py[c] - py[b], pz[c] - pz[b]};
+    const double w[3] = {px[d] - px[c], py[d] - py[c], pz[d] - pz[c]};
+    double x[3], y[3];
+    cross3(u, v, x); cross3(w, v, y);
+    const double xx = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + 1e-6;
+    const double yy = y[0] * y[0] + y[1] * y[1] + y[2] * y[2] + 1e-6;
+    const double xy = x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    const double scale = t.negHalfSame / std::sqrt(xx * yy);
+    error += 0.5 + scale * xy;
+    if constexpr (HasLimit) { if (!(error < errorLimit)) return error; }
+    if constexpr (WithGrad) {
+      double dxv[3], dyv[3], du[3], dw[3], dvx[3], dvy[3];
+      for (int k = 0; k < 3; ++k) {
+        dxv[k] = scale * (y[k] - x[k] * xy / xx);
+        dyv[k] = scale * (x[k] - y[k] * xy / yy);
+      }
+      cross3(v, dxv, du); cross3(dxv, u, dvx); cross3(v, dyv, dw); cross3(dyv, w, dvy);
+      gx[a] += du[0]; gy[a] += du[1]; gz[a] += du[2];
+      gx[b] -= du[0] + dvx[0] + dvy[0]; gy[b] -= du[1] + dvx[1] + dvy[1]; gz[b] -= du[2] + dvx[2] + dvy[2];
+      gx[d] += dw[0]; gy[d] += dw[1]; gz[d] += dw[2];
+      gx[c] += dvx[0] + dvy[0] - dw[0]; gy[c] += dvx[1] + dvy[1] - dw[1]; gz[c] += dvx[2] + dvy[2] - dw[2];
+    }
+  }
+  for (const auto& t : *PR.linear) {
+    const int a = t[0], centre = t[1], b = t[2];
+    const double u[3] = {px[a] - px[centre], py[a] - py[centre], pz[a] - pz[centre]};
+    const double v[3] = {px[b] - px[centre], py[b] - py[centre], pz[b] - pz[centre]};
+    double w[3];
+    cross3(u, v, w);
+    error += (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]) * LINEARITY_WEIGHT;
+    if constexpr (HasLimit) { if (!(error < errorLimit)) return error; }
+    if constexpr (WithGrad) {
+      double du[3], dv[3];
+      cross3(v, w, du); cross3(w, u, dv);
+      const double pUx = 2 * LINEARITY_WEIGHT * du[0], pVx = 2 * LINEARITY_WEIGHT * dv[0];
+      const double pUy = 2 * LINEARITY_WEIGHT * du[1], pVy = 2 * LINEARITY_WEIGHT * dv[1];
+      const double pUz = 2 * LINEARITY_WEIGHT * du[2], pVz = 2 * LINEARITY_WEIGHT * dv[2];
+      gx[a] += pUx; gy[a] += pUy; gz[a] += pUz;
+      gx[b] += pVx; gy[b] += pVy; gz[b] += pVz;
+      gx[centre] -= pUx + pVx; gy[centre] -= pUy + pVy; gz[centre] -= pUz + pVz;
+    }
+  }
+  for (const auto& c : PR.chiral) {
+    const int a = c.n0, b = c.n1, k = c.n2, d = c.n3;
+    const double ux = px[a] - px[d], uy = py[a] - py[d], uz = pz[a] - pz[d];
+    const double vx = px[b] - px[d], vy = py[b] - py[d], vz = pz[b] - pz[d];
+    const double wx = px[k] - px[d], wy = py[k] - py[d], wz = pz[k] - pz[d];
+    const double t0 = vy * wz - vz * wy, t1 = vx * wz - vz * wx, t2 = vx * wy - vy * wx;
+    const double volume = ux * t0 - uy * t1 + uz * t2;
+    if (volume * c.wanted >= c.target) continue;
+    const double shortBy = c.target - volume * c.wanted;
+    error += shortBy * shortBy * c.weight;
+    if constexpr (HasLimit) { if (!(error < errorLimit)) return error; }
+    if constexpr (WithGrad)
+      addTetVolGradSoA(ux, uy, uz, vx, vy, vz, wx, wy, wz, t0, t2, a, b, k, d, -2.0 * c.weight * shortBy * c.wanted, gx, gy, gz);
+  }
+  return error;
+}
+
+inline Refined refineCoordinatesWith(const std::vector<double>& coordinates, const PackedBounds& PB,
+                                     const PreparedRestraints& PR, RefineWorkspace& ws) {
+  const int n = PB.n, maxSteps = 400;
+  ws.px.resize(n); ws.py.resize(n); ws.pz.resize(n);
+  for (int i = 0; i < n; ++i) {
+    ws.px[i] = coordinates[(size_t)i * 3];
+    ws.py[i] = coordinates[(size_t)i * 3 + 1];
+    ws.pz[i] = coordinates[(size_t)i * 3 + 2];
+  }
+  projectOntoBoundsSoA(ws.px.data(), ws.py.data(), ws.pz.data(), PB, 1000, ws);
+
+  ws.tx.resize(n); ws.ty.resize(n); ws.tz.resize(n);
+  ws.gx.resize(n); ws.gy.resize(n); ws.gz.resize(n);
+  ws.tgx.resize(n); ws.tgy.resize(n); ws.tgz.resize(n);
+
+  const double ERR_SKIN = 0.20;
+  const double errSkin2 = (ERR_SKIN * 0.999999) * (ERR_SKIN * 0.999999);
+  const size_t totalPairs = PB.low.size();
+  ws.p0x.resize(n); ws.p0y.resize(n); ws.p0z.resize(n);
+  auto& errAct = ws.errAct;
+  errAct.rowStart.resize((size_t)n + 1);
+  bool hasErrAct = false;
+
+  auto rebuildErrAct = [&]() {
+    if (n <= 12) { hasErrAct = false; return; }
+    const double* px = ws.px.data();
+    const double* py = ws.py.data();
+    const double* pz = ws.pz.data();
+    std::copy(px, px + n, ws.p0x.data());
+    std::copy(py, py + n, ws.p0y.data());
+    std::copy(pz, pz + n, ws.p0z.data());
+    errAct.colJ.clear(); errAct.low2.clear(); errAct.high2.clear();
+    const double twoSkin = 2.0 * ERR_SKIN;
+    const size_t* pbRow = PB.rowStart.data();
+    const double* pbLow = PB.low.data();
+    const double* pbHigh = PB.high.data();
+    const double* pbLow2 = PB.low2.data();
+    const double* pbHigh2 = PB.high2.data();
+    for (int i = 0; i < n; ++i) {
+      errAct.rowStart[i] = errAct.colJ.size();
+      const double xi = px[i], yi = py[i], zi = pz[i];
+      size_t k = pbRow[i];
+      for (int j = i + 1; j < n; ++j, ++k) {
+        const double lo = pbLow[k], hi = pbHigh[k];
+        if (std::isfinite(lo) && std::isfinite(hi)) {
+          const double margin = twoSkin + 1e-6 * (1.0 + hi);
+          const double loCut = lo + margin, hiCut = hi - margin;
+          if (hiCut > loCut) {
+            const double dx = xi - px[j], dy = yi - py[j], dz = zi - pz[j];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if ((d2 > loCut * loCut) & (d2 < hiCut * hiCut)) continue;
+          }
+        }
+        errAct.colJ.push_back(j);
+        errAct.low2.push_back(pbLow2[k]);
+        errAct.high2.push_back(pbHigh2[k]);
+      }
+    }
+    errAct.rowStart[n] = errAct.colJ.size();
+    hasErrAct = errAct.colJ.size() <= (totalPairs * 7) / 8;
+  };
+
+  rebuildErrAct();
+  double step = 0.05;
+  double error = hasErrAct
+      ? boundsErrorSoA<true, true, false>(ws.px.data(), ws.py.data(), ws.pz.data(), PB, errAct, PR, INFINITY,
+                                          ws.gx.data(), ws.gy.data(), ws.gz.data())
+      : boundsErrorSoA<true, false, false>(ws.px.data(), ws.py.data(), ws.pz.data(), PB, errAct, PR, INFINITY,
+                                           ws.gx.data(), ws.gy.data(), ws.gz.data());
+  int taken = 0, restarts = 0;
+  for (; taken < maxSteps; ++taken) {
+    const double size = hypotSoA(ws.gx.data(), ws.gy.data(), ws.gz.data(), n);
+    if (size < 1e-9) break;
+    bool improved = false, haveGrad = false, usedAct = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      const double factor = step / size;
+      const double* px = ws.px.data(); const double* py = ws.py.data(); const double* pz = ws.pz.data();
+      const double* gx = ws.gx.data(); const double* gy = ws.gy.data(); const double* gz = ws.gz.data();
+      double* tx = ws.tx.data(); double* ty = ws.ty.data(); double* tz = ws.tz.data();
+      double maxDisp2 = 0.0;
+      if (hasErrAct) {
+        const double* r0x = ws.p0x.data(); const double* r0y = ws.p0y.data(); const double* r0z = ws.p0z.data();
+        for (int i = 0; i < n; ++i) {
+          const double nx = px[i] - factor * gx[i];
+          const double ny = py[i] - factor * gy[i];
+          const double nz = pz[i] - factor * gz[i];
+          tx[i] = nx; ty[i] = ny; tz[i] = nz;
+          const double dx = nx - r0x[i], dy = ny - r0y[i], dz = nz - r0z[i];
+          const double d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 > maxDisp2) maxDisp2 = d2;
+        }
+      } else {
+        for (int i = 0; i < n; ++i) {
+          tx[i] = px[i] - factor * gx[i];
+          ty[i] = py[i] - factor * gy[i];
+          tz[i] = pz[i] - factor * gz[i];
+        }
+      }
+      const bool useAct = hasErrAct && (maxDisp2 < errSkin2);
+      // Attempts 0 and 1 account for >99.9% of accepted steps: compute trial error and gradient
+      // together with exact early-abort when acc >= error, avoiding a second pass on acceptance.
+      double next;
+      if (attempt <= 1) {
+        next = useAct
+            ? boundsErrorSoA<true, true, true>(tx, ty, tz, PB, errAct, PR, error,
+                                               ws.tgx.data(), ws.tgy.data(), ws.tgz.data())
+            : boundsErrorSoA<true, false, true>(tx, ty, tz, PB, errAct, PR, error,
+                                                ws.tgx.data(), ws.tgy.data(), ws.tgz.data());
+        if (next < error) {
+          ws.px.swap(ws.tx); ws.py.swap(ws.ty); ws.pz.swap(ws.tz);
+          ws.gx.swap(ws.tgx); ws.gy.swap(ws.tgy); ws.gz.swap(ws.tgz);
+          error = next; step *= 1.3; improved = true; haveGrad = true; usedAct = useAct;
+          break;
+        }
+      } else {
+        next = useAct
+            ? boundsErrorSoA<false, true, true>(tx, ty, tz, PB, errAct, PR, error, nullptr, nullptr, nullptr)
+            : boundsErrorSoA<false, false, true>(tx, ty, tz, PB, errAct, PR, error, nullptr, nullptr, nullptr);
+        if (next < error) {
+          ws.px.swap(ws.tx); ws.py.swap(ws.ty); ws.pz.swap(ws.tz);
+          error = next; step *= 1.3; improved = true; haveGrad = false; usedAct = useAct;
+          break;
+        }
+      }
+      step *= 0.4;
+    }
+    if (!improved) {
+      if (restarts >= 4) break;
+      ++restarts;
+      step = 0.05;
+      continue;
+    }
+    if (hasErrAct && !usedAct) rebuildErrAct();
+    if (!haveGrad) {
+      if (hasErrAct) {
+        boundsErrorSoA<true, true, false>(ws.px.data(), ws.py.data(), ws.pz.data(), PB, errAct, PR, INFINITY,
+                                          ws.gx.data(), ws.gy.data(), ws.gz.data());
+      } else {
+        boundsErrorSoA<true, false, false>(ws.px.data(), ws.py.data(), ws.pz.data(), PB, errAct, PR, INFINITY,
+                                           ws.gx.data(), ws.gy.data(), ws.gz.data());
+      }
+    }
+    if (error < 1e-8) break;
+  }
+  std::vector<double> out(3 * (size_t)n);
+  for (int i = 0; i < n; ++i) {
+    out[(size_t)i * 3] = ws.px[i];
+    out[(size_t)i * 3 + 1] = ws.py[i];
+    out[(size_t)i * 3 + 2] = ws.pz[i];
+  }
+  return {std::move(out), error, taken};
+}
+
+}  // namespace detail
+
+inline std::vector<double> embedBounds(const Bounds& B, double seed) {
+  detail::EmbedWorkspace ws;
+  std::vector<double> coordinates;
+  detail::embedBoundsWith(B, seed, ws, coordinates);
   return coordinates;
 }
 
 inline double projectOntoBounds(std::vector<double>& p, const Bounds& B, int rounds) {
-  int n = B.n;
-  double worst = 0;
-  for (int round = 0; round < rounds; ++round) {
-    worst = 0;
-    for (int i = 0; i < n; ++i)
-      for (int j = i + 1; j < n; ++j) {
-        double dx = p[i * 3] - p[j * 3], dy = p[i * 3 + 1] - p[j * 3 + 1], dz = p[i * 3 + 2] - p[j * 3 + 2];
-        double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-        double low = B.lower[(size_t)i * n + j], high = B.upper[(size_t)i * n + j], target;
-        if (distance < low) target = low;
-        else if (distance > high) target = high;
-        else continue;
-        double violation = std::fabs(target - distance);
-        if (violation > worst) worst = violation;
-        if (distance < 1e-9) { p[i * 3] += 0.01; continue; }
-        double scale = (0.5 * (target - distance)) / distance;
-        p[i * 3] += scale * dx; p[i * 3 + 1] += scale * dy; p[i * 3 + 2] += scale * dz;
-        p[j * 3] -= scale * dx; p[j * 3 + 1] -= scale * dy; p[j * 3 + 2] -= scale * dz;
-      }
-    if (worst < 1e-6) break;
+  const int n = B.n;
+  detail::PackedBounds PB(B);
+  detail::RefineWorkspace ws;
+  ws.px.resize(n); ws.py.resize(n); ws.pz.resize(n);
+  for (int i = 0; i < n; ++i) {
+    ws.px[i] = p[(size_t)i * 3];
+    ws.py[i] = p[(size_t)i * 3 + 1];
+    ws.pz[i] = p[(size_t)i * 3 + 2];
+  }
+  double worst = detail::projectOntoBoundsSoA(ws.px.data(), ws.py.data(), ws.pz.data(), PB, rounds, ws);
+  for (int i = 0; i < n; ++i) {
+    p[(size_t)i * 3] = ws.px[i];
+    p[(size_t)i * 3 + 1] = ws.py[i];
+    p[(size_t)i * 3 + 2] = ws.pz[i];
   }
   return worst;
 }
@@ -1434,9 +2285,6 @@ inline double signedVolume(const std::vector<double>& p, int a, int b, int c, in
   double bx = p[b * 3] - p[d * 3], by = p[b * 3 + 1] - p[d * 3 + 1], bz = p[b * 3 + 2] - p[d * 3 + 2];
   double cx = p[c * 3] - p[d * 3], cy = p[c * 3 + 1] - p[d * 3 + 1], cz = p[c * 3 + 2] - p[d * 3 + 2];
   return ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
-}
-inline void cross3(const double* p, const double* q, double* r) {
-  r[0] = p[1] * q[2] - p[2] * q[1]; r[1] = p[2] * q[0] - p[0] * q[2]; r[2] = p[0] * q[1] - p[1] * q[0];
 }
 inline void addVolumeGradient(const std::vector<double>& p, int a, int b, int c, int d, double push, std::vector<double>& gradient) {
   double u[3], v[3], w[3];
@@ -1450,8 +2298,6 @@ inline void addVolumeGradient(const std::vector<double>& p, int a, int b, int c,
     gradient[d * 3 + k] -= push * (da[k] + db[k] + dc[k]);
   }
 }
-
-struct Restraints { std::vector<std::array<int, 4>> planar; std::vector<std::array<int, 3>> linear; std::vector<Centre> chiral; };
 
 inline double boundsError(const std::vector<double>& p, const Bounds& B, const Restraints& R, std::vector<double>* gradient) {
   const double PLANARITY_WEIGHT = 0.05, LINEARITY_WEIGHT = 0.5;   // (stiffer planes stall the descent)
@@ -1529,36 +2375,11 @@ inline double boundsError(const std::vector<double>& p, const Bounds& B, const R
   return error;
 }
 
-struct Refined { std::vector<double> coordinates; double error; int steps; };
 inline Refined refineCoordinates(const std::vector<double>& coordinates, const Bounds& B, const Restraints& R) {
-  int n = B.n, maxSteps = 400;
-  std::vector<double> point = coordinates;
-  projectOntoBounds(point, B, 1000);
-  std::vector<double> gradient(3 * (size_t)n, 0);
-  double step = 0.05;
-  double error = boundsError(point, B, R, &gradient);
-  std::vector<double> trial(3 * (size_t)n, 0);
-  int taken = 0, restarts = 0;
-  for (; taken < maxSteps; ++taken) {
-    double size = hypotOf(gradient);
-    if (size < 1e-9) break;
-    bool improved = false;
-    for (int attempt = 0; attempt < 20; ++attempt) {
-      for (int i = 0; i < 3 * n; ++i) trial[i] = point[i] - (step / size) * gradient[i];
-      double next = boundsError(trial, B, R, nullptr);
-      if (next < error) { point.swap(trial); error = next; step *= 1.3; improved = true; break; }
-      step *= 0.4;
-    }
-    if (!improved) {
-      if (restarts >= 4) break;
-      ++restarts;
-      step = 0.05;
-      continue;
-    }
-    boundsError(point, B, R, &gradient);
-    if (error < 1e-8) break;
-  }
-  return {point, error, taken};
+  detail::PackedBounds PB(B);
+  detail::PreparedRestraints PR(R, B.torsions);
+  detail::RefineWorkspace ws;
+  return detail::refineCoordinatesWith(coordinates, PB, PR, ws);
 }
 
 // ---------------------------------------------------------------- component.js
@@ -1589,11 +2410,16 @@ inline Component smilesComponent(const std::string& smiles, const std::string& c
   R.linear = linearTriples(g, bounds.sigma, bounds.pi);
   double seed = hashOf(smiles);
   const int attempts = 16;
+  const detail::PackedBounds PB(bounds);
+  const detail::PreparedRestraints PR(R, bounds.torsions);
+  detail::EmbedWorkspace embWs;
+  detail::RefineWorkspace refWs;
+  std::vector<double> start;
   bool have = false;
   Refined best;
   for (int attempt = 0; attempt < attempts; ++attempt) {
-    std::vector<double> start = embedBounds(bounds, seed + attempt * 7919.0);
-    Refined one = refineCoordinates(start, bounds, R);
+    detail::embedBoundsWith(bounds, seed + attempt * 7919.0, embWs, start);
+    Refined one = detail::refineCoordinatesWith(start, PB, PR, refWs);
     if (!have || one.error < best.error) { best = std::move(one); have = true; }
     if (best.error < 1e-3) break;
   }
