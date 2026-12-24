@@ -87,7 +87,7 @@ class Unpacker {
     return v;
   }
   Msg str(uint64_t len) {
-    if (p_ + len > n_) throw std::runtime_error("BinaryCIF: truncated");
+    if (len > n_ - p_) throw std::runtime_error("BinaryCIF: truncated");
     Msg v; v.k = Msg::Str; v.s.assign((const char*)d_ + p_, len); p_ += len; return v;
   }
   Msg bin(uint64_t len) { Msg v = str(len); v.k = Msg::Bin; return v; }
@@ -141,31 +141,53 @@ inline Column byteArray(const string& data, int type) {
   return c;
 }
 
+inline const Msg& req(const Msg& m, const char* key, Msg::K expected) {
+  const Msg* p = m.get(key);
+  if (!p || p->k != expected) throw std::runtime_error(string("BinaryCIF: missing or invalid field ") + key);
+  return *p;
+}
+inline double reqNum(const Msg& m, const char* key) {
+  const Msg* p = m.get(key);
+  if (!p || (p->k != Msg::Int && p->k != Msg::Float))
+    throw std::runtime_error(string("BinaryCIF: missing or invalid numeric field ") + key);
+  return p->num();
+}
+
 /** Undo a column's encodings, last applied first (bcif.js `decode`). */
 inline Column decode(const Msg& data, const Msg& encodings) {
+  if (encodings.k != Msg::Arr) throw std::runtime_error("BinaryCIF: encoding must be an array");
   Column v;
   bool raw = true;   // `data` still the packed bytes
   const string bytes = data.s;
   for (size_t k = encodings.a.size(); k-- > 0;) {
     const Msg& e = encodings.a[k];
-    const string kind = e.get("kind")->s;
-    auto num = [&](const char* key) { return e.get(key)->num(); };
+    if (e.k != Msg::Map) throw std::runtime_error("BinaryCIF: encoding entry must be a map");
+    const string kind = req(e, "kind", Msg::Str).s;
+    auto num = [&](const char* key) { return reqNum(e, key); };
     if (kind == "ByteArray") {
       v = byteArray(bytes, (int)num("type"));
     } else if (kind == "FixedPoint") {
-      for (double& x : v.num) x = x / num("factor");
+      const double factor = num("factor");
+      if (!std::isfinite(factor) || factor == 0.0) throw std::runtime_error("BinaryCIF: invalid FixedPoint factor");
+      for (double& x : v.num) x = x / factor;
     } else if (kind == "IntervalQuantization") {
-      const double lo = num("min"), step = (num("max") - lo) / (num("numSteps") - 1);
+      const double numSteps = num("numSteps");
+      if (!std::isfinite(numSteps) || numSteps < 2.0) throw std::runtime_error("BinaryCIF: invalid IntervalQuantization numSteps");
+      const double lo = num("min"), step = (num("max") - lo) / (numSteps - 1);
       for (double& x : v.num) x = lo + step * x;
     } else if (kind == "RunLength") {
       vector<double> out;
-      for (size_t i = 0; i + 1 < v.num.size(); i += 2) for (long long r = 0; r < (long long)v.num[i + 1]; ++r) out.push_back(v.num[i]);
+      for (size_t i = 0; i + 1 < v.num.size(); i += 2) {
+        const double reps = v.num[i + 1];
+        if (!std::isfinite(reps) || reps < 0.0 || reps > 1e8) throw std::runtime_error("BinaryCIF: invalid RunLength count");
+        for (long long r = 0; r < (long long)reps; ++r) out.push_back(v.num[i]);
+      }
       v.num = std::move(out);
     } else if (kind == "Delta") {
       double acc = num("origin");
       for (double& x : v.num) { acc += x; x = acc; }
     } else if (kind == "IntegerPacking") {
-      const bool unsign = e.get("isUnsigned")->b;
+      const bool unsign = req(e, "isUnsigned", Msg::Bool).b;
       const int bc = (int)num("byteCount");
       // The upper limit continues a value, and for a signed packing the lower too.
       const double upper = unsign ? (bc == 1 ? 0xff : 0xffff) : (bc == 1 ? 0x7f : 0x7fff);
@@ -178,18 +200,26 @@ inline Column decode(const Msg& data, const Msg& encodings) {
       }
       v.num = std::move(out);
     } else if (kind == "StringArray") {
-      Msg offData; offData.k = Msg::Bin; offData.s = e.get("offsets")->s;
+      Msg offData; offData.k = Msg::Bin; offData.s = req(e, "offsets", Msg::Bin).s;
       Msg idxData; idxData.k = Msg::Bin; idxData.s = bytes;
-      const Column offsets = decode(offData, *e.get("offsetEncoding"));
-      const Column indices = decode(idxData, *e.get("dataEncoding"));
-      const string& text = e.get("stringData")->s;
+      const Column offsets = decode(offData, req(e, "offsetEncoding", Msg::Arr));
+      const Column indices = decode(idxData, req(e, "dataEncoding", Msg::Arr));
+      const string& text = req(e, "stringData", Msg::Str).s;
       vector<string> strings;
       for (size_t i = 0; i + 1 < offsets.num.size(); ++i) {
-        strings.push_back(text.substr((size_t)offsets.num[i], (size_t)(offsets.num[i + 1] - offsets.num[i])));
+        const double lo = offsets.num[i], hi = offsets.num[i + 1];
+        if (!std::isfinite(lo) || !std::isfinite(hi) || lo < 0.0 || hi < lo || hi > (double)text.size())
+          throw std::runtime_error("BinaryCIF: StringArray offset out of range");
+        strings.push_back(text.substr((size_t)lo, (size_t)(hi - lo)));
       }
       v.strings = true;
       v.str.clear();
-      for (const double ix : indices.num) v.str.push_back(ix < 0 ? string() : strings[(size_t)ix]);
+      for (const double ix : indices.num) {
+        if (!std::isfinite(ix)) throw std::runtime_error("BinaryCIF: non-finite StringArray index");
+        if (ix < 0.0) { v.str.push_back(string()); continue; }
+        if (ix >= (double)strings.size()) throw std::runtime_error("BinaryCIF: StringArray index out of range");
+        v.str.push_back(strings[(size_t)ix]);
+      }
     } else {
       throw std::runtime_error("BinaryCIF: unknown encoding " + kind);
     }
@@ -201,7 +231,7 @@ inline Column decode(const Msg& data, const Msg& encodings) {
 
 /** `String(x)`: an integral value as its digits, any other as the shortest text that reads back. */
 inline string text(double x) {
-  if (x == (double)(long long)x && std::fabs(x) < 1e15) return std::to_string((long long)x);
+  if (std::isfinite(x) && std::fabs(x) < 1e15 && x == (double)(long long)x) return std::to_string((long long)x);
   return lf::toCharsShortest(x);
 }
 
@@ -209,21 +239,31 @@ inline string text(double x) {
 inline cif::Block parseBinaryBlock(const string& bytes) {
   Unpacker u(bytes);
   const Msg file = u.value();
+  if (file.k != Msg::Map) throw std::runtime_error("BinaryCIF: root must be a map");
   const Msg* blocks = file.get("dataBlocks");
-  if (!blocks || blocks->a.empty()) throw std::runtime_error("BinaryCIF holds no data block");
+  if (!blocks || blocks->k != Msg::Arr || blocks->a.empty() || blocks->a[0].k != Msg::Map)
+    throw std::runtime_error("BinaryCIF holds no data block");
   cif::Block out;
-  for (const Msg& category : blocks->a[0].get("categories")->a) {
-    string name = category.get("name")->s;
+  std::set<std::pair<string, string>> fields;
+  for (const Msg& category : req(blocks->a[0], "categories", Msg::Arr).a) {
+    if (category.k != Msg::Map) throw std::runtime_error("BinaryCIF: category must be a map");
+    string name = req(category, "name", Msg::Str).s;
     if (!name.empty() && name[0] == '_') name.erase(0, 1);
+    name = cif::dataName(name);
     auto& cat = out[name];
-    for (const Msg& column : category.get("columns")->a) {
-      const Msg& data = *column.get("data");
-      const Column values = decode(*data.get("data"), *data.get("encoding"));
+    for (const Msg& column : req(category, "columns", Msg::Arr).a) {
+      if (column.k != Msg::Map) throw std::runtime_error("BinaryCIF: column must be a map");
+      const Msg& data = req(column, "data", Msg::Map);
+      const Column values = decode(req(data, "data", Msg::Bin), req(data, "encoding", Msg::Arr));
       const Msg* maskMsg = column.get("mask");
       Column mask;
       const bool masked = maskMsg && maskMsg->k == Msg::Map;
-      if (masked) mask = decode(*maskMsg->get("data"), *maskMsg->get("encoding"));
-      vector<string>& dst = cat[column.get("name")->s];
+      if (masked) mask = decode(req(*maskMsg, "data", Msg::Bin), req(*maskMsg, "encoding", Msg::Arr));
+      const string rawCol = req(column, "name", Msg::Str).s;
+      const string col = name == "msa_paths_by_chain_id" ? rawCol : cif::dataName(rawCol);
+      if (!fields.emplace(name, cif::asciiLower(col)).second)
+        throw std::runtime_error("Duplicate CIF field _" + name + "." + rawCol);
+      vector<string>& dst = cat[col];
       const size_t n = values.strings ? values.str.size() : values.num.size();
       dst.reserve(n);
       for (size_t i = 0; i < n; ++i) {
