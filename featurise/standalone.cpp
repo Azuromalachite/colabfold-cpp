@@ -1145,7 +1145,7 @@ static const std::set<std::string>& readsInput(const std::string& port) {
   static const std::set<std::string> AF2 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "template", "template-search-chains",
                                             "max-msa", "max-extra", "msa-mask", "template-pad", "ccd", "max-template-date", "prepared"};
   static const std::set<std::string> EF2 = {"job", "sequence", "a3m", "kinds", "ligands", "smiles", "modify", "ccd", "max-msa", "prepared"};
-  static const std::set<std::string> BIOEMU2 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "ccd", "max-msa", "physicality", "prepared"};
+  static const std::set<std::string> BIOEMU2 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "ccd", "max-msa", "contacts", "physicality", "prepared"};
   return port == "af3" ? AF3 : port == "af2" ? AF2 : port == "bioemu2" ? BIOEMU2 : EF2;
 }
 
