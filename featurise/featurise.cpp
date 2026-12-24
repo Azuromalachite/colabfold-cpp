@@ -147,7 +147,11 @@ static int resolveMain(int argc, char** argv) {
   try {
     lf::Json request = lf::parseJson(lf::readFile(argv[1]));
     std::string out = argv[2];
-    if (system(("mkdir -p " + lf::search::shellQuote(out)).c_str()) != 0) throw std::runtime_error("cannot create " + out);
+    {
+      std::error_code ec;
+      std::filesystem::create_directories(out, ec);
+      if (ec) throw std::runtime_error("cannot create " + out + ": " + ec.message());
+    }
     const lf::Json* entities = request.get("entities");
     struct Row { int chain; const lf::Json* t; };
     std::vector<Row> rows;
@@ -158,7 +162,12 @@ static int resolveMain(int argc, char** argv) {
         std::string type = field(&e, "type");
         if (type == "contact") continue;
         const lf::Json* c = e.get("copies");
-        int copies = c && c->isNumber() ? (int)c->n : 1;
+        int copies = 1;
+        if (c != nullptr) {
+          if (!c->isNumber() || !lf::jsIsInteger(c->n) || c->n < 1 || c->n > 10000)
+            throw std::runtime_error("resolve-templates: copies must be an integer in 1..10000");
+          copies = (int)c->n;
+        }
         for (int copy = 0; copy < copies; ++copy) {
           if (type != "protein" && type != "dna" && type != "rna") continue;
           const lf::Json* t = e.get("template");
