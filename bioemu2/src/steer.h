@@ -15,15 +15,18 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
-#include <exception>
-#include <thread>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -333,210 +336,1280 @@ inline double overlapPair(const double* c, int i, int j, double minimum, double*
   return e;
 }
 
+// ---- fast bit-exact internals: spatial hash, Verlet lists, flat-bottom certificates, active sets, worker pool -------
+namespace detail {
+
+enum SpecKind : uint8_t {
+  SK_UNKNOWN = 0,
+  SK_SYM_COM,
+  SK_INTER_VDW,
+  SK_POSEBUSTERS,
+  SK_CHIRAL,
+  SK_STEREO,
+  SK_PLANAR,
+  SK_INTRA_VDW,
+  SK_LOCAL_CLASH,
+  SK_BOND_LEN,
+  SK_BOND_ANG
+};
+
+inline SpecKind parseKind(const std::string& kind) {
+  if (kind == "SymmetricChainCOMPotential") return SK_SYM_COM;
+  if (kind == "InterChainVDWOverlapPotential") return SK_INTER_VDW;
+  if (kind == "PoseBustersPotential") return SK_POSEBUSTERS;
+  if (kind == "ChiralAtomPotential") return SK_CHIRAL;
+  if (kind == "StereoBondPotential") return SK_STEREO;
+  if (kind == "PlanarBondPotential") return SK_PLANAR;
+  if (kind == "IntraChainVDWOverlapPotential") return SK_INTRA_VDW;
+  if (kind == "PolymerLocalClashPotential") return SK_LOCAL_CLASH;
+  if (kind == "BondLengthPotential") return SK_BOND_LEN;
+  if (kind == "BondAnglePotential") return SK_BOND_ANG;
+  return SK_UNKNOWN;
+}
+
+struct FlatParams {
+  double buffer = std::numeric_limits<double>::quiet_NaN();
+  double bondBuffer = std::numeric_limits<double>::quiet_NaN();
+  double angleBuffer = std::numeric_limits<double>::quiet_NaN();
+  double clashBuffer = std::numeric_limits<double>::quiet_NaN();
+  double minDistance = std::numeric_limits<double>::quiet_NaN();
+};
+
+inline void extractAllFlatParams(const StepParams& p, size_t nSpecs, std::vector<FlatParams>& out) {
+  out.resize(nSpecs);
+  auto findVec = [&](const char* k) -> const std::vector<double>* {
+    auto it = p.buffers.find(k);
+    return it != p.buffers.end() ? &it->second : nullptr;
+  };
+  const auto* vBuf = findVec("buffer");
+  const auto* vBB = findVec("bond_buffer");
+  const auto* vAB = findVec("angle_buffer");
+  const auto* vCB = findVec("clash_buffer");
+  const auto* vMD = findVec("minimum_distance");
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  for (size_t i = 0; i < nSpecs; ++i) {
+    out[i].buffer = (vBuf && i < vBuf->size()) ? (*vBuf)[i] : qnan;
+    out[i].bondBuffer = (vBB && i < vBB->size()) ? (*vBB)[i] : qnan;
+    out[i].angleBuffer = (vAB && i < vAB->size()) ? (*vAB)[i] : qnan;
+    out[i].clashBuffer = (vCB && i < vCB->size()) ? (*vCB)[i] : qnan;
+    out[i].minDistance = (vMD && i < vMD->size()) ? (*vMD)[i] : qnan;
+  }
+}
+
+inline int ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_ctzll(x);
+#else
+  int n = 0;
+  while ((x & 1ull) == 0) { x >>= 1; ++n; }
+  return n;
+#endif
+}
+
+// IEEE-safe conservative squared distance bounds: if s in [lo2Safe, hi2Safe], sqrt(s) is guaranteed in [lo, hi].
+inline void safeDist2Bounds(double lo, double hi, double& lo2Safe, double& hi2Safe) {
+  if (!std::isfinite(lo) || std::isnan(hi) || lo > hi) {
+    lo2Safe = 1.0;
+    hi2Safe = -1.0;
+    return;
+  }
+  if (lo <= 0.0) lo2Safe = 0.0;
+  else if (lo < 1e150) lo2Safe = lo * lo * (1.0 + 1e-11) + 1e-30;
+  else { lo2Safe = 1.0; hi2Safe = -1.0; return; }
+  if (!std::isfinite(hi) || hi >= 1e150) hi2Safe = 1e300;
+  else if (hi <= 0.0) hi2Safe = -1.0;
+  else hi2Safe = hi * hi * (1.0 - 1e-11);
+}
+
+// IEEE-safe conservative cosine bounds for BondAnglePotential:
+// when sa, sb in (1e-10, 1e140) and ab / sqrt(sa*sb) is strictly within [cosHiSafe, cosLoSafe],
+// angle(c, i, j, centre) is guaranteed to satisfy lo <= theta <= hi with 0 energy & 0 gradient.
+struct AngleFastBound {
+  double cosHi = 2.0, cosHi2 = 0.0;   // lower bound on cos(theta) = ab / sqrt(sa * sb)
+  double cosLo = -2.0, cosLo2 = 0.0;  // upper bound on cos(theta)
+  bool enabled = false;
+};
+
+inline AngleFastBound makeAngleFastBound(double lo, double hi) {
+  AngleFastBound b;
+  if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) return b;
+  const double cHi = hi >= 3.1402 ? -2.0 : (std::cos(hi) + 1e-4);
+  const double cLo = lo <= 0.0014 ? 2.0 : (std::cos(lo) - 1e-4);
+  if (cHi >= cLo) return b;
+  b.cosHi = cHi; b.cosHi2 = cHi * cHi;
+  b.cosLo = cLo; b.cosLo2 = cLo * cLo;
+  b.enabled = true;
+  return b;
+}
+
+inline bool angleSafeZero(double sa, double sb, double ab, const AngleFastBound& b) {
+  if (!b.enabled) return false;
+  if (!(sa > 1e-10 && sb > 1e-10 && sa < 1e140 && sb < 1e140 && std::isfinite(ab))) return false;
+  const double prod = sa * sb;
+  const double ab2 = ab * ab;
+  // Check ab / sqrt(prod) >= b.cosHi
+  if (b.cosHi > -1.0) {
+    if (b.cosHi >= 1.0) return false;
+    if (b.cosHi <= 0.0) {
+      if (ab < 0.0 && ab2 > b.cosHi2 * prod) return false;
+    } else {
+      if (!(ab > 0.0 && ab2 >= b.cosHi2 * prod)) return false;
+    }
+  }
+  // Check ab / sqrt(prod) <= b.cosLo
+  if (b.cosLo < 1.0) {
+    if (b.cosLo <= -1.0) return false;
+    if (b.cosLo >= 0.0) {
+      if (ab > 0.0 && ab2 > b.cosLo2 * prod) return false;
+    } else {
+      if (!(ab < 0.0 && ab2 >= b.cosLo2 * prod)) return false;
+    }
+  }
+  return true;
+}
+
+inline double safeMin2(double minimum) {
+  if (!(minimum < 1e150)) return std::numeric_limits<double>::quiet_NaN();
+  if (minimum <= 0.0) return 0.0;
+  return minimum * minimum * (1.0 + 1e-11) + 1e-30;
+}
+
+// Inline single-pass BondLength / PoseBusters distance evaluation (avoids calling distance() twice on violation)
+inline double evalDistFlatBottom(const double* c, int i, int j, double lo, double hi, double lo2Safe, double hi2Safe,
+                                 double* grad, double weight, bool& violated) {
+  const double rx = c[i * 3] - c[j * 3];
+  const double ry = c[i * 3 + 1] - c[j * 3 + 1];
+  const double rz = c[i * 3 + 2] - c[j * 3 + 2];
+  const double s = rx * rx + ry * ry + rz * rz;
+  if (s >= lo2Safe && s <= hi2Safe) { violated = false; return 0.0; }
+  const double d = s > 0.0 ? std::sqrt(s) : 0.0;
+  const auto [e, de] = flatBottom(d, lo, hi);
+  violated = (de != 0.0) || !(e == 0.0);
+  if (grad && de != 0.0 && weight != 0.0 && d > 0.0) {
+    const double g = de * weight;
+    const double f = g / d, fn = -g / d;
+    grad[i * 3] += rx * f; grad[i * 3 + 1] += ry * f; grad[i * 3 + 2] += rz * f;
+    grad[j * 3] += rx * fn; grad[j * 3 + 1] += ry * fn; grad[j * 3 + 2] += rz * fn;
+  }
+  return e;
+}
+
+inline double evalOverlapFast(const double* c, int i, int j, double minimum, double min2Safe,
+                              double* grad, double weight, bool& violated) {
+  const double rx = c[i * 3] - c[j * 3];
+  const double ry = c[i * 3 + 1] - c[j * 3 + 1];
+  const double rz = c[i * 3 + 2] - c[j * 3 + 2];
+  const double d2 = rx * rx + ry * ry + rz * rz;
+  if (d2 >= min2Safe) { violated = false; return 0.0; }
+  const double d = std::sqrt(d2 + 1e-12);
+  const double e = minimum - d;
+  if (e <= 0.0) { violated = false; return 0.0; }
+  violated = true;
+  if (grad && weight != 0.0) {
+    const double fNeg = -weight / d, fPos = weight / d;
+    grad[i * 3] += rx * fNeg; grad[i * 3 + 1] += ry * fNeg; grad[i * 3 + 2] += rz * fNeg;
+    grad[j * 3] += rx * fPos; grad[j * 3 + 1] += ry * fPos; grad[j * 3 + 2] += rz * fPos;
+  }
+  return e;
+}
+
+inline double evalAngleFast(const double* c, int i, int j, int centre, double lo, double hi, const AngleFastBound& fb,
+                            double* grad, double weight, bool& violated) {
+  const double ax = c[i * 3] - c[centre * 3], ay = c[i * 3 + 1] - c[centre * 3 + 1], az = c[i * 3 + 2] - c[centre * 3 + 2];
+  const double bx = c[j * 3] - c[centre * 3], by = c[j * 3 + 1] - c[centre * 3 + 1], bz = c[j * 3 + 2] - c[centre * 3 + 2];
+  const double sa = ax * ax + ay * ay + az * az;
+  const double sb = bx * bx + by * by + bz * bz;
+  const double ab = ax * bx + ay * by + az * bz;
+  if (angleSafeZero(sa, sb, ab, fb)) { violated = false; return 0.0; }
+  constexpr double eps = 1e-6;
+  const double la = std::sqrt(sa), lb = std::sqrt(sb);
+  const double na = std::max(la, eps), nb = std::max(lb, eps);
+  const double invNa = 1.0 / na, invNb = 1.0 / nb;
+  const double ua0 = ax * invNa, ua1 = ay * invNa, ua2 = az * invNa;
+  const double ub0 = bx * invNb, ub1 = by * invNb, ub2 = bz * invNb;
+  const double raw = ua0 * ub0 + ua1 * ub1 + ua2 * ub2;
+  const double clipped = std::min(std::max(raw, -1.0 + eps), 1.0 - eps);
+  const double theta = lf::jsmath::acos(clipped);
+  const auto [val, de] = flatBottom(theta, lo, hi);
+  violated = (de != 0.0) || !(val == 0.0);
+  const double g = de * weight;
+  if (grad && g != 0.0 && raw > -1.0 + eps && raw < 1.0 - eps) {
+    const double gd = -g / std::sqrt(1.0 - clipped * clipped);
+    double ga0, ga1, ga2, gb0, gb1, gb2;
+    {
+      const double gu0 = ub0 * gd, gu1 = ub1 * gd, gu2 = ub2 * gd;
+      if (la > eps) {
+        const double p = ua0 * gu0 + ua1 * gu1 + ua2 * gu2;
+        ga0 = (gu0 - ua0 * p) * invNa; ga1 = (gu1 - ua1 * p) * invNa; ga2 = (gu2 - ua2 * p) * invNa;
+      } else {
+        ga0 = gu0 * invNa; ga1 = gu1 * invNa; ga2 = gu2 * invNa;
+      }
+    }
+    {
+      const double gu0 = ua0 * gd, gu1 = ua1 * gd, gu2 = ua2 * gd;
+      if (lb > eps) {
+        const double p = ub0 * gu0 + ub1 * gu1 + ub2 * gu2;
+        gb0 = (gu0 - ub0 * p) * invNb; gb1 = (gu1 - ub1 * p) * invNb; gb2 = (gu2 - ub2 * p) * invNb;
+      } else {
+        gb0 = gu0 * invNb; gb1 = gu1 * invNb; gb2 = gu2 * invNb;
+      }
+    }
+    grad[i * 3] += ga0; grad[i * 3 + 1] += ga1; grad[i * 3 + 2] += ga2;
+    grad[centre * 3] += ga0 * -1.0; grad[centre * 3 + 1] += ga1 * -1.0; grad[centre * 3 + 2] += ga2 * -1.0;
+    grad[j * 3] += gb0; grad[j * 3 + 1] += gb1; grad[j * 3 + 2] += gb2;
+    grad[centre * 3] += gb0 * -1.0; grad[centre * 3 + 1] += gb1 * -1.0; grad[centre * 3 + 2] += gb2 * -1.0;
+  }
+  return val;
+}
+
+// ---- Unconditional O(N) Cell-Packed Half-Shell Spatial Hash & Verlet List -------------------------------------------
+struct VdwPair {
+  int a3, b3;
+  double minD, minD2;
+};
+
+struct RawPair {
+  int a, b;
+};
+
+struct CellKey {
+  int64_t x, y, z;
+  bool operator==(const CellKey& o) const { return x == o.x && y == o.y && z == o.z; }
+};
+
+inline uint64_t hashCellKey(int64_t x, int64_t y, int64_t z) {
+  uint64_t h = (uint64_t)x * 73856093ull ^ (uint64_t)y * 19349663ull ^ (uint64_t)z * 83492791ull;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdull;
+  h ^= h >> 33;
+  return h;
+}
+
+// Reusable per-thread spatial hash + Verlet workspace (zero per-call heap churn)
+struct SpatialWorkspace {
+  // Tier-1: Halo dense 3D grid (O(1) L1-cache lookup with zero hashing when bbox <= 8*M+4096 cells)
+  std::vector<int> denseGrid, denseUsed, cellGridIdx;
+  // Tier-2: Inline-key 64-bit open-addressed spatial hash (<=25% load factor, O(M) for arbitrary huge bboxes)
+  std::vector<uint64_t> htKey;  // packed (cx, cy, cz) + 1; 0 = empty
+  std::vector<int> htCid, htUsed;
+  std::vector<CellKey> cellKeys;
+
+  std::vector<int> cellCount, cellStart, cellFill, cellChain, atomCell;
+
+  // Cell-packed SoA arrays for cache-friendly, indirect-free inner cell-pair loops
+  std::vector<double> px, py, pz, prad, pradS;
+  std::vector<int> pchain, patom;
+  std::vector<uint8_t> pflags;  // bit 0: interEligible, bit 1: polyEligible
+
+  // Raw unordered half-shell candidates + counting sort buffers for canonical (a, b) ordering
+  std::vector<RawPair> rawInter, rawIntra;
+  std::vector<int> deg, head, sortedB;
+
+  // Scratch for SymmetricChainCOM and standalone energy()/energies()/nearPairs()
+  std::vector<double> com, count, gcom;
+  std::vector<int> tmpAtoms;
+  std::vector<FlatParams> tmpFps;
+  std::vector<SpecKind> tmpKinds;
+
+  // Verlet cache (used during steeredSample across gs=0,5,10,15 and FK->GD(gs=0), and fkcSample tN->tC)
+  struct VerletChannel {
+    bool valid = false;
+    double builtS = std::numeric_limits<double>::quiet_NaN();
+    double skin = 0.0;
+    std::vector<VdwPair> pairs;
+  };
+  std::vector<double> verletRef;   // snapshot coords (3 * nPad) at build time
+  std::vector<int> verletAtoms;    // union eligible atoms covered by verletRef
+  VerletChannel vInter, vIntra;
+
+  struct GridInfo {
+    bool useDense = false;
+    int numCells = 0;
+    int sx = 0, sy = 0;
+  };
+
+  void invalidateVerlet() {
+    vInter.valid = false;
+    vIntra.valid = false;
+  }
+
+  // Sort raw unordered pairs (a < b) into canonical ascending (a, b) order inside `head`/`sortedB`.
+  void bucketSortRaw(int nPad, const std::vector<RawPair>& raw) {
+    deg.assign(nPad, 0);
+    for (const RawPair& p : raw) ++deg[p.a];
+    head.resize(nPad + 1);
+    int total = 0;
+    for (int a = 0; a < nPad; ++a) { head[a] = total; total += deg[a]; }
+    head[nPad] = total;
+    sortedB.resize(total);
+    for (int a = 0; a < nPad; ++a) deg[a] = head[a];
+    for (const RawPair& p : raw) sortedB[deg[p.a]++] = p.b;
+  }
+
+  // Walk raw unordered pairs (a < b) in canonical ascending (a, b) order with optional sorted exclusion lists removed.
+  template <class Fn>
+  void forEachCanonicalPair(int nPad, const std::vector<RawPair>& raw, const std::vector<std::vector<int>>* ex, Fn&& fn) {
+    if (raw.empty()) return;
+    bucketSortRaw(nPad, raw);
+    for (int a = 0; a < nPad; ++a) {
+      const int lo = head[a], hi = head[a + 1];
+      if (lo == hi) continue;
+      if (hi - lo > 1) {
+        if (hi - lo <= 16) {
+          for (int i = lo + 1; i < hi; ++i) {
+            const int key = sortedB[i];
+            int j = i - 1;
+            while (j >= lo && sortedB[j] > key) { sortedB[j + 1] = sortedB[j]; --j; }
+            sortedB[j + 1] = key;
+          }
+        } else {
+          std::sort(sortedB.begin() + lo, sortedB.begin() + hi);
+        }
+      }
+      if (!ex || a >= (int)ex->size() || (*ex)[a].empty()) {
+        for (int q = lo; q < hi; ++q) fn(a, sortedB[q]);
+      } else {
+        const auto& mine = (*ex)[a];
+        const size_t exN = mine.size();
+        size_t at = 0;
+        for (int q = lo; q < hi; ++q) {
+          const int b = sortedB[q];
+          while (at < exN && mine[at] < b) ++at;
+          if (at < exN && mine[at] == b) continue;
+          fn(a, b);
+        }
+      }
+    }
+  }
+
+  void canonicalizeAndFilter(int nPad, const std::vector<RawPair>& raw, const std::vector<std::vector<int>>& ex,
+                             const std::vector<double>& radius, double s, std::vector<VdwPair>& out) {
+    out.clear();
+    if (raw.empty()) return;
+    out.reserve(raw.size());
+    forEachCanonicalPair(nPad, raw, &ex, [&](int a, int b) {
+      const double minD = (radius[a] + radius[b]) * s;
+      out.push_back({a * 3, b * 3, minD, safeMin2(minD)});
+    });
+  }
+
+  // Direct canonicalize + exclusion filter + overlapPair evaluation (zero VdwPair buffer traffic for non-Verlet calls!)
+  double canonicalizeAndEval(int nPad, const std::vector<RawPair>& raw, const std::vector<std::vector<int>>& ex,
+                             const std::vector<double>& radius, double s, const double* c, double* grad, double weight) {
+    if (raw.empty()) return 0.0;
+    double total = 0.0;
+    const bool doGrad = (grad != nullptr && weight != 0.0);
+    forEachCanonicalPair(nPad, raw, &ex, [&](int a, int b) {
+      const int a3 = a * 3, b3 = b * 3;
+      const double rx = c[a3] - c[b3], ry = c[a3 + 1] - c[b3 + 1], rz = c[a3 + 2] - c[b3 + 2];
+      const double d2 = rx * rx + ry * ry + rz * rz;
+      const double minD = (radius[a] + radius[b]) * s;
+      if (d2 >= safeMin2(minD)) return;
+      const double d = std::sqrt(d2 + 1e-12);
+      const double e = minD - d;
+      if (e <= 0.0) return;
+      total += e;
+      if (doGrad) {
+        const double fNeg = -weight / d, fPos = weight / d;
+        grad[a3] += rx * fNeg; grad[a3 + 1] += ry * fNeg; grad[a3 + 2] += rz * fNeg;
+        grad[b3] += rx * fPos; grad[b3 + 1] += ry * fPos; grad[b3 + 2] += rz * fPos;
+      }
+    });
+    return total;
+  }
+
+  // Build Tier-1 halo dense 3D grid or Tier-2 inline-key 64-bit open-addressed spatial hash.
+  // Returns false if bounding box exceeds 21-bit cell coordinates (> 5.8M Angstroms), requiring O(M^2) fallback.
+  bool buildGrid(const double* c, const std::vector<int>& atoms, const std::vector<int>* chain,
+                 double cellCut, GridInfo& g) {
+    const size_t M = atoms.size();
+    double lo[3] = {INF, INF, INF}, hi[3] = {-INF, -INF, -INF};
+    for (size_t i = 0; i < M; ++i) {
+      const int a3 = atoms[i] * 3;
+      const double x = c[a3], y = c[a3 + 1], z = c[a3 + 2];
+      if (x < lo[0]) lo[0] = x;
+      if (x > hi[0]) hi[0] = x;
+      if (y < lo[1]) lo[1] = y;
+      if (y > hi[1]) hi[1] = y;
+      if (z < lo[2]) lo[2] = z;
+      if (z > hi[2]) hi[2] = z;
+    }
+
+    const double cell = cellCut * (1.0 + 1e-9) + 1e-9;
+    const double invCell = 1.0 / cell;
+    int64_t dim[3] = {1, 1, 1};
+    if (!std::isfinite(invCell) || !(invCell > 0.0)) return false;
+    for (int d = 0; d < 3; ++d) {
+      const double span = hi[d] - lo[d];
+      if (!std::isfinite(span) || span * invCell >= (double)((1ll << 21) - 2)) return false;
+      dim[d] = (int64_t)std::floor(span * invCell) + 1;
+      if (dim[d] < 1) dim[d] = 1;
+    }
+
+    const int64_t gx = dim[0] + 2, gy = dim[1] + 2, gz = dim[2] + 2;
+    const int64_t denseLimit = std::max<int64_t>(32768, 8 * (int64_t)M + 4096);
+    g.useDense = (gx <= 512 && gy <= 512 && gz <= 512 && gx * gy * gz <= denseLimit);
+    cellCount.clear();
+    if (chain) cellChain.clear();
+    atomCell.resize(M);
+
+    if (g.useDense) {
+      const size_t gTotal = (size_t)(gx * gy * gz);
+      if (denseGrid.size() < gTotal) { denseGrid.assign(gTotal, -1); denseUsed.clear(); }
+      else { for (int idx : denseUsed) denseGrid[idx] = -1; denseUsed.clear(); }
+      cellGridIdx.clear();
+      g.sy = (int)gz;
+      g.sx = (int)(gy * gz);
+      const int maxX = (int)dim[0] - 1, maxY = (int)dim[1] - 1, maxZ = (int)dim[2] - 1;
+      for (size_t i = 0; i < M; ++i) {
+        const int a = atoms[i], a3 = a * 3;
+        // (c - lo) * invCell >= 0 guaranteed by lo = min(c), so truncation == floor with zero libm call;
+        // clamp both ends to [0, dim - 1] so rounding edge cases never index out of bounds.
+        int cx = std::clamp((int)((c[a3] - lo[0]) * invCell), 0, maxX);
+        int cy = std::clamp((int)((c[a3 + 1] - lo[1]) * invCell), 0, maxY);
+        int cz = std::clamp((int)((c[a3 + 2] - lo[2]) * invCell), 0, maxZ);
+        const int gIdx = (cx + 1) * g.sx + (cy + 1) * g.sy + (cz + 1);
+        int cid = denseGrid[gIdx];
+        if (cid < 0) {
+          cid = (int)cellCount.size();
+          denseGrid[gIdx] = cid;
+          denseUsed.push_back(gIdx);
+          cellGridIdx.push_back(gIdx);
+          cellCount.push_back(1);
+          if (chain) cellChain.push_back((*chain)[a]);
+        } else {
+          ++cellCount[cid];
+          if (chain && cellChain[cid] != (*chain)[a]) cellChain[cid] = -1;
+        }
+        atomCell[i] = cid;
+      }
+    } else {
+      size_t htSize = 64;
+      while (htSize < M * 4 + 16) htSize <<= 1;
+      const uint64_t htMask = (uint64_t)(htSize - 1);
+      if (htKey.size() != htSize) { htKey.assign(htSize, 0ull); htCid.resize(htSize); htUsed.clear(); }
+      else { for (int slot : htUsed) htKey[slot] = 0ull; htUsed.clear(); }
+      cellKeys.clear();
+      const int64_t maxX = dim[0] - 1, maxY = dim[1] - 1, maxZ = dim[2] - 1;
+      for (size_t i = 0; i < M; ++i) {
+        const int a = atoms[i], a3 = a * 3;
+        const int64_t cx = std::clamp<int64_t>((int64_t)((c[a3] - lo[0]) * invCell), 0, maxX);
+        const int64_t cy = std::clamp<int64_t>((int64_t)((c[a3 + 1] - lo[1]) * invCell), 0, maxY);
+        const int64_t cz = std::clamp<int64_t>((int64_t)((c[a3 + 2] - lo[2]) * invCell), 0, maxZ);
+        const uint64_t key = (((uint64_t)cx << 42) | ((uint64_t)cy << 21) | (uint64_t)cz) + 1ull;
+        uint64_t slot = hashCellKey(cx, cy, cz) & htMask;
+        int cid = -1;
+        for (;;) {
+          const uint64_t cur = htKey[slot];
+          if (cur == 0ull) {
+            cid = (int)cellCount.size();
+            htKey[slot] = key;
+            htCid[slot] = cid;
+            htUsed.push_back((int)slot);
+            cellKeys.push_back({cx, cy, cz});
+            cellCount.push_back(1);
+            if (chain) cellChain.push_back((*chain)[a]);
+            break;
+          }
+          if (cur == key) {
+            cid = htCid[slot];
+            ++cellCount[cid];
+            if (chain && cellChain[cid] != (*chain)[a]) cellChain[cid] = -1;
+            break;
+          }
+          slot = (slot + 1) & htMask;
+        }
+        atomCell[i] = cid;
+      }
+    }
+
+    g.numCells = (int)cellCount.size();
+    cellStart.resize(g.numCells + 1);
+    cellFill.resize(g.numCells);
+    int off = 0;
+    for (int cid = 0; cid < g.numCells; ++cid) {
+      cellStart[cid] = off;
+      cellFill[cid] = off;
+      off += cellCount[cid];
+    }
+    cellStart[g.numCells] = off;
+    return true;
+  }
+
+  // Visit every occupied cell (`onSelf(cid)`) and every occupied positive half-shell neighbor (`onCross(cid, nb)`).
+  template <class SelfFn, class CrossFn>
+  void forHalfShell(const GridInfo& g, SelfFn&& onSelf, CrossFn&& onCross) const {
+    static constexpr int HALF_OFF[13][3] = {
+        {0, 0, 1}, {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
+        {1, -1, -1}, {1, -1, 0}, {1, -1, 1}, {1, 0, -1}, {1, 0, 0}, {1, 0, 1}, {1, 1, -1}, {1, 1, 0}, {1, 1, 1}
+    };
+    if (g.useDense) {
+      int off13[13];
+      for (int d = 0; d < 13; ++d) off13[d] = HALF_OFF[d][0] * g.sx + HALF_OFF[d][1] * g.sy + HALF_OFF[d][2];
+      const int* grid = denseGrid.data();
+      for (int cid = 0; cid < g.numCells; ++cid) {
+        onSelf(cid);
+        const int gIdx = cellGridIdx[cid];
+        for (int d = 0; d < 13; ++d) {
+          const int nb = grid[gIdx + off13[d]];
+          if (nb >= 0) onCross(cid, nb);
+        }
+      }
+    } else {
+      const uint64_t htMask = (uint64_t)(htKey.size() - 1);
+      const uint64_t* keys = htKey.data();
+      const int* cids = htCid.data();
+      for (int cid = 0; cid < g.numCells; ++cid) {
+        onSelf(cid);
+        const CellKey& k = cellKeys[cid];
+        for (int d = 0; d < 13; ++d) {
+          const int64_t nx = k.x + HALF_OFF[d][0], ny = k.y + HALF_OFF[d][1], nz = k.z + HALF_OFF[d][2];
+          if (nx < 0 || ny < 0 || nz < 0) continue;
+          const uint64_t want = (((uint64_t)nx << 42) | ((uint64_t)ny << 21) | (uint64_t)nz) + 1ull;
+          uint64_t slot = hashCellKey(nx, ny, nz) & htMask;
+          for (;;) {
+            const uint64_t cur = keys[slot];
+            if (cur == 0ull) break;
+            if (cur == want) { onCross(cid, cids[slot]); break; }
+            slot = (slot + 1) & htMask;
+          }
+        }
+      }
+    }
+  }
+
+  // Build spatial index and extract dual-channel (Inter + Intra) VDW candidate pairs in one half-shell pass.
+  // Returns average atoms per occupied cell (for adaptive Verlet skin).
+  double buildAndQueryChannels(const double* c, const std::vector<int>& atoms,
+                               const std::vector<int>& chain, const std::vector<double>& radius,
+                               const std::vector<int>& interMask, const std::vector<int>& polyMask,
+                               bool wantInter, double sInter, double skinInter,
+                               bool wantIntra, double sIntra, double skinIntra,
+                               double cellCut) {
+    rawInter.clear();
+    rawIntra.clear();
+    const size_t M = atoms.size();
+    if (M < 2) return 0.0;
+    const double skinInterGuard = skinInter + 1e-6;
+    const double skinIntraGuard = skinIntra + 1e-6;
+
+    GridInfo g;
+    if (!buildGrid(c, atoms, &chain, cellCut, g)) {
+      // Astronomical-coordinate fallback (box > 5.8M Angstroms): exact O(M^2)
+      for (size_t i = 0; i < M; ++i) {
+        const int a = atoms[i], a3 = a * 3, chA = chain[a];
+        const double ax = c[a3], ay = c[a3 + 1], az = c[a3 + 2], ra = radius[a];
+        const bool iA = wantInter && interMask[a] != 0, pA = wantIntra && polyMask[a] != 0;
+        for (size_t j = i + 1; j < M; ++j) {
+          const int b = atoms[j], b3 = b * 3;
+          if (chA == chain[b]) {
+            if (!pA || !polyMask[b]) continue;
+            const double cut = (ra + radius[b]) * sIntra + skinIntraGuard;
+            const double dx = ax - c[b3], dy = ay - c[b3 + 1], dz = az - c[b3 + 2];
+            if (dx * dx + dy * dy + dz * dz < cut * cut) rawIntra.push_back({a, b});
+          } else {
+            if (!iA || !interMask[b]) continue;
+            const double cut = (ra + radius[b]) * sInter + skinInterGuard;
+            const double dx = ax - c[b3], dy = ay - c[b3 + 1], dz = az - c[b3 + 2];
+            if (dx * dx + dy * dy + dz * dz < cut * cut) rawInter.push_back({a, b});
+          }
+        }
+      }
+      return 0.0;
+    }
+
+    // Pack SoA arrays in cell-contiguous order + pre-scaled radii for single-branch distance test!
+    const bool both = wantInter && wantIntra;
+    const bool uniformScale = !both || (sInter == sIntra && skinInter == skinIntra);
+    const double sUni = wantIntra ? sIntra : sInter;
+    const double halfSkinUni = 0.5 * (wantIntra ? skinIntraGuard : skinInterGuard);
+
+    px.resize(M); py.resize(M); pz.resize(M);
+    pchain.resize(M); patom.resize(M);
+    if (uniformScale) pradS.resize(M); else prad.resize(M);
+    if (both) pflags.resize(M);
+
+    for (size_t i = 0; i < M; ++i) {
+      const int dst = cellFill[atomCell[i]]++;
+      const int a = atoms[i], a3 = a * 3;
+      px[dst] = c[a3]; py[dst] = c[a3 + 1]; pz[dst] = c[a3 + 2];
+      pchain[dst] = chain[a];
+      patom[dst] = a;
+      if (uniformScale) pradS[dst] = radius[a] * sUni + halfSkinUni;
+      else prad[dst] = radius[a];
+      if (both) pflags[dst] = (uint8_t)((interMask[a] ? 1u : 0u) | (polyMask[a] ? 2u : 0u));
+    }
+
+    const double* X = px.data(), *Y = py.data(), *Z = pz.data();
+    const double* RS = uniformScale ? pradS.data() : nullptr;
+    const double* R = uniformScale ? nullptr : prad.data();
+    const int* CH = pchain.data(), *AT = patom.data();
+    const uint8_t* FL = both ? pflags.data() : nullptr;
+
+    auto scanGeneric = [&](int b1, int e1, int b2, int e2, bool self) {
+      for (int i = b1; i < e1; ++i) {
+        const double xi = X[i], yi = Y[i], zi = Z[i];
+        const int chi = CH[i], ai = AT[i];
+        const uint8_t fi = both ? FL[i] : 0u;
+        const int jStart = self ? (i + 1) : b2;
+        for (int j = jStart; j < e2; ++j) {
+          const bool same = (chi == CH[j]);
+          if (same ? !wantIntra : !wantInter) continue;
+          if (both && ((fi & FL[j] & (same ? 2u : 1u)) == 0)) continue;
+          const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+          const double cut = uniformScale ? (RS[i] + RS[j])
+                                          : ((R[i] + R[j]) * (same ? sIntra : sInter) + (same ? skinIntraGuard : skinInterGuard));
+          if (dx * dx + dy * dy + dz * dz < cut * cut) {
+            const int aj = AT[j];
+            const RawPair rp = (self || ai < aj) ? RawPair{ai, aj} : RawPair{aj, ai};
+            (same ? rawIntra : rawInter).push_back(rp);
+          }
+        }
+      }
+    };
+
+    auto scanSelf = [&](int c0) {
+      const int b0 = cellStart[c0], e0 = cellStart[c0 + 1];
+      if (e0 - b0 < 2) return;
+      if (!wantIntra && cellChain[c0] >= 0) return;
+      if (both && uniformScale) {
+        for (int i = b0; i < e0; ++i) {
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int chi = CH[i], ai = AT[i];
+          const uint8_t fi = FL[i];
+          for (int j = i + 1; j < e0; ++j) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if (dx * dx + dy * dy + dz * dz < cut * cut) {
+              if (chi == CH[j]) { if (fi & FL[j] & 2u) rawIntra.push_back({ai, AT[j]}); }
+              else { if (fi & FL[j] & 1u) rawInter.push_back({ai, AT[j]}); }
+            }
+          }
+        }
+      } else {
+        scanGeneric(b0, e0, b0, e0, true);
+      }
+    };
+
+    auto scanCross = [&](int c1, int c2) {
+      const int ch1 = cellChain[c1], ch2 = cellChain[c2];
+      if (!wantIntra && ch1 >= 0 && ch1 == ch2) return;
+      if (!wantInter && ch1 >= 0 && ch2 >= 0 && ch1 != ch2) return;
+      const int b1 = cellStart[c1], e1 = cellStart[c1 + 1];
+      const int b2 = cellStart[c2], e2 = cellStart[c2 + 1];
+      if (both && uniformScale) {
+        if (ch1 >= 0 && ch1 == ch2) {
+          for (int i = b1; i < e1; ++i) {
+            if ((FL[i] & 2u) == 0) continue;
+            const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+            const int ai = AT[i];
+            for (int j = b2; j < e2; ++j) {
+              const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+              const double cut = rsi + RS[j];
+              if (dx * dx + dy * dy + dz * dz < cut * cut && (FL[j] & 2u)) {
+                const int aj = AT[j];
+                rawIntra.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          }
+        } else if (ch1 >= 0 && ch2 >= 0 && ch1 != ch2) {
+          for (int i = b1; i < e1; ++i) {
+            if ((FL[i] & 1u) == 0) continue;
+            const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+            const int ai = AT[i];
+            for (int j = b2; j < e2; ++j) {
+              const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+              const double cut = rsi + RS[j];
+              if (dx * dx + dy * dy + dz * dz < cut * cut && (FL[j] & 1u)) {
+                const int aj = AT[j];
+                rawInter.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          }
+        } else {
+          for (int i = b1; i < e1; ++i) {
+            const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+            const int chi = CH[i], ai = AT[i];
+            const uint8_t fi = FL[i];
+            for (int j = b2; j < e2; ++j) {
+              const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+              const double cut = rsi + RS[j];
+              if (dx * dx + dy * dy + dz * dz < cut * cut) {
+                const int aj = AT[j];
+                const RawPair rp = ai < aj ? RawPair{ai, aj} : RawPair{aj, ai};
+                if (chi == CH[j]) { if (fi & FL[j] & 2u) rawIntra.push_back(rp); }
+                else { if (fi & FL[j] & 1u) rawInter.push_back(rp); }
+              }
+            }
+          }
+        }
+      } else {
+        scanGeneric(b1, e1, b2, e2, false);
+      }
+    };
+
+    forHalfShell(g, scanSelf, scanCross);
+    return g.numCells > 0 ? (double)M / (double)g.numCells : 0.0;
+  }
+
+  static double evalVdwPairList(const double* c, const std::vector<VdwPair>& pairs, double* grad, double weight) {
+    double total = 0.0;
+    const bool doGrad = (grad != nullptr && weight != 0.0);
+    for (const VdwPair& vp : pairs) {
+      const double rx = c[vp.a3] - c[vp.b3];
+      const double ry = c[vp.a3 + 1] - c[vp.b3 + 1];
+      const double rz = c[vp.a3 + 2] - c[vp.b3 + 2];
+      const double d2 = rx * rx + ry * ry + rz * rz;
+      if (d2 >= vp.minD2) continue;
+      const double d = std::sqrt(d2 + 1e-12);
+      const double e = vp.minD - d;
+      if (e <= 0.0) continue;
+      total += e;
+      if (doGrad) {
+        const double fNeg = -weight / d, fPos = weight / d;
+        grad[vp.a3] += rx * fNeg; grad[vp.a3 + 1] += ry * fNeg; grad[vp.a3 + 2] += rz * fNeg;
+        grad[vp.b3] += rx * fPos; grad[vp.b3 + 1] += ry * fPos; grad[vp.b3 + 2] += rz * fPos;
+      }
+    }
+    return total;
+  }
+};
+
+inline SpatialWorkspace& threadWorkspace() {
+  static thread_local SpatialWorkspace ws;
+  return ws;
+}
+
+inline void checkFiniteAtoms(const double* c, const std::vector<int>& atoms) {
+  for (int a : atoms) {
+    const int a3 = a * 3;
+    if (!std::isfinite(c[a3]) || !std::isfinite(c[a3 + 1]) || !std::isfinite(c[a3 + 2]))
+      throw std::runtime_error("non-finite VDW coordinate at atom " + std::to_string(a));
+  }
+}
+
+// ---- CSR Atom-to-Term Incidence & Compiled Sampling Plan ------------------------------------------------------------
+struct CsrIncidence {
+  std::vector<int> start, terms;
+  void build(int nPad, int nTerms, const std::function<void(int, const std::function<void(int)>&)>& forAtomOfTerm) {
+    std::vector<int> deg(nPad, 0);
+    auto countFn = [&](int a) { if (a >= 0 && a < nPad) ++deg[a]; };
+    for (int k = 0; k < nTerms; ++k) forAtomOfTerm(k, countFn);
+    start.resize(nPad + 1);
+    int total = 0;
+    for (int a = 0; a < nPad; ++a) { start[a] = total; total += deg[a]; }
+    start[nPad] = total;
+    terms.resize(total);
+    std::vector<int> fill(start.begin(), start.begin() + nPad);
+    for (int k = 0; k < nTerms; ++k) {
+      auto putFn = [&](int a) { if (a >= 0 && a < nPad) terms[fill[a]++] = k; };
+      forAtomOfTerm(k, putFn);
+    }
+  }
+};
+
+struct Bitset64 {
+  std::vector<uint64_t> words;
+  int nBits = 0;
+  void initAll(int n) {
+    nBits = n;
+    const size_t nw = (size_t)(n + 63) / 64;
+    words.assign(nw, ~0ull);
+    if (nw > 0 && (n & 63) != 0) words[nw - 1] = (1ull << (n & 63)) - 1ull;
+  }
+  void clearAll(int n) {
+    nBits = n;
+    words.assign((size_t)(n + 63) / 64, 0ull);
+  }
+  inline void set(int k) { words[(size_t)k >> 6] |= (1ull << (k & 63)); }
+  inline void clear(int k) { words[(size_t)k >> 6] &= ~(1ull << (k & 63)); }
+  template <class Fn>
+  inline void forEachSet(Fn&& fn) const {
+    const size_t nw = words.size();
+    for (size_t w = 0; w < nw; ++w) {
+      uint64_t mask = words[w];
+      const int base = (int)(w << 6);
+      while (mask) {
+        const int b = ctz64(mask);
+        mask &= mask - 1;
+        fn(base + b);
+      }
+    }
+  }
+};
+
+// Pre-compiled static topology plan built once per steeredSample / fkcSample call
+struct CompiledPlan {
+  int nPad = 0;
+  std::vector<SpecKind> kinds;
+  std::vector<int> interAtoms, polyAtoms, unionVdwAtoms;
+  double maxRInter = 0.0, maxRPoly = 0.0;
+  bool interMultiChain = false;
+
+  // Precomputed safe bounds per spec index (for BondLength and BondAngle)
+  struct BondBounds {
+    const std::vector<double>* lo = nullptr;
+    const std::vector<double>* hi = nullptr;
+    std::vector<double> lo2Safe, hi2Safe;
+  };
+  struct AngleBounds {
+    const std::vector<double>* lo = nullptr;
+    const std::vector<double>* hi = nullptr;
+    std::vector<AngleFastBound> fast;
+  };
+  std::vector<BondBounds> bondBounds;
+  std::vector<AngleBounds> angleBounds;
+
+  // Atom-to-term CSR incidence graphs for O(moved_atoms) dirty propagation
+  CsrIncidence incRb, incChiral, incStereo, incPlanar, incClash, incBond, incAngle;
+
+  void build(const Tables& t, const std::vector<Spec>& specs, bool buildIncidence) {
+    nPad = t.nPad;
+    kinds.resize(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) kinds[i] = parseKind(specs[i].kind);
+
+    interAtoms.clear(); polyAtoms.clear(); unionVdwAtoms.clear();
+    maxRInter = 0.0; maxRPoly = 0.0;
+    int firstInterChain = -1;
+    interMultiChain = false;
+    for (int a = 0; a < nPad; ++a) {
+      const bool inInter = a < (int)t.interMask.size() && t.interMask[a] != 0;
+      const bool inPoly = a < (int)t.polyMask.size() && t.polyMask[a] != 0;
+      if (inInter) {
+        interAtoms.push_back(a);
+        maxRInter = std::max(maxRInter, t.radius[a]);
+        if (firstInterChain < 0) firstInterChain = t.chain[a];
+        else if (t.chain[a] != firstInterChain) interMultiChain = true;
+      }
+      if (inPoly) {
+        polyAtoms.push_back(a);
+        maxRPoly = std::max(maxRPoly, t.radius[a]);
+      }
+      if (inInter || inPoly) unionVdwAtoms.push_back(a);
+    }
+
+    bondBounds.resize(specs.size());
+    angleBounds.resize(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+      if (kinds[i] == SK_BOND_LEN) {
+        auto itLo = t.bondLower.find((int)i);
+        auto itHi = t.bondUpper.find((int)i);
+        if (itLo != t.bondLower.end() && itHi != t.bondUpper.end()) {
+          auto& bb = bondBounds[i];
+          bb.lo = &itLo->second; bb.hi = &itHi->second;
+          const size_t K = t.bondI.size();
+          bb.lo2Safe.resize(K); bb.hi2Safe.resize(K);
+          for (size_t k = 0; k < K; ++k) safeDist2Bounds((*bb.lo)[k], (*bb.hi)[k], bb.lo2Safe[k], bb.hi2Safe[k]);
+        }
+      } else if (kinds[i] == SK_BOND_ANG) {
+        auto itLo = t.angleLower.find((int)i);
+        auto itHi = t.angleUpper.find((int)i);
+        if (itLo != t.angleLower.end() && itHi != t.angleUpper.end()) {
+          auto& ab = angleBounds[i];
+          ab.lo = &itLo->second; ab.hi = &itHi->second;
+          const size_t K = t.angleI.size();
+          ab.fast.resize(K);
+          for (size_t k = 0; k < K; ++k) ab.fast[k] = makeAngleFastBound((*ab.lo)[k], (*ab.hi)[k]);
+        }
+      }
+    }
+
+    if (buildIncidence) {
+      if (!t.rbI.empty())
+        incRb.build(nPad, (int)t.rbI.size(), [&](int k, const auto& add) { add(t.rbI[k]); add(t.rbJ[k]); });
+      if (!t.chiral.empty())
+        incChiral.build(nPad, (int)t.chiral.size(), [&](int k, const auto& add) {
+          for (int q = 0; q < 4; ++q) add(t.chiral[k][q]);
+        });
+      if (!t.stereo.empty())
+        incStereo.build(nPad, (int)t.stereo.size(), [&](int k, const auto& add) {
+          for (int q = 0; q < 4; ++q) add(t.stereo[k][q]);
+        });
+      if (!t.planarImp.empty())
+        incPlanar.build(nPad, (int)t.planarImp.size(), [&](int k, const auto& add) {
+          for (int q = 0; q < 4; ++q) add(t.planarImp[k][q]);
+        });
+      if (!t.clashI.empty())
+        incClash.build(nPad, (int)t.clashI.size(), [&](int k, const auto& add) { add(t.clashI[k]); add(t.clashJ[k]); });
+      if (!t.bondI.empty())
+        incBond.build(nPad, (int)t.bondI.size(), [&](int k, const auto& add) { add(t.bondI[k]); add(t.bondJ[k]); });
+      if (!t.angleI.empty())
+        incAngle.build(nPad, (int)t.angleI.size(), [&](int k, const auto& add) {
+          add(t.angleI[k]); add(t.angleJ[k]); add(t.angleC[k]);
+        });
+    }
+  }
+};
+
+// ---- Persistent Worker Pool (eliminates 4,000+ OS thread spawns per run) --------------------------------------------
+struct SteerPool {
+  std::mutex mu;
+  std::condition_variable cvStart, cvDone;
+  std::vector<std::thread> workers;
+  bool stop = false;
+  uint64_t generation = 0;
+  int activeWorkers = 0;
+  int totalItems = 0;
+  std::atomic<int> nextItem{0};
+  std::atomic<int> remainingWorkers{0};
+  const std::function<void(int)>* task = nullptr;
+  // Report invalid coordinates on the calling thread, also for multi-particle runs.
+  std::vector<std::exception_ptr> errors;
+  std::mutex dispatchMu;
+
+  explicit SteerPool(int nWorkers) {
+    workers.reserve(nWorkers);
+    for (int k = 0; k < nWorkers; ++k) {
+      workers.emplace_back([this, k] { workerLoop(k + 1); });
+    }
+  }
+
+  ~SteerPool() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+      ++generation;
+    }
+    cvStart.notify_all();
+    for (auto& t : workers) if (t.joinable()) t.join();
+  }
+
+  void workerLoop(int wid) {
+    uint64_t myGen = 0;
+    for (;;) {
+      int runWorkers = 0;
+      const std::function<void(int)>* myTask = nullptr;
+      int myTotal = 0;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cvStart.wait(lk, [&] { return generation != myGen; });
+        if (stop) return;
+        myGen = generation;
+        runWorkers = activeWorkers;
+        myTask = task;
+        myTotal = totalItems;
+      }
+      if (wid < runWorkers) {
+        try {
+          for (int p; (p = nextItem.fetch_add(1, std::memory_order_relaxed)) < myTotal;) (*myTask)(p);
+        } catch (...) {
+          errors[wid] = std::current_exception();
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        if (remainingWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          cvDone.notify_one();
+        }
+      }
+    }
+  }
+
+  void run(int P, const std::function<void(int)>& fn) {
+    static thread_local bool inPool = false;
+    if (P <= 1 || workers.empty() || inPool) {
+      for (int p = 0; p < P; ++p) fn(p);
+      return;
+    }
+    std::lock_guard<std::mutex> dlk(dispatchMu);
+    struct InPoolGuard { bool& f; ~InPoolGuard() { f = false; } };
+    inPool = true;
+    InPoolGuard guard{inPool};
+    const int threads = std::min<int>(P, (int)workers.size() + 1);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      errors.assign(threads, nullptr);
+      task = &fn;
+      totalItems = P;
+      nextItem.store(0, std::memory_order_relaxed);
+      remainingWorkers.store(threads - 1, std::memory_order_relaxed);
+      activeWorkers = threads;
+      ++generation;
+    }
+    cvStart.notify_all();
+    // Calling thread participates as worker 0
+    try {
+      for (int p; (p = nextItem.fetch_add(1, std::memory_order_relaxed)) < P;) fn(p);
+    } catch (...) {
+      errors[0] = std::current_exception();
+    }
+    // Wait under mu so all active workers have finished writing errors[] & releasing mu before next run()
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cvDone.wait(lk, [&] { return remainingWorkers.load(std::memory_order_acquire) == 0; });
+    }
+    for (auto& e : errors) if (e) std::rethrow_exception(e);
+  }
+};
+
+inline SteerPool& globalPool() {
+  static SteerPool pool(std::max(0, (int)std::thread::hardware_concurrency() - 1));
+  return pool;
+}
+
+// Single-shot VDW evaluation for energy() / energies()
+inline double evalSingleVdw(bool same, const double* c, const Tables& t, double buffer,
+                            double* grad, double weight, SpatialWorkspace& ws) {
+  const double s = 1.0 - buffer;
+  if (std::isfinite(s) && s <= 0.0) return 0.0;  // nonnegative radii: the minimum cannot exceed any distance
+  const auto& eligible = same ? t.polyMask : t.interMask;
+  const auto& ex = same ? t.polyEx : t.interEx;
+  const int nPad = t.nPad;
+  auto& atoms = ws.tmpAtoms;
+  atoms.clear();
+  double maxR = 0.0;
+  int firstChain = -1;
+  bool multiChain = false;
+  for (int a = 0; a < nPad; ++a) {
+    if (eligible[a]) {
+      atoms.push_back(a);
+      maxR = std::max(maxR, t.radius[a]);
+      if (!same) {
+        if (firstChain < 0) firstChain = t.chain[a];
+        else if (t.chain[a] != firstChain) multiChain = true;
+      }
+    }
+  }
+  const double reach = (maxR + maxR) * s + 1e-6;
+  if (atoms.empty() || !(reach > 0.0) || !std::isfinite(reach)) return 0.0;
+  checkFiniteAtoms(c, atoms);
+  if (!same && !multiChain) return 0.0;
+
+  ws.buildAndQueryChannels(c, atoms, t.chain, t.radius, t.interMask, t.polyMask,
+                           !same, s, 0.0, same, s, 0.0, reach);
+  return ws.canonicalizeAndEval(nPad, same ? ws.rawIntra : ws.rawInter, ex, t.radius, s, c, grad, weight);
+}
+
+inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, const double* c, const Tables& t,
+                             const FlatParams& fp, double* grad, double weight, SpatialWorkspace& ws,
+                             const CompiledPlan* plan = nullptr) {
+  const int nPad = t.nPad;
+  double total = 0.0;
+  switch (sk) {
+    case SK_SYM_COM: {
+      if (t.pairA.empty()) return 0.0;
+      const int nChain = (int)t.chainSizes.size();
+      ws.com.assign(nChain * 3, 0.0);
+      ws.count.assign(nChain, 0.0);
+      ws.gcom.assign(nChain * 3, 0.0);
+      for (int a = 0; a < nPad; ++a) {
+        if (!t.pad[a]) continue;
+        const int ch = t.chain[a];
+        ws.count[ch] += 1.0;
+        ws.com[ch * 3] += c[a * 3]; ws.com[ch * 3 + 1] += c[a * 3 + 1]; ws.com[ch * 3 + 2] += c[a * 3 + 2];
+      }
+      for (int k = 0; k < nChain; ++k) {
+        const double inv = std::max(ws.count[k], 1.0);
+        ws.com[k * 3] /= inv; ws.com[k * 3 + 1] /= inv; ws.com[k * 3 + 2] /= inv;
+      }
+      const double buffer = fp.buffer;
+      for (size_t k = 0; k < t.pairA.size(); ++k) {
+        const int pa = t.pairA[k], pb = t.pairB[k];
+        const double rx = ws.com[pa * 3] - ws.com[pb * 3];
+        const double ry = ws.com[pa * 3 + 1] - ws.com[pb * 3 + 1];
+        const double rz = ws.com[pa * 3 + 2] - ws.com[pb * 3 + 2];
+        const double s2 = rx * rx + ry * ry + rz * rz;
+        const double d = s2 > 0.0 ? std::sqrt(s2) : 0.0;
+        if (buffer - d > 0.0) {
+          total += buffer - d;
+          if (grad && d > 0.0 && weight != 0.0) {
+            const double fNeg = -weight / d, fPos = weight / d;
+            ws.gcom[pa * 3] += rx * fNeg; ws.gcom[pa * 3 + 1] += ry * fNeg; ws.gcom[pa * 3 + 2] += rz * fNeg;
+            ws.gcom[pb * 3] += rx * fPos; ws.gcom[pb * 3 + 1] += ry * fPos; ws.gcom[pb * 3 + 2] += rz * fPos;
+          }
+        }
+      }
+      if (grad && weight != 0.0) {
+        for (int a = 0; a < nPad; ++a) {
+          if (!t.pad[a]) continue;
+          const int k = t.chain[a];
+          const double inv = std::max(ws.count[k], 1.0);
+          grad[a * 3] += ws.gcom[k * 3] / inv;
+          grad[a * 3 + 1] += ws.gcom[k * 3 + 1] / inv;
+          grad[a * 3 + 2] += ws.gcom[k * 3 + 2] / inv;
+        }
+      }
+      return total;
+    }
+    case SK_INTER_VDW:
+    case SK_INTRA_VDW:
+      return evalSingleVdw(sk == SK_INTRA_VDW, c, t, fp.buffer, grad, weight, ws);
+    case SK_POSEBUSTERS: {
+      if (t.rbI.empty()) return 0.0;
+      const double bb = fr(fp.bondBuffer), ab = fr(fp.angleBuffer), cb = fr(fp.clashBuffer);
+      const double mb = std::min(bb, ab);
+      bool dummy = false;
+      for (size_t k = 0; k < t.rbI.size(); ++k) {
+        const bool bond = t.rbBond[k] != 0, ang = t.rbAngle[k] != 0;
+        const double lo0 = fr(t.rbLower[k]), hi0 = fr(t.rbUpper[k]);
+        const double buffer = bond && !ang ? bb : !bond && ang ? ab : bond && ang ? mb : cb;
+        const double lo = fr(lo0 * fr(1 - buffer));
+        const double hi = bond || ang ? fr(hi0 * fr(1 + buffer)) : INF;
+        double lo2, hi2;
+        safeDist2Bounds(lo, hi, lo2, hi2);
+        total += evalDistFlatBottom(c, t.rbI[k], t.rbJ[k], lo, hi, lo2, hi2, grad, weight, dummy);
+      }
+      return total;
+    }
+    case SK_CHIRAL:
+    case SK_STEREO:
+    case SK_PLANAR: {
+      const auto& idx = sk == SK_CHIRAL ? t.chiral : sk == SK_STEREO ? t.stereo : t.planarImp;
+      if (idx.empty()) return 0.0;
+      const double b = fr(fp.buffer);
+      for (size_t k = 0; k < idx.size(); ++k) {
+        double lo, hi;
+        bool absolute = false;
+        if (sk == SK_CHIRAL) {
+          const bool o = t.chiralOri[k] != 0;
+          lo = o ? b : -INF; hi = o ? INF : -b;
+        } else if (sk == SK_STEREO) {
+          const bool o = t.stereoOri[k] != 0;
+          lo = o ? fr(fr(M_PI) - b) : -INF; hi = o ? INF : b;
+          absolute = true;
+        } else {
+          lo = -INF; hi = b; absolute = true;
+        }
+        double here = 0.0;
+        dihedral(c, idx[k][0], idx[k][1], idx[k][2], idx[k][3], grad, [&](double theta) {
+          const double v = absolute ? std::fabs(theta) : theta;
+          auto [e, de] = flatBottom(v, lo, hi);
+          here = e;
+          return de * weight * (absolute ? jsSign(theta) : 1.0);
+        });
+        total += here;
+      }
+      return total;
+    }
+    case SK_LOCAL_CLASH: {
+      if (t.clashI.empty()) return 0.0;
+      const double minimum = fp.minDistance;
+      const double min2 = safeMin2(minimum);
+      bool dummy = false;
+      for (size_t k = 0; k < t.clashI.size(); ++k)
+        total += evalOverlapFast(c, t.clashI[k], t.clashJ[k], minimum, min2, grad, weight, dummy);
+      return total;
+    }
+    case SK_BOND_LEN: {
+      bool dummy = false;
+      if (plan && i >= 0 && (size_t)i < plan->bondBounds.size() && plan->bondBounds[i].lo) {
+        const auto& bb = plan->bondBounds[i];
+        const auto& lo = *bb.lo;
+        const auto& hi = *bb.hi;
+        for (size_t k = 0; k < t.bondI.size(); ++k)
+          total += evalDistFlatBottom(c, t.bondI[k], t.bondJ[k], lo[k], hi[k], bb.lo2Safe[k], bb.hi2Safe[k], grad, weight, dummy);
+      } else {
+        const auto& lo = t.bondLower.at(i);
+        const auto& hi = t.bondUpper.at(i);
+        for (size_t k = 0; k < t.bondI.size(); ++k) {
+          double lo2, hi2;
+          safeDist2Bounds(lo[k], hi[k], lo2, hi2);
+          total += evalDistFlatBottom(c, t.bondI[k], t.bondJ[k], lo[k], hi[k], lo2, hi2, grad, weight, dummy);
+        }
+      }
+      return total;
+    }
+    case SK_BOND_ANG: {
+      bool dummy = false;
+      if (plan && i >= 0 && (size_t)i < plan->angleBounds.size() && plan->angleBounds[i].lo) {
+        const auto& ab = plan->angleBounds[i];
+        const auto& lo = *ab.lo;
+        const auto& hi = *ab.hi;
+        for (size_t k = 0; k < t.angleI.size(); ++k)
+          total += evalAngleFast(c, t.angleI[k], t.angleJ[k], t.angleC[k], lo[k], hi[k], ab.fast[k], grad, weight, dummy);
+      } else {
+        const auto& lo = t.angleLower.at(i);
+        const auto& hi = t.angleUpper.at(i);
+        for (size_t k = 0; k < t.angleI.size(); ++k) {
+          double e = 0.0;
+          angle(c, t.angleI[k], t.angleJ[k], t.angleC[k], grad, [&](double theta) {
+            auto [v, de] = flatBottom(theta, lo[k], hi[k]);
+            e = v;
+            return de * weight;
+          });
+          total += e;
+        }
+      }
+      return total;
+    }
+    default:
+      throw std::runtime_error(kindStr);
+  }
+}
+
+}  // namespace detail
+
 // the VDW overlap's candidate pairs: every (a, b > a) the JavaScript's double loop would score, in its order, but only
-// those within `reach` of each other (a cell list) - the pairs further apart score exactly 0 and add nothing, so the
-// sum is the JavaScript's to the bit
+// those within `reach` of each other (a cell list / spatial hash) - the pairs further apart score exactly 0 and add
+// nothing, so the sum is the JavaScript's to the bit
 inline void nearPairs(const double* c, const std::vector<int>& eligible, int nPad, double reach,
                       std::vector<std::pair<int, int>>& out) {
   out.clear();
-  static thread_local std::vector<int> atoms, cell, start, order, nb;
+  auto& ws = detail::threadWorkspace();
+  auto& atoms = ws.tmpAtoms;
   atoms.clear();
   for (int a = 0; a < nPad; ++a) if (eligible[a]) atoms.push_back(a);
   if (atoms.empty() || !(reach > 0) || !std::isfinite(reach)) return;
-  double lo[3] = {INF, INF, INF}, hi[3] = {-INF, -INF, -INF};
-  for (int a : atoms) for (int x = 0; x < 3; ++x) {
-    const double v = c[a * 3 + x];
-    if (!std::isfinite(v)) throw std::runtime_error("non-finite VDW coordinate at atom " + std::to_string(a));
-    lo[x] = std::min(lo[x], v); hi[x] = std::max(hi[x], v);
-  }
+  detail::checkFiniteAtoms(c, atoms);
   const double reach2 = reach * reach;
-  auto close = [&](int a, int b) {
-    const double d0 = c[a * 3] - c[b * 3], d1 = c[a * 3 + 1] - c[b * 3 + 1], d2 = c[a * 3 + 2] - c[b * 3 + 2];
-    return d0 * d0 + d1 * d1 + d2 * d2 < reach2;            // (further apart: an overlap of exactly 0)
-  };
-  auto allPairs = [&] {
-    // (spread out - an early sample - the grid would be mostly empty: every pair, in order)
+  detail::SpatialWorkspace::GridInfo g;
+  if (!ws.buildGrid(c, atoms, nullptr, reach, g)) {
     for (size_t i = 0; i < atoms.size(); ++i)
-      for (size_t j = i + 1; j < atoms.size(); ++j) if (close(atoms[i], atoms[j])) out.push_back({atoms[i], atoms[j]});
-  };
-  // Bound each conversion and the running product before forming the next dimension or cell count.
-  const long long limit = std::min<long long>(8ll * (long long)atoms.size() + 4096, INT_MAX - 1);
-  long long dim[3], cells = 1;
-  for (int x = 0; x < 3; ++x) {
-    const double last = std::floor((hi[x] - lo[x]) / reach);
-    if (!std::isfinite(last) || last < 0 || last >= limit) return allPairs();
-    dim[x] = (long long)last + 1;
-    if (cells > limit / dim[x]) return allPairs();
-    cells *= dim[x];
+      for (size_t j = i + 1; j < atoms.size(); ++j) {
+        const int a = atoms[i], b = atoms[j];
+        const double d0 = c[a * 3] - c[b * 3], d1 = c[a * 3 + 1] - c[b * 3 + 1], d2 = c[a * 3 + 2] - c[b * 3 + 2];
+        if (d0 * d0 + d1 * d1 + d2 * d2 < reach2) out.push_back({a, b});
+      }
+    return;
   }
-  // a counting sort of the atoms by cell, ascending within each (the order the double loop meets them)
-  cell.resize(atoms.size());
-  start.assign(cells + 1, 0);
-  for (size_t i = 0; i < atoms.size(); ++i) {
-    const int a = atoms[i];
-    long long k[3];
-    for (int x = 0; x < 3; ++x) {
-      const double kf = std::floor((c[a * 3 + x] - lo[x]) / reach);
-      k[x] = std::clamp<long long>((long long)kf, 0ll, dim[x] - 1);
-    }
-    cell[i] = (int)((k[0] * dim[1] + k[1]) * dim[2] + k[2]);
-    start[cell[i] + 1] += 1;
+  const size_t M = atoms.size();
+  ws.px.resize(M); ws.py.resize(M); ws.pz.resize(M); ws.patom.resize(M);
+  for (size_t i = 0; i < M; ++i) {
+    const int dst = ws.cellFill[ws.atomCell[i]]++;
+    const int a = atoms[i], a3 = a * 3;
+    ws.px[dst] = c[a3]; ws.py[dst] = c[a3 + 1]; ws.pz[dst] = c[a3 + 2]; ws.patom[dst] = a;
   }
-  for (long long k = 0; k < cells; ++k) start[k + 1] += start[k];
-  order.resize(atoms.size());
-  {
-    std::vector<int> fill(start.begin(), start.end() - 1);
-    for (size_t i = 0; i < atoms.size(); ++i) order[fill[cell[i]]++] = atoms[i];
-  }
-  for (size_t i = 0; i < atoms.size(); ++i) {
-    const int a = atoms[i];
-    nb.clear();
-    const long long ck = cell[i] % dim[2], cj = (cell[i] / dim[2]) % dim[1], ci = cell[i] / (dim[1] * dim[2]);
-    for (long long x = std::max(0ll, ci - 1); x <= std::min(dim[0] - 1, ci + 1); ++x)
-      for (long long y = std::max(0ll, cj - 1); y <= std::min(dim[1] - 1, cj + 1); ++y)
-        for (long long z = std::max(0ll, ck - 1); z <= std::min(dim[2] - 1, ck + 1); ++z) {
-          const long long k = (x * dim[1] + y) * dim[2] + z;
-          for (int q = start[k]; q < start[k + 1]; ++q) if (order[q] > a && close(a, order[q])) nb.push_back(order[q]);
-        }
-    std::sort(nb.begin(), nb.end());
-    for (int b : nb) out.push_back({a, b});
-  }
+  ws.rawInter.clear();
+  const double* X = ws.px.data(), *Y = ws.py.data(), *Z = ws.pz.data();
+  const int* AT = ws.patom.data();
+  ws.forHalfShell(
+      g,
+      [&](int c0) {
+        const int b0 = ws.cellStart[c0], e0 = ws.cellStart[c0 + 1];
+        for (int i = b0; i < e0; ++i)
+          for (int j = i + 1; j < e0; ++j) {
+            const double dx = X[i] - X[j], dy = Y[i] - Y[j], dz = Z[i] - Z[j];
+            if (dx * dx + dy * dy + dz * dz < reach2) ws.rawInter.push_back({AT[i], AT[j]});
+          }
+      },
+      [&](int c1, int c2) {
+        const int b1 = ws.cellStart[c1], e1 = ws.cellStart[c1 + 1];
+        const int b2 = ws.cellStart[c2], e2 = ws.cellStart[c2 + 1];
+        for (int i = b1; i < e1; ++i)
+          for (int j = b2; j < e2; ++j) {
+            const double dx = X[i] - X[j], dy = Y[i] - Y[j], dz = Z[i] - Z[j];
+            if (dx * dx + dy * dy + dz * dz < reach2) {
+              const int ai = AT[i], aj = AT[j];
+              ws.rawInter.push_back(ai < aj ? detail::RawPair{ai, aj} : detail::RawPair{aj, ai});
+            }
+          }
+      });
+  out.reserve(ws.rawInter.size());
+  ws.forEachCanonicalPair(nPad, ws.rawInter, nullptr, [&](int a, int b) { out.push_back({a, b}); });
 }
 
 // one spec's energy of one particle at its resolved parameters, its gradient times `weight` added into grad if given
 inline double energy(const std::string& kind, int i, const double* c, const Tables& t, const std::map<std::string, double>& p,
                      double* grad = nullptr, double weight = 1) {
-  const int nPad = t.nPad;
-  const auto& radius = t.radius;
-  const auto& chain = t.chain;
-  double total = 0;
-  auto P = [&](const char* k) { return p.at(k); };
-  if (kind == "SymmetricChainCOMPotential") {
-    if (t.pairA.empty()) return 0;
-    const int nChain = (int)t.chainSizes.size();
-    std::vector<double> com(nChain * 3, 0.0), count(nChain, 0.0), gcom(nChain * 3, 0.0);
-    for (int a = 0; a < nPad; ++a) {
-      if (!t.pad[a]) continue;
-      count[chain[a]] += 1;
-      for (int x = 0; x < 3; ++x) com[chain[a] * 3 + x] += c[a * 3 + x];
-    }
-    for (int k = 0; k < nChain; ++k) for (int x = 0; x < 3; ++x) com[k * 3 + x] /= std::max(count[k], 1.0);
-    const double buffer = P("buffer");
-    for (size_t k = 0; k < t.pairA.size(); ++k) {
-      double d = distance(com.data(), t.pairA[k], t.pairB[k], gcom.data(), 0);
-      if (buffer - d > 0) {
-        total += buffer - d;
-        if (grad && d > 0) distance(com.data(), t.pairA[k], t.pairB[k], gcom.data(), -weight);
-      }
-    }
-    if (grad)
-      for (int a = 0; a < nPad; ++a) {
-        if (!t.pad[a]) continue;
-        int k = chain[a];
-        for (int x = 0; x < 3; ++x) grad[a * 3 + x] += gcom[k * 3 + x] / std::max(count[k], 1.0);
-      }
-    return total;
-  }
-  if (kind == "InterChainVDWOverlapPotential" || kind == "IntraChainVDWOverlapPotential") {
-    const bool same = kind == "IntraChainVDWOverlapPotential";
-    const auto& eligible = same ? t.polyMask : t.interMask;
-    const auto& ex = same ? t.polyEx : t.interEx;
-    const double s = 1.0 - P("buffer");
-    if (std::isfinite(s) && s <= 0) return 0;  // nonnegative radii: the minimum cannot exceed any distance
-    double maxR = 0;
-    for (int a = 0; a < nPad; ++a) if (eligible[a]) maxR = std::max(maxR, radius[a]);
-    static thread_local std::vector<std::pair<int, int>> pairs;
-    nearPairs(c, eligible, nPad, (maxR + maxR) * s + 1e-6, pairs);
-    // (pairs come a ascending, then b ascending: each a's exclusions walked once beside them)
-    int lastA = -1;
-    size_t at = 0;
-    for (auto& [a, b] : pairs) {
-      if (a != lastA) { lastA = a; at = 0; }
-      if ((chain[a] == chain[b]) != same) continue;
-      const auto& mine = ex[a];
-      while (at < mine.size() && mine[at] < b) ++at;
-      if (at < mine.size() && mine[at] == b) continue;
-      total += overlapPair(c, a, b, (radius[a] + radius[b]) * s, grad, weight);
-    }
-    return total;
-  }
-  if (kind == "PoseBustersPotential") {
-    if (t.rbI.empty()) return 0;
-    const double bb = fr(P("bond_buffer")), ab = fr(P("angle_buffer")), cb = fr(P("clash_buffer"));
-    const double mb = std::min(bb, ab);
-    for (size_t k = 0; k < t.rbI.size(); ++k) {
-      const bool bond = t.rbBond[k] != 0, ang = t.rbAngle[k] != 0;
-      const double lo0 = fr(t.rbLower[k]), hi0 = fr(t.rbUpper[k]);
-      const double buffer = bond && !ang ? bb : !bond && ang ? ab : bond && ang ? mb : cb;
-      const double lo = fr(lo0 * fr(1 - buffer));
-      const double hi = bond || ang ? fr(hi0 * fr(1 + buffer)) : INF;
-      double d = distance(c, t.rbI[k], t.rbJ[k], nullptr, 0);
-      auto [e, de] = flatBottom(d, lo, hi);
-      total += e;
-      if (grad && de != 0) distance(c, t.rbI[k], t.rbJ[k], grad, de * weight);
-    }
-    return total;
-  }
-  if (kind == "ChiralAtomPotential" || kind == "StereoBondPotential" || kind == "PlanarBondPotential") {
-    const auto& idx = kind == "ChiralAtomPotential" ? t.chiral : kind == "StereoBondPotential" ? t.stereo : t.planarImp;
-    if (idx.empty()) return 0;
-    const double b = fr(P("buffer"));
-    for (size_t k = 0; k < idx.size(); ++k) {
-      double lo, hi;
-      bool absolute = false;
-      if (kind == "ChiralAtomPotential") {
-        const bool o = t.chiralOri[k] != 0;
-        lo = o ? b : -INF; hi = o ? INF : -b;
-      } else if (kind == "StereoBondPotential") {
-        const bool o = t.stereoOri[k] != 0;
-        lo = o ? fr(fr(M_PI) - b) : -INF; hi = o ? INF : b;
-        absolute = true;
-      } else {
-        lo = -INF; hi = b; absolute = true;
-      }
-      double here = 0;
-      dihedral(c, idx[k][0], idx[k][1], idx[k][2], idx[k][3], grad, [&](double theta) {
-        double v = absolute ? std::fabs(theta) : theta;
-        auto [e, de] = flatBottom(v, lo, hi);
-        here = e;
-        return de * weight * (absolute ? jsSign(theta) : 1);
-      });
-      total += here;
-    }
-    return total;
-  }
-  if (kind == "PolymerLocalClashPotential") {
-    if (t.clashI.empty()) return 0;
-    const double minimum = P("minimum_distance");
-    for (size_t k = 0; k < t.clashI.size(); ++k) total += overlapPair(c, t.clashI[k], t.clashJ[k], minimum, grad, weight);
-    return total;
-  }
-  if (kind == "BondLengthPotential") {
-    const auto& lo = t.bondLower.at(i);
-    const auto& hi = t.bondUpper.at(i);
-    for (size_t k = 0; k < t.bondI.size(); ++k) {
-      double d = distance(c, t.bondI[k], t.bondJ[k], nullptr, 0);
-      auto [e, de] = flatBottom(d, lo[k], hi[k]);
-      total += e;
-      if (grad && de != 0) distance(c, t.bondI[k], t.bondJ[k], grad, de * weight);
-    }
-    return total;
-  }
-  if (kind == "BondAnglePotential") {
-    const auto& lo = t.angleLower.at(i);
-    const auto& hi = t.angleUpper.at(i);
-    for (size_t k = 0; k < t.angleI.size(); ++k) {
-      double e = 0;
-      angle(c, t.angleI[k], t.angleJ[k], t.angleC[k], grad, [&](double theta) {
-        auto [v, de] = flatBottom(theta, lo[k], hi[k]);
-        e = v;
-        return de * weight;
-      });
-      total += e;
-    }
-    return total;
-  }
-  throw std::runtime_error(kind);
+  detail::FlatParams fp;
+  auto get = [&](const char* k) -> double {
+    auto it = p.find(k);
+    return it != p.end() ? it->second : std::numeric_limits<double>::quiet_NaN();
+  };
+  fp.buffer = get("buffer");
+  fp.bondBuffer = get("bond_buffer");
+  fp.angleBuffer = get("angle_buffer");
+  fp.clashBuffer = get("clash_buffer");
+  fp.minDistance = get("minimum_distance");
+  return detail::evalSpecScalar(detail::parseKind(kind), kind, i, c, t, fp, grad, weight, detail::threadWorkspace());
 }
 
 // every spec's energy of one particle; `weights` (per spec) scale the gradient added into grad
@@ -545,13 +1618,77 @@ inline double energy(const std::string& kind, int i, const double* c, const Tabl
 inline std::vector<double> energies(const double* c, const Tables& t, const StepParams& p, const std::vector<Spec>& specs,
                                     double* grad = nullptr, const std::vector<double>* weights = nullptr,
                                     bool gradientOnly = false) {
-  std::vector<double> out;
-  for (size_t i = 0; i < specs.size(); ++i) {
-    const double w = weights ? (*weights)[i] : 1;
-    if (gradientOnly && w == 0) { out.push_back(0); continue; }
-    std::map<std::string, double> at;
-    for (auto& k : paramNames()) at[k] = p.buffers.at(k)[i];
-    out.push_back(energy(specs[i].kind, (int)i, c, t, at, grad && w != 0 ? grad : nullptr, w));
+  auto& ws = detail::threadWorkspace();
+  detail::extractAllFlatParams(p, specs.size(), ws.tmpFps);
+  const auto& fps = ws.tmpFps;
+  const size_t S = specs.size();
+
+  // Check if both Inter and Intra VDW are active (fuse into one spatial hash pass!)
+  int interIdx = -1, intraIdx = -1, nInter = 0, nIntra = 0;
+  ws.tmpKinds.resize(S);
+  for (size_t i = 0; i < S; ++i) {
+    ws.tmpKinds[i] = detail::parseKind(specs[i].kind);
+    const double w = weights ? (*weights)[i] : 1.0;
+    if (gradientOnly && w == 0.0) continue;
+    if (ws.tmpKinds[i] == detail::SK_INTER_VDW) { interIdx = (int)i; ++nInter; }
+    else if (ws.tmpKinds[i] == detail::SK_INTRA_VDW) { intraIdx = (int)i; ++nIntra; }
+  }
+
+  std::vector<double> out(S, 0.0);
+  bool fusedReady = false, fusedHasI = false, fusedHasP = false;
+  double fusedSInter = 0.0, fusedSIntra = 0.0;
+  if (nInter == 1 && nIntra == 1) {
+    const double sInter = 1.0 - fps[interIdx].buffer;
+    const double sIntra = 1.0 - fps[intraIdx].buffer;
+    if (!(std::isfinite(sInter) && sInter <= 0.0) && !(std::isfinite(sIntra) && sIntra <= 0.0)) {
+      auto& atoms = ws.tmpAtoms;
+      atoms.clear();
+      double maxRI = 0.0, maxRP = 0.0;
+      int firstCh = -1; bool multiCh = false, anyI = false, anyP = false;
+      for (int a = 0; a < t.nPad; ++a) {
+        const bool inI = t.interMask[a] != 0, inP = t.polyMask[a] != 0;
+        if (inI) {
+          anyI = true; maxRI = std::max(maxRI, t.radius[a]);
+          if (firstCh < 0) firstCh = t.chain[a];
+          else if (t.chain[a] != firstCh) multiCh = true;
+        }
+        if (inP) { anyP = true; maxRP = std::max(maxRP, t.radius[a]); }
+        if (inI || inP) atoms.push_back(a);
+      }
+      const double rI = (maxRI + maxRI) * sInter + 1e-6, rP = (maxRP + maxRP) * sIntra + 1e-6;
+      const bool actI = anyI && (rI > 0.0) && std::isfinite(rI);
+      const bool actP = anyP && (rP > 0.0) && std::isfinite(rP);
+      if (actI || actP) {
+        auto checkOne = [&](const std::vector<int>& mask) {
+          for (int a = 0; a < t.nPad; ++a)
+            if (mask[a] && (!std::isfinite(c[a * 3]) || !std::isfinite(c[a * 3 + 1]) || !std::isfinite(c[a * 3 + 2])))
+              throw std::runtime_error("non-finite VDW coordinate at atom " + std::to_string(a));
+        };
+        if (interIdx < intraIdx) { if (actI) checkOne(t.interMask); if (actP) checkOne(t.polyMask); }
+        else { if (actP) checkOne(t.polyMask); if (actI) checkOne(t.interMask); }
+        const bool wantI = actI && multiCh, wantP = actP;
+        if (wantI || wantP) {
+          ws.buildAndQueryChannels(c, atoms, t.chain, t.radius, t.interMask, t.polyMask,
+                                   wantI, sInter, 0.0, wantP, sIntra, 0.0, std::max(wantI ? rI : 0.0, wantP ? rP : 0.0));
+          fusedHasI = wantI; fusedHasP = wantP; fusedSInter = sInter; fusedSIntra = sIntra;
+        }
+      }
+      fusedReady = true;
+    }
+  }
+
+  for (size_t i = 0; i < S; ++i) {
+    const double w = weights ? (*weights)[i] : 1.0;
+    if (gradientOnly && w == 0.0) { out[i] = 0.0; continue; }
+    if (fusedReady && (int)i == interIdx) {
+      if (fusedHasI) out[i] = ws.canonicalizeAndEval(t.nPad, ws.rawInter, t.interEx, t.radius, fusedSInter, c, grad && w != 0.0 ? grad : nullptr, w);
+      continue;
+    }
+    if (fusedReady && (int)i == intraIdx) {
+      if (fusedHasP) out[i] = ws.canonicalizeAndEval(t.nPad, ws.rawIntra, t.polyEx, t.radius, fusedSIntra, c, grad && w != 0.0 ? grad : nullptr, w);
+      continue;
+    }
+    out[i] = detail::evalSpecScalar(ws.tmpKinds[i], specs[i].kind, (int)i, c, t, fps[i], grad && w != 0.0 ? grad : nullptr, w, ws);
   }
   return out;
 }
@@ -582,7 +1719,8 @@ inline void symmetricEigen(const double* m, double values[3], double v[9]) {
   values[0] = a[0]; values[1] = a[4]; values[2] = a[8];
 }
 
-inline std::vector<double> rigidAlign(const std::vector<double>& x, const std::vector<double>& target, const std::vector<double>& weights) {
+inline void rigidAlignInto(const std::vector<double>& x, const std::vector<double>& target, const std::vector<double>& weights,
+                           std::vector<double>& out) {
   const int atoms = (int)weights.size();
   double total = 0, centre[3] = {0, 0, 0}, centreTarget[3] = {0, 0, 0};
   for (int atom = 0; atom < atoms; ++atom) {
@@ -618,7 +1756,7 @@ inline std::vector<double> rigidAlign(const std::vector<double>& x, const std::v
     sigmas[column] = std::sqrt(std::max(values[from], 0.0));
   }
   const double floor = 1e-12 * std::fabs(values[order[0]] != 0 ? values[order[0]] : 1);
-  std::vector<int> good;
+  int good[3], nGood = 0;
   for (int column = 0; column < 3; ++column) {
     if (values[order[column]] <= floor) { sigmas[column] = 0; continue; }
     for (int row = 0; row < 3; ++row) {
@@ -628,15 +1766,18 @@ inline std::vector<double> rigidAlign(const std::vector<double>& x, const std::v
     }
     const double length = lf::jsmath::hypot({uu[column], uu[3 + column], uu[6 + column]});
     if (std::fabs(length - 1) > 1e-6) { uu[column] = uu[3 + column] = uu[6 + column] = 0; sigmas[column] = 0; }
-    else good.push_back(column);
+    else good[nGood++] = column;
   }
   for (int column = 0; column < 3; ++column) {
-    if (std::find(good.begin(), good.end(), column) != good.end()) continue;
+    bool isGood = false;
+    for (int g = 0; g < nGood; ++g) if (good[g] == column) isGood = true;
+    if (isGood) continue;
     double best[3] = {0, 0, 0}, bestLength = -1;
     const double seeds[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     for (auto& seed : seeds) {
       double w[3] = {seed[0], seed[1], seed[2]};
-      for (int k : good) {
+      for (int g = 0; g < nGood; ++g) {
+        const int k = good[g];
         const double d = w[0] * uu[k] + w[1] * uu[3 + k] + w[2] * uu[6 + k];
         w[0] -= d * uu[k]; w[1] -= d * uu[3 + k]; w[2] -= d * uu[6 + k];
       }
@@ -644,7 +1785,7 @@ inline std::vector<double> rigidAlign(const std::vector<double>& x, const std::v
       if (length > bestLength) { bestLength = length; std::memcpy(best, w, sizeof w); }
     }
     for (int row = 0; row < 3; ++row) uu[row * 3 + column] = best[row] / bestLength;
-    good.push_back(column);
+    good[nGood++] = column;
   }
   double uvt[9];
   for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
@@ -661,13 +1802,20 @@ inline std::vector<double> rigidAlign(const std::vector<double>& x, const std::v
     for (int k = 0; k < 3; ++k) sum += uu[i * 3 + k] * (k == 2 ? sign : 1) * vv[j * 3 + k];
     r[i * 3 + j] = sum;
   }
-  std::vector<double> out(x.size(), 0.0);         // (a Float32Array: its untouched tail is 0)
-  for (int atom = 0; atom < atoms; ++atom)
-    for (int i = 0; i < 3; ++i) {
-      double sum = 0;
-      for (int j = 0; j < 3; ++j) sum += (x[atom * 3 + j] - centre[j]) * r[i * 3 + j];
-      out[atom * 3 + i] = fr(sum + centreTarget[i]);
-    }
+  out.resize(x.size());
+  if (x.size() > (size_t)atoms * 3)
+    std::fill(out.begin() + (size_t)atoms * 3, out.end(), 0.0);  // (a Float32Array: its untouched tail is 0)
+  for (int atom = 0; atom < atoms; ++atom) {
+    const double dx = x[atom * 3] - centre[0], dy = x[atom * 3 + 1] - centre[1], dz = x[atom * 3 + 2] - centre[2];
+    out[atom * 3] = fr((((0.0 + dx * r[0]) + dy * r[1]) + dz * r[2]) + centreTarget[0]);
+    out[atom * 3 + 1] = fr((((0.0 + dx * r[3]) + dy * r[4]) + dz * r[5]) + centreTarget[1]);
+    out[atom * 3 + 2] = fr((((0.0 + dx * r[6]) + dy * r[7]) + dz * r[8]) + centreTarget[2]);
+  }
+}
+
+inline std::vector<double> rigidAlign(const std::vector<double>& x, const std::vector<double>& target, const std::vector<double>& weights) {
+  std::vector<double> out;
+  rigidAlignInto(x, target, weights, out);
   return out;
 }
 
@@ -759,22 +1907,344 @@ inline double since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// fn(p) for every particle, on up to hardware_concurrency threads
+// fn(p) for every particle, on a persistent worker pool (up to hardware_concurrency threads)
 inline void forParticles(int P, const std::function<void(int)>& fn) {
-  const int threads = std::max(1, std::min<int>(P, (int)std::thread::hardware_concurrency()));
-  if (threads == 1) { for (int p = 0; p < P; ++p) fn(p); return; }
-  std::vector<std::thread> pool;
-  // Report invalid coordinates on the calling thread, also for multi-particle runs.
-  std::vector<std::exception_ptr> errors(threads);
-  std::atomic<int> next{0};
-  for (int k = 0; k < threads; ++k)
-    pool.emplace_back([&, k] {
-      try { for (int p; (p = next++) < P;) fn(p); }
-      catch (...) { errors[k] = std::current_exception(); }
-    });
-  for (auto& t : pool) t.join();
-  for (auto& e : errors) if (e) std::rethrow_exception(e);
+  detail::globalPool().run(P, fn);
 }
+
+namespace detail {
+
+// Per-particle trajectory workspace owned across the entire gdSteps=0..gdSteps-1 loop
+struct ParticleGdState {
+  SpatialWorkspace ws;
+  std::vector<double> at, grad, upd, grad0;  // grad0: cached gs=0 gradient when fused with FK resampling
+  double curVdwSkin = 0.0;                   // adaptive Verlet skin (drops when collapsed)
+  double lastAvgPerCell = 0.0;               // density estimate from previous VDW build
+  bool hasGrad0 = false;
+  std::vector<int> lastEvalGs;
+  std::vector<Bitset64> activeBits;          // per spec index (for local potentials)
+  std::vector<uint8_t> specForceFull;        // per spec index: if >25% atoms moved, bypass CSR walk & run linear scan!
+  std::vector<int> specDirtySince;           // per spec index: last gs whose movedAtoms were folded into activeBits
+  std::vector<std::vector<int>> moveLog;     // moveLog[gs] = atoms that moved at substep gs
+
+  struct RbStepBounds {
+    std::vector<double> lo, hi, lo2Safe, hi2Safe;
+  };
+
+  void initForSpecs(int nAtoms, size_t nSpecs, int gdSteps) {
+    at.resize((size_t)nAtoms * 3);
+    grad.resize((size_t)nAtoms * 3);
+    upd.resize((size_t)nAtoms * 3);
+    grad0.resize((size_t)nAtoms * 3);
+    lastEvalGs.assign(nSpecs, -1);
+    activeBits.resize(nSpecs);
+    specForceFull.assign(nSpecs, 1);
+    specDirtySince.assign(nSpecs, -1);
+    moveLog.resize(std::max(1, gdSteps));
+  }
+};
+
+template <class Fn>
+inline void forActiveTerms(int K, bool full, Bitset64& bits, Fn&& evalTerm) {
+  if (full) {
+    bits.clearAll(K);
+    for (int k = 0; k < K; ++k) if (evalTerm(k)) bits.set(k);
+  } else {
+    bits.forEachSet([&](int k) {
+      if (evalTerm(k)) bits.set(k);
+      else bits.clear(k);
+    });
+  }
+}
+
+// Evaluate one local potential over either ALL terms (full=true, populating activeBits) or ONLY set bits in activeBits
+// (in exact ascending index order -> 100% bit-identical to full scan!).
+inline double evalLocalSpecActive(SpecKind sk, int si, const double* c, const Tables& t, const CompiledPlan& plan,
+                                  const FlatParams& fp, const ParticleGdState::RbStepBounds& rbB,
+                                  double* grad, double weight, bool full, Bitset64& bits) {
+  double total = 0.0;
+  switch (sk) {
+    case SK_BOND_LEN: {
+      const int K = (int)t.bondI.size();
+      if (K == 0) return 0.0;
+      const auto& bb = plan.bondBounds[si];
+      const auto& lo = bb.lo ? *bb.lo : t.bondLower.at(si);
+      const auto& hi = bb.hi ? *bb.hi : t.bondUpper.at(si);
+      const auto* bI = t.bondI.data(), *bJ = t.bondJ.data();
+      const auto* lo2 = bb.lo2Safe.data(), *hi2 = bb.hi2Safe.data();
+      forActiveTerms(K, full, bits, [&](int k) {
+        bool v = false;
+        total += evalDistFlatBottom(c, bI[k], bJ[k], lo[k], hi[k], lo2[k], hi2[k], grad, weight, v);
+        return v;
+      });
+      return total;
+    }
+    case SK_BOND_ANG: {
+      const int K = (int)t.angleI.size();
+      if (K == 0) return 0.0;
+      const auto& ab = plan.angleBounds[si];
+      const auto& lo = ab.lo ? *ab.lo : t.angleLower.at(si);
+      const auto& hi = ab.hi ? *ab.hi : t.angleUpper.at(si);
+      const auto* aI = t.angleI.data(), *aJ = t.angleJ.data(), *aC = t.angleC.data();
+      const auto* fb = ab.fast.data();
+      forActiveTerms(K, full, bits, [&](int k) {
+        bool v = false;
+        total += evalAngleFast(c, aI[k], aJ[k], aC[k], lo[k], hi[k], fb[k], grad, weight, v);
+        return v;
+      });
+      return total;
+    }
+    case SK_LOCAL_CLASH: {
+      const int K = (int)t.clashI.size();
+      if (K == 0) return 0.0;
+      const double minimum = fp.minDistance, min2 = safeMin2(minimum);
+      const auto* cI = t.clashI.data(), *cJ = t.clashJ.data();
+      forActiveTerms(K, full, bits, [&](int k) {
+        bool v = false;
+        total += evalOverlapFast(c, cI[k], cJ[k], minimum, min2, grad, weight, v);
+        return v;
+      });
+      return total;
+    }
+    case SK_POSEBUSTERS: {
+      const int K = (int)t.rbI.size();
+      if (K == 0) return 0.0;
+      const auto* rI = t.rbI.data(), *rJ = t.rbJ.data();
+      forActiveTerms(K, full, bits, [&](int k) {
+        bool v = false;
+        total += evalDistFlatBottom(c, rI[k], rJ[k], rbB.lo[k], rbB.hi[k], rbB.lo2Safe[k], rbB.hi2Safe[k], grad, weight, v);
+        return v;
+      });
+      return total;
+    }
+    case SK_CHIRAL:
+    case SK_STEREO:
+    case SK_PLANAR: {
+      const auto& idx = sk == SK_CHIRAL ? t.chiral : sk == SK_STEREO ? t.stereo : t.planarImp;
+      const int K = (int)idx.size();
+      if (K == 0) return 0.0;
+      const double b = fr(fp.buffer);
+      forActiveTerms(K, full, bits, [&](int k) {
+        double lo, hi;
+        bool absolute = false;
+        if (sk == SK_CHIRAL) { const bool o = t.chiralOri[k] != 0; lo = o ? b : -INF; hi = o ? INF : -b; }
+        else if (sk == SK_STEREO) { const bool o = t.stereoOri[k] != 0; lo = o ? fr(fr(M_PI) - b) : -INF; hi = o ? INF : b; absolute = true; }
+        else { lo = -INF; hi = b; absolute = true; }
+        double here = 0.0;
+        bool v = false;
+        dihedral(c, idx[k][0], idx[k][1], idx[k][2], idx[k][3], grad, [&](double theta) {
+          const double val = absolute ? std::fabs(theta) : theta;
+          auto [e, de] = flatBottom(val, lo, hi);
+          here = e;
+          v = (de != 0.0) || !(e == 0.0);
+          return de * weight * (absolute ? jsSign(theta) : 1.0);
+        });
+        total += here;
+        return v;
+      });
+      return total;
+    }
+    default:
+      return 0.0;
+  }
+}
+
+inline const CsrIncidence* incidenceOf(SpecKind sk, const CompiledPlan& plan) {
+  switch (sk) {
+    case SK_BOND_LEN: return &plan.incBond;
+    case SK_BOND_ANG: return &plan.incAngle;
+    case SK_LOCAL_CLASH: return &plan.incClash;
+    case SK_POSEBUSTERS: return &plan.incRb;
+    case SK_CHIRAL: return &plan.incChiral;
+    case SK_STEREO: return &plan.incStereo;
+    case SK_PLANAR: return &plan.incPlanar;
+    default: return nullptr;
+  }
+}
+
+inline bool isLocalActiveKind(SpecKind sk) {
+  return sk == SK_BOND_LEN || sk == SK_BOND_ANG || sk == SK_LOCAL_CLASH ||
+         sk == SK_POSEBUSTERS || sk == SK_CHIRAL || sk == SK_STEREO || sk == SK_PLANAR;
+}
+
+inline void prepareRbStepBounds(const Tables& t, const CompiledPlan& plan, const std::vector<FlatParams>& fps,
+                                std::vector<ParticleGdState::RbStepBounds>& out) {
+  const size_t S = plan.kinds.size();
+  out.resize(S);
+  const size_t K = t.rbI.size();
+  if (K == 0) return;
+  for (size_t i = 0; i < S; ++i) {
+    if (plan.kinds[i] != SK_POSEBUSTERS) continue;
+    auto& b = out[i];
+    b.lo.resize(K); b.hi.resize(K); b.lo2Safe.resize(K); b.hi2Safe.resize(K);
+    const double bb = fr(fps[i].bondBuffer), ab = fr(fps[i].angleBuffer), cb = fr(fps[i].clashBuffer);
+    const double mb = std::min(bb, ab);
+    for (size_t k = 0; k < K; ++k) {
+      const bool bond = t.rbBond[k] != 0, ang = t.rbAngle[k] != 0;
+      const double lo0 = fr(t.rbLower[k]), hi0 = fr(t.rbUpper[k]);
+      const double buffer = bond && !ang ? bb : !bond && ang ? ab : bond && ang ? mb : cb;
+      const double lo = fr(lo0 * fr(1 - buffer));
+      const double hi = bond || ang ? fr(hi0 * fr(1 + buffer)) : INF;
+      b.lo[k] = lo; b.hi[k] = hi;
+      safeDist2Bounds(lo, hi, b.lo2Safe[k], b.hi2Safe[k]);
+    }
+  }
+}
+
+// Unified compiled-plan step evaluator for BOTH steeredSample (with ParticleGdState active sets + adaptive Verlet)
+// and fkcSample (with SpatialWorkspace Verlet cache sharing across tN/tC at 0 displacement).
+inline void evalCompiledStep(const double* c, const Tables& t, const CompiledPlan& plan,
+                             const std::vector<FlatParams>& fps, const std::vector<Spec>& specs,
+                             const std::vector<ParticleGdState::RbStepBounds>* rbStep,
+                             bool wantEnergy, std::vector<double>* energyOut,
+                             double* grad, const std::vector<double>* gradWeights,
+                             bool fullLocal, ParticleGdState* st, SpatialWorkspace& ws,
+                             bool cacheVerlet, double vdwSkin) {
+  const size_t S = specs.size();
+  if (energyOut) energyOut->assign(S, 0.0);
+
+  int interIdx = -1, intraIdx = -1, nInter = 0, nIntra = 0;
+  for (size_t i = 0; i < S; ++i) {
+    const double gw = gradWeights ? (*gradWeights)[i] : 0.0;
+    if (!wantEnergy && gw == 0.0) continue;
+    if (plan.kinds[i] == SK_INTER_VDW) { interIdx = (int)i; ++nInter; }
+    else if (plan.kinds[i] == SK_INTRA_VDW) { intraIdx = (int)i; ++nIntra; }
+  }
+
+  bool vdwReadyInter = false, vdwReadyIntra = false;
+  bool vdwHasInter = false, vdwHasIntra = false;
+  bool vdwDirectEval = false;
+  double vdwSInter = 0.0, vdwSIntra = 0.0;
+  if (nInter <= 1 && nIntra <= 1 && (nInter + nIntra) > 0) {
+    auto vdwAct = [&](int idx, double maxR, const std::vector<int>& atoms, double& sOut, double& reachOut) -> bool {
+      if (idx < 0) return false;
+      sOut = 1.0 - fps[idx].buffer;
+      if (std::isfinite(sOut) && sOut <= 0.0) return false;
+      reachOut = (maxR + maxR) * sOut + 1e-6;
+      return !atoms.empty() && (reachOut > 0.0) && std::isfinite(reachOut);
+    };
+    double sInter = 0.0, rInter = 0.0, sIntra = 0.0, rIntra = 0.0;
+    const bool actInter = vdwAct(interIdx, plan.maxRInter, plan.interAtoms, sInter, rInter);
+    const bool actIntra = vdwAct(intraIdx, plan.maxRPoly, plan.polyAtoms, sIntra, rIntra);
+    auto checkOrderFinite = [&]() {
+      if (interIdx >= 0 && intraIdx >= 0 && interIdx < intraIdx) {
+        if (actInter) checkFiniteAtoms(c, plan.interAtoms);
+        if (actIntra) checkFiniteAtoms(c, plan.polyAtoms);
+      } else {
+        if (actIntra) checkFiniteAtoms(c, plan.polyAtoms);
+        if (actInter) checkFiniteAtoms(c, plan.interAtoms);
+      }
+    };
+    const bool needInter = actInter && plan.interMultiChain;
+    const bool needIntra = actIntra;
+    if (!needInter && !needIntra) {
+      checkOrderFinite();
+      vdwReadyInter = (interIdx >= 0);
+      vdwReadyIntra = (intraIdx >= 0);
+    } else {
+      bool hit = cacheVerlet &&
+                 (!needInter || (ws.vInter.valid && ws.vInter.builtS == sInter)) &&
+                 (!needIntra || (ws.vIntra.valid && ws.vIntra.builtS == sIntra));
+      if (hit) {
+        const double minSkin = std::min(needInter ? ws.vInter.skin : INF, needIntra ? ws.vIntra.skin : INF);
+        bool allFin = true;
+        double max1 = 0.0, max2 = 0.0;
+        const double* ref = ws.verletRef.data();
+        for (int a : ws.verletAtoms) {
+          const int a3 = a * 3;
+          const double x = c[a3], y = c[a3 + 1], z = c[a3 + 2];
+          if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) { allFin = false; break; }
+          const double dx = x - ref[a3], dy = y - ref[a3 + 1], dz = z - ref[a3 + 2];
+          const double d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 > max2) {
+            if (d2 > max1) { max2 = max1; max1 = d2; }
+            else max2 = d2;
+          }
+        }
+        if (!allFin) checkOrderFinite();
+        // Zero displacement (max1 == 0.0) is an exact hit even when skin == 0.0 (e.g. fkcSample tN -> tC)!
+        if (max1 > 0.0 && std::sqrt(max1) + std::sqrt(max2) > minSkin - 1e-7) {
+          hit = false;
+          if (st) st->curVdwSkin = (st->lastAvgPerCell <= 6.0 && vdwSkin > 0.0) ? std::min(vdwSkin, 0.90) : 0.0;
+        }
+      }
+      if (!hit) {
+        checkOrderFinite();
+        const double skinUse = cacheVerlet ? (st ? std::min(vdwSkin, st->curVdwSkin) : vdwSkin) : 0.0;
+        const double cut = std::max(needInter ? rInter + skinUse : 0.0, needIntra ? rIntra + skinUse : 0.0);
+        const auto& atoms = (needInter && needIntra) ? plan.unionVdwAtoms : needInter ? plan.interAtoms : plan.polyAtoms;
+        const double avgPerCell = ws.buildAndQueryChannels(
+            c, atoms, t.chain, t.radius, t.interMask, t.polyMask,
+            needInter, sInter, skinUse, needIntra, sIntra, skinUse, cut);
+        if (st) {
+          st->lastAvgPerCell = avgPerCell;
+          if (avgPerCell > 10.0) st->curVdwSkin = 0.0;
+          else if (avgPerCell > 5.0 && st->curVdwSkin > 0.65) st->curVdwSkin = 0.65;
+        }
+        const bool storeVerlet = cacheVerlet && (st ? (skinUse > 0.0) : true);
+        if (storeVerlet) {
+          if (needInter) {
+            ws.canonicalizeAndFilter(plan.nPad, ws.rawInter, t.interEx, t.radius, sInter, ws.vInter.pairs);
+            ws.vInter.builtS = sInter; ws.vInter.skin = skinUse; ws.vInter.valid = true;
+          } else ws.vInter.valid = false;
+          if (needIntra) {
+            ws.canonicalizeAndFilter(plan.nPad, ws.rawIntra, t.polyEx, t.radius, sIntra, ws.vIntra.pairs);
+            ws.vIntra.builtS = sIntra; ws.vIntra.skin = skinUse; ws.vIntra.valid = true;
+          } else ws.vIntra.valid = false;
+          ws.verletRef.assign(c, c + (size_t)plan.nPad * 3);
+          ws.verletAtoms = atoms;
+        } else {
+          ws.vInter.valid = false;
+          ws.vIntra.valid = false;
+          vdwDirectEval = true;
+          vdwSInter = sInter;
+          vdwSIntra = sIntra;
+        }
+      }
+      vdwReadyInter = (interIdx >= 0);
+      vdwReadyIntra = (intraIdx >= 0);
+      vdwHasInter = needInter;
+      vdwHasIntra = needIntra;
+    }
+  }
+
+  // Evaluate ALL specs in exact canonical spec order `0..S-1` for 100% bit-exact grad accumulation!
+  for (size_t i = 0; i < S; ++i) {
+    const double gw = gradWeights ? (*gradWeights)[i] : 0.0;
+    if (!wantEnergy && gw == 0.0) continue;
+    double* gPtr = (grad && gw != 0.0) ? grad : nullptr;
+    if ((int)i == interIdx && vdwReadyInter) {
+      if (vdwHasInter) {
+        const double e = vdwDirectEval
+            ? ws.canonicalizeAndEval(plan.nPad, ws.rawInter, t.interEx, t.radius, vdwSInter, c, gPtr, gw)
+            : SpatialWorkspace::evalVdwPairList(c, ws.vInter.pairs, gPtr, gw);
+        if (energyOut) (*energyOut)[i] = e;
+      }
+      continue;
+    }
+    if ((int)i == intraIdx && vdwReadyIntra) {
+      if (vdwHasIntra) {
+        const double e = vdwDirectEval
+            ? ws.canonicalizeAndEval(plan.nPad, ws.rawIntra, t.polyEx, t.radius, vdwSIntra, c, gPtr, gw)
+            : SpatialWorkspace::evalVdwPairList(c, ws.vIntra.pairs, gPtr, gw);
+        if (energyOut) (*energyOut)[i] = e;
+      }
+      continue;
+    }
+    const SpecKind sk = plan.kinds[i];
+    double e = 0.0;
+    if (st && rbStep && isLocalActiveKind(sk)) {
+      const bool doFull = fullLocal || (st->specForceFull[i] != 0);
+      e = evalLocalSpecActive(sk, (int)i, c, t, plan, fps[i], (*rbStep)[i], gPtr, gw, doFull, st->activeBits[i]);
+      st->specForceFull[i] = 0;
+    } else {
+      e = evalSpecScalar(sk, specs[i].kind, (int)i, c, t, fps[i], gPtr, gw, ws, &plan);
+    }
+    if (energyOut) (*energyOut)[i] = e;
+  }
+}
+
+}  // namespace detail
 
 // edm_steered_sampler: presets edm_gd (resamplingInterval 0) and edm_fk (3). The particles after the last step.
 inline Particles steeredSample(const Denoise& denoise, const Tables& tables, const std::vector<double>& mask, int P,
@@ -789,9 +2259,17 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
   for (size_t k = 0; k < sig.size(); ++k) gam[k] = sig[k] > o.gammaMin ? fr(o.gamma0) : 0;
   const int last = o.steps - 1;
   const size_t n = mask.size();
+  const size_t n3 = n * 3;
+  const int nGdAtoms = std::min<int>(tables.nPad, (int)n);
+
+  detail::CompiledPlan plan;
+  plan.build(tables, specs, o.gdSteps > 1);
+
   Particles x = draws.x0();
   for (auto& v : x) for (auto& a : v) a = fr(sig[0] * a);
-  Particles sgu(P, std::vector<double>(n * 3, 0.0));
+  Particles sgu(P, std::vector<double>(n3, 0.0));
+  Particles noise(P, std::vector<double>(n3, 0.0)), noisy(P, std::vector<double>(n3, 0.0));
+  Particles scratchX(P, std::vector<double>(n3, 0.0)), scratchSgu(P, std::vector<double>(n3, 0.0));
   std::vector<double> ePrev(P, 0.0);
   bool hasPrev = false;
   Particles comp = companion ? *companion : Particles();
@@ -800,6 +2278,21 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
   std::vector<std::array<double, 9>> rot;
   std::vector<std::array<double, 3>> trans;
   Particles eps;
+
+  // Per-particle persistent GD + Verlet state (zero per-step allocations!)
+  std::vector<detail::ParticleGdState> pStates(P);
+  const int nBuf = (int)std::max<size_t>((size_t)tables.nPad, n);
+  for (int p = 0; p < P; ++p) pStates[p].initForSpecs(nBuf, specs.size(), o.gdSteps);
+  std::vector<detail::FlatParams> fps;
+  std::vector<detail::ParticleGdState::RbStepBounds> rbStep;
+  std::vector<std::vector<double>> each(P);
+  std::vector<double> un(P);
+  std::vector<int> idx(P);
+
+  // Adaptive Verlet skin for VDW across gs=0,5,10,15 (1.15 A on normal/sparse proteins covers typical GD drift!)
+  constexpr double VERLET_SKIN = 1.15;
+  const bool parallelCheap = ((size_t)P * n >= 32768);
+
   for (int k = 0; k < o.steps; ++k) {
     const double sTm = sig[k], sT = sig[k + 1], g = gam[k + 1];
     const double tHat = fr(sTm * (1 + g));
@@ -809,27 +2302,116 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
     if (resample) uniformIndex += 1;
     const double tNorm = 1.0 - (double)(k + 1) / o.steps;
     const StepParams prm = stepParameters(tNorm, specs);
+    detail::extractAllFlatParams(prm, specs.size(), fps);
+    detail::prepareRbStepBounds(tables, plan, fps, rbStep);
     draws.step(k, rot, trans, eps);
-    for (int p = 0; p < P; ++p) x[p] = centreAndRotate(x[p], mask, rot[p], trans[p]);
-    if (withComp) for (int p = 0; p < P; ++p) comp[p] = centreAndRotate(comp[p], mask, rot[p], trans[p]);
-    for (int p = 0; p < P; ++p) sgu[p] = rotateOnly(sgu[p], rot[p]);
-    Particles noise(P), noisy(P);
-    for (int p = 0; p < P; ++p) {
-      noise[p].resize(eps[p].size());
-      for (size_t i = 0; i < eps[p].size(); ++i) noise[p][i] = noiseStd * eps[p][i];
+
+    // Parallel (when large) or inline centreAndRotate + rotateOnly + noise/noisy (zero per-step allocations!)
+    auto prepParticle = [&](int p) {
+      double wSum = 0.0, ctr[3] = {0.0, 0.0, 0.0};
+      const double* xp = x[p].data();
+      for (size_t a = 0; a < n; ++a) if (mask[a] != 0.0) {
+        wSum += 1.0;
+        ctr[0] += xp[a * 3]; ctr[1] += xp[a * 3 + 1]; ctr[2] += xp[a * 3 + 2];
+      }
+      ctr[0] /= wSum; ctr[1] /= wSum; ctr[2] /= wSum;
+      const auto& rp = rot[p];
+      const auto& tp = trans[p];
+      scratchX[p].resize(x[p].size());
+      if (x[p].size() > n3) std::fill(scratchX[p].begin() + n3, scratchX[p].end(), 0.0);
+      double* ox = scratchX[p].data();
+      for (size_t a = 0; a < n; ++a) {
+        const double v0 = xp[a * 3] - ctr[0], v1 = xp[a * 3 + 1] - ctr[1], v2 = xp[a * 3 + 2] - ctr[2];
+        ox[a * 3] = v0 * rp[0] + v1 * rp[3] + v2 * rp[6] + tp[0];
+        ox[a * 3 + 1] = v0 * rp[1] + v1 * rp[4] + v2 * rp[7] + tp[1];
+        ox[a * 3 + 2] = v0 * rp[2] + v1 * rp[5] + v2 * rp[8] + tp[2];
+      }
+      if (withComp) comp[p] = centreAndRotate(comp[p], mask, rp, tp);
+      scratchSgu[p].resize(sgu[p].size());
+      const double* sp = sgu[p].data();
+      double* os = scratchSgu[p].data();
+      const size_t nS = sgu[p].size() / 3;
+      for (size_t a = 0; a < nS; ++a) {
+        const double v0 = sp[a * 3], v1 = sp[a * 3 + 1], v2 = sp[a * 3 + 2];
+        os[a * 3] = v0 * rp[0] + v1 * rp[3] + v2 * rp[6];
+        os[a * 3 + 1] = v0 * rp[1] + v1 * rp[4] + v2 * rp[7];
+        os[a * 3 + 2] = v0 * rp[2] + v1 * rp[5] + v2 * rp[8];
+      }
+      const size_t sz = eps[p].size();
+      noise[p].resize(sz);
       noisy[p].resize(x[p].size());
-      for (size_t i = 0; i < x[p].size(); ++i) noisy[p][i] = x[p][i] + noise[p][i];
-    }
+      const double* ep = eps[p].data();
+      double* np = noise[p].data();
+      double* nyp = noisy[p].data();
+      for (size_t i = 0; i < sz; ++i) np[i] = noiseStd * ep[i];
+      for (size_t i = 0; i < x[p].size(); ++i) nyp[i] = ox[i] + np[i];
+    };
+    if (parallelCheap) forParticles(P, prepParticle);
+    else for (int p = 0; p < P; ++p) prepParticle(p);
+    x.swap(scratchX);
+    sgu.swap(scratchSgu);
+
     Particles x0 = denoise(noisy, tHat, withComp ? &comp : nullptr);
     std::vector<double> w(P, 1.0 / group);
     if (!resample && P % group) std::fill(w.end() - P % group, w.end(), 1.0 / (P % group));
     std::vector<double> energy = ePrev;
+
+    // Reset per-step Verlet caches (coordinates jumped via denoiser); adapt initial skin from prior step's density!
+    for (int p = 0; p < P; ++p) {
+      pStates[p].ws.invalidateVerlet();
+      const double avg = pStates[p].lastAvgPerCell;
+      pStates[p].curVdwSkin = avg > 10.0 ? 0.0 : (avg > 5.0 ? 0.65 : VERLET_SKIN);
+      pStates[p].hasGrad0 = false;
+    }
+
+    const bool doGd = (k < last && o.gdSteps > 0);
+    // Can fuse FK resampling + gs=0 gradient into ONE pass whenever both run on identical x0[p]!
+    // Note: at gs=0, 0 % interval[i] == 0 for every valid interval >= 1, so gs=0 weights are exactly prm.guidance!
+    bool anyGuidance = false, anyVdwGuidance = false;
+    if (doGd) {
+      for (size_t i = 0; i < specs.size(); ++i) {
+        if (prm.guidance[i] != 0.0) {
+          anyGuidance = true;
+          if (plan.kinds[i] == detail::SK_INTER_VDW || plan.kinds[i] == detail::SK_INTRA_VDW) anyVdwGuidance = true;
+        }
+      }
+    }
+    const bool fuseFkGd0 = resample && doGd && anyGuidance;
+
     auto phase = std::chrono::steady_clock::now();
     if (resample) {
       energy.assign(P, 0.0);
-      std::vector<double> un(P);
-      std::vector<std::vector<double>> each(P);
-      forParticles(P, [&](int p) { each[p] = energies(x0[p].data(), tables, prm, specs); });
+      forParticles(P, [&](int p) {
+        auto& st = pStates[p];
+        if (fuseFkGd0) {
+          // Verify no -0.0 in x0[p] so raw x0[p] and (x0[p] + 0.0) are 100% bit-identical (even for degenerate atan2!)
+          const double* xp = x0[p].data();
+          bool hasNegZero = false;
+          for (size_t i = 0; i < n3; ++i) {
+            if (xp[i] == 0.0 && std::signbit(xp[i])) hasNegZero = true;
+            st.at[i] = xp[i] + 0.0;
+          }
+          if (!hasNegZero) {
+            std::fill(st.grad0.begin(), st.grad0.end(), 0.0);
+            detail::evalCompiledStep(st.at.data(), tables, plan, fps, specs, &rbStep,
+                                     /*wantEnergy=*/true, &each[p],
+                                     st.grad0.data(), &prm.guidance,
+                                     /*fullLocal=*/true, &st, st.ws,
+                                     /*cacheVerlet=*/anyVdwGuidance, (anyVdwGuidance && o.gdSteps > 5) ? VERLET_SKIN : 0.0);
+            st.hasGrad0 = true;
+          } else {
+            detail::evalCompiledStep(xp, tables, plan, fps, specs, &rbStep,
+                                     /*wantEnergy=*/true, &each[p],
+                                     nullptr, nullptr, /*fullLocal=*/true, &st, st.ws,
+                                     /*cacheVerlet=*/false, 0.0);
+          }
+        } else {
+          detail::evalCompiledStep(x0[p].data(), tables, plan, fps, specs, &rbStep,
+                                   /*wantEnergy=*/true, &each[p],
+                                   nullptr, nullptr, /*fullLocal=*/true, &st, st.ws,
+                                   /*cacheVerlet=*/false, 0.0);
+        }
+      });
       for (int p = 0; p < P; ++p) {
         const auto& e = each[p];
         double sum = 0;
@@ -851,34 +2433,156 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
     }
     STEER_TIMES.energies += since(phase);
     phase = std::chrono::steady_clock::now();
-    if (k < last && o.gdSteps > 0) {
+    if (doGd) {
       const std::vector<int> interval = guidanceInterval(tNorm, specs, &prm, k + 1);
-      Particles upd(P, std::vector<double>(n * 3, 0.0));
-      std::vector<double> coef(specs.size()), at(n * 3), grad(n * 3);
-      for (int gs = 0; gs < o.gdSteps; ++gs) {
-        bool any = false;
-        for (size_t i = 0; i < specs.size(); ++i) {
-          coef[i] = prm.guidance[i] != 0 && interval[i] > 0 && gs % interval[i] == 0 ? prm.guidance[i] : 0;
-          any = any || coef[i] != 0;
-        }
-        if (!any) continue;
+      const double factor = (-o.stepScale * (sT - tHat)) / std::max(tHat, 1e-12);
+      const size_t S = specs.size();
+
+      // Precompute active spec list once outside particle loop
+      std::vector<int> activeSpecs;
+      for (size_t i = 0; i < S; ++i) if (prm.guidance[i] != 0.0) activeSpecs.push_back((int)i);
+
+      if (activeSpecs.empty()) {
+        for (int p = 0; p < P; ++p) std::fill(sgu[p].begin(), sgu[p].end(), 0.0);
+      } else {
         // (the particles are independent here: a thread each, every one's arithmetic unchanged)
         forParticles(P, [&](int p) {
-          std::vector<double> at(n * 3), grad(n * 3, 0.0);
-          for (size_t i = 0; i < at.size(); ++i) at[i] = x0[p][i] + upd[p][i];
-          energies(at.data(), tables, prm, specs, grad.data(), &coef, true);
-          for (size_t i = 0; i < grad.size(); ++i) upd[p][i] -= grad[i];
+          auto& st = pStates[p];
+          const double* x0p = x0[p].data();
+          double* at = st.at.data();
+          double* upd = st.upd.data();
+          double* grad = st.grad.data();
+          std::fill(upd, upd + n3, 0.0);
+          if (!st.hasGrad0) {
+            for (size_t i = 0; i < n3; ++i) at[i] = x0p[i] + 0.0;
+          }
+          std::fill(st.lastEvalGs.begin(), st.lastEvalGs.end(), -1);
+          std::fill(st.specDirtySince.begin(), st.specDirtySince.end(), -1);
+          std::vector<double> coef(S, 0.0);
+          int lastMoveGs = -1;
+          bool anyUpdNonZero = false;
+
+          for (int gs = 0; gs < o.gdSteps; ++gs) {
+            bool any = false;
+            for (int si : activeSpecs) {
+              const bool fire = (interval[si] > 0 && gs % interval[si] == 0);
+              coef[si] = fire ? prm.guidance[si] : 0.0;
+              any = any || fire;
+            }
+            if (!any) continue;
+
+            const double* useGrad = nullptr;
+            if (gs == 0 && st.hasGrad0) {
+              useGrad = st.grad0.data();
+              for (int si : activeSpecs) {
+                st.lastEvalGs[si] = 0;
+                st.specDirtySince[si] = 0;
+              }
+            } else {
+              std::fill(grad, grad + n3, 0.0);
+              if (gs == 0) {
+                detail::evalCompiledStep(at, tables, plan, fps, specs, &rbStep,
+                                         /*wantEnergy=*/false, nullptr,
+                                         grad, &coef, /*fullLocal=*/true, &st, st.ws,
+                                         /*cacheVerlet=*/true, o.gdSteps > 5 ? VERLET_SKIN : 0.0);
+                for (int si : activeSpecs) {
+                  st.lastEvalGs[si] = 0;
+                  st.specDirtySince[si] = 0;
+                }
+              } else {
+                // Fold dirty atoms that moved since each firing local spec's last evaluation into its active bitset!
+                // If total dirty atoms exceeds 25% of nPad, skip CSR walk & run a clean sequential full scan instead.
+                const size_t denseCut = (size_t)tables.nPad / 4;
+                for (int si : activeSpecs) {
+                  if (coef[si] == 0.0) continue;
+                  const detail::SpecKind sk = plan.kinds[si];
+                  if (detail::isLocalActiveKind(sk)) {
+                    const int fromGs = st.specDirtySince[si];
+                    size_t dirtyCount = 0;
+                    for (int gPrev = std::max(0, fromGs); gPrev < gs; ++gPrev) dirtyCount += st.moveLog[gPrev].size();
+                    if (dirtyCount > denseCut) {
+                      st.specForceFull[si] = 1;
+                    } else if (dirtyCount > 0) {
+                      const detail::CsrIncidence* inc = detail::incidenceOf(sk, plan);
+                      if (inc && !inc->start.empty()) {
+                        auto& bits = st.activeBits[si];
+                        for (int gPrev = std::max(0, fromGs); gPrev < gs; ++gPrev) {
+                          for (int a : st.moveLog[gPrev]) {
+                            if (a >= tables.nPad) continue;
+                            const int b0 = inc->start[a], e0 = inc->start[a + 1];
+                            for (int q = b0; q < e0; ++q) bits.set(inc->terms[q]);
+                          }
+                        }
+                      }
+                    }
+                    st.specDirtySince[si] = gs;
+                  }
+                  st.lastEvalGs[si] = gs;
+                }
+                // Check if any remaining VDW step needs Verlet skin (last VDW firing needs 0 skin!)
+                const double skinNow = (gs + 5 < o.gdSteps) ? VERLET_SKIN : 0.0;
+                detail::evalCompiledStep(at, tables, plan, fps, specs, &rbStep,
+                                         /*wantEnergy=*/false, nullptr,
+                                         grad, &coef, /*fullLocal=*/false, &st, st.ws,
+                                         /*cacheVerlet=*/true, skinNow);
+              }
+              useGrad = grad;
+            }
+
+            // Apply upd -= useGrad, update at = x0 + upd, and record exact bitwise-moved atoms!
+            auto& moved = st.moveLog[gs];
+            moved.clear();
+            bool movedAny = false;
+            for (int a = 0; a < nGdAtoms; ++a) {
+              const int a3 = a * 3;
+              const double g0 = useGrad[a3], g1 = useGrad[a3 + 1], g2 = useGrad[a3 + 2];
+              if (g0 == 0.0 && g1 == 0.0 && g2 == 0.0) continue;
+              const double old0 = at[a3], old1 = at[a3 + 1], old2 = at[a3 + 2];
+              upd[a3] -= g0; upd[a3 + 1] -= g1; upd[a3 + 2] -= g2;
+              const double new0 = x0p[a3] + upd[a3];
+              const double new1 = x0p[a3 + 1] + upd[a3 + 1];
+              const double new2 = x0p[a3 + 2] + upd[a3 + 2];
+              at[a3] = new0; at[a3 + 1] = new1; at[a3 + 2] = new2;
+              anyUpdNonZero = true;
+              if (std::memcmp(&old0, &new0, 8) != 0 ||
+                  std::memcmp(&old1, &new1, 8) != 0 ||
+                  std::memcmp(&old2, &new2, 8) != 0) {
+                moved.push_back(a);
+                movedAny = true;
+              }
+            }
+            if (movedAny) {
+              lastMoveGs = gs;
+            } else {
+              // Exact Fixed-Point Early Exit Theorem:
+              // If every active spec has been evaluated strictly AFTER the last substep that moved any atom
+              // (with zero resulting movement), then no future gs can change `at` or `upd` by a single bit!
+              bool fixedPoint = true;
+              for (int si : activeSpecs) {
+                if (st.lastEvalGs[si] <= lastMoveGs) { fixedPoint = false; break; }
+              }
+              if (fixedPoint) break;
+            }
+          }
+
+          double* x0Out = x0[p].data();
+          double* sguOut = sgu[p].data();
+          if (anyUpdNonZero) {
+            for (size_t i = 0; i < n3; ++i) {
+              x0Out[i] = x0Out[i] + upd[i];
+              sguOut[i] = upd[i] * factor;
+            }
+          } else {
+            for (size_t i = 0; i < n3; ++i) {
+              x0Out[i] = x0Out[i] + 0.0;
+              sguOut[i] = 0.0 * factor;
+            }
+          }
         });
-      }
-      const double factor = (-o.stepScale * (sT - tHat)) / std::max(tHat, 1e-12);
-      for (int p = 0; p < P; ++p) {
-        for (size_t i = 0; i < x0[p].size(); ++i) x0[p][i] = x0[p][i] + upd[p][i];
-        for (size_t i = 0; i < upd[p].size(); ++i) sgu[p][i] = upd[p][i] * factor;
       }
     }
     STEER_TIMES.guidance += since(phase);
     phase = std::chrono::steady_clock::now();
-    std::vector<int> idx(P);
     for (int p = 0; p < P; ++p) idx[p] = p;
     if (resample) idx = systematicResample(w, group, draws.uniform(uniformIndex, groups));
     if (trace) trace->push_back({k, resample, w, idx, energy});
@@ -889,10 +2593,18 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
     hasPrev = hasPrev || resample;
     ePrev = energy;
     const double step = (o.stepScale * (sT - tHat)) / std::max(tHat, 1e-12);
-    for (int p = 0; p < P; ++p) {
-      std::vector<double> aligned = rigidAlign(noisy[p], x0[p], mask);
-      for (size_t i = 0; i < aligned.size(); ++i) x[p][i] = aligned[i] + step * (aligned[i] - x0[p][i]);
-    }
+    // Parallel (when large) or inline weighted rigid alignment across all particles
+    auto alignParticle = [&](int p) {
+      std::vector<double>& aligned = scratchX[p];
+      rigidAlignInto(noisy[p], x0[p], mask, aligned);
+      const size_t sz = aligned.size();
+      double* xp = x[p].data();
+      const double* ap = aligned.data();
+      const double* x0p = x0[p].data();
+      for (size_t i = 0; i < sz; ++i) xp[i] = ap[i] + step * (ap[i] - x0p[i]);
+    };
+    if (parallelCheap) forParticles(P, alignParticle);
+    else for (int p = 0; p < P; ++p) alignParticle(p);
     STEER_TIMES.align += since(phase);
     if (progress) progress(k + 1, o.steps);
   }
@@ -930,25 +2642,21 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
   const int groups = 1 + (P - 1) / group;
   const std::vector<double> sig = schedule(o.steps);
   const int nt = (int)sig.size() - 1;
+  detail::CompiledPlan plan;
+  plan.build(tables, specs, false);
+
   Particles x = draws.x0();
   for (auto& v : x) for (auto& a : v) a = fr(sig[0] * a);
   std::vector<double> logw(P, 0.0);
   Particles comp = companion ? *companion : Particles();
   const bool withComp = companion != nullptr;
   int bad = -1;
-  auto total = [&](const Particles& den, double t) {
-    const StepParams prm = stepParameters(t, specs);
-    std::vector<double> out(den.size());
-    forParticles((int)den.size(), [&](int p) {
-      auto e = energies(den[p].data(), tables, prm, specs);
-      double s = 0; for (double v : e) s = s + v;
-      out[p] = s;
-    });
-    return out;
-  };
   std::vector<std::array<double, 9>> rot;
   std::vector<std::array<double, 3>> trans;
   Particles eps;
+  std::vector<detail::FlatParams> fpN, fpC;
+  std::vector<detail::SpatialWorkspace> pWs(P);
+
   for (int k = 0; k < nt; ++k) {
     const double sC = sig[k], sN = sig[k + 1], sHat = k > 0 ? sig[k - 1] : sC;
     const double variance = fr(sHat * sHat - sC * sC);
@@ -956,16 +2664,33 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
     const double tHat = tFromSigma(sHat);
     draws.step(k, rot, trans, eps);
     if (trace) trace->x.push_back(x);
-    for (int p = 0; p < P; ++p) x[p] = centreAndRotate(x[p], mask, rot[p], trans[p]);
-    if (withComp) for (int p = 0; p < P; ++p) comp[p] = centreAndRotate(comp[p], mask, rot[p], trans[p]);
     Particles reheated(P);
     const double sv = std::sqrt(variance);
-    for (int p = 0; p < P; ++p) {
+    forParticles(P, [&](int p) {
+      x[p] = centreAndRotate(x[p], mask, rot[p], trans[p]);
+      if (withComp) comp[p] = centreAndRotate(comp[p], mask, rot[p], trans[p]);
       reheated[p].resize(x[p].size());
       for (size_t i = 0; i < x[p].size(); ++i) reheated[p][i] = x[p][i] + sv * eps[p][i];
-    }
+    });
     DenoisedGrad dg = denoiseWithGrad(reheated, sHat, withComp ? &comp : nullptr, tHat);
-    const std::vector<double> eN = total(dg.den, tN), eC = total(dg.den, tC);
+    const StepParams prmN = stepParameters(tN, specs), prmC = stepParameters(tC, specs);
+    detail::extractAllFlatParams(prmN, specs.size(), fpN);
+    detail::extractAllFlatParams(prmC, specs.size(), fpC);
+    std::vector<double> eN(P), eC(P);
+    // Evaluate BOTH tN and tC on identical dg.den[p] in one parallel dispatch (sharing the Verlet list at disp=0!)
+    forParticles(P, [&](int p) {
+      auto& ws = pWs[p];
+      ws.invalidateVerlet();
+      std::vector<double> en, ec;
+      detail::evalCompiledStep(dg.den[p].data(), tables, plan, fpN, specs, nullptr,
+                               true, &en, nullptr, nullptr, true, nullptr, ws, true, 0.0);
+      double sn = 0.0; for (double v : en) sn = sn + v;
+      eN[p] = sn;
+      detail::evalCompiledStep(dg.den[p].data(), tables, plan, fpC, specs, nullptr,
+                               true, &ec, nullptr, nullptr, true, nullptr, ws, true, 0.0);
+      double sc = 0.0; for (double v : ec) sc = sc + v;
+      eC[p] = sc;
+    });
     bool finite = std::isfinite(dg.u);
     for (int p = 0; p < P; ++p) finite = finite && std::isfinite(eN[p]) && std::isfinite(eC[p]);
     const double bHat = fr(betaOf(sHat, o.betaPower)), bN = fr(betaOf(sN, o.betaPower)), bC = fr(betaOf(sC, o.betaPower));
