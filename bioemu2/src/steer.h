@@ -34,6 +34,14 @@ namespace be2steer {
 constexpr double SIGMA_DATA = 16.0, SIGMA_MIN = 0.0004, SIGMA_MAX = 160.0, RHO = 7;
 constexpr double INF = std::numeric_limits<double>::infinity();
 inline double fr(double v) { return (double)(float)v; }        // Math.fround
+inline double frChecked(double v, const std::string& what) {
+  constexpr double FLT_LIM = (double)std::numeric_limits<float>::max();
+  if (!std::isfinite(v) || std::fabs(v) > FLT_LIM)
+    throw std::runtime_error(what + " must resolve to a finite float32");
+  const double r = (double)(float)v;
+  if (!std::isfinite(r)) throw std::runtime_error(what + " must resolve to a finite float32");
+  return r;
+}
 
 // ---- schedules and specs ------------------------------------------------------------------------------------------
 // a parameter: a constant, or one of BioEmu2's three schedules of normalised time t
@@ -49,8 +57,26 @@ struct Param {
       case CONST: return value;
       // (Math.exp is V8's fdlibm and std::exp glibc's: they can differ in the last place, which the fround after
       // every resolve - stepParameters - all but always removes)
-      case EXPONENTIAL: return alpha != 0 ? start + ((end - start) * (std::exp(alpha * t) - 1)) / (std::exp(alpha) - 1)
-                                          : start + (end - start) * t;
+      case EXPONENTIAL: {
+        if (t <= 0.0) return start;
+        if (t >= 1.0) return end;
+        if (std::fabs(alpha) < 1e-8) {
+          const double w = t * (1.0 + 0.5 * alpha * (t - 1.0));
+          return start + (end - start) * w;
+        }
+        const double denom = std::expm1(alpha);
+        if (std::isfinite(denom)) {
+          // Match base's exact multiply-before-divide order whenever finite in double
+          // (all negative alpha and positive alpha <= ~709.78).
+          const double r = start + (end - start) * std::expm1(alpha * t) / denom;
+          if (std::isfinite(r)) return r;
+        }
+        // Only when expm1(alpha) overflows double (where the direct form produces NaN), compute
+        // the shifted ratio in long double so alpha * t - alpha avoids double (t - 1.0) cancellation.
+        const long double al = (long double)alpha, tl = (long double)t;
+        const long double w = (std::exp(al * tl - al) - std::exp(-al)) / (-std::expm1(-al));
+        return (double)((long double)start + (long double)(end - start) * w);
+      }
       case PIECEWISE: { size_t i = 0; while (i < thresholds.size() && t > thresholds[i]) ++i; return values.at(i); }
       case LINEAR:
         return t > startT || t < endT ? 0.0
@@ -119,11 +145,13 @@ struct StepParams {
 inline StepParams stepParameters(double t, const std::vector<Spec>& specs) {
   StepParams out;
   for (auto& s : specs) {
-    out.guidance.push_back(fr(s.has("guidance_weight") ? s.params.at("guidance_weight").at(t) : 0.0));
-    out.resampling.push_back(fr(s.has("resampling_weight") ? s.params.at("resampling_weight").at(t) : 1.0));
+    out.guidance.push_back(frChecked(s.has("guidance_weight") ? s.params.at("guidance_weight").at(t) : 0.0, s.kind + ".guidance_weight"));
+    out.resampling.push_back(frChecked(s.has("resampling_weight") ? s.params.at("resampling_weight").at(t) : 1.0, s.kind + ".resampling_weight"));
   }
   for (auto& k : paramNames())
-    for (auto& s : specs) out.buffers[k].push_back(s.has(k) ? fr(s.params.at(k).at(t)) : std::numeric_limits<double>::quiet_NaN());
+    for (auto& s : specs)
+      out.buffers[k].push_back(s.has(k) ? frChecked(s.params.at(k).at(t), s.kind + "." + k)
+                                        : std::numeric_limits<double>::quiet_NaN());
   return out;
 }
 inline std::vector<int> guidanceInterval(double t, const std::vector<Spec>& specs,
@@ -132,9 +160,9 @@ inline std::vector<int> guidanceInterval(double t, const std::vector<Spec>& spec
   for (size_t i = 0; i < specs.size(); ++i) {
     if (prm && prm->guidance[i] == 0) continue;
     const auto& s = specs[i];
-    const double value = s.has("guidance_interval") ? s.params.at("guidance_interval").at(t) : 1;
-    const double interval = std::trunc(value);
-    if (!std::isfinite(interval) || interval < INT_MIN || interval > INT_MAX || (prm && interval < 1))
+    const double value = s.has("guidance_interval") ? s.params.at("guidance_interval").at(t) : 1.0;
+    const double interval = std::isfinite(value) ? std::trunc(value) : 0.0;
+    if (!std::isfinite(value) || interval < 1.0 || interval > (double)INT_MAX)
       throw std::runtime_error(s.kind + ": invalid guidance_interval " + std::to_string(value) +
                                (prm ? " at step " + std::to_string(step) : "") + " (t=" + std::to_string(t) + ")");
     out[i] = (int)interval;
@@ -164,10 +192,18 @@ struct Tables {
 
 // compute_geometry_bounds (steering-tables.js geometryBounds): in float32 as the vendor's torch arithmetic
 inline std::pair<double, double> geometryBounds(const double* ref, double tolerance, bool angle) {
+  if (!(tolerance >= 0.0) || !std::isfinite(tolerance) ||
+      tolerance > (double)std::numeric_limits<float>::max())
+    throw std::runtime_error("sigma_tolerance must be a finite nonnegative float32");
   double lo = ref[0], hi = ref[1], sigma = ref[2];
   if (angle) { lo = (lo * M_PI) / 180; hi = (hi * M_PI) / 180; sigma = (sigma * M_PI) / 180; }
-  const double width = fr(fr(sigma) * fr(tolerance));
-  const double lower = fr(fr(lo) - width), upper = fr(fr(hi) + width);
+  const double tolF = frChecked(tolerance, "sigma_tolerance");
+  const double loF = frChecked(lo, "geometry lo");
+  const double hiF = frChecked(hi, "geometry hi");
+  const double sigmaF = frChecked(sigma, "geometry sigma");
+  const double width = frChecked(sigmaF * tolF, "sigma_tolerance * sigma");
+  const double lower = frChecked(loF - width, "geometry lower bound");
+  const double upper = frChecked(hiF + width, "geometry upper bound");
   return {std::max(0.0, lower), std::min(angle ? M_PI : INF, upper)};
 }
 
@@ -339,7 +375,10 @@ inline void nearPairs(const double* c, const std::vector<int>& eligible, int nPa
   for (size_t i = 0; i < atoms.size(); ++i) {
     const int a = atoms[i];
     long long k[3];
-    for (int x = 0; x < 3; ++x) k[x] = std::min<long long>(dim[x] - 1, (long long)std::floor((c[a * 3 + x] - lo[x]) / reach));
+    for (int x = 0; x < 3; ++x) {
+      const double kf = std::floor((c[a * 3 + x] - lo[x]) / reach);
+      k[x] = std::clamp<long long>((long long)kf, 0ll, dim[x] - 1);
+    }
     cell[i] = (int)((k[0] * dim[1] + k[1]) * dim[2] + k[2]);
     start[cell[i] + 1] += 1;
   }
@@ -681,27 +720,32 @@ inline std::vector<double> rotateOnly(const std::vector<double>& x, const std::a
   return out;
 }
 inline std::vector<double> groupedSoftmax(const std::vector<double>& logw, int group) {
+  if (group <= 0) throw std::invalid_argument("resampling group must be positive");
   std::vector<double> out(logw.size());
   for (size_t g = 0; g < logw.size(); g += group) {
+    const size_t end = std::min(g + group, logw.size());
     double max = -INF;
-    for (size_t i = g; i < g + group; ++i) max = std::max(max, logw[i]);
+    for (size_t i = g; i < end; ++i) max = std::max(max, logw[i]);
     double sum = 0;
-    for (size_t i = g; i < g + group; ++i) { out[i] = std::exp(logw[i] - max); sum += out[i]; }
-    for (size_t i = g; i < g + group; ++i) out[i] /= sum;
+    for (size_t i = g; i < end; ++i) { out[i] = std::exp(logw[i] - max); sum += out[i]; }
+    for (size_t i = g; i < end; ++i) out[i] /= sum;
   }
   return out;
 }
 inline std::vector<int> systematicResample(const std::vector<double>& w, int group, const std::vector<double>& u) {
   std::vector<int> out(w.size());
-  for (size_t g = 0; g < w.size() / group; ++g) {
+  if (group <= 0 || u.size() != w.size() / group + (w.size() % group != 0))
+    throw std::invalid_argument("resampling needs one uniform per group");
+  for (size_t g = 0; g < u.size(); ++g) {
+    const int n = (int)std::min<size_t>(group, w.size() - g * group);
     std::vector<double> cum;
     double s = 0;
-    for (int i = 0; i < group; ++i) { s += w[g * group + i]; cum.push_back(s); }
-    for (int i = 0; i < group; ++i) {
-      const double pos = (i + u[g]) / group;
+    for (int i = 0; i < n; ++i) { s += w[g * group + i]; cum.push_back(s); }
+    for (int i = 0; i < n; ++i) {
+      const double pos = (i + u[g]) / n;
       int idx = 0;
-      while (idx < group && cum[idx] < pos) ++idx;              // searchsorted, side='left'
-      out[g * group + i] = std::min(idx, group - 1) + (int)g * group;
+      while (idx < n && cum[idx] < pos) ++idx;              // searchsorted, side='left'
+      out[g * group + i] = std::min(idx, n - 1) + (int)g * group;
     }
   }
   return out;
@@ -738,7 +782,8 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
                                Particles* companion = nullptr, std::vector<TraceRow>* trace = nullptr,
                                const std::function<void(int, int)>& progress = nullptr) {
   const int group = o.groupSize > 0 ? o.groupSize : P;
-  if (P % group) throw std::runtime_error("the particles must divide into resampling groups");
+  if (P <= 0) throw std::invalid_argument("resampling needs at least one particle");
+  const int groups = 1 + (P - 1) / group;
   const std::vector<double> sig = schedule(o.steps);
   std::vector<double> gam(sig.size());
   for (size_t k = 0; k < sig.size(); ++k) gam[k] = sig[k] > o.gammaMin ? fr(o.gamma0) : 0;
@@ -777,6 +822,7 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
     }
     Particles x0 = denoise(noisy, tHat, withComp ? &comp : nullptr);
     std::vector<double> w(P, 1.0 / group);
+    if (!resample && P % group) std::fill(w.end() - P % group, w.end(), 1.0 / (P % group));
     std::vector<double> energy = ePrev;
     auto phase = std::chrono::steady_clock::now();
     if (resample) {
@@ -812,7 +858,7 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
       for (int gs = 0; gs < o.gdSteps; ++gs) {
         bool any = false;
         for (size_t i = 0; i < specs.size(); ++i) {
-          coef[i] = prm.guidance[i] != 0 && gs % interval[i] == 0 ? prm.guidance[i] : 0;
+          coef[i] = prm.guidance[i] != 0 && interval[i] > 0 && gs % interval[i] == 0 ? prm.guidance[i] : 0;
           any = any || coef[i] != 0;
         }
         if (!any) continue;
@@ -834,7 +880,7 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
     phase = std::chrono::steady_clock::now();
     std::vector<int> idx(P);
     for (int p = 0; p < P; ++p) idx[p] = p;
-    if (resample) idx = systematicResample(w, group, draws.uniform(uniformIndex, P / group));
+    if (resample) idx = systematicResample(w, group, draws.uniform(uniformIndex, groups));
     if (trace) trace->push_back({k, resample, w, idx, energy});
     auto pick = [&](Particles& v) { Particles out(P); for (int p = 0; p < P; ++p) out[p] = v[idx[p]]; v.swap(out); };
     pick(x); pick(noisy); pick(x0); pick(sgu);
@@ -880,7 +926,8 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
                            Particles* companion = nullptr, FkcTrace* trace = nullptr, int* nonFiniteStep = nullptr,
                            const std::function<void(int, int)>& progress = nullptr) {
   const int group = o.groupSize > 0 ? o.groupSize : P;
-  if (P % group) throw std::runtime_error("the particles must divide into resampling groups");
+  if (P <= 0) throw std::invalid_argument("resampling needs at least one particle");
+  const int groups = 1 + (P - 1) / group;
   const std::vector<double> sig = schedule(o.steps);
   const int nt = (int)sig.size() - 1;
   Particles x = draws.x0();
@@ -939,14 +986,15 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
     if (trace) trace->logw.push_back(logw);
     const std::vector<double> w = groupedSoftmax(logw, group);
     bool resample = k == nt - 1;
-    for (int g0 = 0; g0 < P; g0 += group) {
+    for (int g = 0; g < groups; ++g) {
+      const int g0 = g * group, n = std::min(group, P - g0);
       double sq = 0;
-      for (int i = g0; i < g0 + group; ++i) sq += w[i] * w[i];
-      if (1 / (group * sq) < o.essThreshold) resample = true;
+      for (int i = g0; i < g0 + n; ++i) sq += w[i] * w[i];
+      if (1 / (n * sq) < o.essThreshold) resample = true;
     }
     std::vector<int> idx(P);
     for (int p = 0; p < P; ++p) idx[p] = p;
-    if (resample) idx = systematicResample(w, group, draws.uniform(k, P / group));
+    if (resample) idx = systematicResample(w, group, draws.uniform(k, groups));
     for (int p = 0; p < P; ++p) x[p] = next[idx[p]];
     if (withComp) { Particles c(P); for (int p = 0; p < P; ++p) c[p] = comp[idx[p]]; comp.swap(c); }
     if (resample) std::fill(logw.begin(), logw.end(), 0.0);
