@@ -53,7 +53,9 @@ inline string stripComment(const string& line) {
       if (inSingle && i + 1 < line.size() && line[i + 1] == '\'') { ++i; continue; }
       inSingle = !inSingle;
     } else if (ch == '"' && !inSingle) {
-      inDouble = !inDouble;
+      size_t bs = 0;
+      for (size_t j = i; j > 0 && line[j - 1] == '\\'; --j) ++bs;
+      if (bs % 2 == 0) inDouble = !inDouble;
     } else if (ch == '#' && !inSingle && !inDouble) {
       if (i == 0 || isspace((unsigned char)line[i - 1])) return line.substr(0, i);
     }
@@ -248,7 +250,10 @@ class Reader {
       Json arr = array();
       const size_t listIndent = lines_[pos_].indent;
       while (pos_ < lines_.size() && lines_[pos_].indent == listIndent && isItem(lines_[pos_].content)) {
-        const string rest = trimmed(lines_[pos_].content.substr(1));
+        const string rawItem = lines_[pos_].content;
+        const size_t restPos = rawItem.find_first_not_of(" \t", 1);
+        const string rest = restPos == string::npos ? string() : trimmed(rawItem.substr(restPos));
+        const size_t keyIndent = restPos == string::npos ? listIndent + 2 : listIndent + restPos;
         ++pos_;
         if (rest.empty()) { arr.a.push_back(block(listIndent + 1)); continue; }
         if (rest[0] == '{' || rest[0] == '[') { arr.a.push_back(flow(rest)); continue; }
@@ -257,7 +262,8 @@ class Reader {
         Json item = object();
         const string k = keyText(scalar(rest.substr(0, (size_t)c)));
         const string v = trimmed(rest.substr((size_t)c + 1));
-        put(item, k, v.empty() ? block(listIndent + 1) : valueOf(v));
+        const bool firstList = pos_ < lines_.size() && isItem(lines_[pos_].content);
+        put(item, k, v.empty() ? block(firstList ? keyIndent : keyIndent + 1) : valueOf(v));
         while (pos_ < lines_.size() && lines_[pos_].indent > listIndent) {
           const string sub = lines_[pos_].content;
           const long sc = topLevelColon(sub);
@@ -266,7 +272,8 @@ class Reader {
           const string sv = trimmed(sub.substr((size_t)sc + 1));
           const size_t subIndent = lines_[pos_].indent;
           ++pos_;
-          put(item, sk, sv.empty() ? block(subIndent + 1) : valueOf(sv));
+          const bool subList = pos_ < lines_.size() && isItem(lines_[pos_].content);
+          put(item, sk, sv.empty() ? block(subList ? subIndent : subIndent + 1) : valueOf(sv));
         }
         arr.a.push_back(item);
       }
