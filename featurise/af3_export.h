@@ -3,7 +3,7 @@
 // (tools/check-native-featuriser.py holds it to that).
 //
 //   af3-featurise <out dir> --family=<model> (--job=<AF3 job.json> | --sequence=<A:B> [--kinds= --ligands= --modify=])
-//                 [--max-msa=1024] [--seed=20260831] [--a3m=<one a chain> [--paired-a3m=...]]
+//                 [--max-msa=1024] [--seed=<the job's modelSeeds[0], else 20260831>] [--a3m=<one a chain> [--paired-a3m=...]]
 //                 [--wide-tokens]   (boltz2: keep a modified residue's atoms past 24, for a port that reads any batch.dense)
 #pragma once
 #include <optional>
@@ -641,6 +641,10 @@ inline Af3Export exportAf3(const Args& args) {
   std::vector<std::string> chainUnpaired, chainPaired;   // a job's own alignments, one a polymer chain (chai-1's route)
   std::vector<std::string> msaColumnKinds;
   std::set<std::string> noMsa;                           // the protein chains the job folds with no alignment
+  // the conformers' seed: --seed, else the job's own modelSeeds[0] (as af2_export.h takes it, and as the page draws
+  // them from the fold's seed), else a fixed one - a job folded at its modelSeeds and the same job at --seed=<that> are
+  // one fold, as AlphaFold 3 has them
+  std::string conformerSeed = "20260831";             // (and Helico's predicted contacts' seed, --contacts=mfold)
   if (haveJob) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
     std::string text = readFile(args.option("job"));
@@ -752,7 +756,7 @@ inline Af3Export exportAf3(const Args& args) {
       for (auto& t : job.paired) if (t.present && !t.text.empty()) ++p;
       out.said.push_back("job: inline alignments for " + std::to_string(u) + " chains (unpaired), " + std::to_string(p) + " (paired)");
     }
-    if (job.hasSeed) E.m("job.seed", job.seed);
+    if (job.hasSeed) { E.m("job.seed", job.seed); conformerSeed = jsNumber(job.seed); }
   }
   if (sequence.empty() && !(annotated && !request.ligands.empty()))
     throw std::runtime_error("the native featuriser needs --job or --sequence (a batch dump is the JavaScript exporter's)");
@@ -1045,7 +1049,7 @@ inline Af3Export exportAf3(const Args& args) {
   o.ligandResidueRestype = D.ligandResidueRestype; o.mseResidue = D.mseResidue;
   o.atomizeLigandBonded = D.atomizeLigandBonded; o.declaredBondCharge = D.declaredBondCharge;
   o.proteinOnlyMsa = D.proteinOnlyMsa; o.zeroDeletions = D.zeroDeletions; o.profileOverAllRows = D.profileOverAllRows;
-  o.translateConformers = D.translateConformers; o.conformerSeed = jsParseFloat(args.option("seed", "20260831"));
+  o.translateConformers = D.translateConformers; o.conformerSeed = jsParseFloat(args.option("seed", conformerSeed));
   o.paddedAtomKeys = D.paddedAtomKeys; o.qblockAtomKeys = D.qblockAtomKeys;
   o.atomizedElementNames = D.atomizedElementNames; o.atomizedUnknownRestype = D.atomizedUnknownRestype;
   o.atomizedUnknownMsa = D.atomizedUnknownMsa; o.atomizedBackboneBonds = D.atomizedBackboneBonds;
@@ -1277,7 +1281,7 @@ inline Af3Export exportAf3(const Args& args) {
     if (args.option("contacts") == "mfold") {      // (predicted here, by cf-mfold: helico_contacts.h predictedContacts)
       std::string from;
       const std::string text = predictedContacts(batch, args.option("mfold"), args.option("mfold-weights"),
-                                                 args.option("mfold-ensemble"), (uint64_t)jsParseFloat(args.option("seed", "20260831")), from);
+                                                 args.option("mfold-ensemble"), (uint64_t)jsParseFloat(args.option("seed", conformerSeed)), from);
       out.said.push_back(from);
       if (!args.option("mfold-out").empty()) {      // (--mfold-out=<file>: the predicted map kept, for a page to draw)
         std::ofstream keep(args.option("mfold-out"), std::ios::binary);

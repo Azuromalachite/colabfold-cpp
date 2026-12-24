@@ -1,6 +1,10 @@
-// Verify authored CCD stereo against its reference geometry before any model
-// sees it. Uses the existing native CIP ranking implementation (canon_rank.h).
+// Verify authored CCD stereo against its reference geometry before any model sees it, ranking each centre's
+// substituents with the hierarchical CIP ranker below.
 #pragma once
+#include <array>
+#include <cstdio>
+#include <functional>
+#include <deque>
 #include "input_files.h"
 #include "canon_rank.h"
 #include "ccd_metal.h"
@@ -11,6 +15,187 @@ inline Vec3 minus(const Vec3& a, const Vec3& b) { return {a[0]-b[0],a[1]-b[1],a[
 inline double dot(const Vec3& a, const Vec3& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; }
 inline double determinant(const Vec3& a, const Vec3& b, const Vec3& c) {
   return a[0]*(b[1]*c[2]-b[2]*c[1])-a[1]*(b[0]*c[2]-b[2]*c[0])+a[2]*(b[0]*c[1]-b[1]*c[0]);
+}
+// The hierarchical CIP ranker the authored-stereo check uses (IUPAC P-92.1.4-P-92.2: Rules 1a, 1b and 2), on the
+// conventions of RDKit's rdCIPLabeler (Hanson, Musacchio, Mayfield et al., J. Chem. Inf. Model. 2018), which
+// colabfold-jax checks the same labels with. Not canon_rank.h's assignAtomCIPRanks: that is RDKit's legacy
+// whole-molecule refinement - an atom's entry its neighbours' global ranks, an aromatic bond counted 3, a P=O given no
+// duplicate, capped at numAtoms/2+1 rounds - kept for canonicalisation and featurisation, where its RDKit parity is the
+// point; ranked by it, 184 C12, 254 C12=N1 and 9TQ C28 took the wrong labels (Indigo 1.49 and rdCIPLabeler agree).
+// A digraph grown lazily from the centre over the bond orders the CCD writes (Kekule): every multiple bond - P=O and
+// S=O included - and every ring closure adds duplicate atoms, whose own substituents are phantoms (Z 0, as a lone pair
+// is). The one exception is a multiple bond AT the centre (a sulfoxide's or a phosphonate's >S=O, >P=O), which is not
+// duplicated, so that the label does not depend on whether the entry drew S=O or S+-O- (rdCIPLabeler's rule; Indigo
+// duplicates it: 68 CCD components' verdicts turn on this). Two branches are compared sphere by
+// sphere, each node's substituents explored highest-ranked first, by Rule 1a (Z), then over the whole digraph again by
+// Rule 1b (a ring-closure duplicate above any other node, and the nearer its original to the centre the higher - the
+// pre-2013 form rdCIPLabeler uses) and Rule 2 (mass: H < D < T).
+class CipRanker {
+ public:
+  struct Neighbour { int atom, order; };
+  CipRanker(std::vector<int> z, std::vector<int> mass, std::vector<std::vector<Neighbour>> bonds)
+      : z_(std::move(z)), mass_(std::move(mass)), bonds_(std::move(bonds)) {}
+  // The branches from `centre` to `substituents`, highest first. Throws when two tie on Rules 1a, 1b and 2 (a
+  // pseudoasymmetric or constitutionally equivalent pair, which Rules 3-5 would be needed for) or the digraph runs past
+  // its budget.
+  std::vector<int> order(int centre, const std::vector<int>& substituents) {
+    nodes_.clear(); sorted_.clear();
+    nodes_.push_back({centre, -1, 0, 0, z_[centre], mass_[centre], false, false});
+    std::vector<int> branches;
+    for (int s : substituents) {
+      int found = -1;
+      for (int k : children(0)) if (!nodes_[k].duplicate && nodes_[k].atom == s) found = k;
+      if (found < 0) throw std::runtime_error("CIP ranking names a substituent that is not bonded to its centre");
+      branches.push_back(found);
+    }
+    std::stable_sort(branches.begin(), branches.end(), [&](int a, int b) { return compareAll(a, b, kRules) > 0; });
+    for (size_t i = 1; i < branches.size(); ++i) if (!compareAll(branches[i - 1], branches[i], kRules))
+      throw std::runtime_error("Native CIP ranks cannot distinguish this authored CCD stereocentre");
+    std::vector<int> atoms;
+    for (int b : branches) atoms.push_back(nodes_[b].atom);
+    return atoms;
+  }
+
+ private:
+  static constexpr int kRules = 3;              // 1a, 1b, 2
+  static constexpr size_t kBudget = 2000000;    // digraph nodes for one centre
+  struct Node { int atom, parent, depth, distance, z, mass; bool duplicate, ring; std::vector<int> kids; bool grown = false; };
+  std::vector<int> z_, mass_;
+  std::vector<std::vector<Neighbour>> bonds_;
+  std::vector<Node> nodes_;
+  std::map<std::pair<int,int>, std::vector<int>> sorted_;   // (node, rules) -> its children, highest first
+
+  int add(int atom, int parent, int distance, bool duplicate, bool ring = false) {
+    if (nodes_.size() >= kBudget)
+      throw std::runtime_error("Native CIP ranking of this authored CCD stereocentre exceeds its digraph budget");
+    const int depth = nodes_[parent].depth + 1;
+    nodes_.push_back({atom, parent, depth, distance, z_[atom], mass_[atom], duplicate, ring});
+    return (int)nodes_.size() - 1;
+  }
+  int ancestorDepth(int node, int atom) const {  // the depth of `atom` on the path root..node, else -1
+    for (int k = node; k >= 0; k = nodes_[k].parent) if (nodes_[k].atom == atom) return nodes_[k].depth;
+    return -1;
+  }
+  const std::vector<int>& children(int node) {
+    if (nodes_[node].grown) return nodes_[node].kids;
+    std::vector<int> kids;
+    if (!nodes_[node].duplicate) {
+      const int atom = nodes_[node].atom, depth = nodes_[node].depth;
+      const int parentAtom = nodes_[node].parent >= 0 ? nodes_[nodes_[node].parent].atom : -1;
+      const bool atCentre = node == 0;   // (no bond-order duplicates across a bond at the centre)
+      for (const auto& [other, order] : bonds_[atom]) {
+        if (other == parentAtom) {                       // the bond back: its multiplicity, as duplicates
+          if (nodes_[node].parent != 0) for (int k = 1; k < order; ++k) kids.push_back(add(other, node, depth - 1, true));
+          continue;
+        }
+        const int closure = ancestorDepth(node, other);
+        if (closure >= 0) {                              // a ring closure: a duplicate, and one more a multiplicity
+          kids.push_back(add(other, node, closure, true, true));
+          for (int k = 1; k < order; ++k) kids.push_back(add(other, node, closure, true));
+          continue;
+        }
+        kids.push_back(add(other, node, depth + 1, false));
+        if (!atCentre) for (int k = 1; k < order; ++k) kids.push_back(add(other, node, depth + 1, true));
+      }
+    }
+    nodes_[node].kids = std::move(kids);
+    nodes_[node].grown = true;
+    return nodes_[node].kids;
+  }
+  // one rule's key of a node (a phantom, -1, is 0 under every rule: below every atom, level with every non-ring node
+  // under Rule 1b)
+  int key(int node, int rule) const {
+    if (node < 0) return 0;
+    const auto& n = nodes_[node];
+    return rule == 0 ? n.z : rule == 1 ? (n.ring ? 1000000 - n.distance : 0) : n.mass;
+  }
+  const std::vector<int>& sortedChildren(int node, int rules) {
+    const auto found = sorted_.find({node, rules});
+    if (found != sorted_.end()) return found->second;
+    std::vector<int> kids = children(node);
+    std::stable_sort(kids.begin(), kids.end(), [&](int a, int b) { return compareAll(a, b, rules) > 0; });
+    return sorted_[{node, rules}] = std::move(kids);
+  }
+  // Rules 0..rules-1 in turn, each over the whole digraph
+  int compareAll(int a, int b, int rules) {
+    for (int rule = 0; rule < rules; ++rule) if (const int c = compare(a, b, rule)) return c;
+    return 0;
+  }
+  // One rule, sphere by sphere: the two nodes, then the sets of substituents of each pair of corresponding nodes in
+  // the order the earlier spheres established, the highest-ranked branch's first (children sorted by this rule and
+  // those before it). Missing substituents are phantoms.
+  int compare(int a, int b, int rule) {
+    if (const int c = (key(a, rule) > key(b, rule)) - (key(a, rule) < key(b, rule))) return c;
+    std::deque<std::pair<int,int>> queue{{a, b}};
+    while (!queue.empty()) {
+      const auto [x, y] = queue.front(); queue.pop_front();
+      const auto kx = x >= 0 ? sortedChildren(x, rule + 1) : std::vector<int>{};
+      const auto ky = y >= 0 ? sortedChildren(y, rule + 1) : std::vector<int>{};
+      const size_t width = std::max(kx.size(), ky.size());
+      for (size_t i = 0; i < width; ++i) {
+        const int p = i < kx.size() ? kx[i] : -1, q = i < ky.size() ? ky[i] : -1;
+        if (const int c = (key(p, rule) > key(q, rule)) - (key(p, rule) < key(q, rule))) return c;
+      }
+      for (size_t i = 0; i < width; ++i) {
+        const int p = i < kx.size() ? kx[i] : -1, q = i < ky.size() ? ky[i] : -1;
+        if (p >= 0 || q >= 0) queue.push_back({p, q});
+      }
+    }
+    return 0;
+  }
+};
+
+// A Kekule structure for value_order AROM bonds (a userCCD may write them; the wwPDB CCD writes none). Each aromatic
+// atom's valence - C 4, B, N and P 3, O, S and Se 2, shifted by the formal charge - less the bonds it has, an aromatic
+// bond counted once: one short, it must take exactly one aromatic bond as double; two or more short (an entry with no
+// hydrogens written), it may take one, and is offered it first. Refused when no assignment satisfies every atom.
+inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& charge,
+                             std::vector<std::array<int,3>>& bonds /* from, to, order; 0 = aromatic */) {
+  const int n = (int)z.size();
+  std::vector<int> valence(n, 0), aromatic(n, 0), need(n, 0);
+  for (const auto& b : bonds) for (int end : {b[0], b[1]}) { valence[end] += b[2] ? b[2] : 1; aromatic[end] += !b[2]; }
+  std::vector<int> pending;
+  for (int i = 0; i < n; ++i) {
+    if (!aromatic[i]) continue;
+    const int c = charge[i];
+    const int target = z[i] == 6 ? 4 - std::abs(c) : z[i] == 5 ? 3 - c : z[i] == 7 || z[i] == 15 ? 3 + c :
+                       z[i] == 8 || z[i] == 16 || z[i] == 34 ? 2 + c : -1;
+    need[i] = target - valence[i];   // 1 must, 2 may
+    if (need[i] > 1) need[i] = 2;
+    if (target < 0 || need[i] < 0)
+      throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
+  }
+  std::vector<int> order;   // the aromatic bonds, assigned in turn
+  for (size_t i = 0; i < bonds.size(); ++i) if (!bonds[i][2]) order.push_back((int)i);
+  std::function<bool(size_t)> assign = [&](size_t k) -> bool {
+    if (k == order.size()) { for (int i = 0; i < n; ++i) if (need[i] == 1) return false; return true; }
+    auto& b = bonds[order[k]];
+    if (need[b[0]] && need[b[1]]) {
+      const int was0 = need[b[0]], was1 = need[b[1]];
+      need[b[0]] = need[b[1]] = 0; b[2] = 2;
+      if (assign(k + 1)) return true;
+      need[b[0]] = was0; need[b[1]] = was1;
+    }
+    b[2] = 1;
+    if (assign(k + 1)) return true;
+    b[2] = 0;
+    return false;
+  };
+  if (!assign(0)) throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
+}
+// A P, S or As carrying two or more terminal oxygens (an O with no other heavy neighbour) is no stereocentre: =O and
+// OH/O- are one by resonance and proton exchange, so a declared R/S there depends on how the entry was drawn (G1G PB,
+// GTA P2). colabfold-jax's _enforceable_stereo drops it; so does this. A sulfoxide (one terminal O) is still checked.
+inline bool resonantTerminalOxygens(int centre, const std::vector<int>& z, const std::vector<std::vector<int>>& neighbours) {
+  if (z[centre] != 15 && z[centre] != 16 && z[centre] != 33) return false;
+  int terminal = 0;
+  for (int o : neighbours[centre]) {
+    if (z[o] != 8) continue;
+    int heavy = 0;
+    for (int k : neighbours[o]) heavy += z[k] != 1;
+    terminal += heavy == 1;
+  }
+  return terminal >= 2;
 }
 inline void validateStereo(const Block& block, bool annotated = true) {
   if (const auto found = block.find("chem_comp_bond"); found != block.end()) {
@@ -65,33 +250,59 @@ inline void validateStereo(const Block& block, bool annotated = true) {
     if(k=="pdbx_stereo_config") for(const auto& s:values) asked|=s=="E" || s=="Z";
   if (!asked) return;
   if (!n) throw std::runtime_error("Empty stereochemical CCD");
-  const auto molecule=chem::canon::rdkitMolecule(g);
-  const auto ranks=chem::canon::assignAtomCIPRanks(molecule);
+  // the ranker's view: atomic numbers (D and T are hydrogen; an element no table names - ASX's and GLX's X - is 0, as
+  // RDKit's dummy atom is), masses for Rule 2 (only H < D < T can differ: the CCD names no other isotope), the Kekule
+  // bond orders
+  std::vector<int> z(n), mass(n, 0), charge(n);
+  for (size_t i = 0; i < n; ++i) {
+    const auto symbol = upper(g.atoms[i].symbol);
+    z[i] = symbol == "D" || symbol == "T" ? 1 : g.atoms[i].element;
+    mass[i] = symbol == "D" ? 2 : symbol == "T" ? 3 : z[i] == 1 ? 1 : 0;
+    charge[i] = g.atoms[i].charge;
+  }
+  std::vector<std::array<int,3>> kekule;
+  for (const auto& b : g.bonds) kekule.push_back({b.from, b.to, b.order == 1.5 ? 0 : (int)b.order});
+  kekuliseAromatic(z, charge, kekule);
+  std::vector<std::vector<CipRanker::Neighbour>> bondsOf(n);
+  std::vector<std::vector<int>> neighbourAtoms(n);
+  for (const auto& b : kekule) {
+    bondsOf[b[0]].push_back({b[1], b[2]}); bondsOf[b[1]].push_back({b[0], b[2]});
+    neighbourAtoms[b[0]].push_back(b[1]); neighbourAtoms[b[1]].push_back(b[0]);
+  }
+  CipRanker ranker(z, mass, bondsOf);
   const auto adjacency=chem::adjacency(g);
+  const std::string code = block.count("chem_comp") ? at(block.at("chem_comp"), "id", 0) :
+                           atoms.count("comp_id") ? at(atoms, "comp_id", 0) : "";
   auto finite=[&](int i) {
     for(double v:xyz[i]) if(!std::isfinite(v)) throw std::runtime_error("Unresolved local CCD stereochemistry; provide complete reference coordinates");
   };
-  auto priority=[&](std::vector<int> neighbors) {
-    std::sort(neighbors.begin(),neighbors.end(),[&](int a,int b){return ranks[a]>ranks[b];});
-    for(size_t i=1;i<neighbors.size();++i) if(ranks[neighbors[i]]==ranks[neighbors[i-1]])
-      throw std::runtime_error("Native CIP ranks cannot distinguish this authored CCD stereocentre");
-    return neighbors;
+  auto label=[&](int i) { return code + ":" + at(atoms, "atom_id", (size_t)i); };
+  auto priority=[&](int centre, const std::vector<int>& neighbors, const std::string& where) {
+    try { return ranker.order(centre, neighbors); }
+    catch (const std::runtime_error& e) { throw std::runtime_error(std::string(e.what()) + " (" + where + ")"); }
   };
   for(size_t i=0;i<n;++i) {
     if(stereo[i]!="R" && stereo[i]!="S") continue;
+    if (resonantTerminalOxygens((int)i, z, neighbourAtoms)) {
+      fprintf(stderr, "job: not enforcing declared %s at %s:%s: two terminal oxygens make it no stereocentre\n",
+              stereo[i].c_str(), code.c_str(), at(atoms, "atom_id", i).c_str());
+      continue;
+    }
     std::vector<int> neighbors;
     for(const auto& b:adjacency[i]) neighbors.push_back(b.atom);
     // (three neighbours and a lone pair - SAM's sulfonium SD, a sulfoxide, a phosphine: the lone pair ranks lowest, as
     // RDKit's CIP has it, and points away from the other three, so the centre itself stands in for it in the volume)
     if(neighbors.size()!=4 && neighbors.size()!=3)
       throw std::runtime_error("Authored tetrahedral CCD stereo requires three or four explicit reference neighbors");
-    neighbors=priority(neighbors);
+    neighbors=priority((int)i, neighbors, label((int)i));
     for(int j:neighbors) finite(j);
     finite((int)i);
     const Vec3& last=neighbors.size()==4 ? xyz[neighbors[3]] : xyz[i];
     const double volume=determinant(minus(xyz[neighbors[0]],last),minus(xyz[neighbors[1]],last),minus(xyz[neighbors[2]],last));
     if(std::abs(volume)<1e-8) throw std::runtime_error("Degenerate tetrahedral CCD reference geometry");
-    if(stereo[i]!=(volume<0?"R":"S")) throw std::runtime_error("Declared CCD stereochemistry conflicts with its reference geometry");
+    if(stereo[i]!=(volume<0?"R":"S"))
+      throw std::runtime_error("Declared CCD stereochemistry conflicts with its reference geometry (" + label((int)i) +
+                               " is declared " + stereo[i] + ", its geometry " + (volume<0?"R":"S") + ")");
   }
   if(bondsIt==block.end()) return;
   const auto& bonds=bondsIt->second;
@@ -106,7 +317,7 @@ inline void validateStereo(const Block& block, bool annotated = true) {
       // (one substituent and a lone pair - benzamidine's imine N1: the lone pair ranks lowest, so the substituent decides)
       if(neighbors.size()!=1 && neighbors.size()!=2)
         throw std::runtime_error("E/Z stereo requires one or two explicit reference substituents at each endpoint");
-      return priority(neighbors)[0];
+      return priority(atom, neighbors, label(bond.from) + "=" + at(atoms, "atom_id", (size_t)bond.to))[0];
     };
     int a=first(bond.from,bond.to),b=first(bond.to,bond.from);
     for(int j:{a,b,bond.from,bond.to}) finite(j);
@@ -118,7 +329,10 @@ inline void validateStereo(const Block& block, bool annotated = true) {
     for(int k=0;k<3;++k){left[k]-=l*axis[k];right[k]-=r*axis[k];}
     const double sign=dot(left,right);
     if(std::abs(sign)<1e-8) throw std::runtime_error("Degenerate E/Z CCD reference geometry");
-    if(expected!=(sign>0?"Z":"E")) throw std::runtime_error("Declared CCD E/Z stereochemistry conflicts with its reference geometry");
+    if(expected!=(sign>0?"Z":"E"))
+      throw std::runtime_error("Declared CCD E/Z stereochemistry conflicts with its reference geometry (" + label(bond.from) +
+                               "=" + at(atoms, "atom_id", (size_t)bond.to) + " is declared " + expected + ", its geometry " +
+                               (sign>0?"Z":"E") + ")");
   }
 }
 inline void validateCcdReferences(const std::string& text, bool annotated = true) {

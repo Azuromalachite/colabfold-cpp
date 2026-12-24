@@ -309,9 +309,10 @@ struct Af2Export { Entries entries; std::vector<std::string> said; std::string s
 // Structural inputs carry observed topology, including the peptide bonds AF2
 // already implies. Only those redundant edges may be omitted; absent backbone
 // atoms do not declare a break. Model numbering still preserves crop gaps.
+// A metalc bond is no peptide bond and no link: colabfold-jax leaves it out of covalent_bond_pairs, so a job carrying one
+// folds as the job without it (af2_topology_test.py test_unsupported_topology_is_refused; Expanded::coordinationBonds).
+// Ligands, the metals among them, are refused before this.
 inline void checkAf2Bonds(const Expanded& request, const Json& job) {
-  if (!request.coordinationBonds.empty())
-    throw std::runtime_error("AlphaFold 2 takes no declared bond; this job has one");
   const auto* topology = job.get("_bondsAreTopology");
   if (!topology || topology->kind != Json::Bool || !topology->b) {
     if (!request.bonds.empty()) throw std::runtime_error("AlphaFold 2 takes no declared bond; this job has one");

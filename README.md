@@ -117,6 +117,7 @@ c++ -std=c++17 -O2 featurise/run_flags_test.cpp -o /tmp/run_flags_test && /tmp/r
 c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/mse_bond_endpoints_test.cpp -o /tmp/mse_bond_endpoints_test && /tmp/mse_bond_endpoints_test
 c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/featurise_input_regressions_test.cpp -ldl -o /tmp/featurise_input_regressions_test && /tmp/featurise_input_regressions_test
 c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/lone_pair_stereo_test.cpp -ldl -o /tmp/lone_pair_stereo_test && (cd featurise && /tmp/lone_pair_stereo_test)
+c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/cip_stereo_test.cpp -ldl -o /tmp/cip_stereo_test && (cd featurise && /tmp/cip_stereo_test)
 c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/mmcif_water_test.cpp -ldl -o /tmp/mmcif_water_test && /tmp/mmcif_water_test
 node --js-float16array featurise/bioemu2_physicality_test.mjs /path/to/localfold/js /tmp/bioemu2_physicality_test
 ```
