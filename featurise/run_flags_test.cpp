@@ -73,6 +73,23 @@ int main() {
   assert(!ok && s == 2147483647 && err == "--seed takes at most 2147483647\n");
   err = stderrOf([&] { ok = seedFlag("-1", s, 2147483647); });
   assert(!ok && err == "--seed requires an unsigned integer\n");
+
+  // intFlag: generic strict bounded integer flag (--steps, --passes, --inputs-window, --recycles)
+  int iv = -1;
+  assert(intFlag("--steps", "200", iv, 1, 100000) && iv == 200);
+  assert(intFlag("--inputs-window", "0", iv, 0, 100000) && iv == 0);
+  assert(intFlag("--passes", "21", iv, 1, 1000) && iv == 21);
+  assert(intFlag("--recycles", "0", iv, 0) && iv == 0);
+  for (const char* bad : {"", " 5", "5 ", "+5", "-1", "0x10", "5x", "999999999999999", "0", "100001"}) {
+    iv = 42;
+    ok = true;
+    err = stderrOf([&] { ok = intFlag("--steps", bad, iv, 1, 100000); });
+    assert(!ok && iv == 42 && !err.empty());
+  }
+  iv = 42;
+  err = stderrOf([&] { ok = intFlag("--steps", nullptr, iv, 1, 100000); });
+  assert(!ok && iv == 42 && !err.empty());
+
   std::printf("run_flags: ok\n");
   return 0;
 }

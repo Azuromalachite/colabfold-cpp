@@ -7,6 +7,7 @@
 // (colabfold-cuda #95, where af3.cu had these as statics).
 #pragma once
 #include <charconv>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -70,6 +71,25 @@ inline bool samplesFlag(const char* arg, int& count, int most) {
   if (value > most) { std::fprintf(stderr, "--samples=N takes 1 <= N <= %d\n", most); return false; }
   count = value;
   return true;
+}
+
+// Generic strict non-negative integer flag (--steps=N, --passes=N, --inputs-window=N, --recycles=N):
+// decimal digits only (no sign, no whitespace, no hex), the whole string, in [least, most].
+inline bool intFlag(const char* name, const char* arg, int& value, int least, int most = INT_MAX) {
+  const size_t len = arg ? std::strlen(arg) : 0;
+  int parsed = 0;
+  auto r = (len > 0 && arg[0] >= '0' && arg[0] <= '9')
+               ? std::from_chars(arg, arg + len, parsed)
+               : std::from_chars_result{arg, std::errc::invalid_argument};
+  if (r.ec == std::errc{} && r.ptr == arg + len && parsed >= least && parsed <= most) {
+    value = parsed;
+    return true;
+  }
+  if (most < INT_MAX)
+    std::fprintf(stderr, "%s takes an integer in [%d, %d], not %s\n", name, least, most, arg ? arg : "");
+  else
+    std::fprintf(stderr, "%s takes an integer >= %d, not %s\n", name, least, arg ? arg : "");
+  return false;
 }
 
 }  // namespace lf
