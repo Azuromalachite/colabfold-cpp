@@ -80,11 +80,27 @@ inline GenOut postprocess(int n, int nTypes, const std::vector<float>& logits,
                           const std::vector<float>& caNm, const std::vector<int>& seq,
                           const std::vector<int>& tokenType, const std::vector<int>& coordGroup,
                           const std::vector<int>& allowed, const std::vector<int>& legal,
-                          const std::vector<float>& emit, const std::vector<float>& pad) {
+                          const std::vector<float>& emit, const std::vector<float>& pad,
+                          bool absCoors = false, int nTokenTypes = 7) {
   GenOut out;
   out.coors.assign((size_t)n * 111, 0.f);
   out.atomMask.assign((size_t)n * 37, 0);
   out.residueType.assign(n, -1);
+  // `allowed` is a row-major [tableTokenTypes, allowedStride] mask table.
+  // Prefer `allowed.size() / nTokenTypes` when evenly divisible (covers both custom
+  // [nTokenTypes, stride] tables such as 21x49 and the built-in 7x147 table with nTypes <= 147),
+  // falling back to 147 for the built-in 1029-entry table when nTokenTypes exceeds 7.
+  constexpr int kBuiltinAllowedTokenTypes = 7;
+  constexpr int kBuiltinAllowedStride = (int)(tables::ALLOWED_RESIDUE_TYPES.size() / kBuiltinAllowedTokenTypes);
+  const int allowedStride =
+      (nTokenTypes > 0 && allowed.size() % (size_t)nTokenTypes == 0)
+          ? (int)(allowed.size() / (size_t)nTokenTypes)
+          : (allowed.size() == tables::ALLOWED_RESIDUE_TYPES.size() ? kBuiltinAllowedStride : nTypes);
+  const int tableTokenTypes =
+      allowedStride > 0 && allowed.size() % (size_t)allowedStride == 0
+          ? (int)(allowed.size() / (size_t)allowedStride)
+          : 0;
+  const int maxTokenType = std::max(0, std::min(nTokenTypes, tableTokenTypes) - 1);
   for (int i = 0; i < n; ++i) {
     if (emit[i] == 0.f) {
       // Not emitted: no residue, but a padded token still carries the sampled CA in slot 1.
@@ -94,12 +110,16 @@ inline GenOut postprocess(int n, int nTypes, const std::vector<float>& logits,
       }
       continue;
     }
-    const int tt = std::max(0, std::min(6, tokenType[i]));
+    const int tt = std::max(0, std::min(maxTokenType, tokenType[i]));
     int best = 0;
     float bestV = -3.4028234663852886e38f;
     for (int r = 0; r < nTypes; ++r) {
-      const float v = allowed[(size_t)tt * nTypes + r] ? logits[(size_t)i * nTypes + r]
-                                                       : -3.4028234663852886e38f;
+      const size_t aIdx = (size_t)tt * (size_t)allowedStride + (size_t)r;
+      const size_t lIdx = (size_t)i * (size_t)nTypes + (size_t)r;
+      const float v = (tt < tableTokenTypes && r < allowedStride && aIdx < allowed.size() &&
+                       lIdx < logits.size() && allowed[aIdx])
+                          ? logits[lIdx]
+                          : -3.4028234663852886e38f;
       if (v > bestV) { bestV = v; best = r; }
     }
     const int rt = seq[i] != 0 ? seq[i] : best;    // 0 is `<M>`
@@ -107,11 +127,14 @@ inline GenOut postprocess(int n, int nTypes, const std::vector<float>& logits,
     for (int a = 0; a < 37; ++a) {
       const bool required = coordGroup[(size_t)i * 37 + a] >= 0;
       const bool present = presence[(size_t)i * 37 + a] > 0.f || a == 1 || required;
-      if (!(legal[(size_t)rt * 37 + a] && present)) continue;
+      const size_t legIdx = rt >= 0 ? (size_t)rt * 37 + (size_t)a : legal.size();
+      if (!(legIdx < legal.size() && legal[legIdx] && present)) continue;
       out.atomMask[(size_t)i * 37 + a] = 1;
       for (int k = 0; k < 3; ++k) {
-        const float rel = a == 1 ? 0.f : coorsFlat[(size_t)i * 111 + a * 3 + k];
-        out.coors[(size_t)i * 111 + a * 3 + k] = (rel + caNm[i * 3 + k]) * 10.f;
+        const float v = a == 1 ? caNm[i * 3 + k]
+                               : (absCoors ? coorsFlat[(size_t)i * 111 + a * 3 + k]
+                                           : coorsFlat[(size_t)i * 111 + a * 3 + k] + caNm[i * 3 + k]);
+        out.coors[(size_t)i * 111 + a * 3 + k] = v * 10.f;
       }
     }
   }
