@@ -557,10 +557,13 @@ static fetch::ModelWeights weightsFor(const Run& run, const std::string& port) {
 }
 
 // an input flag that the featuriser would misread is refused: it reads a flag's first value only, and a switch only when bare
-static void checkInputFlags(const std::vector<std::string>& flags) {
+static void checkInputFlags(const std::vector<std::string>& flags, bool batch = false) {
   std::map<std::string, std::string> seen;
   for (auto& a : flags) {
     const std::string n = flagName(a);
+    // These also reach the featuriser. A line override must not hide a duplicate on the command.
+    if (batch && (n == "affinity" || n == "seed" || n == "seeds") && !seen.emplace(n, a).second)
+      throw std::runtime_error("--" + n + " is given twice");
     if (!inputFlags().count(n)) continue;
     const bool isSwitch = n == "search" || n == "search-templates" || n == "no-span-chains", bare = a == "--" + n;
     if (isSwitch != bare) throw std::runtime_error("--" + n + (bare ? " takes a value: " + a + "=<...>" : " takes no value"));
@@ -772,6 +775,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     l.number = number;
     l.out = absolute(w[0]);
     outputFolder(l.out);
+    std::set<std::string> lineFlags;
     for (size_t i = 1; i < w.size(); ++i) {
       const std::string n = flagName(w[i]);
       if (inputFlags().count(n)) {
@@ -781,15 +785,16 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
         throw std::runtime_error(where + ": " + w[i] + " is not a flag a line takes (its input's, and " + flagList(own) +
                                  "; the rest go on the command)");
       }
+      lineFlags.insert(n);
       l.feat.push_back(w[i]);
       if (p.job.count(n)) l.job.push_back(absoluteFlag(w[i]));
     }
-    checkInputFlags(l.feat);
+    checkInputFlags(l.feat, true);
     if (p.port == "af2" && Args(l.feat).has("use-dropout") && run.model.find("multimer") != std::string::npos)
       throw std::runtime_error(where + ": --use-dropout is supported only for AF2 monomers");
-    for (auto& f : command) l.feat.push_back(f);   // (after the line's own, which win: a featuriser reads a flag's first)
+    for (auto& f : command) if (!lineFlags.count(flagName(f))) l.feat.push_back(f);
     // --affinity on the command: every line's binder, where the line names none (Boltz-2 screening one target's ligands)
-    if (!run.args.option("affinity").empty() && Args(l.job).option("affinity").empty())
+    if (!run.args.option("affinity").empty() && !lineFlags.count("affinity"))
       l.job.push_back("--affinity=" + run.args.option("affinity"));
     l.cif = normalizedJob(l.feat);
     if (l.cif) checkCifJobFlags(l.feat, l.out, p.port);
@@ -1211,7 +1216,7 @@ int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
     for (int i = 1; i < argc; ++i)
       if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { usage(name, cmd, true); return 0; }
     Run run(argc, argv, name == "af3" ? "af3" : name == "af2" ? "model_1_ptm" : name == "bioemu2" ? "bioemu2" : "ef2-fast-600m");
-    checkInputFlags(run.list);
+    checkInputFlags(run.list, !run.args.option("batch").empty());
     for (auto& a : run.list) {
       std::string n = flagName(a);
       if (n == "use-dropout" && (name != "af2" || !AF2_DROPOUT || a != "--use-dropout"))
