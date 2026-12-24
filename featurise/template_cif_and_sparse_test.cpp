@@ -153,6 +153,47 @@ static void testPolySeqScopedToAtomSiteBlock() {
   const auto blockless = residuesFromCif(polySeq + atomSite, nullptr, policy);
   assert(blockless.counted == 0 && blockless.sequence == "AGS");
   assert(blockless.residues.size() == 3);
+
+  // Literal _entity_poly_seq. / _pdbx_poly_seq_scheme. inside a ';' text field, '#' comment, or quoted value
+  // in the active block must not disable local ranking (counted stays 2).
+  for (const std::string& decoy : {
+           std::string("_abc.text\n;\n_entity_poly_seq.\n;\n"),
+           std::string("_struct.title\n;\n_entity_poly_seq.entity_id\n;\n"),
+           std::string("_struct.title\n;\n_pdbx_poly_seq_scheme.asym_id\n;\n"),
+           std::string("# _entity_poly_seq.entity_id _pdbx_poly_seq_scheme.asym_id\n"),
+           std::string("_struct.title '_entity_poly_seq.entity_id'\n"),
+           std::string("_struct.title \"_pdbx_poly_seq_scheme.asym_id\"\n"),
+       }) {
+    const auto res = residuesFromCif(firstOnly + decoy, nullptr, policy);
+    assert(res.sequence == "AG");
+    assert(res.counted == 2);
+    assert(res.residues.size() == 2);
+  }
+
+  // Negative controls: real _entity_poly_seq / _pdbx_poly_seq_scheme loops in the active block
+  // (including uppercase CIF data names, even for a different entity) still disable local ranking (counted == 0).
+  for (const std::string& realLoop : {
+           std::string("loop_\n"
+                       "_entity_poly_seq.entity_id\n"
+                       "_entity_poly_seq.num\n"
+                       "_entity_poly_seq.mon_id\n"
+                       "2 1 VAL\n"),
+           std::string("loop_\n"
+                       "_ENTITY_POLY_SEQ.entity_id\n"
+                       "_ENTITY_POLY_SEQ.num\n"
+                       "_ENTITY_POLY_SEQ.mon_id\n"
+                       "2 1 VAL\n"),
+           std::string("loop_\n"
+                       "_PDBX_POLY_SEQ_SCHEME.asym_id\n"
+                       "_PDBX_POLY_SEQ_SCHEME.seq_id\n"
+                       "_PDBX_POLY_SEQ_SCHEME.mon_id\n"
+                       "B 1 VAL\n"),
+       }) {
+    const auto realOther = residuesFromCif(firstOnly + realLoop, nullptr, policy);
+    assert(realOther.sequence == "AG");
+    assert(realOther.counted == 0);
+    assert(realOther.residues.size() == 2);
+  }
 }
 
 // templateIndices into a file that lists no sequence count every residue it lists, as AlphaFold 3 does: its own reader
