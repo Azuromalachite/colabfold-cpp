@@ -23,6 +23,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "tables.inc"
 #include "links.h"
@@ -54,18 +56,28 @@ inline string asciiLower(string s) {
 inline vector<Token> tokenize(const string& text, bool strict = false) {
   vector<Token> out;
   const size_t n = text.size();
+  out.reserve(n / 8 + 16);
+  const char* d = text.data();
   size_t i = 0;
   bool atLineStart = true;
+  auto eqCI = [](const char* p, const char* target, size_t len) {
+    for (size_t k = 0; k < len; ++k) {
+      char c = p[k];
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      if (c != target[k]) return false;
+    }
+    return true;
+  };
   while (i < n) {
-    if (atLineStart && text[i] == ';') {
+    if (atLineStart && d[i] == ';') {
       size_t end = i + 1;
       bool closed = false;
       while (end < n) {
-        if ((text[end] == '\n' || text[end] == '\r') && end + 1 < n) {
+        if ((d[end] == '\n' || d[end] == '\r') && end + 1 < n) {
           size_t next = end + 1;
-          if (text[end] == '\r' && next < n && text[next] == '\n') ++next;
-          if (next < n && text[next] == ';') {
-            out.push_back({text.substr(i + 1, end - i - 1), true});
+          if (d[end] == '\r' && next < n && d[next] == '\n') ++next;
+          if (next < n && d[next] == ';') {
+            out.push_back({string(d + i + 1, end - i - 1), true});
             i = next + 1;
             atLineStart = false;
             closed = true;
@@ -80,42 +92,46 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
       }
       continue;
     }
-    const char ch = text[i];
+    const char ch = d[i];
     if (ch == '\n' || ch == '\r') { atLineStart = true; ++i; continue; }
     if (ch == ' ' || ch == '\t') { ++i; continue; }
     atLineStart = false;
     if (ch == '#') {
-      while (i < n && text[i] != '\n' && text[i] != '\r') ++i;
+      while (i < n && d[i] != '\n' && d[i] != '\r') ++i;
       continue;
     }
     if (ch == '\'' || ch == '"') {
       const char quote = ch;
       size_t j = i + 1;
       while (j < n) {
-        if (text[j] == quote) {
-          const char next = j + 1 < n ? text[j + 1] : ' ';
+        if (d[j] == quote) {
+          const char next = j + 1 < n ? d[j + 1] : ' ';
           if (next == ' ' || next == '\t' || next == '\n' || next == '\r') break;
         }
         ++j;
       }
       if (strict && j == n) throw std::runtime_error("Unterminated CIF quoted value");
-      out.push_back({text.substr(i + 1, j - i - 1), true});
+      out.push_back({string(d + i + 1, j - i - 1), true});
       i = j + 1;
       continue;
     }
     size_t j = i;
     while (j < n) {
-      const char c = text[j];
+      const char c = d[j];
       if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#') break;
       ++j;
     }
     // Only unquoted control words are reserved. Keep block/frame identifiers and values intact.
-    string word = text.substr(i, j - i);
-    if (word.size() >= 5 && word[4] == '_') {
-      const string prefix = asciiLower(word.substr(0, 5));
-      if (prefix == "data_" || prefix == "save_" ||
-          (word.size() == 5 && (prefix == "loop_" || prefix == "stop_"))) word.replace(0, 5, prefix);
-    } else if (word.size() == 7 && asciiLower(word) == "global_") word = "global_";
+    const size_t wlen = j - i;
+    string word(d + i, wlen);
+    if (wlen >= 5 && word[4] == '_') {
+      if (eqCI(word.data(), "data_", 5)) std::memcpy(word.data(), "data_", 5);
+      else if (eqCI(word.data(), "save_", 5)) std::memcpy(word.data(), "save_", 5);
+      else if (wlen == 5 && eqCI(word.data(), "loop_", 5)) std::memcpy(word.data(), "loop_", 5);
+      else if (wlen == 5 && eqCI(word.data(), "stop_", 5)) std::memcpy(word.data(), "stop_", 5);
+    } else if (wlen == 7 && eqCI(word.data(), "global_", 7)) {
+      std::memcpy(word.data(), "global_", 7);
+    }
     out.push_back({std::move(word), false});
     i = j;
   }
@@ -148,8 +164,14 @@ inline string dataName(const string& name) {
   return it == canonical.end() ? lower : it->second;
 }
 
-inline Block parseBlock(const string& text) {
-  const vector<Token> tokens = tokenize(text);
+inline Block parseBlockFromTokens(vector<Token> tokens) {
+  // Validate the original tokens before moving strings out, even if an incomplete loop consumed a header as a value.
+  bool seenData = false;
+  for (const Token& t : tokens) {
+    if (t.quoted || t.value.size() < 5 || t.value[4] != '_' || t.value.compare(0, 5, "data_") != 0) continue;
+    if (seenData) links::refuse("multiple data_ blocks: split the mmCIF before reading a single structure");
+    seenData = true;
+  }
   Block block;
   const size_t n = tokens.size();
   size_t i = 0;
@@ -165,28 +187,36 @@ inline Block parseBlock(const string& text) {
   auto boundary = [](const string& word) {
     return word.rfind("data_", 0) == 0 || word.rfind("save_", 0) == 0 || word == "global_";
   };
+  vector<vector<string>*> colPtrs;
   while (i < n) {
     const Token& tok = tokens[i];
     if (!tok.quoted && boundary(tok.value)) { fields.clear(); ++i; continue; }
     if (!tok.quoted && tok.value == "loop_") {
       ++i;
-      vector<std::pair<string, string>> headers;
+      colPtrs.clear();
       while (i < n && !tokens[i].quoted && !tokens[i].value.empty() && tokens[i].value[0] == '_') {
         string cat, col;
         split(tokens[i].value, cat, col);
-        headers.push_back({cat, col});
-        block[cat][col];
+        colPtrs.push_back(&block[cat][col]);
         ++i;
       }
-      if (headers.empty()) continue;
-      while (i < n) {
-        const Token& t = tokens[i];
+      const size_t ncols = colPtrs.size();
+      if (!ncols) continue;
+      // Count loop values once so column vectors can reserve exact capacity.
+      size_t end = i;
+      while (end < n) {
+        const Token& t = tokens[end];
         if (!t.quoted && (t.value == "loop_" || t.value == "stop_" || boundary(t.value) ||
                           (!t.value.empty() && t.value[0] == '_'))) {
           break;
         }
-        for (size_t c = 0; c < headers.size() && i < n; ++c, ++i) {
-          block[headers[c].first][headers[c].second].push_back(tokens[i].value);
+        ++end;
+      }
+      const size_t nrows = (end - i + ncols - 1) / ncols;
+      for (auto* vp : colPtrs) vp->reserve(vp->size() + nrows);
+      while (i < end) {
+        for (size_t c = 0; c < ncols && i < end; ++c, ++i) {
+          colPtrs[c]->push_back(std::move(tokens[i].value));
         }
       }
       continue;
@@ -194,20 +224,19 @@ inline Block parseBlock(const string& text) {
     if (!tok.quoted && !tok.value.empty() && tok.value[0] == '_') {
       string cat, col;
       split(tok.value, cat, col);
-      block[cat][col] = {i + 1 < n ? tokens[i + 1].value : string()};
+      auto& dst = block[cat][col];
+      dst.clear();
+      dst.push_back(i + 1 < n ? std::move(tokens[i + 1].value) : string());
       i += 2;
       continue;
     }
     ++i;
   }
-  // Validate the original tokens, even if an incomplete loop consumed a header as a value.
-  bool seenData = false;
-  for (const Token& t : tokens) {
-    if (t.quoted || t.value.size() < 5 || t.value[4] != '_' || links::upper(t.value.substr(0, 5)) != "DATA_") continue;
-    if (seenData) links::refuse("multiple data_ blocks: split the mmCIF before reading a single structure");
-    seenData = true;
-  }
   return block;
+}
+
+inline Block parseBlock(const string& text) {
+  return parseBlockFromTokens(tokenize(text));
 }
 
 // `.`, `?` and the empty string are mmCIF's "not given", and each kind has its own fallback.
@@ -242,15 +271,27 @@ inline vector<int> basepairPartners(std::string_view list) {
 
 inline int safeInt(const string& s, int fallback = 0) {
   if (unset(s)) return fallback;
+  long v = 0;
+  const char* p = s.data();
+  const char* e = p + s.size();
+  auto res = std::from_chars(p, e, v);
+  if (res.ec == std::errc{} && res.ptr == e) return (int)v;
   char* end = nullptr;
-  const long v = strtol(s.c_str(), &end, 10);
-  return end == s.c_str() ? fallback : (int)v;
+  const long lv = strtol(s.c_str(), &end, 10);
+  return end == s.c_str() ? fallback : (int)lv;
 }
 inline double safeFloat(const string& s, double fallback = NAN) {
   if (unset(s) || s == "nan" || s == "NaN") return fallback;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  double v = 0;
+  const char* p = s.data();
+  const char* e = p + s.size();
+  auto res = std::from_chars(p, e, v);
+  if (res.ec == std::errc{} && res.ptr == e) return v;
+#endif
   char* end = nullptr;
-  const double v = strtod(s.c_str(), &end);
-  return end == s.c_str() ? fallback : v;
+  const double dv = strtod(s.c_str(), &end);
+  return end == s.c_str() ? fallback : dv;
 }
 inline bool safeBool(const string& s, bool fallback = false) {
   if (unset(s)) return fallback;
@@ -484,22 +525,30 @@ inline AtomSite readAtomSite(const Block& block) {
 
   const vector<string>* labelAtom = column("label_atom_id");
   const vector<string>* authAtom = column("auth_atom_id");
+  const vector<string>* labelAsym = column("label_asym_id");
+  const vector<string>* authAsym = column("auth_asym_id");
+  const vector<string>* labelComp = column("label_comp_id");
+  const vector<string>* authComp = column("auth_comp_id");
+  const vector<string>* groupPdb = column("group_PDB");
+  const vector<string>* typeSym = column("type_symbol");
+  const vector<string>* labelEntity = column("label_entity_id");
+  const vector<string>* labelSeq = column("label_seq_id");
+  const vector<string>* authSeq = column("auth_seq_id");
+  const vector<string>* colId = column("id");
+  const vector<string>* colB = column("B_iso_or_equiv");
+  const vector<string>* colOcc = column("occupancy");
+  const vector<string>* colX = column("Cartn_x");
+  const vector<string>* colY = column("Cartn_y");
+  const vector<string>* colZ = column("Cartn_z");
+  const vector<string>* colCharge = column("pdbx_formal_charge");
   const size_t rows = labelAtom ? labelAtom->size() : (authAtom ? authAtom->size() : 0);
 
-  // 🔴 MODEL ONE AND ATOMWORKS' `altloc="first"`, which is a FILTER and not a formality: a
-  // deposited entry with twenty NMR models would otherwise come through twenty times over, and a
-  // residue with two conformations twice. Per CHAIN, the alphabetically first alternate-location
-  // LETTER is kept with every atom that has none - so an atom whose only conformer is another
-  // letter is dropped, and a non-letter location (`1`, `2`) is never chosen. This kept the first
-  // row of each ATOM, which agrees on every file whose letters run A, B in written order and on
-  // nothing else; tools/check-rfd4p-load.py holds the rule to atomworks.
-  //
-  // 🔴 AND NEITHER FILTER COULD FIRE ON ANYTHING THIS GATE READ. Scanned over the seven shipped
-  // structures: every one is model 1 alone and every `label_alt_id` is `.`, so both were ported
-  // from the reference and gated by nothing. `sm_sam+twomodels` and `motif_idx_1prw+altloc`
-  // build a file that trips them, and each is watched failing: without the model filter the
-  // first is **132 atoms against 66**, without the altloc filter the second is **330 against
-  // 306**.
+  static const string EMPTY_STR;
+  static const string DEFAULT_CHAIN = "A";
+  static const string DEFAULT_ALT = ".";
+  auto atRef = [](const vector<string>* c, size_t i) -> const string& {
+    return c && i < c->size() ? (*c)[i] : EMPTY_STR;
+  };
   const vector<string>* modelNums = column("pdbx_PDB_model_num");
   const vector<string>* altIds = column("label_alt_id");
   const string firstModel = modelNums && !modelNums->empty() ? (*modelNums)[0] : string();
@@ -508,26 +557,28 @@ inline AtomSite readAtomSite(const Block& block) {
     for (const char c : alt) if (!isalpha((unsigned char)c)) return false;
     return !alt.empty();
   };
-  auto chainOf = [&](size_t i) {
-    const string l = at(column("label_asym_id"), i);
+  auto chainOf = [&](size_t i) -> const string& {
+    const string& l = atRef(labelAsym, i);
     if (!l.empty()) return l;
-    const string u = at(column("auth_asym_id"), i);
-    return u.empty() ? string("A") : u;
+    const string& u = atRef(authAsym, i);
+    return u.empty() ? DEFAULT_CHAIN : u;
   };
   std::map<string, string> chosenAlt;
   if (altIds) {
     for (size_t i = 0; i < rows; ++i) {
-      if (modelNums && !modelNums->empty() && at(modelNums, i) != firstModel) continue;
-      const string alt = at(altIds, i);
+      if (modelNums && !modelNums->empty() && atRef(modelNums, i) != firstModel) continue;
+      const string& alt = atRef(altIds, i);
       if (isDefaultAlt(alt) || !isLetters(alt)) continue;
-      auto it = chosenAlt.find(chainOf(i));
-      if (it == chosenAlt.end() || alt < it->second) chosenAlt[chainOf(i)] = alt;
+      const string& ch = chainOf(i);
+      auto it = chosenAlt.find(ch);
+      if (it == chosenAlt.end() || alt < it->second) chosenAlt[ch] = alt;
     }
   }
   std::vector<size_t> selected;
+  selected.reserve(rows);
   for (size_t i = 0; i < rows; ++i) {
-    if (modelNums && !modelNums->empty() && at(modelNums, i) != firstModel) continue;
-    const string alt = altIds ? at(altIds, i) : ".";
+    if (modelNums && !modelNums->empty() && atRef(modelNums, i) != firstModel) continue;
+    const string& alt = altIds ? atRef(altIds, i) : DEFAULT_ALT;
     if (!isDefaultAlt(alt)) {
       auto it = chosenAlt.find(chainOf(i));
       if (it == chosenAlt.end() || it->second != alt) continue;
@@ -535,53 +586,42 @@ inline AtomSite readAtomSite(const Block& block) {
     selected.push_back(i);
   }
 
-  // 🔴 `label_*` WINS, NOT `auth_*`. The reference reads `label_atom_id || auth_atom_id` and
-  // `safeInt(label_seq_id, -1)` for the residue number - writing it the other way round is the
-  // obvious guess and it is wrong, and on a file where the two numberings differ it renumbers
-  // every residue a contig names.
-  //
-  // 🔴 AND THE TWO NUMBERINGS ARE EQUAL IN EVERY ROW OF EVERY SHIPPED FILE, so this said
-  // "renumbers every residue a contig names" with nothing able to show it.
-  // `motif_idx_1prw+authnum` puts them 500 apart, and taking `auth_seq_id` there is watched
-  // failing on `res_id` in all 306 atoms, on eight selections, on every condition - and on
-  // SIX CONTIGS, each refused outright with "Preserved segment 'A1-6' matched no atoms". That
-  // last is the shape worth knowing: the wrong column does not produce a wrong structure, it
-  // produces a REFUSAL, which reads as a malformed job rather than as a reader bug.
   AtomSite a;
   a.n = selected.size();
-  a.noBFactorColumn = column("B_iso_or_equiv") == nullptr;
+  a.noBFactorColumn = colB == nullptr;
+  a.hetero.reserve(a.n); a.element.reserve(a.n); a.atomName.reserve(a.n); a.resName.reserve(a.n);
+  a.chainId.reserve(a.n); a.labelEntityId.reserve(a.n); a.resId.reserve(a.n); a.insCode.assign(a.n, "");
+  a.authSeqId.reserve(a.n); a.atomId.reserve(a.n); a.bFactor.reserve(a.n); a.occupancy.reserve(a.n);
+  a.labelAltId.reserve(a.n); a.x.reserve(a.n); a.y.reserve(a.n); a.z.reserve(a.n); a.charge.reserve(a.n);
   for (size_t k = 0; k < a.n; ++k) {
     const size_t i = selected[k];
-    auto pick = [&](const char* first, const char* second, const char* fallback) {
-      const string v = at(column(first), i);
+    auto pick = [&](const vector<string>* first, const vector<string>* second, const char* fallback) -> const string& {
+      const string& v = atRef(first, i);
       if (!v.empty()) return v;
-      const string w = at(column(second), i);
-      return w.empty() ? string(fallback) : w;
+      const string& w = atRef(second, i);
+      if (!w.empty()) return w;
+      static const string FALLBACK_EMPTY, FALLBACK_A = "A";
+      return fallback[0] == 'A' ? FALLBACK_A : FALLBACK_EMPTY;
     };
-    a.hetero.push_back(at(column("group_PDB"), i) == "HETATM" ? 1 : 0);
-    const string el = at(column("type_symbol"), i);
-    a.element.push_back(el.empty() ? "C" : el);
-    a.atomName.push_back(pick("label_atom_id", "auth_atom_id", ""));
-    a.resName.push_back(pick("label_comp_id", "auth_comp_id", ""));
-    a.chainId.push_back(pick("label_asym_id", "auth_asym_id", "A"));
-    a.labelEntityId.push_back(safeInt(at(column("label_entity_id"), i), 0));
-    const int resId = safeInt(at(column("label_seq_id"), i), -1);
+    a.hetero.push_back(atRef(groupPdb, i) == "HETATM" ? 1 : 0);
+    const string& el = atRef(typeSym, i);
+    a.element.push_back(el.empty() ? string("C") : el);
+    a.atomName.push_back(pick(labelAtom, authAtom, ""));
+    a.resName.push_back(pick(labelComp, authComp, ""));
+    a.chainId.push_back(pick(labelAsym, authAsym, "A"));
+    a.labelEntityId.push_back(safeInt(atRef(labelEntity, i), 0));
+    const int resId = safeInt(atRef(labelSeq, i), -1);
     a.resId.push_back(resId);
-    // atomworks reads no insertion code from an mmCIF (`ins_code[:] = ""`): a CIF numbers its
-    // residues uniquely in `label_seq_id`.
-    a.insCode.push_back("");
-    a.authSeqId.push_back(safeInt(at(column("auth_seq_id"), i), resId));
-    a.atomId.push_back(safeInt(at(column("id"), i), (int)k + 1));
-    a.bFactor.push_back(safeFloat(at(column("B_iso_or_equiv"), i)));
-    a.occupancy.push_back(safeFloat(at(column("occupancy"), i), 1.0));
-    const string alt = at(column("label_alt_id"), i);
-    a.labelAltId.push_back(alt.empty() ? "." : alt);
-    a.x.push_back(safeFloat(at(column("Cartn_x"), i)));
-    a.y.push_back(safeFloat(at(column("Cartn_y"), i)));
-    a.z.push_back(safeFloat(at(column("Cartn_z"), i)));
-    // 🔴 THE FILE'S FORMAL CHARGE, AND NOTHING ELSE: upstream's annotated reader keeps the column
-    // as written, and a raw structure's charges are the dictionary's, written in by fresh.h.
-    a.charge.push_back(safeInt(at(column("pdbx_formal_charge"), i), 0));
+    a.authSeqId.push_back(safeInt(atRef(authSeq, i), resId));
+    a.atomId.push_back(safeInt(atRef(colId, i), (int)k + 1));
+    a.bFactor.push_back(safeFloat(atRef(colB, i)));
+    a.occupancy.push_back(safeFloat(atRef(colOcc, i), 1.0));
+    const string& alt = atRef(altIds, i);
+    a.labelAltId.push_back(alt.empty() ? DEFAULT_ALT : alt);
+    a.x.push_back(safeFloat(atRef(colX, i)));
+    a.y.push_back(safeFloat(atRef(colY, i)));
+    a.z.push_back(safeFloat(atRef(colZ, i)));
+    a.charge.push_back(safeInt(atRef(colCharge, i), 0));
   }
   static const char* KNOWN[] = {
       "group_PDB", "type_symbol", "label_atom_id", "auth_atom_id", "label_comp_id",
@@ -960,47 +1000,63 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
   // order inferred from the two reactants (`infer_link_order`).
   vector<Bond> linkRows;
   if (const vector<string>* types = table("struct_conn", "conn_type_id")) {
+    const vector<string>* s1 = table("struct_conn", "ptnr1_symmetry");
+    const vector<string>* s2 = table("struct_conn", "ptnr2_symmetry");
+    const vector<string>* ord = table("struct_conn", "pdbx_value_order");
+    const vector<string>* pAsym[2] = {table("struct_conn", "ptnr1_label_asym_id"), table("struct_conn", "ptnr2_label_asym_id")};
+    const vector<string>* pComp[2] = {table("struct_conn", "ptnr1_label_comp_id"), table("struct_conn", "ptnr2_label_comp_id")};
+    const vector<string>* pSeq[2] = {table("struct_conn", "ptnr1_label_seq_id"), table("struct_conn", "ptnr2_label_seq_id")};
+    const vector<string>* pAuth[2] = {table("struct_conn", "ptnr1_auth_seq_id"), table("struct_conn", "ptnr2_auth_seq_id")};
+    const vector<string>* pAtom[2] = {table("struct_conn", "ptnr1_label_atom_id"), table("struct_conn", "ptnr2_label_atom_id")};
+    struct AtomKey {
+      std::string_view ch, res, atom;
+      int seq;
+      bool operator==(const AtomKey& o) const { return seq == o.seq && ch == o.ch && res == o.res && atom == o.atom; }
+    };
+    struct AtomKeyHash {
+      size_t operator()(const AtomKey& k) const {
+        size_t h = std::hash<std::string_view>{}(k.ch);
+        h ^= std::hash<std::string_view>{}(k.res) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<std::string_view>{}(k.atom) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= std::hash<int>{}(k.seq) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+      }
+    };
+    std::unordered_map<AtomKey, int, AtomKeyHash> lastAtomIdx;
+    bool builtIndex = false;
     for (size_t row = 0; row < types->size(); ++row) {
-      // `add_bond_types_from_struct_conn=("covale", "metalc")` in both upstream presets.
       if ((*types)[row] != "covale" && (*types)[row] != "metalc") continue;
-      const vector<string>* s1 = table("struct_conn", "ptnr1_symmetry");
-      const vector<string>* s2 = table("struct_conn", "ptnr2_symmetry");
       if (s1 && row < s1->size() && (*s1)[row] != "1_555") continue;
       if (s2 && row < s2->size() && (*s2)[row] != "1_555") continue;
+      if (!builtIndex) {
+        lastAtomIdx.reserve((size_t)n);
+        // Last match wins, matching the original forward scan.
+        for (int i = 0; i < n; ++i) lastAtomIdx[{a.chainId[i], a.resName[i], a.atomName[i], a.resId[i]}] = i;
+        builtIndex = true;
+      }
       int found[2] = {-1, -1};
       for (int p = 0; p < 2; ++p) {
-        const string tag = "ptnr" + std::to_string(p + 1);
-        auto col = [&](const char* suffix) -> string {
-          const vector<string>* c = table("struct_conn", (tag + suffix).c_str());
-          return c && row < c->size() ? (*c)[row] : string();
-        };
-        const string asym = col("_label_asym_id"), comp = col("_label_comp_id");
-        string seq = col("_label_seq_id");
-        if (seq == "." && !col("_auth_seq_id").empty()) seq = col("_auth_seq_id");
+        static const string EMPTY_S;
+        const string& asym = pAsym[p] && row < pAsym[p]->size() ? (*pAsym[p])[row] : EMPTY_S;
+        const string& comp = pComp[p] && row < pComp[p]->size() ? (*pComp[p])[row] : EMPTY_S;
+        const string& lseq = pSeq[p] && row < pSeq[p]->size() ? (*pSeq[p])[row] : EMPTY_S;
+        const string& aseq = pAuth[p] && row < pAuth[p]->size() ? (*pAuth[p])[row] : EMPTY_S;
+        const string& seq = (lseq == "." && !aseq.empty()) ? aseq : lseq;
         const int seqInt = safeInt(seq, -999999);
-        const string atomName = col("_label_atom_id");
-        // 🔴 THE LAST MATCH WINS, which is the reference's loop and not a typo: it keeps
-        // assigning rather than breaking out.
-        for (int i = 0; i < n; ++i) {
-          if (a.chainId[i] == asym && a.resName[i] == comp && a.resId[i] == seqInt &&
-              a.atomName[i] == atomName) {
-            found[p] = i;
-          }
-        }
+        const string& atomName = pAtom[p] && row < pAtom[p]->size() ? (*pAtom[p])[row] : EMPTY_S;
+        auto it = lastAtomIdx.find({asym, comp, atomName, seqInt});
+        if (it != lastAtomIdx.end()) found[p] = it->second;
       }
       if (found[0] >= 0 && found[1] >= 0 && found[0] != found[1]) {
         int bt;
         if ((*types)[row] == "metalc") bt = tables::BT_COORDINATION;
         else {
-          // The order as written: upstream matches the mmCIF vocabulary exactly (lower case).
-          const vector<string>* ord = table("struct_conn", "pdbx_value_order");
           const string o = ord && row < ord->size() ? (*ord)[row] : string("?");
           auto it = tables::STRUCT_CONN_ORDER_TO_TYPE.find(o);
           if (it != tables::STRUCT_CONN_ORDER_TO_TYPE.end()) bt = it->second;
           else if (o == "?" || o == "." || o.empty()) bt = links::inferLinkOrder(a, found[0], found[1], dict, !sanitize);
           else links::refuse("Unsupported struct_conn bond order: '" + o + "'");
         }
-        // Chemical preparation needs concrete orders.
         if (sanitize && bt == tables::BT_ANY) bt = tables::BT_SINGLE;
         linkRows.push_back({std::min(found[0], found[1]), std::max(found[0], found[1]), bt});
       }
@@ -1009,7 +1065,11 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
 
   // 2. Each residue's own bonds, from the dictionary, merged over the links.
   vector<Bond> residueRows;
-  std::set<long long> residuePairs;
+  residueRows.reserve((size_t)n);
+  std::unordered_set<long long> residuePairs;
+  const bool needResiduePairs = !linkRows.empty();
+  if (needResiduePairs) residuePairs.reserve((size_t)n);
+  string pairKey;
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
     const int s = starts[r], e = starts[r + 1];
     auto m = resBonds.find(a.resName[s]);
@@ -1018,10 +1078,13 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
       for (int j = i + 1; j < e; ++j) {
         const string& x = a.atomName[i];
         const string& y = a.atomName[j];
-        auto bt = m->second.find(x < y ? x + ":" + y : y + ":" + x);
+        pairKey.clear();
+        if (x < y) { pairKey.append(x); pairKey.push_back(':'); pairKey.append(y); }
+        else { pairKey.append(y); pairKey.push_back(':'); pairKey.append(x); }
+        auto bt = m->second.find(pairKey);
         if (bt == m->second.end()) continue;
         residueRows.push_back({i, j, bt->second});
-        residuePairs.insert((long long)i * n + j);
+        if (needResiduePairs) residuePairs.insert((long long)i * n + j);
       }
     }
   }
@@ -1188,41 +1251,48 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
         return numeric ? atof(x.c_str()) < atof(y.c_str()) : x < y;
       };
     };
+    std::unordered_map<std::string_view, vector<int>> membersByInst;
     vector<string> instances;
     for (int i = 0; i < n; ++i) {
-      if (std::find(instances.begin(), instances.end(), level[i]) == instances.end()) {
-        instances.push_back(level[i]);
-      }
+      auto [it, inserted] = membersByInst.try_emplace(level[i]);
+      if (inserted) instances.push_back(level[i]);
+      it->second.push_back(i);
     }
     std::sort(instances.begin(), instances.end(), less(levelNumeric));
-    std::map<string, int> hashToEntity;
+    std::unordered_map<string, int> hashToEntity;
     int next = 0;
     vector<int> result(n, 0);
-    for (const string& inst : instances) {
-      vector<int> members;
-      for (int i = 0; i < n; ++i) if (level[i] == inst) members.push_back(i);
-      std::map<int, int> toLocal;
-      for (size_t l = 0; l < members.size(); ++l) toLocal[members[l]] = (int)l;
+    vector<int> instOfAtom(n, -1);
+    for (size_t ii = 0; ii < instances.size(); ++ii) {
+      for (int g : membersByInst[instances[ii]]) instOfAtom[g] = (int)ii;
+    }
+    vector<vector<std::pair<int, int>>> linksByInst(instances.size());
+    for (const auto& [u, v] : links) {
+      const int iu = instOfAtom[u];
+      if (iu >= 0 && iu == instOfAtom[v]) linksByInst[iu].push_back({u, v});
+    }
+    for (size_t ii = 0; ii < instances.size(); ++ii) {
+      const vector<int>& members = membersByInst[instances[ii]];
+      std::unordered_set<std::string_view> seenNodes;
+      seenNodes.reserve(members.size());
       vector<string> nodes;
       for (int g : members) {
-        if (std::find(nodes.begin(), nodes.end(), lowerId[g]) == nodes.end()) {
-          nodes.push_back(lowerId[g]);
-        }
+        if (seenNodes.emplace(lowerId[g]).second) nodes.push_back(lowerId[g]);
       }
       std::sort(nodes.begin(), nodes.end(), less(lowerNumeric));
-      std::map<string, int> nodeIdx;
+      std::unordered_map<std::string_view, int> nodeIdx;
+      nodeIdx.reserve(nodes.size());
       for (size_t k = 0; k < nodes.size(); ++k) nodeIdx[nodes[k]] = (int)k;
       vector<string> labels(nodes.size());
-      for (size_t k = 0; k < nodes.size(); ++k) {
-        for (int g : members) {
-          if (lowerId[g] == nodes[k]) { labels[k] = lowerEntity[g]; break; }
-        }
+      vector<uint8_t> hasLabel(nodes.size(), 0);
+      for (int g : members) {
+        const int k = nodeIdx[lowerId[g]];
+        if (!hasLabel[k]) { labels[k] = lowerEntity[g]; hasLabel[k] = 1; }
       }
       vector<std::set<int>> adj(nodes.size());
       for (size_t k = 0; k < nodes.size(); ++k) adj[k].insert((int)k);
       vector<string> inter;
-      for (const auto& [u, v] : links) {
-        if (!toLocal.count(u) || !toLocal.count(v)) continue;
+      for (const auto& [u, v] : linksByInst[ii]) {
         const int nu = nodeIdx[lowerId[u]], nv = nodeIdx[lowerId[v]];
         if (nu == nv) continue;
         adj[nu].insert(nv);
@@ -1240,29 +1310,31 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
         vector<string> nextLabels(nodes.size());
         for (size_t k = 0; k < nodes.size(); ++k) {
           vector<string> nb;
+          nb.reserve(adj[k].size());
           for (int j : adj[k]) nb.push_back(cur[j]);
           std::sort(nb.begin(), nb.end());
           string joined;
-          for (size_t q = 0; q < nb.size(); ++q) joined += (q ? "," : "") + nb[q];
+          for (size_t q = 0; q < nb.size(); ++q) { if (q) joined.push_back(','); joined += nb[q]; }
           nextLabels[k] = cur[k] + "(" + joined + ")";
         }
-        cur = nextLabels;
+        cur = std::move(nextLabels);
       }
-      vector<string> sortedLabels = cur;
+      vector<string> sortedLabels = std::move(cur);
       std::sort(sortedLabels.begin(), sortedLabels.end());
       string wl;
-      for (size_t k = 0; k < sortedLabels.size(); ++k) wl += (k ? ";" : "") + sortedLabels[k];
+      for (size_t k = 0; k < sortedLabels.size(); ++k) { if (k) wl.push_back(';'); wl += sortedLabels[k]; }
       std::map<string, int> counts;
       for (const string& l : labels) counts[l] += 1;
       string countPart;
       bool first = true;
       for (const auto& [label, c] : counts) {
-        countPart += (first ? "" : ",") + label + ":" + std::to_string(c);
+        if (!first) countPart.push_back(',');
+        countPart += label; countPart.push_back(':'); countPart += std::to_string(c);
         first = false;
       }
       std::sort(inter.begin(), inter.end());
       string interPart;
-      for (size_t k = 0; k < inter.size(); ++k) interPart += (k ? "&" : "") + inter[k];
+      for (size_t k = 0; k < inter.size(); ++k) { if (k) interPart.push_back('&'); interPart += inter[k]; }
       const string hash =
           wl + "_" + std::to_string(nodes.size()) + "_" + countPart + "_" + interPart;
       auto it = hashToEntity.find(hash);

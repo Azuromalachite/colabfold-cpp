@@ -3,8 +3,10 @@
 // relies on), numbers are doubles (JSON.parse's), strings are UTF-8.
 #pragma once
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -65,7 +67,9 @@ class JsonReader {
     throw std::runtime_error(what + " at position " + std::to_string(i));
   }
   void space() {
-    while (i < t.size() && (t[i] == ' ' || t[i] == '\n' || t[i] == '\r' || t[i] == '\t')) ++i;
+    const char* d = t.data();
+    const size_t n = t.size();
+    while (i < n && (d[i] == ' ' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t')) ++i;
   }
   Json value() {
     space();
@@ -145,14 +149,34 @@ class JsonReader {
   }
   std::string string() {
     ++i;
-    std::string out;
-    while (i < t.size()) {
-      char c = t[i++];
+    const char* d = t.data();
+    const size_t n = t.size();
+    const size_t first = i;
+    while (i < n) {
+      unsigned char uc = (unsigned char)d[i];
+      if (uc == '"') {
+        size_t len = i - first;
+        ++i;
+        return std::string(d + first, len);
+      }
+      if (uc == '\\' || uc < 0x20) break;
+      ++i;
+    }
+    std::string out(d + first, i - first);
+    while (i < n) {
+      const size_t seg = i;
+      while (i < n) {
+        unsigned char uc = (unsigned char)d[i];
+        if (uc == '"' || uc == '\\' || uc < 0x20) break;
+        ++i;
+      }
+      if (i > seg) out.append(d + seg, i - seg);
+      if (i >= n) break;
+      char c = d[i++];
       if (c == '"') return out;
       if ((unsigned char)c < 0x20) fail("Bad control character in string literal");
-      if (c != '\\') { out += c; continue; }
-      if (i >= t.size()) break;
-      char e = t[i++];
+      if (i >= n) break;
+      char e = d[i++];
       switch (e) {
         case '"': out += '"'; break;
         case '\\': out += '\\'; break;
@@ -164,7 +188,7 @@ class JsonReader {
         case 't': out += '\t'; break;
         case 'u': {
           unsigned cp = hex4();
-          if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < t.size() && t[i] == '\\' && t[i + 1] == 'u') {
+          if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n && d[i] == '\\' && d[i + 1] == 'u') {
             size_t save = i;
             i += 2;
             unsigned low = hex4();
@@ -180,23 +204,42 @@ class JsonReader {
     fail("Unterminated string in JSON");
   }
   Json number() {
+    const char* d = t.data();
+    const size_t n = t.size();
     size_t start = i;
-    if (t[i] == '-') ++i;
-    if (i < t.size() && t[i] == '0') ++i;
-    else if (i < t.size() && t[i] >= '1' && t[i] <= '9') while (i < t.size() && isdigit((unsigned char)t[i])) ++i;
+    if (d[i] == '-') ++i;
+    if (i < n && d[i] == '0') ++i;
+    else if (i < n && d[i] >= '1' && d[i] <= '9') while (i < n && d[i] >= '0' && d[i] <= '9') ++i;
     else fail("No number after minus sign");
-    if (i < t.size() && t[i] == '.') {
+    if (i < n && d[i] == '.') {
       ++i;
-      if (i >= t.size() || !isdigit((unsigned char)t[i])) fail("Unterminated fractional number");
-      while (i < t.size() && isdigit((unsigned char)t[i])) ++i;
+      if (i >= n || d[i] < '0' || d[i] > '9') fail("Unterminated fractional number");
+      while (i < n && d[i] >= '0' && d[i] <= '9') ++i;
     }
-    if (i < t.size() && (t[i] == 'e' || t[i] == 'E')) {
+    if (i < n && (d[i] == 'e' || d[i] == 'E')) {
       ++i;
-      if (i < t.size() && (t[i] == '+' || t[i] == '-')) ++i;
-      if (i >= t.size() || !isdigit((unsigned char)t[i])) fail("Exponent part is missing a number");
-      while (i < t.size() && isdigit((unsigned char)t[i])) ++i;
+      if (i < n && (d[i] == '+' || d[i] == '-')) ++i;
+      if (i >= n || d[i] < '0' || d[i] > '9') fail("Exponent part is missing a number");
+      while (i < n && d[i] >= '0' && d[i] <= '9') ++i;
     }
-    Json v; v.kind = Json::Number; v.n = std::strtod(t.substr(start, i - start).c_str(), nullptr);
+    Json v; v.kind = Json::Number;
+    const size_t len = i - start;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    double val = 0;
+    auto res = std::from_chars(d + start, d + i, val);
+    if (res.ec == std::errc{} && res.ptr == d + i) {
+      v.n = val;
+      return v;
+    }
+#endif
+    if (len < 128) {
+      char buf[128];
+      std::memcpy(buf, d + start, len);
+      buf[len] = '\0';
+      v.n = std::strtod(buf, nullptr);
+    } else {
+      v.n = std::strtod(t.substr(start, len).c_str(), nullptr);
+    }
     return v;
   }
 };
