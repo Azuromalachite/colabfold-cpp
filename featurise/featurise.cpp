@@ -163,7 +163,7 @@ static int resolveMain(int argc, char** argv) {
         if (type == "contact") continue;
         const lf::Json* c = e.get("copies");
         int copies = 1;
-        if (c != nullptr) {
+        if (!lf::Json::absent(c)) {
           if (!c->isNumber() || !lf::jsIsInteger(c->n) || c->n < 1 || c->n > 10000)
             throw std::runtime_error("resolve-templates: copies must be an integer in 1..10000");
           copies = (int)c->n;

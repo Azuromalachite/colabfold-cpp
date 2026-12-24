@@ -1574,11 +1574,6 @@ namespace lf::chem {
 
 inline Component smilesComponent(const std::string& smiles, const std::string& code) {
   Graph g = parseSmiles(smiles);
-  constexpr size_t MAX_EMBED_ATOMS = 512;
-  if (g.atoms.size() > MAX_EMBED_ATOMS)
-    throw std::runtime_error(code + ": SMILES ligand has " + std::to_string(g.atoms.size()) +
-                             " heavy atoms, exceeding the " + std::to_string(MAX_EMBED_ATOMS) +
-                             "-atom limit for distance-geometry embedding");
   // the geometry follows the perceived aromaticity, not the letter case: a Kekule SMILES (PubChem's) is the same molecule
   const std::vector<int> orders = rdkitBondOrders(g);
   for (size_t k = 0; k < g.bonds.size(); ++k)

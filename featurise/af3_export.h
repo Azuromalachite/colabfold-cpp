@@ -519,16 +519,17 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
   if (!numbering->isObject()) throw std::runtime_error(field + " must map chain IDs to residue numbers");
   const bool modelField = field == "modelResidueNumbering";
   std::map<int, std::vector<int>> byAsym;
-  std::set<std::string> polymerIds;
+  std::set<std::string> known;      // (a ligand's numbers are passed over, as before; a chain the job lacks is a mistake)
   int asym = 0;
   for (auto& entry : job.get("sequences")->a) {
     const auto& kind = entry.o.at(0).first;
-    if (kind != "protein" && kind != "rna" && kind != "dna") continue;
     const auto& body = entry.o.at(0).second;
     const Json* id = body.get("id");
-    std::vector<Json> ids = id->isArray() ? id->a : std::vector<Json>{*id};
+    std::vector<Json> ids;
+    if (id != nullptr) ids = id->isArray() ? id->a : std::vector<Json>{*id};
+    for (auto& chain : ids) known.insert(chain.s);
+    if (kind != "protein" && kind != "rna" && kind != "dna") continue;
     for (auto& chain : ids) {
-      polymerIds.insert(chain.s);
       ++asym;
       const Json* values = numbering->get(chain.s);
       if (!values) continue;
@@ -558,8 +559,7 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
     }
   }
   for (const auto& [chainId, _] : numbering->o)
-    if (!polymerIds.count(chainId))
-      throw std::runtime_error(field + ": unknown or non-polymer chain ID \"" + chainId + "\"");
+    if (!known.count(chainId)) throw std::runtime_error(field + ": no chain \"" + chainId + "\" in this job");
   return byAsym;
 }
 
