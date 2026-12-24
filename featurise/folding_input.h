@@ -251,7 +251,7 @@ inline void expandCrosslinks(Json& job) {
     const auto& ligand = expanded.ligands[i];
     size_t next = ids.size() + 1;
     std::string id;
-    do { id = chainLabel((int)next++); } while (std::find(ids.begin(), ids.end(), id) != ids.end());
+    do { id = outputChainLabel((int)next++, {}); } while (std::find(ids.begin(), ids.end(), id) != ids.end());
     ids.push_back(id);
     Json body = object(), entry = object(), codes = array();
     codes.a.push_back(value(ligand.code)); field(body,"id")=value(id); field(body,"ccdCodes")=codes;
