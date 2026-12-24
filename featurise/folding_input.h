@@ -256,15 +256,19 @@ inline void expandCrosslinks(Json& job) {
     Json body = object(), entry = object(), codes = array();
     codes.a.push_back(value(ligand.code)); field(body,"id")=value(id); field(body,"ccdCodes")=codes;
     field(entry,"ligand")=body; field(job,"sequences").a.push_back(entry);
-    if (addedCodes.insert(ligand.code).second) ccd += *crosslinkerComponent(ligand.code);
+    if (addedCodes.insert(ligand.code).second) {
+      if (!ccd.empty() && ccd.back() != '\n') ccd += '\n';
+      ccd += *crosslinkerComponent(ligand.code);
+    }
   }
   const size_t oldBonds = Json::absent(job.get("bondedAtomPairs")) ? 0 : job.get("bondedAtomPairs")->a.size();
+  const size_t oldCovalent = oldBonds >= expanded.coordinationBonds.size() ? oldBonds - expanded.coordinationBonds.size() : 0;
   for (const auto* key : {"bondedAtomPairs", "bondedAtomTypes", "bondedAtomOrders"})
     if (Json::absent(job.get(key))) {
       field(job,key)=array();
       if (std::string(key)!="bondedAtomPairs") field(job,key).a.assign(oldBonds,value(std::string(key)=="bondedAtomTypes"?"covale":"?"));
     }
-  for (size_t i = oldBonds; i < expanded.bonds.size(); ++i) {
+  for (size_t i = oldCovalent; i < expanded.bonds.size(); ++i) {
     const auto& bond = expanded.bonds[i];
     Json pair = array();
     for (const auto& end : {bond.from,bond.to}) {
