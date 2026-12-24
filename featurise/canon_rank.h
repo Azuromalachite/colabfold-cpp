@@ -317,7 +317,8 @@ inline RMolecule rdkitMolecule(const Graph& g) {
     r.a = closer ? b.to : b.from;
     r.b = closer ? b.from : b.to;
     r.order = b.order;
-    r.type = b.order == 1 ? SINGLE : b.order == 2 ? DOUBLE : b.order == 3 ? TRIPLE : 0;
+    r.type = b.order == 1 ? SINGLE : b.order == 2 ? DOUBLE : b.order == 3 ? TRIPLE : b.order == 1.5 ? AROMATIC : 0;
+    r.aromatic = b.order == 1.5;
     m.bonds.push_back(r);
   }
   m.atomBonds.assign(n, {});
@@ -329,6 +330,7 @@ inline RMolecule rdkitMolecule(const Graph& g) {
     r.explicitHs = a.bracket ? r.hs : 0;
     m.atoms.push_back(r);
   }
+  for (const auto& r : m.bonds) if (r.aromatic) { m.atoms[r.a].aromatic = true; m.atoms[r.b].aromatic = true; }
   m.rings = smallestRings(g);
   auto key = [](int x, int y) { return x < y ? std::make_pair(x, y) : std::make_pair(y, x); };
   std::map<std::pair<int, int>, int> byPair;
