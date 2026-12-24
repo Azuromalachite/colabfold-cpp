@@ -108,7 +108,7 @@ struct ComponentSource {
 // what follows a --template part's "@"
 inline int templateQueryChain(const std::string& text) {
   const double chain = jsNumberOf(text);
-  if (!jsIsInteger(chain) || chain < 0 || chain > INT32_MAX)
+  if (!jsIsInteger(chain) || chain < 0 || chain >= INT32_MAX)
     throw std::runtime_error("--template: \"@" + text + "\" is not a chain number, from 0 (as in a.pdb:A@0+b.pdb:A@1)");
   return (int)chain;
 }
@@ -316,7 +316,10 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     for (auto& [at, hits] : found.hits) byChain[at < (int)found.proteinAt.size() ? found.proteinAt[at] : at] = hits;
     std::vector<TemplatePart> parts;
     for (auto& c : searchChains) {
-      int chain = (int)jsNumberOf(c);
+      const double rawChain = jsNumberOf(c);
+      if (!jsIsInteger(rawChain) || rawChain < 0 || rawChain >= INT32_MAX)
+        throw std::runtime_error("--template-search-chains: invalid chain index \"" + c + "\"");
+      const int chain = (int)rawChain;
       auto it = byChain.find(chain);
       if (it == byChain.end() || it->second.empty()) throw std::runtime_error("the search found no template for chain " + std::to_string(chain + 1));
       const search::Hit& best = it->second[0];
@@ -516,6 +519,7 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
   if (!numbering->isObject()) throw std::runtime_error(field + " must map chain IDs to residue numbers");
   const bool modelField = field == "modelResidueNumbering";
   std::map<int, std::vector<int>> byAsym;
+  std::set<std::string> polymerIds;
   int asym = 0;
   for (auto& entry : job.get("sequences")->a) {
     const auto& kind = entry.o.at(0).first;
@@ -524,6 +528,7 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
     const Json* id = body.get("id");
     std::vector<Json> ids = id->isArray() ? id->a : std::vector<Json>{*id};
     for (auto& chain : ids) {
+      polymerIds.insert(chain.s);
       ++asym;
       const Json* values = numbering->get(chain.s);
       if (!values) continue;
@@ -534,18 +539,27 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
       for (auto& value : values->a) {
         if (!value.isNumber() || !jsIsInteger(value.n))
           throw std::runtime_error(field + " must contain integers");
-        const int v = (int)value.n;
         if (modelField) {
-          if (value.n < 1 || value.n > 99999 || (!numbers.empty() && v <= numbers.back()))
+          if (value.n < 1 || value.n > 99999)
             throw std::runtime_error(field + " must contain increasing integers in 1..99999");
+          const int v = (int)value.n;
+          if (!numbers.empty() && v <= numbers.back())
+            throw std::runtime_error(field + " must contain increasing integers in 1..99999");
+          numbers.push_back(v);
         } else {
-          if (value.n < -9999 || value.n > 99999 || !seen.insert(v).second)
+          if (value.n < -9999 || value.n > 99999)
             throw std::runtime_error(field + " must contain distinct integers in -9999..99999");
+          const int v = (int)value.n;
+          if (!seen.insert(v).second)
+            throw std::runtime_error(field + " must contain distinct integers in -9999..99999");
+          numbers.push_back(v);
         }
-        numbers.push_back(v);
       }
     }
   }
+  for (const auto& [chainId, _] : numbering->o)
+    if (!polymerIds.count(chainId))
+      throw std::runtime_error(field + ": unknown or non-polymer chain ID \"" + chainId + "\"");
   return byAsym;
 }
 
@@ -949,19 +963,25 @@ inline Af3Export exportAf3(const Args& args) {
           && end.residue >= 1 && end.residue <= (int)allChains[end.asym].size()
           && !standardCode("protein", allChains[end.asym][end.residue - 1]).empty();
       };
-      if (!topologySingleBonds[i] || bond.from.atom == bond.to.atom
+      if (i >= topologySingleBonds.size() || !topologySingleBonds[i] || bond.from.atom == bond.to.atom
           || !standardProtein(carbon) || !standardProtein(nitrogen)
           || (carbon.asym == nitrogen.asym && nitrogen.residue == carbon.residue + 1)) continue;
     }
     if (nucleic.count(bond.from.atom) && nucleic.count(bond.to.atom)) continue;
     for (const auto* end : {&bond.from, &bond.to})
-      if (end->asym < (int)allChains.size()) o.atomize.push_back({end->asym, end->residue});
+      if (end->asym >= 0 && end->asym < (int)allChains.size()
+          && end->residue >= 1 && end->residue <= (int)allChains[end->asym].size())
+        o.atomize.push_back({end->asym, end->residue});
   }
   // --atomize=<position>@<chain>,...: rf3's training atomises standard residues at random (train-rf3)
   for (auto& spec : splitNonEmpty(args.option("atomize"), ',')) {
     if (!D.atomizeLigandBonded) throw std::runtime_error("--atomize: " + familyName + " does not atomise a standard residue");
     auto parts = splitOn(spec, '@');
-    o.atomize.push_back({parts.size() > 1 ? (int)jsParseFloat(parts[1]) : 0, (int)jsParseFloat(parts[0])});
+    const double pos = jsNumberOf(parts[0]);
+    const double ch = parts.size() > 1 ? jsNumberOf(parts[1]) : 0.0;
+    if (!jsIsInteger(pos) || pos < 1 || pos > INT32_MAX || !jsIsInteger(ch) || ch < 0 || ch > INT32_MAX)
+      throw std::runtime_error("--atomize=" + spec + ": want <position>[@<chain>] with integer indices");
+    o.atomize.push_back({(int)ch, (int)pos});
   }
 
   // af3BatchFromA3m: the rows (AF3's whole pool: the trunk draws a pass's own - msa_draw.h), then featuriseProtein with
@@ -1049,7 +1069,13 @@ inline Af3Export exportAf3(const Args& args) {
   o.ligandResidueRestype = D.ligandResidueRestype; o.mseResidue = D.mseResidue;
   o.atomizeLigandBonded = D.atomizeLigandBonded; o.declaredBondCharge = D.declaredBondCharge;
   o.proteinOnlyMsa = D.proteinOnlyMsa; o.zeroDeletions = D.zeroDeletions; o.profileOverAllRows = D.profileOverAllRows;
-  o.translateConformers = D.translateConformers; o.conformerSeed = jsParseFloat(args.option("seed", conformerSeed));
+  o.translateConformers = D.translateConformers;
+  {
+    const std::string rawSeed = args.option("seed", conformerSeed);
+    const double seedVal = jsNumberOf(rawSeed);
+    if (!std::isfinite(seedVal)) throw std::runtime_error("--seed=" + rawSeed + ": want a finite number");
+    o.conformerSeed = seedVal;
+  }
   o.paddedAtomKeys = D.paddedAtomKeys; o.qblockAtomKeys = D.qblockAtomKeys;
   o.atomizedElementNames = D.atomizedElementNames; o.atomizedUnknownRestype = D.atomizedUnknownRestype;
   o.atomizedUnknownMsa = D.atomizedUnknownMsa; o.atomizedBackboneBonds = D.atomizedBackboneBonds;
@@ -1280,8 +1306,14 @@ inline Af3Export exportAf3(const Args& args) {
       throw std::runtime_error("--contacts is Helico's contact map (--model=helico); " + familyName + " reads none");
     if (args.option("contacts") == "mfold") {      // (predicted here, by cf-mfold: helico_contacts.h predictedContacts)
       std::string from;
+      auto seed32 = [](double s) -> uint64_t {
+        if (!std::isfinite(s) || s == 0.0) return 0u;
+        double m = std::fmod(std::trunc(s), 4294967296.0);
+        if (m < 0.0) m += 4294967296.0;
+        return (uint64_t)(uint32_t)m;
+      };
       const std::string text = predictedContacts(batch, args.option("mfold"), args.option("mfold-weights"),
-                                                 args.option("mfold-ensemble"), (uint64_t)jsParseFloat(args.option("seed", conformerSeed)), from);
+                                                 args.option("mfold-ensemble"), seed32(o.conformerSeed), from);
       out.said.push_back(from);
       if (!args.option("mfold-out").empty()) {      // (--mfold-out=<file>: the predicted map kept, for a page to draw)
         std::ofstream keep(args.option("mfold-out"), std::ios::binary);
@@ -1298,7 +1330,13 @@ inline Af3Export exportAf3(const Args& args) {
   // OpenDDE's msa_depth 1280, config/data.py)
   const std::string stated = dialectRow(familyName).value("msaDepth");
   const std::string depth = stated == "null" ? "1024" : stated;
-  batch.numMsa = jsParseFloat(args.option("max-msa", depth));
+  {
+    const std::string rawMsa = args.option("max-msa", depth);
+    const double asked = jsNumberOf(rawMsa);
+    if (!std::isfinite(asked) || asked < 1 || asked > INT32_MAX || asked != std::floor(asked))
+      throw std::runtime_error("--max-msa=" + rawMsa + ": want a whole number >= 1");
+    batch.numMsa = asked;
+  }
   const auto sequencePositions = batch.residueIndex;
   batch.residueIndex = numberedResidues(batch, numbering.model);
   addBatch(E, batch, !D.chaiTokenEmbedding);
