@@ -39,6 +39,22 @@ int main() {
   std::vector<std::vector<JobTemplate>> lifted;
   jobFromJson(templ(R"("queryIndices": [], "templateIndices": null)"), &lifted);
   assert(lifted.size() == 1 && lifted[0].size() == 1 && lifted[0][0].hasMapping && lifted[0][0].mapping.empty());
+  // lifted jobFromJson refuses invalid mapping indices and does not strip templates from RNA/DNA chains
+  for (const char* badMap : {R"("queryIndices": [-1], "templateIndices": [0])",
+                             R"("queryIndices": ["x"], "templateIndices": [0])",
+                             R"("queryIndices": [0], "templateIndices": [1.5])"}) {
+    bool threw = false;
+    try { std::vector<std::vector<JobTemplate>> l; jobFromJson(templ(badMap), &l); }
+    catch (const std::exception&) { threw = true; }
+    assert(threw);
+  }
+  {
+    std::string rnaTempl = open(R"({"rna": {"id": "A", "sequence": "ACGU", "templates": [{"mmcif": "data_T\n_atom_site.id 1"}]}})");
+    std::string why;
+    try { std::vector<std::vector<JobTemplate>> l; jobFromJson(rnaTempl, &l); }
+    catch (const Refusal& r) { why = r.what(); }
+    assert(why.find("templates") != std::string::npos);
+  }
   // crosslink bridge ligands keep an empty ligandIds slot so chainIdsByAsym gives them a fresh unused id
   Job xlJob = jobFromJson(open(R"({"protein": {"id": "C", "sequence": "KACDEFGHIK"}},)"
                                R"({"protein": {"id": "B", "sequence": "KACDEFGHIK"}})"));
