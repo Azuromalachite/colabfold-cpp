@@ -74,11 +74,40 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
   std::map<Edge, std::pair<std::string,std::string>> declared;
   if (const auto* pairs = job.get("bondedAtomPairs"); !Json::absent(pairs)) {
     const auto *types = job.get("bondedAtomTypes"), *orders = job.get("bondedAtomOrders");
+    // Only some families convert MSE. Require both the input site and the actual MET.SD
+    // emitted by the exporter, so a retained selenium never aliases another atom.
+    auto convertedMse = [&](const std::string& chain, int position, int residue) {
+      const auto sd = atoms.find({chain, residue, "SD"});
+      if (sd == atoms.end() || at(sites, "label_comp_id", sd->second) != "MET" || atoms.count({chain, residue, "SE"})) return false;
+      auto mse = [](const Json* v) {
+        const auto code = v ? upper(trimWs(v->s)) : "";
+        return code == "MSE" || code == "CCD_MSE";
+      };
+      for (const auto& entry : job.get("sequences")->a) {
+        const auto& [kind, body] = entry.o.at(0);
+        const auto ids = chainIdsOf(body);
+        if (std::find(ids.begin(), ids.end(), chain) == ids.end()) continue;
+        if (kind == "ligand") {
+          const auto* codes = body.get("ccdCodes");
+          if (codes && codes->isArray()) codes = codes->a.size() == 1 ? &codes->a[0] : nullptr;
+          return position == 1 && mse(codes);
+        }
+        if (const auto* mods = body.get("modifications")) for (const auto& mod : mods->a) {
+          const auto* type = Json::absent(mod.get("ptmType")) ? mod.get("modificationType") : mod.get("ptmType");
+          const auto* pos = Json::absent(mod.get("ptmPosition")) ? mod.get("basePosition") : mod.get("ptmPosition");
+          if (mse(type) && jsToNumber(pos) == position) return true;
+        }
+      }
+      return false;
+    };
     for (size_t i = 0; i < pairs->a.size(); ++i) {
       auto end = [&](const Json& v) -> Endpoint {
         auto chain = string(&v.a.at(0), "bond chain");
-        int residue = numbered(job, "residueNumbering", chain, integer(v.a.at(1), "bond residue", 1));
-        return {chain, residue, string(&v.a.at(2), "bond atom")};
+        const int position = integer(v.a.at(1), "bond residue", 1);
+        const int residue = numbered(job, "residueNumbering", chain, position);
+        auto atom = string(&v.a.at(2), "bond atom");
+        if (atom == "SE" && convertedMse(chain, position, residue)) atom = "SD";
+        return {chain, residue, atom};
       };
       const auto key = edge(end(pairs->a[i].a.at(0)), end(pairs->a[i].a.at(1)));
       std::pair<std::string,std::string> metadata{Json::absent(types) ? "covale" : types->a.at(i).s,
