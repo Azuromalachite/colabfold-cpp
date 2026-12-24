@@ -226,7 +226,7 @@ inline std::string helicoContactState(Batch& b, const std::string& path, const s
     long v = std::strtol(topArg.c_str(), &end, 10);
     if (*end || v < 0) throw std::runtime_error("--contacts-top=" + topArg + ": want a count of pairs");
     top = std::min(top, (size_t)v);
-  } else if (!text.empty() && text[text.find_first_not_of(" \t\r\n")] == '{') {
+  } else if (size_t first = text.find_first_not_of(" \t\r\n"); first != std::string::npos && text[first] == '{') {
     size_t residues = 0;
     for (const auto& chain : b.chains) residues += chain.size();
     top = std::min(top, residues);   // unchanged raw ranked-list top L policy
