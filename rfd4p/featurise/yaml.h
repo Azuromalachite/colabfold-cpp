@@ -9,6 +9,7 @@
 // here: a list at its key's own indent, a leading `---`, and the refusal of a line left unread.
 #pragma once
 #include "../../featurise/json.h"
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,8 @@ namespace yaml {
 using lf::Json;
 using std::string;
 using std::vector;
+
+inline constexpr int MAX_YAML_DEPTH = 128;
 
 inline Json str(const string& s) { Json v; v.kind = Json::String; v.s = s; return v; }
 inline Json boolean(bool b) { Json v; v.kind = Json::Bool; v.b = b; return v; }
@@ -34,7 +37,8 @@ inline string keyText(const Json& v) {
   if (v.kind == Json::Bool) return v.b ? "true" : "false";
   if (v.kind == Json::Null) return "null";
   char buf[64];
-  if (v.n == (long long)v.n) snprintf(buf, sizeof buf, "%lld", (long long)v.n);
+  if (std::isfinite(v.n) && std::fabs(v.n) < 1e15 && v.n == (double)(long long)v.n)
+    snprintf(buf, sizeof buf, "%lld", (long long)v.n);
   else snprintf(buf, sizeof buf, "%.17g", v.n);
   return buf;
 }
@@ -158,8 +162,36 @@ inline long topLevelColon(const string& s) {
   return -1;
 }
 
-inline Json flow(const string& text) {
+inline int flowBalance(const string& s) {
+  int d = 0;
+  bool inS = false, inD = false;
+  for (size_t j = 0; j < s.size(); ++j) {
+    const char c = s[j];
+    if (c == '\'' && !inD) {
+      if (inS && j + 1 < s.size() && s[j + 1] == '\'') { ++j; continue; }
+      inS = !inS;
+    } else if (c == '"' && !inS && (j == 0 || s[j - 1] != '\\')) {
+      inD = !inD;
+    } else if (!inS && !inD) {
+      if (c == '{' || c == '[') ++d;
+      else if (c == '}' || c == ']') {
+        --d;
+        if (d < 0) return -1;
+      }
+    }
+  }
+  if (inS || inD) return -1;
+  return d;
+}
+
+inline Json flow(const string& text, int depth = 0) {
+  if (depth > MAX_YAML_DEPTH) throw std::runtime_error("YAML nesting too deep");
   const string s = trimmed(text);
+  if (!s.empty() && (s.front() == '{' || s.front() == '[')) {
+    const char close = s.front() == '{' ? '}' : ']';
+    if (s.size() < 2 || s.back() != close || flowBalance(s) != 0)
+      throw std::runtime_error("Unclosed YAML flow container: " + s.substr(0, 64));
+  }
   if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
     Json obj = object();
     const string inner = trimmed(s.substr(1, s.size() - 2));
@@ -169,7 +201,7 @@ inline Json flow(const string& text) {
       if (p.empty()) continue;
       const long c = topLevelColon(p);
       if (c < 0) throw std::runtime_error("Invalid YAML flow mapping entry: " + p);
-      put(obj, keyText(scalar(p.substr(0, (size_t)c))), flow(p.substr((size_t)c + 1)));
+      put(obj, keyText(scalar(p.substr(0, (size_t)c))), flow(p.substr((size_t)c + 1), depth + 1));
     }
     return obj;
   }
@@ -179,7 +211,7 @@ inline Json flow(const string& text) {
     if (inner.empty()) return arr;
     for (const string& part : splitTopLevel(inner, ',')) {
       const string p = trimmed(part);
-      if (!p.empty()) arr.a.push_back(flow(p));
+      if (!p.empty()) arr.a.push_back(flow(p, depth + 1));
     }
     return arr;
   }
@@ -227,11 +259,12 @@ class Reader {
         const string next = trimmed(stripComment(raw[i]));
         if (!next.empty()) content += " " + next;
       }
+      if (unclosed(content) != 0) throw std::runtime_error("Unclosed YAML flow container");
       lines_.push_back({indent, content});
     }
   }
   Json parse() {
-    Json v = block(0);
+    Json v = block(0, 0);
     // A line left over is past the subset (an anchor, a wrapped scalar): refused, not dropped with all after it.
     if (pos_ < lines_.size()) throw std::runtime_error("Unsupported YAML at: " + lines_[pos_].content);
     return v.kind == Json::Null && lines_.empty() ? object() : (v.kind == Json::Null ? object() : v);
@@ -242,9 +275,12 @@ class Reader {
   vector<Line> lines_;
   size_t pos_ = 0;
   static bool isItem(const string& c) { return c.rfind("- ", 0) == 0 || c == "-"; }
-  static Json valueOf(const string& v) { return v[0] == '{' || v[0] == '[' ? flow(v) : scalar(v); }
+  static Json valueOf(const string& v, int depth) {
+    return v[0] == '{' || v[0] == '[' ? flow(v, depth) : scalar(v);
+  }
 
-  Json block(size_t minIndent) {
+  Json block(size_t minIndent, int depth) {
+    if (depth > MAX_YAML_DEPTH) throw std::runtime_error("YAML nesting too deep");
     if (pos_ >= lines_.size() || lines_[pos_].indent < minIndent) return Json{};
     if (isItem(lines_[pos_].content)) {
       Json arr = array();
@@ -255,15 +291,15 @@ class Reader {
         const string rest = restPos == string::npos ? string() : trimmed(rawItem.substr(restPos));
         const size_t keyIndent = restPos == string::npos ? listIndent + 2 : listIndent + restPos;
         ++pos_;
-        if (rest.empty()) { arr.a.push_back(block(listIndent + 1)); continue; }
-        if (rest[0] == '{' || rest[0] == '[') { arr.a.push_back(flow(rest)); continue; }
+        if (rest.empty()) { arr.a.push_back(block(listIndent + 1, depth + 1)); continue; }
+        if (rest[0] == '{' || rest[0] == '[') { arr.a.push_back(flow(rest, depth + 1)); continue; }
         const long c = topLevelColon(rest);
         if (c < 0) { arr.a.push_back(scalar(rest)); continue; }
         Json item = object();
         const string k = keyText(scalar(rest.substr(0, (size_t)c)));
         const string v = trimmed(rest.substr((size_t)c + 1));
         const bool firstList = pos_ < lines_.size() && isItem(lines_[pos_].content);
-        put(item, k, v.empty() ? block(firstList ? keyIndent : keyIndent + 1) : valueOf(v));
+        put(item, k, v.empty() ? block(firstList ? keyIndent : keyIndent + 1, depth + 1) : valueOf(v, depth + 1));
         while (pos_ < lines_.size() && lines_[pos_].indent > listIndent) {
           const string sub = lines_[pos_].content;
           const long sc = topLevelColon(sub);
@@ -273,7 +309,7 @@ class Reader {
           const size_t subIndent = lines_[pos_].indent;
           ++pos_;
           const bool subList = pos_ < lines_.size() && isItem(lines_[pos_].content);
-          put(item, sk, sv.empty() ? block(subList ? subIndent : subIndent + 1) : valueOf(sv));
+          put(item, sk, sv.empty() ? block(subList ? subIndent : subIndent + 1, depth + 1) : valueOf(sv, depth + 1));
         }
         arr.a.push_back(item);
       }
@@ -290,7 +326,7 @@ class Reader {
       ++pos_;
       // A list may sit at its key's own indent, which is how PyYAML writes one.
       const bool list = pos_ < lines_.size() && isItem(lines_[pos_].content);
-      put(obj, k, v.empty() ? block(list ? mapIndent : mapIndent + 1) : valueOf(v));
+      put(obj, k, v.empty() ? block(list ? mapIndent : mapIndent + 1, depth + 1) : valueOf(v, depth + 1));
     }
     return obj;
   }

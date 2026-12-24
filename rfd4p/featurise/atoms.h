@@ -517,19 +517,32 @@ inline void realizeExpandableSegments(AtomArray& a, PipelineRng& prng,
   }
   if (sentinels.empty()) return;
 
+  constexpr int MAX_EXPANDED_TOKENS = 100000;
   vector<int> lengths;
+  size_t totalAdded = 0;
   for (size_t k = 0; k < sentinels.size(); ++k) {
     const int lo = segMin->second[sentinels[k]], hi = segMax->second[sentinels[k]];
+    if (lo < 0 || hi < lo || hi > MAX_EXPANDED_TOKENS) {
+      fprintf(stderr, "invalid expandable segment bounds [%d, %d] for sentinel %zu\n", lo, hi, k);
+      exit(1);
+    }
+    int segLen = 0;
     if (k < given.size()) {
       if (given[k] < lo || given[k] > hi) {
         fprintf(stderr, "segment length %d outside [%d, %d] for sentinel %zu\n", given[k], lo, hi,
                 k);
         exit(1);
       }
-      lengths.push_back(given[k]);
+      segLen = given[k];
     } else {
-      lengths.push_back(prng.nextInt(lo, hi + 1));
+      segLen = prng.nextInt(lo, hi + 1);
     }
+    totalAdded += (size_t)segLen;
+    if (totalAdded > (size_t)MAX_EXPANDED_TOKENS) {
+      fprintf(stderr, "expanded contig length exceeds %d tokens\n", MAX_EXPANDED_TOKENS);
+      exit(1);
+    }
+    lengths.push_back(segLen);
   }
   a.ann.ints["_expseg_uid"].assign(a.n(), -1);
 

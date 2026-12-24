@@ -166,7 +166,7 @@ inline void validateSampler(const SamplerCfg& c) {
       fprintf(stderr, "Invalid sampling mode %s, should be `vf`, `sc`, or `vf_tsr`\n", m.step.mode.c_str());
       exit(1);
     }
-    if (!(m.step.scScaleNoise >= 0)) {
+    if (!std::isfinite(m.step.scScaleNoise) || !(m.step.scScaleNoise >= 0)) {
       fprintf(stderr, "Scale noise for sampling should be >= 0, got %g\n", m.step.scScaleNoise);
       exit(1);
     }
@@ -176,6 +176,10 @@ inline void validateSampler(const SamplerCfg& c) {
     }
     if (m.schedule.tailSteps < 0) {
       fprintf(stderr, "tail_steps must be >= 0\n");
+      exit(1);
+    }
+    if (!std::isfinite(m.schedule.p) || !std::isfinite(m.gt.p)) {
+      fprintf(stderr, "Schedule/gt power p must be finite\n");
       exit(1);
     }
     if (m.schedule.tailSteps && m.schedule.tailMult < 2) {
@@ -228,17 +232,23 @@ inline std::vector<double> baseScheduleFull(const std::string& mode, int nsteps,
 // `_schedule_with_tail_multiplier` over either base schedule.
 inline std::vector<double> withTail(bool tsrSafe, const SchedCfg& c, int nsteps) {
   auto base = [&](int k) { return tsrSafe ? baseSchedule(c.mode, k, c.p) : baseScheduleFull(c.mode, k, c.p); };
-  const int m = c.tailMult;
+  const int64_t m = c.tailMult;
   if (c.tailSteps <= 0 || m < 2) return base(nsteps);
-  const int ts = (long long)nsteps >= (long long)c.tailSteps * m ? c.tailSteps : nsteps / (2 * m);
-  if (!ts) return base(nsteps);
-  const int baseSteps = nsteps - (m - 1) * ts;
-  const int fine = baseSteps * m;
-  const int tailStart = (baseSteps - ts) * m;
-  const std::vector<double> full = base(fine);
+  const int64_t ts = (int64_t)nsteps >= (int64_t)c.tailSteps * m
+                         ? (int64_t)c.tailSteps
+                         : (int64_t)nsteps / (2 * m);
+  if (ts <= 0) return base(nsteps);
+  const int64_t baseSteps = (int64_t)nsteps - (m - 1) * ts;
+  const int64_t fine = baseSteps * m;
+  const int64_t tailStart = (baseSteps - ts) * m;
+  if (baseSteps <= 0 || fine <= 0 || fine > 10000000 || tailStart < 0 || tailStart > fine) {
+    fprintf(stderr, "schedule tail_steps/tail_step_multiplier out of range\n");
+    exit(1);
+  }
+  const std::vector<double> full = base((int)fine);
   std::vector<double> out;
-  for (int i = 0; i < tailStart; i += m) out.push_back(full[i]);
-  for (int i = tailStart; i <= fine; ++i) out.push_back(full[i]);
+  for (int64_t i = 0; i < tailStart; i += m) out.push_back(full[(size_t)i]);
+  for (int64_t i = tailStart; i <= fine; ++i) out.push_back(full[(size_t)i]);
   return out;
 }
 
@@ -346,8 +356,9 @@ inline PartialT resolvePartialT(const PartialRequest& r, int nsteps, const Sampl
              hasLl = !std::isnan(r.tLatent);
   auto refuse = [](const char* msg) { fprintf(stderr, "%s\n", msg); exit(1); };
   auto validate = [&](PartialT p) {
-    if (p.bbCa >= 1.0 || p.localLatents >= 1.0) {
-      refuse("partial-diffusion start time must be < 1 (t = 1 is the clean state, and the score "
+    if (!std::isfinite(p.bbCa) || !std::isfinite(p.localLatents) ||
+        p.bbCa < 0.0 || p.localLatents < 0.0 || p.bbCa >= 1.0 || p.localLatents >= 1.0) {
+      refuse("partial-diffusion start time must be in [0, 1) (t = 1 is the clean state, and the score "
              "conversion divides by 1 - t)");
     }
     return p;
