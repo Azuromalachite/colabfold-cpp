@@ -115,8 +115,8 @@ inline void validateMsa(const std::string& text, size_t length, const std::strin
         " has aligned length " + std::to_string(width) + "; expected " + std::to_string(length));
   };
   while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.empty()) continue;
+    line = trimWs(line);
+    if (line.empty() || line[0] == '#') continue;
     if (line[0] == '>') { check(); ++row; width = 0; }
     else {
       if (!row) throw std::runtime_error(where + " must be FASTA/A3M text beginning with >");
