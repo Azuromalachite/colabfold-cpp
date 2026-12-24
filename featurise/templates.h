@@ -321,7 +321,7 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
 inline TemplateStructure residuesFromCif(const std::string& text, const std::string* chain, const TemplatePolicy& policy = {}) {
   std::vector<CifAtom> atoms;
   auto labelled = [](const CifAtom& a) {
-    return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq && a.labelSeq >= 1 && a.labelSeq <= INT_MAX;
+    return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq && std::fabs(a.labelSeq) < INT_MAX;
   };
   std::vector<CifAtom> parsed = parseCifAtoms(text);
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i)

@@ -96,6 +96,38 @@ int main() {
         check(b.residues == 2, "unlabelled fallback mapping works cleanly without signed underflow");
     }
 
+    // 3. a file that lists no sequence may number its chain from 0 or below: AlphaFold 3 counts the residues present, so
+    //    templateIndices 0, 1, 2 are the residues numbered -1, 0, 1.
+    {
+        const std::string cif =
+            "data_t3\n"
+            "loop_\n"
+            "_atom_site.group_PDB\n"
+            "_atom_site.label_atom_id\n"
+            "_atom_site.label_comp_id\n"
+            "_atom_site.label_asym_id\n"
+            "_atom_site.label_entity_id\n"
+            "_atom_site.label_seq_id\n"
+            "_atom_site.Cartn_x\n"
+            "_atom_site.Cartn_y\n"
+            "_atom_site.Cartn_z\n"
+            "ATOM CA ALA A 1 -1 1.0 0.0 0.0\n"
+            "ATOM CA GLY A 1 0  2.0 0.0 0.0\n"
+            "ATOM CA SER A 1 1  3.0 0.0 0.0\n"
+            "#\n";
+        const TemplateStructure s = residuesFromCif(cif, nullptr, {});
+        check(s.sequence == "AGS" && s.counted == 3, "residues numbered from -1 are counted from the first");
+        BuildOptions bo;
+        bo.text = cif;
+        bo.query = "AGS";
+        bo.tokens = 3;
+        const std::vector<std::pair<int, int>> mapping = {{0, 0}, {1, 1}, {2, 2}};
+        bo.mapping = &mapping;
+        const Built b = buildTemplate(bo);
+        check(b.residues == 3 && b.slot.aatype[0] == 0 && b.slot.aatype[1] == 7 && b.slot.aatype[2] == 15,
+              "indices 0..2 read the residues numbered -1..1");
+    }
+
     std::printf("PASS: templates.h non-finite and out-of-range sequence IDs handled without UB\n");
     return 0;
 }
