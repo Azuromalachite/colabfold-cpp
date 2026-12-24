@@ -907,8 +907,10 @@ inline vector<Q> saMask(const atoms::AtomArray& a, const string& name) {
 
 struct Field {
   bool star = false;
+  bool isRange = false;
   string s;
   long long id = 0;
+  long long hi = 0;
 };
 
 inline Field scalarField(const string& value, bool isResId) {
@@ -960,14 +962,20 @@ inline vector<Field> parseField(const string& raw, bool isResId) {
           const size_t hi0 = hi;
           while (hi < item.size() && isdigit((unsigned char)item[hi])) ++hi;
           if (hi > hi0 && hi == item.size()) {
-            const long long s = strtoll(item.substr(0, at).c_str(), nullptr, 10);
-            const long long e = strtoll(item.substr(at + 1).c_str(), nullptr, 10);
-            const long long step = s <= e ? 1 : -1;
-            for (long long k = s; step > 0 ? k <= e : k >= e; k += step) {
-              Field f;
-              f.id = k;
-              out.push_back(f);
-            }
+            auto parseBound = [&](const string& text) {
+              long long val = 0;
+              const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), val);
+              if (ec != std::errc{} || ptr != text.data() + text.size())
+                throw Error("res_id range bound out of range: '" + text + "'");
+              return val;
+            };
+            const long long s = parseBound(item.substr(0, at));
+            const long long e = parseBound(item.substr(at + 1));
+            Field f;
+            f.isRange = true;
+            f.id = std::min(s, e);
+            f.hi = std::max(s, e);
+            out.push_back(f);
             continue;
           }
         }
@@ -1019,7 +1027,10 @@ inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
       if (out[i]) continue;
       if (!any(chains, [&](const Field& f) { return a.site.chainId[i] == f.s; })) continue;
       if (!any(resNames, [&](const Field& f) { return a.site.resName[i] == f.s; })) continue;
-      if (!any(resIds, [&](const Field& f) { return a.site.resId[i] == f.id; })) continue;
+      if (!any(resIds, [&](const Field& f) {
+            return f.isRange ? (a.site.resId[i] >= f.id && a.site.resId[i] <= f.hi)
+                             : (a.site.resId[i] == f.id);
+          })) continue;
       if (!any(atomNames, [&](const Field& f) { return a.site.atomName[i] == f.s; })) continue;
       // `transformation_id` is "1" throughout: this port expands no assembly.
       if (!any(trans, [&](const Field& f) { return f.s == "1"; })) continue;
