@@ -448,8 +448,8 @@ inline Af2Export exportAf2(const Args& args) {
         throw std::runtime_error(std::to_string(paths.size()) + " alignments for " + std::to_string(chains.size()) + " chains");
       auto pairedPaths = splitOn(args.option("paired-a3m"), ',');
       std::vector<std::string> paired, chainA3ms;
-      for (size_t i = 0; i < chains.size(); ++i) paired.push_back(i < pairedPaths.size() && !pairedPaths[i].empty() ? readFile(pairedPaths[i]) : "");
-      for (auto& p : paths) chainA3ms.push_back(readFile(p));
+      for (size_t i = 0; i < chains.size(); ++i) paired.push_back(i < pairedPaths.size() && !pairedPaths[i].empty() ? readAlignment(pairedPaths[i]) : "");
+      for (auto& p : paths) chainA3ms.push_back(readAlignment(p));
       bool any = false;
       for (size_t i = 0; i < chains.size(); ++i) {
         validateA3mQuery(chainA3ms[i], chains[i]);
@@ -462,7 +462,7 @@ inline Af2Export exportAf2(const Args& args) {
       a3m = search::mergeByChain(chainA3ms, isMultimer ? "multimer" : "monomer", any,
                                  [&](size_t c) -> const std::string& { return paired[c]; }).a3m;
     } else if (!a3mPath.empty()) {
-      a3m = readFile(a3mPath);
+      a3m = readAlignment(a3mPath);
       // ColabFold's "#<lengths>\t<copies>" line is all that tells its complex's alignment from one chain's
       int length = 0, copies = 1; char next = 0;
       if (chains.empty() && sscanf(a3m.c_str(), "#%d%c%d", &length, &next, &copies) == 3 && (next == ',' || (next == '\t' && copies > 1)))

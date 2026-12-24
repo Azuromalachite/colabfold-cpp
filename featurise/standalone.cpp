@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <chrono>
+#include <climits>
 #include <fstream>
 #include <mutex>
 #include "run_defaults.h"
@@ -671,6 +672,18 @@ static std::atomic<size_t> BATCH_RELEASED{0};   // lines reported and their dire
 // lines featurised and not yet reported at most - the one folding and the next ones ready, so each line's featurisation
 // still overlaps the folds before it while /dev/shm holds a few lines' features, not the whole batch's
 static constexpr size_t BATCH_AHEAD = 3;
+// the exit code in a job's .done ("<code>\n"); -1 for anything else: a file cut short by a full disk read as 0, a success
+static int jobStatus(const std::string& path) {
+  const std::string s = readFile(path);
+  char* end = nullptr;
+  const long code = strtol(s.c_str(), &end, 10);
+  const bool whole = s.size() >= 2 && s.size() <= 12 && isdigit((unsigned char)s[s[0] == '-']) && end == s.c_str() + s.size() - 1 && *end == '\n';
+  return whole && code >= INT_MIN && code <= INT_MAX ? (int)code : -1;
+}
+static bool removeBatchDir(const std::string& dir) {
+  const std::string parent = dir.substr(0, dir.rfind('/'));
+  return system(("rm -rf " + search::shellQuote(parent)).c_str()) == 0 && !fetch::exists(parent);
+}
 static std::atomic<int> BATCH_FAILED{0};
 static std::atomic<bool> BATCH_REPORTED{false};
 static const std::set<std::string>& readsInput(const std::string& port);
@@ -802,7 +815,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       fflush(stdout); fflush(stderr); _exit(1);
     }
     std::lock_guard<std::mutex> hold(BATCH_DIRS_MU);
-    for (auto& d : BATCH_DIRS) if (!d.empty() && system(("rm -rf " + search::shellQuote(d.substr(0, d.rfind('/')))).c_str())) {}
+    for (auto& d : BATCH_DIRS) if (!d.empty() && !removeBatchDir(d)) fprintf(stderr, "cannot remove %s\n", d.c_str());
     if (BATCH_FAILED) { fflush(stdout); fflush(stderr); _exit(1); }
   });
   const std::string model = run.model;
@@ -810,6 +823,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   std::thread([lines, extra, serve, console, model, spec] {
     const PortSpec& p = *spec;
     std::thread reporter;
+    std::vector<std::atomic<bool>> skipped(lines.size());      // (a line whose featurisation failed: no file marks it, which a full disk would refuse)
     // (a job the server never sees would leave the reporter, or the server itself, waiting for ever)
     auto hand = [console](const std::string& base, const std::string& text) {
       try {
@@ -824,10 +838,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       for (size_t k = 0; k < lines.size(); ++k) {
         const std::string base = jobPath(k);
         // (a line never handed - its featurisation failed - has no job: the next one is waited for instead)
-        while (!fetch::exists(base + ".done")) {
-          if (fetch::exists(base + ".skipped")) break;
-          usleep(2000);
-        }
+        while (!fetch::exists(base + ".done") && !skipped[k]) usleep(2000);
         // 🔴 EACH LINE'S INPUT IS REMOVED ONCE ITS FOLD IS REPORTED, NOT AT THE END: the batch kept every line's features
         // in /dev/shm until it exited - ~10 MB a line, a ligand screen of thousands filling it (reported by Anthropic) -
         // and the featuriser ran as far ahead of the folds as it liked (BATCH_AHEAD now). Nothing reads a line's
@@ -835,13 +846,14 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
         // finalizeAll, the last reader, runs before this is called
         const std::string dir = [&] { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); return BATCH_DIRS[k]; }();
         auto release = [&] {
-          if (!dir.empty() && system(("rm -rf " + search::shellQuote(dir.substr(0, dir.rfind('/')))).c_str())) {}
-          { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS[k].clear(); }
+          const bool gone = dir.empty() || removeBatchDir(dir);      // (else the exit tries it again)
+          if (!gone) { fprintf(console, "warning (line %d): cannot remove %s yet\n", lines[k].number, dir.c_str()); fflush(console); }
+          if (gone) { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS[k].clear(); }
           ++BATCH_RELEASED;
         };
-        if (fetch::exists(base + ".skipped")) { unlink((base + ".skipped").c_str()); release(); continue; }
+        if (skipped[k]) { release(); continue; }
         if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), console);
-        const int code = atoi(readFile(base + ".done").c_str());
+        const int code = jobStatus(base + ".done");
         if (code != 0) { fprintf(console, "Error (line %d, %s): the fold exited %d\n", lines[k].number, lines[k].out.c_str(), code); ++BATCH_FAILED; }
         else if (lines[k].cif) {
           try { lf::input::finalizeAll(dir + "/job.json", lines[k].out, family, Args(lines[k].feat).option("physicality", "high_quality")); }
@@ -873,7 +885,9 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       } catch (const std::exception& e) {
         fprintf(console, "Error (line %d, %s): %s\n", lines[k].number, lines[k].out.c_str(), e.what()); fflush(console);
         ++BATCH_FAILED;
-        writeText(base + ".skipped", "");
+        // (what it wrote goes now, not after the folds before it: they may need the space to finish)
+        if (!dir.empty() && removeBatchDir(dir)) { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS[k].clear(); }
+        skipped[k] = true;
         continue;
       }
       std::string text = dir + "\n--out=" + lines[k].out + "\n";
@@ -1013,7 +1027,7 @@ static int serverClient(Run& run, const PortSpec& p) {
   }
   if (fetch::exists(base + ".log")) fputs(readFile(base + ".log").c_str(), stdout);
   fflush(stdout);
-  const int code = atoi(readFile(base + ".done").c_str());
+  const int code = jobStatus(base + ".done");
   if (code == 0 && cifInput)
     lf::input::finalizeAll(in + "/job.json", absolute(run.out), lf::input::canonicalFamily(p.port, model),
                            run.args.option("physicality", "high_quality"));

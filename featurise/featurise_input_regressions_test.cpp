@@ -1,5 +1,5 @@
 // Offline regressions for three featuriser inputs: a declared bond to a metal (openbind0), a ColabFold complex A3M with
-// no unpaired block, and a ligand the command line appends to a job whose chain holds its positional id.
+// no unpaired block, a ligand the command line appends to a job whose chain holds its positional id, and Windows line ends.
 // c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/featurise_input_regressions_test.cpp -ldl -o /tmp/featurise_input_regressions_test && /tmp/featurise_input_regressions_test
 #include "af3_export.h"
 #include "esmfold2_export.h"
@@ -104,6 +104,24 @@ int main() {
         assert(std::count(rows.begin(), rows.end(), std::string(pair)) == 1);
       for (const auto& row : rows) assert(row == "AAAACCCC" || row.substr(0, 4) != "----" && row.substr(4) != "----");
     }
+  }
+
+  // 11. an alignment saved on Windows reads as its twin: "\r" hid the markers of its blocks (">101"), and the pairing went
+  {
+    const std::string blocks[2] = {"#4,4\t1,1\n>101\t102\nAAAACCCC\n>a\ta\nDDDDEEEE\n>b\tb\nDDDDFFFF\n>c\tc\nGGGGHHHH\n",
+        "#4,4\t1,1\n>101\t102\nAAAACCCC\n>a\ta\nDDDDEEEE\n>101\nAAAA----\n>d\nKKKK----\n>102\n----CCCC\n>e\n----LLLL\n"};
+    for (const std::string& lfText : blocks) {
+      std::string windows;
+      for (char c : lfText) { if (c == '\n') windows += '\r'; windows += c; }
+      for (const char* family : {"openbind0", "boltz2"}) {
+        std::vector<std::vector<int>> packed;
+        for (const std::string& text : {lfText, windows})
+          packed.push_back(values<int>(exportAf3(Args(Flags{"--sequence=AAAA:CCCC", "--a3m=" + write("ends.a3m", text),
+              std::string("--family=") + family, "--no-weights"})).entries, "batch.msaPacked"));
+        assert(!packed[0].empty() && packed[0] == packed[1]);
+      }
+    }
+    assert(readAlignment(write("ends.a3m", ">q\r\nA\rC\r\n")) == ">q\nA\rC\n" && readAlignment(write("ends.a3m", "")).empty());
   }
 
   // 6. a ligand appended on the command line to a job whose protein is chain B: it takes the first id no job chain

@@ -387,12 +387,12 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     if (paths.size() == 1) {
       std::vector<int> lengths;
       for (auto* c : proteins) lengths.push_back((int)c->sequence.size());
-      texts = splitA3mByChains(readFile(paths[0]), lengths);
+      texts = splitA3mByChains(readAlignment(paths[0]), lengths);
     } else {
       if (paths.size() != proteins.size())
         throw std::runtime_error(std::to_string(paths.size()) + " alignments for " + std::to_string(proteins.size())
                                  + " protein chain(s): name one a chain, or one merged");
-      for (auto& p : paths) texts.push_back(readFile(p));
+      for (auto& p : paths) texts.push_back(readAlignment(p));
     }
     return true;
   };

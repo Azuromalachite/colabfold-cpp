@@ -775,7 +775,7 @@ inline Af3Export exportAf3(const Args& args) {
     auto texts = [&](const std::string& spec, bool& has) {
       std::vector<std::string> list;
       has = !spec.empty();
-      if (has) for (auto& path : splitOn(spec, ',')) list.push_back(readFile(trimWs(path)));
+      if (has) for (auto& path : splitOn(spec, ',')) list.push_back(readAlignment(trimWs(path)));
       if (list.size() > 1) {
         const auto seqs = splitOn(sequence, ':');
         const auto kinds = haveJob ? request.chainKinds : splitOn(args.option("kinds"), ',');
