@@ -4,6 +4,7 @@
 // fetches it, into a cache (--ccd-dir=<dir>, default ~/.cache/localfold/ccd) - or, given a local CCD file
 // (--ccd=<components.cif[.gz]>, wwPDB's whole dictionary; `fetch-weights ccd` downloads it), read from that alone.
 #pragma once
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -411,8 +412,9 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
     const char* axes[3] = {"x", "y", "z"};
     const double parsed = heavyCoords[h][axis];
     if (monatomic) return 0.0;
-    if (ideal && coordinates == CcdCoordinates::RawIdeal) return parsed;
-    if (std::isfinite(parsed)) return jsRound((parsed - centre[axis]) * 1000) / 1000;
+    const double centred = parsed - centre[axis];      // (each has to fit the float32 it is written as)
+    const bool fits = std::isfinite(parsed) && std::fabs(parsed) <= (double)FLT_MAX && std::isfinite(centred) && std::fabs(centred) <= (double)FLT_MAX;
+    if (fits) return ideal && coordinates == CcdCoordinates::RawIdeal ? parsed : jsRound(centred * 1000) / 1000;
     throw std::runtime_error(c.code + " has no usable " + axes[axis] + " coordinate");
   };
   std::unordered_map<std::string_view, int> byName;
@@ -429,7 +431,8 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
     if (annotated && !a.element && !(symView.size() == 1 && (symView[0] == 'X' || symView[0] == 'x')))
       throw std::runtime_error(c.code + ": no atomic number for element " + std::string(symView));
     double q = cCharge >= 0 ? parseFloatView(atomLoop.cell(r, (size_t)cCharge)) : 0.0;
-    a.charge = (std::isnan(q) || q == 0) ? 0 : q;
+    a.charge = (std::isnan(q) || q == 0) ? 0 : q;      // (one that is no number is 0, as atomworks has it below)
+    if (std::fabs(a.charge) > 100) throw std::runtime_error(c.code + ": no formal charge: " + std::string(atomLoop.cell(r, (size_t)cCharge)));
     const std::string_view lv = cLeaving >= 0 ? atomLoop.cell(r, (size_t)cLeaving) : std::string_view();
     a.leaving = lv.size() == 1 && (lv[0] == 'Y' || lv[0] == 'y');
     const std::string_view st = cStereo >= 0 ? atomLoop.cell(r, (size_t)cStereo) : std::string_view();
@@ -551,7 +554,7 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
         std::string qs(q);
         v = std::strtod(qs.c_str(), &end);
       }
-      if (end != nullptr && *end == '\0' && std::isfinite(v)) parsedCharge = (int)std::trunc(v);
+      if (end != nullptr && *end == '\0' && std::fabs(v) <= 100) parsedCharge = (int)std::trunc(v);
     }
     c.graph.charges.push_back(parsedCharge);
   }
