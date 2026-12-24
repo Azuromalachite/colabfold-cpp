@@ -95,7 +95,8 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
     std::vector<std::vector<int>> bonded(flat.size());
     for (int c = 0; c < (int)s.chains.size(); c++) for (int r = 0; r < (int)s.chains[c].size(); r++) {
         const char st = r == 0 ? 'N' : (r + 1 == (int)s.chains[c].size() ? 'C' : 'M');
-        for (auto& [a, b] : heavyBonds(heavyVariant(s.chains[c][r].name), st)) {
+        const std::string hv = heavyVariant(s.chains[c][r].name);
+        for (const auto& [a, b] : heavyBonds(hv, st)) {
             const int ia = find(c, r + a.first, a.second), ib = find(c, r + b.first, b.second);
             if (ia < 0 || ib < 0) continue;
             bonded[ia].push_back(ib); bonded[ib].push_back(ia);
@@ -125,30 +126,77 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
             }
             excl.push_back(ex);
         }
-        const int nh = flat.size();
-        struct SD { std::vector<OT>* ot; std::vector<int>* oxts; std::vector<std::set<int>>* excl; int n; };
-        SD sd{&ot, &oxts, &excl, nh};
-        auto soft = [](void* inst, const lbfgsfloatval_t* x, lbfgsfloatval_t* g, const int n, const lbfgsfloatval_t) -> lbfgsfloatval_t {
-            SD& D = *(SD*)inst; std::vector<double> xx(x, x + n), gg(n, 0.0), f(n, 0.0); double E = 0;
-            for (const OT& t : *D.ot) {
-                if (t.kind == 'B') { double d[3], r2 = 0; for (int q = 0; q < 3; q++) { d[q] = xx[3 * t.a[0] + q] - xx[3 * t.a[1] + q]; r2 += d[q] * d[q]; }
-                    const double r = std::sqrt(r2), dr = r - t.p[0]; E += 0.5 * t.p[1] * dr * dr; for (int q = 0; q < 3; q++) { f[3 * t.a[0] + q] -= t.p[1] * dr * d[q] / r; f[3 * t.a[1] + q] += t.p[1] * dr * d[q] / r; } }
-                else if (t.kind == 'A') E += angleTerm(xx.data(), t.a[0], t.a[1], t.a[2], t.p[0], t.p[1], f.data());
-                else E += torsionTerm(xx.data(), t.a[0], t.a[1], t.a[2], t.a[3], (int)t.p[0], t.p[1], t.p[2], f.data());
+        const int nh = (int)flat.size();
+        // Precompute non-excluded partner lists and reusable force buffer so soft() does zero heap allocs or std::set lookups.
+        std::vector<char> isMob(nh, 0);
+        for (int o : oxts) isMob[o] = 1;
+        std::vector<std::vector<int>> fixedPartners(oxts.size()), mobPartners(oxts.size());
+        for (size_t k = 0; k < oxts.size(); k++) {
+            const int o = oxts[k];
+            fixedPartners[k].reserve((size_t)nh);
+            for (int j = 0; j < nh; j++) {
+                if (excl[k].count(j) || (isMob[j] && j < o)) continue;   // (two OXTs: the pair once)
+                if (isMob[j]) mobPartners[k].push_back(j);
+                else fixedPartners[k].push_back(j);
             }
-            std::set<int> mob(D.oxts->begin(), D.oxts->end());
+        }
+        std::vector<int> touched;
+        for (int o : oxts) touched.push_back(o);
+        for (const OT& t : ot) for (int a : t.a) touched.push_back(a);
+        std::sort(touched.begin(), touched.end());
+        touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+        struct SD { std::vector<OT>* ot; std::vector<int>* oxts; std::vector<std::vector<int>>* fixedPartners; std::vector<std::vector<int>>* mobPartners; std::vector<int>* touched; std::vector<double> f; };
+        SD sd{&ot, &oxts, &fixedPartners, &mobPartners, &touched, std::vector<double>((size_t)3 * nh, 0.0)};
+        auto soft = [](void* inst, const lbfgsfloatval_t* x, lbfgsfloatval_t* g, const int n, const lbfgsfloatval_t) -> lbfgsfloatval_t {
+            SD& D = *(SD*)inst;
+            double* f = D.f.data();
+            for (int a : *D.touched) { f[3 * a] = 0.0; f[3 * a + 1] = 0.0; f[3 * a + 2] = 0.0; }
+            double E = 0.0;
+            for (const OT& t : *D.ot) {
+                if (t.kind == 'B') {
+                    const double d0 = x[3 * t.a[0]] - x[3 * t.a[1]];
+                    const double d1 = x[3 * t.a[0] + 1] - x[3 * t.a[1] + 1];
+                    const double d2 = x[3 * t.a[0] + 2] - x[3 * t.a[1] + 2];
+                    const double r = std::sqrt(d0 * d0 + d1 * d1 + d2 * d2), dr = r - t.p[0];
+                    E += 0.5 * t.p[1] * dr * dr;
+                    const double c = t.p[1] * dr / r;
+                    f[3 * t.a[0]] -= c * d0; f[3 * t.a[0] + 1] -= c * d1; f[3 * t.a[0] + 2] -= c * d2;
+                    f[3 * t.a[1]] += c * d0; f[3 * t.a[1] + 1] += c * d1; f[3 * t.a[1] + 2] += c * d2;
+                }
+                else if (t.kind == 'A') E += angleTerm(x, t.a[0], t.a[1], t.a[2], t.p[0], t.p[1], f);
+                else E += torsionTerm(x, t.a[0], t.a[1], t.a[2], t.a[3], (int)t.p[0], t.p[1], t.p[2], f);
+            }
+            constexpr double inv0016 = 1.0 / 0.0016;
             for (size_t k = 0; k < D.oxts->size(); k++) {
                 const int o = (*D.oxts)[k];
-                for (int j = 0; j < D.n; j++) {
-                    if ((*D.excl)[k].count(j) || (mob.count(j) && j < o)) continue;   // (two OXTs: the pair once)
-                    double d[3], r2 = 0; for (int q = 0; q < 3; q++) { d[q] = xx[3 * o + q] - xx[3 * j + q]; r2 += d[q] * d[q]; }
-                    const double u = r2 * r2 / 0.0016, den = u + 1; E += 1.0 / den;
-                    const double dEdr2 = -1.0 / (den * den) * 2 * r2 / 0.0016;
-                    for (int q = 0; q < 3; q++) { f[3 * o + q] -= 2 * dEdr2 * d[q]; f[3 * j + q] += 2 * dEdr2 * d[q]; }
+                const double xo = x[3 * o], yo = x[3 * o + 1], zo = x[3 * o + 2];
+                double fxo = 0.0, fyo = 0.0, fzo = 0.0;
+                for (int j : (*D.fixedPartners)[k]) {
+                    const double d0 = xo - x[3 * j], d1 = yo - x[3 * j + 1], d2 = zo - x[3 * j + 2];
+                    const double r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                    const double u = r2 * r2 * inv0016, den = u + 1.0;
+                    const double invDen = 1.0 / den;
+                    E += invDen;
+                    const double c = 4.0 * (invDen * invDen) * r2 * inv0016;
+                    fxo += c * d0; fyo += c * d1; fzo += c * d2;
                 }
+                for (int j : (*D.mobPartners)[k]) {
+                    const double d0 = xo - x[3 * j], d1 = yo - x[3 * j + 1], d2 = zo - x[3 * j + 2];
+                    const double r2 = d0 * d0 + d1 * d1 + d2 * d2;
+                    const double u = r2 * r2 * inv0016, den = u + 1.0;
+                    const double invDen = 1.0 / den;
+                    E += invDen;
+                    const double c = 4.0 * (invDen * invDen) * r2 * inv0016;
+                    const double gx = c * d0, gy = c * d1, gz = c * d2;
+                    fxo += gx; fyo += gy; fzo += gz;
+                    f[3 * j] -= gx; f[3 * j + 1] -= gy; f[3 * j + 2] -= gz;
+                }
+                f[3 * o] += fxo; f[3 * o + 1] += fyo; f[3 * o + 2] += fzo;
             }
-            for (int i = 0; i < n; i++) g[i] = 0;
-            for (int o : *D.oxts) for (int q = 0; q < 3; q++) g[3 * o + q] = -f[3 * o + q];
+            std::fill(g, g + n, 0.0);
+            for (int o : *D.oxts) {
+                g[3 * o] = -f[3 * o]; g[3 * o + 1] = -f[3 * o + 1]; g[3 * o + 2] = -f[3 * o + 2];
+            }
             return E;
         };
         if (oxts.empty()) goto softDone;
@@ -171,7 +219,8 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
     auto hbondFrom = [&](int d, int c, int r) {   // does a hydrogen on d, along its bonds' sum, H-bond an acceptor of another residue
         double h[3], del[3] = {0, 0, 0}, n = 0;
         for (int o : bonded[d]) for (int m = 0; m < 3; m++) del[m] += X(d)[m] - X(o)[m];
-        for (int m = 0; m < 3; m++) n += del[m] * del[m]; n = std::sqrt(n);
+        for (int m = 0; m < 3; m++) n += del[m] * del[m];
+        n = std::sqrt(n);
         if (!(n > 0)) return false;
         for (int m = 0; m < 3; m++) h[m] = X(d)[m] + 0.1 * del[m] / n;
         for (int a : acc) {
@@ -217,7 +266,8 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
                     double d[3] = {0, 0, 0}, n = 0;
                     if (!bonded[old].empty()) { for (int o : bonded[old]) for (int m = 0; m < 3; m++) d[m] += X(old)[m] - X(o)[m]; }
                     else for (int m = 0; m < 3; m++) d[m] = U(rng);
-                    for (int m = 0; m < 3; m++) n += d[m] * d[m]; n = std::sqrt(n);
+                    for (int m = 0; m < 3; m++) n += d[m] * d[m];
+                    n = std::sqrt(n);
                     // If the bonds cancel, the usual three random offsets supply the direction.
                     if (n > 0 && std::isfinite(n)) for (int m = 0; m < 3; m++) d[m] *= 0.1 / n;
                     for (int m = 0; m < 3; m++) d[m] += 0.05 * U(rng);
