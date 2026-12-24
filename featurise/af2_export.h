@@ -310,6 +310,8 @@ struct Af2Export { Entries entries; std::vector<std::string> said; std::string s
 // already implies. Only those redundant edges may be omitted; absent backbone
 // atoms do not declare a break. Model numbering still preserves crop gaps.
 inline void checkAf2Bonds(const Expanded& request, const Json& job) {
+  if (!request.coordinationBonds.empty())
+    throw std::runtime_error("AlphaFold 2 takes no declared bond; this job has one");
   const auto* topology = job.get("_bondsAreTopology");
   if (!topology || topology->kind != Json::Bool || !topology->b) {
     if (!request.bonds.empty()) throw std::runtime_error("AlphaFold 2 takes no declared bond; this job has one");
