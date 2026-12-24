@@ -3,6 +3,8 @@
 // generated tables (amber99sb.inc, gen_amber99sb.py: every term OpenMM's createSystem makes, given per residue), and
 // a double-precision energy on the host (the reference the GPU's is held to).
 #pragma once
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -31,21 +33,189 @@ inline bool finiteCoordinates(const Atom& a) {
 
 inline std::string trim(const std::string& s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' '); return a == std::string::npos ? "" : s.substr(a, b - a + 1); }
 
+inline bool cifStartsWithCI(const std::string& s, const char* prefix) {
+    size_t n = 0;
+    while (prefix[n]) ++n;
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i)
+        if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)prefix[i])) return false;
+    return true;
+}
+
+inline bool cifEqCI(const std::string& s, const char* word) {
+    size_t n = 0;
+    while (word[n]) ++n;
+    return s.size() == n && cifStartsWithCI(s, word);
+}
+
+inline double parseFiniteNumber(const std::string& raw, const char* what) {
+    std::string t = trim(raw);
+    if (t.empty()) fail(std::string("missing ") + what);
+    char* end = nullptr;
+    errno = 0;
+    double v = std::strtod(t.c_str(), &end);
+    if (end == t.c_str() || *end != '\0' || errno == ERANGE || !std::isfinite(v))
+        fail(std::string("non-finite ") + what + ": " + t);
+    return v;
+}
+
+inline bool isCifText(const std::string& text) {
+    std::istringstream in(text);
+    std::string l;
+    while (std::getline(in, l)) {
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        size_t a = l.find_first_not_of(" \t");
+        if (a == std::string::npos || l[a] == '#') continue;
+        if (l.compare(0, 6, "ATOM  ") == 0 || l.compare(0, 6, "HETATM") == 0) return false;
+        size_t b = l.find_last_not_of(" \t");
+        std::string t = l.substr(a, b - a + 1);
+        if (cifStartsWithCI(t, "data_")) return true;
+        if (cifEqCI(t, "loop_") || (cifStartsWithCI(t, "loop_") && (t[5] == ' ' || t[5] == '\t' || t[5] == '#'))) return true;
+        if (cifStartsWithCI(t, "_atom_site.")) return true;
+    }
+    return false;
+}
+
+inline Structure readCif(const std::string& text) {
+    Structure s;
+    std::istringstream in(text);
+    std::string l;
+    std::vector<std::string> cols, curRow;
+    enum { SCAN, LOOP_COLS, LOOP_DATA } state = SCAN;
+    auto colOf = [&](const char* name) -> int {
+        for (size_t i = 0; i < cols.size(); ++i) if (cifEqCI(cols[i], name)) return (int)i;
+        return -1;
+    };
+    auto isLoopStop = [](const std::string& tok, bool quoted) {
+        if (quoted || tok.empty()) return false;
+        return tok[0] == '_' || cifEqCI(tok, "loop_") || cifEqCI(tok, "stop_") || cifEqCI(tok, "global_") ||
+               cifStartsWithCI(tok, "data_") || cifStartsWithCI(tok, "save_");
+    };
+    std::string lastChain = "\x01", lastRes;
+    int cGroup = -1, cAtom = -1, cElem = -1, cComp = -1, cChain = -1, cSeq = -1, cIns = -1, cX = -1, cY = -1, cZ = -1, cB = -1, cModel = -1;
+    std::string firstModel;
+    auto emitRow = [&](const std::vector<std::string>& row) {
+        if (cGroup >= 0 && row[cGroup] != "ATOM" && row[cGroup] != "HETATM") return;
+        if (cModel >= 0) {
+            if (firstModel.empty()) firstModel = row[cModel];
+            else if (row[cModel] != firstModel) return;
+        }
+        Atom a;
+        a.name = row[cAtom];
+        a.x[0] = parseFiniteNumber(row[cX], "mmCIF Cartn_x") * 0.1;
+        a.x[1] = parseFiniteNumber(row[cY], "mmCIF Cartn_y") * 0.1;
+        a.x[2] = parseFiniteNumber(row[cZ], "mmCIF Cartn_z") * 0.1;
+        a.bfactor = (cB >= 0 && row[cB] != "." && row[cB] != "?") ? parseFiniteNumber(row[cB], "mmCIF B_iso_or_equiv") : 0.0;
+        a.element = cElem >= 0 && row[cElem] != "." && row[cElem] != "?" ? row[cElem] : "";
+        if (a.element.empty()) { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element = std::string(1, c); break; } }
+        const std::string chain = row[cChain];
+        std::string ins = (cIns >= 0 && row[cIns] != "." && row[cIns] != "?") ? row[cIns] : " ";
+        char ridBuf[16];
+        snprintf(ridBuf, sizeof ridBuf, "%4s%c", row[cSeq].c_str(), ins.empty() ? ' ' : ins[0]);
+        const std::string rid = ridBuf;
+        const std::string rname = row[cComp];
+        if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
+        if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
+        s.chains.back().back().atoms.push_back(a);
+    };
+    bool done = false, inSemi = false;
+    std::string semiBuf;
+    auto feed = [&](const std::string& tok, bool quoted) {
+        if (done) return;
+        if (state == SCAN) {
+            if (!quoted && cifEqCI(tok, "loop_")) { state = LOOP_COLS; cols.clear(); }
+            return;
+        }
+        if (state == LOOP_COLS) {
+            if (!quoted && !tok.empty() && tok[0] == '_') { cols.push_back(tok); return; }
+            if (!quoted && cifEqCI(tok, "loop_")) { cols.clear(); return; }
+            if (cols.empty() || !cifStartsWithCI(cols[0], "_atom_site.")) {
+                state = SCAN; cols.clear();
+                return;
+            }
+            cGroup = colOf("_atom_site.group_PDB");
+            cAtom = colOf("_atom_site.auth_atom_id"); if (cAtom < 0) cAtom = colOf("_atom_site.label_atom_id");
+            cElem = colOf("_atom_site.type_symbol");
+            cComp = colOf("_atom_site.auth_comp_id"); if (cComp < 0) cComp = colOf("_atom_site.label_comp_id");
+            cChain = colOf("_atom_site.auth_asym_id"); if (cChain < 0) cChain = colOf("_atom_site.label_asym_id");
+            cSeq = colOf("_atom_site.auth_seq_id"); if (cSeq < 0) cSeq = colOf("_atom_site.label_seq_id");
+            cIns = colOf("_atom_site.pdbx_PDB_ins_code");
+            cX = colOf("_atom_site.Cartn_x"); cY = colOf("_atom_site.Cartn_y"); cZ = colOf("_atom_site.Cartn_z");
+            cB = colOf("_atom_site.B_iso_or_equiv");
+            cModel = colOf("_atom_site.pdbx_PDB_model_num");
+            if (cAtom < 0 || cComp < 0 || cChain < 0 || cSeq < 0 || cX < 0 || cY < 0 || cZ < 0)
+                fail("mmCIF _atom_site loop is missing required columns");
+            state = LOOP_DATA;
+            curRow.clear();
+        }
+        if (state == LOOP_DATA) {
+            if (isLoopStop(tok, quoted)) {
+                if (!curRow.empty()) fail("mmCIF _atom_site loop ended with an incomplete row");
+                done = true;
+                return;
+            }
+            curRow.push_back(tok);
+            if (curRow.size() == cols.size()) { emitRow(curRow); curRow.clear(); }
+        }
+    };
+    while (!done && std::getline(in, l)) {
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        size_t i = 0, n = l.size();
+        if (inSemi) {
+            if (!l.empty() && l[0] == ';') {
+                inSemi = false;
+                feed(semiBuf, true);
+                semiBuf.clear();
+                i = 1;
+            } else {
+                if (!semiBuf.empty()) semiBuf += '\n';
+                semiBuf += l;
+                continue;
+            }
+        } else if (!l.empty() && l[0] == ';') {
+            inSemi = true;
+            semiBuf = l.substr(1);
+            continue;
+        }
+        while (!done && i < n) {
+            while (i < n && (l[i] == ' ' || l[i] == '\t')) ++i;
+            if (i >= n || l[i] == '#') break;
+            if (l[i] == '\'' || l[i] == '"') {
+                char q = l[i++];
+                size_t start = i;
+                while (i < n && !(l[i] == q && (i + 1 == n || l[i + 1] == ' ' || l[i + 1] == '\t'))) ++i;
+                feed(l.substr(start, i - start), true);
+                if (i < n) ++i;
+            } else {
+                size_t start = i;
+                while (i < n && l[i] != ' ' && l[i] != '\t') ++i;
+                feed(l.substr(start, i - start), false);
+            }
+        }
+    }
+    if (inSemi) fail("mmCIF has an unterminated semicolon text field");
+    if (!done && state == LOOP_DATA && !curRow.empty())
+        fail("mmCIF _atom_site loop ended with an incomplete row");
+    return s;
+}
+
 inline Structure readPdb(const std::string& text) {
+    if (isCifText(text)) return readCif(text);
     Structure s; std::istringstream in(text); std::string l; std::string lastChain = "\x01", lastRes = "";
     bool seenModel = false;
     while (std::getline(in, l)) {
-        if (l.compare(0, 6, "MODEL ") == 0) {
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        if (l.compare(0, 6, "MODEL ") == 0 || l == "MODEL") {
             if (seenModel) throw std::runtime_error("multiple MODEL records: split the PDB before relaxation");
             seenModel = true;
         }
         if (l.compare(0, 4, "ATOM") != 0 && l.compare(0, 6, "HETATM") != 0) { if (l.compare(0, 3, "TER") == 0) lastChain = "\x01"; continue; }
         if (l.size() < 54) fail("a short ATOM record: " + l);
         Atom a; a.name = trim(l.substr(12, 4));
-        for (int k = 0; k < 3; k++) a.x[k] = std::stod(l.substr(30 + 8 * k, 8)) * 0.1;
+        for (int k = 0; k < 3; k++) a.x[k] = parseFiniteNumber(l.substr(30 + 8 * k, 8), "PDB coordinate") * 0.1;
         a.bfactor = l.size() >= 66 ? std::atof(l.substr(60, 6).c_str()) : 0;
         a.element = l.size() >= 78 ? trim(l.substr(76, 2)) : "";
-        if (a.element.empty()) { for (char c : a.name) if (isalpha(c)) { a.element = std::string(1, c); break; } }
+        if (a.element.empty()) { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element = std::string(1, c); break; } }
         const std::string chain = l.substr(21, 1), rid = l.substr(22, 5), rname = trim(l.substr(17, 3));
         if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
         if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
