@@ -332,7 +332,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     while (true) {
       size_t colon = sequence.find(':', at);
       std::string s = upper(sequence.substr(at, colon == std::string::npos ? std::string::npos : colon - at));
-      text += std::string(i ? "," : "") + "{\"protein\":{\"id\":\"" + std::string(1, (char)(65 + i)) + "\",\"sequence\":" + jsonQuote(s) + "}}";
+      text += std::string(i ? "," : "") + "{\"protein\":{\"id\":" + jsonQuote(bioemu2::chainLetterAt((int)i)) + ",\"sequence\":" + jsonQuote(s) + "}}";
       ++i;
       if (colon == std::string::npos) break;
       at = colon + 1;
@@ -427,7 +427,8 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   int maxMsa = bioemu2::MAX_SEQS;
   if (!args.option("max-msa").empty()) {
     double asked = lf::jsNumberOf(args.option("max-msa"));
-    if (!(asked >= 1) || asked != std::floor(asked)) throw std::runtime_error("BioEmu2 Max MSA " + args.option("max-msa") + ": want a whole number of rows");
+    if (!std::isfinite(asked) || !(asked >= 1) || asked > INT32_MAX || asked != std::floor(asked))
+      throw std::runtime_error("BioEmu2 Max MSA " + args.option("max-msa") + ": want a whole number of rows");
     maxMsa = (int)asked;
   }
   bioemu2::Features F = bioemu2::featurise(job, ccd, mode, contactsPath.empty() ? nullptr : &contacts, smiles, maxMsa);
@@ -455,9 +456,19 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   }
 
   std::string propagateFrom = args.option("propagate-from");
-  double propagationSteps = std::strtod(args.option("propagation-steps", "1").c_str(), nullptr);
+  double propagationSteps = 1.0;
+  if (!args.option("propagation-steps").empty()) {
+    const std::string raw = args.option("propagation-steps");
+    propagationSteps = lf::jsNumberOf(raw);
+    if (!std::isfinite(propagationSteps) || propagationSteps < 1 || propagationSteps > INT32_MAX || propagationSteps != std::floor(propagationSteps))
+      throw std::runtime_error("BioEmu2 --propagation-steps=" + raw + ": want a whole number >= 1");
+  }
   std::vector<float> x0;
   if (!propagateFrom.empty()) {
+    const std::string rawLag = args.option("lag-ns", "1");
+    const double lagNs = lf::jsNumberOf(rawLag);
+    if (!std::isfinite(lagNs) || !(lagNs > 0))
+      throw std::runtime_error("BioEmu2 --lag-ns=" + rawLag + ": want a positive finite number");
     static const std::string PROPAGATE_CHAINS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     std::map<std::string, std::string> letterOf;
     for (size_t c = 0; c < job.chains.size(); ++c)
@@ -465,7 +476,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
           ? job.chains[c].id : std::string(1, PROPAGATE_CHAINS[c % PROPAGATE_CHAINS.size()]);
     std::vector<float> flat = propagationFrame(propagateFrom, F, outputResidue, letterOf);
     std::vector<double> asDoubles(flat.begin(), flat.end());
-    bioemu2::addPropagation(F, asDoubles, std::strtod(args.option("lag-ns", "1").c_str(), nullptr));
+    bioemu2::addPropagation(F, asDoubles, lagNs);
     // Even finite float inputs at opposite extremes can overflow when centred.
     for (float v : F.floats.at("coords_cond"))
       if (!std::isfinite(v)) throw std::runtime_error(propagateFrom + " has overflowing centred coordinates");

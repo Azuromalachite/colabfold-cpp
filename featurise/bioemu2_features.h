@@ -4,6 +4,8 @@
 // Float32Array, and jsmath's V8 atan where it calls Math.atan.
 #pragma once
 #include <algorithm>
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -252,6 +254,7 @@ inline std::string chainLetterAt(int index) {
 // (XL-<name>) and two declared bonds as in shared/bioemu2/featurise.js crosslinkChains.
 inline void crosslinkChains(const Json* crosslinks, Job& job) {
   if (Json::absent(crosslinks)) return;
+  if (!crosslinks->isArray()) throw std::runtime_error("BioEmu2: crosslinks must be a list");
   static const std::map<char, std::string> three = {{'A', "ALA"}, {'R', "ARG"}, {'N', "ASN"}, {'D', "ASP"},
     {'C', "CYS"}, {'Q', "GLN"}, {'E', "GLU"}, {'G', "GLY"}, {'H', "HIS"}, {'I', "ILE"}, {'L', "LEU"}, {'K', "LYS"},
     {'M', "MET"}, {'F', "PHE"}, {'P', "PRO"}, {'S', "SER"}, {'T', "THR"}, {'W', "TRP"}, {'Y', "TYR"}, {'V', "VAL"}};
@@ -269,20 +272,24 @@ inline void crosslinkChains(const Json* crosslinks, Job& job) {
   int next = 0;
   for (size_t index = 0; index < crosslinks->a.size(); ++index) {
     const Json& entry = crosslinks->a[index];
+    if (!entry.isObject())
+      throw std::runtime_error("BioEmu2: crosslinks[" + std::to_string(index) + "] must be an object");
     const Json* nameJson = entry.get("name");
-    std::string name = Json::absent(nameJson) ? std::string() : nameJson->s;
+    std::string name = (Json::absent(nameJson) || !nameJson->isString()) ? std::string() : nameJson->s;
     const CrosslinkerEntry* xl = crosslinker(name);
     if (xl == nullptr) throw std::runtime_error("BioEmu2: crosslinks[" + std::to_string(index) + "]: unknown crosslinker " + name);
     const Json* pairs = entry.get("residue_pairs");
     if (Json::absent(pairs)) continue;
+    if (!pairs->isArray()) throw std::runtime_error("BioEmu2: crosslinks[" + std::to_string(index) + "].residue_pairs must be a list");
     for (size_t p = 0; p < pairs->a.size(); ++p) {
       const auto& pair = pairs->a[p];
       const auto at = "crosslinks[" + std::to_string(index) + "].residue_pairs[" + std::to_string(p) + "]";
       // Validate both keys before filtering, but only resolve attachment atoms for retained pairs.
-      if (pair.a.size() != 2) throw std::runtime_error(at + ": expected [[chain, residue], [chain, residue]]");
+      if (!pair.isArray() || pair.a.size() != 2) throw std::runtime_error(at + ": expected [[chain, residue], [chain, residue]]");
       auto anchor = [&](const Json& raw) -> Anchor {
+        if (!raw.isArray()) throw std::runtime_error(at + ": expected [[chain, residue], [chain, residue]]");
         const auto& end = raw.a;
-        if (end.size() != 2 || !end[1].isNumber() || !jsIsInteger(end[1].n) || end[1].n < 1 || end[1].n > INT32_MAX)
+        if (end.size() != 2 || !end[0].isString() || !end[1].isNumber() || !jsIsInteger(end[1].n) || end[1].n < 1 || end[1].n > INT32_MAX)
           throw std::runtime_error(at + ": expected [[chain, residue], [chain, residue]]");
         if (!asymOfId.count(end[0].s)) throw std::runtime_error(at + ": no chain \"" + end[0].s + "\" in this job");
         return {end[0].s, (int)end[1].n};
@@ -429,18 +436,29 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
     for (auto& m : c->modifications) if (m.position == r) return true;
     return false;
   };
-  if (!Json::absent(bonds))
+  if (!Json::absent(bonds)) {
+    if (!bonds->isArray()) throw std::runtime_error("bondedAtomPairs must be a list");
     for (size_t i = 0; i < bonds->a.size(); ++i) {
-      auto end = [](const Json& p) { return AtomRef{p.a.at(0).s, (int)p.a.at(1).n, p.a.at(2).s}; };
-      const AtomRef a = end(bonds->a[i].a.at(0)), b = end(bonds->a[i].a.at(1));
+      const std::string where = "bondedAtomPairs[" + std::to_string(i) + "]";
+      if (!bonds->a[i].isArray() || bonds->a[i].a.size() != 2)
+        throw std::runtime_error(where + ": a bond is two atoms");
+      auto end = [&](const Json& p, const char* which) {
+        if (!p.isArray() || p.a.size() != 3 || !p.a[0].isString() || !p.a[2].isString())
+          throw std::runtime_error(where + " " + which + ": an atom is [chain, residue, atom]");
+        const Json& r = p.a[1];
+        if (!r.isNumber() || !jsIsInteger(r.n) || r.n < 1 || r.n > INT32_MAX)
+          throw std::runtime_error(where + " " + which + ": residue " + jsString(&r) + " is not a position");
+        return AtomRef{p.a[0].s, (int)r.n, p.a[2].s};
+      };
+      const AtomRef a = end(bonds->a[i].a[0], "from"), b = end(bonds->a[i].a[1], "to");
       // (a ligand chain has as many residues as components - AlphaFold 3's "Invalid residue ID(s) in bond", the
       // sentence job.h's jobFromJson gives every other family)
       for (const auto& [e, which] : {std::pair<const AtomRef*, const char*>{&a, "from"}, {&b, "to"}}) {
         const Chain* c = chainNamed(e->chain);
         if (c == nullptr || c->kind != "ligand") continue;
         const int residues = c->hasSmiles ? 1 : (int)c->ccdCodes.size();
-        if (e->residue > residues)
-          throw std::runtime_error("bondedAtomPairs[" + std::to_string(i) + "] " + which + ": Invalid residue ID(s) in bond - ligand "
+        if (e->residue < 1 || e->residue > residues)
+          throw std::runtime_error(where + " " + which + ": Invalid residue ID(s) in bond - ligand "
                                    + e->chain + " has " + std::to_string(residues) + " residue" + (residues == 1 ? "" : "s")
                                    + ", not " + std::to_string(e->residue));
       }
@@ -452,6 +470,7 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
                                modified(c, b.residue), a.residue, a.atom, b.residue, b.atom)) continue;
       (!Json::absent(types) && types->a.at(i).s == "metalc" ? job.coordination : job.bonds).push_back({a, b});
     }
+  }
   crosslinkChains(json.get("crosslinks"), job);
   return job;
 }
@@ -621,7 +640,16 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     }
   }
   for (int c = 0; c < nChains; ++c) {
-    if (msas.count(c)) continue;
+    const size_t expected = info[c].residues.size();
+    if (msas.count(c)) {
+      for (size_t rowIdx = 0; rowIdx < msas[c].size(); ++rowIdx) {
+        if (msas[c][rowIdx].res.size() != expected)
+          throw std::runtime_error("BioEmu2: MSA row " + std::to_string(rowIdx) + " of chain " + info[c].chain.id +
+                                   " has length " + std::to_string(msas[c][rowIdx].res.size()) +
+                                   ", expected " + std::to_string(expected));
+      }
+      continue;
+    }
     Row r;
     for (auto& res : info[c].residues) r.res.push_back(res.restype);
     msas[c] = {r};
@@ -721,23 +749,38 @@ inline void contactFeatures(Features& F, const std::vector<Contact>& contacts, c
 
 // parseContacts
 inline std::vector<Contact> parseContacts(const Json& raw) {
+  if (!raw.isArray()) throw std::runtime_error("contacts JSON must be a list");
   std::vector<Contact> out;
   for (auto& c : raw.a) {
+    if (!c.isObject()) throw std::runtime_error("each contact must be an object");
     for (auto& [k, v] : c.o)
       if (k != "token1" && k != "token2" && k != "max_distance") throw std::runtime_error("unknown contact field(s) " + k);
     auto token = [](const Json* t) {
-      if (t == nullptr) throw std::runtime_error("a contact needs token1 and token2");
+      if (t == nullptr || !t->isObject()) throw std::runtime_error("a contact needs token1 and token2 objects");
       for (auto& [k, v] : t->o)
         if (k != "asym_id" && k != "res_id" && k != "atom_name") throw std::runtime_error("unknown contact token field(s) in " + k);
-      bool hasAtom = !Json::absent(t->get("atom_name"));
-      bool hasRes = t->get("res_id") != nullptr;
+      const Json* atomField = t->get("atom_name");
+      bool hasAtom = !Json::absent(atomField);
+      if (hasAtom && !atomField->isString()) throw std::runtime_error("atom_name must be a string");
+      const Json* resField = t->get("res_id");
+      bool hasRes = resField != nullptr;
       if (!hasAtom && !hasRes) throw std::runtime_error("res_id must be explicitly set when atom_name is None");
-      int resId = Json::absent(t->get("res_id")) ? 1 : (int)t->get("res_id")->n;
-      if (resId < 1) throw std::runtime_error("res_id is 1-based");
-      if (Json::absent(t->get("asym_id"))) throw std::runtime_error("a contact token needs an asym_id");
-      return ContactToken{t->get("asym_id")->s, resId, hasAtom, hasAtom ? t->get("atom_name")->s : ""};
+      int resId = 1;
+      if (!Json::absent(resField)) {
+        if (!resField->isNumber() || !jsIsInteger(resField->n) || resField->n < 1 || resField->n > INT32_MAX)
+          throw std::runtime_error("res_id must be a positive 32-bit integer");
+        resId = (int)resField->n;
+      }
+      const Json* asymField = t->get("asym_id");
+      if (Json::absent(asymField) || !asymField->isString()) throw std::runtime_error("a contact token needs a string asym_id");
+      return ContactToken{asymField->s, resId, hasAtom, hasAtom ? atomField->s : ""};
     };
-    double d = Json::absent(c.get("max_distance")) ? 6.0 : c.get("max_distance")->n;
+    double d = 6.0;
+    if (const Json* dist = c.get("max_distance"); !Json::absent(dist)) {
+      if (!dist->isNumber() || !std::isfinite(dist->n))
+        throw std::runtime_error("max_distance must be a finite number");
+      d = dist->n;
+    }
     if (!(d >= 4.0 && d <= 20.0)) throw std::runtime_error("max_distance is outside [4, 20] A, the range BioEmu2 was trained on");
     out.push_back({token(c.get("token1")), token(c.get("token2")), d});
   }
@@ -925,14 +968,29 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
 
 // addPropagation: the frame centred, dt in ps (a float32, as Math.fround), and the flag
 inline void addPropagation(Features& F, const std::vector<double>& x0, double lagNs) {
+  auto checkF32 = [](double v, const char* msg) -> float {
+    if (!std::isfinite(v) || std::fabs(v) > (double)FLT_MAX) throw std::runtime_error(msg);
+    return (float)v;
+  };
   if (!(lagNs > 0 && std::isfinite(lagNs))) throw std::runtime_error("the lag must be finite and positive");
-  int n = (int)x0.size() / 3;
+  const float dt = checkF32(lagNs * 1000.0, "the lag in ps must fit in a finite float32");
+  if (F.atoms < 0 || F.atomsPadded < 0 || F.atoms > F.atomsPadded)
+    throw std::runtime_error("BioEmu2 propagation: invalid system atom counts");
+  if (x0.size() % 3 != 0)
+    throw std::runtime_error("BioEmu2 propagation: coordinate array length must be a multiple of 3");
+  const size_t n = x0.size() / 3;
+  if (n != (size_t)F.atoms)
+    throw std::runtime_error("BioEmu2 propagation: frame has " + std::to_string(n) +
+                             " atoms, expected " + std::to_string(F.atoms));
+  for (double c : x0) (void)checkF32(c, "propagation coordinate must be a finite float32");
   double mean[3] = {0, 0, 0};
-  for (int a = 0; a < 3; ++a) { double s = 0; for (int i = 0; i < n; ++i) s += x0[i * 3 + a]; mean[a] = s / n; }
+  if (n > 0) for (int a = 0; a < 3; ++a) { double s = 0; for (size_t i = 0; i < n; ++i) s += x0[i * 3 + a]; mean[a] = s / (double)n; }
   std::vector<float> cond((size_t)F.atomsPadded * 3, 0.f);
-  for (int i = 0; i < n; ++i) for (int a = 0; a < 3; ++a) cond[i * 3 + a] = (float)(x0[i * 3 + a] - mean[a]);
+  for (size_t i = 0; i < n; ++i)
+    for (int a = 0; a < 3; ++a)
+      cond[i * 3 + a] = checkF32(x0[i * 3 + a] - mean[a], "propagation centred coordinate overflow: must be a finite float32");
   F.floats["coords_cond"] = cond;
-  F.dt = (double)(float)(lagNs * 1000);
+  F.dt = (double)dt;
   F.isDynamicsConditioned = 1;
 }
 
