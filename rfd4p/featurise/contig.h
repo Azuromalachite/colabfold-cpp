@@ -38,7 +38,19 @@ inline int suffixChainType(char c) {
   }
 }
 
+inline bool parseContigInt(const string& s, int lo, int hi, int& out) {
+  if (s.empty()) return false;
+  for (const char c : s) if (!isdigit((unsigned char)c)) return false;
+  errno = 0;
+  char* end = nullptr;
+  const long long v = strtoll(s.c_str(), &end, 10);
+  if (errno == ERANGE || end != s.c_str() + s.size() || v < lo || v > hi) return false;
+  out = (int)v;
+  return true;
+}
+
 inline void parseLengthAndSuffix(const string& body, const string& token, Token& out) {
+  constexpr int MAX_SEG_LEN = 100000;
   string b = body;
   if (!b.empty()) {
     const int ct = suffixChainType(b.back());
@@ -50,18 +62,7 @@ inline void parseLengthAndSuffix(const string& body, const string& token, Token&
   }
   const size_t dash = b.find('-');
   auto parseBound = [&](const string& s, int& dst) {
-    if (s.empty()) {
-      fprintf(stderr, "Malformed expandable-segment token: %s\n", token.c_str());
-      exit(1);
-    }
-    for (const char c : s) {
-      if (!isdigit((unsigned char)c)) {
-        fprintf(stderr, "Malformed expandable-segment token: %s\n", token.c_str());
-        exit(1);
-      }
-    }
-    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), dst);
-    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+    if (!parseContigInt(s, 0, MAX_SEG_LEN, dst)) {
       fprintf(stderr, "Malformed expandable-segment token: %s\n", token.c_str());
       exit(1);
     }
@@ -104,31 +105,17 @@ inline Token parseToken(const string& tok) {
     out.chainId = tok.substr(0, i);
     const size_t dash = tok.find('-', i);
     const string startStr = tok.substr(i, dash == string::npos ? string::npos : dash - i);
-    if (startStr.empty()) {
+    if (!parseContigInt(startStr, 0, INT32_MAX, out.start)) {
       fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
       exit(1);
     }
-    for (const char c : startStr) {
-      if (!isdigit((unsigned char)c)) {
-        fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
-        exit(1);
-      }
-    }
-    out.start = atoi(startStr.c_str());
     out.end = out.start;
     if (dash != string::npos) {
       const string endStr = tok.substr(dash + 1);
-      if (endStr.empty()) {
+      if (!parseContigInt(endStr, 0, INT32_MAX, out.end)) {
         fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
         exit(1);
       }
-      for (const char c : endStr) {
-        if (!isdigit((unsigned char)c)) {
-          fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
-          exit(1);
-        }
-      }
-      out.end = atoi(endStr.c_str());
     }
     if (out.end < out.start) {
       fprintf(stderr, "Preserved segment %s has end < start (%d < %d).\n", tok.c_str(), out.end,
