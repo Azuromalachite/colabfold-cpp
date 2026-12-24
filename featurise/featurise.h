@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "helico_entities.h"
@@ -1608,19 +1609,50 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     }
     return profileDepth;
   };
+  std::vector<int> tokenDepth(tokens, 0);
+  int maxTokenDepth = 0;
   for (int t = 0; t < tokens; ++t) {
     if (ownProfile(t)) continue;
-    int depth = depthOf(t);
-    // counted, then divided once, as AF3's compute_msa_profile counts (a float add of 1/depth a row drifts by ~1e-4 at
-    // depth 10k); the deletion sum likewise
-    std::vector<long> counts(RESTYPES, 0); double deletions = 0;
-    for (int row = 0; row < depth; ++row) {
-      int code = codeAt(row, t);
-      if (code >= 0 && code < RESTYPES) ++counts[code];
-      deletions += deletionAt(row, t);
+    tokenDepth[t] = depthOf(t);
+    if (tokenDepth[t] > maxTokenDepth) maxTokenDepth = tokenDepth[t];
+  }
+  // Row-major profile and deletion accumulation: identical row order (0..depth-1) per token, sequential memory reads.
+  std::vector<long> allCounts((size_t)tokens * RESTYPES, 0);
+  std::vector<double> allDel((size_t)tokens, 0.0);
+  if (!useProfileRows) {
+    for (int row = 0; row < maxTokenDepth; ++row) {
+      const size_t base = (size_t)(unpairedFrom + row) * tokens;
+      const int8_t* mRow = b.msa.data() + base;
+      const uint8_t* dRow = b.deletionMatrix.data() + base;
+      for (int t = 0; t < tokens; ++t) {
+        if (row >= tokenDepth[t]) continue;
+        const int code = mRow[t];
+        if (code >= 0 && code < RESTYPES) ++allCounts[(size_t)t * RESTYPES + code];
+        allDel[t] += dRow[t];
+      }
     }
+  } else {
+    const int pMsaSize = (int)o.profileMsa.size();
+    const int pDelSize = (int)o.profileDeletionMatrix.size();
+    for (int row = 0; row < maxTokenDepth; ++row) {
+      const int* pRow = row < pMsaSize ? o.profileMsa[row].data() : nullptr;
+      const float* dRow = row < pDelSize ? o.profileDeletionMatrix[row].data() : nullptr;
+      const int dRowLen = row < pDelSize ? (int)o.profileDeletionMatrix[row].size() : 0;
+      for (int t = 0; t < tokens; ++t) {
+        if (row >= tokenDepth[t]) continue;
+        const int col = msaColumnOfToken[t];
+        const int code = col < 0 ? MSA_GAP : (!pRow ? -1 : (unknownEverywhere[t] ? queryRow[t] : pRow[col]));
+        if (code >= 0 && code < RESTYPES) ++allCounts[(size_t)t * RESTYPES + code];
+        if (col >= 0 && col < dRowLen) allDel[t] += dRow[col];
+      }
+    }
+  }
+  for (int t = 0; t < tokens; ++t) {
+    if (ownProfile(t)) continue;
+    const int depth = tokenDepth[t];
+    const long* counts = allCounts.data() + (size_t)t * RESTYPES;
     for (int k = 0; k < RESTYPES; ++k) if (counts[k]) b.profile[(size_t)t * RESTYPES + k] = (float)((double)counts[k] / depth);
-    b.deletionMean[t] = (float)(deletions / depth);
+    b.deletionMean[t] = (float)(allDel[t] / depth);
   }
   for (int t = 0; t < tokens; ++t) if (ownProfile(t)) b.profile[(size_t)t * RESTYPES + queryRow[t]] = 1;
   if (o.ligandMsaUnk)   // (a ligand's profile UNK's one-hot: featurise.js)
@@ -1631,32 +1663,75 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   // boltz2's profile and deletion mean over every distinct row, keyed on the protein columns (featurise.js)
   if (o.profileOverAllRows) {
     std::vector<int> proteinTokens;
+    proteinTokens.reserve((size_t)polymerTokens);
     for (int t = 0; t < polymerTokens; ++t) if (!nucleicToken[t]) proteinTokens.push_back(t);
-    std::set<std::vector<int>> seen;
-    std::vector<int> rows;
     // (the query as its alignments spell it is seen from row 1 on: a block's copy of it is no row - featurise.js)
-    std::vector<int> letters;
+    std::vector<int8_t> letters;
+    letters.reserve(proteinTokens.size());
     for (int t : proteinTokens)
-      letters.push_back(b.residueOfToken[t] >= 0 ? parentAatype(residues[b.residueOfToken[t]].kind, residues[b.residueOfToken[t]].code)
-                                                 : b.msa[t]);
+      letters.push_back((int8_t)(b.residueOfToken[t] >= 0 ? parentAatype(residues[b.residueOfToken[t]].kind, residues[b.residueOfToken[t]].code)
+                                                          : b.msa[t]));
+    // Key -1 refers to `letters`, key >= 0 refers to row `key` of `b.msa` projected onto `proteinTokens`.
+    struct ProtRowHash {
+      const int8_t* msa; int tokens; const std::vector<int>* ptok; const std::vector<int8_t>* letters;
+      size_t operator()(int r) const {
+        uint64_t h = 14695981039346656037ULL;
+        if (r < 0) {
+          for (int8_t v : *letters) { h ^= (uint8_t)v; h *= 1099511628211ULL; }
+        } else {
+          const int8_t* row = msa + (size_t)r * tokens;
+          for (int t : *ptok) { h ^= (uint8_t)row[t]; h *= 1099511628211ULL; }
+        }
+        return (size_t)h;
+      }
+    };
+    struct ProtRowEq {
+      const int8_t* msa; int tokens; const std::vector<int>* ptok; const std::vector<int8_t>* letters;
+      bool operator()(int a, int b2) const {
+        const size_t n = ptok->size();
+        const int* pts = ptok->data();
+        if (a < 0 && b2 < 0) return true;
+        if (a < 0) {
+          const int8_t* rb = msa + (size_t)b2 * tokens;
+          for (size_t i = 0; i < n; ++i) if ((*letters)[i] != rb[pts[i]]) return false;
+          return true;
+        }
+        if (b2 < 0) {
+          const int8_t* ra = msa + (size_t)a * tokens;
+          for (size_t i = 0; i < n; ++i) if (ra[pts[i]] != (*letters)[i]) return false;
+          return true;
+        }
+        const int8_t* ra = msa + (size_t)a * tokens;
+        const int8_t* rb = msa + (size_t)b2 * tokens;
+        for (size_t i = 0; i < n; ++i) if (ra[pts[i]] != rb[pts[i]]) return false;
+        return true;
+      }
+    };
+    std::unordered_set<int, ProtRowHash, ProtRowEq> seen((size_t)sequences + 1,
+        ProtRowHash{b.msa.data(), tokens, &proteinTokens, &letters},
+        ProtRowEq{b.msa.data(), tokens, &proteinTokens, &letters});
+    std::vector<int> rows;
+    rows.reserve((size_t)sequences);
     for (int row = 0; row < sequences; ++row) {
-      std::vector<int> key;
-      for (int t : proteinTokens) key.push_back(b.msa[(size_t)row * tokens + t]);
-      if (row == 1) seen.insert(letters);
-      if (!seen.insert(key).second) continue;
+      if (row == 1) seen.insert(-1);
+      if (!seen.insert(row).second) continue;
       rows.push_back(row);
     }
     std::fill(b.profile.begin(), b.profile.end(), 0.f);
     std::fill(b.deletionMean.begin(), b.deletionMean.end(), 0.f);
-    for (int row : rows)
+    const double invRows = 1.0 / (double)rows.size();
+    for (int row : rows) {
+      const int8_t* mRow = b.msa.data() + (size_t)row * tokens;
+      const uint8_t* dRow = b.deletionMatrix.data() + (size_t)row * tokens;
       for (int t = 0; t < tokens; ++t) {
-        int code = b.msa[(size_t)row * tokens + t];
+        int code = mRow[t];
         if (code >= 0 && code < RESTYPES) {
           float& p = b.profile[(size_t)t * RESTYPES + code];
-          p = (float)((double)p + 1.0 / (double)rows.size());
+          p = (float)((double)p + invRows);
         }
-        b.deletionMean[t] = (float)((double)b.deletionMean[t] + b.deletionMatrix[(size_t)row * tokens + t] / (double)rows.size());
+        b.deletionMean[t] = (float)((double)b.deletionMean[t] + dRow[t] / (double)rows.size());
       }
+    }
   }
   // a self-MSA is the query once, for the dedupeSelfMsa families: every row the query, one row (featurise.js)
   if (o.queryOnce && sequences > 1) {

@@ -19,10 +19,15 @@
 // (shared/af3/featurise/chai-msa.js) still builds AF3's pool for chai-1, so the two featurisers part here.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "featurise.h"
@@ -101,15 +106,32 @@ inline std::vector<long> npArgsortQuick(const std::vector<int>& v) {
 // Bio.SeqIO's fasta records: a header line, its sequence the following lines joined with their whitespace removed
 inline std::vector<std::pair<std::string, std::string>> chaiFasta(const std::string& text) {
   std::vector<std::pair<std::string, std::string>> out;
+  const char* data = text.data();
+  const size_t total = text.size();
   size_t at = 0;
   bool open = false;
-  while (at <= text.size()) {
-    size_t end = text.find('\n', at);
-    if (end == std::string::npos) end = text.size();
-    std::string line = text.substr(at, end - at);
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (!line.empty() && line[0] == '>') { out.push_back({line.substr(1), ""}); open = true; }
-    else if (open) for (char ch : line) if (!std::isspace((unsigned char)ch)) out.back().second += ch;
+  while (at <= total) {
+    const void* nl = at < total ? std::memchr(data + at, '\n', total - at) : nullptr;
+    size_t end = nl ? (size_t)((const char*)nl - data) : total;
+    size_t len = end - at;
+    if (len > 0 && data[at + len - 1] == '\r') --len;
+    if (len > 0 && data[at] == '>') {
+      out.emplace_back(std::string(data + at + 1, len - 1), std::string());
+      open = true;
+    } else if (open && len > 0) {
+      std::string& dst = out.back().second;
+      bool hasWs = false;
+      for (size_t k = 0; k < len; ++k) if (detail::isWsChar((unsigned char)data[at + k])) { hasWs = true; break; }
+      if (!hasWs) {
+        dst.append(data + at, len);
+      } else {
+        dst.reserve(dst.size() + len);
+        for (size_t k = 0; k < len; ++k) {
+          char ch = data[at + k];
+          if (!detail::isWsChar((unsigned char)ch)) dst.push_back(ch);
+        }
+      }
+    }
     at = end + 1;
   }
   return out;
@@ -128,9 +150,12 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
                                                 const std::vector<int>& chainIds, bool keepGapRows = false) {
   std::vector<std::string> out(lengths.size());
   auto recs = chaiFasta(text);
+  for (size_t k = 0; k < lengths.size(); ++k) out[k].reserve(recs.size() * ((size_t)lengths[k] + 32));
+  std::vector<std::string> piece(lengths.size());
+  std::string pending;
   for (size_t r = 0; r < recs.size(); ++r) {
-    std::vector<std::string> piece(lengths.size());
-    std::string pending;
+    for (auto& p : piece) p.clear();
+    pending.clear();
     size_t chain = 0; int column = 0;
     for (char ch : recs[r].second) {
       if ((ch >= 'A' && ch <= 'Z') || ch == '-') {
@@ -141,9 +166,13 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
     if (!piece.empty()) piece.back() += pending;
     for (size_t k = 0; k < lengths.size(); ++k) {
       bool gaps = true;
-      for (char ch : piece[k]) if (ch != '-' && !(ch >= 'a' && ch <= 'z')) gaps = false;
+      for (char ch : piece[k]) if (ch != '-' && !(ch >= 'a' && ch <= 'z')) { gaps = false; break; }
       if (r > 0 && gaps && !keepGapRows) continue;
-      out[k] += ">" + chaiChainHeader(recs[r].first, chainIds[k]) + "\n" + piece[k] + "\n";
+      out[k] += '>';
+      out[k] += chaiChainHeader(recs[r].first, chainIds[k]);
+      out[k] += '\n';
+      out[k] += piece[k];
+      out[k] += '\n';
     }
   }
   return out;
@@ -152,9 +181,10 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
 // the a3m route: one file, its first record the query and the rest `source`, no key (insert_keys_for_sources
 // "uniprot" keys a uniprot file only)
 inline std::vector<ChaiTableRow> chaiA3mTable(const std::string& a3m, const std::string& source = "uniref90") {
-  std::vector<ChaiTableRow> t;
   auto recs = chaiFasta(a3m);
-  for (size_t i = 0; i < recs.size(); ++i) t.push_back({recs[i].second, i == 0 ? "query" : source, ""});
+  std::vector<ChaiTableRow> t;
+  t.reserve(recs.size());
+  for (size_t i = 0; i < recs.size(); ++i) t.push_back({std::move(recs[i].second), i == 0 ? "query" : source, ""});
   return t;
 }
 // the ColabFold-server route (colabfold.py): the paired rows that are not all gaps, keyed by their index in the
@@ -162,23 +192,23 @@ inline std::vector<ChaiTableRow> chaiA3mTable(const std::string& a3m, const std:
 // uniref90 for a UniRef header, else bfd_uniclust; the first row named query whatever it is (with no paired rows
 // that is the first HIT - chai-lab 0.6.1 drops the query of a single-protein job, and so does this)
 inline std::vector<ChaiTableRow> chaiServerTable(const std::string& paired, const std::string& unpaired) {
-  std::vector<std::pair<std::string, std::string>> rows;   // header, sequence
-  std::vector<std::string> keys;
-  std::set<std::string> pairedSeqs;
   auto P = chaiFasta(paired);
+  auto U = chaiFasta(unpaired);
+  std::vector<ChaiTableRow> t;
+  t.reserve(P.size() + U.size());
+  std::unordered_set<std::string_view> pairedSeqs;
+  pairedSeqs.reserve(P.size());
   for (size_t i = 0; i < P.size(); ++i) {
     if (chaiAllGap(P[i].second)) continue;
-    rows.push_back(P[i]); keys.push_back(std::to_string(i)); pairedSeqs.insert(P[i].second);
+    pairedSeqs.emplace(P[i].second);
+    const char* src = t.empty() ? "query" : (P[i].first.rfind("UniRef", 0) == 0 ? "uniref90" : "bfd_uniclust");
+    t.push_back({P[i].second, src, std::to_string(i)});
   }
-  auto U = chaiFasta(unpaired);
   for (size_t i = 1; i < U.size(); ++i) {
     if (chaiAllGap(U[i].second) || pairedSeqs.count(U[i].second)) continue;
-    rows.push_back(U[i]); keys.push_back("");
+    const char* src = t.empty() ? "query" : (U[i].first.rfind("UniRef", 0) == 0 ? "uniref90" : "bfd_uniclust");
+    t.push_back({std::move(U[i].second), src, ""});
   }
-  std::vector<ChaiTableRow> t;
-  for (size_t i = 0; i < rows.size(); ++i)
-    t.push_back({rows[i].second, i == 0 ? "query" : rows[i].first.rfind("UniRef", 0) == 0 ? "uniref90" : "bfd_uniclust",
-                 keys[i]});
   return t;
 }
 
@@ -235,88 +265,150 @@ inline ChaiJoined chaiJoin(const std::vector<ChaiContext>& chains, const std::ve
   const long FULL_DEPTH = 16384, MAX_PAIRED = 8192;
   // prepair_ukey: (key, rank among the chain's rows with that key by edit distance to its query) -> row
   using Ukey = std::pair<int, int>;
+  struct UkeyHash {
+    size_t operator()(const Ukey& u) const {
+      uint64_t x = ((uint64_t)(uint32_t)u.first << 32) ^ (uint32_t)u.second;
+      x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL; x ^= x >> 27; x *= 0x94d049bb133111ebULL; x ^= x >> 31;
+      return (size_t)x;
+    }
+  };
   const Ukey QUERY{-999, -999};
-  std::vector<std::map<Ukey, int>> ukeys(chains.size());
+  std::vector<std::unordered_map<Ukey, int, UkeyHash>> ukeys(chains.size());
   std::vector<std::vector<Ukey>> order(chains.size());
   for (size_t c = 0; c < chains.size(); ++c) {
     const ChaiContext& m = chains[c];
-    std::map<int, std::vector<std::pair<int, int>>> byKey;   // key -> (edit distance, row)
+    std::unordered_map<int, std::vector<std::pair<int, int>>> byKey;   // key -> (edit distance, row)
+    byKey.reserve((size_t)m.depth);
+    const int* qRow = m.tokens.data();
     for (int r = 1; r < m.depth; ++r) {
       int edits = 0;
-      for (int k = 0; k < m.width; ++k) edits += m.tokens[(size_t)r * m.width + k] != m.tokens[k];
+      const int* rRow = m.tokens.data() + (size_t)r * m.width;
+      for (int k = 0; k < m.width; ++k) edits += rRow[k] != qRow[k];
       byKey[m.key[(size_t)r * m.width]].push_back({edits, r});
     }
-    std::map<int, Ukey> rankOf;
+    std::vector<Ukey> rankOf((size_t)m.depth);
     for (auto& kv : byKey) {
       // torch.argsort over the edits, zipped with the rows in their own order (chai's: the argsort's VALUES, not
       // the inverse permutation, so with ties or more than one row a key the rank is the sort's index)
-      std::vector<int> idx(kv.second.size());
-      for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
-      std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return kv.second[x].first < kv.second[y].first; });
-      for (size_t i = 0; i < idx.size(); ++i) rankOf[kv.second[i].second] = {kv.first, idx[i]};
+      const size_t n = kv.second.size();
+      if (n == 1) {
+        rankOf[kv.second[0].second] = {kv.first, 0};
+      } else {
+        std::vector<int> idx(n);
+        for (size_t i = 0; i < n; ++i) idx[i] = (int)i;
+        std::stable_sort(idx.begin(), idx.end(), [&](int x, int y) { return kv.second[x].first < kv.second[y].first; });
+        for (size_t i = 0; i < n; ++i) rankOf[kv.second[i].second] = {kv.first, idx[i]};
+      }
     }
+    ukeys[c].reserve((size_t)m.depth);
+    order[c].reserve((size_t)m.depth);
     ukeys[c][QUERY] = 0; order[c].push_back(QUERY);
     for (int r = 1; r < m.depth; ++r) {
       if (m.key[(size_t)r * m.width] < 0) continue;
       Ukey u = rankOf[r];
-      if (!ukeys[c].count(u)) order[c].push_back(u);
-      ukeys[c][u] = r;
+      auto [it, inserted] = ukeys[c].emplace(u, r);
+      if (inserted) order[c].push_back(u);
+      else it->second = r;
     }
   }
   int nMsas = 0;
   for (auto& m : chains) nMsas += m.depth > 1;
-  std::map<Ukey, int> count;
+  std::unordered_map<Ukey, int, UkeyHash> count;
   std::vector<Ukey> seen;
-  for (size_t c = 0; c < chains.size(); ++c)
-    for (auto& u : order[c]) { if (!count.count(u)) seen.push_back(u); ++count[u]; }
+  for (size_t c = 0; c < chains.size(); ++c) {
+    count.reserve(count.size() + order[c].size());
+    for (auto& u : order[c]) {
+      auto [it, inserted] = count.emplace(u, 0);
+      if (inserted) seen.push_back(u);
+      ++it->second;
+    }
+  }
   std::vector<Ukey> selected;
+  selected.reserve(std::min<size_t>(seen.size(), (size_t)MAX_PAIRED));
   for (auto& u : seen) if (count[u] >= nMsas && (long)selected.size() < MAX_PAIRED) selected.push_back(u);
   // each chain's rows: the selected ones (a missing one a padding row), then the rest in order, cut at FULL_DEPTH
   std::vector<std::vector<int>> rows(chains.size());
   int depth = 0;
   for (size_t c = 0; c < chains.size(); ++c) {
-    std::set<int> used;
+    std::vector<uint8_t> used((size_t)chains[c].depth, 0);
+    rows[c].reserve(std::min<size_t>((size_t)FULL_DEPTH, selected.size() + (size_t)chains[c].depth));
     for (auto& u : selected) {
       auto it = ukeys[c].find(u);
       int r = it == ukeys[c].end() ? -1 : it->second;
-      rows[c].push_back(r); used.insert(r);
+      rows[c].push_back(r);
+      if (r >= 0) used[r] = 1;
     }
-    for (int r = 0; r < chains[c].depth; ++r) if (!used.count(r)) rows[c].push_back(r);
+    for (int r = 0; r < chains[c].depth && (long)rows[c].size() < FULL_DEPTH; ++r)
+      if (!used[r]) rows[c].push_back(r);
     if ((long)rows[c].size() > FULL_DEPTH) rows[c].resize(FULL_DEPTH);
     depth = std::max(depth, (int)rows[c].size());
   }
   ChaiJoined j;
-  std::vector<int> tok((size_t)depth * tokens, PAD), del((size_t)depth * tokens, 0), src((size_t)depth * tokens, 4),
-      key((size_t)depth * tokens, -1);
+  // Compact tok (0..31 -> uint8_t) & src (0..4 -> uint8_t) cut peak memory and speed up dedup hashing 4x.
+  std::vector<uint8_t> tok((size_t)depth * tokens, (uint8_t)PAD), src((size_t)depth * tokens, 4);
+  std::vector<int> del((size_t)depth * tokens, 0), key((size_t)depth * tokens, -1);
   std::vector<char> mask((size_t)depth * tokens, 0);
   for (size_t c = 0; c < chains.size(); ++c) {
     const ChaiContext& m = chains[c];
+    const int* tokMap = tokenOf[c].data();
     for (size_t i = 0; i < rows[c].size(); ++i) {
       int r = rows[c][i];
       if (r < 0) continue;
+      const size_t dstBase = i * tokens, srcBase = (size_t)r * m.width;
       for (int k = 0; k < m.width; ++k) {
-        size_t at = i * tokens + tokenOf[c][k], from = (size_t)r * m.width + k;
-        tok[at] = m.tokens[from]; del[at] = m.deletions[from]; src[at] = m.source[from]; key[at] = m.key[from];
-        mask[at] = m.mask[from];
+        size_t at = dstBase + tokMap[k], from = srcBase + k;
+        tok[at] = (uint8_t)m.tokens[from]; del[at] = m.deletions[from]; src[at] = (uint8_t)m.source[from];
+        key[at] = m.key[from]; mask[at] = m.mask[from];
       }
     }
   }
   // drop_duplicates over the joined tokens: the first of each, in order
-  std::set<std::vector<int>> distinct;
-  for (int r = 0; r < depth; ++r) {
-    std::vector<int> row(tok.begin() + (size_t)r * tokens, tok.begin() + (size_t)(r + 1) * tokens);
-    if (!distinct.insert(row).second) continue;
-    j.tokens.insert(j.tokens.end(), row.begin(), row.end());
-    j.deletions.insert(j.deletions.end(), del.begin() + (size_t)r * tokens, del.begin() + (size_t)(r + 1) * tokens);
-    j.mask.insert(j.mask.end(), mask.begin() + (size_t)r * tokens, mask.begin() + (size_t)(r + 1) * tokens);
-    for (int t = 0; t < tokens; ++t) {
-      size_t at = (size_t)r * tokens + t;
-      // MSADataSource: the query (5) and a masked cell are none (4); IsPairedMSA: a live cell with a key that is
-      // the row's first token's
-      j.source.push_back(mask[at] ? src[at] : 4);
-      j.paired.push_back(mask[at] && key[at] >= 0 && key[at] == key[(size_t)r * tokens] ? 1 : 0);
+  struct RowHash {
+    const uint8_t* base;
+    size_t width;
+    size_t operator()(int r) const {
+      const uint8_t* p = base + (size_t)r * width;
+      uint64_t h = 14695981039346656037ULL;
+      size_t k = 0;
+      for (; k + 8 <= width; k += 8) {
+        uint64_t w; std::memcpy(&w, p + k, 8); h ^= w; h *= 1099511628211ULL;
+      }
+      for (; k < width; ++k) { h ^= p[k]; h *= 1099511628211ULL; }
+      return (size_t)h;
     }
-    ++j.depth;
+  };
+  struct RowEq {
+    const uint8_t* base;
+    size_t width;
+    bool operator()(int a, int b) const {
+      return width == 0 || std::memcmp(base + (size_t)a * width, base + (size_t)b * width, width) == 0;
+    }
+  };
+  std::unordered_set<int, RowHash, RowEq> distinct((size_t)depth + 1, RowHash{tok.data(), (size_t)tokens}, RowEq{tok.data(), (size_t)tokens});
+  std::vector<int> keptRows;
+  keptRows.reserve((size_t)depth);
+  for (int r = 0; r < depth; ++r) {
+    if (distinct.insert(r).second) keptRows.push_back(r);
+  }
+  j.depth = (int)keptRows.size();
+  const size_t totalCells = (size_t)j.depth * tokens;
+  j.tokens.resize(totalCells);
+  j.deletions.resize(totalCells);
+  j.mask.resize(totalCells);
+  j.source.resize(totalCells);
+  j.paired.resize(totalCells);
+  for (int outR = 0; outR < j.depth; ++outR) {
+    const int r = keptRows[outR];
+    const size_t srcOff = (size_t)r * tokens, dstOff = (size_t)outR * tokens;
+    std::memcpy(j.deletions.data() + dstOff, del.data() + srcOff, (size_t)tokens * sizeof(int));
+    std::memcpy(j.mask.data() + dstOff, mask.data() + srcOff, (size_t)tokens);
+    const int rowKey0 = key[srcOff];
+    for (int t = 0; t < tokens; ++t) {
+      const size_t at = srcOff + t, d = dstOff + t;
+      j.tokens[d] = (int)tok[at];
+      j.source[d] = mask[at] ? (int)src[at] : 4;
+      j.paired[d] = mask[at] && key[at] >= 0 && key[at] == rowKey0 ? 1 : 0;
+    }
   }
   return j;
 }

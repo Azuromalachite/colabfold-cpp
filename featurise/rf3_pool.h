@@ -16,11 +16,16 @@
 //     masked, only left out of the two means); an atomised residue reads no alignment
 #pragma once
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <regex>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "featurise.h"
@@ -40,53 +45,105 @@ struct Rf3Msa {
 };
 
 // one entity's a3m rows, parsed (AF3's a3m parser: capitals and '-' columns, the lower-case before a column its count)
+inline Rf3Msa rf3EntityMsaFromRecords(const std::vector<std::pair<std::string, std::string>>& P,
+                                      const std::vector<std::pair<std::string, std::string>>& U,
+                                      const std::string& sequence, bool rna) {
+  std::vector<std::pair<std::string_view, std::string>> kept;
+  kept.reserve(std::min<size_t>(P.size() + U.size() + 1, 10000));
+  auto stripView = [](const std::string& s) -> std::string_view {
+    size_t a = s.find_first_not_of(" \t\r");
+    if (a == std::string::npos) return {};
+    size_t z = s.find_last_not_of(" \t\r");
+    return std::string_view(s.data() + a, z - a + 1);
+  };
+  bool hadPaired = false;
+  for (size_t r = 0; r < P.size() && kept.size() < 10000; ++r) {
+    if (std::any_of(P[r].second.begin(), P[r].second.end(), [](char ch) { return ch >= 'A' && ch <= 'Z'; })) {
+      hadPaired = true;
+      std::string_view sv = stripView(P[r].second);
+      if (!sv.empty()) kept.push_back({sv, r ? std::to_string(900000 + (long)r) : std::string()});
+    }
+  }
+  for (size_t r = hadPaired ? 1 : 0; r < U.size() && kept.size() < 10000; ++r) {
+    std::string_view sv = stripView(U[r].second);
+    if (!sv.empty()) kept.push_back({sv, std::string()});
+  }
+  if (kept.empty()) kept.push_back({sequence, ""});
+  static const std::array<int8_t, 256> PROT_LUT = [] {
+    std::array<int8_t, 256> t; t.fill(-1);
+    for (int c = 'A'; c <= 'Z'; ++c) t[c] = 20;
+    const char* PROTEIN = "ARNDCQEGHILKMFPSTWYV";
+    for (int i = 0; i < 20; ++i) t[(unsigned char)PROTEIN[i]] = (int8_t)i;
+    t[(unsigned char)'-'] = (int8_t)MSA_GAP;
+    return t;
+  }();
+  static const std::array<int8_t, 256> RNA_LUT = [] {
+    std::array<int8_t, 256> t; t.fill(-1);
+    for (int i = 0; i < 256; ++i) {
+      int code = nucleicMsaCode("rna", (char)i == 'T' ? 'U' : (char)i);
+      if (code >= 0) t[i] = (int8_t)code;
+    }
+    return t;
+  }();
+  const auto& tokLut = rna ? RNA_LUT : PROT_LUT;
+  Rf3Msa m;
+  m.rows = (int)kept.size();
+  std::vector<int> rowWidths((size_t)m.rows, 0);
+  for (int r = 0; r < m.rows; ++r) {
+    int w = 0;
+    for (unsigned char ch : kept[r].first) if (PROT_LUT[ch] >= 0) ++w;
+    rowWidths[r] = w;
+    if (w > m.width) m.width = w;
+  }
+  m.msa.assign((size_t)m.rows * m.width, MSA_GAP);
+  m.ins.assign((size_t)m.rows * m.width, 0);
+  m.padded.assign((size_t)m.rows * m.width, 0);
+  m.anyPaired.assign((size_t)m.rows, 0);
+  for (int r = 0; r < m.rows; ++r) {
+    int* mRow = m.msa.data() + (size_t)r * m.width;
+    int* iRow = m.ins.data() + (size_t)r * m.width;
+    int col = 0, lower = 0;
+    for (unsigned char ch : kept[r].first) {
+      const int8_t pcode = PROT_LUT[ch];
+      if (pcode >= 0) {
+        mRow[col] = (int)tokLut[ch];
+        iRow[col] = std::min(lower, 255);
+        ++col;
+        lower = 0;
+      } else if (ch >= 'a' && ch <= 'z') {
+        ++lower;
+      }
+    }
+  }
+  m.tax.reserve((size_t)m.rows);
+  m.tax.push_back("query");
+  for (int r = 1; r < m.rows; ++r) m.tax.push_back(std::move(kept[r].second));
+  return m;
+}
 inline Rf3Msa rf3EntityMsa(const std::string& paired, const std::string& unpaired, const std::string& sequence, bool rna) {
   auto P = chaiFasta(paired), U = chaiFasta(unpaired);
-  std::vector<std::pair<std::string, std::string>> rows;       // (sequence, TaxID)
-  auto strip = [](const std::string& s) {
-    size_t a = s.find_first_not_of(" \t\r"), z = s.find_last_not_of(" \t\r");
-    return a == std::string::npos ? std::string() : s.substr(a, z - a + 1);
-  };
-  for (size_t r = 0; r < P.size(); ++r)      // (a row with no aligned residue is ColabFold's placeholder for an organism this chain lacks)
-    if (std::any_of(P[r].second.begin(), P[r].second.end(), [](char ch) { return ch >= 'A' && ch <= 'Z'; }))
-      rows.push_back({strip(P[r].second), r ? std::to_string(900000 + (long)r) : std::string()});
-  for (size_t r = rows.empty() ? 0 : 1; r < U.size(); ++r) rows.push_back({strip(U[r].second), std::string()});
-  std::vector<std::pair<std::string, std::string>> kept;
-  for (auto& r : rows) if (!r.first.empty()) kept.push_back(r);
-  if (kept.empty()) kept.push_back({sequence, ""});
-  if (kept.size() > 10000) kept.resize(10000);
-  Rf3Msa m;
-  std::vector<ChaiRow> parsed;
-  for (auto& r : kept) { parsed.push_back(chaiTokenise(r.first)); m.width = std::max(m.width, (int)parsed.back().tokens.size()); }
-  for (size_t r = 0; rna && r < kept.size(); ++r) {             // (an RNA chain's letters; T reads U, as in atomworks)
-    parsed[r].tokens.clear();
-    for (char ch : kept[r].first) if (int code = nucleicMsaCode("rna", ch == 'T' ? 'U' : ch); code >= 0) parsed[r].tokens.push_back(code);
-  }
-  m.rows = (int)kept.size();
-  m.msa.assign((size_t)m.rows * m.width, MSA_GAP); m.ins.assign((size_t)m.rows * m.width, 0);
-  m.padded.assign((size_t)m.rows * m.width, 0); m.anyPaired.assign(m.rows, 0);
-  for (int r = 0; r < m.rows; ++r)
-    for (size_t k = 0; k < parsed[r].tokens.size(); ++k) {
-      m.msa[(size_t)r * m.width + k] = parsed[r].tokens[k]; m.ins[(size_t)r * m.width + k] = parsed[r].deletions[k];
-    }
-  m.tax.push_back("query");
-  for (int r = 1; r < m.rows; ++r) m.tax.push_back(kept[r].second);
-  return m;
+  return rf3EntityMsaFromRecords(P, U, sequence, rna);
 }
 
 inline Rf3Msa rf3Join(const Rf3Msa& a, const Rf3Msa& b) {
-  std::set<std::string> inB(b.tax.begin(), b.tax.end()), shared;
-  for (auto& t : a.tax) if (!t.empty() && inB.count(t)) shared.insert(t);
+  std::unordered_set<std::string_view> inB, shared;
+  inB.reserve(b.tax.size());
+  for (auto& t : b.tax) if (!t.empty()) inB.emplace(t);
+  shared.reserve(std::min(a.tax.size(), inB.size()));
+  for (auto& t : a.tax) if (!t.empty() && inB.count(t)) shared.emplace(t);
   // the rows whose TaxIDs are shared, sorted (is the query's TaxID, TaxID, identity to the query) descending - np.lexsort
   // is stable, so equal keys keep row order, and the reversal puts them last-first
   auto matched = [&](const Rf3Msa& m) {
     std::vector<int> idx;
+    idx.reserve((size_t)m.rows);
     for (int r = 0; r < m.rows; ++r) if (shared.count(m.tax[r])) idx.push_back(r);
-    std::vector<double> sim(idx.size());
+    std::vector<int> sim(idx.size());
+    const int* qRow = m.msa.data();
     for (size_t i = 0; i < idx.size(); ++i) {
       int same = 0;
-      for (int k = 0; k < m.width; ++k) same += m.msa[(size_t)idx[i] * m.width + k] == m.msa[k];
-      sim[i] = (double)same / m.width;
+      const int* rRow = m.msa.data() + (size_t)idx[i] * m.width;
+      for (int k = 0; k < m.width; ++k) same += rRow[k] == qRow[k];
+      sim[i] = same;
     }
     std::vector<size_t> order(idx.size());
     std::iota(order.begin(), order.end(), 0);
@@ -97,34 +154,50 @@ inline Rf3Msa rf3Join(const Rf3Msa& a, const Rf3Msa& b) {
       return sim[x] < sim[y];
     });
     std::vector<int> out;
+    out.reserve(order.size());
     for (auto it = order.rbegin(); it != order.rend(); ++it) out.push_back(idx[*it]);
     return out;
   };
-  auto numbered = [](const Rf3Msa& m, const std::vector<int>& rows) {
-    std::map<std::string, int> seen; std::vector<std::string> out;
-    for (int r : rows) { const std::string& t = m.tax[r]; out.push_back(t + "_" + std::to_string(seen[t]++)); }
-    return out;
-  };
   std::vector<int> ia = matched(a), ib = matched(b);
-  std::vector<std::string> na = numbered(a, ia), nb = numbered(b, ib);
-  std::set<std::string> sa(na.begin(), na.end()), sb(nb.begin(), nb.end());
+  std::unordered_map<std::string_view, int> countA, countB;
+  countA.reserve(shared.size()); countB.reserve(shared.size());
+  for (int r : ia) ++countA[a.tax[r]];
+  for (int r : ib) ++countB[b.tax[r]];
   std::vector<int> ia2, ib2;
-  for (size_t i = 0; i < ia.size(); ++i) if (sb.count(na[i])) ia2.push_back(ia[i]);
-  for (size_t i = 0; i < ib.size(); ++i) if (sa.count(nb[i])) ib2.push_back(ib[i]);
-  std::set<int> usedA(ia2.begin(), ia2.end()), usedB(ib2.begin(), ib2.end());
+  ia2.reserve(std::min(ia.size(), ib.size()));
+  ib2.reserve(std::min(ia.size(), ib.size()));
+  {
+    std::unordered_map<std::string_view, int> seenA, seenB;
+    seenA.reserve(shared.size()); seenB.reserve(shared.size());
+    for (int r : ia) {
+      std::string_view t = a.tax[r];
+      if (seenA[t]++ < countB[t]) ia2.push_back(r);
+    }
+    for (int r : ib) {
+      std::string_view t = b.tax[r];
+      if (seenB[t]++ < countA[t]) ib2.push_back(r);
+    }
+  }
+  std::vector<uint8_t> usedA((size_t)a.rows, 0), usedB((size_t)b.rows, 0);
+  for (int r : ia2) usedA[r] = 1;
+  for (int r : ib2) usedB[r] = 1;
   std::vector<int> ua, ub;
-  for (int r = 0; r < a.rows; ++r) if (!usedA.count(r)) ua.push_back(r);
-  for (int r = 0; r < b.rows; ++r) if (!usedB.count(r)) ub.push_back(r);
+  ua.reserve((size_t)a.rows - ia2.size());
+  ub.reserve((size_t)b.rows - ib2.size());
+  for (int r = 0; r < a.rows; ++r) if (!usedA[r]) ua.push_back(r);
+  for (int r = 0; r < b.rows; ++r) if (!usedB[r]) ub.push_back(r);
   Rf3Msa o;
   o.width = a.width + b.width;
   o.rows = (int)(ia2.size() + ua.size() + ub.size());
   o.msa.assign((size_t)o.rows * o.width, MSA_GAP); o.ins.assign((size_t)o.rows * o.width, 0);
   o.padded.assign((size_t)o.rows * o.width, 1);
+  o.tax.reserve((size_t)o.rows);
+  o.anyPaired.reserve((size_t)o.rows);
   auto put = [&](int to, const Rf3Msa& m, int from, int off) {
-    for (int k = 0; k < m.width; ++k) {
-      size_t d = (size_t)to * o.width + off + k, s = (size_t)from * m.width + k;
-      o.msa[d] = m.msa[s]; o.ins[d] = m.ins[s]; o.padded[d] = m.padded[s];
-    }
+    const size_t d = (size_t)to * o.width + off, s = (size_t)from * m.width;
+    std::memcpy(o.msa.data() + d, m.msa.data() + s, (size_t)m.width * sizeof(int));
+    std::memcpy(o.ins.data() + d, m.ins.data() + s, (size_t)m.width * sizeof(int));
+    std::memcpy(o.padded.data() + d, m.padded.data() + s, (size_t)m.width);
   };
   int r = 0;
   for (size_t i = 0; i < ia2.size(); ++i, ++r) { put(r, a, ia2[i], 0); put(r, b, ib2[i], a.width); o.tax.push_back(a.tax[ia2[i]]); o.anyPaired.push_back(1); }
@@ -158,10 +231,14 @@ inline std::vector<Rf3Msa> rf3JoinByTaxId(const std::vector<Rf3Msa>& msas) {
     m.padded.assign((size_t)m.rows * m.width, 1); m.isPaired.assign((size_t)m.rows * m.width, 0);
     int r = 0;
     auto take = [&](int from, bool paired) {
-      for (int k = 0; k < m.width; ++k) {
-        size_t d = (size_t)r * m.width + k, s = (size_t)from * out.width + bounds[e] + k;
-        m.msa[d] = out.msa[s]; m.ins[d] = out.ins[s]; m.padded[d] = paired ? out.padded[s] : 0;
-        m.isPaired[d] = paired && !out.padded[s];
+      const size_t d = (size_t)r * m.width, s = (size_t)from * out.width + bounds[e];
+      std::memcpy(m.msa.data() + d, out.msa.data() + s, (size_t)m.width * sizeof(int));
+      std::memcpy(m.ins.data() + d, out.ins.data() + s, (size_t)m.width * sizeof(int));
+      if (paired) {
+        std::memcpy(m.padded.data() + d, out.padded.data() + s, (size_t)m.width);
+        for (int k = 0; k < m.width; ++k) m.isPaired[d + k] = !out.padded[s + k];
+      } else {
+        std::memset(m.padded.data() + d, 0, (size_t)m.width);
       }
       ++r;
     };
@@ -200,12 +277,13 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     const std::string kind = c < kinds.size() ? kinds[c] : "protein";
     if (kind != "protein" && kind != "rna") continue;
     const std::string pp = c < paired.size() ? paired[c] : "", up = c < unpaired.size() ? unpaired[c] : "";
-    if (chaiFasta(pp).size() < 2 && chaiFasta(up).size() < 2) continue;
+    auto P = chaiFasta(pp), U = chaiFasta(up);
+    if (P.size() < 2 && U.size() < 2) continue;
     // (atomworks' entity is the chain's residue NAMES: a copy carrying a modified residue is an entity of its own,
     // which pairs with its unmodified copies, and a protein never shares one with an RNA chain of the same letters)
     auto key = std::make_tuple(kind, sequences[c], c < modified.size() ? modified[c] : std::string(), pp, up);
     auto it = std::find(keys.begin(), keys.end(), key);
-    if (it == keys.end()) { keys.push_back(key); entities.push_back(rf3EntityMsa(pp, up, sequences[c], kind == "rna")); it = keys.end() - 1; }
+    if (it == keys.end()) { keys.push_back(key); entities.push_back(rf3EntityMsaFromRecords(P, U, sequences[c], kind == "rna")); it = keys.end() - 1; }
     chainEntity[(int)c] = (int)(it - keys.begin());
   }
   if (entities.empty()) return false;
@@ -224,11 +302,11 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   b.msa.assign((size_t)rows * T, MSA_GAP); b.msaMask.assign((size_t)rows * T, 0);
   b.deletionMatrix.assign((size_t)rows * T, 0); b.msaPaired.assign((size_t)rows * T, 0);
   std::vector<char> padded((size_t)rows * T, 1);
-  std::vector<int> ins((size_t)rows * T, 0);
   for (int t = 0; t < T; ++t) {
     b.msa[t] = query[t]; padded[t] = 0; b.msaPaired[t] = 1;
-    for (int r = 0; r < rows; ++r) if (b.seqMask[t] > 0) b.msaMask[(size_t)r * T + t] = 1;
+    b.msaMask[t] = b.seqMask[t] > 0 ? 1 : 0;
   }
+  for (int r = 1; r < rows; ++r) std::memcpy(b.msaMask.data() + (size_t)r * T, b.msaMask.data(), (size_t)T);
   // (a fold chain's tokens by their ORIGINAL chain: rf3's asym_id ranks the units by their ids as text, so chain c is
   // not asym c + 1 when the ids are out of order - featurise.h)
   const std::vector<int>& chainOf = b.outputAsymId.size() >= (size_t)T ? b.outputAsymId : b.asymId;
@@ -240,29 +318,43 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     for (int t : sel) colMax = std::max(colMax, b.residueIndex[t] - 1);
     for (int r = 1; r < m.rows; ++r) {
       if (m.width > colMax) {
+        const size_t rOff = (size_t)r * T, mOff = (size_t)r * m.width;
         for (int t : sel) {
           const int col = b.residueIndex[t] - 1;
-          const size_t at = (size_t)r * T + t, s = (size_t)r * m.width + col;
-          b.msa[at] = (int8_t)m.msa[s]; ins[at] = m.ins[s]; padded[at] = m.padded[s]; b.msaPaired[at] = m.isPaired[s];
+          const size_t at = rOff + t, s = mOff + col;
+          b.msa[at] = (int8_t)m.msa[s];
+          b.deletionMatrix[at] = (uint8_t)std::min(m.ins[s], 255);
+          padded[at] = m.padded[s];
+          b.msaPaired[at] = m.isPaired[s];
         }
       } else for (int t : sel) padded[(size_t)r * T + t] = 0;
     }
   }
-  for (size_t k = 0; k < ins.size(); ++k) b.deletionMatrix[k] = (uint8_t)std::min(ins[k], 255);
-  // the profile and the insertion mean over the unpadded cells
-  for (int t = 0; t < T; ++t) {
-    std::vector<double> counts(RESTYPES, 0.0); double del = 0; int live = 0;
-    for (int r = 0; r < rows; ++r) {
-      const size_t at = (size_t)r * T + t;
-      if (padded[at]) continue;
-      ++live; del += ins[at];
-      int v = b.msa[at]; counts[std::min(std::max(v, 0), RESTYPES - 1)] += 1;
+  // the profile and the insertion mean over the unpadded cells (row-major accumulation for cache locality;
+  // m.ins is already clipped to [0, 255] in rf3EntityMsa, so b.deletionMatrix holds exact insertion counts)
+  std::vector<int> counts((size_t)T * RESTYPES, 0);
+  std::vector<double> delSums(T, 0.0);
+  std::vector<int> liveCounts(T, 0);
+  for (int r = 0; r < rows; ++r) {
+    const size_t rowOff = (size_t)r * T;
+    const char* pRow = padded.data() + rowOff;
+    const uint8_t* dRow = b.deletionMatrix.data() + rowOff;
+    const int8_t* mRow = b.msa.data() + rowOff;
+    for (int t = 0; t < T; ++t) {
+      if (pRow[t]) continue;
+      ++liveCounts[t];
+      delSums[t] += dRow[t];
+      const int v = mRow[t];
+      counts[(size_t)t * RESTYPES + std::min(std::max(v, 0), RESTYPES - 1)] += 1;
     }
-    live = std::max(live, 1);
-    for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = (float)(counts[k] / live);
+  }
+  for (int t = 0; t < T; ++t) {
+    const int live = std::max(liveCounts[t], 1);
+    const int* col = counts.data() + (size_t)t * RESTYPES;
+    for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = (float)((double)col[k] / live);
     // (atomworks transforms the mean as it does each cell's count - msa.py featurize_msa_like_af3:
     // `ins_mean = transform_ins_counts(ins_mean)`, 2/pi atan(m/3); RF3 reads deletion_mean that way)
-    b.deletionMean[t] = (float)(2 / 3.141592653589793 * jsmath::atan(del / live / 3));   // (Math.PI, Math.atan)
+    b.deletionMean[t] = (float)(2 / 3.141592653589793 * jsmath::atan(delSums[t] / live / 3));   // (Math.PI, Math.atan)
   }
   b.msaPairedBits = true;
   b.pairedRows = 0;
