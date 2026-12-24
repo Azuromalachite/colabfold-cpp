@@ -12,6 +12,7 @@
 // wrong.
 #pragma once
 #include "atoms.h"
+#include <charconv>
 
 namespace rfd4p {
 namespace contig {
@@ -47,15 +48,35 @@ inline void parseLengthAndSuffix(const string& body, const string& token, Token&
     fprintf(stderr, "Malformed expandable-segment token: %s\n", token.c_str());
     exit(1);
   }
-  for (const char c : b) {
-    if (!isdigit((unsigned char)c) && c != '-') {
+  const size_t dash = b.find('-');
+  auto parseBound = [&](const string& s, int& dst) {
+    if (s.empty()) {
       fprintf(stderr, "Malformed expandable-segment token: %s\n", token.c_str());
       exit(1);
     }
+    for (const char c : s) {
+      if (!isdigit((unsigned char)c)) {
+        fprintf(stderr, "Malformed expandable-segment token: %s\n", token.c_str());
+        exit(1);
+      }
+    }
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), dst);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+      fprintf(stderr, "Malformed expandable-segment token: %s\n", token.c_str());
+      exit(1);
+    }
+  };
+  parseBound(b.substr(0, dash), out.segMin);
+  if (dash == string::npos) {
+    out.segMax = out.segMin;
+  } else {
+    parseBound(b.substr(dash + 1), out.segMax);
   }
-  const size_t dash = b.find('-');
-  out.segMin = atoi(b.substr(0, dash).c_str());
-  out.segMax = dash == string::npos ? out.segMin : atoi(b.substr(dash + 1).c_str());
+  if (out.segMax < out.segMin) {
+    fprintf(stderr, "Expandable segment %s has max < min (%d < %d).\n", token.c_str(), out.segMax,
+            out.segMin);
+    exit(1);
+  }
 }
 
 inline Token parseToken(const string& tok) {
