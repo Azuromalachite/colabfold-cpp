@@ -204,12 +204,14 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
       vector<int> all{c};
       for (const Edge& edge : nbs) all.push_back(edge.to);
       const Coords src = resolveStereoCoords(all, ann, a);
-      if (!std::isfinite(src.at(c, 0))) continue;
+      if (!std::isfinite(src.at(c, 0)) || !std::isfinite(src.at(c, 1)) || !std::isfinite(src.at(c, 2))) continue;
       double v[3][3];
       bool finite = true;
       for (int k = 0; k < 3; ++k) {
-        for (int ax = 0; ax < 3; ++ax) v[k][ax] = src.at(nbs[k].to, ax) - src.at(c, ax);
-        finite = finite && std::isfinite(v[k][0]);
+        for (int ax = 0; ax < 3; ++ax) {
+          v[k][ax] = src.at(nbs[k].to, ax) - src.at(c, ax);
+          finite = finite && std::isfinite(v[k][ax]);
+        }
       }
       if (!finite) continue;
       const double cr[3] = {v[1][1] * v[2][2] - v[1][2] * v[2][1],
@@ -222,7 +224,7 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
       // 🔴 A FLAT CENTRE IS NOT A CENTRE. Four neighbours in a plane have no handedness, and the
       // normalised triple product is what says so - without this an aromatic-adjacent carbon
       // picks up a sign from rounding.
-      if (std::fabs(signedTp) / std::max(norms, 1e-8) < 0.05) continue;
+      if (!(std::fabs(signedTp) / std::max(norms, 1e-8) >= 0.05)) continue;
       out.chiralType[c] = signedTp >= 0 ? 1 : 2;   // CW, CCW
     }
 
