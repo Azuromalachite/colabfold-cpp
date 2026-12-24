@@ -3,6 +3,9 @@
 #pragma once
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -60,6 +63,10 @@ inline double jsToNumber(const Json* v) {
   }
 }
 inline bool jsIsInteger(double d) { return std::isfinite(d) && std::floor(d) == d; }
+inline int checkedInt(double v, int lo, int hi, const std::string& error) {
+  if (!jsIsInteger(v) || v < (double)lo || v > (double)hi) throw std::runtime_error(error);
+  return (int)v;
+}
 
 // ---------------------------------------------------------------- web/sequence.js
 inline bool startsTrimmed(const std::string& line, char c) {
@@ -145,12 +152,38 @@ inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::str
     return std::nullopt;
   const size_t d = text.find_first_of("-=#$~*>");
   std::vector<std::string> sides{text.substr(0, d), text.substr(d + 1)};
-  static const std::regex end(R"(^\s*([A-Za-z]+)\s*(\d+)\s*(?::\s*([A-Za-z0-9']+)\s*)?$)");
   auto one = [&](const std::string& side) -> std::optional<BondRowEnd> {
-    std::smatch m;
-    if (!std::regex_match(side, m, end)) return std::nullopt;
-    BondRowEnd e{upper(m[1]), std::stoi(m[2]), m[3].matched, m[3].matched ? upper(m[3]) : ""};
-    return e;
+    size_t i = 0, n = side.size();
+    auto skipWs = [&]() { while (i < n && std::isspace((unsigned char)side[i])) ++i; };
+    skipWs();
+    const size_t c0 = i;
+    while (i < n && std::isalpha((unsigned char)side[i])) ++i;
+    if (i == c0) return std::nullopt;
+    const std::string chain = side.substr(c0, i - c0);
+    skipWs();
+    const size_t d0 = i;
+    while (i < n && std::isdigit((unsigned char)side[i])) ++i;
+    if (i == d0) return std::nullopt;
+    const std::string digits = side.substr(d0, i - d0);
+    skipWs();
+    bool hasAtom = false;
+    std::string atom;
+    if (i < n && side[i] == ':') {
+      ++i;
+      skipWs();
+      const size_t a0 = i;
+      while (i < n && (std::isalnum((unsigned char)side[i]) || side[i] == '\'')) ++i;
+      if (i == a0) return std::nullopt;
+      hasAtom = true;
+      atom = side.substr(a0, i - a0);
+      skipWs();
+    }
+    if (i != n) return std::nullopt;
+    char* stop = nullptr;
+    errno = 0;
+    const long long num = std::strtoll(digits.c_str(), &stop, 10);
+    if (errno != 0 || stop != digits.c_str() + digits.size() || num < 1 || num > INT32_MAX) return std::nullopt;
+    return BondRowEnd{upper(chain), (int)num, hasAtom, hasAtom ? upper(atom) : ""};
   };
   auto from = one(sides[0]), to = one(sides[1]);
   if (!from || !to) return std::nullopt;
@@ -712,15 +745,18 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
     else if (id != nullptr) ids.push_back(jsString(id));
     return ids;
   };
-  auto copiesOf = [](const Json& body, const std::string& where) {
+  auto copiesOf = [](const Json& body, const std::string& where) -> double {
     const Json* count = body.get("count");
     if (count != nullptr) {
       double n = jsToNumber(count);
-      if (!jsIsInteger(n) || n < 1) refuse(where + ": count " + jsString(count));
-      return n;
+      if (!jsIsInteger(n) || n < 1 || n > 10000) refuse(where + ": count " + jsString(count));
+      return (double)checkedInt(n, 1, 10000, where + ": count " + jsString(count));
     }
     const Json* id = body.get("id");
-    if (id != nullptr && id->isArray()) return (double)std::max<size_t>(1, id->a.size());
+    if (id != nullptr && id->isArray()) {
+      if (id->a.size() > 10000) refuse(where + ": At most 10,000 copies");
+      return (double)std::max<size_t>(1, id->a.size());
+    }
     return 1.0;
   };
 
@@ -836,9 +872,13 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
               refuse(where + ": queryIndices and templateIndices are two lists of one length");
             for (auto* list : {q, ti})
               for (auto& v : list->a)
-                if (!v.isNumber() || !jsIsInteger(v.n) || v.n < 0) refuse(where + ": queryIndices and templateIndices hold whole numbers from 0");
+                if (!v.isNumber() || !jsIsInteger(v.n) || v.n < 0 || v.n > (double)INT32_MAX)
+                  refuse(where + ": queryIndices and templateIndices hold whole numbers from 0");
             et.hasMapping = true;
-            for (size_t k = 0; k < q->a.size(); ++k) et.mapping.push_back({(int)q->a[k].n, (int)ti->a[k].n});
+            const std::string idxErr = where + ": queryIndices and templateIndices hold whole numbers from 0";
+            for (size_t k = 0; k < q->a.size(); ++k)
+              et.mapping.push_back({checkedInt(q->a[k].n, 0, INT32_MAX, idxErr),
+                                    checkedInt(ti->a[k].n, 0, INT32_MAX, idxErr)});
           }
           const Json* mm = tm.get("mmcif");
           if (!mm || !mm->isString() || trimWs(mm->s).empty()) refuse(where + ": a template with no mmcif in it");
@@ -880,7 +920,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
   for (auto& e : out.entities) {
     if (e.type == "ligand" || e.type == "smiles") continue;
     for (auto& id : e.ids) setAsym(id, polymerChains++);
-    if (e.ids.empty()) polymerChains += (int)e.copies;
+    if (e.ids.empty()) polymerChains += checkedInt(e.copies, 1, 10000, "At most 10,000 copies");
   }
   int ligandAt = polymerChains;
   std::vector<std::pair<std::string, int>> residuesOfId;   // (a ligand chain's components: one for a SMILES, one a code)
@@ -893,7 +933,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
       if (!set) residuesOfId.push_back({id, residues});
     }
     for (auto& id : e.ids) setAsym(id, ligandAt++);
-    if (e.ids.empty()) ligandAt += (int)e.copies;
+    if (e.ids.empty()) ligandAt += checkedInt(e.copies, 1, 10000, "At most 10,000 copies");
   }
   struct Pair { int fromAsym, fromResidue; std::string fromAtom; int toAsym, toResidue; std::string toAtom; int order = 1, metalcOrder = 1; };
   std::vector<Pair> bonds;
@@ -913,7 +953,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
           refuse(where + " " + which + ": no chain \"" + chain + "\" in this job (it has " + (have.empty() ? "none named" : have) + ")");
         }
         const Json& r = side.a[1];
-        if (!r.isNumber() || !jsIsInteger(r.n) || r.n < 1) refuse(where + " " + which + ": residue " + jsString(&r) + " is not a position");
+        if (!r.isNumber() || !jsIsInteger(r.n) || r.n < 1 || r.n > (double)INT32_MAX) refuse(where + " " + which + ": residue " + jsString(&r) + " is not a position");
         // (a ligand chain has as many residues as components - AlphaFold 3's "Invalid residue ID(s) in bond"; read as
         // its only component, ["B", 2, "C"] on an ACT bonded the ACT - web/job-json.js)
         for (auto& [k, residues] : residuesOfId)
@@ -971,7 +1011,8 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
   bool carried = false;
   for (auto& e : out.entities) {
     if (!e.hasInlineMsa) continue;
-    for (int c = 0; c < (int)e.copies; ++c) {
+    const int copies = checkedInt(e.copies, 1, 10000, "At most 10,000 copies");
+    for (int c = 0; c < copies; ++c) {
       out.unpaired.push_back(e.unpairedMsa);
       out.paired.push_back(e.pairedMsa);
       if ((e.unpairedMsa.present && !e.unpairedMsa.text.empty()) || (e.pairedMsa.present && !e.pairedMsa.text.empty())) carried = true;
@@ -1024,7 +1065,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
         refuse(where + ": a token is [chain, residue] or [chain, residue, atom]");
       int asym = asymOfChain(&raw.a[0], where);
       const Json& r = raw.a[1];
-      if (!r.isNumber() || !jsIsInteger(r.n) || r.n < 1) refuse(where + ": residue " + jsString(&r) + " is not a position");
+      if (!r.isNumber() || !jsIsInteger(r.n) || r.n < 1 || r.n > (double)INT32_MAX) refuse(where + ": residue " + jsString(&r) + " is not a position");
       return pageLabel(asym) + jsNumber(r.n) + (raw.a.size() == 3 ? ":" + jsString(&raw.a[2]) : std::string());
     };
     for (size_t index = 0; index < list->a.size(); ++index) {
@@ -1039,7 +1080,8 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
                                                           : std::vector<std::string>{"token1", "token2", "maxDistance", "force"};
       checkKeys(body, allowed, where);
       const Json* d = body.get("maxDistance");
-      if (Json::absent(d) || !d->isNumber() || !(d->n > 0)) refuse(where + ": maxDistance must be a positive number of Angstrom");
+      if (Json::absent(d) || !d->isNumber() || !std::isfinite(d->n) || !(d->n > 0) || d->n > (double)FLT_MAX)
+        refuse(where + ": maxDistance must be a positive finite number of Angstrom");
       if (const Json* f = body.get("force"); !Json::absent(f) && f->kind == Json::Bool && f->b)
         refuse(where + ": force (steering the sampler toward the constraint) is not implemented here");
       Entity c;
@@ -1086,7 +1128,8 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
         if (!pair.isArray() || pair.a.size() != 2) refuse(at + ": expected [[chain, residue], [chain, residue]]");
         std::vector<std::string> ends;
         for (auto& end : pair.a) {
-          if (!end.isArray() || end.a.size() != 2 || !end.a[1].isNumber() || !jsIsInteger(end.a[1].n) || end.a[1].n < 1)
+          if (!end.isArray() || end.a.size() != 2 || !end.a[1].isNumber() || !jsIsInteger(end.a[1].n) ||
+              end.a[1].n < 1 || end.a[1].n > (double)INT32_MAX)
             refuse(at + ": expected [[chain, residue], [chain, residue]]");
           std::string chain = jsString(&end.a[0]);
           int asym = -1;
