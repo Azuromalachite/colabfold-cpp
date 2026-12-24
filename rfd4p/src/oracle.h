@@ -20,9 +20,13 @@
 #include "metrics.h"
 #include "../featurise/cif.h"
 #include "../../featurise/json.h"
+#include <cerrno>
 #include <charconv>
+#include <cstdio>
+#include <fcntl.h>
 #include <optional>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <tuple>
 #include <cstdlib>
 #include <fstream>
@@ -63,6 +67,32 @@ inline const std::vector<Spec>& af2Specs() {
 }
 
 [[noreturn]] inline void refuse(const std::string& why) { throw std::runtime_error(why); }
+
+inline int runProcess(const std::vector<std::string>& args, const std::string& logPath) {
+  if (args.empty()) return -1;
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 1);
+  for (const auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+  argv.push_back(nullptr);
+  std::fflush(nullptr);
+  pid_t pid = ::fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    int fd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+      ::dup2(fd, STDOUT_FILENO);
+      ::dup2(fd, STDERR_FILENO);
+      if (fd > STDERR_FILENO) ::close(fd);
+    }
+    ::execvp(argv[0], argv.data());
+    ::_exit(127);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) return -1;
+  }
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
 
 // ------------------------------------------------------------------------------------------------
 // The design as the oracle reads it.
@@ -1414,20 +1444,36 @@ inline Scores refoldDesign(const Array& full, const std::vector<double>& fullCwi
       // (its config's 0.5 A), no BERT masking (`pct_seq_mask` 0), seed 0 (the payload's default),
       // and a chain without a template padded as DeepMind's pipeline pads it (`_pad_templates`).
       const bool multimer = spec->model.find("multimer") != std::string::npos;
-      const std::string cmd = "'" + run.binary + "' --job='" + base + "_job.json' --model=" + spec->model + " --out='" + base +
-                              "_model.pdb' --recycles=3 --tolerance=" + (multimer ? "0.5" : "0") +
-                              " --msa-mask=0 --template-pad=zero --seed=0 --raw-confidences > '" + base + "_af2.log' 2>&1";
-      if (std::system(cmd.c_str()) != 0) refuse("AF2 failed on " + stem(run, *spec) + " - see " + base + "_af2.log");
+      const std::vector<std::string> argv = {
+          run.binary,
+          "--job=" + base + "_job.json",
+          "--model=" + spec->model,
+          "--out=" + base + "_model.pdb",
+          "--recycles=3",
+          std::string("--tolerance=") + (multimer ? "0.5" : "0"),
+          "--msa-mask=0",
+          "--template-pad=zero",
+          "--seed=0",
+          "--raw-confidences",
+      };
+      if (runProcess(argv, base + "_af2.log") != 0)
+        refuse("AF2 failed on " + stem(run, *spec) + " - see " + base + "_af2.log");
       r.confidences = extractConfidenceMetrics(af2Summary(base, p.foldOrder, p.foldLengths, spec->model), p.foldToIid,
                                                r.chainOfInterest);
       if (!run.keepRaw) std::remove((base + "_model_pae_logits.f32").c_str());   // read, and no artifact
       atoms = readAf2Pdb(base + "_model.pdb", p.foldOrder);
       scores.labels.push_back({r.label() + ".af2_model_name", spec->model});
     } else {
-      const std::string cmd = "'" + run.binary + "' --job='" + base + "_job.json' --out='" + base +
-                              "_model.cif' --recycles=5 --steps=200 --seed=" + std::to_string(run.seed) + " > '" + base +
-                              "_af3.log' 2>&1";
-      if (std::system(cmd.c_str()) != 0) refuse("AF3 failed on " + stem(run, *spec) + " - see " + base + "_af3.log");
+      const std::vector<std::string> argv = {
+          run.binary,
+          "--job=" + base + "_job.json",
+          "--out=" + base + "_model.cif",
+          "--recycles=5",
+          "--steps=200",
+          "--seed=" + std::to_string(run.seed),
+      };
+      if (runProcess(argv, base + "_af3.log") != 0)
+        refuse("AF3 failed on " + stem(run, *spec) + " - see " + base + "_af3.log");
       // Our AF3 names its chains by position; the job's ids, in the order the job lists them, are what they are.
       std::map<std::string, std::string> named;
       for (size_t k = 0; k < p.foldOrder.size(); ++k) named[positionalChain((int)k)] = p.foldOrder[k];
