@@ -388,8 +388,8 @@ inline double exp(double x) {
       x - z * (detail::P1 + z * (detail::P2 + z * (detail::P3 + z * (detail::P4 + z * detail::P5))));
   if (k == 0) return 1.0 - ((x * c) / (c - 2.0) - x);
   double y = 1.0 - ((lo_ - (x * c) / (2.0 - c)) - hi_);
-  if (k >= -1021) return words((uint32_t)(hi(y) + (k << 20)), lo(y));
-  y = words((uint32_t)(hi(y) + ((k + 1000) << 20)), lo(y));
+  if (k >= -1021) return words((uint32_t)(hi(y) + ((uint32_t)k << 20)), lo(y));
+  y = words((uint32_t)(hi(y) + ((uint32_t)(k + 1000) << 20)), lo(y));
   return y * detail::twom1000;
 }
 
