@@ -676,7 +676,7 @@ static std::string flagList(const std::set<std::string>& names) {
 static std::string absoluteFlag(const std::string& f) {
   const std::string n = flagName(f);
   const size_t eq = f.find('=');
-  if ((n == "out" || n == "frames" || n == "motif") && eq != std::string::npos) return "--" + n + "=" + absolute(f.substr(eq + 1));
+  if ((n == "out" || n == "frames" || n == "motif" || n == "potentials") && eq != std::string::npos) return "--" + n + "=" + absolute(f.substr(eq + 1));
   return f;
 }
 // a featuriser's flags with the line's own added to the port's
