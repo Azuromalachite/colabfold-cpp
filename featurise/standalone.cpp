@@ -120,7 +120,7 @@ static std::function<Args(const std::string&)> withAll(const std::vector<std::st
 
 // what each port takes: the short form with no arguments, the whole reference with --help (<port>/README.md says the
 // same at more length)
-static const char* AF3_HELP = R"({cmd} - AlphaFold 3 and the eight models built on it, natively: a job in, a structure out.
+static const char* AF3_HELP = R"({cmd} - AlphaFold 3 and the models built on it, natively: a job in, a structure out.
 
 usage: {cmd} (--job=<job.json|input.cif> | --sequence=<SEQ>[:<SEQ>...]) [--model=<model>] [--out=<path>] [options]
 
@@ -133,7 +133,7 @@ fold writes the structure and its confidences.
 MODELS (--model=)
   af3            AlphaFold 3 (default) - Google DeepMind's parameters, academic non-commercial use only: the
                  first download asks you to accept the terms, or pass --accept-model-terms=alphafold3
-  boltz2  chai1  protenix2  intellifold2  rosettafold3  opendde  openbind0  mol1
+  boltz2  chai1  protenix2  protenix1  intellifold2  rosettafold3  opendde  openbind0  openfold3  mol1
                  (chai1 also downloads ESM2 3B, 2.5 GB)
   opendde_v2     OpenDDE-v2 (Aureka, OpenDDE-v2 Community License): free for research and internal use; running it
                  as a service for others needs prior notice to Aureka (ai@aureka.com)
@@ -206,7 +206,7 @@ FOLD
                            3's own, which leaves a chain with few homologs beside deep ones out of most passes
   --defaults               the model's own package's run settings where unset (run_defaults.h, every model):
                            AlphaFold 3 10 recycles and 5 samples, Boltz-2 3 and 1, Chai-1 3 passes and 5 with its
-                           second-order sampler, Protenix-2, OpenDDE(-v2), Helico and RoseTTAFold3 10 passes and 5,
+                           second-order sampler, Protenix-2 and -1, OpenDDE(-v2), Helico and RoseTTAFold3 10 passes and 5,
                            Mol-1 20 passes, IntelliFold-2 11, OpenBind-0 4 (5 samples), all 200 steps but
                            RoseTTAFold3's 50; ESMFold2 21 passes and 200 steps
   --frames=<dir>           each intermediate result as it lands: contacts-PP-of-NN.u8 after every trunk

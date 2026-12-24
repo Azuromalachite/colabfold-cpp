@@ -1028,14 +1028,15 @@ inline Af3Export exportAf3(const Args& args) {
             list += (list.empty() ? "" : ", ") + std::string("chain ") + std::to_string(i + 1) + " " + std::to_string(depthOf[request.chains[i]]);
             depthOf.erase(request.chains[i]);
           }
-        throw std::runtime_error("openbind0 takes a job's paired alignments as one row-aligned block, as OpenFold3 does, and "
+        throw std::runtime_error(D.name + " takes a job's paired alignments as one row-aligned block, as OpenFold3 does, and "
                                  "these are not: after its cut at 8,191 rows the chains' pairedMsa are " + list +
                                  " rows deep (OpenFold3 refuses such a job too: give every chain's pairedMsa the same rows, "
                                  "or none and let the search pair them)");
       }
     }
     MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
-                                 D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery);
+                                 D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
+                                 D.mainMsaKeepRepeats);
     o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
     o.profileMsa = rows.profileMsa; o.profileDeletionMatrix = rows.profileDeletionMatrix;
     o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;

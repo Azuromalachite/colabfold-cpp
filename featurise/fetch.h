@@ -64,7 +64,8 @@ inline const std::vector<BlobEntry>& blobTable() {
                            // Protenix-2, Mol-1 and both OpenDDE releases with the DNA unknown's two target_feat rows
                            // (protenix_dn / opendde_dn: a 449-wide target_feat, af3_weights.h withDnRows) and
                            // per-layer int8 row blocks (colabfold-jax #47)
-                           protenix2Dn = "a801e597dc925ed648742ea2e5b06f3988b5c196", mol1Dn = "19e02f1a7c8998dc8b76fd91bf7a01e4bc221261",
+                           protenix2Dn = "a801e597dc925ed648742ea2e5b06f3988b5c196",
+                           protenix1Dn = "0c7d5e70c412fec5f9dd8c3dbfa2d4fabe82c0b2", mol1Dn = "19e02f1a7c8998dc8b76fd91bf7a01e4bc221261",
                            openddeDn = "47c4b67e37ed606c959f91502bf260087de28a43", opendde2Dn = "6174971c32c33c5b33ae57cc1d7b1a623b663854",
                            rf3Absent = "535beb5f1c0f3849d23dcdc9c28a3d2338173266",
                            // biohub's ESMFold2 and ESMFold2-Fast at blob convention 4 (451 s_inputs rows, DN kept),
@@ -87,9 +88,13 @@ inline const std::vector<BlobEntry>& blobTable() {
     {"chai1", "chai1/chai1.int8.bin.zst", chaiRestraints},
     {"boltz2", "boltz2/boltz2.int8.bin.zst", boltzAffinity},
     {"protenix2", "protenix/protenix2.int8.bin.zst", protenix2Dn},
+    // Protenix-v1 (ByteDance, Apache-2.0): Protenix v1.0.0's checkpoint (af3-any-model converters/protenix2.py)
+    {"protenix1", "protenix/protenix1.int8.bin.zst", protenix1Dn},
     {"intellifold2", "intellifold2/intellifold2.int8.bin.zst", r2},
     {"rosettafold3", "rosettafold3/rosettafold3.int8.bin.zst", rf3Absent},   // (its absent s_inputs rows)
     {"openbind0", "openfold3/openbind0.int8.bin.zst", r2},
+    // OpenFold3 preview-2 (AlQuraishi Lab, Apache-2.0): the release before openbind0 (OpenFold3 0.4.5)
+    {"openfold3", "openfold3/openfold3.int8.bin.zst", r2},
     {"opendde", "opendde/opendde.int8.bin.zst", openddeDn},
     // (OpenDDE-v2: Aureka, the OpenDDE-v2 Community License; colabfold-jax converters/opendde.py)
     {"opendde_v2", "opendde/opendde_v2.int8.bin.zst", opendde2Dn},
@@ -358,11 +363,11 @@ inline std::string ccd(const std::string& root) {
 // float32 blobs with its ESM-C 6B, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
-  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "mol1", "helico"};
+  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico"};
   return m;
 }
 inline std::string modelNames() {
-  return "af3, boltz2, chai1, protenix2, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
+  return "af3, boltz2, chai1, protenix2, protenix1, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
          "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2, ef2.1-fast, ef2.1 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)

@@ -394,9 +394,10 @@ inline int nucleicMsaCode(const std::string& kind, char c) {
 
 // msa-features.js capMainMsa: EACH CHAIN'S OWN rows (its query, then every row whose segment is not a pad), the first
 // `cap` of them, deduplicated on the aligned segment, the chains stacked side by side again (the block is dense, AF3's
-// layout: a row is not one chain's). Protein and RNA chains; a DNA chain's rows pass through
+// layout: a row is not one chain's). Protein and RNA chains; a DNA chain's rows pass through. keepRepeats: the first
+// `cap` as they are - OpenFold3 0.4.5 (openfold3), whose main MSA has no np.unique; 0.5.0 (openbind0) added it
 inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainOfColumn,
-                      const std::vector<std::string>* columnKinds = nullptr) {
+                      const std::vector<std::string>* columnKinds = nullptr, bool keepRepeats = false) {
   // (a chain per column: an alignment wider than the chains it is read against - another query's - would read past
   // the map, and which garbage it read decided the rows kept)
   if (chainOfColumn && (int)chainOfColumn->size() < parsed.length)
@@ -426,7 +427,7 @@ inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainO
         std::string_view sv(parsed.sequences[row].data() + r.from, (size_t)w);
         if (row > 0 && detail::allGaps(sv)) continue;
         ++taken;
-        if (seen.insert(sv).second) kept.push_back(row);
+        if (keepRepeats || seen.insert(sv).second) kept.push_back(row);
       }
     } else {
       kept.reserve((size_t)parsed.depth);
@@ -650,7 +651,8 @@ inline A3m dedupeUnpairedAgainstPaired(const A3m& unpaired, const A3m* paired, c
 inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::string>* columnKinds,
                              int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
                              bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
-                             int pairing = -1, const std::string* expectedQuery = nullptr) {   // (pairing: AF3's need_msa_pairing)
+                             int pairing = -1, const std::string* expectedQuery = nullptr,   // (pairing: AF3's need_msa_pairing)
+                             bool mainMsaKeepRepeats = false) {
   static const std::array<int8_t, 256> PROT_LUT = [] {
     std::array<int8_t, 256> t{};
     for (int i = 0; i < 256; ++i) { int c = af3MsaCode((char)i); t[i] = (int8_t)(c >= 0 ? c : 20); }
@@ -705,8 +707,8 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
   Parsed unpaired = alignment.blocks ? parse(alignment.hasUnpaired, alignment.unpaired) : parse(true, alignment.single);
   Parsed profileBlock = alignment.blocks ? parse(alignment.hasUnpairedProfile, alignment.unpairedProfile) : Parsed{};
   if (mainMsaCap > 0) {                           // (openbind0's main MSA: the unpaired block and the profile's rows)
-    if (unpaired.ok) unpaired.a = capMainMsa(unpaired.a, mainMsaCap, chainOfColumn, columnKinds);
-    if (profileBlock.ok) profileBlock.a = capMainMsa(profileBlock.a, mainMsaCap, chainOfColumn, columnKinds);
+    if (unpaired.ok) unpaired.a = capMainMsa(unpaired.a, mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
+    if (profileBlock.ok) profileBlock.a = capMainMsa(profileBlock.a, mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
   }
   if (protenixUnpairedMsa && (unpaired.ok || paired.ok)) {   // (protenix, opendde: pairedIntoUnpaired)
     const A3m* p = paired.ok ? &paired.a : nullptr;

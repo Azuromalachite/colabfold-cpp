@@ -23,6 +23,20 @@
 //               pLDDT. No alignment and no template either (af3_export.h refuses both): Helico's template embedder
 //               only ever builds Protenix's four empty slots (model/template.py)
 //               Modified residues and ligand atoms are UNK (20) in data.py to_features, not Protenix's CCD restype.
+//   openfold3   OpenFold3 preview-2 (OpenFold3 0.4.5, AlQuraishi Lab, Apache-2.0): openbind0's network, featuriser and
+//               widths - openbind0 IS its next release, 0.5.0 - but for the three things 0.5.0 changed (af3-any-model
+//               model_config.py and model_registry.py, which hold both to their own releases): the token
+//               transformer's pair LayerNorm once per block (PER_BLOCK_PAIR_LAYER_NORM: 24 attention_pair_bias
+//               layer_norm_z, where 0.5.0 runs it once for the stack), the column attention's pair bias from the
+//               TRANSPOSED pair (TRANSPOSED_COLUMN_PAIR_BIAS; swapTransposedBias here), and the main MSA's first
+//               16,384 rows kept WITH their repeats (of3_main_msa_dedupe False: 0.5.0's sample_processing/msa.py
+//               added the np.unique)
+//   protenix1   Protenix-v1 (ByteDance, Apache-2.0; Protenix v1.0.0's checkpoint run by Protenix v2.0.0): protenix2's
+//               network at stock AlphaFold 3 widths - c_z 128, triangle heads 4, the diffusion's pair 128 - but for its
+//               template stack, whose triangle multiplication is 128 wide on a 64-channel pair and whose attention is
+//               four heads of 32 (every width read off the blob's shapes, as Helico's are). Its featuriser is
+//               protenix2's in every row (colabfold-jax model_registry.py: PROTENIX_FAMILY shares every _FEATURISE
+//               entry, and every convention tuple names both), so it overrides nothing.
 // (included by dialect.h inside namespace lf)
 
 struct FamilyVariant {
@@ -34,12 +48,14 @@ struct FamilyVariant {
 inline const std::vector<FamilyVariant>& familyVariants() {
   static const std::vector<FamilyVariant> v = {
       {"opendde_v2", "opendde", {{"emptyTemplateGapAll", "true"}, {"unknownMasked", "true"}, {"ccdUnknownResidue", "false"}}},
+      {"openfold3", "openbind0", {{"perBlockPairLayerNorm", "true"}, {"swapTransposedBias", "true"}, {"mainMsaKeepRepeats", "true"}}},
       {"helico", "protenix2", {{"msaFree", "true"}, {"dedupeSelfMsa", "true"}, {"protenixConformers", "false"}, {"translateConformers", "false"}, {"ccdIdealConformers", "true"},
                               {"ccdRestype", "false"}, {"targetDnClass", "false"}, {"protenixDnClass", "false"},
                               {"atomizedUnknownRestype", "s:nucleic"}, {"entityKey", "s:helico"},
                               {"dropTerminalAtoms", "s:protein"},
                               {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"},
                               {"mseResidue", "null"}}},   // (Helico's MSE is not read against its featuriser: refused, as before)
+      {"protenix1", "protenix2", {}},
   };
   return v;
 }
