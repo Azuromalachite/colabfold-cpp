@@ -88,19 +88,36 @@ inline std::string decompress(const std::string& in, const char* what = "input")
   std::string out;
   std::vector<char> buf(1 << 20);
   In zi{in.data(), in.size(), 0};
+  size_t lastRc = 0;
   while (zi.pos < zi.size) {
+    const size_t before = zi.pos;
     Out zo{buf.data(), buf.size(), 0};
-    const size_t rc = step(ds, &zo, &zi);
-    if (isError(rc)) {
-      fprintf(stderr, "%s: zstd: %s\n", what, errName(rc));
+    lastRc = step(ds, &zo, &zi);
+    if (isError(lastRc)) {
+      fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
       exit(1);
     }
     out.append(buf.data(), zo.pos);
-    // A frame that consumed nothing and produced nothing cannot make progress; without this a
-    // truncated stream spins rather than saying so.
-    if (zo.pos == 0 && rc == 0) break;
+    // Stop only when neither input nor output moved; an empty frame advances zi.pos with zo.pos == 0.
+    if (zi.pos == before && zo.pos == 0) break;
+  }
+  // Drain buffered output only while the last frame has not finished (an extra empty-input call after
+  // rc == 0 asks for the next frame header and returns non-zero).
+  for (In none{nullptr, 0, 0}; lastRc != 0;) {
+    Out zo{buf.data(), buf.size(), 0};
+    lastRc = step(ds, &zo, &none);
+    if (isError(lastRc)) {
+      fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
+      exit(1);
+    }
+    out.append(buf.data(), zo.pos);
+    if (zo.pos == 0) break;
   }
   release(ds);
+  if (lastRc != 0 || zi.pos < zi.size) {
+    fprintf(stderr, "%s: zstd: truncated stream\n", what);
+    exit(1);
+  }
   return out;
 }
 
@@ -115,27 +132,33 @@ inline void decompressFile(const std::string& path, const std::function<bool(con
   void* ds = z.create();
   z.init(ds);
   std::vector<char> in(1 << 20), out(1 << 20);
-  bool more = true;
-  size_t got;
-  while (more && (got = fread(in.data(), 1, in.size(), f)) > 0) {
+  bool more = true, stalled = false;
+  size_t got, lastRc = 0;
+  while (more && !stalled && (got = fread(in.data(), 1, in.size(), f)) > 0) {
     In zi{in.data(), got, 0};
     while (more && zi.pos < zi.size) {
+      const size_t before = zi.pos;
       Out zo{out.data(), out.size(), 0};
-      const size_t rc = z.step(ds, &zo, &zi);
-      if (z.isError(rc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(rc)); exit(1); }
+      lastRc = z.step(ds, &zo, &zi);
+      if (z.isError(lastRc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(lastRc)); exit(1); }
       if (zo.pos) more = sink(out.data(), zo.pos);
+      if (zi.pos == before && zo.pos == 0) { stalled = true; break; }
     }
   }
-  // (a last step that filled the output buffer may leave decoded bytes inside the decoder: flushed with no input)
-  for (In none{nullptr, 0, 0}; more;) {
+  // Drain buffered output only while the last frame has not finished.
+  for (In none{nullptr, 0, 0}; more && !stalled && lastRc != 0;) {
     Out zo{out.data(), out.size(), 0};
-    const size_t rc = z.step(ds, &zo, &none);
-    if (z.isError(rc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(rc)); exit(1); }
+    lastRc = z.step(ds, &zo, &none);
+    if (z.isError(lastRc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(lastRc)); exit(1); }
     if (zo.pos) more = sink(out.data(), zo.pos);
-    if (zo.pos < zo.size) break;
+    if (zo.pos == 0) break;
   }
   z.release(ds);
   fclose(f);
+  if (more && (lastRc != 0 || stalled)) {
+    fprintf(stderr, "%s: zstd: truncated stream\n", path.c_str());
+    exit(1);
+  }
 }
 
 /** The file's text, decompressed if it is a zstd frame and returned as it is if it is not. */

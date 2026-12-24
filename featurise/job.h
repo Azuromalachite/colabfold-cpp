@@ -501,6 +501,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
     }
     LigandRef r; r.kind = LigandRef::Code; r.code = xl->code;
     x.ligands.push_back(r);
+    x.ligandIds.push_back("");
     x.bonds.push_back({ends[0], BondEnd{ligandAsym, 1, true, xl->attach1}});
     x.bonds.push_back({ends[1], BondEnd{ligandAsym, 1, true, xl->attach2}});
   }
@@ -603,6 +604,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
       if ((kind != "protein" && kind != "rna" && kind != "dna") || !body.isObject()) continue;
       const Json* id = body.get("id");
       int copies = id != nullptr && id->isArray() ? (int)id->a.size() : 1;
+      if (kind != "protein") { polymerCopy += copies; continue; }
       const Json* list = body.get("templates");
       for (int c = 0; c < copies; ++c) {
         if (list != nullptr && list->isArray())
@@ -626,8 +628,13 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
               jt.coordinateTarget = target->b;
             }
             if (q) {
+              for (const Json* idxList : {q, ti})
+                for (const Json& v : idxList->a)
+                  if (!v.isNumber() || !jsIsInteger(v.n) || v.n < 0 || v.n > (double)INT32_MAX)
+                    throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
+                                             + ": queryIndices and templateIndices hold whole numbers from 0");
               jt.hasMapping = true;
-              for (size_t i = 0; i < q->a.size(); ++i) jt.mapping.push_back({(int)jsToNumber(&q->a[i]), (int)jsToNumber(&ti->a[i])});
+              for (size_t i = 0; i < q->a.size(); ++i) jt.mapping.push_back({(int)q->a[i].n, (int)ti->a[i].n});
             }
             if (lifted->size() <= k) lifted->resize(k + 1);
             (*lifted)[k].push_back(std::move(jt));

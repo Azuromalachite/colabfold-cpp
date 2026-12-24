@@ -184,8 +184,11 @@ inline System buildSystem(const Structure& s) {
             const VariantDef& D = it->second;
             if (D.atoms.size() != R.atoms.size()) fail("residue " + R.name + " " + R.id + " has " + std::to_string(R.atoms.size()) + " atoms, its template " + std::to_string(D.atoms.size()));
             resBase.push_back(S.n); vdef.push_back(&D); resPos.push_back({(int)c, (int)r}); S.variant.push_back(v);
+            std::vector<char> seen(D.atoms.size(), 0);
             for (const Atom& a : R.atoms) {
                 const int k = D.find(a.name); if (k < 0) fail("atom " + a.name + " of " + R.name + " " + R.id + " is not in its template");
+                if (seen[k]) fail("duplicate atom " + a.name + " in residue " + R.name + " " + R.id);
+                seen[k] = 1;
                 const AtomDef& d = D.atoms[k];
                 for (int m = 0; m < 3; m++) S.x.push_back(a.x[m]);
                 S.q.push_back(d.q); S.sig.push_back(d.sig); S.eps.push_back(d.eps); S.mass.push_back(d.mass); S.heavy.push_back(d.element != "H"); S.element.push_back(d.element); S.cls.push_back(d.cls);

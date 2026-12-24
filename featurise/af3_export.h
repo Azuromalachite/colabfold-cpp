@@ -451,8 +451,11 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
         sparseRows([&](size_t r, std::vector<float>& d) { std::copy(meanFeatures.begin() + r * width, meanFeatures.begin() + (r + 1) * width, d.begin()); },
                    pairs, width, idx, val, K);
       } else if (p.real) {
-        FusedRows rows = rowsFor(slots[p.slot]);
-        sparseRows([&](size_t r, std::vector<float>& d) { rows.fill((int)(r / tokens), (int)(r % tokens), d); }, pairs, width, idx, val, K);
+        const auto& sm = slots[p.slot];
+        if (D.boltz2TemplateFeatures) sparseBoltz2Rows(sm.slot, sm.mask, tokens, idx, val, K);
+        else if (D.rosettafold3TemplateFeatures) sparseRosettafold3Rows(sm.slot, sm.mask, tokens, idx, val, K);
+        else if (D.fusedDistogramBins <= 0) throw std::runtime_error("dialect.fusedTemplateLayout has no default");
+        else sparseProtenixRows(sm.slot, sm.mask, tokens, D.fusedDistogramBins, D.fusedRestypes, idx, val, K);
       } else {
         // fusedTemplateFeaturesSparse(undefined, ...): every row the empty columns, sorted, value 1
         std::vector<int> columns = emptyColumns(p.emptyAatype != 0);
@@ -463,8 +466,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
         for (size_t r = 0; r < pairs; ++r)
           for (int c = 0; c < (int)columns.size(); ++c) { idx[r * K + c] = columns[c]; val[r * K + c] = 1.0f; }
       }
-      E.i(q + ".featuresIdx", idx);
-      E.t(q + ".featuresVal", val);
+      E.i(q + ".featuresIdx", std::move(idx));
+      E.t(q + ".featuresVal", std::move(val));
       E.m(q + ".featuresK", K);
     } else if (p.real) {
       TemplateSlot read = slots[p.slot].slot;   // (openbind0: a modified residue is typed UNK, its N, CA, C and CB in ALA's slots)

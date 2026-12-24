@@ -48,7 +48,7 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
       if (x < n) nb.push_back(x);
     }
     const int total = (int)m.atomBonds[i].size();
-    if (total < 3 || total > 4) continue;
+    if (total < 3 || total > 4 || nb.size() < 3 || nb.size() > 4) continue;
     Stereo0D s;
     s.type = 't';
     s.central = i;
