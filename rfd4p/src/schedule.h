@@ -174,6 +174,10 @@ inline void validateSampler(const SamplerCfg& c) {
       fprintf(stderr, "Schedule mode not recognized %s\n", m.schedule.mode.c_str());
       exit(1);
     }
+    if (m.schedule.tailSteps < 0) {
+      fprintf(stderr, "tail_steps must be >= 0\n");
+      exit(1);
+    }
     if (m.schedule.tailSteps && m.schedule.tailMult < 2) {
       fprintf(stderr, "tail_step_multiplier must be an integer >= 2\n");
       exit(1);
@@ -225,7 +229,8 @@ inline std::vector<double> baseScheduleFull(const std::string& mode, int nsteps,
 inline std::vector<double> withTail(bool tsrSafe, const SchedCfg& c, int nsteps) {
   auto base = [&](int k) { return tsrSafe ? baseSchedule(c.mode, k, c.p) : baseScheduleFull(c.mode, k, c.p); };
   const int m = c.tailMult;
-  const int ts = nsteps >= c.tailSteps * m ? c.tailSteps : nsteps / (2 * std::max(1, m));
+  if (c.tailSteps <= 0 || m < 2) return base(nsteps);
+  const int ts = (long long)nsteps >= (long long)c.tailSteps * m ? c.tailSteps : nsteps / (2 * m);
   if (!ts) return base(nsteps);
   const int baseSteps = nsteps - (m - 1) * ts;
   const int fine = baseSteps * m;
