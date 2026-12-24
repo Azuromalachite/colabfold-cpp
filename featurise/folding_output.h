@@ -67,7 +67,9 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     for (const auto* axis : {"Cartn_x", "Cartn_y", "Cartn_z"})
       if (!std::isfinite(jsNumberOf(at(sites, axis, i)))) throw std::runtime_error("Native output has missing/nonfinite coordinates");
   }
+  const auto* jobNumbering = job.get("residueNumbering");
   auto nativeEndpoint = [&](const Endpoint& ep) -> Endpoint {
+    if (jobNumbering && jobNumbering->get(std::get<0>(ep))) return ep;
     auto it = nonpolyToNative.find({std::get<0>(ep), std::get<1>(ep)});
     return it == nonpolyToNative.end() ? ep : Endpoint{std::get<0>(ep), it->second, std::get<2>(ep)};
   };
@@ -139,8 +141,8 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     for (size_t i = 0; i < n; ++i) {
       const auto a = endpoint(links, "ptnr1_", i), b = endpoint(links, "ptnr2_", i);
       if (!atoms.count(a) || !atoms.count(b)) throw std::runtime_error("Emitted bond refers to absent atoms");
-      auto it = declared.find(edge(a,b));
-      if (it == declared.end()) it = declared.find(edge(nativeEndpoint(a), nativeEndpoint(b)));
+      auto it = declared.find(edge(nativeEndpoint(a), nativeEndpoint(b)));
+      if (it == declared.end()) it = declared.find(edge(a,b));
       if (it != declared.end()) {
         auto& type = links.at("conn_type_id")[i]; auto& order = links.at("pdbx_value_order")[i];
         const auto& [kind, expected] = it->second;
