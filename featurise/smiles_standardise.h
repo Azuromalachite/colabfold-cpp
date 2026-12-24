@@ -110,24 +110,41 @@ inline const std::vector<int>& valenceList(int z) {
   return v[z];
 }
 inline bool isEarlyAtom(int z) {   // Atom.cpp: to the left of carbon
-  static const std::set<int> early = {3, 4, 5, 11, 12, 13, 19, 20, 21, 22, 30, 31, 32, 37, 38, 39, 40, 41, 48, 49, 50, 51,
-                                      55, 56, 57, 58, 59, 60, 61, 72, 73, 80, 81, 82, 83, 87, 88, 89, 90, 91, 92, 93};
-  return early.count(z) || z >= 104;
+  static const std::array<uint8_t, 104> early = [] {
+    std::array<uint8_t, 104> t{};
+    for (int e : {3, 4, 5, 11, 12, 13, 19, 20, 21, 22, 30, 31, 32, 37, 38, 39, 40, 41, 48, 49, 50, 51,
+                  55, 56, 57, 58, 59, 60, 61, 72, 73, 80, 81, 82, 83, 87, 88, 89, 90, 91, 92, 93}) t[e] = 1;
+    return t;
+  }();
+  return z >= 104 || (z >= 0 && early[z] != 0);
 }
 inline bool isMetal(int z) {   // QueryOps makeMAtomQuery
-  static const std::set<int> nonMetals = {0, 1, 2, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 33, 34, 35, 36, 52, 53, 54, 85, 86};
-  return !nonMetals.count(z);
+  static const std::array<uint8_t, 87> nonMetals = [] {
+    std::array<uint8_t, 87> t{};
+    for (int e : {0, 1, 2, 5, 6, 7, 8, 9, 10, 14, 15, 16, 17, 18, 33, 34, 35, 36, 52, 53, 54, 85, 86}) t[e] = 1;
+    return t;
+  }();
+  return z < 0 || z >= 87 || nonMetals[z] == 0;
 }
 // chembl_structure_pipeline/exclude_flag.py METAL_LIST
 inline bool excludedMetal(int z) {
-  static const std::set<int> m = {21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 57,
-                                  72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 89, 58, 59, 60, 61, 62, 63, 64, 65,
-                                  66, 67, 68, 69, 70, 71, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 32, 51};
-  return m.count(z) > 0;
+  static const std::array<uint8_t, 104> m = [] {
+    std::array<uint8_t, 104> t{};
+    for (int e : {21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 39, 40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 57,
+                  72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 89, 58, 59, 60, 61, 62, 63, 64, 65,
+                  66, 67, 68, 69, 70, 71, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 32, 51}) t[e] = 1;
+    return t;
+  }();
+  return z >= 0 && z < 104 && m[z] != 0;
 }
 
 // ---------------------------------------------------------------- the molecule, as a Graph RDKit's view is read from
 inline int hsOf(const Atom& a) { return a.hasHydrogens ? a.hydrogens : 0; }
+inline std::vector<double> bondOrderSums(const Graph& g) {
+  std::vector<double> sums(g.atoms.size(), 0.0);
+  for (const auto& b : g.bonds) { sums[b.from] += b.order; sums[b.to] += b.order; }
+  return sums;
+}
 inline int kekuleValence(const Graph& g, int i) {
   double v = hsOf(g.atoms[i]);
   for (auto& b : g.bonds) if (b.from == i || b.to == i) v += b.order;
@@ -135,10 +152,10 @@ inline int kekuleValence(const Graph& g, int i) {
 }
 // SanitizeMol's strict valence check (Atom.cpp calculateExplicitValence), over the Kekule orders
 inline void checkValences(const Graph& g) {
+  const std::vector<double> sums = bondOrderSums(g);
   for (int i = 0; i < (int)g.atoms.size(); ++i) {
     const Atom& a = g.atoms[i];
-    double accum = a.bracket ? hsOf(a) : 0;
-    for (auto& b : g.bonds) if (b.from == i || b.to == i) accum += b.order;
+    double accum = (a.bracket ? hsOf(a) : 0) + sums[i];
     const auto& ovalens = valenceList(a.element);
     int effective = a.element;
     if (ovalens.size() > 1 || ovalens[0] != -1) effective = a.element - a.charge;
@@ -157,16 +174,22 @@ inline void checkValences(const Graph& g) {
 // a bracketed atom whose valence its element, at its charge, does not take is a radical to RDKit (assignRadicals): it
 // is written in brackets, [S], and is not a stereocentre - one written with a tag is refused, this port having no rule
 // for which tags RDKit keeps on a radical
-inline bool isRadical(const Graph& g, int i) {
-  const Atom& a = g.atoms[i];
+inline bool isRadicalWithValence(const Atom& a, int kval) {
   if (!a.bracket || valenceList(a.element)[0] == -1) return false;
   const auto& valens = valenceList(a.element - a.charge);
   if (valens[0] == -1) return false;
-  return std::find(valens.begin(), valens.end(), kekuleValence(g, i)) == valens.end();
+  return std::find(valens.begin(), valens.end(), kval) == valens.end();
+}
+inline bool isRadical(const Graph& g, int i) {
+  return isRadicalWithValence(g.atoms[i], kekuleValence(g, i));
 }
 inline void refuseChiralRadicals(const Graph& g, const std::string& smiles) {
+  bool any = false;
+  for (const auto& a : g.atoms) if (a.chirality) { any = true; break; }
+  if (!any) return;
+  const std::vector<double> sums = bondOrderSums(g);
   for (int i = 0; i < (int)g.atoms.size(); ++i)
-    if (g.atoms[i].chirality && isRadical(g, i))
+    if (g.atoms[i].chirality && isRadicalWithValence(g.atoms[i], (int)std::lround(hsOf(g.atoms[i]) + sums[i])))
       throw std::runtime_error("standardise: atom " + std::to_string(i) + " (" + symbolOf(g.atoms[i].element) + ") of \"" +
                                smiles + "\" is a radical with a stereo tag, which this port does not follow");
 }
@@ -190,11 +213,20 @@ inline void refillImplicit(Graph& g, int i) {
 struct Working {
   Graph g;
   bool sanitized = false;   // a Normalizer transform has run, so bond types are AROMATIC; before it, kekulized with flags
+  bool fresh = false;
   RMolecule m;              // RDKit's aromaticity over g
   std::vector<std::vector<Step>> nb;
   void refresh() {
     m = rdkitMolecule(g);
     nb = adjacency(g);
+    fresh = true;
+  }
+  void ensureFresh() { if (!fresh) refresh(); }
+  void markDirty() { fresh = false; }
+  int kekuleValenceOf(int i) const {
+    double v = hsOf(g.atoms[i]);
+    for (const auto& s : nb[i]) v += s.order;
+    return (int)std::lround(v);
   }
   int z(int i) const { return g.atoms[i].element; }
   int charge(int i) const { return g.atoms[i].charge; }
@@ -261,7 +293,7 @@ inline void removeBond(Graph& g, int k) {
 // ---------------------------------------------------------------- normalize_mol
 // the alkoxide split: [Li,Na,K;+0]-[#7,#8;+0] -> the bond removed, the metal +1 and its partner -1
 inline void splitAlkoxides(Working& w) {
-  w.refresh();
+  w.ensureFresh();
   std::vector<std::pair<int, int>> pairs;
   for (size_t k = 0; k < w.g.bonds.size(); ++k) {
     const Bond& b = w.g.bonds[k];
@@ -284,6 +316,7 @@ inline void splitAlkoxides(Working& w) {
     w.g.atoms[other].charge = -1;
     refillImplicit(w.g, metal);
     refillImplicit(w.g, other);
+    w.markDirty();
   }
 }
 
@@ -335,13 +368,13 @@ inline std::vector<Rule> normalizerRules() {
   // the sanitisation before them; checked so that a change to that order cannot pass silently
   r.push_back({"Quaternary N", [](Working& w, bool&) {
     for (int n = 0; n < (int)w.g.atoms.size(); ++n)
-      if (w.aliphatic(n, 7) && w.charge(n) == 0 && w.degree(n) + w.hs(n) == 4 && kekuleValence(w.g, n) == 4)
+      if (w.aliphatic(n, 7) && w.charge(n) == 0 && w.degree(n) + w.hs(n) == 4 && w.kekuleValenceOf(n) == 4)
         throw std::runtime_error("standardise: a neutral four-valent nitrogen reached the Normalizer");
     return false;
   }});
   r.push_back({"Trivalent O", [](Working& w, bool&) {
     for (int o = 0; o < (int)w.g.atoms.size(); ++o)
-      if (w.aliphatic(o, 8) && w.charge(o) == 0 && kekuleValence(w.g, o) == 3)
+      if (w.aliphatic(o, 8) && w.charge(o) == 0 && w.kekuleValenceOf(o) == 3)
         throw std::runtime_error("standardise: a neutral three-valent oxygen reached the Normalizer");
     return false;
   }});
@@ -487,36 +520,46 @@ inline void restoreRdkitTags(Graph& g, const std::vector<int>& before) {
     }
 }
 inline void normalize(Working& w) {
-  const auto rules = normalizerRules();
+  static const std::vector<Rule> rules = normalizerRules();
+  bool hasChiral = false;
+  for (const auto& a : w.g.atoms) if (a.chirality) { hasChiral = true; break; }
   std::set<std::string> noops;
+  std::vector<int> tags;
+  bool tagsFresh = false;
   for (int restart = 0; restart < 200; ++restart) {   // MAX_RESTARTS
     bool applied = false;
-    for (auto& rule : rules) {
-      w.refresh();
+    w.ensureFresh();
+    if (hasChiral && !tagsFresh) { tags = rdkitTags(w.g); tagsFresh = true; }
+    for (const auto& rule : rules) {
       bool noop = false;
-      const std::vector<int> tags = rdkitTags(w.g);
       if (!rule.apply(w, noop)) continue;
-      restoreRdkitTags(w.g, tags);
+      if (hasChiral) restoreRdkitTags(w.g, tags);
       if (noop) {
         if (noops.count(rule.name)) continue;
         noops.insert(rule.name);
         w.sanitized = true;
         dropBondDirections(w);
+        w.markDirty();
+        tagsFresh = false;
         applied = true;
         break;
       }
+      w.markDirty();
+      tagsFresh = false;
       // applyTransform: the rule again until it matches nowhere, at most twenty sites
       int sites = 1;
       for (;;) {
         w.refresh();
+        if (hasChiral) tags = rdkitTags(w.g);
         bool again = false;
-        const std::vector<int> tags = rdkitTags(w.g);
         if (!rule.apply(w, again) || again) break;
-        restoreRdkitTags(w.g, tags);
+        if (hasChiral) restoreRdkitTags(w.g, tags);
+        w.markDirty();
         if (++sites > 20) throw std::runtime_error(std::string("standardise: '") + rule.name + "' at more than twenty sites");
       }
       w.sanitized = true;
       dropBondDirections(w);
+      w.markDirty();
       applied = true;
       break;
     }
@@ -526,7 +569,7 @@ inline void normalize(Working& w) {
 
 // ---------------------------------------------------------------- uncharge_mol (MolStandardize/Charge.cpp Uncharger)
 inline void uncharge(Working& w) {
-  w.refresh();
+  w.ensureFresh();
   int n = (int)w.g.atoms.size();
   auto negNbr = [&](int i) { int c = 0; for (auto& s : w.nb[i]) if (w.charge(s.atom) == -1) ++c; return c; };
   auto posNbr = [&](int i) { for (auto& s : w.nb[i]) if (w.charge(s.atom) >= 1 && w.charge(s.atom) <= 4) return true; return false; };
@@ -639,6 +682,7 @@ inline void uncharge(Working& w) {
     }
     w.g.atoms[i].hydrogens = h; w.g.atoms[i].hasHydrogens = true; w.g.atoms[i].bracket = true;
   };
+  bool changed = false;
   int surplus = (int)negAtoms.size() - qMatched;
   if (surplus) {
     for (auto& pr : negAtoms) {
@@ -646,6 +690,7 @@ inline void uncharge(Working& w) {
       if (d != 0) {
         setHs(i, w.hs(i) + d);
         w.g.atoms[i].charge += 1;
+        changed = true;
         if (!--surplus) break;
       }
     }
@@ -659,16 +704,18 @@ inline void uncharge(Working& w) {
         if (!d) break;
         setHs(i, w.hs(i) + d);
         w.g.atoms[i].charge -= 1;
+        changed = true;
         --net;
       }
       if (!net) break;
     }
   }
+  if (changed) w.markDirty();
 }
 
 // flatten_tartrate_mol: a free tartaric acid fragment (OC(=O)C(O)C(O)C(=O)O, every degree as written) loses its tags
 inline void flattenTartrate(Working& w) {
-  w.refresh();
+  w.ensureFresh();
   for (int c3 = 0; c3 < (int)w.g.atoms.size(); ++c3) {
     for (auto& mid : w.nb[c3]) {
       int c5 = mid.atom;
@@ -714,73 +761,125 @@ struct Fragment {
   int degree(int a) const { return (int)m.atomBonds[a].size(); }
   bool inRing(int b) const { return m.bondRingCount[b] > 0; }
 
-  void findCycles(int atom, int inBond, std::vector<int>& colors) {
-    colors[atom] = GREY;
-    std::vector<std::tuple<long long, int, int>> possibles;
-    for (int b : m.atomBonds[atom]) {
-      if (b == inBond) continue;
-      int o = other(b, atom);
-      long long rank = ranks[o];
-      if (colors[o] == GREY) rank = rank - (MAX_BONDTYPE + 1) * MAX_NATOMS * MAX_NATOMS + (MAX_BONDTYPE - type[b]) * MAX_NATOMS;
-      else if (inRing(b)) rank += (MAX_BONDTYPE - type[b]) * MAX_NATOMS * MAX_NATOMS;
-      possibles.emplace_back(rank, o, b);
-    }
-    std::stable_sort(possibles.begin(), possibles.end(), [](auto& x, auto& y) { return std::get<0>(x) < std::get<0>(y); });
-    for (auto& [rank, o, b] : possibles) {
-      if (colors[o] == WHITE) findCycles(o, b, colors);
-      else if (colors[o] == GREY) { ringClosures[o].push_back(b); ringClosures[atom].push_back(b); }
-    }
-    colors[atom] = BLACK;
-  }
-  void buildStack(int atom, int inBond, std::vector<int>& colors, std::vector<char>& cyclesAvailable) {
-    std::vector<char> seenFromHere(m.atoms.size(), 0);
-    seenFromHere[atom] = 1;
-    stack.push_back({S_ATOM, atom, -1});
-    colors[atom] = GREY;
-    std::vector<int> trav;
-    if (inBond >= 0) trav.push_back(inBond);
-    if (!ringClosures[atom].empty()) {
-      std::vector<int> closed;
-      for (int b : ringClosures[atom]) {
-        trav.push_back(b);
-        seenFromHere[other(b, atom)] = 1;
-        if (ringClosureIdx[b] > 0) {
-          stack.push_back({S_BOND, b, atom});
-          stack.push_back({S_RING, -1, ringClosureIdx[b]});
-          closed.push_back(ringClosureIdx[b] - 1);
-        } else {
-          int lowest = -1;
-          for (int c = 0; c < (int)cyclesAvailable.size(); ++c) if (cyclesAvailable[c]) { lowest = c; break; }
-          if (lowest < 0) throw std::runtime_error("Too many rings open at once. SMILES cannot be generated.");
-          cyclesAvailable[lowest] = 0;
-          ringClosureIdx[b] = lowest + 1;
-          stack.push_back({S_RING, -1, lowest + 1});
-        }
+  void findCycles(int startAtom, int startInBond, std::vector<int>& colors) {
+    struct Frame {
+      int atom;
+      std::vector<std::tuple<long long, int, int>> possibles;
+      size_t idx = 0;
+    };
+    std::vector<Frame> frames;
+    auto pushAtom = [&](int atom, int inBond) {
+      colors[atom] = GREY;
+      std::vector<std::tuple<long long, int, int>> possibles;
+      possibles.reserve(m.atomBonds[atom].size());
+      for (int b : m.atomBonds[atom]) {
+        if (b == inBond) continue;
+        int o = other(b, atom);
+        long long rank = ranks[o];
+        if (colors[o] == GREY) rank = rank - (MAX_BONDTYPE + 1) * MAX_NATOMS * MAX_NATOMS + (MAX_BONDTYPE - type[b]) * MAX_NATOMS;
+        else if (inRing(b)) rank += (MAX_BONDTYPE - type[b]) * MAX_NATOMS * MAX_NATOMS;
+        possibles.emplace_back(rank, o, b);
       }
-      for (int c : closed) cyclesAvailable[c] = 1;
+      if (possibles.size() > 1)
+        std::stable_sort(possibles.begin(), possibles.end(), [](auto& x, auto& y) { return std::get<0>(x) < std::get<0>(y); });
+      frames.push_back({atom, std::move(possibles), 0});
+    };
+    pushAtom(startAtom, startInBond);
+    while (!frames.empty()) {
+      auto& f = frames.back();
+      if (f.idx == f.possibles.size()) {
+        colors[f.atom] = BLACK;
+        frames.pop_back();
+        continue;
+      }
+      auto [rank, o, b] = f.possibles[f.idx++];
+      if (colors[o] == WHITE) pushAtom(o, b);
+      else if (colors[o] == GREY) { ringClosures[o].push_back(b); ringClosures[f.atom].push_back(b); }
     }
-    std::vector<std::tuple<long long, int, int>> possibles;
-    for (int b : m.atomBonds[atom]) {
-      if (b == inBond) continue;
-      int o = other(b, atom);
-      if (colors[o] != WHITE || seenFromHere[o]) continue;
-      long long rank = ranks[o];
-      if (inRing(b)) rank += (MAX_BONDTYPE - type[b]) * MAX_NATOMS * MAX_NATOMS;
-      possibles.emplace_back(rank, o, b);
+  }
+  void buildStack(int startAtom, int startInBond, std::vector<int>& colors, std::vector<char>& cyclesAvailable) {
+    struct Frame {
+      int atom;
+      std::vector<int> trav;
+      std::vector<std::tuple<long long, int, int>> possibles;
+      size_t k = 0;
+      bool pendingClose = false;
+      int closeK = 0;
+    };
+    std::vector<int> seenStamp(m.atoms.size(), 0);
+    int stamp = 0;
+    std::vector<Frame> frames;
+    auto pushAtom = [&](int atom, int inBond) {
+      ++stamp;
+      seenStamp[atom] = stamp;
+      stack.push_back({S_ATOM, atom, -1});
+      colors[atom] = GREY;
+      std::vector<int> trav;
+      if (inBond >= 0) trav.push_back(inBond);
+      if (!ringClosures[atom].empty()) {
+        std::vector<int> closed;
+        for (int b : ringClosures[atom]) {
+          trav.push_back(b);
+          seenStamp[other(b, atom)] = stamp;
+          if (ringClosureIdx[b] > 0) {
+            stack.push_back({S_BOND, b, atom});
+            stack.push_back({S_RING, -1, ringClosureIdx[b]});
+            closed.push_back(ringClosureIdx[b] - 1);
+          } else {
+            int lowest = -1;
+            for (int c = 0; c < (int)cyclesAvailable.size(); ++c) if (cyclesAvailable[c]) { lowest = c; break; }
+            if (lowest < 0) throw std::runtime_error("Too many rings open at once. SMILES cannot be generated.");
+            cyclesAvailable[lowest] = 0;
+            ringClosureIdx[b] = lowest + 1;
+            stack.push_back({S_RING, -1, lowest + 1});
+          }
+        }
+        for (int c : closed) cyclesAvailable[c] = 1;
+      }
+      std::vector<std::tuple<long long, int, int>> possibles;
+      possibles.reserve(m.atomBonds[atom].size());
+      for (int b : m.atomBonds[atom]) {
+        if (b == inBond) continue;
+        int o = other(b, atom);
+        if (colors[o] != WHITE || seenStamp[o] == stamp) continue;
+        long long rank = ranks[o];
+        if (inRing(b)) rank += (MAX_BONDTYPE - type[b]) * MAX_NATOMS * MAX_NATOMS;
+        possibles.emplace_back(rank, o, b);
+      }
+      if (possibles.size() > 1)
+        std::stable_sort(possibles.begin(), possibles.end(), [](auto& x, auto& y) { return std::get<0>(x) < std::get<0>(y); });
+      frames.push_back({atom, std::move(trav), std::move(possibles), 0, false, 0});
+    };
+    pushAtom(startAtom, startInBond);
+    while (!frames.empty()) {
+      auto& f = frames.back();
+      if (f.pendingClose) {
+        stack.push_back({S_CLOSE, -1, f.closeK});
+        f.pendingClose = false;
+      }
+      bool descended = false;
+      while (f.k < f.possibles.size()) {
+        size_t k = f.k++;
+        auto [rank, o, b] = f.possibles[k];
+        if (colors[o] != WHITE) continue;
+        f.trav.push_back(b);
+        bool branch = k + 1 != f.possibles.size();
+        if (branch) {
+          stack.push_back({S_OPEN, -1, (int)k});
+          f.pendingClose = true;
+          f.closeK = (int)k;
+        }
+        stack.push_back({S_BOND, b, f.atom});
+        pushAtom(o, b);
+        descended = true;
+        break;
+      }
+      if (!descended) {
+        travOrder[f.atom] = std::move(f.trav);
+        colors[f.atom] = BLACK;
+        frames.pop_back();
+      }
     }
-    std::stable_sort(possibles.begin(), possibles.end(), [](auto& x, auto& y) { return std::get<0>(x) < std::get<0>(y); });
-    for (size_t k = 0; k < possibles.size(); ++k) {
-      auto [rank, o, b] = possibles[k];
-      if (colors[o] != WHITE) continue;
-      trav.push_back(b);
-      bool branch = k + 1 != possibles.size();
-      if (branch) stack.push_back({S_OPEN, -1, (int)k});
-      stack.push_back({S_BOND, b, atom});
-      buildStack(o, b, colors, cyclesAvailable);
-      if (branch) stack.push_back({S_CLOSE, -1, (int)k});
-    }
-    travOrder[atom] = trav;
-    colors[atom] = BLACK;
   }
 
   // ---- Canon.cpp's double bond canonicalisation
@@ -1079,27 +1178,42 @@ struct Fragment {
     const RAtom& at = m.atoms[a];
     int zz = at.element;
     std::string sym = symbolOf(zz);
-    static const std::set<int> organic = {5, 6, 7, 8, 9, 15, 16, 17, 35, 53};
-    static const std::set<int> lowercase = {5, 6, 7, 8, 14, 15, 16, 33, 34, 52};
+    static const std::array<uint8_t, 54> organic = [] {
+      std::array<uint8_t, 54> t{};
+      for (int e : {5, 6, 7, 8, 9, 15, 16, 17, 35, 53}) t[e] = 1;
+      return t;
+    }();
+    static const std::array<uint8_t, 54> lowercase = [] {
+      std::array<uint8_t, 54> t{};
+      for (int e : {5, 6, 7, 8, 14, 15, 16, 33, 34, 52}) t[e] = 1;
+      return t;
+    }();
+    static const std::array<int, 54> defaultValence = [] {
+      std::array<int, 54> t{};
+      t[5] = 3; t[6] = 4; t[7] = 3; t[8] = 2; t[9] = 1;
+      t[15] = 3; t[16] = 2; t[17] = 1; t[35] = 1; t[53] = 1;
+      return t;
+    }();
+    const bool isOrg = zz >= 0 && zz < 54 && organic[zz] != 0;
     std::string chir = tag[a] == CHI_CW ? "@@" : tag[a] == CHI_CCW ? "@" : "";
-    bool bracket = !organic.count(zz) || at.charge || at.isotope || !chir.empty() || at.map || radical[a];
+    bool bracket = !isOrg || at.charge || at.isotope || !chir.empty() || at.map || radical[a];
     if (!bracket) {
-      static const std::map<int, int> defaultValence = {{5, 3}, {6, 4}, {7, 3}, {8, 2}, {9, 1}, {15, 3}, {16, 2}, {17, 1}, {35, 1}, {53, 1}};
       if ((zz == 7 || zz == 15) && at.aromatic && at.hs > 0) bracket = true;   // (sanitisation's adjustHs makes them explicit)
-      else if (totalValence[a] != defaultValence.at(zz) && at.hs > 0) bracket = true;
+      else if (totalValence[a] != defaultValence[zz] && at.hs > 0) bracket = true;
     }
     if (!bracket) for (int b : m.atomBonds[a]) if (isMetal(m.atoms[other(b, a)].element)) bracket = true;
-    if (at.aromatic && sym[0] >= 'A' && sym[0] <= 'Z' && lowercase.count(zz)) sym[0] = (char)std::tolower((unsigned char)sym[0]);
+    if (at.aromatic && sym[0] >= 'A' && sym[0] <= 'Z' && zz >= 0 && zz < 54 && lowercase[zz]) sym[0] = (char)std::tolower((unsigned char)sym[0]);
     std::string res;
-    if (bracket) res += "[";
+    if (bracket) res += '[';
     if (at.isotope) res += std::to_string(at.isotope);
-    res += sym + chir;
+    res += sym;
+    res += chir;
     if (bracket) {
-      if (at.hs > 0) { res += "H"; if (at.hs > 1) res += std::to_string(at.hs); }
-      if (at.charge > 0) { res += "+"; if (at.charge > 1) res += std::to_string(at.charge); }
+      if (at.hs > 0) { res += 'H'; if (at.hs > 1) res += std::to_string(at.hs); }
+      if (at.charge > 0) { res += '+'; if (at.charge > 1) res += std::to_string(at.charge); }
       else if (at.charge < 0) res += at.charge < -1 ? std::to_string(at.charge) : "-";
-      if (at.map) res += ":" + std::to_string(at.map);
-      res += "]";
+      if (at.map) { res += ':'; res += std::to_string(at.map); }
+      res += ']';
     }
     return res;
   }
@@ -1124,17 +1238,20 @@ struct Fragment {
   std::vector<char> radical;
 
   std::string write() {
-    std::ostringstream res;
+    std::string res;
+    res.reserve(stack.size() * 2);
     std::map<int, int> closure;
     std::vector<int> toErase;
     for (auto& e : stack) {
       switch (e.kind) {
         case S_ATOM:
-          for (int r : toErase) closure.erase(r);
-          toErase.clear();
-          res << atomSmiles(e.obj);
+          if (!toErase.empty()) {
+            for (int r : toErase) closure.erase(r);
+            toErase.clear();
+          }
+          res += atomSmiles(e.obj);
           break;
-        case S_BOND: res << bondSmiles(e.obj, e.number); break;
+        case S_BOND: res += bondSmiles(e.obj, e.number); break;
         case S_RING: {
           int value;
           auto it = closure.find(e.number);
@@ -1143,22 +1260,22 @@ struct Fragment {
             value = 1;
             for (;;) {
               bool used = false;
-              for (auto& kv : closure) if (kv.second == value) used = true;
+              for (auto& kv : closure) if (kv.second == value) { used = true; break; }
               if (!used) break;
               ++value;
             }
             closure[e.number] = value;
           }
-          if (value < 10) res << (char)('0' + value);
-          else if (value < 100) res << '%' << value;
-          else res << "%(" << value << ')';
+          if (value < 10) res += (char)('0' + value);
+          else if (value < 100) { res += '%'; res += std::to_string(value); }
+          else { res += "%("; res += std::to_string(value); res += ')'; }
           break;
         }
-        case S_OPEN: res << "("; break;
-        case S_CLOSE: res << ")"; break;
+        case S_OPEN: res += '('; break;
+        case S_CLOSE: res += ')'; break;
       }
     }
-    return res.str();
+    return res;
   }
 };
 
@@ -1180,10 +1297,12 @@ inline std::string fragmentSmiles(const Graph& g) {
   f.totalValence.resize(na);
   f.radical.resize(na);
   f.m.ringStereo.resize(na);
+  const std::vector<double> sums = bondOrderSums(g);
   for (int a = 0; a < na; ++a) {
     f.tag[a] = f.m.atoms[a].tag;
-    f.totalValence[a] = kekuleValence(g, a);
-    f.radical[a] = isRadical(g, a);
+    const int kval = (int)std::lround(hsOf(g.atoms[a]) + sums[a]);
+    f.totalValence[a] = kval;
+    f.radical[a] = isRadicalWithValence(g.atoms[a], kval);
   }
   int start = 0;
   for (int a = 1; a < na; ++a) if (f.ranks[a] < f.ranks[start]) start = a;

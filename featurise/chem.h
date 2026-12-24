@@ -178,20 +178,27 @@ inline void kekulize(Graph& g) {
 }
 
 inline void delocalizeCharges(Graph& g) {
-  std::vector<int> degree(g.atoms.size(), 0);
-  for (auto& b : g.bonds) { ++degree[b.from]; ++degree[b.to]; }
-  for (int centre = 0; centre < (int)g.atoms.size(); ++centre) {
+  const size_t n = g.atoms.size();
+  std::vector<int> degree(n, 0);
+  std::vector<std::vector<int>> incident(n);
+  for (size_t i = 0; i < g.bonds.size(); ++i) {
+    const Bond& b = g.bonds[i];
+    ++degree[b.from]; ++degree[b.to];
+    incident[b.from].push_back((int)i);
+    incident[b.to].push_back((int)i);
+  }
+  for (int centre = 0; centre < (int)n; ++centre) {
     const std::string& s = g.atoms[centre].symbol;
     if (s != "C" && s != "N" && s != "S" && s != "P") continue;
     struct Arm { int index; double order; };
     std::vector<Arm> arms;
-    for (size_t i = 0; i < g.bonds.size(); ++i) {
-      const Bond& b = g.bonds[i];
-      int other = b.from == centre ? b.to : b.to == centre ? b.from : -1;
-      if (other < 0 || degree[other] != 1) continue;
+    for (int bi : incident[centre]) {
+      const Bond& b = g.bonds[bi];
+      int other = b.from == centre ? b.to : b.from;
+      if (degree[other] != 1) continue;
       if (g.atoms[other].symbol != "O" && g.atoms[other].symbol != "S") continue;
       if (g.atoms[other].hasHydrogens && g.atoms[other].hydrogens > 0) continue;
-      arms.push_back({(int)i, b.order});
+      arms.push_back({bi, b.order});
     }
     if (arms.size() < 2) continue;
     bool hasDouble = false, hasSingle = false;
@@ -568,60 +575,143 @@ struct Bits {
 };
 
 inline std::vector<std::vector<int>> smallestRings(const Graph& g) {
+  const int n = (int)g.atoms.size(), m = (int)g.bonds.size();
+  if (n < 3 || m < 3) return {};
   auto lists = adjacency(g);
-  int n = (int)g.atoms.size();
-  auto edge = [](int a, int b) { return a < b ? std::make_pair(a, b) : std::make_pair(b, a); };
-  auto bondVector = [&](const std::vector<int>& ring) {
-    std::set<std::pair<int, int>> inRing;
-    for (size_t i = 0; i < ring.size(); ++i) inRing.insert(edge(ring[i], ring[(i + 1) % ring.size()]));
-    Bits v(g.bonds.size());
-    for (size_t i = 0; i < g.bonds.size(); ++i) if (inRing.count(edge(g.bonds[i].from, g.bonds[i].to))) v.set(i);
-    return v;
-  };
-  struct Candidate { std::vector<int> atoms; Bits vector; };
+  // Every simple cycle of length >= 3 lies strictly inside one biconnected component (block) of >= 3 edges.
+  // Iterative Tarjan finds all cyclic blocks in O(V + E) with O(1) call-stack depth; trees/acyclic chains exit here.
+  std::vector<int> disc(n, 0), low(n, 0), bondBlock(m, -1);
+  std::vector<std::vector<int>> blockBonds, atomBlocks(n);
+  std::vector<int> edgeStack;
+  edgeStack.reserve(m);
+  struct TarjanFrame { int u, parentBond; size_t idx; };
+  std::vector<TarjanFrame> dfs;
+  dfs.reserve(n);
+  int timer = 0;
+  for (int start = 0; start < n; ++start) {
+    if (disc[start] != 0) continue;
+    disc[start] = low[start] = ++timer;
+    dfs.push_back({start, -1, 0});
+    while (!dfs.empty()) {
+      auto& f = dfs.back();
+      const int u = f.u;
+      if (f.idx < lists[u].size()) {
+        const Step st = lists[u][f.idx++];
+        if (st.bond == f.parentBond) continue;
+        const int v = st.atom;
+        if (disc[v] == 0) {
+          edgeStack.push_back(st.bond);
+          disc[v] = low[v] = ++timer;
+          dfs.push_back({v, st.bond, 0});
+        } else if (disc[v] < disc[u]) {
+          edgeStack.push_back(st.bond);
+          if (disc[v] < low[u]) low[u] = disc[v];
+        }
+      } else {
+        const int child = u, childBond = f.parentBond;
+        dfs.pop_back();
+        if (!dfs.empty()) {
+          const int parent = dfs.back().u;
+          if (low[child] < low[parent]) low[parent] = low[child];
+          if (low[child] >= disc[parent]) {
+            std::vector<int> blk;
+            for (;;) {
+              int e = edgeStack.back();
+              edgeStack.pop_back();
+              blk.push_back(e);
+              if (e == childBond) break;
+            }
+            if (blk.size() >= 3) {
+              const int bid = (int)blockBonds.size();
+              std::sort(blk.begin(), blk.end());
+              for (int e : blk) bondBlock[e] = bid;
+              blockBonds.push_back(std::move(blk));
+            }
+          }
+        }
+      }
+    }
+  }
+  const int numBlocks = (int)blockBonds.size();
+  if (numBlocks == 0) return {};
+  for (int bid = 0; bid < numBlocks; ++bid) {
+    for (int e : blockBonds[bid]) {
+      const int u = g.bonds[e].from, v = g.bonds[e].to;
+      if (atomBlocks[u].empty() || atomBlocks[u].back() != bid) atomBlocks[u].push_back(bid);
+      if (atomBlocks[v].empty() || atomBlocks[v].back() != bid) atomBlocks[v].push_back(bid);
+    }
+  }
+
+  struct Candidate { std::vector<int> atoms; std::vector<int> sorted; Bits vector; };
   std::vector<Candidate> candidates;
   std::set<std::vector<int>> found;
+  std::vector<int> prev(n, -2), prevBond(n, -1), depth(n, -1), branchId(n, -1);
+  std::vector<int> queue, blockMark(numBlocks, 0), rootBonds, rightPath;
+  queue.reserve(n);
   for (int root = 0; root < n; ++root) {
-    std::map<int, int> previous = {{root, -1}};
-    std::vector<int> depth(n, -1);
+    if (atomBlocks[root].empty()) continue;
+    const int mark = root + 1;
+    for (int bid : atomBlocks[root]) blockMark[bid] = mark;
+    prev[root] = -1;
     depth[root] = 0;
-    std::vector<int> queue = {root};
+    branchId[root] = -1;
+    queue.push_back(root);
     for (size_t head = 0; head < queue.size(); ++head) {
-      int atom = queue[head];
-      for (auto& s : lists[atom]) {
-        if (previous.count(s.atom)) continue;
-        previous[s.atom] = atom;
-        depth[s.atom] = depth[atom] + 1;
+      const int atom = queue[head];
+      const int nextDepth = depth[atom] + 1;
+      for (const auto& s : lists[atom]) {
+        const int bb = bondBlock[s.bond];
+        if (bb < 0 || blockMark[bb] != mark) continue;
+        if (depth[s.atom] >= 0) continue;
+        prev[s.atom] = atom;
+        prevBond[s.atom] = s.bond;
+        depth[s.atom] = nextDepth;
+        branchId[s.atom] = atom == root ? s.atom : branchId[atom];
         queue.push_back(s.atom);
       }
     }
-    auto pathTo = [&](int atom) {
-      std::vector<int> path;
-      for (int at = atom; at != -1;) {
-        path.push_back(at);
-        auto it = previous.find(at);
-        if (it == previous.end()) break;
-        at = it->second;
+    const std::vector<int>* checkBonds = &blockBonds[atomBlocks[root][0]];
+    if (atomBlocks[root].size() > 1) {
+      rootBonds.clear();
+      for (int bid : atomBlocks[root])
+        rootBonds.insert(rootBonds.end(), blockBonds[bid].begin(), blockBonds[bid].end());
+      std::sort(rootBonds.begin(), rootBonds.end());
+      checkBonds = &rootBonds;
+    }
+    for (int bIdx : *checkBonds) {
+      const Bond& b = g.bonds[bIdx];
+      const int u = b.from, v = b.to;
+      if (u == root || v == root) continue;
+      if (depth[u] < 0 || depth[v] < 0) continue;
+      if (branchId[u] == branchId[v]) continue;
+      // pathTo(u) and pathTo(v) intersect exclusively at root (LCA == root), forming a simple cycle of length >= 3.
+      std::vector<int> atoms;
+      atoms.reserve((size_t)depth[u] + depth[v] + 1);
+      Bits vec((size_t)m);
+      vec.set((size_t)bIdx);
+      for (int at = u; at != root; at = prev[at]) {
+        atoms.push_back(at);
+        vec.set((size_t)prevBond[at]);
       }
-      std::reverse(path.begin(), path.end());
-      return path;
-    };
-    for (auto& b : g.bonds) {
-      if (depth[b.from] < 0 || depth[b.to] < 0) continue;
-      auto left = pathTo(b.from), right = pathTo(b.to);
-      std::set<int> seen(left.begin(), left.end());
-      int shared = 0;
-      for (int a : right) if (seen.count(a)) ++shared;
-      if (shared != 1) continue;
-      std::vector<int> atoms(left.rbegin(), left.rend());
-      atoms.insert(atoms.end(), right.begin() + 1, right.end());
-      if (atoms.size() < 3) continue;
+      atoms.push_back(root);
+      rightPath.clear();
+      for (int at = v; at != root; at = prev[at]) {
+        rightPath.push_back(at);
+        vec.set((size_t)prevBond[at]);
+      }
+      for (size_t k = rightPath.size(); k-- > 0;) atoms.push_back(rightPath[k]);
       std::vector<int> sorted = atoms;
       std::sort(sorted.begin(), sorted.end());
-      if (found.count(sorted)) continue;
-      found.insert(sorted);
-      candidates.push_back({atoms, bondVector(atoms)});
+      if (!found.insert(sorted).second) continue;
+      candidates.push_back({std::move(atoms), std::move(sorted), std::move(vec)});
     }
+    for (int x : queue) {
+      prev[x] = -2;
+      prevBond[x] = -1;
+      depth[x] = -1;
+      branchId[x] = -1;
+    }
+    queue.clear();
   }
   std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.atoms.size() < b.atoms.size(); });
   int fragments = 0;
@@ -629,42 +719,38 @@ inline std::vector<std::vector<int>> smallestRings(const Graph& g) {
     std::set<int> labels(g.components.begin(), g.components.end());
     fragments = g.components.empty() ? (n > 0 ? 1 : 0) : (int)labels.size();
   }
-  int rank = (int)g.bonds.size() - n + fragments;
+  int rank = m - n + fragments;
   struct Row { Bits vector; size_t size; };
   std::vector<Row> basis;
-  std::vector<std::vector<int>> chosen;
+  std::vector<std::vector<int>> chosen, chosenSorted;
   int independent = 0;
   auto reduce = [&](const Bits& start, double limit) {
     Bits v = start;
     for (auto& row : basis) {
       if ((double)row.size > limit) continue;
       Bits next = v ^ row.vector;
-      if (next < v) v = next;
+      if (next < v) v = std::move(next);
     }
     return v;
-  };
-  auto sameRing = [](const std::vector<int>& a, const std::vector<int>& b) {
-    if (a.size() != b.size()) return false;
-    std::set<int> sa(a.begin(), a.end()), both(a.begin(), a.end());
-    both.insert(b.begin(), b.end());
-    return sa.size() == both.size();
   };
   for (auto& c : candidates) {
     size_t size = c.atoms.size();
     Bits full = reduce(c.vector, INFINITY);
     if (!full.zero()) {
       if (independent >= rank) continue;
-      basis.push_back({full, size});
+      basis.push_back({std::move(full), size});
       std::stable_sort(basis.begin(), basis.end(), [](const Row& a, const Row& b) { return a.vector > b.vector; });
-      chosen.push_back(c.atoms);
+      chosen.push_back(std::move(c.atoms));
+      chosenSorted.push_back(std::move(c.sorted));
       ++independent;
       continue;
     }
     if (reduce(c.vector, (double)size - 1).zero()) continue;
     bool dup = false;
-    for (auto& r : chosen) if (sameRing(r, c.atoms)) dup = true;
+    for (const auto& s : chosenSorted) if (s == c.sorted) { dup = true; break; }
     if (dup) continue;
-    chosen.push_back(c.atoms);
+    chosen.push_back(std::move(c.atoms));
+    chosenSorted.push_back(std::move(c.sorted));
   }
   return chosen;
 }
@@ -1223,8 +1309,8 @@ inline std::vector<double> embedBounds(const Bounds& B, double seed) {
     for (int i = 0; i < n; ++i) vector[i] = random() - 0.5;
     { double length = hypotOf(vector); if (length > 0) for (auto& v : vector) v /= length; }
     double value = 0;
+    std::vector<double> next(n);
     for (int step = 0; step < 200; ++step) {
-      std::vector<double> next(n);
       for (int i = 0; i < n; ++i) {
         double sum = 0;
         for (int j = 0; j < n; ++j) sum += work[(size_t)i * n + j] * vector[j];
@@ -1235,7 +1321,7 @@ inline std::vector<double> embedBounds(const Bounds& B, double seed) {
       for (auto& v : next) v /= length;
       double change = 0;
       for (int i = 0; i < n; ++i) change = jmax(change, std::fabs(next[i] - vector[i]));
-      vector = next;
+      vector.swap(next);
       value = length;
       if (change < 1e-10) break;
     }
@@ -1386,16 +1472,16 @@ inline Refined refineCoordinates(const std::vector<double>& coordinates, const B
   std::vector<double> gradient(3 * (size_t)n, 0);
   double step = 0.05;
   double error = boundsError(point, B, R, &gradient);
+  std::vector<double> trial(3 * (size_t)n, 0);
   int taken = 0, restarts = 0;
   for (; taken < maxSteps; ++taken) {
     double size = hypotOf(gradient);
     if (size < 1e-9) break;
-    std::vector<double> trial(3 * (size_t)n, 0);
     bool improved = false;
     for (int attempt = 0; attempt < 20; ++attempt) {
       for (int i = 0; i < 3 * n; ++i) trial[i] = point[i] - (step / size) * gradient[i];
       double next = boundsError(trial, B, R, nullptr);
-      if (next < error) { point = trial; error = next; step *= 1.3; improved = true; break; }
+      if (next < error) { point.swap(trial); error = next; step *= 1.3; improved = true; break; }
       step *= 0.4;
     }
     if (!improved) {
@@ -1438,13 +1524,12 @@ inline Component smilesComponent(const std::string& smiles, const std::string& c
   R.linear = linearTriples(g, bounds.sigma, bounds.pi);
   double seed = hashOf(smiles);
   const int attempts = 16;
-  std::vector<std::vector<double>> starts;
-  for (int attempt = 0; attempt < attempts; ++attempt) starts.push_back(embedBounds(bounds, seed + attempt * 7919.0));
   bool have = false;
   Refined best;
-  for (auto& start : starts) {
+  for (int attempt = 0; attempt < attempts; ++attempt) {
+    std::vector<double> start = embedBounds(bounds, seed + attempt * 7919.0);
     Refined one = refineCoordinates(start, bounds, R);
-    if (!have || one.error < best.error) { best = one; have = true; }
+    if (!have || one.error < best.error) { best = std::move(one); have = true; }
     if (best.error < 1e-3) break;
   }
   Component c;

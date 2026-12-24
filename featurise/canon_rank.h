@@ -332,13 +332,17 @@ inline RMolecule rdkitMolecule(const Graph& g) {
   }
   for (const auto& r : m.bonds) if (r.aromatic) { m.atoms[r.a].aromatic = true; m.atoms[r.b].aromatic = true; }
   m.rings = smallestRings(g);
-  auto key = [](int x, int y) { return x < y ? std::make_pair(x, y) : std::make_pair(y, x); };
-  std::map<std::pair<int, int>, int> byPair;
-  for (size_t k = 0; k < m.bonds.size(); ++k) byPair[key(m.bonds[k].a, m.bonds[k].b)] = (int)k;
   for (auto& ring : m.rings) {
     std::vector<int> br;
-    for (size_t k = 0; k < ring.size(); ++k) br.push_back(byPair.at(key(ring[k], ring[(k + 1) % ring.size()])));
-    m.bondRings.push_back(br);
+    br.reserve(ring.size());
+    for (size_t k = 0; k < ring.size(); ++k) {
+      const int u = ring[k], v = ring[(k + 1) % ring.size()];
+      int foundBond = -1;
+      for (int bi : m.atomBonds[u]) if (m.other(bi, u) == v) { foundBond = bi; break; }
+      if (foundBond < 0) throw std::out_of_range("rdkitMolecule: ring bond not found");
+      br.push_back(foundBond);
+    }
+    m.bondRings.push_back(std::move(br));
   }
   m.bondRingCount.assign(m.bonds.size(), 0);
   m.bondMinRing.assign(m.bonds.size(), 0);
@@ -537,11 +541,13 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
         }
       }
       if (legal && ranks) {
-        std::set<int> seen;
+        int seen[4];
+        int nseen = 0;
         for (int b : atomBonds[i]) {
           int r = (*ranks)[m.other(b, i)];
-          if (seen.count(r)) { dupes = true; break; }
-          seen.insert(r);
+          for (int s = 0; s < nseen; ++s) if (seen[s] == r) { dupes = true; break; }
+          if (dupes) break;
+          seen[nseen++] = r;
         }
       }
     }
@@ -1106,6 +1112,8 @@ inline std::vector<int> rankMolAtoms(const View& view) {
   const int T = nAts;
   std::vector<int> count(nAts, 0), next(nAts, 0), changed(nAts, 1);
   std::vector<char> touched(nAts, 0);
+  std::vector<int> touchedList;
+  touchedList.reserve(nAts);
   int activeset = -1;
   auto move = [&](int dst, int src, int len) { if (len > 0) std::memmove(&mem[dst], &mem[src], (size_t)len * sizeof(int)); };
   std::function<bool(int, int, int, const std::function<int(int, int)>&)> hanoi =
@@ -1179,15 +1187,18 @@ inline std::vector<int> rankMolAtoms(const View& view) {
       index = mem[offset];
       for (int i = count[index]; i < len; ++i) {
         index = mem[offset + i];
-        for (int nbor : atoms[index].nbrIds) touched[atoms[nbor].index] = 1;
-      }
-      for (int ii = 0; ii < nAts; ++ii) {
-        if (touched[ii]) {
-          partition = mem[ii];
-          if (count[partition] > 1 && next[partition] == -2) { next[partition] = activeset; activeset = partition; }
-          touched[ii] = 0;
+        for (int nbor : atoms[index].nbrIds) {
+          int cls = atoms[nbor].index;
+          if (!touched[cls]) { touched[cls] = 1; touchedList.push_back(cls); }
         }
       }
+      if (touchedList.size() > 1) std::sort(touchedList.begin(), touchedList.end());
+      for (int ii : touchedList) {
+        partition = mem[ii];
+        if (count[partition] > 1 && next[partition] == -2) { next[partition] = activeset; activeset = partition; }
+        touched[ii] = 0;
+      }
+      touchedList.clear();
     }
   };
   auto activatePartitions = [&]() {
@@ -1213,14 +1224,18 @@ inline std::vector<int> rankMolAtoms(const View& view) {
         count[partition] = len - 1;
         count[index] = 1;
         if (atoms[index].degree < 1) continue;
-        for (int nbor : atoms[index].nbrIds) { touched[atoms[nbor].index] = 1; changed[nbor] = 1; }
-        for (int ii = 0; ii < nAts; ++ii) {
-          if (touched[ii]) {
-            int npart = mem[ii];
-            if (count[npart] > 1 && next[npart] == -2) { next[npart] = activeset; activeset = npart; }
-            touched[ii] = 0;
-          }
+        for (int nbor : atoms[index].nbrIds) {
+          int cls = atoms[nbor].index;
+          if (!touched[cls]) { touched[cls] = 1; touchedList.push_back(cls); }
+          changed[nbor] = 1;
         }
+        if (touchedList.size() > 1) std::sort(touchedList.begin(), touchedList.end());
+        for (int ii : touchedList) {
+          int npart = mem[ii];
+          if (count[npart] > 1 && next[npart] == -2) { next[npart] = activeset; activeset = npart; }
+          touched[ii] = 0;
+        }
+        touchedList.clear();
         refinePartitions(compar);
       }
       if (atoms[partition].index != oldPart) --i;
