@@ -70,6 +70,91 @@ static void testMultiBlockAtomSite() {
   assert(atoms[0].resName == "ALA" && atoms[1].resName == "GLY");
 }
 
+static void testPolySeqScopedToAtomSiteBlock() {
+  const std::string atomSite =
+      "loop_\n"
+      "_atom_site.group_PDB\n"
+      "_atom_site.label_atom_id\n"
+      "_atom_site.label_comp_id\n"
+      "_atom_site.label_asym_id\n"
+      "_atom_site.label_entity_id\n"
+      "_atom_site.auth_asym_id\n"
+      "_atom_site.auth_seq_id\n"
+      "_atom_site.label_seq_id\n"
+      "_atom_site.Cartn_x\n"
+      "_atom_site.Cartn_y\n"
+      "_atom_site.Cartn_z\n"
+      "_atom_site.pdbx_PDB_model_num\n"
+      "ATOM CA ALA A 1 A 1 1 0 0 0 1\n"
+      "ATOM CA GLY A 1 A 2 2 1 0 0 1\n";
+  const std::string polySeq =
+      "loop_\n"
+      "_entity_poly_seq.entity_id\n"
+      "_entity_poly_seq.num\n"
+      "_entity_poly_seq.mon_id\n"
+      "1 1 ALA\n"
+      "1 2 GLY\n"
+      "1 3 SER\n";
+
+  TemplatePolicy policy;
+  policy.seqres = true;
+
+  // _entity_poly_seq in a separate data_second block must not affect data_first.
+  const std::string firstOnly = "data_first\n" + atomSite;
+  const std::string withSecond = firstOnly + "data_second\n" + polySeq;
+  const auto base = residuesFromCif(firstOnly, nullptr, policy);
+  const auto scoped = residuesFromCif(withSecond, nullptr, policy);
+  assert(base.sequence == "AG");
+  assert(scoped.sequence == "AG");
+  assert(scoped.counted == base.counted);
+  assert(scoped.counted == 2);
+  assert(scoped.residues.size() == base.residues.size());
+  for (size_t i = 0; i < base.residues.size(); ++i) {
+    assert(scoped.residues[i].hasLabel == base.residues[i].hasLabel);
+    assert(scoped.residues[i].labelSeq == base.residues[i].labelSeq);
+  }
+
+  // _entity_poly_seq in the same data_ block before or after _atom_site still expands.
+  const auto before = residuesFromCif("data_same\n" + polySeq + atomSite, nullptr, policy);
+  assert(before.counted == 0 && before.sequence == "AGS");
+  assert(before.residues.size() == 3);
+  assert(before.residues[0].labelSeq == 1 && before.residues[1].labelSeq == 2 && before.residues[2].labelSeq == 3);
+
+  const auto after = residuesFromCif("data_same\n" + atomSite + polySeq, nullptr, policy);
+  assert(after.counted == 0 && after.sequence == "AGS");
+  assert(after.residues.size() == 3);
+  assert(after.residues[0].labelSeq == 1 && after.residues[1].labelSeq == 2 && after.residues[2].labelSeq == 3);
+
+  // A line starting with data_ or loop_ inside a column-1 ';' text field (CIF 1.1 §17-18) must not split the block.
+  const std::string textFieldDecoy =
+      "_struct.title\n"
+      ";Example\n"
+      "data_decoy\n"
+      "loop_\n"
+      "_atom_site.group_PDB\n"
+      ";\n";
+  const auto afterDecoy = residuesFromCif("data_same\n" + atomSite + textFieldDecoy + polySeq, nullptr, policy);
+  assert(afterDecoy.counted == 0 && afterDecoy.sequence == "AGS");
+  assert(afterDecoy.residues.size() == 3);
+  assert(afterDecoy.residues[0].labelSeq == 1 && afterDecoy.residues[1].labelSeq == 2 && afterDecoy.residues[2].labelSeq == 3);
+
+  // A decoy _atom_site loop inside a ';' text field before the real _atom_site loop is skipped by all scans.
+  const auto beforeDecoy = residuesFromCif("data_same\n" + textFieldDecoy + atomSite + polySeq, nullptr, policy);
+  assert(beforeDecoy.counted == 0 && beforeDecoy.sequence == "AGS");
+  assert(beforeDecoy.residues.size() == 3);
+
+  // An indented ';' is not a CIF text-field delimiter; a following real data_second block still ends the first block.
+  const auto indentedSemi = residuesFromCif(
+      firstOnly + "_struct.note\n  ;not_a_text_field\ndata_second\n" + polySeq, nullptr, policy);
+  assert(indentedSemi.counted == 2 && indentedSemi.sequence == "AG");
+  assert(indentedSemi.residues.size() == 2);
+
+  // Blockless mmCIF (no data_ header) still sees _entity_poly_seq.
+  const auto blockless = residuesFromCif(polySeq + atomSite, nullptr, policy);
+  assert(blockless.counted == 0 && blockless.sequence == "AGS");
+  assert(blockless.residues.size() == 3);
+}
+
 // templateIndices into a file that lists no sequence count every residue it lists, as AlphaFold 3 does: its own reader
 // gives this chain the sequence XAGX, and its template features put ACE at index 0 and ALA at index 1
 static void testRankCountsCaps() {
@@ -282,6 +367,7 @@ static void testSparseEmittersBitExact() {
 
 int main() {
   testMultiBlockAtomSite();
+  testPolySeqScopedToAtomSiteBlock();
   testRankCountsCaps();
   testQuotedPrimesAndTerminators();
   testNumericAndAltLocParity();

@@ -221,13 +221,58 @@ inline std::string_view trimView(std::string_view s) {
   while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
   return s.substr(a, b - a);
 }
-inline std::string_view nextLine(const std::string& text, size_t& pos) {
+inline std::string_view nextRawLine(std::string_view text, size_t& pos) {
   const size_t n = text.size();
   size_t e = text.find('\n', pos);
-  if (e == std::string::npos) e = n;
-  std::string_view line(text.data() + pos, e - pos);
+  if (e == std::string_view::npos) e = n;
+  std::string_view line = text.substr(pos, e - pos);
   pos = e < n ? e + 1 : n + 1;
-  return trimView(line);
+  return line;
+}
+inline std::string_view nextLine(std::string_view text, size_t& pos) {
+  return trimView(nextRawLine(text, pos));
+}
+// Advance past a CIF 1.1 semicolon-delimited text field (§17-18) whose opening column-1 ';' line was just consumed.
+inline void skipTextField(std::string_view text, size_t& pos) {
+  const size_t n = text.size();
+  while (pos <= n) {
+    std::string_view raw = nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') break;
+  }
+}
+// The data_ block containing the first _atom_site loop (or all of text when there is no data_ header).
+inline std::string_view firstAtomSiteBlock(std::string_view text) {
+  const size_t n = text.size();
+  size_t pos = 0;
+  size_t blockStart = 0;
+  bool foundAtomSite = false;
+  while (pos <= n) {
+    const size_t lineStart = pos;
+    std::string_view raw = nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') { skipTextField(text, pos); continue; }
+    std::string_view line = trimView(raw);
+    if (ciStartsWith(line, "data_")) {
+      if (foundAtomSite) return text.substr(blockStart, lineStart - blockStart);
+      blockStart = lineStart;
+      continue;
+    }
+    if (foundAtomSite || !ciEq(line, "loop_")) continue;
+    bool firstCol = true;
+    while (pos <= n) {
+      const size_t saved = pos;
+      std::string_view hr = nextRawLine(text, pos);
+      if (!hr.empty() && hr[0] == ';') { pos = saved; break; }
+      std::string_view h = trimView(hr);
+      if (h.empty() || h[0] != '_') { pos = saved; break; }
+      if (firstCol) {
+        firstCol = false;
+        size_t sp = 0;
+        while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
+        if (h.substr(0, sp).compare(0, 11, "_atom_site.") == 0) foundAtomSite = true;
+      }
+    }
+  }
+  return foundAtomSite ? text.substr(blockStart) : text;
 }
 inline bool isLoopTerminator(std::string_view line) {
   return line.empty() || line[0] == '#' || line[0] == '_' ||
@@ -314,12 +359,16 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
   std::vector<std::string_view> row;
   row.reserve(32);
   while (pos <= n) {
-    std::string_view t = cif_detail::nextLine(text, pos);
+    std::string_view raw = cif_detail::nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') { cif_detail::skipTextField(text, pos); continue; }
+    std::string_view t = cif_detail::trimView(raw);
     if (!cif_detail::ciEq(t, "loop_")) continue;
     std::vector<std::string_view> columns;
     while (pos <= n) {
       size_t saved = pos;
-      std::string_view h = cif_detail::nextLine(text, pos);
+      std::string_view hr = cif_detail::nextRawLine(text, pos);
+      if (!hr.empty() && hr[0] == ';') { pos = saved; break; }
+      std::string_view h = cif_detail::trimView(hr);
       if (h.empty() || h[0] != '_') { pos = saved; break; }
       size_t sp = 0;
       while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
@@ -407,19 +456,23 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
 
 // _entity_poly_seq: an entity's whole sequence, unresolved residues included - {entity: [(num, mon_id)]}, the first
 // monomer where a position is heterogeneous (AF3's template reader takes the full sequence, not only the resolved atoms)
-inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifPolySeq(const std::string& text) {
+inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifPolySeq(std::string_view text) {
   std::map<std::string, std::vector<std::pair<int, std::string>>> out;
   const size_t n = text.size();
   size_t pos = 0;
   std::vector<std::string_view> row;
   row.reserve(8);
   while (pos <= n) {
-    std::string_view t = cif_detail::nextLine(text, pos);
+    std::string_view raw = cif_detail::nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') { cif_detail::skipTextField(text, pos); continue; }
+    std::string_view t = cif_detail::trimView(raw);
     if (!cif_detail::ciEq(t, "loop_")) continue;
     std::vector<std::string_view> columns;
     while (pos <= n) {
       size_t saved = pos;
-      std::string_view h = cif_detail::nextLine(text, pos);
+      std::string_view hr = cif_detail::nextRawLine(text, pos);
+      if (!hr.empty() && hr[0] == ';') { pos = saved; break; }
+      std::string_view h = cif_detail::trimView(hr);
       if (h.empty() || h[0] != '_') { pos = saved; break; }
       size_t sp = 0;
       while (sp < h.size() && !std::isspace((unsigned char)h[sp])) ++sp;
@@ -457,11 +510,13 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
   auto labelled = [](const CifAtom& a) {
     return std::isfinite(a.labelSeq) && std::floor(a.labelSeq) == a.labelSeq && std::fabs(a.labelSeq) < INT_MAX;
   };
+  const std::string_view block = cif_detail::firstAtomSiteBlock(text);
   std::vector<CifAtom> parsed = parseCifAtoms(text);
   // (AF3 counts unresolved residues only where the file lists its sequence; otherwise a chain's i-th residue is its number i.
   // Every residue the file lists counts, before the filter below: AlphaFold 3 reads an ACE cap as the chain's residue 0, 'X')
   std::map<std::string, std::map<std::string, int>> rank;
-  if (text.find("_entity_poly_seq.") == std::string::npos && text.find("_pdbx_poly_seq_scheme.") == std::string::npos)
+  if (block.find("_entity_poly_seq.") == std::string_view::npos &&
+      block.find("_pdbx_poly_seq_scheme.") == std::string_view::npos)
     for (auto& a : parsed)
       if (labelled(a)) { auto& r = rank[a.chain]; a.labelSeq = r.emplace(a.key, (int)r.size() + 1).first->second; }
   // (an atom at occupancy 0 is still an atom of the template, as AlphaFold 3 has it: its template atom mask is 1 for every
@@ -507,7 +562,7 @@ inline TemplateStructure residuesFromCif(const std::string& text, const std::str
   const bool expand = policy.seqres && std::all_of(s.residues.begin(), s.residues.end(),
                                                    [](const TemplateResidue& r) { return r.hasLabel; });
   if (!s.counted && !parts.empty() && (expand || policy.boltzOffsets || parts.size() > 1)) {
-    auto seq = parseCifPolySeq(text);
+    auto seq = parseCifPolySeq(block);
     std::vector<std::pair<int, std::string>> full;
     int offset = 0;
     for (const auto& part : parts) {
