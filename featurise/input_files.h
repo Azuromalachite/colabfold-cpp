@@ -1,11 +1,15 @@
 // Filesystem boundary shared by the native CUDA and Metal request adapters.
 // The existing job reader stays responsible for model semantics.
 #pragma once
+#include <charconv>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <set>
 #include <sstream>
+#include <string_view>
+#include <unordered_set>
 #include "json.h"
 #include "search.h"
 #include "zstd.h"
@@ -51,26 +55,60 @@ inline void keys(const Json& j, const std::set<std::string>& allowed, const std:
   if (!j.isObject()) throw std::runtime_error(where + " must be an object");
   for (const auto& [k, v] : j.o) if (!allowed.count(k)) throw std::runtime_error(where + ": unsupported field " + k);
 }
-inline std::string dump(const Json& j) {
-  if (j.isNull()) return "null";
-  if (j.kind == Json::Bool) return j.b ? "true" : "false";
+inline void dumpStringInto(const std::string& s, std::string& out) {
+  out.push_back('"');
+  const char* d = s.data();
+  const size_t n = s.size();
+  size_t seg = 0;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char c = (unsigned char)d[i];
+    if (c == '"' || c == '\\' || c < 32) {
+      if (i > seg) out.append(d + seg, i - seg);
+      if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back((char)c); }
+      else { char b[7]; std::snprintf(b, sizeof b, "\\u%04x", c); out.append(b, 6); }
+      seg = i + 1;
+    }
+  }
+  if (n > seg) out.append(d + seg, n - seg);
+  out.push_back('"');
+}
+inline void dumpInto(const Json& j, std::string& out) {
+  if (j.isNull()) { out.append("null", 4); return; }
+  if (j.kind == Json::Bool) { if (j.b) out.append("true", 4); else out.append("false", 5); return; }
   if (j.isNumber()) {
     if (!std::isfinite(j.n)) throw std::runtime_error("Cannot write a nonfinite JSON number");
-    std::ostringstream out; out << std::setprecision(17) << j.n; return out.str();
+    char buf[64];
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+    auto res = std::to_chars(buf, buf + sizeof buf, j.n, std::chars_format::general, 17);
+    if (res.ec == std::errc{}) { out.append(buf, (size_t)(res.ptr - buf)); return; }
+#endif
+    int len = std::snprintf(buf, sizeof buf, "%.17g", j.n);
+    out.append(buf, (size_t)len);
+    return;
   }
-  if (j.isString()) {
-    std::string out = "\"";
-    for (unsigned char c : j.s) {
-      if (c == '"' || c == '\\') { out += '\\'; out += c; }
-      else if (c < 32) { char b[7]; std::snprintf(b, sizeof b, "\\u%04x", c); out += b; }
-      else out += c;
+  if (j.isString()) { dumpStringInto(j.s, out); return; }
+  if (j.isArray()) {
+    out.push_back('[');
+    for (size_t i = 0; i < j.a.size(); ++i) {
+      if (i) out.push_back(',');
+      dumpInto(j.a[i], out);
     }
-    return out + '"';
+    out.push_back(']');
+    return;
   }
-  std::string out = j.isArray() ? "[" : "{";
-  if (j.isArray()) for (const auto& v : j.a) out += (out.size() > 1 ? "," : "") + dump(v);
-  else for (const auto& [k, v] : j.o) out += (out.size() > 1 ? "," : "") + dump(value(k)) + ":" + dump(v);
-  return out + (j.isArray() ? "]" : "}");
+  out.push_back('{');
+  for (size_t i = 0; i < j.o.size(); ++i) {
+    if (i) out.push_back(',');
+    dumpStringInto(j.o[i].first, out);
+    out.push_back(':');
+    dumpInto(j.o[i].second, out);
+  }
+  out.push_back('}');
+}
+inline std::string dump(const Json& j) {
+  std::string out;
+  dumpInto(j, out);
+  return out;
 }
 inline std::string read(const fs::path& path) {
   std::ifstream f(path, std::ios::binary);
@@ -78,7 +116,7 @@ inline std::string read(const fs::path& path) {
   std::ostringstream out; out << f.rdbuf();
   if (f.bad()) throw std::runtime_error("Failed reading " + path.string());
   const auto bytes = out.str();
-  if (zstd::isCompressed(bytes)) return zstd::decompress(bytes, path.c_str());
+  if (zstd::isCompressed(bytes)) return zstd::decompress(bytes, path.string().c_str());
   const bool gzip = bytes.compare(0, 2, "\x1f\x8b") == 0;
   const bool xz = bytes.compare(0, 6, std::string("\xfd" "7zXZ\0", 6)) == 0;
   if (!gzip && !xz) return bytes;
@@ -98,15 +136,15 @@ inline void write(const fs::path& path, const std::string& text) {
 // Reuse the native CIF lexer; validate syntax at this public boundary before
 // passing tokens to the permissive RFD4 structure reader.
 inline Block cif(const std::string& text) {
-  const auto tokens = rfd4p::cif::tokenize(text, true);
+  auto tokens = rfd4p::cif::tokenize(text, true);
   size_t blocks = 0, i = 0;
-  std::set<std::string> fields;
+  std::unordered_set<std::string_view> fields;
   auto control = [](const auto& t) {
     return !t.quoted && (t.value == "loop_" || t.value == "stop_" || t.value == "global_" ||
                         t.value.rfind("data_", 0) == 0 || t.value.rfind("save_", 0) == 0 || t.value.rfind("_", 0) == 0);
   };
   auto header = [&](const std::string& h) {
-    if (h.find('.') == std::string::npos || !fields.insert(h).second)
+    if (h.find('.') == std::string::npos || !fields.emplace(h).second)
       throw std::runtime_error("Invalid or duplicate CIF field " + h);
   };
   while (i < tokens.size()) {
@@ -127,24 +165,61 @@ inline Block cif(const std::string& text) {
     } else throw std::runtime_error("Unexpected CIF token " + t.value);
   }
   if (blocks != 1) throw std::runtime_error("Folding input must contain exactly one CIF data block");
-  return rfd4p::cif::parseBlock(text);
+  return rfd4p::cif::parseBlockFromTokens(std::move(tokens));
+}
+inline bool isCifReservedWord(const std::string& s) {
+  auto eqCI = [](const char* p, const char* target, size_t len) {
+    for (size_t k = 0; k < len; ++k) {
+      char c = p[k];
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      if (c != target[k]) return false;
+    }
+    return true;
+  };
+  const size_t n = s.size();
+  if (n >= 5 && s[4] == '_') {
+    if (eqCI(s.data(), "data_", 5) || eqCI(s.data(), "save_", 5)) return true;
+    if (n == 5 && (eqCI(s.data(), "loop_", 5) || eqCI(s.data(), "stop_", 5))) return true;
+  } else if (n == 7 && eqCI(s.data(), "global_", 7)) {
+    return true;
+  }
+  return false;
+}
+inline void quoteInto(const std::string& s, std::string& out) {
+  if (s.empty()) { out.append("''", 2); return; }
+  bool hasSpecial = (s[0] == '_' || s[0] == ';');
+  bool hasNl = false, hasSq = false, hasDq = false;
+  for (char c : s) {
+    if (c == ' ' || c == '\t' || c == '#') hasSpecial = true;
+    else if (c == '\n' || c == '\r') { hasSpecial = true; hasNl = true; }
+    else if (c == '\'') { hasSpecial = true; hasSq = true; }
+    else if (c == '"') { hasSpecial = true; hasDq = true; }
+  }
+  if (!hasSpecial && !isCifReservedWord(s)) { out.append(s); return; }
+  if (!hasNl) {
+    if (!hasSq) { out.push_back('\''); out.append(s); out.push_back('\''); return; }
+    if (!hasDq) { out.push_back('"'); out.append(s); out.push_back('"'); return; }
+  }
+  if (s[0] == ';' || s.find("\n;") != std::string::npos || s.find("\r;") != std::string::npos)
+    throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
+  out.append("\n;", 2); out.append(s); out.append("\n;\n", 3);
 }
 inline std::string quote(const std::string& s) {
-  if (s.empty()) return "''";
-  const std::string low = rfd4p::cif::asciiLower(s);
-  bool plain = s.find_first_of(" \t\r\n'\"#") == std::string::npos && s[0] != '_' && s[0] != ';' &&
-               low.rfind("data_", 0) && low.rfind("save_", 0) && low != "loop_" && low != "stop_" && low != "global_";
-  if (plain) return s;
-  if (s.find('\n') == std::string::npos && s.find('\r') == std::string::npos) {
-    if (s.find('\'') == std::string::npos) return "'" + s + "'";
-    if (s.find('"') == std::string::npos) return "\"" + s + "\"";
-  }
-  if (s.rfind(";", 0) == 0 || s.find("\n;") != std::string::npos || s.find("\r;") != std::string::npos)
-    throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
-  return "\n;" + s + "\n;\n";
+  std::string out;
+  quoteInto(s, out);
+  return out;
 }
 inline std::string serialize(const Block& block, const std::string& name = "fold") {
-  std::string out = "data_" + name + "\n#\n";
+  size_t est = 32;
+  for (const auto& [cat, columns] : block) {
+    if (columns.empty()) continue;
+    const size_t n = columns.begin()->second.size();
+    est += columns.size() * (cat.size() + 20) + n * columns.size() * 8;
+  }
+  std::string out;
+  out.reserve(est);
+  out += "data_"; out += name; out += "\n#\n";
+  std::vector<const std::vector<std::string>*> colVecs;
   for (const auto& [cat, columns] : block) {
     if (columns.empty() || columns.begin()->second.empty()) continue;
     const size_t n = columns.begin()->second.size();
@@ -153,18 +228,27 @@ inline std::string serialize(const Block& block, const std::string& name = "fold
     if (cat == "chem_comp" && n == 1) {
       for (const auto& [col, vals] : columns) {
         if (vals.size() != 1) throw std::runtime_error("Ragged CIF category " + cat);
-        out += "_" + cat + "." + col + " " + quote(vals[0]) + "\n";
+        out.push_back('_'); out += cat; out.push_back('.'); out += col; out.push_back(' ');
+        quoteInto(vals[0], out);
+        out.push_back('\n');
       }
       out += "#\n"; continue;
     }
     out += "loop_\n";
+    colVecs.clear();
+    colVecs.reserve(columns.size());
     for (const auto& [col, vals] : columns) {
       if (vals.size() != n) throw std::runtime_error("Ragged CIF category " + cat);
-      out += "_" + cat + "." + col + "\n";
+      out.push_back('_'); out += cat; out.push_back('.'); out += col; out.push_back('\n');
+      colVecs.push_back(&vals);
     }
+    const size_t ncols = colVecs.size();
     for (size_t r = 0; r < n; ++r) {
-      for (const auto& [col, vals] : columns) out += quote(vals[r]) + " ";
-      out += '\n';
+      for (size_t c = 0; c < ncols; ++c) {
+        quoteInto((*colVecs[c])[r], out);
+        out.push_back(' ');
+      }
+      out.push_back('\n');
     }
     out += "#\n";
   }

@@ -248,29 +248,75 @@ inline void aggregate(Json& summary, const Json& full, bool hasConfidence) {
   const auto* pae = full.get("pae");
   if (!pae || !pae->isArray() || pae->a.size() != tokens.size() || plddts.size() != atomChains.size())
     throw std::runtime_error("Confidence arrays do not match their atom/token identities");
-  std::vector<const Json*> all;
-  for (const auto& p : plddts) all.push_back(&p);
-  field(summary, "overall_plddt") = mean(all, 100); all.clear();
-  for (const auto& row : pae->a) {
-    if (!row.isArray() || row.a.size() != tokens.size()) throw std::runtime_error("PAE must be a square token array");
-    for (const auto& p : row.a) all.push_back(&p);
-  }
-  field(summary, "overall_pae") = mean(all);
-  Json chainPlddt = array(), chainPae = array(), pair = array();
-  for (const auto& chain : chains) {
-    std::vector<const Json*> selected;
-    for (size_t i = 0; i < plddts.size(); ++i) if (atomChains[i].s == chain) selected.push_back(&plddts[i]);
-    chainPlddt.a.push_back(mean(selected, 100));
-    Json row = array();
-    for (const auto& other : chains) {
-      selected.clear();
-      for (size_t i = 0; i < tokens.size(); ++i) if (tokens[i].s == chain)
-        for (size_t j = 0; j < tokens.size(); ++j) if (tokens[j].s == other) selected.push_back(&pae->a[i].a[j]);
-      row.a.push_back(mean(selected));
+  auto finishMean = [](double sum, size_t cnt, bool ok, double scale = 1) -> Json {
+    if (!ok || cnt == 0) return {};
+    return number(std::round(sum / (double)cnt / scale * 10000) / 10000);
+  };
+  {
+    double sum = 0; bool ok = true;
+    for (const auto& p : plddts) {
+      if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
+      sum += p.n;
     }
-    chainPae.a.push_back(row.a[pair.a.size()]); pair.a.push_back(row);
+    field(summary, "overall_plddt") = finishMean(sum, plddts.size(), ok, 100);
   }
-  field(summary, "chain_plddt") = chainPlddt; field(summary, "chain_pae") = chainPae; field(summary, "chain_pair_pae") = pair;
+  {
+    double sum = 0; size_t cnt = 0; bool ok = true;
+    for (const auto& row : pae->a) {
+      if (!row.isArray() || row.a.size() != tokens.size()) throw std::runtime_error("PAE must be a square token array");
+      if (ok) {
+        for (const auto& p : row.a) {
+          if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
+          sum += p.n;
+          ++cnt;
+        }
+      }
+    }
+    field(summary, "overall_pae") = finishMean(sum, cnt, ok);
+  }
+  std::unordered_map<std::string_view, size_t> chainIdx;
+  chainIdx.reserve(chains.size());
+  for (size_t c = 0; c < chains.size(); ++c) chainIdx[chains[c]] = c;
+  std::vector<std::vector<size_t>> chainAtoms(chains.size()), chainTokens(chains.size());
+  for (size_t i = 0; i < atomChains.size(); ++i) {
+    auto it = chainIdx.find(atomChains[i].s);
+    if (it != chainIdx.end()) chainAtoms[it->second].push_back(i);
+  }
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    auto it = chainIdx.find(tokens[i].s);
+    if (it != chainIdx.end()) chainTokens[it->second].push_back(i);
+  }
+  Json chainPlddt = array(), chainPae = array(), pair = array();
+  for (size_t ci = 0; ci < chains.size(); ++ci) {
+    {
+      double sum = 0; bool ok = true;
+      for (size_t idx : chainAtoms[ci]) {
+        const auto& p = plddts[idx];
+        if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
+        sum += p.n;
+      }
+      chainPlddt.a.push_back(finishMean(sum, chainAtoms[ci].size(), ok, 100));
+    }
+    Json row = array();
+    const auto& ti = chainTokens[ci];
+    for (size_t cj = 0; cj < chains.size(); ++cj) {
+      const auto& tj = chainTokens[cj];
+      double sum = 0; size_t cnt = 0; bool ok = true;
+      for (size_t i : ti) {
+        const auto& paeRow = pae->a[i].a;
+        for (size_t j : tj) {
+          const auto& p = paeRow[j];
+          if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
+          sum += p.n;
+          ++cnt;
+        }
+        if (!ok) break;
+      }
+      row.a.push_back(finishMean(sum, cnt, ok));
+    }
+    chainPae.a.push_back(row.a[pair.a.size()]); pair.a.push_back(std::move(row));
+  }
+  field(summary, "chain_plddt") = std::move(chainPlddt); field(summary, "chain_pae") = std::move(chainPae); field(summary, "chain_pair_pae") = std::move(pair);
 }
 
 inline bool optionalTerminalOxt(const Block& source, size_t row, const Json& job,
