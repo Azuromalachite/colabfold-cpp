@@ -20,7 +20,13 @@ namespace lf {
 // uniformFrom(seed): an LCG, exact in 64-bit integers as JavaScript's doubles are exact below 2^53
 struct Uniform {
   uint64_t state;
-  explicit Uniform(double seed) : state((uint64_t)(int64_t)seed & 0xFFFFFFFFu) {}
+  static uint64_t seedBits(double seed) {
+    if (!std::isfinite(seed)) return 0;
+    double t = std::fmod(std::trunc(seed), 4294967296.0);
+    if (t < 0) t += 4294967296.0;
+    return (uint64_t)t & 0xFFFFFFFFu;
+  }
+  explicit Uniform(double seed) : state(seedBits(seed)) {}
   double operator()() {
     state = (state * 1664525u + 1013904223u) & 0xFFFFFFFFu;
     return (double)(state + 1) / 4294967297.0;
