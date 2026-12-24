@@ -7,6 +7,8 @@
 //               sampler (DiffusionConfig.second_order: two denoiser calls a step)
 //   protenix2   Protenix, configs_model_type.py's "protenix-v2" and configs_base.py: N_cycle 10 (10 passes:
 //               --recycles=9 here), N_sample 5, N_step 200
+//   protenix1   Protenix v2.0.0 running the v1.0.0 checkpoint (configs_model_type.py's "protenix-v1"): the same
+//               N_cycle 10, N_sample 5, N_step 200
 //   opendde     OpenDDE 1.1.0, model_base.py and inference_demo.sh: N_cycle 10 (10 passes), 5 samples, 200 steps
 //   opendde_v2  OpenDDE 2.0.0: model_base.py unchanged and model_registry.py's opendde_v2 sets none of the three
 //   helico      Helico, train.py's inference(): 10 cycles (10 passes), and inference.py's fold(): 5 samples, 200 steps
@@ -30,7 +32,7 @@ struct RunDefaults { int recycles, samples, steps; bool secondOrder = false; };
 inline bool nativeRunSettings(const std::string& dialect, RunDefaults& d) {
   struct Row { const char* name; RunDefaults d; };
   static const Row table[] = { {"alphafold3", {10, 5, 200}}, {"boltz2", {3, 1, 200}}, {"chai1", {3, 5, 200, true}},
-                               {"protenix2", {9, 5, 200}}, {"opendde", {9, 5, 200}},
+                               {"protenix2", {9, 5, 200}}, {"protenix1", {9, 5, 200}}, {"opendde", {9, 5, 200}},
                                {"opendde_v2", {9, 5, 200}}, {"helico", {9, 5, 200}}, {"mol1", {19, 5, 200}},
                                {"intellifold2", {10, 5, 200}}, {"rosettafold3", {9, 5, 50}}, {"openbind0", {3, 5, 200}},
                                {"openfold3", {3, 5, 200}} };

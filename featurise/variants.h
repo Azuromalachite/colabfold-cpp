@@ -31,6 +31,12 @@
 //               TRANSPOSED pair (TRANSPOSED_COLUMN_PAIR_BIAS; swapTransposedBias here), and the main MSA's first
 //               16,384 rows kept WITH their repeats (of3_main_msa_dedupe False: 0.5.0's sample_processing/msa.py
 //               added the np.unique)
+//   protenix1   Protenix-v1 (ByteDance, Apache-2.0; Protenix v1.0.0's checkpoint run by Protenix v2.0.0): protenix2's
+//               network at stock AlphaFold 3 widths - c_z 128, triangle heads 4, the diffusion's pair 128 - but for its
+//               template stack, whose triangle multiplication is 128 wide on a 64-channel pair and whose attention is
+//               four heads of 32 (every width read off the blob's shapes, as Helico's are). Its featuriser is
+//               protenix2's in every row (colabfold-jax model_registry.py: PROTENIX_FAMILY shares every _FEATURISE
+//               entry, and every convention tuple names both), so it overrides nothing.
 // (included by dialect.h inside namespace lf)
 
 struct FamilyVariant {
@@ -49,6 +55,7 @@ inline const std::vector<FamilyVariant>& familyVariants() {
                               {"dropTerminalAtoms", "s:protein"},
                               {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"},
                               {"mseResidue", "null"}}},   // (Helico's MSE is not read against its featuriser: refused, as before)
+      {"protenix1", "protenix2", {}},
   };
   return v;
 }
