@@ -7,7 +7,7 @@
  * (`all_pass_criteria.yaml`), under the job's `metrics_tags`.
  *
  * Upstream builds a design's AF3 input by writing it as mmCIF and reading that back with AF3's own
- * `Input.from_mmcif` (af3_oracle.py `_build_manifest`, af3_runtime.py `build_fold_input_from_cif`);
+ * `Input.from_mmcif` (folding_oracle.py `FoldingOracle._build_manifest`, af3_runtime.py `build_fold_input_from_cif`);
  * this writes the job that round trip produces, directly. tools/check-rfd4p-oracle.py holds it to
  * that round trip by featurising both with AlphaFold 3's own featuriser, and the scores to
  * upstream's oracle, refolding and pass-criteria managers run over the same refold.
