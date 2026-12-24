@@ -102,8 +102,8 @@ inline Block cif(const std::string& text) {
   size_t blocks = 0, i = 0;
   std::set<std::string> fields;
   auto control = [](const auto& t) {
-    return !t.quoted && (t.value == "loop_" || t.value == "stop_" || t.value.rfind("data_", 0) == 0 ||
-                        t.value.rfind("save_", 0) == 0 || t.value.rfind("_", 0) == 0);
+    return !t.quoted && (t.value == "loop_" || t.value == "stop_" || t.value == "global_" ||
+                        t.value.rfind("data_", 0) == 0 || t.value.rfind("save_", 0) == 0 || t.value.rfind("_", 0) == 0);
   };
   auto header = [&](const std::string& h) {
     if (h.find('.') == std::string::npos || !fields.insert(h).second)
@@ -131,8 +131,9 @@ inline Block cif(const std::string& text) {
 }
 inline std::string quote(const std::string& s) {
   if (s.empty()) return "''";
+  const std::string low = rfd4p::cif::asciiLower(s);
   bool plain = s.find_first_of(" \t\r\n'\"#") == std::string::npos && s[0] != '_' && s[0] != ';' &&
-               s.rfind("data_", 0) && s.rfind("save_", 0) && s != "loop_" && s != "stop_";
+               low.rfind("data_", 0) && low.rfind("save_", 0) && low != "loop_" && low != "stop_" && low != "global_";
   if (plain) return s;
   if (s.find('\n') == std::string::npos && s.find('\r') == std::string::npos) {
     if (s.find('\'') == std::string::npos) return "'" + s + "'";
