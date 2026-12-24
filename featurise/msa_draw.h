@@ -66,14 +66,14 @@ inline uint32_t mcDropoutThreshold(double rate) { return (uint32_t)std::floor(ra
 // mode: "pass" (a fresh draw every pass, AF3's), "once" (pass 0's for every pass), "prefix" (the first rows: chai-1),
 // "native" (protenix's: msaNativeRows); "slot" draws as "pass" here and is then filled per chain (msaSlotSources)
 inline std::vector<int> msaDrawRows(const std::string& mode, uint64_t seed, int pass, int rows, int count) {
-  if (mode == "native") return msaNativeRows(seed, pass, rows);
+  if (mode != "pass" && mode != "once" && mode != "slot" && mode != "prefix" && mode != "native")
+    throw std::runtime_error("--msa-draw=" + mode + ": not slot, pass, once, prefix or native");
+  if (mode == "native") return msaNativeRows(seed, pass, rows, count);
   if (mode == "prefix" || rows <= count) {
     std::vector<int> v(std::min(rows, count));
     for (int r = 0; r < (int)v.size(); ++r) v[r] = r;
     return v;
   }
-  if (mode != "pass" && mode != "once" && mode != "slot")
-    throw std::runtime_error("--msa-draw=" + mode + ": not slot, pass, once, prefix or native");
   return msaDraw(seed, mode == "once" ? 0 : pass, rows, count);
 }
 

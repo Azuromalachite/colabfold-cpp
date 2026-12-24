@@ -596,8 +596,24 @@ inline const Reduction* reduction(const string& name) {
   static const std::map<string, Reduction> R = {
       {"all", [](const vector<Q>& xs) { for (const Q& x : xs) if (!truthy(x)) return qb(false); return qb(true); }},
       {"any", [](const vector<Q>& xs) { for (const Q& x : xs) if (truthy(x)) return qb(true); return qb(false); }},
-      {"max", [](const vector<Q>& xs) { double m = -INFINITY; for (const Q& x : xs) if (toNumber(x) > m) m = toNumber(x); return Q::num(m); }},
-      {"min", [](const vector<Q>& xs) { double m = INFINITY; for (const Q& x : xs) if (toNumber(x) < m) m = toNumber(x); return Q::num(m); }},
+      {"max", [](const vector<Q>& xs) {
+        double m = -INFINITY;
+        for (const Q& x : xs) {
+          const double v = toNumber(x);
+          if (std::isnan(v)) return Q::num(NAN);
+          if (v > m) m = v;
+        }
+        return Q::num(m);
+      }},
+      {"min", [](const vector<Q>& xs) {
+        double m = INFINITY;
+        for (const Q& x : xs) {
+          const double v = toNumber(x);
+          if (std::isnan(v)) return Q::num(NAN);
+          if (v < m) m = v;
+        }
+        return Q::num(m);
+      }},
       {"sum", [](const vector<Q>& xs) { double s = 0; for (const Q& x : xs) s += toNumber(x); return Q::num(s); }},
       {"mean", [](const vector<Q>& xs) { double s = 0; for (const Q& x : xs) s += toNumber(x); return Q::num(s / xs.size()); }},
   };

@@ -52,7 +52,10 @@ struct Param {
       case EXPONENTIAL: return alpha != 0 ? start + ((end - start) * (std::exp(alpha * t) - 1)) / (std::exp(alpha) - 1)
                                           : start + (end - start) * t;
       case PIECEWISE: { size_t i = 0; while (i < thresholds.size() && t > thresholds[i]) ++i; return values.at(i); }
-      case LINEAR: return t > startT || t < endT ? 0.0 : startVal - ((startVal - endVal) * (startT - t)) / (startT - endT);
+      case LINEAR:
+        return t > startT || t < endT ? 0.0
+               : startT == endT ? startVal
+                                : startVal - ((startVal - endVal) * (startT - t)) / (startT - endT);
     }
     return 0;
   }

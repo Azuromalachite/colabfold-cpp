@@ -444,6 +444,17 @@ inline std::string readFile(const std::string& path) {
   s << f.rdbuf();
   return s.str();
 }
+// an alignment's text, its line ends '\n' (a file saved on Windows: its markers, ">101" among them, were not recognised)
+inline std::string readAlignment(const std::string& path) {
+  std::string s = readFile(path);
+  for (size_t at = s.find("\r\n"), to = at, from = at; at != std::string::npos;) {      // (in one pass: an alignment can be gigabytes)
+    from = at + 1; at = s.find("\r\n", from);
+    const size_t end = at == std::string::npos ? s.size() : at;
+    std::copy(s.begin() + from, s.begin() + end, s.begin() + to); to += end - from;
+    if (at == std::string::npos) s.resize(to);
+  }
+  return s;
+}
 inline std::string ccdQuote(const std::string& s) {     // a path for /bin/sh, whatever it holds
   std::string out = "'";
   for (char c : s) { if (c == '\'') out += "'\\''"; else out += c; }

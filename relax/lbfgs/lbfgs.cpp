@@ -70,7 +70,7 @@ licence.
 #include <stdlib.h>
 #include <math.h>
 
-#include "lbfgs.h"   /* (cpp/relax: quotes, so it builds without an include path - the one change to the vendored file) */
+#include "lbfgs.h"   /* (cpp/relax: quotes, so it builds without an include path) */
 
 #ifdef  _MSC_VER
 #define inline  __inline
@@ -412,7 +412,10 @@ int lbfgs(
         pf = (lbfgsfloatval_t*)vecalloc((size_t)param.past * sizeof(lbfgsfloatval_t));
     }
 
-    try {
+#ifdef __cplusplus
+    try
+#endif
+    {
         /* Evaluate the function value and its gradient. */
         fx = cd.proc_evaluate(cd.instance, x, g, cd.n, 0);
         if (0. != param.orthantwise_c) {
@@ -448,6 +451,10 @@ int lbfgs(
             vec2norm(&gnorm, g, n);
         } else {
             vec2norm(&gnorm, pg, n);
+        }
+        if (!isfinite(fx) || !isfinite(xnorm) || !isfinite(gnorm)) {
+            ret = LBFGSERR_UNKNOWNERROR;
+            goto lbfgs_exit;
         }
         if (xnorm < 1.0) xnorm = 1.0;
         if (gnorm / xnorm <= param.epsilon) {
@@ -494,6 +501,13 @@ int lbfgs(
                 vec2norm(&gnorm, g, n);
             } else {
                 vec2norm(&gnorm, pg, n);
+            }
+
+            if (!isfinite(fx) || !isfinite(xnorm) || !isfinite(gnorm)) {
+                veccpy(x, xp, n);
+                veccpy(g, gp, n);
+                ret = LBFGSERR_UNKNOWNERROR;
+                goto lbfgs_exit;
             }
 
             /* Report the progress. */
@@ -622,6 +636,7 @@ int lbfgs(
             step = 1.0;
         }
     }
+#ifdef __cplusplus
     catch (...) {
         vecfree(pf);
 
@@ -641,6 +656,7 @@ int lbfgs(
         vecfree(xp);
         throw;
     }
+#endif
 
 lbfgs_exit:
     /* Return the final value of the objective function. */
@@ -800,7 +816,7 @@ static int line_search_backtracking(
     (void)gp;
     (void)wp;
 
-    int count = 0;
+    int count = 0, last_nonfinite = 0;
     lbfgsfloatval_t width, dg;
     lbfgsfloatval_t finit, dginit = 0., dgtest;
     const lbfgsfloatval_t dec = 0.5, inc = 2.1;
@@ -814,6 +830,9 @@ static int line_search_backtracking(
     vecdot(&dginit, g, s, n);
 
     /* Make sure that s points to a descent direction. */
+    if (!isfinite(dginit)) {
+        return LBFGSERR_UNKNOWNERROR;
+    }
     if (0 < dginit) {
         return LBFGSERR_INCREASEGRADIENT;
     }
@@ -831,7 +850,11 @@ static int line_search_backtracking(
 
         ++count;
 
-        if (*f > finit + *stp * dgtest) {
+        vecdot(&dg, g, s, n);
+        last_nonfinite = !isfinite(*f) || !isfinite(dg);
+        if (last_nonfinite) {
+            width = dec;
+        } else if (*f > finit + *stp * dgtest) {
             width = dec;
         } else {
             /* The sufficient decrease condition (Armijo condition). */
@@ -841,7 +864,6 @@ static int line_search_backtracking(
 	        }
 
 	        /* Check the Wolfe condition. */
-	        vecdot(&dg, g, s, n);
 	        if (dg < param->wolfe * dginit) {
     		    width = inc;
 	        } else {
@@ -862,15 +884,15 @@ static int line_search_backtracking(
 
         if (*stp < param->min_step) {
             /* The step is the minimum value. */
-            return LBFGSERR_MINIMUMSTEP;
+            return last_nonfinite ? LBFGSERR_UNKNOWNERROR : LBFGSERR_MINIMUMSTEP;
         }
         if (*stp > param->max_step) {
             /* The step is the maximum value. */
-            return LBFGSERR_MAXIMUMSTEP;
+            return last_nonfinite ? LBFGSERR_UNKNOWNERROR : LBFGSERR_MAXIMUMSTEP;
         }
         if (param->max_linesearch <= count) {
             /* Maximum number of iteration. */
-            return LBFGSERR_MAXIMUMLINESEARCH;
+            return last_nonfinite ? LBFGSERR_UNKNOWNERROR : LBFGSERR_MAXIMUMLINESEARCH;
         }
 
         (*stp) *= width;
@@ -989,6 +1011,9 @@ static int line_search_morethuente(
     vecdot(&dginit, g, s, n);
 
     /* Make sure that s points to a descent direction. */
+    if (!isfinite(dginit)) {
+        return LBFGSERR_UNKNOWNERROR;
+    }
     if (0 < dginit) {
         return LBFGSERR_INCREASEGRADIENT;
     }

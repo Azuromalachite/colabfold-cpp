@@ -60,7 +60,7 @@ inline Args withPairing(const Args& args, const std::string& dir) {
   const auto paths = splitNonEmpty(args.option("a3m"), ',');
   if (paths.size() < 2) throw std::runtime_error("--pair-by pairs one alignment a chain: give --a3m=<a.a3m>,<b.a3m>,...");
   std::vector<std::string> texts;
-  for (auto& p : paths) texts.push_back(readFile(trimWs(p)));
+  for (auto& p : paths) texts.push_back(readAlignment(trimWs(p)));
   const pairing::Paired paired = pairing::pairBySpecies(texts, key);
   fetch::makeDirs(dir);
   std::string a3m, pairedA3m;

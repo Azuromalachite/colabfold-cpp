@@ -25,6 +25,10 @@ struct Atom { std::string name, element; double x[3]; double bfactor = 0; };
 struct Residue { std::string name, chain, id; std::vector<Atom> atoms; int find(const std::string& n) const { for (size_t k = 0; k < atoms.size(); k++) if (atoms[k].name == n) return k; return -1; } };
 struct Structure { std::vector<std::vector<Residue>> chains; };
 
+inline bool finiteCoordinates(const Atom& a) {
+    return std::isfinite(a.x[0]) && std::isfinite(a.x[1]) && std::isfinite(a.x[2]);
+}
+
 inline std::string trim(const std::string& s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' '); return a == std::string::npos ? "" : s.substr(a, b - a + 1); }
 
 inline Structure readPdb(const std::string& text) {
@@ -55,9 +59,12 @@ inline std::string writePdb(const Structure& s) {
     std::string out; char buf[128]; int serial = 1;
     for (const auto& ch : s.chains) {
         for (const Residue& R : ch) for (const Atom& a : R.atoms) {
+            const double x = a.x[0] * 10, y = a.x[1] * 10, z = a.x[2] * 10;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(a.bfactor))
+                fail("non-finite coordinate in writePdb");
             std::string an = a.name; if (an.size() < 4 && isalpha(an[0]) && a.element.size() < 2) an = " " + an;
             snprintf(buf, sizeof buf, "ATOM  %5d %-4s %3s %s%5s   %8.3f%8.3f%8.3f  1.00%6.2f          %2s  \n", serial++ % 100000, an.c_str(), R.name.c_str(), R.chain.c_str(), R.id.c_str(),
-                     a.x[0] * 10, a.x[1] * 10, a.x[2] * 10, a.bfactor, a.element.c_str());
+                     x, y, z, a.bfactor, a.element.c_str());
             out += buf;
         }
         const Residue& L = ch.back();
@@ -138,12 +145,25 @@ inline std::string variantOf(const Residue& r) {
 
 // Topology.createDisulfideBonds on n sulfurs at at(k): each in turn to the nearest earlier one still free, within 0.3 nm
 template <class At> std::vector<std::pair<int, int>> disulfidePairs(int n, At at) {
+    // Use cleanProtein's 0.001 A PDB grid on both sides of the round trip. The bounded
+    // integer differences and their squared sum are exact in double, including at 3.000 A.
+    constexpr double cutoff = 3000.0;
+    auto distance2 = [&](int a, int b) {
+        double d2 = 0;
+        for (int m = 0; m < 3; m++) {
+            const double d = std::round(at(a)[m] * 1e4) - std::round(at(b)[m] * 1e4);
+            if (!std::isfinite(d) || std::fabs(d) >= cutoff) return cutoff * cutoff;
+            d2 += d * d;
+        }
+        return d2;
+    };
     std::vector<std::pair<int, int>> out; std::vector<char> taken(n, 0);
     for (int b = 0; b < n; b++) {
-        int best = -1; double least = 0.3 * 0.3;
+        int best = -1; double least = cutoff * cutoff;
         for (int a = 0; a < b; a++) {
-            double d2 = 0; for (int m = 0; m < 3; m++) d2 += std::pow(at(a)[m] - at(b)[m], 2);
-            if (d2 < least && !taken[a]) { least = d2; best = a; }
+            if (taken[a]) continue;
+            const double d2 = distance2(a, b);
+            if (d2 < least) { least = d2; best = a; }
         }
         if (best >= 0) { taken[best] = taken[b] = 1; out.push_back({best, b}); }
     }

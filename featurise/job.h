@@ -389,6 +389,19 @@ inline std::vector<std::string> chainIdsByAsym(const Expanded& x) {
     }
   return ids;
 }
+// ...and a chain the command line appends to a job (--ligands, --smiles) the same way, after the job's own: labelled by
+// its position it could take a job chain's id, and was written into that chain. No ids (no job): every chain is
+// labelled by its position, which then collides with nothing
+inline void appendChainIds(std::vector<std::string>& ids, size_t count) {
+  if (ids.empty()) return;
+  size_t next = 0;
+  auto label = [](size_t a) { std::string s; for (long at = (long)a; at >= 0; at = at / 26 - 1) s.insert(s.begin(), (char)('A' + at % 26)); return s; };
+  for (size_t k = 0; k < count; ++k) {
+    std::string l;
+    do { l = label(next++); } while (std::find(ids.begin(), ids.end(), l) != ids.end());
+    ids.push_back(l);
+  }
+}
 inline Expanded expandEntities(const std::vector<Entity>& entities) {
   if (auto p = entitiesProblem(entities)) throw Refusal(*p);
   Expanded x;

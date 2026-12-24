@@ -9,6 +9,7 @@
 #include "cleanup.h"
 #include "minimize.h"
 #include "violations.h"
+#include <cmath>
 
 namespace omm_relax {
 
@@ -40,9 +41,13 @@ inline void setResidueBFactors(Structure& s) {
 }
 
 inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions& opt) {
-    for (const auto& ch : prediction.chains) for (const Residue& R : ch) if (R.atoms.empty()) fail("residue " + R.name + " " + R.id + " has no atoms: AlphaFold's relax takes only well-defined residues");
+    for (const auto& ch : prediction.chains) for (const Residue& R : ch) {
+        if (R.atoms.empty()) fail("residue " + R.name + " " + R.id + " has no atoms: AlphaFold's relax takes only well-defined residues");
+        for (const Atom& a : R.atoms) if (!finiteCoordinates(a)) fail("non-finite coordinate in relaxProtein: " + R.name + " " + R.id + " " + a.name);
+    }
     RelaxResult out; CleanInfo ci;
     Structure clean = cleanProtein(prediction, opt.seed, ci);
+    if (clean.chains.empty()) return out;   // all chains removed: no atoms to minimize or compute RMSD over
     std::set<int> exclude;
     double violations = 1e30; unsigned seed = opt.seed;
     const double kR = opt.stiffness * 4.184 * 100, tol = opt.tolerance;   // kJ/mol/nm^2, kJ/mol/nm
@@ -51,10 +56,20 @@ inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions&
         std::vector<char> rs(S.n); for (int i = 0; i < S.n; i++) rs[i] = S.heavy[i] && !exclude.count(S.resOf[i]);
         DeviceSystem G; G.setup(S, rs, S.x, kR);
         std::vector<double> x = S.x, f(3 * S.n);
-        out.einit = G.evaluate(x.data(), f.data()) / 4.184;
+        auto evaluate = [&](const char* stage) {
+            const double energy = G.evaluate(x.data(), f.data()) / 4.184;
+            if (!std::isfinite(energy)) fail(std::string("non-finite energy in ") + stage + " evaluation");
+            for (size_t i = 0; i < x.size(); i++) {
+                if (!std::isfinite(x[i])) fail(std::string("non-finite coordinate in ") + stage + " evaluation");
+                if (!std::isfinite(f[i])) fail(std::string("non-finite force in ") + stage + " evaluation");
+            }
+            return energy;
+        };
+        out.einit = evaluate("initial");
         MinimizeStats st; minimize(S, G, x, tol, opt.maxIterations, st); out.evaluations += st.evaluations;
-        out.efinal = G.evaluate(x.data(), f.data()) / 4.184;
+        out.efinal = evaluate("final");
         double r2 = 0; for (int i = 0; i < 3 * S.n; i++) r2 += (x[i] - S.x[i]) * (x[i] - S.x[i]); out.rmsd = std::sqrt(r2 / S.n) * 10;
+        if (!std::isfinite(out.rmsd)) fail("non-finite RMSD in relaxProtein");
         Structure minimized = clean; { int k = 0; for (auto& ch : minimized.chains) for (auto& R : ch) for (auto& a : R.atoms) { for (int m = 0; m < 3; m++) a.x[m] = x[3 * k + m]; k++; } }
         roundPdb(minimized);   // (AlphaFold reads the minimized structure back from PDB text)
         out.relaxed = minimized; out.passes = iter + 1;

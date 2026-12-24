@@ -93,6 +93,7 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
     if (local.size() < 3) { ok[t] = 0; continue; }
     auto at = [&](int u, double* x) { for (int d = 0; d < 3; ++d) x[d] = live[u] ? pos[(size_t)u * 3 + d] : 0.0; return (bool)live[u]; };
     double xt[3]; const bool liveT = at(t, xt);
+    if (!liveT) { ok[t] = 0; continue; }
     // the two nearest of the residue's other live tokens (a dead one, or the token itself, at +1e8 as AF3 costs them)
     std::vector<std::pair<double, int>> cost;
     for (int u : local) {
@@ -104,7 +105,7 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
     }
     std::stable_sort(cost.begin(), cost.end(), [](auto& x, auto& y) { return x.first < y.first; });
     double xa[3], xc[3];
-    at(cost[0].second, xa); at(cost[1].second, xc);
+    if (!at(cost[0].second, xa) || !at(cost[1].second, xc)) { ok[t] = 0; continue; }
     double v1[3], v2[3], n1 = 0, n2 = 0, dot = 0;
     for (int d = 0; d < 3; ++d) { v1[d] = xa[d] - xt[d]; v2[d] = xc[d] - xt[d]; n1 += v1[d] * v1[d]; n2 += v2[d] * v2[d]; }
     n1 = std::sqrt(n1); n2 = std::sqrt(n2);

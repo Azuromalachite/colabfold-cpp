@@ -81,11 +81,15 @@ inline void validateStereo(const Block& block, bool annotated = true) {
     if(stereo[i]!="R" && stereo[i]!="S") continue;
     std::vector<int> neighbors;
     for(const auto& b:adjacency[i]) neighbors.push_back(b.atom);
-    if(neighbors.size()!=4) throw std::runtime_error("Authored tetrahedral CCD stereo requires four explicit reference neighbors");
+    // (three neighbours and a lone pair - SAM's sulfonium SD, a sulfoxide, a phosphine: the lone pair ranks lowest, as
+    // RDKit's CIP has it, and points away from the other three, so the centre itself stands in for it in the volume)
+    if(neighbors.size()!=4 && neighbors.size()!=3)
+      throw std::runtime_error("Authored tetrahedral CCD stereo requires three or four explicit reference neighbors");
     neighbors=priority(neighbors);
     for(int j:neighbors) finite(j);
-    const double volume=determinant(minus(xyz[neighbors[0]],xyz[neighbors[3]]),
-        minus(xyz[neighbors[1]],xyz[neighbors[3]]),minus(xyz[neighbors[2]],xyz[neighbors[3]]));
+    finite((int)i);
+    const Vec3& last=neighbors.size()==4 ? xyz[neighbors[3]] : xyz[i];
+    const double volume=determinant(minus(xyz[neighbors[0]],last),minus(xyz[neighbors[1]],last),minus(xyz[neighbors[2]],last));
     if(std::abs(volume)<1e-8) throw std::runtime_error("Degenerate tetrahedral CCD reference geometry");
     if(stereo[i]!=(volume<0?"R":"S")) throw std::runtime_error("Declared CCD stereochemistry conflicts with its reference geometry");
   }
@@ -99,7 +103,9 @@ inline void validateStereo(const Block& block, bool annotated = true) {
     auto first=[&](int atom,int other) {
       std::vector<int> neighbors;
       for(const auto& b:adjacency[atom]) if(b.atom!=other) neighbors.push_back(b.atom);
-      if(neighbors.size()!=2) throw std::runtime_error("E/Z stereo requires two explicit reference substituents at each endpoint");
+      // (one substituent and a lone pair - benzamidine's imine N1: the lone pair ranks lowest, so the substituent decides)
+      if(neighbors.size()!=1 && neighbors.size()!=2)
+        throw std::runtime_error("E/Z stereo requires one or two explicit reference substituents at each endpoint");
       return priority(neighbors)[0];
     };
     int a=first(bond.from,bond.to),b=first(bond.to,bond.from);

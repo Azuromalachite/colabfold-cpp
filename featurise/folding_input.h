@@ -251,7 +251,7 @@ inline void expandCrosslinks(Json& job) {
     const auto& ligand = expanded.ligands[i];
     size_t next = ids.size() + 1;
     std::string id;
-    do { id = chainLabel((int)next++); } while (std::find(ids.begin(), ids.end(), id) != ids.end());
+    do { id = outputChainLabel((int)next++, {}); } while (std::find(ids.begin(), ids.end(), id) != ids.end());
     ids.push_back(id);
     Json body = object(), entry = object(), codes = array();
     codes.a.push_back(value(ligand.code)); field(body,"id")=value(id); field(body,"ccdCodes")=codes;
@@ -398,12 +398,18 @@ inline std::vector<rfd4p::cif::Bond> structuralBonds(rfd4p::cif::AtomSite& atoms
   return rfd4p::cif::buildBonds(atoms, normalized);
 }
 
+// A structure given as a job folds without its waters, as stock AlphaFold 3's from_mmcif
+// (include_water=False) and residue_names.WATER_TYPES have it. A JSON job that names a water as a
+// ligand is a declaration and is not filtered here.
+inline bool isWater(const std::string& code) { return code == "HOH" || code == "DOD"; }
+
 inline void validateAtomIdentities(const rfd4p::cif::AtomSite& atoms, const ComponentSource& components,
                                    const std::string& model) {
   std::map<std::pair<std::string, bool>, Component> references;
   const auto& standard = standardComponentTexts();
   for (size_t i = 0; i < atoms.n; ++i) {
     if (rfd4p::links::isHydrogen(atoms.element[i])) continue; // Predictors consume heavy atoms.
+    if (isWater(atoms.resName[i])) continue;                    // Dropped by structural().
     const auto& code = atoms.resName[i];
     // Canonical polymers use fixed exporter tables; BioEmu also uses these for
     // canonical CCD ligands. All other entries follow ComponentSource precedence.
@@ -452,9 +458,11 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   ComponentSource components(args);
   components.annotated = true;
   std::string userCcd;
-  std::set<std::string> needed(atoms.resName.begin(), atoms.resName.end());
-  std::set<std::string> entities;
-  for (auto row : atoms.selected) entities.insert(at(block.at("atom_site"), "label_entity_id", row));
+  std::set<std::string> needed, entities;
+  for (size_t i = 0; i < atoms.n; ++i) if (!isWater(atoms.resName[i])) {
+    needed.insert(atoms.resName[i]);
+    entities.insert(at(block.at("atom_site"), "label_entity_id", atoms.selected[i]));
+  }
   if (block.count("entity_poly_seq")) {
     const auto& seq = block.at("entity_poly_seq");
     if (seq.count("mon_id")) for (size_t i = 0; i < seq.at("mon_id").size(); ++i)
@@ -481,13 +489,15 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   if (!userCcd.empty()) components.addUserCcd(userCcd);
   validateAtomIdentities(atoms, components, args.option("family", "alphafold3"));
   std::vector<SourceResidue> residues;
-  std::vector<int> atomResidue(atoms.n);
+  std::vector<int> atomResidue(atoms.n, -1);  // -1: a dropped water
+  int waters = 0;
   std::map<std::string, std::vector<int>> chainResidues;
   std::vector<std::string> chainOrder;
   std::set<std::tuple<std::string, int, std::string, std::string>> seen;
   const auto starts = rfd4p::cif::residueSegments(atoms);
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
     const int first = starts[r];
+    if (isWater(atoms.resName[first])) { ++waters; continue; }
     SourceResidue res{atoms.chainId[first], componentKind(atoms, first), atoms.resName[first],
         atoms.resId[first], atoms.authSeqId[first], atoms.insCode[first], {}};
     if (!seen.emplace(res.chain, res.label, res.insertion, res.code).second)
@@ -501,6 +511,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     }
     residues.push_back(res);
   }
+  if (waters) fprintf(stderr, "job: dropped %d water%s, as AlphaFold 3 does\n", waters, waters == 1 ? "" : "s");
   auto bonds = structuralBonds(atoms, block);
   // Keep typed authored edges; inferred polymer edges are also part of the
   // structural topology. Metal coordination is refused by resolveJson below.
@@ -512,7 +523,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     for (size_t i = 0; i < rs.size(); ++i) position[rs[i]] = (int)i + 1;
   for (const auto& b : bonds) {
     int l = atomResidue[b.u], r = atomResidue[b.v];
-    if (l == r) continue;
+    if (l == r || l < 0 || r < 0) continue;  // within a residue, or to a dropped water
     if (annotatedPolicy(model).singleInterResidue && b.type != rfd4p::tables::BT_ANY && b.type != rfd4p::tables::BT_SINGLE)
       throw std::runtime_error(model + " supports only single inter-residue bonds");
     // These families retain standard proteins as one token per residue.
@@ -593,7 +604,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
         if (!std::isfinite(coordinates[3*i+k])) throw std::runtime_error("Incomplete internal coordinate targets");
       }
     }
-    if (group[i] >= 0) frames[atoms.chainId[i]].insert(group[i]);
+    if (group[i] >= 0 && atomResidue[i] >= 0) frames[atoms.chainId[i]].insert(group[i]);
   }
   for (const auto& [chain, groups] : frames) if (groups.size() > 1)
     throw std::runtime_error("Chain " + chain + " has multiple independent coordinate frames");

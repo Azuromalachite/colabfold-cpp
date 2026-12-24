@@ -160,7 +160,7 @@ inline bool pairA3msBySpecies(const std::vector<std::string>& texts, bool anyLet
   bool any = false;
   for (size_t c = 0; c < al.size(); ++c) {
     if (!pairable.empty() && !pairable[c]) continue;
-    for (int row = 0; row < al[c].depth; ++row) {
+    for (int row = 1; row < al[c].depth; ++row) {
       std::string sp = uniprotSpecies(al[c].descriptions[row]);
       if (sp.empty()) continue;
       speciesRows[c][sp].push_back(row);

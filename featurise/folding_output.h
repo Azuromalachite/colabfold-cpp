@@ -74,11 +74,40 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
   std::map<Edge, std::pair<std::string,std::string>> declared;
   if (const auto* pairs = job.get("bondedAtomPairs"); !Json::absent(pairs)) {
     const auto *types = job.get("bondedAtomTypes"), *orders = job.get("bondedAtomOrders");
+    // Only some families convert MSE. Require both the input site and the actual MET.SD
+    // emitted by the exporter, so a retained selenium never aliases another atom.
+    auto convertedMse = [&](const std::string& chain, int position, int residue) {
+      const auto sd = atoms.find({chain, residue, "SD"});
+      if (sd == atoms.end() || at(sites, "label_comp_id", sd->second) != "MET" || atoms.count({chain, residue, "SE"})) return false;
+      auto mse = [](const Json* v) {
+        const auto code = v ? upper(trimWs(v->s)) : "";
+        return code == "MSE" || code == "CCD_MSE";
+      };
+      for (const auto& entry : job.get("sequences")->a) {
+        const auto& [kind, body] = entry.o.at(0);
+        const auto ids = chainIdsOf(body);
+        if (std::find(ids.begin(), ids.end(), chain) == ids.end()) continue;
+        if (kind == "ligand") {
+          const auto* codes = body.get("ccdCodes");
+          if (codes && codes->isArray()) codes = codes->a.size() == 1 ? &codes->a[0] : nullptr;
+          return position == 1 && mse(codes);
+        }
+        if (const auto* mods = body.get("modifications")) for (const auto& mod : mods->a) {
+          const auto* type = Json::absent(mod.get("ptmType")) ? mod.get("modificationType") : mod.get("ptmType");
+          const auto* pos = Json::absent(mod.get("ptmPosition")) ? mod.get("basePosition") : mod.get("ptmPosition");
+          if (mse(type) && jsToNumber(pos) == position) return true;
+        }
+      }
+      return false;
+    };
     for (size_t i = 0; i < pairs->a.size(); ++i) {
       auto end = [&](const Json& v) -> Endpoint {
         auto chain = string(&v.a.at(0), "bond chain");
-        int residue = numbered(job, "residueNumbering", chain, integer(v.a.at(1), "bond residue", 1));
-        return {chain, residue, string(&v.a.at(2), "bond atom")};
+        const int position = integer(v.a.at(1), "bond residue", 1);
+        const int residue = numbered(job, "residueNumbering", chain, position);
+        auto atom = string(&v.a.at(2), "bond atom");
+        if (atom == "SE" && convertedMse(chain, position, residue)) atom = "SD";
+        return {chain, residue, atom};
       };
       const auto key = edge(end(pairs->a[i].a.at(0)), end(pairs->a[i].a.at(1)));
       std::pair<std::string,std::string> metadata{Json::absent(types) ? "covale" : types->a.at(i).s,
@@ -166,19 +195,29 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
       if (!block.count("chem_comp")) continue;
       const auto code = at(block.at("chem_comp"), "id", 0);
       if (!present.count(code)) continue;
+      if (block.at("chem_comp").at("id").size() != 1)
+        throw std::runtime_error("Expected one _chem_comp.id per userCCD block");
       for (const auto* cat : {"chem_comp", "chem_comp_atom", "chem_comp_bond"}) {
         if (!block.count(cat)) continue;
-        const auto& replacement = block.at(cat);
+        auto& replacement = block.at(cat);
         const auto id = std::string(cat) == "chem_comp" ? "id" : "comp_id";
+        // A single-component block can leave the parent ID implicit in its atom and bond loops.
+        const size_t rows = replacement.begin()->second.size();
+        if (!replacement.count(id)) replacement[id].assign(rows, code);
+        for (const auto& owner : replacement.at(id))
+          if (owner != code) throw std::runtime_error(std::string(cat) + ".comp_id conflicts with _chem_comp.id " + code);
         auto& target = predicted[cat];
         std::set<std::string> columns;
         for (const auto& [k,v] : target) columns.insert(k);
-        for (const auto& [k,v] : replacement) columns.insert(k);
+        for (const auto& [k,v] : replacement) {
+          if (v.size() != rows) throw std::runtime_error(std::string("Ragged userCCD category ") + cat);
+          columns.insert(k);
+        }
         Category merged;
         size_t old = target.count(id) ? target.at(id).size() : 0;
         for (size_t i = 0; i < old; ++i) if (target.at(id)[i] != code)
           for (const auto& k : columns) merged[k].push_back(at(target, k, i));
-        for (size_t i = 0; i < replacement.at(id).size(); ++i)
+        for (size_t i = 0; i < rows; ++i)
           for (const auto& k : columns) merged[k].push_back(at(replacement, k, i));
         target = std::move(merged);
       }
@@ -289,48 +328,68 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
   auto& sites = predicted.at("atom_site");
   const size_t oldCount = original.begin()->second.size();
   size_t newCount = sites.at("id").size();
-  std::map<Endpoint, size_t> destination;
-  for (size_t i = 0; i < newCount; ++i) destination.emplace(endpoint(sites, "", i), i);
-  // Map authored ligand residue IDs (which may be != 1) to native 1..K positions
-  // when native output renumbers non-polymer chains sequentially.
-  std::map<std::string, size_t> ligandLengths;
+  // A ligand uses either its authored IDs or positions 1..K in source order.
+  // Choosing per atom can send both C3 atoms to residue 2 for NAG IDs [2,3].
+  struct LigandChain {
+    size_t length = 0;
+    std::map<int, std::string> native;
+    std::map<int, int> positions;
+    bool exact = true, ordinal = true;
+  };
+  std::map<std::string, LigandChain> ligands;
   if (const auto* seqs = job.get("sequences"); seqs && seqs->isArray()) {
     for (const auto& entry : seqs->a) {
       const auto& [kind, body] = entry.o.at(0);
       if (kind != "ligand") continue;
       const auto* codes = body.get("ccdCodes");
       const size_t count = codes && codes->isArray() ? codes->a.size() : 1;
-      for (const auto& c : chainIdsOf(body)) ligandLengths[c] = count;
+      for (const auto& c : chainIdsOf(body)) ligands[c].length = count;
     }
   }
-  std::map<std::pair<std::string, int>, int> ligandResidueMap;
-  if (!ligandLengths.empty()) {
-    std::map<std::string, std::vector<int>> srcOrder;
-    for (size_t i = 0; i < oldCount; ++i) {
-      const auto key = endpoint(original, "", i);
-      const auto& ch = std::get<0>(key);
-      if (!ligandLengths.count(ch)) continue;
-      auto& order = srcOrder[ch];
-      if (std::find(order.begin(), order.end(), std::get<1>(key)) == order.end()) order.push_back(std::get<1>(key));
-    }
-    for (const auto& [ch, order] : srcOrder) {
-      if (order.size() != ligandLengths.at(ch)) continue;
-      for (size_t p = 0; p < order.size(); ++p) ligandResidueMap[{ch, order[p]}] = (int)p + 1;
-    }
+  std::map<Endpoint, size_t> destination;
+  for (size_t i = 0; i < newCount; ++i) {
+    const auto key = endpoint(sites, "", i);
+    if (!destination.emplace(key, i).second) throw std::runtime_error("Duplicate predicted atom identity");
+    auto ligand = ligands.find(std::get<0>(key));
+    if (ligand == ligands.end()) continue;
+    const auto code = at(sites, "label_comp_id", i);
+    const auto entry = ligand->second.native.emplace(std::get<1>(key), code).first;
+    if (absent(code) || entry->second != code) throw std::runtime_error("Ambiguous predicted ligand component");
+  }
+  if (!ligands.empty()) for (size_t i = 0; i < oldCount; ++i) {
+    const auto [chain, residue, atom] = endpoint(original, "", i);
+    const auto it = ligands.find(chain);
+    if (it == ligands.end()) continue;
+    auto& ligand = it->second;
+    auto& positions = ligand.positions;
+    const int position = positions.emplace(residue, (int)positions.size() + 1).first->second;
+    const auto code = at(original, "label_comp_id", i);
+    const auto& native = ligand.native;
+    ligand.exact &= native.count(residue) && native.at(residue) == code;
+    ligand.ordinal &= native.count(position) && native.at(position) == code;
+  }
+  for (const auto& [chain, ligand] : ligands) {
+    if (ligand.positions.empty()) continue;
+    if (ligand.positions.size() != ligand.length || ligand.native.size() != ligand.length ||
+        (!ligand.exact && !ligand.ordinal))
+      throw std::runtime_error("Ambiguous ligand residue mapping for annotations on chain " + chain);
+    // With repeated components, a permutation of 1..K can fit both conventions.
+    if (ligand.exact && ligand.ordinal) for (const auto& [id, position] : ligand.positions)
+      if (id != position) throw std::runtime_error("Conflicting ligand numberings for annotations on chain " + chain);
   }
   std::set<Endpoint> seen;
   std::vector<int> mapping(oldCount, -1);
   for (size_t i = 0; i < oldCount; ++i) {
-    const auto key = endpoint(original, "", i);
-    if (!seen.insert(key).second) throw std::runtime_error("Ambiguous source atom identity for annotation transport");
-    auto found = destination.find(key);
-    if (found == destination.end()) {
-      auto alt = ligandResidueMap.find({std::get<0>(key), std::get<1>(key)});
-      if (alt != ligandResidueMap.end()) {
-        auto mapped = destination.find({std::get<0>(key), alt->second, std::get<2>(key)});
-        if (mapped != destination.end() && at(sites, "label_comp_id", mapped->second) == at(original, "label_comp_id", i))
-          found = mapped;
-      }
+    auto key = endpoint(original, "", i);
+    auto ligand = ligands.find(std::get<0>(key));
+    if (ligand != ligands.end() && !ligand->second.exact)
+      std::get<1>(key) = ligand->second.positions.at(std::get<1>(key));
+    if (!seen.insert(key).second) throw std::runtime_error("Ambiguous atom identity for annotation transport");
+    const auto found = destination.find(key);
+    if (ligand != ligands.end() && found != destination.end()) {
+      const auto element = at(original, "type_symbol", i), emitted = at(sites, "type_symbol", found->second);
+      if (!absent(element) && !absent(emitted) && upper(element) != upper(emitted))
+        throw std::runtime_error("Ligand atom element differs from prediction");
     }
     const auto carbon = destination.find({std::get<0>(key), std::get<1>(key), "C"});
     if (found != destination.end()) mapping[i] = (int)found->second;
