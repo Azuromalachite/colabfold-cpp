@@ -543,6 +543,10 @@ inline AtomSite readAtomSite(const Block& block) {
   const vector<string>* colCharge = column("pdbx_formal_charge");
   const size_t rows = labelAtom ? labelAtom->size() : (authAtom ? authAtom->size() : 0);
 
+  // Model one and atomworks' `altloc="first"`: per CHAIN, the alphabetically first alternate-location LETTER is kept with
+  // every atom that has none - an atom whose only conformer is another letter is dropped, and a non-letter location (`1`)
+  // is never chosen (tools/check-rfd4p-load.py; no shipped structure has either, `sm_sam+twomodels` and
+  // `motif_idx_1prw+altloc` are built to).
   static const string EMPTY_STR;
   static const string DEFAULT_CHAIN = "A";
   static const string DEFAULT_ALT = ".";
@@ -586,11 +590,13 @@ inline AtomSite readAtomSite(const Block& block) {
     selected.push_back(i);
   }
 
+  // `label_*` wins, not `auth_*`: the reference reads `label_atom_id || auth_atom_id` and `safeInt(label_seq_id, -1)`. The
+  // other way round renumbers every residue a contig names, wherever the two differ (`motif_idx_1prw+authnum`).
   AtomSite a;
   a.n = selected.size();
   a.noBFactorColumn = colB == nullptr;
   a.hetero.reserve(a.n); a.element.reserve(a.n); a.atomName.reserve(a.n); a.resName.reserve(a.n);
-  a.chainId.reserve(a.n); a.labelEntityId.reserve(a.n); a.resId.reserve(a.n); a.insCode.assign(a.n, "");
+  a.chainId.reserve(a.n); a.labelEntityId.reserve(a.n); a.resId.reserve(a.n); a.insCode.assign(a.n, "");   // (atomworks reads none from an mmCIF)
   a.authSeqId.reserve(a.n); a.atomId.reserve(a.n); a.bFactor.reserve(a.n); a.occupancy.reserve(a.n);
   a.labelAltId.reserve(a.n); a.x.reserve(a.n); a.y.reserve(a.n); a.z.reserve(a.n); a.charge.reserve(a.n);
   for (size_t k = 0; k < a.n; ++k) {
@@ -621,6 +627,7 @@ inline AtomSite readAtomSite(const Block& block) {
     a.x.push_back(safeFloat(atRef(colX, i)));
     a.y.push_back(safeFloat(atRef(colY, i)));
     a.z.push_back(safeFloat(atRef(colZ, i)));
+    // (the file's formal charge as written; a raw structure's charges are the dictionary's, written in by fresh.h)
     a.charge.push_back(safeInt(atRef(colCharge, i), 0));
   }
   static const char* KNOWN[] = {
@@ -1025,7 +1032,7 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
     std::unordered_map<AtomKey, int, AtomKeyHash> lastAtomIdx;
     bool builtIndex = false;
     for (size_t row = 0; row < types->size(); ++row) {
-      if ((*types)[row] != "covale" && (*types)[row] != "metalc") continue;
+      if ((*types)[row] != "covale" && (*types)[row] != "metalc") continue;   // add_bond_types_from_struct_conn, both presets
       if (s1 && row < s1->size() && (*s1)[row] != "1_555") continue;
       if (s2 && row < s2->size() && (*s2)[row] != "1_555") continue;
       if (!builtIndex) {
@@ -1057,6 +1064,7 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
           else if (o == "?" || o == "." || o.empty()) bt = links::inferLinkOrder(a, found[0], found[1], dict, !sanitize);
           else links::refuse("Unsupported struct_conn bond order: '" + o + "'");
         }
+        // Chemical preparation needs concrete orders.
         if (sanitize && bt == tables::BT_ANY) bt = tables::BT_SINGLE;
         linkRows.push_back({std::min(found[0], found[1]), std::max(found[0], found[1]), bt});
       }
