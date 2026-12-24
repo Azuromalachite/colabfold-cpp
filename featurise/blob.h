@@ -34,9 +34,17 @@ inline float halfToFloat(uint16_t h) {
 
 // a float32 or float16 record's payload as floats; a coded (int8) one or any other dtype is refused by name
 inline std::vector<float> blobFloats(const BlobRecord& r, const std::string& payload, const std::string& path) {
+  if (payload.size() != r.bytes)
+    throw std::runtime_error(r.scope + "/" + r.name + " payload size mismatch in " + path);
   std::vector<float> out;
-  if (r.dtype == "float32") { out.resize(r.bytes / 4); memcpy(out.data(), payload.data(), r.bytes); }
-  else if (r.dtype == "float16") {
+  if (r.dtype == "float32") {
+    if (r.bytes % 4 != 0)
+      throw std::runtime_error(r.scope + "/" + r.name + " has unaligned float32 byte count in " + path);
+    out.resize(r.bytes / 4);
+    if (r.bytes) memcpy(out.data(), payload.data(), r.bytes);
+  } else if (r.dtype == "float16") {
+    if (r.bytes % 2 != 0)
+      throw std::runtime_error(r.scope + "/" + r.name + " has odd float16 byte count in " + path);
     out.resize(r.bytes / 2);
     for (size_t i = 0; i < out.size(); ++i) { uint16_t h; memcpy(&h, payload.data() + 2 * i, 2); out[i] = halfToFloat(h); }
   } else throw std::runtime_error(r.scope + "/" + r.name + " is " + r.dtype + " in " + path + ", not float32 or float16");
