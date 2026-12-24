@@ -144,7 +144,7 @@ inline lf::Json parseSimpleYaml(const std::string& text) {
       if (rest.empty()) {
         ++at;
         out.a.push_back(at < lines.size() && lines[at].indent > indent ? block(lines[at].indent) : lf::Json());
-      } else if (std::regex_search(rest, colonRe) && rest[0] != '[' && rest[0] != '"' && rest[0] != '\'') {
+      } else if (std::regex_search(rest, colonRe) && rest[0] != '[' && rest[0] != '{' && rest[0] != '"' && rest[0] != '\'') {
         const std::string after = line.text.substr(2);
         const int childIndent = indent + 2 + (int)(after.size() - after.substr(after.find_first_not_of(' ')).size());
         lines[at] = {childIndent, rest, line.number};
@@ -207,7 +207,12 @@ inline std::vector<Spec> potentialSpecs(const lf::Json& raw) {
             std::vector<double> o; for (auto& y : x->a) o.push_back(numberOf(y, a)); return o;
           };
           if (name == "ExponentialInterpolation") s.params[k] = Param::exponential(arg("start"), arg("end"), arg("alpha"));
-          else if (name == "PiecewiseStepFunction") s.params[k] = Param::piecewise(list("thresholds"), list("values"));
+          else if (name == "PiecewiseStepFunction") {
+            auto thresholds = list("thresholds"), values = list("values");
+            if (values.size() != thresholds.size() + 1)
+              throw std::runtime_error("PiecewiseStepFunction needs values.size() == thresholds.size() + 1");
+            s.params[k] = Param::piecewise(std::move(thresholds), std::move(values));
+          }
           else if (name == "LinearInterpolation") {
             Param p; p.kind = Param::LINEAR; p.startT = arg("start_t"); p.endT = arg("end_t");
             p.startVal = arg("start_val"); p.endVal = arg("end_val"); s.params[k] = p;
