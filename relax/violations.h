@@ -15,20 +15,69 @@ namespace omm_relax {
 
 struct ViolationTables {
     std::map<std::string, double> vdw; double cn[4], cacn[2], cnca[2];
-    std::map<std::string, std::array<std::string, 14>> names; std::map<std::string, std::array<std::array<double, 14>, 14>> lo, hi;
+    std::map<std::string, std::array<std::string, 14>> names;
+    std::map<std::string, std::array<float, 14>> vdwRadius;
+    std::map<std::string, std::array<std::array<double, 14>, 14>> lo, hi;
 };
 inline const ViolationTables& violationTables() {
     static ViolationTables V; static bool done = false; if (done) return V;
-    std::istringstream in(AF2_VIOLATION_TABLE); std::string line, cur; int row = 0;
-    while (std::getline(in, line)) {
-        std::istringstream ls(line); std::string tag; if (!(ls >> tag)) continue;
-        if (tag == "VDW") { std::string e; double r; ls >> e >> r; V.vdw[e] = r; }
-        else if (tag == "CN") ls >> V.cn[0] >> V.cn[1] >> V.cn[2] >> V.cn[3];
-        else if (tag == "CACN") ls >> V.cacn[0] >> V.cacn[1];
-        else if (tag == "CNCA") ls >> V.cnca[0] >> V.cnca[1];
-        else if (tag == "RES") { ls >> cur; auto& a = V.names[cur]; for (auto& n : a) { ls >> n; if (n == "-") n.clear(); } row = 0; }
-        else if (tag == "LO") { for (auto& v : V.lo[cur][row]) ls >> v; }
-        else if (tag == "HI") { for (auto& v : V.hi[cur][row]) ls >> v; row++; }
+    auto skipWs = [](const char*& p, const char* end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
+    };
+    auto nextTok = [&](const char*& p, const char* end, const char*& tb, const char*& te) -> bool {
+        skipWs(p, end);
+        if (p >= end) return false;
+        tb = p;
+        while (p < end && *p != ' ' && *p != '\t' && *p != '\r') ++p;
+        te = p;
+        return true;
+    };
+    auto nextStr = [&](const char*& p, const char* end) -> std::string {
+        const char *tb = nullptr, *te = nullptr;
+        return nextTok(p, end, tb, te) ? std::string(tb, (size_t)(te - tb)) : std::string();
+    };
+    auto nextDouble = [&](const char*& p, const char* end) -> double {
+        skipWs(p, end);
+        char* ep = nullptr;
+        double v = std::strtod(p, &ep);
+        if (ep > p) p = ep;
+        return v;
+    };
+    auto tokEq = [](const char* tb, const char* te, const char* lit) -> bool {
+        size_t i = 0;
+        while (lit[i] && tb + i < te) { if (tb[i] != lit[i]) return false; ++i; }
+        return lit[i] == '\0' && tb + i == te;
+    };
+    const char* curLine = AF2_VIOLATION_TABLE;
+    std::string cur;
+    std::array<std::array<double, 14>, 14>* curLo = nullptr;
+    std::array<std::array<double, 14>, 14>* curHi = nullptr;
+    int row = 0;
+    while (*curLine) {
+        const char* eol = curLine;
+        while (*eol && *eol != '\n') ++eol;
+        const char* p = curLine;
+        curLine = (*eol == '\n') ? eol + 1 : eol;
+        const char *tb = nullptr, *te = nullptr;
+        if (!nextTok(p, eol, tb, te)) continue;
+        if (tokEq(tb, te, "LO")) { for (auto& v : (*curLo)[row]) v = nextDouble(p, eol); }
+        else if (tokEq(tb, te, "HI")) { for (auto& v : (*curHi)[row]) v = nextDouble(p, eol); row++; }
+        else if (tokEq(tb, te, "RES")) {
+            cur = nextStr(p, eol);
+            auto& a = V.names[cur];
+            auto& rad = V.vdwRadius[cur];
+            for (int k = 0; k < 14; k++) {
+                a[k] = nextStr(p, eol);
+                if (a[k] == "-") { a[k].clear(); rad[k] = -1.f; }
+                else rad[k] = (float)V.vdw.at(a[k].substr(0, 1));
+            }
+            curLo = &V.lo[cur];
+            curHi = &V.hi[cur];
+            row = 0;
+        } else if (tokEq(tb, te, "VDW")) { std::string e = nextStr(p, eol); V.vdw[e] = nextDouble(p, eol); }
+        else if (tokEq(tb, te, "CN")) { for (int k = 0; k < 4; k++) V.cn[k] = nextDouble(p, eol); }
+        else if (tokEq(tb, te, "CACN")) { V.cacn[0] = nextDouble(p, eol); V.cacn[1] = nextDouble(p, eol); }
+        else if (tokEq(tb, te, "CNCA")) { V.cnca[0] = nextDouble(p, eol); V.cnca[1] = nextDouble(p, eol); }
     }
     done = true; return V;
 }
@@ -36,7 +85,12 @@ inline const ViolationTables& violationTables() {
 struct ViolationReport { std::vector<char> perResidue; int residues = 0; double fraction = 0; };
 inline ViolationReport findViolations(const Structure& s) {
     const ViolationTables& V = violationTables();
-    struct R14 { double x[14][3]; bool ex[14]; std::string name; int index; };
+    struct R14 {
+        double x[14][3]; bool ex[14]; std::string name; int index;
+        const std::array<float, 14>* radii = nullptr;
+        const std::array<std::array<double, 14>, 14>* lo = nullptr;
+        const std::array<std::array<double, 14>, 14>* hi = nullptr;
+    };
     std::vector<R14> rs;
     ViolationReport out;
     for (const auto& ch : s.chains) for (const Residue& R : ch) {
@@ -44,10 +98,13 @@ inline ViolationReport findViolations(const Structure& s) {
         for (const Atom& a : R.atoms) if (!finiteCoordinates(a)) out.perResidue.back() = 1;   // includes atoms outside atom14, e.g. OXT
         R14 r{}; r.name = R.name; r.index = std::stoi(R.id);
         auto it = V.names.find(R.name); if (it == V.names.end()) fail("no atom14 names for " + R.name);
+        r.radii = &V.vdwRadius.at(R.name);
+        r.lo = &V.lo.at(R.name);
+        r.hi = &V.hi.at(R.name);
         for (int a = 0; a < 14; a++) { r.ex[a] = false; if (it->second[a].empty()) continue; const int k = R.find(it->second[a]); if (k < 0) continue; r.ex[a] = true; for (int m = 0; m < 3; m++) r.x[a][m] = R.atoms[k].x[m] * 10; }
         rs.push_back(r);
     }
-    const int N = rs.size();
+    const int N = (int)rs.size();
     auto dist = [](const double* a, const double* b, double eps) { double s = eps; for (int m = 0; m < 3; m++) s += (a[m] - b[m]) * (a[m] - b[m]); return std::sqrt(s); };
     // between residues: the peptide bond and its two angles (all_atom.between_residue_bond_loss; the CA-C-N angle's
     // tolerance is the C-N bond's standard deviation, as AlphaFold has it)
@@ -68,21 +125,21 @@ inline ViolationReport findViolations(const Structure& s) {
     }
     // between residues: clashes, every atom pair of residues i < j (by number), but the C(i)-N(i+1) bond and CYS SG-SG
     // (on the device: the backend's deviceClashes, a residue pair a thread, in float)
-    auto radius = [&](const std::string& n) { return V.vdw.at(n.substr(0, 1)); };
     {
         std::vector<float> hx((size_t)N * 14 * 4); std::vector<int> hidx(N);
         for (int i = 0; i < N; i++) {
             hidx[i] = rs[i].index;
-            for (int a = 0; a < 14; a++) { float* q = &hx[((size_t)i * 14 + a) * 4]; for (int m = 0; m < 3; m++) q[m] = (float)rs[i].x[a][m]; q[3] = rs[i].ex[a] ? (float)radius(V.names.at(rs[i].name)[a]) : -1.f; }
+            const auto& rad = *rs[i].radii;
+            for (int a = 0; a < 14; a++) { float* q = &hx[((size_t)i * 14 + a) * 4]; for (int m = 0; m < 3; m++) q[m] = (float)rs[i].x[a][m]; q[3] = rs[i].ex[a] ? rad[a] : -1.f; }
         }
         const std::vector<char> hit = deviceClashes(N, hx, hidx);
         for (int i = 0; i < N; i++) if (hit[i]) out.perResidue[i] = 1;
     }
     // within residues: every atom pair against its bounds
     for (int i = 0; i < N; i++) {
-        const auto &L = V.lo.at(rs[i].name), &H = V.hi.at(rs[i].name);
-        for (int a = 0; a < 14; a++) for (int b = 0; b < 14; b++) {
-            if (a == b || !rs[i].ex[a] || !rs[i].ex[b]) continue;
+        const auto &L = *rs[i].lo, &H = *rs[i].hi;
+        for (int a = 0; a < 14; a++) if (rs[i].ex[a]) for (int b = 0; b < 14; b++) {
+            if (a == b || !rs[i].ex[b]) continue;
             const double d = dist(rs[i].x[a], rs[i].x[b], 1e-10);
             if (!(d >= L[a][b] && d <= H[a][b])) out.perResidue[i] = 1;
         }
