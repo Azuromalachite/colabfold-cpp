@@ -1274,6 +1274,17 @@ struct SteerPool {
     for (auto& t : workers) if (t.joinable()) t.join();
   }
 
+  static bool& threadInPool() {
+    static thread_local bool flag = false;
+    return flag;
+  }
+  struct InPoolGuard {
+    bool& f;
+    bool prev;
+    explicit InPoolGuard(bool& ref) : f(ref), prev(ref) { f = true; }
+    ~InPoolGuard() { f = prev; }
+  };
+
   void workerLoop(int wid) {
     uint64_t myGen = 0;
     for (;;) {
@@ -1291,6 +1302,7 @@ struct SteerPool {
       }
       if (wid < runWorkers) {
         try {
+          InPoolGuard guard(threadInPool());
           for (int p; (p = nextItem.fetch_add(1, std::memory_order_relaxed)) < myTotal;) (*myTask)(p);
         } catch (...) {
           errors[wid] = std::current_exception();
@@ -1304,15 +1316,13 @@ struct SteerPool {
   }
 
   void run(int P, const std::function<void(int)>& fn) {
-    static thread_local bool inPool = false;
+    bool& inPool = threadInPool();
     if (P <= 1 || workers.empty() || inPool) {
       for (int p = 0; p < P; ++p) fn(p);
       return;
     }
     std::lock_guard<std::mutex> dlk(dispatchMu);
-    struct InPoolGuard { bool& f; ~InPoolGuard() { f = false; } };
-    inPool = true;
-    InPoolGuard guard{inPool};
+    InPoolGuard guard(inPool);
     const int threads = std::min<int>(P, (int)workers.size() + 1);
     {
       std::lock_guard<std::mutex> lk(mu);
