@@ -623,9 +623,7 @@ inline void validateTypedBonds(const Json& job) {
 }
 
 // (maxTemplates: a chain's templates read, the four a fold reads - more only for a training entry, --template-slots)
-inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4) {
-  Json parsed;
-  try { parsed = parseJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4) {
   if (lifted != nullptr) {          // af3/export-model.mjs: jobTemplates, then `delete body.templates`
     Json* first = parsed.isArray() ? (parsed.a.empty() ? nullptr : &parsed.a[0]) : &parsed;
     Json* seqs = nullptr;
@@ -1159,6 +1157,12 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
   if (const Json* n = job.get("name"); n != nullptr && n->isString()) out.name = n->s;
   if (const Json* u = job.get("userCCD"); u != nullptr && u->isString() && !trimWs(u->s).empty()) out.userCcd = u->s;
   return out;
+}
+
+inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4) {
+  Json parsed;
+  try { parsed = parseJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+  return jobFromJson(parsed, lifted, maxTemplates);
 }
 
 }  // namespace lf
