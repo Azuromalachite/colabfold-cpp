@@ -926,8 +926,10 @@ inline std::string readFile(const std::string& path) {
     out.resize(sz);
     size_t off = 0;
     while (off < sz) {
-      const size_t got = std::fread(out.data() + off, 1, sz - off, f);
-      if (got == 0) {
+      const size_t req = sz - off;
+      const size_t got = std::fread(out.data() + off, 1, req, f);
+      off += got;
+      if (got < req) {
         if (std::ferror(f)) {
           if (errno == EINTR) { std::clearerr(f); continue; }
           throw std::runtime_error("cannot read " + path);
@@ -935,7 +937,6 @@ inline std::string readFile(const std::string& path) {
         out.resize(off);
         return out;
       }
-      off += got;
     }
     char tail[4096];
     for (;;) {
