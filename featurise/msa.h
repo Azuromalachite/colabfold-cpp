@@ -305,14 +305,14 @@ inline void parallelFor(size_t n, size_t minPerThread, Fn&& fn) {
     fn(size_t(0), n, size_t(0));
     return;
   }
+  std::mutex errMu;
+  std::exception_ptr err;
   std::vector<std::thread> pool;
   pool.reserve(threads - 1);
   struct JoinGuard {
     std::vector<std::thread>& p;
     ~JoinGuard() { for (auto& th : p) if (th.joinable()) th.join(); }
   } guard{pool};
-  std::mutex errMu;
-  std::exception_ptr err;
   const size_t chunk = (n + threads - 1) / threads;
   for (size_t t = 1; t < threads; ++t) {
     const size_t lo = t * chunk;
