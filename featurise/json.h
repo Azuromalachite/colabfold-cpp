@@ -19,6 +19,9 @@
 #else
 #define LF_JSON_SSE2 0
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace lf {
 
@@ -153,6 +156,9 @@ class JsonReader {
     }
     return v;
   }
+ public:
+  // A writer also stops at a possible lone UTF-16 surrogate to re-escape it.
+  template <bool writing = false>
   static size_t scanPlainString(const char* d, size_t i, size_t n) noexcept {
 #if LF_JSON_SSE2
     const __m128i vQuote = _mm_set1_epi8('"');
@@ -161,9 +167,10 @@ class JsonReader {
     const __m128i vZero = _mm_setzero_si128();
     while (i + 16 <= n) {
       const __m128i v = _mm_loadu_si128((const __m128i*)(d + i));
-      const __m128i hit = _mm_or_si128(
+      __m128i hit = _mm_or_si128(
           _mm_or_si128(_mm_cmpeq_epi8(v, vQuote), _mm_cmpeq_epi8(v, vSlash)),
           _mm_cmpeq_epi8(_mm_subs_epu8(v, vCtrlMax), vZero));
+      if constexpr (writing) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, _mm_set1_epi8((char)0xed)));
       const int mask = _mm_movemask_epi8(hit);
       if (mask != 0) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -177,14 +184,25 @@ class JsonReader {
       }
       i += 16;
     }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    while (i + 16 <= n) {
+      const uint8x16_t v = vld1q_u8((const unsigned char*)d + i);
+      uint8x16_t hit = vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\')));
+      hit = vorrq_u8(hit, vcltq_u8(v, vdupq_n_u8(0x20)));
+      if constexpr (writing) hit = vorrq_u8(hit, vceqq_u8(v, vdupq_n_u8(0xed)));
+      if (vmaxvq_u8(hit)) break;  // Find the first match in the scalar tail.
+      i += 16;
+    }
 #endif
     while (i < n) {
       unsigned char uc = (unsigned char)d[i];
-      if (uc == '"' || uc == '\\' || uc < 0x20) break;
+      if (uc == '"' || uc == '\\' || uc < 0x20 || (writing && uc == 0xed)) break;
       ++i;
     }
     return i;
   }
+
+ private:
   std::string string() {
     ++i;
     const char* d = t.data();
