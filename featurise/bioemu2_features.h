@@ -210,27 +210,10 @@ inline bool isLeavingAtomDonor(const std::string& text, const std::vector<std::s
   return false;
 }
 
-// Split a userCCD mmCIF string into data_ blocks keyed by upper-cased _chem_comp.id,
-// ignoring `data_` lines inside `;...;` multiline text blocks.
+// a job's userCCD, by upper-cased _chem_comp.id
 inline std::map<std::string, std::string> parseUserCcdBlocks(const std::string& text) {
-  std::vector<size_t> starts;
-  bool inSemi = false;
-  for (size_t at = 0; at < text.size();) {
-    size_t nl = text.find('\n', at);
-    size_t end = nl == std::string::npos ? text.size() : nl;
-    bool semi = at < end && text[at] == ';';
-    if (inSemi) {
-      if (semi) inSemi = false;
-    } else if (semi) {
-      inSemi = true;
-    } else if (end - at >= 5 && text.compare(at, 5, "data_") == 0) {
-      starts.push_back(at);
-    }
-    at = nl == std::string::npos ? text.size() : nl + 1;
-  }
   std::map<std::string, std::string> out;
-  for (size_t i = 0; i < starts.size(); ++i) {
-    std::string block = text.substr(starts[i], (i + 1 < starts.size() ? starts[i + 1] : text.size()) - starts[i]);
+  for (auto& block : splitCifDataBlocks(text)) {
     std::string code = upper(stripQuotes(cifValue(block, "_chem_comp.id")));
     if (!code.empty()) out[code] = std::move(block);
   }
