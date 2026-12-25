@@ -1678,6 +1678,12 @@ inline std::vector<double> energies(const double* c, const Tables& t, const Step
         else { if (actP) checkOne(t.polyMask); if (actI) checkOne(t.interMask); }
         const bool wantI = actI && multiCh, wantP = actP;
         if (wantI || wantP) {
+          if (!(wantI && wantP)) {
+            const auto& keepMask = wantI ? t.interMask : t.polyMask;
+            size_t wr = 0;
+            for (int a : atoms) if (keepMask[a]) atoms[wr++] = a;
+            atoms.resize(wr);
+          }
           ws.buildAndQueryChannels(c, atoms, t.chain, t.radius, t.interMask, t.polyMask,
                                    wantI, sInter, 0.0, wantP, sIntra, 0.0, std::max(wantI ? rI : 0.0, wantP ? rP : 0.0));
           fusedHasI = wantI; fusedHasP = wantP; fusedSInter = sInter; fusedSIntra = sIntra;
@@ -2158,7 +2164,8 @@ inline void evalCompiledStep(const double* c, const Tables& t, const CompiledPla
         bool allFin = true;
         double max1 = 0.0, max2 = 0.0;
         const double* ref = ws.verletRef.data();
-        for (int a : ws.verletAtoms) {
+        const auto& checkAtoms = (needInter && needIntra) ? plan.unionVdwAtoms : needInter ? plan.interAtoms : plan.polyAtoms;
+        for (int a : checkAtoms) {
           const int a3 = a * 3;
           const double x = c[a3], y = c[a3 + 1], z = c[a3 + 2];
           if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) { allFin = false; break; }
@@ -2169,9 +2176,11 @@ inline void evalCompiledStep(const double* c, const Tables& t, const CompiledPla
             else max2 = d2;
           }
         }
-        if (!allFin) checkOrderFinite();
-        // Zero displacement (max1 == 0.0) is an exact hit even when skin == 0.0 (e.g. fkcSample tN -> tC)!
-        if (max1 > 0.0 && std::sqrt(max1) + std::sqrt(max2) > minSkin - 1e-7) {
+        if (!allFin) {
+          checkOrderFinite();
+          hit = false;
+        } else if (max1 > 0.0 && std::sqrt(max1) + std::sqrt(max2) > minSkin - 1e-7) {
+          // Zero displacement (max1 == 0.0) is an exact hit even when skin == 0.0 (e.g. fkcSample tN -> tC)!
           hit = false;
           if (st) st->curVdwSkin = (st->lastAvgPerCell <= 6.0 && vdwSkin > 0.0) ? std::min(vdwSkin, 0.90) : 0.0;
         }
