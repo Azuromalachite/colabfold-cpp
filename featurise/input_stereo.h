@@ -33,8 +33,9 @@ inline double determinant(const Vec3& a, const Vec3& b, const Vec3& c) {
 class CipRanker {
  public:
   struct Neighbour { int atom, order; };
-  CipRanker(std::vector<int> z, std::vector<int> mass, std::vector<std::vector<Neighbour>> bonds)
-      : z_(std::move(z)), mass_(std::move(mass)), bonds_(std::move(bonds)) {}
+  CipRanker(std::vector<int> z, std::vector<int> mass, std::vector<std::vector<Neighbour>> bonds,
+            std::vector<int> duplicateZ2 = {})
+      : z_(std::move(z)), mass_(std::move(mass)), bonds_(std::move(bonds)), duplicateZ2_(std::move(duplicateZ2)) {}
   // The branches from `centre` to `substituents`, highest first. Throws when two tie on Rules 1a, 1b and 2 (a
   // pseudoasymmetric or constitutionally equivalent pair, which Rules 3-5 would be needed for) or the digraph runs past
   // its budget.
@@ -62,6 +63,7 @@ class CipRanker {
   struct Node { int atom, parent, depth, distance, z, mass; bool duplicate, ring; std::vector<int> kids; bool grown = false; };
   std::vector<int> z_, mass_;
   std::vector<std::vector<Neighbour>> bonds_;
+  std::vector<int> duplicateZ2_;   // twice the mean Z of a bond duplicate, indexed by its parent atom
   std::vector<Node> nodes_;
   std::map<std::pair<int,int>, std::vector<int>> sorted_;   // (node, rules) -> its children, highest first
 
@@ -107,7 +109,15 @@ class CipRanker {
   int key(int node, int rule) const {
     if (node < 0) return 0;
     const auto& n = nodes_[node];
-    return rule == 0 ? n.z : rule == 1 ? (n.ring ? 1000000 - n.distance : 0) : n.mass;
+    if (rule == 0) {
+      // Scale every Z by two so half-integers compare exactly. Ring closures keep the real atom's Z.
+      if (n.duplicate && !n.ring && !duplicateZ2_.empty()) {
+        const int z2 = duplicateZ2_[nodes_[n.parent].atom];
+        if (z2) return z2;
+      }
+      return 2 * n.z;
+    }
+    return rule == 1 ? (n.ring ? 1000000 - n.distance : 0) : n.mass;
   }
   const std::vector<int>& sortedChildren(int node, int rules) {
     const auto found = sorted_.find({node, rules});
@@ -153,7 +163,9 @@ class CipRanker {
 // all), then maximize matched optional atoms so pyridines/pyrazines take full double bonds while omitted-H pyrroles and
 // indoles leave their [nH] single-bonded. Refused when no assignment satisfies every required atom.
 inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& charge,
-                             std::vector<std::array<int,3>>& bonds /* from, to, order; 0 = aromatic */) {
+                             std::vector<std::array<int,3>>& bonds /* from, to, order; 0 = aromatic */,
+                             std::vector<int>* duplicateZ2 = nullptr) {
+  if (duplicateZ2) duplicateZ2->clear();
   const int n = (int)z.size();
   std::vector<int> order;
   for (size_t i = 0; i < bonds.size(); ++i) if (!bonds[i][2]) order.push_back((int)i);
@@ -256,6 +268,27 @@ inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& 
   for (int i = 0; i < n; ++i) if (must[i] && match[i] == -1 && !augment(i, true))
     throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
   for (int i = 0; i < n; ++i) if (cap[i] && !must[i] && match[i] == -1) augment(i, false);
+  // IUPAC P-92.1.4.4: in a fully matched, simple C/N aromatic cycle both alternating
+  // placements are possible. Each atom's bond duplicate gets the mean Z of its two
+  // ring neighbours, independent of which edge the matching happened to choose.
+  if (duplicateZ2) {
+    duplicateZ2->assign(n, 0);
+    std::vector<bool> seen(n, false);
+    for (int i = 0; i < n; ++i) {
+      if (!aromatic[i] || seen[i]) continue;
+      std::vector<int> part{i};
+      seen[i] = true;
+      bool cycle = true;
+      for (size_t k = 0; k < part.size(); ++k) {
+        const int u = part[k];
+        if (aromatic[u] != 2 || adj[u].size() != 2 || match[u] < 0 || charge[u] || (z[u] != 6 && z[u] != 7))
+          cycle = false;
+        for (int v : adj[u]) if (!seen[v]) { seen[v] = true; part.push_back(v); }
+      }
+      if (cycle && part.size() >= 4)
+        for (int u : part) (*duplicateZ2)[u] = z[adj[u][0]] + z[adj[u][1]];
+    }
+  }
   for (int idx : order) {
     auto& b = bonds[idx];
     if (b[0] != b[1] && match[b[0]] == b[1]) {
@@ -345,14 +378,15 @@ inline void validateStereo(const Block& block, bool annotated = true) {
   }
   std::vector<std::array<int,3>> kekule;
   for (const auto& b : g.bonds) kekule.push_back({b.from, b.to, b.order == 1.5 ? 0 : (int)b.order});
-  kekuliseAromatic(z, charge, kekule);
+  std::vector<int> duplicateZ2;
+  kekuliseAromatic(z, charge, kekule, &duplicateZ2);
   std::vector<std::vector<CipRanker::Neighbour>> bondsOf(n);
   std::vector<std::vector<int>> neighbourAtoms(n);
   for (const auto& b : kekule) {
     bondsOf[b[0]].push_back({b[1], b[2]}); bondsOf[b[1]].push_back({b[0], b[2]});
     neighbourAtoms[b[0]].push_back(b[1]); neighbourAtoms[b[1]].push_back(b[0]);
   }
-  CipRanker ranker(z, mass, bondsOf);
+  CipRanker ranker(z, mass, bondsOf, std::move(duplicateZ2));
   const auto adjacency=chem::adjacency(g);
   const std::string code = block.count("chem_comp") ? at(block.at("chem_comp"), "id", 0) :
                            atoms.count("comp_id") ? at(atoms, "comp_id", 0) : "";
