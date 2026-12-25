@@ -77,6 +77,7 @@ inline std::optional<HelicoContacts> helicoContactsFromJob(const Json& job, cons
     if (kind != "protein" && kind != "rna" && kind != "dna") throw std::runtime_error("helicoContacts requires a supported polymer kind");
     const auto* ids = body.get("id"), *sequence = body.get("sequence");
     if (!ids || !sequence || !sequence->isString()) throw std::runtime_error("helicoContacts requires explicit polymer IDs and sequences");
+    const size_t residueCount = cleanSequence(sequence->s).size();  // same positions as expandEntities
     const auto copies = ids->isArray() ? ids->a : std::vector<Json>{*ids};
     for (const auto& id : copies) {
       if (!id.isString() || id.s.empty() || !chains.emplace(id.s, (int)chains.size()).second)
@@ -84,14 +85,14 @@ inline std::optional<HelicoContacts> helicoContactsFromJob(const Json& job, cons
       std::vector<int> source;
       const auto* values = positions ? positions->get(id.s) : nullptr;
       if (values) {
-        if (!values->isArray() || values->a.size() != sequence->s.size())
+        if (!values->isArray() || values->a.size() != residueCount)
           throw std::runtime_error("helicoContacts.sequencePositions length differs from chain " + id.s);
         for (const auto& value : values->a) {
           int n = positive(value);
           if (!source.empty() && n <= source.back()) throw std::runtime_error("helicoContacts.sequencePositions must be strictly increasing");
           source.push_back(n);
         }
-      } else for (size_t i = 0; i < sequence->s.size(); ++i) source.push_back((int)i + 1);
+      } else for (size_t i = 0; i < residueCount; ++i) source.push_back((int)i + 1);
       out.sequencePositions.push_back(std::move(source));
     }
   }
