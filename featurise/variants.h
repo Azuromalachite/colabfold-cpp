@@ -37,6 +37,21 @@
 //               four heads of 32 (every width read off the blob's shapes, as Helico's are). Its featuriser is
 //               protenix2's in every row (colabfold-jax model_registry.py: PROTENIX_FAMILY shares every _FEATURISE
 //               entry, and every convention tuple names both), so it overrides nothing.
+//   nucleo1     Nucleo (nucleo_post_casp v1.0.3, Apache-2.0): Protenix v1.0.0's network - c_s 384, c_z 128, c_m 64 -
+//               retrained for RNA. z_init is read off s_init (pairInitFromSingle: linear_no_bias_zinit1/2 take
+//               s_init, as OpenDDE's do), no MC dropout on the recycled pair, and every polymer chain is its own
+//               entity (entityKey chain: two copies of one RNA are entities 0 and 1; ligands group as before).
+//               Its MSA is Protenix's with RNA and query-only differences (familyMsa nucleo, protenix_pool.h):
+//               FeatureAssemblyLine runs even without an alignment (two query rows when <= 1 distinct protein chain,
+//               one when >= 2 trigger pairing deduplication), an RNA chain's alignment alone is read, and paired rows
+//               go AFTER a protein chain's unpaired ones when nothing is paired across chains
+//               (msa_featurizer.py merge_single_protein_paired_msa). N and DN, which have no base, are represented
+//               by C1' (nucleicUnknownRepC1). Its summary adds ptm_rna, the pTM over RNA tokens at US-align's RNA
+//               d0 (rnaPtm; ptm.h d0Rna). Its target_feat stays 447 wide (targetDnClass false; protenixDnClass stays
+//               inherited true so DNA unknown maps to MSA slot 31). The bundle is the UNCONDITIONED model: its
+//               RnaTemplateEmbedder returns zero with no template (empty_returns_zero) and its ContactMapModule is
+//               skipped with no map, so neither is carried, no template slot is built and a template is refused
+//               (noTemplateEmbedder)
 // (included by dialect.h inside namespace lf)
 
 struct FamilyVariant {
@@ -71,6 +86,9 @@ inline const std::vector<FamilyVariant>& familyVariants() {
                               {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"},
                               {"mseResidue", "null"}}},   // (Helico's MSE is not read against its featuriser: refused, as before)
       {"protenix1", "protenix2", {}},
+      {"nucleo1", "protenix2", {{"pairInitFromSingle", "true"}, {"recycleMcDropout", "null"}, {"recycleMcDropoutOdds", "null"},
+                                {"targetDnClass", "false"}, {"entityKey", "s:chain"}, {"familyMsa", "s:nucleo"}, {"protenixUnpairedMsa", "false"},
+                                {"nucleicUnknownRepC1", "true"}, {"rnaPtm", "true"}, {"noTemplateEmbedder", "true"}}},
   };
   return v;
 }

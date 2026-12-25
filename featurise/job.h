@@ -8,6 +8,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
@@ -642,8 +643,28 @@ inline void validateTypedBonds(const Json& job) {
   }
 }
 
-// (maxTemplates: a chain's templates read, the four a fold reads - more only for a training entry, --template-slots)
-inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4) {
+inline std::string resolveJobPath(const std::string& rawPath, const std::string& baseDir, const std::string& where, const char* field) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path p(rawPath);
+  if (p.is_absolute()) {
+    if (fs::is_regular_file(p, ec)) return p.string();
+    refuse(where + ": " + field + " \"" + rawPath + "\" does not exist");
+  }
+  if (baseDir.empty())
+    refuse(where + ": " + field + " \"" + rawPath + "\" requires a job base directory");
+  const fs::path base = fs::absolute(fs::path(baseDir), ec).lexically_normal();
+  if (ec) refuse(where + ": " + field + " \"" + rawPath + "\" cannot resolve base directory \"" + baseDir + "\"");
+  ec.clear();
+  const fs::path target = (base / p).lexically_normal();
+  if (fs::is_regular_file(target, ec)) return target.string();
+  refuse(where + ": " + field + " \"" + rawPath + "\" not found beside " + base.string());
+}
+
+// (maxTemplates: a chain's templates read, the four a fold reads - more only for a training entry, --template-slots;
+// msaBaseDir: non-empty on the CLI job path to resolve unpairedMsaPath/pairedMsaPath relative to the job JSON)
+inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
+                       const std::string& msaBaseDir = "") {
   if (lifted != nullptr) {          // af3/export-model.mjs: jobTemplates, then `delete body.templates`
     Json* first = parsed.isArray() ? (parsed.a.empty() ? nullptr : &parsed.a[0]) : &parsed;
     Json* seqs = nullptr;
@@ -851,26 +872,39 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
         }
       }
     }
-    for (const char* field : {"unpairedMsaPath", "pairedMsaPath"})
-      if (!Json::absent(body.get(field)))
-        refuse(where + ": " + field + " points at a file beside the JSON, which a page cannot read - paste the alignment or use the upload box");
     auto isBlankText = [](const std::string& s) noexcept {
       for (unsigned char c : s) if (!std::isspace(c)) return false;
       return true;
     };
-    auto read = [&](const char* field) {
+    auto readMsa = [&](const char* inlineField, const char* pathField) {
       OptText t;
-      const Json* v = body.get(field);
+      const Json* v = body.get(inlineField);
+      const Json* p = body.get(pathField);
+      if (!Json::absent(v) && !Json::absent(p))
+        refuse(where + ": give either " + inlineField + " or " + pathField + ", not both");
+      if (!Json::absent(p)) {
+        if (msaBaseDir.empty())
+          refuse(where + ": " + pathField + " points at a file beside the JSON, which a page cannot read - paste the alignment or use the upload box");
+        if (!p->isString()) refuse(where + ": " + pathField + " is a file path");
+        t.present = true;
+        const std::string trimmed = trimWs(p->s);
+        if (trimmed.empty()) { sawEmpty = true; }
+        else {
+          t.text = readAlignment(resolveJobPath(trimmed, msaBaseDir, where, pathField));
+          if (isBlankText(t.text)) { sawEmpty = true; t.text.clear(); }
+        }
+        return t;
+      }
       if (Json::absent(v)) return t;
-      if (!v->isString()) refuse(where + ": " + field + " is A3M text");
+      if (!v->isString()) refuse(where + ": " + inlineField + " is A3M text");
       t.present = true;
       if (isBlankText(v->s)) { sawEmpty = true; }
       else { t.text = v->s; }
       return t;
     };
     e.hasInlineMsa = true;
-    e.unpairedMsa = read("unpairedMsa");
-    e.pairedMsa = read("pairedMsa");
+    e.unpairedMsa = readMsa("unpairedMsa", "unpairedMsaPath");
+    e.pairedMsa = readMsa("pairedMsa", "pairedMsaPath");
     if (type->second.first == "protein") {
       const Json* ust = body.get("useStructureTemplate");
       if (ust != nullptr && ust->kind == Json::Bool && ust->b) e.templ = EntityTemplate{"search"};
@@ -1201,10 +1235,11 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
   return out;
 }
 
-inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4) {
+inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
+                       const std::string& msaBaseDir = "") {
   Json parsed;
   try { parsed = parseJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
-  return jobFromJson(parsed, lifted, maxTemplates);
+  return jobFromJson(parsed, lifted, maxTemplates, msaBaseDir);
 }
 
 }  // namespace lf

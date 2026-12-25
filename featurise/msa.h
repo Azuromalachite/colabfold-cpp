@@ -75,7 +75,7 @@ inline bool isBlankView(std::string_view s) noexcept {
   return true;
 }
 inline size_t trimTrailingLowerLen(const char* p, size_t n) noexcept {
-  while (n > 0 && (unsigned char)p[n - 1] >= 'a' && (unsigned char)p[n - 1] <= 'z') --n;
+  while (n > 0 && (((unsigned char)p[n - 1] >= 'a' && (unsigned char)p[n - 1] <= 'z') || p[n - 1] == '.')) --n;
   return n;
 }
 
@@ -98,6 +98,7 @@ inline constexpr std::array<uint8_t, 256> makeResidueClsLut(bool anyLetter) noex
   }
   t[(unsigned char)'-'] = 0;
   for (int c = 'a'; c <= 'z'; ++c) t[c] = 2;  // lowercase insertion
+  t[(unsigned char)'.'] = 4;                  // Stockholm/Infernal insertion-column gap marker
   return t;
 }
 inline constexpr auto AMBIG_LUT = makeAmbigLut();
@@ -508,6 +509,8 @@ inline bool scanFlatRecordLines(const char* data, size_t start, size_t end, bool
         insertions = 0;
         ++outW;
         ++p;
+      } else if (kind == 4) {
+        ++p;
       } else {
         return false;
       }
@@ -539,6 +542,8 @@ inline bool scanFlatRecordLines(const char* data, size_t start, size_t end, bool
         else { dl[outW] = 255; delOverflow.emplace_back(oldSz + outW, insertions); }
         insertions = 0;
         ++outW;
+        ++p;
+      } else if (kind == 4) {
         ++p;
       } else {
         return false;
@@ -639,6 +644,8 @@ inline bool scanFlatRecordToDst(const char* data, size_t start, size_t end, bool
         insertions = 0;
         ++aligned;
         ++p;
+      } else if (kind == 4) {
+        ++p;
       } else {
         return false;
       }
@@ -669,6 +676,8 @@ inline bool scanFlatRecordToDst(const char* data, size_t start, size_t end, bool
         else { dlDst[aligned] = 255; delOverflow.emplace_back(baseCell + (size_t)aligned, insertions); }
         insertions = 0;
         ++aligned;
+        ++p;
+      } else if (kind == 4) {
         ++p;
       } else {
         return false;
@@ -750,6 +759,8 @@ inline bool tryParseA3mRaw(const std::string& text, bool anyLetter, RawA3m& out)
       } else if (kind == 3) {
         lineAmbig = true;
         ++lineAligned;
+        ++p;
+      } else if (kind == 4) {
         ++p;
       } else {
         return false;
@@ -1178,6 +1189,7 @@ inline void decodeRawSliceToDst(std::string_view sv, int expectedLen,
       while (i < n && (unsigned)((unsigned char)p[i] - 'a') < 26u) { ++ins; ++i; }
       continue;
     }
+    if (c == '.') continue;
     sqDst[col] = c;
     if (ins == 0) dlDst[col] = 0;
     else if (ins < 255) { dlDst[col] = (uint8_t)ins; ins = 0; }
@@ -1293,6 +1305,7 @@ inline A3m parseA3m(const std::string& text, bool anyLetter = false) {
       for (size_t i = 0; i < rlen; ++i) {
         unsigned char c = (unsigned char)rdata[i];
         if (c >= 'a' && c <= 'z') { ++insertions; continue; }
+        if (c == '.') continue;   // Stockholm/Infernal insertion-column gap marker
         if (!anyLetter) {   // a3m.js AMBIGUOUS: B, Z to the acid, U to cysteine, J, O to unknown (AF2's and AF3's maps)
           unsigned char to = detail::AMBIG_LUT[c];
           if (to) { c = to; rdata[i] = (char)to; }
@@ -1414,6 +1427,8 @@ inline A3m parseA3m(const std::string& text, bool anyLetter = false) {
         insertions = 0;
         ++outW;
         ++p;
+      } else if (kind == 4) {
+        ++p;
       } else {
         return parseReference();
       }
@@ -1426,7 +1441,7 @@ inline A3m parseA3m(const std::string& text, bool anyLetter = false) {
   return a;
 }
 
-inline void validateA3mQuery(const std::string& text, const std::string& query, bool anyLetter = false) {
+inline bool a3mQueryMatches(const std::string& text, const std::string& query, bool anyLetter = false) {
   // Fast zero-allocation streaming validation matching parseA3m(text, anyLetter) on every valid record;
   // any syntax/character/length anomaly delegates to parseA3m so error precedence and messages stay identical.
   const auto& allowedCls = anyLetter ? detail::ANY_CLS_LUT : detail::PROT_CLS_LUT;
@@ -1495,6 +1510,8 @@ inline void validateA3mQuery(const std::string& text, const std::string& query, 
           firstSeq.push_back((char)detail::AMBIG_LUT[c]);
           ++curAlignedLen;
           ++p;
+        } else if (kind == 4) {
+          ++p;
         } else {
           ok = false;
           break;
@@ -1517,6 +1534,8 @@ inline void validateA3mQuery(const std::string& text, const std::string& query, 
         } else if (kind == 3) {
           ++curAlignedLen;
           ++p;
+        } else if (kind == 4) {
+          ++p;
         } else {
           ok = false;
           break;
@@ -1527,18 +1546,20 @@ inline void validateA3mQuery(const std::string& text, const std::string& query, 
   if (!ok || !finishRow() || current < 0) {
     const auto parsed = parseA3m(text, anyLetter);
     // Use the same ambiguity normalization as the consuming parser; RNA U must stay U.
-    if (parsed.sequences[0] != parseA3m(">query\n" + query + "\n", anyLetter).sequences[0])
-      throw std::runtime_error("MSA query is not its sequence");
-    return;
+    return parsed.sequences[0] == parseA3m(">query\n" + query + "\n", anyLetter).sequences[0];
   }
   // Use the same ambiguity normalization as the consuming parser; RNA U must stay U.
-  if (firstSeq != parseA3m(">query\n" + query + "\n", anyLetter).sequences[0])
+  return firstSeq == parseA3m(">query\n" + query + "\n", anyLetter).sequences[0];
+}
+
+inline void validateA3mQuery(const std::string& text, const std::string& query, bool anyLetter = false) {
+  if (!a3mQueryMatches(text, query, anyLetter))
     throw std::runtime_error("MSA query is not its sequence");
 }
 
-// A trailing insertion would count toward the next chain's first column.
+// A trailing insertion (or Stockholm insertion-column gap '.') would count toward the next chain's first column.
 inline void trimTrailingInsertions(std::string& row) {
-  while (!row.empty() && row.back() >= 'a' && row.back() <= 'z') row.pop_back();
+  while (!row.empty() && ((row.back() >= 'a' && row.back() <= 'z') || row.back() == '.')) row.pop_back();
 }
 
 // mergeRowAlignedChainA3ms: each chain's rows side by side, row k beside row k, a short one padded with gaps

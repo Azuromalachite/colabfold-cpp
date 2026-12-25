@@ -122,7 +122,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.atomizedUnknownMsa = flag(r, "atomizedUnknownMsa");
   f.atomizedBackboneBonds = code(r, "atomizedBackboneBonds", {{"false", 0}, {"true", 1}, {"s:both", 2}});
   f.modifiedAsOneToken = flag(r, "modifiedAsOneToken");
-  f.entityKey = code(r, "entityKey", {{"s:letters", 0}, {"s:kind", 1}, {"s:residues", 2}, {"s:helico", 3}});
+  f.entityKey = code(r, "entityKey", {{"s:letters", 0}, {"s:kind", 1}, {"s:residues", 2}, {"s:helico", 3}, {"s:chain", 4}});
   f.chaiMsaFeatures = flag(r, "chaiMsaFeatures");
   const bool fused = cell(r, "fusedTemplateLayout") != "null";
   f.fusedDistogramBins = fused ? number(r, "fusedTemplateLayout.distogramBins", 0) : 0;
@@ -194,6 +194,8 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.unknownMasked = flag(r, "unknownMasked");
   f.msaFree = flag(r, "msaFree");
   f.ccdIdealConformers = flag(r, "ccdIdealConformers");
+  f.nucleicUnknownRepC1 = flag(r, "nucleicUnknownRepC1");
+  f.noTemplateEmbedder = flag(r, "noTemplateEmbedder");
   f.templateResolvedOnly = flag(r, "templateResolvedOnly");
   f.templateUncoveredChainGap = flag(r, "templateUncoveredChainGap");
   f.protenixTemplateSlots = flag(r, "protenixTemplateSlots");
@@ -204,7 +206,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   {
     std::string v = cell(r, "familyMsa");
     if (v == "null") f.familyMsa = "";
-    else if (v == "s:boltz2" || v == "s:intellifold2" || v == "s:rosettafold3" || v == "s:protenix") f.familyMsa = v.substr(2);
+    else if (v == "s:boltz2" || v == "s:intellifold2" || v == "s:rosettafold3" || v == "s:protenix" || v == "s:nucleo") f.familyMsa = v.substr(2);
     else refuse(r, "familyMsa", v);
   }
   return f;
@@ -233,7 +235,7 @@ inline bool featuriserOnlyKey(const std::string& key) {
                                      "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers",
                                      "protenixDnClass", "ligandResidueRestype", "templateBoltzOffsets",
                                      "mainMsaKeepRepeats", "helixfold3Conformers", "hf3EmptyTemplates", "hf3Features",
-                                     "dedupeUnpairedMsa", "hf3TemplateFeatures"};
+                                     "dedupeUnpairedMsa", "hf3TemplateFeatures", "nucleicUnknownRepC1"};
   for (const char* k : only) if (key == k) return true;
   return false;
 }

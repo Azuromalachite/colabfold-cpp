@@ -271,7 +271,7 @@ int main() {
     assert(countLinesStarting(ob0m.pdb, "LINK") == 0);
   }
 
-  assert(checkedDialects == 6);
+  assert(checkedDialects == 8);
   std::cout << "MSE->MET bond endpoints passed across " << checkedDialects
             << " dialects (" << checkedCases << " cases + controls)\n";
   return 0;
