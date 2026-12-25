@@ -24,6 +24,8 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -34,6 +36,21 @@
 #include <vector>
 
 #include "featurise.h"
+
+#if defined(__CUDACC__)
+#undef LF_CHAI_X86_AVX2
+#define LF_CHAI_X86_AVX2 0
+#elif !defined(LF_CHAI_X86_AVX2)
+#if defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_CHAI_X86_AVX2 1
+#else
+#define LF_CHAI_X86_AVX2 0
+#endif
+#endif
+#if LF_CHAI_X86_AVX2 && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
 
 namespace lf {
 
@@ -209,9 +226,8 @@ struct FlatStrSet {
     ++count;
   }
 
-  bool contains(const std::vector<ChaiTableRow>& rows, std::string_view sv) const {
+  bool containsWithHash(const std::vector<ChaiTableRow>& rows, std::string_view sv, uint64_t h) const {
     if (slots.empty()) return false;
-    const uint64_t h = hashBytes(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
     size_t p = (size_t)h & mask;
     while (slots[p].used) {
       if (slots[p].hash == h) {
@@ -223,7 +239,139 @@ struct FlatStrSet {
     }
     return false;
   }
+
+  void insertWithHash(const std::vector<ChaiTableRow>& rows, size_t rowIdx, uint64_t h) {
+    if (slots.empty()) init(16);
+    if ((count + 1) * 2 > slots.size()) rehash(slots.size() * 2, rows);
+    const std::string& s = rows[rowIdx].seq;
+    size_t p = (size_t)h & mask;
+    while (slots[p].used) {
+      if (slots[p].hash == h) {
+        const std::string& cur = rows[slots[p].idx].seq;
+        if (cur.size() == s.size() && (s.empty() || std::memcmp(cur.data(), s.data(), s.size()) == 0))
+          return;
+      }
+      p = (p + 1) & mask;
+    }
+    slots[p] = {h, rowIdx, 1};
+    ++count;
+  }
+
+  bool contains(const std::vector<ChaiTableRow>& rows, std::string_view sv) const {
+    if (slots.empty()) return false;
+    const uint64_t h = hashBytes(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+    return containsWithHash(rows, sv, h);
+  }
 };
+
+#if LF_CHAI_X86_AVX2
+inline bool chaiHasAvx2() {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline int countDiffBytesAvx2(const uint8_t* a, const uint8_t* b, int w) {
+  int edits = 0;
+  int col = 0;
+  for (; col + 32 <= w; col += 32) {
+    const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + col));
+    const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + col));
+    const uint32_t neq = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb));
+    edits += __builtin_popcount(neq);
+  }
+  for (; col < w; ++col) edits += (a[col] != b[col]);
+  return edits;
+}
+
+__attribute__((target("avx2")))
+inline bool isAllAlignedAvx2(const char* p, size_t n) {
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  size_t i = 0;
+  for (; i + 32 <= n; i += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i ok = _mm256_or_si256(isUp, _mm256_cmpeq_epi8(v, vDash));
+    if (_mm256_movemask_epi8(ok) != -1) return false;
+  }
+  for (; i < n; ++i) {
+    const unsigned char c = (unsigned char)p[i];
+    if (!((unsigned)(c - 'A') < 26u || c == '-')) return false;
+  }
+  return true;
+}
+#endif
+
+template <typename Fn>
+inline void chaiFastaForEachRange(const char* data, size_t total, Fn&& fn) {
+  size_t at = 0;
+  bool open = false;
+  std::string_view curHeader;
+  std::string_view curSeqView;
+  std::string curSeqBuf;
+  bool usingBuf = false;
+  bool hasPending = false;
+  auto flush = [&]() {
+    if (open) {
+      fn(curHeader, usingBuf ? std::string_view(curSeqBuf) : curSeqView);
+    }
+  };
+  while (at <= total) {
+    const void* nl = at < total ? std::memchr(data + at, '\n', total - at) : nullptr;
+    const size_t end = nl ? (size_t)((const char*)nl - data) : total;
+    size_t len = end - at;
+    if (len > 0 && data[at + len - 1] == '\r') --len;
+    if (len > 0 && data[at] == '>') {
+      flush();
+      curHeader = std::string_view(data + at + 1, len - 1);
+      curSeqView = {};
+      curSeqBuf.clear();
+      usingBuf = false;
+      hasPending = false;
+      open = true;
+    } else if (open && len > 0) {
+      const char* p = data + at;
+      bool hasWs = false;
+      for (size_t k = 0; k < len; ++k) {
+        const unsigned char ch = (unsigned char)p[k];
+        if ((unsigned)(ch - 33u) >= 94u && detail::isWsChar(ch)) { hasWs = true; break; }
+      }
+      if (!hasWs && !hasPending) {
+        curSeqView = std::string_view(p, len);
+        hasPending = true;
+      } else {
+        if (!usingBuf) {
+          if (!curSeqView.empty()) curSeqBuf.assign(curSeqView.data(), curSeqView.size());
+          else curSeqBuf.clear();
+          usingBuf = true;
+        }
+        if (!hasWs) {
+          curSeqBuf.append(p, len);
+        } else {
+          const size_t oldSz = curSeqBuf.size();
+          curSeqBuf.resize(oldSz + len);
+          char* dst = curSeqBuf.data() + oldSz;
+          size_t out = 0;
+          for (size_t k = 0; k < len; ++k) {
+            const char ch = p[k];
+            if (!detail::isWsChar((unsigned char)ch)) dst[out++] = ch;
+          }
+          curSeqBuf.resize(oldSz + out);
+        }
+        hasPending = true;
+      }
+    }
+    at = end + 1;
+  }
+  flush();
+}
 
 struct StrViewHash {
   size_t operator()(std::string_view sv) const {
@@ -498,80 +646,197 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
     wantPrefixes[k] = std::to_string(chainIds[k]);
     wantPrefixes[k].push_back(':');
   }
-  std::vector<std::string> piece(nChains);
-  std::vector<uint8_t> hasUpper(nChains, 0);
-  std::string pending;
-  size_t r = 0;
-  const size_t approxRows = text.size() / 128;
-  if (approxRows > 0) {
-    for (size_t k = 0; k < nChains; ++k) {
-      const size_t lenK = lengths[k] > 0 ? (size_t)lengths[k] : 0;
-      const size_t est = std::min<size_t>(text.size() + 64, approxRows * (lenK + 32));
-      out[k].reserve(est);
-      piece[k].reserve(lenK + 16);
-    }
-  }
-  chai_detail::chaiFastaForEach(text, [&](std::string_view hdr, std::string_view seq) {
-    for (size_t k = 0; k < nChains; ++k) { piece[k].clear(); hasUpper[k] = 0; }
-    pending.clear();
-    size_t chain = 0;
-    int column = 0;
-    const char* s = seq.data();
-    const size_t n = seq.size();
-    for (size_t i = 0; i < n;) {
-      const uint8_t c = cls[(unsigned char)s[i]];
-      if (c == 1) {
-        size_t j = i + 1;
-        while (j < n && cls[(unsigned char)s[j]] == 1) ++j;
-        size_t pos = i;
-        while (pos < j) {
-          while (chain + 1 < nChains && column >= lengths[chain]) { ++chain; column = 0; }
-          const size_t take = (chain + 1 < nChains)
-              ? std::min<size_t>(j - pos, (size_t)(lengths[chain] - column))
-              : (j - pos);
-          if (!pending.empty()) {
-            piece[chain].append(pending);
-            pending.clear();
-          }
-          piece[chain].append(s + pos, take);
-          if (!hasUpper[chain]) {
-            const char* sp = s + pos;
-            size_t m = 0;
-            for (; m + 8 <= take; m += 8) {
-              uint64_t w;
-              std::memcpy(&w, sp + m, 8);
-              if (w != 0x2d2d2d2d2d2d2d2dULL) { hasUpper[chain] = 1; break; }
-            }
-            if (!hasUpper[chain]) {
-              for (; m < take; ++m) if (sp[m] != '-') { hasUpper[chain] = 1; break; }
-            }
-          }
-          column += (int)take;
-          pos += take;
-        }
-        i = j;
-      } else if (c == 2) {
-        size_t j = i + 1;
-        while (j < n && cls[(unsigned char)s[j]] == 2) ++j;
-        pending.append(s + i, j - i);
-        i = j;
-      } else {
-        ++i;
+#if LF_CHAI_X86_AVX2
+  const bool useAvx2 = chai_detail::chaiHasAvx2();
+#endif
+  auto processSlice = [&](const char* sliceData, size_t sliceLen, bool firstChunk, std::vector<std::string>& dstOut) {
+    std::vector<std::string> piece(nChains);
+    std::vector<uint8_t> hasUpper(nChains, 0);
+    std::string pending;
+    const size_t approxRows = sliceLen / 128;
+    if (approxRows > 0) {
+      for (size_t k = 0; k < nChains; ++k) {
+        const size_t lenK = lengths[k] > 0 ? (size_t)lengths[k] : 0;
+        const size_t est = std::min<size_t>(sliceLen + 64, approxRows * (lenK + 32));
+        dstOut[k].reserve(est);
+        piece[k].reserve(lenK + 16);
       }
     }
-    if (!pending.empty()) piece.back().append(pending);
-    for (size_t k = 0; k < nChains; ++k) {
-      if (r > 0 && !hasUpper[k] && !keepGapRows) continue;
-      const std::string_view chHdr = chai_detail::chaiChainHeaderView(hdr, wantPrefixes[k]);
-      std::string& dst = out[k];
-      dst.push_back('>');
-      dst.append(chHdr.data(), chHdr.size());
-      dst.push_back('\n');
-      dst.append(piece[k]);
-      dst.push_back('\n');
+    size_t r = firstChunk ? 0 : 1;
+    chai_detail::chaiFastaForEachRange(sliceData, sliceLen, [&](std::string_view hdr, std::string_view seq) {
+      const char* const s = seq.data();
+      const size_t n = seq.size();
+      // Fast path: record with zero insertions/junk (all 'A'..'Z' or '-') slices directly without intermediate piece copies.
+      bool allAligned = false;
+#if LF_CHAI_X86_AVX2
+      if (useAvx2 && n >= 32) {
+        allAligned = chai_detail::isAllAlignedAvx2(s, n);
+      } else
+#endif
+      {
+        allAligned = true;
+        for (size_t i = 0; i < n; ++i) {
+          if (cls[(unsigned char)s[i]] != 1) { allAligned = false; break; }
+        }
+      }
+      if (allAligned) {
+        size_t pos = 0;
+        for (size_t k = 0; k < nChains; ++k) {
+          const size_t take = (k + 1 < nChains)
+              ? (lengths[k] > 0 ? std::min<size_t>(n - pos, (size_t)lengths[k]) : (size_t)0)
+              : (n - pos);
+          const std::string_view sl(s + pos, take);
+          pos += take;
+          if (r > 0 && !keepGapRows && chai_detail::allGapsSv(sl)) continue;
+          const std::string_view chHdr = chai_detail::chaiChainHeaderView(hdr, wantPrefixes[k]);
+          std::string& dst = dstOut[k];
+          dst.push_back('>');
+          dst.append(chHdr.data(), chHdr.size());
+          dst.push_back('\n');
+          dst.append(sl.data(), sl.size());
+          dst.push_back('\n');
+        }
+        ++r;
+        return;
+      }
+      for (size_t k = 0; k < nChains; ++k) { piece[k].clear(); hasUpper[k] = 0; }
+      pending.clear();
+      size_t chain = 0;
+      int column = 0;
+      for (size_t i = 0; i < n;) {
+        const uint8_t c = cls[(unsigned char)s[i]];
+        if (c == 1) {
+          size_t j = i + 1;
+          while (j < n && cls[(unsigned char)s[j]] == 1) ++j;
+          size_t pos = i;
+          while (pos < j) {
+            while (chain + 1 < nChains && column >= lengths[chain]) { ++chain; column = 0; }
+            const size_t take = (chain + 1 < nChains)
+                ? std::min<size_t>(j - pos, (size_t)(lengths[chain] - column))
+                : (j - pos);
+            if (!pending.empty()) {
+              piece[chain].append(pending);
+              pending.clear();
+            }
+            piece[chain].append(s + pos, take);
+            if (!hasUpper[chain]) {
+              const char* sp = s + pos;
+              size_t m = 0;
+              for (; m + 8 <= take; m += 8) {
+                uint64_t w;
+                std::memcpy(&w, sp + m, 8);
+                if (w != 0x2d2d2d2d2d2d2d2dULL) { hasUpper[chain] = 1; break; }
+              }
+              if (!hasUpper[chain]) {
+                for (; m < take; ++m) if (sp[m] != '-') { hasUpper[chain] = 1; break; }
+              }
+            }
+            column += (int)take;
+            pos += take;
+          }
+          i = j;
+        } else if (c == 2) {
+          size_t j = i + 1;
+          while (j < n && cls[(unsigned char)s[j]] == 2) ++j;
+          pending.append(s + i, j - i);
+          i = j;
+        } else {
+          ++i;
+        }
+      }
+      if (!pending.empty()) piece.back().append(pending);
+      for (size_t k = 0; k < nChains; ++k) {
+        if (r > 0 && !hasUpper[k] && !keepGapRows) continue;
+        const std::string_view chHdr = chai_detail::chaiChainHeaderView(hdr, wantPrefixes[k]);
+        std::string& dst = dstOut[k];
+        dst.push_back('>');
+        dst.append(chHdr.data(), chHdr.size());
+        dst.push_back('\n');
+        dst.append(piece[k]);
+        dst.push_back('\n');
+      }
+      ++r;
+    });
+  };
+
+  const size_t total = text.size();
+  const char* const base = text.data();
+  // Find first '>' record start; if text is large enough, partition cleanly at '\n>' record boundaries.
+  if (total >= 262144) {
+    size_t firstRec = 0;
+    while (firstRec < total && base[firstRec] != '>') {
+      const void* nl = std::memchr(base + firstRec, '\n', total - firstRec);
+      if (!nl) { firstRec = total; break; }
+      firstRec = (size_t)((const char*)nl - base) + 1;
     }
-    ++r;
-  });
+    if (firstRec < total) {
+      // Find the second '>' record so chunk 0 always owns the query record (r == 0).
+      size_t secondRec = total;
+      {
+        const void* nl = std::memchr(base + firstRec, '\n', total - firstRec);
+        size_t p = nl ? (size_t)((const char*)nl - base) + 1 : total;
+        while (p < total) {
+          if (base[p] == '>') { secondRec = p; break; }
+          const void* nl2 = std::memchr(base + p, '\n', total - p);
+          if (!nl2) break;
+          p = (size_t)((const char*)nl2 - base) + 1;
+        }
+      }
+      if (secondRec < total) {
+        const size_t numChunks = std::min<size_t>(16, std::max<size_t>(2, (total - firstRec) / 131072));
+        std::vector<size_t> cuts;
+        cuts.reserve(numChunks + 1);
+        cuts.push_back(firstRec);
+        for (size_t c = 1; c < numChunks; ++c) {
+          size_t target = firstRec + ((total - firstRec) * c) / numChunks;
+          if (target < secondRec) target = secondRec;
+          if (target <= cuts.back()) continue;
+          const void* nl = std::memchr(base + target, '\n', total - target);
+          size_t p = nl ? (size_t)((const char*)nl - base) + 1 : total;
+          while (p < total && base[p] != '>') {
+            const void* nl2 = std::memchr(base + p, '\n', total - p);
+            if (!nl2) { p = total; break; }
+            p = (size_t)((const char*)nl2 - base) + 1;
+          }
+          if (p < total && p > cuts.back()) cuts.push_back(p);
+        }
+        cuts.push_back(total);
+        const size_t nParts = cuts.size() - 1;
+        if (nParts >= 2) {
+          std::vector<std::vector<std::string>> parts(nParts, std::vector<std::string>(nChains));
+          detail::parallelFor(nParts, 1, [&](size_t lo, size_t hi, size_t) {
+            for (size_t p = lo; p < hi; ++p) {
+              const size_t beg = cuts[p], end = cuts[p + 1];
+              // Trim trailing '\n' at chunk boundary so chaiFastaForEachRange sees exact same records.
+              const size_t len = (end > beg && end < total && base[end - 1] == '\n') ? (end - beg - 1) : (end - beg);
+              processSlice(base + beg, len, p == 0, parts[p]);
+            }
+          });
+          // Assemble per-chain output strings in parallel across chains.
+          auto assembleChain = [&](size_t k) {
+            size_t totLen = 0;
+            for (size_t p = 0; p < nParts; ++p) totLen += parts[p][k].size();
+            out[k].resize(totLen);
+            size_t off = 0;
+            for (size_t p = 0; p < nParts; ++p) {
+              const auto& s = parts[p][k];
+              if (!s.empty()) { std::memcpy(out[k].data() + off, s.data(), s.size()); off += s.size(); }
+              std::string{}.swap(parts[p][k]);
+            }
+          };
+          if (nChains >= 2) {
+            detail::parallelFor(nChains, 1, [&](size_t lo, size_t hi, size_t) {
+              for (size_t k = lo; k < hi; ++k) assembleChain(k);
+            });
+          } else {
+            assembleChain(0);
+          }
+          return out;
+        }
+      }
+    }
+  }
+  processSlice(base, total, true, out);
   return out;
 }
 
@@ -592,29 +857,169 @@ inline std::vector<ChaiTableRow> chaiA3mTable(const std::string& a3m, const std:
 // that is the first HIT - chai-lab 0.6.1 drops the query of a single-protein job, and so does this)
 inline std::vector<ChaiTableRow> chaiServerTable(const std::string& paired, const std::string& unpaired) {
   std::vector<ChaiTableRow> t;
-  chai_detail::FlatStrSet pairedSeqs;
-  size_t pIdx = 0;
+  const size_t totalBytes = paired.size() + unpaired.size();
+  if (totalBytes < 131072) {
+    chai_detail::FlatStrSet pairedSeqs;
+    size_t pIdx = 0;
+    std::string keyBuf;
+    chai_detail::chaiFastaForEach(paired, [&](std::string_view hdr, std::string_view seq) {
+      const size_t i = pIdx++;
+      if (chai_detail::allGapsSv(seq)) return;
+      const char* src = t.empty() ? "query"
+          : (hdr.size() >= 6 && std::memcmp(hdr.data(), "UniRef", 6) == 0 ? "uniref90" : "bfd_uniclust");
+      keyBuf.clear();
+      chai_detail::appendUint(keyBuf, i);
+      const size_t rowIdx = t.size();
+      t.push_back({std::string(seq), src, keyBuf});
+      pairedSeqs.insert(t, rowIdx);
+    });
+    size_t uIdx = 0;
+    chai_detail::chaiFastaForEach(unpaired, [&](std::string_view hdr, std::string_view seq) {
+      const size_t i = uIdx++;
+      if (i == 0) return;
+      if (chai_detail::allGapsSv(seq) || pairedSeqs.contains(t, seq)) return;
+      const char* src = t.empty() ? "query"
+          : (hdr.size() >= 6 && std::memcmp(hdr.data(), "UniRef", 6) == 0 ? "uniref90" : "bfd_uniclust");
+      t.push_back({std::string(seq), src, ""});
+    });
+    return t;
+  }
+  struct RecView { std::string_view hdr, seq; };
+  std::deque<std::string> ownedSeqs;
+  auto collectViews = [&](const std::string& txt, std::vector<RecView>& outViews) {
+    if (txt.empty()) return;
+    outViews.reserve(txt.size() / 128 + 16);
+    const char* const lo = txt.data();
+    const char* const hi = lo + txt.size();
+    const std::less_equal<const char*> ptrLe{};
+    chai_detail::chaiFastaForEach(txt, [&](std::string_view hdr, std::string_view seq) {
+      if (seq.empty() || (ptrLe(lo, seq.data()) && ptrLe(seq.data(), hi))) {
+        outViews.push_back({hdr, seq});
+      } else {
+        ownedSeqs.emplace_back(seq.data(), seq.size());
+        outViews.push_back({hdr, ownedSeqs.back()});
+      }
+    });
+  };
+  std::vector<RecView> pViews, uViews;
+  if (!paired.empty() && !unpaired.empty()) {
+    std::deque<std::string> ownedU;
+    auto collectOne = [](const std::string& txt, std::vector<RecView>& outViews, std::deque<std::string>& storage) {
+      outViews.reserve(txt.size() / 128 + 16);
+      const char* const lo = txt.data();
+      const char* const hi = lo + txt.size();
+      const std::less_equal<const char*> ptrLe{};
+      chai_detail::chaiFastaForEach(txt, [&](std::string_view hdr, std::string_view seq) {
+        if (seq.empty() || (ptrLe(lo, seq.data()) && ptrLe(seq.data(), hi))) {
+          outViews.push_back({hdr, seq});
+        } else {
+          storage.emplace_back(seq.data(), seq.size());
+          outViews.push_back({hdr, storage.back()});
+        }
+      });
+    };
+    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) collectOne(paired, pViews, ownedSeqs);
+        else collectOne(unpaired, uViews, ownedU);
+      }
+    });
+    const size_t nP = pViews.size(), nU = uViews.size();
+    std::vector<uint8_t> pGap(nP, 0), uGap(nU, 0);
+    std::vector<uint64_t> pHash(nP, 0), uHash(nU, 0);
+    const size_t totalRecs = nP + (nU > 0 ? nU - 1 : 0);
+    if (totalRecs >= 256) {
+      detail::parallelFor(totalRecs, 128, [&](size_t lo, size_t hi, size_t) {
+        for (size_t idx = lo; idx < hi; ++idx) {
+          if (idx < nP) {
+            const auto sv = pViews[idx].seq;
+            if (chai_detail::allGapsSv(sv)) pGap[idx] = 1;
+            else pHash[idx] = chai_detail::hashBytes(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+          } else {
+            const size_t ui = (idx - nP) + 1;
+            const auto sv = uViews[ui].seq;
+            if (chai_detail::allGapsSv(sv)) uGap[ui] = 1;
+            else uHash[ui] = chai_detail::hashBytes(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
+          }
+        }
+      });
+    } else {
+      for (size_t i = 0; i < nP; ++i) {
+        if (chai_detail::allGapsSv(pViews[i].seq)) pGap[i] = 1;
+        else pHash[i] = chai_detail::hashBytes(reinterpret_cast<const uint8_t*>(pViews[i].seq.data()), pViews[i].seq.size());
+      }
+      for (size_t i = 1; i < nU; ++i) {
+        if (chai_detail::allGapsSv(uViews[i].seq)) uGap[i] = 1;
+        else uHash[i] = chai_detail::hashBytes(reinterpret_cast<const uint8_t*>(uViews[i].seq.data()), uViews[i].seq.size());
+      }
+    }
+    size_t nKeepP = 0;
+    for (size_t i = 0; i < nP; ++i) if (!pGap[i]) ++nKeepP;
+    size_t estTotal = nKeepP;
+    for (size_t i = 1; i < nU; ++i) if (!uGap[i]) ++estTotal;
+    t.reserve(estTotal);
+    chai_detail::FlatStrSet pairedSeqs;
+    if (nKeepP > 0) pairedSeqs.init(nKeepP);
+    std::string keyBuf;
+    for (size_t i = 0; i < nP; ++i) {
+      if (pGap[i]) continue;
+      const auto hdr = pViews[i].hdr;
+      const char* src = t.empty() ? "query"
+          : (hdr.size() >= 6 && std::memcmp(hdr.data(), "UniRef", 6) == 0 ? "uniref90" : "bfd_uniclust");
+      keyBuf.clear();
+      chai_detail::appendUint(keyBuf, i);
+      const size_t rowIdx = t.size();
+      t.push_back({std::string(pViews[i].seq), src, keyBuf});
+      pairedSeqs.insertWithHash(t, rowIdx, pHash[i]);
+    }
+    for (size_t i = 1; i < nU; ++i) {
+      if (uGap[i] || pairedSeqs.containsWithHash(t, uViews[i].seq, uHash[i])) continue;
+      const auto hdr = uViews[i].hdr;
+      const char* src = t.empty() ? "query"
+          : (hdr.size() >= 6 && std::memcmp(hdr.data(), "UniRef", 6) == 0 ? "uniref90" : "bfd_uniclust");
+      t.push_back({std::string(uViews[i].seq), src, ""});
+    }
+    return t;
+  }
+  collectViews(paired, pViews);
+  collectViews(unpaired, uViews);
+  const size_t nP = pViews.size(), nU = uViews.size();
+  std::vector<uint8_t> pGap(nP, 0), uGap(nU, 0);
+  if (nP >= 256) {
+    detail::parallelFor(nP, 128, [&](size_t lo, size_t hi, size_t) {
+      for (size_t i = lo; i < hi; ++i) if (chai_detail::allGapsSv(pViews[i].seq)) pGap[i] = 1;
+    });
+  } else {
+    for (size_t i = 0; i < nP; ++i) if (chai_detail::allGapsSv(pViews[i].seq)) pGap[i] = 1;
+  }
+  if (nU > 256) {
+    detail::parallelFor(nU - 1, 128, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) if (chai_detail::allGapsSv(uViews[k + 1].seq)) uGap[k + 1] = 1;
+    });
+  } else {
+    for (size_t i = 1; i < nU; ++i) if (chai_detail::allGapsSv(uViews[i].seq)) uGap[i] = 1;
+  }
+  size_t estTotal = 0;
+  for (size_t i = 0; i < nP; ++i) if (!pGap[i]) ++estTotal;
+  for (size_t i = 1; i < nU; ++i) if (!uGap[i]) ++estTotal;
+  t.reserve(estTotal);
   std::string keyBuf;
-  chai_detail::chaiFastaForEach(paired, [&](std::string_view hdr, std::string_view seq) {
-    const size_t i = pIdx++;
-    if (chai_detail::allGapsSv(seq)) return;
+  for (size_t i = 0; i < nP; ++i) {
+    if (pGap[i]) continue;
+    const auto hdr = pViews[i].hdr;
     const char* src = t.empty() ? "query"
         : (hdr.size() >= 6 && std::memcmp(hdr.data(), "UniRef", 6) == 0 ? "uniref90" : "bfd_uniclust");
     keyBuf.clear();
     chai_detail::appendUint(keyBuf, i);
-    const size_t rowIdx = t.size();
-    t.push_back({std::string(seq), src, keyBuf});
-    pairedSeqs.insert(t, rowIdx);
-  });
-  size_t uIdx = 0;
-  chai_detail::chaiFastaForEach(unpaired, [&](std::string_view hdr, std::string_view seq) {
-    const size_t i = uIdx++;
-    if (i == 0) return;
-    if (chai_detail::allGapsSv(seq) || pairedSeqs.contains(t, seq)) return;
+    t.push_back({std::string(pViews[i].seq), src, keyBuf});
+  }
+  for (size_t i = 1; i < nU; ++i) {
+    if (uGap[i]) continue;
+    const auto hdr = uViews[i].hdr;
     const char* src = t.empty() ? "query"
         : (hdr.size() >= 6 && std::memcmp(hdr.data(), "UniRef", 6) == 0 ? "uniref90" : "bfd_uniclust");
-    t.push_back({std::string(seq), src, ""});
-  });
+    t.push_back({std::string(uViews[i].seq), src, ""});
+  }
   return t;
 }
 
@@ -830,13 +1235,23 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
       if (w == 0) {
         std::fill(editsBuf.begin(), editsBuf.end(), 0);
       } else {
+#if LF_CHAI_X86_AVX2
+        const bool useAvx2 = chaiHasAvx2();
+#endif
         auto computeEdits = [&](size_t lo, size_t hi, size_t) {
           const uint8_t* base = tokPtrs[c];
           for (size_t p = lo; p < hi; ++p) {
             const uint8_t* rRow = base + (size_t)rowList[p] * (size_t)w;
-            int edits = 0;
-            for (int col = 0; col < w; ++col) edits += (rRow[col] != qRow[col]);
-            editsBuf[p] = edits;
+#if LF_CHAI_X86_AVX2
+            if (useAvx2 && w >= 32) {
+              editsBuf[p] = countDiffBytesAvx2(rRow, qRow, w);
+            } else
+#endif
+            {
+              int edits = 0;
+              for (int col = 0; col < w; ++col) edits += (rRow[col] != qRow[col]);
+              editsBuf[p] = edits;
+            }
           }
         };
         if (totalEntries * (size_t)w >= (size_t)262144 && totalEntries >= 256)
@@ -1052,30 +1467,35 @@ inline void chaiJoinIntoBatch(Batch& b,
   b.sequences = outDepth;
 
   // Compact kept token rows in place (outR <= r always).
-  if (tokens > 0 && outDepth < depth) {
-    for (int outR = 0; outR < outDepth; ++outR) {
-      const int r = keptRows[outR];
-      if (outR != r) {
-        std::memcpy(msaU8 + (size_t)outR * (size_t)tokens,
-                    msaU8 + (size_t)r * (size_t)tokens,
-                    (size_t)tokens);
+  // Overlapped with the 4 output allocations below.
+  auto compactMsa = [&]() {
+    if (tokens > 0 && outDepth < depth) {
+      for (int outR = 0; outR < outDepth; ++outR) {
+        const int r = keptRows[outR];
+        if (outR != r) {
+          std::memcpy(msaU8 + (size_t)outR * (size_t)tokens,
+                      msaU8 + (size_t)r * (size_t)tokens,
+                      (size_t)tokens);
+        }
       }
     }
-  }
-  b.msa.resize(totalCells);
+    b.msa.resize(totalCells);
+  };
 
   if (allCoveredOnce) {
     // Every token is owned by exactly one chain: skip full-matrix pre-fill and write each cell once, row-major.
     if (totalCells >= (size_t)262144) {
-      detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+      detail::parallelFor(5, 1, [&](size_t lo, size_t hi, size_t) {
         for (size_t k = lo; k < hi; ++k) {
           if (k == 0) b.msaSource.resize(totalCells);
           else if (k == 1) b.msaPaired.resize(totalCells);
           else if (k == 2) b.msaMask.resize(totalCells);
-          else b.deletionMatrix.resize(totalCells);
+          else if (k == 3) b.deletionMatrix.resize(totalCells);
+          else compactMsa();
         }
       });
     } else {
+      compactMsa();
       b.msaMask.resize(totalCells);
       b.deletionMatrix.resize(totalCells);
       b.msaSource.resize(totalCells);
@@ -1083,15 +1503,17 @@ inline void chaiJoinIntoBatch(Batch& b,
     }
   } else {
     if (totalCells >= (size_t)262144) {
-      detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+      detail::parallelFor(5, 1, [&](size_t lo, size_t hi, size_t) {
         for (size_t k = lo; k < hi; ++k) {
           if (k == 0) b.msaSource.assign(totalCells, 4);
           else if (k == 1) b.msaPaired.assign(totalCells, 0);
           else if (k == 2) b.msaMask.assign(totalCells, 0);
-          else b.deletionMatrix.assign(totalCells, 0);
+          else if (k == 3) b.deletionMatrix.assign(totalCells, 0);
+          else compactMsa();
         }
       });
     } else {
+      compactMsa();
       b.msaMask.assign(totalCells, 0);
       b.deletionMatrix.assign(totalCells, 0);
       b.msaSource.assign(totalCells, 4);

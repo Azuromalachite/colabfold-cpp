@@ -3,6 +3,7 @@
 // test:featurise holds the two to the same bytes.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -35,8 +36,74 @@ inline const std::array<int8_t, 256>& chaiAaLut() {
   return LUT;
 }
 
+#if LF_CHAI_X86_AVX2
+__attribute__((target("avx2")))
+inline void chaiTokeniseExactBytesAvx2(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
+  const int8_t* LUT = chaiAaLut().data();
+  // Mapping for 'A'..'Z' (offset 0..25): ARNDCQEGHILKMFPSTWYV -> 0..19, B/J/O/U/X/Z -> 20.
+  const __m256i vLutLo = _mm256_setr_epi8(
+      0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14,
+      0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14);
+  const __m256i vLutHi = _mm256_setr_epi8(
+      5, 1, 15, 16, 20, 19, 17, 20, 18, 20, 20, 20, 20, 20, 20, 20,
+      5, 1, 15, 16, 20, 19, 17, 20, 18, 20, 20, 20, 20, 20, 20, 20);
+  const __m256i vA = _mm256_set1_epi8('A');
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i vGap = _mm256_set1_epi8((char)MSA_GAP);
+  const __m256i v16 = _mm256_set1_epi8(16);
+  const __m256i vZero = _mm256_setzero_si256();
+  size_t out = 0;
+  int lower = 0;
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(row.data());
+  const unsigned char* const end = p + row.size();
+  while (p < end) {
+    if (lower == 0 && (size_t)(end - p) >= 32 && out + 32 <= width) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+      const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+      const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+      if (_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash)) == -1) {
+        const __m256i idx = _mm256_sub_epi8(v, vA);
+        const __m256i isHi = _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(15));
+        const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
+        const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
+        const __m256i aaRes = _mm256_blendv_epi8(loRes, hiRes, isHi);
+        const __m256i res = _mm256_blendv_epi8(aaRes, vGap, isDash);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(tokOut + out), res);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(delOut + out), vZero);
+        p += 32;
+        out += 32;
+        continue;
+      }
+    }
+    const unsigned char ch = *p++;
+    const int8_t code = LUT[ch];
+    if (code >= 0) {
+      if (out >= width) return;
+      tokOut[out] = (uint8_t)code;
+      delOut[out] = (uint8_t)(lower > 255 ? 255 : lower);
+      ++out;
+      lower = 0;
+    } else {
+      lower += (unsigned)(ch - (unsigned char)'a') < 26u ? 1 : 0;
+    }
+  }
+  if (out < width) {
+    std::memset(tokOut + out, MSA_GAP, width - out);
+    std::memset(delOut + out, 0, width - out);
+  }
+}
+#endif
+
 // Tokenise directly into caller-provided uint8_t buffers of length `width` (padded with MSA_GAP / 0).
 inline void chaiTokeniseExactBytes(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
+#if LF_CHAI_X86_AVX2
+  if (width >= 32 && row.size() >= 32 && chaiHasAvx2()) {
+    chaiTokeniseExactBytesAvx2(row, width, tokOut, delOut);
+    return;
+  }
+#endif
   const int8_t* LUT = chaiAaLut().data();
   size_t out = 0;
   int lower = 0;
@@ -368,13 +435,14 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
       const size_t nKeptSz = kept.size();
       const size_t w = (size_t)m.width;
       detail::parallelFor(nTiles, 1, [&](size_t tLo, size_t tHi, size_t) {
-        int tileCounts[TILE * RESTYPES];
+        // Chai-1 wraps counts mod 256 (MSAProfileGenerator scatter_add in uint8); 2 KB tile stays hot in L1.
+        uint8_t tileCounts[TILE * RESTYPES];
         int64_t tileDel[TILE];
         for (size_t ti = tLo; ti < tHi; ++ti) {
           const int k0 = (int)(ti * TILE);
           const int k1 = std::min(m.width, k0 + TILE);
           const int len = k1 - k0;
-          std::memset(tileCounts, 0, (size_t)len * RESTYPES * sizeof(int));
+          std::memset(tileCounts, 0, (size_t)len * RESTYPES * sizeof(uint8_t));
           std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
           for (size_t ri = 0; ri < nKeptSz; ++ri) {
             const size_t rowOff = (size_t)keptPtr[ri] * w + (size_t)k0;
@@ -382,14 +450,14 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
             const uint8_t* dRow = delBase + rowOff;
             for (int kk = 0; kk < len; ++kk) {
               const int v = (int)tRow[kk];
-              if (v < RESTYPES) tileCounts[(size_t)kk * RESTYPES + v] += 1;
+              if (v < RESTYPES) ++tileCounts[(size_t)kk * RESTYPES + (size_t)v];
               tileDel[kk] += (int64_t)dRow[kk];
             }
           }
           for (int kk = 0; kk < len; ++kk) {
-            int* col = tileCounts + (size_t)kk * RESTYPES;
+            const uint8_t* col = tileCounts + (size_t)kk * RESTYPES;
             long total = 0;
-            for (int q = 0; q < RESTYPES; ++q) { col[q] %= 256; total += col[q]; }
+            for (int q = 0; q < RESTYPES; ++q) total += (long)col[q];
             const int t = tokMap[k0 + kk];
             const double denom = (double)std::max(total, 1L);
             float* pDst = b.profile.data() + (size_t)t * RESTYPES;

@@ -6,9 +6,25 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__CUDACC__)
+#undef LF_MSA_DRAW_X86_AVX2
+#define LF_MSA_DRAW_X86_AVX2 0
+#elif !defined(LF_MSA_DRAW_X86_AVX2)
+#if defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_MSA_DRAW_X86_AVX2 1
+#else
+#define LF_MSA_DRAW_X86_AVX2 0
+#endif
+#endif
+#if LF_MSA_DRAW_X86_AVX2 && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
 
 namespace lf {
 
@@ -116,22 +132,153 @@ inline void unpackMsaRow(const MsaPoolView& pool, size_t row, size_t n, int* cod
 inline int msaChainIndex(const int* asymId, size_t n, std::vector<int>& chainOf) {
   std::vector<int> seen;
   chainOf.resize(n);
+  int prevAsym = 0, prevIdx = -1;
   for (size_t k = 0; k < n; ++k) {
-    int at = (int)(std::find(seen.begin(), seen.end(), asymId[k]) - seen.begin());
-    if (at == (int)seen.size()) seen.push_back(asymId[k]);
+    const int aid = asymId[k];
+    if (prevIdx >= 0 && aid == prevAsym) { chainOf[k] = prevIdx; continue; }
+    int at = (int)(std::find(seen.begin(), seen.end(), aid) - seen.begin());
+    if (at == (int)seen.size()) seen.push_back(aid);
     chainOf[k] = at;
+    prevAsym = aid;
+    prevIdx = at;
   }
   return (int)seen.size();
 }
+
+namespace msa_draw_detail {
+
+#if LF_MSA_DRAW_X86_AVX2
+inline bool hasAvx2() {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline bool packedSpanHasResidueAvx2(const int32_t* p, size_t len) {
+  const __m256i vMaskBit = _mm256_set1_epi32(1 << 16);
+  const __m256i vByteMask = _mm256_set1_epi32(0xff);
+  const __m256i vGap21 = _mm256_set1_epi32(21);
+  const __m256i vGap31 = _mm256_set1_epi32(31);
+  size_t k = 0;
+  for (; k + 8 <= len; k += 8) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + k));
+    const __m256i masked = _mm256_cmpeq_epi32(_mm256_and_si256(v, vMaskBit), vMaskBit);
+    const __m256i code = _mm256_and_si256(v, vByteMask);
+    const __m256i isGap = _mm256_or_si256(_mm256_cmpeq_epi32(code, vGap21), _mm256_cmpeq_epi32(code, vGap31));
+    const __m256i live = _mm256_andnot_si256(isGap, masked);
+    if (!_mm256_testz_si256(live, live)) return true;
+  }
+  for (; k < len; ++k) {
+    const int32_t v = p[k];
+    if (((v >> 16) & 1) != 0) {
+      const int8_t c = (int8_t)(v & 0xff);
+      if (c != 21 && c != 31) return true;
+    }
+  }
+  return false;
+}
+#endif
+
+inline bool packedSpanHasResidueScalar(const int32_t* p, size_t len) {
+  // Fast unrolled check: hits on k==0 for populated chains, streams 4 int32s/iter for gap chains.
+  size_t k = 0;
+  if (len > 0) {
+    const int32_t v0 = p[0];
+    if (((v0 >> 16) & 1) != 0) {
+      const int8_t c0 = (int8_t)(v0 & 0xff);
+      if (c0 != 21 && c0 != 31) return true;
+    }
+    k = 1;
+  }
+  for (; k + 4 <= len; k += 4) {
+    const int32_t a = p[k], b = p[k + 1], c = p[k + 2], d = p[k + 3];
+    const int32_t ba = a & 0xff, bb = b & 0xff, bc = c & 0xff, bd = d & 0xff;
+    if ((((a >> 16) & 1) && ba != 21 && ba != 31) ||
+        (((b >> 16) & 1) && bb != 21 && bb != 31) ||
+        (((c >> 16) & 1) && bc != 21 && bc != 31) ||
+        (((d >> 16) & 1) && bd != 21 && bd != 31)) {
+      return true;
+    }
+  }
+  for (; k < len; ++k) {
+    const int32_t v = p[k];
+    if (((v >> 16) & 1) != 0) {
+      const int8_t c = (int8_t)(v & 0xff);
+      if (c != 21 && c != 31) return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace msa_draw_detail
+
 // which pool rows hold a residue in which chain: rows x chains, once a fold
 inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows, size_t n, const std::vector<int>& chainOf,
                                               int chains) {
-  std::vector<uint8_t> occ((size_t)rows * chains, 0);
-  std::vector<int> codes(n); std::vector<float> del(n), mask(n);
+  std::vector<uint8_t> occ((size_t)rows * (size_t)chains, 0);
+  if (rows <= 0 || n == 0 || chains <= 0) return occ;
+  struct Span { int chain; size_t beg, len; };
+  std::vector<Span> spans;
+  spans.reserve((size_t)chains + 4);
+  for (size_t i = 0; i < n;) {
+    const int c = chainOf[i];
+    size_t j = i + 1;
+    while (j < n && chainOf[j] == c) ++j;
+    spans.push_back({c, i, j - i});
+    i = j;
+  }
+  const size_t nSpans = spans.size();
+  const Span* sp = spans.data();
+  if (pool.packed) {
+#if LF_MSA_DRAW_X86_AVX2
+    const bool useAvx2 = msa_draw_detail::hasAvx2();
+#endif
+    const int32_t* const base = pool.packed;
+    for (int r = 0; r < rows; ++r) {
+      const int32_t* const rowPtr = base + (size_t)r * n;
+      uint8_t* const occRow = occ.data() + (size_t)r * (size_t)chains;
+      for (size_t s = 0; s < nSpans; ++s) {
+        const int c = sp[s].chain;
+        if (occRow[c]) continue;
+        const int32_t* const p = rowPtr + sp[s].beg;
+        const size_t len = sp[s].len;
+        // Quick 1-cell probe catches active chains in O(1) before SIMD setup.
+        const int32_t v0 = p[0];
+        if (((v0 >> 16) & 1) != 0 && (v0 & 0xff) != 21 && (v0 & 0xff) != 31) {
+          occRow[c] = 1;
+          continue;
+        }
+        if (len == 1) continue;
+        bool hit = false;
+#if LF_MSA_DRAW_X86_AVX2
+        if (useAvx2 && len >= 16) hit = msa_draw_detail::packedSpanHasResidueAvx2(p + 1, len - 1);
+        else
+#endif
+          hit = msa_draw_detail::packedSpanHasResidueScalar(p + 1, len - 1);
+        if (hit) occRow[c] = 1;
+      }
+    }
+    return occ;
+  }
+  const int32_t* const cBase = pool.codes;
+  const float* const mBase = pool.mask;
   for (int r = 0; r < rows; ++r) {
-    unpackMsaRow(pool, (size_t)r, n, codes.data(), del.data(), mask.data());
-    for (size_t k = 0; k < n; ++k)
-      if (mask[k] > 0 && codes[k] != 21 && codes[k] != 31) occ[(size_t)r * chains + chainOf[k]] = 1;
+    const int32_t* const cRow = cBase + (size_t)r * n;
+    const float* const mRow = mBase + (size_t)r * n;
+    uint8_t* const occRow = occ.data() + (size_t)r * (size_t)chains;
+    for (size_t s = 0; s < nSpans; ++s) {
+      const int c = sp[s].chain;
+      if (occRow[c]) continue;
+      const size_t beg = sp[s].beg, end = beg + sp[s].len;
+      for (size_t k = beg; k < end; ++k) {
+        if (mRow[k] > 0 && cRow[k] != 21 && cRow[k] != 31) { occRow[c] = 1; break; }
+      }
+    }
   }
   return occ;
 }
@@ -140,24 +287,40 @@ inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows,
 inline std::vector<int> msaSlotSources(const std::vector<int>& chosen, const std::vector<uint8_t>& occ, int rows, int chains,
                                        uint64_t seed, int pass, bool shuffle) {
   const int S = (int)chosen.size();
-  std::vector<int> src((size_t)S * chains);
-  for (int k = 0; k < S; ++k) for (int c = 0; c < chains; ++c) src[(size_t)k * chains + c] = chosen[k];
-  std::vector<char> picked(rows, 0);
-  for (int r : chosen) picked[r] = 1;
+  std::vector<int> src((size_t)S * (size_t)chains);
+  for (int k = 0; k < S; ++k) {
+    int* rowDst = src.data() + (size_t)k * (size_t)chains;
+    const int ch = chosen[(size_t)k];
+    for (int c = 0; c < chains; ++c) rowDst[c] = ch;
+  }
+  if (chains <= 0 || rows <= 1 || S == 0) return src;
+  std::vector<uint8_t> picked((size_t)rows, 0);
+  for (int r : chosen) picked[(size_t)r] = 1;
+  std::vector<int> donors;
+  donors.reserve((size_t)rows);
+  const uint8_t* const occPtr = occ.data();
+  const size_t nCh = (size_t)chains;
+  const uint32_t seedBase = msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u;
   for (int c = 0; c < chains; ++c) {
-    std::vector<int> donors;
-    for (int r = 1; r < rows; ++r) if (!picked[r] && occ[(size_t)r * chains + c]) donors.push_back(r);
+    donors.clear();
+    const uint8_t* oCol = occPtr + (size_t)c;
+    for (int r = 1; r < rows; ++r) if (!picked[(size_t)r] && oCol[(size_t)r * nCh]) donors.push_back(r);
+    if (donors.empty()) continue;
     if (shuffle) {
-      uint32_t state = msaMix32(msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u + (uint32_t)(c + 1) * 0x85ebca6bu);
-      for (int a = 0; a + 1 < (int)donors.size(); ++a) {
+      uint32_t state = msaMix32(seedBase + (uint32_t)(c + 1) * 0x85ebca6bu);
+      const size_t dn = donors.size();
+      for (size_t a = 0; a + 1 < dn; ++a) {
         state += 0x9e3779b9u;
-        int b = a + (int)(((uint64_t)msaMix32(state) * (uint32_t)(donors.size() - a)) >> 32);
+        const size_t b = a + (size_t)(((uint64_t)msaMix32(state) * (uint32_t)(dn - a)) >> 32);
         std::swap(donors[a], donors[b]);
       }
     }
     size_t d = 0;
-    for (int k = 0; k < S && d < donors.size(); ++k)
-      if (chosen[k] != 0 && !occ[(size_t)chosen[k] * chains + c]) src[(size_t)k * chains + c] = donors[d++];
+    const size_t dn = donors.size();
+    for (int k = 0; k < S && d < dn; ++k) {
+      const int ch = chosen[(size_t)k];
+      if (ch != 0 && !occPtr[(size_t)ch * nCh + (size_t)c]) src[(size_t)k * nCh + (size_t)c] = donors[d++];
+    }
   }
   return src;
 }
@@ -166,12 +329,56 @@ inline std::vector<int> msaSlotSources(const std::vector<int>& chosen, const std
 inline void unpackSlotRow(const MsaPoolView& pool, int row, const int* src, const std::vector<int>& chainOf, int chains,
                           size_t n, int* codes, float* deletion, float* mask, int* tc, float* td, float* tm,
                           int* paired = nullptr) {
-  unpackMsaRow(pool, (size_t)row, n, codes, deletion, mask, paired);
-  for (int c = 0; c < chains; ++c) {
-    if (src[c] == row) continue;
-    unpackMsaRow(pool, (size_t)src[c], n, tc, td, tm);
-    for (size_t k = 0; k < n; ++k)
-      if (chainOf[k] == c) { codes[k] = tc[k]; deletion[k] = td[k]; mask[k] = tm[k]; if (paired) paired[k] = 0; }
+  (void)chains; (void)tc; (void)td; (void)tm;
+  const int* const co = chainOf.data();
+  if (pool.packed) {
+    const int32_t* const base = pool.packed;
+    for (size_t i = 0; i < n;) {
+      const int c = co[i];
+      size_t j = i + 1;
+      while (j < n && co[j] == c) ++j;
+      const int sr = src[c];
+      const int32_t* const pRow = base + (size_t)sr * n;
+      if (!paired) {
+        for (size_t k = i; k < j; ++k) {
+          const int32_t v = pRow[k];
+          codes[k] = (int8_t)(v & 0xff);
+          deletion[k] = (float)((v >> 8) & 0xff);
+          mask[k] = (float)((v >> 16) & 1);
+        }
+      } else if (sr == row) {
+        for (size_t k = i; k < j; ++k) {
+          const int32_t v = pRow[k];
+          codes[k] = (int8_t)(v & 0xff);
+          deletion[k] = (float)((v >> 8) & 0xff);
+          mask[k] = (float)((v >> 16) & 1);
+          paired[k] = (v >> 17) & 1;
+        }
+      } else {
+        for (size_t k = i; k < j; ++k) {
+          const int32_t v = pRow[k];
+          codes[k] = (int8_t)(v & 0xff);
+          deletion[k] = (float)((v >> 8) & 0xff);
+          mask[k] = (float)((v >> 16) & 1);
+          paired[k] = 0;
+        }
+      }
+      i = j;
+    }
+    return;
+  }
+  for (size_t i = 0; i < n;) {
+    const int c = co[i];
+    size_t j = i + 1;
+    while (j < n && co[j] == c) ++j;
+    const size_t sr = (size_t)src[c];
+    const size_t at = sr * n + i;
+    const size_t cnt = j - i;
+    std::memcpy(codes + i, pool.codes + at, cnt * sizeof(int));
+    std::memcpy(deletion + i, pool.deletion + at, cnt * sizeof(float));
+    std::memcpy(mask + i, pool.mask + at, cnt * sizeof(float));
+    if (paired) std::memset(paired + i, 0, cnt * sizeof(int));
+    i = j;
   }
 }
 
