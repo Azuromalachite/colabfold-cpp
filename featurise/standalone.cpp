@@ -211,6 +211,9 @@ FOLD
                            pass, frame-SSSS.pdb every diffusion step
   --save-distogram         <stem>_distogram.npy, the distogram head's probabilities
   --save-embeddings        the trunk's single and pair representations beside the fold
+  --embeddings-only        write the trunk's single and pair representations and stop (no diffusion)
+  --load-pair-embedding=<npy>    skip the trunk and decode this pair representation (with --load-single-embedding)
+  --load-single-embedding=<npy>  the trunk's single representation paired with --load-pair-embedding
   --affinity=<chain>       boltz2: that ligand's binding affinity as genuine Boltz-2 predicts it - a second pass over
                            the best sample cropped around the ligand (256 tokens; 5 recycles, 200 steps, 3 samples),
                            then Boltz-2's affinity head on the best-ipTM sample: <out>_affinity.json (log10 IC50 in
@@ -389,6 +392,9 @@ FOLD
   --frames=<dir>           intermediate results as they land: contacts-00-of-01.u8 after the trunk,
                            frame-SSSS-NNNN.pdb every sampler step
   --inputs-window=128      the atom inputs' attention window, in atoms (biohub's 128); 0 attends densely
+  --save-embeddings        the trunk's pair representation beside the fold
+  --embeddings-only        write the trunk's pair representation and stop (no diffusion)
+  --load-pair-embedding=<npy>    skip the language model and trunk and decode this pair representation
 
 OUTPUT (for --out=fold.pdb)
   fold.pdb                        the structure, B-factors pLDDT
@@ -644,7 +650,8 @@ static const PortSpec& portSpec(const std::string& port) {
   static const PortSpec AF3 = {"af3",
       here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
        "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "msa-draw", "recycle-tolerance",
-       "save-embeddings", "save-distogram", "chai-second-order", "frames", "affinity"}),
+       "save-embeddings", "embeddings-only", "pair-precision", "load-pair-embedding", "load-single-embedding",
+       "save-distogram", "chai-second-order", "frames", "affinity"}),
       {}, false, featuriseAf3Into};
   // (an AF2 --seed is the featuriser's: it draws the alignment and writes the dropout seed into the input, as a cold fold)
   static const PortSpec AF2 = {"af2", here({"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "save-distogram",
@@ -652,7 +659,8 @@ static const PortSpec& portSpec(const std::string& port) {
                                {"seed"}, false, featuriseAf2Into};
   static const PortSpec EF2 = {"ef2", here({"seed", "steps", "samples", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn",
                                             "frames", "inputs-window", "confidence-arrays", "distogram-logits", "lm-dropout",
-                                            "lm-mask-rate", "msa-column-mask-rate", "msa-max-depth", "save-distogram"}),
+                                            "lm-mask-rate", "msa-column-mask-rate", "msa-max-depth", "save-distogram",
+                                            "save-embeddings", "embeddings-only", "load-pair-embedding"}),
                                {}, true, featuriseEsmfold2Into};
   static const PortSpec BIOEMU2 = {"bioemu2",
       {"seed", "steps", "samples", "step-scale", "passes", "sampler", "potentials", "defaults", "frames"},
@@ -698,7 +706,9 @@ static std::string flagList(const std::set<std::string>& names) {
 static std::string absoluteFlag(const std::string& f) {
   const std::string n = flagName(f);
   const size_t eq = f.find('=');
-  if ((n == "out" || n == "frames" || n == "motif" || n == "potentials") && eq != std::string::npos) return "--" + n + "=" + absolute(f.substr(eq + 1));
+  if ((n == "out" || n == "frames" || n == "motif" || n == "potentials" ||
+       n == "load-pair-embedding" || n == "load-single-embedding") && eq != std::string::npos)
+    return "--" + n + "=" + absolute(f.substr(eq + 1));
   return f;
 }
 // a featuriser's flags with the line's own added to the port's
