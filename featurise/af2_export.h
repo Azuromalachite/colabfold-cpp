@@ -21,6 +21,17 @@
 #include <thread>
 #include <vector>
 
+#ifndef LF_AF2_X86_AVX2
+#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_AF2_X86_AVX2 1
+#else
+#define LF_AF2_X86_AVX2 0
+#endif
+#endif
+#if LF_AF2_X86_AVX2
+#include <immintrin.h>
+#endif
+
 #include "af2_seed.h"
 #include "af3_export.h"
 #include "checkpoint.h"
@@ -66,28 +77,216 @@ struct Af2Options {
   bool multimerClustering = false;    // AF-Multimer's cluster profile: tied rows split, the centre weighed 1/L
 };
 
+namespace af2_detail {
+
+inline uint64_t hashSeq(const char* data, size_t len) {
+  const auto* p = (const uint8_t*)data;
+  uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len * 0xbf58476d1ce4e5b9ULL;
+  while (len >= 8) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    h ^= v;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    p += 8;
+    len -= 8;
+  }
+  if (len) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, len);
+    h ^= tail;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+  }
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return h ? h : 1ULL;
+}
+
+#if LF_AF2_X86_AVX2
+inline bool af2HasAvx2() {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline int hsumAvx2(__m256i acc, __m256i vZero) {
+  __m256i s = _mm256_sad_epu8(acc, vZero);
+  __m128i lo = _mm256_castsi256_si128(s);
+  __m128i hi = _mm256_extracti128_si256(s, 1);
+  __m128i sum2 = _mm_add_epi64(lo, hi);
+  __m128i hi64 = _mm_unpackhi_epi64(sum2, sum2);
+  return (int)_mm_cvtsi128_si64(_mm_add_epi64(sum2, hi64));
+}
+
+__attribute__((target("avx2")))
+inline void score2x4Avx2(const uint8_t* r0, const uint8_t* r1,
+                         const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, const uint8_t* c3,
+                         int stride, int out0[4], int out1[4]) {
+  const __m256i vZero = _mm256_setzero_si256();
+  int t00 = 0, t01 = 0, t02 = 0, t03 = 0;
+  int t10 = 0, t11 = 0, t12 = 0, t13 = 0;
+  int off = 0;
+  while (off < stride) {
+    int end = off + 255 * 32;
+    if (end > stride) end = stride;
+    __m256i a00 = vZero, a01 = vZero, a02 = vZero, a03 = vZero;
+    __m256i a10 = vZero, a11 = vZero, a12 = vZero, a13 = vZero;
+    for (; off < end; off += 32) {
+      __m256i vr0 = _mm256_loadu_si256((const __m256i*)(r0 + off));
+      __m256i vr1 = _mm256_loadu_si256((const __m256i*)(r1 + off));
+      __m256i vc = _mm256_loadu_si256((const __m256i*)(c0 + off));
+      a00 = _mm256_sub_epi8(a00, _mm256_cmpeq_epi8(vr0, vc));
+      a10 = _mm256_sub_epi8(a10, _mm256_cmpeq_epi8(vr1, vc));
+      vc = _mm256_loadu_si256((const __m256i*)(c1 + off));
+      a01 = _mm256_sub_epi8(a01, _mm256_cmpeq_epi8(vr0, vc));
+      a11 = _mm256_sub_epi8(a11, _mm256_cmpeq_epi8(vr1, vc));
+      vc = _mm256_loadu_si256((const __m256i*)(c2 + off));
+      a02 = _mm256_sub_epi8(a02, _mm256_cmpeq_epi8(vr0, vc));
+      a12 = _mm256_sub_epi8(a12, _mm256_cmpeq_epi8(vr1, vc));
+      vc = _mm256_loadu_si256((const __m256i*)(c3 + off));
+      a03 = _mm256_sub_epi8(a03, _mm256_cmpeq_epi8(vr0, vc));
+      a13 = _mm256_sub_epi8(a13, _mm256_cmpeq_epi8(vr1, vc));
+    }
+    t00 += hsumAvx2(a00, vZero); t01 += hsumAvx2(a01, vZero);
+    t02 += hsumAvx2(a02, vZero); t03 += hsumAvx2(a03, vZero);
+    t10 += hsumAvx2(a10, vZero); t11 += hsumAvx2(a11, vZero);
+    t12 += hsumAvx2(a12, vZero); t13 += hsumAvx2(a13, vZero);
+  }
+  out0[0] = t00; out0[1] = t01; out0[2] = t02; out0[3] = t03;
+  out1[0] = t10; out1[1] = t11; out1[2] = t12; out1[3] = t13;
+}
+
+__attribute__((target("avx2")))
+inline void score1x4Avx2(const uint8_t* r0,
+                         const uint8_t* c0, const uint8_t* c1, const uint8_t* c2, const uint8_t* c3,
+                         int stride, int out0[4]) {
+  const __m256i vZero = _mm256_setzero_si256();
+  int t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+  int off = 0;
+  while (off < stride) {
+    int end = off + 255 * 32;
+    if (end > stride) end = stride;
+    __m256i a0 = vZero, a1 = vZero, a2 = vZero, a3 = vZero;
+    for (; off < end; off += 32) {
+      __m256i vr = _mm256_loadu_si256((const __m256i*)(r0 + off));
+      a0 = _mm256_sub_epi8(a0, _mm256_cmpeq_epi8(vr, _mm256_loadu_si256((const __m256i*)(c0 + off))));
+      a1 = _mm256_sub_epi8(a1, _mm256_cmpeq_epi8(vr, _mm256_loadu_si256((const __m256i*)(c1 + off))));
+      a2 = _mm256_sub_epi8(a2, _mm256_cmpeq_epi8(vr, _mm256_loadu_si256((const __m256i*)(c2 + off))));
+      a3 = _mm256_sub_epi8(a3, _mm256_cmpeq_epi8(vr, _mm256_loadu_si256((const __m256i*)(c3 + off))));
+    }
+    t0 += hsumAvx2(a0, vZero); t1 += hsumAvx2(a1, vZero);
+    t2 += hsumAvx2(a2, vZero); t3 += hsumAvx2(a3, vZero);
+  }
+  out0[0] = t0; out0[1] = t1; out0[2] = t2; out0[3] = t3;
+}
+
+__attribute__((target("avx2")))
+inline int score1x1Avx2(const uint8_t* r0, const uint8_t* c0, int stride) {
+  const __m256i vZero = _mm256_setzero_si256();
+  int total = 0;
+  int off = 0;
+  while (off < stride) {
+    int end = off + 255 * 32;
+    if (end > stride) end = stride;
+    __m256i a = vZero;
+    for (; off < end; off += 32) {
+      __m256i vr = _mm256_loadu_si256((const __m256i*)(r0 + off));
+      __m256i vc = _mm256_loadu_si256((const __m256i*)(c0 + off));
+      a = _mm256_sub_epi8(a, _mm256_cmpeq_epi8(vr, vc));
+    }
+    total += hsumAvx2(a, vZero);
+  }
+  return total;
+}
+#endif
+
+inline int score1x1Swar(const uint8_t* r0, const uint8_t* c0, int stride) {
+  int score = 0;
+  for (int off = 0; off < stride; off += 8) {
+    uint64_t rw = 0, cw = 0;
+    std::memcpy(&rw, r0 + off, 8);
+    std::memcpy(&cw, c0 + off, 8);
+    uint64_t d = cw ^ rw;
+    uint64_t zeros = ~(((d & 0x7f7f7f7f7f7f7f7fULL) + 0x7f7f7f7f7f7f7f7fULL) | d) & 0x8080808080808080ULL;
+    score += __builtin_popcountll(zeros);
+  }
+  return score;
+}
+
+}  // namespace af2_detail
+
 inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options& o) {
   A3m parsed = parseA3m(a3mText);
   // the alignment deduplicated, the query's first appearance kept
   std::vector<int> keep;
+  keep.reserve((size_t)parsed.depth);
   {
-    std::set<std::string> seen;
-    for (int row = 0; row < parsed.depth; ++row) if (seen.insert(parsed.sequences[row]).second) keep.push_back(row);
+    struct Slot { uint64_t hash = 0; int row = -1; };
+    size_t cap = 64;
+    while (cap < (size_t)parsed.depth * 2 + 1) cap <<= 1;
+    std::vector<Slot> seen(cap);
+    const size_t mask = cap - 1;
+    for (int row = 0; row < parsed.depth; ++row) {
+      const std::string& seq = parsed.sequences[row];
+      const uint64_t h = af2_detail::hashSeq(seq.data(), seq.size());
+      size_t idx = (size_t)h & mask;
+      bool dup = false;
+      while (seen[idx].hash) {
+        if (seen[idx].hash == h && parsed.sequences[seen[idx].row] == seq) { dup = true; break; }
+        idx = (idx + 1) & mask;
+      }
+      if (!dup) {
+        seen[idx] = {h, row};
+        keep.push_back(row);
+      }
+    }
   }
   int length = parsed.length, depth = (int)keep.size();
+  const int stride = ((length + 31) / 32) * 32;
   static const std::string RESTYPES = "ARNDCQEGHILKMFPSTWYV";
-  std::vector<uint8_t> encoded((size_t)depth * length);
+  std::vector<uint8_t> encoded((size_t)depth * stride, 254);
   std::vector<float> deletions((size_t)depth * length);
   static const std::array<uint8_t, 256> CODE = [] {     // (a residue's code: '-' 21, the twenty theirs, anything else 20)
     std::array<uint8_t, 256> t; t.fill(20);
     for (size_t i = 0; i < RESTYPES.size(); ++i) t[(unsigned char)RESTYPES[i]] = (uint8_t)i;
     t['-'] = 21; return t;
   }();
-  for (int row = 0; row < depth; ++row) {
-    const std::string& seq = parsed.sequences[keep[row]];
-    const std::vector<int>& del = parsed.deletions[keep[row]];
-    uint8_t* e = &encoded[(size_t)row * length]; float* d = &deletions[(size_t)row * length];
-    for (int r = 0; r < length; ++r) { e[r] = CODE[(unsigned char)seq[r]]; d[r] = (float)del[r]; }
+  // the whole alignment's profile, float32 as the JavaScript holds it
+  std::vector<float> msaProfile((size_t)length * 23, 0.0f);
+  if (depth <= (1 << 24)) {
+    std::vector<uint32_t> msaCounts((size_t)length * 23, 0u);
+    for (int row = 0; row < depth; ++row) {
+      const std::string& seq = parsed.sequences[keep[row]];
+      const std::vector<int>& del = parsed.deletions[keep[row]];
+      uint8_t* e = &encoded[(size_t)row * stride]; float* d = &deletions[(size_t)row * length];
+      for (int r = 0; r < length; ++r) {
+        const uint8_t code = CODE[(unsigned char)seq[r]];
+        e[r] = code;
+        d[r] = (float)del[r];
+        ++msaCounts[(size_t)r * 23 + code];
+      }
+    }
+    for (size_t i = 0; i < msaProfile.size(); ++i) msaProfile[i] = (float)((double)(float)msaCounts[i] / depth);
+  } else {
+    for (int row = 0; row < depth; ++row) {
+      const std::string& seq = parsed.sequences[keep[row]];
+      const std::vector<int>& del = parsed.deletions[keep[row]];
+      uint8_t* e = &encoded[(size_t)row * stride]; float* d = &deletions[(size_t)row * length];
+      for (int r = 0; r < length; ++r) {
+        const uint8_t code = CODE[(unsigned char)seq[r]];
+        e[r] = code;
+        d[r] = (float)del[r];
+        msaProfile[(size_t)r * 23 + code] += 1.0f;
+      }
+    }
+    for (auto& v : msaProfile) v = (float)((double)v / depth);
   }
   Af2Features F;
   F.length = length;
@@ -118,11 +317,6 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
       }
     }
   }
-  // the whole alignment's profile, float32 as the JavaScript holds it
-  std::vector<float> msaProfile((size_t)length * 23, 0.0f);
-  for (int row = 0; row < depth; ++row)
-    for (int r = 0; r < length; ++r) msaProfile[(size_t)r * 23 + encoded[(size_t)row * length + r]] += 1.0f;
-  for (auto& v : msaProfile) v = (float)((double)v / depth);
   auto sampleProfile = [&](int residue, double uniform) {
     double cumulative = 0;
     for (int code = 0; code < 23; ++code) {
@@ -166,7 +360,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     p.pool = pool;      // the clusters are built over every row that is not a centre, as stock AF2's are
     p.centerCodes.resize(p.centers.size() * length);
     for (size_t c = 0; c < p.centers.size(); ++c)
-      std::copy(encoded.begin() + (size_t)p.centers[c] * length, encoded.begin() + (size_t)(p.centers[c] + 1) * length, p.centerCodes.begin() + c * length);
+      std::copy(encoded.begin() + (size_t)p.centers[c] * stride, encoded.begin() + (size_t)p.centers[c] * stride + length, p.centerCodes.begin() + c * length);
     for (size_t index = 0; index < p.centerCodes.size(); ++index) {
       if (random() >= o.maskFraction) continue;
       uint8_t original = p.centerCodes[index];
@@ -179,6 +373,18 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     plans.push_back(std::move(p));
   }
   auto deletionValue = [](double v) { return jsmath::atan(v / 3) * 2 / M_PI; };
+  std::array<double, 64> delValLut;
+  for (int i = 0; i < 64; ++i) delValLut[i] = deletionValue((double)i);
+  auto fastDeletionValue = [&](double v) -> double {
+    const int iv = (int)v;
+    if (iv >= 0 && iv < 64 && (double)iv == v) return delValLut[iv];
+    return deletionValue(v);
+  };
+#if LF_AF2_X86_AVX2
+  const bool useAvx2 = af2_detail::af2HasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
   F.passes.resize(plans.size());
   auto finish = [&](size_t k) {
     const Plan& p = plans[k];
@@ -187,110 +393,260 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     // nearestCentres: the centre agreeing with the row at the most residues (a masked centre residue agrees with none)
     // (eight residues a 64-bit word, as paddedCodeWords lays them out: a centre's masked residue and its padding are
     // 255, a row's padding 254, so neither ever matches - and a word's matching bytes counted at once)
-    int stride = (length + 7) / 8 * 8, words = stride / 8;
-    std::vector<uint64_t> centreWords((size_t)centres * words), extraWords((size_t)std::max(1, members) * words);
-    {
-      std::vector<uint8_t> padded((size_t)centres * stride, 255);
-      for (int c = 0; c < centres; ++c)
-        for (int r = 0; r < length; ++r) { uint8_t code = p.centerCodes[(size_t)c * length + r]; if (code <= 20) padded[(size_t)c * stride + r] = code; }
-      std::memcpy(centreWords.data(), padded.data(), padded.size());
-      std::vector<uint8_t> rows((size_t)members * stride, 254);
-      for (int e = 0; e < members; ++e) std::memcpy(&rows[(size_t)e * stride], &encoded[(size_t)p.pool[e] * length], length);
-      if (members) std::memcpy(extraWords.data(), rows.data(), rows.size());
+    std::vector<uint8_t> centrePad((size_t)centres * stride, 255);
+    for (int c = 0; c < centres; ++c) {
+      const uint8_t* src = p.centerCodes.data() + (size_t)c * length;
+      uint8_t* dst = centrePad.data() + (size_t)c * stride;
+      for (int r = 0; r < length; ++r) {
+        const uint8_t code = src[r];
+        if (code <= 20) dst[r] = code;
+      }
     }
+
     // (nearestCentres' `ties`: with multimer clustering, every centre at the best score, a bit each)
-    const int tieWords = multimer ? (centres + 31) / 32 : 0;
+    struct ExtraTie { int e; int c; };
+    const int parts = std::max(1, std::min(members / 256, (int)std::thread::hardware_concurrency() / (int)plans.size()));
     std::vector<int> assignments(members);
-    std::vector<uint32_t> ties((size_t)members * tieWords, 0u);
-    auto assign = [&](int e0, int e1) {
-      std::vector<int> scores(multimer ? centres : 0);
-      for (int e = e0; e < e1; ++e) {
-        const uint64_t* row = &extraWords[(size_t)e * words];
-        int best = 0, bestScore = -1;
-        for (int c = 0; c < centres; ++c) {
-          const uint64_t* centre = &centreWords[(size_t)c * words];
-          int score = 0;
-          for (int w = 0; w < words; ++w) {
-            uint64_t d = centre[w] ^ row[w];
-            uint64_t zeros = ~(((d & 0x7f7f7f7f7f7f7f7fULL) + 0x7f7f7f7f7f7f7f7fULL) | d) & 0x8080808080808080ULL;
-            score += __builtin_popcountll(zeros);
-          }
-          if (score > bestScore) { bestScore = score; best = c; }
-          if (multimer) scores[c] = score;
-        }
+    std::vector<float> rowWeight(multimer ? members : 0, 1.0f);
+    std::vector<std::vector<ExtraTie>> partExtraTies(multimer ? parts : 0);
+
+    auto assign = [&](int partIdx, int e0, int e1) {
+      std::vector<int> tied0, tied1;
+      if (multimer) { tied0.reserve(16); tied1.reserve(16); }
+      auto* extraOut = multimer ? &partExtraTies[partIdx] : nullptr;
+      auto recordRow = [&](int e, int best, const std::vector<int>& tied) {
         assignments[e] = best;
-        if (multimer)
-          for (int c = 0; c < centres; ++c) if (scores[c] == bestScore) ties[(size_t)e * tieWords + (c >> 5)] |= 1u << (c & 31);
+        if (multimer) {
+          const int cnt = (int)tied.size();
+          rowWeight[e] = (float)(1.0 / cnt);
+          for (int i = 1; i < cnt; ++i) extraOut->push_back({e, tied[i]});
+        }
+      };
+
+      int e = e0;
+#if LF_AF2_X86_AVX2
+      if (useAvx2) {
+        for (; e + 1 < e1; e += 2) {
+          const uint8_t* r0 = encoded.data() + (size_t)p.pool[e] * stride;
+          const uint8_t* r1 = encoded.data() + (size_t)p.pool[e + 1] * stride;
+          int best0 = 0, bestScore0 = -1;
+          int best1 = 0, bestScore1 = -1;
+          if (multimer) { tied0.clear(); tied1.clear(); }
+          auto upd0 = [&](int c, int sc) {
+            if (sc > bestScore0) {
+              bestScore0 = sc; best0 = c;
+              if (multimer) { tied0.clear(); tied0.push_back(c); }
+            } else if (multimer && sc == bestScore0) {
+              tied0.push_back(c);
+            }
+          };
+          auto upd1 = [&](int c, int sc) {
+            if (sc > bestScore1) {
+              bestScore1 = sc; best1 = c;
+              if (multimer) { tied1.clear(); tied1.push_back(c); }
+            } else if (multimer && sc == bestScore1) {
+              tied1.push_back(c);
+            }
+          };
+          int c = 0;
+          for (; c + 3 < centres; c += 4) {
+            int s0[4], s1[4];
+            af2_detail::score2x4Avx2(r0, r1,
+                                     centrePad.data() + (size_t)c * stride,
+                                     centrePad.data() + (size_t)(c + 1) * stride,
+                                     centrePad.data() + (size_t)(c + 2) * stride,
+                                     centrePad.data() + (size_t)(c + 3) * stride,
+                                     stride, s0, s1);
+            upd0(c, s0[0]); upd0(c + 1, s0[1]); upd0(c + 2, s0[2]); upd0(c + 3, s0[3]);
+            upd1(c, s1[0]); upd1(c + 1, s1[1]); upd1(c + 2, s1[2]); upd1(c + 3, s1[3]);
+          }
+          for (; c < centres; ++c) {
+            const uint8_t* cp = centrePad.data() + (size_t)c * stride;
+            upd0(c, af2_detail::score1x1Avx2(r0, cp, stride));
+            upd1(c, af2_detail::score1x1Avx2(r1, cp, stride));
+          }
+          recordRow(e, best0, tied0);
+          recordRow(e + 1, best1, tied1);
+        }
+        for (; e < e1; ++e) {
+          const uint8_t* r0 = encoded.data() + (size_t)p.pool[e] * stride;
+          int best0 = 0, bestScore0 = -1;
+          if (multimer) tied0.clear();
+          auto upd0 = [&](int c, int sc) {
+            if (sc > bestScore0) {
+              bestScore0 = sc; best0 = c;
+              if (multimer) { tied0.clear(); tied0.push_back(c); }
+            } else if (multimer && sc == bestScore0) {
+              tied0.push_back(c);
+            }
+          };
+          int c = 0;
+          for (; c + 3 < centres; c += 4) {
+            int s0[4];
+            af2_detail::score1x4Avx2(r0,
+                                     centrePad.data() + (size_t)c * stride,
+                                     centrePad.data() + (size_t)(c + 1) * stride,
+                                     centrePad.data() + (size_t)(c + 2) * stride,
+                                     centrePad.data() + (size_t)(c + 3) * stride,
+                                     stride, s0);
+            upd0(c, s0[0]); upd0(c + 1, s0[1]); upd0(c + 2, s0[2]); upd0(c + 3, s0[3]);
+          }
+          for (; c < centres; ++c) {
+            upd0(c, af2_detail::score1x1Avx2(r0, centrePad.data() + (size_t)c * stride, stride));
+          }
+          recordRow(e, best0, tied0);
+        }
+        return;
+      }
+#endif
+      (void)useAvx2;
+      for (; e < e1; ++e) {
+        const uint8_t* row = encoded.data() + (size_t)p.pool[e] * stride;
+        int best = 0, bestScore = -1;
+        if (multimer) tied0.clear();
+        for (int c = 0; c < centres; ++c) {
+          const int score = af2_detail::score1x1Swar(row, centrePad.data() + (size_t)c * stride, stride);
+          if (score > bestScore) {
+            bestScore = score; best = c;
+            if (multimer) { tied0.clear(); tied0.push_back(c); }
+          } else if (multimer && score == bestScore) {
+            tied0.push_back(c);
+          }
+        }
+        recordRow(e, best, tied0);
       }
     };
     // (each row's centre its own: the rows split over this pass's share of the cores - 5,120 extra rows against 508
     // centres was most of a pass's 0.55 s at 394 residues, the passes four threads on a 30-core box)
-    {
-      const int parts = std::max(1, std::min(members / 256, (int)std::thread::hardware_concurrency() / (int)plans.size()));
+    if (parts == 1) {
+      assign(0, 0, members);
+    } else {
       std::vector<std::thread> ts;
-      for (int q = 0; q < parts; ++q) ts.emplace_back(assign, (int)((long long)members * q / parts), (int)((long long)members * (q + 1) / parts));
+      ts.reserve((size_t)parts);
+      for (int q = 0; q < parts; ++q)
+        ts.emplace_back(assign, q, (int)((long long)members * q / parts), (int)((long long)members * (q + 1) / parts));
       for (auto& t : ts) t.join();
     }
-    std::vector<float> profile((size_t)centres * length * 23, 0.0f), deletionSums((size_t)centres * length, 0.0f);
-    std::vector<float> counts((size_t)centres * length, (float)(1 + 1e-6));
+
+    // Group assigned members per centre in exact ascending member order so L1-resident per-centre
+    // profile/deletion sums preserve the exact float32 rounding order of the sequential scan.
+    std::vector<int> centreOffsets((size_t)centres + 1, 0);
+    for (int e = 0; e < members; ++e) ++centreOffsets[(size_t)assignments[e] + 1];
+    if (multimer) {
+      for (int q = 0; q < parts; ++q)
+        for (const auto& t : partExtraTies[q]) ++centreOffsets[(size_t)t.c + 1];
+    }
+    for (int c = 0; c < centres; ++c) centreOffsets[(size_t)c + 1] += centreOffsets[(size_t)c];
+    std::vector<int> centreMembers((size_t)centreOffsets[centres]);
+    {
+      std::vector<int> cursor(centreOffsets.begin(), centreOffsets.begin() + centres);
+      if (!multimer) {
+        for (int e = 0; e < members; ++e) centreMembers[(size_t)cursor[assignments[e]]++] = e;
+      } else {
+        int q = 0;
+        size_t ti = 0;
+        for (int e = 0; e < members; ++e) {
+          centreMembers[(size_t)cursor[assignments[e]]++] = e;
+          while (q < parts && ti == partExtraTies[q].size()) { ++q; ti = 0; }
+          while (q < parts && partExtraTies[q][ti].e == e) {
+            centreMembers[(size_t)cursor[partExtraTies[q][ti].c]++] = e;
+            ++ti;
+            while (q < parts && ti == partExtraTies[q].size()) { ++q; ti = 0; }
+          }
+        }
+      }
+    }
+
     // finishRecycle's two formulas: the monomer's (sum + centre) / (1e-6 + 1 + members), a count a position; the
     // multimer's (L * sum + centre) / (L * members + 1), its members' shares fractional over tied centres and every
     // sum float32 with one rounding a step, as the JavaScript keeps them
-    std::vector<float> share(multimer ? centres : 0, 0.0f);
-    if (!multimer)
-      for (int c = 0; c < centres; ++c)
-        for (int r = 0; r < length; ++r) {
-          profile[((size_t)c * length + r) * 23 + p.centerCodes[(size_t)c * length + r]] = 1;
-          deletionSums[(size_t)c * length + r] = deletions[(size_t)p.centers[c] * length + r];
-        }
-    for (int e = 0; e < members; ++e) {
-      int row = p.pool[e];
-      if (!multimer) {
-        int c = assignments[e];
-        for (int r = 0; r < length; ++r) {
-          size_t slot = (size_t)c * length + r;
-          counts[slot] = counts[slot] + 1.0f;
-          size_t ps = slot * 23 + encoded[(size_t)row * length + r];
-          profile[ps] = profile[ps] + 1.0f;
-          deletionSums[slot] = deletionSums[slot] + deletions[(size_t)row * length + r];
-        }
-        continue;
-      }
-      int tied = 0;
-      for (int w = 0; w < tieWords; ++w) tied += __builtin_popcount(ties[(size_t)e * tieWords + w]);
-      const float weight = (float)(1.0 / tied);
-      for (int c = 0; c < centres; ++c) {
-        if (!((ties[(size_t)e * tieWords + (c >> 5)] >> (c & 31)) & 1u)) continue;
-        share[c] = share[c] + weight;
-        for (int r = 0; r < length; ++r) {
-          size_t slot = (size_t)c * length + r;
-          size_t ps = slot * 23 + encoded[(size_t)row * length + r];
-          profile[ps] = profile[ps] + weight;
-          deletionSums[slot] = deletionSums[slot] + weight * deletions[(size_t)row * length + r];
-        }
-      }
-    }
     Af2Pass& out = F.passes[k];
     out.centres = centres;
     out.msaFeat.assign((size_t)centres * length * 49, 0.0f);
-    for (int c = 0; c < centres; ++c)
-      for (int r = 0; r < length; ++r) {
-        size_t slot = (size_t)c * length + r, o49 = slot * 49;
-        out.msaFeat[o49 + p.centerCodes[slot]] = 1;
-        double deletion = deletions[(size_t)p.centers[c] * length + r];
-        out.msaFeat[o49 + 23] = (float)std::min(deletion, 1.0);
-        out.msaFeat[o49 + 24] = (float)deletionValue(deletion);
-        if (multimer) {
-          double denominator = (double)length * share[c] + 1;
-          for (int code = 0; code < 23; ++code)
-            out.msaFeat[o49 + 25 + code] = (float)(((double)length * profile[slot * 23 + code]
-                                                     + (code == p.centerCodes[slot] ? 1 : 0)) / denominator);
-          out.msaFeat[o49 + 48] = (float)deletionValue(((double)length * deletionSums[slot] + deletion) / denominator);
+    auto buildCentres = [&](int c0, int c1) {
+      std::vector<float> prof((size_t)length * 23);
+      std::vector<float> delSum((size_t)length);
+      for (int c = c0; c < c1; ++c) {
+        const uint8_t* cCodes = p.centerCodes.data() + (size_t)c * length;
+        const float* cDels = deletions.data() + (size_t)p.centers[c] * length;
+        const int beg = centreOffsets[c], end = centreOffsets[c + 1];
+        std::fill(prof.begin(), prof.end(), 0.0f);
+        if (!multimer) {
+          float count = (float)(1 + 1e-6);
+          for (int r = 0; r < length; ++r) {
+            prof[(size_t)r * 23 + cCodes[r]] = 1.0f;
+            delSum[r] = cDels[r];
+          }
+          for (int idx = beg; idx < end; ++idx) {
+            const int row = p.pool[centreMembers[idx]];
+            const uint8_t* er = encoded.data() + (size_t)row * stride;
+            const float* dr = deletions.data() + (size_t)row * length;
+            count = count + 1.0f;
+            for (int r = 0; r < length; ++r) {
+              const size_t ps = (size_t)r * 23 + er[r];
+              prof[ps] = prof[ps] + 1.0f;
+              delSum[r] = delSum[r] + dr[r];
+            }
+          }
+          float* dstBase = out.msaFeat.data() + (size_t)c * length * 49;
+          for (int r = 0; r < length; ++r) {
+            float* o49 = dstBase + (size_t)r * 49;
+            o49[cCodes[r]] = 1.0f;
+            const double deletion = cDels[r];
+            o49[23] = (float)std::min(deletion, 1.0);
+            o49[24] = (float)fastDeletionValue(deletion);
+            const float* pr = prof.data() + (size_t)r * 23;
+            for (int code = 0; code < 23; ++code) {
+              if (pr[code] != 0.0f) o49[25 + code] = (float)((double)pr[code] / count);
+            }
+            o49[48] = delSum[r] == 0.0f ? (float)delValLut[0] : (float)deletionValue((double)delSum[r] / count);
+          }
         } else {
-          for (int code = 0; code < 23; ++code) out.msaFeat[o49 + 25 + code] = (float)((double)profile[slot * 23 + code] / counts[slot]);
-          out.msaFeat[o49 + 48] = (float)deletionValue((double)deletionSums[slot] / counts[slot]);
+          std::fill(delSum.begin(), delSum.end(), 0.0f);
+          float share = 0.0f;
+          for (int idx = beg; idx < end; ++idx) {
+            const int e = centreMembers[idx];
+            const int row = p.pool[e];
+            const float weight = rowWeight[e];
+            const uint8_t* er = encoded.data() + (size_t)row * stride;
+            const float* dr = deletions.data() + (size_t)row * length;
+            share = share + weight;
+            for (int r = 0; r < length; ++r) {
+              const size_t ps = (size_t)r * 23 + er[r];
+              prof[ps] = prof[ps] + weight;
+              delSum[r] = delSum[r] + weight * dr[r];
+            }
+          }
+          const double denominator = (double)length * share + 1;
+          float* dstBase = out.msaFeat.data() + (size_t)c * length * 49;
+          for (int r = 0; r < length; ++r) {
+            float* o49 = dstBase + (size_t)r * 49;
+            const uint8_t cc = cCodes[r];
+            o49[cc] = 1.0f;
+            const double deletion = cDels[r];
+            o49[23] = (float)std::min(deletion, 1.0);
+            o49[24] = (float)fastDeletionValue(deletion);
+            const float* pr = prof.data() + (size_t)r * 23;
+            for (int code = 0; code < 23; ++code) {
+              if (pr[code] != 0.0f || code == cc)
+                o49[25 + code] = (float)(((double)length * pr[code] + (code == cc ? 1 : 0)) / denominator);
+            }
+            const double num = (double)length * delSum[r] + deletion;
+            o49[48] = num == 0.0 ? (float)delValLut[0] : (float)deletionValue(num / denominator);
+          }
         }
       }
+    };
+    const int buildParts = std::max(1, std::min(centres / 32, (int)std::thread::hardware_concurrency() / (int)plans.size()));
+    if (buildParts == 1) {
+      buildCentres(0, centres);
+    } else {
+      std::vector<std::thread> ts;
+      ts.reserve((size_t)buildParts);
+      for (int q = 0; q < buildParts; ++q)
+        ts.emplace_back(buildCentres, (int)((long long)centres * q / buildParts), (int)((long long)centres * (q + 1) / buildParts));
+      for (auto& t : ts) t.join();
+    }
     out.msaMask.assign((size_t)centres * length, 1.0f);
     int extraSequences = std::max(1, extras);
     out.extras = extraSequences;
@@ -298,16 +654,20 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     out.extraHasDeletion.assign((size_t)extraSequences * length, 0.0f);
     out.extraDeletionValue.assign((size_t)extraSequences * length, 0.0f);
     out.extraMsaMask.assign((size_t)extraSequences * length, 0.0f);
-    for (int e = 0; e < extras; ++e)
+    for (int e = 0; e < extras; ++e) {
+      const int row = p.extras[e];
+      const uint8_t* er = encoded.data() + (size_t)row * stride;
+      const float* dr = deletions.data() + (size_t)row * length;
+      const size_t base = (size_t)e * length;
       for (int r = 0; r < length; ++r) {
-        size_t slot = (size_t)e * length + r;
-        int row = p.extras[e];
-        double deletion = deletions[(size_t)row * length + r];
-        out.extraMsa[slot] = encoded[(size_t)row * length + r];
+        const size_t slot = base + r;
+        const double deletion = dr[r];
+        out.extraMsa[slot] = er[r];
         out.extraHasDeletion[slot] = (float)std::min(deletion, 1.0);
-        out.extraDeletionValue[slot] = (float)deletionValue(deletion);
+        out.extraDeletionValue[slot] = (float)fastDeletionValue(deletion);
         out.extraMsaMask[slot] = 1;
       }
+    }
   };
   // each pass on a thread of its own (no pass reads another's)
   std::vector<std::thread> threads;

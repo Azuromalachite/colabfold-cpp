@@ -24,14 +24,29 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <climits>
 #include <cstdint>
-#include <map>
+#include <cstring>
+#include <exception>
 #include <numeric>
-#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
+
+#ifndef LF_PAIRING_X86_AVX2
+#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_PAIRING_X86_AVX2 1
+#else
+#define LF_PAIRING_X86_AVX2 0
+#endif
+#endif
+#if LF_PAIRING_X86_AVX2
+#include <immintrin.h>
+#endif
 
 namespace lf::pairing {
 
@@ -40,54 +55,360 @@ struct Row {
   std::string aligned;          // its aligned columns: upper case and '-', the insertions dropped
 };
 
+namespace detail {
+
+constexpr std::array<int8_t, 256> makeHhblitsLut() {
+  std::array<int8_t, 256> t{};
+  for (size_t i = 0; i < 256; ++i) t[i] = -1;
+  constexpr char order[] = "ACDEFGHIKLMNPQRSTVWYX-";
+  for (int8_t i = 0; i < 22; ++i) t[(unsigned char)order[i]] = i;
+  t[(unsigned char)'B'] = 2;
+  t[(unsigned char)'Z'] = 3;
+  t[(unsigned char)'U'] = 1;
+  t[(unsigned char)'J'] = 20;
+  t[(unsigned char)'O'] = 20;
+  return t;
+}
+
+// Fused A3M character LUT:
+//   -2         : insertion ('a'..'z' or '.')
+//   -1         : invalid aligned column character
+//   0..21      : standard injective HHblits code
+//   32 + 0..20 : aliased HHblits code ('B','Z','U','J','O')
+constexpr std::array<int8_t, 256> makeParseLut() {
+  std::array<int8_t, 256> t{};
+  for (size_t i = 0; i < 256; ++i) t[i] = -1;
+  for (int c = 'a'; c <= 'z'; ++c) t[(unsigned char)c] = -2;
+  t[(unsigned char)'.'] = -2;
+  constexpr char order[] = "ACDEFGHIKLMNPQRSTVWYX-";
+  for (int8_t i = 0; i < 22; ++i) t[(unsigned char)order[i]] = i;
+  t[(unsigned char)'B'] = (int8_t)(32 + 2);
+  t[(unsigned char)'Z'] = (int8_t)(32 + 3);
+  t[(unsigned char)'U'] = (int8_t)(32 + 1);
+  t[(unsigned char)'J'] = (int8_t)(32 + 20);
+  t[(unsigned char)'O'] = (int8_t)(32 + 20);
+  return t;
+}
+
+inline constexpr std::array<int8_t, 256> HHBLITS_LUT = makeHhblitsLut();
+inline constexpr std::array<int8_t, 256> PARSE_LUT = makeParseLut();
+
+inline uint64_t hashBytes(const void* data, size_t len) {
+  const auto* p = (const uint8_t*)data;
+  uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len * 0xbf58476d1ce4e5b9ULL;
+  while (len >= 8) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    h ^= v;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    p += 8;
+    len -= 8;
+  }
+  if (len) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, len);
+    h ^= tail;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+  }
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return h ? h : 1ULL;
+}
+
+#if LF_PAIRING_X86_AVX2
+inline bool pairingHasAvx2() {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline int countEqualBytesAvx2(const uint8_t* a, const uint8_t* b, size_t n) {
+  const __m256i vZero = _mm256_setzero_si256();
+  size_t i = 0;
+  int total = 0;
+  while (i + 32 <= n) {
+    size_t chunkEnd = i + 255 * 32;
+    if (chunkEnd > n) chunkEnd = n;
+    __m256i acc = vZero;
+    for (; i + 32 <= chunkEnd; i += 32) {
+      __m256i va = _mm256_loadu_si256((const __m256i*)(a + i));
+      __m256i vb = _mm256_loadu_si256((const __m256i*)(b + i));
+      acc = _mm256_sub_epi8(acc, _mm256_cmpeq_epi8(va, vb));
+    }
+    __m256i sad = _mm256_sad_epu8(acc, vZero);
+    __m128i lo = _mm256_castsi256_si128(sad);
+    __m128i hi = _mm256_extracti128_si256(sad, 1);
+    __m128i sum2 = _mm_add_epi64(lo, hi);
+    __m128i hi64 = _mm_unpackhi_epi64(sum2, sum2);
+    total += (int)_mm_cvtsi128_si64(_mm_add_epi64(sum2, hi64));
+  }
+  for (; i < n; ++i) total += (a[i] == b[i]);
+  return total;
+}
+#endif
+
+inline int countEqualBytes(const uint8_t* a, const uint8_t* b, size_t n, bool useAvx2) {
+#if LF_PAIRING_X86_AVX2
+  if (useAvx2 && n >= 32) return countEqualBytesAvx2(a, b, n);
+#else
+  (void)useAvx2;
+#endif
+  int eq = 0;
+  for (size_t i = 0; i < n; ++i) eq += (a[i] == b[i]);
+  return eq;
+}
+
+inline std::string_view labelOfView(std::string_view header, bool wantTaxid) {
+  if (header.size() < 10 || std::memcmp(header.data(), "UniRef100_", 10) != 0) return {};
+  const size_t tax = header.find(" TaxID=", 10);
+  if (tax == std::string_view::npos) return {};
+  size_t end = tax + 7;
+  while (end < header.size() && header[end] >= '0' && header[end] <= '9') ++end;
+  if (end == tax + 7 || (end < header.size() && header[end] != ' ')) return {};
+  const size_t rep = header.rfind(" RepID=");
+  if (rep == std::string_view::npos || rep < end) return {};
+  const std::string_view id = header.substr(rep + 7);
+  const size_t under = id.rfind('_');
+  if (id.find_first_of(" \t") != std::string_view::npos || under == std::string_view::npos || under == 0) return {};
+  const std::string_view mnemonic = id.substr(under + 1);
+  if (mnemonic.empty() || mnemonic.size() > 5) return {};
+  for (char c : mnemonic) if (!std::isalnum((unsigned char)c)) return {};
+  return wantTaxid ? header.substr(tax + 7, end - tax - 7) : mnemonic;
+}
+
+struct CompactRow {
+  const char* hdrPtr = nullptr;
+  size_t textOff = 0;
+  uint32_t hdrLen = 0;
+  uint32_t textLen = 0;
+  bool multiLine = false;
+};
+
+// Exact step-1 aligned-sequence deduplicator with zero aligned-pool copy for non-alias rows:
+// on the 22 non-alias characters, HHblits codes are a bijection with aligned characters, so kept
+// non-alias rows compare directly against flat `codes`. Rows containing any alias character
+// ('B','Z','U','J','O') store their exact aligned bytes in `aliasPool`.
+struct BijectiveAlignedSet {
+  struct Slot {
+    uint64_t hash = 0;
+    uint32_t ref = 0;    // row index into codes (if !hasAlias), or index into aliasOffsets (if hasAlias)
+    uint8_t hasAlias = 0;
+  };
+  std::vector<Slot> slots;
+  std::vector<char> aliasPool;
+  std::vector<size_t> aliasOffsets;
+  size_t count = 0;
+  size_t mask = 0;
+
+  void init(size_t estEntries) {
+    size_t cap = 64;
+    while (cap < estEntries * 2) cap <<= 1;
+    slots.assign(cap, Slot{});
+    mask = cap - 1;
+  }
+
+  void rehash() {
+    size_t newCap = slots.size() * 2;
+    size_t newMask = newCap - 1;
+    std::vector<Slot> next(newCap);
+    for (const auto& s : slots) {
+      if (!s.hash) continue;
+      size_t idx = (size_t)s.hash & newMask;
+      while (next[idx].hash) idx = (idx + 1) & newMask;
+      next[idx] = s;
+    }
+    slots.swap(next);
+    mask = newMask;
+  }
+
+  // Checks membership using exact aligned hash + exact sequence comparison.
+  // Returns slot index in `slots` if absent (caller must insert after validating), or SIZE_MAX if duplicate.
+  size_t findOrPrepare(uint64_t h, const char* alignedData, const uint8_t* codeData, size_t len,
+                       uint8_t hasAlias, bool hasInvalid, const std::vector<uint8_t>& codes, size_t width) {
+    if ((count + 1) * 2 > slots.size()) rehash();
+    size_t idx = (size_t)h & mask;
+    while (slots[idx].hash) {
+      if (slots[idx].hash == h && slots[idx].hasAlias == hasAlias && !hasInvalid && len == width) {
+        if (!hasAlias) {
+          if (len == 0 || std::memcmp(codes.data() + (size_t)slots[idx].ref * width, codeData, len) == 0) {
+            return SIZE_MAX;
+          }
+        } else {
+          const size_t off = aliasOffsets[slots[idx].ref];
+          if (len == 0 || std::memcmp(aliasPool.data() + off, alignedData, len) == 0) {
+            return SIZE_MAX;
+          }
+        }
+      }
+      idx = (idx + 1) & mask;
+    }
+    return idx;
+  }
+
+  void commit(size_t idx, uint64_t h, uint32_t rowIndex, const char* alignedData, size_t len, uint8_t hasAlias) {
+    if (!hasAlias) {
+      slots[idx] = {h, rowIndex, 0};
+    } else {
+      const uint32_t aid = (uint32_t)aliasOffsets.size();
+      aliasOffsets.push_back(aliasPool.size());
+      aliasPool.insert(aliasPool.end(), alignedData, alignedData + len);
+      slots[idx] = {h, aid, 1};
+    }
+    ++count;
+  }
+};
+
+struct LabelTable {
+  struct Slot {
+    uint64_t hash = 0;
+    uint32_t id = UINT32_MAX;
+  };
+  std::vector<Slot> slots;
+  std::vector<std::string_view> views;
+  size_t mask = 0;
+
+  explicit LabelTable(size_t initCap = 1024) {
+    size_t cap = 64;
+    while (cap < initCap) cap <<= 1;
+    slots.assign(cap, Slot{});
+    mask = cap - 1;
+    views.reserve(cap / 2);
+  }
+
+  void rehash() {
+    size_t newCap = slots.size() * 2;
+    size_t newMask = newCap - 1;
+    std::vector<Slot> next(newCap);
+    for (const auto& s : slots) {
+      if (!s.hash) continue;
+      size_t idx = (size_t)s.hash & newMask;
+      while (next[idx].hash) idx = (idx + 1) & newMask;
+      next[idx] = s;
+    }
+    slots.swap(next);
+    mask = newMask;
+  }
+
+  uint32_t intern(std::string_view sv) {
+    if ((views.size() + 1) * 2 > slots.size()) rehash();
+    const uint64_t h = hashBytes(sv.data(), sv.size());
+    size_t idx = (size_t)h & mask;
+    while (slots[idx].hash) {
+      if (slots[idx].hash == h && views[slots[idx].id] == sv) return slots[idx].id;
+      idx = (idx + 1) & mask;
+    }
+    const uint32_t id = (uint32_t)views.size();
+    views.push_back(sv);
+    slots[idx] = {h, id};
+    return id;
+  }
+
+  uint32_t find(std::string_view sv) const {
+    const uint64_t h = hashBytes(sv.data(), sv.size());
+    size_t idx = (size_t)h & mask;
+    while (slots[idx].hash) {
+      if (slots[idx].hash == h && views[slots[idx].id] == sv) return slots[idx].id;
+      idx = (idx + 1) & mask;
+    }
+    return UINT32_MAX;
+  }
+};
+
+struct CodeRowSet {
+  struct Slot {
+    uint64_t hash = 0;
+    uint32_t row = 0;
+  };
+  const uint8_t* base = nullptr;
+  size_t width = 0;
+  std::vector<Slot> slots;
+  size_t mask = 0;
+
+  void init(const uint8_t* codesBase, size_t w, size_t maxEntries) {
+    base = codesBase;
+    width = w;
+    size_t cap = 64;
+    while (cap < maxEntries * 2 + 1) cap <<= 1;
+    slots.assign(cap, Slot{});
+    mask = cap - 1;
+  }
+
+  void insertRow(uint32_t r) {
+    const uint8_t* ptr = base + (size_t)r * width;
+    const uint64_t h = hashBytes(ptr, width);
+    size_t idx = (size_t)h & mask;
+    while (slots[idx].hash) {
+      if (slots[idx].hash == h &&
+          (width == 0 || std::memcmp(base + (size_t)slots[idx].row * width, ptr, width) == 0)) {
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+    slots[idx] = {h, r};
+  }
+
+  bool contains(const uint8_t* ptr) const {
+    const uint64_t h = hashBytes(ptr, width);
+    size_t idx = (size_t)h & mask;
+    while (slots[idx].hash) {
+      if (slots[idx].hash == h &&
+          (width == 0 || std::memcmp(base + (size_t)slots[idx].row * width, ptr, width) == 0)) {
+        return true;
+      }
+      idx = (idx + 1) & mask;
+    }
+    return false;
+  }
+};
+
+}  // namespace detail
+
 // AlphaFold's HHblits code for an aligned column (residue_constants.HHBLITS_AA_TO_ID): B is D, Z is E, U is C, J and O are X
 inline int hhblitsCode(char c) {
-  static const std::string order = "ACDEFGHIKLMNPQRSTVWYX-";
-  switch (c) { case 'B': return 2; case 'Z': return 3; case 'U': return 1; case 'J': case 'O': return 20; default: break; }
-  const size_t at = order.find(c);
-  if (at == std::string::npos) throw std::runtime_error(std::string("an alignment column holds '") + c + "', not a residue or '-'");
-  return (int)at;
+  const int8_t v = detail::HHBLITS_LUT[(unsigned char)c];
+  if (v < 0) throw std::runtime_error(std::string("an alignment column holds '") + c + "', not a residue or '-'");
+  return (int)v;
 }
 
 inline std::vector<Row> readRows(const std::string& a3m) {
   std::vector<Row> rows;
+  const char* base = a3m.data();
+  const size_t total = a3m.size();
   size_t at = 0;
-  while (at < a3m.size()) {
-    size_t end = a3m.find('\n', at);
-    if (end == std::string::npos) end = a3m.size();
-    std::string line = a3m.substr(at, end - at);
+  while (at < total) {
+    const char* nl = (const char*)std::memchr(base + at, '\n', total - at);
+    size_t end = nl ? (size_t)(nl - base) : total;
+    size_t start = at;
     at = end + 1;
-    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
-    size_t lead = line.find_first_not_of(" \t");
-    if (lead == std::string::npos || line[lead] == '#') continue;
-    line = line.substr(lead);
-    if (line[0] == '>') { rows.push_back({line.substr(1), "", ""}); continue; }
+    while (end > start && (base[end - 1] == '\r' || base[end - 1] == ' ' || base[end - 1] == '\t')) --end;
+    while (start < end && (base[start] == ' ' || base[start] == '\t')) ++start;
+    if (start == end || base[start] == '#') continue;
+    if (base[start] == '>') {
+      rows.push_back({std::string(base + start + 1, end - start - 1), "", ""});
+      continue;
+    }
     if (rows.empty()) throw std::runtime_error("an alignment has residues before its first '>' header");
-    rows.back().text += line;
+    rows.back().text.append(base + start, end - start);
   }
-  for (auto& r : rows)
-    for (char c : r.text) if (!(c >= 'a' && c <= 'z') && c != '.') r.aligned += c;
+  for (auto& r : rows) {
+    r.aligned.reserve(r.text.size());
+    for (char c : r.text) if ((unsigned char)(c - 'a') >= 26u && c != '.') r.aligned.push_back(c);
+  }
   return rows;
 }
 
 // a row's label, or "" for none (the rule in the header comment)
 inline std::string labelOf(const std::string& header, const std::string& key) {
-  if (header.compare(0, 10, "UniRef100_") != 0) return "";
-  const size_t tax = header.find(" TaxID=");
-  if (tax == std::string::npos) return "";
-  size_t end = tax + 7;
-  while (end < header.size() && header[end] >= '0' && header[end] <= '9') ++end;
-  if (end == tax + 7 || (end < header.size() && header[end] != ' ')) return "";
-  const std::string taxid = header.substr(tax + 7, end - tax - 7);
-  const size_t rep = header.rfind(" RepID=");
-  if (rep == std::string::npos || rep < end) return "";
-  const std::string id = header.substr(rep + 7);
-  const size_t under = id.rfind('_');
-  if (id.find_first_of(" \t") != std::string::npos || under == std::string::npos || under == 0) return "";
-  const std::string mnemonic = id.substr(under + 1);
-  if (mnemonic.empty() || mnemonic.size() > 5) return "";
-  for (char c : mnemonic) if (!isalnum((unsigned char)c)) return "";
-  return key == "taxid" ? taxid : mnemonic;
+  const std::string_view sv = detail::labelOfView(header, key == "taxid");
+  return std::string(sv);
 }
 
 struct Paired {
@@ -99,109 +420,466 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
   if (key != "species" && key != "taxid") throw std::runtime_error("--pair-by takes species or taxid, not " + key);
   const size_t chains = a3ms.size();
   if (chains < 2) throw std::runtime_error("--pair-by pairs a complex's chains: give one --a3m a chain");
-  std::vector<std::vector<Row>> rows(chains);
-  std::vector<std::vector<std::vector<int>>> codes(chains);
-  for (size_t c = 0; c < chains; ++c) {
-    std::set<std::string> seen;
-    for (auto& r : readRows(a3ms[c])) if (seen.insert(r.aligned).second) rows[c].push_back(r);   // step 1
-    if (rows[c].empty()) throw std::runtime_error("alignment " + std::to_string(c + 1) + " has no rows");
-    for (auto& r : rows[c]) {
-      if (r.aligned.size() != rows[c][0].aligned.size())
-        throw std::runtime_error("alignment " + std::to_string(c + 1) + ": a row of " + std::to_string(r.aligned.size()) +
-                                 " columns against its query's " + std::to_string(rows[c][0].aligned.size()));
-      std::vector<int> code;
-      for (char ch : r.aligned) code.push_back(hhblitsCode(ch));
-      codes[c].push_back(code);
+  const bool wantTaxid = (key == "taxid");
+#if LF_PAIRING_X86_AVX2
+  const bool useAvx2 = detail::pairingHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+
+  std::vector<std::vector<detail::CompactRow>> rows(chains);
+  std::vector<std::string> textArenas(chains);
+  std::vector<std::vector<uint8_t>> codes(chains);
+  std::vector<std::string> queryAligned(chains);
+  std::vector<size_t> widths(chains, 0);
+  struct RawOcc {
+    std::string_view label;
+    int row;
+  };
+  std::vector<std::vector<RawOcc>> rawOcc(chains);
+
+  // step 1
+  auto parseChain = [&](size_t c) {
+    const std::string& a3m = a3ms[c];
+    const char* base = a3m.data();
+    const size_t total = a3m.size();
+
+    detail::BijectiveAlignedSet seen;
+    seen.init(std::max<size_t>(64, total / 384));
+    rows[c].reserve(std::max<size_t>(16, total / 384));
+    rawOcc[c].reserve(std::max<size_t>(16, total / 384));
+
+    std::string alignedBuf;
+    std::vector<uint8_t> codeBuf;
+    std::string multiBuf;
+
+    bool hasRow = false;
+    const char* curHdrPtr = nullptr;
+    uint32_t curHdrLen = 0;
+    size_t curTextOff = 0;
+    uint32_t curTextLen = 0;
+    uint8_t curTextPieces = 0;
+
+    auto flushRow = [&]() {
+      if (!hasRow) return;
+      const char* txtPtr = nullptr;
+      uint32_t txtLen = 0;
+      const bool isMulti = (curTextPieces > 1);
+      if (isMulti) {
+        txtPtr = multiBuf.data();
+        txtLen = (uint32_t)multiBuf.size();
+      } else if (curTextPieces == 1) {
+        txtPtr = base + curTextOff;
+        txtLen = curTextLen;
+      }
+      if (alignedBuf.size() < txtLen) {
+        alignedBuf.resize(txtLen);
+        codeBuf.resize(txtLen);
+      }
+      char* aDst = alignedBuf.data();
+      uint8_t* cDst = codeBuf.data();
+      int8_t flags = 0;
+      const int8_t* lut = detail::PARSE_LUT.data();
+      for (uint32_t i = 0; i < txtLen; ++i) {
+        const char ch = txtPtr[i];
+        const int8_t v = lut[(unsigned char)ch];
+        if (v == -2) continue;
+        *aDst++ = ch;
+        *cDst++ = (uint8_t)(v & 31);
+        flags |= v;
+      }
+      const size_t alignedLen = (size_t)(aDst - alignedBuf.data());
+      const uint8_t hasAlias = (flags & 32) ? 1 : 0;
+      const bool hasInvalid = (flags < 0);
+      const uint64_t h = detail::hashBytes(alignedBuf.data(), alignedLen);
+      const size_t slotIdx = seen.findOrPrepare(h, alignedBuf.data(), codeBuf.data(), alignedLen,
+                                                hasAlias, hasInvalid, codes[c], widths[c]);
+      if (slotIdx == SIZE_MAX) return;
+
+      if (rows[c].empty()) {
+        widths[c] = alignedLen;
+        queryAligned[c].assign(alignedBuf.data(), alignedLen);
+        if (alignedLen > 0) {
+          const size_t estRows = std::max<size_t>(16, total / (alignedLen + 32));
+          codes[c].reserve(estRows * alignedLen);
+        }
+      } else if (alignedLen != widths[c]) {
+        throw std::runtime_error("alignment " + std::to_string(c + 1) + ": a row of " + std::to_string(alignedLen) +
+                                 " columns against its query's " + std::to_string(widths[c]));
+      }
+
+      if (hasInvalid) {
+        for (size_t i = 0; i < alignedLen; ++i) {
+          if (detail::HHBLITS_LUT[(unsigned char)alignedBuf[i]] < 0) {
+            throw std::runtime_error(std::string("an alignment column holds '") + alignedBuf[i] + "', not a residue or '-'");
+          }
+        }
+      }
+
+      const uint32_t rowIdx = (uint32_t)rows[c].size();
+      const size_t oldCodeSize = codes[c].size();
+      codes[c].resize(oldCodeSize + alignedLen);
+      if (alignedLen) std::memcpy(codes[c].data() + oldCodeSize, codeBuf.data(), alignedLen);
+      seen.commit(slotIdx, h, rowIdx, alignedBuf.data(), alignedLen, hasAlias);
+
+      detail::CompactRow cr;
+      cr.hdrPtr = curHdrPtr;
+      cr.hdrLen = curHdrLen;
+      cr.multiLine = isMulti;
+      if (isMulti) {
+        cr.textOff = textArenas[c].size();
+        cr.textLen = txtLen;
+        textArenas[c].append(txtPtr, txtLen);
+      } else {
+        cr.textOff = curTextOff;
+        cr.textLen = txtLen;
+      }
+      rows[c].push_back(cr);
+
+      if (rowIdx > 0) {
+        const std::string_view label = detail::labelOfView({curHdrPtr, curHdrLen}, wantTaxid);
+        if (!label.empty()) rawOcc[c].push_back({label, (int)rowIdx});
+      }
+    };
+
+    size_t at = 0;
+    while (at < total) {
+      const char* nl = (const char*)std::memchr(base + at, '\n', total - at);
+      size_t end = nl ? (size_t)(nl - base) : total;
+      size_t start = at;
+      at = end + 1;
+      while (end > start && (base[end - 1] == '\r' || base[end - 1] == ' ' || base[end - 1] == '\t')) --end;
+      while (start < end && (base[start] == ' ' || base[start] == '\t')) ++start;
+      if (start == end || base[start] == '#') continue;
+      if (base[start] == '>') {
+        flushRow();
+        hasRow = true;
+        curHdrPtr = base + start + 1;
+        curHdrLen = (uint32_t)(end - start - 1);
+        curTextOff = 0;
+        curTextLen = 0;
+        curTextPieces = 0;
+        multiBuf.clear();
+        continue;
+      }
+      if (!hasRow) throw std::runtime_error("an alignment has residues before its first '>' header");
+      const size_t lineOff = start;
+      const uint32_t lineLen = (uint32_t)(end - start);
+      if (curTextPieces == 0) {
+        curTextOff = lineOff;
+        curTextLen = lineLen;
+        curTextPieces = 1;
+      } else {
+        if (curTextPieces == 1) {
+          multiBuf.assign(base + curTextOff, curTextLen);
+          curTextPieces = 2;
+        }
+        multiBuf.append(base + lineOff, lineLen);
+      }
     }
+    flushRow();
+    if (rows[c].empty()) throw std::runtime_error("alignment " + std::to_string(c + 1) + " has no rows");
+  };
+
+  size_t totalInputBytes = 0;
+  for (const auto& s : a3ms) totalInputBytes += s.size();
+  const unsigned hw = std::thread::hardware_concurrency();
+  if (totalInputBytes >= 262144 && hw > 1) {
+    std::vector<std::exception_ptr> errs(chains);
+    const size_t workers = std::min<size_t>(chains, hw);
+    std::vector<std::thread> ts;
+    ts.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+      ts.emplace_back([&, w, workers]() {
+        for (size_t c = w; c < chains; c += workers) {
+          try {
+            parseChain(c);
+          } catch (...) {
+            errs[c] = std::current_exception();
+          }
+        }
+      });
+    }
+    for (auto& t : ts) t.join();
+    for (size_t c = 0; c < chains; ++c) if (errs[c]) std::rethrow_exception(errs[c]);
+  } else {
+    for (size_t c = 0; c < chains; ++c) parseChain(c);
   }
+
   bool homomer = true;
-  for (size_t c = 1; c < chains; ++c) if (rows[c][0].aligned != rows[0][0].aligned) homomer = false;
+  for (size_t c = 1; c < chains; ++c) if (queryAligned[c] != queryAligned[0]) homomer = false;
   if (homomer) throw std::runtime_error("--pair-by: every chain is the same sequence, and AlphaFold-Multimer does not pair a homomer");
 
   // steps 2-3: per label, each chain's rows by descending identity (ties in row order)
-  std::vector<std::map<std::string, std::vector<int>>> byLabel(chains);
+  struct Occ {
+    uint32_t lid;
+    int row;
+  };
+  detail::LabelTable labelTable(1024);
+  std::vector<std::vector<Occ>> occ(chains);
   for (size_t c = 0; c < chains; ++c) {
-    const auto& query = codes[c][0];
-    std::vector<int> same(rows[c].size(), 0);
-    for (size_t r = 0; r < rows[c].size(); ++r)
-      for (size_t k = 0; k < query.size(); ++k) same[r] += codes[c][r][k] == query[k];
-    for (size_t r = 1; r < rows[c].size(); ++r) {
-      std::string label = labelOf(rows[c][r].header, key);
-      if (!label.empty()) byLabel[c][label].push_back((int)r);
+    occ[c].reserve(rawOcc[c].size());
+    const bool lastChain = (c + 1 == chains);
+    for (const auto& ro : rawOcc[c]) {
+      const uint32_t lid = lastChain ? labelTable.find(ro.label) : labelTable.intern(ro.label);
+      if (lid == UINT32_MAX) continue;
+      occ[c].push_back({lid, ro.row});
     }
-    for (auto& [label, list] : byLabel[c])
-      std::stable_sort(list.begin(), list.end(), [&](int a, int b) { return same[a] > same[b]; });
+    std::vector<RawOcc>().swap(rawOcc[c]);
   }
-  std::set<std::string> labels;
-  for (auto& m : byLabel) for (auto& [label, list] : m) labels.insert(label);
-  std::map<size_t, std::vector<std::vector<int>>> bySpan;   // chains spanned -> pairs (row a chain, -1 for none)
-  bySpan[chains].push_back(std::vector<int>(chains, 0));     // the query's pair
-  for (auto& label : labels) {
-    size_t present = 0, take = SIZE_MAX;
+
+  const size_t numLabels = labelTable.views.size();
+  std::vector<uint32_t> counts(numLabels * chains, 0);
+  for (size_t c = 0; c < chains; ++c) {
+    for (const auto& o : occ[c]) ++counts[(size_t)o.lid * chains + c];
+  }
+
+  std::vector<uint32_t> validLids;
+  validLids.reserve(numLabels);
+  for (uint32_t lid = 0; lid < numLabels; ++lid) {
+    size_t present = 0;
     bool tooMany = false;
+    const uint32_t* rc = counts.data() + (size_t)lid * chains;
     for (size_t c = 0; c < chains; ++c) {
-      auto it = byLabel[c].find(label);
-      if (it == byLabel[c].end()) continue;
+      if (rc[c] == 0) continue;
       ++present;
-      take = std::min(take, it->second.size());
-      if (it->second.size() > 600) tooMany = true;
+      if (rc[c] > 600) { tooMany = true; break; }
     }
-    if (present <= 1 || tooMany) continue;
-    for (size_t i = 0; i < take; ++i) {
-      std::vector<int> pair(chains, -1);
-      for (size_t c = 0; c < chains; ++c) {
-        auto it = byLabel[c].find(label);
-        if (it != byLabel[c].end()) pair[c] = it->second[i];
+    if (present > 1 && !tooMany) validLids.push_back(lid);
+  }
+  std::sort(validLids.begin(), validLids.end(),
+            [&](uint32_t a, uint32_t b) { return labelTable.views[a] < labelTable.views[b]; });
+
+  const size_t numValid = validLids.size();
+  std::vector<uint32_t> lidToVid(numLabels, UINT32_MAX);
+  for (size_t vid = 0; vid < numValid; ++vid) lidToVid[validLids[vid]] = (uint32_t)vid;
+
+  std::vector<std::vector<uint32_t>> offsets(chains);
+  std::vector<std::vector<int>> csrRows(chains);
+  auto buildAndSortChain = [&](size_t c) {
+    struct ScoredRow {
+      int score;
+      int row;
+    };
+    std::vector<ScoredRow> sortBuf;
+    std::vector<uint32_t> cursor(numValid);
+    offsets[c].resize(numValid + 1);
+    uint32_t sum = 0;
+    for (size_t vid = 0; vid < numValid; ++vid) {
+      offsets[c][vid] = sum;
+      cursor[vid] = sum;
+      sum += counts[(size_t)validLids[vid] * chains + c];
+    }
+    offsets[c][numValid] = sum;
+    csrRows[c].resize(sum);
+    for (const auto& o : occ[c]) {
+      const uint32_t vid = lidToVid[o.lid];
+      if (vid != UINT32_MAX) csrRows[c][cursor[vid]++] = o.row;
+    }
+    std::vector<Occ>().swap(occ[c]);
+
+    const size_t width = widths[c];
+    const uint8_t* cCodes = codes[c].data();
+    for (size_t vid = 0; vid < numValid; ++vid) {
+      const uint32_t beg = offsets[c][vid];
+      const uint32_t end = offsets[c][vid + 1];
+      const uint32_t len = end - beg;
+      if (len <= 1) continue;
+      sortBuf.resize(len);
+      for (uint32_t i = 0; i < len; ++i) {
+        const int r = csrRows[c][beg + i];
+        const int sc = detail::countEqualBytes(cCodes, cCodes + (size_t)r * width, width, useAvx2);
+        sortBuf[i] = {sc, r};
       }
-      bySpan[present].push_back(pair);
+      std::sort(sortBuf.begin(), sortBuf.end(), [](const ScoredRow& a, const ScoredRow& b) {
+        return a.score != b.score ? a.score > b.score : a.row < b.row;
+      });
+      for (uint32_t i = 0; i < len; ++i) csrRows[c][beg + i] = sortBuf[i].row;
+    }
+  };
+  if (totalInputBytes >= 262144 && hw > 1) {
+    const size_t workers = std::min<size_t>(chains, hw);
+    std::vector<std::thread> ts;
+    ts.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+      ts.emplace_back([&, w, workers]() {
+        for (size_t c = w; c < chains; c += workers) buildAndSortChain(c);
+      });
+    }
+    for (auto& t : ts) t.join();
+  } else {
+    for (size_t c = 0; c < chains; ++c) buildAndSortChain(c);
+  }
+
+  std::vector<std::vector<int>> bySpan(chains + 1);   // chains spanned -> pairs (row a chain, -1 for none)
+  bySpan[chains].resize(chains, 0);                   // the query's pair
+  for (size_t vid = 0; vid < numValid; ++vid) {
+    size_t present = 0, take = 600;
+    for (size_t c = 0; c < chains; ++c) {
+      const size_t cnt = offsets[c][vid + 1] - offsets[c][vid];
+      if (cnt == 0) continue;
+      ++present;
+      if (cnt < take) take = cnt;
+    }
+    if (present <= 1 || take == 0) continue;
+    auto& bucket = bySpan[present];
+    const size_t oldSz = bucket.size();
+    bucket.resize(oldSz + take * chains, -1);
+    for (size_t c = 0; c < chains; ++c) {
+      const uint32_t beg = offsets[c][vid];
+      if (offsets[c][vid + 1] == beg) continue;
+      for (size_t i = 0; i < take; ++i) bucket[oldSz + i * chains + c] = csrRows[c][beg + i];
     }
   }
+
   // step 4: most chains first, then by |product of row numbers| (ties in the order made)
-  std::vector<std::vector<int>> pairs;
-  for (auto it = bySpan.rbegin(); it != bySpan.rend(); ++it) {
-    auto list = it->second;
-    std::vector<long long> product(list.size());
-    for (size_t i = 0; i < list.size(); ++i) {
+  size_t totalPairs = 0;
+  for (size_t s = 2; s <= chains; ++s) totalPairs += bySpan[s].size() / chains;
+  std::vector<int> uncropped;
+  uncropped.reserve(totalPairs * chains);
+  for (size_t s = chains; s >= 2; --s) {
+    const auto& list = bySpan[s];
+    const size_t n = list.size() / chains;
+    if (n == 0) continue;
+    std::vector<long long> product(n);
+    for (size_t i = 0; i < n; ++i) {
       // (numpy's int64 product and abs: a product past 2^63 wraps, as np.prod's does, and abs leaves INT64_MIN negative)
       uint64_t p = 1;
-      for (int r : list[i]) p *= (uint64_t)(int64_t)r;
+      const int* rowPtr = list.data() + i * chains;
+      for (size_t c = 0; c < chains; ++c) p *= (uint64_t)(int64_t)rowPtr[c];
       const long long v = (long long)p;
       product[i] = v < 0 && v != LLONG_MIN ? -v : v;
     }
-    std::vector<size_t> order(list.size());
+    std::vector<size_t> order(n);
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return product[a] < product[b]; });
-    for (size_t i : order) pairs.push_back(list[i]);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      return product[a] != product[b] ? product[a] < product[b] : a < b;
+    });
+    for (size_t i : order) {
+      const int* rowPtr = list.data() + i * chains;
+      uncropped.insert(uncropped.end(), rowPtr, rowPtr + chains);
+    }
   }
   // (step 5 drops the unpaired rows that repeat ANY paired row, the crop's casualties included: AlphaFold's
   // deduplicate_unpaired_sequences runs before crop_chains)
-  const std::vector<std::vector<int>> uncropped = pairs;
-  if (pairs.size() > 1024) pairs.resize(1024);      // crop_chains: MSA_CROP_SIZE / 2
+  const size_t croppedPairs = std::min(totalPairs, (size_t)1024);      // crop_chains: MSA_CROP_SIZE / 2
 
   Paired out;
-  out.pairs = pairs.size() - 1;
-  for (size_t c = 0; c < chains; ++c) {
-    const size_t width = codes[c][0].size();
-    std::string paired;
-    std::set<std::vector<int>> pairedCodes;
-    for (auto& pair : uncropped) pairedCodes.insert(pair[c] < 0 ? std::vector<int>(width, 21) : codes[c][pair[c]]);
-    size_t nonGap = 0;
-    for (auto& pair : pairs) {
-      const int r = pair[c];
-      if (r < 0) paired += ">gap\n" + std::string(width, '-') + "\n";
-      else { paired += ">" + rows[c][r].header + "\n" + rows[c][r].text + "\n"; ++nonGap; }
+  out.pairs = croppedPairs - 1;
+  out.paired.resize(chains);
+  out.unpaired.resize(chains);
+
+  auto emitChain = [&](size_t c) {
+    const size_t width = widths[c];
+    const char* a3mBase = a3ms[c].data();
+    const char* arenaBase = textArenas[c].data();
+    const uint8_t* cCodes = codes[c].data();
+    const size_t nRows = rows[c].size();
+
+    auto rowTextPtr = [&](const detail::CompactRow& cr) -> const char* {
+      return cr.multiLine ? (arenaBase + cr.textOff) : (a3mBase + cr.textOff);
+    };
+
+    std::vector<uint8_t> isPairedRow(nRows, 0);
+    detail::CodeRowSet pairedCodes;
+    pairedCodes.init(cCodes, width, totalPairs);
+    bool hasAllGapPaired = false;
+    for (size_t p = 0; p < totalPairs; ++p) {
+      const int r = uncropped[p * chains + c];
+      if (r < 0) {
+        hasAllGapPaired = true;
+      } else if (!isPairedRow[r]) {
+        isPairedRow[r] = 1;
+        pairedCodes.insertRow((uint32_t)r);
+      }
     }
+
+    size_t nonGap = 0;
+    size_t pairedBytes = 0;
+    const size_t gapRowBytes = 5 + width + 1;
+    for (size_t p = 0; p < croppedPairs; ++p) {
+      const int r = uncropped[p * chains + c];
+      if (r < 0) {
+        pairedBytes += gapRowBytes;
+      } else {
+        ++nonGap;
+        pairedBytes += 1 + rows[c][r].hdrLen + 1 + rows[c][r].textLen + 1;
+      }
+    }
+    std::string& paired = out.paired[c];
+    paired.reserve(pairedBytes);
+    std::string gapLine;
+    if (nonGap < croppedPairs) {
+      gapLine.reserve(gapRowBytes);
+      gapLine.append(">gap\n", 5);
+      gapLine.append(width, '-');
+      gapLine.push_back('\n');
+    }
+    for (size_t p = 0; p < croppedPairs; ++p) {
+      const int r = uncropped[p * chains + c];
+      if (r < 0) {
+        paired.append(gapLine);
+      } else {
+        const auto& cr = rows[c][r];
+        paired.push_back('>');
+        paired.append(cr.hdrPtr, cr.hdrLen);
+        paired.push_back('\n');
+        paired.append(rowTextPtr(cr), cr.textLen);
+        paired.push_back('\n');
+      }
+    }
+
     // step 5
     const size_t room = nonGap >= 2048 ? 0 : 2048 - nonGap;
-    std::string unpaired = ">" + rows[c][0].header + "\n" + rows[c][0].text + "\n";
-    size_t kept = 0;
-    for (size_t r = 0; r < rows[c].size() && kept < room; ++r) {
-      if (pairedCodes.count(codes[c][r])) continue;
-      unpaired += ">" + rows[c][r].header + "\n" + rows[c][r].text + "\n";
-      ++kept;
+    std::vector<size_t> keepUnpaired;
+    keepUnpaired.reserve(std::min(room, nRows));
+    size_t unpairedBytes = 1 + rows[c][0].hdrLen + 1 + rows[c][0].textLen + 1;
+    for (size_t r = 0; r < nRows && keepUnpaired.size() < room; ++r) {
+      if (isPairedRow[r]) continue;
+      const uint8_t* ptr = cCodes + r * width;
+      if (hasAllGapPaired) {
+        bool allGap = true;
+        for (size_t k = 0; k < width; ++k) {
+          if (ptr[k] != 21) { allGap = false; break; }
+        }
+        if (allGap) continue;
+      }
+      if (pairedCodes.contains(ptr)) continue;
+      keepUnpaired.push_back(r);
+      unpairedBytes += 1 + rows[c][r].hdrLen + 1 + rows[c][r].textLen + 1;
     }
-    out.paired.push_back(paired);
-    out.unpaired.push_back(unpaired);
+
+    std::string& unpaired = out.unpaired[c];
+    unpaired.reserve(unpairedBytes);
+    {
+      const auto& q = rows[c][0];
+      unpaired.push_back('>');
+      unpaired.append(q.hdrPtr, q.hdrLen);
+      unpaired.push_back('\n');
+      unpaired.append(rowTextPtr(q), q.textLen);
+      unpaired.push_back('\n');
+    }
+    for (size_t r : keepUnpaired) {
+      const auto& cr = rows[c][r];
+      unpaired.push_back('>');
+      unpaired.append(cr.hdrPtr, cr.hdrLen);
+      unpaired.push_back('\n');
+      unpaired.append(rowTextPtr(cr), cr.textLen);
+      unpaired.push_back('\n');
+    }
+  };
+  if (totalInputBytes >= 262144 && hw > 1) {
+    const size_t workers = std::min<size_t>(chains, hw);
+    std::vector<std::thread> ts;
+    ts.reserve(workers);
+    for (size_t w = 0; w < workers; ++w) {
+      ts.emplace_back([&, w, workers]() {
+        for (size_t c = w; c < chains; c += workers) emitChain(c);
+      });
+    }
+    for (auto& t : ts) t.join();
+  } else {
+    for (size_t c = 0; c < chains; ++c) emitChain(c);
   }
   return out;
 }
