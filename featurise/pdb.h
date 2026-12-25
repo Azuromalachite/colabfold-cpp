@@ -147,7 +147,8 @@ inline void appendFixedPadded8(std::string& dst, double v) {
 }
 
 inline std::string buildPdbText(const Batch& b, const float* positions, bool templateMode,
-                                const std::vector<DeclaredBond>* links, const std::vector<std::string>* ids) {
+                                const std::vector<DeclaredBond>* links, const std::vector<std::string>* ids,
+                                bool hf3TerminalOnly = false) {
   static constexpr const char* THREE_LUT[256] = {
     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
@@ -193,6 +194,27 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   const int* dispChars = b.displayAtomNameChars.data();
   const float* predMask = b.predDenseAtomMask.data();
   const int* refElem = b.refElement.data();
+  // When filtering HelixFold3 terminal atoms directly from Batch, track each polymer chain's first and last
+  // emitted residue by exact asymId and sequence position rather than wrapped PDB chain letters or 4-digit labels.
+  std::unordered_map<int, std::pair<int, int>> hf3PolymerSpan;
+  if (hf3TerminalOnly) {
+    for (int token = 0; token < b.tokens; ++token) {
+      if (componentOf[token] != nullptr) continue;
+      const size_t slotBase = (size_t)token * (size_t)dense;
+      bool hasAtom = false;
+      for (int atom = 0; atom < dense; ++atom) {
+        if (predMask[slotBase + (size_t)atom]) { hasAtom = true; break; }
+      }
+      if (!hasAtom) continue;
+      const int asym = b.asymId[token];
+      const int pos = b.residueOfToken[token] >= 0 ? b.residueOfToken[token] : token;
+      auto [it, inserted] = hf3PolymerSpan.emplace(asym, std::make_pair(pos, pos));
+      if (!inserted) {
+        if (pos < it->second.first) it->second.first = pos;
+        if (pos > it->second.second) it->second.second = pos;
+      }
+    }
+  }
   for (int token = 0; token < b.tokens; ++token) {
     const std::string* ligand = componentOf[token];
     const int residue = b.residueOfToken[token];
@@ -253,6 +275,16 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
       while (nz > na && std::isspace((unsigned char)rawName[nz - 1])) --nz;
       const char* namePtr = rawName + na;
       const size_t nameLen = nz - na;
+      if (hf3TerminalOnly && ligand == nullptr && nameLen == 3) {
+        auto it = hf3PolymerSpan.find(asym);
+        if (it != hf3PolymerSpan.end()) {
+          const int pos = residue >= 0 ? residue : token;
+          if ((std::memcmp(namePtr, "OXT", 3) == 0 && pos != it->second.second) ||
+              (std::memcmp(namePtr, "OP3", 3) == 0 && pos != it->second.first)) {
+            continue;
+          }
+        }
+      }
 
       const int element = refElem[slot];
       static const std::string DEFAULT_C = "C";
@@ -369,52 +401,65 @@ inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
 
 // the exporter's template.pdb: each atom's dense slot as its x coordinate
 inline std::string pdbTemplateText(const Batch& b, const std::vector<DeclaredBond>* links = nullptr,
-                                   const std::vector<std::string>* ids = nullptr) {
-  return pdb_detail::buildPdbText(b, nullptr, true, links, ids);
+                                   const std::vector<std::string>* ids = nullptr, bool hf3TerminalOnly = false) {
+  return pdb_detail::buildPdbText(b, nullptr, true, links, ids, hf3TerminalOnly);
 }
 
 // helixfold3's written atoms: of a template.pdb's polymer (ATOM) records, an OXT only at its chain's last residue and an
 // OP3 only at its first (colabfold-jax confidences.helixfold3_written_atoms: res_id min / max over the chain's polymer atoms)
 inline std::string hf3WrittenAtoms(const std::string& pdb) {
   auto parseResidue = [](std::string_view l) -> int {
+    const size_t avail = std::min<size_t>(8, l.size() - 22);
     const char* p = l.data() + 22;
-    const char* e = p + 4;
+    const char* e = p + avail;
     while (p < e && std::isspace((unsigned char)*p)) ++p;
     int val = 0;
     auto res = std::from_chars(p, e, val);
     if (res.ec == std::errc{}) return val;
-    return std::stoi(std::string(l.substr(22, 4)));
+    return std::stoi(std::string(l.substr(22, avail)));
   };
-  bool hasRange[256] = {};
-  int minRes[256] = {}, maxRes[256] = {};               // chain -> (first, last) polymer residue number
+  auto isTer = [](const char* line, size_t len) -> bool {
+    return len >= 3 && std::memcmp(line, "TER", 3) == 0 &&
+           (len == 3 || line[3] == ' ' || line[3] == '\r');
+  };
+  std::unordered_map<uint64_t, std::pair<int, int>> range;   // (terSegment, chainChar) -> (min, max) polymer residue
   const char* data = pdb.data();
   const size_t total = pdb.size();
+  size_t seg = 0;
   for (size_t at = 0; at < total;) {
     const void* nl = std::memchr(data + at, '\n', total - at);
     const size_t e = nl ? (size_t)((const char*)nl - data) : total;
     const size_t len = e - at;
-    if (len >= 27 && std::memcmp(data + at, "ATOM  ", 6) == 0) {
-      const unsigned char ch = (unsigned char)data[at + 21];
+    if (isTer(data + at, len)) {
+      ++seg;
+    } else if (len >= 27 && std::memcmp(data + at, "ATOM  ", 6) == 0) {
+      const uint64_t key = ((uint64_t)seg << 8) | (unsigned char)data[at + 21];
       const int r = parseResidue(std::string_view(data + at, len));
-      if (!hasRange[ch]) { hasRange[ch] = true; minRes[ch] = maxRes[ch] = r; }
-      else { if (r < minRes[ch]) minRes[ch] = r; if (r > maxRes[ch]) maxRes[ch] = r; }
+      auto [it, inserted] = range.emplace(key, std::make_pair(r, r));
+      if (!inserted) {
+        if (r < it->second.first) it->second.first = r;
+        if (r > it->second.second) it->second.second = r;
+      }
     }
     at = e + 1;
   }
   std::string out;
   out.reserve(total);
+  seg = 0;
   for (size_t at = 0; at < total;) {
     const void* nl = std::memchr(data + at, '\n', total - at);
     const size_t e = nl ? (size_t)((const char*)nl - data) : total;
     const size_t len = e - at;
     bool drop = false;
-    if (len >= 27 && std::memcmp(data + at, "ATOM  ", 6) == 0) {
+    if (isTer(data + at, len)) {
+      ++seg;
+    } else if (len >= 27 && std::memcmp(data + at, "ATOM  ", 6) == 0) {
       const char* nm = data + at + 12;
-      const unsigned char ch = (unsigned char)data[at + 21];
+      const uint64_t key = ((uint64_t)seg << 8) | (unsigned char)data[at + 21];
       if (std::memcmp(nm, " OXT", 4) == 0) {
-        drop = parseResidue(std::string_view(data + at, len)) != maxRes[ch];
+        drop = parseResidue(std::string_view(data + at, len)) != range.at(key).second;
       } else if (std::memcmp(nm, " OP3", 4) == 0) {
-        drop = parseResidue(std::string_view(data + at, len)) != minRes[ch];
+        drop = parseResidue(std::string_view(data + at, len)) != range.at(key).first;
       }
     }
     if (!drop && (!out.empty() || len > 0)) {

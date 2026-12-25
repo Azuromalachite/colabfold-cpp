@@ -1718,12 +1718,13 @@ inline Af3Export exportAf3(const Args& args) {
   // (the job's declared bonds as LINK records, as export-model.mjs passes them to toPdb)
   batch.asymId = batch.outputAsymId;
   applyOutputResidueNumbering(batch, request, numbering.output);
-  try { out.pdb = pdbTemplateText(batch, haveJob ? &request.bonds : nullptr, &out.chainIds); }
-  catch (const std::exception& e) { out.said.push_back(std::string("no PDB template (") + e.what() + "); the native writer will name residues itself"); }
   // helixfold3 predicts every polymer residue's OXT and OP3 (dropTerminalAtoms "s:all") and WRITES an OXT only at a chain's
   // last residue and an OP3 only at its first (its output label mask, helixfold/infer_scripts; colabfold-jax
-  // confidences.helixfold3_written_atoms): the template's other terminal atoms go, so neither writer emits them
-  if (dialectRow(familyName).name == "helixfold3" && !out.pdb.empty()) out.pdb = hf3WrittenAtoms(out.pdb);
+  // confidences.helixfold3_written_atoms): filter directly on Batch asymId and sequence position so 5-digit/non-monotonic
+  // residue labels and >62 wrapped PDB chain letters keep exact terminal atoms.
+  const bool hf3TerminalOnly = dialectRow(familyName).name == "helixfold3";
+  try { out.pdb = pdbTemplateText(batch, haveJob ? &request.bonds : nullptr, &out.chainIds, hf3TerminalOnly); }
+  catch (const std::exception& e) { out.said.push_back(std::string("no PDB template (") + e.what() + "); the native writer will name residues itself"); }
   for (auto& sp : batch.ligandSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   for (auto& sp : batch.modifiedSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   return out;
