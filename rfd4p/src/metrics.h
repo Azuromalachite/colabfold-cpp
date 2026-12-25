@@ -437,7 +437,7 @@ inline Values clashMetrics(const Array& a, double threshold = 1.5) {
   const char* names[] = {"intra_residue_polymer", "intra_residue_ligand", "inter_residue_polymer_polymer",
                          "inter_residue_polymer_ligand", "inter_residue_ligand_ligand"};
   if (n == 0 || !(threshold > 0.0)) {
-    const double frac = (double)0 / n;
+    const double frac = n == 0 ? (double)NAN : 0.0;
     Values out = {{"frac_atoms_clashing_1p5A", frac}};
     for (int c = 0; c < 5; ++c) out.push_back({std::string("frac_atoms_clashing_") + names[c] + "_1p5A", frac});
     return out;
@@ -485,15 +485,26 @@ inline Values clashMetrics(const Array& a, double threshold = 1.5) {
   std::vector<int64_t> cxyz((size_t)n * 3);
   std::vector<uint8_t> finiteMask(n, 0);
   bool fitsPacked = true;
+  bool anyOutOfGrid = false;
   constexpr int64_t PACK_LIM = (1LL << 20) - 2;
   constexpr int64_t PACK_BIAS = 1LL << 20;
+  // Strictly below INT64_MAX - 1 so +-1 neighbor offsets in HALF_SHELL cannot overflow int64_t.
+  constexpr double CELL_LIM = 4.5e18;
   for (int i = 0; i < n; ++i) {
     const float x = coord[(size_t)i * 3], y = coord[(size_t)i * 3 + 1], z = coord[(size_t)i * 3 + 2];
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
     finiteMask[i] = 1;
-    const int64_t cx = (int64_t)std::floor(x / threshold);
-    const int64_t cy = (int64_t)std::floor(y / threshold);
-    const int64_t cz = (int64_t)std::floor(z / threshold);
+    const double fx = std::floor((double)x / threshold);
+    const double fy = std::floor((double)y / threshold);
+    const double fz = std::floor((double)z / threshold);
+    if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz) ||
+        std::fabs(fx) > CELL_LIM || std::fabs(fy) > CELL_LIM || std::fabs(fz) > CELL_LIM) {
+      anyOutOfGrid = true;
+      continue;
+    }
+    const int64_t cx = (int64_t)fx;
+    const int64_t cy = (int64_t)fy;
+    const int64_t cz = (int64_t)fz;
     cxyz[(size_t)i * 3 + 0] = cx;
     cxyz[(size_t)i * 3 + 1] = cy;
     cxyz[(size_t)i * 3 + 2] = cz;
@@ -543,7 +554,15 @@ inline Values clashMetrics(const Array& a, double threshold = 1.5) {
   const size_t gMask = gCap - 1;
   std::vector<int> nextAtom(n, -1);
 
-  if (fitsPacked) {
+  if (anyOutOfGrid) {
+    for (int i = 0; i < n; ++i) {
+      if (!finiteMask[i]) continue;
+      for (int j = i + 1; j < n; ++j) {
+        if (!finiteMask[j]) continue;
+        checkPair(i, j);
+      }
+    }
+  } else if (fitsPacked) {
     std::vector<uint64_t> cellKeys(gCap, UINT64_MAX);
     std::vector<int> cellHeads(gCap, -1);
     std::vector<int> occupied;
