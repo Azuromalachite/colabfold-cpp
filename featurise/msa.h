@@ -477,7 +477,7 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
                              int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
                              bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
                              int pairing = -1, const std::string* expectedQuery = nullptr,   // (pairing: AF3's need_msa_pairing)
-                             bool mainMsaKeepRepeats = false) {
+                             bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false) {
   auto codeOf = [&](const std::string& aligned, int column) {
     char ch = aligned[column];
     if (columnKinds == nullptr || (*columnKinds)[column] == "protein" ||
@@ -514,6 +514,12 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
     const A3m* p = paired.ok ? &paired.a : nullptr;
     unpaired.a = pairedIntoUnpaired(unpaired.ok ? &unpaired.a : nullptr, p, chainOfColumn, columnKinds); unpaired.ok = true;
     if (profileBlock.ok) profileBlock.a = pairedIntoUnpaired(&profileBlock.a, p, chainOfColumn, columnKinds);
+  }
+  // helixfold3: each protein chain's unpaired rows deduplicated ignoring insertions (AF2's make_msa_features; colabfold-jax
+  // model_features.py dedupe_unpaired_msa), the paired block as given
+  if (dedupeUnpaired && unpaired.ok) {
+    unpaired.a = pairedIntoUnpaired(&unpaired.a, nullptr, chainOfColumn, columnKinds);
+    if (profileBlock.ok) profileBlock.a = pairedIntoUnpaired(&profileBlock.a, nullptr, chainOfColumn, columnKinds);
   }
   if (rf3ProfileMsa && paired.ok) {   // (rf3: the profile over each chain's query, paired and unpaired rows - msa-features.js)
     profileBlock.a = pairedIntoUnpaired(profileBlock.ok ? &profileBlock.a : (unpaired.ok ? &unpaired.a : nullptr), &paired.a,

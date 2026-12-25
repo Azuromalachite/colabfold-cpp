@@ -168,7 +168,8 @@ inline void clearUnknownMsa(Batch& b, const std::vector<int>& masked) {
 }
 
 inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
-                         const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found) {
+                         const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found,
+                         bool msaMode = false) {
   Entries& E = out.entries;
   // (--template-slots=N: a training entry's hits, more than the four slots a fold reads - train-of3 draws its four
   // from them a step; the divisor stays the four slots, N_TEMPLATES)
@@ -359,8 +360,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     }
   if (D.chiralCentres) addChiralCentres(E, batch);
 
-  bool fused = D.fusedDistogramBins > 0 || D.boltz2TemplateFeatures || D.rosettafold3TemplateFeatures;
-  int width = D.boltz2TemplateFeatures ? 109 : D.rosettafold3TemplateFeatures ? 66
+  bool fused = D.fusedDistogramBins > 0 || D.boltz2TemplateFeatures || D.rosettafold3TemplateFeatures || D.hf3TemplateFeatures;
+  int width = D.boltz2TemplateFeatures ? 109 : D.rosettafold3TemplateFeatures ? 66 : D.hf3TemplateFeatures ? 108
             : D.fusedDistogramBins > 0 ? D.fusedDistogramBins + 1 + 2 * D.fusedRestypes + 4 : 0;
   if ((int)slots.size() > TEMPLATES)
     throw std::runtime_error(std::to_string(slots.size()) + " template slots; every family folds with at most " + std::to_string(TEMPLATES));
@@ -410,15 +411,22 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     for (size_t k = 0; k < slots.size(); ++k) passes.push_back({1, true, k, 0, false});
     int empty = N_TEMPLATES - (int)slots.size();
     if (empty > 0 && D.templateGapWhereNoAtoms) passes.push_back({empty, false, 0, 21, false});   // (openbind0: every empty slot GAP)
+    // helixfold3: its no-MSA mode builds GAP-typed mock templates, every slot; its MSA pipeline (an alignment or a
+    // template given) pads with AF3's zero slots, every non-protein token GAP (below)
+    else if (slots.empty() && D.hf3EmptyTemplates && !msaMode) passes.push_back({empty, false, 0, 21, false});
     else if (slots.empty() && D.emptyTemplateGapAll) passes.push_back({empty, false, 0, 21, false});   // (opendde_v2: no template, all GAP)
     else if (empty > 0 && D.emptyTemplateAatype >= 0 && (slots.empty() || !D.protenixTemplateSlots)) {
       passes.push_back({1, false, 0, D.emptyTemplateAatype, false});
       if (empty > 1) passes.push_back({empty - 1, false, 0, 0, false});
     } else if (empty > 0) passes.push_back({empty, false, 0, 0, false});
   }
+  // (helixfold3's MSA mode: a real RNA, DNA or ligand token reads GAP in every slot - pipeline_aa_utils
+  // mock_msa_template_if_nonexist; colabfold-jax model_features.py empty_template_gap 'no_msa')
+  auto hf3NonProtein = [&](int t) { return (batch.isRna[t] || batch.isDna[t] || batch.isLigand[t]) && batch.seqMask[t] > 0; };
   for (size_t k = 0; k < passes.size(); ++k) {
     const Pass& p = passes[k];
     std::string q = "template." + std::to_string(k);
+    std::vector<int> passAatype;
     bool covered = !((D.templateVisibilityByCoverage || D.chaiTemplates) && !p.real && !p.mean);
     E.m(q + ".repeat", covered ? p.repeat : 0);
     if (p.real) {
@@ -437,17 +445,32 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
           for (int a = 0; a < batch.dense; ++a) if (slot.atomMask[(size_t)t * batch.dense + a] > 0) { any = true; break; }
           if (!any) aatype[t] = 21;
         }
+      if (D.hf3EmptyTemplates && msaMode) for (int t = 0; t < tokens; ++t) if (hf3NonProtein(t)) aatype[t] = 21;
+      passAatype = aatype;
       E.i(q + ".aatype", aatype);
     } else {
       std::vector<int> aatype(tokens, p.mean ? 0 : p.emptyAatype);
       for (int t : masked) if (!batch.isRna[t] && !batch.isDna[t]) aatype[t] = UNK_AATYPE;
+      if (D.hf3EmptyTemplates && msaMode) for (int t = 0; t < tokens; ++t) if (hf3NonProtein(t)) aatype[t] = 21;
+      passAatype = aatype;
       E.i(q + ".aatype", aatype);
     }
     if (fused) {
       std::vector<int> idx;
       std::vector<float> val;
       int K = 1;
-      if (p.mean) {
+      if (D.hf3TemplateFeatures) {
+        // (the slot's own restypes, as the reference reads them: after the GAP and zero padding above)
+        static const std::vector<float> none;
+        FusedRows rows = p.real ? hf3Rows(&slots[p.slot].slot, passAatype, slots[p.slot].mask, tokens) : hf3Rows(nullptr, passAatype, none, tokens);
+        if (!p.real) {    // (an empty slot reads no mask: every pair's row is its two restype columns)
+          rows.fill = [types = passAatype, tokens](int i, int j, std::vector<float>& row) {
+            if (types[j] >= 0 && types[j] < 32) row[44 + types[j]] = 1;
+            if (types[i] >= 0 && types[i] < 32) row[76 + types[i]] = 1;
+          };
+        }
+        sparseRows([&](size_t r, std::vector<float>& d) { rows.fill((int)(r / tokens), (int)(r % tokens), d); }, pairs, width, idx, val, K);
+      } else if (p.mean) {
         sparseRows([&](size_t r, std::vector<float>& d) { std::copy(meanFeatures.begin() + r * width, meanFeatures.begin() + (r + 1) * width, d.begin()); },
                    pairs, width, idx, val, K);
       } else if (p.real) {
@@ -931,6 +954,41 @@ inline Af3Export exportAf3(const Args& args) {
         if (e->asym == m.chain && e->residue == m.position && (e->atom == "CB" || e->atom == "CG")) return false;
     return m.component.code == "UNK" && typed.at(m.chain).at(m.position - 1) == 'X' && !D.unknownMasked;   // (opendde_v2 masks an X)
   }), o.modifications.end());
+  // helixfold3: what is held to colabfold-jax's featurisation is a protein, DNA or RNA chain of standard residues, an
+  // alignment, a template, and a CCD ligand. The rest of its featuriser (a modified residue's kept leaving atoms and unknown restype,
+  // MSE as atoms, the CCD UNK, a SMILES ligand's shared name, a free standard residue as one token, its chain order:
+  // protein, RNA, DNA, ligand) is not written here, so such an input is refused by name rather than featurised as AF3
+  if (dialectRow(familyName).name == "helixfold3") {
+    auto refuse = [&](const std::string& what, const std::string& fix = "") {
+      throw std::runtime_error("helixfold3 does not take " + what + " yet (that part of its featuriser is not ported)"
+                               + (fix.empty() ? "" : ": " + fix));
+    };
+    if (!o.modifications.empty()) refuse("a modified residue or base");
+    for (const auto& seq : typed) {
+      if (seq.find('X') != std::string::npos) refuse("an unknown residue (X)");
+    }
+    const auto rank = [](const std::string& kind) { return kind == "protein" ? 0 : kind == "rna" ? 1 : kind == "dna" ? 2 : 3; };
+    for (size_t c = 1; c < typed.size(); ++c) {
+      const std::string a = c - 1 < o.chainKinds.size() ? o.chainKinds[c - 1] : "protein";
+      const std::string b = c < o.chainKinds.size() ? o.chainKinds[c] : "protein";
+      if (rank(a) > rank(b)) refuse("chains out of its order", "list its protein chains, then RNA, then DNA");
+    }
+    {   // (its protein and RNA chains regrouped so identical sequences sit together, in order of first appearance)
+      std::set<std::string> seen;
+      std::string last;
+      for (size_t c = 0; c < typed.size(); ++c) {
+        const std::string kind = c < o.chainKinds.size() ? o.chainKinds[c] : "protein";
+        if (kind != "protein" && kind != "rna") continue;
+        const std::string key = kind + ":" + typed[c];
+        if (key != last && seen.count(key)) refuse("identical chains apart from each other", "list copies of a chain together");
+        seen.insert(key); last = key;
+      }
+    }
+    for (const auto& l : o.ligands) {
+      if (l.smiles) refuse("a SMILES ligand");
+      if (l.code == "MSE" || standardComponentTexts().count(l.code)) refuse("a free standard residue (" + l.code + ") as a ligand");
+    }
+  }
   // OpenFold's tokenizer atomizes both residues linked by a non-peptide/non-
   // phosphodiester bond before retaining only fully atomized token bonds.
   o.atomizedTopologyBonds = annotatedPolicy(familyBase(familyName)).atomizeLinks && !topologyCovalentBonds.empty();
@@ -1016,7 +1074,7 @@ inline Af3Export exportAf3(const Args& args) {
     }
     MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
                                  D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
-                                 D.mainMsaKeepRepeats);
+                                 D.mainMsaKeepRepeats, D.dedupeUnpairedMsa);
     o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
     o.profileMsa = rows.profileMsa; o.profileDeletionMatrix = rows.profileDeletionMatrix;
     o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;
@@ -1033,7 +1091,7 @@ inline Af3Export exportAf3(const Args& args) {
   o.modelResidueNumbers = numbering.model;
   o.ccdUnknownResidue = D.ccdUnknownResidue; o.declaredBondFeature = D.declaredBondFeature; o.chaiConformers = D.chaiConformers;
   o.protenixConformers = D.protenixConformers; o.boltz2ConformerSets = D.boltz2ConformerSets;
-  o.intellifold2Conformers = D.intellifold2Conformers;
+  o.intellifold2Conformers = D.intellifold2Conformers; o.helixfold3Conformers = D.helixfold3Conformers; o.hf3Features = D.hf3Features;
   o.ccdIdealConformers = D.ccdIdealConformers;
   o.declaredBondLeavingAtoms = D.declaredBondLeavingAtoms; o.keepLigandLeavingAtoms = D.keepLigandLeavingAtoms;
   o.dnaGapMsa = D.dnaGapMsa; o.modifiedLeavingAtEnds = D.modifiedLeavingAtEnds;
@@ -1327,12 +1385,19 @@ inline Af3Export exportAf3(const Args& args) {
     for (auto& list : jobTemplates) any = any || !list.empty();
     if (any) throw std::runtime_error("helico takes no template (its weights only ever saw empty slots); give it --contacts=");
   }
-  addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found);
+  bool msaMode = alignment.present || jobAlignment || args.has("search") || args.has("search-templates")
+                 || !args.option("template").empty() || !args.option("template-search-chains").empty();
+  for (auto& list : jobTemplates) msaMode = msaMode || !list.empty();
+  addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found, msaMode);
   // (the job's declared bonds as LINK records, as export-model.mjs passes them to toPdb)
   batch.asymId = batch.outputAsymId;
   applyOutputResidueNumbering(batch, request, numbering.output);
   try { out.pdb = pdbTemplateText(batch, haveJob ? &request.bonds : nullptr, &out.chainIds); }
   catch (const std::exception& e) { out.said.push_back(std::string("no PDB template (") + e.what() + "); the native writer will name residues itself"); }
+  // helixfold3 predicts every polymer residue's OXT and OP3 (dropTerminalAtoms "s:all") and WRITES an OXT only at a chain's
+  // last residue and an OP3 only at its first (its output label mask, helixfold/infer_scripts; colabfold-jax
+  // confidences.helixfold3_written_atoms): the template's other terminal atoms go, so neither writer emits them
+  if (dialectRow(familyName).name == "helixfold3" && !out.pdb.empty()) out.pdb = hf3WrittenAtoms(out.pdb);
   for (auto& sp : batch.ligandSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   for (auto& sp : batch.modifiedSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   return out;

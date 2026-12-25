@@ -114,7 +114,7 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.centreRefConformers = flag(r, "centreRefConformers");
   f.paddedAtomKeys = flag(r, "paddedAtomKeys");
   f.qblockAtomKeys = flag(r, "qblockAtomKeys");
-  f.dropTerminalAtoms = code(r, "dropTerminalAtoms", {{"false", 0}, {"true", 1}, {"s:nucleic", 2}, {"s:protein", 3}});
+  f.dropTerminalAtoms = code(r, "dropTerminalAtoms", {{"false", 0}, {"true", 1}, {"s:nucleic", 2}, {"s:protein", 3}, {"s:all", 4}});
   f.dedupeSelfMsa = code(r, "dedupeSelfMsa", {{"", -1}, {"false", 0}, {"true", 1}});
   f.atomizedElementNames = flag(r, "atomizedElementNames");
   f.atomizedUnknownRestype = code(r, "atomizedUnknownRestype",
@@ -184,6 +184,11 @@ inline FamilyFlags familyFlagsOf(const DialectRow& r) {
   f.protenixConformers = flag(r, "protenixConformers");
   f.boltz2ConformerSets = flag(r, "boltz2ConformerSets");
   f.intellifold2Conformers = flag(r, "intellifold2Conformers");
+  f.helixfold3Conformers = flag(r, "helixfold3Conformers");
+  f.hf3EmptyTemplates = flag(r, "hf3EmptyTemplates");
+  f.hf3Features = flag(r, "hf3Features");
+  f.hf3TemplateFeatures = flag(r, "hf3TemplateFeatures");
+  f.dedupeUnpairedMsa = flag(r, "dedupeUnpairedMsa");
   f.canonicalSmilesNames = flag(r, "canonicalSmilesNames");
   f.emptyTemplateGapAll = flag(r, "emptyTemplateGapAll");
   f.unknownMasked = flag(r, "unknownMasked");
@@ -227,7 +232,8 @@ inline bool featuriserOnlyKey(const std::string& key) {
   static const char* const only[] = {"protenixConformers", "boltz2ConformerSets", "intellifold2Conformers",
                                      "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers",
                                      "protenixDnClass", "ligandResidueRestype", "templateBoltzOffsets",
-                                     "mainMsaKeepRepeats"};
+                                     "mainMsaKeepRepeats", "helixfold3Conformers", "hf3EmptyTemplates", "hf3Features",
+                                     "dedupeUnpairedMsa", "hf3TemplateFeatures"};
   for (const char* k : only) if (key == k) return true;
   return false;
 }
