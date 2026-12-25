@@ -13,6 +13,12 @@
 //     first. A non-protein chain's rows that are all gap in its columns read its query
 // Build the alignment and profile in the shared alphabet (gap 21, RNA 22-25, both nucleic unknowns 30).
 // Export restores the distinct DNA unknown in the MSA after computing the 31-class profile.
+//
+// Nucleo's (`nucleo`: nucleo/data/msa/msa_featurizer.py, Protenix's with RNA and query-only differences) reads an
+// alignment when an RNA chain alone has one, runs FeatureAssemblyLine even with no alignment or a query-only one
+// (two identical query rows unless >= 2 distinct protein chains trigger pairing deduplication to one), and has no
+// msa_pair_as_unpair: a protein chain's paired rows go AFTER its unpaired ones, and only where no pairing applies
+// (merge_single_protein_paired_msa; its paired_msa_misfit, a paired block that does not fit the query, is dropped).
 #pragma once
 #include <algorithm>
 #include <array>
@@ -20,7 +26,9 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -743,12 +751,76 @@ inline PxFeat pxFeaturize(const PxMsa& m, const std::string& kind) {
   return f;
 }
 
+// nucleo/data/msa/msa_featurizer.py paired_msa_misfit: true when a protein paired a3m fits `query`.
+inline bool pxPairedFits(const std::string& query, const std::string& a3m) {
+  const PxMsa m = pxParse(a3m);
+  if (m.seqs.empty()) return false;
+  std::string first;
+  for (char c : m.seqs[0]) if (!(c >= 'a' && c <= 'z')) first += c;
+  if (first != query) return false;
+  for (const auto& s : m.seqs) {
+    size_t cols = 0;
+    for (char c : s) if (pxCode(c, "protein") >= 0) ++cols;
+    if (cols != query.size()) return false;
+  }
+  return true;
+}
+
+// nucleo/data/msa/msa_utils.py MSAPairingEngine.get_species_ids: UniProt or UniRef100 species id, "" for none
+inline std::string pxSpeciesId(const std::string& desc) {
+  const size_t a = desc.find_first_not_of(" \t\r\n\f\v"), z = desc.find_last_not_of(" \t\r\n\f\v");
+  if (a == std::string::npos) return "";
+  const std::string d = desc.substr(a, z - a + 1);
+  auto isAlnumUpper = [](unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); };
+  auto isDigit = [](unsigned char c) { return c >= '0' && c <= '9'; };
+  // (?:tr|sp)\|[A-Z0-9]{6,10}(?:_\d+)?\|(?:[A-Z0-9]{1,10}_)(?P<SpeciesId>[A-Z0-9]{1,5})
+  if (d.size() >= 3 && (d.compare(0, 3, "tr|") == 0 || d.compare(0, 3, "sp|") == 0)) {
+    size_t i = 3;
+    const size_t a0 = i;
+    while (i < d.size() && isAlnumUpper((unsigned char)d[i])) ++i;
+    const size_t nAcc = i - a0;
+    bool ok = nAcc >= 6 && nAcc <= 10;
+    if (ok && i < d.size() && d[i] == '_') {
+      ++i;
+      const size_t d0 = i;
+      while (i < d.size() && isDigit((unsigned char)d[i])) ++i;
+      ok = i > d0;
+    }
+    if (ok && i < d.size() && d[i] == '|') {
+      ++i;
+      const size_t n0 = i;
+      while (i < d.size() && isAlnumUpper((unsigned char)d[i])) ++i;
+      const size_t nName = i - n0;
+      if (nName >= 1 && nName <= 10 && i < d.size() && d[i] == '_') {
+        ++i;
+        const size_t s0 = i;
+        while (i < d.size() && i - s0 < 5 && isAlnumUpper((unsigned char)d[i])) ++i;
+        if (i > s0) return d.substr(s0, i - s0);
+      }
+    }
+  }
+  // ^UniRef100_[^_]+_([^_/]+)
+  if (d.compare(0, 10, "UniRef100_") == 0) {
+    size_t i = 10;
+    const size_t u0 = i;
+    while (i < d.size() && d[i] != '_') ++i;
+    if (i > u0 && i < d.size() && d[i] == '_') {
+      ++i;
+      const size_t s0 = i;
+      while (i < d.size() && d[i] != '_' && d[i] != '/') ++i;
+      if (i > s0) return d.substr(s0, i - s0);
+    }
+  }
+  return "";
+}
+
 struct PxChain { std::string sequence, kind, paired, unpaired; };
 
-// replaces the batch's MSA with Protenix's; `chains` one per fold chain (polymer chains in order). False, the batch
-// untouched, when no protein or RNA chain has an alignment
-inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
+// replaces the batch's MSA with Protenix's (`nucleo`: Nucleo's); `chains` one per fold chain (polymer chains in order).
+// False, the batch untouched, when `chains` is empty or (non-nucleo) when no protein or RNA chain has an alignment
+inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool nucleo = false) {
   const int T = b.tokens, C = (int)chains.size();
+  if (C == 0) return false;
   std::vector<detail::PxRawMsa> parsedU(C), parsedP(C);
   struct ParseTask { int c; bool isPaired; };
   std::vector<ParseTask> parseTasks;
@@ -771,20 +843,41 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
   };
   if (parseTasks.size() >= 2 && parseBytes >= (size_t)512 * 1024) detail::parallelFor(parseTasks.size(), 1, runParse);
   else runParse(0, parseTasks.size(), 0);
-  bool any = false;
-  for (int c = 0; c < C; ++c) {
-    if (chains[c].kind == "protein") {
-      if (parsedU[c].recs.size() > 1 || parsedP[c].recs.size() > 1) any = true;
-    } else if (chains[c].kind == "rna") {
-      if (parsedU[c].recs.size() > 1) any = true;
+  if (!nucleo) {
+    bool any = false;
+    for (int c = 0; c < C; ++c) {
+      if (chains[c].kind == "protein") {
+        if (parsedU[c].recs.size() > 1 || parsedP[c].recs.size() > 1) any = true;
+      } else if (chains[c].kind == "rna") {
+        if (parsedU[c].recs.size() > 1) any = true;
+      }
     }
+    if (!any) return false;
   }
-  if (!any) return false;
   bool needPairing = false;
   const std::string* firstProt = nullptr;
   for (const auto& c : chains) if (c.kind == "protein") {
     if (!firstProt) firstProt = &c.sequence;
     else if (c.sequence != *firstProt) { needPairing = true; break; }
+  }
+  std::vector<uint8_t> pairedFits((size_t)C, 1);
+  bool nucleoSpeciesPairing = false;
+  if (nucleo) {
+    for (int c = 0; c < C; ++c) {
+      const auto& ch = chains[c];
+      if (ch.kind == "protein" && !ch.paired.empty() && !pxPairedFits(ch.sequence, ch.paired)) {
+        pairedFits[(size_t)c] = 0;
+        parsedP[c].recs.clear();
+      }
+    }
+    if (needPairing) {
+      for (int c = 0; c < C && !nucleoSpeciesPairing; ++c) {
+        const auto& ch = chains[c];
+        if (ch.kind != "protein" || (int)ch.sequence.size() <= 4 || ch.paired.empty() || !pairedFits[(size_t)c]) continue;
+        const PxMsa raw = pxParse(ch.paired);
+        for (const auto& d : raw.descs) if (!pxSpeciesId(d).empty()) { nucleoSpeciesPairing = true; break; }
+      }
+    }
   }
   const int MAX = 16384, MAXP = MAX / 2;
   // Helper: check whether first non-blank non-'#' line in text starts with '>' (or text has none)
@@ -823,6 +916,7 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
     std::vector<uint8_t> ppIsAmbig, ppHasDel;
     std::vector<uint64_t> ppHash;
     std::vector<LargeIns> ppLargeIns;
+    std::vector<std::string> pairedDescs;
     std::vector<uint8_t> upKeptMsa, upKeptDel;
     int upKeptRows = 0;
     std::vector<uint32_t> profCounts;
@@ -875,27 +969,47 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
     ci.skip = !polymer || (int)ch.sequence.size() <= 4;
     const auto& lut = polymer ? fusedLutFor(ch.kind) : detail::pxFusedProtLut();
 
-    const bool usePaired = !ci.skip && needPairing && ch.kind == "protein" && !parsedP[c].recs.empty();
-    ci.ppRows = usePaired ? (int)parsedP[c].recs.size() : 1;
-    ci.ppCols = usePaired ? detail::pxCountCols(parsedP[c].view(0), lut)
-                          : detail::pxCountCols(ch.sequence, lut);
-    ci.ppStoredRows = std::min(ci.ppRows, MAXP);
+    const bool usePaired = !ci.skip && needPairing && ch.kind == "protein" && pairedFits[(size_t)c] && !parsedP[c].recs.empty();
+    PxMsa dedupPaired;
+    if (nucleoSpeciesPairing) {
+      // Nucleo deduplicates each protein chain's paired MSA before species pairing (msa_featurizer.py:926-932).
+      if (usePaired) dedupPaired = pxDedup(pxParse(ch.paired));
+      if (dedupPaired.seqs.empty()) { dedupPaired.seqs = {ch.sequence}; dedupPaired.descs = {"Original query"}; }
+      ci.pairedDescs = std::move(dedupPaired.descs);
+      ci.ppRows = (int)dedupPaired.seqs.size();
+      ci.ppCols = detail::pxCountCols(dedupPaired.seqs[0], lut);
+      ci.ppStoredRows = ci.ppRows;
+    } else {
+      ci.ppRows = usePaired ? (int)parsedP[c].recs.size() : 1;
+      ci.ppCols = usePaired ? detail::pxCountCols(parsedP[c].view(0), lut)
+                            : detail::pxCountCols(ch.sequence, lut);
+      ci.ppStoredRows = std::min(ci.ppRows, MAXP);
+    }
     if (ci.ppCols > 0 && ci.ppStoredRows > 0) {
       ci.ppMsa.resize((size_t)ci.ppStoredRows * ci.ppCols);
       ci.ppDel.resize((size_t)ci.ppStoredRows * ci.ppCols);
     }
-    if (usePaired) {
+    if (usePaired || nucleoSpeciesPairing) {
       ci.ppIsAmbig.resize((size_t)ci.ppStoredRows, 0);
       ci.ppHasDel.resize((size_t)ci.ppStoredRows, 0);
       ci.ppHash.resize((size_t)ci.ppStoredRows, 0);
     }
 
-    const bool hasPairedInUnp = !ci.skip && ch.kind == "protein" && !ch.paired.empty();
+    const bool hasPairedInUnp = !nucleo && !ci.skip && ch.kind == "protein" && !ch.paired.empty();
+    const bool nucleoMergeSingle = nucleo && !needPairing && !ci.skip && ch.kind == "protein" && pairedFits[(size_t)c] && !parsedP[c].recs.empty();
     if (hasPairedInUnp && !parsedP[c].recs.empty() && !startsWithHeaderOrEmpty(ch.unpaired)) {
       ci.spliced = true;
       ci.splicedText = ch.paired;
       if (ch.paired.back() != '\n') ci.splicedText.push_back('\n');
       ci.splicedText += ch.unpaired;
+      ci.splicedRaw = detail::pxParseRaw(ci.splicedText);
+      ci.upCols = ci.splicedRaw.recs.empty() ? detail::pxCountCols(ch.sequence, lut)
+                                             : detail::pxCountCols(ci.splicedRaw.view(0), lut);
+    } else if (nucleoMergeSingle && !parsedU[c].recs.empty() && !startsWithHeaderOrEmpty(ch.paired)) {
+      ci.spliced = true;
+      ci.splicedText = ch.unpaired;
+      if (!ch.unpaired.empty() && ch.unpaired.back() != '\n') ci.splicedText.push_back('\n');
+      ci.splicedText += ch.paired;
       ci.splicedRaw = detail::pxParseRaw(ci.splicedText);
       ci.upCols = ci.splicedRaw.recs.empty() ? detail::pxCountCols(ch.sequence, lut)
                                              : detail::pxCountCols(ci.splicedRaw.view(0), lut);
@@ -905,6 +1019,8 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
         ci.upCols = detail::pxCountCols(parsedP[c].view(0), lut);
       } else if (!parsedU[c].recs.empty()) {
         ci.upCols = detail::pxCountCols(parsedU[c].view(0), lut);
+      } else if (nucleoMergeSingle && !parsedP[c].recs.empty()) {
+        ci.upCols = detail::pxCountCols(parsedP[c].view(0), lut);
       } else {
         ci.upCols = detail::pxCountCols(ch.sequence, lut);
       }
@@ -912,7 +1028,17 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
       ci.upCols = detail::pxCountCols(ch.sequence, lut);
     }
 
-    if (usePaired) {
+    if (nucleoSpeciesPairing) {
+      for (size_t r = 0; r < (size_t)ci.ppStoredRows; ++r) {
+        uint8_t* mDst = ci.ppCols > 0 ? ci.ppMsa.data() + r * (size_t)ci.ppCols : nullptr;
+        uint8_t* dDst = ci.ppCols > 0 ? ci.ppDel.data() + r * (size_t)ci.ppCols : nullptr;
+        bool isAmb = false, hasD = false;
+        detail::pxFusedFeaturizeRow(dedupPaired.seqs[r], ci.ppCols, lut, mDst, dDst, nullptr, isAmb, hasD);
+        ci.ppIsAmbig[r] = isAmb ? 1 : 0;
+        ci.ppHasDel[r] = hasD ? 1 : 0;
+        ci.ppHash[r] = detail::hashByteSlice(mDst, (size_t)ci.ppCols);
+      }
+    } else if (usePaired) {
       std::mutex liMu;
       auto featPaired = [&](size_t lo, size_t hi, size_t) {
         std::vector<std::pair<int, int>> rowDels;
@@ -952,15 +1078,75 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
     }
   });
 
-  // 2. the paired rows as ColabFold's MMseqs2 pairing aligned them - row k of every chain one organism - not re-paired
-  // by the species in their headers; then the unpaired rows a paired row repeats dropped
+  // 2. the paired rows: for Nucleo with species-tagged paired MSAs, pair by species matching upstream
+  // MSAPairingEngine.pair_chains_by_species (msa_utils.py:296-380); otherwise ColabFold's row-aligned pairing.
+  // Then the unpaired rows a paired row repeats are dropped.
   std::vector<std::vector<int>> pairedRows(C);        // rows of pp[c] the paired block takes (-1: padding)
   for (int c = 0; c < C; ++c) {
     const int sc = srcChain[c];
     pairedRows[c].resize((size_t)info[sc].ppStoredRows);
     for (int r = 0; r < info[sc].ppStoredRows; ++r) pairedRows[c][r] = r;
   }
-  if (needPairing) {
+  if (needPairing && nucleoSpeciesPairing) {
+    const int maxPerSpecies = 600;
+    std::vector<std::map<std::string, std::vector<int>>> chainSpeciesMap((size_t)C);
+    std::vector<std::string> speciesOrder;
+    std::map<std::string, int> allSpeciesCounts, speciesMinHits;
+    for (int c = 0; c < C; ++c) {
+      const auto& descs = info[srcChain[c]].pairedDescs;
+      std::vector<std::string> ids;
+      ids.reserve(descs.size());
+      for (const auto& d : descs) ids.push_back(pxSpeciesId(d));
+      if (ids.empty() || (ids.size() == 1 && ids[0].empty())) continue;
+      auto& mp = chainSpeciesMap[(size_t)c];
+      for (int r = 0; r < (int)ids.size(); ++r) mp[ids[r]].push_back(r);
+      for (const auto& [sp, rows] : mp) {
+        if (!allSpeciesCounts.count(sp)) {
+          speciesOrder.push_back(sp);
+          allSpeciesCounts[sp] = 0;
+          speciesMinHits[sp] = maxPerSpecies;
+        }
+        allSpeciesCounts[sp] += 1;
+        speciesMinHits[sp] = std::min(speciesMinHits[sp], (int)rows.size());
+      }
+    }
+    std::map<int, std::vector<std::string>, std::greater<int>> rankedSpecies;
+    for (const auto& sp : speciesOrder) {
+      if (sp.empty() || allSpeciesCounts[sp] <= 1) continue;
+      rankedSpecies[allSpeciesCounts[sp]].push_back(sp);
+    }
+    std::vector<std::vector<int>> finalIdxs;
+    finalIdxs.push_back(std::vector<int>(C, 0));   // always keep Query
+    int currentTotal = 0;
+    for (const auto& [count, spList] : rankedSpecies) {
+      std::vector<std::vector<int>> block;
+      for (const auto& sp : spList) {
+        const int take = speciesMinHits[sp];
+        for (int k = 0; k < take; ++k) {
+          std::vector<int> row(C, -1);
+          for (int c = 0; c < C; ++c) {
+            auto it = chainSpeciesMap[(size_t)c].find(sp);
+            if (it != chainSpeciesMap[(size_t)c].end()) row[c] = it->second[k];
+          }
+          block.push_back(std::move(row));
+        }
+      }
+      std::vector<double> rank(block.size(), 0.0);
+      for (size_t i = 0; i < block.size(); ++i)
+        for (int idx : block[i]) rank[i] += std::log(std::abs((double)(float)idx) + 1e-10);
+      std::vector<size_t> order(block.size());
+      for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b2) { return rank[a] < rank[b2]; });
+      for (size_t i : order) finalIdxs.push_back(std::move(block[i]));
+      currentTotal += (int)block.size();
+      if (currentTotal >= MAXP) break;
+    }
+    if ((int)finalIdxs.size() > MAXP) finalIdxs.resize(MAXP);
+    for (int c = 0; c < C; ++c) {
+      pairedRows[c].resize(finalIdxs.size());
+      for (size_t i = 0; i < finalIdxs.size(); ++i) pairedRows[c][i] = finalIdxs[i][c];
+    }
+  } else if (needPairing) {
     int depth = 0;
     for (int c = 0; c < C; ++c) {
       const int sc = srcChain[c];
@@ -1065,11 +1251,12 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
       }
     }
 
-    const bool hasPairedInUnp = !ci.skip && ch.kind == "protein" && !ch.paired.empty();
+    const bool hasPairedInUnp = !nucleo && !ci.skip && ch.kind == "protein" && !ch.paired.empty();
+    const bool nucleoMergeSingle = nucleo && !needPairing && !ci.skip && ch.kind == "protein" && pairedFits[(size_t)c] && !parsedP[c].recs.empty();
     const bool doDedup = !ci.skip && (ch.kind == "protein" || ch.kind == "rna");
     size_t estRows = 1;
     if (ci.spliced) estRows = std::max<size_t>(1, ci.splicedRaw.recs.size());
-    else if (hasPairedInUnp) estRows = std::max<size_t>(1, parsedP[c].recs.size() + parsedU[c].recs.size());
+    else if (hasPairedInUnp || nucleoMergeSingle) estRows = std::max<size_t>(1, parsedP[c].recs.size() + parsedU[c].recs.size());
     else if (doDedup) estRows = std::max<size_t>(1, parsedU[c].recs.size());
 
     if (readsMsa(c) && L > 0 && maxUnpKeep > 0) {
@@ -1298,6 +1485,11 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
         }
       }
       processRawRange(parsedU[c], 0, parsedU[c].recs.size(), false);
+    } else if (nucleoMergeSingle && !parsedP[c].recs.empty()) {
+      // merge_single_protein_paired_msa: unpaired rows first, then paired rows after them, deduplicated.
+      dedupSet.reset((size_t)L, parsedU[c].recs.size() + parsedP[c].recs.size());
+      processRawRange(parsedU[c], 0, parsedU[c].recs.size(), false);
+      processRawRange(parsedP[c], 0, parsedP[c].recs.size(), false);
     } else {
       if (parsedU[c].recs.empty()) {
         processRawRow(ch.sequence, false, false);
@@ -1315,6 +1507,9 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains) {
   int maxU = 0;
   std::vector<int> us(C);
   for (int c = 0; c < C; ++c) { us[c] = std::max(0, std::min(info[srcChain[c]].upKeptRows, maxUnpKeep)); maxU = std::max(maxU, us[c]); }
+  // Nucleo: when <= 1 distinct protein chain (no pairing deduplication) and no protein/RNA chain contributed unpaired rows
+  // (e.g. a DNA-only job), FeatureAssemblyLine still stacks unpaired[0] (query) after paired[0] -> 2 identical query rows.
+  if (nucleo && !needPairing && maxU == 0 && maxUnpKeep > 0) maxU = 1;
   const int R = maxP + maxU;
   // each token's chain and column (the batch's polymer chains in order: asym c + 1)
   std::vector<int> chainOf(T, -1), colOf(T, -1);

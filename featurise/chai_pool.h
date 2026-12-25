@@ -396,6 +396,7 @@ inline const std::array<uint8_t, 256>& splitClassLut() {
     for (int c = 'A'; c <= 'Z'; ++c) a[c] = 1;
     a[(unsigned char)'-'] = 1;
     for (int c = 'a'; c <= 'z'; ++c) a[c] = 2;
+    a[(unsigned char)'.'] = 2;   // Stockholm/Infernal insertion-column gap marker
     return a;
   }();
   return lut;
