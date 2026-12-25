@@ -68,7 +68,7 @@ struct Config {
   vector<string> featsSeq, featsCondSeq, featsPairRepr, featsPairCond;
   int seqSepDim = 64, xtPairDistDim = 30, tEmbDim = 256, recycleDim = 1, latentZDim = 32;
   double xtPairDistMin = 0.1, xtPairDistMax = 3.0;
-  bool noiseAlignChirality = false;
+  bool noiseAlignChirality = true;
   bool noiseAlignChiralityTranslate = false;
 };
 
@@ -2023,7 +2023,7 @@ int run(int argc, char** argv) try {
     if (v->isNumber()) return v->n != 0.0;
     return fallback;
   };
-  cfg.noiseAlignChirality = cfgBool(nn, "noise_align_chirality", false);
+  cfg.noiseAlignChirality = cfgBool(nn, "noise_align_chirality", true);
   cfg.noiseAlignChiralityTranslate = cfgBool(nn, "noise_align_chirality_translate", false);
   if (const Json* rc = nn->get("recycle"); rc && rc->isObject()) {
     int gradDepth = 1;
@@ -2692,7 +2692,7 @@ int run(int argc, char** argv) try {
     encLayers = cfgInt(enc, "nlayers", 0, 0, 1024);
     encTokenDim = cfgInt(enc, "token_dim", 0, 0, 65536);
     encCondDim = cfgInt(enc, "dim_cond", 0, 0, 65536);
-    encHeads = cfgInt(enc, "nheads", 12, 1, 1024);
+    encHeads = cfgInt(enc, "nheads", 0, 0, 1024);
     encTtDim = cfgInt(enc, "token_type_emb_dim", 32, 1, 65536);
     encElDim = cfgInt(enc, "element_emb_dim", 8, 1, 65536);
     encChargeDim = cfgInt(enc, "charge_emb_dim", 16, 1, 65536);

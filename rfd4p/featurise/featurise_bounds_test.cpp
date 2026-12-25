@@ -28,7 +28,10 @@ static void expectForkExit(void (*fn)(), const char* what) {
 int main() {
   using namespace rfd4p::featurise;
 
-  // 1. Variable latent_z_dim is respected by seqFeatureDim (non-32 checkpoint variants).
+  // 1. Variable latent_z_dim is respected by seqFeatureDim (non-32 checkpoint variants),
+  //    and Config defaults preserve noiseAlignChirality == true when omitted from config.json.
+  assert(Config{}.noiseAlignChirality == true);
+  assert(Config{}.noiseAlignChiralityTranslate == false);
   assert(seqFeatureDim("xt_local_latents", 16) == 16);
   assert(seqFeatureDim("xt_local_latents", 32) == 32);
 
