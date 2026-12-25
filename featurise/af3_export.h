@@ -86,12 +86,7 @@ struct ComponentSource {
   bool rdkitBonds = false;           // boltz2: the dictionary's bonds typed by RDKit's aromaticity
   explicit ComponentSource(const Args& args) : file(args.option("ccd")), annotated(args.has("annotated-topology")) {}
   void addUserCcd(const std::string& text) {
-    std::vector<size_t> starts;
-    for (size_t at = 0; at < text.size(); at = text.find('\n', at), at = at == std::string::npos ? text.size() : at + 1)
-      if (text.compare(at, 5, "data_") == 0) starts.push_back(at);
-    // text.split(/^(?=data_)/m): the piece before the first data_ is a block too, kept only if it starts with data_
-    for (size_t i = 0; i < starts.size(); ++i) {
-      std::string block = text.substr(starts[i], (i + 1 < starts.size() ? starts[i + 1] : text.size()) - starts[i]);
+    for (const auto& block : splitCifDataBlocks(text)) {
       Component c = parseCcdComponent(block, annotated);
       user[upper(c.code)] = c;
     }
