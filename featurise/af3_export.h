@@ -687,8 +687,18 @@ inline void validateAlignment(const Alignment& alignment, const std::vector<std:
       }
       if (rows == 0) throw std::runtime_error("A3M sequence data appears before the first FASTA header");
       letters += e - s;
-      for (size_t k = s; k < e; ++k) {
-        unsigned char u = (unsigned char)data[k];
+      const char* p = data + s;
+      const char* pe = data + e;
+      while (p < pe) {
+        const char* runEnd = detail::scanValidAlignedRun(p, pe, columnKinds != nullptr);
+        const size_t runLen = (size_t)(runEnd - p);
+        if (runLen > 0) {
+          if (rows == 1) firstSeq.append(p, runLen);
+          width += runLen;
+          p = runEnd;
+          if (p == pe) break;
+        }
+        unsigned char u = (unsigned char)*p++;
         if (u >= 'a' && u <= 'z') continue;
         if (!columnKinds) {
           unsigned char to = u == 'B' ? 'D' : u == 'Z' ? 'E' : u == 'U' ? 'C' : (u == 'J' || u == 'O') ? 'X' : 0;
@@ -804,7 +814,7 @@ inline Af3Export exportAf3(const Args& args) {
                       || D.familyMsa == "protenix" || D.familyMsa == "rosettafold3"
                       || D.chaiMsaFeatures;
   std::optional<Json> jobDoc;
-  std::vector<OptText> jobUnpaired, jobPaired;
+  std::vector<std::string> jobOrigUnpaired, jobOrigPaired;
   bool jobAnyLetter = false;
   // the conformers' seed: --seed, else the job's own modelSeeds[0] (as af2_export.h takes it, and as the page draws
   // them from the fold's seed), else a fixed one - a job folded at its modelSeeds and the same job at --seed=<that> are
@@ -889,13 +899,14 @@ inline Af3Export exportAf3(const Args& args) {
           filled.push_back(list[i].present && !list[i].text.empty() ? list[i].text : ">query\n" + request.chains[i] + "\n");
         text = filled.size() == 1 ? filled[0] : mergeRowAlignedChainA3ms(filled, anyLetter);
       };
+      int jobUCount = 0, jobPCount = 0;
+      for (auto& t : job.unpaired) if (t.present && !t.text.empty()) ++jobUCount;
+      for (auto& t : job.paired) if (t.present && !t.text.empty()) ++jobPCount;
       alignment.present = true;
       alignment.blocks = true;
       for (size_t i = 0; i < request.chains.size(); ++i) {
         for (const auto* block : {&job.unpaired[i], &job.paired[i]})
           if (block->present && !block->text.empty()) validateA3mQuery(block->text, request.chains[i], request.chainKinds[i] != "protein");
-        chainUnpaired.push_back(job.unpaired[i].present ? job.unpaired[i].text : "");
-        chainPaired.push_back(job.paired[i].present ? job.paired[i].text : "");
       }
       if (D.familyMsa == "protenix") {
         for (size_t i = 0; i < request.chains.size(); ++i)
@@ -907,40 +918,50 @@ inline Af3Export exportAf3(const Args& args) {
           }
       }
       if (familyNativeMsa) {
-        for (auto& t : job.unpaired) if (t.present && !t.text.empty()) alignment.hasUnpaired = true;
-        for (auto& t : job.paired) if (t.present && !t.text.empty()) alignment.hasPaired = true;
-        jobUnpaired = job.unpaired;
-        jobPaired = job.paired;
+        alignment.hasUnpaired = jobUCount > 0;
+        alignment.hasPaired = jobPCount > 0;
         jobAnyLetter = anyLetter;
+        chainUnpaired.reserve(request.chains.size());
+        chainPaired.reserve(request.chains.size());
+        for (size_t i = 0; i < request.chains.size(); ++i) {
+          chainUnpaired.push_back(job.unpaired[i].present ? std::move(job.unpaired[i].text) : std::string());
+          chainPaired.push_back(job.paired[i].present ? std::move(job.paired[i].text) : std::string());
+        }
       } else {
         merged(job.unpaired, alignment.hasUnpaired, alignment.unpaired);
         merged(job.paired, alignment.hasPaired, alignment.paired);
+        chainUnpaired.reserve(request.chains.size());
+        chainPaired.reserve(request.chains.size());
+        for (size_t i = 0; i < request.chains.size(); ++i) {
+          chainUnpaired.push_back(job.unpaired[i].present ? std::move(job.unpaired[i].text) : std::string());
+          chainPaired.push_back(job.paired[i].present ? std::move(job.paired[i].text) : std::string());
+        }
       }
       // a pairedMsa naming UniProt species (AF3's own pipeline) is paired by species (pairA3msBySpecies)
-      if (alignment.hasPaired && job.paired.size() > 1) {
+      if (alignment.hasPaired && chainPaired.size() > 1) {
         std::vector<std::string> filled;
         std::vector<bool> pairable;
-        for (size_t i = 0; i < job.paired.size(); ++i) {
-          filled.push_back(job.paired[i].present && !job.paired[i].text.empty() ? job.paired[i].text : ">query\n" + request.chains[i] + "\n");
+        for (size_t i = 0; i < chainPaired.size(); ++i) {
+          filled.push_back(!chainPaired[i].empty() ? chainPaired[i] : ">query\n" + request.chains[i] + "\n");
           pairable.push_back(request.chainKinds[i] == "protein");
         }
         std::string bySpecies;
         std::vector<std::vector<int>> picked;
         if (pairA3msBySpecies(filled, anyLetter, pairable, bySpecies, &picked)) {
-          alignment.paired = bySpecies;
+          alignment.paired = std::move(bySpecies);
           trainingHits = !slots.empty();   // (--template-slots: a training entry)
           // (af3 and openbind0 read that block; the other families' pools read each chain's own rows)
-          if (familyBase(familyName) != "alphafold3" && D.mainMsaCap <= 0 && rowAlignBySpecies(picked, D.protenixUnpairedMsa, trainingHits, chainPaired, chainUnpaired))
+          if (familyBase(familyName) != "alphafold3" && D.mainMsaCap <= 0 &&
+              rowAlignBySpecies(picked, D.protenixUnpairedMsa, trainingHits, chainPaired, chainUnpaired,
+                                familyNativeMsa ? &jobOrigPaired : nullptr,
+                                familyNativeMsa ? &jobOrigUnpaired : nullptr))
             out.said.push_back("job: the pairedMsa hits were not row-aligned; " + std::to_string(picked.size() - 1) + " rows paired by species");
         }
       }
       for (size_t i = 0; i < request.chains.size(); ++i)
         for (size_t r = 0; r < request.chains[i].size(); ++r) msaColumnKinds.push_back(request.chainKinds[i]);
       jobAlignment = true;
-      int u = 0, p = 0;
-      for (auto& t : job.unpaired) if (t.present && !t.text.empty()) ++u;
-      for (auto& t : job.paired) if (t.present && !t.text.empty()) ++p;
-      out.said.push_back("job: inline alignments for " + std::to_string(u) + " chains (unpaired), " + std::to_string(p) + " (paired)");
+      out.said.push_back("job: inline alignments for " + std::to_string(jobUCount) + " chains (unpaired), " + std::to_string(jobPCount) + " (paired)");
     }
     if (job.hasSeed) { E.m("job.seed", job.seed); conformerSeed = jsNumber(job.seed); }
   }
@@ -1249,12 +1270,11 @@ inline Af3Export exportAf3(const Args& args) {
       o.hasUnpairedFrom = true; o.unpairedFrom = 0;
       skippedAf3Msa = true;
     } else {
-      MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
-                                   D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
-                                   D.mainMsaKeepRepeats, D.dedupeUnpairedMsa);
-      o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
-      o.profileMsa = rows.profileMsa; o.profileDeletionMatrix = rows.profileDeletionMatrix;
+      FlatMsaRows rows = af3MsaFromA3mFlat(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
+                                           D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
+                                           D.mainMsaKeepRepeats, D.dedupeUnpairedMsa);
       o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;
+      o.useFlatMsa = true; o.flatMsa = std::move(rows);
     }
   } else {
     o.hasUnpairedFrom = true; o.unpairedFrom = 0;
@@ -1349,6 +1369,7 @@ inline Af3Export exportAf3(const Args& args) {
   // (D.familyMsa: a variant's MSA is its family's - variants.h)
   bool familyMsaApplied = false;
   const bool if2Msa = D.familyMsa == "intellifold2";
+  static const std::string EMPTY_A3M;
   if ((D.familyMsa == "boltz2" || if2Msa) && alignment.present) {
     auto seqs = splitOn(sequence, ':');
     std::vector<int> lengths, ids;
@@ -1356,22 +1377,47 @@ inline Af3Export exportAf3(const Args& args) {
       if (o.msaCoversNucleic || (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein") {
         lengths.push_back((int)seqs[c].size()); ids.push_back((int)c + 1);
       }
-    std::vector<std::string> P = chainPaired, U = chainUnpaired;
-    if (U.empty()) {
+    std::vector<std::string> splitP, splitU;
+    const std::vector<std::string>* Pptr = &chainPaired;
+    const std::vector<std::string>* Uptr = &chainUnpaired;
+    if (chainUnpaired.empty()) {
       auto split = [&](const std::string& text, bool keepGapRows) {
         std::vector<std::string> per = chaiSplitMerged(text, lengths, ids, keepGapRows), out(seqs.size());
-        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = per[k];
+        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = std::move(per[k]);
         return out;
       };
-      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
+      splitU = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
                  : alignment.hasUnpaired ? alignment.unpaired : "", false);
-      P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
+      splitP = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
+      Pptr = &splitP; Uptr = &splitU;
     }
+    const auto& P = *Pptr;
+    const auto& U = *Uptr;
     std::vector<std::vector<BoltzSeq>> msas(seqs.size());
+    std::vector<size_t> activeChains;
+    size_t activeBytes = 0;
     for (size_t c = 0; c < seqs.size(); ++c) {
       const bool protein = (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein";
-      const std::string up = c < U.size() ? U[c] : "", pp = c < P.size() ? P[c] : "";
-      if (protein && (!up.empty() || !pp.empty())) msas[c] = boltzChainMsa(pp, up, if2Msa ? 16384 : 8192);
+      const std::string& up = c < U.size() ? U[c] : EMPTY_A3M;
+      const std::string& pp = c < P.size() ? P[c] : EMPTY_A3M;
+      if (protein && (!up.empty() || !pp.empty())) { activeChains.push_back(c); activeBytes += up.size() + pp.size(); }
+    }
+    const int boltzCap = if2Msa ? 16384 : 8192;
+    if (activeChains.size() >= 2 && activeBytes >= (size_t)512 * 1024) {
+      detail::parallelFor(activeChains.size(), 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t i = lo; i < hi; ++i) {
+          const size_t c = activeChains[i];
+          const std::string& up = c < U.size() ? U[c] : EMPTY_A3M;
+          const std::string& pp = c < P.size() ? P[c] : EMPTY_A3M;
+          msas[c] = boltzChainMsa(pp, up, boltzCap);
+        }
+      });
+    } else {
+      for (size_t c : activeChains) {
+        const std::string& up = c < U.size() ? U[c] : EMPTY_A3M;
+        const std::string& pp = c < P.size() ? P[c] : EMPTY_A3M;
+        msas[c] = boltzChainMsa(pp, up, boltzCap);
+      }
     }
     familyMsaApplied = applyBoltzMsa(batch, msas, if2Msa);
   }
@@ -1384,30 +1430,41 @@ inline Af3Export exportAf3(const Args& args) {
       if (o.msaCoversNucleic || (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein") {
         lengths.push_back((int)seqs[c].size()); ids.push_back((int)c + 1);
       }
-    std::vector<std::string> P = chainPaired, U = chainUnpaired;
-    if (U.empty()) {
+    std::vector<std::string> splitP, splitU;
+    bool fromChain = !chainUnpaired.empty();
+    if (!fromChain) {
       auto split = [&](const std::string& text, bool keepGapRows) {
         std::vector<std::string> per = chaiSplitMerged(text, lengths, ids, keepGapRows), out(seqs.size());
-        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = per[k];
+        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = std::move(per[k]);
         return out;
       };
-      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
+      splitU = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
                  : alignment.hasUnpaired ? alignment.unpaired : "", false);
-      P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
+      splitP = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
       // (a chain with no hit at all has only padding in the paired block, which would count in its profile as a row)
       auto queryOnly = [](const std::string& a3m) { return a3m.find("\n>") == std::string::npos; };
       std::vector<std::string> pairedHits;
-      for (size_t c = 0; c < P.size(); ++c) {
-        if (queryOnly(P[c]) || !queryOnly(U[c])) continue;
+      for (size_t c = 0; c < splitP.size(); ++c) {
+        if (queryOnly(splitP[c]) || !queryOnly(splitU[c])) continue;
         if (pairedHits.empty()) pairedHits = split(alignment.paired, false);
-        if (queryOnly(pairedHits[c])) P[c].clear();
+        if (queryOnly(pairedHits[c])) splitP[c].clear();
       }
     }
+    auto& P = fromChain ? chainPaired : splitP;
+    auto& U = fromChain ? chainUnpaired : splitU;
     std::vector<PxChain> chains;
+    chains.reserve(seqs.size());
     for (size_t c = 0; c < seqs.size(); ++c)
-      chains.push_back({seqs[c], c < o.chainKinds.size() ? o.chainKinds[c] : "protein", c < P.size() ? P[c] : "",
-                        c < U.size() ? U[c] : ""});
+      chains.push_back({seqs[c], c < o.chainKinds.size() ? o.chainKinds[c] : "protein",
+                        c < P.size() ? std::move(P[c]) : std::string(),
+                        c < U.size() ? std::move(U[c]) : std::string()});
     familyMsaApplied = applyProtenixMsa(batch, chains);
+    if (!familyMsaApplied && fromChain) {
+      for (size_t c = 0; c < chains.size(); ++c) {
+        if (c < chainPaired.size()) chainPaired[c] = std::move(chains[c].paired);
+        if (c < chainUnpaired.size()) chainUnpaired[c] = std::move(chains[c].unpaired);
+      }
+    }
   }
   // RoseTTAFold3: its own MSA rows and residue_is_paired, as atomworks builds them (rf3_pool.h)
   if (D.familyMsa == "rosettafold3" && alignment.present) {
@@ -1418,18 +1475,21 @@ inline Af3Export exportAf3(const Args& args) {
       kinds.push_back(c < o.chainKinds.size() ? o.chainKinds[c] : "protein");
       if (o.msaCoversNucleic || kinds.back() == "protein") { lengths.push_back((int)seqs[c].size()); ids.push_back((int)c + 1); }
     }
-    std::vector<std::string> P = chainPaired, U = chainUnpaired;
-    if (U.empty()) {
+    std::vector<std::string> splitP, splitU;
+    const std::vector<std::string>* Pptr = &chainPaired;
+    const std::vector<std::string>* Uptr = &chainUnpaired;
+    if (chainUnpaired.empty()) {
       auto split = [&](const std::string& text, bool keepGapRows) {
         std::vector<std::string> per = chaiSplitMerged(text, lengths, ids, keepGapRows), out(seqs.size());
-        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = per[k];
+        for (size_t k = 0; k < ids.size(); ++k) out[ids[k] - 1] = std::move(per[k]);
         return out;
       };
-      U = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
+      splitU = split(!alignment.blocks ? alignment.single : alignment.hasUnpairedProfile ? alignment.unpairedProfile
                  : alignment.hasUnpaired ? alignment.unpaired : "", false);
-      P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
+      splitP = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
+      Pptr = &splitP; Uptr = &splitU;
     }
-    familyMsaApplied = applyRf3Msa(batch, seqs, kinds, P, U, rf3ModificationKeys(o.modifications, seqs.size()));
+    familyMsaApplied = applyRf3Msa(batch, seqs, kinds, *Pptr, *Uptr, rf3ModificationKeys(o.modifications, seqs.size()));
   }
   if (D.chaiMsaFeatures) {
     bool applied = false;
@@ -1445,32 +1505,71 @@ inline Af3Export exportAf3(const Args& args) {
       }
       // each chain's own alignment (chai_pool.h): a job's own unpairedMsa, else that chain's rows out of the merged
       // alignment
-      std::vector<std::string> own = chainUnpaired;
-      if (own.empty()) {
+      std::vector<std::string> splitOwn, splitPairedOwn;
+      const std::vector<std::string>* ownPtr = &chainUnpaired;
+      if (chainUnpaired.empty()) {
         const std::string& text = !alignment.blocks ? alignment.single
           : alignment.hasUnpairedProfile ? alignment.unpairedProfile : alignment.hasUnpaired ? alignment.unpaired : alignment.paired;
         std::vector<std::string> split = chaiSplitMerged(text, lengths, ids);
         for (size_t c = 0, at = 0; c < chains.size(); ++c)
-          own.push_back(o.msaCoversNucleic || chains[c].kind == "protein" ? split[at++] : "");
+          splitOwn.push_back(o.msaCoversNucleic || chains[c].kind == "protein" ? std::move(split[at++]) : "");
+        ownPtr = &splitOwn;
       }
       // with ColabFold's paired rows (a complex's search, or a job's pairedMsa): chai-lab's own ColabFold-server route
       // (chaiServerTable: the paired rows keyed by their row, as the MMseqs2 pairing aligned them); else the a3m route
-      std::vector<std::string> pairedOwn = chainPaired;
-      if (pairedOwn.empty() && alignment.blocks && alignment.hasPaired) {
+      const std::vector<std::string>* pairedOwnPtr = &chainPaired;
+      if (chainPaired.empty() && alignment.blocks && alignment.hasPaired) {
         std::vector<std::string> split = chaiSplitMerged(alignment.paired, lengths, ids, true);
         for (size_t c = 0, at = 0; c < chains.size(); ++c)
-          pairedOwn.push_back(o.msaCoversNucleic || chains[c].kind == "protein" ? split[at++] : "");
+          splitPairedOwn.push_back(o.msaCoversNucleic || chains[c].kind == "protein" ? std::move(split[at++]) : "");
+        pairedOwnPtr = &splitPairedOwn;
       }
+      const auto& own = *ownPtr;
+      const auto& pairedOwn = *pairedOwnPtr;
+      auto hasAtLeastTwoFasta = [](const std::string& text) -> bool {
+        const char* d = text.data();
+        const size_t n = text.size();
+        int count = 0;
+        for (size_t at = 0; at < n;) {
+          const void* nl = std::memchr(d + at, '\n', n - at);
+          const size_t end = nl ? (size_t)((const char*)nl - d) : n;
+          size_t len = end - at;
+          if (len > 0 && d[at + len - 1] == '\r') --len;
+          if (len > 0 && d[at] == '>') {
+            if (++count >= 2) return true;
+          }
+          if (!nl) break;
+          at = end + 1;
+        }
+        return false;
+      };
       bool serverRoute = false;
       for (size_t c = 0; c < pairedOwn.size(); ++c)
-        if (c < chains.size() && chains[c].kind == "protein" && chaiFasta(pairedOwn[c]).size() > 1) serverRoute = true;
+        if (c < chains.size() && chains[c].kind == "protein" && hasAtLeastTwoFasta(pairedOwn[c])) { serverRoute = true; break; }
       std::vector<std::vector<ChaiTableRow>> tables(chains.size());
+      std::vector<size_t> activeChai;
+      size_t activeChaiBytes = 0;
       for (size_t c = 0; c < chains.size() && c < own.size(); ++c) {
         if (chains[c].kind != "protein") continue;
-        if (own[c].empty() && (c >= pairedOwn.size() || chaiFasta(pairedOwn[c]).size() < 2)) continue;   // (no rows of either kind)
-        if (!serverRoute) { tables[c] = chaiA3mTable(own[c]); continue; }
-        const std::string p = c < pairedOwn.size() && !pairedOwn[c].empty() ? pairedOwn[c] : ">query\n" + chains[c].sequence + "\n";
-        tables[c] = chaiServerTable(p, own[c]);
+        if (own[c].empty() && (c >= pairedOwn.size() || !hasAtLeastTwoFasta(pairedOwn[c]))) continue;   // (no rows of either kind)
+        activeChai.push_back(c);
+        activeChaiBytes += own[c].size() + (c < pairedOwn.size() ? pairedOwn[c].size() : 0);
+      }
+      auto buildChaiOne = [&](size_t c) {
+        if (!serverRoute) { tables[c] = chaiA3mTable(own[c]); return; }
+        if (c < pairedOwn.size() && !pairedOwn[c].empty()) {
+          tables[c] = chaiServerTable(pairedOwn[c], own[c]);
+        } else {
+          const std::string p = ">query\n" + chains[c].sequence + "\n";
+          tables[c] = chaiServerTable(p, own[c]);
+        }
+      };
+      if (activeChai.size() >= 2 && activeChaiBytes >= (size_t)512 * 1024) {
+        detail::parallelFor(activeChai.size(), 1, [&](size_t lo, size_t hi, size_t) {
+          for (size_t i = lo; i < hi; ++i) buildChaiOne(activeChai[i]);
+        });
+      } else {
+        for (size_t c : activeChai) buildChaiOne(c);
       }
       applied = applyChaiMsa(batch, chains, tables, o.msaCoversNucleic);
       familyMsaApplied = applied;
@@ -1485,22 +1584,21 @@ inline Af3Export exportAf3(const Args& args) {
   // the batch (e.g. a query-only or RNA-only alignment): rebuild via the exact AF3 MSA path so outputs stay byte-identical.
   if (skippedAf3Msa && !familyMsaApplied) {
     if (jobAlignment) {
-      auto materialize = [&](const std::vector<OptText>& list, bool has, std::string& text) {
+      auto materialize = [&](const std::vector<std::string>& list, bool has, std::string& text) {
         if (!has || !text.empty()) return;
         std::vector<std::string> filled;
         for (size_t i = 0; i < list.size(); ++i)
-          filled.push_back(list[i].present && !list[i].text.empty() ? list[i].text : ">query\n" + request.chains[i] + "\n");
+          filled.push_back(!list[i].empty() ? list[i] : ">query\n" + request.chains[i] + "\n");
         text = filled.size() == 1 ? filled[0] : mergeRowAlignedChainA3ms(filled, jobAnyLetter);
       };
-      materialize(jobUnpaired, alignment.hasUnpaired, alignment.unpaired);
-      materialize(jobPaired, alignment.hasPaired, alignment.paired);
+      materialize(!jobOrigUnpaired.empty() ? jobOrigUnpaired : chainUnpaired, alignment.hasUnpaired, alignment.unpaired);
+      materialize(!jobOrigPaired.empty() ? jobOrigPaired : chainPaired, alignment.hasPaired, alignment.paired);
     }
-    MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
-                                 D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
-                                 D.mainMsaKeepRepeats);
-    o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
-    o.profileMsa = rows.profileMsa; o.profileDeletionMatrix = rows.profileDeletionMatrix;
+    FlatMsaRows rows = af3MsaFromA3mFlat(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
+                                         D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
+                                         D.mainMsaKeepRepeats);
     o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;
+    o.useFlatMsa = true; o.flatMsa = std::move(rows);
     batch = featuriseProtein(sequence, o, haveJob ? &request.bonds : nullptr);
     if (affinity) cropBatch(batch, affinityCropKeep, o.paddedAtomKeys, o.qblockAtomKeys);
     if (D.chaiMsaFeatures) {
@@ -1588,7 +1686,7 @@ inline Af3Export exportAf3(const Args& args) {
   }
   const auto sequencePositions = batch.residueIndex;
   batch.residueIndex = numberedResidues(batch, numbering.model);
-  addBatch(E, batch, !D.chaiTokenEmbedding);
+  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens);
   if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
     std::vector<int> binder(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;

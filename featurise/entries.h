@@ -98,6 +98,29 @@ inline void addBonds(Entries& e, const std::string& name, const std::vector<Comp
   }
 }
 
+inline std::vector<int> packMsaCells(const Batch& b) {
+  const size_t n = b.msa.size();
+  std::vector<int> packed(n);
+  if (n == 0) return packed;
+  const int8_t* msa = b.msa.data();
+  const uint8_t* del = b.deletionMatrix.data();
+  const uint8_t* msk = b.msaMask.data();
+  const int* prd = b.msaPairedBits ? b.msaPaired.data() : nullptr;
+  auto run = [&](size_t lo, size_t hi, size_t) {
+    int* dst = packed.data();
+    if (!prd) {
+      for (size_t k = lo; k < hi; ++k)
+        dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16);
+    } else {
+      for (size_t k = lo; k < hi; ++k)
+        dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16) | (prd[k] ? (1 << 17) : 0);
+    }
+  };
+  if (n >= (size_t)512 * 1024) detail::parallelFor(n, (size_t)128 * 1024, run);
+  else run(0, n, 0);
+  return packed;
+}
+
 // featuriseProtein's returned object, walked (`withBonds` false: chai-1's `delete batch.bondMatrix`)
 inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   const std::string p = "batch.";
@@ -109,11 +132,7 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   e.m(p + "shape.queries", QUERIES); e.m(p + "shape.keys", b.keys);
   e.i(p + "aatype", b.aatype); e.t(p + "profile", b.profile); e.t(p + "deletionMean", b.deletionMean);
   {   // the MSA pool packed, an int32 a cell: code | deletion << 8 | mask << 16 (shared/af3/msa-draw.js packMsa)
-    std::vector<int> packed(b.msa.size());
-    for (size_t k = 0; k < packed.size(); ++k)
-      packed[k] = (b.msa[k] & 0xff) | ((int)b.deletionMatrix[k] << 8) | ((b.msaMask[k] != 0 ? 1 : 0) << 16)
-                | ((b.msaPairedBits && b.msaPaired[k]) ? 1 << 17 : 0);
-    e.i(p + "msaPacked", std::move(packed));
+    e.i(p + "msaPacked", packMsaCells(b));
   }
   if (b.msaPairedBits) e.m(p + "msaPairedBits", 1);   // (Boltz-2's msa_paired, bit 17 of each cell: boltz_pool.h)
   e.i(p + "residueIndex", b.residueIndex); e.i(p + "tokenIndex", b.tokenIndex); e.i(p + "asymId", b.asymId);
@@ -173,6 +192,88 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   if (!b.msaSource.empty()) e.i(p + "msaSource", b.msaSource);   // (chai1: applyChaiMsa adds these last)
   if (!b.msaPaired.empty() && !b.msaPairedBits) e.i(p + "msaPaired", b.msaPaired);   // (Boltz-2's rides in msaPacked)
   if (b.numMsa > 0) e.m(p + "numMsa", b.numMsa);                    // (af3BatchFromA3m sets it after that)
+}
+
+// Ownership-transfer twin of addBatch for exportAf3: moves large vectors that no post-addBatch stage reads
+// (msaSource, msaPaired, bondOrderMatrix, declaredBondMatrix, constraint matrices, gathers, profile, deletionMean,
+// and when !keepStructural: bondMatrix, refCharge, refSpaceUid, refAtomNameChars, tokenIndex) directly into Entries.
+inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bool keepStructural = false) {
+  const std::string p = "batch.";
+  e.t(p + "chainLengths", std::move(b.chainLengths));
+  e.m(p + "tokens", b.tokens); e.m(p + "dense", b.dense); e.m(p + "subsets", b.subsets);
+  e.m(p + "atomCount", b.atomCount); e.m(p + "sequences", b.sequences);
+  e.m(p + "pairedRows", b.pairedRows);
+  e.m(p + "shape.tokens", b.tokens); e.m(p + "shape.dense", b.dense); e.m(p + "shape.subsets", b.subsets);
+  e.m(p + "shape.queries", QUERIES); e.m(p + "shape.keys", b.keys);
+  e.i(p + "aatype", b.aatype); e.t(p + "profile", std::move(b.profile)); e.t(p + "deletionMean", std::move(b.deletionMean));
+  e.i(p + "msaPacked", packMsaCells(b));
+  if (b.msaPairedBits) e.m(p + "msaPairedBits", 1);
+  e.i(p + "residueIndex", b.residueIndex); e.i(p + "tokenIndex", b.tokenIndex); e.i(p + "asymId", b.asymId);
+  e.i(p + "entityId", b.entityId); e.i(p + "symId", b.symId); e.t(p + "seqMask", b.seqMask);
+  e.t(p + "refPos", b.refPos); e.t(p + "refMask", b.refMask); e.i(p + "refElement", b.refElement);
+  if (keepStructural) {
+    e.t(p + "refCharge", b.refCharge); e.i(p + "refAtomNameChars", b.refAtomNameChars); e.i(p + "refSpaceUid", b.refSpaceUid);
+  } else {
+    e.t(p + "refCharge", std::move(b.refCharge)); e.i(p + "refAtomNameChars", std::move(b.refAtomNameChars)); e.i(p + "refSpaceUid", std::move(b.refSpaceUid));
+  }
+  e.i(p + "displayAtomNameChars", b.displayAtomNameChars);
+  e.t(p + "predDenseAtomMask", b.predDenseAtomMask);
+  if (b.hasBonds) {
+    if (withBondMatrix) {
+      if (keepStructural) e.t(p + "bondMatrix", b.bondMatrix);
+      else e.t(p + "bondMatrix", std::move(b.bondMatrix));
+    }
+    e.t(p + "bondOrderMatrix", std::move(b.bondOrderMatrix));
+  }
+  if (!b.declaredBondMatrix.empty()) e.t(p + "declaredBondMatrix", std::move(b.declaredBondMatrix));
+  if (!b.contactConditioning.empty()) {
+    e.t(p + "contactConditioning", std::move(b.contactConditioning)); e.t(p + "contactThreshold", std::move(b.contactThreshold));
+  }
+  if (!b.contactState.empty()) e.t(p + "contactState", std::move(b.contactState));
+  if (!b.tokenDistanceRestraint.empty()) {
+    e.t(p + "tokenDistanceRestraint", std::move(b.tokenDistanceRestraint));
+    e.t(p + "tokenPairPocketRestraint", std::move(b.tokenPairPocketRestraint));
+  }
+  if (b.ligandSpans.empty()) e.empty(p + "ligandSpans");
+  for (size_t k = 0; k < b.ligandSpans.size(); ++k) {
+    const auto& s = b.ligandSpans[k];
+    std::string q = p + "ligandSpans." + std::to_string(k);
+    e.m(q + ".from", s.from); e.m(q + ".count", s.count);
+    addBonds(e, q + ".bonds", s.bonds);
+  }
+  if (b.modifiedSpans.empty()) e.empty(p + "modifiedSpans");
+  for (size_t k = 0; k < b.modifiedSpans.size(); ++k) {
+    const auto& s = b.modifiedSpans[k];
+    std::string q = p + "modifiedSpans." + std::to_string(k);
+    e.m(q + ".from", s.from); e.m(q + ".count", s.count); e.m(q + ".residue", s.residue);
+    if (s.atoms.empty()) e.empty(q + ".atoms");
+    for (size_t j = 0; j < s.atoms.size(); ++j) {
+      const auto& a = s.atoms[j];
+      std::string r = q + ".atoms." + std::to_string(j);
+      e.m(r + ".element", a.element); e.m(r + ".charge", a.charge); e.flag(r + ".leaving", a.leaving);
+      e.m(r + ".x", a.x); e.m(r + ".y", a.y); e.m(r + ".z", a.z);
+      if (a.componentSlot >= 0) e.m(r + ".componentSlot", a.componentSlot);
+    }
+    addBonds(e, q + ".bonds", s.bonds);
+    if (s.oneToken) e.flag(q + ".oneToken", true);
+    if (s.standard) e.flag(q + ".standard", true);
+  }
+  e.i(p + "residueOfToken", b.residueOfToken);
+  e.t(p + "chainOfResidue", b.chainOfResidue);
+  e.i(p + "isDna", b.isDna); e.i(p + "isRna", b.isRna); e.i(p + "isLigand", b.isLigand); e.i(p + "isModified", b.isModified);
+  addGather(e, p + "tokenAtomsToQueries", std::move(b.tokenAtomsToQueries));
+  addGather(e, p + "queriesToKeys", std::move(b.queriesToKeys));
+  addGather(e, p + "queriesToTokenAtoms", std::move(b.queriesToTokenAtoms));
+  addGather(e, p + "tokensToQueries", std::move(b.tokensToQueries));
+  addGather(e, p + "tokensToKeys", std::move(b.tokensToKeys));
+  addGather(e, p + "tokenAtomsToPseudoBeta", std::move(b.tokenAtomsToPseudoBeta));
+  e.i(p + "features.residueIndex", b.residueIndex); e.i(p + "features.tokenIndex", std::move(b.tokenIndex));
+  e.i(p + "features.asymId", b.asymId);
+  if (keepStructural) { e.i(p + "features.entityId", b.entityId); e.i(p + "features.symId", b.symId); }
+  else { e.i(p + "features.entityId", std::move(b.entityId)); e.i(p + "features.symId", std::move(b.symId)); }
+  if (!b.msaSource.empty()) e.i(p + "msaSource", std::move(b.msaSource));
+  if (!b.msaPaired.empty() && !b.msaPairedBits) e.i(p + "msaPaired", std::move(b.msaPaired));
+  if (b.numMsa > 0) e.m(p + "numMsa", b.numMsa);
 }
 
 }  // namespace lf
