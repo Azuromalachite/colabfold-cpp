@@ -1084,27 +1084,29 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   }
   if (entitySpecs.empty()) return false;
   const size_t nEnt = entitySpecs.size();
-  std::vector<std::vector<rf3_detail::RecSlice>> entityKept(nEnt);
-  auto scanOneEntity = [&](size_t ei) {
-    auto& kept = entityKept[ei];
-    kept.reserve(10000);
-    bool hadPaired = false;
-    const auto& sp = entitySpecs[ei];
-    if (!sp.paired.empty()) rf3_detail::scanA3mRecords(sp.paired, true, 10000, kept, hadPaired);
-    if (!sp.unpaired.empty() && kept.size() < 10000) rf3_detail::scanA3mRecords(sp.unpaired, false, 10000, kept, hadPaired);
-  };
-  if (nEnt >= 2 && totalSpecBytes >= (size_t)262144) {
-    detail::parallelFor(nEnt, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t ei = lo; ei < hi; ++ei) scanOneEntity(ei);
-    });
-  } else {
-    for (size_t ei = 0; ei < nEnt; ++ei) scanOneEntity(ei);
-  }
   entities.reserve(nEnt);
-  for (size_t ei = 0; ei < nEnt; ++ei) {
-    const auto& sp = entitySpecs[ei];
-    entities.push_back(rf3_detail::parseCompactEntityFromKept(sp.paired, sp.unpaired, sp.seq, sp.rna, entityKept[ei]));
-    if (!entities.back().sixDigitFast) allSixDigit = false;
+  {
+    std::vector<std::vector<rf3_detail::RecSlice>> entityKept(nEnt);
+    auto scanOneEntity = [&](size_t ei) {
+      auto& kept = entityKept[ei];
+      bool hadPaired = false;
+      const auto& sp = entitySpecs[ei];
+      if (!sp.paired.empty()) rf3_detail::scanA3mRecords(sp.paired, true, 10000, kept, hadPaired);
+      if (!sp.unpaired.empty() && kept.size() < 10000) rf3_detail::scanA3mRecords(sp.unpaired, false, 10000, kept, hadPaired);
+    };
+    if (nEnt >= 2 && totalSpecBytes >= (size_t)262144) {
+      detail::parallelFor(nEnt, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t ei = lo; ei < hi; ++ei) scanOneEntity(ei);
+      });
+    } else {
+      for (size_t ei = 0; ei < nEnt; ++ei) scanOneEntity(ei);
+    }
+    for (size_t ei = 0; ei < nEnt; ++ei) {
+      const auto& sp = entitySpecs[ei];
+      entities.push_back(rf3_detail::parseCompactEntityFromKept(sp.paired, sp.unpaired, sp.seq, sp.rna, entityKept[ei]));
+      entityKept[ei] = {};
+      if (!entities.back().sixDigitFast) allSixDigit = false;
+    }
   }
 
   const bool singleEntity = (entities.size() == 1);
