@@ -2517,7 +2517,7 @@ inline Component smilesComponent(const std::string& smiles, const std::string& c
 // rank over Chem.AddHs(Chem.MolFromSmiles(smiles)) - how Boltz-2 (parse/schema.py), IntelliFold-2 (its Boltz fork) and
 // ESMFold2 (esm's tokenize_ligand_smiles) name a SMILES ligand's atoms, where AlphaFold 3 counts each element. The names
 // are a model input (ref_atom_name_chars). A dictionary component is returned unchanged.
-inline Component canonicallyNamed(Component c) {
+inline Component canonicallyNamed(Component c, std::map<std::string, std::string>* rename = nullptr) {
   if (!c.smiles || c.smilesText.empty()) return c;
   CanonRanks r = canonicalRankAtoms(c.smilesText);
   size_t heavy = 0;
@@ -2526,7 +2526,11 @@ inline Component canonicallyNamed(Component c) {
     throw std::runtime_error("canonicallyNamed: " + c.smilesText + " has " + std::to_string(heavy) + " heavy atoms and its ranking " +
                              std::to_string(r.heavyAtomNames.size()));
   size_t k = 0;
-  for (auto& a : c.atoms) if (a.element != 1) a.name = r.heavyAtomNames[k++];
+  for (auto& a : c.atoms)
+    if (a.element != 1) {
+      if (rename) (*rename)[a.name] = r.heavyAtomNames[k];
+      a.name = r.heavyAtomNames[k++];
+    }
   return c;
 }
 

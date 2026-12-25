@@ -138,6 +138,12 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     if (const std::string base = esmfold2NoAlignmentCheckpoint(args.option("weights")); !base.empty())
       throw std::runtime_error(base + " folds from the sequence alone (it reads no alignment)");
   FeaturiseOptions o;
+  std::map<int, std::map<std::string, std::string>> smilesRenames;
+  auto canonicalSmilesLigand = [&](const std::string& smiles, const std::string& code) {
+    std::map<std::string, std::string> rename;
+    o.ligands.push_back(chem::canonicallyNamed(chem::smilesComponent(smiles, code), &rename));
+    smilesRenames[(int)o.ligands.size() - 1] = std::move(rename);
+  };
   if (haveJob) {
     for (auto& l : request.ligands) {
       if (l.kind == LigandRef::Code) o.ligands.push_back(components.get(l.code));
@@ -145,7 +151,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
         std::vector<Component> parts;
         for (auto& c : l.codes) parts.push_back(components.get(c));
         o.ligands.push_back(ligandChain(parts));
-      } else o.ligands.push_back(chem::canonicallyNamed(chem::smilesComponent(l.smiles, l.code.empty() ? "LIG" : l.code)));   // (esm names a SMILES ligand by canonical rank)
+      } else canonicalSmilesLigand(l.smiles, l.code.empty() ? "LIG" : l.code);   // (esm names a SMILES ligand by canonical rank)
     }
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
   }
@@ -156,7 +162,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (auto& s : splitNonEmpty(args.option("smiles"), '|')) {
       size_t at = std::find(seen.begin(), seen.end(), s) - seen.begin();
       if (at == seen.size()) seen.push_back(s);
-      o.ligands.push_back(chem::canonicallyNamed(chem::smilesComponent(s, ligandName(at))));   // (esm names a SMILES ligand by canonical rank)
+      canonicalSmilesLigand(s, ligandName(at));   // (esm names a SMILES ligand by canonical rank)
     }
   }
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {
@@ -164,8 +170,14 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
-  if (haveJob) o.bonds = declaredBonds;
-  if (haveJob) o.coordinationBonds = request.coordinationBonds;   // (resolved, refused like a bond, read by no feature)
+  if (haveJob) {
+    const int polymerCount = (int)splitNonEmpty(sequence, ':').size();
+    remapSmilesBondAtoms(request.bonds, polymerCount, smilesRenames);
+    remapSmilesBondAtoms(request.coordinationBonds, polymerCount, smilesRenames);
+    remapSmilesBondAtoms(declaredBonds, polymerCount, smilesRenames);
+    o.bonds = declaredBonds;
+    o.coordinationBonds = request.coordinationBonds;   // (resolved, refused like a bond, read by no feature)
+  }
   // featuriseForEsmfold2: AF3's featuriser with no terminal atoms, symmetric bonds and an atomised residue bonded in
   o.terminalAtoms = 1;
   o.symmetriseBonds = true;

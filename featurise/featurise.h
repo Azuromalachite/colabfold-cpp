@@ -64,6 +64,21 @@ struct ModifiedSpan {
   bool standard = false;    // a standard residue rf3 or openbind0 atomised for its ligand bond
 };
 
+// Remap declared bond endpoints addressing a canonically renamed SMILES ligand from AF3 element-counted names
+// (e.g. C1, O1) to the canonical-rank names (chem::canonicallyNamed) used by Boltz-2, IntelliFold-2, and ESMFold2.
+inline void remapSmilesBondAtoms(std::vector<DeclaredBond>& bonds, int polymerChains,
+                                 const std::map<int, std::map<std::string, std::string>>& renames) {
+  if (renames.empty()) return;
+  for (auto& bond : bonds)
+    for (BondEnd* end : {&bond.from, &bond.to}) {
+      if (!end->hasAtom || end->atom.empty()) continue;
+      auto it = renames.find(end->asym - polymerChains);
+      if (it == renames.end()) continue;
+      auto renamed = it->second.find(end->atom);
+      if (renamed != it->second.end()) end->atom = renamed->second;
+    }
+}
+
 struct FeaturiseOptions {
   std::vector<Component> ligands;                 // resolved components (a chain of several: ligandChain)
   struct Mod { int chain; int position; Component component; };
