@@ -1921,7 +1921,6 @@ struct ParticleGdState {
   double curVdwSkin = 0.0;                   // adaptive Verlet skin (drops when collapsed)
   double lastAvgPerCell = 0.0;               // density estimate from previous VDW build
   bool hasGrad0 = false;
-  std::vector<int> lastEvalGs;
   std::vector<Bitset64> activeBits;          // per spec index (for local potentials)
   std::vector<uint8_t> specForceFull;        // per spec index: if >25% atoms moved, bypass CSR walk & run linear scan!
   std::vector<int> specDirtySince;           // per spec index: last gs whose movedAtoms were folded into activeBits
@@ -1936,7 +1935,6 @@ struct ParticleGdState {
     grad.resize((size_t)nAtoms * 3);
     upd.resize((size_t)nAtoms * 3);
     grad0.resize((size_t)nAtoms * 3);
-    lastEvalGs.assign(nSpecs, -1);
     activeBits.resize(nSpecs);
     specForceFull.assign(nSpecs, 1);
     specDirtySince.assign(nSpecs, -1);
@@ -2441,6 +2439,15 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
       // Precompute active spec list once outside particle loop
       std::vector<int> activeSpecs;
       for (size_t i = 0; i < S; ++i) if (prm.guidance[i] != 0.0) activeSpecs.push_back((int)i);
+      // firing[gs]: the first substep that fires the same specs as gs (-1: none does)
+      std::vector<int> firing((size_t)std::max(0, o.gdSteps), -1);
+      for (int gs = 0; gs < o.gdSteps; ++gs) {
+        const auto fires = [&](int si, int g) { return g % interval[si] == 0; };
+        bool any = false;
+        for (int si : activeSpecs) any = any || fires(si, gs);
+        for (int g = 0; any && g <= gs && firing[gs] < 0; ++g)
+          if (std::all_of(activeSpecs.begin(), activeSpecs.end(), [&](int si) { return fires(si, g) == fires(si, gs); })) firing[gs] = g;
+      }
 
       if (activeSpecs.empty()) {
         for (int p = 0; p < P; ++p) std::fill(sgu[p].begin(), sgu[p].end(), 0.0);
@@ -2456,10 +2463,10 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
           if (!st.hasGrad0) {
             for (size_t i = 0; i < n3; ++i) at[i] = x0p[i] + 0.0;
           }
-          std::fill(st.lastEvalGs.begin(), st.lastEvalGs.end(), -1);
           std::fill(st.specDirtySince.begin(), st.specDirtySince.end(), -1);
           std::vector<double> coef(S, 0.0);
-          int lastMoveGs = -1;
+          std::vector<int> seen(firing.size(), -1);        // (the last substep that evaluated each set of specs)
+          int lastChange = -1;                             // (the last substep that changed upd)
           bool anyUpdNonZero = false;
 
           for (int gs = 0; gs < o.gdSteps; ++gs) {
@@ -2475,7 +2482,6 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
             if (gs == 0 && st.hasGrad0) {
               useGrad = st.grad0.data();
               for (int si : activeSpecs) {
-                st.lastEvalGs[si] = 0;
                 st.specDirtySince[si] = 0;
               }
             } else {
@@ -2486,7 +2492,6 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
                                          grad, &coef, /*fullLocal=*/true, &st, st.ws,
                                          /*cacheVerlet=*/true, o.gdSteps > 5 ? VERLET_SKIN : 0.0);
                 for (int si : activeSpecs) {
-                  st.lastEvalGs[si] = 0;
                   st.specDirtySince[si] = 0;
                 }
               } else {
@@ -2517,7 +2522,6 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
                     }
                     st.specDirtySince[si] = gs;
                   }
-                  st.lastEvalGs[si] = gs;
                 }
                 // Check if any remaining VDW step needs Verlet skin (last VDW firing needs 0 skin!)
                 const double skinNow = (gs + 5 < o.gdSteps) ? VERLET_SKIN : 0.0;
@@ -2532,12 +2536,13 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
             // Apply upd -= useGrad, update at = x0 + upd, and record exact bitwise-moved atoms!
             auto& moved = st.moveLog[gs];
             moved.clear();
-            bool movedAny = false;
+            seen[firing[gs]] = gs;
             for (int a = 0; a < nGdAtoms; ++a) {
               const int a3 = a * 3;
               const double g0 = useGrad[a3], g1 = useGrad[a3 + 1], g2 = useGrad[a3 + 2];
               if (g0 == 0.0 && g1 == 0.0 && g2 == 0.0) continue;
               const double old0 = at[a3], old1 = at[a3 + 1], old2 = at[a3 + 2];
+              lastChange = gs;                     // (a pull too small to move an atom still adds up)
               upd[a3] -= g0; upd[a3 + 1] -= g1; upd[a3 + 2] -= g2;
               const double new0 = x0p[a3] + upd[a3];
               const double new1 = x0p[a3 + 1] + upd[a3 + 1];
@@ -2548,20 +2553,15 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
                   std::memcmp(&old1, &new1, 8) != 0 ||
                   std::memcmp(&old2, &new2, 8) != 0) {
                 moved.push_back(a);
-                movedAny = true;
               }
             }
-            if (movedAny) {
-              lastMoveGs = gs;
-            } else {
-              // Exact Fixed-Point Early Exit Theorem:
-              // If every active spec has been evaluated strictly AFTER the last substep that moved any atom
-              // (with zero resulting movement), then no future gs can change `at` or `upd` by a single bit!
-              bool fixedPoint = true;
-              for (int si : activeSpecs) {
-                if (st.lastEvalGs[si] <= lastMoveGs) { fixedPoint = false; break; }
-              }
-              if (fixedPoint) break;
+            // Every set of specs still to fire was evaluated here, since upd last changed, and pulled nothing: no later substep
+            // can change upd or `at` by a bit. (A set's sum of 0 may be a balance of its specs, so a spec's turn in another set
+            // does not count.)
+            if (lastChange < gs) {
+              bool done = true;
+              for (int g = gs + 1; g < o.gdSteps && done; ++g) done = firing[g] < 0 || seen[firing[g]] > lastChange;
+              if (done) break;
             }
           }
 
