@@ -4,9 +4,11 @@
 // fetches it, into a cache (--ccd-dir=<dir>, default ~/.cache/localfold/ccd) - or, given a local CCD file
 // (--ccd=<components.cif[.gz]>, wwPDB's whole dictionary; `fetch-weights ccd` downloads it), read from that alone.
 #pragma once
+#include <cerrno>
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -899,11 +901,70 @@ inline std::string ccdCode(const std::string& code) {
   return u;
 }
 inline std::string readFile(const std::string& path) {
-  std::ifstream f(path, std::ios::binary);
+  FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) throw std::runtime_error("cannot read " + path);
-  std::stringstream s;
-  s << f.rdbuf();
-  return s.str();
+  struct FileGuard {
+    FILE* fp;
+    ~FileGuard() { if (fp) std::fclose(fp); }
+  } guard{f};
+#ifdef _WIN32
+  struct __stat64 st;
+  const bool hasStat = (_fstat64(_fileno(f), &st) == 0);
+  const bool isDir = hasStat && ((st.st_mode & _S_IFMT) == _S_IFDIR);
+  const bool isReg = hasStat && ((st.st_mode & _S_IFMT) == _S_IFREG);
+#else
+  struct stat st;
+  const bool hasStat = (::fstat(::fileno(f), &st) == 0);
+  const bool isDir = hasStat && S_ISDIR(st.st_mode);
+  const bool isReg = hasStat && S_ISREG(st.st_mode);
+#endif
+  // Match stock std::ifstream + rdbuf() on directories (POSIX fopen succeeds, read yields EISDIR -> "").
+  if (isDir) return {};
+  std::string out;
+  if (isReg && st.st_size >= 0 && (uint64_t)st.st_size <= (uint64_t)out.max_size()) {
+    const size_t sz = (size_t)st.st_size;
+    out.resize(sz);
+    size_t off = 0;
+    while (off < sz) {
+      const size_t got = std::fread(out.data() + off, 1, sz - off, f);
+      if (got == 0) {
+        if (std::ferror(f)) {
+          if (errno == EINTR) { std::clearerr(f); continue; }
+          throw std::runtime_error("cannot read " + path);
+        }
+        out.resize(off);
+        return out;
+      }
+      off += got;
+    }
+    char tail[4096];
+    for (;;) {
+      const size_t got = std::fread(tail, 1, sizeof tail, f);
+      if (got > 0) out.append(tail, got);
+      if (got < sizeof tail) {
+        if (std::ferror(f)) {
+          if (errno == EINTR) { std::clearerr(f); continue; }
+          throw std::runtime_error("cannot read " + path);
+        }
+        break;
+      }
+    }
+    return out;
+  }
+  char buf[65536];
+  for (;;) {
+    const size_t got = std::fread(buf, 1, sizeof buf, f);
+    if (got > 0) out.append(buf, got);
+    if (got < sizeof buf) {
+      if (std::ferror(f)) {
+        if (errno == EINTR) { std::clearerr(f); continue; }
+        if (errno == EISDIR) break;
+        throw std::runtime_error("cannot read " + path);
+      }
+      break;
+    }
+  }
+  return out;
 }
 // an alignment's text, its line ends '\n' (a file saved on Windows: its markers, ">101" among them, were not recognised)
 inline std::string readAlignment(const std::string& path) {
