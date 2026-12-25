@@ -661,7 +661,7 @@ inline bool tryParseA3mRaw(const std::string& text, bool anyLetter, RawA3m& out)
   return !out.recs.empty();
 }
 
-inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& out) {
+inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& out, size_t threads = 8) {
   out.seq.clear();
   out.del8.clear();
   out.delOverflow.clear();
@@ -781,7 +781,7 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
   // Parallel chunked parsing split on FASTA header lines.
   size_t maxT = (size_t)std::thread::hardware_concurrency();
   if (maxT == 0) maxT = 1;
-  if (maxT > 8) maxT = 8;
+  if (maxT > threads) maxT = threads;
   size_t nChunks = std::min(maxT, remBytes / ((size_t)4 * 1024 * 1024) + 1);
   if (nChunks < 2) {
     int extraDepth = 0;
@@ -1703,6 +1703,27 @@ inline A3m dedupeUnpairedAgainstPaired(const A3m& unpaired, const A3m* paired, c
 }
 
 namespace detail {
+// parseA3m's rows in the flat layout: what the scan falls back to for a text it does not take and parseA3m does
+inline FlatA3m flatOf(const A3m& a) {
+  FlatA3m out;
+  out.depth = a.depth;
+  out.length = a.length;
+  const size_t L = (size_t)a.length, n = (size_t)a.depth * L;
+  out.seq.reserve(n);
+  out.del8.reserve(n);
+  for (size_t r = 0; r < (size_t)a.depth; ++r) {
+    std::memcpy(out.seq.data() + r * L, a.sequences[r].data(), L);
+    for (size_t c = 0; c < L; ++c) {
+      const int d = a.deletions[r][c];
+      out.del8.data()[r * L + c] = (uint8_t)std::min(d, 255);
+      if (d >= 255) out.delOverflow.emplace_back(r * L + c, d);
+    }
+  }
+  out.seq.setSize(n);
+  out.del8.setSize(n);
+  return out;
+}
+
 inline FlatA3m copyFlatA3m(const FlatA3m& src) {
   FlatA3m out;
   out.depth = src.depth;
@@ -1786,6 +1807,8 @@ inline FlatA3m capMainMsaFlat(const FlatA3m& parsed, int cap, const std::vector<
       }
     }
   }
+  // (as capMainMsa: rows that come out as they went in are the alignment itself, an insertion inside a chain's gaps kept)
+  if (depth == parsed.depth && std::memcmp(out.seq.data(), parsed.seq.data(), total) == 0) return copyFlatA3m(parsed);
   return out;
 }
 
@@ -2012,13 +2035,11 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
     return k == 0 ? PROT_LUT[ch] : k == 1 ? RNA_LUT[ch] : DNA_LUT[ch];
   };
   struct Parsed { bool ok = false; detail::FlatA3m a; };
-  auto parse = [&](bool has, const std::string& text) {
+  auto parse = [&](bool has, const std::string& text, size_t threads = 8) {
     Parsed p;
     if (!has || detail::isBlankView(text)) return p;
-    if (!detail::tryParseA3mFlat(text, columnKinds != nullptr, p.a)) {
-      // Fall back to reference parser so invalid inputs throw exact baseline diagnostics.
-      (void)parseA3m(text, columnKinds != nullptr);
-    }
+    if (!detail::tryParseA3mFlat(text, columnKinds != nullptr, p.a, threads))
+      p.a = detail::flatOf(parseA3m(text, columnKinds != nullptr));   // (which names what is wrong with the text)
     if (columnKinds && p.a.length != (int)columnKinds->size())
       throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
     if (expectedQuery) {
@@ -2036,11 +2057,11 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
       alignment.paired.size() >= (size_t)512 * 1024 && alignment.unpaired.size() >= (size_t)512 * 1024) {
     std::exception_ptr pairedErr;
     std::thread pairedTh([&]() {
-      try { paired = parse(alignment.hasPaired, alignment.paired); }
+      try { paired = parse(alignment.hasPaired, alignment.paired, 4); }   // (four threads each: eight in all)
       catch (...) { pairedErr = std::current_exception(); }
     });
     std::exception_ptr unpErr;
-    try { unpaired = parse(alignment.hasUnpaired, alignment.unpaired); }
+    try { unpaired = parse(alignment.hasUnpaired, alignment.unpaired, 4); }
     catch (...) { unpErr = std::current_exception(); }
     pairedTh.join();
     if (pairedErr) std::rethrow_exception(pairedErr);
