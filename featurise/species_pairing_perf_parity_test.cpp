@@ -718,26 +718,72 @@ int main() {
       }
     }
     // 8. Dense-tie multimer clustering stress tests (0-ULP parity + bounded-memory fallback)
-    auto makeBipartiteA3m = [](int nAC, int nGT, int width) {
+    auto shuffledCentreOrder = [](int depth, int nCentres, double optSeed) {
+      // Exact recycle-0 centre placement from af2_export.h:340-358
+      uint32_t s32 = 0u;
+      if (std::isfinite(optSeed) && optSeed != 0.0) {
+        double m = std::fmod(std::trunc(optSeed), 4294967296.0);
+        if (m < 0.0) m += 4294967296.0;
+        s32 = (uint32_t)m;
+      }
+      const uint32_t seed = s32 ^ 0x9e3779b9u;
+      lf::Mulberry random(seed);
+      std::vector<int> remainder;
+      remainder.reserve((size_t)(depth - 1));
+      for (int i = 1; i < depth; ++i) remainder.push_back(i);
+      for (int i = (int)remainder.size() - 1; i > 0; --i) {
+        const int other = (int)std::floor(random() * (i + 1));
+        std::swap(remainder[i], remainder[other]);
+      }
+      std::vector<int> centres;
+      centres.reserve((size_t)nCentres);
+      centres.push_back(0);
+      for (int i = 0; i < nCentres - 1; ++i) centres.push_back(remainder[i]);
+      return centres;
+    };
+    auto emitA3mRows = [](const std::vector<std::string>& headers, const std::vector<std::string>& seqs) {
       std::string a3m;
-      a3m.reserve((size_t)(nAC + nGT) * (size_t)(width + 12));
-      auto emit = [&](int count, char c0, char c1, const char* pfx) {
-        for (int i = 0; i < count; ++i) {
-          a3m += '>';
-          a3m += pfx;
-          a3m += std::to_string(i);
-          a3m += '\n';
-          for (int b = 0; b < width; ++b) a3m += ((i >> b) & 1) ? c1 : c0;
-          a3m += '\n';
-        }
-      };
-      emit(nAC, 'A', 'C', "ac");
-      emit(nGT, 'G', 'T', "gt");
+      size_t bytes = 0;
+      for (size_t i = 0; i < seqs.size(); ++i) bytes += headers[i].size() + seqs[i].size() + 3;
+      a3m.reserve(bytes);
+      for (size_t i = 0; i < seqs.size(); ++i) {
+        a3m += '>';
+        a3m += headers[i];
+        a3m += '\n';
+        a3m += seqs[i];
+        a3m += '\n';
+      }
       return a3m;
     };
+    auto makeBipartiteA3m = [&](int nAC, int nGT, int width, double optSeed) {
+      const int depth = nAC + nGT;
+      const auto centres = shuffledCentreOrder(depth, nAC, optSeed);
+      std::vector<std::string> headers((size_t)depth), seqs((size_t)depth);
+      std::vector<bool> isCentre((size_t)depth, false);
+      auto pattern = [width](int idx, char c0, char c1) {
+        std::string s((size_t)width, c0);
+        for (int b = 0; b < width; ++b) s[(size_t)b] = ((idx >> b) & 1) ? c1 : c0;
+        return s;
+      };
+      for (int c = 0; c < nAC; ++c) {
+        const int row = centres[(size_t)c];
+        isCentre[(size_t)row] = true;
+        headers[(size_t)row] = "ac" + std::to_string(c);
+        seqs[(size_t)row] = pattern(c, 'A', 'C');
+      }
+      int m = 0;
+      for (int row = 0; row < depth; ++row) {
+        if (isCentre[(size_t)row]) continue;
+        headers[(size_t)row] = "gt" + std::to_string(m);
+        seqs[(size_t)row] = pattern(m, 'G', 'T');
+        ++m;
+      }
+      assert(m == nGT);
+      return emitA3mRows(headers, seqs);
+    };
     {
-      // R0, maskFraction=0, 64 centres, 1,024 members, width 10, A/C vs G/T
-      const std::string a3m = makeBipartiteA3m(64, 1024, 10);
+      // R0, maskFraction=0, 64 centres, 1,024 members, width 10, true 100% all-tie A/C vs G/T
+      const std::string a3m = makeBipartiteA3m(64, 1024, 10, 0.0);
       lf::Af2Options o;
       o.recycles = 0;
       o.maxMsa = 64;
@@ -749,8 +795,8 @@ int main() {
       ++checks;
     }
     {
-      // Guaranteed dense-tie fallback trigger: 508 A/C + 2,048 G/T, width 11
-      const std::string a3m = makeBipartiteA3m(508, 2048, 11);
+      // Guaranteed dense-tie fallback trigger: 508 A/C centres + 2,048 G/T members, width 11
+      const std::string a3m = makeBipartiteA3m(508, 2048, 11, 0.0);
       lf::Af2Options o;
       o.recycles = 0;
       o.maxMsa = 508;
@@ -763,7 +809,7 @@ int main() {
     }
     {
       // Large dense-tie check: 508 centres x 16,384 members, width 14
-      const std::string a3m = makeBipartiteA3m(508, 16384, 14);
+      const std::string a3m = makeBipartiteA3m(508, 16384, 14, 0.0);
       lf::Af2Options o;
       o.recycles = 0;
       o.maxMsa = 508;
@@ -777,6 +823,48 @@ int main() {
       assert(F.passes.size() == 1 && F.passes[0].centres == 508);
       for (float v : F.passes[0].msaFeat) assert(std::isfinite(v));
       std::printf("af2_dense_tie_508x16384: passed in %.1f ms\n", denseMs);
+      ++checks;
+    }
+    {
+      // Mixed unequal, non-power-of-two tie-count dense-tie test:
+      // 7 centres x 1,024 members, width 11, seed=0, R0, maskFraction=0:
+      // - 3 centres start with 'D', 4 centres start with 'E' (all 7 have unique 10-bit A/C suffixes)
+      // - 256 members start with 'D' -> score 1 on first 3 centres (3-way tie, weight 1/3)
+      // - 768 members start with 'F' -> score 0 on all 7 centres (7-way tie, weight 1/7)
+      // Total extra ties = 256*2 + 768*6 = 5,120 > aggregate cap (<= 4,100), triggering denseTies.
+      const int nCentres = 7, nMembers = 1024, depth = nCentres + nMembers, suffixWidth = 10;
+      const auto centres = shuffledCentreOrder(depth, nCentres, 0.0);
+      std::vector<std::string> headers((size_t)depth), seqs((size_t)depth);
+      std::vector<bool> isCentre((size_t)depth, false);
+      auto patternWithLead = [suffixWidth](char lead, int idx, char c0, char c1) {
+        std::string s((size_t)(suffixWidth + 1), c0);
+        s[0] = lead;
+        for (int b = 0; b < suffixWidth; ++b) s[(size_t)(b + 1)] = ((idx >> b) & 1) ? c1 : c0;
+        return s;
+      };
+      for (int c = 0; c < nCentres; ++c) {
+        const int row = centres[(size_t)c];
+        isCentre[(size_t)row] = true;
+        headers[(size_t)row] = "c" + std::to_string(c);
+        seqs[(size_t)row] = patternWithLead(c < 3 ? 'D' : 'E', c, 'A', 'C');
+      }
+      int m = 0;
+      for (int row = 0; row < depth; ++row) {
+        if (isCentre[(size_t)row]) continue;
+        headers[(size_t)row] = "m" + std::to_string(m);
+        seqs[(size_t)row] = patternWithLead(m < 256 ? 'D' : 'F', m, 'G', 'T');
+        ++m;
+      }
+      assert(m == nMembers);
+      const std::string a3m = emitA3mRows(headers, seqs);
+      lf::Af2Options o;
+      o.recycles = 0;
+      o.maxMsa = 7;
+      o.maxExtra = 0;
+      o.seed = 0;
+      o.maskFraction = 0.0;
+      o.multimerClustering = true;
+      checkAf2Exact(a3m, o, "af2_dense_tie_mixed_7x1024");
       ++checks;
     }
   }
