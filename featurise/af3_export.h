@@ -1085,13 +1085,20 @@ inline Af3Export exportAf3(const Args& args) {
   FeaturiseOptions o;
   if (D.atomizeLigandBonded) o.chainIds = out.chainIds;
   std::string kinds = args.option("kinds");
+  std::map<int, std::map<std::string, std::string>> smilesRenames;
   auto smilesLigand = [&](std::string smiles, const std::string& code) {
     if ((int)(allChains.size() + o.ligands.size()) + 1 == affinityAsym) {
       const std::string written = smiles;
       smiles = chem::standardisedSmiles(smiles);
       if (smiles != written) out.said.push_back("affinity: the binder standardised as Boltz-2 does, " + written + " -> " + smiles);
     }
-    o.ligands.push_back(D.canonicalSmilesNames ? chem::canonicallyNamed(chem::smilesComponent(smiles, code)) : chem::smilesComponent(smiles, code));
+    if (D.canonicalSmilesNames) {
+      std::map<std::string, std::string> rename;
+      o.ligands.push_back(chem::canonicallyNamed(chem::smilesComponent(smiles, code), &rename));
+      smilesRenames[(int)o.ligands.size() - 1] = std::move(rename);
+    } else {
+      o.ligands.push_back(chem::smilesComponent(smiles, code));
+    }
   };
   if (haveJob) {
     for (auto& l : request.ligands) {
@@ -1108,6 +1115,9 @@ inline Af3Export exportAf3(const Args& args) {
     std::string k;
     for (size_t i = 0; i < request.chainKinds.size(); ++i) k += (i ? "," : "") + request.chainKinds[i];
     kinds = k;
+    const int polymerCount = (int)splitNonEmpty(sequence, ':').size();
+    remapSmilesBondAtoms(request.bonds, polymerCount, smilesRenames);
+    remapSmilesBondAtoms(request.coordinationBonds, polymerCount, smilesRenames);
     o.bonds = request.bonds;
     o.coordinationBonds = request.coordinationBonds;
   }
