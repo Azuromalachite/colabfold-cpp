@@ -59,17 +59,31 @@ inline void dumpStringInto(const std::string& s, std::string& out) {
   out.push_back('"');
   const char* d = s.data();
   const size_t n = s.size();
-  size_t seg = 0;
-  for (size_t i = 0; i < n; ++i) {
-    unsigned char c = (unsigned char)d[i];
-    if (c == '"' || c == '\\' || c < 32) {
-      if (i > seg) out.append(d + seg, i - seg);
-      if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back((char)c); }
-      else { char b[7]; std::snprintf(b, sizeof b, "\\u%04x", c); out.append(b, 6); }
-      seg = i + 1;
+  size_t i = 0;
+  while (i < n) {
+    const size_t first = i;
+    i = JsonReader::scanPlainString<true>(d, i, n);
+    if (i > first) out.append(d + first, i - first);
+    if (i == n) break;
+    unsigned c = (unsigned char)d[i++];
+    if (c == '"' || c == '\\') {
+      out.push_back('\\'); out.push_back((char)c);
+      continue;
     }
+    if (c == 0xed) {
+      // JsonReader preserves unpaired surrogate escapes as three internal bytes.
+      // Leave valid UTF-8 (ED 80..9F xx) intact.
+      if (n - i < 2 || ((unsigned char)d[i] & 0xe0) != 0xa0 || ((unsigned char)d[i + 1] & 0xc0) != 0x80) {
+        out.push_back((char)c);
+        continue;
+      }
+      c = 0xd000u | (((unsigned char)d[i] & 0x3fu) << 6) | ((unsigned char)d[i + 1] & 0x3fu);
+      i += 2;
+    }
+    static constexpr char hex[] = "0123456789abcdef";
+    const char escape[] = {'\\', 'u', hex[c >> 12], hex[(c >> 8) & 15], hex[(c >> 4) & 15], hex[c & 15]};
+    out.append(escape, sizeof escape);
   }
-  if (n > seg) out.append(d + seg, n - seg);
   out.push_back('"');
 }
 inline void dumpInto(const Json& j, std::string& out) {
@@ -112,7 +126,8 @@ inline std::string dump(const Json& j) {
 }
 inline std::string read(const fs::path& path) {
   std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("Cannot read " + path.string());
+  // Opening a directory can succeed and yield zero bytes, just like an empty file.
+  std::error_code ec; if (!f || fs::is_directory(path, ec)) throw std::runtime_error("Cannot read " + path.string());
   std::ostringstream out; out << f.rdbuf();
   if (f.bad()) throw std::runtime_error("Failed reading " + path.string());
   const auto bytes = out.str();
@@ -150,6 +165,7 @@ inline Block cif(const std::string& text) {
   while (i < tokens.size()) {
     const auto& t = tokens[i++];
     if (!t.quoted && t.value.rfind("data_", 0) == 0) { ++blocks; continue; }
+    if (!blocks) throw std::runtime_error("Expected a CIF data block before " + t.value);
     if (!t.quoted && t.value == "loop_") {
       size_t width = 0;
       while (i < tokens.size() && !tokens[i].quoted && tokens[i].value.rfind("_", 0) == 0) {

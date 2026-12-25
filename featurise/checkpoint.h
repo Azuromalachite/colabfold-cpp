@@ -25,7 +25,7 @@ inline std::string checkpointPath(const std::string& dir) {
   if (found.size() > 1) {
     std::ifstream src(dir + "/.source");
     std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
-    while (!url.empty() && (url.back() == '\n' || url.back() == ' ')) url.pop_back();
+    while (!url.empty() && (url.back() == '\n' || url.back() == '\r' || url.back() == ' ')) url.pop_back();
     const std::string named = url.substr(url.rfind('/') + 1);
     for (const std::string& n : found) if (n == named) { found = {n}; break; }
   }
