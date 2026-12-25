@@ -412,7 +412,8 @@ inline std::pair<double, double> cisTrans(double l1, double l2, double l3, doubl
 }
 }  // namespace tier2
 
-inline LigandTables ligandTables(const Features& F, const CcdReader& ccd) {
+inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
+                                 const std::map<std::string, std::string>* userCcd = nullptr) {
   using namespace tier2;
   LigandTables out;
   const auto& names = F.names;
@@ -422,7 +423,7 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd) {
     while (hi < (int)names.size() && F.residueIdx[hi] == F.residueIdx[lo] && F.atomAsym[hi] == F.atomAsym[lo]) ++hi;
     auto code = F.molType[lo] == NONPOLYMER ? F.ligandCcd.find(F.atomAsym[lo]) : F.ligandCcd.end();
     if (code != F.ligandCcd.end()) {
-      Comp c = component(componentText(ccd, code->second));
+      Comp c = component(componentText(ccd, code->second, userCcd));
       std::map<std::string, int> where;
       for (int k = lo; k < hi; ++k) where[trimWs(names[k])] = k;
       std::map<int, int> map;
@@ -560,7 +561,8 @@ struct SteeringTables {
   std::map<std::string, std::vector<double>> doubles;   // the references, which the JavaScript keeps as doubles
 };
 
-inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, const CcdReader* ccd, double sigmaTolerance = 10.0) {
+inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, const CcdReader* ccd, double sigmaTolerance = 10.0,
+                                     const std::map<std::string, std::string>* userCcd = nullptr) {
   SteeringTables T;
   int n = (int)F.names.size(), nPad = F.atomsPadded;
   Graph g(F);
@@ -643,7 +645,7 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   T.floats["angle_lower"] = angleLower;
   T.floats["angle_upper"] = angleUpper;
   LigandTables L;
-  if (ccd && !F.ligandCcd.empty()) L = ligandTables(F, *ccd);
+  if (ccd && !F.ligandCcd.empty()) L = ligandTables(F, *ccd, userCcd);
   T.ints["rdkit_bounds_index"] = rows2(L.boundsI, L.boundsJ);
   T.ints["rdkit_bounds_bond_mask"] = L.bondMask;
   T.ints["rdkit_bounds_angle_mask"] = L.angleMask;

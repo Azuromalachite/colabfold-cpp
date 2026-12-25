@@ -20,15 +20,22 @@ static std::string arg(int argc, char** argv, const std::string& name) {
 
 int main(int argc, char** argv) {
   try {
+    bioemu2::Job job = bioemu2::jobFromAf3Json(parseJson(readFile(arg(argc, argv, "job"))));
     std::string ccdDir = arg(argc, argv, "ccd-dir");
-    bioemu2::CcdReader ccd = [&](const std::string& code) {
+    bioemu2::CcdReader ccd = [&](const std::string& raw) {
+      const std::string code = upper(raw);
+      auto u = job.userCcd.find(code);
+      if (u != job.userCcd.end()) return u->second;
+      auto& standard = standardComponentTexts();
+      auto s = standard.find(code);
+      if (s != standard.end()) return s->second;
+      if (const std::string* bridge = crosslinkerComponent(code)) return *bridge;
       if (!ccdDir.empty()) {
         std::string path = ccdDir + "/" + code + ".cif";
         if (FILE* f = std::fopen(path.c_str(), "r")) { std::fclose(f); return readFile(path); }
       }
       return ccdText(code);
     };
-    bioemu2::Job job = bioemu2::jobFromAf3Json(parseJson(readFile(arg(argc, argv, "job"))));
     std::vector<bioemu2::Contact> contacts;
     std::string contactsPath = arg(argc, argv, "contacts");
     if (!contactsPath.empty()) contacts = bioemu2::parseContacts(parseJson(readFile(contactsPath)));
@@ -73,7 +80,7 @@ int main(int argc, char** argv) {
     std::cout << "]";
     std::string stereoPath = arg(argc, argv, "steering");
     if (!stereoPath.empty()) {
-      bioemu2::SteeringTables T = bioemu2::steeringTables(F, bioemu2::parseStereoTables(readFile(stereoPath)), &ccd);
+      bioemu2::SteeringTables T = bioemu2::steeringTables(F, bioemu2::parseStereoTables(readFile(stereoPath)), &ccd, 10.0, &job.userCcd);
       std::cout << ",\"steering\":{\"ints\":{";
       bool f1 = true;
       for (auto& [k, v] : T.ints) {
