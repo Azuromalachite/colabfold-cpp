@@ -210,7 +210,7 @@ inline const std::set<std::string>& inputFlags() {
                                           "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa",
                                           "max-extra", "msa-mask", "template-pad", "no-span-chains", "ccd", "contacts",
                                           "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out",
-                                          "max-template-date", "physicality", "prepared"};
+                                          "cyclic-chains", "max-template-date", "physicality", "prepared"};
   return s;
 }
 inline std::string flagName(const std::string& a) {

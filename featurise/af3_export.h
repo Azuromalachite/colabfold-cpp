@@ -36,6 +36,7 @@
 #include "templates.h"
 #include "helico_contacts.h"
 #include "annotated_policy.h"
+#include "chai_cyclic.h"
 
 namespace lf {
 
@@ -875,6 +876,7 @@ inline Af3Export exportAf3(const Args& args) {
   std::string sequence = upper(trimWs(args.option("sequence")));
   bool haveJob = !args.option("job").empty();
   Expanded request;
+  std::set<int> cyclicChains;  // polymer chain numbers, after the job's polymer-first ordering
   std::optional<HelicoContacts> helicoContacts;
   std::vector<bool> topologyCovalentBonds, topologySingleBonds;
   std::vector<std::vector<JobTemplate>> jobTemplates;
@@ -914,6 +916,25 @@ inline Af3Export exportAf3(const Args& args) {
       const Json& raw = *jobDoc;
       const Json* first = raw.isArray() ? (raw.a.empty() ? nullptr : &raw.a[0]) : &raw;
       if (first) helicoContacts = helicoContactsFromJob(*first, familyName);
+      if (const Json* cyclic = first ? first->get("cyclicChains") : nullptr; !Json::absent(cyclic)) {
+        if (!cyclic->isArray()) throw std::runtime_error("cyclicChains must be a list of protein chain IDs");
+        for (const auto& id : cyclic->a) {
+          if (!id.isString()) throw std::runtime_error("cyclicChains must contain protein chain IDs as strings");
+          int at = 0, found = -1;
+          for (const auto& entity : job.entities) {
+            for (const auto& name : entity.ids) {
+              if (name == id.s) {
+                if (entity.type != "protein") throw std::runtime_error("cyclicChains supports only protein chains: " + id.s);
+                found = at;
+              }
+              ++at;
+            }
+            if (entity.ids.empty()) at += (int)entity.copies;
+          }
+          if (found < 0) throw std::runtime_error("cyclicChains: unknown chain ID " + id.s);
+          cyclicChains.insert(found);
+        }
+      }
       const Json* ms = first ? first->get("modelSeeds") : nullptr;
       if (ms != nullptr && !ms->isNull()) {
         if (ms->isArray()) for (auto& v : ms->a) seeds.push_back(jsToNumber(&v));
@@ -1098,6 +1119,22 @@ inline Af3Export exportAf3(const Args& args) {
   }
   std::vector<std::string> allKinds = haveJob ? request.chainKinds : splitNonEmpty(args.option("kinds"), ',');
   allKinds.resize(allChains.size(), "protein");
+  for (const auto& argument : args.list) if (argument == "--cyclic-chains" || argument == "--cyclic-chains=")
+    throw std::runtime_error("--cyclic-chains takes a comma-separated list of chain numbers from 0");
+  const std::string cyclicSpec = args.option("cyclic-chains");
+  if (!cyclicSpec.empty()) for (const auto& entry : splitOn(cyclicSpec, ',')) {
+    const std::string index = trimWs(entry);
+    if (index.empty() || index.find_first_not_of("0123456789") != std::string::npos)
+      throw std::runtime_error("--cyclic-chains takes a comma-separated list of chain numbers from 0");
+    double value = jsNumberOf(index);
+    if (!jsIsInteger(value) || value >= (double)allChains.size())
+      throw std::runtime_error("--cyclic-chains: no polymer chain " + index);
+    cyclicChains.insert((int)value);
+  }
+  if (!cyclicChains.empty() && !D.chaiTokenEmbedding)
+    throw std::runtime_error("cyclicChains/--cyclic-chains is supported only by Chai-1 (--model=chai1)");
+  for (int chain : cyclicChains) if (allKinds[chain] != "protein")
+    throw std::runtime_error("--cyclic-chains supports only protein chains: " + std::to_string(chain));
   // --a3m / --paired-a3m: one path a chain, merged row by row; a single path is a monomer's
   {
     auto texts = [&](const std::string& spec, bool& has) {
@@ -1930,6 +1967,14 @@ inline Af3Export exportAf3(const Args& args) {
     E.i("batch.affinityBinder", std::move(binder));
     E.t("batch.affinityProfile", affinityProfile(batch));
     E.m("batch.method", 4);
+  }
+  if (!cyclicChains.empty()) {
+    std::vector<int> periods(batch.tokens, 0);
+    for (int t = 0; t < batch.tokens; ++t) {
+      const int chain = batch.asymId[t] - 1;  // batch asym IDs start at 1; input selectors start at 0
+      if (cyclicChains.count(chain)) periods[t] = (int)allChains[chain].size();
+    }
+    E.i("batch.features.cyclicPeriod", periods);
   }
   E.i("batch.outputAsymId", batch.outputAsymId);
   if (D.chaiTokenEmbedding) addEsm2Inputs(E, batch, o);
