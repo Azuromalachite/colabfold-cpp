@@ -1,8 +1,18 @@
 // Publish native predictions using the identities and chemistry of their input.
 // This never adds predicted atoms, changes coordinates, or invents model edges.
 #pragma once
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include "folding_input.h"
 #include "bioemu2_physicality.h"
+#include "msa.h"
 
 namespace lf::input {
 inline std::vector<std::string> chainIdsOf(const Json& body) {
@@ -32,6 +42,16 @@ inline int numbered(const Json& job, const char* key, const std::string& chain, 
 }
 using Endpoint = std::tuple<std::string, int, std::string>;
 using Edge = std::pair<Endpoint, Endpoint>;
+struct EndpointHash {
+  size_t operator()(const Endpoint& ep) const noexcept {
+    size_t h1 = std::hash<std::string>{}(std::get<0>(ep));
+    size_t h2 = std::hash<int>{}(std::get<1>(ep));
+    size_t h3 = std::hash<std::string>{}(std::get<2>(ep));
+    h1 ^= h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+    h1 ^= h3 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2);
+    return h1;
+  }
+};
 inline Edge edge(Endpoint a, Endpoint b) { return b < a ? Edge{b,a} : Edge{a,b}; }
 inline Endpoint endpoint(const Category& cat, const std::string& prefix, size_t row) {
   const auto author = at(cat, prefix + "auth_seq_id", row);
@@ -52,20 +72,44 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
   if (!predicted.count("atom_site")) throw std::runtime_error("Native output has no atom sites");
   const auto& sites = predicted.at("atom_site");
   if (!sites.count("id") || sites.at("id").empty()) throw std::runtime_error("Native output has no atom IDs");
-  std::set<std::string> ids;
-  std::map<Endpoint, size_t> atoms;
+  const auto& colId = sites.at("id");
+  const size_t nAtoms = colId.size();
+  auto colPtr = [&](const char* k) -> const std::vector<std::string>* {
+    auto it = sites.find(k);
+    return it == sites.end() ? nullptr : &it->second;
+  };
+  const auto* pAuthSeq = colPtr("auth_seq_id");
+  const auto* pLabelSeq = colPtr("label_seq_id");
+  const auto* pAsym = colPtr("label_asym_id");
+  const auto* pAtomId = colPtr("label_atom_id");
+  const auto* pX = colPtr("Cartn_x");
+  const auto* pY = colPtr("Cartn_y");
+  const auto* pZ = colPtr("Cartn_z");
+  static const std::string kQmark = "?";
+  auto cell = [&](const std::vector<std::string>* col, size_t i) -> const std::string& {
+    return col ? col->at(i) : kQmark;
+  };
+  std::unordered_set<std::string_view> ids;
+  ids.reserve(nAtoms);
+  std::unordered_map<Endpoint, size_t, EndpointHash> atoms;
+  atoms.reserve(nAtoms);
   std::map<std::pair<std::string, int>, int> nonpolyToNative;
   std::map<std::string, int> nonpolyNext;
-  for (size_t i = 0; i < sites.at("id").size(); ++i) {
-    const auto ep = endpoint(sites, "", i);
-    if (!ids.insert(sites.at("id")[i]).second || !atoms.emplace(ep, i).second)
+  for (size_t i = 0; i < nAtoms; ++i) {
+    const auto& author = cell(pAuthSeq, i);
+    const auto& label = cell(pLabelSeq, i);
+    const Endpoint ep{cell(pAsym, i),
+        integer(number(jsNumberOf(absent(author) ? label : author)), "output residue", INT32_MIN),
+        cell(pAtomId, i)};
+    if (!ids.emplace(colId[i]).second || !atoms.emplace(ep, i).second)
       throw std::runtime_error("Duplicate predicted atom identity");
-    if (absent(at(sites, "label_seq_id", i))) {
+    if (absent(label)) {
       const std::pair<std::string, int> key{std::get<0>(ep), std::get<1>(ep)};
       if (!nonpolyToNative.count(key)) nonpolyToNative[key] = ++nonpolyNext[key.first];
     }
-    for (const auto* axis : {"Cartn_x", "Cartn_y", "Cartn_z"})
-      if (!std::isfinite(jsNumberOf(at(sites, axis, i)))) throw std::runtime_error("Native output has missing/nonfinite coordinates");
+    if (!std::isfinite(jsNumberOf(cell(pX, i))) || !std::isfinite(jsNumberOf(cell(pY, i))) ||
+        !std::isfinite(jsNumberOf(cell(pZ, i))))
+      throw std::runtime_error("Native output has missing/nonfinite coordinates");
   }
   const auto* jobNumbering = job.get("residueNumbering");
   auto nativeEndpoint = [&](const Endpoint& ep) -> Endpoint {
@@ -233,7 +277,7 @@ inline Json mean(const std::vector<const Json*>& vals, double scale = 1) {
   for (const auto* v : vals) { if (!v->isNumber() || !std::isfinite(v->n)) return {}; sum += v->n; }
   return number(std::round(sum / vals.size() / scale * 10000) / 10000);
 }
-inline void aggregate(Json& summary, const Json& full, bool hasConfidence) {
+inline void aggregate(Json& summary, const Json& full, bool hasConfidence, bool allowParallel = true) {
   std::vector<std::string> chains;
   const auto& tokens = full.get("token_chain_ids")->a;
   for (const auto& c : tokens) if (std::find(chains.begin(), chains.end(), c.s) == chains.end()) chains.push_back(c.s);
@@ -246,8 +290,12 @@ inline void aggregate(Json& summary, const Json& full, bool hasConfidence) {
   }
   const auto &atomChains = full.get("atom_chain_ids")->a, &plddts = full.get("atom_plddts")->a;
   const auto* pae = full.get("pae");
-  if (!pae || !pae->isArray() || pae->a.size() != tokens.size() || plddts.size() != atomChains.size())
+  const size_t nTok = tokens.size();
+  if (!pae || !pae->isArray() || pae->a.size() != nTok || plddts.size() != atomChains.size())
     throw std::runtime_error("Confidence arrays do not match their atom/token identities");
+  for (size_t i = 0; i < nTok; ++i)
+    if (!pae->a[i].isArray() || pae->a[i].a.size() != nTok)
+      throw std::runtime_error("PAE must be a square token array");
   auto finishMean = [](double sum, size_t cnt, bool ok, double scale = 1) -> Json {
     if (!ok || cnt == 0) return {};
     return number(std::round(sum / (double)cnt / scale * 10000) / 10000);
@@ -260,34 +308,64 @@ inline void aggregate(Json& summary, const Json& full, bool hasConfidence) {
     }
     field(summary, "overall_plddt") = finishMean(sum, plddts.size(), ok, 100);
   }
-  {
-    double sum = 0; size_t cnt = 0; bool ok = true;
-    for (const auto& row : pae->a) {
-      if (!row.isArray() || row.a.size() != tokens.size()) throw std::runtime_error("PAE must be a square token array");
-      if (ok) {
-        for (const auto& p : row.a) {
-          if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
-          sum += p.n;
-          ++cnt;
-        }
-      }
-    }
-    field(summary, "overall_pae") = finishMean(sum, cnt, ok);
-  }
+  const size_t nc = chains.size();
   std::unordered_map<std::string_view, size_t> chainIdx;
-  chainIdx.reserve(chains.size());
-  for (size_t c = 0; c < chains.size(); ++c) chainIdx[chains[c]] = c;
-  std::vector<std::vector<size_t>> chainAtoms(chains.size()), chainTokens(chains.size());
+  chainIdx.reserve(nc);
+  for (size_t c = 0; c < nc; ++c) chainIdx[chains[c]] = c;
+  std::vector<std::vector<size_t>> chainAtoms(nc), chainTokens(nc);
   for (size_t i = 0; i < atomChains.size(); ++i) {
     auto it = chainIdx.find(atomChains[i].s);
     if (it != chainIdx.end()) chainAtoms[it->second].push_back(i);
   }
-  for (size_t i = 0; i < tokens.size(); ++i) {
+  for (size_t i = 0; i < nTok; ++i) {
     auto it = chainIdx.find(tokens[i].s);
     if (it != chainIdx.end()) chainTokens[it->second].push_back(i);
   }
+  // Exact-order parallel evaluation of overall_pae and every (ci, cj) chain pair (preserves 0-ULP summation order).
+  const size_t nPairs = nc * nc;
+  const size_t nTasks = 1 + nPairs;
+  std::vector<Json> pairResults(nPairs);
+  Json overallPae;
+  auto evalTask = [&](size_t lo, size_t hi, size_t) {
+    const Json* paeRows = pae->a.data();
+    for (size_t task = lo; task < hi; ++task) {
+      if (task == 0) {
+        double sum = 0; size_t cnt = 0; bool ok = true;
+        for (size_t i = 0; i < nTok && ok; ++i) {
+          const Json* row = paeRows[i].a.data();
+          for (size_t j = 0; j < nTok; ++j) {
+            const auto& p = row[j];
+            if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
+            sum += p.n;
+            ++cnt;
+          }
+        }
+        overallPae = finishMean(sum, cnt, ok);
+      } else {
+        const size_t idx = task - 1;
+        const size_t ci = idx / nc, cj = idx % nc;
+        const auto& ti = chainTokens[ci];
+        const auto& tj = chainTokens[cj];
+        double sum = 0; size_t cnt = 0; bool ok = true;
+        for (size_t i : ti) {
+          const Json* paeRow = paeRows[i].a.data();
+          for (size_t j : tj) {
+            const auto& p = paeRow[j];
+            if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
+            sum += p.n;
+            ++cnt;
+          }
+          if (!ok) break;
+        }
+        pairResults[idx] = finishMean(sum, cnt, ok);
+      }
+    }
+  };
+  if (allowParallel && nTok >= 256 && nTasks >= 2) lf::detail::parallelFor(nTasks, 1, evalTask);
+  else evalTask(0, nTasks, 0);
+  field(summary, "overall_pae") = std::move(overallPae);
   Json chainPlddt = array(), chainPae = array(), pair = array();
-  for (size_t ci = 0; ci < chains.size(); ++ci) {
+  for (size_t ci = 0; ci < nc; ++ci) {
     {
       double sum = 0; bool ok = true;
       for (size_t idx : chainAtoms[ci]) {
@@ -298,22 +376,8 @@ inline void aggregate(Json& summary, const Json& full, bool hasConfidence) {
       chainPlddt.a.push_back(finishMean(sum, chainAtoms[ci].size(), ok, 100));
     }
     Json row = array();
-    const auto& ti = chainTokens[ci];
-    for (size_t cj = 0; cj < chains.size(); ++cj) {
-      const auto& tj = chainTokens[cj];
-      double sum = 0; size_t cnt = 0; bool ok = true;
-      for (size_t i : ti) {
-        const auto& paeRow = pae->a[i].a;
-        for (size_t j : tj) {
-          const auto& p = paeRow[j];
-          if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
-          sum += p.n;
-          ++cnt;
-        }
-        if (!ok) break;
-      }
-      row.a.push_back(finishMean(sum, cnt, ok));
-    }
+    row.a.reserve(nc);
+    for (size_t cj = 0; cj < nc; ++cj) row.a.push_back(std::move(pairResults[ci * nc + cj]));
     chainPae.a.push_back(row.a[pair.a.size()]); pair.a.push_back(std::move(row));
   }
   field(summary, "chain_plddt") = std::move(chainPlddt); field(summary, "chain_pae") = std::move(chainPae); field(summary, "chain_pair_pae") = std::move(pair);
@@ -499,13 +563,393 @@ inline std::map<std::string,std::string> mapChains(const std::vector<std::string
   return chains;
 }
 
+namespace conf_detail {
+
+struct FlatMat2D {
+  size_t rows = 0;
+  size_t cols = 0;
+  std::vector<double> data;
+};
+
+struct FastConfEntry {
+  std::string key;
+  bool isFlat = false;
+  Json val;
+  FlatMat2D mat;
+};
+
+struct FastConfDoc {
+  std::vector<FastConfEntry> entries;
+
+  FastConfEntry* find(const std::string& key) {
+    for (auto& e : entries) if (e.key == key) return &e;
+    return nullptr;
+  }
+  const FastConfEntry* find(const std::string& key) const {
+    for (const auto& e : entries) if (e.key == key) return &e;
+    return nullptr;
+  }
+  Json& fieldJson(const std::string& key) {
+    if (auto* e = find(key)) {
+      if (e->isFlat) { e->isFlat = false; std::vector<double>{}.swap(e->mat.data); e->mat.rows = e->mat.cols = 0; e->val = Json{}; }
+      return e->val;
+    }
+    entries.push_back({key, false, Json{}, {}});
+    return entries.back().val;
+  }
+};
+
+// Try parsing a rectangular 2D array of finite JSON numbers directly into a contiguous double buffer
+// (12x smaller than std::vector<std::vector<Json>>, zero per-element Json ctor/dtor churn).
+// Returns false on any non-numeric element, ragged rows, empty array, or syntax edge so caller falls back cleanly.
+inline bool tryParseFlatMat2D(JsonReader& r, FlatMat2D& out) {
+  const char* d = r.text().data();
+  const size_t n = r.text().size();
+  if (r.pos() >= n || d[r.pos()] != '[') return false;
+  r.setPos(r.pos() + 1);
+  r.skipSpace();
+  if (r.pos() >= n || d[r.pos()] != '[') return false;
+  out.rows = 0;
+  out.cols = 0;
+  out.data.clear();
+  for (;;) {
+    if (r.pos() >= n || d[r.pos()] != '[') return false;
+    r.setPos(r.pos() + 1);
+    r.skipSpace();
+    if (r.pos() >= n || d[r.pos()] == ']') return false;  // empty inner row -> fallback
+    size_t col = 0;
+    for (;;) {
+      if (r.pos() >= n) return false;
+      const char ch = d[r.pos()];
+      if (!(ch == '-' || (ch >= '0' && ch <= '9'))) return false;
+      out.data.push_back(r.readNumber());
+      ++col;
+      size_t p = r.pos();
+      if (p < n && d[p] == ',') {
+        r.setPos(p + 1);
+        if (p + 1 < n && (d[p + 1] == ' ' || d[p + 1] == '\n' || d[p + 1] == '\r' || d[p + 1] == '\t')) r.skipSpace();
+        continue;
+      }
+      if (p < n && d[p] == ']') { r.setPos(p + 1); break; }
+      r.skipSpace();
+      p = r.pos();
+      if (p < n && d[p] == ',') { r.setPos(p + 1); r.skipSpace(); continue; }
+      if (p < n && d[p] == ']') { r.setPos(p + 1); break; }
+      return false;
+    }
+    if (out.rows == 0) {
+      out.cols = col;
+      // Reserve full N*N matrix in one allocation once row 0 width is known (bounded to avoid OOM on adversarial inputs).
+      if (col > 0 && col <= 16384 && col * col <= n) out.data.reserve(col * col);
+    } else if (col != out.cols) {
+      return false;  // ragged rows -> fallback for exact error handling
+    }
+    ++out.rows;
+    size_t p = r.pos();
+    if (p < n && d[p] == ',') {
+      r.setPos(p + 1);
+      if (p + 1 < n && (d[p + 1] == ' ' || d[p + 1] == '\n' || d[p + 1] == '\r' || d[p + 1] == '\t')) r.skipSpace();
+      continue;
+    }
+    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    r.skipSpace();
+    p = r.pos();
+    if (p < n && d[p] == ',') { r.setPos(p + 1); r.skipSpace(); continue; }
+    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    return false;
+  }
+}
+
+inline bool tryParseFastConfDoc(const std::string& text, FastConfDoc& doc) {
+  if (text.size() < 65536) return false;
+  try {
+    JsonReader r(text, true);
+    r.skipSpace();
+    const char* d = r.text().data();
+    const size_t n = r.text().size();
+    if (r.pos() >= n || d[r.pos()] != '{') return false;
+    r.setPos(r.pos() + 1);
+    r.skipSpace();
+    if (r.pos() < n && d[r.pos()] == '}') {
+      r.setPos(r.pos() + 1);
+      r.skipSpace();
+      return false;
+    }
+    std::unordered_set<std::string> seenKeys;
+    bool anyFlat = false;
+    for (;;) {
+      r.skipSpace();
+      if (r.pos() >= n || d[r.pos()] != '"') return false;
+      std::string key = r.readString();
+      if (!seenKeys.insert(key).second) return false;  // duplicate key -> fallback for exact strictKeys error
+      r.skipSpace();
+      if (r.pos() >= n || d[r.pos()] != ':') return false;
+      r.setPos(r.pos() + 1);
+      r.skipSpace();
+      if (r.pos() >= n) return false;
+      // Peek whether this top-level value is a 2D array "[[..."
+      bool looks2D = false;
+      if (d[r.pos()] == '[') {
+        size_t p = r.pos() + 1;
+        while (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) ++p;
+        if (p < n && d[p] == '[') looks2D = true;
+      }
+      if (looks2D) {
+        const size_t savedPos = r.pos();
+        FastConfEntry entry;
+        entry.key = std::move(key);
+        if (tryParseFlatMat2D(r, entry.mat)) {
+          entry.isFlat = true;
+          anyFlat = true;
+          doc.entries.push_back(std::move(entry));
+        } else {
+          // Not a clean rectangular 2D numeric matrix: rewind cleanly to normal JsonReader.
+          r.setPos(savedPos);
+          entry.mat.rows = entry.mat.cols = 0;
+          std::vector<double>{}.swap(entry.mat.data);
+          entry.val = r.readValue();
+          doc.entries.push_back(std::move(entry));
+        }
+      } else {
+        FastConfEntry entry;
+        entry.key = std::move(key);
+        entry.val = r.readValue();
+        doc.entries.push_back(std::move(entry));
+      }
+      r.skipSpace();
+      if (r.pos() < n && d[r.pos()] == ',') { r.setPos(r.pos() + 1); continue; }
+      if (r.pos() < n && d[r.pos()] == '}') { r.setPos(r.pos() + 1); break; }
+      return false;
+    }
+    r.skipSpace();
+    return anyFlat && r.pos() == n;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline void dumpFlatMat2DInto(const FlatMat2D& m, std::string& out, bool allowParallel) {
+  const size_t R = m.rows, C = m.cols;
+  if (allowParallel && R >= 128 && C >= 128) {
+    const size_t chunkRows = std::max<size_t>(32, (R + 15) / 16);
+    const size_t nChunks = (R + chunkRows - 1) / chunkRows;
+    std::vector<std::string> parts(nChunks);
+    std::vector<std::exception_ptr> errs(nChunks);
+    lf::detail::parallelFor(nChunks, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t ch = lo; ch < hi; ++ch) {
+        try {
+          const size_t r0 = ch * chunkRows;
+          const size_t r1 = std::min(R, r0 + chunkRows);
+          std::string& dst = parts[ch];
+          dst.reserve((r1 - r0) * (C * 6 + 3));
+          for (size_t i = r0; i < r1; ++i) {
+            if (i > 0) dst.push_back(',');
+            dst.push_back('[');
+            const double* row = m.data.data() + i * C;
+            for (size_t j = 0; j < C; ++j) {
+              if (j > 0) dst.push_back(',');
+              dumpNumberInto(row[j], dst);
+            }
+            dst.push_back(']');
+          }
+        } catch (...) {
+          errs[ch] = std::current_exception();
+        }
+      }
+    });
+    for (auto& e : errs) if (e) std::rethrow_exception(e);
+    size_t addBytes = 2;
+    for (const auto& s : parts) addBytes += s.size();
+    out.reserve(out.size() + addBytes);
+    out.push_back('[');
+    for (const auto& s : parts) out.append(s);
+    out.push_back(']');
+    return;
+  }
+  out.reserve(out.size() + R * (C * 6 + 3) + 2);
+  out.push_back('[');
+  for (size_t i = 0; i < R; ++i) {
+    if (i > 0) out.push_back(',');
+    out.push_back('[');
+    const double* row = m.data.data() + i * C;
+    for (size_t j = 0; j < C; ++j) {
+      if (j > 0) out.push_back(',');
+      dumpNumberInto(row[j], out);
+    }
+    out.push_back(']');
+  }
+  out.push_back(']');
+}
+
+inline std::string dumpFastConfDoc(const FastConfDoc& doc, bool allowParallel) {
+  size_t est = 2 + doc.entries.size() * 4;
+  for (const auto& e : doc.entries) {
+    est += e.key.size() + 4;
+    if (e.isFlat) est += e.mat.rows * (e.mat.cols * 6 + 3) + 2;
+    else est += estimateDumpSize(e.val);
+  }
+  std::string out;
+  out.reserve(est);
+  out.push_back('{');
+  for (size_t k = 0; k < doc.entries.size(); ++k) {
+    if (k > 0) out.push_back(',');
+    dumpStringInto(doc.entries[k].key, out);
+    out.push_back(':');
+    if (doc.entries[k].isFlat) dumpFlatMat2DInto(doc.entries[k].mat, out, allowParallel);
+    else dumpInto(doc.entries[k].val, out, allowParallel);
+  }
+  out.push_back('}');
+  return out;
+}
+
+inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfidence, bool allowParallel) {
+  const auto* tokEntry = doc.find("token_chain_ids");
+  const auto& tokens = tokEntry->val.a;
+  std::vector<std::string> chains;
+  for (const auto& c : tokens) if (std::find(chains.begin(), chains.end(), c.s) == chains.end()) chains.push_back(c.s);
+  field(summary, "chain_ids") = array();
+  for (const auto& c : chains) field(summary, "chain_ids").a.push_back(value(c));
+  for (const auto* k : {"chain_plddt", "chain_pae", "chain_pair_pae", "overall_plddt", "overall_pae"}) field(summary, k) = {};
+  if (!hasConfidence) {
+    for (const auto* k : {"chain_pair_pae_min", "chain_pair_iptm", "chain_ptm", "chain_iptm"}) field(summary, k) = {};
+    return;
+  }
+  const auto& atomChains = doc.find("atom_chain_ids")->val.a;
+  const auto& plddts = doc.find("atom_plddts")->val.a;
+  const auto* paeEntry = doc.find("pae");
+  const size_t nTok = tokens.size();
+  if (!paeEntry || !paeEntry->isFlat || paeEntry->mat.rows != nTok || plddts.size() != atomChains.size())
+    throw std::runtime_error("Confidence arrays do not match their atom/token identities");
+  if (paeEntry->mat.cols != nTok)
+    throw std::runtime_error("PAE must be a square token array");
+  auto finishMean = [](double sum, size_t cnt, bool ok, double scale = 1) -> Json {
+    if (!ok || cnt == 0) return {};
+    return number(std::round(sum / (double)cnt / scale * 10000) / 10000);
+  };
+  {
+    double sum = 0; bool ok = true;
+    for (const auto& p : plddts) {
+      if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
+      sum += p.n;
+    }
+    field(summary, "overall_plddt") = finishMean(sum, plddts.size(), ok, 100);
+  }
+  const size_t nc = chains.size();
+  std::unordered_map<std::string_view, size_t> chainIdx;
+  chainIdx.reserve(nc);
+  for (size_t c = 0; c < nc; ++c) chainIdx[chains[c]] = c;
+  std::vector<std::vector<size_t>> chainAtoms(nc), chainTokens(nc);
+  for (size_t i = 0; i < atomChains.size(); ++i) {
+    auto it = chainIdx.find(atomChains[i].s);
+    if (it != chainIdx.end()) chainAtoms[it->second].push_back(i);
+  }
+  for (size_t i = 0; i < nTok; ++i) {
+    auto it = chainIdx.find(tokens[i].s);
+    if (it != chainIdx.end()) chainTokens[it->second].push_back(i);
+  }
+  const double* paeData = paeEntry->mat.data.data();
+  const size_t nPairs = nc * nc;
+  const size_t nTasks = 1 + nPairs;
+  std::vector<Json> pairResults(nPairs);
+  Json overallPae;
+  auto evalTask = [&](size_t lo, size_t hi, size_t) {
+    for (size_t task = lo; task < hi; ++task) {
+      if (task == 0) {
+        double sum = 0; bool ok = true;
+        const size_t total = nTok * nTok;
+        for (size_t idx = 0; idx < total; ++idx) {
+          const double v = paeData[idx];
+          if (!std::isfinite(v)) { ok = false; break; }
+          sum += v;
+        }
+        overallPae = finishMean(sum, total, ok);
+      } else {
+        const size_t idx = task - 1;
+        const size_t ci = idx / nc, cj = idx % nc;
+        const auto& ti = chainTokens[ci];
+        const auto& tj = chainTokens[cj];
+        double sum = 0; size_t cnt = 0; bool ok = true;
+        for (size_t i : ti) {
+          const double* row = paeData + i * nTok;
+          for (size_t j : tj) {
+            const double v = row[j];
+            if (!std::isfinite(v)) { ok = false; break; }
+            sum += v;
+            ++cnt;
+          }
+          if (!ok) break;
+        }
+        pairResults[idx] = finishMean(sum, cnt, ok);
+      }
+    }
+  };
+  if (allowParallel && nTok >= 256 && nTasks >= 2) lf::detail::parallelFor(nTasks, 1, evalTask);
+  else evalTask(0, nTasks, 0);
+  field(summary, "overall_pae") = std::move(overallPae);
+  Json chainPlddt = array(), chainPae = array(), pair = array();
+  for (size_t ci = 0; ci < nc; ++ci) {
+    {
+      double sum = 0; bool ok = true;
+      for (size_t idx : chainAtoms[ci]) {
+        const auto& p = plddts[idx];
+        if (!p.isNumber() || !std::isfinite(p.n)) { ok = false; break; }
+        sum += p.n;
+      }
+      chainPlddt.a.push_back(finishMean(sum, chainAtoms[ci].size(), ok, 100));
+    }
+    Json row = array();
+    row.a.reserve(nc);
+    for (size_t cj = 0; cj < nc; ++cj) row.a.push_back(std::move(pairResults[ci * nc + cj]));
+    chainPae.a.push_back(row.a[pair.a.size()]); pair.a.push_back(std::move(row));
+  }
+  field(summary, "chain_plddt") = std::move(chainPlddt);
+  field(summary, "chain_pae") = std::move(chainPae);
+  field(summary, "chain_pair_pae") = std::move(pair);
+}
+
+}  // namespace conf_detail
+
 inline void finalizeOne(const Json& job, const Block* annotationSource, const Json* bioemuRef,
-                        const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality") {
-  auto predicted = cif(read(output));
+                        const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality",
+                        bool allowInnerParallel = true, std::mutex* cifMu = nullptr) {
+  std::string cifRaw = read(output);
   const fs::path stem = output.parent_path() / output.stem();
   const fs::path fullPath = stem.string() + "_confidences.json", summaryPath = stem.string() + "_summary_confidences.json";
-  auto full = json(read(fullPath)), summary = json(read(summaryPath));
-  auto& tokens = field(full, "token_chain_ids");
+  // Pre-read and flat-parse large confidence JSONs before acquiring cifMu so workers overlap numeric matrix parsing
+  // with another worker's CIF tokenization; defer any read(fullPath) error until after cif(cifRaw) for exact precedence.
+  std::string fullRaw;
+  std::exception_ptr fullReadErr;
+  conf_detail::FastConfDoc fastDoc;
+  bool useFastConf = false;
+  try {
+    fullRaw = read(fullPath);
+    useFastConf = conf_detail::tryParseFastConfDoc(fullRaw, fastDoc)
+        && (model == "bioemu2" || (fastDoc.find("pae") != nullptr && fastDoc.find("pae")->isFlat));
+    if (!useFastConf) {
+      std::vector<conf_detail::FastConfEntry>{}.swap(fastDoc.entries);
+    } else {
+      std::string{}.swap(fullRaw);
+    }
+  } catch (...) {
+    std::vector<conf_detail::FastConfEntry>{}.swap(fastDoc.entries);
+    fullReadErr = std::current_exception();
+  }
+  Block predicted;
+  {
+    std::unique_lock<std::mutex> lk;
+    if (cifMu) lk = std::unique_lock<std::mutex>(*cifMu);
+    predicted = cif(cifRaw);
+  }
+  std::string{}.swap(cifRaw);
+  if (fullReadErr) std::rethrow_exception(fullReadErr);
+  auto summary = json(read(summaryPath));
+
+  Json fullDom;
+  if (!useFastConf) {
+    fullDom = json(fullRaw);
+    std::string{}.swap(fullRaw);
+  }
+  auto& tokens = useFastConf ? fastDoc.fieldJson("token_chain_ids") : field(fullDom, "token_chain_ids");
   if (!tokens.isArray() || tokens.a.empty()) throw std::runtime_error("Native confidence output has no token identities");
   std::vector<std::string> native;
   for (const auto& c : tokens.a) {
@@ -513,9 +957,13 @@ inline void finalizeOne(const Json& job, const Block* annotationSource, const Js
     if (std::find(native.begin(), native.end(), id) == native.end()) native.push_back(id);
   }
   const auto chains = mapChains(native, job, model);
-  publishCif(predicted, job, chains);
+  {
+    std::unique_lock<std::mutex> lk;
+    if (cifMu) lk = std::unique_lock<std::mutex>(*cifMu);
+    publishCif(predicted, job, chains);
+  }
   for (auto& c : tokens.a) c.s = chains.at(c.s);
-  auto& resids = field(full, "token_res_ids");
+  auto& resids = useFastConf ? fastDoc.fieldJson("token_res_ids") : field(fullDom, "token_res_ids");
   if (!resids.isArray() || resids.a.size() != tokens.a.size()) throw std::runtime_error("Token residue identities have the wrong length");
   if (!af2(model) && model != "bioemu2") for (size_t i = 0; i < resids.a.size(); ++i) {
     const auto& chain = tokens.a[i].s;
@@ -530,14 +978,50 @@ inline void finalizeOne(const Json& job, const Block* annotationSource, const Js
     resids.a[i] = number(numbered(job, "residueNumbering", chain, position));
   }
   const auto& sites = predicted.at("atom_site");
+  const size_t nAtoms = sites.at("id").size();
+  const auto itAsym = sites.find("label_asym_id");
+  const auto itBfac = sites.find("B_iso_or_equiv");
+  const std::vector<std::string>* asymCol = itAsym != sites.end() ? &itAsym->second : nullptr;
+  const std::vector<std::string>* bfacCol = itBfac != sites.end() ? &itBfac->second : nullptr;
+  const bool isBioemu = (model == "bioemu2");
   Json atomChains = array(), plddts = array();
-  for (size_t i = 0; i < sites.at("id").size(); ++i) {
-    atomChains.a.push_back(value(at(sites, "label_asym_id", i)));
-    const auto b = at(sites, "B_iso_or_equiv", i);
-    plddts.a.push_back(model == "bioemu2" || absent(b) ? Json{} : number(jsNumberOf(b)));
+  atomChains.a.reserve(nAtoms);
+  plddts.a.reserve(nAtoms);
+  static const std::string kQMark = "?";
+  for (size_t i = 0; i < nAtoms; ++i) {
+    atomChains.a.push_back(value(asymCol ? asymCol->at(i) : kQMark));
+    const std::string& b = bfacCol ? bfacCol->at(i) : kQMark;
+    if (isBioemu || absent(b)) {
+      plddts.a.emplace_back();
+    } else {
+      Json& pj = plddts.a.emplace_back();
+      pj.kind = Json::Number;
+      bool simpleNum = !b.empty() && ((b[0] >= '0' && b[0] <= '9') || b[0] == '-');
+      if (simpleNum) {
+        for (size_t k = 1; k < b.size(); ++k) {
+          const unsigned char ch = (unsigned char)b[k];
+          if (!((ch >= '0' && ch <= '9') || ch == '.')) { simpleNum = false; break; }
+        }
+      }
+      if (simpleNum) {
+        char* end = nullptr;
+        errno = 0;
+        const double dv = std::strtod(b.c_str(), &end);
+        pj.n = (end && *end == '\0' && end != b.c_str() && errno == 0) ? dv : jsNumberOf(b);
+      } else {
+        pj.n = jsNumberOf(b);
+      }
+    }
   }
-  field(full, "atom_chain_ids") = atomChains; field(full, "atom_plddts") = plddts;
-  aggregate(summary, full, model != "bioemu2");
+  if (useFastConf) {
+    fastDoc.fieldJson("atom_chain_ids") = std::move(atomChains);
+    fastDoc.fieldJson("atom_plddts") = std::move(plddts);
+    conf_detail::aggregateFlat(summary, fastDoc, !isBioemu, allowInnerParallel);
+  } else {
+    field(fullDom, "atom_chain_ids") = std::move(atomChains);
+    field(fullDom, "atom_plddts") = std::move(plddts);
+    aggregate(summary, fullDom, !isBioemu, allowInnerParallel);
+  }
   Json physicality;
   if (model == "bioemu2") {
     const auto* topology = bioemuRef ? bioemuRef->get("physicality") : nullptr;
@@ -555,11 +1039,19 @@ inline void finalizeOne(const Json& job, const Block* annotationSource, const Js
   }
   // Confidence and physicality describe predicted atoms only. An unresolved
   // canonical terminal OXT can still retain its authored annotation endpoint.
-  if (annotationSource) restoreAnnotations(predicted, *annotationSource, job);
   // Validate everything before replacing any native output.
-  const auto cifText = serialize(predicted), fullText = dump(full), summaryText = dump(summary);
+  std::string cifText;
+  {
+    std::unique_lock<std::mutex> lk;
+    if (cifMu) lk = std::unique_lock<std::mutex>(*cifMu);
+    if (annotationSource) restoreAnnotations(predicted, *annotationSource, job);
+    cifText = serialize(predicted);
+    predicted.clear();
+  }
+  const auto fullText = useFastConf ? conf_detail::dumpFastConfDoc(fastDoc, allowInnerParallel) : dump(fullDom, allowInnerParallel);
+  const auto summaryText = dump(summary, false);
   write(output, cifText); write(fullPath, fullText); write(summaryPath, summaryText);
-  if(model=="bioemu2") write(stem.string()+"_physicality.json",dump(physicality));
+  if(model=="bioemu2") write(stem.string()+"_physicality.json",dump(physicality, false));
 }
 
 // Finalize a BioEmu2 ensemble sidecar CIF (<stem>_sample-<k>.cif), which has no per-sample confidence JSON.
@@ -679,26 +1171,49 @@ inline void finalizeAll(const fs::path& jobPath, const fs::path& output, const s
   Json bioemuRef;
   const Json* refPtr = nullptr;
   if (model == "bioemu2") { bioemuRef = json(read(jobPath.parent_path() / "confidence.template.json")); refPtr = &bioemuRef; }
-  finalizeOne(job, annPtr, refPtr, output, model, physicalityMode);
   const fs::path dir = output.parent_path().empty() ? fs::path(".") : output.parent_path();
   const std::string prefix = output.stem().string() + "_";
-  if (!fs::exists(dir)) return;
   std::vector<fs::path> sidecars;
-  for (const auto& entry : fs::directory_iterator(dir)) {
-    if (!entry.is_regular_file()) continue;
-    const std::string fname = entry.path().filename().string();
-    if (fname.rfind(prefix, 0) != 0 || entry.path().extension() != ".cif") continue;
-    const std::string tail = fname.substr(prefix.size(), fname.size() - prefix.size() - 4);
-    // (only this fold's: a sample file older than the job this fold was prepared from is a previous run's, and finalising
-    // it again would renumber its residues a second time or refuse after a fold that succeeded)
-    if ((model == "bioemu2" ? isBioemuSidecarTail(tail) : isAf3SidecarTail(tail))
-        && fs::last_write_time(entry.path()) >= fs::last_write_time(jobPath))
-      sidecars.push_back(entry.path());
+  if (fs::exists(dir)) {
+    for (const auto& entry : fs::directory_iterator(dir)) {
+      if (!entry.is_regular_file()) continue;
+      const std::string fname = entry.path().filename().string();
+      if (fname.rfind(prefix, 0) != 0 || entry.path().extension() != ".cif") continue;
+      const std::string tail = fname.substr(prefix.size(), fname.size() - prefix.size() - 4);
+      // (only this fold's: a sample file older than the job this fold was prepared from is a previous run's, and finalising
+      // it again would renumber its residues a second time or refuse after a fold that succeeded)
+      if ((model == "bioemu2" ? isBioemuSidecarTail(tail) : isAf3SidecarTail(tail))
+          && fs::last_write_time(entry.path()) >= fs::last_write_time(jobPath))
+        sidecars.push_back(entry.path());
+    }
+    std::sort(sidecars.begin(), sidecars.end());
   }
-  std::sort(sidecars.begin(), sidecars.end());
-  for (const auto& sc : sidecars) {
-    if (model == "bioemu2") finalizeCifOnly(job, annPtr, sc, model);
-    else finalizeOne(job, annPtr, refPtr, sc, model, physicalityMode);
+  if (sidecars.empty()) {
+    finalizeOne(job, annPtr, refPtr, output, model, physicalityMode, true);
+    return;
   }
+  // Finalize primary output and all sidecar samples in parallel (zero nested parallelFor; exact deterministic error order).
+  // On Windows, UCRT small-string heap locks contend heavily when 5+ threads tokenize CIFs concurrently;
+  // serializing only the brief CIF tokenize/publish phases lets workers overlap flat PAE parse/dump/write cleanly.
+  const size_t total = 1 + sidecars.size();
+  std::vector<std::exception_ptr> errs(total);
+#ifdef _WIN32
+  std::mutex cifMu;
+  std::mutex* cifMuPtr = &cifMu;
+#else
+  std::mutex* cifMuPtr = nullptr;
+#endif
+  lf::detail::parallelFor(total, 1, [&](size_t lo, size_t hi, size_t) {
+    for (size_t i = lo; i < hi; ++i) {
+      try {
+        if (i == 0) finalizeOne(job, annPtr, refPtr, output, model, physicalityMode, false, cifMuPtr);
+        else if (model == "bioemu2") finalizeCifOnly(job, annPtr, sidecars[i - 1], model);
+        else finalizeOne(job, annPtr, refPtr, sidecars[i - 1], model, physicalityMode, false, cifMuPtr);
+      } catch (...) {
+        errs[i] = std::current_exception();
+      }
+    }
+  });
+  for (auto& e : errs) if (e) std::rethrow_exception(e);
 }
 }  // namespace lf::input

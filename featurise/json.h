@@ -5,6 +5,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -13,11 +14,25 @@
 #include <string>
 #include <utility>
 #include <vector>
-#if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
-#include <emmintrin.h>
-#define LF_JSON_SSE2 1
+#ifndef LF_JSON_SIMD
+#if !defined(__CUDACC__) && (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))))
+#define LF_JSON_SIMD 1
 #else
-#define LF_JSON_SSE2 0
+#define LF_JSON_SIMD 0
+#endif
+#endif
+#if LF_JSON_SIMD
+#include <emmintrin.h>
+#endif
+#ifndef LF_JSON_X86_AVX2
+#if LF_JSON_SIMD && defined(__x86_64__) && !defined(__CUDACC__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_JSON_X86_AVX2 1
+#else
+#define LF_JSON_X86_AVX2 0
+#endif
+#endif
+#if LF_JSON_X86_AVX2
+#include <immintrin.h>
 #endif
 
 namespace lf {
@@ -55,6 +70,13 @@ class JsonReader {
     if (i != t.size()) fail("Unexpected non-whitespace character after JSON");
     return v;
   }
+  const std::string& text() const noexcept { return t; }
+  size_t pos() const noexcept { return i; }
+  void setPos(size_t p) noexcept { i = p; }
+  void skipSpace() { space(); }
+  std::string readString() { return string(); }
+  Json readValue() { return value(); }
+  double readNumber() { return parseNumberValue(); }
 
  private:
   static constexpr int MAX_DEPTH = 256;
@@ -117,16 +139,38 @@ class JsonReader {
       fail("Expected ',' or '}'");
     }
   }
-  Json array() {
+  Json array(size_t hintArrCap = 0) {
     DepthGuard guard(depth, *this);
     Json v; v.kind = Json::Array; ++i;
+    if (hintArrCap > 0) v.a.reserve(hintArrCap);
     space();
-    if (i < t.size() && t[i] == ']') { ++i; return v; }
+    const char* d = t.data();
+    const size_t n = t.size();
+    if (i < n && d[i] == ']') { ++i; return v; }
+    size_t childArrHint = 0;
     for (;;) {
-      v.a.push_back(value());
+      if (i >= n) fail("Unexpected end of JSON input");
+      const char ch = d[i];
+      if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        Json& elem = v.a.emplace_back();
+        elem.kind = Json::Number;
+        elem.n = parseNumberValue();
+      } else if (ch == '[') {
+        Json child = array(childArrHint);
+        childArrHint = child.a.size();
+        v.a.push_back(std::move(child));
+      } else {
+        v.a.push_back(value());
+      }
+      if (i < n && d[i] == ',') {
+        ++i;
+        if (i < n && (d[i] == ' ' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t')) space();
+        continue;
+      }
+      if (i < n && d[i] == ']') { ++i; return v; }
       space();
-      if (i < t.size() && t[i] == ',') { ++i; continue; }
-      if (i < t.size() && t[i] == ']') { ++i; return v; }
+      if (i < n && d[i] == ',') { ++i; space(); continue; }
+      if (i < n && d[i] == ']') { ++i; return v; }
       fail("Expected ',' or ']'");
     }
   }
@@ -153,8 +197,44 @@ class JsonReader {
     }
     return v;
   }
+#if LF_JSON_X86_AVX2
+  static bool jsonHasAvx2() noexcept {
+    static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+      __builtin_cpu_init();
+#endif
+      return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return yes;
+  }
+  __attribute__((target("avx2")))
+  static size_t scanPlainStringAvx2(const char* d, size_t i, size_t n) noexcept {
+    const __m256i vQuote = _mm256_set1_epi8('"');
+    const __m256i vSlash = _mm256_set1_epi8('\\');
+    const __m256i vCtrlMax = _mm256_set1_epi8(0x1f);
+    const __m256i vZero = _mm256_setzero_si256();
+    while (i + 32 <= n) {
+      const __m256i v = _mm256_loadu_si256((const __m256i*)(d + i));
+      const __m256i hit = _mm256_or_si256(
+          _mm256_or_si256(_mm256_cmpeq_epi8(v, vQuote), _mm256_cmpeq_epi8(v, vSlash)),
+          _mm256_cmpeq_epi8(_mm256_subs_epu8(v, vCtrlMax), vZero));
+      const unsigned mask = (unsigned)_mm256_movemask_epi8(hit);
+      if (mask != 0u) return i + (size_t)__builtin_ctz(mask);
+      i += 32;
+    }
+    while (i < n) {
+      unsigned char uc = (unsigned char)d[i];
+      if (uc == '"' || uc == '\\' || uc < 0x20) break;
+      ++i;
+    }
+    return i;
+  }
+#endif
   static size_t scanPlainString(const char* d, size_t i, size_t n) noexcept {
-#if LF_JSON_SSE2
+#if LF_JSON_X86_AVX2
+    if (i + 32 <= n && jsonHasAvx2()) return scanPlainStringAvx2(d, i, n);
+#endif
+#if LF_JSON_SIMD
     const __m128i vQuote = _mm_set1_epi8('"');
     const __m128i vSlash = _mm_set1_epi8('\\');
     const __m128i vCtrlMax = _mm_set1_epi8(0x1f);
@@ -207,13 +287,13 @@ class JsonReader {
       if ((unsigned char)c < 0x20) fail("Bad control character in string literal");
       if (i >= n) break;
       char e = d[i++];
+      if (e == 'n') { out.push_back('\n'); continue; }
       switch (e) {
         case '"': out += '"'; break;
         case '\\': out += '\\'; break;
         case '/': out += '/'; break;
         case 'b': out += '\b'; break;
         case 'f': out += '\f'; break;
-        case 'n': out += '\n'; break;
         case 'r': out += '\r'; break;
         case 't': out += '\t'; break;
         case 'u': {
@@ -233,43 +313,84 @@ class JsonReader {
     }
     fail("Unterminated string in JSON");
   }
-  Json number() {
+  double parseNumberValue() {
     const char* d = t.data();
     const size_t n = t.size();
-    size_t start = i;
-    if (d[i] == '-') ++i;
-    if (i < n && d[i] == '0') ++i;
-    else if (i < n && d[i] >= '1' && d[i] <= '9') while (i < n && d[i] >= '0' && d[i] <= '9') ++i;
-    else fail("No number after minus sign");
+    const size_t start = i;
+    bool neg = false;
+    if (d[i] == '-') { neg = true; ++i; }
+    uint64_t mantissa = 0;
+    int sigDigits = 0;
+    bool fastOk = true;
+    if (i < n && d[i] == '0') {
+      ++i;
+    } else if (i < n && d[i] >= '1' && d[i] <= '9') {
+      while (i < n && d[i] >= '0' && d[i] <= '9') {
+        const unsigned dig = (unsigned)(d[i++] - '0');
+        if (sigDigits < 18) { mantissa = mantissa * 10ULL + dig; ++sigDigits; }
+        else fastOk = false;
+      }
+    } else {
+      fail("No number after minus sign");
+    }
+    int fracDigits = 0;
     if (i < n && d[i] == '.') {
       ++i;
       if (i >= n || d[i] < '0' || d[i] > '9') fail("Unterminated fractional number");
-      while (i < n && d[i] >= '0' && d[i] <= '9') ++i;
+      while (i < n && d[i] >= '0' && d[i] <= '9') {
+        const unsigned dig = (unsigned)(d[i++] - '0');
+        ++fracDigits;
+        if (mantissa == 0 && dig == 0) continue;
+        if (sigDigits < 18) { mantissa = mantissa * 10ULL + dig; ++sigDigits; }
+        else fastOk = false;
+      }
     }
+    int expVal = 0;
+    bool expNeg = false;
     if (i < n && (d[i] == 'e' || d[i] == 'E')) {
       ++i;
-      if (i < n && (d[i] == '+' || d[i] == '-')) ++i;
+      if (i < n && (d[i] == '+' || d[i] == '-')) { expNeg = (d[i] == '-'); ++i; }
       if (i >= n || d[i] < '0' || d[i] > '9') fail("Exponent part is missing a number");
-      while (i < n && d[i] >= '0' && d[i] <= '9') ++i;
+      while (i < n && d[i] >= '0' && d[i] <= '9') {
+        const unsigned dig = (unsigned)(d[i++] - '0');
+        if (expVal < 10000) expVal = expVal * 10 + (int)dig;
+        else fastOk = false;
+      }
     }
-    Json v; v.kind = Json::Number;
+    // Exact IEEE-754 binary64 fast path (Clinger's theorem): integers <= 2^53 - 1 and 10^0..10^22 are exact.
+    if (fastOk) {
+      if (mantissa == 0) return neg ? -0.0 : 0.0;
+      if (sigDigits <= 15 && mantissa <= 9007199254740991ULL) {
+        const int netExp = (expNeg ? -expVal : expVal) - fracDigits;
+        if (netExp >= -22 && netExp <= 22) {
+          static constexpr double kPow10[23] = {
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+            1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+          };
+          const double val = netExp == 0 ? (double)mantissa
+                           : (netExp > 0 ? (double)mantissa * kPow10[netExp]
+                                         : (double)mantissa / kPow10[-netExp]);
+          return neg ? -val : val;
+        }
+      }
+    }
     const size_t len = i - start;
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
     double val = 0;
     auto res = std::from_chars(d + start, d + i, val);
-    if (res.ec == std::errc{} && res.ptr == d + i) {
-      v.n = val;
-      return v;
-    }
+    if (res.ec == std::errc{} && res.ptr == d + i) return val;
 #endif
     if (len < 128) {
       char buf[128];
       std::memcpy(buf, d + start, len);
       buf[len] = '\0';
-      v.n = std::strtod(buf, nullptr);
-    } else {
-      v.n = std::strtod(t.substr(start, len).c_str(), nullptr);
+      return std::strtod(buf, nullptr);
     }
+    return std::strtod(t.substr(start, len).c_str(), nullptr);
+  }
+  Json number() {
+    Json v; v.kind = Json::Number;
+    v.n = parseNumberValue();
     return v;
   }
 };

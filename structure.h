@@ -1,13 +1,18 @@
 // Shared atom records and mmCIF output for native folding backends.
 #pragma once
 #include <cerrno>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 #ifdef __linux__
 #include <fcntl.h>
@@ -45,38 +50,196 @@ struct ScoreAtom {
   int molecule = 0;           // 0 unknown, 1 protein, 2 DNA, 3 RNA, 4 non-polymer
 };
 
+namespace structure_detail {
+
+inline void appendUInt(std::string& out, uint64_t v) {
+  char buf[24];
+  char* p = buf + sizeof(buf);
+  do { *--p = (char)('0' + (v % 10)); v /= 10; } while (v != 0);
+  out.append(p, (size_t)(buf + sizeof(buf) - p));
+}
+
+inline void appendInt(std::string& out, int64_t v) {
+  if (v < 0) {
+    out.push_back('-');
+    appendUInt(out, (uint64_t)(-(v + 1)) + 1ULL);
+  } else {
+    appendUInt(out, (uint64_t)v);
+  }
+}
+
+// Byte-exact equivalent of snprintf("%.3f", (double)v) for IEEE-754 floats (falls back near half-way ties or |v| > 1e6).
+inline void appendFixed3(std::string& out, float fv) {
+  const double dv = (double)fv;
+  if (std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
+    const double scaled = std::fabs(dv) * 1000.0;
+    const double fl = std::floor(scaled);
+    const double frac = scaled - fl;
+    if (std::fabs(frac - 0.5) >= 1e-5) {
+      const uint64_t n = (uint64_t)(frac > 0.5 ? fl + 1.0 : fl);
+      if (std::signbit(dv)) out.push_back('-');
+      appendUInt(out, n / 1000ULL);
+      const uint64_t r = n % 1000ULL;
+      char tail[4] = {'.', (char)('0' + (r / 100ULL)), (char)('0' + ((r / 10ULL) % 10ULL)), (char)('0' + (r % 10ULL))};
+      out.append(tail, 4);
+      return;
+    }
+  }
+  char b[64];
+  const int len = std::snprintf(b, sizeof b, "%.3f", dv);
+  if (len > 0) out.append(b, (size_t)len);
+}
+
+// Byte-exact equivalent of snprintf("%.2f", (double)v) for IEEE-754 floats.
+inline void appendFixed2(std::string& out, float fv) {
+  const double dv = (double)fv;
+  if (std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
+    const double scaled = std::fabs(dv) * 100.0;
+    const double fl = std::floor(scaled);
+    const double frac = scaled - fl;
+    if (std::fabs(frac - 0.5) >= 1e-5) {
+      const uint64_t n = (uint64_t)(frac > 0.5 ? fl + 1.0 : fl);
+      if (std::signbit(dv)) out.push_back('-');
+      appendUInt(out, n / 100ULL);
+      const uint64_t r = n % 100ULL;
+      char tail[3] = {'.', (char)('0' + (r / 10ULL)), (char)('0' + (r % 10ULL))};
+      out.append(tail, 3);
+      return;
+    }
+  }
+  char b[64];
+  const int len = std::snprintf(b, sizeof b, "%.2f", dv);
+  if (len > 0) out.append(b, (size_t)len);
+}
+
+struct FileGuard {
+  FILE* f = nullptr;
+  explicit FileGuard(FILE* fp) noexcept : f(fp) {}
+  ~FileGuard() { if (f) std::fclose(f); }
+  FileGuard(const FileGuard&) = delete;
+  FileGuard& operator=(const FileGuard&) = delete;
+  FILE* release() noexcept { FILE* t = f; f = nullptr; return t; }
+};
+
+struct LinkKey10 {
+  char b[10];
+  bool operator==(const LinkKey10& o) const noexcept { return std::memcmp(b, o.b, 10) == 0; }
+};
+struct LinkKey10Hash {
+  size_t operator()(const LinkKey10& k) const noexcept {
+    uint64_t lo = 0;
+    uint16_t hi = 0;
+    std::memcpy(&lo, k.b, 8);
+    std::memcpy(&hi, k.b + 8, 2);
+    uint64_t h = lo ^ ((uint64_t)hi * 0x9e3779b97f4a7c15ULL);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (size_t)h;
+  }
+};
+
+inline LinkKey10 makeLinkKey(const char* line, size_t start) noexcept {
+  LinkKey10 k;
+  std::memcpy(k.b, line + start, 4);
+  std::memcpy(k.b + 4, line + start + 9, 6);
+  return k;
+}
+
+inline std::string_view trimSpaces(const char* p, size_t len) noexcept {
+  size_t a = 0, b = len;
+  while (a < b && p[a] == ' ') ++a;
+  while (b > a && p[b - 1] == ' ') --b;
+  return std::string_view(p + a, b - a);
+}
+
+inline int parsePdbInt(const char* p, size_t len) {
+  size_t a = 0;
+  while (a < len && (p[a] == ' ' || p[a] == '\t')) ++a;
+  if (a < len) {
+    const char* s = p + a;
+    if (*s == '+') {
+      if (s + 1 < p + len && s[1] >= '0' && s[1] <= '9') ++s;
+      else return std::stoi(std::string(p, len));
+    }
+    int val = 0;
+    auto res = std::from_chars(s, p + len, val);
+    if (res.ec == std::errc{}) return val;
+  }
+  return std::stoi(std::string(p, len));
+}
+
+inline float parsePdbFloat(const char* p, size_t len) {
+  char buf[32];
+  if (len < sizeof(buf)) {
+    std::memcpy(buf, p, len);
+    buf[len] = '\0';
+    char* end = nullptr;
+    errno = 0;
+    float v = std::strtof(buf, &end);
+    if (end != buf && errno == 0) return v;
+  }
+  return std::stof(std::string(p, len));
+}
+
+inline double parsePdbDouble(const char* p, size_t len) {
+  char buf[32];
+  if (len < sizeof(buf)) {
+    std::memcpy(buf, p, len);
+    buf[len] = '\0';
+    char* end = nullptr;
+    errno = 0;
+    double v = std::strtod(buf, &end);
+    if (end != buf && errno == 0) return v;
+  }
+  return std::stod(std::string(p, len));
+}
+
+}  // namespace structure_detail
+
 // The atoms as the PDB writes them: template.pdb's records when the exporter wrote one, else the
 // batch's own (writePdb's fallback)
 // A PDB's records: the slot from the x column (template.pdb), or (coords given) each record's own
 // coordinates, its slot its index
 inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coords, bool singleModel = false) {
   std::vector<ScoreAtom> out;
-  auto trim = [](std::string s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' ');
-                                   return a == std::string::npos ? std::string() : s.substr(a, b - a + 1); };
   std::string line;
   bool seenModel = false;
   while (std::getline(in, line)) {
-    if (singleModel && line.compare(0, 6, "MODEL ") == 0) {
+    const char* d = line.data();
+    const size_t len = line.size();
+    if (singleModel && len >= 6 && std::memcmp(d, "MODEL ", 6) == 0) {
       if (seenModel) throw std::runtime_error("multiple MODEL records: split the PDB before scoring");
       seenModel = true;
     }
-    if (line.size() < 54 || (line.compare(0, 4, "ATOM") && line.compare(0, 6, "HETATM"))) continue;
+    if (len < 54) continue;
+    const bool isAtom = std::memcmp(d, "ATOM", 4) == 0;
+    const bool isHet = !isAtom && std::memcmp(d, "HETATM", 6) == 0;
+    if (!isAtom && !isHet) continue;
     ScoreAtom a;
     if (coords) {
       a.slot = out.size();
-      for (int k = 0; k < 3; ++k) coords->push_back(std::stof(line.substr(30 + 8 * k, 8)));
+      for (int k = 0; k < 3; ++k) coords->push_back(structure_detail::parsePdbFloat(d + 30 + 8 * k, 8));
     } else {
-      a.slot = (size_t)std::lround(std::stod(line.substr(30, 8)));
+      a.slot = (size_t)std::lround(structure_detail::parsePdbDouble(d + 30, 8));
     }
-    a.het = !line.compare(0, 6, "HETATM");
-    a.name = trim(line.substr(12, 4)); a.res = trim(line.substr(17, 3)); a.comp = a.res; a.chain = line.substr(21, 1);
-    a.seq = std::stoi(line.substr(22, 5));      // (from residue 10,000 on, the insertion code's column holds a digit: pdb.h)
-    a.icode = line[26] >= '0' && line[26] <= '9' ? ' ' : line[26];
+    a.het = isHet;
+    auto nm = structure_detail::trimSpaces(d + 12, 4);
+    a.name.assign(nm.data(), nm.size());
+    auto rs = structure_detail::trimSpaces(d + 17, 3);
+    a.res.assign(rs.data(), rs.size());
+    a.comp = a.res;
+    a.chain.assign(d + 21, 1);
+    a.seq = structure_detail::parsePdbInt(d + 22, 5);      // (from residue 10,000 on, the insertion code's column holds a digit: pdb.h)
+    a.icode = d[26] >= '0' && d[26] <= '9' ? ' ' : d[26];
     // (to the line's end, not columns 77-78: template.pdb's x holds the atom's slot, and from slot 10,000 on it is nine
     // characters in an eight-character field - every column after it one to the right, so a chlorine read " C" and was
     // written to the mmCIF as carbon; a one-letter element read blank and fell back to its name's first letter)
-    a.element = line.size() > 76 ? trim(line.substr(76)) : std::string();
-    out.push_back(a);
+    if (len > 76) {
+      auto el = structure_detail::trimSpaces(d + 76, len - 76);
+      a.element.assign(el.data(), el.size());
+    }
+    out.push_back(std::move(a));
   }
   return out;
 }
@@ -163,13 +326,23 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
     }
   }
   std::vector<size_t> order;
+  order.reserve(atoms.size());
   std::string name = path.substr(path.find_last_of('/') + 1);
   name = name.substr(0, name.find_last_of('.'));
   for (char& c : name) if (c <= ' ' || c > '~') c = '_';      // (a data block's name is printable ASCII with no spaces)
-  FILE* f = fopen(path.c_str(), "w");
-  if (!f) throw std::runtime_error("cannot write " + path + ": " + std::strerror(errno));
-  fprintf(f, "data_%s\n#\n_entry.id '%s'\n#\nloop_\n_entity.id\n_entity.type\n", name.c_str(), name.c_str());
-  for (size_t e = 0; e < firstOfEntity.size(); ++e) fprintf(f, "%zu %s\n", e + 1, chains[firstOfEntity[e]].polymer ? "polymer" : "non-polymer");
+  FILE* fp = fopen(path.c_str(), "w");
+  if (!fp) {
+    const int err = errno;
+    throw std::runtime_error("cannot write " + path + ": " + std::strerror(err));
+  }
+  structure_detail::FileGuard fguard(fp);
+  std::string out;
+  out.reserve(atoms.size() * 96 + 4096);
+  out += "data_"; out += name; out += "\n#\n_entry.id '"; out += name; out += "'\n#\nloop_\n_entity.id\n_entity.type\n";
+  for (size_t e = 0; e < firstOfEntity.size(); ++e) {
+    structure_detail::appendUInt(out, e + 1);
+    out += chains[firstOfEntity[e]].polymer ? " polymer\n" : " non-polymer\n";
+  }
   // the polymers' types and sequences, and the chains' entities (what AF3's own reader requires)
   auto dnaRes = [](const std::string& r) { return r == "DA" || r == "DC" || r == "DG" || r == "DT"; };
   auto polyType = [&](const ScoreChain& c) {
@@ -178,123 +351,217 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
     return "polyribonucleotide";
   };
   // A loop with no rows is invalid CIF; ligand-only outputs have no polymer categories.
-  if (hasPolymer) fprintf(f, "#\nloop_\n_entity_poly.entity_id\n_entity_poly.type\n");
+  if (hasPolymer) out += "#\nloop_\n_entity_poly.entity_id\n_entity_poly.type\n";
   for (size_t e = 0; e < firstOfEntity.size(); ++e)
-    if (chains[firstOfEntity[e]].polymer) fprintf(f, "%zu %s\n", e + 1, polyType(chains[firstOfEntity[e]]));
-  if (hasPolymer) fprintf(f, "#\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n_entity_poly_seq.hetero\n");
+    if (chains[firstOfEntity[e]].polymer) {
+      structure_detail::appendUInt(out, e + 1);
+      out.push_back(' '); out += polyType(chains[firstOfEntity[e]]); out.push_back('\n');
+    }
+  if (hasPolymer) out += "#\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n_entity_poly_seq.hetero\n";
   for (size_t e = 0; e < firstOfEntity.size(); ++e) {
     const ScoreChain& chain = chains[firstOfEntity[e]];
     if (!chain.polymer) continue;
-    for (auto& r : chain.residues) {
-      const ScoreAtom& a = atoms[r.atoms[0]];
-      fprintf(f, "%zu %zu %s n\n", e + 1, (size_t)(&r - chain.residues.data()) + 1, a.comp.c_str());
+    for (size_t k = 0; k < chain.residues.size(); ++k) {
+      const ScoreAtom& a = atoms[chain.residues[k].atoms[0]];
+      structure_detail::appendUInt(out, e + 1); out.push_back(' ');
+      structure_detail::appendUInt(out, k + 1); out.push_back(' ');
+      out += a.comp; out += " n\n";
     }
   }
-  fprintf(f, "#\nloop_\n_struct_asym.id\n_struct_asym.entity_id\n");
-  for (size_t c = 0; c < chains.size(); ++c) fprintf(f, "%s %d\n", chains[c].id.c_str(), entityOf[c]);
+  out += "#\nloop_\n_struct_asym.id\n_struct_asym.entity_id\n";
+  for (size_t c = 0; c < chains.size(); ++c) {
+    out += chains[c].id; out.push_back(' '); structure_detail::appendInt(out, entityOf[c]); out.push_back('\n');
+  }
   // each residue's label number beside its authored one (AF3's writer: structure_tables.py), which a reader needs
   // to place an atom whose auth_seq_id is not its label_seq_id
-  auto insCode = [](char c) { return c == ' ' ? std::string(".") : std::string(1, c); };
   if (hasPolymer) {
-    fprintf(f, "#\nloop_\n_pdbx_poly_seq_scheme.asym_id\n_pdbx_poly_seq_scheme.entity_id\n_pdbx_poly_seq_scheme.seq_id\n"
-               "_pdbx_poly_seq_scheme.mon_id\n_pdbx_poly_seq_scheme.pdb_seq_num\n_pdbx_poly_seq_scheme.auth_seq_num\n"
-               "_pdbx_poly_seq_scheme.pdb_strand_id\n_pdbx_poly_seq_scheme.pdb_ins_code\n_pdbx_poly_seq_scheme.hetero\n");
+    out += "#\nloop_\n_pdbx_poly_seq_scheme.asym_id\n_pdbx_poly_seq_scheme.entity_id\n_pdbx_poly_seq_scheme.seq_id\n"
+           "_pdbx_poly_seq_scheme.mon_id\n_pdbx_poly_seq_scheme.pdb_seq_num\n_pdbx_poly_seq_scheme.auth_seq_num\n"
+           "_pdbx_poly_seq_scheme.pdb_strand_id\n_pdbx_poly_seq_scheme.pdb_ins_code\n_pdbx_poly_seq_scheme.hetero\n";
     for (size_t c = 0; c < chains.size(); ++c) {
       if (!chains[c].polymer) continue;
       for (size_t k = 0; k < chains[c].residues.size(); ++k) {
         const ScoreAtom& a = atoms[chains[c].residues[k].atoms[0]];
-        fprintf(f, "%s %d %zu %s %d %d %s %s n\n", chains[c].id.c_str(), entityOf[c], k + 1, a.comp.c_str(), a.seq, a.seq,
-                chains[c].id.c_str(), insCode(a.icode).c_str());
+        out += chains[c].id; out.push_back(' ');
+        structure_detail::appendInt(out, entityOf[c]); out.push_back(' ');
+        structure_detail::appendUInt(out, k + 1); out.push_back(' ');
+        out += a.comp; out.push_back(' ');
+        structure_detail::appendInt(out, a.seq); out.push_back(' ');
+        structure_detail::appendInt(out, a.seq); out.push_back(' ');
+        out += chains[c].id; out.push_back(' ');
+        out.push_back(a.icode == ' ' ? '.' : a.icode);
+        out += " n\n";
       }
     }
   }
   bool hasLigand = false;
   for (const auto& chain : chains) hasLigand |= !chain.polymer;
   if (hasLigand) {
-    fprintf(f, "#\nloop_\n_pdbx_nonpoly_scheme.asym_id\n_pdbx_nonpoly_scheme.entity_id\n_pdbx_nonpoly_scheme.mon_id\n"
-               "_pdbx_nonpoly_scheme.pdb_seq_num\n_pdbx_nonpoly_scheme.auth_seq_num\n_pdbx_nonpoly_scheme.pdb_strand_id\n"
-               "_pdbx_nonpoly_scheme.pdb_ins_code\n");
+    out += "#\nloop_\n_pdbx_nonpoly_scheme.asym_id\n_pdbx_nonpoly_scheme.entity_id\n_pdbx_nonpoly_scheme.mon_id\n"
+           "_pdbx_nonpoly_scheme.pdb_seq_num\n_pdbx_nonpoly_scheme.auth_seq_num\n_pdbx_nonpoly_scheme.pdb_strand_id\n"
+           "_pdbx_nonpoly_scheme.pdb_ins_code\n";
     for (size_t c = 0; c < chains.size(); ++c) {
       if (chains[c].polymer) continue;
       for (const auto& r : chains[c].residues) {
         const ScoreAtom& a = atoms[r.atoms[0]];
-        fprintf(f, "%s %d %s %d %d %s %s\n", chains[c].id.c_str(), entityOf[c], a.comp.c_str(), a.seq, a.seq,
-                chains[c].id.c_str(), insCode(a.icode).c_str());
+        out += chains[c].id; out.push_back(' ');
+        structure_detail::appendInt(out, entityOf[c]); out.push_back(' ');
+        out += a.comp; out.push_back(' ');
+        structure_detail::appendInt(out, a.seq); out.push_back(' ');
+        structure_detail::appendInt(out, a.seq); out.push_back(' ');
+        out += chains[c].id; out.push_back(' ');
+        out.push_back(a.icode == ' ' ? '.' : a.icode);
+        out.push_back('\n');
       }
     }
   }
-  fprintf(f, "#\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
-             "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n"
-             "_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n"
-             "_atom_site.Cartn_z\n_atom_site.occupancy\n");
-  if (bfactors) fprintf(f, "_atom_site.B_iso_or_equiv\n");
-  fprintf(f, "_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n");
+  out += "#\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+         "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n"
+         "_atom_site.label_seq_id\n_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n"
+         "_atom_site.Cartn_z\n_atom_site.occupancy\n";
+  if (bfactors) out += "_atom_site.B_iso_or_equiv\n";
+  out += "_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n";
   size_t serial = 1;
-  std::vector<std::string> labelSeq(atoms.size(), ".");   // each atom's label_seq_id, for _struct_conn too
+  std::vector<size_t> labelSeqNum(atoms.size(), 0);   // each atom's label_seq_id (0 -> "."), for _struct_conn too
   for (size_t c = 0; c < chains.size(); ++c)
-    for (size_t k = 0; k < chains[c].residues.size(); ++k)
-      for (size_t i : chains[c].residues[k].atoms) if (chains[c].polymer) labelSeq[i] = std::to_string(k + 1);
-  for (size_t c = 0; c < chains.size(); ++c)
-    for (auto& r : chains[c].residues)
+    if (chains[c].polymer)
+      for (size_t k = 0; k < chains[c].residues.size(); ++k)
+        for (size_t i : chains[c].residues[k].atoms) labelSeqNum[i] = k + 1;
+  for (size_t c = 0; c < chains.size(); ++c) {
+    const int entId = entityOf[c];
+    for (const auto& r : chains[c].residues) {
       for (size_t i : r.atoms) {
         const ScoreAtom& a = atoms[i];
         order.push_back(a.slot);
-        std::string el = a.element.empty() ? a.name.substr(0, 1) : a.element;
-        std::string atomId = a.name.find('\'') != std::string::npos ? "\"" + a.name + "\"" : a.name;
-        const std::string& seq = labelSeq[i];
-        fprintf(f, "%s %zu %s %s . %s %s %d %s %s %.3f %.3f %.3f 1.00", a.het ? "HETATM" : "ATOM", serial++,
-                el.c_str(), atomId.c_str(), a.comp.c_str(), a.chain.c_str(), entityOf[c], seq.c_str(),
-                a.icode == ' ' ? "?" : std::string(1, a.icode).c_str(), x[a.slot * 3], x[a.slot * 3 + 1], x[a.slot * 3 + 2]);
-        if (bfactors) fprintf(f, " %.2f", bfactors[a.slot]);
-        fprintf(f, " %d %s 1\n", a.seq, a.chain.c_str());
+        out += a.het ? "HETATM " : "ATOM ";
+        structure_detail::appendUInt(out, serial++);
+        out.push_back(' ');
+        if (!a.element.empty()) out += a.element;
+        else if (!a.name.empty()) out.push_back(a.name[0]);
+        out.push_back(' ');
+        if (a.name.find('\'') != std::string::npos) { out.push_back('"'); out += a.name; out.push_back('"'); }
+        else out += a.name;
+        out += " . ";
+        out += a.comp; out.push_back(' ');
+        out += a.chain; out.push_back(' ');
+        structure_detail::appendInt(out, entId); out.push_back(' ');
+        const size_t lseq = labelSeqNum[i];
+        if (lseq > 0) structure_detail::appendUInt(out, lseq);
+        else out.push_back('.');
+        out.push_back(' ');
+        out.push_back(a.icode == ' ' ? '?' : a.icode);
+        out.push_back(' ');
+        structure_detail::appendFixed3(out, x[a.slot * 3]); out.push_back(' ');
+        structure_detail::appendFixed3(out, x[a.slot * 3 + 1]); out.push_back(' ');
+        structure_detail::appendFixed3(out, x[a.slot * 3 + 2]);
+        out += " 1.00";
+        if (bfactors) { out.push_back(' '); structure_detail::appendFixed2(out, bfactors[a.slot]); }
+        out.push_back(' ');
+        structure_detail::appendInt(out, a.seq); out.push_back(' ');
+        out += a.chain; out += " 1\n";
       }
-  if (!links.empty()) {
-    fprintf(f, "#\nloop_\n_struct_conn.id\n_struct_conn.conn_type_id\n");
-    for (int p : {1, 2}) fprintf(f, "_struct_conn.ptnr%d_label_asym_id\n_struct_conn.ptnr%d_label_comp_id\n"
-      "_struct_conn.ptnr%d_label_seq_id\n_struct_conn.ptnr%d_auth_seq_id\n_struct_conn.ptnr%d_label_atom_id\n"
-      "_struct_conn.ptnr%d_auth_asym_id\n", p, p, p, p, p, p);   // (a glycan's sugars are told apart only by the auth ids)
-    for (size_t k = 0; k < links.size(); ++k) {
-      fprintf(f, "%zu covale", k + 1);
-      for (size_t i : {links[k].first, links[k].second}) {
-        const auto& a = atoms.at(i);
-        fprintf(f, " %s %s %s %d \"%s\" %s", a.chain.c_str(), a.comp.c_str(), labelSeq.at(i).c_str(), a.seq, a.name.c_str(), a.chain.c_str());
-      }
-      fprintf(f, "\n");
     }
   }
-  fprintf(f, "#\n");
-  const bool bad = ferror(f) != 0;
-  if (fclose(f) != 0 || bad) throw std::runtime_error("cannot write " + path);      // (a full disk shows at the close)
+  if (!links.empty()) {
+    out += "#\nloop_\n_struct_conn.id\n_struct_conn.conn_type_id\n";
+    for (int p : {1, 2}) {
+      const char ps[2] = {(char)('0' + p), '\0'};
+      out += "_struct_conn.ptnr"; out += ps; out += "_label_asym_id\n_struct_conn.ptnr"; out += ps;
+      out += "_label_comp_id\n_struct_conn.ptnr"; out += ps; out += "_label_seq_id\n_struct_conn.ptnr"; out += ps;
+      out += "_auth_seq_id\n_struct_conn.ptnr"; out += ps; out += "_label_atom_id\n_struct_conn.ptnr"; out += ps;
+      out += "_auth_asym_id\n";   // (a glycan's sugars are told apart only by the auth ids)
+    }
+    for (size_t k = 0; k < links.size(); ++k) {
+      structure_detail::appendUInt(out, k + 1);
+      out += " covale";
+      for (size_t i : {links[k].first, links[k].second}) {
+        const auto& a = atoms.at(i);
+        const size_t lseq = labelSeqNum.at(i);
+        out.push_back(' '); out += a.chain; out.push_back(' '); out += a.comp; out.push_back(' ');
+        if (lseq > 0) structure_detail::appendUInt(out, lseq);
+        else out.push_back('.');
+        out.push_back(' '); structure_detail::appendInt(out, a.seq);
+        out += " \""; out += a.name; out += "\" "; out += a.chain;
+      }
+      out.push_back('\n');
+    }
+  }
+  out += "#\n";
+  const bool wroteAll = std::fwrite(out.data(), 1, out.size(), fp) == out.size();
+  const bool bad = !wroteAll || std::ferror(fp) != 0;
+  FILE* toClose = fguard.release();
+  if (std::fclose(toClose) != 0 || bad) throw std::runtime_error("cannot write " + path);      // (a full disk shows at the close)
   return order;
 }
 inline bool cifPath(const std::string& p) { return p.size() > 4 && p.substr(p.size() - 4) == ".cif"; }
 
 // Preserve declared links from the featuriser's atom records, including modified residues.
 inline std::vector<std::pair<size_t, size_t>> pdbLinks(const std::string& path) {
-  std::ifstream in(path);
-  std::map<std::string, std::vector<size_t>> byAtom;
-  std::vector<std::pair<std::string, std::string>> keys;
-  auto key = [](const std::string& line, size_t start) { return line.substr(start, 4) + line.substr(start + 9, 6); };
-  std::string line;
-  size_t index = 0;
-  while (std::getline(in, line)) {
-    if ((!line.compare(0, 4, "ATOM") || !line.compare(0, 6, "HETATM")) && line.size() >= 27) {
-      byAtom[key(line, 12)].push_back(index++);
-    } else if (!line.compare(0, 4, "LINK") && line.size() >= 57) {
-      keys.push_back({key(line, 12), key(line, 42)});
+  FILE* fp = std::fopen(path.c_str(), "rb");
+  if (!fp) return {};
+  structure_detail::FileGuard fguard(fp);
+  std::string text;
+  if (std::fseek(fp, 0, SEEK_END) == 0) {
+    const long sz = std::ftell(fp);
+    if (sz > 0) text.reserve((size_t)sz);
+    std::rewind(fp);
+  }
+  char chunk[65536];
+  for (;;) {
+    const size_t got = std::fread(chunk, 1, sizeof chunk, fp);
+    if (got > 0) text.append(chunk, got);
+    if (got < sizeof chunk) break;
+  }
+  const char* d = text.data();
+  const size_t n = text.size();
+  // Pass 1: collect LINK records first; fast-exit when there are no LINK lines (avoids indexing all atoms).
+  std::vector<std::pair<structure_detail::LinkKey10, structure_detail::LinkKey10>> keys;
+  struct Match { size_t firstIndex = 0; uint8_t count = 0; };
+  std::unordered_map<structure_detail::LinkKey10, Match, structure_detail::LinkKey10Hash> needed;
+  for (size_t pos = 0; pos < n;) {
+    const void* nl = std::memchr(d + pos, '\n', n - pos);
+    size_t end = nl ? (size_t)((const char*)nl - d) : n;
+    size_t len = end - pos;
+    if (len > 0 && d[pos + len - 1] == '\r') --len;
+    if (len >= 57 && std::memcmp(d + pos, "LINK", 4) == 0) {
+      auto ka = structure_detail::makeLinkKey(d + pos, 12);
+      auto kb = structure_detail::makeLinkKey(d + pos, 42);
+      keys.push_back({ka, kb});
+      needed.emplace(ka, Match{});
+      needed.emplace(kb, Match{});
     }
+    pos = nl ? end + 1 : n;
+  }
+  if (keys.empty()) return {};
+  // Pass 2: match only the sparse set of atom keys referenced by LINK records.
+  size_t index = 0;
+  for (size_t pos = 0; pos < n;) {
+    const void* nl = std::memchr(d + pos, '\n', n - pos);
+    size_t end = nl ? (size_t)((const char*)nl - d) : n;
+    size_t len = end - pos;
+    if (len > 0 && d[pos + len - 1] == '\r') --len;
+    if (len >= 27 && (std::memcmp(d + pos, "ATOM", 4) == 0 || std::memcmp(d + pos, "HETATM", 6) == 0)) {
+      auto it = needed.find(structure_detail::makeLinkKey(d + pos, 12));
+      if (it != needed.end()) {
+        if (it->second.count == 0) it->second.firstIndex = index;
+        if (it->second.count < 2) ++it->second.count;
+      }
+      ++index;
+    }
+    pos = nl ? end + 1 : n;
   }
   // never throws: this runs when a finished fold is written, and a link it cannot place (an atom not in the records,
   // or two records sharing a PDB chain letter past 62 chains) costs only that _struct_conn row, not the structure
   std::vector<std::pair<size_t, size_t>> links;
-  for (auto& k : keys) {
-    auto a = byAtom.find(k.first), b = byAtom.find(k.second);
-    if (a == byAtom.end() || b == byAtom.end() || a->second.size() != 1 || b->second.size() != 1) {
-      fprintf(stderr, "warning: %s: LINK %s - %s names no single atom; left out of _struct_conn\n", path.c_str(),
-              k.first.c_str(), k.second.c_str());
+  links.reserve(keys.size());
+  for (const auto& k : keys) {
+    const auto a = needed.find(k.first), b = needed.find(k.second);
+    if (a == needed.end() || b == needed.end() || a->second.count != 1 || b->second.count != 1) {
+      fprintf(stderr, "warning: %s: LINK %.10s - %.10s names no single atom; left out of _struct_conn\n", path.c_str(),
+              k.first.b, k.second.b);
       continue;
     }
-    links.push_back({a->second.front(), b->second.front()});
+    links.push_back({a->second.firstIndex, b->second.firstIndex});
   }
   return links;
 }

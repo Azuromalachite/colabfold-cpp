@@ -1,16 +1,23 @@
 // Filesystem boundary shared by the native CUDA and Metal request adapters.
 // The existing job reader stays responsible for model semantics.
 #pragma once
+#include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <sys/stat.h>
 #include <unordered_set>
 #include "json.h"
+#include "msa.h"
 #include "search.h"
 #include "zstd.h"
 #include "../rfd4p/featurise/cif.h"
@@ -72,26 +79,96 @@ inline void dumpStringInto(const std::string& s, std::string& out) {
   if (n > seg) out.append(d + seg, n - seg);
   out.push_back('"');
 }
-inline void dumpInto(const Json& j, std::string& out) {
-  if (j.isNull()) { out.append("null", 4); return; }
-  if (j.kind == Json::Bool) { if (j.b) out.append("true", 4); else out.append("false", 5); return; }
-  if (j.isNumber()) {
-    if (!std::isfinite(j.n)) throw std::runtime_error("Cannot write a nonfinite JSON number");
-    char buf[64];
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
-    auto res = std::to_chars(buf, buf + sizeof buf, j.n, std::chars_format::general, 17);
-    if (res.ec == std::errc{}) { out.append(buf, (size_t)(res.ptr - buf)); return; }
-#endif
-    int len = std::snprintf(buf, sizeof buf, "%.17g", j.n);
-    out.append(buf, (size_t)len);
+inline size_t estimateDumpSize(const Json& j, int depth = 0) {
+  if (j.isNull()) return 4;
+  if (j.kind == Json::Bool) return j.b ? 4 : 5;
+  if (j.isNumber()) return 8;
+  if (j.isString()) return j.s.size() + 2;
+  if (j.isArray()) {
+    const size_t n = j.a.size();
+    if (n == 0) return 2;
+    if (j.a[0].isNumber()) return 2 + n * 8;
+    if (j.a[0].isString()) return 2 + n * (j.a[0].s.size() + 3);
+    if (depth >= 2) return 2 + n * 16;
+    size_t est = 2 + n;
+    for (size_t i = 0; i < n; ++i) est += estimateDumpSize(j.a[i], depth + 1);
+    return est;
+  }
+  size_t est = 2 + j.o.size() * 4;
+  for (const auto& [k, v] : j.o) est += k.size() + estimateDumpSize(v, depth + 1);
+  return est;
+}
+
+inline void dumpNumberInto(double v, std::string& out) {
+  if (!std::isfinite(v)) throw std::runtime_error("Cannot write a nonfinite JSON number");
+  if (v >= -999999999999999.0 && v <= 999999999999999.0 && std::trunc(v) == v) {
+    if (v == 0.0) {
+      if (std::signbit(v)) out.append("-0", 2);
+      else out.push_back('0');
+      return;
+    }
+    int64_t iv = (int64_t)v;
+    uint64_t uv = iv < 0 ? ((uint64_t)(-(iv + 1)) + 1ULL) : (uint64_t)iv;
+    char buf[24];
+    char* p = buf + sizeof(buf);
+    do { *--p = (char)('0' + (uv % 10)); uv /= 10; } while (uv != 0);
+    if (iv < 0) *--p = '-';
+    out.append(p, (size_t)(buf + sizeof(buf) - p));
     return;
   }
+  char buf[64];
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+  auto res = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::general, 17);
+  if (res.ec == std::errc{}) { out.append(buf, (size_t)(res.ptr - buf)); return; }
+#endif
+  int len = std::snprintf(buf, sizeof buf, "%.17g", v);
+  out.append(buf, (size_t)len);
+}
+
+inline void dumpInto(const Json& j, std::string& out, bool allowParallel = false) {
+  if (j.isNull()) { out.append("null", 4); return; }
+  if (j.kind == Json::Bool) { if (j.b) out.append("true", 4); else out.append("false", 5); return; }
+  if (j.isNumber()) { dumpNumberInto(j.n, out); return; }
   if (j.isString()) { dumpStringInto(j.s, out); return; }
   if (j.isArray()) {
+    const size_t n = j.a.size();
+    // Parallelize large 2D/nested arrays (such as N x N PAE matrices in confidences.json) across chunks.
+    if (allowParallel && n >= 128 && j.a[0].isArray() && j.a[0].a.size() >= 128) {
+      const size_t chunkRows = std::max<size_t>(32, (n + 15) / 16);
+      const size_t nChunks = (n + chunkRows - 1) / chunkRows;
+      std::vector<std::string> parts(nChunks);
+      std::vector<std::exception_ptr> errs(nChunks);
+      lf::detail::parallelFor(nChunks, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t c = lo; c < hi; ++c) {
+          try {
+            const size_t r0 = c * chunkRows;
+            const size_t r1 = std::min(n, r0 + chunkRows);
+            std::string& dst = parts[c];
+            size_t est = 0;
+            for (size_t i = r0; i < r1; ++i) est += estimateDumpSize(j.a[i], 2) + 1;
+            dst.reserve(est);
+            for (size_t i = r0; i < r1; ++i) {
+              if (i > 0) dst.push_back(',');
+              dumpInto(j.a[i], dst, false);
+            }
+          } catch (...) {
+            errs[c] = std::current_exception();
+          }
+        }
+      });
+      for (auto& e : errs) if (e) std::rethrow_exception(e);
+      size_t addBytes = 2;
+      for (const auto& s : parts) addBytes += s.size();
+      out.reserve(out.size() + addBytes);
+      out.push_back('[');
+      for (const auto& s : parts) out.append(s);
+      out.push_back(']');
+      return;
+    }
     out.push_back('[');
-    for (size_t i = 0; i < j.a.size(); ++i) {
+    for (size_t i = 0; i < n; ++i) {
       if (i) out.push_back(',');
-      dumpInto(j.a[i], out);
+      dumpInto(j.a[i], out, false);
     }
     out.push_back(']');
     return;
@@ -101,36 +178,90 @@ inline void dumpInto(const Json& j, std::string& out) {
     if (i) out.push_back(',');
     dumpStringInto(j.o[i].first, out);
     out.push_back(':');
-    dumpInto(j.o[i].second, out);
+    dumpInto(j.o[i].second, out, allowParallel);
   }
   out.push_back('}');
 }
-inline std::string dump(const Json& j) {
+inline std::string dump(const Json& j, bool allowParallel = true) {
   std::string out;
-  dumpInto(j, out);
+  out.reserve(estimateDumpSize(j));
+  dumpInto(j, out, allowParallel);
   return out;
 }
 inline std::string read(const fs::path& path) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) throw std::runtime_error("Cannot read " + path.string());
-  std::ostringstream out; out << f.rdbuf();
-  if (f.bad()) throw std::runtime_error("Failed reading " + path.string());
-  const auto bytes = out.str();
-  if (zstd::isCompressed(bytes)) return zstd::decompress(bytes, path.string().c_str());
+  const std::string pstr = path.string();
+  FILE* fp = std::fopen(pstr.c_str(), "rb");
+  if (!fp) throw std::runtime_error("Cannot read " + pstr);
+  struct FileGuard {
+    FILE* f;
+    ~FileGuard() { if (f) std::fclose(f); }
+  } guard{fp};
+  std::string bytes;
+#ifdef _WIN32
+  struct __stat64 st;
+  const bool hasStat = (_fstat64(_fileno(fp), &st) == 0);
+  const bool isReg = hasStat && ((st.st_mode & _S_IFMT) == _S_IFREG);
+#else
+  struct stat st;
+  const bool hasStat = (::fstat(::fileno(fp), &st) == 0);
+  const bool isReg = hasStat && S_ISREG(st.st_mode);
+#endif
+  if (isReg && st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)bytes.max_size()) {
+    const size_t sz = (size_t)st.st_size;
+    bytes.resize(sz);
+    size_t got = 0;
+    while (got < sz) {
+      const size_t n = std::fread(&bytes[got], 1, sz - got, fp);
+      got += n;
+      if (n == 0 || got < sz) {
+        if (std::ferror(fp)) throw std::runtime_error("Failed reading " + pstr);
+        if (n == 0) { bytes.resize(got); break; }
+      }
+    }
+    if (got == sz) {
+      char extra[65536];
+      for (;;) {
+        const size_t n = std::fread(extra, 1, sizeof extra, fp);
+        if (n > 0) bytes.append(extra, n);
+        if (n < sizeof extra) {
+          if (std::ferror(fp)) throw std::runtime_error("Failed reading " + pstr);
+          break;
+        }
+      }
+    }
+  } else {
+    char buf[65536];
+    for (;;) {
+      const size_t n = std::fread(buf, 1, sizeof buf, fp);
+      if (n > 0) bytes.append(buf, n);
+      if (n < sizeof buf) {
+        if (std::ferror(fp)) throw std::runtime_error("Failed reading " + pstr);
+        break;
+      }
+    }
+  }
+  if (zstd::isCompressed(bytes)) return zstd::decompress(bytes, pstr.c_str());
   const bool gzip = bytes.compare(0, 2, "\x1f\x8b") == 0;
   const bool xz = bytes.compare(0, 6, std::string("\xfd" "7zXZ\0", 6)) == 0;
   if (!gzip && !xz) return bytes;
   int status = 0;
   const auto text = search::runCapture(std::string(gzip ? "gzip" : "xz") +
-      " -dc < " + search::shellQuote(path.string()), status);
-  if (status) throw std::runtime_error("Cannot decompress " + path.string());
+      " -dc < " + search::shellQuote(pstr), status);
+  if (status) throw std::runtime_error("Cannot decompress " + pstr);
   return text;
 }
 inline void write(const fs::path& path, const std::string& text) {
-  std::ofstream out(path, std::ios::binary);
-  if (!out || !(out << text) || !out.flush()) throw std::runtime_error("Cannot write " + path.string());
-  out.close();
-  if (!out) throw std::runtime_error("Cannot close " + path.string());
+  const std::string pstr = path.string();
+  FILE* fp = std::fopen(pstr.c_str(), "wb");
+  if (!fp) throw std::runtime_error("Cannot write " + pstr);
+  struct WriteGuard {
+    FILE* f;
+    ~WriteGuard() { if (f) std::fclose(f); }
+  } guard{fp};
+  if ((!text.empty() && std::fwrite(text.data(), 1, text.size(), fp) != text.size()) || std::fflush(fp) != 0)
+    throw std::runtime_error("Cannot write " + pstr);
+  guard.f = nullptr;
+  if (std::fclose(fp) != 0) throw std::runtime_error("Cannot close " + pstr);
 }
 
 // Reuse the native CIF lexer; validate syntax at this public boundary before
