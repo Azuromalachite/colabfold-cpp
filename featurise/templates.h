@@ -383,8 +383,9 @@ inline double parseNumberView(std::string_view sv) {
 }
 // Fast zero-alloc integer parser matching jsParseInt semantics exactly (exact <= 15 digits).
 inline double parseInt(std::string_view sv) {
-  if (sv.empty() || sv == "?" || sv == ".") return NAN;
   size_t i = 0;
+  while (i < sv.size() && std::isspace((unsigned char)sv[i])) ++i;
+  if (i == sv.size() || sv[i] == '?' || sv[i] == '.') return NAN;
   bool neg = false;
   if (sv[i] == '+' || sv[i] == '-') { neg = sv[i] == '-'; ++i; }
   size_t start = i;
