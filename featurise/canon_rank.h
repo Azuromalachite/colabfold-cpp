@@ -852,6 +852,10 @@ inline View rdkitViewOfGraph(const Graph& g, const std::vector<int>* presetTags 
       if (g.bonds[e].order > 1 || g.bonds[e].aromatic) unsaturated = true;
     }
     int bracketHs = (atom.hasHydrogens ? atom.hydrogens : 0) - merged;
+    // Secondary phosphines and arsines have two bonds in the permutation. A bracket H
+    // placed between them by writtenNeighbourOrder adds one spurious swap against H-last.
+    // A leading H costs two swaps, and an explicit [H] retains its written position.
+    if (degree == 2 && bracketHs == 1 && (atom.element == 15 || atom.element == 33) && written[1] == -1) ++swaps;
     if (degree == 3 && bracketHs != 1 && closures == 1 && !unsaturated) ++swaps;
     int tag = atom.chirality == 1 ? CHI_CCW : CHI_CW;
     if (swaps % 2) tag = tag == CHI_CCW ? CHI_CW : CHI_CCW;
