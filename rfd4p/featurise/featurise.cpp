@@ -2603,7 +2603,8 @@ int run(int argc, char** argv) try {
     }
   }
   const bool hasRecycleRemaining = recycleCondOff >= 0;
-  const bool emitRecycleBuckets = hasRecycleRemaining && cfg.recycleDim >= 1;
+  // (one bucket is cond1 itself)
+  const bool emitRecycleBuckets = hasRecycleRemaining && cfg.recycleDim > 1;
   vector<vector<float>> condRem;
   if (emitRecycleBuckets) {
     condRem.resize((size_t)cfg.recycleDim);
@@ -2744,7 +2745,6 @@ int run(int argc, char** argv) try {
     for (int k = 0; k < cfg.recycleDim; ++k) {
       dir.tensor("in/condRem" + std::to_string(k), k == 1 ? cond1 : condRem[(size_t)k]);
     }
-    dir.tensor("in/condLast", condRem[0]);
   }
   dir.tensor("in/pair", pair);
   dir.tensor("in/pairCond", pairCond);
@@ -2994,8 +2994,6 @@ int run(int argc, char** argv) try {
   g.meta("alignChiralityTranslate", alignsChirality && cfg.noiseAlignChiralityTranslate ? 1 : 0);
   g.meta("chirOff", alignsChirality ? chirOff : -1);
   g.meta("chiralFrameWidth", alignsChirality ? frameWidth : 0);
-  g.meta("recycleDim", cfg.recycleDim);
-  if (hasRecycleRemaining) g.meta("recycleCondOff", recycleCondOff);
   g.meta("partial", isPartial ? 1 : 0);
   g.meta("inverseFolding", inverseFolding ? 1 : 0);
   g.meta("partialTBb", partialT.bbCa);
@@ -3014,7 +3012,6 @@ int run(int argc, char** argv) try {
     for (int k = 0; k < cfg.recycleDim; ++k) {
       g.tensor("g/condRem" + std::to_string(k), k == 1 ? cond1All : condRemAll[(size_t)k]);
     }
-    g.tensor("g/condLast", condRemAll[0]);
   }
   g.tensor("g/pairCond", pairCondAll);
   g.tensor("g/noise", noise);
