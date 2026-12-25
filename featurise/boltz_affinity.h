@@ -8,8 +8,8 @@
 //   --affinity-coords=<file>  the first fold's best sample, float32 tokens x dense x 3 (the port writes it)
 //   --affinity-binder=<chain> the binder, by its chain id in the output structure: a ligand
 //
-// The crop is AffinityCropper.crop on this featuriser's own tokens (each token's centre atom - CA, C1', a ligand's
-// atom - from those coordinates), applied to the Batch before any family's MSA rows are built, so Boltz-2's pool is
+// The crop is AffinityCropper.crop on this featuriser's own tokens (each token's centre atom
+// from those coordinates), applied to the Batch before any family's MSA rows are built, so Boltz-2's pool is
 // paired over the chains the crop keeps, as construct_paired_msa pairs over the cropped tokens' chains.
 #pragma once
 #include <algorithm>
@@ -63,12 +63,13 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
   if (!anyBinder) throw std::runtime_error("--affinity-binder names no chain of this fold");
   for (int t = 0; t < T; ++t) if (!b.isLigand[t] && !b.isDna[t] && !b.isRna[t]) anyReceptor = true;
   if (!anyReceptor) throw std::runtime_error("Boltz-2's affinity head reads a protein receptor: this fold has none");
-  // each token's centre atom (const.res_to_center_atom: CA, nucleic C1', a ligand token's own atom) and its atoms
+  // Standard residues use CA or C1'. A modified residue uses its first retained atom (atom_center = 0).
   std::vector<float> centre((size_t)T * 3);
   std::vector<int> atoms(T, 0);
   for (int t = 0; t < T; ++t) {
     int at = -1, live = 0;
-    const std::string want = b.isLigand[t] ? "" : (b.isDna[t] || b.isRna[t]) ? "C1'" : "CA";
+    const bool firstAtom = b.isLigand[t] || (!b.isModified.empty() && b.isModified[t]);
+    const std::string want = firstAtom ? "" : (b.isDna[t] || b.isRna[t]) ? "C1'" : "CA";
     for (int a = 0; a < D; ++a) {
       const size_t flat = (size_t)t * D + a;
       if (!(b.refMask[flat] > 0)) continue;
