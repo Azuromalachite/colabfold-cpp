@@ -685,7 +685,7 @@ struct PackedMsa {
     delOff.push_back(0);
     dels.reserve((size_t)estRows * 4);
   }
-  void appendEncoded(std::string_view raw, const Chain& chain, size_t errRow, char* deferredBadChar = nullptr) {
+  void appendEncoded(std::string_view raw, const Chain& chain, size_t errRow, int* deferredBadChar = nullptr) {
     const auto& lut = protCodeLut();
     const size_t base = res.size();
     res.resize(base + (size_t)width);
@@ -697,7 +697,7 @@ struct PackedMsa {
       const int8_t code = lut[c];
       if (code < 0) {
         if (deferredBadChar) {
-          if (*deferredBadChar == 0) *deferredBadChar = (char)c;
+          if (*deferredBadChar < 0) *deferredBadChar = c;     // (-1: none yet; a NUL is a bad character too)
         } else {
           throw std::runtime_error(std::string("BioEmu2: ") + (char)c + " is not an MSA residue");
         }
@@ -859,7 +859,7 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
       if (chain.hasUnpaired && !chain.unpairedMsa.empty()) {
         size_t inputRow = 0;
         bool badQuery = false;
-        char badChar = 0;
+        int badChar = -1;
         forEachA3mRecordView(chain.unpairedMsa, [&](std::string_view, std::string_view row) {
           ++inputRow;
           // Check input row numbers before depth limits drop rows.
@@ -870,7 +870,7 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
           }
         });
         if (badQuery) throw std::runtime_error("MSA query of chain " + chain.id + " is not its sequence");
-        if (badChar) throw std::runtime_error(std::string("BioEmu2: ") + badChar + " is not an MSA residue");
+        if (badChar >= 0) throw std::runtime_error(std::string("BioEmu2: ") + (char)badChar + " is not an MSA residue");
       }
       if (pm.rows == 0) {
         checkUnpairedQuery(chain, seqs[i], seqs[i]);
