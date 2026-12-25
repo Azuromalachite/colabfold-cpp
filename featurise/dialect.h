@@ -235,7 +235,8 @@ inline bool featuriserOnlyKey(const std::string& key) {
                                      "canonicalSmilesNames", "emptyTemplateGapAll", "unknownMasked", "ccdIdealConformers",
                                      "protenixDnClass", "ligandResidueRestype", "templateBoltzOffsets",
                                      "mainMsaKeepRepeats", "helixfold3Conformers", "hf3EmptyTemplates", "hf3Features",
-                                     "dedupeUnpairedMsa", "hf3TemplateFeatures", "nucleicUnknownRepC1"};
+                                     "dedupeUnpairedMsa", "hf3TemplateFeatures", "nucleicUnknownRepC1",
+                                     "templateResolvedOnly", "templateUncoveredChainGap"};
   for (const char* k : only) if (key == k) return true;
   return false;
 }
