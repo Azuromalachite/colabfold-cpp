@@ -202,6 +202,8 @@ FOLD
                            exponential step x' = r^S x + (1 - r^S) D on noise levels even in log sigma, which
                            reaches 200 Euler steps' geometry at 25; --no-churn drops the noise
                            injection
+  --native-sampler         the model's own package's sampler and alignment draw, where the command names none: --update=euler
+                           --schedule=karras --msa-draw=pass, and Chai-1's --chai-second-order
   --af3-defaults           AlphaFold 3's own run settings: 10 recycles, 5 samples
   --msa-draw=slot|pass     the alignment rows a trunk pass reads: slot (default) - AlphaFold 3's draw, each
                            chain's gaps in a drawn row then filled from its own unused rows - or pass, AlphaFold
@@ -655,7 +657,7 @@ static const PortSpec& portSpec(const std::string& port) {
   auto here = [](std::set<std::string> s) { for (auto& n : notHere) s.erase(n); return s; };
   static const PortSpec AF3 = {"af3",
       here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
-       "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "msa-draw", "recycle-tolerance",
+       "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "native-sampler", "msa-draw", "recycle-tolerance",
        "save-embeddings", "embeddings-only", "pair-precision", "load-pair-embedding", "load-single-embedding",
        "save-distogram", "chai-second-order", "frames", "affinity", "fast-affinity"}),
       {}, false, featuriseAf3Into};
