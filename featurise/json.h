@@ -13,6 +13,12 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
+#include <emmintrin.h>
+#define LF_JSON_SSE2 1
+#else
+#define LF_JSON_SSE2 0
+#endif
 
 namespace lf {
 
@@ -147,29 +153,53 @@ class JsonReader {
     }
     return v;
   }
+  static size_t scanPlainString(const char* d, size_t i, size_t n) noexcept {
+#if LF_JSON_SSE2
+    const __m128i vQuote = _mm_set1_epi8('"');
+    const __m128i vSlash = _mm_set1_epi8('\\');
+    const __m128i vCtrlMax = _mm_set1_epi8(0x1f);
+    const __m128i vZero = _mm_setzero_si128();
+    while (i + 16 <= n) {
+      const __m128i v = _mm_loadu_si128((const __m128i*)(d + i));
+      const __m128i hit = _mm_or_si128(
+          _mm_or_si128(_mm_cmpeq_epi8(v, vQuote), _mm_cmpeq_epi8(v, vSlash)),
+          _mm_cmpeq_epi8(_mm_subs_epu8(v, vCtrlMax), vZero));
+      const int mask = _mm_movemask_epi8(hit);
+      if (mask != 0) {
+#if defined(__GNUC__) || defined(__clang__)
+        return i + (size_t)__builtin_ctz((unsigned)mask);
+#else
+        unsigned m = (unsigned)mask;
+        size_t off = 0;
+        while ((m & 1u) == 0u) { m >>= 1; ++off; }
+        return i + off;
+#endif
+      }
+      i += 16;
+    }
+#endif
+    while (i < n) {
+      unsigned char uc = (unsigned char)d[i];
+      if (uc == '"' || uc == '\\' || uc < 0x20) break;
+      ++i;
+    }
+    return i;
+  }
   std::string string() {
     ++i;
     const char* d = t.data();
     const size_t n = t.size();
     const size_t first = i;
-    while (i < n) {
-      unsigned char uc = (unsigned char)d[i];
-      if (uc == '"') {
-        size_t len = i - first;
-        ++i;
-        return std::string(d + first, len);
-      }
-      if (uc == '\\' || uc < 0x20) break;
+    i = scanPlainString(d, i, n);
+    if (i < n && d[i] == '"') {
+      size_t len = i - first;
       ++i;
+      return std::string(d + first, len);
     }
     std::string out(d + first, i - first);
     while (i < n) {
       const size_t seg = i;
-      while (i < n) {
-        unsigned char uc = (unsigned char)d[i];
-        if (uc == '"' || uc == '\\' || uc < 0x20) break;
-        ++i;
-      }
+      i = scanPlainString(d, i, n);
       if (i > seg) out.append(d + seg, i - seg);
       if (i >= n) break;
       char c = d[i++];

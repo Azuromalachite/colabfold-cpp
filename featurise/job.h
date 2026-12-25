@@ -834,14 +834,18 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     for (const char* field : {"unpairedMsaPath", "pairedMsaPath"})
       if (!Json::absent(body.get(field)))
         refuse(where + ": " + field + " points at a file beside the JSON, which a page cannot read - paste the alignment or use the upload box");
+    auto isBlankText = [](const std::string& s) noexcept {
+      for (unsigned char c : s) if (!std::isspace(c)) return false;
+      return true;
+    };
     auto read = [&](const char* field) {
       OptText t;
       const Json* v = body.get(field);
       if (Json::absent(v)) return t;
       if (!v->isString()) refuse(where + ": " + field + " is A3M text");
       t.present = true;
-      t.text = v->s;
-      if (trimWs(v->s).empty()) { sawEmpty = true; t.text = ""; }
+      if (isBlankText(v->s)) { sawEmpty = true; }
+      else { t.text = v->s; }
       return t;
     };
     e.hasInlineMsa = true;
@@ -879,15 +883,15 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
                                     checkedInt(ti->a[k].n, 0, INT32_MAX, idxErr)});
           }
           const Json* mm = tm.get("mmcif");
-          if (!mm || !mm->isString() || trimWs(mm->s).empty()) refuse(where + ": a template with no mmcif in it");
+          if (!mm || !mm->isString() || isBlankText(mm->s)) refuse(where + ": a template with no mmcif in it");
           et.text = mm->s;
-          e.templ = et;
+          e.templ = std::move(et);
         }
       }
     }
     e.type = type->second.first;
     e.value = upper(trimWs(sequence->s));
-    out.entities.push_back(e);
+    out.entities.push_back(std::move(e));
   }
   // checkChainIds: a chain id is upper-case ASCII letters and names one chain - AlphaFold 3's rule
   // (re.fullmatch(r'[A-Z]+', id), no duplicate; google-deepmind/alphafold3 f43dfb8). Read leniently, a
@@ -1010,10 +1014,15 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
   for (auto& e : out.entities) {
     if (!e.hasInlineMsa) continue;
     const int copies = checkedInt(e.copies, 1, 10000, "At most 10,000 copies");
+    if ((e.unpairedMsa.present && !e.unpairedMsa.text.empty()) || (e.pairedMsa.present && !e.pairedMsa.text.empty())) carried = true;
     for (int c = 0; c < copies; ++c) {
-      out.unpaired.push_back(e.unpairedMsa);
-      out.paired.push_back(e.pairedMsa);
-      if ((e.unpairedMsa.present && !e.unpairedMsa.text.empty()) || (e.pairedMsa.present && !e.pairedMsa.text.empty())) carried = true;
+      if (c + 1 == copies) {
+        out.unpaired.push_back(std::move(e.unpairedMsa));
+        out.paired.push_back(std::move(e.pairedMsa));
+      } else {
+        out.unpaired.push_back(e.unpairedMsa);
+        out.paired.push_back(e.pairedMsa);
+      }
     }
   }
   if (carried) {
@@ -1155,7 +1164,11 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     }
   }
   if (const Json* n = job.get("name"); n != nullptr && n->isString()) out.name = n->s;
-  if (const Json* u = job.get("userCCD"); u != nullptr && u->isString() && !trimWs(u->s).empty()) out.userCcd = u->s;
+  if (const Json* u = job.get("userCCD"); u != nullptr && u->isString()) {
+    bool blank = true;
+    for (unsigned char c : u->s) if (!std::isspace(c)) { blank = false; break; }
+    if (!blank) out.userCcd = u->s;
+  }
   return out;
 }
 
