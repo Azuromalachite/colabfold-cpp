@@ -6,6 +6,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -21,14 +22,17 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#ifndef LF_TEMPLATES_X86_AVX2
+#if defined(__CUDACC__)
+#undef LF_TEMPLATES_X86_AVX2
+#define LF_TEMPLATES_X86_AVX2 0
+#elif !defined(LF_TEMPLATES_X86_AVX2)
 #if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_TEMPLATES_X86_AVX2 1
 #else
 #define LF_TEMPLATES_X86_AVX2 0
 #endif
 #endif
-#if LF_TEMPLATES_X86_AVX2
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
 
@@ -2681,11 +2685,24 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
   const geom_detail::SoaFrames f = geom_detail::buildSoaFrames(t, tokens, addFrameEpsilon);
   Geometry g;
   const size_t pairs = (size_t)tokens * (size_t)tokens;
+  const bool usePar = pairs >= (size_t)262144 && tokens >= 64;
   // Reserve without pre-zeroing and stream L1-resident tiles via insert() (single DRAM write pass).
-  g.pseudoBetaMask2d.reserve(pairs);
-  g.backboneMask2d.reserve(pairs);
-  g.unitVector.reserve(pairs * 3);
-  g.bin.reserve(pairs);
+  // For large complexes, overlap the 4 output allocations across threads and emit rows in parallel.
+  if (usePar) {
+    detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) g.unitVector.resize(pairs * 3);
+        else if (k == 1) g.pseudoBetaMask2d.resize(pairs);
+        else if (k == 2) g.backboneMask2d.resize(pairs);
+        else g.bin.resize(pairs);
+      }
+    });
+  } else {
+    g.pseudoBetaMask2d.reserve(pairs);
+    g.backboneMask2d.reserve(pairs);
+    g.unitVector.reserve(pairs * 3);
+    g.bin.reserve(pairs);
+  }
 
   double lower[39];
   for (int bin = 0; bin < DGRAM_BINS; ++bin) {
@@ -2715,81 +2732,96 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
 #if LF_TEMPLATES_X86_AVX2
   const bool useAvx2 = f.allSafe && templatesHasAvx2();
 #endif
-  constexpr int TILE = 256;
-  alignas(32) float rPbm[TILE], rBbm[TILE], rUv[TILE * 3];
-  alignas(32) int rBin[TILE];
-  for (int i = 0; i < tokens; ++i) {
+  auto computeGeomSlice = [&](int i, int j0, int j1, float* rPbm, float* rBbm, float* rUv, int* rBin) {
     const float* mcRow = multichain.data() + (size_t)i * (size_t)tokens;
+#if LF_TEMPLATES_X86_AVX2
+    if (useAvx2) {
+      geom_detail::templateGeometryTileAvx2(i, j0, j1, chai, addFrameEpsilon, f, mcRow, lower, chaiEdges,
+                                            aligned.data(), rPbm, rBbm, rUv, rBin);
+      return;
+    }
+#endif
     const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
     const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
     const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
     const double* r = f.rot.data() + (size_t)i * 9;
     const bool rZero = f.allSafe && f.rotZero[i] != 0;
     const bool alI = chai && aligned[i] != 0;
-    for (int j0 = 0; j0 < tokens; j0 += TILE) {
-      const int j1 = std::min(j0 + TILE, tokens);
-      const int cnt = j1 - j0;
-#if LF_TEMPLATES_X86_AVX2
-      if (useAvx2) {
-        geom_detail::templateGeometryTileAvx2(i, j0, j1, chai, addFrameEpsilon, f, mcRow, lower, chaiEdges,
-                                              aligned.data(), rPbm, rBbm, rUv, rBin);
-      } else
-#endif
-      {
-        for (int j = j0; j < j1; ++j) {
-          const int o = j - j0;
-          const double chain = mcRow[j];
-          const float pbm = (float)(bmi * (double)f.betaMask[j] * chain);
-          const float backbone = (float)(fmi * (double)f.frameMask[j] * chain);
-          rPbm[o] = pbm;
-          rBbm[o] = backbone;
-          const double dx = f.tx[j] - txi, dy = f.ty[j] - tyi, dz = f.tz[j] - tzi;
-          if (f.allSafe && backbone == 0.0f && !std::signbit(backbone)) {
-            if (rZero) {
-              const float sz = (std::signbit(dx) && std::signbit(dy) && std::signbit(dz)) ? -0.0f : 0.0f;
-              rUv[(size_t)o * 3 + 0] = sz;
-              rUv[(size_t)o * 3 + 1] = sz;
-              rUv[(size_t)o * 3 + 2] = sz;
-            } else {
-              const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
-              const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
-              const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
-              rUv[(size_t)o * 3 + 0] = std::signbit(x) ? -0.0f : 0.0f;
-              rUv[(size_t)o * 3 + 1] = std::signbit(y) ? -0.0f : 0.0f;
-              rUv[(size_t)o * 3 + 2] = std::signbit(z) ? -0.0f : 0.0f;
-            }
-          } else {
-            const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
-            const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
-            const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
-            const double length = std::sqrt((x * x + y * y) + z * z);
-            const double norm = addFrameEpsilon ? length + frameEpsilon : std::max(length, 1e-6);
-            rUv[(size_t)o * 3 + 0] = (float)((x / norm) * (double)backbone);
-            rUv[(size_t)o * 3 + 1] = (float)((y / norm) * (double)backbone);
-            rUv[(size_t)o * 3 + 2] = (float)((z / norm) * (double)backbone);
-          }
-          if (!chai) {
-            if (pbm != 0.0f) {
-              const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
-              rBin[o] = geom_detail::af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
-            } else {
-              rBin[o] = -1;
-            }
-          } else {
-            // TemplateDistogramGenerator reserves 38 for different chains.
-            if (pbm > 0.0f) {
-              const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
-              rBin[o] = geom_detail::chaiDistogramClass(((1e-10 + bdx * bdx) + bdy * bdy) + bdz * bdz, chaiEdges);
-            } else {
-              rBin[o] = !mcRow[j] ? 38 : (alI && aligned[j] ? 37 : 0);
-            }
-          }
+    for (int j = j0; j < j1; ++j) {
+      const int o = j - j0;
+      const double chain = mcRow[j];
+      const float pbm = (float)(bmi * (double)f.betaMask[j] * chain);
+      const float backbone = (float)(fmi * (double)f.frameMask[j] * chain);
+      rPbm[o] = pbm;
+      rBbm[o] = backbone;
+      const double dx = f.tx[j] - txi, dy = f.ty[j] - tyi, dz = f.tz[j] - tzi;
+      if (f.allSafe && backbone == 0.0f && !std::signbit(backbone)) {
+        if (rZero) {
+          const float sz = (std::signbit(dx) && std::signbit(dy) && std::signbit(dz)) ? -0.0f : 0.0f;
+          rUv[(size_t)o * 3 + 0] = sz;
+          rUv[(size_t)o * 3 + 1] = sz;
+          rUv[(size_t)o * 3 + 2] = sz;
+        } else {
+          const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+          const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+          const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+          rUv[(size_t)o * 3 + 0] = std::signbit(x) ? -0.0f : 0.0f;
+          rUv[(size_t)o * 3 + 1] = std::signbit(y) ? -0.0f : 0.0f;
+          rUv[(size_t)o * 3 + 2] = std::signbit(z) ? -0.0f : 0.0f;
+        }
+      } else {
+        const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+        const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+        const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+        const double length = std::sqrt((x * x + y * y) + z * z);
+        const double norm = addFrameEpsilon ? length + frameEpsilon : std::max(length, 1e-6);
+        rUv[(size_t)o * 3 + 0] = (float)((x / norm) * (double)backbone);
+        rUv[(size_t)o * 3 + 1] = (float)((y / norm) * (double)backbone);
+        rUv[(size_t)o * 3 + 2] = (float)((z / norm) * (double)backbone);
+      }
+      if (!chai) {
+        if (pbm != 0.0f) {
+          const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
+          rBin[o] = geom_detail::af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
+        } else {
+          rBin[o] = -1;
+        }
+      } else {
+        // TemplateDistogramGenerator reserves 38 for different chains.
+        if (pbm > 0.0f) {
+          const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
+          rBin[o] = geom_detail::chaiDistogramClass(((1e-10 + bdx * bdx) + bdy * bdy) + bdz * bdz, chaiEdges);
+        } else {
+          rBin[o] = !mcRow[j] ? 38 : (alI && aligned[j] ? 37 : 0);
         }
       }
-      g.pseudoBetaMask2d.insert(g.pseudoBetaMask2d.end(), rPbm, rPbm + cnt);
-      g.backboneMask2d.insert(g.backboneMask2d.end(), rBbm, rBbm + cnt);
-      g.unitVector.insert(g.unitVector.end(), rUv, rUv + cnt * 3);
-      g.bin.insert(g.bin.end(), rBin, rBin + cnt);
+    }
+  };
+  if (usePar) {
+    detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
+      for (size_t iu = lo; iu < hi; ++iu) {
+        const size_t off = iu * (size_t)tokens;
+        computeGeomSlice((int)iu, 0, tokens,
+                         g.pseudoBetaMask2d.data() + off,
+                         g.backboneMask2d.data() + off,
+                         g.unitVector.data() + off * 3,
+                         g.bin.data() + off);
+      }
+    });
+  } else {
+    constexpr int TILE = 256;
+    alignas(32) float rPbm[TILE], rBbm[TILE], rUv[TILE * 3];
+    alignas(32) int rBin[TILE];
+    for (int i = 0; i < tokens; ++i) {
+      for (int j0 = 0; j0 < tokens; j0 += TILE) {
+        const int j1 = std::min(j0 + TILE, tokens);
+        const int cnt = j1 - j0;
+        computeGeomSlice(i, j0, j1, rPbm, rBbm, rUv, rBin);
+        g.pseudoBetaMask2d.insert(g.pseudoBetaMask2d.end(), rPbm, rPbm + cnt);
+        g.backboneMask2d.insert(g.backboneMask2d.end(), rBbm, rBbm + cnt);
+        g.unitVector.insert(g.unitVector.end(), rUv, rUv + cnt * 3);
+        g.bin.insert(g.bin.end(), rBin, rBin + cnt);
+      }
     }
   }
   return g;
@@ -3136,74 +3168,98 @@ inline void sparseBoltz2Rows(const TemplateSlot& t, const std::vector<float>& as
   for (int i = 0; i < 37; ++i) edges[i] = 3.25 + (50.75 - 3.25) * i / 36;
   const size_t pairs = (size_t)tokens * (size_t)tokens;
   constexpr int MAX_NZ = 8;
-  constexpr int TILE = 256;
-  idx.clear(); idx.reserve(pairs * MAX_NZ);
-  val.clear(); val.reserve(pairs * MAX_NZ);
-  alignas(32) int rIdx[TILE * MAX_NZ];
-  alignas(32) float rVal[TILE * MAX_NZ];
   K = 1;
 #if LF_TEMPLATES_X86_AVX2
   const bool useAvx2 = allFinite && templatesHasAvx2();
 #endif
-  for (int i = 0; i < tokens; ++i) {
+  auto computeBoltzSlice = [&](int i, int j0, int j1, int* rIdx, float* rVal) -> int {
     const float* asymRow = asymMask.data() + (size_t)i * (size_t)tokens;
+    const int ci = colTi[i];
+#if LF_TEMPLATES_X86_AVX2
+    if (useAvx2) {
+      return geom_detail::sparseBoltz2TileAvx2(
+          i, j0, j1, cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
+          trX.data(), trY.data(), trZ.data(),
+          r0.data(), r1.data(), r2.data(), r3.data(), r4.data(), r5.data(), r6.data(), r7.data(), r8.data(),
+          cbMask.data(), frameMask.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
+    }
+#endif
     const double cbi0 = cbX[i], cbi1 = cbY[i], cbi2 = cbZ[i];
     const double cbmi = (double)cbMask[i], fmi = (double)frameMask[i];
     const double cai0 = caX[i], cai1 = caY[i], cai2 = caZ[i];
-    const int ci = colTi[i];
-    for (int j0 = 0; j0 < tokens; j0 += TILE) {
-      const int j1 = std::min(j0 + TILE, tokens);
-      const size_t tileElems = (size_t)(j1 - j0) * MAX_NZ;
-#if LF_TEMPLATES_X86_AVX2
-      if (useAvx2) {
-        const int rk = geom_detail::sparseBoltz2TileAvx2(
-            i, j0, j1, cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
-            trX.data(), trY.data(), trZ.data(),
-            r0.data(), r1.data(), r2.data(), r3.data(), r4.data(), r5.data(), r6.data(), r7.data(), r8.data(),
-            cbMask.data(), frameMask.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
-        if (rk > K) K = rk;
-      } else
-#endif
-      {
-        for (int j = j0; j < j1; ++j) {
-          const size_t dst = (size_t)(j - j0) * MAX_NZ;
-          int m = 0;
-          const float af = asymRow[j];
-          const int cj = colTj[j];
-          if (allFinite && af == 0.0f) {
-            if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
-            if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
-            for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
-            if (m > K) K = m;
-            continue;
-          }
-          const double asym = (double)af;
-          const double d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2 = cbi2 - cbZ[j];
-          const int bin = geom_detail::boltz2DistogramBin(((1e-10 + d0 * d0) + d1 * d1) + d2 * d2, edges);
-          if (af != 0.0f) { rIdx[dst + m] = bin; rVal[dst + m] = af; ++m; }
-          const float cbm = (float)(cbmi * (double)cbMask[j] * asym);
-          if (cbm != 0.0f) { rIdx[dst + m] = BINS; rVal[dst + m] = cbm; ++m; }
-          const double p0 = cai0 - trX[j], p1 = cai1 - trY[j], p2 = cai2 - trZ[j];
-          const double vs[3] = {
-              (r0[j] * p0 + r3[j] * p1) + r6[j] * p2,
-              (r1[j] * p0 + r4[j] * p1) + r7[j] * p2,
-              (r2[j] * p0 + r5[j] * p1) + r8[j] * p2};
-          for (int a = 0; a < 3; ++a) {
-            const double value = vs[a];
-            const double sign = value > 0 ? 1 : value < 0 ? -1 : value;
-            const float sf = (float)(sign * asym);
-            if (sf != 0.0f) { rIdx[dst + m] = BINS + 1 + a; rVal[dst + m] = sf; ++m; }
-          }
-          const float fm = (float)(fmi * (double)frameMask[j] * asym);
-          if (fm != 0.0f) { rIdx[dst + m] = BINS + 4; rVal[dst + m] = fm; ++m; }
-          if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
-          if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
-          for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
-          if (m > K) K = m;
-        }
+    int maxK = 1;
+    for (int j = j0; j < j1; ++j) {
+      const size_t dst = (size_t)(j - j0) * MAX_NZ;
+      int m = 0;
+      const float af = asymRow[j];
+      const int cj = colTj[j];
+      if (allFinite && af == 0.0f) {
+        if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
+        if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
+        for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
+        if (m > maxK) maxK = m;
+        continue;
       }
-      idx.insert(idx.end(), rIdx, rIdx + tileElems);
-      val.insert(val.end(), rVal, rVal + tileElems);
+      const double asym = (double)af;
+      const double d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2 = cbi2 - cbZ[j];
+      const int bin = geom_detail::boltz2DistogramBin(((1e-10 + d0 * d0) + d1 * d1) + d2 * d2, edges);
+      if (af != 0.0f) { rIdx[dst + m] = bin; rVal[dst + m] = af; ++m; }
+      const float cbm = (float)(cbmi * (double)cbMask[j] * asym);
+      if (cbm != 0.0f) { rIdx[dst + m] = BINS; rVal[dst + m] = cbm; ++m; }
+      const double p0 = cai0 - trX[j], p1 = cai1 - trY[j], p2 = cai2 - trZ[j];
+      const double vs[3] = {
+          (r0[j] * p0 + r3[j] * p1) + r6[j] * p2,
+          (r1[j] * p0 + r4[j] * p1) + r7[j] * p2,
+          (r2[j] * p0 + r5[j] * p1) + r8[j] * p2};
+      for (int a = 0; a < 3; ++a) {
+        const double value = vs[a];
+        const double sign = value > 0 ? 1 : value < 0 ? -1 : value;
+        const float sf = (float)(sign * asym);
+        if (sf != 0.0f) { rIdx[dst + m] = BINS + 1 + a; rVal[dst + m] = sf; ++m; }
+      }
+      const float fm = (float)(fmi * (double)frameMask[j] * asym);
+      if (fm != 0.0f) { rIdx[dst + m] = BINS + 4; rVal[dst + m] = fm; ++m; }
+      if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
+      if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
+      for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
+      if (m > maxK) maxK = m;
+    }
+    return maxK;
+  };
+  if (pairs >= (size_t)262144 && tokens >= 64) {
+    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) idx.resize(pairs * MAX_NZ);
+        else val.resize(pairs * MAX_NZ);
+      }
+    });
+    std::atomic<int> maxK{1};
+    detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
+      int tk = 1;
+      for (size_t iu = lo; iu < hi; ++iu) {
+        const size_t off = iu * (size_t)tokens * MAX_NZ;
+        const int rk = computeBoltzSlice((int)iu, 0, tokens, idx.data() + off, val.data() + off);
+        if (rk > tk) tk = rk;
+      }
+      int prev = maxK.load(std::memory_order_relaxed);
+      while (tk > prev && !maxK.compare_exchange_weak(prev, tk, std::memory_order_relaxed)) {}
+    });
+    K = maxK.load(std::memory_order_relaxed);
+  } else {
+    constexpr int TILE = 256;
+    idx.clear(); idx.reserve(pairs * MAX_NZ);
+    val.clear(); val.reserve(pairs * MAX_NZ);
+    alignas(32) int rIdx[TILE * MAX_NZ];
+    alignas(32) float rVal[TILE * MAX_NZ];
+    for (int i = 0; i < tokens; ++i) {
+      for (int j0 = 0; j0 < tokens; j0 += TILE) {
+        const int j1 = std::min(j0 + TILE, tokens);
+        const size_t tileElems = (size_t)(j1 - j0) * MAX_NZ;
+        const int rk = computeBoltzSlice(i, j0, j1, rIdx, rVal);
+        if (rk > K) K = rk;
+        idx.insert(idx.end(), rIdx, rIdx + tileElems);
+        val.insert(val.end(), rVal, rVal + tileElems);
+      }
     }
   }
   compactSparseRows(idx, val, pairs, MAX_NZ, K);
@@ -3237,23 +3293,50 @@ inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& 
     for (size_t k = 0; k < pairs; ++k) if (!std::isfinite(mask[k])) { maskFinite = false; break; }
     if (maskFinite) {
       K = anyMapped ? 2 : 1;
-      idx.resize(pairs * (size_t)K);
-      val.resize(pairs * (size_t)K);
-      if (pairs) {
-        std::memset(idx.data(), 0xff, pairs * (size_t)K * sizeof(int));
-        std::memset(val.data(), 0, pairs * (size_t)K * sizeof(float));
-      }
-      if (anyMapped) {
-        int* ip = idx.data();
-        float* vp = val.data();
-        for (int i = 0; i < tokens; ++i) {
-          const int cj = colJ[i];
-          int* idxRow = ip + (size_t)i * (size_t)tokens * (size_t)K;
-          float* valRow = vp + (size_t)i * (size_t)tokens * (size_t)K;
-          for (int j = 0; j < tokens; ++j) {
-            int m = 0;
-            if (colI[j] >= 0) { idxRow[(size_t)j * (size_t)K + m] = colI[j]; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
-            if (cj >= 0) { idxRow[(size_t)j * (size_t)K + m] = cj; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
+      if (pairs >= (size_t)262144 && tokens >= 64) {
+        detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+          for (size_t k = lo; k < hi; ++k) {
+            if (k == 0) idx.resize(pairs * (size_t)K);
+            else val.resize(pairs * (size_t)K);
+          }
+        });
+        detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
+          int* ip = idx.data();
+          float* vp = val.data();
+          for (size_t iu = lo; iu < hi; ++iu) {
+            int* idxRow = ip + iu * (size_t)tokens * (size_t)K;
+            float* valRow = vp + iu * (size_t)tokens * (size_t)K;
+            std::memset(idxRow, 0xff, (size_t)tokens * (size_t)K * sizeof(int));
+            std::memset(valRow, 0, (size_t)tokens * (size_t)K * sizeof(float));
+            if (anyMapped) {
+              const int cj = colJ[iu];
+              for (int j = 0; j < tokens; ++j) {
+                int m = 0;
+                if (colI[j] >= 0) { idxRow[(size_t)j * (size_t)K + m] = colI[j]; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
+                if (cj >= 0) { idxRow[(size_t)j * (size_t)K + m] = cj; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
+              }
+            }
+          }
+        });
+      } else {
+        idx.resize(pairs * (size_t)K);
+        val.resize(pairs * (size_t)K);
+        if (pairs) {
+          std::memset(idx.data(), 0xff, pairs * (size_t)K * sizeof(int));
+          std::memset(val.data(), 0, pairs * (size_t)K * sizeof(float));
+        }
+        if (anyMapped) {
+          int* ip = idx.data();
+          float* vp = val.data();
+          for (int i = 0; i < tokens; ++i) {
+            const int cj = colJ[i];
+            int* idxRow = ip + (size_t)i * (size_t)tokens * (size_t)K;
+            float* valRow = vp + (size_t)i * (size_t)tokens * (size_t)K;
+            for (int j = 0; j < tokens; ++j) {
+              int m = 0;
+              if (colI[j] >= 0) { idxRow[(size_t)j * (size_t)K + m] = colI[j]; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
+              if (cj >= 0) { idxRow[(size_t)j * (size_t)K + m] = cj; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
+            }
           }
         }
       }
@@ -3267,76 +3350,100 @@ inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& 
     lower[bin] = edge * edge;
   }
   constexpr int MAX_NZ = 8;
-  constexpr int TILE = 256;
-  idx.clear(); idx.reserve(pairs * MAX_NZ);
-  val.clear(); val.reserve(pairs * MAX_NZ);
-  alignas(32) int rIdx[TILE * MAX_NZ];
-  alignas(32) float rVal[TILE * MAX_NZ];
   K = 1;
 #if LF_TEMPLATES_X86_AVX2
   const bool useAvx2 = f.allSafe && templatesHasAvx2();
 #endif
-  for (int i = 0; i < tokens; ++i) {
+  auto computeProtenixSlice = [&](int i, int j0, int j1, int* rIdx, float* rVal) -> int {
     const float* mcRow = mask.data() + (size_t)i * (size_t)tokens;
     const int cj = colJ[i];
+#if LF_TEMPLATES_X86_AVX2
+    if (useAvx2) {
+      return geom_detail::sparseProtenixTileAvx2(
+          i, j0, j1, f, mcRow, lower, colI.data(), cj, distogramBins, vectorAt, rIdx, rVal);
+    }
+#endif
     const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
     const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
     const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
     const double* r = f.rot.data() + (size_t)i * 9;
-    for (int j0 = 0; j0 < tokens; j0 += TILE) {
-      const int j1 = std::min(j0 + TILE, tokens);
-      const size_t tileElems = (size_t)(j1 - j0) * MAX_NZ;
-#if LF_TEMPLATES_X86_AVX2
-      if (useAvx2) {
-        const int rk = geom_detail::sparseProtenixTileAvx2(
-            i, j0, j1, f, mcRow, lower, colI.data(), cj, distogramBins, vectorAt, rIdx, rVal);
-        if (rk > K) K = rk;
-      } else
-#endif
-      {
-        for (int j = j0; j < j1; ++j) {
-          const size_t dst = (size_t)(j - j0) * MAX_NZ;
-          int m = 0;
-          const float ch = mcRow[j];
-          const int ci = colI[j];
-          if (f.allSafe && (ch == 0.0f || (bmi == 0.0 && fmi == 0.0 && std::isfinite(ch)))) {
-            if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
-            if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
-            for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
-            if (m > K) K = m;
-            continue;
-          }
-          const double chain = (double)ch;
-          const float pbm = (float)(bmi * (double)f.betaMask[j] * chain);
-          if (pbm != 0.0f) {
-            const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
-            const int b = geom_detail::af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
-            if (b >= 0) { rIdx[dst + m] = b; rVal[dst + m] = 1.0f; ++m; }
-            rIdx[dst + m] = distogramBins; rVal[dst + m] = pbm; ++m;
-          }
-          if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
-          if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
-          const float bbm = (float)(fmi * (double)f.frameMask[j] * chain);
-          if (!f.allSafe || bbm != 0.0f) {
-            const double dx = f.tx[j] - txi, dy = f.ty[j] - tyi, dz = f.tz[j] - tzi;
-            const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
-            const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
-            const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
-            const double norm = std::sqrt((x * x + y * y) + z * z) + 1e-6;
-            const float ux0 = (float)((x / norm) * (double)bbm);
-            const float uy0 = (float)((y / norm) * (double)bbm);
-            const float uz0 = (float)((z / norm) * (double)bbm);
-            if (ux0 != 0.0f) { rIdx[dst + m] = vectorAt + 0; rVal[dst + m] = ux0; ++m; }
-            if (uy0 != 0.0f) { rIdx[dst + m] = vectorAt + 1; rVal[dst + m] = uy0; ++m; }
-            if (uz0 != 0.0f) { rIdx[dst + m] = vectorAt + 2; rVal[dst + m] = uz0; ++m; }
-          }
-          if (bbm != 0.0f) { rIdx[dst + m] = vectorAt + 3; rVal[dst + m] = bbm; ++m; }
-          for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
-          if (m > K) K = m;
-        }
+    int maxK = 1;
+    for (int j = j0; j < j1; ++j) {
+      const size_t dst = (size_t)(j - j0) * MAX_NZ;
+      int m = 0;
+      const float ch = mcRow[j];
+      const int ci = colI[j];
+      if (f.allSafe && (ch == 0.0f || (bmi == 0.0 && fmi == 0.0 && std::isfinite(ch)))) {
+        if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
+        if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
+        for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
+        if (m > maxK) maxK = m;
+        continue;
       }
-      idx.insert(idx.end(), rIdx, rIdx + tileElems);
-      val.insert(val.end(), rVal, rVal + tileElems);
+      const double chain = (double)ch;
+      const float pbm = (float)(bmi * (double)f.betaMask[j] * chain);
+      if (pbm != 0.0f) {
+        const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
+        const int b = geom_detail::af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
+        if (b >= 0) { rIdx[dst + m] = b; rVal[dst + m] = 1.0f; ++m; }
+        rIdx[dst + m] = distogramBins; rVal[dst + m] = pbm; ++m;
+      }
+      if (ci >= 0) { rIdx[dst + m] = ci; rVal[dst + m] = 1.0f; ++m; }
+      if (cj >= 0) { rIdx[dst + m] = cj; rVal[dst + m] = 1.0f; ++m; }
+      const float bbm = (float)(fmi * (double)f.frameMask[j] * chain);
+      if (!f.allSafe || bbm != 0.0f) {
+        const double dx = f.tx[j] - txi, dy = f.ty[j] - tyi, dz = f.tz[j] - tzi;
+        const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+        const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+        const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+        const double norm = std::sqrt((x * x + y * y) + z * z) + 1e-6;
+        const float ux0 = (float)((x / norm) * (double)bbm);
+        const float uy0 = (float)((y / norm) * (double)bbm);
+        const float uz0 = (float)((z / norm) * (double)bbm);
+        if (ux0 != 0.0f) { rIdx[dst + m] = vectorAt + 0; rVal[dst + m] = ux0; ++m; }
+        if (uy0 != 0.0f) { rIdx[dst + m] = vectorAt + 1; rVal[dst + m] = uy0; ++m; }
+        if (uz0 != 0.0f) { rIdx[dst + m] = vectorAt + 2; rVal[dst + m] = uz0; ++m; }
+      }
+      if (bbm != 0.0f) { rIdx[dst + m] = vectorAt + 3; rVal[dst + m] = bbm; ++m; }
+      for (int z = m; z < MAX_NZ; ++z) { rIdx[dst + z] = -1; rVal[dst + z] = 0.0f; }
+      if (m > maxK) maxK = m;
+    }
+    return maxK;
+  };
+  if (pairs >= (size_t)262144 && tokens >= 64) {
+    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) idx.resize(pairs * MAX_NZ);
+        else val.resize(pairs * MAX_NZ);
+      }
+    });
+    std::atomic<int> maxK{1};
+    detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
+      int tk = 1;
+      for (size_t iu = lo; iu < hi; ++iu) {
+        const size_t off = iu * (size_t)tokens * MAX_NZ;
+        const int rk = computeProtenixSlice((int)iu, 0, tokens, idx.data() + off, val.data() + off);
+        if (rk > tk) tk = rk;
+      }
+      int prev = maxK.load(std::memory_order_relaxed);
+      while (tk > prev && !maxK.compare_exchange_weak(prev, tk, std::memory_order_relaxed)) {}
+    });
+    K = maxK.load(std::memory_order_relaxed);
+  } else {
+    constexpr int TILE = 256;
+    idx.clear(); idx.reserve(pairs * MAX_NZ);
+    val.clear(); val.reserve(pairs * MAX_NZ);
+    alignas(32) int rIdx[TILE * MAX_NZ];
+    alignas(32) float rVal[TILE * MAX_NZ];
+    for (int i = 0; i < tokens; ++i) {
+      for (int j0 = 0; j0 < tokens; j0 += TILE) {
+        const int j1 = std::min(j0 + TILE, tokens);
+        const size_t tileElems = (size_t)(j1 - j0) * MAX_NZ;
+        const int rk = computeProtenixSlice(i, j0, j1, rIdx, rVal);
+        if (rk > K) K = rk;
+        idx.insert(idx.end(), rIdx, rIdx + tileElems);
+        val.insert(val.end(), rVal, rVal + tileElems);
+      }
     }
   }
   compactSparseRows(idx, val, pairs, MAX_NZ, K);
@@ -3395,8 +3502,17 @@ inline void sparseRosettafold3MeanRows(const std::vector<const TemplateSlot*>& s
     return;
   }
   constexpr int MAX_NZ = 3;
-  idx.resize(pairs * MAX_NZ);
-  val.resize(pairs * MAX_NZ);
+  if (pairs >= (size_t)262144) {
+    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) idx.resize(pairs * MAX_NZ);
+        else val.resize(pairs * MAX_NZ);
+      }
+    });
+  } else {
+    idx.resize(pairs * MAX_NZ);
+    val.resize(pairs * MAX_NZ);
+  }
   K = 1;
   auto fillRange = [&](size_t lo, size_t hi, size_t tid, int* localK) {
     int tk = 1;
@@ -3470,8 +3586,17 @@ inline void sparseHf3Rows(const TemplateSlot* t, const std::vector<int>& aatype,
   }
   if (t == nullptr) {
     K = (anyColJ && anyColI) ? 2 : 1;
-    idx.resize(pairs * (size_t)K);
-    val.resize(pairs * (size_t)K);
+    if (pairs >= (size_t)262144) {
+      detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) idx.resize(pairs * (size_t)K);
+          else val.resize(pairs * (size_t)K);
+        }
+      });
+    } else {
+      idx.resize(pairs * (size_t)K);
+      val.resize(pairs * (size_t)K);
+    }
     if (pairs == 0) return;
     auto fillEmpty = [&](size_t lo, size_t hi, size_t) {
       for (size_t iu = lo; iu < hi; ++iu) {
@@ -3548,8 +3673,17 @@ inline void sparseHf3Rows(const TemplateSlot* t, const std::vector<int>& aatype,
     lower[k] = e * e;
   }
   constexpr int MAX_NZ = 8;
-  idx.resize(pairs * MAX_NZ);
-  val.resize(pairs * MAX_NZ);
+  if (pairs >= (size_t)262144) {
+    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) idx.resize(pairs * MAX_NZ);
+        else val.resize(pairs * MAX_NZ);
+      }
+    });
+  } else {
+    idx.resize(pairs * MAX_NZ);
+    val.resize(pairs * MAX_NZ);
+  }
   K = 1;
   auto fillRange = [&](size_t lo, size_t hi, size_t tid, int* localK) {
     int tk = 1;

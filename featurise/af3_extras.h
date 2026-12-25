@@ -293,7 +293,20 @@ inline void addStructural(Entries& e, const Batch& b) {
   e.i("structural.residueAtomGather", std::move(L.residueAtomGather)); e.i("structural.residueRepToken", std::move(L.residueRepToken));
   // structuralPairFeatures(layout, batch.asymId)
   const size_t nn = (size_t)n * (size_t)n;
-  std::vector<int> sameParent(nn), twin(nn), prevBackbone(nn), nextBackbone(nn), rolePair(nn);
+  std::vector<int> sameParent, twin, prevBackbone, nextBackbone, rolePair;
+  if (nn >= (size_t)262144) {
+    detail::parallelFor(5, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) sameParent.resize(nn);
+        else if (k == 1) twin.resize(nn);
+        else if (k == 2) prevBackbone.resize(nn);
+        else if (k == 3) nextBackbone.resize(nn);
+        else rolePair.resize(nn);
+      }
+    });
+  } else {
+    sameParent.resize(nn); twin.resize(nn); prevBackbone.resize(nn); nextBackbone.resize(nn); rolePair.resize(nn);
+  }
   std::vector<uint8_t> roleCat((size_t)n, 3);
   std::vector<int> parentAsym((size_t)n);
   for (int i = 0; i < n; ++i) {

@@ -1420,9 +1420,20 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   bool duplicateQuery = extraRows == 0 && o.duplicateQueryRow;
   int sequences = 1 + extraRows + (duplicateQuery ? 1 : 0);
   b.sequences = sequences;
-  b.msa.assign((size_t)sequences * tokens, 0);
-  b.msaMask.assign((size_t)sequences * tokens, 1);
-  b.deletionMatrix.assign((size_t)sequences * tokens, 0);
+  const size_t msaCells = (size_t)sequences * (size_t)tokens;
+  if (msaCells >= 262144) {
+    detail::parallelFor(3, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) b.msa.assign(msaCells, 0);
+        else if (k == 1) b.msaMask.assign(msaCells, 1);
+        else b.deletionMatrix.assign(msaCells, 0);
+      }
+    });
+  } else {
+    b.msa.assign(msaCells, 0);
+    b.msaMask.assign(msaCells, 1);
+    b.deletionMatrix.assign(msaCells, 0);
+  }
   // rf3: ligand chains a declared bond joins are one unit (atomworks' pn_unit): one asym_id - the first chain's - and an
   // entity of their own; its copy is numbered below with every unit's (featurise.js)
   if (o.atomizeLigandBonded && ligands.size() > 1) {
