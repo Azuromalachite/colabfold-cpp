@@ -1986,7 +1986,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   // a self-MSA is the query once, for the dedupeSelfMsa families: every row the query, one row (featurise.js)
   if (o.queryOnce && sequences > 1) {
     bool self = true;
-    for (size_t at = tokens; at < (size_t)sequences * tokens && self; ++at) self = b.msa[at] == b.msa[at % tokens];
+    for (int row = 1; row < sequences && self; ++row)
+      for (int t = 0; t < polymerTokens && self; ++t)
+        self = b.msa[(size_t)row * tokens + t] == b.msa[t];
     if (self) {
       sequences = 1; b.sequences = 1;
       b.msa.resize(tokens); b.msaMask.resize(tokens); b.deletionMatrix.resize(tokens);
@@ -2092,8 +2094,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     // second row goes when it is the query again on every column that is not a modified residue
     if (sequences >= 2) {
       bool same = true;
-      for (int t = 0; t < tokens && same; ++t) {
-        if (t < polymerTokens && b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) continue;
+      for (int t = 0; t < polymerTokens && same; ++t) {
+        if (b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) continue;
         if (b.msaMask[t] > 0 && b.msaMask[(size_t)tokens + t] > 0) same = b.msa[t] == b.msa[(size_t)tokens + t];
       }
       if (same) {
