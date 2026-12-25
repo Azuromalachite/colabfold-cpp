@@ -251,11 +251,26 @@ inline void addStructural(Entries& e, const Batch& b) {
   for (int slot : L.residueAtomGather) if (slot >= 0) realAtoms.push_back(slot);
   atomGathers(s, realAtoms, L.pseudoBetaSlot, true, false);
   std::vector<float> bondMatrix((size_t)n * n, 0);
-  if (b.hasBonds) {
-    for (int i = 0; i < n; ++i)
-      for (int j = 0; j < n; ++j)
-        if (b.bondMatrix[(size_t)L.parent[i] * b.tokens + L.parent[j]] != 0) bondMatrix[(size_t)i * n + j] = 1;
-    bondMatrix[0] = 0;
+  if (b.hasBonds && !b.bondMatrix.empty()) {
+    const int bt = b.tokens;
+    std::vector<std::vector<int>> childrenOf((size_t)bt);
+    for (int j = 0; j < n; ++j) childrenOf[(size_t)L.parent[j]].push_back(j);
+    std::vector<std::vector<int>> bondedJ((size_t)bt);
+    for (int pi = 0; pi < bt; ++pi) {
+      const float* row = b.bondMatrix.data() + (size_t)pi * (size_t)bt;
+      for (int pj = 0; pj < bt; ++pj) {
+        if (row[pj] != 0.0f) {
+          for (int cj : childrenOf[(size_t)pj]) bondedJ[(size_t)pi].push_back(cj);
+        }
+      }
+    }
+    for (int i = 0; i < n; ++i) {
+      const auto& js = bondedJ[(size_t)L.parent[i]];
+      if (js.empty()) continue;
+      float* dst = bondMatrix.data() + (size_t)i * (size_t)n;
+      for (int j : js) dst[j] = 1.0f;
+    }
+    if (!bondMatrix.empty()) bondMatrix[0] = 0;
   }
   const std::string p = "sbatch.";
   e.m(p + "tokens", n); e.m(p + "dense", dense); e.m(p + "subsets", s.subsets); e.m(p + "atomCount", s.atomCount);
@@ -277,29 +292,72 @@ inline void addStructural(Entries& e, const Batch& b) {
   e.i("structural.parent", L.parent); e.i("structural.role", L.role);
   e.i("structural.residueAtomGather", std::move(L.residueAtomGather)); e.i("structural.residueRepToken", std::move(L.residueRepToken));
   // structuralPairFeatures(layout, batch.asymId)
-  std::vector<int> sameParent((size_t)n * n), twin((size_t)n * n), prevBackbone((size_t)n * n), nextBackbone((size_t)n * n), rolePair((size_t)n * n);
-  auto bb = [&](int i) { return L.role[i] == 1 || L.role[i] == 3 || L.role[i] == 5; };
-  auto sc = [&](int i) { return L.role[i] == 2; };
-  auto base = [&](int i) { return L.role[i] == 4 || L.role[i] == 6; };
-  for (int i = 0; i < n; ++i)
-    for (int j = 0; j < n; ++j) {
-      size_t at = (size_t)i * n + j;
-      bool same = L.parent[i] == L.parent[j];
-      sameParent[at] = same;
-      bool sameChain = b.asymId[L.parent[i]] == b.asymId[L.parent[j]];
-      twin[at] = same && ((bb(i) && (sc(j) || base(j))) || (bb(j) && (sc(i) || base(i))));
-      prevBackbone[at] = bb(i) && bb(j) && sameChain && L.prevParent[i] == L.parent[j];
-      nextBackbone[at] = bb(i) && bb(j) && sameChain && L.nextParent[i] == L.parent[j];
-      int type = 7;
-      if (bb(i) && bb(j)) type = 0;
-      else if (bb(i) && sc(j)) type = 1;
-      else if (sc(i) && bb(j)) type = 2;
-      else if (sc(i) && sc(j)) type = 3;
-      else if (bb(i) && base(j)) type = 4;
-      else if (base(i) && bb(j)) type = 5;
-      else if (base(i) && base(j)) type = 6;
-      rolePair[at] = type;
+  const size_t nn = (size_t)n * (size_t)n;
+  std::vector<int> sameParent(nn), twin(nn), prevBackbone(nn), nextBackbone(nn), rolePair(nn);
+  std::vector<uint8_t> roleCat((size_t)n, 3);
+  std::vector<int> parentAsym((size_t)n);
+  for (int i = 0; i < n; ++i) {
+    const int r = L.role[i];
+    roleCat[(size_t)i] = (r == 1 || r == 3 || r == 5) ? 0 : (r == 2) ? 1 : (r == 4 || r == 6) ? 2 : 3;
+    parentAsym[(size_t)i] = b.asymId[L.parent[i]];
+  }
+  static constexpr int ROLE_PAIR_LUT[4][4] = {
+      {0, 1, 4, 7},
+      {2, 3, 7, 7},
+      {5, 7, 6, 7},
+      {7, 7, 7, 7},
+  };
+  static constexpr uint8_t TWIN_ROLE_LUT[4][4] = {
+      {0, 1, 1, 0},
+      {1, 0, 0, 0},
+      {1, 0, 0, 0},
+      {0, 0, 0, 0},
+  };
+  const int* par = L.parent.data();
+  const int* prevP = L.prevParent.data();
+  const int* nextP = L.nextParent.data();
+  const int* pAsym = parentAsym.data();
+  const uint8_t* rCat = roleCat.data();
+  auto fillStructRows = [&](size_t lo, size_t hi, size_t) {
+    for (size_t iu = lo; iu < hi; ++iu) {
+      const int i = (int)iu;
+      const size_t base = iu * (size_t)n;
+      int* spRow = sameParent.data() + base;
+      int* twRow = twin.data() + base;
+      int* pvRow = prevBackbone.data() + base;
+      int* nxRow = nextBackbone.data() + base;
+      int* rpRow = rolePair.data() + base;
+      const int pi = par[i], ai = pAsym[i], pvi = prevP[i], nxi = nextP[i];
+      const uint8_t ci = rCat[i];
+      const int* rpLut = ROLE_PAIR_LUT[ci];
+      const uint8_t* twLut = TWIN_ROLE_LUT[ci];
+      if (ci == 0) {
+        for (int j = 0; j < n; ++j) {
+          const int pj = par[j];
+          const uint8_t cj = rCat[j];
+          const int same = (pi == pj) ? 1 : 0;
+          spRow[j] = same;
+          twRow[j] = same & (int)twLut[cj];
+          const int bbSame = (cj == 0 && ai == pAsym[j]) ? 1 : 0;
+          pvRow[j] = bbSame && pvi == pj ? 1 : 0;
+          nxRow[j] = bbSame && nxi == pj ? 1 : 0;
+          rpRow[j] = rpLut[cj];
+        }
+      } else {
+        std::memset(pvRow, 0, (size_t)n * sizeof(int));
+        std::memset(nxRow, 0, (size_t)n * sizeof(int));
+        for (int j = 0; j < n; ++j) {
+          const uint8_t cj = rCat[j];
+          const int same = (pi == par[j]) ? 1 : 0;
+          spRow[j] = same;
+          twRow[j] = same & (int)twLut[cj];
+          rpRow[j] = rpLut[cj];
+        }
+      }
     }
+  };
+  if (nn >= (size_t)262144) detail::parallelFor((size_t)n, 64, fillStructRows);
+  else fillStructRows(0, (size_t)n, 0);
   e.i("structural.sameParent", std::move(sameParent)); e.i("structural.twin", std::move(twin)); e.i("structural.prevBackbone", std::move(prevBackbone));
   e.i("structural.nextBackbone", std::move(nextBackbone)); e.i("structural.rolePairType", std::move(rolePair));
 }

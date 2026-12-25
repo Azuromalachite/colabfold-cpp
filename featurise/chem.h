@@ -8,17 +8,21 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <exception>
 #include <functional>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -2415,13 +2419,70 @@ inline Component smilesComponent(const std::string& smiles, const std::string& c
   detail::EmbedWorkspace embWs;
   detail::RefineWorkspace refWs;
   std::vector<double> start;
-  bool have = false;
-  Refined best;
-  for (int attempt = 0; attempt < attempts; ++attempt) {
-    detail::embedBoundsWith(bounds, seed + attempt * 7919.0, embWs, start);
-    Refined one = detail::refineCoordinatesWith(start, PB, PR, refWs);
-    if (!have || one.error < best.error) { best = std::move(one); have = true; }
-    if (best.error < 1e-3) break;
+  detail::embedBoundsWith(bounds, seed, embWs, start);
+  Refined best = detail::refineCoordinatesWith(start, PB, PR, refWs);
+  if (!(best.error < 1e-3)) {
+    size_t maxThreads = (size_t)std::thread::hardware_concurrency();
+    if (maxThreads == 0) maxThreads = 1;
+    if (maxThreads > 8) maxThreads = 8;
+    const size_t nWorkers = g.atoms.size() >= 12 ? std::min<size_t>(maxThreads, (size_t)(attempts - 1)) : 1;
+    if (nWorkers <= 1) {
+      for (int attempt = 1; attempt < attempts; ++attempt) {
+        detail::embedBoundsWith(bounds, seed + attempt * 7919.0, embWs, start);
+        Refined one = detail::refineCoordinatesWith(start, PB, PR, refWs);
+        if (one.error < best.error) best = std::move(one);
+        if (best.error < 1e-3) break;
+      }
+    } else {
+      std::vector<Refined> results((size_t)attempts);
+      std::vector<uint8_t> done((size_t)attempts, 0);
+      std::atomic<int> nextAttempt{1};
+      std::atomic<int> earlyStop{attempts};
+      std::mutex errMu;
+      std::exception_ptr err;
+      auto worker = [&](detail::EmbedWorkspace& ews, detail::RefineWorkspace& rws, std::vector<double>& st) {
+        try {
+          for (;;) {
+            const int a = nextAttempt.fetch_add(1, std::memory_order_relaxed);
+            if (a >= attempts || a >= earlyStop.load(std::memory_order_acquire)) break;
+            detail::embedBoundsWith(bounds, seed + a * 7919.0, ews, st);
+            Refined one = detail::refineCoordinatesWith(st, PB, PR, rws);
+            const bool converged = one.error < 1e-3;
+            results[(size_t)a] = std::move(one);
+            done[(size_t)a] = 1;
+            if (converged) {
+              int prev = earlyStop.load(std::memory_order_relaxed);
+              while (a < prev && !earlyStop.compare_exchange_weak(prev, a, std::memory_order_release, std::memory_order_relaxed)) {}
+            }
+          }
+        } catch (...) {
+          std::lock_guard<std::mutex> lk(errMu);
+          if (!err) err = std::current_exception();
+        }
+      };
+      std::vector<std::thread> pool;
+      pool.reserve(nWorkers - 1);
+      struct JoinGuard {
+        std::vector<std::thread>& p;
+        ~JoinGuard() { for (auto& th : p) if (th.joinable()) th.join(); }
+      } guard{pool};
+      for (size_t w = 1; w < nWorkers; ++w) {
+        pool.emplace_back([&]() {
+          detail::EmbedWorkspace wEmb;
+          detail::RefineWorkspace wRef;
+          std::vector<double> wStart;
+          worker(wEmb, wRef, wStart);
+        });
+      }
+      worker(embWs, refWs, start);
+      for (auto& th : pool) if (th.joinable()) th.join();
+      if (err) std::rethrow_exception(err);
+      for (int a = 1; a < attempts; ++a) {
+        if (!done[(size_t)a]) break;
+        if (results[(size_t)a].error < best.error) best = std::move(results[(size_t)a]);
+        if (best.error < 1e-3) break;
+      }
+    }
   }
   Component c;
   c.code = code;
