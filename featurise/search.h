@@ -169,19 +169,27 @@ inline const std::string* findFile(const std::vector<std::pair<std::string, std:
 
 // queryBlock: the \0-separated block whose first line is >id
 inline std::string queryBlock(const std::string& contents, int queryId) {
-  std::string text;
-  for (char c : contents) if (c != '\r') text += c;
-  size_t start = 0;
-  std::string head = ">" + std::to_string(queryId);
-  while (start <= text.size()) {
-    size_t end = text.find('\0', start);
-    if (end == std::string::npos) end = text.size();
-    std::string trimmed = trimWs(text.substr(start, end - start));
-    if (trimmed.compare(0, head.size(), head) == 0 && (trimmed.size() == head.size() || std::isspace((unsigned char)trimmed[head.size()])))
-      return trimmed;
-    if (end == text.size()) break;
+  const std::string head = ">" + std::to_string(queryId);
+  for (size_t start = 0; start < contents.size();) {
+    size_t end = contents.find('\0', start);
+    if (end == std::string::npos) end = contents.size();
+    size_t first = start;
+    while (first < end && std::isspace((unsigned char)contents[first])) ++first;
+    // Match as if all CRs had been removed, without copying unrelated blocks.
+    size_t pos = first, k = 0;
+    while (pos < end) {
+      if (contents[pos] == '\r') { ++pos; continue; }
+      if (k == head.size() || contents[pos] != head[k]) break;
+      ++k; ++pos;
+    }
+    if (k == head.size() && (pos == end || std::isspace((unsigned char)contents[pos]))) {
+      while (end > first && std::isspace((unsigned char)contents[end - 1])) --end;
+      std::string block = contents.substr(first, end - first);
+      if (auto cr = block.find('\r'); cr != std::string::npos)
+        block.erase(std::remove(block.begin() + cr, block.end(), '\r'), block.end());
+      return block;
+    }
     start = end + 1;
-    while (start < text.size() && text[start] == '\0') ++start;
   }
   throw std::runtime_error("MMseqs2 result does not contain query " + std::to_string(queryId));
 }
