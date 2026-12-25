@@ -7,6 +7,7 @@
 #include <cstring>
 #include <chrono>
 #include <climits>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include "run_defaults.h"
@@ -818,6 +819,27 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     lines.push_back(l);
   }
   if (lines.empty()) throw std::runtime_error("no folds in " + run.args.option("batch"));
+  // A fold's extra files start with <stem>_. Reserve that prefix too, whatever the port writes.
+  namespace fs = std::filesystem;
+  std::map<std::string, const Line*> stems;
+  auto conflict = [](const Line& a, const Line& b) {
+    throw std::runtime_error("--batch output conflict between line " + std::to_string(a.number) + " (" + a.out +
+                             ") and line " + std::to_string(b.number) + " (" + b.out + ")");
+  };
+  for (const auto& line : lines) {
+    const fs::path path(line.out);
+    std::string stem = (fs::weakly_canonical(path.parent_path()) / path.filename()).string();
+    if (stem.size() > 4 && (stem.substr(stem.size() - 4) == ".pdb" || stem.substr(stem.size() - 4) == ".cif"))
+      stem.resize(stem.size() - 4);
+    auto [it, added] = stems.emplace(stem, &line);
+    if (!added) conflict(*it->second, line);
+  }
+  for (const auto& [stem, line] : stems) {
+    for (auto i = stem.find('_', stem.rfind('/') + 1); i != std::string::npos; i = stem.find('_', i + 1)) {
+      auto it = stems.find(stem.substr(0, i));
+      if (it != stems.end()) conflict(*it->second, *line);
+    }
+  }
   FEATURISED = false;
   BATCH_FAILED = 0;
   BATCH_REPORTED = false;
