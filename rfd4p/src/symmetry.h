@@ -1226,14 +1226,17 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
   // Pre-shift pred and gt once in O(N).
   std::vector<double> uCoord((size_t)n * 3, 0.0), vCoord((size_t)n * 3, 0.0);
   double Usum[3] = {0, 0, 0};
-  double Usq = 0.0;
+  double Usq = 0.0, UfitSq = 0.0;
   for (int i = 0; i < n; ++i) {
     if (fit[i] || scored[i]) {
       const double ux = pred[i * 3 + 0] - mobileCenter[0];
       const double uy = pred[i * 3 + 1] - mobileCenter[1];
       const double uz = pred[i * 3 + 2] - mobileCenter[2];
       uCoord[i * 3 + 0] = ux; uCoord[i * 3 + 1] = uy; uCoord[i * 3 + 2] = uz;
-      if (fit[i]) { mSum[0] += ux; mSum[1] += uy; mSum[2] += uz; }
+      if (fit[i]) {
+        mSum[0] += ux; mSum[1] += uy; mSum[2] += uz;
+        UfitSq += ux * ux + uy * uy + uz * uz;
+      }
       if (scored[i]) {
         Usum[0] += ux; Usum[1] += uy; Usum[2] += uz;
         Usq += ux * ux + uy * uy + uz * uz;
@@ -1251,6 +1254,7 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
     double MFit[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
     double Vsum[3] = {0, 0, 0};
     double Qsc = 0.0;
+    double Qfit = 0.0;
     double Csc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   };
 
@@ -1263,6 +1267,7 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
       const double uy = uCoord[dstAtom * 3 + 1];
       const double uz = uCoord[dstAtom * 3 + 2];
       bm.muFit[0] += vx; bm.muFit[1] += vy; bm.muFit[2] += vz;
+      bm.Qfit += vx * vx + vy * vy + vz * vz;
       bm.MFit[0] += ux * vx; bm.MFit[1] += ux * vy; bm.MFit[2] += ux * vz;
       bm.MFit[3] += uy * vx; bm.MFit[4] += uy * vy; bm.MFit[5] += uy * vz;
       bm.MFit[6] += uz * vx; bm.MFit[7] += uz * vy; bm.MFit[8] += uz * vz;
@@ -1379,6 +1384,7 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
           BlockMoments& bm = pairBm[g][a * m + b];
           bm.muFit[0] = mu0; bm.muFit[1] = mu1; bm.muFit[2] = mu2;
           bm.Qsc = qsc;
+          bm.Qfit = qsc;
           bm.MFit[0] = m00; bm.MFit[1] = m01; bm.MFit[2] = m02;
           bm.MFit[3] = m10; bm.MFit[4] = m11; bm.MFit[5] = m12;
           bm.MFit[6] = m20; bm.MFit[7] = m21; bm.MFit[8] = m22;
@@ -1415,6 +1421,7 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
     for (int k = 0; k < 9; ++k) MFit[k] = fixedBm.MFit[k];
     double Vsum[3] = {fixedBm.Vsum[0], fixedBm.Vsum[1], fixedBm.Vsum[2]};
     double Vsq = fixedBm.Qsc;
+    double VfitSq = sameFitScored ? fixedBm.Qsc : fixedBm.Qfit;
     double Csc[9];
     for (int k = 0; k < 9; ++k) Csc[k] = fixedBm.Csc[k];
 
@@ -1426,6 +1433,7 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
         Vsq += bm.Qsc;
         if (align) {
           muFit[0] += bm.muFit[0]; muFit[1] += bm.muFit[1]; muFit[2] += bm.muFit[2];
+          if (!sameFitScored) VfitSq += bm.Qfit;
           for (int k = 0; k < 9; ++k) MFit[k] += bm.MFit[k];
         }
         if (!sameFitScored) {
@@ -1438,6 +1446,7 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
         }
       }
     }
+    if (sameFitScored) VfitSq = Vsq;
     if (Vsq > maxVsq) maxVsq = Vsq;
 
     double sse = INFINITY;
@@ -1448,11 +1457,16 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
       const double dBar[3] = {muFit[0] * invNFit, muFit[1] * invNFit, muFit[2] * invNFit};
       const double fixedCenter[3] = {gt0[0] + dBar[0], gt0[1] + dBar[1], gt0[2] + dBar[2]};
       double h[9];
+      double hMax = 0.0;
       for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
-          h[r * 3 + c] = MFit[r * 3 + c] - mSum[r] * dBar[c];
+          const double hij = MFit[r * 3 + c] - mSum[r] * dBar[c];
+          h[r * 3 + c] = hij;
+          hMax = std::max(hMax, std::fabs(hij));
         }
       }
+      const double covScale = std::sqrt(UfitSq * VfitSq);
+      if (!(covScale >= 0.0) || hMax <= 1e-6 * covScale) unc = true;
       const superpose::Fit f = superpose::fitFromCovariance(h, fixedCenter, mobileCenter, &unc);
       const double* R = f.R;
       const double* C = sameFitScored ? MFit : Csc;
