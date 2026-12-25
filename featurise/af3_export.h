@@ -565,13 +565,92 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
 
 struct ResidueNumbering { ResidueNumbers model, output; };
 
-inline ResidueNumbering readResidueNumbering(const Args& args) {
-  if (args.option("job").empty()) return {};
-  Json document = parseJson(readFile(args.option("job")));
+inline ResidueNumbering readResidueNumbering(const Json& document, const Args& args) {
   const Json& job = document.isArray() ? document.a.at(0) : document;
   if (job.get("_bondsAreTopology") && !args.has("annotated-topology"))
     throw std::runtime_error("_bondsAreTopology is reserved for prepare-input; use its featurise-flags.json");
   return {residueNumbers(job, "modelResidueNumbering"), residueNumbers(job, "residueNumbering")};
+}
+
+inline ResidueNumbering readResidueNumbering(const Args& args) {
+  if (args.option("job").empty()) return {};
+  return readResidueNumbering(parseJson(readFile(args.option("job"))), args);
+}
+
+// Fast O(L) query-record validation matching af3MsaFromA3m's checks on the first sequence of each present block,
+// used when af3MsaFromA3m is skipped because a family-native MSA pool replaces the AF3 MSA.
+inline void validateAlignmentQuery(const Alignment& alignment, const std::vector<std::string>* columnKinds,
+                                   const std::string& expectedQuery) {
+  static const std::array<uint8_t, 256> RESIDUE = [] {
+    std::array<uint8_t, 256> t{};
+    for (char c : std::string("ACDEFGHIKLMNPQRSTVWYX-")) t[(unsigned char)c] = 1;
+    return t;
+  }();
+  static const std::array<uint8_t, 256> ANY_RESIDUE = [] {
+    std::array<uint8_t, 256> t{};
+    for (int c = 'A'; c <= 'Z'; ++c) t[c] = 1;
+    t[(unsigned char)'-'] = 1;
+    return t;
+  }();
+  const auto& allowedTbl = columnKinds != nullptr ? ANY_RESIDUE : RESIDUE;
+  auto codeOf = [&](char ch, int column) {
+    if (columnKinds == nullptr || (*columnKinds)[column] == "protein" ||
+        ((*columnKinds)[column] != "rna" && (*columnKinds)[column] != "dna")) {
+      int c = af3MsaCode(ch);
+      return c >= 0 ? c : 20;
+    }
+    int c = nucleicMsaCode((*columnKinds)[column], ch);
+    return c >= 0 ? c : 30;
+  };
+  auto checkBlock = [&](bool has, const std::string& text) {
+    if (!has || trimWs(text).empty()) return;
+    // Extract just the first FASTA record (up to the second '>' header).
+    std::string firstSeq, firstDesc;
+    bool inFirst = false;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+      size_t nl = text.find('\n', pos);
+      if (nl == std::string::npos) nl = text.size();
+      std::string line = trimWs(text.substr(pos, nl - pos));
+      pos = nl + 1;
+      if (line.empty() || line[0] == '#') continue;
+      if (line[0] == '>') {
+        if (inFirst) break;
+        firstDesc = trimWs(line.substr(1));
+        if (firstDesc.empty()) throw std::runtime_error("A3M contains an empty FASTA header");
+        inFirst = true;
+        continue;
+      }
+      if (!inFirst) throw std::runtime_error("A3M sequence data appears before the first FASTA header");
+      for (char ch : line) {
+        if (std::isspace((unsigned char)ch)) throw std::runtime_error("A3M sequence " + firstDesc + " contains whitespace");
+        if (ch >= 'a' && ch <= 'z') continue;
+        unsigned char u = (unsigned char)ch;
+        if (!columnKinds) {
+          unsigned char to = u == 'B' ? 'D' : u == 'Z' ? 'E' : u == 'U' ? 'C' : (u == 'J' || u == 'O') ? 'X' : 0;
+          if (to) u = to;
+        }
+        if (u > 127 || !allowedTbl[u])
+          throw std::runtime_error("A3M sequence " + firstDesc + " contains invalid residue \"" + std::string(1, (char)u) + "\"");
+        firstSeq += (char)u;
+      }
+    }
+    if (!inFirst) throw std::runtime_error("A3M contains no sequences");
+    if (firstSeq.empty() || firstSeq.find('-') != std::string::npos)
+      throw std::runtime_error("the first A3M sequence must be a non-empty, ungapped query");
+    if (columnKinds && firstSeq.size() != columnKinds->size())
+      throw std::runtime_error("the alignment is " + std::to_string(firstSeq.size()) + " columns and its chains " + std::to_string(columnKinds->size()));
+    if (firstSeq.size() != expectedQuery.size()) throw std::runtime_error("MSA query has wrong aligned length");
+    for (size_t c = 0; c < firstSeq.size(); ++c)
+      if (codeOf(firstSeq[c], (int)c) != codeOf(expectedQuery[c], (int)c)) throw std::runtime_error("MSA query is not its sequence");
+  };
+  if (alignment.blocks) {
+    checkBlock(alignment.hasPaired, alignment.paired);
+    checkBlock(alignment.hasUnpaired, alignment.unpaired);
+    checkBlock(alignment.hasUnpairedProfile, alignment.unpairedProfile);
+  } else {
+    checkBlock(true, alignment.single);
+  }
 }
 
 inline std::vector<int> numberedResidues(const Batch& batch, const ResidueNumbers& byAsym) {
@@ -655,19 +734,29 @@ inline Af3Export exportAf3(const Args& args) {
   std::vector<std::string> chainUnpaired, chainPaired;   // a job's own alignments, one a polymer chain (chai-1's route)
   std::vector<std::string> msaColumnKinds;
   std::set<std::string> noMsa;                           // the protein chains the job folds with no alignment
+  bool familyNativeMsa = D.familyMsa == "boltz2" || D.familyMsa == "intellifold2"
+                      || D.familyMsa == "protenix" || D.familyMsa == "rosettafold3"
+                      || D.chaiMsaFeatures;
+  std::optional<Json> jobDoc;
+  std::vector<OptText> jobUnpaired, jobPaired;
+  bool jobAnyLetter = false;
   // the conformers' seed: --seed, else the job's own modelSeeds[0] (as af2_export.h takes it, and as the page draws
   // them from the fold's seed), else a fixed one - a job folded at its modelSeeds and the same job at --seed=<that> are
   // one fold, as AlphaFold 3 has them
   std::string conformerSeed = "20260831";             // (and Helico's predicted contacts' seed, --contacts=mfold)
   if (haveJob) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
-    std::string text = readFile(args.option("job"));
+    {
+      std::string text = readFile(args.option("job"));
+      try { jobDoc = parseJson(text); }
+      catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+    }
     const std::string slots = args.option("template-slots");
-    Job job = jobFromJson(text, &jobTemplates, slots.empty() ? 4 : (size_t)std::max(4, std::atoi(slots.c_str())));
+    Job job = jobFromJson(*jobDoc, &jobTemplates, slots.empty() ? 4 : (size_t)std::max(4, std::atoi(slots.c_str())));
     // every modelSeed, where the page folds the first: af3 runs each (--seeds)
     std::vector<double> seeds;
     {
-      Json raw = parseJson(text);
+      const Json& raw = *jobDoc;
       const Json* first = raw.isArray() ? (raw.a.empty() ? nullptr : &raw.a[0]) : &raw;
       if (first) helicoContacts = helicoContactsFromJob(*first, familyName);
       const Json* ms = first ? first->get("modelSeeds") : nullptr;
@@ -742,8 +831,25 @@ inline Af3Export exportAf3(const Args& args) {
         chainUnpaired.push_back(job.unpaired[i].present ? job.unpaired[i].text : "");
         chainPaired.push_back(job.paired[i].present ? job.paired[i].text : "");
       }
-      merged(job.unpaired, alignment.hasUnpaired, alignment.unpaired);
-      merged(job.paired, alignment.hasPaired, alignment.paired);
+      if (D.familyMsa == "protenix") {
+        for (size_t i = 0; i < request.chains.size(); ++i)
+          if (request.chainKinds[i] == "dna" &&
+              ((job.unpaired[i].present && !job.unpaired[i].text.empty()) ||
+               (job.paired[i].present && !job.paired[i].text.empty()))) {
+            familyNativeMsa = false;
+            break;
+          }
+      }
+      if (familyNativeMsa) {
+        for (auto& t : job.unpaired) if (t.present && !t.text.empty()) alignment.hasUnpaired = true;
+        for (auto& t : job.paired) if (t.present && !t.text.empty()) alignment.hasPaired = true;
+        jobUnpaired = job.unpaired;
+        jobPaired = job.paired;
+        jobAnyLetter = anyLetter;
+      } else {
+        merged(job.unpaired, alignment.hasUnpaired, alignment.unpaired);
+        merged(job.paired, alignment.hasPaired, alignment.paired);
+      }
       // a pairedMsa naming UniProt species (AF3's own pipeline) is paired by species (pairA3msBySpecies)
       if (alignment.hasPaired && job.paired.size() > 1) {
         std::vector<std::string> filled;
@@ -992,11 +1098,12 @@ inline Af3Export exportAf3(const Args& args) {
     for (size_t c = 0; c < seqs.size(); ++c)
       if ((c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein") proteinSeqs.insert(seqs[c]);
   }
+  std::vector<int> chainOfColumn;
+  std::string msaQuery;
+  bool skippedAf3Msa = false;
   if (alignment.present) {
     // each column's chain: the chains the alignment spans (every polymer chain where the columns name their kinds, the
     // protein chains otherwise) - batch.js; and AF3's pairing rule, more than one unique protein sequence
-    std::vector<int> chainOfColumn;
-    std::string msaQuery;
     { auto seqs = splitOn(sequence, ':');
       for (size_t c = 0; c < seqs.size(); ++c) {
         const bool protein = (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein";
@@ -1034,12 +1141,20 @@ inline Af3Export exportAf3(const Args& args) {
                                  "or none and let the search pair them)");
       }
     }
-    MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
-                                 D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
-                                 D.mainMsaKeepRepeats);
-    o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
-    o.profileMsa = rows.profileMsa; o.profileDeletionMatrix = rows.profileDeletionMatrix;
-    o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;
+    if (familyNativeMsa) {
+      // Skip building the AF3 MSA pool here; the family-native MSA builder below replaces it completely.
+      // If the family-native builder returns false (e.g. query-only alignment), we fall back to af3MsaFromA3m below.
+      if (!jobAlignment) validateAlignmentQuery(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, msaQuery);
+      o.hasUnpairedFrom = true; o.unpairedFrom = 0;
+      skippedAf3Msa = true;
+    } else {
+      MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
+                                   D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
+                                   D.mainMsaKeepRepeats);
+      o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
+      o.profileMsa = rows.profileMsa; o.profileDeletionMatrix = rows.profileDeletionMatrix;
+      o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;
+    }
   } else {
     o.hasUnpairedFrom = true; o.unpairedFrom = 0;
   }
@@ -1049,7 +1164,8 @@ inline Af3Export exportAf3(const Args& args) {
   o.topologySingleBonds = topologySingleBonds;
   o.annotatedPolymerBonds = annotatedPolicy(familyBase(familyName)).polymerLinks;
   o.rawLastConformer = D.rawLastConformer; o.declaredPolymerBonds = D.declaredPolymerBonds;
-  const auto numbering = readResidueNumbering(args);
+  const auto numbering = jobDoc ? readResidueNumbering(*jobDoc, args) : ResidueNumbering{};
+  jobDoc.reset();
   o.modelResidueNumbers = numbering.model;
   o.ccdUnknownResidue = D.ccdUnknownResidue; o.declaredBondFeature = D.declaredBondFeature; o.chaiConformers = D.chaiConformers;
   o.protenixConformers = D.protenixConformers; o.boltz2ConformerSets = D.boltz2ConformerSets;
@@ -1113,13 +1229,14 @@ inline Af3Export exportAf3(const Args& args) {
   const bool affinity = !args.option("affinity-coords").empty();
   if (affinity != !secondBinder.empty())
     throw std::runtime_error("--affinity-coords and --affinity-binder go together");
+  std::vector<int> affinityCropKeep;
   if (affinity) {
     if (familyName != "boltz2") throw std::runtime_error("only boltz2 predicts affinity (--affinity)");
     if (!args.option("template").empty() || args.has("search-templates") || !args.option("template-search-chains").empty())
       throw std::runtime_error("Boltz-2's affinity pass folds without templates: give it none");
     const int before = batch.tokens;
-    cropBatch(batch, boltzAffinityCrop(batch, readAffinityCoords(args.option("affinity-coords")), affinityAsym),
-              o.paddedAtomKeys, o.qblockAtomKeys);
+    affinityCropKeep = boltzAffinityCrop(batch, readAffinityCoords(args.option("affinity-coords")), affinityAsym);
+    cropBatch(batch, affinityCropKeep, o.paddedAtomKeys, o.qblockAtomKeys);
     out.said.push_back("affinity: " + std::to_string(batch.tokens) + " of " + std::to_string(before) + " tokens around chain " +
                        binderChain + ", " + std::to_string(batch.atomCount) + " atoms");
     for (auto& list : jobTemplates) list.clear();
@@ -1129,6 +1246,7 @@ inline Af3Export exportAf3(const Args& args) {
   // Boltz-2 (and IntelliFold-2, its fork): their own MSA rows - and Boltz-2's per-cell msa_paired - as genuine Boltz-2 and
   // IntelliFold build them (boltz_pool.h)
   // (D.familyMsa: a variant's MSA is its family's - variants.h)
+  bool familyMsaApplied = false;
   const bool if2Msa = D.familyMsa == "intellifold2";
   if ((D.familyMsa == "boltz2" || if2Msa) && alignment.present) {
     auto seqs = splitOn(sequence, ':');
@@ -1154,7 +1272,7 @@ inline Af3Export exportAf3(const Args& args) {
       const std::string up = c < U.size() ? U[c] : "", pp = c < P.size() ? P[c] : "";
       if (protein && (!up.empty() || !pp.empty())) msas[c] = boltzChainMsa(pp, up, if2Msa ? 16384 : 8192);
     }
-    applyBoltzMsa(batch, msas, if2Msa);
+    familyMsaApplied = applyBoltzMsa(batch, msas, if2Msa);
   }
   // Protenix-2, Mol-1 and OpenDDE: their own MSA rows, as genuine Protenix builds them (Mol-1's and OpenDDE's MSA code
   // is Protenix's, line for line) - species pairing, msa_pair_as_unpair (protenix_pool.h)
@@ -1188,7 +1306,7 @@ inline Af3Export exportAf3(const Args& args) {
     for (size_t c = 0; c < seqs.size(); ++c)
       chains.push_back({seqs[c], c < o.chainKinds.size() ? o.chainKinds[c] : "protein", c < P.size() ? P[c] : "",
                         c < U.size() ? U[c] : ""});
-    applyProtenixMsa(batch, chains);
+    familyMsaApplied = applyProtenixMsa(batch, chains);
   }
   // RoseTTAFold3: its own MSA rows and residue_is_paired, as atomworks builds them (rf3_pool.h)
   if (D.familyMsa == "rosettafold3" && alignment.present) {
@@ -1210,7 +1328,7 @@ inline Af3Export exportAf3(const Args& args) {
                  : alignment.hasUnpaired ? alignment.unpaired : "", false);
       P = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
     }
-    applyRf3Msa(batch, seqs, kinds, P, U, rf3ModificationKeys(o.modifications, seqs.size()));
+    familyMsaApplied = applyRf3Msa(batch, seqs, kinds, P, U, rf3ModificationKeys(o.modifications, seqs.size()));
   }
   if (D.chaiMsaFeatures) {
     bool applied = false;
@@ -1254,8 +1372,37 @@ inline Af3Export exportAf3(const Args& args) {
         tables[c] = chaiServerTable(p, own[c]);
       }
       applied = applyChaiMsa(batch, chains, tables, o.msaCoversNucleic);
+      familyMsaApplied = applied;
     }
-    if (!applied) {
+    if (!applied && !skippedAf3Msa) {
+      std::fill(batch.msaMask.begin(), batch.msaMask.end(), 0.0f);
+      std::fill(batch.profile.begin(), batch.profile.end(), 0.0f);
+      std::fill(batch.deletionMean.begin(), batch.deletionMean.end(), 0.0f);
+    }
+  }
+  // Fallback when af3MsaFromA3m was skipped for a family-native MSA dialect, but the family builder declined to replace
+  // the batch (e.g. a query-only or RNA-only alignment): rebuild via the exact AF3 MSA path so outputs stay byte-identical.
+  if (skippedAf3Msa && !familyMsaApplied) {
+    if (jobAlignment) {
+      auto materialize = [&](const std::vector<OptText>& list, bool has, std::string& text) {
+        if (!has || !text.empty()) return;
+        std::vector<std::string> filled;
+        for (size_t i = 0; i < list.size(); ++i)
+          filled.push_back(list[i].present && !list[i].text.empty() ? list[i].text : ">query\n" + request.chains[i] + "\n");
+        text = filled.size() == 1 ? filled[0] : mergeRowAlignedChainA3ms(filled, jobAnyLetter);
+      };
+      materialize(jobUnpaired, alignment.hasUnpaired, alignment.unpaired);
+      materialize(jobPaired, alignment.hasPaired, alignment.paired);
+    }
+    MsaRows rows = af3MsaFromA3m(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
+                                 D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
+                                 D.mainMsaKeepRepeats);
+    o.msa = rows.msa; o.deletionMatrix = rows.deletionMatrix;
+    o.profileMsa = rows.profileMsa; o.profileDeletionMatrix = rows.profileDeletionMatrix;
+    o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;
+    batch = featuriseProtein(sequence, o, haveJob ? &request.bonds : nullptr);
+    if (affinity) cropBatch(batch, affinityCropKeep, o.paddedAtomKeys, o.qblockAtomKeys);
+    if (D.chaiMsaFeatures) {
       std::fill(batch.msaMask.begin(), batch.msaMask.end(), 0.0f);
       std::fill(batch.profile.begin(), batch.profile.end(), 0.0f);
       std::fill(batch.deletionMean.begin(), batch.deletionMean.end(), 0.0f);

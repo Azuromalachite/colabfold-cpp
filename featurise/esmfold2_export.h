@@ -6,12 +6,16 @@
 //   ef2-featurise <out dir> (--job=<AF3 job.json> | --sequence=<A:B> [--kinds= --ligands= --smiles= --modify=])
 //                      [--a3m=<one a protein chain>] [--weights=<dir>] [--max-msa=16384]
 #pragma once
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <dirent.h>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -102,10 +106,15 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   bool haveJob = false;
   double jobSeed = -1;       // the job's modelSeeds[0], recorded as job.seed (af3's): the port folds with it unless --seed
   std::vector<OptText> jobUnpaired, jobPaired;
+  std::optional<Json> jobDoc;
   if (!args.option("job").empty()) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
-    const std::string text = readFile(args.option("job"));
-    Job job = jobFromJson(text);
+    {
+      const std::string text = readFile(args.option("job"));
+      try { jobDoc = parseJson(text); }
+      catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+    }
+    Job job = jobFromJson(*jobDoc);
     if (job.hasSeed) jobSeed = job.seed;
     for (auto& note : job.notes) out.said.push_back("job: " + note);
     if (job.hasAlignments && args.option("a3m").empty()) {
@@ -117,7 +126,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     checkConstraints(request.constraints, "esmfold2", "ESMFold2");
     for (auto& t : request.templates)
       if (t.second.kind == "upload") throw std::runtime_error("ESMFold2 takes no template; this job has one");
-    declaredBonds = esmfold2DeclaredBonds(request, parseJson(text));
+    declaredBonds = esmfold2DeclaredBonds(request, *jobDoc);
     haveJob = true;
     sequence = request.sequence;
     kinds.clear();
@@ -168,7 +177,8 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   o.atomizedBackboneBonds = 3;       // (esm links protein UNK, including plain X, to consecutive neighbours)
   o.esmfold2Conformers = true;      // (every standard residue on biohub's ccd.pkl Computed conformer, raw)
   o.hasUnpairedFrom = false;
-  const auto numbering = readResidueNumbering(args);
+  const auto numbering = jobDoc ? readResidueNumbering(*jobDoc, args) : ResidueNumbering{};
+  jobDoc.reset();
   o.modelResidueNumbers = numbering.model;
   Batch b = featuriseProtein(sequence, o);
   const int T = b.tokens, dense = b.dense, CLASSES = 33, UNKNOWN = 22;
@@ -273,16 +283,16 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     };
     std::vector<int> classes(T);
     for (int t = 0; t < T; ++t) classes[t] = klass(t);
+    int table[23][23];
+    for (int a = 0; a < 23; ++a)
+      for (int c = 0; c < 23; ++c) table[a][c] = under(angstroms(a, c));
     std::vector<int> counts((size_t)T * T);
-    std::map<int, int> cache;
-    for (int i = 0; i < T; ++i)
-      for (int j = 0; j < T; ++j) {
-        int key = classes[i] * 23 + classes[j];
-        auto it = cache.find(key);
-        if (it == cache.end()) it = cache.emplace(key, under(angstroms(classes[i], classes[j]))).first;
-        counts[(size_t)i * T + j] = it->second;
-      }
-    E.i("contact_bins", counts);
+    for (int i = 0; i < T; ++i) {
+      const int* rowTable = table[classes[i]];
+      int* dst = counts.data() + (size_t)i * T;
+      for (int j = 0; j < T; ++j) dst[j] = rowTable[classes[j]];
+    }
+    E.i("contact_bins", std::move(counts));
     E.m("meta/contactBinsFor", bins);
   }
   // esm compute_representative_atoms: a missing base atom falls back to C1', then the first valid atom.
@@ -320,40 +330,62 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   {
     const int GAP = 1, UNK = 22;
     static const std::string LETTERS = "ARNDCQEGHILKMFPSTWYV";
-    auto code = [&](char ch) { if (ch == '-') return GAP; size_t at = LETTERS.find(ch); return at != std::string::npos && ch ? (int)at + 2 : UNK; };
-    struct Msa { std::vector<std::vector<int>> rows; std::vector<std::vector<double>> dels; };
+    // Single-byte dispatch LUT: 0 = skip (NUL or isspace), 1 = insertion ('.' or 'a'..'z'), >=2 = residue code (1..22 encoded as +2 -> 3..24)
+    static const std::array<uint8_t, 256> AA_CODE = [] {
+      std::array<uint8_t, 256> t;
+      t.fill((uint8_t)UNK);
+      t[(unsigned char)'-'] = (uint8_t)GAP;
+      for (size_t i = 0; i < LETTERS.size(); ++i) t[(unsigned char)LETTERS[i]] = (uint8_t)(i + 2);
+      return t;
+    }();
+    static const std::array<uint8_t, 256> A3M_DISPATCH = [] {
+      std::array<uint8_t, 256> t;
+      t.fill((uint8_t)(UNK + 2));
+      t[0] = 0;
+      for (int c = 1; c < 256; ++c) {
+        if (std::isspace(c)) t[c] = 0;
+        else if (c == '.' || (c >= 'a' && c <= 'z')) t[c] = 1;
+        else t[c] = (uint8_t)(AA_CODE[(unsigned char)std::toupper(c)] + 2);
+      }
+      return t;
+    }();
+    struct Msa {
+      std::vector<uint8_t> codes;
+      std::vector<int> dels;
+      std::vector<size_t> offsets;   // row r spans [offsets[r], offsets[r + 1])
+      size_t numRows() const { return offsets.empty() ? 0 : offsets.size() - 1; }
+      size_t rowSize(size_t r) const { return offsets[r + 1] - offsets[r]; }
+    };
     auto parse = [&](const std::string& text) {
       Msa m;
-      // text.split(/^>/m).slice(1): each record from a line-initial ">"
-      std::vector<std::string> records;
-      size_t at = 0;
+      const char* const data = text.data();
+      const size_t n = text.size();
+      m.codes.reserve(n);
+      m.dels.reserve(n);
       bool started = false;
-      std::string current;
-      while (at <= text.size()) {
-        size_t end = text.find('\n', at);
-        std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
-        if (!line.empty() && line[0] == '>') { if (started) records.push_back(current); current = line.substr(1); started = true; }
-        else if (started) current += "\n" + line;
-        if (end == std::string::npos) break;
-        at = end + 1;
-      }
-      if (started) records.push_back(current);
-      for (auto& record : records) {
-        size_t nl = record.find('\n');
-        std::string seq;
-        if (nl != std::string::npos) for (char c : record.substr(nl + 1)) if (c && !std::isspace((unsigned char)c)) seq += c;   // (MMseqs2 ends its A3M with a NUL)
-        std::vector<int> r;
-        std::vector<double> d;
-        int ins = 0;
-        for (char ch : seq) {
-          if (ch == '.' || (ch >= 'a' && ch <= 'z')) { ++ins; continue; }
-          r.push_back(code((char)std::toupper((unsigned char)ch)));
-          d.push_back(ins);
+      int ins = 0;
+      for (size_t pos = 0; pos <= n;) {
+        const void* nl = pos < n ? std::memchr(data + pos, '\n', n - pos) : nullptr;
+        const size_t end = nl ? (size_t)((const char*)nl - data) : n;
+        const size_t nextPos = nl ? end + 1 : n + 1;
+        if (pos < end && data[pos] == '>') {
+          if (started) m.offsets.push_back(m.codes.size());
+          else m.offsets.push_back(0);
+          started = true;
           ins = 0;
+        } else if (started) {
+          for (size_t i = pos; i < end; ++i) {
+            const uint8_t cls = A3M_DISPATCH[(unsigned char)data[i]];
+            if (cls == 0) continue;
+            if (cls == 1) { ++ins; continue; }
+            m.codes.push_back((uint8_t)(cls - 2));
+            m.dels.push_back(ins);
+            ins = 0;
+          }
         }
-        m.rows.push_back(r);
-        m.dels.push_back(d);
+        pos = nextPos;
       }
+      if (started) m.offsets.push_back(m.codes.size());
       return m;
     };
     // A ligand-only job has no alignment chains; splitting "" invents an empty protein MSA.
@@ -386,33 +418,39 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
         if (hasJobPaired) m = parse(jobPaired[c].text);
         if (hasJobUnpaired) {
           Msa u = parse(jobUnpaired[c].text);
-          if (m.rows.empty()) m = std::move(u);
-          else {
-            const size_t start = (!u.rows.empty() && u.rows[0] == m.rows[0]) ? 1 : 0;
-            for (size_t r = start; r < u.rows.size(); ++r) {
-              m.rows.push_back(std::move(u.rows[r]));
-              m.dels.push_back(std::move(u.dels[r]));
-            }
+          if (m.numRows() == 0) m = std::move(u);
+          else if (u.numRows() > 0) {
+            const bool sameFirst = u.rowSize(0) == m.rowSize(0) &&
+                std::memcmp(u.codes.data(), m.codes.data(), m.rowSize(0)) == 0;
+            const size_t startRow = sameFirst ? 1 : 0;
+            const size_t baseOff = m.codes.size();
+            const size_t srcStart = u.offsets[startRow];
+            m.codes.insert(m.codes.end(), u.codes.begin() + (std::ptrdiff_t)srcStart, u.codes.end());
+            m.dels.insert(m.dels.end(), u.dels.begin() + (std::ptrdiff_t)srcStart, u.dels.end());
+            for (size_t r = startRow + 1; r < u.offsets.size(); ++r)
+              m.offsets.push_back(baseOff + (u.offsets[r] - srcStart));
           }
         }
       } else if (!args.option("a3m").empty() && proteinAt > a3ms.size() && twinAsym >= 0 && chainMsa.count(twinAsym))
         m = chainMsa[twinAsym];   // (esm gives every copy its entry's)
       else {
-        std::vector<int> r;
-        for (char ch : chainSeqs[c]) r.push_back(code(ch));
-        m.rows.push_back(r);
-        m.dels.push_back(std::vector<double>(chainSeqs[c].size(), 0));
+        m.offsets = {0, chainSeqs[c].size()};
+        m.codes.reserve(chainSeqs[c].size());
+        for (char ch : chainSeqs[c]) m.codes.push_back(AA_CODE[(unsigned char)ch]);
+        m.dels.assign(chainSeqs[c].size(), 0);
       }
-      std::vector<int> query;
-      for (char ch : chainSeqs[c]) query.push_back(code(ch));
-      if (m.rows.empty() || m.rows[0] != query)
+      std::vector<uint8_t> query;
+      query.reserve(chainSeqs[c].size());
+      for (char ch : chainSeqs[c]) query.push_back(AA_CODE[(unsigned char)ch]);
+      if (m.numRows() == 0 || m.rowSize(0) != query.size() ||
+          (!query.empty() && std::memcmp(m.codes.data(), query.data(), query.size()) != 0))
         throw std::runtime_error("ESMFold2 MSA query is not its sequence (expected an ungapped query)");
-      for (const auto& row : m.rows)
-        if (row.size() != query.size()) throw std::runtime_error("ESMFold2 MSA row has wrong aligned length");
-      if (c < firstToken.size()) chainMsa[firstToken[c].first] = m;
+      for (size_t r = 0; r < m.numRows(); ++r)
+        if (m.rowSize(r) != query.size()) throw std::runtime_error("ESMFold2 MSA row has wrong aligned length");
+      if (c < firstToken.size()) chainMsa[firstToken[c].first] = std::move(m);
     }
     size_t deepest = 1;
-    for (auto& [k, m] : chainMsa) deepest = std::max(deepest, m.rows.size());
+    for (auto& [k, m] : chainMsa) deepest = std::max(deepest, m.numRows());
     // (16384 rows, or --max-msa where the page overrides it: ef2/export_input.mjs)
     int maxMsa = 16384;
     if (!args.option("max-msa").empty()) {
@@ -424,37 +462,71 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     int depth = (int)std::min<size_t>((size_t)maxMsa, deepest);
     std::vector<int> rows((size_t)depth * T, GAP);
     std::vector<float> dels((size_t)depth * T, 0.0f);
+    std::vector<uint32_t> profCounts((size_t)T * 33, 0);
+    std::vector<float> deletionMean(T, 0.0f);
+    std::map<int, int> firstOfAsym;
+    for (const auto& p : firstToken) firstOfAsym[p.first] = p.second;
+    struct TokenMsa { const Msa* msa = nullptr; int col = -1; int width = 0; int nRows = 0; };
+    std::vector<TokenMsa> tokMsa(T);
     for (int t = 0; t < T; ++t) {
       auto it = chainMsa.find(asymId[t]);
-      if (it == chainMsa.end()) { rows[t] = residueType[t]; continue; }
+      if (it == chainMsa.end()) {
+        rows[t] = residueType[t];
+        profCounts[(size_t)t * 33 + residueType[t]] += 1u;
+        if (depth > 1) profCounts[(size_t)t * 33 + GAP] += (uint32_t)(depth - 1);
+        continue;
+      }
       const Msa& m = it->second;
-      int width = (int)m.rows[0].size();
-      int firstOf = 0;
-      for (auto& p : firstToken) if (p.first == asymId[t]) firstOf = p.second;
+      const int width = (int)m.rowSize(0);
+      const int firstOf = firstOfAsym[asymId[t]];
       // (by sequence position, not residue_index, which a modelResidueNumbering may space out)
-      int col = std::min(b.residueOfToken[t] - b.residueOfToken[firstOf], width - 1);
-      for (int r = 0; r < std::min(depth, (int)m.rows.size()); ++r) {
-        bool inside = col >= 0 && col < (int)m.rows[r].size();
-        rows[(size_t)r * T + t] = inside ? m.rows[r][col] : 0;
-        dels[(size_t)r * T + t] = inside ? (float)m.dels[r][col] : NAN;
+      const int col = std::min(b.residueOfToken[t] - b.residueOfToken[firstOf], width - 1);
+      const int nRows = std::min(depth, (int)m.numRows());
+      tokMsa[t] = {&m, col, width, nRows};
+      if (nRows < depth) profCounts[(size_t)t * 33 + GAP] += (uint32_t)(depth - nRows);
+    }
+    // Precompute bit-exact deletionMean increment for integer deletions 0..255
+    std::array<double, 256> delTerm;
+    for (int k = 0; k < 256; ++k) delTerm[k] = (M_PI / 2) * jsmath::atan((double)k / 3) / depth;
+    for (int r = 0; r < depth; ++r) {
+      int* rowDst = rows.data() + (size_t)r * T;
+      float* delDst = dels.data() + (size_t)r * T;
+      for (int t = 0; t < T; ++t) {
+        const TokenMsa& tm = tokMsa[t];
+        if (!tm.msa || r >= tm.nRows) continue;
+        const bool inside = tm.col >= 0 && tm.col < tm.width;
+        if (inside) {
+          const size_t srcIdx = (size_t)r * (size_t)tm.width + (size_t)tm.col;
+          const int code = tm.msa->codes[srcIdx];
+          const int d = tm.msa->dels[srcIdx];
+          rowDst[t] = code;
+          delDst[t] = (float)d;
+          ++profCounts[(size_t)t * 33 + code];
+          if (d != 0) {
+            const double term = (d > 0 && d < 256) ? delTerm[d] : (M_PI / 2) * jsmath::atan((double)(float)d / 3) / depth;
+            deletionMean[t] = (float)((double)deletionMean[t] + term);
+          }
+        } else {
+          rowDst[t] = 0;
+          delDst[t] = NAN;
+          ++profCounts[(size_t)t * 33];
+          deletionMean[t] = NAN;
+        }
       }
     }
-    std::vector<float> profile((size_t)T * 33, 0.0f), deletionMean(T, 0.0f);
-    for (int r = 0; r < depth; ++r)
-      for (int t = 0; t < T; ++t) {
-        float& p = profile[(size_t)t * 33 + rows[(size_t)r * T + t]];
-        p = (float)((double)p + 1.0 / depth);
-        deletionMean[t] = (float)((double)deletionMean[t] + (M_PI / 2) * jsmath::atan((double)dels[(size_t)r * T + t] / 3) / depth);
-      }
-    E.i("msa/rows", rows); E.t("msa/deletion", dels);
+    std::vector<float> stepVal((size_t)depth + 1, 0.0f);
+    for (int k = 1; k <= depth; ++k) stepVal[k] = (float)((double)stepVal[k - 1] + 1.0 / depth);
+    std::vector<float> profile((size_t)T * 33, 0.0f);
+    for (size_t i = 0; i < profile.size(); ++i) profile[i] = stepVal[profCounts[i]];
+    E.i("msa/rows", std::move(rows)); E.t("msa/deletion", std::move(dels));
     E.m("meta/msa_depth", depth);
-    E.t("profile", profile); E.t("deletion_mean", deletionMean);
+    E.t("profile", std::move(profile)); E.t("deletion_mean", std::move(deletionMean));
   }
-  E.t("aatype", aatype);
-  E.t("token_bonds", b.hasBonds ? b.bondMatrix : std::vector<float>((size_t)T * T, 0.0f));
-  E.t("ref_pos", refPos); E.t("ref_charge", refCharge); E.t("atom_mask", mask);
-  E.i("ref_element", refElement); E.i("ref_atom_name_chars", refNames);
-  E.i("ref_space_uid", refSpaceUid); E.i("atom_to_token", atomToToken);
+  E.t("aatype", std::move(aatype));
+  E.t("token_bonds", b.hasBonds ? std::move(b.bondMatrix) : std::vector<float>((size_t)T * T, 0.0f));
+  E.t("ref_pos", std::move(refPos)); E.t("ref_charge", std::move(refCharge)); E.t("atom_mask", std::move(mask));
+  E.i("ref_element", std::move(refElement)); E.i("ref_atom_name_chars", std::move(refNames));
+  E.i("ref_space_uid", std::move(refSpaceUid)); E.i("atom_to_token", std::move(atomToToken));
   // languageModelInput: one row a protein residue, each chain [BOS, residues, EOS] in chain order
   {
     struct Row { int id, chain; };
