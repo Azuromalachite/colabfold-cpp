@@ -802,8 +802,11 @@ inline void evalNbTail2(
     const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
     const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
     double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz,
-    double& fx0, double& fy0, double& fz0, double& e0,
-    double& fx1, double& fy1, double& fz1, double& e1) {
+    double& outFx0, double& outFy0, double& outFz0, double& outE0,
+    double& outFx1, double& outFy1, double& outFz1, double& outE1) {
+    // Keep both rows in local accumulators. Start with the prefix sums to preserve addition order.
+    double fx0 = outFx0, fy0 = outFy0, fz0 = outFz0, e0 = outE0;
+    double fx1 = outFx1, fy1 = outFy1, fz1 = outFz1, e1 = outE1;
     const double x0 = px[i0], y0 = py[i0], z0 = pz[i0], qs0 = qs[i0], hs0 = hs[i0], se0 = se[i0];
     const double x1 = px[i1], y1 = py[i1], z1 = pz[i1], qs1 = qs[i1], hs1 = hs[i1], se1 = se[i1];
     int j = lo;
@@ -914,6 +917,8 @@ inline void evalNbTail2(
 
         fx[j] -= (gx0 + gx1); fy[j] -= (gy0 + gy1); fz[j] -= (gz0 + gz1);
     }
+    outFx0 = fx0; outFy0 = fy0; outFz0 = fz0; outE0 = e0;
+    outFx1 = fx1; outFy1 = fy1; outFz1 = fz1; outE1 = e1;
 }
 #undef OMM_RELAX_RESTRICT
 }  // namespace detail
@@ -980,7 +985,8 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
     sc.px.resize((size_t)n); sc.py.resize((size_t)n); sc.pz.resize((size_t)n);
     sc.qs.resize((size_t)n); sc.hsig.resize((size_t)n); sc.seps.resize((size_t)n);
     sc.fx.assign((size_t)n, 0.0); sc.fy.assign((size_t)n, 0.0); sc.fz.assign((size_t)n, 0.0);
-    for (int i = 0; i < n; i++) {
+    // A lone restrained particle has no pairs and needs no nonbonded parameters.
+    if (n > 1) for (int i = 0; i < n; i++) {
         sc.px[i] = x[3 * i]; sc.py[i] = x[3 * i + 1]; sc.pz[i] = x[3 * i + 2];
         sc.qs[i] = ONE_4PI_EPS0 * S.q[i];
         sc.hsig[i] = 0.5 * S.sig[i];
