@@ -441,6 +441,27 @@ void testStructureAndInputFilesAndFoldingOutput() {
         require(lf::input::read(stem.string() + "_summary_confidences.json") == origSum[s], "bad middle leaves sample>=2 summary unchanged");
       }
     }
+
+    // KITE regression 3: valid CIF + malformed short full JSON ("{") + missing summary must throw
+    // the full JSON parse error (not "Cannot read ..._summary_confidences.json") and leave files untouched.
+    {
+      const fs::path d3 = tmpDir / "fin_bad_full_missing_summary";
+      fs::create_directories(d3);
+      const fs::path jp3 = d3 / "job.json";
+      const fs::path p3 = d3 / "pred.cif";
+      const fs::path full3 = d3 / "pred_confidences.json";
+      lf::input::write(jp3, lf::input::dump(job, false));
+      lf::input::write(p3, cif2);
+      lf::input::write(full3, "{");
+      requireThrowsContains([&] {
+        lf::input::finalizeOne(job, nullptr, nullptr, p3, "alphafold3");
+      }, " at position ", "finalizeOne malformed full before missing summary");
+      requireThrowsContains([&] {
+        lf::input::finalizeAll(jp3, p3, "alphafold3");
+      }, " at position ", "finalizeAll malformed full before missing summary");
+      require(lf::input::read(p3) == cif2, "malformed full leaves CIF untouched");
+      require(lf::input::read(full3) == "{", "malformed full leaves conf untouched");
+    }
   }
 
   fs::remove_all(tmpDir, ec);

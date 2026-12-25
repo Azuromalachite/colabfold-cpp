@@ -957,13 +957,13 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   }
   std::string{}.swap(cifRaw);
   if (fullReadErr) std::rethrow_exception(fullReadErr);
-  auto summary = json(read(summaryPath));
 
   Json fullDom;
   if (!useFastConf) {
     fullDom = json(fullRaw);
     std::string{}.swap(fullRaw);
   }
+  auto summary = json(read(summaryPath));
   auto& tokens = useFastConf ? fastDoc.fieldJson("token_chain_ids") : field(fullDom, "token_chain_ids");
   if (!tokens.isArray() || tokens.a.empty()) throw std::runtime_error("Native confidence output has no token identities");
   std::vector<std::string> native;
