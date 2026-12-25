@@ -105,16 +105,18 @@ class Unpacker {
   Msg arr(uint64_t len) {
     DepthGuard guard(depth_);
     Msg v; v.k = Msg::Arr;
+    if (len <= n_ - p_) v.a.reserve((size_t)len);
     for (uint64_t i = 0; i < len; ++i) v.a.push_back(value());
     return v;
   }
   Msg map(uint64_t len) {
     DepthGuard guard(depth_);
     Msg v; v.k = Msg::Map;
+    if (len <= (n_ - p_) / 2) v.m.reserve((size_t)len);
     for (uint64_t i = 0; i < len; ++i) {
       Msg key = value();
       Msg val = value();
-      v.m.push_back({key.s, std::move(val)});
+      v.m.push_back({std::move(key.s), std::move(val)});
     }
     return v;
   }
@@ -136,24 +138,33 @@ struct Column {
 
 inline Column byteArray(const string& data, int type) {
   Column c;
-  auto get = [&](size_t at, size_t size) { uint64_t u = 0; for (size_t k = 0; k < size; ++k) u |= (uint64_t)(uint8_t)data[at + k] << (8 * k); return u; };
   size_t size = 0;
   switch (type) { case 1: case 4: size = 1; break; case 2: case 5: size = 2; break; case 3: case 6: case 32: size = 4; break; case 33: size = 8; break;
     default: throw std::runtime_error("BinaryCIF: unknown ByteArray type"); }
   const size_t n = data.size() / size;
   c.num.resize(n);
-  for (size_t i = 0; i < n; ++i) {
-    const uint64_t u = get(i * size, size);
-    switch (type) {
-      case 1: c.num[i] = (int8_t)u; break;
-      case 2: c.num[i] = (int16_t)u; break;
-      case 3: c.num[i] = (int32_t)u; break;
-      case 4: c.num[i] = (uint8_t)u; break;
-      case 5: c.num[i] = (uint16_t)u; break;
-      case 6: c.num[i] = (uint32_t)u; break;
-      case 32: { uint32_t w = (uint32_t)u; float x; std::memcpy(&x, &w, 4); c.num[i] = x; break; }
-      default: { double x; std::memcpy(&x, &u, 8); c.num[i] = x; }
-    }
+  const auto* p = (const uint8_t*)data.data();
+  double* dst = c.num.data();
+  auto le16 = [](const uint8_t* b) -> uint16_t { return (uint16_t)((uint16_t)b[0] | ((uint16_t)b[1] << 8)); };
+  auto le32 = [](const uint8_t* b) -> uint32_t {
+    return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+  };
+  auto le64 = [&](const uint8_t* b) -> uint64_t {
+    return (uint64_t)le32(b) | ((uint64_t)le32(b + 4) << 32);
+  };
+  switch (type) {
+    case 1: for (size_t i = 0; i < n; ++i) dst[i] = (int8_t)p[i]; break;
+    case 2: for (size_t i = 0; i < n; ++i) dst[i] = (int16_t)le16(p + i * 2); break;
+    case 3: for (size_t i = 0; i < n; ++i) dst[i] = (int32_t)le32(p + i * 4); break;
+    case 4: for (size_t i = 0; i < n; ++i) dst[i] = p[i]; break;
+    case 5: for (size_t i = 0; i < n; ++i) dst[i] = le16(p + i * 2); break;
+    case 6: for (size_t i = 0; i < n; ++i) dst[i] = le32(p + i * 4); break;
+    case 32:
+      for (size_t i = 0; i < n; ++i) { uint32_t w = le32(p + i * 4); float x; std::memcpy(&x, &w, 4); dst[i] = x; }
+      break;
+    default:
+      for (size_t i = 0; i < n; ++i) { uint64_t u = le64(p + i * 8); double x; std::memcpy(&x, &u, 8); dst[i] = x; }
+      break;
   }
   return c;
 }
@@ -176,11 +187,11 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
   if (encodings.k != Msg::Arr) throw std::runtime_error("BinaryCIF: encoding must be an array");
   Column v;
   bool raw = true;   // `data` still the packed bytes
-  const string bytes = data.s;
+  const string& bytes = data.s;
   for (size_t k = encodings.a.size(); k-- > 0;) {
     const Msg& e = encodings.a[k];
     if (e.k != Msg::Map) throw std::runtime_error("BinaryCIF: encoding entry must be a map");
-    const string kind = req(e, "kind", Msg::Str).s;
+    const string& kind = req(e, "kind", Msg::Str).s;
     auto num = [&](const char* key) { return reqNum(e, key); };
     if (kind == "ByteArray") {
       const double rawType = num("type");
@@ -197,13 +208,18 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
       const double lo = num("min"), step = (num("max") - lo) / (numSteps - 1);
       for (double& x : v.num) x = lo + step * x;
     } else if (kind == "RunLength") {
-      vector<double> out;
       constexpr double MAX_RUNLENGTH_TOTAL = 1e8;
+      size_t total = 0;
       for (size_t i = 0; i + 1 < v.num.size(); i += 2) {
         const double reps = v.num[i + 1];
-        if (!std::isfinite(reps) || reps < 0.0 || reps > MAX_RUNLENGTH_TOTAL - (double)out.size())
+        if (!std::isfinite(reps) || reps < 0.0 || reps > MAX_RUNLENGTH_TOTAL - (double)total)
           throw std::runtime_error("BinaryCIF: invalid RunLength count");
-        out.insert(out.end(), (size_t)reps, v.num[i]);
+        total += (size_t)reps;
+      }
+      vector<double> out;
+      out.reserve(total);
+      for (size_t i = 0; i + 1 < v.num.size(); i += 2) {
+        out.insert(out.end(), (size_t)v.num[i + 1], v.num[i]);
       }
       v.num = std::move(out);
     } else if (kind == "Delta") {
@@ -218,6 +234,7 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
       const double upper = unsign ? (bc == 1 ? 0xff : 0xffff) : (bc == 1 ? 0x7f : 0x7fff);
       const double lower = -upper - 1;
       vector<double> out;
+      out.reserve(v.num.size());
       double acc = 0;
       for (const double x : v.num) {
         acc += x;
@@ -225,12 +242,11 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
       }
       v.num = std::move(out);
     } else if (kind == "StringArray") {
-      Msg offData; offData.k = Msg::Bin; offData.s = req(e, "offsets", Msg::Bin).s;
-      Msg idxData; idxData.k = Msg::Bin; idxData.s = bytes;
-      const Column offsets = decode(offData, req(e, "offsetEncoding", Msg::Arr), depth + 1);
-      const Column indices = decode(idxData, req(e, "dataEncoding", Msg::Arr), depth + 1);
+      const Column offsets = decode(req(e, "offsets", Msg::Bin), req(e, "offsetEncoding", Msg::Arr), depth + 1);
+      const Column indices = decode(data, req(e, "dataEncoding", Msg::Arr), depth + 1);
       const string& text = req(e, "stringData", Msg::Str).s;
       vector<string> strings;
+      if (offsets.num.size() > 1) strings.reserve(offsets.num.size() - 1);
       for (size_t i = 0; i + 1 < offsets.num.size(); ++i) {
         const double lo = offsets.num[i], hi = offsets.num[i + 1];
         if (!std::isfinite(lo) || !std::isfinite(hi) || lo < 0.0 || hi < lo || hi > (double)text.size())
@@ -239,9 +255,10 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
       }
       v.strings = true;
       v.str.clear();
+      v.str.reserve(indices.num.size());
       for (const double ix : indices.num) {
         if (!std::isfinite(ix)) throw std::runtime_error("BinaryCIF: non-finite StringArray index");
-        if (ix < 0.0) { v.str.push_back(string()); continue; }
+        if (ix < 0.0) { v.str.emplace_back(); continue; }
         if (ix >= (double)strings.size()) throw std::runtime_error("BinaryCIF: StringArray index out of range");
         v.str.push_back(strings[(size_t)ix]);
       }
@@ -256,7 +273,11 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
 
 /** `String(x)`: an integral value as its digits, any other as the shortest text that reads back. */
 inline string text(double x) {
-  if (std::isfinite(x) && std::fabs(x) < 1e15 && x == (double)(long long)x) return std::to_string((long long)x);
+  if (std::isfinite(x) && std::fabs(x) < 1e15 && x == (double)(long long)x) {
+    char buf[32];
+    auto res = std::to_chars(buf, buf + sizeof(buf), (long long)x);
+    return string(buf, res.ptr);
+  }
   return lf::toCharsShortest(x);
 }
 
@@ -279,7 +300,7 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
     for (const Msg& column : req(category, "columns", Msg::Arr).a) {
       if (column.k != Msg::Map) throw std::runtime_error("BinaryCIF: column must be a map");
       const Msg& data = req(column, "data", Msg::Map);
-      const Column values = decode(req(data, "data", Msg::Bin), req(data, "encoding", Msg::Arr));
+      Column values = decode(req(data, "data", Msg::Bin), req(data, "encoding", Msg::Arr));
       const Msg* maskMsg = column.get("mask");
       Column mask;
       const bool masked = maskMsg && maskMsg->k == Msg::Map;
@@ -289,12 +310,26 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
       if (!fields.emplace(name, cif::asciiLower(col)).second)
         throw std::runtime_error("Duplicate CIF field _" + name + "." + rawCol);
       vector<string>& dst = cat[col];
-      const size_t n = values.strings ? values.str.size() : values.num.size();
-      dst.reserve(n);
-      for (size_t i = 0; i < n; ++i) {
-        if (masked && i < mask.num.size() && mask.num[i] == 1) { dst.push_back("."); continue; }
-        if (masked && i < mask.num.size() && mask.num[i] == 2) { dst.push_back("?"); continue; }
-        dst.push_back(values.strings ? values.str[i] : text(values.num[i]));
+      if (!masked && values.strings) {
+        dst = std::move(values.str);
+      } else {
+        const size_t n = values.strings ? values.str.size() : values.num.size();
+        dst.reserve(n);
+        if (values.strings) {
+          for (size_t i = 0; i < n; ++i) {
+            if (i < mask.num.size() && mask.num[i] == 1) { dst.emplace_back("."); continue; }
+            if (i < mask.num.size() && mask.num[i] == 2) { dst.emplace_back("?"); continue; }
+            dst.push_back(std::move(values.str[i]));
+          }
+        } else if (!masked) {
+          for (size_t i = 0; i < n; ++i) dst.push_back(text(values.num[i]));
+        } else {
+          for (size_t i = 0; i < n; ++i) {
+            if (i < mask.num.size() && mask.num[i] == 1) { dst.emplace_back("."); continue; }
+            if (i < mask.num.size() && mask.num[i] == 2) { dst.emplace_back("?"); continue; }
+            dst.push_back(text(values.num[i]));
+          }
+        }
       }
     }
   }

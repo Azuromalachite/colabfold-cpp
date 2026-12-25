@@ -235,8 +235,168 @@ inline Block parseBlockFromTokens(vector<Token> tokens) {
   return block;
 }
 
+// Single-pass streaming block parser: zero intermediate vector<Token> and zero per-cell std::map lookups.
 inline Block parseBlock(const string& text) {
-  return parseBlockFromTokens(tokenize(text));
+  Block block;
+  const size_t n = text.size();
+  const char* data = text.data();
+  size_t pos = 0;
+  bool atLineStart = true;
+  bool seenData = false;
+
+  auto eqCI = [](const char* p, const char* target, size_t len) {
+    for (size_t k = 0; k < len; ++k) {
+      char c = p[k];
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      if (c != target[k]) return false;
+    }
+    return true;
+  };
+
+  struct TokView {
+    std::string_view sv;
+    bool quoted = false;
+    bool isData = false, isSave = false, isLoop = false, isStop = false, isGlobalWord = false;
+    bool isBoundary() const { return !quoted && (isData || isSave || isGlobalWord); }
+    bool isLoopStop() const { return !quoted && (isLoop || isStop || isBoundary() || (!sv.empty() && sv[0] == '_')); }
+  };
+
+  auto nextToken = [&](TokView& tv) -> bool {
+    tv = TokView{};
+    while (pos < n) {
+      if (atLineStart && data[pos] == ';') {
+        size_t end = pos + 1;
+        bool closed = false;
+        while (end < n) {
+          if ((data[end] == '\n' || data[end] == '\r') && end + 1 < n) {
+            size_t next = end + 1;
+            if (data[end] == '\r' && next < n && data[next] == '\n') ++next;
+            if (next < n && data[next] == ';') {
+              tv.sv = std::string_view(data + pos + 1, end - pos - 1);
+              tv.quoted = true;
+              pos = next + 1;
+              atLineStart = false;
+              closed = true;
+              break;
+            }
+          }
+          ++end;
+        }
+        if (!closed) { pos = n; return false; }
+        return true;
+      }
+      const char ch = data[pos];
+      if (ch == '\n' || ch == '\r') { atLineStart = true; ++pos; continue; }
+      if (ch == ' ' || ch == '\t') { ++pos; continue; }
+      atLineStart = false;
+      if (ch == '#') {
+        while (pos < n && data[pos] != '\n' && data[pos] != '\r') ++pos;
+        continue;
+      }
+      if (ch == '\'' || ch == '"') {
+        const char quote = ch;
+        size_t j = pos + 1;
+        while (j < n) {
+          if (data[j] == quote) {
+            const char next = j + 1 < n ? data[j + 1] : ' ';
+            if (next == ' ' || next == '\t' || next == '\n' || next == '\r') break;
+          }
+          ++j;
+        }
+        tv.sv = std::string_view(data + pos + 1, j - pos - 1);
+        tv.quoted = true;
+        pos = j < n ? j + 1 : n;
+        return true;
+      }
+      size_t j = pos;
+      while (j < n) {
+        const char c = data[j];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#') break;
+        ++j;
+      }
+      tv.sv = std::string_view(data + pos, j - pos);
+      tv.quoted = false;
+      pos = j;
+      if (tv.sv.size() >= 5 && tv.sv[4] == '_') {
+        if (eqCI(tv.sv.data(), "data_", 5)) {
+          tv.isData = true;
+          if (seenData) links::refuse("multiple data_ blocks: split the mmCIF before reading a single structure");
+          seenData = true;
+        } else if (eqCI(tv.sv.data(), "save_", 5)) tv.isSave = true;
+        else if (tv.sv.size() == 5 && eqCI(tv.sv.data(), "loop_", 5)) tv.isLoop = true;
+        else if (tv.sv.size() == 5 && eqCI(tv.sv.data(), "stop_", 5)) tv.isStop = true;
+      } else if (tv.sv.size() == 7 && tv.sv[6] == '_' && eqCI(tv.sv.data(), "global_", 7)) {
+        tv.isGlobalWord = true;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  auto normalizeUnquoted = [&](const TokView& tv) -> string {
+    string s(tv.sv);
+    if (!tv.quoted) {
+      if (tv.isData) std::memcpy(s.data(), "data_", 5);
+      else if (tv.isSave) std::memcpy(s.data(), "save_", 5);
+      else if (tv.isLoop) std::memcpy(s.data(), "loop_", 5);
+      else if (tv.isStop) std::memcpy(s.data(), "stop_", 5);
+      else if (tv.isGlobalWord) std::memcpy(s.data(), "global_", 7);
+    }
+    return s;
+  };
+
+  std::set<std::pair<string, string>> fields;
+  auto split = [&](std::string_view name, string& cat, string& col) {
+    const size_t dot = name.find('.');
+    cat = dataName(string(name.substr(1, dot == std::string_view::npos ? std::string_view::npos : dot - 1)));
+    col = dot == std::string_view::npos ? string() : string(name.substr(dot + 1));
+    // The standalone input adapter uses the chain ID itself as a key here.
+    if (cat != "msa_paths_by_chain_id") col = dataName(col);
+    if (!fields.emplace(cat, asciiLower(col)).second) throw std::runtime_error("Duplicate CIF field " + string(name));
+  };
+
+  vector<vector<string>*> colPtrs;
+  TokView cur;
+  bool hasCur = nextToken(cur);
+  while (hasCur) {
+    if (cur.isBoundary()) { fields.clear(); hasCur = nextToken(cur); continue; }
+    if (!cur.quoted && cur.isLoop) {
+      hasCur = nextToken(cur);
+      colPtrs.clear();
+      while (hasCur && !cur.quoted && !cur.sv.empty() && cur.sv[0] == '_') {
+        string cat, col;
+        split(cur.sv, cat, col);
+        colPtrs.push_back(&block[cat][col]);
+        hasCur = nextToken(cur);
+      }
+      const size_t ncols = colPtrs.size();
+      if (!ncols) continue;
+      while (hasCur && !cur.isLoopStop()) {
+        for (size_t c = 0; c < ncols && hasCur && !cur.isLoopStop(); ++c) {
+          colPtrs[c]->emplace_back(cur.sv);
+          hasCur = nextToken(cur);
+        }
+      }
+      continue;
+    }
+    if (!cur.quoted && !cur.sv.empty() && cur.sv[0] == '_') {
+      string cat, col;
+      split(cur.sv, cat, col);
+      auto& dst = block[cat][col];
+      dst.clear();
+      TokView val;
+      if (nextToken(val)) {
+        dst.push_back(normalizeUnquoted(val));
+        hasCur = nextToken(cur);
+      } else {
+        dst.emplace_back();
+        hasCur = false;
+      }
+      continue;
+    }
+    hasCur = nextToken(cur);
+  }
+  return block;
 }
 
 // `.`, `?` and the empty string are mmCIF's "not given", and each kind has its own fallback.
@@ -282,6 +442,35 @@ inline int safeInt(const string& s, int fallback = 0) {
 }
 inline double safeFloat(const string& s, double fallback = NAN) {
   if (unset(s) || s == "nan" || s == "NaN") return fallback;
+  // Exact IEEE-754 double fast path for plain decimals with <= 15 digits and <= 22 fractional digits:
+  // mantissa < 10^15 < 2^53 and 10^0..10^22 are all exact in double, so one division is correctly rounded.
+  {
+    const char* p = s.data();
+    const char* end = p + s.size();
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    bool neg = false;
+    if (p < end && (*p == '-' || *p == '+')) { neg = (*p == '-'); ++p; }
+    unsigned long long mant = 0;
+    int digits = 0, frac = 0;
+    bool seenDot = false;
+    const char* q = p;
+    while (q < end) {
+      const char c = *q;
+      if (c >= '0' && c <= '9') {
+        if (digits < 18) { mant = mant * 10 + (unsigned long long)(c - '0'); ++digits; if (seenDot) ++frac; }
+        else break;
+        ++q;
+      } else if (c == '.' && !seenDot) { seenDot = true; ++q; }
+      else break;
+    }
+    if (digits > 0 && digits <= 15 && q == end && frac <= 22) {
+      static constexpr double pow10[23] = {
+          1e0,1e1,1e2,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12,1e13,1e14,1e15,1e16,1e17,1e18,1e19,1e20,1e21,1e22
+      };
+      const double v = (frac == 0) ? (double)mant : ((double)mant / pow10[frac]);
+      return neg ? -v : v;
+    }
+  }
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
   double v = 0;
   const char* p = s.data();
@@ -362,40 +551,48 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
     return it == c->second.end() ? nullptr : &it->second;
   };
   // `_chem_comp.type`, by component id.
-  std::map<string, string> compType;
+  std::unordered_map<string, string> compType;
   if (const vector<string>* ids = table("chem_comp", "id")) {
     const vector<string>* types = table("chem_comp", "type");
     if (!types) types = table("chem_comp", "pdbx_type");
+    if (types) compType.reserve(std::min(ids->size(), types->size()));
     for (size_t i = 0; types && i < ids->size() && i < types->size(); ++i) {
       if (unset((*types)[i])) continue;
       string up = (*types)[i];
       for (char& ch : up) ch = (char)toupper((unsigned char)ch);
-      compType[(*ids)[i]] = up;
+      compType[(*ids)[i]] = std::move(up);
     }
   }
   // `_chem_comp_atom`, by `<comp>:<atom>`.
-  std::map<string, bool> ccaArom, ccaLeaving;
+  std::unordered_map<string, bool> ccaArom, ccaLeaving;
   if (const vector<string>* cids = table("chem_comp_atom", "comp_id")) {
     const vector<string>* aids = table("chem_comp_atom", "atom_id");
     const vector<string>* aroms = table("chem_comp_atom", "pdbx_aromatic_flag");
     const vector<string>* leavs = table("chem_comp_atom", "pdbx_leaving_atom_flag");
+    if (aids) {
+      const size_t lim = std::min(cids->size(), aids->size());
+      if (aroms) ccaArom.reserve(lim);
+      if (leavs) ccaLeaving.reserve(lim);
+    }
     for (size_t i = 0; aids && i < cids->size() && i < aids->size(); ++i) {
-      const string key = (*cids)[i] + ":" + (*aids)[i];
       // An unset flag says nothing: a raw RCSB file's `_chem_comp_atom` has no flag columns, and
       // a fetched entry merged into it pads them with '?'.
-      auto flag = [](const vector<string>* v, size_t i) { return v && i < v->size() && ((*v)[i] == "Y" || (*v)[i] == "N"); };
-      if (flag(aroms, i)) ccaArom[key] = (*aroms)[i] == "Y";
-      if (flag(leavs, i)) ccaLeaving[key] = (*leavs)[i] == "Y";
+      auto flag = [](const vector<string>* v, size_t idx) { return v && idx < v->size() && ((*v)[idx] == "Y" || (*v)[idx] == "N"); };
+      const bool hasAr = flag(aroms, i), hasLv = flag(leavs, i);
+      if (!hasAr && !hasLv) continue;
+      const string key = (*cids)[i] + ":" + (*aids)[i];
+      if (hasAr) ccaArom[key] = (*aroms)[i] == "Y";
+      if (hasLv) ccaLeaving[key] = (*leavs)[i] == "Y";
     }
   }
   // `_entity.type` and `_entity_poly`, which say what KIND of chain each one is.
-  std::map<string, string> entityType, entityPolyType, chainToPolyType;
+  std::unordered_map<string, string> entityType, entityPolyType, chainToPolyType;
   if (const vector<string>* ids = table("entity", "id")) {
     if (const vector<string>* types = table("entity", "type")) {
       for (size_t i = 0; i < ids->size() && i < types->size(); ++i) {
         string low = (*types)[i];
         for (char& ch : low) ch = (char)tolower((unsigned char)ch);
-        entityType[(*ids)[i]] = low;
+        entityType[(*ids)[i]] = std::move(low);
       }
     }
   }
@@ -423,48 +620,105 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
   }
 
   a.atomicNumber.assign(a.n, 0);
-  a.chemCompType.assign(a.n, "");
+  a.chemCompType.resize(a.n);
   a.isAromatic.assign(a.n, 0);
   a.isLeavingAtom.assign(a.n, 0);
   a.chainType.assign(a.n, 0);
   a.isPolymer.assign(a.n, 0);
+  const bool hasCcaArom = !ccaArom.empty();
+  const bool hasCcaLeaving = !ccaLeaving.empty();
+  string key, up;
+  key.reserve(16);
+  up.reserve(4);
+  string prevRes;
+  bool havePrevRes = false;
+  bool prevIsAA = false, prevIsDNA = false, prevIsRNA = false, prevHasStdArom = false;
+  string prevCompType;
   for (size_t k = 0; k < a.n; ++k) {
-    const string key = a.resName[k] + ":" + a.atomName[k];
-    auto ar = ccaArom.find(key);
-    a.isAromatic[k] = ar != ccaArom.end() ? (ar->second ? 1 : 0)
-                                          : (tables::STD_RESIDUE_AROMATIC.count(key) ? 1 : 0);
-    auto lv = ccaLeaving.find(key);
-    if (lv != ccaLeaving.end()) {
-      a.isLeavingAtom[k] = lv->second ? 1 : 0;
-    } else {
-      const bool aa = tables::AA_RESIDUES.count(a.resName[k]) && a.atomName[k] == "OXT";
-      const bool na = (tables::RNA_RESIDUES.count(a.resName[k]) ||
-                       tables::DNA_RESIDUES.count(a.resName[k])) && a.atomName[k] == "OP3";
+    const string& rn = a.resName[k];
+    const string& an = a.atomName[k];
+    if (!havePrevRes || rn != prevRes) {
+      prevRes = rn;
+      havePrevRes = true;
+      prevIsAA = tables::AA_RESIDUES.count(rn) != 0;
+      prevIsDNA = !prevIsAA && tables::DNA_RESIDUES.count(rn) != 0;
+      prevIsRNA = !prevIsAA && !prevIsDNA && tables::RNA_RESIDUES.count(rn) != 0;
+      prevHasStdArom = (rn == "HIS" || rn == "PHE" || rn == "TRP" || rn == "TYR" ||
+                        rn == "A" || rn == "G" || rn == "DA" || rn == "DG");
+      auto ct = compType.find(rn);
+      if (ct != compType.end()) prevCompType = ct->second;
+      else if (rn == "GLY") prevCompType = "PEPTIDE LINKING";
+      else if (prevIsAA) prevCompType = "L-PEPTIDE LINKING";
+      else if (prevIsDNA) prevCompType = "DNA LINKING";
+      else if (prevIsRNA) prevCompType = "RNA LINKING";
+      else prevCompType = "NON-POLYMER";
+    }
+    if (hasCcaArom || hasCcaLeaving || prevHasStdArom) {
+      key.clear();
+      key.append(rn);
+      key.push_back(':');
+      key.append(an);
+    }
+    if (hasCcaArom) {
+      auto ar = ccaArom.find(key);
+      a.isAromatic[k] = ar != ccaArom.end() ? (ar->second ? 1 : 0)
+                                            : (prevHasStdArom && tables::STD_RESIDUE_AROMATIC.count(key) ? 1 : 0);
+    } else if (prevHasStdArom) {
+      a.isAromatic[k] = tables::STD_RESIDUE_AROMATIC.count(key) ? 1 : 0;
+    }
+    bool foundLeaving = false;
+    if (hasCcaLeaving) {
+      auto lv = ccaLeaving.find(key);
+      if (lv != ccaLeaving.end()) {
+        a.isLeavingAtom[k] = lv->second ? 1 : 0;
+        foundLeaving = true;
+      }
+    }
+    if (!foundLeaving) {
+      const bool aa = prevIsAA && an == "OXT";
+      const bool na = (prevIsRNA || prevIsDNA) && an == "OP3";
       a.isLeavingAtom[k] = (aa || na) ? 1 : 0;
     }
-    string up = a.element[k];
-    for (char& ch : up) ch = (char)toupper((unsigned char)ch);
-    auto z = tables::ELEMENT_TO_ATOMIC_NUMBER.find(up);
-    a.atomicNumber[k] = z == tables::ELEMENT_TO_ATOMIC_NUMBER.end() ? 0 : z->second;
-    auto ct = compType.find(a.resName[k]);
-    if (ct != compType.end()) a.chemCompType[k] = ct->second;
-    else if (a.resName[k] == "GLY") a.chemCompType[k] = "PEPTIDE LINKING";
-    else if (tables::AA_RESIDUES.count(a.resName[k])) a.chemCompType[k] = "L-PEPTIDE LINKING";
-    else if (tables::DNA_RESIDUES.count(a.resName[k])) a.chemCompType[k] = "DNA LINKING";
-    else if (tables::RNA_RESIDUES.count(a.resName[k])) a.chemCompType[k] = "RNA LINKING";
-    else a.chemCompType[k] = "NON-POLYMER";
+    const string& el = a.element[k];
+    int zVal = -1;
+    if (el.size() == 1) {
+      switch (el[0]) {
+        case 'C': case 'c': zVal = 6; break;
+        case 'N': case 'n': zVal = 7; break;
+        case 'O': case 'o': zVal = 8; break;
+        case 'H': case 'h': zVal = 1; break;
+        case 'S': case 's': zVal = 16; break;
+        case 'P': case 'p': zVal = 15; break;
+        default: break;
+      }
+    }
+    if (zVal >= 0) {
+      a.atomicNumber[k] = zVal;
+    } else {
+      up.assign(el);
+      for (char& ch : up) ch = (char)toupper((unsigned char)ch);
+      auto z = tables::ELEMENT_TO_ATOMIC_NUMBER.find(up);
+      a.atomicNumber[k] = z == tables::ELEMENT_TO_ATOMIC_NUMBER.end() ? 0 : z->second;
+    }
+    a.chemCompType[k] = prevCompType;
   }
 
   // The chain type is decided ONCE a chain, from its FIRST atom, and applied to all of them.
-  std::map<string, int> byChain;
+  std::unordered_map<string, int> byChain;
+  string prevChain;
+  bool havePrevChain = false;
   for (size_t k = 0; k < a.n; ++k) {
-    if (byChain.count(a.chainId[k])) continue;
+    const string& cid = a.chainId[k];
+    if (havePrevChain && cid == prevChain) continue;
+    prevChain = cid;
+    havePrevChain = true;
+    if (byChain.count(cid)) continue;
     const string eid = std::to_string(a.labelEntityId[k]);
     string poly;
     // The entity decides, as upstream: `pdbx_strand_id` holds AUTHOR chain ids and `chainId` is the label's.
     if (auto e = entityPolyType.find(eid); e != entityPolyType.end()) poly = e->second;
     if (poly.empty()) { auto e = entityType.find(eid); if (e != entityType.end()) poly = e->second; }
-    if (poly.empty()) { auto e = chainToPolyType.find(a.chainId[k]); if (e != chainToPolyType.end()) poly = e->second; }
+    if (poly.empty()) { auto e = chainToPolyType.find(cid); if (e != chainToPolyType.end()) poly = e->second; }
     int type = -1;
     if (!poly.empty()) {
       auto m = tables::MMCIF_CHAIN_TYPE_MAP.find(poly);
@@ -488,11 +742,19 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
         type = tables::CT_POLYPEPTIDE_L;
       else type = tables::CT_NON_POLYMER;
     }
-    byChain[a.chainId[k]] = type;
+    byChain[cid] = type;
   }
+  havePrevChain = false;
+  int prevChainType = 0;
   for (size_t k = 0; k < a.n; ++k) {
-    a.chainType[k] = byChain[a.chainId[k]];
-    a.isPolymer[k] = a.chainType[k] <= tables::CT_RNA ? 1 : 0;
+    const string& cid = a.chainId[k];
+    if (!havePrevChain || cid != prevChain) {
+      prevChain = cid;
+      havePrevChain = true;
+      prevChainType = byChain[cid];
+    }
+    a.chainType[k] = prevChainType;
+    a.isPolymer[k] = prevChainType <= tables::CT_RNA ? 1 : 0;
     if (!a.isPolymer[k]) a.resId[k] = a.authSeqId[k];
   }
 }
@@ -518,9 +780,6 @@ inline AtomSite readAtomSite(const Block& block) {
   auto column = [&](const char* name) -> const vector<string>* {
     auto it = cols.find(name);
     return it == cols.end() ? nullptr : &it->second;
-  };
-  auto at = [](const vector<string>* c, size_t i) -> string {
-    return c && i < c->size() ? (*c)[i] : string();
   };
 
   const vector<string>* labelAtom = column("label_atom_id");
@@ -599,6 +858,7 @@ inline AtomSite readAtomSite(const Block& block) {
   a.chainId.reserve(a.n); a.labelEntityId.reserve(a.n); a.resId.reserve(a.n); a.insCode.assign(a.n, "");   // (atomworks reads none from an mmCIF)
   a.authSeqId.reserve(a.n); a.atomId.reserve(a.n); a.bFactor.reserve(a.n); a.occupancy.reserve(a.n);
   a.labelAltId.reserve(a.n); a.x.reserve(a.n); a.y.reserve(a.n); a.z.reserve(a.n); a.charge.reserve(a.n);
+  static const string DEFAULT_ELEM = "C";
   for (size_t k = 0; k < a.n; ++k) {
     const size_t i = selected[k];
     auto pick = [&](const vector<string>* first, const vector<string>* second, const char* fallback) -> const string& {
@@ -611,7 +871,7 @@ inline AtomSite readAtomSite(const Block& block) {
     };
     a.hetero.push_back(atRef(groupPdb, i) == "HETATM" ? 1 : 0);
     const string& el = atRef(typeSym, i);
-    a.element.push_back(el.empty() ? string("C") : el);
+    a.element.push_back(el.empty() ? DEFAULT_ELEM : el);
     a.atomName.push_back(pick(labelAtom, authAtom, ""));
     a.resName.push_back(pick(labelComp, authComp, ""));
     a.chainId.push_back(pick(labelAsym, authAsym, "A"));
@@ -640,10 +900,11 @@ inline AtomSite readAtomSite(const Block& block) {
     for (const char* k : KNOWN) known = known || name == k;
     if (!known) {
       vector<string>& dst = a.extra[name];
+      dst.reserve(selected.size());
       for (size_t k : selected) dst.push_back(k < values.size() ? values[k] : string());
     }
   }
-  a.selected = selected;
+  a.selected = std::move(selected);
   return a;
 }
 
