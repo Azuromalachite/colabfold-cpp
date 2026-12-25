@@ -20,15 +20,13 @@ struct BlobRecord { std::string scope, name, dtype; std::vector<int32_t> shape; 
 // an IEEE float16's bits as a float (every value exact: float32 holds all of float16)
 inline float halfToFloat(uint16_t h) {
   const uint32_t sign = (uint32_t)(h & 0x8000) << 16, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
-  uint32_t bits;
-  if (exp == 0x1f) bits = sign | 0x7f800000 | (man << 13);                 // inf, nan
-  else if (exp) bits = sign | ((exp + 112) << 23) | (man << 13);           // normal
-  else if (!man) bits = sign;                                              // zero
-  else {                                                                   // subnormal: normalise
-    int e = -1; uint32_t m = man;
-    do { m <<= 1; ++e; } while (!(m & 0x400));
-    bits = sign | ((uint32_t)(112 - e) << 23) | ((m & 0x3ff) << 13);
-  }
+  // Half subnormals are integer multiples of 2^-24, all exactly representable
+  // as normal floats. Keep the sign (including -0) and NaN payloads as bits.
+  const float sub = (float)man * 0x1p-24f;
+  uint32_t subBits;
+  memcpy(&subBits, &sub, 4);
+  const uint32_t normal = ((exp == 0x1f ? 0xffu : exp + 112) << 23) | (man << 13);
+  const uint32_t bits = sign | (exp ? normal : subBits);
   float f; memcpy(&f, &bits, 4); return f;
 }
 
@@ -46,7 +44,12 @@ inline std::vector<float> blobFloats(const BlobRecord& r, const std::string& pay
     if (r.bytes % 2 != 0)
       throw std::runtime_error(r.scope + "/" + r.name + " has odd float16 byte count in " + path);
     out.resize(r.bytes / 2);
-    for (size_t i = 0; i < out.size(); ++i) { uint16_t h; memcpy(&h, payload.data() + 2 * i, 2); out[i] = halfToFloat(h); }
+    const char* data = payload.data();
+    for (size_t i = 0; i < out.size(); ++i) {
+      uint16_t h;
+      memcpy(&h, data + 2 * i, 2);
+      out[i] = halfToFloat(h);
+    }
   } else throw std::runtime_error(r.scope + "/" + r.name + " is " + r.dtype + " in " + path + ", not float32 or float16");
   return out;
 }
