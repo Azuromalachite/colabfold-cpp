@@ -1986,10 +1986,11 @@ inline bool pairA3msBySpeciesFlat(const std::vector<std::string>& texts, bool an
 }
 
 // That pairing written back into each chain's own A3Ms, for the pools that read row k of every chain as one organism; a
-// hit with no partner joins its chain's unpaired rows. Only for raw hit lists: some row names two species, and the depths
-// are unequal (unless the pool refuses those) or at the pipeline's cap. Anything else stays as given, and returns false
+// hit with no partner joins its chain's unpaired rows - before them where prependUnpaired is set, as Protenix and Mol-1
+// put them (msa_pair_as_unpair). Only for raw hit lists: some row names two species, and the depths are unequal or at the
+// pipeline's cap. Anything else stays as given, and returns false
 // (training: the lists are known to be raw, so either a row of two species or unequal depths is enough)
-inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool refusesUnequal, bool training,
+inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool prependUnpaired, bool training,
                               std::vector<std::string>& paired, std::vector<std::string>& unpaired,
                               std::vector<std::string>* backupPaired = nullptr,
                               std::vector<std::string>* backupUnpaired = nullptr) {
@@ -2020,7 +2021,7 @@ inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool 
       mixed = !species.empty() && speciesOf.emplace(row, species).first->second != species;
     }
   }
-  if (training ? !mixed && depths.size() < 2 : !mixed || (depths.size() > 1 ? refusesUnequal : *depths.begin() < pipelineCap)) return false;
+  if (training ? !mixed && depths.size() < 2 : !mixed || (depths.size() < 2 && *depths.begin() < pipelineCap)) return false;
   if (backupPaired) *backupPaired = paired;
   if (backupUnpaired) *backupUnpaired = unpaired;
   for (size_t c = 0; c < nChains; ++c) {
@@ -2056,7 +2057,13 @@ inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool 
     size_t uExtra = unpaired[c].empty() ? (1 + descOf(c, 0).size() + 1 + rawOf(c, 0).size() + 1) : 1;
     for (int row = 1; row < d; ++row)
       if (!used[(size_t)row]) uExtra += 1 + descOf(c, row).size() + 1 + rawOf(c, row).size() + 1;
-    unpaired[c].reserve(unpaired[c].size() + uExtra);
+    std::string later;
+    if (prependUnpaired) {
+      if (std::find(used.begin() + 1, used.end(), 0) == used.end()) { paired[c] = std::move(newPaired); continue; }
+      later = std::move(unpaired[c]); unpaired[c].clear();
+      uExtra += 1 + descOf(c, 0).size() + 1 + rawOf(c, 0).size() + 2;
+    }
+    unpaired[c].reserve(unpaired[c].size() + later.size() + uExtra);
     if (unpaired[c].empty()) {
       unpaired[c].push_back('>');
       unpaired[c].append(descOf(c, 0));
@@ -2074,6 +2081,10 @@ inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool 
         unpaired[c].append(rawOf(c, row));
         unpaired[c].push_back('\n');
       }
+    }
+    if (!later.empty()) {
+      if (later.front() != '\n') unpaired[c].push_back('\n');
+      unpaired[c].append(later);
     }
     paired[c] = std::move(newPaired);
   }
