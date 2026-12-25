@@ -9,10 +9,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -37,14 +40,22 @@ inline int methodOf(const std::string& mode) {
 enum { CONTACT_UNSPECIFIED = 0, CONTACT_UNSELECTED = 1, CONTACT_CONTACT = 4 };
 enum { MOL_PROTEIN = 0, MOL_DNA = 1, MOL_RNA = 2, MOL_LIGAND = 3 };
 
+inline const std::array<int8_t, 256>& protCodeLut() {
+  static const std::array<int8_t, 256> lut = [] {
+    std::array<int8_t, 256> t;
+    t.fill(-1);
+    static constexpr char letters[] = "ARNDCEQGHILKMFPSTWYV";
+    static constexpr int8_t codes[] = {2, 3, 4, 5, 6, 8, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+    for (int i = 0; i < 20; ++i) t[(unsigned char)letters[i]] = codes[i];
+    static constexpr char unk[] = "XJBZOU";
+    for (int i = 0; i < 6; ++i) t[(unsigned char)unk[i]] = (int8_t)UNK_PROT;
+    t[(unsigned char)'-'] = (int8_t)GAP;
+    return t;
+  }();
+  return lut;
+}
 inline int protCode(char c) {
-  static const std::string letters = "ARNDCEQGHILKMFPSTWYV";
-  static const int codes[] = {2, 3, 4, 5, 6, 8, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
-  auto at = letters.find(c);
-  if (at != std::string::npos) return codes[at];
-  if (std::string("XJBZOU").find(c) != std::string::npos) return UNK_PROT;
-  if (c == '-') return GAP;
-  return -1;
+  return (int)protCodeLut()[(unsigned char)c];
 }
 inline int rnaCode(char c) { switch (c) { case 'A': return 23; case 'G': return 24; case 'C': return 25; case 'U': return 26; case 'N': return 27; } return -1; }
 inline int dnaCode(char c) { switch (c) { case 'A': return 28; case 'G': return 29; case 'C': return 30; case 'T': return 31; case 'N': return 32; } return -1; }
@@ -87,39 +98,61 @@ inline Template ccdTemplate(const std::string& text, const std::string& code, bo
     auto it = std::find(loop.columns.begin(), loop.columns.end(), name);
     return it == loop.columns.end() ? -1 : (int)(it - loop.columns.begin());
   };
-  auto get = [&](const std::vector<std::string>& row, const std::string& name) -> std::string {
-    int at = col(name);
-    return at < 0 || at >= (int)row.size() ? std::string() : row[at];
+  auto colAt = [](const std::vector<std::string>& row, int at) -> const std::string& {
+    static const std::string empty;
+    return at < 0 || at >= (int)row.size() ? empty : row[at];
   };
   if (loop.rows.empty()) throw std::runtime_error(code + " has no atoms in the CCD");
-  auto keep = [&](const std::vector<std::string>& row) {
-    const auto symbol = upper(get(row, "type_symbol"));
-    return symbol != "H" && symbol != "D" && !(removeLeaving && get(row, "pdbx_leaving_atom_flag") == "Y");
+  const int cAtomId = col("atom_id");
+  const int cSym = col("type_symbol");
+  const int cCharge = col("charge");
+  const int cLeaving = col("pdbx_leaving_atom_flag");
+  const int cIdeal[3] = {col("pdbx_model_Cartn_x_ideal"), col("pdbx_model_Cartn_y_ideal"), col("pdbx_model_Cartn_z_ideal")};
+  const int cModel[3] = {col("model_Cartn_x"), col("model_Cartn_y"), col("model_Cartn_z")};
+  auto isHD = [](const std::string& s) {
+    return s.size() == 1 && (s[0] == 'H' || s[0] == 'h' || s[0] == 'D' || s[0] == 'd');
   };
-  const bool singleAtom = std::count_if(loop.rows.begin(), loop.rows.end(), keep) == 1;
+  auto keep = [&](const std::vector<std::string>& row) {
+    if (isHD(colAt(row, cSym))) return false;
+    return !(removeLeaving && colAt(row, cLeaving) == "Y");
+  };
+  size_t keptCount = 0;
   bool ideal = true;
-  for (auto& row : loop.rows)
-    for (const char* axis : {"x", "y", "z"}) ideal = ideal && finiteNumber(get(row, std::string("pdbx_model_Cartn_") + axis + "_ideal"));
+  for (auto& row : loop.rows) {
+    if (keep(row)) ++keptCount;
+    if (ideal) {
+      for (int a = 0; a < 3; ++a) {
+        if (!finiteNumber(colAt(row, cIdeal[a]))) { ideal = false; break; }
+      }
+    }
+  }
+  const bool singleAtom = keptCount == 1;
+  const int* cCoord = ideal ? cIdeal : cModel;
   Template t;
-  std::map<std::string, int> index;
+  t.names.reserve(keptCount);
+  t.element.reserve(keptCount);
+  t.charge.reserve(keptCount);
+  t.coords.reserve(keptCount * 3);
+  std::unordered_map<std::string, int> index;
+  index.reserve(keptCount + 1);
   std::vector<std::array<double, 3>> xyz;
+  xyz.reserve(keptCount);
   for (auto& row : loop.rows) {
     if (!keep(row)) continue;
-    std::string name = get(row, "atom_id");
+    const std::string& name = colAt(row, cAtomId);
     index[name] = (int)t.names.size();
     t.names.push_back(name);
-    std::string ts = get(row, "type_symbol");
+    const std::string& ts = colAt(row, cSym);
     t.element.push_back(atomicNumber(ts.empty() ? "X" : ts));
-    std::string q = get(row, "charge");
+    const std::string& q = colAt(row, cCharge);
     t.charge.push_back(q.empty() || q == "?" || q == "." ? 0.0 : std::strtod(q.c_str(), nullptr));
     std::array<double, 3> p{};
-    int k = 0;
     // One retained heavy atom has no internal geometry: centering gives zero
     // even when its authored CCD omits both ideal and model coordinates.
-    if (!singleAtom) for (const char* axis : {"x", "y", "z"}) {
-      std::string v = get(row, std::string(ideal ? "pdbx_model_Cartn_" : "model_Cartn_") + axis + (ideal ? "_ideal" : ""));
+    if (!singleAtom) for (int a = 0; a < 3; ++a) {
+      const std::string& v = colAt(row, cCoord[a]);
       if (!finiteNumber(v)) throw std::runtime_error(code + ": atom " + name + " has no usable coordinates");
-      p[k++] = std::strtod(v.c_str(), nullptr);
+      p[a] = std::strtod(v.c_str(), nullptr);
     }
     xyz.push_back(p);
   }
@@ -134,6 +167,7 @@ inline Template ccdTemplate(const std::string& text, const std::string& code, bo
   CifLoop bonds = loopOf(text, "_chem_comp_bond");
   auto b1 = std::find(bonds.columns.begin(), bonds.columns.end(), "atom_id_1") - bonds.columns.begin();
   auto b2 = std::find(bonds.columns.begin(), bonds.columns.end(), "atom_id_2") - bonds.columns.begin();
+  t.bonds.reserve(bonds.rows.size());
   for (auto& row : bonds.rows) {
     if ((size_t)b1 >= row.size() || (size_t)b2 >= row.size()) continue;
     auto a = index.find(row[b1]);
@@ -191,12 +225,32 @@ struct Residue { Template t; int restype; bool perAtom; std::string centre; std:
 struct Modification { std::string code; int position; };
 
 inline std::vector<Residue> polymerResidues(const CcdReader& ccd, const std::string& kind, const std::string& sequence,
-                                            const std::vector<Modification>& modifications) {
+                                            const std::vector<Modification>& modifications,
+                                            std::unordered_map<std::string, Template>* stdCache = nullptr) {
   bool hasMods = !modifications.empty();
   std::map<int, std::string> mods;
   for (auto& m : modifications) mods[m.position] = m.code;
   char unknownLetter = kind == "protein" ? 'X' : 'N';
+  std::unordered_map<std::string, Template> localCache;
+  auto& cache = stdCache ? *stdCache : localCache;
+  const auto& standard = standardComponentTexts();
+  auto cachedStandard = [&](const std::string& ccdCode, const std::vector<std::string>& drop, char tag) -> Template {
+    std::string key;
+    key.reserve(ccdCode.size() + 2);
+    key.push_back(tag);
+    key.push_back('\x1f');
+    key += ccdCode;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    Template t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode), ccdCode), drop);
+    if (standard.count(ccdCode)) cache.emplace(std::move(key), t);
+    return t;
+  };
+  static const std::vector<std::string> kDropOxt = {"OXT"};
+  static const std::vector<std::string> kDropOp3 = {"OP3"};
+  static const std::vector<std::string> kDropBoth = {"OXT", "OP3"};
   std::vector<Residue> out;
+  out.reserve(sequence.size());
   for (size_t at = 0; at < sequence.size(); ++at) {
     int position = (int)at + 1;
     char letter = sequence[at];
@@ -205,24 +259,25 @@ inline std::vector<Residue> polymerResidues(const CcdReader& ccd, const std::str
     bool haveCode = mod != mods.end();
     if (!haveCode && letter == unknownLetter) { code = unknownCcd(kind); haveCode = true; }
     if (haveCode && code != unknownCcd(kind)) {
-      out.push_back({dropAtoms(ccdTemplate(componentText(ccd, code), code), {"OXT", "OP3"}), UNK_PROT, true, "", code});
+      out.push_back({cachedStandard(code, kDropBoth, 'B'), UNK_PROT, true, "", code});
       continue;
     }
     if (kind == "protein") {
-      std::string ccdCode = haveCode || threeOf(letter).empty() ? "ALA" : threeOf(letter);
-      Template t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode), ccdCode), {"OXT"});
+      std::string three = threeOf(letter);
+      std::string ccdCode = haveCode || three.empty() ? "ALA" : three;
+      Template t = cachedStandard(ccdCode, kDropOxt, 'O');
       int p = protCode(letter);
       int restype = !haveCode ? (p < 0 ? UNK_PROT : p) : UNK_PROT;
-      out.push_back({t, restype, false, "CA", restype == UNK_PROT ? "UNK" : ccdCode});
+      out.push_back({std::move(t), restype, false, "CA", restype == UNK_PROT ? "UNK" : ccdCode});
     } else {
       std::string ccdCode = kind == "rna" ? std::string(1, letter) : "D" + std::string(1, letter);
       if (haveCode) ccdCode = unknownCcd(kind);
-      Template t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode), ccdCode), {"OP3"});
+      Template t = cachedStandard(ccdCode, kDropOp3, 'P');
       bool unknown = haveCode || letter == 'N';
       int restype = kind == "rna" ? rnaCode(unknown ? 'N' : letter) : dnaCode(unknown ? 'N' : letter);
       if (restype < 0) throw std::runtime_error(std::string("BioEmu2: ") + letter + " is not a " + upper(kind) + " residue");
       std::string label = unknown ? (hasMods ? ccdCode : "UNK") : ccdCode;
-      out.push_back({t, restype, false, "C1'", label});
+      out.push_back({std::move(t), restype, false, "C1'", label});
     }
   }
   return out;
@@ -493,19 +548,58 @@ namespace detail {
 // Join before either encoding or splitting a merged alignment into chains. Keep
 // the historical one-row-per-line interpretation for input without headers.
 template <typename Emit>
+inline void forEachA3mRecordView(const std::string& a3m, Emit emit) {
+  const char* data = a3m.data();
+  const size_t total = a3m.size();
+  bool haveHeader = false;
+  std::string_view headerView;
+  std::string rowBuf;
+  std::string_view rowView;
+  bool rowInBuf = false;
+  auto flush = [&]() {
+    if (!haveHeader) return;
+    emit(headerView, rowInBuf ? std::string_view(rowBuf) : rowView);
+    haveHeader = false;
+    rowInBuf = false;
+    rowView = {};
+    rowBuf.clear();
+  };
+  for (size_t at = 0; at <= total;) {
+    const void* nl = at < total ? std::memchr(data + at, '\n', total - at) : nullptr;
+    const size_t end = nl ? (size_t)((const char*)nl - data) : total;
+    size_t a = at, b = end;
+    if (b > a && data[b - 1] == '\r') --b;
+    while (a < b && std::isspace((unsigned char)data[a])) ++a;
+    while (b > a && std::isspace((unsigned char)data[b - 1])) --b;
+    at = end + 1;
+    if (a == b || data[a] == '#') continue;
+    const std::string_view line(data + a, b - a);
+    if (line[0] == '>') {
+      flush();
+      haveHeader = true;
+      headerView = line;
+    } else if (!haveHeader) {
+      emit(std::string_view(">row", 4), line);
+    } else if (!rowInBuf && rowView.empty()) {
+      rowView = line;
+    } else {
+      if (!rowInBuf) {
+        rowBuf.assign(rowView.data(), rowView.size());
+        rowInBuf = true;
+      }
+      rowBuf.append(line.data(), line.size());
+    }
+  }
+  flush();
+}
+template <typename Emit>
 inline void forEachA3mRecord(const std::string& a3m, Emit emit) {
   std::string header, row;
-  for (const auto& raw : splitLines(a3m)) {
-    auto line = trimWs(raw);
-    if (line.empty() || line[0] == '#') continue;
-    if (line[0] == '>') {
-      if (!header.empty()) emit(header, row);
-      header = std::move(line);
-      row.clear();
-    } else if (header.empty()) emit(">row", line);
-    else row += line;
-  }
-  if (!header.empty()) emit(header, row);
+  forEachA3mRecordView(a3m, [&](std::string_view h, std::string_view r) {
+    header.assign(h.data(), h.size());
+    row.assign(r.data(), r.size());
+    emit(header, row);
+  });
 }
 inline bool a3mInsertion(char c) { return c >= 'a' && c <= 'z'; }
 inline void checkRowWidth(const Chain& chain, size_t row, size_t width) {
@@ -514,12 +608,39 @@ inline void checkRowWidth(const Chain& chain, size_t row, size_t width) {
                              + " has aligned length " + std::to_string(width) + ", expected "
                              + std::to_string(chain.sequence.size()));
 }
+inline size_t alignedWidth(std::string_view row) {
+  size_t w = row.size();
+  for (char c : row) if (a3mInsertion(c)) --w;
+  return w;
+}
+inline bool eqUpperNoGaps(std::string_view raw, std::string_view target) {
+  size_t j = 0;
+  for (unsigned char c : raw) {
+    if (c == '-') continue;
+    if (j >= target.size() || (char)std::toupper(c) != target[j]) return false;
+    ++j;
+  }
+  return j == target.size();
+}
+inline bool eqUpperQuery(std::string_view raw, std::string_view target) {
+  size_t j = 0;
+  for (unsigned char c : raw) {
+    if (a3mInsertion((char)c) || c == '-' || c == '.') continue;
+    if (j >= target.size() || (char)std::toupper(c) != target[j]) return false;
+    ++j;
+  }
+  return j == target.size();
+}
+inline bool hasNonGap(std::string_view row) {
+  for (char c : row) if (c != '-') return true;
+  return false;
+}
 inline std::vector<std::string> a3mRows(const std::string& a3m, const Chain* chain = nullptr) {
   std::vector<std::string> out;
-  forEachA3mRecord(a3m, [&](const std::string&, const std::string& row) {
+  forEachA3mRecordView(a3m, [&](std::string_view, std::string_view row) {
     // Check input row numbers before pairing and depth limits drop or reorder rows.
-    if (chain) checkRowWidth(*chain, out.size() + 1, row.size() - std::count_if(row.begin(), row.end(), a3mInsertion));
-    out.push_back(row);
+    if (chain) checkRowWidth(*chain, out.size() + 1, alignedWidth(row));
+    out.emplace_back(row.data(), row.size());
   });
   return out;
 }
@@ -531,15 +652,18 @@ inline std::string queryOf(const std::string& row) {
 inline std::string noGaps(std::string s) { s.erase(std::remove(s.begin(), s.end(), '-'), s.end()); return s; }
 struct Row { std::vector<int> res; std::map<int, int> dels; };
 inline std::vector<Row> encodeRows(const std::vector<std::string>& rows, const Chain& chain) {
+  const auto& lut = protCodeLut();
   std::vector<Row> out;
+  out.reserve(rows.size());
   for (auto& row : rows) {
     Row r;
+    r.res.reserve(chain.sequence.size());
     int count = 0;
-    for (char c : row) {
-      if (a3mInsertion(c)) { count += 1; continue; }
+    for (unsigned char c : row) {
+      if (a3mInsertion((char)c)) { count += 1; continue; }
       if (count) { r.dels[(int)r.res.size()] = count; count = 0; }
-      int code = protCode(c);
-      if (code < 0) throw std::runtime_error(std::string("BioEmu2: ") + c + " is not an MSA residue");
+      int code = lut[c];
+      if (code < 0) throw std::runtime_error(std::string("BioEmu2: ") + (char)c + " is not an MSA residue");
       r.res.push_back(code);
     }
     checkRowWidth(chain, out.size() + 1, r.res.size());
@@ -547,155 +671,335 @@ inline std::vector<Row> encodeRows(const std::vector<std::string>& rows, const C
   }
   return out;
 }
+// Compact row-major MSA storage with CSR sparse deletion lists (zero per-row heap trees).
+struct PackedMsa {
+  int width = 0;
+  int rows = 0;
+  std::vector<int8_t> res;                    // rows * width
+  std::vector<int> delOff;                    // rows + 1
+  std::vector<std::pair<int, int>> dels;      // (col, count) sorted by col per row
+  void reserve(int estRows, int w) {
+    width = w;
+    res.reserve((size_t)estRows * (size_t)w);
+    delOff.reserve((size_t)estRows + 1);
+    delOff.push_back(0);
+    dels.reserve((size_t)estRows * 4);
+  }
+  void appendEncoded(std::string_view raw, const Chain& chain, size_t errRow, char* deferredBadChar = nullptr) {
+    const auto& lut = protCodeLut();
+    const size_t base = res.size();
+    res.resize(base + (size_t)width);
+    int8_t* dst = res.data() + base;
+    int col = 0, count = 0;
+    for (unsigned char c : raw) {
+      if (a3mInsertion((char)c)) { ++count; continue; }
+      if (count) { dels.emplace_back(col, count); count = 0; }
+      const int8_t code = lut[c];
+      if (code < 0) {
+        if (deferredBadChar) {
+          if (*deferredBadChar == 0) *deferredBadChar = (char)c;
+        } else {
+          throw std::runtime_error(std::string("BioEmu2: ") + (char)c + " is not an MSA residue");
+        }
+      }
+      if (col < width) dst[col] = code;
+      ++col;
+    }
+    checkRowWidth(chain, errRow, (size_t)col);
+    delOff.push_back((int)dels.size());
+    ++rows;
+  }
+};
+inline float deletionTransform(int d) {
+  static const float half = (float)(M_PI / 2);
+  static const std::array<float, 256> lut = [] {
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i) {
+      const float del = (float)i;
+      t[i] = (float)((double)half * (double)(float)jsmath::atan((double)(float)((double)del / 3)));
+    }
+    return t;
+  }();
+  if ((unsigned)d < 256u) return lut[d];
+  const float del = (float)d;
+  return (float)((double)half * (double)(float)jsmath::atan((double)(float)((double)del / 3)));
+}
 struct ChainInfo { Chain chain; std::string kind; std::string payload; std::vector<std::string> codes; std::vector<Residue> residues; int from, to; };
 }  // namespace detail
 
 // (maxSeqs: the rows kept, MAX_SEQS unless --max-msa overrides it - shared/bioemu2/featurise.js msaFeatures)
 inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info, int T, int maxSeqs = MAX_SEQS) {
   using namespace detail;
+  const int nChains = (int)info.size();
   std::vector<int> protein;
-  for (size_t i = 0; i < info.size(); ++i) if (info[i].kind == "protein") protein.push_back((int)i);
-  std::map<int, std::string> seqs;
+  std::vector<uint8_t> isProt((size_t)nChains, 0);
+  for (int i = 0; i < nChains; ++i) if (info[i].kind == "protein") { protein.push_back(i); isProt[i] = 1; }
+  std::vector<std::string> seqs((size_t)nChains);
   for (int i : protein) seqs[i] = info[i].payload;
-  auto isProtein = [&](int c) { return std::find(protein.begin(), protein.end(), c) != protein.end(); };
-  auto unpairedRows = [&](int i) {
-    const auto& chain = info[i].chain;
-    std::vector<std::string> rows;
-    if (chain.hasUnpaired && !chain.unpairedMsa.empty()) rows = a3mRows(chain.unpairedMsa, &chain);
-    if (rows.empty()) rows = {seqs[i]};
-    if (queryOf(rows[0]) != upper(seqs[i])) throw std::runtime_error("MSA query of chain " + chain.id + " is not its sequence");
-    return rows;
-  };
+  auto isProtein = [&](int c) { return isProt[c] != 0; };
   std::set<std::string> distinct;
-  for (auto& [i, s] : seqs) distinct.insert(s);
+  for (int i : protein) distinct.insert(seqs[i]);
   bool heteromeric = distinct.size() > 1;
-  int nChains = (int)info.size();
-  std::map<int, std::vector<Row>> msas;
-  std::vector<std::vector<int>> pairing, isPaired;
-  auto all = [&](int v) { return std::vector<int>(nChains, v); };
+  std::vector<PackedMsa> msas((size_t)nChains);
+  std::vector<uint8_t> hasMsa((size_t)nChains, 0);
+  std::vector<int> pairing;      // S * nChains (row-major)
+  std::vector<uint8_t> isPaired; // S * nChains (row-major)
+  int S = 0;
+  auto pushRow = [&](const int* pRow, const uint8_t* qRow) {
+    pairing.insert(pairing.end(), pRow, pRow + nChains);
+    isPaired.insert(isPaired.end(), qRow, qRow + nChains);
+    ++S;
+  };
+  auto checkUnpairedQuery = [&](const Chain& chain, std::string_view qRow, const std::string& seq) {
+    if (!eqUpperQuery(qRow, upper(seq)))
+      throw std::runtime_error("MSA query of chain " + chain.id + " is not its sequence");
+  };
   if (heteromeric) {
-    std::map<int, std::vector<std::string>> pairedRows, unpaired;
+    struct RowSlab {
+      std::string data;
+      std::vector<std::pair<size_t, size_t>> spans;
+      size_t size() const { return spans.size(); }
+      bool empty() const { return spans.empty(); }
+      std::string_view at(size_t k) const { return std::string_view(data.data() + spans[k].first, spans[k].second); }
+      void push(std::string_view sv) {
+        spans.emplace_back(data.size(), sv.size());
+        data.append(sv.data(), sv.size());
+      }
+      void release() {
+        std::string().swap(data);
+        std::vector<std::pair<size_t, size_t>>().swap(spans);
+      }
+    };
+    std::vector<RowSlab> pairedRows((size_t)nChains), unpaired((size_t)nChains);
     int depth = maxSeqs - 1;
     for (int i : protein) {
       const auto& chain = info[i].chain;
-      std::vector<std::string> kept;
+      const std::string seqUp = upper(seqs[i]);
       if (chain.hasPaired && !chain.pairedMsa.empty()) {
-        auto rows = a3mRows(chain.pairedMsa, &chain);
-        if ((int)rows.size() > MAX_PAIRED_SEQS + 1) rows.resize(MAX_PAIRED_SEQS + 1);
-        for (size_t k = 1; k < rows.size(); ++k) if (!noGaps(rows[k]).empty()) kept.push_back(rows[k]);
-        if ((int)kept.size() > MAX_PAIRED_SEQS) kept.resize(MAX_PAIRED_SEQS);
+        size_t inputRow = 0;
+        auto& kept = pairedRows[i];
+        kept.spans.reserve(std::min(MAX_PAIRED_SEQS, 4096));
+        kept.data.reserve(std::min(chain.pairedMsa.size(), (size_t)MAX_PAIRED_SEQS * (chain.sequence.size() + 8)));
+        forEachA3mRecordView(chain.pairedMsa, [&](std::string_view, std::string_view row) {
+          ++inputRow;
+          // Check input row numbers before pairing and depth limits drop or reorder rows.
+          checkRowWidth(chain, inputRow, alignedWidth(row));
+          if (inputRow > 1 && inputRow <= (size_t)(MAX_PAIRED_SEQS + 1) && (int)kept.size() < MAX_PAIRED_SEQS && hasNonGap(row))
+            kept.push(row);
+        });
       }
-      pairedRows[i] = kept;
-      auto u = unpairedRows(i);
-      if ((int)u.size() > maxSeqs) u.resize(maxSeqs);
-      unpaired[i] = u;
+      if (chain.hasUnpaired && !chain.unpairedMsa.empty()) {
+        size_t inputRow = 0;
+        auto& u = unpaired[i];
+        u.spans.reserve(std::min(maxSeqs, 4096));
+        u.data.reserve(std::min(chain.unpairedMsa.size(), (size_t)maxSeqs * (chain.sequence.size() + 8)));
+        forEachA3mRecordView(chain.unpairedMsa, [&](std::string_view, std::string_view row) {
+          ++inputRow;
+          checkRowWidth(chain, inputRow, alignedWidth(row));
+          if ((int)u.size() < maxSeqs) u.push(row);
+        });
+      }
+      if (unpaired[i].empty()) unpaired[i].push(seqs[i]);
+      if (!eqUpperQuery(unpaired[i].at(0), seqUp))
+        throw std::runtime_error("MSA query of chain " + chain.id + " is not its sequence");
+      depth = std::min(depth, (int)pairedRows[i].size());
     }
-    for (int i : protein) depth = std::min(depth, (int)pairedRows[i].size());
     for (int i : protein) {
-      std::vector<std::string> combined = {seqs[i]};
-      for (int k = 0; k < depth; ++k) combined.push_back(pairedRows[i][k]);
-      auto& u = unpaired[i];
-      int start = !u.empty() && upper(noGaps(u[0])) == upper(seqs[i]) ? 1 : 0;
-      int take = maxSeqs - (int)combined.size();
-      for (int k = start; k < (int)u.size() && k < start + take; ++k) combined.push_back(u[k]);
-      msas[i] = encodeRows(combined, info[i].chain);
+      const auto& chain = info[i].chain;
+      const auto& u = unpaired[i];
+      const std::string seqUp = upper(seqs[i]);
+      const int start = !u.empty() && eqUpperNoGaps(u.at(0), seqUp) ? 1 : 0;
+      const int uTake = std::max(0, std::min((int)u.size() - start, maxSeqs - (1 + depth)));
+      const int totalRows = 1 + depth + uTake;
+      auto& pm = msas[i];
+      pm.reserve(totalRows, (int)chain.sequence.size());
+      size_t rIdx = 0;
+      pm.appendEncoded(seqs[i], chain, ++rIdx);
+      for (int k = 0; k < depth; ++k) pm.appendEncoded(pairedRows[i].at((size_t)k), chain, ++rIdx);
+      for (int k = start; k < start + uTake; ++k) pm.appendEncoded(u.at((size_t)k), chain, ++rIdx);
+      hasMsa[i] = 1;
+      // Release per-chain temporary slabs promptly.
+      pairedRows[i].release();
+      unpaired[i].release();
     }
-    pairing.push_back(all(0));
-    isPaired.push_back(all(1));
-    for (int k = 1; k <= depth; ++k) {
-      std::vector<int> p(nChains), q(nChains);
-      for (int c = 0; c < nChains; ++c) { p[c] = isProtein(c) ? k : -1; q[c] = isProtein(c) ? 1 : 0; }
-      pairing.push_back(p);
-      isPaired.push_back(q);
-    }
-    int offset = depth + 1;
     int maxUnpaired = INT32_MIN;
-    for (int c : protein) maxUnpaired = std::max(maxUnpaired, (int)msas[c].size() - offset);
+    for (int c : protein) maxUnpaired = std::max(maxUnpaired, msas[c].rows - (depth + 1));
+    const int estS = std::min(maxSeqs, 1 + depth + std::max(0, maxUnpaired));
+    pairing.reserve((size_t)estS * (size_t)nChains);
+    isPaired.reserve((size_t)estS * (size_t)nChains);
+    std::vector<int> pRow((size_t)nChains);
+    std::vector<uint8_t> qRow((size_t)nChains);
+    std::fill(pRow.begin(), pRow.end(), 0);
+    std::fill(qRow.begin(), qRow.end(), (uint8_t)1);
+    pushRow(pRow.data(), qRow.data());
+    for (int k = 1; k <= depth; ++k) {
+      for (int c = 0; c < nChains; ++c) { pRow[c] = isProtein(c) ? k : -1; qRow[c] = isProtein(c) ? 1 : 0; }
+      pushRow(pRow.data(), qRow.data());
+    }
+    const int offset = depth + 1;
+    std::fill(qRow.begin(), qRow.end(), (uint8_t)0);
     for (int k = 0; k < maxUnpaired; ++k) {
-      std::vector<int> p(nChains);
-      for (int c = 0; c < nChains; ++c) p[c] = isProtein(c) && offset + k < (int)msas[c].size() ? offset + k : -1;
-      pairing.push_back(p);
-      isPaired.push_back(all(0));
-      if ((int)pairing.size() >= maxSeqs) break;
+      for (int c = 0; c < nChains; ++c) pRow[c] = isProtein(c) && offset + k < msas[c].rows ? offset + k : -1;
+      pushRow(pRow.data(), qRow.data());
+      if (S >= maxSeqs) break;
     }
   } else {
     for (int i : protein) {
       const auto& chain = info[i].chain;
       // Only heteromers consume paired hits, but supplied alignments still need valid widths.
-      if (chain.hasPaired && !chain.pairedMsa.empty()) a3mRows(chain.pairedMsa, &chain);
-      auto rows = unpairedRows(i);
-      if ((int)rows.size() > maxSeqs) rows.resize(maxSeqs);
-      msas[i] = encodeRows(rows, chain);
+      if (chain.hasPaired && !chain.pairedMsa.empty()) {
+        size_t inputRow = 0;
+        forEachA3mRecordView(chain.pairedMsa, [&](std::string_view, std::string_view row) {
+          ++inputRow;
+          checkRowWidth(chain, inputRow, alignedWidth(row));
+        });
+      }
+      auto& pm = msas[i];
+      pm.reserve(std::min(maxSeqs, 4096), (int)chain.sequence.size());
+      if (chain.hasUnpaired && !chain.unpairedMsa.empty()) {
+        size_t inputRow = 0;
+        bool badQuery = false;
+        char badChar = 0;
+        forEachA3mRecordView(chain.unpairedMsa, [&](std::string_view, std::string_view row) {
+          ++inputRow;
+          // Check input row numbers before depth limits drop rows.
+          checkRowWidth(chain, inputRow, alignedWidth(row));
+          if ((int)pm.rows < maxSeqs) {
+            if (inputRow == 1 && !eqUpperQuery(row, upper(seqs[i]))) badQuery = true;
+            if (!badQuery) pm.appendEncoded(row, chain, inputRow, &badChar);
+          }
+        });
+        if (badQuery) throw std::runtime_error("MSA query of chain " + chain.id + " is not its sequence");
+        if (badChar) throw std::runtime_error(std::string("BioEmu2: ") + badChar + " is not an MSA residue");
+      }
+      if (pm.rows == 0) {
+        checkUnpairedQuery(chain, seqs[i], seqs[i]);
+        pm.appendEncoded(seqs[i], chain, 1);
+      }
+      hasMsa[i] = 1;
     }
     bool homomeric = distinct.size() == 1 && protein.size() > 1;
     int nSeqs = 1;
-    if (!protein.empty()) { nSeqs = INT32_MAX; for (int c : protein) nSeqs = std::min(nSeqs, (int)msas[c].size()); }
+    if (!protein.empty()) { nSeqs = INT32_MAX; for (int c : protein) nSeqs = std::min(nSeqs, msas[c].rows); }
     nSeqs = std::min(nSeqs, maxSeqs);
+    pairing.reserve((size_t)nSeqs * (size_t)nChains);
+    isPaired.reserve((size_t)nSeqs * (size_t)nChains);
+    std::vector<int> pRow((size_t)nChains);
+    std::vector<uint8_t> qRow((size_t)nChains);
     for (int k = 0; k < nSeqs; ++k) {
-      int flag = homomeric ? 1 : (k == 0 ? 1 : 0);
-      isPaired.push_back(all(flag));
-      std::vector<int> p(nChains);
-      for (int c = 0; c < nChains; ++c) p[c] = isProtein(c) ? k : (k == 0 ? 0 : -1);
-      pairing.push_back(p);
+      const uint8_t flag = homomeric ? 1 : (k == 0 ? 1 : 0);
+      std::fill(qRow.begin(), qRow.end(), flag);
+      for (int c = 0; c < nChains; ++c) pRow[c] = isProtein(c) ? k : (k == 0 ? 0 : -1);
+      pushRow(pRow.data(), qRow.data());
     }
   }
   for (int c = 0; c < nChains; ++c) {
     const size_t expected = info[c].residues.size();
-    if (msas.count(c)) {
-      for (size_t rowIdx = 0; rowIdx < msas[c].size(); ++rowIdx) {
-        if (msas[c][rowIdx].res.size() != expected)
-          throw std::runtime_error("BioEmu2: MSA row " + std::to_string(rowIdx) + " of chain " + info[c].chain.id +
-                                   " has length " + std::to_string(msas[c][rowIdx].res.size()) +
-                                   ", expected " + std::to_string(expected));
-      }
+    if (hasMsa[c]) {
+      if ((size_t)msas[c].width != expected)
+        throw std::runtime_error("BioEmu2: MSA row 0 of chain " + info[c].chain.id +
+                                 " has length " + std::to_string(msas[c].width) +
+                                 ", expected " + std::to_string(expected));
       continue;
     }
-    Row r;
-    for (auto& res : info[c].residues) r.res.push_back(res.restype);
-    msas[c] = {r};
+    auto& pm = msas[c];
+    pm.width = (int)expected;
+    pm.rows = 1;
+    pm.res.reserve(expected);
+    for (auto& res : info[c].residues) pm.res.push_back((int8_t)res.restype);
+    pm.delOff = {0, 0};
+    hasMsa[c] = 1;
   }
   std::vector<int> resAtToken(T, 0);
   for (size_t a = 0; a < F.tokenIdxAtAtom.size(); ++a) resAtToken[F.tokenIdxAtAtom[a]] = F.residueIdx[a];
-  std::vector<int> asym(T), local(T);
-  for (int c = 0; c < nChains; ++c)
-    for (int t = info[c].from; t < info[c].to; ++t) { asym[t] = c; local[t] = resAtToken[t] - resAtToken[info[c].from]; }
-  int S = (int)pairing.size();
-  std::vector<int> msa((size_t)S * T, GAP), paired((size_t)S * T, 0);
-  std::vector<float> deletion((size_t)S * T, 0.f);
-  for (int t = 0; t < T; ++t) {
-    int c = asym[t], r = local[t];
-    for (int s = 0; s < S; ++s) {
-      paired[(size_t)s * T + t] = isPaired[s][c];
-      int k = pairing[s][c];
-      if (k != -1) {
-        auto& row = msas[c][k];
-        msa[(size_t)s * T + t] = row.res[r];
-        auto d = row.dels.find(r);
-        deletion[(size_t)s * T + t] = (float)(d == row.dels.end() ? 0 : d->second);
+  std::vector<int> local(T);
+  std::vector<uint8_t> chainDense((size_t)nChains, 1);
+  for (int c = 0; c < nChains; ++c) {
+    const int from = info[c].from, to = info[c].to;
+    const int r0 = from < to ? resAtToken[from] : 0;
+    bool dense = (to - from) == msas[c].width;
+    for (int t = from; t < to; ++t) {
+      local[t] = resAtToken[t] - r0;
+      if (local[t] != t - from) dense = false;
+    }
+    chainDense[c] = dense ? 1 : 0;
+  }
+  const size_t ST = (size_t)S * (size_t)T;
+  std::vector<int> msa(ST, GAP), paired(ST, 0), hasDeletion(ST, 0);
+  std::vector<float> value(ST, 0.f);
+  std::vector<double> delSum((size_t)T, 0.0);
+  std::vector<int> counts((size_t)T * NUM_TOKENS, 0);
+  // Row-major scatter fused with bit-exact deletionMean (strict s = 0..S-1 order) and profile accumulation.
+  for (int s = 0; s < S; ++s) {
+    const size_t sOff = (size_t)s * (size_t)T;
+    const int* pRow = pairing.data() + (size_t)s * (size_t)nChains;
+    const uint8_t* qRow = isPaired.data() + (size_t)s * (size_t)nChains;
+    int* mDst = msa.data() + sOff;
+    int* pDst = paired.data() + sOff;
+    int* hdDst = hasDeletion.data() + sOff;
+    float* vDst = value.data() + sOff;
+    for (int c = 0; c < nChains; ++c) {
+      const int from = info[c].from, to = info[c].to;
+      const int qVal = (int)qRow[c];
+      if (qVal) for (int t = from; t < to; ++t) pDst[t] = qVal;
+      const int k = pRow[c];
+      if (k == -1) {
+        // mDst is pre-filled with GAP; deletion is 0.
+        for (int t = from; t < to; ++t) counts[(size_t)t * NUM_TOKENS + GAP] += 1;
+        continue;
+      }
+      const auto& pm = msas[c];
+      const int8_t* rowRes = pm.res.data() + (size_t)k * (size_t)pm.width;
+      const int dBeg = pm.delOff[k], dEnd = pm.delOff[k + 1];
+      if (chainDense[c]) {
+        for (int t = from; t < to; ++t) {
+          const int tok = (int)rowRes[t - from];
+          mDst[t] = tok;
+          counts[(size_t)t * NUM_TOKENS + tok] += 1;
+        }
+        for (int di = dBeg; di < dEnd; ++di) {
+          const int col = pm.dels[di].first;
+          if (col < to - from) {
+            const int t = from + col;
+            const int d = pm.dels[di].second;
+            const float v = deletionTransform(d);
+            vDst[t] = v;
+            hdDst[t] = 1;
+            delSum[t] += (double)v;
+          }
+        }
+      } else {
+        int di = dBeg;
+        for (int t = from; t < to; ++t) {
+          const int r = local[t];
+          const int tok = (int)rowRes[r];
+          mDst[t] = tok;
+          counts[(size_t)t * NUM_TOKENS + tok] += 1;
+          while (di < dEnd && pm.dels[di].first < r) ++di;
+          if (di < dEnd && pm.dels[di].first == r) {
+            const float v = deletionTransform(pm.dels[di].second);
+            vDst[t] = v;
+            hdDst[t] = 1;
+            delSum[t] += (double)v;
+          }
+        }
       }
     }
   }
-  std::vector<float> value((size_t)S * T);
-  float half = (float)(M_PI / 2);
-  for (size_t i = 0; i < value.size(); ++i)
-    value[i] = (float)((double)half * (double)(float)jsmath::atan((double)(float)((double)deletion[i] / 3)));
-  std::vector<int> hasDeletion(value.size());
-  for (size_t i = 0; i < value.size(); ++i) hasDeletion[i] = deletion[i] > 0 ? 1 : 0;
-  std::vector<float> deletionMean(T), profile((size_t)T * NUM_TOKENS);
+  std::vector<float> deletionMean((size_t)T), profile((size_t)T * NUM_TOKENS);
   for (int t = 0; t < T; ++t) {
-    double sum = 0;
-    std::vector<double> counts(NUM_TOKENS, 0.0);
-    for (int s = 0; s < S; ++s) { sum += value[(size_t)s * T + t]; counts[msa[(size_t)s * T + t]] += 1; }
-    deletionMean[t] = (float)(sum / S);
-    for (int k = 0; k < NUM_TOKENS; ++k) profile[(size_t)t * NUM_TOKENS + k] = (float)(counts[k] / S);
+    deletionMean[t] = (float)(delSum[t] / S);
+    const int* col = counts.data() + (size_t)t * NUM_TOKENS;
+    float* pOut = profile.data() + (size_t)t * NUM_TOKENS;
+    for (int k = 0; k < NUM_TOKENS; ++k) pOut[k] = (float)((double)col[k] / S);
   }
-  F.ints["msa"] = msa;
-  F.ints["msa_paired"] = paired;
-  F.floats["deletion_value"] = value;
-  F.ints["has_deletion"] = hasDeletion;
-  F.floats["deletion_mean"] = deletionMean;
-  F.floats["profile"] = profile;
-  F.ints["msa_mask"] = std::vector<int>((size_t)S * T, 1);
+  F.ints["msa"] = std::move(msa);
+  F.ints["msa_paired"] = std::move(paired);
+  F.floats["deletion_value"] = std::move(value);
+  F.ints["has_deletion"] = std::move(hasDeletion);
+  F.floats["deletion_mean"] = std::move(deletionMean);
+  F.floats["profile"] = std::move(profile);
+  F.ints["msa_mask"] = std::vector<int>(ST, 1);
   F.msaRows = S;
 }
 
@@ -826,6 +1130,7 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
   std::vector<int> tokAsym, tokEntity, tokSym, tokCentre;
   std::vector<ChainInfo> info;
   int nAtoms = 0, nTokens = 0, nRes = 0, chainCount = 0;
+  std::unordered_map<std::string, Template> polymerCache;
   for (size_t entityId = 0; entityId < entities.size(); ++entityId) {
     auto& g = entities[entityId];
     for (size_t symId = 0; symId < g.chains.size(); ++symId) {
@@ -834,7 +1139,7 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
       std::vector<Residue> residues;
       int mol;
       if (g.kind == "protein" || g.kind == "rna" || g.kind == "dna") {
-        residues = polymerResidues(ccd, g.kind, g.payload, g.mods);
+        residues = polymerResidues(ccd, g.kind, g.payload, g.mods, &polymerCache);
         mol = g.kind == "protein" ? MOL_PROTEIN : g.kind == "dna" ? MOL_DNA : MOL_RNA;
       } else if (g.kind == "ccd") {
         residues = {{ccdTemplate(componentText(ccd, g.payload), g.payload), UNK_PROT, true, "", g.payload}};
@@ -899,20 +1204,23 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
   }
   for (size_t a = 0; a < F.tokenIdxAtAtom.size(); ++a) F.atomAsym.push_back(tokAsym[F.tokenIdxAtAtom[a]]);
   // declared covalent bonds
-  std::map<std::string, int> keyIndex;
-  for (size_t i = 0; i < F.atomKeys.size(); ++i) {
-    auto& [c, r, n] = F.atomKeys[i];
-    keyIndex[c + "\x1f" + std::to_string(r) + "\x1f" + n] = (int)i;
-  }
-  // (a coordination bond is resolved as a covalent one is, and refused in the same words, then left out of the features)
-  for (const auto* list : {&job.bonds, &job.coordination})
-    for (auto& [a, b] : *list) {
-      auto ia = keyIndex.find(a.chain + "\x1f" + std::to_string(a.residue) + "\x1f" + a.atom);
-      auto ib = keyIndex.find(b.chain + "\x1f" + std::to_string(b.residue) + "\x1f" + b.atom);
-      if (ia == keyIndex.end() || ib == keyIndex.end())
-        throw std::runtime_error("BioEmu2: the declared bond " + declaredBondText(a, b) + " names an atom that is not there");
-      if (list == &job.bonds) F.bondIndex.push_back({ia->second, ib->second});
+  if (!job.bonds.empty() || !job.coordination.empty()) {
+    std::unordered_map<std::string, int> keyIndex;
+    keyIndex.reserve(F.atomKeys.size() + 1);
+    for (size_t i = 0; i < F.atomKeys.size(); ++i) {
+      auto& [c, r, n] = F.atomKeys[i];
+      keyIndex[c + "\x1f" + std::to_string(r) + "\x1f" + n] = (int)i;
     }
+    // (a coordination bond is resolved as a covalent one is, and refused in the same words, then left out of the features)
+    for (const auto* list : {&job.bonds, &job.coordination})
+      for (auto& [a, b] : *list) {
+        auto ia = keyIndex.find(a.chain + "\x1f" + std::to_string(a.residue) + "\x1f" + a.atom);
+        auto ib = keyIndex.find(b.chain + "\x1f" + std::to_string(b.residue) + "\x1f" + b.atom);
+        if (ia == keyIndex.end() || ib == keyIndex.end())
+          throw std::runtime_error("BioEmu2: the declared bond " + declaredBondText(a, b) + " names an atom that is not there");
+        if (list == &job.bonds) F.bondIndex.push_back({ia->second, ib->second});
+      }
+  }
   int T = nTokens;
   F.tokens = T;
   F.atoms = nAtoms;
@@ -923,19 +1231,19 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
   }
   std::vector<int> resType(T), resIndex(T);
   for (int t = 0; t < T; ++t) { resType[t] = F.residueType[tokCentre[t]]; resIndex[t] = F.residueIdx[tokCentre[t]]; }
-  F.ints["res_type"] = resType;
-  F.ints["residue_index"] = resIndex;
+  F.ints["res_type"] = std::move(resType);
+  F.ints["residue_index"] = std::move(resIndex);
   F.ints["asym_id"] = tokAsym;
   F.ints["entity_id"] = tokEntity;
   F.ints["sym_id"] = tokSym;
   F.ints["token_center_atom_index"] = tokCentre;
   F.ints["token_pad_mask"] = std::vector<int>(T, 1);
-  F.floats["token_bonds"] = tokenBonds;
+  F.floats["token_bonds"] = std::move(tokenBonds);
   F.ints["method_feature"] = std::vector<int>(T, method);
   F.ints["pocket_feature"] = std::vector<int>(T, 0);
   std::vector<int> cc((size_t)T * T * 5, 0);
   for (size_t p = 0; p < (size_t)T * T; ++p) cc[p * 5] = 1;
-  F.ints["contact_conditioning"] = cc;
+  F.ints["contact_conditioning"] = std::move(cc);
   F.floats["contact_threshold"] = std::vector<float>((size_t)T * T, 0.f);
   msaFeatures(F, info, T, maxMsa);
   if (contacts) contactFeatures(F, *contacts, info, tokCentre, T);
