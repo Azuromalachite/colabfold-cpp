@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <climits>
+#include <filesystem>
 #include <sstream>
 #include <cstdio>
 #include <cstdlib>
@@ -297,8 +298,11 @@ inline void keepSearched(const std::string& dir, const std::string& out) {
   if (!fetch::exists(dir + "/search.a3m")) return;
   const bool structure = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif");
   const std::string to = (structure ? out.substr(0, out.size() - 4) : out) + ".a3m";
-  const std::string cp = "cp " + search::shellQuote(dir + "/search.a3m") + " " + search::shellQuote(to);
-  if (system(cp.c_str()) == 0) fprintf(stderr, "the searched alignment -> %s\n", to.c_str());
+  std::error_code ec;
+  if (std::filesystem::copy_file(dir + "/search.a3m", to, std::filesystem::copy_options::overwrite_existing, ec))
+    fprintf(stderr, "the searched alignment -> %s\n", to.c_str());
+  else
+    fprintf(stderr, "cannot save the searched alignment to %s: %s\n", to.c_str(), ec.message().c_str());
 }
 
 // what the exit leaves behind: the searched alignment beside the structure, and no temporary directory
@@ -309,10 +313,16 @@ inline std::atomic<bool> FEATURISED{false};
 // shell removes it once this process has ended)
 inline void removeInputDir(bool abandoned = false) {
   if (CLEAN_DIR.empty()) return;
-  const std::string parent = search::shellQuote(CLEAN_DIR.substr(0, CLEAN_DIR.rfind('/')));
-  const std::string rm = abandoned ? "(while kill -0 " + std::to_string(getpid()) + " 2>/dev/null; do sleep 0.05; done; rm -rf " +
-                                         parent + ") >/dev/null 2>&1 &"
-                                   : "rm -rf " + parent;
+  const size_t slash = CLEAN_DIR.rfind('/');
+  const std::string parent = slash == std::string::npos ? CLEAN_DIR : CLEAN_DIR.substr(0, slash);
+  if (!abandoned) {
+    std::error_code ec;
+    std::filesystem::remove_all(parent, ec);
+    return;
+  }
+  const std::string quoted = search::shellQuote(parent);
+  const std::string rm = "(while kill -0 " + std::to_string(getpid()) + " 2>/dev/null; do sleep 0.05; done; rm -rf " +
+                         quoted + ") >/dev/null 2>&1 &";
   if (system(rm.c_str())) {}
 }
 // 🔴 A FEATURISER STILL RUNNING AT EXIT IS ABANDONED, NEVER WAITED FOR. The tables it builds on first use (the dialects,

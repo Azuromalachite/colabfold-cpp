@@ -39,7 +39,7 @@ struct Entries {
   void i(const std::string& name, std::vector<int>&& v) { list.push_back({'i', name, "", {}, {}, std::move(v)}); }
   void t(const std::string& name, const std::vector<double>& v) {   // a JS number array: Float32Array.from
     std::vector<float> f(v.begin(), v.end());
-    t(name, f);
+    t(name, std::move(f));
   }
   void i(const std::string& name, const std::vector<int>& v) {
     E e{'i', name, "", std::vector<uint32_t>(v.size())};
@@ -81,6 +81,12 @@ struct Entries {
 inline void addGather(Entries& e, const std::string& name, const Gather& g) {
   e.i(name + ".indices", g.indices);
   e.t(name + ".mask", g.mask);
+  e.m(name + ".count", g.count);
+}
+
+inline void addGather(Entries& e, const std::string& name, Gather&& g) {
+  e.i(name + ".indices", std::move(g.indices));
+  e.t(name + ".mask", std::move(g.mask));
   e.m(name + ".count", g.count);
 }
 
