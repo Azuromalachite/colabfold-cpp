@@ -109,7 +109,7 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
       continue;
     }
     const uint8_t cls = kCharCls[(unsigned char)d[i]];
-    if (cls == 1) { ++i; continue; }
+    if (cls == 1) { atLineStart = false; ++i; continue; }
     if (cls == 2) { atLineStart = true; ++i; continue; }
     atLineStart = false;
     if (cls == 0) {
@@ -327,7 +327,7 @@ inline Block parseBlock(const string& text) {
       }
       const char ch = data[pos];
       if (ch == '\n' || ch == '\r') { atLineStart = true; ++pos; continue; }
-      if (ch == ' ' || ch == '\t') { ++pos; continue; }
+      if (ch == ' ' || ch == '\t') { atLineStart = false; ++pos; continue; }
       atLineStart = false;
       if (ch == '#') {
         while (pos < n && data[pos] != '\n' && data[pos] != '\r') ++pos;
