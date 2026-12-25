@@ -243,7 +243,8 @@ inline const std::map<char, std::string>& proteinCodes() {
   return three;
 }
 inline ProteinContext readProteinContext(const Json& context, const std::vector<std::string>& retained,
-                                         const std::string& where) {
+                                         const std::string& where,
+                                         const std::vector<std::string>& userCodes = {}) {
   const auto error = where + ": invalid proteinContext";
   if (!context.isObject() || context.o.size() != 2) refuse(error);
   const auto *residues = context.get("residues"), *indices = context.get("indices");
@@ -251,7 +252,9 @@ inline ProteinContext readProteinContext(const Json& context, const std::vector<
       indices->a.size() != retained.size()) refuse(error);
   ProteinContext full;
   for (const auto& code : residues->a) {
-    if (!code.isString() || !ccdShaped(code.s)) refuse(error + " CCD code");
+    if (!code.isString() ||
+        (!ccdShaped(code.s) && std::find(userCodes.begin(), userCodes.end(), code.s) == userCodes.end()))
+      refuse(error + " CCD code");
     full.residues.push_back(code.s);
   }
   for (const auto& index : indices->a) {
@@ -945,14 +948,14 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     }
     e.type = type->second.first;
     e.value = upper(trimWs(sequence->s));
-    if (const auto* context = body.get("proteinContext")) {
+    if (const auto* context = body.get("proteinContext"); !Json::absent(context)) {
       std::vector<std::string> retained;
-      for (char c : e.value) retained.push_back(proteinCodes().count(c) ? proteinCodes().at(c) : "UNK");
+      for (char c : cleanSequence(e.value)) retained.push_back(proteinCodes().count(c) ? proteinCodes().at(c) : "UNK");
       for (const auto& m : e.modifications) {
-        if (m.position < 1 || m.position > retained.size()) refuse(where + ": invalid modification position");
+        if (m.position < 1 || m.position > (double)retained.size()) refuse(where + ": invalid modification position");
         retained[(size_t)m.position - 1] = m.code;
       }
-      e.proteinContext = readProteinContext(*context, retained, where);
+      e.proteinContext = readProteinContext(*context, retained, where, userCodes);
     }
     out.entities.push_back(std::move(e));
   }
