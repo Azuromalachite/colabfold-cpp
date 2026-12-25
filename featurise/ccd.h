@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <array>
+#include <charconv>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -134,6 +135,125 @@ struct CifLoopView {
     return -1;
   }
 };
+inline bool ccdIsSpace(unsigned char c) { return c == ' ' || (unsigned)(c - '\t') <= 4; }
+inline bool ccdIsDigit(unsigned char c) { return (unsigned)(c - '0') <= 9; }
+inline char ccdToUpper(unsigned char c) { return (unsigned)(c - 'a') <= 25 ? (char)(c - 32) : (char)c; }
+inline char ccdToLower(unsigned char c) { return (unsigned)(c - 'A') <= 25 ? (char)(c + 32) : (char)c; }
+inline bool ccdIsWord(unsigned char c) {
+  return (unsigned)(c - 'a') <= 25 || (unsigned)(c - 'A') <= 25 || (unsigned)(c - '0') <= 9 || c == '_';
+}
+inline double ccdPow10(int e) {
+  static constexpr double kPow10[23] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+    1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+    1e20, 1e21, 1e22
+  };
+  return kPow10[e];
+}
+inline double ccdFinishDecimal(const char* begin, const char* end, bool neg,
+                               uint64_t mant, bool mantExact, bool sawNonZero,
+                               int exp10, bool expSafe) {
+  if (!sawNonZero) return neg ? -0.0 : 0.0;
+  // Exact single-rounding IEEE 754 binary64 conversion (Clinger's theorem).
+  if (mantExact && mant <= 9007199254740991ULL && expSafe && exp10 >= -22 && exp10 <= 22) {
+    const double v = exp10 >= 0 ? (double)mant * ccdPow10(exp10) : (double)mant / ccdPow10(-exp10);
+    return neg ? -v : v;
+  }
+#ifndef __APPLE__
+  const char* p = (begin < end && (*begin == '+' || *begin == '-')) ? begin + 1 : begin;
+  double out = 0.0;
+  auto r = std::from_chars(p, end, out);
+  if (r.ec == std::errc() && r.ptr == end) return neg ? -out : out;
+#endif
+  const size_t len = (size_t)(end - begin);
+  char buf[64];
+  if (len < sizeof(buf)) {
+    std::memcpy(buf, begin, len);
+    buf[len] = '\0';
+    return std::strtod(buf, nullptr);
+  }
+  std::string tmp(begin, len);
+  return std::strtod(tmp.c_str(), nullptr);
+}
+inline bool ccdParseStrictDouble(std::string_view sv, double& out) {
+  const char* const data = sv.data();
+  const size_t n = sv.size();
+  if (n == 0) return false;
+  size_t i = 0;
+  bool neg = false;
+  if (data[i] == '+' || data[i] == '-') { neg = (data[i] == '-'); ++i; }
+  uint64_t mant = 0;
+  int sigDigits = 0;
+  int exp10 = 0;
+  bool mantExact = true;
+  bool sawNonZero = false;
+  bool any = false;
+  while (i < n && ccdIsDigit((unsigned char)data[i])) {
+    const unsigned d = (unsigned)(data[i] - '0');
+    ++i;
+    any = true;
+    if (d != 0 || sawNonZero) {
+      sawNonZero = true;
+      if (sigDigits < 15) { mant = mant * 10 + d; ++sigDigits; }
+      else { mantExact = false; if (exp10 < 10000) ++exp10; }
+    }
+  }
+  if (i < n && data[i] == '.') {
+    ++i;
+    while (i < n && ccdIsDigit((unsigned char)data[i])) {
+      const unsigned d = (unsigned)(data[i] - '0');
+      ++i;
+      any = true;
+      if (d != 0 || sawNonZero) {
+        sawNonZero = true;
+        if (sigDigits < 15) { mant = mant * 10 + d; ++sigDigits; if (exp10 > -10000) --exp10; }
+        else { mantExact = false; }
+      } else if (exp10 > -10000) {
+        --exp10;
+      }
+    }
+  }
+  if (!any) return false;
+  bool expSafe = (exp10 > -10000 && exp10 < 10000);
+  if (i < n && (data[i] == 'e' || data[i] == 'E')) {
+    ++i;
+    bool eNeg = false;
+    if (i < n && (data[i] == '+' || data[i] == '-')) { eNeg = (data[i] == '-'); ++i; }
+    const size_t ed = i;
+    int eVal = 0;
+    while (i < n && ccdIsDigit((unsigned char)data[i])) {
+      if (eVal < 10000) eVal = eVal * 10 + (data[i] - '0');
+      else expSafe = false;
+      ++i;
+    }
+    if (i == ed) return false;
+    exp10 += eNeg ? -eVal : eVal;
+  }
+  if (i != n) return false;
+  out = ccdFinishDecimal(data, data + n, neg, mant, mantExact, sawNonZero, exp10, expSafe);
+  return std::isfinite(out);
+}
+// (each atom's coordinates as Python's float() reads them: colabfold-jax _cif_centres, ccd-component.js conformerOf)
+inline bool ccdPythonFloat(std::string_view sv, double& out) {
+  size_t b = 0, e = sv.size();
+  while (b < e && (sv[b] == ' ' || sv[b] == '\t')) ++b;
+  while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t')) --e;
+  if (b == e) return false;
+  return ccdParseStrictDouble(sv.substr(b, e - b), out);
+}
+inline int ccdParseGraphCharge(std::string_view q) {
+  const size_t n = q.size();
+  if (n == 0) return 0;
+  if (n == 1) return ccdIsDigit((unsigned char)q[0]) ? (int)(q[0] - '0') : 0;
+  if (n == 2 && (q[0] == '+' || q[0] == '-')) {
+    if (!ccdIsDigit((unsigned char)q[1])) return 0;
+    const int d = (int)(q[1] - '0');
+    return q[0] == '-' ? -d : d;
+  }
+  double v = NAN;
+  if (!ccdParseStrictDouble(q, v) || std::fabs(v) > 100) return 0;
+  return (int)std::trunc(v);
+}
 inline CifLoopView loopViewOf(const std::string& text, std::string_view prefix) {
   CifLoopView loop;
   std::vector<std::pair<std::string_view, size_t>> single;
@@ -142,34 +262,45 @@ inline CifLoopView loopViewOf(const std::string& text, std::string_view prefix) 
   const char* const data = text.data();
   const size_t n = text.size();
   const size_t plen = prefix.size();
-  for (size_t start = 0; start <= n;) {
+  const std::string_view textView(data, n);
+  size_t start = 0;
+  while (start <= n) {
+    if (!inHeader) {
+      if (start >= n) break;
+      const size_t hit = textView.find(prefix, start);
+      if (hit == std::string_view::npos) break;
+      size_t ls = hit;
+      while (ls > 0 && data[ls - 1] != '\n') --ls;
+      start = ls;
+    }
     const void* nl = start < n ? std::memchr(data + start, '\n', n - start) : nullptr;
     size_t end = nl ? (size_t)((const char*)nl - data) : n;
     const size_t nextStart = nl ? end + 1 : n + 1;
     if (end > start && data[end - 1] == '\r') --end;
     size_t a = start, b = end;
-    while (a < b && std::isspace((unsigned char)data[a])) ++a;
-    while (b > a && std::isspace((unsigned char)data[b - 1])) --b;
+    while (a < b && ccdIsSpace((unsigned char)data[a])) ++a;
+    while (b > a && ccdIsSpace((unsigned char)data[b - 1])) --b;
     std::string_view trimmed(data + a, b - a);
     start = nextStart;
 
     if (trimmed.size() > plen && trimmed[plen] == '.' && trimmed.compare(0, plen, prefix) == 0) {
       if (inBody) break;
+      if (!inHeader) loop.columns.reserve(16);
       std::string_view rest = trimmed.substr(plen + 1);
       size_t colEnd = 0;
-      while (colEnd < rest.size() && !std::isspace((unsigned char)rest[colEnd])) ++colEnd;
+      while (colEnd < rest.size() && !ccdIsSpace((unsigned char)rest[colEnd])) ++colEnd;
       std::string_view colName = rest.substr(0, colEnd);
       loop.columns.push_back(colName);
       size_t p = colEnd;
-      while (p < rest.size() && std::isspace((unsigned char)rest[p])) ++p;
+      while (p < rest.size() && ccdIsSpace((unsigned char)rest[p])) ++p;
       if (p < rest.size() && rest[p] != '#') {
         std::string joined;
         while (p < rest.size()) {
           size_t wStart = p;
-          while (p < rest.size() && !std::isspace((unsigned char)rest[p])) ++p;
+          while (p < rest.size() && !ccdIsSpace((unsigned char)rest[p])) ++p;
           if (!joined.empty()) joined += ' ';
           joined.append(rest.data() + wStart, p - wStart);
-          while (p < rest.size() && std::isspace((unsigned char)rest[p])) ++p;
+          while (p < rest.size() && ccdIsSpace((unsigned char)rest[p])) ++p;
         }
         single.emplace_back(colName, loop.singleStorage.size());
         loop.singleStorage.push_back(stripQuotes(std::move(joined)));
@@ -178,23 +309,41 @@ inline CifLoopView loopViewOf(const std::string& text, std::string_view prefix) 
       continue;
     }
     if (!inHeader || trimmed.empty() || trimmed[0] == '#') continue;   // (a blank line or a comment does not end a loop)
-    char kw[5];
-    const size_t kwLen = std::min<size_t>(5, trimmed.size());
-    for (size_t k = 0; k < kwLen; ++k) kw[k] = (char)std::toupper((unsigned char)trimmed[k]);
-    if (kwLen == 5 && std::memcmp(kw, "LOOP_", 5) == 0) {
-      if (inBody) break;
-      continue;
+    const char f0 = trimmed[0];
+    if (f0 == '_') break;
+    if (trimmed.size() >= 5 && (f0 == 'l' || f0 == 'L' || f0 == 'd' || f0 == 'D')) {
+      char kw[5];
+      for (size_t k = 0; k < 5; ++k) kw[k] = ccdToUpper((unsigned char)trimmed[k]);
+      if (std::memcmp(kw, "LOOP_", 5) == 0) {
+        if (inBody) break;
+        continue;
+      }
+      if (std::memcmp(kw, "DATA_", 5) == 0) break;
     }
-    if (trimmed[0] == '_' || (kwLen == 5 && std::memcmp(kw, "DATA_", 5) == 0)) break;
     if (!single.empty()) continue;
+    const size_t ncols = loop.columns.size();
+    if (!inBody && ncols > 0) {
+      const size_t estCells = std::min<size_t>((n - a) / 4 + ncols, ncols * 2048);
+      if (estCells > loop.cells.capacity()) loop.cells.reserve(estCells);
+    }
+    static constexpr uint8_t kCifDelim[256] = {
+      0,0,0,0,0,0,0,0,0,1,1,1,1,1,0,0, // \t \n \v \f \r
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      1,0,2,3,0,0,0,2,0,0,0,0,0,0,0,0, // ' '=1, '"'=2, '#'=3, '\''=2
+    };
     size_t i = 0;
-    while (i < trimmed.size()) {
-      char c = trimmed[i];
-      if (c == '\'' || c == '"') {
-        size_t close = trimmed.find(c, i + 1);
-        while (close != std::string_view::npos && close + 1 < trimmed.size() &&
-               !std::isspace((unsigned char)trimmed[close + 1]))
-          close = trimmed.find(c, close + 1);
+    const char* const td = trimmed.data();
+    const size_t tn = trimmed.size();
+    while (i < tn) {
+      const uint8_t cls = kCifDelim[(unsigned char)td[i]];
+      if (cls == 1) { ++i; continue; }
+      if (cls == 3) break;
+      if (cls == 2) {
+        const char qc = td[i];
+        size_t close = trimmed.find(qc, i + 1);
+        while (close != std::string_view::npos && close + 1 < tn &&
+               !ccdIsSpace((unsigned char)td[close + 1]))
+          close = trimmed.find(qc, close + 1);
         if (close != std::string_view::npos) {
           loop.cells.push_back(stripQuotesView(trimmed.substr(i, close - i + 1)));
           ++curRowFields;
@@ -202,16 +351,13 @@ inline CifLoopView loopViewOf(const std::string& text, std::string_view prefix) 
           continue;
         }
       }
-      if (std::isspace((unsigned char)c)) { ++i; continue; }
-      size_t j = i;
-      while (j < trimmed.size() && !std::isspace((unsigned char)trimmed[j])) ++j;
-      if (trimmed[i] == '#') break;
-      loop.cells.push_back(stripQuotesView(trimmed.substr(i, j - i)));
+      size_t j = i + 1;
+      while (j < tn && kCifDelim[(unsigned char)td[j]] != 1) ++j;
+      loop.cells.push_back(stripQuotesView(trimmed.substr(i, j - i)));   // (a quote never closed: stripped all the same)
       ++curRowFields;
       i = j;
     }
     inBody = true;
-    const size_t ncols = loop.columns.size();
     if (curRowFields > ncols) break;
     if (curRowFields == ncols) curRowFields = 0;
   }
@@ -281,41 +427,66 @@ inline int elementNumber(const std::string& symbol) {      // ELEMENT_SYMBOLS.in
 }
 
 inline double parseFloatView(std::string_view text) {
+  const char* const data = text.data();
+  const size_t n = text.size();
   size_t i = 0;
-  while (i < text.size() && std::isspace((unsigned char)text[i])) ++i;
-  size_t start = i;
-  if (i < text.size() && (text[i] == '+' || text[i] == '-')) ++i;
-  if (text.size() - i >= 8 && text.compare(i, 8, "Infinity") == 0) return text[start] == '-' ? -INFINITY : INFINITY;
-  size_t digitsStart = i;
-  while (i < text.size() && std::isdigit((unsigned char)text[i])) ++i;
-  bool any = i > digitsStart;
-  if (i < text.size() && text[i] == '.') {
+  while (i < n && ccdIsSpace((unsigned char)data[i])) ++i;
+  const size_t start = i;
+  bool neg = false;
+  if (i < n && (data[i] == '+' || data[i] == '-')) { neg = (data[i] == '-'); ++i; }
+  if (n - i >= 8 && std::memcmp(data + i, "Infinity", 8) == 0) return neg ? -INFINITY : INFINITY;
+  uint64_t mant = 0;
+  int sigDigits = 0;
+  int exp10 = 0;
+  bool mantExact = true;
+  bool sawNonZero = false;
+  bool any = false;
+  while (i < n && ccdIsDigit((unsigned char)data[i])) {
+    const unsigned d = (unsigned)(data[i] - '0');
     ++i;
-    size_t f = i;
-    while (i < text.size() && std::isdigit((unsigned char)text[i])) ++i;
-    any = any || i > f;
+    any = true;
+    if (d != 0 || sawNonZero) {
+      sawNonZero = true;
+      if (sigDigits < 15) { mant = mant * 10 + d; ++sigDigits; }
+      else { mantExact = false; if (exp10 < 10000) ++exp10; }
+    }
+  }
+  if (i < n && data[i] == '.') {
+    ++i;
+    while (i < n && ccdIsDigit((unsigned char)data[i])) {
+      const unsigned d = (unsigned)(data[i] - '0');
+      ++i;
+      any = true;
+      if (d != 0 || sawNonZero) {
+        sawNonZero = true;
+        if (sigDigits < 15) { mant = mant * 10 + d; ++sigDigits; if (exp10 > -10000) --exp10; }
+        else { mantExact = false; }
+      } else if (exp10 > -10000) {
+        --exp10;
+      }
+    }
   }
   if (!any) return NAN;
-  if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
-    size_t save = i++;
-    if (i < text.size() && (text[i] == '+' || text[i] == '-')) ++i;
-    size_t ed = i;
-    while (i < text.size() && std::isdigit((unsigned char)text[i])) ++i;
+  bool expSafe = (exp10 > -10000 && exp10 < 10000);
+  if (i < n && (data[i] == 'e' || data[i] == 'E')) {
+    const size_t save = i++;
+    bool eNeg = false;
+    if (i < n && (data[i] == '+' || data[i] == '-')) { eNeg = (data[i] == '-'); ++i; }
+    const size_t ed = i;
+    int eVal = 0;
+    while (i < n && ccdIsDigit((unsigned char)data[i])) {
+      if (eVal < 10000) eVal = eVal * 10 + (data[i] - '0');
+      else expSafe = false;
+      ++i;
+    }
     if (i == ed) i = save;
+    else exp10 += eNeg ? -eVal : eVal;
   }
-  const size_t len = i - start;
-  char buf[64];
-  if (len < sizeof(buf)) {
-    std::memcpy(buf, text.data() + start, len);
-    buf[len] = '\0';
-    return std::strtod(buf, nullptr);
-  }
-  std::string tmp(text.data() + start, len);
-  return std::strtod(tmp.c_str(), nullptr);
+  return ccdFinishDecimal(data + start, data + i, neg, mant, mantExact, sawNonZero, exp10, expSafe);
 }
 inline std::string upperView(std::string_view sv) {
   std::string out(sv);
-  for (auto& c : out) c = (char)std::toupper((unsigned char)c);
+  for (auto& c : out) c = ccdToUpper((unsigned char)c);
   return out;
 }
 inline int elementNumberView(std::string_view sym) {
@@ -329,21 +500,19 @@ inline int elementNumberView(std::string_view sym) {
     }
     return t;
   }();
-  auto up = [](char c) { return (char)std::toupper((unsigned char)c); };
   if (sym.size() == 1) {
-    char c0 = up(sym[0]);
+    char c0 = ccdToUpper((unsigned char)sym[0]);
     if (c0 >= 'A' && c0 <= 'Z') return table[c0 - 'A'][0];
   } else if (sym.size() == 2) {
-    char c0 = up(sym[0]), c1 = up(sym[1]);
+    char c0 = ccdToUpper((unsigned char)sym[0]), c1 = ccdToUpper((unsigned char)sym[1]);
     if (c0 >= 'A' && c0 <= 'Z' && c1 >= 'A' && c1 <= 'Z') return table[c0 - 'A'][c1 - 'A' + 1];
   }
   return elementNumber(upperView(sym));
 }
-inline void rejectDeclaredCcdMetalBonds(const CifLoopView& metalBonds, const std::string& text) {
+inline void rejectDeclaredCcdMetalBondsWithId(const CifLoopView& metalBonds, const std::string& compId) {
   const int iCoord = metalBonds.col("pdbx_metal_coordination_flag");
   const int iPi = metalBonds.col("pdbx_metal_pi_flag");
   if (iCoord < 0 && iPi < 0) return;
-  const std::string compId = cifValue(text, "_chem_comp.id");
   const size_t nrows = metalBonds.numRows();
   for (size_t r = 0; r < nrows; ++r) {
     rejectDeclaredCcdMetalBond(iCoord >= 0 ? upperView(metalBonds.cell(r, (size_t)iCoord)) : std::string(),
@@ -351,22 +520,99 @@ inline void rejectDeclaredCcdMetalBonds(const CifLoopView& metalBonds, const std
                                compId);
   }
 }
+inline void rejectDeclaredCcdMetalBonds(const CifLoopView& metalBonds, const std::string& text) {
+  if (metalBonds.col("pdbx_metal_coordination_flag") < 0 && metalBonds.col("pdbx_metal_pi_flag") < 0) return;
+  rejectDeclaredCcdMetalBondsWithId(metalBonds, cifValue(text, "_chem_comp.id"));
+}
 inline void rejectDeclaredCcdMetalBonds(const std::string& text) {
   rejectDeclaredCcdMetalBonds(loopViewOf(text, "_chem_comp_bond"), text);
+}
+
+struct ChemCompMeta {
+  std::string code, parent, type, oneLetter;
+  bool glycan = false;
+};
+inline ChemCompMeta scanChemCompMeta(const std::string& text) {
+  ChemCompMeta meta;
+  bool haveId = false, haveParent = false, haveType = false, haveLetter = false;
+  const char* const data = text.data();
+  const size_t n = text.size();
+  const std::string_view sv(data, n);
+  auto extractToken = [&](size_t valStart) {
+    size_t j = valStart;
+    while (j < n && !ccdIsSpace((unsigned char)data[j])) ++j;
+    std::string v;
+    v.reserve(j - valStart);
+    for (size_t k = valStart; k < j; ++k) if (data[k] != '\'' && data[k] != '"') v += data[k];
+    return v;
+  };
+  constexpr std::string_view kPrefix = "_chem_comp.";
+  size_t at = 0;
+  while ((at = sv.find(kPrefix, at)) != std::string_view::npos) {
+    const size_t s = at + kPrefix.size();
+    auto matchKey = [&](std::string_view suffix, bool& have, std::string& dst, bool checkGlycan) {
+      if (have || s + suffix.size() >= n) return;
+      if (sv.compare(s, suffix.size(), suffix) != 0) return;
+      size_t i = s + suffix.size();
+      const size_t ws = i;
+      while (i < n && ccdIsSpace((unsigned char)data[i])) ++i;
+      if (i == ws || i >= n) return;
+      have = true;
+      dst = extractToken(i);
+      if (checkGlycan) {
+        size_t gEnd = 0, gStart = i;
+        size_t close = (data[i] == '"' || data[i] == '\'') ? sv.find(data[i], i + 1) : std::string_view::npos;
+        if (close != std::string_view::npos) {
+          gStart = i + 1;
+          gEnd = close;
+        } else {   // (unquoted, or a quote never closed: the regex's \S+ arm)
+          size_t j = i;
+          while (j < n && !ccdIsSpace((unsigned char)data[j])) ++j;
+          gEnd = j;
+        }
+        constexpr std::string_view kSac = "saccharide";
+        if (gEnd - gStart >= kSac.size()) {
+          const size_t limit = gEnd - kSac.size();
+          for (size_t p = gStart; p <= limit; ++p) {
+            if (ccdToLower((unsigned char)data[p]) != 's') continue;
+            bool ok = true;
+            for (size_t k = 1; k < kSac.size(); ++k) {
+              if (ccdToLower((unsigned char)data[p + k]) != kSac[k]) { ok = false; break; }
+            }
+            if (!ok) continue;
+            const bool leftOk = (p == gStart || !ccdIsWord((unsigned char)data[p - 1]));
+            const bool rightOk = (p + kSac.size() >= gEnd || !ccdIsWord((unsigned char)data[p + kSac.size()]));
+            if (leftOk && rightOk) { meta.glycan = true; break; }
+          }
+        }
+      }
+    };
+    if (s < n) {
+      const char ch = data[s];
+      if (ch == 'i') matchKey("id", haveId, meta.code, false);
+      else if (ch == 'm') matchKey("mon_nstd_parent_comp_id", haveParent, meta.parent, false);
+      else if (ch == 't') matchKey("type", haveType, meta.type, true);
+      else if (ch == 'o') matchKey("one_letter_code", haveLetter, meta.oneLetter, false);
+    }
+    if (haveId && haveParent && haveType && haveLetter) break;
+    at += 1;
+  }
+  return meta;
 }
 
 enum class CcdCoordinates { CentredRounded, RawIdeal };
 inline Component parseCcdComponent(const std::string& text, bool annotated = false,
                                    CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
+  ChemCompMeta meta = scanChemCompMeta(text);
   CifLoopView bondLoop;
   bool haveBondLoop = false;
   if (annotated) {
     bondLoop = loopViewOf(text, "_chem_comp_bond");
     haveBondLoop = true;
-    rejectDeclaredCcdMetalBonds(bondLoop, text);
+    rejectDeclaredCcdMetalBondsWithId(bondLoop, meta.code);
   }
   Component c;
-  c.code = cifValue(text, "_chem_comp.id");
+  c.code = std::move(meta.code);
   if (c.code.empty()) throw std::runtime_error("this mmCIF has no _chem_comp.id");
   CifLoopView atomLoop = loopViewOf(text, "_chem_comp_atom");
   const size_t nAtomRows = atomLoop.numRows();
@@ -377,65 +623,136 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
   auto isHydrogenSym = [](std::string_view sym) {
     return sym.size() == 1 && (sym[0] == 'H' || sym[0] == 'h' || sym[0] == 'D' || sym[0] == 'd');
   };
+  const bool hasIdealCols = cIdeal[0] >= 0 && cIdeal[1] >= 0 && cIdeal[2] >= 0;
+  const bool hasModelCols = cModel[0] >= 0 && cModel[1] >= 0 && cModel[2] >= 0;
+  const size_t nAtomCols = atomLoop.columns.size();
+  const std::string_view* const atomCells = atomLoop.cells.data();
+
   std::vector<size_t> heavyIdx;
   heavyIdx.reserve(nAtomRows);
-  for (size_t r = 0; r < nAtomRows; ++r)
-    if (cTypeSym < 0 || !isHydrogenSym(atomLoop.cell(r, (size_t)cTypeSym))) heavyIdx.push_back(r);
+  for (size_t r = 0; r < nAtomRows; ++r) {
+    if (cTypeSym < 0 || !isHydrogenSym(atomCells[r * nAtomCols + (size_t)cTypeSym])) heavyIdx.push_back(r);
+  }
   const bool monatomic = heavyIdx.size() == 1;
-  bool ideal = cIdeal[0] >= 0 && cIdeal[1] >= 0 && cIdeal[2] >= 0;
-  std::vector<std::array<double, 3>> heavyCoords(heavyIdx.size(), {NAN, NAN, NAN});
-  if (ideal) {
-    for (size_t h = 0; h < heavyIdx.size(); ++h) {
-      const size_t r = heavyIdx[h];
-      for (int a = 0; a < 3; ++a) {
-        double v = parseFloatView(atomLoop.cell(r, (size_t)cIdeal[a]));
-        heavyCoords[h][a] = v;
-        if (!std::isfinite(v)) ideal = false;
+
+  // Single-pass coordinate parse: if every row passes Python's float() on ideal (or model),
+  // reuse the same parsed doubles for both heavy-atom coordinates and graph.conformer.
+  bool ideal = hasIdealCols;
+  bool conformerReady = false;
+  std::vector<std::array<double, 3>> allCoords;
+  std::vector<std::array<double, 3>> heavyCoords;
+  auto tryAllRowsStrict = [&](const int cols[3]) -> bool {
+    allCoords.resize(nAtomRows);
+    for (size_t r = 0; r < nAtomRows; ++r) {
+      const std::string_view* row = atomCells + r * nAtomCols;
+      if (!ccdPythonFloat(row[cols[0]], allCoords[r][0]) ||
+          !ccdPythonFloat(row[cols[1]], allCoords[r][1]) ||
+          !ccdPythonFloat(row[cols[2]], allCoords[r][2])) {
+        return false;
       }
     }
-  }
-  if (!ideal) {
-    for (size_t h = 0; h < heavyIdx.size(); ++h) {
-      const size_t r = heavyIdx[h];
-      for (int a = 0; a < 3; ++a) heavyCoords[h][a] = cModel[a] >= 0 ? parseFloatView(atomLoop.cell(r, (size_t)cModel[a])) : NAN;
+    return true;
+  };
+  const bool reuseIdeal = hasIdealCols && tryAllRowsStrict(cIdeal);
+  bool reuseModel = false;
+  if (reuseIdeal) {
+    ideal = true;
+    conformerReady = true;
+  } else {
+    if (hasIdealCols) {
+      heavyCoords.resize(heavyIdx.size(), {NAN, NAN, NAN});
+      for (size_t h = 0; h < heavyIdx.size(); ++h) {
+        const std::string_view* row = atomCells + heavyIdx[h] * nAtomCols;
+        for (int a = 0; a < 3; ++a) {
+          const double v = parseFloatView(row[cIdeal[a]]);
+          heavyCoords[h][a] = v;
+          if (!std::isfinite(v)) ideal = false;
+        }
+      }
+    }
+    if (!ideal) {
+      if (hasModelCols && tryAllRowsStrict(cModel)) {
+        reuseModel = true;
+        conformerReady = true;
+      } else {
+        heavyCoords.resize(heavyIdx.size(), {NAN, NAN, NAN});
+        for (size_t h = 0; h < heavyIdx.size(); ++h) {
+          const std::string_view* row = atomCells + heavyIdx[h] * nAtomCols;
+          for (int a = 0; a < 3; ++a) heavyCoords[h][a] = cModel[a] >= 0 ? parseFloatView(row[cModel[a]]) : NAN;
+        }
+      }
+    } else if (hasModelCols && tryAllRowsStrict(cModel)) {
+      conformerReady = true;
     }
   }
+  const bool useAllForHeavy = reuseIdeal || reuseModel;
   double centre[3] = {0, 0, 0};
   if (!monatomic) {   // (the ideal coordinates too: some lie far from the origin, rifaximin's by 147 A)
-    for (int a = 0; a < 3; ++a) {
-      double sum = 0;
-      for (size_t h = 0; h < heavyIdx.size(); ++h) sum += heavyCoords[h][a];
-      centre[a] = sum / (double)heavyIdx.size();
+    if (useAllForHeavy) {
+      for (size_t h = 0; h < heavyIdx.size(); ++h) {
+        const auto& p = allCoords[heavyIdx[h]];
+        centre[0] += p[0]; centre[1] += p[1]; centre[2] += p[2];
+      }
+    } else {
+      for (size_t h = 0; h < heavyIdx.size(); ++h) {
+        const auto& p = heavyCoords[h];
+        centre[0] += p[0]; centre[1] += p[1]; centre[2] += p[2];
+      }
     }
+    centre[0] /= (double)heavyIdx.size();
+    centre[1] /= (double)heavyIdx.size();
+    centre[2] /= (double)heavyIdx.size();
   }
   auto coordinate = [&](size_t h, int axis) {
     const char* axes[3] = {"x", "y", "z"};
-    const double parsed = heavyCoords[h][axis];
+    const double parsed = useAllForHeavy ? allCoords[heavyIdx[h]][axis] : heavyCoords[h][axis];
     if (monatomic) return 0.0;
     const double centred = parsed - centre[axis];      // (each has to fit the float32 it is written as)
     const bool fits = std::isfinite(parsed) && std::fabs(parsed) <= (double)FLT_MAX && std::isfinite(centred) && std::fabs(centred) <= (double)FLT_MAX;
     if (fits) return ideal && coordinates == CcdCoordinates::RawIdeal ? parsed : jsRound(centred * 1000) / 1000;
     throw std::runtime_error(c.code + " has no usable " + axes[axis] + " coordinate");
   };
-  std::unordered_map<std::string_view, int> byName;
-  byName.reserve(heavyIdx.size() * 2 + 1);
+
+  // Flat open-addressing map from atom_id to heavy-atom index (zero node allocations).
+  struct NameSlot { std::string_view key; int val = -1; };
+  size_t mapCap = 16;
+  while (mapCap < heavyIdx.size() * 2) mapCap <<= 1;
+  const size_t mapMask = mapCap - 1;
+  NameSlot stackMap[256];
+  std::vector<NameSlot> heapMap;
+  NameSlot* byNameData = stackMap;
+  if (mapCap > 256) {
+    heapMap.assign(mapCap, NameSlot{});
+    byNameData = heapMap.data();
+  } else {
+    for (size_t k = 0; k < mapCap; ++k) byNameData[k].val = -1;
+  }
+  auto hashName = [](std::string_view sv) -> uint32_t {
+    uint32_t h = 2166136261u;
+    for (unsigned char ch : sv) { h ^= ch; h *= 16777619u; }
+    return h;
+  };
+
   c.atoms.reserve(heavyIdx.size());
   for (size_t h = 0; h < heavyIdx.size(); ++h) {
-    const size_t r = heavyIdx[h];
+    const std::string_view* row = atomCells + heavyIdx[h] * nAtomCols;
     CompAtom a;
-    const std::string_view nameView = cAtomId >= 0 ? atomLoop.cell(r, (size_t)cAtomId) : std::string_view();
+    const std::string_view nameView = cAtomId >= 0 ? row[cAtomId] : std::string_view();
     a.name.assign(nameView.data(), nameView.size());
-    byName[nameView] = (int)c.atoms.size();
-    const std::string_view symView = cTypeSym >= 0 ? atomLoop.cell(r, (size_t)cTypeSym) : std::string_view();
+    size_t slot = hashName(nameView) & mapMask;
+    while (byNameData[slot].val != -1 && byNameData[slot].key != nameView) slot = (slot + 1) & mapMask;
+    byNameData[slot].key = nameView;
+    byNameData[slot].val = (int)c.atoms.size();
+    const std::string_view symView = cTypeSym >= 0 ? row[cTypeSym] : std::string_view();
     a.element = elementNumberView(symView);
     if (annotated && !a.element && !(symView.size() == 1 && (symView[0] == 'X' || symView[0] == 'x')))
       throw std::runtime_error(c.code + ": no atomic number for element " + std::string(symView));
-    double q = cCharge >= 0 ? parseFloatView(atomLoop.cell(r, (size_t)cCharge)) : 0.0;
+    double q = cCharge >= 0 ? parseFloatView(row[cCharge]) : 0.0;
     a.charge = (std::isnan(q) || q == 0) ? 0 : q;      // (one that is no number is 0, as atomworks has it below)
-    if (std::fabs(a.charge) > 100) throw std::runtime_error(c.code + ": no formal charge: " + std::string(atomLoop.cell(r, (size_t)cCharge)));
-    const std::string_view lv = cLeaving >= 0 ? atomLoop.cell(r, (size_t)cLeaving) : std::string_view();
+    if (std::fabs(a.charge) > 100) throw std::runtime_error(c.code + ": no formal charge: " + std::string(row[cCharge]));
+    const std::string_view lv = cLeaving >= 0 ? row[cLeaving] : std::string_view();
     a.leaving = lv.size() == 1 && (lv[0] == 'Y' || lv[0] == 'y');
-    const std::string_view st = cStereo >= 0 ? atomLoop.cell(r, (size_t)cStereo) : std::string_view();
+    const std::string_view st = cStereo >= 0 ? row[cStereo] : std::string_view();
     a.stereo = st.size() == 1 && (st[0] == 'R' || st[0] == 'r' || st[0] == 'S' || st[0] == 's');
     a.x = coordinate(h, 0); a.y = coordinate(h, 1); a.z = coordinate(h, 2);
     c.atoms.push_back(std::move(a));
@@ -443,153 +760,78 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
   if (c.atoms.empty()) throw std::runtime_error(c.code + " has no heavy atoms");
   if (!haveBondLoop) bondLoop = loopViewOf(text, "_chem_comp_bond");
   const size_t nBondRows = bondLoop.numRows();
+  const size_t nBondCols = bondLoop.columns.size();
+  const std::string_view* const bondCells = bondLoop.cells.data();
   const int bAtom1 = bondLoop.col("atom_id_1"), bAtom2 = bondLoop.col("atom_id_2"),
             bArom = bondLoop.col("pdbx_aromatic_flag"), bOrder = bondLoop.col("value_order");
+  auto lookupAtom = [&](std::string_view key) -> int {
+    size_t slot = hashName(key) & mapMask;
+    while (byNameData[slot].val != -1) {
+      if (byNameData[slot].key == key) return byNameData[slot].val;
+      slot = (slot + 1) & mapMask;
+    }
+    return -1;
+  };
   auto bondOrderInt = [](std::string_view ord) -> int {
     if (ord.size() == 4) {
-      char u[4] = {(char)std::toupper((unsigned char)ord[0]), (char)std::toupper((unsigned char)ord[1]),
-                   (char)std::toupper((unsigned char)ord[2]), (char)std::toupper((unsigned char)ord[3])};
+      char u[4] = {ccdToUpper((unsigned char)ord[0]), ccdToUpper((unsigned char)ord[1]),
+                   ccdToUpper((unsigned char)ord[2]), ccdToUpper((unsigned char)ord[3])};
       if (std::memcmp(u, "DOUB", 4) == 0) return 2;
       if (std::memcmp(u, "TRIP", 4) == 0) return 3;
       if (std::memcmp(u, "QUAD", 4) == 0) return 4;
     }
     return 1;
   };
-  if (bAtom1 >= 0 && bAtom2 >= 0) {
-    c.bonds.reserve(nBondRows);
-    for (size_t r = 0; r < nBondRows; ++r) {
-      auto f = byName.find(bondLoop.cell(r, (size_t)bAtom1)), t = byName.find(bondLoop.cell(r, (size_t)bAtom2));
-      if (f == byName.end() || t == byName.end()) continue;
-      const std::string_view av = bArom >= 0 ? bondLoop.cell(r, (size_t)bArom) : std::string_view();
-      const bool aromatic = av.size() == 1 && (av[0] == 'Y' || av[0] == 'y');
-      const int o = bOrder < 0 ? 1 : bondOrderInt(bondLoop.cell(r, (size_t)bOrder));
-      c.bonds.push_back({f->second, t->second, aromatic ? 4 : o});
+  if (bAtom1 >= 0 && bAtom2 >= 0) c.bonds.reserve(nBondRows);
+  c.graph.bonds.reserve(nBondRows);
+  c.graph.aromatic.reserve(nBondRows);
+  for (size_t r = 0; r < nBondRows; ++r) {
+    const std::string_view* row = bondCells + r * nBondCols;
+    const std::string_view a1 = bAtom1 >= 0 ? row[bAtom1] : std::string_view();
+    const std::string_view a2 = bAtom2 >= 0 ? row[bAtom2] : std::string_view();
+    const std::string_view ov = bOrder >= 0 ? row[bOrder] : std::string_view("SING");
+    const std::string_view av = bArom >= 0 ? row[bArom] : std::string_view();
+    const bool aromatic = av.size() == 1 && (av[0] == 'Y' || av[0] == 'y');
+    if (bAtom1 >= 0 && bAtom2 >= 0) {
+      const int f = lookupAtom(a1), t = lookupAtom(a2);
+      if (f >= 0 && t >= 0) {
+        const int o = bOrder < 0 ? 1 : bondOrderInt(ov);
+        c.bonds.push_back({f, t, aromatic ? 4 : o});
+      }
     }
+    c.graph.bonds.push_back({std::string(a1), std::string(a2), upperView(ov)});
+    c.graph.aromatic.push_back(aromatic);
   }
-  std::string named = cifValue(text, "_chem_comp.mon_nstd_parent_comp_id");
-  if (!named.empty() && named != "?" && named != ".") c.parent = upper(named.substr(0, named.find(',')));
-  const std::string type = cifValue(text, "_chem_comp.type");
-  if (!type.empty() && type != "?" && type != ".") c.type = upper(type);
+  if (!meta.parent.empty() && meta.parent != "?" && meta.parent != ".") {
+    c.parent = upper(meta.parent.substr(0, meta.parent.find(',')));
+  }
+  if (!meta.type.empty() && meta.type != "?" && meta.type != ".") {
+    c.type = upper(std::move(meta.type));
+  }
   c.graph.fromCcd = true;
-  {   // (each atom's coordinates as Python's float() reads them: colabfold-jax _cif_centres, ccd-component.js conformerOf)
-    auto pythonFloat = [](std::string_view sv, double& out) -> bool {
-      size_t b = 0, e = sv.size();
-      while (b < e && (sv[b] == ' ' || sv[b] == '\t')) ++b;
-      while (e > b && (sv[e - 1] == ' ' || sv[e - 1] == '\t')) --e;
-      if (b == e) return false;
-      size_t p = b;
-      if (sv[p] == '+' || sv[p] == '-') ++p;
-      size_t intDigits = 0, fracDigits = 0;
-      while (p < e && (unsigned char)(sv[p] - '0') <= 9) { ++p; ++intDigits; }
-      if (p < e && sv[p] == '.') {
-        ++p;
-        while (p < e && (unsigned char)(sv[p] - '0') <= 9) { ++p; ++fracDigits; }
-      }
-      if (intDigits == 0 && fracDigits == 0) return false;
-      if (p < e && (sv[p] == 'e' || sv[p] == 'E')) {
-        ++p;
-        if (p < e && (sv[p] == '+' || sv[p] == '-')) ++p;
-        size_t expDigits = 0;
-        while (p < e && (unsigned char)(sv[p] - '0') <= 9) { ++p; ++expDigits; }
-        if (expDigits == 0) return false;
-      }
-      if (p != e) return false;
-      char buf[64];
-      const size_t len = e - b;
-      if (len < sizeof(buf)) {
-        std::memcpy(buf, sv.data() + b, len);
-        buf[len] = '\0';
-        out = std::strtod(buf, nullptr);
-      } else {
-        std::string tmp(sv.data() + b, len);
-        out = std::strtod(tmp.c_str(), nullptr);
-      }
-      return std::isfinite(out);
-    };
-    const int* coordCols[2] = {cIdeal, cModel};
-    for (int pass = 0; pass < 2; ++pass) {
-      const int* cols = coordCols[pass];
-      if (cols[0] < 0 || cols[1] < 0 || cols[2] < 0) continue;
-      std::vector<std::array<double, 3>> xyz;
-      xyz.reserve(nAtomRows);
-      bool ok = true;
-      for (size_t r = 0; r < nAtomRows; ++r) {
-        std::array<double, 3> p{};
-        for (int a = 0; a < 3; ++a) {
-          if (!pythonFloat(atomLoop.cell(r, (size_t)cols[a]), p[a])) { ok = false; break; }
-        }
-        if (!ok) break;
-        xyz.push_back(p);
-      }
-      if (ok) { c.graph.conformer = std::move(xyz); c.graph.hasConformer = true; break; }
-    }
+  if (conformerReady) {
+    c.graph.conformer = std::move(allCoords);
+    c.graph.hasConformer = true;
   }
   c.graph.names.reserve(nAtomRows);
   c.graph.elements.reserve(nAtomRows);
   c.graph.leaving.reserve(nAtomRows);
   c.graph.charges.reserve(nAtomRows);
   for (size_t r = 0; r < nAtomRows; ++r) {
-    c.graph.names.emplace_back(cAtomId >= 0 ? atomLoop.cell(r, (size_t)cAtomId) : std::string_view());
-    c.graph.elements.emplace_back(cTypeSym >= 0 ? atomLoop.cell(r, (size_t)cTypeSym) : std::string_view());
-    const std::string_view lv = cLeaving >= 0 ? atomLoop.cell(r, (size_t)cLeaving) : std::string_view();
+    const std::string_view* row = atomCells + r * nAtomCols;
+    c.graph.names.emplace_back(cAtomId >= 0 ? row[cAtomId] : std::string_view());
+    c.graph.elements.emplace_back(cTypeSym >= 0 ? row[cTypeSym] : std::string_view());
+    const std::string_view lv = cLeaving >= 0 ? row[cLeaving] : std::string_view();
     c.graph.leaving.push_back(lv.size() == 1 && (lv[0] == 'Y' || lv[0] == 'y'));
     // (atomworks' parse_ccd_cif, unknown_charge_policy "zero": Python's int(float(c)), and 0 where that fails)
-    const std::string_view q = cCharge >= 0 ? atomLoop.cell(r, (size_t)cCharge) : std::string_view("0");
-    bool numeric = !q.empty();
-    for (char ch : q) {
-      if (!((unsigned char)(ch - '0') <= 9 || ch == '+' || ch == '-' || ch == '.' || ch == 'e' || ch == 'E')) {
-        numeric = false; break;
-      }
-    }
-    int parsedCharge = 0;
-    if (numeric) {
-      char buf[64];
-      char* end = nullptr;
-      double v = NAN;
-      if (q.size() < sizeof(buf)) {
-        std::memcpy(buf, q.data(), q.size());
-        buf[q.size()] = '\0';
-        v = std::strtod(buf, &end);
-      } else {
-        std::string qs(q);
-        v = std::strtod(qs.c_str(), &end);
-      }
-      if (end != nullptr && *end == '\0' && std::fabs(v) <= 100) parsedCharge = (int)std::trunc(v);
-    }
-    c.graph.charges.push_back(parsedCharge);
+    const std::string_view q = cCharge >= 0 ? row[cCharge] : std::string_view("0");
+    c.graph.charges.push_back(ccdParseGraphCharge(q));
   }
-  c.graph.bonds.reserve(nBondRows);
-  c.graph.aromatic.reserve(nBondRows);
-  for (size_t r = 0; r < nBondRows; ++r) {
-    c.graph.bonds.push_back({bAtom1 < 0 ? std::string() : std::string(bondLoop.cell(r, (size_t)bAtom1)),
-                             bAtom2 < 0 ? std::string() : std::string(bondLoop.cell(r, (size_t)bAtom2)),
-                             bOrder < 0 ? std::string("SING") : upperView(bondLoop.cell(r, (size_t)bOrder))});
-    const std::string_view av = bArom >= 0 ? bondLoop.cell(r, (size_t)bArom) : std::string_view();
-    c.graph.aromatic.push_back(av.size() == 1 && (av[0] == 'Y' || av[0] == 'y'));
+  if (!meta.oneLetter.empty() && meta.oneLetter != "?" && meta.oneLetter != ".") {
+    c.oneLetter = upper(std::move(meta.oneLetter));
   }
-  std::string letter = cifValue(text, "_chem_comp.one_letter_code");
-  if (!letter.empty() && letter != "?" && letter != ".") c.oneLetter = upper(letter);
   // a glycan by its dictionary type, /\bsaccharide\b/ on the lowercased value (quoted, usually)
-  const std::string key = "_chem_comp.type";
-  for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + 1)) {
-    size_t i = at + key.size(), ws = i;
-    while (i < text.size() && std::isspace((unsigned char)text[i])) ++i;
-    if (i == ws || i >= text.size()) continue;
-    std::string v;
-    size_t close = (text[i] == '"' || text[i] == '\'') ? text.find(text[i], i + 1) : std::string::npos;
-    if (close != std::string::npos) {
-      v = text.substr(i + 1, close - i - 1);
-    } else {   // (unquoted, or a quote never closed: the regex's \S+ arm)
-      size_t j = i;
-      while (j < text.size() && !std::isspace((unsigned char)text[j])) ++j;
-      v = text.substr(i, j - i);
-    }
-    for (auto& ch : v) ch = (char)std::tolower((unsigned char)ch);
-    auto word = [](char ch) { return std::isalnum((unsigned char)ch) || ch == '_'; };
-    for (size_t s = v.find("saccharide"); s != std::string::npos; s = v.find("saccharide", s + 1))
-      if ((s == 0 || !word(v[s - 1])) && (s + 10 >= v.size() || !word(v[s + 10]))) { c.glycan = true; break; }
-    break;
-  }
+  c.glycan = meta.glycan;
   return c;
 }
 
