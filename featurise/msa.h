@@ -2567,6 +2567,9 @@ inline FlatA3m capMainMsaFlatMove(FlatA3m&& parsed, int cap, const std::vector<i
 inline FlatA3m pairedIntoUnpairedFlat(const FlatA3m* unpaired, const FlatA3m* paired,
                                       const std::vector<int>* chainOfColumn,
                                       const std::vector<std::string>* columnKinds, int dedupe = 1) {
+  if (unpaired && paired && paired->length != unpaired->length)
+    throw std::runtime_error("paired and unpaired alignments have different lengths (" +
+                             std::to_string(paired->length) + " vs " + std::to_string(unpaired->length) + ")");
   const FlatA3m& base = unpaired ? *unpaired : *paired;
   const int length = base.length;
   struct Range { int chain, from, to; };
@@ -2824,6 +2827,15 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
     unpaired = alignment.blocks ? parse(alignment.hasUnpaired, alignment.unpaired) : parse(true, alignment.single);
     profileBlock = alignment.blocks ? parse(alignment.hasUnpairedProfile, alignment.unpairedProfile) : Parsed{};
   }
+  if (paired.ok && unpaired.ok && paired.a.length != unpaired.a.length)
+    throw std::runtime_error("paired and unpaired alignments have different lengths (" +
+                             std::to_string(paired.a.length) + " vs " + std::to_string(unpaired.a.length) + ")");
+  if (profileBlock.ok && unpaired.ok && profileBlock.a.length != unpaired.a.length)
+    throw std::runtime_error("profile and unpaired alignments have different lengths (" +
+                             std::to_string(profileBlock.a.length) + " vs " + std::to_string(unpaired.a.length) + ")");
+  if (profileBlock.ok && paired.ok && profileBlock.a.length != paired.a.length)
+    throw std::runtime_error("profile and paired alignments have different lengths (" +
+                             std::to_string(profileBlock.a.length) + " vs " + std::to_string(paired.a.length) + ")");
   if (mainMsaCap > 0) {                           // (openbind0's main MSA: the unpaired block and the profile's rows)
     if (unpaired.ok) unpaired.a = detail::capMainMsaFlat(unpaired.a, mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
     if (profileBlock.ok) profileBlock.a = detail::capMainMsaFlat(profileBlock.a, mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
@@ -3218,6 +3230,15 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
   validateParsed(paired);
   validateParsed(unpaired);
   validateParsed(profileBlock);
+  if (paired.ok && unpaired.ok && paired.a.length != unpaired.a.length)
+    throw std::runtime_error("paired and unpaired alignments have different lengths (" +
+                             std::to_string(paired.a.length) + " vs " + std::to_string(unpaired.a.length) + ")");
+  if (profileBlock.ok && unpaired.ok && profileBlock.a.length != unpaired.a.length)
+    throw std::runtime_error("profile and unpaired alignments have different lengths (" +
+                             std::to_string(profileBlock.a.length) + " vs " + std::to_string(unpaired.a.length) + ")");
+  if (profileBlock.ok && paired.ok && profileBlock.a.length != paired.a.length)
+    throw std::runtime_error("profile and paired alignments have different lengths (" +
+                             std::to_string(profileBlock.a.length) + " vs " + std::to_string(paired.a.length) + ")");
 
   if (mainMsaCap > 0) {
     if (unpaired.ok) unpaired.a = detail::capMainMsaFlatMove(std::move(unpaired.a), mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
