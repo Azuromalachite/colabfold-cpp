@@ -388,27 +388,11 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   };
   struct Pass { int repeat; bool real = false; size_t slot = 0; int emptyAatype = 0; bool mean = false; };
   std::vector<Pass> passes;
-  std::vector<float> meanFeatures;            // rf3's one pass, every slot merged: dense, float32 as the JavaScript holds it
+  std::vector<size_t> meanPresent;            // rf3's one pass, every slot merged: dense, float32 as the JavaScript holds it
   size_t pairs = (size_t)tokens * tokens;
   if (D.templateFeatureMeanOnePass) {
-    std::vector<size_t> present;
     for (size_t k = 0; k < slots.size(); ++k)
-      for (float v : slots[k].slot.atomMask) if (v > 0) { present.push_back(k); break; }
-    meanFeatures.assign(pairs * width, 0.0f);
-    if (present.empty()) {
-      for (int c : emptyColumns(false)) for (size_t r = 0; r < pairs; ++r) meanFeatures[r * width + c] = 1;
-    } else {
-      std::vector<float> row(width);
-      for (size_t at = 0; at < present.size(); ++at) {
-        FusedRows rows = rowsFor(slots[present[at]]);
-        for (size_t r = 0; r < pairs; ++r) {
-          if (meanFeatures[r * width + 64] > 0) continue;   // (rf3 reads ONE one-hot distogram: the first slot covering the pair)
-          std::fill(row.begin(), row.end(), 0.0f);
-          rows.fill((int)(r / tokens), (int)(r % tokens), row);
-          std::copy(row.begin(), row.end(), meanFeatures.begin() + r * width);
-        }
-      }
-    }
+      for (float v : slots[k].slot.atomMask) if (v > 0) { meanPresent.push_back(k); break; }
     passes.push_back({N_TEMPLATES, false, 0, 0, true});
   } else {
     for (size_t k = 0; k < slots.size(); ++k) passes.push_back({1, true, k, 0, false});
@@ -464,18 +448,41 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
       int K = 1;
       if (D.hf3TemplateFeatures) {
         // (the slot's own restypes, as the reference reads them: after the GAP and zero padding above)
+        // (an empty slot reads no mask: every pair's row is its two restype columns)
         static const std::vector<float> none;
-        FusedRows rows = p.real ? hf3Rows(&slots[p.slot].slot, passAatype, slots[p.slot].mask, tokens) : hf3Rows(nullptr, passAatype, none, tokens);
-        if (!p.real) {    // (an empty slot reads no mask: every pair's row is its two restype columns)
-          rows.fill = [types = passAatype, tokens](int i, int j, std::vector<float>& row) {
-            if (types[j] >= 0 && types[j] < 32) row[44 + types[j]] = 1;
-            if (types[i] >= 0 && types[i] < 32) row[76 + types[i]] = 1;
-          };
-        }
-        sparseRows([&](size_t r, std::vector<float>& d) { rows.fill((int)(r / tokens), (int)(r % tokens), d); }, pairs, width, idx, val, K);
+        sparseHf3Rows(p.real ? &slots[p.slot].slot : nullptr, passAatype, p.real ? slots[p.slot].mask : none, tokens, idx, val, K);
       } else if (p.mean) {
-        sparseRows([&](size_t r, std::vector<float>& d) { std::copy(meanFeatures.begin() + r * width, meanFeatures.begin() + (r + 1) * width, d.begin()); },
-                   pairs, width, idx, val, K);
+        // (rf3 reads ONE one-hot distogram: the first slot covering the pair)
+        if (meanPresent.empty()) {
+          std::vector<int> columns = emptyColumns(false);
+          std::sort(columns.begin(), columns.end());
+          K = std::max(1, (int)columns.size());
+          idx.assign(pairs * (size_t)K, -1);
+          val.assign(pairs * (size_t)K, 0.0f);
+          for (size_t r = 0; r < pairs; ++r)
+            for (int c = 0; c < (int)columns.size(); ++c) { idx[r * (size_t)K + (size_t)c] = columns[(size_t)c]; val[r * (size_t)K + (size_t)c] = 1.0f; }
+        } else if (D.rosettafold3TemplateFeatures) {
+          std::vector<const TemplateSlot*> pSlots;
+          std::vector<const std::vector<float>*> pMasks;
+          pSlots.reserve(meanPresent.size());
+          pMasks.reserve(meanPresent.size());
+          for (size_t idxS : meanPresent) { pSlots.push_back(&slots[idxS].slot); pMasks.push_back(&slots[idxS].mask); }
+          sparseRosettafold3MeanRows(pSlots, pMasks, tokens, idx, val, K);
+        } else {
+          std::vector<float> meanFeatures(pairs * (size_t)width, 0.0f);
+          std::vector<float> row((size_t)width);
+          for (size_t at = 0; at < meanPresent.size(); ++at) {
+            FusedRows rows = rowsFor(slots[meanPresent[at]]);
+            for (size_t r = 0; r < pairs; ++r) {
+              if (meanFeatures[r * (size_t)width + 64] > 0) continue;
+              std::fill(row.begin(), row.end(), 0.0f);
+              rows.fill((int)(r / tokens), (int)(r % tokens), row);
+              std::copy(row.begin(), row.end(), meanFeatures.begin() + r * (size_t)width);
+            }
+          }
+          sparseRows([&](size_t r, std::vector<float>& d) { std::copy(meanFeatures.begin() + r * (size_t)width, meanFeatures.begin() + (r + 1) * (size_t)width, d.begin()); },
+                     pairs, width, idx, val, K);
+        }
       } else if (p.real) {
         const auto& sm = slots[p.slot];
         if (D.boltz2TemplateFeatures) sparseBoltz2Rows(sm.slot, sm.mask, tokens, idx, val, K);
@@ -487,10 +494,30 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
         std::vector<int> columns = emptyColumns(p.emptyAatype != 0);
         std::sort(columns.begin(), columns.end());
         K = std::max(1, (int)columns.size());
-        idx.assign(pairs * K, -1);
-        val.assign(pairs * K, 0.0f);
-        for (size_t r = 0; r < pairs; ++r)
-          for (int c = 0; c < (int)columns.size(); ++c) { idx[r * K + c] = columns[c]; val[r * K + c] = 1.0f; }
+        const size_t nCols = columns.size();
+        idx.resize(pairs * (size_t)K);
+        val.resize(pairs * (size_t)K);
+        auto fillCols = [&](size_t lo, size_t hi, size_t) {
+          int* ip = idx.data();
+          float* vp = val.data();
+          if (nCols == 0) {
+            std::fill(ip + lo * (size_t)K, ip + hi * (size_t)K, -1);
+            std::fill(vp + lo * (size_t)K, vp + hi * (size_t)K, 0.0f);
+          } else if (nCols == 2 && K == 2) {
+            const int c0 = columns[0], c1 = columns[1];
+            for (size_t r = lo; r < hi; ++r) {
+              ip[r * 2 + 0] = c0; ip[r * 2 + 1] = c1;
+              vp[r * 2 + 0] = 1.0f; vp[r * 2 + 1] = 1.0f;
+            }
+          } else {
+            for (size_t r = lo; r < hi; ++r) {
+              for (int c = 0; c < (int)nCols; ++c) { ip[r * (size_t)K + (size_t)c] = columns[(size_t)c]; vp[r * (size_t)K + (size_t)c] = 1.0f; }
+              for (int c = (int)nCols; c < K; ++c) { ip[r * (size_t)K + (size_t)c] = -1; vp[r * (size_t)K + (size_t)c] = 0.0f; }
+            }
+          }
+        };
+        if (pairs >= (size_t)262144) detail::parallelFor(pairs, (size_t)65536, fillCols);
+        else fillCols(0, pairs, 0);
       }
       E.i(q + ".featuresIdx", std::move(idx));
       E.t(q + ".featuresVal", std::move(val));
@@ -500,11 +527,11 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
       if (D.templateModified == 3) std::replace(read.aatype.begin(), read.aatype.end(), UNK_AATYPE, 0);
       Geometry g = templateGeometry(read, slots[p.slot].mask, tokens, D.chaiTemplates,
                                     D.name == "intellifold2" || familyBase(D.name) == "opendde");
-      E.i(q + ".distogramBin", g.bin);
+      E.i(q + ".distogramBin", std::move(g.bin));
       E.m(q + ".distogramBins", g.bins);
-      E.t(q + ".pseudoBetaMask2d", g.pseudoBetaMask2d);
-      E.t(q + ".unitVector", g.unitVector);
-      E.t(q + ".backboneMask2d", g.backboneMask2d);
+      E.t(q + ".pseudoBetaMask2d", std::move(g.pseudoBetaMask2d));
+      E.t(q + ".unitVector", std::move(g.unitVector));
+      E.t(q + ".backboneMask2d", std::move(g.backboneMask2d));
       if (D.chaiTemplates) {
         // chai-1 masks each template's stack output by template_mask_i & template_mask_j (its trunk: template_input_masks
         // & token_pair_mask), template_mask = restype != gap - a resolved, aligned residue, the CB or not, and NO chain
@@ -513,7 +540,7 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
         const auto coverage = coverageOf(slots[p.slot].slot, tokens);
         std::vector<float> mask(pairs);
         for (int i = 0; i < tokens; ++i) for (int j = 0; j < tokens; ++j) mask[(size_t)i * tokens + j] = coverage[i] * coverage[j];
-        E.t(q + ".coverageMask2d", mask);
+        E.t(q + ".coverageMask2d", std::move(mask));
       }
     }
   }

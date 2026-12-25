@@ -3342,6 +3342,296 @@ inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& 
   compactSparseRows(idx, val, pairs, MAX_NZ, K);
 }
 
+// Single-pass zero-intermediate RF3 multi-slot merger (bit-exact with af3_export.h's meanFeatures + sparseRows):
+// eliminates the O(N^2 * 66) dense matrix (264 MB at N=1000) and per-pair std::function overhead.
+inline void sparseRosettafold3MeanRows(const std::vector<const TemplateSlot*>& slots,
+                                       const std::vector<const std::vector<float>*>& masks,
+                                       int tokens, std::vector<int>& idx, std::vector<float>& val, int& K) {
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  const size_t nSlots = slots.size();
+  if (nSlots == 0 || tokens <= 0) {
+    K = 1;
+    idx.assign(pairs, -1);
+    val.assign(pairs, 0.0f);
+    return;
+  }
+  if (nSlots == 1) {
+    sparseRosettafold3Rows(*slots[0], *masks[0], tokens, idx, val, K);
+    return;
+  }
+  double bounds[63];
+  for (int at = 0; at < 30; ++at) bounds[at] = 1.0 + at * 0.1;
+  for (int at = 0; at < 33; ++at) bounds[30 + at] = 4.0 + at * 0.5;
+  const double noiseLevel = (std::log(std::sqrt(2.0) * 1e-5 / 16.0) + 1.2) / 1.5;
+  struct SlotCa {
+    std::vector<double> x, y, z;
+    std::vector<float> cm;
+    const float* asym = nullptr;
+    bool anyCa = false;
+  };
+  std::vector<SlotCa> sdata(nSlots);
+  bool anyOverall = false;
+  for (size_t s = 0; s < nSlots; ++s) {
+    auto& d = sdata[s];
+    const TemplateSlot& t = *slots[s];
+    d.x.resize((size_t)tokens); d.y.resize((size_t)tokens); d.z.resize((size_t)tokens);
+    d.cm.resize((size_t)tokens);
+    d.asym = masks[s]->data();
+    for (int token = 0; token < tokens; ++token) {
+      const int slot = backboneSlots(t.aatype[token])[1];
+      const float cm = t.atomMask[(size_t)token * NUM_DENSE + (size_t)slot];
+      d.cm[token] = cm;
+      if (cm != 0.0f) { d.anyCa = true; anyOverall = true; }
+      const size_t base = ((size_t)token * NUM_DENSE + (size_t)slot) * 3;
+      d.x[token] = (double)t.atomPositions[base + 0];
+      d.y[token] = (double)t.atomPositions[base + 1];
+      d.z[token] = (double)t.atomPositions[base + 2];
+    }
+  }
+  if (!anyOverall) {
+    K = 1;
+    idx.assign(pairs, -1);
+    val.assign(pairs, 0.0f);
+    return;
+  }
+  constexpr int MAX_NZ = 3;
+  idx.resize(pairs * MAX_NZ);
+  val.resize(pairs * MAX_NZ);
+  K = 1;
+  auto fillRange = [&](size_t lo, size_t hi, size_t tid, int* localK) {
+    int tk = 1;
+    for (size_t iu = lo; iu < hi; ++iu) {
+      const int i = (int)iu;
+      int* idxRow = idx.data() + iu * (size_t)tokens * MAX_NZ;
+      float* valRow = val.data() + iu * (size_t)tokens * MAX_NZ;
+      const size_t rowOff = iu * (size_t)tokens;
+      for (int j = 0; j < tokens; ++j) {
+        const size_t dst = (size_t)j * MAX_NZ;
+        int chosen = -1;
+        double chosenHas = 0.0;
+        for (size_t s = 0; s < nSlots; ++s) {
+          const auto& d = sdata[s];
+          const float ci = d.cm[i];
+          if (ci == 0.0f) continue;
+          const float am = d.asym[rowOff + (size_t)j];
+          if (am == 0.0f) continue;
+          const double has = (double)ci * (double)d.cm[j] * (double)am;
+          if (has > 0.0) {
+            const float hf = (float)has;
+            if (hf > 0.0f) { chosen = (int)s; chosenHas = has; break; }
+            if (s + 1 == nSlots) { chosen = (int)s; chosenHas = has; }
+          }
+        }
+        if (chosen < 0) {
+          idxRow[dst + 0] = -1; idxRow[dst + 1] = -1; idxRow[dst + 2] = -1;
+          valRow[dst + 0] = 0.0f; valRow[dst + 1] = 0.0f; valRow[dst + 2] = 0.0f;
+          continue;
+        }
+        const auto& d = sdata[(size_t)chosen];
+        const double dx = d.x[i] - d.x[j], dy = d.y[i] - d.y[j], dz = d.z[i] - d.z[j];
+        const double squared = ((1e-10 + dx * dx) + dy * dy) + dz * dz;
+        const int bin = geom_detail::rf3DistogramBin(squared, bounds);
+        const float hf = (float)chosenHas, nf = (float)(noiseLevel * chosenHas);
+        int m = 0;
+        if (hf != 0.0f) { idxRow[dst + m] = bin; valRow[dst + m] = hf; ++m; idxRow[dst + m] = 64; valRow[dst + m] = hf; ++m; }
+        if (nf != 0.0f) { idxRow[dst + m] = 65; valRow[dst + m] = nf; ++m; }
+        for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
+        if (m > tk) tk = m;
+      }
+    }
+    if (localK && tid < 16 && tk > localK[tid]) localK[tid] = tk;
+  };
+  if (pairs >= (size_t)262144) {
+    int localK[16] = {};
+    detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t tid) { fillRange(lo, hi, tid, localK); });
+    for (int t2 = 0; t2 < 16; ++t2) if (localK[t2] > K) K = localK[t2];
+  } else {
+    int localK[16] = {};
+    fillRange(0, (size_t)tokens, 0, localK);
+    if (localK[0] > K) K = localK[0];
+  }
+  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+}
+
+// Single-pass zero-intermediate HelixFold3 sparse emitter (bit-exact with hf3Rows + sparseRows for both real & empty slots).
+inline void sparseHf3Rows(const TemplateSlot* t, const std::vector<int>& aatype, const std::vector<float>& asymMask,
+                          int tokens, std::vector<int>& idx, std::vector<float>& val, int& K) {
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  std::vector<int> colJ((size_t)tokens, -1), colI((size_t)tokens, -1);
+  bool anyColJ = false, anyColI = false;
+  for (int i = 0; i < tokens; ++i) {
+    const int ty = aatype[i];
+    if (ty >= 0 && ty < 32) {
+      colJ[i] = 44 + ty;
+      colI[i] = 76 + ty;
+      anyColJ = true;
+      anyColI = true;
+    }
+  }
+  if (t == nullptr) {
+    K = (anyColJ && anyColI) ? 2 : 1;
+    idx.resize(pairs * (size_t)K);
+    val.resize(pairs * (size_t)K);
+    if (pairs == 0) return;
+    auto fillEmpty = [&](size_t lo, size_t hi, size_t) {
+      for (size_t iu = lo; iu < hi; ++iu) {
+        const int ci = colI[iu];
+        int* idxRow = idx.data() + iu * (size_t)tokens * (size_t)K;
+        float* valRow = val.data() + iu * (size_t)tokens * (size_t)K;
+        if (K == 2) {
+          for (int j = 0; j < tokens; ++j) {
+            const int cj = colJ[j];
+            if (cj >= 0 && ci >= 0) {
+              idxRow[(size_t)j * 2 + 0] = cj; valRow[(size_t)j * 2 + 0] = 1.0f;
+              idxRow[(size_t)j * 2 + 1] = ci; valRow[(size_t)j * 2 + 1] = 1.0f;
+            } else if (cj >= 0) {
+              idxRow[(size_t)j * 2 + 0] = cj; valRow[(size_t)j * 2 + 0] = 1.0f;
+              idxRow[(size_t)j * 2 + 1] = -1; valRow[(size_t)j * 2 + 1] = 0.0f;
+            } else if (ci >= 0) {
+              idxRow[(size_t)j * 2 + 0] = ci; valRow[(size_t)j * 2 + 0] = 1.0f;
+              idxRow[(size_t)j * 2 + 1] = -1; valRow[(size_t)j * 2 + 1] = 0.0f;
+            } else {
+              idxRow[(size_t)j * 2 + 0] = -1; valRow[(size_t)j * 2 + 0] = 0.0f;
+              idxRow[(size_t)j * 2 + 1] = -1; valRow[(size_t)j * 2 + 1] = 0.0f;
+            }
+          }
+        } else {
+          for (int j = 0; j < tokens; ++j) {
+            const int c = colJ[j] >= 0 ? colJ[j] : ci;
+            idxRow[j] = c;
+            valRow[j] = c >= 0 ? 1.0f : 0.0f;
+          }
+        }
+      }
+    };
+    if (pairs >= (size_t)262144) detail::parallelFor((size_t)tokens, 32, fillEmpty);
+    else fillEmpty(0, (size_t)tokens, 0);
+    return;
+  }
+  std::vector<float> cb((size_t)tokens * 3, 0.f), cbMask((size_t)tokens, 0.f);
+  std::vector<float> ca((size_t)tokens * 3, 0.f), rot((size_t)tokens * 9, 0.f);
+  std::vector<float> frameMask((size_t)tokens, 0.f);
+  bool allFinite = true;
+  for (int token = 0; token < tokens; ++token) {
+    const int geo = aatype[token] == 20 ? 0 : aatype[token];
+    auto pos = [&](int slot, int axis) { return t->atomPositions[((size_t)token * NUM_DENSE + (size_t)slot) * 3 + (size_t)axis]; };
+    auto msk = [&](int slot) { return t->atomMask[(size_t)token * NUM_DENSE + (size_t)slot]; };
+    const int pb = pseudoBetaSlot(geo);
+    for (int x = 0; x < 3; ++x) cb[(size_t)token * 3 + (size_t)x] = pos(pb, x);
+    cbMask[token] = msk(pb) > 0 ? 1.f : 0.f;
+    const auto bb = backboneSlots(geo);
+    frameMask[token] = msk(bb[0]) * msk(bb[1]) * msk(bb[2]);
+    float v1[3], v2[3];
+    for (int x = 0; x < 3; ++x) {
+      v1[x] = pos(bb[0], x) - pos(bb[1], x);
+      v2[x] = pos(bb[2], x) - pos(bb[1], x);
+      ca[(size_t)token * 3 + (size_t)x] = pos(bb[1], x);
+    }
+    const float n1 = std::sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2] + 1e-20f);
+    const float e1[3] = {v1[0] / n1, v1[1] / n1, v1[2] / n1};
+    const float dot = e1[0] * v2[0] + e1[1] * v2[1] + e1[2] * v2[2];
+    const float u2[3] = {v2[0] - e1[0] * dot, v2[1] - e1[1] * dot, v2[2] - e1[2] * dot};
+    const float n2 = std::sqrt(u2[0] * u2[0] + u2[1] * u2[1] + u2[2] * u2[2] + 1e-20f);
+    const float e2[3] = {u2[0] / n2, u2[1] / n2, u2[2] / n2};
+    const float e3[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    float* rDst = rot.data() + (size_t)token * 9;
+    for (int d = 0; d < 3; ++d) { rDst[d * 3 + 0] = e1[d]; rDst[d * 3 + 1] = e2[d]; rDst[d * 3 + 2] = e3[d]; }
+    if (!std::isfinite(cb[(size_t)token * 3]) || !std::isfinite(cb[(size_t)token * 3 + 1]) || !std::isfinite(cb[(size_t)token * 3 + 2]) ||
+        !std::isfinite(ca[(size_t)token * 3]) || !std::isfinite(ca[(size_t)token * 3 + 1]) || !std::isfinite(ca[(size_t)token * 3 + 2]) ||
+        !std::isfinite(frameMask[token]) || !std::isfinite(cbMask[token]))
+      allFinite = false;
+    for (int k = 0; k < 9; ++k) if (!std::isfinite(rDst[k])) allFinite = false;
+  }
+  float lower[39];
+  for (int k = 0; k < 39; ++k) {
+    const float e = (float)(3.25 + (50.75 - 3.25) * k / 38.0);
+    lower[k] = e * e;
+  }
+  constexpr int MAX_NZ = 8;
+  idx.resize(pairs * MAX_NZ);
+  val.resize(pairs * MAX_NZ);
+  K = 1;
+  auto fillRange = [&](size_t lo, size_t hi, size_t tid, int* localK) {
+    int tk = 1;
+    for (size_t iu = lo; iu < hi; ++iu) {
+      const int i = (int)iu;
+      const float* asymRow = asymMask.data() + iu * (size_t)tokens;
+      int* idxRow = idx.data() + iu * (size_t)tokens * MAX_NZ;
+      float* valRow = val.data() + iu * (size_t)tokens * MAX_NZ;
+      const float cbi0 = cb[(size_t)i * 3 + 0], cbi1 = cb[(size_t)i * 3 + 1], cbi2 = cb[(size_t)i * 3 + 2];
+      const float cai0 = ca[(size_t)i * 3 + 0], cai1 = ca[(size_t)i * 3 + 1], cai2 = ca[(size_t)i * 3 + 2];
+      const float fmi = frameMask[i], cbmi = cbMask[i];
+      const float* ri = rot.data() + (size_t)i * 9;
+      const int ci = colI[i];
+      for (int j = 0; j < tokens; ++j) {
+        const size_t dst = (size_t)j * MAX_NZ;
+        const float asym = asymRow[j];
+        const int cj = colJ[j];
+        int m = 0;
+        if (allFinite && asym == 0.0f) {
+          if (cj >= 0) { idxRow[dst + m] = cj; valRow[dst + m] = 1.0f; ++m; }
+          if (ci >= 0) { idxRow[dst + m] = ci; valRow[dst + m] = 1.0f; ++m; }
+          for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
+          if (m > tk) tk = m;
+          continue;
+        }
+        const float d0 = cbi0 - cb[(size_t)j * 3 + 0];
+        const float d1 = cbi1 - cb[(size_t)j * 3 + 1];
+        const float d2c = cbi2 - cb[(size_t)j * 3 + 2];
+        float d2 = 0.0f;
+        d2 += d0 * d0; d2 += d1 * d1; d2 += d2c * d2c;
+        if (asym != 0.0f && d2 > lower[0] && d2 < 1e8f) {
+          int loB = 0, hiB = 38;
+          while (loB < hiB) {
+            const int mid = (loB + hiB + 1) >> 1;
+            if (lower[mid] < d2) loB = mid;
+            else hiB = mid - 1;
+          }
+          const float hiEdge = loB + 1 < 39 ? lower[loB + 1] : 1e8f;
+          if (d2 > lower[loB] && d2 < hiEdge) {
+            idxRow[dst + m] = loB; valRow[dst + m] = asym; ++m;
+          }
+        }
+        const float fr = fmi * frameMask[j];
+        const float r39 = fr * asym;
+        if (r39 != 0.0f) { idxRow[dst + m] = 39; valRow[dst + m] = r39; ++m; }
+        if (!allFinite || (fr != 0.0f && asym != 0.0f)) {
+          const float dx0 = ca[(size_t)j * 3 + 0] - cai0;
+          const float dx1 = ca[(size_t)j * 3 + 1] - cai1;
+          const float dx2 = ca[(size_t)j * 3 + 2] - cai2;
+          float v0 = 0.0f; v0 += ri[0] * dx0; v0 += ri[3] * dx1; v0 += ri[6] * dx2;
+          float v1 = 0.0f; v1 += ri[1] * dx0; v1 += ri[4] * dx1; v1 += ri[7] * dx2;
+          float v2 = 0.0f; v2 += ri[2] * dx0; v2 += ri[5] * dx1; v2 += ri[8] * dx2;
+          const float norm = std::sqrt(1e-6f + v0 * v0 + v1 * v1 + v2 * v2);
+          const float u0 = v0 / norm * fr * asym;
+          const float u1 = v1 / norm * fr * asym;
+          const float u2 = v2 / norm * fr * asym;
+          if (u0 != 0.0f) { idxRow[dst + m] = 40; valRow[dst + m] = u0; ++m; }
+          if (u1 != 0.0f) { idxRow[dst + m] = 41; valRow[dst + m] = u1; ++m; }
+          if (u2 != 0.0f) { idxRow[dst + m] = 42; valRow[dst + m] = u2; ++m; }
+        }
+        const float r43 = cbmi * cbMask[j] * asym;
+        if (r43 != 0.0f) { idxRow[dst + m] = 43; valRow[dst + m] = r43; ++m; }
+        if (cj >= 0) { idxRow[dst + m] = cj; valRow[dst + m] = 1.0f; ++m; }
+        if (ci >= 0) { idxRow[dst + m] = ci; valRow[dst + m] = 1.0f; ++m; }
+        for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
+        if (m > tk) tk = m;
+      }
+    }
+    if (localK && tid < 16 && tk > localK[tid]) localK[tid] = tk;
+  };
+  if (pairs >= (size_t)262144) {
+    int localK[16] = {};
+    detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t tid) { fillRange(lo, hi, tid, localK); });
+    for (int t2 = 0; t2 < 16; ++t2) if (localK[t2] > K) K = localK[t2];
+  } else {
+    int localK[16] = {};
+    fillRange(0, (size_t)tokens, 0, localK);
+    if (localK[0] > K) K = localK[0];
+  }
+  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+}
+
 // sparseTemplateFeatures over rows: K the most nonzeros any row has (at least 1), each row's (column, value) in column
 // order, padding -1 / 0
 inline void sparseRows(const std::function<void(size_t row, std::vector<float>& dense)>& rowAt, size_t rows, int width,
