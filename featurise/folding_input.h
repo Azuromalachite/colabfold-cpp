@@ -717,10 +717,11 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       if (kind == "protein" || kind == "rna") { allowed.insert("unpairedMsa"); allowed.insert("unpairedMsaPath"); }
       if (kind == "protein") { allowed.insert("pairedMsa"); allowed.insert("pairedMsaPath"); allowed.insert("templates"); allowed.insert("proteinContext"); }
       keys(*fields, allowed, "folding_input chain " + chain);
-      if (const auto* context = fields->get("proteinContext")) {
+      if (const auto* context = fields->get("proteinContext"); !Json::absent(context)) {
         std::vector<std::string> retained;
         for (int r : rs) retained.push_back(residues[r].code);
-        readProteinContext(*context, retained, chain);
+        readProteinContext(*context, retained, chain,
+                           userCcd.empty() ? std::vector<std::string>() : userCcdCodes(userCcd));
       }
       for (const auto& [key, v] : fields->o) {
         if ((key == "unpairedMsa" || key == "unpairedMsaPath") && block.count("msa_paths_by_chain_id") && block.at("msa_paths_by_chain_id").count(chain))
