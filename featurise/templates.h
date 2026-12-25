@@ -3174,9 +3174,9 @@ inline FusedRows hf3Rows(const TemplateSlot* t, const std::vector<int>& aatype, 
   FusedRows r;
   r.width = 108; r.tokens = tokens;
   r.fill = [=, &asymMask](int i, int j, std::vector<float>& row) {
-    size_t pair = (size_t)i * tokens + j;
-    float asym = asymMask[pair];
     if (real) {
+      size_t pair = (size_t)i * tokens + j;
+      float asym = asymMask[pair];
       float d2 = 0;
       for (int x = 0; x < 3; ++x) { float d = (*cb)[i * 3 + x] - (*cb)[j * 3 + x]; d2 += d * d; }
       for (int k = 0; k < 39; ++k) {
