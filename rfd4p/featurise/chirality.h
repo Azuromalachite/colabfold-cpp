@@ -10,11 +10,13 @@
 // would ask whether its four neighbours are topologically distinct, which for a backbone they
 // are not always, and would drop centres the model expects. The detector is for everything else.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
 #include <string>
 #include <array>
+#include <unordered_map>
 #include <vector>
 #include "../../featurise/jsmath.h"
 #include "cif.h"
@@ -37,6 +39,39 @@ struct Edge {
  * neighbours are topologically DISTINCT, and they are only distinct in the graph that does not
  * contain the centre joining them - with it, every neighbour is one bond from the same atom.
  */
+inline std::map<int, string> wlClasses(const cif::AtomSite& a, const vector<int>& subset,
+                                       const vector<vector<Edge>>& adj, int exclude) {
+  std::map<int, string> labels;
+  for (int u : subset) {
+    if (u == exclude) continue;
+    int degree = 0;
+    if (u >= 0 && (size_t)u < adj.size()) {
+      for (const Edge& e : adj[u]) if (e.to != exclude) ++degree;
+    }
+    labels[u] = std::to_string(a.atomicNumber[u]) + ":" + std::to_string(a.charge[u]) + ":" +
+                std::to_string((int)a.isAromatic[u]) + ":" + std::to_string(degree);
+  }
+  for (int iter = 0; iter < 6; ++iter) {
+    std::map<int, string> next;
+    for (int u : subset) {
+      if (u == exclude) continue;
+      vector<string> around;
+      if (u >= 0 && (size_t)u < adj.size()) {
+        for (const Edge& e : adj[u]) {
+          if (e.to == exclude || !labels.count(e.to)) continue;
+          around.push_back(std::to_string(e.type) + ":" + labels[e.to]);
+        }
+      }
+      std::sort(around.begin(), around.end());
+      string joined;
+      for (size_t k = 0; k < around.size(); ++k) joined += (k ? "," : "") + around[k];
+      next[u] = labels[u] + "(" + joined + ")";
+    }
+    labels = std::move(next);
+  }
+  return labels;
+}
+
 inline std::map<int, string> wlClasses(const cif::AtomSite& a, const vector<int>& subset,
                                        const std::map<int, vector<Edge>>& adj, int exclude) {
   std::map<int, string> labels;
@@ -67,7 +102,7 @@ inline std::map<int, string> wlClasses(const cif::AtomSite& a, const vector<int>
       for (size_t k = 0; k < around.size(); ++k) joined += (k ? "," : "") + around[k];
       next[u] = labels[u] + "(" + joined + ")";
     }
-    labels = next;
+    labels = std::move(next);
   }
   return labels;
 }
@@ -126,8 +161,18 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
   out.chiralType.assign(n, 0);
   out.stereogenicBondAtoms.assign(n, 0);
 
-  std::map<int, vector<Edge>> adj;
-  for (int i = 0; i < n; ++i) adj[i];
+  // Pre-index STD_POLYMER_CHIRAL_CENTERS by residue name once: O(1) lookup, zero string concatenation.
+  static const std::unordered_map<string, vector<std::pair<string, int>>> kStdChiralByRes = [] {
+    std::unordered_map<string, vector<std::pair<string, int>>> m;
+    for (const auto& [key, type] : tables::STD_POLYMER_CHIRAL_CENTERS) {
+      const size_t colon = key.find(':');
+      if (colon == string::npos) continue;
+      m[key.substr(0, colon)].emplace_back(key.substr(colon + 1), type);
+    }
+    return m;
+  }();
+
+  vector<vector<Edge>> adj(n);
   for (const cif::Bond& b : bonds) {
     if (b.type == tables::BT_COORDINATION) continue;
     adj[b.u].push_back({b.v, b.type});
@@ -135,6 +180,7 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
   }
 
   const vector<int> starts = cif::residueSegments(a);
+  vector<int> residue;
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
     const int s = starts[r], e = starts[r + 1];
     const string& resName = a.resName[s];
@@ -145,21 +191,22 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
 
     const bool atomized = atomize.empty() ? !a.isPolymer[s] : atomize[s] != 0;
     if (!atomized) {
-      bool any = false;
-      for (int i = s; i < e; ++i) {
-        auto it = tables::STD_POLYMER_CHIRAL_CENTERS.find(resName + ":" + a.atomName[i]);
-        if (it != tables::STD_POLYMER_CHIRAL_CENTERS.end()) { out.chiralType[i] = it->second; any = true; }
+      const auto rit = kStdChiralByRes.find(resName);
+      if (rit != kStdChiralByRes.end()) {
+        const auto& entries = rit->second;
+        for (int i = s; i < e; ++i) {
+          const string& an = a.atomName[i];
+          for (const auto& [want, type] : entries) {
+            if (an == want) { out.chiralType[i] = type; break; }
+          }
+        }
+        // The reference `continue`s whenever the residue IS in the table, found centres or not.
+        continue;
       }
-      // The reference `continue`s whenever the residue IS in the table, found centres or not.
-      bool known = false;
-      for (const auto& [key, type] : tables::STD_POLYMER_CHIRAL_CENTERS) {
-        if (key.rfind(resName + ":", 0) == 0) { known = true; break; }
-      }
-      (void)any;
-      if (known) continue;
     }
 
-    vector<int> residue;
+    residue.clear();
+    residue.reserve((size_t)(e - s));
     for (int i = s; i < e; ++i) residue.push_back(i);
 
     for (int c : residue) {
@@ -230,6 +277,19 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
 
     // A double bond is stereogenic when each end has one or two neighbours and, where it has
     // two, they are topologically different - otherwise there is nothing for the sides to be.
+    bool hasDoubleCand = false;
+    for (int u : residue) {
+      if (a.isAromatic[u]) continue;
+      for (const Edge& edge : adj[u]) {
+        const int v = edge.to;
+        if (v > u && v >= s && v < e && edge.type == tables::BT_DOUBLE && !a.isAromatic[v]) {
+          hasDoubleCand = true;
+          break;
+        }
+      }
+      if (hasDoubleCand) break;
+    }
+    if (!hasDoubleCand) continue;
     const std::map<int, string> wlFull = wlClasses(a, residue, adj, -1);
     for (int u : residue) {
       for (const Edge& edge : adj[u]) {

@@ -860,8 +860,7 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
  * given (`--ccd=`), else from RCSB through the shared cache (cpp/featurise/ccd.h). A component
  * that cannot be had is a refusal, never a structure prepared without it.
  */
-inline vector<cif::Block> ccdBlocksForRawStructure(const string& text, const string& ccdFile) {
-  const cif::Block b = bcif::parseStructure(text);
+inline vector<cif::Block> ccdBlocksForRawBlock(const cif::Block& b, const string& ccdFile) {
   // Check structures before fetching components. A bare list of component IDs is also
   // accepted here for dictionary lookup and has no atom rows to prepare.
   if (col(b, "atom_site", "label_atom_id") || col(b, "atom_site", "auth_atom_id"))
@@ -895,6 +894,10 @@ inline vector<cif::Block> ccdBlocksForRawStructure(const string& text, const str
            " for " + list + " from RCSB, which preparing this structure needs");
   }
   return blocks;
+}
+
+inline vector<cif::Block> ccdBlocksForRawStructure(const string& text, const string& ccdFile) {
+  return ccdBlocksForRawBlock(bcif::parseStructure(text), ccdFile);
 }
 
 }  // namespace fresh

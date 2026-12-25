@@ -13,7 +13,14 @@
 #include "cif.h"
 #include "bcif.h"
 #include "fresh.h"
+#include <algorithm>
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
 #include <type_traits>
+#include <unordered_map>
 
 namespace rfd4p {
 namespace atoms {
@@ -357,11 +364,20 @@ inline void mergeCcdIntoBlock(cif::Block& block, const vector<cif::Block>& ccdBl
  * it is a RAW structure and is prepared as upstream prepares one (fresh.h) before it is read, its
  * non-standard components completed from `ccdBlocks`.
  */
-inline AtomArray fromCif(const string& text, bool asAnnotatedCif = true, const vector<cif::Block>& ccdBlocks = {}) {
+inline AtomArray fromBlock(const cif::Block& rawBlock, bool asAnnotatedCif = true, const vector<cif::Block>& ccdBlocks = {}) {
+  cif::Block ownedBlock;
+  const cif::Block* blockPtr = &rawBlock;
+  if (!asAnnotatedCif) {
+    ownedBlock = fresh::prepareFreshBlock(rawBlock, ccdBlocks);
+    mergeCcdIntoBlock(ownedBlock, ccdBlocks);
+    blockPtr = &ownedBlock;
+  } else if (!ccdBlocks.empty()) {
+    ownedBlock = rawBlock;
+    mergeCcdIntoBlock(ownedBlock, ccdBlocks);
+    blockPtr = &ownedBlock;
+  }
+  const cif::Block& block = *blockPtr;
   AtomArray a;
-  cif::Block block = bcif::parseStructure(text);
-  if (!asAnnotatedCif) block = fresh::prepareFreshBlock(block, ccdBlocks);
-  mergeCcdIntoBlock(block, ccdBlocks);
   a.site = cif::readAtomSite(block);
   cif::deriveChemistry(a.site, block);
   a.ann = cif::readAnnotations(a.site, block, a.site.selected);
@@ -401,6 +417,10 @@ inline AtomArray fromCif(const string& text, bool asAnnotatedCif = true, const v
   a.ids = cif::computeIds(a.site, a.bonds);
   a.stereo = chirality::annotate(a.site, a.bonds, a.ann, {});
   return a;
+}
+
+inline AtomArray fromCif(const string& text, bool asAnnotatedCif = true, const vector<cif::Block>& ccdBlocks = {}) {
+  return fromBlock(bcif::parseStructure(text), asAnnotatedCif, ccdBlocks);
 }
 
 /**
@@ -1675,15 +1695,52 @@ inline const std::map<string, int>& atom37KeyToSlot() {
  * carbon the slot some amino acid happens to use for that name.
  */
 inline vector<int> buildAtom37Slots(const AtomArray& a) {
+  static const std::unordered_map<string, std::unordered_map<string, int>> kByRes = [] {
+    std::unordered_map<string, std::unordered_map<string, int>> m;
+    for (size_t t = 0; t < tables::TOKENS.size(); ++t) {
+      const string res = tables::TOKENS[t];
+      if (res == "<M>" || !localLatentResidues().count(res)) continue;
+      auto& resMap = m[res];
+      const bool isStdAa = tables::STANDARD_AA.count(res) > 0;
+      auto* unkMap = isStdAa ? &m["UNK"] : nullptr;
+      for (int slot = 0; slot < 37; ++slot) {
+        string atom = tables::TOKEN_ATOMS[t][slot];
+        while (!atom.empty() && std::isspace((unsigned char)atom.front())) atom.erase(atom.begin());
+        while (!atom.empty() && std::isspace((unsigned char)atom.back())) atom.pop_back();
+        if (atom.empty()) continue;
+        resMap.emplace(atom, slot);
+        if (unkMap) unkMap->emplace(atom, slot);
+      }
+    }
+    return m;
+  }();
   const size_t n = a.n();
   vector<int> slots(n, -1);
+  const bool hasAtomize = a.atomize.size() == n;
+  const string* lastRes = nullptr;
+  const std::unordered_map<string, int>* lastMap = nullptr;
+  string trimmed;
   for (size_t i = 0; i < n; ++i) {
-    if (a.atomize.size() == n && a.atomize[i]) { slots[i] = 1; continue; }
-    string atom = a.site.atomName[i];
-    while (!atom.empty() && std::isspace((unsigned char)atom.front())) atom.erase(atom.begin());
-    while (!atom.empty() && std::isspace((unsigned char)atom.back())) atom.pop_back();
-    auto it = atom37KeyToSlot().find(a.site.resName[i] + "|" + atom);
-    if (it != atom37KeyToSlot().end()) slots[i] = it->second;
+    if (hasAtomize && a.atomize[i]) { slots[i] = 1; continue; }
+    const string& res = a.site.resName[i];
+    if (!lastRes || *lastRes != res) {
+      const auto rit = kByRes.find(res);
+      lastRes = &res;
+      lastMap = (rit != kByRes.end()) ? &rit->second : nullptr;
+    }
+    if (!lastMap) continue;
+    const string& raw = a.site.atomName[i];
+    size_t lo = 0, hi = raw.size();
+    while (lo < hi && std::isspace((unsigned char)raw[lo])) ++lo;
+    while (hi > lo && std::isspace((unsigned char)raw[hi - 1])) --hi;
+    if (lo == 0 && hi == raw.size()) {
+      const auto it = lastMap->find(raw);
+      if (it != lastMap->end()) slots[i] = it->second;
+    } else {
+      trimmed.assign(raw, lo, hi - lo);
+      const auto it = lastMap->find(trimmed);
+      if (it != lastMap->end()) slots[i] = it->second;
+    }
   }
   return slots;
 }
@@ -1721,26 +1778,118 @@ inline vector<int16_t> computeTokenPathLengths(const vector<int>& tok1, const ve
   for (const int v : tok2) maxNode = std::max(maxNode, v);
   for (const int v : sources) maxNode = std::max(maxNode, v);
   const size_t nNodes = (size_t)maxNode + 1;
-  vector<vector<int>> adj(nNodes);
+
+  // Compact CSR adjacency: one flat array, zero per-node heap allocations.
+  vector<int> head(nNodes + 1, 0);
   for (size_t i = 0; i < tok1.size(); ++i) {
-    adj[tok1[i]].push_back(tok2[i]);
-    adj[tok2[i]].push_back(tok1[i]);
+    ++head[(size_t)tok1[i] + 1];
+    ++head[(size_t)tok2[i] + 1];
   }
-  vector<int> d(nNodes), queue(nNodes);
+  for (size_t u = 0; u < nNodes; ++u) head[u + 1] += head[u];
+  vector<int> adj((size_t)head[nNodes]);
+  {
+    vector<int> cur(head.begin(), head.begin() + (ptrdiff_t)nNodes);
+    for (size_t i = 0; i < tok1.size(); ++i) {
+      const int u = tok1[i], v = tok2[i];
+      adj[(size_t)cur[(size_t)u]++] = v;
+      adj[(size_t)cur[(size_t)v]++] = u;
+    }
+  }
+
+  // Linked list mapping each graph node to every source index sitting at that node (handles duplicate sources).
+  vector<int> srcHead(nNodes, -1), srcNext(nSources, -1);
   for (size_t s = 0; s < nSources; ++s) {
-    std::fill(d.begin(), d.end(), -1);
-    d[sources[s]] = 0;
-    size_t head = 0, tail = 0;
-    queue[tail++] = sources[s];
-    while (head < tail) {
-      const int u = queue[head++];
-      for (const int v : adj[u]) {
-        if (d[v] == -1) { d[v] = d[u] + 1; queue[tail++] = v; }
+    const int u = sources[s];
+    srcNext[s] = srcHead[(size_t)u];
+    srcHead[(size_t)u] = (int)s;
+  }
+
+  // O(V + E) connected components: any distinct pair in the same component with shortest path > cutoff
+  // gets (cutoff + 1), while different components stay 0. This lets each source run a depth-capped BFS!
+  vector<int> compId(nNodes, -1), queue(nNodes);
+  int nComps = 0;
+  for (size_t s = 0; s < nSources; ++s) {
+    const int root = sources[s];
+    if (compId[(size_t)root] != -1) continue;
+    const int cid = nComps++;
+    compId[(size_t)root] = cid;
+    size_t qh = 0, qt = 0;
+    queue[qt++] = root;
+    while (qh < qt) {
+      const int u = queue[qh++];
+      const int e0 = head[(size_t)u], e1 = head[(size_t)u + 1];
+      for (int e = e0; e < e1; ++e) {
+        const int v = adj[(size_t)e];
+        if (compId[(size_t)v] == -1) { compId[(size_t)v] = cid; queue[qt++] = v; }
       }
     }
-    for (size_t t = 0; t < nSources; ++t) {
-      const int dv = d[sources[t]];
-      if (dv > 0) dist[s * nSources + t] = (int16_t)(dv > cutoff ? cutoff + 1 : dv);
+  }
+
+  vector<vector<int>> compSources((size_t)nComps);
+  for (size_t s = 0; s < nSources; ++s) compSources[(size_t)compId[(size_t)sources[s]]].push_back((int)s);
+
+  const int16_t farVal = (int16_t)(cutoff + 1);
+  vector<int16_t> compTmpl;
+  for (int cid = 0; cid < nComps; ++cid) {
+    const auto& cs = compSources[(size_t)cid];
+    if (cs.size() <= 1) continue;
+    if (cs.size() >= 4) {
+      compTmpl.assign(nSources, 0);
+      for (int t : cs) compTmpl[(size_t)t] = farVal;
+      for (int s : cs) {
+        int16_t* row = dist.data() + (size_t)s * nSources;
+        std::memcpy(row, compTmpl.data(), nSources * sizeof(int16_t));
+        for (int t = srcHead[(size_t)sources[(size_t)s]]; t != -1; t = srcNext[(size_t)t]) row[(size_t)t] = 0;
+      }
+    } else {
+      for (int s : cs) {
+        int16_t* row = dist.data() + (size_t)s * nSources;
+        const int u0 = sources[(size_t)s];
+        for (int t : cs) {
+          if (sources[(size_t)t] != u0) row[(size_t)t] = farVal;
+        }
+      }
+    }
+  }
+
+  if (cutoff <= 0) return dist;
+
+  // Depth-capped timestamped BFS from each source (zero O(V) clears per source).
+  vector<uint32_t> visStamp(nNodes, 0);
+  vector<int> depth(nNodes, 0);
+  uint32_t stamp = 0;
+  for (int cid = 0; cid < nComps; ++cid) {
+    const auto& cs = compSources[(size_t)cid];
+    if (cs.size() <= 1) continue;
+    for (const int s : cs) {
+      if (++stamp == 0) {
+        std::fill(visStamp.begin(), visStamp.end(), 0);
+        stamp = 1;
+      }
+      const int root = sources[(size_t)s];
+      int16_t* row = dist.data() + (size_t)s * nSources;
+      visStamp[(size_t)root] = stamp;
+      depth[(size_t)root] = 0;
+      size_t qh = 0, qt = 0;
+      queue[qt++] = root;
+      while (qh < qt) {
+        const int u = queue[qh++];
+        const int du = depth[(size_t)u];
+        if (du >= cutoff) continue;
+        const int nd = du + 1;
+        const int e0 = head[(size_t)u], e1 = head[(size_t)u + 1];
+        for (int e = e0; e < e1; ++e) {
+          const int v = adj[(size_t)e];
+          if (visStamp[(size_t)v] != stamp) {
+            visStamp[(size_t)v] = stamp;
+            depth[(size_t)v] = nd;
+            queue[qt++] = v;
+            for (int t = srcHead[(size_t)v]; t != -1; t = srcNext[(size_t)t]) {
+              row[(size_t)t] = (int16_t)nd;
+            }
+          }
+        }
+      }
     }
   }
   return dist;
@@ -1825,6 +1974,11 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
   }
 
   vector<int> edgeTok1, edgeTok2, edgeBt, edgeAtom1, edgeAtom2;
+  edgeTok1.reserve(a.bonds.size());
+  edgeTok2.reserve(a.bonds.size());
+  edgeBt.reserve(a.bonds.size());
+  edgeAtom1.reserve(a.bonds.size());
+  edgeAtom2.reserve(a.bonds.size());
   for (const cif::Bond& b : a.bonds) {
     if (!isDirectAtom[b.u] || !isDirectAtom[b.v]) continue;
     const int t1 = atomToToken[b.u], t2 = atomToToken[b.v];
@@ -1833,26 +1987,40 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     edgeAtom1.push_back(b.u); edgeAtom2.push_back(b.v);
   }
 
-  const int16_t SENTINEL = 32767;
-  vector<uint8_t> dMask(nDirect * nDirect, 0), dArom(nDirect * nDirect, 0);
-  vector<int16_t> work(nDirect * nDirect, SENTINEL);
+  const bool allDirect = (nDirect == nTotal);
+  vector<uint8_t> dMaskBuf, dAromBuf;
+  vector<int16_t> dOrderBuf;
+  vector<int8_t> dCanonBuf;
+  uint8_t* dMaskPtr = out.bondMask.data();
+  uint8_t* dAromPtr = out.isAromatic.data();
+  int16_t* dOrderPtr = out.bondOrder.data();
+  int8_t* dCanonPtr = out.canonical.data();
+  if (!allDirect) {
+    dMaskBuf.assign(nDirect * nDirect, 0);
+    dAromBuf.assign(nDirect * nDirect, 0);
+    dOrderBuf.assign(nDirect * nDirect, 0);
+    dCanonBuf.assign(nDirect * nDirect, 0);
+    dMaskPtr = dMaskBuf.data();
+    dAromPtr = dAromBuf.data();
+    dOrderPtr = dOrderBuf.data();
+    dCanonPtr = dCanonBuf.data();
+  }
   for (size_t e = 0; e < edgeTok1.size(); ++e) {
     const int t1 = edgeTok1[e], t2 = edgeTok2[e];
     const int16_t ord = (int16_t)bondTypeToOrder(edgeBt[e]);
-    dMask[t1 * nDirect + t2] = dMask[t2 * nDirect + t1] = 1;
-    work[t1 * nDirect + t2] = std::min(work[t1 * nDirect + t2], ord);
-    work[t2 * nDirect + t1] = std::min(work[t2 * nDirect + t1], ord);
+    const size_t idx12 = (size_t)t1 * nDirect + (size_t)t2;
+    const size_t idx21 = (size_t)t2 * nDirect + (size_t)t1;
+    dMaskPtr[idx12] = dMaskPtr[idx21] = 1;
+    if (dOrderPtr[idx12] == 0 || ord < dOrderPtr[idx12]) dOrderPtr[idx12] = ord;
+    if (dOrderPtr[idx21] == 0 || ord < dOrderPtr[idx21]) dOrderPtr[idx21] = ord;
     if (bondTypeIsAromatic(edgeBt[e])) {
-      dArom[t1 * nDirect + t2] = dArom[t2 * nDirect + t1] = 1;
+      dAromPtr[idx12] = dAromPtr[idx21] = 1;
     }
-  }
-  vector<int16_t> dOrder(nDirect * nDirect, 0);
-  for (size_t i = 0; i < dOrder.size(); ++i) dOrder[i] = work[i] < SENTINEL ? work[i] : 0;
-  for (size_t t = 0; t < nDirect; ++t) {
-    dMask[t * nDirect + t] = 0; dOrder[t * nDirect + t] = 0; dArom[t * nDirect + t] = 0;
   }
 
   vector<int> directTokStarts, directTokGroups;
+  directTokStarts.reserve(nDirect);
+  directTokGroups.reserve(nDirect);
   for (size_t t = 0; t < nTotal; ++t) {
     if (isTokWithSrc[t]) continue;
     directTokStarts.push_back(tokenBounds[t]);
@@ -1886,8 +2054,8 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
                                  a.site.atomName[i] == p.second || standsIn[i]};
   };
 
-  vector<int8_t> dCanonical(nDirect * nDirect, 0);
-  vector<uint8_t> suppress(nDirect * nDirect, 0);
+  vector<std::pair<int, int>> suppressedEdges;
+  suppressedEdges.reserve(edgeTok1.size());
   for (size_t e = 0; e < edgeTok1.size(); ++e) {
     const int a1 = edgeAtom1[e], a2 = edgeAtom2[e];
     const int t1 = edgeTok1[e], t2 = edgeTok2[e];
@@ -1903,28 +2071,39 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
       rev = !tok1Upstream;
     }
     auto direct = [&](int up, int dn) {
-      dCanonical[dn * nDirect + up] = 1;
-      dCanonical[up * nDirect + dn] = -1;
-      suppress[up * nDirect + dn] = 1;
-      suppress[dn * nDirect + up] = 1;
+      dCanonPtr[(size_t)dn * nDirect + (size_t)up] = 1;
+      dCanonPtr[(size_t)up * nDirect + (size_t)dn] = -1;
+      suppressedEdges.emplace_back(up, dn);
     };
     if (fwd) direct(t1, t2);
     if (rev) direct(t2, t1);
   }
 
-  for (size_t i = 0; i < nDirect; ++i) {
-    for (size_t j = 0; j < nDirect; ++j) {
-      const size_t idx = i * nDirect + j;
-      const bool polyPoly = isPoly[i] && isPoly[j];
-      const bool sameGroup = directTokGroups[i] == directTokGroups[j];
-      if (!(polyPoly && sameGroup && dMask[idx] == 1)) dCanonical[idx] = 0;
-      if ((suppress[idx] == 1 && polyPoly) || !sameGroup) {
-        dMask[idx] = 0; dOrder[idx] = 0; dArom[idx] = 0;
-      }
+  // Only pairs touched by an edge can have non-zero entries; apply group/polymer filtering in O(E).
+  for (size_t e = 0; e < edgeTok1.size(); ++e) {
+    const int t1 = edgeTok1[e], t2 = edgeTok2[e];
+    const bool polyPoly = isPoly[(size_t)t1] && isPoly[(size_t)t2];
+    const bool sameGroup = directTokGroups[(size_t)t1] == directTokGroups[(size_t)t2];
+    const size_t idx12 = (size_t)t1 * nDirect + (size_t)t2;
+    const size_t idx21 = (size_t)t2 * nDirect + (size_t)t1;
+    if (!(polyPoly && sameGroup && dMaskPtr[idx12] == 1)) dCanonPtr[idx12] = 0;
+    if (!(polyPoly && sameGroup && dMaskPtr[idx21] == 1)) dCanonPtr[idx21] = 0;
+    if (!sameGroup) {
+      dMaskPtr[idx12] = 0; dOrderPtr[idx12] = 0; dAromPtr[idx12] = 0;
+      dMaskPtr[idx21] = 0; dOrderPtr[idx21] = 0; dAromPtr[idx21] = 0;
+    }
+  }
+  for (const auto& [up, dn] : suppressedEdges) {
+    if (isPoly[(size_t)up] && isPoly[(size_t)dn]) {
+      const size_t idx12 = (size_t)up * nDirect + (size_t)dn;
+      const size_t idx21 = (size_t)dn * nDirect + (size_t)up;
+      dMaskPtr[idx12] = 0; dOrderPtr[idx12] = 0; dAromPtr[idx12] = 0;
+      dMaskPtr[idx21] = 0; dOrderPtr[idx21] = 0; dAromPtr[idx21] = 0;
     }
   }
 
   vector<int> pathTok1 = edgeTok1, pathTok2 = edgeTok2, sources;
+  sources.reserve(nDirect);
   for (size_t t = 0; t < nDirect; ++t) sources.push_back((int)t);
 
   if (fillResIdGaps) {
@@ -1946,31 +2125,25 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     };
     for (const cif::Bond& b : a.bonds) unionComp(atomToRes[b.u], atomToRes[b.v]);
 
-    vector<int> resGroups(nRes), resIds(nRes);
-    vector<string> resChainIids(nRes);
-    vector<uint8_t> resIsPoly(nRes);
+    vector<int> resIds(nRes);
+    std::map<int, std::map<string, vector<int>>> grpChainMembers;
     for (size_t r = 0; r < nRes; ++r) {
       const int s = resStarts[r];
-      resGroups[r] = idxGrp[s];
-      resChainIids[r] = a.ids.chainIid[s];
       resIds[r] = a.site.resId[s];
-      resIsPoly[r] = a.site.isPolymer[s];
+      if (a.site.isPolymer[s]) grpChainMembers[idxGrp[s]][a.ids.chainIid[s]].push_back((int)r);
     }
     vector<int> allTok1, allTok2;
+    allTok1.reserve(a.bonds.size());
+    allTok2.reserve(a.bonds.size());
     for (const cif::Bond& b : a.bonds) {
       const int t1 = atomToToken[b.u], t2 = atomToToken[b.v];
       if (t1 != t2) { allTok1.push_back(t1); allTok2.push_back(t2); }
     }
     int nextVirtual = (int)nTotal;
-    std::set<int> uniqueGroups(resGroups.begin(), resGroups.end());
-    for (const int grp : uniqueGroups) {
-      std::set<string> uniqueChains;
-      for (size_t r = 0; r < nRes; ++r) if (resGroups[r] == grp) uniqueChains.insert(resChainIids[r]);
-      for (const string& cid : uniqueChains) {
-        vector<int> members;
-        for (size_t r = 0; r < nRes; ++r) {
-          if (resIsPoly[r] && resGroups[r] == grp && resChainIids[r] == cid) members.push_back((int)r);
-        }
+    for (auto& [grp, chainMap] : grpChainMembers) {
+      (void)grp;
+      for (auto& [cid, members] : chainMap) {
+        (void)cid;
         std::stable_sort(members.begin(), members.end(),
                          [&](int x, int y) { return resIds[x] < resIds[y]; });
         for (size_t m = 0; m + 1 < members.size(); ++m) {
@@ -2005,25 +2178,41 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
         }
       }
     }
-    pathTok1 = allTok1;
-    pathTok2 = allTok2;
+    pathTok1 = std::move(allTok1);
+    pathTok2 = std::move(allTok2);
     sources.clear();
     for (size_t t = 0; t < nTotal; ++t) if (!isTokWithSrc[t]) sources.push_back((int)t);
   }
 
   vector<int16_t> dPath = computeTokenPathLengths(pathTok1, pathTok2, sources, pathLengthCutoff);
-  for (size_t i = 0; i < nDirect; ++i) {
-    for (size_t j = 0; j < nDirect; ++j) {
-      if (i == j || directTokGroups[i] != directTokGroups[j]) dPath[i * nDirect + j] = 0;
+  bool multiGroups = false;
+  if (nDirect > 1) {
+    const int g0 = directTokGroups[0];
+    for (size_t i = 1; i < nDirect; ++i) {
+      if (directTokGroups[i] != g0) { multiGroups = true; break; }
+    }
+  }
+  if (multiGroups) {
+    for (size_t i = 0; i < nDirect; ++i) {
+      const int gi = directTokGroups[i];
+      int16_t* row = dPath.data() + i * nDirect;
+      for (size_t j = 0; j < nDirect; ++j) {
+        if (i == j || gi != directTokGroups[j]) row[j] = 0;
+      }
     }
   }
 
+  if (allDirect) {
+    out.pathLength = std::move(dPath);
+    return out;
+  }
   for (size_t i = 0; i < nDirect; ++i) {
-    for (size_t j = 0; j < nDirect; ++j) {
-      const size_t s = i * nDirect + j, d = i * nTotal + j;
-      out.bondMask[d] = dMask[s]; out.bondOrder[d] = dOrder[s];
-      out.isAromatic[d] = dArom[s]; out.pathLength[d] = dPath[s]; out.canonical[d] = dCanonical[s];
-    }
+    const size_t s = i * nDirect, d = i * nTotal;
+    std::memcpy(out.bondMask.data() + d, dMaskPtr + s, nDirect * sizeof(uint8_t));
+    std::memcpy(out.bondOrder.data() + d, dOrderPtr + s, nDirect * sizeof(int16_t));
+    std::memcpy(out.isAromatic.data() + d, dAromPtr + s, nDirect * sizeof(uint8_t));
+    std::memcpy(out.pathLength.data() + d, dPath.data() + s, nDirect * sizeof(int16_t));
+    std::memcpy(out.canonical.data() + d, dCanonPtr + s, nDirect * sizeof(int8_t));
   }
   std::set<int> borrowerGroups;
   for (const int t : toksWithSrc) borrowerGroups.insert(tokGroups[t]);
@@ -2034,10 +2223,10 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     }
     for (size_t i = 0; i < grpToks.size(); ++i) {
       for (size_t j = 0; j < grpToks.size(); ++j) {
-        const size_t d = (size_t)grpToks[i] * nTotal + grpToks[j];
-        const size_t s = (size_t)grpSrcs[i] * nDirect + grpSrcs[j];
-        out.bondMask[d] = dMask[s]; out.bondOrder[d] = dOrder[s];
-        out.isAromatic[d] = dArom[s]; out.pathLength[d] = dPath[s]; out.canonical[d] = dCanonical[s];
+        const size_t d = (size_t)grpToks[i] * nTotal + (size_t)grpToks[j];
+        const size_t s = (size_t)grpSrcs[i] * nDirect + (size_t)grpSrcs[j];
+        out.bondMask[d] = dMaskPtr[s]; out.bondOrder[d] = dOrderPtr[s];
+        out.isAromatic[d] = dAromPtr[s]; out.pathLength[d] = dPath[s]; out.canonical[d] = dCanonPtr[s];
       }
     }
   }
