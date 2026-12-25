@@ -13,6 +13,24 @@ int main() {
     assert(std::isfinite(got));
     if (ref > 0.0) assert(std::fabs(got - ref) <= 1e-12 * ref + 1e-320);
   }
+  // Negative x in (-1, -0.0] previously did signed (hx - 0x3FF00000) underflow UB in fdlibm atan2().
+  const double ys[] = {-INFINITY, -1e20, -1.0, -0.5, -1e-308, -0.0, 0.0, 1e-308, 0.5, 1.0, 1e20, INFINITY};
+  const double xs[] = {-INFINITY, -1e20, -2.0, -1.0, -0.999999, -0.5, -1e-308, -0.0, 0.0, 1e-308, 0.5, 1.0, 2.0, INFINITY};
+  for (double y : ys) {
+    for (double x : xs) {
+      volatile double vy = y, vx = x;
+      double got = lf::jsmath::atan2(vy, vx);
+      double ref = std::atan2((double)vy, (double)vx);
+      assert(std::isfinite(got) == std::isfinite(ref));
+      assert(std::signbit(got) == std::signbit(ref));
+      if (std::isfinite(ref)) assert(std::fabs(got - ref) <= 1e-14);
+    }
+  }
+  {
+    volatile double vn = NAN, vx = -0.5;
+    assert(std::isnan(lf::jsmath::atan2(vn, vx)));
+    assert(std::isnan(lf::jsmath::atan2(vx, vn)));
+  }
   std::printf("jsmath_ub_test: ok\n");
   return 0;
 }
