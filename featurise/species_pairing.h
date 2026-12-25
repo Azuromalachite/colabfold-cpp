@@ -25,11 +25,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -37,14 +39,18 @@
 #include <thread>
 #include <vector>
 
-#ifndef LF_PAIRING_X86_AVX2
-#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#if defined(__CUDACC__)
+#undef LF_PAIRING_X86_AVX2
+#define LF_PAIRING_X86_AVX2 0
+#elif !defined(LF_PAIRING_X86_AVX2)
+#if defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_PAIRING_X86_AVX2 1
 #else
 #define LF_PAIRING_X86_AVX2 0
 #endif
 #endif
-#if LF_PAIRING_X86_AVX2
+#if LF_PAIRING_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
 
@@ -196,6 +202,86 @@ struct CompactRow {
 // on the 22 non-alias characters, HHblits codes are a bijection with aligned characters, so kept
 // non-alias rows compare directly against flat `codes`. Rows containing any alias character
 // ('B','Z','U','J','O') store their exact aligned bytes in `aliasPool`.
+#if LF_PAIRING_X86_AVX2
+__attribute__((target("avx2")))
+inline size_t decodeStdChunkAvx2(const char* src, size_t len, char* aDst, uint8_t* cDst) {
+  // Exact HHblits codes for standard non-aliased uppercase A..Z ('A'..'Z' except B/J/O/U/Z) and '-'.
+  // Standard non-aliased uppercase letters have PARSE_LUT in 0..20 (A=0,C=1,D=2,E=3,F=4,G=5,H=6,I=7,K=8,L=9,M=10,N=11,P=12,Q=13,R=14,S=15,T=16,V=17,W=18,Y=19,X=20)
+  // Aliased letters B(1), J(9), O(14), U(20), Z(25) are marked -1 so any block containing them falls back cleanly.
+  const __m256i vLutLo = _mm256_setr_epi8(
+      0, -1, 1, 2, 3, 4, 5, 6, 7, -1, 8, 9, 10, 11, -1, 12,
+      0, -1, 1, 2, 3, 4, 5, 6, 7, -1, 8, 9, 10, 11, -1, 12);
+  const __m256i vLutHi = _mm256_setr_epi8(
+      13, 14, 15, 16, -1, 17, 18, 20, 19, -1, -1, -1, -1, -1, -1, -1,
+      13, 14, 15, 16, -1, 17, 18, 20, 19, -1, -1, -1, -1, -1, -1, -1);
+  const __m256i vA = _mm256_set1_epi8('A');
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i vGap = _mm256_set1_epi8(21);
+  const __m256i v16 = _mm256_set1_epi8(16);
+  size_t i = 0;
+  for (; i + 32 <= len; i += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    if (_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash)) != -1) break;
+    const __m256i idx = _mm256_sub_epi8(v, vA);
+    const __m256i isHi = _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(15));
+    const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
+    const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
+    const __m256i aaRes = _mm256_blendv_epi8(loRes, hiRes, isHi);
+    const __m256i res = _mm256_blendv_epi8(aaRes, vGap, isDash);
+    // Any aliased letter (B/J/O/U/Z) produces -1 (sign bit set) -> stop fast path and let scalar handle it.
+    if (_mm256_movemask_epi8(res) != 0) break;
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(aDst + i), v);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(cDst + i), res);
+  }
+  return i;
+}
+#endif
+
+// Exception-safe RAII parallel loop helper (mirrors msa.h detail::parallelFor; zero raw std::thread leaks).
+template <class Fn>
+inline void pairingParallelFor(size_t total, size_t grain, Fn&& fn) {
+  if (total == 0) return;
+  if (grain == 0) grain = 1;
+  const unsigned hw = std::thread::hardware_concurrency();
+  const size_t maxW = std::min<size_t>(hw > 0 ? hw : 1, 16);
+  const size_t chunks = (total + grain - 1) / grain;
+  const size_t workers = std::min(maxW, chunks);
+  if (workers <= 1) {
+    fn(0, total);
+    return;
+  }
+  std::atomic<size_t> next{0};
+  std::mutex errMu;
+  std::exception_ptr err;
+  std::vector<std::thread> threads;
+  threads.reserve(workers - 1);
+  struct JoinGuard {
+    std::vector<std::thread>& ts;
+    ~JoinGuard() { for (auto& t : ts) if (t.joinable()) t.join(); }
+  } guard{threads};
+  auto runWorker = [&]() {
+    try {
+      while (true) {
+        const size_t lo = next.fetch_add(grain, std::memory_order_relaxed);
+        if (lo >= total) break;
+        const size_t hi = std::min(total, lo + grain);
+        fn(lo, hi);
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lk(errMu);
+      if (!err) err = std::current_exception();
+    }
+  };
+  for (size_t w = 1; w < workers; ++w) threads.emplace_back(runWorker);
+  runWorker();
+  for (auto& t : threads) if (t.joinable()) t.join();
+  if (err) std::rethrow_exception(err);
+}
+
 struct BijectiveAlignedSet {
   struct Slot {
     uint64_t hash = 0;
@@ -478,15 +564,40 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       }
       char* aDst = alignedBuf.data();
       uint8_t* cDst = codeBuf.data();
+      uint32_t i = 0;
       int8_t flags = 0;
       const int8_t* lut = detail::PARSE_LUT.data();
-      for (uint32_t i = 0; i < txtLen; ++i) {
-        const char ch = txtPtr[i];
-        const int8_t v = lut[(unsigned char)ch];
-        if (v == -2) continue;
-        *aDst++ = ch;
-        *cDst++ = (uint8_t)(v & 31);
-        flags |= v;
+#if LF_PAIRING_X86_AVX2
+      if (useAvx2 && txtLen >= 32) {
+        while (i < txtLen) {
+          if (txtLen - i >= 32) {
+            const size_t done = detail::decodeStdChunkAvx2(txtPtr + i, txtLen - i, aDst, cDst);
+            i += (uint32_t)done;
+            aDst += done;
+            cDst += done;
+            if (i >= txtLen) break;
+          }
+          const uint32_t stop = std::min<uint32_t>(txtLen, i + 32);
+          while (i < stop) {
+            const char ch = txtPtr[i++];
+            const int8_t v = lut[(unsigned char)ch];
+            if (v == -2) continue;
+            *aDst++ = ch;
+            *cDst++ = (uint8_t)(v & 31);
+            flags |= v;
+          }
+        }
+      } else
+#endif
+      {
+        for (; i < txtLen; ++i) {
+          const char ch = txtPtr[i];
+          const int8_t v = lut[(unsigned char)ch];
+          if (v == -2) continue;
+          *aDst++ = ch;
+          *cDst++ = (uint8_t)(v & 31);
+          flags |= v;
+        }
       }
       const size_t alignedLen = (size_t)(aDst - alignedBuf.data());
       const uint8_t hasAlias = (flags & 32) ? 1 : 0;
@@ -586,21 +697,15 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
   const unsigned hw = std::thread::hardware_concurrency();
   if (totalInputBytes >= 262144 && hw > 1) {
     std::vector<std::exception_ptr> errs(chains);
-    const size_t workers = std::min<size_t>(chains, hw);
-    std::vector<std::thread> ts;
-    ts.reserve(workers);
-    for (size_t w = 0; w < workers; ++w) {
-      ts.emplace_back([&, w, workers]() {
-        for (size_t c = w; c < chains; c += workers) {
-          try {
-            parseChain(c);
-          } catch (...) {
-            errs[c] = std::current_exception();
-          }
+    detail::pairingParallelFor(chains, 1, [&](size_t lo, size_t hi) {
+      for (size_t c = lo; c < hi; ++c) {
+        try {
+          parseChain(c);
+        } catch (...) {
+          errs[c] = std::current_exception();
         }
-      });
-    }
-    for (auto& t : ts) t.join();
+      }
+    });
     for (size_t c = 0; c < chains; ++c) if (errs[c]) std::rethrow_exception(errs[c]);
   } else {
     for (size_t c = 0; c < chains; ++c) parseChain(c);
@@ -698,15 +803,9 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     }
   };
   if (totalInputBytes >= 262144 && hw > 1) {
-    const size_t workers = std::min<size_t>(chains, hw);
-    std::vector<std::thread> ts;
-    ts.reserve(workers);
-    for (size_t w = 0; w < workers; ++w) {
-      ts.emplace_back([&, w, workers]() {
-        for (size_t c = w; c < chains; c += workers) buildAndSortChain(c);
-      });
-    }
-    for (auto& t : ts) t.join();
+    detail::pairingParallelFor(chains, 1, [&](size_t lo, size_t hi) {
+      for (size_t c = lo; c < hi; ++c) buildAndSortChain(c);
+    });
   } else {
     for (size_t c = 0; c < chains; ++c) buildAndSortChain(c);
   }
@@ -869,15 +968,9 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     }
   };
   if (totalInputBytes >= 262144 && hw > 1) {
-    const size_t workers = std::min<size_t>(chains, hw);
-    std::vector<std::thread> ts;
-    ts.reserve(workers);
-    for (size_t w = 0; w < workers; ++w) {
-      ts.emplace_back([&, w, workers]() {
-        for (size_t c = w; c < chains; c += workers) emitChain(c);
-      });
-    }
-    for (auto& t : ts) t.join();
+    detail::pairingParallelFor(chains, 1, [&](size_t lo, size_t hi) {
+      for (size_t c = lo; c < hi; ++c) emitChain(c);
+    });
   } else {
     for (size_t c = 0; c < chains; ++c) emitChain(c);
   }
