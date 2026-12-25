@@ -1067,6 +1067,7 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
             le[tid] = localE;
         }
         for (int t = 0; t < nThreads; t++) {
+            if (lfx[t].empty()) continue;
             eNb += le[t];
             for (int a = 0; a < n; a++) { fx[a] += lfx[t][a]; fy[a] += lfy[t][a]; fz[a] += lfz[t][a]; }
         }
