@@ -864,6 +864,7 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
   for (size_t r = 0; r < nAtomRows; ++r) {
     if (cTypeSym < 0 || !isHydrogenSym(atomCells[r * nAtomCols + (size_t)cTypeSym])) heavyIdx.push_back(r);
   }
+  if (heavyIdx.empty()) throw std::runtime_error(c.code + " has no heavy atoms");
   const bool monatomic = heavyIdx.size() == 1;
 
   // Single-pass coordinate parse: if every row passes Python's float() on ideal (or model),
