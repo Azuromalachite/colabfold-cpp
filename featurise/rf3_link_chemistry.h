@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <map>
@@ -27,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace lf {
@@ -73,16 +75,23 @@ inline int defaultValence(const std::string& e) {
 struct Neighbour { int atom, order; Type type; };
 
 struct Graph {
+  struct BondRec { int u, v, order; Type type; bool alive; };
   std::vector<int> res, charge;
   std::vector<std::string> name, element;
   std::vector<bool> finite, alive;
   std::vector<int> offset;
   const std::vector<LinkResidue>* residues;
-  std::map<std::pair<int, int>, std::pair<int, Type>> bonds;
-  std::vector<std::pair<int, int>> order;      // the bond keys in insertion order (biotite's bond list)
+  std::vector<BondRec> bondRecs;               // bond records in insertion order (biotite's bond list)
+  std::vector<std::vector<int>> adj;           // per-atom incident bond indices, in insertion order
+  std::unordered_map<uint64_t, int> bondIdx;   // packed (min, max) -> live index in bondRecs
   std::vector<std::tuple<int, int, int>> inter;
 
   Graph(const std::vector<LinkResidue>& rs, const std::vector<LinkBond>& links) : residues(&rs) {
+    size_t totalAtoms = 0, totalBonds = links.size();
+    offset.reserve(rs.size());
+    for (const auto& r : rs) { totalAtoms += r.names.size(); totalBonds += r.bonds.size(); }
+    res.reserve(totalAtoms); name.reserve(totalAtoms); element.reserve(totalAtoms);
+    charge.reserve(totalAtoms); finite.reserve(totalAtoms);
     for (size_t r = 0; r < rs.size(); ++r) {
       offset.push_back((int)name.size());
       for (size_t k = 0; k < rs[r].names.size(); ++k) {
@@ -91,41 +100,98 @@ struct Graph {
       }
     }
     alive.assign(name.size(), true);
+    adj.resize(name.size());
+    bondRecs.reserve(totalBonds);
+    bondIdx.reserve(totalBonds * 2 + 1);
     for (size_t r = 0; r < rs.size(); ++r)
       for (auto& b : rs[r].bonds) add(offset[r] + b.i, offset[r] + b.j, b.order, b.aromatic ? AROMATIC : typeOf(b.order));
     for (auto& l : links) {
       const int ia = offset[l.ra] + l.a, ib = offset[l.rb] + l.b;
-      if (bonds.count(key(ia, ib))) continue;   // (biotite's BondList keeps one bond per atom pair)
+      if (bondIdx.count(packKey(ia, ib))) continue;   // (biotite's BondList keeps one bond per atom pair)
       add(ia, ib, l.order, typeOf(l.order));
       inter.push_back({ia, ib, l.order});
     }
   }
-  static std::pair<int, int> key(int a, int b) { return {std::min(a, b), std::max(a, b)}; }
-  void add(int a, int b, int o, Type t) {
-    auto k = key(a, b);
-    if (!bonds.count(k)) order.push_back(k);
-    bonds[k] = {o, t};
+  static uint64_t packKey(int a, int b) {
+    const uint32_t u = (uint32_t)std::min(a, b), v = (uint32_t)std::max(a, b);
+    return ((uint64_t)u << 32) | v;
   }
-  void removeBond(int a, int b) { bonds.erase(key(a, b)); }
-  void setBond(int a, int b, int o) { bonds[key(a, b)] = {o, typeOf(o)}; }
+  void add(int a, int b, int o, Type t) {
+    const int u = std::min(a, b), v = std::max(a, b);
+    const uint64_t k = packKey(u, v);
+    auto it = bondIdx.find(k);
+    if (it != bondIdx.end()) {
+      BondRec& rec = bondRecs[it->second];
+      rec.order = o;
+      rec.type = t;
+      rec.alive = true;
+      return;
+    }
+    const int idx = (int)bondRecs.size();
+    bondRecs.push_back({u, v, o, t, true});
+    bondIdx.emplace(k, idx);
+    adj[u].push_back(idx);
+    if (v != u) adj[v].push_back(idx);
+  }
+  void removeBond(int a, int b) {
+    auto it = bondIdx.find(packKey(a, b));
+    if (it == bondIdx.end()) return;
+    bondRecs[it->second].alive = false;
+    bondIdx.erase(it);
+  }
+  void setBond(int a, int b, int o) {
+    auto it = bondIdx.find(packKey(a, b));
+    if (it == bondIdx.end()) return;
+    BondRec& rec = bondRecs[it->second];
+    rec.order = o;
+    rec.type = typeOf(o);
+  }
   std::vector<Neighbour> neighbours(int a) const {
     std::vector<Neighbour> out;
-    for (auto& k : order) {
-      auto it = bonds.find(k);
-      if (it == bonds.end() || (k.first != a && k.second != a) || !alive[k.first] || !alive[k.second]) continue;
-      out.push_back({k.first == a ? k.second : k.first, it->second.first, it->second.second});
+    if (a < 0 || (size_t)a >= alive.size() || !alive[a]) return out;
+    const auto& list = adj[a];
+    out.reserve(list.size());
+    for (int idx : list) {
+      const BondRec& b = bondRecs[idx];
+      if (!b.alive) continue;
+      const int other = b.u == a ? b.v : b.u;
+      if (!alive[other]) continue;
+      out.push_back({other, b.order, b.type});
     }
     return out;
   }
-  int degree(int a) const { int s = 0; for (auto& n : neighbours(a)) s += n.order; return s; }
+  int degree(int a) const {
+    if (a < 0 || (size_t)a >= alive.size() || !alive[a]) return 0;
+    int s = 0;
+    for (int idx : adj[a]) {
+      const BondRec& b = bondRecs[idx];
+      if (!b.alive) continue;
+      const int other = b.u == a ? b.v : b.u;
+      if (!alive[other]) continue;
+      s += b.order;
+    }
+    return s;
+  }
   std::vector<int> hydrogens(int a) const {
     std::vector<int> out;
-    for (auto& n : neighbours(a)) if (isHydrogen(element[n.atom])) out.push_back(n.atom);
+    if (a < 0 || (size_t)a >= alive.size() || !alive[a]) return out;
+    for (int idx : adj[a]) {
+      const BondRec& b = bondRecs[idx];
+      if (!b.alive) continue;
+      const int other = b.u == a ? b.v : b.u;
+      if (alive[other] && isHydrogen(element[other])) out.push_back(other);
+    }
     return out;
   }
   std::vector<int> heavy(int a) const {
     std::vector<int> out;
-    for (auto& n : neighbours(a)) if (!isHydrogen(element[n.atom])) out.push_back(n.atom);
+    if (a < 0 || (size_t)a >= alive.size() || !alive[a]) return out;
+    for (int idx : adj[a]) {
+      const BondRec& b = bondRecs[idx];
+      if (!b.alive) continue;
+      const int other = b.u == a ? b.v : b.u;
+      if (alive[other] && !isHydrogen(element[other])) out.push_back(other);
+    }
     return out;
   }
   // link_chemistry._displace_hydrogens, explicit hydrogens: unresolved (NaN) ones first
@@ -145,51 +211,86 @@ struct Graph {
   }
   std::vector<int> degrees() const {
     std::vector<int> out(name.size(), 0);
-    for (size_t a = 0; a < name.size(); ++a) if (alive[a]) out[a] = degree((int)a);
+    for (const BondRec& b : bondRecs) {
+      if (!b.alive || !alive[b.u] || !alive[b.v]) continue;
+      out[b.u] += b.order;
+      if (b.v != b.u) out[b.v] += b.order;
+    }
     return out;
   }
   std::string where(int a) const { return (*residues)[res[a]].code + "/" + name[a]; }
   bool valenceOk(int a) const { return rdkitValidValence(element[a], charge[a], degree(a)); }
 };
 
+inline bool residueHasLeaving(const LinkResidue& r) {
+  for (bool lv : r.leaving) if (lv) return true;
+  return false;
+}
+
+inline std::vector<std::vector<int>> residueNeighbours(const LinkResidue& r) {
+  std::vector<std::vector<int>> nbrs(r.names.size());
+  for (const auto& b : r.bonds) { nbrs[b.i].push_back(b.j); nbrs[b.j].push_back(b.i); }
+  return nbrs;
+}
+
+inline std::vector<std::vector<int>> leavingGroupsForAtom(
+    const LinkResidue& r, const std::vector<std::vector<int>>& nbrs, int a,
+    std::vector<int>& stamp, int& curStamp, std::vector<int>& queue, std::vector<int>& comp) {
+  std::vector<std::vector<int>> groups;
+  const auto& na = nbrs[a];
+  if (na.empty()) return groups;
+  if (curStamp > INT_MAX - 2) { std::fill(stamp.begin(), stamp.end(), 0); curStamp = 0; }
+  const int s = ++curStamp;
+  stamp[a] = s;
+  for (size_t i = na.size(); i-- > 0;) {
+    const int start = na[i];
+    if (stamp[start] == s) continue;
+    stamp[start] = s;
+    queue.clear();
+    comp.clear();
+    queue.push_back(start);
+    bool hasHeavy = false, allHeavyLeaving = true, allLeaving = true;
+    for (size_t q = 0; q < queue.size(); ++q) {
+      const int n = queue[q];
+      comp.push_back(n);
+      const bool lv = r.leaving[n];
+      if (!lv) allLeaving = false;
+      if (r.elements[n] != "H") {
+        hasHeavy = true;
+        if (!lv) allHeavyLeaving = false;
+      }
+      for (int m : nbrs[n]) {
+        if (stamp[m] != s) {
+          stamp[m] = s;
+          queue.push_back(m);
+        }
+      }
+    }
+    if (hasHeavy ? allHeavyLeaving : allLeaving) {
+      std::sort(comp.begin(), comp.end());
+      groups.push_back(comp);
+    }
+  }
+  if (groups.size() > 1) {
+    std::stable_sort(groups.begin(), groups.end(),
+                     [](const std::vector<int>& x, const std::vector<int>& y) { return x[0] < y[0]; });
+  }
+  return groups;
+}
+
 // link_chemistry._leaving_groups_from_topology: atom -> the groups that disconnect when it goes and whose heavy atoms
 // are all leaving (an all-hydrogen group: all of it leaving), each sorted, ordered by their least atom
 inline std::map<int, std::vector<std::vector<int>>> leavingGroups(const LinkResidue& r) {
-  std::vector<std::vector<int>> nbrs(r.names.size());
-  for (auto& b : r.bonds) { nbrs[b.i].push_back(b.j); nbrs[b.j].push_back(b.i); }
   std::map<int, std::vector<std::vector<int>>> out;
+  if (!residueHasLeaving(r)) return out;
+  const std::vector<std::vector<int>> nbrs = residueNeighbours(r);
+  std::vector<int> stamp(r.names.size(), 0), queue, comp;
+  queue.reserve(r.names.size());
+  comp.reserve(r.names.size());
+  int curStamp = 0;
   for (int a = 0; a < (int)r.names.size(); ++a) {
-    std::vector<int> unvisited;
-    for (int n : nbrs[a]) if (std::find(unvisited.begin(), unvisited.end(), n) == unvisited.end()) unvisited.push_back(n);
-    std::vector<std::vector<int>> comps;
-    while (!unvisited.empty()) {
-      const int start = unvisited.back(); unvisited.pop_back();
-      std::set<int> seen{a, start};
-      std::deque<int> queue{start};
-      std::vector<int> comp;
-      while (!queue.empty()) {
-        const int n = queue.front(); queue.pop_front();
-        comp.push_back(n);
-        for (int m : nbrs[n]) if (!seen.count(m)) { seen.insert(m); queue.push_back(m); }
-      }
-      comps.push_back(comp);
-      std::vector<int> rest;
-      for (int u : unvisited) if (std::find(comp.begin(), comp.end(), u) == comp.end()) rest.push_back(u);
-      unvisited = rest;
-    }
-    std::vector<std::vector<int>> groups;
-    for (auto& comp : comps) {
-      std::vector<int> heavy;
-      for (int x : comp) if (r.elements[x] != "H") heavy.push_back(x);
-      const std::vector<int>& over = heavy.empty() ? comp : heavy;
-      bool all = true;
-      for (int x : over) all = all && r.leaving[x];
-      if (all) { std::vector<int> g = comp; std::sort(g.begin(), g.end()); groups.push_back(g); }
-    }
-    if (!groups.empty()) {
-      std::stable_sort(groups.begin(), groups.end(), [](const std::vector<int>& x, const std::vector<int>& y) { return x[0] < y[0]; });
-      out[a] = groups;
-    }
+    auto groups = leavingGroupsForAtom(r, nbrs, a, stamp, curStamp, queue, comp);
+    if (!groups.empty()) out.emplace(a, std::move(groups));
   }
   return out;
 }
@@ -409,10 +510,17 @@ inline std::set<int> resolveOvervalent(Graph& g) {
     if (el == "C") gone = fixOvervalentCarbon(g, a, degree, removed, impacted);
     else if (el == "N" || el == "O") g.displaceHydrogens(a, degree[a] - defaultValence(el) - g.charge[a], removed);
     for (int x : gone) {
-      for (auto& nb : g.neighbours(x)) g.removeBond(x, nb.atom);
+      for (int idx : g.adj[x]) {
+        const Graph::BondRec& b = g.bondRecs[idx];
+        if (!b.alive) continue;
+        const int other = b.u == x ? b.v : b.u;
+        if (!g.alive[other]) continue;
+        degree[x] -= b.order;
+        if (other != x) degree[other] -= b.order;
+        g.removeBond(x, other);
+      }
       removed.insert(x);
     }
-    degree = g.degrees();
   }
   for (int x : removed) g.alive[x] = false;
   std::set<int> out;
@@ -494,16 +602,29 @@ inline void validate(const Graph& g, const std::set<int>& impacted) {
 inline int inferLinkOrder(const LinkResidue& a, const std::string& aName, const LinkResidue& b, const std::string& bName) {
   using namespace linkchem;
   std::vector<std::pair<const LinkResidue*, int>> partners;
-  for (auto [res, name] : {std::make_pair(&a, &aName), std::make_pair(&b, &bName)}) {
+  partners.reserve(2);
+  const std::pair<const LinkResidue*, const std::string*> inputs[2] = {{&a, &aName}, {&b, &bName}};
+  for (const auto& [res, name] : inputs) {
     const auto f = std::find(res->names.begin(), res->names.end(), *name);
     if (f == res->names.end()) throw std::runtime_error("Cannot infer link order: missing CCD atom " + res->code + "/" + *name);
     partners.push_back({res, (int)(f - res->names.begin())});
   }
+  std::vector<std::set<int>> leavingMembers(partners.size());
+  std::vector<int> stamp, queue, comp;
+  for (size_t p = 0; p < partners.size(); ++p) {
+    const auto [res, i] = partners[p];
+    if (!residueHasLeaving(*res)) continue;
+    const auto nbrs = residueNeighbours(*res);
+    stamp.assign(res->names.size(), 0);
+    int curStamp = 0;
+    const auto groups = leavingGroupsForAtom(*res, nbrs, i, stamp, curStamp, queue, comp);
+    for (const auto& grp : groups) leavingMembers[p].insert(grp.begin(), grp.end());
+  }
   int order = 1;
-  for (auto [res, i] : partners) {   // (get_leaving_atom_bond_type as biotite's BondType: AROMATIC_SINGLE.. are 5..)
-    const auto groups = leavingGroups(*res);
-    std::set<int> members;
-    if (auto g = groups.find(i); g != groups.end()) for (auto& grp : g->second) members.insert(grp.begin(), grp.end());
+  for (size_t p = 0; p < partners.size(); ++p) {   // (get_leaving_atom_bond_type as biotite's BondType: AROMATIC_SINGLE.. are 5..)
+    const auto [res, i] = partners[p];
+    const auto& members = leavingMembers[p];
+    if (members.empty()) continue;
     for (auto& bond : res->bonds) {
       if (bond.i != i && bond.j != i) continue;
       if (members.count(bond.i == i ? bond.j : bond.i) && (bond.order != 1 || bond.aromatic)) {
@@ -512,27 +633,27 @@ inline int inferLinkOrder(const LinkResidue& a, const std::string& aName, const 
       }
     }
   }
-  for (auto [res, i] : partners) {
-    if (order == 1) continue;
-    const auto groups = leavingGroups(*res);
-    std::set<int> leaving;
-    if (auto g = groups.find(i); g != groups.end()) for (auto& grp : g->second) leaving.insert(grp.begin(), grp.end());
-    int total = 0, retained = 0;
-    for (auto& bond : res->bonds) {
-      if (bond.i != i && bond.j != i) continue;
-      total += bond.order;
-      const int other = bond.i == i ? bond.j : bond.i;
-      if (!isHydrogen(res->elements[other]) && !leaving.count(other)) retained += bond.order;
+  if (order != 1) {
+    for (size_t p = 0; p < partners.size(); ++p) {
+      const auto [res, i] = partners[p];
+      const auto& leaving = leavingMembers[p];
+      int total = 0, retained = 0;
+      for (auto& bond : res->bonds) {
+        if (bond.i != i && bond.j != i) continue;
+        total += bond.order;
+        const int other = bond.i == i ? bond.j : bond.i;
+        if (!isHydrogen(res->elements[other]) && !leaving.count(other)) retained += bond.order;
+      }
+      const std::string& element = res->elements[i];
+      size_t count = 0;
+      const RdkitValenceRow* rows = rdkitValenceRows(count);
+      int fallback = INT32_MIN;
+      for (size_t k = 0; k < count; ++k) if (element == rows[k].element) fallback = rows[k].defaultValence;
+      if (fallback == INT32_MIN) throw std::runtime_error("Cannot infer link order: RDKit has no element " + element);
+      int capacity = std::max(total, fallback) - retained;
+      if (capacity < order && rdkitValidValence(element, res->charges[i], retained + order)) capacity = order;
+      order = std::min(order, capacity);
     }
-    const std::string& element = res->elements[i];
-    size_t count = 0;
-    const RdkitValenceRow* rows = rdkitValenceRows(count);
-    int fallback = INT32_MIN;
-    for (size_t k = 0; k < count; ++k) if (element == rows[k].element) fallback = rows[k].defaultValence;
-    if (fallback == INT32_MIN) throw std::runtime_error("Cannot infer link order: RDKit has no element " + element);
-    int capacity = std::max(total, fallback) - retained;
-    if (capacity < order && rdkitValidValence(element, res->charges[i], retained + order)) capacity = order;
-    order = std::min(order, capacity);
   }
   if (order < 1)
     throw std::runtime_error("Cannot infer link order for " + a.code + "/" + aName + " - " + b.code + "/" + bName
@@ -547,8 +668,26 @@ inline std::vector<std::tuple<int, std::string, int>> linkProductCharges(const s
                                                                          const std::vector<LinkBond>& links) {
   using namespace linkchem;
   Graph g(residues, links);
-  Groups groupsOf;
-  for (auto& r : residues) groupsOf.push_back(leavingGroups(r));
+  // Compute leaving groups lazily only for atoms touched by inter-residue links.
+  Groups groupsOf(residues.size());
+  std::vector<std::vector<std::vector<int>>> nbrsCache(residues.size());
+  std::vector<std::vector<int>> stampCache(residues.size());
+  std::vector<int> curStamp(residues.size(), 0), hasLv(residues.size(), -1);
+  std::vector<int> queue, comp;
+  std::vector<int> linkedAtoms;
+  linkedAtoms.reserve(g.inter.size() * 2);
+  for (const auto& [a, b, o] : g.inter) { linkedAtoms.push_back(a); linkedAtoms.push_back(b); }
+  for (int a : linkedAtoms) {
+    const int r = g.res[a], local = a - g.offset[r];
+    if (hasLv[r] < 0) hasLv[r] = residueHasLeaving(residues[r]) ? 1 : 0;
+    if (!hasLv[r] || groupsOf[r].count(local)) continue;
+    if (nbrsCache[r].empty()) {
+      nbrsCache[r] = residueNeighbours(residues[r]);
+      stampCache[r].assign(residues[r].names.size(), 0);
+    }
+    auto groups = leavingGroupsForAtom(residues[r], nbrsCache[r], local, stampCache[r], curStamp[r], queue, comp);
+    if (!groups.empty()) groupsOf[r].emplace(local, std::move(groups));
+  }
   const std::vector<int> before = g.charge;
   removeLeaving(g, groupsOf);
   restoreBondOrders(g, groupsOf);
