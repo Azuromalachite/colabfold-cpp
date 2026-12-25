@@ -230,14 +230,8 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
   }
   if (const auto* user = job.get("userCCD"); user && user->isString()) {
     std::set<std::string> present(sites.at("label_comp_id").begin(), sites.at("label_comp_id").end());
-    std::vector<size_t> starts;
-    const auto& text = user->s;
-    for (size_t p = 0; p < text.size();) {
-      if (text.compare(p, 5, "data_") == 0) starts.push_back(p);
-      auto next = text.find('\n', p); p = next == std::string::npos ? text.size() : next+1;
-    }
-    for (size_t b = 0; b < starts.size(); ++b) {
-      auto block = cif(text.substr(starts[b], (b+1 < starts.size() ? starts[b+1] : text.size()) - starts[b]));
+    for (const auto& rawBlock : lf::splitCifDataBlocks(user->s)) {
+      auto block = cif(rawBlock);
       if (!block.count("chem_comp")) continue;
       const auto code = at(block.at("chem_comp"), "id", 0);
       if (!present.count(code)) continue;
