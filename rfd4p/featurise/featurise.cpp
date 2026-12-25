@@ -21,9 +21,11 @@
 // templates), so `cf-rfd4p --job=<spec>` needs no JavaScript for any job (rfd4p/gate.py folds forty).
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -32,7 +34,23 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#if defined(__CUDACC__)
+#undef RFD4P_FEAT_X86_AVX2
+#define RFD4P_FEAT_X86_AVX2 0
+#elif !defined(RFD4P_FEAT_X86_AVX2)
+#if (defined(__x86_64__) || defined(_M_X64)) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define RFD4P_FEAT_X86_AVX2 1
+#else
+#define RFD4P_FEAT_X86_AVX2 0
+#endif
+#endif
+#if RFD4P_FEAT_X86_AVX2
+#include <immintrin.h>
+#endif
 
 #include "../../featurise/json.h"
 #include "../../featurise/jsmath.h"
@@ -183,17 +201,30 @@ struct Batch {
 // `get_time_embedding` (max_positions 2000): `[sin, cos]` over `dim / 2` geometric frequencies.
 // Every rounding is where the reference's is - `Math.fround` at the product and at the frequency,
 // doubles everywhere else - because this is compared as bytes.
-inline vector<float> timeEmbedding(double t, int dim) {
+inline vector<float> timeEmbeddingFreqs(int dim) {
   const int half = dim >> 1;
-  vector<float> out(dim);
+  vector<float> freqs((size_t)half);
   const double scale = lf::jsmath::log(2000.0) / (half - 1);
+  for (int i = 0; i < half; ++i) {
+    freqs[(size_t)i] = (float)lf::jsmath::exp((float)(-scale * i));
+  }
+  return freqs;
+}
+
+inline void fillTimeEmbedding(double t, int dim, const float* freqs, float* out) {
+  const int half = dim >> 1;
   const float tt = (float)(t * 2000.0);
   for (int i = 0; i < half; ++i) {
-    const float freq = (float)lf::jsmath::exp((float)(-scale * i));
-    const float a = (float)((double)tt * freq);
+    const float a = (float)((double)tt * freqs[i]);
     out[i] = (float)lf::jsmath::sin(a);
     out[half + i] = (float)lf::jsmath::cos(a);
   }
+}
+
+inline vector<float> timeEmbedding(double t, int dim) {
+  const vector<float> freqs = timeEmbeddingFreqs(dim);
+  vector<float> out((size_t)dim);
+  fillTimeEmbedding(t, dim, freqs.data(), out.data());
   return out;
 }
 
@@ -485,20 +516,88 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
                                  const vector<int>& crdUniq = {},
                                  const vector<int>& crdPerm = {}) {
   const int n = b.n;
+  enum class SeqKind : uint8_t {
+    XtBbCa, XtLocalLatents, TokenType, SequenceProbs, CondA37CoorsNm, CondA37CoorsInternalNm,
+    RasaBinned, SecondaryStructure, HbondModernized, Pication, Pistack, Saltbridge, Hydrophobic,
+    MetalCoord, Hotspot, NaSsState, AtomCharge, AtomicElement, CoordGroupSeq, Chirality,
+    ChainCentroidXyz
+  };
+  struct SeqBlock {
+    SeqKind kind;
+    int dim;
+    string weightName;
+    const float* table = nullptr;
+    size_t rows = 0;
+  };
+  const string pre = "w/nn.init_repr_factory.feat_creators.";
   // Pass one sizes the row; pass two fills it. The reference builds a block list the same way.
-  vector<std::pair<string, int>> blocks;
+  vector<SeqBlock> blocks;
+  blocks.reserve(cfg.featsSeq.size());
+  bool wantsChirality = false;
+  int dim = 0;
   for (size_t idx = 0; idx < cfg.featsSeq.size(); ++idx) {
     const string& f = cfg.featsSeq[idx];
-    blocks.push_back({f, seqFeatureDim(f, cfg.latentZDim)});
+    const int d = seqFeatureDim(f, cfg.latentZDim);
+    SeqBlock blk{};
+    blk.dim = d;
+    if (f == "xt_bb_ca") blk.kind = SeqKind::XtBbCa;
+    else if (f == "xt_local_latents") blk.kind = SeqKind::XtLocalLatents;
+    else if (f == "token_type") {
+      blk.kind = SeqKind::TokenType;
+      blk.weightName = pre + std::to_string(idx) + ".embedding.weight";
+    } else if (f == "sequence_probabilities") blk.kind = SeqKind::SequenceProbs;
+    else if (f == "cond_a37coors_nm") blk.kind = SeqKind::CondA37CoorsNm;
+    else if (f == "cond_a37coors_internal_nm") blk.kind = SeqKind::CondA37CoorsInternalNm;
+    else if (f == "rasa_binned") blk.kind = SeqKind::RasaBinned;
+    else if (f == "secondary_structure") {
+      blk.kind = SeqKind::SecondaryStructure;
+      blk.weightName = pre + std::to_string(idx) + ".ss_embedding.weight";
+    } else if (f == "hbond_modernized") blk.kind = SeqKind::HbondModernized;
+    else if (f == "pication") blk.kind = SeqKind::Pication;
+    else if (f == "pistack") blk.kind = SeqKind::Pistack;
+    else if (f == "saltbridge") blk.kind = SeqKind::Saltbridge;
+    else if (f == "hydrophobic") blk.kind = SeqKind::Hydrophobic;
+    else if (f == "metal_coord") blk.kind = SeqKind::MetalCoord;
+    else if (f == "hotspot") blk.kind = SeqKind::Hotspot;
+    else if (f == "na_ss_state") blk.kind = SeqKind::NaSsState;
+    else if (f == "atom_charge") {
+      blk.kind = SeqKind::AtomCharge;
+      blk.weightName = pre + std::to_string(idx) + ".embedding.weight";
+    } else if (f == "atomic_element") {
+      blk.kind = SeqKind::AtomicElement;
+      blk.weightName = pre + std::to_string(idx) + ".embedding.weight";
+    } else if (f == "coord_group_seq") blk.kind = SeqKind::CoordGroupSeq;
+    else if (f == "chirality") {
+      blk.kind = SeqKind::Chirality;
+      wantsChirality = true;
+    } else if (f == "chain_centroid_xyz") blk.kind = SeqKind::ChainCentroidXyz;
+    blocks.push_back(std::move(blk));
+    dim += d;
   }
-  int dim = 0;
-  for (const auto& [f, d] : blocks) dim += d;
   dimOut = dim;
   vector<float> data((size_t)n * dim, 0.f);
 
-  const string pre = "w/nn.init_repr_factory.feat_creators.";
-  const bool wantsChirality =
-      std::find(cfg.featsSeq.begin(), cfg.featsSeq.end(), "chirality") != cfg.featsSeq.end();
+  std::unordered_map<int, int> crdMap;
+  if (!crdPerm.empty() && !crdUniq.empty()) {
+    crdMap.reserve(crdUniq.size());
+    for (size_t k = 0; k < crdUniq.size(); ++k) {
+      if (k < crdPerm.size()) crdMap.emplace(crdUniq[k], crdPerm[k]);
+    }
+  }
+  auto embedCached = [&](SeqBlock& blk, int embDim, int idxVal, float* dst) {
+    if (!blk.table) {
+      const auto [tbl, count] = w.slice(blk.weightName);
+      blk.table = tbl;
+      blk.rows = embDim > 0 ? count / (size_t)embDim : 0;
+    }
+    if (embDim <= 0 || idxVal < 0 || (size_t)idxVal >= blk.rows) {
+      fprintf(stderr, "embedding index %d out of range for %s (rows=%zu, dim=%d)\n", idxVal,
+              blk.weightName.c_str(), blk.rows, embDim);
+      exit(1);
+    }
+    memcpy(dst, blk.table + (size_t)idxVal * (size_t)embDim, (size_t)embDim * sizeof(float));
+  };
+
   const vector<float> chir =
       wantsChirality && cfg.noiseAlignChirality
           ? alignedChirality(b, xBb, cfg.noiseAlignChiralityTranslate)
@@ -506,217 +605,609 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
   for (int i = 0; i < n; ++i) {
     if (!b.paddingMask[i]) continue;
     size_t off = (size_t)i * dim;
-    for (size_t idx = 0; idx < blocks.size(); ++idx) {
-      const string& f = blocks[idx].first;
+    for (SeqBlock& blk : blocks) {
       float* d = data.data() + off;
-      const string tag = std::to_string(idx);
-      if (f == "xt_bb_ca") {
-        for (int k = 0; k < 3; ++k) d[k] = xBb[(size_t)i * 3 + k];
-      } else if (f == "xt_local_latents") {
-        for (int k = 0; k < cfg.latentZDim; ++k) d[k] = xLl[(size_t)i * cfg.latentZDim + k];
-      } else if (f == "token_type") {
-        embedRow(w, pre + tag + ".embedding.weight", 32, b.tokenType[i], d);
-      } else if (f == "sequence_probabilities") {
-        for (int c = 0; c < 28; ++c) {
-          const float p = b.seqProb[(size_t)c * n + i];
-          const bool known = !std::isnan(p);
-          d[c] = known ? p : 0.f;
-          d[28 + c] = known ? 1.f : 0.f;
-        }
-      } else if (f == "cond_a37coors_nm") {
-        for (int a = 0; a < 37; ++a) {
-          const size_t base = ((size_t)i * 37 + a) * 3;
-          const bool known = std::isfinite(b.condCoord[base]) ||
-                             std::isfinite(b.condCoord[base + 1]) ||
-                             std::isfinite(b.condCoord[base + 2]);
-          if (!known) continue;
-          for (int k = 0; k < 3; ++k) {
-            const float v = b.condCoord[base + k];
-            d[a * 3 + k] = std::isnan(v) ? 0.f : v / 10.f;
+      switch (blk.kind) {
+        case SeqKind::XtBbCa:
+          for (int k = 0; k < 3; ++k) d[k] = xBb[(size_t)i * 3 + k];
+          break;
+        case SeqKind::XtLocalLatents:
+          memcpy(d, xLl.data() + (size_t)i * (size_t)cfg.latentZDim,
+                 (size_t)cfg.latentZDim * sizeof(float));
+          break;
+        case SeqKind::TokenType:
+          embedCached(blk, 32, b.tokenType[i], d);
+          break;
+        case SeqKind::SequenceProbs:
+          for (int c = 0; c < 28; ++c) {
+            const float p = b.seqProb[(size_t)c * n + i];
+            const bool known = !std::isnan(p);
+            d[c] = known ? p : 0.f;
+            d[28 + c] = known ? 1.f : 0.f;
           }
-          d[111 + a] = 1.f;
-        }
-      } else if (f == "cond_a37coors_internal_nm") {
-        for (int a = 0; a < 37; ++a) {
-          const int g = b.coordGroup[(size_t)i * 37 + a];
-          if (g == -1 || g == 0) continue;            // UNKNOWN, ABSOLUTE
-          const size_t base = ((size_t)i * 37 + a) * 3;
-          for (int k = 0; k < 3; ++k) {
-            const float v = b.condInternalCoord[base + k];
-            d[a * 3 + k] = std::isnan(v) ? 0.f : v / 10.f;
+          break;
+        case SeqKind::CondA37CoorsNm:
+          for (int a = 0; a < 37; ++a) {
+            const size_t base = ((size_t)i * 37 + a) * 3;
+            const bool known = std::isfinite(b.condCoord[base]) ||
+                               std::isfinite(b.condCoord[base + 1]) ||
+                               std::isfinite(b.condCoord[base + 2]);
+            if (!known) continue;
+            for (int k = 0; k < 3; ++k) {
+              const float v = b.condCoord[base + k];
+              d[a * 3 + k] = std::isnan(v) ? 0.f : v / 10.f;
+            }
+            d[111 + a] = 1.f;
           }
-          d[111 + a] = 1.f;
-        }
-      } else if (f == "rasa_binned") {
-        for (int a = 0; a < 37; ++a) {
-          d[a] = b.atom37Mask[(size_t)i * 37 + a] ? (float)b.rasaBinned[(size_t)i * 37 + a] : 0.f;
-        }
-      } else if (f == "secondary_structure") {
-        embedRow(w, pre + tag + ".ss_embedding.weight", 16, b.secondaryStructure[i], d);
-      } else if (f == "hbond_modernized" || f == "pication") {
-        const vector<int>& ann = f == "hbond_modernized" ? b.hbond : b.pication;
-        for (int k = 0; k < 37; ++k) {
-          if (!b.atom37Mask[(size_t)i * 37 + k]) continue;
-          const int v = ann[(size_t)i * 37 + k];
-          d[k] = (v == 1 || v == 3) ? 1.f : 0.f;
-          d[37 + k] = (v == 2 || v == 3) ? 1.f : 0.f;
-        }
-      } else if (f == "pistack" || f == "saltbridge" || f == "hydrophobic" || f == "metal_coord" ||
-                 f == "hotspot") {
-        const vector<int>& ann = f == "pistack" ? b.pistack
-                               : f == "saltbridge" ? b.saltbridge
-                               : f == "hydrophobic" ? b.hydrophobic
-                               : f == "metal_coord" ? b.metalCoord : b.hotspot;
-        for (int k = 0; k < 37; ++k) {
-          if (!b.atom37Mask[(size_t)i * 37 + k]) continue;
-          d[k] = ann[(size_t)i * 37 + k] != 0 ? 1.f : 0.f;
-        }
-      } else if (f == "na_ss_state") {
-        d[0] = (float)b.naSsState[i];
-        d[1] = (float)b.naSsStateMask[i];
-      } else if (f == "atom_charge") {
-        if (b.tokenType[i] == TOKEN_TYPE_ATOMIZED) {
-          const int cls = std::min(10, std::max(0, b.charge[(size_t)i * 37 + 1] + 4));
-          embedRow(w, pre + tag + ".embedding.weight", 16, cls, d);
-        }
-      } else if (f == "atomic_element") {
-        if (b.tokenType[i] == TOKEN_TYPE_ATOMIZED) {
-          const int e = std::min(127, std::max(0, b.element[(size_t)i * 37 + 1]));
-          embedRow(w, pre + tag + ".embedding.weight", 16, e, d);
-        }
-      } else if (f == "coord_group_seq") {
-        // 🔴 THE LABELS ARE PERMUTED, NOT THE ATOMS. A coordinate group's id is arbitrary - it
-        // says only which atoms move together - so the reference relabels the groups every step
-        // and the model must not learn to read the number. `-1` is not a group and is left.
-        for (int k = 0; k < 37; ++k) {
-          const int gid = b.coordGroup[(size_t)i * 37 + k];
-          int mapped = gid;
-          if (gid != -1 && !crdPerm.empty()) {
-            const auto at = std::find(crdUniq.begin(), crdUniq.end(), gid);
-            if (at != crdUniq.end()) mapped = crdPerm[(size_t)(at - crdUniq.begin())];
+          break;
+        case SeqKind::CondA37CoorsInternalNm:
+          for (int a = 0; a < 37; ++a) {
+            const int g = b.coordGroup[(size_t)i * 37 + a];
+            if (g == -1 || g == 0) continue;            // UNKNOWN, ABSOLUTE
+            const size_t base = ((size_t)i * 37 + a) * 3;
+            for (int k = 0; k < 3; ++k) {
+              const float v = b.condInternalCoord[base + k];
+              d[a * 3 + k] = std::isnan(v) ? 0.f : v / 10.f;
+            }
+            d[111 + a] = 1.f;
           }
-          d[k] = (float)mapped;
+          break;
+        case SeqKind::RasaBinned:
+          for (int a = 0; a < 37; ++a) {
+            d[a] = b.atom37Mask[(size_t)i * 37 + a] ? (float)b.rasaBinned[(size_t)i * 37 + a] : 0.f;
+          }
+          break;
+        case SeqKind::SecondaryStructure:
+          embedCached(blk, 16, b.secondaryStructure[i], d);
+          break;
+        case SeqKind::HbondModernized:
+        case SeqKind::Pication: {
+          const vector<int>& ann = blk.kind == SeqKind::HbondModernized ? b.hbond : b.pication;
+          for (int k = 0; k < 37; ++k) {
+            if (!b.atom37Mask[(size_t)i * 37 + k]) continue;
+            const int v = ann[(size_t)i * 37 + k];
+            d[k] = (v == 1 || v == 3) ? 1.f : 0.f;
+            d[37 + k] = (v == 2 || v == 3) ? 1.f : 0.f;
+          }
+          break;
         }
-      } else if (f == "chirality") {
-        for (int k = 0; k < 18; ++k) d[k] = chir[(size_t)i * 18 + k];
-      } else if (f == "chain_centroid_xyz") {
-        bool ok = true;
-        for (int k = 0; k < 3; ++k) ok = ok && std::isfinite(b.chainCentroid[(size_t)i * 3 + k]);
-        if (ok) for (int k = 0; k < 3; ++k) d[k] = b.chainCentroid[(size_t)i * 3 + k] / 10.f;
+        case SeqKind::Pistack:
+        case SeqKind::Saltbridge:
+        case SeqKind::Hydrophobic:
+        case SeqKind::MetalCoord:
+        case SeqKind::Hotspot: {
+          const vector<int>& ann = blk.kind == SeqKind::Pistack ? b.pistack
+                                 : blk.kind == SeqKind::Saltbridge ? b.saltbridge
+                                 : blk.kind == SeqKind::Hydrophobic ? b.hydrophobic
+                                 : blk.kind == SeqKind::MetalCoord ? b.metalCoord : b.hotspot;
+          for (int k = 0; k < 37; ++k) {
+            if (!b.atom37Mask[(size_t)i * 37 + k]) continue;
+            d[k] = ann[(size_t)i * 37 + k] != 0 ? 1.f : 0.f;
+          }
+          break;
+        }
+        case SeqKind::NaSsState:
+          d[0] = (float)b.naSsState[i];
+          d[1] = (float)b.naSsStateMask[i];
+          break;
+        case SeqKind::AtomCharge:
+          if (b.tokenType[i] == TOKEN_TYPE_ATOMIZED) {
+            const int cls = std::min(10, std::max(0, b.charge[(size_t)i * 37 + 1] + 4));
+            embedCached(blk, 16, cls, d);
+          }
+          break;
+        case SeqKind::AtomicElement:
+          if (b.tokenType[i] == TOKEN_TYPE_ATOMIZED) {
+            const int e = std::min(127, std::max(0, b.element[(size_t)i * 37 + 1]));
+            embedCached(blk, 16, e, d);
+          }
+          break;
+        case SeqKind::CoordGroupSeq:
+          // 🔴 THE LABELS ARE PERMUTED, NOT THE ATOMS. A coordinate group's id is arbitrary - it
+          // says only which atoms move together - so the reference relabels the groups every step
+          // and the model must not learn to read the number. `-1` is not a group and is left.
+          for (int k = 0; k < 37; ++k) {
+            const int gid = b.coordGroup[(size_t)i * 37 + k];
+            int mapped = gid;
+            if (gid != -1 && !crdMap.empty()) {
+              const auto at = crdMap.find(gid);
+              if (at != crdMap.end()) mapped = at->second;
+            }
+            d[k] = (float)mapped;
+          }
+          break;
+        case SeqKind::Chirality:
+          memcpy(d, chir.data() + (size_t)i * 18, 18 * sizeof(float));
+          break;
+        case SeqKind::ChainCentroidXyz: {
+          bool ok = true;
+          for (int k = 0; k < 3; ++k) ok = ok && std::isfinite(b.chainCentroid[(size_t)i * 3 + k]);
+          if (ok) for (int k = 0; k < 3; ++k) d[k] = b.chainCentroid[(size_t)i * 3 + k] / 10.f;
+          break;
+        }
       }
-      off += blocks[idx].second;
+      off += (size_t)blk.dim;
     }
   }
   return data;
 }
 
 /** `trunkCondFeatures` (`nn.cond_factory`): `[n, 609]`, the same row on every token. */
-inline vector<float> condFeatures(const Batch& b, const Config& cfg, const Weights& w, double tBb,
-                                  double tLl, int recycleRemaining, int& dimOut) {
-  const int n = b.n;
-  vector<std::pair<string, int>> blocks;
-  for (const string& f : cfg.featsCondSeq) {
-    int d = -1;
-    if (f == "time_emb_bb_ca" || f == "time_emb_local_latents") d = cfg.tEmbDim;
-    else if (f == "cath_code") d = 96;
-    else if (f == "recycle_remaining") d = cfg.recycleDim;
-    else { fprintf(stderr, "conditioning feature '%s' not implemented\n", f.c_str()); exit(1); }
-    blocks.push_back({f, d});
-  }
+struct CondPlan {
+  enum class Kind : uint8_t { TimeBb, TimeLl, CathCode, RecycleRemaining };
+  struct Block {
+    Kind kind;
+    int off;
+    int dim;
+    int cathSlot;
+  };
+  struct CathSlices {
+    const float* tbl[3] = {nullptr, nullptr, nullptr};
+    size_t rows[3] = {0, 0, 0};
+  };
+  vector<Block> blocks;
+  vector<CathSlices> cathSlices;
+  vector<Block> timeBlocks;
   int dim = 0;
-  for (const auto& [f, d] : blocks) dim += d;
-  dimOut = dim;
-  vector<float> data((size_t)n * dim, 0.f);
-  const vector<float> eBb = timeEmbedding(tBb, cfg.tEmbDim);
-  const vector<float> eLl = timeEmbedding(tLl, cfg.tEmbDim);
-  const string pre = "w/nn.cond_factory.feat_creators.";
-  for (int i = 0; i < n; ++i) {
-    if (!b.paddingMask[i]) continue;
-    size_t off = (size_t)i * dim;
-    for (size_t idx = 0; idx < blocks.size(); ++idx) {
-      const string& f = blocks[idx].first;
-      float* d = data.data() + off;
-      if (f == "time_emb_bb_ca") std::copy(eBb.begin(), eBb.end(), d);
-      else if (f == "time_emb_local_latents") std::copy(eLl.begin(), eLl.end(), d);
-      else if (f == "cath_code") {
-        const char* which[3] = {".embedding_C.weight", ".embedding_A.weight", ".embedding_T.weight"};
-        for (int k = 0; k < 3; ++k) {
-          embedRow(w, pre + std::to_string(idx) + which[k], 32,
-                   b.cathLabel[(size_t)i * 3 + k] + 1, d + 32 * k);
-        }
+  int tEmbDim = 0;
+  int recycleDim = 1;
+  int singleTimeBbOff = -1;
+  int singleTimeLlOff = -1;
+  bool allLive = true;
+
+  static CondPlan build(const Batch& b, const Config& cfg, const Weights& w) {
+    CondPlan p;
+    p.tEmbDim = cfg.tEmbDim;
+    p.recycleDim = cfg.recycleDim;
+    p.blocks.reserve(cfg.featsCondSeq.size());
+    const string pre = "w/nn.cond_factory.feat_creators.";
+    vector<size_t> cathBlockIdx;
+    int bbCount = 0, llCount = 0;
+    for (size_t idx = 0; idx < cfg.featsCondSeq.size(); ++idx) {
+      const string& f = cfg.featsCondSeq[idx];
+      Block blk{};
+      blk.off = p.dim;
+      blk.cathSlot = -1;
+      if (f == "time_emb_bb_ca") {
+        blk.kind = Kind::TimeBb;
+        blk.dim = cfg.tEmbDim;
+        p.singleTimeBbOff = blk.off;
+        ++bbCount;
+        p.timeBlocks.push_back(blk);
+      } else if (f == "time_emb_local_latents") {
+        blk.kind = Kind::TimeLl;
+        blk.dim = cfg.tEmbDim;
+        p.singleTimeLlOff = blk.off;
+        ++llCount;
+        p.timeBlocks.push_back(blk);
+      } else if (f == "cath_code") {
+        blk.kind = Kind::CathCode;
+        blk.dim = 96;
+        blk.cathSlot = (int)cathBlockIdx.size();
+        cathBlockIdx.push_back(idx);
       } else if (f == "recycle_remaining") {
-        if (recycleRemaining >= 0) {
-          d[std::min(recycleRemaining, cfg.recycleDim - 1)] = 1.f;
+        blk.kind = Kind::RecycleRemaining;
+        blk.dim = cfg.recycleDim;
+      } else {
+        fprintf(stderr, "conditioning feature '%s' not implemented\n", f.c_str());
+        exit(1);
+      }
+      p.blocks.push_back(blk);
+      p.dim += blk.dim;
+    }
+    if (bbCount != 1) p.singleTimeBbOff = -1;
+    if (llCount != 1) p.singleTimeLlOff = -1;
+    p.cathSlices.resize(cathBlockIdx.size());
+    const int n = b.n;
+    for (int i = 0; i < n; ++i) {
+      if (!b.paddingMask[i]) { p.allLive = false; continue; }
+      for (size_t s = 0; s < cathBlockIdx.size(); ++s) {
+        const char* which[3] = {".embedding_C.weight", ".embedding_A.weight", ".embedding_T.weight"};
+        CathSlices& cs = p.cathSlices[s];
+        for (int k = 0; k < 3; ++k) {
+          if (!cs.tbl[k]) {
+            const string nm = pre + std::to_string(cathBlockIdx[s]) + which[k];
+            const auto [table, count] = w.slice(nm);
+            cs.tbl[k] = table;
+            cs.rows[k] = count / 32u;
+          }
+          const int idxVal = b.cathLabel[(size_t)i * 3 + k] + 1;
+          if (idxVal < 0 || (size_t)idxVal >= cs.rows[k]) {
+            const string nm = pre + std::to_string(cathBlockIdx[s]) + which[k];
+            fprintf(stderr, "embedding index %d out of range for %s (rows=%zu, dim=%d)\n", idxVal,
+                    nm.c_str(), cs.rows[k], 32);
+            exit(1);
+          }
         }
       }
-      off += blocks[idx].second;
+    }
+    return p;
+  }
+};
+
+inline void initCondStatic(const Batch& b, const CondPlan& plan, int recycleRemaining,
+                           vector<float>& buf) {
+  const int n = b.n;
+  const size_t total = (size_t)n * (size_t)plan.dim;
+  buf.assign(total, 0.f);
+  if (total == 0) return;
+  const int recIdx = recycleRemaining >= 0 ? std::min(recycleRemaining, plan.recycleDim - 1) : -1;
+  for (int i = 0; i < n; ++i) {
+    if (!b.paddingMask[i]) continue;
+    float* row = buf.data() + (size_t)i * (size_t)plan.dim;
+    for (const CondPlan::Block& blk : plan.blocks) {
+      if (blk.kind == CondPlan::Kind::CathCode) {
+        const CondPlan::CathSlices& cs = plan.cathSlices[(size_t)blk.cathSlot];
+        for (int k = 0; k < 3; ++k) {
+          const int idxVal = b.cathLabel[(size_t)i * 3 + k] + 1;
+          memcpy(row + blk.off + 32 * k, cs.tbl[k] + (size_t)idxVal * 32u, 32u * sizeof(float));
+        }
+      } else if (blk.kind == CondPlan::Kind::RecycleRemaining && recIdx >= 0) {
+        row[blk.off + recIdx] = 1.f;
+      }
     }
   }
+}
+
+inline void updateCondTime(const Batch& b, const CondPlan& plan, const float* eBb,
+                           const float* eLl, float* buf) {
+  const int n = b.n;
+  if (n <= 0 || plan.dim <= 0 || plan.timeBlocks.empty()) return;
+  const size_t stride = (size_t)plan.dim;
+  const size_t embBytes = (size_t)plan.tEmbDim * sizeof(float);
+  if (plan.singleTimeBbOff >= 0 && plan.singleTimeLlOff >= 0 && plan.timeBlocks.size() == 2) {
+    const int offBb = plan.singleTimeBbOff;
+    const int offLl = plan.singleTimeLlOff;
+    if (plan.allLive) {
+      float* row = buf;
+      for (int i = 0; i < n; ++i, row += stride) {
+        memcpy(row + offBb, eBb, embBytes);
+        memcpy(row + offLl, eLl, embBytes);
+      }
+    } else {
+      for (int i = 0; i < n; ++i) {
+        if (!b.paddingMask[i]) continue;
+        float* row = buf + (size_t)i * stride;
+        memcpy(row + offBb, eBb, embBytes);
+        memcpy(row + offLl, eLl, embBytes);
+      }
+    }
+    return;
+  }
+  for (int i = 0; i < n; ++i) {
+    if (!b.paddingMask[i]) continue;
+    float* row = buf + (size_t)i * stride;
+    for (const CondPlan::Block& blk : plan.timeBlocks) {
+      memcpy(row + blk.off, blk.kind == CondPlan::Kind::TimeBb ? eBb : eLl, embBytes);
+    }
+  }
+}
+
+inline vector<float> condFeatures(const Batch& b, const Config& cfg, const Weights& w, double tBb,
+                                  double tLl, int recycleRemaining, int& dimOut) {
+  const CondPlan plan = CondPlan::build(b, cfg, w);
+  dimOut = plan.dim;
+  vector<float> data;
+  initCondStatic(b, plan, recycleRemaining, data);
+  if (b.n > 0 && !plan.timeBlocks.empty()) {
+    const vector<float> freqs = timeEmbeddingFreqs(cfg.tEmbDim);
+    vector<float> eBb((size_t)cfg.tEmbDim), eLl((size_t)cfg.tEmbDim);
+    fillTimeEmbedding(tBb, cfg.tEmbDim, freqs.data(), eBb.data());
+    fillTimeEmbedding(tLl, cfg.tEmbDim, freqs.data(), eLl.data());
+    updateCondTime(b, plan, eBb.data(), eLl.data(), data.data());
+  }
   return data;
+}
+
+#if RFD4P_FEAT_X86_AVX2
+inline bool rfd4pHasAvx2() {
+#if defined(__AVX2__)
+  return true;
+#else
+  static const bool supported = []() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return supported;
+#endif
+}
+
+__attribute__((target("avx2")))
+inline void computeDistRowAvx2(int n, float xi, float yi, float zi,
+                               const float* caX, const float* caY, const float* caZ,
+                               const float* lim, int nLim, bool monotonicLimits,
+                               float limMin, double invStep, int* rowBins) {
+  const __m256 vxi = _mm256_set1_ps(xi);
+  const __m256 vyi = _mm256_set1_ps(yi);
+  const __m256 vzi = _mm256_set1_ps(zi);
+  const float lim0 = nLim > 0 ? lim[0] : 0.f;
+  const float limLast = nLim > 0 ? lim[nLim - 1] : 0.f;
+  int j = 0;
+  for (; j + 8 <= n; j += 8) {
+    const __m256 dx = _mm256_sub_ps(vxi, _mm256_loadu_ps(caX + j));
+    const __m256 dy = _mm256_sub_ps(vyi, _mm256_loadu_ps(caY + j));
+    const __m256 dz = _mm256_sub_ps(vzi, _mm256_loadu_ps(caZ + j));
+    const __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                                    _mm256_mul_ps(dz, dz));
+    const __m256 vr = _mm256_sqrt_ps(d2);
+    float rBuf[8];
+    _mm256_storeu_ps(rBuf, vr);
+    for (int lane = 0; lane < 8; ++lane) {
+      const float r = rBuf[lane];
+      int bin = 0;
+      if (!monotonicLimits || nLim <= 0) {
+        while (bin < nLim && lim[bin] < r) ++bin;
+      } else if (!(lim0 < r)) {
+        bin = 0;
+      } else if (limLast < r) {
+        bin = nLim;
+      } else {
+        bin = (int)(((double)r - (double)limMin) * invStep);
+        if (bin < 0) bin = 0;
+        else if (bin >= nLim) bin = nLim - 1;
+        while (bin > 0 && !(lim[bin - 1] < r)) --bin;
+        while (bin < nLim && lim[bin] < r) ++bin;
+      }
+      rowBins[j + lane] = bin;
+    }
+  }
+  for (; j < n; ++j) {
+    const float dx = xi - caX[j];
+    const float dy = yi - caY[j];
+    const float dz = zi - caZ[j];
+    const float r = (float)std::sqrt((float)(dx * dx + dy * dy + dz * dz));
+    int bin = 0;
+    if (!monotonicLimits || nLim <= 0) {
+      while (bin < nLim && lim[bin] < r) ++bin;
+    } else if (!(lim0 < r)) {
+      bin = 0;
+    } else if (limLast < r) {
+      bin = nLim;
+    } else {
+      bin = (int)(((double)r - (double)limMin) * invStep);
+      if (bin < 0) bin = 0;
+      else if (bin >= nLim) bin = nLim - 1;
+      while (bin > 0 && !(lim[bin - 1] < r)) --bin;
+      while (bin < nLim && lim[bin] < r) ++bin;
+    }
+    rowBins[j] = bin;
+  }
+}
+#endif
+
+struct PairPlan {
+  enum class Kind : uint8_t {
+    Dist, BondMask, IsAromatic, CanonicalPolymerOrdering, BondOrder, IndexGroupPair,
+    MoleculeIdxPair, MoleculeEntityPair, TokenBondPathLength, NaSsPair
+  };
+  struct Block {
+    Kind kind;
+    int off;
+    int dim;
+  };
+  vector<Block> blocks;
+  vector<float> limits;
+  int dim = 0;
+  int seqSepDim = 64;
+  bool monotonicLimits = false;
+  float limMin = 0.f;
+  double invStep = 0.0;
+  bool hasDist = false;
+  bool allUnique = true;
+  int offDist = -1, offBondMask = -1, offIsAromatic = -1, offCanonical = -1, offBondOrder = -1;
+  int offIdxGrp = -1, offMolIdx = -1, offMolEnt = -1, offPathLen = -1, offNaSs = -1;
+
+  static PairPlan build(const Config& cfg) {
+    PairPlan p;
+    p.seqSepDim = cfg.seqSepDim;
+    p.limits.resize((size_t)(cfg.xtPairDistDim - 1));
+    for (int k = 0; k < cfg.xtPairDistDim - 1; ++k) {
+      p.limits[(size_t)k] = (float)(cfg.xtPairDistMin +
+                                    (cfg.xtPairDistMax - cfg.xtPairDistMin) * k / (cfg.xtPairDistDim - 2));
+    }
+    p.monotonicLimits = !p.limits.empty() && cfg.xtPairDistMax > cfg.xtPairDistMin &&
+                        std::isfinite(p.limits.front()) && std::isfinite(p.limits.back());
+    for (size_t k = 1; p.monotonicLimits && k < p.limits.size(); ++k) {
+      if (!(p.limits[k - 1] <= p.limits[k])) p.monotonicLimits = false;
+    }
+    if (p.monotonicLimits) {
+      p.limMin = p.limits.front();
+      const double span = (double)p.limits.back() - (double)p.limMin;
+      if (span > 0.0 && std::isfinite(span)) {
+        p.invStep = (double)(p.limits.size() - 1) / span;
+      } else {
+        p.monotonicLimits = false;
+      }
+    }
+    p.blocks.reserve(cfg.featsPairRepr.size());
+    auto regOff = [&](int& slot, int off) {
+      if (slot >= 0) p.allUnique = false;
+      slot = off;
+    };
+    for (const string& f : cfg.featsPairRepr) {
+      Block blk{};
+      blk.off = p.dim;
+      if (f == "xt_bb_ca_pair_dists" || f == "ca_coors_nm_pair_dists") {
+        blk.kind = Kind::Dist; blk.dim = cfg.xtPairDistDim; p.hasDist = true;
+        regOff(p.offDist, blk.off);
+      } else if (f == "bond_mask") {
+        blk.kind = Kind::BondMask; blk.dim = 1; regOff(p.offBondMask, blk.off);
+      } else if (f == "is_aromatic") {
+        blk.kind = Kind::IsAromatic; blk.dim = 1; regOff(p.offIsAromatic, blk.off);
+      } else if (f == "canonical_polymer_ordering") {
+        blk.kind = Kind::CanonicalPolymerOrdering; blk.dim = 1; regOff(p.offCanonical, blk.off);
+      } else if (f == "bond_order") {
+        blk.kind = Kind::BondOrder; blk.dim = 5; regOff(p.offBondOrder, blk.off);
+      } else if (f == "index_group_pair") {
+        blk.kind = Kind::IndexGroupPair; blk.dim = 1; regOff(p.offIdxGrp, blk.off);
+      } else if (f == "molecule_idx_pair") {
+        blk.kind = Kind::MoleculeIdxPair; blk.dim = 1; regOff(p.offMolIdx, blk.off);
+      } else if (f == "molecule_entity_pair") {
+        blk.kind = Kind::MoleculeEntityPair; blk.dim = 1; regOff(p.offMolEnt, blk.off);
+      } else if (f == "token_bond_path_length") {
+        blk.kind = Kind::TokenBondPathLength; blk.dim = cfg.seqSepDim; regOff(p.offPathLen, blk.off);
+      } else if (f == "na_ss_pair") {
+        blk.kind = Kind::NaSsPair; blk.dim = 2; regOff(p.offNaSs, blk.off);
+      } else {
+        fprintf(stderr, "pair feature '%s' not implemented\n", f.c_str());
+        exit(1);
+      }
+      p.blocks.push_back(blk);
+      p.dim += blk.dim;
+    }
+    return p;
+  }
+
+  void computeDistRow(int n, float xi, float yi, float zi,
+                      const float* caX, const float* caY, const float* caZ,
+                      int* rowBins) const {
+    const int nLim = (int)limits.size();
+    const float* lim = limits.data();
+#if RFD4P_FEAT_X86_AVX2
+    if (rfd4pHasAvx2()) {
+      computeDistRowAvx2(n, xi, yi, zi, caX, caY, caZ, lim, nLim, monotonicLimits, limMin,
+                         invStep, rowBins);
+      return;
+    }
+#endif
+    const float lim0 = nLim > 0 ? lim[0] : 0.f;
+    const float limLast = nLim > 0 ? lim[nLim - 1] : 0.f;
+    for (int j = 0; j < n; ++j) {
+      const float dx = xi - caX[j];
+      const float dy = yi - caY[j];
+      const float dz = zi - caZ[j];
+      const float r = (float)std::sqrt((float)(dx * dx + dy * dy + dz * dz));
+      int bin = 0;
+      if (!monotonicLimits || nLim <= 0) {
+        while (bin < nLim && lim[bin] < r) ++bin;
+      } else if (!(lim0 < r)) {
+        bin = 0;
+      } else if (limLast < r) {
+        bin = nLim;
+      } else {
+        bin = (int)(((double)r - (double)limMin) * invStep);
+        if (bin < 0) bin = 0;
+        else if (bin >= nLim) bin = nLim - 1;
+        while (bin > 0 && !(lim[bin - 1] < r)) --bin;
+        while (bin < nLim && lim[bin] < r) ++bin;
+      }
+      rowBins[j] = bin;
+    }
+  }
+};
+
+inline void fillPairRow(const Batch& b, const PairPlan& plan, int i, bool skipDists,
+                        const float* caX, const float* caY, const float* caZ,
+                        int* rowBins, float* rowOut) {
+  const int n = b.n;
+  const int dim = plan.dim;
+  if (!b.paddingMask[i] || n <= 0 || dim <= 0) return;
+  const bool useDist = !skipDists && plan.hasDist;
+  if (useDist) {
+    plan.computeDistRow(n, caX[i], caY[i], caZ[i], caX, caY, caZ, rowBins);
+  }
+  const size_t rowBase = (size_t)i * (size_t)n;
+  const uint8_t* pad = b.paddingMask.data();
+  const uint8_t* bondMaskRow = b.bondMask.data() + rowBase;
+  const uint8_t* isAromRow = b.isAromatic.data() + rowBase;
+  const int8_t* canonRow = b.canonicalPolymerOrdering.data() + rowBase;
+  const int* bondOrderRow = b.bondOrder.data() + rowBase;
+  const int* pathLenRow = b.tokenBondPathLength.data() + rowBase;
+  const int* naSsPairRow = b.naSsPair.data() + rowBase;
+  const int* naSsPairMaskRow = b.naSsPairMask.data() + rowBase;
+  const int* idxGrp = b.indexGroup.data();
+  const int* molIid = b.moleculeIid.data();
+  const int* molEnt = b.moleculeEntityId.data();
+  const int grpI = idxGrp[i];
+  const int molI = molIid[i];
+  const int entI = molEnt[i];
+  const int maxPath = plan.seqSepDim - 1;
+  if (plan.allUnique) {
+    const int offDist = useDist ? plan.offDist : -1;
+    const int offBondMask = plan.offBondMask;
+    const int offIsAromatic = plan.offIsAromatic;
+    const int offCanonical = plan.offCanonical;
+    const int offBondOrder = plan.offBondOrder;
+    const int offIdxGrp = plan.offIdxGrp;
+    const int offMolIdx = plan.offMolIdx;
+    const int offMolEnt = plan.offMolEnt;
+    const int offPathLen = plan.offPathLen;
+    const int offNaSs = plan.offNaSs;
+    float* d = rowOut;
+    for (int j = 0; j < n; ++j, d += dim) {
+      if (!pad[j]) continue;
+      if (offDist >= 0) d[offDist + rowBins[j]] = 1.f;
+      if (offBondMask >= 0) d[offBondMask] = (float)bondMaskRow[j];
+      if (offIsAromatic >= 0) d[offIsAromatic] = (float)isAromRow[j];
+      if (offCanonical >= 0) d[offCanonical] = (float)canonRow[j];
+      if (offBondOrder >= 0) d[offBondOrder + bondOrderRow[j]] = 1.f;
+      if (offIdxGrp >= 0) d[offIdxGrp] = idxGrp[j] == grpI ? 1.f : 0.f;
+      if (offMolIdx >= 0) d[offMolIdx] = molIid[j] == molI ? 1.f : 0.f;
+      if (offMolEnt >= 0) d[offMolEnt] = molEnt[j] == entI ? 1.f : 0.f;
+      if (offPathLen >= 0) {
+        const int pl = pathLenRow[j];
+        d[offPathLen + (pl < maxPath ? pl : maxPath)] = 1.f;
+      }
+      if (offNaSs >= 0) {
+        d[offNaSs] = (float)naSsPairRow[j];
+        d[offNaSs + 1] = (float)naSsPairMaskRow[j];
+      }
+    }
+    return;
+  }
+  float* d = rowOut;
+  for (int j = 0; j < n; ++j, d += dim) {
+    if (!pad[j]) continue;
+    for (const PairPlan::Block& blk : plan.blocks) {
+      float* p = d + blk.off;
+      switch (blk.kind) {
+        case PairPlan::Kind::Dist:
+          if (!skipDists) p[rowBins[j]] = 1.f;
+          break;
+        case PairPlan::Kind::BondMask: p[0] = (float)bondMaskRow[j]; break;
+        case PairPlan::Kind::IsAromatic: p[0] = (float)isAromRow[j]; break;
+        case PairPlan::Kind::CanonicalPolymerOrdering: p[0] = (float)canonRow[j]; break;
+        case PairPlan::Kind::BondOrder: p[bondOrderRow[j]] = 1.f; break;
+        case PairPlan::Kind::IndexGroupPair: p[0] = idxGrp[j] == grpI ? 1.f : 0.f; break;
+        case PairPlan::Kind::MoleculeIdxPair: p[0] = molIid[j] == molI ? 1.f : 0.f; break;
+        case PairPlan::Kind::MoleculeEntityPair: p[0] = molEnt[j] == entI ? 1.f : 0.f; break;
+        case PairPlan::Kind::TokenBondPathLength:
+          p[std::min(pathLenRow[j], maxPath)] = 1.f;
+          break;
+        case PairPlan::Kind::NaSsPair:
+          p[0] = (float)naSsPairRow[j];
+          p[1] = (float)naSsPairMaskRow[j];
+          break;
+      }
+    }
+  }
 }
 
 /** `pairFeatures` (`nn.pair_repr_builder.init_repr_factory`): `[n * n, 107]`. */
 inline vector<float> pairFeatures(const Batch& b, const Config& cfg, const vector<float>& caNm,
                                   bool skipDists, int& dimOut) {
   const int n = b.n;
-  vector<float> limits(cfg.xtPairDistDim - 1);
-  for (int k = 0; k < cfg.xtPairDistDim - 1; ++k) {
-    limits[k] = (float)(cfg.xtPairDistMin +
-                        (cfg.xtPairDistMax - cfg.xtPairDistMin) * k / (cfg.xtPairDistDim - 2));
-  }
-  vector<std::pair<string, int>> blocks;
-  for (const string& f : cfg.featsPairRepr) {
-    int d = -1;
-    if (f == "xt_bb_ca_pair_dists" || f == "ca_coors_nm_pair_dists") d = cfg.xtPairDistDim;
-    else if (f == "bond_mask" || f == "is_aromatic" || f == "canonical_polymer_ordering" ||
-             f == "index_group_pair" || f == "molecule_idx_pair" || f == "molecule_entity_pair")
-      d = 1;
-    else if (f == "bond_order") d = 5;
-    else if (f == "token_bond_path_length") d = cfg.seqSepDim;
-    else if (f == "na_ss_pair") d = 2;
-    else { fprintf(stderr, "pair feature '%s' not implemented\n", f.c_str()); exit(1); }
-    blocks.push_back({f, d});
-  }
-  int dim = 0;
-  for (const auto& [f, d] : blocks) dim += d;
-  dimOut = dim;
-  vector<float> data((size_t)n * n * dim, 0.f);
-  for (int i = 0; i < n; ++i) {
-    if (!b.paddingMask[i]) continue;
-    for (int j = 0; j < n; ++j) {
-      if (!b.paddingMask[j]) continue;
-      const size_t ij = (size_t)i * n + j;
-      size_t off = ij * dim;
-      for (size_t idx = 0; idx < blocks.size(); ++idx) {
-        const string& f = blocks[idx].first;
-        float* d = data.data() + off;
-        if (f == "xt_bb_ca_pair_dists" || f == "ca_coors_nm_pair_dists") {
-          if (!skipDists) {
-            const float dx = caNm[(size_t)i * 3] - caNm[(size_t)j * 3];
-            const float dy = caNm[(size_t)i * 3 + 1] - caNm[(size_t)j * 3 + 1];
-            const float dz = caNm[(size_t)i * 3 + 2] - caNm[(size_t)j * 3 + 2];
-            const float r = (float)std::sqrt((float)(dx * dx + dy * dy + dz * dz));
-            int bin = 0;
-            while (bin < (int)limits.size() && limits[bin] < r) ++bin;
-            d[bin] = 1.f;
-          }
-        } else if (f == "bond_mask") d[0] = (float)b.bondMask[ij];
-        else if (f == "is_aromatic") d[0] = (float)b.isAromatic[ij];
-        else if (f == "canonical_polymer_ordering") d[0] = (float)b.canonicalPolymerOrdering[ij];
-        else if (f == "bond_order") d[b.bondOrder[ij]] = 1.f;
-        else if (f == "index_group_pair") d[0] = b.indexGroup[i] == b.indexGroup[j] ? 1.f : 0.f;
-        else if (f == "molecule_idx_pair") d[0] = b.moleculeIid[i] == b.moleculeIid[j] ? 1.f : 0.f;
-        else if (f == "molecule_entity_pair")
-          d[0] = b.moleculeEntityId[i] == b.moleculeEntityId[j] ? 1.f : 0.f;
-        else if (f == "token_bond_path_length")
-          d[std::min(b.tokenBondPathLength[ij], cfg.seqSepDim - 1)] = 1.f;
-        else if (f == "na_ss_pair") {
-          d[0] = (float)b.naSsPair[ij];
-          d[1] = (float)b.naSsPairMask[ij];
-        }
-        off += blocks[idx].second;
-      }
+  const PairPlan plan = PairPlan::build(cfg);
+  dimOut = plan.dim;
+  vector<float> data((size_t)n * (size_t)n * (size_t)plan.dim, 0.f);
+  if (n <= 0 || plan.dim <= 0) return data;
+  vector<float> caX, caY, caZ;
+  vector<int> rowBins;
+  if (!skipDists && plan.hasDist) {
+    caX.resize((size_t)n);
+    caY.resize((size_t)n);
+    caZ.resize((size_t)n);
+    for (int i = 0; i < n; ++i) {
+      caX[(size_t)i] = caNm[(size_t)i * 3];
+      caY[(size_t)i] = caNm[(size_t)i * 3 + 1];
+      caZ[(size_t)i] = caNm[(size_t)i * 3 + 2];
     }
+    rowBins.resize((size_t)n);
+  }
+  const size_t rowStride = (size_t)n * (size_t)plan.dim;
+  for (int i = 0; i < n; ++i) {
+    fillPairRow(b, plan, i, skipDists, caX.data(), caY.data(), caZ.data(), rowBins.data(),
+                data.data() + (size_t)i * rowStride);
   }
   return data;
 }
@@ -837,25 +1328,24 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
   for (int k = 0; k < 3; ++k) b.centerShift[k] = centroid.shift[k];
   if (nTokens == 0) return b;
 
-  vector<string> uniqueChains;
-  for (const string& c : a.ids.chainIid) {
-    if (std::find(uniqueChains.begin(), uniqueChains.end(), c) == uniqueChains.end()) {
-      uniqueChains.push_back(c);
-    }
-  }
+  std::unordered_set<string> uniqueChainSet(a.ids.chainIid.begin(), a.ids.chainIid.end());
+  vector<string> uniqueChains(uniqueChainSet.begin(), uniqueChainSet.end());
   std::sort(uniqueChains.begin(), uniqueChains.end());
-  std::map<string, int> chainToIdx;
+  std::unordered_map<string, int> chainToIdx;
+  chainToIdx.reserve(uniqueChains.size());
   for (size_t i = 0; i < uniqueChains.size(); ++i) chainToIdx[uniqueChains[i]] = (int)i;
   std::set<int> molSet(a.ids.moleculeIid.begin(), a.ids.moleculeIid.end());
   const vector<int> uniqueMols(molSet.begin(), molSet.end());
-  std::map<int, int> molToIdx;
+  std::unordered_map<int, int> molToIdx;
+  molToIdx.reserve(uniqueMols.size());
   for (size_t i = 0; i < uniqueMols.size(); ++i) molToIdx[uniqueMols[i]] = (int)i;
   const vector<int> chainPerm = prng.permutation((int)uniqueChains.size());
   const vector<int> molPerm = prng.permutation((int)uniqueMols.size());
 
   std::set<int> entSet(a.ids.moleculeEntity.begin(), a.ids.moleculeEntity.end());
   const vector<int> uniqueEntities(entSet.begin(), entSet.end());
-  std::map<int, int> entityToIdx;
+  std::unordered_map<int, int> entityToIdx;
+  entityToIdx.reserve(uniqueEntities.size());
   for (size_t i = 0; i < uniqueEntities.size(); ++i) entityToIdx[uniqueEntities[i]] = (int)i;
   vector<int> entityIds(nAtoms);
   for (size_t i = 0; i < nAtoms; ++i) entityIds[i] = entityToIdx[a.ids.moleculeEntity[i]];
@@ -865,18 +1355,21 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
   if (cSeqIt != a.ann.strings.end() && cSeqIt->second.size() == nAtoms) cSeqNames = cSeqIt->second;
   if (isInference) {
     int nextEntity = (int)uniqueEntities.size();
-    vector<string> maskedChains;
+    std::unordered_set<string> maskedChainSet;
     for (size_t i = 0; i < nAtoms; ++i) {
       if (cSeqNames[i] != "<M>") continue;
-      const string& cid = a.ids.chainIid[i];
-      if (std::find(maskedChains.begin(), maskedChains.end(), cid) == maskedChains.end()) {
-        maskedChains.push_back(cid);
-      }
+      maskedChainSet.insert(a.ids.chainIid[i]);
     }
+    vector<string> maskedChains(maskedChainSet.begin(), maskedChainSet.end());
     std::sort(maskedChains.begin(), maskedChains.end());
-    for (const string& cid : maskedChains) {
-      for (size_t i = 0; i < nAtoms; ++i) if (a.ids.chainIid[i] == cid) entityIds[i] = nextEntity;
-      ++nextEntity;
+    if (!maskedChains.empty()) {
+      std::unordered_map<string, int> maskedChainEnt;
+      maskedChainEnt.reserve(maskedChains.size());
+      for (const string& cid : maskedChains) maskedChainEnt[cid] = nextEntity++;
+      for (size_t i = 0; i < nAtoms; ++i) {
+        const auto it = maskedChainEnt.find(a.ids.chainIid[i]);
+        if (it != maskedChainEnt.end()) entityIds[i] = it->second;
+      }
     }
   }
 
@@ -1044,11 +1537,11 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
   }
   for (size_t i = 0; i < b.coords.size(); ++i) b.coordsNm[i] = b.coords[i] / 10.0f;
 
-  const atoms::TokenBondFeatures tb = atoms::computeTokenBondFeatures(a, pathLengthCutoff,
-                                                                      isInference);
-  b.bondMask = tb.bondMask;
-  b.isAromatic = tb.isAromatic;
-  b.canonicalPolymerOrdering = tb.canonical;
+  atoms::TokenBondFeatures tb = atoms::computeTokenBondFeatures(a, pathLengthCutoff,
+                                                                isInference);
+  b.bondMask = std::move(tb.bondMask);
+  b.isAromatic = std::move(tb.isAromatic);
+  b.canonicalPolymerOrdering = std::move(tb.canonical);
   b.bondOrder.assign(tb.bondOrder.begin(), tb.bondOrder.end());
   b.tokenBondPathLength.assign(tb.pathLength.begin(), tb.pathLength.end());
 
@@ -1057,11 +1550,16 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
         string("condition_sequence-probability-") + tables::STANDARD_POLYMER_RESIDUES[k] +
         "_1_residue";
     auto it = a.ann.floats.find(key);
-    for (int t = 0; t < nTokens; ++t) {
-      b.seqProb[(size_t)k * nTokens + t] =
-          it != a.ann.floats.end() && it->second.size() == nAtoms
-              ? (float)it->second[tokStarts[t]]
-              : std::nanf("");
+    if (it != a.ann.floats.end() && it->second.size() == nAtoms) {
+      const vector<double>& col = it->second;
+      for (int t = 0; t < nTokens; ++t) {
+        b.seqProb[(size_t)k * nTokens + t] = (float)col[tokStarts[t]];
+      }
+    } else {
+      const float qnan = std::nanf("");
+      for (int t = 0; t < nTokens; ++t) {
+        b.seqProb[(size_t)k * nTokens + t] = qnan;
+      }
     }
   }
 
@@ -1117,7 +1615,8 @@ struct Dir {
   string path;
   vector<string> lines;
   FILE* bin = nullptr;
-  size_t offset = 0;
+  uint64_t offset = 0;
+  uint64_t streamRemaining = 0;
   explicit Dir(const string& p) : path(p) {
     std::error_code ec;
     std::filesystem::create_directories(p, ec);
@@ -1125,6 +1624,8 @@ struct Dir {
     bin = fopen((p + "/model.bin").c_str(), "wb");
     if (!bin) throw std::runtime_error("cannot write " + p + "/model.bin");
   }
+  Dir(const Dir&) = delete;
+  Dir& operator=(const Dir&) = delete;
   ~Dir() { if (bin) fclose(bin); }
   void meta(const string& key, double value) {
     char buf[256];
@@ -1133,32 +1634,174 @@ struct Dir {
     snprintf(buf, sizeof buf, "m meta/%s %.17g", key.c_str(), value);
     lines.push_back(buf);
   }
-  void tensor(const string& name, const vector<float>& v) {
+  void beginTensor(const string& name, uint64_t totalCount) {
+    if (streamRemaining != 0)
+      throw std::runtime_error("incomplete tensor write to " + path + "/model.bin");
+    if (!bin) throw std::runtime_error("cannot write " + path + "/model.bin");
     char buf[512];
-    snprintf(buf, sizeof buf, "t %s %zu %zu", name.c_str(), offset, v.size());
+    snprintf(buf, sizeof buf, "t %s %llu %llu", name.c_str(),
+             (unsigned long long)offset, (unsigned long long)totalCount);
+    lines.push_back(buf);
+    streamRemaining = totalCount;
+  }
+  void writeChunk(const float* data, size_t count) {
+    if (!bin) throw std::runtime_error("cannot write " + path + "/model.bin");
+    if ((uint64_t)count > streamRemaining)
+      throw std::runtime_error("chunk overflow writing " + path + "/model.bin");
+    if (count > 0 && fwrite(data, 4, count, bin) != count)
+      throw std::runtime_error("short write to " + path + "/model.bin");
+    offset += (uint64_t)count;
+    streamRemaining -= (uint64_t)count;
+  }
+  void endTensor() {
+    if (streamRemaining != 0)
+      throw std::runtime_error("incomplete tensor write to " + path + "/model.bin");
+  }
+  void tensor(const string& name, const vector<float>& v) {
+    if (streamRemaining != 0)
+      throw std::runtime_error("incomplete tensor write to " + path + "/model.bin");
+    if (!bin) throw std::runtime_error("cannot write " + path + "/model.bin");
+    char buf[512];
+    snprintf(buf, sizeof buf, "t %s %llu %llu", name.c_str(),
+             (unsigned long long)offset, (unsigned long long)v.size());
     lines.push_back(buf);
     if (!v.empty() && fwrite(v.data(), 4, v.size(), bin) != v.size())
       throw std::runtime_error("short write to " + path + "/model.bin");
-    offset += v.size();
+    offset += (uint64_t)v.size();
   }
   void ints(const string& name, const vector<int>& v) {
+    if (streamRemaining != 0)
+      throw std::runtime_error("incomplete tensor write to " + path + "/model.bin");
+    if (!bin) throw std::runtime_error("cannot write " + path + "/model.bin");
     char buf[512];
-    snprintf(buf, sizeof buf, "i %s %zu %zu", name.c_str(), offset, v.size());
+    snprintf(buf, sizeof buf, "i %s %llu %llu", name.c_str(),
+             (unsigned long long)offset, (unsigned long long)v.size());
     lines.push_back(buf);
     if (!v.empty() && fwrite(v.data(), 4, v.size(), bin) != v.size())
       throw std::runtime_error("short write to " + path + "/model.bin");
-    offset += v.size();
+    offset += (uint64_t)v.size();
   }
   void close() {
-    if (bin) { fclose(bin); bin = nullptr; }
-    FILE* idx = fopen((path + "/model.idx.tmp").c_str(), "w");
-    if (!idx) throw std::runtime_error("cannot write " + path + "/model.idx.tmp");
-    for (const string& l : lines) fprintf(idx, "%s\n", l.c_str());
-    fclose(idx);
+    if (streamRemaining != 0)
+      throw std::runtime_error("incomplete tensor write to " + path + "/model.bin");
+    if (bin) {
+      FILE* bfp = bin;
+      bin = nullptr;
+      const bool flushErr = fflush(bfp) != 0 || ferror(bfp) != 0;
+      const int savedErr = flushErr ? errno : 0;
+      const bool closeErr = fclose(bfp) != 0;
+      if (flushErr) {
+        errno = savedErr;
+        throw std::runtime_error("short write to " + path + "/model.bin");
+      }
+      if (closeErr)
+        throw std::runtime_error("short write to " + path + "/model.bin");
+    }
+    struct FileGuard {
+      FILE* fp = nullptr;
+      ~FileGuard() {
+        if (fp) {
+          const int savedErr = errno;
+          fclose(fp);
+          errno = savedErr;
+        }
+      }
+    } idxGuard{fopen((path + "/model.idx.tmp").c_str(), "w")};
+    if (!idxGuard.fp) throw std::runtime_error("cannot write " + path + "/model.idx.tmp");
+    for (const string& l : lines) {
+      if (fprintf(idxGuard.fp, "%s\n", l.c_str()) < 0)
+        throw std::runtime_error("cannot write " + path + "/model.idx.tmp");
+    }
+    FILE* idx = idxGuard.fp;
+    idxGuard.fp = nullptr;
+    const bool flushErr = fflush(idx) != 0 || ferror(idx) != 0;
+    const int savedErr = flushErr ? errno : 0;
+    const bool closeErr = fclose(idx) != 0;
+    if (flushErr) {
+      errno = savedErr;
+      throw std::runtime_error("cannot write " + path + "/model.idx.tmp");
+    }
+    if (closeErr)
+      throw std::runtime_error("cannot write " + path + "/model.idx.tmp");
     if (rename((path + "/model.idx.tmp").c_str(), (path + "/model.idx").c_str()) != 0)
       throw std::runtime_error("cannot rename " + path + "/model.idx.tmp");
   }
 };
+
+inline void writePairFeatures(Dir& outDir, const string& name, const Batch& b,
+                              const PairPlan& plan, const vector<float>& caNm, bool skipDists) {
+  const int n = b.n;
+  const size_t rowStride = (size_t)n * (size_t)plan.dim;
+  const uint64_t total = (uint64_t)n * (uint64_t)rowStride;
+  outDir.beginTensor(name, total);
+  if (total == 0) { outDir.endTensor(); return; }
+  vector<float> caX, caY, caZ;
+  vector<int> rowBins;
+  if (!skipDists && plan.hasDist) {
+    caX.resize((size_t)n);
+    caY.resize((size_t)n);
+    caZ.resize((size_t)n);
+    for (int i = 0; i < n; ++i) {
+      caX[(size_t)i] = caNm[(size_t)i * 3];
+      caY[(size_t)i] = caNm[(size_t)i * 3 + 1];
+      caZ[(size_t)i] = caNm[(size_t)i * 3 + 2];
+    }
+    rowBins.resize((size_t)n);
+  }
+  const size_t targetChunkFloats = 1024u * 1024u;  // ~4 MB L3-resident chunk
+  const int rowsPerChunk = std::max(1, std::min(n, (int)(targetChunkFloats / std::max<size_t>(1, rowStride))));
+  vector<float> chunk((size_t)rowsPerChunk * rowStride, 0.f);
+  for (int r0 = 0; r0 < n; r0 += rowsPerChunk) {
+    const int rc = std::min(rowsPerChunk, n - r0);
+    const size_t chunkFloats = (size_t)rc * rowStride;
+    if (r0 > 0) memset(chunk.data(), 0, chunkFloats * sizeof(float));
+    for (int dr = 0; dr < rc; ++dr) {
+      fillPairRow(b, plan, r0 + dr, skipDists, caX.data(), caY.data(), caZ.data(), rowBins.data(),
+                  chunk.data() + (size_t)dr * rowStride);
+    }
+    outDir.writeChunk(chunk.data(), chunkFloats);
+  }
+  outDir.endTensor();
+}
+
+inline void writeCondSteps(Dir& outDir, const string& name, const Batch& b,
+                           const CondPlan& plan, const vector<float>& stepEmbBb,
+                           const vector<float>& stepEmbLl, int steps, int recycleRemaining,
+                           vector<float>& stepBuf) {
+  const size_t stepFloats = (size_t)b.n * (size_t)plan.dim;
+  const uint64_t total = steps > 0 ? (uint64_t)steps * (uint64_t)stepFloats : 0;
+  outDir.beginTensor(name, total);
+  if (steps <= 0 || stepFloats == 0) { outDir.endTensor(); return; }
+  const size_t targetChunkFloats = 1024u * 1024u;  // ~4 MB L3-resident chunk
+  const int stepsPerChunk =
+      std::max(1, std::min(steps, (int)(targetChunkFloats / std::max<size_t>(1, stepFloats))));
+  initCondStatic(b, plan, recycleRemaining, stepBuf);
+  const size_t embDim = (size_t)plan.tEmbDim;
+  if (stepsPerChunk == 1) {
+    for (int s2 = 0; s2 < steps; ++s2) {
+      updateCondTime(b, plan, stepEmbBb.data() + (size_t)s2 * embDim,
+                     stepEmbLl.data() + (size_t)s2 * embDim, stepBuf.data());
+      outDir.writeChunk(stepBuf.data(), stepFloats);
+    }
+    outDir.endTensor();
+    return;
+  }
+  vector<float> chunk((size_t)stepsPerChunk * stepFloats);
+  for (int k = 0; k < stepsPerChunk; ++k) {
+    memcpy(chunk.data() + (size_t)k * stepFloats, stepBuf.data(), stepFloats * sizeof(float));
+  }
+  for (int s0 = 0; s0 < steps; s0 += stepsPerChunk) {
+    const int sc = std::min(stepsPerChunk, steps - s0);
+    for (int k = 0; k < sc; ++k) {
+      const int s2 = s0 + k;
+      updateCondTime(b, plan, stepEmbBb.data() + (size_t)s2 * embDim,
+                     stepEmbLl.data() + (size_t)s2 * embDim,
+                     chunk.data() + (size_t)k * stepFloats);
+    }
+    outDir.writeChunk(chunk.data(), (size_t)sc * stepFloats);
+  }
+  outDir.endTensor();
+}
 
 // ---------------------------------------------------------------- the sampler's starting state
 //
@@ -1248,65 +1891,101 @@ inline std::map<string, vector<int>> outputTables(const rfd4p::atoms::AtomArray&
   const vector<int>* secCol = intsOf("condition_secondary-structure_1_residue");
   const vector<int>* hotCol = intsOf("condition_hotspot_1_atom");
   const auto seqIt = a.ann.strings.find("condition_sequence_1_residue");
-  for (int tk = 0; tk < nTok; ++tk) {
-    const int a0 = starts[tk];
-    t["g/mTok"].push_back(a.site.isPolymer[a0] ? 1 : 0);
-    t["g/mTok"].push_back(a.isProtein.empty() ? 0 : a.isProtein[a0]);
-    t["g/mTok"].push_back(secCol ? (*secCol)[a0] : 0);
-    packString(a.ids.chainIid.empty() ? a.site.chainId[a0] : a.ids.chainIid[a0], 4, t["g/mChainIid"]);
-    packString(!a.ids.pnUnitIid.empty() ? a.ids.pnUnitIid[a0]
-               : a.ids.chainIid.empty() ? a.site.chainId[a0] : a.ids.chainIid[a0], 4, t["g/mPnUnit"]);
-    // The BATCH's molecule and entity ids (export_input.mjs has the note).
-    t["g/mTokMol"].push_back(b.moleculeIid[tk]);
-    t["g/mTokMol"].push_back(b.moleculeEntityId[tk]);
-    string compType = a.site.chemCompType[a0];
-    for (char& c : compType) c = (char)toupper((unsigned char)c);
-    packString(compType, 8, t["g/mCompType"]);
-    packString(seqIt == a.ann.strings.end() ? "<M>" : seqIt->second[a0], 2, t["g/mSeq"]);
-    for (const char* tok : tables::STANDARD_POLYMER_RESIDUES) {
-      const auto it = a.ann.floats.find(string("condition_sequence-probability-") + tok + "_1_residue");
-      const float v = it == a.ann.floats.end() ? NAN : (float)it->second[a0];
-      int32_t w;
-      memcpy(&w, &v, 4);
-      t["g/mSeqProb"].push_back(w);
+  const vector<double>* seqProbCols[28];
+  for (int c = 0; c < 28; ++c) {
+    const auto it = a.ann.floats.find(
+        string("condition_sequence-probability-") + tables::STANDARD_POLYMER_RESIDUES[c] + "_1_residue");
+    seqProbCols[c] = it == a.ann.floats.end() ? nullptr : &it->second;
+  }
+  auto packStringWord = [](const string& v) {
+    uint32_t packed = 0;
+    for (int k = 0; k < 4; ++k) {
+      if ((size_t)k < v.size()) packed |= (uint32_t)(unsigned char)v[(size_t)k] << (8 * k);
     }
-    t["g/outAtomize"].push_back(a.atomize.empty() ? 0 : a.atomize[a0]);
-    t["g/outHetero"].push_back(a.site.hetero[a0]);
-    t["g/outEntity"].push_back(a.site.labelEntityId.empty() ? 0 : a.site.labelEntityId[a0]);
-    packString(a.site.insCode[a0], 1, t["g/outInsCode"]);
-    packString(a.site.resName[a0], 2, t["g/outResName"]);
-    packString(srcIt == a.ann.strings.end() ? "." : srcIt->second[a0], 4, t["g/outSrcComp"]);
-    const bool atomised = !a.atomize.empty() && a.atomize[a0];
-    const int rt = tk < (int)b.residueType.size() ? b.residueType[tk] : -1;
-    for (int ai = starts[tk]; ai < starts[tk + 1]; ++ai) {
-      tokenOf[ai] = tk;
-      int slot = -1;
-      if (atomised) {
-        if (ai == a0) slot = 1;
-      } else if (rt >= 0 && rt < tables::N_TOKENS) {
-        for (int s2 = 0; s2 < 37; ++s2) {
-          if (a.site.atomName[ai] == tables::TOKEN_ATOMS[rt][s2]) { slot = s2; break; }
-        }
+    return (int)packed;
+  };
+  auto packDoubleWords = [](double v, int& loOut, int& hiOut) {
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    loOut = (int)(uint32_t)(bits & 0xffffffffu);
+    hiOut = (int)(uint32_t)(bits >> 32);
+  };
+  if (nTok > 0) {
+    vector<int>& mTok = t["g/mTok"];
+    vector<int>& mChainIid = t["g/mChainIid"];
+    vector<int>& mPnUnit = t["g/mPnUnit"];
+    vector<int>& mTokMol = t["g/mTokMol"];
+    vector<int>& mCompType = t["g/mCompType"];
+    vector<int>& mSeq = t["g/mSeq"];
+    vector<int>& mSeqProb = t["g/mSeqProb"];
+    vector<int>& outAtomize = t["g/outAtomize"];
+    vector<int>& outHetero = t["g/outHetero"];
+    vector<int>& outEntity = t["g/outEntity"];
+    vector<int>& outInsCode = t["g/outInsCode"];
+    vector<int>& outResName = t["g/outResName"];
+    vector<int>& outSrcComp = t["g/outSrcComp"];
+    mTok.reserve((size_t)nTok * 3);
+    mChainIid.reserve((size_t)nTok * 4);
+    mPnUnit.reserve((size_t)nTok * 4);
+    mTokMol.reserve((size_t)nTok * 2);
+    mCompType.reserve((size_t)nTok * 8);
+    mSeq.reserve((size_t)nTok * 2);
+    mSeqProb.reserve((size_t)nTok * 28);
+    outAtomize.reserve((size_t)nTok);
+    outHetero.reserve((size_t)nTok);
+    outEntity.reserve((size_t)nTok);
+    outInsCode.reserve((size_t)nTok);
+    outResName.reserve((size_t)nTok * 2);
+    outSrcComp.reserve((size_t)nTok * 4);
+    for (int tk = 0; tk < nTok; ++tk) {
+      const int a0 = starts[tk];
+      mTok.push_back(a.site.isPolymer[a0] ? 1 : 0);
+      mTok.push_back(a.isProtein.empty() ? 0 : a.isProtein[a0]);
+      mTok.push_back(secCol ? (*secCol)[a0] : 0);
+      packString(a.ids.chainIid.empty() ? a.site.chainId[a0] : a.ids.chainIid[a0], 4, mChainIid);
+      packString(!a.ids.pnUnitIid.empty() ? a.ids.pnUnitIid[a0]
+                 : a.ids.chainIid.empty() ? a.site.chainId[a0] : a.ids.chainIid[a0], 4, mPnUnit);
+      // The BATCH's molecule and entity ids (export_input.mjs has the note).
+      mTokMol.push_back(b.moleculeIid[tk]);
+      mTokMol.push_back(b.moleculeEntityId[tk]);
+      string compType = a.site.chemCompType[a0];
+      for (char& c : compType) c = (char)toupper((unsigned char)c);
+      packString(compType, 8, mCompType);
+      packString(seqIt == a.ann.strings.end() ? "<M>" : seqIt->second[a0], 2, mSeq);
+      for (int c = 0; c < 28; ++c) {
+        const float v = !seqProbCols[c] ? NAN : (float)(*seqProbCols[c])[a0];
+        int32_t w;
+        memcpy(&w, &v, 4);
+        mSeqProb.push_back(w);
       }
-      if (slot < 0) continue;
-      const size_t at = (size_t)tk * 37 + slot;
-      slotOf[ai] = (int)at;
-      hot[at] = hotCol && (*hotCol)[ai] ? 1 : 0;
-      vector<int> one;
-      packString(a.site.atomName[ai], 1, one);
-      name[at] = one[0];
-      one.clear();
-      packString(a.site.element[ai], 1, one);
-      elem[at] = one[0];
-      chg[at] = a.site.charge[ai];
-      one.clear();
-      packDouble(a.site.bFactor[ai], one);
-      bfac[at * 2] = one[0];
-      bfac[at * 2 + 1] = one[1];
-      one.clear();
-      packDouble(a.site.occupancy[ai], one);
-      occ[at * 2] = one[0];
-      occ[at * 2 + 1] = one[1];
+      outAtomize.push_back(a.atomize.empty() ? 0 : a.atomize[a0]);
+      outHetero.push_back(a.site.hetero[a0]);
+      outEntity.push_back(a.site.labelEntityId.empty() ? 0 : a.site.labelEntityId[a0]);
+      packString(a.site.insCode[a0], 1, outInsCode);
+      packString(a.site.resName[a0], 2, outResName);
+      packString(srcIt == a.ann.strings.end() ? "." : srcIt->second[a0], 4, outSrcComp);
+      const bool atomised = !a.atomize.empty() && a.atomize[a0];
+      const int rt = tk < (int)b.residueType.size() ? b.residueType[tk] : -1;
+      for (int ai = starts[tk]; ai < starts[tk + 1]; ++ai) {
+        tokenOf[ai] = tk;
+        int slot = -1;
+        if (atomised) {
+          if (ai == a0) slot = 1;
+        } else if (rt >= 0 && rt < tables::N_TOKENS) {
+          for (int s2 = 0; s2 < 37; ++s2) {
+            if (a.site.atomName[ai] == tables::TOKEN_ATOMS[rt][s2]) { slot = s2; break; }
+          }
+        }
+        if (slot < 0) continue;
+        const size_t at = (size_t)tk * 37 + slot;
+        slotOf[ai] = (int)at;
+        hot[at] = hotCol && (*hotCol)[ai] ? 1 : 0;
+        name[at] = packStringWord(a.site.atomName[ai]);
+        elem[at] = packStringWord(a.site.element[ai]);
+        chg[at] = a.site.charge[ai];
+        packDoubleWords(a.site.bFactor[ai], bfac[at * 2], bfac[at * 2 + 1]);
+        packDoubleWords(a.site.occupancy[ai], occ[at * 2], occ[at * 2 + 1]);
+      }
     }
   }
   // Every input atom, `IN_ATOM_WORDS` each, and the bonds as triples (export_input.mjs has the
@@ -1317,6 +1996,7 @@ inline std::map<string, vector<int>> outputTables(const rfd4p::atoms::AtomArray&
   const vector<double>* crdCol =
       crdIt != a.ann.floats.end() && crdIt->second.size() == a.n() * 3 ? &crdIt->second : nullptr;
   vector<int>& row = t["g/mInAtom"];
+  row.reserve(a.n() * 24);
   for (size_t ai = 0; ai < a.n(); ++ai) {
     const bool crd = crdCol && std::isfinite((*crdCol)[ai * 3]) && std::isfinite((*crdCol)[ai * 3 + 1]) &&
                      std::isfinite((*crdCol)[ai * 3 + 2]);
@@ -1349,6 +2029,7 @@ inline std::map<string, vector<int>> outputTables(const rfd4p::atoms::AtomArray&
     row.push_back(b.moleculeEntityId[tokenOf[ai]]);
   }
   vector<int>& bonds = t["g/mInBonds"];
+  bonds.reserve(a.bonds.size() * 3);
   for (const auto& bd : a.bonds) {
     bonds.push_back(bd.u);
     bonds.push_back(bd.v);
@@ -1538,7 +2219,7 @@ int run(int argc, char** argv) try {
       // Its dictionary entries as a job's (`--ccd=`, else RCSB), and the chemistry the link
       // products change - charge, element and every bond - beside each atom.
       const rfd4p::atoms::AtomArray src =
-          rfd4p::atoms::fromCif(text, false, rfd4p::fresh::ccdBlocksForRawStructure(text, ccdFile));
+          rfd4p::atoms::fromBlock(block, false, rfd4p::fresh::ccdBlocksForRawBlock(block, ccdFile));
       printf("unann\t%zu\t%zu\t%zu\t%zu\n", src.n(), src.ann.ints.size(),
              src.ann.floats.size(), src.ann.strings.size());
       for (size_t i = 0; i < src.n(); ++i) {
@@ -1553,7 +2234,7 @@ int run(int argc, char** argv) try {
     if (!selectStr.empty()) {
       // `--select=` evaluates one selection against the structure and dumps the mask, which is
       // the only way to hold the path language to the reference's without a whole job.
-      rfd4p::atoms::AtomArray src = rfd4p::atoms::fromCif(text);
+      rfd4p::atoms::AtomArray src = rfd4p::atoms::fromBlock(block);
       const vector<uint8_t> m = rfd4p::selection::evalSelection(src, selectStr);
       printf("select\t%zu", m.size());
       for (const uint8_t v : m) printf("\t%d", (int)v);
@@ -1564,7 +2245,7 @@ int run(int argc, char** argv) try {
       // `--conditions=<json>` with `--contig=` runs the spec path over the structure: contig,
       // then conditions against the INPUT's residue numbers, and dumps every annotation they
       // wrote.
-      rfd4p::atoms::AtomArray src = rfd4p::atoms::fromCif(text);
+      rfd4p::atoms::AtomArray src = rfd4p::atoms::fromBlock(block);
       vector<int> originalResId = src.site.resId;
       if (!contigStr.empty()) {
         const rfd4p::contig::Applied applied = rfd4p::contig::applyContig(src, contigStr);
@@ -1624,7 +2305,7 @@ int run(int argc, char** argv) try {
       return 0;
     }
     if (!contigStr.empty()) {
-      rfd4p::atoms::AtomArray src = rfd4p::atoms::fromCif(text);
+      rfd4p::atoms::AtomArray src = rfd4p::atoms::fromBlock(block);
       const rfd4p::contig::Applied applied = rfd4p::contig::applyContig(src, contigStr);
       const rfd4p::atoms::AtomArray& r = applied.atomArray;
       printf("contig\t%zu\n", r.n());
@@ -2354,14 +3035,15 @@ int run(int argc, char** argv) try {
         bool opened = false;
         const string cifText = rfd4p::bcif::readStructureFile(path, &opened);
         if (!opened) { fprintf(stderr, "no %s\n", path.c_str()); return 1; }
+        rfd4p::cif::Block parsedBlock = rfd4p::bcif::parseStructure(cifText);
         const vector<rfd4p::cif::Block> ccdBlocks =
-            annotated ? vector<rfd4p::cif::Block>{} : rfd4p::fresh::ccdBlocksForRawStructure(cifText, ccdFile);
-        parts.push_back(rfd4p::atoms::fromCif(cifText, annotated, ccdBlocks));
+            annotated ? vector<rfd4p::cif::Block>{} : rfd4p::fresh::ccdBlocksForRawBlock(parsedBlock, ccdFile);
+        parts.push_back(rfd4p::atoms::fromBlock(parsedBlock, annotated, ccdBlocks));
         allCcd.insert(allCcd.end(), ccdBlocks.begin(), ccdBlocks.end());
-        inputBlocks.push_back(rfd4p::bcif::parseStructure(cifText));
-        inputBlocks.insert(inputBlocks.end(), ccdBlocks.begin(), ccdBlocks.end());
         // A structure that IS the job is upstream's direct path: its biological assembly 1.
-        if (!specMode) parts.back() = rfd4p::atoms::biologicalAssemblyOne(parts.back(), rfd4p::bcif::parseStructure(cifText));
+        if (!specMode) parts.back() = rfd4p::atoms::biologicalAssemblyOne(parts.back(), parsedBlock);
+        inputBlocks.push_back(std::move(parsedBlock));
+        inputBlocks.insert(inputBlocks.end(), ccdBlocks.begin(), ccdBlocks.end());
       }
       if (parts.size() == 1) {
         src = std::move(parts[0]);
@@ -2478,6 +3160,7 @@ int run(int argc, char** argv) try {
   const int zDim = cfg.latentZDim;
   vector<float> xBb((size_t)n * 3), xLl((size_t)n * zDim);
   rng.randn(xBb.data(), xBb.size());
+  vector<int> noiseGroups;
   {
     double mean[3] = {0, 0, 0};
     int live = 0;
@@ -2491,19 +3174,21 @@ int run(int argc, char** argv) try {
       if (!emit.bb[i]) continue;
       for (int k = 0; k < 3; ++k) xBb[i * 3 + k] = (float)(xBb[i * 3 + k] - (float)mean[k]);
     }
-    vector<int> groups;
+    std::unordered_set<int> groupSet;
     for (int i = 0; i < n; ++i) {
-      if (emit.bb[i] && !b.coordCondMask[i] &&
-          std::find(groups.begin(), groups.end(), b.moleculeIid[i]) == groups.end()) {
-        groups.push_back(b.moleculeIid[i]);
-      }
+      if (emit.bb[i] && !b.coordCondMask[i]) groupSet.insert(b.moleculeIid[i]);
     }
-    std::sort(groups.begin(), groups.end());
-    for (int g : groups) {
+    noiseGroups.assign(groupSet.begin(), groupSet.end());
+    std::sort(noiseGroups.begin(), noiseGroups.end());
+    if (noiseGroups.size() == 1) {
+      const int g0 = noiseGroups[0];
       float off[4];
       rng.randn(off, 3);
+      const float scaled[3] = {(float)(CENTERING_SCALE * (double)off[0]),
+                               (float)(CENTERING_SCALE * (double)off[1]),
+                               (float)(CENTERING_SCALE * (double)off[2])};
       for (int i = 0; i < n; ++i) {
-        if (!emit.bb[i] || b.coordCondMask[i] || b.moleculeIid[i] != g) continue;
+        if (!emit.bb[i] || b.coordCondMask[i] || b.moleculeIid[i] != g0) continue;
         for (int k = 0; k < 3; ++k) {
           // 🔴 THE SCALE IS A DOUBLE, AND WRITING IT `0.2f` IS A DIFFERENT MULTIPLIER. The
           // reference's `centeringScale` is JavaScript's 0.2 - the double - times a float drawn
@@ -2511,8 +3196,23 @@ int run(int argc, char** argv) try {
           // and lands one ulp out on about a fifth of tokens; at 53 and 100 residues it happened
           // to agree everywhere, and at 1, 2, 7 and 257 it did not. A sweep of lengths is what
           // separates "exact" from "exact on the length I tried".
-          xBb[i * 3 + k] = (float)(xBb[i * 3 + k] + (float)(CENTERING_SCALE * (double)off[k]));
+          xBb[i * 3 + k] = (float)(xBb[i * 3 + k] + scaled[k]);
         }
+      }
+    } else if (!noiseGroups.empty()) {
+      std::unordered_map<int, std::array<float, 3>> groupOff;
+      groupOff.reserve(noiseGroups.size());
+      for (int grp : noiseGroups) {
+        float off[4];
+        rng.randn(off, 3);
+        groupOff[grp] = {(float)(CENTERING_SCALE * (double)off[0]),
+                         (float)(CENTERING_SCALE * (double)off[1]),
+                         (float)(CENTERING_SCALE * (double)off[2])};
+      }
+      for (int i = 0; i < n; ++i) {
+        if (!emit.bb[i] || b.coordCondMask[i]) continue;
+        const auto& scaled = groupOff[b.moleculeIid[i]];
+        for (int k = 0; k < 3; ++k) xBb[i * 3 + k] = (float)(xBb[i * 3 + k] + scaled[k]);
       }
     }
     rng.randn(xLl.data(), xLl.size());
@@ -2558,41 +3258,13 @@ int run(int argc, char** argv) try {
   std::set<int> crdUniqSet(b.coordGroup.begin(), b.coordGroup.end());
   crdUniqSet.erase(-1);
   const vector<int> crdUniq(crdUniqSet.begin(), crdUniqSet.end());
-  vector<int> crdPerm;
-  {
-    // One stream, consumed exactly as `sample_noise` then the step loop do: the backbone, its
-    // per-molecule offsets, the latents, then a permutation at the top of every step.
-    Rng gp((uint64_t)seed);
-    vector<float> skip((size_t)std::max<size_t>((size_t)n * zDim, 3));
-    gp.randn(skip.data(), (size_t)n * 3);
-    vector<int> mgroups;
-    for (int i = 0; i < n; ++i) {
-      if (emit.bb[i] && !b.coordCondMask[i] &&
-          std::find(mgroups.begin(), mgroups.end(), b.moleculeIid[i]) == mgroups.end()) {
-        mgroups.push_back(b.moleculeIid[i]);
-      }
-    }
-    for (size_t k = 0; k < mgroups.size(); ++k) gp.randn(skip.data(), 3);
-    gp.randn(skip.data(), (size_t)n * zDim);
-    for (int s2 = 0; s2 < nsteps; ++s2) {
-      const vector<int> perm = gp.randperm((int)crdUniq.size());
-      crdPerm.insert(crdPerm.end(), perm.begin(), perm.end());
-      for (int dm = 0; dm < 2; ++dm) {
-        const Schedule& sc = dm ? schedLl : schedBb;
-        const double t2 = dm ? (float)schedLl.ts[s2] : (float)schedBb.ts[s2];
-        if (rfd4p::isStochastic(t2, sc.step)) {
-          vector<float> tmp((size_t)n * (dm ? zDim : 3));
-          gp.randn(tmp.data(), tmp.size());
-        }
-      }
-    }
-  }
-  const vector<float> seq =
-      seqFeatures(b, cfg, w, xBb, xLl, seqDim, crdUniq,
-                  crdPerm.empty() ? vector<int>() : vector<int>(crdPerm.begin(),
-                                                                crdPerm.begin() + crdUniq.size()));
-  const vector<float> cond0 = condFeatures(b, cfg, w, tBb, tLl, -1, condDim);
-  const vector<float> cond1 = condFeatures(b, cfg, w, tBb, tLl, 1, condDim);
+  // One stream, consumed exactly as `sample_noise` then the step loop do: the backbone, its
+  // per-molecule offsets, the latents, then a permutation at the top of every step.
+  // `rng` is already positioned immediately after `sample_noise` and `in/seq` uses step 0's permutation.
+  const vector<int> crdPerm0 = crdUniq.empty() ? vector<int>() : rng.randperm((int)crdUniq.size());
+  vector<float> seq = seqFeatures(b, cfg, w, xBb, xLl, seqDim, crdUniq, crdPerm0);
+  const CondPlan condPlan = CondPlan::build(b, cfg, w);
+  condDim = condPlan.dim;
   int recycleCondOff = -1;
   {
     int off = 0;
@@ -2605,17 +3277,24 @@ int run(int argc, char** argv) try {
   const bool hasRecycleRemaining = recycleCondOff >= 0;
   // (one bucket is cond1 itself)
   const bool emitRecycleBuckets = hasRecycleRemaining && cfg.recycleDim > 1;
-  vector<vector<float>> condRem;
-  if (emitRecycleBuckets) {
-    condRem.resize((size_t)cfg.recycleDim);
-    for (int k = 0; k < cfg.recycleDim; ++k) {
-      if (k == 1) continue;
-      int dK = 0;
-      condRem[(size_t)k] = condFeatures(b, cfg, w, tBb, tLl, k, dK);
+  const PairPlan pairPlan = PairPlan::build(cfg);
+  pairDim = pairPlan.dim;
+  const vector<float> timeFreqs = timeEmbeddingFreqs(cfg.tEmbDim);
+  vector<float> embBb0((size_t)cfg.tEmbDim), embLl0((size_t)cfg.tEmbDim);
+  fillTimeEmbedding(tBb, cfg.tEmbDim, timeFreqs.data(), embBb0.data());
+  fillTimeEmbedding(tLl, cfg.tEmbDim, timeFreqs.data(), embLl0.data());
+  vector<float> pairCond(cfg.featsPairCond.size() * (size_t)cfg.tEmbDim, 0.f);
+  for (size_t k = 0; k < cfg.featsPairCond.size(); ++k) {
+    const string& f = cfg.featsPairCond[k];
+    if (f == "time_emb_bb_ca") {
+      memcpy(pairCond.data() + k * (size_t)cfg.tEmbDim, embBb0.data(), (size_t)cfg.tEmbDim * sizeof(float));
+    } else if (f == "time_emb_local_latents") {
+      memcpy(pairCond.data() + k * (size_t)cfg.tEmbDim, embLl0.data(), (size_t)cfg.tEmbDim * sizeof(float));
+    } else {
+      fprintf(stderr, "pair conditioning feature '%s' not implemented\n", f.c_str());
+      exit(1);
     }
   }
-  const vector<float> pair = pairFeatures(b, cfg, xBb, false, pairDim);
-  const vector<float> pairCond = pairCondFeatures(cfg, tBb, tLl);
 
   // Validate all decoder, partial-run, and encoder config dimensions BEFORE opening/truncating any output files.
   const int decLayers = cfgInt(dec, "nlayers", 12, 1, 1024);
@@ -2738,15 +3417,23 @@ int run(int argc, char** argv) try {
   dir.meta("decCondDim", decCondDim);
   dir.meta("decHeads", decHeads);
   dir.meta("decFeatDim", decFeatDim);
+  vector<float> condStepBuf;
   dir.tensor("in/seq", seq);
-  dir.tensor("in/cond0", cond0);
-  dir.tensor("in/cond1", cond1);
+  vector<float>().swap(seq);
+  initCondStatic(b, condPlan, -1, condStepBuf);
+  updateCondTime(b, condPlan, embBb0.data(), embLl0.data(), condStepBuf.data());
+  dir.tensor("in/cond0", condStepBuf);
+  initCondStatic(b, condPlan, 1, condStepBuf);
+  updateCondTime(b, condPlan, embBb0.data(), embLl0.data(), condStepBuf.data());
+  dir.tensor("in/cond1", condStepBuf);
   if (emitRecycleBuckets) {
     for (int k = 0; k < cfg.recycleDim; ++k) {
-      dir.tensor("in/condRem" + std::to_string(k), k == 1 ? cond1 : condRem[(size_t)k]);
+      initCondStatic(b, condPlan, k, condStepBuf);
+      updateCondTime(b, condPlan, embBb0.data(), embLl0.data(), condStepBuf.data());
+      dir.tensor("in/condRem" + std::to_string(k), condStepBuf);
     }
   }
-  dir.tensor("in/pair", pair);
+  writePairFeatures(dir, "in/pair", b, pairPlan, xBb, false);
   dir.tensor("in/pairCond", pairCond);
   {
     vector<float> m(n), attn(n);
@@ -2816,29 +3503,23 @@ int run(int argc, char** argv) try {
     printf("%s-enc: %d encoder columns\n", out.c_str(), encWidth);
   }
 
-  int pairNoDistDim = 0;
-  const vector<float> pairNoDist = pairFeatures(b, cfg, xBb, true, pairNoDistDim);
-  vector<float> condAll, cond1All, pairCondAll;
-  vector<vector<float>> condRemAll;
-  if (emitRecycleBuckets) condRemAll.resize((size_t)cfg.recycleDim);
+  vector<float> stepEmbBb((size_t)steps * (size_t)cfg.tEmbDim);
+  vector<float> stepEmbLl((size_t)steps * (size_t)cfg.tEmbDim);
+  const size_t pcStride = cfg.featsPairCond.size() * (size_t)cfg.tEmbDim;
+  vector<float> pairCondAll((size_t)steps * pcStride, 0.f);
   vector<int> stochastic;
+  stochastic.reserve((size_t)steps * 2);
   for (int s2 = 0; s2 < steps; ++s2) {
     const double t2Bb = (float)genBb.ts[s2], t2Ll = (float)genLl.ts[s2];
-    int d0 = 0, d1 = 0;
-    const vector<float> c0 = condFeatures(b, cfg, w, t2Bb, t2Ll, -1, d0);
-    const vector<float> c1 = condFeatures(b, cfg, w, t2Bb, t2Ll, 1, d1);
-    const vector<float> pc = pairCondFeatures(cfg, t2Bb, t2Ll);
-    condAll.insert(condAll.end(), c0.begin(), c0.end());
-    cond1All.insert(cond1All.end(), c1.begin(), c1.end());
-    if (emitRecycleBuckets) {
-      for (int k = 0; k < cfg.recycleDim; ++k) {
-        if (k == 1) continue;
-        int dK = 0;
-        const vector<float> cK = condFeatures(b, cfg, w, t2Bb, t2Ll, k, dK);
-        condRemAll[(size_t)k].insert(condRemAll[(size_t)k].end(), cK.begin(), cK.end());
-      }
+    float* eBb = stepEmbBb.data() + (size_t)s2 * (size_t)cfg.tEmbDim;
+    float* eLl = stepEmbLl.data() + (size_t)s2 * (size_t)cfg.tEmbDim;
+    fillTimeEmbedding(t2Bb, cfg.tEmbDim, timeFreqs.data(), eBb);
+    fillTimeEmbedding(t2Ll, cfg.tEmbDim, timeFreqs.data(), eLl);
+    float* pcRow = pairCondAll.data() + (size_t)s2 * pcStride;
+    for (size_t k = 0; k < cfg.featsPairCond.size(); ++k) {
+      const float* srcEmb = cfg.featsPairCond[k] == "time_emb_bb_ca" ? eBb : eLl;
+      memcpy(pcRow + k * (size_t)cfg.tEmbDim, srcEmb, (size_t)cfg.tEmbDim * sizeof(float));
     }
-    pairCondAll.insert(pairCondAll.end(), pc.begin(), pc.end());
     for (int dm = 0; dm < 2; ++dm) {
       const Schedule& sc = dm ? genLl : genBb;
       const double t2 = dm ? t2Ll : t2Bb;
@@ -2853,19 +3534,27 @@ int run(int argc, char** argv) try {
   vector<int> genPerm;
   {
     Rng g2((uint64_t)seed);
-    auto take = [&](size_t count) {
-      const size_t at = noise.size();
-      noise.resize(at + count);
-      g2.randn(noise.data() + at, count);
-    };
-    vector<int> groups;
-    for (int i = 0; i < n; ++i) {
-      if (emit.bb[i] && !b.coordCondMask[i] &&
-          std::find(groups.begin(), groups.end(), b.moleculeIid[i]) == groups.end()) {
-        groups.push_back(b.moleculeIid[i]);
-      }
+    const vector<int>& groups = noiseGroups;
+    size_t totalNoise = 0;
+    if (isPartial) {
+      totalNoise += (size_t)n * (size_t)zDim + (size_t)n * 3 + (size_t)n * (size_t)zDim + groups.size() * 3;
+      if (inverseFolding) totalNoise += (size_t)n * 3 + groups.size() * 3;
+    } else {
+      totalNoise += (size_t)n * 3 + groups.size() * 3 + (size_t)n * (size_t)zDim;
     }
-    std::sort(groups.begin(), groups.end());
+    for (int s2 = 0; s2 < steps; ++s2) {
+      for (int dm = 0; dm < 2; ++dm) {
+        if (stochastic[s2 * 2 + dm]) totalNoise += (size_t)n * (size_t)(dm ? zDim : 3);
+      }
+      if (inverseFolding && s2 < steps - 1) totalNoise += (size_t)n * 3 + groups.size() * 3;
+    }
+    noise.resize(totalNoise);
+    size_t noiseAt = 0;
+    auto take = [&](size_t count) {
+      g2.randn(noise.data() + noiseAt, count);
+      noiseAt += count;
+    };
+    genPerm.reserve((size_t)steps * crdUniq.size());
     // 🔴 THE DRAW ORDER IS THE SPECIFICATION, AND A PARTIAL RUN'S IS NOT THE ORDINARY ONE.
     // `corrupt_batch` draws the backbone's noise, then the latents', then the per-molecule
     // offsets - where `sample_noise` draws the backbone, the offsets, then the latents - and the
@@ -3005,16 +3694,19 @@ int run(int argc, char** argv) try {
     g.ints("g/chiralFrames", b.chiralFrameAtoms);
     g.ints("g/chiralOwners", b.chiralSlotOwner);
   }
-  g.tensor("g/pairNoDist", pairNoDist);
-  g.tensor("g/cond", condAll);
-  g.tensor("g/cond1", cond1All);
+  writePairFeatures(g, "g/pairNoDist", b, pairPlan, xBb, true);
+  writeCondSteps(g, "g/cond", b, condPlan, stepEmbBb, stepEmbLl, steps, -1, condStepBuf);
+  writeCondSteps(g, "g/cond1", b, condPlan, stepEmbBb, stepEmbLl, steps, 1, condStepBuf);
   if (emitRecycleBuckets) {
     for (int k = 0; k < cfg.recycleDim; ++k) {
-      g.tensor("g/condRem" + std::to_string(k), k == 1 ? cond1All : condRemAll[(size_t)k]);
+      writeCondSteps(g, "g/condRem" + std::to_string(k), b, condPlan, stepEmbBb, stepEmbLl, steps,
+                     k, condStepBuf);
     }
   }
+  vector<float>().swap(condStepBuf);
   g.tensor("g/pairCond", pairCondAll);
   g.tensor("g/noise", noise);
+  vector<float>().swap(noise);
   {
     vector<float> eb(n), el(n);
     for (int i = 0; i < n; ++i) { eb[i] = emit.bb[i]; el[i] = emit.ll[i]; }

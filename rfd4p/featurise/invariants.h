@@ -3,10 +3,12 @@
 // upstream's words, every check it names listed; tools/check-rfd4p-invariants.py holds the
 // verdicts to upstream's.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "atoms.h"
@@ -266,18 +268,30 @@ inline void bondLengths(Context<B>& c, vector<Violation>& out) {
            a.site.insCode[bd.u] != a.site.insCode[bd.v];
   };
   vector<uint8_t> outgoing(n, 0), incoming(n, 0);
-  std::set<std::pair<string, int>> kinds;
+  std::map<std::pair<string, int>, std::pair<string, string>> kindAtoms;
   for (const cif::Bond& bd : a.bonds) {
     if (!resolved(bd.u) || !resolved(bd.v) || !inter(bd)) continue;
-    kinds.insert({a.site.resName[bd.u], tokenType(bd.u)});
-    kinds.insert({a.site.resName[bd.v], tokenType(bd.v)});
+    for (const int end : {bd.u, bd.v}) {
+      auto key = std::make_pair(a.site.resName[end], tokenType(end));
+      if (!kindAtoms.count(key)) kindAtoms.emplace(std::move(key), polymerizationNames(a.site.resName[end], tokenType(end)));
+    }
   }
-  for (const auto& [resName, rt] : kinds) {
-    const auto [exitAtom, entryAtom] = polymerizationNames(resName, rt);
+  if (!kindAtoms.empty()) {
+    // Cache the previous residue lookup (adjacent atoms almost always share resName & tokenType).
+    const string* lastRes = nullptr;
+    int lastRt = -1;
+    const std::pair<string, string>* lastPair = nullptr;
     for (size_t i = 0; i < n; ++i) {
-      if (a.site.resName[i] != resName || tokenType((int)i) != rt) continue;
-      if (!exitAtom.empty() && a.site.atomName[i] == exitAtom) outgoing[i] = 1;
-      if (!entryAtom.empty() && a.site.atomName[i] == entryAtom) incoming[i] = 1;
+      const int rt = tokenType((int)i);
+      if (!lastRes || *lastRes != a.site.resName[i] || lastRt != rt) {
+        auto it = kindAtoms.find({a.site.resName[i], rt});
+        lastRes = &a.site.resName[i];
+        lastRt = rt;
+        lastPair = (it != kindAtoms.end()) ? &it->second : nullptr;
+      }
+      if (!lastPair) continue;
+      if (!lastPair->first.empty() && a.site.atomName[i] == lastPair->first) outgoing[i] = 1;
+      if (!lastPair->second.empty() && a.site.atomName[i] == lastPair->second) incoming[i] = 1;
     }
   }
   long count = 0;
@@ -417,14 +431,23 @@ inline void indexGroupConnectivity(Context<B>& c, vector<Violation>& out) {
   }
   const vector<int> starts = atoms::tokenStarts(a);
   vector<std::pair<int, int>> pairs;
-  for (int x = 0; x < c.nTok; ++x) {
-    for (int y = x + 1; y < c.nTok; ++y) {
-      if (group(starts[x]) == group(starts[y]) && a.ids.moleculeIid[starts[x]] == a.ids.moleculeIid[starts[y]] &&
-          c.b.tokenBondPathLength[(size_t)x * c.nTok + y] == 0) {
-        pairs.push_back({x, y});
+  std::map<std::pair<int, int>, vector<int>> byGrpMol;
+  for (int t = 0; t < c.nTok; ++t) {
+    byGrpMol[{group(starts[t]), a.ids.moleculeIid[starts[t]]}].push_back(t);
+  }
+  for (const auto& [gm, toks] : byGrpMol) {
+    (void)gm;
+    const size_t m = toks.size();
+    for (size_t i = 0; i < m; ++i) {
+      const int x = toks[i];
+      const auto* row = c.b.tokenBondPathLength.data() + (size_t)x * (size_t)c.nTok;
+      for (size_t j = i + 1; j < m; ++j) {
+        const int y = toks[j];
+        if (row[y] == 0) pairs.push_back({x, y});
       }
     }
   }
+  if (pairs.size() > 1) std::sort(pairs.begin(), pairs.end());
   if (pairs.empty()) return;
   string labels;
   for (size_t k = 0; k < pairs.size() && k < 10; ++k) {
