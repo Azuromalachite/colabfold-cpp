@@ -23,11 +23,15 @@
 #include <utility>
 #include <vector>
 
-#if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
-#include <emmintrin.h>
+#ifndef LF_MSA_SSE2
+#if !defined(__CUDACC__) && (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))))
 #define LF_MSA_SSE2 1
 #else
 #define LF_MSA_SSE2 0
+#endif
+#endif
+#if LF_MSA_SSE2
+#include <emmintrin.h>
 #endif
 
 #include "ccd.h"
@@ -551,6 +555,129 @@ inline bool scanFlatRecordLines(const char* data, size_t start, size_t end, bool
   return true;
 }
 
+inline bool scanFlatRecordToDst(const char* data, size_t start, size_t end, bool anyLetter,
+                                int expectedLen, uint8_t* sqDst, uint8_t* dlDst, size_t baseCell,
+                                std::vector<std::pair<size_t, int>>& delOverflow) {
+  const auto& cls = anyLetter ? ANY_CLS_LUT : PROT_CLS_LUT;
+  int aligned = 0;
+  int insertions = 0;
+  bool hasRaw = false;
+  for (size_t pos = start; pos < end;) {
+    const void* nl = std::memchr(data + pos, '\n', end - pos);
+    const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : end;
+    size_t s = pos, e = lineEnd;
+    if (e > s && data[e - 1] == '\r') --e;
+    while (s < e && isWsChar((unsigned char)data[s])) ++s;
+    while (e > s && isWsChar((unsigned char)data[e - 1])) --e;
+    pos = nl ? lineEnd + 1 : end;
+    if (s == e || data[s] == '#') continue;
+    if (data[s] == '>') return false;
+    hasRaw = true;
+    const char* p = data + s;
+    const char* pe = data + e;
+#if LF_MSA_SSE2
+    const __m128i loA = _mm_set1_epi8('A' - 1);
+    const __m128i hiZ = _mm_set1_epi8('Z' + 1);
+    const __m128i dash = _mm_set1_epi8('-');
+    const __m128i cB = _mm_set1_epi8('B');
+    const __m128i cJ = _mm_set1_epi8('J');
+    const __m128i cO = _mm_set1_epi8('O');
+    const __m128i cU = _mm_set1_epi8('U');
+    const __m128i cZ = _mm_set1_epi8('Z');
+    const __m128i zvec = _mm_setzero_si128();
+    while (p + 16 <= pe && aligned + 16 <= expectedLen) {
+      const __m128i v = _mm_loadu_si128((const __m128i*)p);
+      const __m128i isUp = _mm_and_si128(_mm_cmpgt_epi8(v, loA), _mm_cmpgt_epi8(hiZ, v));
+      const __m128i isDash = _mm_cmpeq_epi8(v, dash);
+      __m128i ok = _mm_or_si128(isUp, isDash);
+      if (!anyLetter) {
+        const __m128i amb = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, cB), _mm_cmpeq_epi8(v, cJ)),
+            _mm_or_si128(_mm_cmpeq_epi8(v, cO),
+                         _mm_or_si128(_mm_cmpeq_epi8(v, cU), _mm_cmpeq_epi8(v, cZ))));
+        ok = _mm_andnot_si128(amb, ok);
+      }
+      const int mask = _mm_movemask_epi8(ok);
+      if (mask == 0xFFFF) {
+        _mm_storeu_si128((__m128i*)(sqDst + aligned), v);
+        _mm_storeu_si128((__m128i*)(dlDst + aligned), zvec);
+        if (insertions > 0) {
+          if (insertions < 255) dlDst[aligned] = (uint8_t)insertions;
+          else { dlDst[aligned] = 255; delOverflow.emplace_back(baseCell + (size_t)aligned, insertions); }
+          insertions = 0;
+        }
+        aligned += 16;
+        p += 16;
+        continue;
+      }
+      const int n = ctz16((unsigned)(~mask & 0xFFFF));
+      if (n > 0) {
+        std::memcpy(sqDst + aligned, p, (size_t)n);
+        std::memset(dlDst + aligned, 0, (size_t)n);
+        if (insertions > 0) {
+          if (insertions < 255) dlDst[aligned] = (uint8_t)insertions;
+          else { dlDst[aligned] = 255; delOverflow.emplace_back(baseCell + (size_t)aligned, insertions); }
+          insertions = 0;
+        }
+        aligned += n;
+        p += n;
+      }
+      const unsigned char c = (unsigned char)*p;
+      const uint8_t kind = cls[c];
+      if (kind == 2) {
+        ++insertions;
+        ++p;
+        while (p < pe && (unsigned char)*p >= 'a' && (unsigned char)*p <= 'z') {
+          ++insertions;
+          ++p;
+        }
+      } else if (kind == 3) {
+        if (aligned >= expectedLen) return false;
+        sqDst[aligned] = AMBIG_LUT[c];
+        if (insertions < 255) dlDst[aligned] = (uint8_t)insertions;
+        else { dlDst[aligned] = 255; delOverflow.emplace_back(baseCell + (size_t)aligned, insertions); }
+        insertions = 0;
+        ++aligned;
+        ++p;
+      } else {
+        return false;
+      }
+    }
+#endif
+    while (p < pe) {
+      const unsigned char c = (unsigned char)*p;
+      const uint8_t kind = cls[c];
+      if (kind == 0) {
+        if (aligned >= expectedLen) return false;
+        sqDst[aligned] = c;
+        if (insertions == 0) dlDst[aligned] = 0;
+        else if (insertions < 255) { dlDst[aligned] = (uint8_t)insertions; insertions = 0; }
+        else { dlDst[aligned] = 255; delOverflow.emplace_back(baseCell + (size_t)aligned, insertions); insertions = 0; }
+        ++aligned;
+        ++p;
+      } else if (kind == 2) {
+        ++insertions;
+        ++p;
+        while (p < pe && (unsigned char)*p >= 'a' && (unsigned char)*p <= 'z') {
+          ++insertions;
+          ++p;
+        }
+      } else if (kind == 3) {
+        if (aligned >= expectedLen) return false;
+        sqDst[aligned] = AMBIG_LUT[c];
+        if (insertions < 255) dlDst[aligned] = (uint8_t)insertions;
+        else { dlDst[aligned] = 255; delOverflow.emplace_back(baseCell + (size_t)aligned, insertions); }
+        insertions = 0;
+        ++aligned;
+        ++p;
+      } else {
+        return false;
+      }
+    }
+  }
+  return hasRaw && aligned == expectedLen;
+}
+
 inline bool tryParseA3mRaw(const std::string& text, bool anyLetter, RawA3m& out) {
   out.src = text.data();
   out.arena.clear();
@@ -773,9 +900,9 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
     return true;
   };
 
-  // Single-threaded direct scan avoids thread-spawn + duplicate chunk copy overhead on typical MSAs.
+  // Single-threaded direct scan for small MSAs or when caller runs multiple chains in parallel.
   const size_t remBytes = total - row0End;
-  if (remBytes < (size_t)24 * 1024 * 1024) {
+  if (threads <= 1 || remBytes < (size_t)2 * 1024 * 1024) {
     int extraDepth = 0;
     if (!parseChunk(row0End, total, out.seq, out.del8, out.delOverflow, extraDepth)) return false;
     out.depth += extraDepth;
@@ -783,10 +910,11 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
   }
 
   // Parallel chunked parsing split on FASTA header lines.
+  // Two-pass zero-double-copy: Pass 1 counts records per chunk; Pass 2 decodes directly into pre-allocated final buffers.
   size_t maxT = (size_t)std::thread::hardware_concurrency();
   if (maxT == 0) maxT = 1;
   if (maxT > threads) maxT = threads;
-  size_t nChunks = std::min(maxT, remBytes / ((size_t)4 * 1024 * 1024) + 1);
+  size_t nChunks = std::min(maxT, remBytes / ((size_t)512 * 1024) + 1);
   if (nChunks < 2) {
     int extraDepth = 0;
     if (!parseChunk(row0End, total, out.seq, out.del8, out.delOverflow, extraDepth)) return false;
@@ -824,43 +952,238 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
     return true;
   }
 
-  struct ChunkOut {
-    RawByteBuf seq;
-    RawByteBuf del8;
-    std::vector<std::pair<size_t, int>> ov;
+  struct ChunkMeta {
     int depth = 0;
     bool ok = true;
+    std::vector<std::pair<size_t, int>> ov;
   };
-  std::vector<ChunkOut> chunks(actualChunks);
+  std::vector<ChunkMeta> chunks(actualChunks);
   parallelFor(actualChunks, 1, [&](size_t lo, size_t hi, size_t) {
     for (size_t c = lo; c < hi; ++c) {
-      auto& co = chunks[c];
-      co.ok = parseChunk(splits[c], splits[c + 1], co.seq, co.del8, co.ov, co.depth);
+      const size_t cStart = splits[c], cEnd = splits[c + 1];
+      int cnt = 0;
+      bool inRec = false;
+      bool ok = true;
+      for (size_t p = cStart; p < cEnd;) {
+        const void* nl = std::memchr(data + p, '\n', cEnd - p);
+        const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : cEnd;
+        size_t s = p, e = lineEnd;
+        if (e > s && data[e - 1] == '\r') --e;
+        while (s < e && isWsChar((unsigned char)data[s])) ++s;
+        while (e > s && isWsChar((unsigned char)data[e - 1])) --e;
+        const size_t nextP = nl ? lineEnd + 1 : cEnd;
+        if (s < e && data[s] == '>') {
+          size_t ds = s + 1, de = e;
+          while (ds < de && isWsChar((unsigned char)data[ds])) ++ds;
+          while (de > ds && isWsChar((unsigned char)data[de - 1])) --de;
+          if (ds == de) { ok = false; break; }
+          ++cnt;
+          inRec = true;
+        } else if (!inRec && s < e && data[s] != '#') {
+          ok = false;
+          break;
+        }
+        p = nextP;
+      }
+      chunks[c].depth = cnt;
+      chunks[c].ok = ok;
     }
   });
-  int totalDepth = 1;
-  size_t totalCells = out.seq.size();
-  for (const auto& co : chunks) {
-    if (!co.ok) return false;
-    totalDepth += co.depth;
-    totalCells += co.seq.size();
+
+  std::vector<size_t> rowOff(actualChunks, 0);
+  size_t totalDepth = 1;
+  for (size_t c = 0; c < actualChunks; ++c) {
+    if (!chunks[c].ok) return false;
+    rowOff[c] = totalDepth;
+    totalDepth += (size_t)chunks[c].depth;
   }
+  if (totalDepth > (size_t)std::numeric_limits<int>::max() ||
+      (L > 0 && totalDepth > std::numeric_limits<size_t>::max() / (size_t)L)) {
+    return false;
+  }
+  const size_t totalCells = totalDepth * (size_t)L;
   out.seq.reserve(totalCells);
   out.del8.reserve(totalCells);
-  size_t off = (size_t)L;
-  for (const auto& co : chunks) {
-    const size_t n = co.seq.size();
-    if (n > 0) {
-      std::memcpy(out.seq.data() + off, co.seq.data(), n);
-      std::memcpy(out.del8.data() + off, co.del8.data(), n);
-      for (const auto& kv : co.ov) out.delOverflow.emplace_back(kv.first + off, kv.second);
-      off += n;
-    }
-  }
   out.seq.setSize(totalCells);
   out.del8.setSize(totalCells);
-  out.depth = totalDepth;
+  uint8_t* seqBase = out.seq.data();
+  uint8_t* delBase = out.del8.data();
+
+  parallelFor(actualChunks, 1, [&](size_t lo, size_t hi, size_t) {
+    for (size_t c = lo; c < hi; ++c) {
+      const size_t cStart = splits[c], cEnd = splits[c + 1];
+      size_t curRow = rowOff[c];
+      size_t curStart = 0;
+      bool inRec = false;
+      bool ok = true;
+      auto& cov = chunks[c].ov;
+      for (size_t p = cStart; p < cEnd;) {
+        const void* nl = std::memchr(data + p, '\n', cEnd - p);
+        const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : cEnd;
+        size_t s = p, e = lineEnd;
+        if (e > s && data[e - 1] == '\r') --e;
+        while (s < e && isWsChar((unsigned char)data[s])) ++s;
+        const size_t nextP = nl ? lineEnd + 1 : cEnd;
+        if (s < e && data[s] == '>') {
+          if (inRec) {
+            const size_t baseCell = curRow * (size_t)L;
+            if (!scanFlatRecordToDst(data, curStart, p, anyLetter, L, seqBase + baseCell, delBase + baseCell, baseCell, cov)) {
+              ok = false; break;
+            }
+            ++curRow;
+          }
+          curStart = nextP;
+          inRec = true;
+        }
+        p = nextP;
+      }
+      if (ok && inRec) {
+        const size_t baseCell = curRow * (size_t)L;
+        if (!scanFlatRecordToDst(data, curStart, cEnd, anyLetter, L, seqBase + baseCell, delBase + baseCell, baseCell, cov)) {
+          ok = false;
+        } else {
+          ++curRow;
+        }
+      }
+      chunks[c].ok = ok && (curRow == rowOff[c] + (size_t)chunks[c].depth);
+    }
+  });
+
+  for (size_t c = 0; c < actualChunks; ++c) {
+    if (!chunks[c].ok) {
+      out = FlatA3m{};
+      return false;
+    }
+    if (!chunks[c].ov.empty()) {
+      out.delOverflow.insert(out.delOverflow.end(), chunks[c].ov.begin(), chunks[c].ov.end());
+    }
+  }
+  out.depth = (int)totalDepth;
   return true;
+}
+
+// Build a merged multi-chain FlatA3m directly from per-chain A3M texts (skipping intermediate merged A3M serialization).
+inline bool buildMergedFlatA3m(const std::vector<const std::string*>& texts,
+                               const std::vector<std::string>& fallbackSeqs,
+                               bool anyLetter, FlatA3m& out) {
+  out.seq.clear(); out.del8.clear(); out.delOverflow.clear();
+  out.depth = 0; out.length = 0;
+  const size_t nChains = fallbackSeqs.size();
+  if (nChains == 0 || texts.size() != nChains) return false;
+  std::vector<FlatA3m> per(nChains);
+  std::vector<uint8_t> ok(nChains, 0);
+  std::vector<size_t> active;
+  size_t totalBytes = 0;
+  for (size_t c = 0; c < nChains; ++c) {
+    if (texts[c] && !texts[c]->empty()) {
+      active.push_back(c);
+      totalBytes += texts[c]->size();
+    } else {
+      const std::string& sq = fallbackSeqs[c];
+      const size_t len = sq.size();
+      if (len == 0) return false;
+      const auto& cls = anyLetter ? ANY_CLS_LUT : PROT_CLS_LUT;
+      per[c].length = (int)len;
+      per[c].depth = 1;
+      per[c].seq.reserve(len); per[c].del8.reserve(len);
+      uint8_t* dst = per[c].seq.data();
+      for (size_t k = 0; k < len; ++k) {
+        const unsigned char ch = (unsigned char)sq[k];
+        const uint8_t kind = cls[ch];
+        if (kind == 0 && ch != '-') dst[k] = ch;
+        else if (kind == 3) dst[k] = AMBIG_LUT[ch];
+        else return false;
+      }
+      std::memset(per[c].del8.data(), 0, len);
+      per[c].seq.setSize(len); per[c].del8.setSize(len);
+      ok[c] = 1;
+    }
+  }
+  if (active.size() >= 2 && totalBytes >= (size_t)1024 * 1024) {
+    parallelFor(active.size(), 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t i = lo; i < hi; ++i) {
+        const size_t c = active[i];
+        ok[c] = tryParseA3mFlat(*texts[c], anyLetter, per[c], 1) ? 1 : 0;
+      }
+    });
+  } else {
+    for (size_t c : active) ok[c] = tryParseA3mFlat(*texts[c], anyLetter, per[c], 8) ? 1 : 0;
+  }
+  int depth = 0;
+  size_t totalLen = 0;
+  std::vector<size_t> colOff(nChains, 0);
+  for (size_t c = 0; c < nChains; ++c) {
+    if (!ok[c]) return false;
+    depth = std::max(depth, per[c].depth);
+    colOff[c] = totalLen;
+    totalLen += (size_t)per[c].length;
+  }
+  if (totalLen > (size_t)std::numeric_limits<int>::max() ||
+      (totalLen > 0 && (size_t)depth > std::numeric_limits<size_t>::max() / totalLen)) return false;
+  const size_t totalCells = (size_t)depth * totalLen;
+  out.depth = depth;
+  out.length = (int)totalLen;
+  out.seq.reserve(totalCells);
+  out.del8.reserve(totalCells);
+  out.seq.setSize(totalCells);
+  out.del8.setSize(totalCells);
+  auto fillRows = [&](size_t lo, size_t hi, size_t) {
+    for (size_t row = lo; row < hi; ++row) {
+      uint8_t* sDst = out.seq.data() + row * totalLen;
+      uint8_t* dDst = out.del8.data() + row * totalLen;
+      for (size_t c = 0; c < nChains; ++c) {
+        const size_t w = (size_t)per[c].length;
+        const size_t co = colOff[c];
+        if ((int)row < per[c].depth) {
+          std::memcpy(sDst + co, per[c].rowSeq((int)row), w);
+          std::memcpy(dDst + co, per[c].rowDel((int)row), w);
+        } else {
+          std::memset(sDst + co, '-', w);
+          std::memset(dDst + co, 0, w);
+        }
+      }
+    }
+  };
+  if (totalCells >= (size_t)512 * 1024) parallelFor((size_t)depth, 256, fillRows);
+  else fillRows(0, (size_t)depth, 0);
+  bool anyOv = false;
+  for (size_t c = 0; c < nChains; ++c) if (per[c].hasOverflow()) { anyOv = true; break; }
+  if (anyOv) {
+    for (size_t c = 0; c < nChains; ++c) {
+      const size_t w = (size_t)per[c].length;
+      const size_t co = colOff[c];
+      for (const auto& [cell, val] : per[c].delOverflow) {
+        const size_t r = cell / w, k = cell % w;
+        out.delOverflow.emplace_back(r * totalLen + co + k, val);
+      }
+    }
+    std::sort(out.delOverflow.begin(), out.delOverflow.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+  }
+  return true;
+}
+
+inline void decodeRawSliceToDst(std::string_view sv, int expectedLen,
+                                uint8_t* sqDst, uint8_t* dlDst, size_t baseCell,
+                                std::vector<std::pair<size_t, int>>& delOverflow) {
+  const char* p = sv.data();
+  const size_t n = sv.size();
+  int col = 0;
+  int ins = 0;
+  size_t i = 0;
+  while (i < n && col < expectedLen) {
+    const unsigned char c = (unsigned char)p[i++];
+    if ((unsigned)(c - 'a') < 26u) {
+      ++ins;
+      while (i < n && (unsigned)((unsigned char)p[i] - 'a') < 26u) { ++ins; ++i; }
+      continue;
+    }
+    sqDst[col] = c;
+    if (ins == 0) dlDst[col] = 0;
+    else if (ins < 255) { dlDst[col] = (uint8_t)ins; ins = 0; }
+    else { dlDst[col] = 255; delOverflow.emplace_back(baseCell + (size_t)col, ins); ins = 0; }
+    ++col;
+  }
 }
 
 inline void copyFlatRow(const FlatA3m& src, int srcRow, int from, int w,
@@ -1491,6 +1814,177 @@ inline bool pairA3msBySpecies(const std::vector<std::string>& texts, bool anyLet
   return true;
 }
 
+// Direct flat twin of pairA3msBySpecies: builds FlatA3m directly without serializing & re-parsing a multi-MB A3M string.
+inline bool pairA3msBySpeciesFlat(const std::vector<std::string>& texts, bool anyLetter, const std::vector<bool>& pairable,
+                                  detail::FlatA3m& outFlat, std::vector<std::vector<int>>* picked = nullptr) {
+  outFlat.seq.clear(); outFlat.del8.clear(); outFlat.delOverflow.clear();
+  outFlat.depth = 0; outFlat.length = 0;
+  const int maxHits = 600, maxRows = 8192;
+  const size_t nChains = texts.size();
+  std::vector<detail::RawA3m> al(nChains);
+  std::vector<uint8_t> ok(nChains, 0);
+  size_t totalInputBytes = 0;
+  for (size_t c = 0; c < nChains; ++c) totalInputBytes += texts[c].size();
+  if (nChains > 1 && totalInputBytes >= (size_t)1024 * 1024) {
+    detail::parallelFor(nChains, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t c = lo; c < hi; ++c) ok[c] = detail::tryParseA3mRaw(texts[c], anyLetter, al[c]) ? 1 : 0;
+    });
+  } else {
+    for (size_t c = 0; c < nChains; ++c) ok[c] = detail::tryParseA3mRaw(texts[c], anyLetter, al[c]) ? 1 : 0;
+  }
+  for (size_t c = 0; c < nChains; ++c) {
+    if (!ok[c]) (void)parseA3m(texts[c], anyLetter);
+  }
+  std::vector<std::unordered_map<std::string_view, std::vector<int>>> speciesRows(nChains);
+  bool any = false;
+  for (size_t c = 0; c < nChains; ++c) {
+    if (!pairable.empty() && !pairable[c]) continue;
+    const int d = al[c].depth();
+    speciesRows[c].reserve((size_t)d);
+    for (int row = 1; row < d; ++row) {
+      std::string_view sp = uniprotSpeciesView(al[c].desc(row));
+      if (sp.empty()) continue;
+      speciesRows[c][sp].push_back(row);
+      any = true;
+    }
+  }
+  if (!any) return false;
+  std::vector<std::string_view> order;
+  std::unordered_map<std::string_view, int> chainsOf, minHits;
+  for (auto& rows : speciesRows) {
+    std::vector<std::string_view> keys;
+    keys.reserve(rows.size());
+    for (auto& kv : rows) keys.push_back(kv.first);
+    std::sort(keys.begin(), keys.end());
+    for (auto sp : keys) {
+      auto& list = rows[sp];
+      auto [it, inserted] = chainsOf.emplace(sp, 0);
+      if (inserted) { order.push_back(sp); minHits[sp] = maxHits; }
+      it->second += 1;
+      int& mh = minHits[sp];
+      if ((int)list.size() < mh) mh = (int)list.size();
+    }
+  }
+  std::map<int, std::vector<std::string_view>, std::greater<int>> byCount;
+  for (auto sp : order) if (chainsOf[sp] > 1) byCount[chainsOf[sp]].push_back(sp);
+  std::vector<int> selectedFlat(nChains, 0);
+  size_t selectedRows = 1;
+  selectedFlat.reserve((size_t)maxRows * nChains);
+  std::vector<const std::vector<int>*> ptrs(nChains, nullptr);
+  std::vector<int> blockFlat;
+  std::vector<double> key;
+  std::vector<int> at;
+  int seen = 0;
+  for (auto& [count, list] : byCount) {
+    blockFlat.clear();
+    key.clear();
+    for (auto sp : list) {
+      int mh = minHits[sp];
+      for (size_t c = 0; c < nChains; ++c) {
+        auto f = speciesRows[c].find(sp);
+        ptrs[c] = (f != speciesRows[c].end()) ? &f->second : nullptr;
+      }
+      for (int k = 0; k < mh; ++k) {
+        double p = 1.0;
+        for (size_t c = 0; c < nChains; ++c) {
+          const int idx = ptrs[c] ? (*ptrs[c])[k] : -1;
+          blockFlat.push_back(idx);
+          p *= (double)std::abs(idx);
+        }
+        key.push_back(p);
+      }
+    }
+    const size_t nBlock = key.size();
+    at.resize(nBlock);
+    for (size_t i = 0; i < nBlock; ++i) at[i] = (int)i;
+    std::stable_sort(at.begin(), at.end(), [&](int a, int b) { return key[(size_t)a] < key[(size_t)b]; });
+    for (int i : at) {
+      const int* src = blockFlat.data() + (size_t)i * nChains;
+      selectedFlat.insert(selectedFlat.end(), src, src + nChains);
+      ++selectedRows;
+    }
+    seen += (int)nBlock;
+    if (seen >= maxRows) break;
+  }
+  if ((int)selectedRows > maxRows) {
+    selectedRows = (size_t)maxRows;
+    selectedFlat.resize(selectedRows * nChains);
+  }
+  std::vector<size_t> colOff(nChains, 0);
+  size_t totalLen = 0;
+  for (size_t c = 0; c < nChains; ++c) {
+    colOff[c] = totalLen;
+    totalLen += (size_t)al[c].length;
+  }
+  std::vector<size_t> keptRows;
+  keptRows.reserve(selectedRows);
+  bool first = true;
+  for (size_t r = 0; r < selectedRows; ++r) {
+    const int* row = selectedFlat.data() + r * nChains;
+    bool hasUpper = false;
+    if (!first) {
+      for (size_t c = 0; c < nChains && !hasUpper; ++c) {
+        if (row[c] < 0) continue;
+        const bool last = (c + 1 == nChains);
+        const std::string_view sv = last ? al[c].raw(row[c]) : al[c].rawTrimmed(row[c]);
+        for (char ch : sv) if (ch >= 'A' && ch <= 'Z') { hasUpper = true; break; }
+      }
+      if (!hasUpper) continue;
+    }
+    keptRows.push_back(r);
+    first = false;
+  }
+  const size_t nKept = keptRows.size();
+  const size_t totalCells = nKept * totalLen;
+  outFlat.depth = (int)nKept;
+  outFlat.length = (int)totalLen;
+  outFlat.seq.reserve(totalCells);
+  outFlat.del8.reserve(totalCells);
+  outFlat.seq.setSize(totalCells);
+  outFlat.del8.setSize(totalCells);
+  std::mutex ovMu;
+  auto fillKept = [&](size_t lo, size_t hi, size_t) {
+    std::vector<std::pair<size_t, int>> localOv;
+    for (size_t outR = lo; outR < hi; ++outR) {
+      const int* row = selectedFlat.data() + keptRows[outR] * nChains;
+      const size_t rowBase = outR * totalLen;
+      uint8_t* sDst = outFlat.seq.data() + rowBase;
+      uint8_t* dDst = outFlat.del8.data() + rowBase;
+      for (size_t c = 0; c < nChains; ++c) {
+        const size_t co = colOff[c];
+        const int len = al[c].length;
+        if (row[c] < 0) {
+          std::memset(sDst + co, '-', (size_t)len);
+          std::memset(dDst + co, 0, (size_t)len);
+        } else {
+          const bool last = (c + 1 == nChains);
+          const std::string_view sv = last ? al[c].raw(row[c]) : al[c].rawTrimmed(row[c]);
+          detail::decodeRawSliceToDst(sv, len, sDst + co, dDst + co, rowBase + co, localOv);
+        }
+      }
+    }
+    if (!localOv.empty()) {
+      std::lock_guard<std::mutex> lk(ovMu);
+      outFlat.delOverflow.insert(outFlat.delOverflow.end(), localOv.begin(), localOv.end());
+    }
+  };
+  if (totalCells >= (size_t)256 * 1024) detail::parallelFor(nKept, 128, fillKept);
+  else fillKept(0, nKept, 0);
+  if (!outFlat.delOverflow.empty()) {
+    std::sort(outFlat.delOverflow.begin(), outFlat.delOverflow.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+  }
+  if (picked) {
+    picked->clear();
+    picked->resize(selectedRows);
+    for (size_t r = 0; r < selectedRows; ++r) {
+      const int* row = selectedFlat.data() + r * nChains;
+      (*picked)[r].assign(row, row + nChains);
+    }
+  }
+  return true;
+}
+
 // That pairing written back into each chain's own A3Ms, for the pools that read row k of every chain as one organism; a
 // hit with no partner joins its chain's unpaired rows. Only for raw hit lists: some row names two species, and the depths
 // are unequal (unless the pool refuses those) or at the pipeline's cap. Anything else stays as given, and returns false
@@ -1921,8 +2415,9 @@ inline FlatA3m copyFlatA3m(const FlatA3m& src) {
   return out;
 }
 
-inline FlatA3m capMainMsaFlat(const FlatA3m& parsed, int cap, const std::vector<int>* chainOfColumn,
-                              const std::vector<std::string>* columnKinds = nullptr, bool keepRepeats = false) {
+template <bool MoveIdentity>
+inline FlatA3m capMainMsaFlatImpl(FlatA3m& parsed, int cap, const std::vector<int>* chainOfColumn,
+                                  const std::vector<std::string>* columnKinds, bool keepRepeats) {
   if (chainOfColumn && (int)chainOfColumn->size() < parsed.length)
     throw std::runtime_error("the alignment has " + std::to_string(parsed.length) + " columns and the chains " +
                              std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
@@ -1933,38 +2428,52 @@ inline FlatA3m capMainMsaFlat(const FlatA3m& parsed, int cap, const std::vector<
     if (ranges.empty() || ranges.back().chain != chain) ranges.push_back({chain, c, c});
     ranges.back().to = c + 1;
   }
-  std::vector<std::vector<int>> lists;
-  lists.reserve(ranges.size());
-  bool identity = true;
-  for (auto& r : ranges) {
-    const bool capped = !(columnKinds && (*columnKinds)[r.from] == "dna");
-    const int w = r.to - r.from;
-    std::vector<int> kept;
-    if (capped) {
-      const int limit = std::min(cap, parsed.depth);
-      kept.reserve((size_t)limit);
-      FixedSliceSet seen;
-      if (!keepRepeats) seen.init((size_t)limit, (const char*)parsed.seq.data(), (size_t)parsed.length, nullptr, 0, (size_t)r.from, (size_t)w);
-      int taken = 0;
-      for (int row = 0; row < parsed.depth && taken < cap; ++row) {
-        std::string_view sv(parsed.rowSeq(row) + r.from, (size_t)w);
-        if (row > 0 && allGaps(sv)) continue;
-        ++taken;
-        if (keepRepeats || seen.insert(1, row)) kept.push_back(row);
+  const size_t nRanges = ranges.size();
+  std::vector<std::vector<int>> lists(nRanges);
+  std::vector<uint8_t> rangeIdentity(nRanges, 1);
+  auto runRange = [&](size_t lo, size_t hi, size_t) {
+    for (size_t k = lo; k < hi; ++k) {
+      const auto& r = ranges[k];
+      const bool capped = !(columnKinds && (*columnKinds)[r.from] == "dna");
+      const int w = r.to - r.from;
+      std::vector<int> kept;
+      if (capped) {
+        const int limit = std::min(cap, parsed.depth);
+        kept.reserve((size_t)limit);
+        FixedSliceSet seen;
+        if (!keepRepeats) seen.init((size_t)limit, (const char*)parsed.seq.data(), (size_t)parsed.length, nullptr, 0, (size_t)r.from, (size_t)w);
+        int taken = 0;
+        for (int row = 0; row < parsed.depth && taken < cap; ++row) {
+          std::string_view sv(parsed.rowSeq(row) + r.from, (size_t)w);
+          if (row > 0 && allGaps(sv)) continue;
+          ++taken;
+          if (keepRepeats || seen.insert(1, row)) kept.push_back(row);
+        }
+      } else {
+        kept.reserve((size_t)parsed.depth);
+        for (int row = 0; row < parsed.depth; ++row) {
+          std::string_view sv(parsed.rowSeq(row) + r.from, (size_t)w);
+          if (row > 0 && allGaps(sv)) continue;
+          kept.push_back(row);
+        }
       }
-    } else {
-      kept.reserve((size_t)parsed.depth);
-      for (int row = 0; row < parsed.depth; ++row) {
-        std::string_view sv(parsed.rowSeq(row) + r.from, (size_t)w);
-        if (row > 0 && allGaps(sv)) continue;
-        kept.push_back(row);
-      }
+      uint8_t id = 1;
+      if ((int)kept.size() != parsed.depth) id = 0;
+      else for (int row = 0; row < parsed.depth; ++row) if (kept[row] != row) { id = 0; break; }
+      rangeIdentity[k] = id;
+      lists[k] = std::move(kept);
     }
-    if ((int)kept.size() != parsed.depth) identity = false;
-    else for (int row = 0; row < parsed.depth; ++row) if (kept[row] != row) { identity = false; break; }
-    lists.push_back(std::move(kept));
+  };
+  if (nRanges >= 2 && (size_t)parsed.depth * (size_t)parsed.length >= (size_t)256 * 1024)
+    parallelFor(nRanges, 1, runRange);
+  else
+    runRange(0, nRanges, 0);
+  bool identity = true;
+  for (uint8_t id : rangeIdentity) if (!id) { identity = false; break; }
+  if (identity) {
+    if constexpr (MoveIdentity) return std::move(parsed);
+    else return copyFlatA3m(parsed);
   }
-  if (identity) return copyFlatA3m(parsed);
   int depth = 0;
   for (auto& l : lists) depth = std::max(depth, (int)l.size());
   FlatA3m out;
@@ -1973,25 +2482,54 @@ inline FlatA3m capMainMsaFlat(const FlatA3m& parsed, int cap, const std::vector<
   const size_t total = (size_t)depth * (size_t)parsed.length;
   out.seq.reserve(total);
   out.del8.reserve(total);
-  if (total > 0) {
-    std::memset(out.seq.data(), '-', total);
-    std::memset(out.del8.data(), 0, total);
-  }
   out.seq.setSize(total);
   out.del8.setSize(total);
-  for (int row = 0; row < depth; ++row) {
-    const size_t dstBase = (size_t)row * (size_t)parsed.length;
-    for (size_t k = 0; k < ranges.size(); ++k) {
-      if (row < (int)lists[k].size()) {
-        const int src = lists[k][row];
+  const bool hasOv = parsed.hasOverflow();
+  std::mutex ovMu;
+  auto scatterRows = [&](size_t lo, size_t hi, size_t) {
+    std::vector<std::pair<size_t, int>> localOv;
+    for (size_t row = lo; row < hi; ++row) {
+      const size_t dstBase = row * (size_t)parsed.length;
+      uint8_t* dstS = out.seq.data() + dstBase;
+      uint8_t* dstD = out.del8.data() + dstBase;
+      for (size_t k = 0; k < nRanges; ++k) {
         const int from = ranges[k].from, w = ranges[k].to - from;
-        copyFlatRow(parsed, src, from, w, out.seq.data() + dstBase + from, out.del8.data() + dstBase + from, dstBase + from, out.delOverflow);
+        if ((int)row < (int)lists[k].size()) {
+          const int src = lists[k][row];
+          copyFlatRow(parsed, src, from, w, dstS + from, dstD + from, dstBase + (size_t)from, hasOv ? localOv : out.delOverflow);
+        } else {
+          std::memset(dstS + from, '-', (size_t)w);
+          std::memset(dstD + from, 0, (size_t)w);
+        }
       }
     }
+    if (hasOv && !localOv.empty()) {
+      std::lock_guard<std::mutex> lk(ovMu);
+      out.delOverflow.insert(out.delOverflow.end(), localOv.begin(), localOv.end());
+    }
+  };
+  if (total >= (size_t)512 * 1024) parallelFor((size_t)depth, 256, scatterRows);
+  else scatterRows(0, (size_t)depth, 0);
+  if (hasOv && !out.delOverflow.empty()) {
+    std::sort(out.delOverflow.begin(), out.delOverflow.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
   }
   // (as capMainMsa: rows that come out as they went in are the alignment itself, an insertion inside a chain's gaps kept)
-  if (depth == parsed.depth && std::memcmp(out.seq.data(), parsed.seq.data(), total) == 0) return copyFlatA3m(parsed);
+  if (depth == parsed.depth && std::memcmp(out.seq.data(), parsed.seq.data(), total) == 0) {
+    if constexpr (MoveIdentity) return std::move(parsed);
+    else return copyFlatA3m(parsed);
+  }
   return out;
+}
+
+inline FlatA3m capMainMsaFlat(const FlatA3m& parsed, int cap, const std::vector<int>* chainOfColumn,
+                              const std::vector<std::string>* columnKinds = nullptr, bool keepRepeats = false) {
+  return capMainMsaFlatImpl<false>(const_cast<FlatA3m&>(parsed), cap, chainOfColumn, columnKinds, keepRepeats);
+}
+
+inline FlatA3m capMainMsaFlatMove(FlatA3m&& parsed, int cap, const std::vector<int>* chainOfColumn,
+                                  const std::vector<std::string>* columnKinds = nullptr, bool keepRepeats = false) {
+  return capMainMsaFlatImpl<true>(parsed, cap, chainOfColumn, columnKinds, keepRepeats);
 }
 
 inline FlatA3m pairedIntoUnpairedFlat(const FlatA3m* unpaired, const FlatA3m* paired,
@@ -2591,13 +3129,15 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
   return out;
 }
 
-// Flat zero-intermediate twin of af3MsaFromA3m: identical logic, exact bit-for-bit codes and deletions, stored in
-// 4 contiguous arrays (int8 msa, uint8 del, int8 profileMsa, uint8 profileDel8 + sparse overflow) instead of 40k+ vectors.
-inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vector<std::string>* columnKinds,
-                                     int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
-                                     bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
-                                     int pairing = -1, const std::string* expectedQuery = nullptr,
-                                     bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false) {
+// Core flat MSA assembly taking already-parsed FlatA3m blocks (used by both af3MsaFromA3mFlat and direct per-chain exportAf3 path).
+inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pairedA,
+                                           bool unpairedOk, detail::FlatA3m&& unpairedA,
+                                           bool profileOk, detail::FlatA3m&& profileA,
+                                           const std::vector<std::string>* columnKinds,
+                                           int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
+                                           bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
+                                           int pairing = -1, const std::string* expectedQuery = nullptr,
+                                           bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false) {
   static const std::array<int8_t, 256> PROT_LUT = [] {
     std::array<int8_t, 256> t{};
     for (int i = 0; i < 256; ++i) { int c = af3MsaCode((char)i); t[i] = (int8_t)(c >= 0 ? c : 20); }
@@ -2628,11 +3168,8 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
     return k == 0 ? PROT_LUT[ch] : k == 1 ? RNA_LUT[ch] : DNA_LUT[ch];
   };
   struct Parsed { bool ok = false; detail::FlatA3m a; };
-  auto parse = [&](bool has, const std::string& text, size_t threads = 8) {
-    Parsed p;
-    if (!has || detail::isBlankView(text)) return p;
-    if (!detail::tryParseA3mFlat(text, columnKinds != nullptr, p.a, threads))
-      p.a = detail::flatOf(parseA3m(text, columnKinds != nullptr));
+  auto validateParsed = [&](Parsed& p) {
+    if (!p.ok) return;
     if (columnKinds && p.a.length != (int)columnKinds->size())
       throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
     if (expectedQuery) {
@@ -2642,36 +3179,17 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
         if ((int)codeOfChar((unsigned char)q0[c], c) != (int)codeOfChar((unsigned char)(*expectedQuery)[c], c))
           throw std::runtime_error("MSA query is not its sequence");
     }
-    p.ok = true;
-    return p;
   };
-  Parsed paired, unpaired, profileBlock;
-  if (alignment.blocks && alignment.hasPaired && alignment.hasUnpaired &&
-      alignment.paired.size() >= (size_t)512 * 1024 && alignment.unpaired.size() >= (size_t)512 * 1024) {
-    std::exception_ptr pairedErr;
-    std::thread pairedTh([&]() {
-      try { paired = parse(alignment.hasPaired, alignment.paired, 4); }
-      catch (...) { pairedErr = std::current_exception(); }
-    });
-    struct SingleJoinGuard {
-      std::thread& th;
-      ~SingleJoinGuard() { if (th.joinable()) th.join(); }
-    } jguard{pairedTh};
-    std::exception_ptr unpErr;
-    try { unpaired = parse(alignment.hasUnpaired, alignment.unpaired, 4); }
-    catch (...) { unpErr = std::current_exception(); }
-    pairedTh.join();
-    if (pairedErr) std::rethrow_exception(pairedErr);
-    if (unpErr) std::rethrow_exception(unpErr);
-    profileBlock = parse(alignment.hasUnpairedProfile, alignment.unpairedProfile);
-  } else {
-    paired = alignment.blocks ? parse(alignment.hasPaired, alignment.paired) : Parsed{};
-    unpaired = alignment.blocks ? parse(alignment.hasUnpaired, alignment.unpaired) : parse(true, alignment.single);
-    profileBlock = alignment.blocks ? parse(alignment.hasUnpairedProfile, alignment.unpairedProfile) : Parsed{};
-  }
+  Parsed paired{pairedOk, std::move(pairedA)};
+  Parsed unpaired{unpairedOk, std::move(unpairedA)};
+  Parsed profileBlock{profileOk, std::move(profileA)};
+  validateParsed(paired);
+  validateParsed(unpaired);
+  validateParsed(profileBlock);
+
   if (mainMsaCap > 0) {
-    if (unpaired.ok) unpaired.a = detail::capMainMsaFlat(unpaired.a, mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
-    if (profileBlock.ok) profileBlock.a = detail::capMainMsaFlat(profileBlock.a, mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
+    if (unpaired.ok) unpaired.a = detail::capMainMsaFlatMove(std::move(unpaired.a), mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
+    if (profileBlock.ok) profileBlock.a = detail::capMainMsaFlatMove(std::move(profileBlock.a), mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
   }
   if (protenixUnpairedMsa && (unpaired.ok || paired.ok)) {
     const detail::FlatA3m* p = paired.ok ? &paired.a : nullptr;
@@ -2692,35 +3210,6 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
                                                     chainOfColumn, columnKinds, 2);
     profileBlock.ok = true;
   }
-  auto fillProfileFlat = [&](FlatMsaRows& out, detail::FlatA3m& pf, bool alreadyEncoded) {
-    const int D = pf.depth, L = pf.length;
-    out.profileRows = D;
-    out.profileWidth = L;
-    const size_t total = (size_t)D * (size_t)L;
-    out.profileMsa.resize(total);
-    out.profileDel8.resize(total);
-    out.profileDelOverflow = std::move(pf.delOverflow);
-    if (total == 0) return;
-    if (alreadyEncoded) {
-      auto copyRun = [&](size_t lo, size_t hi, size_t) {
-        const size_t byteLo = lo * (size_t)L, byteN = (hi - lo) * (size_t)L;
-        std::memcpy(out.profileMsa.data() + byteLo, pf.seq.data() + byteLo, byteN);
-        std::memcpy(out.profileDel8.data() + byteLo, pf.del8.data() + byteLo, byteN);
-      };
-      if (total >= (size_t)512 * 1024) detail::parallelFor((size_t)D, 256, copyRun);
-      else copyRun(0, (size_t)D, 0);
-    } else {
-      auto encRun = [&](size_t lo, size_t hi, size_t) {
-        for (size_t r = lo; r < hi; ++r) {
-          detail::encodeRowCharsToCodes(pf.rowSeq((int)r), L, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
-                                        out.profileMsa.data() + r * (size_t)L);
-          std::memcpy(out.profileDel8.data() + r * (size_t)L, pf.rowDel((int)r), (size_t)L);
-        }
-      };
-      if (total >= (size_t)512 * 1024) detail::parallelFor((size_t)D, 256, encRun);
-      else encRun(0, (size_t)D, 0);
-    }
-  };
   if (mainMsaCap > 0 && paired.ok && pairing != 0) {
     const int maxRows = 16384, maxPaired = 8191;
     struct Range { int from, to; };
@@ -2734,48 +3223,85 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
     FlatMsaRows out;
     const detail::FlatA3m& query = unpaired.ok ? unpaired.a : paired.a;
     const int L = paired.a.length;
-    std::vector<std::vector<int>> lists;
-    lists.reserve(ranges.size());
-    int depth = 0;
-    for (auto& r : ranges) {
-      const int from = r.from, w = r.to - from;
-      detail::FixedSliceSet inPaired;
-      inPaired.init((size_t)nPaired + 1, (const char*)query.seq.data(), (size_t)L,
-                    (const char*)paired.a.seq.data(), (size_t)L, (size_t)from, (size_t)w);
-      inPaired.insert(1, 0);
-      for (int row = 0; row < nPaired; ++row) inPaired.insert(2, row);
-      std::vector<int> rows;
-      if (unpaired.ok) {
-        rows.reserve((size_t)unpaired.a.depth);
-        for (int row = 0; row < unpaired.a.depth; ++row) {
-          const char* p = unpaired.a.rowSeq(row) + from;
-          if (row > 0 && detail::allGaps(std::string_view(p, (size_t)w))) continue;
-          if (inPaired.contains(p)) continue;
-          rows.push_back(row);
+    const size_t nRanges = ranges.size();
+    std::vector<std::vector<int>> lists(nRanges);
+    auto runOpenBindRange = [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        const int from = ranges[k].from, w = ranges[k].to - from;
+        detail::FixedSliceSet inPaired;
+        inPaired.init((size_t)nPaired + 1, (const char*)query.seq.data(), (size_t)L,
+                      (const char*)paired.a.seq.data(), (size_t)L, (size_t)from, (size_t)w);
+        inPaired.insert(1, 0);
+        for (int row = 0; row < nPaired; ++row) inPaired.insert(2, row);
+        std::vector<int> rows;
+        if (unpaired.ok) {
+          rows.reserve((size_t)unpaired.a.depth);
+          for (int row = 0; row < unpaired.a.depth; ++row) {
+            const char* p = unpaired.a.rowSeq(row) + from;
+            if (row > 0 && detail::allGaps(std::string_view(p, (size_t)w))) continue;
+            if (inPaired.contains(p)) continue;
+            rows.push_back(row);
+          }
         }
+        lists[k] = std::move(rows);
       }
-      depth = std::max(depth, (int)rows.size());
-      lists.push_back(std::move(rows));
-    }
+    };
+    if (nRanges >= 2 && unpaired.ok && (size_t)unpaired.a.depth * (size_t)L >= (size_t)256 * 1024)
+      detail::parallelFor(nRanges, 1, runOpenBindRange);
+    else
+      runOpenBindRange(0, nRanges, 0);
+    int depth = 0;
+    for (const auto& rows : lists) depth = std::max(depth, (int)rows.size());
     depth = std::min(depth, std::max(0, maxRows - nPaired - 1));
     const size_t totalMsa = (size_t)(nPaired + depth);
+    detail::FlatA3m* profSrc = profileBlock.ok ? &profileBlock.a : (unpaired.ok ? &unpaired.a : nullptr);
+    const int nProf = profSrc ? profSrc->depth : 0;
+    const int profL = profSrc ? profSrc->length : 0;
     out.width = L;
     out.rows = (int)totalMsa;
-    out.msa.resize(totalMsa * (size_t)L);
-    out.deletionMatrix.resize(totalMsa * (size_t)L);
-    const size_t nRanges = ranges.size();
+    out.profileRows = nProf;
+    out.profileWidth = profL;
+    const size_t msaBytes = totalMsa * (size_t)L;
+    const size_t profBytes = (size_t)nProf * (size_t)profL;
+    if (msaBytes + profBytes >= (size_t)512 * 1024) {
+      detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) out.msa.resize(msaBytes);
+          else if (k == 1) out.deletionMatrix.resize(msaBytes);
+          else if (k == 2) out.profileMsa.resize(profBytes);
+          else out.profileDel8.resize(profBytes);
+        }
+      });
+    } else {
+      out.msa.resize(msaBytes);
+      out.deletionMatrix.resize(msaBytes);
+      out.profileMsa.resize(profBytes);
+      out.profileDel8.resize(profBytes);
+    }
+    if (profSrc) out.profileDelOverflow = std::move(profSrc->delOverflow);
+    const size_t pEnd = (size_t)nProf;
+    const size_t pairEnd = pEnd + (size_t)nPaired;
+    const size_t totalWork = pEnd + totalMsa;
     auto fillAll = [&](size_t lo, size_t hi, size_t) {
-      const size_t prHi = std::min(hi, (size_t)nPaired);
-      for (size_t r = lo; r < prHi; ++r) {
+      const size_t pHi = std::min(hi, pEnd);
+      for (size_t r = lo; r < pHi; ++r) {
+        detail::encodeRowCharsToCodes(profSrc->rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
+                                      out.profileMsa.data() + r * (size_t)profL);
+        std::memcpy(out.profileDel8.data() + r * (size_t)profL, profSrc->rowDel((int)r), (size_t)profL);
+      }
+      const size_t prLo = std::max(lo, pEnd), prHi = std::min(hi, pairEnd);
+      for (size_t idx = prLo; idx < prHi; ++idx) {
+        const size_t r = idx - pEnd;
         detail::encodeRowCharsToCodes(paired.a.rowSeq((int)r), L, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
                                       out.msa.data() + r * (size_t)L);
         std::memcpy(out.deletionMatrix.data() + r * (size_t)L, paired.a.rowDel((int)r), (size_t)L);
       }
-      const size_t uLo = std::max(lo, (size_t)nPaired);
+      const size_t uLo = std::max(lo, pairEnd);
       for (size_t idx = uLo; idx < hi; ++idx) {
-        const int row = (int)(idx - (size_t)nPaired);
-        int8_t* dstM = out.msa.data() + idx * (size_t)L;
-        uint8_t* dstD = out.deletionMatrix.data() + idx * (size_t)L;
+        const int row = (int)(idx - pairEnd);
+        const size_t outRow = (size_t)nPaired + (size_t)row;
+        int8_t* dstM = out.msa.data() + outRow * (size_t)L;
+        uint8_t* dstD = out.deletionMatrix.data() + outRow * (size_t)L;
         std::memset(dstM, 21, (size_t)L);
         std::memset(dstD, 0, (size_t)L);
         for (size_t k = 0; k < nRanges; ++k) {
@@ -2789,11 +3315,9 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
         }
       }
     };
-    if (totalMsa * (size_t)L >= (size_t)512 * 1024) detail::parallelFor(totalMsa, 256, fillAll);
-    else fillAll(0, totalMsa, 0);
+    if (msaBytes + profBytes >= (size_t)512 * 1024) detail::parallelFor(totalWork, 256, fillAll);
+    else fillAll(0, totalWork, 0);
     out.unpairedFrom = depth == 0 ? 0 : nPaired + 1;
-    if (profileBlock.ok) fillProfileFlat(out, profileBlock.a, false);
-    else if (unpaired.ok) fillProfileFlat(out, unpaired.a, false);
     out.hasProfile = true;
     return out;
   }
@@ -2905,10 +3429,23 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
   out.rows = (int)estMsa;
   out.profileRows = nProf;
   out.profileWidth = profL;
-  out.msa.resize(estMsa * (size_t)msaL);
-  out.deletionMatrix.resize(estMsa * (size_t)msaL);
-  out.profileMsa.resize((size_t)nProf * (size_t)profL);
-  out.profileDel8.resize((size_t)nProf * (size_t)profL);
+  const size_t msaBytes = estMsa * (size_t)msaL;
+  const size_t profBytes = (size_t)nProf * (size_t)profL;
+  if (msaBytes + profBytes >= (size_t)512 * 1024) {
+    detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) out.msa.resize(msaBytes);
+        else if (k == 1) out.deletionMatrix.resize(msaBytes);
+        else if (k == 2) out.profileMsa.resize(profBytes);
+        else out.profileDel8.resize(profBytes);
+      }
+    });
+  } else {
+    out.msa.resize(msaBytes);
+    out.deletionMatrix.resize(msaBytes);
+    out.profileMsa.resize(profBytes);
+    out.profileDel8.resize(profBytes);
+  }
   if (profFromBlock) out.profileDelOverflow = std::move(profileBlock.a.delOverflow);
   else if (profFromUnp) out.profileDelOverflow = std::move(unpaired.a.delOverflow);
 
@@ -2977,6 +3514,41 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
   out.hasProfile = true;
   out.unpairedFrom = nOutUnpaired == 0 ? 0 : unpairedFrom;
   return out;
+}
+
+// Flat zero-intermediate twin of af3MsaFromA3m: identical logic, exact bit-for-bit codes and deletions, stored in
+// 4 contiguous arrays (int8 msa, uint8 del, int8 profileMsa, uint8 profileDel8 + sparse overflow) instead of 40k+ vectors.
+inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vector<std::string>* columnKinds,
+                                     int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
+                                     bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
+                                     int pairing = -1, const std::string* expectedQuery = nullptr,
+                                     bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false) {
+  struct Parsed { bool ok = false; detail::FlatA3m a; };
+  auto parse = [&](bool has, const std::string& text, size_t threads = 8) {
+    Parsed p;
+    if (!has || detail::isBlankView(text)) return p;
+    if (!detail::tryParseA3mFlat(text, columnKinds != nullptr, p.a, threads))
+      p.a = detail::flatOf(parseA3m(text, columnKinds != nullptr));
+    if (columnKinds && p.a.length != (int)columnKinds->size())
+      throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
+    if (expectedQuery && p.a.length != (int)expectedQuery->size())
+      throw std::runtime_error("MSA query has wrong aligned length");
+    p.ok = true;
+    return p;
+  };
+  Parsed paired, unpaired, profileBlock;
+  if (alignment.blocks) {
+    // Run each block sequentially with full 8-core 2-pass parallel tryParseA3mFlat (zero nested parallelFor).
+    paired = parse(alignment.hasPaired, alignment.paired, 8);
+    unpaired = parse(alignment.hasUnpaired, alignment.unpaired, 8);
+    profileBlock = parse(alignment.hasUnpairedProfile, alignment.unpairedProfile, 8);
+  } else {
+    unpaired = parse(true, alignment.single, 8);
+  }
+  return af3MsaFromPreparsedFlat(paired.ok, std::move(paired.a), unpaired.ok, std::move(unpaired.a),
+                                 profileBlock.ok, std::move(profileBlock.a), columnKinds,
+                                 mainMsaCap, chainOfColumn, protenixUnpairedMsa, rf3ProfileMsa, if2ProfileMsa,
+                                 pairing, expectedQuery, mainMsaKeepRepeats, dedupeUnpaired);
 }
 
 }  // namespace lf

@@ -6,12 +6,15 @@
 //                 [--max-msa=1024] [--seed=<the job's modelSeeds[0], else 20260831>] [--a3m=<one a chain> [--paired-a3m=...]]
 //                 [--wide-tokens]   (boltz2: keep a modified residue's atoms past 24, for a port that reads any batch.dense)
 #pragma once
-#include <optional>
+#include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "af3_extras.h"
@@ -133,6 +136,63 @@ struct SearchState { bool searched = false; search::Hits hits; std::vector<int> 
 
 struct TemplatePart { std::string text; bool hasChain = false; std::string chain; int queryChain = 0; std::string label;
                       bool hasMapping = false, coordinateTarget = false; std::vector<std::pair<int, int>> mapping; };
+
+struct PrebuiltTemplatePart {
+  size_t slotIdx = 0;
+  std::optional<TemplateSlot> slot;
+  std::string said;
+  std::exception_ptr err;
+};
+
+inline std::optional<TemplateSlot> buildSingleTemplatePart(
+    const TemplatePart& p, int k, const Batch& batch, const FamilyFlags& D,
+    const std::vector<std::string>& chains,
+    const std::vector<int>& tokenOfResidue,
+    const std::vector<std::vector<int>>& residuesOfChain,
+    std::string& saidOut) {
+  const int tokens = batch.tokens;
+  const bool atomisedShareTemplate = !D.rosettafold3TemplateFeatures;
+  std::function<int(int)> tokenOf = [&, chain = p.queryChain](int residue) {
+    if (chain < 0 || chain >= (int)residuesOfChain.size() || residue < 0 || residue >= (int)residuesOfChain[chain].size()) return -1;
+    int r = residuesOfChain[chain][residue];
+    return r >= 0 && r < (int)tokenOfResidue.size() ? tokenOfResidue[r] : -1;
+  };
+  BuildOptions o;
+  o.text = p.text;
+  o.chain = p.hasChain ? &p.chain : nullptr;
+  o.query = p.queryChain >= 0 && p.queryChain < (int)chains.size() ? chains[p.queryChain] : "";
+  o.tokens = tokens;
+  o.tokenOf = &tokenOf;
+  o.mapping = p.hasMapping ? &p.mapping : nullptr;
+  if (D.rosettafold3TemplateFeatures) o.atomizedCenters = &batch.modifiedSpans;
+  o.policy.modified = D.templateModified; o.policy.altlocFirst = D.templateAltlocFirst;
+  o.policy.seqres = !D.templateResolvedOnly;   // (AF3 reads a template chain's whole sequence: an unresolved residue keeps its restype)
+  // Authored coordinates bypass search-hit rewriting; OpenBind's restype policy is model-facing.
+  if (p.coordinateTarget && o.policy.modified != 3) o.policy.modified = 0;
+  // (Boltz-2 aligns a search hit or a job's template itself - colabfold-jax realigns every template but a coordinate target)
+  o.policy.boltzOffsets = D.templateBoltzOffsets && !p.coordinateTarget;
+  Built b = buildTemplate(o);
+  if (b.dropped) {
+    saidOut = "template " + std::to_string(k) + ": " + p.label + " dropped (" + b.dropReason + ")";
+    return std::optional<TemplateSlot>();
+  }
+  // An atomised query residue's atom tokens all read that residue's template row: AF3 and Protenix gather template
+  // features by standard_token_idxs, which repeats the residue's index for each of its atom tokens
+  // (alphafold3/model/features.py:250,269; protenix/data/template/template_featurizer.py:205, the same line in
+  // Mol-1 and OpenDDE). OpenFold3, IntelliFold and Chai-1 repeat it too; rf3 has its own rule (atomizedCenters).
+  if (atomisedShareTemplate) for (int t = 0; t < tokens; ++t) {
+    int r = batch.residueOfToken[t];
+    if (r < 0 || tokenOfResidue[r] == t) continue;
+    int first = tokenOfResidue[r], n = b.slot.slots;
+    b.slot.aatype[t] = b.slot.aatype[first];
+    std::copy_n(b.slot.atomMask.begin() + (size_t)first * n, n, b.slot.atomMask.begin() + (size_t)t * n);
+    std::copy_n(b.slot.atomPositions.begin() + (size_t)first * n * 3, n * 3, b.slot.atomPositions.begin() + (size_t)t * n * 3);
+  }
+  saidOut = "template " + std::to_string(k) + ": " + p.label + " -> query chain " + std::to_string(p.queryChain) + ", "
+            + std::to_string(b.residues) + "/" + std::to_string(b.of) + " residues"
+            + (!p.hasMapping ? "" : o.policy.boltzOffsets ? " (aligned as Boltz-2 aligns it, not by the job's mapping)" : " (the job's mapping)");
+  return std::optional<TemplateSlot>(std::move(b.slot));
+}
 // opendde_v2 (variants.h unknownMasked): OpenDDE 2.0.0's masked positions - a protein, RNA or DNA token whose residue
 // is the unknown one (UNK 20, N/DN 30), not a ligand's or a modified residue's (data/inference/featurizer.py)
 inline std::vector<int> unknownMaskedTokens(const Batch& b) {
@@ -164,7 +224,7 @@ inline void clearUnknownMsa(Batch& b, const std::vector<int>& masked) {
 
 inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
                          const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found,
-                         bool msaMode = false) {
+                         bool msaMode = false, std::vector<PrebuiltTemplatePart>* prebuiltJobParts = nullptr) {
   Entries& E = out.entries;
   // (--template-slots=N: a training entry's hits, more than the four slots a fold reads - train-of3 draws its four
   // from them a step; the divisor stays the four slots, N_TEMPLATES)
@@ -185,48 +245,11 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   }
   struct SlotMask { TemplateSlot slot; std::vector<float> mask; };
   std::vector<SlotMask> slots;
-  const bool atomisedShareTemplate = !D.rosettafold3TemplateFeatures;
   auto buildPart = [&](const TemplatePart& p, int k) {
-    std::function<int(int)> tokenOf = [&, chain = p.queryChain](int residue) {
-      if (chain < 0 || chain >= (int)residuesOfChain.size() || residue < 0 || residue >= (int)residuesOfChain[chain].size()) return -1;
-      int r = residuesOfChain[chain][residue];
-      return r >= 0 && r < (int)tokenOfResidue.size() ? tokenOfResidue[r] : -1;
-    };
-    BuildOptions o;
-    o.text = p.text;
-    o.chain = p.hasChain ? &p.chain : nullptr;
-    o.query = p.queryChain >= 0 && p.queryChain < (int)chains.size() ? chains[p.queryChain] : "";
-    o.tokens = tokens;
-    o.tokenOf = &tokenOf;
-    o.mapping = p.hasMapping ? &p.mapping : nullptr;
-    if (D.rosettafold3TemplateFeatures) o.atomizedCenters = &batch.modifiedSpans;
-    o.policy.modified = D.templateModified; o.policy.altlocFirst = D.templateAltlocFirst;
-    o.policy.seqres = !D.templateResolvedOnly;   // (AF3 reads a template chain's whole sequence: an unresolved residue keeps its restype)
-    // Authored coordinates bypass search-hit rewriting; OpenBind's restype policy is model-facing.
-    if (p.coordinateTarget && o.policy.modified != 3) o.policy.modified = 0;
-    // (Boltz-2 aligns a search hit or a job's template itself - colabfold-jax realigns every template but a coordinate target)
-    o.policy.boltzOffsets = D.templateBoltzOffsets && !p.coordinateTarget;
-    Built b = buildTemplate(o);
-    if (b.dropped) {
-      out.said.push_back("template " + std::to_string(k) + ": " + p.label + " dropped (" + b.dropReason + ")");
-      return std::optional<TemplateSlot>();
-    }
-    // An atomised query residue's atom tokens all read that residue's template row: AF3 and Protenix gather template
-    // features by standard_token_idxs, which repeats the residue's index for each of its atom tokens
-    // (alphafold3/model/features.py:250,269; protenix/data/template/template_featurizer.py:205, the same line in
-    // Mol-1 and OpenDDE). OpenFold3, IntelliFold and Chai-1 repeat it too; rf3 has its own rule (atomizedCenters).
-    if (atomisedShareTemplate) for (int t = 0; t < tokens; ++t) {
-      int r = batch.residueOfToken[t];
-      if (r < 0 || tokenOfResidue[r] == t) continue;
-      int first = tokenOfResidue[r], n = b.slot.slots;
-      b.slot.aatype[t] = b.slot.aatype[first];
-      std::copy_n(b.slot.atomMask.begin() + (size_t)first * n, n, b.slot.atomMask.begin() + (size_t)t * n);
-      std::copy_n(b.slot.atomPositions.begin() + (size_t)first * n * 3, n * 3, b.slot.atomPositions.begin() + (size_t)t * n * 3);
-    }
-    out.said.push_back("template " + std::to_string(k) + ": " + p.label + " -> query chain " + std::to_string(p.queryChain) + ", "
-                       + std::to_string(b.residues) + "/" + std::to_string(b.of) + " residues"
-                       + (!p.hasMapping ? "" : o.policy.boltzOffsets ? " (aligned as Boltz-2 aligns it, not by the job's mapping)" : " (the job's mapping)"));
-    return std::optional<TemplateSlot>(b.slot);
+    std::string msg;
+    auto res = buildSingleTemplatePart(p, k, batch, D, chains, tokenOfResidue, residuesOfChain, msg);
+    if (!msg.empty()) out.said.push_back(std::move(msg));
+    return res;
   };
   // --template=<file>:<chain>[@<query chain>], comma-separated slots, "+"-joined parts sharing one
   auto specs = splitNonEmpty(args.option("template"), ',');
@@ -328,13 +351,62 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     }
     extra.push_back(parts);
   }
-  for (size_t k = 0; k < extra.size(); ++k) {
-    std::vector<TemplateSlot> parts;
-    for (auto& p : extra[k]) if (auto one = buildPart(p, (int)k)) parts.push_back(*one);
-    if (parts.empty()) continue;
-    TemplateSlot slot = parts.size() == 1 ? parts[0] : mergeTemplateSlots(parts, !D.templateResolvedOnly);
-    std::vector<float> coverage = coverageOf(slot, tokens);
-    slots.push_back({slot, multichainMaskFor(batch.asymId, tokens, &coverage, false)});
+  if (prebuiltJobParts && !prebuiltJobParts->empty() && specs.empty() && !args.has("search-templates") && searchChains.empty()) {
+    // Consume templates built concurrently during msaPacked allocation, preserving exact slot/part order & exception precedence.
+    std::vector<std::vector<TemplateSlot>> bySlot(jobTemplates.size());
+    for (auto& pb : *prebuiltJobParts) {
+      if (pb.err) std::rethrow_exception(pb.err);
+      if (!pb.said.empty()) out.said.push_back(std::move(pb.said));
+      if (pb.slot) bySlot[pb.slotIdx].push_back(std::move(*pb.slot));
+    }
+    for (size_t k = 0; k < bySlot.size(); ++k) {
+      auto& parts = bySlot[k];
+      if (parts.empty()) continue;
+      TemplateSlot slot = parts.size() == 1 ? std::move(parts[0]) : mergeTemplateSlots(parts, !D.templateResolvedOnly);
+      std::vector<float> coverage = coverageOf(slot, tokens);
+      slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, false)});
+    }
+  } else {
+    struct FlatExtra { size_t slotIdx; const TemplatePart* part; };
+    std::vector<FlatExtra> flat;
+    for (size_t k = 0; k < extra.size(); ++k)
+      for (const auto& p : extra[k]) flat.push_back({k, &p});
+    if (flat.size() >= 2) {
+      std::vector<PrebuiltTemplatePart> built(flat.size());
+      detail::parallelFor(flat.size(), 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t i = lo; i < hi; ++i) {
+          built[i].slotIdx = flat[i].slotIdx;
+          try {
+            built[i].slot = buildSingleTemplatePart(*flat[i].part, (int)flat[i].slotIdx, batch, D, chains,
+                                                    tokenOfResidue, residuesOfChain, built[i].said);
+          } catch (...) {
+            built[i].err = std::current_exception();
+          }
+        }
+      });
+      std::vector<std::vector<TemplateSlot>> bySlot(extra.size());
+      for (auto& pb : built) {
+        if (pb.err) std::rethrow_exception(pb.err);
+        if (!pb.said.empty()) out.said.push_back(std::move(pb.said));
+        if (pb.slot) bySlot[pb.slotIdx].push_back(std::move(*pb.slot));
+      }
+      for (size_t k = 0; k < bySlot.size(); ++k) {
+        auto& parts = bySlot[k];
+        if (parts.empty()) continue;
+        TemplateSlot slot = parts.size() == 1 ? std::move(parts[0]) : mergeTemplateSlots(parts, !D.templateResolvedOnly);
+        std::vector<float> coverage = coverageOf(slot, tokens);
+        slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, false)});
+      }
+    } else {
+      for (size_t k = 0; k < extra.size(); ++k) {
+        std::vector<TemplateSlot> parts;
+        for (auto& p : extra[k]) if (auto one = buildPart(p, (int)k)) parts.push_back(std::move(*one));
+        if (parts.empty()) continue;
+        TemplateSlot slot = parts.size() == 1 ? std::move(parts[0]) : mergeTemplateSlots(parts, !D.templateResolvedOnly);
+        std::vector<float> coverage = coverageOf(slot, tokens);
+        slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, false)});
+      }
+    }
   }
   // Protenix (and Mol-1, OpenDDE: the same TemplateFeatureAssemblyLine) pads each CHAIN's templates to max_templates
   // before concatenating chains: a chain with no template is one GAP slot then zero (ALA) slots, and a chain with k
@@ -534,7 +606,17 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
         // sequence leaves the unresolved residues out.
         const auto coverage = coverageOf(slots[p.slot].slot, tokens);
         std::vector<float> mask(pairs);
-        for (int i = 0; i < tokens; ++i) for (int j = 0; j < tokens; ++j) mask[(size_t)i * tokens + j] = coverage[i] * coverage[j];
+        auto fillCov = [&](size_t lo, size_t hi, size_t) {
+          float* dst = mask.data();
+          const float* cv = coverage.data();
+          for (size_t i = lo; i < hi; ++i) {
+            const float ci = cv[i];
+            float* row = dst + i * (size_t)tokens;
+            for (int j = 0; j < tokens; ++j) row[j] = ci * cv[j];
+          }
+        };
+        if (pairs >= (size_t)262144) detail::parallelFor((size_t)tokens, 64, fillCov);
+        else fillCov(0, (size_t)tokens, 0);
         E.t(q + ".coverageMask2d", std::move(mask));
       }
     }
@@ -811,6 +893,8 @@ inline Af3Export exportAf3(const Args& args) {
   std::optional<Json> jobDoc;
   std::vector<std::string> jobOrigUnpaired, jobOrigPaired;
   bool jobAnyLetter = false;
+  bool hasDirectUnp = false, hasDirectPair = false;
+  detail::FlatA3m directUnp, directPair;
   // the conformers' seed: --seed, else the job's own modelSeeds[0] (as af2_export.h takes it, and as the page draws
   // them from the fold's seed), else a fixed one - a job folded at its modelSeeds and the same job at --seed=<that> are
   // one fold, as AlphaFold 3 has them
@@ -884,24 +968,35 @@ inline Af3Export exportAf3(const Args& args) {
                                  + std::to_string(request.chains.size()));
       bool anyLetter = false;
       for (auto& k : request.chainKinds) if (k != "protein") anyLetter = true;
-      auto merged = [&](const std::vector<OptText>& list, bool& has, std::string& text) {
-        bool any = false;
-        for (auto& t : list) if (t.present && !t.text.empty()) any = true;
-        has = any;
-        if (!any) return;
-        std::vector<std::string> filled;
-        for (size_t i = 0; i < list.size(); ++i)
-          filled.push_back(list[i].present && !list[i].text.empty() ? list[i].text : ">query\n" + request.chains[i] + "\n");
-        text = filled.size() == 1 ? filled[0] : mergeRowAlignedChainA3ms(filled, anyLetter);
-      };
       int jobUCount = 0, jobPCount = 0;
       for (auto& t : job.unpaired) if (t.present && !t.text.empty()) ++jobUCount;
       for (auto& t : job.paired) if (t.present && !t.text.empty()) ++jobPCount;
       alignment.present = true;
       alignment.blocks = true;
-      for (size_t i = 0; i < request.chains.size(); ++i) {
-        for (const auto* block : {&job.unpaired[i], &job.paired[i]})
-          if (block->present && !block->text.empty()) validateA3mQuery(block->text, request.chains[i], request.chainKinds[i] != "protein");
+      {
+        struct ValTask { const std::string* text; const std::string* seq; bool any; };
+        std::vector<ValTask> vTasks;
+        size_t vBytes = 0;
+        for (size_t i = 0; i < request.chains.size(); ++i) {
+          const bool any = request.chainKinds[i] != "protein";
+          for (const auto* block : {&job.unpaired[i], &job.paired[i]})
+            if (block->present && !block->text.empty()) {
+              vTasks.push_back({&block->text, &request.chains[i], any});
+              vBytes += block->text.size();
+            }
+        }
+        if (vTasks.size() >= 2 && vBytes >= (size_t)512 * 1024) {
+          std::vector<std::exception_ptr> vErrs(vTasks.size());
+          detail::parallelFor(vTasks.size(), 1, [&](size_t lo, size_t hi, size_t) {
+            for (size_t t = lo; t < hi; ++t) {
+              try { validateA3mQuery(*vTasks[t].text, *vTasks[t].seq, vTasks[t].any); }
+              catch (...) { vErrs[t] = std::current_exception(); }
+            }
+          });
+          for (auto& e : vErrs) if (e) std::rethrow_exception(e);
+        } else {
+          for (const auto& vt : vTasks) validateA3mQuery(*vt.text, *vt.seq, vt.any);
+        }
       }
       if (D.familyMsa == "protenix") {
         for (size_t i = 0; i < request.chains.size(); ++i)
@@ -912,27 +1007,28 @@ inline Af3Export exportAf3(const Args& args) {
             break;
           }
       }
-      if (familyNativeMsa) {
-        alignment.hasUnpaired = jobUCount > 0;
-        alignment.hasPaired = jobPCount > 0;
-        jobAnyLetter = anyLetter;
-        chainUnpaired.reserve(request.chains.size());
-        chainPaired.reserve(request.chains.size());
-        for (size_t i = 0; i < request.chains.size(); ++i) {
-          chainUnpaired.push_back(job.unpaired[i].present ? std::move(job.unpaired[i].text) : std::string());
-          chainPaired.push_back(job.paired[i].present ? std::move(job.paired[i].text) : std::string());
-        }
-      } else {
-        merged(job.unpaired, alignment.hasUnpaired, alignment.unpaired);
-        merged(job.paired, alignment.hasPaired, alignment.paired);
-        chainUnpaired.reserve(request.chains.size());
-        chainPaired.reserve(request.chains.size());
-        for (size_t i = 0; i < request.chains.size(); ++i) {
-          chainUnpaired.push_back(job.unpaired[i].present ? std::move(job.unpaired[i].text) : std::string());
-          chainPaired.push_back(job.paired[i].present ? std::move(job.paired[i].text) : std::string());
+      alignment.hasUnpaired = jobUCount > 0;
+      alignment.hasPaired = jobPCount > 0;
+      jobAnyLetter = anyLetter;
+      chainUnpaired.reserve(request.chains.size());
+      chainPaired.reserve(request.chains.size());
+      for (size_t i = 0; i < request.chains.size(); ++i) {
+        chainUnpaired.push_back(job.unpaired[i].present ? std::move(job.unpaired[i].text) : std::string());
+        chainPaired.push_back(job.paired[i].present ? std::move(job.paired[i].text) : std::string());
+      }
+      if (!familyNativeMsa && alignment.hasUnpaired) {
+        std::vector<const std::string*> uPtrs(chainUnpaired.size(), nullptr);
+        for (size_t i = 0; i < chainUnpaired.size(); ++i) if (!chainUnpaired[i].empty()) uPtrs[i] = &chainUnpaired[i];
+        hasDirectUnp = detail::buildMergedFlatA3m(uPtrs, request.chains, anyLetter, directUnp);
+        if (!hasDirectUnp) {
+          std::vector<std::string> filled;
+          for (size_t i = 0; i < chainUnpaired.size(); ++i)
+            filled.push_back(!chainUnpaired[i].empty() ? chainUnpaired[i] : ">query\n" + request.chains[i] + "\n");
+          alignment.unpaired = filled.size() == 1 ? filled[0] : mergeRowAlignedChainA3ms(filled, anyLetter);
         }
       }
       // a pairedMsa naming UniProt species (AF3's own pipeline) is paired by species (pairA3msBySpecies)
+      bool pairedBySpecies = false;
       if (alignment.hasPaired && chainPaired.size() > 1) {
         std::vector<std::string> filled;
         std::vector<bool> pairable;
@@ -940,17 +1036,40 @@ inline Af3Export exportAf3(const Args& args) {
           filled.push_back(!chainPaired[i].empty() ? chainPaired[i] : ">query\n" + request.chains[i] + "\n");
           pairable.push_back(request.chainKinds[i] == "protein");
         }
-        std::string bySpecies;
         std::vector<std::vector<int>> picked;
-        if (pairA3msBySpecies(filled, anyLetter, pairable, bySpecies, &picked)) {
-          alignment.paired = std::move(bySpecies);
-          trainingHits = !slots.empty();   // (--template-slots: a training entry)
-          // (af3 and openbind0 read that block; the other families' pools read each chain's own rows)
-          if (familyBase(familyName) != "alphafold3" && D.mainMsaCap <= 0 &&
-              rowAlignBySpecies(picked, D.protenixUnpairedMsa, trainingHits, chainPaired, chainUnpaired,
-                                familyNativeMsa ? &jobOrigPaired : nullptr,
-                                familyNativeMsa ? &jobOrigUnpaired : nullptr))
-            out.said.push_back("job: the pairedMsa hits were not row-aligned; " + std::to_string(picked.size() - 1) + " rows paired by species");
+        if (!familyNativeMsa) {
+          if (pairA3msBySpeciesFlat(filled, anyLetter, pairable, directPair, &picked)) {
+            hasDirectPair = true;
+            pairedBySpecies = true;
+            trainingHits = !slots.empty();   // (--template-slots: a training entry)
+            // (af3 and openbind0 read that block; the other families' pools read each chain's own rows)
+            if (familyBase(familyName) != "alphafold3" && D.mainMsaCap <= 0 &&
+                rowAlignBySpecies(picked, D.protenixUnpairedMsa, trainingHits, chainPaired, chainUnpaired, nullptr, nullptr))
+              out.said.push_back("job: the pairedMsa hits were not row-aligned; " + std::to_string(picked.size() - 1) + " rows paired by species");
+          }
+        } else {
+          std::string bySpecies;
+          if (pairA3msBySpecies(filled, anyLetter, pairable, bySpecies, &picked)) {
+            alignment.paired = std::move(bySpecies);
+            pairedBySpecies = true;
+            trainingHits = !slots.empty();   // (--template-slots: a training entry)
+            // (af3 and openbind0 read that block; the other families' pools read each chain's own rows)
+            if (familyBase(familyName) != "alphafold3" && D.mainMsaCap <= 0 &&
+                rowAlignBySpecies(picked, D.protenixUnpairedMsa, trainingHits, chainPaired, chainUnpaired,
+                                  &jobOrigPaired, &jobOrigUnpaired))
+              out.said.push_back("job: the pairedMsa hits were not row-aligned; " + std::to_string(picked.size() - 1) + " rows paired by species");
+          }
+        }
+      }
+      if (!familyNativeMsa && alignment.hasPaired && !pairedBySpecies) {
+        std::vector<const std::string*> pPtrs(chainPaired.size(), nullptr);
+        for (size_t i = 0; i < chainPaired.size(); ++i) if (!chainPaired[i].empty()) pPtrs[i] = &chainPaired[i];
+        hasDirectPair = detail::buildMergedFlatA3m(pPtrs, request.chains, anyLetter, directPair);
+        if (!hasDirectPair) {
+          std::vector<std::string> filled;
+          for (size_t i = 0; i < chainPaired.size(); ++i)
+            filled.push_back(!chainPaired[i].empty() ? chainPaired[i] : ">query\n" + request.chains[i] + "\n");
+          alignment.paired = filled.size() == 1 ? filled[0] : mergeRowAlignedChainA3ms(filled, anyLetter);
         }
       }
       for (size_t i = 0; i < request.chains.size(); ++i)
@@ -1086,31 +1205,58 @@ inline Af3Export exportAf3(const Args& args) {
   if (D.atomizeLigandBonded) o.chainIds = out.chainIds;
   std::string kinds = args.option("kinds");
   std::map<int, std::map<std::string, std::string>> smilesRenames;
-  auto smilesLigand = [&](std::string smiles, const std::string& code) {
-    if ((int)(allChains.size() + o.ligands.size()) + 1 == affinityAsym) {
-      const std::string written = smiles;
-      smiles = chem::standardisedSmiles(smiles);
-      if (smiles != written) out.said.push_back("affinity: the binder standardised as Boltz-2 does, " + written + " -> " + smiles);
-    }
-    if (D.canonicalSmilesNames) {
-      std::map<std::string, std::string> rename;
-      o.ligands.push_back(chem::canonicallyNamed(chem::smilesComponent(smiles, code), &rename));
-      smilesRenames[(int)o.ligands.size() - 1] = std::move(rename);
-    } else {
-      o.ligands.push_back(chem::smilesComponent(smiles, code));
-    }
-  };
-  if (haveJob) {
-    for (auto& l : request.ligands) {
-      if (l.kind == LigandRef::Code) o.ligands.push_back(components.get(l.code));
-      else if (l.kind == LigandRef::Chain) {
-        std::vector<Component> parts;
-        for (auto& c : l.codes) parts.push_back(components.get(c));
-        o.ligands.push_back(ligandChain(parts));
+  auto flushSmilesRun = [&](std::vector<std::pair<std::string, std::string>>& run,
+                            std::vector<std::string>& deferredSaid) {
+    if (run.empty()) return;
+    auto comps = chem::smilesComponentsBatch(run);
+    for (auto& msg : deferredSaid) out.said.push_back(std::move(msg));
+    deferredSaid.clear();
+    for (auto& c : comps) {
+      if (D.canonicalSmilesNames) {
+        std::map<std::string, std::string> rename;
+        o.ligands.push_back(chem::canonicallyNamed(std::move(c), &rename));
+        smilesRenames[(int)o.ligands.size() - 1] = std::move(rename);
       } else {
-        smilesLigand(l.smiles, l.code.empty() ? "LIG" : l.code);
+        o.ligands.push_back(std::move(c));
       }
     }
+    run.clear();
+  };
+  auto queueSmiles = [&](std::vector<std::pair<std::string, std::string>>& run,
+                         std::vector<std::string>& deferredSaid,
+                         std::string sm, const std::string& code) {
+    const size_t idxAsym = allChains.size() + o.ligands.size() + run.size() + 1;
+    if ((int)idxAsym == affinityAsym) {
+      const std::string written = sm;
+      try {
+        sm = chem::standardisedSmiles(sm);
+      } catch (...) {
+        // Flush earlier queued SMILES ligands first so error precedence matches sequential processing.
+        flushSmilesRun(run, deferredSaid);
+        throw;
+      }
+      if (sm != written)
+        deferredSaid.push_back("affinity: the binder standardised as Boltz-2 does, " + written + " -> " + sm);
+    }
+    run.emplace_back(std::move(sm), code);
+  };
+  if (haveJob) {
+    std::vector<std::pair<std::string, std::string>> smilesRun;
+    std::vector<std::string> deferredSaid;
+    for (auto& l : request.ligands) {
+      if (l.kind == LigandRef::Smiles) {
+        queueSmiles(smilesRun, deferredSaid, l.smiles, l.code.empty() ? "LIG" : l.code);
+      } else {
+        flushSmilesRun(smilesRun, deferredSaid);
+        if (l.kind == LigandRef::Code) o.ligands.push_back(components.get(l.code));
+        else {
+          std::vector<Component> parts;
+          for (auto& c : l.codes) parts.push_back(components.get(c));
+          o.ligands.push_back(ligandChain(parts));
+        }
+      }
+    }
+    flushSmilesRun(smilesRun, deferredSaid);
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
     std::string k;
     for (size_t i = 0; i < request.chainKinds.size(); ++i) k += (i ? "," : "") + request.chainKinds[i];
@@ -1124,11 +1270,14 @@ inline Af3Export exportAf3(const Args& args) {
   for (auto& code : ligandCodes) o.ligands.push_back(components.get(code));
   if (!ligandSmiles.empty()) {
     std::vector<std::string> seen;
+    std::vector<std::pair<std::string, std::string>> smilesRun;
+    std::vector<std::string> deferredSaid;
     for (auto& s : ligandSmiles) {        // nameSmilesLigands: one name a distinct SMILES
       size_t at = std::find(seen.begin(), seen.end(), s) - seen.begin();
       if (at == seen.size()) seen.push_back(s);
-      smilesLigand(s, ligandName(at));
+      queueSmiles(smilesRun, deferredSaid, s, ligandName(at));
     }
+    flushSmilesRun(smilesRun, deferredSaid);
   }
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {
     const ChainModification m = modifySpec(spec, sequence);
@@ -1275,9 +1424,19 @@ inline Af3Export exportAf3(const Args& args) {
       o.hasUnpairedFrom = true; o.unpairedFrom = 0;
       skippedAf3Msa = true;
     } else {
-      FlatMsaRows rows = af3MsaFromA3mFlat(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
-                                           D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
-                                           D.mainMsaKeepRepeats, D.dedupeUnpairedMsa);
+      FlatMsaRows rows;
+      const bool directReady = (hasDirectUnp || hasDirectPair) && !alignment.hasUnpairedProfile
+                               && (!alignment.hasUnpaired || hasDirectUnp) && (!alignment.hasPaired || hasDirectPair);
+      if (directReady) {
+        rows = af3MsaFromPreparsedFlat(hasDirectPair, std::move(directPair), hasDirectUnp, std::move(directUnp),
+                                       false, detail::FlatA3m{}, msaColumnKinds.empty() ? nullptr : &msaColumnKinds,
+                                       D.mainMsaCap, &chainOfColumn, D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa,
+                                       proteinSeqs.size() > 1 ? 1 : 0, &msaQuery, D.mainMsaKeepRepeats, D.dedupeUnpairedMsa);
+      } else {
+        rows = af3MsaFromA3mFlat(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, D.mainMsaCap, &chainOfColumn,
+                                 D.protenixUnpairedMsa, D.rf3ProfileMsa, D.if2ProfileMsa, proteinSeqs.size() > 1 ? 1 : 0, &msaQuery,
+                                 D.mainMsaKeepRepeats, D.dedupeUnpairedMsa);
+      }
       o.hasUnpairedFrom = true; o.unpairedFrom = rows.unpairedFrom;
       o.useFlatMsa = true; o.flatMsa = std::move(rows);
     }
@@ -1398,7 +1557,7 @@ inline Af3Export exportAf3(const Args& args) {
     }
     const auto& P = *Pptr;
     const auto& U = *Uptr;
-    std::vector<std::vector<BoltzSeq>> msas(seqs.size());
+    std::vector<FlatBoltzMsa> msas(seqs.size());
     std::vector<size_t> activeChains;
     size_t activeBytes = 0;
     for (size_t c = 0; c < seqs.size(); ++c) {
@@ -1408,23 +1567,23 @@ inline Af3Export exportAf3(const Args& args) {
       if (protein && (!up.empty() || !pp.empty())) { activeChains.push_back(c); activeBytes += up.size() + pp.size(); }
     }
     const int boltzCap = if2Msa ? 16384 : 8192;
-    if (activeChains.size() >= 2 && activeBytes >= (size_t)512 * 1024) {
+    if (activeChains.size() >= 4 && activeBytes >= (size_t)512 * 1024) {
       detail::parallelFor(activeChains.size(), 1, [&](size_t lo, size_t hi, size_t) {
         for (size_t i = lo; i < hi; ++i) {
           const size_t c = activeChains[i];
           const std::string& up = c < U.size() ? U[c] : EMPTY_A3M;
           const std::string& pp = c < P.size() ? P[c] : EMPTY_A3M;
-          msas[c] = boltzChainMsa(pp, up, boltzCap);
+          msas[c] = boltzChainMsaFlat(pp, up, boltzCap, if2Msa, false);
         }
       });
     } else {
       for (size_t c : activeChains) {
         const std::string& up = c < U.size() ? U[c] : EMPTY_A3M;
         const std::string& pp = c < P.size() ? P[c] : EMPTY_A3M;
-        msas[c] = boltzChainMsa(pp, up, boltzCap);
+        msas[c] = boltzChainMsaFlat(pp, up, boltzCap, if2Msa, true);
       }
     }
-    familyMsaApplied = applyBoltzMsa(batch, msas, if2Msa);
+    familyMsaApplied = applyBoltzMsaFlat(batch, msas, if2Msa);
   }
   // Protenix-2, Mol-1 and OpenDDE: their own MSA rows, as genuine Protenix builds them (Mol-1's and OpenDDE's MSA code
   // is Protenix's, line for line) - species pairing, msa_pair_as_unpair (protenix_pool.h)
@@ -1570,9 +1729,14 @@ inline Af3Export exportAf3(const Args& args) {
         }
       };
       if (activeChai.size() >= 2 && activeChaiBytes >= (size_t)512 * 1024) {
+        std::vector<std::exception_ptr> chaiErrs(activeChai.size());
         detail::parallelFor(activeChai.size(), 1, [&](size_t lo, size_t hi, size_t) {
-          for (size_t i = lo; i < hi; ++i) buildChaiOne(activeChai[i]);
+          for (size_t i = lo; i < hi; ++i) {
+            try { buildChaiOne(activeChai[i]); }
+            catch (...) { chaiErrs[i] = std::current_exception(); }
+          }
         });
+        for (auto& e : chaiErrs) if (e) std::rethrow_exception(e);
       } else {
         for (size_t c : activeChai) buildChaiOne(c);
       }
@@ -1691,7 +1855,65 @@ inline Af3Export exportAf3(const Args& args) {
   }
   const auto sequencePositions = batch.residueIndex;
   batch.residueIndex = numberedResidues(batch, numbering.model);
-  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens);
+  // Overlap msaPacked zero-fill allocation with parallel mmCIF template building for inline job templates (zero nested parallelFor).
+  std::vector<std::string> chains = splitOn(sequence, ':');
+  std::vector<int> preallocPacked;
+  std::vector<PrebuiltTemplatePart> prebuiltJobParts;
+  const bool wantOverlapPrebuild = !jobTemplates.empty()
+      && args.option("template").empty() && !args.has("search-templates") && args.option("template-search-chains").empty()
+      && dialectRow(familyName).name != "helico"
+      && !(batch.msaPairedBits && batch.msaPaired.size() == batch.msa.size())
+      && batch.msa.size() >= (size_t)512 * 1024;
+  if (wantOverlapPrebuild) {
+    bool requestOk = true;
+    if (haveJob) {
+      for (const auto& [ch, t] : request.templates)
+        if (t.kind != "upload") { requestOk = false; break; }
+    }
+    if (requestOk) {
+      std::vector<int> tokenOfResidue(batch.chainOfResidue.size(), -1);
+      for (int t = 0; t < batch.tokens; ++t) {
+        int r = batch.residueOfToken[t];
+        if (r >= 0 && tokenOfResidue[r] == -1) tokenOfResidue[r] = t;
+      }
+      std::vector<std::vector<int>> residuesOfChain;
+      for (size_t r = 0; r < batch.chainOfResidue.size(); ++r) {
+        int c = (int)batch.chainOfResidue[r];
+        if ((int)residuesOfChain.size() <= c) residuesOfChain.resize(c + 1);
+        residuesOfChain[c].push_back((int)r);
+      }
+      struct JobPartRef { size_t slotIdx; const JobTemplate* jt; };
+      std::vector<JobPartRef> refs;
+      for (size_t k = 0; k < jobTemplates.size(); ++k)
+        for (const auto& jt : jobTemplates[k]) refs.push_back({k, &jt});
+      if (!refs.empty()) {
+        prebuiltJobParts.resize(refs.size());
+        const size_t nTasks = 1 + refs.size();
+        const size_t msaSz = batch.msa.size();
+        detail::parallelFor(nTasks, 1, [&](size_t lo, size_t hi, size_t) {
+          for (size_t ti = lo; ti < hi; ++ti) {
+            if (ti == 0) {
+              preallocPacked.resize(msaSz);
+            } else {
+              const size_t ri = ti - 1;
+              const JobTemplate& jt = *refs[ri].jt;
+              TemplatePart p;
+              p.text = jt.text; p.queryChain = jt.chain; p.label = jt.label;
+              p.hasMapping = jt.hasMapping; p.mapping = jt.mapping; p.coordinateTarget = jt.coordinateTarget;
+              prebuiltJobParts[ri].slotIdx = refs[ri].slotIdx;
+              try {
+                prebuiltJobParts[ri].slot = buildSingleTemplatePart(p, (int)refs[ri].slotIdx, batch, D, chains,
+                                                                    tokenOfResidue, residuesOfChain, prebuiltJobParts[ri].said);
+              } catch (...) {
+                prebuiltJobParts[ri].err = std::current_exception();
+              }
+            }
+          }
+        });
+      }
+    }
+  }
+  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens, preallocPacked.empty() ? nullptr : &preallocPacked);
   if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
     std::vector<int> binder(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;
@@ -1708,7 +1930,6 @@ inline Af3Export exportAf3(const Args& args) {
 
   // the template slots (templates.h, each part by the page's buildTemplate), rf3's stereocentres, then the embedder's
   // passes - in the exporter's order
-  std::vector<std::string> chains = splitOn(sequence, ':');
   // helico: its template embedder never reads a template - it always builds Protenix's four dummy slots (Helico's
   // model/template.py) - so one handed in would be taken by weights that never saw one: refused, never folded
   if (dialectRow(familyName).name == "helico") {
@@ -1719,7 +1940,8 @@ inline Af3Export exportAf3(const Args& args) {
   bool msaMode = alignment.present || jobAlignment || args.has("search") || args.has("search-templates")
                  || !args.option("template").empty() || !args.option("template-search-chains").empty();
   for (auto& list : jobTemplates) msaMode = msaMode || !list.empty();
-  addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found, msaMode);
+  addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found, msaMode,
+               prebuiltJobParts.empty() ? nullptr : &prebuiltJobParts);
   // (the job's declared bonds as LINK records, as export-model.mjs passes them to toPdb)
   batch.asymId = batch.outputAsymId;
   applyOutputResidueNumbering(batch, request, numbering.output);

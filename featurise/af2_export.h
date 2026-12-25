@@ -16,6 +16,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -23,7 +24,7 @@
 #include <vector>
 
 #ifndef LF_AF2_X86_AVX2
-#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#if defined(__x86_64__) && !defined(__CUDACC__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_AF2_X86_AVX2 1
 #else
 #define LF_AF2_X86_AVX2 0
@@ -224,36 +225,76 @@ inline int score1x1Swar(const uint8_t* r0, const uint8_t* c0, int stride) {
 }  // namespace af2_detail
 
 inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options& o) {
-  A3m parsed = parseA3m(a3mText);
+  detail::FlatA3m flat;
+  const bool usedFlat = detail::tryParseA3mFlat(a3mText, false, flat, 8);
+  A3m parsed;
+  if (!usedFlat) parsed = parseA3m(a3mText);
+  const int rawDepth = usedFlat ? flat.depth : parsed.depth;
+  const int length = usedFlat ? flat.length : parsed.length;
   // the alignment deduplicated, the query's first appearance kept
   std::vector<int> keep;
-  keep.reserve((size_t)parsed.depth);
+  keep.reserve((size_t)rawDepth);
   {
     struct Slot { uint64_t hash = 0; int row = -1; };
     size_t cap = 64;
-    while (cap < (size_t)parsed.depth * 2 + 1) cap <<= 1;
+    while (cap < (size_t)rawDepth * 2 + 1) cap <<= 1;
     std::vector<Slot> seen(cap);
     const size_t mask = cap - 1;
-    for (int row = 0; row < parsed.depth; ++row) {
-      const std::string& seq = parsed.sequences[row];
-      const uint64_t h = af2_detail::hashSeq(seq.data(), seq.size());
-      size_t idx = (size_t)h & mask;
-      bool dup = false;
-      while (seen[idx].hash) {
-        if (seen[idx].hash == h && parsed.sequences[seen[idx].row] == seq) { dup = true; break; }
-        idx = (idx + 1) & mask;
+    if (usedFlat) {
+      std::vector<uint64_t> rowHashes((size_t)rawDepth);
+      auto hashRows = [&](size_t lo, size_t hi, size_t) {
+        for (size_t row = lo; row < hi; ++row)
+          rowHashes[row] = af2_detail::hashSeq(flat.rowSeq((int)row), (size_t)length);
+      };
+      if ((size_t)rawDepth * (size_t)length >= (size_t)512 * 1024) detail::parallelFor((size_t)rawDepth, 256, hashRows);
+      else hashRows(0, (size_t)rawDepth, 0);
+      for (int row = 0; row < rawDepth; ++row) {
+        const char* seq = flat.rowSeq(row);
+        const uint64_t h = rowHashes[(size_t)row];
+        size_t idx = (size_t)h & mask;
+        bool dup = false;
+        while (seen[idx].hash) {
+          if (seen[idx].hash == h && std::memcmp(flat.rowSeq(seen[idx].row), seq, (size_t)length) == 0) { dup = true; break; }
+          idx = (idx + 1) & mask;
+        }
+        if (!dup) {
+          seen[idx] = {h, row};
+          keep.push_back(row);
+        }
       }
-      if (!dup) {
-        seen[idx] = {h, row};
-        keep.push_back(row);
+    } else {
+      for (int row = 0; row < rawDepth; ++row) {
+        const std::string& seq = parsed.sequences[row];
+        const uint64_t h = af2_detail::hashSeq(seq.data(), seq.size());
+        size_t idx = (size_t)h & mask;
+        bool dup = false;
+        while (seen[idx].hash) {
+          if (seen[idx].hash == h && parsed.sequences[seen[idx].row] == seq) { dup = true; break; }
+          idx = (idx + 1) & mask;
+        }
+        if (!dup) {
+          seen[idx] = {h, row};
+          keep.push_back(row);
+        }
       }
     }
   }
-  int length = parsed.length, depth = (int)keep.size();
+  int depth = (int)keep.size();
   const int stride = ((length + 31) / 32) * 32;
   static const std::string RESTYPES = "ARNDCQEGHILKMFPSTWYV";
-  std::vector<uint8_t> encoded((size_t)depth * stride, 254);
-  std::vector<float> deletions((size_t)depth * length);
+  std::vector<uint8_t> encoded;
+  std::vector<float> deletions;
+  if ((size_t)depth * (size_t)stride >= (size_t)512 * 1024) {
+    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) encoded.assign((size_t)depth * stride, 254);
+        else deletions.resize((size_t)depth * length);
+      }
+    });
+  } else {
+    encoded.assign((size_t)depth * stride, 254);
+    deletions.resize((size_t)depth * length);
+  }
   static const std::array<uint8_t, 256> CODE = [] {     // (a residue's code: '-' 21, the twenty theirs, anything else 20)
     std::array<uint8_t, 256> t; t.fill(20);
     for (size_t i = 0; i < RESTYPES.size(); ++i) t[(unsigned char)RESTYPES[i]] = (uint8_t)i;
@@ -263,28 +304,67 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
   std::vector<float> msaProfile((size_t)length * 23, 0.0f);
   if (depth <= (1 << 24)) {
     std::vector<uint32_t> msaCounts((size_t)length * 23, 0u);
-    for (int row = 0; row < depth; ++row) {
-      const std::string& seq = parsed.sequences[keep[row]];
-      const std::vector<int>& del = parsed.deletions[keep[row]];
-      uint8_t* e = &encoded[(size_t)row * stride]; float* d = &deletions[(size_t)row * length];
-      for (int r = 0; r < length; ++r) {
-        const uint8_t code = CODE[(unsigned char)seq[r]];
-        e[r] = code;
-        d[r] = (float)del[r];
-        ++msaCounts[(size_t)r * 23 + code];
+    std::mutex cntMu;
+    auto encRows = [&](size_t lo, size_t hi, size_t) {
+      std::vector<uint32_t> localCnt((size_t)length * 23, 0u);
+      const bool flatHasOv = usedFlat && flat.hasOverflow();
+      for (size_t row = lo; row < hi; ++row) {
+        const int srcRow = keep[row];
+        uint8_t* e = &encoded[row * (size_t)stride];
+        float* d = &deletions[row * (size_t)length];
+        if (usedFlat) {
+          const char* seq = flat.rowSeq(srcRow);
+          const uint8_t* del8 = flat.rowDel(srcRow);
+          const size_t baseCell = (size_t)srcRow * (size_t)length;
+          for (int r = 0; r < length; ++r) {
+            const uint8_t code = CODE[(unsigned char)seq[r]];
+            e[r] = code;
+            const uint8_t dv = del8[r];
+            d[r] = (dv == 255 && flatHasOv) ? (float)detail::lookupOverflow(flat.delOverflow, baseCell + (size_t)r) : (float)dv;
+            ++localCnt[(size_t)r * 23 + code];
+          }
+        } else {
+          const std::string& seq = parsed.sequences[srcRow];
+          const std::vector<int>& del = parsed.deletions[srcRow];
+          for (int r = 0; r < length; ++r) {
+            const uint8_t code = CODE[(unsigned char)seq[r]];
+            e[r] = code;
+            d[r] = (float)del[r];
+            ++localCnt[(size_t)r * 23 + code];
+          }
+        }
       }
-    }
+      std::lock_guard<std::mutex> lk(cntMu);
+      for (size_t i = 0; i < msaCounts.size(); ++i) msaCounts[i] += localCnt[i];
+    };
+    if ((size_t)depth * (size_t)length >= (size_t)512 * 1024) detail::parallelFor((size_t)depth, 256, encRows);
+    else encRows(0, (size_t)depth, 0);
     for (size_t i = 0; i < msaProfile.size(); ++i) msaProfile[i] = (float)((double)(float)msaCounts[i] / depth);
   } else {
     for (int row = 0; row < depth; ++row) {
-      const std::string& seq = parsed.sequences[keep[row]];
-      const std::vector<int>& del = parsed.deletions[keep[row]];
+      const int srcRow = keep[row];
       uint8_t* e = &encoded[(size_t)row * stride]; float* d = &deletions[(size_t)row * length];
-      for (int r = 0; r < length; ++r) {
-        const uint8_t code = CODE[(unsigned char)seq[r]];
-        e[r] = code;
-        d[r] = (float)del[r];
-        msaProfile[(size_t)r * 23 + code] += 1.0f;
+      if (usedFlat) {
+        const char* seq = flat.rowSeq(srcRow);
+        const uint8_t* del8 = flat.rowDel(srcRow);
+        const size_t baseCell = (size_t)srcRow * (size_t)length;
+        const bool flatHasOv = flat.hasOverflow();
+        for (int r = 0; r < length; ++r) {
+          const uint8_t code = CODE[(unsigned char)seq[r]];
+          e[r] = code;
+          const uint8_t dv = del8[r];
+          d[r] = (dv == 255 && flatHasOv) ? (float)detail::lookupOverflow(flat.delOverflow, baseCell + (size_t)r) : (float)dv;
+          msaProfile[(size_t)r * 23 + code] += 1.0f;
+        }
+      } else {
+        const std::string& seq = parsed.sequences[srcRow];
+        const std::vector<int>& del = parsed.deletions[srcRow];
+        for (int r = 0; r < length; ++r) {
+          const uint8_t code = CODE[(unsigned char)seq[r]];
+          e[r] = code;
+          d[r] = (float)del[r];
+          msaProfile[(size_t)r * 23 + code] += 1.0f;
+        }
       }
     }
     for (auto& v : msaProfile) v = (float)((double)v / depth);
@@ -293,7 +373,9 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
   F.length = length;
   // makeQueryOnlyFeatures(alignment.query): the numbering and the identity
   {
-    std::string query = trimWs(parsed.sequences[0]);
+    std::string query = trimWs(usedFlat ? std::string(flat.rowSeq(0), (size_t)length) : parsed.sequences[0]);
+    flat = detail::FlatA3m{};
+    parsed = A3m{};
     for (auto& c : query) c = (char)std::toupper((unsigned char)c);
     for (char c : query) if (c != 'X' && RESTYPES.find(c) == std::string::npos)
       throw std::runtime_error("query must contain only the 20 standard amino acids or X");
