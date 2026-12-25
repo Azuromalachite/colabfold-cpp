@@ -907,11 +907,26 @@ inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfide
   field(summary, "chain_pair_pae") = std::move(pair);
 }
 
+struct PreparedFile {
+  fs::path path;
+  std::string text;
+};
+using PreparedSample = std::vector<PreparedFile>;
+
+inline void commitPreparedSample(PreparedSample& sample) {
+  for (auto& f : sample) {
+    write(f.path, f.text);
+    std::string{}.swap(f.text);
+  }
+  PreparedSample{}.swap(sample);
+}
+
 }  // namespace conf_detail
 
-inline void finalizeOne(const Json& job, const Block* annotationSource, const Json* bioemuRef,
-                        const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality",
-                        bool allowInnerParallel = true, std::mutex* cifMu = nullptr) {
+inline conf_detail::PreparedSample prepareFinalizeOne(
+    const Json& job, const Block* annotationSource, const Json* bioemuRef,
+    const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality",
+    bool allowInnerParallel = true, std::mutex* cifMu = nullptr) {
   std::string cifRaw = read(output);
   const fs::path stem = output.parent_path() / output.stem();
   const fs::path fullPath = stem.string() + "_confidences.json", summaryPath = stem.string() + "_summary_confidences.json";
@@ -1048,22 +1063,55 @@ inline void finalizeOne(const Json& job, const Block* annotationSource, const Js
     cifText = serialize(predicted);
     predicted.clear();
   }
-  const auto fullText = useFastConf ? conf_detail::dumpFastConfDoc(fastDoc, allowInnerParallel) : dump(fullDom, allowInnerParallel);
-  const auto summaryText = dump(summary, false);
-  write(output, cifText); write(fullPath, fullText); write(summaryPath, summaryText);
-  if(model=="bioemu2") write(stem.string()+"_physicality.json",dump(physicality, false));
+  auto fullText = useFastConf ? conf_detail::dumpFastConfDoc(fastDoc, allowInnerParallel) : dump(fullDom, allowInnerParallel);
+  std::vector<conf_detail::FastConfEntry>{}.swap(fastDoc.entries);
+  fullDom = Json{};
+  auto summaryText = dump(summary, false);
+  summary = Json{};
+  conf_detail::PreparedSample out;
+  out.reserve(model == "bioemu2" ? 4 : 3);
+  out.push_back({output, std::move(cifText)});
+  out.push_back({fullPath, std::move(fullText)});
+  out.push_back({summaryPath, std::move(summaryText)});
+  if (model == "bioemu2") out.push_back({stem.string() + "_physicality.json", dump(physicality, false)});
+  return out;
+}
+
+inline void finalizeOne(const Json& job, const Block* annotationSource, const Json* bioemuRef,
+                        const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality",
+                        bool allowInnerParallel = true, std::mutex* cifMu = nullptr) {
+  auto prepared = prepareFinalizeOne(job, annotationSource, bioemuRef, output, model, physicalityMode, allowInnerParallel, cifMu);
+  conf_detail::commitPreparedSample(prepared);
+}
+
+// Prepare a BioEmu2 ensemble sidecar CIF (<stem>_sample-<k>.cif), which has no per-sample confidence JSON.
+inline conf_detail::PreparedSample prepareFinalizeCifOnly(
+    const Json& job, const Block* annotationSource, const fs::path& output, const std::string& model,
+    std::mutex* cifMu = nullptr) {
+  std::string cifRaw = read(output);
+  std::string cifText;
+  {
+    std::unique_lock<std::mutex> lk;
+    if (cifMu) lk = std::unique_lock<std::mutex>(*cifMu);
+    auto predicted = cif(cifRaw);
+    std::string{}.swap(cifRaw);
+    const auto& sites = predicted.at("atom_site");
+    std::vector<std::string> native;
+    for (const auto& c : sites.at("label_asym_id"))
+      if (std::find(native.begin(), native.end(), c) == native.end()) native.push_back(c);
+    publishCif(predicted, job, mapChains(native, job, model));
+    if (annotationSource) restoreAnnotations(predicted, *annotationSource, job);
+    cifText = serialize(predicted);
+  }
+  conf_detail::PreparedSample out;
+  out.push_back({output, std::move(cifText)});
+  return out;
 }
 
 // Finalize a BioEmu2 ensemble sidecar CIF (<stem>_sample-<k>.cif), which has no per-sample confidence JSON.
 inline void finalizeCifOnly(const Json& job, const Block* annotationSource, const fs::path& output, const std::string& model) {
-  auto predicted = cif(read(output));
-  const auto& sites = predicted.at("atom_site");
-  std::vector<std::string> native;
-  for (const auto& c : sites.at("label_asym_id"))
-    if (std::find(native.begin(), native.end(), c) == native.end()) native.push_back(c);
-  publishCif(predicted, job, mapChains(native, job, model));
-  if (annotationSource) restoreAnnotations(predicted, *annotationSource, job);
-  write(output, serialize(predicted));
+  auto prepared = prepareFinalizeCifOnly(job, annotationSource, output, model);
+  conf_detail::commitPreparedSample(prepared);
 }
 
 inline void finalize(const fs::path& source, const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality") {
@@ -1192,28 +1240,41 @@ inline void finalizeAll(const fs::path& jobPath, const fs::path& output, const s
     finalizeOne(job, annPtr, refPtr, output, model, physicalityMode, true);
     return;
   }
-  // Finalize primary output and all sidecar samples in parallel (zero nested parallelFor; exact deterministic error order).
+  // Prepare/serialize samples in parallel batches (bounded peak RAM, zero nested parallelFor), then commit writes strictly
+  // in sample order up to the first error so no sample at or after a failing sample is ever overwritten on disk.
   // On Windows, UCRT small-string heap locks contend heavily when 5+ threads tokenize CIFs concurrently;
-  // serializing only the brief CIF tokenize/publish phases lets workers overlap flat PAE parse/dump/write cleanly.
+  // serializing only the brief CIF tokenize/publish phases lets workers overlap flat PAE parse/dump cleanly.
   const size_t total = 1 + sidecars.size();
-  std::vector<std::exception_ptr> errs(total);
+  constexpr size_t kBatchSize = 8;
 #ifdef _WIN32
   std::mutex cifMu;
   std::mutex* cifMuPtr = &cifMu;
 #else
   std::mutex* cifMuPtr = nullptr;
 #endif
-  lf::detail::parallelFor(total, 1, [&](size_t lo, size_t hi, size_t) {
-    for (size_t i = lo; i < hi; ++i) {
-      try {
-        if (i == 0) finalizeOne(job, annPtr, refPtr, output, model, physicalityMode, false, cifMuPtr);
-        else if (model == "bioemu2") finalizeCifOnly(job, annPtr, sidecars[i - 1], model);
-        else finalizeOne(job, annPtr, refPtr, sidecars[i - 1], model, physicalityMode, false, cifMuPtr);
-      } catch (...) {
-        errs[i] = std::current_exception();
+  for (size_t base = 0; base < total; base += kBatchSize) {
+    const size_t count = std::min(kBatchSize, total - base);
+    std::vector<conf_detail::PreparedSample> prepared(count);
+    std::vector<std::exception_ptr> errs(count);
+    lf::detail::parallelFor(count, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        const size_t i = base + k;
+        try {
+          if (i == 0)
+            prepared[k] = prepareFinalizeOne(job, annPtr, refPtr, output, model, physicalityMode, false, cifMuPtr);
+          else if (model == "bioemu2")
+            prepared[k] = prepareFinalizeCifOnly(job, annPtr, sidecars[i - 1], model, cifMuPtr);
+          else
+            prepared[k] = prepareFinalizeOne(job, annPtr, refPtr, sidecars[i - 1], model, physicalityMode, false, cifMuPtr);
+        } catch (...) {
+          errs[k] = std::current_exception();
+        }
       }
+    });
+    for (size_t k = 0; k < count; ++k) {
+      if (errs[k]) std::rethrow_exception(errs[k]);
+      conf_detail::commitPreparedSample(prepared[k]);
     }
-  });
-  for (auto& e : errs) if (e) std::rethrow_exception(e);
+  }
 }
 }  // namespace lf::input

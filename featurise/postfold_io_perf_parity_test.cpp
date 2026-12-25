@@ -338,11 +338,15 @@ void testStructureAndInputFilesAndFoldingOutput() {
       lf::input::write(stem.string() + "_summary_confidences.json", "{}");
     }
     lf::input::finalizeAll(jobPath, primary, "alphafold3");
-    for (const auto& p : outputs) {
-      const fs::path stem = p.parent_path() / p.stem();
-      hashStr(lf::input::read(p));
-      hashStr(lf::input::read(stem.string() + "_confidences.json"));
-      hashStr(lf::input::read(stem.string() + "_summary_confidences.json"));
+    std::vector<std::string> expectedCif(outputs.size()), expectedConf(outputs.size()), expectedSum(outputs.size());
+    for (size_t s = 0; s < outputs.size(); ++s) {
+      const fs::path stem = outputs[s].parent_path() / outputs[s].stem();
+      expectedCif[s] = lf::input::read(outputs[s]);
+      expectedConf[s] = lf::input::read(stem.string() + "_confidences.json");
+      expectedSum[s] = lf::input::read(stem.string() + "_summary_confidences.json");
+      hashStr(expectedCif[s]);
+      hashStr(expectedConf[s]);
+      hashStr(expectedSum[s]);
     }
 
     // Fallback test: ragged PAE inside >65KB confidences JSON must cleanly fall back and throw exact upstream error.
@@ -357,6 +361,85 @@ void testStructureAndInputFilesAndFoldingOutput() {
       requireThrowsContains([&] {
         lf::input::finalizeOne(job, nullptr, nullptr, badCif, "alphafold3");
       }, "PAE must be a square token array", "fastConf fallback ragged PAE");
+    }
+
+    // KITE regression 1: 5-file finalizeAll with badConf on primary (index 0) must throw without modifying any sidecar,
+    // and retrying after fixing primary must succeed identically without double-processing sidecars.
+    {
+      const fs::path d1 = tmpDir / "fin5_bad_primary";
+      fs::create_directories(d1);
+      const fs::path jp1 = d1 / "job.json";
+      lf::input::write(jp1, lf::input::dump(job, false));
+      std::vector<fs::path> outs1 = {d1 / "pred.cif"};
+      for (int s = 1; s <= 4; ++s) outs1.push_back(d1 / ("pred_sample" + std::to_string(s) + ".cif"));
+      std::vector<std::string> origCif(5), origConf(5), origSum(5);
+      for (size_t s = 0; s < 5; ++s) {
+        lf::Json conf = makeConf((int)s);
+        if (s == 0) conf.o[2].second.a[119].a.pop_back();
+        origCif[s] = cif2;
+        origConf[s] = lf::input::dump(conf, false);
+        origSum[s] = "{}";
+        const fs::path stem = outs1[s].parent_path() / outs1[s].stem();
+        lf::input::write(outs1[s], origCif[s]);
+        lf::input::write(stem.string() + "_confidences.json", origConf[s]);
+        lf::input::write(stem.string() + "_summary_confidences.json", origSum[s]);
+      }
+      requireThrowsContains([&] {
+        lf::input::finalizeAll(jp1, outs1[0], "alphafold3");
+      }, "PAE must be a square token array", "finalizeAll bad primary throws");
+      for (size_t s = 0; s < 5; ++s) {
+        const fs::path stem = outs1[s].parent_path() / outs1[s].stem();
+        require(lf::input::read(outs1[s]) == origCif[s], "bad primary leaves CIF unchanged");
+        require(lf::input::read(stem.string() + "_confidences.json") == origConf[s], "bad primary leaves conf unchanged");
+        require(lf::input::read(stem.string() + "_summary_confidences.json") == origSum[s], "bad primary leaves summary unchanged");
+      }
+      // Fix primary and retry: must match clean 5-sample finalized outputs byte-for-byte.
+      lf::input::write((d1 / "pred_confidences.json"), lf::input::dump(makeConf(0), false));
+      lf::input::finalizeAll(jp1, outs1[0], "alphafold3");
+      for (size_t s = 0; s < 5; ++s) {
+        const fs::path stem = outs1[s].parent_path() / outs1[s].stem();
+        require(lf::input::read(outs1[s]) == expectedCif[s], "retry primary CIF exact");
+        require(lf::input::read(stem.string() + "_confidences.json") == expectedConf[s], "retry primary conf exact");
+        require(lf::input::read(stem.string() + "_summary_confidences.json") == expectedSum[s], "retry primary summary exact");
+      }
+    }
+
+    // KITE regression 2: 5-file finalizeAll with badConf on middle sample (index 2) must commit samples 0..1 cleanly,
+    // throw on index 2, and leave samples 2..4 byte-for-byte unchanged.
+    {
+      const fs::path d2 = tmpDir / "fin5_bad_middle";
+      fs::create_directories(d2);
+      const fs::path jp2 = d2 / "job.json";
+      lf::input::write(jp2, lf::input::dump(job, false));
+      std::vector<fs::path> outs2 = {d2 / "pred.cif"};
+      for (int s = 1; s <= 4; ++s) outs2.push_back(d2 / ("pred_sample" + std::to_string(s) + ".cif"));
+      std::vector<std::string> origCif(5), origConf(5), origSum(5);
+      for (size_t s = 0; s < 5; ++s) {
+        lf::Json conf = makeConf((int)s);
+        if (s == 2) conf.o[2].second.a[119].a.pop_back();
+        origCif[s] = cif2;
+        origConf[s] = lf::input::dump(conf, false);
+        origSum[s] = "{}";
+        const fs::path stem = outs2[s].parent_path() / outs2[s].stem();
+        lf::input::write(outs2[s], origCif[s]);
+        lf::input::write(stem.string() + "_confidences.json", origConf[s]);
+        lf::input::write(stem.string() + "_summary_confidences.json", origSum[s]);
+      }
+      requireThrowsContains([&] {
+        lf::input::finalizeAll(jp2, outs2[0], "alphafold3");
+      }, "PAE must be a square token array", "finalizeAll bad middle throws");
+      for (size_t s = 0; s < 2; ++s) {
+        const fs::path stem = outs2[s].parent_path() / outs2[s].stem();
+        require(lf::input::read(outs2[s]) == expectedCif[s], "bad middle commits earlier CIF");
+        require(lf::input::read(stem.string() + "_confidences.json") == expectedConf[s], "bad middle commits earlier conf");
+        require(lf::input::read(stem.string() + "_summary_confidences.json") == expectedSum[s], "bad middle commits earlier summary");
+      }
+      for (size_t s = 2; s < 5; ++s) {
+        const fs::path stem = outs2[s].parent_path() / outs2[s].stem();
+        require(lf::input::read(outs2[s]) == origCif[s], "bad middle leaves sample>=2 CIF unchanged");
+        require(lf::input::read(stem.string() + "_confidences.json") == origConf[s], "bad middle leaves sample>=2 conf unchanged");
+        require(lf::input::read(stem.string() + "_summary_confidences.json") == origSum[s], "bad middle leaves sample>=2 summary unchanged");
+      }
     }
   }
 
