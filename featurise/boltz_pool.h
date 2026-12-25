@@ -121,7 +121,6 @@ struct RecordCursor {
     if (!lineHasWs(p, n, ws)) {
       scratch.append(p, n);
     } else {
-      scratch.reserve(scratch.size() + n);
       for (size_t k = 0; k < n; ++k) {
         const char ch = p[k];
         if (!ws[(unsigned char)ch]) scratch.push_back(ch);
@@ -350,7 +349,6 @@ inline std::vector<BoltzSeq> boltzChainMsa(const std::string& paired, const std:
     auto res = boltz_detail::scanFlatOnly(line, maybeHasWs, flat, up, pLut, ws);
     if (res.foundWs) {
       outOff = wsArena.size();
-      wsArena.reserve(wsArena.size() + line.size());
       for (char c : line) {
         if (!ws[(unsigned char)c]) wsArena.push_back(c);
       }
