@@ -274,6 +274,8 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
     if (cls < 0) continue;
     if (cls == CC_UNSPECIFIED) { for (int c = 0; c < C; ++c) o[c] = unspecified[c]; continue; }
     if (cls == CC_UNSELECTED) { for (int c = 0; c < C; ++c) o[c] = unselected[c]; continue; }
+    if (cls < 2 || cls > 4)
+      throw std::runtime_error("boltz2ContactTable: unexpected contact class " + std::to_string(cls));
     double tn = ((double)d - 4) / 16;
     std::vector<double> x(4 + C, 0.0);
     x[cls - 2] = 1; x[3] = tn;
