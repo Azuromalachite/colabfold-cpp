@@ -214,25 +214,10 @@ inline const std::vector<CommonModification>& commonModifications() {
 }
 // shared/af3/featurise/ccd-component.js userCcdCodes: each data_ block's `_chem_comp.id`, upper-cased
 inline std::vector<std::string> userCcdCodes(const std::string& text) {
-  std::vector<size_t> starts;
-  for (size_t at = 0; at < text.size(); at = text.find('\n', at), at = at == std::string::npos ? text.size() : at + 1)
-    if (text.compare(at, 5, "data_") == 0) starts.push_back(at);
   std::vector<std::string> out;
-  for (size_t i = 0; i < starts.size(); ++i) {
-    const std::string block = text.substr(starts[i], (i + 1 < starts.size() ? starts[i + 1] : text.size()) - starts[i]);
-    // /_chem_comp\.id\s+(\S+)/, its quotes stripped
-    for (size_t k = block.find("_chem_comp.id"); k != std::string::npos; k = block.find("_chem_comp.id", k + 1)) {
-      size_t v = k + 13;
-      if (v >= block.size() || !std::isspace((unsigned char)block[v])) continue;
-      while (v < block.size() && std::isspace((unsigned char)block[v])) ++v;
-      size_t w = v;
-      while (w < block.size() && !std::isspace((unsigned char)block[w])) ++w;
-      if (w == v) continue;
-      std::string code;
-      for (char c : block.substr(v, w - v)) if (c != '\'' && c != '"') code += c;
-      out.push_back(upper(code));
-      break;
-    }
+  for (const auto& block : splitCifDataBlocks(text)) {
+    std::string code = upper(stripQuotes(cifValue(block, "_chem_comp.id")));
+    if (!code.empty()) out.push_back(code);
   }
   return out;
 }
