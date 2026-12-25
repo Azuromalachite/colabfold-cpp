@@ -600,9 +600,9 @@ inline ResidueNumbering readResidueNumbering(const Args& args) {
   return readResidueNumbering(parseJson(readFile(args.option("job"))), args);
 }
 
-// Fast O(L) query-record validation matching af3MsaFromA3m's checks on the first sequence of each present block,
-// used when af3MsaFromA3m is skipped because a family-native MSA pool replaces the AF3 MSA.
-inline void validateAlignmentQuery(const Alignment& alignment, const std::vector<std::string>* columnKinds,
+// af3MsaFromA3m's checks of an alignment - every record's header, characters and width (parseA3m's), the first one the query -
+// with nothing kept: used when af3MsaFromA3m is skipped because a family-native MSA pool replaces the AF3 MSA.
+inline void validateAlignment(const Alignment& alignment, const std::vector<std::string>* columnKinds,
                                    const std::string& expectedQuery) {
   static const std::array<uint8_t, 256> RESIDUE = [] {
     std::array<uint8_t, 256> t{};
@@ -627,40 +627,56 @@ inline void validateAlignmentQuery(const Alignment& alignment, const std::vector
   };
   auto checkBlock = [&](bool has, const std::string& text) {
     if (!has || trimWs(text).empty()) return;
-    // Extract just the first FASTA record (up to the second '>' header).
-    std::string firstSeq, firstDesc;
-    bool inFirst = false;
-    size_t pos = 0;
-    while (pos <= text.size()) {
-      size_t nl = text.find('\n', pos);
-      if (nl == std::string::npos) nl = text.size();
-      std::string line = trimWs(text.substr(pos, nl - pos));
-      pos = nl + 1;
-      if (line.empty() || line[0] == '#') continue;
-      if (line[0] == '>') {
-        if (inFirst) break;
-        firstDesc = trimWs(line.substr(1));
-        if (firstDesc.empty()) throw std::runtime_error("A3M contains an empty FASTA header");
-        inFirst = true;
+    std::string firstSeq;
+    std::string_view desc;
+    size_t rows = 0, width = 0, letters = 0;     // (the record being read: its aligned columns, and all its characters)
+    auto endRecord = [&]() {
+      if (rows == 0) return;
+      if (letters == 0) throw std::runtime_error("A3M sequence " + std::string(desc) + " is empty");
+      if (rows == 1) {
+        if (firstSeq.empty() || firstSeq.find('-') != std::string::npos)
+          throw std::runtime_error("the first A3M sequence must be a non-empty, ungapped query");
+      } else if (width != firstSeq.size()) {
+        throw std::runtime_error("A3M row " + std::string(desc) + " has aligned length " + std::to_string(width) + "; expected " +
+                                 std::to_string(firstSeq.size()));
+      }
+    };
+    const char* data = text.data();
+    for (size_t pos = 0; pos <= text.size();) {
+      const void* nl = pos < text.size() ? std::memchr(data + pos, '\n', text.size() - pos) : nullptr;
+      size_t s = pos, e = nl ? (size_t)((const char*)nl - data) : text.size();
+      pos = e + 1;
+      while (s < e && detail::isWsChar((unsigned char)data[s])) ++s;
+      while (e > s && detail::isWsChar((unsigned char)data[e - 1])) --e;
+      if (s == e || data[s] == '#') continue;
+      if (data[s] == '>') {
+        endRecord();
+        ++s;
+        while (s < e && detail::isWsChar((unsigned char)data[s])) ++s;
+        if (s == e) throw std::runtime_error("A3M contains an empty FASTA header");
+        desc = std::string_view(data + s, e - s);
+        ++rows; width = letters = 0;
         continue;
       }
-      if (!inFirst) throw std::runtime_error("A3M sequence data appears before the first FASTA header");
-      for (char ch : line) {
-        if (std::isspace((unsigned char)ch)) throw std::runtime_error("A3M sequence " + firstDesc + " contains whitespace");
-        if (ch >= 'a' && ch <= 'z') continue;
-        unsigned char u = (unsigned char)ch;
+      if (rows == 0) throw std::runtime_error("A3M sequence data appears before the first FASTA header");
+      letters += e - s;
+      for (size_t k = s; k < e; ++k) {
+        unsigned char u = (unsigned char)data[k];
+        if (u >= 'a' && u <= 'z') continue;
         if (!columnKinds) {
           unsigned char to = u == 'B' ? 'D' : u == 'Z' ? 'E' : u == 'U' ? 'C' : (u == 'J' || u == 'O') ? 'X' : 0;
           if (to) u = to;
         }
-        if (u > 127 || !allowedTbl[u])
-          throw std::runtime_error("A3M sequence " + firstDesc + " contains invalid residue \"" + std::string(1, (char)u) + "\"");
-        firstSeq += (char)u;
+        if (!allowedTbl[u]) {
+          if (detail::isWsChar(u)) throw std::runtime_error("A3M sequence " + std::string(desc) + " contains whitespace");
+          throw std::runtime_error("A3M sequence " + std::string(desc) + " contains invalid residue \"" + std::string(1, (char)u) + "\"");
+        }
+        if (rows == 1) firstSeq += (char)u;
+        ++width;
       }
     }
-    if (!inFirst) throw std::runtime_error("A3M contains no sequences");
-    if (firstSeq.empty() || firstSeq.find('-') != std::string::npos)
-      throw std::runtime_error("the first A3M sequence must be a non-empty, ungapped query");
+    endRecord();
+    if (rows == 0) throw std::runtime_error("A3M contains no sequences");
     if (columnKinds && firstSeq.size() != columnKinds->size())
       throw std::runtime_error("the alignment is " + std::to_string(firstSeq.size()) + " columns and its chains " + std::to_string(columnKinds->size()));
     if (firstSeq.size() != expectedQuery.size()) throw std::runtime_error("MSA query has wrong aligned length");
@@ -1202,7 +1218,7 @@ inline Af3Export exportAf3(const Args& args) {
     if (familyNativeMsa) {
       // Skip building the AF3 MSA pool here; the family-native MSA builder below replaces it completely.
       // If the family-native builder returns false (e.g. query-only alignment), we fall back to af3MsaFromA3m below.
-      if (!jobAlignment) validateAlignmentQuery(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, msaQuery);
+      if (!jobAlignment) validateAlignment(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, msaQuery);
       o.hasUnpairedFrom = true; o.unpairedFrom = 0;
       skippedAf3Msa = true;
     } else {
