@@ -5,7 +5,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
-#include <deque>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <string>
@@ -75,15 +75,23 @@ struct Graph {
     std::map<std::pair<int, int>, bool> set;
     auto add = [&](int a, int b) { set[{std::min(a, b), std::max(a, b)}] = true; };
     auto residues = residueSpans(F.residueIdx);
+    // Only the CCD atom names repeat. Resolve them against each residue's actual atoms.
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> standardBonds;
     for (auto [lo, hi] : residues) {
       if (!isStandard(F.labels[lo])) continue;
       std::map<std::string, int> where;
       for (int i = lo; i < hi; ++i) where[names[i]] = i;
-      CifLoop loop = loopOf(standardComponentTexts().at(F.labels[lo]), "_chem_comp_bond");
-      auto c1 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_1") - loop.columns.begin();
-      auto c2 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_2") - loop.columns.begin();
-      for (auto& row : loop.rows)
-        if (where.count(row[c1]) && where.count(row[c2])) add(where[row[c1]], where[row[c2]]);
+      auto [it, inserted] = standardBonds.try_emplace(F.labels[lo]);
+      if (inserted) {
+        CifLoop loop = loopOf(standardComponentTexts().at(F.labels[lo]), "_chem_comp_bond");
+        auto c1 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_1") - loop.columns.begin();
+        auto c2 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_2") - loop.columns.begin();
+        for (const auto& row : loop.rows) it->second.emplace_back(row[c1], row[c2]);
+      }
+      for (const auto& [a, b] : it->second) {
+        auto x = where.find(a), y = where.find(b);
+        if (x != where.end() && y != where.end()) add(x->second, y->second);
+      }
     }
     for (auto& [a, b] : F.bondIndex) add(a, b);
     std::set<int> nucleicChains;
@@ -169,20 +177,27 @@ struct Graph {
     return (sameResidue(c, ok) && isNaLinkBond(oi, c)) || (sameResidue(c, oi) && isNaLinkBond(ok, c));
   }
   std::vector<std::pair<int, int>> nonbondedExclusions(int maxBonds = 3) const {
-    std::set<std::pair<int, int>> out;
-    for (int source : neighborOrder) {
-      std::map<int, int> depth{{source, 0}};
-      std::deque<int> queue{source};
-      while (!queue.empty()) {
-        int node = queue.front();
-        queue.pop_front();
-        if (depth[node] >= maxBonds) continue;
+    std::vector<std::pair<int, int>> out;
+    std::vector<int> depth(labels.size(), -1), queue;
+    // Map order supplies sorted sources. Each breadth-first search discovers a partner once.
+    for (const auto& entry : neighbors) {
+      const int source = entry.first;
+      queue.clear();
+      queue.push_back(source);
+      depth[source] = 0;
+      for (size_t q = 0; q < queue.size(); ++q) {
+        int node = queue[q];
+        if (depth[node] >= maxBonds) break;
         for (int other : neighbors.at(node))
-          if (!depth.count(other)) { depth[other] = depth[node] + 1; queue.push_back(other); }
+          if (depth[other] < 0) { depth[other] = depth[node] + 1; queue.push_back(other); }
       }
-      for (auto& [o, d] : depth) if (source < o) out.insert({source, o});
+      std::sort(queue.begin(), queue.end());
+      for (int other : queue) {
+        depth[other] = -1;
+        if (source < other) out.emplace_back(source, other);
+      }
     }
-    return std::vector<std::pair<int, int>>(out.begin(), out.end());
+    return out;
   }
 };
 
@@ -594,7 +609,13 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   T.ints["symmetric_chain_index"] = rows2(symA, symB);
   auto excl = g.nonbondedExclusions();
   std::vector<int> cross, ikey;
-  for (auto& [a, b] : excl) if (chain[a] != chain[b]) cross.push_back(a * nPad + b);
+  ikey.reserve(excl.size());
+  for (auto [a, b] : excl) {
+    const int64_t key = int64_t(a) * nPad + b;
+    if (key > INT32_MAX) throw std::runtime_error("BioEmu2: bonded pair key exceeds the int32 steering table range");
+    ikey.push_back((int)key);
+    if (chain[a] != chain[b]) cross.push_back((int)key);
+  }
   T.ints["interchain_bonded_pair_key"] = cross;
   std::vector<int> interMask(nPad, 0);
   for (int a = 0; a < nPad; ++a) interMask[a] = pad[a] && sizes[chain[a]] > 1 ? 1 : 0;
@@ -607,7 +628,6 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
     eligible[a] = protein || nucleic ? 1 : 0;
   }
   T.ints["polymer_steric_atom_mask"] = eligible;
-  for (auto& [a, b] : excl) ikey.push_back(a * nPad + b);
   T.ints["polymer_bonded_pair_key"] = ikey;
   std::vector<int> la, lb;
   for (auto& [a, b] : excl)

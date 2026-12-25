@@ -221,16 +221,23 @@ inline Stats geometry(const Protein& p,const std::vector<Point>& c) {
   std::map<Cell,std::vector<int>> cells;
   auto cell=[&](int a){return Cell{std::floor(c[a][0]/2.25),std::floor(c[a][1]/2.25),std::floor(c[a][2]/2.25)};};
   for(int a=0;a<n;++a) cells[cell(a)].push_back(a);
-  auto visit=[&](auto f){
+  auto visit=[&](bool sulfurOnly,auto f){
     for(int a=0;a<n;++a) {
-      auto at=cell(a);std::set<Cell> adjacent;
-      for(int x=-1;x<=1;++x) for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) adjacent.insert({at[0]+x,at[1]+y,at[2]+z});
-      for(const auto& near:adjacent) {auto found=cells.find(near);if(found==cells.end()) continue;
-        for(int b:found->second) if(b>a) {double d=distance2(c,a,b);if(d<=2.25*2.25) f(a,b,d);}}
+      if(sulfurOnly && !cys[a]) continue;
+      const auto at=cell(a);
+      for(int x=-1;x<=1;++x) for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) {
+        const Cell near={at[0]+x,at[1]+y,at[2]+z};
+        // At large finite coordinates a unit offset can round back to the centre.
+        if((x && near[0]==at[0]) || (y && near[1]==at[1]) || (z && near[2]==at[2])) continue;
+        auto found=cells.find(near);if(found==cells.end()) continue;
+        for(int b:found->second) if(b>a && (!sulfurOnly || cys[b])) {
+          double d=distance2(c,a,b);if(d<=2.25*2.25) f(a,b,d);
+        }
+      }
     }
   };
-  visit([&](int a,int b,double d){if(cys[a] && cys[b] && p.resOf[a]!=p.resOf[b] && d>=1.8*1.8 && d<=2.25*2.25){++partners[a];++partners[b];}});
-  visit([&](int a,int b,double d){
+  visit(true,[&](int a,int b,double d){if(p.resOf[a]!=p.resOf[b] && d>=1.8*1.8){++partners[a];++partners[b];}});
+  visit(false,[&](int a,int b,double d){
     bool bond=bonded.count({a,b}),pp=protein[a] && protein[b];
     if(pp && d<1) ++stats["within_residue_clashes"];
     if(pp && d<=1.9*1.9){++inferred[a];++inferred[b];}
