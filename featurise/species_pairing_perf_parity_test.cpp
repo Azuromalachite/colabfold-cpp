@@ -717,6 +717,68 @@ int main() {
         ++checks;
       }
     }
+    // 8. Dense-tie multimer clustering stress tests (0-ULP parity + bounded-memory fallback)
+    auto makeBipartiteA3m = [](int nAC, int nGT, int width) {
+      std::string a3m;
+      a3m.reserve((size_t)(nAC + nGT) * (size_t)(width + 12));
+      auto emit = [&](int count, char c0, char c1, const char* pfx) {
+        for (int i = 0; i < count; ++i) {
+          a3m += '>';
+          a3m += pfx;
+          a3m += std::to_string(i);
+          a3m += '\n';
+          for (int b = 0; b < width; ++b) a3m += ((i >> b) & 1) ? c1 : c0;
+          a3m += '\n';
+        }
+      };
+      emit(nAC, 'A', 'C', "ac");
+      emit(nGT, 'G', 'T', "gt");
+      return a3m;
+    };
+    {
+      // R0, maskFraction=0, 64 centres, 1,024 members, width 10, A/C vs G/T
+      const std::string a3m = makeBipartiteA3m(64, 1024, 10);
+      lf::Af2Options o;
+      o.recycles = 0;
+      o.maxMsa = 64;
+      o.maxExtra = 0;
+      o.seed = 0;
+      o.maskFraction = 0.0;
+      o.multimerClustering = true;
+      checkAf2Exact(a3m, o, "af2_dense_tie_64x1024");
+      ++checks;
+    }
+    {
+      // Guaranteed dense-tie fallback trigger: 508 A/C + 2,048 G/T, width 11
+      const std::string a3m = makeBipartiteA3m(508, 2048, 11);
+      lf::Af2Options o;
+      o.recycles = 0;
+      o.maxMsa = 508;
+      o.maxExtra = 0;
+      o.seed = 0;
+      o.maskFraction = 0.0;
+      o.multimerClustering = true;
+      checkAf2Exact(a3m, o, "af2_dense_tie_508x2048");
+      ++checks;
+    }
+    {
+      // Large dense-tie check: 508 centres x 16,384 members, width 14
+      const std::string a3m = makeBipartiteA3m(508, 16384, 14);
+      lf::Af2Options o;
+      o.recycles = 0;
+      o.maxMsa = 508;
+      o.maxExtra = 0;
+      o.seed = 0;
+      o.maskFraction = 0.0;
+      o.multimerClustering = true;
+      const auto tDense = std::chrono::steady_clock::now();
+      const auto F = lf::makeA3mFeatures(a3m, o);
+      const double denseMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tDense).count();
+      assert(F.passes.size() == 1 && F.passes[0].centres == 508);
+      for (float v : F.passes[0].msaFeat) assert(std::isfinite(v));
+      std::printf("af2_dense_tie_508x16384: passed in %.1f ms\n", denseMs);
+      ++checks;
+    }
   }
 
   const double elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();

@@ -9,6 +9,7 @@
 #pragma once
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -406,20 +407,32 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     // (nearestCentres' `ties`: with multimer clustering, every centre at the best score, a bit each)
     struct ExtraTie { int e; int c; };
     const int parts = std::max(1, std::min(members / 256, (int)std::thread::hardware_concurrency() / (int)plans.size()));
+    const size_t partExtraCap = multimer ? (std::max<size_t>(4096u, (size_t)members * 4u) / (size_t)parts + 1u) : 0;
     std::vector<int> assignments(members);
+    std::vector<int> bestScores(multimer ? members : 0, -1);
     std::vector<float> rowWeight(multimer ? members : 0, 1.0f);
     std::vector<std::vector<ExtraTie>> partExtraTies(multimer ? parts : 0);
+    std::atomic<bool> tieOverflow{false};
 
     auto assign = [&](int partIdx, int e0, int e1) {
       std::vector<int> tied0, tied1;
       if (multimer) { tied0.reserve(16); tied1.reserve(16); }
       auto* extraOut = multimer ? &partExtraTies[partIdx] : nullptr;
-      auto recordRow = [&](int e, int best, const std::vector<int>& tied) {
+      auto recordRow = [&](int e, int best, int bestScore, const std::vector<int>& tied) {
         assignments[e] = best;
         if (multimer) {
           const int cnt = (int)tied.size();
+          bestScores[e] = bestScore;
           rowWeight[e] = (float)(1.0 / cnt);
-          for (int i = 1; i < cnt; ++i) extraOut->push_back({e, tied[i]});
+          if (cnt > 1 && !tieOverflow.load(std::memory_order_relaxed)) {
+            const size_t need = (size_t)(cnt - 1);
+            if (need > partExtraCap || extraOut->size() > partExtraCap - need) {
+              std::vector<ExtraTie>().swap(*extraOut);
+              tieOverflow.store(true, std::memory_order_relaxed);
+            } else {
+              for (int i = 1; i < cnt; ++i) extraOut->push_back({e, tied[i]});
+            }
+          }
         }
       };
 
@@ -465,8 +478,8 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
             upd0(c, af2_detail::score1x1Avx2(r0, cp, stride));
             upd1(c, af2_detail::score1x1Avx2(r1, cp, stride));
           }
-          recordRow(e, best0, tied0);
-          recordRow(e + 1, best1, tied1);
+          recordRow(e, best0, bestScore0, tied0);
+          recordRow(e + 1, best1, bestScore1, tied1);
         }
         for (; e < e1; ++e) {
           const uint8_t* r0 = encoded.data() + (size_t)p.pool[e] * stride;
@@ -494,7 +507,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
           for (; c < centres; ++c) {
             upd0(c, af2_detail::score1x1Avx2(r0, centrePad.data() + (size_t)c * stride, stride));
           }
-          recordRow(e, best0, tied0);
+          recordRow(e, best0, bestScore0, tied0);
         }
         return;
       }
@@ -513,7 +526,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
             tied0.push_back(c);
           }
         }
-        recordRow(e, best, tied0);
+        recordRow(e, best, bestScore, tied0);
       }
     };
     // (each row's centre its own: the rows split over this pass's share of the cores - 5,120 extra rows against 508
@@ -528,28 +541,33 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
       for (auto& t : ts) t.join();
     }
 
-    // Group assigned members per centre in exact ascending member order so L1-resident per-centre
-    // profile/deletion sums preserve the exact float32 rounding order of the sequential scan.
-    std::vector<int> centreOffsets((size_t)centres + 1, 0);
-    for (int e = 0; e < members; ++e) ++centreOffsets[(size_t)assignments[e] + 1];
-    if (multimer) {
-      for (int q = 0; q < parts; ++q)
-        for (const auto& t : partExtraTies[q]) ++centreOffsets[(size_t)t.c + 1];
-    }
-    for (int c = 0; c < centres; ++c) centreOffsets[(size_t)c + 1] += centreOffsets[(size_t)c];
-    std::vector<int> centreMembers((size_t)centreOffsets[centres]);
-    {
-      std::vector<int> cursor(centreOffsets.begin(), centreOffsets.begin() + centres);
+    const bool denseTies = multimer && tieOverflow.load(std::memory_order_relaxed);
+    std::vector<size_t> centreOffsets;
+    std::vector<int> centreMembers;
+    if (denseTies) {
+      std::vector<std::vector<ExtraTie>>().swap(partExtraTies);
+    } else {
+      // Group assigned members per centre in exact ascending member order so L1-resident per-centre
+      // profile/deletion sums preserve the exact float32 rounding order of the sequential scan.
+      centreOffsets.assign((size_t)centres + 1, 0);
+      for (int e = 0; e < members; ++e) ++centreOffsets[(size_t)assignments[e] + 1];
+      if (multimer) {
+        for (int q = 0; q < parts; ++q)
+          for (const auto& t : partExtraTies[q]) ++centreOffsets[(size_t)t.c + 1];
+      }
+      for (int c = 0; c < centres; ++c) centreOffsets[(size_t)c + 1] += centreOffsets[(size_t)c];
+      centreMembers.resize(centreOffsets[(size_t)centres]);
+      std::vector<size_t> cursor(centreOffsets.begin(), centreOffsets.begin() + centres);
       if (!multimer) {
-        for (int e = 0; e < members; ++e) centreMembers[(size_t)cursor[assignments[e]]++] = e;
+        for (int e = 0; e < members; ++e) centreMembers[cursor[(size_t)assignments[e]]++] = e;
       } else {
         int q = 0;
         size_t ti = 0;
         for (int e = 0; e < members; ++e) {
-          centreMembers[(size_t)cursor[assignments[e]]++] = e;
+          centreMembers[cursor[(size_t)assignments[e]]++] = e;
           while (q < parts && ti == partExtraTies[q].size()) { ++q; ti = 0; }
           while (q < parts && partExtraTies[q][ti].e == e) {
-            centreMembers[(size_t)cursor[partExtraTies[q][ti].c]++] = e;
+            centreMembers[cursor[(size_t)partExtraTies[q][ti].c]++] = e;
             ++ti;
             while (q < parts && ti == partExtraTies[q].size()) { ++q; ti = 0; }
           }
@@ -569,7 +587,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
       for (int c = c0; c < c1; ++c) {
         const uint8_t* cCodes = p.centerCodes.data() + (size_t)c * length;
         const float* cDels = deletions.data() + (size_t)p.centers[c] * length;
-        const int beg = centreOffsets[c], end = centreOffsets[c + 1];
+        const size_t beg = centreOffsets[(size_t)c], end = centreOffsets[(size_t)c + 1];
         std::fill(prof.begin(), prof.end(), 0.0f);
         if (!multimer) {
           float count = (float)(1 + 1e-6);
@@ -577,7 +595,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
             prof[(size_t)r * 23 + cCodes[r]] = 1.0f;
             delSum[r] = cDels[r];
           }
-          for (int idx = beg; idx < end; ++idx) {
+          for (size_t idx = beg; idx < end; ++idx) {
             const int row = p.pool[centreMembers[idx]];
             const uint8_t* er = encoded.data() + (size_t)row * stride;
             const float* dr = deletions.data() + (size_t)row * length;
@@ -604,7 +622,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
         } else {
           std::fill(delSum.begin(), delSum.end(), 0.0f);
           float share = 0.0f;
-          for (int idx = beg; idx < end; ++idx) {
+          for (size_t idx = beg; idx < end; ++idx) {
             const int e = centreMembers[idx];
             const int row = p.pool[e];
             const float weight = rowWeight[e];
@@ -637,14 +655,123 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
         }
       }
     };
+    auto buildCentresDense = [&](int c0, int c1) {
+      // Bounded-memory fallback for dense ties: stream members in exact ascending e order per centre
+      // batch so float32 summation order matches the sparse/reference path bit-for-bit without retaining
+      // ExtraTie or centreMembers.
+      std::array<std::vector<float>, 4> prof;
+      std::array<std::vector<float>, 4> delSum;
+      for (int j = 0; j < 4; ++j) {
+        prof[j].resize((size_t)length * 23);
+        delSum[j].resize((size_t)length);
+      }
+      auto flushCentre = [&](int c, int j, float share) {
+        const uint8_t* cCodes = p.centerCodes.data() + (size_t)c * length;
+        const float* cDels = deletions.data() + (size_t)p.centers[c] * length;
+        const double denominator = (double)length * share + 1;
+        float* dstBase = out.msaFeat.data() + (size_t)c * length * 49;
+        for (int r = 0; r < length; ++r) {
+          float* o49 = dstBase + (size_t)r * 49;
+          const uint8_t cc = cCodes[r];
+          o49[cc] = 1.0f;
+          const double deletion = cDels[r];
+          o49[23] = (float)std::min(deletion, 1.0);
+          o49[24] = (float)fastDeletionValue(deletion);
+          const float* pr = prof[j].data() + (size_t)r * 23;
+          for (int code = 0; code < 23; ++code) {
+            if (pr[code] != 0.0f || code == cc)
+              o49[25 + code] = (float)(((double)length * pr[code] + (code == cc ? 1 : 0)) / denominator);
+          }
+          const double num = (double)length * delSum[j][r] + deletion;
+          o49[48] = num == 0.0 ? (float)delValLut[0] : (float)deletionValue(num / denominator);
+        }
+      };
+      int c = c0;
+      for (; c + 3 < c1; c += 4) {
+        float share[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = 0; j < 4; ++j) {
+          std::fill(prof[j].begin(), prof[j].end(), 0.0f);
+          std::fill(delSum[j].begin(), delSum[j].end(), 0.0f);
+        }
+        const uint8_t* cp0 = centrePad.data() + (size_t)c * stride;
+        const uint8_t* cp1 = centrePad.data() + (size_t)(c + 1) * stride;
+        const uint8_t* cp2 = centrePad.data() + (size_t)(c + 2) * stride;
+        const uint8_t* cp3 = centrePad.data() + (size_t)(c + 3) * stride;
+        for (int e = 0; e < members; ++e) {
+          const int row = p.pool[e];
+          const uint8_t* er = encoded.data() + (size_t)row * stride;
+          int s[4];
+#if LF_AF2_X86_AVX2
+          if (useAvx2) {
+            af2_detail::score1x4Avx2(er, cp0, cp1, cp2, cp3, stride, s);
+          } else
+#endif
+          {
+            s[0] = af2_detail::score1x1Swar(er, cp0, stride);
+            s[1] = af2_detail::score1x1Swar(er, cp1, stride);
+            s[2] = af2_detail::score1x1Swar(er, cp2, stride);
+            s[3] = af2_detail::score1x1Swar(er, cp3, stride);
+          }
+          const int bs = bestScores[e];
+          if (s[0] != bs && s[1] != bs && s[2] != bs && s[3] != bs) continue;
+          const float weight = rowWeight[e];
+          const float* dr = deletions.data() + (size_t)row * length;
+          for (int j = 0; j < 4; ++j) {
+            if (s[j] != bs) continue;
+            share[j] = share[j] + weight;
+            float* pf = prof[j].data();
+            float* ds = delSum[j].data();
+            for (int r = 0; r < length; ++r) {
+              const size_t ps = (size_t)r * 23 + er[r];
+              pf[ps] = pf[ps] + weight;
+              ds[r] = ds[r] + weight * dr[r];
+            }
+          }
+        }
+        for (int j = 0; j < 4; ++j) flushCentre(c + j, j, share[j]);
+      }
+      for (; c < c1; ++c) {
+        float share = 0.0f;
+        std::fill(prof[0].begin(), prof[0].end(), 0.0f);
+        std::fill(delSum[0].begin(), delSum[0].end(), 0.0f);
+        const uint8_t* cp0 = centrePad.data() + (size_t)c * stride;
+        float* pf = prof[0].data();
+        float* ds = delSum[0].data();
+        for (int e = 0; e < members; ++e) {
+          const int row = p.pool[e];
+          const uint8_t* er = encoded.data() + (size_t)row * stride;
+          int sc;
+#if LF_AF2_X86_AVX2
+          if (useAvx2) sc = af2_detail::score1x1Avx2(er, cp0, stride);
+          else
+#endif
+            sc = af2_detail::score1x1Swar(er, cp0, stride);
+          if (sc != bestScores[e]) continue;
+          const float weight = rowWeight[e];
+          const float* dr = deletions.data() + (size_t)row * length;
+          share = share + weight;
+          for (int r = 0; r < length; ++r) {
+            const size_t ps = (size_t)r * 23 + er[r];
+            pf[ps] = pf[ps] + weight;
+            ds[r] = ds[r] + weight * dr[r];
+          }
+        }
+        flushCentre(c, 0, share);
+      }
+    };
     const int buildParts = std::max(1, std::min(centres / 32, (int)std::thread::hardware_concurrency() / (int)plans.size()));
     if (buildParts == 1) {
-      buildCentres(0, centres);
+      if (denseTies) buildCentresDense(0, centres);
+      else buildCentres(0, centres);
     } else {
       std::vector<std::thread> ts;
       ts.reserve((size_t)buildParts);
-      for (int q = 0; q < buildParts; ++q)
-        ts.emplace_back(buildCentres, (int)((long long)centres * q / buildParts), (int)((long long)centres * (q + 1) / buildParts));
+      for (int q = 0; q < buildParts; ++q) {
+        const int c0 = (int)((long long)centres * q / buildParts);
+        const int c1 = (int)((long long)centres * (q + 1) / buildParts);
+        if (denseTies) ts.emplace_back(buildCentresDense, c0, c1);
+        else ts.emplace_back(buildCentres, c0, c1);
+      }
       for (auto& t : ts) t.join();
     }
     out.msaMask.assign((size_t)centres * length, 1.0f);
