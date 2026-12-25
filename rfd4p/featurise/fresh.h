@@ -19,6 +19,9 @@
 #include <functional>
 #include <optional>
 #include <set>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include "../../featurise/jsmath.h"
 
 namespace rfd4p {
@@ -112,40 +115,88 @@ inline string lowerOf(string s) { for (char& c : s) c = (char)tolower((unsigned 
 
 /** A component's template: the generated standard set, else a fetched or the file's `_chem_comp_atom`. */
 struct Lookup {
-  std::map<string, Template> fromCat;
+  struct FastTemplate {
+    string type;
+    vector<TAtom> atoms;
+    vector<string> chargeStr;
+    std::unordered_map<string, int> byName;
+    std::unordered_map<string, int> byAlt;
+  };
+  static const std::unordered_map<string, FastTemplate>& stdTemplates() {
+    static const auto tbl = [] {
+      std::unordered_map<string, FastTemplate> m;
+      m.reserve(tables::CCD_TEMPLATES.size() * 2);
+      for (const auto& [code, st] : tables::CCD_TEMPLATES) {
+        FastTemplate ft;
+        ft.type = st.type;
+        ft.atoms.reserve(st.atoms.size());
+        ft.chargeStr.reserve(st.atoms.size());
+        ft.byName.reserve(st.atoms.size() * 2);
+        ft.byAlt.reserve(st.atoms.size() * 2);
+        for (size_t i = 0; i < st.atoms.size(); ++i) {
+          const auto& a = st.atoms[i];
+          ft.atoms.push_back({a.name, a.alt, a.element, a.charge, a.leaving});
+          ft.chargeStr.push_back(std::to_string(a.charge));
+          ft.byName.emplace(a.name, (int)i);
+          ft.byAlt.emplace(a.alt, (int)i);
+        }
+        m.emplace(code, std::move(ft));
+      }
+      return m;
+    }();
+    return tbl;
+  }
+  std::map<string, FastTemplate> fromCat;
   std::map<string, string> types;
   void add(const cif::Block& b) {
     const vector<string>* ids = col(b, "chem_comp_atom", "comp_id");
     if (!ids) return;
+    const vector<string>* typeSym = col(b, "chem_comp_atom", "type_symbol");
+    const vector<string>* atomId = col(b, "chem_comp_atom", "atom_id");
+    const vector<string>* alts = col(b, "chem_comp_atom", "alt_atom_id");
+    const vector<string>* charges = col(b, "chem_comp_atom", "charge");
+    const vector<string>* leavings = col(b, "chem_comp_atom", "pdbx_leaving_atom_flag");
     std::set<string> taken;
     for (const auto& [k, v] : fromCat) taken.insert(k);
     for (size_t r = 0; r < ids->size(); ++r) {
       const string& id = (*ids)[r];
       if (tables::CCD_TEMPLATES.count(id) || taken.count(id)) continue;
-      const string element = upperOf(cell(col(b, "chem_comp_atom", "type_symbol"), r));
-      Template& t = fromCat[id];
-      const string atom = cell(col(b, "chem_comp_atom", "atom_id"), r);
-      const vector<string>* alts = col(b, "chem_comp_atom", "alt_atom_id");
-      const string charge = cell(col(b, "chem_comp_atom", "charge"), r);
-      t.atoms.push_back({atom, alts ? cell(alts, r) : atom, element,
-                         unsetValue(charge) ? 0 : (int)strtol(charge.c_str(), nullptr, 10),
-                         cell(col(b, "chem_comp_atom", "pdbx_leaving_atom_flag"), r) == "Y"});
+      const string element = upperOf(cell(typeSym, r));
+      FastTemplate& t = fromCat[id];
+      const string atom = cell(atomId, r);
+      const string alt = alts ? cell(alts, r) : atom;
+      const string charge = cell(charges, r);
+      const int ch = unsetValue(charge) ? 0 : (int)strtol(charge.c_str(), nullptr, 10);
+      const int idx = (int)t.atoms.size();
+      t.atoms.push_back({atom, alt, element, ch, cell(leavings, r) == "Y"});
+      t.chargeStr.push_back(std::to_string(ch));
+      t.byName.emplace(atom, idx);
+      t.byAlt.emplace(alt, idx);
     }
   }
   void addTypes(const cif::Block& b) {
     const vector<string>* ids = col(b, "chem_comp", "id");
-    for (size_t r = 0; ids && r < ids->size(); ++r) types[(*ids)[r]] = upperOf(cell(col(b, "chem_comp", "type"), r));
+    const vector<string>* tcol = col(b, "chem_comp", "type");
+    for (size_t r = 0; ids && r < ids->size(); ++r) types[(*ids)[r]] = upperOf(cell(tcol, r));
+  }
+  const FastTemplate* findFast(const string& code) const {
+    const auto& st = stdTemplates();
+    auto sit = st.find(code);
+    if (sit != st.end()) return &sit->second;
+    auto it = fromCat.find(code);
+    return it == fromCat.end() ? nullptr : &it->second;
+  }
+  string typeOfFast(const string& code) const {
+    const FastTemplate* ft = findFast(code);
+    if (!ft) return string();
+    if (!ft->type.empty()) return ft->type;
+    auto ty = types.find(code);
+    return ty != types.end() ? ty->second : string();
   }
   std::optional<Template> operator()(const string& code) const {
-    auto st = tables::CCD_TEMPLATES.find(code);
-    if (st != tables::CCD_TEMPLATES.end()) {
-      Template t{st->second.type, {}};
-      for (const auto& a : st->second.atoms) t.atoms.push_back({a.name, a.alt, a.element, a.charge, a.leaving});
-      return t;
-    }
-    auto it = fromCat.find(code);
-    if (it == fromCat.end()) return std::nullopt;
-    Template t = it->second;
+    const FastTemplate* ft = findFast(code);
+    if (!ft) return std::nullopt;
+    Template t{ft->type, ft->atoms};
     if (t.type.empty()) {
       auto ty = types.find(code);
       if (ty != types.end()) t.type = ty->second;
@@ -178,35 +229,54 @@ inline void validateLabelSeqIds(const cif::Block& b) {
   const vector<string>* seq = col(b, "atom_site", "label_seq_id");
   const vector<string>* ent = col(b, "atom_site", "label_entity_id");
   if (!asym || !seq) return;
-  struct E { bool missing = false, present = false; std::set<string> entities; };
+  static const string EMPTY_S;
+  auto atRef = [](const vector<string>* v, size_t i) -> const string& {
+    return v && i < v->size() ? (*v)[i] : EMPTY_S;
+  };
+  struct E { bool missing = false, present = false; string firstEnt; bool multiEnt = false; bool hasEnt = false; };
   std::map<string, E> byAsym;
-  for (size_t i = 0; i < asym->size(); ++i) {
-    E& e = byAsym[(*asym)[i]];
-    const string s = cell(seq, i);
-    if (s == "." || s == "?") e.missing = true; else e.present = true;
-    if (ent) e.entities.insert(cell(ent, i));
+  string prevAsym;
+  E* curE = nullptr;
+  const size_t n = asym->size();
+  for (size_t i = 0; i < n; ++i) {
+    const string& a = (*asym)[i];
+    if (!curE || a != prevAsym) {
+      prevAsym = a;
+      curE = &byAsym[a];
+    }
+    const string& s = atRef(seq, i);
+    if (s == "." || s == "?") curE->missing = true; else curE->present = true;
+    if (ent) {
+      const string& ev = atRef(ent, i);
+      if (!curE->hasEnt) { curE->firstEnt = ev; curE->hasEnt = true; }
+      else if (curE->firstEnt != ev) curE->multiEnt = true;
+    }
   }
   for (const auto& [a, e] : byAsym) {
     if (e.missing && e.present) {
       refuse("CIF label_asym_id '" + a + "' mixes defined and missing label_seq_id values. Polymer members, "
              "including noncanonical monomers, require label_seq_id; standalone non-polymers must use a separate label_asym_id.");
     }
-    if (ent && e.entities.size() != 1) refuse("CIF label_asym_id '" + a + "' maps to multiple label_entity_id values.");
+    if (ent && (!e.hasEnt || e.multiEnt)) refuse("CIF label_asym_id '" + a + "' maps to multiple label_entity_id values.");
   }
-  std::map<string, string> types;
+  std::unordered_map<string, string> types;
   const vector<string>* ids = col(b, "entity", "id");
+  const vector<string>* etypes = col(b, "entity", "type");
   for (size_t r = 0; ids && r < ids->size(); ++r) {
-    string t = lowerOf(cell(col(b, "entity", "type"), r));
+    string t = lowerOf(cell(etypes, r));
     while (!t.empty() && isspace((unsigned char)t.back())) t.pop_back();
     while (!t.empty() && isspace((unsigned char)t.front())) t.erase(t.begin());
-    types[(*ids)[r]] = t;
+    types[(*ids)[r]] = std::move(t);
   }
   if (!ent || types.empty()) return;
-  for (size_t i = 0; i < asym->size(); ++i) {
-    const string s = cell(seq, i);
-    if ((s == "." || s == "?") && types[cell(ent, i)] == "polymer") {
-      refuse("CIF polymer label_asym_id '" + (*asym)[i] + "' has missing label_seq_id values. Every polymer member, "
-             "including noncanonical monomers, must have a sequence ID.");
+  for (size_t i = 0; i < n; ++i) {
+    const string& s = atRef(seq, i);
+    if (s == "." || s == "?") {
+      auto it = types.find(atRef(ent, i));
+      if (it != types.end() && it->second == "polymer") {
+        refuse("CIF polymer label_asym_id '" + (*asym)[i] + "' has missing label_seq_id values. Every polymer member, "
+               "including noncanonical monomers, must have a sequence ID.");
+      }
     }
   }
 }
@@ -244,7 +314,7 @@ inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::B
       scBonds.insert(side(2) + '\x01' + side(1));
     }
   }
-  auto typeOf = [&](const string& comp) { auto t = lookup(comp); return t ? t->type : string(); };
+  auto typeOf = [&](const string& comp) { return lookup.typeOfFast(comp); };
   auto bonded = [&](size_t i, size_t j) {
     const Row& a = rows[i];
     const Row& c = rows[j];
@@ -409,119 +479,275 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
 
   auto site = [&](const char* k) { return col(block, "atom_site", k); };
   const vector<string>* label = site("label_atom_id");
-  const size_t nRows = label ? label->size() : (site("auth_atom_id") ? site("auth_atom_id")->size() : 0);
+  const vector<string>* authAtom = site("auth_atom_id");
+  const size_t nRows = label ? label->size() : (authAtom ? authAtom->size() : 0);
   const vector<string>* models = site("pdbx_PDB_model_num");
+  const vector<string>* colGroup = site("group_PDB");
+  const vector<string>* colElem = site("type_symbol");
+  const vector<string>* colAlt = site("label_alt_id");
+  const vector<string>* colLabelComp = site("label_comp_id");
+  const vector<string>* colAuthComp = site("auth_comp_id");
+  const vector<string>* colLabelAsym = site("label_asym_id");
+  const vector<string>* colAuthAsym = site("auth_asym_id");
+  const vector<string>* colEnt = site("label_entity_id");
+  const vector<string>* colLabelSeq = site("label_seq_id");
+  const vector<string>* colAuthSeq = site("auth_seq_id");
+  const vector<string>* colX = site("Cartn_x");
+  const vector<string>* colY = site("Cartn_y");
+  const vector<string>* colZ = site("Cartn_z");
+  const vector<string>* colOcc = site("occupancy");
+  const vector<string>* colB = site("B_iso_or_equiv");
+  const vector<string>* colCharge = site("pdbx_formal_charge");
+  static const string S_ATOM = "ATOM", S_C = "C", S_EMPTY, S_DOT = ".", S_A = "A", S_Q = "?", S_1 = "1";
+  auto atOr = [](const vector<string>* v, size_t r, const string& fb) -> const string& {
+    return v && r < v->size() ? (*v)[r] : fb;
+  };
+  const string firstModel = models && !models->empty() ? (*models)[0] : S_EMPTY;
+  const bool filterModel = models && !models->empty();
   vector<Row> rows;
+  rows.reserve(nRows);
   for (size_t r = 0; r < nRows; ++r) {
-    if (models && !models->empty() && cell(models, r) != (*models)[0]) continue;
-    auto get = [&](const char* k, const string& fallback) { const vector<string>* v = site(k); return v ? cell(v, r, fallback) : fallback; };
+    if (filterModel && atOr(models, r, S_EMPTY) != firstModel) continue;
     Row w;
-    w.group = get("group_PDB", "ATOM");
-    w.element = upperOf(get("type_symbol", "C"));
-    w.atom = get("label_atom_id", "");
-    if (w.atom.empty()) w.atom = get("auth_atom_id", "");
-    w.alt = get("label_alt_id", ".");
-    w.comp = get("label_comp_id", "");
-    if (w.comp.empty()) w.comp = get("auth_comp_id", "");
-    w.chain = get("label_asym_id", "");
-    if (w.chain.empty()) w.chain = get("auth_asym_id", "A");
-    w.entity = get("label_entity_id", "?");
-    const string seqText = get("label_seq_id", ".");
-    w.auth = get("auth_seq_id", "?");
+    w.group = atOr(colGroup, r, S_ATOM);
+    const string& rawEl = atOr(colElem, r, S_C);
+    w.element = rawEl;
+    for (char& c : w.element) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+    const string& la = atOr(label, r, S_EMPTY);
+    w.atom = !la.empty() ? la : atOr(authAtom, r, S_EMPTY);
+    w.alt = atOr(colAlt, r, S_DOT);
+    const string& lc = atOr(colLabelComp, r, S_EMPTY);
+    w.comp = !lc.empty() ? lc : atOr(colAuthComp, r, S_EMPTY);
+    const string& lch = atOr(colLabelAsym, r, S_EMPTY);
+    w.chain = !lch.empty() ? lch : atOr(colAuthAsym, r, S_A);
+    w.entity = atOr(colEnt, r, S_Q);
+    const string& seqText = atOr(colLabelSeq, r, S_DOT);
+    w.auth = atOr(colAuthSeq, r, S_Q);
     w.labelled = !unsetValue(seqText);
-    w.seq = (int)strtol((w.labelled ? seqText : w.auth).c_str(), nullptr, 10);
-    const char* xyz[3] = {"Cartn_x", "Cartn_y", "Cartn_z"};
+    const string& seqSrc = w.labelled ? seqText : w.auth;
+    w.seq = cif::safeInt(seqSrc, 0);
+    const vector<string>* xyzCols[3] = {colX, colY, colZ};
+    auto fastStrtod = [](const string& s) -> double {
+      const char* p = s.data();
+      const char* end = p + s.size();
+      while (p < end && (*p == ' ' || *p == '\t')) ++p;
+      bool neg = false;
+      if (p < end && (*p == '-' || *p == '+')) { neg = (*p == '-'); ++p; }
+      unsigned long long mant = 0;
+      int digits = 0, frac = 0;
+      bool seenDot = false;
+      const char* q = p;
+      while (q < end) {
+        const char c = *q;
+        if (c >= '0' && c <= '9') {
+          if (digits < 18) { mant = mant * 10 + (unsigned long long)(c - '0'); ++digits; if (seenDot) ++frac; }
+          else break;
+          ++q;
+        } else if (c == '.' && !seenDot) { seenDot = true; ++q; }
+        else break;
+      }
+      if (digits > 0 && digits <= 15 && q == end && frac <= 22) {
+        static constexpr double pow10[23] = {
+            1e0,1e1,1e2,1e3,1e4,1e5,1e6,1e7,1e8,1e9,1e10,1e11,1e12,1e13,1e14,1e15,1e16,1e17,1e18,1e19,1e20,1e21,1e22
+        };
+        const double v = (frac == 0) ? (double)mant : ((double)mant / pow10[frac]);
+        return neg ? -v : v;
+      }
+      return strtod(s.c_str(), nullptr);
+    };
     for (int c = 0; c < 3; ++c) {
-      const string v = get(xyz[c], "?");
-      w.xyz[c] = unsetValue(v) ? NAN : strtod(v.c_str(), nullptr);
+      const string& v = atOr(xyzCols[c], r, S_Q);
+      w.xyz[c] = unsetValue(v) ? NAN : fastStrtod(v);
     }
-    w.occupancy = get("occupancy", "1");
-    w.b = get("B_iso_or_equiv", "?");
-    w.charge = get("pdbx_formal_charge", "?");
-    rows.push_back(w);
+    w.occupancy = atOr(colOcc, r, S_1);
+    w.b = atOr(colB, r, S_Q);
+    w.charge = atOr(colCharge, r, S_Q);
+    rows.push_back(std::move(w));
   }
-  if (site("label_alt_id")) rows = selectAltlocsClashAware(rows, block, lookup);
+  if (colAlt) rows = selectAltlocsClashAware(rows, block, lookup);
   {
-    vector<Row> kept;
-    for (const Row& w : rows) {
+    size_t write = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
       // Hydrogens stay until the link products are built (links.h), which count them.
-      if (std::find(tables::WATER_LIKE_CCDS.begin(), tables::WATER_LIKE_CCDS.end(), w.comp) != tables::WATER_LIKE_CCDS.end()) continue;
-      kept.push_back(w);
+      if (rows[i].comp == "HOH" || rows[i].comp == "DOD") continue;
+      if (write != i) rows[write] = std::move(rows[i]);
+      ++write;
     }
-    rows = std::move(kept);
+    rows.resize(write);
   }
 
-  std::map<string, string> entityPolyType, entityType;
+  std::unordered_map<string, string> entityPolyType, entityType;
   if (const vector<string>* ids = col(block, "entity_poly", "entity_id")) {
-    for (size_t r = 0; r < ids->size(); ++r) entityPolyType[(*ids)[r]] = lowerOf(cell(col(block, "entity_poly", "type"), r));
+    const vector<string>* pt = col(block, "entity_poly", "type");
+    for (size_t r = 0; r < ids->size(); ++r) entityPolyType[(*ids)[r]] = lowerOf(cell(pt, r));
   }
   if (const vector<string>* ids = col(block, "entity", "id")) {
+    const vector<string>* et = col(block, "entity", "type");
     for (size_t r = 0; r < ids->size(); ++r) {
-      string t = lowerOf(cell(col(block, "entity", "type"), r));
+      string t = lowerOf(cell(et, r));
       while (!t.empty() && isspace((unsigned char)t.back())) t.pop_back();
       while (!t.empty() && isspace((unsigned char)t.front())) t.erase(t.begin());
-      entityType[(*ids)[r]] = t;
+      entityType[(*ids)[r]] = std::move(t);
     }
   }
   vector<string> chainOrder;
-  std::map<string, vector<Row>> chainRows;
-  for (const Row& w : rows) {
-    if (!chainRows.count(w.chain)) chainOrder.push_back(w.chain);
-    chainRows[w.chain].push_back(w);
+  std::unordered_map<string, vector<size_t>> chainRowIdx;
+  string prevCh;
+  vector<size_t>* curChVec = nullptr;
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const string& ch = rows[i].chain;
+    if (!curChVec || ch != prevCh) {
+      prevCh = ch;
+      auto [it, ins] = chainRowIdx.try_emplace(ch);
+      if (ins) chainOrder.push_back(ch);
+      curChVec = &it->second;
+    }
+    curChVec->push_back(i);
   }
   struct Mon { int num; string mon; };
-  std::map<string, vector<Mon>> polySeq;
+  std::unordered_map<string, vector<Mon>> polySeq;
   if (const vector<string>* ents = col(block, "entity_poly_seq", "entity_id")) {
+    const vector<string>* nums = col(block, "entity_poly_seq", "num");
+    const vector<string>* mons = col(block, "entity_poly_seq", "mon_id");
     for (size_t k = 0; k < ents->size(); ++k) {
-      polySeq[(*ents)[k]].push_back({(int)strtol(cell(col(block, "entity_poly_seq", "num"), k).c_str(), nullptr, 10),
-                                     cell(col(block, "entity_poly_seq", "mon_id"), k)});
+      polySeq[(*ents)[k]].push_back({cif::safeInt(atOr(nums, k, S_EMPTY), 0),
+                                     atOr(mons, k, S_EMPTY)});
     }
   }
 
-  struct Out { string group, element, atom, comp, chain, entity, auth, occupancy, b, charge; int seq; double xyz[3]; };
-  vector<Out> out;
-  struct Residue { int seq; string comp, auth, group; vector<Row> atoms; };
+  // `String(x)` of a parsed coordinate: the shortest text that reads back as the same double.
+  // Stream directly into the 21 output _atom_site columns (eliminates intermediate 535k-string Out vector).
+  // When crystallization aids are present (rare), compact the columns in place after union-find filtering.
+  auto fmtCoord = [](double x) -> string {
+    if (!std::isfinite(x)) return S_Q;
+    return lf::toCharsShortest(x);
+  };
+  const size_t estOut = rows.size() * 3 + 16;
+  std::map<string, vector<string>> as;
+  auto makeCol = [&](const char* name) -> vector<string>& {
+    auto& v = as[name];
+    v.reserve(estOut);
+    return v;
+  };
+  auto& cGroup = makeCol("group_PDB");
+  auto& cId = makeCol("id");
+  auto& cType = makeCol("type_symbol");
+  auto& cLAtom = makeCol("label_atom_id");
+  auto& cLAlt = makeCol("label_alt_id");
+  auto& cLComp = makeCol("label_comp_id");
+  auto& cLAsym = makeCol("label_asym_id");
+  auto& cLEnt = makeCol("label_entity_id");
+  auto& cLSeq = makeCol("label_seq_id");
+  auto& cIns = makeCol("pdbx_PDB_ins_code");
+  auto& cX = makeCol("Cartn_x");
+  auto& cY = makeCol("Cartn_y");
+  auto& cZ = makeCol("Cartn_z");
+  auto& cOcc = makeCol("occupancy");
+  auto& cB = makeCol("B_iso_or_equiv");
+  auto& cChg = makeCol("pdbx_formal_charge");
+  auto& cASeq = makeCol("auth_seq_id");
+  auto& cAComp = makeCol("auth_comp_id");
+  auto& cAAsym = makeCol("auth_asym_id");
+  auto& cAAtom = makeCol("auth_atom_id");
+  auto& cModel = makeCol("pdbx_PDB_model_num");
+  vector<int> outSeqVec;
+  outSeqVec.reserve(estOut);
+
+  static const std::unordered_set<std::string_view> aids(tables::CRYSTALLIZATION_AIDS.begin(), tables::CRYSTALLIZATION_AIDS.end());
+  bool anyAid = false;
+  char numBuf[32];
+
+  struct Residue { int seq; string comp, auth, group; vector<size_t> atomIdx; };
+  vector<const Row*> slotRow;
+  vector<const Row*> extra;
   for (const string& chain : chainOrder) {
-    const vector<Row>& list = chainRows[chain];
-    const string entity = list[0].entity;
-    const bool isPolymer = entityPolyType.count(entity) || (entityType.count(entity) && entityType[entity] == "polymer") ||
-                           (!entityType.count(entity) && list[0].labelled);
+    const vector<size_t>& list = chainRowIdx[chain];
+    const string& entity = rows[list[0]].entity;
+    const auto etIt = entityType.find(entity);
+    const bool isPolymer = entityPolyType.count(entity) || (etIt != entityType.end() && etIt->second == "polymer") ||
+                           (etIt == entityType.end() && rows[list[0]].labelled);
     vector<Residue> residues;
-    for (const Row& w : list) {
-      if (!residues.empty() && residues.back().seq == w.seq && residues.back().comp == w.comp) residues.back().atoms.push_back(w);
-      else residues.push_back({w.seq, w.comp, w.auth, w.group, {w}});
+    residues.reserve(list.size() / 6 + 4);
+    for (const size_t ri : list) {
+      const Row& w = rows[ri];
+      if (!residues.empty() && residues.back().seq == w.seq && residues.back().comp == w.comp) residues.back().atomIdx.push_back(ri);
+      else {
+        residues.push_back({w.seq, w.comp, w.auth, w.group, {}});
+        residues.back().atomIdx.push_back(ri);
+      }
     }
     struct Entry { const Residue* res; int num; string mon; };
     vector<Entry> sequence;
+    sequence.reserve(residues.size());
     for (const Residue& r : residues) sequence.push_back({&r, r.seq, string()});
-    if (isPolymer && polySeq.count(entity)) {
-      std::set<int> have;
+    auto psIt = isPolymer ? polySeq.find(entity) : polySeq.end();
+    if (psIt != polySeq.end()) {
+      std::unordered_set<int> have;
+      have.reserve(residues.size() * 2 + 4);
       for (const Residue& r : residues) have.insert(r.seq);
       vector<Entry> missing;
-      for (const Mon& m : polySeq[entity]) if (!have.count(m.num)) missing.push_back({nullptr, m.num, m.mon});
+      for (const Mon& m : psIt->second) if (!have.count(m.num)) missing.push_back({nullptr, m.num, m.mon});
       if (!missing.empty()) {
         sequence.insert(sequence.end(), missing.begin(), missing.end());
         std::stable_sort(sequence.begin(), sequence.end(), [](const Entry& a, const Entry& c) { return a.num < c.num; });
       }
     }
+    static const string S_ZERO = "0", S_S = "S";
     for (size_t k = 0; k < sequence.size(); ++k) {
       const Residue* res = sequence[k].res;
-      string comp = res ? res->comp : sequence[k].mon;
-      if (comp == "MSE") comp = "MET";
-      const auto tmpl = lookup(comp);
+      const bool isMse = res && res->comp == "MSE";
+      const string comp = (res ? res->comp : sequence[k].mon) == "MSE" ? string("MET") : (res ? res->comp : sequence[k].mon);
+      if (!anyAid && aids.count(comp)) anyAid = true;
+      const Lookup::FastTemplate* tmpl = lookup.findFast(comp);
       const bool hasPrev = isPolymer && k > 0;
       const bool hasNext = isPolymer && k + 1 < sequence.size();
       // A leaving atom at a polymer bond (an OXT, an OP3, the H2 they take with them) is added like
       // any other and leaves with the bond, when links.h builds it.
       const int resId = res ? res->seq : sequence[k].num;
       const string auth = res ? res->auth : std::to_string(sequence[k].num);
-      const string group = res ? (res->comp == "MSE" ? string("ATOM") : res->group) : string("ATOM");
-      auto emit = [&](const string& atom, const string& element, const double* xyz, const string& occ, const string& b, const string& charge) {
-        Out o{group, element, atom, comp, chain, entity, auth, occ, b, charge, isPolymer ? resId : -1, {xyz[0], xyz[1], xyz[2]}};
-        out.push_back(o);
+      const string& group = res ? (isMse ? S_ATOM : res->group) : S_ATOM;
+      const int outSeq = isPolymer ? resId : -1;
+      string outSeqStr;
+      if (outSeq == -1) {
+        outSeqStr = S_DOT;
+      } else {
+        auto [sp, sec] = std::to_chars(numBuf, numBuf + sizeof numBuf, outSeq);
+        (void)sec;
+        outSeqStr.assign(numBuf, (size_t)(sp - numBuf));
+      }
+      auto emit = [&](const string& atom, const string& element, const double* xyz, bool hasCoords,
+                      const string& occ, const string& b, const string& charge) {
+        cGroup.push_back(group);
+        cType.push_back(element);
+        cLAtom.push_back(atom);
+        cLAlt.push_back(S_DOT);
+        cLComp.push_back(comp);
+        cLAsym.push_back(chain);
+        cLEnt.push_back(entity);
+        cLSeq.push_back(outSeqStr);
+        cIns.push_back(S_Q);
+        if (hasCoords) {
+          cX.push_back(fmtCoord(xyz[0]));
+          cY.push_back(fmtCoord(xyz[1]));
+          cZ.push_back(fmtCoord(xyz[2]));
+        } else {
+          cX.push_back(S_Q);
+          cY.push_back(S_Q);
+          cZ.push_back(S_Q);
+        }
+        cOcc.push_back(occ);
+        cB.push_back(b);
+        cChg.push_back(charge);
+        cASeq.push_back(auth);
+        cAComp.push_back(comp);
+        cAAsym.push_back(chain);
+        cAAtom.push_back(atom);
+        cModel.push_back(S_1);
+        outSeqVec.push_back(outSeq);
       };
       if (res && (hasPrev || hasNext)) {
-        for (const Row& a : res->atoms) {
+        for (const size_t ri : res->atomIdx) {
+          const Row& a = rows[ri];
           if (a.element == "X") {
             refuse("Unresolved link valence at " + chain + "/" + std::to_string(res->seq) + "/" + res->comp + "/" + a.atom +
                    " (element=X, charge=0): a raw structure cannot carry an atom of no element inside a polymer - load an "
@@ -531,50 +757,57 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
       }
       if (!tmpl) {
         if (!res) continue;
-        for (const Row& a : res->atoms) {
-          emit(a.atom, a.element, a.xyz, a.occupancy, a.b, unsetValue(a.charge) ? "0" : a.charge);
+        for (const size_t ri : res->atomIdx) {
+          const Row& a = rows[ri];
+          emit(a.atom, a.element, a.xyz, true, a.occupancy, a.b, unsetValue(a.charge) ? S_ZERO : a.charge);
         }
         continue;
       }
-      std::map<string, const Row*> byName;
-      vector<const Row*> extra;
+      const size_t nT = tmpl->atoms.size();
+      slotRow.assign(nT, nullptr);
+      extra.clear();
       if (res) {
-        for (const Row& a : res->atoms) {
-          string name = a.atom;
-          if (res->comp == "MSE" && name == "SE") name = "SD";
-          const TAtom* t = nullptr;
-          for (const TAtom& x : tmpl->atoms) if (x.name == name) { t = &x; break; }
-          if (!t) for (const TAtom& x : tmpl->atoms) if (x.alt == name) { t = &x; break; }
-          if (t) { if (!byName.count(t->name)) byName[t->name] = &a; } else extra.push_back(&a);
+        for (const size_t ri : res->atomIdx) {
+          const Row& a = rows[ri];
+          static const string S_SD = "SD";
+          const string& name = (isMse && a.atom == "SE") ? S_SD : a.atom;
+          int idx = -1;
+          auto itN = tmpl->byName.find(name);
+          if (itN != tmpl->byName.end()) idx = itN->second;
+          else {
+            auto itA = tmpl->byAlt.find(name);
+            if (itA != tmpl->byAlt.end()) idx = itA->second;
+          }
+          if (idx >= 0) { if (!slotRow[(size_t)idx]) slotRow[(size_t)idx] = &a; }
+          else extra.push_back(&a);
         }
       }
-      const double none[3] = {NAN, NAN, NAN};
-      for (const TAtom& t : tmpl->atoms) {
-        auto it = byName.find(t.name);
-        if (it != byName.end()) {
-          const Row& a = *it->second;
-          const string el = res->comp == "MSE" && a.atom == "SE" ? string("S") : a.element;
-          emit(t.name, el, a.xyz, a.occupancy, a.b, std::to_string(t.charge));
+      for (size_t ti = 0; ti < nT; ++ti) {
+        const TAtom& t = tmpl->atoms[ti];
+        const Row* hit = slotRow[ti];
+        if (hit) {
+          const string& el = (isMse && hit->atom == "SE") ? S_S : hit->element;
+          emit(t.name, el, hit->xyz, true, hit->occupancy, hit->b, tmpl->chargeStr[ti]);
         } else {
-          emit(t.name, t.element, none, "0", "?", std::to_string(t.charge));
+          emit(t.name, t.element, nullptr, false, S_ZERO, S_Q, tmpl->chargeStr[ti]);
         }
       }
       for (const Row* a : extra) {
-        emit(a->atom, a->element, a->xyz, a->occupancy, a->b, unsetValue(a->charge) ? "0" : a->charge);
+        emit(a->atom, a->element, a->xyz, true, a->occupancy, a->b, unsetValue(a->charge) ? S_ZERO : a->charge);
       }
     }
   }
 
   // Crystallization aids go, unless covalently joined to something that stays.
-  const std::set<string> aids(tables::CRYSTALLIZATION_AIDS.begin(), tables::CRYSTALLIZATION_AIDS.end());
-  vector<Out> prepared = out;
-  bool anyAid = false;
-  for (const Out& o : out) anyAid = anyAid || aids.count(o.comp);
+  size_t np = outSeqVec.size();
   if (anyAid) {
-    auto resKey = [](const Out& o) { return o.chain + '\x00' + std::to_string(o.seq == -1 ? (int)strtol(o.auth.c_str(), nullptr, 10) : o.seq); };
+    auto resKey = [&](size_t idx) {
+      const int sq = outSeqVec[idx];
+      return cLAsym[idx] + '\x00' + std::to_string(sq == -1 ? (int)strtol(cASeq[idx].c_str(), nullptr, 10) : sq);
+    };
     std::map<string, string> parentOf;
     std::function<string(string)> find = [&](string x) { while (parentOf[x] != x) x = parentOf[x]; return x; };
-    for (const Out& o : out) parentOf[resKey(o)] = resKey(o);
+    for (size_t idx = 0; idx < np; ++idx) { const string rk = resKey(idx); parentOf[rk] = rk; }
     if (const vector<string>* types = col(block, "struct_conn", "conn_type_id")) {
       for (size_t k = 0; k < types->size(); ++k) {
         if (lowerOf((*types)[k]) != "covale") continue;
@@ -590,43 +823,34 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
       }
     }
     std::set<string> keepRoot;
-    for (const Out& o : out) if (!aids.count(o.comp)) keepRoot.insert(find(resKey(o)));
-    prepared.clear();
-    for (const Out& o : out) if (!aids.count(o.comp) || keepRoot.count(find(resKey(o)))) prepared.push_back(o);
+    for (size_t idx = 0; idx < np; ++idx) if (!aids.count(cLComp[idx])) keepRoot.insert(find(resKey(idx)));
+    vector<uint8_t> keepRow(np, 0);
+    size_t keptCount = 0;
+    for (size_t idx = 0; idx < np; ++idx) {
+      if (!aids.count(cLComp[idx]) || keepRoot.count(find(resKey(idx)))) { keepRow[idx] = 1; ++keptCount; }
+    }
+    if (keptCount < np) {
+      for (auto& [colName, vec] : as) {
+        if (colName == "id") continue;
+        size_t w = 0;
+        for (size_t idx = 0; idx < np; ++idx) {
+          if (keepRow[idx]) { if (w != idx) vec[w] = std::move(vec[idx]); ++w; }
+        }
+        vec.resize(w);
+      }
+      np = keptCount;
+    }
   }
 
-  // `String(x)` of a parsed coordinate: the shortest text that reads back as the same double.
-  auto fmt = [](double x) {
-    if (!std::isfinite(x)) return string("?");
-    return lf::toCharsShortest(x);
-  };
-  std::map<string, vector<string>> as;
-  for (size_t k = 0; k < prepared.size(); ++k) {
-    const Out& o = prepared[k];
-    as["group_PDB"].push_back(o.group);
-    as["id"].push_back(std::to_string(k + 1));
-    as["type_symbol"].push_back(o.element);
-    as["label_atom_id"].push_back(o.atom);
-    as["label_alt_id"].push_back(".");
-    as["label_comp_id"].push_back(o.comp);
-    as["label_asym_id"].push_back(o.chain);
-    as["label_entity_id"].push_back(o.entity);
-    as["label_seq_id"].push_back(o.seq == -1 ? string(".") : std::to_string(o.seq));
-    as["pdbx_PDB_ins_code"].push_back("?");
-    as["Cartn_x"].push_back(fmt(o.xyz[0]));
-    as["Cartn_y"].push_back(fmt(o.xyz[1]));
-    as["Cartn_z"].push_back(fmt(o.xyz[2]));
-    as["occupancy"].push_back(o.occupancy);
-    as["B_iso_or_equiv"].push_back(o.b);
-    as["pdbx_formal_charge"].push_back(o.charge);
-    as["auth_seq_id"].push_back(o.auth);
-    as["auth_comp_id"].push_back(o.comp);
-    as["auth_asym_id"].push_back(o.chain);
-    as["auth_atom_id"].push_back(o.atom);
-    as["pdbx_PDB_model_num"].push_back("1");
+  cId.resize(np);
+  for (size_t k = 0; k < np; ++k) {
+    auto [ip, iec] = std::to_chars(numBuf, numBuf + sizeof numBuf, k + 1);
+    (void)iec;
+    cId[k].assign(numBuf, (size_t)(ip - numBuf));
   }
-  cif::Block result = block;
-  result["atom_site"] = as;
+  cif::Block result;
+  for (const auto& [k, v] : block) if (k != "atom_site") result.emplace(k, v);
+  result["atom_site"] = std::move(as);
   return result;
 }
 

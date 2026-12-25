@@ -13,6 +13,7 @@
 #pragma once
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -56,10 +58,22 @@ inline string asciiLower(string s) {
 inline vector<Token> tokenize(const string& text, bool strict = false) {
   vector<Token> out;
   const size_t n = text.size();
-  out.reserve(n / 8 + 16);
-  const char* d = text.data();
+  out.reserve(n / 4 + 16);
+  const char* const d = text.data();
   size_t i = 0;
   bool atLineStart = true;
+  // 0=word char, 1=space/tab, 2=cr/lf, 3='#', 4=quote (' or ")
+  static constexpr uint8_t kCharCls[256] = {
+    0,0,0,0,0,0,0,0, 0,1,2,0,0,2,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,4,3,0,0,0,4, 0,0,0,0,0,0,0,0,
+  };
+  // 1 for characters that terminate an unquoted word: ' ', '\t', '\n', '\r', '#'
+  static constexpr uint8_t kWordStop[256] = {
+    0,0,0,0,0,0,0,0, 0,1,1,0,0,1,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,0,1,0,0,0,0, 0,0,0,0,0,0,0,0,
+  };
   auto eqCI = [](const char* p, const char* target, size_t len) {
     for (size_t k = 0; k < len; ++k) {
       char c = p[k];
@@ -77,7 +91,9 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
           size_t next = end + 1;
           if (d[end] == '\r' && next < n && d[next] == '\n') ++next;
           if (next < n && d[next] == ';') {
-            out.push_back({string(d + i + 1, end - i - 1), true});
+            Token& tok = out.emplace_back();
+            tok.value.assign(d + i + 1, end - i - 1);
+            tok.quoted = true;
             i = next + 1;
             atLineStart = false;
             closed = true;
@@ -92,48 +108,53 @@ inline vector<Token> tokenize(const string& text, bool strict = false) {
       }
       continue;
     }
-    const char ch = d[i];
-    if (ch == '\n' || ch == '\r') { atLineStart = true; ++i; continue; }
-    if (ch == ' ' || ch == '\t') { ++i; continue; }
+    const uint8_t cls = kCharCls[(unsigned char)d[i]];
+    if (cls == 1) { ++i; continue; }
+    if (cls == 2) { atLineStart = true; ++i; continue; }
     atLineStart = false;
-    if (ch == '#') {
-      while (i < n && d[i] != '\n' && d[i] != '\r') ++i;
-      continue;
-    }
-    if (ch == '\'' || ch == '"') {
-      const char quote = ch;
+    if (cls == 0) {
       size_t j = i + 1;
-      while (j < n) {
-        if (d[j] == quote) {
-          const char next = j + 1 < n ? d[j + 1] : ' ';
-          if (next == ' ' || next == '\t' || next == '\n' || next == '\r') break;
-        }
-        ++j;
+      while (j < n && kWordStop[(unsigned char)d[j]] == 0) ++j;
+      // Only unquoted control words are reserved. Keep block/frame identifiers and values intact.
+      const size_t wlen = j - i;
+      Token& tok = out.emplace_back();
+      tok.value.assign(d + i, wlen);
+      tok.quoted = false;
+      if (wlen >= 5 && d[i + 4] == '_') {
+        if (eqCI(d + i, "data_", 5)) std::memcpy(tok.value.data(), "data_", 5);
+        else if (eqCI(d + i, "save_", 5)) std::memcpy(tok.value.data(), "save_", 5);
+        else if (wlen == 5 && eqCI(d + i, "loop_", 5)) std::memcpy(tok.value.data(), "loop_", 5);
+        else if (wlen == 5 && eqCI(d + i, "stop_", 5)) std::memcpy(tok.value.data(), "stop_", 5);
+      } else if (wlen == 7 && d[i + 6] == '_' && eqCI(d + i, "global_", 7)) {
+        std::memcpy(tok.value.data(), "global_", 7);
       }
-      if (strict && j == n) throw std::runtime_error("Unterminated CIF quoted value");
-      out.push_back({string(d + i + 1, j - i - 1), true});
-      i = j + 1;
+      i = j;
       continue;
     }
-    size_t j = i;
+    if (cls == 3) {
+      const char* nl = (const char*)std::memchr(d + i, '\n', n - i);
+      const char* cr = (const char*)std::memchr(d + i, '\r', nl ? (size_t)(nl - (d + i)) : (n - i));
+      if (cr) i = (size_t)(cr - d);
+      else if (nl) i = (size_t)(nl - d);
+      else i = n;
+      continue;
+    }
+    // cls == 4: quoted token (' or ")
+    const char quote = d[i];
+    size_t j = i + 1;
     while (j < n) {
-      const char c = d[j];
-      if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '#') break;
+      const char* q = (const char*)std::memchr(d + j, quote, n - j);
+      if (!q) { j = n; break; }
+      j = (size_t)(q - d);
+      const char next = j + 1 < n ? d[j + 1] : ' ';
+      if (next == ' ' || next == '\t' || next == '\n' || next == '\r') break;
       ++j;
     }
-    // Only unquoted control words are reserved. Keep block/frame identifiers and values intact.
-    const size_t wlen = j - i;
-    string word(d + i, wlen);
-    if (wlen >= 5 && word[4] == '_') {
-      if (eqCI(word.data(), "data_", 5)) std::memcpy(word.data(), "data_", 5);
-      else if (eqCI(word.data(), "save_", 5)) std::memcpy(word.data(), "save_", 5);
-      else if (wlen == 5 && eqCI(word.data(), "loop_", 5)) std::memcpy(word.data(), "loop_", 5);
-      else if (wlen == 5 && eqCI(word.data(), "stop_", 5)) std::memcpy(word.data(), "stop_", 5);
-    } else if (wlen == 7 && eqCI(word.data(), "global_", 7)) {
-      std::memcpy(word.data(), "global_", 7);
-    }
-    out.push_back({std::move(word), false});
-    i = j;
+    if (strict && j == n) throw std::runtime_error("Unterminated CIF quoted value");
+    Token& tok = out.emplace_back();
+    tok.value.assign(d + i + 1, j - i - 1);
+    tok.quoted = true;
+    i = j < n ? j + 1 : n;
   }
   return out;
 }
@@ -167,13 +188,17 @@ inline string dataName(const string& name) {
 inline Block parseBlockFromTokens(vector<Token> tokens) {
   // Validate the original tokens before moving strings out, even if an incomplete loop consumed a header as a value.
   bool seenData = false;
-  for (const Token& t : tokens) {
-    if (t.quoted || t.value.size() < 5 || t.value[4] != '_' || t.value.compare(0, 5, "data_") != 0) continue;
+  const size_t n = tokens.size();
+  Token* const tp = tokens.data();
+  for (size_t k = 0; k < n; ++k) {
+    const Token& t = tp[k];
+    if (t.quoted || t.value.size() < 5) continue;
+    const char* p = t.value.data();
+    if (p[4] != '_' || p[0] != 'd' || std::memcmp(p, "data_", 5) != 0) continue;
     if (seenData) links::refuse("multiple data_ blocks: split the mmCIF before reading a single structure");
     seenData = true;
   }
   Block block;
-  const size_t n = tokens.size();
   size_t i = 0;
   std::set<std::pair<string, string>> fields;
   auto split = [&](const string& name, string& cat, string& col) {
@@ -185,18 +210,36 @@ inline Block parseBlockFromTokens(vector<Token> tokens) {
     if (!fields.emplace(cat, asciiLower(col)).second) throw std::runtime_error("Duplicate CIF field " + name);
   };
   auto boundary = [](const string& word) {
-    return word.rfind("data_", 0) == 0 || word.rfind("save_", 0) == 0 || word == "global_";
+    const size_t sz = word.size();
+    if (sz < 5) return false;
+    const char c0 = word[0];
+    if (c0 == 'd') return std::memcmp(word.data(), "data_", 5) == 0;
+    if (c0 == 's') return std::memcmp(word.data(), "save_", 5) == 0;
+    if (c0 == 'g') return sz == 7 && std::memcmp(word.data(), "global_", 7) == 0;
+    return false;
+  };
+  auto isLoopEnd = [&](const Token& t) {
+    if (t.quoted || t.value.empty()) return false;
+    const char c0 = t.value[0];
+    if (c0 == '_') return true;
+    const size_t sz = t.value.size();
+    if (sz < 5) return false;
+    if (c0 == 'l') return sz == 5 && std::memcmp(t.value.data(), "loop_", 5) == 0;
+    if (c0 == 's') return (sz == 5 && std::memcmp(t.value.data(), "stop_", 5) == 0) || std::memcmp(t.value.data(), "save_", 5) == 0;
+    if (c0 == 'd') return std::memcmp(t.value.data(), "data_", 5) == 0;
+    if (c0 == 'g') return sz == 7 && std::memcmp(t.value.data(), "global_", 7) == 0;
+    return false;
   };
   vector<vector<string>*> colPtrs;
   while (i < n) {
-    const Token& tok = tokens[i];
+    const Token& tok = tp[i];
     if (!tok.quoted && boundary(tok.value)) { fields.clear(); ++i; continue; }
-    if (!tok.quoted && tok.value == "loop_") {
+    if (!tok.quoted && tok.value.size() == 5 && std::memcmp(tok.value.data(), "loop_", 5) == 0) {
       ++i;
       colPtrs.clear();
-      while (i < n && !tokens[i].quoted && !tokens[i].value.empty() && tokens[i].value[0] == '_') {
+      while (i < n && !tp[i].quoted && !tp[i].value.empty() && tp[i].value[0] == '_') {
         string cat, col;
-        split(tokens[i].value, cat, col);
+        split(tp[i].value, cat, col);
         colPtrs.push_back(&block[cat][col]);
         ++i;
       }
@@ -204,20 +247,17 @@ inline Block parseBlockFromTokens(vector<Token> tokens) {
       if (!ncols) continue;
       // Count loop values once so column vectors can reserve exact capacity.
       size_t end = i;
-      while (end < n) {
-        const Token& t = tokens[end];
-        if (!t.quoted && (t.value == "loop_" || t.value == "stop_" || boundary(t.value) ||
-                          (!t.value.empty() && t.value[0] == '_'))) {
-          break;
-        }
-        ++end;
-      }
+      while (end < n && !isLoopEnd(tp[end])) ++end;
       const size_t nrows = (end - i + ncols - 1) / ncols;
-      for (auto* vp : colPtrs) vp->reserve(vp->size() + nrows);
-      while (i < end) {
-        for (size_t c = 0; c < ncols && i < end; ++c, ++i) {
-          colPtrs[c]->push_back(std::move(tokens[i].value));
+      vector<string>** const cols = colPtrs.data();
+      for (size_t c = 0; c < ncols; ++c) cols[c]->reserve(cols[c]->size() + nrows);
+      for (; i + ncols <= end; i += ncols) {
+        for (size_t c = 0; c < ncols; ++c) {
+          cols[c]->push_back(std::move(tp[i + c].value));
         }
+      }
+      for (size_t c = 0; i < end; ++c, ++i) {
+        cols[c]->push_back(std::move(tp[i].value));
       }
       continue;
     }
@@ -226,7 +266,7 @@ inline Block parseBlockFromTokens(vector<Token> tokens) {
       split(tok.value, cat, col);
       auto& dst = block[cat][col];
       dst.clear();
-      dst.push_back(i + 1 < n ? std::move(tokens[i + 1].value) : string());
+      dst.push_back(i + 1 < n ? std::move(tp[i + 1].value) : string());
       i += 2;
       continue;
     }
@@ -356,6 +396,38 @@ inline Block parseBlock(const string& text) {
   };
 
   vector<vector<string>*> colPtrs;
+  // 0=word char, 1=space/tab, 2=cr/lf, 3='#', 4=quote (' or ")
+  static constexpr uint8_t kLineCls[256] = {
+    0,0,0,0,0,0,0,0, 0,1,2,0,0,2,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,4,3,0,0,0,4, 0,0,0,0,0,0,0,0,
+  };
+  static constexpr uint8_t kWordEnd[256] = {
+    0,0,0,0,0,0,0,0, 0,1,1,0,0,1,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,0,1,0,0,0,0, 0,0,0,0,0,0,0,0,
+  };
+  auto estimateLoopRows = [&](size_t startPos) -> size_t {
+    size_t rowsEst = 0;
+    size_t p = startPos;
+    while (p < n) {
+      if (data[p] == ';') break;
+      size_t q = p;
+      while (q < n && (data[q] == ' ' || data[q] == '\t')) ++q;
+      if (q < n) {
+        const char ch = data[q];
+        if (ch == '_') break;
+        if (ch == 'l' || ch == 'L' || ch == 's' || ch == 'S' || ch == 'd' || ch == 'D' || ch == 'g' || ch == 'G') {
+          if ((q + 5 <= n && data[q + 4] == '_') || (q + 7 <= n && data[q + 6] == '_')) break;
+        }
+        if (ch != '\n' && ch != '\r' && ch != '#') ++rowsEst;
+      }
+      const char* nl = (const char*)std::memchr(data + q, '\n', n - q);
+      if (!nl) break;
+      p = (size_t)(nl - data) + 1;
+    }
+    return rowsEst;
+  };
   TokView cur;
   bool hasCur = nextToken(cur);
   while (hasCur) {
@@ -371,10 +443,58 @@ inline Block parseBlock(const string& text) {
       }
       const size_t ncols = colPtrs.size();
       if (!ncols) continue;
-      while (hasCur && !cur.isLoopStop()) {
-        for (size_t c = 0; c < ncols && hasCur && !cur.isLoopStop(); ++c) {
-          colPtrs[c]->emplace_back(cur.sv);
-          hasCur = nextToken(cur);
+      if (hasCur && !cur.isLoopStop()) {
+        const size_t estRows = estimateLoopRows(pos) + 1;
+        vector<string>** const cols = colPtrs.data();
+        for (size_t c = 0; c < ncols; ++c) cols[c]->reserve(cols[c]->size() + estRows);
+        std::string_view fastRow[64];
+        while (hasCur && !cur.isLoopStop()) {
+          for (size_t c = 0; c < ncols && hasCur && !cur.isLoopStop(); ++c) {
+            cols[c]->emplace_back(cur.sv);
+            if (c + 1 < ncols) {
+              hasCur = nextToken(cur);
+            } else {
+              // Fast-path subsequent complete plain unquoted loop rows directly from the buffer.
+              while (ncols <= 64 && pos < n) {
+                size_t p = pos;
+                bool ls = atLineStart;
+                while (p < n && (data[p] == ' ' || data[p] == '\t' || data[p] == '\r' || data[p] == '\n')) {
+                  if (data[p] == '\n' || data[p] == '\r') ls = true;
+                  ++p;
+                }
+                if (p >= n || !ls || data[p] == ';') break;
+                const char* nl = (const char*)std::memchr(data + p, '\n', n - p);
+                const size_t lineEnd = nl ? (size_t)(nl - data) : n;
+                size_t q = p;
+                size_t cnt = 0;
+                bool plainOk = true;
+                while (q < lineEnd) {
+                  const uint8_t cls = kLineCls[(unsigned char)data[q]];
+                  if (cls == 1) { ++q; continue; }
+                  if (cls == 2) {
+                    if (q + 1 == lineEnd) { ++q; continue; }
+                    plainOk = false;
+                    break;
+                  }
+                  if (cls >= 3) { plainOk = false; break; }
+                  size_t e = q + 1;
+                  while (e < lineEnd && kWordEnd[(unsigned char)data[e]] == 0) ++e;
+                  const size_t wlen = e - q;
+                  if (data[q] == '_' || (wlen >= 5 && data[q + 4] == '_') || (wlen == 7 && data[q + 6] == '_') || cnt >= ncols) {
+                    plainOk = false;
+                    break;
+                  }
+                  fastRow[cnt++] = std::string_view(data + q, wlen);
+                  q = e;
+                }
+                if (!plainOk || cnt != ncols) break;
+                for (size_t fc = 0; fc < ncols; ++fc) cols[fc]->emplace_back(fastRow[fc]);
+                pos = nl ? lineEnd + 1 : n;
+                atLineStart = nl != nullptr;
+              }
+              hasCur = nextToken(cur);
+            }
+          }
         }
       }
       continue;
@@ -431,9 +551,25 @@ inline vector<int> basepairPartners(std::string_view list) {
 
 inline int safeInt(const string& s, int fallback = 0) {
   if (unset(s)) return fallback;
-  long v = 0;
   const char* p = s.data();
-  const char* e = p + s.size();
+  const size_t sz = s.size();
+  if (sz <= 10) {
+    size_t i = 0;
+    bool neg = false;
+    if (p[0] == '-') { neg = true; i = 1; }
+    if (i < sz && sz - i <= 9) {
+      int acc = 0;
+      bool allDigits = true;
+      for (; i < sz; ++i) {
+        const unsigned d = (unsigned)(unsigned char)(p[i] - '0');
+        if (d > 9u) { allDigits = false; break; }
+        acc = acc * 10 + (int)d;
+      }
+      if (allDigits) return neg ? -acc : acc;
+    }
+  }
+  long v = 0;
+  const char* e = p + sz;
   auto res = std::from_chars(p, e, v);
   if (res.ec == std::errc{} && res.ptr == e) return (int)v;
   char* end = nullptr;
@@ -827,7 +963,14 @@ inline AtomSite readAtomSite(const Block& block) {
     return u.empty() ? DEFAULT_CHAIN : u;
   };
   std::map<string, string> chosenAlt;
+  bool anyNonDefaultAlt = false;
   if (altIds) {
+    const size_t altSz = std::min(rows, altIds->size());
+    for (size_t i = 0; i < altSz; ++i) {
+      if (!isDefaultAlt((*altIds)[i])) { anyNonDefaultAlt = true; break; }
+    }
+  }
+  if (anyNonDefaultAlt) {
     for (size_t i = 0; i < rows; ++i) {
       if (modelNums && !modelNums->empty() && atRef(modelNums, i) != firstModel) continue;
       const string& alt = atRef(altIds, i);
@@ -839,14 +982,19 @@ inline AtomSite readAtomSite(const Block& block) {
   }
   std::vector<size_t> selected;
   selected.reserve(rows);
-  for (size_t i = 0; i < rows; ++i) {
-    if (modelNums && !modelNums->empty() && atRef(modelNums, i) != firstModel) continue;
-    const string& alt = altIds ? atRef(altIds, i) : DEFAULT_ALT;
-    if (!isDefaultAlt(alt)) {
-      auto it = chosenAlt.find(chainOf(i));
-      if (it == chosenAlt.end() || it->second != alt) continue;
+  if (!anyNonDefaultAlt && (!modelNums || modelNums->empty())) {
+    selected.resize(rows);
+    for (size_t i = 0; i < rows; ++i) selected[i] = i;
+  } else {
+    for (size_t i = 0; i < rows; ++i) {
+      if (modelNums && !modelNums->empty() && atRef(modelNums, i) != firstModel) continue;
+      const string& alt = anyNonDefaultAlt ? atRef(altIds, i) : DEFAULT_ALT;
+      if (anyNonDefaultAlt && !isDefaultAlt(alt)) {
+        auto it = chosenAlt.find(chainOf(i));
+        if (it == chosenAlt.end() || it->second != alt) continue;
+      }
+      selected.push_back(i);
     }
-    selected.push_back(i);
   }
 
   // `label_*` wins, not `auth_*`: the reference reads `label_atom_id || auth_atom_id` and `safeInt(label_seq_id, -1)`. The
@@ -1133,28 +1281,39 @@ template <class Dict>
 vector<std::pair<int, int>> polymerBondsToAdd(const AtomSite& a, const vector<Bond>& bonds, const vector<int>& starts,
                                               const vector<int>& atomToRes, Dict& dict) {
   // `_validate_inferred_polymer_bond` reads the degree before any backbone bond is added.
-  vector<double> degree(a.n, 0.0);
+  const size_t n = a.n;
+  vector<double> degree(n, 0.0);
+  vector<uint32_t> degCnt(n, 0);
   for (const Bond& b : bonds) {
-    degree[b.u] += links::degreeWeight(b.type);
-    degree[b.v] += links::degreeWeight(b.type);
+    const double w = links::degreeWeight(b.type);
+    degree[(size_t)b.u] += w;
+    degree[(size_t)b.v] += w;
+    if (b.type != tables::BT_COORDINATION) {
+      ++degCnt[(size_t)b.u];
+      ++degCnt[(size_t)b.v];
+    }
   }
-  std::map<int, vector<int>> neighbours;
+  // Flat CSR non-coordination adjacency (2 allocations instead of O(N) std::map<int, vector<int>> nodes).
+  vector<uint32_t> off(n + 1, 0);
+  for (size_t i = 0; i < n; ++i) off[i + 1] = off[i] + degCnt[i];
+  vector<int> adj(off[n]);
+  vector<uint32_t> cur(off.begin(), off.end() - 1);
   for (const Bond& b : bonds) {
     if (b.type == tables::BT_COORDINATION) continue;
-    neighbours[b.u].push_back(b.v);
-    neighbours[b.v].push_back(b.u);
+    adj[cur[(size_t)b.u]++] = b.v;
+    adj[cur[(size_t)b.v]++] = b.u;
   }
   auto find = [&](int s, int e, const string& name) {
     for (int i = s; i < e; ++i) if (a.atomName[i] == name) return i;
     return -1;
   };
   auto reaches = [&](int atom, int residue) {
-    const auto it = neighbours.find(atom);
-    if (it == neighbours.end()) return false;
-    for (const int x : it->second) if (atomToRes[x] == residue) return true;
+    const uint32_t lo = off[(size_t)atom], hi = off[(size_t)atom + 1];
+    for (uint32_t q = lo; q < hi; ++q) if (atomToRes[(size_t)adj[q]] == residue) return true;
     return false;
   };
   vector<std::pair<int, int>> out;
+  out.reserve(starts.size());
   for (size_t r = 0; r + 2 < starts.size(); ++r) {
     const int s1 = starts[r], e1 = starts[r + 1], s2 = starts[r + 1], e2 = starts[r + 2];
     if (a.chainId[s1] != a.chainId[s2]) continue;
@@ -1168,15 +1327,14 @@ vector<std::pair<int, int>> polymerBondsToAdd(const AtomSite& a, const vector<Bo
     const int reverseIn = atoms1.second.empty() ? -1 : find(s1, e1, atoms1.second);
     const int reverseOut = atoms2.first.empty() ? -1 : find(s2, e2, atoms2.first);
     if (reverseIn >= 0 && reverseOut >= 0) {
-      const auto it = neighbours.find(reverseIn);
-      if (it != neighbours.end() && std::find(it->second.begin(), it->second.end(), reverseOut) != it->second.end()) {
-        continue;
-      }
+      const uint32_t lo = off[(size_t)reverseIn], hi = off[(size_t)reverseIn + 1];
+      bool revHit = false;
+      for (uint32_t q = lo; q < hi; ++q) if (adj[q] == reverseOut) { revHit = true; break; }
+      if (revHit) continue;
     }
     links::validateInferredPolymerBond(a, idxOut, idxIn, degree, [&](int i) {
-      const auto it = neighbours.find(i);
-      if (it == neighbours.end()) return false;
-      for (const int x : it->second) if (links::isHydrogen(a.element[x])) return true;
+      const uint32_t lo = off[(size_t)i], hi = off[(size_t)i + 1];
+      for (uint32_t q = lo; q < hi; ++q) if (links::isHydrogen(a.element[(size_t)adj[q]])) return true;
       return false;
     }, dict);
     out.push_back({idxOut, idxIn});
@@ -1197,7 +1355,12 @@ inline void keepSite(AtomSite& a, const vector<bool>& keep) {
   auto pick = [&](auto& v) {
     if (v.size() != a.n) return;
     size_t k = 0;
-    for (size_t i = 0; i < a.n; ++i) if (keep[i]) v[k++] = v[i];
+    for (size_t i = 0; i < a.n; ++i) {
+      if (keep[i]) {
+        if (k != i) v[k] = std::move(v[i]);
+        ++k;
+      }
+    }
     v.resize(k);
   };
   pick(a.element); pick(a.atomName); pick(a.resName); pick(a.chainId); pick(a.insCode); pick(a.labelAltId);
@@ -1221,6 +1384,36 @@ inline void keepSite(AtomSite& a, const vector<bool>& keep) {
  * bonds come first, then each residue's dictionary bonds, then the `struct_conn` links they do not
  * repeat - where a link repeats a residue's own bond, the dictionary's type wins.
  */
+struct ResBondMatrix {
+  int numAtoms = 0;
+  std::unordered_map<string, int> atomSlot;
+  vector<int8_t> mat;  // numAtoms x numAtoms, -1 if unbonded else bond type
+};
+
+inline const std::unordered_map<string, ResBondMatrix>& staticCcdBondMatrices() {
+  static const auto tbl = [] {
+    std::unordered_map<string, ResBondMatrix> m;
+    m.reserve(tables::CCD_TEMPLATES.size() * 2);
+    for (const auto& [res, t] : tables::CCD_TEMPLATES) {
+      ResBondMatrix rbm;
+      rbm.atomSlot.reserve(t.atoms.size() * 2);
+      for (const auto& a : t.atoms) {
+        if (!rbm.atomSlot.count(a.name)) rbm.atomSlot[a.name] = rbm.numAtoms++;
+      }
+      rbm.mat.assign((size_t)rbm.numAtoms * (size_t)rbm.numAtoms, (int8_t)-1);
+      for (const auto& b : t.bonds) {
+        const int u = rbm.atomSlot[t.atoms[b[0]].name];
+        const int v = rbm.atomSlot[t.atoms[b[1]].name];
+        rbm.mat[(size_t)u * (size_t)rbm.numAtoms + (size_t)v] = (int8_t)b[2];
+        rbm.mat[(size_t)v * (size_t)rbm.numAtoms + (size_t)u] = (int8_t)b[2];
+      }
+      m.emplace(res, std::move(rbm));
+    }
+    return m;
+  }();
+  return tbl;
+}
+
 inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Block>* ccdBlocks = nullptr,
                                bool sanitize = false) {
   const int n = (int)a.n;
@@ -1233,18 +1426,14 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
   };
 
   // Each residue's bonds: the dictionary's (hydrogens too), overlaid by the file's `_chem_comp_bond`.
-  std::map<string, std::map<string, int>> resBonds;
-  for (const auto& [res, t] : tables::CCD_TEMPLATES) {
-    for (const auto& b : t.bonds) {
-      const string x = t.atoms[b[0]].name, y = t.atoms[b[1]].name;
-      resBonds[res][x < y ? x + ":" + y : y + ":" + x] = b[2];
-    }
-  }
+  const auto& staticBonds = staticCcdBondMatrices();
+  std::unordered_map<string, ResBondMatrix> overlayBonds;
   if (const vector<string>* comps = table("chem_comp_bond", "comp_id")) {
     const vector<string>* a1s = table("chem_comp_bond", "atom_id_1");
     const vector<string>* a2s = table("chem_comp_bond", "atom_id_2");
     const vector<string>* orders = table("chem_comp_bond", "value_order");
     const vector<string>* aroms = table("chem_comp_bond", "pdbx_aromatic_flag");
+    std::unordered_map<string, vector<std::tuple<string, string, int>>> fileEdges;
     for (size_t i = 0; a1s && a2s && i < comps->size() && i < a1s->size() && i < a2s->size(); ++i) {
       const string& x = (*a1s)[i];
       const string& y = (*a2s)[i];
@@ -1253,8 +1442,36 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
       for (char& ch : order) ch = (char)toupper((unsigned char)ch);
       for (char& ch : arom) ch = (char)toupper((unsigned char)ch);
       auto it = tables::COMP_BOND_ORDER_TO_TYPE.find(order + ":" + arom);
-      resBonds[(*comps)[i]][x < y ? x + ":" + y : y + ":" + x] =
-          it == tables::COMP_BOND_ORDER_TO_TYPE.end() ? tables::BT_ANY : it->second;
+      const int bt = it == tables::COMP_BOND_ORDER_TO_TYPE.end() ? tables::BT_ANY : it->second;
+      fileEdges[(*comps)[i]].emplace_back(x, y, bt);
+    }
+    for (const auto& [comp, edges] : fileEdges) {
+      ResBondMatrix rbm;
+      auto stIt = staticBonds.find(comp);
+      if (stIt != staticBonds.end()) {
+        rbm.atomSlot = stIt->second.atomSlot;
+        rbm.numAtoms = stIt->second.numAtoms;
+      }
+      for (const auto& [x, y, bt] : edges) {
+        (void)bt;
+        if (!rbm.atomSlot.count(x)) rbm.atomSlot[x] = rbm.numAtoms++;
+        if (!rbm.atomSlot.count(y)) rbm.atomSlot[y] = rbm.numAtoms++;
+      }
+      rbm.mat.assign((size_t)rbm.numAtoms * (size_t)rbm.numAtoms, (int8_t)-1);
+      if (stIt != staticBonds.end()) {
+        const int oldM = stIt->second.numAtoms;
+        const int newM = rbm.numAtoms;
+        for (int u = 0; u < oldM; ++u) {
+          std::memcpy(rbm.mat.data() + (size_t)u * (size_t)newM,
+                      stIt->second.mat.data() + (size_t)u * (size_t)oldM, (size_t)oldM);
+        }
+      }
+      for (const auto& [x, y, bt] : edges) {
+        const int u = rbm.atomSlot[x], v = rbm.atomSlot[y];
+        rbm.mat[(size_t)u * (size_t)rbm.numAtoms + (size_t)v] = (int8_t)bt;
+        rbm.mat[(size_t)v * (size_t)rbm.numAtoms + (size_t)u] = (int8_t)bt;
+      }
+      overlayBonds.emplace(comp, std::move(rbm));
     }
   }
 
@@ -1334,45 +1551,95 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
 
   // 2. Each residue's own bonds, from the dictionary, merged over the links.
   vector<Bond> residueRows;
-  residueRows.reserve((size_t)n);
+  residueRows.reserve((size_t)n + (size_t)n / 4);
   std::unordered_set<long long> residuePairs;
   const bool needResiduePairs = !linkRows.empty();
   if (needResiduePairs) residuePairs.reserve((size_t)n);
-  string pairKey;
+  const bool hasOverlay = !overlayBonds.empty();
+  vector<int> slotScratch;
+  int stackSlots[128];
+  const ResBondMatrix* prevRbm = nullptr;
+  string prevResName;
+  bool hasPrevRes = false;
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
     const int s = starts[r], e = starts[r + 1];
-    auto m = resBonds.find(a.resName[s]);
-    if (m == resBonds.end()) continue;
-    for (int i = s; i < e; ++i) {
-      for (int j = i + 1; j < e; ++j) {
-        const string& x = a.atomName[i];
-        const string& y = a.atomName[j];
-        pairKey.clear();
-        if (x < y) { pairKey.append(x); pairKey.push_back(':'); pairKey.append(y); }
-        else { pairKey.append(y); pairKey.push_back(':'); pairKey.append(x); }
-        auto bt = m->second.find(pairKey);
-        if (bt == m->second.end()) continue;
-        residueRows.push_back({i, j, bt->second});
-        if (needResiduePairs) residuePairs.insert((long long)i * n + j);
+    const string& rn = a.resName[(size_t)s];
+    const ResBondMatrix* rbm = nullptr;
+    if (hasPrevRes && rn == prevResName) {
+      rbm = prevRbm;
+    } else {
+      if (hasOverlay) {
+        auto ov = overlayBonds.find(rn);
+        if (ov != overlayBonds.end()) rbm = &ov->second;
+      }
+      if (!rbm) {
+        auto st = staticBonds.find(rn);
+        if (st != staticBonds.end()) rbm = &st->second;
+      }
+      prevResName = rn;
+      prevRbm = rbm;
+      hasPrevRes = true;
+    }
+    if (!rbm || rbm->numAtoms == 0) continue;
+    const int cnt = e - s;
+    int* slots = stackSlots;
+    if (cnt > 128) { slotScratch.resize((size_t)cnt); slots = slotScratch.data(); }
+    for (int k = 0; k < cnt; ++k) {
+      auto it = rbm->atomSlot.find(a.atomName[(size_t)(s + k)]);
+      slots[k] = it == rbm->atomSlot.end() ? -1 : it->second;
+    }
+    const int M = rbm->numAtoms;
+    const int8_t* mat = rbm->mat.data();
+    for (int ki = 0; ki < cnt; ++ki) {
+      const int si = slots[ki];
+      if (si < 0) continue;
+      const int8_t* rowMat = mat + (size_t)si * (size_t)M;
+      const int ai = s + ki;
+      for (int kj = ki + 1; kj < cnt; ++kj) {
+        const int sj = slots[kj];
+        if (sj < 0) continue;
+        const int bt = rowMat[sj];
+        if (bt < 0) continue;
+        const int aj = s + kj;
+        residueRows.push_back({ai, aj, bt});
+        if (needResiduePairs) residuePairs.insert((long long)ai * n + aj);
       }
     }
   }
-  links::BondRows merged(n);
-  for (const Bond& b : residueRows) merged.add(b.u, b.v, b.type);
-  for (const Bond& b : linkRows) if (!residuePairs.count((long long)b.u * n + b.v)) merged.add(b.u, b.v, b.type);
   vector<Bond> current;
-  for (const auto& r : merged.list()) current.push_back({r.i, r.j, r.t});
+  if (linkRows.empty()) {
+    // residueRows already has unique (i < j) pairs in exact order when no linkRows exist.
+    current = std::move(residueRows);
+  } else {
+    links::BondRows merged(n);
+    for (const Bond& b : residueRows) merged.add(b.u, b.v, b.type);
+    for (const Bond& b : linkRows) if (!residuePairs.count((long long)b.u * n + b.v)) merged.add(b.u, b.v, b.type);
+    const auto mlist = merged.list();
+    current.reserve(mlist.size());
+    for (const auto& r : mlist) current.push_back({r.i, r.j, r.t});
+  }
 
   // 3. `add_polymer_bonds`, merged in front.
-  links::BondRows rows(n);
-  for (const auto& [u, v] : polymerBondsToAdd(a, current, starts, atomToRes, dict)) rows.add(u, v, tables::BT_SINGLE);
-  for (const Bond& b : current) rows.add(b.u, b.v, b.type);
+  const auto polyAdded = polymerBondsToAdd(a, current, starts, atomToRes, dict);
   vector<Bond> bonds;
-  for (const auto& r : rows.list()) bonds.push_back({r.i, r.j, r.t});
+  if (linkRows.empty()) {
+    // Polymer bonds are strictly inter-residue (never overlap residueRows), so prepend directly.
+    bonds.reserve(polyAdded.size() + current.size());
+    for (const auto& [u, v] : polyAdded) bonds.push_back({std::min(u, v), std::max(u, v), tables::BT_SINGLE});
+    bonds.insert(bonds.end(), current.begin(), current.end());
+  } else {
+    links::BondRows rows(n);
+    for (const auto& [u, v] : polyAdded) rows.add(u, v, tables::BT_SINGLE);
+    for (const Bond& b : current) rows.add(b.u, b.v, b.type);
+    const auto blist = rows.list();
+    bonds.reserve(blist.size());
+    for (const auto& r : blist) bonds.push_back({r.i, r.j, r.t});
+  }
 
   // 4. The authored links' products (`resolve_link_chemistry`), then the hydrogens go.
   if (sanitize) {
     vector<std::array<int, 3>> in;
+    in.reserve(bonds.size());
     for (const Bond& b : bonds) in.push_back({b.u, b.v, b.type});
     const links::Product product = links::resolveLinkChemistry(a, dict, in);
     a.charge = product.charge;
@@ -1382,6 +1649,7 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
     int k = 0;
     for (size_t i = 0; i < a.n; ++i) if (keep[i]) index[i] = k++;
     bonds.clear();
+    bonds.reserve(product.bonds.size());
     for (const auto& b : product.bonds) {
       if (keep[b[0]] && keep[b[1]]) bonds.push_back({index[b[0]], index[b[1]], b[2]});
     }
@@ -1389,12 +1657,23 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
   }
 
   // 5. Anything touching a metal is a COORDINATION bond, whatever it was.
-  for (Bond& b : bonds) {
-    string eu = a.element[b.u], ev = a.element[b.v];
-    for (char& ch : eu) ch = (char)toupper((unsigned char)ch);
-    for (char& ch : ev) ch = (char)toupper((unsigned char)ch);
-    if (tables::METAL_ELEMENTS.count(eu) || tables::METAL_ELEMENTS.count(ev)) {
-      b.type = tables::BT_COORDINATION;
+  auto isMetalElem = [](const string& el) -> bool {
+    if (el.size() == 1) {
+      const char u = (el[0] >= 'a' && el[0] <= 'z') ? (char)(el[0] - 32) : el[0];
+      return u == 'K' || u == 'V' || u == 'Y' || u == 'W';
+    }
+    string up = el;
+    for (char& ch : up) ch = (char)toupper((unsigned char)ch);
+    return tables::METAL_ELEMENTS.count(up) != 0;
+  };
+  vector<uint8_t> atomIsMetal(a.n, 0);
+  bool anyMetal = false;
+  for (size_t i = 0; i < a.n; ++i) {
+    if (isMetalElem(a.element[i])) { atomIsMetal[i] = 1; anyMetal = true; }
+  }
+  if (anyMetal) {
+    for (Bond& b : bonds) {
+      if (atomIsMetal[(size_t)b.u] || atomIsMetal[(size_t)b.v]) b.type = tables::BT_COORDINATION;
     }
   }
   return bonds;
@@ -1424,6 +1703,7 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
   Ids out;
   if (n == 0) return out;
   vector<std::pair<int, int>> links;
+  links.reserve(bonds.size());
   for (const Bond& b : bonds) {
     if (b.type != tables::BT_COORDINATION) links.push_back({b.u, b.v});
   }
@@ -1431,68 +1711,86 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
   // 1. pn_unit_id: the chain, with connected NON-POLYMER chains merged into one comma-joined name.
   out.pnUnitId = a.chainId;
   {
+    std::unordered_set<std::string_view> nonPolySet;
     vector<string> nonPoly;
     for (int i = 0; i < n; ++i) {
-      if (!a.isPolymer[i] &&
-          std::find(nonPoly.begin(), nonPoly.end(), a.chainId[i]) == nonPoly.end()) {
+      if (!a.isPolymer[i] && nonPolySet.emplace(a.chainId[i]).second) {
         nonPoly.push_back(a.chainId[i]);
       }
     }
     std::sort(nonPoly.begin(), nonPoly.end());
     if (!nonPoly.empty()) {
-      std::map<string, int> idx;
+      std::unordered_map<std::string_view, int> idx;
+      idx.reserve(nonPoly.size() * 2);
       for (size_t k = 0; k < nonPoly.size(); ++k) idx[nonPoly[k]] = (int)k;
-      vector<std::set<int>> adj(nonPoly.size());
-      for (size_t k = 0; k < nonPoly.size(); ++k) adj[k].insert((int)k);
+      vector<vector<int>> adj(nonPoly.size());
       for (const auto& [u, v] : links) {
         if (a.isPolymer[u] || a.isPolymer[v]) continue;
         auto cu = idx.find(a.chainId[u]), cv = idx.find(a.chainId[v]);
         if (cu == idx.end() || cv == idx.end() || cu->second == cv->second) continue;
-        adj[cu->second].insert(cv->second);
-        adj[cv->second].insert(cu->second);
+        adj[cu->second].push_back(cv->second);
+        adj[cv->second].push_back(cu->second);
       }
       vector<uint8_t> seen(nonPoly.size(), 0);
+      vector<string> compName(nonPoly.size());
+      bool anyMerged = false;
       for (size_t i = 0; i < nonPoly.size(); ++i) {
         if (seen[i]) continue;
-        vector<string> comp;
         vector<int> queue{(int)i};
         seen[i] = 1;
         for (size_t q = 0; q < queue.size(); ++q) {
-          comp.push_back(nonPoly[queue[q]]);
           for (int nb : adj[queue[q]]) {
             if (!seen[nb]) { seen[nb] = 1; queue.push_back(nb); }
           }
         }
-        vector<string> sorted = comp;
-        std::sort(sorted.begin(), sorted.end());
-        string joined;
-        for (size_t k = 0; k < sorted.size(); ++k) joined += (k ? "," : "") + sorted[k];
-        std::set<string> members(comp.begin(), comp.end());
-        for (int k = 0; k < n; ++k) if (members.count(a.chainId[k])) out.pnUnitId[k] = joined;
+        if (queue.size() == 1) {
+          compName[queue[0]] = nonPoly[queue[0]];
+        } else {
+          anyMerged = true;
+          vector<string> sorted;
+          sorted.reserve(queue.size());
+          for (int member : queue) sorted.push_back(nonPoly[member]);
+          std::sort(sorted.begin(), sorted.end());
+          string joined;
+          for (size_t k = 0; k < sorted.size(); ++k) { if (k) joined.push_back(','); joined += sorted[k]; }
+          for (int member : queue) compName[member] = joined;
+        }
+      }
+      if (anyMerged) {
+        for (int k = 0; k < n; ++k) {
+          if (a.isPolymer[k]) continue;
+          auto it = idx.find(a.chainId[k]);
+          if (it != idx.end()) out.pnUnitId[k] = compName[it->second];
+        }
       }
     }
   }
 
   // 2. molecule_id: the connected components of the pn-units.
   {
+    std::unordered_set<std::string_view> unitSet;
     vector<string> units;
     for (int i = 0; i < n; ++i) {
-      if (std::find(units.begin(), units.end(), out.pnUnitId[i]) == units.end()) {
-        units.push_back(out.pnUnitId[i]);
-      }
+      if (i > 0 && out.pnUnitId[i] == out.pnUnitId[i - 1]) continue;
+      if (unitSet.emplace(out.pnUnitId[i]).second) units.push_back(out.pnUnitId[i]);
     }
     std::sort(units.begin(), units.end());
-    std::map<string, int> idx;
+    std::unordered_map<std::string_view, int> idx;
+    idx.reserve(units.size() * 2);
     for (size_t k = 0; k < units.size(); ++k) idx[units[k]] = (int)k;
-    vector<std::set<int>> adj(units.size());
-    for (size_t k = 0; k < units.size(); ++k) adj[k].insert((int)k);
-    for (const auto& [u, v] : links) {
-      const int pu = idx[out.pnUnitId[u]], pv = idx[out.pnUnitId[v]];
-      if (pu == pv) continue;
-      adj[pu].insert(pv);
-      adj[pv].insert(pu);
+    vector<int> atomUnit(n);
+    for (int i = 0; i < n; ++i) {
+      if (i > 0 && out.pnUnitId[i] == out.pnUnitId[i - 1]) atomUnit[i] = atomUnit[i - 1];
+      else atomUnit[i] = idx[out.pnUnitId[i]];
     }
-    std::map<string, int> unitToMol;
+    vector<vector<int>> adj(units.size());
+    for (const auto& [u, v] : links) {
+      const int pu = atomUnit[u], pv = atomUnit[v];
+      if (pu == pv) continue;
+      adj[pu].push_back(pv);
+      adj[pv].push_back(pu);
+    }
+    vector<int> unitToMol(units.size(), 0);
     vector<uint8_t> seen(units.size(), 0);
     int counter = 0;
     for (size_t i = 0; i < units.size(); ++i) {
@@ -1500,26 +1798,61 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
       vector<int> queue{(int)i};
       seen[i] = 1;
       for (size_t q = 0; q < queue.size(); ++q) {
-        unitToMol[units[queue[q]]] = counter;
+        unitToMol[queue[q]] = counter;
         for (int nb : adj[queue[q]]) {
           if (!seen[nb]) { seen[nb] = 1; queue.push_back(nb); }
         }
       }
       ++counter;
     }
-    out.moleculeId.assign(n, 0);
-    for (int i = 0; i < n; ++i) out.moleculeId[i] = unitToMol[out.pnUnitId[i]];
+    out.moleculeId.resize(n);
+    for (int i = 0; i < n; ++i) out.moleculeId[i] = unitToMol[atomUnit[i]];
   }
 
   // 3. The entity at each level: a Weisfeiler-Lehman hash over the level below.
-  auto levelEntities = [&](const vector<string>& level, bool levelNumeric,
-                           const vector<string>& lowerId, bool lowerNumeric,
-                           const vector<string>& lowerEntity, bool includeInterBonds) {
-    auto less = [](bool numeric) {
-      return [numeric](const string& x, const string& y) {
-        return numeric ? atof(x.c_str()) < atof(y.c_str()) : x < y;
-      };
-    };
+  // Isomorphic uint32_t WL color refinement: mathematically identical to string WL whenever base labels
+  // contain none of the grammar delimiters `(),;_&:`, with exact string WL fallback otherwise.
+  struct VecU32Hash {
+    size_t operator()(const vector<uint32_t>& v) const {
+      uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)v.size() * 0xbf58476d1ce4e5b9ULL;
+      for (uint32_t x : v) {
+        h ^= (uint64_t)x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      }
+      return (size_t)h;
+    }
+  };
+  struct InstSig {
+    vector<uint32_t> wlColors;
+    vector<std::pair<uint32_t, int>> counts;
+    vector<string> inter;
+    bool operator==(const InstSig& o) const {
+      return wlColors == o.wlColors && counts == o.counts && inter == o.inter;
+    }
+  };
+  struct InstSigHash {
+    size_t operator()(const InstSig& s) const {
+      uint64_t h = VecU32Hash{}(s.wlColors);
+      for (const auto& [k, c] : s.counts) {
+        h ^= ((uint64_t)k << 32 | (uint32_t)c) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      }
+      for (const string& iv : s.inter) {
+        h ^= std::hash<string>{}(iv) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      }
+      return (size_t)h;
+    }
+  };
+
+  auto hasGrammarDelim = [](const string& s) {
+    for (char c : s) {
+      if (c == '(' || c == ')' || c == ',' || c == ';' || c == '_' || c == '&' || c == ':') return true;
+    }
+    return false;
+  };
+
+  // Generic fast levelEntities accepting integer or string keys for level/lowerId/lowerEntity.
+  auto levelEntitiesIntLower = [&](const vector<string>& level,
+                                   const vector<int>& lowerId,
+                                   const vector<string>& lowerEntity) -> vector<int> {
     std::unordered_map<std::string_view, vector<int>> membersByInst;
     vector<string> instances;
     for (int i = 0; i < n; ++i) {
@@ -1527,10 +1860,7 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
       if (inserted) instances.push_back(level[i]);
       it->second.push_back(i);
     }
-    std::sort(instances.begin(), instances.end(), less(levelNumeric));
-    std::unordered_map<string, int> hashToEntity;
-    int next = 0;
-    vector<int> result(n, 0);
+    std::sort(instances.begin(), instances.end());
     vector<int> instOfAtom(n, -1);
     for (size_t ii = 0; ii < instances.size(); ++ii) {
       for (int g : membersByInst[instances[ii]]) instOfAtom[g] = (int)ii;
@@ -1540,17 +1870,99 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
       const int iu = instOfAtom[u];
       if (iu >= 0 && iu == instOfAtom[v]) linksByInst[iu].push_back({u, v});
     }
+    // Check if all base labels are free of WL grammar delimiters.
+    std::unordered_map<std::string_view, uint32_t> labelIntern;
+    uint32_t nextBaseId = 0;
+    bool safeIntWl = true;
+    for (int i = 0; i < n; ++i) {
+      auto [it, ins] = labelIntern.try_emplace(lowerEntity[i], nextBaseId);
+      if (ins) {
+        if (hasGrammarDelim(lowerEntity[i])) { safeIntWl = false; break; }
+        ++nextBaseId;
+      }
+    }
+    vector<int> result(n, 0);
+    if (safeIntWl) {
+      std::unordered_map<vector<uint32_t>, uint32_t, VecU32Hash> iterDict[3];
+      std::unordered_map<InstSig, int, InstSigHash> sigToEntity;
+      int nextEid = 0;
+      vector<uint32_t> tupBuf;
+      for (size_t ii = 0; ii < instances.size(); ++ii) {
+        const vector<int>& members = membersByInst[instances[ii]];
+        std::unordered_map<int, int> nodeIdx;
+        nodeIdx.reserve(members.size() / 4 + 16);
+        vector<int> nodes;
+        nodes.reserve(members.size() / 4 + 16);
+        int prevLid = 0;
+        bool hasPrevLid = false;
+        for (int g : members) {
+          const int lid = lowerId[g];
+          if (hasPrevLid && lid == prevLid) continue;
+          prevLid = lid;
+          hasPrevLid = true;
+          if (nodeIdx.try_emplace(lid, 0).second) nodes.push_back(lid);
+        }
+        std::sort(nodes.begin(), nodes.end());
+        for (size_t k = 0; k < nodes.size(); ++k) nodeIdx[nodes[k]] = (int)k;
+        const size_t V = nodes.size();
+        vector<uint32_t> baseColors(V, 0);
+        vector<uint8_t> hasLabel(V, 0);
+        for (int g : members) {
+          const int k = nodeIdx[lowerId[g]];
+          if (!hasLabel[k]) { baseColors[k] = labelIntern[lowerEntity[g]]; hasLabel[k] = 1; }
+        }
+        vector<vector<int>> adj(V);
+        for (size_t k = 0; k < V; ++k) adj[k].push_back((int)k);
+        for (const auto& [u, v] : linksByInst[ii]) {
+          const int nu = nodeIdx[lowerId[u]], nv = nodeIdx[lowerId[v]];
+          if (nu == nv) continue;
+          adj[nu].push_back(nv);
+          adj[nv].push_back(nu);
+        }
+        for (size_t k = 0; k < V; ++k) {
+          auto& nb = adj[k];
+          if (nb.size() > 1) {
+            std::sort(nb.begin(), nb.end());
+            nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+          }
+        }
+        vector<uint32_t> cur = baseColors;
+        vector<uint32_t> nxt(V);
+        for (int iter = 0; iter < 3; ++iter) {
+          auto& dict = iterDict[iter];
+          for (size_t k = 0; k < V; ++k) {
+            const auto& nb = adj[k];
+            tupBuf.resize(1 + nb.size());
+            tupBuf[0] = cur[k];
+            for (size_t q = 0; q < nb.size(); ++q) tupBuf[1 + q] = cur[nb[q]];
+            std::sort(tupBuf.begin() + 1, tupBuf.end());
+            auto [it, ins] = dict.try_emplace(tupBuf, (uint32_t)dict.size());
+            nxt[k] = it->second;
+          }
+          cur.swap(nxt);
+        }
+        std::sort(cur.begin(), cur.end());
+        vector<int> cntByBase(nextBaseId, 0);
+        for (uint32_t bc : baseColors) ++cntByBase[bc];
+        InstSig sig;
+        sig.wlColors = std::move(cur);
+        for (uint32_t bc = 0; bc < nextBaseId; ++bc) if (cntByBase[bc] > 0) sig.counts.emplace_back(bc, cntByBase[bc]);
+        auto [it, ins] = sigToEntity.try_emplace(std::move(sig), nextEid);
+        const int eid = ins ? nextEid++ : it->second;
+        for (int g : members) result[g] = eid;
+      }
+      return result;
+    }
+    // Exact string WL fallback when any base label contains a grammar delimiter.
+    std::unordered_map<string, int> hashToEntity;
+    int next = 0;
     for (size_t ii = 0; ii < instances.size(); ++ii) {
       const vector<int>& members = membersByInst[instances[ii]];
-      std::unordered_set<std::string_view> seenNodes;
-      seenNodes.reserve(members.size());
-      vector<string> nodes;
-      for (int g : members) {
-        if (seenNodes.emplace(lowerId[g]).second) nodes.push_back(lowerId[g]);
-      }
-      std::sort(nodes.begin(), nodes.end(), less(lowerNumeric));
-      std::unordered_map<std::string_view, int> nodeIdx;
-      nodeIdx.reserve(nodes.size());
+      std::unordered_set<int> seenNodes;
+      vector<int> nodes;
+      for (int g : members) if (seenNodes.insert(lowerId[g]).second) nodes.push_back(lowerId[g]);
+      std::sort(nodes.begin(), nodes.end());
+      std::unordered_map<int, int> nodeIdx;
       for (size_t k = 0; k < nodes.size(); ++k) nodeIdx[nodes[k]] = (int)k;
       vector<string> labels(nodes.size());
       vector<uint8_t> hasLabel(nodes.size(), 0);
@@ -1560,26 +1972,16 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
       }
       vector<std::set<int>> adj(nodes.size());
       for (size_t k = 0; k < nodes.size(); ++k) adj[k].insert((int)k);
-      vector<string> inter;
       for (const auto& [u, v] : linksByInst[ii]) {
         const int nu = nodeIdx[lowerId[u]], nv = nodeIdx[lowerId[v]];
         if (nu == nv) continue;
-        adj[nu].insert(nv);
-        adj[nv].insert(nu);
-        if (includeInterBonds) {
-          const string t1 = lowerEntity[u] + ":" + std::to_string(a.resId[u]) + ":" +
-                            a.resName[u] + ":" + a.atomName[u];
-          const string t2 = lowerEntity[v] + ":" + std::to_string(a.resId[v]) + ":" +
-                            a.resName[v] + ":" + a.atomName[v];
-          inter.push_back(t1 < t2 ? t1 + "|" + t2 : t2 + "|" + t1);
-        }
+        adj[nu].insert(nv); adj[nv].insert(nu);
       }
       vector<string> cur = labels;
       for (int iter = 0; iter < 3; ++iter) {
         vector<string> nextLabels(nodes.size());
         for (size_t k = 0; k < nodes.size(); ++k) {
-          vector<string> nb;
-          nb.reserve(adj[k].size());
+          vector<string> nb; nb.reserve(adj[k].size());
           for (int j : adj[k]) nb.push_back(cur[j]);
           std::sort(nb.begin(), nb.end());
           string joined;
@@ -1588,73 +1990,181 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
         }
         cur = std::move(nextLabels);
       }
-      vector<string> sortedLabels = std::move(cur);
-      std::sort(sortedLabels.begin(), sortedLabels.end());
+      std::sort(cur.begin(), cur.end());
       string wl;
-      for (size_t k = 0; k < sortedLabels.size(); ++k) { if (k) wl.push_back(';'); wl += sortedLabels[k]; }
+      for (size_t k = 0; k < cur.size(); ++k) { if (k) wl.push_back(';'); wl += cur[k]; }
       std::map<string, int> counts;
       for (const string& l : labels) counts[l] += 1;
-      string countPart;
-      bool first = true;
+      string countPart; bool first = true;
       for (const auto& [label, c] : counts) {
         if (!first) countPart.push_back(',');
         countPart += label; countPart.push_back(':'); countPart += std::to_string(c);
         first = false;
       }
-      std::sort(inter.begin(), inter.end());
-      string interPart;
-      for (size_t k = 0; k < inter.size(); ++k) { if (k) interPart.push_back('&'); interPart += inter[k]; }
-      const string hash =
-          wl + "_" + std::to_string(nodes.size()) + "_" + countPart + "_" + interPart;
-      auto it = hashToEntity.find(hash);
-      int eid;
-      if (it == hashToEntity.end()) { eid = next++; hashToEntity[hash] = eid; }
-      else eid = it->second;
+      const string hash = wl + "_" + std::to_string(nodes.size()) + "_" + countPart + "_";
+      auto [it, ins] = hashToEntity.try_emplace(hash, next);
+      const int eid = ins ? next++ : it->second;
       for (int g : members) result[g] = eid;
     }
     return result;
   };
 
-  auto asText = [](const vector<int>& v) {
-    vector<string> out(v.size());
-    for (size_t i = 0; i < v.size(); ++i) out[i] = std::to_string(v[i]);
-    return out;
+  auto levelEntitiesIntEnt = [&](const vector<string>* levelStr, const vector<int>* levelInt,
+                                 const vector<string>& lowerId, const vector<int>& lowerEntity) -> vector<int> {
+    vector<int> instOfAtom(n, -1);
+    vector<vector<int>> instMembers;
+    if (levelStr) {
+      std::unordered_map<std::string_view, vector<int>> membersByInst;
+      vector<string> instances;
+      for (int i = 0; i < n; ++i) {
+        auto [it, inserted] = membersByInst.try_emplace((*levelStr)[i]);
+        if (inserted) instances.push_back((*levelStr)[i]);
+        it->second.push_back(i);
+      }
+      std::sort(instances.begin(), instances.end());
+      instMembers.resize(instances.size());
+      for (size_t ii = 0; ii < instances.size(); ++ii) {
+        instMembers[ii] = std::move(membersByInst[instances[ii]]);
+        for (int g : instMembers[ii]) instOfAtom[g] = (int)ii;
+      }
+    } else {
+      std::unordered_map<int, vector<int>> membersByInst;
+      vector<int> instances;
+      for (int i = 0; i < n; ++i) {
+        auto [it, inserted] = membersByInst.try_emplace((*levelInt)[i]);
+        if (inserted) instances.push_back((*levelInt)[i]);
+        it->second.push_back(i);
+      }
+      std::sort(instances.begin(), instances.end());
+      instMembers.resize(instances.size());
+      for (size_t ii = 0; ii < instances.size(); ++ii) {
+        instMembers[ii] = std::move(membersByInst[instances[ii]]);
+        for (int g : instMembers[ii]) instOfAtom[g] = (int)ii;
+      }
+    }
+    const size_t nInst = instMembers.size();
+    vector<vector<std::pair<int, int>>> linksByInst(nInst);
+    for (const auto& [u, v] : links) {
+      const int iu = instOfAtom[u];
+      if (iu >= 0 && iu == instOfAtom[v]) linksByInst[iu].push_back({u, v});
+    }
+    // lowerEntity is non-negative ints (no grammar delimiters); safe for isomorphic uint32_t WL.
+    std::unordered_map<vector<uint32_t>, uint32_t, VecU32Hash> iterDict[3];
+    std::unordered_map<InstSig, int, InstSigHash> sigToEntity;
+    int nextEid = 0;
+    vector<int> result(n, 0);
+    vector<uint32_t> tupBuf;
+    for (size_t ii = 0; ii < nInst; ++ii) {
+      const vector<int>& members = instMembers[ii];
+      std::unordered_map<std::string_view, int> nodeIdx;
+      vector<std::string_view> nodes;
+      for (int g : members) {
+        if (nodeIdx.try_emplace(lowerId[g], 0).second) nodes.push_back(lowerId[g]);
+      }
+      std::sort(nodes.begin(), nodes.end());
+      for (size_t k = 0; k < nodes.size(); ++k) nodeIdx[nodes[k]] = (int)k;
+      const size_t V = nodes.size();
+      vector<uint32_t> baseColors(V, 0);
+      vector<uint8_t> hasLabel(V, 0);
+      for (int g : members) {
+        const int k = nodeIdx[lowerId[g]];
+        if (!hasLabel[k]) { baseColors[k] = (uint32_t)lowerEntity[g]; hasLabel[k] = 1; }
+      }
+      vector<vector<int>> adj(V);
+      for (size_t k = 0; k < V; ++k) adj[k].push_back((int)k);
+      vector<string> inter;
+      for (const auto& [u, v] : linksByInst[ii]) {
+        const int nu = nodeIdx[lowerId[u]], nv = nodeIdx[lowerId[v]];
+        if (nu == nv) continue;
+        adj[nu].push_back(nv);
+        adj[nv].push_back(nu);
+        const string t1 = std::to_string(lowerEntity[u]) + ":" + std::to_string(a.resId[u]) + ":" +
+                          a.resName[u] + ":" + a.atomName[u];
+        const string t2 = std::to_string(lowerEntity[v]) + ":" + std::to_string(a.resId[v]) + ":" +
+                          a.resName[v] + ":" + a.atomName[v];
+        inter.push_back(t1 < t2 ? t1 + "|" + t2 : t2 + "|" + t1);
+      }
+      for (size_t k = 0; k < V; ++k) {
+        auto& nb = adj[k];
+        if (nb.size() > 1) {
+          std::sort(nb.begin(), nb.end());
+          nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+        }
+      }
+      vector<uint32_t> cur = baseColors;
+      vector<uint32_t> nxt(V);
+      for (int iter = 0; iter < 3; ++iter) {
+        auto& dict = iterDict[iter];
+        for (size_t k = 0; k < V; ++k) {
+          const auto& nb = adj[k];
+          tupBuf.resize(1 + nb.size());
+          tupBuf[0] = cur[k];
+          for (size_t q = 0; q < nb.size(); ++q) tupBuf[1 + q] = cur[nb[q]];
+          std::sort(tupBuf.begin() + 1, tupBuf.end());
+          auto [it, ins] = dict.try_emplace(tupBuf, (uint32_t)dict.size());
+          nxt[k] = it->second;
+        }
+        cur.swap(nxt);
+      }
+      std::sort(cur.begin(), cur.end());
+      std::sort(inter.begin(), inter.end());
+      std::map<uint32_t, int> cntMap;
+      for (uint32_t bc : baseColors) ++cntMap[bc];
+      InstSig sig;
+      sig.wlColors = std::move(cur);
+      sig.counts.reserve(cntMap.size());
+      for (const auto& [bc, c] : cntMap) sig.counts.emplace_back(bc, c);
+      sig.inter = std::move(inter);
+      auto [it, ins] = sigToEntity.try_emplace(std::move(sig), nextEid);
+      const int eid = ins ? nextEid++ : it->second;
+      for (int g : members) result[g] = eid;
+    }
+    return result;
   };
-  const vector<string> resIdText = asText(a.resId);
-  const vector<string> moleculeIdText = asText(out.moleculeId);
-  out.chainEntity = levelEntities(a.chainId, false, resIdText, true, a.resName, false);
-  out.pnUnitEntity =
-      levelEntities(out.pnUnitId, false, a.chainId, false, asText(out.chainEntity), true);
-  out.moleculeEntity =
-      levelEntities(moleculeIdText, true, out.pnUnitId, false, asText(out.pnUnitEntity), true);
+
+  out.chainEntity = levelEntitiesIntLower(a.chainId, a.resId, a.resName);
+  out.pnUnitEntity = levelEntitiesIntEnt(&out.pnUnitId, nullptr, a.chainId, out.chainEntity);
+  out.moleculeEntity = levelEntitiesIntEnt(nullptr, &out.moleculeId, out.pnUnitId, out.pnUnitEntity);
 
   // The instance ids. `transformation_id` is "1" throughout for every file this reads.
   out.chainIid.resize(n);
   out.pnUnitIid.resize(n);
-  vector<string> molIid(n);
   for (int i = 0; i < n; ++i) {
-    out.chainIid[i] = a.chainId[i] + "_1";
-    string joined;
-    size_t from = 0;
-    const string& p = out.pnUnitId[i];
-    while (from <= p.size()) {
-      const size_t comma = p.find(',', from);
-      joined += (from ? "," : "") + p.substr(from, comma == string::npos ? string::npos : comma - from) + "_1";
-      if (comma == string::npos) break;
-      from = comma + 1;
+    if (i > 0 && a.chainId[i] == a.chainId[i - 1]) {
+      out.chainIid[i] = out.chainIid[i - 1];
+    } else {
+      out.chainIid[i] = a.chainId[i] + "_1";
     }
-    out.pnUnitIid[i] = joined;
-    molIid[i] = std::to_string(out.moleculeId[i]) + "1";
+    if (i > 0 && out.pnUnitId[i] == out.pnUnitId[i - 1]) {
+      out.pnUnitIid[i] = out.pnUnitIid[i - 1];
+    } else {
+      string joined;
+      size_t from = 0;
+      const string& p = out.pnUnitId[i];
+      while (from <= p.size()) {
+        const size_t comma = p.find(',', from);
+        if (from) joined.push_back(',');
+        joined.append(p, from, comma == string::npos ? string::npos : comma - from);
+        joined.append("_1", 2);
+        if (comma == string::npos) break;
+        from = comma + 1;
+      }
+      out.pnUnitIid[i] = std::move(joined);
+    }
   }
-  vector<string> uniqueMol;
-  for (const string& m : molIid) {
-    if (std::find(uniqueMol.begin(), uniqueMol.end(), m) == uniqueMol.end()) uniqueMol.push_back(m);
-  }
-  std::sort(uniqueMol.begin(), uniqueMol.end());
-  std::map<string, int> molMap;
-  for (size_t k = 0; k < uniqueMol.size(); ++k) molMap[uniqueMol[k]] = (int)k;
-  out.moleculeIid.assign(n, 0);
-  for (int i = 0; i < n; ++i) out.moleculeIid[i] = molMap[molIid[i]];
+  // moleculeIid ranks unique `to_string(moleculeId) + "1"` lexicographically (same as upstream).
+  int maxMol = 0;
+  for (int i = 0; i < n; ++i) if (out.moleculeId[i] > maxMol) maxMol = out.moleculeId[i];
+  vector<uint8_t> molPresent((size_t)maxMol + 1, 0);
+  for (int i = 0; i < n; ++i) molPresent[(size_t)out.moleculeId[i]] = 1;
+  vector<std::pair<string, int>> uniqueMol;
+  uniqueMol.reserve((size_t)maxMol + 1);
+  for (int m = 0; m <= maxMol; ++m) if (molPresent[(size_t)m]) uniqueMol.emplace_back(std::to_string(m) + "1", m);
+  std::sort(uniqueMol.begin(), uniqueMol.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+  vector<int> molRank((size_t)maxMol + 1, 0);
+  for (size_t k = 0; k < uniqueMol.size(); ++k) molRank[(size_t)uniqueMol[k].second] = (int)k;
+  out.moleculeIid.resize(n);
+  for (int i = 0; i < n; ++i) out.moleculeIid[i] = molRank[(size_t)out.moleculeId[i]];
   return out;
 }
 
