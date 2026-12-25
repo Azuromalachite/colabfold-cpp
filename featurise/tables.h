@@ -21,7 +21,7 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   std::string name;
   std::string base;                 // a variant's family (variants.h), else empty
   bool symmetriseBonds, centreRefConformers, paddedAtomKeys, qblockAtomKeys;
-  int dropTerminalAtoms;            // 0 keep, 1 drop (terminalAtoms: false), 2 drop protein ends ("nucleic"), 3 drop nucleotide ends ("protein")
+  int dropTerminalAtoms;            // 0 keep, 1 drop (terminalAtoms: false), 2 drop protein ends ("nucleic"), 3 drop nucleotide ends ("protein"), 4 keep every one ("all": helixfold3)
   int dedupeSelfMsa;                // -1 undefined, 0 false (duplicate the query row), 1 true
   bool atomizedElementNames; int atomizedUnknownRestype;   // 0 false, 1 true (an amino acid's), 2 "nucleic" (a base's too), 3 "chai" (a base's 30)
   bool atomizedUnknownMsa;
@@ -69,6 +69,12 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   std::string constraintFamily;     // constraints.h: "boltz2", "chai1", or "" for a family trained on neither
   bool protenixConformers;          // protenix2, mol1, opendde: standard residues on Protenix's CCD-cache conformers
   bool boltz2ConformerSets;         // boltz2: each residue's conformer drawn from Boltz-2's ten stored (the fold's seed)
+  bool helixfold3Conformers;         // helixfold3: standard residues on PaddleHelix's CCD frames, as-is (helixfold3Conformers)
+  bool dedupeUnpairedMsa;           // helixfold3: a protein chain's unpaired rows deduplicated, insertions ignored
+  bool hf3Features;                 // helixfold3: atom tokens' names blank, a DNA query row its restype, the merged MSA's profile
+  bool hf3TemplateFeatures;         // helixfold3: its own 108 fused template features (HelixFold3TemplateEmbedding)
+  bool hf3EmptyTemplates;           // helixfold3: with no alignment and no template every empty slot GAP, else AF3's zero
+                                    // slots with every non-protein token GAP (pipeline_aa_utils.mock_msa_template_if_nonexist)
   bool intellifold2Conformers;      // intellifold2: standard residues on its CCD cache's Computed conformer, uncentred
   bool canonicalSmilesNames;        // boltz2, intellifold2: a SMILES ligand's atoms named element + RDKit canonical rank (canon_rank.h)
   bool emptyTemplateGapAll;         // opendde_v2 (OpenDDE 2.0.0): with no template anywhere, EVERY slot GAP - 1.1.0 gaps one
@@ -93,6 +99,7 @@ struct RawConformer { const char* residue; std::vector<RawAtom> atoms; };
 struct RawConformerSet { const char* residue; std::vector<std::vector<RawAtom>> sets; };
 
 #include "tables.inc"
+#include "helixfold3_conformers.inc"
 #include "dialect.h"
 
 // shared/af3/featurise/reference-conformers.js conformerFor / aatypeFor

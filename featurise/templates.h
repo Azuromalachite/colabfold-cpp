@@ -2921,6 +2921,74 @@ inline FusedRows protenixRows(const TemplateSlot& t, const std::vector<float>& m
   return r;
 }
 
+// HelixFold3's 108 (colabfold-jax template_modules.py HelixFold3TemplateEmbedding._features; PaddleHelix
+// modules_all_atom.py TemplateEmbedder): [distogram 39, frame mask 1, unit vector 3, pseudo-beta mask 1] times the
+// same-chain mask, then the restype one-hot varying along j (44..75) and along i (76..107). The distogram is NOT masked
+// by the pseudo-beta mask - an absent residue bins its distance to the origin - the unit vector is AF2's (residue i's
+// frame, C on x and N in the xy plane, divided by sqrt(1e-6 + |v|^2), times both frame masks), and an UNK template
+// residue reads its geometry through ALA's slots. Float32 throughout, as the reference computes it. `t` null: an empty
+// slot (no atoms), whose rows are the restype columns of `aatype` alone.
+inline FusedRows hf3Rows(const TemplateSlot* t, const std::vector<int>& aatype, const std::vector<float>& asymMask, int tokens) {
+  auto cb = std::make_shared<std::vector<float>>((size_t)tokens * 3, 0.f), cbMask = std::make_shared<std::vector<float>>(tokens, 0.f);
+  auto ca = std::make_shared<std::vector<float>>((size_t)tokens * 3, 0.f), rot = std::make_shared<std::vector<float>>((size_t)tokens * 9, 0.f);
+  auto frameMask = std::make_shared<std::vector<float>>(tokens, 0.f);
+  if (t) {
+    for (int token = 0; token < tokens; ++token) {
+      int geo = aatype[token] == 20 ? 0 : aatype[token];
+      auto pos = [&](int slot, int axis) { return t->atomPositions[((size_t)token * NUM_DENSE + slot) * 3 + axis]; };
+      auto msk = [&](int slot) { return t->atomMask[(size_t)token * NUM_DENSE + slot]; };
+      int pb = pseudoBetaSlot(geo);
+      for (int x = 0; x < 3; ++x) (*cb)[token * 3 + x] = pos(pb, x);
+      (*cbMask)[token] = msk(pb) > 0 ? 1.f : 0.f;
+      auto bb = backboneSlots(geo);                       // [C, CA, N]
+      (*frameMask)[token] = msk(bb[0]) * msk(bb[1]) * msk(bb[2]);
+      float v1[3], v2[3];
+      for (int x = 0; x < 3; ++x) { v1[x] = pos(bb[0], x) - pos(bb[1], x); v2[x] = pos(bb[2], x) - pos(bb[1], x); (*ca)[token * 3 + x] = pos(bb[1], x); }
+      float n1 = std::sqrt(v1[0] * v1[0] + v1[1] * v1[1] + v1[2] * v1[2] + 1e-20f);
+      float e1[3] = {v1[0] / n1, v1[1] / n1, v1[2] / n1};
+      float dot = e1[0] * v2[0] + e1[1] * v2[1] + e1[2] * v2[2];
+      float u2[3] = {v2[0] - e1[0] * dot, v2[1] - e1[1] * dot, v2[2] - e1[2] * dot};
+      float n2 = std::sqrt(u2[0] * u2[0] + u2[1] * u2[1] + u2[2] * u2[2] + 1e-20f);
+      float e2[3] = {u2[0] / n2, u2[1] / n2, u2[2] / n2};
+      float e3[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+      for (int d = 0; d < 3; ++d) { (*rot)[token * 9 + d * 3] = e1[d]; (*rot)[token * 9 + d * 3 + 1] = e2[d]; (*rot)[token * 9 + d * 3 + 2] = e3[d]; }
+    }
+  }
+  auto lower = std::make_shared<std::vector<float>>(39);
+  for (int k = 0; k < 39; ++k) { float e = (float)(3.25 + (50.75 - 3.25) * k / 38.0); (*lower)[k] = e * e; }
+  auto types = std::make_shared<std::vector<int>>(aatype);
+  const bool real = t != nullptr;
+  FusedRows r;
+  r.width = 108; r.tokens = tokens;
+  r.fill = [=, &asymMask](int i, int j, std::vector<float>& row) {
+    size_t pair = (size_t)i * tokens + j;
+    float asym = asymMask[pair];
+    if (real) {
+      float d2 = 0;
+      for (int x = 0; x < 3; ++x) { float d = (*cb)[i * 3 + x] - (*cb)[j * 3 + x]; d2 += d * d; }
+      for (int k = 0; k < 39; ++k) {
+        float hi = k + 1 < 39 ? (*lower)[k + 1] : 1e8f;
+        if (d2 > (*lower)[k] && d2 < hi) row[k] = asym;
+      }
+      float fr = (*frameMask)[i] * (*frameMask)[j];
+      float diff[3], v[3];
+      for (int x = 0; x < 3; ++x) diff[x] = (*ca)[j * 3 + x] - (*ca)[i * 3 + x];
+      for (int k = 0; k < 3; ++k) {
+        v[k] = 0;
+        for (int d = 0; d < 3; ++d) v[k] += (*rot)[i * 9 + d * 3 + k] * diff[d];
+      }
+      float norm = std::sqrt(1e-6f + v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+      row[39] = fr * asym;
+      for (int k = 0; k < 3; ++k) row[40 + k] = v[k] / norm * fr * asym;
+      row[43] = (*cbMask)[i] * (*cbMask)[j] * asym;
+    }
+    int ti = (*types)[i], tj = (*types)[j];
+    if (tj >= 0 && tj < 32) row[44 + tj] = 1;
+    if (ti >= 0 && ti < 32) row[76 + ti] = 1;
+  };
+  return r;
+}
+
 inline void compactSparseRows(std::vector<int>& idx, std::vector<float>& val, size_t rows, int maxNz, int K) {
   if (K < maxNz) {
     int* ip = idx.data();

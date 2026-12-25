@@ -21,6 +21,8 @@
 //   openbind0   OpenFold3 0.5.0, of3_all_atom model_config.py: num_recycles 3 (model.py runs it + 1: 4 passes),
 //               no_full_rollout_samples 5, no_full_rollout_steps 200
 //   openfold3   OpenFold3 0.4.5 (preview-2), the same of3_all_atom model_config.py settings: 4 passes, 5 samples, 200 steps
+//   helixfold3  PaddleHelix HelixFold3, config.py num_recycle 9 (range(1 + num_recycle): 10 passes, --recycles=9 here),
+//               colabfold-jax's 5 samples and 200 steps
 // Every family cf-af3 folds has a row; one added without a row is refused, never handed another model's settings
 #pragma once
 #include <string>
@@ -35,7 +37,8 @@ inline bool nativeRunSettings(const std::string& dialect, RunDefaults& d) {
                                {"protenix2", {9, 5, 200}}, {"protenix1", {9, 5, 200}}, {"opendde", {9, 5, 200}},
                                {"opendde_v2", {9, 5, 200}}, {"helico", {9, 5, 200}}, {"mol1", {19, 5, 200}},
                                {"intellifold2", {10, 5, 200}}, {"rosettafold3", {9, 5, 50}}, {"openbind0", {3, 5, 200}},
-                               {"openfold3", {3, 5, 200}} };
+                               {"openfold3", {3, 5, 200}},
+                               {"helixfold3", {9, 5, 200}} };
   for (const Row& r : table) if (dialect == r.name) { d = r.d; return true; }
   return false;
 }
@@ -60,5 +63,5 @@ inline bool af2RunSettings(const std::string& model, Af2RunDefaults& d) {
   return false;
 }
 
-inline const char* nativeRunFamilies() { return "alphafold3, boltz2, chai1, protenix2, opendde, opendde_v2, helico, mol1, intellifold2, rosettafold3, openbind0, openfold3"; }
+inline const char* nativeRunFamilies() { return "alphafold3, boltz2, chai1, protenix2, protenix1, opendde, opendde_v2, helico, mol1, intellifold2, rosettafold3, openbind0, openfold3, helixfold3"; }
 }  // namespace lf

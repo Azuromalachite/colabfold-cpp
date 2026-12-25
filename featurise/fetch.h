@@ -100,6 +100,11 @@ inline const std::vector<BlobEntry>& blobTable() {
     {"opendde_v2", "opendde/opendde_v2.int8.bin.zst", opendde2Dn},
     // Helico (Open-Athena, Apache-2.0): int8 at the commit that published it (af3-any-model converters/helico.py)
     {"helico", "helico/helico.int8.bin.zst", "033ef45e33bfad72476e240ece6a8c78630399bb"},
+    // HelixFold3 (Baidu PaddleHelix, the 2025-07-14 weights; colabfold-jax converters/helixfold3.py). NON-COMMERCIAL:
+    // HelixFold3's code and weights are licensed for non-commercial use only, under Attribution-NonCommercial-ShareAlike
+    // terms that also forbid incorporating it into unauthorised automated systems (screening or design workflows) -
+    // https://github.com/PaddlePaddle/PaddleHelix/tree/dev/apps/protein_folding/helixfold3 (said again on fetching it)
+    {"helixfold3", "helixfold3/helixfold3.int8.bin.zst", "6174971c32c33c5b33ae57cc1d7b1a623b663854"},
     // Mol-1 (Molence Bio, Apache-2.0)
     {"mol1", "mol1/mol1.int8.bin.zst", mol1Dn},
     {"esm2", "lm/esm2.bin.zst", r2},                // (chai-1's ESM2 3B: int8 as published, its only form)
@@ -259,6 +264,10 @@ inline std::string blob(const std::string& root, const std::string& name) {
   if (current()) return dest;
   if (name == "af3" && !acceptedAf3Terms())
     throw std::runtime_error("AlphaFold 3's parameters need its terms accepted first: pass --accept-model-terms=alphafold3");
+  if (name == "helixfold3")
+    std::cerr << "HelixFold3: its code and weights are licensed for non-commercial use only (Attribution-NonCommercial-"
+                 "ShareAlike), and its terms forbid incorporating it into unauthorised automated systems (screening or "
+                 "design workflows): https://github.com/PaddlePaddle/PaddleHelix/tree/dev/apps/protein_folding/helixfold3\n";
   makeDirs(dest);
   Lock lock(dest);
   if (current()) return dest;
@@ -363,11 +372,11 @@ inline std::string ccd(const std::string& root) {
 // float32 blobs with its ESM-C 6B, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
-  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico"};
+  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico", "helixfold3"};
   return m;
 }
 inline std::string modelNames() {
-  return "af3, boltz2, chai1, protenix2, protenix1, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico (af3); model_1_ptm ... model_5_ptm, "
+  return "af3, boltz2, chai1, protenix2, protenix1, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico, helixfold3 (af3); model_1_ptm ... model_5_ptm, "
          "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2, ef2.1-fast, ef2.1 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)

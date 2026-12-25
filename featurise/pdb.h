@@ -252,4 +252,36 @@ inline std::string pdbTemplateText(const Batch& b, const std::vector<DeclaredBon
   return pdbText(b, slots, links, ids);
 }
 
+// helixfold3's written atoms: of a template.pdb's polymer (ATOM) records, an OXT only at its chain's last residue and an
+// OP3 only at its first (colabfold-jax confidences.helixfold3_written_atoms: res_id min / max over the chain's polymer atoms)
+inline std::string hf3WrittenAtoms(const std::string& pdb) {
+  std::vector<std::string> lines;
+  for (size_t at = 0; at < pdb.size();) {
+    size_t e = pdb.find('\n', at);
+    if (e == std::string::npos) e = pdb.size();
+    lines.push_back(pdb.substr(at, e - at));
+    at = e + 1;
+  }
+  std::map<char, std::pair<int, int>> range;           // chain -> (first, last) polymer residue number
+  auto residue = [](const std::string& l) { return std::stoi(l.substr(22, 4)); };
+  for (auto& l : lines)
+    if (l.size() >= 27 && l.compare(0, 6, "ATOM  ") == 0) {
+      auto it = range.find(l[21]);
+      const int r = residue(l);
+      if (it == range.end()) range[l[21]] = {r, r};
+      else { it->second.first = std::min(it->second.first, r); it->second.second = std::max(it->second.second, r); }
+    }
+  std::string out;
+  for (auto& l : lines) {
+    if (l.size() >= 27 && l.compare(0, 6, "ATOM  ") == 0) {
+      const std::string name = l.substr(12, 4);
+      const auto& rg = range[l[21]];
+      if ((name == " OXT" && residue(l) != rg.second) || (name == " OP3" && residue(l) != rg.first)) continue;
+    }
+    if (!out.empty() || !l.empty()) out += l + "\n";
+  }
+  while (out.size() >= 2 && out[out.size() - 1] == '\n' && out[out.size() - 2] == '\n') out.pop_back();
+  return out;
+}
+
 }  // namespace lf

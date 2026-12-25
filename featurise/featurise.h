@@ -87,6 +87,7 @@ struct FeaturiseOptions {
   bool protenixConformers = false;                // protenix2, mol1, opendde: on Protenix's CCD-cache conformers
   bool ccdIdealConformers = false;                // helico: a standard residue on its CCD entry's ideal coordinates
   bool boltz2ConformerSets = false;               // boltz2: each residue drawn from Boltz-2's ten stored (conformerSeed)
+  bool helixfold3Conformers = false, hf3Features = false;   // helixfold3: its conformers; its names, DNA row and profile             // helixfold3: on PaddleHelix's CCD frames, as-is
   bool intellifold2Conformers = false;            // intellifold2: on its CCD cache's Computed conformer, uncentred
   bool esmfold2Conformers = false;                // esmfold2: on biohub's ccd.pkl Computed conformer, as-is
   int translateConformers = 0; double conformerSeed = 0;   // 0 none, 1 Protenix U(-1, 1), 2 AF3 N(0, 1) (tables.h)
@@ -112,7 +113,8 @@ struct FeaturiseOptions {
   // RF3's training (atomworks' RandomAtomizeResidues; train-rf3 through af3-featurise --atomize)
   std::vector<std::pair<int, int>> atomize;
   bool modifiedTerminalLast = false;              // esmfold2: a modified residue keeps its leaving atoms only as the chain's last
-  int terminalAtoms = 0;                         // 0 the AF3 rule, 1 none (false), 2 a nucleotide's only ("nucleic"), 3 a protein's only ("protein")
+  int terminalAtoms = 0;                         // 0 the AF3 rule, 1 none (false), 2 a nucleotide's only ("nucleic"), 3 a protein's only ("protein"),
+                                                 // 4 every residue keeps its own ("all": helixfold3, OXT and OP3 throughout)
   bool duplicateQueryRow = false, msaCoversNucleic = false;
   bool queryOnce = false;                         // dedupeSelfMsa true: an MSA that is all the query, one row (featurise.js)
   bool nativeNonproteinMsa = false;               // opendde, protenix: a ligand UNK in the MSA and profile, a nucleic chain's gap rows its query
@@ -750,7 +752,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       char parent = r.modified && !o.typedQueryRow ? parentLetter(r.modification.parent, kinds[ci]) : 0;
       r.code = parent ? parent : chain[at];
       const bool keepTerminal = o.terminalAtoms == 0 || o.terminalAtoms == (protein ? 3 : 2);
-      r.terminal = keepTerminal && !dropsTerminal && (protein ? at == (int)chain.size() - 1 : at == 0);
+      r.terminal = o.terminalAtoms == 4 ? !r.modified
+                 : keepTerminal && !dropsTerminal && (protein ? at == (int)chain.size() - 1 : at == 0);
       r.tokens = !r.modified || o.modifiedAsOneToken ? 1 : (int)r.modification.atoms.size();
       residues.push_back(std::move(r));
       chainOfResidue.push_back(ci);
@@ -1796,6 +1799,59 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       b.msa.resize(tokens); b.msaMask.resize(tokens); b.deletionMatrix.resize(tokens);
     }
   }
+  // helixfold3 (colabfold-jax model_features.py _hf3_features, _hf3_profile): an atom token's name characters blank
+  // (pipeline_aa_utils fills them for standard residues only); a DNA token's query row its restype; the profile of a
+  // protein or RNA token the class frequencies over every live row of the merged MSA, a DNA or ligand token's the gap
+  // (the names the structure is WRITTEN with keep them: helixfold3 writes a ligand's atoms named, C1 O1 ..., where its
+  // model input carries none)
+  std::vector<int> hf3WrittenNames;
+  if (o.hf3Features) {
+    hf3WrittenNames = b.refAtomNameChars;
+    for (int t = 0; t < tokens; ++t) {
+      int live = 0;
+      for (int k = 0; k < DENSE; ++k) live += b.refMask[(size_t)t * DENSE + k] > 0;
+      if (live == 1) std::fill(b.refAtomNameChars.begin() + (size_t)t * DENSE * 4, b.refAtomNameChars.begin() + (size_t)(t + 1) * DENSE * 4, 0);
+    }
+    auto kindOf = [&](int t) -> std::string {
+      if (t >= polymerTokens || b.residueOfToken[t] < 0) return "ligand";
+      return residues[b.residueOfToken[t]].kind;
+    };
+    // the query once (colabfold-jax _dedupe_query_row): AF3's paired and unpaired blocks both begin with it, so the
+    // second row goes when it is the query again on every column that is not a modified residue
+    if (sequences >= 2) {
+      bool same = true;
+      for (int t = 0; t < tokens && same; ++t) {
+        if (t < polymerTokens && b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) continue;
+        if (b.msaMask[t] > 0 && b.msaMask[(size_t)tokens + t] > 0) same = b.msa[t] == b.msa[(size_t)tokens + t];
+      }
+      if (same) {
+        b.msa.erase(b.msa.begin() + tokens, b.msa.begin() + 2 * (size_t)tokens);
+        b.msaMask.erase(b.msaMask.begin() + tokens, b.msaMask.begin() + 2 * (size_t)tokens);
+        b.deletionMatrix.erase(b.deletionMatrix.begin() + tokens, b.deletionMatrix.begin() + 2 * (size_t)tokens);
+        sequences -= 1; b.sequences = sequences;
+      }
+    }
+    for (int t = 0; t < tokens; ++t) if (kindOf(t) == "dna") b.msa[t] = (int8_t)b.aatype[t];
+    std::vector<int> liveRows;
+    for (int row = 0; row < sequences; ++row) {
+      bool any = false;
+      for (int t = 0; t < tokens && !any; ++t) any = b.msaMask[(size_t)row * tokens + t] > 0;
+      if (any) liveRows.push_back(row);
+    }
+    const double depth = std::max<size_t>(liveRows.size(), 1);
+    for (int t = 0; t < tokens; ++t) {
+      float* p = &b.profile[(size_t)t * RESTYPES];
+      std::fill(p, p + RESTYPES, 0.f);
+      const std::string kind = kindOf(t);
+      if (kind != "protein" && kind != "rna") { p[MSA_GAP] = 1; continue; }
+      std::vector<int> counts(RESTYPES, 0);
+      for (int row : liveRows) {
+        int code = b.msa[(size_t)row * tokens + t];
+        if (code >= 0 && code < RESTYPES) ++counts[code];
+      }
+      for (int k = 0; k < RESTYPES; ++k) if (counts[k]) p[k] = (float)((double)counts[k] / depth);
+    }
+  }
   // the predicted-atom mask: the reference's, but for chai1's unplaced leaving groups (featurise.js unresolvedMask)
   b.predDenseAtomMask = b.refMask;
   if (o.unresolvedLeavingAtoms) {
@@ -1807,7 +1863,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     }
   }
 
-  b.displayAtomNameChars = b.refAtomNameChars;
+  b.displayAtomNameChars = o.hf3Features ? hf3WrittenNames : b.refAtomNameChars;
   if (o.atomizedElementNames) {
     auto restore = [&](int base, const std::vector<CompAtom>& atoms) {
       for (size_t at = 0; at < atoms.size(); ++at) writeAtomName(b.displayAtomNameChars, (base + (int)at) * DENSE, atoms[at].name, atoms[at].element, false);
@@ -1880,6 +1936,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     }
   }
   if (o.intellifold2Conformers) for (int t = 0; t < tokens; ++t) overrideConformer(t, intellifold2Conformers());
+  if (o.helixfold3Conformers) for (int t = 0; t < tokens; ++t) overrideConformer(t, helixfold3Conformers());
   if (o.esmfold2Conformers) {   // (esmfold2: biohub's ccd.pkl, as-is - a ligand it lists too, one atom a token)
     for (int t = 0; t < tokens; ++t) overrideConformer(t, esmfold2Conformers());
     for (auto& span : b.ligandSpans) {

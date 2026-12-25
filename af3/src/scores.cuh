@@ -257,7 +257,10 @@ inline const FoldAtoms& foldAtoms() {
 // ranking_score = 0.8 iptm + 0.2 ptm + 0.5 * disorder(= 0) - 100 has_clash, calculate_iptm 0 for one chain, the same
 // af3_clash; with AF3's +0.5 x disorder its near-tied samples were ranked by disorder alone)
 inline bool protenixScores() { return M.flag("trunk.dialect.protenixScores") || M.flag("trunk.dialect.structuralTokens"); }
-inline double familyIptm(double iptm) { return protenixScores() && std::isnan(iptm) ? 0.0 : iptm; }
+// helixfold3's (helixfold/model/utils.py, colabfold-jax model.py): ipTM 0 without an interface, the chain-pair clash
+// test below, and its ranking_confidence 0.8 ipTM + 0.2 pTM - has_clash (no disorder term, a clash costs 1)
+inline bool hf3Scores() { return M.flag("confidence.hf3"); }
+inline double familyIptm(double iptm) { return (protenixScores() || hf3Scores()) && std::isnan(iptm) ? 0.0 : iptm; }
 // Protenix's clash test (af3-any-model has_clash_helixfold3, HelixFold3's get_has_clash): over polymer atoms only, a
 // pair of chains clashes when more than 100 atom PAIRS sit closer than 1.1 A, or more than half the smaller chain's
 // atom count; one polymer chain never clashes
@@ -309,11 +312,12 @@ inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::v
 struct StructureScores { bool clash; double disordered; };
 inline StructureScores structureScores(const std::vector<float>& x) {
   const FoldAtoms& fa = foldAtoms();
-  return { protenixScores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClash(fa.atoms, fa.chains, x.data()),
+  return { protenixScores() || hf3Scores() ? hasClashChainPairs(fa.atoms, fa.chains, x.data()) : hasClash(fa.atoms, fa.chains, x.data()),
            fractionDisordered(fa.atoms, fa.chains, x.data()) };
 }
 inline double rankingScore(double ptm, double iptm, const StructureScores& s) {
   if (protenixScores()) return 0.8 * familyIptm(iptm) + 0.2 * ptm - 100.0 * (s.clash ? 1 : 0);
+  if (hf3Scores()) return 0.8 * familyIptm(iptm) + 0.2 * ptm - 1.0 * (s.clash ? 1 : 0);
   double base = std::isnan(iptm) ? ptm : 0.8 * iptm + 0.2 * ptm;
   return base + 0.5 * s.disordered - 100.0 * (s.clash ? 1 : 0);
 }
