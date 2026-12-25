@@ -1298,17 +1298,38 @@ inline const CcdFile& ccdFile(const std::string& path) {
   size_t pos = 0;
   auto recordHeader = [&](size_t i) {
     size_t e = i + 5;
-    while (e < f.size && f.data[e] != '\n' && f.data[e] != '\r' && f.data[e] != ' ') ++e;
+    while (e < f.size && !ccdIsSpace((unsigned char)f.data[e])) ++e;
     if (!last.empty()) f.at[last] = {lastAt, i};
     last.assign(f.data + i + 5, e - i - 5);
     lastAt = i;
     pos = e;
   };
-  if (f.size >= 5 && std::memcmp(f.data, "data_", 5) == 0) recordHeader(0);
+  bool inSemi = false;
+  if (f.size > 0 && f.data[0] == ';') {
+    inSemi = true;
+    pos = 1;
+  } else if (f.size >= 5 && std::memcmp(f.data, "data_", 5) == 0) {
+    recordHeader(0);
+  }
+  size_t nextSemi = sv.find("\n;", pos);
   while (pos < f.size) {
-    size_t found = sv.find("\ndata_", pos);
-    if (found == std::string_view::npos) break;
-    recordHeader(found + 1);
+    if (inSemi) {
+      if (nextSemi == std::string_view::npos) break;
+      pos = nextSemi + 2;
+      inSemi = false;
+      nextSemi = sv.find("\n;", pos);
+      continue;
+    }
+    const size_t nextData = sv.find("\ndata_", pos);
+    if (nextData == std::string_view::npos) break;
+    if (nextSemi != std::string_view::npos && nextSemi < nextData) {
+      inSemi = true;
+      pos = nextSemi + 2;
+      nextSemi = sv.find("\n;", pos);
+      continue;
+    }
+    recordHeader(nextData + 1);
+    if (nextSemi != std::string_view::npos && nextSemi < pos) nextSemi = sv.find("\n;", pos);
   }
   if (!last.empty()) f.at[last] = {lastAt, f.size};
   if (f.at.empty()) {
