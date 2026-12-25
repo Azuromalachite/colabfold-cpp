@@ -17,10 +17,12 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <string_view>
@@ -208,14 +210,9 @@ struct CompactMsa {
   bool msaInRange = true;        // true iff every entry in msa is in [0, RESTYPES)
 };
 
-inline CompactMsa parseCompactEntity(std::string_view paired, std::string_view unpaired,
-                                     std::string_view sequence, bool rna) {
-  std::vector<RecSlice> kept;
-  kept.reserve(10000);
-  bool hadPaired = false;
-  if (!paired.empty()) scanA3mRecords(paired, true, 10000, kept, hadPaired);
-  if (!unpaired.empty() && kept.size() < 10000) scanA3mRecords(unpaired, false, 10000, kept, hadPaired);
-
+inline CompactMsa parseCompactEntityFromKept(std::string_view paired, std::string_view unpaired,
+                                             std::string_view sequence, bool rna,
+                                             const std::vector<RecSlice>& kept) {
   const auto& pLut = protLut();
   const auto& tLut = rna ? rnaLut() : pLut;
 
@@ -255,6 +252,32 @@ inline CompactMsa parseCompactEntity(std::string_view paired, std::string_view u
     const size_t total = (size_t)rows * (size_t)curW;
     m.msa.reset(new int8_t[total]);
     m.ins.reset(new uint8_t[total]);
+  }
+
+  // Speculative parallel decode for large uniform-width alignments; falls back to sequential widening on overflow.
+  if (curW > 0 && rows >= 256 && (size_t)rows * (size_t)curW >= (size_t)131072) {
+    std::atomic<bool> overflow{false};
+    detail::parallelFor((size_t)rows, 128, [&](size_t lo, size_t hi, size_t) {
+      for (size_t ru = lo; ru < hi; ++ru) {
+        if (overflow.load(std::memory_order_relaxed)) return;
+        auto [sr, er] = slicePtrs((int)ru);
+        int col = 0;
+        int8_t* mRow = m.msa.get() + ru * (size_t)curW;
+        uint8_t* iRow = m.ins.get() + ru * (size_t)curW;
+        if (!parseRowInto(sr, er, pLut, tLut, mRow, iRow, curW, col)) {
+          overflow.store(true, std::memory_order_relaxed);
+          return;
+        }
+        if (col < curW) {
+          std::memset(mRow + col, MSA_GAP, (size_t)(curW - col));
+          std::memset(iRow + col, 0, (size_t)(curW - col));
+        }
+      }
+    });
+    if (!overflow.load(std::memory_order_relaxed)) {
+      m.width = curW;
+      return m;
+    }
   }
 
   for (int r = 0; r < rows; ++r) {
@@ -306,6 +329,16 @@ inline CompactMsa parseCompactEntity(std::string_view paired, std::string_view u
   }
   m.width = curW;
   return m;
+}
+
+inline CompactMsa parseCompactEntity(std::string_view paired, std::string_view unpaired,
+                                     std::string_view sequence, bool rna) {
+  std::vector<RecSlice> kept;
+  kept.reserve(10000);
+  bool hadPaired = false;
+  if (!paired.empty()) scanA3mRecords(paired, true, 10000, kept, hadPaired);
+  if (!unpaired.empty() && kept.size() < 10000) scanA3mRecords(unpaired, false, 10000, kept, hadPaired);
+  return parseCompactEntityFromKept(paired, unpaired, sequence, rna, kept);
 }
 
 template <class SimFn>
@@ -1022,6 +1055,9 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   std::vector<EntKey> keys;
   std::vector<rf3_detail::CompactMsa> entities;
   std::vector<std::pair<int, int>> chainEntity;       // fold chain -> entity (ascending c)
+  struct EntitySpec { std::string_view paired, unpaired, seq; bool rna; };
+  std::vector<EntitySpec> entitySpecs;
+  size_t totalSpecBytes = 0;
   static const std::string_view kProtein("protein"), kRna("rna"), kEmpty;
   bool allSixDigit = true;
   for (size_t c = 0; c < sequences.size(); ++c) {
@@ -1040,13 +1076,36 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     }
     if (eIdx < 0) {
       keys.push_back(key);
-      entities.push_back(rf3_detail::parseCompactEntity(pp, up, sequences[c], kind == kRna));
-      if (!entities.back().sixDigitFast) allSixDigit = false;
-      eIdx = (int)entities.size() - 1;
+      entitySpecs.push_back({pp, up, sequences[c], kind == kRna});
+      totalSpecBytes += pp.size() + up.size();
+      eIdx = (int)entitySpecs.size() - 1;
     }
     chainEntity.push_back({(int)c, eIdx});
   }
-  if (entities.empty()) return false;
+  if (entitySpecs.empty()) return false;
+  const size_t nEnt = entitySpecs.size();
+  std::vector<std::vector<rf3_detail::RecSlice>> entityKept(nEnt);
+  auto scanOneEntity = [&](size_t ei) {
+    auto& kept = entityKept[ei];
+    kept.reserve(10000);
+    bool hadPaired = false;
+    const auto& sp = entitySpecs[ei];
+    if (!sp.paired.empty()) rf3_detail::scanA3mRecords(sp.paired, true, 10000, kept, hadPaired);
+    if (!sp.unpaired.empty() && kept.size() < 10000) rf3_detail::scanA3mRecords(sp.unpaired, false, 10000, kept, hadPaired);
+  };
+  if (nEnt >= 2 && totalSpecBytes >= (size_t)262144) {
+    detail::parallelFor(nEnt, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t ei = lo; ei < hi; ++ei) scanOneEntity(ei);
+    });
+  } else {
+    for (size_t ei = 0; ei < nEnt; ++ei) scanOneEntity(ei);
+  }
+  entities.reserve(nEnt);
+  for (size_t ei = 0; ei < nEnt; ++ei) {
+    const auto& sp = entitySpecs[ei];
+    entities.push_back(rf3_detail::parseCompactEntityFromKept(sp.paired, sp.unpaired, sp.seq, sp.rna, entityKept[ei]));
+    if (!entities.back().sixDigitFast) allSixDigit = false;
+  }
 
   const bool singleEntity = (entities.size() == 1);
   rf3_detail::JoinIndexResult plan;
@@ -1076,9 +1135,6 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
 
   b.sequences = rows;
   const size_t totalCells = (size_t)rows * (size_t)T;
-  b.msa.assign(totalCells, MSA_GAP);
-  b.deletionMatrix.assign(totalCells, 0);
-  b.msaPaired.assign(totalCells, 0);
 
   // the profile and the insertion mean over the unpadded cells (row-major accumulation for cache locality;
   // m.ins is already clipped to [0, 255] in rf3EntityMsa, so b.deletionMatrix holds exact insertion counts)
@@ -1093,20 +1149,39 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   bool allMaskOn = true;
   for (int t = 0; t < T; ++t) {
     const int8_t qv = query[(size_t)t];
-    b.msa[(size_t)t] = qv;
-    b.msaPaired[(size_t)t] = 1;
     if (!(b.seqMask[(size_t)t] > 0)) allMaskOn = false;
     liveCounts[(size_t)t] = 1;
     counts[(size_t)t * RESTYPES + clampRestype((int)qv)] = 1;
   }
-  if (allMaskOn) {
-    b.msaMask.assign(totalCells, 1);
-  } else {
-    b.msaMask.resize(totalCells);
-    for (int t = 0; t < T; ++t) b.msaMask[(size_t)t] = b.seqMask[(size_t)t] > 0 ? 1 : 0;
-    for (int r = 1; r < rows; ++r) {
-      std::memcpy(b.msaMask.data() + (size_t)r * (size_t)T, b.msaMask.data(), (size_t)T);
+  auto initMask = [&]() {
+    if (allMaskOn) {
+      b.msaMask.assign(totalCells, 1);
+    } else {
+      b.msaMask.resize(totalCells);
+      for (int t = 0; t < T; ++t) b.msaMask[(size_t)t] = b.seqMask[(size_t)t] > 0 ? 1 : 0;
+      for (int r = 1; r < rows; ++r) {
+        std::memcpy(b.msaMask.data() + (size_t)r * (size_t)T, b.msaMask.data(), (size_t)T);
+      }
     }
+  };
+  if (totalCells >= (size_t)262144) {
+    detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) b.msaPaired.assign(totalCells, 0);
+        else if (k == 1) b.msa.assign(totalCells, MSA_GAP);
+        else if (k == 2) b.deletionMatrix.assign(totalCells, 0);
+        else initMask();
+      }
+    });
+  } else {
+    b.msa.assign(totalCells, MSA_GAP);
+    b.deletionMatrix.assign(totalCells, 0);
+    b.msaPaired.assign(totalCells, 0);
+    initMask();
+  }
+  for (int t = 0; t < T; ++t) {
+    b.msa[(size_t)t] = query[(size_t)t];
+    b.msaPaired[(size_t)t] = 1;
   }
 
   // (a fold chain's tokens by their ORIGINAL chain: rf3's asym_id ranks the units by their ids as text, so chain c is
@@ -1177,7 +1252,8 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
       else localDel64.assign((size_t)nSel, 0);
     }
 
-    auto scatterRow = [&](int r, int32_t srcRow, bool isPairedCell) {
+    auto scatterRowInto = [&](int r, int32_t srcRow, bool isPairedCell,
+                              int& dstLive, int* dstCounts, uint32_t* dstDel32, uint64_t* dstDel64) {
       if (srcRow < 0) return;  // padded row: b.msa=MSA_GAP, deletionMatrix=0, msaPaired=0 already
       const size_t rOff = (size_t)r * (size_t)T;
       const size_t mOff = (size_t)srcRow * (size_t)m.width;
@@ -1190,18 +1266,16 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
         std::memcpy(mDst + t0, mSrc + c0, (size_t)nSel);
         std::memcpy(dDst + t0, iSrc + c0, (size_t)nSel);
         if (pDst) std::fill(pDst + t0, pDst + t0 + nSel, 1);
-        if (needStats) {
-          ++liveRows;
+        if (dstCounts) {
+          ++dstLive;
           const int8_t* ms = mSrc + c0;
           const uint8_t* is = iSrc + c0;
           if (useDel32) {
-            uint32_t* dl = localDel32.data();
-            for (int i = 0; i < nSel; ++i) dl[i] += is[i];
+            for (int i = 0; i < nSel; ++i) dstDel32[i] += is[i];
           } else {
-            uint64_t* dl = localDel64.data();
-            for (int i = 0; i < nSel; ++i) dl[i] += is[i];
+            for (int i = 0; i < nSel; ++i) dstDel64[i] += is[i];
           }
-          int* lc = localCounts.data();
+          int* lc = dstCounts;
           if (inRange) {
             for (int i = 0; i < nSel; ++i, lc += RESTYPES) ++lc[(unsigned char)ms[i]];
           } else {
@@ -1209,7 +1283,7 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
           }
         }
       } else {
-        if (needStats) ++liveRows;
+        if (dstCounts) ++dstLive;
         for (int i = 0; i < nSel; ++i) {
           const int t = sel[(size_t)i];
           const int col = selCols[(size_t)i];
@@ -1218,26 +1292,82 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
           mDst[t] = mv;
           dDst[t] = dv;
           if (pDst) pDst[t] = 1;
-          if (needStats) {
-            if (useDel32) localDel32[(size_t)i] += dv;
-            else localDel64[(size_t)i] += dv;
-            ++localCounts[(size_t)i * RESTYPES + (inRange ? (int)(unsigned char)mv : clampRestype((int)mv))];
+          if (dstCounts) {
+            if (useDel32) dstDel32[(size_t)i] += dv;
+            else dstDel64[(size_t)i] += dv;
+            ++dstCounts[(size_t)i * RESTYPES + (inRange ? (int)(unsigned char)mv : clampRestype((int)mv))];
           }
         }
       }
     };
 
-    if (singleEntity) {
-      for (int r = 1; r < mRows; ++r) scatterRow(r, r, false);
+    const size_t pCount = (!singleEntity && nPaired > 1) ? (size_t)(nPaired - 1) : 0;
+    const size_t uCount = singleEntity ? (mRows > 1 ? (size_t)(mRows - 1) : 0) : plan.keep[(size_t)e].size();
+    const size_t totalWork = pCount + uCount;
+    if (totalWork >= 256 && totalWork * (size_t)nSel >= (size_t)131072) {
+      std::mutex mergeMu;
+      const auto* colIdxPtr = singleEntity ? nullptr : &plan.cols[(size_t)e];
+      const auto* keepEPtr = singleEntity ? nullptr : &plan.keep[(size_t)e];
+      detail::parallelFor(totalWork, 128, [&](size_t lo, size_t hi, size_t) {
+        std::vector<int> wCounts;
+        std::vector<uint32_t> wDel32;
+        std::vector<uint64_t> wDel64;
+        int* wc = nullptr;
+        uint32_t* wd32 = nullptr;
+        uint64_t* wd64 = nullptr;
+        if (needStats) {
+          wCounts.assign((size_t)nSel * RESTYPES, 0);
+          wc = wCounts.data();
+          if (useDel32) { wDel32.assign((size_t)nSel, 0); wd32 = wDel32.data(); }
+          else { wDel64.assign((size_t)nSel, 0); wd64 = wDel64.data(); }
+        }
+        int wl = 0;
+        if (singleEntity) {
+          for (size_t idx = lo; idx < hi; ++idx) {
+            const int r = 1 + (int)idx;
+            scatterRowInto(r, r, false, wl, wc, wd32, wd64);
+          }
+        } else {
+          const auto& colIdx = *colIdxPtr;
+          const auto& keepE = *keepEPtr;
+          const size_t pEnd = std::min(hi, pCount);
+          for (size_t idx = lo; idx < pEnd; ++idx) {
+            const int r = 1 + (int)idx;
+            scatterRowInto(r, colIdx[(size_t)plan.pairedRows[(size_t)r]], true, wl, wc, wd32, wd64);
+          }
+          for (size_t idx = std::max(lo, pCount); idx < hi; ++idx) {
+            const size_t j = idx - pCount;
+            const int r = nPaired + (int)j;
+            if (r >= 1) scatterRowInto(r, colIdx[(size_t)keepE[j]], false, wl, wc, wd32, wd64);
+          }
+        }
+        if (needStats) {
+          std::lock_guard<std::mutex> lk(mergeMu);
+          liveRows += wl;
+          for (size_t k = 0; k < localCounts.size(); ++k) localCounts[k] += wc[k];
+          if (useDel32) {
+            for (int i = 0; i < nSel; ++i) localDel32[(size_t)i] += wd32[i];
+          } else {
+            for (int i = 0; i < nSel; ++i) localDel64[(size_t)i] += wd64[i];
+          }
+        }
+      });
     } else {
-      const auto& colIdx = plan.cols[(size_t)e];
-      for (int r = 1; r < nPaired; ++r) {
-        scatterRow(r, colIdx[(size_t)plan.pairedRows[(size_t)r]], true);
-      }
-      const auto& keepE = plan.keep[(size_t)e];
-      for (size_t j = 0; j < keepE.size(); ++j) {
-        const int r = nPaired + (int)j;
-        if (r >= 1) scatterRow(r, colIdx[(size_t)keepE[j]], false);
+      int* lcPtr = needStats ? localCounts.data() : nullptr;
+      uint32_t* ld32Ptr = (needStats && useDel32) ? localDel32.data() : nullptr;
+      uint64_t* ld64Ptr = (needStats && !useDel32) ? localDel64.data() : nullptr;
+      if (singleEntity) {
+        for (int r = 1; r < mRows; ++r) scatterRowInto(r, r, false, liveRows, lcPtr, ld32Ptr, ld64Ptr);
+      } else {
+        const auto& colIdx = plan.cols[(size_t)e];
+        for (int r = 1; r < nPaired; ++r) {
+          scatterRowInto(r, colIdx[(size_t)plan.pairedRows[(size_t)r]], true, liveRows, lcPtr, ld32Ptr, ld64Ptr);
+        }
+        const auto& keepE = plan.keep[(size_t)e];
+        for (size_t j = 0; j < keepE.size(); ++j) {
+          const int r = nPaired + (int)j;
+          if (r >= 1) scatterRowInto(r, colIdx[(size_t)keepE[j]], false, liveRows, lcPtr, ld32Ptr, ld64Ptr);
+        }
       }
     }
 

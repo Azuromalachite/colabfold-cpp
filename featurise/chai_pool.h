@@ -20,6 +20,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -142,9 +143,8 @@ struct FlatByteRowSet {
     mask = cap - 1;
   }
 
-  bool insert(int r) {
+  bool insertWithHash(int r, uint64_t h) {
     const uint8_t* p = width ? (base + (size_t)r * width) : nullptr;
-    const uint64_t h = hashBytes(p, width);
     size_t idx = (size_t)h & mask;
     while (slots[idx].row >= 0) {
       if (slots[idx].hash == h) {
@@ -155,6 +155,11 @@ struct FlatByteRowSet {
     }
     slots[idx] = {h, r};
     return true;
+  }
+
+  bool insert(int r) {
+    const uint8_t* p = width ? (base + (size_t)r * width) : nullptr;
+    return insertWithHash(r, hashBytes(p, width));
   }
 };
 
@@ -819,14 +824,25 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
       for (int r = 1; r < d; ++r) {
         const int k = keyAt(c, r);
         if (k < 0) continue;
-        int edits = 0;
-        if (w > 0) {
-          const uint8_t* rRow = tokPtrs[c] + (size_t)r * w;
-          for (int col = 0; col < w; ++col) edits += (rRow[col] != qRow[col]);
-        }
         const size_t p = cur[(size_t)k]++;
         rowList[p] = r;
-        editsBuf[p] = edits;
+      }
+      if (w == 0) {
+        std::fill(editsBuf.begin(), editsBuf.end(), 0);
+      } else {
+        auto computeEdits = [&](size_t lo, size_t hi, size_t) {
+          const uint8_t* base = tokPtrs[c];
+          for (size_t p = lo; p < hi; ++p) {
+            const uint8_t* rRow = base + (size_t)rowList[p] * (size_t)w;
+            int edits = 0;
+            for (int col = 0; col < w; ++col) edits += (rRow[col] != qRow[col]);
+            editsBuf[p] = edits;
+          }
+        };
+        if (totalEntries * (size_t)w >= (size_t)262144 && totalEntries >= 256)
+          detail::parallelFor(totalEntries, 256, computeEdits);
+        else
+          computeEdits(0, totalEntries, 0);
       }
       for (size_t k = 0; k < nKeys; ++k) {
         const size_t s = off[k], e = off[k + 1];
@@ -977,32 +993,37 @@ inline void chaiJoinIntoBatch(Batch& b,
   // Scatter uint8_t tokens directly into b.msa for in-place deduplication (zero extra tok buffer copy!).
   const size_t fullCells = (size_t)depth * (size_t)tokens;
   b.msa.resize(fullCells);
-  if (fullCells > 0) std::memset(b.msa.data(), PAD, fullCells);
   uint8_t* msaU8 = reinterpret_cast<uint8_t*>(b.msa.data());
-  for (size_t c = 0; c < nChains; ++c) {
-    const ChaiCompactContext& m = chains[c];
-    if (m.width == 0) continue;
-    const int* tokMap = tokenOf[c].data();
-    const size_t nRows = rows[c].size();
-    const uint8_t* srcBase = m.tokens.get();
-    if (isContig[c]) {
-      const int dst0 = tokMap[0];
-      const size_t w = (size_t)m.width;
-      for (size_t i = 0; i < nRows; ++i) {
-        const int r = rows[c][i];
-        if (r < 0) continue;
-        std::memcpy(msaU8 + i * (size_t)tokens + (size_t)dst0,
-                    srcBase + (size_t)r * w, w);
+  if (fullCells > 0) {
+    auto scatterMsaRows = [&](size_t lo, size_t hi, size_t) {
+      if (!allCoveredOnce) {
+        std::memset(msaU8 + lo * (size_t)tokens, PAD, (hi - lo) * (size_t)tokens);
       }
-    } else {
-      for (size_t i = 0; i < nRows; ++i) {
-        const int r = rows[c][i];
-        if (r < 0) continue;
+      for (size_t i = lo; i < hi; ++i) {
         uint8_t* dst = msaU8 + i * (size_t)tokens;
-        const uint8_t* src = srcBase + (size_t)r * (size_t)m.width;
-        for (int k = 0; k < m.width; ++k) dst[tokMap[k]] = src[k];
+        for (size_t c = 0; c < nChains; ++c) {
+          const ChaiCompactContext& m = chains[c];
+          if (m.width == 0) continue;
+          const int* tokMap = tokenOf[c].data();
+          const int r = (i < rows[c].size()) ? rows[c][i] : -1;
+          const size_t w = (size_t)m.width;
+          if (r < 0) {
+            if (allCoveredOnce) {
+              if (isContig[c]) std::memset(dst + (size_t)tokMap[0], PAD, w);
+              else for (int k = 0; k < m.width; ++k) dst[tokMap[k]] = PAD;
+            }
+            continue;
+          }
+          const uint8_t* src = m.tokens.get() + (size_t)r * w;
+          if (isContig[c]) std::memcpy(dst + (size_t)tokMap[0], src, w);
+          else for (int k = 0; k < m.width; ++k) dst[tokMap[k]] = src[k];
+        }
       }
-    }
+    };
+    if (fullCells >= (size_t)262144 && depth >= 256)
+      detail::parallelFor((size_t)depth, 128, scatterMsaRows);
+    else
+      scatterMsaRows(0, (size_t)depth, 0);
   }
 
   // drop_duplicates over the joined tokens: the first of each, in order
@@ -1010,8 +1031,20 @@ inline void chaiJoinIntoBatch(Batch& b,
   distinct.init(msaU8, (size_t)tokens, (size_t)depth);
   std::vector<int> keptRows;
   keptRows.reserve((size_t)depth);
-  for (int r = 0; r < depth; ++r) {
-    if (distinct.insert(r)) keptRows.push_back(r);
+  if (fullCells >= (size_t)262144 && depth >= 256) {
+    std::vector<uint64_t> rowHashes((size_t)depth);
+    detail::parallelFor((size_t)depth, 128, [&](size_t lo, size_t hi, size_t) {
+      for (size_t r = lo; r < hi; ++r) {
+        rowHashes[r] = hashBytes(msaU8 + r * (size_t)tokens, (size_t)tokens);
+      }
+    });
+    for (int r = 0; r < depth; ++r) {
+      if (distinct.insertWithHash(r, rowHashes[(size_t)r])) keptRows.push_back(r);
+    }
+  } else {
+    for (int r = 0; r < depth; ++r) {
+      if (distinct.insert(r)) keptRows.push_back(r);
+    }
   }
 
   const int outDepth = (int)keptRows.size();
@@ -1033,15 +1066,37 @@ inline void chaiJoinIntoBatch(Batch& b,
 
   if (allCoveredOnce) {
     // Every token is owned by exactly one chain: skip full-matrix pre-fill and write each cell once, row-major.
-    b.msaMask.resize(totalCells);
-    b.deletionMatrix.resize(totalCells);
-    b.msaSource.resize(totalCells);
-    b.msaPaired.resize(totalCells);
+    if (totalCells >= (size_t)262144) {
+      detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) b.msaSource.resize(totalCells);
+          else if (k == 1) b.msaPaired.resize(totalCells);
+          else if (k == 2) b.msaMask.resize(totalCells);
+          else b.deletionMatrix.resize(totalCells);
+        }
+      });
+    } else {
+      b.msaMask.resize(totalCells);
+      b.deletionMatrix.resize(totalCells);
+      b.msaSource.resize(totalCells);
+      b.msaPaired.resize(totalCells);
+    }
   } else {
-    b.msaMask.assign(totalCells, 0);
-    b.deletionMatrix.assign(totalCells, 0);
-    b.msaSource.assign(totalCells, 4);
-    b.msaPaired.assign(totalCells, 0);
+    if (totalCells >= (size_t)262144) {
+      detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) b.msaSource.assign(totalCells, 4);
+          else if (k == 1) b.msaPaired.assign(totalCells, 0);
+          else if (k == 2) b.msaMask.assign(totalCells, 0);
+          else b.deletionMatrix.assign(totalCells, 0);
+        }
+      });
+    } else {
+      b.msaMask.assign(totalCells, 0);
+      b.deletionMatrix.assign(totalCells, 0);
+      b.msaSource.assign(totalCells, 4);
+      b.msaPaired.assign(totalCells, 0);
+    }
   }
   if (outDepth == 0 || tokens == 0) return;
 
@@ -1058,64 +1113,70 @@ inline void chaiJoinIntoBatch(Batch& b,
 
   // Row-outer, chain-inner scatter keeps each output row hot in L1 cache and halves DRAM traffic.
   const bool fastExact = allCoveredOnce;
-  for (int outR = 0; outR < outDepth; ++outR) {
-    const size_t i = (size_t)keptRows[outR];
-    const size_t rowBase = (size_t)outR * (size_t)tokens;
-    int rowKey0 = -1;
-    for (size_t oc : owners0) {
-      if (i < rows[oc].size()) {
-        const int r = rows[oc][i];
-        if (r >= 0) rowKey0 = chains[oc].rowKey[(size_t)r];
+  auto scatterRest = [&](size_t lo, size_t hi, size_t) {
+    for (size_t outRu = lo; outRu < hi; ++outRu) {
+      const size_t i = (size_t)keptRows[outRu];
+      const size_t rowBase = outRu * (size_t)tokens;
+      int rowKey0 = -1;
+      for (size_t oc : owners0) {
+        if (i < rows[oc].size()) {
+          const int r = rows[oc][i];
+          if (r >= 0) rowKey0 = chains[oc].rowKey[(size_t)r];
+        }
       }
-    }
-    uint8_t* rowDel = b.deletionMatrix.data() + rowBase;
-    uint8_t* rowMask = b.msaMask.data() + rowBase;
-    int* rowSrc = b.msaSource.data() + rowBase;
-    int* rowPaired = b.msaPaired.data() + rowBase;
-    for (size_t c = 0; c < nChains; ++c) {
-      const ChaiCompactContext& m = chains[c];
-      if (m.width == 0) continue;
-      const int* tokMap = tokenOf[c].data();
-      const size_t w = (size_t)m.width;
-      const int r = (i < rows[c].size()) ? rows[c][i] : -1;
-      if (r < 0) {
-        if (fastExact) {
-          if (isContig[c]) {
-            const int dst0 = tokMap[0];
-            std::memset(rowDel + dst0, 0, w);
-            std::memset(rowMask + dst0, 0, w);
-            std::fill_n(rowSrc + dst0, w, 4);
-            std::fill_n(rowPaired + dst0, w, 0);
-          } else {
-            for (int k = 0; k < m.width; ++k) {
-              const int t = tokMap[k];
-              rowDel[t] = 0; rowMask[t] = 0; rowSrc[t] = 4; rowPaired[t] = 0;
+      uint8_t* rowDel = b.deletionMatrix.data() + rowBase;
+      uint8_t* rowMask = b.msaMask.data() + rowBase;
+      int* rowSrc = b.msaSource.data() + rowBase;
+      int* rowPaired = b.msaPaired.data() + rowBase;
+      for (size_t c = 0; c < nChains; ++c) {
+        const ChaiCompactContext& m = chains[c];
+        if (m.width == 0) continue;
+        const int* tokMap = tokenOf[c].data();
+        const size_t w = (size_t)m.width;
+        const int r = (i < rows[c].size()) ? rows[c][i] : -1;
+        if (r < 0) {
+          if (fastExact) {
+            if (isContig[c]) {
+              const int dst0 = tokMap[0];
+              std::memset(rowDel + dst0, 0, w);
+              std::memset(rowMask + dst0, 0, w);
+              std::fill_n(rowSrc + dst0, w, 4);
+              std::fill_n(rowPaired + dst0, w, 0);
+            } else {
+              for (int k = 0; k < m.width; ++k) {
+                const int t = tokMap[k];
+                rowDel[t] = 0; rowMask[t] = 0; rowSrc[t] = 4; rowPaired[t] = 0;
+              }
             }
           }
+          continue;
         }
-        continue;
-      }
-      const int srcVal = (int)m.rowSource[(size_t)r];
-      const int kVal = m.rowKey[(size_t)r];
-      const int pVal = (kVal >= 0 && kVal == rowKey0) ? 1 : 0;
-      const uint8_t* dSrc = m.deletions.get() + (size_t)r * w;
-      if (isContig[c]) {
-        const int dst0 = tokMap[0];
-        std::memcpy(rowDel + dst0, dSrc, w);
-        std::memset(rowMask + dst0, 1, w);
-        std::fill_n(rowSrc + dst0, w, srcVal);
-        std::fill_n(rowPaired + dst0, w, pVal);
-      } else {
-        for (int k = 0; k < m.width; ++k) {
-          const int t = tokMap[k];
-          rowDel[t] = dSrc[k];
-          rowMask[t] = 1;
-          rowSrc[t] = srcVal;
-          rowPaired[t] = pVal;
+        const int srcVal = (int)m.rowSource[(size_t)r];
+        const int kVal = m.rowKey[(size_t)r];
+        const int pVal = (kVal >= 0 && kVal == rowKey0) ? 1 : 0;
+        const uint8_t* dSrc = m.deletions.get() + (size_t)r * w;
+        if (isContig[c]) {
+          const int dst0 = tokMap[0];
+          std::memcpy(rowDel + dst0, dSrc, w);
+          std::memset(rowMask + dst0, 1, w);
+          std::fill_n(rowSrc + dst0, w, srcVal);
+          std::fill_n(rowPaired + dst0, w, pVal);
+        } else {
+          for (int k = 0; k < m.width; ++k) {
+            const int t = tokMap[k];
+            rowDel[t] = dSrc[k];
+            rowMask[t] = 1;
+            rowSrc[t] = srcVal;
+            rowPaired[t] = pVal;
+          }
         }
       }
     }
-  }
+  };
+  if (totalCells >= (size_t)262144 && outDepth >= 256)
+    detail::parallelFor((size_t)outDepth, 128, scatterRest);
+  else
+    scatterRest(0, (size_t)outDepth, 0);
 }
 
 }  // namespace chai_detail
