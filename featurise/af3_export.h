@@ -1425,6 +1425,16 @@ inline Af3Export exportAf3(const Args& args) {
       skippedAf3Msa = true;
     } else {
       FlatMsaRows rows;
+      // (where only one of the two blocks could be taken directly, the other is read from its merged text: the direct
+      // one's text was never written, and the route below would take it for a missing alignment)
+      if (hasDirectUnp != hasDirectPair && !alignment.hasUnpairedProfile) {
+        auto fromText = [&](bool has, bool& direct, const std::string& text, detail::FlatA3m& a) {
+          if (direct || !has || detail::isBlankView(text)) return;
+          a = detail::flatOf(parseA3m(text, !msaColumnKinds.empty())); direct = true;
+        };
+        fromText(alignment.hasPaired, hasDirectPair, alignment.paired, directPair);
+        fromText(alignment.hasUnpaired, hasDirectUnp, alignment.unpaired, directUnp);
+      }
       const bool directReady = (hasDirectUnp || hasDirectPair) && !alignment.hasUnpairedProfile
                                && (!alignment.hasUnpaired || hasDirectUnp) && (!alignment.hasPaired || hasDirectPair);
       if (directReady) {
