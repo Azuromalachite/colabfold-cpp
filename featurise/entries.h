@@ -18,6 +18,17 @@
 #include "featurise.h"
 #include "jsnum.h"
 
+#ifndef LF_ENTRIES_X86_AVX2
+#if defined(__x86_64__) && !defined(__CUDACC__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_ENTRIES_X86_AVX2 1
+#else
+#define LF_ENTRIES_X86_AVX2 0
+#endif
+#endif
+#if LF_ENTRIES_X86_AVX2
+#include <immintrin.h>
+#endif
+
 namespace lf {
 
 struct Entries {
@@ -98,26 +109,92 @@ inline void addBonds(Entries& e, const std::string& name, const std::vector<Comp
   }
 }
 
-inline std::vector<int> packMsaCells(const Batch& b) {
+namespace entries_detail {
+
+#if LF_ENTRIES_X86_AVX2
+inline bool entriesHasAvx2() noexcept {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline void packMsaCellsAvx2(const int8_t* msa, const uint8_t* del, const uint8_t* msk, const int* prd,
+                             int* dst, size_t lo, size_t hi) noexcept {
+  const __m256i vZero = _mm256_setzero_si256();
+  const __m256i vBit16 = _mm256_set1_epi32(1 << 16);
+  size_t k = lo;
+  if (!prd) {
+    for (; k + 8 <= hi; k += 8) {
+      const __m256i vMsa = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(msa + k)));
+      const __m256i vDel = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(del + k))), 8);
+      const __m256i vMsk = _mm256_andnot_si256(
+          _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(msk + k))), vZero), vBit16);
+      _mm256_storeu_si256((__m256i*)(dst + k), _mm256_or_si256(_mm256_or_si256(vMsa, vDel), vMsk));
+    }
+    for (; k < hi; ++k)
+      dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16);
+  } else {
+    const __m256i vBit17 = _mm256_set1_epi32(1 << 17);
+    for (; k + 8 <= hi; k += 8) {
+      const __m256i vMsa = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(msa + k)));
+      const __m256i vDel = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(del + k))), 8);
+      const __m256i vMsk = _mm256_andnot_si256(
+          _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(msk + k))), vZero), vBit16);
+      const __m256i vPrd = _mm256_andnot_si256(
+          _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i*)(prd + k)), vZero), vBit17);
+      _mm256_storeu_si256((__m256i*)(dst + k),
+                          _mm256_or_si256(_mm256_or_si256(vMsa, vDel), _mm256_or_si256(vMsk, vPrd)));
+    }
+    for (; k < hi; ++k)
+      dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16) | (prd[k] ? (1 << 17) : 0);
+  }
+}
+#endif
+
+inline void packMsaCellsScalar(const int8_t* msa, const uint8_t* del, const uint8_t* msk, const int* prd,
+                               int* dst, size_t lo, size_t hi) noexcept {
+  if (!prd) {
+    for (size_t k = lo; k < hi; ++k)
+      dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16);
+  } else {
+    for (size_t k = lo; k < hi; ++k)
+      dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16) | (prd[k] ? (1 << 17) : 0);
+  }
+}
+
+}  // namespace entries_detail
+
+// Packs batch MSA cells into `packed` (safe in-place when `&packed == &b.msaPaired`).
+inline void packMsaCellsInto(const Batch& b, std::vector<int>& packed) {
   const size_t n = b.msa.size();
-  std::vector<int> packed(n);
-  if (n == 0) return packed;
+  if (packed.size() != n) packed.resize(n);
+  if (n == 0) return;
   const int8_t* msa = b.msa.data();
   const uint8_t* del = b.deletionMatrix.data();
   const uint8_t* msk = b.msaMask.data();
   const int* prd = b.msaPairedBits ? b.msaPaired.data() : nullptr;
+#if LF_ENTRIES_X86_AVX2
+  const bool useAvx2 = entries_detail::entriesHasAvx2();
+#endif
   auto run = [&](size_t lo, size_t hi, size_t) {
     int* dst = packed.data();
-    if (!prd) {
-      for (size_t k = lo; k < hi; ++k)
-        dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16);
-    } else {
-      for (size_t k = lo; k < hi; ++k)
-        dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16) | (prd[k] ? (1 << 17) : 0);
-    }
+#if LF_ENTRIES_X86_AVX2
+    if (useAvx2) { entries_detail::packMsaCellsAvx2(msa, del, msk, prd, dst, lo, hi); return; }
+#endif
+    entries_detail::packMsaCellsScalar(msa, del, msk, prd, dst, lo, hi);
   };
   if (n >= (size_t)512 * 1024) detail::parallelFor(n, (size_t)128 * 1024, run);
   else run(0, n, 0);
+}
+
+inline std::vector<int> packMsaCells(const Batch& b) {
+  std::vector<int> packed(b.msa.size());
+  packMsaCellsInto(b, packed);
   return packed;
 }
 
@@ -197,7 +274,8 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
 // Ownership-transfer twin of addBatch for exportAf3: moves large vectors that no post-addBatch stage reads
 // (msaSource, msaPaired, bondOrderMatrix, declaredBondMatrix, constraint matrices, gathers, profile, deletionMean,
 // and when !keepStructural: bondMatrix, refCharge, refSpaceUid, refAtomNameChars, tokenIndex) directly into Entries.
-inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bool keepStructural = false) {
+inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bool keepStructural = false,
+                            std::vector<int>* preallocPacked = nullptr) {
   const std::string p = "batch.";
   e.t(p + "chainLengths", std::move(b.chainLengths));
   e.m(p + "tokens", b.tokens); e.m(p + "dense", b.dense); e.m(p + "subsets", b.subsets);
@@ -206,7 +284,16 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   e.m(p + "shape.tokens", b.tokens); e.m(p + "shape.dense", b.dense); e.m(p + "shape.subsets", b.subsets);
   e.m(p + "shape.queries", QUERIES); e.m(p + "shape.keys", b.keys);
   e.i(p + "aatype", b.aatype); e.t(p + "profile", std::move(b.profile)); e.t(p + "deletionMean", std::move(b.deletionMean));
-  e.i(p + "msaPacked", packMsaCells(b));
+  if (b.msaPairedBits && b.msaPaired.size() == b.msa.size()) {
+    // Boltz-2's msaPaired rides in bit 17 of msaPacked and is never emitted separately: pack in-place to skip a 60 MB alloc.
+    packMsaCellsInto(b, b.msaPaired);
+    e.i(p + "msaPacked", std::move(b.msaPaired));
+  } else if (preallocPacked && preallocPacked->size() == b.msa.size()) {
+    packMsaCellsInto(b, *preallocPacked);
+    e.i(p + "msaPacked", std::move(*preallocPacked));
+  } else {
+    e.i(p + "msaPacked", packMsaCells(b));
+  }
   if (b.msaPairedBits) e.m(p + "msaPairedBits", 1);
   e.i(p + "residueIndex", b.residueIndex); e.i(p + "tokenIndex", b.tokenIndex); e.i(p + "asymId", b.asymId);
   e.i(p + "entityId", b.entityId); e.i(p + "symId", b.symId); e.t(p + "seqMask", b.seqMask);

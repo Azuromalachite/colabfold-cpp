@@ -26,9 +26,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -39,6 +39,17 @@
 namespace lf {
 
 struct BoltzSeq { int key; std::vector<int> tokens, deletions; };
+
+// Flat zero-per-row-alloc representation of a chain's Boltz/IntelliFold MSA (1 byte/cell instead of 2x vector<int>).
+struct FlatBoltzMsa {
+  std::vector<int> keys;
+  std::vector<size_t> rowOff;
+  std::vector<int8_t> tokens;
+  std::vector<uint8_t> deletions;  // empty when !hasDeletions (Boltz-2 drops all deletions)
+  bool hasDeletions = false;
+  size_t size() const noexcept { return keys.size(); }
+  bool empty() const noexcept { return keys.empty(); }
+};
 
 namespace boltz_detail {
 
@@ -316,7 +327,247 @@ inline void tokeniseDirect(std::string_view line, size_t matchCols, bool hasLowe
   }
 }
 
+inline void tokeniseFlatBytes(std::string_view line, size_t matchCols, bool hasLower,
+                              int8_t* tok, uint8_t* del, const std::array<int8_t, 256>& pLut) noexcept {
+  if (matchCols == 0) return;
+  const unsigned char* src = (const unsigned char*)line.data();
+  const size_t n = line.size();
+  size_t col = 0;
+  if (!hasLower) {
+    if (del) std::memset(del, 0, matchCols);
+    size_t i = 0;
+    while (i + 8 <= n) {
+      const int8_t c0 = pLut[src[i + 0]], c1 = pLut[src[i + 1]];
+      const int8_t c2 = pLut[src[i + 2]], c3 = pLut[src[i + 3]];
+      const int8_t c4 = pLut[src[i + 4]], c5 = pLut[src[i + 5]];
+      const int8_t c6 = pLut[src[i + 6]], c7 = pLut[src[i + 7]];
+      if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+      tok[col + 0] = c0; tok[col + 1] = c1; tok[col + 2] = c2; tok[col + 3] = c3;
+      tok[col + 4] = c4; tok[col + 5] = c5; tok[col + 6] = c6; tok[col + 7] = c7;
+      col += 8;
+      i += 8;
+    }
+    for (; i < n; ++i) {
+      const int8_t code = pLut[src[i]];
+      if (code >= 0) tok[col++] = code;
+    }
+    return;
+  }
+  int lower = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const unsigned char ch = src[i];
+    const int8_t code = pLut[ch];
+    if (code >= 0) {
+      tok[col] = code;
+      if (del) del[col] = (uint8_t)(lower < 255 ? lower : 255);
+      ++col;
+      lower = 0;
+    } else if ((unsigned)(ch - 'a') < 26u) {
+      ++lower;
+    }
+  }
+}
+
 }  // namespace boltz_detail
+
+// Flat zero-per-row-alloc twin of boltzChainMsa: batched parallel pre-hash + parallel flat byte tokenisation.
+inline FlatBoltzMsa boltzChainMsaFlat(const std::string& paired, const std::string& unpaired,
+                                      size_t maxSeqs = 8192, bool needDeletions = true, bool allowParallel = true) {
+  const auto& ws = boltz_detail::wsLut();
+  const auto& up = boltz_detail::upperLut();
+  const auto& pLut = boltz_detail::protLut();
+
+  const size_t target = maxSeqs == 0 ? 1 : maxSeqs;
+  const size_t reserveCap = std::min<size_t>(target, 16384);
+  boltz_detail::FlatSeqSet visited(reserveCap, std::min<size_t>(paired.size() + unpaired.size(), reserveCap * 256));
+
+  struct AcceptedRow {
+    int key;
+    uint8_t src;
+    uint8_t hasLower;
+    size_t off;
+    size_t len;
+    size_t matchCols;
+  };
+  std::vector<AcceptedRow> accepted;
+  accepted.reserve(reserveCap);
+  std::vector<char> wsArena;
+
+  struct RawItem { int key; uint8_t src; uint8_t maybeWs; size_t off; size_t len; };
+  struct PreRes { uint64_t hash; size_t flen; size_t cols; uint8_t hasLower; uint8_t foundWs; size_t fOff; };
+
+  auto processBatch = [&](std::vector<RawItem>& batch, const std::string& srcStr,
+                          bool isPairedBlock, size_t& havePaired, size_t& totalCols) -> bool {
+    const size_t bn = batch.size();
+    if (bn == 0) return false;
+    std::vector<PreRes> pres(bn);
+    std::vector<size_t> fOffsets(bn + 1, 0);
+    for (size_t i = 0; i < bn; ++i) fOffsets[i + 1] = fOffsets[i] + batch[i].len + 1;
+    std::vector<char> flatPool(fOffsets[bn]);
+    auto scanChunk = [&](size_t lo, size_t hi, size_t) {
+      for (size_t i = lo; i < hi; ++i) {
+        const RawItem& it = batch[i];
+        const char* base = it.src == 2 ? wsArena.data() : srcStr.data();
+        const unsigned char* s = (const unsigned char*)(base + it.off);
+        const size_t len = it.len;
+        char* fDst = flatPool.data() + fOffsets[i];
+        size_t flen = 0, cols = 0;
+        uint8_t hasLower = 0, foundWs = 0;
+        const bool checkWs = it.maybeWs != 0;
+        for (size_t k = 0; k < len; ++k) {
+          const unsigned char ch = s[k];
+          fDst[flen] = (char)up[ch];
+          flen += (size_t)(ch != '-');
+          const int8_t code = pLut[ch];
+          if (code >= 0) ++cols;
+          else if ((unsigned)(ch - 'a') < 26u) hasLower = 1;
+          else if (checkWs && ws[ch]) { foundWs = 1; break; }
+        }
+        pres[i] = {foundWs ? 0ULL : boltz_detail::hashBytes(fDst, flen), flen, cols, hasLower, foundWs, fOffsets[i]};
+      }
+    };
+    if (allowParallel && bn >= 256 && fOffsets[bn] >= (size_t)64 * 1024)
+      detail::parallelFor(bn, 128, scanChunk);
+    else
+      scanChunk(0, bn, 0);
+
+    std::vector<char> tmpFlat;
+    for (size_t i = 0; i < bn; ++i) {
+      RawItem it = batch[i];
+      PreRes pr = pres[i];
+      const char* fPtr = flatPool.data() + pr.fOff;
+      if (pr.foundWs) {
+        const size_t newOff = wsArena.size();
+        wsArena.reserve(newOff + it.len);
+        const char* base = it.src == 2 ? wsArena.data() : srcStr.data();
+        for (size_t k = 0; k < it.len; ++k) {
+          const char ch = base[it.off + k];
+          if (!ws[(unsigned char)ch]) wsArena.push_back(ch);
+        }
+        it.src = 2;
+        it.off = newOff;
+        it.len = wsArena.size() - newOff;
+        if (!isPairedBlock && it.len == 0) continue;
+        std::string_view sv(wsArena.data() + it.off, it.len);
+        const auto res = boltz_detail::scanFlatOnly(sv, false, tmpFlat, up, pLut, ws);
+        pr.flen = res.flen;
+        pr.cols = res.cols;
+        pr.hasLower = res.hasLower ? 1 : 0;
+        pr.hash = boltz_detail::hashBytes(tmpFlat.data(), pr.flen);
+        fPtr = tmpFlat.data();
+      }
+      if (isPairedBlock) {
+        if (pr.flen == 0) continue;
+        ++havePaired;
+      }
+      if (!visited.insertIfAbsent(fPtr, pr.flen, pr.hash)) continue;
+      accepted.push_back({it.key, it.src, pr.hasLower, it.off, it.len, pr.cols});
+      totalCols += pr.cols;
+      if (accepted.size() >= maxSeqs) return true;
+    }
+    return false;
+  };
+
+  size_t havePaired = 0;
+  size_t totalCols = 0;
+  constexpr size_t kBatch = 1024;
+  std::vector<RawItem> batch;
+  batch.reserve(kBatch);
+
+  if (!paired.empty()) {
+    boltz_detail::RecordCursor pCur(paired, ws);
+    std::string_view line;
+    bool maybeHasWs = false;
+    size_t pIdx = 0;
+    bool full = false;
+    while (pIdx < 8192 && pCur.next(line, maybeHasWs)) {
+      const int key = (int)pIdx++;
+      if (line.empty()) continue;
+      uint8_t srcTag = 0;
+      size_t off = 0, len = line.size();
+      if (!maybeHasWs) {
+        srcTag = 2;
+        off = wsArena.size();
+        wsArena.insert(wsArena.end(), line.data(), line.data() + len);
+      } else {
+        off = (size_t)(line.data() - paired.data());
+      }
+      batch.push_back({key, srcTag, (uint8_t)(maybeHasWs ? 1 : 0), off, len});
+      if (batch.size() >= kBatch) {
+        full = processBatch(batch, paired, true, havePaired, totalCols);
+        batch.clear();
+        if (full) break;
+      }
+    }
+    if (!full && !batch.empty()) {
+      processBatch(batch, paired, true, havePaired, totalCols);
+      batch.clear();
+    }
+  }
+
+  if (accepted.size() < target && !unpaired.empty()) {
+    const size_t maxUn = 16384 - havePaired;
+    boltz_detail::RecordCursor uCur(unpaired, ws);
+    std::string_view line;
+    bool maybeHasWs = false;
+    size_t uIdx = 0;
+    bool full = false;
+    while (uIdx < maxUn && uCur.next(line, maybeHasWs)) {
+      const size_t idx = uIdx++;
+      if (havePaired && idx == 0) continue;
+      if (line.empty()) continue;
+      uint8_t srcTag = 1;
+      size_t off = 0, len = line.size();
+      if (!maybeHasWs) {
+        srcTag = 2;
+        off = wsArena.size();
+        wsArena.insert(wsArena.end(), line.data(), line.data() + len);
+      } else {
+        off = (size_t)(line.data() - unpaired.data());
+      }
+      batch.push_back({-1, srcTag, (uint8_t)(maybeHasWs ? 1 : 0), off, len});
+      if (batch.size() >= kBatch) {
+        full = processBatch(batch, unpaired, false, havePaired, totalCols);
+        batch.clear();
+        if (full) break;
+      }
+    }
+    if (!full && !batch.empty()) {
+      processBatch(batch, unpaired, false, havePaired, totalCols);
+      batch.clear();
+    }
+  }
+
+  FlatBoltzMsa out;
+  const size_t nOut = accepted.size();
+  out.hasDeletions = needDeletions;
+  out.keys.resize(nOut);
+  out.rowOff.resize(nOut + 1, 0);
+  size_t offSum = 0;
+  for (size_t r = 0; r < nOut; ++r) {
+    out.keys[r] = accepted[r].key;
+    out.rowOff[r] = offSum;
+    offSum += accepted[r].matchCols;
+  }
+  out.rowOff[nOut] = offSum;
+  out.tokens.resize(offSum);
+  if (needDeletions) out.deletions.resize(offSum);
+  auto tokWorker = [&](size_t rBegin, size_t rEnd, size_t) {
+    int8_t* tokBase = out.tokens.data();
+    uint8_t* delBase = needDeletions ? out.deletions.data() : nullptr;
+    for (size_t r = rBegin; r < rEnd; ++r) {
+      const AcceptedRow& ar = accepted[r];
+      const char* base = ar.src == 0 ? paired.data() : (ar.src == 1 ? unpaired.data() : wsArena.data());
+      std::string_view sv(base + ar.off, ar.len);
+      const size_t ro = out.rowOff[r];
+      boltz_detail::tokeniseFlatBytes(sv, ar.matchCols, ar.hasLower != 0,
+                                      tokBase + ro, delBase ? (delBase + ro) : nullptr, pLut);
+    }
+  };
+  if (allowParallel && nOut >= 512 && offSum >= 65536) detail::parallelFor(nOut, 256, tokWorker);
+  else tokWorker(0, nOut, 0);
+  return out;
+}
 
 // one chain's sequences as parse_csv leaves them, from its paired and unpaired a3m (compute_msa's CSV, then parse_csv)
 // (maxSeqs: parse_csv's --max_msa_seqs - Boltz-2's 8,192, IntelliFold-2's run_intellifold.py 16,384)
@@ -434,7 +685,7 @@ inline std::vector<BoltzSeq> boltzChainMsa(const std::string& paired, const std:
   }
 
   std::vector<BoltzSeq> out(accepted.size());
-  auto tokWorker = [&](size_t rBegin, size_t rEnd) {
+  auto tokWorker = [&](size_t rBegin, size_t rEnd, size_t) {
     for (size_t r = rBegin; r < rEnd; ++r) {
       const AcceptedRow& ar = accepted[r];
       const char* base = ar.src == 0 ? paired.data() : (ar.src == 1 ? unpaired.data() : wsArena.data());
@@ -444,24 +695,9 @@ inline std::vector<BoltzSeq> boltzChainMsa(const std::string& paired, const std:
       boltz_detail::tokeniseDirect(sv, ar.matchCols, ar.hasLower != 0, dst.tokens, dst.deletions, pLut);
     }
   };
-  const unsigned hw = std::thread::hardware_concurrency();
   const size_t nOut = accepted.size();
-  const int nThreads = (nOut >= 1024 && totalCols >= 65536 && hw > 1)
-      ? (int)std::min<unsigned>(std::min<unsigned>(hw, 8), (unsigned)(nOut / 512))
-      : 1;
-  if (nThreads <= 1) {
-    tokWorker(0, nOut);
-  } else {
-    std::vector<std::thread> threads;
-    threads.reserve((size_t)(nThreads - 1));
-    for (int ti = 1; ti < nThreads; ++ti) {
-      const size_t r0 = nOut * (size_t)ti / (size_t)nThreads;
-      const size_t r1 = nOut * (size_t)(ti + 1) / (size_t)nThreads;
-      threads.emplace_back(tokWorker, r0, r1);
-    }
-    tokWorker(0, nOut / (size_t)nThreads);
-    for (auto& th : threads) th.join();
-  }
+  if (nOut >= 1024 && totalCols >= 65536) detail::parallelFor(nOut, 512, tokWorker);
+  else tokWorker(0, nOut, 0);
   return out;
 }
 
@@ -728,25 +964,23 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
   }
 
   const size_t totalCells = (size_t)R * (size_t)T;
-  const unsigned hw = std::thread::hardware_concurrency();
-  const int nThreads = (totalCells >= 1000000 && R >= 64 && hw > 1)
-      ? (int)std::min<unsigned>(std::min<unsigned>(hw, 8), (unsigned)((R - 1) / 32))
-      : 1;
+  const bool usePar = totalCells >= 1000000 && R >= 64;
 
   b.sequences = R;
   b.msaPairedBits = !if2;
   b.pairedRows = 0;
   if (if2) b.msaPaired.clear();
-  if (nThreads >= 3 && totalCells >= 2000000) {
+  if (totalCells >= 512 * 1024) {
     // Initialize disjoint output buffers in parallel to overlap OS page faults on deep MSAs.
     const uint8_t maskVal = allActive ? (uint8_t)1 : (uint8_t)0;
-    std::thread tMsa([&] { b.msa.assign(totalCells, MSA_GAP); });
-    std::thread tMask([&] { b.msaMask.assign(totalCells, maskVal); });
-    std::thread tDel([&] { b.deletionMatrix.assign(totalCells, 0); });
-    if (!if2) b.msaPaired.assign(totalCells, 0);
-    tMsa.join();
-    tMask.join();
-    tDel.join();
+    detail::parallelFor(if2 ? 3 : 4, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) b.msa.assign(totalCells, MSA_GAP);
+        else if (k == 1) b.msaMask.assign(totalCells, maskVal);
+        else if (k == 2) b.deletionMatrix.assign(totalCells, 0);
+        else b.msaPaired.assign(totalCells, 0);
+      }
+    });
   } else {
     b.msa.assign(totalCells, MSA_GAP);
     b.msaMask.assign(totalCells, allActive ? (uint8_t)1 : (uint8_t)0);
@@ -858,32 +1092,21 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
     };
 
     std::vector<int> runCounted(runs.size(), 0);
-    if (nThreads <= 1) {
+    if (!usePar) {
       workerIf2(1, R, counts.data(), delSums.data(), runCounted.data());
     } else {
-      const int extra = nThreads - 1;
-      std::vector<std::vector<int>> tCounts((size_t)extra, std::vector<int>(counts.size(), 0));
-      std::vector<std::vector<uint64_t>> tDel((size_t)extra, std::vector<uint64_t>(delSums.size(), 0));
-      std::vector<std::vector<int>> tRun((size_t)extra, std::vector<int>(runs.size(), 0));
-      std::vector<std::thread> threads;
-      threads.reserve((size_t)extra);
-      const int span = R - 1;
-      for (int ti = 1; ti < nThreads; ++ti) {
-        const int r0 = 1 + (int)((int64_t)span * ti / nThreads);
-        const int r1 = 1 + (int)((int64_t)span * (ti + 1) / nThreads);
-        threads.emplace_back(workerIf2, r0, r1, tCounts[(size_t)(ti - 1)].data(),
-                             tDel[(size_t)(ti - 1)].data(), tRun[(size_t)(ti - 1)].data());
-      }
-      workerIf2(1, 1 + (int)((int64_t)span / nThreads), counts.data(), delSums.data(), runCounted.data());
-      for (auto& th : threads) th.join();
-      for (int ti = 0; ti < extra; ++ti) {
-        const int* tc = tCounts[(size_t)ti].data();
-        for (size_t i = 0; i < counts.size(); ++i) counts[i] += tc[i];
-        const uint64_t* td = tDel[(size_t)ti].data();
-        for (size_t i = 0; i < delSums.size(); ++i) delSums[i] += td[i];
-        const int* tr = tRun[(size_t)ti].data();
-        for (size_t i = 0; i < runCounted.size(); ++i) runCounted[i] += tr[i];
-      }
+      std::mutex mergeMu;
+      const size_t span = (size_t)(R - 1);
+      detail::parallelFor(span, 32, [&](size_t lo, size_t hi, size_t) {
+        std::vector<int> lc(counts.size(), 0);
+        std::vector<uint64_t> ld(delSums.size(), 0);
+        std::vector<int> lr(runs.size(), 0);
+        workerIf2(1 + (int)lo, 1 + (int)hi, lc.data(), ld.data(), lr.data());
+        std::lock_guard<std::mutex> lk(mergeMu);
+        for (size_t i = 0; i < counts.size(); ++i) counts[i] += lc[i];
+        for (size_t i = 0; i < delSums.size(); ++i) delSums[i] += ld[i];
+        for (size_t i = 0; i < runCounted.size(); ++i) runCounted[i] += lr[i];
+      });
     }
 
     int* cntData = counts.data();
@@ -994,29 +1217,19 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
   };
 
   std::vector<int> runGapRows(runs.size(), 0);
-  if (nThreads <= 1) {
+  if (!usePar) {
     workerBoltz(1, R, counts.data(), runGapRows.data());
   } else {
-    const int extra = nThreads - 1;
-    std::vector<std::vector<int>> tCounts((size_t)extra, std::vector<int>(counts.size(), 0));
-    std::vector<std::vector<int>> tRun((size_t)extra, std::vector<int>(runs.size(), 0));
-    std::vector<std::thread> threads;
-    threads.reserve((size_t)extra);
-    const int span = R - 1;
-    for (int ti = 1; ti < nThreads; ++ti) {
-      const int r0 = 1 + (int)((int64_t)span * ti / nThreads);
-      const int r1 = 1 + (int)((int64_t)span * (ti + 1) / nThreads);
-      threads.emplace_back(workerBoltz, r0, r1, tCounts[(size_t)(ti - 1)].data(),
-                           tRun[(size_t)(ti - 1)].data());
-    }
-    workerBoltz(1, 1 + (int)((int64_t)span / nThreads), counts.data(), runGapRows.data());
-    for (auto& th : threads) th.join();
-    for (int ti = 0; ti < extra; ++ti) {
-      const int* tc = tCounts[(size_t)ti].data();
-      for (size_t i = 0; i < counts.size(); ++i) counts[i] += tc[i];
-      const int* tr = tRun[(size_t)ti].data();
-      for (size_t i = 0; i < runGapRows.size(); ++i) runGapRows[i] += tr[i];
-    }
+    std::mutex mergeMu;
+    const size_t span = (size_t)(R - 1);
+    detail::parallelFor(span, 32, [&](size_t lo, size_t hi, size_t) {
+      std::vector<int> lc(counts.size(), 0);
+      std::vector<int> lr(runs.size(), 0);
+      workerBoltz(1 + (int)lo, 1 + (int)hi, lc.data(), lr.data());
+      std::lock_guard<std::mutex> lk(mergeMu);
+      for (size_t i = 0; i < counts.size(); ++i) counts[i] += lc[i];
+      for (size_t i = 0; i < runGapRows.size(); ++i) runGapRows[i] += lr[i];
+    });
   }
 
   int* cntData = counts.data();
@@ -1033,6 +1246,424 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
     for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = (float)((double)cntData[(size_t)k * tStride + (size_t)t] / R);
     b.deletionMean[t] = 0.f;
   }
+  return true;
+}
+
+// Flat zero-per-row-alloc twin of applyBoltzMsa: contiguous byte memcpy scatter + L1-tiled 64-col profile reduction.
+inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, bool if2 = false) {
+  bool any = false;
+  for (const auto& m : msas) if (m.size() > 1) any = true;
+  if (!any) return false;
+  const int T = b.tokens;
+  std::vector<int> chainIds;
+  chainIds.reserve(16);
+  for (int t = 0; t < T; ++t) if (b.seqMask[t] > 0) chainIds.push_back(b.asymId[t]);
+  std::sort(chainIds.begin(), chainIds.end());
+  chainIds.erase(std::unique(chainIds.begin(), chainIds.end()), chainIds.end());
+  const int C = (int)chainIds.size();
+  std::vector<int> depth(C, 1);
+  std::vector<const FlatBoltzMsa*> msa(C, nullptr);
+  size_t totalPairedEntries = 0;
+  size_t extraUnpairedCap = 0;
+  for (int c = 0; c < C; ++c) {
+    const int64_t idx = (int64_t)chainIds[c] - 1;
+    if (idx >= 0 && idx < (int64_t)msas.size() && !msas[(size_t)idx].empty()) {
+      msa[c] = &msas[(size_t)idx];
+      depth[c] = (int)msas[(size_t)idx].size();
+      extraUnpairedCap += (size_t)(depth[c] - 1);
+    }
+  }
+  constexpr int DENSE_KEY_LIMIT = 65536;
+  bool denseKeys = true;
+  int maxDenseKey = -1;
+  for (int c = 0; c < C; ++c) {
+    if (!msa[c]) continue;
+    const auto& keys = msa[c]->keys;
+    for (int s = 0; s < depth[c]; ++s) {
+      const int key = keys[(size_t)s];
+      if (key == -1) continue;
+      ++totalPairedEntries;
+      if (key < 0 || key >= DENSE_KEY_LIMIT) denseKeys = false;
+      else if (key > maxDenseKey) maxDenseKey = key;
+    }
+  }
+  if (denseKeys && maxDenseKey >= 0 && (int64_t)maxDenseKey > (int64_t)totalPairedEntries * 8 + 4096) denseKeys = false;
+
+  std::vector<int> groupCounts, groupChains, groupLastChain, groupOff;
+  std::vector<std::pair<int, int>> groupItems(totalPairedEntries);
+  int numGroups = 0;
+  if (totalPairedEntries > 0) {
+    if (denseKeys) {
+      std::vector<int> keyToGroup((size_t)maxDenseKey + 1, -1);
+      const size_t estG = std::min<size_t>(totalPairedEntries, (size_t)maxDenseKey + 1);
+      groupCounts.reserve(estG); groupChains.reserve(estG); groupLastChain.reserve(estG);
+      for (int c = 0; c < C; ++c) {
+        if (!msa[c]) continue;
+        const auto& keys = msa[c]->keys;
+        for (int s = 0; s < depth[c]; ++s) {
+          const int key = keys[(size_t)s];
+          if (key == -1) continue;
+          int g = keyToGroup[(size_t)key];
+          if (g < 0) {
+            g = numGroups++;
+            keyToGroup[(size_t)key] = g;
+            groupCounts.push_back(1); groupChains.push_back(1); groupLastChain.push_back(c);
+          } else {
+            ++groupCounts[g];
+            if (groupLastChain[g] != c) { ++groupChains[g]; groupLastChain[g] = c; }
+          }
+        }
+      }
+      groupOff.resize((size_t)numGroups + 1, 0);
+      for (int g = 0; g < numGroups; ++g) groupOff[g + 1] = groupOff[g] + groupCounts[g];
+      std::vector<int> cursor(groupOff.begin(), groupOff.begin() + numGroups);
+      for (int c = 0; c < C; ++c) {
+        if (!msa[c]) continue;
+        const auto& keys = msa[c]->keys;
+        for (int s = 0; s < depth[c]; ++s) {
+          const int key = keys[(size_t)s];
+          if (key == -1) continue;
+          const int g = keyToGroup[(size_t)key];
+          groupItems[(size_t)cursor[g]++] = {c, s};
+        }
+      }
+    } else {
+      std::unordered_map<int, int> keyToGroup;
+      keyToGroup.reserve(totalPairedEntries);
+      for (int c = 0; c < C; ++c) {
+        if (!msa[c]) continue;
+        const auto& keys = msa[c]->keys;
+        for (int s = 0; s < depth[c]; ++s) {
+          const int key = keys[(size_t)s];
+          if (key == -1) continue;
+          auto [it, inserted] = keyToGroup.emplace(key, numGroups);
+          if (inserted) {
+            ++numGroups;
+            groupCounts.push_back(1); groupChains.push_back(1); groupLastChain.push_back(c);
+          } else {
+            const int g = it->second;
+            ++groupCounts[g];
+            if (groupLastChain[g] != c) { ++groupChains[g]; groupLastChain[g] = c; }
+          }
+        }
+      }
+      groupOff.resize((size_t)numGroups + 1, 0);
+      for (int g = 0; g < numGroups; ++g) groupOff[g + 1] = groupOff[g] + groupCounts[g];
+      std::vector<int> cursor(groupOff.begin(), groupOff.begin() + numGroups);
+      for (int c = 0; c < C; ++c) {
+        if (!msa[c]) continue;
+        const auto& keys = msa[c]->keys;
+        for (int s = 0; s < depth[c]; ++s) {
+          const int key = keys[(size_t)s];
+          if (key == -1) continue;
+          const int g = keyToGroup.find(key)->second;
+          groupItems[(size_t)cursor[g]++] = {c, s};
+        }
+      }
+    }
+  }
+
+  std::vector<std::pair<int, int>> keptWithChains;
+  keptWithChains.reserve((size_t)numGroups);
+  for (int g = 0; g < numGroups; ++g) if (groupCounts[g] > 1) keptWithChains.push_back({g, groupChains[g]});
+  std::stable_sort(keptWithChains.begin(), keptWithChains.end(),
+                   [](const auto& a, const auto& b2) { return a.second > b2.second; });
+
+  std::vector<int> availNext(C, 1);
+  const size_t MAX_PAIRS = 8192, MAX_TOTAL = 16384;
+  const size_t estRows = std::min<size_t>(MAX_TOTAL, 1 + extraUnpairedCap + totalPairedEntries);
+  std::vector<int> pairing(C, 0);
+  std::vector<uint8_t> flag(C, 1);
+  pairing.reserve(estRows * (size_t)C);
+  flag.reserve(estRows * (size_t)C);
+  size_t numRows = 1;
+  std::vector<std::vector<int>> occ(C);
+  std::vector<int> occOrder;
+  occOrder.reserve((size_t)C);
+  for (const auto& [g, _nChains] : keptWithChains) {
+    for (int c : occOrder) occ[c].clear();
+    occOrder.clear();
+    const int beg = groupOff[g], end = groupOff[g + 1];
+    for (int idx = beg; idx < end; ++idx) {
+      const auto& [c, s] = groupItems[(size_t)idx];
+      if (occ[c].empty()) occOrder.push_back(c);
+      occ[c].push_back(s);
+    }
+    size_t most = 0;
+    for (int c : occOrder) most = std::max(most, occ[c].size());
+    for (size_t i = 0; i < most; ++i) {
+      const size_t base = numRows * (size_t)C;
+      pairing.resize(base + (size_t)C, -2);
+      flag.resize(base + (size_t)C, 0);
+      for (int c : occOrder) {
+        const auto& v = occ[c];
+        pairing[base + (size_t)c] = v[i % v.size()];
+        flag[base + (size_t)c] = 1;
+      }
+      for (int c = 0; c < C; ++c) {
+        if (pairing[base + (size_t)c] == -2) {
+          if (availNext[c] < depth[c]) pairing[base + (size_t)c] = availNext[c]++;
+          else pairing[base + (size_t)c] = -1;
+        }
+      }
+      ++numRows;
+      if (numRows >= MAX_PAIRS) break;
+    }
+    if (numRows >= MAX_PAIRS) break;
+  }
+  size_t left = 0;
+  for (int c = 0; c < C; ++c) if (availNext[c] < depth[c]) left = std::max(left, (size_t)(depth[c] - availNext[c]));
+  const size_t unpairedRows = std::min(MAX_TOTAL - std::min(MAX_TOTAL, numRows), left);
+  for (size_t r = 0; r < unpairedRows; ++r) {
+    const size_t base = numRows * (size_t)C;
+    pairing.resize(base + (size_t)C, -1);
+    flag.resize(base + (size_t)C, 0);
+    for (int c = 0; c < C; ++c) if (availNext[c] < depth[c]) pairing[base + (size_t)c] = availNext[c]++;
+    ++numRows;
+    if (numRows >= MAX_TOTAL) break;
+  }
+  if (numRows > MAX_TOTAL) {
+    numRows = MAX_TOTAL;
+    pairing.resize(MAX_TOTAL * (size_t)C);
+    flag.resize(MAX_TOTAL * (size_t)C);
+  }
+  const int R = (int)numRows;
+  std::vector<int> chainOf(T, -1);
+  if (C > 0) {
+    const int minId = chainIds.front(), maxId = chainIds.back();
+    if (minId >= 0 && (int64_t)maxId - (int64_t)minId < 4096) {
+      std::vector<int> idMap((size_t)(maxId - minId + 1), -1);
+      for (int c = 0; c < C; ++c) idMap[(size_t)(chainIds[c] - minId)] = c;
+      for (int t = 0; t < T; ++t) {
+        const int aid = b.asymId[t];
+        if (aid >= minId && aid <= maxId) chainOf[t] = idMap[(size_t)(aid - minId)];
+      }
+    } else {
+      for (int t = 0; t < T; ++t) {
+        auto it = std::lower_bound(chainIds.begin(), chainIds.end(), b.asymId[t]);
+        if (it != chainIds.end() && *it == b.asymId[t]) chainOf[t] = (int)(it - chainIds.begin());
+      }
+    }
+  }
+  std::vector<int8_t> query(b.msa.begin(), b.msa.begin() + T);
+  if (!if2) {
+    const int ligN = (int)b.isLigand.size();
+    for (int t = 0; t < T; ++t) if (t < ligN && b.isLigand[t] && b.seqMask[t] > 0) query[t] = 20;
+  }
+
+  struct TokenRun { int tStart, tEnd, chain, colStart; bool active; bool contigCols; };
+  std::vector<TokenRun> runs;
+  runs.reserve((size_t)C + 4);
+  bool allActive = (T > 0);
+  for (int t = 0; t < T; ) {
+    const int c = chainOf[t];
+    const bool act = (c >= 0 && b.seqMask[t] > 0);
+    if (!act) allActive = false;
+    if (!act) {
+      int e = t + 1;
+      while (e < T && !(chainOf[e] >= 0 && b.seqMask[e] > 0)) ++e;
+      runs.push_back({t, e, -1, 0, false, false});
+      t = e;
+    } else {
+      const int64_t col0 = (int64_t)b.residueIndex[t] - 1;
+      int e = t + 1;
+      bool contig = (col0 >= 0 && col0 <= std::numeric_limits<int>::max());
+      while (e < T && chainOf[e] == c && b.seqMask[e] > 0) {
+        if (contig && (int64_t)b.residueIndex[e] - 1 != col0 + (int64_t)(e - t)) contig = false;
+        ++e;
+      }
+      runs.push_back({t, e, c, contig ? (int)col0 : 0, true, contig});
+      t = e;
+    }
+  }
+
+  const size_t totalCells = (size_t)R * (size_t)T;
+  const bool usePar = totalCells >= 512 * 1024 && R >= 64;
+  b.sequences = R;
+  b.msaPairedBits = !if2;
+  b.pairedRows = 0;
+  if (if2) b.msaPaired.clear();
+  if (totalCells >= 512 * 1024) {
+    const uint8_t maskVal = allActive ? (uint8_t)1 : (uint8_t)0;
+    detail::parallelFor(if2 ? 3 : 4, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) {
+        if (k == 0) b.msa.assign(totalCells, MSA_GAP);
+        else if (k == 1) b.msaMask.assign(totalCells, maskVal);
+        else if (k == 2) b.deletionMatrix.assign(totalCells, 0);
+        else b.msaPaired.assign(totalCells, 0);
+      }
+    });
+  } else {
+    b.msa.assign(totalCells, MSA_GAP);
+    b.msaMask.assign(totalCells, allActive ? (uint8_t)1 : (uint8_t)0);
+    b.deletionMatrix.assign(totalCells, 0);
+    if (!if2) b.msaPaired.assign(totalCells, 0);
+  }
+
+  const size_t tStride = (size_t)T;
+  // Scatter flat byte rows into b.msa / b.deletionMatrix / b.msaPaired in parallel with contiguous memcpy.
+  if (R > 0) {
+    int8_t* mRow = b.msa.data();
+    uint8_t* mkRow = allActive ? nullptr : b.msaMask.data();
+    int* prRow = if2 ? nullptr : b.msaPaired.data();
+    const uint8_t* fRow = flag.data();
+    for (int t = 0; t < T; ++t) {
+      const int c = chainOf[t];
+      if (c >= 0 && b.seqMask[t] > 0) {
+        if (mkRow) mkRow[t] = 1;
+        if (prRow) prRow[t] = (int)fRow[c];
+        mRow[t] = query[t];
+      }
+    }
+  }
+  auto scatterRange = [&](size_t lo, size_t hi, size_t) {
+    for (size_t ur = lo; ur < hi; ++ur) {
+      const int r = 1 + (int)ur;
+      const int* pRow = pairing.data() + (size_t)r * (size_t)C;
+      const uint8_t* fRow = flag.data() + (size_t)r * (size_t)C;
+      const size_t rOff = (size_t)r * tStride;
+      int8_t* mRow = b.msa.data() + rOff;
+      uint8_t* mkRow = allActive ? nullptr : (b.msaMask.data() + rOff);
+      uint8_t* dRow = if2 ? (b.deletionMatrix.data() + rOff) : nullptr;
+      int* prRow = if2 ? nullptr : (b.msaPaired.data() + rOff);
+      for (const auto& run : runs) {
+        if (!run.active) continue;
+        const int c = run.chain;
+        const int len = run.tEnd - run.tStart;
+        if (mkRow) std::memset(mkRow + run.tStart, 1, (size_t)len);
+        if (prRow) {
+          const int fv = (int)fRow[c];
+          if (fv) std::fill_n(prRow + run.tStart, len, fv);
+        }
+        const int s = pRow[c];
+        if (s < 0 || !msa[c]) continue;
+        const FlatBoltzMsa& fm = *msa[c];
+        const size_t ro = fm.rowOff[(size_t)s];
+        const int tokSz = (int)(fm.rowOff[(size_t)s + 1] - ro);
+        const int8_t* srcTok = fm.tokens.data() + ro;
+        const uint8_t* srcDel = (if2 && fm.hasDeletions) ? (fm.deletions.data() + ro) : nullptr;
+        if (run.contigCols) {
+          const int col0 = run.colStart;
+          const int avail = col0 < tokSz ? std::min(len, tokSz - col0) : 0;
+          if (avail > 0) {
+            std::memcpy(mRow + run.tStart, srcTok + col0, (size_t)avail);
+            if (dRow && srcDel) std::memcpy(dRow + run.tStart, srcDel + col0, (size_t)avail);
+          }
+        } else {
+          for (int t = run.tStart; t < run.tEnd; ++t) {
+            const int64_t col = (int64_t)b.residueIndex[t] - 1;
+            if (col >= 0 && col < (int64_t)tokSz) {
+              mRow[t] = srcTok[(size_t)col];
+              if (dRow && srcDel) dRow[t] = srcDel[(size_t)col];
+            }
+          }
+        }
+      }
+    }
+  };
+  if (R > 1) {
+    if (usePar) detail::parallelFor((size_t)(R - 1), 64, scatterRange);
+    else scatterRange(0, (size_t)(R - 1), 0);
+  }
+
+  // L1-tiled 64-column parallel profile (+ deletionMean for if2) directly over flat b.msa / b.deletionMatrix.
+  std::vector<int> chainRows(C, 0);
+  if (if2) for (int c = 0; c < C; ++c) chainRows[c] = std::min(depth[c], R);
+  const int nTiles = (T + 63) / 64;
+  auto accumTiles = [&](size_t tLo, size_t tHi, size_t) {
+    const int8_t* mBase = b.msa.data();
+    const uint8_t* dBase = b.deletionMatrix.data();
+    for (size_t tile = tLo; tile < tHi; ++tile) {
+      const int c0 = (int)tile * 64;
+      const int cw = std::min(64, T - c0);
+      uint32_t colCnt[64][32] = {};
+      uint64_t colDel[64] = {};
+      if (!if2) {
+        for (int r0 = 0; r0 < R; r0 += 255) {
+          const int rn = std::min(255, R - r0);
+          uint8_t b0[64][32] = {};
+          uint8_t b1[64][32] = {};
+          int r = 0;
+          for (; r + 2 <= rn; r += 2) {
+            const int8_t* s0 = mBase + (size_t)(r0 + r) * tStride + (size_t)c0;
+            const int8_t* s1 = s0 + tStride;
+            for (int k = 0; k < cw; ++k) {
+              const unsigned v0 = (unsigned)(int)s0[k];
+              const unsigned v1 = (unsigned)(int)s1[k];
+              if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+              if (v1 < (unsigned)RESTYPES) b1[k][v1] += 1;
+            }
+          }
+          if (r < rn) {
+            const int8_t* s0 = mBase + (size_t)(r0 + r) * tStride + (size_t)c0;
+            for (int k = 0; k < cw; ++k) {
+              const unsigned v0 = (unsigned)(int)s0[k];
+              if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+            }
+          }
+          for (int k = 0; k < cw; ++k)
+            for (int j = 0; j < RESTYPES; ++j) colCnt[k][j] += (uint32_t)b0[k][j] + (uint32_t)b1[k][j];
+        }
+        for (int k = 0; k < cw; ++k) {
+          const int t = c0 + k;
+          for (int j = 0; j < RESTYPES; ++j) b.profile[(size_t)t * RESTYPES + j] = (float)((double)colCnt[k][j] / R);
+          b.deletionMean[t] = 0.f;
+        }
+      } else {
+        int maxRowsTile = 0;
+        int colLim[64];
+        bool uniform = true;
+        for (int k = 0; k < cw; ++k) {
+          const int c = chainOf[c0 + k];
+          colLim[k] = c >= 0 ? chainRows[c] : 0;
+          if (colLim[k] > maxRowsTile) maxRowsTile = colLim[k];
+          if (colLim[k] != colLim[0]) uniform = false;
+        }
+        for (int r0 = 0; r0 < maxRowsTile; r0 += 255) {
+          const int rn = std::min(255, maxRowsTile - r0);
+          uint8_t b0[64][32] = {};
+          if (uniform) {
+            for (int r = 0; r < rn; ++r) {
+              const size_t off = (size_t)(r0 + r) * tStride + (size_t)c0;
+              const int8_t* s0 = mBase + off;
+              const uint8_t* dl = dBase + off;
+              for (int k = 0; k < cw; ++k) {
+                const unsigned v0 = (unsigned)(int)s0[k];
+                if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+                colDel[k] += dl[k];
+              }
+            }
+          } else {
+            for (int r = 0; r < rn; ++r) {
+              const int rr = r0 + r;
+              const size_t off = (size_t)rr * tStride + (size_t)c0;
+              const int8_t* s0 = mBase + off;
+              const uint8_t* dl = dBase + off;
+              for (int k = 0; k < cw; ++k) {
+                if (rr < colLim[k]) {
+                  const unsigned v0 = (unsigned)(int)s0[k];
+                  if (v0 < (unsigned)RESTYPES) b0[k][v0] += 1;
+                  colDel[k] += dl[k];
+                }
+              }
+            }
+          }
+          for (int k = 0; k < cw; ++k)
+            for (int j = 0; j < RESTYPES; ++j) colCnt[k][j] += (uint32_t)b0[k][j];
+        }
+        for (int k = 0; k < cw; ++k) {
+          const int t = c0 + k;
+          const int c = chainOf[t];
+          if (c < 0) continue;
+          const int rows = chainRows[c];
+          for (int j = 0; j < RESTYPES; ++j) b.profile[(size_t)t * RESTYPES + j] = (float)((double)colCnt[k][j] / rows);
+          b.deletionMean[t] = (float)((double)colDel[k] / rows);
+        }
+      }
+    }
+  };
+  if (usePar && nTiles >= 2) detail::parallelFor((size_t)nTiles, 1, accumTiles);
+  else accumTiles(0, (size_t)nTiles, 0);
   return true;
 }
 

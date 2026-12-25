@@ -16,6 +16,7 @@
 #include <functional>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -2397,119 +2398,154 @@ inline uint32_t hashOf(const std::string& text) {      // FNV-1a over the UTF-16
 #include "canon_rank.h"
 namespace lf::chem {
 
-inline Component smilesComponent(const std::string& smiles, const std::string& code) {
-  Graph g = parseSmiles(smiles);
-  // the geometry follows the perceived aromaticity, not the letter case: a Kekule SMILES (PubChem's) is the same molecule
-  const std::vector<int> orders = rdkitBondOrders(g);
-  for (size_t k = 0; k < g.bonds.size(); ++k)
-    if (orders[k] == 4) g.bonds[k].aromatic = g.atoms[g.bonds[k].from].aromatic = g.atoms[g.bonds[k].to].aromatic = true;
-  Bounds bounds = distanceBounds(g);
-  int contradictions = smoothBounds(bounds);
-  if (contradictions > 0)
-    throw std::runtime_error(code + ": " + std::to_string(contradictions) + " distance bound" + (contradictions == 1 ? "" : "s")
-                             + " contradict themselves after smoothing; this molecule's geometry rules disagree");
-  Restraints R;
-  R.chiral = chiralCentres(g);
-  R.planar = planarQuadruples(g, bounds.rings);
-  R.linear = linearTriples(g, bounds.sigma, bounds.pi);
-  double seed = hashOf(smiles);
+// Shared batch builder for 1+ SMILES ligands: prepares graphs sequentially (exact error precedence),
+// then schedules all K * 16 conformer attempts immediately in one flat worker wave with per-ligand earlyStop.
+inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<std::string, std::string>>& items) {
+  const size_t K = items.size();
+  std::vector<Component> out;
+  out.reserve(K);
+  if (K == 0) return out;
+  struct Prep {
+    Graph g;
+    std::vector<int> orders;
+    Bounds bounds;
+    Restraints R;
+    double seed = 0.0;
+    std::unique_ptr<detail::PackedBounds> PB;
+    std::unique_ptr<detail::PreparedRestraints> PR;
+  };
+  std::vector<Prep> preps(K);
+  size_t maxAtoms = 0;
+  for (size_t k = 0; k < K; ++k) {
+    Prep& p = preps[k];
+    p.g = parseSmiles(items[k].first);
+    // the geometry follows the perceived aromaticity, not the letter case: a Kekule SMILES (PubChem's) is the same molecule
+    p.orders = rdkitBondOrders(p.g);
+    for (size_t b = 0; b < p.g.bonds.size(); ++b)
+      if (p.orders[b] == 4) p.g.bonds[b].aromatic = p.g.atoms[p.g.bonds[b].from].aromatic = p.g.atoms[p.g.bonds[b].to].aromatic = true;
+    p.bounds = distanceBounds(p.g);
+    int contradictions = smoothBounds(p.bounds);
+    if (contradictions > 0)
+      throw std::runtime_error(items[k].second + ": " + std::to_string(contradictions) + " distance bound" + (contradictions == 1 ? "" : "s")
+                               + " contradict themselves after smoothing; this molecule's geometry rules disagree");
+    p.R.chiral = chiralCentres(p.g);
+    p.R.planar = planarQuadruples(p.g, p.bounds.rings);
+    p.R.linear = linearTriples(p.g, p.bounds.sigma, p.bounds.pi);
+    p.seed = hashOf(items[k].first);
+    p.PB = std::make_unique<detail::PackedBounds>(p.bounds);
+    p.PR = std::make_unique<detail::PreparedRestraints>(p.R, p.bounds.torsions);
+    if (p.g.atoms.size() > maxAtoms) maxAtoms = p.g.atoms.size();
+  }
   const int attempts = 16;
-  const detail::PackedBounds PB(bounds);
-  const detail::PreparedRestraints PR(R, bounds.torsions);
-  detail::EmbedWorkspace embWs;
-  detail::RefineWorkspace refWs;
-  std::vector<double> start;
-  detail::embedBoundsWith(bounds, seed, embWs, start);
-  Refined best = detail::refineCoordinatesWith(start, PB, PR, refWs);
-  if (!(best.error < 1e-3)) {
-    size_t maxThreads = (size_t)std::thread::hardware_concurrency();
-    if (maxThreads == 0) maxThreads = 1;
-    if (maxThreads > 8) maxThreads = 8;
-    const size_t nWorkers = g.atoms.size() >= 12 ? std::min<size_t>(maxThreads, (size_t)(attempts - 1)) : 1;
-    if (nWorkers <= 1) {
-      for (int attempt = 1; attempt < attempts; ++attempt) {
-        detail::embedBoundsWith(bounds, seed + attempt * 7919.0, embWs, start);
-        Refined one = detail::refineCoordinatesWith(start, PB, PR, refWs);
-        if (one.error < best.error) best = std::move(one);
-        if (best.error < 1e-3) break;
-      }
-    } else {
-      std::vector<Refined> results((size_t)attempts);
-      std::vector<uint8_t> done((size_t)attempts, 0);
-      std::atomic<int> nextAttempt{1};
-      std::atomic<int> earlyStop{attempts};
-      std::mutex errMu;
-      std::exception_ptr err;
-      auto worker = [&](detail::EmbedWorkspace& ews, detail::RefineWorkspace& rws, std::vector<double>& st) {
-        try {
-          for (;;) {
-            const int a = nextAttempt.fetch_add(1, std::memory_order_relaxed);
-            if (a >= attempts || a >= earlyStop.load(std::memory_order_acquire)) break;
-            detail::embedBoundsWith(bounds, seed + a * 7919.0, ews, st);
-            Refined one = detail::refineCoordinatesWith(st, PB, PR, rws);
-            const bool converged = one.error < 1e-3;
-            results[(size_t)a] = std::move(one);
-            done[(size_t)a] = 1;
-            if (converged) {
-              int prev = earlyStop.load(std::memory_order_relaxed);
-              while (a < prev && !earlyStop.compare_exchange_weak(prev, a, std::memory_order_release, std::memory_order_relaxed)) {}
-            }
-          }
-        } catch (...) {
-          std::lock_guard<std::mutex> lk(errMu);
-          if (!err) err = std::current_exception();
+  const size_t totalTasks = K * (size_t)attempts;
+  std::vector<Refined> results(totalTasks);
+  std::vector<uint8_t> done(totalTasks, 0);
+  auto earlyStop = std::make_unique<std::atomic<int>[]>(K);
+  for (size_t k = 0; k < K; ++k) earlyStop[k].store(attempts, std::memory_order_relaxed);
+  std::atomic<size_t> nextTask{0};
+
+  size_t maxThreads = (size_t)std::thread::hardware_concurrency();
+  if (maxThreads == 0) maxThreads = 1;
+  if (maxThreads > 8) maxThreads = 8;
+  const size_t nWorkers = maxAtoms >= 12 ? std::min<size_t>(maxThreads, totalTasks) : 1;
+
+  std::mutex errMu;
+  std::exception_ptr err;
+  auto worker = [&](detail::EmbedWorkspace& ews, detail::RefineWorkspace& rws, std::vector<double>& st) {
+    try {
+      for (;;) {
+        const size_t t = nextTask.fetch_add(1, std::memory_order_relaxed);
+        if (t >= totalTasks) break;
+        const int a = (int)(t / K);
+        const size_t k = t % K;
+        if (a >= earlyStop[k].load(std::memory_order_acquire)) continue;
+        const Prep& p = preps[k];
+        detail::embedBoundsWith(p.bounds, p.seed + a * 7919.0, ews, st);
+        Refined one = detail::refineCoordinatesWith(st, *p.PB, *p.PR, rws);
+        const bool converged = one.error < 1e-3;
+        results[k * (size_t)attempts + (size_t)a] = std::move(one);
+        done[k * (size_t)attempts + (size_t)a] = 1;
+        if (converged) {
+          int prev = earlyStop[k].load(std::memory_order_relaxed);
+          while (a < prev && !earlyStop[k].compare_exchange_weak(prev, a, std::memory_order_release, std::memory_order_relaxed)) {}
         }
-      };
-      std::vector<std::thread> pool;
-      pool.reserve(nWorkers - 1);
-      struct JoinGuard {
-        std::vector<std::thread>& p;
-        ~JoinGuard() { for (auto& th : p) if (th.joinable()) th.join(); }
-      } guard{pool};
-      for (size_t w = 1; w < nWorkers; ++w) {
-        pool.emplace_back([&]() {
-          detail::EmbedWorkspace wEmb;
-          detail::RefineWorkspace wRef;
-          std::vector<double> wStart;
-          worker(wEmb, wRef, wStart);
-        });
       }
-      worker(embWs, refWs, start);
-      for (auto& th : pool) if (th.joinable()) th.join();
-      if (err) std::rethrow_exception(err);
+    } catch (...) {
+      std::lock_guard<std::mutex> lk(errMu);
+      if (!err) err = std::current_exception();
+    }
+  };
+  if (nWorkers <= 1) {
+    detail::EmbedWorkspace ews;
+    detail::RefineWorkspace rws;
+    std::vector<double> st;
+    worker(ews, rws, st);
+  } else {
+    std::vector<std::thread> pool;
+    pool.reserve(nWorkers - 1);
+    struct JoinGuard {
+      std::vector<std::thread>& p;
+      ~JoinGuard() { for (auto& th : p) if (th.joinable()) th.join(); }
+    } guard{pool};
+    for (size_t w = 1; w < nWorkers; ++w) {
+      pool.emplace_back([&]() {
+        detail::EmbedWorkspace wEmb;
+        detail::RefineWorkspace wRef;
+        std::vector<double> wStart;
+        worker(wEmb, wRef, wStart);
+      });
+    }
+    detail::EmbedWorkspace ews;
+    detail::RefineWorkspace rws;
+    std::vector<double> st;
+    worker(ews, rws, st);
+    for (auto& th : pool) if (th.joinable()) th.join();
+  }
+  if (err) std::rethrow_exception(err);
+
+  const auto& symbols = elementSymbols();
+  for (size_t k = 0; k < K; ++k) {
+    const Prep& p = preps[k];
+    const size_t base = k * (size_t)attempts;
+    Refined best = std::move(results[base]);
+    if (!(best.error < 1e-3)) {
       for (int a = 1; a < attempts; ++a) {
-        if (!done[(size_t)a]) break;
-        if (results[(size_t)a].error < best.error) best = std::move(results[(size_t)a]);
+        if (!done[base + (size_t)a]) break;
+        if (results[base + (size_t)a].error < best.error) best = std::move(results[base + (size_t)a]);
         if (best.error < 1e-3) break;
       }
     }
+    Component c;
+    c.code = items[k].second;
+    c.smiles = true;
+    c.smilesText = items[k].first;
+    std::map<std::string, int> counts;
+    for (size_t i = 0; i < p.g.atoms.size(); ++i) {
+      CompAtom a;
+      a.element = p.g.atoms[i].element;
+      a.charge = p.g.atoms[i].charge;
+      auto round = [](double v) { return jsmath::round(v * 1000) / 1000; };
+      a.x = round(best.coordinates[i * 3]); a.y = round(best.coordinates[i * 3 + 1]); a.z = round(best.coordinates[i * 3 + 2]);
+      a.leaving = false;
+      int e = p.g.atoms[i].element;
+      std::string symbol = upper(e >= 1 && e <= (int)symbols.size() ? symbols[e - 1] : "X");
+      a.name = symbol + std::to_string(++counts[symbol]);
+      c.atoms.push_back(a);
+    }
+    for (const auto& centre : p.R.chiral) c.atoms[centre.atom].stereo = true;   // (rf3's chirality features: featurise.h chiralKeysOf)
+    // AROMATIC only where RDKit's aromaticity model perceives it (component.js): an aryl-aryl bond is SINGLE
+    for (size_t b = 0; b < p.g.bonds.size(); ++b) {
+      const Bond& bd = p.g.bonds[b];
+      bool closer = bd.ring && !bd.fromOpener;
+      c.bonds.push_back({closer ? bd.to : bd.from, closer ? bd.from : bd.to, p.orders[b]});
+    }
+    out.push_back(std::move(c));
   }
-  Component c;
-  c.code = code;
-  c.smiles = true;
-  c.smilesText = smiles;
-  std::map<std::string, int> counts;
-  const auto& symbols = elementSymbols();
-  for (size_t i = 0; i < g.atoms.size(); ++i) {
-    CompAtom a;
-    a.element = g.atoms[i].element;
-    a.charge = g.atoms[i].charge;
-    auto round = [](double v) { return jsmath::round(v * 1000) / 1000; };
-    a.x = round(best.coordinates[i * 3]); a.y = round(best.coordinates[i * 3 + 1]); a.z = round(best.coordinates[i * 3 + 2]);
-    a.leaving = false;
-    int e = g.atoms[i].element;
-    std::string symbol = upper(e >= 1 && e <= (int)symbols.size() ? symbols[e - 1] : "X");
-    a.name = symbol + std::to_string(++counts[symbol]);
-    c.atoms.push_back(a);
-  }
-  for (auto& centre : R.chiral) c.atoms[centre.atom].stereo = true;   // (rf3's chirality features: featurise.h chiralKeysOf)
-  // AROMATIC only where RDKit's aromaticity model perceives it (component.js): an aryl-aryl bond is SINGLE
-  for (size_t k = 0; k < g.bonds.size(); ++k) {
-    const Bond& b = g.bonds[k];
-    bool closer = b.ring && !b.fromOpener;
-    c.bonds.push_back({closer ? b.to : b.from, closer ? b.from : b.to, orders[k]});
-  }
-  return c;
+  return out;
+}
+
+inline Component smilesComponent(const std::string& smiles, const std::string& code) {
+  return std::move(smilesComponentsBatch({{smiles, code}})[0]);
 }
 
 
