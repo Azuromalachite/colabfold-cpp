@@ -715,8 +715,13 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     if (const auto* fields = byChain.get(chain)) {
       std::set<std::string> allowed{"description"};
       if (kind == "protein" || kind == "rna") { allowed.insert("unpairedMsa"); allowed.insert("unpairedMsaPath"); }
-      if (kind == "protein") { allowed.insert("pairedMsa"); allowed.insert("pairedMsaPath"); allowed.insert("templates"); }
+      if (kind == "protein") { allowed.insert("pairedMsa"); allowed.insert("pairedMsaPath"); allowed.insert("templates"); allowed.insert("proteinContext"); }
       keys(*fields, allowed, "folding_input chain " + chain);
+      if (const auto* context = fields->get("proteinContext")) {
+        std::vector<std::string> retained;
+        for (int r : rs) retained.push_back(residues[r].code);
+        readProteinContext(*context, retained, chain);
+      }
       for (const auto& [key, v] : fields->o) {
         if ((key == "unpairedMsa" || key == "unpairedMsaPath") && block.count("msa_paths_by_chain_id") && block.at("msa_paths_by_chain_id").count(chain))
           throw std::runtime_error("MSA specified in two categories for chain " + chain);

@@ -125,6 +125,13 @@ struct Modification { std::string code; double position; };
 struct OptText { bool present = false; std::string text; };     // null / a string ("" is the asked-for none)
 // a row's template: "search", or "upload" - an inline mmCIF and, where the job gives one, its residue mapping
 struct EntityTemplate { std::string kind; std::string text; bool hasMapping = false; std::vector<std::pair<int, int>> mapping; };
+// For a structural crop, the tower still reads all original CCD residues.
+// indices maps each retained sequence position (not an author ID) to its source.
+struct ProteinContext {
+  std::vector<std::string> residues;
+  std::vector<int> indices;
+};
+
 struct Entity {
   std::string type, value;
   // a ligand's codes the job's userCCD defines, which need not look like the dictionary's (web/job-json.js)
@@ -135,6 +142,7 @@ struct Entity {
   bool hasInlineMsa = false;
   OptText unpairedMsa, pairedMsa;
   std::optional<EntityTemplate> templ;
+  std::optional<ProteinContext> proteinContext;
 };
 
 struct BondRowEnd { std::string chain; int residue; bool hasAtom; std::string atom; };
@@ -225,6 +233,34 @@ inline bool ccdShaped(const std::string& code) {
   if (code.empty() || code.size() > 5) return false;
   for (char c : code) if (!std::isalnum((unsigned char)c) || std::islower((unsigned char)c)) return false;
   return true;
+}
+inline const std::map<char, std::string>& proteinCodes() {
+  static const std::map<char, std::string> three = {
+      {'A', "ALA"}, {'R', "ARG"}, {'N', "ASN"}, {'D', "ASP"}, {'C', "CYS"}, {'Q', "GLN"}, {'E', "GLU"}, {'G', "GLY"},
+      {'H', "HIS"}, {'I', "ILE"}, {'L', "LEU"}, {'K', "LYS"}, {'M', "MET"}, {'F', "PHE"}, {'P', "PRO"}, {'S', "SER"},
+      {'T', "THR"}, {'W', "TRP"}, {'Y', "TYR"}, {'V', "VAL"}};
+  return three;
+}
+inline ProteinContext readProteinContext(const Json& context, const std::vector<std::string>& retained,
+                                         const std::string& where) {
+  const auto error = where + ": invalid proteinContext";
+  if (!context.isObject() || context.o.size() != 2) refuse(error);
+  const auto *residues = context.get("residues"), *indices = context.get("indices");
+  if (!residues || !residues->isArray() || !indices || !indices->isArray() ||
+      indices->a.size() != retained.size()) refuse(error);
+  ProteinContext full;
+  for (const auto& code : residues->a) {
+    if (!code.isString() || !ccdShaped(code.s)) refuse(error + " CCD code");
+    full.residues.push_back(code.s);
+  }
+  for (const auto& index : indices->a) {
+    if (!index.isNumber() || !jsIsInteger(index.n) || index.n < 0 || index.n >= full.residues.size() ||
+        (!full.indices.empty() && index.n <= full.indices.back())) refuse(error + " indices");
+    if (full.residues[(size_t)index.n] != retained[full.indices.size()])
+      refuse(error + ": retained residue does not match the structure");
+    full.indices.push_back((int)index.n);
+  }
+  return full;
 }
 inline std::optional<std::string> modificationProblem(const Modification& m, const std::string& sequence,
                                                      const std::vector<std::string>& userCodes = {}) {
@@ -378,6 +414,7 @@ struct LigandRef {                 // expandEntities' ligandCodes entry
 };
 struct ChainModification { int chain; double position; std::string code; };
 struct Expanded {
+  std::map<int, ProteinContext> proteinContexts;
   std::vector<std::string> chains, chainKinds;
   std::vector<LigandRef> ligands;
   // every chain's id as the job names it, in asym order (the polymers, then the ligands: jobFromJson sorts them so),
@@ -432,6 +469,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
       else x.ligandIds.push_back(id);
       if (e.type == "protein" || e.type == "dna" || e.type == "rna") {
         for (auto& m : e.modifications) x.modifications.push_back({(int)x.chains.size(), m.position, upper(trimWs(m.code))});
+        if (e.proteinContext) x.proteinContexts[(int)x.chains.size()] = *e.proteinContext;
         x.chainKinds.push_back(e.type);
         if (e.templ && e.type == "protein") x.templates.push_back({(int)x.chains.size(), *e.templ});
         std::string seq = cleanSequence(e.value);
@@ -482,10 +520,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
     return total - 1;
   };
   // the crosslinks after every other ligand, each bonded to its two residues (web/entities.js)
-  static const std::map<char, std::string> three = {
-      {'A', "ALA"}, {'R', "ARG"}, {'N', "ASN"}, {'D', "ASP"}, {'C', "CYS"}, {'Q', "GLN"}, {'E', "GLU"}, {'G', "GLY"},
-      {'H', "HIS"}, {'I', "ILE"}, {'L', "LEU"}, {'K', "LYS"}, {'M', "MET"}, {'F', "PHE"}, {'P', "PRO"}, {'S', "SER"},
-      {'T', "THR"}, {'W', "TRP"}, {'Y', "TYR"}, {'V', "VAL"}};
+  const auto& three = proteinCodes();
   for (auto& e : entities) {
     if (e.type != "crosslink") continue;
     auto parsed = parseCrosslink(e.value);
@@ -707,7 +742,7 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
                          {"dna", {"sequence", "modifications", "count"}}, {"rna", {"sequence", "modifications", "count"}},
                          {"ligand", {"ligand", "ion", "count"}}}},
     {"alphafold3", {{"protein", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath", "pairedMsa",
-                                 "pairedMsaPath", "templates"}},
+                                 "pairedMsaPath", "templates", "proteinContext"}},
                     {"dna", {"id", "sequence", "modifications", "description"}},
                     {"rna", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath"}},
                     {"ligand", {"id", "ccdCodes", "smiles", "description"}}}}};
@@ -876,6 +911,15 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     }
     e.type = type->second.first;
     e.value = upper(trimWs(sequence->s));
+    if (const auto* context = body.get("proteinContext")) {
+      std::vector<std::string> retained;
+      for (char c : e.value) retained.push_back(proteinCodes().count(c) ? proteinCodes().at(c) : "UNK");
+      for (const auto& m : e.modifications) {
+        if (m.position < 1 || m.position > retained.size()) refuse(where + ": invalid modification position");
+        retained[(size_t)m.position - 1] = m.code;
+      }
+      e.proteinContext = readProteinContext(*context, retained, where);
+    }
     out.entities.push_back(std::move(e));
   }
   // checkChainIds: a chain id is upper-case ASCII letters and names one chain - AlphaFold 3's rule
