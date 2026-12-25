@@ -346,25 +346,18 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   if (propagating && mode != "equilibrium") throw std::runtime_error("--propagate-from samples in equilibrium mode, not --mode=" + mode);
   if (mode != "structure" && mode != "equilibrium") throw std::runtime_error("--mode=" + mode + ": structure or equilibrium");
 
-  // the components: the job's userCCD, the fixtures, a local dictionary (--ccd), else the per-component cache / RCSB
-  std::map<std::string, std::string> user;
-  if (const Json* u = json.get("userCCD"); u && u->isString()) {
-    const std::string& text = u->s;
-    std::vector<size_t> starts;
-    for (size_t at = 0; at < text.size(); at = text.find('\n', at), at = at == std::string::npos ? text.size() : at + 1)
-      if (text.compare(at, 5, "data_") == 0) starts.push_back(at);
-    for (size_t i = 0; i < starts.size(); ++i) {
-      std::string block = text.substr(starts[i], (i + 1 < starts.size() ? starts[i + 1] : text.size()) - starts[i]);
-      std::string code = upper(stripQuotes(cifValue(block, "_chem_comp.id")));
-      if (!code.empty()) user[code] = block;
-    }
-  }
+  // the components: the job's userCCD, standard/crosslinkers, fixtures, a local dictionary (--ccd), else RCSB cache
+  std::map<std::string, std::string> user = job.userCcd;
   std::string fixtures = fetch::home() + "/tools/fixtures/ccd", dictionary = args.option("ccd");
   std::map<std::string, std::string> cache;
   bioemu2::CcdReader ccd = [user, fixtures, dictionary, cache](const std::string& raw) mutable {
     std::string code = upper(raw);
     auto u = user.find(code);
     if (u != user.end()) return u->second;
+    auto& standard = standardComponentTexts();
+    auto s = standard.find(code);
+    if (s != standard.end()) return s->second;
+    if (const std::string* bridge = crosslinkerComponent(code)) return *bridge;
     auto c = cache.find(code);
     if (c != cache.end()) return c->second;
     std::string text, path = fixtures + "/" + code + ".cif";
@@ -515,7 +508,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
                         stereoPath);
       }
     }
-    bioemu2::SteeringTables S = bioemu2::steeringTables(F, bioemu2::parseStereoTables(readFile(stereoPath)), &ccd);
+    bioemu2::SteeringTables S = bioemu2::steeringTables(F, bioemu2::parseStereoTables(readFile(stereoPath)), &ccd, 10.0, &job.userCcd);
     for (const char* name : {"atom_pad_mask", "atom_chain_id", "chain_sizes", "symmetric_chain_index", "interchain_steric_atom_mask",
                              "interchain_bonded_pair_key", "polymer_steric_atom_mask", "polymer_bonded_pair_key",
                              "polymer_local_clash_index", "bond_index", "angle_index", "rdkit_bounds_index",
