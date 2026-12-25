@@ -102,7 +102,12 @@ inline size_t estimateDumpSize(const Json& j, int depth = 0) {
     const size_t n = j.a.size();
     if (n == 0) return 2;
     if (j.a[0].isNumber()) return 2 + n * 8;
-    if (j.a[0].isString()) return 2 + n * (j.a[0].s.size() + 3);
+    if (j.a[0].isString()) {
+      size_t est = 2;
+      for (size_t i = 0; i < n; ++i)
+        est += j.a[i].isString() ? (j.a[i].s.size() + 3) : 16;
+      return est;
+    }
     if (depth >= 2) return 2 + n * 16;
     size_t est = 2 + n;
     for (size_t i = 0; i < n; ++i) est += estimateDumpSize(j.a[i], depth + 1);
