@@ -1104,7 +1104,7 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     for (size_t ei = 0; ei < nEnt; ++ei) {
       const auto& sp = entitySpecs[ei];
       entities.push_back(rf3_detail::parseCompactEntityFromKept(sp.paired, sp.unpaired, sp.seq, sp.rna, entityKept[ei]));
-      entityKept[ei] = {};
+      std::vector<rf3_detail::RecSlice>{}.swap(entityKept[ei]);
       if (!entities.back().sixDigitFast) allSixDigit = false;
     }
   }
