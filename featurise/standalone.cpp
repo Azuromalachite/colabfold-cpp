@@ -223,6 +223,8 @@ FOLD
                            then Boltz-2's affinity head on the best-ipTM sample: <out>_affinity.json (log10 IC50 in
                            uM, the binder probability). On a resident server, each job's flag (--server=<dir>); in a
                            --batch, a line's, or the command's for every line that names none
+  --fast-affinity          that second pass at the fold's own precision, not float32: about 2.4 times faster on an H100,
+                           the values a few percent off (bench/affinity/README.md)
   --motif=<file>           each diffusion step's denoised estimate has these atoms put at these coordinates - lines
                            "<token> <atom> <x> <y> <z>" (a token 0-based, or -<asym id> for a whole chain, a ligand's
                            atoms found by name), at least three; the target is fitted rigidly onto the estimate's own
@@ -655,7 +657,7 @@ static const PortSpec& portSpec(const std::string& port) {
       here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
        "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "msa-draw", "recycle-tolerance",
        "save-embeddings", "embeddings-only", "pair-precision", "load-pair-embedding", "load-single-embedding",
-       "save-distogram", "chai-second-order", "frames", "affinity"}),
+       "save-distogram", "chai-second-order", "frames", "affinity", "fast-affinity"}),
       {}, false, featuriseAf3Into};
   // (an AF2 --seed is the featuriser's: it draws the alignment and writes the dropout seed into the input, as a cold fold)
   static const PortSpec AF2 = {"af2", here({"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "save-distogram",
@@ -813,6 +815,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     // --affinity on the command: every line's binder, where the line names none (Boltz-2 screening one target's ligands)
     if (!run.args.option("affinity").empty() && !lineFlags.count("affinity"))
       l.job.push_back("--affinity=" + run.args.option("affinity"));
+    if (run.args.has("fast-affinity") && !lineFlags.count("fast-affinity")) l.job.push_back("--fast-affinity");
     l.cif = normalizedJob(l.feat);
     if (l.cif) checkCifJobFlags(l.feat, l.out, p.port);
     else checkNonCifFlags(l.feat);
@@ -1097,7 +1100,7 @@ static int manyFolds(Run& run, const PortSpec& p, const std::vector<std::string>
                      const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("serve").empty()) return serveHere(run, p, without(foldArgs, {"out", "batch"}), extra, fold, argv0);
   // (--affinity is each job's, never a server's: a batch hands the command's to every line that names none - servedBatch)
-  if (!run.args.option("batch").empty()) return servedBatch(run, p, without(foldArgs, {"out", "batch", "affinity"}), extra, fold, argv0);
+  if (!run.args.option("batch").empty()) return servedBatch(run, p, without(foldArgs, {"out", "batch", "affinity", "fast-affinity"}), extra, fold, argv0);
   return -1;
 }
 
