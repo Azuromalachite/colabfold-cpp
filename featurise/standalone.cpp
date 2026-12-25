@@ -830,7 +830,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   if (lines.empty()) throw std::runtime_error("no folds in " + run.args.option("batch"));
   // A fold's extra files start with <stem>_. Reserve that prefix too, whatever the port writes.
   namespace fs = std::filesystem;
-  std::map<std::string, const Line*> stems;
+  std::map<std::string, const Line*> stems, framesDirs;
   auto conflict = [](const Line& a, const Line& b) {
     throw std::runtime_error("--batch output conflict between line " + std::to_string(a.number) + " (" + a.out +
                              ") and line " + std::to_string(b.number) + " (" + b.out + ")");
@@ -842,6 +842,18 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       stem.resize(stem.size() - 4);
     auto [it, added] = stems.emplace(stem, &line);
     if (!added) conflict(*it->second, line);
+    std::string frames;
+    for (const auto& f : line.job)
+      if (f.compare(0, 9, "--frames=") == 0) frames = f.substr(9);
+    if (!frames.empty()) {
+      std::string dir = fs::weakly_canonical(fs::path(frames)).lexically_normal().string();
+      while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+      auto [fit, fadded] = framesDirs.emplace(dir, &line);
+      if (!fadded)
+        throw std::runtime_error("--batch --frames conflict between line " + std::to_string(fit->second->number) +
+                                 " (" + fit->second->out + ") and line " + std::to_string(line.number) + " (" + line.out +
+                                 "): both stream into " + dir);
+    }
   }
   for (const auto& [stem, line] : stems) {
     for (auto i = stem.find('_', stem.rfind('/') + 1); i != std::string::npos; i = stem.find('_', i + 1)) {
@@ -994,6 +1006,10 @@ static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>
       if (flagName(f) == "seed") featuriser += f + "\n";
   for (auto& f : plus(extra, p.lineExtra(run.args))) featuriser += f + "\n";
   writeText(dir + "/featurise", featuriser);
+  std::string serverFlags;
+  for (auto& f : run.list)
+    if (flagName(f) == "embeddings-only") serverFlags += f + "\n";
+  writeText(dir + "/flags", serverFlags);
   writeText(dir + "/port", p.port + "\n");
   writeText(dir + "/model", run.model + "\n");
   writeText(dir + "/pid", std::to_string(getpid()) + "\n");
@@ -1028,8 +1044,16 @@ static int serverClient(Run& run, const PortSpec& p) {
   if (!run.args.option("a3m").empty() && readsNoAlignment(p.port, model))
     throw std::runtime_error(model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
   const bool cifInput = normalizedJob(run.list);
-  if (cifInput) checkCifJobFlags(run.list, run.out, p.port);
-  else checkNonCifFlags(run.list);
+  if (cifInput) {
+    std::vector<std::string> checkFlags = run.list;
+    if (fetch::exists(dir + "/flags")) {
+      std::istringstream in(readFile(dir + "/flags"));
+      for (std::string l; std::getline(in, l);) if (!l.empty()) checkFlags.push_back(l);
+    }
+    checkCifJobFlags(checkFlags, run.out, p.port);
+  } else {
+    checkNonCifFlags(run.list);
+  }
   if (p.port == "af2" && run.args.has("use-dropout") && model.find("multimer") != std::string::npos)
     throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   // the featuriser's flags for the server's model, as the server wrote them (an older cf-af3's: AlphaFold 3's own)
