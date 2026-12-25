@@ -25,7 +25,8 @@ struct TempDirGuard {
     if (!dir.empty()) {
       const size_t slash = dir.rfind('/');
       const std::string parent = slash == std::string::npos ? dir : dir.substr(0, slash);
-      if (system(("rm -rf " + search::shellQuote(parent)).c_str())) {}
+      std::error_code ec;
+      std::filesystem::remove_all(parent, ec);
     }
   }
   void release() { dir.clear(); files.clear(); }
@@ -684,8 +685,11 @@ static int jobStatus(const std::string& path) {
   return whole && code >= INT_MIN && code <= INT_MAX ? (int)code : -1;
 }
 static bool removeBatchDir(const std::string& dir) {
-  const std::string parent = dir.substr(0, dir.rfind('/'));
-  return system(("rm -rf " + search::shellQuote(parent)).c_str()) == 0 && !fetch::exists(parent);
+  const size_t slash = dir.rfind('/');
+  const std::string parent = slash == std::string::npos ? dir : dir.substr(0, slash);
+  std::error_code ec;
+  std::filesystem::remove_all(parent, ec);
+  return !ec && !std::filesystem::exists(parent, ec);
 }
 static std::atomic<int> BATCH_FAILED{0};
 static std::atomic<bool> BATCH_REPORTED{false};

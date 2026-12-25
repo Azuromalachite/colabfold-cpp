@@ -93,7 +93,7 @@ inline void addEsm2Inputs(Entries& e, const Batch& b, const FeaturiseOptions& o)
     auto it = rowOfResidue.find(b.residueOfToken[t]);
     if (b.residueOfToken[t] >= 0 && it != rowOfResidue.end()) tokenRow[t] = it->second;
   }
-  e.i("esm.ids", ids); e.i("esm.chainLengths", chainLengths); e.i("esm.tokenRow", tokenRow);
+  e.i("esm.ids", std::move(ids)); e.i("esm.chainLengths", std::move(chainLengths)); e.i("esm.tokenRow", std::move(tokenRow));
 }
 
 // chiralCentres: rf3's chiral features from the featuriser's keys (every CCD stereocentre), three impropers a side
@@ -113,9 +113,10 @@ inline void addChiralCentres(Entries& e, const Batch& b) {
       angles.push_back((float)((volume > 0) - (volume < 0)) * (float)CHIRAL_ANGLE);
     }
   }
-  e.i("chiral.centers", centers);
-  e.t("chiral.angles", angles);
-  e.m("chiral.count", (double)angles.size());
+  const double chiralCount = (double)angles.size();
+  e.i("chiral.centers", std::move(centers));
+  e.t("chiral.angles", std::move(angles));
+  e.m("chiral.count", chiralCount);
 }
 
 // ---------------------------------------------------------------- OpenDDE's structural tokens
@@ -260,21 +261,21 @@ inline void addStructural(Entries& e, const Batch& b) {
   e.m(p + "tokens", n); e.m(p + "dense", dense); e.m(p + "subsets", s.subsets); e.m(p + "atomCount", s.atomCount);
   e.m(p + "shape.tokens", n); e.m(p + "shape.dense", dense); e.m(p + "shape.subsets", s.subsets);
   e.m(p + "shape.queries", QUERIES); e.m(p + "shape.keys", s.keys);
-  e.i(p + "aatype", s.aatype); e.i(p + "residueIndex", s.residueIndex); e.i(p + "tokenIndex", s.tokenIndex);
-  e.i(p + "asymId", s.asymId); e.i(p + "entityId", s.entityId); e.i(p + "symId", s.symId); e.t(p + "seqMask", s.seqMask);
-  e.t(p + "refPos", s.refPos); e.t(p + "refMask", s.refMask); e.i(p + "refElement", s.refElement); e.t(p + "refCharge", s.refCharge);
-  e.i(p + "refAtomNameChars", s.refAtomNameChars); e.i(p + "refSpaceUid", s.refSpaceUid); e.t(p + "predDenseAtomMask", s.refMask);
-  e.t(p + "bondMatrix", bondMatrix); e.i(p + "residueOfToken", s.residueOfToken);
-  addGather(e, p + "tokenAtomsToQueries", s.tokenAtomsToQueries);
-  addGather(e, p + "queriesToTokenAtoms", s.queriesToTokenAtoms);
-  addGather(e, p + "queriesToKeys", s.queriesToKeys);
-  addGather(e, p + "tokensToQueries", s.tokensToQueries);
-  addGather(e, p + "tokensToKeys", s.tokensToKeys);
-  addGather(e, p + "tokenAtomsToPseudoBeta", s.tokenAtomsToPseudoBeta);
-  e.i(p + "features.residueIndex", s.residueIndex); e.i(p + "features.tokenIndex", s.tokenIndex);
-  e.i(p + "features.asymId", s.asymId); e.i(p + "features.entityId", s.entityId); e.i(p + "features.symId", s.symId);
+  e.i(p + "aatype", std::move(s.aatype)); e.i(p + "residueIndex", s.residueIndex); e.i(p + "tokenIndex", s.tokenIndex);
+  e.i(p + "asymId", s.asymId); e.i(p + "entityId", s.entityId); e.i(p + "symId", s.symId); e.t(p + "seqMask", std::move(s.seqMask));
+  e.t(p + "refPos", std::move(s.refPos)); e.t(p + "refMask", s.refMask); e.i(p + "refElement", std::move(s.refElement)); e.t(p + "refCharge", std::move(s.refCharge));
+  e.i(p + "refAtomNameChars", std::move(s.refAtomNameChars)); e.i(p + "refSpaceUid", std::move(s.refSpaceUid)); e.t(p + "predDenseAtomMask", std::move(s.refMask));
+  e.t(p + "bondMatrix", std::move(bondMatrix)); e.i(p + "residueOfToken", std::move(s.residueOfToken));
+  addGather(e, p + "tokenAtomsToQueries", std::move(s.tokenAtomsToQueries));
+  addGather(e, p + "queriesToTokenAtoms", std::move(s.queriesToTokenAtoms));
+  addGather(e, p + "queriesToKeys", std::move(s.queriesToKeys));
+  addGather(e, p + "tokensToQueries", std::move(s.tokensToQueries));
+  addGather(e, p + "tokensToKeys", std::move(s.tokensToKeys));
+  addGather(e, p + "tokenAtomsToPseudoBeta", std::move(s.tokenAtomsToPseudoBeta));
+  e.i(p + "features.residueIndex", std::move(s.residueIndex)); e.i(p + "features.tokenIndex", std::move(s.tokenIndex));
+  e.i(p + "features.asymId", std::move(s.asymId)); e.i(p + "features.entityId", std::move(s.entityId)); e.i(p + "features.symId", std::move(s.symId));
   e.i("structural.parent", L.parent); e.i("structural.role", L.role);
-  e.i("structural.residueAtomGather", L.residueAtomGather); e.i("structural.residueRepToken", L.residueRepToken);
+  e.i("structural.residueAtomGather", std::move(L.residueAtomGather)); e.i("structural.residueRepToken", std::move(L.residueRepToken));
   // structuralPairFeatures(layout, batch.asymId)
   std::vector<int> sameParent((size_t)n * n), twin((size_t)n * n), prevBackbone((size_t)n * n), nextBackbone((size_t)n * n), rolePair((size_t)n * n);
   auto bb = [&](int i) { return L.role[i] == 1 || L.role[i] == 3 || L.role[i] == 5; };
@@ -299,8 +300,8 @@ inline void addStructural(Entries& e, const Batch& b) {
       else if (base(i) && base(j)) type = 6;
       rolePair[at] = type;
     }
-  e.i("structural.sameParent", sameParent); e.i("structural.twin", twin); e.i("structural.prevBackbone", prevBackbone);
-  e.i("structural.nextBackbone", nextBackbone); e.i("structural.rolePairType", rolePair);
+  e.i("structural.sameParent", std::move(sameParent)); e.i("structural.twin", std::move(twin)); e.i("structural.prevBackbone", std::move(prevBackbone));
+  e.i("structural.nextBackbone", std::move(nextBackbone)); e.i("structural.rolePairType", std::move(rolePair));
 }
 
 }  // namespace lf

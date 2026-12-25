@@ -1491,7 +1491,7 @@ inline Af3Export exportAf3(const Args& args) {
   if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
     std::vector<int> binder(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;
-    E.i("batch.affinityBinder", binder);
+    E.i("batch.affinityBinder", std::move(binder));
     E.t("batch.affinityProfile", affinityProfile(batch));
     E.m("batch.method", 4);
   }
