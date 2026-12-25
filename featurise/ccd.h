@@ -941,10 +941,11 @@ inline std::string readFile(const std::string& path) {
     char tail[4096];
     for (;;) {
       const size_t got = std::fread(tail, 1, sizeof tail, f);
+      const int err = errno;
       if (got > 0) out.append(tail, got);
       if (got < sizeof tail) {
         if (std::ferror(f)) {
-          if (errno == EINTR) { std::clearerr(f); continue; }
+          if (err == EINTR) { std::clearerr(f); continue; }
           throw std::runtime_error("cannot read " + path);
         }
         break;
@@ -955,11 +956,12 @@ inline std::string readFile(const std::string& path) {
   char buf[65536];
   for (;;) {
     const size_t got = std::fread(buf, 1, sizeof buf, f);
+    const int err = errno;
     if (got > 0) out.append(buf, got);
     if (got < sizeof buf) {
       if (std::ferror(f)) {
-        if (errno == EINTR) { std::clearerr(f); continue; }
-        if (errno == EISDIR) break;
+        if (err == EINTR) { std::clearerr(f); continue; }
+        if (err == EISDIR) break;
         throw std::runtime_error("cannot read " + path);
       }
       break;
