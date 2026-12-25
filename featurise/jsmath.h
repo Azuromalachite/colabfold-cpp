@@ -226,8 +226,8 @@ inline double atan2(double y, double x) {
   int32_t hx = hi(x), ix = hx & 0x7FFFFFFF, hy = hi(y), iy = hy & 0x7FFFFFFF;
   uint32_t lx = lo(x), ly = lo(y);
   if (((uint32_t)ix | ((lx | (0u - lx)) >> 31)) > 0x7FF00000u || ((uint32_t)iy | ((ly | (0u - ly)) >> 31)) > 0x7FF00000u) return x + y;
-  if (((hx - 0x3FF00000) | (int32_t)lx) == 0) return atan(y);
-  int m = ((hy >> 31) & 1) | ((hx >> 30) & 2);
+  if ((((uint32_t)hx - 0x3FF00000u) | lx) == 0) return atan(y);
+  int m = (int)(((uint32_t)hy >> 31) | (((uint32_t)hx >> 30) & 2u));
   if ((iy | (int32_t)ly) == 0) {
     switch (m) { case 0: case 1: return y; case 2: return pi + tiny; default: return -pi - tiny; }
   }
@@ -356,7 +356,7 @@ inline const double o_threshold = 7.09782712893383973096e+02,
 
 inline double exp(double x) {
   const int32_t hx0 = hi(x);
-  const int32_t xsb = (hx0 >> 31) & 1;
+  const int32_t xsb = (int32_t)((uint32_t)hx0 >> 31);
   const int32_t hx = hx0 & 0x7fffffff;
   if (hx >= 0x40862E42) {                      // |x| >= 709.78
     if (hx >= 0x7ff00000) {
