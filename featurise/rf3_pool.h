@@ -651,7 +651,6 @@ inline JoinIndexResult joinEntitiesByIndex(const std::vector<MsaVec>& entities, 
       }
     }
     if (!didFast) {
-      rTaxStr = entityTaxStr(e);
       if constexpr (std::is_same_v<TaxMode, uint32_t>) {
         if (st.taxStr.empty() && !st.taxKey.empty()) {
           // Rare switch from compact fast to string fallback mid-join
@@ -679,9 +678,9 @@ inline JoinIndexResult joinEntitiesByIndex(const std::vector<MsaVec>& entities, 
             }
           }
           useCompactFast = false;
-          rTaxStr = entityTaxStr(e);
         }
       }
+      rTaxStr = entityTaxStr(e);
       computeSharedStringRanks(st.taxStr, rTaxStr, rankA, rankB, countA, countB, qRankA, qRankB);
     }
 
