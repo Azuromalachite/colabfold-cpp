@@ -726,11 +726,14 @@ static int hasOtherIonNeigh(const Atoms& at, int iat, int iatIonNeigh) {
 }
 static int getNumH(const std::string& elname, int inpNumH, const std::array<int, 3>* inpNumIsoH, int charge, int radical,
                    int chemBondsValence, int bDoNotAddH) {
+  if (bDoNotAddH) return inpNumH;
   int numH = 0;
   int elNumber;
   if (MIN_ATOM_CHARGE <= charge && MAX_ATOM_CHARGE >= charge
       && ERR_ELEM != (elNumber = elNumberInInternalRefTable(elname))
-      && !kElTable[elNumber].doNotAddH && !bDoNotAddH) {
+      && !kElTable[elNumber].doNotAddH) {
+    static const int kIdxN = elNumberInInternalRefTable("N");
+    static const int kIdxS = elNumberInInternalRefTable("S");
     const auto& e = kElTable[elNumber];
     const int c = NEUTRAL_STATE + charge;
     auto valAt = [&](int i) -> int { return i < e.valLen[c] ? e.val[c][i] : 0; };
@@ -744,8 +747,8 @@ static int getNumH(const std::string& elname, int inpNumH, const std::array<int,
     } else {
       int i = 0;
       for (; (val = valAt(i)) && val < chemBondsValence; i += 1) {}
-      if (elNumber == elNumberInInternalRefTable("N") && !charge && !radical && val == 5) val = 3;
-      else if (elNumber == elNumberInInternalRefTable("S") && !charge && !radical && val == 4 && chemBondsValence == 3) val = 3;
+      if (elNumber == kIdxN && !charge && !radical && val == 5) val = 3;
+      else if (elNumber == kIdxS && !charge && !radical && val == 4 && chemBondsValence == 3) val = 3;
       numH = std::max(0, val - chemBondsValence);
     }
     int numIsoH = 0;
@@ -761,12 +764,18 @@ static int getNumH(const std::string& elname, int inpNumH, const std::array<int,
   return numH;
 }
 
-static std::string elementSymbolOf(int z) {
-  if (!(z >= 1 && z + 1 < nElDataLen)) fail("inchi-norm: unknown element " + std::to_string(z) + " (the library returns no InChI)");
-  std::string s = kElTable[z > 1 ? z + 1 : 0].sym;
-  if (s == "Zy" || s == "Zz" || s == "Zu" || s == "Zv" || s == "Zw" || s == "Zx")
+static const std::string& elementSymbolOf(int z) {
+  static const std::vector<std::string> syms = [] {
+    std::vector<std::string> t(nElDataLen);
+    for (int zz = 1; zz + 1 < nElDataLen; ++zz) {
+      std::string s = kElTable[zz > 1 ? zz + 1 : 0].sym;
+      if (s != "Zy" && s != "Zz" && s != "Zu" && s != "Zv" && s != "Zw" && s != "Zx") t[zz] = std::move(s);
+    }
+    return t;
+  }();
+  if (!(z >= 1 && z + 1 < nElDataLen) || syms[z].empty())
     fail("inchi-norm: unknown element " + std::to_string(z) + " (the library returns no InChI)");
-  return s;
+  return syms[z];
 }
 static int rdkitRoundedWeight(int z) {
   switch (z) {
@@ -786,11 +795,20 @@ static int isotopicMassOf(const NormInputAtom& atom) {
 static Atoms extractStructure(const NormInputMol& mol) {
   int n = (int)mol.atoms.size();
   Atoms at(n);
-  std::vector<std::vector<int>> atiN(n), atiB(n);
+  std::vector<int> off(n + 1, 0);
+  for (const auto& b : mol.bonds) {
+    int lo = std::min(b.a, b.b);
+    if (lo >= 0 && lo < n) ++off[lo + 1];
+  }
+  for (int i = 1; i <= n; ++i) off[i] += off[i - 1];
+  const int m = off[n];
+  std::vector<int> flatN(m), flatB(m), cur(off.begin(), off.begin() + n);
   for (const auto& b : mol.bonds) {
     int lo = std::min(b.a, b.b), hi = std::max(b.a, b.b);
-    atiN[lo].push_back(hi);
-    atiB[lo].push_back(b.order);
+    if (lo < 0 || lo >= n) fail("inchi-norm: bad bond");
+    int idx = cur[lo]++;
+    flatN[idx] = hi;
+    flatB[idx] = b.order;
   }
   for (int a1 = 0; a1 < n; a1 += 1) {
     const auto& src = mol.atoms[a1];
@@ -798,16 +816,16 @@ static Atoms extractStructure(const NormInputMol& mol) {
     at[a1].charge = src.charge;
     at[a1].radical = src.radical;
     at[a1].orig_at_number = a1 + 1;
-    for (int j = 0; j < (int)atiN[a1].size(); j += 1) {
+    for (int j = off[a1]; j < off[a1 + 1]; j += 1) {
       int cBondType;
-      switch (atiB[a1][j]) {
+      switch (flatB[j]) {
         case 1: cBondType = BOND_TYPE_SINGLE; break;
         case 2: cBondType = BOND_TYPE_DOUBLE; break;
         case 3: cBondType = BOND_TYPE_TRIPLE; break;
         case 4: cBondType = BOND_TYPE_ALTERN; break;
         default: fail("inchi-norm: unrecognized bond type (the library returns no InChI)");
       }
-      int a2 = atiN[a1][j];
+      int a2 = flatN[j];
       if (a2 == a1 || a2 < 0 || a2 >= n) fail("inchi-norm: bad bond");
       int p1 = isInTheList(at[a1].neighbor, a2, at[a1].valence);
       int p2 = isInTheList(at[a2].neighbor, a1, at[a2].valence);
@@ -1781,8 +1799,11 @@ static MarkedComponents markDisconnectedComponents(Atoms& at, int numAt) {
 
 /** ExtractConnectedComponent */
 static Atoms extractConnectedComponent(const Atoms& at, int numAt, int componentNumber) {
+  int cnt = 0;
+  for (int i = 0; i < numAt; i += 1) if (at[i].component == componentNumber) ++cnt;
   std::vector<int> number(numAt, 0);
   Atoms out;
+  out.reserve(cnt);
   for (int i = 0; i < numAt; i += 1) {
     if (at[i].component == componentNumber) {
       number[i] = (int)out.size();
@@ -2101,15 +2122,14 @@ static int disconnectMetals(Atoms& at, int numAtoms) {
  */
 static int removeTerminalHDT(int numAtoms, Atoms& at, int bFixTermHChrg) {
   const int kMax = 4;  // sizeof("HDT")
-  std::vector<int> newOrd(numAtoms, 0);
-  Atoms newAt(numAtoms);
   int numHydrogens = 0;
   int numH = 0;
   auto hdt = [&](const std::string& e) -> int {
     if (e.size() != 1) return kMax;
-    if (e == "H") return 0;
-    if (e == "D") return 1;
-    if (e == "T") return 2;
+    char c = e[0];
+    if (c == 'H') return 0;
+    if (c == 'D') return 1;
+    if (c == 'T') return 2;
     return kMax;
   };
   for (int i = 0; i < numAtoms; i += 1) {
@@ -2121,6 +2141,9 @@ static int removeTerminalHDT(int numAtoms, Atoms& at, int bFixTermHChrg) {
     }
     numH += (k != kMax && at[i].valence == 1 && at[i].chem_bonds_valence == 1 && !NUMH(at, i)) ? 1 : 0;
   }
+  if (!numH) return numAtoms;
+  std::vector<int> newOrd(numAtoms, 0);
+  Atoms newAt(numAtoms);
   if (numH == 2 && numAtoms == 2 && !NUMH(at, 0) && !NUMH(at, 1)) {
     if (at[0].iso_atw_diff >= at[1].iso_atw_diff) { newOrd[0] = 0; newOrd[1] = 1; }
     else { newOrd[0] = 1; newOrd[1] = 0; }
@@ -2603,11 +2626,15 @@ static int augmentEdge(BnStruct* pBNS, int u, int v, int iuv, int delta, int bRe
 
 /** FindBase */
 static int findBase(int u, std::vector<int>& BasePtr) {
-  if (BasePtr[u] == NO_VERTEX) return NO_VERTEX;
-  if (BasePtr[u] == BLOSSOM_BASE) return u;
-  const int b = findBase(BasePtr[u], BasePtr);
-  BasePtr[u] = b;
-  return b;
+  int* bp = BasePtr.data();
+  int p = bp[u];
+  if (p == NO_VERTEX) return NO_VERTEX;
+  if (p == BLOSSOM_BASE) return u;
+  int r = p;
+  while (bp[r] != BLOSSOM_BASE && bp[r] != NO_VERTEX) r = bp[r];
+  const int res = (bp[r] == NO_VERTEX) ? NO_VERTEX : r;
+  while (u != r) { int nxt = bp[u]; bp[u] = res; u = nxt; }
+  return res;
 }
 
 /** FindPathToVertex_s: the last index of the path of blossom bases to s */
@@ -7560,10 +7587,11 @@ static int fixSpecialBonds(BnStruct* pBNS, Atoms& at, int numAtoms, int mask) {
   return numChanges;
 }
 
-static int fixSOxide(Atoms& at, int i, int wantO, const std::function<void(int, int)>& forbid) {
+template <typename ForbidFn>
+static int fixSOxide(Atoms& at, int i, int wantO, ForbidFn&& forbid) {
   const auto& a = at[i];
   int numN = 0, numOH = 0, numOM = 0, numO = 0, numX = 0, numOther = 0, changes = 0;
-  std::vector<int> iN;
+  int iN[MAXVAL];
   for (int i1 = 0; i1 < a.valence; i1 += 1) {
     int n1 = a.neighbor[i1];
     if (isElAMetal(at[n1].el_number)) continue;
@@ -7577,7 +7605,6 @@ static int fixSOxide(Atoms& at, int i, int wantO, const std::function<void(int, 
                && 1 == ((at[n1].charge == 0 && numOfH(at, n1) == 1) ? 1 : 0) + ((at[n1].charge == -1 && numOfH(at, n1) == 0) ? 1 : 0)) {
       numOH += 1;
     } else if (bt == BOND_TYPE_SINGLE && nNoMetalNumBonds(at, n1) > 1) {
-      if ((int)iN.size() <= numOM) iN.resize(numOM + 1, 0);
       iN[numOM++] = i1;
     } else if (bt == BOND_TYPE_SINGLE && nNoMetalNumBonds(at, n1) == 1) {
       numX += 1;
@@ -7683,10 +7710,10 @@ struct NormRun {
   std::vector<NormRemovedH> removedH;
 };
 
-static NormRun normalizeComponentAtoms(const Atoms& inpAt, int bTautFlags, int bTautFlagsDone) {
+static NormRun normalizeComponentAtomsMove(Atoms&& inpAt, int bTautFlags, int bTautFlagsDone) {
   NormRun r;
   int numInpAt = (int)inpAt.size();
-  r.at = cloneAtoms(inpAt);
+  r.at = std::move(inpAt);
   Atoms& at = r.at;
   int numAtoms = removeTerminalHDT(numInpAt, at, (bTautFlags & TG_FLAG_FIX_TERM_H_CHRG_BUG) ? 1 : 0);
   int numRemovedH = numInpAt - numAtoms;
@@ -7706,14 +7733,17 @@ static NormRun normalizeComponentAtoms(const Atoms& inpAt, int bTautFlags, int b
   r.numAtoms = numTautAt;
   return r;
 }
+static NormRun normalizeComponentAtoms(const Atoms& inpAt, int bTautFlags, int bTautFlagsDone) {
+  return normalizeComponentAtomsMove(cloneAtoms(inpAt), bTautFlags, bTautFlagsDone);
+}
 
 // ===== p9-api.js: PreprocessOneStructure, the component split, the views
 
 struct Prep { Atoms at; int numComponents = 0; int bTautFlagsDone = 0; };
 
-static Prep preprocessStructure(const Atoms& orig) {
+static Prep preprocessStructureMove(Atoms&& orig) {
   Prep p;
-  p.at = cloneAtoms(orig);
+  p.at = std::move(orig);
   Atoms& at = p.at;
   int n = (int)at.size();
   int done = 0;
@@ -7736,23 +7766,39 @@ static Prep preprocessStructure(const Atoms& orig) {
   p.bTautFlagsDone = done;
   return p;
 }
+static Prep preprocessStructure(const Atoms& orig) {
+  return preprocessStructureMove(cloneAtoms(orig));
+}
 
 struct NormStructure { Prep prep; std::vector<NormRun> comps; int protons = 0; };
 
-static NormStructure normalizeStructure(const Atoms& orig) {
+static NormStructure normalizeStructureMove(Atoms&& orig) {
   NormStructure s;
-  s.prep = preprocessStructure(orig);
+  s.prep = preprocessStructureMove(std::move(orig));
+  s.comps.reserve(s.prep.numComponents);
+  if (s.prep.numComponents == 1) {
+    Atoms inpAt = std::move(s.prep.at);
+    for (int i = 0; i < (int)inpAt.size(); ++i) inpAt[i].orig_compt_at_numb = i + 1;
+    NormRun r = normalizeComponentAtomsMove(std::move(inpAt), STD_TAUT_FLAGS, s.prep.bTautFlagsDone);
+    s.protons += r.tgi.tni.nNumRemovedProtons;
+    s.comps.push_back(std::move(r));
+    return s;
+  }
   for (int c = 1; c <= s.prep.numComponents; c += 1) {
     Atoms inpAt = extractConnectedComponent(s.prep.at, (int)s.prep.at.size(), c);
-    NormRun r = normalizeComponentAtoms(inpAt, STD_TAUT_FLAGS, s.prep.bTautFlagsDone);
+    NormRun r = normalizeComponentAtomsMove(std::move(inpAt), STD_TAUT_FLAGS, s.prep.bTautFlagsDone);
     s.protons += r.tgi.tni.nNumRemovedProtons;
     s.comps.push_back(std::move(r));
   }
   return s;
 }
+static NormStructure normalizeStructure(const Atoms& orig) {
+  return normalizeStructureMove(cloneAtoms(orig));
+}
 
 static NormCompView componentView(const NormRun& r) {
   NormCompView v;
+  v.atoms.reserve(r.numAtoms);
   for (int i = 0; i < r.numAtoms; i += 1) {
     const auto& a = r.at[i];
     NormAtomView x;
@@ -7790,6 +7836,7 @@ static NormCompView componentView(const NormRun& r) {
 
 static NormResult collect(const std::vector<NormRun>& comps, int protons) {
   NormResult out;
+  out.components.reserve(comps.size());
   for (const auto& r : comps) {
     if (r.bDeleted) continue;
     NormComponent c;
@@ -7803,13 +7850,13 @@ static NormResult collect(const std::vector<NormRun>& comps, int protons) {
 }
 
 static NormResult inchiNormalize(const NormInputMol& mol) {
-  Atoms orig = extractStructure(mol);
-  NormStructure s = normalizeStructure(orig);
+  NormStructure s = normalizeStructureMove(extractStructure(mol));
   return collect(s.comps, s.protons);
 }
 
 static Atoms inpAtomsFrom(const std::vector<NormInpAtom>& atoms) {
   Atoms out;
+  out.reserve(atoms.size());
   for (size_t i = 0; i < atoms.size(); i += 1) {
     const auto& s = atoms[i];
     InpAtom a;
@@ -7912,7 +7959,7 @@ static std::vector<NormInpAtom> inchiInputAtoms(const NormInputMol& mol) {
 }
 
 static ReInchified inchiReInchify(const std::vector<NormInpAtom>& atoms) {
-  NormStructure s = normalizeStructure(inpAtomsFrom(atoms));
+  NormStructure s = normalizeStructureMove(inpAtomsFrom(atoms));
   if (s.comps.size() != 1) fail("inchi-norm: a restored component that re-InChIfies as several is not ported");
   const auto& t = s.comps[0].tgi;
   return ReInchified{t.tni.nNumRemovedProtons, t.tni.bNormalizationFlags, t.num_t_groups};
@@ -7926,7 +7973,7 @@ static NormCompView inchiReInchifyComponent(const std::vector<NormInpAtom>& atom
   int iso = bNumHeterAtomHasIsotopicH(inp, (int)inp.size());
   if (iso & 1) done |= TG_FLAG_FOUND_ISOTOPIC_H_DONE;
   if (iso & 2) done |= TG_FLAG_FOUND_ISOTOPIC_ATOM_DONE;
-  NormRun r = normalizeComponentAtoms(inp, STD_TAUT_FLAGS, done);
+  NormRun r = normalizeComponentAtomsMove(std::move(inp), STD_TAUT_FLAGS, done);
   NormCompView view = componentView(r);
   view.removedProtons = r.tgi.tni.nNumRemovedProtons;
   view.flags = r.tgi.tni.bNormalizationFlags;
