@@ -7026,24 +7026,25 @@ inline std::vector<HillTerm> hillTerms(const std::vector<std::string>& atoms, in
     return it == keys.end() ? 0 : counts[it - keys.begin()];
   };
   std::vector<HillTerm> terms;
+  const int totalH = numH + countOf("H");
   const bool hasC = std::find(keys.begin(), keys.end(), "C") != keys.end();
   if (hasC) {
     terms.push_back({"C", countOf("C")});
-    if (numH) terms.push_back({"H", numH});
+    if (totalH) terms.push_back({"H", totalH});
   }
   std::vector<std::string> others;
   for (const auto& e : keys)
-    if (e != "C") others.push_back(e);
+    if (e != "C" && e != "H") others.push_back(e);
   std::sort(others.begin(), others.end());
-  bool hDone = hasC || !numH;
+  bool hDone = hasC || !totalH;
   for (const auto& e : others) {
     if (!hDone && std::string("H") < e) {
-      terms.push_back({"H", numH});
+      terms.push_back({"H", totalH});
       hDone = true;
     }
     terms.push_back({e, countOf(e)});
   }
-  if (!hDone) terms.push_back({"H", numH});
+  if (!hDone) terms.push_back({"H", totalH});
   for (auto& t : terms)
     if (t.first == "C") t.first = "A";
   return terms;
