@@ -141,6 +141,7 @@ inline Column byteArray(const string& data, int type) {
   size_t size = 0;
   switch (type) { case 1: case 4: size = 1; break; case 2: case 5: size = 2; break; case 3: case 6: case 32: size = 4; break; case 33: size = 8; break;
     default: throw std::runtime_error("BinaryCIF: unknown ByteArray type"); }
+  if (data.size() % size != 0) throw std::runtime_error("BinaryCIF: incomplete ByteArray element");
   const size_t n = data.size() / size;
   c.num.resize(n);
   const auto* p = (const uint8_t*)data.data();
@@ -193,6 +194,12 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
     if (e.k != Msg::Map) throw std::runtime_error("BinaryCIF: encoding entry must be a map");
     const string& kind = req(e, "kind", Msg::Str).s;
     auto num = [&](const char* key) { return reqNum(e, key); };
+    auto checkSize = [&](size_t count) {
+      // Validate the decoded count without requiring srcSize or allocating from it.
+      const Msg* declared = e.get("srcSize");
+      if (declared && ((declared->k != Msg::Int && declared->k != Msg::Float) || declared->num() != (double)count))
+        throw std::runtime_error("BinaryCIF: inconsistent " + kind + " srcSize");
+    };
     if (kind == "ByteArray") {
       const double rawType = num("type");
       if (!std::isfinite(rawType) || std::floor(rawType) != rawType || rawType < 0.0 || rawType > (double)INT_MAX)
@@ -209,16 +216,19 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
       for (double& x : v.num) x = lo + step * x;
     } else if (kind == "RunLength") {
       constexpr double MAX_RUNLENGTH_TOTAL = 1e8;
+      if (v.num.size() % 2 != 0) throw std::runtime_error("BinaryCIF: incomplete RunLength pair");
       size_t total = 0;
-      for (size_t i = 0; i + 1 < v.num.size(); i += 2) {
+      for (size_t i = 0; i < v.num.size(); i += 2) {
         const double reps = v.num[i + 1];
-        if (!std::isfinite(reps) || reps < 0.0 || reps > MAX_RUNLENGTH_TOTAL - (double)total)
+        if (!std::isfinite(reps) || reps < 0.0 || reps > MAX_RUNLENGTH_TOTAL - (double)total ||
+            std::floor(reps) != reps)
           throw std::runtime_error("BinaryCIF: invalid RunLength count");
         total += (size_t)reps;
       }
+      checkSize(total);
       vector<double> out;
       out.reserve(total);
-      for (size_t i = 0; i + 1 < v.num.size(); i += 2) {
+      for (size_t i = 0; i < v.num.size(); i += 2) {
         out.insert(out.end(), (size_t)v.num[i + 1], v.num[i]);
       }
       v.num = std::move(out);
@@ -233,14 +243,18 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
       // The upper limit continues a value, and for a signed packing the lower too.
       const double upper = unsign ? (bc == 1 ? 0xff : 0xffff) : (bc == 1 ? 0x7f : 0x7fff);
       const double lower = -upper - 1;
-      vector<double> out;
-      out.reserve(v.num.size());
+      auto continues = [&](double x) { return x == upper || (!unsign && x == lower); };
+      if (!v.num.empty() && continues(v.num.back()))
+        throw std::runtime_error("BinaryCIF: unterminated IntegerPacking value");
+      // Every output consumes at least one input, so the write index never passes the read index.
+      size_t written = 0;
       double acc = 0;
       for (const double x : v.num) {
         acc += x;
-        if (x != upper && (unsign || x != lower)) { out.push_back(acc); acc = 0; }
+        if (!continues(x)) { v.num[written++] = acc; acc = 0; }
       }
-      v.num = std::move(out);
+      checkSize(written);
+      v.num.resize(written);
     } else if (kind == "StringArray") {
       const Column offsets = decode(req(e, "offsets", Msg::Bin), req(e, "offsetEncoding", Msg::Arr), depth + 1);
       const Column indices = decode(data, req(e, "dataEncoding", Msg::Arr), depth + 1);
