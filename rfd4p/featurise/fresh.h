@@ -848,6 +848,7 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
     (void)iec;
     cId[k].assign(numBuf, (size_t)(ip - numBuf));
   }
+  if (np == 0) as.clear();
   cif::Block result;
   for (const auto& [k, v] : block) if (k != "atom_site") result.emplace(k, v);
   result["atom_site"] = std::move(as);
