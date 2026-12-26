@@ -461,7 +461,7 @@ static int msaMain(int argc, char** argv) {
       }
     }
     // chain ids in input order, mmCIF's way: A..Z, AA, AB, ...
-    auto chainId = [](int a) { std::string id; for (a = a; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; } return id; };
+    auto chainId = [](int a) { std::string id; for (; ; a = a / 26 - 1) { id.insert(id.begin(), (char)('A' + a % 26)); if (a < 26) break; } return id; };
     std::string j = "{\n \"name\": " + jsonQuoted(args.option("name", "complex")) + ",\n \"modelSeeds\": [1],\n \"dialect\": \"alphafold3\",\n \"version\": 2,\n \"sequences\": [";
     for (size_t u = 0; u < unique.size(); ++u) {
       std::string ids;

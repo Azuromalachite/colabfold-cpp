@@ -7,7 +7,9 @@
 //   cp -R relax/test_cpu relax/relax_nonfinite_test.cpp "$base/relax/"
 //   (cd "$base" && clang++ -std=c++17 -O2 -ffp-contract=off -Werror=c++20-extensions -Irelax/test_cpu relax/relax_nonfinite_test.cpp relax/lbfgs/lbfgs.cpp -o original && ./original --emit > original.pdb)
 //   /tmp/nonfinite --compare "$base/original.pdb"
+#ifndef RELAX_NONFINITE_TEST
 #define RELAX_NONFINITE_TEST
+#endif
 #include "lbfgs_run.h"
 #include "pipeline.h"
 #include <fstream>
@@ -43,7 +45,7 @@ static void expectFailure(const char* reason, const std::function<void()>& run) 
     ssize_t n;
     while ((n = read(fd[0], buf, sizeof buf)) > 0) output.append(buf, n);
     close(fd[0]);
-    int status;
+    int status = 0;
     check(n == 0 && waitpid(child, &status, 0) == child, "read/waitpid");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 1 || output.find(std::string("omm relax: ") + reason) != 0 ||
         output.find('\n') != output.size() - 1 || output.find("ATOM  ") != std::string::npos) {

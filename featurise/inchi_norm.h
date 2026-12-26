@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "inchi_elements.h"
 
 namespace lf::chem::inchi {
 namespace norm_detail {
@@ -389,138 +390,6 @@ constexpr int AT_FLAG_ISO_H_POINT = 0x01;
 constexpr int MAX_ATOMS = 32766;
 
 constexpr int EN_ODD_LEN = 8;
-struct ElDatum { const char* sym; int mass, normMass, type, doNotAddH; std::vector<std::vector<int>> val; };
-inline const std::vector<ElDatum>& EL_DATA() {
-  static const std::vector<ElDatum> t = {
-    {"H",1,1,0,0,{{0},{0},{1},{0},{0}}},
-    {"D",2,2,0,0,{{0},{0},{1},{0},{0}}},
-    {"T",3,3,0,0,{{0},{0},{1},{0},{0}}},
-    {"He",4,4,0,0,{{0},{0},{0},{0},{0}}},
-    {"Li",7,7,1,0,{{0},{0},{1},{0},{0}}},
-    {"Be",9,9,1,0,{{0},{0},{2},{1},{0}}},
-    {"B",11,11,0,0,{{3},{4},{3},{2},{1}}},
-    {"C",12,12,0,0,{{2},{3},{4},{3},{2}}},
-    {"N",14,14,0,0,{{1},{2},{3,5},{4},{3}}},
-    {"O",16,16,0,0,{{0},{1},{2},{3,5},{4}}},
-    {"F",19,19,0,0,{{0},{0},{1},{2},{3,5}}},
-    {"Ne",20,20,0,0,{{0},{0},{0},{0},{0}}},
-    {"Na",23,23,1,0,{{0},{0},{1},{0},{0}}},
-    {"Mg",24,24,1,0,{{0},{0},{2},{1},{0}}},
-    {"Al",27,27,1,0,{{3,5},{4},{3},{2},{1}}},
-    {"Si",28,28,0,0,{{2},{3,5},{4},{3},{2}}},
-    {"P",31,31,0,0,{{1,3,5,7},{2,4,6},{3,5},{4},{3}}},
-    {"S",32,32,0,0,{{0},{1,3,5,7},{2,4,6},{3,5},{4}}},
-    {"Cl",35,35,0,0,{{0},{0},{1,3,5,7},{2,4,6},{3,5}}},
-    {"Ar",40,40,0,0,{{0},{0},{0},{0},{0}}},
-    {"K",39,39,1,0,{{0},{0},{1},{0},{0}}},
-    {"Ca",40,40,1,0,{{0},{0},{2},{1},{0}}},
-    {"Sc",45,45,1,1,{{0},{0},{3},{0},{0}}},
-    {"Ti",48,48,1,1,{{0},{0},{3,4},{0},{0}}},
-    {"V",51,51,1,1,{{0},{0},{2,3,4,5},{0},{0}}},
-    {"Cr",52,52,1,1,{{0},{0},{2,3,6},{0},{0}}},
-    {"Mn",55,55,3,1,{{0},{0},{2,3,4,6},{0},{0}}},
-    {"Fe",56,56,3,1,{{0},{0},{2,3,4,6},{0},{0}}},
-    {"Co",59,59,3,1,{{0},{0},{2,3},{0},{0}}},
-    {"Ni",59,58,3,1,{{0},{0},{2,3},{0},{0}}},
-    {"Cu",64,63,1,1,{{0},{0},{1,2},{0},{0}}},
-    {"Zn",65,64,1,1,{{0},{0},{2},{0},{0}}},
-    {"Ga",70,69,1,0,{{3,5},{4},{3},{0},{1}}},
-    {"Ge",73,74,0,0,{{2,4,6},{3,5},{4},{3},{0}}},
-    {"As",75,75,0,0,{{1,3,5,7},{2,4,6},{3,5},{4},{3}}},
-    {"Se",79,80,0,0,{{0},{1,3,5,7},{2,4,6},{3,5},{4}}},
-    {"Br",80,79,0,0,{{0},{0},{1,3,5,7},{2,4,6},{3,5}}},
-    {"Kr",84,84,0,0,{{0},{0},{0},{0},{0}}},
-    {"Rb",85,85,1,0,{{0},{0},{1},{0},{0}}},
-    {"Sr",88,88,1,0,{{0},{0},{2},{1},{0}}},
-    {"Y",89,89,1,1,{{0},{0},{3},{0},{0}}},
-    {"Zr",91,90,1,1,{{0},{0},{4},{0},{0}}},
-    {"Nb",93,93,1,1,{{0},{0},{3,5},{0},{0}}},
-    {"Mo",96,98,1,1,{{0},{0},{3,4,5,6},{0},{0}}},
-    {"Tc",98,98,1,1,{{0},{0},{7},{0},{0}}},
-    {"Ru",101,102,1,1,{{0},{0},{2,3,4,6},{0},{0}}},
-    {"Rh",103,103,1,1,{{0},{0},{2,3,4},{0},{0}}},
-    {"Pd",106,106,1,1,{{0},{0},{2,4},{0},{0}}},
-    {"Ag",108,107,1,1,{{0},{0},{1},{0},{0}}},
-    {"Cd",112,114,1,1,{{0},{0},{2},{0},{0}}},
-    {"In",115,115,1,0,{{3,5},{2,4},{3},{0},{1}}},
-    {"Sn",119,120,3,0,{{2,4,6},{3,5},{2,4},{3},{0}}},
-    {"Sb",122,121,1,0,{{1,3,5,7},{2,4,6},{3,5},{2,4},{3}}},
-    {"Te",128,130,0,0,{{0},{1,3,5,7},{2,4,6},{3,5},{2,4}}},
-    {"I",127,127,0,0,{{0},{0},{1,3,5,7},{2,4,6},{3,5}}},
-    {"Xe",131,132,0,0,{{0},{0},{0},{0},{0}}},
-    {"Cs",133,133,1,0,{{0},{0},{1},{0},{0}}},
-    {"Ba",137,138,1,0,{{0},{0},{2},{1},{0}}},
-    {"La",139,139,1,1,{{0},{0},{3},{0},{0}}},
-    {"Ce",140,140,3,1,{{0},{0},{3,4},{0},{0}}},
-    {"Pr",141,141,3,1,{{0},{0},{3,4},{0},{0}}},
-    {"Nd",144,142,1,1,{{0},{0},{3},{0},{0}}},
-    {"Pm",145,145,1,1,{{0},{0},{3},{0},{0}}},
-    {"Sm",150,152,3,1,{{0},{0},{2,3},{0},{0}}},
-    {"Eu",152,153,3,1,{{0},{0},{2,3},{0},{0}}},
-    {"Gd",157,158,1,1,{{0},{0},{3},{0},{0}}},
-    {"Tb",159,159,3,1,{{0},{0},{3,4},{0},{0}}},
-    {"Dy",163,164,1,1,{{0},{0},{3},{0},{0}}},
-    {"Ho",165,165,1,1,{{0},{0},{3},{0},{0}}},
-    {"Er",167,166,1,1,{{0},{0},{3},{0},{0}}},
-    {"Tm",169,169,3,1,{{0},{0},{2,3},{0},{0}}},
-    {"Yb",173,174,3,1,{{0},{0},{2,3},{0},{0}}},
-    {"Lu",175,175,1,1,{{0},{0},{3},{0},{0}}},
-    {"Hf",178,180,1,1,{{0},{0},{4},{0},{0}}},
-    {"Ta",181,181,1,1,{{0},{0},{5},{0},{0}}},
-    {"W",184,184,3,1,{{0},{0},{3,4,5,6},{0},{0}}},
-    {"Re",186,187,3,1,{{0},{0},{2,4,6,7},{0},{0}}},
-    {"Os",190,192,3,1,{{0},{0},{2,3,4,6},{0},{0}}},
-    {"Ir",192,193,3,1,{{0},{0},{2,3,4,6},{0},{0}}},
-    {"Pt",195,195,3,1,{{0},{0},{2,4},{0},{0}}},
-    {"Au",197,197,1,1,{{0},{0},{1,3},{0},{0}}},
-    {"Hg",201,202,3,1,{{0},{0},{1,2},{0},{0}}},
-    {"Tl",204,205,3,0,{{3,5},{2,4},{1,3},{0},{0}}},
-    {"Pb",207,208,3,0,{{2,4,6},{3,5},{2,4},{3},{0}}},
-    {"Bi",209,209,1,0,{{1,3,5,7},{2,4,6},{3,5},{2,4},{3}}},
-    {"Po",209,209,3,0,{{0},{1,3,5,7},{2,4,6},{3,5},{2,4}}},
-    {"At",210,210,0,0,{{0},{0},{1,3,5,7},{2,4,6},{3,5}}},
-    {"Rn",222,222,0,0,{{0},{0},{0},{0},{0}}},
-    {"Fr",223,223,1,0,{{0},{0},{1},{0},{0}}},
-    {"Ra",226,226,1,0,{{0},{0},{2},{1},{0}}},
-    {"Ac",227,227,1,1,{{0},{0},{3},{0},{0}}},
-    {"Th",232,232,3,1,{{0},{0},{3,4},{0},{0}}},
-    {"Pa",231,231,3,1,{{0},{0},{3,4,5},{0},{0}}},
-    {"U",238,238,3,1,{{0},{0},{3,4,5,6},{0},{0}}},
-    {"Np",237,237,3,1,{{0},{0},{3,4,5,6},{0},{0}}},
-    {"Pu",244,244,3,1,{{0},{0},{3,4,5,6},{0},{0}}},
-    {"Am",243,243,3,1,{{0},{0},{3,4,5,6},{0},{0}}},
-    {"Cm",247,247,1,1,{{0},{0},{3},{0},{0}}},
-    {"Bk",247,247,1,1,{{0},{0},{3,4},{0},{0}}},
-    {"Cf",251,251,1,1,{{0},{0},{3},{0},{0}}},
-    {"Es",252,252,1,1,{{0},{0},{3},{0},{0}}},
-    {"Fm",257,257,1,1,{{0},{0},{3},{0},{0}}},
-    {"Md",258,258,1,1,{{0},{0},{3},{0},{0}}},
-    {"No",259,259,1,1,{{0},{0},{1},{0},{0}}},
-    {"Lr",260,260,1,1,{{0},{0},{1},{0},{0}}},
-    {"Rf",261,261,1,1,{{0},{0},{1},{0},{0}}},
-    {"Db",270,270,1,1,{{0},{0},{1},{0},{0}}},
-    {"Sg",269,269,1,1,{{0},{0},{1},{0},{0}}},
-    {"Bh",270,270,1,1,{{0},{0},{1},{0},{0}}},
-    {"Hs",270,270,1,1,{{0},{0},{1},{0},{0}}},
-    {"Mt",278,278,1,1,{{0},{0},{1},{0},{0}}},
-    {"Ds",281,281,1,1,{{0},{0},{1},{0},{0}}},
-    {"Rg",281,281,1,1,{{0},{0},{1},{0},{0}}},
-    {"Cn",285,285,1,1,{{0},{0},{1},{0},{0}}},
-    {"Nh",278,278,1,1,{{0},{0},{1},{0},{0}}},
-    {"Fl",289,289,1,1,{{0},{0},{1},{0},{0}}},
-    {"Mc",289,289,1,1,{{0},{0},{1},{0},{0}}},
-    {"Lv",293,293,1,1,{{0},{0},{1},{0},{0}}},
-    {"Ts",297,297,1,1,{{0},{0},{1},{0},{0}}},
-    {"Og",294,294,1,1,{{0},{0},{1},{0},{0}}},
-    {"Zy",0,0,0,1,{{0},{0},{1},{0},{0}}},
-    {"Zz",0,0,0,1,{{0},{0},{1},{0},{0}}},
-    {"Zu",0,0,0,1,{{0},{0},{1},{0},{0}}},
-    {"Zv",0,0,0,1,{{0},{0},{2},{0},{0}}},
-    {"Zw",0,0,0,1,{{0},{0},{3},{0},{0}}},
-    {"Zx",0,0,0,1,{{0},{0},{1,2},{0},{0}}},
-  };
-  return t;
-}
 
 // ------------------------------------------------------------------ inp_ATOM (inpdef.h)
 struct InpAtom {
@@ -662,7 +531,7 @@ struct N {
 // ===== p1-input.js: util.c element accessors, inp_ATOM helpers, ExtractOneStructure
 
 static int elNumberInInternalRefTable(const std::string& elname) {
-  for (int i = 0; i < nElDataLen; i += 1) if (EL_DATA()[i].sym == elname) return i;
+  for (int i = 0; i < nElDataLen; i += 1) if (kElTable[i].sym == elname) return i;
   return ERR_ELEM;
 }
 static int getPeriodicTableNumber(const std::string& elname) {
@@ -685,17 +554,17 @@ static int getPeriodicTableNumber(const std::string& elname) {
   return num;
 }
 static int getElValence(int nPeriodicNum, int charge, int valNum) {
-  if (charge < MIN_ATOM_CHARGE || charge > MAX_ATOM_CHARGE || valNum >= MAX_NUM_VALENCES) return 0;
-  const auto& row = EL_DATA()[nPeriodicNum > 1 ? nPeriodicNum + 1 : 0].val[NEUTRAL_STATE + charge];
-  return valNum < (int)row.size() ? row[valNum] : 0;
+  if (charge < MIN_ATOM_CHARGE || charge > MAX_ATOM_CHARGE || valNum < 0 || valNum >= MAX_NUM_VALENCES) return 0;
+  const auto& e = kElTable[elTableIndexForZ(nPeriodicNum)];
+  return valNum < e.valLen[NEUTRAL_STATE + charge] ? e.val[NEUTRAL_STATE + charge][valNum] : 0;
 }
-static int getElType(int nPeriodicNum) { return EL_DATA()[nPeriodicNum + 1].type; }
-static int isElAMetal(int nPeriodicNum) { return (EL_DATA()[nPeriodicNum + 1].type & IS_METAL) != 0 ? 1 : 0; }
-static int ifSkipAddH(int nPeriodicNum) { return EL_DATA()[nPeriodicNum > 1 ? nPeriodicNum + 1 : 0].doNotAddH; }
+static int getElType(int nPeriodicNum) { return kElTable[nPeriodicNum + 1].type; }
+static int isElAMetal(int nPeriodicNum) { return (kElTable[nPeriodicNum + 1].type & IS_METAL) != 0 ? 1 : 0; }
+static int ifSkipAddH(int nPeriodicNum) { return kElTable[nPeriodicNum > 1 ? nPeriodicNum + 1 : 0].doNotAddH; }
 static int getAtomicMassFromElnum(int nAtNum) {
   nAtNum -= 1;
   if (nAtNum > 0) nAtNum += 2;
-  if (nAtNum >= 0 && nAtNum < nElDataLen) return EL_DATA()[nAtNum].mass;
+  if (nAtNum >= 0 && nAtNum < nElDataLen) return kElTable[nAtNum].mass;
   return 0;
 }
 static int getEndpointValence(int el) {
@@ -861,9 +730,10 @@ static int getNumH(const std::string& elname, int inpNumH, const std::array<int,
   int elNumber;
   if (MIN_ATOM_CHARGE <= charge && MAX_ATOM_CHARGE >= charge
       && ERR_ELEM != (elNumber = elNumberInInternalRefTable(elname))
-      && !EL_DATA()[elNumber].doNotAddH && !bDoNotAddH) {
-    const auto& vals = EL_DATA()[elNumber].val[NEUTRAL_STATE + charge];
-    auto valAt = [&](int i) { return i < (int)vals.size() ? vals[i] : 0; };
+      && !kElTable[elNumber].doNotAddH && !bDoNotAddH) {
+    const auto& e = kElTable[elNumber];
+    const int c = NEUTRAL_STATE + charge;
+    auto valAt = [&](int i) -> int { return i < e.valLen[c] ? e.val[c][i] : 0; };
     int val;
     if (radical && radical != RADICAL_SINGLET) {
       if ((val = valAt(0))) {
@@ -893,7 +763,7 @@ static int getNumH(const std::string& elname, int inpNumH, const std::array<int,
 
 static std::string elementSymbolOf(int z) {
   if (!(z >= 1 && z + 1 < nElDataLen)) fail("inchi-norm: unknown element " + std::to_string(z) + " (the library returns no InChI)");
-  std::string s = EL_DATA()[z > 1 ? z + 1 : 0].sym;
+  std::string s = kElTable[z > 1 ? z + 1 : 0].sym;
   if (s == "Zy" || s == "Zz" || s == "Zu" || s == "Zv" || s == "Zw" || s == "Zx")
     fail("inchi-norm: unknown element " + std::to_string(z) + " (the library returns no InChI)");
   return s;
@@ -909,7 +779,7 @@ static int isotopicMassOf(const NormInputAtom& atom) {
   if (!atom.isotope) return 0;
   int z = atom.symbol.empty() ? atom.z : getPeriodicTableNumber(atom.symbol);
   int w = rdkitRoundedWeight(z);
-  if (w < 0) w = EL_DATA()[z > 1 ? z + 1 : 0].mass;
+  if (w < 0) w = kElTable[z > 1 ? z + 1 : 0].mass;
   return ISOTOPIC_SHIFT_FLAG + atom.isotope - w;
 }
 
