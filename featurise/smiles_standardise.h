@@ -684,7 +684,7 @@ inline void uncharge(Working& w) {
   };
   bool changed = false;
   int surplus = (int)negAtoms.size() - qMatched;
-  if (surplus) {
+  if (surplus > 0) {
     for (auto& pr : negAtoms) {
       int i = pr.second, d = hDeltaNeg(i);
       if (d != 0) {
