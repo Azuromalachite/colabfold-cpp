@@ -95,7 +95,15 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
     std::vector<int> local;
     for (int u = 0; u < n; ++u) if (isLigand[u] && asym[u] == asym[t] && res[u] == res[t]) local.push_back(u);
     if (local.size() < 3) { ok[t] = 0; continue; }
-    auto at = [&](int u, double* x) { for (int d = 0; d < 3; ++d) x[d] = live[u] ? pos[(size_t)u * 3 + d] : 0.0; return (bool)live[u]; };
+    auto at = [&](int u, double* x) {
+      if (!live[u]) { x[0] = x[1] = x[2] = 0.0; return false; }
+      for (int d = 0; d < 3; ++d) {
+        double v = pos[(size_t)u * 3 + d];
+        if (!std::isfinite(v)) { x[0] = x[1] = x[2] = 0.0; return false; }
+        x[d] = v;
+      }
+      return true;
+    };
     double xt[3]; const bool liveT = at(t, xt);
     if (!liveT) { ok[t] = 0; continue; }
     // the two nearest of the residue's other live tokens (a dead one, or the token itself, at +1e8 as AF3 costs them)
@@ -103,6 +111,7 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
     for (int u : local) {
       double xu[3]; const bool lu = at(u, xu);
       double d = lu && liveT ? std::sqrt((xu[0] - xt[0]) * (xu[0] - xt[0]) + (xu[1] - xt[1]) * (xu[1] - xt[1]) + (xu[2] - xt[2]) * (xu[2] - xt[2])) : 0.0;
+      if (!std::isfinite(d)) d = 1e8;
       if (!lu) d += 1e8;
       if (u == t) d += 1e8;
       cost.push_back({d, u});
@@ -113,9 +122,9 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
     double v1[3], v2[3], n1 = 0, n2 = 0, dot = 0;
     for (int d = 0; d < 3; ++d) { v1[d] = xa[d] - xt[d]; v2[d] = xc[d] - xt[d]; n1 += v1[d] * v1[d]; n2 += v2[d] * v2[d]; }
     n1 = std::sqrt(n1); n2 = std::sqrt(n2);
-    if (n1 < 1e-8 || n2 < 1e-8) { ok[t] = 0; continue; }   // (np.isclose(norm, 0): identical coordinates, colinear)
+    if (!std::isfinite(n1) || !std::isfinite(n2) || !(n1 >= 1e-8) || !(n2 >= 1e-8)) { ok[t] = 0; continue; }   // (np.isclose(norm, 0): identical coordinates, colinear)
     for (int d = 0; d < 3; ++d) dot += v1[d] / n1 * v2[d] / n2;
-    ok[t] = !(1 - std::fabs(dot) < 0.0937);
+    ok[t] = std::isfinite(dot) && (1.0 - std::fabs(dot) >= 0.0937);
   }
   return ok;
 }
