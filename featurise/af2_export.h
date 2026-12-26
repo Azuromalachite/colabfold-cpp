@@ -429,7 +429,12 @@ inline Af2Export exportAf2(const Args& args) {
   std::string a3mPath = args.option("a3m");
   if (sequence.empty() && a3mPath.empty()) throw std::runtime_error("--sequence or --a3m names the input");
   if (args.has("search") && sequence.empty()) throw std::runtime_error("--search needs --sequence");
-  std::vector<std::string> chains = splitNonEmpty(sequence, ':');
+  std::vector<std::string> chains;
+  if (!sequence.empty()) {
+    chains = splitOn(sequence, ':');
+    for (const auto& c : chains)
+      if (c.empty()) throw std::runtime_error("empty chain in --sequence");
+  }
   std::string a3m;
   search::Hits hits;
   bool searched = false;
@@ -492,15 +497,23 @@ inline Af2Export exportAf2(const Args& args) {
     for (auto& c : chains) o.chainLengths.push_back((int)c.size());
     o.chainSequences = chains;
   }
-  o.recycles = (int)jsNumberOf(args.option("recycles", "3"));
+  const double recyclesVal = jsNumberOf(args.option("recycles", "3"));
+  if (!std::isfinite(recyclesVal) || recyclesVal < 0 || std::floor(recyclesVal) != recyclesVal)
+    throw std::runtime_error("--recycles must be a non-negative integer");
+  o.recycles = (int)recyclesVal;
   const size_t slotCount = std::max({specs.size(), jobTemplates.size(), size_t(!searchChains.empty())});
   o.maxMsa = af2MsaLimit(args, slotCount != 0);
-  o.maxExtra = (int)jsNumberOf(args.option("max-extra", "1024"));
+  const double maxExtraVal = jsNumberOf(args.option("max-extra", "1024"));
+  if (!std::isfinite(maxExtraVal) || maxExtraVal < 0 || std::floor(maxExtraVal) != maxExtraVal)
+    throw std::runtime_error("--max-extra must be a non-negative integer");
+  o.maxExtra = (int)maxExtraVal;
   if (dropout) {
     o.seed = seed < 0 ? jobSeed : seed;
     out.entries.m("meta/dropout_seed", o.seed);
   } else o.seed = jsNumberOf(args.option("seed", jsNumber(jobSeed)));
   o.maskFraction = jsNumberOf(args.option("msa-mask", "0.15"));
+  if (!(o.maskFraction >= 0.0 && o.maskFraction <= 1.0))
+    throw std::runtime_error("--msa-mask must be in [0, 1]");
   o.multimerClustering = isMultimer;    // (export_input.mjs: multimerClustering)
   Af2Features F = makeA3mFeatures(a3m, o);
   const auto numbering = readResidueNumbering(args);
@@ -557,8 +570,8 @@ inline Af2Export exportAf2(const Args& args) {
         BuildOptions bo;
         bo.text = text;
         bo.chain = chain.empty() ? nullptr : &chain;
-        bo.query = isMultimer ? chains[at] : joined;
-        bo.offset = isMultimer ? offsets[at] : 0;
+        bo.query = chains[at];
+        bo.offset = offsets[at];
         bo.tokens = L;
         bo.atom37 = true;
         bo.mapping = mapping;
