@@ -539,19 +539,20 @@ inline int findBase(int u, std::vector<int>& base) {
   return b;
 }
 
-inline std::vector<int> pathToS(int x, std::vector<SE>& sw, std::vector<int>& base) {
-  std::vector<int> path{x};
+inline void pathToSInto(int x, std::vector<SE>& sw, std::vector<int>& base, std::vector<int>& path) {
+  path.clear();
+  path.push_back(x);
   while (x != 0) {
     x = findBase(sw[x].first, base);
     path.push_back(x);
     if (path.size() > 100000) throw std::runtime_error("inchi-bns: path");
   }
-  return path;
 }
 
 struct SearchState {
   std::vector<SE> sw;
   std::vector<int> base, tree, scanQ;
+  std::vector<int> pu, pv;
 };
 
 inline int makeBlossom(Network& net, SearchState& st, int u, int v, int iuv, int bu, int bv) {
@@ -559,8 +560,10 @@ inline int makeBlossom(Network& net, SearchState& st, int u, int v, int iuv, int
   auto& base = st.base;
   auto& tree = st.tree;
   auto& scanQ = st.scanQ;
-  const std::vector<int> pu = pathToS(bu, sw, base);
-  const std::vector<int> pv = pathToS(bv, sw, base);
+  pathToSInto(bu, sw, base, st.pu);
+  pathToSInto(bv, sw, base, st.pv);
+  const auto& pu = st.pu;
+  const auto& pv = st.pv;
   int i = (int)pu.size() - 1;
   int j = (int)pv.size() - 1;
   while (i >= 0 && j >= 0 && pu[i] == pv[j]) { i -= 1; j -= 1; }
@@ -631,16 +634,14 @@ inline void pullFlow(Network& net, std::vector<SE>& sw, int x, int y, int delta,
 
 }  // namespace restore_detail
 
-// BalancedNetworkSearch: one augmenting path, breadth first from s. Returns the augmentation (0 when none exists).
-// `change` false finds the path and leaves the flows as they were.
-inline int balancedNetworkSearch(Network& net, bool change = true) {
+inline int balancedNetworkSearchWithState(Network& net, restore_detail::SearchState& st, bool change = true) {
   using namespace restore_detail;
   const int n2 = 2 * (int)net.vertices.size() + 2;
-  SearchState st;
   st.sw.assign(n2, SE{NO_VERTEX, 0});
   st.base.assign(n2, NO_VERTEX);
   st.tree.assign(n2, TREE_NOT_IN_M);
-  st.scanQ = {0};
+  st.scanQ.clear();
+  st.scanQ.push_back(0);
   auto& sw = st.sw;
   auto& base = st.base;
   auto& tree = st.tree;
@@ -685,11 +686,19 @@ inline int balancedNetworkSearch(Network& net, bool change = true) {
   return 0;
 }
 
+// BalancedNetworkSearch: one augmenting path, breadth first from s. Returns the augmentation (0 when none exists).
+// `change` false finds the path and leaves the flows as they were.
+inline int balancedNetworkSearch(Network& net, bool change = true) {
+  restore_detail::SearchState st;
+  return balancedNetworkSearchWithState(net, st, change);
+}
+
 // RunBalancedNetworkSearch: up to MAX_ALTP augmentations; their sum.
 inline int runBalancedNetworkSearch(Network& net, bool change = true) {
+  restore_detail::SearchState st;
   int sum = 0;
   for (int pass = 0; pass < MAX_ALTP; pass += 1) {
-    const int delta = balancedNetworkSearch(net, change);
+    const int delta = balancedNetworkSearchWithState(net, st, change);
     if (delta > 0) sum += std::abs(delta);
     else break;
   }
@@ -923,8 +932,8 @@ inline int cmpChargeVal(const ChargeVal& a, const ChargeVal& b) {
 }
 
 // clean_charge_val; sorts in place (insertion sort, stable) and returns the new length.
-inline int cleanChargeVal(std::vector<ChargeVal>& cv, std::vector<RestoreAtom>& at, std::vector<ValAt>& pVA, int iat,
-                          int isMetalAtom, bool mobileH) {
+inline int cleanChargeValBuf(ChargeVal* cv, int cvSize, std::vector<RestoreAtom>& at, std::vector<ValAt>& pVA, int iat,
+                             int isMetalAtom, bool mobileH) {
   const RestoreAtom& a = at[iat];
   const int z = a.z;
   const int numBonds = a.valence;
@@ -932,23 +941,23 @@ inline int cleanChargeVal(std::vector<ChargeVal>& cv, std::vector<RestoreAtom>& 
   const bool tautomeric = a.endpoint != 0;
   const bool fixedHTautomeric = false;   // mobile-H only
   const int doNotAddH = skipAddH(z);
-  const int nNumValenceEl = spElementType(z).first - 1;
-  const int nPeriod = spElementType(z).second;
-  if (cv.empty()) return 0;
-  for (size_t k = 1; k < cv.size(); k += 1) {
-    for (size_t j = k; j > 0 && cmpChargeVal(cv[j - 1], cv[j]) > 0; j -= 1) std::swap(cv[j - 1], cv[j]);
+  const int nNumValenceEl = pVA[iat].cNumValenceElectrons;
+  const int nPeriod = pVA[iat].cPeriodicRowNumber;
+  if (cvSize <= 0) return 0;
+  for (int k = 1; k < cvSize; k += 1) {
+    for (int j = k; j > 0 && cmpChargeVal(cv[j - 1], cv[j]) > 0; j -= 1) std::swap(cv[j - 1], cv[j]);
   }
-  if (isMetalAtom && doNotAddH) return std::min(1, (int)cv.size());
+  if (isMetalAtom && doNotAddH) return std::min(1, cvSize);
   int nNumEqAbsCharges = 0;
   int j = 0;
-  for (int i = 0; i < (int)cv.size() && j < (nNumEqAbsCharges ? 3 + nNumEqAbsCharges : 4); i += 1) {
+  for (int i = 0; i < cvSize && j < (nNumEqAbsCharges ? 3 + nNumEqAbsCharges : 4); i += 1) {
     const ChargeVal c = cv[i];
     if (std::abs(c.nCharge) > 1) continue;
     if (BOND_TRIPLE + BOND_DOUBLE * (minValence - 1) < c.nValence) continue;
     if ((tautomeric || (j && fixedHTautomeric)) && c.nCharge < 0) continue;
     if ((tautomeric || fixedHTautomeric) && c.nCharge > 0) continue;
     if (j && !mayBeCation(at, pVA, iat, mobileH) && c.nCharge > 0) {
-      if (i + 1 < (int)cv.size() && c.nValence == cv[i + 1].nValence && c.nCharge == -cv[i + 1].nCharge) i += 1;
+      if (i + 1 < cvSize && c.nValence == cv[i + 1].nValence && c.nCharge == -cv[i + 1].nCharge) i += 1;
       continue;
     }
     if (j && !tautomeric && c.nValence == cv[j - 1].nValence && c.nCharge == -cv[j - 1].nCharge) {
@@ -967,6 +976,24 @@ inline int cleanChargeVal(std::vector<ChargeVal>& cv, std::vector<RestoreAtom>& 
   int len = j;
   if (!nNumEqAbsCharges && numBonds < 3 && len == 4) len -= 1;
   return len;
+}
+inline int cleanChargeVal(std::vector<ChargeVal>& cv, std::vector<RestoreAtom>& at, std::vector<ValAt>& pVA, int iat,
+                          int isMetalAtom, bool mobileH) {
+  return cleanChargeValBuf(cv.data(), (int)cv.size(), at, pVA, iat, isMetalAtom, mobileH);
+}
+
+// O(1) lookup table from 12-bit ChargeStruct pattern `bits` to CN_LIST() index (-1 if absent)
+inline int cnListIndexForBits(int b) {
+  static const std::array<int8_t, 4096> lut = [] {
+    std::array<int8_t, 4096> t;
+    t.fill(-1);
+    const auto& list = CN_LIST();
+    for (size_t q = 0; q < list.size(); ++q) {
+      if (list[q].bits >= 0 && list[q].bits < 4096 && t[list[q].bits] < 0) t[list[q].bits] = (int8_t)q;
+    }
+    return t;
+  }();
+  return (b >= 0 && b < 4096) ? (int)lut[b] : -1;
 }
 
 // GetAtomRestoreInfo: pVA.cnListIndex, cInitCharge, cInitFreeValences.
@@ -1010,16 +1037,18 @@ inline int getAtomRestoreInfo(std::vector<RestoreAtom>& at, int iat, std::vector
     va.cInitFreeValences = a.chemBondsValence - a.valence;
     return TREAT_ATOM_AS_METAL;
   }
-  std::vector<ChargeVal> cv;
+  ChargeVal cv[32];
+  int cvSize = 0;
+  const int maxAllowed = BOND_TRIPLE + BOND_DOUBLE * (numBonds - 1) + numH;
   for (int charge = -2; charge <= 2; charge += 1) {
     for (int i = 0; i < 5; i += 1) {
       const int known = getElValence(z, charge, i);
       if (curFixed > known || !known) continue;
-      if (BOND_TRIPLE + BOND_DOUBLE * (numBonds - 1) + numH < known) continue;
-      cv.push_back(ChargeVal{known, charge, i});
+      if (maxAllowed < known) continue;
+      cv[cvSize++] = ChargeVal{known, charge, i};
     }
   }
-  int nSel = cleanChargeVal(cv, at, pVA, iat, va.cMetal, mobileH);
+  int nSel = cleanChargeValBuf(cv, cvSize, at, pVA, iat, va.cMetal, mobileH);
   if (!nSel) return TREAT_ATOM_AS_METAL;
   int arr[5] = {0, 0, 0, 0, 0};
   int len = 0;
@@ -1036,21 +1065,18 @@ inline int getAtomRestoreInfo(std::vector<RestoreAtom>& at, int iat, std::vector
   }
   if (!len || len > 4) throw std::runtime_error("inchi-restore: charge states");
   if (len + 1 == nSel && nSel == 4) { len -= 1; nSel -= 1; arr[len] = 0; }
-  if (len == 1 && arr[0] == (P_ | M_) && cv[0].nValence + 1 > BOND_TRIPLE + BOND_DOUBLE * (numBonds - 1) + numH) {
+  if (len == 1 && arr[0] == (P_ | M_) && cv[0].nValence + 1 > maxAllowed) {
     arr[len] = N_;
     len += 1;
-    // JS `cv[nSel] = {...}`: a store past the end grows the array
-    if ((int)cv.size() <= nSel) cv.resize(nSel + 1);
     cv[nSel] = ChargeVal{cv[nSel - 1].nValence, 0, 0};
   }
+  const auto& cnList = CN_LIST();
   for (;;) {
     const int b = bits(arr[0], arr[1], arr[2], arr[3]);
-    int j = -1;
-    for (size_t q = 0; q < CN_LIST().size(); ++q)
-      if (CN_LIST()[q].bits == b) { j = (int)q; break; }
+    const int j = cnListIndexForBits(b);
     if (j >= 0) {
       va.cnListIndex = j + 1;
-      va.cInitCharge = CN_LIST()[j].charge;
+      va.cInitCharge = cnList[j].charge;
       const int free = cv[0].nValence - curFixed;
       if (free < 0) throw std::runtime_error("inchi-restore: free valence");
       va.cInitFreeValences = free;
@@ -1107,15 +1133,19 @@ inline bool includes(const std::vector<int>& v, int x) { return indexOf(v, x) >=
 // The smallest ring through bond `ord` of atom `a` (is_bond_in_Nmax_memb_ring), 0 if none.
 inline int minRingThroughBond(std::vector<RestoreAtom>& at, int a, int ord, int max) {
   const int b = at[a].neighbor[ord];
-  std::map<int, int> dist{{b, 1}};
-  std::vector<int> queue{b};
+  std::vector<int> dist(at.size(), 0);
+  std::vector<int> queue;
+  queue.reserve(at.size());
+  dist[b] = 1;
+  queue.push_back(b);
   for (size_t q = 0; q < queue.size(); q += 1) {
     const int u = queue[q];
-    if (dist.at(u) >= max) break;
+    const int du = dist[u];
+    if (du >= max) break;
     for (int w : at[u].neighbor) {
       if (u == b && w == a) continue;
-      if (w == a) return dist.at(u) + 1;
-      if (!dist.count(w)) { dist[w] = dist.at(u) + 1; queue.push_back(w); }
+      if (w == a) return du + 1;
+      if (!dist[w]) { dist[w] = du + 1; queue.push_back(w); }
     }
   }
   return 0;
@@ -1158,6 +1188,7 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   using namespace restore_detail;
   const int n = (int)at.size();
   std::vector<ValAt> pVA;
+  pVA.reserve(n);
   for (const auto& a : at) {
     const auto tr = spElementType(a.z);
     ValAt v;
@@ -1263,12 +1294,13 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
 
   // ---- AllocateAndInitTCGBnStruct: atoms and bonds
   Network net;
+  net.vertices.reserve(n * 2 + pTCG.size() + 16);
+  net.edges.reserve(n * 3 + 32);
   for (int i = 0; i < n; i += 1) {
     const int v = newVertex(net, VT_ATOM);
     net.vertices[v].cap = net.vertices[v].cap0 = (at[i].chemBondsValence - at[i].valence) + pVA[i].cInitFreeValences;
+    net.vertices[v].edges.assign(at[i].valence, -1);
   }
-  std::vector<std::vector<int>> bondEdge;
-  for (const auto& a : at) bondEdge.push_back(std::vector<int>(a.valence, -1));
   for (int i = 0; i < n; i += 1) {
     int stFlow = 0;
     for (int j = 0; j < at[i].valence; j += 1) {
@@ -1285,29 +1317,29 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
         BnsEdge ed;
         ed.n1 = i; ed.n12 = i ^ nb; ed.cap = 2; ed.flow = flow; ed.cap0 = 2; ed.flow0 = flow; ed.forbidden = forbidden;
         net.edges.push_back(ed);
-        bondEdge[i][j] = e;
-        bondEdge[nb][k] = e;
+        net.vertices[i].edges[j] = e;
+        net.vertices[nb].edges[k] = e;
         stFlow += flow;
       } else {
-        stFlow += net.edges[bondEdge[i][j]].flow;
+        stFlow += net.edges[net.vertices[i].edges[j]].flow;
       }
     }
-    net.vertices[i].edges = bondEdge[i];
     net.vertices[i].flow = net.vertices[i].flow0 = stFlow;
   }
 
   // ---- AddTGroups2TCGBnStruct
-  std::map<int, int> tVertex;   // a sparse JS array indexed by ordNum
+  std::vector<int> tVertex(numTGroups + 1, -1);
   for (auto& g : pTCG) {
     if (!(g.type & VT_TGROUP)) continue;
     const int v = newVertex(net, g.type);
     net.vertices[v].cap = net.vertices[v].cap0 = g.stCap;
     g.vertex = v;
+    if (g.ordNum >= (int)tVertex.size()) tVertex.resize(g.ordNum + 1, -1);
     tVertex[g.ordNum] = v;
   }
   for (int i = 0; i < n; i += 1) {
     if (!at[i].endpoint) continue;
-    const int vt = tVertex.at(at[i].endpoint);
+    const int vt = tVertex[at[i].endpoint];
     BnsVertex& ve = net.vertices[i];
     ve.type |= VT_ENDPOINT;
     int cap = ve.cap - ve.flow;
@@ -1474,11 +1506,12 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
 
 // RunBnsRestoreOnce.
 inline int runBnsRestoreOnce(Network& net) {
+  restore_detail::SearchState st;
   int total = 0;
   for (;;) {
     int delta = 0;
     for (int pass = 0; pass < MAX_ALTP; pass += 1) {
-      const int d = balancedNetworkSearch(net, true);
+      const int d = balancedNetworkSearchWithState(net, st, true);
       if (d > 0) delta += d; else break;
     }
     total += delta;
@@ -1724,13 +1757,13 @@ inline int lastOf(const std::vector<int>& path) { return path.empty() ? -1 : pat
 // the target and fills `path` (a stack, as RDKit pushes it: the bond into the target first, the bond out of the start
 // last).
 inline int findAlternatingBonds(Ctx& ctx, int current, int z, int charge, int nextType, int endType, int len,
-                                int maxLen, int lastBond, std::vector<int>& path, std::set<int>& visited) {
+                                int maxLen, int lastBond, std::vector<int>& path, std::vector<uint8_t>& visited) {
   Mol& mol = ctx.mol;
   if (lastBond == NO_BOND) {
-    visited.clear();
+    visited.assign(mol.atoms.size(), 0);
     path.clear();
   }
-  visited.insert(current);
+  visited[current] = 1;
   if (lastBond != NO_BOND && mol.atoms[current].z == z && mol.bonds[lastBond].type == endType &&
       mol.atoms[current].charge == charge) {
     if (path.size() == 0 || (int)path.size() > len) {
@@ -1744,7 +1777,7 @@ inline int findAlternatingBonds(Ctx& ctx, int current, int z, int charge, int ne
   int target = -1;
   for (int k : ctx.atomBonds[current]) {
     const int nb = ctx.other(k, current);
-    if (visited.count(nb)) continue;
+    if (visited[nb]) continue;
     const int type = mol.bonds[k].type;
     if (type == nextType) {
       const int following = nextType == SINGLE ? DOUBLE : SINGLE;
@@ -1787,10 +1820,10 @@ inline std::vector<std::vector<int>> substructMatches(Ctx& ctx, const Query& que
     qAdj[qb[0]].push_back({qb[1], qb[2]});
     qAdj[qb[1]].push_back({qb[0], qb[2]});
   }
-  std::set<std::vector<int>> seen;
+  std::vector<std::vector<int>> seenKeys;
   std::vector<std::vector<int>> out;
   std::vector<int> map(qn, -1);
-  std::set<int> used;
+  std::vector<uint8_t> used(mol.atoms.size(), 0);
   auto bondOk = [&](int x, int y, int type) {
     const int k = bondBetween(ctx, x, y);
     if (k < 0) return false;
@@ -1800,14 +1833,14 @@ inline std::vector<std::vector<int>> substructMatches(Ctx& ctx, const Query& que
     if (qi == qn) {
       std::vector<int> key = map;
       std::sort(key.begin(), key.end());
-      if (!seen.count(key)) {
-        seen.insert(key);
+      if (std::find(seenKeys.begin(), seenKeys.end(), key) == seenKeys.end()) {
+        seenKeys.push_back(std::move(key));
         out.push_back(map);
       }
       return;
     }
     for (int t = 0; t < (int)mol.atoms.size(); t += 1) {
-      if (used.count(t) || mol.atoms[t].z != query.atoms[qi]) continue;
+      if (used[t] || mol.atoms[t].z != query.atoms[qi]) continue;
       bool ok = true;
       for (const auto& [qj, type] : qAdj[qi]) {
         if (qj < qi && !bondOk(map[qj], t, type)) {
@@ -1817,9 +1850,9 @@ inline std::vector<std::vector<int>> substructMatches(Ctx& ctx, const Query& que
       }
       if (!ok) continue;
       map[qi] = t;
-      used.insert(t);
+      used[t] = 1;
       extend(qi + 1);
-      used.erase(t);
+      used[t] = 0;
       map[qi] = -1;
     }
   };
@@ -1854,7 +1887,7 @@ inline bool valence4NCleanUp1(Ctx& ctx, int i) {
 
 inline bool valence4NCleanUp2(Ctx& ctx, int i) {
   std::vector<int> path;
-  std::set<int> visited;
+  std::vector<uint8_t> visited;
   const int t = findAlternatingBonds(ctx, i, 7, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path, visited);
   if (t < 0) return false;
   bondAt(ctx, lastOf(path)).type = SINGLE;
@@ -1894,7 +1927,7 @@ inline bool valence5NCleanUp6(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUp7(Ctx& ctx, int i) {
   std::vector<int> path;
-  std::set<int> visited;
+  std::vector<uint8_t> visited;
   const int target = findAlternatingBonds(ctx, i, 8, 0, DOUBLE, DOUBLE, 0, 5, NO_BOND, path, visited);
   if (target < 0) return false;
   if (!isN5(ctx, i)) return false;
@@ -1971,7 +2004,7 @@ inline bool valence5NCleanUpA(Ctx& ctx, int i) {
     ctx.mol.atoms[m0].z = 50;
     ctx.mol.atoms[m1].z = 50;
     std::vector<int> path;
-    std::set<int> visited;
+    std::vector<uint8_t> visited;
     const int t = findAlternatingBonds(ctx, i, 50, 0, DOUBLE, DOUBLE, 0, 9, NO_BOND, path, visited);
     if (t >= 0 && (!hasBest || path.size() < best.size())) {
       best = path;
@@ -1990,7 +2023,7 @@ inline bool valence5NCleanUpA(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUp1(Ctx& ctx, int i) {
   std::vector<int> path;
-  std::set<int> visited;
+  std::vector<uint8_t> visited;
   const int t = findAlternatingBonds(ctx, i, 7, 1, DOUBLE, DOUBLE, 0, 5, NO_BOND, path, visited);
   if (t < 0) return false;
   ctx.mol.atoms[t].charge = 0;
@@ -2001,7 +2034,7 @@ inline bool valence5NCleanUp1(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUp2(Ctx& ctx, int i) {
   std::vector<int> path;
-  std::set<int> visited;
+  std::vector<uint8_t> visited;
   const int t = findAlternatingBonds(ctx, i, 7, -1, TRIPLE, SINGLE, 0, 2, NO_BOND, path, visited);
   if (t < 0) return false;
   const int top = lastOf(path);
@@ -2016,11 +2049,11 @@ inline bool valence5NCleanUp2(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUp3(Ctx& ctx, int i) {
   std::vector<int> path;
-  std::set<int> visited;
+  std::vector<uint8_t> visited;
   const int t = findAlternatingBonds(ctx, i, 7, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path, visited);
   if (t < 0) return false;
   std::vector<int> path2;
-  std::set<int> visited2;
+  std::vector<uint8_t> visited2;
   const int t2 = findAlternatingBonds(ctx, i, 8, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path2, visited2);
   if (t2 < 0) {
     ctx.mol.atoms[t].charge = -1;
@@ -2048,7 +2081,7 @@ inline bool valence5NCleanUp4(Ctx& ctx, int i) {
 }
 
 inline bool valence5NCleanUp5(Ctx& ctx, int i, int z) {
-  std::set<int> visited;
+  std::vector<uint8_t> visited;
   std::vector<int> pathU, pathC;
   const int unchargedO = findAlternatingBonds(ctx, i, z, 0, DOUBLE, DOUBLE, 0, 7, NO_BOND, pathU, visited);
   const int chargedO = findAlternatingBonds(ctx, i, z, 1, DOUBLE, DOUBLE, 0, 7, NO_BOND, pathC, visited);
@@ -2068,7 +2101,7 @@ inline bool valence5NCleanUp5(Ctx& ctx, int i, int z) {
 
 inline bool valence5NCleanUpB(Ctx& ctx, int i) {
   std::vector<int> path;
-  std::set<int> visited;
+  std::vector<uint8_t> visited;
   const int t = findAlternatingBonds(ctx, i, 6, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path, visited);
   if (t < 0) return false;
   ctx.mol.atoms[t].charge = -1;
