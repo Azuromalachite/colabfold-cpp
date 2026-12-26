@@ -1288,6 +1288,10 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
         for (int i = 0; i < nSel; ++i) {
           const int t = sel[(size_t)i];
           const int col = selCols[(size_t)i];
+          if (col < 0 || col >= m.width) {
+            if (dstCounts) ++dstCounts[(size_t)i * RESTYPES + MSA_GAP];
+            continue;
+          }
           const int8_t mv = mSrc[col];
           const uint8_t dv = iSrc[col];
           mDst[t] = mv;
