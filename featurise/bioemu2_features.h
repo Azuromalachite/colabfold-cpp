@@ -4,6 +4,7 @@
 // Float32Array, and jsmath's V8 atan where it calls Math.atan.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -195,18 +196,30 @@ inline Template dropAtoms(const Template& t, const std::vector<std::string>& dro
 
 inline bool isLeavingAtomDonor(const std::string& text, const std::vector<std::string>& bondAtomNames) {
   CifLoop loop = loopOf(text, "_chem_comp_atom");
-  auto col = [&](const std::string& name) { return std::find(loop.columns.begin(), loop.columns.end(), name) - loop.columns.begin(); };
+  auto col = [](const CifLoop& l, const std::string& name) -> int {
+    auto it = std::find(l.columns.begin(), l.columns.end(), name);
+    return it == l.columns.end() ? -1 : (int)(it - l.columns.begin());
+  };
+  const int cSym = col(loop, "type_symbol");
+  const int cLeave = col(loop, "pdbx_leaving_atom_flag");
+  const int cId = col(loop, "atom_id");
+  if (cSym < 0 || cLeave < 0 || cId < 0) return false;
   std::set<std::string> leaving;
   for (auto& row : loop.rows) {
-    std::string sym = upper(row[col("type_symbol")]);
-    if (row[col("pdbx_leaving_atom_flag")] == "Y" && sym != "H" && sym != "D") leaving.insert(row[col("atom_id")]);
+    if ((size_t)cSym >= row.size() || (size_t)cLeave >= row.size() || (size_t)cId >= row.size()) continue;
+    std::string sym = upper(row[cSym]);
+    if (row[cLeave] == "Y" && sym != "H" && sym != "D") leaving.insert(row[cId]);
   }
+  if (leaving.empty()) return false;
   CifLoop bonds = loopOf(text, "_chem_comp_bond");
-  auto b1 = std::find(bonds.columns.begin(), bonds.columns.end(), "atom_id_1") - bonds.columns.begin();
-  auto b2 = std::find(bonds.columns.begin(), bonds.columns.end(), "atom_id_2") - bonds.columns.begin();
+  const int b1 = col(bonds, "atom_id_1");
+  const int b2 = col(bonds, "atom_id_2");
+  if (b1 < 0 || b2 < 0) return false;
   std::set<std::string> names(bondAtomNames.begin(), bondAtomNames.end());
-  for (auto& row : bonds.rows)
+  for (auto& row : bonds.rows) {
+    if ((size_t)b1 >= row.size() || (size_t)b2 >= row.size()) continue;
     if ((names.count(row[b1]) && leaving.count(row[b2])) || (names.count(row[b2]) && leaving.count(row[b1]))) return true;
+  }
   return false;
 }
 
@@ -551,7 +564,9 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
                                    + e->chain + " has " + std::to_string(residues) + " residue" + (residues == 1 ? "" : "s")
                                    + ", not " + std::to_string(e->residue));
       }
-      const bool single = !Json::absent(orders) && orders->a.at(i).s == "sing" &&
+      std::string order = Json::absent(orders) ? std::string() : orders->a.at(i).s;
+      for (auto& ch : order) ch = (char)std::tolower((unsigned char)ch);
+      const bool single = order == "sing" &&
                           (Json::absent(types) || types->a.at(i).s == "covale");
       const Chain* c = chainNamed(a.chain);
       if (isTopology && single && a.chain == b.chain && letter(c, a.residue) && letter(c, b.residue) &&

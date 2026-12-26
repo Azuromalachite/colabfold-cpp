@@ -591,7 +591,7 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   }
   const auto& asym = F.ints.at("asym_id");
   const auto& entity = F.ints.at("entity_id");
-  int nChains = *std::max_element(asym.begin(), asym.end()) + 1;
+  int nChains = asym.empty() ? 0 : *std::max_element(asym.begin(), asym.end()) + 1;
   std::vector<int> sizes(nChains, 0);
   for (int a = 0; a < nPad; ++a) if (pad[a]) sizes[chain[a]] += 1;
   T.ints["atom_pad_mask"] = pad;
