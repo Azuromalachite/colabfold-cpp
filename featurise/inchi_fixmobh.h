@@ -8,6 +8,7 @@
 #pragma once
 #include <algorithm>
 #include <climits>
+#include <memory>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -322,6 +323,7 @@ inline Cmp2mh fillOutCmp2mh(const std::vector<TiGroup>& ti, const std::vector<in
 
 inline std::vector<NormInpAtom> reInchifyInput(const std::vector<RestoreAtom>& out) {
   std::vector<NormInpAtom> v;
+  v.reserve(out.size());
   for (const auto& a : out) {
     NormInpAtom x;
     x.z = a.z;
@@ -376,10 +378,48 @@ inline StereoMarksFlags stereoMarks(const ParsedComponent& comp) {
   return m;
 }
 
-// ---------------------------------------------------------------- FixMobileHRestoredStructure (inchi-fixmobh.js)
-inline FixedComponent fixMobileHRestored(const ParsedComponent& comp, std::vector<RestoreAtom>& at, Built& built,
-                                         const std::vector<int>& sbParity) {
-  using namespace fixmobh_detail;
+namespace fixmobh_detail {
+
+// Exact equivalence check: when preprocessStructure(inp) performs zero fixOddThings edits,
+// zero salt disconnections, zero metal disconnections, and has 1 connected component,
+// inchiReInchify(at2) runs normalizeComponentAtoms with the exact same atoms and flags
+// as inchiReInchifyComponent(at2), so ReInchified{rev.removedProtons, rev.flags, tgroups.size()}
+// is provably identical.
+struct ReInchifyCacheEntry {
+  std::vector<RestoreAtom> atoms;
+  norm_detail::ReInchified info;
+};
+
+inline bool sameRestoreAtoms(const std::vector<RestoreAtom>& a, const std::vector<RestoreAtom>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    const auto& x = a[i];
+    const auto& y = b[i];
+    if (x.z != y.z || x.valence != y.valence || x.chemBondsValence != y.chemBondsValence
+        || x.numH != y.numH || x.charge != y.charge || x.radical != y.radical)
+      return false;
+    for (int j = 0; j < x.valence; ++j) {
+      if (x.neighbor[j] != y.neighbor[j] || x.bondType[j] != y.bondType[j]) return false;
+    }
+  }
+  return true;
+}
+
+inline bool canReuseReInchified(const std::vector<NormInpAtom>& reIn) {
+  using NN = norm_detail::N;
+  const int n = (int)reIn.size();
+  if (n <= 1) return false;
+  norm_detail::Atoms inp = NN::inpAtomsFrom(reIn);
+  if (NN::fixOddThings(n, inp, norm_detail::STD_TAUT_FLAGS & 0x00040000, 1) > 0) return false;
+  if (NN::disconnectSaltsCount(inp, n) > 0) return false;
+  if (NN::bMayDisconnectMetals(inp, n)) return false;
+  if (NN::markDisconnectedComponents(inp, n).numComponents != 1) return false;
+  return true;
+}
+
+inline FixedComponent fixMobileHRestoredImpl(const ParsedComponent& comp, std::vector<RestoreAtom>& at, Built& built,
+                                             const std::vector<int>* sbParityIn,
+                                             std::vector<ReInchifyCacheEntry>* cacheOut) {
   Network& net = built.net;
   auto& pVA = built.pVA;
   auto& pTCG = built.pTCG;
@@ -387,32 +427,29 @@ inline FixedComponent fixMobileHRestored(const ParsedComponent& comp, std::vecto
   const int FM = FORBIDDEN_TEMP;
   int byRevrs = 0;
   std::vector<TiGroup> ti;
+  ti.reserve(comp.groups.size());
   for (const auto& g : comp.groups) ti.push_back(TiGroup{g.hydrogens + g.minus, g.minus, g.endpoints});
   std::vector<RestoreAtom> at2;
+  std::vector<NormInpAtom> lastReIn;
   Cmp2mh pc2i;
   auto makeOne = [&]() {
     at2 = at;
     copyBnsToAtom(built, at2);
-    NormCompView rev = norm_detail::N::inchiReInchifyComponent(reInchifyInput(at2));
+    lastReIn = reInchifyInput(at2);
+    NormCompView rev = norm_detail::N::inchiReInchifyComponent(lastReIn);
     pc2i = fillOutCmp2mh(ti, comp.fixedH, at2, pVA, rev, comp.charge);
     return rev;
   };
-  auto done = [&]() { return FixedComponent{at2, byRevrs}; };
   NormCompView rev = makeOne();
-
-  std::vector<int> allChargeEdges;
-  for (int i = 0; i < numAtoms; i += 1) {
-    int e = pVA[i].nCMinusGroupEdge - 1;
-    if (e >= 0 && !net.edges[e].forbidden) allChargeEdges.push_back(e);
-    e = pVA[i].nCPlusGroupEdge - 1;
-    if (e >= 0 && !net.edges[e].forbidden) {
-      allChargeEdges.push_back(e);
-      int k;
-      if (pVA[i].cNumValenceElectrons == 5 && !pVA[i].cMetal && NO_VERTEX != (k = chargeFlowerUpperEdge(net, e))) {
-        if (!net.edges[k].forbidden && net.edges[k].flow) allChargeEdges.push_back(k);
-      }
+  auto done = [&]() {
+    if (cacheOut && canReuseReInchified(lastReIn)) {
+      if (cacheOut->size() >= 32) cacheOut->clear();
+      cacheOut->push_back(ReInchifyCacheEntry{
+          at2, norm_detail::ReInchified{rev.removedProtons, rev.flags, (int)rev.tgroups.size()}});
     }
-  }
+    return FixedComponent{std::move(at2), byRevrs};
+  };
+
   auto setMask = [&](const std::vector<int>& list) { for (int e : list) net.edges[e].forbidden |= FM; };
   auto removeMask = [&](const std::vector<int>& list) { for (int e : list) net.edges[e].forbidden &= ~FM; };
   auto someTautRevrs = [&]() { return pc2i.nNumTgInChI == 1 && (pc2i.nNumEndpRevrs < pc2i.nNumEndpInChI || pc2i.nNumTgRevrs > 1); };
@@ -423,6 +460,8 @@ inline FixedComponent fixMobileHRestored(const ParsedComponent& comp, std::vecto
 
   // case 01: restored -N= takes an H, -N< loses its (+)
   if (someTautRevrs() && pc2i.TgDBNMinus[REVRS_] + pc2i.TgNHMinus[REVRS_] == 0 && pc2i.TgOMinus[INCHI_] == 0) {
+    std::vector<int> lazySbParity;
+    const std::vector<int>& sbParity = sbParityIn ? *sbParityIn : (lazySbParity = stereoMarks(comp).sbParity);
     std::vector<int> sbN, dbN, curEdges;
     int cur = 0;
     for (int iat = 0; iat < numAtoms; iat += 1) {
@@ -442,6 +481,19 @@ inline FixedComponent fixMobileHRestored(const ParsedComponent& comp, std::vecto
       }
     }
     if (!dbN.empty() && !sbN.empty()) {
+      std::vector<int> allChargeEdges;
+      for (int i = 0; i < numAtoms; i += 1) {
+        int e = pVA[i].nCMinusGroupEdge - 1;
+        if (e >= 0 && !net.edges[e].forbidden) allChargeEdges.push_back(e);
+        e = pVA[i].nCPlusGroupEdge - 1;
+        if (e >= 0 && !net.edges[e].forbidden) {
+          allChargeEdges.push_back(e);
+          int k;
+          if (pVA[i].cNumValenceElectrons == 5 && !pVA[i].cMetal && NO_VERTEX != (k = chargeFlowerUpperEdge(net, e))) {
+            if (!net.edges[k].forbidden && net.edges[k].flow) allChargeEdges.push_back(k);
+          }
+        }
+      }
       setMask(allChargeEdges);
       removeMask(curEdges);
       for (size_t i = 0; i < dbN.size() && !cur; i += 1) {
@@ -583,6 +635,14 @@ inline FixedComponent fixMobileHRestored(const ParsedComponent& comp, std::vecto
     notPorted("FixMobileHRestoredStructure's charge move on fixed-H differences");
   }
   return done();
+}
+
+}  // namespace fixmobh_detail
+
+// ---------------------------------------------------------------- FixMobileHRestoredStructure (inchi-fixmobh.js)
+inline FixedComponent fixMobileHRestored(const ParsedComponent& comp, std::vector<RestoreAtom>& at, Built& built,
+                                         const std::vector<int>& sbParity) {
+  return fixmobh_detail::fixMobileHRestoredImpl(comp, at, built, &sbParity, nullptr);
 }
 
 // ---------------------------------------------------------------- the /p layer (inchi-protons.js)
@@ -761,17 +821,30 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
   return numSuccess;
 }
 
-// The /p layer on a restored structure (AddProtonAndIsoHBalanceToMobHStruct, AddRemProtonsInRestrStruct,
-// MakeProtonComponent), run for every InChI. `restored` changes in place; returns the bare protons to add.
-inline int restoreProtons(const Parsed& parsed, std::vector<std::vector<RestoreAtom>>& restored, std::vector<int>& byRevrs) {
+inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector<RestoreAtom>>& restored,
+                                   std::vector<int>& byRevrs,
+                                   std::vector<fixmobh_detail::ReInchifyCacheEntry>* cache) {
   const auto& comps = parsed.components;
   int numProt = parsed.protons;
   std::vector<norm_detail::ReInchified> info;
+  info.reserve(comps.size());
   for (size_t k = 0; k < comps.size(); k += 1) {
-    norm_detail::ReInchified r = norm_detail::N::inchiReInchify(fixmobh_detail::reInchifyInput(restored[k]));
+    bool hit = false;
+    norm_detail::ReInchified r;
+    if (cache) {
+      for (const auto& entry : *cache) {
+        if (fixmobh_detail::sameRestoreAtoms(entry.atoms, restored[k])) {
+          r = entry.info;
+          hit = true;
+          break;
+        }
+      }
+    }
+    if (!hit) r = norm_detail::N::inchiReInchify(fixmobh_detail::reInchifyInput(restored[k]));
     info.push_back(r);
     numProt -= r.removedProtons;
   }
+  if (cache) cache->clear();
   if (!numProt) return 0;
   int box = numProt;
   for (size_t k = 0; k < comps.size() && box; k += 1) {
@@ -797,14 +870,21 @@ inline int restoreProtons(const Parsed& parsed, std::vector<std::vector<RestoreA
   return 0;
 }
 
+// The /p layer on a restored structure (AddProtonAndIsoHBalanceToMobHStruct, AddRemProtonsInRestrStruct,
+// MakeProtonComponent), run for every InChI. `restored` changes in place; returns the bare protons to add.
+inline int restoreProtons(const Parsed& parsed, std::vector<std::vector<RestoreAtom>>& restored, std::vector<int>& byRevrs) {
+  return restoreProtonsWithCache(parsed, restored, byRevrs, nullptr);
+}
+
 // The real implementations of restoreParsed's two seams.
 inline RestoreHooks nativeRestoreHooks() {
+  auto cache = std::make_shared<std::vector<fixmobh_detail::ReInchifyCacheEntry>>();
   RestoreHooks h;
-  h.fixMobileHRestored = [](const ParsedComponent& comp, std::vector<RestoreAtom>& at, Built& built) {
-    return fixMobileHRestored(comp, at, built, stereoMarks(comp).sbParity);
+  h.fixMobileHRestored = [cache](const ParsedComponent& comp, std::vector<RestoreAtom>& at, Built& built) {
+    return fixmobh_detail::fixMobileHRestoredImpl(comp, at, built, nullptr, cache.get());
   };
-  h.restoreProtons = [](const Parsed& parsed, std::vector<std::vector<RestoreAtom>>& restored, std::vector<int>& byRevrs) {
-    return restoreProtons(parsed, restored, byRevrs);
+  h.restoreProtons = [cache](const Parsed& parsed, std::vector<std::vector<RestoreAtom>>& restored, std::vector<int>& byRevrs) {
+    return restoreProtonsWithCache(parsed, restored, byRevrs, cache.get());
   };
   return h;
 }
