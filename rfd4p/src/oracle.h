@@ -24,6 +24,7 @@
 #include <charconv>
 #include <cstdio>
 #include <fcntl.h>
+#include <limits>
 #include <optional>
 #include <sys/stat.h>
 #include <sys/wait.h>
