@@ -853,7 +853,7 @@ inline std::vector<std::string> colabFoldChains(const std::string& text, const s
   std::vector<std::string> distinct;
   size_t columns = 0;
   for (auto& p : proteins) if (!std::count(distinct.begin(), distinct.end(), p)) { distinct.push_back(p); columns += p.size(); }
-  return text[0] == '#' && a3mQuery(text).size() == columns ? distinct : proteins;
+  return !text.empty() && text[0] == '#' && a3mQuery(text).size() == columns ? distinct : proteins;
 }
 
 // the held chains' alignments (merged, or one each) as one for each protein chain: a copy takes its own chain's rows
@@ -1280,7 +1280,7 @@ inline Af3Export exportAf3(const Args& args) {
         hasP = anyP;
         if (!hasP) paired.clear();
       }
-      if (!coversAllChains && !hasP && unpaired.size() == 1 && proteins.size() > 1) {
+      if (!coversAllChains && !hasP && unpaired.size() == 1 && !trimWs(unpaired[0]).empty() && proteins.size() > 1) {
         const std::vector<std::string> held = colabFoldChains(unpaired[0], proteins);
         hasP = splitColabFoldA3m(unpaired, paired, held);
         spreadOverCopies(unpaired, held, proteins);
@@ -1315,6 +1315,7 @@ inline Af3Export exportAf3(const Args& args) {
         };
         finalizeAllChains(unpaired, hasU, chainUnpaired);
         finalizeAllChains(paired, hasP, chainPaired);
+        if (!isNucleo && !hasU && !hasP) throw std::runtime_error("A3M contains no sequences");
       } else if (isNucleo) {
         auto finalizeProteins = [&](std::vector<std::string>& list, bool& has, std::vector<std::string>& chainOut) {
           if (!has) return;

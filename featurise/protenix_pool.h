@@ -755,13 +755,19 @@ inline PxFeat pxFeaturize(const PxMsa& m, const std::string& kind) {
 inline bool pxPairedFits(const std::string& query, const std::string& a3m) {
   const PxMsa m = pxParse(a3m);
   if (m.seqs.empty()) return false;
-  std::string first;
-  for (char c : m.seqs[0]) if (!(c >= 'a' && c <= 'z')) first += c;
-  if (first != query) return false;
+  auto normProt = [](char c) -> char {
+    return c == 'B' ? 'D' : c == 'Z' ? 'E' : c == 'U' ? 'C' : (c == 'J' || c == 'O') ? 'X' : c;
+  };
+  std::string first, expected;
+  first.reserve(query.size());
+  expected.reserve(query.size());
+  for (char c : m.seqs[0]) if (!((c >= 'a' && c <= 'z') || c == '.')) first += normProt(c);
+  for (char c : query) expected += normProt(c);
+  if (first != expected) return false;
   for (const auto& s : m.seqs) {
     size_t cols = 0;
     for (char c : s) if (pxCode(c, "protein") >= 0) ++cols;
-    if (cols != query.size()) return false;
+    if (cols != expected.size()) return false;
   }
   return true;
 }
@@ -875,7 +881,8 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
         const auto& ch = chains[c];
         if (ch.kind != "protein" || (int)ch.sequence.size() <= 4 || ch.paired.empty() || !pairedFits[(size_t)c]) continue;
         const PxMsa raw = pxParse(ch.paired);
-        for (const auto& d : raw.descs) if (!pxSpeciesId(d).empty()) { nucleoSpeciesPairing = true; break; }
+        for (size_t r = 1; r < raw.descs.size(); ++r)
+          if (!pxSpeciesId(raw.descs[r]).empty()) { nucleoSpeciesPairing = true; break; }
       }
     }
   }
@@ -1094,12 +1101,13 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
     std::map<std::string, int> allSpeciesCounts, speciesMinHits;
     for (int c = 0; c < C; ++c) {
       const auto& descs = info[srcChain[c]].pairedDescs;
-      std::vector<std::string> ids;
-      ids.reserve(descs.size());
-      for (const auto& d : descs) ids.push_back(pxSpeciesId(d));
-      if (ids.empty() || (ids.size() == 1 && ids[0].empty())) continue;
+      if (descs.size() <= 1) continue;
       auto& mp = chainSpeciesMap[(size_t)c];
-      for (int r = 0; r < (int)ids.size(); ++r) mp[ids[r]].push_back(r);
+      for (int r = 1; r < (int)descs.size(); ++r) {
+        std::string sp = pxSpeciesId(descs[(size_t)r]);
+        if (!sp.empty()) mp[std::move(sp)].push_back(r);
+      }
+      if (mp.empty()) continue;
       for (const auto& [sp, rows] : mp) {
         if (!allSpeciesCounts.count(sp)) {
           speciesOrder.push_back(sp);
