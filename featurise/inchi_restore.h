@@ -2289,7 +2289,7 @@ inline StereoMarks stereoOfParsed(const Parsed& parsed) {
       if (b.parity != "+" && b.parity != "-") continue;
       out.doubles.push_back(DoubleMark{offset + b.a, offset + b.b, b.parity == "-", false});
     }
-    offset += (int)comp.atoms.size();
+    offset += comp.atoms.empty() ? (comp.hydrogens > 0 ? 1 : 0) : (int)comp.atoms.size();
   }
   return out;
 }
