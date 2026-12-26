@@ -39,8 +39,9 @@ inline int suffixChainType(char c) {
 }
 
 inline bool parseContigInt(const string& s, int lo, int hi, int& out) {
-  if (s.empty()) return false;
-  for (const char c : s) if (!isdigit((unsigned char)c)) return false;
+  const size_t sign = lo < 0 && !s.empty() && s[0] == '-';
+  if (s.size() == sign) return false;
+  for (size_t i = sign; i < s.size(); ++i) if (!isdigit((unsigned char)s[i])) return false;
   errno = 0;
   char* end = nullptr;
   const long long v = strtoll(s.c_str(), &end, 10);
@@ -103,19 +104,19 @@ inline Token parseToken(const string& tok) {
     size_t i = 0;
     while (i < tok.size() && isalpha((unsigned char)tok[i])) ++i;
     out.chainId = tok.substr(0, i);
-    const size_t dash = tok.find('-', i);
-    const string startStr = tok.substr(i, dash == string::npos ? string::npos : dash - i);
-    if (!parseContigInt(startStr, 0, INT32_MAX, out.start)) {
+    // (a residue number may be negative, so the range's dash is the first one past the start's own sign and digits)
+    size_t startEnd = i;
+    if (startEnd < tok.size() && tok[startEnd] == '-') ++startEnd;
+    while (startEnd < tok.size() && isdigit((unsigned char)tok[startEnd])) ++startEnd;
+    if (!parseContigInt(tok.substr(i, startEnd - i), INT32_MIN + 1, INT32_MAX, out.start) ||
+        (startEnd < tok.size() && tok[startEnd] != '-')) {
       fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
       exit(1);
     }
     out.end = out.start;
-    if (dash != string::npos) {
-      const string endStr = tok.substr(dash + 1);
-      if (!parseContigInt(endStr, 0, INT32_MAX, out.end)) {
-        fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
-        exit(1);
-      }
+    if (startEnd < tok.size() && !parseContigInt(tok.substr(startEnd + 1), INT32_MIN + 1, INT32_MAX, out.end)) {
+      fprintf(stderr, "Malformed preserved-segment token: %s\n", tok.c_str());
+      exit(1);
     }
     if (out.end < out.start) {
       fprintf(stderr, "Preserved segment %s has end < start (%d < %d).\n", tok.c_str(), out.end,
