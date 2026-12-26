@@ -1190,6 +1190,7 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
   for (size_t c = 0; c < nChains; ++c) {
     const int d = depths[c];
     const int w = widths[c];
+    if (d <= 0) continue;
     ukeys[c].init((size_t)std::max(1, d));
     order[c].reserve((size_t)std::max(1, d));
     ukeys[c].emplace(QUERY_KEY, 0);
@@ -1709,6 +1710,7 @@ inline ChaiJoined chaiJoin(const std::vector<ChaiContext>& chains, const std::ve
   std::vector<std::vector<Ukey>> order(chains.size());
   for (size_t c = 0; c < chains.size(); ++c) {
     const ChaiContext& m = chains[c];
+    if (m.depth <= 0) continue;
     std::unordered_map<int, std::vector<std::pair<int, int>>> byKey;   // key -> (edit distance, row)
     byKey.reserve((size_t)m.depth);
     const int* qRow = m.tokens.data();
