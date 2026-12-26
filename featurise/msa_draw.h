@@ -55,6 +55,7 @@ inline uint32_t msaSeedKey(uint64_t seed) { return msaMix32((uint32_t)seed ^ msa
 // protenix's rows for a pass (msa-draw.js msaNativeRows): a count uniform in [1, rows], then that many rows, ascending
 // - at most cutoff of them (its sample_cutoff; --max-msa)
 inline std::vector<int> msaNativeRows(uint64_t seed, int pass, int rows, int cutoff = INT32_MAX) {
+  if (rows <= 0 || cutoff <= 0) return {};
   uint32_t state = msaMix32(msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u + 0x632be5abu);
   auto next = [&]() { state += 0x9e3779b9u; return msaMix32(state); };
   const int count = std::min(cutoff, 1 + (int)(((uint64_t)next() * (uint32_t)rows) >> 32));
@@ -220,8 +221,8 @@ inline bool packedSpanHasResidueScalar(const int32_t* p, size_t len) {
 // which pool rows hold a residue in which chain: rows x chains, once a fold
 inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows, size_t n, const std::vector<int>& chainOf,
                                               int chains) {
+  if (rows <= 0 || n == 0 || chains <= 0) return {};
   std::vector<uint8_t> occ((size_t)rows * (size_t)chains, 0);
-  if (rows <= 0 || n == 0 || chains <= 0) return occ;
   struct Span { int chain; size_t beg, len; };
   std::vector<Span> spans;
   spans.reserve((size_t)chains + 4);
@@ -287,6 +288,7 @@ inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows,
 inline std::vector<int> msaSlotSources(const std::vector<int>& chosen, const std::vector<uint8_t>& occ, int rows, int chains,
                                        uint64_t seed, int pass, bool shuffle) {
   const int S = (int)chosen.size();
+  if (chains <= 0 || S == 0) return {};
   std::vector<int> src((size_t)S * (size_t)chains);
   for (int k = 0; k < S; ++k) {
     int* rowDst = src.data() + (size_t)k * (size_t)chains;
