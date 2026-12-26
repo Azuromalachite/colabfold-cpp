@@ -8,9 +8,11 @@
 
 static int unusedFold(int, char**) { return 0; }
 // Stop after preparation: no neural weights or GPU are needed for this boundary check.
-static int preparedFold(int, char**) {
+static int preparedFold(int argc, char** argv) {
   while (!lf::standalone::FEATURISED) usleep(1000);
-  return 17;
+  const lf::Args args(std::vector<std::string>(argv + 2, argv + argc));
+  return args.option("confidence") == "prepared-summary" &&
+         std::filesystem::is_directory(std::filesystem::path(argv[1]) / "confidence") ? 17 : 1;
 }
 
 // Check the last flag as delivered to the resident fold, then acknowledge the job.
@@ -111,6 +113,72 @@ int main() {
       if (conf.get("token_chain_ids")->a.at(0).s != "X" || conf.get("token_res_ids")->a.at(0).n != 42)
         throw std::runtime_error("finalizeAll did not publish " + stem);
     }
+    const auto scratch = pubDir / "confidence";
+    fs::create_directories(scratch);
+    write(pubDir / "raw_sample7.cif", rawCif);
+    fs::create_symlink("raw_sample7.cif", pubDir / "raw_sample8.cif");
+    for (const std::string stem : {"raw", "raw_sample0"}) write(scratch / (stem + ".cif"), rawCif);
+    finalizeAll(pubDir / "job.json", pubDir / "raw.cif", "alphafold3", "high_quality", lf::ConfidenceMode::None);
+    for (const std::string stem : {"raw", "raw_sample0"}) {
+      auto sites = cif(read(pubDir / (stem + ".cif"))).at("atom_site");
+      if (sites.at("label_asym_id").at(0) != "X" || sites.at("auth_seq_id").at(0) != "42")
+        throw std::runtime_error("Missing chain or residue mapping for " + stem);
+    }
+    if (read(pubDir / "raw_sample7.cif") != rawCif) throw std::runtime_error("Rewrote unrelated sample");
+    write(pubDir / "brief_sample7.cif", rawCif);
+    for (const std::string stem : {"brief", "brief_sample0"}) {
+      write(scratch / (stem + ".cif"), rawCif);
+      write(scratch / (stem + "_confidences.json"), rawConf);
+      write(scratch / (stem + "_summary_confidences.json"), "{}");
+    }
+    const auto ranking = pubDir / "brief_ranking_scores.csv";
+    write(scratch / ranking.filename(), "new ranking");
+    write(ranking, "old ranking");
+    write(scratch / "brief_affinity.json", "new affinity");
+    write(pubDir / "brief_affinity.json", "old affinity");
+    write(pubDir / "brief.cif", "unchanged");
+    fs::rename(scratch / "brief_sample0_confidences.json", scratch / "held");
+    bool missing = false;
+    try { finalizeAll(pubDir / "job.json", pubDir / "brief.cif", "alphafold3", "high_quality", lf::ConfidenceMode::Summary); }
+    catch (const std::exception&) { missing = true; }
+    if (!missing || read(pubDir / "brief.cif") != "unchanged")
+      throw std::runtime_error("Published a partial summary before checking all samples");
+    fs::rename(scratch / "held", scratch / "brief_sample0_confidences.json");
+    const auto blocked = pubDir / "brief_sample0_summary_confidences.json";
+    for (bool fifo : {false, true}) {
+      if (fifo) {
+        if (mkfifo(blocked.c_str(), 0600)) throw std::runtime_error("mkfifo failed");
+      } else fs::create_directory(blocked);
+      bool rejected = false;
+      try { finalizeAll(pubDir / "job.json", pubDir / "brief.cif", "alphafold3", "high_quality", lf::ConfidenceMode::Summary); }
+      catch (const std::exception& e) { rejected = std::string(e.what()).find(blocked.string()) != std::string::npos; }
+      if (!rejected || read(pubDir / "brief.cif") != "unchanged" || read(ranking) != "old ranking" ||
+          read(pubDir / "brief_affinity.json") != "old affinity" ||
+          fs::exists(pubDir / "brief_sample0.cif"))
+        throw std::runtime_error("Published a partial summary with a non-regular destination");
+      fs::remove(blocked);
+    }
+    finalizeAll(pubDir / "job.json", pubDir / "brief.cif", "alphafold3", "high_quality", lf::ConfidenceMode::Summary);
+    for (const std::string stem : {"brief", "brief_sample0"}) {
+      if (fs::exists(pubDir / (stem + "_confidences.json")) ||
+          fs::exists(pubDir / "confidence" / (stem + "_confidences.json")) ||
+          read(pubDir / (stem + "_summary_confidences.json")) != read(pubDir / "fold_summary_confidences.json") ||
+          read(pubDir / (stem + ".cif")) != read(pubDir / "fold.cif"))
+        throw std::runtime_error("Summary publication differs from full for " + stem);
+    }
+    if (read(pubDir / "brief_affinity.json") != "new affinity") throw std::runtime_error("Missing affinity");
+    if (read(ranking) != "new ranking") throw std::runtime_error("Missing summary ranking");
+    if (read(pubDir / "brief_sample7.cif") != rawCif) throw std::runtime_error("Summary changed unrelated sample");
+    // Private detail has been consumed. Never fall back to a stale public file.
+    write(pubDir / "brief_confidences.json", rawConf);
+    bool refused = false;
+    try { finalizeAll(pubDir / "job.json", pubDir / "brief.cif", "alphafold3", "high_quality", lf::ConfidenceMode::Summary); }
+    catch (const std::exception&) { refused = true; }
+    if (!refused || read(pubDir / "brief_confidences.json") != rawConf ||
+        read(pubDir / "brief_summary_confidences.json") != read(pubDir / "fold_summary_confidences.json") ||
+        read(pubDir / "brief.cif") != read(pubDir / "fold.cif"))
+      throw std::runtime_error("Missing private detail changed previously published files");
+
     const fs::path bioDir = tmp / "bio";
     fs::create_directories(bioDir);
     write(bioDir / "job.json", R"({"name":"demo","modelSeeds":[1],"sequences":[{"protein":{"id":"A","sequence":"A"}}],"residueNumbering":{"A":[42]}})");
@@ -133,6 +201,27 @@ int main() {
       argv.push_back(nullptr);
       return lf::standalone::main(port, (int)args.size(), argv.data(), fold);
     };
+    auto serve = [&](const std::string& mode) {
+      return runCli("af3", {"cf-af3", "--serve=" + (tmp / "af3-server").string(), "--weights=" + tmp.string(),
+                            "--confidence=" + mode});
+    };
+    write(tmp / "empty_ccd.cif", "data_empty\n");
+    if (serve("none") == 0) throw std::runtime_error("Accepted --confidence without backend support");
+    lf::standalone::CONFIDENCE_OUTPUT = true;
+    if (serve("prepared-none") == 0 || serve("prepared-summary") == 0)
+      throw std::runtime_error("Accepted an internal confidence mode from the command line");
+    {
+      fs::create_directories(tmp / "af3-server");
+      write(tmp / "sentinel", "keep");
+      fs::create_symlink(tmp / "sentinel", tmp / "af3-server/flags");
+      if (serve("summary") == 0 || fs::exists(tmp / "af3-server/pid") || read(tmp / "sentinel") != "keep")
+        throw std::runtime_error("Published the server PID despite a failed metadata write");
+      fs::remove(tmp / "af3-server/flags");
+    }
+    if (serve("none") != 0 || read(tmp / "af3-server/flags") != "--confidence=none\n")
+      throw std::runtime_error("Missing server confidence default");
+    if (runCli("ef2", {"cf-ef2", "--job=" + dummyCif.string(), "--confidence=none", "--out=a.cif", "--out=b.cif"}) == 0)
+      throw std::runtime_error("Accepted conflicting CIF destinations");
     if (runCli("af3", {"cf-af3", "--job=" + dummyCif.string(), "--out=" + (tmp / "out.pdb").string()}) == 0)
       throw std::runtime_error("Non-.cif --out with CIF --job was not refused");
     if (runCli("af3", {"cf-af3", "--job=" + dummyCif.string(), "--out=.cif"}) == 0)
@@ -141,8 +230,7 @@ int main() {
       throw std::runtime_error("--sequence with CIF --job was not refused");
     if (runCli("af3", {"cf-af3", "--job=" + inputJson.string(), "--max-template-date=2025-01-01", "--out=" + (tmp / "out.cif").string()}) == 0)
       throw std::runtime_error("--max-template-date with JSON --job was not refused");
-    write(tmp / "empty_ccd.cif", "data_empty\n");
-    if (runCli("af3", {"cf-af3", "--job=" + inputJson.string(), "--prepared=" + (tmp / "p.cif").string(),
+    if (runCli("af3", {"cf-af3", "--confidence=summary", "--job=" + inputJson.string(), "--prepared=" + (tmp / "p.cif").string(),
                       "--out=" + (tmp / "out.cif").string(), "--weights=" + tmp.string(),
                       "--ccd=" + (tmp / "empty_ccd.cif").string()}, preparedFold) != 17 || !fs::exists(tmp / "p.cif"))
       throw std::runtime_error("--prepared JSON did not reach native preparation");

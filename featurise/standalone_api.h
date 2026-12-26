@@ -3,6 +3,7 @@
 // own main over a featurised input directory. See cpp/featurise/standalone.h.
 #pragma once
 #include <functional>
+#include "confidence_mode.h"
 #include <string>
 namespace lf::standalone {
 int main(const char* port, int argc, char** argv, int (*fold)(int, char**));
