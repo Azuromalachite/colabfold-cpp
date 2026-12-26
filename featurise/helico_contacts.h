@@ -200,7 +200,8 @@ inline std::string helicoContactPairs(Batch& b, const std::vector<ContactPair>& 
   const size_t T = (size_t)b.tokens;
   b.contactState.assign(T * T, 0.f);
   int kept = 0, close = 0, outside = 0, present = 0;
-  for (size_t k = 0; k < top; ++k) {
+  const size_t limit = std::min(top, pairs.size());
+  for (size_t k = 0; k < limit; ++k) {
     const ContactPair& p = pairs[k];
     auto token = [&](int chain, int res) {
       if (chain < 0 || chain >= (int)b.chains.size() || res < 1 || res > (int)b.chains[chain].size()) return -1;
@@ -230,9 +231,11 @@ inline std::string helicoContactState(Batch& b, const std::string& path, const s
   auto pairs = readContactFile(path, text);
   size_t top = pairs.size();
   if (!topArg.empty()) {
+    errno = 0;
     char* end = nullptr;
     long v = std::strtol(topArg.c_str(), &end, 10);
-    if (*end || v < 0) throw std::runtime_error("--contacts-top=" + topArg + ": want a count of pairs");
+    if (end == topArg.c_str() || *end || errno == ERANGE || v < 0)
+      throw std::runtime_error("--contacts-top=" + topArg + ": want a count of pairs");
     top = std::min(top, (size_t)v);
   } else if (size_t first = text.find_first_not_of(" \t\r\n"); first != std::string::npos && text[first] == '{') {
     size_t residues = 0;
@@ -285,9 +288,11 @@ inline std::string predictedContacts(const Batch& b, const std::string& binaryAr
     throw std::runtime_error("--contacts=mfold predicts a protein chain's contacts, and this chain is " + b.chainKinds[0]);
   int ensemble = 8;
   if (!ensembleArg.empty()) {
+    errno = 0;
     char* end = nullptr;
     long v = std::strtol(ensembleArg.c_str(), &end, 10);
-    if (*end || v < 1) throw std::runtime_error("--mfold-ensemble=" + ensembleArg + ": want a count of realisations");
+    if (end == ensembleArg.c_str() || *end || errno == ERANGE || v < 1 || v > INT_MAX)
+      throw std::runtime_error("--mfold-ensemble=" + ensembleArg + ": want a count of realisations");
     ensemble = (int)v;
   }
   char dirT[] = "/tmp/cf-mfold-XXXXXX";
