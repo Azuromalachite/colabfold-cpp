@@ -14,24 +14,30 @@
 #include <string>
 #include <utility>
 #include <vector>
-#ifndef LF_JSON_SIMD
-#if !defined(__CUDACC__) && (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))))
+#if defined(__CUDACC__)
+#undef LF_JSON_SIMD
+#define LF_JSON_SIMD 0
+#elif !defined(LF_JSON_SIMD)
+#if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
 #define LF_JSON_SIMD 1
 #else
 #define LF_JSON_SIMD 0
 #endif
 #endif
-#if LF_JSON_SIMD
+#if LF_JSON_SIMD && !defined(__CUDACC__)
 #include <emmintrin.h>
 #endif
-#ifndef LF_JSON_X86_AVX2
-#if LF_JSON_SIMD && defined(__x86_64__) && !defined(__CUDACC__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#if defined(__CUDACC__)
+#undef LF_JSON_X86_AVX2
+#define LF_JSON_X86_AVX2 0
+#elif !defined(LF_JSON_X86_AVX2)
+#if LF_JSON_SIMD && defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_JSON_X86_AVX2 1
 #else
 #define LF_JSON_X86_AVX2 0
 #endif
 #endif
-#if LF_JSON_X86_AVX2
+#if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -200,7 +206,7 @@ class JsonReader {
     }
     return v;
   }
-#if LF_JSON_X86_AVX2
+#if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
   static bool jsonHasAvx2() noexcept {
     static const bool yes = [] {
 #if defined(__GNUC__) && !defined(__clang__)
@@ -232,15 +238,107 @@ class JsonReader {
     }
     return i;
   }
+  __attribute__((target("avx2")))
+  static size_t findStringEndAvx2(const char* d, size_t pos, size_t n) noexcept {
+    const __m256i vQuote = _mm256_set1_epi8('"');
+    const __m256i vSlash = _mm256_set1_epi8('\\');
+    while (pos < n) {
+      while (pos + 32 <= n) {
+        const __m256i v = _mm256_loadu_si256((const __m256i*)(d + pos));
+        const unsigned mask = (unsigned)_mm256_movemask_epi8(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vQuote), _mm256_cmpeq_epi8(v, vSlash)));
+        if (mask != 0u) { pos += (size_t)__builtin_ctz(mask); goto found_tok; }
+        pos += 32;
+      }
+      while (pos < n && d[pos] != '"' && d[pos] != '\\') ++pos;
+    found_tok:
+      if (pos >= n) return n;
+      if (d[pos] == '"') return pos;
+      pos += 2;
+    }
+    return n;
+  }
+  __attribute__((target("avx2")))
+  std::string unescapeStringAvx2(const char* d, size_t first, size_t n) {
+    // Upper bound on unescaped length (every JSON escape produces <= its input byte count).
+    const size_t estEnd = findStringEndAvx2(d, i, n);
+    std::string out;
+    out.reserve(estEnd > first ? (estEnd - first) : 0);
+    if (i > first) out.append(d + first, i - first);
+    const __m256i vQuote = _mm256_set1_epi8('"');
+    const __m256i vSlash = _mm256_set1_epi8('\\');
+    const __m256i vCtrlMax = _mm256_set1_epi8(0x1f);
+    const __m256i vZero = _mm256_setzero_si256();
+    char buf[16384];
+    char* dst = buf;
+    char* const bufLim = buf + sizeof(buf) - 64;
+    auto flush = [&]() {
+      if (dst > buf) { out.append(buf, (size_t)(dst - buf)); dst = buf; }
+    };
+    while (i < n) {
+      while (i + 32 <= n && dst < bufLim) {
+        const __m256i v = _mm256_loadu_si256((const __m256i*)(d + i));
+        const __m256i hit = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vQuote), _mm256_cmpeq_epi8(v, vSlash)),
+            _mm256_cmpeq_epi8(_mm256_subs_epu8(v, vCtrlMax), vZero));
+        const unsigned mask = (unsigned)_mm256_movemask_epi8(hit);
+        _mm256_storeu_si256((__m256i*)dst, v);
+        if (mask == 0u) { i += 32; dst += 32; continue; }
+        const size_t off = (size_t)__builtin_ctz(mask);
+        i += off; dst += off;
+        goto handle_special;
+      }
+      if (dst >= bufLim) { flush(); continue; }
+      while (i < n && dst < bufLim) {
+        const unsigned char uc = (unsigned char)d[i];
+        if (uc == '"' || uc == '\\' || uc < 0x20) break;
+        *dst++ = (char)uc;
+        ++i;
+      }
+      if (dst >= bufLim) { flush(); continue; }
+      if (i >= n) break;
+    handle_special:
+      const char c = d[i++];
+      if (c == '"') { flush(); return out; }
+      if ((unsigned char)c < 0x20) fail("Bad control character in string literal");
+      if (i >= n) break;
+      const char e = d[i++];
+      if (e == 'n') { *dst++ = '\n'; continue; }
+      switch (e) {
+        case '"': *dst++ = '"'; break;
+        case '\\': *dst++ = '\\'; break;
+        case '/': *dst++ = '/'; break;
+        case 'b': *dst++ = '\b'; break;
+        case 'f': *dst++ = '\f'; break;
+        case 'r': *dst++ = '\r'; break;
+        case 't': *dst++ = '\t'; break;
+        case 'u': {
+          flush();
+          unsigned cp = hex4();
+          if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n && d[i] == '\\' && d[i + 1] == 'u') {
+            size_t save = i;
+            i += 2;
+            unsigned low = hex4();
+            if (low >= 0xDC00 && low < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+            else { i = save; }
+          }
+          utf8(out, cp);
+          break;
+        }
+        default: fail("Bad escaped character");
+      }
+    }
+    fail("Unterminated string in JSON");
+  }
 #endif
  public:
   // A writer also stops at a possible lone UTF-16 surrogate to re-escape it.
   template <bool writing = false>
   static size_t scanPlainString(const char* d, size_t i, size_t n) noexcept {
-#if LF_JSON_X86_AVX2
+#if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
     if constexpr (!writing) if (i + 32 <= n && jsonHasAvx2()) return scanPlainStringAvx2(d, i, n);
 #endif
-#if LF_JSON_SIMD
+#if LF_JSON_SIMD && !defined(__CUDACC__)
     const __m128i vQuote = _mm_set1_epi8('"');
     const __m128i vSlash = _mm_set1_epi8('\\');
     const __m128i vCtrlMax = _mm_set1_epi8(0x1f);
@@ -294,6 +392,11 @@ class JsonReader {
       ++i;
       return std::string(d + first, len);
     }
+#if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
+    if (i < n && d[i] == '\\' && (n - i) >= 64 && jsonHasAvx2()) {
+      return unescapeStringAvx2(d, first, n);
+    }
+#endif
     std::string out(d + first, i - first);
     while (i < n) {
       const size_t seg = i;

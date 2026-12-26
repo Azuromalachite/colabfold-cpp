@@ -38,7 +38,251 @@
 #include "annotated_policy.h"
 #include "chai_cyclic.h"
 
+#if defined(__CUDACC__)
+#undef LF_AF3_EXPORT_X86_AVX2
+#define LF_AF3_EXPORT_X86_AVX2 0
+#elif !defined(LF_AF3_EXPORT_X86_AVX2)
+#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_AF3_EXPORT_X86_AVX2 1
+#else
+#define LF_AF3_EXPORT_X86_AVX2 0
+#endif
+#endif
+#if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
+
 namespace lf {
+
+namespace af3_export_detail {
+
+#if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
+inline bool hasAvx2() noexcept {
+  static const bool supported = [] {
+#if defined(__AVX2__)
+    return true;
+#else
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+#endif
+  }();
+  return supported;
+}
+
+__attribute__((target("avx2")))
+inline void streamFillEmptyPairs0Avx2(int* ip, float* vp, size_t lo, size_t hi) noexcept {
+  const __m256i vi = _mm256_set1_epi32(-1);
+  const __m256 vf = _mm256_setzero_ps();
+  size_t r = lo;
+  while (r < hi && (r & 7u) != 0u) { ip[r] = -1; vp[r] = 0.0f; ++r; }
+  for (; r + 8 <= hi; r += 8) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(ip + r), vi);
+    _mm256_stream_ps(vp + r, vf);
+  }
+  for (; r < hi; ++r) { ip[r] = -1; vp[r] = 0.0f; }
+  _mm_sfence();
+}
+
+__attribute__((target("avx2")))
+inline void streamFillEmptyPairs1Avx2(int* ip, float* vp, size_t lo, size_t hi, int c0) noexcept {
+  const __m256i vi = _mm256_set1_epi32(c0);
+  const __m256 vf = _mm256_set1_ps(1.0f);
+  size_t r = lo;
+  while (r < hi && (r & 7u) != 0u) { ip[r] = c0; vp[r] = 1.0f; ++r; }
+  for (; r + 8 <= hi; r += 8) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(ip + r), vi);
+    _mm256_stream_ps(vp + r, vf);
+  }
+  for (; r < hi; ++r) { ip[r] = c0; vp[r] = 1.0f; }
+  _mm_sfence();
+}
+
+__attribute__((target("avx2")))
+inline void streamFillEmptyPairs2Avx2(int* ip, float* vp, size_t lo, size_t hi, int c0, int c1) noexcept {
+  const __m256i vi = _mm256_setr_epi32(c0, c1, c0, c1, c0, c1, c0, c1);
+  const __m256 vf = _mm256_set1_ps(1.0f);
+  size_t r = lo;
+  while (r < hi && (r & 3u) != 0u) {
+    ip[r * 2 + 0] = c0; ip[r * 2 + 1] = c1;
+    vp[r * 2 + 0] = 1.0f; vp[r * 2 + 1] = 1.0f;
+    ++r;
+  }
+  for (; r + 4 <= hi; r += 4) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(ip + r * 2), vi);
+    _mm256_stream_ps(vp + r * 2, vf);
+  }
+  for (; r < hi; ++r) {
+    ip[r * 2 + 0] = c0; ip[r * 2 + 1] = c1;
+    vp[r * 2 + 0] = 1.0f; vp[r * 2 + 1] = 1.0f;
+  }
+  _mm_sfence();
+}
+
+__attribute__((target("avx2")))
+inline void streamCoverageMaskRowsAvx2(float* dst, const float* cv, int tokens, size_t lo, size_t hi) noexcept {
+  for (size_t i = lo; i < hi; ++i) {
+    const float ci = cv[i];
+    const __m256 vCi = _mm256_set1_ps(ci);
+    float* row = dst + i * (size_t)tokens;
+    int j = 0;
+    while (j < tokens && ((reinterpret_cast<uintptr_t>(row + j) & 31u) != 0u)) {
+      row[j] = ci * cv[j];
+      ++j;
+    }
+    for (; j + 8 <= tokens; j += 8) {
+      _mm256_stream_ps(row + j, _mm256_mul_ps(vCi, _mm256_loadu_ps(cv + j)));
+    }
+    for (; j < tokens; ++j) row[j] = ci * cv[j];
+  }
+  _mm_sfence();
+}
+#endif
+
+struct RawSparseSink {
+  RawWords idx;
+  RawWords val;
+  void alloc(size_t count, bool) {
+    idx.allocate(count);
+    val.allocate(count);
+  }
+  void reserveForAppend(size_t) {}
+  void appendTile(const int*, const float*, size_t) {}
+  bool directSerial() const noexcept { return true; }
+  bool canStream32() const noexcept { return idx.aligned32() && val.aligned32(); }
+  int* idxPtr() noexcept { return idx.asInt(); }
+  float* valPtr() noexcept { return val.asFloat(); }
+  void compact(size_t rows, int maxNz, int K) {
+    if (K >= maxNz) return;
+    const size_t newCount = rows * (size_t)K;
+    RawWords newIdx(newCount);
+    RawWords newVal(newCount);
+    const int* srcI = idx.asInt();
+    const float* srcV = val.asFloat();
+    int* dstI = newIdx.asInt();
+    float* dstV = newVal.asFloat();
+    auto pack = [&](size_t lo, size_t hi, size_t) {
+      if (K == 2) {
+        for (size_t r = lo; r < hi; ++r) {
+          const size_t s = r * (size_t)maxNz, d = r * 2;
+          dstI[d + 0] = srcI[s + 0]; dstI[d + 1] = srcI[s + 1];
+          dstV[d + 0] = srcV[s + 0]; dstV[d + 1] = srcV[s + 1];
+        }
+      } else if (K == 1) {
+        for (size_t r = lo; r < hi; ++r) {
+          const size_t s = r * (size_t)maxNz;
+          dstI[r] = srcI[s];
+          dstV[r] = srcV[s];
+        }
+      } else {
+        for (size_t r = lo; r < hi; ++r) {
+          const size_t s = r * (size_t)maxNz, d = r * (size_t)K;
+          for (int k = 0; k < K; ++k) {
+            dstI[d + (size_t)k] = srcI[s + (size_t)k];
+            dstV[d + (size_t)k] = srcV[s + (size_t)k];
+          }
+        }
+      }
+    };
+    if (rows >= (size_t)262144) detail::parallelFor(rows, (size_t)65536, pack);
+    else pack(0, rows, 0);
+    idx = std::move(newIdx);
+    val = std::move(newVal);
+  }
+};
+
+struct RawGeomSink {
+  RawWords pbm, bbm, uv, bin;
+  void alloc(size_t pairs, bool) {
+    if (pairs > std::numeric_limits<size_t>::max() / 3) throw std::bad_alloc();
+    pbm.allocate(pairs);
+    bbm.allocate(pairs);
+    uv.allocate(pairs * 3);
+    bin.allocate(pairs);
+  }
+  bool directSerial() const noexcept { return true; }
+  float* pbmPtr() noexcept { return pbm.asFloat(); }
+  float* bbmPtr() noexcept { return bbm.asFloat(); }
+  float* uvPtr() noexcept { return uv.asFloat(); }
+  int* binPtr() noexcept { return bin.asInt(); }
+  void appendTile(const float*, const float*, const float*, const int*, int) {}
+};
+
+inline void fillEmptySparseRaw(size_t pairs, const std::vector<int>& columns,
+                               RawWords& idx, RawWords& val, int& K) {
+  const size_t nCols = columns.size();
+  K = std::max(1, (int)nCols);
+  if (pairs > std::numeric_limits<size_t>::max() / (size_t)K) throw std::bad_alloc();
+  idx.allocate(pairs * (size_t)K);
+  val.allocate(pairs * (size_t)K);
+  if (pairs == 0) return;
+  int* ip = idx.asInt();
+  float* vp = val.asFloat();
+  const bool usePar = pairs >= (size_t)262144;
+#if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
+  const bool doStream = usePar && hasAvx2() && idx.aligned32() && val.aligned32();
+#endif
+  auto fillCols = [&](size_t lo, size_t hi, size_t) {
+    if (nCols == 0) {
+#if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
+      if (doStream) { streamFillEmptyPairs0Avx2(ip, vp, lo, hi); return; }
+#endif
+      std::fill(ip + lo, ip + hi, -1);
+      std::fill(vp + lo, vp + hi, 0.0f);
+    } else if (nCols == 1 && K == 1) {
+      const int c0 = columns[0];
+#if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
+      if (doStream) { streamFillEmptyPairs1Avx2(ip, vp, lo, hi, c0); return; }
+#endif
+      std::fill(ip + lo, ip + hi, c0);
+      std::fill(vp + lo, vp + hi, 1.0f);
+    } else if (nCols == 2 && K == 2) {
+      const int c0 = columns[0], c1 = columns[1];
+#if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
+      if (doStream) { streamFillEmptyPairs2Avx2(ip, vp, lo, hi, c0, c1); return; }
+#endif
+      for (size_t r = lo; r < hi; ++r) {
+        ip[r * 2 + 0] = c0; ip[r * 2 + 1] = c1;
+        vp[r * 2 + 0] = 1.0f; vp[r * 2 + 1] = 1.0f;
+      }
+    } else {
+      for (size_t r = lo; r < hi; ++r) {
+        for (int c = 0; c < (int)nCols; ++c) { ip[r * (size_t)K + (size_t)c] = columns[(size_t)c]; vp[r * (size_t)K + (size_t)c] = 1.0f; }
+        for (int c = (int)nCols; c < K; ++c) { ip[r * (size_t)K + (size_t)c] = -1; vp[r * (size_t)K + (size_t)c] = 0.0f; }
+      }
+    }
+  };
+  if (usePar) detail::parallelFor(pairs, (size_t)65536, fillCols);
+  else fillCols(0, pairs, 0);
+}
+
+inline RawWords fillChaiCoverageMaskRaw(const std::vector<float>& coverage, int tokens) {
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  RawWords mask(pairs);
+  if (pairs == 0) return mask;
+  float* dst = mask.asFloat();
+  const float* cv = coverage.data();
+  const bool usePar = pairs >= (size_t)262144;
+#if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
+  const bool doStream = usePar && hasAvx2() && mask.aligned32();
+#endif
+  auto fillCov = [&](size_t lo, size_t hi, size_t) {
+#if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
+    if (doStream) { streamCoverageMaskRowsAvx2(dst, cv, tokens, lo, hi); return; }
+#endif
+    for (size_t i = lo; i < hi; ++i) {
+      const float ci = cv[i];
+      float* row = dst + i * (size_t)tokens;
+      for (int j = 0; j < tokens; ++j) row[j] = ci * cv[j];
+    }
+  };
+  if (usePar) detail::parallelFor((size_t)tokens, 64, fillCov);
+  else fillCov(0, (size_t)tokens, 0);
+  return mask;
+}
+
+}  // namespace af3_export_detail
 
 
 struct Args {
@@ -244,7 +488,15 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     if ((int)residuesOfChain.size() <= c) residuesOfChain.resize(c + 1);
     residuesOfChain[c].push_back((int)r);
   }
-  struct SlotMask { TemplateSlot slot; std::vector<float> mask; };
+  std::vector<float> sharedSameChainMask;
+  auto ensureSharedMask = [&]() {
+    if (sharedSameChainMask.empty() && tokens > 0)
+      sharedSameChainMask = multichainMaskFor(batch.asymId, tokens, nullptr, false);
+  };
+  struct SlotMask { TemplateSlot slot; std::vector<float> ownMask; bool useSharedMask = false; };
+  auto maskOf = [&](const SlotMask& sm) -> const std::vector<float>& {
+    return sm.useSharedMask ? sharedSameChainMask : sm.ownMask;
+  };
   std::vector<SlotMask> slots;
   auto buildPart = [&](const TemplatePart& p, int k) {
     std::string msg;
@@ -279,8 +531,13 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     if (parts.empty()) continue;   // (every part dropped by the model's template policy)
     TemplateSlot slot = parts.size() == 1 ? parts[0] : mergeTemplateSlots(parts, !D.templateResolvedOnly);
     bool spanChains = parts.size() > 1 && !packed && !args.has("no-span-chains");
-    std::vector<float> coverage = coverageOf(slot, tokens);
-    slots.push_back({slot, multichainMaskFor(batch.asymId, tokens, &coverage, spanChains)});
+    if (spanChains) {
+      std::vector<float> coverage = coverageOf(slot, tokens);
+      slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, true), false});
+    } else {
+      ensureSharedMask();
+      slots.push_back({std::move(slot), {}, true});
+    }
   }
   // a job's own templates: every chain's k-th in slot k, each with the job's mapping where it gives one
   std::vector<std::vector<TemplatePart>> extra;
@@ -364,8 +621,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
       auto& parts = bySlot[k];
       if (parts.empty()) continue;
       TemplateSlot slot = parts.size() == 1 ? std::move(parts[0]) : mergeTemplateSlots(parts, !D.templateResolvedOnly);
-      std::vector<float> coverage = coverageOf(slot, tokens);
-      slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, false)});
+      ensureSharedMask();
+      slots.push_back({std::move(slot), {}, true});
     }
   } else {
     struct FlatExtra { size_t slotIdx; const TemplatePart* part; };
@@ -395,8 +652,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
         auto& parts = bySlot[k];
         if (parts.empty()) continue;
         TemplateSlot slot = parts.size() == 1 ? std::move(parts[0]) : mergeTemplateSlots(parts, !D.templateResolvedOnly);
-        std::vector<float> coverage = coverageOf(slot, tokens);
-        slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, false)});
+        ensureSharedMask();
+        slots.push_back({std::move(slot), {}, true});
       }
     } else {
       for (size_t k = 0; k < extra.size(); ++k) {
@@ -404,8 +661,8 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
         for (auto& p : extra[k]) if (auto one = buildPart(p, (int)k)) parts.push_back(std::move(*one));
         if (parts.empty()) continue;
         TemplateSlot slot = parts.size() == 1 ? std::move(parts[0]) : mergeTemplateSlots(parts, !D.templateResolvedOnly);
-        std::vector<float> coverage = coverageOf(slot, tokens);
-        slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, false)});
+        ensureSharedMask();
+        slots.push_back({std::move(slot), {}, true});
       }
     }
   }
@@ -438,10 +695,11 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
     throw std::runtime_error(std::to_string(slots.size()) + " template slots; every family folds with at most " + std::to_string(TEMPLATES));
   // a real slot's dense feature rows (fusedTemplateFeatures with a template)
   auto rowsFor = [&](const SlotMask& sm) {
-    if (D.boltz2TemplateFeatures) return boltz2Rows(sm.slot, sm.mask, tokens);
-    if (D.rosettafold3TemplateFeatures) return rosettafold3Rows(sm.slot, sm.mask, tokens);
+    const auto& m = maskOf(sm);
+    if (D.boltz2TemplateFeatures) return boltz2Rows(sm.slot, m, tokens);
+    if (D.rosettafold3TemplateFeatures) return rosettafold3Rows(sm.slot, m, tokens);
     if (D.fusedDistogramBins <= 0) throw std::runtime_error("dialect.fusedTemplateLayout has no default");
-    return protenixRows(sm.slot, sm.mask, tokens, D.fusedDistogramBins, D.fusedRestypes, width);
+    return protenixRows(sm.slot, m, tokens, D.fusedDistogramBins, D.fusedRestypes, width);
   };
   // the columns an empty slot sets (emptyTemplateColumns)
   auto emptyColumns = [&](bool useGap) {
@@ -511,32 +769,31 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
       E.i(q + ".aatype", aatype);
     }
     if (fused) {
-      std::vector<int> idx;
-      std::vector<float> val;
+      af3_export_detail::RawSparseSink rawSink;
+      std::vector<int> vecIdx;
+      std::vector<float> vecVal;
+      bool useVecFallback = false;
       int K = 1;
       if (D.hf3TemplateFeatures) {
         // (the slot's own restypes, as the reference reads them: after the GAP and zero padding above)
         // (an empty slot reads no mask: every pair's row is its two restype columns)
         static const std::vector<float> none;
-        sparseHf3Rows(p.real ? &slots[p.slot].slot : nullptr, passAatype, p.real ? slots[p.slot].mask : none, tokens, idx, val, K);
+        sparseHf3RowsWithSink(p.real ? &slots[p.slot].slot : nullptr, passAatype, p.real ? maskOf(slots[p.slot]) : none, tokens, rawSink, K);
       } else if (p.mean) {
         // (rf3 reads ONE one-hot distogram: the first slot covering the pair)
         if (meanPresent.empty()) {
           std::vector<int> columns = emptyColumns(false);
           std::sort(columns.begin(), columns.end());
-          K = std::max(1, (int)columns.size());
-          idx.assign(pairs * (size_t)K, -1);
-          val.assign(pairs * (size_t)K, 0.0f);
-          for (size_t r = 0; r < pairs; ++r)
-            for (int c = 0; c < (int)columns.size(); ++c) { idx[r * (size_t)K + (size_t)c] = columns[(size_t)c]; val[r * (size_t)K + (size_t)c] = 1.0f; }
+          af3_export_detail::fillEmptySparseRaw(pairs, columns, rawSink.idx, rawSink.val, K);
         } else if (D.rosettafold3TemplateFeatures) {
           std::vector<const TemplateSlot*> pSlots;
           std::vector<const std::vector<float>*> pMasks;
           pSlots.reserve(meanPresent.size());
           pMasks.reserve(meanPresent.size());
-          for (size_t idxS : meanPresent) { pSlots.push_back(&slots[idxS].slot); pMasks.push_back(&slots[idxS].mask); }
-          sparseRosettafold3MeanRows(pSlots, pMasks, tokens, idx, val, K);
+          for (size_t idxS : meanPresent) { pSlots.push_back(&slots[idxS].slot); pMasks.push_back(&maskOf(slots[idxS])); }
+          sparseRosettafold3MeanRowsWithSink(pSlots, pMasks, tokens, rawSink, K);
         } else {
+          useVecFallback = true;
           std::vector<float> meanFeatures(pairs * (size_t)width, 0.0f);
           std::vector<float> row((size_t)width);
           for (size_t at = 0; at < meanPresent.size(); ++at) {
@@ -549,76 +806,47 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
             }
           }
           sparseRows([&](size_t r, std::vector<float>& d) { std::copy(meanFeatures.begin() + r * (size_t)width, meanFeatures.begin() + (r + 1) * (size_t)width, d.begin()); },
-                     pairs, width, idx, val, K);
+                     pairs, width, vecIdx, vecVal, K);
         }
       } else if (p.real) {
         const auto& sm = slots[p.slot];
-        if (D.boltz2TemplateFeatures) sparseBoltz2Rows(sm.slot, sm.mask, tokens, idx, val, K);
-        else if (D.rosettafold3TemplateFeatures) sparseRosettafold3Rows(sm.slot, sm.mask, tokens, idx, val, K);
+        const auto& m = maskOf(sm);
+        if (D.boltz2TemplateFeatures) sparseBoltz2RowsWithSink(sm.slot, m, tokens, rawSink, K);
+        else if (D.rosettafold3TemplateFeatures) sparseRosettafold3RowsWithSink(sm.slot, m, tokens, rawSink, K);
         else if (D.fusedDistogramBins <= 0) throw std::runtime_error("dialect.fusedTemplateLayout has no default");
-        else sparseProtenixRows(sm.slot, sm.mask, tokens, D.fusedDistogramBins, D.fusedRestypes, idx, val, K);
+        else sparseProtenixRowsWithSink(sm.slot, m, tokens, D.fusedDistogramBins, D.fusedRestypes, rawSink, K);
       } else {
         // fusedTemplateFeaturesSparse(undefined, ...): every row the empty columns, sorted, value 1
         std::vector<int> columns = emptyColumns(p.emptyAatype != 0);
         std::sort(columns.begin(), columns.end());
-        K = std::max(1, (int)columns.size());
-        const size_t nCols = columns.size();
-        idx.resize(pairs * (size_t)K);
-        val.resize(pairs * (size_t)K);
-        auto fillCols = [&](size_t lo, size_t hi, size_t) {
-          int* ip = idx.data();
-          float* vp = val.data();
-          if (nCols == 0) {
-            std::fill(ip + lo * (size_t)K, ip + hi * (size_t)K, -1);
-            std::fill(vp + lo * (size_t)K, vp + hi * (size_t)K, 0.0f);
-          } else if (nCols == 2 && K == 2) {
-            const int c0 = columns[0], c1 = columns[1];
-            for (size_t r = lo; r < hi; ++r) {
-              ip[r * 2 + 0] = c0; ip[r * 2 + 1] = c1;
-              vp[r * 2 + 0] = 1.0f; vp[r * 2 + 1] = 1.0f;
-            }
-          } else {
-            for (size_t r = lo; r < hi; ++r) {
-              for (int c = 0; c < (int)nCols; ++c) { ip[r * (size_t)K + (size_t)c] = columns[(size_t)c]; vp[r * (size_t)K + (size_t)c] = 1.0f; }
-              for (int c = (int)nCols; c < K; ++c) { ip[r * (size_t)K + (size_t)c] = -1; vp[r * (size_t)K + (size_t)c] = 0.0f; }
-            }
-          }
-        };
-        if (pairs >= (size_t)262144) detail::parallelFor(pairs, (size_t)65536, fillCols);
-        else fillCols(0, pairs, 0);
+        af3_export_detail::fillEmptySparseRaw(pairs, columns, rawSink.idx, rawSink.val, K);
       }
-      E.i(q + ".featuresIdx", std::move(idx));
-      E.t(q + ".featuresVal", std::move(val));
+      if (useVecFallback) {
+        E.i(q + ".featuresIdx", std::move(vecIdx));
+        E.t(q + ".featuresVal", std::move(vecVal));
+      } else {
+        E.iRaw(q + ".featuresIdx", std::move(rawSink.idx));
+        E.tRaw(q + ".featuresVal", std::move(rawSink.val));
+      }
       E.m(q + ".featuresK", K);
     } else if (p.real) {
       TemplateSlot read = slots[p.slot].slot;   // (openbind0: a modified residue is typed UNK, its N, CA, C and CB in ALA's slots)
       if (D.templateModified == 3) std::replace(read.aatype.begin(), read.aatype.end(), UNK_AATYPE, 0);
-      Geometry g = templateGeometry(read, slots[p.slot].mask, tokens, D.chaiTemplates,
-                                    D.name == "intellifold2" || familyBase(D.name) == "opendde");
-      E.i(q + ".distogramBin", std::move(g.bin));
-      E.m(q + ".distogramBins", g.bins);
-      E.t(q + ".pseudoBetaMask2d", std::move(g.pseudoBetaMask2d));
-      E.t(q + ".unitVector", std::move(g.unitVector));
-      E.t(q + ".backboneMask2d", std::move(g.backboneMask2d));
+      af3_export_detail::RawGeomSink rawGeom;
+      templateGeometryWithSink(read, maskOf(slots[p.slot]), tokens, D.chaiTemplates,
+                               D.name == "intellifold2" || familyBase(D.name) == "opendde", rawGeom);
+      E.iRaw(q + ".distogramBin", std::move(rawGeom.bin));
+      E.m(q + ".distogramBins", 39);
+      E.tRaw(q + ".pseudoBetaMask2d", std::move(rawGeom.pbm));
+      E.tRaw(q + ".unitVector", std::move(rawGeom.uv));
+      E.tRaw(q + ".backboneMask2d", std::move(rawGeom.bbm));
       if (D.chaiTemplates) {
         // chai-1 masks each template's stack output by template_mask_i & template_mask_j (its trunk: template_input_masks
         // & token_pair_mask), template_mask = restype != gap - a resolved, aligned residue, the CB or not, and NO chain
         // term (the same-chain factor is only in its mask FEATURES). Resolved = has atoms here, as chai's own hit
         // sequence leaves the unresolved residues out.
         const auto coverage = coverageOf(slots[p.slot].slot, tokens);
-        std::vector<float> mask(pairs);
-        auto fillCov = [&](size_t lo, size_t hi, size_t) {
-          float* dst = mask.data();
-          const float* cv = coverage.data();
-          for (size_t i = lo; i < hi; ++i) {
-            const float ci = cv[i];
-            float* row = dst + i * (size_t)tokens;
-            for (int j = 0; j < tokens; ++j) row[j] = ci * cv[j];
-          }
-        };
-        if (pairs >= (size_t)262144) detail::parallelFor((size_t)tokens, 64, fillCov);
-        else fillCov(0, (size_t)tokens, 0);
-        E.t(q + ".coverageMask2d", std::move(mask));
+        E.tRaw(q + ".coverageMask2d", af3_export_detail::fillChaiCoverageMaskRaw(coverage, tokens));
       }
     }
   }
@@ -2099,65 +2327,10 @@ inline Af3Export exportAf3(const Args& args) {
   }
   const auto sequencePositions = batch.residueIndex;
   batch.residueIndex = numberedResidues(batch, numbering.model);
-  // Overlap msaPacked zero-fill allocation with parallel mmCIF template building for inline job templates (zero nested parallelFor).
+  // packMsaCellsRaw writes directly into zero-init-free 64-byte-aligned RawWords using streaming stores,
+  // and addTemplates builds multi-part inline job templates in parallel without needing a preallocated vector.
   std::vector<std::string> chains = splitOn(sequence, ':');
-  std::vector<int> preallocPacked;
-  std::vector<PrebuiltTemplatePart> prebuiltJobParts;
-  const bool wantOverlapPrebuild = !jobTemplates.empty()
-      && args.option("template").empty() && !args.has("search-templates") && args.option("template-search-chains").empty()
-      && dialectRow(familyName).name != "helico" && !D.noTemplateEmbedder
-      && !(batch.msaPairedBits && batch.msaPaired.size() == batch.msa.size())
-      && batch.msa.size() >= (size_t)512 * 1024;
-  if (wantOverlapPrebuild) {
-    bool requestOk = true;
-    if (haveJob) {
-      for (const auto& [ch, t] : request.templates)
-        if (t.kind != "upload") { requestOk = false; break; }
-    }
-    if (requestOk) {
-      std::vector<int> tokenOfResidue(batch.chainOfResidue.size(), -1);
-      for (int t = 0; t < batch.tokens; ++t) {
-        int r = batch.residueOfToken[t];
-        if (r >= 0 && tokenOfResidue[r] == -1) tokenOfResidue[r] = t;
-      }
-      std::vector<std::vector<int>> residuesOfChain;
-      for (size_t r = 0; r < batch.chainOfResidue.size(); ++r) {
-        int c = (int)batch.chainOfResidue[r];
-        if ((int)residuesOfChain.size() <= c) residuesOfChain.resize(c + 1);
-        residuesOfChain[c].push_back((int)r);
-      }
-      struct JobPartRef { size_t slotIdx; const JobTemplate* jt; };
-      std::vector<JobPartRef> refs;
-      for (size_t k = 0; k < jobTemplates.size(); ++k)
-        for (const auto& jt : jobTemplates[k]) refs.push_back({k, &jt});
-      if (!refs.empty()) {
-        prebuiltJobParts.resize(refs.size());
-        const size_t nTasks = 1 + refs.size();
-        const size_t msaSz = batch.msa.size();
-        detail::parallelFor(nTasks, 1, [&](size_t lo, size_t hi, size_t) {
-          for (size_t ti = lo; ti < hi; ++ti) {
-            if (ti == 0) {
-              preallocPacked.resize(msaSz);
-            } else {
-              const size_t ri = ti - 1;
-              const JobTemplate& jt = *refs[ri].jt;
-              TemplatePart p;
-              p.text = jt.text; p.queryChain = jt.chain; p.label = jt.label;
-              p.hasMapping = jt.hasMapping; p.mapping = jt.mapping; p.coordinateTarget = jt.coordinateTarget;
-              prebuiltJobParts[ri].slotIdx = refs[ri].slotIdx;
-              try {
-                prebuiltJobParts[ri].slot = buildSingleTemplatePart(p, (int)refs[ri].slotIdx, batch, D, chains,
-                                                                    tokenOfResidue, residuesOfChain, prebuiltJobParts[ri].said);
-              } catch (...) {
-                prebuiltJobParts[ri].err = std::current_exception();
-              }
-            }
-          }
-        });
-      }
-    }
-  }
-  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens, preallocPacked.empty() ? nullptr : &preallocPacked);
+  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens);
   if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
     std::vector<int> binder(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;
@@ -2165,6 +2338,10 @@ inline Af3Export exportAf3(const Args& args) {
     E.t("batch.affinityProfile", affinityProfile(batch));
     E.m("batch.method", 4);
   }
+  // Release consumed raw MSA byte buffers before subsequent structural/template allocations.
+  std::vector<int8_t>{}.swap(batch.msa);
+  std::vector<uint8_t>{}.swap(batch.deletionMatrix);
+  std::vector<uint8_t>{}.swap(batch.msaMask);
   if (!cyclicChains.empty()) {
     std::vector<int> periods(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) {
@@ -2195,8 +2372,7 @@ inline Af3Export exportAf3(const Args& args) {
   // nucleo1: the bundle has no template embedder (its RnaTemplateEmbedder, zero with no template, is not carried), so no
   // slot is built (the trunk skips a stack of zero passes; any template was already refused before search)
   if (D.noTemplateEmbedder) E.m("template.passes", 0);
-  else addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found, msaMode,
-                    prebuiltJobParts.empty() ? nullptr : &prebuiltJobParts);
+  else addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found, msaMode);
   // (the job's declared bonds as LINK records, as export-model.mjs passes them to toPdb)
   batch.asymId = batch.outputAsymId;
   applyOutputResidueNumbering(batch, request, numbering.output);
