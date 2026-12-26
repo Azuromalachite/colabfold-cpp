@@ -129,27 +129,50 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
 struct Chains { std::vector<double> pair, ptm, iptm; };
 inline Chains reduceRows(const double* rowSum, int n, const Layout& L, const char* frame) {
   const int nc = L.nc();
-  // anchors of chain `from`, their best mean over chain `to`'s tokens: -inf where nothing is selected, NaN where a term
-  // is (std::max passes a NaN by: a broken term must not score)
-  auto best = [&](int from, int to) {
-    double top = -INFINITY;
-    for (int i = 0; i < n; ++i) {
-      if (L.of[i] != from || (frame && !frame[i]) || !L.count[to]) continue;
-      const double v = rowSum[(size_t)i * nc + to] / L.count[to];
-      if (std::isnan(v)) return (double)NAN;
-      top = std::max(top, v);
-    }
-    return top;
+  if (!nc) return {};
+  auto score = [](double x, double y) {
+    if (std::isnan(x) || std::isnan(y)) return (double)NAN;
+    const double v = std::max(x, y);
+    return v == -INFINITY ? (double)NAN : v;
   };
-  auto score = [](double v) { return v == -INFINITY ? (double)NAN : v; };
-  Chains c;
-  c.pair.assign((size_t)nc * nc, NAN); c.ptm.assign(nc, NAN); c.iptm.assign(nc, NAN);
-  for (int a = 0; a < nc; ++a)
-    for (int b = 0; b < nc; ++b) {
-      const double x = best(a, b), y = a == b ? -INFINITY : best(b, a);
-      c.pair[(size_t)a * nc + b] = std::isnan(x) || std::isnan(y) ? (double)NAN : score(std::max(x, y));
+  // A single chain already needs just one scan. Keep its maximum in a scalar.
+  if (nc == 1) {
+    double top = -INFINITY;
+    const int count = L.count[0];
+    if (count) {
+      for (int i = 0; i < n; ++i) {
+        if (L.of[i] != 0 || (frame && !frame[i])) continue;
+        const double v = rowSum[i] / count;
+        if (std::isnan(v)) { top = v; break; }
+        top = std::max(top, v);
+      }
     }
+    const double s = score(top, -INFINITY);
+    return {{s}, {s}, {NAN}};
+  }
+  Chains c;
+  c.pair.assign((size_t)nc * nc, -INFINITY); c.ptm.assign(nc, NAN); c.iptm.assign(nc, NAN);
+  // Keep the directed maxima in pair until both directions are known. Each anchor
+  // contributes to just one row, in token order. -inf marks no selection and a
+  // NaN invalidates that direction even if a later anchor has a finite score.
+  for (int i = 0; i < n; ++i) {
+    const int a = L.of[i];
+    if (a < 0 || a >= nc || (frame && !frame[i])) continue;
+    double* top = c.pair.data() + (size_t)a * nc;
+    for (int b = 0; b < nc; ++b) {
+      if (!L.count[b] || std::isnan(top[b])) continue;
+      const double v = rowSum[(size_t)i * nc + b] / L.count[b];
+      if (std::isnan(v) || v > top[b]) top[b] = v;
+    }
+  }
   for (int a = 0; a < nc; ++a) {
+    for (int b = a; b < nc; ++b) {
+      const size_t ab = (size_t)a * nc + b, ba = (size_t)b * nc + a;
+      const double x = c.pair[ab], y = c.pair[ba];
+      // Each direction wins its own ties, including opposite signed zeros.
+      c.pair[ab] = score(x, y);
+      if (a != b) c.pair[ba] = score(y, x);
+    }
     c.ptm[a] = c.pair[(size_t)a * nc + a];
     double sum = 0; int cnt = 0;
     for (int b = 0; b < nc; ++b) if (b != a && std::isfinite(c.pair[(size_t)a * nc + b])) { sum += c.pair[(size_t)a * nc + b]; ++cnt; }
