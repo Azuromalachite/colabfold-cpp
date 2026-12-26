@@ -3122,8 +3122,15 @@ inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainO
 // rows (a pad past the query skipped), deduplicated on the aligned row, the chains stacked side by side again
 inline A3m pairedIntoUnpaired(const A3m* unpaired, const A3m* paired, const std::vector<int>* chainOfColumn,
                               const std::vector<std::string>* columnKinds, int dedupe = 1) {   // 0 none, 1 rows, 2 letters
+  if (!unpaired && !paired) return {};
+  if (unpaired && paired && paired->length != unpaired->length)
+    throw std::runtime_error("paired and unpaired alignments have different lengths (" +
+                             std::to_string(paired->length) + " vs " + std::to_string(unpaired->length) + ")");
   const A3m& base = unpaired ? *unpaired : *paired;
   int length = base.length;
+  if (chainOfColumn && (int)chainOfColumn->size() < length)
+    throw std::runtime_error("the alignment has " + std::to_string(length) + " columns and the chains " +
+                             std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
   struct Range { int chain, from, to; };
   std::vector<Range> ranges;
   for (int column = 0; column < length; ++column) {
@@ -3211,6 +3218,10 @@ inline A3m pairedIntoUnpaired(const A3m* unpaired, const A3m* paired, const std:
 // msa-features.js pairedByHits: a complex's paired rows as AF3's species pairing keeps them (rows being the species):
 // the query, then rows with a hit in at least two chains, those in more chains first, then in their own order
 inline A3m pairedByHits(const A3m& paired, const std::vector<int>* chainOfColumn) {
+  if (chainOfColumn && (int)chainOfColumn->size() < paired.length)
+    throw std::runtime_error("the alignment has " + std::to_string(paired.length) + " columns and the chains " +
+                             std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
+  if (paired.depth <= 0) return paired;
   struct Range { int chain, from, to; };
   std::vector<Range> ranges;
   for (int c = 0; c < paired.length; ++c) {
@@ -3247,6 +3258,17 @@ inline A3m pairedByHits(const A3m& paired, const std::vector<int>* chainOfColumn
 template <class KeyOf>
 inline A3m dedupeUnpairedAgainstPaired(const A3m& unpaired, const A3m* paired, const std::vector<int>* chainOfColumn,
                                        KeyOf keyOf, bool keepGapRows = false, int pairedLimit = -1) {
+  if (paired && paired->length != unpaired.length)
+    throw std::runtime_error("paired and unpaired alignments have different lengths (" +
+                             std::to_string(paired->length) + " vs " + std::to_string(unpaired.length) + ")");
+  if (chainOfColumn && (int)chainOfColumn->size() < unpaired.length)
+    throw std::runtime_error("the alignment has " + std::to_string(unpaired.length) + " columns and the chains " +
+                             std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
+  if (unpaired.depth <= 0) {
+    A3m out;
+    out.length = unpaired.length;
+    return out;
+  }
   struct Range { int chain, from, to; };
   std::vector<Range> ranges;
   for (int c = 0; c < unpaired.length; ++c) {
@@ -3591,11 +3613,15 @@ inline FlatA3m capMainMsaFlatMove(FlatA3m&& parsed, int cap, const std::vector<i
 inline FlatA3m pairedIntoUnpairedFlat(const FlatA3m* unpaired, const FlatA3m* paired,
                                       const std::vector<int>* chainOfColumn,
                                       const std::vector<std::string>* columnKinds, int dedupe = 1) {
+  if (!unpaired && !paired) return {};
   if (unpaired && paired && paired->length != unpaired->length)
     throw std::runtime_error("paired and unpaired alignments have different lengths (" +
                              std::to_string(paired->length) + " vs " + std::to_string(unpaired->length) + ")");
   const FlatA3m& base = unpaired ? *unpaired : *paired;
   const int length = base.length;
+  if (chainOfColumn && (int)chainOfColumn->size() < length)
+    throw std::runtime_error("the alignment has " + std::to_string(length) + " columns and the chains " +
+                             std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
   struct Range { int chain, from, to; };
   std::vector<Range> ranges;
   for (int column = 0; column < length; ++column) {
@@ -3974,6 +4000,9 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
       p.a = detail::flatOf(parseA3m(text, columnKinds != nullptr));   // (which names what is wrong with the text)
     if (columnKinds && p.a.length != (int)columnKinds->size())
       throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
+    if (chainOfColumn && (int)chainOfColumn->size() < p.a.length)
+      throw std::runtime_error("the alignment has " + std::to_string(p.a.length) + " columns and the chains " +
+                               std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
     if (expectedQuery) {
       if (p.a.length != (int)expectedQuery->size()) throw std::runtime_error("MSA query has wrong aligned length");
       const char* q0 = p.a.rowSeq(0);
@@ -4431,6 +4460,9 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     if (!p.ok) return;
     if (columnKinds && p.a.length != (int)columnKinds->size())
       throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
+    if (chainOfColumn && (int)chainOfColumn->size() < p.a.length)
+      throw std::runtime_error("the alignment has " + std::to_string(p.a.length) + " columns and the chains " +
+                               std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
     if (expectedQuery) {
       if (p.a.length != (int)expectedQuery->size()) throw std::runtime_error("MSA query has wrong aligned length");
       const char* q0 = p.a.rowSeq(0);
