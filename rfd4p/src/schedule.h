@@ -190,8 +190,12 @@ inline void validateSampler(const SamplerCfg& c) {
 }
 
 inline double tsrRatio(double t, double k, double sigma) {
-  const double snr = (t * t) / ((1 - t) * (1 - t));
-  return (snr * sigma * sigma + 1) / ((snr * sigma * sigma) / k + 1);
+  if (sigma == 0.0) return 1.0;
+  const double denom = (1.0 - t) * (1.0 - t);
+  if (denom == 0.0 || t >= 1.0) return k;
+  const double s = ((t * t) / denom) * sigma * sigma;
+  if (!std::isfinite(s)) return k;
+  return (s + 1.0) / (s / k + 1.0);
 }
 
 /** Whether a step of this modality draws noise - upstream's branches, per mode. */
@@ -346,8 +350,8 @@ inline PartialT resolvePartialT(const PartialRequest& r, int nsteps, const Sampl
              hasLl = !std::isnan(r.tLatent);
   auto refuse = [](const char* msg) { fprintf(stderr, "%s\n", msg); exit(1); };
   auto validate = [&](PartialT p) {
-    if (p.bbCa >= 1.0 || p.localLatents >= 1.0) {
-      refuse("partial-diffusion start time must be < 1 (t = 1 is the clean state, and the score "
+    if (!(p.bbCa >= 0.0f && p.bbCa < 1.0f) || !(p.localLatents >= 0.0f && p.localLatents < 1.0f)) {
+      refuse("partial-diffusion start time must be in [0, 1) (t = 1 is the clean state, and the score "
              "conversion divides by 1 - t)");
     }
     return p;
@@ -409,8 +413,12 @@ inline PartialT resolvePartialT(const PartialRequest& r, int nsteps, const Sampl
   const Schedule bb = buildSchedule(cfg.m[0], refN), ll = buildSchedule(cfg.m[1], refN);
   const std::vector<double>& refTs = hasBb ? bb.ts : ll.ts;
   const double refVal = hasBb ? r.tBackbone : r.tLatent;
-  int k = refN;
-  for (int i = 0; i <= refN; ++i) {
+  if (!(refVal >= 0.0 && refVal < 1.0)) {
+    refuse("partial-diffusion start time must be in [0, 1) (t = 1 is the clean state, and the score "
+           "conversion divides by 1 - t)");
+  }
+  int k = refN - 1;
+  for (int i = 0; i < refN; ++i) {
     if ((float)refTs[i] >= refVal - 1e-6) { k = i; break; }
   }
   out.set = true;
