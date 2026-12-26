@@ -185,7 +185,7 @@ inline std::string hf3WrittenAtoms(const std::string& pdb) {
     at = e + 1;
   }
   std::map<char, std::pair<int, int>> range;           // chain -> (first, last) polymer residue number
-  auto residue = [](const std::string& l) { return std::stoi(l.substr(22, 4)); };
+  auto residue = [](const std::string& l) { return std::stoi(l.substr(22, 5)); };
   for (auto& l : lines)
     if (l.size() >= 27 && l.compare(0, 6, "ATOM  ") == 0) {
       auto it = range.find(l[21]);

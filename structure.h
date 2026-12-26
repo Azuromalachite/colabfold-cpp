@@ -50,21 +50,25 @@ struct ScoreAtom {
 // A PDB's records: the slot from the x column (template.pdb), or (coords given) each record's own
 // coordinates, its slot its index
 inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coords, bool singleModel = false) {
-  std::vector<ScoreAtom> out;
+  struct RawAtom { ScoreAtom atom; float xyz[3]; char alt; double occ; size_t resGroup; };
+  std::vector<RawAtom> raw;
   auto trim = [](std::string s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' ');
                                    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1); };
   std::string line;
   bool seenModel = false;
+  std::string lastResKey;
+  size_t resGroup = 0;
+  std::vector<std::pair<double, char>> chosenAlt;  // per residue: best (occupancy, altLoc)
   while (std::getline(in, line)) {
     if (singleModel && line.compare(0, 6, "MODEL ") == 0) {
       if (seenModel) throw std::runtime_error("multiple MODEL records: split the PDB before scoring");
       seenModel = true;
     }
     if (line.size() < 54 || (line.compare(0, 4, "ATOM") && line.compare(0, 6, "HETATM"))) continue;
-    ScoreAtom a;
+    RawAtom r{};
+    ScoreAtom& a = r.atom;
     if (coords) {
-      a.slot = out.size();
-      for (int k = 0; k < 3; ++k) coords->push_back(std::stof(line.substr(30 + 8 * k, 8)));
+      for (int k = 0; k < 3; ++k) r.xyz[k] = std::stof(line.substr(30 + 8 * k, 8));
     } else {
       a.slot = (size_t)std::lround(std::stod(line.substr(30, 8)));
     }
@@ -76,7 +80,31 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
     // characters in an eight-character field - every column after it one to the right, so a chlorine read " C" and was
     // written to the mmCIF as carbon; a one-letter element read blank and fell back to its name's first letter)
     a.element = line.size() > 76 ? trim(line.substr(76)) : std::string();
-    out.push_back(a);
+    r.alt = line[16];
+    r.occ = line.size() >= 60 ? std::atof(line.substr(54, 6).c_str()) : 1.0;
+    const std::string resKey = a.chain + '\x1f' + std::to_string(a.seq) + a.icode;
+    if (chosenAlt.empty() || resKey != lastResKey) {
+      lastResKey = resKey;
+      resGroup = chosenAlt.size();
+      chosenAlt.push_back({-1.0, ' '});
+    }
+    r.resGroup = resGroup;
+    if (r.alt != ' ') {
+      auto& best = chosenAlt[resGroup];
+      if (best.second == ' ' || r.occ > best.first || (r.occ == best.first && r.alt < best.second))
+        best = {r.occ, r.alt};
+    }
+    raw.push_back(std::move(r));
+  }
+  std::vector<ScoreAtom> out;
+  out.reserve(raw.size());
+  for (auto& r : raw) {
+    if (r.alt != ' ' && r.alt != chosenAlt[r.resGroup].second) continue;
+    if (coords) {
+      r.atom.slot = out.size();
+      for (int k = 0; k < 3; ++k) coords->push_back(r.xyz[k]);
+    }
+    out.push_back(std::move(r.atom));
   }
   return out;
 }
