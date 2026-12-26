@@ -42,6 +42,20 @@ enum { STEREONONE = 0, STEREOANY = 1, STEREOZ = 2, STEREOE = 3 };
 enum { CHI_UNSPECIFIED = 0, CHI_CW = 1, CHI_CCW = 2 };
 
 // countSwapsToInterconvert(ref, probe) (RDGeneral/utils.h)
+inline int countSwapsChecked(const int* ref, int* probe, int n) {
+  int swaps = 0;
+  for (int i = 0; i < n; ++i) {
+    if (probe[i] != ref[i]) {
+      int j = i;
+      while (j < n && probe[j] != ref[i]) ++j;
+      if (j == n) throw std::runtime_error("countSwaps: could not find probe element");
+      std::swap(probe[i], probe[j]);
+      ++swaps;
+    }
+  }
+  return swaps;
+}
+
 inline int countSwaps(const std::vector<int>& ref, std::vector<int> probe) {
   int swaps = 0;
   for (size_t i = 0; i < ref.size(); ++i) {
@@ -172,10 +186,12 @@ inline void perceiveAromaticity(RMolecule& m) {
     return true;
   };
 
+  if (m.rings.empty()) return;
   int natoms = (int)atoms.size();
   std::vector<char> acands(natoms, 0), aseen(natoms, 0);
   std::vector<int> edon(natoms, NONE);
-  std::vector<std::vector<int>> cRings, cBondRings;
+  std::vector<int> cRingIdx;
+  cRingIdx.reserve(m.rings.size());
   for (size_t r = 0; r < m.rings.size(); ++r) {
     const auto& ring = m.rings[r];
     bool allAromatic = true;
@@ -193,17 +209,20 @@ inline void perceiveAromaticity(RMolecule& m) {
       acands[i] = candidate(i, type);
       if (!acands[i]) allAromatic = false;
     }
-    if (allAromatic) { cRings.push_back(ring); cBondRings.push_back(m.bondRings[r]); }
+    if (allAromatic) cRingIdx.push_back((int)r);
   }
 
-  int nc = (int)cBondRings.size();
+  int nc = (int)cRingIdx.size();
+  if (nc == 0) return;
   std::vector<std::vector<int>> neighMap(nc);
   for (int i = 0; i < nc; ++i) {
-    if (cBondRings[i].size() > 24) continue;
+    const auto& bri = m.bondRings[cRingIdx[i]];
+    if (bri.size() > 24) continue;
     for (int j = i + 1; j < nc; ++j) {
-      if (cBondRings[j].size() > 24) continue;
+      const auto& brj = m.bondRings[cRingIdx[j]];
+      if (brj.size() > 24) continue;
       int shared = 0;
-      for (int b : cBondRings[i]) if (std::find(cBondRings[j].begin(), cBondRings[j].end(), b) != cBondRings[j].end()) ++shared;
+      for (int b : bri) if (std::find(brj.begin(), brj.end(), b) != brj.end()) ++shared;
       if (shared > 0 && shared <= 1) { neighMap[i].push_back(j); neighMap[j].push_back(i); }
     }
   }
@@ -252,7 +271,7 @@ inline void perceiveAromaticity(RMolecule& m) {
   auto markAromatic = [&](const std::vector<int>& ringIds) {
     touchedBonds.clear();
     for (int r : ringIds) {
-      for (int b : cBondRings[r]) {
+      for (int b : m.bondRings[cRingIdx[r]]) {
         if (bondCount[b] == 0) touchedBonds.push_back(b);
         ++bondCount[b];
       }
@@ -285,7 +304,7 @@ inline void perceiveAromaticity(RMolecule& m) {
     const int nrings = (int)fused.size();
     fusedBondList.clear();
     for (int r : fused)
-      for (int b : cBondRings[r])
+      for (int b : m.bondRings[cRingIdx[r]])
         if (!fusedBondMark[b]) { fusedBondMark[b] = 1; fusedBondList.push_back(b); }
     const size_t nRingBonds = fusedBondList.size();
     for (int b : fusedBondList) fusedBondMark[b] = 0;
@@ -307,7 +326,7 @@ inline void perceiveAromaticity(RMolecule& m) {
       if (!neighMap.empty() && !checkFused(curRs)) continue;
       touchedAtoms.clear();
       for (int r : curRs)
-        for (int i : cRings[r]) {
+        for (int i : m.rings[cRingIdx[r]]) {
           if (inSystem[i] == 0) touchedAtoms.push_back(i);
           ++inSystem[i];
         }
@@ -321,9 +340,10 @@ inline void perceiveAromaticity(RMolecule& m) {
     for (int b : doneBondList) doneBondMark[b] = 0;
   };
   std::vector<char> fusDone(nc, 0);
+  std::vector<int> fused;
+  fused.reserve(nc);
   int curr = 0;
   while (curr < nc) {
-    std::vector<int> fused;
     pickFused(curr, fused, fusDone);
     applyHuckelToFused(fused);
     int rix = 0;
@@ -353,7 +373,10 @@ inline RMolecule rdkitMolecule(const Graph& g) {
     r.aromatic = b.order == 1.5;
     m.bonds.push_back(r);
   }
-  m.atomBonds.assign(n, {});
+  std::vector<int> deg(n, 0);
+  for (const auto& r : m.bonds) { ++deg[r.a]; ++deg[r.b]; }
+  m.atomBonds.resize(n);
+  for (int i = 0; i < n; ++i) m.atomBonds[i].reserve(deg[i]);
   for (size_t k = 0; k < m.bonds.size(); ++k) { m.atomBonds[m.bonds[k].a].push_back((int)k); m.atomBonds[m.bonds[k].b].push_back((int)k); }
   for (auto& a : g.atoms) {
     RAtom r;
@@ -364,6 +387,7 @@ inline RMolecule rdkitMolecule(const Graph& g) {
   }
   for (const auto& r : m.bonds) if (r.aromatic) { m.atoms[r.a].aromatic = true; m.atoms[r.b].aromatic = true; }
   m.rings = smallestRings(g);
+  m.bondRings.reserve(m.rings.size());
   for (auto& ring : m.rings) {
     std::vector<int> br;
     br.reserve(ring.size());
@@ -378,14 +402,16 @@ inline RMolecule rdkitMolecule(const Graph& g) {
   }
   m.bondRingCount.assign(m.bonds.size(), 0);
   m.bondMinRing.assign(m.bonds.size(), 0);
-  for (size_t r = 0; r < m.rings.size(); ++r) {
-    for (int atom : m.rings[r]) ++m.atoms[atom].rings;
-    for (int b : m.bondRings[r]) {
-      ++m.bondRingCount[b];
-      if (m.bondMinRing[b] == 0 || (int)m.rings[r].size() < m.bondMinRing[b]) m.bondMinRing[b] = (int)m.rings[r].size();
+  if (!m.rings.empty()) {
+    for (size_t r = 0; r < m.rings.size(); ++r) {
+      for (int atom : m.rings[r]) ++m.atoms[atom].rings;
+      for (int b : m.bondRings[r]) {
+        ++m.bondRingCount[b];
+        if (m.bondMinRing[b] == 0 || (int)m.rings[r].size() < m.bondMinRing[b]) m.bondMinRing[b] = (int)m.rings[r].size();
+      }
     }
+    perceiveAromaticity(m);
   }
-  perceiveAromaticity(m);
   return m;
 }
 
@@ -701,13 +727,32 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
         changed = true;
         --unassigned;
         struct Nbr { int rank, bond; };
-        std::vector<Nbr> nbrs;
-        for (int b : atomBonds[i]) nbrs.push_back({ranks[m.other(b, i)], b});
-        stableInsertion(nbrs, [](const Nbr& p, const Nbr& q) { return p.rank - q.rank < 0; });
-        std::vector<int> probe;
-        for (auto& x : nbrs) probe.push_back(x.bond);
-        int swaps = countSwaps(probe, atomBonds[i]);
-        if (nbrs.size() == 3 && atoms[i].hs == 1) ++swaps;
+        const auto& ab = atomBonds[i];
+        const int deg = (int)ab.size();
+        int swaps = 0;
+        if (deg <= 8) {
+          Nbr nbrs[8];
+          for (int k = 0; k < deg; ++k) nbrs[k] = {ranks[m.other(ab[k], i)], ab[k]};
+          for (int k = 1; k < deg; ++k) {
+            Nbr v = nbrs[k];
+            int j = k;
+            while (j > 0 && v.rank < nbrs[j - 1].rank) { nbrs[j] = nbrs[j - 1]; --j; }
+            nbrs[j] = v;
+          }
+          int refBuf[8], probeBuf[8];
+          for (int k = 0; k < deg; ++k) { refBuf[k] = nbrs[k].bond; probeBuf[k] = ab[k]; }
+          swaps = countSwapsChecked(refBuf, probeBuf, deg);
+        } else {
+          std::vector<Nbr> nbrs;
+          nbrs.reserve(deg);
+          for (int b : ab) nbrs.push_back({ranks[m.other(b, i)], b});
+          stableInsertion(nbrs, [](const Nbr& p, const Nbr& q) { return p.rank - q.rank < 0; });
+          std::vector<int> probe;
+          probe.reserve(deg);
+          for (auto& x : nbrs) probe.push_back(x.bond);
+          swaps = countSwaps(probe, ab);
+        }
+        if (deg == 3 && atoms[i].hs == 1) ++swaps;
         int t = tag;
         if (swaps % 2) t = t == CHI_CCW ? CHI_CW : CHI_CCW;
         cip[i] = t == CHI_CCW ? 'S' : 'R';
@@ -716,19 +761,20 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
     return unassigned > 0;
   };
   struct Dir { int atom; char dir; };
-  auto neighbourDirs = [&](int atom, int ref) {
+  struct DirList { Dir d[4]; int n = 0; };
+  auto neighbourDirs = [&](int atom, int ref) -> DirList {
     bool seenDir = false;
-    std::vector<Dir> list;
+    DirList list;
     for (int b : atomBonds[atom]) {
       if (b == ref) continue;
       char dir = direction(b, atom);
       if (dir != 0) seenDir = true;
-      list.push_back({m.other(b, atom), dir});
+      if (list.n < 4) list.d[list.n++] = {m.other(b, atom), dir};
     }
-    if (!seenDir) return std::vector<Dir>{};
-    if (list.size() == 2 && ranks[list[0].atom] == ranks[list[1].atom]) return std::vector<Dir>{};
-    if (list[0].dir == 0) list[0].dir = list[1].dir == '\\' ? '/' : '\\';
-    else if (list.size() > 1 && list[1].dir == 0) list[1].dir = list[0].dir == '\\' ? '/' : '\\';
+    if (!seenDir) { list.n = 0; return list; }
+    if (list.n == 2 && ranks[list.d[0].atom] == ranks[list.d[1].atom]) { list.n = 0; return list; }
+    if (list.d[0].dir == 0) list.d[0].dir = list.d[1].dir == '\\' ? '/' : '\\';
+    else if (list.n > 1 && list.d[1].dir == 0) list.d[1].dir = list.d[0].dir == '\\' ? '/' : '\\';
     return list;
   };
   auto assignBondCodes = [&](bool& assigned) {
@@ -742,19 +788,20 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
       int da = degree(bond.a), db = degree(bond.b);
       if (!((da == 2 || da == 3) && (db == 2 || db == 3))) continue;
       ++unassigned;
-      auto begin = neighbourDirs(bond.a, b);
-      auto end = neighbourDirs(bond.b, b);
-      if (begin.empty() || end.empty()) continue;
-      auto pick = [&](const std::vector<Dir>& list) {
-        return list.size() == 1 || ranks[list[0].atom] > ranks[list[1].atom] ? list[0] : list[1];
+      const DirList begin = neighbourDirs(bond.a, b);
+      const DirList end = neighbourDirs(bond.b, b);
+      if (begin.n == 0 || end.n == 0) continue;
+      auto pick = [&](const DirList& list) {
+        return list.n == 1 || ranks[list.d[0].atom] > ranks[list.d[1].atom] ? list.d[0] : list.d[1];
       };
-      auto conflicting = [](const std::vector<Dir>& list) { return list.size() == 2 && list[0].dir == list[1].dir; };
+      auto conflicting = [](const DirList& list) { return list.n == 2 && list.d[0].dir == list.d[1].dir; };
       if (conflicting(begin) || conflicting(end)) {
         bond.stereo = STEREONONE;   // (not a change: every round meets this bond again)
       } else {
-        bond.stereo = pick(begin).dir == pick(end).dir ? STEREOZ : STEREOE;
-        bond.stereoAtoms[0] = pick(begin).atom;
-        bond.stereoAtoms[1] = pick(end).atom;
+        const Dir pb = pick(begin), pe = pick(end);
+        bond.stereo = pb.dir == pe.dir ? STEREOZ : STEREOE;
+        bond.stereoAtoms[0] = pb.atom;
+        bond.stereoAtoms[1] = pe.atom;
         assigned = true;
       }
       --unassigned;
@@ -792,6 +839,20 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
     getRanks();
     for (int i = 0; i < na; ++i) { Potential p = potentialCentre(i, &ranks); if (p.legal && !p.dupes) (*flagPossible)[i] = 1; }
   }
+  m.ringStereo.assign(na, {});
+  bool anyUnresolvedRingTagged = false;
+  for (int i = 0; i < na; ++i) {
+    if (atoms[i].tag != CHI_UNSPECIFIED && !cip[i] && atoms[i].rings > 0) {
+      anyUnresolvedRingTagged = true;
+      break;
+    }
+  }
+  if (!anyUnresolvedRingTagged) {
+    for (int i = 0; i < na; ++i)
+      if (atoms[i].tag != CHI_UNSPECIFIED && !cip[i]) atoms[i].tag = CHI_UNSPECIFIED;
+    if (cipOut) { cipOut->assign(na, 0); for (int i = 0; i < na; ++i) (*cipOut)[i] = cip[i]; }
+    return;
+  }
   std::vector<signed char> ringCandidate(na, -1);
   auto candidateForRing = [&](int i) {
     if (ringCandidate[i] >= 0) return ringCandidate[i] != 0;
@@ -828,7 +889,6 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
     return res;
   };
   std::vector<char> possible(na, 0), hasRingProp(na, 0), atomsSeen(na, 0), atomsUsed(na, 0), bondsSeen(bonds.size(), 0);
-  m.ringStereo.assign(na, {});
   for (int i = 0; i < na; ++i) {
     if (atomsSeen[i]) continue;
     if (atoms[i].tag == CHI_UNSPECIFIED || cip[i] || atoms[i].rings == 0 || !candidateForRing(i)) continue;
@@ -939,61 +999,93 @@ struct View { RMolecule m; int heavyCount = 0; };
 // every tag as written, the molecule MolFromSmiles(sanitize=False) returns before any stereo perception.
 inline View rdkitViewOfGraph(const Graph& g, const std::vector<int>* presetTags = nullptr, bool addHs = true, bool perceive = true) {
   int n = (int)g.atoms.size();
-  auto lists = adjacency(g);
   View v;
   v.m = rdkitMolecule(g);
   RMolecule& m = v.m;
-  if (presetTags)
+  if (presetTags) {
     for (size_t index = 0; index < presetTags->size(); ++index) m.atoms[index].tag = (*presetTags)[index];
-  for (int index = 0; index < n && !presetTags; ++index) {
-    const Atom& atom = g.atoms[index];
-    if (atom.chirality != 1 && atom.chirality != 2) continue;
-    std::vector<int> written;
-    if (!writtenNeighbourOrder(g, lists, index, written)) continue;
-    int hydrogens = 0;
-    for (int e : written) if (e == -1) ++hydrogens;
-    if (hydrogens != m.atoms[index].hs || hydrogens > 1) continue;
-    std::vector<int> ref;
-    for (int b : m.atomBonds[index]) ref.push_back(m.other(b, index));
-    if (hydrogens == 1) ref.push_back(-1);
-    if (ref.size() != written.size() || ref.size() < 3) continue;
-    int swaps = countSwaps(ref, written);
-    // RDKit's chiralAtomNeedsTagInversion: degree three, no bracket H, one ring-closure digit, no multiple bond
-    int degree = 0, merged = 0, closures = 0;
-    bool unsaturated = false;
-    for (int e : g.writtenNeighbours[index]) {
-      if (e == -2) { ++degree; ++merged; continue; }
-      if (e < 0) continue;
-      ++degree;
-      if (g.bonds[e].ring) ++closures;
-      if (g.bonds[e].order > 1 || g.bonds[e].aromatic) unsaturated = true;
+  } else {
+    bool hasChiral = false;
+    for (int index = 0; index < n; ++index) {
+      if (g.atoms[index].chirality == 1 || g.atoms[index].chirality == 2) { hasChiral = true; break; }
     }
-    int bracketHs = (atom.hasHydrogens ? atom.hydrogens : 0) - merged;
-    // Secondary phosphines and arsines have two bonds in the permutation. A bracket H
-    // placed between them by writtenNeighbourOrder adds one spurious swap against H-last.
-    // A leading H costs two swaps, and an explicit [H] retains its written position.
-    if (degree == 2 && bracketHs == 1 && (atom.element == 15 || atom.element == 33) && written[1] == -1) ++swaps;
-    if (degree == 3 && bracketHs != 1 && closures == 1 && !unsaturated) ++swaps;
-    int tag = atom.chirality == 1 ? CHI_CCW : CHI_CW;
-    if (swaps % 2) tag = tag == CHI_CCW ? CHI_CW : CHI_CCW;
-    m.atoms[index].tag = tag;
+    if (hasChiral) {
+      auto lists = adjacency(g);
+      std::vector<int> written;
+      written.reserve(8);
+      for (int index = 0; index < n; ++index) {
+        const Atom& atom = g.atoms[index];
+        if (atom.chirality != 1 && atom.chirality != 2) continue;
+        written.clear();
+        if (!writtenNeighbourOrder(g, lists, index, written)) continue;
+        int hydrogens = 0;
+        for (int e : written) if (e == -1) ++hydrogens;
+        if (hydrogens != m.atoms[index].hs || hydrogens > 1) continue;
+        const size_t refSz = m.atomBonds[index].size() + (hydrogens == 1 ? 1 : 0);
+        if (refSz != written.size() || refSz < 3) continue;
+        int swaps = 0;
+        if (refSz <= 8) {
+          int refBuf[8], probeBuf[8];
+          int k = 0;
+          for (int b : m.atomBonds[index]) refBuf[k++] = m.other(b, index);
+          if (hydrogens == 1) refBuf[k++] = -1;
+          for (int j = 0; j < k; ++j) probeBuf[j] = written[j];
+          swaps = countSwapsChecked(refBuf, probeBuf, k);
+        } else {
+          std::vector<int> ref;
+          ref.reserve(refSz);
+          for (int b : m.atomBonds[index]) ref.push_back(m.other(b, index));
+          if (hydrogens == 1) ref.push_back(-1);
+          swaps = countSwaps(ref, written);
+        }
+        // RDKit's chiralAtomNeedsTagInversion: degree three, no bracket H, one ring-closure digit, no multiple bond
+        int degree = 0, merged = 0, closures = 0;
+        bool unsaturated = false;
+        for (int e : g.writtenNeighbours[index]) {
+          if (e == -2) { ++degree; ++merged; continue; }
+          if (e < 0) continue;
+          ++degree;
+          if (g.bonds[e].ring) ++closures;
+          if (g.bonds[e].order > 1 || g.bonds[e].aromatic) unsaturated = true;
+        }
+        int bracketHs = (atom.hasHydrogens ? atom.hydrogens : 0) - merged;
+        // Secondary phosphines and arsines have two bonds in the permutation. A bracket H
+        // placed between them by writtenNeighbourOrder adds one spurious swap against H-last.
+        // A leading H costs two swaps, and an explicit [H] retains its written position.
+        if (degree == 2 && bracketHs == 1 && (atom.element == 15 || atom.element == 33) && written[1] == -1) ++swaps;
+        if (degree == 3 && bracketHs != 1 && closures == 1 && !unsaturated) ++swaps;
+        int tag = atom.chirality == 1 ? CHI_CCW : CHI_CW;
+        if (swaps % 2) tag = tag == CHI_CCW ? CHI_CW : CHI_CCW;
+        m.atoms[index].tag = tag;
+      }
+    }
   }
   if (perceive) legacyStereoPerception(g, m);
   v.heavyCount = n;
   if (!addHs) return v;
   // AddHs
-  for (int i = 0; i < n; ++i) {
-    for (int k = 0; k < m.atoms[i].hs; ++k) {
-      int h = (int)m.atoms.size();
-      RAtom ha;
-      ha.element = 1;
-      m.atoms.push_back(ha);
-      m.atomBonds.emplace_back();
-      RBond hb;
-      hb.a = i; hb.b = h; hb.order = 1; hb.type = SINGLE;
-      m.bonds.push_back(hb);
-      m.atomBonds[i].push_back((int)m.bonds.size() - 1);
-      m.atomBonds[h].push_back((int)m.bonds.size() - 1);
+  int totalHs = 0;
+  for (int i = 0; i < n; ++i) if (m.atoms[i].hs > 0) totalHs += m.atoms[i].hs;
+  if (totalHs > 0) {
+    m.atoms.reserve((size_t)n + (size_t)totalHs);
+    m.atomBonds.reserve((size_t)n + (size_t)totalHs);
+    m.bonds.reserve(m.bonds.size() + (size_t)totalHs);
+    for (int i = 0; i < n; ++i) {
+      const int hs = m.atoms[i].hs;
+      if (hs <= 0) continue;
+      m.atomBonds[i].reserve(m.atomBonds[i].size() + (size_t)hs);
+      for (int k = 0; k < hs; ++k) {
+        int h = (int)m.atoms.size();
+        RAtom ha;
+        ha.element = 1;
+        m.atoms.push_back(ha);
+        int bIdx = (int)m.bonds.size();
+        m.atomBonds.push_back({bIdx});
+        RBond hb;
+        hb.a = i; hb.b = h; hb.order = 1; hb.type = SINGLE;
+        m.bonds.push_back(hb);
+        m.atomBonds[i].push_back(bIdx);
+      }
     }
   }
   for (auto& a : m.atoms) a.hs = 0;
