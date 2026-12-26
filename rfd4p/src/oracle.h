@@ -369,11 +369,19 @@ struct Prepared {
 
 /** `str_id_to_int_id`: an mmCIF chain id's place in AF3's chain order (A..Z, then AA, BA, ...). */
 inline long chainOrderKey(const std::string& id) {
+  if (id.empty()) refuse("String ID must be upper case letters, got empty string.");
   long out = 0, scale = 1;
-  for (const char c : id) {
+  for (size_t i = 0; i < id.size(); ++i) {
+    const char c = id[i];
     if (c < 'A' || c > 'Z') refuse("String ID must be upper case letters, got " + id + ".");
-    out += (c - 'A' + 1) * scale;
-    scale *= 26;
+    const long digit = (long)(c - 'A' + 1);
+    const long maxLong = std::numeric_limits<long>::max();
+    if (digit > (maxLong - out) / scale) refuse("String ID overflows chainOrderKey: " + id + ".");
+    out += digit * scale;
+    if (i + 1 < id.size()) {
+      if (scale > maxLong / 26) refuse("String ID overflows chainOrderKey: " + id + ".");
+      scale *= 26;
+    }
   }
   return out;
 }
@@ -582,6 +590,7 @@ inline float mean32(const std::vector<float>& v) { return pairwiseSum32(v.data()
  * 8192-element buffer, a whole number of rows at a time, each buffer's pairwise sum added in turn.
  */
 inline float meanCorner32(const std::vector<float>& m, size_t rows, size_t stride) {
+  if (rows == 0 || m.empty()) refuse("meanCorner32: empty PAE matrix");
   if (rows == stride) return mean32(m);
   const size_t step = (8192 / rows) * rows;
   if (step == 0) refuse("a " + std::to_string(rows) + "-residue PAE is wider than numpy's reduction buffer, which is not ported");
@@ -903,6 +912,7 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
     const float c = k < 63 ? 0.25f + 0.5f * (float)k : 31.75f;   // `_calculate_bin_centers` of linspace(0, 31, 63)
     tmPerBin[k] = 1.0 / (1 + (double)(c * c) / (d0 * d0));
   }
+  if (m == 0) return 0.0;
   std::vector<double> term(m), weighted(m);
   double best = -1;
   size_t at = 0;
@@ -939,21 +949,32 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
 inline Summary af2Summary(const std::string& base, const std::vector<std::string>& chains, const std::vector<int>& lengths,
                           const std::string& model) {
   const lf::Json raw = lf::parseJson(readText(base + "_model_raw_confidences.json"));
+  const lf::Json* plddtJ = raw.get("plddt");
+  const lf::Json* paeJ = raw.get("pae");
+  const lf::Json* ptmJ = raw.get("ptm");
+  if (!plddtJ || plddtJ->kind != lf::Json::Array || !paeJ || paeJ->kind != lf::Json::Array || !ptmJ || ptmJ->kind != lf::Json::Number)
+    refuse(base + "_model_raw_confidences.json: missing or invalid plddt/pae/ptm fields");
   std::vector<float> plddt, pae;
-  for (const auto& v : raw.get("plddt")->a) plddt.push_back((float)v.n);
-  for (const auto& v : raw.get("pae")->a) pae.push_back((float)v.n);
+  for (const auto& v : plddtJ->a) plddt.push_back((float)v.n);
+  for (const auto& v : paeJ->a) pae.push_back((float)v.n);
   const size_t n = plddt.size();
+  if (n == 0) refuse(base + "_model_raw_confidences.json: empty plddt");
   if (pae.size() != n * n) refuse(base + "_model_raw_confidences.json: the pae is not residues x residues");
+  if (chains.size() != lengths.size()) refuse("AF2 summary: chains and lengths size mismatch");
   size_t total = 0;
-  for (const int l : lengths) total += (size_t)l;
+  for (const int l : lengths) {
+    if (l <= 0) refuse("AF2 summary: non-positive chain length");
+    total += (size_t)l;
+  }
   if (total != n) refuse("AF2 folded " + std::to_string(n) + " residues of the job's " + std::to_string(total));
   std::vector<float> logits(n * n * 64);
   {
     FILE* f = fopen((base + "_model_pae_logits.f32").c_str(), "rb");
-    if (!f || fread(logits.data(), 4, logits.size(), f) != logits.size()) refuse("cannot read " + base + "_model_pae_logits.f32");
-    fclose(f);
+    const bool ok = f && fread(logits.data(), 4, logits.size(), f) == logits.size();
+    if (f) fclose(f);
+    if (!ok) refuse("cannot read " + base + "_model_pae_logits.f32");
   }
-  const double ptm = raw.get("ptm")->n;
+  const double ptm = ptmJ->n;
   const lf::Json* iptmJ = raw.get("iptm");
   const double iptm = lf::Json::absent(iptmJ) ? 0.0 : iptmJ->n;   // `prediction_result.get("iptm", 0.0)`
   std::vector<int> chainIndex;
@@ -1032,13 +1053,15 @@ inline std::vector<RefoldAtom> readAf2Pdb(const std::string& path, const std::ve
   };
   while (std::getline(f, line)) {
     if (line.compare(0, 4, "ATOM") != 0) continue;
+    if (line.size() < 54) refuse(path + ": truncated ATOM record");
     const char chain = line[21];
     if (std::find(seen.begin(), seen.end(), chain) == seen.end()) seen.push_back(chain);
     const size_t k = (size_t)(std::find(seen.begin(), seen.end(), chain) - seen.begin());
     if (k >= order.size()) refuse(path + " has more chains than the job");
+    const double bfac = line.size() >= 66 ? strtod(line.substr(60, 6).c_str(), nullptr) : 0.0;
     atoms.push_back({order[k], trim(line.substr(17, 3)), trim(line.substr(12, 4)), atoi(line.substr(22, 4).c_str()),
                      strtod(line.substr(30, 8).c_str(), nullptr), strtod(line.substr(38, 8).c_str(), nullptr),
-                     strtod(line.substr(46, 8).c_str(), nullptr), strtod(line.substr(60, 6).c_str(), nullptr)});
+                     strtod(line.substr(46, 8).c_str(), nullptr), bfac});
   }
   if (seen.size() != order.size()) refuse(path + " has " + std::to_string(seen.size()) + " chains, the job " + std::to_string(order.size()));
   return atoms;
