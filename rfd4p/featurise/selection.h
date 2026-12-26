@@ -252,6 +252,8 @@ struct Node {
   bool keywords = false;
 };
 
+inline constexpr int MAX_QUERY_DEPTH = 128;
+
 class Parser {
  public:
   explicit Parser(const string& src) : toks_(tokenize(src)) {}
@@ -265,6 +267,14 @@ class Parser {
  private:
   vector<Tok> toks_;
   size_t p_ = 0;
+  int depth_ = 0;
+  struct DepthGuard {
+    int& d;
+    explicit DepthGuard(int& depth) : d(depth) {
+      if (++d > MAX_QUERY_DEPTH) throw SyntaxError("selection query exceeds maximum nesting depth");
+    }
+    ~DepthGuard() { --d; }
+  };
   const Tok& peek(size_t k = 0) const { return toks_[std::min(p_ + k, toks_.size() - 1)]; }
   bool isOp(const char* v, size_t k = 0) const { return peek(k).t == Tok::OP && peek(k).v == v; }
   bool isKw(const char* v, size_t k = 0) const { return peek(k).t == Tok::KW && peek(k).v == v; }
@@ -274,6 +284,7 @@ class Parser {
   }
 
   Node expression() {
+    DepthGuard guard(depth_);
     Node e = orTest();
     if (isKw("if")) throw Error("Unsupported node type: IfExp");
     return e;
@@ -291,6 +302,7 @@ class Parser {
   Node andTest() { return boolOf("and", &Parser::notTest); }
   Node notTest() {
     if (isKw("not")) {
+      DepthGuard guard(depth_);
       ++p_;
       Node n{Node::UNARY};
       n.op = "not";
@@ -345,6 +357,7 @@ class Parser {
   }
   Node factor() {
     if (isOp("+") || isOp("-") || isOp("~")) {
+      DepthGuard guard(depth_);
       Node n{Node::UNARY};
       n.op = peek().v;
       ++p_;
@@ -356,6 +369,7 @@ class Parser {
   Node power() {
     Node base = primary();
     if (isOp("**")) {
+      DepthGuard guard(depth_);
       ++p_;
       Node n{Node::BINOP};
       n.op = "**";
@@ -919,7 +933,10 @@ inline Field scalarField(const string& value, bool isResId) {
   // Python's `int()`: optional sign, digits (with underscores between them), surrounding space.
   string t = trim(value), digits;
   size_t k = 0;
-  if (k < t.size() && (t[k] == '+' || t[k] == '-')) digits += t[k++];
+  if (k < t.size() && (t[k] == '+' || t[k] == '-')) {
+    if (t[k] == '-') digits += '-';
+    ++k;
+  }
   bool ok = k < t.size() && isdigit((unsigned char)t[k]);
   for (; ok && k < t.size(); ++k) {
     if (isdigit((unsigned char)t[k])) digits += t[k];
@@ -929,7 +946,12 @@ inline Field scalarField(const string& value, bool isResId) {
   if (!ok) {
     throw Error("Invalid res_id '" + value + "': ranges must be wrapped in brackets, e.g. '[5-10]'.");
   }
-  f.id = strtoll(digits.c_str(), nullptr, 10);
+  long long val = 0;
+  const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), val);
+  if (ec != std::errc{} || ptr != digits.data() + digits.size()) {
+    throw Error("res_id out of range: '" + value + "'");
+  }
+  f.id = val;
   return f;
 }
 
@@ -1044,9 +1066,10 @@ inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
 
 // ---------------------------------------------------------------- the evaluator
 
-inline Val evaluate(const Node& node, const atoms::AtomArray& a) {
+inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) {
+  if (depth > MAX_QUERY_DEPTH) throw Error("selection query exceeds maximum evaluation depth");
   const size_t n = a.n();
-  auto ev = [&](const Node& x) { return evaluate(x, a); };
+  auto ev = [&](const Node& x) { return evaluate(x, a, depth + 1); };
   switch (node.k) {
     case Node::CONST: return scv(node.v);
     case Node::LIST:
