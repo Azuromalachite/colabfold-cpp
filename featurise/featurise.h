@@ -56,6 +56,7 @@ struct LigandSpan {
   int from, count; std::string code; std::vector<CompBond> bonds;
   // Exact IDs of atomised tokens, kept with the span through affinity crops. Never exported as model features.
   std::vector<std::string> atomNames;
+  bool fromUser = false;
 };
 struct ModifiedSpan {
   int from, count; std::string code; int residue;
@@ -925,8 +926,11 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   std::vector<int> ligandStart;
   std::vector<std::string> ligandIdentity;   // (each ligand's entity key, for rf3's bonded units below)
   auto partsOf = [](const Component& l) {
-    return l.residues.empty() ? std::vector<CompPart>{{l.code, 0, (int)l.atoms.size()}} : l.residues;
+    return l.residues.empty() ? std::vector<CompPart>{{l.code, 0, (int)l.atoms.size(), l.glycan, {}, l.type, l.oneLetter, l.fromUser}} : l.residues;
   };
+  std::vector<char> keepOwnConformer(tokens, 0);
+  for (int t = 0; t < polymerTokens; ++t)
+    if (b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) keepOwnConformer[t] = 1;
   for (size_t index = 0; index < ligands.size(); ++index) {
     const auto& ligand = ligands[index];
     ++asym;
@@ -934,13 +938,18 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     auto parts = partsOf(ligand);
     const bool oneToken = freeResidue(index);
     for (auto& part : parts) {
-      if (oneToken) { b.ligandSpans.push_back({ligandToken, 1, part.code, {}, {}}); break; }
-      LigandSpan span{ligandToken + part.from, part.count, part.code, {}, {}};
+      if (oneToken) { b.ligandSpans.push_back({ligandToken, 1, part.code, {}, {}, ligand.fromUser || part.fromUser}); break; }
+      LigandSpan span{ligandToken + part.from, part.count, part.code, {}, {}, ligand.fromUser || part.fromUser};
       span.atomNames.reserve(part.count);
       for (int k = 0; k < part.count; ++k) span.atomNames.push_back(ligand.atoms[part.from + k].name);
       for (auto& bd : ligand.bonds)
         if (bd.from >= part.from && bd.from < part.from + part.count) span.bonds.push_back({bd.from - part.from, bd.to - part.from, bd.order});
       b.ligandSpans.push_back(std::move(span));
+    }
+    if (oneToken) {
+      if (ligand.fromUser) keepOwnConformer[ligandToken] = 1;
+    } else {
+      for (size_t atom = 0; atom < ligand.atoms.size(); ++atom) keepOwnConformer[ligandToken + (int)atom] = 1;
     }
     // (the entity is the ligand as the job gives it, before a declared bond takes a leaving atom from one copy: AF3,
     // Protenix and Boltz keep every copy of a job entry one entity - 9sql's seven cacodylates, 9yrb's eight NAGs)
@@ -1807,8 +1816,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   auto overrideConformer = [&](int t, const std::vector<RawConformer>& table) {
     if (share[{ b.asymId[t], b.residueIndex[t] }] > 1) return;
     if (b.aatype[t] < 0 || b.aatype[t] > 30) return;
-    // (boltz2's one-token modified residue reads UNK or N but keeps its own conformer, whole)
-    if (b.residueOfToken[t] >= 0 && residues[b.residueOfToken[t]].modified) return;
+    // Skip modified polymer residues, atomised ligands (including single-atom ions/water whose atom
+    // name matches an UNK backbone atom), and userCCD-overridden components.
+    if (keepOwnConformer[t]) return;
     const RawConformer* entry = nullptr;
     for (auto& e : table) if (std::string(e.residue) == NAMES[b.aatype[t]]) entry = &e;
     if (!entry) return;
@@ -1838,7 +1848,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   if (o.ccdIdealConformers) {
     std::map<std::string, Component> entries;
     for (int t = 0; t < tokens; ++t) {
-      if (share[{ b.asymId[t], b.residueIndex[t] }] > 1 || b.aatype[t] < 0 || b.aatype[t] > 30) continue;
+      if (keepOwnConformer[t] || share[{ b.asymId[t], b.residueIndex[t] }] > 1 || b.aatype[t] < 0 || b.aatype[t] > 30) continue;
       const std::string code = NAMES[b.aatype[t]];
       if (!standardComponentTexts().count(code)) continue;     // (UNK, N, DN, the gap: no entry, the shared conformer kept)
       auto it = entries.find(code);
@@ -1865,6 +1875,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   if (o.esmfold2Conformers) {   // (esmfold2: biohub's ccd.pkl, as-is - a ligand it lists too, one atom a token)
     for (int t = 0; t < tokens; ++t) overrideConformer(t, esmfold2Conformers());
     for (auto& span : b.ligandSpans) {
+      if (span.fromUser) continue;
       const RawConformer* entry = nullptr;
       for (auto& c : esmfold2Conformers()) if (span.code == c.residue) { entry = &c; break; }
       if (!entry) continue;
@@ -1892,7 +1903,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       Uniform& uniform = boltzUniform;
       std::map<std::pair<int, int>, int> drawn;
       for (int t = 0; t < tokens; ++t) {
-        if (b.aatype[t] < 0 || b.aatype[t] > 30) continue;
+        if (keepOwnConformer[t] || b.aatype[t] < 0 || b.aatype[t] > 30) continue;
         const RawConformerSet* sets = nullptr;
         for (auto& e : boltz2ConformerSets()) if (std::string(e.residue) == NAMES[b.aatype[t]]) sets = &e;
         std::pair<int, int> key{ b.asymId[t], b.residueIndex[t] };

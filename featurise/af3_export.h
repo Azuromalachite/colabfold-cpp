@@ -93,6 +93,7 @@ struct ComponentSource {
     for (size_t i = 0; i < starts.size(); ++i) {
       std::string block = text.substr(starts[i], (i + 1 < starts.size() ? starts[i + 1] : text.size()) - starts[i]);
       Component c = parseCcdComponent(block, annotated);
+      c.fromUser = true;
       user[upper(c.code)] = c;
     }
   }
