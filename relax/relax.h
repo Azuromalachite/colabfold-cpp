@@ -32,8 +32,11 @@ inline bool finiteCoordinates(const Atom& a) {
 inline std::string trim(const std::string& s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' '); return a == std::string::npos ? "" : s.substr(a, b - a + 1); }
 
 inline Structure readPdb(const std::string& text) {
+    struct RawAtom { Atom atom; char alt; double occ; size_t chainIdx, resIdx; };
     Structure s; std::istringstream in(text); std::string l; std::string lastChain = "\x01", lastRes = "";
     bool seenModel = false;
+    std::vector<RawAtom> raw;
+    std::vector<std::vector<std::pair<double, char>>> chosenAlt;
     while (std::getline(in, l)) {
         if (l.compare(0, 6, "MODEL ") == 0) {
             if (seenModel) throw std::runtime_error("multiple MODEL records: split the PDB before relaxation");
@@ -47,9 +50,21 @@ inline Structure readPdb(const std::string& text) {
         a.element = l.size() >= 78 ? trim(l.substr(76, 2)) : "";
         if (a.element.empty()) { for (char c : a.name) if (isalpha(c)) { a.element = std::string(1, c); break; } }
         const std::string chain = l.substr(21, 1), rid = l.substr(22, 5), rname = trim(l.substr(17, 3));
-        if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
-        if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
-        s.chains.back().back().atoms.push_back(a);
+        const char alt = l[16];
+        const double occ = l.size() >= 60 ? std::atof(l.substr(54, 6).c_str()) : 1.0;
+        if (chain != lastChain) { s.chains.emplace_back(); chosenAlt.emplace_back(); lastChain = chain; lastRes = ""; }
+        if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); chosenAlt.back().push_back({-1.0, ' '}); lastRes = rid; }
+        const size_t ci = s.chains.size() - 1, ri = s.chains.back().size() - 1;
+        if (alt != ' ') {
+            auto& best = chosenAlt[ci][ri];
+            if (best.second == ' ' || occ > best.first || (occ == best.first && alt < best.second))
+                best = {occ, alt};
+        }
+        raw.push_back({a, alt, occ, ci, ri});
+    }
+    for (const auto& r : raw) {
+        if (r.alt != ' ' && r.alt != chosenAlt[r.chainIdx][r.resIdx].second) continue;
+        s.chains[r.chainIdx][r.resIdx].atoms.push_back(r.atom);
     }
     return s;
 }

@@ -49,8 +49,8 @@ inline ViolationReport findViolations(const Structure& s) {
     }
     const int N = rs.size();
     auto dist = [](const double* a, const double* b, double eps) { double s = eps; for (int m = 0; m < 3; m++) s += (a[m] - b[m]) * (a[m] - b[m]); return std::sqrt(s); };
-    // between residues: the peptide bond and its two angles (all_atom.between_residue_bond_loss; the CA-C-N angle's
-    // tolerance is the C-N bond's standard deviation, as AlphaFold has it)
+    // between residues: the peptide bond and its two angles (all_atom.between_residue_bond_loss,
+    // google-deepmind/alphafold 8815b46 / 06a8da6)
     for (int i = 0; i + 1 < N; i++) {
         const R14 &a = rs[i], &b = rs[i + 1];
         if (b.index - a.index != 1) continue;
@@ -61,7 +61,7 @@ inline ViolationReport findViolations(const Structure& s) {
         const double cac = dist(a.x[1], a.x[2], 1e-6), nca = dist(b.x[0], b.x[1], 1e-6);
         double cca[3], cnv[3], ncav[3]; for (int m = 0; m < 3; m++) { cca[m] = (a.x[1][m] - a.x[2][m]) / cac; cnv[m] = (b.x[0][m] - a.x[2][m]) / cn; ncav[m] = (b.x[1][m] - b.x[0][m]) / nca; }
         const double c1 = cca[0] * cnv[0] + cca[1] * cnv[1] + cca[2] * cnv[2];
-        if (a.ex[1] && a.ex[2] && b.ex[0] && !(std::sqrt(1e-6 + (c1 - V.cacn[0]) * (c1 - V.cacn[0])) <= 12 * V.cn[2])) viol = true;
+        if (a.ex[1] && a.ex[2] && b.ex[0] && !(std::sqrt(1e-6 + (c1 - V.cacn[0]) * (c1 - V.cacn[0])) <= 12 * V.cacn[1])) viol = true;
         const double c2 = -(cnv[0] * ncav[0] + cnv[1] * ncav[1] + cnv[2] * ncav[2]);
         if (a.ex[2] && b.ex[0] && b.ex[1] && !(std::sqrt(1e-6 + (c2 - V.cnca[0]) * (c2 - V.cnca[0])) <= 12 * V.cnca[1])) viol = true;
         if (viol) out.perResidue[i] = out.perResidue[i + 1] = 1;
