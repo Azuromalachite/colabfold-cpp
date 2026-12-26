@@ -14,8 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
-#include <vector>
 
 namespace lf {
 namespace zstd {
@@ -86,31 +86,33 @@ inline std::string decompress(const std::string& in, const char* what = "input")
   void* ds = create();
   init(ds);
   std::string out;
-  std::vector<char> buf(1 << 20);
+  // Leave the buffer uninitialized. Both appends read only the zo.pos bytes written by step.
+  constexpr size_t chunk = 1u << 20;
+  std::unique_ptr<char[]> buf(new char[chunk]);
   In zi{in.data(), in.size(), 0};
   size_t lastRc = 0;
   while (zi.pos < zi.size) {
     const size_t before = zi.pos;
-    Out zo{buf.data(), buf.size(), 0};
+    Out zo{buf.get(), chunk, 0};
     lastRc = step(ds, &zo, &zi);
     if (isError(lastRc)) {
       fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
       exit(1);
     }
-    out.append(buf.data(), zo.pos);
+    out.append(buf.get(), zo.pos);
     // Stop only when neither input nor output moved; an empty frame advances zi.pos with zo.pos == 0.
     if (zi.pos == before && zo.pos == 0) break;
   }
   // Drain buffered output only while the last frame has not finished (an extra empty-input call after
   // rc == 0 asks for the next frame header and returns non-zero).
   for (In none{nullptr, 0, 0}; lastRc != 0;) {
-    Out zo{buf.data(), buf.size(), 0};
+    Out zo{buf.get(), chunk, 0};
     lastRc = step(ds, &zo, &none);
     if (isError(lastRc)) {
       fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
       exit(1);
     }
-    out.append(buf.data(), zo.pos);
+    out.append(buf.get(), zo.pos);
     if (zo.pos == 0) break;
   }
   release(ds);
@@ -131,26 +133,29 @@ inline void decompressFile(const std::string& path, const std::function<bool(con
   if (!f) { fprintf(stderr, "no %s\n", path.c_str()); exit(1); }
   void* ds = z.create();
   z.init(ds);
-  std::vector<char> in(1 << 20), out(1 << 20);
+  // The decoder reads only got bytes from fread. The sink reads only zo.pos bytes from step.
+  constexpr size_t chunk = 1u << 20;
+  std::unique_ptr<char[]> in(new char[chunk]);
+  std::unique_ptr<char[]> out(new char[chunk]);
   bool more = true, stalled = false;
   size_t got, lastRc = 0;
-  while (more && !stalled && (got = fread(in.data(), 1, in.size(), f)) > 0) {
-    In zi{in.data(), got, 0};
+  while (more && !stalled && (got = fread(in.get(), 1, chunk, f)) > 0) {
+    In zi{in.get(), got, 0};
     while (more && zi.pos < zi.size) {
       const size_t before = zi.pos;
-      Out zo{out.data(), out.size(), 0};
+      Out zo{out.get(), chunk, 0};
       lastRc = z.step(ds, &zo, &zi);
       if (z.isError(lastRc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(lastRc)); exit(1); }
-      if (zo.pos) more = sink(out.data(), zo.pos);
+      if (zo.pos) more = sink(out.get(), zo.pos);
       if (zi.pos == before && zo.pos == 0) { stalled = true; break; }
     }
   }
   // Drain buffered output only while the last frame has not finished.
   for (In none{nullptr, 0, 0}; more && !stalled && lastRc != 0;) {
-    Out zo{out.data(), out.size(), 0};
+    Out zo{out.get(), chunk, 0};
     lastRc = z.step(ds, &zo, &none);
     if (z.isError(lastRc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(lastRc)); exit(1); }
-    if (zo.pos) more = sink(out.data(), zo.pos);
+    if (zo.pos) more = sink(out.get(), zo.pos);
     if (zo.pos == 0) break;
   }
   z.release(ds);
