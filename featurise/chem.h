@@ -109,74 +109,119 @@ inline std::vector<std::vector<Step>> adjacency(const Graph& g) {
 }
 
 inline int elementIndex(const std::string& symbol) {   // ELEMENT_SYMBOLS.indexOf(symbol)
+  const size_t len = symbol.size();
+  if (len == 1) {
+    switch (symbol[0]) {
+      case 'H': return 0;  case 'B': return 4;  case 'C': return 5;  case 'N': return 6;
+      case 'O': return 7;  case 'F': return 8;  case 'P': return 14; case 'S': return 15;
+      case 'K': return 18; case 'V': return 22; case 'Y': return 38; case 'I': return 52;
+      case 'W': return 73; case 'U': return 91; default: break;
+    }
+  } else if (len == 2) {
+    if (symbol[0] == 'C' && symbol[1] == 'L') return 16;
+    if (symbol[0] == 'B' && symbol[1] == 'R') return 34;
+    if (symbol[0] == 'N' && symbol[1] == 'A') return 10;
+    if (symbol[0] == 'M' && symbol[1] == 'G') return 11;
+    if (symbol[0] == 'S' && symbol[1] == 'I') return 13;
+    if (symbol[0] == 'C' && symbol[1] == 'A') return 19;
+    if (symbol[0] == 'F' && symbol[1] == 'E') return 25;
+    if (symbol[0] == 'Z' && symbol[1] == 'N') return 29;
+    if (symbol[0] == 'S' && symbol[1] == 'E') return 33;
+  }
   const auto& s = elementSymbols();
   for (size_t i = 0; i < s.size(); ++i) if (s[i] == symbol) return (int)i;
   return -1;
 }
 
 // ---------------------------------------------------------------- kekulize.js
+inline int aromaticValenceOf(int element) {
+  switch (element) {
+    case 5: return 3;   // B
+    case 6: return 4;   // C
+    case 7: return 3;   // N
+    case 8: return 2;   // O
+    case 15: return 3;  // P
+    case 16: return 2;  // S
+    case 33: return 3;  // AS
+    case 34: return 2;  // SE
+    default: return -1;
+  }
+}
+
 inline void kekulize(Graph& g) {
-  static const std::map<std::string, int> AROMATIC_VALENCE = {{"B", 3}, {"C", 4}, {"N", 3}, {"O", 2}, {"P", 3}, {"S", 2}, {"SE", 2}, {"AS", 3}};
   std::vector<int> aromaticBonds;
+  aromaticBonds.reserve(g.bonds.size());
   for (size_t i = 0; i < g.bonds.size(); ++i) if (g.bonds[i].order == 1.5) aromaticBonds.push_back((int)i);
   if (aromaticBonds.empty()) return;
   for (int i : aromaticBonds) g.bonds[i].aromatic = true;
+  const size_t n = g.atoms.size();
   std::vector<int> inAromatic;                 // a Set, in insertion order
-  std::vector<char> seen(g.atoms.size(), 0);
+  inAromatic.reserve(std::min(n, aromaticBonds.size() * 2));
+  std::vector<uint8_t> seen(n, 0);
   for (int i : aromaticBonds)
     for (int a : {g.bonds[i].from, g.bonds[i].to}) if (!seen[a]) { seen[a] = 1; inAromatic.push_back(a); }
+  // Single O(B) pass for bond-order sums & aromatic neighbour counts
+  std::vector<double> usedOrder(n, 0.0);
+  std::vector<int> aroNbrs(n, 0);
+  for (const auto& b : g.bonds) {
+    if (b.order == 1.5) {
+      usedOrder[b.from] += 1.0; usedOrder[b.to] += 1.0;
+      ++aroNbrs[b.from]; ++aroNbrs[b.to];
+    } else {
+      usedOrder[b.from] += b.order; usedOrder[b.to] += b.order;
+    }
+  }
   std::vector<int> needsDouble;
+  needsDouble.reserve(inAromatic.size());
   for (int atom : inAromatic) {
     const Atom& info = g.atoms[atom];
-    auto v = AROMATIC_VALENCE.find(info.symbol);
-    if (v == AROMATIC_VALENCE.end()) continue;
-    double used = 0;
-    int aromaticNeighbours = 0;
-    for (auto& b : g.bonds) {
-      int other = b.from == atom ? b.to : b.to == atom ? b.from : -1;
-      if (other < 0) continue;
-      if (b.order == 1.5) { used += 1; ++aromaticNeighbours; }
-      else used += b.order;
-    }
-    used += info.hasHydrogens ? info.hydrogens : 0;
-    double target = v->second + (info.symbol == "B" ? -info.charge : info.charge);
-    if (used < target && aromaticNeighbours > 0) needsDouble.push_back(atom);
+    const int baseVal = aromaticValenceOf(info.element);
+    if (baseVal < 0) continue;
+    const double used = usedOrder[atom] + (info.hasHydrogens ? info.hydrogens : 0);
+    const double target = baseVal + (info.element == 5 ? -info.charge : info.charge);
+    if (used < target && aroNbrs[atom] > 0) needsDouble.push_back(atom);
   }
-  // perfectMatching
-  std::set<int> matched;
+  // perfectMatching with flat arrays (zero std::set / std::map allocations)
+  std::vector<uint8_t> matched(g.bonds.size(), 0);
   bool ok;
   if (needsDouble.empty()) ok = true;
   else if (needsDouble.size() % 2 == 1) ok = false;
   else {
-    std::map<int, std::vector<int>> options;
-    std::set<int> need(needsDouble.begin(), needsDouble.end());
-    for (int a : needsDouble) options[a];
+    std::vector<uint8_t> need(n, 0);
+    for (int a : needsDouble) need[a] = 1;
+    std::vector<std::vector<int>> options(n);
     for (int i : aromaticBonds) {
-      int f = g.bonds[i].from, t = g.bonds[i].to;
-      if (need.count(f) && need.count(t)) { options[f].push_back(i); options[t].push_back(i); }
+      const int f = g.bonds[i].from, t = g.bonds[i].to;
+      if (need[f] && need[t]) { options[f].push_back(i); options[t].push_back(i); }
     }
-    std::set<int> used;
-    std::function<bool()> search = [&]() -> bool {
-      int next = -1;
-      double fewest = INFINITY;
-      for (int atom : needsDouble) {
-        if (used.count(atom)) continue;
-        int open = 0;
-        for (int i : options[atom]) if (!used.count(g.bonds[i].from) && !used.count(g.bonds[i].to)) ++open;
-        if (open < fewest) { fewest = open; next = atom; }
+    std::vector<uint8_t> used(n, 0);
+    struct Matcher {
+      const std::vector<Bond>& bonds;
+      const std::vector<int>& needsDouble;
+      const std::vector<std::vector<int>>& options;
+      std::vector<uint8_t>& used;
+      std::vector<uint8_t>& matched;
+      bool search() {
+        int next = -1;
+        int fewest = INT32_MAX;
+        for (int atom : needsDouble) {
+          if (used[atom]) continue;
+          int open = 0;
+          for (int i : options[atom]) if (!used[bonds[i].from] && !used[bonds[i].to]) ++open;
+          if (open < fewest) { fewest = open; next = atom; if (fewest == 0) return false; }
+        }
+        if (next < 0) return true;
+        for (int i : options[next]) {
+          const int f = bonds[i].from, t = bonds[i].to;
+          if (used[f] || used[t]) continue;
+          used[f] = 1; used[t] = 1; matched[i] = 1;
+          if (search()) return true;
+          used[f] = 0; used[t] = 0; matched[i] = 0;
+        }
+        return false;
       }
-      if (next < 0) return true;
-      if (fewest == 0) return false;
-      for (int i : options[next]) {
-        int f = g.bonds[i].from, t = g.bonds[i].to;
-        if (used.count(f) || used.count(t)) continue;
-        used.insert(f); used.insert(t); matched.insert(i);
-        if (search()) return true;
-        used.erase(f); used.erase(t); matched.erase(i);
-      }
-      return false;
-    };
-    ok = search();
+    } matcher{g.bonds, needsDouble, options, used, matched};
+    ok = matcher.search();
   }
   if (!ok) {
     std::string symbols;
@@ -186,30 +231,45 @@ inline void kekulize(Graph& g) {
                              + " exactly one double bond. An aromatic atom written lower case must be able to take one, or be"
                                " written with its hydrogen in brackets (`[nH]`)");
   }
-  for (int i : aromaticBonds) g.bonds[i].order = matched.count(i) ? 2 : 1;
+  for (int i : aromaticBonds) g.bonds[i].order = matched[i] ? 2 : 1;
 }
 
 inline void delocalizeCharges(Graph& g) {
   const size_t n = g.atoms.size();
   std::vector<int> degree(n, 0);
+  for (const auto& b : g.bonds) { ++degree[b.from]; ++degree[b.to]; }
+  // Fast pre-check: count terminal unprotonated O/S atoms bonded to C/N/S/P centres
+  std::vector<uint8_t> termCnt(n, 0);
+  bool anyCentre = false;
+  for (const auto& b : g.bonds) {
+    auto checkEnd = [&](int c, int o) {
+      if (degree[o] != 1) return;
+      const int ce = g.atoms[c].element;
+      if (ce != 6 && ce != 7 && ce != 16 && ce != 15) return;
+      const Atom& oa = g.atoms[o];
+      if ((oa.element != 8 && oa.element != 16) || (oa.hasHydrogens && oa.hydrogens > 0)) return;
+      if (++termCnt[c] >= 2) anyCentre = true;
+    };
+    checkEnd(b.from, b.to);
+    checkEnd(b.to, b.from);
+  }
+  if (!anyCentre) return;
   std::vector<std::vector<int>> incident(n);
   for (size_t i = 0; i < g.bonds.size(); ++i) {
     const Bond& b = g.bonds[i];
-    ++degree[b.from]; ++degree[b.to];
-    incident[b.from].push_back((int)i);
-    incident[b.to].push_back((int)i);
+    if (termCnt[b.from] >= 2) incident[b.from].push_back((int)i);
+    if (termCnt[b.to] >= 2) incident[b.to].push_back((int)i);
   }
   for (int centre = 0; centre < (int)n; ++centre) {
-    const std::string& s = g.atoms[centre].symbol;
-    if (s != "C" && s != "N" && s != "S" && s != "P") continue;
+    if (termCnt[centre] < 2) continue;
     struct Arm { int index; double order; };
     std::vector<Arm> arms;
     for (int bi : incident[centre]) {
       const Bond& b = g.bonds[bi];
-      int other = b.from == centre ? b.to : b.from;
+      const int other = b.from == centre ? b.to : b.from;
       if (degree[other] != 1) continue;
-      if (g.atoms[other].symbol != "O" && g.atoms[other].symbol != "S") continue;
-      if (g.atoms[other].hasHydrogens && g.atoms[other].hydrogens > 0) continue;
+      const Atom& oa = g.atoms[other];
+      if ((oa.element != 8 && oa.element != 16) || (oa.hasHydrogens && oa.hydrogens > 0)) continue;
       arms.push_back({bi, b.order});
     }
     if (arms.size() < 2) continue;
@@ -218,7 +278,7 @@ inline void delocalizeCharges(Graph& g) {
     if (!hasDouble || !hasSingle) continue;
     double total = 0;
     for (auto& a : arms) total += a.order;
-    double mean = total / arms.size();
+    const double mean = total / arms.size();
     for (auto& a : arms) { g.bonds[a.index].hasGeometryOrder = true; g.bonds[a.index].geometryOrder = mean; }
   }
 }
@@ -240,6 +300,23 @@ inline std::vector<int> rdkitBondOrder(const std::vector<Bond>& bonds) {
 inline void rdkitCleanUp(Graph& g) {
   auto& atoms = g.atoms;
   auto& bonds = g.bonds;
+  // Fast O(N+B) pre-check: skip bond reordering & adjacency allocation when no atom qualifies
+  {
+    const size_t n = atoms.size();
+    std::vector<double> accum(n, 0.0);
+    for (const auto& b : bonds) { accum[b.from] += b.order; accum[b.to] += b.order; }
+    bool any = false;
+    for (size_t i = 0; i < n; ++i) {
+      const Atom& a = atoms[i];
+      if (a.charge != 0) continue;
+      const int el = a.element;
+      if (el != 7 && el != 15 && el != 17 && el != 35 && el != 53) continue;
+      const double raw = accum[i] + (a.hasHydrogens ? a.hydrogens : 0);
+      const double v = std::floor(raw) == raw ? raw : std::ceil(raw);
+      if ((el == 7 || el == 15) ? (v == 5) : (v == 7 || v == 5 || v == 3)) { any = true; break; }
+    }
+    if (!any) return;
+  }
   std::vector<int> order = rdkitBondOrder(bonds);
   std::vector<std::vector<int>> around(atoms.size());
   for (int index : order) { around[bonds[index].from].push_back(index); around[bonds[index].to].push_back(index); }
@@ -306,10 +383,20 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
   std::string smiles = trimWs(text);
   if (smiles.empty()) throw std::runtime_error("an empty SMILES");
   if (smiles.find('>') != std::string::npos) throw std::runtime_error("reaction SMILES (`>`) is not a ligand");
-  static const std::map<char, double> BOND_SYMBOLS = {{'-', 1}, {'=', 2}, {'#', 3}, {'$', 4}, {':', 1.5}, {'/', 1}, {'\\', 1}};
-  static const std::set<std::string> ORGANIC = {"B", "C", "N", "O", "P", "S", "F", "CL", "BR", "I"};
-  static const std::string AROMATIC_ORGANIC = "bcnops";
+  auto bondSymbolOrder = [](char c) -> double {
+    switch (c) {
+      case '-': case '/': case '\\': return 1.0;
+      case '=': return 2.0;
+      case '#': return 3.0;
+      case '$': return 4.0;
+      case ':': return 1.5;
+      default: return 0.0;
+    }
+  };
   Graph g;
+  g.atoms.reserve(smiles.size());
+  g.bonds.reserve(smiles.size());
+  g.writtenNeighbours.reserve(smiles.size());
   struct Open { std::string label; int atom; char symbol; size_t slot; };
   std::vector<Open> openRings;       // a Map, in insertion order
   std::vector<int> branches;
@@ -322,9 +409,12 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
   auto isDirection = [](char s) { return s == '/' || s == '\\'; };
   auto addBond = [&](int from, int to, double order, char direction, bool ring) {
     if (from == to) fail("an atom bonded to itself");
-    for (auto& b : g.bonds)
+    for (int bi : g.writtenNeighbours[from]) {
+      if (bi < 0) continue;
+      const Bond& b = g.bonds[bi];
       if ((b.from == from && b.to == to) || (b.from == to && b.to == from))
         fail("atoms " + std::to_string(from) + " and " + std::to_string(to) + " are bonded twice");
+    }
     Bond b{from, to, order};
     b.direction = direction;
     b.ring = ring;
@@ -337,16 +427,34 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
     a.hasHydrogens = hasH; a.hydrogens = hydrogens; a.chirality = chirality; a.mapClass = mapClass; a.bracket = bracket;
     return a;
   };
+  auto makeOrganic = [](const char* sym, int elem, bool aromatic) -> Atom {
+    Atom a;
+    a.symbol = sym; a.element = elem; a.aromatic = aromatic;
+    return a;
+  };
   auto readAtom = [&](size_t start, size_t& next) -> Atom {
-    if (smiles[start] != '[') {
-      for (const char* two : {"Cl", "Br"})
-        if (smiles.compare(start, 2, two) == 0) { next = start + 2; return makeAtom(upper(two), false, 0, 0, false, 0, 0, 0, false); }
-      char one = smiles[start];
-      std::string up(1, (char)std::toupper((unsigned char)one));
-      if (ORGANIC.count(up) && std::string(1, one) == up) { next = start + 1; return makeAtom(up, false, 0, 0, false, 0, 0, 0, false); }
-      if (AROMATIC_ORGANIC.find(one) != std::string::npos) { next = start + 1; return makeAtom(up, true, 0, 0, false, 0, 0, 0, false); }
-      if (one == '*') fail("`*` (any atom) has no element and cannot be folded");
-      fail("\"" + std::string(1, one) + "\" is not an organic-subset atom; bracket it");
+    const char one = smiles[start];
+    if (one != '[') {
+      if (one == 'C' && start + 1 < smiles.size() && smiles[start + 1] == 'l') { next = start + 2; return makeOrganic("CL", 17, false); }
+      if (one == 'B' && start + 1 < smiles.size() && smiles[start + 1] == 'r') { next = start + 2; return makeOrganic("BR", 35, false); }
+      switch (one) {
+        case 'C': next = start + 1; return makeOrganic("C", 6, false);
+        case 'N': next = start + 1; return makeOrganic("N", 7, false);
+        case 'O': next = start + 1; return makeOrganic("O", 8, false);
+        case 'S': next = start + 1; return makeOrganic("S", 16, false);
+        case 'F': next = start + 1; return makeOrganic("F", 9, false);
+        case 'P': next = start + 1; return makeOrganic("P", 15, false);
+        case 'B': next = start + 1; return makeOrganic("B", 5, false);
+        case 'I': next = start + 1; return makeOrganic("I", 53, false);
+        case 'c': next = start + 1; return makeOrganic("C", 6, true);
+        case 'n': next = start + 1; return makeOrganic("N", 7, true);
+        case 'o': next = start + 1; return makeOrganic("O", 8, true);
+        case 's': next = start + 1; return makeOrganic("S", 16, true);
+        case 'p': next = start + 1; return makeOrganic("P", 15, true);
+        case 'b': next = start + 1; return makeOrganic("B", 5, true);
+        case '*': fail("`*` (any atom) has no element and cannot be folded");
+        default: fail("\"" + std::string(1, one) + "\" is not an organic-subset atom; bracket it");
+      }
     }
     size_t close = smiles.find(']', start);
     if (close == std::string::npos) fail("a `[` with no `]`");
@@ -452,7 +560,7 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
       continue;
     }
     if (c == '.') { previous = -1; pending = 0; ++position; continue; }
-    if (BOND_SYMBOLS.count(c)) {
+    if (bondSymbolOrder(c) != 0.0) {
       if (pending != 0) fail("two bond symbols in a row");
       pending = c;
       ++position;
@@ -490,7 +598,7 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
         symbol = o.symbol;
       }
       bool bothAromatic = g.atoms[o.atom].aromatic && g.atoms[previous].aromatic;
-      double order = symbol == 0 ? (bothAromatic ? 1.5 : 1) : BOND_SYMBOLS.at(symbol);
+      double order = symbol == 0 ? (bothAromatic ? 1.5 : 1) : bondSymbolOrder(symbol);
       char direction = isDirection(o.symbol) ? o.symbol : (isDirection(here) ? (here == '/' ? '\\' : '/') : 0);
       addBond(o.atom, previous, order, direction, true);
       int created = (int)g.bonds.size() - 1;
@@ -511,7 +619,7 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
     g.writtenNeighbours.emplace_back();
     if (previous >= 0) {
       bool bothAromatic = g.atoms[previous].aromatic && atom.aromatic;
-      double order = pending == 0 ? (bothAromatic ? 1.5 : 1) : BOND_SYMBOLS.at(pending);
+      double order = pending == 0 ? (bothAromatic ? 1.5 : 1) : bondSymbolOrder(pending);
       addBond(previous, index, order, isDirection(pending) ? pending : 0, false);
       g.writtenNeighbours[previous].push_back((int)g.bonds.size() - 1);
       g.writtenNeighbours[index].push_back((int)g.bonds.size() - 1);
@@ -539,7 +647,9 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
     }
   }
   // mergeExplicitHydrogens: a [H] with one non-hydrogen neighbour folds into its count
-  {
+  bool hasExplicitH = false;
+  for (const auto& a : g.atoms) if (a.element == 1) { hasExplicitH = true; break; }
+  if (hasExplicitH) {
     auto lists = adjacency(g);
     std::vector<char> drop(g.atoms.size(), 0);
     bool any = false;
@@ -596,40 +706,51 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
   kekulize(g);
   // fillImplicitHydrogens
   {
-    static const std::map<std::string, std::vector<int>> IMPLICIT = {{"B", {3}}, {"C", {4}}, {"N", {3, 5}}, {"O", {2}}, {"P", {3, 5}},
-      {"S", {2, 4, 6}}, {"F", {1}}, {"CL", {1}}, {"BR", {1}}, {"I", {1}}};
-    std::vector<double> order(g.atoms.size(), 0);
-    for (auto& b : g.bonds) { order[b.from] += b.order; order[b.to] += b.order; }
+    std::vector<double> order(g.atoms.size(), 0.0);
+    for (const auto& b : g.bonds) { order[b.from] += b.order; order[b.to] += b.order; }
     for (size_t i = 0; i < g.atoms.size(); ++i) {
       Atom& a = g.atoms[i];
       if (a.bracket) continue;       // (an unbracketed atom is filled up beyond any [H] merged into it)
       a.hasHydrogens = true;
-      auto v = IMPLICIT.find(a.symbol);
-      if (v == IMPLICIT.end()) { a.hydrogens = 0; continue; }
-      double used = std::ceil(order[i] - 1e-9) + a.hydrogens;
-      int shift = a.symbol == "B" ? -a.charge : a.charge;
+      int vals[3];
+      int nvals = 0;
+      switch (a.element) {
+        case 5: vals[0] = 3; nvals = 1; break;                                   // B
+        case 6: vals[0] = 4; nvals = 1; break;                                   // C
+        case 7: case 15: vals[0] = 3; vals[1] = 5; nvals = 2; break;             // N, P
+        case 8: vals[0] = 2; nvals = 1; break;                                   // O
+        case 16: vals[0] = 2; vals[1] = 4; vals[2] = 6; nvals = 3; break;        // S
+        case 9: case 17: case 35: case 53: vals[0] = 1; nvals = 1; break;        // F, CL, BR, I
+        default: a.hydrogens = 0; continue;
+      }
+      const double used = std::ceil(order[i] - 1e-9) + a.hydrogens;
+      const int shift = a.element == 5 ? -a.charge : a.charge;
       int target = INT32_MIN;
-      for (int valence : v->second) if (valence + shift >= used) { target = valence; break; }
+      for (int k = 0; k < nvals; ++k) if (vals[k] + shift >= used) { target = vals[k]; break; }
       a.hydrogens += target == INT32_MIN ? 0 : (int)jmax(0, target + shift - used);
     }
   }
   delocalizeCharges(g);
-  // fragmentsOf
+  // fragmentsOf (union-find + first-seen component numbering, zero per-atom adjacency vectors)
   {
-    int n = (int)g.atoms.size();
+    const int n = (int)g.atoms.size();
+    std::vector<int> parent(n);
+    for (int i = 0; i < n; ++i) parent[i] = i;
+    auto findRoot = [&](int x) {
+      while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+      return x;
+    };
+    for (const auto& b : g.bonds) {
+      const int ra = findRoot(b.from), rb = findRoot(b.to);
+      if (ra != rb) parent[rb] = ra;
+    }
     g.components.assign(n, -1);
-    std::vector<std::vector<int>> nb(n);
-    for (auto& b : g.bonds) { nb[b.from].push_back(b.to); nb[b.to].push_back(b.from); }
+    std::vector<int> rootComp(n, -1);
     int next = 0;
-    for (int start = 0; start < n; ++start) {
-      if (g.components[start] >= 0) continue;
-      std::vector<int> stack = {start};
-      g.components[start] = next;
-      while (!stack.empty()) {
-        int atom = stack.back(); stack.pop_back();
-        for (int o : nb[atom]) if (g.components[o] < 0) { g.components[o] = next; stack.push_back(o); }
-      }
-      ++next;
+    for (int i = 0; i < n; ++i) {
+      const int r = findRoot(i);
+      if (rootComp[r] < 0) rootComp[r] = next++;
+      g.components[i] = rootComp[r];
     }
   }
   return g;
@@ -637,12 +758,34 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
 
 // ---------------------------------------------------------------- rings.js (a BigInt bond vector as words)
 struct Bits {
+  uint64_t s[2] = {0, 0};
+  uint32_t nw = 0;
   std::vector<uint64_t> w;
-  explicit Bits(size_t bits = 0) : w((bits + 63) / 64, 0) {}
-  void set(size_t i) { w[i / 64] |= 1ull << (i % 64); }
-  bool zero() const { for (auto x : w) if (x) return false; return true; }
-  Bits operator^(const Bits& o) const { Bits r = *this; for (size_t i = 0; i < w.size(); ++i) r.w[i] ^= o.w[i]; return r; }
+  explicit Bits(size_t bits = 0) : nw((uint32_t)((bits + 63) / 64)) {
+    if (nw > 2) w.assign(nw, 0);
+  }
+  void set(size_t i) {
+    const size_t wi = i >> 6;
+    const uint64_t bit = 1ull << (i & 63);
+    if (nw <= 2) s[wi] |= bit;
+    else w[wi] |= bit;
+  }
+  bool zero() const {
+    if (nw <= 2) return (s[0] | s[1]) == 0;
+    for (auto x : w) if (x) return false;
+    return true;
+  }
+  Bits operator^(const Bits& o) const {
+    Bits r = *this;
+    if (nw <= 2) { r.s[0] ^= o.s[0]; r.s[1] ^= o.s[1]; }
+    else for (size_t i = 0; i < w.size(); ++i) r.w[i] ^= o.w[i];
+    return r;
+  }
   bool operator<(const Bits& o) const {
+    if (nw <= 2) {
+      if (s[1] != o.s[1]) return s[1] < o.s[1];
+      return s[0] < o.s[0];
+    }
     for (size_t i = w.size(); i-- > 0;) if (w[i] != o.w[i]) return w[i] < o.w[i];
     return false;
   }
@@ -652,32 +795,45 @@ struct Bits {
 inline std::vector<std::vector<int>> smallestRings(const Graph& g) {
   const int n = (int)g.atoms.size(), m = (int)g.bonds.size();
   if (n < 3 || m < 3) return {};
-  auto lists = adjacency(g);
+  // Flat CSR adjacency (2 allocations instead of n per-atom vectors)
+  struct AdjEdge { int atom; int bond; };
+  std::vector<int> adjOff(n + 1, 0);
+  for (int i = 0; i < m; ++i) { ++adjOff[g.bonds[i].from + 1]; ++adjOff[g.bonds[i].to + 1]; }
+  for (int i = 0; i < n; ++i) adjOff[i + 1] += adjOff[i];
+  std::vector<AdjEdge> adjData((size_t)adjOff[n]);
+  {
+    std::vector<int> cur(adjOff.begin(), adjOff.begin() + n);
+    for (int i = 0; i < m; ++i) {
+      const int u = g.bonds[i].from, v = g.bonds[i].to;
+      adjData[cur[u]++] = {v, i};
+      adjData[cur[v]++] = {u, i};
+    }
+  }
   // Every simple cycle of length >= 3 lies strictly inside one biconnected component (block) of >= 3 edges.
   // Iterative Tarjan finds all cyclic blocks in O(V + E) with O(1) call-stack depth; trees/acyclic chains exit here.
   std::vector<int> disc(n, 0), low(n, 0), bondBlock(m, -1);
-  std::vector<std::vector<int>> blockBonds, atomBlocks(n);
+  std::vector<std::vector<int>> blockBonds;
   std::vector<int> edgeStack;
   edgeStack.reserve(m);
-  struct TarjanFrame { int u, parentBond; size_t idx; };
+  struct TarjanFrame { int u, parentBond, idx; };
   std::vector<TarjanFrame> dfs;
   dfs.reserve(n);
   int timer = 0;
   for (int start = 0; start < n; ++start) {
     if (disc[start] != 0) continue;
     disc[start] = low[start] = ++timer;
-    dfs.push_back({start, -1, 0});
+    dfs.push_back({start, -1, adjOff[start]});
     while (!dfs.empty()) {
       auto& f = dfs.back();
       const int u = f.u;
-      if (f.idx < lists[u].size()) {
-        const Step st = lists[u][f.idx++];
+      if (f.idx < adjOff[u + 1]) {
+        const AdjEdge st = adjData[f.idx++];
         if (st.bond == f.parentBond) continue;
         const int v = st.atom;
         if (disc[v] == 0) {
           edgeStack.push_back(st.bond);
           disc[v] = low[v] = ++timer;
-          dfs.push_back({v, st.bond, 0});
+          dfs.push_back({v, st.bond, adjOff[v]});
         } else if (disc[v] < disc[u]) {
           edgeStack.push_back(st.bond);
           if (disc[v] < low[u]) low[u] = disc[v];
@@ -709,24 +865,63 @@ inline std::vector<std::vector<int>> smallestRings(const Graph& g) {
   }
   const int numBlocks = (int)blockBonds.size();
   if (numBlocks == 0) return {};
+  // Flat per-atom block membership (most ring atoms belong to 1 block)
+  std::vector<int> firstBlock(n, -1);
+  std::vector<std::vector<int>> extraBlocks;
   for (int bid = 0; bid < numBlocks; ++bid) {
     for (int e : blockBonds[bid]) {
-      const int u = g.bonds[e].from, v = g.bonds[e].to;
-      if (atomBlocks[u].empty() || atomBlocks[u].back() != bid) atomBlocks[u].push_back(bid);
-      if (atomBlocks[v].empty() || atomBlocks[v].back() != bid) atomBlocks[v].push_back(bid);
+      for (int u : {g.bonds[e].from, g.bonds[e].to}) {
+        if (firstBlock[u] < 0) firstBlock[u] = bid;
+        else if (firstBlock[u] != bid) {
+          if (extraBlocks.empty()) extraBlocks.resize(n);
+          auto& eb = extraBlocks[u];
+          if (eb.empty() || eb.back() != bid) eb.push_back(bid);
+        }
+      }
     }
   }
 
-  struct Candidate { std::vector<int> atoms; std::vector<int> sorted; Bits vector; };
+  struct Candidate { std::vector<int> atoms; std::vector<int> sorted; Bits vector; uint64_t hash; };
   std::vector<Candidate> candidates;
-  std::set<std::vector<int>> found;
+  candidates.reserve((size_t)numBlocks * 4);
+  // Open-addressed hash table over candidate indices (avoids std::set<std::vector<int>> copies & tree nodes)
+  std::vector<int> ht(64, -1);
+  auto hashSorted = [](const std::vector<int>& v) -> uint64_t {
+    uint64_t h = (uint64_t)v.size() * 0x9e3779b97f4a7c15ULL;
+    for (int x : v) h ^= (uint64_t)x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  };
+  auto insertUnique = [&](uint64_t h, const std::vector<int>& sorted) -> bool {
+    if ((candidates.size() + 1) * 2 >= ht.size()) {
+      std::vector<int> nht(ht.size() * 2, -1);
+      const size_t mask = nht.size() - 1;
+      for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        size_t pos = (size_t)candidates[ci].hash & mask;
+        while (nht[pos] >= 0) pos = (pos + 1) & mask;
+        nht[pos] = (int)ci;
+      }
+      ht.swap(nht);
+    }
+    const size_t mask = ht.size() - 1;
+    size_t pos = (size_t)h & mask;
+    while (ht[pos] >= 0) {
+      const Candidate& c = candidates[ht[pos]];
+      if (c.hash == h && c.sorted == sorted) return false;
+      pos = (pos + 1) & mask;
+    }
+    ht[pos] = (int)candidates.size();
+    return true;
+  };
   std::vector<int> prev(n, -2), prevBond(n, -1), depth(n, -1), branchId(n, -1);
   std::vector<int> queue, blockMark(numBlocks, 0), rootBonds, rightPath;
   queue.reserve(n);
   for (int root = 0; root < n; ++root) {
-    if (atomBlocks[root].empty()) continue;
+    const int fb = firstBlock[root];
+    if (fb < 0) continue;
+    const bool hasExtra = !extraBlocks.empty() && !extraBlocks[root].empty();
     const int mark = root + 1;
-    for (int bid : atomBlocks[root]) blockMark[bid] = mark;
+    blockMark[fb] = mark;
+    if (hasExtra) for (int bid : extraBlocks[root]) blockMark[bid] = mark;
     prev[root] = -1;
     depth[root] = 0;
     branchId[root] = -1;
@@ -734,7 +929,8 @@ inline std::vector<std::vector<int>> smallestRings(const Graph& g) {
     for (size_t head = 0; head < queue.size(); ++head) {
       const int atom = queue[head];
       const int nextDepth = depth[atom] + 1;
-      for (const auto& s : lists[atom]) {
+      for (int ei = adjOff[atom], ee = adjOff[atom + 1]; ei < ee; ++ei) {
+        const AdjEdge s = adjData[ei];
         const int bb = bondBlock[s.bond];
         if (bb < 0 || blockMark[bb] != mark) continue;
         if (depth[s.atom] >= 0) continue;
@@ -745,10 +941,10 @@ inline std::vector<std::vector<int>> smallestRings(const Graph& g) {
         queue.push_back(s.atom);
       }
     }
-    const std::vector<int>* checkBonds = &blockBonds[atomBlocks[root][0]];
-    if (atomBlocks[root].size() > 1) {
-      rootBonds.clear();
-      for (int bid : atomBlocks[root])
+    const std::vector<int>* checkBonds = &blockBonds[fb];
+    if (hasExtra) {
+      rootBonds = blockBonds[fb];
+      for (int bid : extraBlocks[root])
         rootBonds.insert(rootBonds.end(), blockBonds[bid].begin(), blockBonds[bid].end());
       std::sort(rootBonds.begin(), rootBonds.end());
       checkBonds = &rootBonds;
@@ -777,8 +973,9 @@ inline std::vector<std::vector<int>> smallestRings(const Graph& g) {
       for (size_t k = rightPath.size(); k-- > 0;) atoms.push_back(rightPath[k]);
       std::vector<int> sorted = atoms;
       std::sort(sorted.begin(), sorted.end());
-      if (!found.insert(sorted).second) continue;
-      candidates.push_back({std::move(atoms), std::move(sorted), std::move(vec)});
+      const uint64_t h = hashSorted(sorted);
+      if (!insertUnique(h, sorted)) continue;
+      candidates.push_back({std::move(atoms), std::move(sorted), std::move(vec), h});
     }
     for (int x : queue) {
       prev[x] = -2;
@@ -790,9 +987,22 @@ inline std::vector<std::vector<int>> smallestRings(const Graph& g) {
   }
   std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.atoms.size() < b.atoms.size(); });
   int fragments = 0;
-  {
-    std::set<int> labels(g.components.begin(), g.components.end());
-    fragments = g.components.empty() ? (n > 0 ? 1 : 0) : (int)labels.size();
+  if (g.components.empty()) {
+    fragments = n > 0 ? 1 : 0;
+  } else {
+    int maxC = -1;
+    bool nonNeg = true;
+    for (int c : g.components) {
+      if (c < 0) { nonNeg = false; break; }
+      if (c > maxC) maxC = c;
+    }
+    if (nonNeg && maxC >= 0 && maxC < n) {
+      std::vector<uint8_t> seenC((size_t)maxC + 1, 0);
+      for (int c : g.components) if (!seenC[c]) { seenC[c] = 1; ++fragments; }
+    } else {
+      std::set<int> labels(g.components.begin(), g.components.end());
+      fragments = (int)labels.size();
+    }
   }
   int rank = m - n + fragments;
   struct Row { Bits vector; size_t size; };
