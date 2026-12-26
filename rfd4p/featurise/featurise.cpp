@@ -24,15 +24,20 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifndef _WIN32
+#include <sys/types.h>
+#endif
 
 #include "../../featurise/json.h"
 #include "../../featurise/jsmath.h"
@@ -242,6 +247,22 @@ inline Weights readBlobWeights(const string& dir, const std::set<string>& wanted
   return w;
 }
 
+// Portable 64-bit binary seek: `fseek` takes a 32-bit `long` on Windows LLP64 (and 32-bit POSIX),
+// silently truncating or negating byte offsets >= 2 GiB (element offset >= 536870912).
+inline int seekFile64(FILE* fp, int64_t byteOffset) {
+  if (byteOffset < 0) return -1;
+#ifdef _WIN32
+  return _fseeki64(fp, byteOffset, SEEK_SET);
+#else
+  if (static_cast<uint64_t>(byteOffset) >
+      static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+    errno = EOVERFLOW;
+    return -1;
+  }
+  return fseeko(fp, static_cast<off_t>(byteOffset), SEEK_SET);
+#endif
+}
+
 inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
   Weights w;
   FILE* idx = fopen((dir + "/model.idx").c_str(), "r");
@@ -257,7 +278,9 @@ inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
   while (fgets(line, sizeof line, idx)) {
     if (sscanf(line, "%7s %511s %lld %lld", kind, name, &off, &len) != 4) continue;
     if (kind[0] != 't' || !wanted.count(name)) continue;
-    if (off < 0 || len < 0 || off > (long long)(INT64_MAX / 4) || (size_t)len > 200000000) {
+    if (off < 0 || len < 0 || len > 200000000LL ||
+        off > (long long)(INT64_MAX / 4) - len ||
+        (size_t)len > std::numeric_limits<size_t>::max() - total) {
       fprintf(stderr, "invalid weight entry %s in %s/model.idx\n", name, dir.c_str());
       fclose(idx);
       exit(1);
@@ -271,13 +294,16 @@ inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
   if (!bin) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); exit(1); }
   size_t at = 0;
   for (const auto& [n, where] : keep) {
-    if (fseek(bin, where.first * 4, SEEK_SET) != 0 ||
-        fread(w.blob.data() + at, 4, (size_t)where.second, bin) != (size_t)where.second) {
+    const int64_t byteOffset = static_cast<int64_t>(where.first) * 4;
+    const size_t count = static_cast<size_t>(where.second);
+    if (seekFile64(bin, byteOffset) != 0 ||
+        (count > 0 && fread(w.blob.data() + at, 4, count, bin) != count)) {
       fprintf(stderr, "%s runs past %s/model.bin\n", n.c_str(), dir.c_str());
+      fclose(bin);
       exit(1);
     }
-    w.index[n] = {at, (size_t)where.second};
-    at += (size_t)where.second;
+    w.index[n] = {at, count};
+    at += count;
   }
   fclose(bin);
   return w;
