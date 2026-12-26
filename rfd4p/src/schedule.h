@@ -110,6 +110,10 @@ inline std::vector<double> baseSchedule(const std::string& mode, int nsteps, dou
     for (int i = 0; i <= nsteps; ++i) t[i] -= mn - eps;
     mx = t[0];
     for (double v : t) mx = std::max(mx, v);
+    if (!(mx > 0.0) || !std::isfinite(mx)) {
+      fprintf(stderr, "log schedule degenerate with p=%g\n", p);
+      exit(1);
+    }
     for (int i = 0; i <= nsteps; ++i) t[i] /= mx;
     return t;
   }
@@ -182,6 +186,10 @@ inline void validateSampler(const SamplerCfg& c) {
       fprintf(stderr, "Schedule/gt power p must be finite\n");
       exit(1);
     }
+    if ((m.schedule.mode == "power" || m.schedule.mode == "log") && !(m.schedule.p > 0.0)) {
+      fprintf(stderr, "Schedule power p must be > 0 for mode %s, got %g\n", m.schedule.mode.c_str(), m.schedule.p);
+      exit(1);
+    }
     if (m.schedule.tailSteps && m.schedule.tailMult < 2) {
       fprintf(stderr, "tail_step_multiplier must be an integer >= 2\n");
       exit(1);
@@ -223,6 +231,10 @@ inline std::vector<double> baseScheduleFull(const std::string& mode, int nsteps,
     for (int i = 0; i <= nsteps; ++i) t[i] -= mn;
     mx = t[0];
     for (double v : t) mx = std::max(mx, v);
+    if (!(mx > 0.0) || !std::isfinite(mx)) {
+      fprintf(stderr, "log schedule degenerate with p=%g\n", p);
+      exit(1);
+    }
     for (int i = 0; i <= nsteps; ++i) t[i] /= mx;
     return t;
   }
@@ -442,10 +454,14 @@ inline PartialT resolvePartialT(const PartialRequest& r, int nsteps, const Sampl
  */
 inline Schedule partialSchedule(int which, double partialT, int nsteps, int fullNsteps,
                                 const SamplerCfg& cfg = defaultSampler()) {
+  if (nsteps < 1) {
+    fprintf(stderr, "partial step count must be >= 1, got %d\n", nsteps);
+    exit(1);
+  }
   struct { const ModalityCfg& c; const char* name; Schedule build(int k) const { return buildSchedule(c, k); } } m{
       cfg.m[which], modalityName(which)};
   if (fullNsteps > 0) {
-    if (nsteps < 1 || nsteps > fullNsteps) {
+    if (nsteps > fullNsteps) {
       fprintf(stderr, "partial step count must be in [1, %d], got %d\n", fullNsteps, nsteps);
       exit(1);
     }
@@ -463,14 +479,25 @@ inline Schedule partialSchedule(int which, double partialT, int nsteps, int full
   // 🔴 THE DENSE SEARCH IS WHAT SETS THE EXPANDED STEP COUNT, and it is not `nsteps / fraction`:
   // the schedules are non-linear, so how many of a dense schedule's points lie above the
   // corruption time is the only thing that says how long a schedule has `nsteps` of them there.
-  const int dense = std::max(nsteps * 100, 1000);
+  constexpr int64_t MAX_SCHEDULE_STEPS = 10000000;
+  const int64_t dense64 = std::max<int64_t>((int64_t)nsteps * 100, 1000);
+  if (dense64 > MAX_SCHEDULE_STEPS) {
+    fprintf(stderr, "%s: partial schedule dense grid exceeds %lld steps\n", m.name, (long long)MAX_SCHEDULE_STEPS);
+    exit(1);
+  }
+  const int dense = (int)dense64;
   const Schedule d = m.build(dense);
   int iStart = dense;
   for (int i = 0; i <= dense; ++i) {
     if ((float)d.ts[i] >= partialT - 1e-6) { iStart = i; break; }
   }
   const int above = std::max(dense - iStart, 1);
-  const int expanded = pyRound((double)nsteps * dense / above);
+  const double expandedD = (double)nsteps * (double)dense / (double)above;
+  if (!std::isfinite(expandedD) || expandedD < (double)nsteps || expandedD > (double)MAX_SCHEDULE_STEPS) {
+    fprintf(stderr, "%s: expanded partial schedule (%g steps) out of bounds\n", m.name, expandedD);
+    exit(1);
+  }
+  const int expanded = pyRound(expandedD);
   const Schedule full = m.build(expanded);
   Schedule out;
   out.step = full.step;
