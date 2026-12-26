@@ -153,6 +153,7 @@ inline std::string describeEnd(const ResolvedEnd& e) {
   return "[" + std::to_string(e.asym) + ", " + std::to_string(e.residue) + (e.hasAtom ? ", " + e.atom : "") + "]";
 }
 inline std::vector<int> boltzTokens(const ConstraintTokens& t, const ResolvedEnd& end, const std::string& where) {
+  if (end.asym < 0) throw std::runtime_error(where + " " + describeEnd(end) + " names no token of the input");
   bool ligand = end.asym >= t.polymerChains, hasAtom = end.hasAtom && !end.atom.empty();
   if (ligand && !hasAtom) throw std::runtime_error(where + " " + describeEnd(end) + ": a ligand token is named by its atom");
   if (!ligand && hasAtom)
@@ -166,6 +167,7 @@ inline std::vector<int> boltzTokens(const ConstraintTokens& t, const ResolvedEnd
   return hit;
 }
 inline std::vector<int> binderTokens(const ConstraintTokens& t, int binder, const std::string& where) {
+  if (binder < 0) throw std::runtime_error(where + ": binder chain " + std::to_string(binder) + " has no token");
   std::vector<int> out;
   for (int i = 0; i < t.tokens; ++i) if (t.asym[i] == binder) out.push_back(i);
   if (out.empty()) throw std::runtime_error(where + ": binder chain " + std::to_string(binder) + " has no token");
@@ -204,7 +206,7 @@ inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector
   auto residue = [&](const ResolvedEnd& end, const std::string& where) {
     if (end.hasAtom && !end.atom.empty())
       throw std::runtime_error(where + " " + describeEnd(end) + ": chai1 conditions residues, not atoms");
-    if (end.asym >= t.polymerChains || (end.asym < (int)t.chainKinds.size() && t.chainKinds[end.asym] != "protein"))
+    if (end.asym < 0 || end.asym >= t.polymerChains || end.asym >= (int)t.chains.size() || (end.asym < (int)t.chainKinds.size() && t.chainKinds[end.asym] != "protein"))
       throw std::runtime_error(where + " " + describeEnd(end) + ": chai1 restrains protein residues only (a ligand only as a binder)");
     const std::string& seq = t.chains[end.asym];
     if (end.residue < 1 || end.residue > (int)seq.size() || letters.find(seq[end.residue - 1]) == std::string::npos)
