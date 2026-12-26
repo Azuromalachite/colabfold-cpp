@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,44 +20,117 @@
 #include "featurise.h"
 #include "jsnum.h"
 
-#ifndef LF_ENTRIES_X86_AVX2
-#if defined(__x86_64__) && !defined(__CUDACC__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#if defined(__CUDACC__)
+#undef LF_ENTRIES_X86_AVX2
+#define LF_ENTRIES_X86_AVX2 0
+#elif !defined(LF_ENTRIES_X86_AVX2)
+#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_ENTRIES_X86_AVX2 1
 #else
 #define LF_ENTRIES_X86_AVX2 0
 #endif
 #endif
-#if LF_ENTRIES_X86_AVX2
+#if LF_ENTRIES_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
 
 namespace lf {
 
+// 64-byte-aligned, zero-init-free RAII word buffer for large flat tensors handed directly to Entries.
+// Avoids std::vector's single-threaded zero-fill pass before parallel full-buffer writes and enables
+// 32-byte-aligned AVX2 non-temporal streaming stores.
+struct RawWords {
+  static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(uint32_t) == 4,
+                "RawWords requires 32-bit int, float, and uint32_t");
+  static constexpr size_t ALIGN = 64;
+  void* ptr = nullptr;
+  size_t count = 0;
+
+  RawWords() noexcept = default;
+  explicit RawWords(size_t n) { allocate(n); }
+  ~RawWords() noexcept { reset(); }
+  RawWords(RawWords&& o) noexcept : ptr(o.ptr), count(o.count) { o.ptr = nullptr; o.count = 0; }
+  RawWords& operator=(RawWords&& o) noexcept {
+    if (this != &o) { reset(); ptr = o.ptr; count = o.count; o.ptr = nullptr; o.count = 0; }
+    return *this;
+  }
+  RawWords(const RawWords& o) {
+    if (o.count) {
+      allocate(o.count);
+      std::memcpy(ptr, o.ptr, o.count * 4);
+    }
+  }
+  RawWords& operator=(const RawWords& o) {
+    if (this != &o) {
+      RawWords tmp(o);
+      *this = std::move(tmp);
+    }
+    return *this;
+  }
+  void allocate(size_t n) {
+    reset();
+    if (n == 0) return;
+    if (n > (std::numeric_limits<size_t>::max() - (ALIGN - 1)) / 4) throw std::bad_alloc();
+    const size_t rawBytes = n * 4;
+#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
+    const size_t allocBytes = (rawBytes + (ALIGN - 1)) & ~(ALIGN - 1);
+    ptr = ::operator new(allocBytes, std::align_val_t{ALIGN});
+#else
+    ptr = ::operator new(rawBytes);
+#endif
+    count = n;
+  }
+  void reset() noexcept {
+    if (ptr) {
+#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
+      ::operator delete(ptr, std::align_val_t{ALIGN});
+#else
+      ::operator delete(ptr);
+#endif
+      ptr = nullptr;
+    }
+    count = 0;
+  }
+  void* data() noexcept { return ptr; }
+  const void* data() const noexcept { return ptr; }
+  int* asInt() noexcept { return static_cast<int*>(ptr); }
+  const int* asInt() const noexcept { return static_cast<const int*>(ptr); }
+  float* asFloat() noexcept { return static_cast<float*>(ptr); }
+  const float* asFloat() const noexcept { return static_cast<const float*>(ptr); }
+  uint32_t* asU32() noexcept { return static_cast<uint32_t*>(ptr); }
+  const uint32_t* asU32() const noexcept { return static_cast<const uint32_t*>(ptr); }
+  size_t size() const noexcept { return count; }
+  bool empty() const noexcept { return count == 0; }
+  bool aligned32() const noexcept { return ptr != nullptr && (reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u; }
+};
+
 struct Entries {
   // (words, or a float32 / int32 vector handed over whole - an exporter's large arrays moved in, not copied: AF2's four
   // passes at 5,120 extra rows were 289 MB copied, 0.24 s of a 394-residue featurisation)
-  struct E { char kind; std::string name; std::string value; std::vector<uint32_t> words; std::vector<float> f = {}; std::vector<int> n = {};
-             const void* data() const { return !f.empty() ? (const void*)f.data() : !n.empty() ? (const void*)n.data() : (const void*)words.data(); }
-             size_t size() const { return !f.empty() ? f.size() : !n.empty() ? n.size() : words.size(); } };
+  struct E { char kind; std::string name; std::string value; std::vector<uint32_t> words; std::vector<float> f = {}; std::vector<int> n = {}; RawWords raw = {};
+             const void* data() const { return !raw.empty() ? raw.data() : !f.empty() ? (const void*)f.data() : !n.empty() ? (const void*)n.data() : (const void*)words.data(); }
+             size_t size() const { return !raw.empty() ? raw.size() : !f.empty() ? f.size() : !n.empty() ? n.size() : words.size(); } };
   std::vector<E> list;
   void m(const std::string& name, double v) { list.push_back({'m', name, jsNumber(v), {}}); }
   void flag(const std::string& name, bool v) { list.push_back({'m', name, v ? "1" : "0", {}}); }
   void text(const std::string& name, const std::string& v) { list.push_back({'m', name, v, {}}); }   // AF2's meta/model
   void t(const std::string& name, const std::vector<float>& v) {
-    E e{'t', name, "", std::vector<uint32_t>(v.size())};
-    if (!v.empty()) std::memcpy(e.words.data(), v.data(), v.size() * 4);
-    list.push_back(std::move(e));
+    RawWords rw(v.size());
+    if (!v.empty()) std::memcpy(rw.data(), v.data(), v.size() * 4);
+    list.push_back({'t', name, "", {}, {}, {}, std::move(rw)});
   }
   void t(const std::string& name, std::vector<float>&& v) { list.push_back({'t', name, "", {}, std::move(v)}); }
   void i(const std::string& name, std::vector<int>&& v) { list.push_back({'i', name, "", {}, {}, std::move(v)}); }
+  void tRaw(const std::string& name, RawWords&& r) { list.push_back({'t', name, "", {}, {}, {}, std::move(r)}); }
+  void iRaw(const std::string& name, RawWords&& r) { list.push_back({'i', name, "", {}, {}, {}, std::move(r)}); }
   void t(const std::string& name, const std::vector<double>& v) {   // a JS number array: Float32Array.from
     std::vector<float> f(v.begin(), v.end());
     t(name, std::move(f));
   }
   void i(const std::string& name, const std::vector<int>& v) {
-    E e{'i', name, "", std::vector<uint32_t>(v.size())};
-    if (!v.empty()) std::memcpy(e.words.data(), v.data(), v.size() * 4);
-    list.push_back(std::move(e));
+    RawWords rw(v.size());
+    if (!v.empty()) std::memcpy(rw.data(), v.data(), v.size() * 4);
+    list.push_back({'i', name, "", {}, {}, {}, std::move(rw)});
   }
   void empty(const std::string& name) { list.push_back({'t', name, "", {}}); }   // [] -> a float32 entry of length 0
 
@@ -65,20 +140,34 @@ struct Entries {
     if (ec || !std::filesystem::is_directory(dir, ec)) throw std::runtime_error("cannot create " + dir);
     // (a folder used before: its index goes first, or a failure below leaves it beside another job's bytes)
     if (remove((dir + "/model.idx").c_str()) != 0 && errno != ENOENT) throw std::runtime_error("cannot replace " + dir + "/model.idx");
-    FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
-    if (!bin) throw std::runtime_error("cannot write " + dir + "/model.bin");
     std::string idx;
-    size_t offset = 0;
-    for (auto& e : list) {
-      if (e.kind == 'm') { idx += "m " + e.name + " " + e.value + "\n"; continue; }
-      idx += std::string(1, e.kind) + " " + e.name + " " + std::to_string(offset) + " " + std::to_string(e.size()) + "\n";
-      if (e.size() && fwrite(e.data(), 4, e.size(), bin) != e.size()) {
-        fclose(bin);
-        throw std::runtime_error("short write to " + dir + "/model.bin");
+    idx.reserve(list.size() * 48);
+    {
+      FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
+      if (!bin) throw std::runtime_error("cannot write " + dir + "/model.bin");
+      struct BinGuard {
+        FILE* f = nullptr;
+        ~BinGuard() {
+          if (f) {
+            const int saved = errno;
+            fclose(f);
+            errno = saved;
+          }
+        }
+      } binGuard{bin};
+      size_t offset = 0;
+      for (auto& e : list) {
+        if (e.kind == 'm') { idx += "m "; idx += e.name; idx.push_back(' '); idx += e.value; idx.push_back('\n'); continue; }
+        idx.push_back(e.kind); idx.push_back(' '); idx += e.name; idx.push_back(' ');
+        idx += std::to_string(offset); idx.push_back(' '); idx += std::to_string(e.size()); idx.push_back('\n');
+        if (e.size() && fwrite(e.data(), 4, e.size(), bin) != e.size()) {
+          throw std::runtime_error("short write to " + dir + "/model.bin");
+        }
+        offset += e.size();
       }
-      offset += e.size();
+      binGuard.f = nullptr;
+      if (fclose(bin) != 0) throw std::runtime_error("cannot write " + dir + "/model.bin");      // (a full disk shows at the close)
     }
-    if (fclose(bin) != 0) throw std::runtime_error("cannot write " + dir + "/model.bin");      // (a full disk shows at the close)
     std::string tmp = dir + "/model.idx.tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) throw std::runtime_error("cannot write " + tmp);
@@ -111,7 +200,7 @@ inline void addBonds(Entries& e, const std::string& name, const std::vector<Comp
 
 namespace entries_detail {
 
-#if LF_ENTRIES_X86_AVX2
+#if LF_ENTRIES_X86_AVX2 && !defined(__CUDACC__)
 inline bool entriesHasAvx2() noexcept {
   static const bool yes = [] {
 #if defined(__GNUC__) && !defined(__clang__)
@@ -122,24 +211,39 @@ inline bool entriesHasAvx2() noexcept {
   return yes;
 }
 
+template <bool StreamStores>
 __attribute__((target("avx2")))
-inline void packMsaCellsAvx2(const int8_t* msa, const uint8_t* del, const uint8_t* msk, const int* prd,
-                             int* dst, size_t lo, size_t hi) noexcept {
+inline void packMsaCellsAvx2Impl(const int8_t* msa, const uint8_t* del, const uint8_t* msk, const int* prd,
+                                 int* dst, size_t lo, size_t hi) noexcept {
   const __m256i vZero = _mm256_setzero_si256();
   const __m256i vBit16 = _mm256_set1_epi32(1 << 16);
   size_t k = lo;
   if (!prd) {
+    if constexpr (StreamStores) {
+      while (k < hi && ((reinterpret_cast<uintptr_t>(dst + k) & 31u) != 0u)) {
+        dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16);
+        ++k;
+      }
+    }
     for (; k + 8 <= hi; k += 8) {
       const __m256i vMsa = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(msa + k)));
       const __m256i vDel = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(del + k))), 8);
       const __m256i vMsk = _mm256_andnot_si256(
           _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(msk + k))), vZero), vBit16);
-      _mm256_storeu_si256((__m256i*)(dst + k), _mm256_or_si256(_mm256_or_si256(vMsa, vDel), vMsk));
+      const __m256i res = _mm256_or_si256(_mm256_or_si256(vMsa, vDel), vMsk);
+      if constexpr (StreamStores) _mm256_stream_si256((__m256i*)(dst + k), res);
+      else _mm256_storeu_si256((__m256i*)(dst + k), res);
     }
     for (; k < hi; ++k)
       dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16);
   } else {
     const __m256i vBit17 = _mm256_set1_epi32(1 << 17);
+    if constexpr (StreamStores) {
+      while (k < hi && ((reinterpret_cast<uintptr_t>(dst + k) & 31u) != 0u)) {
+        dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16) | (prd[k] ? (1 << 17) : 0);
+        ++k;
+      }
+    }
     for (; k + 8 <= hi; k += 8) {
       const __m256i vMsa = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(msa + k)));
       const __m256i vDel = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(del + k))), 8);
@@ -147,12 +251,20 @@ inline void packMsaCellsAvx2(const int8_t* msa, const uint8_t* del, const uint8_
           _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(msk + k))), vZero), vBit16);
       const __m256i vPrd = _mm256_andnot_si256(
           _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i*)(prd + k)), vZero), vBit17);
-      _mm256_storeu_si256((__m256i*)(dst + k),
-                          _mm256_or_si256(_mm256_or_si256(vMsa, vDel), _mm256_or_si256(vMsk, vPrd)));
+      const __m256i res = _mm256_or_si256(_mm256_or_si256(vMsa, vDel), _mm256_or_si256(vMsk, vPrd));
+      if constexpr (StreamStores) _mm256_stream_si256((__m256i*)(dst + k), res);
+      else _mm256_storeu_si256((__m256i*)(dst + k), res);
     }
     for (; k < hi; ++k)
       dst[k] = (msa[k] & 0xff) | ((int)del[k] << 8) | ((msk[k] != 0 ? 1 : 0) << 16) | (prd[k] ? (1 << 17) : 0);
   }
+  if constexpr (StreamStores) _mm_sfence();
+}
+
+__attribute__((target("avx2")))
+inline void packMsaCellsAvx2(const int8_t* msa, const uint8_t* del, const uint8_t* msk, const int* prd,
+                             int* dst, size_t lo, size_t hi) noexcept {
+  packMsaCellsAvx2Impl<false>(msa, del, msk, prd, dst, lo, hi);
 }
 #endif
 
@@ -167,6 +279,30 @@ inline void packMsaCellsScalar(const int8_t* msa, const uint8_t* del, const uint
   }
 }
 
+inline void packMsaCellsPtr(const Batch& b, int* dst, bool allowStream) {
+  const size_t n = b.msa.size();
+  if (n == 0) return;
+  const int8_t* msa = b.msa.data();
+  const uint8_t* del = b.deletionMatrix.data();
+  const uint8_t* msk = b.msaMask.data();
+  const int* prd = (b.msaPairedBits && b.msaPaired.size() == n) ? b.msaPaired.data() : nullptr;
+#if LF_ENTRIES_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = entriesHasAvx2();
+  const bool useStream = useAvx2 && allowStream && n >= (size_t)512 * 1024;
+#else
+  (void)allowStream;
+#endif
+  auto run = [&](size_t lo, size_t hi, size_t) {
+#if LF_ENTRIES_X86_AVX2 && !defined(__CUDACC__)
+    if (useStream) { packMsaCellsAvx2Impl<true>(msa, del, msk, prd, dst, lo, hi); return; }
+    if (useAvx2) { packMsaCellsAvx2Impl<false>(msa, del, msk, prd, dst, lo, hi); return; }
+#endif
+    packMsaCellsScalar(msa, del, msk, prd, dst, lo, hi);
+  };
+  if (n >= (size_t)512 * 1024) detail::parallelFor(n, (size_t)128 * 1024, run);
+  else run(0, n, 0);
+}
+
 }  // namespace entries_detail
 
 // Packs batch MSA cells into `packed` (safe in-place when `&packed == &b.msaPaired`).
@@ -174,22 +310,14 @@ inline void packMsaCellsInto(const Batch& b, std::vector<int>& packed) {
   const size_t n = b.msa.size();
   if (packed.size() != n) packed.resize(n);
   if (n == 0) return;
-  const int8_t* msa = b.msa.data();
-  const uint8_t* del = b.deletionMatrix.data();
-  const uint8_t* msk = b.msaMask.data();
-  const int* prd = b.msaPairedBits ? b.msaPaired.data() : nullptr;
-#if LF_ENTRIES_X86_AVX2
-  const bool useAvx2 = entries_detail::entriesHasAvx2();
-#endif
-  auto run = [&](size_t lo, size_t hi, size_t) {
-    int* dst = packed.data();
-#if LF_ENTRIES_X86_AVX2
-    if (useAvx2) { entries_detail::packMsaCellsAvx2(msa, del, msk, prd, dst, lo, hi); return; }
-#endif
-    entries_detail::packMsaCellsScalar(msa, del, msk, prd, dst, lo, hi);
-  };
-  if (n >= (size_t)512 * 1024) detail::parallelFor(n, (size_t)128 * 1024, run);
-  else run(0, n, 0);
+  const bool inPlace = b.msaPairedBits && (packed.data() == b.msaPaired.data());
+  entries_detail::packMsaCellsPtr(b, packed.data(), !inPlace);
+}
+
+inline RawWords packMsaCellsRaw(const Batch& b) {
+  RawWords packed(b.msa.size());
+  if (!packed.empty()) entries_detail::packMsaCellsPtr(b, packed.asInt(), packed.aligned32());
+  return packed;
 }
 
 inline std::vector<int> packMsaCells(const Batch& b) {
@@ -292,7 +420,7 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
     packMsaCellsInto(b, *preallocPacked);
     e.i(p + "msaPacked", std::move(*preallocPacked));
   } else {
-    e.i(p + "msaPacked", packMsaCells(b));
+    e.iRaw(p + "msaPacked", packMsaCellsRaw(b));
   }
   if (b.msaPairedBits) e.m(p + "msaPairedBits", 1);
   e.i(p + "residueIndex", b.residueIndex); e.i(p + "tokenIndex", b.tokenIndex); e.i(p + "asymId", b.asymId);

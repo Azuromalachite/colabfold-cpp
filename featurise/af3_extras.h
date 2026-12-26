@@ -3,16 +3,67 @@
 // (template-features.js chiralCentres) and OpenDDE's structural tokens (structural-tokens.js structuralLayout /
 // structuralBatch, cpu/af3/structure/structural-expander.js structuralPairFeatures).
 #pragma once
+#include <cstdint>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
+
+#if defined(__CUDACC__)
+#undef LF_AF3_EXTRAS_X86_AVX2
+#define LF_AF3_EXTRAS_X86_AVX2 0
+#elif !defined(LF_AF3_EXTRAS_X86_AVX2)
+#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_AF3_EXTRAS_X86_AVX2 1
+#else
+#define LF_AF3_EXTRAS_X86_AVX2 0
+#endif
+#endif
+#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
 
 #include "../structure.h"
 #include "entries.h"
 #include "featurise.h"
 
 namespace lf {
+
+namespace extras_detail {
+#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
+inline bool extrasHasAvx2() noexcept {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline void streamZeroWordsAvx2(uint32_t* dst, size_t cnt) noexcept {
+  size_t k = 0;
+  while (k < cnt && ((reinterpret_cast<uintptr_t>(dst + k) & 31u) != 0u)) dst[k++] = 0u;
+  const __m256i z = _mm256_setzero_si256();
+  for (; k + 8 <= cnt; k += 8) _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + k), z);
+  for (; k < cnt; ++k) dst[k] = 0u;
+}
+
+__attribute__((target("avx2")))
+inline void streamCopyIntsAvx2(int* dst, const int* src, size_t cnt) noexcept {
+  size_t k = 0;
+  while (k < cnt && ((reinterpret_cast<uintptr_t>(dst + k) & 31u) != 0u)) { dst[k] = src[k]; ++k; }
+  for (; k + 8 <= cnt; k += 8)
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + k), _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + k)));
+  for (; k < cnt; ++k) dst[k] = src[k];
+}
+
+__attribute__((target("avx2")))
+inline void streamFenceAvx2() noexcept { _mm_sfence(); }
+#endif
+}  // namespace extras_detail
 
 // af3ContactClasses: CLASS_NUCLEIC 0, CLASS_LIGAND 1, CLASS_AMINO 2 + restype, CLASS_PROTEIN 22
 inline std::vector<int> af3ContactClasses(const Batch& b) {
@@ -279,27 +330,61 @@ inline void addStructural(Entries& e, const Batch& b) {
   std::vector<int> realAtoms;
   for (int slot : L.residueAtomGather) if (slot >= 0) realAtoms.push_back(slot);
   atomGathers(s, realAtoms, L.pseudoBetaSlot, true, false);
-  std::vector<float> bondMatrix((size_t)n * n, 0);
-  if (b.hasBonds && !b.bondMatrix.empty()) {
-    const int bt = b.tokens;
-    std::vector<std::vector<int>> childrenOf((size_t)bt);
-    for (int j = 0; j < n; ++j) childrenOf[(size_t)L.parent[j]].push_back(j);
-    std::vector<std::vector<int>> bondedJ((size_t)bt);
-    for (int pi = 0; pi < bt; ++pi) {
-      const float* row = b.bondMatrix.data() + (size_t)pi * (size_t)bt;
-      for (int pj = 0; pj < bt; ++pj) {
-        if (row[pj] != 0.0f) {
-          for (int cj : childrenOf[(size_t)pj]) bondedJ[(size_t)pi].push_back(cj);
+  std::vector<std::vector<int>> childrenOf((size_t)b.tokens);
+  for (int j = 0; j < n; ++j) childrenOf[(size_t)L.parent[j]].push_back(j);
+  const size_t nn = (size_t)n * (size_t)n;
+  RawWords bondMatrixRaw(nn);
+  {
+    std::vector<std::vector<int>> bondedJ;
+    const bool hasBm = b.hasBonds && !b.bondMatrix.empty();
+    if (hasBm) {
+      const int bt = b.tokens;
+      bondedJ.resize((size_t)bt);
+      auto scanBondRows = [&](size_t lo, size_t hi, size_t) {
+        for (size_t pi = lo; pi < hi; ++pi) {
+          const float* row = b.bondMatrix.data() + pi * (size_t)bt;
+          auto& dst = bondedJ[pi];
+          for (int pj = 0; pj < bt; ++pj) {
+            if (row[pj] != 0.0f) {
+              for (int cj : childrenOf[(size_t)pj]) dst.push_back(cj);
+            }
+          }
         }
-      }
+      };
+      if ((size_t)bt * (size_t)bt >= (size_t)262144 && bt >= 64)
+        detail::parallelFor((size_t)bt, 32, scanBondRows);
+      else
+        scanBondRows(0, (size_t)bt, 0);
     }
-    for (int i = 0; i < n; ++i) {
-      const auto& js = bondedJ[(size_t)L.parent[i]];
-      if (js.empty()) continue;
-      float* dst = bondMatrix.data() + (size_t)i * (size_t)n;
-      for (int j : js) dst[j] = 1.0f;
+    if (nn > 0) {
+#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
+      const bool useStreamBm = nn >= (size_t)262144 && bondMatrixRaw.aligned32() && extras_detail::extrasHasAvx2();
+#endif
+      auto fillBm = [&](size_t lo, size_t hi, size_t) {
+        const size_t elemLo = lo * (size_t)n, elemCnt = (hi - lo) * (size_t)n;
+        float* bm = bondMatrixRaw.asFloat();
+#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
+        if (useStreamBm) {
+          extras_detail::streamZeroWordsAvx2(bondMatrixRaw.asU32() + elemLo, elemCnt);
+          extras_detail::streamFenceAvx2();
+        } else
+#endif
+        {
+          std::memset(bm + elemLo, 0, elemCnt * sizeof(float));
+        }
+        if (hasBm) {
+          for (size_t iu = lo; iu < hi; ++iu) {
+            const auto& js = bondedJ[(size_t)L.parent[iu]];
+            if (js.empty()) continue;
+            float* dst = bm + iu * (size_t)n;
+            for (int j : js) dst[j] = 1.0f;
+          }
+        }
+      };
+      if (nn >= (size_t)262144 && n >= 64) detail::parallelFor((size_t)n, 64, fillBm);
+      else fillBm(0, (size_t)n, 0);
+      if (hasBm) bondMatrixRaw.asFloat()[0] = 0.0f;
     }
-    if (!bondMatrix.empty()) bondMatrix[0] = 0;
   }
   const std::string p = "sbatch.";
   e.m(p + "tokens", n); e.m(p + "dense", dense); e.m(p + "subsets", s.subsets); e.m(p + "atomCount", s.atomCount);
@@ -309,7 +394,7 @@ inline void addStructural(Entries& e, const Batch& b) {
   e.i(p + "asymId", s.asymId); e.i(p + "entityId", s.entityId); e.i(p + "symId", s.symId); e.t(p + "seqMask", std::move(s.seqMask));
   e.t(p + "refPos", std::move(s.refPos)); e.t(p + "refMask", s.refMask); e.i(p + "refElement", std::move(s.refElement)); e.t(p + "refCharge", std::move(s.refCharge));
   e.i(p + "refAtomNameChars", std::move(s.refAtomNameChars)); e.i(p + "refSpaceUid", std::move(s.refSpaceUid)); e.t(p + "predDenseAtomMask", std::move(s.refMask));
-  e.t(p + "bondMatrix", std::move(bondMatrix)); e.i(p + "residueOfToken", std::move(s.residueOfToken));
+  e.tRaw(p + "bondMatrix", std::move(bondMatrixRaw)); e.i(p + "residueOfToken", std::move(s.residueOfToken));
   addGather(e, p + "tokenAtomsToQueries", std::move(s.tokenAtomsToQueries));
   addGather(e, p + "queriesToTokenAtoms", std::move(s.queriesToTokenAtoms));
   addGather(e, p + "queriesToKeys", std::move(s.queriesToKeys));
@@ -321,21 +406,7 @@ inline void addStructural(Entries& e, const Batch& b) {
   e.i("structural.parent", L.parent); e.i("structural.role", L.role);
   e.i("structural.residueAtomGather", std::move(L.residueAtomGather)); e.i("structural.residueRepToken", std::move(L.residueRepToken));
   // structuralPairFeatures(layout, batch.asymId)
-  const size_t nn = (size_t)n * (size_t)n;
-  std::vector<int> sameParent, twin, prevBackbone, nextBackbone, rolePair;
-  if (nn >= (size_t)262144) {
-    detail::parallelFor(5, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) sameParent.resize(nn);
-        else if (k == 1) twin.resize(nn);
-        else if (k == 2) prevBackbone.resize(nn);
-        else if (k == 3) nextBackbone.resize(nn);
-        else rolePair.resize(nn);
-      }
-    });
-  } else {
-    sameParent.resize(nn); twin.resize(nn); prevBackbone.resize(nn); nextBackbone.resize(nn); rolePair.resize(nn);
-  }
+  RawWords sameParent(nn), twin(nn), prevBackbone(nn), nextBackbone(nn), rolePair(nn);
   std::vector<uint8_t> roleCat((size_t)n, 3);
   std::vector<int> parentAsym((size_t)n);
   for (int i = 0; i < n; ++i) {
@@ -355,53 +426,84 @@ inline void addStructural(Entries& e, const Batch& b) {
       {1, 0, 0, 0},
       {0, 0, 0, 0},
   };
+  // Precompute the 4 L1-resident rolePair template rows (one per roleCat[i]) and scatter the O(1)
+  // nonzero entries of sameParent/twin/prevBackbone/nextBackbone directly into zero-init RawWords.
+  std::vector<int> roleRows((size_t)4 * (size_t)n);
+  for (int c = 0; c < 4; ++c) {
+    int* dst = roleRows.data() + (size_t)c * (size_t)n;
+    const int* lut = ROLE_PAIR_LUT[c];
+    for (int j = 0; j < n; ++j) dst[j] = lut[roleCat[(size_t)j]];
+  }
   const int* par = L.parent.data();
   const int* prevP = L.prevParent.data();
   const int* nextP = L.nextParent.data();
   const int* pAsym = parentAsym.data();
   const uint8_t* rCat = roleCat.data();
+#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
+  const bool useStream = nn >= (size_t)262144 && sameParent.aligned32() && twin.aligned32()
+                      && prevBackbone.aligned32() && nextBackbone.aligned32() && rolePair.aligned32()
+                      && extras_detail::extrasHasAvx2();
+#endif
   auto fillStructRows = [&](size_t lo, size_t hi, size_t) {
+    const size_t elemLo = lo * (size_t)n, elemCnt = (hi - lo) * (size_t)n;
+    int* sp = sameParent.asInt();
+    int* tw = twin.asInt();
+    int* pv = prevBackbone.asInt();
+    int* nx = nextBackbone.asInt();
+    int* rp = rolePair.asInt();
+#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
+    if (useStream) {
+      extras_detail::streamZeroWordsAvx2(sameParent.asU32() + elemLo, elemCnt);
+      extras_detail::streamZeroWordsAvx2(twin.asU32() + elemLo, elemCnt);
+      extras_detail::streamZeroWordsAvx2(prevBackbone.asU32() + elemLo, elemCnt);
+      extras_detail::streamZeroWordsAvx2(nextBackbone.asU32() + elemLo, elemCnt);
+      extras_detail::streamFenceAvx2();
+    } else
+#endif
+    {
+      std::memset(sp + elemLo, 0, elemCnt * sizeof(int));
+      std::memset(tw + elemLo, 0, elemCnt * sizeof(int));
+      std::memset(pv + elemLo, 0, elemCnt * sizeof(int));
+      std::memset(nx + elemLo, 0, elemCnt * sizeof(int));
+    }
     for (size_t iu = lo; iu < hi; ++iu) {
       const int i = (int)iu;
       const size_t base = iu * (size_t)n;
-      int* spRow = sameParent.data() + base;
-      int* twRow = twin.data() + base;
-      int* pvRow = prevBackbone.data() + base;
-      int* nxRow = nextBackbone.data() + base;
-      int* rpRow = rolePair.data() + base;
       const int pi = par[i], ai = pAsym[i], pvi = prevP[i], nxi = nextP[i];
       const uint8_t ci = rCat[i];
-      const int* rpLut = ROLE_PAIR_LUT[ci];
+      const int* rSrc = roleRows.data() + (size_t)ci * (size_t)n;
+#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
+      if (useStream) extras_detail::streamCopyIntsAvx2(rp + base, rSrc, (size_t)n);
+      else
+#endif
+        std::memcpy(rp + base, rSrc, (size_t)n * sizeof(int));
       const uint8_t* twLut = TWIN_ROLE_LUT[ci];
+      for (int j : childrenOf[(size_t)pi]) {
+        sp[base + (size_t)j] = 1;
+        if (twLut[rCat[(size_t)j]]) tw[base + (size_t)j] = 1;
+      }
       if (ci == 0) {
-        for (int j = 0; j < n; ++j) {
-          const int pj = par[j];
-          const uint8_t cj = rCat[j];
-          const int same = (pi == pj) ? 1 : 0;
-          spRow[j] = same;
-          twRow[j] = same & (int)twLut[cj];
-          const int bbSame = (cj == 0 && ai == pAsym[j]) ? 1 : 0;
-          pvRow[j] = bbSame && pvi == pj ? 1 : 0;
-          nxRow[j] = bbSame && nxi == pj ? 1 : 0;
-          rpRow[j] = rpLut[cj];
+        if (pvi >= 0) {
+          for (int j : childrenOf[(size_t)pvi])
+            if (rCat[(size_t)j] == 0 && pAsym[j] == ai) pv[base + (size_t)j] = 1;
         }
-      } else {
-        std::memset(pvRow, 0, (size_t)n * sizeof(int));
-        std::memset(nxRow, 0, (size_t)n * sizeof(int));
-        for (int j = 0; j < n; ++j) {
-          const uint8_t cj = rCat[j];
-          const int same = (pi == par[j]) ? 1 : 0;
-          spRow[j] = same;
-          twRow[j] = same & (int)twLut[cj];
-          rpRow[j] = rpLut[cj];
+        if (nxi >= 0) {
+          for (int j : childrenOf[(size_t)nxi])
+            if (rCat[(size_t)j] == 0 && pAsym[j] == ai) nx[base + (size_t)j] = 1;
         }
       }
     }
+#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
+    if (useStream) extras_detail::streamFenceAvx2();
+#endif
   };
-  if (nn >= (size_t)262144) detail::parallelFor((size_t)n, 64, fillStructRows);
-  else fillStructRows(0, (size_t)n, 0);
-  e.i("structural.sameParent", std::move(sameParent)); e.i("structural.twin", std::move(twin)); e.i("structural.prevBackbone", std::move(prevBackbone));
-  e.i("structural.nextBackbone", std::move(nextBackbone)); e.i("structural.rolePairType", std::move(rolePair));
+  if (nn > 0) {
+    if (nn >= (size_t)262144 && n >= 64) detail::parallelFor((size_t)n, 64, fillStructRows);
+    else fillStructRows(0, (size_t)n, 0);
+  }
+  e.iRaw("structural.sameParent", std::move(sameParent)); e.iRaw("structural.twin", std::move(twin));
+  e.iRaw("structural.prevBackbone", std::move(prevBackbone)); e.iRaw("structural.nextBackbone", std::move(nextBackbone));
+  e.iRaw("structural.rolePairType", std::move(rolePair));
 }
 
 }  // namespace lf

@@ -2198,20 +2198,25 @@ inline std::array<int, 3> backboneSlots(int code) {
 }
 
 inline std::vector<float> multichainMaskFor(const std::vector<int>& asymId, int tokens, const std::vector<float>* coverage, bool spanChains) {
-  std::vector<float> mask((size_t)tokens * (size_t)tokens, 0.0f);
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  std::vector<float> mask(pairs, 0.0f);
   const int* aid = asymId.data();
   const float* cov = (spanChains && coverage) ? coverage->data() : nullptr;
-  for (int i = 0; i < tokens; ++i) {
-    float* row = mask.data() + (size_t)i * (size_t)tokens;
-    const int ai = aid[i];
-    if (cov && cov[i] > 0.0f) {
-      for (int j = 0; j < tokens; ++j)
-        if (aid[j] == ai || cov[j] > 0.0f) row[j] = 1.0f;
-    } else {
-      for (int j = 0; j < tokens; ++j)
-        if (aid[j] == ai) row[j] = 1.0f;
+  auto fillRows = [&](size_t lo, size_t hi, size_t) {
+    for (size_t iu = lo; iu < hi; ++iu) {
+      float* row = mask.data() + iu * (size_t)tokens;
+      const int ai = aid[iu];
+      if (cov && cov[iu] > 0.0f) {
+        for (int j = 0; j < tokens; ++j)
+          if (aid[j] == ai || cov[j] > 0.0f) row[j] = 1.0f;
+      } else {
+        for (int j = 0; j < tokens; ++j)
+          if (aid[j] == ai) row[j] = 1.0f;
+      }
     }
-  }
+  };
+  if (pairs >= (size_t)262144 && tokens >= 64) detail::parallelFor((size_t)tokens, 64, fillRows);
+  else fillRows(0, (size_t)tokens, 0);
   return mask;
 }
 inline std::vector<float> coverageOf(const TemplateSlot& t, int tokens) {
@@ -2551,21 +2556,42 @@ inline void templateGeometryTileAvx2(int i, int j0, int j1, bool chai, bool addF
 }
 
 __attribute__((target("avx2")))
+inline void streamFenceAvx2() noexcept { _mm_sfence(); }
+
+template <bool StreamStores = false>
+__attribute__((target("avx2")))
 inline int emitPair2Avx2(int* idxDst, float* valDst, int c0, int c1) {
   if (c0 >= 0 && c1 >= 0) {
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), _mm256_setr_epi32(c0, c1, -1, -1, -1, -1, -1, -1));
-    _mm256_storeu_ps(valDst, _mm256_setr_ps(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+    const __m256i vi = _mm256_setr_epi32(c0, c1, -1, -1, -1, -1, -1, -1);
+    const __m256 vf = _mm256_setr_ps(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (StreamStores) {
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(idxDst), vi);
+      _mm256_stream_ps(valDst, vf);
+    } else {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), vi);
+      _mm256_storeu_ps(valDst, vf);
+    }
     return 2;
   }
-  _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), _mm256_set1_epi32(-1));
-  _mm256_storeu_ps(valDst, _mm256_setzero_ps());
+  alignas(32) int ti[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  alignas(32) float tv[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   int m = 0;
-  if (c0 >= 0) { idxDst[m] = c0; valDst[m] = 1.0f; ++m; }
-  if (c1 >= 0) { idxDst[m] = c1; valDst[m] = 1.0f; ++m; }
+  if (c0 >= 0) { ti[m] = c0; tv[m] = 1.0f; ++m; }
+  if (c1 >= 0) { ti[m] = c1; tv[m] = 1.0f; ++m; }
+  const __m256i vi = _mm256_load_si256(reinterpret_cast<const __m256i*>(ti));
+  const __m256 vf = _mm256_load_ps(tv);
+  if constexpr (StreamStores) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(idxDst), vi);
+    _mm256_stream_ps(valDst, vf);
+  } else {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), vi);
+    _mm256_storeu_ps(valDst, vf);
+  }
   return m;
 }
 
 // Exact IEEE-754 double 4-wide AVX2 tile kernel for fused zero-intermediate sparseProtenixRows (writes all 8 slots/pair).
+template <bool StreamStores = false>
 __attribute__((target("avx2")))
 inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, const float* mcRow,
                                   const double lower[39], const int* colI, int colJi,
@@ -2589,7 +2615,7 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
       int maxK = 1;
       for (int j = j0; j < j1; ++j) {
         const size_t dst = (size_t)(j - j0) * MAX_NZ;
-        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colI[j], colJi);
+        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colI[j], colJi);
         if (m > maxK) maxK = m;
       }
       return maxK;
@@ -2616,13 +2642,15 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
   int j = j0;
   alignas(32) float pbmA[4], bbmA[4], ux[4], uy[4], uz[4];
   alignas(32) double d2a[4], da[4];
+  alignas(32) int ti[8];
+  alignas(32) float tv[8];
   for (; j + 3 < j1; j += 4) {
     const int o = j - j0;
     const __m128 vMcF = _mm_loadu_ps(mcRow + j);
     if (_mm_movemask_ps(_mm_cmpneq_ps(vMcF, vZeroF)) == 0) {
       for (int k = 0; k < 4; ++k) {
         const size_t dst = (size_t)(o + k) * MAX_NZ;
-        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colI[j + k], colJi);
+        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colI[j + k], colJi);
         if (m > maxK) maxK = m;
       }
       continue;
@@ -2635,7 +2663,7 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
     if (anyPbm == 0 && anyBbm == 0) {
       for (int k = 0; k < 4; ++k) {
         const size_t dst = (size_t)(o + k) * MAX_NZ;
-        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colI[j + k], colJi);
+        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colI[j + k], colJi);
         if (m > maxK) maxK = m;
       }
       continue;
@@ -2669,23 +2697,29 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
     }
     for (int k = 0; k < 4; ++k) {
       const size_t dst = (size_t)(o + k) * MAX_NZ;
+      int* oI = StreamStores ? ti : (idxOut + dst);
+      float* oV = StreamStores ? tv : (valOut + dst);
       int m = 0;
       if (anyPbm & (1 << k)) {
         const int b = (needSqrt & (1 << k)) ? af3DistogramBinWithSqrt(d2a[k], da[k], lower)
                                             : af3DistogramBin(d2a[k], lower);
-        if (b >= 0) { idxOut[dst + m] = b; valOut[dst + m] = 1.0f; ++m; }
-        idxOut[dst + m] = distogramBins; valOut[dst + m] = pbmA[k]; ++m;
+        if (b >= 0) { oI[m] = b; oV[m] = 1.0f; ++m; }
+        oI[m] = distogramBins; oV[m] = pbmA[k]; ++m;
       }
       const int ci = colI[j + k];
-      if (ci >= 0) { idxOut[dst + m] = ci; valOut[dst + m] = 1.0f; ++m; }
-      if (colJi >= 0) { idxOut[dst + m] = colJi; valOut[dst + m] = 1.0f; ++m; }
+      if (ci >= 0) { oI[m] = ci; oV[m] = 1.0f; ++m; }
+      if (colJi >= 0) { oI[m] = colJi; oV[m] = 1.0f; ++m; }
       if (anyBbm & (1 << k)) {
-        if (ux[k] != 0.0f) { idxOut[dst + m] = vectorAt + 0; valOut[dst + m] = ux[k]; ++m; }
-        if (uy[k] != 0.0f) { idxOut[dst + m] = vectorAt + 1; valOut[dst + m] = uy[k]; ++m; }
-        if (uz[k] != 0.0f) { idxOut[dst + m] = vectorAt + 2; valOut[dst + m] = uz[k]; ++m; }
-        idxOut[dst + m] = vectorAt + 3; valOut[dst + m] = bbmA[k]; ++m;
+        if (ux[k] != 0.0f) { oI[m] = vectorAt + 0; oV[m] = ux[k]; ++m; }
+        if (uy[k] != 0.0f) { oI[m] = vectorAt + 1; oV[m] = uy[k]; ++m; }
+        if (uz[k] != 0.0f) { oI[m] = vectorAt + 2; oV[m] = uz[k]; ++m; }
+        oI[m] = vectorAt + 3; oV[m] = bbmA[k]; ++m;
       }
-      for (int z = m; z < MAX_NZ; ++z) { idxOut[dst + z] = -1; valOut[dst + z] = 0.0f; }
+      for (int z = m; z < MAX_NZ; ++z) { oI[z] = -1; oV[z] = 0.0f; }
+      if constexpr (StreamStores) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(idxOut + dst), _mm256_load_si256(reinterpret_cast<const __m256i*>(ti)));
+        _mm256_stream_ps(valOut + dst, _mm256_load_ps(tv));
+      }
       if (m > maxK) maxK = m;
     }
   }
@@ -2693,10 +2727,12 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
     const size_t dst = (size_t)(j - j0) * MAX_NZ;
     const float ch = mcRow[j];
     if (ch == 0.0f) {
-      const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colI[j], colJi);
+      const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colI[j], colJi);
       if (m > maxK) maxK = m;
       continue;
     }
+    int* oI = StreamStores ? ti : (idxOut + dst);
+    float* oV = StreamStores ? tv : (valOut + dst);
     int m = 0;
     const int ci = colI[j];
     const double chain = (double)ch;
@@ -2704,11 +2740,11 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
     if (pbm != 0.0f) {
       const double bdx = bxi - bx[j], bdy = byi - by[j], bdz = bzi - bz[j];
       const int b = af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
-      if (b >= 0) { idxOut[dst + m] = b; valOut[dst + m] = 1.0f; ++m; }
-      idxOut[dst + m] = distogramBins; valOut[dst + m] = pbm; ++m;
+      if (b >= 0) { oI[m] = b; oV[m] = 1.0f; ++m; }
+      oI[m] = distogramBins; oV[m] = pbm; ++m;
     }
-    if (ci >= 0) { idxOut[dst + m] = ci; valOut[dst + m] = 1.0f; ++m; }
-    if (colJi >= 0) { idxOut[dst + m] = colJi; valOut[dst + m] = 1.0f; ++m; }
+    if (ci >= 0) { oI[m] = ci; oV[m] = 1.0f; ++m; }
+    if (colJi >= 0) { oI[m] = colJi; oV[m] = 1.0f; ++m; }
     const float bbm = (float)(fmi * (double)frameMask[j] * chain);
     if (bbm != 0.0f) {
       const double dx = tx[j] - txi, dy = ty[j] - tyi, dz = tz[j] - tzi;
@@ -2719,18 +2755,23 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
       const float ux0 = (float)((x / norm) * (double)bbm);
       const float uy0 = (float)((y / norm) * (double)bbm);
       const float uz0 = (float)((z / norm) * (double)bbm);
-      if (ux0 != 0.0f) { idxOut[dst + m] = vectorAt + 0; valOut[dst + m] = ux0; ++m; }
-      if (uy0 != 0.0f) { idxOut[dst + m] = vectorAt + 1; valOut[dst + m] = uy0; ++m; }
-      if (uz0 != 0.0f) { idxOut[dst + m] = vectorAt + 2; valOut[dst + m] = uz0; ++m; }
-      idxOut[dst + m] = vectorAt + 3; valOut[dst + m] = bbm; ++m;
+      if (ux0 != 0.0f) { oI[m] = vectorAt + 0; oV[m] = ux0; ++m; }
+      if (uy0 != 0.0f) { oI[m] = vectorAt + 1; oV[m] = uy0; ++m; }
+      if (uz0 != 0.0f) { oI[m] = vectorAt + 2; oV[m] = uz0; ++m; }
+      oI[m] = vectorAt + 3; oV[m] = bbm; ++m;
     }
-    for (int z = m; z < MAX_NZ; ++z) { idxOut[dst + z] = -1; valOut[dst + z] = 0.0f; }
+    for (int z = m; z < MAX_NZ; ++z) { oI[z] = -1; oV[z] = 0.0f; }
+    if constexpr (StreamStores) {
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(idxOut + dst), _mm256_load_si256(reinterpret_cast<const __m256i*>(ti)));
+      _mm256_stream_ps(valOut + dst, _mm256_load_ps(tv));
+    }
     if (m > maxK) maxK = m;
   }
   return maxK;
 }
 
 // Exact IEEE-754 double 4-wide AVX2 tile kernel for sparseBoltz2Rows (SoA rotation, zero-FLOP on asym == 0, writes all 8 slots/pair).
+template <bool StreamStores = false>
 __attribute__((target("avx2")))
 inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
                                 const double* cbX, const double* cbY, const double* cbZ,
@@ -2755,6 +2796,8 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
   int maxK = 1;
   int j = j0;
   alignas(32) double d2a[4], da[4], v0a[4], v1a[4], v2a[4];
+  alignas(32) int ti[8];
+  alignas(32) float tv[8];
   for (; j + 3 < j1; j += 4) {
     const int o = j - j0;
     const __m128 vAf = _mm_loadu_ps(asymRow + j);
@@ -2762,7 +2805,7 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
     if (anyAsym == 0) {
       for (int k = 0; k < 4; ++k) {
         const size_t dst = (size_t)(o + k) * MAX_NZ;
-        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colTi, colTj[j + k]);
+        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colTi, colTj[j + k]);
         if (m > maxK) maxK = m;
       }
       continue;
@@ -2792,29 +2835,35 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
       const size_t dst = (size_t)(o + k) * MAX_NZ;
       const float af = asymRow[j + k];
       if (af == 0.0f) {
-        const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colTi, colTj[j + k]);
+        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colTi, colTj[j + k]);
         if (m > maxK) maxK = m;
         continue;
       }
+      int* oI = StreamStores ? ti : (idxOut + dst);
+      float* oV = StreamStores ? tv : (valOut + dst);
       int m = 0;
       const double asym = (double)af;
       const int bin = (needSqrt & (1 << k)) ? boltz2DistogramBinWithSqrt(d2a[k], da[k], edges) : 37;
-      idxOut[dst + m] = bin; valOut[dst + m] = af; ++m;
+      oI[m] = bin; oV[m] = af; ++m;
       const float cbm = (float)(cbmi * (double)cbMask[j + k] * asym);
-      if (cbm != 0.0f) { idxOut[dst + m] = BINS; valOut[dst + m] = cbm; ++m; }
+      if (cbm != 0.0f) { oI[m] = BINS; oV[m] = cbm; ++m; }
       const double vs[3] = {v0a[k], v1a[k], v2a[k]};
       for (int a = 0; a < 3; ++a) {
         const double v = vs[a];
         const double sgn = v > 0 ? 1.0 : v < 0 ? -1.0 : v;
         const float sf = (float)(sgn * asym);
-        if (sf != 0.0f) { idxOut[dst + m] = BINS + 1 + a; valOut[dst + m] = sf; ++m; }
+        if (sf != 0.0f) { oI[m] = BINS + 1 + a; oV[m] = sf; ++m; }
       }
       const float fm = (float)(fmi * (double)frameMask[j + k] * asym);
-      if (fm != 0.0f) { idxOut[dst + m] = BINS + 4; valOut[dst + m] = fm; ++m; }
-      if (colTi >= 0) { idxOut[dst + m] = colTi; valOut[dst + m] = 1.0f; ++m; }
+      if (fm != 0.0f) { oI[m] = BINS + 4; oV[m] = fm; ++m; }
+      if (colTi >= 0) { oI[m] = colTi; oV[m] = 1.0f; ++m; }
       const int cj = colTj[j + k];
-      if (cj >= 0) { idxOut[dst + m] = cj; valOut[dst + m] = 1.0f; ++m; }
-      for (int z = m; z < MAX_NZ; ++z) { idxOut[dst + z] = -1; valOut[dst + z] = 0.0f; }
+      if (cj >= 0) { oI[m] = cj; oV[m] = 1.0f; ++m; }
+      for (int z = m; z < MAX_NZ; ++z) { oI[z] = -1; oV[z] = 0.0f; }
+      if constexpr (StreamStores) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(idxOut + dst), _mm256_load_si256(reinterpret_cast<const __m256i*>(ti)));
+        _mm256_stream_ps(valOut + dst, _mm256_load_ps(tv));
+      }
       if (m > maxK) maxK = m;
     }
   }
@@ -2822,17 +2871,19 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
     const size_t dst = (size_t)(j - j0) * MAX_NZ;
     const float af = asymRow[j];
     if (af == 0.0f) {
-      const int m = emitPair2Avx2(idxOut + dst, valOut + dst, colTi, colTj[j]);
+      const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colTi, colTj[j]);
       if (m > maxK) maxK = m;
       continue;
     }
+    int* oI = StreamStores ? ti : (idxOut + dst);
+    float* oV = StreamStores ? tv : (valOut + dst);
     int m = 0;
     const double asym = (double)af;
     const double d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2 = cbi2 - cbZ[j];
     const int bin = boltz2DistogramBin(((1e-10 + d0 * d0) + d1 * d1) + d2 * d2, edges);
-    idxOut[dst + m] = bin; valOut[dst + m] = af; ++m;
+    oI[m] = bin; oV[m] = af; ++m;
     const float cbm = (float)(cbmi * (double)cbMask[j] * asym);
-    if (cbm != 0.0f) { idxOut[dst + m] = BINS; valOut[dst + m] = cbm; ++m; }
+    if (cbm != 0.0f) { oI[m] = BINS; oV[m] = cbm; ++m; }
     const double p0 = cai0 - trX[j], p1 = cai1 - trY[j], p2 = cai2 - trZ[j];
     const double vs[3] = {
         (r0[j] * p0 + r3[j] * p1) + r6[j] * p2,
@@ -2842,14 +2893,18 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
       const double v = vs[a];
       const double sgn = v > 0 ? 1.0 : v < 0 ? -1.0 : v;
       const float sf = (float)(sgn * asym);
-      if (sf != 0.0f) { idxOut[dst + m] = BINS + 1 + a; valOut[dst + m] = sf; ++m; }
+      if (sf != 0.0f) { oI[m] = BINS + 1 + a; oV[m] = sf; ++m; }
     }
     const float fm = (float)(fmi * (double)frameMask[j] * asym);
-    if (fm != 0.0f) { idxOut[dst + m] = BINS + 4; valOut[dst + m] = fm; ++m; }
-    if (colTi >= 0) { idxOut[dst + m] = colTi; valOut[dst + m] = 1.0f; ++m; }
+    if (fm != 0.0f) { oI[m] = BINS + 4; oV[m] = fm; ++m; }
+    if (colTi >= 0) { oI[m] = colTi; oV[m] = 1.0f; ++m; }
     const int cj = colTj[j];
-    if (cj >= 0) { idxOut[dst + m] = cj; valOut[dst + m] = 1.0f; ++m; }
-    for (int z = m; z < MAX_NZ; ++z) { idxOut[dst + z] = -1; valOut[dst + z] = 0.0f; }
+    if (cj >= 0) { oI[m] = cj; oV[m] = 1.0f; ++m; }
+    for (int z = m; z < MAX_NZ; ++z) { oI[z] = -1; oV[z] = 0.0f; }
+    if constexpr (StreamStores) {
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(idxOut + dst), _mm256_load_si256(reinterpret_cast<const __m256i*>(ti)));
+      _mm256_stream_ps(valOut + dst, _mm256_load_ps(tv));
+    }
     if (m > maxK) maxK = m;
   }
   return maxK;
@@ -2860,31 +2915,16 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
 struct Geometry { std::vector<int> bin; int bins = 39; std::vector<float> pseudoBetaMask2d, unitVector, backboneMask2d; };
 
 // templateGeometry (dense): each pair's distogram bin (-1 for none), masks and unit vector; chai's own distogram
-inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>& multichain, int tokens, bool chai,
-                                 bool addFrameEpsilon = false) {
+template <class GeomSink>
+inline void templateGeometryWithSink(const TemplateSlot& t, const std::vector<float>& multichain, int tokens, bool chai,
+                                     bool addFrameEpsilon, GeomSink& sink) {
   const int DGRAM_BINS = 39;
   const double DGRAM_MIN = 3.25, DGRAM_MAX = 50.75;
   const geom_detail::SoaFrames f = geom_detail::buildSoaFrames(t, tokens, addFrameEpsilon);
-  Geometry g;
   const size_t pairs = (size_t)tokens * (size_t)tokens;
   const bool usePar = pairs >= (size_t)262144 && tokens >= 64;
-  // Reserve without pre-zeroing and stream L1-resident tiles via insert() (single DRAM write pass).
-  // For large complexes, overlap the 4 output allocations across threads and emit rows in parallel.
-  if (usePar) {
-    detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) g.unitVector.resize(pairs * 3);
-        else if (k == 1) g.pseudoBetaMask2d.resize(pairs);
-        else if (k == 2) g.backboneMask2d.resize(pairs);
-        else g.bin.resize(pairs);
-      }
-    });
-  } else {
-    g.pseudoBetaMask2d.reserve(pairs);
-    g.backboneMask2d.reserve(pairs);
-    g.unitVector.reserve(pairs * 3);
-    g.bin.reserve(pairs);
-  }
+  sink.alloc(pairs, usePar);
+  if (pairs == 0) return;
 
   double lower[39];
   for (int bin = 0; bin < DGRAM_BINS; ++bin) {
@@ -2911,12 +2951,12 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
     }
   }
   const double frameEpsilon = addFrameEpsilon ? 1e-6 : 0.;
-#if LF_TEMPLATES_X86_AVX2
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx2 = f.allSafe && templatesHasAvx2();
 #endif
   auto computeGeomSlice = [&](int i, int j0, int j1, float* rPbm, float* rBbm, float* rUv, int* rBin) {
     const float* mcRow = multichain.data() + (size_t)i * (size_t)tokens;
-#if LF_TEMPLATES_X86_AVX2
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
     if (useAvx2) {
       geom_detail::templateGeometryTileAvx2(i, j0, j1, chai, addFrameEpsilon, f, mcRow, lower, chaiEdges,
                                             aligned.data(), rPbm, rBbm, rUv, rBin);
@@ -2980,16 +3020,25 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
     }
   };
   if (usePar) {
+    float* pbmBase = sink.pbmPtr();
+    float* bbmBase = sink.bbmPtr();
+    float* uvBase = sink.uvPtr();
+    int* binBase = sink.binPtr();
     detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
       for (size_t iu = lo; iu < hi; ++iu) {
         const size_t off = iu * (size_t)tokens;
-        computeGeomSlice((int)iu, 0, tokens,
-                         g.pseudoBetaMask2d.data() + off,
-                         g.backboneMask2d.data() + off,
-                         g.unitVector.data() + off * 3,
-                         g.bin.data() + off);
+        computeGeomSlice((int)iu, 0, tokens, pbmBase + off, bbmBase + off, uvBase + off * 3, binBase + off);
       }
     });
+  } else if (sink.directSerial()) {
+    float* pbmBase = sink.pbmPtr();
+    float* bbmBase = sink.bbmPtr();
+    float* uvBase = sink.uvPtr();
+    int* binBase = sink.binPtr();
+    for (int i = 0; i < tokens; ++i) {
+      const size_t off = (size_t)i * (size_t)tokens;
+      computeGeomSlice(i, 0, tokens, pbmBase + off, bbmBase + off, uvBase + off * 3, binBase + off);
+    }
   } else {
     constexpr int TILE = 256;
     alignas(32) float rPbm[TILE], rBbm[TILE], rUv[TILE * 3];
@@ -2999,14 +3048,47 @@ inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>
         const int j1 = std::min(j0 + TILE, tokens);
         const int cnt = j1 - j0;
         computeGeomSlice(i, j0, j1, rPbm, rBbm, rUv, rBin);
-        g.pseudoBetaMask2d.insert(g.pseudoBetaMask2d.end(), rPbm, rPbm + cnt);
-        g.backboneMask2d.insert(g.backboneMask2d.end(), rBbm, rBbm + cnt);
-        g.unitVector.insert(g.unitVector.end(), rUv, rUv + cnt * 3);
-        g.bin.insert(g.bin.end(), rBin, rBin + cnt);
+        sink.appendTile(rPbm, rBbm, rUv, rBin, cnt);
       }
     }
   }
-  return g;
+}
+
+inline Geometry templateGeometry(const TemplateSlot& t, const std::vector<float>& multichain, int tokens, bool chai,
+                                 bool addFrameEpsilon = false) {
+  struct VecGeomSink {
+    Geometry g;
+    void alloc(size_t pairs, bool usePar) {
+      if (usePar) {
+        detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+          for (size_t k = lo; k < hi; ++k) {
+            if (k == 0) g.unitVector.resize(pairs * 3);
+            else if (k == 1) g.pseudoBetaMask2d.resize(pairs);
+            else if (k == 2) g.backboneMask2d.resize(pairs);
+            else g.bin.resize(pairs);
+          }
+        });
+      } else {
+        g.pseudoBetaMask2d.reserve(pairs);
+        g.backboneMask2d.reserve(pairs);
+        g.unitVector.reserve(pairs * 3);
+        g.bin.reserve(pairs);
+      }
+    }
+    bool directSerial() const { return false; }
+    float* pbmPtr() { return g.pseudoBetaMask2d.data(); }
+    float* bbmPtr() { return g.backboneMask2d.data(); }
+    float* uvPtr() { return g.unitVector.data(); }
+    int* binPtr() { return g.bin.data(); }
+    void appendTile(const float* pbm, const float* bbm, const float* uv, const int* bin, int cnt) {
+      g.pseudoBetaMask2d.insert(g.pseudoBetaMask2d.end(), pbm, pbm + cnt);
+      g.backboneMask2d.insert(g.backboneMask2d.end(), bbm, bbm + cnt);
+      g.unitVector.insert(g.unitVector.end(), uv, uv + cnt * 3);
+      g.bin.insert(g.bin.end(), bin, bin + cnt);
+    }
+  } sink;
+  templateGeometryWithSink(t, multichain, tokens, chai, addFrameEpsilon, sink);
+  return std::move(sink.g);
 }
 
 // A fused embedder's feature row for one pair (dense, `width` columns) - protenix's 108, boltz2's 109, rf3's 66
@@ -3219,9 +3301,41 @@ inline void compactSparseRows(std::vector<int>& idx, std::vector<float>& val, si
   }
 }
 
+struct VecSparseSink {
+  std::vector<int>& idx;
+  std::vector<float>& val;
+  void alloc(size_t count, bool par) {
+    if (par) {
+      detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) idx.resize(count);
+          else val.resize(count);
+        }
+      });
+    } else {
+      idx.resize(count);
+      val.resize(count);
+    }
+  }
+  void reserveForAppend(size_t count) {
+    idx.clear(); idx.reserve(count);
+    val.clear(); val.reserve(count);
+  }
+  void appendTile(const int* rIdx, const float* rVal, size_t n) {
+    idx.insert(idx.end(), rIdx, rIdx + n);
+    val.insert(val.end(), rVal, rVal + n);
+  }
+  bool directSerial() const { return false; }
+  bool canStream32() const { return false; }
+  int* idxPtr() { return idx.data(); }
+  float* valPtr() { return val.data(); }
+  void compact(size_t rows, int maxNz, int K) { compactSparseRows(idx, val, rows, maxNz, K); }
+};
+
 // Single-pass direct sparse emitters (bit-exact with rosettafold3Rows / boltz2Rows / protenixRows + sparseRows).
-inline void sparseRosettafold3Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
-                                   std::vector<int>& idx, std::vector<float>& val, int& K) {
+template <class SparseSink>
+inline void sparseRosettafold3RowsWithSink(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
+                                           SparseSink& sink, int& K) {
   double bounds[63];
   for (int at = 0; at < 30; ++at) bounds[at] = 1.0 + at * 0.1;
   for (int at = 0; at < 33; ++at) bounds[30 + at] = 4.0 + at * 0.5;
@@ -3242,8 +3356,17 @@ inline void sparseRosettafold3Rows(const TemplateSlot& t, const std::vector<floa
   const size_t pairs = (size_t)tokens * (size_t)tokens;
   if (!anyCa) {
     K = 1;
-    idx.assign(pairs, -1);
-    val.assign(pairs, 0.0f);
+    sink.alloc(pairs, pairs >= (size_t)262144);
+    if (pairs > 0) {
+      int* ip = sink.idxPtr();
+      float* vp = sink.valPtr();
+      auto fillEmpty = [&](size_t lo, size_t hi, size_t) {
+        std::memset(ip + lo, 0xff, (hi - lo) * sizeof(int));
+        std::memset(vp + lo, 0, (hi - lo) * sizeof(float));
+      };
+      if (pairs >= (size_t)262144) detail::parallelFor(pairs, 65536, fillEmpty);
+      else fillEmpty(0, pairs, 0);
+    }
     return;
   }
   constexpr int MAX_NZ = 3;
@@ -3279,19 +3402,17 @@ inline void sparseRosettafold3Rows(const TemplateSlot& t, const std::vector<floa
     }
     return maxK;
   };
-  if (pairs >= (size_t)262144 && tokens >= 64) {
-    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) idx.resize(pairs * MAX_NZ);
-        else val.resize(pairs * MAX_NZ);
-      }
-    });
+  const bool usePar = pairs >= (size_t)262144 && tokens >= 64;
+  sink.alloc(pairs * MAX_NZ, usePar);
+  int* ip = sink.idxPtr();
+  float* vp = sink.valPtr();
+  if (usePar) {
     std::atomic<int> maxK{1};
     detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
       int tk = 1;
       for (size_t iu = lo; iu < hi; ++iu) {
         const size_t off = iu * (size_t)tokens * MAX_NZ;
-        const int rk = computeRf3Row((int)iu, idx.data() + off, val.data() + off);
+        const int rk = computeRf3Row((int)iu, ip + off, vp + off);
         if (rk > tk) tk = rk;
       }
       int prev = maxK.load(std::memory_order_relaxed);
@@ -3299,19 +3420,24 @@ inline void sparseRosettafold3Rows(const TemplateSlot& t, const std::vector<floa
     });
     K = maxK.load(std::memory_order_relaxed);
   } else {
-    idx.resize(pairs * MAX_NZ);
-    val.resize(pairs * MAX_NZ);
     for (int i = 0; i < tokens; ++i) {
       const size_t off = (size_t)i * (size_t)tokens * MAX_NZ;
-      const int rk = computeRf3Row(i, idx.data() + off, val.data() + off);
+      const int rk = computeRf3Row(i, ip + off, vp + off);
       if (rk > K) K = rk;
     }
   }
-  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+  sink.compact(pairs, MAX_NZ, K);
 }
 
-inline void sparseBoltz2Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
-                             std::vector<int>& idx, std::vector<float>& val, int& K) {
+inline void sparseRosettafold3Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
+                                   std::vector<int>& idx, std::vector<float>& val, int& K) {
+  VecSparseSink sink{idx, val};
+  sparseRosettafold3RowsWithSink(t, asymMask, tokens, sink, K);
+}
+
+template <class SparseSink>
+inline void sparseBoltz2RowsWithSink(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
+                                     SparseSink& sink, int& K) {
   const int BINS = 38, RESTYPES = 33, restypeAt = BINS + 1 + 3 + 1;
   std::vector<double> cbX((size_t)tokens), cbY((size_t)tokens), cbZ((size_t)tokens);
   std::vector<double> caX((size_t)tokens), caY((size_t)tokens), caZ((size_t)tokens);
@@ -3373,20 +3499,29 @@ inline void sparseBoltz2Rows(const TemplateSlot& t, const std::vector<float>& as
   const size_t pairs = (size_t)tokens * (size_t)tokens;
   constexpr int MAX_NZ = 8;
   K = 1;
-#if LF_TEMPLATES_X86_AVX2
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx2 = allFinite && templatesHasAvx2();
 #endif
-  auto computeBoltzSlice = [&](int i, int j0, int j1, int* rIdx, float* rVal) -> int {
+  auto computeBoltzSlice = [&](int i, int j0, int j1, int* rIdx, float* rVal, bool stream) -> int {
     const float* asymRow = asymMask.data() + (size_t)i * (size_t)tokens;
     const int ci = colTi[i];
-#if LF_TEMPLATES_X86_AVX2
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
     if (useAvx2) {
-      return geom_detail::sparseBoltz2TileAvx2(
+      if (stream) {
+        return geom_detail::sparseBoltz2TileAvx2<true>(
+            i, j0, j1, cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
+            trX.data(), trY.data(), trZ.data(),
+            r0.data(), r1.data(), r2.data(), r3.data(), r4.data(), r5.data(), r6.data(), r7.data(), r8.data(),
+            cbMask.data(), frameMask.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
+      }
+      return geom_detail::sparseBoltz2TileAvx2<false>(
           i, j0, j1, cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
           trX.data(), trY.data(), trZ.data(),
           r0.data(), r1.data(), r2.data(), r3.data(), r4.data(), r5.data(), r6.data(), r7.data(), r8.data(),
           cbMask.data(), frameMask.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
     }
+#else
+    (void)stream;
 #endif
     const double cbi0 = cbX[i], cbi1 = cbY[i], cbi2 = cbZ[i];
     const double cbmi = (double)cbMask[i], fmi = (double)frameMask[i];
@@ -3431,47 +3566,62 @@ inline void sparseBoltz2Rows(const TemplateSlot& t, const std::vector<float>& as
     return maxK;
   };
   if (pairs >= (size_t)262144 && tokens >= 64) {
-    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) idx.resize(pairs * MAX_NZ);
-        else val.resize(pairs * MAX_NZ);
-      }
-    });
+    sink.alloc(pairs * MAX_NZ, true);
+    int* ip = sink.idxPtr();
+    float* vp = sink.valPtr();
+    const bool doStream = sink.canStream32();
     std::atomic<int> maxK{1};
     detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
       int tk = 1;
       for (size_t iu = lo; iu < hi; ++iu) {
         const size_t off = iu * (size_t)tokens * MAX_NZ;
-        const int rk = computeBoltzSlice((int)iu, 0, tokens, idx.data() + off, val.data() + off);
+        const int rk = computeBoltzSlice((int)iu, 0, tokens, ip + off, vp + off, doStream);
         if (rk > tk) tk = rk;
       }
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && doStream) geom_detail::streamFenceAvx2();
+#endif
       int prev = maxK.load(std::memory_order_relaxed);
       while (tk > prev && !maxK.compare_exchange_weak(prev, tk, std::memory_order_relaxed)) {}
     });
     K = maxK.load(std::memory_order_relaxed);
+  } else if (sink.directSerial()) {
+    sink.alloc(pairs * MAX_NZ, false);
+    int* ip = sink.idxPtr();
+    float* vp = sink.valPtr();
+    for (int i = 0; i < tokens; ++i) {
+      const size_t off = (size_t)i * (size_t)tokens * MAX_NZ;
+      const int rk = computeBoltzSlice(i, 0, tokens, ip + off, vp + off, false);
+      if (rk > K) K = rk;
+    }
   } else {
     constexpr int TILE = 256;
-    idx.clear(); idx.reserve(pairs * MAX_NZ);
-    val.clear(); val.reserve(pairs * MAX_NZ);
+    sink.reserveForAppend(pairs * MAX_NZ);
     alignas(32) int rIdx[TILE * MAX_NZ];
     alignas(32) float rVal[TILE * MAX_NZ];
     for (int i = 0; i < tokens; ++i) {
       for (int j0 = 0; j0 < tokens; j0 += TILE) {
         const int j1 = std::min(j0 + TILE, tokens);
         const size_t tileElems = (size_t)(j1 - j0) * MAX_NZ;
-        const int rk = computeBoltzSlice(i, j0, j1, rIdx, rVal);
+        const int rk = computeBoltzSlice(i, j0, j1, rIdx, rVal, false);
         if (rk > K) K = rk;
-        idx.insert(idx.end(), rIdx, rIdx + tileElems);
-        val.insert(val.end(), rVal, rVal + tileElems);
+        sink.appendTile(rIdx, rVal, tileElems);
       }
     }
   }
-  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+  sink.compact(pairs, MAX_NZ, K);
 }
 
-inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& mask, int tokens,
-                               int distogramBins, int restypes,
-                               std::vector<int>& idx, std::vector<float>& val, int& K) {
+inline void sparseBoltz2Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens,
+                             std::vector<int>& idx, std::vector<float>& val, int& K) {
+  VecSparseSink sink{idx, val};
+  sparseBoltz2RowsWithSink(t, asymMask, tokens, sink, K);
+}
+
+template <class SparseSink>
+inline void sparseProtenixRowsWithSink(const TemplateSlot& t, const std::vector<float>& mask, int tokens,
+                                       int distogramBins, int restypes,
+                                       SparseSink& sink, int& K) {
   if (distogramBins != 39) throw std::runtime_error("this dialect wants " + std::to_string(distogramBins) + " distogram bins and templateGeometry computes 39");
   static constexpr int vendorRestype[] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
@@ -3497,45 +3647,19 @@ inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& 
     for (size_t k = 0; k < pairs; ++k) if (!std::isfinite(mask[k])) { maskFinite = false; break; }
     if (maskFinite) {
       K = anyMapped ? 2 : 1;
-      if (pairs >= (size_t)262144 && tokens >= 64) {
-        detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
-          for (size_t k = lo; k < hi; ++k) {
-            if (k == 0) idx.resize(pairs * (size_t)K);
-            else val.resize(pairs * (size_t)K);
-          }
-        });
-        detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
-          int* ip = idx.data();
-          float* vp = val.data();
-          for (size_t iu = lo; iu < hi; ++iu) {
-            int* idxRow = ip + iu * (size_t)tokens * (size_t)K;
-            float* valRow = vp + iu * (size_t)tokens * (size_t)K;
-            std::memset(idxRow, 0xff, (size_t)tokens * (size_t)K * sizeof(int));
-            std::memset(valRow, 0, (size_t)tokens * (size_t)K * sizeof(float));
-            if (anyMapped) {
-              const int cj = colJ[iu];
-              for (int j = 0; j < tokens; ++j) {
-                int m = 0;
-                if (colI[j] >= 0) { idxRow[(size_t)j * (size_t)K + m] = colI[j]; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
-                if (cj >= 0) { idxRow[(size_t)j * (size_t)K + m] = cj; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
-              }
-            }
-          }
-        });
-      } else {
-        idx.resize(pairs * (size_t)K);
-        val.resize(pairs * (size_t)K);
-        if (pairs) {
-          std::memset(idx.data(), 0xff, pairs * (size_t)K * sizeof(int));
-          std::memset(val.data(), 0, pairs * (size_t)K * sizeof(float));
-        }
-        if (anyMapped) {
-          int* ip = idx.data();
-          float* vp = val.data();
-          for (int i = 0; i < tokens; ++i) {
-            const int cj = colJ[i];
-            int* idxRow = ip + (size_t)i * (size_t)tokens * (size_t)K;
-            float* valRow = vp + (size_t)i * (size_t)tokens * (size_t)K;
+      const bool usePar = pairs >= (size_t)262144 && tokens >= 64;
+      sink.alloc(pairs * (size_t)K, usePar);
+      if (pairs == 0) return;
+      int* ip = sink.idxPtr();
+      float* vp = sink.valPtr();
+      auto fillNoGeom = [&](size_t lo, size_t hi, size_t) {
+        for (size_t iu = lo; iu < hi; ++iu) {
+          int* idxRow = ip + iu * (size_t)tokens * (size_t)K;
+          float* valRow = vp + iu * (size_t)tokens * (size_t)K;
+          std::memset(idxRow, 0xff, (size_t)tokens * (size_t)K * sizeof(int));
+          std::memset(valRow, 0, (size_t)tokens * (size_t)K * sizeof(float));
+          if (anyMapped) {
+            const int cj = colJ[iu];
             for (int j = 0; j < tokens; ++j) {
               int m = 0;
               if (colI[j] >= 0) { idxRow[(size_t)j * (size_t)K + m] = colI[j]; valRow[(size_t)j * (size_t)K + m] = 1.0f; ++m; }
@@ -3543,7 +3667,9 @@ inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& 
             }
           }
         }
-      }
+      };
+      if (usePar) detail::parallelFor((size_t)tokens, 32, fillNoGeom);
+      else fillNoGeom(0, (size_t)tokens, 0);
       return;
     }
   }
@@ -3555,17 +3681,23 @@ inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& 
   }
   constexpr int MAX_NZ = 8;
   K = 1;
-#if LF_TEMPLATES_X86_AVX2
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx2 = f.allSafe && templatesHasAvx2();
 #endif
-  auto computeProtenixSlice = [&](int i, int j0, int j1, int* rIdx, float* rVal) -> int {
+  auto computeProtenixSlice = [&](int i, int j0, int j1, int* rIdx, float* rVal, bool stream) -> int {
     const float* mcRow = mask.data() + (size_t)i * (size_t)tokens;
     const int cj = colJ[i];
-#if LF_TEMPLATES_X86_AVX2
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
     if (useAvx2) {
-      return geom_detail::sparseProtenixTileAvx2(
+      if (stream) {
+        return geom_detail::sparseProtenixTileAvx2<true>(
+            i, j0, j1, f, mcRow, lower, colI.data(), cj, distogramBins, vectorAt, rIdx, rVal);
+      }
+      return geom_detail::sparseProtenixTileAvx2<false>(
           i, j0, j1, f, mcRow, lower, colI.data(), cj, distogramBins, vectorAt, rIdx, rVal);
     }
+#else
+    (void)stream;
 #endif
     const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
     const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
@@ -3615,59 +3747,78 @@ inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& 
     return maxK;
   };
   if (pairs >= (size_t)262144 && tokens >= 64) {
-    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) idx.resize(pairs * MAX_NZ);
-        else val.resize(pairs * MAX_NZ);
-      }
-    });
+    sink.alloc(pairs * MAX_NZ, true);
+    int* ip = sink.idxPtr();
+    float* vp = sink.valPtr();
+    const bool doStream = sink.canStream32();
     std::atomic<int> maxK{1};
     detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
       int tk = 1;
       for (size_t iu = lo; iu < hi; ++iu) {
         const size_t off = iu * (size_t)tokens * MAX_NZ;
-        const int rk = computeProtenixSlice((int)iu, 0, tokens, idx.data() + off, val.data() + off);
+        const int rk = computeProtenixSlice((int)iu, 0, tokens, ip + off, vp + off, doStream);
         if (rk > tk) tk = rk;
       }
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && doStream) geom_detail::streamFenceAvx2();
+#endif
       int prev = maxK.load(std::memory_order_relaxed);
       while (tk > prev && !maxK.compare_exchange_weak(prev, tk, std::memory_order_relaxed)) {}
     });
     K = maxK.load(std::memory_order_relaxed);
+  } else if (sink.directSerial()) {
+    sink.alloc(pairs * MAX_NZ, false);
+    int* ip = sink.idxPtr();
+    float* vp = sink.valPtr();
+    for (int i = 0; i < tokens; ++i) {
+      const size_t off = (size_t)i * (size_t)tokens * MAX_NZ;
+      const int rk = computeProtenixSlice(i, 0, tokens, ip + off, vp + off, false);
+      if (rk > K) K = rk;
+    }
   } else {
     constexpr int TILE = 256;
-    idx.clear(); idx.reserve(pairs * MAX_NZ);
-    val.clear(); val.reserve(pairs * MAX_NZ);
+    sink.reserveForAppend(pairs * MAX_NZ);
     alignas(32) int rIdx[TILE * MAX_NZ];
     alignas(32) float rVal[TILE * MAX_NZ];
     for (int i = 0; i < tokens; ++i) {
       for (int j0 = 0; j0 < tokens; j0 += TILE) {
         const int j1 = std::min(j0 + TILE, tokens);
         const size_t tileElems = (size_t)(j1 - j0) * MAX_NZ;
-        const int rk = computeProtenixSlice(i, j0, j1, rIdx, rVal);
+        const int rk = computeProtenixSlice(i, j0, j1, rIdx, rVal, false);
         if (rk > K) K = rk;
-        idx.insert(idx.end(), rIdx, rIdx + tileElems);
-        val.insert(val.end(), rVal, rVal + tileElems);
+        sink.appendTile(rIdx, rVal, tileElems);
       }
     }
   }
-  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+  sink.compact(pairs, MAX_NZ, K);
+}
+
+inline void sparseProtenixRows(const TemplateSlot& t, const std::vector<float>& mask, int tokens,
+                               int distogramBins, int restypes,
+                               std::vector<int>& idx, std::vector<float>& val, int& K) {
+  VecSparseSink sink{idx, val};
+  sparseProtenixRowsWithSink(t, mask, tokens, distogramBins, restypes, sink, K);
 }
 
 // Single-pass zero-intermediate RF3 multi-slot merger (bit-exact with af3_export.h's meanFeatures + sparseRows):
 // eliminates the O(N^2 * 66) dense matrix (264 MB at N=1000) and per-pair std::function overhead.
-inline void sparseRosettafold3MeanRows(const std::vector<const TemplateSlot*>& slots,
-                                       const std::vector<const std::vector<float>*>& masks,
-                                       int tokens, std::vector<int>& idx, std::vector<float>& val, int& K) {
+template <class SparseSink>
+inline void sparseRosettafold3MeanRowsWithSink(const std::vector<const TemplateSlot*>& slots,
+                                               const std::vector<const std::vector<float>*>& masks,
+                                               int tokens, SparseSink& sink, int& K) {
   const size_t pairs = (size_t)tokens * (size_t)tokens;
   const size_t nSlots = slots.size();
   if (nSlots == 0 || tokens <= 0) {
     K = 1;
-    idx.assign(pairs, -1);
-    val.assign(pairs, 0.0f);
+    sink.alloc(pairs, pairs >= (size_t)262144);
+    if (pairs > 0) {
+      std::memset(sink.idxPtr(), 0xff, pairs * sizeof(int));
+      std::memset(sink.valPtr(), 0, pairs * sizeof(float));
+    }
     return;
   }
   if (nSlots == 1) {
-    sparseRosettafold3Rows(*slots[0], *masks[0], tokens, idx, val, K);
+    sparseRosettafold3RowsWithSink(*slots[0], *masks[0], tokens, sink, K);
     return;
   }
   double bounds[63];
@@ -3701,29 +3852,30 @@ inline void sparseRosettafold3MeanRows(const std::vector<const TemplateSlot*>& s
   }
   if (!anyOverall) {
     K = 1;
-    idx.assign(pairs, -1);
-    val.assign(pairs, 0.0f);
+    sink.alloc(pairs, pairs >= (size_t)262144);
+    if (pairs > 0) {
+      int* ip = sink.idxPtr();
+      float* vp = sink.valPtr();
+      auto fillEmpty = [&](size_t lo, size_t hi, size_t) {
+        std::memset(ip + lo, 0xff, (hi - lo) * sizeof(int));
+        std::memset(vp + lo, 0, (hi - lo) * sizeof(float));
+      };
+      if (pairs >= (size_t)262144) detail::parallelFor(pairs, 65536, fillEmpty);
+      else fillEmpty(0, pairs, 0);
+    }
     return;
   }
   constexpr int MAX_NZ = 3;
-  if (pairs >= (size_t)262144) {
-    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) idx.resize(pairs * MAX_NZ);
-        else val.resize(pairs * MAX_NZ);
-      }
-    });
-  } else {
-    idx.resize(pairs * MAX_NZ);
-    val.resize(pairs * MAX_NZ);
-  }
+  sink.alloc(pairs * MAX_NZ, pairs >= (size_t)262144);
+  int* ip = sink.idxPtr();
+  float* vp = sink.valPtr();
   K = 1;
   auto fillRange = [&](size_t lo, size_t hi, size_t tid, int* localK) {
     int tk = 1;
     for (size_t iu = lo; iu < hi; ++iu) {
       const int i = (int)iu;
-      int* idxRow = idx.data() + iu * (size_t)tokens * MAX_NZ;
-      float* valRow = val.data() + iu * (size_t)tokens * MAX_NZ;
+      int* idxRow = ip + iu * (size_t)tokens * MAX_NZ;
+      float* valRow = vp + iu * (size_t)tokens * MAX_NZ;
       const size_t rowOff = iu * (size_t)tokens;
       for (int j = 0; j < tokens; ++j) {
         const size_t dst = (size_t)j * MAX_NZ;
@@ -3770,10 +3922,18 @@ inline void sparseRosettafold3MeanRows(const std::vector<const TemplateSlot*>& s
     fillRange(0, (size_t)tokens, 0, localK);
     if (localK[0] > K) K = localK[0];
   }
-  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+  sink.compact(pairs, MAX_NZ, K);
 }
 
-#if LF_TEMPLATES_X86_AVX2
+inline void sparseRosettafold3MeanRows(const std::vector<const TemplateSlot*>& slots,
+                                       const std::vector<const std::vector<float>*>& masks,
+                                       int tokens, std::vector<int>& idx, std::vector<float>& val, int& K) {
+  VecSparseSink sink{idx, val};
+  sparseRosettafold3MeanRowsWithSink(slots, masks, tokens, sink, K);
+}
+
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+template <bool StreamStores = false>
 __attribute__((target("avx2")))
 inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
                             const float* cbX, const float* cbY, const float* cbZ,
@@ -3794,6 +3954,8 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
   const __m256 vR3 = _mm256_set1_ps(ri[3]), vR4 = _mm256_set1_ps(ri[4]), vR5 = _mm256_set1_ps(ri[5]);
   const __m256 vR6 = _mm256_set1_ps(ri[6]), vR7 = _mm256_set1_ps(ri[7]), vR8 = _mm256_set1_ps(ri[8]);
   alignas(32) float d2A[8], r39A[8], u0A[8], u1A[8], u2A[8], r43A[8];
+  alignas(32) int ti[8];
+  alignas(32) float tv[8];
   int tk = 1;
   int j = 0;
   for (; j + 8 <= tokens; j += 8) {
@@ -3801,11 +3963,7 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     if (_mm256_movemask_ps(_mm256_cmp_ps(vAsym, vZero, _CMP_NEQ_UQ)) == 0) {
       for (int k = 0; k < 8; ++k) {
         const size_t dst = (size_t)(j + k) * MAX_NZ;
-        const int cj = colJ[j + k];
-        int m = 0;
-        if (cj >= 0) { idxRow[dst + m] = cj; valRow[dst + m] = 1.0f; ++m; }
-        if (ci >= 0) { idxRow[dst + m] = ci; valRow[dst + m] = 1.0f; ++m; }
-        for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
+        const int m = geom_detail::emitPair2Avx2<StreamStores>(idxRow + dst, valRow + dst, colJ[j + k], ci);
         if (m > tk) tk = m;
       }
       continue;
@@ -3837,6 +3995,8 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
       const size_t dst = (size_t)(j + k) * MAX_NZ;
       const float asym = asymRow[j + k];
       const int cj = colJ[j + k];
+      int* oI = StreamStores ? ti : (idxRow + dst);
+      float* oV = StreamStores ? tv : (valRow + dst);
       int m = 0;
       if (asym != 0.0f) {
         const float d2 = d2A[k];
@@ -3848,19 +4008,23 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
             else hiB = mid - 1;
           }
           const float hiEdge = loB + 1 < 39 ? lower[loB + 1] : 1e8f;
-          if (d2 > lower[loB] && d2 < hiEdge) { idxRow[dst + m] = loB; valRow[dst + m] = asym; ++m; }
+          if (d2 > lower[loB] && d2 < hiEdge) { oI[m] = loB; oV[m] = asym; ++m; }
         }
         if (r39A[k] != 0.0f) {
-          idxRow[dst + m] = 39; valRow[dst + m] = r39A[k]; ++m;
-          if (u0A[k] != 0.0f) { idxRow[dst + m] = 40; valRow[dst + m] = u0A[k]; ++m; }
-          if (u1A[k] != 0.0f) { idxRow[dst + m] = 41; valRow[dst + m] = u1A[k]; ++m; }
-          if (u2A[k] != 0.0f) { idxRow[dst + m] = 42; valRow[dst + m] = u2A[k]; ++m; }
+          oI[m] = 39; oV[m] = r39A[k]; ++m;
+          if (u0A[k] != 0.0f) { oI[m] = 40; oV[m] = u0A[k]; ++m; }
+          if (u1A[k] != 0.0f) { oI[m] = 41; oV[m] = u1A[k]; ++m; }
+          if (u2A[k] != 0.0f) { oI[m] = 42; oV[m] = u2A[k]; ++m; }
         }
-        if (r43A[k] != 0.0f) { idxRow[dst + m] = 43; valRow[dst + m] = r43A[k]; ++m; }
+        if (r43A[k] != 0.0f) { oI[m] = 43; oV[m] = r43A[k]; ++m; }
       }
-      if (cj >= 0) { idxRow[dst + m] = cj; valRow[dst + m] = 1.0f; ++m; }
-      if (ci >= 0) { idxRow[dst + m] = ci; valRow[dst + m] = 1.0f; ++m; }
-      for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
+      if (cj >= 0) { oI[m] = cj; oV[m] = 1.0f; ++m; }
+      if (ci >= 0) { oI[m] = ci; oV[m] = 1.0f; ++m; }
+      for (int z = m; z < MAX_NZ; ++z) { oI[z] = -1; oV[z] = 0.0f; }
+      if constexpr (StreamStores) {
+        _mm256_stream_si256(reinterpret_cast<__m256i*>(idxRow + dst), _mm256_load_si256(reinterpret_cast<const __m256i*>(ti)));
+        _mm256_stream_ps(valRow + dst, _mm256_load_ps(tv));
+      }
       if (m > tk) tk = m;
     }
   }
@@ -3868,14 +4032,14 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     const size_t dst = (size_t)j * MAX_NZ;
     const float asym = asymRow[j];
     const int cj = colJ[j];
-    int m = 0;
     if (asym == 0.0f) {
-      if (cj >= 0) { idxRow[dst + m] = cj; valRow[dst + m] = 1.0f; ++m; }
-      if (ci >= 0) { idxRow[dst + m] = ci; valRow[dst + m] = 1.0f; ++m; }
-      for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
+      const int m = geom_detail::emitPair2Avx2<StreamStores>(idxRow + dst, valRow + dst, cj, ci);
       if (m > tk) tk = m;
       continue;
     }
+    int* oI = StreamStores ? ti : (idxRow + dst);
+    float* oV = StreamStores ? tv : (valRow + dst);
+    int m = 0;
     const float d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2c = cbi2 - cbZ[j];
     float d2 = 0.0f;
     d2 += d0 * d0; d2 += d1 * d1; d2 += d2c * d2c;
@@ -3887,12 +4051,12 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
         else hiB = mid - 1;
       }
       const float hiEdge = loB + 1 < 39 ? lower[loB + 1] : 1e8f;
-      if (d2 > lower[loB] && d2 < hiEdge) { idxRow[dst + m] = loB; valRow[dst + m] = asym; ++m; }
+      if (d2 > lower[loB] && d2 < hiEdge) { oI[m] = loB; oV[m] = asym; ++m; }
     }
     const float fr = fmi * frameMask[j];
     const float r39 = fr * asym;
     if (r39 != 0.0f) {
-      idxRow[dst + m] = 39; valRow[dst + m] = r39; ++m;
+      oI[m] = 39; oV[m] = r39; ++m;
       const float dx0 = caX[j] - cai0, dx1 = caY[j] - cai1, dx2 = caZ[j] - cai2;
       float v0 = 0.0f; v0 += ri[0] * dx0; v0 += ri[3] * dx1; v0 += ri[6] * dx2;
       float v1 = 0.0f; v1 += ri[1] * dx0; v1 += ri[4] * dx1; v1 += ri[7] * dx2;
@@ -3901,15 +4065,19 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
       const float u0 = v0 / norm * fr * asym;
       const float u1 = v1 / norm * fr * asym;
       const float u2 = v2 / norm * fr * asym;
-      if (u0 != 0.0f) { idxRow[dst + m] = 40; valRow[dst + m] = u0; ++m; }
-      if (u1 != 0.0f) { idxRow[dst + m] = 41; valRow[dst + m] = u1; ++m; }
-      if (u2 != 0.0f) { idxRow[dst + m] = 42; valRow[dst + m] = u2; ++m; }
+      if (u0 != 0.0f) { oI[m] = 40; oV[m] = u0; ++m; }
+      if (u1 != 0.0f) { oI[m] = 41; oV[m] = u1; ++m; }
+      if (u2 != 0.0f) { oI[m] = 42; oV[m] = u2; ++m; }
     }
     const float r43 = cbmi * cbMask[j] * asym;
-    if (r43 != 0.0f) { idxRow[dst + m] = 43; valRow[dst + m] = r43; ++m; }
-    if (cj >= 0) { idxRow[dst + m] = cj; valRow[dst + m] = 1.0f; ++m; }
-    if (ci >= 0) { idxRow[dst + m] = ci; valRow[dst + m] = 1.0f; ++m; }
-    for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
+    if (r43 != 0.0f) { oI[m] = 43; oV[m] = r43; ++m; }
+    if (cj >= 0) { oI[m] = cj; oV[m] = 1.0f; ++m; }
+    if (ci >= 0) { oI[m] = ci; oV[m] = 1.0f; ++m; }
+    for (int z = m; z < MAX_NZ; ++z) { oI[z] = -1; oV[z] = 0.0f; }
+    if constexpr (StreamStores) {
+      _mm256_stream_si256(reinterpret_cast<__m256i*>(idxRow + dst), _mm256_load_si256(reinterpret_cast<const __m256i*>(ti)));
+      _mm256_stream_ps(valRow + dst, _mm256_load_ps(tv));
+    }
     if (m > tk) tk = m;
   }
   return tk;
@@ -3917,8 +4085,9 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
 #endif
 
 // Single-pass zero-intermediate HelixFold3 sparse emitter (bit-exact with hf3Rows + sparseRows for both real & empty slots).
-inline void sparseHf3Rows(const TemplateSlot* t, const std::vector<int>& aatype, const std::vector<float>& asymMask,
-                          int tokens, std::vector<int>& idx, std::vector<float>& val, int& K) {
+template <class SparseSink>
+inline void sparseHf3RowsWithSink(const TemplateSlot* t, const std::vector<int>& aatype, const std::vector<float>& asymMask,
+                                  int tokens, SparseSink& sink, int& K) {
   const size_t pairs = (size_t)tokens * (size_t)tokens;
   std::vector<int> colJ((size_t)tokens, -1), colI((size_t)tokens, -1);
   bool anyColJ = false, anyColI = false;
@@ -3933,23 +4102,15 @@ inline void sparseHf3Rows(const TemplateSlot* t, const std::vector<int>& aatype,
   }
   if (t == nullptr) {
     K = (anyColJ && anyColI) ? 2 : 1;
-    if (pairs >= (size_t)262144) {
-      detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
-        for (size_t k = lo; k < hi; ++k) {
-          if (k == 0) idx.resize(pairs * (size_t)K);
-          else val.resize(pairs * (size_t)K);
-        }
-      });
-    } else {
-      idx.resize(pairs * (size_t)K);
-      val.resize(pairs * (size_t)K);
-    }
+    sink.alloc(pairs * (size_t)K, pairs >= (size_t)262144);
     if (pairs == 0) return;
+    int* ip = sink.idxPtr();
+    float* vp = sink.valPtr();
     auto fillEmpty = [&](size_t lo, size_t hi, size_t) {
       for (size_t iu = lo; iu < hi; ++iu) {
         const int ci = colI[iu];
-        int* idxRow = idx.data() + iu * (size_t)tokens * (size_t)K;
-        float* valRow = val.data() + iu * (size_t)tokens * (size_t)K;
+        int* idxRow = ip + iu * (size_t)tokens * (size_t)K;
+        float* valRow = vp + iu * (size_t)tokens * (size_t)K;
         if (K == 2) {
           for (int j = 0; j < tokens; ++j) {
             const int cj = colJ[j];
@@ -4021,35 +4182,32 @@ inline void sparseHf3Rows(const TemplateSlot* t, const std::vector<int>& aatype,
     lower[k] = e * e;
   }
   constexpr int MAX_NZ = 8;
-  if (pairs >= (size_t)262144) {
-    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) idx.resize(pairs * MAX_NZ);
-        else val.resize(pairs * MAX_NZ);
-      }
-    });
-  } else {
-    idx.resize(pairs * MAX_NZ);
-    val.resize(pairs * MAX_NZ);
-  }
+  const bool usePar = pairs >= (size_t)262144;
+  sink.alloc(pairs * MAX_NZ, usePar);
+  int* ip = sink.idxPtr();
+  float* vp = sink.valPtr();
   K = 1;
-#if LF_TEMPLATES_X86_AVX2
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx2 = allFinite && templatesHasAvx2();
+  const bool doStream = usePar && useAvx2 && sink.canStream32();
 #endif
   auto fillRange = [&](size_t lo, size_t hi, size_t, std::atomic<int>& globalK) {
     int tk = 1;
     for (size_t iu = lo; iu < hi; ++iu) {
       const int i = (int)iu;
-      int* idxRow = idx.data() + iu * (size_t)tokens * MAX_NZ;
-      float* valRow = val.data() + iu * (size_t)tokens * MAX_NZ;
-#if LF_TEMPLATES_X86_AVX2
+      int* idxRow = ip + iu * (size_t)tokens * MAX_NZ;
+      float* valRow = vp + iu * (size_t)tokens * MAX_NZ;
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
       if (useAvx2) {
-        const int rk = sparseHf3RowAvx2(
-            i, tokens, asymMask.data() + iu * (size_t)tokens,
-            cbX.data(), cbY.data(), cbZ.data(),
-            caX.data(), caY.data(), caZ.data(),
-            frameMask.data(), cbMask.data(), rot.data() + (size_t)i * 9,
-            colJ.data(), colI[i], lower, idxRow, valRow);
+        const int rk = doStream
+            ? sparseHf3RowAvx2<true>(i, tokens, asymMask.data() + iu * (size_t)tokens,
+                                     cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
+                                     frameMask.data(), cbMask.data(), rot.data() + (size_t)i * 9,
+                                     colJ.data(), colI[i], lower, idxRow, valRow)
+            : sparseHf3RowAvx2<false>(i, tokens, asymMask.data() + iu * (size_t)tokens,
+                                      cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
+                                      frameMask.data(), cbMask.data(), rot.data() + (size_t)i * 9,
+                                      colJ.data(), colI[i], lower, idxRow, valRow);
         if (rk > tk) tk = rk;
         continue;
       }
@@ -4115,17 +4273,26 @@ inline void sparseHf3Rows(const TemplateSlot* t, const std::vector<int>& aatype,
         if (m > tk) tk = m;
       }
     }
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+    if (doStream) geom_detail::streamFenceAvx2();
+#endif
     int prev = globalK.load(std::memory_order_relaxed);
     while (tk > prev && !globalK.compare_exchange_weak(prev, tk, std::memory_order_relaxed)) {}
   };
   std::atomic<int> maxK{1};
-  if (pairs >= (size_t)262144) {
+  if (usePar) {
     detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t tid) { fillRange(lo, hi, tid, maxK); });
   } else {
     fillRange(0, (size_t)tokens, 0, maxK);
   }
   K = maxK.load(std::memory_order_relaxed);
-  compactSparseRows(idx, val, pairs, MAX_NZ, K);
+  sink.compact(pairs, MAX_NZ, K);
+}
+
+inline void sparseHf3Rows(const TemplateSlot* t, const std::vector<int>& aatype, const std::vector<float>& asymMask,
+                          int tokens, std::vector<int>& idx, std::vector<float>& val, int& K) {
+  VecSparseSink sink{idx, val};
+  sparseHf3RowsWithSink(t, aatype, asymMask, tokens, sink, K);
 }
 
 // sparseTemplateFeatures over rows: K the most nonzeros any row has (at least 1), each row's (column, value) in column
