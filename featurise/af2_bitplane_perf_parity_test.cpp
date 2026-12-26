@@ -485,18 +485,88 @@ int main() {
     }
   }
 
-  // 5. Large skewed cluster (numMembers >= 256, exercises column-range parallel split + overflow deletion in cluster).
+  // 5. Large skewed cluster (keep multi-cluster case below gate, plus exact column-range split gate coverage).
   {
     const std::string skewA3m = makeRandomA3m(300, 420, 5555u, false, true, false, false);
     for (bool multimer : {false, true}) {
       lf::Af2Options o;
       o.recycles = 1;
-      o.maxMsa = 5;  // forces ~415 rows into 5 clusters -> column split triggered
+      o.maxMsa = 5;  // cWork <= 416 * 300 = 124,800 < 262,144 (exercises unsplit medium-cluster path)
       o.maxExtra = 100;
       o.seed = 7;
       o.multimerClustering = multimer;
       verifyExact(skewA3m, o, "skewed_column_split");
       ++checked;
+    }
+    // Exact column-split gate: maxMsa=1 with 512 distinct rows including query -> numMembers=511 (numMembers+1=512).
+    // L=511 -> cWork=261,632 (<262,144, unsplit); L=512 -> 262,144 (exact, 4 ranges 0/128/256/384);
+    // L=513 -> 262,656 (above, 4 ranges 0/128/256/384 with 129-wide tail).
+    // Places deletion counts 254, 255, and 310 at 0-based columns 127, 128, and L-1 (510/511/512)
+    // to exercise both normal and overflow row-base offsets beyond the first split.
+    auto makeColumnSplitA3m = [](int L, bool withOverflow) -> std::string {
+      static const char AA[] = "ARNDCQEGHILKMFPSTWYV";
+      constexpr int N = 512;
+      std::string out = ">q\n" + std::string((size_t)L, 'A') + "\n";
+      for (int r = 1; r < N; ++r) {
+        std::string seq((size_t)L, 'A');
+        // Guarantee all 512 rows are distinct (unique base-20 encoding in columns 0..2).
+        seq[0] = AA[r % 20];
+        seq[1] = AA[(r / 20) % 20];
+        seq[2] = AA[(r / 400) % 20];
+        out += ">m" + std::to_string(r) + "\n";
+        std::string row;
+        row.reserve((size_t)L + 400);
+        for (int c = 0; c < L; ++c) {
+          if (withOverflow) {
+            if (r == 1 && c == 127) row.append(254, 'a');
+            else if (r == 2 && c == 128) row.append(255, 'a');
+            else if (r == 3 && c == L - 1) row.append(310, 'a');
+          } else {
+            if (r == 1 && c == 127) row.append(254, 'a');
+            else if (r == 2 && c == 128) row.append(254, 'a');
+            else if (r == 3 && c == L - 1) row.append(254, 'a');
+          }
+          row.push_back(seq[(size_t)c]);
+        }
+        out += row + "\n";
+      }
+      return out;
+    };
+    for (int L : {511, 512, 513}) {
+      const std::string splitA3m = makeColumnSplitA3m(L, true);
+      const lf::A3m parsed = lf::parseA3m(splitA3m);
+      require(parsed.depth == 512 && parsed.length == L, "column_split_dims");
+      require(parsed.deletions[1][127] == 254, "column_split_del_127");
+      require(parsed.deletions[2][128] == 255, "column_split_del_128");
+      require(parsed.deletions[3][L - 1] == 310, "column_split_del_end");
+      for (bool multimer : {false, true}) {
+        lf::Af2Options o;
+        o.recycles = 1;
+        o.maxMsa = 1;
+        o.maxExtra = 64;
+        o.seed = 19;
+        o.multimerClustering = multimer;
+        verifyExact(splitA3m, o, "column_split_gate_ov");
+        ++checked;
+      }
+    }
+    {
+      const std::string splitNoOvA3m = makeColumnSplitA3m(513, false);
+      const lf::A3m parsed = lf::parseA3m(splitNoOvA3m);
+      require(parsed.depth == 512 && parsed.length == 513, "column_split_no_ov_dims");
+      require(parsed.deletions[1][127] == 254, "column_split_no_ov_127");
+      require(parsed.deletions[2][128] == 254, "column_split_no_ov_128");
+      require(parsed.deletions[3][512] == 254, "column_split_no_ov_512");
+      for (bool multimer : {false, true}) {
+        lf::Af2Options o;
+        o.recycles = 1;
+        o.maxMsa = 1;
+        o.maxExtra = 64;
+        o.seed = 23;
+        o.multimerClustering = multimer;
+        verifyExact(splitNoOvA3m, o, "column_split_gate_no_ov");
+        ++checked;
+      }
     }
   }
 
