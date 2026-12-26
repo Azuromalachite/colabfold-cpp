@@ -234,7 +234,7 @@ class Reader {
     Json v = block(0);
     // A line left over is past the subset (an anchor, a wrapped scalar): refused, not dropped with all after it.
     if (pos_ < lines_.size()) throw std::runtime_error("Unsupported YAML at: " + lines_[pos_].content);
-    return v.kind == Json::Null && lines_.empty() ? object() : (v.kind == Json::Null ? object() : v);
+    return v.kind == Json::Null ? object() : v;
   }
 
  private:

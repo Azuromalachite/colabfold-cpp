@@ -8,7 +8,6 @@
 #include <string>
 #include <utility>
 #include <array>
-#include <map>
 #include <vector>
 
 namespace lf {

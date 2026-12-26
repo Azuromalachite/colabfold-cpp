@@ -88,7 +88,6 @@ inline float pdbRound(float v) { char b[32]; snprintf(b, sizeof b, "%.3f", v); r
 inline bool hasClash(const std::vector<ScoreAtom>& atoms, const std::vector<ScoreChain>& chains, const float* x) {
   struct P { float x, y, z; int chain, seq; };
   std::vector<P> pts;
-  std::vector<int> chainOf;
   for (size_t c = 0; c < chains.size(); ++c) {
     if (!chains[c].polymer) continue;
     for (auto& r : chains[c].residues) for (size_t i : r.atoms) {
