@@ -58,7 +58,7 @@ struct CompGraph {
   bool hasConformer = false;                       // conformer: every atom's ideal coordinates, else its model ones,
   std::vector<std::array<double, 3>> conformer;    // else none (featurise.h componentStereoCentres; ccd-component.js)
 };
-struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph; std::string type, oneLetter; };
+struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph; std::string type, oneLetter; bool fromUser = false; };
 struct Component {
   std::string code;
   std::vector<CompAtom> atoms;
@@ -72,6 +72,7 @@ struct Component {
   std::string oneLetter;           // _chem_comp.one_letter_code, "" for ? or absent
   CompGraph graph;
   bool standard = false;           // a standard residue rf3 atomises for its ligand bond (featurise.js)
+  bool fromUser = false;           // read from the job's userCCD
 };
 
 inline std::string trimWs(const std::string& s) {
@@ -1075,10 +1076,11 @@ inline Component ligandChain(const std::vector<Component>& components) {
   Component out;
   for (auto& comp : components) {
     int from = (int)out.atoms.size();
-    out.residues.push_back({comp.code, from, (int)comp.atoms.size(), comp.glycan, comp.graph, comp.type, comp.oneLetter});
+    out.residues.push_back({comp.code, from, (int)comp.atoms.size(), comp.glycan, comp.graph, comp.type, comp.oneLetter, comp.fromUser});
     out.atoms.insert(out.atoms.end(), comp.atoms.begin(), comp.atoms.end());
     for (auto& b : comp.bonds) out.bonds.push_back({b.from + from, b.to + from, b.order});
     out.code += (out.code.empty() ? "" : "-") + comp.code;
+    out.fromUser |= comp.fromUser;
   }
   return out;
 }

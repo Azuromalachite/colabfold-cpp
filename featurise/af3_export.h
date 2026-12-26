@@ -336,6 +336,7 @@ struct ComponentSource {
   void addUserCcd(const std::string& text) {
     for (const auto& block : splitCifDataBlocks(text)) {
       Component c = parseCcdComponent(block, annotated);
+      c.fromUser = true;
       user[upper(c.code)] = c;
     }
   }
