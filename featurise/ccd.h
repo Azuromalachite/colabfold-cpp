@@ -502,64 +502,66 @@ inline CifLoop loopOf(const std::string& text, const std::string& prefix) {
 }
 // Read a non-looped mmCIF tag's value, skipping # comments, loop headers, and `;...;` multiline text blocks; "" when absent.
 inline std::string cifValue(const std::string& text, const std::string& key) {
-  const auto lines = splitLines(text);
+  // A component ID usually precedes all the atom and bond rows. Scan views up
+  // to the requested value instead of splitting and copying the entire block.
+  std::string_view rest = text;
   enum State { Top, LoopHeader, LoopBody } state = Top;
-  bool inSemi = false;
-  for (size_t li = 0; li < lines.size(); ++li) {
-    const std::string& line = lines[li];
+  bool inSemi = false, pending = false;
+  std::string block;
+  auto firstValue = [](std::string_view value) {
+    return stripQuotes(cifFields(std::string(value)).front());
+  };
+  while (!rest.empty()) {
+    const size_t nl = rest.find('\n');
+    std::string_view line = rest.substr(0, nl);
+    rest.remove_prefix(nl == std::string_view::npos ? rest.size() : nl + 1);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     const bool semi = !line.empty() && line[0] == ';';
     if (inSemi) {
-      if (semi) inSemi = false;
+      if (semi) {
+        if (pending) return trimWs(block);
+        inSemi = false;
+      } else if (pending) {
+        if (!block.empty()) block += '\n';
+        block += line;
+      }
       continue;
     }
     if (semi) {
       inSemi = true;
+      if (pending) block = line.substr(1);
       if (state == LoopHeader) state = LoopBody;
       continue;
     }
-    std::string trimmed = trimWs(line);
-    if (trimmed.empty() || trimmed[0] == '#') continue;
-    const std::string keyword = upper(trimmed.substr(0, 5));
-    const bool isLoop = keyword == "LOOP_" && (trimmed.size() == 5 || std::isspace((unsigned char)trimmed[5]));
-    if (isLoop) { state = LoopHeader; continue; }
-    if (keyword == "DATA_") { state = Top; continue; }
-    if (trimmed[0] != '_') {
+    while (!line.empty() && std::isspace((unsigned char)line.front())) line.remove_prefix(1);
+    while (!line.empty() && std::isspace((unsigned char)line.back())) line.remove_suffix(1);
+    if (line.empty() || line[0] == '#') continue;
+    const std::string keyword = upper(std::string(line.substr(0, 5)));
+    const bool isLoop = keyword == "LOOP_" && (line.size() == 5 || std::isspace((unsigned char)line[5]));
+    if (isLoop || keyword == "DATA_") {
+      pending = false;
+      state = isLoop ? LoopHeader : Top;
+      continue;
+    }
+    if (line[0] != '_') {
+      if (pending) return firstValue(line);
       if (state == LoopHeader) state = LoopBody;
       continue;
     }
-    std::vector<std::string> fields;
-    for (auto& f : cifFields(trimmed)) {
-      if (f[0] == '#') break;
-      fields.push_back(f);
-    }
-    if (fields.empty()) continue;
-    if (state == LoopHeader && fields.size() == 1) continue;
+    // A tag always starts unquoted. Only tokenize its value if the tag matches.
+    size_t end = 1;
+    while (end < line.size() && !std::isspace((unsigned char)line[end])) ++end;
+    const auto tag = line.substr(0, end);
+    line.remove_prefix(end);
+    while (!line.empty() && std::isspace((unsigned char)line.front())) line.remove_prefix(1);
+    const bool hasValue = !line.empty() && line[0] != '#';
+    if (state == LoopHeader && !hasValue) continue;
     state = Top;
-    if (fields[0] != key) continue;
-    if (fields.size() >= 2) return stripQuotes(fields[1]);
-    for (size_t nj = li + 1; nj < lines.size(); ++nj) {
-      const std::string& next = lines[nj];
-      if (!next.empty() && next[0] == ';') {
-        std::string block = next.substr(1);
-        bool closed = false;
-        for (size_t nk = nj + 1; nk < lines.size(); ++nk) {
-          if (!lines[nk].empty() && lines[nk][0] == ';') { closed = true; break; }
-          if (!block.empty()) block += '\n';
-          block += lines[nk];
-        }
-        if (!closed) throw std::runtime_error(key + " has an unterminated mmCIF semicolon text block");
-        return trimWs(block);
-      }
-      std::string nextTrimmed = trimWs(next);
-      if (nextTrimmed.empty() || nextTrimmed[0] == '#') continue;
-      const std::string nextKw = upper(nextTrimmed.substr(0, 5));
-      const bool nextLoop = nextKw == "LOOP_" && (nextTrimmed.size() == 5 || std::isspace((unsigned char)nextTrimmed[5]));
-      if (nextTrimmed[0] == '_' || nextLoop || nextKw == "DATA_") break;
-      auto nextFields = cifFields(nextTrimmed);
-      if (!nextFields.empty() && nextFields[0][0] != '#') return stripQuotes(nextFields[0]);
-      break;
-    }
+    pending = tag == key;
+    if (pending && hasValue) return firstValue(line);
   }
+  if (inSemi && pending)
+    throw std::runtime_error(key + " has an unterminated mmCIF semicolon text block");
   return "";
 }
 
