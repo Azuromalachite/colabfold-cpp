@@ -50,33 +50,94 @@ inline void chaiTokeniseExactBytesAvx2(std::string_view row, size_t width, uint8
   const __m256i vA = _mm256_set1_epi8('A');
   const __m256i vLo = _mm256_set1_epi8('A' - 1);
   const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
   const __m256i vDash = _mm256_set1_epi8('-');
   const __m256i vGap = _mm256_set1_epi8((char)MSA_GAP);
+  const __m256i v15 = _mm256_set1_epi8(15);
   const __m256i v16 = _mm256_set1_epi8(16);
   const __m256i vZero = _mm256_setzero_si256();
   size_t out = 0;
   int lower = 0;
   const unsigned char* p = reinterpret_cast<const unsigned char*>(row.data());
   const unsigned char* const end = p + row.size();
-  while (p < end) {
-    if (lower == 0 && (size_t)(end - p) >= 32 && out + 32 <= width) {
-      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-      const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
-      const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
-      if (_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash)) == -1) {
-        const __m256i idx = _mm256_sub_epi8(v, vA);
-        const __m256i isHi = _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(15));
-        const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
-        const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
-        const __m256i aaRes = _mm256_blendv_epi8(loRes, hiRes, isHi);
-        const __m256i res = _mm256_blendv_epi8(aaRes, vGap, isDash);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(tokOut + out), res);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(delOut + out), vZero);
-        p += 32;
-        out += 32;
-        continue;
+  while ((size_t)(end - p) >= 32 && out + 32 <= width) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    const __m256i isAligned = _mm256_or_si256(isUp, isDash);
+    const uint32_t aMask = (uint32_t)_mm256_movemask_epi8(isAligned);
+
+    const __m256i idx = _mm256_sub_epi8(v, vA);
+    const __m256i isHi = _mm256_cmpgt_epi8(idx, v15);
+    const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
+    const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
+    const __m256i res = _mm256_blendv_epi8(_mm256_blendv_epi8(loRes, hiRes, isHi), vGap, isDash);
+
+    if (aMask == 0xFFFFFFFFu) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(tokOut + out), res);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(delOut + out), vZero);
+      if (lower > 0) {
+        delOut[out] = (uint8_t)(lower > 255 ? 255 : lower);
+        lower = 0;
       }
+      p += 32;
+      out += 32;
+      continue;
     }
+
+    const __m256i isLower = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
+    const uint32_t lMask = (uint32_t)_mm256_movemask_epi8(isLower);
+    if (aMask == 0u) {
+      lower += chaiPopcnt32(lMask);
+      if (lower > 255) lower = 255;
+      p += 32;
+      continue;
+    }
+
+    // Insertion-tolerant 4 x 8-byte lane compaction (writes stay strictly within [out, out + 32) <= width).
+    const size_t outStart = out;
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(delOut + outStart), vZero);
+    const __m128i lo128 = _mm256_castsi256_si128(res);
+    const __m128i hi128 = _mm256_extracti128_si256(res, 1);
+    const uint8_t m0 = (uint8_t)(aMask & 0xFFu);
+    const uint8_t m1 = (uint8_t)((aMask >> 8) & 0xFFu);
+    const uint8_t m2 = (uint8_t)((aMask >> 16) & 0xFFu);
+    const uint8_t m3 = (uint8_t)((aMask >> 24) & 0xFFu);
+    uint8_t* dst = tokOut + outStart;
+    _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(lo128, _mm_loadl_epi64((const __m128i*)&CHAI_COMPACT8_LUT[m0])));
+    dst += CHAI_POPCNT8_LUT[m0];
+    _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(_mm_srli_si128(lo128, 8), _mm_loadl_epi64((const __m128i*)&CHAI_COMPACT8_LUT[m1])));
+    dst += CHAI_POPCNT8_LUT[m1];
+    _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(hi128, _mm_loadl_epi64((const __m128i*)&CHAI_COMPACT8_LUT[m2])));
+    dst += CHAI_POPCNT8_LUT[m2];
+    _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(_mm_srli_si128(hi128, 8), _mm_loadl_epi64((const __m128i*)&CHAI_COMPACT8_LUT[m3])));
+    dst += CHAI_POPCNT8_LUT[m3];
+    const size_t outN = (size_t)(dst - (tokOut + outStart));
+
+    const int firstA = chaiCtz32(aMask);
+    const int lastA = 31 - chaiClz32(aMask);
+    const uint32_t leadMask = (1u << firstA) - 1u;
+    const int totalLead = lower + chaiPopcnt32(lMask & leadMask);
+    if (totalLead > 0) delOut[outStart] = (uint8_t)(totalLead > 255 ? 255 : totalLead);
+    uint32_t inner = (~aMask) & (((1u << lastA) - 1u) & ~leadMask);
+    while (inner != 0u) {
+      const int b = chaiCtz32(inner);
+      const int nextA = chaiCtz32(aMask >> b) + b;
+      const uint32_t runMask = (1u << nextA) - (1u << b);
+      const int cnt = chaiPopcnt32(lMask & runMask);
+      if (cnt > 0) {
+        const size_t outIdx = outStart + (size_t)chaiPopcnt32(aMask & ((1u << nextA) - 1u));
+        delOut[outIdx] = (uint8_t)cnt;
+      }
+      inner &= ~((1u << nextA) - 1u);
+    }
+    const uint32_t trailMask = (lastA == 31) ? 0u : (~0u << (lastA + 1));
+    lower = chaiPopcnt32(lMask & trailMask);
+    out = outStart + outN;
+    p += 32;
+  }
+  while (p < end) {
     const unsigned char ch = *p++;
     const int8_t code = LUT[ch];
     if (code >= 0) {
@@ -92,6 +153,57 @@ inline void chaiTokeniseExactBytesAvx2(std::string_view row, size_t width, uint8
   if (out < width) {
     std::memset(tokOut + out, MSA_GAP, width - out);
     std::memset(delOut + out, 0, width - out);
+  }
+}
+
+__attribute__((target("avx2")))
+inline void chaiAccumDelTileAvx2(const uint8_t* delBase, const int* keptPtr, size_t nKeptSz,
+                                 size_t w, int k0, int len, int64_t* tileDel) noexcept {
+  const __m256i vZero = _mm256_setzero_si256();
+  int kk = 0;
+  for (; kk + 32 <= len; kk += 32) {
+    for (int j = 0; j < 32; ++j) tileDel[kk + j] = 0;
+    size_t ri = 0;
+    while (ri < nKeptSz) {
+      // Flush into int64_t every <= 16,000,000 rows so uint32_t sums (<= 4.08e9) can never overflow.
+      const size_t outerEnd = std::min(nKeptSz, ri + (size_t)16000000);
+      __m256i sum32_0 = vZero, sum32_1 = vZero, sum32_2 = vZero, sum32_3 = vZero;
+      while (ri < outerEnd) {
+        // Accumulate <= 255 rows in uint16_t (max 255*255 = 65025 < 65535), then widen to uint32_t.
+        const size_t batchEnd = std::min(outerEnd, ri + (size_t)255);
+        __m256i accLo = vZero, accHi = vZero;
+        for (; ri < batchEnd; ++ri) {
+          const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+          const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dRow));
+          accLo = _mm256_add_epi16(accLo, _mm256_unpacklo_epi8(v, vZero));
+          accHi = _mm256_add_epi16(accHi, _mm256_unpackhi_epi8(v, vZero));
+        }
+        sum32_0 = _mm256_add_epi32(sum32_0, _mm256_unpacklo_epi16(accLo, vZero));
+        sum32_1 = _mm256_add_epi32(sum32_1, _mm256_unpackhi_epi16(accLo, vZero));
+        sum32_2 = _mm256_add_epi32(sum32_2, _mm256_unpacklo_epi16(accHi, vZero));
+        sum32_3 = _mm256_add_epi32(sum32_3, _mm256_unpackhi_epi16(accHi, vZero));
+      }
+      alignas(32) uint32_t s0[8], s1[8], s2[8], s3[8];
+      _mm256_store_si256(reinterpret_cast<__m256i*>(s0), sum32_0);
+      _mm256_store_si256(reinterpret_cast<__m256i*>(s1), sum32_1);
+      _mm256_store_si256(reinterpret_cast<__m256i*>(s2), sum32_2);
+      _mm256_store_si256(reinterpret_cast<__m256i*>(s3), sum32_3);
+      for (int j = 0; j < 4; ++j) {
+        tileDel[kk + 0 + j]  += (int64_t)s0[j];
+        tileDel[kk + 4 + j]  += (int64_t)s1[j];
+        tileDel[kk + 8 + j]  += (int64_t)s2[j];
+        tileDel[kk + 12 + j] += (int64_t)s3[j];
+        tileDel[kk + 16 + j] += (int64_t)s0[4 + j];
+        tileDel[kk + 20 + j] += (int64_t)s1[4 + j];
+        tileDel[kk + 24 + j] += (int64_t)s2[4 + j];
+        tileDel[kk + 28 + j] += (int64_t)s3[4 + j];
+      }
+    }
+  }
+  for (; kk < len; ++kk) {
+    uint64_t s = 0;
+    for (size_t ri = 0; ri < nKeptSz; ++ri) s += delBase[(size_t)keptPtr[ri] * w + (size_t)(k0 + kk)];
+    tileDel[kk] = (int64_t)s;
   }
 }
 #endif
@@ -181,46 +293,57 @@ inline ChaiRow chaiTokenise(std::string_view row, long width = -1) {
 
 inline std::vector<std::string> chaiRecords(const std::string& text) {
   std::vector<std::string> out;
-  bool open = false;
+  const char* const data = text.data();
+  const size_t total = text.size();
+  out.reserve(total / 256 + 16);
   std::string current;
   size_t at = 0;
-  while (at <= text.size()) {
-    size_t end = text.find('\n', at);
-    if (end == std::string::npos) end = text.size();
-    std::string line = text.substr(at, end - at);
-    size_t a = line.find_first_not_of(" \t\r\f\v"), z = line.find_last_not_of(" \t\r\f\v");
-    line = a == std::string::npos ? "" : line.substr(a, z - a + 1);
-    if (!line.empty() && line[0] == '>') { if (open) out.push_back(current); current.clear(); open = true; }
-    else { open = true; current += line; }
+  while (at <= total) {
+    const void* nl = at < total ? std::memchr(data + at, '\n', total - at) : nullptr;
+    const size_t end = nl ? (size_t)((const char*)nl - data) : total;
+    size_t a = at, z = end;
+    while (a < z && detail::isWsChar((unsigned char)data[a])) ++a;
+    while (z > a && detail::isWsChar((unsigned char)data[z - 1])) --z;
+    if (a < z && data[a] == '>') {
+      if (!current.empty()) {
+        out.push_back(std::move(current));
+        current.clear();
+      }
+    } else if (a < z) {
+      current.append(data + a, z - a);
+    }
     at = end + 1;
   }
-  if (open) out.push_back(current);
-  std::vector<std::string> kept;
-  for (auto& r : out) if (!r.empty()) kept.push_back(r);
-  return kept;
+  if (!current.empty()) out.push_back(std::move(current));
+  return out;
 }
 
 // an A3M's records with their headers (chai-msa.js headedRecords)
 struct HeadedRecord { std::string header, row; };
 inline std::vector<HeadedRecord> chaiHeadedRecords(const std::string& text) {
   std::vector<HeadedRecord> out;
-  bool open = false;
+  const char* const data = text.data();
+  const size_t total = text.size();
+  out.reserve(total / 256 + 16);
   HeadedRecord current;
   size_t at = 0;
-  while (at <= text.size()) {
-    size_t end = text.find('\n', at);
-    if (end == std::string::npos) end = text.size();
-    std::string line = text.substr(at, end - at);
-    size_t a = line.find_first_not_of(" \t\r\f\v"), z = line.find_last_not_of(" \t\r\f\v");
-    line = a == std::string::npos ? "" : line.substr(a, z - a + 1);
-    if (!line.empty() && line[0] == '>') { if (open) out.push_back(current); current = {line.substr(1), ""}; open = true; }
-    else { open = true; current.row += line; }
+  while (at <= total) {
+    const void* nl = at < total ? std::memchr(data + at, '\n', total - at) : nullptr;
+    const size_t end = nl ? (size_t)((const char*)nl - data) : total;
+    size_t a = at, z = end;
+    while (a < z && detail::isWsChar((unsigned char)data[a])) ++a;
+    while (z > a && detail::isWsChar((unsigned char)data[z - 1])) --z;
+    if (a < z && data[a] == '>') {
+      if (!current.row.empty()) out.push_back(std::move(current));
+      current.header.assign(data + a + 1, z - a - 1);
+      current.row.clear();
+    } else if (a < z) {
+      current.row.append(data + a, z - a);
+    }
     at = end + 1;
   }
-  if (open) out.push_back(current);
-  std::vector<HeadedRecord> kept;
-  for (auto& r : out) if (!r.row.empty()) kept.push_back(r);
-  return kept;
+  if (!current.row.empty()) out.push_back(std::move(current));
+  return out;
 }
 // chain `chain`'s (1-based) own header out of a merged one (chai-msa.js chainHeader)
 // (ColabFold joins a paired row's headers with tabs, DUMMY for a chain with no hit; its hits share one database)
@@ -325,18 +448,18 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
         uint8_t* tokBase = m.tokens.get();
         uint8_t* delBase = m.deletions.get();
         auto tokRange = [&](size_t lo, size_t hi, size_t) {
-          std::vector<uint8_t> wTok, wDel;
+          std::vector<uint8_t> wTok((size_t)seqLen), wDel((size_t)seqLen);
           bool localAny = anyFound.load(std::memory_order_relaxed) != 0;
           for (size_t ru = lo; ru < hi; ++ru) {
             const ChaiTableRow& tr = tbl[(size_t)order[ru]];
-            chai_detail::chaiTokeniseBytes(tr.seq, (long)seqLen, wTok, wDel);
-            if (!localAny && (wTok.size() != queryTok.size() ||
-                              (!wTok.empty() && std::memcmp(wTok.data(), queryTok.data(), wTok.size()) != 0))) {
+            chai_detail::chaiTokeniseExactBytes(tr.seq, (size_t)seqLen, wTok.data(), wDel.data());
+            if (!localAny && (!querySameLen ||
+                              (seqLen > 0 && std::memcmp(wTok.data(), queryTok.data(), seqLen) != 0))) {
               localAny = true;
               anyFound.store(1, std::memory_order_relaxed);
             }
             m.rowSource[ru] = (uint8_t)chaiSourceInt(tr.source);
-            const int rowLen = (int)wTok.size();
+            const int rowLen = (int)seqLen;
             const size_t base = ru * (size_t)m.width;
             for (int k = 0; k < m.width; ++k) {
               const int col = std::min(b.residueIndex[tokenOf[c][k]] - 1, rowLen - 1);
@@ -398,17 +521,15 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
   b.pairedRows = 0;
   // the profile and deletion mean: each chain's own rows, deduplicated, counted in chai's uint8 (a count wraps at
   // 256 before it is normalised by their sum: MSAProfileGenerator's scatter_add), the mean over the same rows
-  std::vector<int> counts;
-  std::vector<int64_t> deletions;
-  std::vector<int> kept;
-  chai_detail::FlatByteRowSet seen;
+  std::vector<std::vector<int>> keptPerChain(nChains);
+  size_t totalProfWork = 0;
   for (size_t c = 0; c < nChains; ++c) {
     const chai_detail::ChaiCompactContext& m = contexts[c];
     if (!m.width) continue;
     const uint8_t* tokBase = m.tokens.get();
-    const uint8_t* delBase = m.deletions.get();
+    chai_detail::FlatByteRowSet seen;
     seen.init(tokBase, (size_t)m.width, (size_t)m.depth);
-    kept.clear();
+    auto& kept = keptPerChain[c];
     kept.reserve((size_t)m.depth);
     if ((size_t)m.depth * (size_t)m.width >= (size_t)262144 && m.depth >= 256) {
       std::vector<uint64_t> rowHashes((size_t)m.depth);
@@ -418,6 +539,7 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
         }
       });
       for (int r = 0; r < m.depth; ++r) {
+        if (r + 16 < m.depth) seen.prefetchSlot(rowHashes[(size_t)(r + 16)]);
         if (seen.insertWithHash(r, rowHashes[(size_t)r])) kept.push_back(r);
       }
     } else {
@@ -425,48 +547,114 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
         if (seen.insert(r)) kept.push_back(r);
       }
     }
-    const double nKept = (double)kept.size();
-    const size_t work = kept.size() * (size_t)m.width;
-    if (work >= (size_t)262144 && m.width >= 64) {
-      constexpr int TILE = 64;
-      const size_t nTiles = ((size_t)m.width + TILE - 1) / TILE;
-      const int* tokMap = tokenOf[c].data();
-      const int* keptPtr = kept.data();
-      const size_t nKeptSz = kept.size();
-      const size_t w = (size_t)m.width;
-      detail::parallelFor(nTiles, 1, [&](size_t tLo, size_t tHi, size_t) {
-        // Chai-1 wraps counts mod 256 (MSAProfileGenerator scatter_add in uint8); 2 KB tile stays hot in L1.
-        uint8_t tileCounts[TILE * RESTYPES];
-        int64_t tileDel[TILE];
-        for (size_t ti = tLo; ti < tHi; ++ti) {
-          const int k0 = (int)(ti * TILE);
-          const int k1 = std::min(m.width, k0 + TILE);
-          const int len = k1 - k0;
-          std::memset(tileCounts, 0, (size_t)len * RESTYPES * sizeof(uint8_t));
+    totalProfWork += kept.size() * (size_t)m.width;
+  }
+
+  constexpr int TILE = 64;
+  struct ProfTileTask { size_t chain; int k0; int len; };
+  std::vector<ProfTileTask> tileTasks;
+  if (totalProfWork >= (size_t)262144) {
+    for (size_t c = 0; c < nChains; ++c) {
+      const int w = contexts[c].width;
+      if (w <= 0) continue;
+      for (int k0 = 0; k0 < w; k0 += TILE) {
+        tileTasks.push_back({c, k0, std::min(TILE, w - k0)});
+      }
+    }
+  }
+  if (tileTasks.size() >= 2) {
+#if LF_CHAI_X86_AVX2
+    const bool useAvx2 = chai_detail::chaiHasAvx2();
+#endif
+    detail::parallelFor(tileTasks.size(), 1, [&](size_t tLo, size_t tHi, size_t) {
+      // Chai-1 wraps counts mod 256 (MSAProfileGenerator scatter_add in uint8); 2 KB tile stays hot in L1.
+      uint8_t tileCounts[TILE * RESTYPES];
+      int64_t tileDel[TILE];
+      for (size_t ti = tLo; ti < tHi; ++ti) {
+        const size_t c = tileTasks[ti].chain;
+        const int k0 = tileTasks[ti].k0;
+        const int len = tileTasks[ti].len;
+        const chai_detail::ChaiCompactContext& m = contexts[c];
+        const uint8_t* tokBase = m.tokens.get();
+        const uint8_t* delBase = m.deletions.get();
+        const int* tokMap = tokenOf[c].data();
+        const int* keptPtr = keptPerChain[c].data();
+        const size_t nKeptSz = keptPerChain[c].size();
+        const double nKept = (double)nKeptSz;
+        const size_t w = (size_t)m.width;
+        std::memset(tileCounts, 0, (size_t)len * RESTYPES * sizeof(uint8_t));
+#if LF_CHAI_X86_AVX2
+        if (useAvx2 && len >= 32) {
+          for (size_t ri = 0; ri < nKeptSz; ++ri) {
+            const uint8_t* tRow = tokBase + (size_t)keptPtr[ri] * w + (size_t)k0;
+            int kk = 0;
+            for (; kk + 4 <= len; kk += 4) {
+              const uint8_t v0 = tRow[kk + 0];
+              const uint8_t v1 = tRow[kk + 1];
+              const uint8_t v2 = tRow[kk + 2];
+              const uint8_t v3 = tRow[kk + 3];
+              if (v0 < RESTYPES) ++tileCounts[(size_t)(kk + 0) * RESTYPES + v0];
+              if (v1 < RESTYPES) ++tileCounts[(size_t)(kk + 1) * RESTYPES + v1];
+              if (v2 < RESTYPES) ++tileCounts[(size_t)(kk + 2) * RESTYPES + v2];
+              if (v3 < RESTYPES) ++tileCounts[(size_t)(kk + 3) * RESTYPES + v3];
+            }
+            for (; kk < len; ++kk) {
+              const uint8_t v = tRow[kk];
+              if (v < RESTYPES) ++tileCounts[(size_t)kk * RESTYPES + v];
+            }
+          }
+          chai_detail::chaiAccumDelTileAvx2(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
+        } else
+#endif
+        {
           std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
           for (size_t ri = 0; ri < nKeptSz; ++ri) {
-            const size_t rowOff = (size_t)keptPtr[ri] * w + (size_t)k0;
-            const uint8_t* tRow = tokBase + rowOff;
-            const uint8_t* dRow = delBase + rowOff;
-            for (int kk = 0; kk < len; ++kk) {
-              const int v = (int)tRow[kk];
-              if (v < RESTYPES) ++tileCounts[(size_t)kk * RESTYPES + (size_t)v];
+            const uint8_t* tRow = tokBase + (size_t)keptPtr[ri] * w + (size_t)k0;
+            const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)k0;
+            int kk = 0;
+            for (; kk + 4 <= len; kk += 4) {
+              const uint8_t v0 = tRow[kk + 0];
+              const uint8_t v1 = tRow[kk + 1];
+              const uint8_t v2 = tRow[kk + 2];
+              const uint8_t v3 = tRow[kk + 3];
+              if (v0 < RESTYPES) ++tileCounts[(size_t)(kk + 0) * RESTYPES + v0];
+              if (v1 < RESTYPES) ++tileCounts[(size_t)(kk + 1) * RESTYPES + v1];
+              if (v2 < RESTYPES) ++tileCounts[(size_t)(kk + 2) * RESTYPES + v2];
+              if (v3 < RESTYPES) ++tileCounts[(size_t)(kk + 3) * RESTYPES + v3];
+              tileDel[kk + 0] += (int64_t)dRow[kk + 0];
+              tileDel[kk + 1] += (int64_t)dRow[kk + 1];
+              tileDel[kk + 2] += (int64_t)dRow[kk + 2];
+              tileDel[kk + 3] += (int64_t)dRow[kk + 3];
+            }
+            for (; kk < len; ++kk) {
+              const uint8_t v = tRow[kk];
+              if (v < RESTYPES) ++tileCounts[(size_t)kk * RESTYPES + v];
               tileDel[kk] += (int64_t)dRow[kk];
             }
           }
-          for (int kk = 0; kk < len; ++kk) {
-            const uint8_t* col = tileCounts + (size_t)kk * RESTYPES;
-            long total = 0;
-            for (int q = 0; q < RESTYPES; ++q) total += (long)col[q];
-            const int t = tokMap[k0 + kk];
-            const double denom = (double)std::max(total, 1L);
-            float* pDst = b.profile.data() + (size_t)t * RESTYPES;
-            for (int q = 0; q < RESTYPES; ++q) pDst[q] = (float)((double)col[q] / denom);
-            b.deletionMean[t] = (float)((double)tileDel[kk] / nKept);
-          }
         }
-      });
-    } else {
+        for (int kk = 0; kk < len; ++kk) {
+          const uint8_t* col = tileCounts + (size_t)kk * RESTYPES;
+          long total = 0;
+          for (int q = 0; q < RESTYPES; ++q) total += (long)col[q];
+          const int t = tokMap[k0 + kk];
+          const double denom = (double)std::max(total, 1L);
+          float* pDst = b.profile.data() + (size_t)t * RESTYPES;
+          for (int q = 0; q < RESTYPES; ++q) pDst[q] = (float)((double)col[q] / denom);
+          b.deletionMean[t] = (float)((double)tileDel[kk] / nKept);
+        }
+      }
+    });
+  } else {
+    std::vector<int> counts;
+    std::vector<int64_t> deletions;
+    for (size_t c = 0; c < nChains; ++c) {
+      const chai_detail::ChaiCompactContext& m = contexts[c];
+      if (!m.width) continue;
+      const uint8_t* tokBase = m.tokens.get();
+      const uint8_t* delBase = m.deletions.get();
+      const auto& kept = keptPerChain[c];
+      const double nKept = (double)kept.size();
       counts.assign((size_t)m.width * RESTYPES, 0);
       deletions.assign((size_t)m.width, 0);
       for (int r : kept) {
