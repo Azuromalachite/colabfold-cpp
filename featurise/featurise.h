@@ -2288,7 +2288,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       Uniform& uniform = boltzUniform;
       std::map<std::pair<int, int>, int> drawn;
       for (int t = 0; t < tokens; ++t) {
-        if (keepOwnConformer[t] || b.aatype[t] < 0 || b.aatype[t] > 30) continue;
+        // (a component with its own conformer still takes its draw, so the rotations after it stay as they were)
+        if (b.aatype[t] < 0 || b.aatype[t] > 30) continue;
         const RawConformerSet* sets = nullptr;
         for (auto& e : boltz2ConformerSets()) if (std::string(e.residue) == NAMES[b.aatype[t]]) sets = &e;
         std::pair<int, int> key{ b.asymId[t], b.residueIndex[t] };
