@@ -13,6 +13,7 @@
 // Included by inchi_order.h.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <initializer_list>
@@ -78,11 +79,19 @@ using I8 = std::vector<int8_t>;
 using U8 = std::vector<uint8_t>;
 using Ints = std::vector<int>;
 
-inline std::string elname(int z) {                 // ELEMENT_SYMBOLS[z - 1] ?? "?", as the library's elname ("Cl")
-  const auto& s = lf::elementSymbols();
-  std::string sym = z >= 1 && z <= (int)s.size() ? s[z - 1] : "?";
-  for (size_t i = 1; i < sym.size(); ++i) sym[i] = (char)std::tolower((unsigned char)sym[i]);
-  return sym;
+inline const std::string& elname(int z) {          // ELEMENT_SYMBOLS[z - 1] ?? "?", as the library's elname ("Cl")
+  static const std::vector<std::string> table = [] {
+    const auto& s = lf::elementSymbols();
+    std::vector<std::string> t(s.size() + 1);
+    t[0] = "?";
+    for (size_t k = 0; k < s.size(); ++k) {
+      std::string sym = s[k];
+      for (size_t i = 1; i < sym.size(); ++i) sym[i] = (char)std::tolower((unsigned char)sym[i]);
+      t[k + 1] = std::move(sym);
+    }
+    return t;
+  }();
+  return (z >= 1 && z < (int)table.size()) ? table[z] : table[0];
 }
 
 // ichican2.c / mode.h constants
@@ -179,11 +188,11 @@ struct InpAtom {
   int valence = 0;
   Ints bond_type, bond_stereo;
   int chem_bonds_valence = 0, num_H = 0;
-  Ints num_iso_H = Ints(3, 0);
+  std::array<int, 3> num_iso_H{};
   int charge = 0, radical = 0, endpoint = 0, c_point = 0, cFlags = 0, orig_at_number = 0;
   int p_parity = 0;
-  Ints p_orig_at_num = Ints(4, 0);
-  Ints sb_parity = Ints(3, 0), sb_ord = Ints(3, 0), sn_ord = Ints(3, 0), sn_orig_at_num = Ints(3, 0);
+  std::array<int, 4> p_orig_at_num{};
+  std::array<int, 3> sb_parity{}, sb_ord{}, sn_ord{}, sn_orig_at_num{};
   int bUsed0DParity = 0, nRingSystem = 0, nNumAtInRingSystem = 0;
 };
 struct RemovedH { int neighbor = 0, orig_at_number = 0, iso_atw_diff = 0; };
@@ -194,15 +203,15 @@ struct InpAtoms : std::vector<InpAtom> { std::vector<RemovedH> removedH; };
 struct SpAtom {
   Ints neighbor;
   int valence = 0, num_H = 0;
-  Ints num_iso_H = Ints(3, 0);
+  std::array<int, 3> num_iso_H{};
   int endpoint = 0, nRingSystem = 0, el_number = 0, orig_at_number = 0;
   int parity = 0, parity2 = 0, stereo_atom_parity = 0, stereo_atom_parity2 = 0, final_parity = 0, final_parity2 = 0;
   int bHasStereoOrEquToStereo = 0, bHasStereoOrEquToStereo2 = 0, bAmbiguousStereo = 0;
-  Ints z_dir = Ints(3, 0);
-  Ints stereo_bond_neighbor = Ints(3, 0), stereo_bond_neighbor2 = Ints(3, 0);
-  Ints stereo_bond_ord = Ints(3, 0), stereo_bond_ord2 = Ints(3, 0);
-  Ints stereo_bond_z_prod = Ints(3, 0), stereo_bond_z_prod2 = Ints(3, 0);
-  Ints stereo_bond_parity = Ints(3, 0), stereo_bond_parity2 = Ints(3, 0);
+  std::array<int, 3> z_dir{};
+  std::array<int, 3> stereo_bond_neighbor{}, stereo_bond_neighbor2{};
+  std::array<int, 3> stereo_bond_ord{}, stereo_bond_ord2{};
+  std::array<int, 3> stereo_bond_z_prod{}, stereo_bond_z_prod2{};
+  std::array<int, 3> stereo_bond_parity{}, stereo_bond_parity2{};
 };
 using SpAtoms = std::vector<SpAtom>;
 
@@ -245,7 +254,7 @@ struct Lv { U16* r = nullptr; U16* a = nullptr; };
 inline Lv lvOf(RankStack& s, int o) { return Lv{s[o], s[o + 1]}; }
 
 // the EQ_NEIGH record (newEN)
-struct EN { int num_to = 0; Ints to_at = Ints(4, 0); int from_at = 0, rank = 0, canon_rank = 0; };
+struct EN { int num_to = 0; std::array<int, 4> to_at{}; int from_at = 0, rank = 0, canon_rank = 0; };
 
 // NumberOfTies' out-record
 struct Ties { int bAddStack = 0, bMapped1 = 0, nNewRank = 0; };
@@ -286,7 +295,7 @@ namespace lf::chem::inchi::detail {
 template <class Arr, class F>
 inline void inchiQsort(Arr& a, int base, int num, F comp) {
   if (num < 2) return;
-  std::vector<int> lostk, histk;
+  int lostk[64], histk[64];
   int stkptr = 0;
   int lo = base;
   int hi = base + num - 1;
@@ -298,7 +307,6 @@ inline void inchiQsort(Arr& a, int base, int num, F comp) {
     }
   };
   auto push = [&](int l, int h) {
-    if ((int)lostk.size() <= stkptr) { lostk.resize(stkptr + 1); histk.resize(stkptr + 1); }
     lostk[stkptr] = l;
     histk[stkptr] = h;
     stkptr += 1;
@@ -484,7 +492,7 @@ inline int compNeighListRanks(int a1, int a2, U16* nRank, std::vector<U16>& neig
   return compareNeighListLex(neighList[a1], neighList[a2], nRank);
 }
 
-struct Invariant { U16 val = U16(AT_INV_LENGTH, 0); int isoSortKey = 0, isoAuxKey = 0; };
+struct Invariant { std::array<uint16_t, AT_INV_LENGTH> val{}; int isoSortKey = 0, isoAuxKey = 0; };
 inline Invariant newInvariant() { return Invariant(); }
 
 // CompAtomInvariants2Only (ichisort.c), including its inverted second loop.
@@ -588,7 +596,7 @@ inline int setNewRanksFromNeighLists3(int numAtoms, std::vector<U16>& neighList,
   U16& nAtomNumber = *nAtomNumberp;
   int nNumDiffRanks = 0;
   int nNumNewRanks = 0;
-  std::fill(nNewRank.begin(), nNewRank.begin() + numAtoms, 0);
+  if (numAtoms > 0) std::fill(nNewRank.begin(), nNewRank.begin() + numAtoms, 0);
   auto comp = [&](int a, int b) { return compareNeighListLex(neighList[a], neighList[b], nRankp); };
   for (int i = 0, r1 = 1; i < numAtoms; r1 += 1) {
     int j = nAtomNumber[i];
@@ -626,7 +634,7 @@ inline int setNewRanksFromNeighLists4(int numAtoms, std::vector<U16>& neighList,
   U16& nAtomNumber = *nAtomNumberp;
   int nNumDiffRanks = 0;
   int nNumNewRanks = 0;
-  std::fill(nNewRank.begin(), nNewRank.begin() + numAtoms, 0);
+  if (numAtoms > 0) std::fill(nNewRank.begin(), nNewRank.begin() + numAtoms, 0);
   auto comp = [&](int a, int b) {
     return compareNeighListLexUpToMaxRank(neighList[a], neighList[b], nRankp, maxRank);
   };
@@ -1991,6 +1999,7 @@ inline Numbering canonicalNumbering(const Comp& comp) {
   // CreateNeighList: <count><neighbours...>[<t-group vertex>]
   auto makeNeighList = [&](bool withTGroups) {
     std::vector<U16> out;
+    out.reserve(numAtoms + (withTGroups ? tgEndpoints.size() : 0));
     for (int i = 0; i < numAtoms; i += 1) {
       const auto& nb = comp.atoms[i].neighbors;
       const int ep = withTGroups ? comp.atoms[i].endpoint : 0;
@@ -1999,14 +2008,14 @@ inline Numbering canonicalNumbering(const Comp& comp) {
       for (int j : nb) list[len++] = j;
       if (ep) list[len++] = numAtoms + ep - 1;
       list[0] = len - 1;
-      out.push_back(list);
+      out.push_back(std::move(list));
     }
     if (withTGroups) {
       for (const auto& eps : tgEndpoints) {
         U16 list(1 + eps.size(), 0);
         list[0] = eps.size();
         for (size_t j = 0; j < eps.size(); ++j) list[1 + j] = eps[j];
-        out.push_back(list);
+        out.push_back(std::move(list));
       }
     }
     return out;
@@ -5768,14 +5777,16 @@ inline int getEndpointValence(int z) {
 // Ring systems (MarkRingSystemsInp): 2-edge-connected components; only equality and size are read.
 inline void markRingSystems(InpAtoms& at) {
   const int n = (int)at.size();
-  std::vector<int> dfs(n, 0);
-  std::vector<int> low(n, 0);
-  std::set<std::pair<int, int>> isBridge;   // JS: a Set of `${min}-${max}`
+  std::vector<int> dfs(n, 0), low(n, 0), par(n, -1);
+  std::vector<uint8_t> bridgeChild(n, 0);
   int counter = 0;
+  struct Frame { int u, parent, next; };
+  std::vector<Frame> stack;
+  stack.reserve(n);
   for (int s = 0; s < n; s += 1) {
     if (dfs[s]) continue;
-    struct Frame { int u, parent, next; };
-    std::vector<Frame> stack = {{s, -1, 0}};
+    stack.clear();
+    stack.push_back({s, -1, 0});
     dfs[s] = low[s] = ++counter;
     while (!stack.empty()) {
       Frame& top = stack.back();
@@ -5785,6 +5796,7 @@ inline void markRingSystems(InpAtoms& at) {
         const int v = at[u].neighbor[top.next++];
         if (!dfs[v]) {
           dfs[v] = low[v] = ++counter;
+          par[v] = u;
           stack.push_back({v, u, 0});
         } else if (v != parent) {
           low[u] = std::min(low[u], dfs[v]);
@@ -5793,24 +5805,26 @@ inline void markRingSystems(InpAtoms& at) {
         stack.pop_back();
         if (parent >= 0) {
           low[parent] = std::min(low[parent], low[u]);
-          if (low[u] > dfs[parent]) isBridge.insert({std::min(u, parent), std::max(u, parent)});
+          if (low[u] > dfs[parent]) bridgeChild[u] = 1;
         }
       }
     }
   }
-  std::vector<int> sys(n, 0);
+  std::vector<int> sys(n, 0), queue;
+  queue.reserve(n);
   int numSys = 0;
   for (int s = 0; s < n; s += 1) {
     if (sys[s]) continue;
     numSys += 1;
-    std::vector<int> queue = {s};
+    queue.clear();
+    queue.push_back(s);
     sys[s] = numSys;
     while (!queue.empty()) {
       const int u = queue.back();
       queue.pop_back();
       for (int j = 0; j < at[u].valence; j += 1) {
         const int v = at[u].neighbor[j];
-        if (!sys[v] && !isBridge.count({std::min(u, v), std::max(u, v)})) {
+        if (!sys[v] && !(par[v] == u && bridgeChild[v]) && !(par[u] == v && bridgeChild[u])) {
           sys[v] = numSys;
           queue.push_back(v);
         }
@@ -6126,7 +6140,7 @@ inline int getHalfStereobond0DParity(InpAtoms& at, int cur, Ints& nSbNeighOrigAt
 }
 
 // half_stereo_bond_parity with zero coordinates and no removed explicit H.
-inline int halfStereoBondParity0D(InpAtoms& at, int cur, Ints* zDir) {
+inline int halfStereoBondParity0D(InpAtoms& at, int cur, std::array<int, 3>* zDir) {
   InpAtom& a = at[cur];
   int bondParity = AB_PARITY_UNDF;
   if (zDir && !(*zDir)[0] && !(*zDir)[1] && !(*zDir)[2]) (*zDir)[2] = 100;
@@ -6177,8 +6191,8 @@ inline int halfStereoBondParity0D(InpAtoms& at, int cur, Ints* zDir) {
 struct P12 { int p1 = 0, p2 = 0; };
 
 // FixSb0DParities (ichister.c).
-inline int fixSb0DParities(InpAtoms& at, int chainLength, int at1, int iNext1, Ints& zDir1, int at2, int iNext2,
-                           Ints& zDir2, P12& p) {
+inline int fixSb0DParities(InpAtoms& at, int chainLength, int at1, int iNext1, std::array<int, 3>& zDir1, int at2, int iNext2,
+                           std::array<int, 3>& zDir2, P12& p) {
   int parity1 = AB_PARITY_NONE;
   int parity2 = AB_PARITY_NONE;
   int j1 = -1;
@@ -6246,7 +6260,7 @@ inline int fixSb0DParities(InpAtoms& at, int chainLength, int at1, int iNext1, I
   return 0;
 }
 
-inline int dotProdChar3(const Ints& a, const Ints& b) {
+inline int dotProdChar3(const std::array<int, 3>& a, const std::array<int, 3>& b) {
   int prod = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / 100;   // Math.trunc of an integer quotient
   if (prod > 100) prod = 100;
   else if (prod < -100) prod = -100;
@@ -6254,7 +6268,7 @@ inline int dotProdChar3(const Ints& a, const Ints& b) {
 }
 
 // triple_prod_char with zero coordinates (0D allene). The one place this chunk does real arithmetic (doubles, as JS).
-inline int tripleProdChar0D(InpAtoms& at, int at1, int at2, const Ints& zDir1, const Ints& zDir2) {
+inline int tripleProdChar0D(InpAtoms& at, int at1, int at2, const std::array<int, 3>& zDir1, const std::array<int, 3>& zDir2) {
   const double p0[3] = {(double)zDir1[0], (double)zDir1[1], (double)zDir1[2]};
   const double p2[3] = {(double)zDir2[0], (double)zDir2[1], (double)zDir2[2]};
   double p1[3] = {0, 0, 0};
@@ -6314,7 +6328,7 @@ inline int halfStereoBondAction(int nParity, int bUnknown, int bIsotopic, int vA
 }
 
 // the sp_ATOM stereo-bond fields with suffix sfx ("" or "2"), as the JS reads them by name
-struct SbFields { Ints* neighbor; Ints* ord; Ints* z_prod; Ints* parity; };
+struct SbFields { std::array<int, 3>* neighbor; std::array<int, 3>* ord; std::array<int, 3>* z_prod; std::array<int, 3>* parity; };
 inline SbFields sbFields(SpAtom& o, const std::string& sfx) {
   if (sfx == "2") return {&o.stereo_bond_neighbor2, &o.stereo_bond_ord2, &o.stereo_bond_z_prod2, &o.stereo_bond_parity2};
   return {&o.stereo_bond_neighbor, &o.stereo_bond_ord, &o.stereo_bond_z_prod, &o.stereo_bond_parity};
@@ -6324,8 +6338,8 @@ inline int saveAStereoBond(int zProd, int resultAction, int at1, int ord1, SpAto
                            int ord2, SpAtom& o2) {
   const SbFields f1 = sbFields(o1, sfx);
   const SbFields f2 = sbFields(o2, sfx);
-  Ints& nb1 = *f1.neighbor;
-  Ints& nb2 = *f2.neighbor;
+  auto& nb1 = *f1.neighbor;
+  auto& nb2 = *f2.neighbor;
   int i1;
   int i2;
   for (i1 = 0; i1 < MAX_NUM_STEREO_BONDS && nb1[i1]; i1 += 1);
@@ -6471,8 +6485,8 @@ inline int setStereoBondsParity(SpAtoms& out, InpAtoms& at, int at1, int nMode, 
   int numStoredIsotopic = 0;
   int stop = 0;
   for (int k = 0; k < numStereoBonds; k += 1) {
-    Ints zDir1 = {0, 0, 0};
-    Ints zDir2 = {0, 0, 0};
+    std::array<int, 3> zDir1 = {0, 0, 0};
+    std::array<int, 3> zDir2 = {0, 0, 0};
     const int chainLenBits = MAKE_BITS_CUMULENE_LEN(chainLength);
     const int at2 = allAt2[k];
     const int iNext1 = allPos1[k];
@@ -6588,6 +6602,7 @@ constexpr int STD_PES = 15;   // bPointedEdgeStereo in a standard InChI: point-e
 // The inp_ATOM fields the perception reads, from the comp.
 inline InpAtoms inpAtomsFromComp(const Comp& comp) {
   InpAtoms at;
+  at.reserve(comp.atoms.size());
   for (size_t i = 0; i < comp.atoms.size(); ++i) {
     const CompAtom& a = comp.atoms[i];
     if (!a.bondTypes || a.bondTypes->size() != a.neighbors.size()) {
@@ -6602,13 +6617,13 @@ inline InpAtoms inpAtomsFromComp(const Comp& comp) {
     } else {
       cbv = *a.chemBondsValence;
     }
-    InpAtom x;
+    InpAtom& x = at.emplace_back();
     x.elname = elname(a.z);
     x.el_number = a.z;
     x.neighbor = a.neighbors;
     x.valence = (int)a.neighbors.size();
     x.bond_type = bondType;
-    x.bond_stereo = Ints(a.neighbors.size(), 0);
+    x.bond_stereo.assign(a.neighbors.size(), 0);
     x.chem_bonds_valence = cbv;
     x.num_H = a.hTotal ? *a.hTotal : a.numH;
     x.charge = a.charge;
@@ -6617,7 +6632,6 @@ inline InpAtoms inpAtomsFromComp(const Comp& comp) {
     x.c_point = a.cPoint;
     x.cFlags = 0;
     x.orig_at_number = (a.origIndex ? *a.origIndex : (int)i) + 1;
-    at.push_back(x);
   }
   markRingSystems(at);
   // removed explicit terminal H (at_removed_H): only their neighbour and number are read
@@ -7198,8 +7212,10 @@ inline int compINChI2(const SortKey& i1, const SortKey& i2) {
 // must be in the library's input component order. Returns the indices of `components` in InChI order. Isotopic
 // layers and deleted (bare proton) components are not handled.
 inline std::vector<int> orderComponents(const std::vector<OrderComponent>& components) {
+  if (components.size() <= 1) return components.empty() ? std::vector<int>{} : std::vector<int>{0};
   using namespace detail;
   std::vector<SortKey> keys;
+  keys.reserve(components.size());
   for (const auto& c : components) keys.push_back(inchiSortKey(c));
   std::vector<int> idx;
   for (size_t i = 0; i < components.size(); ++i) idx.push_back((int)i);
