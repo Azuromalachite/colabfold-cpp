@@ -9,6 +9,33 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+// An input directory's text files that are read after its tensors (template.pdb, components.txt, chain_ids.txt), held open from before its
+// tensors are read. The directory may be gone by then: the standalone featuriser's is under /dev/shm, which systemd-logind
+// empties when the user's last session closes (RemoveIPC), and a missing template.pdb reads as an older exporter's input -
+// every element written C, no bonds, three-letter ligand codes. An open file outlives its name. Linux; elsewhere the path
+inline std::map<std::string, int>& heldFiles() { static std::map<std::string, int> held; return held; }
+inline void holdFiles(const std::string& dir, const std::vector<std::string>& names) {      // (the input before this one's: let go)
+#ifdef __linux__
+  for (auto& [path, fd] : heldFiles()) close(fd);
+  heldFiles().clear();
+  for (const std::string& n : names) { int fd = open((dir + "/" + n).c_str(), O_RDONLY | O_CLOEXEC); if (fd >= 0) heldFiles()[dir + "/" + n] = fd; }
+#endif
+}
+inline std::string heldPath(const std::string& path) {        // where to open it now
+#ifdef __linux__
+  auto it = heldFiles().find(path);
+  if (it != heldFiles().end()) {
+    const std::string at = "/proc/self/fd/" + std::to_string(it->second);
+    if (access(at.c_str(), R_OK) == 0) return at;
+  }
+#endif
+  return path;
+}
 
 struct ScoreAtom {
   size_t slot;                 // the atom's dense slot (its coordinates: x[3 * slot ..])
@@ -59,7 +86,7 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
 inline std::vector<std::string>& chainNames() { static thread_local std::vector<std::string> names; return names; }
 inline void loadChainNames(const std::string& dir) {
   chainNames().clear();
-  std::ifstream in(dir + "/chain_ids.txt");
+  std::ifstream in(heldPath(dir + "/chain_ids.txt"));
   for (std::string line; std::getline(in, line);) if (!line.empty()) chainNames().push_back(line);
 }
 // A chain's label from its asymId (1-based): the input's id, else A ... Z, AA, AB ... - the confidence

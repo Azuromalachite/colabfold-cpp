@@ -805,6 +805,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   BATCH_REPORTED = false;
   const std::string serve = tempDir();
   fetch::makeDirs(serve);
+  OWN_QUEUE = serve;
   BATCH_RELEASED = 0;
   { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS.assign(lines.size(), ""); BATCH_DIRS.push_back(serve); }
   // (the server sends each job's output to the job's log, through file descriptor 1: the logs are printed through a
@@ -1111,6 +1112,8 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   foldArgs.push_back("--out=" + run.out);
   return runSinglePort(run, "af3", cifInput, extra, foldArgs, fold, argv0, featuriseAf3Into);
 }
+
+bool inputMade() { return FEATURISED && mgRank() <= 0; }
 
 std::string affinityFeaturise(const std::string& first, const std::string& coords, const std::string& binder) {
   return featuriseAffinityPass(first, coords, binder);
