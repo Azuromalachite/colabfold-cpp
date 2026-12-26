@@ -379,7 +379,9 @@ struct Af3Export {
 // what --search found: the template hits by search chain, and which fold chain each search chain is
 struct SearchState { bool searched = false; search::Hits hits; std::vector<int> proteinAt; };
 
-struct TemplatePart { std::string text; bool hasChain = false; std::string chain; int queryChain = 0; std::string label;
+struct TemplatePart { std::string text; std::shared_ptr<const std::string> sharedText; const std::string* textPtr = nullptr;
+                      bool hasChain = false; std::string chain;
+                      int queryChain = 0; std::string label;
                       bool hasMapping = false, coordinateTarget = false; std::vector<std::pair<int, int>> mapping; };
 
 struct PrebuiltTemplatePart {
@@ -403,7 +405,9 @@ inline std::optional<TemplateSlot> buildSingleTemplatePart(
     return r >= 0 && r < (int)tokenOfResidue.size() ? tokenOfResidue[r] : -1;
   };
   BuildOptions o;
-  o.text = p.text;
+  if (p.sharedText) o.sharedText = p.sharedText;
+  else if (p.textPtr) o.textPtr = p.textPtr;
+  else o.textPtr = &p.text;
   o.chain = p.hasChain ? &p.chain : nullptr;
   o.query = p.queryChain >= 0 && p.queryChain < (int)chains.size() ? chains[p.queryChain] : "";
   o.tokens = tokens;
@@ -507,36 +511,115 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   // --template=<file>:<chain>[@<query chain>], comma-separated slots, "+"-joined parts sharing one
   auto specs = splitNonEmpty(args.option("template"), ',');
   if ((int)specs.size() > TEMPLATES) throw std::runtime_error("at most " + std::to_string(TEMPLATES) + " template slots");
-  for (size_t k = 0; k < specs.size(); ++k) {
-    std::vector<TemplateSlot> parts;
-    // "+": one structure placing several chains, which may speak across them; "&": each chain's own template packed
-    // into one slot as AF3 does, the cross-chain block masked (export-model.mjs says the same)
-    bool packed = specs[k].find('&') != std::string::npos;
-    if (packed && specs[k].find('+') != std::string::npos)
-      throw std::runtime_error("template slot " + std::to_string(k) + " joins parts with both \"+\" and \"&\"");
-    for (auto& part : splitOn(specs[k], packed ? '&' : '+')) {
-      auto at = part.find('@');
-      std::string where = part.substr(0, at), target = at == std::string::npos ? "0" : part.substr(at + 1);
-      size_t cut = where.rfind(':');
-      TemplatePart p;
-      // (as the JavaScript slices it: with no ":", the path loses its last character and the chain is all of it)
-      std::string path = cut == std::string::npos ? where.substr(0, where.empty() ? 0 : where.size() - 1) : where.substr(0, cut);
-      std::string chainId = cut == std::string::npos ? where : where.substr(cut + 1);
-      p.text = readFile(path);
-      p.hasChain = !chainId.empty(); p.chain = chainId;
-      p.queryChain = templateQueryChain(target);
-      p.label = path + " chain " + (p.hasChain ? chainId : "undefined");
-      if (auto one = buildPart(p, (int)k)) parts.push_back(*one);
+  if (!specs.empty()) {
+    struct SpecPartItem {
+      size_t slotIdx = 0;
+      TemplatePart part;
+      std::exception_ptr err;
+    };
+    struct SpecSlotInfo {
+      bool packed = false;
+      std::exception_ptr syntaxErr;
+      size_t partBegin = 0, partEnd = 0;
+    };
+    std::vector<SpecSlotInfo> slotInfo(specs.size());
+    std::vector<SpecPartItem> flatSpecs;
+    std::unordered_map<std::string, std::pair<std::shared_ptr<const std::string>, std::exception_ptr>> loadedFiles;
+    for (size_t k = 0; k < specs.size(); ++k) {
+      // "+": one structure placing several chains, which may speak across them; "&": each chain's own template packed
+      // into one slot as AF3 does, the cross-chain block masked (export-model.mjs says the same)
+      bool packed = specs[k].find('&') != std::string::npos;
+      slotInfo[k].packed = packed;
+      slotInfo[k].partBegin = flatSpecs.size();
+      if (packed && specs[k].find('+') != std::string::npos) {
+        slotInfo[k].syntaxErr = std::make_exception_ptr(
+            std::runtime_error("template slot " + std::to_string(k) + " joins parts with both \"+\" and \"&\""));
+        slotInfo[k].partEnd = flatSpecs.size();
+        continue;
+      }
+      for (auto& part : splitOn(specs[k], packed ? '&' : '+')) {
+        auto at = part.find('@');
+        std::string where = part.substr(0, at), target = at == std::string::npos ? "0" : part.substr(at + 1);
+        size_t cut = where.rfind(':');
+        // (as the JavaScript slices it: with no ":", the path loses its last character and the chain is all of it)
+        std::string path = cut == std::string::npos ? where.substr(0, where.empty() ? 0 : where.size() - 1) : where.substr(0, cut);
+        std::string chainId = cut == std::string::npos ? where : where.substr(cut + 1);
+        SpecPartItem item;
+        item.slotIdx = k;
+        auto it = loadedFiles.find(path);
+        if (it == loadedFiles.end()) {
+          std::shared_ptr<const std::string> txt;
+          std::exception_ptr fErr;
+          try { txt = readTemplateFileCached(path); }
+          catch (...) { fErr = std::current_exception(); }
+          it = loadedFiles.emplace(path, std::make_pair(std::move(txt), fErr)).first;
+        }
+        if (it->second.second) {
+          item.err = it->second.second;
+        } else {
+          item.part.sharedText = it->second.first;
+          item.part.hasChain = !chainId.empty();
+          item.part.chain = chainId;
+          try { item.part.queryChain = templateQueryChain(target); }
+          catch (...) { item.err = std::current_exception(); }
+          item.part.label = path + " chain " + (item.part.hasChain ? chainId : "undefined");
+        }
+        flatSpecs.push_back(std::move(item));
+      }
+      slotInfo[k].partEnd = flatSpecs.size();
     }
-    if (parts.empty()) continue;   // (every part dropped by the model's template policy)
-    TemplateSlot slot = parts.size() == 1 ? parts[0] : mergeTemplateSlots(parts, !D.templateResolvedOnly);
-    bool spanChains = parts.size() > 1 && !packed && !args.has("no-span-chains");
-    if (spanChains) {
-      std::vector<float> coverage = coverageOf(slot, tokens);
-      slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, true), false});
+    if (flatSpecs.size() >= 2) {
+      std::vector<PrebuiltTemplatePart> built(flatSpecs.size());
+      detail::parallelFor(flatSpecs.size(), 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t i = lo; i < hi; ++i) {
+          built[i].slotIdx = flatSpecs[i].slotIdx;
+          if (flatSpecs[i].err) { built[i].err = flatSpecs[i].err; continue; }
+          try {
+            built[i].slot = buildSingleTemplatePart(flatSpecs[i].part, (int)flatSpecs[i].slotIdx, batch, D, chains,
+                                                    tokenOfResidue, residuesOfChain, built[i].said);
+          } catch (...) {
+            built[i].err = std::current_exception();
+          }
+        }
+      });
+      for (size_t k = 0; k < specs.size(); ++k) {
+        if (slotInfo[k].syntaxErr) std::rethrow_exception(slotInfo[k].syntaxErr);
+        std::vector<TemplateSlot> parts;
+        for (size_t i = slotInfo[k].partBegin; i < slotInfo[k].partEnd; ++i) {
+          if (built[i].err) std::rethrow_exception(built[i].err);
+          if (!built[i].said.empty()) out.said.push_back(std::move(built[i].said));
+          if (built[i].slot) parts.push_back(std::move(*built[i].slot));
+        }
+        if (parts.empty()) continue;   // (every part dropped by the model's template policy)
+        TemplateSlot slot = parts.size() == 1 ? std::move(parts[0]) : mergeTemplateSlots(parts, !D.templateResolvedOnly);
+        bool spanChains = parts.size() > 1 && !slotInfo[k].packed && !args.has("no-span-chains");
+        if (spanChains) {
+          std::vector<float> coverage = coverageOf(slot, tokens);
+          slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, true), false});
+        } else {
+          ensureSharedMask();
+          slots.push_back({std::move(slot), {}, true});
+        }
+      }
     } else {
-      ensureSharedMask();
-      slots.push_back({std::move(slot), {}, true});
+      for (size_t k = 0; k < specs.size(); ++k) {
+        if (slotInfo[k].syntaxErr) std::rethrow_exception(slotInfo[k].syntaxErr);
+        std::vector<TemplateSlot> parts;
+        for (size_t i = slotInfo[k].partBegin; i < slotInfo[k].partEnd; ++i) {
+          if (flatSpecs[i].err) std::rethrow_exception(flatSpecs[i].err);
+          if (auto one = buildPart(flatSpecs[i].part, (int)k)) parts.push_back(std::move(*one));
+        }
+        if (parts.empty()) continue;   // (every part dropped by the model's template policy)
+        TemplateSlot slot = parts.size() == 1 ? std::move(parts[0]) : mergeTemplateSlots(parts, !D.templateResolvedOnly);
+        bool spanChains = parts.size() > 1 && !slotInfo[k].packed && !args.has("no-span-chains");
+        if (spanChains) {
+          std::vector<float> coverage = coverageOf(slot, tokens);
+          slots.push_back({std::move(slot), multichainMaskFor(batch.asymId, tokens, &coverage, true), false});
+        } else {
+          ensureSharedMask();
+          slots.push_back({std::move(slot), {}, true});
+        }
+      }
     }
   }
   // a job's own templates: every chain's k-th in slot k, each with the job's mapping where it gives one
@@ -547,7 +630,7 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
       std::vector<TemplatePart> parts;
       for (auto& t : list) {
         TemplatePart p;
-        p.text = t.text; p.queryChain = t.chain; p.label = t.label; p.hasMapping = t.hasMapping; p.mapping = t.mapping;
+        p.textPtr = &t.text; p.queryChain = t.chain; p.label = t.label; p.hasMapping = t.hasMapping; p.mapping = t.mapping;
         p.coordinateTarget = t.coordinateTarget;
         parts.push_back(p);
       }
