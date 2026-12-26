@@ -11,11 +11,12 @@
 // are not always, and would drop centres the model expects. The detector is for everything else.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <set>
 #include <string>
-#include <array>
 #include <unordered_map>
 #include <vector>
 #include "../../featurise/jsmath.h"
@@ -107,6 +108,169 @@ inline std::map<int, string> wlClasses(const cif::AtomSite& a, const vector<int>
   return labels;
 }
 
+// Compact residue-local CSR graph and flat integer 6-round Weisfeiler-Lehman partitioner.
+// Produces equivalence classes identical to 6-round `wlClasses(a, [s, e), adj, exclude)` without
+// exponential string concatenation or per-round `std::map` allocations.
+struct WlResidueGraph {
+  int start = 0;
+  int size = 0;
+  vector<int> fullDeg;
+  vector<int> edgeOff;
+  vector<int> edgeTo;
+  vector<int> edgeType;
+
+  void build(int s, int e, const vector<vector<Edge>>& adj) {
+    start = s;
+    size = e - s;
+    fullDeg.resize((size_t)size);
+    edgeOff.resize((size_t)size + 1);
+    edgeTo.clear();
+    edgeType.clear();
+    int totalLocal = 0;
+    for (int li = 0; li < size; ++li) {
+      const int u = s + li;
+      const auto& nbs = adj[u];
+      fullDeg[li] = (int)nbs.size();
+      edgeOff[li] = totalLocal;
+      for (const Edge& edge : nbs) {
+        if (edge.to >= s && edge.to < e) {
+          edgeTo.push_back(edge.to - s);
+          edgeType.push_back(edge.type);
+          ++totalLocal;
+        }
+      }
+    }
+    edgeOff[(size_t)size] = totalLocal;
+  }
+};
+
+struct WlScratch {
+  struct InitKey {
+    int z, q, arom, deg, li;
+  };
+  struct SigSpan {
+    int prevCls;
+    uint32_t off;
+    uint32_t len;
+    int li;
+  };
+  vector<int> cls;
+  vector<int> nextCls;
+  vector<InitKey> initKeys;
+  vector<uint64_t> nbBuf;
+  vector<SigSpan> spans;
+};
+
+inline const vector<int>& wlIntClasses(const cif::AtomSite& a, const WlResidueGraph& g,
+                                       int exclude, WlScratch& ws) {
+  const int m = g.size;
+  const int excl = (exclude >= g.start && exclude < g.start + m) ? (exclude - g.start) : -1;
+  ws.cls.assign((size_t)m, -1);
+  ws.nextCls.assign((size_t)m, -1);
+  ws.initKeys.clear();
+  ws.initKeys.reserve((size_t)m);
+
+  for (int li = 0; li < m; ++li) {
+    if (li == excl) continue;
+    int deg = g.fullDeg[li];
+    if (excl >= 0) {
+      for (int p = g.edgeOff[li], pe = g.edgeOff[li + 1]; p < pe; ++p) {
+        if (g.edgeTo[p] == excl) --deg;
+      }
+    }
+    const int u = g.start + li;
+    ws.initKeys.push_back({a.atomicNumber[u], a.charge[u], (int)a.isAromatic[u], deg, li});
+  }
+
+  const int active = (int)ws.initKeys.size();
+  if (active == 0) return ws.cls;
+
+  std::sort(ws.initKeys.begin(), ws.initKeys.end(),
+            [](const WlScratch::InitKey& x, const WlScratch::InitKey& y) {
+              if (x.z != y.z) return x.z < y.z;
+              if (x.q != y.q) return x.q < y.q;
+              if (x.arom != y.arom) return x.arom < y.arom;
+              return x.deg < y.deg;
+            });
+  int numClasses = 0;
+  for (int i = 0; i < active; ++i) {
+    if (i > 0) {
+      const auto& p = ws.initKeys[i - 1];
+      const auto& c = ws.initKeys[i];
+      if (c.z != p.z || c.q != p.q || c.arom != p.arom || c.deg != p.deg) ++numClasses;
+    }
+    ws.cls[ws.initKeys[i].li] = numClasses;
+  }
+  ++numClasses;
+  if (numClasses == active) return ws.cls;
+
+  for (int iter = 0; iter < 6; ++iter) {
+    ws.nbBuf.clear();
+    ws.spans.clear();
+    ws.spans.reserve((size_t)active);
+    for (int li = 0; li < m; ++li) {
+      if (li == excl) continue;
+      const uint32_t off = (uint32_t)ws.nbBuf.size();
+      for (int p = g.edgeOff[li], pe = g.edgeOff[li + 1]; p < pe; ++p) {
+        const int nb = g.edgeTo[p];
+        if (nb == excl) continue;
+        ws.nbBuf.push_back(((uint64_t)(uint32_t)g.edgeType[p] << 32) | (uint32_t)ws.cls[nb]);
+      }
+      const uint32_t len = (uint32_t)ws.nbBuf.size() - off;
+      if (len > 1) {
+        uint64_t* base = ws.nbBuf.data() + off;
+        if (len <= 8) {
+          for (uint32_t i = 1; i < len; ++i) {
+            const uint64_t key = base[i];
+            uint32_t j = i;
+            while (j > 0 && base[j - 1] > key) {
+              base[j] = base[j - 1];
+              --j;
+            }
+            base[j] = key;
+          }
+        } else {
+          std::sort(base, base + len);
+        }
+      }
+      ws.spans.push_back({ws.cls[li], off, len, li});
+    }
+
+    const uint64_t* buf = ws.nbBuf.data();
+    std::sort(ws.spans.begin(), ws.spans.end(),
+              [buf](const WlScratch::SigSpan& x, const WlScratch::SigSpan& y) {
+                if (x.prevCls != y.prevCls) return x.prevCls < y.prevCls;
+                if (x.len != y.len) return x.len < y.len;
+                for (uint32_t k = 0; k < x.len; ++k) {
+                  const uint64_t vx = buf[x.off + k], vy = buf[y.off + k];
+                  if (vx != vy) return vx < vy;
+                }
+                return false;
+              });
+
+    int nextClasses = 0;
+    for (int i = 0; i < active; ++i) {
+      if (i > 0) {
+        const auto& p = ws.spans[i - 1];
+        const auto& c = ws.spans[i];
+        bool diff = (c.prevCls != p.prevCls || c.len != p.len);
+        if (!diff) {
+          for (uint32_t k = 0; k < c.len; ++k) {
+            if (buf[c.off + k] != buf[p.off + k]) { diff = true; break; }
+          }
+        }
+        if (diff) ++nextClasses;
+      }
+      ws.nextCls[ws.spans[i].li] = nextClasses;
+    }
+    ++nextClasses;
+    ws.cls.swap(ws.nextCls);
+    if (nextClasses == numClasses || nextClasses == active) break;
+    numClasses = nextClasses;
+  }
+  return ws.cls;
+}
+
 /**
  * `resolveStereoCoords`: the conditioned coordinates where every atom of the set has them, then
  * the internal ones where they share a coordinate group, then the structure's own.
@@ -180,7 +344,11 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
   }
 
   const vector<int> starts = cif::residueSegments(a);
-  vector<int> residue;
+  WlResidueGraph resGraph;
+  WlScratch wlScratch;
+  vector<int> bfsStamp(n, 0);
+  int bfsEpoch = 0;
+  vector<int> frontier, nextFrontier;
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
     const int s = starts[r], e = starts[r + 1];
     const string& resName = a.resName[s];
@@ -205,11 +373,15 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
       }
     }
 
-    residue.clear();
-    residue.reserve((size_t)(e - s));
-    for (int i = s; i < e; ++i) residue.push_back(i);
+    bool graphBuilt = false;
+    auto ensureGraph = [&]() {
+      if (!graphBuilt) {
+        resGraph.build(s, e, adj);
+        graphBuilt = true;
+      }
+    };
 
-    for (int c : residue) {
+    for (int c = s; c < e; ++c) {
       if (a.isAromatic[c]) continue;
       const vector<Edge>& nbs = adj[c];
       if (nbs.size() != 3 && nbs.size() != 4) continue;
@@ -240,13 +412,21 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
         }
         if (metal) continue;
       }
-      const std::map<int, string> wl = wlClasses(a, residue, adj, c);
-      std::set<string> distinct;
-      for (const Edge& edge : nbs) {
-        auto it = wl.find(edge.to);
-        distinct.insert(it == wl.end() ? string() : it->second);
+      ensureGraph();
+      const vector<int>& wl = wlIntClasses(a, resGraph, c, wlScratch);
+      int nbCls[4];
+      const size_t deg = nbs.size();
+      for (size_t k = 0; k < deg; ++k) {
+        const int to = nbs[k].to;
+        nbCls[k] = (to >= s && to < e && to != c) ? wl[to - s] : -1;
       }
-      if (distinct.size() != nbs.size()) continue;
+      bool allDistinct = true;
+      for (size_t i = 0; i < deg && allDistinct; ++i) {
+        for (size_t j = i + 1; j < deg; ++j) {
+          if (nbCls[i] == nbCls[j]) { allDistinct = false; break; }
+        }
+      }
+      if (!allDistinct) continue;
 
       vector<int> all{c};
       for (const Edge& edge : nbs) all.push_back(edge.to);
@@ -278,7 +458,7 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
     // A double bond is stereogenic when each end has one or two neighbours and, where it has
     // two, they are topologically different - otherwise there is nothing for the sides to be.
     bool hasDoubleCand = false;
-    for (int u : residue) {
+    for (int u = s; u < e; ++u) {
       if (a.isAromatic[u]) continue;
       for (const Edge& edge : adj[u]) {
         const int v = edge.to;
@@ -290,28 +470,62 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
       if (hasDoubleCand) break;
     }
     if (!hasDoubleCand) continue;
-    const std::map<int, string> wlFull = wlClasses(a, residue, adj, -1);
-    for (int u : residue) {
+    ensureGraph();
+    const vector<int>& wlFull = wlIntClasses(a, resGraph, -1, wlScratch);
+    for (int u = s; u < e; ++u) {
       for (const Edge& edge : adj[u]) {
         const int v = edge.to;
         if (v <= u || v < s || v >= e || edge.type != tables::BT_DOUBLE) continue;
         if (a.isAromatic[u] || a.isAromatic[v]) continue;
-        vector<int> left, right;
-        for (const Edge& e2 : adj[u]) if (e2.to != v) left.push_back(e2.to);
-        for (const Edge& e2 : adj[v]) if (e2.to != u) right.push_back(e2.to);
-        if (left.empty() || left.size() > 2 || right.empty() || right.size() > 2) continue;
-        // RDKit assigns no E/Z in a ring of fewer than eight atoms: `v` within five bonds of `left`.
-        std::set<int> reached(left.begin(), left.end());
-        for (int step = 0; step < 5; ++step) {
-          for (int x : std::set<int>(reached)) for (const Edge& e2 : adj[x]) if (e2.to != u) reached.insert(e2.to);
+        int left[2], right[2];
+        int leftN = 0, rightN = 0;
+        for (const Edge& e2 : adj[u]) {
+          if (e2.to != v) {
+            if (leftN < 2) left[leftN] = e2.to;
+            ++leftN;
+          }
         }
-        if (reached.count(v)) continue;
-        auto label = [&](int i) {
-          auto it = wlFull.find(i);
-          return it == wlFull.end() ? string() : it->second;
-        };
-        if (left.size() == 2 && label(left[0]) == label(left[1])) continue;
-        if (right.size() == 2 && label(right[0]) == label(right[1])) continue;
+        for (const Edge& e2 : adj[v]) {
+          if (e2.to != u) {
+            if (rightN < 2) right[rightN] = e2.to;
+            ++rightN;
+          }
+        }
+        if (leftN == 0 || leftN > 2 || rightN == 0 || rightN > 2) continue;
+        // RDKit assigns no E/Z in a ring of fewer than eight atoms: `v` within five bonds of `left`.
+        if (++bfsEpoch == 0) {
+          std::fill(bfsStamp.begin(), bfsStamp.end(), 0);
+          bfsEpoch = 1;
+        }
+        frontier.clear();
+        for (int k = 0; k < leftN; ++k) {
+          const int x = left[k];
+          if (bfsStamp[x] != bfsEpoch) {
+            bfsStamp[x] = bfsEpoch;
+            frontier.push_back(x);
+          }
+        }
+        bool inSmallRing = false;
+        for (int step = 0; step < 5 && !frontier.empty() && !inSmallRing; ++step) {
+          nextFrontier.clear();
+          for (int x : frontier) {
+            for (const Edge& e2 : adj[x]) {
+              const int y = e2.to;
+              if (y == u) continue;
+              if (y == v) { inSmallRing = true; break; }
+              if (bfsStamp[y] != bfsEpoch) {
+                bfsStamp[y] = bfsEpoch;
+                nextFrontier.push_back(y);
+              }
+            }
+            if (inSmallRing) break;
+          }
+          frontier.swap(nextFrontier);
+        }
+        if (inSmallRing) continue;
+        auto clsOf = [&](int i) { return (i >= s && i < e) ? wlFull[i - s] : -1; };
+        if (leftN == 2 && clsOf(left[0]) == clsOf(left[1])) continue;
+        if (rightN == 2 && clsOf(right[0]) == clsOf(right[1])) continue;
         out.stereogenicBondAtoms[u] = 1;
         out.stereogenicBondAtoms[v] = 1;
       }
