@@ -83,10 +83,10 @@ struct RMolecule {
 };
 
 // a stable insertion sort (libstdc++'s std::sort below 17 elements), `less(value, earlier)` moving value forward
-template <typename T, typename Less>
-inline void stableInsertion(std::vector<T>& list, Less less) {
+template <typename Vec, typename Less>
+inline void stableInsertion(Vec& list, Less less) {
   for (size_t i = 1; i < list.size(); ++i) {
-    T value = list[i];
+    auto value = list[i];
     size_t j = i;
     while (j > 0 && less(value, list[j - 1])) { list[j] = list[j - 1]; --j; }
     list[j] = value;
@@ -207,22 +207,30 @@ inline void perceiveAromaticity(RMolecule& m) {
       if (shared > 0 && shared <= 1) { neighMap[i].push_back(j); neighMap[j].push_back(i); }
     }
   }
-  std::function<void(int, std::vector<int>&, std::vector<char>&)> pickFused = [&](int curr, std::vector<int>& res, std::vector<char>& done) {
-    done[curr] = 1;
-    res.push_back(curr);
-    for (int neigh : neighMap[curr]) if (!done[neigh]) pickFused(neigh, res, done);
+  auto pickFused = [&](int start, std::vector<int>& res, std::vector<char>& done) {
+    res.clear();
+    done[start] = 1;
+    res.push_back(start);
+    for (size_t qi = 0; qi < res.size(); ++qi) {
+      for (int neigh : neighMap[res[qi]]) {
+        if (!done[neigh]) { done[neigh] = 1; res.push_back(neigh); }
+      }
+    }
   };
+  std::vector<char> chkDone(nc, 1);
+  std::vector<int> chkStack;
+  chkStack.reserve(nc);
   auto checkFused = [&](const std::vector<int>& rids) {
-    std::vector<char> done(neighMap.size(), 0);
-    for (size_t r = 0; r < neighMap.size(); ++r) if (std::find(rids.begin(), rids.end(), (int)r) == rids.end()) done[r] = 1;
-    std::vector<int> fused;
-    pickFused(rids[0], fused, done);
-    return fused.size() == rids.size();
+    if (rids.size() <= 1) return true;
+    for (int r : rids) chkDone[r] = 0;
+    pickFused(rids[0], chkStack, chkDone);
+    for (int r : rids) chkDone[r] = 1;
+    return chkStack.size() == rids.size();
   };
   auto applyHuckel = [&](const std::vector<int>& ring) {
     int rlw = 0, rup = 0, anyCount = 0;
     for (int i : ring) {
-      int type = edon[i];
+      const int type = edon[i];
       if (type == ANY) { if (++anyCount > 1) return false; }
       int lw = 0, up = 0;
       if (type == ANY || type == ONE_OR_TWO) { lw = 1; up = 2; }
@@ -236,18 +244,30 @@ inline void perceiveAromaticity(RMolecule& m) {
     }
     return rup == 2;
   };
-  auto markAromatic = [&](const std::vector<int>& ringIds, std::set<int>& doneBonds) {
-    std::map<int, int> count;
-    for (int r : ringIds) for (int b : cBondRings[r]) ++count[b];
-    for (auto& [b, c] : count) {
-      if (c != 1) continue;
-      bonds[b].aromatic = true;
-      if (bonds[b].type == SINGLE || bonds[b].type == DOUBLE) {
-        bonds[b].type = AROMATIC;
-        atoms[bonds[b].a].aromatic = true;
-        atoms[bonds[b].b].aromatic = true;
+  const size_t nbonds = bonds.size();
+  std::vector<int> bondCount(nbonds, 0), touchedBonds;
+  std::vector<uint8_t> fusedBondMark(nbonds, 0), doneBondMark(nbonds, 0);
+  std::vector<int> fusedBondList, doneBondList;
+  std::vector<int> inSystem(natoms, 0), touchedAtoms, unon, curRs, comb;
+  auto markAromatic = [&](const std::vector<int>& ringIds) {
+    touchedBonds.clear();
+    for (int r : ringIds) {
+      for (int b : cBondRings[r]) {
+        if (bondCount[b] == 0) touchedBonds.push_back(b);
+        ++bondCount[b];
       }
-      doneBonds.insert(b);
+    }
+    for (int b : touchedBonds) {
+      if (bondCount[b] == 1) {
+        bonds[b].aromatic = true;
+        if (bonds[b].type == SINGLE || bonds[b].type == DOUBLE) {
+          bonds[b].type = AROMATIC;
+          atoms[bonds[b].a].aromatic = true;
+          atoms[bonds[b].b].aromatic = true;
+        }
+        if (!doneBondMark[b]) { doneBondMark[b] = 1; doneBondList.push_back(b); }
+      }
+      bondCount[b] = 0;
     }
   };
   auto nextCombination = [](std::vector<int>& comb, int tot) {
@@ -262,17 +282,19 @@ inline void perceiveAromaticity(RMolecule& m) {
     return celem;
   };
   auto applyHuckelToFused = [&](const std::vector<int>& fused) {
-    int nrings = (int)fused.size();
-    std::set<int> fusedBonds;
-    for (int r : fused) for (int b : cBondRings[r]) fusedBonds.insert(b);
-    size_t nRingBonds = fusedBonds.size();
-    std::set<int> doneBonds;
+    const int nrings = (int)fused.size();
+    fusedBondList.clear();
+    for (int r : fused)
+      for (int b : cBondRings[r])
+        if (!fusedBondMark[b]) { fusedBondMark[b] = 1; fusedBondList.push_back(b); }
+    const size_t nRingBonds = fusedBondList.size();
+    for (int b : fusedBondList) fusedBondMark[b] = 0;
+    doneBondList.clear();
     int pos = -1, curSize = 0;
-    std::vector<int> comb;
     for (;;) {
       if (pos == -1) {
         ++curSize;
-        if (curSize > std::min(nrings, 6) || doneBonds.size() >= nRingBonds) break;
+        if (curSize > std::min(nrings, 6) || doneBondList.size() >= nRingBonds) break;
         comb.resize(curSize);
         for (int k = 0; k < curSize; ++k) comb[k] = k;
         pos = 0;
@@ -280,15 +302,23 @@ inline void perceiveAromaticity(RMolecule& m) {
         pos = nextCombination(comb, nrings);
       }
       if (pos == -1) continue;
-      std::vector<int> curRs;
+      curRs.clear();
       for (int k : comb) curRs.push_back(fused[k]);
       if (!neighMap.empty() && !checkFused(curRs)) continue;
-      std::vector<int> inSystem(natoms, 0);
-      for (int r : curRs) for (int i : cRings[r]) ++inSystem[i];
-      std::vector<int> unon;
-      for (int i = 0; i < natoms; ++i) if (inSystem[i] == 1 || inSystem[i] == 2) unon.push_back(i);
-      if (applyHuckel(unon)) markAromatic(curRs, doneBonds);
+      touchedAtoms.clear();
+      for (int r : curRs)
+        for (int i : cRings[r]) {
+          if (inSystem[i] == 0) touchedAtoms.push_back(i);
+          ++inSystem[i];
+        }
+      unon.clear();
+      for (int i : touchedAtoms) {
+        if (inSystem[i] == 1 || inSystem[i] == 2) unon.push_back(i);
+        inSystem[i] = 0;
+      }
+      if (applyHuckel(unon)) markAromatic(curRs);
     }
+    for (int b : doneBondList) doneBondMark[b] = 0;
   };
   std::vector<char> fusDone(nc, 0);
   int curr = 0;
@@ -309,6 +339,8 @@ inline RMolecule rdkitMolecule(const Graph& g) {
   std::vector<int> rdOrder = rdkitBondOrder(g.bonds);
   m.rdOf.assign(g.bonds.size(), 0);
   for (size_t rd = 0; rd < rdOrder.size(); ++rd) m.rdOf[rdOrder[rd]] = (int)rd;
+  m.bonds.reserve(rdOrder.size());
+  m.atoms.reserve(n);
   for (int ours : rdOrder) {
     const Bond& b = g.bonds[ours];
     RBond r;
@@ -365,21 +397,51 @@ inline int twiceBondType(int type) {
 inline void iterateCIPRanks(const RMolecule& m, const std::vector<long long>& invars, std::vector<int>& ranks, bool seedWithInvars) {
   int numAtoms = (int)m.atoms.size();
   if (numAtoms == 0) { ranks.clear(); return; }
-  std::vector<std::vector<long long>> entries(numAtoms);
-  for (int i = 0; i < numAtoms; ++i) entries[i] = {invars[i]};
+  // Flat fixed-stride entry buffer (zero per-atom vector heap allocations for common small degrees)
+  constexpr size_t INLINE_CAP = 32;
+  std::vector<long long> flatEntries((size_t)numAtoms * INLINE_CAP);
+  std::vector<uint32_t> entryLen(numAtoms, 1);
+  std::vector<std::vector<long long>> overflowEntries;
+  auto ensureOverflow = [&]() {
+    if (!overflowEntries.empty()) return;
+    overflowEntries.resize(numAtoms);
+    for (int i = 0; i < numAtoms; ++i) {
+      const long long* p = &flatEntries[(size_t)i * INLINE_CAP];
+      overflowEntries[i].assign(p, p + entryLen[i]);
+    }
+  };
+  for (int i = 0; i < numAtoms; ++i) flatEntries[(size_t)i * INLINE_CAP] = invars[i];
   struct Sortable { int atom; int rank; };
   std::vector<Sortable> sortable(numAtoms);
   for (int i = 0; i < numAtoms; ++i) sortable[i] = {i, -1};
-  auto less = [&](const Sortable& p, const Sortable& q) { return entries[p.atom] < entries[q.atom]; };
+  auto entryEq = [&](int a, int b) -> bool {
+    if (!overflowEntries.empty()) return overflowEntries[a] == overflowEntries[b];
+    const uint32_t la = entryLen[a];
+    if (la != entryLen[b]) return false;
+    const long long* pa = &flatEntries[(size_t)a * INLINE_CAP];
+    const long long* pb = &flatEntries[(size_t)b * INLINE_CAP];
+    for (uint32_t k = 0; k < la; ++k) if (pa[k] != pb[k]) return false;
+    return true;
+  };
+  auto less = [&](const Sortable& p, const Sortable& q) -> bool {
+    if (!overflowEntries.empty()) return overflowEntries[p.atom] < overflowEntries[q.atom];
+    const uint32_t la = entryLen[p.atom], lb = entryLen[q.atom];
+    const long long* pa = &flatEntries[(size_t)p.atom * INLINE_CAP];
+    const long long* pb = &flatEntries[(size_t)q.atom * INLINE_CAP];
+    const uint32_t n = la < lb ? la : lb;
+    for (uint32_t k = 0; k < n; ++k) if (pa[k] != pb[k]) return pa[k] < pb[k];
+    return la < lb;
+  };
   std::vector<std::pair<int, int>> segments;
+  segments.reserve(numAtoms / 2 + 1);
   auto findSegments = [&]() {
     segments.clear();
-    int numIndependent = (int)sortable.size();
+    int numIndependent = numAtoms;
     int current = 0, running = 0;
     sortable[0].rank = running;
     bool inEqual = false;
-    for (int i = 1; i < (int)sortable.size(); ++i) {
-      if (entries[sortable[current].atom] == entries[sortable[i].atom]) {
+    for (int i = 1; i < numAtoms; ++i) {
+      if (entryEq(sortable[current].atom, sortable[i].atom)) {
         sortable[i].rank = running;
         --numIndependent;
         if (!inEqual) { inEqual = true; segments.push_back({i - 1, -1}); }
@@ -390,48 +452,90 @@ inline void iterateCIPRanks(const RMolecule& m, const std::vector<long long>& in
         if (inEqual) { segments.back().second = i; inEqual = false; }
       }
     }
-    if (inEqual) segments.back().second = (int)sortable.size() - 1;
+    if (inEqual) segments.back().second = numAtoms - 1;
     return numIndependent;
   };
-  auto recompute = [&]() { for (auto& e : sortable) ranks[e.atom] = e.rank; };
-  std::stable_sort(sortable.begin(), sortable.end(), less);
+  auto recompute = [&]() { for (const auto& e : sortable) ranks[e.atom] = e.rank; };
+  std::stable_sort(sortable.begin(), sortable.end(), [&](const Sortable& p, const Sortable& q) {
+    return invars[p.atom] < invars[q.atom];
+  });
   int numRanks = findSegments();
   recompute();
+  if (segments.empty()) return;
   for (int i = 0; i < numAtoms; ++i) {
-    if (seedWithInvars) entries[i][0] = invars[i];
-    else { entries[i][0] = m.atoms[i].element; entries[i].push_back(ranks[i]); }
+    long long* p = &flatEntries[(size_t)i * INLINE_CAP];
+    if (seedWithInvars) { p[0] = invars[i]; entryLen[i] = 1; }
+    else { p[0] = m.atoms[i].element; p[1] = ranks[i]; entryLen[i] = 2; }
   }
-  size_t cipRankIndex = seedWithInvars ? 1 : 2;
-  int maxIts = numAtoms / 2 + 1, numIts = 0, lastNumRanks = -1;
+  const size_t cipRankIndex = seedWithInvars ? 1 : 2;
+  const int maxIts = numAtoms / 2 + 1;
+  int numIts = 0, lastNumRanks = -1;
   struct Feature { int count; int idx; };
-  std::vector<std::vector<Feature>> features(numAtoms);
+  // Flat CSR storage for features (1 allocation instead of numAtoms allocations)
+  std::vector<int> featOff(numAtoms + 1, 0);
+  for (int i = 0; i < numAtoms; ++i) featOff[i + 1] = featOff[i] + (int)m.atomBonds[i].size() + 1;
+  std::vector<Feature> featData(featOff[numAtoms]);
   for (int i = 0; i < numAtoms; ++i) {
+    int pos = featOff[i];
     for (int b : m.atomBonds[i]) {
-      int nbr = m.other(b, i);
-      int count;
-      int nd = (int)m.atomBonds[nbr].size();
-      if (m.bonds[b].type == DOUBLE && m.atoms[nbr].element == 15 && (nd == 3 || nd == 4)) count = 1;
-      else count = twiceBondType(m.bonds[b].type);
-      features[i].push_back({count, nbr});
+      const int nbr = m.other(b, i);
+      const int nd = (int)m.atomBonds[nbr].size();
+      const int count = (m.bonds[b].type == DOUBLE && m.atoms[nbr].element == 15 && (nd == 3 || nd == 4))
+                            ? 1 : twiceBondType(m.bonds[b].type);
+      featData[pos++] = {count, nbr};
     }
-    features[i].push_back({0, 0});
+    featData[pos] = {0, 0};
   }
   while (!segments.empty() && numIts < maxIts && (lastNumRanks < 0 || lastNumRanks < numRanks)) {
     for (int index = 0; index < numAtoms; ++index) {
-      auto& list = features[index];
-      if (list.size() - 1 > 1) stableInsertion(list, [&](const Feature& p, const Feature& q) { return ranks[q.idx] - ranks[p.idx] < 0; });
-      auto& entry = entries[index];
-      for (auto& f : list) for (int c = 0; c < f.count; ++c) entry.push_back(ranks[f.idx] + 1);
-      for (int h = 0; h < m.atoms[index].hs; ++h) entry.push_back(0);
+      Feature* fBegin = featData.data() + featOff[index];
+      const int fLen = featOff[index + 1] - featOff[index];
+      if (fLen - 1 > 1) {
+        for (int i = 1; i < fLen; ++i) {
+          Feature val = fBegin[i];
+          int j = i;
+          while (j > 0 && ranks[fBegin[j - 1].idx] - ranks[val.idx] < 0) { fBegin[j] = fBegin[j - 1]; --j; }
+          fBegin[j] = val;
+        }
+      }
+      int add = m.atoms[index].hs;
+      for (int k = 0; k < fLen; ++k) add += fBegin[k].count;
+      if (overflowEntries.empty() && entryLen[index] + (uint32_t)add > INLINE_CAP) ensureOverflow();
+      if (overflowEntries.empty()) {
+        long long* p = &flatEntries[(size_t)index * INLINE_CAP];
+        uint32_t len = entryLen[index];
+        for (int k = 0; k < fLen; ++k) {
+          const long long rv = ranks[fBegin[k].idx] + 1;
+          for (int c = 0; c < fBegin[k].count; ++c) p[len++] = rv;
+        }
+        for (int h = 0; h < m.atoms[index].hs; ++h) p[len++] = 0;
+        entryLen[index] = len;
+      } else {
+        auto& entry = overflowEntries[index];
+        for (int k = 0; k < fLen; ++k) {
+          const long long rv = ranks[fBegin[k].idx] + 1;
+          for (int c = 0; c < fBegin[k].count; ++c) entry.push_back(rv);
+        }
+        for (int h = 0; h < m.atoms[index].hs; ++h) entry.push_back(0);
+      }
     }
     lastNumRanks = numRanks;
     for (auto& [first, last] : segments) std::stable_sort(sortable.begin() + first, sortable.begin() + last + 1, less);
     numRanks = findSegments();
     recompute();
     if (lastNumRanks != numRanks) {
-      for (int i = 0; i < numAtoms; ++i) {
-        entries[i].resize(cipRankIndex + 1, 0);
-        entries[i][cipRankIndex] = ranks[i];
+      if (overflowEntries.empty()) {
+        for (int i = 0; i < numAtoms; ++i) {
+          long long* p = &flatEntries[(size_t)i * INLINE_CAP];
+          for (uint32_t k = entryLen[i]; k <= cipRankIndex; ++k) p[k] = 0;
+          entryLen[i] = (uint32_t)(cipRankIndex + 1);
+          p[cipRankIndex] = ranks[i];
+        }
+      } else {
+        for (int i = 0; i < numAtoms; ++i) {
+          overflowEntries[i].resize(cipRankIndex + 1, 0);
+          overflowEntries[i][cipRankIndex] = ranks[i];
+        }
       }
     }
     ++numIts;
@@ -688,26 +792,39 @@ inline void legacyStereoPerception(const Graph& g, RMolecule& m, std::vector<cha
     getRanks();
     for (int i = 0; i < na; ++i) { Potential p = potentialCentre(i, &ranks); if (p.legal && !p.dupes) (*flagPossible)[i] = 1; }
   }
-  std::map<int, bool> ringCandidate;
+  std::vector<signed char> ringCandidate(na, -1);
   auto candidateForRing = [&](int i) {
-    auto it = ringCandidate.find(i);
-    if (it != ringCandidate.end()) return it->second;
+    if (ringCandidate[i] >= 0) return ringCandidate[i] != 0;
     bool res = false;
     if (atoms[i].rings > 0) {
       if (atoms[i].element == 7 && degree(i) + atoms[i].hs == 3 && !m.inRingOfSize(i, 3) && !isBridgehead(i)) return false;
-      std::vector<int> nonRing, ringNbrs;
-      std::set<int> ringRanks;
+      int nonRing[8], nNonRing = 0, nRingNbrs = 0, uniqRingRanks[8], nUniq = 0;
+      std::vector<int> extraNonRing, extraUniq;
       for (int b : atomBonds[i]) {
-        int o = m.other(b, i);
-        if (m.bondRingCount[b] == 0) nonRing.push_back(o);
-        else { ringNbrs.push_back(o); ringRanks.insert(ranks[o]); }
+        const int o = m.other(b, i);
+        if (m.bondRingCount[b] == 0) {
+          if (nNonRing < 8) nonRing[nNonRing] = o;
+          else extraNonRing.push_back(o);
+          ++nNonRing;
+        } else {
+          ++nRingNbrs;
+          const int rk = ranks[o];
+          bool dup = false;
+          for (int k = 0; k < nUniq && k < 8; ++k) if (uniqRingRanks[k] == rk) { dup = true; break; }
+          if (!dup) for (int v : extraUniq) if (v == rk) { dup = true; break; }
+          if (!dup) {
+            if (nUniq < 8) uniqRingRanks[nUniq] = rk;
+            else extraUniq.push_back(rk);
+            ++nUniq;
+          }
+        }
       }
-      if (nonRing.size() == 2) res = ranks[nonRing[0]] != ranks[nonRing[1]] && ringNbrs.size() != ringRanks.size();
-      else if (nonRing.size() == 1) res = ringNbrs.size() > ringRanks.size();
-      else if (nonRing.empty())
-        res = (ringNbrs.size() == 4 && ringRanks.size() == 3) || (ringNbrs.size() == 3 && ringRanks.size() == 2);
+      if (nNonRing == 2) res = ranks[nonRing[0]] != ranks[nonRing[1]] && nRingNbrs != nUniq;
+      else if (nNonRing == 1) res = nRingNbrs > nUniq;
+      else if (nNonRing == 0)
+        res = (nRingNbrs == 4 && nUniq == 3) || (nRingNbrs == 3 && nUniq == 2);
     }
-    ringCandidate[i] = res;
+    ringCandidate[i] = res ? 1 : 0;
     return res;
   };
   std::vector<char> possible(na, 0), hasRingProp(na, 0), atomsSeen(na, 0), atomsUsed(na, 0), bondsSeen(bonds.size(), 0);
@@ -887,11 +1004,39 @@ inline View rdkitView(const std::string& smiles) { return rdkitViewOfGraph(parse
 
 // ---------------------------------------------------------------- new_canon.h / new_canon.cpp
 struct BondHolder { int bondType, bondStereo, nbrSymClass, nbrIdx, stype, bondIdx; };
+template <class T, size_t N>
+struct SmallVec {
+  T buf[N];
+  size_t len = 0;
+  std::vector<T> heap;
+  bool useHeap = false;
+  void reserve(size_t c) { if (c > N) { useHeap = true; heap.reserve(c); } }
+  void push_back(const T& v) {
+    if (!useHeap) {
+      if (len < N) { buf[len++] = v; return; }
+      useHeap = true;
+      heap.reserve(N * 2);
+      heap.assign(buf, buf + len);
+    }
+    heap.push_back(v);
+  }
+  size_t size() const { return useHeap ? heap.size() : len; }
+  bool empty() const { return size() == 0; }
+  T* data() { return useHeap ? heap.data() : buf; }
+  const T* data() const { return useHeap ? heap.data() : buf; }
+  T* begin() { return data(); }
+  T* end() { return data() + size(); }
+  const T* begin() const { return data(); }
+  const T* end() const { return data() + size(); }
+  T& operator[](size_t i) { return data()[i]; }
+  const T& operator[](size_t i) const { return data()[i]; }
+};
 struct CanonAtom {
   const RAtom* atom;
   int index, degree, totalNumHs;
-  std::vector<int> nbrIds, neighborNum, revistedNeighbors;
-  std::vector<BondHolder> bonds;
+  SmallVec<int, 6> nbrIds;
+  SmallVec<BondHolder, 6> bonds;
+  std::vector<int> neighborNum, revistedNeighbors;
 };
 
 inline int compareStereo(const BondHolder& x, const BondHolder& y) {
@@ -916,7 +1061,8 @@ inline int compareBonds(const BondHolder& x, const BondHolder& y) {
 }
 inline bool greater(const BondHolder& x, const BondHolder& y) { return compareBonds(x, y) > 0; }
 
-inline void updateAtomNeighborIndex(std::vector<CanonAtom>& atoms, std::vector<BondHolder>& nbrs) {
+template <class Vec>
+inline void updateAtomNeighborIndex(std::vector<CanonAtom>& atoms, Vec& nbrs) {
   for (auto& nbr : nbrs) nbr.nbrSymClass = atoms[nbr.nbrIdx].index;
   for (size_t i = 1; i < nbrs.size(); ++i) {
     if (!greater(nbrs[i], nbrs[i - 1])) continue;
@@ -984,9 +1130,78 @@ inline void compareRingAtomsConcerningNumNeighbors(std::vector<CanonAtom>& atoms
 }
 
 // Canon::rankMolAtoms over a View, at the Python defaults
+struct HanoiRunner {
+  std::vector<int>& mem;
+  std::vector<int>& count;
+  const std::vector<int>& changed;
+  void mv(int dst, int src, int len) { if (len > 0) std::memmove(&mem[dst], &mem[src], (size_t)len * sizeof(int)); }
+  template <class Comp>
+  bool run(int base, int nel, int temp, Comp& compar) {
+    if (nel == 1) { count[mem[base]] = 1; return false; }
+    if (nel == 2) {
+      const int n1 = mem[base], n2 = mem[base + 1];
+      const int stat = (changed[n1] || changed[n2]) ? compar(n1, n2) : 0;
+      if (stat == 0) { count[n1] = 2; count[n2] = 0; return false; }
+      count[n1] = 1; count[n2] = 1;
+      if (stat > 0) { mem[base] = n2; mem[base + 1] = n1; }
+      return false;
+    }
+    int n1 = nel / 2, n2 = nel - n1;
+    const int b1 = base, t1 = temp, b2 = base + n1, t2 = temp + n1;
+    int s1, s2, ptr;
+    bool result;
+    if (run(b1, n1, t1, compar)) {
+      s2 = run(b2, n2, t2, compar) ? t2 : b2;
+      result = false; ptr = base; s1 = t1;
+    } else {
+      s2 = run(b2, n2, t2, compar) ? t2 : b2;
+      result = true; ptr = temp; s1 = b1;
+    }
+    for (;;) {
+      const int stat = (changed[mem[s1]] || changed[mem[s2]]) ? compar(mem[s1], mem[s2]) : 0;
+      const int len1 = count[mem[s1]], len2 = count[mem[s2]];
+      if (stat == 0) {
+        count[mem[s1]] = len1 + len2;
+        count[mem[s2]] = 0;
+        mv(ptr, s1, len1);
+        ptr += len1; n1 -= len1;
+        if (n1 == 0) { if (ptr != s2) mv(ptr, s2, n2); return result; }
+        s1 += len1;
+        mv(ptr, s2, len2);
+        ptr += len2; n2 -= len2;
+        if (n2 == 0) { mv(ptr, s1, n1); return result; }
+        s2 += len2;
+      } else if (stat < 0 && len1 > 0) {
+        mv(ptr, s1, len1);
+        ptr += len1; n1 -= len1;
+        if (n1 == 0) { if (ptr != s2) mv(ptr, s2, n2); return result; }
+        s1 += len1;
+      } else if (stat > 0 && len2 > 0) {
+        mv(ptr, s2, len2);
+        ptr += len2; n2 -= len2;
+        if (n2 == 0) { mv(ptr, s1, n1); return result; }
+        s2 += len2;
+      } else {
+        throw std::runtime_error("canonicalRankAtoms: hanoi reached an impossible state");
+      }
+    }
+  }
+};
+
+inline int countSwapsSmall(const int* ref, int* probe, int n) {
+  int swaps = 0;
+  for (int i = 0; i < n; ++i) {
+    if (probe[i] == ref[i]) continue;
+    int j = i + 1;
+    while (j < n && probe[j] != ref[i]) ++j;
+    if (j < n) { std::swap(probe[i], probe[j]); ++swaps; }
+  }
+  return swaps;
+}
+
 inline std::vector<int> rankMolAtoms(const View& view) {
   const RMolecule& m = view.m;
-  int nAts = (int)m.atoms.size();
+  const int nAts = (int)m.atoms.size();
   if (nAts == 0) return {};
   auto inRing = [&](int i) { return m.atoms[i].rings > 0; };
   std::vector<CanonAtom> atoms(nAts);
@@ -994,27 +1209,64 @@ inline std::vector<int> rankMolAtoms(const View& view) {
     CanonAtom& ca = atoms[i];
     ca.atom = &m.atoms[i];
     ca.index = i;
-    ca.degree = (int)m.atomBonds[i].size();
+    const auto& ab = m.atomBonds[i];
+    ca.degree = (int)ab.size();
     ca.totalNumHs = m.atoms[i].hs;
-    for (int b : m.atomBonds[i]) ca.nbrIds.push_back(m.other(b, i));
-  }
-  for (int i = 0; i < nAts; ++i) {
-    for (int b : m.atomBonds[i]) {
+    ca.nbrIds.reserve(ab.size());
+    ca.bonds.reserve(ab.size());
+    for (int b : ab) {
+      const int o = m.other(b, i);
+      ca.nbrIds.push_back(o);
       const RBond& bond = m.bonds[b];
-      atoms[i].bonds.push_back({bond.aromatic ? (int)AROMATIC : bond.type, bond.stereo, 0, m.other(b, i), bond.stereo, b});
+      ca.bonds.push_back({bond.aromatic ? (int)AROMATIC : bond.type, bond.stereo, 0, o, bond.stereo, b});
     }
-    stableInsertion(atoms[i].bonds, [](const BondHolder& v, const BondHolder& e) { return greater(v, e); });
+    stableInsertion(ca.bonds, [](const BondHolder& v, const BondHolder& e) { return greater(v, e); });
   }
 
+  // Track which atoms need updateAtomNeighborIndex (exact lazy cache synced with neighbor index changes)
+  std::vector<uint8_t> bondsDirty(nAts, 1);
+  auto ensureBonds = [&](int i) {
+    if (bondsDirty[i]) {
+      updateAtomNeighborIndex(atoms, atoms[i].bonds);
+      bondsDirty[i] = 0;
+    }
+  };
+
   auto getChiralRank = [&](int i) {
+    const int deg = atoms[i].degree;
+    const auto& nbrs = atoms[i].nbrIds;
+    if (deg <= 8) {
+      int perm[8], np = 0;
+      for (int k = 0; k < deg; ++k) {
+        const int rnk = atoms[nbrs[k]].index;
+        bool dup = false;
+        for (int p = 0; p < np; ++p) if (perm[p] == rnk) { dup = true; break; }
+        if (dup) break;
+        perm[np++] = rnk;
+      }
+      int res = 0;
+      if (np == deg) {
+        const int ctag = atoms[i].atom->tag;
+        if (ctag == CHI_CW || ctag == CHI_CCW) {
+          int sorted[8];
+          for (int k = 0; k < deg; ++k) sorted[k] = perm[k];
+          std::sort(sorted, sorted + deg);
+          const int nswaps = countSwapsSmall(perm, sorted, deg);
+          res = ctag == CHI_CW ? 2 : 1;
+          if (nswaps % 2) res = res == 2 ? 1 : 2;
+        }
+      }
+      return res;
+    }
     std::vector<int> perm;
-    for (int nbr : atoms[i].nbrIds) {
+    perm.reserve(deg);
+    for (int nbr : nbrs) {
       int rnk = atoms[nbr].index;
       if (std::find(perm.begin(), perm.end(), rnk) != perm.end()) break;
       perm.push_back(rnk);
     }
     int res = 0;
-    if ((int)perm.size() == atoms[i].degree) {
+    if ((int)perm.size() == deg) {
       int ctag = atoms[i].atom->tag;
       if (ctag == CHI_CW || ctag == CHI_CCW) {
         std::vector<int> sorted = perm;
@@ -1029,81 +1281,107 @@ inline std::vector<int> rankMolAtoms(const View& view) {
   auto cmpInts = [](long long a, long long b) { return a < b ? -1 : 1; };
   bool useNbrs = false;
   auto compareNbrLists = [&](int i, int j, bool sizes) {
-    updateAtomNeighborIndex(atoms, atoms[i].bonds);
-    updateAtomNeighborIndex(atoms, atoms[j].bonds);
+    ensureBonds(i);
+    ensureBonds(j);
     const auto& bi = atoms[i].bonds;
     const auto& bj = atoms[j].bonds;
-    for (size_t k = 0; k < bi.size() && k < bj.size(); ++k) {
+    const size_t n = bi.size() < bj.size() ? bi.size() : bj.size();
+    for (size_t k = 0; k < n; ++k) {
       int c = compareBonds(bi[k], bj[k]);
       if (c) return c;
     }
     if (sizes && bi.size() != bj.size()) return bi.size() < bj.size() ? -1 : 1;
     return 0;
   };
-  std::function<int(int, int)> ftor = [&](int i, int j) -> int {
-    if (atoms[i].index != atoms[j].index) return cmpInts(atoms[i].index, atoms[j].index);
-    if (atoms[i].atom->map != atoms[j].atom->map) return cmpInts(atoms[i].atom->map, atoms[j].atom->map);
-    if (atoms[i].degree != atoms[j].degree) return cmpInts(atoms[i].degree, atoms[j].degree);
-    if (atoms[i].atom->element != atoms[j].atom->element) return cmpInts(atoms[i].atom->element, atoms[j].atom->element);
-    if (atoms[i].atom->isotope != atoms[j].atom->isotope) return cmpInts(atoms[i].atom->isotope, atoms[j].atom->isotope);
-    if (atoms[i].totalNumHs != atoms[j].totalNumHs) return cmpInts(atoms[i].totalNumHs, atoms[j].totalNumHs);
+  auto ftor = [&](int i, int j) -> int {
+    const CanonAtom& ai = atoms[i], &aj = atoms[j];
+    if (ai.index != aj.index) return cmpInts(ai.index, aj.index);
+    const RAtom* riA = ai.atom, *rjA = aj.atom;
+    if (riA->map != rjA->map) return cmpInts(riA->map, rjA->map);
+    if (ai.degree != aj.degree) return cmpInts(ai.degree, aj.degree);
+    if (riA->element != rjA->element) return cmpInts(riA->element, rjA->element);
+    if (riA->isotope != rjA->isotope) return cmpInts(riA->isotope, rjA->isotope);
+    if (ai.totalNumHs != aj.totalNumHs) return cmpInts(ai.totalNumHs, aj.totalNumHs);
     // RDKit compares the charge as an unsigned int: a negative one is above every positive one
-    unsigned int ci = (unsigned int)atoms[i].atom->charge, cj = (unsigned int)atoms[j].atom->charge;
+    const unsigned int ci = (unsigned int)riA->charge, cj = (unsigned int)rjA->charge;
     if (ci != cj) return ci < cj ? -1 : 1;
-    int ti = atoms[i].atom->tag != CHI_UNSPECIFIED ? 1 : 0, tj = atoms[j].atom->tag != CHI_UNSPECIFIED ? 1 : 0;
+    const int ti = riA->tag != CHI_UNSPECIFIED ? 1 : 0, tj = rjA->tag != CHI_UNSPECIFIED ? 1 : 0;
     if (ti != tj) return cmpInts(ti, tj);
     if (ti && tj) {
-      int ri = getChiralRank(i), rj = getChiralRank(j);
+      const int ri = getChiralRank(i), rj = getChiralRank(j);
       if (ri != rj) return cmpInts(ri, rj);
     }
     if (useNbrs) return compareNbrLists(i, j, true);
     return 0;
   };
-  auto numSwaps = [&](const std::vector<BondHolder>& nbrs, int atomIdx) {
-    std::vector<std::pair<int, int>> result;
-    bool isRingAtom = inRing(atomIdx);
+  auto numSwaps = [&](const auto& nbrs, int atomIdx, std::vector<std::pair<int, int>>& result) {
+    result.clear();
+    const bool isRingAtom = inRing(atomIdx);
     for (const auto& nbr : nbrs) {
-      int nbrIdx = nbr.nbrIdx;
-      std::vector<int> seen;
-      bool tooMany = false;
+      const int nbrIdx = nbr.nbrIdx;
       if (isRingAtom && atoms[nbrIdx].atom->tag != CHI_UNSPECIFIED) {
-        std::vector<int> ref;
-        for (int k = 0; k < atoms[nbrIdx].degree; ++k) {
-          int nn = atoms[nbrIdx].nbrIds[k];
-          ref.push_back(nn);
-          if (atomIdx != nn) {
-            if (std::find(seen.begin(), seen.end(), atoms[nn].index) != seen.end()) tooMany = true;
-            else seen.push_back(atoms[nn].index);
+        const int deg = atoms[nbrIdx].degree;
+        bool tooMany = false;
+        if (deg <= 8) {
+          int seen[8], nSeen = 0, ref[8], probe[8], nProbe = 1;
+          probe[0] = atomIdx;
+          for (int k = 0; k < deg; ++k) {
+            const int nn = atoms[nbrIdx].nbrIds[k];
+            ref[k] = nn;
+            if (atomIdx != nn) {
+              const int idxVal = atoms[nn].index;
+              bool dup = false;
+              for (int s = 0; s < nSeen; ++s) if (seen[s] == idxVal) { dup = true; break; }
+              if (dup) tooMany = true; else seen[nSeen++] = idxVal;
+            }
           }
-        }
-        std::vector<int> probe = {atomIdx};
-        for (const auto& bond : atoms[nbrIdx].bonds) if (bond.nbrIdx != atomIdx) probe.push_back(bond.nbrIdx);
-        if (tooMany) result.push_back({nbr.nbrSymClass, 0});
-        else {
-          int nSwaps = countSwaps(ref, probe);
-          int tag = atoms[nbrIdx].atom->tag;
-          if (tag == CHI_CW) result.push_back({nbr.nbrSymClass, nSwaps % 2 ? 2 : 1});
-          else if (tag == CHI_CCW) result.push_back({nbr.nbrSymClass, nSwaps % 2 ? 1 : 2});
+          for (const auto& bond : atoms[nbrIdx].bonds) if (bond.nbrIdx != atomIdx) probe[nProbe++] = bond.nbrIdx;
+          if (tooMany) result.push_back({nbr.nbrSymClass, 0});
+          else {
+            const int nSwaps = countSwapsSmall(ref, probe, deg);
+            const int tag = atoms[nbrIdx].atom->tag;
+            if (tag == CHI_CW) result.push_back({nbr.nbrSymClass, nSwaps % 2 ? 2 : 1});
+            else if (tag == CHI_CCW) result.push_back({nbr.nbrSymClass, nSwaps % 2 ? 1 : 2});
+          }
+        } else {
+          std::vector<int> seen, ref, probe = {atomIdx};
+          for (int k = 0; k < deg; ++k) {
+            int nn = atoms[nbrIdx].nbrIds[k];
+            ref.push_back(nn);
+            if (atomIdx != nn) {
+              if (std::find(seen.begin(), seen.end(), atoms[nn].index) != seen.end()) tooMany = true;
+              else seen.push_back(atoms[nn].index);
+            }
+          }
+          for (const auto& bond : atoms[nbrIdx].bonds) if (bond.nbrIdx != atomIdx) probe.push_back(bond.nbrIdx);
+          if (tooMany) result.push_back({nbr.nbrSymClass, 0});
+          else {
+            int nSwaps = countSwaps(ref, probe);
+            int tag = atoms[nbrIdx].atom->tag;
+            if (tag == CHI_CW) result.push_back({nbr.nbrSymClass, nSwaps % 2 ? 2 : 1});
+            else if (tag == CHI_CCW) result.push_back({nbr.nbrSymClass, nSwaps % 2 ? 1 : 2});
+          }
         }
       } else {
         result.push_back({nbr.nbrSymClass, 0});
       }
     }
     std::sort(result.begin(), result.end());
-    return result;
   };
-  std::function<int(int, int)> chiralityFtor = [&](int i, int j) -> int {
+  std::vector<std::pair<int, int>> siScratch, sjScratch;
+  auto chiralityFtor = [&](int i, int j) -> int {
     int c = compareNbrLists(i, j, false);
     if (c) return c;
-    auto si = numSwaps(atoms[i].bonds, i);
-    auto sj = numSwaps(atoms[j].bonds, j);
-    for (size_t k = 0; k < si.size() && k < sj.size(); ++k) {
-      int d = si[k].second - sj[k].second;
+    numSwaps(atoms[i].bonds, i, siScratch);
+    numSwaps(atoms[j].bonds, j, sjScratch);
+    const size_t n = siScratch.size() < sjScratch.size() ? siScratch.size() : sjScratch.size();
+    for (size_t k = 0; k < n; ++k) {
+      int d = siScratch[k].second - sjScratch[k].second;
       if (d) return d;
     }
     return 0;
   };
-  std::function<int(int, int)> symmetryFtor = [&](int i, int j) -> int {
+  auto symmetryFtor = [&](int i, int j) -> int {
     if (atoms[i].neighborNum < atoms[j].neighborNum) return -1;
     if (atoms[j].neighborNum < atoms[i].neighborNum) return 1;
     if (atoms[i].revistedNeighbors < atoms[j].revistedNeighbors) return -1;
@@ -1120,79 +1398,29 @@ inline std::vector<int> rankMolAtoms(const View& view) {
   touchedList.reserve(nAts);
   int activeset = -1;
   auto move = [&](int dst, int src, int len) { if (len > 0) std::memmove(&mem[dst], &mem[src], (size_t)len * sizeof(int)); };
-  std::function<bool(int, int, int, const std::function<int(int, int)>&)> hanoi =
-      [&](int base, int nel, int temp, const std::function<int(int, int)>& compar) -> bool {
-    if (nel == 1) { count[mem[base]] = 1; return false; }
-    if (nel == 2) {
-      int n1 = mem[base], n2 = mem[base + 1];
-      int stat = (changed[n1] || changed[n2]) ? compar(n1, n2) : 0;
-      if (stat == 0) { count[n1] = 2; count[n2] = 0; return false; }
-      count[n1] = 1; count[n2] = 1;
-      if (stat > 0) { mem[base] = n2; mem[base + 1] = n1; }
-      return false;
-    }
-    int n1 = nel / 2, n2 = nel - n1;
-    int b1 = base, t1 = temp, b2 = base + n1, t2 = temp + n1;
-    int s1, s2, ptr;
-    bool result;
-    if (hanoi(b1, n1, t1, compar)) {
-      s2 = hanoi(b2, n2, t2, compar) ? t2 : b2;
-      result = false; ptr = base; s1 = t1;
-    } else {
-      s2 = hanoi(b2, n2, t2, compar) ? t2 : b2;
-      result = true; ptr = temp; s1 = b1;
-    }
-    for (;;) {
-      int stat = (changed[mem[s1]] || changed[mem[s2]]) ? compar(mem[s1], mem[s2]) : 0;
-      int len1 = count[mem[s1]], len2 = count[mem[s2]];
-      if (stat == 0) {
-        count[mem[s1]] = len1 + len2;
-        count[mem[s2]] = 0;
-        move(ptr, s1, len1);
-        ptr += len1; n1 -= len1;
-        if (n1 == 0) { if (ptr != s2) move(ptr, s2, n2); return result; }
-        s1 += len1;
-        move(ptr, s2, len2);
-        ptr += len2; n2 -= len2;
-        if (n2 == 0) { move(ptr, s1, n1); return result; }
-        s2 += len2;
-      } else if (stat < 0 && len1 > 0) {
-        move(ptr, s1, len1);
-        ptr += len1; n1 -= len1;
-        if (n1 == 0) { if (ptr != s2) move(ptr, s2, n2); return result; }
-        s1 += len1;
-      } else if (stat > 0 && len2 > 0) {
-        move(ptr, s2, len2);
-        ptr += len2; n2 -= len2;
-        if (n2 == 0) { move(ptr, s1, n1); return result; }
-        s2 += len2;
-      } else {
-        throw std::runtime_error("canonicalRankAtoms: hanoi reached an impossible state");
-      }
-    }
-  };
-  auto refinePartitions = [&](const std::function<int(int, int)>& compar) {
+  HanoiRunner hanoi{mem, count, changed};
+  auto refinePartitions = [&](auto& compar) {
     int symclass = 0;
     while (activeset != -1) {
       int partition = activeset;
       activeset = next[partition];
       next[partition] = -2;
-      int len = count[partition];
-      int offset = atoms[partition].index;
-      if (hanoi(offset, len, T, compar)) move(offset, T, len);
+      const int len = count[partition];
+      const int offset = atoms[partition].index;
+      if (hanoi.run(offset, len, T, compar)) move(offset, T, len);
       for (int k = 0; k < len; ++k) changed[mem[offset + k]] = 0;
       int index = mem[offset];
       for (int i = count[index]; i < len; ++i) {
         index = mem[offset + i];
         if (count[index]) symclass = offset + i;
         atoms[index].index = symclass;
-        for (int nbor : atoms[index].nbrIds) changed[nbor] = 1;
+        for (int nbor : atoms[index].nbrIds) { changed[nbor] = 1; bondsDirty[nbor] = 1; }
       }
       index = mem[offset];
       for (int i = count[index]; i < len; ++i) {
         index = mem[offset + i];
         for (int nbor : atoms[index].nbrIds) {
-          int cls = atoms[nbor].index;
+          const int cls = atoms[nbor].index;
           if (!touched[cls]) { touched[cls] = 1; touchedList.push_back(cls); }
         }
       }
@@ -1215,27 +1443,29 @@ inline std::vector<int> rankMolAtoms(const View& view) {
       else ++i;
     } while (i < nAts);
     for (int k = 0; k < nAts; ++k) changed[mem[k]] = 1;
+    std::fill(bondsDirty.begin(), bondsDirty.end(), 1);
   };
-  auto breakTies = [&](const std::function<int(int, int)>& compar) {
+  auto breakTies = [&](auto& compar) {
     for (int i = 0; i < nAts; ++i) {
-      int partition = mem[i];
-      int oldPart = atoms[partition].index;
+      const int partition = mem[i];
+      const int oldPart = atoms[partition].index;
       while (count[partition] > 1) {
-        int len = count[partition];
-        int offset = atoms[partition].index + len - 1;
-        int index = mem[offset];
+        const int len = count[partition];
+        const int offset = atoms[partition].index + len - 1;
+        const int index = mem[offset];
         atoms[index].index = offset;
         count[partition] = len - 1;
         count[index] = 1;
         if (atoms[index].degree < 1) continue;
         for (int nbor : atoms[index].nbrIds) {
-          int cls = atoms[nbor].index;
+          const int cls = atoms[nbor].index;
           if (!touched[cls]) { touched[cls] = 1; touchedList.push_back(cls); }
           changed[nbor] = 1;
+          bondsDirty[nbor] = 1;
         }
         if (touchedList.size() > 1) std::sort(touchedList.begin(), touchedList.end());
         for (int ii : touchedList) {
-          int npart = mem[ii];
+          const int npart = mem[ii];
           if (count[npart] > 1 && next[npart] == -2) { next[npart] = activeset; activeset = npart; }
           touched[ii] = 0;
         }
