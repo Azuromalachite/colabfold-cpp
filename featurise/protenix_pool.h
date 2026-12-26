@@ -653,6 +653,7 @@ inline PxCompact pxFeaturizeCompact(const PxMsa& m, const std::string& kind) {
   const auto& lut = kind == "rna" ? pxRnaLut() : kind == "dna" ? pxDnaLut() : pxProtLut();
   PxCompact f;
   f.rows = (int)m.seqs.size();
+  if (f.rows == 0) return f;
   for (char c : m.seqs[0]) if (c >= 0 && lut[(unsigned char)c] >= 0) ++f.cols;
   const int cols = f.cols;
   f.msa.assign((size_t)f.rows * cols, 0);
@@ -733,6 +734,7 @@ inline PxFeat pxFeaturize(const PxMsa& m, const std::string& kind) {
   const auto& lut = kind == "rna" ? detail::pxRnaLut() : kind == "dna" ? detail::pxDnaLut() : detail::pxProtLut();
   PxFeat f;
   f.rows = (int)m.seqs.size();
+  if (f.rows == 0) return f;
   for (char c : m.seqs[0]) if (c >= 0 && lut[(unsigned char)c] >= 0) ++f.cols;
   const int cols = f.cols;
   f.msa.assign((size_t)f.rows * cols, 0);
