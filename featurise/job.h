@@ -505,24 +505,25 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
       }
     }
   }
+  auto letterAsym = [](const std::string& letters) -> int {
+    if (letters.empty()) return -1;
+    int64_t total = 0;
+    for (char c : letters) {
+      int digit = (c >= 'a' && c <= 'z') ? (c - 'a' + 1) : (c - 'A' + 1);
+      if (digit < 1 || digit > 26) return -1;
+      total = total * 26 + digit;
+      if (total > (int64_t)INT_MAX + 1) return INT_MAX;
+    }
+    return (int)(total - 1);
+  };
   for (auto& e : entities) {
     if (e.type != "bond") continue;
     auto parsed = parseBond(e.value);
     if (!parsed) continue;
-    auto asymOf = [](const std::string& letters) {
-      int total = 0;
-      for (char c : letters) total = total * 26 + (c - 64);
-      return total - 1;
-    };
-    auto end = [&](const BondRowEnd& side) { return BondEnd{asymOf(side.chain), side.residue, side.hasAtom, side.atom}; };
+    auto end = [&](const BondRowEnd& side) { return BondEnd{letterAsym(side.chain), side.residue, side.hasAtom, side.atom}; };
     const int order = bondRowOrder(e.value);
     (order == -2 ? x.coordinationBonds : x.bonds).push_back({end(parsed->first), end(parsed->second), order});
   }
-  auto letterAsym = [](const std::string& letters) {
-    int total = 0;
-    for (char c : letters) total = total * 26 + (c - 64);
-    return total - 1;
-  };
   // the crosslinks after every other ligand, each bonded to its two residues (web/entities.js)
   const auto& three = proteinCodes();
   for (auto& e : entities) {
@@ -535,7 +536,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
     for (auto* side : {&parsed->from, &parsed->to}) {
       int asym = letterAsym(side->chain);
       std::string where = "crosslink " + parsed->name + ": " + side->chain + std::to_string(side->residue);
-      if (asym >= (int)x.chains.size() || x.chainKinds[asym] != "protein") throw Refusal(where + " is not a protein residue");
+      if (asym < 0 || asym >= (int)x.chains.size() || x.chainKinds[asym] != "protein") throw Refusal(where + " is not a protein residue");
       if (side->residue < 1 || side->residue > (int)x.chains[asym].size()) throw Refusal(where + " is past the chain's end");
       std::string restype;
       for (auto& m : x.modifications) if (m.chain == asym && m.position == side->residue) { restype = m.code; break; }
