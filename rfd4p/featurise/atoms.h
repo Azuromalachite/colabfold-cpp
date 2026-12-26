@@ -15,10 +15,14 @@
 #include "fresh.h"
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
 
@@ -984,6 +988,7 @@ inline vector<vector<string>> parseOperationExpression(const string& expression)
   } else {
     groups.push_back(expression);
   }
+  constexpr size_t kMaxExpandedOps = 65536;
   vector<vector<string>> ops = {{}};
   for (const string& g : groups) {
     vector<string> items;
@@ -997,24 +1002,50 @@ inline vector<vector<string>> parseOperationExpression(const string& expression)
       bool range = dash != string::npos && dash > 0 && dash + 1 < item.size();
       for (size_t k = 0; range && k < item.size(); ++k) range = k == dash || isdigit((unsigned char)item[k]);
       if (range) {
-        for (int v = atoi(item.substr(0, dash).c_str()); v <= atoi(item.substr(dash + 1).c_str()); ++v) {
-          items.push_back(std::to_string(v));
+        auto parseEndpoint = [&](const string& tok) -> int64_t {
+          errno = 0;
+          char* end = nullptr;
+          const long long v = std::strtoll(tok.c_str(), &end, 10);
+          if (errno == ERANGE || end != tok.c_str() + tok.size() || v < 0 || v > INT_MAX) {
+            throw std::runtime_error("parseOperationExpression: range endpoint out of bounds: " + item);
+          }
+          return (int64_t)v;
+        };
+        const int64_t lo = parseEndpoint(item.substr(0, dash));
+        const int64_t hi = parseEndpoint(item.substr(dash + 1));
+        if (lo <= hi) {
+          const uint64_t count = (uint64_t)(hi - lo) + 1;
+          if (count > kMaxExpandedOps || items.size() > kMaxExpandedOps - (size_t)count) {
+            throw std::runtime_error("parseOperationExpression: range expansion exceeds limit: " + item);
+          }
+          for (int64_t v = lo;; ++v) {
+            items.push_back(std::to_string(v));
+            if (v == hi) break;
+          }
         }
       } else {
+        if (items.size() >= kMaxExpandedOps) {
+          throw std::runtime_error("parseOperationExpression: operation list exceeds limit");
+        }
         items.push_back(item);
       }
       if (comma == string::npos) break;
       from = comma + 1;
     }
+    if (items.size() > kMaxExpandedOps ||
+        (!items.empty() && ops.size() > kMaxExpandedOps / items.size())) {
+      throw std::runtime_error("parseOperationExpression: Cartesian expansion exceeds limit");
+    }
     vector<vector<string>> next;
+    next.reserve(ops.size() * items.size());
     for (const auto& op : ops) {
       for (const string& it : items) {
         vector<string> o = op;
         o.push_back(it);
-        next.push_back(o);
+        next.push_back(std::move(o));
       }
     }
-    ops = next;
+    ops = std::move(next);
   }
   return ops;
 }
@@ -2065,7 +2096,7 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     bool rev = leaves2 && enters1;
     if (anyStandsIn && standsIn[a1] && standsIn[a2]) {
       const bool sameMol = molPerDirect[t1] == molPerDirect[t2];
-      const bool closesRing = sameMol && std::abs(resIdPerDirect[t1] - resIdPerDirect[t2]) > 1;
+      const bool closesRing = sameMol && std::llabs((int64_t)resIdPerDirect[t1] - (int64_t)resIdPerDirect[t2]) > 1;
       const bool tok1Upstream = (t1 < t2) != closesRing;
       fwd = tok1Upstream;
       rev = !tok1Upstream;
@@ -2149,11 +2180,16 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
         for (size_t m = 0; m + 1 < members.size(); ++m) {
           const int prevRes = members[m], nextRes = members[m + 1];
           if (findComp(prevRes) == findComp(nextRes)) continue;
-          const int gap = std::max(resIds[nextRes] - resIds[prevRes], 1);
+          const int64_t diff = (int64_t)resIds[nextRes] - (int64_t)resIds[prevRes];
+          const int64_t gap = std::max<int64_t>(diff, 1);
           unionComp(prevRes, nextRes);
-          const int nFillers = gap - 1;
+          const int nFillers = (int)std::min<int64_t>(
+              gap - 1, std::min<int64_t>(std::max(pathLengthCutoff, 1), 32766));
           if (nFillers <= 0) continue;
           if (resStarts[prevRes + 1] != resStarts[nextRes]) continue;
+          if (nFillers > INT_MAX - nextVirtual) {
+            throw std::runtime_error("computeTokenBondFeatures: virtual gap token count overflow");
+          }
           const int firstV = nextVirtual;
           for (int f = 0; f < nFillers - 1; ++f) {
             allTok1.push_back(nextVirtual + f);
