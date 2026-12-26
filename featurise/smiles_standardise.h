@@ -89,13 +89,21 @@ namespace standardise {
 using namespace canon;
 
 // ---------------------------------------------------------------- the periodic table's parts this needs
-inline std::string symbolOf(int z) {   // RDKit's symbol, "Cl"
-  const auto& s = elementSymbols();
-  if (z < 1 || z > (int)s.size()) throw std::runtime_error("standardise: no element " + std::to_string(z));
-  std::string out = s[z - 1];
-  for (size_t i = 1; i < out.size(); ++i) out[i] = (char)std::tolower((unsigned char)out[i]);
-  return out;
+inline const std::string& symbolRef(int z) {   // RDKit's symbol, "Cl" (cached)
+  static const std::vector<std::string> syms = [] {
+    const auto& s = elementSymbols();
+    std::vector<std::string> t(s.size());
+    for (size_t k = 0; k < s.size(); ++k) {
+      std::string out = s[k];
+      for (size_t i = 1; i < out.size(); ++i) out[i] = (char)std::tolower((unsigned char)out[i]);
+      t[k] = std::move(out);
+    }
+    return t;
+  }();
+  if (z < 1 || z > (int)syms.size()) throw std::runtime_error("standardise: no element " + std::to_string(z));
+  return syms[z - 1];
 }
+inline std::string symbolOf(int z) { return symbolRef(z); }
 // atomic_data.cpp's valence lists, Z 1..56; {-1} takes any valence
 inline const std::vector<int>& valenceList(int z) {
   static const std::vector<std::vector<int>> v = {
@@ -245,19 +253,24 @@ struct Working {
 
 inline std::vector<int> fragmentsOf(const Graph& g) {
   int n = (int)g.atoms.size();
-  std::vector<int> comp(n, -1);
-  std::vector<std::vector<int>> nb(n);
-  for (auto& b : g.bonds) { nb[b.from].push_back(b.to); nb[b.to].push_back(b.from); }
+  std::vector<int> parent(n);
+  for (int i = 0; i < n; ++i) parent[i] = i;
+  auto find = [&](int x) {
+    int r = x;
+    while (parent[r] != r) r = parent[r];
+    while (parent[x] != r) { int nxt = parent[x]; parent[x] = r; x = nxt; }
+    return r;
+  };
+  for (const auto& b : g.bonds) {
+    int ra = find(b.from), rb = find(b.to);
+    if (ra != rb) parent[rb] = ra;
+  }
+  std::vector<int> rootId(n, -1), comp(n);
   int next = 0;
-  for (int s = 0; s < n; ++s) {
-    if (comp[s] >= 0) continue;
-    std::vector<int> stack = {s};
-    comp[s] = next;
-    while (!stack.empty()) {
-      int a = stack.back(); stack.pop_back();
-      for (int o : nb[a]) if (comp[o] < 0) { comp[o] = next; stack.push_back(o); }
-    }
-    ++next;
+  for (int i = 0; i < n; ++i) {
+    int r = find(i);
+    if (rootId[r] < 0) rootId[r] = next++;
+    comp[i] = rootId[r];
   }
   return comp;
 }
@@ -293,6 +306,11 @@ inline void removeBond(Graph& g, int k) {
 // ---------------------------------------------------------------- normalize_mol
 // the alkoxide split: [Li,Na,K;+0]-[#7,#8;+0] -> the bond removed, the metal +1 and its partner -1
 inline void splitAlkoxides(Working& w) {
+  bool hasAlkali = false;
+  for (const auto& a : w.g.atoms) {
+    if (a.charge == 0 && (a.element == 3 || a.element == 11 || a.element == 19)) { hasAlkali = true; break; }
+  }
+  if (!hasAlkali) return;
   w.ensureFresh();
   std::vector<std::pair<int, int>> pairs;
   for (size_t k = 0; k < w.g.bonds.size(); ++k) {
@@ -504,6 +522,43 @@ inline void dropBondDirections(Working& w) {
 // holds the tag as WRITTEN, which RDKit reads through a rule that depends on the atom's saturation (a three-coordinate
 // centre opening a ring is inverted only when saturated). So after a transform the written tag of any atom whose
 // reading changed is flipped back to the same RDKit tag: C[S@@]1=O charge-separated is C[S@+]1[O-].
+inline std::vector<int> rdkitTagsFromWorking(const Working& w) {
+  const Graph& g = w.g;
+  const RMolecule& m = w.m;
+  const int n = (int)g.atoms.size();
+  std::vector<int> t(n, CHI_UNSPECIFIED);
+  std::vector<int> written, ref;
+  for (int index = 0; index < n; ++index) {
+    const Atom& atom = g.atoms[index];
+    if (atom.chirality != 1 && atom.chirality != 2) continue;
+    written.clear();
+    if (!writtenNeighbourOrder(g, w.nb, index, written)) continue;
+    int hydrogens = 0;
+    for (int e : written) if (e == -1) ++hydrogens;
+    if (hydrogens != m.atoms[index].hs || hydrogens > 1) continue;
+    ref.clear();
+    for (int b : m.atomBonds[index]) ref.push_back(m.other(b, index));
+    if (hydrogens == 1) ref.push_back(-1);
+    if (ref.size() != written.size() || ref.size() < 3) continue;
+    int swaps = countSwaps(ref, written);
+    int degree = 0, merged = 0, closures = 0;
+    bool unsaturated = false;
+    for (int e : g.writtenNeighbours[index]) {
+      if (e == -2) { ++degree; ++merged; continue; }
+      if (e < 0) continue;
+      ++degree;
+      if (g.bonds[e].ring) ++closures;
+      if (g.bonds[e].order > 1 || g.bonds[e].aromatic) unsaturated = true;
+    }
+    int bracketHs = (atom.hasHydrogens ? atom.hydrogens : 0) - merged;
+    if (degree == 2 && bracketHs == 1 && (atom.element == 15 || atom.element == 33) && written[1] == -1) ++swaps;
+    if (degree == 3 && bracketHs != 1 && closures == 1 && !unsaturated) ++swaps;
+    int tag = atom.chirality == 1 ? CHI_CCW : CHI_CW;
+    if (swaps % 2) tag = tag == CHI_CCW ? CHI_CW : CHI_CCW;
+    t[index] = tag;
+  }
+  return t;
+}
 inline std::vector<int> rdkitTags(const Graph& g) {
   View v = rdkitViewOfGraph(g, nullptr, false, false);
   std::vector<int> t(g.atoms.size());
@@ -519,7 +574,70 @@ inline void restoreRdkitTags(Graph& g, const std::vector<int>& before) {
       g.atoms[i].chirality = 3 - g.atoms[i].chirality;
     }
 }
+// Necessary-condition pre-filter across all 10 ChEMBL Normalizer transforms:
+// uses only raw element, charge, degree, and Kekule bond orders (zero ring/aromaticity perception).
+inline bool mayMatchNormalizer(const Graph& g) {
+  const int n = (int)g.atoms.size();
+  std::vector<int> deg(n, 0);
+  std::vector<double> boSum(n, 0.0);
+  std::vector<uint8_t> hasDblO(n, 0);
+  std::vector<uint8_t> hasOH1(n, 0);
+  for (const auto& b : g.bonds) {
+    ++deg[b.from]; ++deg[b.to];
+    boSum[b.from] += b.order; boSum[b.to] += b.order;
+  }
+  for (const auto& b : g.bonds) {
+    const Atom& a = g.atoms[b.from];
+    const Atom& c = g.atoms[b.to];
+    if (b.order == 2) {
+      if (c.element == 8) ++hasDblO[b.from];
+      if (a.element == 8) ++hasDblO[b.to];
+      // Bad amide tautomer 1/2: acyclic C=N with N having 0 or 1 H
+      if (!b.ring) {
+        if ((a.element == 6 && c.element == 7 && (hsOf(c) == 0 || hsOf(c) == 1)) ||
+            (c.element == 6 && a.element == 7 && (hsOf(a) == 0 || hsOf(a) == 1))) {
+          // check lazily below via hasOH1
+        }
+      }
+    } else if (b.order == 3) {
+      // Diazonium N or Odd azide: N#N
+      if (a.element == 7 && c.element == 7) return true;
+    }
+    if (b.order == 1) {
+      if (a.element == 6 && c.element == 8 && deg[b.to] == 1 && hsOf(c) == 1) hasOH1[b.from] = 1;
+      if (c.element == 6 && a.element == 8 && deg[b.from] == 1 && hsOf(a) == 1) hasOH1[b.to] = 1;
+    }
+  }
+  for (const auto& b : g.bonds) {
+    if (b.order == 2 && !b.ring) {
+      const Atom& a = g.atoms[b.from];
+      const Atom& c = g.atoms[b.to];
+      if (a.element == 6 && c.element == 7 && (hsOf(c) == 0 || hsOf(c) == 1) && hasOH1[b.from]) return true;
+      if (c.element == 6 && a.element == 7 && (hsOf(a) == 0 || hsOf(a) == 1) && hasOH1[b.to]) return true;
+    }
+  }
+  for (int i = 0; i < n; ++i) {
+    const Atom& a = g.atoms[i];
+    const int z = a.element, ch = a.charge, d = deg[i], h = hsOf(a);
+    if (z == 7) {
+      if (d + h == 3 && hasDblO[i] >= 2) return true;                                  // Nitro
+      if (ch == 0 && d + h == 4 && (int)std::lround(h + boSum[i]) == 4) return true;   // Quaternary N
+      if (ch == 2 && d == 3) return true;                                              // Odd pyridine oxide
+    } else if (z == 8) {
+      if (ch == 0 && (int)std::lround(h + boSum[i]) == 3) return true;                 // Trivalent O
+    } else if (z == 16) {
+      if (hasDblO[i] >= 1) {
+        if (d == 3 && (ch == 0 || (ch == 1 && h == 1))) return true;                   // Sulfoxide 1/2
+        if (d == 2 && ch == 0) return true;                                            // Trivalent S
+      }
+    } else if (z == 9 || z == 17 || z == 35 || z == 53) {
+      if (ch == 0 && d + h == 0) return true;                                          // Halogen with no neighbors
+    }
+  }
+  return false;
+}
 inline void normalize(Working& w) {
+  if (!mayMatchNormalizer(w.g)) return;
   static const std::vector<Rule> rules = normalizerRules();
   bool hasChiral = false;
   for (const auto& a : w.g.atoms) if (a.chirality) { hasChiral = true; break; }
@@ -529,7 +647,7 @@ inline void normalize(Working& w) {
   for (int restart = 0; restart < 200; ++restart) {   // MAX_RESTARTS
     bool applied = false;
     w.ensureFresh();
-    if (hasChiral && !tagsFresh) { tags = rdkitTags(w.g); tagsFresh = true; }
+    if (hasChiral && !tagsFresh) { tags = rdkitTagsFromWorking(w); tagsFresh = true; }
     for (const auto& rule : rules) {
       bool noop = false;
       if (!rule.apply(w, noop)) continue;
@@ -550,7 +668,7 @@ inline void normalize(Working& w) {
       int sites = 1;
       for (;;) {
         w.refresh();
-        if (hasChiral) tags = rdkitTags(w.g);
+        if (hasChiral) tags = rdkitTagsFromWorking(w);
         bool again = false;
         if (!rule.apply(w, again) || again) break;
         if (hasChiral) restoreRdkitTags(w.g, tags);
@@ -569,6 +687,9 @@ inline void normalize(Working& w) {
 
 // ---------------------------------------------------------------- uncharge_mol (MolStandardize/Charge.cpp Uncharger)
 inline void uncharge(Working& w) {
+  bool anyCharged = false;
+  for (const auto& a : w.g.atoms) if (a.charge != 0) { anyCharged = true; break; }
+  if (!anyCharged) return;
   w.ensureFresh();
   int n = (int)w.g.atoms.size();
   auto negNbr = [&](int i) { int c = 0; for (auto& s : w.nb[i]) if (w.charge(s.atom) == -1) ++c; return c; };
@@ -715,6 +836,23 @@ inline void uncharge(Working& w) {
 
 // flatten_tartrate_mol: a free tartaric acid fragment (OC(=O)C(O)C(O)C(=O)O, every degree as written) loses its tags
 inline void flattenTartrate(Working& w) {
+  const int n = (int)w.g.atoms.size();
+  bool anyChiralC = false;
+  for (const auto& a : w.g.atoms) if (a.element == 6 && a.chirality) { anyChiralC = true; break; }
+  if (!anyChiralC) return;
+  std::vector<int> deg(n, 0);
+  for (const auto& b : w.g.bonds) { ++deg[b.from]; ++deg[b.to]; }
+  bool cand = false;
+  for (const auto& b : w.g.bonds) {
+    if (b.order != 1) continue;
+    const Atom& a = w.g.atoms[b.from];
+    const Atom& c = w.g.atoms[b.to];
+    if (a.element == 6 && c.element == 6 && deg[b.from] == 3 && deg[b.to] == 3 && (a.chirality || c.chirality)) {
+      cand = true;
+      break;
+    }
+  }
+  if (!cand) return;
   w.ensureFresh();
   for (int c3 = 0; c3 < (int)w.g.atoms.size(); ++c3) {
     for (auto& mid : w.nb[c3]) {
@@ -1015,14 +1153,27 @@ struct Fragment {
       bondDirCounts[second2] += 1; atomDirCounts[atom2] += 1;
     }
   }
-  void canonicalizeDoubleBonds(const std::vector<int>& bondVisit, const std::vector<int>& atomVisit,
+  bool canonicalizeDoubleBonds(const std::vector<int>& bondVisit, const std::vector<int>& atomVisit,
                                std::vector<int>& bondDirCounts, std::vector<int>& atomDirCounts) {
+    bool anyCanon = false;
+    for (size_t b = 0; b < m.bonds.size(); ++b) {
+      if (canonicalizable((int)b)) { anyCanon = true; break; }
+    }
+    if (!anyCanon) {
+      for (auto& e : stack) {
+        if (e.kind != S_BOND) continue;
+        int b = e.obj;
+        if (dir[b] != DIR_NONE) dir[b] = DIR_NONE;
+        if (stereo[b] != STEREONONE) { stereo[b] = STEREONONE; stereoAtoms[b].clear(); }
+      }
+      return false;
+    }
     auto neighbouringStereoBond = [&](int dblAtom, int nbrBond) {
       int o = other(nbrBond, dblAtom);
       for (int b : m.atomBonds[o]) if (b != nbrBond && canonicalizable(b)) return b;
       return -1;
     };
-    std::map<int, std::vector<int>> nbrs;
+    std::vector<std::vector<int>> nbrs(m.bonds.size());
     std::vector<int> queue;
     for (auto& e : stack) {
       if (e.kind != S_BOND) continue;
@@ -1041,6 +1192,7 @@ struct Fragment {
       std::sort(cur.begin(), cur.end(), [&](int x, int y) { return bondVisit[x] < bondVisit[y]; });
       queue.push_back(b);
     }
+    if (queue.empty()) return false;
     std::sort(queue.begin(), queue.end(), [&](int x, int y) {   // the priority queue's order: most neighbours, then earliest
       if (nbrs[x].size() != nbrs[y].size()) return nbrs[x].size() > nbrs[y].size();
       return bondVisit[x] < bondVisit[y];
@@ -1059,6 +1211,7 @@ struct Fragment {
         for (int nb : nbrs[cur]) if (!seen[nb]) connected.push_back(nb);
       }
     }
+    return true;
   }
   void clearBondDirs(int refBond, int fromAtom, std::vector<int>& bondDirCounts, std::vector<int>& atomDirCounts) {
     auto clearDirection = [&](int b, int from) {
@@ -1149,7 +1302,7 @@ struct Fragment {
       ++pos;
     }
     std::vector<int> bondDirCounts(nb, 0), atomDirCounts(na, 0);
-    canonicalizeDoubleBonds(bondVisit, atomVisit, bondDirCounts, atomDirCounts);
+    bool hasStereoDbl = canonicalizeDoubleBonds(bondVisit, atomVisit, bondDirCounts, atomDirCounts);
     std::vector<char> adjusted(na, 0);
     auto invert = [&](int a) { tag[a] = tag[a] == CHI_CW ? CHI_CCW : tag[a] == CHI_CCW ? CHI_CW : tag[a]; };
     for (auto& e : stack) {
@@ -1170,14 +1323,24 @@ struct Fragment {
         invert(a);
       }
     }
-    removeUnwanted(bondDirCounts, atomDirCounts, bondVisit);
-    removeRedundant(bondDirCounts, atomDirCounts);
+    if (hasStereoDbl) {
+      removeUnwanted(bondDirCounts, atomDirCounts, bondVisit);
+      removeRedundant(bondDirCounts, atomDirCounts);
+    }
   }
 
-  std::string atomSmiles(int a) const {
+  static void appendInt(std::string& res, int v) {
+    if (v < 0) { res += '-'; v = -v; }
+    if (v < 10) { res += (char)('0' + v); return; }
+    char buf[16];
+    int k = 0;
+    while (v > 0) { buf[k++] = (char)('0' + (v % 10)); v /= 10; }
+    while (k > 0) res += buf[--k];
+  }
+  void appendAtomSmiles(std::string& res, int a) const {
     const RAtom& at = m.atoms[a];
     int zz = at.element;
-    std::string sym = symbolOf(zz);
+    const std::string& sym = symbolRef(zz);
     static const std::array<uint8_t, 54> organic = [] {
       std::array<uint8_t, 54> t{};
       for (int e : {5, 6, 7, 8, 9, 15, 16, 17, 35, 53}) t[e] = 1;
@@ -1195,42 +1358,52 @@ struct Fragment {
       return t;
     }();
     const bool isOrg = zz >= 0 && zz < 54 && organic[zz] != 0;
-    std::string chir = tag[a] == CHI_CW ? "@@" : tag[a] == CHI_CCW ? "@" : "";
-    bool bracket = !isOrg || at.charge || at.isotope || !chir.empty() || at.map || radical[a];
+    const int tg = tag[a];
+    const bool hasChir = tg == CHI_CW || tg == CHI_CCW;
+    bool bracket = !isOrg || at.charge || at.isotope || hasChir || at.map || radical[a];
     if (!bracket) {
-      if ((zz == 7 || zz == 15) && at.aromatic && at.hs > 0) bracket = true;   // (sanitisation's adjustHs makes them explicit)
+      if ((zz == 7 || zz == 15) && at.aromatic && at.hs > 0) bracket = true;
       else if (totalValence[a] != defaultValence[zz] && at.hs > 0) bracket = true;
     }
-    if (!bracket) for (int b : m.atomBonds[a]) if (isMetal(m.atoms[other(b, a)].element)) bracket = true;
-    if (at.aromatic && sym[0] >= 'A' && sym[0] <= 'Z' && zz >= 0 && zz < 54 && lowercase[zz]) sym[0] = (char)std::tolower((unsigned char)sym[0]);
-    std::string res;
+    if (!bracket) for (int b : m.atomBonds[a]) if (isMetal(m.atoms[other(b, a)].element)) { bracket = true; break; }
     if (bracket) res += '[';
-    if (at.isotope) res += std::to_string(at.isotope);
-    res += sym;
-    res += chir;
+    if (at.isotope) appendInt(res, at.isotope);
+    if (at.aromatic && sym[0] >= 'A' && sym[0] <= 'Z' && zz >= 0 && zz < 54 && lowercase[zz]) {
+      res += (char)std::tolower((unsigned char)sym[0]);
+      if (sym.size() > 1) res.append(sym.data() + 1, sym.size() - 1);
+    } else {
+      res.append(sym);
+    }
+    if (tg == CHI_CW) res.append("@@", 2);
+    else if (tg == CHI_CCW) res += '@';
     if (bracket) {
-      if (at.hs > 0) { res += 'H'; if (at.hs > 1) res += std::to_string(at.hs); }
-      if (at.charge > 0) { res += '+'; if (at.charge > 1) res += std::to_string(at.charge); }
-      else if (at.charge < 0) res += at.charge < -1 ? std::to_string(at.charge) : "-";
-      if (at.map) { res += ':'; res += std::to_string(at.map); }
+      if (at.hs > 0) { res += 'H'; if (at.hs > 1) appendInt(res, at.hs); }
+      if (at.charge > 0) { res += '+'; if (at.charge > 1) appendInt(res, at.charge); }
+      else if (at.charge < 0) { if (at.charge < -1) appendInt(res, at.charge); else res += '-'; }
+      if (at.map) { res += ':'; appendInt(res, at.map); }
       res += ']';
     }
-    return res;
   }
-  std::string bondSmiles(int b, int left) const {
+  void appendBondSmiles(std::string& res, int b, int left) const {
     int right = other(b, left);
     bool aromaticPair = m.atoms[left].aromatic && m.atoms[right].aromatic;
     switch (type[b]) {
       case SINGLE:
-        if (dir[b] == DOWNRIGHT) return "\\";
-        if (dir[b] == UPRIGHT) return "/";
-        return aromaticPair && !m.bonds[b].aromatic ? "-" : "";
-      case DOUBLE: return (!aromaticPair || !m.bonds[b].aromatic) ? "=" : "";
-      case TRIPLE: return "#";
+        if (dir[b] == DOWNRIGHT) { res += '\\'; return; }
+        if (dir[b] == UPRIGHT) { res += '/'; return; }
+        if (aromaticPair && !m.bonds[b].aromatic) res += '-';
+        return;
+      case DOUBLE:
+        if (!aromaticPair || !m.bonds[b].aromatic) res += '=';
+        return;
+      case TRIPLE:
+        res += '#';
+        return;
       case AROMATIC:
-        if (dir[b] == DOWNRIGHT) return "\\";
-        if (dir[b] == UPRIGHT) return "/";
-        return aromaticPair ? "" : ":";
+        if (dir[b] == DOWNRIGHT) { res += '\\'; return; }
+        if (dir[b] == UPRIGHT) { res += '/'; return; }
+        if (!aromaticPair) res += ':';
+        return;
     }
     throw std::runtime_error("standardise: a bond of no SMILES type");
   }
@@ -1240,35 +1413,46 @@ struct Fragment {
   std::string write() {
     std::string res;
     res.reserve(stack.size() * 2);
-    std::map<int, int> closure;
-    std::vector<int> toErase;
+    // ringClosureIdx values are in 1..1024; track active ring labels in flat arrays
+    int closureVal[1025] = {};
+    uint8_t usedVal[1026] = {};
+    int toErase[32];
+    int nErase = 0;
+    std::vector<int> toEraseExtra;
     for (auto& e : stack) {
       switch (e.kind) {
         case S_ATOM:
-          if (!toErase.empty()) {
-            for (int r : toErase) closure.erase(r);
-            toErase.clear();
-          }
-          res += atomSmiles(e.obj);
-          break;
-        case S_BOND: res += bondSmiles(e.obj, e.number); break;
-        case S_RING: {
-          int value;
-          auto it = closure.find(e.number);
-          if (it != closure.end()) { value = it->second; toErase.push_back(e.number); }
-          else {
-            value = 1;
-            for (;;) {
-              bool used = false;
-              for (auto& kv : closure) if (kv.second == value) { used = true; break; }
-              if (!used) break;
-              ++value;
+          if (nErase > 0) {
+            for (int k = 0; k < nErase; ++k) {
+              int r = toErase[k];
+              if (closureVal[r]) { usedVal[closureVal[r]] = 0; closureVal[r] = 0; }
             }
-            closure[e.number] = value;
+            nErase = 0;
+            if (!toEraseExtra.empty()) {
+              for (int r : toEraseExtra) {
+                if (closureVal[r]) { usedVal[closureVal[r]] = 0; closureVal[r] = 0; }
+              }
+              toEraseExtra.clear();
+            }
+          }
+          appendAtomSmiles(res, e.obj);
+          break;
+        case S_BOND: appendBondSmiles(res, e.obj, e.number); break;
+        case S_RING: {
+          int key = e.number;
+          int value = closureVal[key];
+          if (value > 0) {
+            if (nErase < 32) toErase[nErase++] = key;
+            else toEraseExtra.push_back(key);
+          } else {
+            value = 1;
+            while (usedVal[value]) ++value;
+            closureVal[key] = value;
+            usedVal[value] = 1;
           }
           if (value < 10) res += (char)('0' + value);
-          else if (value < 100) { res += '%'; res += std::to_string(value); }
-          else { res += "%("; res += std::to_string(value); res += ')'; }
+          else if (value < 100) { res += '%'; appendInt(res, value); }
+          else { res += "%("; appendInt(res, value); res += ')'; }
           break;
         }
         case S_OPEN: res += '('; break;
@@ -1282,8 +1466,8 @@ struct Fragment {
 inline std::string fragmentSmiles(const Graph& g) {
   View v = rdkitViewOfGraph(g, nullptr, false, true);   // assignStereochemistry(cleanIt=true), hydrogens as counts
   Fragment f;
-  f.m = v.m;
   f.ranks = rankMolAtoms(v);
+  f.m = std::move(v.m);
   int nb = (int)f.m.bonds.size(), na = (int)f.m.atoms.size();
   f.type.resize(nb); f.dir.assign(nb, DIR_NONE); f.ringClosureIdx.assign(nb, 0); f.stereo.resize(nb); f.stereoAtoms.resize(nb);
   for (int b = 0; b < nb; ++b) {
