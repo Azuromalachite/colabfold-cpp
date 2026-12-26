@@ -679,6 +679,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       templ["entity_poly"] = {{"entity_id", {"1"}}, {"type", {"polypeptide(L)"}}};
       templ["struct_asym"] = {{"id", {chain}}, {"entity_id", {"1"}}};
       Json query = array();
+      size_t emitted = 0;
       for (size_t p = 0; p < rs.size(); ++p) {
         const auto& r = residues[rs[p]];
         templ["entity_poly_seq"]["entity_id"].push_back("1");
@@ -694,7 +695,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
             if (col.rfind("condition_", 0) && col.rfind("mask_", 0) && col.rfind("annotation_", 0))
               templ["atom_site"][col].push_back(vals[sourceRow]);
           auto& sites = templ["atom_site"];
-          const size_t row = sites.begin()->second.size() - 1;
+          const size_t row = emitted++;
           auto set = [&](const std::string& key, const std::string& v) { sites[key].resize(row+1, "?"); sites[key][row] = v; };
           set("label_seq_id", std::to_string(p+1)); set("auth_seq_id", std::to_string(p+1)); set("label_entity_id", "1");
           if (sites.count("auth_atom_id")) set("auth_atom_id", name);  // the template reader prefers the author name
