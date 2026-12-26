@@ -593,6 +593,16 @@ inline void validateTypedBonds(const Json& job) {
 inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4) {
   Json parsed;
   try { parsed = parseJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+  auto checkKeys = [](const Json& body, const std::vector<std::string>& allowed, const std::string& where) {
+    std::vector<std::string> unknown;
+    for (auto& [k, v] : body.o) if (std::find(allowed.begin(), allowed.end(), k) == allowed.end()) unknown.push_back(k);
+    if (!unknown.empty()) {
+      std::string u, a;
+      for (size_t i = 0; i < unknown.size(); ++i) u += (i ? ", " : "") + unknown[i];
+      for (size_t i = 0; i < allowed.size(); ++i) a += (i ? ", " : "") + allowed[i];
+      refuse(where + ": " + u + " is not a field of this entry - AlphaFold 3 takes " + a);
+    }
+  };
   if (lifted != nullptr) {          // af3/export-model.mjs: jobTemplates, then `delete body.templates`
     Json* first = parsed.isArray() ? (parsed.a.empty() ? nullptr : &parsed.a[0]) : &parsed;
     Json* seqs = nullptr;
@@ -606,21 +616,25 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
       int copies = id != nullptr && id->isArray() ? (int)id->a.size() : 1;
       if (kind != "protein") { polymerCopy += copies; continue; }
       const Json* list = body.get("templates");
+      if (!Json::absent(list) && !list->isArray())
+        refuse("chain " + std::to_string(polymerCopy) + ": templates is not a list");
       for (int c = 0; c < copies; ++c) {
         if (list != nullptr && list->isArray())
-          for (size_t k = 0; k < std::min<size_t>(maxTemplates, list->a.size()); ++k) {
+          for (size_t k = 0; k < list->a.size(); ++k) {
             const Json& t = list->a[k];
+            const std::string where = "template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy);
+            if (!t.isObject()) throw std::runtime_error(where + ": template is not a JSON object");
+            checkKeys(t, {"mmcif", "mmcifPath", "queryIndices", "templateIndices", "coordinateTarget"}, where);
             const Json* mmcif = t.get("mmcif");
-            if (mmcif == nullptr || !mmcif->isString())
-              throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy) + ": give the mmCIF inline");
+            if (mmcif == nullptr || !mmcif->isString() || trimWs(mmcif->s).empty())
+              throw std::runtime_error(where + ": give the mmCIF inline");
             const Json* q = t.get("queryIndices");
             const Json* ti = t.get("templateIndices");
             // AlphaFold < 3.0.4's empty map, templateIndices: null, reads as [] (alphafold3 2546145)
             static const Json emptyIndices = [] { Json j; j.kind = Json::Array; return j; }();
             if (ti != nullptr && ti->kind == Json::Null && q != nullptr && q->isArray() && q->a.empty()) ti = &emptyIndices;
             if ((q == nullptr) != (ti == nullptr) || (q && (!q->isArray() || !ti->isArray() || q->a.size() != ti->a.size())))
-              throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
-                                       + ": queryIndices and templateIndices are two lists of one length");
+              throw std::runtime_error(where + ": queryIndices and templateIndices are two lists of one length");
             JobTemplate jt;
             jt.text = mmcif->s; jt.chain = polymerCopy; jt.label = "job template " + std::to_string(k);
             if (const Json* target = t.get("coordinateTarget")) {
@@ -631,13 +645,14 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
               for (const Json* idxList : {q, ti})
                 for (const Json& v : idxList->a)
                   if (!v.isNumber() || !jsIsInteger(v.n) || v.n < 0 || v.n > (double)INT32_MAX)
-                    throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
-                                             + ": queryIndices and templateIndices hold whole numbers from 0");
+                    throw std::runtime_error(where + ": queryIndices and templateIndices hold whole numbers from 0");
               jt.hasMapping = true;
               for (size_t i = 0; i < q->a.size(); ++i) jt.mapping.push_back({(int)q->a[i].n, (int)ti->a[i].n});
             }
-            if (lifted->size() <= k) lifted->resize(k + 1);
-            (*lifted)[k].push_back(std::move(jt));
+            if (k < maxTemplates) {
+              if (lifted->size() <= k) lifted->resize(k + 1);
+              (*lifted)[k].push_back(std::move(jt));
+            }
           }
         ++polymerCopy;
       }
@@ -695,16 +710,6 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
                     {"dna", {"id", "sequence", "modifications", "description"}},
                     {"rna", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath"}},
                     {"ligand", {"id", "ccdCodes", "smiles", "description"}}}}};
-  auto checkKeys = [](const Json& body, const std::vector<std::string>& allowed, const std::string& where) {
-    std::vector<std::string> unknown;
-    for (auto& [k, v] : body.o) if (std::find(allowed.begin(), allowed.end(), k) == allowed.end()) unknown.push_back(k);
-    if (!unknown.empty()) {
-      std::string u, a;
-      for (size_t i = 0; i < unknown.size(); ++i) u += (i ? ", " : "") + unknown[i];
-      for (size_t i = 0; i < allowed.size(); ++i) a += (i ? ", " : "") + allowed[i];
-      refuse(where + ": " + u + " is not a field of this entry - AlphaFold 3 takes " + a);
-    }
-  };
   auto idsOf = [](const Json& body) {
     std::vector<std::string> ids;
     const Json* id = body.get("id");
