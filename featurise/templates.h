@@ -10,8 +10,10 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <sys/stat.h>
 #include <functional>
 #include <map>
@@ -1128,13 +1130,18 @@ inline CifDocIndex scanCifDocIndex(std::string_view tv) {
       if (ce >= 0 && cn >= 0 && cm >= 0) {
         const size_t bodyStart = pos;
         size_t bodyEnd = pos;
+        bool sawSemicolon = false;
         while (pos <= n) {
           const size_t saved = pos;
-          std::string_view l = nextLine(tv, pos);
+          std::string_view raw = nextRawLine(tv, pos);
+          if (!raw.empty() && raw[0] == ';') sawSemicolon = true;
+          std::string_view l = trimView(raw);
           if (isLoopTerminator(l)) { if (saved < n) pos = saved; break; }
           bodyEnd = pos;
         }
         idx.polySeqLoops.push_back({ce, cn, cm, columns.size(), bodyStart, bodyEnd});
+        // If a column-1 ';' text field appeared inside the loop body, rewind so the outer loop walks it by CIF rules.
+        if (sawSemicolon) pos = bodyStart;
       }
       continue;
     }
@@ -1175,9 +1182,11 @@ inline CifDocIndex scanCifDocIndex(std::string_view tv) {
       std::vector<std::pair<size_t, size_t>>* lastVec = nullptr;
       const int cCh = idx.cAuthAsym >= 0 ? idx.cAuthAsym : idx.cLabelAsym;
       const int cMod = idx.cModel;
+      bool sawSemicolon = false;
       while (pos <= n) {
         const size_t rowStart = pos;
         std::string_view raw = nextRawLine(tv, pos);
+        if (!raw.empty() && raw[0] == ';') sawSemicolon = true;
         size_t lead = 0;
         while (lead < raw.size() && isAsciiWs((unsigned char)raw[lead])) ++lead;
         const std::string_view l = raw.substr(lead);
@@ -1218,6 +1227,7 @@ inline CifDocIndex scanCifDocIndex(std::string_view tv) {
           else lastVec->emplace_back(rowStart, rowEnd);
         }
       }
+      if (sawSemicolon) pos = idx.atomRowsStart;
     }
   }
   return idx;
@@ -1646,11 +1656,79 @@ struct CachedAlign {
 
 using PolySeqMap = std::map<std::string, std::vector<std::pair<int, std::string>>>;
 
+inline size_t satAdd(size_t a, size_t b) noexcept {
+  return (b > std::numeric_limits<size_t>::max() - a) ? std::numeric_limits<size_t>::max() : (a + b);
+}
+inline size_t satMul(size_t a, size_t b) noexcept {
+  if (a == 0 || b == 0) return 0;
+  return (a > std::numeric_limits<size_t>::max() / b) ? std::numeric_limits<size_t>::max() : (a * b);
+}
+inline size_t stringHeapBytes(const std::string& s) noexcept {
+  const size_t cap = s.capacity();
+  return cap > 15u ? satAdd(cap, 1u) : 0u;
+}
+inline size_t estimateCifIndexBytes(const cif_detail::CifDocIndex& idx) noexcept {
+  size_t b = sizeof(cif_detail::CifDocIndex);
+  b = satAdd(b, satMul(idx.polySeqLoops.capacity(), sizeof(cif_detail::PolySeqLoopSpan)));
+  b = satAdd(b, satMul(idx.chainSpans.bucket_count(), sizeof(void*)));
+  for (const auto& [ch, spans] : idx.chainSpans) {
+    b = satAdd(b, sizeof(void*) * 2u + sizeof(std::string) + sizeof(spans));
+    b = satAdd(b, stringHeapBytes(ch));
+    b = satAdd(b, satMul(spans.capacity(), sizeof(std::pair<size_t, size_t>)));
+  }
+  return b;
+}
+inline size_t estimatePolySeqBytes(const PolySeqMap& poly) noexcept {
+  size_t b = sizeof(PolySeqMap);
+  for (const auto& [ent, vec] : poly) {
+    b = satAdd(b, sizeof(void*) * 4u + sizeof(std::string) + sizeof(vec));
+    b = satAdd(b, stringHeapBytes(ent));
+    b = satAdd(b, satMul(vec.capacity(), sizeof(std::pair<int, std::string>)));
+    for (const auto& [num, mon] : vec) {
+      (void)num;
+      b = satAdd(b, stringHeapBytes(mon));
+    }
+  }
+  return b;
+}
+inline size_t estimateStructureBytes(const StructKey& sk, const TemplateStructure& s) noexcept {
+  size_t b = sizeof(void*) * 2u + sizeof(StructKey) + stringHeapBytes(sk.chain) +
+             sizeof(std::shared_ptr<const TemplateStructure>) + sizeof(TemplateStructure);
+  b = satAdd(b, stringHeapBytes(s.chain));
+  b = satAdd(b, stringHeapBytes(s.sequence));
+  b = satAdd(b, satMul(s.fullSequence.capacity(), sizeof(std::string)));
+  for (const auto& fs : s.fullSequence) b = satAdd(b, stringHeapBytes(fs));
+  b = satAdd(b, satMul(s.residues.capacity(), sizeof(TemplateResidue)));
+  for (const auto& r : s.residues) {
+    b = satAdd(b, stringHeapBytes(r.number));
+    b = satAdd(b, stringHeapBytes(r.resName));
+    b = satAdd(b, satMul(r.atoms.capacity(), sizeof(std::pair<std::string, std::array<double, 3>>)));
+    for (const auto& [aname, coords] : r.atoms) {
+      (void)coords;
+      b = satAdd(b, stringHeapBytes(aname));
+    }
+  }
+  return b;
+}
+inline size_t estimateAlignBytes(const AlignKey& ak, const CachedAlign& ca) noexcept {
+  size_t b = sizeof(void*) * 2u + sizeof(AlignKey) + stringHeapBytes(ak.sk.chain) +
+             stringHeapBytes(ak.query) + sizeof(CachedAlign);
+  if (ca.pairs) {
+    b = satAdd(b, sizeof(std::vector<std::pair<int, int>>));
+    b = satAdd(b, satMul(ca.pairs->capacity(), sizeof(std::pair<int, int>)));
+  }
+  return b;
+}
+
+inline void evictFileCacheText(const std::shared_ptr<const std::string>& text);
+
 struct CachedDoc {
   std::shared_ptr<const std::string> text;
   size_t size = 0;
   uint64_t h1 = 0, h2 = 0;
   uint64_t lastUse = 0;
+  size_t accountedBytes = 0;  // guarded only by DocCacheState::mu
+  bool inCache = false;       // guarded only by DocCacheState::mu
 
   std::mutex indexMu;
   std::mutex polySeqMu;
@@ -1674,6 +1752,8 @@ struct DocCacheState {
                                          const std::shared_ptr<const std::string>& sharedOwner) {
     const size_t n = text.size();
     if (n > kMaxCachedDocBytes) return nullptr;
+    const size_t initBytes = satAdd(sizeof(CachedDoc) + sizeof(std::string), n);
+    if (initBytes > kMaxCacheTotalBytes) return nullptr;
     // O(1) pointer fast-path when caller passes a Tier-1 cached immutable shared_ptr<const std::string>.
     if (sharedOwner) {
       std::lock_guard<std::mutex> lk(mu);
@@ -1685,34 +1765,72 @@ struct DocCacheState {
       }
     }
     const auto [h1, h2] = hashContent128(text.data(), n);
-    std::lock_guard<std::mutex> lk(mu);
-    for (const auto& d : docs) {
-      if (d->size == n && d->h1 == h1 && d->h2 == h2 &&
-          (d->text->data() == text.data() || n == 0 || std::memcmp(d->text->data(), text.data(), n) == 0)) {
-        d->lastUse = ++tick;
-        return d;
+    std::shared_ptr<CachedDoc> created;
+    std::vector<std::shared_ptr<const std::string>> evictedTexts;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      for (const auto& d : docs) {
+        if (d->size == n && d->h1 == h1 && d->h2 == h2 &&
+            (d->text->data() == text.data() || n == 0 || std::memcmp(d->text->data(), text.data(), n) == 0)) {
+          d->lastUse = ++tick;
+          return d;
+        }
+      }
+      while (!docs.empty() && (docs.size() >= kMaxCachedDocs || totalBytes > kMaxCacheTotalBytes - initBytes)) {
+        size_t victim = 0;
+        for (size_t i = 1; i < docs.size(); ++i)
+          if (docs[i]->lastUse < docs[victim]->lastUse) victim = i;
+        totalBytes = (totalBytes >= docs[victim]->accountedBytes) ? (totalBytes - docs[victim]->accountedBytes) : 0;
+        docs[victim]->inCache = false;
+        evictedTexts.push_back(docs[victim]->text);
+        docs.erase(docs.begin() + (ptrdiff_t)victim);
+      }
+      created = std::make_shared<CachedDoc>();
+      created->text = sharedOwner ? sharedOwner : std::make_shared<const std::string>(text);
+      created->size = n;
+      created->h1 = h1;
+      created->h2 = h2;
+      created->lastUse = ++tick;
+      created->accountedBytes = initBytes;
+      created->inCache = true;
+      totalBytes += initBytes;
+      docs.push_back(created);
+    }
+    for (const auto& t : evictedTexts) evictFileCacheText(t);
+    return created;
+  }
+
+  // Account newly cached index, polySeq, structure, or alignment bytes and evict LRU docs to stay within kMaxCacheTotalBytes.
+  void accountGrowth(const std::shared_ptr<CachedDoc>& doc, size_t deltaBytes) {
+    if (!doc || deltaBytes == 0) return;
+    std::vector<std::shared_ptr<const std::string>> evictedTexts;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (!doc->inCache) return;
+      const size_t maxAdd = std::numeric_limits<size_t>::max() - totalBytes;
+      const size_t add = std::min(deltaBytes, maxAdd);
+      doc->accountedBytes += add;
+      totalBytes += add;
+      doc->lastUse = ++tick;
+      while (!docs.empty() && totalBytes > kMaxCacheTotalBytes) {
+        size_t victim = docs.size();
+        for (size_t i = 0; i < docs.size(); ++i) {
+          if (docs[i].get() == doc.get()) continue;
+          if (victim == docs.size() || docs[i]->lastUse < docs[victim]->lastUse) victim = i;
+        }
+        if (victim == docs.size()) victim = 0;
+        totalBytes = (totalBytes >= docs[victim]->accountedBytes) ? (totalBytes - docs[victim]->accountedBytes) : 0;
+        docs[victim]->inCache = false;
+        evictedTexts.push_back(docs[victim]->text);
+        docs.erase(docs.begin() + (ptrdiff_t)victim);
       }
     }
-    while (!docs.empty() && (docs.size() >= kMaxCachedDocs || totalBytes + n > kMaxCacheTotalBytes)) {
-      size_t victim = 0;
-      for (size_t i = 1; i < docs.size(); ++i)
-        if (docs[i]->lastUse < docs[victim]->lastUse) victim = i;
-      totalBytes -= docs[victim]->size;
-      docs.erase(docs.begin() + (ptrdiff_t)victim);
-    }
-    auto d = std::make_shared<CachedDoc>();
-    d->text = sharedOwner ? sharedOwner : std::make_shared<const std::string>(text);
-    d->size = n;
-    d->h1 = h1;
-    d->h2 = h2;
-    d->lastUse = ++tick;
-    totalBytes += n;
-    docs.push_back(d);
-    return d;
+    for (const auto& t : evictedTexts) evictFileCacheText(t);
   }
 
   void clear() {
     std::lock_guard<std::mutex> lk(mu);
+    for (auto& d : docs) d->inCache = false;
     docs.clear();
     totalBytes = 0;
   }
@@ -1746,8 +1864,17 @@ inline std::shared_ptr<const cif_detail::CifDocIndex> ensureCifIndex(const std::
     if (doc->cifIndex) return doc->cifIndex;
   }
   auto built = std::make_shared<const cif_detail::CifDocIndex>(cif_detail::scanCifDocIndex(*doc->text));
-  std::lock_guard<std::mutex> lk(doc->mu);
-  doc->cifIndex = built;
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lk(doc->mu);
+    if (!doc->cifIndex) {
+      doc->cifIndex = built;
+      inserted = true;
+    } else {
+      built = doc->cifIndex;
+    }
+  }
+  if (inserted) docCache().accountGrowth(doc, estimateCifIndexBytes(*built));
   return built;
 }
 
@@ -1763,8 +1890,17 @@ inline std::shared_ptr<const PolySeqMap> ensurePolySeq(const std::shared_ptr<Cac
     if (doc->polySeq) return doc->polySeq;
   }
   auto built = std::make_shared<const PolySeqMap>(cif_detail::parseCifPolySeqFromIndex(*doc->text, idx));
-  std::lock_guard<std::mutex> lk(doc->mu);
-  doc->polySeq = built;
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lk(doc->mu);
+    if (!doc->polySeq) {
+      doc->polySeq = built;
+      inserted = true;
+    } else {
+      built = doc->polySeq;
+    }
+  }
+  if (inserted) docCache().accountGrowth(doc, estimatePolySeqBytes(*built));
   return built;
 }
 
@@ -1792,12 +1928,28 @@ inline std::shared_ptr<const TemplateStructure> getOrBuildStructure(
     }
   }
   auto sp = std::make_shared<const TemplateStructure>(std::move(s));
-  std::lock_guard<std::mutex> lk(doc->mu);
-  if (doc->structures.size() < kMaxStructuresPerDoc) {
-    auto [it, ins] = doc->structures.emplace(sk, sp);
-    return it->second;
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lk(doc->mu);
+    if (doc->structures.size() < kMaxStructuresPerDoc) {
+      auto [it, ins] = doc->structures.emplace(sk, sp);
+      sp = it->second;
+      inserted = ins;
+    }
   }
+  if (inserted) docCache().accountGrowth(doc, estimateStructureBytes(sk, *sp));
   return sp;
+}
+
+inline void cacheAlignment(const std::shared_ptr<CachedDoc>& doc, const AlignKey& ak, const CachedAlign& ca) {
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lk(doc->mu);
+    if (doc->alignments.size() < kMaxAlignmentsPerDoc) {
+      inserted = doc->alignments.emplace(ak, ca).second;
+    }
+  }
+  if (inserted) docCache().accountGrowth(doc, estimateAlignBytes(ak, ca));
 }
 
 struct FileStatSig {
@@ -1810,6 +1962,12 @@ struct FileStatSig {
            ctimeSec == o.ctimeSec && ctimeNsec == o.ctimeNsec;
   }
 };
+
+inline bool isStatAged(const FileStatSig& sig, std::time_t nowRaw) noexcept {
+  if (nowRaw == (std::time_t)-1) return false;
+  const int64_t nowSec = (int64_t)nowRaw;
+  return (nowSec >= 2) && (sig.mtimeSec <= nowSec - 2) && (sig.ctimeSec <= nowSec - 2);
+}
 
 inline bool statRegularFile(const std::string& path, FileStatSig& sig) noexcept {
   const int savedErrno = errno;
@@ -1854,11 +2012,146 @@ inline bool statRegularFile(const std::string& path, FileStatSig& sig) noexcept 
 #endif
 }
 
+inline bool fstatRegularFile(FILE* f, FileStatSig& sig, bool& isDir) noexcept {
+  const int savedErrno = errno;
+  isDir = false;
+#ifdef _WIN32
+  struct __stat64 st;
+  const int rc = _fstat64(_fileno(f), &st);
+  errno = savedErrno;
+  if (rc != 0) return false;
+  if ((st.st_mode & _S_IFMT) == _S_IFDIR) { isDir = true; return false; }
+  if ((st.st_mode & _S_IFMT) != _S_IFREG) return false;
+  if (st.st_size < 0) return false;
+  sig.dev = (uint64_t)st.st_dev;
+  sig.ino = (uint64_t)st.st_ino;
+  sig.size = (uint64_t)st.st_size;
+  sig.mtimeSec = (int64_t)st.st_mtime;
+  sig.mtimeNsec = 0;
+  sig.ctimeSec = (int64_t)st.st_ctime;
+  sig.ctimeNsec = 0;
+  return true;
+#else
+  struct stat st;
+  const int rc = ::fstat(::fileno(f), &st);
+  errno = savedErrno;
+  if (rc != 0) return false;
+  if (S_ISDIR(st.st_mode)) { isDir = true; return false; }
+  if (!S_ISREG(st.st_mode)) return false;
+  if (st.st_size < 0) return false;
+  sig.dev = (uint64_t)st.st_dev;
+  sig.ino = (uint64_t)st.st_ino;
+  sig.size = (uint64_t)st.st_size;
+  sig.mtimeSec = (int64_t)st.st_mtime;
+  sig.ctimeSec = (int64_t)st.st_ctime;
+#if defined(__linux__)
+  sig.mtimeNsec = (int64_t)st.st_mtim.tv_nsec;
+  sig.ctimeNsec = (int64_t)st.st_ctim.tv_nsec;
+#elif defined(__APPLE__)
+  sig.mtimeNsec = (int64_t)st.st_mtimespec.tv_nsec;
+  sig.ctimeNsec = (int64_t)st.st_ctimespec.tv_nsec;
+#else
+  sig.mtimeNsec = 0;
+  sig.ctimeNsec = 0;
+#endif
+  return true;
+#endif
+}
+
+inline std::string readFileWithFstat(const std::string& path, FileStatSig& outSig,
+                                     bool& outHasStableSig, bool& outAgedAtRead) {
+  outHasStableSig = false;
+  outAgedAtRead = false;
+  const int savedErrno = errno;
+  struct ErrnoGuard {
+    int saved;
+    ~ErrnoGuard() { errno = saved; }
+  } errnoGuard{savedErrno};
+  const std::time_t nowBeforeOpen = std::time(nullptr);
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) throw std::runtime_error("cannot read " + path);
+  struct FileGuard {
+    FILE* fp;
+    ~FileGuard() { if (fp) std::fclose(fp); }
+  } guard{f};
+  FileStatSig preSig;
+  bool isDir = false;
+  const bool hasPre = fstatRegularFile(f, preSig, isDir);
+  // Match stock std::ifstream + rdbuf() on directories (POSIX fopen succeeds, read yields EISDIR -> "").
+  if (isDir) return {};
+  std::string out;
+  if (hasPre && preSig.size <= (uint64_t)out.max_size()) {
+    const size_t sz = (size_t)preSig.size;
+    out.resize(sz);
+    size_t off = 0;
+    bool shortRead = false;
+    while (off < sz) {
+      const size_t req = sz - off;
+      const size_t got = std::fread(out.data() + off, 1, req, f);
+      const int err = errno;
+      off += got;
+      if (got < req) {
+        if (std::ferror(f)) {
+          if (err == EINTR) { std::clearerr(f); continue; }
+          throw std::runtime_error("cannot read " + path);
+        }
+        out.resize(off);
+        shortRead = true;
+        break;
+      }
+    }
+    if (!shortRead) {
+      char tail[4096];
+      for (;;) {
+        const size_t got = std::fread(tail, 1, sizeof tail, f);
+        const int err = errno;
+        if (got > 0) out.append(tail, got);
+        if (got < sizeof tail) {
+          if (std::ferror(f)) {
+            if (err == EINTR) { std::clearerr(f); continue; }
+            throw std::runtime_error("cannot read " + path);
+          }
+          break;
+        }
+      }
+    }
+  } else {
+    char buf[65536];
+    for (;;) {
+      const size_t got = std::fread(buf, 1, sizeof buf, f);
+      const int err = errno;
+      if (got > 0) out.append(buf, got);
+      if (got < sizeof buf) {
+        if (std::ferror(f)) {
+          if (err == EINTR) { std::clearerr(f); continue; }
+          if (err == EISDIR) break;
+          throw std::runtime_error("cannot read " + path);
+        }
+        break;
+      }
+    }
+  }
+  if (hasPre && out.size() <= kMaxCachedDocBytes) {
+    FileStatSig postSig;
+    bool postIsDir = false;
+    if (fstatRegularFile(f, postSig, postIsDir) && !postIsDir &&
+        postSig == preSig && postSig.size == out.size()) {
+      outSig = postSig;
+      outHasStableSig = true;
+      // Only mark aged when the file was already >= 2 seconds old before this open/read began.
+      outAgedAtRead = isStatAged(postSig, nowBeforeOpen);
+    }
+  }
+  return out;
+}
+
 struct FileCacheEntry {
   std::string path;
   FileStatSig sig;
   std::shared_ptr<const std::string> text;
   uint64_t lastUse = 0;
+  size_t bytes = 0;
+  bool agedAtRead = false;
 };
 
 struct FileCacheState {
@@ -1871,46 +2164,73 @@ struct FileCacheState {
     std::lock_guard<std::mutex> lk(mu);
     for (size_t i = 0; i < entries.size(); ++i) {
       if (entries[i].path == path) {
-        totalBytes -= entries[i].text->size();
+        totalBytes = (totalBytes >= entries[i].bytes) ? (totalBytes - entries[i].bytes) : 0;
         entries.erase(entries.begin() + (ptrdiff_t)i);
         break;
       }
     }
   }
 
-  std::shared_ptr<const std::string> readCached(const std::string& path) {
-    FileStatSig sig;
-    if (!statRegularFile(path, sig) || sig.size > kMaxCachedDocBytes) {
-      erasePath(path);
-      return std::make_shared<const std::string>(readFile(path));
+  void eraseByText(const std::shared_ptr<const std::string>& text) {
+    if (!text) return;
+    std::lock_guard<std::mutex> lk(mu);
+    for (size_t i = 0; i < entries.size(); ) {
+      if (entries[i].text.get() == text.get()) {
+        totalBytes = (totalBytes >= entries[i].bytes) ? (totalBytes - entries[i].bytes) : 0;
+        entries.erase(entries.begin() + (ptrdiff_t)i);
+      } else {
+        ++i;
+      }
     }
-    const std::time_t nowRaw = std::time(nullptr);
-    const int64_t nowSec = (int64_t)nowRaw;
-    // Trust stat-only hit strictly when mtime & ctime are >= 2 seconds old (prevents same-second TOCTOU stale reads).
-    const bool safeStatOnly =
-        (nowRaw != (std::time_t)-1) && (nowSec >= 2) &&
-        (sig.mtimeSec <= nowSec - 2) && (sig.ctimeSec <= nowSec - 2);
+  }
+
+  std::shared_ptr<const std::string> readCached(const std::string& path) {
+    bool hasCached = false;
+    bool cachedAgedAtRead = false;
+    FileStatSig cachedSig;
     std::shared_ptr<const std::string> prevText;
     {
       std::lock_guard<std::mutex> lk(mu);
-      for (auto& e : entries) {
+      for (const auto& e : entries) {
         if (e.path == path) {
-          if (safeStatOnly && e.sig == sig) {
-            e.lastUse = ++tick;
-            return e.text;
-          }
+          hasCached = true;
+          cachedAgedAtRead = e.agedAtRead;
+          cachedSig = e.sig;
           prevText = e.text;
           break;
         }
       }
     }
-    std::string fresh = readFile(path);
+    // Trust stat-only hit strictly when the entry was ALREADY >= 2s old when read AND current stat still matches & is aged.
+    if (hasCached && cachedAgedAtRead) {
+      FileStatSig curSig;
+      if (statRegularFile(path, curSig) && curSig.size <= kMaxCachedDocBytes &&
+          curSig == cachedSig && isStatAged(curSig, std::time(nullptr))) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& e : entries) {
+          if (e.path == path && e.agedAtRead && e.sig == curSig) {
+            e.lastUse = ++tick;
+            return e.text;
+          }
+        }
+      }
+    }
+    FileStatSig fdSig;
+    bool hasStableSig = false;
+    bool agedAtRead = false;
+    std::string fresh;
+    try {
+      fresh = readFileWithFstat(path, fdSig, hasStableSig, agedAtRead);
+    } catch (...) {
+      erasePath(path);
+      throw;
+    }
     const size_t freshSz = fresh.size();
     if (freshSz > kMaxCachedDocBytes) {
       erasePath(path);
       return std::make_shared<const std::string>(std::move(fresh));
     }
-    // If freshly written file is byte-identical to our cached shared_ptr, keep the existing shared_ptr so
+    // If freshly read bytes are identical to our cached shared_ptr, keep the existing shared_ptr so
     // DocCache gets an O(1) pointer hit (zero re-hashing, zero re-parsing, zero re-alignment).
     std::shared_ptr<const std::string> owner;
     if (prevText && prevText->size() == freshSz &&
@@ -1919,27 +2239,26 @@ struct FileCacheState {
     } else {
       owner = std::make_shared<const std::string>(std::move(fresh));
     }
-    FileStatSig postSig;
-    const bool hasPost = statRegularFile(path, postSig);
+    const size_t entryBytes = satAdd(sizeof(FileCacheEntry) + sizeof(std::string) + stringHeapBytes(path), owner->size());
     std::lock_guard<std::mutex> lk(mu);
     for (size_t i = 0; i < entries.size(); ++i) {
       if (entries[i].path == path) {
-        totalBytes -= entries[i].text->size();
+        totalBytes = (totalBytes >= entries[i].bytes) ? (totalBytes - entries[i].bytes) : 0;
         entries.erase(entries.begin() + (ptrdiff_t)i);
         break;
       }
     }
-    // Require pre- and post-read stat signatures to match so a concurrent overwrite during readFile cannot poison the cache.
-    if (hasPost && postSig == sig && postSig.size == owner->size()) {
-      while (!entries.empty() && (entries.size() >= kMaxCachedFiles || totalBytes + owner->size() > kMaxCacheTotalBytes)) {
+    // Require pre- and post-read descriptor fstat signatures to match so a concurrent overwrite cannot poison the cache.
+    if (hasStableSig && entryBytes <= kMaxCacheTotalBytes) {
+      while (!entries.empty() && (entries.size() >= kMaxCachedFiles || totalBytes > kMaxCacheTotalBytes - entryBytes)) {
         size_t victim = 0;
         for (size_t i = 1; i < entries.size(); ++i)
           if (entries[i].lastUse < entries[victim].lastUse) victim = i;
-        totalBytes -= entries[victim].text->size();
+        totalBytes = (totalBytes >= entries[victim].bytes) ? (totalBytes - entries[victim].bytes) : 0;
         entries.erase(entries.begin() + (ptrdiff_t)victim);
       }
-      totalBytes += owner->size();
-      entries.push_back({path, postSig, owner, ++tick});
+      totalBytes += entryBytes;
+      entries.push_back({path, fdSig, owner, ++tick, entryBytes, agedAtRead});
     }
     return owner;
   }
@@ -1954,6 +2273,10 @@ struct FileCacheState {
 inline FileCacheState& fileCache() {
   static FileCacheState state;
   return state;
+}
+
+inline void evictFileCacheText(const std::shared_ptr<const std::string>& text) {
+  fileCache().eraseByText(text);
 }
 
 }  // namespace template_cache_detail
@@ -3332,7 +3655,8 @@ struct AtomSlotMap {
     usable = true;
     const size_t n = std::min(names.size(), limit);
     for (size_t s = 0; s < n; ++s) {
-      if (names[s].empty() || names[s].size() > 4) { usable = false; return; }
+      if (names[s].empty() || names[s].size() > 4 ||
+          std::memchr(names[s].data(), '\0', names[s].size()) != nullptr) { usable = false; return; }
       const uint32_t k = packAtom4(names[s]);
       size_t idx = (size_t)((k * 2654435761u) >> 25) & MASK;
       while (slots[idx] >= 0) {
@@ -3345,6 +3669,7 @@ struct AtomSlotMap {
   }
   int find(std::string_view name) const noexcept {
     if (name.empty() || name.size() > 4) return -1;
+    for (char c : name) if (c == '\0') return -1;
     const uint32_t k = packAtom4(name);
     size_t idx = (size_t)((k * 2654435761u) >> 25) & MASK;
     for (;;) {
@@ -3543,17 +3868,11 @@ inline Built buildTemplate(const BuildOptions& o) {
       } else {
         auto aligned = boltzTemplateMap(s, o.query);
         if (!aligned) {
-          std::lock_guard<std::mutex> lk(doc->mu);
-          if (doc->alignments.size() < template_cache_detail::kMaxAlignmentsPerDoc)
-            doc->alignments.emplace(ak, template_cache_detail::CachedAlign{true, nullptr});
+          template_cache_detail::cacheAlignment(doc, ak, template_cache_detail::CachedAlign{true, nullptr});
           Built b; b.dropped = true; b.dropReason = "no local alignment to its query chain"; return b;
         }
         cachedPairs = std::make_shared<const std::vector<std::pair<int, int>>>(std::move(aligned->e));
-        {
-          std::lock_guard<std::mutex> lk(doc->mu);
-          if (doc->alignments.size() < template_cache_detail::kMaxAlignmentsPerDoc)
-            doc->alignments.emplace(ak, template_cache_detail::CachedAlign{false, cachedPairs});
-        }
+        template_cache_detail::cacheAlignment(doc, ak, template_cache_detail::CachedAlign{false, cachedPairs});
         pairsPtr = cachedPairs.get();
       }
     } else {
@@ -3592,9 +3911,7 @@ inline Built buildTemplate(const BuildOptions& o) {
       if (!cachedPairs) {
         auto ap = alignPositions(o.query, s.sequence);
         cachedPairs = std::make_shared<const std::vector<std::pair<int, int>>>(std::move(ap));
-        std::lock_guard<std::mutex> lk(doc->mu);
-        if (doc->alignments.size() < template_cache_detail::kMaxAlignmentsPerDoc)
-          doc->alignments.emplace(ak, template_cache_detail::CachedAlign{false, cachedPairs});
+        template_cache_detail::cacheAlignment(doc, ak, template_cache_detail::CachedAlign{false, cachedPairs});
       }
       pairsPtr = cachedPairs.get();
     } else {

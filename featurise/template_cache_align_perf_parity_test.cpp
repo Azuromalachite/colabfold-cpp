@@ -782,6 +782,89 @@ void testCifParsingEdgeCases() {
     cases.push_back({"wide_70_cols", o.str()});
   }
 
+  // 6. Semicolon text field with blank line inside _entity_poly_seq loop body before _atom_site
+  cases.push_back({"polyseq_semicolon_blank_line",
+      "data_semi_poly\n"
+      "loop_\n"
+      "_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n_entity_poly_seq.note\n"
+      "1 1 GLY\n"
+      ";note\n"
+      "\n"
+      "more\n"
+      ";\n"
+      "loop_\n"
+      "_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+      "_atom_site.auth_asym_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n"
+      "_atom_site.label_seq_id\n_atom_site.auth_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+      "ATOM N GLY A A 1 1 1 0.0 0.0 0.0\n"
+      "ATOM CA GLY A A 1 1 1 1.4 0.0 0.0\n"
+      "ATOM C GLY A A 1 1 1 2.0 1.2 0.0\n"});
+
+  // 7. Semicolon text field inside _entity_poly_seq containing '#' and 'data_' lines
+  cases.push_back({"polyseq_semicolon_data_comment",
+      "data_semi_poly2\n"
+      "loop_\n"
+      "_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n_entity_poly_seq.note\n"
+      "1 1 ALA ok\n"
+      "1 2 GLY\n"
+      ";note\n"
+      "# comment inside text field\n"
+      "data_fake\n"
+      "more\n"
+      ";\n"
+      "loop_\n"
+      "_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+      "_atom_site.auth_asym_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n"
+      "_atom_site.label_seq_id\n_atom_site.auth_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+      "ATOM CA ALA A A 1 1 1 1.0 2.0 3.0\n"
+      "ATOM CA GLY A A 1 2 2 4.0 5.0 6.0\n"});
+
+  // 8. Semicolon text field with blank line inside _atom_site loop body followed by _entity_poly_seq & data_trailing
+  cases.push_back({"atom_site_semicolon_blank_line",
+      "data_semi_atom\n"
+      "loop_\n"
+      "_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+      "_atom_site.auth_asym_id\n_atom_site.label_asym_id\n_atom_site.label_entity_id\n"
+      "_atom_site.label_seq_id\n_atom_site.auth_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+      "_atom_site.note\n"
+      "ATOM N GLY A A 1 1 1 0.0 0.0 0.0 ok\n"
+      "ATOM CA GLY A A 1 1 1 1.4 0.0 0.0 ok\n"
+      "ATOM C GLY A A 1 1 1 2.0 1.2 0.0\n"
+      ";note\n"
+      "\n"
+      "more\n"
+      ";\n"
+      "loop_\n"
+      "_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n"
+      "1 1 GLY\n"
+      "1 2 ALA\n"
+      "data_trailing\n"
+      "loop_\n"
+      "_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n"
+      "1 99 TRP\n"});
+
+  // 9. data_1 has _entity_poly_seq with ';' blank-line field; data_2 has _atom_site with no _entity_poly_seq
+  cases.push_back({"data1_polyseq_semi_then_data2_atoms",
+      "data_first\n"
+      "loop_\n"
+      "_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n_entity_poly_seq.note\n"
+      "1 1 TRP\n"
+      ";note\n\nmore\n;\n"
+      "data_second\n"
+      "loop_\n"
+      "_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+      "_atom_site.auth_asym_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n"
+      "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+      "ATOM CA VAL A A 5 1.0 2.0 3.0\n"});
+
+  // 10. Unclosed ';' text field at EOF inside _entity_poly_seq
+  cases.push_back({"polyseq_semicolon_unclosed_eof",
+      "data_unclosed\n"
+      "loop_\n"
+      "_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n_entity_poly_seq.note\n"
+      "1 1 GLY\n"
+      ";unclosed\n\ntrailing"});
+
   for (const auto& [name, text] : cases) {
     // Check parseCifPolySeq directly
     const auto gotPoly = parseCifPolySeq(text);
@@ -1071,6 +1154,36 @@ void testCacheInvalidationEvictionConcurrency() {
     check(r2.get() != r1.get(), "modified file must return new shared_ptr");
   }
 
+  // 2b. Freshly-read file overwritten in place (same size, same timestamp tick) MUST NOT serve stale content >2s later
+  {
+    clearTemplateCaches();
+    const std::string p = tmp.makePath("same_tick_stale");
+    const std::string c1 = makeCif({{"A", "ACDEFYHIKL"}});
+    const std::string c2 = makeCif({{"A", "MNPQRSTVWY"}});
+    check(c1.size() == c2.size(), "same_tick_stale precondition");
+    tmp.writeText(p, c1);
+    auto r1 = readTemplateFileCached(p);
+    check(*r1 == c1, "same_tick_stale initial read");
+    // Overwrite in place without unlinking so inode stays identical within the same timestamp tick.
+    {
+      FILE* fp = std::fopen(p.c_str(), "r+b");
+      check(fp != nullptr, "same_tick_stale fopen r+b");
+      const size_t wr = std::fwrite(c2.data(), 1, c2.size(), fp);
+      std::fflush(fp);
+      std::fclose(fp);
+      check(wr == c2.size(), "same_tick_stale fwrite");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+    errno = EAGAIN;
+    auto r2 = readTemplateFileCached(p);
+    check(errno == EAGAIN, "errno preserved on un-aged re-read");
+    check(*r2 == c2 && r2.get() != r1.get(),
+          "file rewritten in place within same tick as initial read must not serve stale text after >2s");
+    // Now the entry was read when already >= 2s old, so the next hit reuses the cached shared_ptr via stat-only fast path.
+    auto r3 = readTemplateFileCached(p);
+    check(r3.get() == r2.get() && *r3 == c2, "aged-at-read entry must hit stat-only fast path");
+  }
+
   // 3. Stat-only fast hit after >2s aging + subsequent invalidation on overwrite
   {
     const std::string p = tmp.makePath("aged");
@@ -1081,8 +1194,12 @@ void testCacheInvalidationEvictionConcurrency() {
     std::this_thread::sleep_for(std::chrono::milliseconds(2200));
     errno = EAGAIN;
     auto r2 = readTemplateFileCached(p);
+    check(errno == EAGAIN, "errno preserved on aged re-read promotion");
+    check(r2.get() == r1.get() && *r2 == c1, "unchanged file promoted to aged must keep cached shared_ptr");
+    errno = EAGAIN;
+    auto r2b = readTemplateFileCached(p);
     check(errno == EAGAIN, "errno preserved on aged stat-only hit");
-    check(r2.get() == r1.get() && *r2 == c1, "aged stat-only hit must return cached shared_ptr");
+    check(r2b.get() == r1.get() && *r2b == c1, "aged stat-only hit must return cached shared_ptr");
     // Now overwrite -> mtime/ctime changes -> must immediately invalidate!
     tmp.writeText(p, c2);
     auto r3 = readTemplateFileCached(p);
@@ -1163,6 +1280,98 @@ void testCacheInvalidationEvictionConcurrency() {
     check(!built.dropped && built.residues == 10, ">32MB uncached buildTemplate failed");
   }
 
+  // 5c. Memory accounting includes indexes, polySeq, parsed structures, and alignments, and enforces the 64 MB budget
+  {
+    clearTemplateCaches();
+    auto checkDocCacheInvariant = [&](const char* stage) {
+      auto& dc = template_cache_detail::docCache();
+      std::lock_guard<std::mutex> lk(dc.mu);
+      size_t sum = 0;
+      for (const auto& d : dc.docs) {
+        check(d->inCache, std::string(stage) + ": cached doc must have inCache=true");
+        sum += d->accountedBytes;
+      }
+      check(sum == dc.totalBytes, std::string(stage) + ": totalBytes must equal sum of accountedBytes");
+      check(dc.totalBytes <= template_cache_detail::kMaxCacheTotalBytes,
+            std::string(stage) + ": totalBytes must stay <= kMaxCacheTotalBytes");
+    };
+    std::mt19937 rngMem(4242);
+    const std::string seq = randomSeq(rngMem, 160);
+    const std::string p = tmp.makePath("mem_acct");
+    const std::string cif = makeCif({{"A", seq}, {"B", seq}}, true, false, true, 1.0);
+    tmp.writeText(p, cif);
+    auto sharedTxt = readTemplateFileCached(p);
+    auto doc = template_cache_detail::docCache().getOrCreate(*sharedTxt, sharedTxt);
+    check(doc != nullptr, "mem_acct doc created");
+    const size_t bInit = template_cache_detail::docCache().totalBytes;
+    check(bInit > cif.size(), "mem_acct initial bytes include text + struct overhead");
+    checkDocCacheInvariant("init");
+
+    auto idx = template_cache_detail::ensureCifIndex(doc);
+    const size_t bIdx = template_cache_detail::docCache().totalBytes;
+    check(bIdx > bInit, "mem_acct cifIndex growth must be counted");
+    checkDocCacheInvariant("cifIndex");
+
+    auto poly = template_cache_detail::ensurePolySeq(doc, *idx);
+    const size_t bPoly = template_cache_detail::docCache().totalBytes;
+    check(bPoly > bIdx, "mem_acct polySeq growth must be counted");
+    checkDocCacheInvariant("polySeq");
+
+    const std::string chA = "A";
+    TemplatePolicy pol;
+    pol.seqres = true;
+    auto st = template_cache_detail::getOrBuildStructure(doc, true, &chA, pol);
+    const size_t bStruct = template_cache_detail::docCache().totalBytes;
+    check(bStruct > bPoly, "mem_acct TemplateStructure growth must be counted");
+    checkDocCacheInvariant("structure");
+
+    BuildOptions bo;
+    bo.sharedText = sharedTxt;
+    bo.chain = &chA;
+    bo.query = std::string(40, 'G') + seq;
+    bo.tokens = (int)bo.query.size();
+    bo.policy = pol;
+    Built built = buildTemplate(bo);
+    check(!built.dropped && built.residues > 0, "mem_acct buildTemplate");
+    const size_t bAlign = template_cache_detail::docCache().totalBytes;
+    check(bAlign > bStruct, "mem_acct alignment growth must be counted");
+    checkDocCacheInvariant("alignment");
+
+    // Verify derived growth triggers LRU eviction of older docs (and prunes their FileCache entry) to stay <= 64 MB.
+    const std::string p2 = tmp.makePath("mem_acct_2");
+    const std::string cif2 = makeCif({{"A", seq}}, true, false, true, 2.0);
+    tmp.writeText(p2, cif2);
+    auto sharedTxt2 = readTemplateFileCached(p2);
+    auto doc2 = template_cache_detail::docCache().getOrCreate(*sharedTxt2, sharedTxt2);
+    check(doc2 != nullptr, "mem_acct doc2 created");
+    template_cache_detail::docCache().accountGrowth(doc, 35u * 1024u * 1024u);
+    checkDocCacheInvariant("growth_doc1");
+    template_cache_detail::docCache().accountGrowth(doc2, 35u * 1024u * 1024u);
+    checkDocCacheInvariant("growth_doc2_evicts_doc1");
+    {
+      auto& dc = template_cache_detail::docCache();
+      std::lock_guard<std::mutex> lk(dc.mu);
+      check(!doc->inCache && doc2->inCache && dc.docs.size() == 1,
+            "LRU doc1 must be evicted when derived growth exceeds 64 MB budget");
+    }
+    {
+      auto& fc = template_cache_detail::fileCache();
+      std::lock_guard<std::mutex> lk(fc.mu);
+      bool foundEvicted = false;
+      for (const auto& e : fc.entries) if (e.text.get() == sharedTxt.get()) foundEvicted = true;
+      check(!foundEvicted, "evicted doc1 text must also be pruned from FileCache");
+    }
+    // Single doc exceeding 64 MB on its own must evict itself cleanly without underflow.
+    template_cache_detail::docCache().accountGrowth(doc2, 40u * 1024u * 1024u);
+    checkDocCacheInvariant("self_evict");
+    check(template_cache_detail::docCache().totalBytes == 0 && !doc2->inCache,
+          "oversized doc2 must self-evict and leave totalBytes == 0");
+    // Late growth on an already-evicted doc must be a safe no-op.
+    template_cache_detail::docCache().accountGrowth(doc2, 1024u);
+    check(template_cache_detail::docCache().totalBytes == 0, "late growth on evicted doc must not change totalBytes");
+    clearTemplateCaches();
+  }
+
   // 6. Multi-threaded concurrency stress via detail::parallelFor
   {
     clearTemplateCaches();
@@ -1197,6 +1406,49 @@ void testCacheInvalidationEvictionConcurrency() {
       }
     });
     check(failures.load() == 0, "concurrent cache stress had failures");
+  }
+}
+
+void testAtomSlotMapNulNames() {
+  const auto& a37 = slot_detail::atom37SlotMap();
+  check(a37.usable, "atom37SlotMap usable");
+  check(a37.find("CA") == 1 && a37.find("N") == 0, "atom37SlotMap valid lookups");
+  const std::vector<std::string> nulNames = {
+      std::string("CA\0", 3),
+      std::string("N\0", 2),
+      std::string("C\0\0", 3),
+      std::string("\0CA", 3),
+      std::string("C\0A", 3),
+      std::string("CA\0X", 4),
+      std::string("\0", 1),
+  };
+  for (const auto& nm : nulNames) {
+    check(a37.find(nm) == -1, "atom37SlotMap must reject atom name with embedded NUL");
+  }
+  for (char aa : std::string("ARNDCQEGHILKMFPSTWYV")) {
+    const auto* dm = slot_detail::denseSlotMapFor(aa);
+    check(dm != nullptr && dm->usable, "denseSlotMapFor usable");
+    for (const auto& nm : nulNames) {
+      check(dm->find(nm) == -1, "denseSlotMap must reject atom name with embedded NUL");
+    }
+  }
+  // End-to-end buildSlotPairs with embedded-NUL atom names must place 0 atoms in both dense-24 and atom37 layouts.
+  TemplateStructure s;
+  s.hasChain = true;
+  s.chain = "A";
+  s.sequence = "A";
+  TemplateResidue r;
+  r.number = "1";
+  r.resName = "ALA";
+  r.code = 'A';
+  r.atoms.push_back({std::string("CA\0", 3), {1.0, 2.0, 3.0}});
+  r.atoms.push_back({std::string("N\0", 2), {4.0, 5.0, 6.0}});
+  s.residues.push_back(std::move(r));
+  const std::vector<std::pair<int, int>> pairs = {{0, 0}};
+  for (bool atom37 : {false, true}) {
+    TemplateSlot slot = buildSlotPairs(s, 1, pairs, 0, nullptr, atom37);
+    check(slot.covered == 1 && slot.atoms == 0, "buildSlotPairs must ignore embedded-NUL atom names");
+    for (float m : slot.atomMask) check(m == 0.0f, "embedded-NUL atom name must leave mask 0");
   }
 }
 
@@ -1311,6 +1563,7 @@ int main() {
   try {
     testRowTokenizers();
     testCifParsingEdgeCases();
+    testAtomSlotMapNulNames();
     testGemmiMatchStringFuzz();
     testBoltzAndBlosumAlignFuzz();
     testSparseBoltz2Parity();
