@@ -203,6 +203,8 @@ inline double parsePdbDouble(const char* p, size_t len) {
 // coordinates, its slot its index
 inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coords, bool singleModel = false) {
   std::vector<ScoreAtom> out;
+  std::vector<std::pair<char, double>> alts;           // each record's altLoc and occupancy
+  bool anyAlt = false;
   std::string line;
   bool seenModel = false;
   while (std::getline(in, line)) {
@@ -239,8 +241,28 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
       auto el = structure_detail::trimSpaces(d + 76, len - 76);
       a.element.assign(el.data(), el.size());
     }
+    alts.push_back({d[16], len >= 60 ? std::atof(line.substr(54, 6).c_str()) : 1.0});
+    anyAlt |= d[16] != ' ';
     out.push_back(std::move(a));
   }
+  if (!anyAlt) return out;
+  // one alternate location a residue: the highest mean occupancy, ties to the first in name order (templates.h chosenAltLocs)
+  size_t kept = 0;
+  for (size_t i = 0, e; i < out.size(); i = e) {
+    std::map<char, std::pair<double, int>> sum;
+    for (e = i; e < out.size() && out[e].chain == out[i].chain && out[e].seq == out[i].seq && out[e].icode == out[i].icode; ++e)
+      if (alts[e].first != ' ') { auto& s = sum[alts[e].first]; s.first += alts[e].second; ++s.second; }
+    char best = ' '; double top = -INFINITY;
+    for (auto& [alt, s] : sum) if (s.first / s.second > top) { best = alt; top = s.first / s.second; }
+    for (size_t k = i; k < e; ++k) {
+      if (alts[k].first != ' ' && alts[k].first != best) continue;
+      if (coords) { for (int m = 0; m < 3; ++m) (*coords)[3 * kept + m] = (*coords)[3 * k + m]; out[k].slot = kept; }
+      if (kept != k) out[kept] = std::move(out[k]);
+      ++kept;
+    }
+  }
+  out.resize(kept);
+  if (coords) coords->resize(3 * kept);
   return out;
 }
 // The fold's chain ids in asym order, as its input named them (<data dir>/chain_ids.txt, one a line, which the exporter

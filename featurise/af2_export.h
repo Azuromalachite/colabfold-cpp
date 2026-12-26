@@ -2349,14 +2349,14 @@ inline Af2Export exportAf2(const Args& args) {
       std::string described;
       auto addPart = [&](const std::string& text, const std::string& chain, int at,
                          const std::vector<std::pair<int, int>>* mapping = nullptr) {
-        if (!isMultimer && at != 0) throw std::runtime_error("AlphaFold 2's monomer takes a template on its one chain only");
+        if (!isMultimer && !taken.empty()) throw std::runtime_error("AlphaFold 2's monomer takes one template part a slot");
         if (at < 0 || at >= (int)chains.size()) throw std::runtime_error("template " + std::to_string(k) + ": no query chain " + std::to_string(at));
         if (!taken.insert(at).second) throw std::runtime_error("template slot " + std::to_string(k) + " has two parts for query chain " + std::to_string(at));
         BuildOptions bo;
         bo.text = text;
         bo.chain = chain.empty() ? nullptr : &chain;
-        bo.query = isMultimer ? chains[at] : joined;
-        bo.offset = isMultimer ? offsets[at] : 0;
+        bo.query = chains[at];
+        bo.offset = offsets[at];
         bo.tokens = L;
         bo.atom37 = true;
         bo.mapping = mapping;

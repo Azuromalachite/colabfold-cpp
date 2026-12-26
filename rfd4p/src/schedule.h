@@ -194,6 +194,7 @@ inline void validateSampler(const SamplerCfg& c) {
 }
 
 inline double tsrRatio(double t, double k, double sigma) {
+  if (t >= 1) return sigma == 0 ? 1.0 : k;      // the limit; inf / inf below
   const double snr = (t * t) / ((1 - t) * (1 - t));
   return (snr * sigma * sigma + 1) / ((snr * sigma * sigma) / k + 1);
 }

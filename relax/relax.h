@@ -41,6 +41,24 @@ inline bool finiteCoordinates(const Atom& a) {
 
 inline std::string trim(const std::string& s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' '); return a == std::string::npos ? "" : s.substr(a, b - a + 1); }
 
+// one alternate location a residue: the highest mean occupancy, ties to the first in name order (templates.h
+// chosenAltLocs); the residue takes the kept conformer's name. `tags`: an entry an atom, in the structure's order
+struct AltTag { std::string alt, resName; double occupancy; };
+inline void keepOneAltLoc(Structure& s, const std::vector<AltTag>& tags) {
+    size_t at = 0;
+    for (auto& ch : s.chains) for (Residue& R : ch) {
+        const size_t from = at; at += R.atoms.size();
+        std::map<std::string, std::pair<double, int>> sum;
+        for (size_t k = from; k < at; k++) if (!tags[k].alt.empty()) { auto& e = sum[tags[k].alt]; e.first += tags[k].occupancy; e.second++; }
+        if (sum.empty()) continue;
+        std::string best; double top = -INFINITY;
+        for (const auto& [alt, e] : sum) if (e.first / e.second > top) { best = alt; top = e.first / e.second; }
+        std::vector<Atom> kept;
+        for (size_t k = from; k < at; k++) if (tags[k].alt.empty() || tags[k].alt == best) { kept.push_back(R.atoms[k - from]); if (!tags[k].alt.empty()) R.name = tags[k].resName; }
+        R.atoms = std::move(kept);
+    }
+}
+
 inline bool cifStartsWithCI(const std::string& s, const char* prefix) {
     size_t n = 0;
     while (prefix[n]) ++n;
@@ -100,7 +118,8 @@ inline Structure readCif(const std::string& text) {
                cifStartsWithCI(tok, "data_") || cifStartsWithCI(tok, "save_");
     };
     std::string lastChain = "\x01", lastRes;
-    int cGroup = -1, cAtom = -1, cElem = -1, cComp = -1, cChain = -1, cSeq = -1, cIns = -1, cX = -1, cY = -1, cZ = -1, cB = -1, cModel = -1;
+    int cGroup = -1, cAtom = -1, cElem = -1, cComp = -1, cChain = -1, cSeq = -1, cIns = -1, cX = -1, cY = -1, cZ = -1, cB = -1, cModel = -1, cAlt = -1, cOcc = -1;
+    std::vector<AltTag> tags;
     std::string firstModel;
     auto emitRow = [&](const std::vector<std::string>& row) {
         if (cGroup >= 0 && row[cGroup] != "ATOM" && row[cGroup] != "HETATM") return;
@@ -125,6 +144,7 @@ inline Structure readCif(const std::string& text) {
         if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
         if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
         s.chains.back().back().atoms.push_back(a);
+        tags.push_back({cAlt >= 0 && row[cAlt] != "." && row[cAlt] != "?" ? row[cAlt] : "", rname, cOcc >= 0 ? std::atof(row[cOcc].c_str()) : 1.0});
     };
     bool done = false, inSemi = false;
     std::string semiBuf;
@@ -151,6 +171,7 @@ inline Structure readCif(const std::string& text) {
             cX = colOf("_atom_site.Cartn_x"); cY = colOf("_atom_site.Cartn_y"); cZ = colOf("_atom_site.Cartn_z");
             cB = colOf("_atom_site.B_iso_or_equiv");
             cModel = colOf("_atom_site.pdbx_PDB_model_num");
+            cAlt = colOf("_atom_site.label_alt_id"); cOcc = colOf("_atom_site.occupancy");
             if (cAtom < 0 || cComp < 0 || cChain < 0 || cSeq < 0 || cX < 0 || cY < 0 || cZ < 0)
                 fail("mmCIF _atom_site loop is missing required columns");
             state = LOOP_DATA;
@@ -204,6 +225,7 @@ inline Structure readCif(const std::string& text) {
     if (inSemi) fail("mmCIF has an unterminated semicolon text field");
     if (!done && state == LOOP_DATA && !curRow.empty())
         fail("mmCIF _atom_site loop ended with an incomplete row");
+    keepOneAltLoc(s, tags);
     return s;
 }
 
@@ -211,6 +233,7 @@ inline Structure readPdb(const std::string& text) {
     if (isCifText(text)) return readCif(text);
     Structure s; std::istringstream in(text); std::string l; std::string lastChain = "\x01", lastRes = "";
     bool seenModel = false;
+    std::vector<AltTag> tags;
     while (std::getline(in, l)) {
         if (!l.empty() && l.back() == '\r') l.pop_back();
         if (l.compare(0, 6, "MODEL ") == 0 || l == "MODEL") {
@@ -228,7 +251,9 @@ inline Structure readPdb(const std::string& text) {
         if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
         if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
         s.chains.back().back().atoms.push_back(a);
+        tags.push_back({l[16] == ' ' ? "" : l.substr(16, 1), rname, l.size() >= 60 ? std::atof(l.substr(54, 6).c_str()) : 1.0});
     }
+    keepOneAltLoc(s, tags);
     return s;
 }
 
