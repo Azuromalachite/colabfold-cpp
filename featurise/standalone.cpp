@@ -59,6 +59,8 @@ static void checkCifJobFlags(const std::vector<std::string>& flags, const std::s
     throw std::runtime_error("a CIF --job writes a named .cif structure (--out=<name>.cif)");
   for (const auto& f : flags) {
     const std::string n = flagName(f);
+    if (n == "out" && std::count_if(flags.begin(), flags.end(), [](const auto& v) { return flagName(v) == "out"; }) > 1)
+      throw std::runtime_error("a CIF --job requires a single --out");
     if (cifDisallowedFlags().count(n))
       throw std::runtime_error("--" + n + " cannot be combined with a CIF --job (put controls inside folding_input)");
     if (n == "seeds" && port != "af3")
@@ -95,6 +97,9 @@ static std::vector<std::string> prepareCifInDir(const std::vector<std::string>& 
   Args prepArgs(prepList);
   const std::string preparedOut = raw.option("prepared");
   auto info = lf::input::prepareToDir(job, dir, prepArgs, preparedOut);
+  if (CONFIDENCE_OUTPUT && raw.option("confidence", "full") != "full" &&
+      mkdir((dir + "/confidence").c_str(), 0700) != 0)
+    throw std::runtime_error("cannot create private confidence directory: " + std::string(strerror(errno)));
   if (seedsOut) *seedsOut = info.seeds;
   std::vector<std::string> out;
   for (const auto& f : flags) {
@@ -196,7 +201,7 @@ TEMPLATES (up to four slots)
 
 FOLD
   --out=<path>             fold.pdb by default; a .cif name writes mmCIF
-  --samples=N              diffusion samples per seed, ranked by AlphaFold 3's ranking score (1)
+{confidence}  --samples=N              diffusion samples per seed, ranked by AlphaFold 3's ranking score (1)
   --seed=N | --seeds=a,b   the job's modelSeeds, else 42
   --recycles=N             trunk recycles, N+1 passes - N for Chai-1 (3)
   --recycle-tolerance=<A>  stop recycling once the prediction moves less than this
@@ -390,7 +395,7 @@ INPUT
 FOLD
   --out=<path>             fold.pdb by default
   --seed=N                 the sampler's noise (the first of the job's modelSeeds, else 0)
-  --samples=N              diffusion samples from the one trunk, ranked by pTM (0.8 ipTM + 0.2 pTM for a complex);
+{confidence}  --samples=N              diffusion samples from the one trunk, ranked by pTM (0.8 ipTM + 0.2 pTM for a complex);
                            the best is --out, each beside it as <out>_sample<k> (1)
   --steps=N                scheduled sampler steps: 200 (134 run, the levels above sigma 256 dropped) - what
                            biohub's own fold() runs
@@ -513,6 +518,10 @@ static std::string helpFor(const std::string& port, const std::string& cmd) {
   std::string h = port == "af3" ? AF3_HELP : port == "af2" ? AF2_HELP : port == "bioemu2" ? BIOEMU2_HELP : EF2_HELP;
   if (port == "af2") h.replace(h.find("{dropout}"), 9, AF2_DROPOUT ?
     "  --use-dropout            monomer inference dropout (off). One --seed=N (uint32) seeds both MSA and dropout\n" : "");
+  if (port == "af3" || port == "ef2") h.replace(h.find("{confidence}"), 12, CONFIDENCE_OUTPUT ?
+    "  --confidence=full|summary|none  full (default), omit detailed JSON, or skip scoring and ranking\n"
+    "                                  none requires one GPU, writes all samples with zero B-factors\n"
+    "                                  and selects the first for --out\n" : "");
   h.replace(h.find("{many}"), 6, manyFoldsHelp(port));
   for (size_t at = h.find("{cmd}"); at != std::string::npos; at = h.find("{cmd}", at + cmd.size())) h.replace(at, 5, cmd);
   return h;
@@ -653,17 +662,39 @@ struct PortSpec {
 // not know
 static const std::set<std::string> BIOEMU2_INPUT = {"mode", "contacts", "propagate-from", "lag-ns", "propagation-steps"};
 
+static ConfidenceMode outputMode(const Args& args) {
+  ConfidenceMode mode;
+  if (!parseConfidence(args.option("confidence", "full"), mode))
+    throw std::runtime_error("expected --confidence=full|summary|none");
+  return mode;
+}
+
+// Stage reduced-mode CIFs in the prepared job directory, including modes inherited from the server.
+static void preparedConfidence(const Args& args, std::vector<std::string>& foldFlags) {
+  if (CONFIDENCE_OUTPUT && outputMode(args) != ConfidenceMode::Full) {
+    foldFlags = without(foldFlags, {"confidence"});
+    foldFlags.push_back("--confidence=prepared-" + args.option("confidence"));
+  }
+}
+
+static void checkConfidence(const std::vector<std::string>& flags, const std::string& port) {
+  bool seen = false;
+  for (const auto& f : flags) if (flagName(f) == "confidence") {
+    ConfidenceMode mode;
+    if (!CONFIDENCE_OUTPUT || (port != "af3" && port != "ef2") || seen ||
+        f.size() <= 13 || !parseConfidence(f.substr(13), mode))
+      throw std::runtime_error("expected one --confidence=full|summary|none on a supporting AF3 or EF2 backend");
+    seen = true;
+  }
+}
+
 static const PortSpec& portSpec(const std::string& port) {
-  // the flags a line may set are what the port's server takes per job; were colabfold-metal's servers to lack a fold
-  // setting colabfold-cuda's have, it would be named here, so a Mac refused it up front, by name (none now: the relax,
-  // the last, runs on Metal too)
-  static const std::set<std::string> notHere;
-  auto here = [](std::set<std::string> s) { for (auto& n : notHere) s.erase(n); return s; };
+  auto here = [](std::set<std::string> s) { if (!CONFIDENCE_OUTPUT) s.erase("confidence"); return s; };
   static const PortSpec AF3 = {"af3",
       here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
        "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "native-sampler", "msa-draw", "recycle-tolerance",
        "save-embeddings", "embeddings-only", "pair-precision", "load-pair-embedding", "load-single-embedding",
-       "save-distogram", "chai-second-order", "frames", "affinity", "fast-affinity"}),
+       "save-distogram", "chai-second-order", "frames", "affinity", "fast-affinity", "confidence"}),
       {}, false, featuriseAf3Into};
   // (an AF2 --seed is the featuriser's: it draws the alignment and writes the dropout seed into the input, as a cold fold)
   static const PortSpec AF2 = {"af2", here({"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "save-distogram",
@@ -672,7 +703,7 @@ static const PortSpec& portSpec(const std::string& port) {
   static const PortSpec EF2 = {"ef2", here({"seed", "steps", "samples", "passes", "defaults", "msa-draw", "update", "schedule", "no-churn",
                                             "frames", "inputs-window", "confidence-arrays", "distogram-logits", "lm-dropout",
                                             "lm-mask-rate", "msa-column-mask-rate", "msa-max-depth", "save-distogram",
-                                            "save-embeddings", "embeddings-only", "load-pair-embedding"}),
+                                            "save-embeddings", "embeddings-only", "load-pair-embedding", "confidence"}),
                                {}, true, featuriseEsmfold2Into};
   static const PortSpec BIOEMU2 = {"bioemu2",
       {"seed", "steps", "samples", "step-scale", "passes", "sampler", "potentials", "defaults", "frames"},
@@ -921,8 +952,11 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
         const int code = jobStatus(base + ".done");
         if (code != 0) { fprintf(console, "Error (line %d, %s): the fold exited %d\n", lines[k].number, lines[k].out.c_str(), code); ++BATCH_FAILED; }
         else if (lines[k].cif) {
-          try { lf::input::finalizeAll(dir + "/job.json", lines[k].out, family, Args(lines[k].feat).option("physicality", "high_quality")); }
-          catch (const std::exception& e) { fprintf(console, "Error (line %d, %s): %s\n", lines[k].number, lines[k].out.c_str(), e.what()); ++BATCH_FAILED; }
+          try {
+            const Args args(lines[k].feat);
+            lf::input::finalizeAll(dir + "/job.json", lines[k].out, family,
+                                   args.option("physicality", "high_quality"), outputMode(args));
+          } catch (const std::exception& e) { fprintf(console, "Error (line %d, %s): %s\n", lines[k].number, lines[k].out.c_str(), e.what()); ++BATCH_FAILED; }
         }
         fflush(console);
         unlink((base + ".log").c_str()); unlink((base + ".done").c_str());
@@ -935,6 +969,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       std::string dir;
       std::vector<std::string> job = lines[k].job;
       try {
+        checkConfidence(job, p.port);
         dir = tempDir();
         { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS[k] = dir; }
         const Args a(lines[k].feat);
@@ -943,6 +978,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
         if (lines[k].cif) {
           std::vector<int> seeds;
           flags = prepareCifInDir(flags, dir, p.port, model, lineExtra, &seeds);
+          preparedConfidence(a, job);
           if (p.seedFromCif && a.option("seed").empty() && !seeds.empty()) job.push_back("--seed=" + std::to_string(seeds[0]));
         }
         p.featurise(withAll(flags, lineExtra)(dir), dir);
@@ -1008,8 +1044,12 @@ static int serveHere(Run& run, const PortSpec& p, const std::vector<std::string>
   writeText(dir + "/featurise", featuriser);
   std::string serverFlags;
   for (auto& f : run.list)
-    if (flagName(f) == "embeddings-only") serverFlags += f + "\n";
-  writeText(dir + "/flags", serverFlags);
+    if (flagName(f) == "embeddings-only" || flagName(f) == "confidence") serverFlags += f + "\n";
+  const auto flagsPath = dir + "/flags";
+  const auto status = lf::input::fs::symlink_status(flagsPath);
+  if (lf::input::fs::exists(status) && !lf::input::fs::is_regular_file(status))
+    throw std::runtime_error("expected a regular file " + flagsPath);
+  writeText(flagsPath, serverFlags);
   writeText(dir + "/port", p.port + "\n");
   writeText(dir + "/model", run.model + "\n");
   writeText(dir + "/pid", std::to_string(getpid()) + "\n");
@@ -1044,11 +1084,16 @@ static int serverClient(Run& run, const PortSpec& p) {
   if (!run.args.option("a3m").empty() && readsNoAlignment(p.port, model))
     throw std::runtime_error(model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
   const bool cifInput = normalizedJob(run.list);
+  std::vector<std::string> baseFlags = without(run.list, {"server"}), seededJob;
   if (cifInput) {
     std::vector<std::string> checkFlags = run.list;
     if (fetch::exists(dir + "/flags")) {
       std::istringstream in(readFile(dir + "/flags"));
-      for (std::string l; std::getline(in, l);) if (!l.empty()) checkFlags.push_back(l);
+      for (std::string l; std::getline(in, l);) if (!l.empty()) {
+        checkFlags.push_back(l);
+        if (flagName(l) == "confidence" && p.job.count("confidence") && run.args.option("confidence").empty())
+          baseFlags.push_back(l);
+      }
     }
     checkCifJobFlags(checkFlags, run.out, p.port);
   } else {
@@ -1078,7 +1123,6 @@ static int serverClient(Run& run, const PortSpec& p) {
   TempDirGuard guard;
   guard.dir = tempDir();
   const std::string& in = guard.dir;
-  std::vector<std::string> baseFlags = without(run.list, {"server"}), seededJob;
   if (cifInput) {
     std::vector<int> seeds;
     baseFlags = prepareCifInDir(baseFlags, in, p.port, model, extra, &seeds);
@@ -1089,7 +1133,9 @@ static int serverClient(Run& run, const PortSpec& p) {
   // the job: its input, then a flag a line - the command's fold flags (a server refuses by name one a job cannot set)
   std::string flags = in + "\n";
   bool out = false;
-  for (auto& f : plus(run.foldFlags(), seededJob)) {
+  auto jobFlags = plus(run.foldFlags(), seededJob);
+  if (cifInput) preparedConfidence(Args(baseFlags), jobFlags);
+  for (auto& f : jobFlags) {
     const std::string n = flagName(f);
     if (n == "server" || p.featureOnly.count(n)) continue;
     flags += absoluteFlag(f) + "\n";
@@ -1114,7 +1160,8 @@ static int serverClient(Run& run, const PortSpec& p) {
   const int code = jobStatus(base + ".done");
   if (code == 0 && cifInput)
     lf::input::finalizeAll(in + "/job.json", absolute(run.out), lf::input::canonicalFamily(p.port, model),
-                           run.args.option("physicality", "high_quality"));
+                           run.args.option("physicality", "high_quality"),
+                           outputMode(Args(baseFlags)));
   return code;
 }
 
@@ -1141,9 +1188,14 @@ static int runSinglePort(Run& run, const std::string& port, bool cifInput,
                          const std::string& physicality = "high_quality") {
   const std::string model = run.model, outPath = run.out;
   const std::vector<std::string> list = run.list;
+  if (cifInput) preparedConfidence(run.args, foldArgs);
+  // A staged result only becomes visible after finalizeAll succeeds.
+  const bool detach = cifInput && outputMode(run.args) != ConfidenceMode::Full && run.args.has("detach-output");
+  if (detach) foldArgs = without(foldArgs, {"detach-output"});
   auto post = cifInput ? std::function<void(const std::string&)>(
-      [outPath, family = lf::input::canonicalFamily(port, model), physicality](const std::string& dir) {
-        lf::input::finalizeAll(dir + "/job.json", outPath, family, physicality);
+      [outPath, port, detach, family = lf::input::canonicalFamily(port, model), physicality, mode = outputMode(run.args)](const std::string& dir) {
+        lf::input::finalizeAll(dir + "/job.json", outPath, family, physicality, mode);
+        if (detach) { printf("%s: done\n", port.c_str()); fflush(stdout); fflush(stderr); fclose(stdout); }
       }) : nullptr;
   // Ports whose GPU binary takes --seed on argv (not from job.json) need the CIF's
   // modelSeeds before fold() launches when the CLI did not pass --seed explicitly.
@@ -1299,6 +1351,7 @@ int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
       if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { usage(name, cmd, true); return 0; }
     Run run(argc, argv, name == "af3" ? "af3" : name == "af2" ? "model_1_ptm" : name == "bioemu2" ? "bioemu2" : "ef2-fast-600m");
     checkInputFlags(run.list, !run.args.option("batch").empty());
+    checkConfidence(run.list, name);
     for (auto& a : run.list) {
       std::string n = flagName(a);
       if (n == "use-dropout" && (name != "af2" || !AF2_DROPOUT || a != "--use-dropout"))

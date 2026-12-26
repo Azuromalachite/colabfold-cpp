@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "folding_input.h"
+#include "confidence_mode.h"
 #include "bioemu2_physicality.h"
 #include "msa.h"
 
@@ -920,7 +921,7 @@ inline void commitPreparedSample(PreparedSample& sample) {
 inline conf_detail::PreparedSample prepareFinalizeOne(
     const Json& job, const Block* annotationSource, const Json* bioemuRef,
     const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality",
-    bool allowInnerParallel = true, std::mutex* cifMu = nullptr) {
+    bool allowInnerParallel = true, std::mutex* cifMu = nullptr, bool summaryOnly = false) {
   std::string cifRaw = read(output);
   const fs::path stem = output.parent_path() / output.stem();
   const fs::path fullPath = stem.string() + "_confidences.json", summaryPath = stem.string() + "_summary_confidences.json";
@@ -932,6 +933,7 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   bool useFastConf = false;
   try {
     fullRaw = read(fullPath);
+    if (summaryOnly) fs::remove(fullPath);
     useFastConf = conf_detail::tryParseFastConfDoc(fullRaw, fastDoc)
         && (model == "bioemu2" || (fastDoc.find("pae") != nullptr && fastDoc.find("pae")->isFlat));
     if (!useFastConf) {
@@ -1057,7 +1059,8 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
     cifText = serialize(predicted);
     predicted.clear();
   }
-  auto fullText = useFastConf ? conf_detail::dumpFastConfDoc(fastDoc, allowInnerParallel) : dump(fullDom, allowInnerParallel);
+  std::string fullText;
+  if (!summaryOnly) fullText = useFastConf ? conf_detail::dumpFastConfDoc(fastDoc, allowInnerParallel) : dump(fullDom, allowInnerParallel);
   std::vector<conf_detail::FastConfEntry>{}.swap(fastDoc.entries);
   fullDom = Json{};
   auto summaryText = dump(summary, false);
@@ -1065,7 +1068,7 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   conf_detail::PreparedSample out;
   out.reserve(model == "bioemu2" ? 4 : 3);
   out.push_back({output, std::move(cifText)});
-  out.push_back({fullPath, std::move(fullText)});
+  if (!summaryOnly) out.push_back({fullPath, std::move(fullText)});
   out.push_back({summaryPath, std::move(summaryText)});
   if (model == "bioemu2") out.push_back({stem.string() + "_physicality.json", dump(physicality, false)});
   return out;
@@ -1204,7 +1207,7 @@ inline bool isBioemuSidecarTail(const std::string& tail) {
 // Finalize the primary output CIF plus any multi-sample/multi-seed sidecar CIFs
 // in a single pass, parsing job.json and annotation_source.cif once.
 inline void finalizeAll(const fs::path& jobPath, const fs::path& output, const std::string& model,
-                        const std::string& physicalityMode = "high_quality") {
+                        const std::string& physicalityMode = "high_quality", ConfidenceMode mode = ConfidenceMode::Full) {
   const auto job = json(read(jobPath));
   const auto annPath = jobPath.parent_path() / "annotation_source.cif";
   Block ann;
@@ -1213,7 +1216,10 @@ inline void finalizeAll(const fs::path& jobPath, const fs::path& output, const s
   Json bioemuRef;
   const Json* refPtr = nullptr;
   if (model == "bioemu2") { bioemuRef = json(read(jobPath.parent_path() / "confidence.template.json")); refPtr = &bioemuRef; }
-  const fs::path dir = output.parent_path().empty() ? fs::path(".") : output.parent_path();
+  const bool reduced = mode != ConfidenceMode::Full;
+  const auto dir = reduced ? jobPath.parent_path() / "confidence"
+                           : (output.parent_path().empty() ? fs::path(".") : output.parent_path());
+  const auto primary = reduced ? dir / output.filename() : output;
   const std::string prefix = output.stem().string() + "_";
   std::vector<fs::path> sidecars;
   if (fs::exists(dir)) {
@@ -1225,12 +1231,46 @@ inline void finalizeAll(const fs::path& jobPath, const fs::path& output, const s
       // (only this fold's: a sample file older than the job this fold was prepared from is a previous run's, and finalising
       // it again would renumber its residues a second time or refuse after a fold that succeeded)
       if ((model == "bioemu2" ? isBioemuSidecarTail(tail) : isAf3SidecarTail(tail))
-          && fs::last_write_time(entry.path()) >= fs::last_write_time(jobPath))
+          && (reduced || fs::last_write_time(entry.path()) >= fs::last_write_time(jobPath)))
         sidecars.push_back(entry.path());
     }
     std::sort(sidecars.begin(), sidecars.end());
   }
-  if (sidecars.empty()) {
+  const bool ranked = mode == ConfidenceMode::Summary && !ef2(model) && !sidecars.empty();
+  const auto ranking = prefix + "ranking_scores.csv";
+  std::vector<fs::path> extras;
+  if (reduced) {
+    // Check the complete set before changing even the primary result.
+    auto require = [&](const fs::path& name, bool publish) {
+      if (!fs::is_regular_file(fs::symlink_status(dir / name)))
+        throw std::runtime_error("missing private output " + name.string());
+      const auto dest = output.parent_path() / name;
+      if (publish) {
+        const auto status = fs::symlink_status(dest);
+        if (fs::exists(status) && !fs::is_regular_file(status))
+          throw std::runtime_error("expected a regular output file " + dest.string());
+      }
+    };
+    if (ranked) require(ranking, true);
+    // Optional native scores (EF2 confidence arrays and Boltz affinity) need no remapping.
+    if (mode == ConfidenceMode::Summary) for (const auto& entry : fs::directory_iterator(dir)) {
+      const auto name = entry.path().filename();
+      if ((ef2(model) && name.extension() == ".npy" && name.string().rfind(prefix, 0) == 0) ||
+          name == prefix + "affinity.json") {
+        require(name, true);
+        extras.push_back(name);
+      }
+    }
+    auto check = [&](const fs::path& path) {
+      require(path.filename(), true);
+      if (mode == ConfidenceMode::Summary) {
+        require(path.stem().string() + "_confidences.json", false);
+        require(path.stem().string() + "_summary_confidences.json", true);
+      }
+    };
+    check(primary);
+    for (const auto& path : sidecars) check(path);
+  } else if (sidecars.empty()) {
     finalizeOne(job, annPtr, refPtr, output, model, physicalityMode, true);
     return;
   }
@@ -1254,12 +1294,14 @@ inline void finalizeAll(const fs::path& jobPath, const fs::path& output, const s
       for (size_t k = lo; k < hi; ++k) {
         const size_t i = base + k;
         try {
-          if (i == 0)
-            prepared[k] = prepareFinalizeOne(job, annPtr, refPtr, output, model, physicalityMode, false, cifMuPtr);
-          else if (model == "bioemu2")
-            prepared[k] = prepareFinalizeCifOnly(job, annPtr, sidecars[i - 1], model, cifMuPtr);
+          const auto& path = i == 0 ? primary : sidecars[i - 1];
+          if (mode == ConfidenceMode::None || (i != 0 && model == "bioemu2"))
+            prepared[k] = prepareFinalizeCifOnly(job, annPtr, path, model, cifMuPtr);
           else
-            prepared[k] = prepareFinalizeOne(job, annPtr, refPtr, sidecars[i - 1], model, physicalityMode, false, cifMuPtr);
+            prepared[k] = prepareFinalizeOne(job, annPtr, refPtr, path, model, physicalityMode, false, cifMuPtr,
+                                             mode == ConfidenceMode::Summary);
+          if (reduced)
+            for (auto& file : prepared[k]) file.path = output.parent_path() / file.path.filename();
         } catch (...) {
           errs[k] = std::current_exception();
         }
@@ -1270,5 +1312,8 @@ inline void finalizeAll(const fs::path& jobPath, const fs::path& output, const s
       conf_detail::commitPreparedSample(prepared[k]);
     }
   }
+  for (const auto& name : extras)
+    fs::copy_file(dir / name, output.parent_path() / name, fs::copy_options::overwrite_existing);
+  if (ranked) write(output.parent_path() / ranking, read(dir / ranking));
 }
 }  // namespace lf::input
