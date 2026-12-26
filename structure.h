@@ -19,7 +19,7 @@
 #include <unistd.h>
 #endif
 
-// An input directory's text files that are read again after the fold (template.pdb, components.txt), held open from before its
+// An input directory's text files that are read again after the fold (template.pdb, components.txt, chain_ids.txt), held open from before its
 // tensors are read. The directory may be gone by then: the standalone featuriser's is under /dev/shm, which systemd-logind
 // empties when the user's last session closes (RemoveIPC), and a missing template.pdb reads as an older exporter's input -
 // every element written C, no bonds, three-letter ligand codes. An open file outlives its name. Linux; elsewhere the path
@@ -249,7 +249,7 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
 inline std::vector<std::string>& chainNames() { static thread_local std::vector<std::string> names; return names; }
 inline void loadChainNames(const std::string& dir) {
   chainNames().clear();
-  std::ifstream in(dir + "/chain_ids.txt");
+  std::ifstream in(heldPath(dir + "/chain_ids.txt"));
   for (std::string line; std::getline(in, line);) if (!line.empty()) chainNames().push_back(line);
 }
 // A chain's label from its asymId (1-based): the input's id, else A ... Z, AA, AB ... - the confidence
