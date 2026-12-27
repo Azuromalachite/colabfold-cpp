@@ -22,12 +22,20 @@ namespace lf::chem::inchi {
 
 namespace roundtrip_detail {
 
-inline std::string symbolOf(int z) {   // ELEMENT_SYMBOLS[z - 1] as the InChI writes it: "Cl", not "CL"
-  const auto& s = lf::elementSymbols();
-  if (z < 1 || z > (int)s.size()) throw std::runtime_error("Cannot read properties of undefined (reading 'length')");
-  std::string sym = s[z - 1];
-  for (size_t i = 1; i < sym.size(); ++i) sym[i] = (char)std::tolower((unsigned char)sym[i]);
-  return sym;
+inline const std::string& symbolOf(int z) {   // ELEMENT_SYMBOLS[z - 1] as the InChI writes it: "Cl", not "CL"
+  static const std::vector<std::string> table = [] {
+    const auto& s = lf::elementSymbols();
+    std::vector<std::string> t;
+    t.reserve(s.size());
+    for (const auto& raw : s) {
+      std::string sym = raw;
+      for (size_t i = 1; i < sym.size(); ++i) sym[i] = (char)std::tolower((unsigned char)sym[i]);
+      t.push_back(std::move(sym));
+    }
+    return t;
+  }();
+  if (z < 1 || z > (int)table.size()) throw std::runtime_error("Cannot read properties of undefined (reading 'length')");
+  return table[z - 1];
 }
 
 // MolToInchi's stereo0D for RDKit's molecule: a tetrahedral entry per tagged centre (neighbours in RDKit's order, the
@@ -42,34 +50,49 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
   for (int i = 0; i < n; i += 1) {
     const int tag = m.atoms[i].tag;
     if (tag != 1 && tag != 2) continue;
-    std::vector<int> nb;
+    const int total = (int)m.atomBonds[i].size();
+    if (total < 3 || total > 4) continue;
+    int nb[4];
+    int nbLen = 0;
     for (int b : m.atomBonds[i]) {
       const int x = m.bonds[b].a == i ? m.bonds[b].b : m.bonds[b].a;
-      if (x < n) nb.push_back(x);
+      if (x < n) nb[nbLen++] = x;
     }
-    const int total = (int)m.atomBonds[i].size();
-    if (total < 3 || total > 4 || nb.size() < 3 || nb.size() > 4) continue;
+    if (nbLen < 3 || nbLen > 4) continue;
     Stereo0D s;
     s.type = 't';
     s.central = i;
-    if (nb.size() == 3) s.neighbor.push_back(i);
-    for (int x : nb) s.neighbor.push_back(x);
-    s.parity = nb.size() == 4 ? (tag == 1 ? "even" : "odd") : (tag == 2 ? "even" : "odd");
-    out.push_back(s);
+    s.neighbor.reserve(4);
+    if (nbLen == 3) s.neighbor.push_back(i);
+    for (int k = 0; k < nbLen; ++k) s.neighbor.push_back(nb[k]);
+    s.parity = nbLen == 4 ? (tag == 1 ? "even" : "odd") : (tag == 2 ? "even" : "odd");
+    out.push_back(std::move(s));
   }
-  std::vector<std::vector<int>> around(graph.atoms.size());
-  for (const auto& b : graph.bonds) {
-    around[b.from].push_back(b.to);
-    around[b.to].push_back(b.from);
-  }
-  auto flip = [](char d) { return d == '/' ? '\\' : '/'; };
-  auto going = [&](int x, int y) -> char {   // 0 is JS null
-    for (const auto& q : graph.bonds) {
-      if ((q.from == x && q.to == y) || (q.from == y && q.to == x)) {
-        if (!q.direction) return 0;
-        return q.from == x ? q.direction : flip(q.direction);
-      }
+  bool hasEZ = false;
+  for (const auto& b : m.bonds) {
+    if ((b.stereo == 2 || b.stereo == 3) && b.a < n && b.b < n) {
+      hasEZ = true;
+      break;
     }
+  }
+  if (!hasEZ) return out;
+  const int ng = (int)graph.atoms.size();
+  auto flip = [](char d) -> char { return d == '/' ? '\\' : '/'; };
+  struct AdjDir { int to; char dir; };
+  std::vector<int> off(ng + 1, 0);
+  for (const auto& b : graph.bonds) { ++off[b.from + 1]; ++off[b.to + 1]; }
+  for (int i = 0; i < ng; ++i) off[i + 1] += off[i];
+  std::vector<AdjDir> adj(off[ng]);
+  std::vector<int> cur(off.begin(), off.begin() + ng);
+  for (const auto& b : graph.bonds) {
+    const char dFwd = b.direction;
+    const char dRev = dFwd ? flip(dFwd) : 0;
+    adj[cur[b.from]++] = {b.to, dFwd};
+    adj[cur[b.to]++] = {b.from, dRev};
+  }
+  auto going = [&](int x, int y) -> char {
+    for (int idx = off[x]; idx < off[x + 1]; ++idx)
+      if (adj[idx].to == y) return adj[idx].dir;
     return 0;
   };
   for (const auto& b : m.bonds) {
@@ -78,24 +101,28 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
     const int a = std::min(b.a, b.b);
     const int c = std::max(b.a, b.b);
     int L = -1, R = -1;
-    for (int x : around[a])
-      if (x != c && going(x, a) != 0) {
-        L = x;
-        break;
-      }
-    for (int x : around[c])
-      if (x != a && going(c, x) != 0) {
-        R = x;
-        break;
-      }
+    char dLa = 0, dcR = 0;
+    for (int idx = off[a]; idx < off[a + 1]; ++idx) {
+      const int x = adj[idx].to;
+      if (x == c) continue;
+      // Preserve first-match bond semantics of going(x, a)
+      const char d = going(x, a);
+      if (d != 0) { L = x; dLa = d; break; }
+    }
+    for (int idx = off[c]; idx < off[c + 1]; ++idx) {
+      const int x = adj[idx].to;
+      if (x == a) continue;
+      const char d = going(c, x);
+      if (d != 0) { R = x; dcR = d; break; }
+    }
     if (L == -1 || R == -1) throw std::runtime_error("inchi-roundtrip: a double bond's E/Z without marks");
-    const bool cis = going(L, a) != going(c, R);
+    const bool cis = dLa != dcR;
     Stereo0D s;
     s.type = 'b';
     s.central = 0;   // JS: undefined
     s.neighbor = {L, a, c, R};
     s.parity = cis ? "odd" : "even";
-    out.push_back(s);
+    out.push_back(std::move(s));
   }
   return out;
 }
@@ -118,6 +145,7 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
   for (const auto& a : L.input.atoms)
     if (a.isotope) throw std::runtime_error("inchi-roundtrip: isotopes are not ported");
   NormInputMol nin;
+  nin.atoms.reserve(L.input.atoms.size());
   for (const auto& a : L.input.atoms) {
     NormInputAtom x;
     x.z = a.z;
@@ -127,15 +155,22 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
     x.radical = a.radical;
     nin.atoms.push_back(x);
   }
+  nin.bonds.reserve(L.input.bonds.size());
   for (const auto& b : L.input.bonds) nin.bonds.push_back(NormInputBond{b.a, b.b, b.order});
   const NormResult norm = inchiNormalize(nin);
   const std::vector<Stereo0D> stereo0D = stereo0DOf(L.input);
+  const size_t nComps = norm.components.size();
   std::vector<OrderComponent> components;
   std::vector<std::vector<int>> orders;
+  components.reserve(nComps);
+  orders.reserve(nComps);
+  std::vector<int> local;
+  if (!stereo0D.empty()) local.assign(L.input.atoms.size(), -1);
   for (const NormComponent& c : norm.components) {
     // componentView's comp as canonicalNumbering reads it, and an endpoint whose group did not survive
     // (CountTautomerGroups) is an ordinary atom with its own hydrogens
     Comp comp;
+    comp.atoms.reserve(c.comp.atoms.size());
     for (const NormAtomView& v : c.comp.atoms) {
       CompAtom a;
       a.z = v.z;
@@ -153,66 +188,101 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
       }
       a.hTotal = v.totalH;
       a.inpEndpoint = v.endpoint;
-      comp.atoms.push_back(a);
+      comp.atoms.push_back(std::move(a));
     }
+    comp.tgroups.reserve(c.comp.tgroups.size());
     for (const auto& g : c.comp.tgroups) comp.tgroups.push_back(CompTGroup{g.numH, g.numMinus, g.endpoints});
+    comp.removedH.reserve(c.comp.removedH.size());
     for (const auto& h : c.comp.removedH) comp.removedH.push_back(CompRemovedH{h.neighbor, h.origIndex});
     comp.considerTaut = false;   // JS: undefined (componentView never sets it)
     const int n = (int)comp.atoms.size();
-    std::map<int, int> local;
-    for (size_t i = 0; i < c.atoms.size(); ++i) local[c.atoms[i]] = (int)i;
-    // an explicit [H] the library removed is atom atoms.length + k to the stereo
-    for (size_t k = 0; k < c.comp.removedH.size(); ++k) local[c.comp.removedH[k].origIndex] = (int)c.comp.atoms.size() + (int)k;
-    std::vector<Stereo0D> s0s;
-    for (const auto& s0 : stereo0D) {
-      bool all = true;
-      for (int x : s0.neighbor)
-        if (!local.count(x)) all = false;
-      if (!all) continue;
-      if (s0.type == 't' && !local.count(s0.central)) continue;   // a centre in another component
-      Stereo0D s = s0;
-      if (s0.type == 't') s.central = local.at(s0.central);
-      for (auto& x : s.neighbor) x = local.at(x);
-      s0s.push_back(s);
+    auto& s0s = comp.stereo0D.emplace();
+    if (!stereo0D.empty()) {
+      for (size_t i = 0; i < c.atoms.size(); ++i) {
+        const int orig = c.atoms[i];
+        if (orig >= 0) {
+          if (orig >= (int)local.size()) local.resize((size_t)orig + 1, -1);
+          local[orig] = (int)i;
+        }
+      }
+      // an explicit [H] the library removed is atom atoms.length + k to the stereo
+      for (size_t k = 0; k < c.comp.removedH.size(); ++k) {
+        const int orig = c.comp.removedH[k].origIndex;
+        if (orig >= 0) {
+          if (orig >= (int)local.size()) local.resize((size_t)orig + 1, -1);
+          local[orig] = (int)c.comp.atoms.size() + (int)k;
+        }
+      }
+      const int locSz = (int)local.size();
+      s0s.reserve(stereo0D.size());
+      for (const auto& s0 : stereo0D) {
+        bool all = true;
+        for (int x : s0.neighbor)
+          if (x < 0 || x >= locSz || local[x] < 0) { all = false; break; }
+        if (!all) continue;
+        if (s0.type == 't' && (s0.central < 0 || s0.central >= locSz || local[s0.central] < 0)) continue;
+        Stereo0D s = s0;
+        if (s0.type == 't') s.central = local[s0.central];
+        for (auto& x : s.neighbor) x = local[x];
+        s0s.push_back(std::move(s));
+      }
+      for (size_t i = 0; i < c.atoms.size(); ++i) if (c.atoms[i] >= 0) local[c.atoms[i]] = -1;
+      for (size_t k = 0; k < c.comp.removedH.size(); ++k) if (c.comp.removedH[k].origIndex >= 0) local[c.comp.removedH[k].origIndex] = -1;
     }
-    comp.stereo0D = s0s;
     const Numbering can = canonicalNumbering(comp);
     std::vector<int> at(n);
     for (int i = 0; i < n; i += 1) at[can.rank[i] - 1] = i;
     OrderComponent out;
+    out.atoms.reserve(n);
     for (int i : at) out.atoms.push_back(symbolOf(comp.atoms[i].z));
+    out.fixedH.reserve(n);
     for (int i : at) out.fixedH.push_back(comp.atoms[i].endpoint ? 0 : comp.atoms[i].numH);
     out.charge = c.charge;
+    out.stereoBonds.reserve(can.stereoBonds.size());
     for (const auto& b : can.stereoBonds) out.stereoBonds.push_back(OrderBond{b.rankA - 1, b.rankB - 1, b.parity});
+    out.stereoCentres.reserve(can.stereoCentres.size());
     for (const auto& t : can.stereoCentres) out.stereoCentres.push_back(OrderCentre{t.rank - 1, t.parity});
     out.inverted = can.inverted;
     out.compInv2Abs = can.compInv2Abs ? *can.compInv2Abs : 0;
+    out.bonds.reserve((size_t)n + 8);
     for (int i = 0; i < n; i += 1) {
+      const int ri = can.rank[i] - 1;
       for (int j : comp.atoms[i].neighbors) {
-        if (i < j) out.bonds.push_back({can.rank[i] - 1, can.rank[j] - 1});
+        if (i < j) out.bonds.push_back({ri, can.rank[j] - 1});
       }
     }
-    std::vector<int> tg;
-    for (size_t k = 0; k < comp.tgroups.size(); ++k) tg.push_back((int)k);
-    std::stable_sort(tg.begin(), tg.end(), [&](int x, int y) { return can.tgroupRank[x] < can.tgroupRank[y]; });
-    for (int k : tg) {
-      const CompTGroup& g = comp.tgroups[k];
-      OrderGroup og;
-      og.hydrogens = g.numH;
-      og.minus = g.numMinus;
-      for (int e : *g.endpoints) og.endpoints.push_back(can.rank[e] - 1);
-      std::stable_sort(og.endpoints.begin(), og.endpoints.end());
-      out.groups.push_back(og);
+    if (!comp.tgroups.empty()) {
+      std::vector<int> tg(comp.tgroups.size());
+      for (size_t k = 0; k < comp.tgroups.size(); ++k) tg[k] = (int)k;
+      std::stable_sort(tg.begin(), tg.end(), [&](int x, int y) { return can.tgroupRank[x] < can.tgroupRank[y]; });
+      out.groups.reserve(tg.size());
+      for (int k : tg) {
+        const CompTGroup& g = comp.tgroups[k];
+        OrderGroup og;
+        og.hydrogens = g.numH;
+        og.minus = g.numMinus;
+        og.endpoints.reserve(g.endpoints->size());
+        for (int e : *g.endpoints) og.endpoints.push_back(can.rank[e] - 1);
+        std::stable_sort(og.endpoints.begin(), og.endpoints.end());
+        out.groups.push_back(std::move(og));
+      }
     }
-    components.push_back(out);
+    components.push_back(std::move(out));
     std::vector<int> ord;
+    ord.reserve(n);
     for (int i : at) ord.push_back(c.atoms[i]);
-    orders.push_back(ord);
+    orders.push_back(std::move(ord));
   }
   // the library writes components in CompINChI2 order, not in input order
-  const std::vector<int> sorted = orderComponents(components);
-  for (int k : sorted) L.order.insert(L.order.end(), orders[k].begin(), orders[k].end());
-  for (int k : sorted) L.components.push_back(components[k]);
+  if (components.size() == 1) {
+    L.order = std::move(orders[0]);
+    L.components = std::move(components);
+  } else {
+    const std::vector<int> sorted = orderComponents(components);
+    L.components.reserve(sorted.size());
+    for (int k : sorted) L.order.insert(L.order.end(), orders[k].begin(), orders[k].end());
+    for (int k : sorted) L.components.push_back(std::move(components[k]));
+  }
   L.protons = norm.protons;
   return L;
 }
@@ -220,22 +290,51 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
 // inchiLayers' structure as restoreParsed and stereoOfParsed read it (the JS hands them the layers object itself)
 inline Parsed parsedOfLayers(const InchiLayers& L) {
   Parsed p;
+  p.components.reserve(L.components.size());
   for (const auto& c : L.components) {
     ParsedComponent pc;
     pc.atoms = c.atoms;
     pc.hydrogens = 0;   // JS: undefined (restoreParsed reads it only for a component without atoms, which this never is)
     pc.bonds = c.bonds;
     pc.fixedH = c.fixedH;
+    pc.groups.reserve(c.groups.size());
     for (const auto& g : c.groups) pc.groups.push_back(MobileGroup{g.hydrogens, g.minus, g.endpoints});
     pc.charge = c.charge;
     pc.inverted = c.inverted;
+    pc.stereoBonds.reserve(c.stereoBonds.size());
     for (const auto& b : c.stereoBonds) pc.stereoBonds.push_back(ParsedStereoBond{b.a, b.b, b.parity});
+    pc.stereoCentres.reserve(c.stereoCentres.size());
     for (const auto& t : c.stereoCentres) pc.stereoCentres.push_back(ParsedStereoCentre{t.atom, t.parity});
-    p.components.push_back(pc);
+    p.components.push_back(std::move(pc));
   }
   p.protons = L.protons;
   return p;   // layers {} : no /i
 }
+
+namespace roundtrip_detail {
+inline Parsed parsedOfLayersMove(InchiLayers&& L) {
+  Parsed p;
+  p.components.reserve(L.components.size());
+  for (auto& c : L.components) {
+    ParsedComponent pc;
+    pc.atoms = std::move(c.atoms);
+    pc.hydrogens = 0;
+    pc.bonds = std::move(c.bonds);
+    pc.fixedH = std::move(c.fixedH);
+    pc.groups.reserve(c.groups.size());
+    for (auto& g : c.groups) pc.groups.push_back(MobileGroup{g.hydrogens, g.minus, std::move(g.endpoints)});
+    pc.charge = c.charge;
+    pc.inverted = c.inverted;
+    pc.stereoBonds.reserve(c.stereoBonds.size());
+    for (auto& b : c.stereoBonds) pc.stereoBonds.push_back(ParsedStereoBond{b.a, b.b, std::move(b.parity)});
+    pc.stereoCentres.reserve(c.stereoCentres.size());
+    for (auto& t : c.stereoCentres) pc.stereoCentres.push_back(ParsedStereoCentre{t.atom, std::move(t.parity)});
+    p.components.push_back(std::move(pc));
+  }
+  p.protons = L.protons;
+  return p;
+}
+}  // namespace roundtrip_detail
 
 // The round trip's molecule in its own atom order (InChI's canonical numbering), each atom's SMILES atom in `order`
 // (-1 for a hydrogen the round trip adds as an atom), and the BioEmu2 template.
@@ -256,8 +355,9 @@ struct RoundTrip {
 };
 
 inline RoundTrip inchiRoundTrip(const std::string& smiles, const RestoreHooks& hooks = nativeRestoreHooks()) {
-  const InchiLayers layers = inchiLayers(smiles);
-  const Parsed parsed = parsedOfLayers(layers);
+  InchiLayers layers = inchiLayers(smiles);
+  std::vector<int> layerOrder = std::move(layers.order);
+  const Parsed parsed = roundtrip_detail::parsedOfLayersMove(std::move(layers));
   RoundTrip x;
   x.mol = restoreParsed(parsed, hooks);
   const StereoMarks st = stereoOfParsed(parsed);
@@ -265,20 +365,34 @@ inline RoundTrip inchiRoundTrip(const std::string& smiles, const RestoreHooks& h
   x.view = rdkitMoleculeOf(x.mol, &tags, st.doubles);
   const int n = x.view.heavyCount;
   const auto& m = x.view.m;
+  x.atoms.reserve(n);
   for (int i = 0; i < n; i += 1) x.atoms.push_back(RoundTripAtom{m.atoms[i].element, m.atoms[i].charge});
+  x.bonds.reserve(m.bonds.size());
   for (const auto& b : m.bonds)
     if (b.a < n && b.b < n) x.bonds.push_back(RoundTripBond{b.a, b.b, b.aromatic ? 4 : b.type});
-  for (int i = 0; i < n; i += 1) x.order.push_back(i < (int)layers.order.size() ? layers.order[i] : -1);
+  x.order.reserve(n);
+  const int ordSz = (int)layerOrder.size();
+  for (int i = 0; i < n; i += 1) x.order.push_back(i < ordSz ? layerOrder[i] : -1);
   std::vector<int> heavy;
-  for (int i = 0; i < n; i += 1)
-    if (m.atoms[i].element != 1) heavy.push_back(i);
-  std::map<int, int> index;
-  for (size_t k = 0; k < heavy.size(); ++k) index[heavy[k]] = (int)k;
+  heavy.reserve(n);
+  std::vector<int> index(n, -1);
+  for (int i = 0; i < n; i += 1) {
+    if (m.atoms[i].element != 1) {
+      index[i] = (int)heavy.size();
+      heavy.push_back(i);
+    }
+  }
   x.bioemu2.names = bioemu2Names(x.view);
-  for (int i : heavy) x.bioemu2.element.push_back(m.atoms[i].element);
-  for (int i : heavy) x.bioemu2.charge.push_back(m.atoms[i].charge);
+  x.bioemu2.element.reserve(heavy.size());
+  x.bioemu2.charge.reserve(heavy.size());
+  for (int i : heavy) {
+    x.bioemu2.element.push_back(m.atoms[i].element);
+    x.bioemu2.charge.push_back(m.atoms[i].charge);
+  }
+  x.bioemu2.bonds.reserve(x.bonds.size());
   for (const auto& b : x.bonds)
-    if (index.count(b.from) && index.count(b.to)) x.bioemu2.bonds.push_back({index[b.from], index[b.to]});
+    if (b.from >= 0 && b.from < n && b.to >= 0 && b.to < n && index[b.from] >= 0 && index[b.to] >= 0)
+      x.bioemu2.bonds.push_back({index[b.from], index[b.to]});
   return x;
 }
 
