@@ -409,8 +409,8 @@ FOLD
   --frames=<dir>           intermediate results as they land: contacts-00-of-01.u8 after the trunk,
                            frame-SSSS-NNNN.pdb every sampler step
   --inputs-window=128      the atom inputs' attention window, in atoms (biohub's 128); 0 attends densely
-  --save-embeddings        the trunk's pair representation beside the fold
-  --embeddings-only        write the trunk's pair representation and stop (no diffusion)
+  --save-embeddings        the trunk's single inputs and pair representations beside the fold
+  --embeddings-only        write the trunk's single inputs and pair representations and stop (no diffusion)
   --load-pair-embedding=<npy>    skip the language model and trunk and decode this pair representation
 
 OUTPUT (for --out=fold.pdb)
@@ -567,8 +567,11 @@ static fetch::ModelWeights weightsFor(const Run& run, const std::string& port) {
       if (second != own) throw std::runtime_error(port + " takes no --" + second + "=");
       w.dirs.push_back(d);
     }
-    // (ESMFold2 from af3-any-model's checkpoint wants its tower beside it; a float32 export carries it)
-    if (port == "ef2" && w.dirs.size() < 2 && !isFloat32Export(given))
+    // (ESMFold2 from af3-any-model's checkpoint wants its tower beside it; a float32 export carries it,
+    //  and a cold --load-pair-embedding fold skips the language model and trunk)
+    const bool ef2BypassOnly = port == "ef2" && !run.args.option("load-pair-embedding").empty() &&
+                               run.args.option("serve").empty() && run.args.option("batch").empty();
+    if (port == "ef2" && w.dirs.size() < 2 && !isFloat32Export(given) && !ef2BypassOnly)
       throw std::runtime_error("--weights= for ESMFold2 wants its ESM-C tower beside it: --esmc-weights=<dir>");
     return w;
   }
@@ -810,6 +813,26 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   if (!run.args.option("frames").empty())
     throw std::runtime_error("--frames on --batch would stream every line's fold into one folder: put --frames=<dir> on the "
                              "lines it is for, a folder each");
+  bool seenPairPrecision = false;
+  for (const auto& f : run.list) {
+    const std::string n = flagName(f);
+    if (n == "load-pair-embedding" || n == "load-single-embedding") {
+      if (!p.job.count(n)) throw std::runtime_error(f + ": not supported by " + p.port);
+      throw std::runtime_error("--" + n + " on --batch belongs on each line: put it on the lines it is for");
+    }
+    if ((n == "embeddings-only" || n == "pair-precision" || n == "save-embeddings") && !p.job.count(n))
+      throw std::runtime_error(f + ": not supported by " + p.port);
+    if ((n == "embeddings-only" || n == "save-embeddings") && f != "--" + n)
+      throw std::runtime_error(f + ": --" + n + " takes no value");
+    if (n == "pair-precision") {
+      if (seenPairPrecision) throw std::runtime_error("--pair-precision is given twice");
+      seenPairPrecision = true;
+      if (f.size() <= 17 || f[16] != '=') throw std::runtime_error("--pair-precision requires a value");
+      const std::string val = f.substr(17);
+      if (val != "fp32")
+        throw std::runtime_error(f + ": expected --pair-precision=fp32");
+    }
+  }
   std::ifstream file(run.args.option("batch"));
   if (!file) throw std::runtime_error("cannot read " + run.args.option("batch"));
   struct Line { std::string out; std::vector<std::string> feat, job; bool cif = false; int number = 0; };   // (number: its line in the file)
@@ -849,10 +872,16 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     if (p.port == "af2" && Args(l.feat).has("use-dropout") && run.model.find("multimer") != std::string::npos)
       throw std::runtime_error(where + ": --use-dropout is supported only for AF2 monomers");
     for (auto& f : command) if (!lineFlags.count(flagName(f))) l.feat.push_back(f);
-    // --affinity on the command: every line's binder, where the line names none (Boltz-2 screening one target's ligands)
+    // --affinity and per-job embedding flags on the command reach every line that does not override them
     if (!run.args.option("affinity").empty() && !lineFlags.count("affinity"))
       l.job.push_back("--affinity=" + run.args.option("affinity"));
     if (run.args.has("fast-affinity") && !lineFlags.count("fast-affinity")) l.job.push_back("--fast-affinity");
+    if (run.args.has("embeddings-only") && p.job.count("embeddings-only") && !lineFlags.count("embeddings-only"))
+      l.job.push_back("--embeddings-only");
+    if (p.port == "ef2" && run.args.has("save-embeddings") && !lineFlags.count("save-embeddings"))
+      l.job.push_back("--save-embeddings");
+    if (!run.args.option("pair-precision").empty() && p.job.count("pair-precision") && !lineFlags.count("pair-precision"))
+      l.job.push_back("--pair-precision=" + run.args.option("pair-precision"));
     l.cif = normalizedJob(l.feat);
     if (l.cif) checkCifJobFlags(l.feat, l.out, p.port);
     else checkNonCifFlags(l.feat);
@@ -1016,6 +1045,16 @@ static void prepareServeDir(const Run& run, const PortSpec& p) {
   if (!run.args.option("frames").empty())
     throw std::runtime_error("--frames is a job's, not a server's (every job's in one folder would write over each other): "
                              "give it to each job, cf-" + p.port + " --server=<dir> --frames=<dir>");
+  for (const auto& f : run.list) {
+    const std::string n = flagName(f);
+    if (n == "load-pair-embedding" || n == "load-single-embedding" || n == "pair-precision" ||
+        (p.port != "af3" && n == "save-embeddings") || (n == "embeddings-only" && !p.job.count(n))) {
+      if (!p.job.count(n)) throw std::runtime_error(f + ": not supported by " + p.port);
+      throw std::runtime_error("--" + n + " is a job's flag, not a server's: give it to each job with --server=<dir>");
+    }
+    if ((n == "embeddings-only" || n == "save-embeddings") && f != "--" + n)
+      throw std::runtime_error(f + ": --" + n + " takes no value");
+  }
   const std::string dir = run.args.option("serve");
   fetch::makeDirs(dir);
 }
@@ -1176,8 +1215,15 @@ static void manyFoldsChecks(const Run& run) {
 static int manyFolds(Run& run, const PortSpec& p, const std::vector<std::string>& foldArgs,
                      const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("serve").empty()) return serveHere(run, p, without(foldArgs, {"out", "batch"}), extra, fold, argv0);
-  // (--affinity is each job's, never a server's: a batch hands the command's to every line that names none - servedBatch)
-  if (!run.args.option("batch").empty()) return servedBatch(run, p, without(foldArgs, {"out", "batch", "affinity", "fast-affinity"}), extra, fold, argv0);
+  // (--affinity and per-job embedding flags are each job's, never a server's: a batch hands the command's to each line - servedBatch)
+  if (!run.args.option("batch").empty()) {
+    std::set<std::string> jobOnly = {"out", "batch"};
+    for (const char* k : {"affinity", "fast-affinity", "embeddings-only", "pair-precision",
+                          "load-pair-embedding", "load-single-embedding"})
+      if (p.job.count(k)) jobOnly.insert(k);
+    if (p.port == "ef2") jobOnly.insert("save-embeddings");
+    return servedBatch(run, p, without(foldArgs, jobOnly), extra, fold, argv0);
+  }
   return -1;
 }
 
