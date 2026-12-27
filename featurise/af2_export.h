@@ -2061,8 +2061,8 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
           prepBatches(0, (size_t)nBatches, 0);
         std::vector<uint64_t>().swap(blkTieMasks);
 
-        constexpr int DSTRIP_AVX = 32;
-        constexpr int DSTRIP_SCA = 64;
+        static constexpr int DSTRIP_AVX = 32;  // static: GCC 11 and 12 crash on an alignas array that a lambda sizes from a plain local
+        static constexpr int DSTRIP_SCA = 64;
         const int dStrip = useDenseAvx2 ? DSTRIP_AVX : DSTRIP_SCA;
         const int nStrips = (length + dStrip - 1) / dStrip;
         const int* const delRowMapPtr = delUsesKeep ? keep.data() : nullptr;
