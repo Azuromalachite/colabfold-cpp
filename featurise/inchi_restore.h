@@ -1187,6 +1187,14 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
                                  bool mobileH = true) {
   using namespace restore_detail;
   const int n = (int)at.size();
+  for (int i = 0; i < n; i += 1) {
+    if (at[i].valence < 0 || at[i].valence > (int)at[i].neighbor.size() || at[i].valence > (int)at[i].bondType.size()) {
+      throw std::runtime_error("inchi-restore: atom valence exceeds neighbor or bondType size");
+    }
+    for (int nb : at[i].neighbor) {
+      if (nb < 0 || nb >= n) throw std::runtime_error("inchi-restore: neighbor index out of range");
+    }
+  }
   std::vector<ValAt> pVA;
   pVA.reserve(n);
   for (const auto& a : at) {
@@ -1264,6 +1272,7 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
     }
     // JS: `continue` on a metal ChargeStruct skips the endpoint registration below
     if (pVA[i].cnListIndex && CN_LIST()[pVA[i].cnListIndex - 1].bits == -1) continue;
+    if (at[i].endpoint < 0) throw std::runtime_error("inchi-restore: an endpoint of no tautomeric group");
     if (at[i].endpoint) {
       registerG(VT_TGROUP, at[i].endpoint, 0, 0, tautEndpointEdgeCap(at, pVA, i), 0, 0);
     }
@@ -1305,11 +1314,14 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
     int stFlow = 0;
     for (int j = 0; j < at[i].valence; j += 1) {
       const int nb = at[i].neighbor[j];
+      if (nb < 0 || nb >= n) throw std::runtime_error("inchi-restore: neighbor index out of range");
       if (at[i].bondType[j] != BOND_SINGLE && at[i].bondType[j] != BOND_DOUBLE && at[i].bondType[j] != BOND_TRIPLE) {
         at[i].bondType[j] = BOND_SINGLE;
       }
       if (nb > i) {
         const int k = indexOf(at[nb].neighbor, i);
+        if (k < 0 || k >= (int)net.vertices[nb].edges.size())
+          throw std::runtime_error("inchi-restore: asymmetric neighbor list");
         const int flow = at[i].bondType[j] - 1;
         int forbidden = 0;
         if (at[i].bondType[j] == BOND_DOUBLE && includes(at[i].sbOrd, j)) forbidden = EDGE_FORBIDDEN_MASK;
@@ -1321,7 +1333,10 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
         net.vertices[nb].edges[k] = e;
         stFlow += flow;
       } else {
-        stFlow += net.edges[net.vertices[i].edges[j]].flow;
+        const int e = net.vertices[i].edges[j];
+        if (e < 0 || e >= (int)net.edges.size())
+          throw std::runtime_error("inchi-restore: missing reciprocal bond edge");
+        stFlow += net.edges[e].flow;
       }
     }
     net.vertices[i].flow = net.vertices[i].flow0 = stFlow;
@@ -1331,6 +1346,7 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   std::vector<int> tVertex(numTGroups + 1, -1);
   for (auto& g : pTCG) {
     if (!(g.type & VT_TGROUP)) continue;
+    if (g.ordNum <= 0) throw std::runtime_error("inchi-restore: invalid tautomeric group ordinal");
     const int v = newVertex(net, g.type);
     net.vertices[v].cap = net.vertices[v].cap0 = g.stCap;
     g.vertex = v;
@@ -1339,7 +1355,7 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   }
   for (int i = 0; i < n; i += 1) {
     if (!at[i].endpoint) continue;
-    const int vt = at[i].endpoint < (int)tVertex.size() ? tVertex[at[i].endpoint] : -1;
+    const int vt = at[i].endpoint > 0 && at[i].endpoint < (int)tVertex.size() ? tVertex[at[i].endpoint] : -1;
     if (vt < 0) throw std::runtime_error("inchi-restore: an endpoint of no tautomeric group");
     BnsVertex& ve = net.vertices[i];
     ve.type |= VT_ENDPOINT;
@@ -1564,7 +1580,10 @@ inline int countOf(const std::vector<int>& v, int x) { return (int)std::count(v.
 inline std::vector<RestoreAtom> atomsFromComponent(const ParsedComponent& comp) {
   using namespace restore_detail;
   const int n = (int)comp.atoms.size();
+  if ((int)comp.fixedH.size() < n)
+    throw std::runtime_error("inchi-restore: fixedH shorter than atoms");
   std::vector<RestoreAtom> at;
+  at.reserve(n);
   for (int i = 0; i < n; ++i) {
     RestoreAtom a;
     a.z = elementNumber(comp.atoms[i]);
@@ -1573,7 +1592,11 @@ inline std::vector<RestoreAtom> atomsFromComponent(const ParsedComponent& comp) 
     at.push_back(a);
   }
   std::vector<std::pair<int, int>> pairs;
-  for (const auto& p : comp.bonds) pairs.push_back(p.first < p.second ? p : std::make_pair(p.second, p.first));
+  for (const auto& p : comp.bonds) {
+    if (p.first < 0 || p.first >= n || p.second < 0 || p.second >= n || p.first == p.second)
+      throw std::runtime_error("inchi-restore: bond atom index out of range");
+    pairs.push_back(p.first < p.second ? p : std::make_pair(p.second, p.first));
+  }
   std::stable_sort(pairs.begin(), pairs.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
     return x.second != y.second ? x.second < y.second : x.first < y.first;
   });
@@ -1584,10 +1607,16 @@ inline std::vector<RestoreAtom> atomsFromComponent(const ParsedComponent& comp) 
     a.bondType.assign(a.valence, BOND_SINGLE);
     a.chemBondsValence = a.valence;
   }
-  for (size_t gi = 0; gi < comp.groups.size(); ++gi)
-    for (int e : comp.groups[gi].endpoints) at[e].endpoint = (int)gi + 1;
+  for (size_t gi = 0; gi < comp.groups.size(); ++gi) {
+    for (int e : comp.groups[gi].endpoints) {
+      if (e < 0 || e >= n) throw std::runtime_error("inchi-restore: tautomeric group endpoint out of range");
+      at[e].endpoint = (int)gi + 1;
+    }
+  }
   // stereo double bonds (/b): mark both ends, then set the bond types
   for (const auto& sb : comp.stereoBonds) {
+    if (sb.a < 0 || sb.a >= n || sb.b < 0 || sb.b >= n)
+      throw std::runtime_error("inchi-restore: stereo bond atom index out of range");
     const std::vector<int> path = cumulenePath(at, sb.a, sb.b);
     if (path.empty()) continue;
     at[sb.a].sbCount += 1;
