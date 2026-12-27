@@ -2381,7 +2381,9 @@ static BnStruct allocateAndInitBnStruct(Atoms& at, int numAtoms, int nMaxAddAtom
   pBNS->vert.assign(maxVertices, BnsVertex{});
   pBNS->edge.assign(maxEdges, BnsEdge{});
   int numAltp = 0;
-  for (; numAltp < maxAltp && numAltp < BN_MAX_ALTP; numAltp += 1) pBNS->altp.push_back(newAltPath(lenAltPath));
+  const int targetAltp = std::min(maxAltp, BN_MAX_ALTP);
+  pBNS->altp.reserve(targetAltp > 0 ? targetAltp : 0);
+  for (; numAltp < targetAltp; numAltp += 1) pBNS->altp.push_back(newAltPath(lenAltPath));
   pBNS->max_altp = numAltp;
   // vertices: their iedge windows
   pBNS->vert[0].iedge = 0;
@@ -2814,68 +2816,119 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
   auto& SwitchEdge = pBD->SwitchEdge;
   auto& Tree = pBD->Tree;
   auto& ScanQ = pBD->ScanQ;
+  int* basePtr = BasePtr.data();
+  auto* swPtr = SwitchEdge.data();
+  int* treePtr = Tree.data();
+  int* scanQPtr = ScanQ.data();
+  const BnsVertex* verts = pBNS->vert.data();
+  const BnsEdge* edges = pBNS->edge.data();
+  const int* iedges = pBNS->iedgeArr.data();
+  const int numAtoms = pBNS->num_atoms;
+  const int numVerts = pBNS->num_vertices;
+  const int typeTACN = pBNS->type_TACN;
   const bool bRadSearch = (BNS_EF_RAD_SRCH & bChangeFlow) != 0;   // && pBD.RadEndpoints: always an array
   int bRadSrchMode = RAD_SRCH_NORM;
   int bRadSearchPrelim = 0;
   if (bRadSearch) {
     pBD->nNumRadEndpoints = 0;
     bRadSrchMode = pBD->bRadSrchMode;
-    bRadSearchPrelim = (pBNS->type_TACN && bRadSrchMode == RAD_SRCH_NORM) ? 1 : 0;
+    bRadSearchPrelim = (typeTACN && bRadSrchMode == RAD_SRCH_NORM) ? 1 : 0;
   }
-  int ret = 0;
   int k = 0;
   pBD->QSize = 0;
-  ScanQ[0] = Vertex_s;
-  BasePtr[Vertex_t] = Vertex_s;
-  BasePtr[Vertex_s] = BLOSSOM_BASE;
-  Tree[Vertex_s] = TREE_IN_1;
-  auto mark = [&](int x, int m) { if (Tree[x] < m) Tree[x] = m; };
+  scanQPtr[0] = Vertex_s;
+  basePtr[Vertex_t] = Vertex_s;
+  basePtr[Vertex_s] = BLOSSOM_BASE;
+  treePtr[Vertex_s] = TREE_IN_1;
+  auto mark = [&](int x, int m) { if (treePtr[x] < m) treePtr[x] = m; };
+
+  auto processEdge = [&](int u, int& bU, int v, int iuv, int& n) -> int {
+    if (swPtr[u][0] == v && get2ndEdgeVertex(pBNS, swPtr[u]) == u) return 0;
+    if (typeTACN) {
+      if (bIgnoreVertexNonTACNAtom(pBNS, u, v)) return 0;
+      if (bIgnoreVertexNonTACNGroup(pBNS, u, v, SwitchEdge)) return 0;
+    }
+    const int bV = findBase(v, BasePtr);
+    if (bV == NO_VERTEX) {
+      pBD->QSize += 1;
+      scanQPtr[pBD->QSize] = v;
+      mark(v, TREE_IN_1);
+      mark(prim(v), TREE_IN_2);
+      swPtr[v][0] = u;
+      swPtr[v][1] = iuv;
+      basePtr[prim(v)] = v;
+      basePtr[v] = BLOSSOM_BASE;
+      n += 1;
+    } else if (treePtr[prim(v)] >= TREE_IN_2BLOSS
+               && (swPtr[prim(u)][0] != prim(v) || get2ndEdgeVertex(pBNS, swPtr[prim(u)]) != prim(u))
+               && bU != bV
+               && !(typeTACN && bIgnoreVertexNonTACNGroup(pBNS, prim(v), u, SwitchEdge))) {
+      n += 1;
+      const int w = makeBlossom(pBNS, pBD, u, v, iuv, bU, bV);
+      if (IS_BNS_ERROR(w)) return w;
+      bU = w;
+      if (prim(w) == Vertex_t) {
+        int delta = findPathCap(pBNS, SwitchEdge, Vertex_s, Vertex_t, 10000);
+        if (IS_BNS_ERROR(delta)) return delta;
+        if (delta) pBNS->bChangeFlow |= bChangeFlow & BNS_EF_CHNG_FLOW;
+        const int r = pullFlow(pBNS, SwitchEdge, Vertex_s, Vertex_t, delta, 0, bChangeFlow);
+        return IS_BNS_ERROR(r) ? r : delta;
+      }
+    }
+    return 0;
+  };
+
   do {
-    const int u = ScanQ[k];
+    const int u = scanQPtr[k];
     int bU = findBase(u, BasePtr);
-    const int degree = getVertexDegree(pBNS, u);
     int n = 0;
-    for (int i = 0; i < degree; i += 1) {
-      auto vi = getVertexNeighbor(pBNS, u, i);
-      const int v = vi[0], iuv = vi[1];
-      if (v == NO_VERTEX) continue;
-      if (!k && bRadSrchMode == RAD_SRCH_FROM_FICT && v / 2 <= pBNS->num_atoms) continue;
-      if (bRadSearchPrelim && v / 2 > pBNS->num_atoms) continue;
-      if ((SwitchEdge[u][0] != v || get2ndEdgeVertex(pBNS, SwitchEdge[u]) != u)
-          && (ret = rescap(pBNS, u, v, iuv)) > 0) {
-        if (pBNS->type_TACN) {
-          if (bIgnoreVertexNonTACNAtom(pBNS, u, v)) continue;
-          if (bIgnoreVertexNonTACNGroup(pBNS, u, v, SwitchEdge)) continue;
-        }
-        const int bV = findBase(v, BasePtr);
-        if (bV == NO_VERTEX) {
-          pBD->QSize += 1;
-          ScanQ[pBD->QSize] = v;
-          mark(v, TREE_IN_1);
-          mark(prim(v), TREE_IN_2);
-          SwitchEdge[v][0] = u;
-          SwitchEdge[v][1] = iuv;
-          BasePtr[prim(v)] = v;
-          BasePtr[v] = BLOSSOM_BASE;
-          n += 1;
-        } else if (Tree[prim(v)] >= TREE_IN_2BLOSS
-                   && (SwitchEdge[prim(u)][0] != prim(v) || get2ndEdgeVertex(pBNS, SwitchEdge[prim(u)]) != prim(u))
-                   && bU != bV
-                   && !(pBNS->type_TACN && bIgnoreVertexNonTACNGroup(pBNS, prim(v), u, SwitchEdge))) {
-          n += 1;
-          const int w = makeBlossom(pBNS, pBD, u, v, iuv, bU, bV);
-          if (IS_BNS_ERROR(w)) return w;
-          bU = w;
-          if (prim(w) == Vertex_t) {
-            int delta = findPathCap(pBNS, SwitchEdge, Vertex_s, Vertex_t, 10000);
-            if (IS_BNS_ERROR(delta)) return delta;
-            if (delta) pBNS->bChangeFlow |= bChangeFlow & BNS_EF_CHNG_FLOW;
-            ret = pullFlow(pBNS, SwitchEdge, Vertex_s, Vertex_t, delta, 0, bChangeFlow);
-            return IS_BNS_ERROR(ret) ? ret : delta;
+    const int iu = u - 2;
+    if (iu >= 0) {
+      const BnsVertex& vu = verts[iu >> 1];
+      if (vu.st_edge.cap > 0) {
+        // neigh == 0: s/t edge
+        {
+          const int v = u & 1;
+          const int iuv = -(v + 1);
+          const int f = vu.st_edge.flow & EDGE_FLOW_MASK;
+          const int rc = !(v & 1) ? f : (vu.st_edge.cap - f);
+          if (rc > 0) {
+            const int r = processEdge(u, bU, v, iuv, n);
+            if (r != 0) return r;
           }
         }
-      } else if (IS_BNS_ERROR(ret)) {
-        return ret;
+        // neigh >= 1: graph edges
+        const int uBack = u & 1;
+        const int* ieBase = iedges + vu.iedge;
+        const int nAdj = vu.num_adj_edges;
+        for (int j = 0; j < nAdj; j += 1) {
+          const int iedge = ieBase[j];
+          const BnsEdge& e = edges[iedge];
+          if (!(e.cap & EDGE_FLOW_MASK) || e.forbidden) continue;
+          const int f = e.flow & EDGE_FLOW_MASK;
+          const int rc = uBack ? f : (e.cap - f);
+          if (rc <= 0) continue;
+          const int v = (iu ^ (2 * e.neighbor12 + 1)) + 2;
+          if (bRadSearchPrelim && (v >> 1) > numAtoms) continue;
+          const int r = processEdge(u, bU, v, iedge, n);
+          if (r != 0) return r;
+        }
+      }
+    } else {
+      const int uBit = u & 1;
+      const bool skipLow = (!k && bRadSrchMode == RAD_SRCH_FROM_FICT);
+      for (int i = 0; i < numVerts; i += 1) {
+        const StEdge& se = verts[i].st_edge;
+        if (!(se.cap & EDGE_FLOW_ST_MASK)) continue;
+        const int v = 2 * i + 2 + uBit;
+        if (skipLow && (v >> 1) <= numAtoms) continue;
+        if (bRadSearchPrelim && (v >> 1) > numAtoms) continue;
+        const int f = se.flow & EDGE_FLOW_MASK;
+        const int rc = uBit ? f : (se.cap - f);
+        if (rc <= 0) continue;
+        const int iuv = -(v + 1);
+        const int r = processEdge(u, bU, v, iuv, n);
+        if (r != 0) return r;
       }
     }
     if (bRadSearch && !n) {
@@ -7284,16 +7337,13 @@ static int markAltBondsAndTautGroups(Atoms& at, int numAtoms, TGroupInfo* tgi) {
   }
   if ((*pbTautFlags & TG_FLAG_MOVE_POS_CHARGES) && numAtoms > 1) {
     int n = numAtoms / 2;
-    cgi->c_group.emplace();
-    for (int i = 0; i < n; i += 1) cgi->c_group->push_back(CGroup{});
-    cgi->c_candidate.emplace();
-    for (int i = 0; i < numAtoms; i += 1) cgi->c_candidate->push_back(CCandidate{});
+    cgi->c_group.emplace((size_t)n);
+    cgi->c_candidate.emplace((size_t)numAtoms);
     cgi->max_num_c_groups = n;
     cgi->max_num_candidates = numAtoms;
   }
   if (*pbTautFlags & TG_FLAG_TEST_TAUT__SALTS) {
-    sgi->s_candidate.emplace();
-    for (int i = 0; i < numAtoms; i += 1) sgi->s_candidate->push_back(SCandidate{});
+    sgi->s_candidate.emplace((size_t)numAtoms);
     sgi->max_num_candidates = numAtoms;
   }
   tgi->tGroupNumber = std::vector<int>(2 * numAtoms + 1, 0);
@@ -7859,7 +7909,7 @@ static Atoms inpAtomsFrom(const std::vector<NormInpAtom>& atoms) {
   out.reserve(atoms.size());
   for (size_t i = 0; i < atoms.size(); i += 1) {
     const auto& s = atoms[i];
-    InpAtom a;
+    InpAtom& a = out.emplace_back();
     a.elname = !s.elname.empty() ? s.elname : elementSymbolOf(s.z);
     a.el_number = s.z ? s.z : getPeriodicTableNumber(a.elname);
     a.valence = (int)s.neighbors.size();
@@ -7875,20 +7925,19 @@ static Atoms inpAtomsFrom(const std::vector<NormInpAtom>& atoms) {
     a.charge = s.charge;
     a.radical = s.radical;
     a.orig_at_number = (int)i + 1;
-    out.push_back(a);
   }
   return out;
 }
 
 static NormResult inchiNormalizeInp(const std::vector<NormInpAtom>& atoms) {
-  NormStructure s = normalizeStructure(inpAtomsFrom(atoms));
+  NormStructure s = normalizeStructureMove(inpAtomsFrom(atoms));
   return collect(s.comps, s.protons);
 }
 
 static NormComponentResult inchiNormalizeComponent(const std::vector<NormInpAtom>& atoms, int bTautFlagsDone) {
   Atoms inp = inpAtomsFrom(atoms);
   for (auto& a : inp) a.component = 1;
-  NormRun r = normalizeComponentAtoms(inp, STD_TAUT_FLAGS, bTautFlagsDone);
+  NormRun r = normalizeComponentAtomsMove(std::move(inp), STD_TAUT_FLAGS, bTautFlagsDone);
   NormComponentResult out;
   out.comp = componentView(r);
   out.protons = r.tgi.tni.nNumRemovedProtons;
