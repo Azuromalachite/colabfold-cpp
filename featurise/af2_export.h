@@ -2171,6 +2171,7 @@ inline Af2Export exportAf2(const Args& args) {
   }
   const auto specs = af2TemplateSpecs(args);
   const auto searchChains = splitNonEmpty(args.option("template-search-chains"), ',');
+  for (const auto& c : searchChains) (void)templateQueryChain(c);      // (a bad index refused before anything is searched)
   if (!jobTemplates.empty() && (!specs.empty() || !searchChains.empty()))
     throw std::runtime_error("the job carries its templates; --template and --template-search-chains would add others");
   std::string a3mPath = args.option("a3m");

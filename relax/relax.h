@@ -244,7 +244,8 @@ inline Structure readPdb(const std::string& text) {
         if (l.size() < 54) fail("a short ATOM record: " + l);
         Atom a; a.name = trim(l.substr(12, 4));
         for (int k = 0; k < 3; k++) a.x[k] = parseFiniteNumber(l.substr(30 + 8 * k, 8), "PDB coordinate") * 0.1;
-        a.bfactor = l.size() >= 66 ? std::atof(l.substr(60, 6).c_str()) : 0;
+        const std::string bRaw = l.size() >= 66 ? trim(l.substr(60, 6)) : "";
+        a.bfactor = bRaw.empty() ? 0.0 : parseFiniteNumber(bRaw, "PDB B-factor");
         a.element = l.size() >= 78 ? trim(l.substr(76, 2)) : "";
         if (a.element.empty()) { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element = std::string(1, c); break; } }
         const std::string chain = l.substr(21, 1), rid = l.substr(22, 5), rname = trim(l.substr(17, 3));

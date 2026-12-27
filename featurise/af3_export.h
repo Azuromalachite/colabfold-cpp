@@ -472,6 +472,18 @@ inline void clearUnknownMsa(Batch& b, const std::vector<int>& masked) {
   }
 }
 
+// --template-search-chains=<fold chain>,...: each index checked (exportAf3 asks before anything is searched)
+inline std::vector<int> templateSearchChains(const Args& args) {
+  std::vector<int> chains;
+  for (auto& c : splitNonEmpty(args.option("template-search-chains"), ',')) {
+    const double raw = jsNumberOf(c);
+    if (!jsIsInteger(raw) || raw < 0 || raw >= INT32_MAX)
+      throw std::runtime_error("--template-search-chains: invalid chain index \"" + c + "\"");
+    chains.push_back((int)raw);
+  }
+  return chains;
+}
+
 inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
                          const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found,
                          bool msaMode = false, std::vector<PrebuiltTemplatePart>* prebuiltJobParts = nullptr) {
@@ -670,17 +682,13 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   }
   // --template-search-chains: the page's "from the MSA search" - each listed chain's BEST hit, every chain's in ONE slot as AF3
   // packs a chain's first template (web/af3-model.js packTemplateSlots; a slot a chain refused six copies of a homomer)
-  auto searchChains = splitNonEmpty(args.option("template-search-chains"), ',');
+  const std::vector<int> searchChains = templateSearchChains(args);
   if (!searchChains.empty()) {
     if (!found.searched) throw std::runtime_error("--template-search-chains needs --search: the hits come from that search");
     std::map<int, std::vector<search::Hit>> byChain;
     for (auto& [at, hits] : found.hits) byChain[at < (int)found.proteinAt.size() ? found.proteinAt[at] : at] = hits;
     std::vector<TemplatePart> parts;
-    for (auto& c : searchChains) {
-      const double rawChain = jsNumberOf(c);
-      if (!jsIsInteger(rawChain) || rawChain < 0 || rawChain >= INT32_MAX)
-        throw std::runtime_error("--template-search-chains: invalid chain index \"" + c + "\"");
-      const int chain = (int)rawChain;
+    for (int chain : searchChains) {
       auto it = byChain.find(chain);
       if (it == byChain.end() || it->second.empty()) throw std::runtime_error("the search found no template for chain " + std::to_string(chain + 1));
       const search::Hit& best = it->second[0];
@@ -1691,6 +1699,7 @@ inline Af3Export exportAf3(const Args& args) {
   }
   // --search: the protein chains' alignments from the ColabFold MMseqs2 server, the page's client and merge
   SearchState found;
+  (void)templateSearchChains(args);
   if (args.has("search") || args.has("search-templates")) {
     if (alignment.present) throw std::runtime_error("--search and an alignment both name the MSA");
     std::vector<std::string> proteins;

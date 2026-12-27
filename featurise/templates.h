@@ -651,6 +651,40 @@ inline double parseFloat(std::string_view sv) {
   }
   return jsParseFloat(std::string(sv));
 }
+// An optional mmCIF float: empty, "." and "?" are missing (NaN), and so is a written nan or inf, which holds no position. The
+// dictionary's own form is read whole: digits, a standard uncertainty in brackets, an exponent - 1.23(4)e2. Anything else throws.
+inline double parseCifOptionalDouble(std::string_view sv, const char* what) {
+  sv = trimView(sv);
+  if (sv.empty() || sv == "?" || sv == ".") return std::numeric_limits<double>::quiet_NaN();
+  double fast = 0.0;
+  if (tryParseFixedDouble(sv, fast)) return fast;
+  const size_t n = sv.size();
+  std::string num;
+  num.reserve(n);
+  size_t i = 0;
+  auto digits = [&] { size_t k = 0; for (; i < n && sv[i] >= '0' && sv[i] <= '9'; ++i, ++k) num += sv[i]; return k; };
+  if (sv[0] == '+' || sv[0] == '-') num += sv[i++];
+  const size_t body = i;
+  size_t seen = digits();
+  if (i < n && sv[i] == '.') { num += sv[i++]; seen += digits(); }
+  bool ok = seen > 0;
+  if (ok && i < n && sv[i] == '(') {
+    size_t k = i + 1;
+    while (k < n && sv[k] >= '0' && sv[k] <= '9') ++k;
+    ok = k > i + 1 && k < n && sv[k] == ')';
+    i = k + 1;
+  }
+  if (ok && i < n && (sv[i] == 'e' || sv[i] == 'E')) {
+    num += sv[i++];
+    if (i < n && (sv[i] == '+' || sv[i] == '-')) num += sv[i++];
+    ok = digits() > 0;
+  }
+  if (ok && i == n) return std::strtod(num.c_str(), nullptr);
+  std::string word(sv.substr(body));
+  for (char& c : word) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+  if (word == "nan" || word == "inf" || word == "infinity") return std::numeric_limits<double>::quiet_NaN();
+  throw std::runtime_error(std::string("mmCIF has invalid ") + what + ": \"" + std::string(sv) + "\"");
+}
 // Fast zero-alloc jsNumberOf matching JS Number(text) semantics (blank -> 0, exact fallback for hex/exp/etc.).
 inline double parseNumberView(std::string_view sv) {
   sv = trimView(sv);
@@ -910,10 +944,10 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
         a.key.reserve(1 + lch.size() + 1 + label.size());
         a.key.push_back('L'); a.key.append(lch); a.key.push_back('\0'); a.key.append(label);
       }
-      a.x = cif_detail::parseFloat(pick(cX, "?"));
-      a.y = cif_detail::parseFloat(pick(cY, "?"));
-      a.z = cif_detail::parseFloat(pick(cZ, "?"));
-      double occ = cif_detail::parseFloat(pick(cOcc, "1"));
+      a.x = cif_detail::parseCifOptionalDouble(pick(cX, "?"), "Cartn_x");
+      a.y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
+      a.z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
+      double occ = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
       a.occupancy = std::isnan(occ) || occ == 0 ? 0 : occ;
       atoms.push_back(std::move(a));
     }
@@ -1361,9 +1395,9 @@ inline TemplateStructure residuesFromCifWithIndex(
         // atom present and occupancy is only recorded beside it (structure.py to_res_arrays). Occupancy only chooses between
         // alternate locations below. colabfold-cpp#3: a template whose atoms were all 0.00 aborted the whole job.)
         // A present atom needs three coordinates that stay finite in the float template slot.
-        const double x = cif_detail::parseFloat(pick(cX, "?"));
-        const double y = cif_detail::parseFloat(pick(cY, "?"));
-        const double z = cif_detail::parseFloat(pick(cZ, "?"));
+        const double x = cif_detail::parseCifOptionalDouble(pick(cX, "?"), "Cartn_x");
+        const double y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
+        const double z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
             !std::isfinite((float)x) || !std::isfinite((float)y) || !std::isfinite((float)z))
           continue;
@@ -1381,7 +1415,7 @@ inline TemplateStructure residuesFromCifWithIndex(
         double occ = 0.0;
         if (!altLoc.empty()) {
           anyAltLoc = true;
-          const double rawOcc = cif_detail::parseFloat(pick(cOcc, "1"));
+          const double rawOcc = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
           occ = std::isnan(rawOcc) || rawOcc == 0 ? 0 : rawOcc;
         }
         atoms.push_back({pick(cAuthAtom, pick(cLabelAtom, "")), altLoc, comp, lch, pick(cEntity, ""),
