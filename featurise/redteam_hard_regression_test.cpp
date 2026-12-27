@@ -379,7 +379,9 @@ static void testAdversarialRejections(const TempDir& tmp, const std::string& ccd
       {"bad_bond_res", R"({"name":"b","sequences":[{"protein":{"id":"A","sequence":"ACDE"}}],"bondedAtomPairs":[[["A",99,"SG"],["A",1,"CA"]]]})"},
       {"bad_smiles", R"({"name":"s","sequences":[{"protein":{"id":"A","sequence":"ACDE"}},{"ligand":{"id":"B","smiles":"C(((("}}]})"},
       {"bad_contact_neg", R"({"name":"c","sequences":[{"protein":{"id":"A","sequence":"ACDE"}}],"constraints":[{"contact":{"token1":["A",1],"token2":["A",3],"maxDistance":-1}}]})"},
+#if !LF_BOLTZ2_FORCE
       {"bad_contact_force", R"({"name":"f","sequences":[{"protein":{"id":"A","sequence":"ACDE"}}],"constraints":[{"contact":{"token1":["A",1],"token2":["A",3],"maxDistance":5.0,"force":true}}]})"},
+#endif
       {"af2_ligand_refused", R"({"name":"l","sequences":[{"protein":{"id":"A","sequence":"ACDE"}},{"ligand":{"id":"B","ccdCodes":["EOH"]}}]})"},
   };
 
@@ -395,6 +397,25 @@ static void testAdversarialRejections(const TempDir& tmp, const std::string& ccd
       });
     }
   }
+
+#if LF_BOLTZ2_FORCE
+  // With boltz2's sampler steering compiled in, that same row is honoured for boltz2 and still refused for chai1,
+  // which conditions its trunk on a constraint and has no steering of its own.
+  {
+    const std::string p = tmp.write("force_contact.json",
+        R"({"name":"f","sequences":[{"protein":{"id":"A","sequence":"ACDE"}}],"constraints":[{"contact":{"token1":["A",1],"token2":["A",3],"maxDistance":5.0,"force":true}}]})");
+    bool threw = false;
+    try {
+      (void)exportAf3(Args(Flags{"--job=" + p, ccdFlag, "--family=boltz2", "--no-weights"}));
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check(!threw, "af3_contact_force: boltz2 takes a forced constraint when LF_BOLTZ2_FORCE is on");
+    expectThrow("chai1_contact_force", [&] {
+      (void)exportAf3(Args(Flags{"--job=" + p, ccdFlag, "--family=chai1", "--no-weights"}));
+    });
+  }
+#endif
 
   // Malformed JSON syntax
   expectThrow("json_unclosed", [] { (void)parseJson("{\"a\":[1,2,"); });

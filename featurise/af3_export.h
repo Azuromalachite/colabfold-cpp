@@ -2439,6 +2439,9 @@ inline Af3Export exportAf3(const Args& args) {
       std::vector<int> classes;
       boltz2ConstraintFeatures(t, request.constraints, classes, batch.contactThreshold);
       batch.contactConditioning.assign(classes.begin(), classes.end());
+      // ...and the forced rows for the sampler, beside the conditioning every row writes (empty without `force`)
+      boltz2ForcePairs(t, request.constraints, batch.forcePairs, batch.forcePairThreshold, batch.forcePairGroup,
+                       batch.forcePairNegation);
     } else {
       chai1ConstraintFeatures(t, request.constraints, batch.tokenDistanceRestraint, batch.tokenPairPocketRestraint);
     }

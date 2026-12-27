@@ -172,6 +172,9 @@ struct Batch {
   // a job's pocket and contact constraints (constraints.h), empty when it has none: boltz2's contact conditioning
   // (classes, as floats) and threshold, chai-1's two distance restraints (-1 where none); each tokens x tokens
   std::vector<float> contactConditioning, contactThreshold, tokenDistanceRestraint, tokenPairPocketRestraint;
+  // boltz2's forced constraints for the sampler's guidance step (constraints.h boltz2ForcePairs): token pairs, the
+  // bound, the constraint each pair came from, and whether the bound is a floor. Empty unless a row carries `force`.
+  std::vector<float> forcePairs, forcePairThreshold, forcePairGroup, forcePairNegation;
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;
   std::vector<int> residueOfToken; std::vector<float> chainOfResidue;

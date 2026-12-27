@@ -415,6 +415,10 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   if (!b.contactConditioning.empty()) {
     e.t(p + "contactConditioning", b.contactConditioning); e.t(p + "contactThreshold", b.contactThreshold);
   }
+  if (!b.forcePairs.empty()) {
+    e.t(p + "forcePairs", b.forcePairs); e.t(p + "forcePairThreshold", b.forcePairThreshold);
+    e.t(p + "forcePairGroup", b.forcePairGroup); e.t(p + "forcePairNegation", b.forcePairNegation);
+  }
   if (!b.contactState.empty()) e.t(p + "contactState", b.contactState);
   if (!b.tokenDistanceRestraint.empty()) {
     e.t(p + "tokenDistanceRestraint", b.tokenDistanceRestraint);
@@ -508,6 +512,10 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   if (!b.declaredBondMatrix.empty()) e.t(p + "declaredBondMatrix", std::move(b.declaredBondMatrix));
   if (!b.contactConditioning.empty()) {
     e.t(p + "contactConditioning", std::move(b.contactConditioning)); e.t(p + "contactThreshold", std::move(b.contactThreshold));
+  }
+  if (!b.forcePairs.empty()) {
+    e.t(p + "forcePairs", std::move(b.forcePairs)); e.t(p + "forcePairThreshold", std::move(b.forcePairThreshold));
+    e.t(p + "forcePairGroup", std::move(b.forcePairGroup)); e.t(p + "forcePairNegation", std::move(b.forcePairNegation));
   }
   if (!b.contactState.empty()) e.t(p + "contactState", std::move(b.contactState));
   if (!b.tokenDistanceRestraint.empty()) {

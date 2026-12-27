@@ -141,6 +141,8 @@ struct Entity {
   std::vector<Modification> modifications;
   std::vector<std::string> ids;
   bool hasInlineMsa = false;
+  // a pocket or contact row's `force` (boltz2's sampler steering), carried to the resolved Constraint below
+  bool force = false;
   OptText unpairedMsa, pairedMsa;
   std::optional<EntityTemplate> templ;
   std::optional<ProteinContext> proteinContext;
@@ -569,6 +571,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
     if (e.type == "pocket") {
       if (auto p = parsePocket(e.value)) {
         Constraint c; c.kind = Constraint::Pocket; c.binder = letterAsym(p->binder); c.maxDistance = p->maxDistance;
+        c.force = e.force;
         for (auto& end : p->contacts) c.contacts.push_back(resolved(end));
         x.constraints.push_back(c);
       }
@@ -576,6 +579,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
       if (auto r = parseContact(e.value)) {
         Constraint c; c.kind = Constraint::Contact; c.token1 = resolved(r->token1); c.token2 = resolved(r->token2);
         c.maxDistance = r->maxDistance;
+        c.force = e.force;
         x.constraints.push_back(c);
       }
     }
@@ -1162,9 +1166,18 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
       const Json* d = body.get("maxDistance");
       if (Json::absent(d) || !d->isNumber() || !std::isfinite(d->n) || !(d->n > 0) || d->n > (double)FLT_MAX)
         refuse(where + ": maxDistance must be a positive finite number of Angstrom");
-      if (const Json* f = body.get("force"); !Json::absent(f) && f->kind == Json::Bool && f->b)
+      bool forced = false;
+      if (const Json* f = body.get("force"); !Json::absent(f) && f->kind == Json::Bool && f->b) {
+#if LF_BOLTZ2_FORCE
+        // boltz2 steers its sampler toward a forced constraint as well as conditioning its trunk on it. Whether this
+        // model can honour it is settled later, with the family known (constraints.h checkConstraints).
+        forced = true;
+#else
         refuse(where + ": force (steering the sampler toward the constraint) is not implemented here");
+#endif
+      }
       Entity c;
+      c.force = forced;
       if (kind == "pocket") {
         int binder = asymOfChain(body.get("binder"), where);
         const Json* contacts = body.get("contacts");

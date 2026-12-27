@@ -119,7 +119,15 @@ struct Constraint {
   int binder = -1; std::vector<ResolvedEnd> contacts;       // a pocket
   ResolvedEnd token1{}, token2{};                           // a contact
   double maxDistance = DEFAULT_CONSTRAINT_DISTANCE;
+  // the job's `force`: boltz2 steers its sampler toward this constraint as well as conditioning its trunk on it
+  // (LF_BOLTZ2_FORCE below; a job asking for it is refused where the feature is compiled out, as it was)
+  bool force = false;
 };
+
+// boltz2's `force`, compiled out until it is scored: 0 refuses a job that asks for it, as before.
+#ifndef LF_BOLTZ2_FORCE
+#define LF_BOLTZ2_FORCE 0
+#endif
 
 // ---------------------------------------------------------------- shared/af3/featurise/constraints.js
 inline const int CC_UNSPECIFIED = 0, CC_UNSELECTED = 1, CC_POCKET_BINDER = 2, CC_BINDER_POCKET = 3, CC_CONTACT = 4;
@@ -130,17 +138,20 @@ struct ConstraintTokens {
   std::vector<int> asym, residue;                 // asym from 0, -1 for a token with no atom
   std::vector<std::string> ligandAtom;            // Boltz-2 has one token per ligand atom
   std::vector<std::string> chains, chainKinds;    // the polymer chains' sequences and kinds
+  std::vector<std::vector<int>> atomSlots;        // each token's real atoms, as dense slots (boltz2ForcePairs)
 };
 template <class Batch> inline ConstraintTokens constraintTokens(const Batch& batch) {
   ConstraintTokens t;
   t.tokens = batch.tokens; t.polymerChains = (int)batch.chains.size();
   t.chains = batch.chains; t.chainKinds = batch.chainKinds; t.residue = batch.residueIndex;
   t.asym.assign(t.tokens, -1);
+  t.atomSlots.assign(t.tokens, {});
   for (int i = 0; i < t.tokens; ++i) {
     for (int slot = 0; slot < batch.dense; ++slot) {
       if (batch.refMask[(size_t)i * batch.dense + slot] == 0) continue;
-      t.asym[i] = batch.asymId[i] - 1;
-      break;
+      if (t.asym[i] < 0) t.asym[i] = batch.asymId[i] - 1;
+      // (every real atom, as genuine Boltz-2's constraint features take a token's atom_idx .. atom_idx + atom_num)
+      t.atomSlots[i].push_back(i * batch.dense + slot);
     }
   }
   // Decoding the four model characters can collapse distinct CCD atom IDs.
@@ -198,6 +209,50 @@ inline void boltz2ConstraintFeatures(const ConstraintTokens& t, const std::vecto
   for (int c : classes) if (c != CC_UNSELECTED) { all = false; break; }
   if (all) std::fill(classes.begin(), classes.end(), CC_UNSPECIFIED);
 }
+
+// The forced constraints as genuine Boltz-2 builds them (boltz/data/feature/featurizerv2.py
+// process_contact_feature_constraints), beside the conditioning tables above, which a forced row still writes exactly
+// as an unforced one does. Empty unless a row carries `force`, so a job without one exports nothing new.
+//
+// 🔴 ONE ROW IS NOT ONE PAIR. Boltz takes the CARTESIAN PRODUCT of the two tokens' atoms - torch.cartesian_prod over
+// atom_idx .. atom_idx + atom_num of each - and puts the whole product in ONE union group. With the group's softmax
+// that asks for the two residues' CLOSEST atoms to come within the bound, not for any particular pair of atoms. A
+// contact between a 9-atom and a 6-atom residue is therefore 54 rows here, exactly as Boltz's featuriser emits.
+//
+//   pairs      two atom slots a pair, two entries a pair (Boltz's contact_pair_index)
+//   threshold  the row's maxDistance, repeated over the product (contact_thresholds)
+//   group      one group a constraint row (contact_union_index)
+//   negation   1 on every forced pair, as Boltz sets it (contact_negation_mask = torch.ones). Measured against
+//              Boltz 2.2.1: a pair with this FALSE is pushed apart until it clears the threshold, and one with it
+//              TRUE is pulled together until it is within it - so a job's maxDistance is the true one, however the
+//              name reads.
+inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constraint>& cs,
+                             std::vector<float>& pairs, std::vector<float>& threshold,
+                             std::vector<float>& group, std::vector<float>& negation) {
+  pairs.clear(); threshold.clear(); group.clear(); negation.clear();
+  int unionIndex = 0;
+  // one row's whole atom product, in one group, as Boltz's cartesian_prod emits it (token1's atoms outermost)
+  auto product = [&](int i, int j, double d) {
+    for (int a : t.atomSlots[i])
+      for (int b : t.atomSlots[j]) {
+        pairs.push_back((float)a); pairs.push_back((float)b);
+        threshold.push_back((float)d); group.push_back((float)unionIndex); negation.push_back(1.f);
+      }
+    ++unionIndex;
+  };
+  for (size_t k = 0; k < cs.size(); ++k) {
+    if (!cs[k].force) continue;
+    const std::string where = "constraints[" + std::to_string(k) + "]";
+    if (cs[k].kind == Constraint::Pocket)
+      // (Boltz groups a pocket its own way, which has not been held to its featuriser here yet)
+      throw std::runtime_error(where + ": force on a pocket is not implemented yet; force a contact row instead");
+    const int i = boltzTokens(t, cs[k].token1, where + " token1")[0];
+    const int j = boltzTokens(t, cs[k].token2, where + " token2")[0];
+    if (t.atomSlots[i].empty() || t.atomSlots[j].empty())
+      throw std::runtime_error(where + ": a forced contact names a token with no atom");
+    product(i, j, cs[k].maxDistance);
+  }
+}
 // chai-1's TokenDistanceRestraint and TokenPairPocketRestraint, n x n, -1 where none
 inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
                                     std::vector<float>& contact, std::vector<float>& pocket) {
@@ -245,6 +300,9 @@ inline void checkConstraints(const std::vector<Constraint>& cs, const std::strin
       throw std::runtime_error("constraints[" + std::to_string(k) + "]: maxDistance must be a positive number of Angstrom");
     if (cs[k].kind == Constraint::Pocket && cs[k].contacts.empty())
       throw std::runtime_error("constraints[" + std::to_string(k) + "]: a pocket needs at least one contact residue");
+    if (cs[k].force && family != "boltz2")
+      throw std::runtime_error("constraints[" + std::to_string(k) + "]: force steers boltz2's own sampler; " + model
+                               + " conditions its trunk on the constraint and takes no force");
   }
 }
 
