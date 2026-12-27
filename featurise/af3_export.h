@@ -344,7 +344,9 @@ struct ComponentSource {
     auto it = user.find(upper(code));
     if (it != user.end()) return it->second;
     if (const std::string* block = crosslinkerComponent(code)) return parseCcdComponent(*block, annotated);   // crosslinks.h
-    Component c = parseCcdComponent(file.empty() ? ccdText(code) : ccdFileText(file, code), annotated);
+    Component c = file.empty()
+        ? ccdCachedComponent(code, annotated)
+        : ccdFileComponent(file, code, annotated);
     return rdkitBonds ? chem::rdkitAromatic(c) : c;
   }
 };

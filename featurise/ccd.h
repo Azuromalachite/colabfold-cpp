@@ -4,6 +4,7 @@
 // fetches it, into a cache (--ccd-dir=<dir>, default ~/.cache/localfold/ccd) - or, given a local CCD file
 // (--ccd=<components.cif[.gz]>, wwPDB's whole dictionary; `fetch-weights ccd` downloads it), read from that alone.
 #pragma once
+#include <algorithm>
 #include <cerrno>
 #include <cfloat>
 #include <climits>
@@ -12,22 +13,45 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <array>
 #include <charconv>
 #include <deque>
+#include <list>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <vector>
+
+#ifndef LF_CCD_AVX2
+#  if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#    define LF_CCD_AVX2 1
+#  else
+#    define LF_CCD_AVX2 0
+#  endif
+#endif
+#if LF_CCD_AVX2
+#  include <immintrin.h>
+#endif
+
+#ifndef LF_CCD_CACHE
+#  define LF_CCD_CACHE 1
+#endif
+#ifndef LF_CCD_CACHE_MAX_ENTRIES
+#  define LF_CCD_CACHE_MAX_ENTRIES 1024
+#endif
 
 #include "jsnum.h"
 #include "tables.h"
@@ -280,7 +304,7 @@ inline int ccdParseGraphCharge(std::string_view q) {
   if (!ccdParseStrictDouble(q, v) || std::fabs(v) > 100) return 0;
   return (int)std::trunc(v);
 }
-inline CifLoopView loopViewOf(const std::string& text, std::string_view prefix) {
+inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
   CifLoopView loop;
   std::vector<std::pair<std::string_view, size_t>> single;
   size_t curRowFields = 0;
@@ -691,7 +715,7 @@ struct ChemCompMeta {
   std::string code, parent, type, oneLetter;
   bool glycan = false;
 };
-inline ChemCompMeta scanChemCompMeta(const std::string& text) {
+inline ChemCompMeta scanChemCompMeta(std::string_view text) {
   ChemCompMeta meta;
   bool haveId = false, haveParent = false, haveType = false, haveLetter = false;
   auto checkGlycan = [&](std::string_view tv) {
@@ -835,8 +859,8 @@ inline ChemCompMeta scanChemCompMeta(const std::string& text) {
 }
 
 enum class CcdCoordinates { CentredRounded, RawIdeal };
-inline Component parseCcdComponent(const std::string& text, bool annotated = false,
-                                   CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
+inline Component parseCcdComponentView(std::string_view text, bool annotated = false,
+                                       CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
   ChemCompMeta meta = scanChemCompMeta(text);
   CifLoopView bondLoop;
   bool haveBondLoop = false;
@@ -1069,6 +1093,10 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
   c.glycan = meta.glycan;
   return c;
 }
+inline Component parseCcdComponent(const std::string& text, bool annotated = false,
+                                   CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
+  return parseCcdComponentView(text, annotated, coordinates);
+}
 
 // several bonded components as ONE ligand chain (a glycan), one residue each
 inline Component ligandChain(const std::vector<Component>& components) {
@@ -1256,101 +1284,694 @@ inline std::string ccdText(const std::string& code, bool fetch = true) {
 // first use and kept for the process (a resident server reads it once). A code it lacks is refused: a run that names
 // a dictionary folds from that dictionary, never from the network behind it, and its blocks never enter the cache
 // above, so a custom dictionary cannot leak into a later run without it.
-struct CcdFile {
-  const char* data = nullptr; size_t size = 0;
-  std::string inflated;                              // (a .gz's text)
-  std::unordered_map<std::string, std::pair<size_t, size_t>> at;   // code -> [start, end) of its block
+struct CcdFileIdentity {
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  int64_t mtimeSec = 0;
+  int64_t mtimeNsec = 0;
+  int64_t ctimeSec = 0;
+  int64_t ctimeNsec = 0;
+  uint64_t stSize = 0;
+
+  static CcdFileIdentity fromStat(const struct stat& st) {
+    CcdFileIdentity id;
+    id.dev = (uint64_t)st.st_dev;
+    id.ino = (uint64_t)st.st_ino;
+#ifdef __APPLE__
+    id.mtimeSec = (int64_t)st.st_mtimespec.tv_sec;
+    id.mtimeNsec = (int64_t)st.st_mtimespec.tv_nsec;
+    id.ctimeSec = (int64_t)st.st_ctimespec.tv_sec;
+    id.ctimeNsec = (int64_t)st.st_ctimespec.tv_nsec;
+#else
+    id.mtimeSec = (int64_t)st.st_mtim.tv_sec;
+    id.mtimeNsec = (int64_t)st.st_mtim.tv_nsec;
+    id.ctimeSec = (int64_t)st.st_ctim.tv_sec;
+    id.ctimeNsec = (int64_t)st.st_ctim.tv_nsec;
+#endif
+    id.stSize = (uint64_t)st.st_size;
+    return id;
+  }
+
+  bool operator==(const CcdFileIdentity& o) const {
+    return dev == o.dev && ino == o.ino && mtimeSec == o.mtimeSec && mtimeNsec == o.mtimeNsec &&
+           ctimeSec == o.ctimeSec && ctimeNsec == o.ctimeNsec && stSize == o.stSize;
+  }
+  bool operator<(const CcdFileIdentity& o) const {
+    if (dev != o.dev) return dev < o.dev;
+    if (ino != o.ino) return ino < o.ino;
+    if (mtimeSec != o.mtimeSec) return mtimeSec < o.mtimeSec;
+    if (mtimeNsec != o.mtimeNsec) return mtimeNsec < o.mtimeNsec;
+    if (ctimeSec != o.ctimeSec) return ctimeSec < o.ctimeSec;
+    if (ctimeNsec != o.ctimeNsec) return ctimeNsec < o.ctimeNsec;
+    return stSize < o.stSize;
+  }
 };
+
+struct CcdIndexEntry {
+  uint64_t start = 0;      // byte offset of "data_..." in buffer
+  uint64_t end = 0;        // exclusive byte offset of block end (0 == empty slot)
+  uint64_t inlineKey = 0;  // first <= 8 bytes of code packed little-endian (0-padded)
+  uint32_t nameLen = 0;    // exact length if < UINT32_MAX; UINT32_MAX sentinel recomputes length
+  uint32_t hash = 0;       // mixed 32-bit hash of code
+};
+
+struct CcdBlockIndex {
+  std::vector<CcdIndexEntry> slots;
+  size_t count = 0;
+
+  static uint64_t packInlineKey(const char* p, size_t n) {
+    uint64_t k = 0;
+    const size_t m = n < 8 ? n : 8;
+    if (m > 0) std::memcpy(&k, p, m);
+    return k;
+  }
+  static uint32_t hashCode(const char* p, size_t n, uint64_t inlineKey) {
+    uint64_t h = inlineKey ^ ((uint64_t)n * 0x9e3779b97f4a7c15ULL);
+    if (n > 8) {
+      for (size_t i = 8; i < n; ++i) {
+        h ^= (uint8_t)p[i];
+        h *= 1099511628211ULL;
+      }
+    }
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return (uint32_t)h;
+  }
+  static size_t exactNameLen(const char* data, size_t size, const CcdIndexEntry& e) {
+    if (e.nameLen != UINT32_MAX) return (size_t)e.nameLen;
+    size_t p = (size_t)e.start + 5;
+    while (p < size && !ccdIsSpace((unsigned char)data[p])) ++p;
+    return p - ((size_t)e.start + 5);
+  }
+  static bool entryMatches(const char* data, size_t size, const CcdIndexEntry& e,
+                           const char* key, size_t len, uint64_t inlineKey, uint32_t h) {
+    if (e.hash != h || e.inlineKey != inlineKey) return false;
+    if (len <= 8) return e.nameLen == (uint32_t)len;
+    if (exactNameLen(data, size, e) != len) return false;
+    return std::memcmp(data + e.start + 5, key, len) == 0;
+  }
+
+  void initCapacity(size_t expectedBlocks) {
+    size_t cap = 16;
+    const size_t target = expectedBlocks > (SIZE_MAX / 2) ? SIZE_MAX : expectedBlocks * 2;
+    while (cap < target && cap <= (SIZE_MAX / 2)) cap <<= 1;
+    slots.assign(cap, CcdIndexEntry{});
+    count = 0;
+  }
+
+  void insertOrOverwrite(const char* data, size_t size, uint64_t start, uint64_t end) {
+    size_t e = (size_t)start + 5;
+    while (e < size && !ccdIsSpace((unsigned char)data[e])) ++e;
+    const size_t nlen = e - ((size_t)start + 5);
+    if (nlen == 0) return;
+    const char* key = data + start + 5;
+    const uint64_t ik = packInlineKey(key, nlen);
+    const uint32_t h = hashCode(key, nlen, ik);
+    const uint32_t storedLen = nlen >= (size_t)UINT32_MAX ? UINT32_MAX : (uint32_t)nlen;
+    const size_t mask = slots.size() - 1;
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+      CcdIndexEntry& slot = slots[idx];
+      if (slot.end == 0) {
+        slot.start = start;
+        slot.end = end;
+        slot.inlineKey = ik;
+        slot.nameLen = storedLen;
+        slot.hash = h;
+        ++count;
+        return;
+      }
+      if (entryMatches(data, size, slot, key, nlen, ik, h)) {
+        slot.start = start;
+        slot.end = end;
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+
+  bool find(const char* data, size_t size, std::string_view code, size_t& outStart, size_t& outEnd) const {
+    if (slots.empty() || code.empty()) return false;
+    const uint64_t ik = packInlineKey(code.data(), code.size());
+    const uint32_t h = hashCode(code.data(), code.size(), ik);
+    const size_t mask = slots.size() - 1;
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+      const CcdIndexEntry& slot = slots[idx];
+      if (slot.end == 0) return false;
+      if (entryMatches(data, size, slot, code.data(), code.size(), ik, h)) {
+        outStart = (size_t)slot.start;
+        outEnd = (size_t)slot.end;
+        return true;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+};
+
+namespace detail {
+
+inline bool ccdHasAvx2() {
+#if LF_CCD_AVX2
+  static const bool supported = []() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return supported;
+#else
+  return false;
+#endif
+}
+
+struct CcdChunkScan {
+  std::vector<uint64_t> headers[2];
+  uint8_t totalParity = 0;
+};
+
+inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, size_t cEnd, CcdChunkScan& out) {
+  if (cStart >= cEnd) {
+    out.totalParity = 0;
+    return;
+  }
+  uint8_t parity = 0;
+  if (cStart == 0 || data[cStart - 1] == '\n') {
+    const char ch = data[cStart];
+    if (ch == ';') {
+      parity ^= 1;
+    } else if (ch == 'd' && cStart + 5 <= size && std::memcmp(data + cStart, "data_", 5) == 0) {
+      out.headers[parity].push_back((uint64_t)cStart);
+    }
+  }
+  size_t scanPos = cStart;
+  const size_t nlLimit = cEnd - 1;
+  while (scanPos < nlLimit) {
+    const void* hit = std::memchr(data + scanPos, '\n', nlLimit - scanPos);
+    if (!hit) break;
+    const size_t i = (size_t)((const char*)hit - data) + 1;
+    const char ch = data[i];
+    if (ch == ';') {
+      parity ^= 1;
+    } else if (ch == 'd' && i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+      out.headers[parity].push_back((uint64_t)i);
+    }
+    scanPos = i;
+  }
+  out.totalParity = parity;
+}
+
+#if LF_CCD_AVX2
+__attribute__((target("avx2")))
+inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_t cEnd, CcdChunkScan& out) {
+  if (cStart >= cEnd) {
+    out.totalParity = 0;
+    return;
+  }
+  uint8_t parity = 0;
+  uint64_t prevWasNl = (cStart == 0 || data[cStart - 1] == '\n') ? 1ULL : 0ULL;
+  const __m256i vNl = _mm256_set1_epi8('\n');
+  const __m256i vSemi = _mm256_set1_epi8(';');
+  const __m256i vD = _mm256_set1_epi8('d');
+  size_t k = cStart;
+  for (; k + 64 <= cEnd; k += 64) {
+    const __m256i a = _mm256_loadu_si256((const __m256i*)(data + k));
+    const __m256i b = _mm256_loadu_si256((const __m256i*)(data + k + 32));
+    const uint64_t nlMask =
+        (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, vNl)) |
+        ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, vNl)) << 32);
+    const uint64_t sdMask =
+        (uint64_t)(uint32_t)_mm256_movemask_epi8(
+            _mm256_or_si256(_mm256_cmpeq_epi8(a, vSemi), _mm256_cmpeq_epi8(a, vD))) |
+        ((uint64_t)(uint32_t)_mm256_movemask_epi8(
+             _mm256_or_si256(_mm256_cmpeq_epi8(b, vSemi), _mm256_cmpeq_epi8(b, vD))) << 32);
+    uint64_t hits = ((nlMask << 1) | prevWasNl) & sdMask;
+    prevWasNl = nlMask >> 63;
+    if (__builtin_expect(hits != 0, 0)) {
+      do {
+        const unsigned bit = (unsigned)__builtin_ctzll(hits);
+        const size_t i = k + bit;
+        if (data[i] == ';') {
+          parity ^= 1;
+        } else if (i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+          out.headers[parity].push_back((uint64_t)i);
+        }
+        hits &= hits - 1;
+      } while (hits);
+    }
+  }
+  for (; k < cEnd; ++k) {
+    const char ch = data[k];
+    if (prevWasNl) {
+      if (ch == ';') {
+        parity ^= 1;
+      } else if (ch == 'd' && k + 5 <= size && std::memcmp(data + k, "data_", 5) == 0) {
+        out.headers[parity].push_back((uint64_t)k);
+      }
+    }
+    prevWasNl = (ch == '\n') ? 1ULL : 0ULL;
+  }
+  out.totalParity = parity;
+}
+#endif
+
+inline CcdBlockIndex ccdIndexBuffer(const char* data, size_t size,
+                                    size_t forceThreads = 0, bool forceScalar = false) {
+  CcdBlockIndex index;
+  if (!data || size == 0) return index;
+
+  size_t nThreads = 1;
+  if (forceThreads > 0) {
+    nThreads = std::min(forceThreads, size);
+  } else if (size >= (2u << 20)) {
+    const size_t hw = std::max<size_t>(1, (size_t)std::thread::hardware_concurrency());
+    nThreads = std::min<size_t>(hw, std::min<size_t>(8, size / (1u << 20)));
+  }
+  if (nThreads < 1) nThreads = 1;
+
+#if LF_CCD_AVX2
+  const bool useAvx2 = !forceScalar && ccdHasAvx2();
+#else
+  (void)forceScalar;
+#endif
+  auto scanRange = [&](size_t cStart, size_t cEnd, CcdChunkScan& out) {
+    if (cEnd > cStart && (cEnd - cStart) > 4096) out.headers[0].reserve((cEnd - cStart) / 2048);
+#if LF_CCD_AVX2
+    if (useAvx2) {
+      ccdScanChunkAvx2(data, size, cStart, cEnd, out);
+      return;
+    }
+#endif
+    ccdScanChunkScalar(data, size, cStart, cEnd, out);
+  };
+
+  std::vector<CcdChunkScan> scans(nThreads);
+  if (nThreads == 1) {
+    scanRange(0, size, scans[0]);
+  } else {
+    std::vector<size_t> bounds(nThreads + 1, 0);
+    bounds[0] = 0;
+    bounds[nThreads] = size;
+    for (size_t t = 1; t < nThreads; ++t) {
+      size_t b = (size / nThreads) * t + ((size % nThreads) * t) / nThreads;
+      if (forceThreads == 0) {
+        b = (b + 63u) & ~size_t(63u);
+        if (b > size) b = size;
+      }
+      if (b < bounds[t - 1]) b = bounds[t - 1];
+      bounds[t] = b;
+    }
+
+    std::vector<std::exception_ptr> workerErrs(nThreads - 1);
+    std::exception_ptr mainErr;
+    std::vector<std::thread> workers;
+    workers.reserve(nThreads - 1);
+    // Declared last so JoinGuard runs first on any unwind, joining all spawned threads
+    // before workers, workerErrs, mainErr, bounds, or scans are destroyed.
+    struct JoinGuard {
+      std::vector<std::thread>& ws;
+      ~JoinGuard() {
+        for (auto& w : ws) {
+          if (w.joinable()) w.join();
+        }
+      }
+    } joinGuard{workers};
+    for (size_t t = 0; t + 1 < nThreads; ++t) {
+      workers.emplace_back([&, t]() {
+        try {
+          scanRange(bounds[t], bounds[t + 1], scans[t]);
+        } catch (...) {
+          workerErrs[t] = std::current_exception();
+        }
+      });
+    }
+    try {
+      scanRange(bounds[nThreads - 1], bounds[nThreads], scans[nThreads - 1]);
+    } catch (...) {
+      mainErr = std::current_exception();
+    }
+    for (auto& w : workers) {
+      if (w.joinable()) w.join();
+    }
+    if (mainErr) std::rethrow_exception(mainErr);
+    for (auto& e : workerErrs) {
+      if (e) std::rethrow_exception(e);
+    }
+  }
+
+  std::vector<uint8_t> inParity(nThreads, 0);
+  uint8_t runningParity = 0;
+  size_t totalLive = 0;
+  for (size_t t = 0; t < nThreads; ++t) {
+    inParity[t] = runningParity;
+    totalLive += scans[t].headers[runningParity].size();
+    runningParity ^= scans[t].totalParity;
+  }
+  if (totalLive == 0) return index;
+
+  index.initCapacity(totalLive);
+  bool havePrev = false;
+  uint64_t prevStart = 0;
+  for (size_t t = 0; t < nThreads; ++t) {
+    for (uint64_t off : scans[t].headers[inParity[t]]) {
+      if (havePrev) index.insertOrOverwrite(data, size, prevStart, off);
+      prevStart = off;
+      havePrev = true;
+    }
+  }
+  if (havePrev) index.insertOrOverwrite(data, size, prevStart, (uint64_t)size);
+  return index;
+}
+
+struct CcdComponentCacheKey {
+  CcdFileIdentity fileId;
+  uint64_t spanStart = 0;
+  uint64_t spanLen = 0;
+  uint8_t flags = 0;  // bit 0: annotated, bit 1: RawIdeal
+
+  bool operator==(const CcdComponentCacheKey& o) const {
+    return fileId == o.fileId && spanStart == o.spanStart && spanLen == o.spanLen && flags == o.flags;
+  }
+};
+
+struct CcdComponentCacheKeyHash {
+  size_t operator()(const CcdComponentCacheKey& k) const {
+    auto mix = [](uint64_t x) -> uint64_t {
+      x ^= x >> 30;
+      x *= 0xbf58476d1ce4e5b9ULL;
+      x ^= x >> 27;
+      x *= 0x94d049bb133111ebULL;
+      x ^= x >> 31;
+      return x;
+    };
+    uint64_t h = mix(k.fileId.dev ^ (k.fileId.ino * 0x9e3779b97f4a7c15ULL));
+    h ^= mix((uint64_t)k.fileId.mtimeSec ^ ((uint64_t)k.fileId.mtimeNsec << 1));
+    h ^= mix((uint64_t)k.fileId.ctimeSec ^ ((uint64_t)k.fileId.ctimeNsec << 1));
+    h ^= mix(k.fileId.stSize ^ (k.spanStart * 0x517cc1b727220a95ULL));
+    h ^= mix(k.spanLen ^ ((uint64_t)k.flags << 56));
+    return (size_t)h;
+  }
+};
+
+class CcdComponentCache {
+ public:
+  static constexpr size_t kNumShards = 16;
+
+  static CcdComponentCache& instance() {
+    static CcdComponentCache cache;
+    return cache;
+  }
+
+  std::shared_ptr<const Component> get(const CcdComponentCacheKey& key) {
+#if LF_CCD_CACHE
+    const size_t h = CcdComponentCacheKeyHash{}(key);
+    Shard& s = shards_[h & (kNumShards - 1)];
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.map.find(key);
+    if (it == s.map.end()) return nullptr;
+    s.lru.splice(s.lru.begin(), s.lru, it->second);
+    return it->second->second;
+#else
+    (void)key;
+    return nullptr;
+#endif
+  }
+
+  void put(const CcdComponentCacheKey& key, std::shared_ptr<const Component> val) {
+#if LF_CCD_CACHE
+    const size_t h = CcdComponentCacheKeyHash{}(key);
+    Shard& s = shards_[h & (kNumShards - 1)];
+    std::lock_guard<std::mutex> lk(s.mu);
+    auto it = s.map.find(key);
+    if (it != s.map.end()) {
+      it->second->second = std::move(val);
+      s.lru.splice(s.lru.begin(), s.lru, it->second);
+      return;
+    }
+    const size_t cap = perShardCap_;
+    while (s.lru.size() >= cap) {
+      const auto& victimKey = s.lru.back().first;
+      s.map.erase(victimKey);
+      s.lru.pop_back();
+    }
+    s.lru.emplace_front(key, std::move(val));
+    s.map.emplace(s.lru.front().first, s.lru.begin());
+#else
+    (void)key;
+    (void)val;
+#endif
+  }
+
+  void clear() {
+    for (auto& s : shards_) {
+      std::lock_guard<std::mutex> lk(s.mu);
+      s.map.clear();
+      s.lru.clear();
+    }
+  }
+
+  size_t size() const {
+    size_t total = 0;
+    for (const auto& s : shards_) {
+      std::lock_guard<std::mutex> lk(s.mu);
+      total += s.lru.size();
+    }
+    return total;
+  }
+
+  size_t maxEntries() const { return perShardCap_ * kNumShards; }
+
+ private:
+  struct Shard {
+    using Entry = std::pair<CcdComponentCacheKey, std::shared_ptr<const Component>>;
+    mutable std::mutex mu;
+    std::list<Entry> lru;
+    std::unordered_map<CcdComponentCacheKey, typename std::list<Entry>::iterator, CcdComponentCacheKeyHash> map;
+  };
+
+  CcdComponentCache()
+      : perShardCap_(std::max<size_t>(1, (size_t)(LF_CCD_CACHE_MAX_ENTRIES) / kNumShards)) {}
+
+  size_t perShardCap_;
+  std::array<Shard, kNumShards> shards_;
+};
+
+inline void ccdClearComponentCache() { CcdComponentCache::instance().clear(); }
+inline size_t ccdComponentCacheSize() { return CcdComponentCache::instance().size(); }
+inline size_t ccdComponentCacheMaxEntries() { return CcdComponentCache::instance().maxEntries(); }
+inline uint8_t ccdCacheFlags(bool annotated, CcdCoordinates coordinates) {
+  return (uint8_t)((annotated ? 1u : 0u) | (coordinates == CcdCoordinates::RawIdeal ? 2u : 0u));
+}
+
+}  // namespace detail
+
+struct CcdFile {
+  const char* data = nullptr;
+  size_t size = 0;
+  std::string inflated;  // (a .gz's text)
+  CcdFileIdentity identity;
+  CcdBlockIndex index;
+  bool mapped = false;
+
+  CcdFile() = default;
+  CcdFile(const CcdFile&) = delete;
+  CcdFile& operator=(const CcdFile&) = delete;
+  CcdFile(CcdFile&& o) noexcept
+      : data(o.data),
+        size(o.size),
+        inflated(std::move(o.inflated)),
+        identity(o.identity),
+        index(std::move(o.index)),
+        mapped(o.mapped) {
+    if (!inflated.empty()) data = inflated.data();
+    o.data = nullptr;
+    o.size = 0;
+    o.mapped = false;
+  }
+  CcdFile& operator=(CcdFile&& o) noexcept {
+    if (this == &o) return *this;
+    if (mapped && data && size) ::munmap((void*)data, size);
+    data = o.data;
+    size = o.size;
+    inflated = std::move(o.inflated);
+    identity = o.identity;
+    index = std::move(o.index);
+    mapped = o.mapped;
+    if (!inflated.empty()) data = inflated.data();
+    o.data = nullptr;
+    o.size = 0;
+    o.mapped = false;
+    return *this;
+  }
+  ~CcdFile() {
+    if (mapped && data && size) ::munmap((void*)data, size);
+  }
+
+  bool find(std::string_view code, size_t& start, size_t& end) const {
+    return index.find(data, size, code, start, end);
+  }
+  size_t blockCount() const { return index.count; }
+};
+
 inline const CcdFile& ccdFile(const std::string& path) {
-  static std::mutex mu;
-  static std::map<std::string, CcdFile> open;
-  std::lock_guard<std::mutex> lock(mu);
+  static std::shared_mutex openMu;
+  static std::mutex loadMu;
+  static std::map<CcdFileIdentity, CcdFile> open;
+
+  struct stat probeSt;
+  if (::stat(path.c_str(), &probeSt) != 0 || !S_ISREG(probeSt.st_mode)) {
+    throw std::runtime_error("cannot read the CCD " + path);
+  }
+  const CcdFileIdentity probeId = CcdFileIdentity::fromStat(probeSt);
+  {
+    std::shared_lock<std::shared_mutex> rlock(openMu);
+    auto it = open.find(probeId);
+    if (it != open.end()) return it->second;
+  }
+
+  // Serialize cold-miss loads (single-flight) without blocking concurrent readers of already-loaded files.
+  std::lock_guard<std::mutex> loadLock(loadMu);
+  {
+    std::shared_lock<std::shared_mutex> rlock(openMu);
+    auto it = open.find(probeId);
+    if (it != open.end()) return it->second;
+  }
+
   char resolved[PATH_MAX];
   const std::string key = ::realpath(path.c_str(), resolved) ? std::string(resolved) : path;
-  auto it = open.find(key);
-  if (it != open.end()) return it->second;
-  CcdFile f;
-  bool mapped = false;
   // A FIFO without a writer must not block every reader behind the index lock.
   int fd = ::open(key.c_str(), O_RDONLY | O_NONBLOCK);
   struct stat st;
   char magic[2] = {};
-  if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+  if (fd < 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
       (st.st_size >= 2 && ::read(fd, magic, 2) != 2)) {
     if (fd >= 0) ::close(fd);
     throw std::runtime_error("cannot read the CCD " + path);
   }
+  const CcdFileIdentity fdId = CcdFileIdentity::fromStat(st);
+  {
+    std::shared_lock<std::shared_mutex> rlock(openMu);
+    auto it = open.find(fdId);
+    if (it != open.end()) {
+      ::close(fd);
+      return it->second;
+    }
+  }
+
+  CcdFile f;
+  f.identity = fdId;
   // A symlink can hide the gzip suffix. Keep rejecting malformed .gz files.
   if (std::memcmp(magic, "\x1f\x8b", 2) == 0 || (key.size() > 3 && key.compare(key.size() - 3, 3, ".gz") == 0)) {
     ::close(fd);
     FILE* p = popen(("gzip -dc < " + ccdQuote(key)).c_str(), "r");
     if (!p) throw std::runtime_error("cannot read " + path);
-    char buf[1 << 16]; size_t n;
-    while ((n = fread(buf, 1, sizeof buf, p)) > 0) f.inflated.append(buf, n);
+    char buf[1 << 16];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, p)) > 0) f.inflated.append(buf, n);
     if (pclose(p) != 0) throw std::runtime_error(path + " did not decompress");
-    f.data = f.inflated.data(); f.size = f.inflated.size();
+    f.data = f.inflated.data();
+    f.size = f.inflated.size();
   } else {
     f.size = (size_t)st.st_size;
-    void* m = f.size ? mmap(nullptr, f.size, PROT_READ, MAP_PRIVATE, fd, 0) : nullptr;
+    void* m = f.size ? ::mmap(nullptr, f.size, PROT_READ, MAP_PRIVATE, fd, 0) : nullptr;
     ::close(fd);
     if (m == MAP_FAILED) throw std::runtime_error("cannot map the CCD " + path);
     f.data = (const char*)m;
-    mapped = f.size != 0;
+    f.mapped = f.size != 0;
   }
-  if (f.size > (1u << 20)) f.at.reserve(f.size / 4096);
-  std::string last; size_t lastAt = 0;
-  const std::string_view sv(f.data, f.size);
-  size_t pos = 0;
-  auto recordHeader = [&](size_t i) {
-    size_t e = i + 5;
-    while (e < f.size && !ccdIsSpace((unsigned char)f.data[e])) ++e;
-    if (!last.empty()) f.at[last] = {lastAt, i};
-    last.assign(f.data + i + 5, e - i - 5);
-    lastAt = i;
-    pos = e;
-  };
-  bool inSemi = false;
-  if (f.size > 0 && f.data[0] == ';') {
-    inSemi = true;
-    pos = 1;
-  } else if (f.size >= 5 && std::memcmp(f.data, "data_", 5) == 0) {
-    recordHeader(0);
-  }
-  size_t nextSemi = sv.find("\n;", pos);
-  while (pos < f.size) {
-    if (inSemi) {
-      if (nextSemi == std::string_view::npos) break;
-      pos = nextSemi + 2;
-      inSemi = false;
-      nextSemi = sv.find("\n;", pos);
-      continue;
-    }
-    const size_t nextData = sv.find("\ndata_", pos);
-    if (nextData == std::string_view::npos) break;
-    if (nextSemi != std::string_view::npos && nextSemi < nextData) {
-      inSemi = true;
-      pos = nextSemi + 2;
-      nextSemi = sv.find("\n;", pos);
-      continue;
-    }
-    recordHeader(nextData + 1);
-    if (nextSemi != std::string_view::npos && nextSemi < pos) nextSemi = sv.find("\n;", pos);
-  }
-  if (!last.empty()) f.at[last] = {lastAt, f.size};
-  if (f.at.empty()) {
-    if (mapped && f.data) munmap((void*)f.data, f.size);
+
+  f.index = detail::ccdIndexBuffer(f.data, f.size);
+  if (f.index.count == 0) {
     throw std::runtime_error(path + " holds no data_ blocks: not a CCD (wwPDB's components.cif)");
   }
-  auto& entry = open.emplace(key, std::move(f)).first->second;
-  if (!entry.inflated.empty()) entry.data = entry.inflated.data();
-  return entry;
+
+  std::unique_lock<std::shared_mutex> wlock(openMu);
+  auto [it, inserted] = open.emplace(fdId, std::move(f));
+  if (inserted && !it->second.inflated.empty()) it->second.data = it->second.inflated.data();
+  return it->second;
 }
+
 inline std::string ccdFileText(const std::string& path, const std::string& code) {
   std::string u = ccdCode(code);
   const CcdFile& f = ccdFile(path);
-  auto it = f.at.find(u);
-  if (it == f.at.end()) throw std::runtime_error(u + " is not in the CCD " + path);
-  return std::string(f.data + it->second.first, it->second.second - it->second.first);
+  size_t start = 0, end = 0;
+  if (!f.find(u, start, end)) throw std::runtime_error(u + " is not in the CCD " + path);
+  return std::string(f.data + start, end - start);
+}
+
+inline Component ccdFileComponent(const std::string& path, const std::string& code,
+                                  bool annotated = false,
+                                  CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
+  std::string u = ccdCode(code);
+  const CcdFile& f = ccdFile(path);
+  size_t start = 0, end = 0;
+  if (!f.find(u, start, end)) throw std::runtime_error(u + " is not in the CCD " + path);
+  const detail::CcdComponentCacheKey key{
+      f.identity, (uint64_t)start, (uint64_t)(end - start), detail::ccdCacheFlags(annotated, coordinates)};
+  if (auto hit = detail::CcdComponentCache::instance().get(key)) return *hit;
+  Component parsed = parseCcdComponentView(std::string_view(f.data + start, end - start), annotated, coordinates);
+  auto shared = std::make_shared<const Component>(parsed);
+  detail::CcdComponentCache::instance().put(key, std::move(shared));
+  return parsed;
+}
+
+inline Component ccdCachedComponent(const std::string& code,
+                                    bool annotated = false,
+                                    CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
+  std::string u = ccdCode(code);
+  std::string dir = !ccdCacheDir().empty() ? ccdCacheDir()
+                    : std::string(std::getenv("HOME") ? std::getenv("HOME") : "/tmp") + "/.cache/localfold/ccd";
+  std::string path = dir + "/" + u + ".cif";
+  const uint8_t flags = detail::ccdCacheFlags(annotated, coordinates);
+  struct stat st;
+  if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+    const detail::CcdComponentCacheKey probeKey{
+        CcdFileIdentity::fromStat(st), 0, (uint64_t)st.st_size, flags};
+    if (auto hit = detail::CcdComponentCache::instance().get(probeKey)) return *hit;
+
+    // Bind parsed bytes strictly to the opened file descriptor's fstat identity before & after reading.
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot read " + path);
+    struct FileGuard {
+      FILE* fp;
+      ~FileGuard() { if (fp) std::fclose(fp); }
+    } guard{f};
+    struct stat stBefore, stAfter;
+    const bool hasBefore = (::fstat(::fileno(f), &stBefore) == 0 && S_ISREG(stBefore.st_mode));
+    std::string text;
+    if (hasBefore && stBefore.st_size > 0 && (uint64_t)stBefore.st_size <= (uint64_t)text.max_size()) {
+      text.reserve((size_t)stBefore.st_size);
+    }
+    char buf[65536];
+    for (;;) {
+      const size_t got = std::fread(buf, 1, sizeof buf, f);
+      const int err = errno;
+      if (got > 0) text.append(buf, got);
+      if (got < sizeof buf) {
+        if (std::ferror(f)) {
+          if (err == EINTR) { std::clearerr(f); continue; }
+          if (err == EISDIR) break;
+          throw std::runtime_error("cannot read " + path);
+        }
+        break;
+      }
+    }
+    const bool stableFd = hasBefore && stBefore.st_size > 0 &&
+                          ::fstat(::fileno(f), &stAfter) == 0 && S_ISREG(stAfter.st_mode) &&
+                          CcdFileIdentity::fromStat(stBefore) == CcdFileIdentity::fromStat(stAfter) &&
+                          text.size() == (size_t)stBefore.st_size;
+    Component parsed = parseCcdComponentView(text, annotated, coordinates);
+    if (stableFd) {
+      const detail::CcdComponentCacheKey fdKey{
+          CcdFileIdentity::fromStat(stBefore), 0, (uint64_t)stBefore.st_size, flags};
+      detail::CcdComponentCache::instance().put(fdKey, std::make_shared<const Component>(parsed));
+    }
+    return parsed;
+  }
+  // Cold fetch path: avoid post-hoc path-stat binding; next lookup populates cache via fstat-bound read above.
+  std::string text = ccdText(u);
+  return parseCcdComponentView(text, annotated, coordinates);
 }
 
 }  // namespace lf
