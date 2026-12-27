@@ -40,7 +40,10 @@
 #if defined(__CUDACC__)
 #undef LF_CHAI_X86_AVX2
 #define LF_CHAI_X86_AVX2 0
-#elif !defined(LF_CHAI_X86_AVX2)
+#undef LF_CHAI_X86_SSE42
+#define LF_CHAI_X86_SSE42 0
+#else
+#if !defined(LF_CHAI_X86_AVX2)
 #if defined(__x86_64__) && \
     ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_CHAI_X86_AVX2 1
@@ -48,7 +51,16 @@
 #define LF_CHAI_X86_AVX2 0
 #endif
 #endif
-#if LF_CHAI_X86_AVX2 && !defined(__CUDACC__)
+#if !defined(LF_CHAI_X86_SSE42)
+#if defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_CHAI_X86_SSE42 1
+#else
+#define LF_CHAI_X86_SSE42 0
+#endif
+#endif
+#endif
+#if (LF_CHAI_X86_AVX2 || LF_CHAI_X86_SSE42) && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
 
@@ -67,7 +79,68 @@ inline uint64_t hashU64(uint64_t x) noexcept {
   return x;
 }
 
+#if LF_CHAI_X86_SSE42 && !defined(__CUDACC__)
+inline bool chaiHasSse42() noexcept {
+  static const bool yes = [] {
+#if defined(__SSE4_2__)
+    return true;
+#else
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("sse4.2") != 0;
+#endif
+  }();
+  return yes;
+}
+
+__attribute__((target("sse4.2")))
+inline uint64_t hashBytesCrc32(const uint8_t* p, size_t n) noexcept {
+  constexpr uint64_t K0 = 0x9e3779b97f4a7c15ULL;
+  constexpr uint64_t K1 = 0xbf58476d1ce4e5b9ULL;
+  constexpr uint64_t K2 = 0x94d049bb133111ebULL;
+  constexpr uint64_t K3 = 0xd6e8feb86659fd93ULL;
+  uint64_t h0 = K0 ^ (uint64_t)n * K1;
+  if (n >= 32) {
+    uint64_t h1 = K1 ^ (uint64_t)n * K2;
+    uint64_t h2 = K2 ^ (uint64_t)n * K3;
+    uint64_t h3 = K3 ^ (uint64_t)n * K0;
+    while (n >= 32) {
+      uint64_t w0, w1, w2, w3;
+      std::memcpy(&w0, p, 8);
+      std::memcpy(&w1, p + 8, 8);
+      std::memcpy(&w2, p + 16, 8);
+      std::memcpy(&w3, p + 24, 8);
+      h0 = _mm_crc32_u64(h0, w0);
+      h1 = _mm_crc32_u64(h1, w1);
+      h2 = _mm_crc32_u64(h2, w2);
+      h3 = _mm_crc32_u64(h3, w3);
+      p += 32;
+      n -= 32;
+    }
+    h0 = (h0 ^ (h1 << 32)) * K1 ^ (h2 ^ (h3 << 32)) * K2;
+    h0 ^= h0 >> 32;       // (a CRC step reads the low half alone: h1 and h3 are in the high one)
+  }
+  while (n >= 8) {
+    uint64_t w;
+    std::memcpy(&w, p, 8);
+    h0 = _mm_crc32_u64(h0, w);
+    p += 8;
+    n -= 8;
+  }
+  if (n > 0) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, n);
+    h0 = _mm_crc32_u64(h0, tail);
+  }
+  return hashU64(h0);
+}
+#endif
+
 inline uint64_t hashBytes(const uint8_t* p, size_t n) noexcept {
+#if LF_CHAI_X86_SSE42 && !defined(__CUDACC__)
+  if (chaiHasSse42()) return hashBytesCrc32(p, n);
+#endif
   constexpr uint64_t K0 = 0x9e3779b97f4a7c15ULL;
   constexpr uint64_t K1 = 0xbf58476d1ce4e5b9ULL;
   constexpr uint64_t K2 = 0x94d049bb133111ebULL;
@@ -1586,27 +1659,44 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
     const uint8_t* qRow = w > 0 ? tokPtrs[c] : nullptr;
     if ((size_t)maxKey > (size_t)d * 4 + 1024) allNonNegSmall = false;
 
-    rankOf.resize((size_t)d);
-    hasRank.assign((size_t)d, 0);
-
     if (allNonNegSmall) {
       const size_t nKeys = (size_t)maxKey + 1;
       std::vector<int> cnt(nKeys, 0);
+      bool anyDup = false;
       for (int r = 1; r < d; ++r) {
         const int k = keyAt(c, r);
-        if (k >= 0) ++cnt[(size_t)k];
+        if (k >= 0 && ++cnt[(size_t)k] > 1) anyDup = true;
       }
+      // Fast path when every non-negative key occurs at most once (always true for ColabFold server keys):
+      // edit distances are never read, so skip CSR/editsBuf/rankOf completely and emit packUkey(k, 0) directly.
+      if (!anyDup) {
+        for (int r = 1; r < d; ++r) {
+          const int k = keyAt(c, r);
+          if (k < 0) continue;
+          const uint64_t u = packUkey(k, 0);
+          auto [valPtr, inserted] = ukeys[c].emplace(u, r);
+          if (inserted) order[c].push_back(u);
+          else *valPtr = r;
+        }
+        continue;
+      }
+      rankOf.resize((size_t)d);
+      hasRank.assign((size_t)d, 0);
       std::vector<size_t> off(nKeys + 1, 0);
-      for (size_t k = 0; k < nKeys; ++k) off[k + 1] = off[k] + (size_t)cnt[k];
-      const size_t totalEntries = off[nKeys];
-      rowList.resize(totalEntries);
-      editsBuf.resize(totalEntries);
+      for (size_t k = 0; k < nKeys; ++k) off[k + 1] = off[k] + (cnt[k] > 1 ? (size_t)cnt[k] : 0u);
+      const size_t dupEntries = off[nKeys];
+      rowList.resize(dupEntries);
+      editsBuf.resize(dupEntries);
       std::vector<size_t> cur(off.begin(), off.end() - 1);
       for (int r = 1; r < d; ++r) {
         const int k = keyAt(c, r);
         if (k < 0) continue;
-        const size_t p = cur[(size_t)k]++;
-        rowList[p] = r;
+        if (cnt[(size_t)k] == 1) {
+          rankOf[(size_t)r] = packUkey(k, 0);
+          hasRank[(size_t)r] = 1;
+        } else {
+          rowList[cur[(size_t)k]++] = r;
+        }
       }
       if (w == 0) {
         std::fill(editsBuf.begin(), editsBuf.end(), 0);
@@ -1630,61 +1720,74 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
             }
           }
         };
-        if (totalEntries * (size_t)w >= (size_t)262144 && totalEntries >= 256)
-          detail::parallelFor(totalEntries, 256, computeEdits);
+        if (dupEntries * (size_t)w >= (size_t)262144 && dupEntries >= 256)
+          detail::parallelFor(dupEntries, 256, computeEdits);
         else
-          computeEdits(0, totalEntries, 0);
+          computeEdits(0, dupEntries, 0);
       }
       for (size_t k = 0; k < nKeys; ++k) {
         const size_t s = off[k], e = off[k + 1];
         const size_t n = e - s;
-        if (n == 0) continue;
-        if (n == 1) {
-          const int r = rowList[s];
-          rankOf[(size_t)r] = packUkey((int)k, 0);
+        if (n <= 1) continue;
+        idxScratch.resize(n);
+        for (size_t i = 0; i < n; ++i) idxScratch[i] = (int)i;
+        const int* ed = editsBuf.data() + s;
+        std::stable_sort(idxScratch.begin(), idxScratch.end(),
+                         [ed](int x, int y) { return ed[x] < ed[y]; });
+        for (size_t i = 0; i < n; ++i) {
+          const int r = rowList[s + i];
+          rankOf[(size_t)r] = packUkey((int)k, idxScratch[i]);
           hasRank[(size_t)r] = 1;
-        } else {
-          idxScratch.resize(n);
-          for (size_t i = 0; i < n; ++i) idxScratch[i] = (int)i;
-          const int* ed = editsBuf.data() + s;
-          std::stable_sort(idxScratch.begin(), idxScratch.end(),
-                           [ed](int x, int y) { return ed[x] < ed[y]; });
-          for (size_t i = 0; i < n; ++i) {
-            const int r = rowList[s + i];
-            rankOf[(size_t)r] = packUkey((int)k, idxScratch[i]);
-            hasRank[(size_t)r] = 1;
-          }
         }
       }
     } else {
-      std::unordered_map<int, std::vector<std::pair<int, int>>> byKey;
+      rankOf.resize((size_t)d);
+      hasRank.assign((size_t)d, 0);
+      std::unordered_map<int, std::vector<int>> byKey;
       byKey.reserve(keyedCount);
       for (int r = 1; r < d; ++r) {
         const int k = keyAt(c, r);
-        if (k < 0) continue;
-        int edits = 0;
-        if (w > 0) {
-          const uint8_t* rRow = tokPtrs[c] + (size_t)r * w;
-          for (int col = 0; col < w; ++col) edits += (rRow[col] != qRow[col]);
-        }
-        byKey[k].push_back({edits, r});
+        if (k >= 0) byKey[k].push_back(r);
       }
+#if LF_CHAI_X86_AVX2
+      const bool useAvx2 = chaiHasAvx2();
+#endif
+      const uint8_t* base = tokPtrs[c];
       for (auto& kv : byKey) {
         // torch.argsort over the edits, zipped with the rows in their own order (chai's: the argsort's VALUES, not
         // the inverse permutation, so with ties or more than one row a key the rank is the sort's index)
-        const size_t n = kv.second.size();
+        const auto& vec = kv.second;
+        const size_t n = vec.size();
         if (n == 1) {
-          const int r = kv.second[0].second;
+          const int r = vec[0];
           rankOf[(size_t)r] = packUkey(kv.first, 0);
           hasRank[(size_t)r] = 1;
         } else {
+          editsBuf.resize(n);
+          if (w == 0) {
+            std::fill(editsBuf.begin(), editsBuf.end(), 0);
+          } else {
+            for (size_t i = 0; i < n; ++i) {
+              const uint8_t* rRow = base + (size_t)vec[i] * (size_t)w;
+#if LF_CHAI_X86_AVX2
+              if (useAvx2 && w >= 32) {
+                editsBuf[i] = countDiffBytesAvx2(rRow, qRow, w);
+              } else
+#endif
+              {
+                int edits = 0;
+                for (int col = 0; col < w; ++col) edits += (rRow[col] != qRow[col]);
+                editsBuf[i] = edits;
+              }
+            }
+          }
           idxScratch.resize(n);
           for (size_t i = 0; i < n; ++i) idxScratch[i] = (int)i;
-          const auto& vec = kv.second;
+          const int* ed = editsBuf.data();
           std::stable_sort(idxScratch.begin(), idxScratch.end(),
-                           [&vec](int x, int y) { return vec[x].first < vec[y].first; });
+                           [ed](int x, int y) { return ed[x] < ed[y]; });
           for (size_t i = 0; i < n; ++i) {
-            const int r = vec[i].second;
+            const int r = vec[i];
             rankOf[(size_t)r] = packUkey(kv.first, idxScratch[i]);
             hasRank[(size_t)r] = 1;
           }

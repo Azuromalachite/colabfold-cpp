@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -16,6 +17,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #include "featurise.h"
 #include "jsnum.h"
@@ -43,15 +47,23 @@ struct RawWords {
   static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(uint32_t) == 4,
                 "RawWords requires 32-bit int, float, and uint32_t");
   static constexpr size_t ALIGN = 64;
+  enum class AllocKind : uint8_t { New = 0, Calloc = 1, Mmap = 2 };
   void* ptr = nullptr;
   size_t count = 0;
+  AllocKind allocKind = AllocKind::New;
 
   RawWords() noexcept = default;
   explicit RawWords(size_t n) { allocate(n); }
   ~RawWords() noexcept { reset(); }
-  RawWords(RawWords&& o) noexcept : ptr(o.ptr), count(o.count) { o.ptr = nullptr; o.count = 0; }
+  RawWords(RawWords&& o) noexcept : ptr(o.ptr), count(o.count), allocKind(o.allocKind) {
+    o.ptr = nullptr; o.count = 0; o.allocKind = AllocKind::New;
+  }
   RawWords& operator=(RawWords&& o) noexcept {
-    if (this != &o) { reset(); ptr = o.ptr; count = o.count; o.ptr = nullptr; o.count = 0; }
+    if (this != &o) {
+      reset();
+      ptr = o.ptr; count = o.count; allocKind = o.allocKind;
+      o.ptr = nullptr; o.count = 0; o.allocKind = AllocKind::New;
+    }
     return *this;
   }
   RawWords(const RawWords& o) {
@@ -67,10 +79,33 @@ struct RawWords {
     }
     return *this;
   }
+  bool tryMmapHuge(size_t n) noexcept {
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+    (void)n;
+    return false;
+#endif
+#endif
+    const size_t rawBytes = n * 4;
+    if (rawBytes < (size_t)2 * 1024 * 1024) return false;
+    void* p = ::mmap(nullptr, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    (void)::madvise(p, rawBytes, MADV_HUGEPAGE);
+    ptr = p;
+    count = n;
+    allocKind = AllocKind::Mmap;
+    return true;
+#else
+    (void)n;
+    return false;
+#endif
+  }
   void allocate(size_t n) {
     reset();
     if (n == 0) return;
     if (n > (std::numeric_limits<size_t>::max() - (ALIGN - 1)) / 4) throw std::bad_alloc();
+    if (tryMmapHuge(n)) return;
     const size_t rawBytes = n * 4;
 #if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
     const size_t allocBytes = (rawBytes + (ALIGN - 1)) & ~(ALIGN - 1);
@@ -79,17 +114,43 @@ struct RawWords {
     ptr = ::operator new(rawBytes);
 #endif
     count = n;
+    allocKind = AllocKind::New;
+  }
+  // Zero-initialized 4-byte word buffer (mmap+MADV_HUGEPAGE for >= 2 MB on Linux, calloc otherwise).
+  void allocateZeroed(size_t n) {
+    reset();
+    if (n == 0) return;
+    if (n > std::numeric_limits<size_t>::max() / 4) throw std::bad_alloc();
+    if (tryMmapHuge(n)) return;
+    ptr = std::calloc(n, 4);
+    if (!ptr) throw std::bad_alloc();
+    count = n;
+    allocKind = AllocKind::Calloc;
+  }
+  static RawWords zeroed(size_t n) {
+    RawWords r;
+    r.allocateZeroed(n);
+    return r;
   }
   void reset() noexcept {
     if (ptr) {
-#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
-      ::operator delete(ptr, std::align_val_t{ALIGN});
-#else
-      ::operator delete(ptr);
+      if (allocKind == AllocKind::Mmap) {
+#if defined(__linux__)
+        (void)::munmap(ptr, count * 4);
 #endif
+      } else if (allocKind == AllocKind::Calloc) {
+        std::free(ptr);
+      } else {
+#if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
+        ::operator delete(ptr, std::align_val_t{ALIGN});
+#else
+        ::operator delete(ptr);
+#endif
+      }
       ptr = nullptr;
     }
     count = 0;
+    allocKind = AllocKind::New;
   }
   void* data() noexcept { return ptr; }
   const void* data() const noexcept { return ptr; }

@@ -322,9 +322,357 @@ inline std::map<std::string, std::string> fetchTemplates(const std::vector<std::
   return structures;
 }
 
+namespace search_detail {
+
+inline uint64_t hashView(std::string_view sv) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(sv.data());
+  size_t n = sv.size();
+  uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n * 0xbf58476d1ce4e5b9ULL;
+  while (n >= 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, p, 8);
+    h ^= w;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    p += 8;
+    n -= 8;
+  }
+  if (n > 0) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, n);
+    h ^= tail;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+  }
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return h ? h : 1ULL;
+}
+
+inline std::string_view stripSeq(std::string_view raw, int expectedLen, std::vector<char>& scratch) {
+  if (raw.size() == (size_t)expectedLen) return raw;
+  scratch.clear();
+  scratch.reserve((size_t)expectedLen);
+  for (char c : raw) {
+    if (!((c >= 'a' && c <= 'z') || c == '.')) scratch.push_back(c);
+  }
+  return {scratch.data(), scratch.size()};
+}
+
+inline bool isNonGappedRaw(std::string_view raw) noexcept {
+  for (char c : raw) if (c >= 'A' && c <= 'Z') return true;
+  return false;
+}
+
+inline std::vector<int> dedupUnpairedRows(const detail::RawA3m& u, const detail::RawA3m* p, int maxKeep) {
+  std::vector<int> kept;
+  const int uDepth = u.depth();
+  if (uDepth <= 0 || maxKeep == 0) return kept;
+  const int capLimit = maxKeep >= 0 ? std::min(uDepth, maxKeep) : uDepth;
+  kept.reserve((size_t)capLimit);
+  if (!p || p->depth() <= 0) {
+    for (int r = 0; r < capLimit; ++r) kept.push_back(r);
+    return kept;
+  }
+  // Build a flat hash set of p's stripped uppercase sequences (zero per-row std::string allocations).
+  const int pDepth = p->depth();
+  std::vector<char> pPool;
+  struct ViewRef { size_t off; size_t len; uint8_t inPool; };
+  std::vector<ViewRef> pRefs((size_t)pDepth);
+  std::vector<char> scratch;
+  size_t extraBytes = 0;
+  for (int r = 0; r < pDepth; ++r) {
+    const auto raw = p->raw(r);
+    if (raw.size() != (size_t)p->length) extraBytes += (size_t)p->length;
+  }
+  if (extraBytes) pPool.reserve(extraBytes);
+  struct Slot { uint64_t hash = 0; int idx = -1; };
+  size_t cap = 16;
+  while (cap < (size_t)pDepth * 2 + 1) cap <<= 1;
+  std::vector<Slot> table(cap);
+  const size_t mask = cap - 1;
+  auto viewOfP = [&](int idx) noexcept -> std::string_view {
+    const auto& vr = pRefs[(size_t)idx];
+    return vr.inPool ? std::string_view(pPool.data() + vr.off, vr.len) : p->raw(idx);
+  };
+  for (int r = 0; r < pDepth; ++r) {
+    const auto raw = p->raw(r);
+    std::string_view sv;
+    if (raw.size() == (size_t)p->length) {
+      pRefs[(size_t)r] = {0, raw.size(), 0};
+      sv = raw;
+    } else {
+      const size_t off = pPool.size();
+      for (char c : raw) {
+        if (!((c >= 'a' && c <= 'z') || c == '.')) pPool.push_back(c);
+      }
+      pRefs[(size_t)r] = {off, pPool.size() - off, 1};
+      sv = {pPool.data() + off, pPool.size() - off};
+    }
+    const uint64_t h = hashView(sv);
+    size_t pos = (size_t)h & mask;
+    while (table[pos].idx >= 0) {
+      if (table[pos].hash == h) {
+        const auto cur = viewOfP(table[pos].idx);
+        if (cur.size() == sv.size() && (sv.empty() || std::memcmp(cur.data(), sv.data(), sv.size()) == 0)) break;
+      }
+      pos = (pos + 1) & mask;
+    }
+    if (table[pos].idx < 0) table[pos] = {h, r};
+  }
+  kept.push_back(0);
+  for (int r = 1; r < uDepth && (int)kept.size() < capLimit; ++r) {
+    const auto sv = stripSeq(u.raw(r), u.length, scratch);
+    const uint64_t h = hashView(sv);
+    size_t pos = (size_t)h & mask;
+    bool dup = false;
+    while (table[pos].idx >= 0) {
+      if (table[pos].hash == h) {
+        const auto cur = viewOfP(table[pos].idx);
+        if (cur.size() == sv.size() && (sv.empty() || std::memcmp(cur.data(), sv.data(), sv.size()) == 0)) {
+          dup = true;
+          break;
+        }
+      }
+      pos = (pos + 1) & mask;
+    }
+    if (!dup) kept.push_back(r);
+  }
+  return kept;
+}
+
+inline void appendRowAlignedRaw(std::string& out, const std::vector<detail::RawA3m>& al,
+                                const std::vector<const std::vector<int>*>* rowIdx,
+                                const std::vector<int>* limitDepths, bool includeQuery) {
+  const size_t nChains = al.size();
+  int depth = 0;
+  std::vector<int> depths(nChains);
+  std::vector<std::string> chainPrefix(nChains);
+  for (size_t c = 0; c < nChains; ++c) {
+    depths[c] = rowIdx ? (int)(*rowIdx)[c]->size()
+                       : (limitDepths ? std::min(al[c].depth(), (*limitDepths)[c]) : al[c].depth());
+    depth = std::max(depth, depths[c]);
+    chainPrefix[c] = (c ? " " : "") + std::to_string(c + 1) + ":";
+  }
+  auto rowAt = [&](size_t c, int pos) noexcept -> int {
+    return rowIdx ? (*(*rowIdx)[c])[(size_t)pos] : pos;
+  };
+  size_t addBytes = 0;
+  const int rStart = includeQuery ? 0 : 1;
+  for (int row = rStart; row < depth; ++row) {
+    size_t sz = (row == 0) ? 8 : 3;
+    if (row > 0) {
+      for (size_t c = 0; c < nChains; ++c) {
+        sz += chainPrefix[c].size();
+        sz += (row < depths[c]) ? al[c].desc(rowAt(c, row)).size() : 1;
+      }
+    }
+    for (size_t c = 0; c < nChains; ++c) {
+      if (row < depths[c]) {
+        const int r = rowAt(c, row);
+        sz += (c + 1 < nChains) ? al[c].rawTrimmed(r).size() : al[c].raw(r).size();
+      } else {
+        sz += (size_t)al[c].length;
+      }
+    }
+    addBytes += sz;
+  }
+  out.reserve(out.size() + addBytes);
+  for (int row = rStart; row < depth; ++row) {
+    if (row == 0) {
+      out.append(">query\n", 7);
+    } else {
+      out.push_back('>');
+      for (size_t c = 0; c < nChains; ++c) {
+        out.append(chainPrefix[c]);
+        if (row < depths[c]) out.append(al[c].desc(rowAt(c, row)));
+        else out.push_back('-');
+      }
+      out.push_back('\n');
+    }
+    for (size_t c = 0; c < nChains; ++c) {
+      if (row < depths[c]) {
+        const int r = rowAt(c, row);
+        out.append((c + 1 < nChains) ? al[c].rawTrimmed(r) : al[c].raw(r));
+      } else {
+        out.append((size_t)al[c].length, '-');
+      }
+    }
+    out.push_back('\n');
+  }
+}
+
+inline void appendUnpairedRaw(std::string& out, const std::vector<detail::RawA3m>& al,
+                              const std::vector<std::vector<int>>* rowIdx, bool includeQuery) {
+  const size_t nChains = al.size();
+  std::vector<char> scratch;
+  size_t addBytes = 0;
+  if (includeQuery) {
+    addBytes += 8;
+    for (size_t c = 0; c < nChains; ++c) addBytes += (size_t)al[c].length;
+  }
+  std::vector<int> lefts(nChains, 0), rights(nChains, 0);
+  std::vector<std::string> headers(nChains);
+  for (size_t c = 0; c < nChains; ++c) {
+    for (size_t k = 0; k < nChains; ++k) {
+      if (k < c) lefts[c] += al[k].length;
+      else if (k > c) rights[c] += al[k].length;
+    }
+    headers[c] = ">chain_" + std::to_string(c + 1) + "|";
+    const size_t nRows = rowIdx ? (*rowIdx)[c].size() : (size_t)al[c].depth();
+    const size_t start = nChains > 1 ? 0 : 1;
+    for (size_t pos = start; pos < nRows; ++pos) {
+      const int r = rowIdx ? (*rowIdx)[c][pos] : (int)pos;
+      const auto sv = rights[c] ? al[c].rawTrimmed(r) : al[c].raw(r);
+      addBytes += headers[c].size() + al[c].desc(r).size() + 1 + (size_t)lefts[c] + sv.size() + (size_t)rights[c] + 1;
+    }
+  }
+  out.reserve(out.size() + addBytes);
+  if (includeQuery) {
+    out.append(">query\n", 7);
+    for (size_t c = 0; c < nChains; ++c) out.append(stripSeq(al[c].raw(0), al[c].length, scratch));
+    out.push_back('\n');
+  }
+  for (size_t c = 0; c < nChains; ++c) {
+    const size_t nRows = rowIdx ? (*rowIdx)[c].size() : (size_t)al[c].depth();
+    const size_t start = nChains > 1 ? 0 : 1;
+    for (size_t pos = start; pos < nRows; ++pos) {
+      const int r = rowIdx ? (*rowIdx)[c][pos] : (int)pos;
+      out.append(headers[c]);
+      out.append(al[c].desc(r));
+      out.push_back('\n');
+      if (lefts[c]) out.append((size_t)lefts[c], '-');
+      out.append(rights[c] ? al[c].rawTrimmed(r) : al[c].raw(r));
+      if (rights[c]) out.append((size_t)rights[c], '-');
+      out.push_back('\n');
+    }
+  }
+}
+
+inline void appendMultimerRaw(std::string& out, const std::vector<detail::RawA3m>& al,
+                              const std::vector<std::vector<int>>* rowIdx, bool includeQuery) {
+  const size_t nChains = al.size();
+  std::vector<std::string> qSeq(nChains);
+  std::vector<char> scratch;
+  for (size_t c = 0; c < nChains; ++c) {
+    const auto sv = stripSeq(al[c].raw(0), al[c].length, scratch);
+    qSeq[c].assign(sv.data(), sv.size());
+  }
+  std::vector<std::pair<std::string, std::vector<int>>> groups;
+  for (size_t c = 0; c < nChains; ++c) {
+    auto g = std::find_if(groups.begin(), groups.end(), [&](const auto& e) { return e.first == qSeq[c]; });
+    if (g == groups.end()) groups.push_back({qSeq[c], {(int)c}});
+    else g->second.push_back((int)c);
+  }
+  std::vector<size_t> depths(nChains);
+  for (size_t c = 0; c < nChains; ++c) depths[c] = rowIdx ? (*rowIdx)[c].size() : (size_t)al[c].depth();
+  auto rowAt = [&](size_t c, size_t pos) noexcept -> int { return rowIdx ? (*rowIdx)[c][pos] : (int)pos; };
+
+  size_t addBytes = 0;
+  if (includeQuery) {
+    addBytes += 8;
+    for (size_t c = 0; c < nChains; ++c) addBytes += qSeq[c].size();
+  }
+  struct GroupMeta { std::string hdr; size_t depth; };
+  std::vector<GroupMeta> metas;
+  metas.reserve(groups.size());
+  for (const auto& [q, chains] : groups) {
+    size_t depth = 0;
+    std::string label;
+    for (int c : chains) {
+      depth = std::max(depth, depths[(size_t)c]);
+      label += (label.empty() ? "" : "+") + std::to_string(c + 1);
+    }
+    std::string hdr = ">chain_" + label + "|";
+    for (size_t pos = 1; pos < depth; ++pos) {
+      std::string_view desc;
+      for (size_t c = 0; c < nChains; ++c) {
+        if (qSeq[c] == q && pos < depths[c]) {
+          const int r = rowAt(c, pos);
+          if (desc.empty()) desc = al[c].desc(r);
+          addBytes += (c + 1 < nChains) ? al[c].rawTrimmed(r).size() : al[c].raw(r).size();
+        } else {
+          addBytes += (size_t)al[c].length;
+        }
+      }
+      addBytes += hdr.size() + desc.size() + 2;
+    }
+    metas.push_back({std::move(hdr), depth});
+  }
+  out.reserve(out.size() + addBytes);
+  if (includeQuery) {
+    out.append(">query\n", 7);
+    for (size_t c = 0; c < nChains; ++c) out.append(qSeq[c]);
+    out.push_back('\n');
+  }
+  for (size_t gi = 0; gi < groups.size(); ++gi) {
+    const auto& q = groups[gi].first;
+    const auto& meta = metas[gi];
+    for (size_t pos = 1; pos < meta.depth; ++pos) {
+      std::string_view desc;
+      for (size_t c = 0; c < nChains; ++c) {
+        if (qSeq[c] == q && pos < depths[c]) {
+          desc = al[c].desc(rowAt(c, pos));
+          break;
+        }
+      }
+      out.append(meta.hdr);
+      out.append(desc);
+      out.push_back('\n');
+      for (size_t c = 0; c < nChains; ++c) {
+        if (qSeq[c] == q && pos < depths[c]) {
+          const int r = rowAt(c, pos);
+          out.append((c + 1 < nChains) ? al[c].rawTrimmed(r) : al[c].raw(r));
+        } else {
+          out.append((size_t)al[c].length, '-');
+        }
+      }
+      out.push_back('\n');
+    }
+  }
+}
+
+inline void appendForRaw(std::string& out, const std::string& model, const std::vector<detail::RawA3m>& al,
+                         const std::vector<std::vector<int>>* rowIdx, bool includeQuery) {
+  if (model == "monomer") appendUnpairedRaw(out, al, rowIdx, includeQuery);
+  else if (model == "multimer") appendMultimerRaw(out, al, rowIdx, includeQuery);
+  else {
+    if (!rowIdx) {
+      appendRowAlignedRaw(out, al, nullptr, nullptr, includeQuery);
+    } else {
+      std::vector<const std::vector<int>*> ptrs(al.size());
+      for (size_t c = 0; c < al.size(); ++c) ptrs[c] = &(*rowIdx)[c];
+      appendRowAlignedRaw(out, al, &ptrs, nullptr, includeQuery);
+    }
+  }
+}
+
+inline std::string stripJoinedQuery(const std::vector<detail::RawA3m>& al) {
+  std::string q;
+  size_t total = 0;
+  for (const auto& a : al) total += (size_t)a.length;
+  q.reserve(total);
+  std::vector<char> scratch;
+  for (const auto& a : al) q.append(stripSeq(a.raw(0), a.length, scratch));
+  return q;
+}
+
+}  // namespace search_detail
+
 // ---------------------------------------------------------------- shared/input/chains.js
 inline std::string mergeUnpairedChainA3ms(const std::vector<std::string>& texts) {
   if (texts.empty()) throw std::runtime_error("at least one chain A3M is required");
+  std::vector<detail::RawA3m> raw;
+  std::vector<uint8_t> ok;
+  detail::parseRawChainsParallel(texts, false, raw, ok);
+  bool allOk = true;
+  for (uint8_t f : ok) if (!f) { allOk = false; break; }
+  if (allOk) {
+    std::string out;
+    search_detail::appendUnpairedRaw(out, raw, nullptr, true);
+    return out;
+  }
   std::vector<A3m> al;
   for (auto& t : texts) al.push_back(parseA3m(t));
   std::string query;
@@ -343,6 +691,16 @@ inline std::string mergeUnpairedChainA3ms(const std::vector<std::string>& texts)
 }
 inline std::string mergeChainA3ms(const std::vector<std::string>& texts) {
   if (texts.empty()) throw std::runtime_error("at least one chain A3M is required");
+  std::vector<detail::RawA3m> raw;
+  std::vector<uint8_t> ok;
+  detail::parseRawChainsParallel(texts, false, raw, ok);
+  bool allOk = true;
+  for (uint8_t f : ok) if (!f) { allOk = false; break; }
+  if (allOk) {
+    std::string out;
+    search_detail::appendMultimerRaw(out, raw, nullptr, true);
+    return out;
+  }
   std::vector<A3m> al;
   for (auto& t : texts) al.push_back(parseA3m(t));
   std::string query;
@@ -377,6 +735,24 @@ inline std::string mergeChainA3ms(const std::vector<std::string>& texts) {
   return out + "\n";
 }
 inline std::string concatenateA3mBlocks(const std::string& pairedText, const std::string& unpairedText) {
+  detail::RawA3m pr, ur;
+  if (detail::tryParseA3mRaw(pairedText, false, pr, 8) && detail::tryParseA3mRaw(unpairedText, false, ur, 8)) {
+    std::vector<char> sp, su;
+    if (search_detail::stripSeq(pr.raw(0), pr.length, sp) != search_detail::stripSeq(ur.raw(0), ur.length, su))
+      throw std::runtime_error("the paired and unpaired A3M blocks describe different queries");
+    size_t total = 0;
+    for (int r = 0; r < pr.depth(); ++r) total += 3 + pr.desc(r).size() + pr.raw(r).size();
+    for (int r = 1; r < ur.depth(); ++r) total += 3 + ur.desc(r).size() + ur.raw(r).size();
+    std::string out;
+    out.reserve(total);
+    for (int r = 0; r < pr.depth(); ++r) {
+      out.push_back('>'); out.append(pr.desc(r)); out.push_back('\n'); out.append(pr.raw(r)); out.push_back('\n');
+    }
+    for (int r = 1; r < ur.depth(); ++r) {
+      out.push_back('>'); out.append(ur.desc(r)); out.push_back('\n'); out.append(ur.raw(r)); out.push_back('\n');
+    }
+    return out;
+  }
   A3m p = parseA3m(pairedText), u = parseA3m(unpairedText);
   if (p.sequences[0] != u.sequences[0]) throw std::runtime_error("the paired and unpaired A3M blocks describe different queries");
   std::string out;
@@ -386,6 +762,18 @@ inline std::string concatenateA3mBlocks(const std::string& pairedText, const std
 }
 inline std::string deduplicateUnpairedAgainstPaired(const std::string& unpairedText, const std::string& pairedText) {
   if (pairedText.empty()) return unpairedText;
+  detail::RawA3m pr, ur;
+  if (detail::tryParseA3mRaw(pairedText, false, pr, 8) && detail::tryParseA3mRaw(unpairedText, false, ur, 8)) {
+    const auto kept = search_detail::dedupUnpairedRows(ur, &pr, -1);
+    size_t total = 0;
+    for (int r : kept) total += 3 + ur.desc(r).size() + ur.raw(r).size();
+    std::string out;
+    out.reserve(total);
+    for (int r : kept) {
+      out.push_back('>'); out.append(ur.desc(r)); out.push_back('\n'); out.append(ur.raw(r)); out.push_back('\n');
+    }
+    return out;
+  }
   A3m p = parseA3m(pairedText), u = parseA3m(unpairedText);
   std::set<std::string> seen(p.sequences.begin(), p.sequences.end());
   std::string out;
@@ -399,6 +787,19 @@ inline std::string deduplicateUnpairedAgainstPaired(const std::string& unpairedT
 // cropA3mRows / nonGappedRows / MULTIMER_MSA_CROP (shared/input/chains.js): AF-Multimer's crop_chains
 const int MULTIMER_MSA_CROP = 2048;
 inline std::string cropA3mRows(const std::string& text, int rows) {
+  detail::RawA3m raw;
+  if (detail::tryParseA3mRaw(text, false, raw, 8)) {
+    const int n = std::min(std::max(rows, 0), raw.depth());
+    if (n == 0) return "\n";
+    size_t total = 0;
+    for (int r = 0; r < n; ++r) total += 3 + raw.desc(r).size() + raw.raw(r).size();
+    std::string out;
+    out.reserve(total);
+    for (int r = 0; r < n; ++r) {
+      out.push_back('>'); out.append(raw.desc(r)); out.push_back('\n'); out.append(raw.raw(r)); out.push_back('\n');
+    }
+    return out;
+  }
   A3m a = parseA3m(text);
   std::string out;
   for (size_t r = 0; r < std::min((size_t)std::max(rows, 0), a.raw.size()); ++r)
@@ -406,6 +807,12 @@ inline std::string cropA3mRows(const std::string& text, int rows) {
   return out + "\n";
 }
 inline int nonGappedRows(const std::string& text) {
+  detail::RawA3m raw;
+  if (detail::tryParseA3mRaw(text, false, raw, 8)) {
+    int n = 0;
+    for (int r = 0; r < raw.depth(); ++r) if (search_detail::isNonGappedRaw(raw.raw(r))) ++n;
+    return n;
+  }
   A3m a = parseA3m(text);
   int n = 0;
   for (auto& s : a.sequences) if (s.find_first_not_of('-') != std::string::npos) ++n;
@@ -422,10 +829,75 @@ inline std::string mergeFor(const std::string& model, const std::vector<std::str
 struct Merged { std::string a3m; bool hasPaired = false; std::string paired, unpaired, unpairedProfile; };
 template <class PairedAt>
 inline Merged mergeByChain(const std::vector<std::string>& chainA3ms, const std::string& model,
-                           bool hasPairing, PairedAt pairedAt) {
+                           bool hasPairing, PairedAt pairedAt, bool wantSplitBlocks = true) {
   Merged m;
   m.hasPaired = hasPairing && model != "monomer";
   const bool crop = model == "multimer";      // (the JavaScript's graphFamily(model) === "multimer")
+  const size_t nChains = chainA3ms.size();
+  // Fast single-pass path via detail::RawA3m: parses each chain and paired A3M once instead of up to 8x,
+  // avoiding per-row std::vector<int> deletion allocations and intermediate string serializations.
+  if (nChains > 0) {
+    std::vector<detail::RawA3m> uRaw;
+    std::vector<uint8_t> uOk;
+    detail::parseRawChainsParallel(chainA3ms, false, uRaw, uOk);
+    bool fastOk = true;
+    for (uint8_t f : uOk) if (!f) { fastOk = false; break; }
+    std::vector<detail::RawA3m> pRaw;
+    if (fastOk && m.hasPaired) {
+      pRaw.resize(nChains);
+      for (size_t c = 0; c < nChains; ++c) {
+        const auto& full = pairedAt(c);
+        if (full.empty() || !detail::tryParseA3mRaw(full, false, pRaw[c], 8)) { fastOk = false; break; }
+      }
+    }
+    if (fastOk) {
+      if (m.hasPaired) {
+        if (search_detail::stripJoinedQuery(pRaw) != search_detail::stripJoinedQuery(uRaw))
+          throw std::runtime_error("the paired and unpaired A3M blocks describe different queries");
+      }
+      if (wantSplitBlocks) search_detail::appendForRaw(m.unpairedProfile, model, uRaw, nullptr, true);
+      std::vector<int> pLimits(nChains, 0);
+      std::vector<std::vector<int>> uKeep(nChains);
+      for (size_t c = 0; c < nChains; ++c) {
+        int used = 1;
+        if (m.hasPaired) {
+          const int pLim = crop ? std::min(pRaw[c].depth(), MULTIMER_MSA_CROP / 2) : pRaw[c].depth();
+          pLimits[c] = pLim;
+          if (crop) {
+            used = 0;
+            for (int r = 0; r < pLim; ++r) if (search_detail::isNonGappedRaw(pRaw[c].raw(r))) ++used;
+          }
+          const int uCap = crop ? 1 + std::max(0, MULTIMER_MSA_CROP - used) : -1;
+          uKeep[c] = search_detail::dedupUnpairedRows(uRaw[c], &pRaw[c], uCap);
+        } else {
+          const int uCap = crop ? 1 + std::max(0, MULTIMER_MSA_CROP - used) : -1;
+          uKeep[c] = search_detail::dedupUnpairedRows(uRaw[c], nullptr, uCap);
+        }
+      }
+      if (wantSplitBlocks) {
+        if (m.hasPaired) search_detail::appendRowAlignedRaw(m.paired, pRaw, nullptr, &pLimits, true);
+        search_detail::appendForRaw(m.unpaired, model, uRaw, &uKeep, true);
+        if (m.hasPaired) {
+          const size_t nl1 = m.unpaired.find('\n');
+          const size_t nl2 = nl1 != std::string::npos ? m.unpaired.find('\n', nl1 + 1) : std::string::npos;
+          const size_t tailOff = nl2 != std::string::npos ? nl2 + 1 : m.unpaired.size();
+          m.a3m.reserve(m.paired.size() + (m.unpaired.size() - tailOff));
+          m.a3m.append(m.paired);
+          m.a3m.append(m.unpaired, tailOff, std::string::npos);
+        } else {
+          m.a3m = m.unpaired;
+        }
+      } else {
+        if (m.hasPaired) {
+          search_detail::appendRowAlignedRaw(m.a3m, pRaw, nullptr, &pLimits, true);
+          search_detail::appendForRaw(m.a3m, model, uRaw, &uKeep, false);
+        } else {
+          search_detail::appendForRaw(m.a3m, model, uRaw, &uKeep, true);
+        }
+      }
+      return m;
+    }
+  }
   m.unpairedProfile = mergeFor(model, chainA3ms);
   std::vector<std::string> paired, dedup;
   for (size_t c = 0; c < chainA3ms.size(); ++c) {
