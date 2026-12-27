@@ -184,13 +184,18 @@ frames. Job paths resolve from the job file. Inline `text` can replace
 `path`. Job slots precede comma-separated command-line slots.
 
 * `queryChain` counts polymer chains from zero. `chainMap` maps query chain
-  IDs or indices to file chain IDs. Without a mapping, RNA chains match by
+  IDs or indices to file chain IDs. An exact ID takes precedence even for
+  numeric IDs. Use `chain_0` for the first chain when `0` names another chain.
+  Letter keys are positional only if the job gives no chain IDs.
+  Without a mapping, RNA chains match by
   ID, falling back to RNA chain order only when no IDs match.
 * Query residues count from one. By default the file residue number is the
   query position minus `residueOffset` (zero if absent). A `residueMap`
   instead lists the specific query positions and their file numbers.
   `ranges` takes inclusive pairs of query positions, for example `[[3,8]]`.
-  Each option may also be keyed by query chain.
+  Each option may also be keyed by query chain. The reader reports how many
+  ranges extend beyond the query and how many requested map entries lack
+  a C1′ atom. Ordinary gaps in a partial structure stay masked.
 * The first model supplies RNA ATOM C1′ coordinates (C1* as fallback).
   Missing positions have a zero mask. Non-RNA chains remain masked. An
   empty mapping fails before an alignment search. Protein templates and

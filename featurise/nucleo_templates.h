@@ -36,8 +36,14 @@ struct RnaPositions {
 
 struct RnaTemplateSpec { std::string text, label; Json options; };
 
-// a map's chain key: 2 or "2", "chain_2", a job chain ID, or a letter A..; -1 for anything else
+// A job ID wins over an index, even for numeric IDs. A..Z are positional only without job IDs.
 inline int rnaChainKey(const std::string& key, const std::vector<std::string>& chainIds) {
+  bool named = false;
+  for (size_t i = 0; i < chainIds.size(); ++i) {
+    if (chainIds[i].empty()) continue;
+    if (chainIds[i] == key) return (int)i;
+    named = true;
+  }
   auto parseIdx = [](const std::string& s) -> int {
     if (s.empty() || !std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) return -1;
     errno = 0;
@@ -50,9 +56,7 @@ inline int rnaChainKey(const std::string& key, const std::vector<std::string>& c
   if (key.rfind("chain_", 0) == 0) {
     if (int v = parseIdx(key.substr(6)); v >= 0) return v;
   }
-  for (size_t i = 0; i < chainIds.size(); ++i)
-    if (!chainIds[i].empty() && chainIds[i] == key) return (int)i;
-  if (key.size() == 1 && key[0] >= 'A' && key[0] <= 'Z') return key[0] - 'A';
+  if (!named && key.size() == 1 && key[0] >= 'A' && key[0] <= 'Z') return key[0] - 'A';
   return -1;
 }
 
@@ -144,6 +148,7 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
 // atomised residues, so map by polymer index and residue, not token offset.
 struct RnaTemplateSlot {
   std::string label;
+  std::vector<std::string> warnings;
   std::map<std::pair<int, int>, std::array<double, 3>> coords;
 };
 
@@ -178,7 +183,9 @@ inline RnaTemplateSlot mapRnaTemplate(const RnaTemplateSpec& spec, const std::ve
       throw std::runtime_error("RNA template chainMap must be a nonempty object instead of chain/queryChain");
     for (const auto& [name, id] : mapping->o) {
       if (!id.isString()) throw std::runtime_error("RNA template chainMap values must be file chain IDs");
-      add(rnaChainKey(name, ids), id.s);
+      const int i = rnaChainKey(name, ids);
+      if (i < 0) throw std::runtime_error("RNA template chainMap: unknown query chain " + name);
+      add(i, id.s);
     }
   } else if (chain || query) {
     if (chain && !chain->isString()) throw std::runtime_error("RNA template chain must be a file chain ID");
@@ -220,12 +227,14 @@ inline RnaTemplateSlot mapRnaTemplate(const RnaTemplateSpec& spec, const std::ve
     const Json *range = ranges[i], *map = maps[i], *offset = offsets[i];
     if (map && offset) throw std::runtime_error("RNA template cannot combine residueMap and residueOffset for one chain");
     std::vector<bool> use(length + 1, !range);
+    size_t clipped = 0, missing = 0;
     if (range) {
       if (!range->isArray()) throw std::runtime_error("RNA template ranges must be a list of [first, last]");
       for (const auto& r : range->a) {
         if (!r.isArray() || r.a.size() != 2) throw std::runtime_error("RNA template ranges must be a list of [first, last]");
         int lo = rnaInteger(r.a[0], "range start"), hi = rnaInteger(r.a[1], "range end");
         if (lo < 1 || hi < lo) throw std::runtime_error("RNA template ranges must be ordered and one-based");
+        if (hi > length) ++clipped;
         if (lo <= length) std::fill(use.begin() + lo, use.begin() + std::min(hi, length) + 1, true);
       }
     }
@@ -246,12 +255,18 @@ inline RnaTemplateSlot mapRnaTemplate(const RnaTemplateSpec& spec, const std::ve
       const long long number = map ? residues.at(j) : j - delta;
       auto at = file.c1.find(id + ":" + std::to_string(number));
       if (at != file.c1.end()) slot.coords[{i, j}] = at->second;
+      else if (map) ++missing;
     }
     if (slot.coords.size() == before) {
       if (map) throw std::runtime_error("RNA template residueMap matched 0 tokens");
       if (mapping || chain || query)
         throw std::runtime_error("RNA template mapped 0 tokens for chain " + id + "; check numbering and ranges");
     }
+    const std::string who = "query chain " + std::to_string(i) + " (file chain " + id + "): ";
+    if (clipped) slot.warnings.push_back(who + "clipped " + std::to_string(clipped) + (clipped == 1 ? " range" : " ranges") +
+                                         " at query length " + std::to_string(length));
+    if (missing) slot.warnings.push_back(who + "skipped " + std::to_string(missing) +
+                                         (missing == 1 ? " residueMap entry" : " residueMap entries") + " without a matching C1' atom");
   }
   if (slot.coords.empty()) throw std::runtime_error("RNA template structure mapped 0 tokens; check chain, residue numbering and ranges");
   return slot;
@@ -343,6 +358,7 @@ inline void nucleoTemplates(Entries& E, std::vector<std::string>& said, const Ba
   E.m("batch.rnaTemplates", (double)slots.size());
   for (size_t k = 0; k < slots.size(); ++k) {
     const auto& slot = slots[k];
+    for (const auto& w : slot.warnings) said.push_back("warning: RNA template " + std::to_string(k) + ", " + w);
     int covered = 0;
     std::vector<float> coords((size_t)b.tokens * 3, 0.f), mask(b.tokens, 0.f);
     for (int t = 0; t < b.tokens; ++t) {

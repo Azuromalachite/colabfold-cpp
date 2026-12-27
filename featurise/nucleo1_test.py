@@ -60,6 +60,7 @@ class Nucleo1Test(unittest.TestCase):
             job.write_text(json.dumps(body))
             command.append(f"--job={job}")
         result = subprocess.run(command, capture_output=True, text=True)
+        self.report = result.stdout + result.stderr
         if error:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
@@ -206,6 +207,34 @@ class Nucleo1Test(unittest.TestCase):
         self.export(chains, nucleo={"templates": [{"text": frame, "queryChain": 0}]}, error="non-RNA chain")
         incomplete = {"text": frame, "chainMap": {"Z": "Y", "Y": "Z"}, "residueOffset": {"Y": 20}}
         self.export(chains, nucleo={"templates": [incomplete]}, error="mapped 0 tokens for chain Z")
+
+    def test_chain_keys_prefer_query_ids_to_indices_and_positional_letters(self):
+        frame = {"text": pdb([(1, 2, 3)], "R")}
+        chains = [{"rna": {"id": name, "sequence": "GG", "unpairedMsa": ""}} for name in ("Y", "Z")]
+        wrong = dict(frame, chainMap={"A": "R"})
+        self.export(chains, nucleo={"templates": [wrong]}, error="unknown query chain A")
+        wrong = dict(frame, chainMap={"Y": "R"}, ranges={"A": [[1, 2]]})
+        self.export(chains, nucleo={"templates": [wrong]}, error="unknown or duplicate query chain A")
+        data = self.export(
+            chains,
+            nucleo={"templates": [dict(frame, chainMap={key: "R"}) for key in ("Y", "1", "chain_0")]},
+        )
+        self.check_slot(data, 0, [(1, 2, 3), None, None, None])
+        self.check_slot(data, 1, [None, None, (1, 2, 3), None])
+        self.check_slot(data, 2, [(1, 2, 3), None, None, None])
+
+    def test_explicit_mapping_reports_partial_drops_and_clipped_ranges(self):
+        chains = [{"rna": {"id": "Y", "sequence": "GGG", "unpairedMsa": ""}}]
+        frame = {"text": pdb([(1, 2, 3)], "R")}
+        gaps = self.export(chains, nucleo={"templates": [frame]})
+        self.check_slot(gaps, 0, [(1, 2, 3), None, None])
+        self.assertNotIn("warning: RNA template", self.report)
+        partial = dict(frame, ranges=[[1, 5], [8, 9]], residueMap={"1": 1, "2": 9, "3": 10})
+        data = self.export(chains, nucleo={"templates": [partial]})
+        self.check_slot(data, 0, [(1, 2, 3), None, None])
+        self.assertIn("warning: RNA template 0, query chain 0 (file chain R)", self.report)
+        self.assertIn("skipped 2 residueMap entries", self.report)
+        self.assertIn("clipped 2 ranges at query length 3", self.report)
 
     def test_mmcif_models_gaps_and_insertion_codes(self):
         a, b = (1, 2, 3), (4, 5, 6)
