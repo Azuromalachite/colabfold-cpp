@@ -2333,6 +2333,7 @@ inline Af2Export exportAf2(const Args& args) {
   // Each chain's k-th template belongs to slot k. Search hits join the first slot.
   const std::string templatePad = args.option("template-pad", "zero");
   if (templatePad != "gap" && templatePad != "zero") throw std::runtime_error("--template-pad is gap or zero, not " + templatePad);
+  for (const auto& c : searchChains) (void)templateQueryChain(c);
   if (!searchChains.empty() && !searched) throw std::runtime_error("--template-search-chains needs --search: the hits come from that search");
   if (slotCount) {
     std::vector<int> offsets;

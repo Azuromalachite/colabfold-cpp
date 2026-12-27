@@ -651,6 +651,30 @@ inline double parseFloat(std::string_view sv) {
   }
   return jsParseFloat(std::string(sv));
 }
+// Zero-alloc optional mmCIF float: empty / "." / "?" -> NaN; malformed non-numeric or trailing garbage throws.
+inline double parseCifOptionalDouble(std::string_view sv, const char* what) {
+  sv = trimView(sv);
+  if (sv.empty() || sv == "?" || sv == ".") return std::numeric_limits<double>::quiet_NaN();
+  double fast = 0.0;
+  if (tryParseFixedDouble(sv, fast)) return fast;
+  char stackBuf[64];
+  std::string heapBuf;
+  const char* cstr = nullptr;
+  if (sv.size() < sizeof(stackBuf)) {
+    std::memcpy(stackBuf, sv.data(), sv.size());
+    stackBuf[sv.size()] = '\0';
+    cstr = stackBuf;
+  } else {
+    heapBuf.assign(sv);
+    cstr = heapBuf.c_str();
+  }
+  char* endp = nullptr;
+  errno = 0;
+  const double v = std::strtod(cstr, &endp);
+  if (endp == cstr || *endp != '\0')
+    throw std::runtime_error(std::string("mmCIF has invalid ") + what + ": \"" + std::string(sv) + "\"");
+  return v;
+}
 // Fast zero-alloc jsNumberOf matching JS Number(text) semantics (blank -> 0, exact fallback for hex/exp/etc.).
 inline double parseNumberView(std::string_view sv) {
   sv = trimView(sv);
@@ -910,10 +934,10 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
         a.key.reserve(1 + lch.size() + 1 + label.size());
         a.key.push_back('L'); a.key.append(lch); a.key.push_back('\0'); a.key.append(label);
       }
-      a.x = cif_detail::parseFloat(pick(cX, "?"));
-      a.y = cif_detail::parseFloat(pick(cY, "?"));
-      a.z = cif_detail::parseFloat(pick(cZ, "?"));
-      double occ = cif_detail::parseFloat(pick(cOcc, "1"));
+      a.x = cif_detail::parseCifOptionalDouble(pick(cX, "?"), "Cartn_x");
+      a.y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
+      a.z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
+      double occ = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
       a.occupancy = std::isnan(occ) || occ == 0 ? 0 : occ;
       atoms.push_back(std::move(a));
     }
@@ -1361,9 +1385,9 @@ inline TemplateStructure residuesFromCifWithIndex(
         // atom present and occupancy is only recorded beside it (structure.py to_res_arrays). Occupancy only chooses between
         // alternate locations below. colabfold-cpp#3: a template whose atoms were all 0.00 aborted the whole job.)
         // A present atom needs three coordinates that stay finite in the float template slot.
-        const double x = cif_detail::parseFloat(pick(cX, "?"));
-        const double y = cif_detail::parseFloat(pick(cY, "?"));
-        const double z = cif_detail::parseFloat(pick(cZ, "?"));
+        const double x = cif_detail::parseCifOptionalDouble(pick(cX, "?"), "Cartn_x");
+        const double y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
+        const double z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
             !std::isfinite((float)x) || !std::isfinite((float)y) || !std::isfinite((float)z))
           continue;
@@ -1381,7 +1405,7 @@ inline TemplateStructure residuesFromCifWithIndex(
         double occ = 0.0;
         if (!altLoc.empty()) {
           anyAltLoc = true;
-          const double rawOcc = cif_detail::parseFloat(pick(cOcc, "1"));
+          const double rawOcc = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
           occ = std::isnan(rawOcc) || rawOcc == 0 ? 0 : rawOcc;
         }
         atoms.push_back({pick(cAuthAtom, pick(cLabelAtom, "")), altLoc, comp, lch, pick(cEntity, ""),

@@ -1421,15 +1421,17 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           return nullptr;
         };
         const bool both = o.atomizedBackboneBonds == 2;
-        if (!both && nitrogen >= 0 && sameChain(span.residue - 1) && spanOf(span.residue - 1) == nullptr) link(span.from - 1, span.from + nitrogen);
+        if (!both && nitrogen >= 0 && sameChain(span.residue - 1) && spanOf(span.residue - 1) == nullptr)
+          link(span.from - 1, span.from + (span.oneToken ? 0 : nitrogen));
         if (carbon >= 0 && sameChain(span.residue + 1) && (!both || spanOf(span.residue + 1) != nullptr)) {
           const ModifiedSpan* next = spanOf(span.residue + 1);
           int into = 0;
           if (next) {
             into = -1;
-            for (size_t k = 0; k < next->atoms.size(); ++k) if (next->atoms[k].name == (nucleic ? "P" : "N")) { into = (int)k; break; }
+            for (size_t k = 0; k < next->atoms.size(); ++k)
+              if (next->atoms[k].name == (nucleic ? "P" : "N")) { into = next->oneToken ? 0 : (int)k; break; }
           }
-          if (into >= 0) link(span.from + carbon, span.from + span.count + into);
+          if (into >= 0) link(span.from + (span.oneToken ? 0 : carbon), span.from + span.count + into);
         }
       }
     }

@@ -83,6 +83,17 @@ int main() {
       "CA ALA A 1 1.0\n",
       "mmCIF incomplete row");
 
+  // 5. Malformed PDB B-factor must be rejected; blank B-factor stays 0.0.
+  expectRejected(
+      "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 42junk          N\n",
+      "PDB malformed B-factor");
+  {
+    auto blankB = omm_relax::readPdb(
+        "ATOM      1  N   ALA A   1       1.000   2.000   3.000  1.00                 N\n");
+    assert(blankB.chains.size() == 1 && blankB.chains[0].size() == 1 && blankB.chains[0][0].atoms.size() == 1);
+    assert(blankB.chains[0][0].atoms[0].bfactor == 0.0);
+  }
+
   std::printf("relax_io_test: ok\n");
   return 0;
 }

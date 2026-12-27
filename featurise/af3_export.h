@@ -672,15 +672,19 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   // packs a chain's first template (web/af3-model.js packTemplateSlots; a slot a chain refused six copies of a homomer)
   auto searchChains = splitNonEmpty(args.option("template-search-chains"), ',');
   if (!searchChains.empty()) {
-    if (!found.searched) throw std::runtime_error("--template-search-chains needs --search: the hits come from that search");
-    std::map<int, std::vector<search::Hit>> byChain;
-    for (auto& [at, hits] : found.hits) byChain[at < (int)found.proteinAt.size() ? found.proteinAt[at] : at] = hits;
-    std::vector<TemplatePart> parts;
+    std::vector<int> parsedSearchChains;
+    parsedSearchChains.reserve(searchChains.size());
     for (auto& c : searchChains) {
       const double rawChain = jsNumberOf(c);
       if (!jsIsInteger(rawChain) || rawChain < 0 || rawChain >= INT32_MAX)
         throw std::runtime_error("--template-search-chains: invalid chain index \"" + c + "\"");
-      const int chain = (int)rawChain;
+      parsedSearchChains.push_back((int)rawChain);
+    }
+    if (!found.searched) throw std::runtime_error("--template-search-chains needs --search: the hits come from that search");
+    std::map<int, std::vector<search::Hit>> byChain;
+    for (auto& [at, hits] : found.hits) byChain[at < (int)found.proteinAt.size() ? found.proteinAt[at] : at] = hits;
+    std::vector<TemplatePart> parts;
+    for (int chain : parsedSearchChains) {
       auto it = byChain.find(chain);
       if (it == byChain.end() || it->second.empty()) throw std::runtime_error("the search found no template for chain " + std::to_string(chain + 1));
       const search::Hit& best = it->second[0];
