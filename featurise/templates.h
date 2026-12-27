@@ -679,7 +679,10 @@ inline double parseCifOptionalDouble(std::string_view sv, const char* what) {
     if (i < n && (sv[i] == '+' || sv[i] == '-')) num += sv[i++];
     ok = digits() > 0;
   }
-  if (ok && i == n) return std::strtod(num.c_str(), nullptr);
+  if (ok && i == n) {
+    const double v = std::strtod(num.c_str(), nullptr);
+    return std::isfinite(v) ? v : std::numeric_limits<double>::quiet_NaN();
+  }
   std::string word(sv.substr(body));
   for (char& c : word) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
   if (word == "nan" || word == "inf" || word == "infinity") return std::numeric_limits<double>::quiet_NaN();
