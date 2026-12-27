@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -236,6 +237,37 @@ inline void applyProcessFlags(const Args& args) {
     if (n == "msa-server") search::setMsaServer(v);
     else if (n == "ccd-dir") setCcdCacheDir(v);
     else fetch::acceptModelTerms(v);
+  }
+}
+
+// the names each featuriser PROGRAM knows ("af3" is af3-featurise): what its exporter and withPairing read, and --annotated-topology,
+// which prepare-input writes into featurise-flags.json for every one of them. featurise/unknown_flags_test.py holds these to
+// the exporters' own args.option and args.has. (inputFlags above is one list for all the ports)
+inline const std::set<std::string>& featuriserFlags(const std::string& port) {
+  static const std::map<std::string, std::set<std::string>> s = {
+      {"af3", {"a3m", "affinity", "affinity-binder", "affinity-coords", "annotated-topology", "atomize", "ccd", "contacts",
+               "contacts-top", "cyclic-chains", "family", "job", "kinds", "ligands", "max-msa", "mfold", "mfold-ensemble",
+               "mfold-out", "mfold-weights", "modify", "no-span-chains", "no-weights", "pair-by", "paired-a3m", "search",
+               "search-templates", "searched", "seed", "sequence", "smiles", "template", "template-search-chains",
+               "template-slots", "wide-tokens"}},
+      {"af2", {"a3m", "annotated-topology", "defaults", "job", "max-extra", "max-msa", "msa-mask", "pair-by", "paired-a3m",
+               "recycles", "search", "seed", "sequence", "template", "template-pad", "template-search-chains", "use-dropout",
+               "weights"}},
+      {"ef2", {"a3m", "annotated-topology", "ccd", "job", "kinds", "ligands", "max-msa", "modify", "sequence", "smiles",
+               "weights"}},
+      {"bioemu2", {"a3m", "annotated-topology", "ccd", "contacts", "job", "lag-ns", "max-msa", "mode", "pair-by", "paired-a3m",
+                   "physicality", "propagate-from", "propagation-steps", "sequence", "steering"}}};
+  return s.at(port);
+}
+// a name the program does not know is refused: --a3ms=<file> featurised with no alignment, and exited 0. 🔴 ONLY A FEATURISER
+// PROGRAM'S OWN main CALLS THIS: a port hands featuriseAf3Into and its siblings the whole command, --steps and all.
+// (no output directory: the program prints its usage instead)
+inline void refuseUnknownFlags(const Args& args, const std::string& port) {
+  if (args.positional.empty()) return;
+  for (auto& a : args.list) {
+    const std::string n = flagName(a);
+    if (a.compare(0, 2, "--") != 0 || processFlags().count(n) || featuriserFlags(port).count(n)) continue;
+    throw std::runtime_error("unknown flag --" + n + ": " + port + "-featurise does not take this flag");
   }
 }
 

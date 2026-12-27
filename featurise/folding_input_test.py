@@ -503,8 +503,9 @@ _condition_InternalCoordinate_1_atom.val2
             for port in ('af3', 'bioemu2'):
                 with self.subTest(symbol=symbol, port=port):
                     out = self.root / f'{symbol}-{port}'
-                    result = subprocess.run([str(BINARY), f'{port}-featurise', str(out),
-                                             '--no-weights', '--annotated-topology', '--family=alphafold3', f'--job={source}'],
+                    family = ['--no-weights', '--family=alphafold3'] if port == 'af3' else []
+                    result = subprocess.run([str(BINARY), f'{port}-featurise', str(out), *family,
+                                             '--annotated-topology', f'--job={source}'],
                                             capture_output=True, text=True)
                     if atomic_number is None:
                         self.assertNotEqual(result.returncode, 0)
@@ -537,7 +538,8 @@ _condition_InternalCoordinate_1_atom.val2
                 out = {}
                 for name in ('plain', 'typed'):
                     dest = self.root / f'features-{port}-{family}-{name}'
-                    result = subprocess.run([str(BINARY), f'{port}-featurise', str(dest), '--no-weights', f'--family={family}',
+                    flags = ['--no-weights', f'--family={family}'] if port == 'af3' else []
+                    result = subprocess.run([str(BINARY), f'{port}-featurise', str(dest), *flags,
                                              f'--job={self.root / (name + ".json")}'], capture_output=True, text=True)
                     out[name] = (result, dest)
                 result, dest = out['typed']

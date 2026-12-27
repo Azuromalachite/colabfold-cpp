@@ -126,6 +126,7 @@ CPU boundary regressions (no weights or GPU):
 ```sh
 LOCALFOLD_TEST_NATIVE=/absolute/path/to/featurise python3 featurise/folding_input_test.py
 LOCALFOLD_TEST_NATIVE=/absolute/path/to/featurise python3 featurise/protein_crop_test.py
+LOCALFOLD_TEST_NATIVE=/absolute/path/to/featurise python3 featurise/unknown_flags_test.py
 c++ -std=c++17 -O2 -ffp-contract=off featurise/folding_output_test.cpp -o /tmp/folding_output_test -lz
 /tmp/folding_output_test
 c++ -std=c++17 -O2 -ffp-contract=off featurise/bioemu2_physicality_test.cpp -o /tmp/bioemu2_physicality_test

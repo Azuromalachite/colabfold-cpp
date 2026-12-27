@@ -56,7 +56,7 @@ static int inputMain(int argc, char** argv, bool publish) {
 static int af3Main(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
-  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
+  try { lf::standalone::refuseUnknownFlags(args, "af3"); lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   if (args.positional.empty()) {
     fprintf(stderr, "usage: af3-featurise <out dir> --no-weights --family=<model> (--job=<job.json> | --sequence=...)\n");
     return 2;
@@ -76,7 +76,7 @@ static int af3Main(int argc, char** argv) {
 static int af2Main(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
-  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
+  try { lf::standalone::refuseUnknownFlags(args, "af2"); lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   if (args.positional.empty()) {
     fprintf(stderr, "usage: af2-featurise <out dir> --weights=<dir> (--job=<job.json> | --sequence=...) [--seed=N] [--use-dropout]\n");
     return 1;
@@ -93,7 +93,7 @@ static int af2Main(int argc, char** argv) {
 static int esmfold2Main(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
-  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
+  try { lf::standalone::refuseUnknownFlags(args, "ef2"); lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   try {
     lf::featuriseEsmfold2Into(args, args.positional);
   } catch (const std::exception& e) {
@@ -106,7 +106,7 @@ static int esmfold2Main(int argc, char** argv) {
 static int bioemu2Main(int argc, char** argv) {
   std::vector<std::string> list(argv + 1, argv + argc);
   lf::Args args(list);
-  try { lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
+  try { lf::standalone::refuseUnknownFlags(args, "bioemu2"); lf::standalone::applyProcessFlags(args); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 2; }
   try {
     lf::featuriseBioemu2Into(args, args.positional);
   } catch (const std::exception& e) {

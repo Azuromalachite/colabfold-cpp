@@ -38,8 +38,9 @@ for port in ['af2','bioemu2']:
                 x['protein'].pop('unpairedMsa'); x['protein'].pop('pairedMsa')
         path=out/port/variant;path.mkdir(parents=True)
         source=path/'job.json';source.write_text(json.dumps(job))
-        cmd=[str(args.featuriser_dir.resolve()/f'{port}-featurise'),str(path),f'--job={source}',f'--ccd={args.ccd.resolve()}']
+        cmd=[str(args.featuriser_dir.resolve()/f'{port}-featurise'),str(path),f'--job={source}']
         if port=='af2':cmd += [f'--weights={args.af2_weights.resolve()}','--recycles=1']
+        else:cmd += [f'--ccd={args.ccd.resolve()}']
         p=subprocess.run(cmd,text=True,capture_output=True)
         (path/'log.txt').write_text(p.stdout+p.stderr)
         assert p.returncode==0,p.stderr
