@@ -532,11 +532,19 @@ inline int augmentEdge(Network& net, int u, int v, int iuv, int deltaIn, int rev
 }
 
 inline int findBase(int u, std::vector<int>& base) {
-  if (base[u] == NO_VERTEX) return NO_VERTEX;
-  if (base[u] == BLOSSOM_BASE) return u;
-  const int b = findBase(base[u], base);
-  base[u] = b;
-  return b;
+  int* bp = base.data();
+  int p = bp[u];
+  if (p == NO_VERTEX) return NO_VERTEX;
+  if (p == BLOSSOM_BASE) return u;
+  int r = p;
+  while (bp[r] != BLOSSOM_BASE && bp[r] != NO_VERTEX) r = bp[r];
+  const int res = (bp[r] == NO_VERTEX) ? NO_VERTEX : r;
+  while (u != r) {
+    const int nxt = bp[u];
+    bp[u] = res;
+    u = nxt;
+  }
+  return res;
 }
 
 inline void pathToSInto(int x, std::vector<SE>& sw, std::vector<int>& base, std::vector<int>& path) {
@@ -553,6 +561,7 @@ struct SearchState {
   std::vector<SE> sw;
   std::vector<int> base, tree, scanQ;
   std::vector<int> pu, pv;
+  int initSize = 0;
 };
 
 inline int makeBlossom(Network& net, SearchState& st, int u, int v, int iuv, int bu, int bv) {
@@ -636,50 +645,113 @@ inline void pullFlow(Network& net, std::vector<SE>& sw, int x, int y, int delta,
 
 inline int balancedNetworkSearchWithState(Network& net, restore_detail::SearchState& st, bool change = true) {
   using namespace restore_detail;
-  const int n2 = 2 * (int)net.vertices.size() + 2;
-  st.sw.assign(n2, SE{NO_VERTEX, 0});
-  st.base.assign(n2, NO_VERTEX);
-  st.tree.assign(n2, TREE_NOT_IN_M);
+  const int nVerts = (int)net.vertices.size();
+  const int n2 = 2 * nVerts + 2;
+  if (n2 > st.initSize) {
+    st.sw.resize(n2, SE{NO_VERTEX, 0});
+    st.base.resize(n2, NO_VERTEX);
+    st.tree.resize(n2, TREE_NOT_IN_M);
+    st.initSize = n2;
+  }
+  if ((int)st.scanQ.capacity() < n2) st.scanQ.reserve(n2);
   st.scanQ.clear();
   st.scanQ.push_back(0);
   auto& sw = st.sw;
   auto& base = st.base;
   auto& tree = st.tree;
   auto& scanQ = st.scanQ;
+  struct ResetGuard {
+    SearchState& s;
+    ~ResetGuard() {
+      auto* bp = s.base.data();
+      auto* tp = s.tree.data();
+      auto* sp = s.sw.data();
+      for (int x : s.scanQ) {
+        const int px = prim(x);
+        bp[x] = NO_VERTEX;
+        bp[px] = NO_VERTEX;
+        tp[x] = TREE_NOT_IN_M;
+        tp[px] = TREE_NOT_IN_M;
+        sp[x] = SE{NO_VERTEX, 0};
+        sp[px] = SE{NO_VERTEX, 0};
+      }
+    }
+  } resetGuard{st};
   base[1] = 0;
   base[0] = BLOSSOM_BASE;
   tree[0] = TREE_IN_1;
   net.notSimple = 0;
   auto mark = [&](int x, int m) { if (tree[x] < m) tree[x] = m; };
+  const BnsVertex* verts = net.vertices.data();
+  const BnsEdge* edges = net.edges.data();
+
+  auto visitNeighbor = [&](int u, int& bu, int v, int iuv, int rc) -> int {
+    if (rc <= 0) return -1;
+    if (sw[u].first == v && secondVertex(net, sw[u]) == u) return -1;
+    const int bv = findBase(v, base);
+    if (bv == NO_VERTEX) {
+      scanQ.push_back(v);
+      mark(v, TREE_IN_1);
+      mark(prim(v), TREE_IN_2);
+      sw[v] = {u, iuv};
+      base[prim(v)] = v;
+      base[v] = BLOSSOM_BASE;
+    } else if (tree[prim(v)] >= TREE_IN_2BLOSS &&
+               !(sw[prim(u)].first == prim(v) && secondVertex(net, sw[prim(u)]) == prim(u)) && bu != bv) {
+      const int w = makeBlossom(net, st, u, v, iuv, bu, bv);
+      bu = w;
+      if (prim(w) == 1) {
+        const int delta = findPathCap(net, sw, 0, 1, 10000);
+        pullFlow(net, sw, 0, 1, delta, 0, change);
+        return delta;
+      }
+    }
+    return -1;
+  };
+
   for (size_t k = 0; k < scanQ.size(); k += 1) {
     const int u = scanQ[k];
     int bu = findBase(u, base);
-    const int degree = degreeOf(net, u);
-    for (int i = 0; i < degree; i += 1) {
-      const SE vi = neighbourOf(net, u, i);
-      const int v = vi.first, iuv = vi.second;
-      if (v == NO_VERTEX) continue;
-      const bool isTreeEdge = sw[u].first == v && secondVertex(net, sw[u]) == u;
-      if (isTreeEdge) continue;
-      const int rc = rescap(net, u, v, iuv);
-      if (rc <= 0) continue;
-      const int bv = findBase(v, base);
-      if (bv == NO_VERTEX) {
-        scanQ.push_back(v);
-        mark(v, TREE_IN_1);
-        mark(prim(v), TREE_IN_2);
-        sw[v] = {u, iuv};
-        base[prim(v)] = v;
-        base[v] = BLOSSOM_BASE;
-      } else if (tree[prim(v)] >= TREE_IN_2BLOSS &&
-                 !(sw[prim(u)].first == prim(v) && secondVertex(net, sw[prim(u)]) == prim(u)) && bu != bv) {
-        const int w = makeBlossom(net, st, u, v, iuv, bu, bv);
-        bu = w;
-        if (prim(w) == 1) {
-          const int delta = findPathCap(net, sw, 0, 1, 10000);
-          pullFlow(net, sw, 0, 1, delta, 0, change);
-          return delta;
-        }
+    const int iu = u - 2;
+    if (iu >= 0) {
+      const BnsVertex& vu = verts[iu >> 1];
+      if (vu.cap <= 0) continue;
+      // neigh == 0: s/t edge
+      {
+        const int v = u & 1;
+        const int iuv = -(v + 1);
+        const int f = vu.flow & FLOW_MASK;
+        const int rc = !(v & 1) ? f : (vu.cap - f);
+        const int res = visitNeighbor(u, bu, v, iuv, rc);
+        if (res >= 0) return res;
+      }
+      // neigh >= 1: graph edges
+      const int uBack = u & 1;
+      const int* eList = vu.edges.data();
+      const int nE = (int)vu.edges.size();
+      for (int j = 0; j < nE; j += 1) {
+        const int ie = eList[j];
+        const BnsEdge& e = edges[ie];
+        if (!(e.cap & FLOW_MASK) || e.forbidden) continue;
+        const int f = e.flow & FLOW_MASK;
+        const int rc = uBack ? f : (e.cap - f);
+        if (rc <= 0) continue;
+        const int v = (iu ^ (2 * e.n12 + 1)) + 2;
+        const int res = visitNeighbor(u, bu, v, ie, rc);
+        if (res >= 0) return res;
+      }
+    } else {
+      const int uBit = u & 1;
+      for (int i = 0; i < nVerts; i += 1) {
+        const BnsVertex& vi = verts[i];
+        if (!(vi.cap & FLOW_MASK)) continue;
+        const int f = vi.flow & FLOW_MASK;
+        const int rc = uBit ? f : (vi.cap - f);
+        if (rc <= 0) continue;
+        const int v = 2 * i + 2 + uBit;
+        const int iuv = -(v + 1);
+        const int res = visitNeighbor(u, bu, v, iuv, rc);
+        if (res >= 0) return res;
       }
     }
   }
@@ -1133,19 +1205,31 @@ inline bool includes(const std::vector<int>& v, int x) { return indexOf(v, x) >=
 // The smallest ring through bond `ord` of atom `a` (is_bond_in_Nmax_memb_ring), 0 if none.
 inline int minRingThroughBond(std::vector<RestoreAtom>& at, int a, int ord, int max) {
   const int b = at[a].neighbor[ord];
-  std::vector<int> dist(at.size(), 0);
-  std::vector<int> queue;
-  queue.reserve(at.size());
+  const int n = (int)at.size();
+  int distStack[256];
+  int queueStack[256];
+  std::vector<int> distHeap, queueHeap;
+  int* dist = distStack;
+  int* queue = queueStack;
+  if (n <= 256) {
+    std::memset(distStack, 0, (size_t)n * sizeof(int));
+  } else {
+    distHeap.assign(n, 0);
+    queueHeap.resize(n);
+    dist = distHeap.data();
+    queue = queueHeap.data();
+  }
+  int qHead = 0, qTail = 0;
   dist[b] = 1;
-  queue.push_back(b);
-  for (size_t q = 0; q < queue.size(); q += 1) {
-    const int u = queue[q];
+  queue[qTail++] = b;
+  while (qHead < qTail) {
+    const int u = queue[qHead++];
     const int du = dist[u];
     if (du >= max) break;
     for (int w : at[u].neighbor) {
       if (u == b && w == a) continue;
       if (w == a) return du + 1;
-      if (!dist[w]) { dist[w] = du + 1; queue.push_back(w); }
+      if (!dist[w]) { dist[w] = du + 1; queue[qTail++] = w; }
     }
   }
   return 0;
@@ -1224,7 +1308,9 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   if (moreMetals) throw std::runtime_error("inchi-restore: an atom the library treats as a metal is not ported");
 
   // ---- nCountBnsSizes
+  const auto& cnList = CN_LIST();
   std::vector<TCGroup> pTCG;
+  pTCG.reserve(groups.size() + 8);
   auto registerG = [&](int type, int ord, int vcap, int vflow, int ecap, int eflow, int nEdges) {
     int i = -1;
     for (size_t q = 0; q < pTCG.size(); ++q)
@@ -1251,7 +1337,7 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   }
   for (int i = 0; i < n; i += 1) {
     if (pVA[i].cnListIndex) {
-      const CnEntry& cn = CN_LIST()[pVA[i].cnListIndex - 1];
+      const CnEntry& cn = cnList[pVA[i].cnListIndex - 1];
       if (cn.bits != -1) {
         for (const auto& v : cn.pCN) {
           for (const auto& e : v.e) {
@@ -1271,7 +1357,7 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
       }
     }
     // JS: `continue` on a metal ChargeStruct skips the endpoint registration below
-    if (pVA[i].cnListIndex && CN_LIST()[pVA[i].cnListIndex - 1].bits == -1) continue;
+    if (pVA[i].cnListIndex && cnList[pVA[i].cnListIndex - 1].bits == -1) continue;
     if (at[i].endpoint < 0) throw std::runtime_error("inchi-restore: an endpoint of no tautomeric group");
     if (at[i].endpoint) {
       registerG(VT_TGROUP, at[i].endpoint, 0, 0, tautEndpointEdgeCap(at, pVA, i), 0, 0);
@@ -1308,6 +1394,7 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   for (int i = 0; i < n; i += 1) {
     const int v = newVertex(net, VT_ATOM);
     net.vertices[v].cap = net.vertices[v].cap0 = (at[i].chemBondsValence - at[i].valence) + pVA[i].cInitFreeValences;
+    net.vertices[v].edges.reserve(at[i].valence + 2);
     net.vertices[v].edges.assign(at[i].valence, -1);
   }
   for (int i = 0; i < n; i += 1) {
@@ -1385,10 +1472,18 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
     };
     for (int c = 0; c < n; c += 1) {
       if (!pVA[c].cnListIndex) continue;
-      const CnEntry& cn = CN_LIST()[pVA[c].cnListIndex - 1];
+      const CnEntry& cn = cnList[pVA[c].cnListIndex - 1];
       if (cn.bits == -1) throw std::runtime_error("inchi-restore: metal ChargeStruct");
       const int base = (int)net.vertices.size() - 1;
-      std::vector<int> vOf(cn.len, -1);
+      int vOfBuf[16];
+      std::vector<int> vOfHeap;
+      int* vOf = vOfBuf;
+      if (cn.len <= 16) {
+        for (int q = 0; q < cn.len; ++q) vOfBuf[q] = -1;
+      } else {
+        vOfHeap.assign(cn.len, -1);
+        vOf = vOfHeap.data();
+      }
       for (int i1 = 0; i1 < cn.len; i1 += 1) {
         const CnVertex& t = cn.pCN[i1];
         if (!isChrgStruct(t.type)) continue;
@@ -1521,9 +1616,8 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   return built;
 }
 
-// RunBnsRestoreOnce.
-inline int runBnsRestoreOnce(Network& net) {
-  restore_detail::SearchState st;
+// RunBnsRestoreOnce (with reusable SearchState).
+inline int runBnsRestoreOnceWithState(Network& net, restore_detail::SearchState& st) {
   int total = 0;
   for (;;) {
     int delta = 0;
@@ -1535,6 +1629,11 @@ inline int runBnsRestoreOnce(Network& net) {
     if (delta <= 0) break;
   }
   return total;
+}
+
+inline int runBnsRestoreOnce(Network& net) {
+  restore_detail::SearchState st;
+  return runBnsRestoreOnceWithState(net, st);
 }
 
 namespace restore_detail {
@@ -1585,27 +1684,36 @@ inline std::vector<RestoreAtom> atomsFromComponent(const ParsedComponent& comp) 
   std::vector<RestoreAtom> at;
   at.reserve(n);
   for (int i = 0; i < n; ++i) {
-    RestoreAtom a;
+    RestoreAtom& a = at.emplace_back();
     a.z = elementNumber(comp.atoms[i]);
     a.symbol = comp.atoms[i];
     a.numH = comp.fixedH[i];
-    at.push_back(a);
   }
   std::vector<std::pair<int, int>> pairs;
+  pairs.reserve(comp.bonds.size());
   for (const auto& p : comp.bonds) {
     if (p.first < 0 || p.first >= n || p.second < 0 || p.second >= n || p.first == p.second)
       throw std::runtime_error("inchi-restore: bond atom index out of range");
     pairs.push_back(p.first < p.second ? p : std::make_pair(p.second, p.first));
   }
-  std::stable_sort(pairs.begin(), pairs.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
+  std::sort(pairs.begin(), pairs.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
     return x.second != y.second ? x.second < y.second : x.first < y.first;
   });
   for (const auto& p : pairs) { at[p.second].neighbor.push_back(p.first); at[p.first].neighbor.push_back(p.second); }
   for (auto& a : at) {
-    std::stable_sort(a.neighbor.begin(), a.neighbor.end());
-    a.valence = (int)a.neighbor.size();
-    a.bondType.assign(a.valence, BOND_SINGLE);
-    a.chemBondsValence = a.valence;
+    const int deg = (int)a.neighbor.size();
+    for (int i = 1; i < deg; ++i) {
+      const int v = a.neighbor[i];
+      int j = i - 1;
+      while (j >= 0 && a.neighbor[j] > v) {
+        a.neighbor[j + 1] = a.neighbor[j];
+        --j;
+      }
+      a.neighbor[j + 1] = v;
+    }
+    a.valence = deg;
+    a.bondType.assign(deg, BOND_SINGLE);
+    a.chemBondsValence = deg;
   }
   for (size_t gi = 0; gi < comp.groups.size(); ++gi) {
     for (int e : comp.groups[gi].endpoints) {
@@ -1668,26 +1776,28 @@ inline void restoreBonds(Built& built, std::vector<RestoreAtom>& at) {
     if (g >= 0) carbon.push_back(pTCG[g].forwardEdge);
   }
   const std::vector<int> carbonEdges = forbidEdges(net, carbon, EDGE_FORBIDDEN_TEMP);
+  restore_detail::SearchState st;
+  const auto& cnList = CN_LIST();
   for (int ring : {6, 8}) {
     std::vector<int> list;
     for (size_t i = 0; i < at.size(); ++i) {
       const RestoreAtom& a = at[i];
       if (a.valence == 2 && !a.numH && !a.endpoint && pVA[i].cNumValenceElectrons == 5 &&
           pVA[i].cPeriodicRowNumber == 1 && pVA[i].nCPlusGroupEdge > 0 && pVA[i].cnListIndex > 0 &&
-          CN_LIST()[pVA[i].cnListIndex - 1].bits == CN_BITS_MNP && pVA[i].cMinRingSize && pVA[i].cMinRingSize <= ring)
+          cnList[pVA[i].cnListIndex - 1].bits == CN_BITS_MNP && pVA[i].cMinRingSize && pVA[i].cMinRingSize <= ring)
         list.push_back(pVA[i].nCPlusGroupEdge - 1);
     }
     const std::vector<int> nplus = forbidEdges(net, list, EDGE_FORBIDDEN_TEMP);
     if (!nplus.empty()) {
-      runBnsRestoreOnce(net);
+      runBnsRestoreOnceWithState(net, st);
       unforbid(net, nplus, EDGE_FORBIDDEN_TEMP);
     }
   }
   if (!carbonEdges.empty()) {
-    runBnsRestoreOnce(net);
+    runBnsRestoreOnceWithState(net, st);
     unforbid(net, carbonEdges, EDGE_FORBIDDEN_TEMP);
   }
-  runBnsRestoreOnce(net);
+  runBnsRestoreOnceWithState(net, st);
 }
 
 // CopyBnsToAtom: bond orders, charges and the mobile groups' H and (-) onto the atoms.
@@ -2279,7 +2389,7 @@ inline Mol restoreParsed(const Parsed& parsed, const RestoreHooks& hooks = Resto
       throw std::runtime_error(
           "inchi-order: a charge the restoration leaves as a radical (MoveRadToAtomsAddCharges) is not ported");
     }
-    restored.push_back(fixed.at2);
+    restored.push_back(std::move(fixed.at2));
     byRevrs.push_back(fixed.byRevrs);
   }
   const int bareProtons = hooks.restoreProtons(parsed, restored, byRevrs);   // the seam
