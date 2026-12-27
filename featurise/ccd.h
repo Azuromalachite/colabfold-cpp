@@ -1320,6 +1320,8 @@ inline std::string readAlignment(const std::string& path) {
     std::copy(s.begin() + from, s.begin() + end, s.begin() + to); to += end - from;
     if (at == std::string::npos) s.resize(to);
   }
+  // (an entry copied out of an MMseqs2 database keeps the zero byte that closes it: not a residue)
+  while (!s.empty() && s.back() == '\0') s.pop_back();
   return s;
 }
 inline std::string ccdQuote(const std::string& s) {     // a path for /bin/sh, whatever it holds
