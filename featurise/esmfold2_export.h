@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dirent.h>
 #include <fstream>
 #include <iterator>
@@ -18,6 +19,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "af3_export.h"
@@ -408,61 +410,132 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (int t = 0; t < T; ++t)
       if (std::find_if(firstToken.begin(), firstToken.end(), [&](auto& p) { return p.first == asymId[t]; }) == firstToken.end())
         firstToken.push_back({asymId[t], t});
-    std::map<int, Msa> chainMsa;
-    size_t proteinAt = 0;
-    for (size_t c = 0; c < chainSeqs.size(); ++c) {
-      const bool hasJobPaired = c < jobPaired.size() && jobPaired[c].present && !jobPaired[c].text.empty();
-      const bool hasJobUnpaired = c < jobUnpaired.size() && jobUnpaired[c].present && !jobUnpaired[c].text.empty();
-      if (c < chainKinds.size() && chainKinds[c] != "protein") {
-        if (hasJobPaired || hasJobUnpaired)
-          throw std::runtime_error("ESMFold2 has no encoder for supplied " + upper(chainKinds[c]) + " MSA");
-        continue;
-      }
-      std::string path = proteinAt < a3ms.size() ? a3ms[proteinAt] : "";
-      ++proteinAt;
-      Msa m;
-      size_t twin = c;
-      for (size_t i = 0; i < c; ++i)
-        if ((i >= chainKinds.size() || chainKinds[i] == "protein") && chainSeqs[i] == chainSeqs[c]) { twin = i; break; }
-      const int twinAsym = twin < c && twin < firstToken.size() ? firstToken[twin].first : -1;
-      if (!path.empty()) m = parse(readFile(path));
-      else if (hasJobPaired || hasJobUnpaired) {
-        if (hasJobPaired) m = parse(jobPaired[c].text);
-        if (hasJobUnpaired) {
-          Msa u = parse(jobUnpaired[c].text);
-          if (m.numRows() == 0) m = std::move(u);
-          else if (u.numRows() > 0) {
-            const bool sameFirst = u.rowSize(0) == m.rowSize(0) &&
-                std::memcmp(u.codes.data(), m.codes.data(), m.rowSize(0)) == 0;
-            const size_t startRow = sameFirst ? 1 : 0;
-            const size_t baseOff = m.codes.size();
-            const size_t srcStart = u.offsets[startRow];
-            m.codes.insert(m.codes.end(), u.codes.begin() + (std::ptrdiff_t)srcStart, u.codes.end());
-            m.dels.insert(m.dels.end(), u.dels.begin() + (std::ptrdiff_t)srcStart, u.dels.end());
-            for (size_t r = startRow + 1; r < u.offsets.size(); ++r)
-              m.offsets.push_back(baseOff + (u.offsets[r] - srcStart));
-          }
+    std::vector<Msa> uniqueMsas;
+    std::vector<size_t> validatedLen;
+    std::map<int, size_t> chainMsaIdx;
+    {
+      // Scoped to the parse loop so ownedA3mTexts is released before allocating rows/dels.
+      struct ParseCacheEntry {
+        uint64_t hash = 0;
+        uint8_t kind = 0;  // 1 = --a3m file text, 2 = job (paired, unpaired)
+        std::string_view pView;
+        std::string_view uView;
+        size_t msaIdx = 0;
+      };
+      std::deque<std::string> ownedA3mTexts;
+      std::vector<ParseCacheEntry> parseCache;
+      auto hashViewFast = [](std::string_view sv) noexcept -> uint64_t {
+        const size_t n = sv.size();
+        if (n <= 192) return detail::hashBytes(sv.data(), n);
+        const uint64_t h0 = detail::hashBytes(sv.data(), 64);
+        const uint64_t h1 = detail::hashBytes(sv.data() + (n >> 1) - 32, 64);
+        const uint64_t h2 = detail::hashBytes(sv.data() + n - 64, 64);
+        return detail::mix64(h0 ^ detail::mix64(h1 ^ detail::mix64(h2 ^ (uint64_t)n)));
+      };
+#ifndef LF_ESMFOLD2_MSA_DEDUP
+#define LF_ESMFOLD2_MSA_DEDUP 1
+#endif
+      auto findCache = [&](uint8_t kind, std::string_view pv, std::string_view uv, uint64_t& outHash) -> size_t {
+        outHash = detail::mix64(hashViewFast(pv) ^
+                                detail::mix64(hashViewFast(uv) ^
+                                              ((uint64_t)kind * 0x9e3779b97f4a7c15ULL)));
+#if LF_ESMFOLD2_MSA_DEDUP
+        auto viewEqual = [](std::string_view a, std::string_view b) noexcept -> bool {
+          return a.size() == b.size() &&
+                 (a.data() == b.data() || a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
+        };
+        for (const auto& e : parseCache) {
+          if (e.hash == outHash && e.kind == kind &&
+              viewEqual(e.pView, pv) && viewEqual(e.uView, uv)) return e.msaIdx;
         }
-      } else if (!args.option("a3m").empty() && proteinAt > a3ms.size() && twinAsym >= 0 && chainMsa.count(twinAsym))
-        m = chainMsa[twinAsym];   // (esm gives every copy its entry's)
-      else {
-        m.offsets = {0, chainSeqs[c].size()};
-        m.codes.reserve(chainSeqs[c].size());
-        for (char ch : chainSeqs[c]) m.codes.push_back(AA_CODE[(unsigned char)ch]);
-        m.dels.assign(chainSeqs[c].size(), 0);
+#endif
+        return SIZE_MAX;
+      };
+      size_t proteinAt = 0;
+      for (size_t c = 0; c < chainSeqs.size(); ++c) {
+        const bool hasJobPaired = c < jobPaired.size() && jobPaired[c].present && !jobPaired[c].text.empty();
+        const bool hasJobUnpaired = c < jobUnpaired.size() && jobUnpaired[c].present && !jobUnpaired[c].text.empty();
+        if (c < chainKinds.size() && chainKinds[c] != "protein") {
+          if (hasJobPaired || hasJobUnpaired)
+            throw std::runtime_error("ESMFold2 has no encoder for supplied " + upper(chainKinds[c]) + " MSA");
+          continue;
+        }
+        std::string path = proteinAt < a3ms.size() ? a3ms[proteinAt] : "";
+        ++proteinAt;
+        size_t twin = c;
+        for (size_t i = 0; i < c; ++i)
+          if ((i >= chainKinds.size() || chainKinds[i] == "protein") && chainSeqs[i] == chainSeqs[c]) { twin = i; break; }
+        const int twinAsym = twin < c && twin < firstToken.size() ? firstToken[twin].first : -1;
+        size_t msaIdx = SIZE_MAX;
+        if (!path.empty()) {
+          std::string fileText = readFile(path);
+          uint64_t h = 0;
+          msaIdx = findCache(1, {}, fileText, h);
+          if (msaIdx == SIZE_MAX) {
+            Msa parsed = parse(fileText);
+            ownedA3mTexts.push_back(std::move(fileText));
+            msaIdx = uniqueMsas.size();
+            uniqueMsas.push_back(std::move(parsed));
+            validatedLen.push_back(SIZE_MAX);
+            parseCache.push_back({h, 1, {}, ownedA3mTexts.back(), msaIdx});
+          }
+        } else if (hasJobPaired || hasJobUnpaired) {
+          const std::string_view pv = hasJobPaired ? std::string_view(jobPaired[c].text) : std::string_view{};
+          const std::string_view uv = hasJobUnpaired ? std::string_view(jobUnpaired[c].text) : std::string_view{};
+          uint64_t h = 0;
+          msaIdx = findCache(2, pv, uv, h);
+          if (msaIdx == SIZE_MAX) {
+            Msa m;
+            if (hasJobPaired) m = parse(jobPaired[c].text);
+            if (hasJobUnpaired) {
+              Msa u = parse(jobUnpaired[c].text);
+              if (m.numRows() == 0) m = std::move(u);
+              else if (u.numRows() > 0) {
+                const bool sameFirst = u.rowSize(0) == m.rowSize(0) &&
+                    std::memcmp(u.codes.data(), m.codes.data(), m.rowSize(0)) == 0;
+                const size_t startRow = sameFirst ? 1 : 0;
+                const size_t baseOff = m.codes.size();
+                const size_t srcStart = u.offsets[startRow];
+                m.codes.insert(m.codes.end(), u.codes.begin() + (std::ptrdiff_t)srcStart, u.codes.end());
+                m.dels.insert(m.dels.end(), u.dels.begin() + (std::ptrdiff_t)srcStart, u.dels.end());
+                for (size_t r = startRow + 1; r < u.offsets.size(); ++r)
+                  m.offsets.push_back(baseOff + (u.offsets[r] - srcStart));
+              }
+            }
+            msaIdx = uniqueMsas.size();
+            uniqueMsas.push_back(std::move(m));
+            validatedLen.push_back(SIZE_MAX);
+            parseCache.push_back({h, 2, pv, uv, msaIdx});
+          }
+        } else if (!args.option("a3m").empty() && proteinAt > a3ms.size() && twinAsym >= 0 && chainMsaIdx.count(twinAsym)) {
+          msaIdx = chainMsaIdx[twinAsym];   // (esm gives every copy its entry's, zero-copy)
+        } else {
+          Msa m;
+          m.offsets = {0, chainSeqs[c].size()};
+          m.codes.reserve(chainSeqs[c].size());
+          for (char ch : chainSeqs[c]) m.codes.push_back(AA_CODE[(unsigned char)ch]);
+          m.dels.assign(chainSeqs[c].size(), 0);
+          msaIdx = uniqueMsas.size();
+          uniqueMsas.push_back(std::move(m));
+          validatedLen.push_back(SIZE_MAX);
+        }
+        const Msa& m = uniqueMsas[msaIdx];
+        std::vector<uint8_t> query;
+        query.reserve(chainSeqs[c].size());
+        for (char ch : chainSeqs[c]) query.push_back(AA_CODE[(unsigned char)ch]);
+        if (m.numRows() == 0 || m.rowSize(0) != query.size() ||
+            (!query.empty() && std::memcmp(m.codes.data(), query.data(), query.size()) != 0))
+          throw std::runtime_error("ESMFold2 MSA query is not its sequence (expected an ungapped query)");
+        if (validatedLen[msaIdx] != query.size()) {
+          for (size_t r = 0; r < m.numRows(); ++r)
+            if (m.rowSize(r) != query.size()) throw std::runtime_error("ESMFold2 MSA row has wrong aligned length");
+          validatedLen[msaIdx] = query.size();
+        }
+        if (c < firstToken.size()) chainMsaIdx[firstToken[c].first] = msaIdx;
       }
-      std::vector<uint8_t> query;
-      query.reserve(chainSeqs[c].size());
-      for (char ch : chainSeqs[c]) query.push_back(AA_CODE[(unsigned char)ch]);
-      if (m.numRows() == 0 || m.rowSize(0) != query.size() ||
-          (!query.empty() && std::memcmp(m.codes.data(), query.data(), query.size()) != 0))
-        throw std::runtime_error("ESMFold2 MSA query is not its sequence (expected an ungapped query)");
-      for (size_t r = 0; r < m.numRows(); ++r)
-        if (m.rowSize(r) != query.size()) throw std::runtime_error("ESMFold2 MSA row has wrong aligned length");
-      if (c < firstToken.size()) chainMsa[firstToken[c].first] = std::move(m);
     }
     size_t deepest = 1;
-    for (auto& [k, m] : chainMsa) deepest = std::max(deepest, m.numRows());
+    for (auto& [k, idx] : chainMsaIdx) deepest = std::max(deepest, uniqueMsas[idx].numRows());
     // (16384 rows, or --max-msa where the page overrides it: ef2/export_input.mjs)
     int maxMsa = 16384;
     if (!args.option("max-msa").empty()) {
@@ -472,64 +545,165 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       maxMsa = (int)asked;
     }
     int depth = (int)std::min<size_t>((size_t)maxMsa, deepest);
-    std::vector<int> rows((size_t)depth * T, GAP);
-    std::vector<float> dels((size_t)depth * T, 0.0f);
-    std::vector<uint32_t> profCounts((size_t)T * 33, 0);
-    std::vector<float> deletionMean(T, 0.0f);
     std::map<int, int> firstOfAsym;
     for (const auto& p : firstToken) firstOfAsym[p.first] = p.second;
-    struct TokenMsa { const Msa* msa = nullptr; int col = -1; int width = 0; int nRows = 0; };
+    struct TokenMsa { size_t msaIdx = SIZE_MAX; int col = -1; int width = 0; int nRows = 0; };
     std::vector<TokenMsa> tokMsa(T);
+    std::vector<uint8_t> msaUsed(uniqueMsas.size(), 0);
     for (int t = 0; t < T; ++t) {
-      auto it = chainMsa.find(asymId[t]);
-      if (it == chainMsa.end()) {
-        rows[t] = residueType[t];
-        profCounts[(size_t)t * 33 + residueType[t]] += 1u;
-        if (depth > 1) profCounts[(size_t)t * 33 + GAP] += (uint32_t)(depth - 1);
-        continue;
-      }
-      const Msa& m = it->second;
+      auto it = chainMsaIdx.find(asymId[t]);
+      if (it == chainMsaIdx.end()) continue;
+      const size_t idx = it->second;
+      const Msa& m = uniqueMsas[idx];
       const int width = (int)m.rowSize(0);
       const int firstOf = firstOfAsym[asymId[t]];
       // (by sequence position, not residue_index, which a modelResidueNumbering may space out)
       const int col = std::min(b.residueOfToken[t] - b.residueOfToken[firstOf], width - 1);
       const int nRows = std::min(depth, (int)m.numRows());
-      tokMsa[t] = {&m, col, width, nRows};
-      if (nRows < depth) profCounts[(size_t)t * 33 + GAP] += (uint32_t)(depth - nRows);
+      tokMsa[t] = {idx, col, width, nRows};
+      if (col >= 0 && col < width) msaUsed[idx] = 1;
     }
     // Precompute bit-exact deletionMean increment for integer deletions 0..255
     std::array<double, 256> delTerm;
     for (int k = 0; k < 256; ++k) delTerm[k] = (M_PI / 2) * jsmath::atan((double)k / 3) / depth;
-    for (int r = 0; r < depth; ++r) {
-      int* rowDst = rows.data() + (size_t)r * T;
-      float* delDst = dels.data() + (size_t)r * T;
-      for (int t = 0; t < T; ++t) {
-        const TokenMsa& tm = tokMsa[t];
-        if (!tm.msa || r >= tm.nRows) continue;
-        const bool inside = tm.col >= 0 && tm.col < tm.width;
-        if (inside) {
-          const size_t srcIdx = (size_t)r * (size_t)tm.width + (size_t)tm.col;
-          const int code = tm.msa->codes[srcIdx];
-          const int d = tm.msa->dels[srcIdx];
-          rowDst[t] = code;
-          delDst[t] = (float)d;
-          ++profCounts[(size_t)t * 33 + code];
-          if (d != 0) {
-            const double term = (d > 0 && d < 256) ? delTerm[d] : (M_PI / 2) * jsmath::atan((double)(float)d / 3) / depth;
-            deletionMean[t] = (float)((double)deletionMean[t] + term);
-          }
-        } else {
-          rowDst[t] = 0;
-          delDst[t] = NAN;
-          ++profCounts[(size_t)t * 33];
-          deletionMean[t] = NAN;
-        }
+
+    // Compute profCounts and deletionMean ONCE per unique Msa in L1-resident column tiles (64 cols = 8.4 KB),
+    // strictly preserving ascending r = 0 .. nRows - 1 FP accumulation order per column (0-ULP bit-exact).
+    std::vector<std::vector<uint32_t>> uProf(uniqueMsas.size());
+    std::vector<std::vector<float>> uDelMean(uniqueMsas.size());
+    for (size_t u = 0; u < uniqueMsas.size(); ++u) {
+      if (!msaUsed[u]) continue;
+      const Msa& m = uniqueMsas[u];
+      const int W = (int)m.rowSize(0);
+      const int nRows = std::min(depth, (int)m.numRows());
+      uProf[u].assign((size_t)W * 33, 0u);
+      uDelMean[u].assign((size_t)W, 0.0f);
+      if (nRows < depth) {
+        const uint32_t gapPad = (uint32_t)(depth - nRows);
+        for (int col = 0; col < W; ++col) uProf[u][(size_t)col * 33 + GAP] = gapPad;
       }
+      uint32_t* pc = uProf[u].data();
+      float* dm = uDelMean[u].data();
+      const uint8_t* codes = m.codes.data();
+      const int* mdels = m.dels.data();
+      constexpr int TILE = 64;
+      const size_t nTiles = ((size_t)W + TILE - 1) / TILE;
+      auto runTiles = [&](size_t tLo, size_t tHi, size_t) {
+        for (size_t ti = tLo; ti < tHi; ++ti) {
+          const int c0 = (int)(ti * TILE);
+          const int c1 = std::min(W, c0 + TILE);
+          for (int r = 0; r < nRows; ++r) {
+            const size_t rowBase = (size_t)r * (size_t)W;
+            const uint8_t* rCodes = codes + rowBase;
+            const int* rDels = mdels + rowBase;
+            for (int col = c0; col < c1; ++col) {
+              ++pc[(size_t)col * 33 + rCodes[col]];
+              const int d = rDels[col];
+              if (d != 0) {
+                const double term = (d > 0 && d < 256) ? delTerm[d] : (M_PI / 2) * jsmath::atan((double)(float)d / 3) / depth;
+                dm[col] = (float)((double)dm[col] + term);
+              }
+            }
+          }
+        }
+      };
+      if (nTiles >= 2 && (size_t)nRows * (size_t)W >= (size_t)256 * 1024)
+        detail::parallelFor(nTiles, 1, runTiles);
+      else
+        runTiles(0, nTiles, 0);
     }
+
     std::vector<float> stepVal((size_t)depth + 1, 0.0f);
     for (int k = 1; k <= depth; ++k) stepVal[k] = (float)((double)stepVal[k - 1] + 1.0 / depth);
     std::vector<float> profile((size_t)T * 33, 0.0f);
-    for (size_t i = 0; i < profile.size(); ++i) profile[i] = stepVal[profCounts[i]];
+    std::vector<float> deletionMean(T, 0.0f);
+    struct ScatterSpan { int tStart, len; const Msa* msa; int colStart, width, nRows; };
+    std::vector<ScatterSpan> spans;
+    std::vector<int> nonProtTokens;
+    std::vector<int> oobTokens;
+    for (int t = 0; t < T; ++t) {
+      const TokenMsa& tm = tokMsa[t];
+      float* pDst = profile.data() + (size_t)t * 33;
+      if (tm.msaIdx == SIZE_MAX) {
+        nonProtTokens.push_back(t);
+        uint32_t resCnt = 1u;
+        if (depth > 1 && residueType[t] == GAP) {
+          resCnt += (uint32_t)(depth - 1);
+        } else if (depth > 1) {
+          pDst[GAP] = stepVal[(size_t)(depth - 1)];
+        }
+        pDst[residueType[t]] = stepVal[resCnt];
+        continue;
+      }
+      if (tm.col >= 0 && tm.col < tm.width) {
+        const uint32_t* pc = uProf[tm.msaIdx].data() + (size_t)tm.col * 33;
+        for (int k = 0; k < 33; ++k) pDst[k] = stepVal[pc[k]];
+        deletionMean[t] = uDelMean[tm.msaIdx][(size_t)tm.col];
+        const Msa* mp = &uniqueMsas[tm.msaIdx];
+        if (!spans.empty() && spans.back().tStart + spans.back().len == t &&
+            spans.back().msa == mp && spans.back().colStart + spans.back().len == tm.col &&
+            spans.back().nRows == tm.nRows) {
+          ++spans.back().len;
+        } else {
+          spans.push_back({t, 1, mp, tm.col, tm.width, tm.nRows});
+        }
+      } else {
+        oobTokens.push_back(t);
+        if (tm.nRows > 0) {
+          pDst[0] = stepVal[(size_t)tm.nRows];
+          deletionMean[t] = NAN;
+        }
+        if (tm.nRows < depth) pDst[GAP] = stepVal[(size_t)(depth - tm.nRows)];
+      }
+    }
+
+    const size_t totalCells = (size_t)depth * (size_t)T;
+    std::vector<int> rows;
+    std::vector<float> dels;
+    if (totalCells >= (size_t)262144) {
+      detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) rows.assign(totalCells, GAP);
+          else dels.assign(totalCells, 0.0f);
+        }
+      });
+    } else {
+      rows.assign(totalCells, GAP);
+      dels.assign(totalCells, 0.0f);
+    }
+    if (depth > 0) {
+      for (int t : nonProtTokens) rows[t] = residueType[t];
+    }
+    auto scatterRows = [&](size_t rLo, size_t rHi, size_t) {
+      for (size_t ru = rLo; ru < rHi; ++ru) {
+        const int r = (int)ru;
+        int* rowDst = rows.data() + ru * (size_t)T;
+        float* delDst = dels.data() + ru * (size_t)T;
+        for (const auto& sp : spans) {
+          if (r >= sp.nRows) continue;
+          const size_t srcOff = ru * (size_t)sp.width + (size_t)sp.colStart;
+          const uint8_t* srcC = sp.msa->codes.data() + srcOff;
+          const int* srcD = sp.msa->dels.data() + srcOff;
+          int* dstC = rowDst + sp.tStart;
+          float* dstD = delDst + sp.tStart;
+          const int len = sp.len;
+          for (int k = 0; k < len; ++k) {
+            dstC[k] = (int)srcC[k];
+            dstD[k] = (float)srcD[k];
+          }
+        }
+        for (int t : oobTokens) {
+          if (r < tokMsa[t].nRows) {
+            rowDst[t] = 0;
+            delDst[t] = NAN;
+          }
+        }
+      }
+    };
+    if (totalCells >= (size_t)512 * 1024 && depth >= 64)
+      detail::parallelFor((size_t)depth, 64, scatterRows);
+    else
+      scatterRows(0, (size_t)depth, 0);
     E.i("msa/rows", std::move(rows)); E.t("msa/deletion", std::move(dels));
     E.m("meta/msa_depth", depth);
     E.t("profile", std::move(profile)); E.t("deletion_mean", std::move(deletionMean));
