@@ -105,9 +105,9 @@ def main():
             job_path.write_text(json.dumps(job))
             port = "ef2" if args.fold_bundle else "af3"
             command = [str(args.featuriser_dir.resolve() / f"{port}-featurise"), str(path),
-                       f"--job={job_path}", f"--ccd={args.ccd.resolve()}", "--seed=7"]
+                       f"--job={job_path}", f"--ccd={args.ccd.resolve()}"]
             command += ([f"--weights={args.fold_bundle.resolve()}"] if args.fold_bundle
-                        else ["--no-weights", f"--family={args.family}"])
+                        else ["--no-weights", f"--family={args.family}", "--seed=7"])
             completed = subprocess.run(command, capture_output=True, text=True)
             assert completed.returncode == 0, completed.stdout + completed.stderr
             return path, entries(path)
