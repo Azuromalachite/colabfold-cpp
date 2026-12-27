@@ -484,6 +484,18 @@ inline std::vector<int> templateSearchChains(const Args& args) {
   return chains;
 }
 
+// --template-slots=N, as --max-msa is read: atoi took "abc" and "0x8" for 0, and the four slots a fold reads were kept
+// of a job's eight, without a word
+inline int templateSlots(const Args& args) {
+  const int FOLD_SLOTS = 4;
+  const std::string raw = args.option("template-slots");
+  if (raw.empty()) return FOLD_SLOTS;
+  const double asked = jsNumberOf(raw);
+  if (!std::isfinite(asked) || asked < 1 || asked > INT32_MAX || asked != std::floor(asked))
+    throw std::runtime_error("--template-slots=" + raw + ": want a whole number >= 1");
+  return std::max(FOLD_SLOTS, (int)asked);
+}
+
 inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
                          const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found,
                          bool msaMode = false, std::vector<PrebuiltTemplatePart>* prebuiltJobParts = nullptr) {
@@ -491,7 +503,7 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   // (--template-slots=N: a training entry's hits, more than the four slots a fold reads - train-of3 draws its four
   // from them a step; the divisor stays the four slots, N_TEMPLATES)
   const int N_TEMPLATES = 4;
-  const int TEMPLATES = args.option("template-slots").empty() ? N_TEMPLATES : std::max(N_TEMPLATES, std::atoi(args.option("template-slots").c_str()));
+  const int TEMPLATES = templateSlots(args);
   int tokens = batch.tokens;
   // which token each chain's residue occupies (a modified residue or ligand shifts them)
   std::vector<int> tokenOfResidue(batch.chainOfResidue.size(), -1);
@@ -1239,7 +1251,7 @@ inline Af3Export exportAf3(const Args& args) {
     const std::string slots = args.option("template-slots");
     const std::filesystem::path jp(jobPath);
     const std::string jobDir = jp.has_parent_path() ? jp.parent_path().string() : ".";
-    Job job = jobFromJson(*jobDoc, &jobTemplates, slots.empty() ? 4 : (size_t)std::max(4, std::atoi(slots.c_str())), jobDir, true);
+    Job job = jobFromJson(*jobDoc, &jobTemplates, (size_t)templateSlots(args), jobDir, true);
     // every modelSeed, where the page folds the first: af3 runs each (--seeds)
     std::vector<double> seeds;
     {
