@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,21 @@
 #include "chai_pool.h"
 #include "jsmath.h"
 #include "msa.h"
+
+#if defined(__CUDACC__)
+#undef LF_RF3_X86_AVX2
+#define LF_RF3_X86_AVX2 0
+#elif !defined(LF_RF3_X86_AVX2)
+#if defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_RF3_X86_AVX2 1
+#else
+#define LF_RF3_X86_AVX2 0
+#endif
+#endif
+#if LF_RF3_X86_AVX2 && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
 
 namespace lf {
 
@@ -83,43 +99,140 @@ inline int measureWidth(const char* s, const char* e, const std::array<int8_t, 2
   return w;
 }
 
+#if LF_RF3_X86_AVX2
+inline bool rf3HasAvx2() noexcept {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline void parseProtRunAvx2(const char*& p, const char* e, int8_t* mRow, uint8_t* iRow,
+                             int& col, int curW) noexcept {
+  // Exact rf3_detail::protLut() mapping for 'A'..'Z' (ARNDCQEGHILKMFPSTWYV -> 0..19, others -> 20) and '-' -> MSA_GAP.
+  const __m256i vLutLo = _mm256_setr_epi8(
+      0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14,
+      0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14);
+  const __m256i vLutHi = _mm256_setr_epi8(
+      5, 1, 15, 16, 20, 19, 17, 20, 18, 20, 20, 20, 20, 20, 20, 20,
+      5, 1, 15, 16, 20, 19, 17, 20, 18, 20, 20, 20, 20, 20, 20, 20);
+  const __m256i vA = _mm256_set1_epi8('A');
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i vGap = _mm256_set1_epi8((char)MSA_GAP);
+  const __m256i v15 = _mm256_set1_epi8(15);
+  const __m256i v16 = _mm256_set1_epi8(16);
+  const __m256i vZero = _mm256_setzero_si256();
+  while (e - p >= 32 && curW - col >= 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    if (_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash)) != -1) break;
+    const __m256i idx = _mm256_sub_epi8(v, vA);
+    const __m256i isHi = _mm256_cmpgt_epi8(idx, v15);
+    const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
+    const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
+    const __m256i res = _mm256_blendv_epi8(_mm256_blendv_epi8(loRes, hiRes, isHi), vGap, isDash);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(mRow + col), res);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(iRow + col), vZero);
+    col += 32;
+    p += 32;
+  }
+}
+
+__attribute__((target("avx2")))
+inline void packRf3RunAvx2(int* dst, const int8_t* mSrc, const uint8_t* iSrc, size_t n, int flags) noexcept {
+  const __m256i vFlags = _mm256_set1_epi32(flags);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    const __m128i m16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mSrc + k));
+    const __m128i d16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iSrc + k));
+    const __m256i r0 = _mm256_or_si256(_mm256_or_si256(_mm256_cvtepu8_epi32(m16),
+        _mm256_slli_epi32(_mm256_cvtepu8_epi32(d16), 8)), vFlags);
+    const __m256i r1 = _mm256_or_si256(_mm256_or_si256(_mm256_cvtepu8_epi32(_mm_srli_si128(m16, 8)),
+        _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(d16, 8)), 8)), vFlags);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), r0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k + 8), r1);
+  }
+  for (; k + 8 <= n; k += 8) {
+    const __m256i vM = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(mSrc + k)));
+    const __m256i vD = _mm256_slli_epi32(
+        _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(iSrc + k))), 8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), _mm256_or_si256(_mm256_or_si256(vM, vD), vFlags));
+  }
+  for (; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | ((int)iSrc[k] << 8) | flags;
+}
+
+__attribute__((target("avx2")))
+inline void fillInt32Rf3Avx2(int* dst, size_t n, int val) noexcept {
+  const __m256i v = _mm256_set1_epi32(val);
+  size_t k = 0;
+  for (; k + 32 <= n; k += 32) {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k + 0), v);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k + 8), v);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k + 16), v);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k + 24), v);
+  }
+  for (; k + 8 <= n; k += 8) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), v);
+  for (; k < n; ++k) dst[k] = val;
+}
+#endif
+
 template <class MsaT, class InsT>
 inline bool parseRowInto(const char* s, const char* e, const std::array<int8_t, 256>& pLut,
                          const std::array<int8_t, 256>& tLut, MsaT* mRow, InsT* iRow, int curW, int& outCol) {
   if (s == e) { outCol = 0; return true; }
   while (e > s && (e[-1] == '\n' || e[-1] == '\r')) --e;
   const bool sameLut = (&pLut == &tLut);
+#if LF_RF3_X86_AVX2
+  const bool useAvx2Prot = sameLut && std::is_same_v<MsaT, int8_t> && std::is_same_v<InsT, uint8_t> &&
+                           (&pLut == &protLut()) && rf3HasAvx2();
+#endif
   int col = 0, lower = 0;
   const char* p = s;
-  if (sameLut) {
-    // Fast 8-byte chunk path: valid aligned protein residues ('A'-'Z', '-') all have pLut[ch] >= 0.
-    while (p + 8 <= e && col + 8 <= curW && lower == 0) {
-      const int8_t c0 = pLut[(unsigned char)p[0]];
-      const int8_t c1 = pLut[(unsigned char)p[1]];
-      const int8_t c2 = pLut[(unsigned char)p[2]];
-      const int8_t c3 = pLut[(unsigned char)p[3]];
-      const int8_t c4 = pLut[(unsigned char)p[4]];
-      const int8_t c5 = pLut[(unsigned char)p[5]];
-      const int8_t c6 = pLut[(unsigned char)p[6]];
-      const int8_t c7 = pLut[(unsigned char)p[7]];
-      if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+  while (p < e) {
+    if (sameLut && lower == 0) {
+#if LF_RF3_X86_AVX2
       if constexpr (std::is_same_v<MsaT, int8_t> && std::is_same_v<InsT, uint8_t>) {
-        mRow[col + 0] = c0; mRow[col + 1] = c1; mRow[col + 2] = c2; mRow[col + 3] = c3;
-        mRow[col + 4] = c4; mRow[col + 5] = c5; mRow[col + 6] = c6; mRow[col + 7] = c7;
-        uint64_t zero = 0;
-        std::memcpy(iRow + col, &zero, 8);
-      } else {
-        mRow[col + 0] = (MsaT)c0; mRow[col + 1] = (MsaT)c1; mRow[col + 2] = (MsaT)c2; mRow[col + 3] = (MsaT)c3;
-        mRow[col + 4] = (MsaT)c4; mRow[col + 5] = (MsaT)c5; mRow[col + 6] = (MsaT)c6; mRow[col + 7] = (MsaT)c7;
-        iRow[col + 0] = 0; iRow[col + 1] = 0; iRow[col + 2] = 0; iRow[col + 3] = 0;
-        iRow[col + 4] = 0; iRow[col + 5] = 0; iRow[col + 6] = 0; iRow[col + 7] = 0;
+        if (useAvx2Prot && e - p >= 32 && curW - col >= 32) {
+          parseProtRunAvx2(p, e, mRow, iRow, col, curW);
+          if (p >= e) break;
+        }
       }
-      col += 8;
-      p += 8;
+#endif
+      // Fast 8-byte chunk path: valid aligned protein residues ('A'-'Z', '-') all have pLut[ch] >= 0.
+      while (e - p >= 8 && curW - col >= 8) {
+        const int8_t c0 = pLut[(unsigned char)p[0]];
+        const int8_t c1 = pLut[(unsigned char)p[1]];
+        const int8_t c2 = pLut[(unsigned char)p[2]];
+        const int8_t c3 = pLut[(unsigned char)p[3]];
+        const int8_t c4 = pLut[(unsigned char)p[4]];
+        const int8_t c5 = pLut[(unsigned char)p[5]];
+        const int8_t c6 = pLut[(unsigned char)p[6]];
+        const int8_t c7 = pLut[(unsigned char)p[7]];
+        if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+        if constexpr (std::is_same_v<MsaT, int8_t> && std::is_same_v<InsT, uint8_t>) {
+          mRow[col + 0] = c0; mRow[col + 1] = c1; mRow[col + 2] = c2; mRow[col + 3] = c3;
+          mRow[col + 4] = c4; mRow[col + 5] = c5; mRow[col + 6] = c6; mRow[col + 7] = c7;
+          uint64_t zero = 0;
+          std::memcpy(iRow + col, &zero, 8);
+        } else {
+          mRow[col + 0] = (MsaT)c0; mRow[col + 1] = (MsaT)c1; mRow[col + 2] = (MsaT)c2; mRow[col + 3] = (MsaT)c3;
+          mRow[col + 4] = (MsaT)c4; mRow[col + 5] = (MsaT)c5; mRow[col + 6] = (MsaT)c6; mRow[col + 7] = (MsaT)c7;
+          iRow[col + 0] = 0; iRow[col + 1] = 0; iRow[col + 2] = 0; iRow[col + 3] = 0;
+          iRow[col + 4] = 0; iRow[col + 5] = 0; iRow[col + 6] = 0; iRow[col + 7] = 0;
+        }
+        col += 8;
+        p += 8;
+      }
+      if (p >= e) break;
     }
-  }
-  for (; p < e; ++p) {
-    const unsigned char ch = (unsigned char)*p;
+    const unsigned char ch = (unsigned char)*p++;
     const int8_t pcode = pLut[ch];
     if (pcode >= 0) {
       if (col >= curW) { outCol = col + 1; return false; }
@@ -129,6 +242,7 @@ inline bool parseRowInto(const char* s, const char* e, const std::array<int8_t, 
       lower = 0;
     } else if ((unsigned)(ch - 'a') < 26u) {
       ++lower;
+      while (p < e && (unsigned)((unsigned char)*p - 'a') < 26u) { ++lower; ++p; }
     }
   }
   outCol = col;
@@ -1048,7 +1162,8 @@ inline std::vector<std::string> rf3ModificationKeys(const Mods& modifications, s
 // modifications, written as a key (rf3ModificationKeys)
 inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, const std::vector<std::string>& kinds,
                         const std::vector<std::string>& paired, const std::vector<std::string>& unpaired,
-                        const std::vector<std::string>& modified) {
+                        const std::vector<std::string>& modified,
+                        const std::function<int*(size_t)>& allocPacked = {}) {
   const int T = b.tokens;
   using EntKey = std::tuple<std::string_view, std::string_view, std::string_view, std::string_view, std::string_view>;
   std::vector<EntKey> keys;
@@ -1154,64 +1269,83 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     liveCounts[(size_t)t] = 1;
     counts[(size_t)t * RESTYPES + clampRestype((int)qv)] = 1;
   }
-  auto initMask = [&]() {
-    if (allMaskOn) {
-      b.msaMask.assign(totalCells, 1);
-    } else {
-      b.msaMask.resize(totalCells);
-      for (int t = 0; t < T; ++t) b.msaMask[(size_t)t] = b.seqMask[(size_t)t] > 0 ? 1 : 0;
-      for (int r = 1; r < rows; ++r) {
-        std::memcpy(b.msaMask.data() + (size_t)r * (size_t)T, b.msaMask.data(), (size_t)T);
-      }
+  const bool usePrepack = (bool)allocPacked;
+  int* pkDst = nullptr;
+  std::vector<int> baseRow, queryRow;
+  if (usePrepack) {
+    baseRow.resize((size_t)T);
+    queryRow.resize((size_t)T);
+    for (int t = 0; t < T; ++t) {
+      const int maskBit = b.seqMask[(size_t)t] > 0 ? (1 << 16) : 0;
+      baseRow[(size_t)t] = (int)MSA_GAP | maskBit;
+      queryRow[(size_t)t] = ((int)(uint8_t)query[(size_t)t]) | maskBit | (1 << 17);
     }
-  };
-  if (totalCells >= (size_t)262144) {
-    detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) b.msaPaired.assign(totalCells, 0);
-        else if (k == 1) b.msa.assign(totalCells, MSA_GAP);
-        else if (k == 2) b.deletionMatrix.assign(totalCells, 0);
-        else initMask();
-      }
-    });
+    std::vector<int8_t>{}.swap(b.msa);
+    std::vector<uint8_t>{}.swap(b.deletionMatrix);
+    std::vector<uint8_t>{}.swap(b.msaMask);
+    std::vector<int>{}.swap(b.msaPaired);
+    if (totalCells > 0 && !(pkDst = allocPacked(totalCells))) throw std::runtime_error("no room for the packed alignment");
   } else {
-    b.msa.assign(totalCells, MSA_GAP);
-    b.deletionMatrix.assign(totalCells, 0);
-    b.msaPaired.assign(totalCells, 0);
-    initMask();
-  }
-  for (int t = 0; t < T; ++t) {
-    b.msa[(size_t)t] = query[(size_t)t];
-    b.msaPaired[(size_t)t] = 1;
+    auto initMask = [&]() {
+      if (allMaskOn) {
+        b.msaMask.assign(totalCells, 1);
+      } else {
+        b.msaMask.resize(totalCells);
+        for (int t = 0; t < T; ++t) b.msaMask[(size_t)t] = b.seqMask[(size_t)t] > 0 ? 1 : 0;
+        for (int r = 1; r < rows; ++r)
+          std::memcpy(b.msaMask.data() + (size_t)r * (size_t)T, b.msaMask.data(), (size_t)T);
+      }
+    };
+    if (totalCells >= (size_t)262144) {
+      detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) b.msaPaired.assign(totalCells, 0);
+          else if (k == 1) b.msa.assign(totalCells, MSA_GAP);
+          else if (k == 2) b.deletionMatrix.assign(totalCells, 0);
+          else initMask();
+        }
+      });
+    } else {
+      b.msa.assign(totalCells, MSA_GAP);
+      b.deletionMatrix.assign(totalCells, 0);
+      b.msaPaired.assign(totalCells, 0);
+      initMask();
+    }
+    for (int t = 0; t < T; ++t) {
+      b.msa[(size_t)t] = query[(size_t)t];
+      b.msaPaired[(size_t)t] = 1;
+    }
   }
 
   // (a fold chain's tokens by their ORIGINAL chain: rf3's asym_id ranks the units by their ids as text, so chain c is
   // not asym c + 1 when the ids are out of order - featurise.h)
   const std::vector<int>& chainOf = b.outputAsymId.size() >= (size_t)T ? b.outputAsymId : b.asymId;
-  std::vector<int> sel, selCols;
-  std::vector<int> localCounts;
-  std::vector<uint32_t> localDel32;
-  std::vector<uint64_t> localDel64;
+  struct Rf3Span { int t0, c0, len, selOff; };
+  struct ChainScatterPlan { int e; std::vector<Rf3Span> spans; };
+  std::vector<ChainScatterPlan> scatterPlans;
+  scatterPlans.reserve(chainEntity.size());
+  int coveredTokens = 0;
   struct EntStatsCache {
     int entity = -1, nSel = 0, liveRows = 0;
-    bool useDel32 = true;
     std::vector<int> selCols;
     std::vector<int> counts;
-    std::vector<uint32_t> del32;
     std::vector<uint64_t> del64;
   };
   std::vector<EntStatsCache> statsCache;
+  std::vector<int> sel, selCols;
+  std::vector<int> localCounts;
+  std::vector<uint64_t> localDel64;
 
+  // Build per-chain contiguous spans (handles PTMs/atomised residues as multiple spans instead of scalar fallback)
+  // and compute per-entity profile/deletion stats once per unique (entity, selCols) in 32-stride L1-hot tiles.
   for (const auto& [c, e] : chainEntity) {
     const rf3_detail::CompactMsa& m = entities[(size_t)e];
     sel.clear();
     selCols.clear();
     int colMax = -1;
-    bool contiguous = true;
     for (int t = 0; t < T; ++t) {
       if (b.seqMask[(size_t)t] > 0 && chainOf[(size_t)t] == c + 1 && !atomised[(size_t)t]) {
         const int col = b.residueIndex[(size_t)t] - 1;
-        if (!sel.empty() && (t != sel.back() + 1 || col != selCols.back() + 1)) contiguous = false;
         sel.push_back(t);
         selCols.push_back(col);
         if (col > colMax) colMax = col;
@@ -1222,7 +1356,6 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
 
     const int mRows = singleEntity ? m.rows : (nPaired + (int)plan.depth);
     if (m.width <= colMax) {
-      // Every row r in [1, mRows) leaves b.msa=MSA_GAP, b.deletionMatrix=0, b.msaPaired=0, padded=0.
       const int add = mRows - 1;
       if (add > 0) {
         for (int t : sel) {
@@ -1233,180 +1366,221 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
       continue;
     }
 
-    const int t0 = sel[0];
-    const int c0 = selCols[0];
-    const bool useContig = contiguous && c0 >= 0;
-    const bool useDel32 = (uint64_t)mRows * 255ULL <= (uint64_t)std::numeric_limits<uint32_t>::max();
-    const bool inRange = m.msaInRange;
+    std::vector<Rf3Span> spans;
+    for (int i = 0; i < nSel; ++i) {
+      const int col = selCols[(size_t)i];
+      if (col < 0 || col >= m.width) continue;
+      const int t = sel[(size_t)i];
+      if (!spans.empty() && t == spans.back().t0 + spans.back().len &&
+          col == spans.back().c0 + spans.back().len) {
+        ++spans.back().len;
+      } else {
+        spans.push_back({t, col, 1, i});
+      }
+      ++coveredTokens;
+    }
+    scatterPlans.push_back({e, spans});
 
-    // For homomers sharing (entity, selCols), skip re-accumulating profile/deletion stats.
     const EntStatsCache* cached = nullptr;
     for (const auto& sc : statsCache) {
       if (sc.entity == e && sc.nSel == nSel && sc.selCols == selCols) { cached = &sc; break; }
     }
-    const bool needStats = (cached == nullptr);
-
-    int liveRows = 0;
-    if (needStats) {
-      localCounts.assign((size_t)nSel * RESTYPES, 0);
-      if (useDel32) localDel32.assign((size_t)nSel, 0);
-      else localDel64.assign((size_t)nSel, 0);
-    }
-
-    auto scatterRowInto = [&](int r, int32_t srcRow, bool isPairedCell,
-                              int& dstLive, int* dstCounts, uint32_t* dstDel32, uint64_t* dstDel64) {
-      if (srcRow < 0) return;  // padded row: b.msa=MSA_GAP, deletionMatrix=0, msaPaired=0 already
-      const size_t rOff = (size_t)r * (size_t)T;
-      const size_t mOff = (size_t)srcRow * (size_t)m.width;
-      int8_t* mDst = b.msa.data() + rOff;
-      uint8_t* dDst = b.deletionMatrix.data() + rOff;
-      int* pDst = isPairedCell ? (b.msaPaired.data() + rOff) : nullptr;
-      const int8_t* mSrc = m.msa.get() + mOff;
-      const uint8_t* iSrc = m.ins.get() + mOff;
-      if (useContig) {
-        std::memcpy(mDst + t0, mSrc + c0, (size_t)nSel);
-        std::memcpy(dDst + t0, iSrc + c0, (size_t)nSel);
-        if (pDst) std::fill(pDst + t0, pDst + t0 + nSel, 1);
-        if (dstCounts) {
-          ++dstLive;
-          const int8_t* ms = mSrc + c0;
-          const uint8_t* is = iSrc + c0;
-          if (useDel32) {
-            for (int i = 0; i < nSel; ++i) dstDel32[i] += is[i];
-          } else {
-            for (int i = 0; i < nSel; ++i) dstDel64[i] += is[i];
-          }
-          int* lc = dstCounts;
-          if (inRange) {
-            for (int i = 0; i < nSel; ++i, lc += RESTYPES) ++lc[(unsigned char)ms[i]];
-          } else {
-            for (int i = 0; i < nSel; ++i, lc += RESTYPES) ++lc[clampRestype((int)ms[i])];
-          }
-        }
-      } else {
-        if (dstCounts) ++dstLive;
-        for (int i = 0; i < nSel; ++i) {
-          const int t = sel[(size_t)i];
-          const int col = selCols[(size_t)i];
-          if (col < 0 || col >= m.width) {
-            if (dstCounts) ++dstCounts[(size_t)i * RESTYPES + MSA_GAP];
-            continue;
-          }
-          const int8_t mv = mSrc[col];
-          const uint8_t dv = iSrc[col];
-          mDst[t] = mv;
-          dDst[t] = dv;
-          if (pDst) pDst[t] = 1;
-          if (dstCounts) {
-            if (useDel32) dstDel32[(size_t)i] += dv;
-            else dstDel64[(size_t)i] += dv;
-            ++dstCounts[(size_t)i * RESTYPES + (inRange ? (int)(unsigned char)mv : clampRestype((int)mv))];
-          }
-        }
-      }
-    };
-
-    const size_t pCount = (!singleEntity && nPaired > 1) ? (size_t)(nPaired - 1) : 0;
-    const size_t uCount = singleEntity ? (mRows > 1 ? (size_t)(mRows - 1) : 0) : plan.keep[(size_t)e].size();
-    const size_t totalWork = pCount + uCount;
-    if (totalWork >= 256 && totalWork * (size_t)nSel >= (size_t)131072) {
-      std::mutex mergeMu;
-      const auto* colIdxPtr = singleEntity ? nullptr : &plan.cols[(size_t)e];
-      const auto* keepEPtr = singleEntity ? nullptr : &plan.keep[(size_t)e];
-      detail::parallelFor(totalWork, 128, [&](size_t lo, size_t hi, size_t) {
-        std::vector<int> wCounts;
-        std::vector<uint32_t> wDel32;
-        std::vector<uint64_t> wDel64;
-        int* wc = nullptr;
-        uint32_t* wd32 = nullptr;
-        uint64_t* wd64 = nullptr;
-        if (needStats) {
-          wCounts.assign((size_t)nSel * RESTYPES, 0);
-          wc = wCounts.data();
-          if (useDel32) { wDel32.assign((size_t)nSel, 0); wd32 = wDel32.data(); }
-          else { wDel64.assign((size_t)nSel, 0); wd64 = wDel64.data(); }
-        }
-        int wl = 0;
-        if (singleEntity) {
-          for (size_t idx = lo; idx < hi; ++idx) {
-            const int r = 1 + (int)idx;
-            scatterRowInto(r, r, false, wl, wc, wd32, wd64);
-          }
-        } else {
-          const auto& colIdx = *colIdxPtr;
-          const auto& keepE = *keepEPtr;
-          const size_t pEnd = std::min(hi, pCount);
-          for (size_t idx = lo; idx < pEnd; ++idx) {
-            const int r = 1 + (int)idx;
-            scatterRowInto(r, colIdx[(size_t)plan.pairedRows[(size_t)r]], true, wl, wc, wd32, wd64);
-          }
-          for (size_t idx = std::max(lo, pCount); idx < hi; ++idx) {
-            const size_t j = idx - pCount;
-            const int r = nPaired + (int)j;
-            if (r >= 1) scatterRowInto(r, colIdx[(size_t)keepE[j]], false, wl, wc, wd32, wd64);
-          }
-        }
-        if (needStats) {
-          std::lock_guard<std::mutex> lk(mergeMu);
-          liveRows += wl;
-          for (size_t k = 0; k < localCounts.size(); ++k) localCounts[k] += wc[k];
-          if (useDel32) {
-            for (int i = 0; i < nSel; ++i) localDel32[(size_t)i] += wd32[i];
-          } else {
-            for (int i = 0; i < nSel; ++i) localDel64[(size_t)i] += wd64[i];
-          }
-        }
-      });
-    } else {
-      int* lcPtr = needStats ? localCounts.data() : nullptr;
-      uint32_t* ld32Ptr = (needStats && useDel32) ? localDel32.data() : nullptr;
-      uint64_t* ld64Ptr = (needStats && !useDel32) ? localDel64.data() : nullptr;
-      if (singleEntity) {
-        for (int r = 1; r < mRows; ++r) scatterRowInto(r, r, false, liveRows, lcPtr, ld32Ptr, ld64Ptr);
-      } else {
-        const auto& colIdx = plan.cols[(size_t)e];
-        for (int r = 1; r < nPaired; ++r) {
-          scatterRowInto(r, colIdx[(size_t)plan.pairedRows[(size_t)r]], true, liveRows, lcPtr, ld32Ptr, ld64Ptr);
-        }
-        const auto& keepE = plan.keep[(size_t)e];
-        for (size_t j = 0; j < keepE.size(); ++j) {
-          const int r = nPaired + (int)j;
-          if (r >= 1) scatterRowInto(r, colIdx[(size_t)keepE[j]], false, liveRows, lcPtr, ld32Ptr, ld64Ptr);
-        }
-      }
-    }
-
     if (cached) {
       for (int i = 0; i < nSel; ++i) {
         const int t = sel[(size_t)i];
         liveCounts[(size_t)t] += cached->liveRows;
-        delSums[(size_t)t] += cached->useDel32 ? (uint64_t)cached->del32[(size_t)i] : cached->del64[(size_t)i];
+        delSums[(size_t)t] += cached->del64[(size_t)i];
         int* cDst = counts.data() + (size_t)t * RESTYPES;
         const int* cSrc = cached->counts.data() + (size_t)i * RESTYPES;
         for (int k = 0; k < RESTYPES; ++k) cDst[k] += cSrc[k];
       }
+      continue;
+    }
+
+    std::vector<int32_t> liveSrcRows;
+    if (singleEntity) {
+      if (mRows > 1) {
+        liveSrcRows.resize((size_t)(mRows - 1));
+        for (int r = 1; r < mRows; ++r) liveSrcRows[(size_t)(r - 1)] = r;
+      }
     } else {
-      for (int i = 0; i < nSel; ++i) {
-        const int t = sel[(size_t)i];
-        liveCounts[(size_t)t] += liveRows;
-        delSums[(size_t)t] += useDel32 ? (uint64_t)localDel32[(size_t)i] : localDel64[(size_t)i];
-        int* cDst = counts.data() + (size_t)t * RESTYPES;
-        const int* cSrc = localCounts.data() + (size_t)i * RESTYPES;
-        for (int k = 0; k < RESTYPES; ++k) cDst[k] += cSrc[k];
+      const auto& colIdx = plan.cols[(size_t)e];
+      const auto& keepE = plan.keep[(size_t)e];
+      liveSrcRows.reserve((size_t)std::max(0, nPaired - 1) + keepE.size());
+      for (int r = 1; r < nPaired; ++r) {
+        const int32_t sr = colIdx[(size_t)plan.pairedRows[(size_t)r]];
+        if (sr >= 0) liveSrcRows.push_back(sr);
       }
-      // Keep stats if another later chain reuses this entity.
-      bool reusedLater = false;
-      for (const auto& [c2, e2] : chainEntity) {
-        if (c2 > c && e2 == e) { reusedLater = true; break; }
-      }
-      if (reusedLater) {
-        EntStatsCache sc;
-        sc.entity = e; sc.nSel = nSel; sc.liveRows = liveRows; sc.useDel32 = useDel32;
-        sc.selCols = selCols; sc.counts = localCounts;
-        if (useDel32) sc.del32 = localDel32; else sc.del64 = localDel64;
-        statsCache.push_back(std::move(sc));
+      for (size_t j = 0; j < keepE.size(); ++j) {
+        if (nPaired + (int)j < 1) continue;
+        const int32_t sr = colIdx[(size_t)keepE[j]];
+        if (sr >= 0) liveSrcRows.push_back(sr);
       }
     }
+    const int liveRows = (int)liveSrcRows.size();
+    localCounts.assign((size_t)nSel * RESTYPES, 0);
+    localDel64.assign((size_t)nSel, 0);
+    if (liveRows > 0) {
+      constexpr int kTile = 64;
+      struct StatTile { int c0, len, selOff; };
+      std::vector<StatTile> tiles;
+      for (const auto& sp : spans) {
+        for (int off = 0; off < sp.len; off += kTile)
+          tiles.push_back({sp.c0 + off, std::min(kTile, sp.len - off), sp.selOff + off});
+      }
+      const bool inRange = m.msaInRange;
+      const size_t nLive = liveSrcRows.size();
+      const size_t mw = (size_t)m.width;
+      auto runTiles = [&](size_t tLo, size_t tHi, size_t) {
+        for (size_t ti = tLo; ti < tHi; ++ti) {
+          const int col0 = tiles[ti].c0, len = tiles[ti].len, sOff = tiles[ti].selOff;
+          uint32_t colCnt[kTile][32] = {};
+          uint64_t colDel[kTile] = {};
+          for (size_t r0 = 0; r0 < nLive; r0 += 255) {
+            const size_t rEnd = std::min(nLive, r0 + 255);
+            uint8_t tile[kTile][32] = {};
+            uint16_t dTile[kTile] = {};
+            for (size_t ri = r0; ri < rEnd; ++ri) {
+              const size_t mOff = (size_t)liveSrcRows[ri] * mw + (size_t)col0;
+              const uint8_t* ms = reinterpret_cast<const uint8_t*>(m.msa.get() + mOff);
+              const uint8_t* is = m.ins.get() + mOff;
+              uint8_t (*tc)[32] = tile;
+              int k = 0;
+              if (inRange) {
+                for (; k + 4 <= len; k += 4, tc += 4) {
+                  ++tc[0][ms[k + 0]]; ++tc[1][ms[k + 1]]; ++tc[2][ms[k + 2]]; ++tc[3][ms[k + 3]];
+                  dTile[k + 0] += is[k + 0]; dTile[k + 1] += is[k + 1];
+                  dTile[k + 2] += is[k + 2]; dTile[k + 3] += is[k + 3];
+                }
+                for (; k < len; ++k, ++tc) { ++tc[0][ms[k]]; dTile[k] += is[k]; }
+              } else {
+                for (; k < len; ++k, ++tc) {
+                  ++tc[0][clampRestype((int)(int8_t)ms[k])];
+                  dTile[k] += is[k];
+                }
+              }
+            }
+            for (int k = 0; k < len; ++k) {
+              colDel[k] += dTile[k];
+              for (int q = 0; q < RESTYPES; ++q) colCnt[k][q] += tile[k][q];
+            }
+          }
+          for (int k = 0; k < len; ++k) {
+            localDel64[(size_t)(sOff + k)] = colDel[k];
+            int* dst = localCounts.data() + (size_t)(sOff + k) * RESTYPES;
+            for (int q = 0; q < RESTYPES; ++q) dst[q] = (int)colCnt[k][q];
+          }
+        }
+      };
+      if (tiles.size() >= 2 && nLive * (size_t)nSel >= (size_t)131072)
+        detail::parallelFor(tiles.size(), 1, runTiles);
+      else
+        runTiles(0, tiles.size(), 0);
+      for (int i = 0; i < nSel; ++i) {
+        if (selCols[(size_t)i] < 0 || selCols[(size_t)i] >= m.width)
+          localCounts[(size_t)i * RESTYPES + MSA_GAP] += liveRows;
+      }
+    }
+    for (int i = 0; i < nSel; ++i) {
+      const int t = sel[(size_t)i];
+      liveCounts[(size_t)t] += liveRows;
+      delSums[(size_t)t] += localDel64[(size_t)i];
+      int* cDst = counts.data() + (size_t)t * RESTYPES;
+      const int* cSrc = localCounts.data() + (size_t)i * RESTYPES;
+      for (int k = 0; k < RESTYPES; ++k) cDst[k] += cSrc[k];
+    }
+    bool reusedLater = false;
+    for (const auto& [c2, e2] : chainEntity) if (c2 > c && e2 == e) { reusedLater = true; break; }
+    if (reusedLater) {
+      statsCache.push_back({e, nSel, liveRows, selCols, localCounts, localDel64});
+    }
+  }
+
+  // Single row-outer, chain-inner parallel scatter across all chains (packs directly into RawWords when prepacking).
+  if (rows > 0 && T > 0) {
+    const bool allCovered = (coveredTokens == T);
+#if LF_RF3_X86_AVX2
+    const bool useAvx2 = pkDst != nullptr && rf3_detail::rf3HasAvx2();
+#endif
+    auto packRun = [&](int* dst, const int8_t* mSrc, const uint8_t* iSrc, size_t n, int flags) {
+#if LF_RF3_X86_AVX2
+      if (useAvx2 && n >= 8) { rf3_detail::packRf3RunAvx2(dst, mSrc, iSrc, n, flags); return; }
+#endif
+      for (size_t k = 0; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | ((int)iSrc[k] << 8) | flags;
+    };
+    auto fillGap = [&](int* dst, size_t n) {
+      constexpr int kGapWord = (int)MSA_GAP | (1 << 16);
+#if LF_RF3_X86_AVX2
+      if (useAvx2 && n >= 8) { rf3_detail::fillInt32Rf3Avx2(dst, n, kGapWord); return; }
+#endif
+      std::fill_n(dst, n, kGapWord);
+    };
+    auto scatterRows = [&](size_t lo, size_t hi, size_t) {
+      for (size_t ur = lo; ur < hi; ++ur) {
+        const int r = (int)ur;
+        const size_t rOff = ur * (size_t)T;
+        if (pkDst) {
+          int* pkRow = pkDst + rOff;
+          if (r == 0) { std::memcpy(pkRow, queryRow.data(), (size_t)T * sizeof(int)); continue; }
+          if (!allCovered) std::memcpy(pkRow, baseRow.data(), (size_t)T * sizeof(int));
+          for (const auto& cp : scatterPlans) {
+            const rf3_detail::CompactMsa& m = entities[(size_t)cp.e];
+            int32_t srcRow = -1;
+            bool isPairedCell = false;
+            if (singleEntity) {
+              if (r < m.rows) srcRow = r;
+            } else if (r < nPaired) {
+              srcRow = plan.cols[(size_t)cp.e][(size_t)plan.pairedRows[(size_t)r]];
+              isPairedCell = true;
+            } else {
+              const size_t j = (size_t)(r - nPaired);
+              if (j < plan.keep[(size_t)cp.e].size()) srcRow = plan.cols[(size_t)cp.e][(size_t)plan.keep[(size_t)cp.e][j]];
+            }
+            if (srcRow < 0) {
+              if (allCovered) for (const auto& sp : cp.spans) fillGap(pkRow + sp.t0, (size_t)sp.len);
+              continue;
+            }
+            const size_t mOff = (size_t)srcRow * (size_t)m.width;
+            const int8_t* mSrc = m.msa.get() + mOff;
+            const uint8_t* iSrc = m.ins.get() + mOff;
+            const int flags = (1 << 16) | (isPairedCell ? (1 << 17) : 0);
+            for (const auto& sp : cp.spans) packRun(pkRow + sp.t0, mSrc + sp.c0, iSrc + sp.c0, (size_t)sp.len, flags);
+          }
+          continue;
+        }
+        if (r == 0) continue;
+        int8_t* mDst = b.msa.data() + rOff;
+        uint8_t* dDst = b.deletionMatrix.data() + rOff;
+        int* pDst = b.msaPaired.data() + rOff;
+        for (const auto& cp : scatterPlans) {
+          const rf3_detail::CompactMsa& m = entities[(size_t)cp.e];
+          int32_t srcRow = -1;
+          bool isPairedCell = false;
+          if (singleEntity) {
+            if (r < m.rows) srcRow = r;
+          } else if (r < nPaired) {
+            srcRow = plan.cols[(size_t)cp.e][(size_t)plan.pairedRows[(size_t)r]];
+            isPairedCell = true;
+          } else {
+            const size_t j = (size_t)(r - nPaired);
+            if (j < plan.keep[(size_t)cp.e].size()) srcRow = plan.cols[(size_t)cp.e][(size_t)plan.keep[(size_t)cp.e][j]];
+          }
+          if (srcRow < 0) continue;
+          const size_t mOff = (size_t)srcRow * (size_t)m.width;
+          const int8_t* mSrc = m.msa.get() + mOff;
+          const uint8_t* iSrc = m.ins.get() + mOff;
+          for (const auto& sp : cp.spans) {
+            std::memcpy(mDst + sp.t0, mSrc + sp.c0, (size_t)sp.len);
+            std::memcpy(dDst + sp.t0, iSrc + sp.c0, (size_t)sp.len);
+            if (isPairedCell) std::fill_n(pDst + sp.t0, sp.len, 1);
+          }
+        }
+      }
+    };
+    if (totalCells >= (size_t)262144 && rows >= 256)
+      detail::parallelFor((size_t)rows, 128, scatterRows);
+    else
+      scatterRows(0, (size_t)rows, 0);
   }
 
   for (int t = 0; t < T; ++t) {

@@ -41,7 +41,20 @@
 #define LF_PROTENIX_SIMD 0
 #endif
 #endif
-#if LF_PROTENIX_SIMD
+#if defined(__CUDACC__)
+#undef LF_PROTENIX_X86_AVX2
+#define LF_PROTENIX_X86_AVX2 0
+#elif !defined(LF_PROTENIX_X86_AVX2)
+#if defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_PROTENIX_X86_AVX2 1
+#else
+#define LF_PROTENIX_X86_AVX2 0
+#endif
+#endif
+#if LF_PROTENIX_X86_AVX2 && !defined(__CUDACC__)
+#include <immintrin.h>
+#elif LF_PROTENIX_SIMD
 #include <emmintrin.h>
 #endif
 
@@ -482,6 +495,79 @@ inline int pxCountCols(std::string_view sv, const std::array<int8_t, 256>& fused
   return cols;
 }
 
+#if LF_PROTENIX_X86_AVX2
+inline bool pxHasAvx2() noexcept {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx2")))
+inline void pxFeaturizeProtRunAvx2(const char* p, size_t n, int cols, size_t& i, int& col,
+                                   uint8_t* mRow, uint8_t* dRow, bool& isAmbig) noexcept {
+  // Exact pxFusedProtLut() tags for 'A'..'Z' (bit 5 = 32 flags ambiguous B/J/O/U/Z).
+  const __m256i vLutLo = _mm256_setr_epi8(
+      0, 35, 4, 3, 6, 13, 7, 8, 9, 52, 11, 10, 12, 2, 52, 14,
+      0, 35, 4, 3, 6, 13, 7, 8, 9, 52, 11, 10, 12, 2, 52, 14);
+  const __m256i vLutHi = _mm256_setr_epi8(
+      5, 1, 15, 16, 36, 19, 17, 20, 18, 38, 0, 0, 0, 0, 0, 0,
+      5, 1, 15, 16, 36, 19, 17, 20, 18, 38, 0, 0, 0, 0, 0, 0);
+  const __m256i vA = _mm256_set1_epi8('A');
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  const __m256i vDash = _mm256_set1_epi8('-');
+  const __m256i vGap = _mm256_set1_epi8((char)MSA_GAP);
+  const __m256i v15 = _mm256_set1_epi8(15);
+  const __m256i v16 = _mm256_set1_epi8(16);
+  const __m256i vBit32 = _mm256_set1_epi8(32);
+  const __m256i vMask31 = _mm256_set1_epi8(31);
+  const __m256i vZero = _mm256_setzero_si256();
+  while (i + 32 <= n && cols - col >= 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+    if (_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash)) != -1) break;
+    const __m256i idx = _mm256_sub_epi8(v, vA);
+    const __m256i isHi = _mm256_cmpgt_epi8(idx, v15);
+    const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
+    const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
+    const __m256i raw = _mm256_blendv_epi8(_mm256_blendv_epi8(loRes, hiRes, isHi), vGap, isDash);
+    if (!_mm256_testz_si256(raw, vBit32)) isAmbig = true;
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(mRow + col), _mm256_and_si256(raw, vMask31));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dRow + col), vZero);
+    col += 32;
+    i += 32;
+  }
+}
+
+__attribute__((target("avx2")))
+inline void packPxRunAvx2(int* dst, const uint8_t* tok, const uint8_t* del, size_t n) noexcept {
+  const __m256i vMask = _mm256_set1_epi32(1 << 16);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    const __m128i t16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tok + k));
+    const __m128i d16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(del + k));
+    const __m256i r0 = _mm256_or_si256(_mm256_or_si256(_mm256_cvtepu8_epi32(t16),
+        _mm256_slli_epi32(_mm256_cvtepu8_epi32(d16), 8)), vMask);
+    const __m256i r1 = _mm256_or_si256(_mm256_or_si256(_mm256_cvtepu8_epi32(_mm_srli_si128(t16, 8)),
+        _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(d16, 8)), 8)), vMask);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), r0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k + 8), r1);
+  }
+  for (; k + 8 <= n; k += 8) {
+    const __m256i vTok = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(tok + k)));
+    const __m256i vDel = _mm256_slli_epi32(
+        _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(del + k))), 8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), _mm256_or_si256(_mm256_or_si256(vTok, vDel), vMask));
+  }
+  for (; k < n; ++k) dst[k] = (int)tok[k] | ((int)del[k] << 8) | (1 << 16);
+}
+#endif
+
 // Single-pass featurize using fused LUT, returning:
 //   isAmbig: true iff any ambiguous uppercase char, non-lowercase unmapped byte, or col != cols
 //   hasDel : true iff any mapped column [0, cols) had ins > 0
@@ -497,6 +583,9 @@ inline void pxFusedFeaturizeRow(std::string_view sv, int cols, const std::array<
   bool hasDel = false;
   if (rowDels) rowDels->clear();
   size_t i = 0;
+#if LF_PROTENIX_X86_AVX2
+  const bool useAvx2Prot = (&fusedLut == &pxFusedProtLut()) && pxHasAvx2();
+#endif
 #if LF_PROTENIX_SIMD
   const __m128i loBound = _mm_set1_epi8((char)(65 - 128));
   const __m128i hiBound = _mm_set1_epi8((char)(26 - 128));
@@ -505,6 +594,12 @@ inline void pxFusedFeaturizeRow(std::string_view sv, int cols, const std::array<
   while (i < n) {
     // Re-enter fast chunk path whenever ins == 0 (immediately resumes after each insertion run).
     if (ins == 0 && col < cols) {
+#if LF_PROTENIX_X86_AVX2
+      if (useAvx2Prot && i + 32 <= n && cols - col >= 32) {
+        pxFeaturizeProtRunAvx2(p, n, cols, i, col, mRow, dRow, isAmbig);
+        if (i >= n) break;
+      }
+#endif
 #if LF_PROTENIX_SIMD
       while (i + 16 <= n && col < cols) {
         const __m128i v = _mm_loadu_si128((const __m128i*)(p + i));
@@ -627,14 +722,21 @@ inline void pxAccumProfileTiled(const uint8_t* rows, int numRows, int cols, uint
       for (; r + 2 <= rn; r += 2) {
         const uint8_t* s0 = rows + (size_t)(r0 + r) * cols + c0;
         const uint8_t* s1 = s0 + cols;
-        for (int k = 0; k < cw; ++k) {
-          tile0[k][s0[k]] += 1;
-          tile1[k][s1[k]] += 1;
+        uint8_t (*t0)[32] = tile0;
+        uint8_t (*t1)[32] = tile1;
+        int k = 0;
+        for (; k + 4 <= cw; k += 4, t0 += 4, t1 += 4) {
+          ++t0[0][s0[k + 0]]; ++t1[0][s1[k + 0]];
+          ++t0[1][s0[k + 1]]; ++t1[1][s1[k + 1]];
+          ++t0[2][s0[k + 2]]; ++t1[2][s1[k + 2]];
+          ++t0[3][s0[k + 3]]; ++t1[3][s1[k + 3]];
         }
+        for (; k < cw; ++k, ++t0, ++t1) { ++t0[0][s0[k]]; ++t1[0][s1[k]]; }
       }
       if (r < rn) {
         const uint8_t* s0 = rows + (size_t)(r0 + r) * cols + c0;
-        for (int k = 0; k < cw; ++k) tile0[k][s0[k]] += 1;
+        uint8_t (*t0)[32] = tile0;
+        for (int k = 0; k < cw; ++k, ++t0) ++t0[0][s0[k]];
       }
       for (int k = 0; k < cw; ++k) {
         uint32_t* dst = profCounts + (size_t)(c0 + k) * 32;
@@ -826,7 +928,9 @@ struct PxChain { std::string sequence, kind, paired, unpaired; };
 
 // replaces the batch's MSA with Protenix's (`nucleo`: Nucleo's); `chains` one per fold chain (polymer chains in order).
 // False, the batch untouched, when `chains` is empty or (non-nucleo) when no protein or RNA chain has an alignment
-inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool nucleo = false) {
+inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool nucleo = false,
+                             const std::function<int*(size_t)>& allocPacked = {},
+                             bool dnaUnknownTo31 = false) {
   const int T = b.tokens, C = (int)chains.size();
   if (C == 0) return false;
   std::vector<detail::PxRawMsa> parsedU(C), parsedP(C);
@@ -1532,9 +1636,31 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
   std::vector<uint8_t> maskRow0((size_t)T);
   for (int t = 0; t < T; ++t) maskRow0[(size_t)t] = b.seqMask[t] > 0 ? 1 : 0;
 
+  const bool usePrepack = (bool)allocPacked;
+  int* pkDst = nullptr;
+  std::vector<int> baseRow, queryPacked;
+  std::vector<uint8_t> isDnaCol;
   std::vector<int8_t> msa;
   std::vector<uint8_t> del;
-  if (totalCells >= (size_t)256 * 1024) {
+  if (usePrepack) {
+    baseRow.resize((size_t)T);
+    queryPacked.resize((size_t)T);
+    if (dnaUnknownTo31) isDnaCol.assign((size_t)T, 0);
+    for (int t = 0; t < T; ++t) {
+      const int maskBit = b.seqMask[t] > 0 ? (1 << 16) : 0;
+      baseRow[(size_t)t] = (int)MSA_GAP | maskBit;
+      const bool dna = dnaUnknownTo31 && t < (int)b.isDna.size() && b.isDna[t] &&
+                       t < (int)b.residueOfToken.size() && b.residueOfToken[t] >= 0;
+      if (dna) isDnaCol[(size_t)t] = 1;
+      int qCode = (int)(uint8_t)query[(size_t)t];
+      if (dna && qCode == 30) qCode = 31;
+      queryPacked[(size_t)t] = qCode | maskBit;
+    }
+    std::vector<int8_t>{}.swap(b.msa);
+    std::vector<uint8_t>{}.swap(b.deletionMatrix);
+    std::vector<uint8_t>{}.swap(b.msaMask);
+    if (totalCells > 0 && !(pkDst = allocPacked(totalCells))) throw std::runtime_error("no room for the packed alignment");
+  } else if (totalCells >= (size_t)256 * 1024) {
     // Overlap independent large buffer allocations + OS page faults across 3 workers.
     detail::parallelFor(3, 1, [&](size_t lo, size_t hi, size_t) {
       for (size_t k = lo; k < hi; ++k) {
@@ -1551,13 +1677,18 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
   struct TokMap { int t, c, k; };
   std::vector<TokMap> active;
   active.reserve((size_t)T);
+  bool anyActiveDna = false;
   for (int t = 0; t < T; ++t) {
     const int c = chainOf[t], k = colOf[t];
-    if (c >= 0 && k >= 0 && k < info[srcChain[c]].upCols && readsMsa(c)) active.push_back({t, c, k});
+    if (c >= 0 && k >= 0 && k < info[srcChain[c]].upCols && readsMsa(c)) {
+      active.push_back({t, c, k});
+      if (dnaUnknownTo31 && !isDnaCol.empty() && isDnaCol[(size_t)t]) anyActiveDna = true;
+    }
   }
   // Group contiguous tokens belonging to the same chain for row-major cache-friendly scatter.
   struct Span { int c, t0, count, tStart, kStart; bool contiguous; };
   std::vector<Span> spans;
+  bool allActiveCovered = (T > 0 && (int)active.size() == T);
   for (size_t i = 0; i < active.size();) {
     size_t j = i + 1;
     const int tStart = active[i].t, kStart = active[i].k;
@@ -1567,7 +1698,11 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
       if (active[j].t != tStart + d || active[j].k != kStart + d) contig = false;
       ++j;
     }
-    spans.push_back({active[i].c, (int)i, (int)(j - i), tStart, kStart, contig});
+    const int cnt = (int)(j - i);
+    const ChainInfo& ci = info[srcChain[active[i].c]];
+    if (!contig || kStart + cnt > ci.upCols || (maxP > 0 && ci.ppCols > 0 && kStart + cnt > ci.ppCols))
+      allActiveCovered = false;
+    spans.push_back({active[i].c, (int)i, cnt, tStart, kStart, contig});
     i = j;
   }
   // Protenix's patch: a non-protein chain's rows that are all gap in its columns read its query (a ligand's and a DNA
@@ -1597,15 +1732,100 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
       i = j;
     }
   }
+#if LF_PROTENIX_X86_AVX2
+  const bool useAvx2Pack = pkDst != nullptr && detail::pxHasAvx2();
+#endif
+  auto packPxRun = [&](int* dst, const uint8_t* tSrc, const uint8_t* dSrc, size_t n) {
+#if LF_PROTENIX_X86_AVX2
+    if (useAvx2Pack && n >= 8) { detail::packPxRunAvx2(dst, tSrc, dSrc, n); return; }
+#endif
+    for (size_t k = 0; k < n; ++k) dst[k] = (int)tSrc[k] | ((int)dSrc[k] << 8) | (1 << 16);
+  };
   // Fused parallel row-block scatter + msaMask + non-protein query patch (touches each row once while L1-hot).
   auto scatterRows = [&](size_t lo, size_t hi, size_t) {
     for (size_t ur = lo; ur < hi; ++ur) {
       const int r = (int)ur;
+      const bool isPaired = r < maxP;
+      if (pkDst) {
+        int* pkRow = pkDst + ur * (size_t)T;
+        if (r == 0) {
+          if (T > 0) std::memcpy(pkRow, queryPacked.data(), (size_t)T * sizeof(int));
+        } else if (!allActiveCovered && T > 0) {
+          std::memcpy(pkRow, baseRow.data(), (size_t)T * sizeof(int));
+        }
+        for (const auto& sp : spans) {
+          const int c = sp.c;
+          const ChainInfo& ci = info[srcChain[c]];
+          const uint8_t* mSrc = nullptr;
+          const uint8_t* dSrc = nullptr;
+          int srcCols = 0;
+          if (isPaired) {
+            const int pr = pairedRows[c][keepPaired[r]];
+            if (pr >= 0) {
+              srcCols = ci.ppCols;
+              mSrc = ci.ppMsa.data() + (size_t)pr * srcCols;
+              dSrc = ci.ppDel.data() + (size_t)pr * srcCols;
+            }
+          } else if (r - maxP < us[c]) {
+            const size_t row = (size_t)(r - maxP);
+            srcCols = ci.upCols;
+            mSrc = ci.upKeptMsa.data() + row * (size_t)srcCols;
+            dSrc = ci.upKeptDel.data() + row * (size_t)srcCols;
+          }
+          if (!mSrc || srcCols <= 0) {
+            if (allActiveCovered && r >= 1)
+              std::memcpy(pkRow + sp.tStart, baseRow.data() + sp.tStart, (size_t)sp.count * sizeof(int));
+            continue;
+          }
+          if (sp.contiguous && sp.kStart + sp.count <= srcCols) {
+            if (r == 0) {
+              for (int j = 0; j < sp.count; ++j) pkRow[sp.tStart + j] |= ((int)dSrc[sp.kStart + j] << 8);
+            } else {
+              packPxRun(pkRow + sp.tStart, mSrc + sp.kStart, dSrc + sp.kStart, (size_t)sp.count);
+            }
+          } else if (r == 0) {
+            for (int i = sp.t0; i < sp.t0 + sp.count; ++i) {
+              const int k = active[i].k;
+              if (k < srcCols) pkRow[active[i].t] |= ((int)dSrc[k] << 8);
+            }
+          } else {
+            for (int i = sp.t0; i < sp.t0 + sp.count; ++i) {
+              const int k = active[i].k;
+              if (k < srcCols) {
+                const int t = active[i].t;
+                pkRow[t] = (int)mSrc[k] | ((int)dSrc[k] << 8) | (1 << 16);
+              }
+            }
+          }
+        }
+        if (r >= 1) {
+          if (anyActiveDna) {
+            for (const auto& tm : active)
+              if (isDnaCol[(size_t)tm.t] && (pkRow[tm.t] & 0xFF) == 30) pkRow[tm.t] = (pkRow[tm.t] & ~0xFF) | 31;
+          }
+          for (const auto& g : npGroups) {
+            if (!g.anyActive) {
+              for (size_t p = g.beg; p < g.end; ++p) pkRow[nonProtToks[p].second] = queryPacked[(size_t)nonProtToks[p].second];
+            } else {
+              bool gaps = true;
+              for (size_t p = g.beg; p < g.end; ++p) {
+                if ((pkRow[nonProtToks[p].second] & 0xFF) != MSA_GAP) { gaps = false; break; }
+              }
+              if (gaps) {
+                for (size_t p = g.beg; p < g.end; ++p) {
+                  const int t = nonProtToks[p].second;
+                  pkRow[t] = (pkRow[t] & ~0xFF) | (queryPacked[(size_t)t] & 0xFF);
+                }
+              }
+            }
+          }
+        }
+        continue;
+      }
       int8_t* mDst = msa.data() + ur * (size_t)T;
       uint8_t* dDst = del.data() + ur * (size_t)T;
       if (r == 0 && T > 0) std::memcpy(mDst, query.data(), (size_t)T);
       if (!allOn && T > 0) std::memcpy(b.msaMask.data() + ur * (size_t)T, maskRow0.data(), (size_t)T);
-      const bool isPaired = r < maxP;
       for (const auto& sp : spans) {
         const int c = sp.c;
         const ChainInfo& ci = info[srcChain[c]];
@@ -1675,7 +1895,8 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
   if (totalCells >= (size_t)256 * 1024 && R >= 64) detail::parallelFor((size_t)R, 128, scatterRows);
   else scatterRows(0, (size_t)R, 0);
 
-  b.sequences = R; b.msa = std::move(msa); b.deletionMatrix = std::move(del);
+  b.sequences = R;
+  if (!usePrepack) { b.msa = std::move(msa); b.deletionMatrix = std::move(del); }
   b.pairedRows = maxP;
   for (int t = 0; t < T; ++t) {
     const int c = chainOf[t], k = colOf[t];

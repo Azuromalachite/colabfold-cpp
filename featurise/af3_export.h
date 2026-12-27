@@ -2090,6 +2090,7 @@ inline Af3Export exportAf3(const Args& args) {
   // IntelliFold build them (boltz_pool.h)
   // (D.familyMsa: a variant's MSA is its family's - variants.h)
   bool familyMsaApplied = false;
+  bool prepackedProtenixDnaDone = false;
   RawWords prepackedBoltzMsa;
   const bool if2Msa = D.familyMsa == "intellifold2";
   static const std::string EMPTY_A3M;
@@ -2209,7 +2210,18 @@ inline Af3Export exportAf3(const Args& args) {
       chains.push_back({seqs[c], c < o.chainKinds.size() ? o.chainKinds[c] : "protein",
                         c < P.size() ? std::move(P[c]) : std::string(),
                         c < U.size() ? std::move(U[c]) : std::string()});
-    familyMsaApplied = applyProtenixMsa(batch, chains, D.familyMsa == "nucleo");
+    const bool canPrepackPx = !D.unknownMasked && !D.msaFree && !D.chaiMsaFeatures && !affinity &&
+                              !(familyBase(familyName) == "opendde" && !alignment.present && args.option("template-slots").empty());
+    std::function<int*(size_t)> allocPx;
+    if (canPrepackPx) {
+      allocPx = [&](size_t n) -> int* {
+        prepackedBoltzMsa.allocate(n);
+        return prepackedBoltzMsa.asInt();
+      };
+    }
+    const bool pxDnaTo31 = canPrepackPx && D.protenixDnClass;
+    familyMsaApplied = applyProtenixMsa(batch, chains, D.familyMsa == "nucleo", allocPx, pxDnaTo31);
+    prepackedProtenixDnaDone = familyMsaApplied && pxDnaTo31 && !prepackedBoltzMsa.empty();
     if (!familyMsaApplied && (fromChainP || fromChainU)) {
       for (size_t c = 0; c < chains.size(); ++c) {
         if (fromChainP && c < chainPaired.size()) chainPaired[c] = std::move(chains[c].paired);
@@ -2245,7 +2257,15 @@ inline Af3Export exportAf3(const Args& args) {
         Pptr = &splitP;
       }
     }
-    familyMsaApplied = applyRf3Msa(batch, seqs, kinds, *Pptr, *Uptr, rf3ModificationKeys(o.modifications, seqs.size()));
+    const bool canPrepackRf3 = !D.unknownMasked && !D.protenixDnClass && !D.msaFree && !D.chaiMsaFeatures && !affinity;
+    std::function<int*(size_t)> allocRf3;
+    if (canPrepackRf3) {
+      allocRf3 = [&](size_t n) -> int* {
+        prepackedBoltzMsa.allocate(n);
+        return prepackedBoltzMsa.asInt();
+      };
+    }
+    familyMsaApplied = applyRf3Msa(batch, seqs, kinds, *Pptr, *Uptr, rf3ModificationKeys(o.modifications, seqs.size()), allocRf3);
   }
   RawWords prepackedChaiMsa, prepackedChaiSource, prepackedChaiPaired;
   if (D.chaiMsaFeatures) {
@@ -2406,7 +2426,7 @@ inline Af3Export exportAf3(const Args& args) {
   // MSA alphabet slot 31, leaving the 31-class profile and RNA unknowns at 30
   // (protenixDnClass: af3-any-model's PROTENIX_DN_CLASS, evoformer.protenix_msa_rows).
   // Run after OpenDDE's single-sequence fill and unknownMasked query rewrite.
-  if (!D.msaFree && D.protenixDnClass) protenixMsaDnaUnknown(batch);
+  if (!D.msaFree && D.protenixDnClass && !prepackedProtenixDnaDone) protenixMsaDnaUnknown(batch);
   // helico (msaFree): trained with no alignment by any route - the port skips the MSA module, and s_inputs' profile and
   // deletion mean are zero whatever the job's alignment held (Helico's model/features.py build_s_inputs, use_msa=False)
   if (D.msaFree) {
