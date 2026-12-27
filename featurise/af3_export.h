@@ -1453,6 +1453,9 @@ inline Af3Export exportAf3(const Args& args) {
     }
     if (job.hasSeed) { E.m("job.seed", job.seed); conformerSeed = jsNumber(job.seed); }
   }
+  // (a job of ligands alone was read: naming --job as missing would send its author after the wrong thing)
+  if (sequence.empty() && !annotated && !request.ligands.empty())
+    throw std::runtime_error("this job has ligands and no protein, RNA or DNA chain, which this featuriser does not fold from a plain job JSON");
   if (sequence.empty() && !(annotated && !request.ligands.empty()))
     throw std::runtime_error("the native featuriser needs --job or --sequence (a batch dump is the JavaScript exporter's)");
 
