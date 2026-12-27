@@ -519,8 +519,33 @@ inline void poolChildAtFork() noexcept {
 class ParallelPool {
  public:
   static ParallelPool& instance() {
-    static ParallelPool p;
-    return p;
+    struct Owner {
+      ParallelPool* pool = nullptr;
+#if defined(__unix__) || defined(__APPLE__)
+      pid_t ownerPid = 0;
+#endif
+      Owner() {
+        pool = new ParallelPool();
+#if defined(__unix__) || defined(__APPLE__)
+        ownerPid = ::getpid();
+        ::pthread_atfork(nullptr, nullptr, poolChildAtFork);
+#endif
+      }
+      ~Owner() {
+#if defined(__unix__) || defined(__APPLE__)
+        // A forked child inherits only the calling thread; skip delete so ~ParallelPool()
+        // and ~std::thread() never run on inherited joinable handles (std::terminate()).
+        // Keep pool reachable from this static owner (clean under LSan); exec/_exit
+        // remains the portable POSIX contract after a multithreaded fork().
+        if (poolForkedFlag().load(std::memory_order_relaxed) || ::getpid() != ownerPid) return;
+#endif
+        delete pool;
+      }
+      Owner(const Owner&) = delete;
+      Owner& operator=(const Owner&) = delete;
+    };
+    static Owner owner;
+    return *owner.pool;
   }
   static bool& inWorker() noexcept {
     thread_local bool flag = false;
@@ -600,15 +625,8 @@ class ParallelPool {
  private:
   ParallelPool() {
     workers_.reserve(7);
-#if defined(__unix__) || defined(__APPLE__)
-    ownerPid_ = ::getpid();
-    ::pthread_atfork(nullptr, nullptr, poolChildAtFork);
-#endif
   }
   ~ParallelPool() {
-#if defined(__unix__) || defined(__APPLE__)
-    if (poolForkedFlag().load(std::memory_order_relaxed) || ::getpid() != ownerPid_) return;
-#endif
     if (workers_.empty()) return;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -687,9 +705,6 @@ class ParallelPool {
   std::exception_ptr* taskErr_ = nullptr;
   std::atomic<size_t> remaining_{0};
   std::vector<std::thread> workers_;
-#if defined(__unix__) || defined(__APPLE__)
-  pid_t ownerPid_ = 0;
-#endif
 };
 
 template <class Fn>
