@@ -8,6 +8,7 @@
 #pragma once
 #include <charconv>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -89,6 +90,25 @@ inline bool intFlag(const char* name, const char* arg, int& value, int least, in
     std::fprintf(stderr, "%s takes an integer in [%d, %d], not %s\n", name, least, most, arg ? arg : "");
   else
     std::fprintf(stderr, "%s takes an integer >= %d, not %s\n", name, least, arg ? arg : "");
+  return false;
+}
+
+// Generic strict float flag (--step-scale=X, --sigma-max=X, --memory=X, --recycle-tolerance=X): intFlag's rule for
+// a real number - no sign, no whitespace, no hex, the whole string, finite, and at least `least`. Scientific notation
+// is allowed, since 1e2 is a number a float flag should take where --steps=1e2 is rightly refused as digits only.
+// from_chars stops at the first character it cannot use, so "0x10" and "1,6" fail the whole-string test instead of
+// becoming 16 and 1 as atof made them; it also reads "inf" and "nan" in full, which is what isfinite is for
+// (colabfold-cuda #574).
+inline bool doubleFlag(const char* name, const char* arg, double& value, double least) {
+  const size_t len = arg ? std::strlen(arg) : 0;
+  double parsed = 0;
+  auto r = (len > 0) ? std::from_chars(arg, arg + len, parsed, std::chars_format::general)
+                     : std::from_chars_result{arg, std::errc::invalid_argument};
+  if (r.ec == std::errc{} && r.ptr == arg + len && std::isfinite(parsed) && parsed >= least) {
+    value = parsed;
+    return true;
+  }
+  std::fprintf(stderr, "%s takes a number >= %g, not %s\n", name, least, arg ? arg : "");
   return false;
 }
 
