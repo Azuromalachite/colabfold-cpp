@@ -2070,6 +2070,7 @@ inline Af3Export exportAf3(const Args& args) {
   // IntelliFold build them (boltz_pool.h)
   // (D.familyMsa: a variant's MSA is its family's - variants.h)
   bool familyMsaApplied = false;
+  RawWords prepackedBoltzMsa;
   const bool if2Msa = D.familyMsa == "intellifold2";
   static const std::string EMPTY_A3M;
   if ((D.familyMsa == "boltz2" || if2Msa) && alignment.present) {
@@ -2102,15 +2103,22 @@ inline Af3Export exportAf3(const Args& args) {
     const auto& U = *Uptr;
     std::vector<FlatBoltzMsa> msas(seqs.size());
     std::vector<size_t> activeChains;
-    size_t activeBytes = 0;
+    size_t activeBytes = 0, maxChainBytes = 0;
     for (size_t c = 0; c < seqs.size(); ++c) {
       const bool protein = (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein";
       const std::string& up = c < U.size() ? U[c] : EMPTY_A3M;
       const std::string& pp = c < P.size() ? P[c] : EMPTY_A3M;
-      if (protein && (!up.empty() || !pp.empty())) { activeChains.push_back(c); activeBytes += up.size() + pp.size(); }
+      if (protein && (!up.empty() || !pp.empty())) {
+        const size_t cb = up.size() + pp.size();
+        activeChains.push_back(c);
+        activeBytes += cb;
+        if (cb > maxChainBytes) maxChainBytes = cb;
+      }
     }
     const int boltzCap = if2Msa ? 16384 : 8192;
-    if (activeChains.size() >= 4 && activeBytes >= (size_t)512 * 1024) {
+    const bool parChains = activeBytes >= (size_t)512 * 1024 &&
+                           (activeChains.size() >= 4 || (activeChains.size() >= 2 && maxChainBytes * 3 <= activeBytes * 2));
+    if (parChains) {
       detail::parallelFor(activeChains.size(), 1, [&](size_t lo, size_t hi, size_t) {
         for (size_t i = lo; i < hi; ++i) {
           const size_t c = activeChains[i];
@@ -2126,7 +2134,15 @@ inline Af3Export exportAf3(const Args& args) {
         msas[c] = boltzChainMsaFlat(pp, up, boltzCap, if2Msa, true);
       }
     }
-    familyMsaApplied = applyBoltzMsaFlat(batch, msas, if2Msa);
+    const bool canPrepackBoltz = !D.unknownMasked && !D.protenixDnClass && !D.msaFree && !D.chaiMsaFeatures;
+    std::function<int*(size_t)> allocPacked;
+    if (canPrepackBoltz) {
+      allocPacked = [&](size_t n) -> int* {
+        prepackedBoltzMsa.allocate(n);
+        return prepackedBoltzMsa.asInt();
+      };
+    }
+    familyMsaApplied = applyBoltzMsaFlat(batch, msas, if2Msa, allocPacked);
   }
   // Protenix-2, Mol-1 and OpenDDE: their own MSA rows, as genuine Protenix builds them (Mol-1's and OpenDDE's MSA code
   // is Protenix's, line for line) - species pairing, msa_pair_as_unpair (protenix_pool.h)
@@ -2414,7 +2430,8 @@ inline Af3Export exportAf3(const Args& args) {
   // packMsaCellsRaw writes directly into zero-init-free 64-byte-aligned RawWords using streaming stores,
   // and addTemplates builds multi-part inline job templates in parallel without needing a preallocated vector.
   std::vector<std::string> chains = splitOn(sequence, ':');
-  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens);
+  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens, nullptr,
+                  prepackedBoltzMsa.empty() ? nullptr : &prepackedBoltzMsa);
   if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
     std::vector<int> binder(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;
