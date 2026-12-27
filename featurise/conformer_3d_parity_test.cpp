@@ -108,8 +108,17 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Direct API edge-case tests: smoothBounds fallbacks (NaN & asymmetric), embedBounds(n=1),
-  // projectOntoBounds(rounds=0 & n=1), boundsError(grad vs nograd)
+  // Direct API edge-case tests: smoothBounds fallbacks (NaN & asymmetric), embedBounds(n=0/1),
+  // projectOntoBounds(rounds=0 & n=0/1), refineCoordinates(n=0), boundsError(grad vs nograd)
+  {
+    lf::chem::Bounds b0;
+    b0.n = 0;
+    lf::chem::Restraints r0;
+    std::vector<double> coords0;
+    check(lf::chem::projectOntoBounds(coords0, b0, 10) == 0.0, "projectOntoBounds n=0");
+    auto ref0 = lf::chem::refineCoordinates(coords0, b0, r0);
+    check(ref0.coordinates.empty() && ref0.error == 0.0 && ref0.steps == 0, "refineCoordinates n=0");
+  }
   {
     lf::chem::Bounds b1;
     b1.n = 1;
