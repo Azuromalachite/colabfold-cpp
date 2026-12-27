@@ -412,7 +412,8 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   e.m(p + "shape.tokens", b.tokens); e.m(p + "shape.dense", b.dense); e.m(p + "shape.subsets", b.subsets);
   e.m(p + "shape.queries", QUERIES); e.m(p + "shape.keys", b.keys);
   e.i(p + "aatype", b.aatype); e.t(p + "profile", std::move(b.profile)); e.t(p + "deletionMean", std::move(b.deletionMean));
-  if (prepackedMsa && prepackedMsa->size() == (size_t)b.sequences * (size_t)b.tokens) {
+  if (prepackedMsa) {
+    if (prepackedMsa->size() != (size_t)b.sequences * (size_t)b.tokens) throw std::runtime_error("the packed alignment is not rows x tokens");
     e.iRaw(p + "msaPacked", std::move(*prepackedMsa));
   } else if (b.msaPairedBits && b.msaPaired.size() == b.msa.size()) {
     // Boltz-2's msaPaired rides in bit 17 of msaPacked and is never emitted separately: pack in-place to skip a 60 MB alloc.

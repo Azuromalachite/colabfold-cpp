@@ -1758,22 +1758,22 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
             if (avail > 0) {
               const int8_t* st = srcTok + col0;
               int k = 0;
-              uint32_t* cc = colCnt[0];
-              for (; k + 4 <= avail; k += 4, cc += 128) {
+              uint32_t (*cc)[32] = colCnt;
+              for (; k + 4 <= avail; k += 4, cc += 4) {
                 const uint8_t b0 = (uint8_t)st[k], b1 = (uint8_t)st[k + 1],
                               b2 = (uint8_t)st[k + 2], b3 = (uint8_t)st[k + 3];
                 if (((b0 | b1 | b2 | b3) & 0xE0u) == 0u) {
-                  cc[b0] += w; cc[32u + b1] += w; cc[64u + b2] += w; cc[96u + b3] += w;
+                  cc[0][b0] += w; cc[1][b1] += w; cc[2][b2] += w; cc[3][b3] += w;
                 } else {
-                  if (b0 < (unsigned)RESTYPES) cc[b0] += w;
-                  if (b1 < (unsigned)RESTYPES) cc[32u + b1] += w;
-                  if (b2 < (unsigned)RESTYPES) cc[64u + b2] += w;
-                  if (b3 < (unsigned)RESTYPES) cc[96u + b3] += w;
+                  if (b0 < (unsigned)RESTYPES) cc[0][b0] += w;
+                  if (b1 < (unsigned)RESTYPES) cc[1][b1] += w;
+                  if (b2 < (unsigned)RESTYPES) cc[2][b2] += w;
+                  if (b3 < (unsigned)RESTYPES) cc[3][b3] += w;
                 }
               }
-              for (; k < avail; ++k, cc += 32) {
+              for (; k < avail; ++k, ++cc) {
                 const unsigned v = (unsigned)(int)st[k];
-                if (v < (unsigned)RESTYPES) cc[v] += w;
+                if (v < (unsigned)RESTYPES) cc[0][v] += w;
               }
               if (srcDel) {
                 const uint8_t* sd = srcDel + col0;
