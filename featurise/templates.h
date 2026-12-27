@@ -696,6 +696,42 @@ inline double parseNumberView(std::string_view sv) {
   if (tryParseFixedDouble(sv, fast)) return fast;
   return jsNumberOf(std::string(sv));
 }
+// Fast inline parser for <=8-char right-aligned PDB fixed-width numeric columns (bit-exact with parseNumberView).
+inline double parsePdbFixedField(const char* p, size_t n) {
+  static constexpr double kPdbPow10[9] = {1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8};
+  size_t i = 0;
+  while (i < n && p[i] == ' ') ++i;
+  if (i == n) return 0.0;
+  bool neg = false;
+  if (p[i] == '-') { neg = true; ++i; }
+  else if (p[i] == '+') { ++i; }
+  uint32_t mant = 0;
+  int frac = 0;
+  bool seenDot = false, anyDigit = false;
+  for (; i < n; ++i) {
+    const unsigned char c = (unsigned char)p[i];
+    const unsigned d = (unsigned)(c - '0');
+    if (d < 10u) {
+      anyDigit = true;
+      mant = mant * 10u + d;
+      if (seenDot) ++frac;
+    } else if (c == '.' && !seenDot) {
+      seenDot = true;
+    } else if (c == ' ') {
+      while (i < n && p[i] == ' ') ++i;
+      if (i == n && anyDigit && frac <= 8) {
+        const double v = frac == 0 ? (double)mant : (double)mant / kPdbPow10[frac];
+        return neg ? -v : v;
+      }
+      return parseNumberView(std::string_view(p, n));
+    } else {
+      return parseNumberView(std::string_view(p, n));
+    }
+  }
+  if (!anyDigit || frac > 8) return parseNumberView(std::string_view(p, n));
+  const double v = frac == 0 ? (double)mant : (double)mant / kPdbPow10[frac];
+  return neg ? -v : v;
+}
 // Fast zero-alloc integer parser matching jsParseInt semantics exactly (exact <= 15 digits).
 inline double parseInt(std::string_view sv) {
   size_t i = 0;
@@ -733,34 +769,50 @@ inline TemplateStructure chainResidues(const std::string& text, const std::strin
   bool firstAnyHasChain = false;
   char firstAnyChain = 0;
   std::vector<A> atoms;
+  atoms.reserve(std::min<size_t>(text.size() / 160 + 64, 131072));
   std::vector<AltAtom> alts;
-  const std::string_view tv(text);
+  const char* const base = text.data();
+  const size_t totalLen = text.size();
   size_t start = 0;
-  auto sliceView = [](std::string_view line, size_t a, size_t b) -> std::string_view {
-    if (a >= line.size()) return {};
-    return line.substr(a, std::min(b, line.size()) - a);
+  auto sliceView = [](const char* p, size_t len, size_t a, size_t b) -> std::string_view {
+    if (a >= len) return {};
+    return std::string_view(p + a, (b < len ? b : len) - a);
   };
-  while (start <= tv.size()) {
-    size_t end = tv.find('\n', start);
-    if (end == std::string_view::npos) end = tv.size();
-    std::string_view line = tv.substr(start, end - start);
+  auto trimSlice = [&](const char* p, size_t len, size_t a, size_t b) -> std::string_view {
+    if (a >= len) return {};
+    const char* s = p + a;
+    const char* e = p + (b < len ? b : len);
+    while (s < e && *s == ' ') ++s;
+    while (e > s && *(e - 1) == ' ') --e;
+    if (s < e && ((unsigned char)*s < 32u || (unsigned char)*(e - 1) < 32u))
+      return cif_detail::trimView(std::string_view(s, (size_t)(e - s)));
+    return std::string_view(s, (size_t)(e - s));
+  };
+  while (start <= totalLen) {
+    const void* nlPtr = start < totalLen ? std::memchr(base + start, '\n', totalLen - start) : nullptr;
+    const size_t end = nlPtr ? (size_t)((const char*)nlPtr - base) : totalLen;
+    const char* const lp = base + start;
+    const size_t lineLen = end - start;
     start = end + 1;
-    if (line.size() < 6) { if (end == tv.size()) break; continue; }
-    const bool isAtom = (line.compare(0, 6, "ATOM  ") == 0);
-    const bool isHet = !isAtom && (line.compare(0, 6, "HETATM") == 0);
-    if (!isAtom && !isHet) { if (end == tv.size()) break; continue; }
-    const bool lineHasChain = line.size() > 21;
-    const char lineChain = lineHasChain ? line[21] : 0;
+    if (lineLen < 6) { if (end == totalLen) break; continue; }
+    const bool isAtom = (std::memcmp(lp, "ATOM  ", 6) == 0);
+    const bool isHet = !isAtom && (std::memcmp(lp, "HETATM", 6) == 0);
+    if (!isAtom && !isHet) { if (end == totalLen) break; continue; }
+    const bool lineHasChain = lineLen > 21;
+    const char lineChain = lineHasChain ? lp[21] : 0;
     if (lockedChain) {
       if (!wantedNamesOne || hasWanted != lineHasChain || (hasWanted && lineChain != wanted)) {
-        if (end == tv.size()) break;
+        if (end == totalLen) break;
         continue;
       }
     }
-    const double x = cif_detail::parseNumberView(sliceView(line, 30, 38));
-    const double y = cif_detail::parseNumberView(sliceView(line, 38, 46));
-    const double z = cif_detail::parseNumberView(sliceView(line, 46, 54));
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) { if (end == tv.size()) break; continue; }
+    const double x = lineLen >= 38 ? cif_detail::parsePdbFixedField(lp + 30, 8)
+                                   : cif_detail::parseNumberView(sliceView(lp, lineLen, 30, 38));
+    const double y = lineLen >= 46 ? cif_detail::parsePdbFixedField(lp + 38, 8)
+                                   : cif_detail::parseNumberView(sliceView(lp, lineLen, 38, 46));
+    const double z = lineLen >= 54 ? cif_detail::parsePdbFixedField(lp + 46, 8)
+                                   : cif_detail::parseNumberView(sliceView(lp, lineLen, 46, 54));
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) { if (end == totalLen) break; continue; }
     if (!lockedChain) {
       if (!haveFirstAny) { haveFirstAny = true; firstAnyHasChain = lineHasChain; firstAnyChain = lineChain; }
       if (!isHet) {
@@ -771,29 +823,36 @@ inline TemplateStructure chainResidues(const std::string& text, const std::strin
     }
     A a;
     a.p = {x, y, z};
-    a.name = cif_detail::trimView(sliceView(line, 12, 16));
+    a.name = trimSlice(lp, lineLen, 12, 16);
     a.hasChain = lineHasChain;
     a.chain = lineChain;
-    a.resName = cif_detail::trimView(sliceView(line, 17, 20));
-    a.residue = cif_detail::trimView(sliceView(line, 22, 27));
-    const double b = cif_detail::parseNumberView(sliceView(line, 60, 66));
+    a.resName = trimSlice(lp, lineLen, 17, 20);
+    a.residue = trimSlice(lp, lineLen, 22, 27);
+    const double b = lineLen >= 66 ? cif_detail::parsePdbFixedField(lp + 60, 6)
+                                   : cif_detail::parseNumberView(sliceView(lp, lineLen, 60, 66));
     a.b = std::isfinite(b) ? b : 0;
     a.hetero = isHet;
-    a.alt = line.size() > 16 ? cif_detail::trimView(line.substr(16, 1)) : std::string_view();
+    if (lineLen > 16 && lp[16] != ' ') {
+      a.alt = cif_detail::trimView(std::string_view(lp + 16, 1));
+    } else {
+      a.alt = std::string_view();
+    }
     if (!a.alt.empty()) {
-      const double occ = cif_detail::parseNumberView(sliceView(line, 54, 60));
+      const double occ = lineLen >= 60 ? cif_detail::parsePdbFixedField(lp + 54, 6)
+                                       : cif_detail::parseNumberView(sliceView(lp, lineLen, 54, 60));
       a.occ = std::isfinite(occ) ? occ : 1;
     } else {
       a.occ = 1;
     }
     atoms.push_back(a);
-    if (end == tv.size()) break;
+    if (end == totalLen) break;
   }
   if (!lockedChain && haveFirstAny) {
     hasWanted = firstAnyHasChain;
     wanted = firstAnyChain;
   }
   TemplateStructure s;
+  s.residues.reserve(atoms.size() / 7 + 16);
   // (a record too short for the column has no chain - undefined - which matches an undefined wanted chain)
   auto inChain = [&](const A& a) { return wantedNamesOne && hasWanted == a.hasChain && (!hasWanted || a.chain == wanted); };
   for (const auto& a : atoms)
@@ -4065,16 +4124,69 @@ inline std::array<int, 3> backboneSlots(int code) {
 inline std::vector<float> multichainMaskFor(const std::vector<int>& asymId, int tokens, const std::vector<float>* coverage, bool spanChains) {
   const size_t pairs = (size_t)tokens * (size_t)tokens;
   std::vector<float> mask(pairs, 0.0f);
+  if (tokens <= 0) return mask;
   const int* aid = asymId.data();
   const float* cov = (spanChains && coverage) ? coverage->data() : nullptr;
+
+  // Detect contiguous asymId runs (true for all standard chain-ordered batches) to replace O(N^2) branches with memcpy/fill.
+  struct ChainRun { int id, lo, hi; };
+  std::vector<ChainRun> runs;
+  runs.reserve(16);
+  for (int i = 0; i < tokens; ) {
+    const int id = aid[i];
+    int j = i + 1;
+    while (j < tokens && aid[j] == id) ++j;
+    runs.push_back({id, i, j});
+    i = j;
+  }
+  bool uniqueRuns = true;
+  if (runs.size() > 1) {
+    std::vector<int> ids(runs.size());
+    for (size_t k = 0; k < runs.size(); ++k) ids[k] = runs[k].id;
+    std::sort(ids.begin(), ids.end());
+    for (size_t k = 1; k < ids.size(); ++k) {
+      if (ids[k] == ids[k - 1]) { uniqueRuns = false; break; }
+    }
+  }
+  std::vector<int> tokLo, tokHi;
+  if (uniqueRuns) {
+    tokLo.resize((size_t)tokens);
+    tokHi.resize((size_t)tokens);
+    for (const auto& r : runs) {
+      for (int i = r.lo; i < r.hi; ++i) { tokLo[i] = r.lo; tokHi[i] = r.hi; }
+    }
+  }
+  std::vector<float> covRow;
+  bool allCov = false;
+  if (cov) {
+    covRow.resize((size_t)tokens);
+    allCov = true;
+    for (int j = 0; j < tokens; ++j) {
+      const bool c = cov[j] > 0.0f;
+      covRow[j] = c ? 1.0f : 0.0f;
+      if (!c) allCov = false;
+    }
+  }
   auto fillRows = [&](size_t lo, size_t hi, size_t) {
     for (size_t iu = lo; iu < hi; ++iu) {
       float* row = mask.data() + iu * (size_t)tokens;
-      const int ai = aid[iu];
       if (cov && cov[iu] > 0.0f) {
-        for (int j = 0; j < tokens; ++j)
-          if (aid[j] == ai || cov[j] > 0.0f) row[j] = 1.0f;
+        if (allCov) {
+          std::fill_n(row, (size_t)tokens, 1.0f);
+        } else if (uniqueRuns) {
+          std::memcpy(row, covRow.data(), (size_t)tokens * sizeof(float));
+          const int rLo = tokLo[iu], rHi = tokHi[iu];
+          std::fill(row + rLo, row + rHi, 1.0f);
+        } else {
+          const int ai = aid[iu];
+          for (int j = 0; j < tokens; ++j)
+            if (aid[j] == ai || cov[j] > 0.0f) row[j] = 1.0f;
+        }
+      } else if (uniqueRuns) {
+        const int rLo = tokLo[iu], rHi = tokHi[iu];
+        std::fill(row + rLo, row + rHi, 1.0f);
       } else {
+        const int ai = aid[iu];
         for (int j = 0; j < tokens; ++j)
           if (aid[j] == ai) row[j] = 1.0f;
       }
@@ -4251,6 +4363,257 @@ inline SoaFrames buildSoaFrames(const TemplateSlot& t, int tokens, bool addFrame
 }
 
 #if LF_TEMPLATES_X86_AVX2
+__attribute__((always_inline, target("avx2")))
+inline __m128i packMask4Pd(__m256d md) noexcept {
+  const __m256i mi = _mm256_castpd_si256(md);
+  const __m128 lo = _mm_castsi128_ps(_mm256_castsi256_si128(mi));
+  const __m128 hi = _mm_castsi128_ps(_mm256_extracti128_si256(mi, 1));
+  return _mm_castps_si128(_mm_shuffle_ps(lo, hi, _MM_SHUFFLE(2, 0, 2, 0)));
+}
+
+__attribute__((always_inline, target("avx2")))
+inline void store4x3InterleavePs(__m128 fx, __m128 fy, __m128 fz, float* dst) noexcept {
+  const __m128 xy01 = _mm_unpacklo_ps(fx, fy);
+  const __m128 xy23 = _mm_unpackhi_ps(fx, fy);
+  const __m128 z0x1 = _mm_shuffle_ps(fz, fx, _MM_SHUFFLE(1, 1, 0, 0));
+  const __m128 out0 = _mm_shuffle_ps(xy01, z0x1, _MM_SHUFFLE(2, 0, 1, 0));
+  const __m128 y1z1 = _mm_shuffle_ps(fy, fz, _MM_SHUFFLE(1, 1, 1, 1));
+  const __m128 out1 = _mm_shuffle_ps(y1z1, xy23, _MM_SHUFFLE(1, 0, 2, 0));
+  const __m128 z2x3 = _mm_shuffle_ps(fz, fx, _MM_SHUFFLE(3, 3, 2, 2));
+  const __m128 y3z3 = _mm_shuffle_ps(fy, fz, _MM_SHUFFLE(3, 3, 3, 3));
+  const __m128 out2 = _mm_shuffle_ps(z2x3, y3z3, _MM_SHUFFLE(2, 0, 2, 0));
+  _mm_storeu_ps(dst + 0, out0);
+  _mm_storeu_ps(dst + 4, out1);
+  _mm_storeu_ps(dst + 8, out2);
+}
+
+template <bool StreamStores>
+__attribute__((always_inline, target("avx2")))
+inline void storePair8Avx2(int* idxDst, float* valDst, __m256i vi, __m256 vf) noexcept {
+  if constexpr (StreamStores) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(idxDst), vi);
+    _mm256_stream_ps(valDst, vf);
+  } else {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), vi);
+    _mm256_storeu_ps(valDst, vf);
+  }
+}
+
+__attribute__((noinline, target("avx2")))
+inline __m128i af3DistogramBin4Fixup(__m256d vd2, __m256d vd, __m128i vRes, int solved, const double lower[39]) noexcept {
+  alignas(32) double d2a[4], da[4];
+  alignas(16) int ba[4];
+  _mm256_store_pd(d2a, vd2);
+  _mm256_store_pd(da, vd);
+  _mm_store_si128(reinterpret_cast<__m128i*>(ba), vRes);
+  for (int k = 0; k < 4; ++k) {
+    if (!(solved & (1 << k))) ba[k] = af3DistogramBinWithSqrt(d2a[k], da[k], lower);
+  }
+  return _mm_load_si128(reinterpret_cast<const __m128i*>(ba));
+}
+
+// Exact 0-ULP 4-wide AVX2 AF3/Protenix 39-bin distogram: inlined fast path, cold fixup out-of-line.
+__attribute__((always_inline, target("avx2")))
+inline __m128i af3DistogramBin4Avx2(__m256d vd2, const double lower[39]) noexcept {
+  const __m256d vLow0 = _mm256_set1_pd(lower[0]);
+  const __m256d vLow38 = _mm256_set1_pd(lower[38]);
+  const __m256d v1e8 = _mm256_set1_pd(1e8);
+  const __m256d mGt38 = _mm256_and_pd(_mm256_cmp_pd(vd2, vLow38, _CMP_GT_OQ),
+                                      _mm256_cmp_pd(vd2, v1e8, _CMP_LT_OQ));
+  if (__builtin_expect(_mm256_movemask_pd(mGt38) == 0xF, 0)) return _mm_set1_epi32(38);
+  const __m256d mLe0 = _mm256_cmp_pd(vd2, vLow0, _CMP_LE_OQ);
+  if (__builtin_expect(_mm256_movemask_pd(_mm256_or_pd(mGt38, mLe0)) == 0xF, 0)) {
+    return _mm_blendv_epi8(_mm_set1_epi32(-1), _mm_set1_epi32(38), packMask4Pd(mGt38));
+  }
+  const __m256d vd = _mm256_sqrt_pd(vd2);
+  const __m128i vEst = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(vd, _mm256_set1_pd(3.25)),
+                                                         _mm256_set1_pd(0.8)));
+  const __m128i vb = _mm_min_epi32(_mm_max_epi32(vEst, _mm_setzero_si128()), _mm_set1_epi32(37));
+  const __m256d vLo = _mm256_i32gather_pd(lower, vb, 8);
+  const __m256d vHi = _mm256_i32gather_pd(lower + 1, vb, 8);
+  const __m256d mIn = _mm256_and_pd(_mm256_cmp_pd(vd2, vLo, _CMP_GT_OQ),
+                                    _mm256_cmp_pd(vd2, vHi, _CMP_LT_OQ));
+  __m128i vRes = _mm_blendv_epi8(vb, _mm_set1_epi32(38), packMask4Pd(mGt38));
+  vRes = _mm_blendv_epi8(vRes, _mm_set1_epi32(-1), packMask4Pd(mLe0));
+  const int solved = _mm256_movemask_pd(_mm256_or_pd(_mm256_or_pd(mIn, mGt38), mLe0));
+  if (__builtin_expect(solved != 0xF, 0)) return af3DistogramBin4Fixup(vd2, vd, vRes, solved, lower);
+  return vRes;
+}
+
+__attribute__((noinline, target("avx2")))
+inline __m128i chaiDistogramClass4Fixup(__m256d vsq, __m256d vd, __m128i vRes, int solved, const float chaiEdges[38]) noexcept {
+  alignas(32) double d2a[4], da[4];
+  alignas(16) int ba[4];
+  _mm256_store_pd(d2a, vsq);
+  _mm256_store_pd(da, vd);
+  _mm_store_si128(reinterpret_cast<__m128i*>(ba), vRes);
+  for (int k = 0; k < 4; ++k) {
+    if (!(solved & (1 << k))) ba[k] = chaiDistogramClassWithSqrt(d2a[k], da[k], chaiEdges);
+  }
+  return _mm_load_si128(reinterpret_cast<const __m128i*>(ba));
+}
+
+// Exact 0-ULP 4-wide AVX2 Chai-1 38-class distogram: inlined fast path, cold fixup out-of-line.
+__attribute__((always_inline, target("avx2")))
+inline __m128i chaiDistogramClass4Avx2(__m256d vsq, const float chaiEdges[38]) noexcept {
+  const __m256d vMaxSq = _mm256_set1_pd(2575.57);
+  const __m256d vInf = _mm256_set1_pd(std::numeric_limits<double>::infinity());
+  const __m256d mFar = _mm256_and_pd(_mm256_cmp_pd(vsq, vMaxSq, _CMP_GT_OQ),
+                                     _mm256_cmp_pd(vsq, vInf, _CMP_LT_OQ));
+  if (__builtin_expect(_mm256_movemask_pd(mFar) == 0xF, 0)) return _mm_set1_epi32(37);
+  const __m256d vd = _mm256_sqrt_pd(vsq);
+  const __m128 vDist = _mm256_cvtpd_ps(vd);
+  const __m128 vE1 = _mm_set1_ps(chaiEdges[1]);
+  const __m128 vE37 = _mm_set1_ps(chaiEdges[37]);
+  const __m128 mLe1 = _mm_cmple_ps(vDist, vE1);
+  const __m128 mGt37 = _mm_or_ps(_mm_cmpgt_ps(vDist, vE37), _mm_castsi128_ps(packMask4Pd(mFar)));
+  const __m128i vEst = _mm_cvttps_epi32(_mm_mul_ps(_mm_sub_ps(vDist, _mm_set1_ps(3.25f)),
+                                                   _mm_set1_ps(37.0f / 47.5f)));
+  const __m128i vc = _mm_min_epi32(_mm_max_epi32(vEst, _mm_set1_epi32(1)), _mm_set1_epi32(36));
+  const __m128 eLo = _mm_i32gather_ps(chaiEdges, vc, 4);
+  const __m128 eHi = _mm_i32gather_ps(chaiEdges + 1, vc, 4);
+  const __m128 mIn = _mm_and_ps(_mm_cmpgt_ps(vDist, eLo), _mm_cmple_ps(vDist, eHi));
+  __m128i vRes = _mm_blendv_epi8(vc, _mm_set1_epi32(37), _mm_castps_si128(mGt37));
+  vRes = _mm_blendv_epi8(vRes, _mm_setzero_si128(), _mm_castps_si128(mLe1));
+  const int solved = _mm_movemask_ps(_mm_or_ps(_mm_or_ps(mIn, mGt37), mLe1));
+  if (__builtin_expect(solved != 0xF, 0)) return chaiDistogramClass4Fixup(vsq, vd, vRes, solved, chaiEdges);
+  return vRes;
+}
+
+__attribute__((noinline, target("avx2")))
+inline __m128i boltz2DistogramBin4Fixup(__m256d vsq, __m256d vd, __m128i vRes, int solved, const double edges[37]) noexcept {
+  alignas(32) double d2a[4], da[4];
+  alignas(16) int ba[4];
+  _mm256_store_pd(d2a, vsq);
+  _mm256_store_pd(da, vd);
+  _mm_store_si128(reinterpret_cast<__m128i*>(ba), vRes);
+  for (int k = 0; k < 4; ++k) {
+    if (!(solved & (1 << k))) ba[k] = boltz2DistogramBinWithSqrt(d2a[k], da[k], edges);
+  }
+  return _mm_load_si128(reinterpret_cast<const __m128i*>(ba));
+}
+
+// Exact 0-ULP 4-wide AVX2 Boltz-2 38-bin distogram: inlined fast path, cold fixup out-of-line.
+__attribute__((always_inline, target("avx2")))
+inline __m128i boltz2DistogramBin4Avx2(__m256d vsq, const double edges[37]) noexcept {
+  const __m256d vMaxSq = _mm256_set1_pd(2575.5626);
+  const __m256d mFar = _mm256_cmp_pd(vsq, vMaxSq, _CMP_GT_OQ);
+  if (__builtin_expect(_mm256_movemask_pd(mFar) == 0xF, 0)) return _mm_set1_epi32(37);
+  const __m256d vd = _mm256_sqrt_pd(vsq);
+  const __m256d mLe0 = _mm256_cmp_pd(vd, _mm256_set1_pd(edges[0]), _CMP_LE_OQ);
+  const __m256d mGt36 = _mm256_or_pd(mFar, _mm256_cmp_pd(vd, _mm256_set1_pd(edges[36]), _CMP_GT_OQ));
+  const __m128i vEst = _mm_add_epi32(
+      _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(vd, _mm256_set1_pd(3.25)),
+                                        _mm256_set1_pd(36.0 / 47.5))),
+      _mm_set1_epi32(1));
+  const __m128i vb = _mm_min_epi32(_mm_max_epi32(vEst, _mm_set1_epi32(1)), _mm_set1_epi32(36));
+  const __m128i vbM1 = _mm_sub_epi32(vb, _mm_set1_epi32(1));
+  const __m256d ePrev = _mm256_i32gather_pd(edges, vbM1, 8);
+  const __m256d eCur = _mm256_i32gather_pd(edges, vb, 8);
+  const __m256d mIn = _mm256_and_pd(_mm256_cmp_pd(ePrev, vd, _CMP_LT_OQ),
+                                    _mm256_cmp_pd(vd, eCur, _CMP_LE_OQ));
+  __m128i vRes = _mm_blendv_epi8(vb, _mm_set1_epi32(37), packMask4Pd(mGt36));
+  vRes = _mm_blendv_epi8(vRes, _mm_setzero_si128(), packMask4Pd(mLe0));
+  const int solved = _mm256_movemask_pd(_mm256_or_pd(_mm256_or_pd(mIn, mGt36), mLe0));
+  if (__builtin_expect(solved != 0xF, 0)) return boltz2DistogramBin4Fixup(vsq, vd, vRes, solved, edges);
+  return vRes;
+}
+
+__attribute__((noinline, target("avx2")))
+inline __m128i rf3DistogramBin4Fixup(__m256d vsq, __m128i vRes, int solved, const double bounds[63]) noexcept {
+  alignas(32) double d2a[4];
+  alignas(16) int ba[4];
+  _mm256_store_pd(d2a, vsq);
+  _mm_store_si128(reinterpret_cast<__m128i*>(ba), vRes);
+  for (int k = 0; k < 4; ++k) {
+    if (!(solved & (1 << k))) ba[k] = rf3DistogramBin(d2a[k], bounds);
+  }
+  return _mm_load_si128(reinterpret_cast<const __m128i*>(ba));
+}
+
+// Exact 0-ULP 4-wide AVX2 RoseTTAFold-3 64-bin distogram: inlined fast path, zero sqrt on >20 A.
+__attribute__((always_inline, target("avx2")))
+inline __m128i rf3DistogramBin4Avx2(__m256d vsq, const double bounds[63]) noexcept {
+  const __m256d vMaxSq = _mm256_set1_pd(400.01);
+  const __m256d mFar = _mm256_cmp_pd(vsq, vMaxSq, _CMP_GT_OQ);
+  if (__builtin_expect(_mm256_movemask_pd(mFar) == 0xF, 1)) return _mm_set1_epi32(63);
+  const __m256d vMinSq = _mm256_set1_pd(0.99);
+  const __m256d mNear = _mm256_cmp_pd(vsq, vMinSq, _CMP_LT_OQ);
+  if (__builtin_expect(_mm256_movemask_pd(_mm256_or_pd(mFar, mNear)) == 0xF, 0)) {
+    return _mm_blendv_epi8(_mm_setzero_si128(), _mm_set1_epi32(63), packMask4Pd(mFar));
+  }
+  const __m256d vd = _mm256_sqrt_pd(vsq);
+  const __m256d mLe0 = _mm256_cmp_pd(vd, _mm256_set1_pd(bounds[0]), _CMP_LE_OQ);
+  const __m256d mGt62 = _mm256_or_pd(mFar, _mm256_cmp_pd(vd, _mm256_set1_pd(bounds[62]), _CMP_GT_OQ));
+  const __m128i vEst = _mm_add_epi32(
+      _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(vd, _mm256_set1_pd(4.0)), _mm256_set1_pd(2.0))),
+      _mm_set1_epi32(31));
+  const __m128i vb = _mm_min_epi32(_mm_max_epi32(vEst, _mm_set1_epi32(30)), _mm_set1_epi32(62));
+  const __m128i vbM1 = _mm_sub_epi32(vb, _mm_set1_epi32(1));
+  const __m256d bPrev = _mm256_i32gather_pd(bounds, vbM1, 8);
+  const __m256d bCur = _mm256_i32gather_pd(bounds, vb, 8);
+  const __m256d mIn = _mm256_and_pd(_mm256_cmp_pd(bPrev, vd, _CMP_LT_OQ),
+                                    _mm256_cmp_pd(vd, bCur, _CMP_LE_OQ));
+  __m128i vRes = _mm_blendv_epi8(vb, _mm_set1_epi32(63), packMask4Pd(mGt62));
+  vRes = _mm_blendv_epi8(vRes, _mm_setzero_si128(), packMask4Pd(mLe0));
+  const int solved = _mm256_movemask_pd(_mm256_or_pd(_mm256_or_pd(mIn, mGt62), mLe0));
+  if (__builtin_expect(solved != 0xF, 0)) return rf3DistogramBin4Fixup(vsq, vRes, solved, bounds);
+  return vRes;
+}
+
+__attribute__((noinline, target("avx2")))
+inline __m256i hf3DistogramBin8Fixup(__m256 vd2, __m256i vRes, int solved, const float lowerHi[40]) noexcept {
+  alignas(32) float d2a[8];
+  alignas(32) int ba[8];
+  _mm256_store_ps(d2a, vd2);
+  _mm256_store_si256(reinterpret_cast<__m256i*>(ba), vRes);
+  for (int k = 0; k < 8; ++k) {
+    if (!(solved & (1 << k))) {
+      const float d2 = d2a[k];
+      int res = -1;
+      if (d2 > lowerHi[0] && d2 < 1e8f) {
+        int loB = 0, hiB = 38;
+        while (loB < hiB) {
+          const int mid = (loB + hiB + 1) >> 1;
+          if (lowerHi[mid] < d2) loB = mid;
+          else hiB = mid - 1;
+        }
+        if (d2 > lowerHi[loB] && d2 < lowerHi[loB + 1]) res = loB;
+      }
+      ba[k] = res;
+    }
+  }
+  return _mm256_load_si256(reinterpret_cast<const __m256i*>(ba));
+}
+
+// Exact 0-ULP 8-wide AVX2 HelixFold3 39-bin float32 distogram: inlined fast path, cold fixup out-of-line.
+__attribute__((always_inline, target("avx2")))
+inline __m256i hf3DistogramBin8Avx2(__m256 vd2, const float lowerHi[40]) noexcept {
+  const __m256 vLow0 = _mm256_set1_ps(lowerHi[0]);
+  const __m256 vLow38 = _mm256_set1_ps(lowerHi[38]);
+  const __m256 v1e8 = _mm256_set1_ps(1e8f);
+  const __m256 mGt38 = _mm256_and_ps(_mm256_cmp_ps(vd2, vLow38, _CMP_GT_OQ),
+                                     _mm256_cmp_ps(vd2, v1e8, _CMP_LT_OQ));
+  if (__builtin_expect(_mm256_movemask_ps(mGt38) == 0xFF, 0)) return _mm256_set1_epi32(38);
+  const __m256 mLe0 = _mm256_cmp_ps(vd2, vLow0, _CMP_LE_OQ);
+  if (__builtin_expect(_mm256_movemask_ps(_mm256_or_ps(mGt38, mLe0)) == 0xFF, 0)) {
+    return _mm256_blendv_epi8(_mm256_set1_epi32(-1), _mm256_set1_epi32(38), _mm256_castps_si256(mGt38));
+  }
+  const __m256 vd = _mm256_sqrt_ps(vd2);
+  const __m256i vEst = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(vd, _mm256_set1_ps(3.25f)),
+                                                         _mm256_set1_ps(0.8f)));
+  const __m256i vb = _mm256_min_epi32(_mm256_max_epi32(vEst, _mm256_setzero_si256()), _mm256_set1_epi32(38));
+  const __m256 vLo = _mm256_i32gather_ps(lowerHi, vb, 4);
+  const __m256 vHi = _mm256_i32gather_ps(lowerHi + 1, vb, 4);
+  const __m256 mIn = _mm256_and_ps(_mm256_cmp_ps(vd2, vLo, _CMP_GT_OQ),
+                                   _mm256_cmp_ps(vd2, vHi, _CMP_LT_OQ));
+  __m256i vRes = _mm256_blendv_epi8(vb, _mm256_set1_epi32(38), _mm256_castps_si256(mGt38));
+  vRes = _mm256_blendv_epi8(vRes, _mm256_set1_epi32(-1), _mm256_castps_si256(mLe0));
+  const int solved = _mm256_movemask_ps(_mm256_or_ps(_mm256_or_ps(mIn, mGt38), mLe0));
+  if (__builtin_expect(solved != 0xFF, 0)) return hf3DistogramBin8Fixup(vd2, vRes, solved, lowerHi);
+  return vRes;
+}
+
 // Exact IEEE-754 double 4-wide AVX2 tile kernel for templateGeometry (no FMA; bit-identical with -ffp-contract=off).
 __attribute__((target("avx2")))
 inline void templateGeometryTileAvx2(int i, int j0, int j1, bool chai, bool addFrameEpsilon,
@@ -4258,12 +4621,14 @@ inline void templateGeometryTileAvx2(int i, int j0, int j1, bool chai, bool addF
                                      const double lower[39], const float chaiEdges[38],
                                      const uint8_t* aligned,
                                      float* pbmOut, float* bbmOut, float* uvOut, int* binOut) {
-  const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
+  const float bmiF = f.betaMask[i], fmiF = f.frameMask[i];
+  const double bmi = (double)bmiF, fmi = (double)fmiF;
   const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
   const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
   const double* r = f.rot.data() + (size_t)i * 9;
   const bool rZero = f.rotZero[i] != 0;
-  const __m256d vBmi = _mm256_set1_pd(bmi), vFmi = _mm256_set1_pd(fmi);
+  const __m128 vBmiF = _mm_set1_ps(bmiF), vFmiF = _mm_set1_ps(fmiF);
+  const __m128 vOneF = _mm_set1_ps(1.0f);
   const __m256d vBxi = _mm256_set1_pd(bxi), vByi = _mm256_set1_pd(byi), vBzi = _mm256_set1_pd(bzi);
   const __m256d vTxi = _mm256_set1_pd(txi), vTyi = _mm256_set1_pd(tyi), vTzi = _mm256_set1_pd(tzi);
   const __m256d vr0 = _mm256_set1_pd(r[0]), vr3 = _mm256_set1_pd(r[3]), vr6 = _mm256_set1_pd(r[6]);
@@ -4271,8 +4636,7 @@ inline void templateGeometryTileAvx2(int i, int j0, int j1, bool chai, bool addF
   const __m256d vr2 = _mm256_set1_pd(r[2]), vr5 = _mm256_set1_pd(r[5]), vr8 = _mm256_set1_pd(r[8]);
   const __m256d vEps = _mm256_set1_pd(1e-6);
   const __m256d vSignMask = _mm256_set1_pd(-0.0);
-  const __m256d vLow0 = _mm256_set1_pd(lower[0]);
-  const __m256d vLow38 = _mm256_set1_pd(lower[38]);
+  const __m256d vTiny = _mm256_set1_pd(1e-10);
   const __m128 vZeroF = _mm_setzero_ps();
   const __m128i vNeg1 = _mm_set1_epi32(-1);
   const double* bx = f.bx.data(); const double* by = f.by.data(); const double* bz = f.bz.data();
@@ -4281,15 +4645,12 @@ inline void templateGeometryTileAvx2(int i, int j0, int j1, bool chai, bool addF
   const float* frameMask = f.frameMask.data();
   const bool alI = chai && aligned[i] != 0;
   int j = j0;
-  alignas(32) double d2a[4], da[4];
   for (; j + 3 < j1; j += 4) {
     const int o = j - j0;
     const __m128 vMcF = _mm_loadu_ps(mcRow + j);
-    const __m256d vChain = _mm256_cvtps_pd(vMcF);
-    const __m256d vBmj = _mm256_cvtps_pd(_mm_loadu_ps(betaMask + j));
-    const __m256d vFmj = _mm256_cvtps_pd(_mm_loadu_ps(frameMask + j));
-    const __m128 vPbmF = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vBmi, vBmj), vChain));
-    const __m128 vBbmF = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vFmi, vFmj), vChain));
+    // betaMask and frameMask are strictly +0.0f or +1.0f, so float32 mul is 100% bit-exact with FP64 for any float32 mcRow.
+    const __m128 vPbmF = _mm_mul_ps(_mm_mul_ps(vBmiF, _mm_loadu_ps(betaMask + j)), vMcF);
+    const __m128 vBbmF = _mm_mul_ps(_mm_mul_ps(vFmiF, _mm_loadu_ps(frameMask + j)), vMcF);
     _mm_storeu_ps(pbmOut + o, vPbmF);
     _mm_storeu_ps(bbmOut + o, vBbmF);
 
@@ -4317,29 +4678,22 @@ inline void templateGeometryTileAvx2(int i, int j0, int j1, bool chai, bool addF
       const __m256d vz = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr2, vDx), _mm256_mul_pd(vr5, vDy)), _mm256_mul_pd(vr8, vDz));
       const __m256d vLen = _mm256_sqrt_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vx, vx), _mm256_mul_pd(vy, vy)), _mm256_mul_pd(vz, vz)));
       const __m256d vNorm = addFrameEpsilon ? _mm256_add_pd(vLen, vEps) : _mm256_max_pd(vLen, vEps);
-      const __m256d vBbmD = _mm256_cvtps_pd(vBbmF);
-      fx = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vx, vNorm), vBbmD));
-      fy = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vy, vNorm), vBbmD));
-      fz = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vz, vNorm), vBbmD));
+      if (_mm_movemask_ps(_mm_cmpeq_ps(vBbmF, vOneF)) == 0xF) {
+        fx = _mm256_cvtpd_ps(_mm256_div_pd(vx, vNorm));
+        fy = _mm256_cvtpd_ps(_mm256_div_pd(vy, vNorm));
+        fz = _mm256_cvtpd_ps(_mm256_div_pd(vz, vNorm));
+      } else {
+        const __m256d vBbmD = _mm256_cvtps_pd(vBbmF);
+        fx = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vx, vNorm), vBbmD));
+        fy = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vy, vNorm), vBbmD));
+        fz = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vz, vNorm), vBbmD));
+      }
     }
-    // Register-only 4x3 SoA -> AoS interleave: [x0 y0 z0 x1], [y1 z1 x2 y2], [z2 x3 y3 z3]
-    const __m128 xy01 = _mm_unpacklo_ps(fx, fy);                  // x0 y0 x1 y1
-    const __m128 xy23 = _mm_unpackhi_ps(fx, fy);                  // x2 y2 x3 y3
-    const __m128 z0x1 = _mm_shuffle_ps(fz, fx, _MM_SHUFFLE(1, 1, 0, 0)); // z0 z0 x1 x1
-    const __m128 out0 = _mm_shuffle_ps(xy01, z0x1, _MM_SHUFFLE(2, 0, 1, 0)); // x0 y0 z0 x1
-    const __m128 y1z1 = _mm_shuffle_ps(fy, fz, _MM_SHUFFLE(1, 1, 1, 1)); // y1 y1 z1 z1
-    const __m128 out1 = _mm_shuffle_ps(y1z1, xy23, _MM_SHUFFLE(1, 0, 2, 0)); // y1 z1 x2 y2
-    const __m128 z2z3 = _mm_shuffle_ps(fz, fz, _MM_SHUFFLE(3, 3, 2, 2)); // z2 z2 z3 z3
-    const __m128 z2x3 = _mm_shuffle_ps(z2z3, xy23, _MM_SHUFFLE(2, 2, 0, 0)); // z2 z2 x3 x3
-    const __m128 y3z3 = _mm_shuffle_ps(xy23, z2z3, _MM_SHUFFLE(2, 2, 3, 3)); // y3 y3 z3 z3
-    const __m128 out2 = _mm_shuffle_ps(z2x3, y3z3, _MM_SHUFFLE(2, 0, 2, 0)); // z2 x3 y3 z3
-    float* uvDst = uvOut + (size_t)o * 3;
-    _mm_storeu_ps(uvDst + 0, out0);
-    _mm_storeu_ps(uvDst + 4, out1);
-    _mm_storeu_ps(uvDst + 8, out2);
+    store4x3InterleavePs(fx, fy, fz, uvOut + (size_t)o * 3);
 
     if (!chai) {
-      const int anyPbm = _mm_movemask_ps(_mm_cmpneq_ps(vPbmF, vZeroF));
+      const __m128 mPbmNz = _mm_cmpneq_ps(vPbmF, vZeroF);
+      const int anyPbm = _mm_movemask_ps(mPbmNz);
       if (anyPbm == 0) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(binOut + o), vNeg1);
       } else {
@@ -4347,36 +4701,33 @@ inline void templateGeometryTileAvx2(int i, int j0, int j1, bool chai, bool addF
         const __m256d bdy = _mm256_sub_pd(vByi, _mm256_loadu_pd(by + j));
         const __m256d bdz = _mm256_sub_pd(vBzi, _mm256_loadu_pd(bz + j));
         const __m256d vd2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(bdx, bdx), _mm256_mul_pd(bdy, bdy)), _mm256_mul_pd(bdz, bdz));
-        _mm256_store_pd(d2a, vd2);
-        const int needSqrt = _mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(vd2, vLow0, _CMP_GT_OQ),
-                                                              _mm256_cmp_pd(vd2, vLow38, _CMP_LT_OQ))) & anyPbm;
-        if (needSqrt) _mm256_store_pd(da, _mm256_sqrt_pd(vd2));
-        for (int k = 0; k < 4; ++k) {
-          if (anyPbm & (1 << k))
-            binOut[o + k] = (needSqrt & (1 << k)) ? af3DistogramBinWithSqrt(d2a[k], da[k], lower)
-                                                  : af3DistogramBin(d2a[k], lower);
-          else
-            binOut[o + k] = -1;
-        }
+        __m128i vBin = af3DistogramBin4Avx2(vd2, lower);
+        if (anyPbm != 0xF) vBin = _mm_blendv_epi8(vNeg1, vBin, _mm_castps_si128(mPbmNz));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(binOut + o), vBin);
       }
     } else {
-      const int posPbm = _mm_movemask_ps(_mm_cmpgt_ps(vPbmF, vZeroF));
-      int needSqrt = 0;
-      if (posPbm != 0) {
+      const __m128 mPosPbm = _mm_cmpgt_ps(vPbmF, vZeroF);
+      const int posPbm = _mm_movemask_ps(mPosPbm);
+      if (posPbm == 0xF) {
         const __m256d bdx = _mm256_sub_pd(vBxi, _mm256_loadu_pd(bx + j));
         const __m256d bdy = _mm256_sub_pd(vByi, _mm256_loadu_pd(by + j));
         const __m256d bdz = _mm256_sub_pd(vBzi, _mm256_loadu_pd(bz + j));
-        const __m256d vsq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_set1_pd(1e-10), _mm256_mul_pd(bdx, bdx)),
+        const __m256d vsq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vTiny, _mm256_mul_pd(bdx, bdx)),
                                                         _mm256_mul_pd(bdy, bdy)), _mm256_mul_pd(bdz, bdz));
-        _mm256_store_pd(d2a, vsq);
-        needSqrt = _mm256_movemask_pd(_mm256_cmp_pd(vsq, _mm256_set1_pd(2575.57), _CMP_LE_OQ)) & posPbm;
-        if (needSqrt) _mm256_store_pd(da, _mm256_sqrt_pd(vsq));
-      }
-      for (int k = 0; k < 4; ++k) {
-        if (posPbm & (1 << k))
-          binOut[o + k] = (needSqrt & (1 << k)) ? chaiDistogramClassWithSqrt(d2a[k], da[k], chaiEdges) : 37;
-        else
-          binOut[o + k] = !mcRow[j + k] ? 38 : (alI && aligned[j + k] ? 37 : 0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(binOut + o), chaiDistogramClass4Avx2(vsq, chaiEdges));
+      } else {
+        alignas(16) int ba[4] = {};
+        if (posPbm != 0) {
+          const __m256d bdx = _mm256_sub_pd(vBxi, _mm256_loadu_pd(bx + j));
+          const __m256d bdy = _mm256_sub_pd(vByi, _mm256_loadu_pd(by + j));
+          const __m256d bdz = _mm256_sub_pd(vBzi, _mm256_loadu_pd(bz + j));
+          const __m256d vsq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vTiny, _mm256_mul_pd(bdx, bdx)),
+                                                          _mm256_mul_pd(bdy, bdy)), _mm256_mul_pd(bdz, bdz));
+          _mm_store_si128(reinterpret_cast<__m128i*>(ba), chaiDistogramClass4Avx2(vsq, chaiEdges));
+        }
+        for (int k = 0; k < 4; ++k) {
+          binOut[o + k] = (posPbm & (1 << k)) ? ba[k] : (!mcRow[j + k] ? 38 : (alI && aligned[j + k] ? 37 : 0));
+        }
       }
     }
   }
@@ -4429,13 +4780,7 @@ inline int emitPair2Avx2(int* idxDst, float* valDst, int c0, int c1) {
   if (c0 >= 0 && c1 >= 0) {
     const __m256i vi = _mm256_setr_epi32(c0, c1, -1, -1, -1, -1, -1, -1);
     const __m256 vf = _mm256_setr_ps(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-    if constexpr (StreamStores) {
-      _mm256_stream_si256(reinterpret_cast<__m256i*>(idxDst), vi);
-      _mm256_stream_ps(valDst, vf);
-    } else {
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), vi);
-      _mm256_storeu_ps(valDst, vf);
-    }
+    storePair8Avx2<StreamStores>(idxDst, valDst, vi, vf);
     return 2;
   }
   alignas(32) int ti[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
@@ -4443,16 +4788,20 @@ inline int emitPair2Avx2(int* idxDst, float* valDst, int c0, int c1) {
   int m = 0;
   if (c0 >= 0) { ti[m] = c0; tv[m] = 1.0f; ++m; }
   if (c1 >= 0) { ti[m] = c1; tv[m] = 1.0f; ++m; }
-  const __m256i vi = _mm256_load_si256(reinterpret_cast<const __m256i*>(ti));
-  const __m256 vf = _mm256_load_ps(tv);
-  if constexpr (StreamStores) {
-    _mm256_stream_si256(reinterpret_cast<__m256i*>(idxDst), vi);
-    _mm256_stream_ps(valDst, vf);
-  } else {
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), vi);
-    _mm256_storeu_ps(valDst, vf);
-  }
+  storePair8Avx2<StreamStores>(idxDst, valDst, _mm256_load_si256(reinterpret_cast<const __m256i*>(ti)), _mm256_load_ps(tv));
   return m;
+}
+
+template <bool StreamStores, int VarLane>
+__attribute__((target("avx2")))
+inline int emitPair2HoistedAvx2(int* idxDst, float* valDst, int c0, int c1,
+                                __m256i vBaseIdx, __m256 vVal) noexcept {
+  if (c0 >= 0 && c1 >= 0) {
+    const __m128i lo = _mm_insert_epi32(_mm256_castsi256_si128(vBaseIdx), VarLane == 0 ? c0 : c1, VarLane);
+    storePair8Avx2<StreamStores>(idxDst, valDst, _mm256_inserti128_si256(vBaseIdx, lo, 0), vVal);
+    return 2;
+  }
+  return emitPair2Avx2<StreamStores>(idxDst, valDst, c0, c1);
 }
 
 // Exact IEEE-754 double 4-wide AVX2 tile kernel for fused zero-intermediate sparseProtenixRows (writes all 8 slots/pair).
@@ -4463,7 +4812,10 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
                                   int distogramBins, int vectorAt,
                                   int* idxOut, float* valOut) {
   constexpr int MAX_NZ = 8;
-  const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
+  const float bmiF = f.betaMask[i], fmiF = f.frameMask[i];
+  const double bmi = (double)bmiF, fmi = (double)fmiF;
+  const __m256 vPair2Val = _mm256_setr_ps(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+  const __m256i vPair2IdxBase = _mm256_setr_epi32(0, colJi, -1, -1, -1, -1, -1, -1);
   if (bmi == 0.0 && fmi == 0.0) {
     bool allFinite = true;
     int jj = j0;
@@ -4480,7 +4832,7 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
       int maxK = 1;
       for (int j = j0; j < j1; ++j) {
         const size_t dst = (size_t)(j - j0) * MAX_NZ;
-        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colI[j], colJi);
+        const int m = emitPair2HoistedAvx2<StreamStores, 0>(idxOut + dst, valOut + dst, colI[j], colJi, vPair2IdxBase, vPair2Val);
         if (m > maxK) maxK = m;
       }
       return maxK;
@@ -4489,24 +4841,26 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
   const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
   const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
   const double* r = f.rot.data() + (size_t)i * 9;
-  const __m256d vBmi = _mm256_set1_pd(bmi), vFmi = _mm256_set1_pd(fmi);
+  const __m128 vBmiF = _mm_set1_ps(bmiF), vFmiF = _mm_set1_ps(fmiF);
+  const __m128 vOneF = _mm_set1_ps(1.0f);
+  const __m128 vZeroF = _mm_setzero_ps();
+  const __m128i vDistBins = _mm_set1_epi32(distogramBins);
+  const __m128i vColJi = _mm_set1_epi32(colJi);
+  const __m128i vIdxHi = _mm_setr_epi32(vectorAt + 0, vectorAt + 1, vectorAt + 2, vectorAt + 3);
   const __m256d vBxi = _mm256_set1_pd(bxi), vByi = _mm256_set1_pd(byi), vBzi = _mm256_set1_pd(bzi);
   const __m256d vTxi = _mm256_set1_pd(txi), vTyi = _mm256_set1_pd(tyi), vTzi = _mm256_set1_pd(tzi);
   const __m256d vr0 = _mm256_set1_pd(r[0]), vr3 = _mm256_set1_pd(r[3]), vr6 = _mm256_set1_pd(r[6]);
   const __m256d vr1 = _mm256_set1_pd(r[1]), vr4 = _mm256_set1_pd(r[4]), vr7 = _mm256_set1_pd(r[7]);
   const __m256d vr2 = _mm256_set1_pd(r[2]), vr5 = _mm256_set1_pd(r[5]), vr8 = _mm256_set1_pd(r[8]);
   const __m256d vEps = _mm256_set1_pd(1e-6);
-  const __m256d vLow0 = _mm256_set1_pd(lower[0]);
-  const __m256d vLow38 = _mm256_set1_pd(lower[38]);
-  const __m128 vZeroF = _mm_setzero_ps();
   const double* bx = f.bx.data(); const double* by = f.by.data(); const double* bz = f.bz.data();
   const double* tx = f.tx.data(); const double* ty = f.ty.data(); const double* tz = f.tz.data();
   const float* betaMask = f.betaMask.data();
   const float* frameMask = f.frameMask.data();
   int maxK = 1;
   int j = j0;
-  alignas(32) float pbmA[4], bbmA[4], ux[4], uy[4], uz[4];
-  alignas(32) double d2a[4], da[4];
+  alignas(32) float pbmA[4], bbmA[4], uxA[4], uyA[4], uzA[4];
+  alignas(16) int binA[4];
   alignas(32) int ti[8];
   alignas(32) float tv[8];
   for (; j + 3 < j1; j += 4) {
@@ -4515,37 +4869,32 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
     if (_mm_movemask_ps(_mm_cmpneq_ps(vMcF, vZeroF)) == 0) {
       for (int k = 0; k < 4; ++k) {
         const size_t dst = (size_t)(o + k) * MAX_NZ;
-        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colI[j + k], colJi);
+        const int m = emitPair2HoistedAvx2<StreamStores, 0>(idxOut + dst, valOut + dst, colI[j + k], colJi, vPair2IdxBase, vPair2Val);
         if (m > maxK) maxK = m;
       }
       continue;
     }
-    const __m256d vChain = _mm256_cvtps_pd(vMcF);
-    const __m128 vPbmF = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vBmi, _mm256_cvtps_pd(_mm_loadu_ps(betaMask + j))), vChain));
-    const __m128 vBbmF = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vFmi, _mm256_cvtps_pd(_mm_loadu_ps(frameMask + j))), vChain));
+    const __m128 vPbmF = _mm_mul_ps(_mm_mul_ps(vBmiF, _mm_loadu_ps(betaMask + j)), vMcF);
+    const __m128 vBbmF = _mm_mul_ps(_mm_mul_ps(vFmiF, _mm_loadu_ps(frameMask + j)), vMcF);
     const int anyPbm = _mm_movemask_ps(_mm_cmpneq_ps(vPbmF, vZeroF));
     const int anyBbm = _mm_movemask_ps(_mm_cmpneq_ps(vBbmF, vZeroF));
     if (anyPbm == 0 && anyBbm == 0) {
       for (int k = 0; k < 4; ++k) {
         const size_t dst = (size_t)(o + k) * MAX_NZ;
-        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colI[j + k], colJi);
+        const int m = emitPair2HoistedAvx2<StreamStores, 0>(idxOut + dst, valOut + dst, colI[j + k], colJi, vPair2IdxBase, vPair2Val);
         if (m > maxK) maxK = m;
       }
       continue;
     }
-    _mm_store_ps(pbmA, vPbmF);
-    _mm_store_ps(bbmA, vBbmF);
-    int needSqrt = 0;
+    __m128i vBin = _mm_set1_epi32(-1);
     if (anyPbm != 0) {
       const __m256d bdx = _mm256_sub_pd(vBxi, _mm256_loadu_pd(bx + j));
       const __m256d bdy = _mm256_sub_pd(vByi, _mm256_loadu_pd(by + j));
       const __m256d bdz = _mm256_sub_pd(vBzi, _mm256_loadu_pd(bz + j));
       const __m256d vd2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(bdx, bdx), _mm256_mul_pd(bdy, bdy)), _mm256_mul_pd(bdz, bdz));
-      _mm256_store_pd(d2a, vd2);
-      needSqrt = _mm256_movemask_pd(_mm256_and_pd(_mm256_cmp_pd(vd2, vLow0, _CMP_GT_OQ),
-                                                  _mm256_cmp_pd(vd2, vLow38, _CMP_LT_OQ))) & anyPbm;
-      if (needSqrt) _mm256_store_pd(da, _mm256_sqrt_pd(vd2));
+      vBin = af3DistogramBin4Avx2(vd2, lower);
     }
+    __m128 vUx = vZeroF, vUy = vZeroF, vUz = vZeroF;
     if (anyBbm != 0) {
       const __m256d vDx = _mm256_sub_pd(_mm256_loadu_pd(tx + j), vTxi);
       const __m256d vDy = _mm256_sub_pd(_mm256_loadu_pd(ty + j), vTyi);
@@ -4555,29 +4904,78 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
       const __m256d vz = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr2, vDx), _mm256_mul_pd(vr5, vDy)), _mm256_mul_pd(vr8, vDz));
       const __m256d vLen = _mm256_sqrt_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vx, vx), _mm256_mul_pd(vy, vy)), _mm256_mul_pd(vz, vz)));
       const __m256d vNorm = _mm256_add_pd(vLen, vEps);
-      const __m256d vBbmD = _mm256_cvtps_pd(vBbmF);
-      _mm_store_ps(ux, _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vx, vNorm), vBbmD)));
-      _mm_store_ps(uy, _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vy, vNorm), vBbmD)));
-      _mm_store_ps(uz, _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vz, vNorm), vBbmD)));
+      if (_mm_movemask_ps(_mm_cmpeq_ps(vBbmF, vOneF)) == 0xF) {
+        vUx = _mm256_cvtpd_ps(_mm256_div_pd(vx, vNorm));
+        vUy = _mm256_cvtpd_ps(_mm256_div_pd(vy, vNorm));
+        vUz = _mm256_cvtpd_ps(_mm256_div_pd(vz, vNorm));
+      } else {
+        const __m256d vBbmD = _mm256_cvtps_pd(vBbmF);
+        vUx = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vx, vNorm), vBbmD));
+        vUy = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vy, vNorm), vBbmD));
+        vUz = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_div_pd(vz, vNorm), vBbmD));
+      }
     }
+    // Zero-STLF register-only 8-slot emit for full-8 active pairs (~99% of on-chain pairs).
+    const __m128i vCi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(colI + j));
+    if (anyPbm == 0xF && anyBbm == 0xF && colJi >= 0 &&
+        _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(vBin, vCi))) == 0 &&
+        (_mm_movemask_ps(_mm_cmpneq_ps(vUx, vZeroF)) &
+         _mm_movemask_ps(_mm_cmpneq_ps(vUy, vZeroF)) &
+         _mm_movemask_ps(_mm_cmpneq_ps(vUz, vZeroF))) == 0xF) {
+      maxK = 8;
+      const __m128i b39_01 = _mm_unpacklo_epi32(vBin, vDistBins);
+      const __m128i b39_23 = _mm_unpackhi_epi32(vBin, vDistBins);
+      const __m128i cj_01 = _mm_unpacklo_epi32(vCi, vColJi);
+      const __m128i cj_23 = _mm_unpackhi_epi32(vCi, vColJi);
+      const __m128i idxLo0 = _mm_unpacklo_epi64(b39_01, cj_01);
+      const __m128i idxLo1 = _mm_unpackhi_epi64(b39_01, cj_01);
+      const __m128i idxLo2 = _mm_unpacklo_epi64(b39_23, cj_23);
+      const __m128i idxLo3 = _mm_unpackhi_epi64(b39_23, cj_23);
+      __m128 h0 = vUx, h1 = vUy, h2 = vUz, h3 = vBbmF;
+      _MM_TRANSPOSE4_PS(h0, h1, h2, h3);
+      __m128 lo0, lo1, lo2, lo3;
+      if (_mm_movemask_ps(_mm_cmpeq_ps(vPbmF, vOneF)) == 0xF) {
+        lo0 = lo1 = lo2 = lo3 = vOneF;
+      } else {
+        const __m128 p01 = _mm_unpacklo_ps(vOneF, vPbmF);
+        const __m128 p23 = _mm_unpackhi_ps(vOneF, vPbmF);
+        lo0 = _mm_movelh_ps(p01, vOneF);
+        lo1 = _mm_movehl_ps(vOneF, p01);
+        lo2 = _mm_movelh_ps(p23, vOneF);
+        lo3 = _mm_movehl_ps(vOneF, p23);
+      }
+      const size_t d0 = (size_t)(o + 0) * MAX_NZ;
+      const size_t d1 = (size_t)(o + 1) * MAX_NZ;
+      const size_t d2 = (size_t)(o + 2) * MAX_NZ;
+      const size_t d3 = (size_t)(o + 3) * MAX_NZ;
+      storePair8Avx2<StreamStores>(idxOut + d0, valOut + d0, _mm256_set_m128i(vIdxHi, idxLo0), _mm256_set_m128(h0, lo0));
+      storePair8Avx2<StreamStores>(idxOut + d1, valOut + d1, _mm256_set_m128i(vIdxHi, idxLo1), _mm256_set_m128(h1, lo1));
+      storePair8Avx2<StreamStores>(idxOut + d2, valOut + d2, _mm256_set_m128i(vIdxHi, idxLo2), _mm256_set_m128(h2, lo2));
+      storePair8Avx2<StreamStores>(idxOut + d3, valOut + d3, _mm256_set_m128i(vIdxHi, idxLo3), _mm256_set_m128(h3, lo3));
+      continue;
+    }
+    _mm_store_ps(pbmA, vPbmF);
+    _mm_store_ps(bbmA, vBbmF);
+    _mm_store_si128(reinterpret_cast<__m128i*>(binA), vBin);
+    _mm_store_ps(uxA, vUx);
+    _mm_store_ps(uyA, vUy);
+    _mm_store_ps(uzA, vUz);
     for (int k = 0; k < 4; ++k) {
       const size_t dst = (size_t)(o + k) * MAX_NZ;
       int* oI = StreamStores ? ti : (idxOut + dst);
       float* oV = StreamStores ? tv : (valOut + dst);
       int m = 0;
       if (anyPbm & (1 << k)) {
-        const int b = (needSqrt & (1 << k)) ? af3DistogramBinWithSqrt(d2a[k], da[k], lower)
-                                            : af3DistogramBin(d2a[k], lower);
-        if (b >= 0) { oI[m] = b; oV[m] = 1.0f; ++m; }
+        if (binA[k] >= 0) { oI[m] = binA[k]; oV[m] = 1.0f; ++m; }
         oI[m] = distogramBins; oV[m] = pbmA[k]; ++m;
       }
       const int ci = colI[j + k];
       if (ci >= 0) { oI[m] = ci; oV[m] = 1.0f; ++m; }
       if (colJi >= 0) { oI[m] = colJi; oV[m] = 1.0f; ++m; }
       if (anyBbm & (1 << k)) {
-        if (ux[k] != 0.0f) { oI[m] = vectorAt + 0; oV[m] = ux[k]; ++m; }
-        if (uy[k] != 0.0f) { oI[m] = vectorAt + 1; oV[m] = uy[k]; ++m; }
-        if (uz[k] != 0.0f) { oI[m] = vectorAt + 2; oV[m] = uz[k]; ++m; }
+        if (uxA[k] != 0.0f) { oI[m] = vectorAt + 0; oV[m] = uxA[k]; ++m; }
+        if (uyA[k] != 0.0f) { oI[m] = vectorAt + 1; oV[m] = uyA[k]; ++m; }
+        if (uzA[k] != 0.0f) { oI[m] = vectorAt + 2; oV[m] = uzA[k]; ++m; }
         oI[m] = vectorAt + 3; oV[m] = bbmA[k]; ++m;
       }
       for (int z = m; z < MAX_NZ; ++z) { oI[z] = -1; oV[z] = 0.0f; }
@@ -4592,7 +4990,7 @@ inline int sparseProtenixTileAvx2(int i, int j0, int j1, const SoaFrames& f, con
     const size_t dst = (size_t)(j - j0) * MAX_NZ;
     const float ch = mcRow[j];
     if (ch == 0.0f) {
-      const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colI[j], colJi);
+      const int m = emitPair2HoistedAvx2<StreamStores, 0>(idxOut + dst, valOut + dst, colI[j], colJi, vPair2IdxBase, vPair2Val);
       if (m > maxK) maxK = m;
       continue;
     }
@@ -4641,13 +5039,7 @@ inline int emitPair3Avx2(int* idxDst, float* valDst, int b0, float v0, int c0, i
   if (c0 >= 0 && c1 >= 0) {
     const __m256i vi = _mm256_setr_epi32(b0, c0, c1, -1, -1, -1, -1, -1);
     const __m256 vf = _mm256_setr_ps(v0, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-    if constexpr (StreamStores) {
-      _mm256_stream_si256(reinterpret_cast<__m256i*>(idxDst), vi);
-      _mm256_stream_ps(valDst, vf);
-    } else {
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), vi);
-      _mm256_storeu_ps(valDst, vf);
-    }
+    storePair8Avx2<StreamStores>(idxDst, valDst, vi, vf);
     return 3;
   }
   alignas(32) int ti[8] = {b0, -1, -1, -1, -1, -1, -1, -1};
@@ -4655,20 +5047,46 @@ inline int emitPair3Avx2(int* idxDst, float* valDst, int b0, float v0, int c0, i
   int m = 1;
   if (c0 >= 0) { ti[m] = c0; tv[m] = 1.0f; ++m; }
   if (c1 >= 0) { ti[m] = c1; tv[m] = 1.0f; ++m; }
-  const __m256i vi = _mm256_load_si256(reinterpret_cast<const __m256i*>(ti));
-  const __m256 vf = _mm256_load_ps(tv);
-  if constexpr (StreamStores) {
-    _mm256_stream_si256(reinterpret_cast<__m256i*>(idxDst), vi);
-    _mm256_stream_ps(valDst, vf);
-  } else {
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(idxDst), vi);
-    _mm256_storeu_ps(valDst, vf);
-  }
+  storePair8Avx2<StreamStores>(idxDst, valDst, _mm256_load_si256(reinterpret_cast<const __m256i*>(ti)), _mm256_load_ps(tv));
   return m;
 }
 
-// Exact IEEE-754 double 4-wide AVX2 tile kernel for sparseBoltz2Rows (SoA rotation, zero-FLOP on asym == 0, writes all 8 slots/pair).
-// Also takes a zero-FLOP fast path when both endpoints have zero geometry (uncovered binder/ligand tokens).
+__attribute__((noinline, target("avx2")))
+inline void boltz2SignFallback4Avx2(int j, double cai0, double cai1, double cai2, __m128 vAf,
+                                    const double* trX, const double* trY, const double* trZ,
+                                    const double* r0, const double* r1, const double* r2,
+                                    const double* r3, const double* r4, const double* r5,
+                                    const double* r6, const double* r7, const double* r8,
+                                    __m128& vS0, __m128& vS1, __m128& vS2) noexcept {
+  const __m256d vAsymD = _mm256_cvtps_pd(vAf);
+  const __m256d vZeroD = _mm256_setzero_pd();
+  const __m256d vOneD = _mm256_set1_pd(1.0);
+  const __m256d vNegOneD = _mm256_set1_pd(-1.0);
+  const __m256d p0 = _mm256_sub_pd(_mm256_set1_pd(cai0), _mm256_loadu_pd(trX + j));
+  const __m256d p1 = _mm256_sub_pd(_mm256_set1_pd(cai1), _mm256_loadu_pd(trY + j));
+  const __m256d p2 = _mm256_sub_pd(_mm256_set1_pd(cai2), _mm256_loadu_pd(trZ + j));
+  const __m256d vv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r0 + j), p0),
+                                                  _mm256_mul_pd(_mm256_loadu_pd(r3 + j), p1)),
+                                    _mm256_mul_pd(_mm256_loadu_pd(r6 + j), p2));
+  const __m256d vv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r1 + j), p0),
+                                                  _mm256_mul_pd(_mm256_loadu_pd(r4 + j), p1)),
+                                    _mm256_mul_pd(_mm256_loadu_pd(r7 + j), p2));
+  const __m256d vv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r2 + j), p0),
+                                                  _mm256_mul_pd(_mm256_loadu_pd(r5 + j), p1)),
+                                    _mm256_mul_pd(_mm256_loadu_pd(r8 + j), p2));
+  const __m256d sg0 = _mm256_blendv_pd(_mm256_blendv_pd(vv0, vOneD, _mm256_cmp_pd(vv0, vZeroD, _CMP_GT_OQ)),
+                                       vNegOneD, _mm256_cmp_pd(vv0, vZeroD, _CMP_LT_OQ));
+  const __m256d sg1 = _mm256_blendv_pd(_mm256_blendv_pd(vv1, vOneD, _mm256_cmp_pd(vv1, vZeroD, _CMP_GT_OQ)),
+                                       vNegOneD, _mm256_cmp_pd(vv1, vZeroD, _CMP_LT_OQ));
+  const __m256d sg2 = _mm256_blendv_pd(_mm256_blendv_pd(vv2, vOneD, _mm256_cmp_pd(vv2, vZeroD, _CMP_GT_OQ)),
+                                       vNegOneD, _mm256_cmp_pd(vv2, vZeroD, _CMP_LT_OQ));
+  vS0 = _mm256_cvtpd_ps(_mm256_mul_pd(sg0, vAsymD));
+  vS1 = _mm256_cvtpd_ps(_mm256_mul_pd(sg1, vAsymD));
+  vS2 = _mm256_cvtpd_ps(_mm256_mul_pd(sg2, vAsymD));
+}
+
+// Exact IEEE-754 4-wide AVX2 tile kernel for sparseBoltz2Rows: Sterbenz-verified float32 orientation signs with FP64 fallback,
+// vectorized distogram, and register-only 8-slot streaming emit.
 template <bool StreamStores = false>
 __attribute__((target("avx2")))
 inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
@@ -4678,7 +5096,11 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
                                 const double* r0, const double* r1, const double* r2,
                                 const double* r3, const double* r4, const double* r5,
                                 const double* r6, const double* r7, const double* r8,
-                                const float* cbMask, const float* frameMask,
+                                const float* trXf, const float* trYf, const float* trZf,
+                                const float* r0f, const float* r1f, const float* r2f,
+                                const float* r3f, const float* r4f, const float* r5f,
+                                const float* r6f, const float* r7f, const float* r8f,
+                                const float* cbMask, const float* frameMask, bool binaryFrameMask,
                                 const uint8_t* zeroGeom,
                                 const float* asymRow, const double edges[37],
                                 int colTi, const int* colTj,
@@ -4686,20 +5108,27 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
   constexpr int BINS = 38, MAX_NZ = 8;
   const double cbi0 = cbX[i], cbi1 = cbY[i], cbi2 = cbZ[i];
   const double cai0 = caX[i], cai1 = caY[i], cai2 = caZ[i];
-  const double cbmi = (double)cbMask[i], fmi = (double)frameMask[i];
+  const float cbmiF = cbMask[i], fmiF = frameMask[i];
+  const double cbmi = (double)cbmiF, fmi = (double)fmiF;
   const bool zgI = zeroGeom[i] != 0;
   const __m256d vCbi0 = _mm256_set1_pd(cbi0), vCbi1 = _mm256_set1_pd(cbi1), vCbi2 = _mm256_set1_pd(cbi2);
-  const __m256d vCai0 = _mm256_set1_pd(cai0), vCai1 = _mm256_set1_pd(cai1), vCai2 = _mm256_set1_pd(cai2);
-  const __m256d vCbmi = _mm256_set1_pd(cbmi), vFmi = _mm256_set1_pd(fmi);
+  const __m128 vCai0f = _mm_set1_ps((float)cai0), vCai1f = _mm_set1_ps((float)cai1), vCai2f = _mm_set1_ps((float)cai2);
+  const __m128 vCbmiF = _mm_set1_ps(cbmiF), vFmiF = _mm_set1_ps(fmiF);
   const __m256d vTiny = _mm256_set1_pd(1e-10);
-  const __m256d vMaxSq = _mm256_set1_pd(2575.5626);
-  const __m256d vZeroD = _mm256_setzero_pd();
-  const __m256d vOneD = _mm256_set1_pd(1.0);
-  const __m256d vNegOneD = _mm256_set1_pd(-1.0);
   const __m128 vZeroF = _mm_setzero_ps();
+  const __m128 vOneF = _mm_set1_ps(1.0f);
+  const __m128 vAbsMaskF = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+  const __m128 vSignMaskF = _mm_set1_ps(-0.0f);
+  const __m128 vTolScaleF = _mm_set1_ps(1e-4f);
+  const __m128 vTolFloorF = _mm_set1_ps(1e-30f);
+  const __m128 vMaxSumF = _mm_set1_ps(1e15f);
+  const __m128i vIdxLoBase = _mm_setr_epi32(0, BINS, BINS + 1, BINS + 2);
+  const __m128i vIdxHiBase = _mm_setr_epi32(BINS + 3, BINS + 4, colTi, 0);
+  const __m256 vPair2Val = _mm256_setr_ps(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+  const __m256i vPair2IdxBase = _mm256_setr_epi32(colTi, 0, -1, -1, -1, -1, -1, -1);
   int maxK = 1;
   int j = j0;
-  alignas(32) double d2a[4], da[4];
+  alignas(16) int binA[4];
   alignas(32) float cbmA[4], fmA[4], s0A[4], s1A[4], s2A[4];
   alignas(32) int ti[8];
   alignas(32) float tv[8];
@@ -4710,13 +5139,12 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
     if (anyAsym == 0) {
       for (int k = 0; k < 4; ++k) {
         const size_t dst = (size_t)(o + k) * MAX_NZ;
-        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colTi, colTj[j + k]);
+        const int m = emitPair2HoistedAvx2<StreamStores, 1>(idxOut + dst, valOut + dst, colTi, colTj[j + k], vPair2IdxBase, vPair2Val);
         if (m > maxK) maxK = m;
       }
       continue;
     }
     if (zgI && zeroGeom[j] && zeroGeom[j + 1] && zeroGeom[j + 2] && zeroGeom[j + 3]) {
-      // Both tokens have all-zero geometry & masks: d2 = 1e-10 -> bin 0, all masks/signs 0 when af is 0 or 1.
       bool all01 = true;
       for (int k = 0; k < 4; ++k) {
         const float af = asymRow[j + k];
@@ -4727,58 +5155,103 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
           const size_t dst = (size_t)(o + k) * MAX_NZ;
           const float af = asymRow[j + k];
           const int m = (af == 0.0f)
-              ? emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colTi, colTj[j + k])
+              ? emitPair2HoistedAvx2<StreamStores, 1>(idxOut + dst, valOut + dst, colTi, colTj[j + k], vPair2IdxBase, vPair2Val)
               : emitPair3Avx2<StreamStores>(idxOut + dst, valOut + dst, 0, 1.0f, colTi, colTj[j + k]);
           if (m > maxK) maxK = m;
         }
         continue;
       }
     }
-    const __m256d vAsymD = _mm256_cvtps_pd(vAf);
     const __m256d d0 = _mm256_sub_pd(vCbi0, _mm256_loadu_pd(cbX + j));
     const __m256d d1 = _mm256_sub_pd(vCbi1, _mm256_loadu_pd(cbY + j));
     const __m256d d2 = _mm256_sub_pd(vCbi2, _mm256_loadu_pd(cbZ + j));
     const __m256d sq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vTiny, _mm256_mul_pd(d0, d0)),
                                                    _mm256_mul_pd(d1, d1)), _mm256_mul_pd(d2, d2));
-    _mm256_store_pd(d2a, sq);
-    const int needSqrt = _mm256_movemask_pd(_mm256_cmp_pd(sq, vMaxSq, _CMP_LE_OQ)) & anyAsym;
-    if (needSqrt) _mm256_store_pd(da, _mm256_sqrt_pd(sq));
-    _mm_store_ps(cbmA, _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vCbmi, _mm256_cvtps_pd(_mm_loadu_ps(cbMask + j))), vAsymD)));
-    _mm_store_ps(fmA, _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(vFmi, _mm256_cvtps_pd(_mm_loadu_ps(frameMask + j))), vAsymD)));
-    const __m256d p0 = _mm256_sub_pd(vCai0, _mm256_loadu_pd(trX + j));
-    const __m256d p1 = _mm256_sub_pd(vCai1, _mm256_loadu_pd(trY + j));
-    const __m256d p2 = _mm256_sub_pd(vCai2, _mm256_loadu_pd(trZ + j));
-    const __m256d vv0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r0 + j), p0),
-                                                    _mm256_mul_pd(_mm256_loadu_pd(r3 + j), p1)),
-                                      _mm256_mul_pd(_mm256_loadu_pd(r6 + j), p2));
-    const __m256d vv1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r1 + j), p0),
-                                                    _mm256_mul_pd(_mm256_loadu_pd(r4 + j), p1)),
-                                      _mm256_mul_pd(_mm256_loadu_pd(r7 + j), p2));
-    const __m256d vv2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_loadu_pd(r2 + j), p0),
-                                                    _mm256_mul_pd(_mm256_loadu_pd(r5 + j), p1)),
-                                      _mm256_mul_pd(_mm256_loadu_pd(r8 + j), p2));
-    const __m256d sg0 = _mm256_blendv_pd(_mm256_blendv_pd(vv0, vOneD, _mm256_cmp_pd(vv0, vZeroD, _CMP_GT_OQ)),
-                                         vNegOneD, _mm256_cmp_pd(vv0, vZeroD, _CMP_LT_OQ));
-    const __m256d sg1 = _mm256_blendv_pd(_mm256_blendv_pd(vv1, vOneD, _mm256_cmp_pd(vv1, vZeroD, _CMP_GT_OQ)),
-                                         vNegOneD, _mm256_cmp_pd(vv1, vZeroD, _CMP_LT_OQ));
-    const __m256d sg2 = _mm256_blendv_pd(_mm256_blendv_pd(vv2, vOneD, _mm256_cmp_pd(vv2, vZeroD, _CMP_GT_OQ)),
-                                         vNegOneD, _mm256_cmp_pd(vv2, vZeroD, _CMP_LT_OQ));
-    _mm_store_ps(s0A, _mm256_cvtpd_ps(_mm256_mul_pd(sg0, vAsymD)));
-    _mm_store_ps(s1A, _mm256_cvtpd_ps(_mm256_mul_pd(sg1, vAsymD)));
-    _mm_store_ps(s2A, _mm256_cvtpd_ps(_mm256_mul_pd(sg2, vAsymD)));
+    const __m128i vBin = boltz2DistogramBin4Avx2(sq, edges);
+    const __m128 vCbm = _mm_mul_ps(_mm_mul_ps(vCbmiF, _mm_loadu_ps(cbMask + j)), vAf);
+    const __m128 vFm = binaryFrameMask
+        ? _mm_mul_ps(_mm_mul_ps(vFmiF, _mm_loadu_ps(frameMask + j)), vAf)
+        : _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(fmi), _mm256_cvtps_pd(_mm_loadu_ps(frameMask + j))), _mm256_cvtps_pd(vAf)));
+
+    // Sterbenz-verified float32 sign path (~99.9% of pairs): r*f and ca/tr are exact float32s with |r|<=1.
+    const __m128 p0f = _mm_sub_ps(vCai0f, _mm_loadu_ps(trXf + j));
+    const __m128 p1f = _mm_sub_ps(vCai1f, _mm_loadu_ps(trYf + j));
+    const __m128 p2f = _mm_sub_ps(vCai2f, _mm_loadu_ps(trZf + j));
+    const __m128 vv0f = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r0f + j), p0f),
+                                              _mm_mul_ps(_mm_loadu_ps(r3f + j), p1f)),
+                                   _mm_mul_ps(_mm_loadu_ps(r6f + j), p2f));
+    const __m128 vv1f = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r1f + j), p0f),
+                                              _mm_mul_ps(_mm_loadu_ps(r4f + j), p1f)),
+                                   _mm_mul_ps(_mm_loadu_ps(r7f + j), p2f));
+    const __m128 vv2f = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r2f + j), p0f),
+                                              _mm_mul_ps(_mm_loadu_ps(r5f + j), p1f)),
+                                   _mm_mul_ps(_mm_loadu_ps(r8f + j), p2f));
+    const __m128 sumAbs = _mm_add_ps(_mm_add_ps(_mm_and_ps(p0f, vAbsMaskF), _mm_and_ps(p1f, vAbsMaskF)),
+                                     _mm_and_ps(p2f, vAbsMaskF));
+    const __m128 tol = _mm_add_ps(_mm_mul_ps(sumAbs, vTolScaleF), vTolFloorF);
+    const __m128 mSafeSign = _mm_and_ps(
+        _mm_and_ps(_mm_cmpgt_ps(_mm_and_ps(vv0f, vAbsMaskF), tol), _mm_cmpgt_ps(_mm_and_ps(vv1f, vAbsMaskF), tol)),
+        _mm_and_ps(_mm_cmpgt_ps(_mm_and_ps(vv2f, vAbsMaskF), tol),
+                   _mm_and_ps(_mm_cmplt_ps(sumAbs, vMaxSumF), _mm_cmpeq_ps(vAf, vAf))));
+    __m128 vS0, vS1, vS2;
+    if (__builtin_expect(_mm_movemask_ps(mSafeSign) == 0xF, 1)) {
+      vS0 = _mm_xor_ps(vAf, _mm_and_ps(vv0f, vSignMaskF));
+      vS1 = _mm_xor_ps(vAf, _mm_and_ps(vv1f, vSignMaskF));
+      vS2 = _mm_xor_ps(vAf, _mm_and_ps(vv2f, vSignMaskF));
+    } else {
+      boltz2SignFallback4Avx2(j, cai0, cai1, cai2, vAf, trX, trY, trZ, r0, r1, r2, r3, r4, r5, r6, r7, r8, vS0, vS1, vS2);
+    }
+
+    // Zero-STLF register-only 8-slot emit for full-8 active pairs (~99% of on-chain pairs).
+    const __m128i vCj = _mm_loadu_si128(reinterpret_cast<const __m128i*>(colTj + j));
+    if (__builtin_expect(anyAsym == 0xF && colTi >= 0 &&
+        _mm_movemask_ps(_mm_castsi128_ps(vCj)) == 0 &&
+        (_mm_movemask_ps(_mm_cmpneq_ps(vCbm, vZeroF)) &
+         _mm_movemask_ps(_mm_cmpneq_ps(vFm, vZeroF)) &
+         _mm_movemask_ps(_mm_cmpneq_ps(vS0, vZeroF)) &
+         _mm_movemask_ps(_mm_cmpneq_ps(vS1, vZeroF)) &
+         _mm_movemask_ps(_mm_cmpneq_ps(vS2, vZeroF))) == 0xF, 1)) {
+      maxK = 8;
+      __m128 vl0 = vAf, vl1 = vCbm, vl2 = vS0, vl3 = vS1;
+      _MM_TRANSPOSE4_PS(vl0, vl1, vl2, vl3);
+      __m128 vh0 = vS2, vh1 = vFm, vh2 = vOneF, vh3 = vOneF;
+      _MM_TRANSPOSE4_PS(vh0, vh1, vh2, vh3);
+      const __m128i il0 = _mm_blend_epi32(vIdxLoBase, vBin, 1);
+      const __m128i il1 = _mm_blend_epi32(vIdxLoBase, _mm_shuffle_epi32(vBin, _MM_SHUFFLE(1, 1, 1, 1)), 1);
+      const __m128i il2 = _mm_blend_epi32(vIdxLoBase, _mm_shuffle_epi32(vBin, _MM_SHUFFLE(2, 2, 2, 2)), 1);
+      const __m128i il3 = _mm_blend_epi32(vIdxLoBase, _mm_shuffle_epi32(vBin, _MM_SHUFFLE(3, 3, 3, 3)), 1);
+      const __m128i ih0 = _mm_blend_epi32(vIdxHiBase, _mm_shuffle_epi32(vCj, _MM_SHUFFLE(0, 0, 0, 0)), 8);
+      const __m128i ih1 = _mm_blend_epi32(vIdxHiBase, _mm_shuffle_epi32(vCj, _MM_SHUFFLE(1, 1, 1, 1)), 8);
+      const __m128i ih2 = _mm_blend_epi32(vIdxHiBase, _mm_shuffle_epi32(vCj, _MM_SHUFFLE(2, 2, 2, 2)), 8);
+      const __m128i ih3 = _mm_blend_epi32(vIdxHiBase, vCj, 8);
+      const size_t dst0 = (size_t)(o + 0) * MAX_NZ;
+      const size_t dst1 = (size_t)(o + 1) * MAX_NZ;
+      const size_t dst2 = (size_t)(o + 2) * MAX_NZ;
+      const size_t dst3 = (size_t)(o + 3) * MAX_NZ;
+      storePair8Avx2<StreamStores>(idxOut + dst0, valOut + dst0, _mm256_set_m128i(ih0, il0), _mm256_set_m128(vh0, vl0));
+      storePair8Avx2<StreamStores>(idxOut + dst1, valOut + dst1, _mm256_set_m128i(ih1, il1), _mm256_set_m128(vh1, vl1));
+      storePair8Avx2<StreamStores>(idxOut + dst2, valOut + dst2, _mm256_set_m128i(ih2, il2), _mm256_set_m128(vh2, vl2));
+      storePair8Avx2<StreamStores>(idxOut + dst3, valOut + dst3, _mm256_set_m128i(ih3, il3), _mm256_set_m128(vh3, vl3));
+      continue;
+    }
+    _mm_store_si128(reinterpret_cast<__m128i*>(binA), vBin);
+    _mm_store_ps(cbmA, vCbm);
+    _mm_store_ps(fmA, vFm);
+    _mm_store_ps(s0A, vS0);
+    _mm_store_ps(s1A, vS1);
+    _mm_store_ps(s2A, vS2);
     for (int k = 0; k < 4; ++k) {
       const size_t dst = (size_t)(o + k) * MAX_NZ;
       const float af = asymRow[j + k];
       if (af == 0.0f) {
-        const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colTi, colTj[j + k]);
+        const int m = emitPair2HoistedAvx2<StreamStores, 1>(idxOut + dst, valOut + dst, colTi, colTj[j + k], vPair2IdxBase, vPair2Val);
         if (m > maxK) maxK = m;
         continue;
       }
       int* oI = StreamStores ? ti : (idxOut + dst);
       float* oV = StreamStores ? tv : (valOut + dst);
       int m = 0;
-      const int bin = (needSqrt & (1 << k)) ? boltz2DistogramBinWithSqrt(d2a[k], da[k], edges) : 37;
-      oI[m] = bin; oV[m] = af; ++m;
+      oI[m] = binA[k]; oV[m] = af; ++m;
       if (cbmA[k] != 0.0f) { oI[m] = BINS; oV[m] = cbmA[k]; ++m; }
       if (s0A[k] != 0.0f) { oI[m] = BINS + 1; oV[m] = s0A[k]; ++m; }
       if (s1A[k] != 0.0f) { oI[m] = BINS + 2; oV[m] = s1A[k]; ++m; }
@@ -4799,7 +5272,7 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
     const size_t dst = (size_t)(j - j0) * MAX_NZ;
     const float af = asymRow[j];
     if (af == 0.0f) {
-      const int m = emitPair2Avx2<StreamStores>(idxOut + dst, valOut + dst, colTi, colTj[j]);
+      const int m = emitPair2HoistedAvx2<StreamStores, 1>(idxOut + dst, valOut + dst, colTi, colTj[j], vPair2IdxBase, vPair2Val);
       if (m > maxK) maxK = m;
       continue;
     }
@@ -4841,6 +5314,145 @@ inline int sparseBoltz2TileAvx2(int i, int j0, int j1,
     if (m > maxK) maxK = m;
   }
   return maxK;
+}
+
+struct Rf3SlotView { const double* x; const double* y; const double* z; const float* cm; const float* asym; };
+
+// Exact 0-ULP 4-wide AVX2 range kernel for both single-slot and multi-slot sparseRosettafold3 rows.
+__attribute__((target("avx2")))
+inline int sparseRf3MeanRangeAvx2(size_t lo, size_t hi, int tokens,
+                                  const Rf3SlotView* sviews, size_t nSlots, bool allSameMask,
+                                  const double bounds[63], double noiseLevel,
+                                  int* ip, float* vp) noexcept {
+  constexpr int MAX_NZ = 3;
+  const __m256d vTiny = _mm256_set1_pd(1e-10);
+  const __m256d vNoise = _mm256_set1_pd(noiseLevel);
+  const __m128 vZeroF = _mm_setzero_ps();
+  const __m128i vNeg1 = _mm_set1_epi32(-1);
+  const __m128 vC64F = _mm_castsi128_ps(_mm_set1_epi32(64));
+  const __m128 vC65F = _mm_castsi128_ps(_mm_set1_epi32(65));
+  const Rf3SlotView& d0 = sviews[0];
+  int tk = 1;
+  for (size_t iu = lo; iu < hi; ++iu) {
+    const int i = (int)iu;
+    int* idxRow = ip + iu * (size_t)tokens * MAX_NZ;
+    float* valRow = vp + iu * (size_t)tokens * MAX_NZ;
+    const size_t rowOff = iu * (size_t)tokens;
+    const float ci0 = d0.cm[i];
+    if (nSlots == 1 && ci0 == 0.0f) {
+      std::memset(idxRow, 0xff, (size_t)tokens * MAX_NZ * sizeof(int));
+      std::memset(valRow, 0, (size_t)tokens * MAX_NZ * sizeof(float));
+      continue;
+    }
+    const __m256d vCi0 = _mm256_set1_pd((double)ci0);
+    const __m256d vXi0 = _mm256_set1_pd(d0.x[i]), vYi0 = _mm256_set1_pd(d0.y[i]), vZi0 = _mm256_set1_pd(d0.z[i]);
+    const float* am0Row = d0.asym + rowOff;
+    int j = 0;
+    for (; j + 3 < tokens; j += 4) {
+      const size_t dst = (size_t)j * MAX_NZ;
+      if (allSameMask) {
+        const __m128 vAm0 = _mm_loadu_ps(am0Row + j);
+        if (_mm_movemask_ps(_mm_cmpneq_ps(vAm0, vZeroF)) == 0) {
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(idxRow + dst + 0), vNeg1);
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(idxRow + dst + 4), vNeg1);
+          _mm_storeu_si128(reinterpret_cast<__m128i*>(idxRow + dst + 8), vNeg1);
+          _mm_storeu_ps(valRow + dst + 0, vZeroF);
+          _mm_storeu_ps(valRow + dst + 4, vZeroF);
+          _mm_storeu_ps(valRow + dst + 8, vZeroF);
+          continue;
+        }
+      }
+      if (ci0 != 0.0f) {
+        const __m128 vAm0 = _mm_loadu_ps(am0Row + j);
+        const __m256d vHas0 = _mm256_mul_pd(_mm256_mul_pd(vCi0, _mm256_cvtps_pd(_mm_loadu_ps(d0.cm + j))),
+                                            _mm256_cvtps_pd(vAm0));
+        const __m128 vHf0 = _mm256_cvtpd_ps(vHas0);
+        if (_mm_movemask_ps(_mm_cmpgt_ps(vHf0, vZeroF)) == 0xF) {
+          const __m256d dx = _mm256_sub_pd(vXi0, _mm256_loadu_pd(d0.x + j));
+          const __m256d dy = _mm256_sub_pd(vYi0, _mm256_loadu_pd(d0.y + j));
+          const __m256d dz = _mm256_sub_pd(vZi0, _mm256_loadu_pd(d0.z + j));
+          const __m256d vsq = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vTiny, _mm256_mul_pd(dx, dx)),
+                                                          _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+          const __m128i vBin = rf3DistogramBin4Avx2(vsq, bounds);
+          const __m128 vNf0 = _mm256_cvtpd_ps(_mm256_mul_pd(vNoise, vHas0));
+          if (_mm_movemask_ps(_mm_cmpneq_ps(vNf0, vZeroF)) == 0xF) {
+            store4x3InterleavePs(_mm_castsi128_ps(vBin), vC64F, vC65F, reinterpret_cast<float*>(idxRow + dst));
+            store4x3InterleavePs(vHf0, vHf0, vNf0, valRow + dst);
+            tk = 3;
+            continue;
+          }
+        }
+      }
+      for (int k = 0; k < 4; ++k) {
+        const int jk = j + k;
+        const size_t dk = (size_t)jk * MAX_NZ;
+        int chosen = -1;
+        double chosenHas = 0.0;
+        for (size_t s = 0; s < nSlots; ++s) {
+          const auto& d = sviews[s];
+          const float ci = d.cm[i];
+          if (ci == 0.0f) continue;
+          const float am = d.asym[rowOff + (size_t)jk];
+          if (am == 0.0f) continue;
+          const double has = (double)ci * (double)d.cm[jk] * (double)am;
+          if (has > 0.0) {
+            const float hf = (float)has;
+            if (hf > 0.0f) { chosen = (int)s; chosenHas = has; break; }
+            if (s + 1 == nSlots) { chosen = (int)s; chosenHas = has; }
+          }
+        }
+        if (chosen < 0) {
+          idxRow[dk + 0] = -1; idxRow[dk + 1] = -1; idxRow[dk + 2] = -1;
+          valRow[dk + 0] = 0.0f; valRow[dk + 1] = 0.0f; valRow[dk + 2] = 0.0f;
+          continue;
+        }
+        const auto& d = sviews[(size_t)chosen];
+        const double dx = d.x[i] - d.x[jk], dy = d.y[i] - d.y[jk], dz = d.z[i] - d.z[jk];
+        const double squared = ((1e-10 + dx * dx) + dy * dy) + dz * dz;
+        const int bin = rf3DistogramBin(squared, bounds);
+        const float hf = (float)chosenHas, nf = (float)(noiseLevel * chosenHas);
+        int m = 0;
+        if (hf != 0.0f) { idxRow[dk + m] = bin; valRow[dk + m] = hf; ++m; idxRow[dk + m] = 64; valRow[dk + m] = hf; ++m; }
+        if (nf != 0.0f) { idxRow[dk + m] = 65; valRow[dk + m] = nf; ++m; }
+        for (int z = m; z < MAX_NZ; ++z) { idxRow[dk + z] = -1; valRow[dk + z] = 0.0f; }
+        if (m > tk) tk = m;
+      }
+    }
+    for (; j < tokens; ++j) {
+      const size_t dst = (size_t)j * MAX_NZ;
+      int chosen = -1;
+      double chosenHas = 0.0;
+      for (size_t s = 0; s < nSlots; ++s) {
+        const auto& d = sviews[s];
+        const float ci = d.cm[i];
+        if (ci == 0.0f) continue;
+        const float am = d.asym[rowOff + (size_t)j];
+        if (am == 0.0f) continue;
+        const double has = (double)ci * (double)d.cm[j] * (double)am;
+        if (has > 0.0) {
+          const float hf = (float)has;
+          if (hf > 0.0f) { chosen = (int)s; chosenHas = has; break; }
+          if (s + 1 == nSlots) { chosen = (int)s; chosenHas = has; }
+        }
+      }
+      if (chosen < 0) {
+        idxRow[dst + 0] = -1; idxRow[dst + 1] = -1; idxRow[dst + 2] = -1;
+        valRow[dst + 0] = 0.0f; valRow[dst + 1] = 0.0f; valRow[dst + 2] = 0.0f;
+        continue;
+      }
+      const auto& d = sviews[(size_t)chosen];
+      const double dx = d.x[i] - d.x[j], dy = d.y[i] - d.y[j], dz = d.z[i] - d.z[j];
+      const double squared = ((1e-10 + dx * dx) + dy * dy) + dz * dz;
+      const int bin = rf3DistogramBin(squared, bounds);
+      const float hf = (float)chosenHas, nf = (float)(noiseLevel * chosenHas);
+      int m = 0;
+      if (hf != 0.0f) { idxRow[dst + m] = bin; valRow[dst + m] = hf; ++m; idxRow[dst + m] = 64; valRow[dst + m] = hf; ++m; }
+      if (nf != 0.0f) { idxRow[dst + m] = 65; valRow[dst + m] = nf; ++m; }
+      for (int z = m; z < MAX_NZ; ++z) { idxRow[dst + z] = -1; valRow[dst + z] = 0.0f; }
+      if (m > tk) tk = m;
+    }
+  }
+  return tk;
 }
 #endif
 }  // namespace geom_detail
@@ -5304,6 +5916,10 @@ inline void sparseRosettafold3RowsWithSink(const TemplateSlot& t, const std::vec
   }
   constexpr int MAX_NZ = 3;
   K = 1;
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = templatesHasAvx2();
+  const geom_detail::Rf3SlotView sview0 = {caX.data(), caY.data(), caZ.data(), caMask.data(), asymMask.data()};
+#endif
   auto computeRf3Row = [&](int i, int* idxRow, float* valRow) -> int {
     const double ci = (double)caMask[i];
     if (ci == 0.0) {
@@ -5343,16 +5959,28 @@ inline void sparseRosettafold3RowsWithSink(const TemplateSlot& t, const std::vec
     std::atomic<int> maxK{1};
     detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
       int tk = 1;
-      for (size_t iu = lo; iu < hi; ++iu) {
-        const size_t off = iu * (size_t)tokens * MAX_NZ;
-        const int rk = computeRf3Row((int)iu, ip + off, vp + off);
-        if (rk > tk) tk = rk;
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2) {
+        tk = geom_detail::sparseRf3MeanRangeAvx2(lo, hi, tokens, &sview0, 1, true, bounds, noiseLevel, ip, vp);
+      } else
+#endif
+      {
+        for (size_t iu = lo; iu < hi; ++iu) {
+          const size_t off = iu * (size_t)tokens * MAX_NZ;
+          const int rk = computeRf3Row((int)iu, ip + off, vp + off);
+          if (rk > tk) tk = rk;
+        }
       }
       int prev = maxK.load(std::memory_order_relaxed);
       while (tk > prev && !maxK.compare_exchange_weak(prev, tk, std::memory_order_relaxed)) {}
     });
     K = maxK.load(std::memory_order_relaxed);
   } else {
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+    if (useAvx2) {
+      K = geom_detail::sparseRf3MeanRangeAvx2(0, (size_t)tokens, tokens, &sview0, 1, true, bounds, noiseLevel, ip, vp);
+    } else
+#endif
     for (int i = 0; i < tokens; ++i) {
       const size_t off = (size_t)i * (size_t)tokens * MAX_NZ;
       const int rk = computeRf3Row(i, ip + off, vp + off);
@@ -5378,10 +6006,15 @@ inline void sparseBoltz2RowsWithSink(const TemplateSlot& t, const std::vector<fl
   std::vector<double> r0((size_t)tokens), r1((size_t)tokens), r2((size_t)tokens);
   std::vector<double> r3((size_t)tokens), r4((size_t)tokens), r5((size_t)tokens);
   std::vector<double> r6((size_t)tokens), r7((size_t)tokens), r8((size_t)tokens);
+  std::vector<float> trXf((size_t)tokens), trYf((size_t)tokens), trZf((size_t)tokens);
+  std::vector<float> r0f((size_t)tokens), r1f((size_t)tokens), r2f((size_t)tokens);
+  std::vector<float> r3f((size_t)tokens), r4f((size_t)tokens), r5f((size_t)tokens);
+  std::vector<float> r6f((size_t)tokens), r7f((size_t)tokens), r8f((size_t)tokens);
   std::vector<float> cbMask((size_t)tokens), frameMask((size_t)tokens);
   std::vector<uint8_t> zeroGeom((size_t)tokens, 0);
   std::vector<int> colTi((size_t)tokens, -1), colTj((size_t)tokens, -1);
   bool allFinite = true;
+  bool binaryFrameMask = true;
   for (int token = 0; token < tokens; ++token) {
     const int aa = t.aatype[token];
     const int pslot = pseudoBetaSlot(aa);
@@ -5402,7 +6035,9 @@ inline void sparseBoltz2RowsWithSink(const TemplateSlot& t, const std::vector<fl
 
     const auto bb = backboneSlots(aa);
     auto at = [&](int slot, int axis) { return (double)t.atomPositions[((size_t)token * NUM_DENSE + (size_t)slot) * 3 + (size_t)axis]; };
-    frameMask[token] = (float)((double)am[bb[0]] * (double)am[bb[1]] * (double)am[bb[2]]);
+    const float fmVal = (float)((double)am[bb[0]] * (double)am[bb[1]] * (double)am[bb[2]]);
+    frameMask[token] = fmVal;
+    if ((fmVal != 0.0f && fmVal != 1.0f) || std::signbit(fmVal)) binaryFrameMask = false;
     double v1[3], v2[3];
     for (int x = 0; x < 3; ++x) { v1[x] = at(bb[0], x) - at(bb[1], x); v2[x] = at(bb[2], x) - at(bb[1], x); }
     auto norm = [](const double* v) { return std::sqrt((v[0] * v[0] + v[1] * v[1]) + v[2] * v[2]) + 1e-10; };
@@ -5414,12 +6049,18 @@ inline void sparseBoltz2RowsWithSink(const TemplateSlot& t, const std::vector<fl
     double e2[3];
     for (int x = 0; x < 3; ++x) e2[x] = u2[x] / norm(u2);
     double e3[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
-    r0[token] = (double)(float)e1[0]; r1[token] = (double)(float)e2[0]; r2[token] = (double)(float)e3[0];
-    r3[token] = (double)(float)e1[1]; r4[token] = (double)(float)e2[1]; r5[token] = (double)(float)e3[1];
-    r6[token] = (double)(float)e1[2]; r7[token] = (double)(float)e2[2]; r8[token] = (double)(float)e3[2];
-    trX[token] = caX[token] = (double)(float)at(bb[1], 0);
-    trY[token] = caY[token] = (double)(float)at(bb[1], 1);
-    trZ[token] = caZ[token] = (double)(float)at(bb[1], 2);
+    r0f[token] = (float)e1[0]; r1f[token] = (float)e2[0]; r2f[token] = (float)e3[0];
+    r3f[token] = (float)e1[1]; r4f[token] = (float)e2[1]; r5f[token] = (float)e3[1];
+    r6f[token] = (float)e1[2]; r7f[token] = (float)e2[2]; r8f[token] = (float)e3[2];
+    r0[token] = (double)r0f[token]; r1[token] = (double)r1f[token]; r2[token] = (double)r2f[token];
+    r3[token] = (double)r3f[token]; r4[token] = (double)r4f[token]; r5[token] = (double)r5f[token];
+    r6[token] = (double)r6f[token]; r7[token] = (double)r7f[token]; r8[token] = (double)r8f[token];
+    trXf[token] = (float)at(bb[1], 0);
+    trYf[token] = (float)at(bb[1], 1);
+    trZf[token] = (float)at(bb[1], 2);
+    trX[token] = caX[token] = (double)trXf[token];
+    trY[token] = caY[token] = (double)trYf[token];
+    trZ[token] = caZ[token] = (double)trZf[token];
     if (!std::isfinite(cbX[token]) || !std::isfinite(cbY[token]) || !std::isfinite(cbZ[token]) ||
         !std::isfinite(caX[token]) || !std::isfinite(caY[token]) || !std::isfinite(caZ[token]) ||
         !std::isfinite(r0[token]) || !std::isfinite(r1[token]) || !std::isfinite(r2[token]) ||
@@ -5454,13 +6095,17 @@ inline void sparseBoltz2RowsWithSink(const TemplateSlot& t, const std::vector<fl
             i, j0, j1, cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
             trX.data(), trY.data(), trZ.data(),
             r0.data(), r1.data(), r2.data(), r3.data(), r4.data(), r5.data(), r6.data(), r7.data(), r8.data(),
-            cbMask.data(), frameMask.data(), zeroGeom.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
+            trXf.data(), trYf.data(), trZf.data(),
+            r0f.data(), r1f.data(), r2f.data(), r3f.data(), r4f.data(), r5f.data(), r6f.data(), r7f.data(), r8f.data(),
+            cbMask.data(), frameMask.data(), binaryFrameMask, zeroGeom.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
       }
       return geom_detail::sparseBoltz2TileAvx2<false>(
           i, j0, j1, cbX.data(), cbY.data(), cbZ.data(), caX.data(), caY.data(), caZ.data(),
           trX.data(), trY.data(), trZ.data(),
           r0.data(), r1.data(), r2.data(), r3.data(), r4.data(), r5.data(), r6.data(), r7.data(), r8.data(),
-          cbMask.data(), frameMask.data(), zeroGeom.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
+          trXf.data(), trYf.data(), trZf.data(),
+          r0f.data(), r1f.data(), r2f.data(), r3f.data(), r4f.data(), r5f.data(), r6f.data(), r7f.data(), r8f.data(),
+          cbMask.data(), frameMask.data(), binaryFrameMask, zeroGeom.data(), asymRow, edges, ci, colTj.data(), rIdx, rVal);
     }
 #else
     (void)stream;
@@ -5821,7 +6466,21 @@ inline void sparseRosettafold3MeanRowsWithSink(const std::vector<const TemplateS
   int* ip = sink.idxPtr();
   float* vp = sink.valPtr();
   K = 1;
-  auto fillRange = [&](size_t lo, size_t hi, size_t tid, int* localK) {
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = templatesHasAvx2();
+  std::vector<geom_detail::Rf3SlotView> sviews(nSlots);
+  bool allSameMask = true;
+  for (size_t s = 0; s < nSlots; ++s) {
+    sviews[s] = {sdata[s].x.data(), sdata[s].y.data(), sdata[s].z.data(), sdata[s].cm.data(), sdata[s].asym};
+    if (s > 0 && sdata[s].asym != sdata[0].asym) allSameMask = false;
+  }
+  auto fillRangeAvx2 = [&](size_t lo, size_t hi, std::atomic<int>& globalK) {
+    const int tk = geom_detail::sparseRf3MeanRangeAvx2(lo, hi, tokens, sviews.data(), nSlots, allSameMask, bounds, noiseLevel, ip, vp);
+    int prev = globalK.load(std::memory_order_relaxed);
+    while (tk > prev && !globalK.compare_exchange_weak(prev, tk, std::memory_order_relaxed)) {}
+  };
+#endif
+  auto fillRange = [&](size_t lo, size_t hi, std::atomic<int>& globalK) {
     int tk = 1;
     for (size_t iu = lo; iu < hi; ++iu) {
       const int i = (int)iu;
@@ -5862,17 +6521,26 @@ inline void sparseRosettafold3MeanRowsWithSink(const std::vector<const TemplateS
         if (m > tk) tk = m;
       }
     }
-    if (localK && tid < 16 && tk > localK[tid]) localK[tid] = tk;
+    int prev = globalK.load(std::memory_order_relaxed);
+    while (tk > prev && !globalK.compare_exchange_weak(prev, tk, std::memory_order_relaxed)) {}
   };
+  std::atomic<int> maxK{1};
   if (pairs >= (size_t)262144) {
-    int localK[16] = {};
-    detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t tid) { fillRange(lo, hi, tid, localK); });
-    for (int t2 = 0; t2 < 16; ++t2) if (localK[t2] > K) K = localK[t2];
+    detail::parallelFor((size_t)tokens, 32, [&](size_t lo, size_t hi, size_t) {
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2) { fillRangeAvx2(lo, hi, maxK); return; }
+#endif
+      fillRange(lo, hi, maxK);
+    });
   } else {
-    int localK[16] = {};
-    fillRange(0, (size_t)tokens, 0, localK);
-    if (localK[0] > K) K = localK[0];
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+    if (useAvx2) fillRangeAvx2(0, (size_t)tokens, maxK);
+    else fillRange(0, (size_t)tokens, maxK);
+#else
+    fillRange(0, (size_t)tokens, maxK);
+#endif
   }
+  K = maxK.load(std::memory_order_relaxed);
   sink.compact(pairs, MAX_NZ, K);
 }
 
@@ -5884,13 +6552,42 @@ inline void sparseRosettafold3MeanRows(const std::vector<const TemplateSlot*>& s
 }
 
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+template <bool StreamStores>
+__attribute__((always_inline, target("avx2")))
+inline void emitHf3Half4Avx2(int jOff, __m128i vBin4, __m128i vCj4,
+                             __m128 a4, __m128 r39_4, __m128 u0_4, __m128 u1_4, __m128 u2_4, __m128 r43_4,
+                             __m128 vOneF, __m128i vIdxLoBase, __m128i vIdxHiBase,
+                             int* idxRow, float* valRow) noexcept {
+  constexpr int MAX_NZ = 8;
+  __m128 vl0 = a4, vl1 = r39_4, vl2 = u0_4, vl3 = u1_4;
+  _MM_TRANSPOSE4_PS(vl0, vl1, vl2, vl3);
+  __m128 vh0 = u2_4, vh1 = r43_4, vh2 = vOneF, vh3 = vOneF;
+  _MM_TRANSPOSE4_PS(vh0, vh1, vh2, vh3);
+  const __m128i il0 = _mm_blend_epi32(vIdxLoBase, vBin4, 1);
+  const __m128i il1 = _mm_blend_epi32(vIdxLoBase, _mm_shuffle_epi32(vBin4, _MM_SHUFFLE(1, 1, 1, 1)), 1);
+  const __m128i il2 = _mm_blend_epi32(vIdxLoBase, _mm_shuffle_epi32(vBin4, _MM_SHUFFLE(2, 2, 2, 2)), 1);
+  const __m128i il3 = _mm_blend_epi32(vIdxLoBase, _mm_shuffle_epi32(vBin4, _MM_SHUFFLE(3, 3, 3, 3)), 1);
+  const __m128i ih0 = _mm_blend_epi32(vIdxHiBase, _mm_shuffle_epi32(vCj4, _MM_SHUFFLE(0, 0, 0, 0)), 4);
+  const __m128i ih1 = _mm_blend_epi32(vIdxHiBase, _mm_shuffle_epi32(vCj4, _MM_SHUFFLE(1, 1, 1, 1)), 4);
+  const __m128i ih2 = _mm_blend_epi32(vIdxHiBase, vCj4, 4);
+  const __m128i ih3 = _mm_blend_epi32(vIdxHiBase, _mm_shuffle_epi32(vCj4, _MM_SHUFFLE(3, 3, 3, 3)), 4);
+  const size_t d0k = (size_t)(jOff + 0) * MAX_NZ;
+  const size_t d1k = (size_t)(jOff + 1) * MAX_NZ;
+  const size_t d2k = (size_t)(jOff + 2) * MAX_NZ;
+  const size_t d3k = (size_t)(jOff + 3) * MAX_NZ;
+  geom_detail::storePair8Avx2<StreamStores>(idxRow + d0k, valRow + d0k, _mm256_set_m128i(ih0, il0), _mm256_set_m128(vh0, vl0));
+  geom_detail::storePair8Avx2<StreamStores>(idxRow + d1k, valRow + d1k, _mm256_set_m128i(ih1, il1), _mm256_set_m128(vh1, vl1));
+  geom_detail::storePair8Avx2<StreamStores>(idxRow + d2k, valRow + d2k, _mm256_set_m128i(ih2, il2), _mm256_set_m128(vh2, vl2));
+  geom_detail::storePair8Avx2<StreamStores>(idxRow + d3k, valRow + d3k, _mm256_set_m128i(ih3, il3), _mm256_set_m128(vh3, vl3));
+}
+
 template <bool StreamStores = false>
 __attribute__((target("avx2")))
 inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
                             const float* cbX, const float* cbY, const float* cbZ,
                             const float* caX, const float* caY, const float* caZ,
                             const float* frameMask, const float* cbMask, const float* ri,
-                            const int* colJ, int ci, const float* lower,
+                            const int* colJ, int ci, const float lowerHi[40],
                             int* idxRow, float* valRow) {
   constexpr int MAX_NZ = 8;
   const float cbi0 = cbX[i], cbi1 = cbY[i], cbi2 = cbZ[i];
@@ -5904,17 +6601,24 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
   const __m256 vR0 = _mm256_set1_ps(ri[0]), vR1 = _mm256_set1_ps(ri[1]), vR2 = _mm256_set1_ps(ri[2]);
   const __m256 vR3 = _mm256_set1_ps(ri[3]), vR4 = _mm256_set1_ps(ri[4]), vR5 = _mm256_set1_ps(ri[5]);
   const __m256 vR6 = _mm256_set1_ps(ri[6]), vR7 = _mm256_set1_ps(ri[7]), vR8 = _mm256_set1_ps(ri[8]);
-  alignas(32) float d2A[8], r39A[8], u0A[8], u1A[8], u2A[8], r43A[8];
+  const __m128 vOneF = _mm_set1_ps(1.0f);
+  const __m128i vIdxLoBase = _mm_setr_epi32(0, 39, 40, 41);
+  const __m128i vIdxHiBase = _mm_setr_epi32(42, 43, 0, ci);
+  const __m256 vPair2Val = _mm256_setr_ps(1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+  const __m256i vPair2IdxBase = _mm256_setr_epi32(0, ci, -1, -1, -1, -1, -1, -1);
+  alignas(32) int binA[8];
+  alignas(32) float r39A[8], u0A[8], u1A[8], u2A[8], r43A[8];
   alignas(32) int ti[8];
   alignas(32) float tv[8];
   int tk = 1;
   int j = 0;
   for (; j + 8 <= tokens; j += 8) {
     const __m256 vAsym = _mm256_loadu_ps(asymRow + j);
-    if (_mm256_movemask_ps(_mm256_cmp_ps(vAsym, vZero, _CMP_NEQ_UQ)) == 0) {
+    const int anyAsym = _mm256_movemask_ps(_mm256_cmp_ps(vAsym, vZero, _CMP_NEQ_UQ));
+    if (anyAsym == 0) {
       for (int k = 0; k < 8; ++k) {
         const size_t dst = (size_t)(j + k) * MAX_NZ;
-        const int m = geom_detail::emitPair2Avx2<StreamStores>(idxRow + dst, valRow + dst, colJ[j + k], ci);
+        const int m = geom_detail::emitPair2HoistedAvx2<StreamStores, 0>(idxRow + dst, valRow + dst, colJ[j + k], ci, vPair2IdxBase, vPair2Val);
         if (m > tk) tk = m;
       }
       continue;
@@ -5923,12 +6627,12 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     const __m256 d1 = _mm256_sub_ps(vCbi1, _mm256_loadu_ps(cbY + j));
     const __m256 d2c = _mm256_sub_ps(vCbi2, _mm256_loadu_ps(cbZ + j));
     const __m256 vd2 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vZero, _mm256_mul_ps(d0, d0)), _mm256_mul_ps(d1, d1)), _mm256_mul_ps(d2c, d2c));
+    const __m256i vBin = geom_detail::hf3DistogramBin8Avx2(vd2, lowerHi);
     const __m256 vFr = _mm256_mul_ps(vFmi, _mm256_loadu_ps(frameMask + j));
     const __m256 vR39 = _mm256_mul_ps(vFr, vAsym);
     const __m256 vR43 = _mm256_mul_ps(_mm256_mul_ps(vCbmi, _mm256_loadu_ps(cbMask + j)), vAsym);
-    _mm256_storeu_ps(d2A, vd2);
-    _mm256_storeu_ps(r39A, vR39);
-    _mm256_storeu_ps(r43A, vR43);
+    const int maskR39 = _mm256_movemask_ps(_mm256_cmp_ps(vR39, vZero, _CMP_NEQ_OQ));
+    __m256 vU0 = vZero, vU1 = vZero, vU2 = vZero;
     const bool anyFrame = _mm256_movemask_ps(_mm256_cmp_ps(vR39, vZero, _CMP_NEQ_UQ)) != 0;
     if (anyFrame) {
       const __m256 dx0 = _mm256_sub_ps(_mm256_loadu_ps(caX + j), vCai0);
@@ -5938,9 +6642,40 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
       const __m256 vv1 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vZero, _mm256_mul_ps(vR1, dx0)), _mm256_mul_ps(vR4, dx1)), _mm256_mul_ps(vR7, dx2));
       const __m256 vv2 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vZero, _mm256_mul_ps(vR2, dx0)), _mm256_mul_ps(vR5, dx1)), _mm256_mul_ps(vR8, dx2));
       const __m256 vNorm = _mm256_sqrt_ps(_mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vEps, _mm256_mul_ps(vv0, vv0)), _mm256_mul_ps(vv1, vv1)), _mm256_mul_ps(vv2, vv2)));
-      _mm256_storeu_ps(u0A, _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv0, vNorm), vFr), vAsym));
-      _mm256_storeu_ps(u1A, _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv1, vNorm), vFr), vAsym));
-      _mm256_storeu_ps(u2A, _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv2, vNorm), vFr), vAsym));
+      vU0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv0, vNorm), vFr), vAsym);
+      vU1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv1, vNorm), vFr), vAsym);
+      vU2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv2, vNorm), vFr), vAsym);
+    }
+    // Zero-STLF register-only 8-slot emit for full-8 active pairs (~99% of on-chain pairs).
+    const __m256i vCj = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(colJ + j));
+    if (__builtin_expect(ci >= 0 &&
+        _mm256_movemask_ps(_mm256_cmp_ps(vAsym, vZero, _CMP_NEQ_OQ)) == 0xFF &&
+        maskR39 == 0xFF &&
+        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_or_si256(vBin, vCj))) == 0 &&
+        (_mm256_movemask_ps(_mm256_cmp_ps(vR43, vZero, _CMP_NEQ_OQ)) &
+         _mm256_movemask_ps(_mm256_cmp_ps(vU0, vZero, _CMP_NEQ_OQ)) &
+         _mm256_movemask_ps(_mm256_cmp_ps(vU1, vZero, _CMP_NEQ_OQ)) &
+         _mm256_movemask_ps(_mm256_cmp_ps(vU2, vZero, _CMP_NEQ_OQ))) == 0xFF, 1)) {
+      tk = 8;
+      emitHf3Half4Avx2<StreamStores>(j, _mm256_castsi256_si128(vBin), _mm256_castsi256_si128(vCj),
+          _mm256_castps256_ps128(vAsym), _mm256_castps256_ps128(vR39),
+          _mm256_castps256_ps128(vU0), _mm256_castps256_ps128(vU1),
+          _mm256_castps256_ps128(vU2), _mm256_castps256_ps128(vR43),
+          vOneF, vIdxLoBase, vIdxHiBase, idxRow, valRow);
+      emitHf3Half4Avx2<StreamStores>(j + 4, _mm256_extracti128_si256(vBin, 1), _mm256_extracti128_si256(vCj, 1),
+          _mm256_extractf128_ps(vAsym, 1), _mm256_extractf128_ps(vR39, 1),
+          _mm256_extractf128_ps(vU0, 1), _mm256_extractf128_ps(vU1, 1),
+          _mm256_extractf128_ps(vU2, 1), _mm256_extractf128_ps(vR43, 1),
+          vOneF, vIdxLoBase, vIdxHiBase, idxRow, valRow);
+      continue;
+    }
+    _mm256_store_si256(reinterpret_cast<__m256i*>(binA), vBin);
+    _mm256_store_ps(r39A, vR39);
+    _mm256_store_ps(r43A, vR43);
+    if (anyFrame) {
+      _mm256_store_ps(u0A, vU0);
+      _mm256_store_ps(u1A, vU1);
+      _mm256_store_ps(u2A, vU2);
     }
     for (int k = 0; k < 8; ++k) {
       const size_t dst = (size_t)(j + k) * MAX_NZ;
@@ -5950,17 +6685,7 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
       float* oV = StreamStores ? tv : (valRow + dst);
       int m = 0;
       if (asym != 0.0f) {
-        const float d2 = d2A[k];
-        if (d2 > lower[0] && d2 < 1e8f) {
-          int loB = 0, hiB = 38;
-          while (loB < hiB) {
-            const int mid = (loB + hiB + 1) >> 1;
-            if (lower[mid] < d2) loB = mid;
-            else hiB = mid - 1;
-          }
-          const float hiEdge = loB + 1 < 39 ? lower[loB + 1] : 1e8f;
-          if (d2 > lower[loB] && d2 < hiEdge) { oI[m] = loB; oV[m] = asym; ++m; }
-        }
+        if (binA[k] >= 0) { oI[m] = binA[k]; oV[m] = asym; ++m; }
         if (r39A[k] != 0.0f) {
           oI[m] = 39; oV[m] = r39A[k]; ++m;
           if (u0A[k] != 0.0f) { oI[m] = 40; oV[m] = u0A[k]; ++m; }
@@ -5984,7 +6709,7 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     const float asym = asymRow[j];
     const int cj = colJ[j];
     if (asym == 0.0f) {
-      const int m = geom_detail::emitPair2Avx2<StreamStores>(idxRow + dst, valRow + dst, cj, ci);
+      const int m = geom_detail::emitPair2HoistedAvx2<StreamStores, 0>(idxRow + dst, valRow + dst, cj, ci, vPair2IdxBase, vPair2Val);
       if (m > tk) tk = m;
       continue;
     }
@@ -5994,15 +6719,14 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     const float d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2c = cbi2 - cbZ[j];
     float d2 = 0.0f;
     d2 += d0 * d0; d2 += d1 * d1; d2 += d2c * d2c;
-    if (d2 > lower[0] && d2 < 1e8f) {
+    if (d2 > lowerHi[0] && d2 < 1e8f) {
       int loB = 0, hiB = 38;
       while (loB < hiB) {
         const int mid = (loB + hiB + 1) >> 1;
-        if (lower[mid] < d2) loB = mid;
+        if (lowerHi[mid] < d2) loB = mid;
         else hiB = mid - 1;
       }
-      const float hiEdge = loB + 1 < 39 ? lower[loB + 1] : 1e8f;
-      if (d2 > lower[loB] && d2 < hiEdge) { oI[m] = loB; oV[m] = asym; ++m; }
+      if (d2 > lowerHi[loB] && d2 < lowerHi[loB + 1]) { oI[m] = loB; oV[m] = asym; ++m; }
     }
     const float fr = fmi * frameMask[j];
     const float r39 = fr * asym;
@@ -6127,11 +6851,12 @@ inline void sparseHf3RowsWithSink(const TemplateSlot* t, const std::vector<int>&
       allFinite = false;
     for (int k = 0; k < 9; ++k) if (!std::isfinite(rDst[k])) allFinite = false;
   }
-  float lower[39];
+  float lower[40];
   for (int k = 0; k < 39; ++k) {
     const float e = (float)(3.25 + (50.75 - 3.25) * k / 38.0);
     lower[k] = e * e;
   }
+  lower[39] = 1e8f;
   constexpr int MAX_NZ = 8;
   const bool usePar = pairs >= (size_t)262144;
   sink.alloc(pairs * MAX_NZ, usePar);
