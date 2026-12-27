@@ -1562,7 +1562,7 @@ inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_
       m &= m - 1;
     }
   };
-  for (; p + 256 <= pEnd; p += 256) {
+  for (; pEnd - p >= 256; p += 256) {
     const __m256i q0 = _mm256_or_si256(ccdMatch32Avx2(p, vNl, vSemi, vD), ccdMatch32Avx2(p + 32, vNl, vSemi, vD));
     const __m256i q1 = _mm256_or_si256(ccdMatch32Avx2(p + 64, vNl, vSemi, vD), ccdMatch32Avx2(p + 96, vNl, vSemi, vD));
     const __m256i q2 = _mm256_or_si256(ccdMatch32Avx2(p + 128, vNl, vSemi, vD), ccdMatch32Avx2(p + 160, vNl, vSemi, vD));
