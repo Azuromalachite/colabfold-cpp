@@ -876,11 +876,13 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     if (!run.args.option("affinity").empty() && !lineFlags.count("affinity"))
       l.job.push_back("--affinity=" + run.args.option("affinity"));
     if (run.args.has("fast-affinity") && !lineFlags.count("fast-affinity")) l.job.push_back("--fast-affinity");
-    if (run.args.has("embeddings-only") && p.job.count("embeddings-only") && !lineFlags.count("embeddings-only"))
+    // (a line that loads its embeddings has none to write: the command's export flags are for the others)
+    const bool loads = lineFlags.count("load-pair-embedding") || lineFlags.count("load-single-embedding");
+    if (!loads && run.args.has("embeddings-only") && p.job.count("embeddings-only") && !lineFlags.count("embeddings-only"))
       l.job.push_back("--embeddings-only");
-    if (p.port == "ef2" && run.args.has("save-embeddings") && !lineFlags.count("save-embeddings"))
+    if (!loads && run.args.has("save-embeddings") && p.job.count("save-embeddings") && !lineFlags.count("save-embeddings"))
       l.job.push_back("--save-embeddings");
-    if (!run.args.option("pair-precision").empty() && p.job.count("pair-precision") && !lineFlags.count("pair-precision"))
+    if (!loads && !run.args.option("pair-precision").empty() && p.job.count("pair-precision") && !lineFlags.count("pair-precision"))
       l.job.push_back("--pair-precision=" + run.args.option("pair-precision"));
     l.cif = normalizedJob(l.feat);
     if (l.cif) checkCifJobFlags(l.feat, l.out, p.port);
@@ -1218,10 +1220,9 @@ static int manyFolds(Run& run, const PortSpec& p, const std::vector<std::string>
   // (--affinity and per-job embedding flags are each job's, never a server's: a batch hands the command's to each line - servedBatch)
   if (!run.args.option("batch").empty()) {
     std::set<std::string> jobOnly = {"out", "batch"};
-    for (const char* k : {"affinity", "fast-affinity", "embeddings-only", "pair-precision",
+    for (const char* k : {"affinity", "fast-affinity", "embeddings-only", "save-embeddings", "pair-precision",
                           "load-pair-embedding", "load-single-embedding"})
       if (p.job.count(k)) jobOnly.insert(k);
-    if (p.port == "ef2") jobOnly.insert("save-embeddings");
     return servedBatch(run, p, without(foldArgs, jobOnly), extra, fold, argv0);
   }
   return -1;
