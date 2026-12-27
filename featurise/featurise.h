@@ -618,22 +618,22 @@ inline void accumProfRow(const int8_t* mRow, const uint8_t* dRow, int tileW,
                          uint32_t (*colCnt)[32], uint32_t* delInt, bool useAvx2) noexcept {
   static_assert(RESTYPES == 31, "colCnt[][32] uses slot 31 as out-of-range sink");
   int k = 0;
-  uint32_t* cc = colCnt[0];
-  for (; k + 4 <= tileW; k += 4, cc += 128) {
+  uint32_t (*cc)[32] = colCnt;      // (a column's own 32 counts: never stepped past their end)
+  for (; k + 4 <= tileW; k += 4, cc += 4) {
     const uint8_t b0 = (uint8_t)mRow[k], b1 = (uint8_t)mRow[k + 1],
                   b2 = (uint8_t)mRow[k + 2], b3 = (uint8_t)mRow[k + 3];
     if (((b0 | b1 | b2 | b3) & 0xE0u) == 0u) {
-      ++cc[b0]; ++cc[32u + b1]; ++cc[64u + b2]; ++cc[96u + b3];
+      ++cc[0][b0]; ++cc[1][b1]; ++cc[2][b2]; ++cc[3][b3];
     } else {
-      if (b0 < (unsigned)RESTYPES) ++cc[b0];
-      if (b1 < (unsigned)RESTYPES) ++cc[32u + b1];
-      if (b2 < (unsigned)RESTYPES) ++cc[64u + b2];
-      if (b3 < (unsigned)RESTYPES) ++cc[96u + b3];
+      if (b0 < (unsigned)RESTYPES) ++cc[0][b0];
+      if (b1 < (unsigned)RESTYPES) ++cc[1][b1];
+      if (b2 < (unsigned)RESTYPES) ++cc[2][b2];
+      if (b3 < (unsigned)RESTYPES) ++cc[3][b3];
     }
   }
-  for (; k < tileW; ++k, cc += 32) {
+  for (; k < tileW; ++k, ++cc) {
     const unsigned v = (unsigned)(int)mRow[k];
-    if (v < (unsigned)RESTYPES) ++cc[v];
+    if (v < (unsigned)RESTYPES) ++cc[0][v];
   }
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
   if (useAvx2 && tileW >= 32) { addDelRowAvx2(dRow, tileW, delInt); return; }
