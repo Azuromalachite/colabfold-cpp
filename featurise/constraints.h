@@ -10,6 +10,7 @@
 #include <climits>
 #include <cmath>
 #include <cfloat>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <optional>
