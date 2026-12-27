@@ -2842,6 +2842,9 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
   treePtr[Vertex_s] = TREE_IN_1;
   auto mark = [&](int x, int m) { if (treePtr[x] < m) treePtr[x] = m; };
 
+  // (the search ends when `done` is set, not when the answer is nonzero: a path that uses an edge of capacity 1 twice has
+  // capacity 0, and the search still ends there)
+  bool done = false;
   auto processEdge = [&](int u, int& bU, int v, int iuv, int& n) -> int {
     if (swPtr[u][0] == v && get2ndEdgeVertex(pBNS, swPtr[u]) == u) return 0;
     if (typeTACN) {
@@ -2865,9 +2868,10 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
                && !(typeTACN && bIgnoreVertexNonTACNGroup(pBNS, prim(v), u, SwitchEdge))) {
       n += 1;
       const int w = makeBlossom(pBNS, pBD, u, v, iuv, bU, bV);
-      if (IS_BNS_ERROR(w)) return w;
+      if (IS_BNS_ERROR(w)) { done = true; return w; }
       bU = w;
       if (prim(w) == Vertex_t) {
+        done = true;
         int delta = findPathCap(pBNS, SwitchEdge, Vertex_s, Vertex_t, 10000);
         if (IS_BNS_ERROR(delta)) return delta;
         if (delta) pBNS->bChangeFlow |= bChangeFlow & BNS_EF_CHNG_FLOW;
@@ -2894,7 +2898,7 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
           const int rc = !(v & 1) ? f : (vu.st_edge.cap - f);
           if (rc > 0) {
             const int r = processEdge(u, bU, v, iuv, n);
-            if (r != 0) return r;
+            if (done) return r;
           }
         }
         // neigh >= 1: graph edges
@@ -2911,7 +2915,7 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
           const int v = (iu ^ (2 * e.neighbor12 + 1)) + 2;
           if (bRadSearchPrelim && (v >> 1) > numAtoms) continue;
           const int r = processEdge(u, bU, v, iedge, n);
-          if (r != 0) return r;
+          if (done) return r;
         }
       }
     } else {
@@ -2928,7 +2932,7 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
         if (rc <= 0) continue;
         const int iuv = -(v + 1);
         const int r = processEdge(u, bU, v, iuv, n);
-        if (r != 0) return r;
+        if (done) return r;
       }
     }
     if (bRadSearch && !n) {
