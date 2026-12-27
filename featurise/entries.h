@@ -403,7 +403,8 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
 // (msaSource, msaPaired, bondOrderMatrix, declaredBondMatrix, constraint matrices, gathers, profile, deletionMean,
 // and when !keepStructural: bondMatrix, refCharge, refSpaceUid, refAtomNameChars, tokenIndex) directly into Entries.
 inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bool keepStructural = false,
-                            std::vector<int>* preallocPacked = nullptr, RawWords* prepackedMsa = nullptr) {
+                            std::vector<int>* preallocPacked = nullptr, RawWords* prepackedMsa = nullptr,
+                            RawWords* prepackedSource = nullptr, RawWords* prepackedPaired = nullptr) {
   const std::string p = "batch.";
   e.t(p + "chainLengths", std::move(b.chainLengths));
   e.m(p + "tokens", b.tokens); e.m(p + "dense", b.dense); e.m(p + "subsets", b.subsets);
@@ -489,8 +490,22 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   e.i(p + "features.asymId", b.asymId);
   if (keepStructural) { e.i(p + "features.entityId", b.entityId); e.i(p + "features.symId", b.symId); }
   else { e.i(p + "features.entityId", std::move(b.entityId)); e.i(p + "features.symId", std::move(b.symId)); }
-  if (!b.msaSource.empty()) e.i(p + "msaSource", std::move(b.msaSource));
-  if (!b.msaPaired.empty() && !b.msaPairedBits) e.i(p + "msaPaired", std::move(b.msaPaired));
+  if (prepackedSource) {
+    if (prepackedSource->size() != (size_t)b.sequences * (size_t)b.tokens)
+      throw std::runtime_error("the packed msaSource is not rows x tokens");
+    if (!prepackedSource->empty()) e.iRaw(p + "msaSource", std::move(*prepackedSource));
+  } else if (!b.msaSource.empty()) {
+    e.i(p + "msaSource", std::move(b.msaSource));
+  }
+  if (!b.msaPairedBits) {
+    if (prepackedPaired) {
+      if (prepackedPaired->size() != (size_t)b.sequences * (size_t)b.tokens)
+        throw std::runtime_error("the packed msaPaired is not rows x tokens");
+      if (!prepackedPaired->empty()) e.iRaw(p + "msaPaired", std::move(*prepackedPaired));
+    } else if (!b.msaPaired.empty()) {
+      e.i(p + "msaPaired", std::move(b.msaPaired));
+    }
+  }
   if (b.numMsa > 0) e.m(p + "numMsa", b.numMsa);
 }
 
