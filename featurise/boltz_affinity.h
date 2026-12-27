@@ -146,7 +146,8 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
 // entity_id and sym_id through a crop and renumbers token_index)
 inline void cropBatch(Batch& b, const std::vector<int>& keep, bool paddedKeys, bool qblockKeys) {
   const int T = b.tokens, D = b.dense, N = (int)keep.size();
-  for (auto* v : {&b.contactConditioning, &b.contactThreshold, &b.tokenDistanceRestraint, &b.tokenPairPocketRestraint, &b.contactState})
+  for (auto* v : {&b.contactConditioning, &b.contactThreshold, &b.tokenDistanceRestraint, &b.tokenPairPocketRestraint,
+                  &b.contactState, &b.forcePairs, &b.forcePairThreshold, &b.forcePairGroup, &b.forcePairNegation})
     if (!v->empty()) throw std::runtime_error("cropBatch runs before the constraints are built");
   if (!b.msaSource.empty() || !b.msaPaired.empty()) throw std::runtime_error("cropBatch runs before a family's MSA rows are built");
   if (T < 0 || D < 0) throw std::runtime_error("cropBatch: negative batch dimensions");
