@@ -3439,9 +3439,7 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
   for (size_t k = 0; k < K; ++k) earlyStop[k].v.store(attempts, std::memory_order_relaxed);
   std::atomic<size_t> nextTask{0};
 
-  size_t maxThreads = (size_t)std::thread::hardware_concurrency();
-  if (maxThreads == 0) maxThreads = 1;
-  if (maxThreads > 8) maxThreads = 8;
+  const size_t maxThreads = lf::detail::maxParallelThreads();
   const size_t nWorkers = maxAtoms >= 12 ? std::min<size_t>(maxThreads, totalTasks) : 1;
 
   std::vector<size_t> order(K);

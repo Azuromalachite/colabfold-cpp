@@ -150,6 +150,7 @@ struct FeaturiseOptions {
   // Optional contiguous flat MSA representation from af3MsaFromA3mFlat (bit-identical, avoids 40k+ vector allocs).
   bool useFlatMsa = false;
   FlatMsaRows flatMsa;
+  bool needChiralKeys = true;                     // rf3: false skips unused chiral-centre lookup table
 };
 
 struct Batch {
@@ -613,6 +614,110 @@ inline void packRunClip127Avx2(int* dst, const int8_t* srcM, const uint8_t* srcD
   }
 }
 #endif
+
+#if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
+__attribute__((target("avx2")))
+inline void addDelRowU16Avx2(const uint8_t* dRow, int n, uint16_t* dTile) noexcept {
+  int k = 0;
+  for (; k + 32 <= n; k += 32) {
+    const __m256i v = _mm256_loadu_si256((const __m256i*)(dRow + k));
+    if (_mm256_testz_si256(v, v)) continue;
+    const __m128i lo = _mm256_castsi256_si128(v), hi = _mm256_extracti128_si256(v, 1);
+    _mm256_storeu_si256((__m256i*)(dTile + k), _mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(dTile + k)), _mm256_cvtepu8_epi16(lo)));
+    _mm256_storeu_si256((__m256i*)(dTile + k + 16), _mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(dTile + k + 16)), _mm256_cvtepu8_epi16(hi)));
+  }
+  for (; k < n; ++k) dTile[k] += dRow[k];
+}
+#endif
+
+// Dual-bank uint8_t (255-row chunk) profile + uint16_t deletion accumulation: stays L1D-resident (4 KB)
+// and breaks store-to-load forwarding stalls on conserved MSA columns.
+inline void accumProfBlockDual(const int8_t* mBase, const uint8_t* dBase, size_t stride,
+                               int nRows, int tileW, uint32_t (*colCnt)[32], uint32_t* delInt,
+                               double* delSum, bool useAvx2) noexcept {
+  static_assert(RESTYPES == 31, "tile[][32] uses slot 31 as out-of-range sink");
+  constexpr int kProfTile = 64;
+  constexpr int kRowChunk = 255;
+  int rowsSinceFlush = 0;
+  for (int r0 = 0; r0 < nRows; r0 += kRowChunk) {
+    const int rn = std::min(kRowChunk, nRows - r0);
+    uint8_t tile0[kProfTile][32] = {};
+    uint8_t tile1[kProfTile][32] = {};
+    uint16_t dTile[kProfTile] = {};
+    int r = 0;
+    for (; r + 2 <= rn; r += 2) {
+      const size_t o0 = (size_t)(r0 + r) * stride;
+      const uint8_t* s0 = reinterpret_cast<const uint8_t*>(mBase + o0);
+      const uint8_t* s1 = reinterpret_cast<const uint8_t*>(mBase + o0 + stride);
+      uint8_t (*t0)[32] = tile0;
+      uint8_t (*t1)[32] = tile1;
+      int k = 0;
+      for (; k + 4 <= tileW; k += 4, t0 += 4, t1 += 4) {
+        const uint8_t a0 = s0[k], a1 = s0[k + 1], a2 = s0[k + 2], a3 = s0[k + 3];
+        const uint8_t b0 = s1[k], b1 = s1[k + 1], b2 = s1[k + 2], b3 = s1[k + 3];
+        if (((a0 | a1 | a2 | a3 | b0 | b1 | b2 | b3) & 0xE0u) == 0u) {
+          ++t0[0][a0]; ++t1[0][b0];
+          ++t0[1][a1]; ++t1[1][b1];
+          ++t0[2][a2]; ++t1[2][b2];
+          ++t0[3][a3]; ++t1[3][b3];
+        } else {
+          if (a0 < (unsigned)RESTYPES) ++t0[0][a0];
+          if (b0 < (unsigned)RESTYPES) ++t1[0][b0];
+          if (a1 < (unsigned)RESTYPES) ++t0[1][a1];
+          if (b1 < (unsigned)RESTYPES) ++t1[1][b1];
+          if (a2 < (unsigned)RESTYPES) ++t0[2][a2];
+          if (b2 < (unsigned)RESTYPES) ++t1[2][b2];
+          if (a3 < (unsigned)RESTYPES) ++t0[3][a3];
+          if (b3 < (unsigned)RESTYPES) ++t1[3][b3];
+        }
+      }
+      for (; k < tileW; ++k, ++t0, ++t1) {
+        const uint8_t a = s0[k], b = s1[k];
+        if (a < (unsigned)RESTYPES) ++t0[0][a];
+        if (b < (unsigned)RESTYPES) ++t1[0][b];
+      }
+      const uint8_t* d0 = dBase + o0;
+      const uint8_t* d1 = d0 + stride;
+#if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && tileW >= 32) {
+        addDelRowU16Avx2(d0, tileW, dTile);
+        addDelRowU16Avx2(d1, tileW, dTile);
+      } else
+#else
+      (void)useAvx2;
+#endif
+      {
+        for (int j = 0; j < tileW; ++j) dTile[j] += (uint16_t)d0[j] + (uint16_t)d1[j];
+      }
+    }
+    if (r < rn) {
+      const size_t o0 = (size_t)(r0 + r) * stride;
+      const uint8_t* s0 = reinterpret_cast<const uint8_t*>(mBase + o0);
+      uint8_t (*t0)[32] = tile0;
+      for (int k = 0; k < tileW; ++k, ++t0) {
+        const uint8_t a = s0[k];
+        if (a < (unsigned)RESTYPES) ++t0[0][a];
+      }
+      const uint8_t* d0 = dBase + o0;
+#if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && tileW >= 32) addDelRowU16Avx2(d0, tileW, dTile);
+      else
+#endif
+      {
+        for (int j = 0; j < tileW; ++j) dTile[j] += d0[j];
+      }
+    }
+    for (int k = 0; k < tileW; ++k) {
+      delInt[k] += dTile[k];
+      for (int q = 0; q < RESTYPES; ++q) colCnt[k][q] += (uint32_t)tile0[k][q] + (uint32_t)tile1[k][q];
+    }
+    rowsSinceFlush += rn;
+    if (rowsSinceFlush >= 0x400000) {
+      for (int k = 0; k < tileW; ++k) { delSum[k] += (double)delInt[k]; delInt[k] = 0; }
+      rowsSinceFlush = 0;
+    }
+  }
+}
 
 inline void accumProfRow(const int8_t* mRow, const uint8_t* dRow, int tileW,
                          uint32_t (*colCnt)[32], uint32_t* delInt, bool useAvx2) noexcept {
@@ -1454,8 +1559,18 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   for (auto& g : bondedGroups) if (!g.bonds->empty()) anyBond = true;
   if (anyBond) {
     b.hasBonds = true;
-    b.bondMatrix.assign((size_t)tokens * tokens, 0);
-    b.bondOrderMatrix.assign((size_t)tokens * tokens, 0);
+    const size_t bmCells = (size_t)tokens * (size_t)tokens;
+    if (bmCells >= (size_t)262144) {
+      detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) b.bondMatrix.assign(bmCells, 0);
+          else b.bondOrderMatrix.assign(bmCells, 0);
+        }
+      });
+    } else {
+      b.bondMatrix.assign(bmCells, 0);
+      b.bondOrderMatrix.assign(bmCells, 0);
+    }
     auto set = [&](int i, int j, int order) {
       b.bondMatrix[(size_t)i * tokens + j] = 1;
       b.bondOrderMatrix[(size_t)i * tokens + j] = (float)order;
@@ -1996,15 +2111,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       std::memset(delInt, 0, (size_t)tileW * sizeof(uint32_t));
       std::memset(delSum, 0, (size_t)tileW * sizeof(double));
       if (!useProfileRows) {
-        const int8_t* mBase = b.msa.data();
-        const uint8_t* dBase = b.deletionMatrix.data();
-        for (int row = 0; row < tileMaxDepth; ++row) {
-          const size_t base = (size_t)(unpairedFrom + row) * (size_t)tokens + (size_t)t0;
-          detail::accumProfRow(mBase + base, dBase + base, tileW, colCnt, delInt, profAvx2);
-          if ((row & 0x7FFFFF) == 0x7FFFFF) {
-            for (int k = 0; k < tileW; ++k) { delSum[k] += (double)delInt[k]; delInt[k] = 0; }
-          }
-        }
+        const size_t base0 = (size_t)unpairedFrom * (size_t)tokens + (size_t)t0;
+        detail::accumProfBlockDual(b.msa.data() + base0, b.deletionMatrix.data() + base0, (size_t)tokens,
+                                   tileMaxDepth, tileW, colCnt, delInt, delSum, profAvx2);
         for (int k = 0; k < tileW; ++k) delSum[k] += (double)delInt[k];
       } else if (useFlatProf) {
         const int pRows = o.flatMsa.profileRows, pW = o.flatMsa.profileWidth;
@@ -2015,21 +2124,30 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         if (fastContig) {
           const int col0 = msaColumnOfToken[t0];
           const int limR = std::min(tileMaxDepth, pRows);
-          for (int row = 0; row < limR; ++row) {
-            const size_t rowOff = (size_t)row * (size_t)pW + (size_t)col0;
-            const int8_t* pRow = pMsa + rowOff;
-            const uint8_t* dRow = pDel8 + rowOff;
-            if (!hasOv || !profRowHasOv[(size_t)row]) {
-              detail::accumProfRow(pRow, dRow, tileW, colCnt, delInt, profAvx2);
-              if ((row & 0x7FFFFF) == 0x7FFFFF) {
-                for (int k = 0; k < tileW; ++k) { delSum[k] += (double)delInt[k]; delInt[k] = 0; }
-              }
-            } else {
-              for (int k = 0; k < tileW; ++k) {
-                const int code = pRow[k];
-                if ((unsigned)code < (unsigned)RESTYPES) ++colCnt[k][code];
-                const uint8_t d8 = dRow[k];
-                delSum[k] += d8 < 255 ? (double)d8 : (double)(float)detail::lookupOverflow(ov, rowOff + (size_t)k);
+          if (!hasOv) {
+            detail::accumProfBlockDual(pMsa + col0, pDel8 + col0, (size_t)pW, limR, tileW,
+                                       colCnt, delInt, delSum, profAvx2);
+          } else {
+            int row = 0;
+            while (row < limR) {
+              if (!profRowHasOv[(size_t)row]) {
+                int runEnd = row + 1;
+                while (runEnd < limR && !profRowHasOv[(size_t)runEnd]) ++runEnd;
+                const size_t rowOff = (size_t)row * (size_t)pW + (size_t)col0;
+                detail::accumProfBlockDual(pMsa + rowOff, pDel8 + rowOff, (size_t)pW, runEnd - row, tileW,
+                                           colCnt, delInt, delSum, profAvx2);
+                row = runEnd;
+              } else {
+                const size_t rowOff = (size_t)row * (size_t)pW + (size_t)col0;
+                const int8_t* pRow = pMsa + rowOff;
+                const uint8_t* dRow = pDel8 + rowOff;
+                for (int k = 0; k < tileW; ++k) {
+                  const int code = pRow[k];
+                  if ((unsigned)code < (unsigned)RESTYPES) ++colCnt[k][code];
+                  const uint8_t d8 = dRow[k];
+                  delSum[k] += d8 < 255 ? (double)d8 : (double)(float)detail::lookupOverflow(ov, rowOff + (size_t)k);
+                }
+                ++row;
               }
             }
           }
@@ -2379,10 +2497,26 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   static const char* NAMES[] = { "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET",
                                  "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL", "UNK", "-", "A", "G", "C", "U", "DA", "DG",
                                  "DC", "DT", "N" };
-  std::map<std::pair<int, int>, int> share;
-  for (int t = 0; t < tokens; ++t) share[{ b.asymId[t], b.residueIndex[t] }] += 1;
+  std::vector<uint8_t> sharedTok;
+  const bool needShare = o.chaiConformers || o.protenixConformers || o.ccdIdealConformers ||
+                         o.intellifold2Conformers || o.helixfold3Conformers || o.esmfold2Conformers || o.rawLastConformer;
+  if (needShare) {
+    sharedTok.assign((size_t)tokens, 0);
+    std::vector<std::pair<uint64_t, int>> resTok;
+    resTok.reserve((size_t)tokens);
+    for (int t = 0; t < tokens; ++t) {
+      resTok.push_back({((uint64_t)(uint32_t)b.asymId[t] << 32) | (uint32_t)b.residueIndex[t], t});
+    }
+    std::sort(resTok.begin(), resTok.end());
+    for (size_t p = 0; p < resTok.size();) {
+      size_t q = p + 1;
+      while (q < resTok.size() && resTok[q].first == resTok[p].first) ++q;
+      if (q - p > 1) for (size_t u = p; u < q; ++u) sharedTok[(size_t)resTok[u].second] = 1;
+      p = q;
+    }
+  }
   auto overrideConformer = [&](int t, const std::vector<RawConformer>& table) {
-    if (share[{ b.asymId[t], b.residueIndex[t] }] > 1) return;
+    if (!sharedTok.empty() && sharedTok[(size_t)t]) return;
     if (b.aatype[t] < 0 || b.aatype[t] > 30) return;
     // Skip modified polymer residues, atomised ligands (including single-atom ions/water whose atom
     // name matches an UNK backbone atom), and userCCD-overridden components.
@@ -2416,7 +2550,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   if (o.ccdIdealConformers) {
     std::map<std::string, Component> entries;
     for (int t = 0; t < tokens; ++t) {
-      if (keepOwnConformer[t] || share[{ b.asymId[t], b.residueIndex[t] }] > 1 || b.aatype[t] < 0 || b.aatype[t] > 30) continue;
+      if (keepOwnConformer[t] || (!sharedTok.empty() && sharedTok[(size_t)t]) || b.aatype[t] < 0 || b.aatype[t] > 30) continue;
       const std::string code = NAMES[b.aatype[t]];
       if (!standardComponentTexts().count(code)) continue;     // (UNK, N, DN, the gap: no entry, the shared conformer kept)
       auto it = entries.find(code);
@@ -2476,7 +2610,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         const RawConformerSet* sets = nullptr;
         for (auto& e : boltz2ConformerSets()) if (std::string(e.residue) == NAMES[b.aatype[t]]) sets = &e;
         std::pair<int, int> key{ b.asymId[t], b.residueIndex[t] };
-        if (!sets || share[key] > 1) continue;
+        if (!sets || (!sharedTok.empty() && sharedTok[(size_t)t])) continue;
         if (!drawn.count(key)) drawn[key] = std::min((int)sets->sets.size() - 1, (int)std::floor(uniform() * (double)sets->sets.size()));
         overrideConformer(t, std::vector<RawConformer>{ { sets->residue, sets->sets[drawn[key]] } });
       }
@@ -2491,22 +2625,46 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
 
 
   if (o.centreRefConformers) {
-    std::map<int, std::array<double, 4>> sums;
-    std::vector<int> order;
-    for (int slot = 0; slot < tokens * DENSE; ++slot) {
+    const int nSlots = tokens * DENSE;
+    int maxUid = -1;
+    bool denseUid = true;
+    for (int slot = 0; slot < nSlots; ++slot) {
       if (b.refMask[slot] == 0) continue;
-      int uid = b.refSpaceUid[slot];
-      auto& e = sums[uid];
-      e[0] += b.refPos[slot * 3]; e[1] += b.refPos[slot * 3 + 1]; e[2] += b.refPos[slot * 3 + 2]; e[3] += 1;
+      const int uid = b.refSpaceUid[slot];
+      if (uid < 0 || uid > nSlots) { denseUid = false; break; }
+      if (uid > maxUid) maxUid = uid;
     }
-    for (int slot = 0; slot < tokens * DENSE; ++slot) {
-      if (b.refMask[slot] == 0 || (rawLastAny && b.refSpaceUid[slot] == rawLast)) continue;
-      auto it = sums.find(b.refSpaceUid[slot]);
-      if (it == sums.end() || it->second[3] == 0) continue;
-      auto& e = it->second;
-      b.refPos[slot * 3] = (float)((double)b.refPos[slot * 3] - e[0] / e[3]);
-      b.refPos[slot * 3 + 1] = (float)((double)b.refPos[slot * 3 + 1] - e[1] / e[3]);
-      b.refPos[slot * 3 + 2] = (float)((double)b.refPos[slot * 3 + 2] - e[2] / e[3]);
+    if (denseUid && maxUid >= 0) {
+      std::vector<std::array<double, 4>> sums((size_t)maxUid + 1, {0.0, 0.0, 0.0, 0.0});
+      for (int slot = 0; slot < nSlots; ++slot) {
+        if (b.refMask[slot] == 0) continue;
+        auto& e = sums[(size_t)b.refSpaceUid[slot]];
+        e[0] += b.refPos[slot * 3]; e[1] += b.refPos[slot * 3 + 1]; e[2] += b.refPos[slot * 3 + 2]; e[3] += 1;
+      }
+      for (int slot = 0; slot < nSlots; ++slot) {
+        if (b.refMask[slot] == 0 || (rawLastAny && b.refSpaceUid[slot] == rawLast)) continue;
+        const auto& e = sums[(size_t)b.refSpaceUid[slot]];
+        if (e[3] == 0) continue;
+        b.refPos[slot * 3] = (float)((double)b.refPos[slot * 3] - e[0] / e[3]);
+        b.refPos[slot * 3 + 1] = (float)((double)b.refPos[slot * 3 + 1] - e[1] / e[3]);
+        b.refPos[slot * 3 + 2] = (float)((double)b.refPos[slot * 3 + 2] - e[2] / e[3]);
+      }
+    } else if (!denseUid) {
+      std::map<int, std::array<double, 4>> sums;
+      for (int slot = 0; slot < nSlots; ++slot) {
+        if (b.refMask[slot] == 0) continue;
+        auto& e = sums[b.refSpaceUid[slot]];
+        e[0] += b.refPos[slot * 3]; e[1] += b.refPos[slot * 3 + 1]; e[2] += b.refPos[slot * 3 + 2]; e[3] += 1;
+      }
+      for (int slot = 0; slot < nSlots; ++slot) {
+        if (b.refMask[slot] == 0 || (rawLastAny && b.refSpaceUid[slot] == rawLast)) continue;
+        auto it = sums.find(b.refSpaceUid[slot]);
+        if (it == sums.end() || it->second[3] == 0) continue;
+        auto& e = it->second;
+        b.refPos[slot * 3] = (float)((double)b.refPos[slot * 3] - e[0] / e[3]);
+        b.refPos[slot * 3 + 1] = (float)((double)b.refPos[slot * 3 + 1] - e[1] / e[3]);
+        b.refPos[slot * 3 + 2] = (float)((double)b.refPos[slot * 3 + 2] - e[2] / e[3]);
+      }
     }
   }
 
@@ -2626,28 +2784,39 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   for (int r : chainOfResidue) b.chainOfResidue.push_back((float)r);
   // rf3's chiral centres: every CCD stereocentre, each residue's keys in token order as dense slots, a key naming an atom
   // the fold does not place dropped; the signs are the conformer's (af3_extras.h addChiralCentres; featurise.js)
-  {
-    auto slotOf = [&](int token) {
-      std::map<std::string, int> map;
-      for (int slot = 0; slot < DENSE; ++slot) {
-        const int flat = token * DENSE + slot;
-        if (b.refMask[flat] == 0) continue;
-        std::string name;
-        for (int c = 0; c < 4; ++c) { int v = b.refAtomNameChars[flat * 4 + c]; if (v >= 0 && v < 64) name += (char)(v + 32); }
-        while (!name.empty() && name.back() == ' ') name.pop_back();
-        while (!name.empty() && name.front() == ' ') name.erase(name.begin());
-        map[name] = flat;
-      }
-      return map;
+  if (o.needChiralKeys) {
+    auto packExact4 = [](const char* s, size_t len) noexcept -> uint64_t {
+      if (len > 4) return ~uint64_t(0);
+      uint64_t key = (uint64_t)len << 32;
+      for (size_t k = 0; k < len; ++k) key |= (uint64_t)(uint8_t)s[k] << (k * 8);
+      return key;
     };
+    auto packTrimmed4 = [&](const char* s, size_t len) noexcept -> uint64_t {
+      size_t a = 0, z = len;
+      while (a < z && s[a] == ' ') ++a;
+      while (z > a && s[z - 1] == ' ') --z;
+      return packExact4(s + a, z - a);
+    };
+    std::vector<int> firstTokOfRes(residues.size(), -1);
+    for (int t = 0; t < tokens; ++t) {
+      const int r = b.residueOfToken[t];
+      if (r >= 0 && r < (int)firstTokOfRes.size() && firstTokOfRes[(size_t)r] < 0) firstTokOfRes[(size_t)r] = t;
+    }
+    std::vector<const ModifiedSpan*> modSpanOfRes(residues.size(), nullptr);
+    for (const auto& sp : b.modifiedSpans) {
+      if (sp.residue >= 0 && sp.residue < (int)modSpanOfRes.size() && !modSpanOfRes[(size_t)sp.residue])
+        modSpanOfRes[(size_t)sp.residue] = &sp;
+    }
     auto emit = [&](const std::array<std::string, 4>& names, const std::map<std::string, int>& where) {
       std::array<int, 4> flats{};
       for (int k = 0; k < 4; ++k) { auto it = where.find(names[k]); if (it == where.end()) return; flats[k] = it->second; }
       b.chiralKeys.insert(b.chiralKeys.end(), flats.begin(), flats.end());
     };
+    const auto& chiralTbl = chiralKeyTable();
+    std::vector<uint64_t> slotKeys((size_t)std::max(0, DENSE));
+    std::vector<int> slotFlats((size_t)std::max(0, DENSE));
     for (int r = 0; r < (int)residues.size(); ++r) {
-      const ModifiedSpan* span = nullptr;
-      for (auto& sp : b.modifiedSpans) if (sp.residue == r) { span = &sp; break; }
+      const ModifiedSpan* span = modSpanOfRes[(size_t)r];
       if (span) {
         if (span->oneToken || !residues[r].modified) continue;
         std::map<std::string, int> where;
@@ -2656,8 +2825,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         // (a standard residue rf3 atomised for its ligand bond keeps its own table: the built-in standard components
         // carry no stereo column - featurise.js)
         if (whole.standard) {
-          auto st = chiralKeyTable().find(whole.code);
-          if (st != chiralKeyTable().end()) for (auto& key : st->second) emit({key[0], key[1], key[2], key[3]}, where);
+          auto st = chiralTbl.find(whole.code);
+          if (st != chiralTbl.end()) for (auto& key : st->second) emit({key[0], key[1], key[2], key[3]}, where);
           continue;
         }
         const std::vector<char> centres = !whole.graph.fromCcd ? std::vector<char>()
@@ -2666,15 +2835,40 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           emit({whole.atoms[key[0]].name, whole.atoms[key[1]].name, whole.atoms[key[2]].name, whole.atoms[key[3]].name}, where);
         continue;
       }
-      int token = -1;
-      for (int t = 0; t < tokens; ++t) if (b.residueOfToken[t] == r) { token = t; break; }
+      const int token = firstTokOfRes[(size_t)r];
       if (token < 0) continue;
       std::string code = standardCode(residues[r].kind, residues[r].code);
       if (code.empty()) code = residues[r].kind == "protein" ? "UNK" : residues[r].kind == "dna" ? "DN" : "N";
-      auto it = chiralKeyTable().find(code);
-      if (it == chiralKeyTable().end()) continue;
-      auto where = slotOf(token);
-      for (auto& key : it->second) emit({key[0], key[1], key[2], key[3]}, where);
+      auto it = chiralTbl.find(code);
+      if (it == chiralTbl.end()) continue;
+      int nValid = 0;
+      for (int slot = 0; slot < DENSE; ++slot) {
+        const int flat = token * DENSE + slot;
+        if (b.refMask[flat] == 0) continue;
+        char raw[4];
+        int len = 0;
+        for (int c = 0; c < 4; ++c) {
+          const int v = b.refAtomNameChars[flat * 4 + c];
+          if (v >= 0 && v < 64) raw[len++] = (char)(v + 32);
+        }
+        slotKeys[nValid] = packTrimmed4(raw, (size_t)len);
+        slotFlats[nValid] = flat;
+        ++nValid;
+      }
+      for (const auto& key : it->second) {
+        int flats[4];
+        bool ok = true;
+        for (int k = 0; k < 4; ++k) {
+          const uint64_t target = packExact4(key[k], std::strlen(key[k]));
+          int found = -1;
+          for (int j = nValid - 1; j >= 0; --j) {
+            if (slotKeys[j] == target) { found = slotFlats[j]; break; }
+          }
+          if (found < 0) { ok = false; break; }
+          flats[k] = found;
+        }
+        if (ok) b.chiralKeys.insert(b.chiralKeys.end(), flats, flats + 4);
+      }
     }
     for (size_t k = 0; k < ligands.size(); ++k) {
       if (freeResidue(k)) continue;

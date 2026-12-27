@@ -6,8 +6,10 @@
 #include <map>
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -48,6 +50,10 @@
 #include <emmintrin.h>
 #endif
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#include <unistd.h>
+#endif
 #include "ccd.h"
 #include "tables.h"
 
@@ -498,12 +504,198 @@ struct ArenaStringSet {
   }
 };
 
+inline std::atomic<bool>& poolForkedFlag() noexcept {
+  static std::atomic<bool> flag{false};
+  return flag;
+}
+#if defined(__unix__) || defined(__APPLE__)
+inline void poolChildAtFork() noexcept {
+  poolForkedFlag().store(true, std::memory_order_relaxed);
+}
+#endif
+
+// Persistent lazy worker pool for detail::parallelFor: avoids per-call OS thread clone/join churn,
+// prevents nested parallelFor oversubscription/deadlock, and stays fork- and exception-safe.
+class ParallelPool {
+ public:
+  static ParallelPool& instance() {
+    static ParallelPool p;
+    return p;
+  }
+  static bool& inWorker() noexcept {
+    thread_local bool flag = false;
+    return flag;
+  }
+
+  template <class Fn>
+  bool tryRun(size_t n, size_t threads, Fn& fn) {
+    if (inWorker() || poolForkedFlag().load(std::memory_order_relaxed)) return false;
+    if (busy_.exchange(true, std::memory_order_acquire)) return false;
+    struct BusyGuard {
+      std::atomic<bool>& b;
+      ~BusyGuard() noexcept { b.store(false, std::memory_order_release); }
+    } busyGuard{busy_};
+
+    const size_t needWorkers = threads - 1;
+    ensureWorkers(needWorkers);
+    const size_t availWorkers = workers_.size();
+    if (availWorkers == 0) return false;
+    const size_t activeThreads = std::min(threads, availWorkers + 1);
+    const size_t chunk = (n + activeThreads - 1) / activeThreads;
+    size_t activeWorkers = 0;
+    for (size_t t = 1; t < activeThreads; ++t) {
+      if (t * chunk < n) ++activeWorkers;
+    }
+    if (activeWorkers == 0) {
+      fn(size_t(0), n, size_t(0));
+      return true;
+    }
+
+    auto thunk = [](void* ctx, size_t lo, size_t hi, size_t tid) {
+      (*static_cast<Fn*>(ctx))(lo, hi, tid);
+    };
+    std::exception_ptr err;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      taskFn_ = thunk;
+      taskCtx_ = &fn;
+      taskN_ = n;
+      taskChunk_ = chunk;
+      taskActiveWorkers_ = activeWorkers;
+      taskErr_ = &err;
+      remaining_.store(activeWorkers, std::memory_order_release);
+      ++gen_;
+    }
+    cv_.notify_all();
+
+    auto waitAll = [&]() noexcept {
+      for (int spin = 0; spin < 64; ++spin) {
+        if (remaining_.load(std::memory_order_acquire) == 0) return;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__) && (LF_MSA_X86_AVX2 || LF_MSA_SSE2)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+      }
+      if (remaining_.load(std::memory_order_acquire) == 0) return;
+      std::unique_lock<std::mutex> dlk(doneMu_);
+      doneCv_.wait(dlk, [&] { return remaining_.load(std::memory_order_acquire) == 0; });
+    };
+    struct WaitGuard {
+      decltype(waitAll)& w;
+      ~WaitGuard() noexcept { w(); }
+    } waitGuard{waitAll};
+
+    try {
+      fn(size_t(0), std::min(n, chunk), size_t(0));
+    } catch (...) {
+      std::lock_guard<std::mutex> elk(errMu_);
+      if (!err) err = std::current_exception();
+    }
+    waitAll();
+    if (err) std::rethrow_exception(err);
+    return true;
+  }
+
+ private:
+  ParallelPool() {
+    workers_.reserve(7);
+#if defined(__unix__) || defined(__APPLE__)
+    ownerPid_ = ::getpid();
+    ::pthread_atfork(nullptr, nullptr, poolChildAtFork);
+#endif
+  }
+  ~ParallelPool() {
+#if defined(__unix__) || defined(__APPLE__)
+    if (poolForkedFlag().load(std::memory_order_relaxed) || ::getpid() != ownerPid_) return;
+#endif
+    if (workers_.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+      ++gen_;
+    }
+    cv_.notify_all();
+    for (auto& w : workers_) if (w.joinable()) w.join();
+  }
+  ParallelPool(const ParallelPool&) = delete;
+  ParallelPool& operator=(const ParallelPool&) = delete;
+
+  void ensureWorkers(size_t need) {
+    if (workers_.size() >= need) return;
+    const uint64_t initGen = gen_;  // busy_ is held, so gen_ is quiescent here.
+    try {
+      while (workers_.size() < need) {
+        const size_t wid = workers_.size() + 1;
+        workers_.emplace_back([this, wid, initGen] { workerLoop(wid, initGen); });
+      }
+    } catch (const std::system_error&) {}
+  }
+
+  void workerLoop(size_t wid, uint64_t myGen) noexcept {
+    inWorker() = true;
+    for (;;) {
+      void (*fn)(void*, size_t, size_t, size_t) = nullptr;
+      void* ctx = nullptr;
+      size_t n = 0, chunk = 0;
+      bool active = false;
+      std::exception_ptr* errPtr = nullptr;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return gen_ != myGen; });
+        if (stop_) return;
+        myGen = gen_;
+        if (wid <= taskActiveWorkers_) {
+          active = true;
+          fn = taskFn_;
+          ctx = taskCtx_;
+          n = taskN_;
+          chunk = taskChunk_;
+          errPtr = taskErr_;
+        }
+      }
+      if (active) {
+        const size_t lo = wid * chunk;
+        const size_t hi = std::min(n, lo + chunk);
+        if (lo < hi) {
+          try {
+            fn(ctx, lo, hi, wid);
+          } catch (...) {
+            std::lock_guard<std::mutex> elk(errMu_);
+            if (!*errPtr) *errPtr = std::current_exception();
+          }
+        }
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          std::lock_guard<std::mutex> dlk(doneMu_);
+          doneCv_.notify_one();
+        }
+      }
+    }
+  }
+
+  std::atomic<bool> busy_{false};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::mutex doneMu_;
+  std::condition_variable doneCv_;
+  std::mutex errMu_;
+  uint64_t gen_ = 0;
+  bool stop_ = false;
+  void (*taskFn_)(void*, size_t, size_t, size_t) = nullptr;
+  void* taskCtx_ = nullptr;
+  size_t taskN_ = 0, taskChunk_ = 0, taskActiveWorkers_ = 0;
+  std::exception_ptr* taskErr_ = nullptr;
+  std::atomic<size_t> remaining_{0};
+  std::vector<std::thread> workers_;
+#if defined(__unix__) || defined(__APPLE__)
+  pid_t ownerPid_ = 0;
+#endif
+};
+
 template <class Fn>
 inline void parallelFor(size_t n, size_t minPerThread, Fn&& fn) {
   if (n == 0) return;
-  size_t maxThreads = (size_t)std::thread::hardware_concurrency();
-  if (maxThreads == 0) maxThreads = 1;
-  if (maxThreads > 8) maxThreads = 8;
+  const size_t maxThreads = maxParallelThreads();
   size_t threads = n / std::max<size_t>(1, minPerThread);
   if (threads < 1) threads = 1;
   if (threads > maxThreads) threads = maxThreads;
@@ -511,36 +703,9 @@ inline void parallelFor(size_t n, size_t minPerThread, Fn&& fn) {
     fn(size_t(0), n, size_t(0));
     return;
   }
-  std::mutex errMu;
-  std::exception_ptr err;
-  std::vector<std::thread> pool;
-  pool.reserve(threads - 1);
-  struct JoinGuard {
-    std::vector<std::thread>& p;
-    ~JoinGuard() { for (auto& th : p) if (th.joinable()) th.join(); }
-  } guard{pool};
-  const size_t chunk = (n + threads - 1) / threads;
-  for (size_t t = 1; t < threads; ++t) {
-    const size_t lo = t * chunk;
-    if (lo >= n) break;
-    const size_t hi = std::min(n, lo + chunk);
-    pool.emplace_back([&, lo, hi, t]() {
-      try {
-        fn(lo, hi, t);
-      } catch (...) {
-        std::lock_guard<std::mutex> lk(errMu);
-        if (!err) err = std::current_exception();
-      }
-    });
+  if (!ParallelPool::instance().tryRun(n, threads, fn)) {
+    fn(size_t(0), n, size_t(0));
   }
-  try {
-    fn(size_t(0), std::min(n, chunk), size_t(0));
-  } catch (...) {
-    std::lock_guard<std::mutex> lk(errMu);
-    if (!err) err = std::current_exception();
-  }
-  for (auto& th : pool) if (th.joinable()) th.join();
-  if (err) std::rethrow_exception(err);
 }
 
 // Fast zero-copy raw A3M record index (no sequences/deletions allocated; single-line unchanged records reference `src`).
@@ -678,7 +843,7 @@ struct FlatA3m {
 };
 
 #if LF_MSA_X86_AVX2
-template <bool AnyLetter, bool ForbidDash>
+template <bool AnyLetter, bool ForbidDash, bool NeedAmbig = true>
 __attribute__((target("avx2")))
 inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut, bool& hasAmbigOut) noexcept {
   const __m256i vLoA = _mm256_set1_epi8('A' - 1);
@@ -705,10 +870,17 @@ inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut,
       if (_mm256_movemask_epi8(isDash) != 0) return false;
     }
     const __m256i isAligned = _mm256_or_si256(isUp, isDash);
+    if constexpr (AnyLetter || !NeedAmbig) {
+      if (_mm256_movemask_epi8(isAligned) == -1) {
+        aligned += 32;
+        p += 32;
+        continue;
+      }
+    }
     const __m256i isLower = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
     const __m256i isValid = _mm256_or_si256(_mm256_or_si256(isAligned, isLower), _mm256_cmpeq_epi8(v, vDot));
     if (_mm256_movemask_epi8(isValid) != -1) return false;
-    if constexpr (!AnyLetter) {
+    if constexpr (!AnyLetter && NeedAmbig) {
       const __m256i idx = _mm256_sub_epi8(v, vA);
       const __m256i isHi = _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(15));
       const __m256i aLo = _mm256_shuffle_epi8(vAmbLo, idx);
@@ -719,7 +891,7 @@ inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut,
     p += 32;
   }
   const auto& lut = AnyLetter ? RAW_SCAN_ANY_LUT : RAW_SCAN_PROT_LUT;
-  uint8_t flags = (!AnyLetter && _mm256_movemask_epi8(ambAcc) != 0) ? 0x02u : 0x00u;
+  uint8_t flags = (!AnyLetter && NeedAmbig && _mm256_movemask_epi8(ambAcc) != 0) ? 0x02u : 0x00u;
   while (p + 4 <= pe) {
     const uint8_t b0 = lut[(unsigned char)p[0]];
     const uint8_t b1 = lut[(unsigned char)p[1]];
@@ -743,17 +915,22 @@ inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut,
 
 // Insertion-tolerant A3M line validator + aligned-column counter (zero branches on lowercase insertions or dots).
 inline bool scanRawLineStats(const char* p, const char* pe, bool anyLetter, bool forbidDash,
-                             int& alignedOut, bool& hasAmbigOut) noexcept {
+                             int& alignedOut, bool& hasAmbigOut, bool needAmbig = true) noexcept {
 #if LF_MSA_X86_AVX2
   if (pe - p >= 32 && msaHasAvx2()) {
     if (anyLetter) {
-      return forbidDash ? scanRawLineStatsAvx2<true, true>(p, pe, alignedOut, hasAmbigOut)
-                        : scanRawLineStatsAvx2<true, false>(p, pe, alignedOut, hasAmbigOut);
+      return forbidDash ? scanRawLineStatsAvx2<true, true, false>(p, pe, alignedOut, hasAmbigOut)
+                        : scanRawLineStatsAvx2<true, false, false>(p, pe, alignedOut, hasAmbigOut);
+    } else if (!needAmbig) {
+      return forbidDash ? scanRawLineStatsAvx2<false, true, false>(p, pe, alignedOut, hasAmbigOut)
+                        : scanRawLineStatsAvx2<false, false, false>(p, pe, alignedOut, hasAmbigOut);
     } else {
-      return forbidDash ? scanRawLineStatsAvx2<false, true>(p, pe, alignedOut, hasAmbigOut)
-                        : scanRawLineStatsAvx2<false, false>(p, pe, alignedOut, hasAmbigOut);
+      return forbidDash ? scanRawLineStatsAvx2<false, true, true>(p, pe, alignedOut, hasAmbigOut)
+                        : scanRawLineStatsAvx2<false, false, true>(p, pe, alignedOut, hasAmbigOut);
     }
   }
+#else
+  (void)needAmbig;
 #endif
   const auto& lut = anyLetter ? RAW_SCAN_ANY_LUT : RAW_SCAN_PROT_LUT;
   int aligned = 0;
@@ -1237,8 +1414,7 @@ inline bool tryParseA3mRaw(const std::string& text, bool anyLetter, RawA3m& out,
   if (!found0) return false;
 
   const size_t remBytes = total - row0HdrStart;
-  size_t maxT = (size_t)std::thread::hardware_concurrency();
-  if (maxT == 0) maxT = 1;
+  size_t maxT = maxParallelThreads();
   if (maxT > threads) maxT = threads;
   if (maxT <= 1 || remBytes < (size_t)512 * 1024) {
     out.recs.reserve(total / 256 + 16);
@@ -1478,8 +1654,7 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
 
   // Parallel chunked parsing split on FASTA header lines.
   // Two-pass zero-double-copy: Pass 1 indexes record spans per chunk; Pass 2 decodes directly into pre-allocated final buffers.
-  size_t maxT = (size_t)std::thread::hardware_concurrency();
-  if (maxT == 0) maxT = 1;
+  size_t maxT = maxParallelThreads();
   if (maxT > threads) maxT = threads;
   std::vector<size_t> splits;
   splitFastaChunks(data, row0End, total, maxT, (size_t)256 * 1024, splits);
@@ -1583,9 +1758,7 @@ inline bool buildMergedFlatA3m(const std::vector<const std::string*>& texts,
   for (size_t c = 0; c < nChains; ++c) {
     if (texts[c] && !texts[c]->empty()) totalBytes += texts[c]->size();
   }
-  size_t maxT = (size_t)std::thread::hardware_concurrency();
-  if (maxT == 0) maxT = 1;
-  if (maxT > 8) maxT = 8;
+  size_t maxT = maxParallelThreads();
 
   struct IndexJob { size_t chain, chunk; };
   std::vector<IndexJob> idxJobs;
@@ -2217,7 +2390,7 @@ inline bool a3mQueryMatches(const std::string& text, const std::string& query, b
         if (!inRec) return false;
         int lineAligned = 0;
         bool lineAmbig = false;
-        if (!detail::scanRawLineStats(data + s, data + e, anyLetter, false, lineAligned, lineAmbig)) return false;
+        if (!detail::scanRawLineStats(data + s, data + e, anyLetter, false, lineAligned, lineAmbig, false)) return false;
         curRawLen += (e - s);
         curAlignedLen += (size_t)lineAligned;
       }
@@ -2225,9 +2398,7 @@ inline bool a3mQueryMatches(const std::string& text, const std::string& query, b
     };
 
     const size_t remBytes = totalSize - row0End;
-    size_t maxT = (size_t)std::thread::hardware_concurrency();
-    if (maxT == 0) maxT = 1;
-    if (maxT > 8) maxT = 8;
+    const size_t maxT = detail::ParallelPool::inWorker() ? size_t(1) : detail::maxParallelThreads();
     if (remBytes >= (size_t)512 * 1024 && maxT > 1) {
       std::vector<size_t> splits;
       detail::splitFastaChunks(data, row0End, totalSize, maxT, (size_t)256 * 1024, splits);

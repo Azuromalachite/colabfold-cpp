@@ -32,6 +32,9 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <vector>
 
 #ifndef LF_CCD_AVX2
@@ -1165,6 +1168,79 @@ inline std::string ccdCode(const std::string& code) {
   if (!ok) throw std::runtime_error(code + " is not a CCD code: expected 1-5 letters or digits");
   return u;
 }
+namespace detail {
+
+// Effective parallel worker cap (<= 8): cached once per process so hot paths never re-open
+// /sys/devices/system/cpu/online, and bounded by Linux CPU affinity (taskset / cgroups).
+inline size_t maxParallelThreads() noexcept {
+  static const size_t cached = []() noexcept -> size_t {
+    size_t n = 0;
+#if defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (::sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+      const int cnt = CPU_COUNT(&mask);
+      if (cnt > 0) n = (size_t)cnt;
+    }
+#endif
+    if (n == 0) n = (size_t)std::thread::hardware_concurrency();
+    if (n == 0) n = 1;
+    if (n > 8) n = 8;
+    return n;
+  }();
+  return cached;
+}
+
+// Move-only RAII read-only mmap helper for large regular files (falls back cleanly to readFile when unavailable).
+class MappedReadFile {
+ public:
+  MappedReadFile() noexcept = default;
+  ~MappedReadFile() noexcept { reset(); }
+  MappedReadFile(const MappedReadFile&) = delete;
+  MappedReadFile& operator=(const MappedReadFile&) = delete;
+  MappedReadFile(MappedReadFile&& o) noexcept : ptr_(o.ptr_), len_(o.len_) { o.ptr_ = nullptr; o.len_ = 0; }
+  MappedReadFile& operator=(MappedReadFile&& o) noexcept {
+    if (this != &o) { reset(); ptr_ = o.ptr_; len_ = o.len_; o.ptr_ = nullptr; o.len_ = 0; }
+    return *this;
+  }
+  bool open(const std::string& path, size_t minBytes = 65536) noexcept {
+    reset();
+#ifndef _WIN32
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)minBytes) {
+      ::close(fd);
+      return false;
+    }
+    const size_t sz = (size_t)st.st_size;
+    void* p = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (p == MAP_FAILED) return false;
+    ptr_ = p;
+    len_ = sz;
+    return true;
+#else
+    (void)path; (void)minBytes;
+    return false;
+#endif
+  }
+  void reset() noexcept {
+#ifndef _WIN32
+    if (ptr_) { ::munmap(ptr_, len_); ptr_ = nullptr; len_ = 0; }
+#endif
+  }
+  std::string_view view() const noexcept { return {static_cast<const char*>(ptr_), len_}; }
+  size_t size() const noexcept { return len_; }
+  bool mapped() const noexcept { return ptr_ != nullptr; }
+
+ private:
+  void* ptr_ = nullptr;
+  size_t len_ = 0;
+};
+
+}  // namespace detail
+
 inline std::string readFile(const std::string& path) {
   FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) throw std::runtime_error("cannot read " + path);
@@ -1685,7 +1761,7 @@ inline CcdBlockIndex ccdIndexBuffer(const char* data, size_t size,
   if (forceThreads > 0) {
     nThreads = std::min(forceThreads, size);
   } else if (size >= (2u << 20)) {
-    const size_t hw = std::max<size_t>(1, (size_t)std::thread::hardware_concurrency());
+    const size_t hw = maxParallelThreads();
     nThreads = std::min<size_t>(hw, std::min<size_t>(8, size / (1u << 20)));
   }
   if (nThreads < 1) nThreads = 1;

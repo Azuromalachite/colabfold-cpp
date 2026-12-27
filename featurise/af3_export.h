@@ -1226,14 +1226,20 @@ inline Af3Export exportAf3(const Args& args) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
     const std::string jobPath = args.option("job");
     {
-      std::string text = readFile(jobPath);
-      try { jobDoc = parseJson(text); }
-      catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+      detail::MappedReadFile mapped;
+      if (mapped.open(jobPath)) {
+        try { jobDoc = parseJson(mapped.view()); }
+        catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+      } else {
+        std::string text = readFile(jobPath);
+        try { jobDoc = parseJson(text); }
+        catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+      }
     }
     const std::string slots = args.option("template-slots");
     const std::filesystem::path jp(jobPath);
     const std::string jobDir = jp.has_parent_path() ? jp.parent_path().string() : ".";
-    Job job = jobFromJson(*jobDoc, &jobTemplates, slots.empty() ? 4 : (size_t)std::max(4, std::atoi(slots.c_str())), jobDir);
+    Job job = jobFromJson(*jobDoc, &jobTemplates, slots.empty() ? 4 : (size_t)std::max(4, std::atoi(slots.c_str())), jobDir, true);
     // every modelSeed, where the page folds the first: af3 runs each (--seeds)
     std::vector<double> seeds;
     {
@@ -1990,6 +1996,7 @@ inline Af3Export exportAf3(const Args& args) {
     o.hasUnpairedFrom = true; o.unpairedFrom = 0;
   }
   o.symmetriseBonds = D.symmetriseBonds; o.centreRefConformers = D.centreRefConformers;
+  o.needChiralKeys = D.chiralCentres;
   o.annotated = annotated;
   o.topologyCovalentBonds = topologyCovalentBonds;
   o.topologySingleBonds = topologySingleBonds;
