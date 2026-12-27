@@ -46,7 +46,9 @@ int main() {
       std::vector<std::string> args{"unused-output", "--job=" + std::string(path), "--no-weights", "--family=" + std::string(family)};
       if (!protein) {
         bool refused = false;
-        try { exportAf3(Args(args)); } catch (const std::runtime_error&) { refused = true; }
+        try { exportAf3(Args(args)); } catch (const std::runtime_error& e) {
+          refused = std::string(e.what()).find("no protein, RNA or DNA chain") != std::string::npos;   // (not a missing --job)
+        }
         assert(refused);  // Existing ordinary-JSON policy.
       }
       args.push_back("--annotated-topology");
