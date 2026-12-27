@@ -1,5 +1,6 @@
 // Offline regressions for three featuriser inputs: a declared bond to a metal (openbind0), a ColabFold complex A3M with
-// no unpaired block, a ligand the command line appends to a job whose chain holds its positional id, and Windows line ends.
+// no unpaired block, a ligand the command line appends to a job whose chain holds its positional id, Windows line ends,
+// and a zstd-compressed alignment.
 // c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/featurise_input_regressions_test.cpp -ldl -o /tmp/featurise_input_regressions_test && /tmp/featurise_input_regressions_test
 #include "af3_export.h"
 #include "esmfold2_export.h"
@@ -135,6 +136,54 @@ int main() {
       }
     }
     assert(readAlignment(write("ends.a3m", ">q\r\nA\rC\r\n")) == ">q\nA\rC\n" && readAlignment(write("ends.a3m", "")).empty());
+  }
+
+  // 12. a zstd-compressed alignment reads as its plain twin
+  {
+    // A two-chain ColabFold alignment: the paired rows, then each chain's unpaired block (>101, >102).
+    const std::string plain =
+        "#4,4\t1,1\n"
+        ">101\t102\n"
+        "AAAACCCC\n"
+        ">a\ta\n"
+        "DDDDEEEE\n"
+        ">101\n"
+        "AAAA----\n"
+        ">d\n"
+        "KKKK----\n"
+        ">102\n"
+        "----CCCC\n"
+        ">e\n"
+        "----LLLL\n";
+
+    // The smallest valid zstd frame around `text`: one stored (uncompressed) block, so the test needs no compressor.
+    auto zstdFrame = [](const std::string& text) {
+      assert(text.size() < 256);
+      const unsigned blockHeader = (unsigned)(text.size() << 3) | 1;      // size, type 0 (raw), last block
+      std::string frame("\x28\xb5\x2f\xfd", 4);                           // magic
+      frame += '\x20';                                                    // single segment, a one-byte content size
+      frame += (char)text.size();
+      frame += (char)(blockHeader & 255);
+      frame += (char)(blockHeader >> 8);
+      frame += '\0';
+      return frame + text;
+    };
+    const std::string compressed = zstdFrame(plain);
+
+    assert(readAlignment(write("zst.a3m.zst", compressed)) == plain);
+
+    // Line ends are normalised after decompression.
+    std::string windows;
+    for (char c : plain) { if (c == '\n') windows += '\r'; windows += c; }
+    assert(readAlignment(write("zst-crlf.a3m.zst", zstdFrame(windows))) == plain);
+
+    // The features are the same from either file.
+    auto msaOf = [&](const std::string& path) {
+      const Flags flags{"--sequence=AAAA:CCCC", "--a3m=" + path, "--family=boltz2", "--no-weights"};
+      return values<int>(exportAf3(Args(flags)).entries, "batch.msaPacked");
+    };
+    const auto expected = msaOf(write("plain.a3m", plain));
+    assert(!expected.empty() && msaOf(write("zst.a3m.zst", compressed)) == expected);
   }
 
   // 6. a ligand appended on the command line to a job whose protein is chain B: it takes the first id no job chain
