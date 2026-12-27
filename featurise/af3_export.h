@@ -2238,6 +2238,7 @@ inline Af3Export exportAf3(const Args& args) {
     }
     familyMsaApplied = applyRf3Msa(batch, seqs, kinds, *Pptr, *Uptr, rf3ModificationKeys(o.modifications, seqs.size()));
   }
+  RawWords prepackedChaiMsa, prepackedChaiSource, prepackedChaiPaired;
   if (D.chaiMsaFeatures) {
     bool applied = false;
     if (alignment.present) {
@@ -2293,7 +2294,8 @@ inline Af3Export exportAf3(const Args& args) {
       bool serverRoute = false;
       for (size_t c = 0; c < pairedOwn.size(); ++c)
         if (c < chains.size() && chains[c].kind == "protein" && hasAtLeastTwoFasta(pairedOwn[c])) { serverRoute = true; break; }
-      std::vector<std::vector<ChaiTableRow>> tables(chains.size());
+      std::vector<ChaiFlatTable> tables(chains.size());
+      std::vector<std::string> synthPaired(chains.size());
       std::vector<size_t> activeChai;
       size_t activeChaiBytes = 0;
       for (size_t c = 0; c < chains.size() && c < own.size(); ++c) {
@@ -2302,16 +2304,17 @@ inline Af3Export exportAf3(const Args& args) {
         activeChai.push_back(c);
         activeChaiBytes += own[c].size() + (c < pairedOwn.size() ? pairedOwn[c].size() : 0);
       }
+      const bool parChai = activeChai.size() >= 2 && activeChaiBytes >= (size_t)512 * 1024;
       auto buildChaiOne = [&](size_t c) {
-        if (!serverRoute) { tables[c] = chaiA3mTable(own[c]); return; }
+        if (!serverRoute) { tables[c] = chaiA3mTableFlat(own[c]); return; }
         if (c < pairedOwn.size() && !pairedOwn[c].empty()) {
-          tables[c] = chaiServerTable(pairedOwn[c], own[c]);
+          tables[c] = chaiServerTableFlat(pairedOwn[c], own[c], !parChai);
         } else {
-          const std::string p = ">query\n" + chains[c].sequence + "\n";
-          tables[c] = chaiServerTable(p, own[c]);
+          synthPaired[c] = ">query\n" + chains[c].sequence + "\n";
+          tables[c] = chaiServerTableFlat(synthPaired[c], own[c], !parChai);
         }
       };
-      if (activeChai.size() >= 2 && activeChaiBytes >= (size_t)512 * 1024) {
+      if (parChai) {
         std::vector<std::exception_ptr> chaiErrs(activeChai.size());
         detail::parallelFor(activeChai.size(), 1, [&](size_t lo, size_t hi, size_t) {
           for (size_t i = lo; i < hi; ++i) {
@@ -2323,7 +2326,13 @@ inline Af3Export exportAf3(const Args& args) {
       } else {
         for (size_t c : activeChai) buildChaiOne(c);
       }
-      applied = applyChaiMsa(batch, chains, tables, o.msaCoversNucleic);
+      chai_detail::ChaiPrepackAlloc chaiPrepack;
+      if (!D.unknownMasked && !D.protenixDnClass && !D.msaFree && !affinity && !batch.msaPairedBits) {
+        chaiPrepack.allocPacked = [&](size_t n) { prepackedChaiMsa.allocate(n); return prepackedChaiMsa.asInt(); };
+        chaiPrepack.allocSource = [&](size_t n) { prepackedChaiSource.allocate(n); return prepackedChaiSource.asInt(); };
+        chaiPrepack.allocPaired = [&](size_t n) { prepackedChaiPaired.allocate(n); return prepackedChaiPaired.asInt(); };
+      }
+      applied = applyChaiMsaFlat(batch, chains, tables, o.msaCoversNucleic, chaiPrepack);
       familyMsaApplied = applied;
     }
     if (!applied && !skippedAf3Msa) {
@@ -2441,8 +2450,12 @@ inline Af3Export exportAf3(const Args& args) {
   // packMsaCellsRaw writes directly into zero-init-free 64-byte-aligned RawWords using streaming stores,
   // and addTemplates builds multi-part inline job templates in parallel without needing a preallocated vector.
   std::vector<std::string> chains = splitOn(sequence, ':');
-  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens, nullptr,
-                  !prepackedBoltzMsa.empty() ? &prepackedBoltzMsa : !prepackedAf3Msa.empty() ? &prepackedAf3Msa : nullptr);
+  RawWords* prepackedMsaPtr = !prepackedChaiMsa.empty() ? &prepackedChaiMsa
+                             : !prepackedBoltzMsa.empty() ? &prepackedBoltzMsa
+                             : !prepackedAf3Msa.empty() ? &prepackedAf3Msa : nullptr;
+  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens, nullptr, prepackedMsaPtr,
+                  prepackedChaiSource.empty() ? nullptr : &prepackedChaiSource,
+                  prepackedChaiPaired.empty() ? nullptr : &prepackedChaiPaired);
   if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
     std::vector<int> binder(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;

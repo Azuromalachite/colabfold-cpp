@@ -356,109 +356,139 @@ inline std::string chaiChainHeader(const std::string& header, int chain) {
 struct ChaiChain { std::string sequence, kind; };
 
 // false, the batch untouched, where no chain has a row but its own query. `tables` holds each chain's chai-lab
-// table (chai_pool.h: chaiA3mTable or chaiServerTable over its own alignment), empty for a chain with none; the
-// batch's MSA is replaced by chai-lab's joined rows, every cell with its database (msaSource) and IsPairedMSA
-// (msaPaired), and the profile and deletion mean are over each chain's own rows after the quota, deduplicated
-inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
-                         const std::vector<std::vector<ChaiTableRow>>& tables, bool coversNucleic) {
+// table (chai_pool.h: chaiA3mTable/chaiServerTable or zero-copy ChaiFlatTable over its own alignment), empty for a
+// chain with none; the batch's MSA is replaced by chai-lab's joined rows, every cell with its database (msaSource)
+// and IsPairedMSA (msaPaired), and the profile and deletion mean are over each chain's own rows after the quota,
+// deduplicated.
+namespace chai_detail {
+
+template <bool Flat, typename TableVec>
+inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
+                             const TableVec& tables, bool coversNucleic,
+                             const ChaiPrepackAlloc& prepack) {
   const int tokens = b.tokens;
   const size_t nChains = chains.size();
-  chai_detail::FlatStrViewIntMap keyIds;
-  std::vector<chai_detail::ChaiCompactContext> contexts(nChains);
+  std::vector<ChaiCompactContext> contexts(nChains);
   std::vector<std::vector<int>> tokenOf(nChains);
   std::vector<uint8_t> alignedFlag(nChains, 0);
   std::vector<size_t> alignedChains;
-  size_t totalTableRows = 0;
+  size_t totalTableRows = 0, heavyAligned = 0;
   for (size_t c = 0; c < nChains; ++c) {
     for (int t = 0; t < tokens; ++t) if (b.asymId[t] == (int)c + 1) tokenOf[c].push_back(t);
     contexts[c].width = (int)tokenOf[c].size();
-    const bool aligned = chains[c].kind == "protein" && c < tables.size() && !tables[c].empty()
-                         && (coversNucleic || chains[c].kind == "protein");
+    size_t nRows = 0;
+    if constexpr (Flat) nRows = c < tables.size() ? tables[c].rows.size() : 0;
+    else nRows = c < tables.size() ? tables[c].size() : 0;
+    const bool aligned = chains[c].kind == "protein" && nRows > 0 && (coversNucleic || chains[c].kind == "protein");
     if (aligned) {
       alignedFlag[c] = 1;
       alignedChains.push_back(c);
-      totalTableRows += tables[c].size();
+      totalTableRows += nRows;
+      if (nRows * (size_t)contexts[c].width >= (size_t)65536) ++heavyAligned;
     }
   }
-  std::vector<std::vector<long>> orders(nChains);
-  if (alignedChains.size() >= 2 && totalTableRows >= 4096) {
-    detail::parallelFor(alignedChains.size(), 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t idx = lo; idx < hi; ++idx) {
-        const size_t c = alignedChains[idx];
-        orders[c] = chai_detail::chaiParseIndices(tables[c]);
-      }
-    });
-  } else {
-    for (size_t c : alignedChains) orders[c] = chai_detail::chaiParseIndices(tables[c]);
-  }
 
-  std::vector<uint8_t> queryTok, queryDel, scratchTok, scratchDel;
-  bool any = false;
-  for (size_t c = 0; c < nChains; ++c) {
-    chai_detail::ChaiCompactContext& m = contexts[c];
+  std::vector<std::vector<long>> orders(nChains);
+  std::vector<std::vector<int>> keptPerChain(nChains);
+  std::vector<std::vector<uint64_t>> chainHashes(nChains);
+  std::atomic<uint8_t> anyFound{0};
+
+  auto dedupChain = [&](size_t c, bool intraPar) {
+    const ChaiCompactContext& m = contexts[c];
+    if (!m.width) return;
+    const uint8_t* tokBase = m.tokens.get();
+    auto& hashes = chainHashes[c];
+    hashes.resize((size_t)m.depth);
+    if (intraPar && (size_t)m.depth * (size_t)m.width >= (size_t)262144 && m.depth >= 256) {
+      detail::parallelFor((size_t)m.depth, 128, [&](size_t lo, size_t hi, size_t) {
+        for (size_t r = lo; r < hi; ++r) hashes[r] = hashBytes(tokBase + r * (size_t)m.width, (size_t)m.width);
+      });
+    } else {
+      for (size_t r = 0; r < (size_t)m.depth; ++r) hashes[r] = hashBytes(tokBase + r * (size_t)m.width, (size_t)m.width);
+    }
+    FlatByteRowSet seen;
+    seen.init(tokBase, (size_t)m.width, (size_t)m.depth);
+    auto& kept = keptPerChain[c];
+    kept.reserve((size_t)m.depth);
+    for (int r = 0; r < m.depth; ++r) {
+      if (r + 16 < m.depth) seen.prefetchSlot(hashes[(size_t)(r + 16)]);
+      if (seen.insertWithHash(r, hashes[(size_t)r])) kept.push_back(r);
+    }
+  };
+
+  auto buildChainContext = [&](size_t c, bool intraPar, bool doOrderAndKeys) {
+    ChaiCompactContext& m = contexts[c];
     if (alignedFlag[c]) {
-      const auto& tbl = tables[c];
-      const auto& order = orders[c];
       const size_t seqLen = chains[c].sequence.size();
+      if constexpr (Flat) {
+        if (doOrderAndKeys) orders[c] = chaiParseFlatIndices(tables[c].rows);
+      } else {
+        if (doOrderAndKeys) orders[c] = chaiParseIndices(tables[c]);
+      }
+      const auto& order = orders[c];
       m.depth = (int)order.size();
       const size_t cells = (size_t)m.depth * (size_t)m.width;
       if (cells > 0) {
-        // Uninitialized alloc: every byte is written below before any read (parallel first-touch).
         m.tokens.reset(new uint8_t[cells]);
         m.deletions.reset(new uint8_t[cells]);
       }
-      m.rowKey.resize((size_t)m.depth);
-      m.rowSource.resize((size_t)m.depth);
-      for (int r = 0; r < m.depth; ++r) {
-        const ChaiTableRow& tr = tbl[(size_t)order[(size_t)r]];
-        m.rowKey[(size_t)r] = tr.key.empty() ? -1 : keyIds.getOrInsert(tr.key, (int)keyIds.count);
+      if constexpr (Flat) {
+        m.rowKey.resize((size_t)m.depth);
+        const auto& rows = tables[c].rows;
+        for (int r = 0; r < m.depth; ++r) m.rowKey[(size_t)r] = rows[(size_t)order[(size_t)r]].keyInt;
       }
+      m.rowSource.resize((size_t)m.depth);
 
-      chai_detail::chaiTokeniseBytes(chains[c].sequence, -1, queryTok, queryDel);
+      std::vector<uint8_t> queryTok, queryDel;
+      chaiTokeniseBytes(chains[c].sequence, -1, queryTok, queryDel);
       const bool querySameLen = queryTok.size() == seqLen;
-
       bool identityCols = (m.width == (int)seqLen);
       for (int k = 0; identityCols && k < m.width; ++k) {
         if (b.residueIndex[tokenOf[c][k]] - 1 != k) identityCols = false;
       }
 
-      std::atomic<uint8_t> anyFound{any ? (uint8_t)1 : (uint8_t)0};
-      const bool usePar = cells >= (size_t)262144 && m.depth >= 256;
+      const bool usePar = intraPar && cells >= (size_t)262144 && m.depth >= 256;
+      uint8_t* tokBase = m.tokens.get();
+      uint8_t* delBase = m.deletions.get();
+      auto rowSeq = [&](size_t idx) -> std::string_view {
+        if constexpr (Flat) return tables[c].rows[idx].seq;
+        else return tables[c][idx].seq;
+      };
+      auto rowSrc = [&](size_t idx) -> uint8_t {
+        if constexpr (Flat) return kKnownSourceInt[tables[c].rows[idx].sourceSlot];
+        else return (uint8_t)chaiSourceInt(tables[c][idx].source);
+      };
       if (identityCols) {
         const size_t w = (size_t)m.width;
-        uint8_t* tokBase = m.tokens.get();
-        uint8_t* delBase = m.deletions.get();
         auto tokRange = [&](size_t lo, size_t hi, size_t) {
           bool localAny = anyFound.load(std::memory_order_relaxed) != 0;
           for (size_t ru = lo; ru < hi; ++ru) {
-            const ChaiTableRow& tr = tbl[(size_t)order[ru]];
+            const size_t idx = (size_t)order[ru];
             uint8_t* tDst = tokBase ? (tokBase + ru * w) : nullptr;
             uint8_t* dDst = delBase ? (delBase + ru * w) : nullptr;
-            chai_detail::chaiTokeniseExactBytes(tr.seq, w, tDst, dDst);
+            chaiTokeniseExactBytes(rowSeq(idx), w, tDst, dDst);
             if (!localAny && (!querySameLen || (w > 0 && std::memcmp(tDst, queryTok.data(), w) != 0))) {
               localAny = true;
               anyFound.store(1, std::memory_order_relaxed);
             }
-            m.rowSource[ru] = (uint8_t)chaiSourceInt(tr.source);
+            m.rowSource[ru] = rowSrc(idx);
           }
         };
         if (usePar) detail::parallelFor((size_t)m.depth, 128, tokRange);
         else tokRange(0, (size_t)m.depth, 0);
       } else {
-        uint8_t* tokBase = m.tokens.get();
-        uint8_t* delBase = m.deletions.get();
         auto tokRange = [&](size_t lo, size_t hi, size_t) {
           std::vector<uint8_t> wTok((size_t)seqLen), wDel((size_t)seqLen);
           bool localAny = anyFound.load(std::memory_order_relaxed) != 0;
           for (size_t ru = lo; ru < hi; ++ru) {
-            const ChaiTableRow& tr = tbl[(size_t)order[ru]];
-            chai_detail::chaiTokeniseExactBytes(tr.seq, (size_t)seqLen, wTok.data(), wDel.data());
+            const size_t idx = (size_t)order[ru];
+            chaiTokeniseExactBytes(rowSeq(idx), (size_t)seqLen, wTok.data(), wDel.data());
             if (!localAny && (!querySameLen ||
                               (seqLen > 0 && std::memcmp(wTok.data(), queryTok.data(), seqLen) != 0))) {
               localAny = true;
               anyFound.store(1, std::memory_order_relaxed);
             }
-            m.rowSource[ru] = (uint8_t)chaiSourceInt(tr.source);
+            m.rowSource[ru] = rowSrc(idx);
             const int rowLen = (int)seqLen;
             const size_t base = ru * (size_t)m.width;
             for (int k = 0; k < m.width; ++k) {
@@ -471,11 +501,11 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
         if (usePar) detail::parallelFor((size_t)m.depth, 128, tokRange);
         else tokRange(0, (size_t)m.depth, 0);
       }
-      if (anyFound.load(std::memory_order_relaxed)) any = true;
     } else {
       // chai's single-sequence context: the sequence string (one letter a residue, modified or not) through the PROTEIN
       // a3m tokeniser - a DNA A/C/G/T reads ALA/CYS/GLY/THR - as the query row, the query's database
-      chai_detail::chaiTokeniseBytes(chains[c].sequence, -1, scratchTok, scratchDel);
+      std::vector<uint8_t> scratchTok, scratchDel;
+      chaiTokeniseBytes(chains[c].sequence, -1, scratchTok, scratchDel);
       m.depth = 1;
       if (m.width > 0) {
         m.tokens.reset(new uint8_t[(size_t)m.width]);
@@ -492,89 +522,110 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
         delBase[(size_t)k] = col >= 0 ? scratchDel[(size_t)col] : (uint8_t)0;
       }
     }
+    dedupChain(c, intraPar);
+  };
+
+  if constexpr (!Flat) {
+    if (alignedChains.size() >= 2 && totalTableRows >= 4096) {
+      detail::parallelFor(alignedChains.size(), 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t idx = lo; idx < hi; ++idx) orders[alignedChains[idx]] = chaiParseIndices(tables[alignedChains[idx]]);
+      });
+    } else {
+      for (size_t c : alignedChains) orders[c] = chaiParseIndices(tables[c]);
+    }
+    FlatStrViewIntMap keyIds;
+    for (size_t c : alignedChains) {
+      const auto& tbl = tables[c];
+      const auto& order = orders[c];
+      contexts[c].rowKey.resize(order.size());
+      for (size_t r = 0; r < order.size(); ++r) {
+        const std::string& key = tbl[(size_t)order[r]].key;
+        contexts[c].rowKey[r] = key.empty() ? -1 : keyIds.getOrInsert(key, (int)keyIds.count);
+      }
+    }
   }
-  if (!any) return false;
+
+  if (heavyAligned >= 2) {
+    // Fuse per-chain quota/sort + tokenise + hash/dedup into one parallel pass per chain (zero nested threads, L2-hot).
+    detail::parallelFor(nChains, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t c = lo; c < hi; ++c) buildChainContext(c, false, Flat);
+    });
+  } else {
+    for (size_t c = 0; c < nChains; ++c) buildChainContext(c, true, Flat);
+  }
+  if (!anyFound.load(std::memory_order_relaxed)) return false;
+
   // a ligand chain's own context, as chai-lab's get_msa_contexts_for_seq builds one for any chain that is not a
   // protein with an MSA (MSAContext.create_single_seq): one query row, UNK, live - joined and deduplicated with the
   // rest, so the query row is live on its tokens and a hit equal to the query on the protein columns is kept
   // (30zq's alignment carries its own query as a hit: 9,991 rows with the ligands, 9,990 without)
+  std::vector<std::pair<int, int>> ligSpans;
   {
     std::map<int, std::vector<int>> ligandTokens;
-    for (int t = 0; t < tokens; ++t)
-      if (t < (int)b.isLigand.size() && b.isLigand[t] && b.seqMask[t]) ligandTokens[b.asymId[t]].push_back(t);
+    bool ligNeedsFix = false;
+    for (int t = 0; t < tokens; ++t) {
+      if (t < (int)b.isLigand.size() && b.isLigand[t] && b.seqMask[t]) {
+        ligandTokens[b.asymId[t]].push_back(t);
+        if (b.asymId[t] >= 1 && b.asymId[t] <= (int)nChains) ligNeedsFix = true;
+      }
+    }
+    if (ligNeedsFix) {
+      for (int t = 0; t < tokens; ++t) {
+        if (t < (int)b.isLigand.size() && b.isLigand[t] && b.seqMask[t]) {
+          if (!ligSpans.empty() && ligSpans.back().second == t) ++ligSpans.back().second;
+          else ligSpans.push_back({t, t + 1});
+        }
+      }
+    }
     for (auto& [asym, ts] : ligandTokens) {
-      chai_detail::ChaiCompactContext m;
+      ChaiCompactContext m;
       m.depth = 1; m.width = (int)ts.size();
+      std::vector<uint64_t> lh;
       if (!ts.empty()) {
         m.tokens.reset(new uint8_t[ts.size()]);
         m.deletions.reset(new uint8_t[ts.size()]);
         std::memset(m.tokens.get(), 20, ts.size());
         std::memset(m.deletions.get(), 0, ts.size());
+        lh.push_back(hashBytes(m.tokens.get(), ts.size()));
       }
       m.rowKey.assign(1, -1);
       m.rowSource.assign(1, (uint8_t)chaiSourceInt("query"));
       contexts.push_back(std::move(m));
       tokenOf.push_back(ts);
+      chainHashes.push_back(std::move(lh));
     }
   }
-  chai_detail::chaiJoinIntoBatch(b, contexts, tokenOf, tokens);
+  chaiJoinIntoBatch(b, contexts, tokenOf, tokens, prepack, ligSpans, &chainHashes);
   b.pairedRows = 0;
   // the profile and deletion mean: each chain's own rows, deduplicated, counted in chai's uint8 (a count wraps at
   // 256 before it is normalised by their sum: MSAProfileGenerator's scatter_add), the mean over the same rows
-  std::vector<std::vector<int>> keptPerChain(nChains);
   size_t totalProfWork = 0;
-  for (size_t c = 0; c < nChains; ++c) {
-    const chai_detail::ChaiCompactContext& m = contexts[c];
-    if (!m.width) continue;
-    const uint8_t* tokBase = m.tokens.get();
-    chai_detail::FlatByteRowSet seen;
-    seen.init(tokBase, (size_t)m.width, (size_t)m.depth);
-    auto& kept = keptPerChain[c];
-    kept.reserve((size_t)m.depth);
-    if ((size_t)m.depth * (size_t)m.width >= (size_t)262144 && m.depth >= 256) {
-      std::vector<uint64_t> rowHashes((size_t)m.depth);
-      detail::parallelFor((size_t)m.depth, 128, [&](size_t lo, size_t hi, size_t) {
-        for (size_t r = lo; r < hi; ++r) {
-          rowHashes[r] = chai_detail::hashBytes(tokBase + r * (size_t)m.width, (size_t)m.width);
-        }
-      });
-      for (int r = 0; r < m.depth; ++r) {
-        if (r + 16 < m.depth) seen.prefetchSlot(rowHashes[(size_t)(r + 16)]);
-        if (seen.insertWithHash(r, rowHashes[(size_t)r])) kept.push_back(r);
-      }
-    } else {
-      for (int r = 0; r < m.depth; ++r) {
-        if (seen.insert(r)) kept.push_back(r);
-      }
-    }
-    totalProfWork += kept.size() * (size_t)m.width;
-  }
+  for (size_t c = 0; c < nChains; ++c) totalProfWork += keptPerChain[c].size() * (size_t)contexts[c].width;
 
   constexpr int TILE = 64;
+  static_assert(MSA_GAP < RESTYPES && RESTYPES == 31, "Chai protein tokens lie in [0, 21] < RESTYPES (31)");
   struct ProfTileTask { size_t chain; int k0; int len; };
   std::vector<ProfTileTask> tileTasks;
   if (totalProfWork >= (size_t)262144) {
     for (size_t c = 0; c < nChains; ++c) {
       const int w = contexts[c].width;
       if (w <= 0) continue;
-      for (int k0 = 0; k0 < w; k0 += TILE) {
-        tileTasks.push_back({c, k0, std::min(TILE, w - k0)});
-      }
+      for (int k0 = 0; k0 < w; k0 += TILE) tileTasks.push_back({c, k0, std::min(TILE, w - k0)});
     }
   }
   if (tileTasks.size() >= 2) {
 #if LF_CHAI_X86_AVX2
-    const bool useAvx2 = chai_detail::chaiHasAvx2();
+    const bool useAvx2 = chaiHasAvx2();
 #endif
     detail::parallelFor(tileTasks.size(), 1, [&](size_t tLo, size_t tHi, size_t) {
-      // Chai-1 wraps counts mod 256 (MSAProfileGenerator scatter_add in uint8); 2 KB tile stays hot in L1.
-      uint8_t tileCounts[TILE * RESTYPES];
+      // Chai-1 wraps counts mod 256 (MSAProfileGenerator scatter_add in uint8); 2 KB 32-stride tile stays hot in L1.
+      uint8_t tileCounts[TILE][32];
       int64_t tileDel[TILE];
       for (size_t ti = tLo; ti < tHi; ++ti) {
         const size_t c = tileTasks[ti].chain;
         const int k0 = tileTasks[ti].k0;
         const int len = tileTasks[ti].len;
-        const chai_detail::ChaiCompactContext& m = contexts[c];
+        const ChaiCompactContext& m = contexts[c];
         const uint8_t* tokBase = m.tokens.get();
         const uint8_t* delBase = m.deletions.get();
         const int* tokMap = tokenOf[c].data();
@@ -582,59 +633,35 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
         const size_t nKeptSz = keptPerChain[c].size();
         const double nKept = (double)nKeptSz;
         const size_t w = (size_t)m.width;
-        std::memset(tileCounts, 0, (size_t)len * RESTYPES * sizeof(uint8_t));
+        std::memset(tileCounts, 0, (size_t)len * 32 * sizeof(uint8_t));
+        // Every byte in contexts[0..nChains-1].tokens was emitted by chaiTokenise{Exact,}Bytes / MSA_GAP in [0, 21].
+        auto accumTokRow = [&](const uint8_t* tRow) {
+          uint8_t (*tc)[32] = tileCounts;
+          int kk = 0;
+          for (; kk + 4 <= len; kk += 4, tc += 4) {
+            ++tc[0][tRow[kk + 0]]; ++tc[1][tRow[kk + 1]];
+            ++tc[2][tRow[kk + 2]]; ++tc[3][tRow[kk + 3]];
+          }
+          for (; kk < len; ++kk, ++tc) ++tc[0][tRow[kk]];
+        };
 #if LF_CHAI_X86_AVX2
         if (useAvx2 && len >= 32) {
-          for (size_t ri = 0; ri < nKeptSz; ++ri) {
-            const uint8_t* tRow = tokBase + (size_t)keptPtr[ri] * w + (size_t)k0;
-            int kk = 0;
-            for (; kk + 4 <= len; kk += 4) {
-              const uint8_t v0 = tRow[kk + 0];
-              const uint8_t v1 = tRow[kk + 1];
-              const uint8_t v2 = tRow[kk + 2];
-              const uint8_t v3 = tRow[kk + 3];
-              if (v0 < RESTYPES) ++tileCounts[(size_t)(kk + 0) * RESTYPES + v0];
-              if (v1 < RESTYPES) ++tileCounts[(size_t)(kk + 1) * RESTYPES + v1];
-              if (v2 < RESTYPES) ++tileCounts[(size_t)(kk + 2) * RESTYPES + v2];
-              if (v3 < RESTYPES) ++tileCounts[(size_t)(kk + 3) * RESTYPES + v3];
-            }
-            for (; kk < len; ++kk) {
-              const uint8_t v = tRow[kk];
-              if (v < RESTYPES) ++tileCounts[(size_t)kk * RESTYPES + v];
-            }
-          }
-          chai_detail::chaiAccumDelTileAvx2(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
+          for (size_t ri = 0; ri < nKeptSz; ++ri)
+            accumTokRow(tokBase + (size_t)keptPtr[ri] * w + (size_t)k0);
+          chaiAccumDelTileAvx2(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
         } else
 #endif
         {
           std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
           for (size_t ri = 0; ri < nKeptSz; ++ri) {
-            const uint8_t* tRow = tokBase + (size_t)keptPtr[ri] * w + (size_t)k0;
-            const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)k0;
-            int kk = 0;
-            for (; kk + 4 <= len; kk += 4) {
-              const uint8_t v0 = tRow[kk + 0];
-              const uint8_t v1 = tRow[kk + 1];
-              const uint8_t v2 = tRow[kk + 2];
-              const uint8_t v3 = tRow[kk + 3];
-              if (v0 < RESTYPES) ++tileCounts[(size_t)(kk + 0) * RESTYPES + v0];
-              if (v1 < RESTYPES) ++tileCounts[(size_t)(kk + 1) * RESTYPES + v1];
-              if (v2 < RESTYPES) ++tileCounts[(size_t)(kk + 2) * RESTYPES + v2];
-              if (v3 < RESTYPES) ++tileCounts[(size_t)(kk + 3) * RESTYPES + v3];
-              tileDel[kk + 0] += (int64_t)dRow[kk + 0];
-              tileDel[kk + 1] += (int64_t)dRow[kk + 1];
-              tileDel[kk + 2] += (int64_t)dRow[kk + 2];
-              tileDel[kk + 3] += (int64_t)dRow[kk + 3];
-            }
-            for (; kk < len; ++kk) {
-              const uint8_t v = tRow[kk];
-              if (v < RESTYPES) ++tileCounts[(size_t)kk * RESTYPES + v];
-              tileDel[kk] += (int64_t)dRow[kk];
-            }
+            const size_t off = (size_t)keptPtr[ri] * w + (size_t)k0;
+            accumTokRow(tokBase + off);
+            const uint8_t* dRow = delBase + off;
+            for (int kk = 0; kk < len; ++kk) tileDel[kk] += (int64_t)dRow[kk];
           }
         }
         for (int kk = 0; kk < len; ++kk) {
-          const uint8_t* col = tileCounts + (size_t)kk * RESTYPES;
+          const uint8_t* col = tileCounts[kk];
           long total = 0;
           for (int q = 0; q < RESTYPES; ++q) total += (long)col[q];
           const int t = tokMap[k0 + kk];
@@ -649,7 +676,7 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
     std::vector<int> counts;
     std::vector<int64_t> deletions;
     for (size_t c = 0; c < nChains; ++c) {
-      const chai_detail::ChaiCompactContext& m = contexts[c];
+      const ChaiCompactContext& m = contexts[c];
       if (!m.width) continue;
       const uint8_t* tokBase = m.tokens.get();
       const uint8_t* delBase = m.deletions.get();
@@ -678,14 +705,26 @@ inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
       }
     }
   }
-  // a ligand token: UNK in the query row, masked padding in the others, UNK's profile (chai-msa.js)
+  // a ligand token: UNK's profile (MSA row 0 = 20 / rows >= 1 = 31 is already set in chaiJoinIntoBatch)
   for (int t = 0; t < tokens; ++t) {
     if (t >= (int)b.isLigand.size() || !b.isLigand[t] || !b.seqMask[t]) continue;
-    b.msa[t] = 20;
-    for (int row = 1; row < b.sequences; ++row) b.msa[(size_t)row * tokens + t] = 31;
     for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = k == 20 ? 1.f : 0.f;
   }
   return true;
+}
+
+}  // namespace chai_detail
+
+inline bool applyChaiMsa(Batch& b, const std::vector<ChaiChain>& chains,
+                         const std::vector<std::vector<ChaiTableRow>>& tables, bool coversNucleic,
+                         const chai_detail::ChaiPrepackAlloc& prepack = {}) {
+  return chai_detail::applyChaiMsaImpl<false>(b, chains, tables, coversNucleic, prepack);
+}
+
+inline bool applyChaiMsaFlat(Batch& b, const std::vector<ChaiChain>& chains,
+                             const std::vector<ChaiFlatTable>& tables, bool coversNucleic,
+                             const chai_detail::ChaiPrepackAlloc& prepack = {}) {
+  return chai_detail::applyChaiMsaImpl<true>(b, chains, tables, coversNucleic, prepack);
 }
 
 }  // namespace lf
