@@ -106,13 +106,13 @@ inline std::vector<std::string> pdbLinkRecords(const std::vector<std::string>& r
 // chains only when every one is a single letter; otherwise (and for a --sequence input) the positional letters.
 namespace pdb_detail {
 
-inline void appendFixedPadded8(std::string& dst, double v) {
+inline char* writeFixedPadded8Fast(char* dst, double v) noexcept {
   if (!std::isfinite(v)) {
     const char* s = std::isnan(v) ? "NaN" : (v > 0 ? "Infinity" : "-Infinity");
     const size_t len = std::strlen(s);
-    if (len < 8) dst.append(8 - len, ' ');
-    dst.append(s, len);
-    return;
+    if (len < 8) { std::memset(dst, ' ', 8 - len); dst += 8 - len; }
+    std::memcpy(dst, s, len);
+    return dst + len;
   }
   const bool negative = v < 0;
   const double av = std::fabs(v);
@@ -136,15 +136,72 @@ inline void appendFixedPadded8(std::string& dst, double v) {
       p[0] = (char)('0' + (fp % 10));
       p += 3;
       const size_t len = (size_t)(p - buf);
-      if (len < 8) dst.append(8 - len, ' ');
-      dst.append(buf, len);
-      return;
+      if (len < 8) { std::memset(dst, ' ', 8 - len); dst += 8 - len; }
+      std::memcpy(dst, buf, len);
+      return dst + len;
     }
+  }
+  return nullptr;
+}
+
+inline void appendFixedPadded8(std::string& dst, double v) {
+  char tmp[32];
+  if (char* end = writeFixedPadded8Fast(tmp, v)) {
+    dst.append(tmp, (size_t)(end - tmp));
+    return;
   }
   std::string numBuf;
   appendFixed(numBuf, v, 3);
   if (numBuf.size() < 8) dst.append(8 - numBuf.size(), ' ');
   dst.append(numBuf);
+}
+
+// Fast exact decimal integer formatter into a caller buffer (returns pointer past last digit).
+inline char* writeUintDigits(char* dst, uint32_t v) noexcept {
+  static constexpr char DIG2[201] =
+      "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+      "5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+  char tmp[12];
+  char* q = tmp + sizeof tmp;
+  while (v >= 100u) {
+    const uint32_t rem = (v % 100u) * 2u;
+    v /= 100u;
+    q -= 2;
+    q[0] = DIG2[rem];
+    q[1] = DIG2[rem + 1];
+  }
+  if (v >= 10u) {
+    const uint32_t rem = v * 2u;
+    q -= 2;
+    q[0] = DIG2[rem];
+    q[1] = DIG2[rem + 1];
+  } else {
+    *--q = (char)('0' + v);
+  }
+  const size_t len = (size_t)((tmp + sizeof tmp) - q);
+  std::memcpy(dst, q, len);
+  return dst + len;
+}
+
+inline char* writeUintPadded5(char* dst, uint32_t v) noexcept {
+  char tmp[12];
+  char* end = writeUintDigits(tmp, v);
+  const size_t len = (size_t)(end - tmp);
+  if (len < 5) { std::memset(dst, ' ', 5 - len); dst += 5 - len; }
+  std::memcpy(dst, tmp, len);
+  return dst + len;
+}
+
+// Fast exact formatting of integer template slot < 2^24 (where (float)slot is exact): "<spaces><slot>.000".
+inline char* writeExactIntPadded8(char* dst, uint32_t v) noexcept {
+  char tmp[12];
+  char* end = writeUintDigits(tmp, v);
+  const size_t ilen = (size_t)(end - tmp);
+  if (ilen < 4) { std::memset(dst, ' ', 4 - ilen); dst += 4 - ilen; }
+  std::memcpy(dst, tmp, ilen);
+  dst += ilen;
+  std::memcpy(dst, ".000", 4);
+  return dst + 4;
 }
 
 inline std::string buildPdbText(const Batch& b, const float* positions, bool templateMode,
@@ -291,36 +348,100 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
       static const std::string DEFAULT_C = "C";
       const std::string& symbol = element >= 1 && element <= (int)symbols.size() ? symbols[element - 1] : DEFAULT_C;
 
-      const size_t lineStart = body.size();
-      body.append(ligand == nullptr ? "ATOM  " : "HETATM", 6);
-      char sbuf[16];
-      auto [sptr, sec] = std::to_chars(sbuf, sbuf + sizeof sbuf, serial % 100000);
-      (void)sec;
-      const size_t slen = (size_t)(sptr - sbuf);
-      if (slen < 5) body.append(5 - slen, ' ');
-      body.append(sbuf, slen);
-      body.push_back(' ');
-      if (nameLen < 4) {
-        body.push_back(' ');
-        body.append(namePtr, nameLen);
-        if (nameLen < 3) body.append(3 - nameLen, ' ');
+      char line[192];
+      char* p = line;
+      const bool stackFast = resColLen <= 16 && symbol.size() <= 4;
+      if (stackFast) {
+        std::memcpy(p, ligand == nullptr ? "ATOM  " : "HETATM", 6);
+        p += 6;
+        p = writeUintPadded5(p, (uint32_t)(serial % 100000));
+        *p++ = ' ';
+        if (nameLen < 4) {
+          *p++ = ' ';
+          std::memcpy(p, namePtr, nameLen);
+          p += nameLen;
+          if (nameLen < 3) { std::memset(p, ' ', 3 - nameLen); p += 3 - nameLen; }
+        } else {
+          std::memcpy(p, namePtr, 4);
+          p += 4;
+        }
+        *p++ = ' ';
+        std::memcpy(p, res3, 3);
+        p += 3;
+        *p++ = ' ';
+        *p++ = chChar;
+        std::memcpy(p, resColBuf, resColLen);
+        p += resColLen;
+        if (wantLinkHere) {
+          std::string key;
+          key.reserve(24);
+          key += std::to_string(asym - 1);
+          key.push_back(':');
+          key.append(rbuf, rlen);
+          key.push_back(':');
+          key.append(namePtr, nameLen);
+          headOf.emplace(std::move(key), std::string(line, (size_t)(p - line)));
+        }
+        bool coordsDone = true;
+        if (templateMode) {
+          if (slot < (1u << 24)) {
+            p = writeExactIntPadded8(p, (uint32_t)slot);
+            std::memcpy(p, "   0.000   0.000", 16);
+            p += 16;
+          } else {
+            coordsDone = false;
+          }
+        } else {
+          char* p1 = writeFixedPadded8Fast(p, positions[slot * 3 + 0]);
+          char* p2 = p1 ? writeFixedPadded8Fast(p1, positions[slot * 3 + 1]) : nullptr;
+          char* p3 = p2 ? writeFixedPadded8Fast(p2, positions[slot * 3 + 2]) : nullptr;
+          if (p3) p = p3;
+          else coordsDone = false;
+        }
+        if (coordsDone) {
+          std::memcpy(p, "  1.00  0.00          ", 22);
+          p += 22;
+          if (symbol.size() < 2) { std::memset(p, ' ', 2 - symbol.size()); p += 2 - symbol.size(); }
+          std::memcpy(p, symbol.data(), symbol.size());
+          p += symbol.size();
+          *p++ = '\n';
+          body.append(line, (size_t)(p - line));
+          ++serial;
+          continue;
+        }
+        body.append(line, (size_t)(p - line));
       } else {
-        body.append(namePtr, 4);
-      }
-      body.push_back(' ');
-      body.append(res3, 3);
-      body.push_back(' ');
-      body.push_back(chChar);
-      body.append(resColBuf, resColLen);
-      if (wantLinkHere) {
-        std::string key;
-        key.reserve(24);
-        key += std::to_string(asym - 1);
-        key.push_back(':');
-        key.append(rbuf, rlen);
-        key.push_back(':');
-        key.append(namePtr, nameLen);
-        headOf.emplace(std::move(key), body.substr(lineStart, body.size() - lineStart));
+        const size_t lineStart = body.size();
+        body.append(ligand == nullptr ? "ATOM  " : "HETATM", 6);
+        char sbuf[16];
+        auto [sptr, sec] = std::to_chars(sbuf, sbuf + sizeof sbuf, serial % 100000);
+        (void)sec;
+        const size_t slen = (size_t)(sptr - sbuf);
+        if (slen < 5) body.append(5 - slen, ' ');
+        body.append(sbuf, slen);
+        body.push_back(' ');
+        if (nameLen < 4) {
+          body.push_back(' ');
+          body.append(namePtr, nameLen);
+          if (nameLen < 3) body.append(3 - nameLen, ' ');
+        } else {
+          body.append(namePtr, 4);
+        }
+        body.push_back(' ');
+        body.append(res3, 3);
+        body.push_back(' ');
+        body.push_back(chChar);
+        body.append(resColBuf, resColLen);
+        if (wantLinkHere) {
+          std::string key;
+          key.reserve(24);
+          key += std::to_string(asym - 1);
+          key.push_back(':');
+          key.append(rbuf, rlen);
+          key.push_back(':');
+          key.append(namePtr, nameLen);
+          headOf.emplace(std::move(key), body.substr(lineStart, body.size() - lineStart));
+        }
       }
       if (templateMode) {
         appendFixedPadded8(body, (double)(float)slot);

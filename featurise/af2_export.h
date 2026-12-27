@@ -72,6 +72,19 @@ struct Af2Features {
   std::vector<Af2Pass> passes;
 };
 
+struct Af2RawPass {
+  int centres = 0, extras = 0;
+  RawWords msaFeat, msaMask, extraHasDeletion, extraDeletionValue, extraMsaMask;
+  std::vector<int> extraMsa;
+};
+struct Af2RawFeatures {
+  int length = 0;
+  std::vector<int> aatype, residueIndex, asymId, entityId, symId;
+  std::vector<float> seqMask;
+  bool chainAware = false;
+  std::vector<Af2RawPass> passes;
+};
+
 struct Af2Options {
   bool chainAware = false;
   std::vector<int> chainLengths;
@@ -416,6 +429,118 @@ inline void fillExtraRowAvx2(const uint8_t* er, const uint8_t* d8, int length,
 }
 
 __attribute__((target("avx2")))
+inline void fillFloatAvx2(float* dst, size_t n, float val) noexcept {
+  const __m256 vv = _mm256_set1_ps(val);
+  size_t i = 0;
+  for (; i + 32 <= n; i += 32) {
+    _mm256_storeu_ps(dst + i + 0, vv);
+    _mm256_storeu_ps(dst + i + 8, vv);
+    _mm256_storeu_ps(dst + i + 16, vv);
+    _mm256_storeu_ps(dst + i + 24, vv);
+  }
+  for (; i + 8 <= n; i += 8) _mm256_storeu_ps(dst + i, vv);
+  for (; i < n; ++i) dst[i] = val;
+}
+
+__attribute__((target("avx2")))
+inline void fillExtraRowIntAvx2(const uint8_t* er, const uint8_t* d8, int length,
+                                bool rowOv, size_t baseCell,
+                                const std::vector<std::pair<size_t, int>>& ov,
+                                const float* delValLut255,
+                                int* dstMsa, float* dstHasDel, float* dstDelVal) noexcept {
+  const __m256i vZero = _mm256_setzero_si256();
+  int r = 0;
+  for (; r + 31 < length; r += 32) {
+    const __m128i eLo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(er + r));
+    const __m128i eHi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(er + r + 16));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dstMsa + r + 0),  _mm256_cvtepu8_epi32(eLo));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dstMsa + r + 8),  _mm256_cvtepu8_epi32(_mm_srli_si128(eLo, 8)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dstMsa + r + 16), _mm256_cvtepu8_epi32(eHi));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dstMsa + r + 24), _mm256_cvtepu8_epi32(_mm_srli_si128(eHi, 8)));
+
+    const __m256i vd = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(d8 + r));
+    if (!_mm256_testz_si256(vd, vd)) {
+      uint32_t nz = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(vd, vZero));
+      while (nz) {
+        const int off = ctz32(nz);
+        nz &= nz - 1u;
+        const int col = r + off;
+        const uint8_t dv = d8[col];
+        dstHasDel[col] = 1.0f;
+        if (dv < 255 || !rowOv) {
+          dstDelVal[col] = delValLut255[dv];
+        } else {
+          const double del = (double)(float)detail::lookupOverflow(ov, baseCell + (size_t)col);
+          dstDelVal[col] = (float)(jsmath::atan(del / 3.0) * 2.0 / M_PI);
+        }
+      }
+    }
+  }
+  for (; r < length; ++r) {
+    dstMsa[r] = (int)er[r];
+    const uint8_t dv = d8[r];
+    if (dv != 0) {
+      dstHasDel[r] = 1.0f;
+      if (dv < 255 || !rowOv) {
+        dstDelVal[r] = delValLut255[dv];
+      } else {
+        const double del = (double)(float)detail::lookupOverflow(ov, baseCell + (size_t)r);
+        dstDelVal[r] = (float)(jsmath::atan(del / 3.0) * 2.0 / M_PI);
+      }
+    }
+  }
+}
+
+__attribute__((target("avx2")))
+inline void flushProf8Avx2(const uint8_t* pr32, const float* divLut, float* dst25) noexcept {
+  const __m256i vZero = _mm256_setzero_si256();
+  const __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(pr32));
+  uint32_t nz = (~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vZero))) & 0x7FFFFFu;
+  while (nz) {
+    const int code = ctz32(nz);
+    nz &= nz - 1u;
+    dst25[code] = divLut[pr32[code]];
+  }
+}
+
+__attribute__((target("avx2")))
+inline void flushProf16Avx2(const uint16_t* pr32, const float* divLut, size_t lutLen, float count, float* dst25) noexcept {
+  const __m256i vZero = _mm256_setzero_si256();
+  const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pr32));
+  uint32_t nz0 = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(v0, vZero));
+  while (nz0) {
+    const int code = ctz32(nz0) >> 1;
+    nz0 &= ~(3u << (code * 2));
+    const uint16_t cnt = pr32[code];
+    dst25[code] = cnt < lutLen ? divLut[cnt] : (float)((double)(float)cnt / (double)count);
+  }
+  const __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(pr32 + 16));
+  uint32_t nz1 = (~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi16(v1, vZero))) & 0x3FFFu;
+  while (nz1) {
+    const int j = ctz32(nz1) >> 1;
+    nz1 &= ~(3u << (j * 2));
+    const int code = 16 + j;
+    const uint16_t cnt = pr32[code];
+    dst25[code] = cnt < lutLen ? divLut[cnt] : (float)((double)(float)cnt / (double)count);
+  }
+}
+
+__attribute__((target("avx2")))
+inline void flushMultimerProfNzAvx2(const float* pr24, uint8_t cc, double lenD, double denom, float* dst25) noexcept {
+  const __m256 vZero = _mm256_setzero_ps();
+  const uint32_t m0 = (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(pr24 + 0), vZero, _CMP_NEQ_OQ));
+  const uint32_t m1 = (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(pr24 + 8), vZero, _CMP_NEQ_OQ));
+  const uint32_t m2 = (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(pr24 + 16), vZero, _CMP_NEQ_OQ));
+  uint32_t nz = ((m0) | (m1 << 8) | (m2 << 16)) & 0x7FFFFFu;
+  nz |= (1u << cc);
+  while (nz) {
+    const int code = ctz32(nz);
+    nz &= nz - 1u;
+    dst25[code] = (float)((lenD * (double)pr24[code] + (code == cc ? 1.0 : 0.0)) / denom);
+  }
+}
+
+__attribute__((target("avx2")))
 inline void writeMultimerProfAvx2(const float* pr, uint8_t cc, double lenD, double denom, float* dst25) noexcept {
   const __m256d vLen = _mm256_set1_pd(lenD);
   const __m256d vDen = _mm256_set1_pd(denom);
@@ -605,6 +730,62 @@ inline void accumDenseBatch4Scalar(int members, int w, bool packed, int r0, int 
   }
 }
 
+inline void fillFloatVal(float* dst, size_t n, float val, bool useAvx2) noexcept {
+  if (val == 0.0f) {
+    std::memset(dst, 0, n * sizeof(float));
+    return;
+  }
+#if LF_AF2_X86_AVX2
+  if (useAvx2 && n >= 8) {
+    fillFloatAvx2(dst, n, val);
+    return;
+  }
+#else
+  (void)useAvx2;
+#endif
+  for (size_t i = 0; i < n; ++i) dst[i] = val;
+}
+
+inline void fillExtraRowIntScalar(const uint8_t* er, const uint8_t* d8, int length,
+                                  bool rowOv, size_t baseCell,
+                                  const std::vector<std::pair<size_t, int>>& ov,
+                                  const float* delValLut255,
+                                  int* dstMsa, float* dstHasDel, float* dstDelVal) noexcept {
+  int r = 0;
+  for (; r + 7 < length; r += 8) {
+    for (int k = 0; k < 8; ++k) dstMsa[r + k] = (int)er[r + k];
+    uint64_t w = 0;
+    std::memcpy(&w, d8 + r, 8);
+    if (w != 0) {
+      for (int k = 0; k < 8; ++k) {
+        const uint8_t dv = d8[r + k];
+        if (dv == 0) continue;
+        const int col = r + k;
+        dstHasDel[col] = 1.0f;
+        if (dv < 255 || !rowOv) {
+          dstDelVal[col] = delValLut255[dv];
+        } else {
+          const double del = (double)(float)detail::lookupOverflow(ov, baseCell + (size_t)col);
+          dstDelVal[col] = (float)(jsmath::atan(del / 3.0) * 2.0 / M_PI);
+        }
+      }
+    }
+  }
+  for (; r < length; ++r) {
+    dstMsa[r] = (int)er[r];
+    const uint8_t dv = d8[r];
+    if (dv != 0) {
+      dstHasDel[r] = 1.0f;
+      if (dv < 255 || !rowOv) {
+        dstDelVal[r] = delValLut255[dv];
+      } else {
+        const double del = (double)(float)detail::lookupOverflow(ov, baseCell + (size_t)r);
+        dstDelVal[r] = (float)(jsmath::atan(del / 3.0) * 2.0 / M_PI);
+      }
+    }
+  }
+}
+
 inline void fillExtraRowScalar(const uint8_t* er, const uint8_t* d8, int length,
                                bool rowOv, size_t baseCell,
                                const std::vector<std::pair<size_t, int>>& ov,
@@ -667,7 +848,10 @@ struct DelStore {
 
 }  // namespace af2_detail
 
-inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options& o) {
+template <bool RawOut>
+inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesImpl(const std::string& a3mText, const Af2Options& o) {
+  using OutFeatures = std::conditional_t<RawOut, Af2RawFeatures, Af2Features>;
+  using OutPass = std::conditional_t<RawOut, Af2RawPass, Af2Pass>;
   detail::FlatA3m flat;
   const bool usedFlat = detail::tryParseA3mFlat(a3mText, false, flat, 8);
   A3m parsed;
@@ -675,7 +859,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
   const int rawDepth = usedFlat ? flat.depth : parsed.depth;
   const int length = usedFlat ? flat.length : parsed.length;
   static const std::string RESTYPES = "ARNDCQEGHILKMFPSTWYV";
-  Af2Features F;
+  OutFeatures F;
   F.length = length;
   // makeQueryOnlyFeatures(alignment.query): the numbering and the identity
   {
@@ -821,19 +1005,33 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
   // the whole alignment's profile, float32 as the JavaScript holds it
   std::vector<float> msaProfile((size_t)length * 23, 0.0f);
   if (depth <= (1 << 24)) {
-    std::vector<uint32_t> msaCounts((size_t)length * 23, 0u);
+    std::vector<uint32_t> msaCounts((size_t)length * 32, 0u);
     std::mutex cntMu;
     auto encRows = [&](size_t lo, size_t hi, size_t) {
-      std::vector<uint32_t> localCnt((size_t)length * 23, 0u);
+      std::vector<uint32_t> localCnt((size_t)length * 32, 0u);
+      uint32_t* const lcBase = localCnt.data();
       uint8_t* encBase = encodedData;
+      const uint8_t* const codeLut = CODE.data();
       for (size_t row = lo; row < hi; ++row) {
         const int srcRow = keep[row];
         uint8_t* e = encBase + row * (size_t)length;
         const char* seq = usedFlat ? flat.rowSeq(srcRow) : parsed.sequences[srcRow].data();
-        for (int r = 0; r < length; ++r) {
-          const uint8_t code = CODE[(unsigned char)seq[r]];
+        int r = 0;
+        for (; r + 4 <= length; r += 4) {
+          const uint8_t c0 = codeLut[(unsigned char)seq[r + 0]];
+          const uint8_t c1 = codeLut[(unsigned char)seq[r + 1]];
+          const uint8_t c2 = codeLut[(unsigned char)seq[r + 2]];
+          const uint8_t c3 = codeLut[(unsigned char)seq[r + 3]];
+          e[r + 0] = c0; e[r + 1] = c1; e[r + 2] = c2; e[r + 3] = c3;
+          ++lcBase[(size_t)(r + 0) * 32 + c0];
+          ++lcBase[(size_t)(r + 1) * 32 + c1];
+          ++lcBase[(size_t)(r + 2) * 32 + c2];
+          ++lcBase[(size_t)(r + 3) * 32 + c3];
+        }
+        for (; r < length; ++r) {
+          const uint8_t code = codeLut[(unsigned char)seq[r]];
           e[r] = code;
-          ++localCnt[(size_t)r * 23 + code];
+          ++lcBase[(size_t)r * 32 + code];
         }
       }
       std::lock_guard<std::mutex> lk(cntMu);
@@ -841,7 +1039,11 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     };
     if ((size_t)depth * (size_t)length >= (size_t)512 * 1024) detail::parallelFor((size_t)depth, 256, encRows);
     else encRows(0, (size_t)depth, 0);
-    for (size_t i = 0; i < msaProfile.size(); ++i) msaProfile[i] = (float)((double)(float)msaCounts[i] / depth);
+    for (int r = 0; r < length; ++r) {
+      const uint32_t* src = msaCounts.data() + (size_t)r * 32;
+      float* dst = msaProfile.data() + (size_t)r * 23;
+      for (int c = 0; c < 23; ++c) dst[c] = (float)((double)(float)src[c] / depth);
+    }
   } else {
     uint8_t* encBase = encodedData;
     for (int row = 0; row < depth; ++row) {
@@ -955,8 +1157,10 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
 #endif
   F.passes.resize(nPasses);
 
-  // Pre-allocate all passes' output vectors concurrently across workers (largest first for optimal DRAM/page-fault overlap).
-  struct AllocTask { size_t k; int kind; size_t n; float val; };
+  // Pre-allocate all passes' output buffers: for RawOut, calloc provides OS demand-zeroed pages
+  // for large sparse/zero-default tensors (msaFeat, extraHasDeletion, extraDeletionValue) with
+  // zero CPU zero-fill instructions, and extraMsa is allocated uninitialized for direct int32 fill.
+  struct AllocTask { size_t k; int kind; size_t n; float val; bool zeroExtra; };
   std::vector<AllocTask> allocTasks;
   allocTasks.reserve(nPasses * 6);
   size_t totalOutFloats = 0;
@@ -970,38 +1174,90 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     const size_t nMsaMask = (size_t)centres * (size_t)length;
     const size_t nExtra = (size_t)extraSequences * (size_t)length;
     totalOutFloats += nMsaFeat + nMsaMask + 4 * nExtra;
-    allocTasks.push_back({k, 0, nMsaFeat, 0.0f});
-    allocTasks.push_back({k, 2, nExtra, 0.0f});
-    allocTasks.push_back({k, 3, nExtra, 0.0f});
-    allocTasks.push_back({k, 4, nExtra, 0.0f});
-    allocTasks.push_back({k, 5, nExtra, extras > 0 ? 1.0f : 0.0f});
-    allocTasks.push_back({k, 1, nMsaMask, 1.0f});
+    allocTasks.push_back({k, 0, nMsaFeat, 0.0f, false});
+    allocTasks.push_back({k, 2, nExtra, 0.0f, extras == 0});
+    allocTasks.push_back({k, 3, nExtra, 0.0f, false});
+    allocTasks.push_back({k, 4, nExtra, 0.0f, false});
+    allocTasks.push_back({k, 5, nExtra, extras > 0 ? 1.0f : 0.0f, false});
+    allocTasks.push_back({k, 1, nMsaMask, 1.0f, false});
   }
   std::stable_sort(allocTasks.begin(), allocTasks.end(),
                    [](const AllocTask& a, const AllocTask& b) { return a.n > b.n; });
   auto execAlloc = [&](size_t ti) {
     const auto& t = allocTasks[ti];
-    Af2Pass& out = F.passes[t.k];
-    if (t.kind == 0) out.msaFeat.assign(t.n, t.val);
-    else if (t.kind == 1) out.msaMask.assign(t.n, t.val);
-    else if (t.kind == 2) out.extraMsa.assign(t.n, t.val);
-    else if (t.kind == 3) out.extraHasDeletion.assign(t.n, t.val);
-    else if (t.kind == 4) out.extraDeletionValue.assign(t.n, t.val);
-    else out.extraMsaMask.assign(t.n, t.val);
-  };
-  if (totalOutFloats >= 262144) {
-    std::atomic<size_t> nextAlloc{0};
-    const size_t nAllocWorkers = std::min<size_t>(allocTasks.size(), 8);
-    detail::parallelFor(nAllocWorkers, 1, [&](size_t, size_t, size_t) {
-      for (;;) {
-        const size_t ti = nextAlloc.fetch_add(1, std::memory_order_relaxed);
-        if (ti >= allocTasks.size()) break;
-        execAlloc(ti);
+    OutPass& out = F.passes[t.k];
+    if constexpr (RawOut) {
+      if (t.kind == 0) {
+        out.msaFeat.allocateZeroed(t.n);
+      } else if (t.kind == 1) {
+        out.msaMask.allocate(t.n);
+        af2_detail::fillFloatVal(out.msaMask.asFloat(), t.n, t.val, useAvx2);
+      } else if (t.kind == 2) {
+        out.extraMsa.resize(t.n);
+      } else if (t.kind == 3) {
+        out.extraHasDeletion.allocateZeroed(t.n);
+      } else if (t.kind == 4) {
+        out.extraDeletionValue.allocateZeroed(t.n);
+      } else {
+        if (t.val == 0.0f) {
+          out.extraMsaMask.allocateZeroed(t.n);
+        } else {
+          out.extraMsaMask.allocate(t.n);
+          af2_detail::fillFloatVal(out.extraMsaMask.asFloat(), t.n, t.val, useAvx2);
+        }
       }
-    });
+    } else {
+      auto allocVec = [&](std::vector<float>& v) {
+        v.resize(t.n);
+        if (t.val != 0.0f) af2_detail::fillFloatVal(v.data(), t.n, t.val, useAvx2);
+      };
+      if (t.kind == 0) allocVec(out.msaFeat);
+      else if (t.kind == 1) allocVec(out.msaMask);
+      else if (t.kind == 2) allocVec(out.extraMsa);
+      else if (t.kind == 3) allocVec(out.extraHasDeletion);
+      else if (t.kind == 4) allocVec(out.extraDeletionValue);
+      else allocVec(out.extraMsaMask);
+    }
+  };
+  if constexpr (RawOut) {
+    // Calloc returns demand-zeroed pages immediately; run mask fills in parallel only if large.
+    for (size_t ti = 0; ti < allocTasks.size(); ++ti) {
+      const auto& t = allocTasks[ti];
+      if (t.kind == 0 || t.kind == 2 || t.kind == 3 || t.kind == 4 || (t.kind == 5 && t.val == 0.0f)) execAlloc(ti);
+    }
+    std::vector<size_t> fillIdx;
+    size_t fillElems = 0;
+    for (size_t ti = 0; ti < allocTasks.size(); ++ti) {
+      const auto& t = allocTasks[ti];
+      if (t.kind == 1 || (t.kind == 5 && t.val != 0.0f)) { fillIdx.push_back(ti); fillElems += t.n; }
+    }
+    if (fillElems >= 262144 && fillIdx.size() >= 2) {
+      detail::parallelFor(fillIdx.size(), 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t i = lo; i < hi; ++i) execAlloc(fillIdx[i]);
+      });
+    } else {
+      for (size_t idx : fillIdx) execAlloc(idx);
+    }
   } else {
-    for (size_t ti = 0; ti < allocTasks.size(); ++ti) execAlloc(ti);
+    if (totalOutFloats >= 262144) {
+      std::atomic<size_t> nextAlloc{0};
+      const size_t nAllocWorkers = std::min<size_t>(allocTasks.size(), 8);
+      detail::parallelFor(nAllocWorkers, 1, [&](size_t, size_t, size_t) {
+        for (;;) {
+          const size_t ti = nextAlloc.fetch_add(1, std::memory_order_relaxed);
+          if (ti >= allocTasks.size()) break;
+          execAlloc(ti);
+        }
+      });
+    } else {
+      for (size_t ti = 0; ti < allocTasks.size(); ++ti) execAlloc(ti);
+    }
   }
+
+  auto msaFeatPtr = [](OutPass& pass) noexcept -> float* {
+    if constexpr (RawOut) return pass.msaFeat.asFloat();
+    else return pass.msaFeat.data();
+  };
 
   const uint8_t* const encBase = encodedData;
   const bool multimer = o.multimerClustering;
@@ -1012,7 +1268,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
   // Shared L1-tiled centre-range builder for centre c over columns [colBeg, colEnd) given its exact ascending
   // member list `memIdx[0..numMembers)`. Splitting huge clusters (e.g. query centre) across column ranges lets
   // all workers process them in parallel with 100% 0-ULP bit-identical per-column float32 summation order.
-  auto buildCentreRange = [&](int c, int colBeg, int colEnd, const Plan& p, Af2Pass& out,
+  auto buildCentreRange = [&](int c, int colBeg, int colEnd, const Plan& p, OutPass& out,
                               const int* memIdx, size_t numMembers, const float* rowWeightPtr,
                               float countOrShare, bool clusterOv) {
     const uint8_t* const cCodes = p.centerCodes.data() + (size_t)c * (size_t)length;
@@ -1021,7 +1277,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     const uint8_t* const cDel8 = delStore.rowPtr(cDelRow);
     const bool cRowOv = delStore.rowOv(cDelRow);
     const size_t cBaseCell = (size_t)cDelRow * (size_t)length;
-    float* const dstBase = out.msaFeat.data() + (size_t)c * (size_t)length * 49;
+    float* const dstBase = msaFeatPtr(out) + (size_t)c * (size_t)length * 49;
 
     // Fast path for empty cluster (0 assigned members).
     if (numMembers == 0) {
@@ -1051,13 +1307,13 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
       return;
     }
 
-    // Small-cluster direct path (<= 8 members): accumulate directly into L1-hot o49[25..47], zero prof buffer or memset!
-    if (numMembers <= 8) {
-      const uint8_t* mEnc[8];
-      const uint8_t* mDel[8];
-      bool mOv[8];
-      size_t mBase[8];
-      float mW[8];
+    // Small-cluster direct path (<= 24 members): accumulate directly into L1-hot o49[25..47], zero prof buffer or memset!
+    if (numMembers <= 24) {
+      const uint8_t* mEnc[24];
+      const uint8_t* mDel[24];
+      bool mOv[24];
+      size_t mBase[24];
+      float mW[24];
       for (size_t i = 0; i < numMembers; ++i) {
         const int e = memIdx[i];
         const int row = p.pool[e];
@@ -1070,117 +1326,127 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
       }
       if (!multimer) {
         const float count = countOrShare;
-        float divLut[10];
+        float divLut[26];
         for (size_t m = 1; m <= numMembers + 1; ++m) divLut[m] = (float)((double)(float)m / (double)count);
-        for (int r = colBeg; r < colEnd; ++r) {
-          float* o49 = dstBase + (size_t)r * 49;
-          const uint8_t cc = cCodes[r];
-          o49[cc] = 1.0f;
-          uint32_t nz = 1u << cc;
-          o49[25 + cc] = 1.0f;
-          float ds = 0.0f;
-          const uint8_t cdv = cDel8[r];
-          if (cdv != 0) {
-            if (cdv < 255 || !cRowOv) {
-              ds = (float)cdv;
-              o49[23] = 1.0f;
-              o49[24] = delValLut255[cdv];
-            } else {
-              ds = (float)detail::lookupOverflow(delStore.delOverflow, cBaseCell + (size_t)r);
-              o49[23] = (float)std::min((double)ds, 1.0);
-              o49[24] = fastDeletionValueF(ds);
+        for (int r0 = colBeg; r0 < colEnd; r0 += 64) {
+          const int r1 = std::min(colEnd, r0 + 64);
+          for (int r = r0; r < r1; ++r) {
+            float* o49 = dstBase + (size_t)r * 49;
+            const uint8_t cc = cCodes[r];
+            o49[cc] = 1.0f;
+            uint32_t nz = 1u << cc;
+            o49[25 + cc] = 1.0f;
+            float ds = 0.0f;
+            const uint8_t cdv = cDel8[r];
+            if (cdv != 0) {
+              if (cdv < 255 || !cRowOv) {
+                ds = (float)cdv;
+                o49[23] = 1.0f;
+                o49[24] = delValLut255[cdv];
+              } else {
+                ds = (float)detail::lookupOverflow(delStore.delOverflow, cBaseCell + (size_t)r);
+                o49[23] = (float)std::min((double)ds, 1.0);
+                o49[24] = fastDeletionValueF(ds);
+              }
             }
-          }
-          for (size_t i = 0; i < numMembers; ++i) {
-            const uint8_t code = mEnc[i][r];
-            o49[25 + code] = o49[25 + code] + 1.0f;
-            nz |= (1u << code);
-            const uint8_t dv = mDel[i][r];
-            if (dv != 0) {
-              const float v = (dv == 255 && mOv[i]) ? (float)detail::lookupOverflow(delStore.delOverflow, mBase[i] + (size_t)r)
-                                                    : (float)dv;
-              ds = ds + v;
+            for (size_t i = 0; i < numMembers; ++i) {
+              const uint8_t code = mEnc[i][r];
+              o49[25 + code] = o49[25 + code] + 1.0f;
+              nz |= (1u << code);
+              const uint8_t dv = mDel[i][r];
+              if (dv != 0) {
+                const float v = (dv == 255 && mOv[i]) ? (float)detail::lookupOverflow(delStore.delOverflow, mBase[i] + (size_t)r)
+                                                      : (float)dv;
+                ds = ds + v;
+              }
             }
+            while (nz) {
+              const int code = af2_detail::ctz32(nz);
+              nz &= nz - 1u;
+              o49[25 + code] = divLut[(int)o49[25 + code]];
+            }
+            if (ds != 0.0f) o49[48] = (float)deletionValue((double)ds / (double)count);
           }
-          while (nz) {
-            const int code = af2_detail::ctz32(nz);
-            nz &= nz - 1u;
-            o49[25 + code] = divLut[(int)o49[25 + code]];
-          }
-          if (ds != 0.0f) o49[48] = (float)deletionValue((double)ds / (double)count);
         }
       } else {
         const double denominator = (double)length * countOrShare + 1;
-        for (int r = colBeg; r < colEnd; ++r) {
-          float* o49 = dstBase + (size_t)r * 49;
-          const uint8_t cc = cCodes[r];
-          o49[cc] = 1.0f;
-          uint32_t nz = 1u << cc;
-          double deletion = 0.0;
-          const uint8_t cdv = cDel8[r];
-          if (cdv != 0) {
-            if (cdv < 255 || !cRowOv) {
-              deletion = (double)cdv;
-              o49[23] = 1.0f;
-              o49[24] = delValLut255[cdv];
-            } else {
-              const float delVal = (float)detail::lookupOverflow(delStore.delOverflow, cBaseCell + (size_t)r);
-              deletion = (double)delVal;
-              o49[23] = (float)std::min(deletion, 1.0);
-              o49[24] = fastDeletionValueF(delVal);
+        for (int r0 = colBeg; r0 < colEnd; r0 += 64) {
+          const int r1 = std::min(colEnd, r0 + 64);
+          for (int r = r0; r < r1; ++r) {
+            float* o49 = dstBase + (size_t)r * 49;
+            const uint8_t cc = cCodes[r];
+            o49[cc] = 1.0f;
+            uint32_t nz = 1u << cc;
+            double deletion = 0.0;
+            const uint8_t cdv = cDel8[r];
+            if (cdv != 0) {
+              if (cdv < 255 || !cRowOv) {
+                deletion = (double)cdv;
+                o49[23] = 1.0f;
+                o49[24] = delValLut255[cdv];
+              } else {
+                const float delVal = (float)detail::lookupOverflow(delStore.delOverflow, cBaseCell + (size_t)r);
+                deletion = (double)delVal;
+                o49[23] = (float)std::min(deletion, 1.0);
+                o49[24] = fastDeletionValueF(delVal);
+              }
             }
-          }
-          float ds = 0.0f;
-          for (size_t i = 0; i < numMembers; ++i) {
-            const uint8_t code = mEnc[i][r];
-            o49[25 + code] = o49[25 + code] + mW[i];
-            nz |= (1u << code);
-            const uint8_t dv = mDel[i][r];
-            if (dv != 0) {
-              const float v = (dv == 255 && mOv[i]) ? (float)detail::lookupOverflow(delStore.delOverflow, mBase[i] + (size_t)r)
-                                                    : (float)dv;
-              ds = ds + mW[i] * v;
+            float ds = 0.0f;
+            for (size_t i = 0; i < numMembers; ++i) {
+              const uint8_t code = mEnc[i][r];
+              o49[25 + code] = o49[25 + code] + mW[i];
+              nz |= (1u << code);
+              const uint8_t dv = mDel[i][r];
+              if (dv != 0) {
+                const float v = (dv == 255 && mOv[i]) ? (float)detail::lookupOverflow(delStore.delOverflow, mBase[i] + (size_t)r)
+                                                      : (float)dv;
+                ds = ds + mW[i] * v;
+              }
             }
+            while (nz) {
+              const int code = af2_detail::ctz32(nz);
+              nz &= nz - 1u;
+              o49[25 + code] = (float)(((double)length * o49[25 + code] + (code == cc ? 1 : 0)) / denominator);
+            }
+            const double num = (double)length * ds + deletion;
+            if (num != 0.0) o49[48] = (float)deletionValue(num / denominator);
           }
-          while (nz) {
-            const int code = af2_detail::ctz32(nz);
-            nz &= nz - 1u;
-            o49[25 + code] = (float)(((double)length * o49[25 + code] + (code == cc ? 1 : 0)) / denominator);
-          }
-          const double num = (double)length * ds + deletion;
-          if (num != 0.0) o49[48] = (float)deletionValue(num / denominator);
         }
       }
       return;
     }
 
-    // Medium/large cluster path: L1-resident column strip (512 cols for uint16 monomer = 24KB; 256 cols for float multimer = 24KB).
+    // Medium/large cluster path: L1-resident power-of-2-stride column strip with AVX2 non-zero-only flush.
     if (!multimer) {
-      constexpr int STRIP = 512;
+      constexpr int STRIP = 256;
       const float count = countOrShare;
       const size_t lutLen = std::min<size_t>(numMembers + 2, 4096);
       float divLut[4096];
       divLut[0] = 0.0f;
       for (size_t m = 1; m < lutLen; ++m) divLut[m] = (float)((double)(float)m / (double)count);
-      const bool allInLut = (numMembers + 1) < 4096;
 
-      const bool useIntProf = (numMembers + 1) <= 65535;
-      const bool useIntDel = useIntProf && !clusterOv;  // max sum <= 65536 * 254 < 2^24 (exact in float32)
+      const bool useU8Prof = (numMembers + 1) <= 255;
+      const bool useU16Prof = !useU8Prof && (numMembers + 1) <= 65535;
+      const bool useIntDel = (numMembers + 1) <= 65535 && !clusterOv;  // max sum <= 65536 * 254 < 2^24 (exact in float32)
 
-      uint16_t prof16[STRIP * 24];
-      std::vector<float> profF(useIntProf ? 0 : (size_t)STRIP * 24);
+      alignas(32) uint8_t prof8[STRIP][32];
+      alignas(32) uint16_t prof16[STRIP][32];
+      std::vector<float> profF((!useU8Prof && !useU16Prof) ? (size_t)STRIP * 32 : 0);
       uint32_t delInt[STRIP];
       float delF[STRIP];
 
       for (int r0 = colBeg; r0 < colEnd; r0 += STRIP) {
         const int r1 = std::min(colEnd, r0 + STRIP);
         const int w = r1 - r0;
-        if (useIntProf) {
-          std::memset(prof16, 0, (size_t)w * 24 * sizeof(uint16_t));
-          for (int k = 0; k < w; ++k) prof16[k * 24 + cCodes[r0 + k]] = 1;
+        if (useU8Prof) {
+          std::memset(prof8, 0, (size_t)w * 32 * sizeof(uint8_t));
+          for (int k = 0; k < w; ++k) prof8[k][cCodes[r0 + k]] = 1;
+        } else if (useU16Prof) {
+          std::memset(prof16, 0, (size_t)w * 32 * sizeof(uint16_t));
+          for (int k = 0; k < w; ++k) prof16[k][cCodes[r0 + k]] = 1;
         } else {
-          std::memset(profF.data(), 0, (size_t)w * 24 * sizeof(float));
-          for (int k = 0; k < w; ++k) profF[k * 24 + cCodes[r0 + k]] = 1.0f;
+          std::memset(profF.data(), 0, (size_t)w * 32 * sizeof(float));
+          for (int k = 0; k < w; ++k) profF[(size_t)k * 32 + cCodes[r0 + k]] = 1.0f;
         }
         if (useIntDel) {
           for (int k = 0; k < w; ++k) delInt[k] = cDel8[r0 + k];
@@ -1200,12 +1466,27 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
           const uint8_t* const er = encBase + (size_t)row * (size_t)length + r0;
           const int mDelRow = delRowOf(row);
           const uint8_t* const md8 = delStore.rowPtr(mDelRow) + r0;
-          if (useIntProf) {
-            for (int k = 0; k < w; ++k) ++prof16[k * 24 + er[k]];
+          if (useU8Prof) {
+            uint8_t (*pr)[32] = prof8;
+            int k = 0;
+            for (; k + 4 <= w; k += 4, pr += 4) {
+              ++pr[0][er[k + 0]]; ++pr[1][er[k + 1]];
+              ++pr[2][er[k + 2]]; ++pr[3][er[k + 3]];
+            }
+            for (; k < w; ++k, ++pr) ++pr[0][er[k]];
+          } else if (useU16Prof) {
+            uint16_t (*pr)[32] = prof16;
+            int k = 0;
+            for (; k + 4 <= w; k += 4, pr += 4) {
+              ++pr[0][er[k + 0]]; ++pr[1][er[k + 1]];
+              ++pr[2][er[k + 2]]; ++pr[3][er[k + 3]];
+            }
+            for (; k < w; ++k, ++pr) ++pr[0][er[k]];
           } else {
-            for (int k = 0; k < w; ++k) {
-              const int idx = k * 24 + er[k];
-              profF[idx] = profF[idx] + 1.0f;
+            float* pr = profF.data();
+            for (int k = 0; k < w; ++k, pr += 32) {
+              const uint8_t code = er[k];
+              pr[code] = pr[code] + 1.0f;
             }
           }
           if (useIntDel) {
@@ -1265,17 +1546,34 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
               o49[24] = fastDeletionValueF(delVal);
             }
           }
-          if (allInLut) {
-            const uint16_t* pr = prof16 + k * 24;
-            for (int code = 0; code < 23; ++code) o49[25 + code] = divLut[pr[code]];
-          } else if (useIntProf) {
-            const uint16_t* pr = prof16 + k * 24;
-            for (int code = 0; code < 23; ++code) {
-              const uint16_t cnt = pr[code];
-              if (cnt) o49[25 + code] = cnt < lutLen ? divLut[cnt] : (float)((double)(float)cnt / (double)count);
+          if (useU8Prof) {
+#if LF_AF2_X86_AVX2
+            if (useAvx2) {
+              af2_detail::flushProf8Avx2(prof8[k], divLut, o49 + 25);
+            } else
+#endif
+            {
+              const uint8_t* pr = prof8[k];
+              for (int code = 0; code < 23; ++code) {
+                const uint8_t cnt = pr[code];
+                if (cnt) o49[25 + code] = divLut[cnt];
+              }
+            }
+          } else if (useU16Prof) {
+#if LF_AF2_X86_AVX2
+            if (useAvx2) {
+              af2_detail::flushProf16Avx2(prof16[k], divLut, lutLen, count, o49 + 25);
+            } else
+#endif
+            {
+              const uint16_t* pr = prof16[k];
+              for (int code = 0; code < 23; ++code) {
+                const uint16_t cnt = pr[code];
+                if (cnt) o49[25 + code] = cnt < lutLen ? divLut[cnt] : (float)((double)(float)cnt / (double)count);
+              }
             }
           } else {
-            const float* pr = profF.data() + k * 24;
+            const float* pr = profF.data() + (size_t)k * 32;
             for (int code = 0; code < 23; ++code) {
               if (pr[code] != 0.0f) o49[25 + code] = (float)((double)pr[code] / (double)count);
             }
@@ -1287,7 +1585,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     } else {
       constexpr int STRIP = 256;
       const double denominator = (double)length * countOrShare + 1;
-      float profF[STRIP * 24];
+      alignas(32) float profF[STRIP][24];
       float delF[STRIP];
 
       for (int r0 = colBeg; r0 < colEnd; r0 += STRIP) {
@@ -1311,34 +1609,43 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
           const int mDelRow = delRowOf(row);
           const uint8_t* const md8 = delStore.rowPtr(mDelRow) + r0;
           const bool mOv = delStore.rowOv(mDelRow);
-          for (int k = 0; k < w; ++k) {
-            const int idx = k * 24 + er[k];
-            profF[idx] = profF[idx] + weight;
+          float (*pr)[24] = profF;
+          int k = 0;
+          for (; k + 4 <= w; k += 4, pr += 4) {
+            const uint8_t c0 = er[k + 0], c1 = er[k + 1], c2 = er[k + 2], c3 = er[k + 3];
+            pr[0][c0] = pr[0][c0] + weight;
+            pr[1][c1] = pr[1][c1] + weight;
+            pr[2][c2] = pr[2][c2] + weight;
+            pr[3][c3] = pr[3][c3] + weight;
+          }
+          for (; k < w; ++k, ++pr) {
+            const uint8_t c0 = er[k];
+            pr[0][c0] = pr[0][c0] + weight;
           }
           if (!mOv) {
-            int k = 0;
-            for (; k + 7 < w; k += 8) {
+            int dk = 0;
+            for (; dk + 7 < w; dk += 8) {
               uint64_t dw = 0;
-              std::memcpy(&dw, md8 + k, 8);
+              std::memcpy(&dw, md8 + dk, 8);
               if (dw != 0) {
                 for (int q = 0; q < 8; ++q) {
-                  const uint8_t dv = md8[k + q];
-                  if (dv) delF[k + q] = delF[k + q] + weight * (float)dv;
+                  const uint8_t dv = md8[dk + q];
+                  if (dv) delF[dk + q] = delF[dk + q] + weight * (float)dv;
                 }
               }
             }
-            for (; k < w; ++k) {
-              const uint8_t dv = md8[k];
-              if (dv) delF[k] = delF[k] + weight * (float)dv;
+            for (; dk < w; ++dk) {
+              const uint8_t dv = md8[dk];
+              if (dv) delF[dk] = delF[dk] + weight * (float)dv;
             }
           } else {
             const size_t mBase = (size_t)mDelRow * (size_t)length + (size_t)r0;
-            for (int k = 0; k < w; ++k) {
-              const uint8_t dv = md8[k];
+            for (int dk = 0; dk < w; ++dk) {
+              const uint8_t dv = md8[dk];
               if (dv) {
-                const float v = dv == 255 ? (float)detail::lookupOverflow(delStore.delOverflow, mBase + (size_t)k)
+                const float v = dv == 255 ? (float)detail::lookupOverflow(delStore.delOverflow, mBase + (size_t)dk)
                                           : (float)dv;
-                delF[k] = delF[k] + weight * v;
+                delF[dk] = delF[dk] + weight * v;
               }
             }
           }
@@ -1364,10 +1671,10 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
               o49[24] = fastDeletionValueF(delVal);
             }
           }
-          const float* pr = profF + k * 24;
+          const float* pr = profF[k];
 #if LF_AF2_X86_AVX2
           if (useAvx2) {
-            af2_detail::writeMultimerProfAvx2(pr, cc, lenD, denominator, o49 + 25);
+            af2_detail::flushMultimerProfNzAvx2(pr, cc, lenD, denominator, o49 + 25);
           } else
 #endif
           {
@@ -1406,7 +1713,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
   // keeps a single L3-resident bitplane maskTable active at a time with zero nested threads.
   for (size_t k = 0; k < nPasses; ++k) {
     Plan& p = plans[k];
-    Af2Pass& out = F.passes[k];
+    OutPass& out = F.passes[k];
     const int centres = (int)p.centers.size();
     const int members = (int)p.pool.size();
 
@@ -1423,7 +1730,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
     }
 
     // nearestCentres: the centre agreeing with the row at the most residues (a masked centre residue agrees with none)
-    // Bit-sliced Harley-Seal CSA + MSB-first bitplane argmax: 256 centres/block on AVX2, 64 centres/block on scalar.
+    // Bit-sliced Harley-Seal CSA + MSB-first bitplane argmax: 256 centres/block on AVX2, 64 on scalar.
     const bool useAvx2Path = useAvx2 && centres > 64;
     const int blkCentres = useAvx2Path ? 256 : 64;
     const int wordsPerMask = useAvx2Path ? 4 : 1;
@@ -1776,7 +2083,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
               const uint8_t* const cDel8 = delStore.rowPtr(cDelRow);
               const bool cRowOv = delStore.rowOv(cDelRow);
               const size_t cBaseCell = (size_t)cDelRow * (size_t)length;
-              float* const dstBase = out.msaFeat.data() + (size_t)c * (size_t)length * 49;
+              float* const dstBase = msaFeatPtr(out) + (size_t)c * (size_t)length * 49;
               for (int k = 0; k < w; ++k) {
                 const int r = r0 + k;
                 float* o49 = dstBase + (size_t)r * 49;
@@ -2010,7 +2317,7 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
       for (size_t gi = lo; gi < hi; ++gi) {
         while (gi >= extraPassOff[pk + 1]) ++pk;
         const size_t e = gi - extraPassOff[pk];
-        Af2Pass& out = F.passes[pk];
+        OutPass& out = F.passes[pk];
         const int row = plans[pk].extras[e];
         const uint8_t* const er = encBase + (size_t)row * (size_t)length;
         const int dRow = delRowOf(row);
@@ -2018,21 +2325,40 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
         const bool rowOv = delStore.rowOv(dRow);
         const size_t baseCell = (size_t)dRow * (size_t)length;
         const size_t dstOff = e * (size_t)length;
+        if constexpr (RawOut) {
 #if LF_AF2_X86_AVX2
-        if (useAvx2) {
-          af2_detail::fillExtraRowAvx2(er, d8, length, rowOv, baseCell, delStore.delOverflow,
-                                       delValLut255.data(),
-                                       out.extraMsa.data() + dstOff,
-                                       out.extraHasDeletion.data() + dstOff,
-                                       out.extraDeletionValue.data() + dstOff);
-        } else
+          if (useAvx2) {
+            af2_detail::fillExtraRowIntAvx2(er, d8, length, rowOv, baseCell, delStore.delOverflow,
+                                            delValLut255.data(),
+                                            out.extraMsa.data() + dstOff,
+                                            out.extraHasDeletion.asFloat() + dstOff,
+                                            out.extraDeletionValue.asFloat() + dstOff);
+          } else
 #endif
-        {
-          af2_detail::fillExtraRowScalar(er, d8, length, rowOv, baseCell, delStore.delOverflow,
+          {
+            af2_detail::fillExtraRowIntScalar(er, d8, length, rowOv, baseCell, delStore.delOverflow,
+                                              delValLut255.data(),
+                                              out.extraMsa.data() + dstOff,
+                                              out.extraHasDeletion.asFloat() + dstOff,
+                                              out.extraDeletionValue.asFloat() + dstOff);
+          }
+        } else {
+#if LF_AF2_X86_AVX2
+          if (useAvx2) {
+            af2_detail::fillExtraRowAvx2(er, d8, length, rowOv, baseCell, delStore.delOverflow,
                                          delValLut255.data(),
                                          out.extraMsa.data() + dstOff,
                                          out.extraHasDeletion.data() + dstOff,
                                          out.extraDeletionValue.data() + dstOff);
+          } else
+#endif
+          {
+            af2_detail::fillExtraRowScalar(er, d8, length, rowOv, baseCell, delStore.delOverflow,
+                                           delValLut255.data(),
+                                           out.extraMsa.data() + dstOff,
+                                           out.extraHasDeletion.data() + dstOff,
+                                           out.extraDeletionValue.data() + dstOff);
+          }
         }
       }
     };
@@ -2042,6 +2368,14 @@ inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options&
       fillExtras(0, totalExtraRows, 0);
   }
   return F;
+}
+
+inline Af2Features makeA3mFeatures(const std::string& a3mText, const Af2Options& o) {
+  return makeA3mFeaturesImpl<false>(a3mText, o);
+}
+
+inline Af2RawFeatures makeA3mFeaturesRaw(const std::string& a3mText, const Af2Options& o) {
+  return makeA3mFeaturesImpl<true>(a3mText, o);
 }
 
 struct Af2Export { Entries entries; std::vector<std::string> said; std::string searchA3m;
@@ -2211,7 +2545,7 @@ inline Af2Export exportAf2(const Args& args) {
       }
       // Explicit A3Ms belong to chain copies, even when their query sequences match.
       a3m = search::mergeByChain(chainA3ms, isMultimer ? "multimer" : "monomer", any,
-                                 [&](size_t c) -> const std::string& { return paired[c]; }).a3m;
+                                 [&](size_t c) -> const std::string& { return paired[c]; }, false).a3m;
     } else if (!a3mPath.empty()) {
       a3m = readAlignment(a3mPath);
       // ColabFold's "#<lengths>\t<copies>" line is all that tells its complex's alignment from one chain's
@@ -2273,7 +2607,7 @@ inline Af2Export exportAf2(const Args& args) {
     o.maskFraction = v;
   }
   o.multimerClustering = isMultimer;    // (export_input.mjs: multimerClustering)
-  Af2Features F = makeA3mFeatures(a3m, o);
+  Af2RawFeatures F = makeA3mFeaturesRaw(a3m, o);
   const auto numbering = readResidueNumbering(args);
   std::vector<int> outputResidueIndex;
   int at = 0;
@@ -2293,43 +2627,15 @@ inline Af2Export exportAf2(const Args& args) {
   E.i("asym_id", F.chainAware ? F.asymId : std::vector<int>(L, 0));
   E.i("entity_id", F.chainAware ? F.entityId : std::vector<int>(L, 0));
   E.i("sym_id", F.chainAware ? F.symId : std::vector<int>(L, 0));
-  std::vector<std::vector<int>> extraMsaInts(F.passes.size());
-  {
-    size_t totalExtraElems = 0;
-    for (const auto& p : F.passes) totalExtraElems += p.extraMsa.size();
-#if LF_AF2_X86_AVX2
-    const bool useAvx2Cast = af2_detail::af2HasAvx2();
-#else
-    const bool useAvx2Cast = false;
-#endif
-    auto convPasses = [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        const auto& src = F.passes[k].extraMsa;
-        auto& dst = extraMsaInts[k];
-        dst.resize(src.size());
-#if LF_AF2_X86_AVX2
-        if (useAvx2Cast) {
-          af2_detail::floatToIntAvx2(src.data(), dst.data(), src.size());
-          continue;
-        }
-#endif
-        (void)useAvx2Cast;
-        for (size_t i = 0; i < src.size(); ++i) dst[i] = (int)src[i];
-      }
-    };
-    if (F.passes.size() > 1 && totalExtraElems >= 262144) detail::parallelFor(F.passes.size(), 1, convPasses);
-    else convPasses(0, F.passes.size(), 0);
-  }
   for (size_t k = 0; k < F.passes.size(); ++k) {          // (each pass's arrays moved in: F is not read after)
-    Af2Pass& p = F.passes[k];
+    Af2RawPass& p = F.passes[k];
     std::string f = "f" + std::to_string(k) + "/";
-    E.t(f + "msa_feat", std::move(p.msaFeat));
-    E.t(f + "msa_mask", std::move(p.msaMask));
-    E.i(f + "extra_msa", std::move(extraMsaInts[k]));
-    std::vector<float>().swap(p.extraMsa);
-    E.t(f + "extra_has_deletion", std::move(p.extraHasDeletion));
-    E.t(f + "extra_deletion_value", std::move(p.extraDeletionValue));
-    E.t(f + "extra_msa_mask", std::move(p.extraMsaMask));
+    E.tRaw(f + "msa_feat", std::move(p.msaFeat));
+    E.tRaw(f + "msa_mask", std::move(p.msaMask));
+    E.i(f + "extra_msa", std::move(p.extraMsa));
+    E.tRaw(f + "extra_has_deletion", std::move(p.extraHasDeletion));
+    E.tRaw(f + "extra_deletion_value", std::move(p.extraDeletionValue));
+    E.tRaw(f + "extra_msa_mask", std::move(p.extraMsaMask));
   }
   // Each chain's k-th template belongs to slot k. Search hits join the first slot.
   const std::string templatePad = args.option("template-pad", "zero");
