@@ -1,5 +1,6 @@
 // c++ -std=c++17 -O2 -ffp-contract=off -Wall -Wextra featurise/template_reader_test.cpp -o template_reader_test
 #include "templates.h"
+#include "nucleo_templates.h"
 #include <cassert>
 #include <iostream>
 
@@ -126,6 +127,13 @@ static void quotedSequence() {
 }
 
 int main() {
+  // AF3 job IDs are alphabetic. Direct callers can also supply numeric IDs.
+  assert(rnaChainKey("1", {"1", "0"}) == 0);
+  assert(rnaChainKey("0", {"1", "0"}) == 1);
+  assert(rnaChainKey("chain_0", {"1", "0"}) == 0);
+  assert(rnaChainKey("A", {"Y", "Z"}) == -1);
+  assert(rnaChainKey("A", {"", "Z"}) == -1);
+  assert(rnaChainKey("B", {}) == 1);
   coordinates();
   residueIds();
   quotedSequence();

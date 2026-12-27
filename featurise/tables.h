@@ -81,7 +81,7 @@ struct FamilyFlags {             // (dialect.h familyFlagsOf: each field from it
   bool msaFree;                     // helico: no MSA module, and the profile and deletion mean zero (no alignment signal)
   bool ccdIdealConformers;          // helico: standard residues on the CCD's ideal coordinates (the dictionary's own)
   bool nucleicUnknownRepC1;         // nucleo1: an unknown nucleotide's (N, DN: no base) representative atom its C1'
-  bool noTemplateEmbedder;          // nucleo1: its bundle carries no template embedder - no slot is built, a template refused
+  bool noTemplateEmbedder;          // nucleo1: no protein template stack, optional C1' slots handled separately
   bool templateResolvedOnly;        // all but alphafold3: a template residue unresolved in the structure is a gap (AF3 reads
                                     // the chain's whole sequence, so an unresolved residue keeps its restype)
   bool templateUncoveredChainGap;   // all but alphafold3, intellifold2: a chain a template slot does not cover keeps the gap

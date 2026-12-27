@@ -23,6 +23,24 @@ def a3m(*rows):
     return "".join(f">{'query' if k == 0 else f'row{k}'}\n{row}\n" for k, row in enumerate(rows))
 
 
+def pdb(residues, chain="A", atom="C1'", first=1):
+    lines = []
+    for k, (x,y,z) in enumerate(residues):
+        lines.append(f"ATOM  {2*k+1:5}  P     G {chain}{first+k:4}       0.000   0.000   0.000  1.00  0.00           P")
+        lines.append(f"ATOM  {2*k+2:5}  {atom:<3}   G {chain}{first+k:4}    {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00           C")
+    return "\n".join(lines) + "\nEND\n"
+
+
+def cif(residues, chain="A", first=1):
+    head = ["data_T", "loop_"] + ["_atom_site." + c for c in (
+        "group_PDB", "id", "type_symbol", "label_atom_id", "label_alt_id", "label_comp_id", "label_asym_id", "label_entity_id",
+        "label_seq_id", "pdbx_PDB_ins_code", "Cartn_x", "Cartn_y", "Cartn_z", "occupancy", "B_iso_or_equiv", "auth_seq_id",
+        "auth_asym_id", "pdbx_PDB_model_num")]
+    rows = [f"""ATOM {k+1} C "C1'" . G {chain} 1 {k+1} ? {x:.3f} {y:.3f} {z:.3f} 1.00 0.00 {first+k} {chain} 1"""
+            for k, (x,y,z) in enumerate(residues)]
+    return "\n".join(head + rows) + "\n#\n"
+
+
 class Nucleo1Test(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -30,15 +48,19 @@ class Nucleo1Test(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.serial = 0
 
-    def export(self, sequences=None, flags=(), family="nucleo1", error=None):
+    def export(self, sequences=None, flags=(), family="nucleo1", error=None, nucleo=None):
         self.serial += 1
         out = self.root / f"features{self.serial}"
         command = [str(BINARY), "af3-featurise", str(out), "--no-weights", f"--family={family}", "--seed=7", *flags]
         if sequences is not None:
             job = self.root / f"job{self.serial}.json"
-            job.write_text(json.dumps(dict(name="job", modelSeeds=[7], sequences=sequences, dialect="alphafold3", version=2)))
+            body = {"name": "job", "modelSeeds": [7], "sequences": sequences, "dialect": "alphafold3", "version": 2}
+            if nucleo is not None:
+                body["nucleo"] = nucleo
+            job.write_text(json.dumps(body))
             command.append(f"--job={job}")
         result = subprocess.run(command, capture_output=True, text=True)
+        self.report = result.stdout + result.stderr
         if error:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
@@ -127,10 +149,166 @@ class Nucleo1Test(unittest.TestCase):
                 oslot = other["batch.tokenAtomsToPseudoBeta.indices"][tok]
                 self.assertEqual(oslot - tok * od, 0 if tok in (0, 11) else 1)
 
-    def test_no_template_slot_and_a_template_is_refused(self):
-        self.assertEqual(self.export([dict(rna=dict(id="A", sequence=HAIRPIN, unpairedMsa=""))])["template.passes"], 0.0)
-        self.export(flags=[f"--sequence={PROTEIN}", "--template=missing.pdb:A"], error="nucleo1 takes no template")
-        self.export(flags=[f"--sequence={PROTEIN}", "--template-search-chains=0"], error="nucleo1 takes no template")
+    def check_slot(self, data, index, expected):
+        p = f"batch.rnaTemplate.{index}"
+        self.assertEqual(data[p + ".mask"], tuple(v is not None for v in expected))
+        self.assertEqual(data[p + ".coords"], tuple(x for xyz in expected for x in (xyz or (0, 0, 0))))
+        self.assertNotIn(p + ".bin", data)
+        self.assertNotIn(p + ".distance", data)
+        self.assertEqual(data["template.passes"], 0)
+
+    def test_job_templates_and_cli_keep_alignment(self):
+        chains = [{"rna": {"id": "A", "sequence": "GGGG", "unpairedMsa": a3m("GGGG", "GUGG")}}]
+        plain = self.export(chains)
+        self.assertEqual(self.export(chains, nucleo={"templates": []}), plain)
+        path = self.root / "frame.pdb"
+        xyz = [(0, 0, 0), (1, 2, 3), (4, 5, 6), (7, 8, 9)]
+        path.write_text(pdb(xyz, chain="R"))
+        # The job's relative file comes first. A mapped origin and a gap have different masks.
+        data = self.export(
+            chains, nucleo={"templates": [{"path": path.name}]}, flags=[f"--template={path}:R@0#1-2+4,{path}:R@0#2"]
+        )
+        self.assertEqual(data["batch.rnaTemplates"], 3)
+        self.check_slot(data, 0, xyz)
+        self.check_slot(data, 1, [*xyz[:2], None, xyz[3]])
+        self.check_slot(data, 2, [None, xyz[1], None, None])
+        self.assertEqual({k: v for k, v in data.items() if not k.startswith("batch.rnaTemplate")}, plain)
+
+    def test_multichain_template_maps_only_rna(self):
+        chains = [
+            {"protein": {"id": "A", "sequence": "GQ", "unpairedMsa": "", "pairedMsa": "", "templates": []}},
+            {"rna": {"id": "Z", "sequence": "GG", "unpairedMsa": ""}},
+            {"rna": {"id": "Y", "sequence": "GG", "unpairedMsa": ""}},
+        ]
+        a, b = (1, 2, 3), (5, 6, 7)
+        # One file places both chains in a common frame. Preserve the job's order.
+        frame = pdb([a, b], "Y").split("END")[0] + pdb([b, a], "Z")
+        fallback = frame.replace("G Y", "G B").replace("G Z", "G C")
+        data = self.export(
+            chains,
+            nucleo={
+                "templates": [
+                    {"text": frame},
+                    {"text": fallback},
+                    {
+                        "text": frame,
+                        "chainMap": {"Z": "Y", "Y": "Z"},
+                        "ranges": {"Z": [[2, 2]]},
+                        "residueMap": {"Y": {"1": 2}},
+                    },
+                    {"text": cif([a, b], chain="XX", first=101), "queryChain": 1, "residueOffset": -100},
+                ]
+            },
+        )
+        self.check_slot(data, 0, [None, None, b, a, a, b])
+        self.check_slot(data, 1, [None, None, a, b, b, a])
+        self.check_slot(data, 2, [None, None, None, b, a, None])
+        self.check_slot(data, 3, [None, None, a, b, None, None])
+        self.export(chains, nucleo={"templates": [{"text": frame, "queryChain": 0}]}, error="non-RNA chain")
+        incomplete = {"text": frame, "chainMap": {"Z": "Y", "Y": "Z"}, "residueOffset": {"Y": 20}}
+        self.export(chains, nucleo={"templates": [incomplete]}, error="mapped 0 tokens for chain Z")
+
+    def test_chain_keys_prefer_query_ids_to_indices_and_positional_letters(self):
+        frame = {"text": pdb([(1, 2, 3)], "R")}
+        chains = [{"rna": {"id": name, "sequence": "GG", "unpairedMsa": ""}} for name in ("Y", "Z")]
+        wrong = dict(frame, chainMap={"A": "R"})
+        self.export(chains, nucleo={"templates": [wrong]}, error="unknown query chain A")
+        wrong = dict(frame, chainMap={"Y": "R"}, ranges={"A": [[1, 2]]})
+        self.export(chains, nucleo={"templates": [wrong]}, error="unknown or duplicate query chain A")
+        data = self.export(
+            chains,
+            nucleo={"templates": [dict(frame, chainMap={key: "R"}) for key in ("Y", "1", "chain_0")]},
+        )
+        self.check_slot(data, 0, [(1, 2, 3), None, None, None])
+        self.check_slot(data, 1, [None, None, (1, 2, 3), None])
+        self.check_slot(data, 2, [(1, 2, 3), None, None, None])
+
+    def test_explicit_mapping_reports_partial_drops_and_clipped_ranges(self):
+        chains = [{"rna": {"id": "Y", "sequence": "GGG", "unpairedMsa": ""}}]
+        frame = {"text": pdb([(1, 2, 3)], "R")}
+        gaps = self.export(chains, nucleo={"templates": [frame]})
+        self.check_slot(gaps, 0, [(1, 2, 3), None, None])
+        self.assertNotIn("warning: RNA template", self.report)
+        partial = dict(frame, ranges=[[1, 5], [8, 9]], residueMap={"1": 1, "2": 9, "3": 10})
+        data = self.export(chains, nucleo={"templates": [partial]})
+        self.check_slot(data, 0, [(1, 2, 3), None, None])
+        self.assertIn("warning: RNA template 0, query chain 0 (file chain R)", self.report)
+        self.assertIn("skipped 2 residueMap entries", self.report)
+        self.assertIn("clipped 2 ranges at query length 3", self.report)
+
+    def test_mmcif_models_gaps_and_insertion_codes(self):
+        a, b = (1, 2, 3), (4, 5, 6)
+        chains = [{"rna": {"id": "A", "sequence": "GGG"}}]
+        head, rows = cif([a, b]).split("ATOM ", 1)
+        first, second = ("ATOM " + rows).splitlines()[:2]
+        # The first model is 7, split over two loops. Author 1 with insertion code 2 is not residue 12.
+        first = first.replace(" ? ", " 2 ")[:-1] + "7"
+        second = second.replace(" 2 A 1", " 3 A 7")
+        other = second.replace(" 3 A 7", " 2 A 9")
+        text = head + first + "\n" + other + "\n" + head[7:] + second + "\n#\n"
+        data = self.export(chains, nucleo={"templates": [{"text": text}]})
+        self.check_slot(data, 0, [a, None, b])
+
+    def test_pdb_first_model_alternates_and_rna_only(self):
+        a, b, other = (1, 2, 3), (4, 5, 6), (7, 8, 9)
+
+        def line(xyz, **kw):
+            return pdb([xyz], **kw).splitlines()[1]
+
+        def alt(xyz, key, occupancy):
+            row = line(xyz, first=2)
+            return row[:16] + key + row[17:54] + f"{occupancy:6.2f}" + row[60:]
+
+        frame = "\n".join(
+            [
+                "MODEL        1",
+                line(other).replace("ATOM  ", "HETATM"),
+                line(other).replace("  G ", " DA "),
+                line(other).replace("  G ", "ALA "),
+                line(other, atom="C1*"),
+                line(a),
+                alt(other, "A", 0.25),
+                alt(b, "B", 0.75),
+                line(a, first=3, atom="C1*"),
+                "ENDMDL",
+                "MODEL        2",
+                line(other, first=4),
+                "ENDMDL",
+            ]
+        )
+        data = self.export([{"rna": {"id": "A", "sequence": "GGGG"}}], nucleo={"templates": [{"text": frame}]})
+        self.check_slot(data, 0, [a, b, a, None])
+
+    def test_malformed_rna_template_never_silently_falls_back(self):
+        chains = [{"rna": {"id": "A", "sequence": "GG"}}]
+        frame = {"text": pdb([(1, 2, 3)])}
+        for block, message in [
+            ({"contacts": []}, "unsupported nucleo field"),
+            ({"templates": {}}, "must be a list"),
+            ({"templates": [frame] * 5}, "at most 4"),
+            ({"templates": [dict(frame, path="x")]}, "names its structure"),
+            ({"templates": [dict(frame, residueMpa={})]}, "unsupported field"),
+            ({"templates": [dict(frame, chainMap={"A": "A"}, chain="A")]}, "chainMap"),
+            ({"templates": [dict(frame, chain="Q")]}, "no RNA chain Q"),
+            ({"templates": [dict(frame, queryChain=0.5)]}, "must be an integer"),
+            ({"templates": [dict(frame, residueOffset=10)]}, "mapped 0 tokens"),
+            ({"templates": [dict(frame, residueMap={"1": 55})]}, "matched 0 tokens"),
+            ({"templates": [dict(frame, residueMap={"X": {"1": 1}})]}, "unknown or duplicate"),
+            ({"templates": [dict(frame, ranges=[[1, 1], [3, 2]])]}, "ordered"),
+        ]:
+            with self.subTest(message=message):
+                self.export(chains, nucleo=block, error=message)
+        self.export(chains, family="alphafold3", nucleo={"templates": [frame]}, error="requires --model=nucleo1")
+        self.export(chains, flags=["--no-span-chains"], nucleo={"templates": [frame]}, error="--no-span-chains")
+        self.export(chains, flags=["--template=x:A@1.5"], error="counts the polymer chains")
+        self.export(chains, flags=["--template=x:A@0#3-1"], error="a range is")
+
+    def test_no_protein_template_and_nothing_unasked(self):
+        plain = self.export([dict(rna=dict(id="A", sequence=HAIRPIN, unpairedMsa=""))])
+        self.assertEqual(plain["template.passes"], 0.0)             # (the AF3 template stack never runs)
+        for key in ("batch.contactMap", "batch.contactMapMask", "batch.rnaTemplates"):
+            self.assertNotIn(key, plain)                            # unconditioned: the trunk skips both modules
+        self.export(flags=[f"--sequence={PROTEIN}", "--template-search-chains=0"], error="nucleo1 takes RNA templates alone")
 
         hits = []
 
@@ -153,18 +331,28 @@ class Nucleo1Test(unittest.TestCase):
         self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=5)))
         msa_server = f"--msa-server=http://127.0.0.1:{server.server_address[1]}"
 
-        # Every template route must refuse BEFORE curl touches --msa-server (0 HTTP hits).
-        self.export(flags=[f"--sequence={PROTEIN}", "--search-templates", msa_server], error="nucleo1 takes no template")
+        # Every protein/searched template route AND invalid --template must refuse BEFORE curl touches --msa-server (0 HTTP hits).
+        self.export(flags=[f"--sequence={PROTEIN}", "--search-templates", msa_server],
+                    error="nucleo1 takes RNA templates alone")
         self.export(flags=[f"--sequence={PROTEIN}", "--search", "--template-search-chains=0", msa_server],
-                    error="nucleo1 takes no template")
+                    error="nucleo1 takes RNA templates alone")
         self.export(flags=[f"--sequence={PROTEIN}", "--search", "--template=missing.pdb:A", msa_server],
-                    error="nucleo1 takes no template")
+                    error="cannot read missing.pdb")
+        prot_only_pdb = self.root / "prot_only.pdb"
+        prot_only_pdb.write_text("ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00  0.00           C\nEND\n")
+        self.export(flags=[f"--sequence={PROTEIN}:{HAIRPIN}", "--kinds=protein,rna", "--search",
+                           f"--template={prot_only_pdb}", msa_server],
+                    error="no RNA chains with C1' atoms found in template")
+        rna_pdb = self.root / "rna_ok.pdb"
+        rna_pdb.write_text("ATOM      1  C1'   G A   1       0.000   0.000   0.000  1.00  0.00           C\nEND\n")
+        self.export(flags=[f"--sequence={PROTEIN}", "--search", f"--template={rna_pdb}", msa_server],
+                    error="query has no RNA chains")
         self.export([dict(protein=dict(id="A", sequence=PROTEIN,
                                        templates=[dict(mmcif="data_t\n#", queryIndices=[], templateIndices=[])]))],
-                    flags=["--search", msa_server], error="nucleo1 takes no template")
+                    flags=["--search", msa_server], error="nucleo1 takes RNA templates alone")
         self.export_raw_job([dict(name="srv_tpl", sequences=[
             dict(proteinChain=dict(sequence=PROTEIN, count=1, useStructureTemplate=True)),
-        ])], flags=["--search", msa_server], error="nucleo1 takes no template")
+        ])], flags=["--search", msa_server], error="nucleo1 takes RNA templates alone")
         self.assertEqual(hits, [], f"template refusal must happen before MMseqs2 search, saw {hits}")
 
         # AlphaFold Server job with useStructureTemplate: false (no search) succeeds.
@@ -181,7 +369,7 @@ class Nucleo1Test(unittest.TestCase):
         self.assertEqual(searched_ok["template.passes"], 0.0)
         self.assertEqual(int(searched_ok["batch.sequences"]), 3)
         self.export(flags=[f"--sequence={PROTEIN}", f"--searched={searched_dir}", "--search-templates"],
-                    error="nucleo1 takes no template")
+                    error="nucleo1 takes RNA templates alone")
         self.assertEqual(hits, [])
 
         # Non-vacuous check: plain --search (no templates) DOES reach the local stub server.

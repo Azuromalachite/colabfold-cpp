@@ -161,6 +161,52 @@ c++ -std=c++17 -O2 -pthread featurise/boltz_affinity_chain_test.cpp -o boltz_aff
 ./boltz_affinity_chain_test
 ```
 
+## RNA templates for Nucleo
+
+With `--family=nucleo1` the native featuriser accepts up to four explicit
+RNA structures. Use `--template=frame.cif:R@0` or add this top-level
+block to a job.
+
+```json
+{
+  "nucleo": {
+    "templates": [
+      {"path": "frame.cif", "chainMap": {"A": "R", "B": "S"}},
+      {"path": "fragment.pdb", "chain": "X", "queryChain": 0, "residueMap": {"4": 10, "5": 12}}
+    ]
+  }
+}
+```
+
+Each entry provides one frame. Use one file with both chains when their
+relative placement is known. Separate entries contribute independent
+frames. Job paths resolve from the job file. Inline `text` can replace
+`path`. Job slots precede comma-separated command-line slots.
+
+* `queryChain` counts polymer chains from zero. `chainMap` maps query chain
+  IDs or indices to file chain IDs. An exact ID takes precedence even for
+  numeric IDs. Use `chain_0` for the first chain when `0` names another chain.
+  Letter keys are positional only if the job gives no chain IDs.
+  Without a mapping, RNA chains match by
+  ID, falling back to RNA chain order only when no IDs match.
+* Query residues count from one. By default the file residue number is the
+  query position minus `residueOffset` (zero if absent). A `residueMap`
+  instead lists the specific query positions and their file numbers.
+  `ranges` takes inclusive pairs of query positions, for example `[[3,8]]`.
+  Each option may also be keyed by query chain. The reader reports how many
+  ranges extend beyond the query and how many requested map entries lack
+  a C1′ atom. Ordinary gaps in a partial structure stay masked.
+* The first model supplies RNA ATOM C1′ coordinates (C1* as fallback).
+  Missing positions have a zero mask. Non-RNA chains remain masked. An
+  empty mapping fails before an alignment search. Protein templates and
+  template searches are unsupported for this family.
+
+A backend implementing Nucleo's RNA template stack reads `batch.rnaTemplates`
+and `batch.rnaTemplate.K.coords` and `.mask` (three floats and one mask per
+token). These fields are absent without templates. The backend needs a
+bundle containing `rna_template_embedding` when any slot is present.
+Run `python3 featurise/nucleo1_test.py` against a fresh host build.
+
 ## Working on it from a port
 
 Initialize the port's submodules with `git submodule update --init --recursive`.

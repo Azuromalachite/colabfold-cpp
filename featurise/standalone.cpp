@@ -146,8 +146,8 @@ MODELS (--model=)
                  as a service for others needs prior notice to Aureka (ai@aureka.com)
   helico         Helico (Open-Athena, Apache-2.0): Protenix v1 conditioned on a residue contact map instead of an
                  alignment (--contacts=); takes no alignment and no template
-  nucleo1        Nucleo (nucleo_post_casp, Apache-2.0): Protenix v1 retrained for RNA, unconditioned; takes an RNA
-                 chain's alignment, no template, and reports ptm_rna. Not published as a blob yet: --weights=<dir>
+  nucleo1        Nucleo (nucleo_post_casp, Apache-2.0): Protenix v1 retrained for RNA. Takes RNA alignments and
+                 optional RNA templates with the corresponding weights. Reports ptm_rna. Use --weights=<dir>
 
 INPUT
   --job=<job.json|input.cif>
@@ -193,6 +193,8 @@ TEMPLATES (up to four slots)
                            separates slots:
                            --template=1brs.pdb:A@0+1brs.pdb:D@1
                            --template='a.pdb:A@0&b.pdb:A@1'
+  For nucleo1 only         --template=<file>[:<chain>][@<query chain>][#<lo>-<hi>], or job nucleo.templates
+                           RNA C1' by residue number, no protein alignment or search. ',' separates slots.
   --no-span-chains         a '+'-joined slot's chains masked from each other, as '&' packs them (it speaks across
                            them by default: one structure's interface)
   --search-templates       each protein chain's best four hits from the MMseqs2 search
