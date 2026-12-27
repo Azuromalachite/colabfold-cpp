@@ -668,7 +668,7 @@ inline std::string resolveJobPath(const std::string& rawPath, const std::string&
 // (maxTemplates: a chain's templates read, the four a fold reads - more only for a training entry, --template-slots;
 // msaBaseDir: non-empty on the CLI job path to resolve unpairedMsaPath/pairedMsaPath relative to the job JSON)
 inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
-                       const std::string& msaBaseDir = "") {
+                       const std::string& msaBaseDir = "", bool consumeMsa = false) {
   auto checkKeys = [](const Json& body, const std::vector<std::string>& allowed, const std::string& where) {
     std::vector<std::string> unknown;
     for (auto& [k, v] : body.o) if (std::find(allowed.begin(), allowed.end(), k) == allowed.end()) unknown.push_back(k);
@@ -734,14 +734,15 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
       body.o.erase(std::remove_if(body.o.begin(), body.o.end(), [](auto& kv) { return kv.first == "templates"; }), body.o.end());
     }
   }
-  std::vector<const Json*> jobs;
+  std::vector<Json*> jobs;
   if (parsed.isArray()) for (auto& j : parsed.a) jobs.push_back(&j);
   else jobs.push_back(&parsed);
   if (jobs.empty()) refuse("that file holds no jobs");
   Job out;
   if (jobs.size() > 1) out.notes.push_back(std::to_string(jobs.size()) + " jobs in the file; loaded the first");
-  static const Json emptyObject = [] { Json j; j.kind = Json::Object; return j; }();
-  const Json& job = jobs[0]->isObject() ? *jobs[0] : emptyObject;
+  Json emptyObject;
+  emptyObject.kind = Json::Object;
+  Json& job = jobs[0]->isObject() ? *jobs[0] : emptyObject;
   validateTypedBonds(job);
   if (!Json::absent(job.get("userCCDPath")))
     refuse("userCCDPath points at a file beside the JSON, which this reader cannot open - inline it as userCCD");
@@ -768,7 +769,7 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
       }
     }
   }
-  const Json* entries = job.get("sequences");
+  Json* entries = job.getMut("sequences");
   if (entries == nullptr || !entries->isArray() || entries->a.empty()) refuse("no `sequences` in that job");
   bool sawEmpty = false, singleSequence = false;
 
@@ -808,14 +809,15 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
   };
 
   for (size_t index = 0; index < entries->a.size(); ++index) {
-    const Json& entry = entries->a[index];
+    Json& entry = entries->a[index];
     size_t keys = entry.isObject() ? entry.o.size() : 0;
     if (keys != 1) refuse("sequences[" + std::to_string(index) + "] has " + std::to_string(keys) + " keys, and an entry names one kind of chain");
     const std::string& key = entry.o[0].first;
     auto type = ENTRY_TYPES.find(key);
     if (type == ENTRY_TYPES.end()) refuse("sequences[" + std::to_string(index) + "]: \"" + key + "\" is not a chain kind this page reads");
-    static const Json emptyBody = [] { Json j; j.kind = Json::Object; return j; }();
-    const Json& body = entry.o[0].second.isObject() ? entry.o[0].second : emptyBody;
+    Json emptyBody;
+    emptyBody.kind = Json::Object;
+    Json& body = entry.o[0].second.isObject() ? entry.o[0].second : emptyBody;
     std::string where = "sequences[" + std::to_string(index) + "] (" + key + ")";
     std::string entryDialect = type->second.second.empty()
       ? ((body.get("ligand") != nullptr || body.get("ion") != nullptr) ? "alphafoldserver" : "alphafold3") : type->second.second;
@@ -886,7 +888,7 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     };
     auto readMsa = [&](const char* inlineField, const char* pathField) {
       OptText t;
-      const Json* v = body.get(inlineField);
+      Json* v = body.getMut(inlineField);
       const Json* p = body.get(pathField);
       if (!Json::absent(v) && !Json::absent(p))
         refuse(where + ": give either " + inlineField + " or " + pathField + ", not both");
@@ -907,7 +909,7 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
       if (!v->isString()) refuse(where + ": " + inlineField + " is A3M text");
       t.present = true;
       if (isBlankText(v->s)) { sawEmpty = true; }
-      else { t.text = v->s; }
+      else { t.text = consumeMsa ? std::move(v->s) : v->s; }
       return t;
     };
     e.hasInlineMsa = true;
@@ -1247,7 +1249,7 @@ inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTempl
                        const std::string& msaBaseDir = "") {
   Json parsed;
   try { parsed = parseJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
-  return jobFromJson(parsed, lifted, maxTemplates, msaBaseDir);
+  return jobFromJson(parsed, lifted, maxTemplates, msaBaseDir, true);
 }
 
 }  // namespace lf

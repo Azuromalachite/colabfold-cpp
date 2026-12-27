@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #if defined(__CUDACC__)
@@ -66,20 +67,26 @@ struct Json {
       if (k == key) return &v;
     return nullptr;
   }
+  Json* getMut(const std::string& key) {
+    if (kind != Object) return nullptr;
+    for (auto& [k, v] : o)
+      if (k == key) return &v;
+    return nullptr;
+  }
   // `undefined` or `null`, which `x ?? y` treats alike
   static bool absent(const Json* v) { return v == nullptr || v->kind == Null; }
 };
 
 class JsonReader {
  public:
-  explicit JsonReader(const std::string& text, bool rejectDuplicates = false) : t(text), strictKeys(rejectDuplicates) {}
+  explicit JsonReader(std::string_view text, bool rejectDuplicates = false) : t(text), strictKeys(rejectDuplicates) {}
   Json parse() {
     Json v = value();
     space();
     if (i != t.size()) fail("Unexpected non-whitespace character after JSON");
     return v;
   }
-  const std::string& text() const noexcept { return t; }
+  std::string_view text() const noexcept { return t; }
   size_t pos() const noexcept { return i; }
   void setPos(size_t p) noexcept { i = p; }
   void skipSpace() { space(); }
@@ -89,7 +96,7 @@ class JsonReader {
 
  private:
   static constexpr int MAX_DEPTH = 256;
-  const std::string& t;
+  std::string_view t;
   bool strictKeys;
   size_t i = 0;
   int depth = 0;
@@ -240,21 +247,30 @@ class JsonReader {
   }
   __attribute__((target("avx2")))
   static size_t findStringEndAvx2(const char* d, size_t pos, size_t n) noexcept {
+    // Scan 64 bytes/iter for '"' alone (skipping tens of thousands of '\n' escapes in A3M strings),
+    // checking preceding backslash parity only on '"' hits.
     const __m256i vQuote = _mm256_set1_epi8('"');
-    const __m256i vSlash = _mm256_set1_epi8('\\');
-    while (pos < n) {
-      while (pos + 32 <= n) {
-        const __m256i v = _mm256_loadu_si256((const __m256i*)(d + pos));
-        const unsigned mask = (unsigned)_mm256_movemask_epi8(
-            _mm256_or_si256(_mm256_cmpeq_epi8(v, vQuote), _mm256_cmpeq_epi8(v, vSlash)));
-        if (mask != 0u) { pos += (size_t)__builtin_ctz(mask); goto found_tok; }
-        pos += 32;
+    auto isUnescapedQuote = [&](size_t q) noexcept -> bool {
+      size_t bs = 0;
+      while (q > bs && d[q - 1 - bs] == '\\') ++bs;
+      return (bs & 1u) == 0u;
+    };
+    while (pos + 64 <= n) {
+      const __m256i m0 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)(d + pos)), vQuote);
+      const __m256i m1 = _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)(d + pos + 32)), vQuote);
+      const unsigned b0 = (unsigned)_mm256_movemask_epi8(m0);
+      const unsigned b1 = (unsigned)_mm256_movemask_epi8(m1);
+      if ((b0 | b1) != 0u) {
+        const size_t q = b0 ? (pos + (size_t)__builtin_ctz(b0)) : (pos + 32 + (size_t)__builtin_ctz(b1));
+        if (isUnescapedQuote(q)) return q;
+        pos = q + 1;
+        continue;
       }
-      while (pos < n && d[pos] != '"' && d[pos] != '\\') ++pos;
-    found_tok:
-      if (pos >= n) return n;
-      if (d[pos] == '"') return pos;
-      pos += 2;
+      pos += 64;
+    }
+    while (pos < n) {
+      if (d[pos] == '"' && isUnescapedQuote(pos)) return pos;
+      ++pos;
     }
     return n;
   }
@@ -269,7 +285,7 @@ class JsonReader {
     const __m256i vSlash = _mm256_set1_epi8('\\');
     const __m256i vCtrlMax = _mm256_set1_epi8(0x1f);
     const __m256i vZero = _mm256_setzero_si256();
-    char buf[16384];
+    char buf[32768];
     char* dst = buf;
     char* const bufLim = buf + sizeof(buf) - 64;
     auto flush = [&]() {
@@ -286,6 +302,11 @@ class JsonReader {
         if (mask == 0u) { i += 32; dst += 32; continue; }
         const size_t off = (size_t)__builtin_ctz(mask);
         i += off; dst += off;
+        if (d[i] == '\\' && i + 1 < n && d[i + 1] == 'n') {
+          *dst++ = '\n';
+          i += 2;
+          continue;
+        }
         goto handle_special;
       }
       if (dst >= bufLim) { flush(); continue; }
@@ -507,7 +528,7 @@ class JsonReader {
       buf[len] = '\0';
       return std::strtod(buf, nullptr);
     }
-    return std::strtod(t.substr(start, len).c_str(), nullptr);
+    return std::strtod(std::string(t.substr(start, len)).c_str(), nullptr);
   }
   Json number() {
     Json v; v.kind = Json::Number;
@@ -516,6 +537,6 @@ class JsonReader {
   }
 };
 
-inline Json parseJson(const std::string& text) { return JsonReader(text).parse(); }
+inline Json parseJson(std::string_view text) { return JsonReader(text).parse(); }
 
 }  // namespace lf
