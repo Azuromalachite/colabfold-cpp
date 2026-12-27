@@ -162,85 +162,152 @@ inline void forEachColumn(AtomArray& a, F visit) {
  * 🔴 A BOND SURVIVES ONLY IF BOTH ENDS DO, and comes back with `min, max` rather than its
  * original direction - which is the reference's, and which the bond list's consumers rely on.
  */
+template <class F>
+inline void forEachColumnPair(AtomArray& dst, const AtomArray& src, F visit) {
+  visit(dst.site.element, src.site.element);
+  visit(dst.site.atomName, src.site.atomName);
+  visit(dst.site.resName, src.site.resName);
+  visit(dst.site.chainId, src.site.chainId);
+  visit(dst.site.insCode, src.site.insCode);
+  visit(dst.site.labelAltId, src.site.labelAltId);
+  visit(dst.site.chemCompType, src.site.chemCompType);
+  visit(dst.ids.pnUnitId, src.ids.pnUnitId);
+  visit(dst.ids.chainIid, src.ids.chainIid);
+  visit(dst.ids.pnUnitIid, src.ids.pnUnitIid);
+
+  visit(dst.site.labelEntityId, src.site.labelEntityId);
+  visit(dst.site.resId, src.site.resId);
+  visit(dst.site.authSeqId, src.site.authSeqId);
+  visit(dst.site.atomId, src.site.atomId);
+  visit(dst.site.charge, src.site.charge);
+  visit(dst.site.atomicNumber, src.site.atomicNumber);
+  visit(dst.site.chainType, src.site.chainType);
+  visit(dst.ids.moleculeId, src.ids.moleculeId);
+  visit(dst.ids.chainEntity, src.ids.chainEntity);
+  visit(dst.ids.pnUnitEntity, src.ids.pnUnitEntity);
+  visit(dst.ids.moleculeEntity, src.ids.moleculeEntity);
+  visit(dst.ids.moleculeIid, src.ids.moleculeIid);
+  visit(dst.stereo.chiralType, src.stereo.chiralType);
+  visit(dst.atomId, src.atomId);
+  visit(dst.tokenId, src.tokenId);
+  visit(dst.withinChainSourceResIdx, src.withinChainSourceResIdx);
+  visit(dst.insertionSourceIdx, src.insertionSourceIdx);
+
+  visit(dst.site.x, src.site.x);
+  visit(dst.site.y, src.site.y);
+  visit(dst.site.z, src.site.z);
+  visit(dst.site.bFactor, src.site.bFactor);
+  visit(dst.site.occupancy, src.site.occupancy);
+  visit(dst.coordToBeNoisedX, src.coordToBeNoisedX);
+  visit(dst.coordToBeNoisedY, src.coordToBeNoisedY);
+  visit(dst.coordToBeNoisedZ, src.coordToBeNoisedZ);
+
+  visit(dst.site.hetero, src.site.hetero);
+  visit(dst.site.isPolymer, src.site.isPolymer);
+  visit(dst.site.isAromatic, src.site.isAromatic);
+  visit(dst.site.isLeavingAtom, src.site.isLeavingAtom);
+  visit(dst.stereo.stereogenicBondAtoms, src.stereo.stereogenicBondAtoms);
+  visit(dst.isProtein, src.isProtein);
+  visit(dst.isRna, src.isRna);
+  visit(dst.isDna, src.isDna);
+  visit(dst.isNucleicAcid, src.isNucleicAcid);
+  visit(dst.isProteinBackbone, src.isProteinBackbone);
+  visit(dst.isRnaBackbone, src.isRnaBackbone);
+  visit(dst.isDnaBackbone, src.isDnaBackbone);
+  visit(dst.isNucleicAcidBackbone, src.isNucleicAcidBackbone);
+  visit(dst.isStandardAa, src.isStandardAa);
+  visit(dst.isStandardOrUnknownAa, src.isStandardOrUnknownAa);
+  visit(dst.isStandardUnknownOrMaskedAa, src.isStandardUnknownOrMaskedAa);
+  visit(dst.isStandardRna, src.isStandardRna);
+  visit(dst.isStandardOrUnknownRna, src.isStandardOrUnknownRna);
+  visit(dst.isStandardUnknownOrMaskedRna, src.isStandardUnknownOrMaskedRna);
+  visit(dst.isStandardDna, src.isStandardDna);
+  visit(dst.isStandardOrUnknownDna, src.isStandardOrUnknownDna);
+  visit(dst.isStandardUnknownOrMaskedDna, src.isStandardUnknownOrMaskedDna);
+  visit(dst.atomize, src.atomize);
+  visit(dst.isCovalentModification, src.isCovalentModification);
+  visit(dst.isUnindexedSource, src.isUnindexedSource);
+  visit(dst.supportsLocalLatent, src.supportsLocalLatent);
+}
+
 inline AtomArray slice(const AtomArray& a, const vector<int>& indices) {
-  AtomArray out = a;
-  out.site.selected.clear();
+  AtomArray out;
+  out.site.noBFactorColumn = a.site.noBFactorColumn;
+  out.site.extra = a.site.extra;
   const size_t nOrig = a.n();
-  auto take = [&](auto& dst) {
-    using T = typename std::decay_t<decltype(dst)>::value_type;
-    if (dst.size() != nOrig) { dst.clear(); return; }
-    vector<T> picked;
-    picked.reserve(indices.size());
-    for (int idx : indices) picked.push_back(dst[idx]);
-    dst = std::move(picked);
+  const size_t nOut = indices.size();
+  auto take = [&](auto& dst, const auto& src) {
+    if (src.size() != nOrig) return;
+    dst.reserve(nOut);
+    for (int idx : indices) dst.push_back(src[idx]);
   };
-  forEachColumn(out, take);
-  out.site.n = indices.size();
-  for (auto& [name, v] : out.ann.ints) take(v);
-  for (auto& [name, v] : out.ann.strings) take(v);
-  for (auto& [name, v] : out.ann.floats) {
-    // A three-wide annotation is `n * 3` long, so it is resliced a ROW at a time.
-    if (v.size() == nOrig) { take(v); continue; }
-    if (v.size() != nOrig * 3) { v.clear(); continue; }
-    vector<double> picked;
-    picked.reserve(indices.size() * 3);
-    for (int idx : indices) {
-      for (int k = 0; k < 3; ++k) picked.push_back(v[(size_t)idx * 3 + k]);
-    }
-    v = std::move(picked);
+  forEachColumnPair(out, a, take);
+  out.site.n = nOut;
+  for (const auto& [name, v] : a.ann.ints) {
+    auto& dst = out.ann.ints[name];
+    take(dst, v);
   }
-  std::map<int, int> oldToNew;
-  for (size_t i = 0; i < indices.size(); ++i) oldToNew[indices[i]] = (int)i;
-  out.bonds.clear();
+  for (const auto& [name, v] : a.ann.strings) {
+    auto& dst = out.ann.strings[name];
+    take(dst, v);
+  }
+  for (const auto& [name, v] : a.ann.floats) {
+    auto& dst = out.ann.floats[name];
+    // A three-wide annotation is `n * 3` long, so it is resliced a ROW at a time.
+    if (v.size() == nOrig) { take(dst, v); continue; }
+    if (v.size() != nOrig * 3) continue;
+    dst.reserve(nOut * 3);
+    for (int idx : indices) {
+      const double* row = v.data() + (size_t)idx * 3;
+      dst.push_back(row[0]);
+      dst.push_back(row[1]);
+      dst.push_back(row[2]);
+    }
+  }
+  vector<int> oldToNew(nOrig, -1);
+  for (size_t i = 0; i < nOut; ++i) {
+    const int idx = indices[i];
+    if (idx >= 0 && (size_t)idx < nOrig) oldToNew[idx] = (int)i;
+  }
+  out.bonds.reserve(a.bonds.size());
   for (const cif::Bond& b : a.bonds) {
-    auto u = oldToNew.find(b.u), v = oldToNew.find(b.v);
-    if (u == oldToNew.end() || v == oldToNew.end()) continue;
-    out.bonds.push_back({std::min(u->second, v->second), std::max(u->second, v->second), b.type});
+    if (b.u < 0 || (size_t)b.u >= nOrig || b.v < 0 || (size_t)b.v >= nOrig) continue;
+    const int nu = oldToNew[b.u], nv = oldToNew[b.v];
+    if (nu < 0 || nv < 0) continue;
+    out.bonds.push_back({std::min(nu, nv), std::max(nu, nv), b.type});
   }
   return out;
 }
 
 inline AtomArray slice(const AtomArray& a, int from, int to) {
-  vector<int> indices;
-  for (int i = from; i < to; ++i) indices.push_back(i);
-  return slice(a, indices);
-}
-
-/**
- * `concatAtoms`: the arrays end to end, with each one's bonds shifted by the atoms before it.
- *
- * 🔴 AN ANNOTATION MISSING FROM ONE PART TAKES ITS DEFAULT THERE, not zero and not the previous
- * part's values - which is what makes an inserted stub carry `<M>` for its sequence condition and
- * -1 for its expandable-segment bounds rather than inheriting whatever it was spliced next to.
- */
-/**
- * The same columns of two arrays, in lockstep - which is how `concat` appends without a
- * per-column name anywhere. A single list (`forEachColumn`) would need the caller to know WHICH
- * column it was looking at; this just hands over both.
- */
-template <class F>
-inline void forEachColumnPair(AtomArray& dst, const AtomArray& src, F visit) {
-  AtomArray& s2 = const_cast<AtomArray&>(src);
-  vector<vector<string>*> ds, ss;
-  vector<vector<int>*> di, si;
-  vector<vector<double>*> dd, sd;
-  vector<vector<uint8_t>*> db, sb;
-  auto collect = [](AtomArray& a, vector<vector<string>*>& cs, vector<vector<int>*>& ci,
-                    vector<vector<double>*>& cd, vector<vector<uint8_t>*>& cb) {
-    forEachColumn(a, [&](auto& column) {
-      using V = std::decay_t<decltype(column)>;
-      if constexpr (std::is_same_v<V, vector<string>>) cs.push_back(&column);
-      else if constexpr (std::is_same_v<V, vector<int>>) ci.push_back(&column);
-      else if constexpr (std::is_same_v<V, vector<double>>) cd.push_back(&column);
-      else cb.push_back(&column);
-    });
+  AtomArray out;
+  out.site.noBFactorColumn = a.site.noBFactorColumn;
+  out.site.extra = a.site.extra;
+  const size_t nOrig = a.n();
+  const int lo = std::min((int)nOrig, std::max(0, from));
+  const int hi = std::min((int)nOrig, std::max(lo, to));
+  const size_t nOut = (size_t)(hi - lo);
+  auto takeRange = [&](auto& dst, const auto& src) {
+    if (src.size() != nOrig) return;
+    dst.assign(src.begin() + lo, src.begin() + hi);
   };
-  collect(dst, ds, di, dd, db);
-  collect(s2, ss, si, sd, sb);
-  for (size_t i = 0; i < ds.size(); ++i) visit(*ds[i], *ss[i]);
-  for (size_t i = 0; i < di.size(); ++i) visit(*di[i], *si[i]);
-  for (size_t i = 0; i < dd.size(); ++i) visit(*dd[i], *sd[i]);
-  for (size_t i = 0; i < db.size(); ++i) visit(*db[i], *sb[i]);
+  forEachColumnPair(out, a, takeRange);
+  out.site.n = nOut;
+  for (const auto& [name, v] : a.ann.ints) takeRange(out.ann.ints[name], v);
+  for (const auto& [name, v] : a.ann.strings) takeRange(out.ann.strings[name], v);
+  for (const auto& [name, v] : a.ann.floats) {
+    auto& dst = out.ann.floats[name];
+    if (v.size() == nOrig) { takeRange(dst, v); continue; }
+    if (v.size() != nOrig * 3) continue;
+    dst.assign(v.begin() + (size_t)lo * 3, v.begin() + (size_t)hi * 3);
+  }
+  out.bonds.reserve(a.bonds.size());
+  for (const cif::Bond& b : a.bonds) {
+    if (b.u < lo || b.u >= hi || b.v < lo || b.v >= hi) continue;
+    const int nu = b.u - lo, nv = b.v - lo;
+    out.bonds.push_back({std::min(nu, nv), std::max(nu, nv), b.type});
+  }
+  return out;
 }
 
 /**
@@ -252,8 +319,14 @@ inline void forEachColumnPair(AtomArray& dst, const AtomArray& src, F visit) {
  */
 inline AtomArray concat(const vector<AtomArray>& parts) {
   if (parts.empty()) return {};
-  AtomArray out = parts[0];
-  out.site.selected.clear();
+  size_t total = 0, totalBonds = 0;
+  for (const AtomArray& p : parts) { total += p.n(); totalBonds += p.bonds.size(); }
+
+  AtomArray out;
+  out.site.extra = parts[0].site.extra;
+  out.site.n = total;
+  for (const AtomArray& p : parts) out.site.noBFactorColumn |= p.site.noBFactorColumn;
+
   auto fallback = [](const string& name) -> std::pair<double, string> {
     if (name == "_expseg_uid") return {-1, ""};
     if (name == "condition_cath-label_1_residue") return {-1, "x.x.x.x"};   // (the table has no text for it)
@@ -277,49 +350,49 @@ inline AtomArray concat(const vector<AtomArray>& parts) {
       }
     }
   }
-  cif::Annotations joined;
-  for (const string& k : intKeys) joined.ints[k];
-  for (const string& k : strKeys) joined.strings[k];
-  for (const string& k : floatKeys) joined.floats[k];
-  for (const AtomArray& p : parts) {
-    for (const string& k : intKeys) {
+  for (const string& k : intKeys) {
+    vector<int>& dst = out.ann.ints[k];
+    dst.reserve(total);
+    const int fb = (int)fallback(k).first;
+    for (const AtomArray& p : parts) {
       auto it = p.ann.ints.find(k);
-      for (size_t i = 0; i < p.n(); ++i) {
-        joined.ints[k].push_back(it == p.ann.ints.end() ? (int)fallback(k).first : it->second[i]);
-      }
+      if (it == p.ann.ints.end()) dst.insert(dst.end(), p.n(), fb);
+      else dst.insert(dst.end(), it->second.begin(), it->second.begin() + p.n());
     }
-    for (const string& k : strKeys) {
+  }
+  for (const string& k : strKeys) {
+    vector<string>& dst = out.ann.strings[k];
+    dst.reserve(total);
+    const string fb = fallback(k).second;
+    for (const AtomArray& p : parts) {
       auto it = p.ann.strings.find(k);
-      for (size_t i = 0; i < p.n(); ++i) {
-        joined.strings[k].push_back(it == p.ann.strings.end() ? fallback(k).second : it->second[i]);
-      }
+      if (it == p.ann.strings.end()) dst.insert(dst.end(), p.n(), fb);
+      else dst.insert(dst.end(), it->second.begin(), it->second.begin() + p.n());
     }
-    for (const string& k : floatKeys) {
+  }
+  for (const string& k : floatKeys) {
+    const int cols = floatCols[k];
+    vector<double>& dst = out.ann.floats[k];
+    dst.reserve(total * (size_t)cols);
+    const double fb = fallback(k).first;
+    for (const AtomArray& p : parts) {
       auto it = p.ann.floats.find(k);
-      const int cols = floatCols[k];
-      for (size_t i = 0; i < p.n(); ++i) {
-        for (int c = 0; c < cols; ++c) {
-          joined.floats[k].push_back(it == p.ann.floats.end() ? fallback(k).first
-                                                              : it->second[i * cols + c]);
-        }
-      }
+      const size_t cnt = p.n() * (size_t)cols;
+      if (it == p.ann.floats.end()) dst.insert(dst.end(), cnt, fb);
+      else dst.insert(dst.end(), it->second.begin(), it->second.begin() + cnt);
     }
   }
 
-  for (size_t part = 1; part < parts.size(); ++part) {
-    forEachColumnPair(out, parts[part], [](auto& dst, const auto& src) {
-      dst.insert(dst.end(), src.begin(), src.end());
+  forEachColumnPair(out, parts[0], [total](auto& dst, const auto& src) {
+    if (!src.empty()) dst.reserve(total);
+  });
+  for (const AtomArray& p : parts) {
+    forEachColumnPair(out, p, [](auto& dst, const auto& src) {
+      if (!src.empty()) dst.insert(dst.end(), src.begin(), src.end());
     });
   }
-  size_t total = 0;
-  for (const AtomArray& p : parts) total += p.n();
-  out.site.n = total;
-  out.ann = std::move(joined);
-  // Biotite keeps only the categories every part has, so one part without a B column is enough
-  // (`concatAtoms`); `slice` keeps the flag by copying the site.
-  for (const AtomArray& p : parts) out.site.noBFactorColumn |= p.site.noBFactorColumn;
 
-  out.bonds.clear();
+  out.bonds.reserve(totalBonds);
   int offset = 0;
   for (const AtomArray& p : parts) {
     for (const cif::Bond& b : p.bonds) out.bonds.push_back({b.u + offset, b.v + offset, b.type});
