@@ -24,7 +24,9 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #ifndef LF_CHEM_SSE2
 #if !defined(__CUDACC__) && (defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))))
@@ -1731,6 +1733,20 @@ LF_CHEM_AVX2_INLINE __m128d dot3VecAvx2(__m256d d) noexcept {
 LF_CHEM_AVX2_INLINE double dot3Avx2(__m256d d) noexcept {
   return _mm_cvtsd_f64(dot3VecAvx2(d));
 }
+
+// 4-wide batched dot3 over 4 Vec4d difference vectors (w == 0.0 invariant):
+// returns [((x0^2+y0^2)+z0^2), ((x1^2+y1^2)+z1^2), ((x2^2+y2^2)+z2^2), ((x3^2+y3^2)+z3^2)] bit-exact.
+LF_CHEM_AVX2_INLINE __m256d dot3x4Avx2(__m256d d0, __m256d d1, __m256d d2, __m256d d3) noexcept {
+  const __m256d s0 = _mm256_mul_pd(d0, d0);
+  const __m256d s1 = _mm256_mul_pd(d1, d1);
+  const __m256d s2 = _mm256_mul_pd(d2, d2);
+  const __m256d s3 = _mm256_mul_pd(d3, d3);
+  const __m256d xy01 = _mm256_add_pd(_mm256_unpacklo_pd(s0, s1), _mm256_unpackhi_pd(s0, s1));
+  const __m256d xy23 = _mm256_add_pd(_mm256_unpacklo_pd(s2, s3), _mm256_unpackhi_pd(s2, s3));
+  const __m256d xy = _mm256_permute2f128_pd(xy01, xy23, 0x20);
+  const __m256d zz = _mm256_permute2f128_pd(xy01, xy23, 0x31);
+  return _mm256_add_pd(xy, zz);
+}
 #endif
 
 // Bit-exact Math.hypot over Vec4d coordinates (exact AoS order: g[0].x, g[0].y, g[0].z, g[1].x, ...).
@@ -1842,37 +1858,43 @@ LF_CHEM_AVX2_FN double hypotPreMaxAvx2(const double* LF_CHEM_RESTRICT v, int n, 
 }
 #endif
 
-inline void stripBlockDot8Base(const double* LF_CHEM_RESTRICT wp, const double* LF_CHEM_RESTRICT vec, int n, double s[8]) {
+// 64-byte cache-line aligned 8-double strip so every j-slice in stripMatvec8/stripQuotient8/deflateStrip8
+// occupies a single L1D cache line with aligned 256-bit AVX2 loads/stores and zero cross-line splits.
+struct alignas(64) Strip8 {
+  double v[8];
+};
+
+inline void stripBlockDot8Base(const Strip8* LF_CHEM_RESTRICT wp, const double* LF_CHEM_RESTRICT vec, int n, double s[8]) {
 #if LF_CHEM_SSE2
   __m128d a0 = _mm_setzero_pd(), a1 = _mm_setzero_pd(), a2 = _mm_setzero_pd(), a3 = _mm_setzero_pd();
-  for (int j = 0; j < n; ++j, wp += 8) {
+  for (int j = 0; j < n; ++j, ++wp) {
     const __m128d vj = _mm_set1_pd(vec[j]);
-    a0 = _mm_add_pd(a0, _mm_mul_pd(_mm_loadu_pd(wp + 0), vj));
-    a1 = _mm_add_pd(a1, _mm_mul_pd(_mm_loadu_pd(wp + 2), vj));
-    a2 = _mm_add_pd(a2, _mm_mul_pd(_mm_loadu_pd(wp + 4), vj));
-    a3 = _mm_add_pd(a3, _mm_mul_pd(_mm_loadu_pd(wp + 6), vj));
+    a0 = _mm_add_pd(a0, _mm_mul_pd(_mm_load_pd(wp->v + 0), vj));
+    a1 = _mm_add_pd(a1, _mm_mul_pd(_mm_load_pd(wp->v + 2), vj));
+    a2 = _mm_add_pd(a2, _mm_mul_pd(_mm_load_pd(wp->v + 4), vj));
+    a3 = _mm_add_pd(a3, _mm_mul_pd(_mm_load_pd(wp->v + 6), vj));
   }
   _mm_storeu_pd(s + 0, a0); _mm_storeu_pd(s + 2, a1);
   _mm_storeu_pd(s + 4, a2); _mm_storeu_pd(s + 6, a3);
 #else
   double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0, s4 = 0.0, s5 = 0.0, s6 = 0.0, s7 = 0.0;
-  for (int j = 0; j < n; ++j, wp += 8) {
+  for (int j = 0; j < n; ++j, ++wp) {
     const double vj = vec[j];
-    s0 += wp[0] * vj; s1 += wp[1] * vj; s2 += wp[2] * vj; s3 += wp[3] * vj;
-    s4 += wp[4] * vj; s5 += wp[5] * vj; s6 += wp[6] * vj; s7 += wp[7] * vj;
+    s0 += wp->v[0] * vj; s1 += wp->v[1] * vj; s2 += wp->v[2] * vj; s3 += wp->v[3] * vj;
+    s4 += wp->v[4] * vj; s5 += wp->v[5] * vj; s6 += wp->v[6] * vj; s7 += wp->v[7] * vj;
   }
   s[0] = s0; s[1] = s1; s[2] = s2; s[3] = s3;
   s[4] = s4; s[5] = s5; s[6] = s6; s[7] = s7;
 #endif
 }
 
-inline void stripMatvec8Base(const double* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
+inline void stripMatvec8Base(const Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
                              double* LF_CHEM_RESTRICT nxt, int n, int nBlocks, double& maxVal, int& hasNan) {
   maxVal = 0.0;
   hasNan = 0;
   for (int b = 0; b < nBlocks; ++b) {
     double s[8];
-    stripBlockDot8Base(wpBase + (size_t)b * n * 8, vec, n, s);
+    stripBlockDot8Base(wpBase + (size_t)b * n, vec, n, s);
     const int base = b * 8, lim = (base + 8 <= n) ? 8 : (n - base);
     for (int r = 0; r < lim; ++r) {
       const double val = s[r];
@@ -1884,54 +1906,54 @@ inline void stripMatvec8Base(const double* LF_CHEM_RESTRICT wpBase, const double
   }
 }
 
-inline double stripQuotient8Base(const double* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec, int n, int nBlocks) {
+inline double stripQuotient8Base(const Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec, int n, int nBlocks) {
   double quotient = 0.0;
   for (int b = 0; b < nBlocks; ++b) {
     double s[8];
-    stripBlockDot8Base(wpBase + (size_t)b * n * 8, vec, n, s);
+    stripBlockDot8Base(wpBase + (size_t)b * n, vec, n, s);
     const int base = b * 8, lim = (base + 8 <= n) ? 8 : (n - base);
     for (int r = 0; r < lim; ++r) quotient += vec[base + r] * s[r];
   }
   return quotient;
 }
 
-inline void deflateStrip8Base(double* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
+inline void deflateStrip8Base(Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
                               double quotient, int n, int nBlocks) {
   for (int b = 0; b < nBlocks; ++b) {
     const int base = b * 8;
     const int lim = (base + 8 <= n) ? 8 : (n - base);
     double qv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     for (int r = 0; r < lim; ++r) qv[r] = quotient * vec[base + r];
-    double* wp = wpBase + (size_t)b * n * 8;
-    for (int j = 0; j < n; ++j, wp += 8) {
+    Strip8* wp = wpBase + (size_t)b * n;
+    for (int j = 0; j < n; ++j, ++wp) {
       const double vj = vec[j];
-      wp[0] -= qv[0] * vj; wp[1] -= qv[1] * vj; wp[2] -= qv[2] * vj; wp[3] -= qv[3] * vj;
-      wp[4] -= qv[4] * vj; wp[5] -= qv[5] * vj; wp[6] -= qv[6] * vj; wp[7] -= qv[7] * vj;
+      wp->v[0] -= qv[0] * vj; wp->v[1] -= qv[1] * vj; wp->v[2] -= qv[2] * vj; wp->v[3] -= qv[3] * vj;
+      wp->v[4] -= qv[4] * vj; wp->v[5] -= qv[5] * vj; wp->v[6] -= qv[6] * vj; wp->v[7] -= qv[7] * vj;
     }
   }
 }
 
 #if LF_CHEM_X86_AVX2
-// Dual-block (16 rows per j-sweep) matvec: hides FP add latency with 4 independent accumulators
-// while reading vec[j] once and preserving exact left-to-right FP summation order per row.
-LF_CHEM_AVX2_FN void stripMatvec8Avx2(const double* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
+// Dual-block (16 rows per j-sweep) matvec over 64B-aligned 8-row strips: hides FP add latency with
+// 4 independent accumulators while reading vec[j] once and preserving exact left-to-right FP order.
+LF_CHEM_AVX2_FN void stripMatvec8Avx2(const Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
                                       double* LF_CHEM_RESTRICT nxt, int n, int nBlocks, double& maxVal, int& hasNan) {
   const __m256d absMask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFLL));
   __m256d vmax = _mm256_setzero_pd();
   __m256d nanAcc = _mm256_setzero_pd();
-  const size_t blockStride = (size_t)n * 8;
+  const size_t blockStride = (size_t)n;
   int b = 0;
   for (; b + 2 <= nBlocks; b += 2) {
-    const double* wp0 = wpBase + (size_t)b * blockStride;
-    const double* wp1 = wp0 + blockStride;
+    const Strip8* wp0 = wpBase + (size_t)b * blockStride;
+    const Strip8* wp1 = wp0 + blockStride;
     __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
     __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
-    for (int j = 0; j < n; ++j, wp0 += 8, wp1 += 8) {
+    for (int j = 0; j < n; ++j, ++wp0, ++wp1) {
       const __m256d vj = _mm256_set1_pd(vec[j]);
-      a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_loadu_pd(wp0 + 0), vj));
-      a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_loadu_pd(wp0 + 4), vj));
-      a2 = _mm256_add_pd(a2, _mm256_mul_pd(_mm256_loadu_pd(wp1 + 0), vj));
-      a3 = _mm256_add_pd(a3, _mm256_mul_pd(_mm256_loadu_pd(wp1 + 4), vj));
+      a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_load_pd(wp0->v + 0), vj));
+      a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_load_pd(wp0->v + 4), vj));
+      a2 = _mm256_add_pd(a2, _mm256_mul_pd(_mm256_load_pd(wp1->v + 0), vj));
+      a3 = _mm256_add_pd(a3, _mm256_mul_pd(_mm256_load_pd(wp1->v + 4), vj));
     }
     const int base = b * 8;
     if (base + 16 <= n) {
@@ -1967,12 +1989,12 @@ LF_CHEM_AVX2_FN void stripMatvec8Avx2(const double* LF_CHEM_RESTRICT wpBase, con
     }
   }
   for (; b < nBlocks; ++b) {
-    const double* wp = wpBase + (size_t)b * blockStride;
+    const Strip8* wp = wpBase + (size_t)b * blockStride;
     __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
-    for (int j = 0; j < n; ++j, wp += 8) {
+    for (int j = 0; j < n; ++j, ++wp) {
       const __m256d vj = _mm256_set1_pd(vec[j]);
-      a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_loadu_pd(wp + 0), vj));
-      a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_loadu_pd(wp + 4), vj));
+      a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_load_pd(wp->v + 0), vj));
+      a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_load_pd(wp->v + 4), vj));
     }
     const int base = b * 8;
     if (base + 8 <= n) {
@@ -2010,22 +2032,22 @@ LF_CHEM_AVX2_FN void stripMatvec8Avx2(const double* LF_CHEM_RESTRICT wpBase, con
   hasNan = _mm256_movemask_pd(nanAcc) != 0;
 }
 
-LF_CHEM_AVX2_FN double stripQuotient8Avx2(const double* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
+LF_CHEM_AVX2_FN double stripQuotient8Avx2(const Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
                                           int n, int nBlocks) {
   double quotient = 0.0;
-  const size_t blockStride = (size_t)n * 8;
+  const size_t blockStride = (size_t)n;
   int b = 0;
   for (; b + 2 <= nBlocks; b += 2) {
-    const double* wp0 = wpBase + (size_t)b * blockStride;
-    const double* wp1 = wp0 + blockStride;
+    const Strip8* wp0 = wpBase + (size_t)b * blockStride;
+    const Strip8* wp1 = wp0 + blockStride;
     __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
     __m256d a2 = _mm256_setzero_pd(), a3 = _mm256_setzero_pd();
-    for (int j = 0; j < n; ++j, wp0 += 8, wp1 += 8) {
+    for (int j = 0; j < n; ++j, ++wp0, ++wp1) {
       const __m256d vj = _mm256_set1_pd(vec[j]);
-      a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_loadu_pd(wp0 + 0), vj));
-      a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_loadu_pd(wp0 + 4), vj));
-      a2 = _mm256_add_pd(a2, _mm256_mul_pd(_mm256_loadu_pd(wp1 + 0), vj));
-      a3 = _mm256_add_pd(a3, _mm256_mul_pd(_mm256_loadu_pd(wp1 + 4), vj));
+      a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_load_pd(wp0->v + 0), vj));
+      a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_load_pd(wp0->v + 4), vj));
+      a2 = _mm256_add_pd(a2, _mm256_mul_pd(_mm256_load_pd(wp1->v + 0), vj));
+      a3 = _mm256_add_pd(a3, _mm256_mul_pd(_mm256_load_pd(wp1->v + 4), vj));
     }
     alignas(32) double s[16];
     _mm256_store_pd(s + 0, a0);
@@ -2036,12 +2058,12 @@ LF_CHEM_AVX2_FN double stripQuotient8Avx2(const double* LF_CHEM_RESTRICT wpBase,
     for (int r = 0; r < lim; ++r) quotient += vec[base + r] * s[r];
   }
   for (; b < nBlocks; ++b) {
-    const double* wp = wpBase + (size_t)b * blockStride;
+    const Strip8* wp = wpBase + (size_t)b * blockStride;
     __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
-    for (int j = 0; j < n; ++j, wp += 8) {
+    for (int j = 0; j < n; ++j, ++wp) {
       const __m256d vj = _mm256_set1_pd(vec[j]);
-      a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_loadu_pd(wp + 0), vj));
-      a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_loadu_pd(wp + 4), vj));
+      a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_load_pd(wp->v + 0), vj));
+      a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_load_pd(wp->v + 4), vj));
     }
     alignas(32) double s[8];
     _mm256_store_pd(s + 0, a0);
@@ -2052,7 +2074,7 @@ LF_CHEM_AVX2_FN double stripQuotient8Avx2(const double* LF_CHEM_RESTRICT wpBase,
   return quotient;
 }
 
-LF_CHEM_AVX2_FN void deflateStrip8Avx2(double* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
+LF_CHEM_AVX2_FN void deflateStrip8Avx2(Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
                                        double quotient, int n, int nBlocks) {
   for (int b = 0; b < nBlocks; ++b) {
     const int base = b * 8;
@@ -2061,11 +2083,11 @@ LF_CHEM_AVX2_FN void deflateStrip8Avx2(double* LF_CHEM_RESTRICT wpBase, const do
     for (int r = 0; r < lim; ++r) qv[r] = quotient * vec[base + r];
     const __m256d q0 = _mm256_load_pd(qv + 0);
     const __m256d q1 = _mm256_load_pd(qv + 4);
-    double* wp = wpBase + (size_t)b * n * 8;
-    for (int j = 0; j < n; ++j, wp += 8) {
+    Strip8* wp = wpBase + (size_t)b * n;
+    for (int j = 0; j < n; ++j, ++wp) {
       const __m256d vj = _mm256_set1_pd(vec[j]);
-      _mm256_storeu_pd(wp + 0, _mm256_sub_pd(_mm256_loadu_pd(wp + 0), _mm256_mul_pd(q0, vj)));
-      _mm256_storeu_pd(wp + 4, _mm256_sub_pd(_mm256_loadu_pd(wp + 4), _mm256_mul_pd(q1, vj)));
+      _mm256_store_pd(wp->v + 0, _mm256_sub_pd(_mm256_load_pd(wp->v + 0), _mm256_mul_pd(q0, vj)));
+      _mm256_store_pd(wp->v + 4, _mm256_sub_pd(_mm256_load_pd(wp->v + 4), _mm256_mul_pd(q1, vj)));
     }
   }
 }
@@ -2098,7 +2120,8 @@ LF_CHEM_AVX2_FN double normAndChangeAvx2(double* LF_CHEM_RESTRICT nxt, const dou
 #endif
 
 struct EmbedWorkspace {
-  std::vector<double> chosen2, toCentre, metric, workP, vec, next;
+  std::vector<double> chosen2, toCentre, metric, vec, next;
+  std::vector<Strip8> workP;
 };
 
 inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, std::vector<double>& coordinates,
@@ -2148,16 +2171,16 @@ inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, st
   // Pack shifted work matrix into contiguous 8-row strips so 8 independent row dot products
   // saturate SIMD FP pipelines while preserving exact left-to-right FP summation order.
   const int nBlocks = (n + 7) / 8;
-  ws.workP.assign((size_t)nBlocks * n * 8, 0.0);
-  double* wpBase = ws.workP.data();
+  ws.workP.assign((size_t)nBlocks * n, Strip8{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}});
+  Strip8* wpBase = ws.workP.data();
   for (int b = 0; b < nBlocks; ++b) {
     const int base = b * 8;
     const int lim = (base + 8 <= n) ? 8 : (n - base);
-    double* strip = wpBase + (size_t)b * n * 8;
+    Strip8* strip = wpBase + (size_t)b * n;
     for (int r = 0; r < lim; ++r) {
       const int i = base + r;
       const double* mRow = met + (size_t)i * n;
-      for (int j = 0; j < n; ++j) strip[(size_t)j * 8 + r] = mRow[j] + (i == j ? shift : 0.0);
+      for (int j = 0; j < n; ++j) strip[j].v[r] = mRow[j] + (i == j ? shift : 0.0);
     }
   }
 #if LF_CHEM_X86_AVX2
@@ -2317,14 +2340,32 @@ struct alignas(16) BoundPair {
 struct ActiveProjList {
   std::vector<size_t> rowStart;
   std::vector<GuardPair> guard;
-  std::vector<int> idx;
   std::vector<BoundPair> lh;
+  std::vector<int> idx;
+  size_t count = 0;
+
+  void ensureCapacity(size_t maxPairs) {
+    if (idx.size() < maxPairs) {
+      guard.resize(maxPairs);
+      lh.resize(maxPairs);
+      idx.resize(maxPairs);
+    }
+  }
 };
 
 struct ActiveErrList {
   std::vector<size_t> rowStart;
-  std::vector<BoundPair> lh2;
+  std::vector<double> low2, high2;
   std::vector<int> idx;
+  size_t count = 0;
+
+  void ensureCapacity(size_t maxPairs) {
+    if (idx.size() < maxPairs) {
+      low2.resize(maxPairs);
+      high2.resize(maxPairs);
+      idx.resize(maxPairs);
+    }
+  }
 };
 
 struct RefineWorkspace {
@@ -2354,7 +2395,7 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
       size_t k = pbRow[i] + (size_t)(j0 - i - 1);
       for (int j = j0; j < n; ++j, ++k) {
         const double dx = xi - p[j].x, dy = yi - p[j].y, dz = zi - p[j].z;
-        const double d2 = dx * dx + dy * dy + dz * dz;
+        const double d2 = (dx * dx + dy * dy) + dz * dz;
         if ((d2 > pbLowG[k]) & (d2 < pbHighG[k])) continue;
         const double distance = fastSqrtBase(d2);
         const double low = pbLow[k], high = pbHigh[k];
@@ -2390,12 +2431,7 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
   ws.moved.resize(n);
   auto& act = ws.projAct;
   act.rowStart.resize((size_t)n + 1);
-  if (act.guard.capacity() < totalPairs) {
-    const size_t cap = std::min<size_t>(totalPairs, (size_t)n * 16);
-    act.guard.reserve(cap);
-    act.idx.reserve(cap);
-    act.lh.reserve(cap);
-  }
+  act.ensureCapacity(totalPairs);
 
   double skin = 0.0;
   bool useActive = false;
@@ -2405,12 +2441,14 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
     skin = std::min(1.0, std::max(0.02, 2.0 * prevWorst));
     std::copy(p, p + n, ws.p0.data());
     std::fill(ws.moved.begin(), ws.moved.end(), 0.0);
-    act.guard.clear();
-    act.idx.clear();
-    act.lh.clear();
+    GuardPair* LF_CHEM_RESTRICT aGuard = act.guard.data();
+    BoundPair* LF_CHEM_RESTRICT aLh = act.lh.data();
+    int* LF_CHEM_RESTRICT aIdx = act.idx.data();
+    size_t* LF_CHEM_RESTRICT aRow = act.rowStart.data();
+    size_t cnt = 0;
     const double twoSkin = 2.0 * skin;
     for (int i = 0; i < n; ++i) {
-      act.rowStart[i] = act.idx.size();
+      aRow[i] = cnt;
       const double xi = p[i].x, yi = p[i].y, zi = p[i].z;
       size_t k = pbRow[i];
       for (int j = i + 1; j < n; ++j, ++k) {
@@ -2420,17 +2458,19 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
           const double loCut = lo + margin, hiCut = hi - margin;
           if (hiCut > loCut) {
             const double dx = xi - p[j].x, dy = yi - p[j].y, dz = zi - p[j].z;
-            const double d2 = dx * dx + dy * dy + dz * dz;
+            const double d2 = (dx * dx + dy * dy) + dz * dz;
             if ((d2 > loCut * loCut) & (d2 < hiCut * hiCut)) continue;
           }
         }
-        act.guard.push_back({pbLowG[k], pbHighG[k]});
-        act.idx.push_back(j);
-        act.lh.push_back({lo, hi});
+        aGuard[cnt] = {pbLowG[k], pbHighG[k]};
+        aLh[cnt] = {lo, hi};
+        aIdx[cnt] = j;
+        ++cnt;
       }
     }
-    act.rowStart[n] = act.idx.size();
-    useActive = act.idx.size() <= (totalPairs * 7) / 8;
+    aRow[n] = cnt;
+    act.count = cnt;
+    useActive = cnt <= (totalPairs * 7) / 8;
   };
 
   double worst = 0.0;
@@ -2450,9 +2490,9 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
     const Vec4d* LF_CHEM_RESTRICT p0 = ws.p0.data();
     const size_t* LF_CHEM_RESTRICT aRow = act.rowStart.data();
     const GuardPair* LF_CHEM_RESTRICT guard = act.guard.data();
-    const int* LF_CHEM_RESTRICT idx = act.idx.data();
     const BoundPair* LF_CHEM_RESTRICT lh = act.lh.data();
-    const double halfSkin = 0.5 * skin;
+    const int* LF_CHEM_RESTRICT idx = act.idx.data();
+    const double skinLim = 2.0 * skin * (1.0 - 1e-5) - 1e-9;
 
     for (int i = 0; i < n; ++i) {
       double xi = p[i].x, yi = p[i].y, zi = p[i].z;
@@ -2461,7 +2501,7 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
       for (size_t a = aRow[i]; a < aEnd; ++a) {
         const int j = idx[a];
         const double dx = xi - p[j].x, dy = yi - p[j].y, dz = zi - p[j].z;
-        const double d2 = dx * dx + dy * dy + dz * dz;
+        const double d2 = (dx * dx + dy * dy) + dz * dz;
         if ((d2 > guard[a].lowGuard) & (d2 < guard[a].highGuard)) continue;
         const double distance = fastSqrtBase(d2);
         const BoundPair& c = lh[a];
@@ -2475,24 +2515,23 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
         double mj = moved[j];
         if (LF_CHEM_UNLIKELY(distance < 1e-9)) {
           xi += 0.01;
-          mi += 0.010001;
+          mi += 0.020002;
         } else {
           const double scale = (0.5 * diff) / distance;
           const double sx = scale * dx, sy = scale * dy, sz = scale * dz;
           xi += sx; yi += sy; zi += sz;
           p[j].x -= sx; p[j].y -= sy; p[j].z -= sz;
-          const double delta = 0.500001 * violation + 1e-12;
-          mi += delta;
-          mj += delta;
+          mi += violation;
+          mj += violation;
           moved[j] = mj;
         }
-        if (LF_CHEM_UNLIKELY(!((mi < skin) & (mj < skin)))) {
+        if (LF_CHEM_UNLIKELY(!((mi < skinLim) & (mj < skinLim)))) {
           const double dxi = xi - p0[i].x, dyi = yi - p0[i].y, dzi = zi - p0[i].z;
-          mi = fastSqrtBase(dxi * dxi + dyi * dyi + dzi * dzi) * (1.0 + 1e-12) + 1e-12;
+          mi = 2.0 * (fastSqrtBase((dxi * dxi + dyi * dyi) + dzi * dzi) * (1.0 + 1e-12) + 1e-12);
           const double dxj = p[j].x - p0[j].x, dyj = p[j].y - p0[j].y, dzj = p[j].z - p0[j].z;
-          mj = fastSqrtBase(dxj * dxj + dyj * dyj + dzj * dzj) * (1.0 + 1e-12) + 1e-12;
+          mj = 2.0 * (fastSqrtBase((dxj * dxj + dyj * dyj) + dzj * dzj) * (1.0 + 1e-12) + 1e-12);
           moved[j] = mj;
-          if (!((mi < skin) & (mj < skin))) {
+          if (!((mi < skinLim) & (mj < skinLim))) {
             p[i].x = xi; p[i].y = yi; p[i].z = zi;
             if (j + 1 < n) runFullFrom(i, j + 1, worst);
             else if (i + 1 < n) runFullFrom(i + 1, i + 2, worst);
@@ -2514,11 +2553,11 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
       } else {
         bool needRebuild = false;
         for (int a = 0; a < n; ++a) {
-          if (moved[a] > halfSkin) {
+          if (moved[a] > skin) {
             const double dxa = p[a].x - p0[a].x, dya = p[a].y - p0[a].y, dza = p[a].z - p0[a].z;
-            const double d = fastSqrtBase(dxa * dxa + dya * dya + dza * dza) * (1.0 + 1e-12) + 1e-12;
+            const double d = 2.0 * (fastSqrtBase((dxa * dxa + dya * dya) + dza * dza) * (1.0 + 1e-12) + 1e-12);
             moved[a] = d;
-            if (!(d < skin)) needRebuild = true;
+            if (!(d < skinLim)) needRebuild = true;
           }
         }
         if (needRebuild) rebuildActive(worst);
@@ -2543,12 +2582,54 @@ LF_CHEM_AVX2_INLINE void projectRunFullFromVec4Avx2(Vec4d* LF_CHEM_RESTRICT p, c
     __m256d pi = _mm256_load_pd(&p[i].x);
     const int j0 = (i == startI) ? startJ : (i + 1);
     size_t k = pbRow[i] + (size_t)(j0 - i - 1);
-    for (int j = j0; j < n; ++j, ++k) {
+    int j = j0;
+    for (; j + 4 <= n; ) {
+      const __m256d p0 = _mm256_load_pd(&p[j + 0].x);
+      const __m256d p1 = _mm256_load_pd(&p[j + 1].x);
+      const __m256d p2 = _mm256_load_pd(&p[j + 2].x);
+      const __m256d p3 = _mm256_load_pd(&p[j + 3].x);
+      const __m256d d0 = _mm256_sub_pd(pi, p0);
+      const __m256d d1 = _mm256_sub_pd(pi, p1);
+      const __m256d d2 = _mm256_sub_pd(pi, p2);
+      const __m256d d3 = _mm256_sub_pd(pi, p3);
+      const __m256d d2v = dot3x4Avx2(d0, d1, d2, d3);
+      const __m256d pass = _mm256_and_pd(_mm256_cmp_pd(d2v, _mm256_loadu_pd(pbLowG + k), _CMP_GT_OQ),
+                                         _mm256_cmp_pd(d2v, _mm256_loadu_pd(pbHighG + k), _CMP_LT_OQ));
+      const int failMask = _mm256_movemask_pd(pass) ^ 0xF;
+      if (failMask == 0) { j += 4; k += 4; continue; }
+      const int lane = __builtin_ctz(failMask);
+      j += lane;
+      k += (size_t)lane;
       const __m256d pj = _mm256_load_pd(&p[j].x);
       const __m256d d = _mm256_sub_pd(pi, pj);
-      const double d2 = dot3Avx2(d);
-      if ((d2 > pbLowG[k]) & (d2 < pbHighG[k])) continue;
-      const double distance = fastSqrtAvx2(d2);
+      const double d2s = dot3Avx2(d);
+      const double distance = fastSqrtAvx2(d2s);
+      const double low = pbLow[k], high = pbHigh[k];
+      const bool below = distance < low;
+      const bool above = distance > high;
+      if (!LF_CHEM_UNLIKELY(!(below | above))) {
+        const double target = below ? low : high;
+        const double diff = target - distance;
+        const double violation = std::fabs(diff);
+        if (violation > w) w = violation;
+        if (LF_CHEM_UNLIKELY(distance < 1e-9)) {
+          pi = _mm256_add_pd(pi, bumpX);
+        } else {
+          const double scale = (0.5 * diff) / distance;
+          const __m256d s = _mm256_mul_pd(_mm256_set1_pd(scale), d);
+          pi = _mm256_add_pd(pi, s);
+          _mm256_store_pd(&p[j].x, _mm256_sub_pd(pj, s));
+        }
+      }
+      ++j;
+      ++k;
+    }
+    for (; j < n; ++j, ++k) {
+      const __m256d pj = _mm256_load_pd(&p[j].x);
+      const __m256d d = _mm256_sub_pd(pi, pj);
+      const double d2s = dot3Avx2(d);
+      if ((d2s > pbLowG[k]) & (d2s < pbHighG[k])) continue;
+      const double distance = fastSqrtAvx2(d2s);
       const double low = pbLow[k], high = pbHigh[k];
       const bool below = distance < low;
       const bool above = distance > high;
@@ -2570,7 +2651,8 @@ LF_CHEM_AVX2_INLINE void projectRunFullFromVec4Avx2(Vec4d* LF_CHEM_RESTRICT p, c
 
 LF_CHEM_AVX2_FN void projectRebuildActiveVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p, const PackedBounds& PB,
                                                   double prevWorst, size_t totalPairs,
-                                                  RefineWorkspace& ws, double& skin, bool& useActive, int& roundsSinceBuild) {
+                                                  RefineWorkspace& ws, double& skin,
+                                                  bool& useActive, int& roundsSinceBuild) {
   const int n = PB.n;
   const double* LF_CHEM_RESTRICT pbLow = PB.low.data();
   const double* LF_CHEM_RESTRICT pbHigh = PB.high.data();
@@ -2582,15 +2664,53 @@ LF_CHEM_AVX2_FN void projectRebuildActiveVec4Avx2(const Vec4d* LF_CHEM_RESTRICT 
   skin = std::min(1.0, std::max(0.03, 2.5 * prevWorst));
   std::copy(p, p + n, ws.p0.data());
   std::fill(ws.moved.begin(), ws.moved.end(), 0.0);
-  act.guard.clear();
-  act.idx.clear();
-  act.lh.clear();
+  GuardPair* LF_CHEM_RESTRICT aGuard = act.guard.data();
+  BoundPair* LF_CHEM_RESTRICT aLh = act.lh.data();
+  int* LF_CHEM_RESTRICT aIdx = act.idx.data();
+  size_t* LF_CHEM_RESTRICT aRow = act.rowStart.data();
+  size_t cnt = 0;
   const double twoSkin = 2.0 * skin;
+  const __m256d vTwoSkin = _mm256_set1_pd(twoSkin);
+  const __m256d vEps = _mm256_set1_pd(1e-6);
+  const __m256d vOne = _mm256_set1_pd(1.0);
+  const __m256d vZero = _mm256_setzero_pd();
   for (int i = 0; i < n; ++i) {
-    act.rowStart[i] = act.idx.size();
+    aRow[i] = cnt;
     const __m256d pi = _mm256_load_pd(&p[i].x);
     size_t k = pbRow[i];
-    for (int j = i + 1; j < n; ++j, ++k) {
+    int j = i + 1;
+    for (; j + 4 <= n; j += 4, k += 4) {
+      const __m256d lo = _mm256_loadu_pd(pbLow + k);
+      const __m256d hi = _mm256_loadu_pd(pbHigh + k);
+      const __m256d fin = _mm256_and_pd(_mm256_cmp_pd(_mm256_sub_pd(lo, lo), vZero, _CMP_EQ_OQ),
+                                        _mm256_cmp_pd(_mm256_sub_pd(hi, hi), vZero, _CMP_EQ_OQ));
+      const __m256d margin = _mm256_add_pd(vTwoSkin, _mm256_mul_pd(vEps, _mm256_add_pd(vOne, hi)));
+      const __m256d loCut = _mm256_add_pd(lo, margin);
+      const __m256d hiCut = _mm256_sub_pd(hi, margin);
+      const __m256d valid = _mm256_and_pd(fin, _mm256_cmp_pd(hiCut, loCut, _CMP_GT_OQ));
+      int keepMask = 0xF;
+      if (_mm256_movemask_pd(valid) != 0) {
+        const __m256d d0 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 0].x));
+        const __m256d d1 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 1].x));
+        const __m256d d2 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 2].x));
+        const __m256d d3 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 3].x));
+        const __m256d d2v = dot3x4Avx2(d0, d1, d2, d3);
+        const __m256d skip = _mm256_and_pd(valid,
+            _mm256_and_pd(_mm256_cmp_pd(d2v, _mm256_mul_pd(loCut, loCut), _CMP_GT_OQ),
+                          _mm256_cmp_pd(d2v, _mm256_mul_pd(hiCut, hiCut), _CMP_LT_OQ)));
+        keepMask = _mm256_movemask_pd(skip) ^ 0xF;
+      }
+      while (keepMask) {
+        const int lane = __builtin_ctz(keepMask);
+        keepMask &= keepMask - 1;
+        const size_t kl = k + (size_t)lane;
+        aGuard[cnt] = {pbLowG[kl], pbHighG[kl]};
+        aLh[cnt] = {pbLow[kl], pbHigh[kl]};
+        aIdx[cnt] = j + lane;
+        ++cnt;
+      }
+    }
+    for (; j < n; ++j, ++k) {
       const double lo = pbLow[k], hi = pbHigh[k];
       if (std::isfinite(lo) && std::isfinite(hi)) {
         const double margin = twoSkin + 1e-6 * (1.0 + hi);
@@ -2600,13 +2720,15 @@ LF_CHEM_AVX2_FN void projectRebuildActiveVec4Avx2(const Vec4d* LF_CHEM_RESTRICT 
           if ((d2 > loCut * loCut) & (d2 < hiCut * hiCut)) continue;
         }
       }
-      act.guard.push_back({pbLowG[k], pbHighG[k]});
-      act.idx.push_back(j);
-      act.lh.push_back({lo, hi});
+      aGuard[cnt] = {pbLowG[k], pbHighG[k]};
+      aLh[cnt] = {lo, hi};
+      aIdx[cnt] = j;
+      ++cnt;
     }
   }
-  act.rowStart[n] = act.idx.size();
-  useActive = act.idx.size() <= (totalPairs * 7) / 8;
+  aRow[n] = cnt;
+  act.count = cnt;
+  useActive = cnt <= (totalPairs * 7) / 8;
 }
 
 LF_CHEM_AVX2_FN double projectOntoBoundsVec4Avx2(Vec4d* LF_CHEM_RESTRICT p, const PackedBounds& PB,
@@ -2631,12 +2753,7 @@ LF_CHEM_AVX2_FN double projectOntoBoundsVec4Avx2(Vec4d* LF_CHEM_RESTRICT p, cons
   ws.moved.resize(n);
   auto& act = ws.projAct;
   act.rowStart.resize((size_t)n + 1);
-  if (act.guard.capacity() < totalPairs) {
-    const size_t cap = std::min<size_t>(totalPairs, (size_t)n * 16);
-    act.guard.reserve(cap);
-    act.idx.reserve(cap);
-    act.lh.reserve(cap);
-  }
+  act.ensureCapacity(totalPairs);
 
   double skin = 0.0;
   bool useActive = false;
@@ -2659,15 +2776,17 @@ LF_CHEM_AVX2_FN double projectOntoBoundsVec4Avx2(Vec4d* LF_CHEM_RESTRICT p, cons
     const Vec4d* LF_CHEM_RESTRICT p0 = ws.p0.data();
     const size_t* LF_CHEM_RESTRICT aRow = act.rowStart.data();
     const GuardPair* LF_CHEM_RESTRICT guard = act.guard.data();
-    const int* LF_CHEM_RESTRICT idx = act.idx.data();
     const BoundPair* LF_CHEM_RESTRICT lh = act.lh.data();
-    const double halfSkin = 0.5 * skin;
+    const int* LF_CHEM_RESTRICT idx = act.idx.data();
+    const double skinLim = 2.0 * skin * (1.0 - 1e-5) - 1e-9;
 
     for (int i = 0; i < n; ++i) {
+      const size_t aStart = aRow[i];
+      const size_t aEnd = aRow[i + 1];
+      if (aStart == aEnd) continue;
       __m256d pi = _mm256_load_pd(&p[i].x);
       double mi = moved[i];
-      const size_t aEnd = aRow[i + 1];
-      for (size_t a = aRow[i]; a < aEnd; ++a) {
+      for (size_t a = aStart; a < aEnd; ++a) {
         const int j = idx[a];
         const __m256d pj = _mm256_load_pd(&p[j].x);
         const __m256d d = _mm256_sub_pd(pi, pj);
@@ -2711,22 +2830,21 @@ LF_CHEM_AVX2_FN double projectOntoBoundsVec4Avx2(Vec4d* LF_CHEM_RESTRICT p, cons
         double mj = moved[j];
         if (LF_CHEM_UNLIKELY(distance < 1e-9)) {
           pi = _mm256_add_pd(pi, bumpX);
-          mi += 0.010001;
+          mi += 0.020002;
         } else {
           const double scale = (0.5 * diff) / distance;
           const __m256d s = _mm256_mul_pd(_mm256_set1_pd(scale), d);
           pi = _mm256_add_pd(pi, s);
           _mm256_store_pd(&p[j].x, _mm256_sub_pd(pj, s));
-          const double delta = 0.500001 * violation + 1e-12;
-          mi += delta;
-          mj += delta;
+          mi += violation;
+          mj += violation;
           moved[j] = mj;
         }
-        if (LF_CHEM_UNLIKELY(!((mi < skin) & (mj < skin)))) {
-          mi = fastSqrtAvx2(dot3Avx2(_mm256_sub_pd(pi, _mm256_load_pd(&p0[i].x)))) * (1.0 + 1e-12) + 1e-12;
-          mj = fastSqrtAvx2(dot3Avx2(_mm256_sub_pd(_mm256_load_pd(&p[j].x), _mm256_load_pd(&p0[j].x)))) * (1.0 + 1e-12) + 1e-12;
+        if (LF_CHEM_UNLIKELY(!((mi < skinLim) & (mj < skinLim)))) {
+          mi = 2.0 * (fastSqrtAvx2(dot3Avx2(_mm256_sub_pd(pi, _mm256_load_pd(&p0[i].x)))) * (1.0 + 1e-12) + 1e-12);
+          mj = 2.0 * (fastSqrtAvx2(dot3Avx2(_mm256_sub_pd(_mm256_load_pd(&p[j].x), _mm256_load_pd(&p0[j].x)))) * (1.0 + 1e-12) + 1e-12);
           moved[j] = mj;
-          if (!((mi < skin) & (mj < skin))) {
+          if (!((mi < skinLim) & (mj < skinLim))) {
             _mm256_store_pd(&p[i].x, pi);
             if (j + 1 < n) projectRunFullFromVec4Avx2(p, PB, i, j + 1, worst);
             else if (i + 1 < n) projectRunFullFromVec4Avx2(p, PB, i + 1, i + 2, worst);
@@ -2748,10 +2866,10 @@ LF_CHEM_AVX2_FN double projectOntoBoundsVec4Avx2(Vec4d* LF_CHEM_RESTRICT p, cons
       } else {
         bool needRebuild = false;
         for (int a = 0; a < n; ++a) {
-          if (moved[a] > halfSkin) {
-            const double d = fastSqrtAvx2(dot3Avx2(_mm256_sub_pd(_mm256_load_pd(&p[a].x), _mm256_load_pd(&p0[a].x)))) * (1.0 + 1e-12) + 1e-12;
+          if (moved[a] > skin) {
+            const double d = 2.0 * (fastSqrtAvx2(dot3Avx2(_mm256_sub_pd(_mm256_load_pd(&p[a].x), _mm256_load_pd(&p0[a].x)))) * (1.0 + 1e-12) + 1e-12);
             moved[a] = d;
-            if (!(d < skin)) needRebuild = true;
+            if (!(d < skinLim)) needRebuild = true;
           }
         }
         if (needRebuild) projectRebuildActiveVec4Avx2(p, PB, worst, totalPairs, ws, skin, useActive, roundsSinceBuild);
@@ -2780,22 +2898,10 @@ LF_CHEM_ALWAYS_INLINE void addTetVolGradVec4Base(double ux, double uy, double uz
 }
 
 template <bool WithGrad, bool HasLimit>
-inline double boundsErrorRestraintsVec4(const Vec4d* LF_CHEM_RESTRICT p,
-                                        const PreparedRestraints& PR, double errorLimit,
-                                        double error, Vec4d* LF_CHEM_RESTRICT g) {
-  const double PLANARITY_WEIGHT = 0.05, LINEARITY_WEIGHT = 0.5;
-  for (const auto& q : *PR.planar) {
-    const int a = q[0], b = q[1], c = q[2], d = q[3];
-    const double ux = p[a].x - p[d].x, uy = p[a].y - p[d].y, uz = p[a].z - p[d].z;
-    const double vx = p[b].x - p[d].x, vy = p[b].y - p[d].y, vz = p[b].z - p[d].z;
-    const double wx = p[c].x - p[d].x, wy = p[c].y - p[d].y, wz = p[c].z - p[d].z;
-    const double t0 = vy * wz - vz * wy, t1 = vx * wz - vz * wx, t2 = vx * wy - vy * wx;
-    const double volume = ux * t0 - uy * t1 + uz * t2;
-    error += volume * volume * PLANARITY_WEIGHT;
-    if constexpr (HasLimit) { if (!(error < errorLimit)) return error; }
-    if constexpr (WithGrad)
-      addTetVolGradVec4Base(ux, uy, uz, vx, vy, vz, wx, wy, wz, t0, t1, t2, a, b, c, d, 2.0 * volume * PLANARITY_WEIGHT, g);
-  }
+inline double boundsErrorNonPlanarRestraintsVec4(const Vec4d* LF_CHEM_RESTRICT p,
+                                                 const PreparedRestraints& PR, double errorLimit,
+                                                 double error, Vec4d* LF_CHEM_RESTRICT g) {
+  const double LINEARITY_WEIGHT = 0.5;
   for (const auto& t : PR.torsions) {
     const int a = t.a, b = t.b, c = t.c, d = t.d;
     const double u[3] = {p[a].x - p[b].x, p[a].y - p[b].y, p[a].z - p[b].z};
@@ -2858,6 +2964,155 @@ inline double boundsErrorRestraintsVec4(const Vec4d* LF_CHEM_RESTRICT p,
   return error;
 }
 
+template <bool WithGrad, bool HasLimit>
+inline double boundsErrorRestraintsVec4(const Vec4d* LF_CHEM_RESTRICT p,
+                                        const PreparedRestraints& PR, double errorLimit,
+                                        double error, Vec4d* LF_CHEM_RESTRICT g) {
+  const double PLANARITY_WEIGHT = 0.05;
+  for (const auto& q : *PR.planar) {
+    const int a = q[0], b = q[1], c = q[2], d = q[3];
+    const double ux = p[a].x - p[d].x, uy = p[a].y - p[d].y, uz = p[a].z - p[d].z;
+    const double vx = p[b].x - p[d].x, vy = p[b].y - p[d].y, vz = p[b].z - p[d].z;
+    const double wx = p[c].x - p[d].x, wy = p[c].y - p[d].y, wz = p[c].z - p[d].z;
+    const double t0 = vy * wz - vz * wy, t1 = vx * wz - vz * wx, t2 = vx * wy - vy * wx;
+    const double volume = ux * t0 - uy * t1 + uz * t2;
+    error += volume * volume * PLANARITY_WEIGHT;
+    if constexpr (HasLimit) { if (!(error < errorLimit)) return error; }
+    if constexpr (WithGrad)
+      addTetVolGradVec4Base(ux, uy, uz, vx, vy, vz, wx, wy, wz, t0, t1, t2, a, b, c, d, 2.0 * volume * PLANARITY_WEIGHT, g);
+  }
+  return boundsErrorNonPlanarRestraintsVec4<WithGrad, HasLimit>(p, PR, errorLimit, error, g);
+}
+
+#if LF_CHEM_X86_AVX2
+LF_CHEM_AVX2_INLINE void transpose4x3Avx2(__m256d v0, __m256d v1, __m256d v2, __m256d v3,
+                                          __m256d& ox, __m256d& oy, __m256d& oz) noexcept {
+  const __m256d t0 = _mm256_unpacklo_pd(v0, v1);
+  const __m256d t1 = _mm256_unpackhi_pd(v0, v1);
+  const __m256d t2 = _mm256_unpacklo_pd(v2, v3);
+  const __m256d t3 = _mm256_unpackhi_pd(v2, v3);
+  ox = _mm256_permute2f128_pd(t0, t2, 0x20);
+  oy = _mm256_permute2f128_pd(t1, t3, 0x20);
+  oz = _mm256_permute2f128_pd(t0, t2, 0x31);
+}
+
+LF_CHEM_AVX2_INLINE void transpose3x4Avx2(__m256d vx, __m256d vy, __m256d vz,
+                                          __m256d& o0, __m256d& o1, __m256d& o2, __m256d& o3) noexcept {
+  const __m256d z0 = _mm256_setzero_pd();
+  const __m256d xy0 = _mm256_unpacklo_pd(vx, vy);
+  const __m256d xy1 = _mm256_unpackhi_pd(vx, vy);
+  const __m256d zz0 = _mm256_unpacklo_pd(vz, z0);
+  const __m256d zz1 = _mm256_unpackhi_pd(vz, z0);
+  o0 = _mm256_permute2f128_pd(xy0, zz0, 0x20);
+  o1 = _mm256_permute2f128_pd(xy1, zz1, 0x20);
+  o2 = _mm256_permute2f128_pd(xy0, zz0, 0x31);
+  o3 = _mm256_permute2f128_pd(xy1, zz1, 0x31);
+}
+
+LF_CHEM_AVX2_INLINE void scatterQuadGradAvx2(Vec4d* LF_CHEM_RESTRICT g, int a, int b, int c, int d,
+                                             __m256d pda, __m256d pdb, __m256d pdc, __m256d pdd) noexcept {
+  _mm256_store_pd(&g[a].x, _mm256_add_pd(_mm256_load_pd(&g[a].x), pda));
+  _mm256_store_pd(&g[b].x, _mm256_add_pd(_mm256_load_pd(&g[b].x), pdb));
+  _mm256_store_pd(&g[c].x, _mm256_add_pd(_mm256_load_pd(&g[c].x), pdc));
+  _mm256_store_pd(&g[d].x, _mm256_sub_pd(_mm256_load_pd(&g[d].x), pdd));
+}
+
+// 4-wide vertical AVX2 planar quadruples (97% of restraint Ir), preserving exact IEEE-754
+// volume, energy, gradient parenthesization, and sequential error/grad accumulation order.
+template <bool WithGrad, bool HasLimit>
+LF_CHEM_AVX2_FN double boundsErrorPlanarVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p,
+                                                 const std::vector<std::array<int, 4>>& planar,
+                                                 double errorLimit, double error, Vec4d* LF_CHEM_RESTRICT g) {
+  const double PLANARITY_WEIGHT = 0.05;
+  const __m256d vPlanarW = _mm256_set1_pd(PLANARITY_WEIGHT);
+  const __m256d vTwo = _mm256_set1_pd(2.0);
+  const __m256d vSignBit = _mm256_set1_pd(-0.0);
+  const size_t nPlanar = planar.size();
+  size_t pi = 0;
+  for (; pi + 4 <= nPlanar; pi += 4) {
+    const auto& q0 = planar[pi + 0];
+    const auto& q1 = planar[pi + 1];
+    const auto& q2 = planar[pi + 2];
+    const auto& q3 = planar[pi + 3];
+    const __m256d pd0 = _mm256_load_pd(&p[q0[3]].x);
+    const __m256d pd1 = _mm256_load_pd(&p[q1[3]].x);
+    const __m256d pd2 = _mm256_load_pd(&p[q2[3]].x);
+    const __m256d pd3 = _mm256_load_pd(&p[q3[3]].x);
+    __m256d ux, uy, uz, vx, vy, vz, wx, wy, wz;
+    transpose4x3Avx2(_mm256_sub_pd(_mm256_load_pd(&p[q0[0]].x), pd0),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q1[0]].x), pd1),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q2[0]].x), pd2),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q3[0]].x), pd3), ux, uy, uz);
+    transpose4x3Avx2(_mm256_sub_pd(_mm256_load_pd(&p[q0[1]].x), pd0),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q1[1]].x), pd1),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q2[1]].x), pd2),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q3[1]].x), pd3), vx, vy, vz);
+    transpose4x3Avx2(_mm256_sub_pd(_mm256_load_pd(&p[q0[2]].x), pd0),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q1[2]].x), pd1),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q2[2]].x), pd2),
+                     _mm256_sub_pd(_mm256_load_pd(&p[q3[2]].x), pd3), wx, wy, wz);
+    const __m256d t0 = _mm256_sub_pd(_mm256_mul_pd(vy, wz), _mm256_mul_pd(vz, wy));
+    const __m256d t1 = _mm256_sub_pd(_mm256_mul_pd(vx, wz), _mm256_mul_pd(vz, wx));
+    const __m256d t2 = _mm256_sub_pd(_mm256_mul_pd(vx, wy), _mm256_mul_pd(vy, wx));
+    const __m256d vol = _mm256_add_pd(_mm256_sub_pd(_mm256_mul_pd(ux, t0), _mm256_mul_pd(uy, t1)),
+                                      _mm256_mul_pd(uz, t2));
+    const __m256d term = _mm256_mul_pd(_mm256_mul_pd(vol, vol), vPlanarW);
+    alignas(32) double termBuf[4];
+    _mm256_store_pd(termBuf, term);
+    int gradCount = 4;
+    bool hitLimit = false;
+    for (int r = 0; r < 4; ++r) {
+      error += termBuf[r];
+      if constexpr (HasLimit) {
+        if (!(error < errorLimit)) { gradCount = r; hitLimit = true; break; }
+      }
+    }
+    if constexpr (WithGrad) {
+      if (gradCount > 0) {
+        const __m256d push = _mm256_mul_pd(_mm256_mul_pd(vTwo, vol), vPlanarW);
+        const __m256d dax = t0;
+        const __m256d day = _mm256_xor_pd(t1, vSignBit);
+        const __m256d daz = t2;
+        const __m256d dbx = _mm256_sub_pd(_mm256_mul_pd(wy, uz), _mm256_mul_pd(wz, uy));
+        const __m256d dby = _mm256_sub_pd(_mm256_mul_pd(wz, ux), _mm256_mul_pd(wx, uz));
+        const __m256d dbz = _mm256_sub_pd(_mm256_mul_pd(wx, uy), _mm256_mul_pd(wy, ux));
+        const __m256d dcx = _mm256_sub_pd(_mm256_mul_pd(uy, vz), _mm256_mul_pd(uz, vy));
+        const __m256d dcy = _mm256_sub_pd(_mm256_mul_pd(uz, vx), _mm256_mul_pd(ux, vz));
+        const __m256d dcz = _mm256_sub_pd(_mm256_mul_pd(ux, vy), _mm256_mul_pd(uy, vx));
+        const __m256d ddx = _mm256_add_pd(_mm256_add_pd(dax, dbx), dcx);
+        const __m256d ddy = _mm256_add_pd(_mm256_add_pd(day, dby), dcy);
+        const __m256d ddz = _mm256_add_pd(_mm256_add_pd(daz, dbz), dcz);
+        __m256d pda0, pda1, pda2, pda3, pdb0, pdb1, pdb2, pdb3;
+        __m256d pdc0, pdc1, pdc2, pdc3, pdd0, pdd1, pdd2, pdd3;
+        transpose3x4Avx2(_mm256_mul_pd(push, dax), _mm256_mul_pd(push, day), _mm256_mul_pd(push, daz), pda0, pda1, pda2, pda3);
+        transpose3x4Avx2(_mm256_mul_pd(push, dbx), _mm256_mul_pd(push, dby), _mm256_mul_pd(push, dbz), pdb0, pdb1, pdb2, pdb3);
+        transpose3x4Avx2(_mm256_mul_pd(push, dcx), _mm256_mul_pd(push, dcy), _mm256_mul_pd(push, dcz), pdc0, pdc1, pdc2, pdc3);
+        transpose3x4Avx2(_mm256_mul_pd(push, ddx), _mm256_mul_pd(push, ddy), _mm256_mul_pd(push, ddz), pdd0, pdd1, pdd2, pdd3);
+        scatterQuadGradAvx2(g, q0[0], q0[1], q0[2], q0[3], pda0, pdb0, pdc0, pdd0);
+        if (gradCount > 1) scatterQuadGradAvx2(g, q1[0], q1[1], q1[2], q1[3], pda1, pdb1, pdc1, pdd1);
+        if (gradCount > 2) scatterQuadGradAvx2(g, q2[0], q2[1], q2[2], q2[3], pda2, pdb2, pdc2, pdd2);
+        if (gradCount > 3) scatterQuadGradAvx2(g, q3[0], q3[1], q3[2], q3[3], pda3, pdb3, pdc3, pdd3);
+      }
+    }
+    if constexpr (HasLimit) { if (hitLimit) return error; }
+  }
+  for (; pi < nPlanar; ++pi) {
+    const auto& q = planar[pi];
+    const int a = q[0], b = q[1], c = q[2], d = q[3];
+    const double ux = p[a].x - p[d].x, uy = p[a].y - p[d].y, uz = p[a].z - p[d].z;
+    const double vx = p[b].x - p[d].x, vy = p[b].y - p[d].y, vz = p[b].z - p[d].z;
+    const double wx = p[c].x - p[d].x, wy = p[c].y - p[d].y, wz = p[c].z - p[d].z;
+    const double t0 = vy * wz - vz * wy, t1 = vx * wz - vz * wx, t2 = vx * wy - vy * wx;
+    const double volume = ux * t0 - uy * t1 + uz * t2;
+    error += volume * volume * PLANARITY_WEIGHT;
+    if constexpr (HasLimit) { if (!(error < errorLimit)) return error; }
+    if constexpr (WithGrad)
+      addTetVolGradVec4Base(ux, uy, uz, vx, vy, vz, wx, wy, wz, t0, t1, t2, a, b, c, d, 2.0 * volume * PLANARITY_WEIGHT, g);
+  }
+  return error;
+}
+#endif
+
 template <bool WithGrad, bool UseActive, bool HasLimit>
 inline double boundsErrorPairsVec4Base(const Vec4d* LF_CHEM_RESTRICT p,
                                        const PackedBounds& PB, const ActiveErrList& act,
@@ -2870,7 +3125,7 @@ inline double boundsErrorPairsVec4Base(const Vec4d* LF_CHEM_RESTRICT p,
   auto evalPair = [&](double xi, double yi, double zi, int j, double low2, double high2,
                       double& gxi, double& gyi, double& gzi) -> bool {
     const double dx = xi - p[j].x, dy = yi - p[j].y, dz = zi - p[j].z;
-    const double squared = dx * dx + dy * dy + dz * dz;
+    const double squared = (dx * dx + dy * dy) + dz * dz;
     if (squared > high2) {
       const double over = squared / high2 - 1.0;
       error += over * over;
@@ -2896,7 +3151,8 @@ inline double boundsErrorPairsVec4Base(const Vec4d* LF_CHEM_RESTRICT p,
   };
   if constexpr (UseActive) {
     const size_t* LF_CHEM_RESTRICT aRow = act.rowStart.data();
-    const BoundPair* LF_CHEM_RESTRICT lh2 = act.lh2.data();
+    const double* LF_CHEM_RESTRICT aLo2 = act.low2.data();
+    const double* LF_CHEM_RESTRICT aHi2 = act.high2.data();
     const int* LF_CHEM_RESTRICT idx = act.idx.data();
     for (int i = 0; i < n; ++i) {
       const double xi = p[i].x, yi = p[i].y, zi = p[i].z;
@@ -2904,7 +3160,7 @@ inline double boundsErrorPairsVec4Base(const Vec4d* LF_CHEM_RESTRICT p,
       if constexpr (WithGrad) { gxi = g[i].x; gyi = g[i].y; gzi = g[i].z; }
       const size_t aEnd = aRow[i + 1];
       for (size_t a = aRow[i]; a < aEnd; ++a)
-        if (!evalPair(xi, yi, zi, idx[a], lh2[a].low, lh2[a].high, gxi, gyi, gzi)) return error;
+        if (!evalPair(xi, yi, zi, idx[a], aLo2[a], aHi2[a], gxi, gyi, gzi)) return error;
       if constexpr (WithGrad) { g[i].x = gxi; g[i].y = gyi; g[i].z = gzi; }
     }
   } else {
@@ -2926,12 +3182,10 @@ inline double boundsErrorPairsVec4Base(const Vec4d* LF_CHEM_RESTRICT p,
 
 #if LF_CHEM_X86_AVX2
 template <bool WithGrad, bool HasLimit>
-LF_CHEM_AVX2_INLINE bool evalBoundsPairVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p, Vec4d* LF_CHEM_RESTRICT g,
-                                                __m256d pi, int j, double low2, double high2,
-                                                double errorLimit, double& error, __m256d& gi) noexcept {
-  const __m256d d = _mm256_sub_pd(pi, _mm256_load_pd(&p[j].x));
-  const double squared = dot3Avx2(d);
-  if (squared > high2) {
+LF_CHEM_AVX2_INLINE bool accumViolPairVec4Avx2(double squared, __m256d d, int j, double low2, double high2,
+                                               bool isOver, double errorLimit, double& error,
+                                               __m256d& gi, Vec4d* LF_CHEM_RESTRICT g) noexcept {
+  if (isOver) {
     const double over = squared / high2 - 1.0;
     error += over * over;
     if constexpr (HasLimit) { if (!(error < errorLimit)) return false; }
@@ -2941,7 +3195,7 @@ LF_CHEM_AVX2_INLINE bool evalBoundsPairVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p,
       gi = _mm256_add_pd(gi, s);
       _mm256_store_pd(&g[j].x, _mm256_sub_pd(_mm256_load_pd(&g[j].x), s));
     }
-  } else if (squared < low2) {
+  } else {
     const double ratio = (2.0 * low2) / (low2 + squared), over = ratio - 1.0;
     error += over * over;
     if constexpr (HasLimit) { if (!(error < errorLimit)) return false; }
@@ -2966,17 +3220,52 @@ LF_CHEM_AVX2_FN double boundsErrorPairsVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p,
   double error = 0.0;
   if constexpr (UseActive) {
     const size_t* LF_CHEM_RESTRICT aRow = act.rowStart.data();
-    const BoundPair* LF_CHEM_RESTRICT lh2 = act.lh2.data();
+    const double* LF_CHEM_RESTRICT aLo2 = act.low2.data();
+    const double* LF_CHEM_RESTRICT aHi2 = act.high2.data();
     const int* LF_CHEM_RESTRICT idx = act.idx.data();
     for (int i = 0; i < n; ++i) {
+      size_t a = aRow[i];
+      const size_t aEnd = aRow[i + 1];
+      if (a == aEnd) continue;
       const __m256d pi = _mm256_load_pd(&p[i].x);
       __m256d gi = _mm256_setzero_pd();
       if constexpr (WithGrad) gi = _mm256_load_pd(&g[i].x);
-      const size_t aEnd = aRow[i + 1];
-      for (size_t a = aRow[i]; a < aEnd; ++a)
-        if (!evalBoundsPairVec4Avx2<WithGrad, HasLimit>(p, g, pi, idx[a], lh2[a].low, lh2[a].high,
-                                                        errorLimit, error, gi))
-          return error;
+      for (; a + 4 <= aEnd; a += 4) {
+        const int j0 = idx[a], j1 = idx[a + 1], j2 = idx[a + 2], j3 = idx[a + 3];
+        const __m256d d0 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j0].x));
+        const __m256d d1 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j1].x));
+        const __m256d d2 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j2].x));
+        const __m256d d3 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j3].x));
+        const __m256d sqv = dot3x4Avx2(d0, d1, d2, d3);
+        const int overM = _mm256_movemask_pd(_mm256_cmp_pd(sqv, _mm256_loadu_pd(aHi2 + a), _CMP_GT_OQ));
+        const int underM = _mm256_movemask_pd(_mm256_cmp_pd(sqv, _mm256_loadu_pd(aLo2 + a), _CMP_LT_OQ));
+        int mask = overM | underM;
+        if (mask == 0) continue;
+        alignas(32) double sqBuf[4];
+        _mm256_store_pd(sqBuf, sqv);
+        if (mask & 1) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sqBuf[0], d0, j0, aLo2[a + 0], aHi2[a + 0], (overM & 1) != 0, errorLimit, error, gi, g)) return error;
+        }
+        if (mask & 2) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sqBuf[1], d1, j1, aLo2[a + 1], aHi2[a + 1], (overM & 2) != 0, errorLimit, error, gi, g)) return error;
+        }
+        if (mask & 4) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sqBuf[2], d2, j2, aLo2[a + 2], aHi2[a + 2], (overM & 4) != 0, errorLimit, error, gi, g)) return error;
+        }
+        if (mask & 8) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sqBuf[3], d3, j3, aLo2[a + 3], aHi2[a + 3], (overM & 8) != 0, errorLimit, error, gi, g)) return error;
+        }
+      }
+      for (; a < aEnd; ++a) {
+        const int j = idx[a];
+        const __m256d d = _mm256_sub_pd(pi, _mm256_load_pd(&p[j].x));
+        const double sq = dot3Avx2(d);
+        if (sq > aHi2[a]) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sq, d, j, aLo2[a], aHi2[a], true, errorLimit, error, gi, g)) return error;
+        } else if (sq < aLo2[a]) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sq, d, j, aLo2[a], aHi2[a], false, errorLimit, error, gi, g)) return error;
+        }
+      }
       if constexpr (WithGrad) _mm256_store_pd(&g[i].x, gi);
     }
   } else {
@@ -2988,10 +3277,41 @@ LF_CHEM_AVX2_FN double boundsErrorPairsVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p,
       __m256d gi = _mm256_setzero_pd();
       if constexpr (WithGrad) gi = _mm256_load_pd(&g[i].x);
       size_t k = pbRow[i];
-      for (int j = i + 1; j < n; ++j, ++k)
-        if (!evalBoundsPairVec4Avx2<WithGrad, HasLimit>(p, g, pi, j, pbLow2[k], pbHigh2[k],
-                                                        errorLimit, error, gi))
-          return error;
+      int j = i + 1;
+      for (; j + 4 <= n; j += 4, k += 4) {
+        const __m256d d0 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 0].x));
+        const __m256d d1 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 1].x));
+        const __m256d d2 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 2].x));
+        const __m256d d3 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 3].x));
+        const __m256d sqv = dot3x4Avx2(d0, d1, d2, d3);
+        const int overM = _mm256_movemask_pd(_mm256_cmp_pd(sqv, _mm256_loadu_pd(pbHigh2 + k), _CMP_GT_OQ));
+        const int underM = _mm256_movemask_pd(_mm256_cmp_pd(sqv, _mm256_loadu_pd(pbLow2 + k), _CMP_LT_OQ));
+        int mask = overM | underM;
+        if (mask == 0) continue;
+        alignas(32) double sqBuf[4];
+        _mm256_store_pd(sqBuf, sqv);
+        if (mask & 1) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sqBuf[0], d0, j + 0, pbLow2[k + 0], pbHigh2[k + 0], (overM & 1) != 0, errorLimit, error, gi, g)) return error;
+        }
+        if (mask & 2) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sqBuf[1], d1, j + 1, pbLow2[k + 1], pbHigh2[k + 1], (overM & 2) != 0, errorLimit, error, gi, g)) return error;
+        }
+        if (mask & 4) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sqBuf[2], d2, j + 2, pbLow2[k + 2], pbHigh2[k + 2], (overM & 4) != 0, errorLimit, error, gi, g)) return error;
+        }
+        if (mask & 8) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sqBuf[3], d3, j + 3, pbLow2[k + 3], pbHigh2[k + 3], (overM & 8) != 0, errorLimit, error, gi, g)) return error;
+        }
+      }
+      for (; j < n; ++j, ++k) {
+        const __m256d d = _mm256_sub_pd(pi, _mm256_load_pd(&p[j].x));
+        const double sq = dot3Avx2(d);
+        if (sq > pbHigh2[k]) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sq, d, j, pbLow2[k], pbHigh2[k], true, errorLimit, error, gi, g)) return error;
+        } else if (sq < pbLow2[k]) {
+          if (!accumViolPairVec4Avx2<WithGrad, HasLimit>(sq, d, j, pbLow2[k], pbHigh2[k], false, errorLimit, error, gi, g)) return error;
+        }
+      }
       if constexpr (WithGrad) _mm256_store_pd(&g[i].x, gi);
     }
   }
@@ -3004,7 +3324,30 @@ LF_CHEM_AVX2_FN double trialStepVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p, const 
   const __m256d vf = _mm256_set1_pd(factor);
   double maxDisp2 = 0.0;
   if (trackDisp) {
-    for (int i = 0; i < n; ++i) {
+    __m256d vmax = _mm256_setzero_pd();
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+      const __m256d n0 = _mm256_sub_pd(_mm256_load_pd(&p[i + 0].x), _mm256_mul_pd(vf, _mm256_load_pd(&g[i + 0].x)));
+      const __m256d n1 = _mm256_sub_pd(_mm256_load_pd(&p[i + 1].x), _mm256_mul_pd(vf, _mm256_load_pd(&g[i + 1].x)));
+      const __m256d n2 = _mm256_sub_pd(_mm256_load_pd(&p[i + 2].x), _mm256_mul_pd(vf, _mm256_load_pd(&g[i + 2].x)));
+      const __m256d n3 = _mm256_sub_pd(_mm256_load_pd(&p[i + 3].x), _mm256_mul_pd(vf, _mm256_load_pd(&g[i + 3].x)));
+      _mm256_store_pd(&t[i + 0].x, n0);
+      _mm256_store_pd(&t[i + 1].x, n1);
+      _mm256_store_pd(&t[i + 2].x, n2);
+      _mm256_store_pd(&t[i + 3].x, n3);
+      const __m256d d2v = dot3x4Avx2(_mm256_sub_pd(n0, _mm256_load_pd(&p0[i + 0].x)),
+                                     _mm256_sub_pd(n1, _mm256_load_pd(&p0[i + 1].x)),
+                                     _mm256_sub_pd(n2, _mm256_load_pd(&p0[i + 2].x)),
+                                     _mm256_sub_pd(n3, _mm256_load_pd(&p0[i + 3].x)));
+      vmax = _mm256_max_pd(d2v, vmax);
+    }
+    alignas(32) double mv[4];
+    _mm256_store_pd(mv, vmax);
+    maxDisp2 = mv[0];
+    if (mv[1] > maxDisp2) maxDisp2 = mv[1];
+    if (mv[2] > maxDisp2) maxDisp2 = mv[2];
+    if (mv[3] > maxDisp2) maxDisp2 = mv[3];
+    for (; i < n; ++i) {
       const __m256d nv = _mm256_sub_pd(_mm256_load_pd(&p[i].x), _mm256_mul_pd(vf, _mm256_load_pd(&g[i].x)));
       _mm256_store_pd(&t[i].x, nv);
       const double d2 = dot3Avx2(_mm256_sub_pd(nv, _mm256_load_pd(&p0[i].x)));
@@ -3022,18 +3365,57 @@ LF_CHEM_AVX2_FN bool rebuildErrActVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p, cons
                                            std::vector<Vec4d>& p0Out, ActiveErrList& errAct) {
   const int n = PB.n;
   std::copy(p, p + n, p0Out.data());
-  errAct.lh2.clear();
-  errAct.idx.clear();
   const size_t* LF_CHEM_RESTRICT pbRow = PB.rowStart.data();
   const double* LF_CHEM_RESTRICT pbLow = PB.low.data();
   const double* LF_CHEM_RESTRICT pbHigh = PB.high.data();
   const double* LF_CHEM_RESTRICT pbLow2 = PB.low2.data();
   const double* LF_CHEM_RESTRICT pbHigh2 = PB.high2.data();
+  double* LF_CHEM_RESTRICT aLo2 = errAct.low2.data();
+  double* LF_CHEM_RESTRICT aHi2 = errAct.high2.data();
+  int* LF_CHEM_RESTRICT aIdx = errAct.idx.data();
+  size_t* LF_CHEM_RESTRICT aRow = errAct.rowStart.data();
+  size_t cnt = 0;
+  const __m256d vTwoSkin = _mm256_set1_pd(twoSkin);
+  const __m256d vEps = _mm256_set1_pd(1e-6);
+  const __m256d vOne = _mm256_set1_pd(1.0);
+  const __m256d vZero = _mm256_setzero_pd();
   for (int i = 0; i < n; ++i) {
-    errAct.rowStart[i] = errAct.idx.size();
+    aRow[i] = cnt;
     const __m256d pi = _mm256_load_pd(&p[i].x);
     size_t k = pbRow[i];
-    for (int j = i + 1; j < n; ++j, ++k) {
+    int j = i + 1;
+    for (; j + 4 <= n; j += 4, k += 4) {
+      const __m256d lo = _mm256_loadu_pd(pbLow + k);
+      const __m256d hi = _mm256_loadu_pd(pbHigh + k);
+      const __m256d fin = _mm256_and_pd(_mm256_cmp_pd(_mm256_sub_pd(lo, lo), vZero, _CMP_EQ_OQ),
+                                        _mm256_cmp_pd(_mm256_sub_pd(hi, hi), vZero, _CMP_EQ_OQ));
+      const __m256d margin = _mm256_add_pd(vTwoSkin, _mm256_mul_pd(vEps, _mm256_add_pd(vOne, hi)));
+      const __m256d loCut = _mm256_add_pd(lo, margin);
+      const __m256d hiCut = _mm256_sub_pd(hi, margin);
+      const __m256d valid = _mm256_and_pd(fin, _mm256_cmp_pd(hiCut, loCut, _CMP_GT_OQ));
+      int keepMask = 0xF;
+      if (_mm256_movemask_pd(valid) != 0) {
+        const __m256d d0 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 0].x));
+        const __m256d d1 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 1].x));
+        const __m256d d2 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 2].x));
+        const __m256d d3 = _mm256_sub_pd(pi, _mm256_load_pd(&p[j + 3].x));
+        const __m256d d2v = dot3x4Avx2(d0, d1, d2, d3);
+        const __m256d skip = _mm256_and_pd(valid,
+            _mm256_and_pd(_mm256_cmp_pd(d2v, _mm256_mul_pd(loCut, loCut), _CMP_GT_OQ),
+                          _mm256_cmp_pd(d2v, _mm256_mul_pd(hiCut, hiCut), _CMP_LT_OQ)));
+        keepMask = _mm256_movemask_pd(skip) ^ 0xF;
+      }
+      while (keepMask) {
+        const int lane = __builtin_ctz(keepMask);
+        keepMask &= keepMask - 1;
+        const size_t kl = k + (size_t)lane;
+        aLo2[cnt] = pbLow2[kl];
+        aHi2[cnt] = pbHigh2[kl];
+        aIdx[cnt] = j + lane;
+        ++cnt;
+      }
+    }
+    for (; j < n; ++j, ++k) {
       const double lo = pbLow[k], hi = pbHigh[k];
       if (std::isfinite(lo) && std::isfinite(hi)) {
         const double margin = twoSkin + 1e-6 * (1.0 + hi);
@@ -3043,12 +3425,15 @@ LF_CHEM_AVX2_FN bool rebuildErrActVec4Avx2(const Vec4d* LF_CHEM_RESTRICT p, cons
           if ((d2 > loCut * loCut) & (d2 < hiCut * hiCut)) continue;
         }
       }
-      errAct.lh2.push_back({pbLow2[k], pbHigh2[k]});
-      errAct.idx.push_back(j);
+      aLo2[cnt] = pbLow2[k];
+      aHi2[cnt] = pbHigh2[k];
+      aIdx[cnt] = j;
+      ++cnt;
     }
   }
-  errAct.rowStart[n] = errAct.idx.size();
-  return errAct.idx.size() <= (totalPairs * 7) / 8;
+  aRow[n] = cnt;
+  errAct.count = cnt;
+  return cnt <= (totalPairs * 7) / 8;
 }
 #endif
 
@@ -3079,11 +3464,7 @@ inline Refined refineCoordinatesWith(const std::vector<double>& coordinates, con
   ws.p0.resize(n);
   auto& errAct = ws.errAct;
   errAct.rowStart.resize((size_t)n + 1);
-  if (errAct.idx.capacity() < totalPairs) {
-    const size_t cap = std::min<size_t>(totalPairs, (size_t)n * 16);
-    errAct.lh2.reserve(cap);
-    errAct.idx.reserve(cap);
-  }
+  errAct.ensureCapacity(totalPairs);
   bool hasErrAct = false;
 
   auto rebuildErrAct = [&]() {
@@ -3097,15 +3478,18 @@ inline Refined refineCoordinatesWith(const std::vector<double>& coordinates, con
 #endif
     const Vec4d* LF_CHEM_RESTRICT p = ws.p.data();
     std::copy(p, p + n, ws.p0.data());
-    errAct.lh2.clear();
-    errAct.idx.clear();
     const size_t* LF_CHEM_RESTRICT pbRow = PB.rowStart.data();
     const double* LF_CHEM_RESTRICT pbLow = PB.low.data();
     const double* LF_CHEM_RESTRICT pbHigh = PB.high.data();
     const double* LF_CHEM_RESTRICT pbLow2 = PB.low2.data();
     const double* LF_CHEM_RESTRICT pbHigh2 = PB.high2.data();
+    double* LF_CHEM_RESTRICT aLo2 = errAct.low2.data();
+    double* LF_CHEM_RESTRICT aHi2 = errAct.high2.data();
+    int* LF_CHEM_RESTRICT aIdx = errAct.idx.data();
+    size_t* LF_CHEM_RESTRICT aRow = errAct.rowStart.data();
+    size_t cnt = 0;
     for (int i = 0; i < n; ++i) {
-      errAct.rowStart[i] = errAct.idx.size();
+      aRow[i] = cnt;
       const double xi = p[i].x, yi = p[i].y, zi = p[i].z;
       size_t k = pbRow[i];
       for (int j = i + 1; j < n; ++j, ++k) {
@@ -3115,16 +3499,19 @@ inline Refined refineCoordinatesWith(const std::vector<double>& coordinates, con
           const double loCut = lo + margin, hiCut = hi - margin;
           if (hiCut > loCut) {
             const double dx = xi - p[j].x, dy = yi - p[j].y, dz = zi - p[j].z;
-            const double d2 = dx * dx + dy * dy + dz * dz;
+            const double d2 = (dx * dx + dy * dy) + dz * dz;
             if ((d2 > loCut * loCut) & (d2 < hiCut * hiCut)) continue;
           }
         }
-        errAct.lh2.push_back({pbLow2[k], pbHigh2[k]});
-        errAct.idx.push_back(j);
+        aLo2[cnt] = pbLow2[k];
+        aHi2[cnt] = pbHigh2[k];
+        aIdx[cnt] = j;
+        ++cnt;
       }
     }
-    errAct.rowStart[n] = errAct.idx.size();
-    hasErrAct = errAct.idx.size() <= (totalPairs * 7) / 8;
+    aRow[n] = cnt;
+    errAct.count = cnt;
+    hasErrAct = cnt <= (totalPairs * 7) / 8;
   };
 
   auto evalBounds = [&](auto tagWG, auto tagUA, auto tagHL, const Vec4d* p, double lim, Vec4d* g) {
@@ -3133,8 +3520,13 @@ inline Refined refineCoordinatesWith(const std::vector<double>& coordinates, con
     constexpr bool HL = decltype(tagHL)::value;
     double err;
 #if LF_CHEM_X86_AVX2
-    if (useAvx2) err = boundsErrorPairsVec4Avx2<WG, UA, HL>(p, PB, errAct, lim, g);
-    else
+    if (useAvx2) {
+      err = boundsErrorPairsVec4Avx2<WG, UA, HL>(p, PB, errAct, lim, g);
+      if constexpr (HL) { if (!(err < lim)) return err; }
+      err = boundsErrorPlanarVec4Avx2<WG, HL>(p, *PR.planar, lim, err, g);
+      if constexpr (HL) { if (!(err < lim)) return err; }
+      return boundsErrorNonPlanarRestraintsVec4<WG, HL>(p, PR, lim, err, g);
+    }
 #endif
     err = boundsErrorPairsVec4Base<WG, UA, HL>(p, PB, errAct, lim, g);
     if constexpr (HL) { if (!(err < lim)) return err; }
@@ -3180,7 +3572,7 @@ inline Refined refineCoordinatesWith(const std::vector<double>& coordinates, con
             const double nz = p[i].z - factor * g[i].z;
             t[i] = {nx, ny, nz, 0.0};
             const double dx = nx - r0[i].x, dy = ny - r0[i].y, dz = nz - r0[i].z;
-            const double d2 = dx * dx + dy * dy + dz * dz;
+            const double d2 = (dx * dx + dy * dy) + dz * dz;
             if (d2 > maxDisp2) maxDisp2 = d2;
           }
         } else {
@@ -3392,8 +3784,8 @@ inline uint32_t hashOf(const std::string& text) {      // FNV-1a over the UTF-16
 #include "canon_rank.h"
 namespace lf::chem {
 
-// Shared batch builder for 1+ SMILES ligands: prepares graphs sequentially (exact error precedence),
-// then schedules all K * 16 conformer attempts immediately in one flat worker wave with per-ligand earlyStop.
+// Shared batch builder for 1+ SMILES ligands: prepares unique graphs in first-appearance order (exact error precedence),
+// then schedules all U * 16 conformer attempts immediately in one flat worker wave with per-ligand earlyStop.
 inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<std::string, std::string>>& items) {
   const size_t K = items.size();
   std::vector<Component> out;
@@ -3408,10 +3800,30 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
     std::unique_ptr<detail::PackedBounds> PB;
     std::unique_ptr<detail::PreparedRestraints> PR;
   };
-  std::vector<Prep> preps(K);
+  std::unordered_map<std::string_view, size_t> seen;
+  seen.reserve(K);
+  std::vector<size_t> itemToUnique(K);
+  std::vector<size_t> uniqueFirstItem;
+  std::vector<size_t> uniqueLastItem;
+  uniqueFirstItem.reserve(K);
+  uniqueLastItem.reserve(K);
+  std::vector<Prep> preps;
+  preps.reserve(K);
   size_t maxAtoms = 0;
   for (size_t k = 0; k < K; ++k) {
-    Prep& p = preps[k];
+    auto [it, inserted] = seen.emplace(items[k].first, preps.size());
+    if (!inserted) {
+      const size_t u = it->second;
+      itemToUnique[k] = u;
+      uniqueLastItem[u] = k;
+      continue;
+    }
+    const size_t u = preps.size();
+    itemToUnique[k] = u;
+    uniqueFirstItem.push_back(k);
+    uniqueLastItem.push_back(k);
+    preps.emplace_back();
+    Prep& p = preps.back();
     p.g = parseSmiles(items[k].first);
     // the geometry follows the perceived aromaticity, not the letter case: a Kekule SMILES (PubChem's) is the same molecule
     p.orders = rdkitBondOrders(p.g);
@@ -3430,13 +3842,14 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
     p.PR = std::make_unique<detail::PreparedRestraints>(p.R, p.bounds.torsions);
     if (p.g.atoms.size() > maxAtoms) maxAtoms = p.g.atoms.size();
   }
+  const size_t U = preps.size();
   const int attempts = 16;
-  const size_t totalTasks = K * (size_t)attempts;
+  const size_t totalTasks = U * (size_t)attempts;
   std::vector<Refined> results(totalTasks);
   std::vector<uint8_t> done(totalTasks, 0);
   struct alignas(64) AlignedAtomicInt { std::atomic<int> v; };
-  auto earlyStop = std::make_unique<AlignedAtomicInt[]>(K);
-  for (size_t k = 0; k < K; ++k) earlyStop[k].v.store(attempts, std::memory_order_relaxed);
+  auto earlyStop = std::make_unique<AlignedAtomicInt[]>(U);
+  for (size_t u = 0; u < U; ++u) earlyStop[u].v.store(attempts, std::memory_order_relaxed);
   std::atomic<size_t> nextTask{0};
 
   size_t maxThreads = (size_t)std::thread::hardware_concurrency();
@@ -3444,9 +3857,9 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
   if (maxThreads > 8) maxThreads = 8;
   const size_t nWorkers = maxAtoms >= 12 ? std::min<size_t>(maxThreads, totalTasks) : 1;
 
-  std::vector<size_t> order(K);
-  for (size_t k = 0; k < K; ++k) order[k] = k;
-  if (K > 1) {
+  std::vector<size_t> order(U);
+  for (size_t u = 0; u < U; ++u) order[u] = u;
+  if (U > 1) {
     // Schedule larger molecules first (LPT) to avoid tail load imbalance across worker threads.
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
       return preps[a].g.atoms.size() > preps[b].g.atoms.size();
@@ -3460,20 +3873,20 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
       for (;;) {
         const size_t t = nextTask.fetch_add(1, std::memory_order_relaxed);
         if (t >= totalTasks) break;
-        const int a = (int)(t / K);
-        const size_t k = order[t % K];
-        if (a >= earlyStop[k].v.load(std::memory_order_acquire)) continue;
-        const Prep& p = preps[k];
-        const std::atomic<int>* stopPtr = &earlyStop[k].v;
+        const int a = (int)(t / U);
+        const size_t u = order[t % U];
+        if (a >= earlyStop[u].v.load(std::memory_order_acquire)) continue;
+        const Prep& p = preps[u];
+        const std::atomic<int>* stopPtr = &earlyStop[u].v;
         if (!detail::embedBoundsWith(p.bounds, p.seed + a * 7919.0, ews, st, stopPtr, a)) continue;
         Refined one = detail::refineCoordinatesWith(st, *p.PB, *p.PR, rws, stopPtr, a);
         if (one.coordinates.empty() && p.bounds.n > 0) continue;
         const bool converged = one.error < 1e-3;
-        results[k * (size_t)attempts + (size_t)a] = std::move(one);
-        done[k * (size_t)attempts + (size_t)a] = 1;
+        results[u * (size_t)attempts + (size_t)a] = std::move(one);
+        done[u * (size_t)attempts + (size_t)a] = 1;
         if (converged) {
-          int prev = earlyStop[k].v.load(std::memory_order_relaxed);
-          while (a < prev && !earlyStop[k].v.compare_exchange_weak(prev, a, std::memory_order_release, std::memory_order_relaxed)) {}
+          int prev = earlyStop[u].v.load(std::memory_order_relaxed);
+          while (a < prev && !earlyStop[u].v.compare_exchange_weak(prev, a, std::memory_order_release, std::memory_order_relaxed)) {}
         }
       }
     } catch (...) {
@@ -3510,9 +3923,13 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
   if (err) std::rethrow_exception(err);
 
   const auto& symbols = elementSymbols();
-  for (size_t k = 0; k < K; ++k) {
-    const Prep& p = preps[k];
-    const size_t base = k * (size_t)attempts;
+  static const std::string unknownSymbol = "X";
+  std::vector<Component> uniqueComps;
+  uniqueComps.reserve(U);
+  for (size_t u = 0; u < U; ++u) {
+    const Prep& p = preps[u];
+    const size_t firstK = uniqueFirstItem[u];
+    const size_t base = u * (size_t)attempts;
     Refined best = std::move(results[base]);
     if (!(best.error < 1e-3)) {
       for (int a = 1; a < attempts; ++a) {
@@ -3522,10 +3939,11 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
       }
     }
     Component c;
-    c.code = items[k].second;
+    c.code = items[firstK].second;
     c.smiles = true;
-    c.smilesText = items[k].first;
-    std::map<std::string, int> counts;
+    c.smilesText = items[firstK].first;
+    c.atoms.reserve(p.g.atoms.size());
+    std::array<int, 128> counts{};
     for (size_t i = 0; i < p.g.atoms.size(); ++i) {
       CompAtom a;
       a.element = p.g.atoms[i].element;
@@ -3533,19 +3951,28 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
       auto round = [](double v) { return jsmath::round(v * 1000) / 1000; };
       a.x = round(best.coordinates[i * 3]); a.y = round(best.coordinates[i * 3 + 1]); a.z = round(best.coordinates[i * 3 + 2]);
       a.leaving = false;
-      int e = p.g.atoms[i].element;
-      std::string symbol = upper(e >= 1 && e <= (int)symbols.size() ? symbols[e - 1] : "X");
-      a.name = symbol + std::to_string(++counts[symbol]);
-      c.atoms.push_back(a);
+      const int e = p.g.atoms[i].element;
+      const int symIdx = (e >= 1 && e <= (int)symbols.size() && e < 128) ? e : 0;
+      const std::string& symbol = symIdx ? symbols[(size_t)(symIdx - 1)] : unknownSymbol;
+      a.name = symbol + std::to_string(++counts[(size_t)symIdx]);
+      c.atoms.push_back(std::move(a));
     }
     for (const auto& centre : p.R.chiral) c.atoms[centre.atom].stereo = true;   // (rf3's chirality features: featurise.h chiralKeysOf)
     // AROMATIC only where RDKit's aromaticity model perceives it (component.js): an aryl-aryl bond is SINGLE
+    c.bonds.reserve(p.g.bonds.size());
     for (size_t b = 0; b < p.g.bonds.size(); ++b) {
       const Bond& bd = p.g.bonds[b];
       bool closer = bd.ring && !bd.fromOpener;
       c.bonds.push_back({closer ? bd.to : bd.from, closer ? bd.from : bd.to, p.orders[b]});
     }
-    out.push_back(std::move(c));
+    uniqueComps.push_back(std::move(c));
+  }
+  if (U == K) return uniqueComps;
+  for (size_t k = 0; k < K; ++k) {
+    const size_t u = itemToUnique[k];
+    if (k == uniqueLastItem[u]) out.push_back(std::move(uniqueComps[u]));
+    else out.push_back(uniqueComps[u]);
+    out.back().code = items[k].second;
   }
   return out;
 }
