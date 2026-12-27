@@ -2146,7 +2146,16 @@ inline bool valence5NCleanUpB(Ctx& ctx, int i) {
 inline void inchiCleanUp(Mol& mol) {
   using namespace rdkit_detail;
   const int n = (int)mol.atoms.size();
+  bool hasTarget = false;
+  for (int i = 0; i < n; ++i) {
+    const int z = mol.atoms[i].z;
+    if (z == 7 || z == 16 || z == 17 || z == 35) { hasTarget = true; break; }
+  }
+  if (!hasTarget) return;
+  std::vector<int> deg(n, 0);
+  for (const auto& b : mol.bonds) { ++deg[b.a]; ++deg[b.b]; }
   Ctx ctx{mol, std::vector<std::vector<int>>(n)};
+  for (int i = 0; i < n; ++i) ctx.atomBonds[i].reserve(deg[i]);
   for (size_t k = 0; k < mol.bonds.size(); ++k) {
     ctx.atomBonds[mol.bonds[k].a].push_back((int)k);
     ctx.atomBonds[mol.bonds[k].b].push_back((int)k);
@@ -2387,6 +2396,7 @@ inline int permutationParity(const std::vector<int>& from, const std::vector<int
 // its higher-numbered neighbours, the way a SMILES writes them; RDKit's legacy perception then labels the bond E or Z
 // by CIP, as it does after InchiToMol's assignBondDirs.
 inline void setDirections(Graph& graph, const std::vector<DoubleMark>& doubles) {
+  if (doubles.empty()) return;
   auto key = [](int x, int y) { return std::make_pair(std::min(x, y), std::max(x, y)); };
   std::map<std::pair<int, int>, int> bondOf;
   for (size_t k = 0; k < graph.bonds.size(); ++k) bondOf[key(graph.bonds[k].from, graph.bonds[k].to)] = (int)k;
@@ -2463,34 +2473,64 @@ inline void setDirections(Graph& graph, const std::vector<DoubleMark>& doubles) 
 // Each atom's fragment label (smiles.js fragmentsOf): ring perception counts fragments off it.
 inline std::vector<int> fragmentLabels(int n, const std::vector<MolBond>& bonds) {
   std::vector<int> label(n, -1);
-  std::vector<std::vector<int>> around(n);
+  if (n == 0) return label;
+  std::vector<int> off(n + 1, 0);
+  for (const auto& b : bonds) { ++off[b.a + 1]; ++off[b.b + 1]; }
+  for (int i = 0; i < n; ++i) off[i + 1] += off[i];
+  std::vector<int> adj(off[n]);
+  std::vector<int> cur(off.begin(), off.begin() + n);
   for (const auto& b : bonds) {
-    around[b.a].push_back(b.b);
-    around[b.b].push_back(b.a);
+    adj[cur[b.a]++] = b.b;
+    adj[cur[b.b]++] = b.a;
   }
+  std::vector<int> stack;
+  stack.reserve(n);
   int next = 0;
   for (int i = 0; i < n; i += 1) {
     if (label[i] >= 0) continue;
     label[i] = next;
-    std::vector<int> stack{i};
+    stack.push_back(i);
     while (!stack.empty()) {
       const int u = stack.back();
       stack.pop_back();
-      for (int w : around[u])
+      for (int idx = off[u]; idx < off[u + 1]; ++idx) {
+        const int w = adj[idx];
         if (label[w] < 0) {
           label[w] = next;
           stack.push_back(w);
         }
+      }
     }
     next += 1;
   }
   return label;
 }
 
-inline std::string upperSymbol(int z) {   // ELEMENT_SYMBOLS[z - 1].toUpperCase()
+inline const std::string& upperSymbol(int z) {   // ELEMENT_SYMBOLS[z - 1].toUpperCase()
   const auto& s = lf::elementSymbols();
   if (z < 1 || z > (int)s.size()) throw std::runtime_error("Cannot read properties of undefined (reading 'toUpperCase')");
   return s[z - 1];
+}
+
+inline int permutationParitySmall(const int* from, const int* to, int len) {
+  int p[8];
+  for (int i = 0; i < len; ++i) {
+    int pos = -1;
+    for (int j = 0; j < len; ++j) if (from[j] == to[i]) { pos = j; break; }
+    p[i] = pos;
+  }
+  int parity = 0;
+  uint8_t seen[8] = {};
+  for (int i = 0; i < len; ++i) {
+    if (seen[i]) continue;
+    int clen = 0;
+    for (int j = i; !seen[j]; j = p[j]) {
+      seen[j] = 1;
+      ++clen;
+    }
+    parity ^= (clen - 1) & 1;
+  }
+  return parity;
 }
 
 }  // namespace order_detail
@@ -2498,21 +2538,49 @@ inline std::string upperSymbol(int z) {   // ELEMENT_SYMBOLS[z - 1].toUpperCase(
 // RDKit tags (CHI_CW 1, CHI_CCW 2) for the centres; neighbour order = RDKit's around each atom.
 inline std::vector<int> tagsFor(const Mol& mol, const std::vector<StereoCentreMark>& centres) {
   const int n = (int)mol.atoms.size();
-  std::vector<std::vector<int>> around(n);
-  for (const auto& b : mol.bonds) {
-    around[b.a].push_back(b.b);
-    around[b.b].push_back(b.a);
-  }
   std::vector<int> tags(n, 0);
+  if (centres.empty()) return tags;
+  std::vector<int> slot(n, -1);
+  int nSlots = 0;
+  for (const auto& c : centres) {
+    if (c.atom >= 0 && c.atom < n && slot[c.atom] < 0) slot[c.atom] = nSlots++;
+  }
+  std::vector<std::vector<int>> around(nSlots);
+  for (int s = 0; s < nSlots; ++s) around[s].reserve(4);
+  for (const auto& b : mol.bonds) {
+    const int sa = slot[b.a];
+    if (sa >= 0) around[sa].push_back(b.b);
+    const int sb = slot[b.b];
+    if (sb >= 0) around[sb].push_back(b.a);
+  }
   for (const auto& c : centres) {
     const int atom = c.atom;
-    std::vector<int> ref = around[atom];
-    if (mol.atoms[atom].hs == 1) ref.push_back(-1);   // the implicit H, last in RDKit, lowest in InChI
-    std::vector<int> sorted = ref;
-    std::stable_sort(sorted.begin(), sorted.end());
-    int odd = order_detail::permutationParity(sorted, ref);
+    const auto& nbrs = around[slot[atom]];
+    const int deg = (int)nbrs.size();
+    const int hasH = mol.atoms[atom].hs == 1 ? 1 : 0;
+    const int len = deg + hasH;
+    int odd = 0;
+    if (len <= 8) {
+      int ref[8], sorted[8];
+      for (int k = 0; k < deg; ++k) ref[k] = nbrs[k];
+      if (hasH) ref[deg] = -1;
+      for (int k = 0; k < len; ++k) sorted[k] = ref[k];
+      for (int k = 1; k < len; ++k) {
+        int v = sorted[k];
+        int j = k;
+        while (j > 0 && v < sorted[j - 1]) { sorted[j] = sorted[j - 1]; --j; }
+        sorted[j] = v;
+      }
+      odd = order_detail::permutationParitySmall(sorted, ref, len);
+    } else {
+      std::vector<int> ref = nbrs;
+      if (hasH) ref.push_back(-1);   // the implicit H, last in RDKit, lowest in InChI
+      std::vector<int> sorted = ref;
+      std::stable_sort(sorted.begin(), sorted.end());
+      odd = order_detail::permutationParity(sorted, ref);
+    }
     // InchiToMol: a three-coordinate centre without a hydrogen (S, P, N+) takes one more swap
-    if (around[atom].size() == 3 && mol.atoms[atom].hs == 0) odd ^= 1;
+    if (deg == 3 && mol.atoms[atom].hs == 0) odd ^= 1;
     const bool cw = c.plus != (odd == 1);
     tags[atom] = cw ? 1 : 2;
   }
@@ -2525,6 +2593,7 @@ inline canon::View rdkitMoleculeOf(Mol& mol, const std::vector<int>* tags = null
   using namespace order_detail;
   inchiCleanUp(mol);
   Graph graph;
+  graph.atoms.reserve(mol.atoms.size());
   for (const auto& a : mol.atoms) {
     Atom x;
     x.symbol = upperSymbol(a.z);
@@ -2537,8 +2606,9 @@ inline canon::View rdkitMoleculeOf(Mol& mol, const std::vector<int>* tags = null
     x.chirality = 0;
     x.mapClass = 0;
     x.bracket = true;
-    graph.atoms.push_back(x);
+    graph.atoms.push_back(std::move(x));
   }
+  graph.bonds.reserve(mol.bonds.size());
   for (const auto& b : mol.bonds) {
     Bond x;
     x.from = b.a;
@@ -2551,23 +2621,31 @@ inline canon::View rdkitMoleculeOf(Mol& mol, const std::vector<int>* tags = null
   graph.writtenNeighbours.assign(mol.atoms.size(), {});
   graph.components = fragmentLabels((int)mol.atoms.size(), mol.bonds);
   rdkitCleanUp(graph);
-  std::vector<DoubleMark> directed;
-  for (const auto& d : doubles)
-    if (!d.any) directed.push_back(d);
-  setDirections(graph, directed);
+  bool hasAny = false;
+  if (!doubles.empty()) {
+    std::vector<DoubleMark> directed;
+    directed.reserve(doubles.size());
+    for (const auto& d : doubles) {
+      if (d.any) hasAny = true;
+      else directed.push_back(d);
+    }
+    if (!directed.empty()) setDirections(graph, directed);
+  }
   canon::View view = canon::rdkitViewOfGraph(graph, tags);
   // an undefined ('?') double bond: InchiToMol's STEREOANY, which no perception clears
-  for (const auto& d : doubles) {
-    if (!d.any) continue;
-    int k = -1;
-    for (size_t q = 0; q < graph.bonds.size(); ++q) {
-      const Bond& b = graph.bonds[q];
-      if ((b.from == d.a && b.to == d.b) || (b.from == d.b && b.to == d.a)) {
-        k = (int)q;
-        break;
+  if (hasAny) {
+    for (const auto& d : doubles) {
+      if (!d.any) continue;
+      int k = -1;
+      for (size_t q = 0; q < graph.bonds.size(); ++q) {
+        const Bond& b = graph.bonds[q];
+        if ((b.from == d.a && b.to == d.b) || (b.from == d.b && b.to == d.a)) {
+          k = (int)q;
+          break;
+        }
       }
+      if (k >= 0) view.m.bonds[view.m.rdOf[k]].stereo = canon::STEREOANY;
     }
-    if (k >= 0) view.m.bonds[view.m.rdOf[k]].stereo = canon::STEREOANY;
   }
   return view;
 }
@@ -2576,25 +2654,36 @@ inline canon::View rdkitMoleculeOf(Mol& mol, const std::vector<int>* tags = null
 inline std::vector<std::string> bioemu2Names(const canon::View& view) {
   const std::vector<int> ranks = canon::rankMolAtoms(view);
   std::vector<std::string> names(view.m.atoms.size());
-  std::vector<std::string> keys;
-  std::vector<int> counts;
+  int fastCounts[128] = {};
+  std::vector<std::string> extraKeys;
+  std::vector<int> extraCounts;
   for (int idx : ranks) {
-    const std::string el = order_detail::upperSymbol(view.m.atoms[idx].element);
-    auto it = std::find(keys.begin(), keys.end(), el);
+    const int z = view.m.atoms[idx].element;
+    const std::string& el = order_detail::upperSymbol(z);
     int count;
-    if (it == keys.end()) {
-      keys.push_back(el);
-      counts.push_back(1);
-      count = 1;
+    if (z >= 0 && z < 128) {
+      count = ++fastCounts[z];
     } else {
-      count = ++counts[it - keys.begin()];
+      auto it = std::find(extraKeys.begin(), extraKeys.end(), el);
+      if (it == extraKeys.end()) {
+        extraKeys.push_back(el);
+        extraCounts.push_back(1);
+        count = 1;
+      } else {
+        count = ++extraCounts[it - extraKeys.begin()];
+      }
     }
-    names[idx] = el + std::to_string(count);
+    std::string nm;
+    nm.reserve(el.size() + 4);
+    nm.append(el);
+    nm.append(std::to_string(count));
+    names[idx] = std::move(nm);
   }
   // RemoveAllHs: every hydrogen goes, a kept stereo [H] included
   std::vector<std::string> out;
+  out.reserve(view.heavyCount);
   for (int i = 0; i < view.heavyCount && i < (int)names.size(); ++i)
-    if (view.m.atoms[i].element != 1) out.push_back(names[i]);
+    if (view.m.atoms[i].element != 1) out.push_back(std::move(names[i]));
   return out;
 }
 
@@ -2602,16 +2691,34 @@ namespace order_detail {
 
 inline int jsRound(double x) { return (int)std::floor(x + 0.5); }   // Math.round
 
+inline int defaultRadicalValence(int isoZ) {
+  switch (isoZ) {
+    case 5: return 3;
+    case 6: return 4;
+    case 7: return 3;
+    case 8: return 2;
+    case 9: return 1;
+    case 14: return 4;
+    case 15: return 3;
+    case 16: return 2;
+    case 17: return 1;
+    case 35: return 1;
+    case 53: return 1;
+    default: return -1;
+  }
+}
+
+inline bool isLetInchiCount(int z) {
+  return z == 6 || z == 7 || z == 8 || z == 9 || z == 17 || z == 35 || z == 53;
+}
+
 // RDKit's assignRadicals, for the case MolToInchi reads: a bracket atom of C N O F Cl Br I whose valence (bond orders
 // + hydrogens) falls short of the default valence of its isoelectronic neutral element carries radicals.
 inline bool hasRadical(const Graph& graph, int i) {
   const Atom& a = graph.atoms[i];
   if (!a.bracket) return false;
-  static const std::map<int, int> DEFAULT = {{5, 3}, {6, 4}, {7, 3}, {8, 2}, {9, 1}, {16, 2}, {17, 1}, {35, 1},
-                                             {53, 1}, {15, 3}, {14, 4}};
-  auto it = DEFAULT.find(a.element - a.charge);
-  if (it == DEFAULT.end()) return false;
-  const int dv = it->second;
+  const int dv = defaultRadicalValence(a.element - a.charge);
+  if (dv < 0) return false;
   int valence = a.hasHydrogens ? a.hydrogens : 0;
   for (const auto& b : graph.bonds)
     if (b.from == i || b.to == i) valence += jsRound(b.order);
@@ -2661,8 +2768,28 @@ inline InchiInput inchiInput(const std::string& smiles) {
   InchiInput in;
   in.graph = parseSmiles(smiles, true);
   in.view = canon::rdkitViewOfGraph(in.graph);
-  static const std::set<int> LET_INCHI_COUNT = {6, 7, 8, 9, 17, 35, 53};
-  for (size_t i = 0; i < in.graph.atoms.size(); ++i) {
+  const size_t nAtoms = in.graph.atoms.size();
+  const size_t nBonds = in.graph.bonds.size();
+  bool needBondSum = false;
+  for (size_t i = 0; i < nAtoms; ++i) {
+    const Atom& a = in.graph.atoms[i];
+    if (a.bracket && order_detail::isLetInchiCount(a.element) &&
+        order_detail::defaultRadicalValence(a.element - a.charge) >= 0) {
+      needBondSum = true;
+      break;
+    }
+  }
+  std::vector<int> bondOrderSum;
+  if (needBondSum) {
+    bondOrderSum.assign(nAtoms, 0);
+    for (const auto& b : in.graph.bonds) {
+      const int ord = order_detail::jsRound(b.order);
+      bondOrderSum[b.from] += ord;
+      bondOrderSum[b.to] += ord;
+    }
+  }
+  in.atoms.reserve(nAtoms);
+  for (size_t i = 0; i < nAtoms; ++i) {
     const Atom& a = in.graph.atoms[i];
     InputAtom x;
     x.z = a.element;
@@ -2670,12 +2797,19 @@ inline InchiInput inchiInput(const std::string& smiles) {
     x.isotope = a.isotope;
     // RDKit hands over its own count where it sees a radical (a bracket atom short of its valence, `[O]`):
     // MolToInchi's getNumRadicalElectrons branch
-    x.implicitH = LET_INCHI_COUNT.count(a.element) && !order_detail::hasRadical(in.graph, (int)i)
+    bool rad = false;
+    if (a.bracket && order_detail::isLetInchiCount(a.element)) {
+      const int dv = order_detail::defaultRadicalValence(a.element - a.charge);
+      if (dv >= 0) rad = ((a.hasHydrogens ? a.hydrogens : 0) + bondOrderSum[i]) < dv;
+    }
+    x.implicitH = order_detail::isLetInchiCount(a.element) && !rad
                       ? -1 : (a.hasHydrogens ? a.hydrogens : 0);
     x.radical = 0;
     in.atoms.push_back(x);
   }
-  for (int k : rdkitBondOrder(in.graph.bonds)) {
+  in.bonds.reserve(nBonds);
+  for (size_t rd = 0; rd < nBonds; ++rd) {
+    const int k = in.view.m.bonds[rd].ours;
     const Bond& b = in.graph.bonds[k];
     const int rdFrom = b.ring && !b.fromOpener ? b.to : b.from;
     const int rdTo = b.ring && !b.fromOpener ? b.from : b.to;
