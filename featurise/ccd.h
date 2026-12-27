@@ -41,8 +41,19 @@
 #    define LF_CCD_AVX2 0
 #  endif
 #endif
+#ifndef LF_CCD_NEON
+#  if !defined(__CUDACC__) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && \
+      (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#    define LF_CCD_NEON 1
+#  else
+#    define LF_CCD_NEON 0
+#  endif
+#endif
 #if LF_CCD_AVX2
 #  include <immintrin.h>
+#endif
+#if LF_CCD_NEON
+#  include <arm_neon.h>
 #endif
 
 #include "jsnum.h"
@@ -1597,6 +1608,74 @@ inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_
 }
 #endif
 
+#if LF_CCD_NEON
+inline void ccdScanChunkNeon(const char* data, size_t size, size_t cStart, size_t cEnd, CcdChunkScan& out) {
+  if (cStart >= cEnd) {
+    out.totalParity = 0;
+    return;
+  }
+  uint8_t parity = 0;
+  const uint8_t initPrev = (cStart == 0 || data[cStart - 1] == '\n') ? (uint8_t)'\n' : 0u;
+  uint8x16_t prevVec = vdupq_n_u8(initPrev);
+  const uint8x16_t vNl = vdupq_n_u8((uint8_t)'\n');
+  const uint8x16_t vSemi = vdupq_n_u8((uint8_t)';');
+  const uint8x16_t vD = vdupq_n_u8((uint8_t)'d');
+
+  auto drainHits16 = [&](uint8x16_t h, size_t base) {
+    uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h), 4)), 0);
+    while (m) {
+      const unsigned lane = (unsigned)__builtin_ctzll(m) >> 2;
+      const size_t i = base + lane;
+      if (data[i] == ';') {
+        parity ^= 1;
+      } else if (i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+        out.push(parity, data, size, i);
+      }
+      m &= ~(0xFULL << (lane << 2));
+    }
+  };
+
+  size_t k = cStart;
+  for (; k + 64 <= cEnd; k += 64) {
+    const uint8_t* p = (const uint8_t*)(data + k);
+    const uint8x16_t v0 = vld1q_u8(p);
+    const uint8x16_t v1 = vld1q_u8(p + 16);
+    const uint8x16_t v2 = vld1q_u8(p + 32);
+    const uint8x16_t v3 = vld1q_u8(p + 48);
+    const uint8x16_t p0 = vextq_u8(prevVec, v0, 15);
+    const uint8x16_t p1 = vextq_u8(v0, v1, 15);
+    const uint8x16_t p2 = vextq_u8(v1, v2, 15);
+    const uint8x16_t p3 = vextq_u8(v2, v3, 15);
+    prevVec = v3;
+
+    const uint8x16_t h0 = vandq_u8(vceqq_u8(p0, vNl), vorrq_u8(vceqq_u8(v0, vSemi), vceqq_u8(v0, vD)));
+    const uint8x16_t h1 = vandq_u8(vceqq_u8(p1, vNl), vorrq_u8(vceqq_u8(v1, vSemi), vceqq_u8(v1, vD)));
+    const uint8x16_t h2 = vandq_u8(vceqq_u8(p2, vNl), vorrq_u8(vceqq_u8(v2, vSemi), vceqq_u8(v2, vD)));
+    const uint8x16_t h3 = vandq_u8(vceqq_u8(p3, vNl), vorrq_u8(vceqq_u8(v3, vSemi), vceqq_u8(v3, vD)));
+
+    if (__builtin_expect(vmaxvq_u8(vorrq_u8(vorrq_u8(h0, h1), vorrq_u8(h2, h3))) != 0, 0)) {
+      if (vmaxvq_u8(h0) != 0) drainHits16(h0, k);
+      if (vmaxvq_u8(h1) != 0) drainHits16(h1, k + 16);
+      if (vmaxvq_u8(h2) != 0) drainHits16(h2, k + 32);
+      if (vmaxvq_u8(h3) != 0) drainHits16(h3, k + 48);
+    }
+  }
+  bool prevWasNl = (k == cStart) ? (initPrev == (uint8_t)'\n') : (data[k - 1] == '\n');
+  for (; k < cEnd; ++k) {
+    const char ch = data[k];
+    if (prevWasNl) {
+      if (ch == ';') {
+        parity ^= 1;
+      } else if (ch == 'd' && k + 5 <= size && std::memcmp(data + k, "data_", 5) == 0) {
+        out.push(parity, data, size, k);
+      }
+    }
+    prevWasNl = (ch == '\n');
+  }
+  out.totalParity = parity;
+}
+#endif
+
 inline CcdBlockIndex ccdIndexBuffer(const char* data, size_t size,
                                     size_t forceThreads = 0, bool forceScalar = false) {
   CcdBlockIndex index;
@@ -1613,6 +1692,8 @@ inline CcdBlockIndex ccdIndexBuffer(const char* data, size_t size,
 
 #if LF_CCD_AVX2
   const bool useAvx2 = !forceScalar && ccdHasAvx2();
+#elif LF_CCD_NEON
+  const bool useNeon = !forceScalar;
 #else
   (void)forceScalar;
 #endif
@@ -1621,6 +1702,11 @@ inline CcdBlockIndex ccdIndexBuffer(const char* data, size_t size,
 #if LF_CCD_AVX2
     if (useAvx2) {
       ccdScanChunkAvx2(data, size, cStart, cEnd, out);
+      return;
+    }
+#elif LF_CCD_NEON
+    if (useNeon) {
+      ccdScanChunkNeon(data, size, cStart, cEnd, out);
       return;
     }
 #endif
