@@ -21,6 +21,7 @@
 #include <utility>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -679,9 +680,11 @@ inline int differentiateRanks2(int numAtoms, std::vector<U16>& neighList, int nN
                                U16* prevRank, U16* nAtomNumber) {
   U16* pnCurr = currRank;
   U16* pnPrev = prevRank;
-  inchiQsort(*nAtomNumber, 0, numAtoms, [&](int a, int b) {
-    const int c = (*pnCurr)[a] - (*pnCurr)[b];
-    return c ? c : a - b;
+  const uint16_t* currPtr = pnCurr->data();
+  std::sort(nAtomNumber->begin(), nAtomNumber->begin() + numAtoms, [currPtr](uint16_t a, uint16_t b) {
+    const uint16_t ra = currPtr[a];
+    const uint16_t rb = currPtr[b];
+    return ra != rb ? ra < rb : a < b;
   });
   do {
     U16* t = pnCurr;
@@ -775,9 +778,11 @@ inline void sortedRanksToEquInfo(U16* nSymmRankp, U16* nRankp, U16* nAtomNumberp
 
 // FixCanonEquivalenceInfo (ichicano.c). Returns bChanged (bit 1: symm ranks, bit 2: current ranks).
 inline int fixCanonEquivalenceInfo(int numAtTg, U16* nSymmRank, U16* nCurrRank, U16* nTempRank, U16* nAtomNumber) {
-  inchiQsort(*nAtomNumber, 0, numAtTg, [&](int a, int b) {
-    const int c = (*nSymmRank)[a] - (*nSymmRank)[b];
-    return c ? c : a - b;
+  const uint16_t* symmPtr = nSymmRank->data();
+  std::sort(nAtomNumber->begin(), nAtomNumber->begin() + numAtTg, [symmPtr](uint16_t a, uint16_t b) {
+    const uint16_t ra = symmPtr[a];
+    const uint16_t rb = symmPtr[b];
+    return ra != rb ? ra < rb : a < b;
   });
   const bool bChangeSymmRank = sortedEquInfoToRanks(nSymmRank, nTempRank, nAtomNumber, numAtTg).bChanged;
   const bool bChangeCurrRank = !sameRanks(nCurrRank, nTempRank, numAtTg);
@@ -1899,35 +1904,83 @@ inline CTable canonGraph(int n, int nTg, int nMax, int bDigraph, std::vector<U16
 
 /* ------------------------------------------------------------ invariants */
 
+// Two-byte element code matching `s.size() > 1 ? s.substr(0, 2) : s + " "` on `elname(z)`.
+inline uint16_t elCode(int z) {
+  static const std::vector<uint16_t> table = [] {
+    const auto& s = lf::elementSymbols();
+    std::vector<uint16_t> t(s.size() + 1);
+    auto pack = [](const std::string& sym) -> uint16_t {
+      const uint8_t c0 = sym.empty() ? (uint8_t)' ' : (uint8_t)sym[0];
+      const uint8_t c1 = sym.size() > 1 ? (uint8_t)sym[1] : (uint8_t)' ';
+      return (uint16_t)((c0 << 8) | c1);
+    };
+    t[0] = pack("?");
+    for (size_t k = 0; k < s.size(); ++k) t[k + 1] = pack(elname((int)(k + 1)));
+    return t;
+  }();
+  return (z >= 1 && z < (int)table.size()) ? table[z] : table[0];
+}
+
 // FillOutAtomInvariant2 for the hydrogen-less skeleton (bTautGroupsOnly = 0, no t-groups).
 inline std::vector<Invariant> skeletonInvariants(const Comp& comp, int numAtoms) {
-  std::vector<std::string> symbols;
-  for (const auto& a : comp.atoms) symbols.push_back(elname(a.z));   // the library's elname: "Cl", not "CL"
+  constexpr uint16_t kCodeC = ((uint16_t)'C' << 8) | (uint16_t)' ';
+  constexpr uint16_t kCodeH = ((uint16_t)'H' << 8) | (uint16_t)' ';
+  constexpr uint16_t kCodeD = ((uint16_t)'D' << 8) | (uint16_t)' ';
+  constexpr uint16_t kCodeT = ((uint16_t)'T' << 8) | (uint16_t)' ';
+
+  uint16_t codesStack[256];
+  std::vector<uint16_t> codesHeap;
+  const size_t totalAtoms = comp.atoms.size();
+  uint16_t* codes = codesStack;
+  if (totalAtoms > 256) {
+    codesHeap.resize(totalAtoms);
+    codes = codesHeap.data();
+  }
   int nNumCarbon = 0;
   int nNumH = 0;
-  std::vector<std::string> others;
-  auto code = [](const std::string& s) { return s.size() > 1 ? s.substr(0, 2) : s + " "; };
-  for (const auto& s : symbols) {
-    if (s == "C") nNumCarbon += 1;
-    else if (s == "H" || s == "D" || s == "T") nNumH += 1;
-    else if (std::find(others.begin(), others.end(), code(s)) == others.end()) others.push_back(code(s));
+  uint16_t others[128];
+  int nOthers = 0;
+  for (size_t i = 0; i < totalAtoms; ++i) {
+    const uint16_t c = elCode(comp.atoms[i].z);
+    codes[i] = c;
+    if (c == kCodeC) {
+      nNumCarbon += 1;
+    } else if (c == kCodeH || c == kCodeD || c == kCodeT) {
+      nNumH += 1;
+    } else {
+      bool found = false;
+      for (int j = 0; j < nOthers; ++j) {
+        if (others[j] == c) { found = true; break; }
+      }
+      if (!found && nOthers < 128) others[nOthers++] = c;
+    }
   }
-  // qsort with memcmp of two bytes: a total order on distinct codes
-  std::sort(others.begin(), others.end());
-  std::vector<std::string> list;
-  if (nNumCarbon) list.push_back("C ");
-  for (const auto& o : others) list.push_back(o);
-  if (nNumH) list.push_back("H ");
-  std::vector<Invariant> inv;
-  std::string flat;
-  for (const auto& x : list) flat += x;
+  // qsort with memcmp of two bytes: big-endian uint16_t order is identical to unsigned two-byte memcmp
+  std::sort(others, others + nOthers);
+  char flat[264];
+  int listLen = 0;
+  auto pushCode = [&](uint16_t c) {
+    flat[2 * listLen] = (char)(c >> 8);
+    flat[2 * listLen + 1] = (char)(c & 0xff);
+    listLen += 1;
+  };
+  if (nNumCarbon) pushCode(kCodeC);
+  for (int j = 0; j < nOthers; ++j) pushCode(others[j]);
+  if (nNumH) pushCode(kCodeH);
+  const int flatLen = 2 * listLen;
+
+  std::vector<Invariant> inv(numAtoms);
   for (int i = 0; i < numAtoms; i += 1) {
-    Invariant x = newInvariant();
+    const uint16_t c = codes[i];
+    const char b0 = (char)(c >> 8);
+    const char b1 = (char)(c & 0xff);
     // strstr over the concatenated two-byte codes: the first match may straddle two codes
-    const size_t pos = flat.find(code(symbols[i]));
-    x.val[AT_INV_HILL_ORDER] = pos != std::string::npos ? (int)(pos / 2) + 1 : (int)list.size();
-    x.val[AT_INV_NUM_CONNECTIONS] = (int)comp.atoms[i].neighbors.size();
-    inv.push_back(x);
+    int pos = -1;
+    for (int p = 0; p + 1 < flatLen; ++p) {
+      if (flat[p] == b0 && flat[p + 1] == b1) { pos = p; break; }
+    }
+    inv[i].val[AT_INV_HILL_ORDER] = (uint16_t)(pos >= 0 ? (pos / 2) + 1 : listLen);
+    inv[i].val[AT_INV_NUM_CONNECTIONS] = (uint16_t)comp.atoms[i].neighbors.size();
   }
   return inv;
 }
@@ -5843,21 +5896,38 @@ inline void markRingSystems(InpAtoms& at) {
 inline int isBondInNmaxMembRing(InpAtoms& at, int atNo, int neighOrd, int nMaxRingSize) {
   if (nMaxRingSize < 3) return 0;
   const int n = (int)at.size();
-  std::vector<int> nAtomLevel(n, 0);
-  I8 cSource(n, 0);
-  std::vector<int> q;
+  int levelStack[256];
+  int8_t srcStack[256];
+  int qStack[256];
+  std::vector<int> levelHeap, qHeap;
+  I8 srcHeap;
+  int* nAtomLevel = levelStack;
+  int8_t* cSource = srcStack;
+  int* q = qStack;
+  if (n <= 256) {
+    std::memset(levelStack, 0, (size_t)n * sizeof(int));
+    std::memset(srcStack, 0, (size_t)n);
+  } else {
+    levelHeap.assign(n, 0);
+    srcHeap.assign(n, 0);
+    qHeap.resize(n);
+    nAtomLevel = levelHeap.data();
+    cSource = srcHeap.data();
+    q = qHeap.data();
+  }
   int head = 0;
+  int tail = 0;
   nAtomLevel[atNo] = 1;
   cSource[atNo] = -1;
   for (int i = 0; i < at[atNo].valence; i += 1) {
     const int nb = at[atNo].neighbor[i];
     nAtomLevel[nb] = 2;
-    cSource[nb] = 1 + (i == neighOrd ? 1 : 0);
-    q.push_back(nb);
+    cSource[nb] = (int8_t)(1 + (i == neighOrd ? 1 : 0));
+    q[tail++] = nb;
   }
   int nMinRingSize = MAX_ATOMS + 1;
   for (;;) {
-    const int qLen = (int)q.size() - head;
+    const int qLen = tail - head;
     if (!qLen) break;
     for (int i = 0; i < qLen; i += 1) {
       const int a = q[head++];
@@ -5869,7 +5939,7 @@ inline int isBondInNmaxMembRing(InpAtoms& at, int atNo, int neighOrd, int nMaxRi
       for (int j = 0; j < at[a].valence; j += 1) {
         const int next = at[a].neighbor[j];
         if (!nAtomLevel[next]) {
-          q.push_back(next);
+          q[tail++] = next;
           nAtomLevel[next] = nCurLevel;
           cSource[next] = cSource[a];
         } else if (nAtomLevel[next] + 1 >= nCurLevel && cSource[next] != cSource[a]) {
@@ -6367,16 +6437,16 @@ inline int setStereoBondsParity(SpAtoms& out, InpAtoms& at, int at1, int nMode, 
   int chainLength = 0;
   int numChains = 0;
   int numWrongBonds1 = 0;
-  Ints num2sHetero = {0, 0};
+  int num2sHetero[2] = {0, 0};
   int typeN = 0;
   if (a1.num_H == 0 && a1.charge == 0 && a1.radical == 0 && getEndpointValence(a1.el_number) == 3) {
     if (a1.valence == 2 && a1.chem_bonds_valence == 3) typeN = 1;
     else if (a1.valence == 3 && a1.chem_bonds_valence == 5) typeN = 2;
   }
-  Ints allAt2;
-  Ints allPos1;
-  Ints allPos2;
-  Ints allUnkn;
+  int allAt2[MAX_NUM_STEREO_BOND_NEIGH + 1];
+  int allPos1[MAX_NUM_STEREO_BOND_NEIGH + 1];
+  int allPos2[MAX_NUM_STEREO_BOND_NEIGH + 1];
+  int allUnkn[MAX_NUM_STEREO_BOND_NEIGH + 1];
   int numStereoBonds = 0;
   for (int iNext1 = 0; iNext1 < a1.valence; iNext1 += 1) {
     int nUnknown = a1.bond_stereo[iNext1] == STEREO_DBLE_EITHER ? 1 : 0;
@@ -6427,7 +6497,7 @@ inline int setStereoBondsParity(SpAtoms& out, InpAtoms& at, int at1, int nMode, 
       if (MAX_NUM_STEREO_BOND_NEIGH < a2.valence + a2.num_H || MIN_NUM_STEREO_BOND_NEIGH > a2.valence + a2.num_H) continue;
       int num2s2 = 0;
       int numAlt2 = 0;
-      Ints num2sHeteroNext = {0, 0};
+      int num2sHeteroNext[2] = {0, 0};
       int typeNNext = 0;
       if (a2.num_H == 0 && a2.charge == 0 && a2.radical == 0 && getEndpointValence(a2.el_number) == 3) {
         if (a2.valence == 2 && a2.chem_bonds_valence == 3) typeNNext = 1;
@@ -6467,10 +6537,10 @@ inline int setStereoBondsParity(SpAtoms& out, InpAtoms& at, int at1, int nMode, 
       if (chainLength && numAlt2) return 0;
     }
     if (bFound) {
-      allPos1.push_back(iNext1);
-      allPos2.push_back(iNext2);
-      allAt2.push_back(at2);
-      allUnkn.push_back(nUnknown);
+      allPos1[numStereoBonds] = iNext1;
+      allPos2[numStereoBonds] = iNext2;
+      allAt2[numStereoBonds] = at2;
+      allUnkn[numStereoBonds] = nUnknown;
       numStereoBonds += 1;
     }
   }
@@ -6635,6 +6705,7 @@ inline InpAtoms inpAtomsFromComp(const Comp& comp) {
   }
   markRingSystems(at);
   // removed explicit terminal H (at_removed_H): only their neighbour and number are read
+  at.removedH.reserve(comp.removedH.size());
   for (const auto& h : comp.removedH) at.removedH.push_back(RemovedH{h.neighbor, h.origIndex + 1, 0});
   return at;
 }
