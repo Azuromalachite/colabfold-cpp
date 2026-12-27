@@ -7916,9 +7916,13 @@ static Atoms inpAtomsFrom(const std::vector<NormInpAtom>& atoms) {
     InpAtom& a = out.emplace_back();
     a.elname = !s.elname.empty() ? s.elname : elementSymbolOf(s.z);
     a.el_number = s.z ? s.z : getPeriodicTableNumber(a.elname);
+    if (s.neighbors.size() > MAXVAL) fail("inchi-norm: too many bonds");
+    if (s.bondTypes.size() != s.neighbors.size()) fail("inchi-norm: expected one bond type per neighbor");
     a.valence = (int)s.neighbors.size();
     for (int j = 0; j < a.valence; j += 1) {
-      a.neighbor[j] = s.neighbors[j];
+      const int nb = s.neighbors[j];
+      if (nb < 0 || (size_t)nb >= atoms.size() || (size_t)nb == i) fail("inchi-norm: bad bond");
+      a.neighbor[j] = nb;
       a.bond_type[j] = s.bondTypes[j];
     }
     if (s.chemBondsValence) a.chem_bonds_valence = *s.chemBondsValence;
