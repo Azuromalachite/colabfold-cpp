@@ -42,25 +42,52 @@ int main() {
   {
     const auto& stdTexts = lf::standardComponentTexts();
     std::string body;
-    std::vector<std::string> codes = {"FAKE", "SEMI1", "SEMI2", "DUP", "TAIL"};
+    std::vector<std::string> codes = {"FAKE", "INDENTED", "SEMI1", "SEMI2", "DUP", "TAIL"};
     for (const auto& kv : stdTexts) {
       codes.push_back(kv.first);
       body += kv.second;
       if (body.back() != '\n') body += '\n';
     }
-    body += "data_SEMI1\n_chem_comp.id SEMI1\n_chem_comp.name\n;\ndata_FAKE\n;not_col0\nstill inside multiline\n;\n";
+    body += "data_SEMI1\n_chem_comp.id SEMI1\n_chem_comp.name\n;\ndata_FAKE\n ;not_col0\nstill inside multiline\n;\n";
+    const size_t dupFirstRel = body.size();
     body += "data_DUP\n_chem_comp.id DUP\n_chem_comp.name 'first'\n";
     body += "data_SEMI2\n_chem_comp.id SEMI2\n;\n;\n  data_INDENTED\n";
+    const size_t dupSecondRel = body.size();
     body += "data_DUP\n_chem_comp.id DUP\n_chem_comp.name 'second_wins'\n";
+    const size_t tailRel = body.size();
     body += "data_TAIL\n_chem_comp.id TAIL\ndata_";  // truncated trailing "data_" with empty code
+
+    auto assertExpectedSemantics = [&](const char* tag, const std::string& buf, size_t pad, const lf::CcdBlockIndex& idx) {
+      size_t s = 0, e = 0;
+      if (idx.find(buf.data(), buf.size(), "FAKE", s, e) || idx.find(buf.data(), buf.size(), "INDENTED", s, e)) {
+        std::fprintf(stderr, "FAIL %s: unexpected FAKE or INDENTED hit at pad=%zu\n", tag, pad);
+        std::exit(1);
+      }
+      if (!idx.find(buf.data(), buf.size(), "SEMI1", s, e) || !idx.find(buf.data(), buf.size(), "SEMI2", s, e)) {
+        std::fprintf(stderr, "FAIL %s: missing SEMI1 or SEMI2 at pad=%zu\n", tag, pad);
+        std::exit(1);
+      }
+      if (!idx.find(buf.data(), buf.size(), "DUP", s, e) || s != pad + dupSecondRel || s == pad + dupFirstRel) {
+        std::fprintf(stderr, "FAIL %s: DUP did not resolve to second occurrence at pad=%zu (got %zu, expected %zu)\n",
+                     tag, pad, s, pad + dupSecondRel);
+        std::exit(1);
+      }
+      if (!idx.find(buf.data(), buf.size(), "TAIL", s, e) || s != pad + tailRel) {
+        std::fprintf(stderr, "FAIL %s: TAIL missing or wrong offset at pad=%zu (got %zu, expected %zu)\n",
+                     tag, pad, s, pad + tailRel);
+        std::exit(1);
+      }
+    };
 
     for (size_t pad = 0; pad < 65; ++pad) {
       std::string buf(pad, '#');
       if (pad > 0) buf.back() = '\n';
       buf += body;
       const auto ref = lf::detail::ccdIndexBuffer(buf.data(), buf.size(), 1, /*forceScalar=*/true);
+      assertExpectedSemantics("ref_semantics", buf, pad, ref);
       for (size_t th : {size_t(1), size_t(2), size_t(3), size_t(4), size_t(7), size_t(13), size_t(16)}) {
         const auto simd = lf::detail::ccdIndexBuffer(buf.data(), buf.size(), th, /*forceScalar=*/false);
+        assertExpectedSemantics("simd_semantics", buf, pad, simd);
         assertSameIndex("boundary_sweep", buf.data(), buf.size(), ref, simd, codes);
       }
     }
