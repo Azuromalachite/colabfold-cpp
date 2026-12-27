@@ -35,7 +35,7 @@
 #include <vector>
 
 #ifndef LF_CCD_AVX2
-#  if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#  if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
 #    define LF_CCD_AVX2 1
 #  else
 #    define LF_CCD_AVX2 0
@@ -1327,10 +1327,22 @@ struct CcdIndexEntry {
   uint32_t hash = 0;       // mixed 32-bit hash of code
 };
 
+struct CcdSortedEntry {
+  uint64_t key = 0;        // <=7 code bytes packed big-endian in top 56 bits | len in low 8 bits
+  uint64_t start = 0;      // byte offset of "data_..." in buffer (trailing sentinel holds size)
+};
+
 struct CcdBlockIndex {
+  std::vector<CcdSortedEntry> sorted;  // active fast path when strictly sorted with 1..7-byte keys
   std::vector<CcdIndexEntry> slots;
   size_t count = 0;
 
+  // Bijective total order on all 1..7-byte keys (equivalent to ASCII order when bytes are non-NUL).
+  static uint64_t packSortedKey(const char* p, size_t n) {
+    uint64_t k = (uint64_t)n;
+    for (size_t i = 0; i < n; ++i) k |= (uint64_t)(uint8_t)p[i] << (56 - 8 * i);
+    return k;
+  }
   static uint64_t packInlineKey(const char* p, size_t n) {
     uint64_t k = 0;
     const size_t m = n < 8 ? n : 8;
@@ -1406,7 +1418,24 @@ struct CcdBlockIndex {
   }
 
   bool find(const char* data, size_t size, std::string_view code, size_t& outStart, size_t& outEnd) const {
-    if (slots.empty() || code.empty()) return false;
+    if (code.empty()) return false;
+    if (!sorted.empty()) {
+      if (code.size() > 7) return false;
+      const uint64_t qk = packSortedKey(code.data(), code.size());
+      size_t lo = 0, hi = count;
+      while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if (sorted[mid].key < qk) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo < count && sorted[lo].key == qk) {
+        outStart = (size_t)sorted[lo].start;
+        outEnd = (size_t)sorted[lo + 1].start;
+        return true;
+      }
+      return false;
+    }
+    if (slots.empty()) return false;
     const uint64_t ik = packInlineKey(code.data(), code.size());
     const uint32_t h = hashCode(code.data(), code.size(), ik);
     const size_t mask = slots.size() - 1;
@@ -1439,8 +1468,25 @@ inline bool ccdHasAvx2() {
 }
 
 struct CcdChunkScan {
-  std::vector<uint64_t> headers[2];
+  std::vector<CcdSortedEntry> entries[2];
+  uint64_t lastKey[2] = {0, 0};
+  bool sorted[2] = {true, true};
   uint8_t totalParity = 0;
+
+  inline void push(uint8_t p, const char* data, size_t size, size_t pos) {
+    size_t e = pos + 5;
+    while (e < size && !ccdIsSpace((unsigned char)data[e])) ++e;
+    const size_t nlen = e - (pos + 5);
+    uint64_t key = 0;
+    if (nlen >= 1 && nlen <= 7) {
+      key = CcdBlockIndex::packSortedKey(data + pos + 5, nlen);
+      if (!entries[p].empty() && key <= lastKey[p]) sorted[p] = false;
+      lastKey[p] = key;
+    } else {
+      sorted[p] = false;
+    }
+    entries[p].push_back({key, (uint64_t)pos});
+  }
 };
 
 inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, size_t cEnd, CcdChunkScan& out) {
@@ -1454,7 +1500,7 @@ inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, siz
     if (ch == ';') {
       parity ^= 1;
     } else if (ch == 'd' && cStart + 5 <= size && std::memcmp(data + cStart, "data_", 5) == 0) {
-      out.headers[parity].push_back((uint64_t)cStart);
+      out.push(parity, data, size, cStart);
     }
   }
   size_t scanPos = cStart;
@@ -1467,7 +1513,7 @@ inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, siz
     if (ch == ';') {
       parity ^= 1;
     } else if (ch == 'd' && i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
-      out.headers[parity].push_back((uint64_t)i);
+      out.push(parity, data, size, i);
     }
     scanPos = i;
   }
@@ -1475,6 +1521,14 @@ inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, siz
 }
 
 #if LF_CCD_AVX2
+__attribute__((target("avx2"), always_inline))
+inline __m256i ccdMatch32Avx2(const char* p, __m256i vNl, __m256i vSemi, __m256i vD) {
+  const __m256i nxt = _mm256_loadu_si256((const __m256i*)(p + 1));
+  return _mm256_and_si256(
+      _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)p), vNl),
+      _mm256_or_si256(_mm256_cmpeq_epi8(nxt, vSemi), _mm256_cmpeq_epi8(nxt, vD)));
+}
+
 __attribute__((target("avx2")))
 inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_t cEnd, CcdChunkScan& out) {
   if (cStart >= cEnd) {
@@ -1482,47 +1536,62 @@ inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_
     return;
   }
   uint8_t parity = 0;
-  uint64_t prevWasNl = (cStart == 0 || data[cStart - 1] == '\n') ? 1ULL : 0ULL;
+  if (cStart == 0 || data[cStart - 1] == '\n') {
+    const char ch = data[cStart];
+    if (ch == ';') {
+      parity ^= 1;
+    } else if (ch == 'd' && cStart + 5 <= size && std::memcmp(data + cStart, "data_", 5) == 0) {
+      out.push(parity, data, size, cStart);
+    }
+  }
   const __m256i vNl = _mm256_set1_epi8('\n');
   const __m256i vSemi = _mm256_set1_epi8(';');
   const __m256i vD = _mm256_set1_epi8('d');
-  size_t k = cStart;
-  for (; k + 64 <= cEnd; k += 64) {
-    const __m256i a = _mm256_loadu_si256((const __m256i*)(data + k));
-    const __m256i b = _mm256_loadu_si256((const __m256i*)(data + k + 32));
-    const uint64_t nlMask =
-        (uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, vNl)) |
-        ((uint64_t)(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(b, vNl)) << 32);
-    const uint64_t sdMask =
-        (uint64_t)(uint32_t)_mm256_movemask_epi8(
-            _mm256_or_si256(_mm256_cmpeq_epi8(a, vSemi), _mm256_cmpeq_epi8(a, vD))) |
-        ((uint64_t)(uint32_t)_mm256_movemask_epi8(
-             _mm256_or_si256(_mm256_cmpeq_epi8(b, vSemi), _mm256_cmpeq_epi8(b, vD))) << 32);
-    uint64_t hits = ((nlMask << 1) | prevWasNl) & sdMask;
-    prevWasNl = nlMask >> 63;
-    if (__builtin_expect(hits != 0, 0)) {
-      do {
-        const unsigned bit = (unsigned)__builtin_ctzll(hits);
-        const size_t i = k + bit;
-        if (data[i] == ';') {
-          parity ^= 1;
-        } else if (i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
-          out.headers[parity].push_back((uint64_t)i);
-        }
-        hits &= hits - 1;
-      } while (hits);
-    }
-  }
-  for (; k < cEnd; ++k) {
-    const char ch = data[k];
-    if (prevWasNl) {
-      if (ch == ';') {
+  const size_t vecEnd = cEnd - 1;
+  const char* p = data + cStart;
+  const char* const pEnd = data + vecEnd;
+  auto drainMask = [&](size_t base, uint64_t m) {
+    while (m) {
+      const unsigned bit = (unsigned)__builtin_ctzll(m);
+      const size_t i = base + bit + 1;
+      if (data[i] == ';') {
         parity ^= 1;
-      } else if (ch == 'd' && k + 5 <= size && std::memcmp(data + k, "data_", 5) == 0) {
-        out.headers[parity].push_back((uint64_t)k);
+      } else if (i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+        out.push(parity, data, size, i);
+      }
+      m &= m - 1;
+    }
+  };
+  for (; p + 256 <= pEnd; p += 256) {
+    const __m256i q0 = _mm256_or_si256(ccdMatch32Avx2(p, vNl, vSemi, vD), ccdMatch32Avx2(p + 32, vNl, vSemi, vD));
+    const __m256i q1 = _mm256_or_si256(ccdMatch32Avx2(p + 64, vNl, vSemi, vD), ccdMatch32Avx2(p + 96, vNl, vSemi, vD));
+    const __m256i q2 = _mm256_or_si256(ccdMatch32Avx2(p + 128, vNl, vSemi, vD), ccdMatch32Avx2(p + 160, vNl, vSemi, vD));
+    const __m256i q3 = _mm256_or_si256(ccdMatch32Avx2(p + 192, vNl, vSemi, vD), ccdMatch32Avx2(p + 224, vNl, vSemi, vD));
+    const __m256i any = _mm256_or_si256(_mm256_or_si256(q0, q1), _mm256_or_si256(q2, q3));
+    if (__builtin_expect(!_mm256_testz_si256(any, any), 0)) {
+      const size_t k = (size_t)(p - data);
+      const __m256i qs[4] = {q0, q1, q2, q3};
+      for (size_t q = 0; q < 4; ++q) {
+        if (!_mm256_testz_si256(qs[q], qs[q])) {
+          const size_t off = q * 64;
+          const uint64_t m =
+              (uint64_t)(uint32_t)_mm256_movemask_epi8(ccdMatch32Avx2(p + off, vNl, vSemi, vD)) |
+              ((uint64_t)(uint32_t)_mm256_movemask_epi8(ccdMatch32Avx2(p + off + 32, vNl, vSemi, vD)) << 32);
+          drainMask(k + off, m);
+        }
       }
     }
-    prevWasNl = (ch == '\n') ? 1ULL : 0ULL;
+  }
+  for (size_t k = (size_t)(p - data); k < vecEnd; ++k) {
+    if (data[k] == '\n') {
+      const size_t i = k + 1;
+      const char ch = data[i];
+      if (ch == ';') {
+        parity ^= 1;
+      } else if (ch == 'd' && i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+        out.push(parity, data, size, i);
+      }
+    }
   }
   out.totalParity = parity;
 }
@@ -1548,7 +1617,7 @@ inline CcdBlockIndex ccdIndexBuffer(const char* data, size_t size,
   (void)forceScalar;
 #endif
   auto scanRange = [&](size_t cStart, size_t cEnd, CcdChunkScan& out) {
-    if (cEnd > cStart && (cEnd - cStart) > 4096) out.headers[0].reserve((cEnd - cStart) / 2048);
+    if (cEnd > cStart && (cEnd - cStart) > 4096) out.entries[0].reserve((cEnd - cStart) / 4096);
 #if LF_CCD_AVX2
     if (useAvx2) {
       ccdScanChunkAvx2(data, size, cStart, cEnd, out);
@@ -1619,20 +1688,45 @@ inline CcdBlockIndex ccdIndexBuffer(const char* data, size_t size,
   std::vector<uint8_t> inParity(nThreads, 0);
   uint8_t runningParity = 0;
   size_t totalLive = 0;
+  bool isSorted = true;
+  bool havePrevKey = false;
+  uint64_t prevKey = 0;
   for (size_t t = 0; t < nThreads; ++t) {
     inParity[t] = runningParity;
-    totalLive += scans[t].headers[runningParity].size();
+    const auto& v = scans[t].entries[runningParity];
+    if (!scans[t].sorted[runningParity]) isSorted = false;
+    if (!v.empty()) {
+      if (havePrevKey && v.front().key <= prevKey) isSorted = false;
+      prevKey = v.back().key;
+      havePrevKey = true;
+    }
+    totalLive += v.size();
     runningParity ^= scans[t].totalParity;
   }
   if (totalLive == 0) return index;
+
+  if (isSorted) {
+    if (nThreads == 1) {
+      index.sorted = std::move(scans[0].entries[inParity[0]]);
+    } else {
+      index.sorted.reserve(totalLive + 1);
+      for (size_t t = 0; t < nThreads; ++t) {
+        const auto& v = scans[t].entries[inParity[t]];
+        index.sorted.insert(index.sorted.end(), v.begin(), v.end());
+      }
+    }
+    index.sorted.push_back({0, (uint64_t)size});
+    index.count = totalLive;
+    return index;
+  }
 
   index.initCapacity(totalLive);
   bool havePrev = false;
   uint64_t prevStart = 0;
   for (size_t t = 0; t < nThreads; ++t) {
-    for (uint64_t off : scans[t].headers[inParity[t]]) {
-      if (havePrev) index.insertOrOverwrite(data, size, prevStart, off);
-      prevStart = off;
+    for (const CcdSortedEntry& e : scans[t].entries[inParity[t]]) {
+      if (havePrev) index.insertOrOverwrite(data, size, prevStart, e.start);
+      prevStart = e.start;
       havePrev = true;
     }
   }
