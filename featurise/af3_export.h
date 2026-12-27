@@ -2046,7 +2046,18 @@ inline Af3Export exportAf3(const Args& args) {
                                             "design position, which is not written");
     }
   }
-  Batch batch = featuriseProtein(sequence, o, haveJob ? &request.bonds : nullptr);
+  RawWords prepackedAf3Msa;
+  const bool canPrepackAf3 = !familyNativeMsa && o.useFlatMsa && o.flatMsa.profileRows > 0
+                             && !D.unknownMasked && !D.protenixDnClass && !D.msaFree && !D.chaiMsaFeatures
+                             && args.option("affinity-coords").empty() && familyBase(familyName) != "opendde";
+  std::function<int*(size_t)> allocAf3Packed;
+  if (canPrepackAf3) {
+    allocAf3Packed = [&](size_t n) -> int* {
+      prepackedAf3Msa.allocate(n);
+      return prepackedAf3Msa.asInt();
+    };
+  }
+  Batch batch = featuriseProtein(sequence, o, haveJob ? &request.bonds : nullptr, allocAf3Packed);
   // Boltz-2's affinity pass: the first fold's best structure cropped around the binder, before any MSA rows are built
   // (boltz_affinity.h), and no templates (Boltz replaces them with empty ones there)
   const bool affinity = !args.option("affinity-coords").empty();
@@ -2414,7 +2425,8 @@ inline Af3Export exportAf3(const Args& args) {
   // packMsaCellsRaw writes directly into zero-init-free 64-byte-aligned RawWords using streaming stores,
   // and addTemplates builds multi-part inline job templates in parallel without needing a preallocated vector.
   std::vector<std::string> chains = splitOn(sequence, ':');
-  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens);
+  addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens, nullptr,
+                  prepackedAf3Msa.empty() ? nullptr : &prepackedAf3Msa);
   if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
     std::vector<int> binder(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;

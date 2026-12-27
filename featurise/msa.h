@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -601,6 +602,65 @@ struct RawByteBuf {
   const uint8_t* data() const noexcept { return ptr; }
   size_t size() const noexcept { return sz; }
   void setSize(size_t n) noexcept { sz = n; }
+};
+
+// Copyable, movable, zero-init-free byte buffer (int8_t/uint8_t) that can adopt a RawByteBuf in O(1).
+template <class T>
+struct FlatByteVec {
+  static_assert(sizeof(T) == 1 && std::is_trivially_copyable_v<T>);
+  uint8_t* ptr = nullptr;
+  size_t sz = 0, cap = 0;
+
+  FlatByteVec() noexcept = default;
+  ~FlatByteVec() noexcept { delete[] ptr; }
+  FlatByteVec(FlatByteVec&& o) noexcept : ptr(o.ptr), sz(o.sz), cap(o.cap) { o.ptr = nullptr; o.sz = o.cap = 0; }
+  FlatByteVec& operator=(FlatByteVec&& o) noexcept {
+    if (this != &o) { delete[] ptr; ptr = o.ptr; sz = o.sz; cap = o.cap; o.ptr = nullptr; o.sz = o.cap = 0; }
+    return *this;
+  }
+  FlatByteVec(const FlatByteVec& o) {
+    if (o.sz) { ptr = new uint8_t[o.sz]; std::memcpy(ptr, o.ptr, o.sz); sz = cap = o.sz; }
+  }
+  FlatByteVec& operator=(const FlatByteVec& o) {
+    if (this != &o) { FlatByteVec tmp(o); *this = std::move(tmp); }
+    return *this;
+  }
+  void adopt(RawByteBuf&& b) noexcept {
+    delete[] ptr;
+    ptr = b.ptr; sz = b.sz; cap = b.cap;
+    b.ptr = nullptr; b.sz = b.cap = 0;
+  }
+  void resizeUninitialized(size_t n) {
+    if (n > cap) { delete[] ptr; ptr = new uint8_t[n]; cap = n; }
+    sz = n;
+  }
+  void resize(size_t n) {
+    const size_t old = sz;
+    if (n > cap) {
+      uint8_t* np = new uint8_t[n];
+      if (old) std::memcpy(np, ptr, old);
+      delete[] ptr;
+      ptr = np; cap = n;
+    }
+    if (n > old) std::memset(ptr + old, 0, n - old);
+    sz = n;
+  }
+  void assign(const T* first, const T* last) {
+    const size_t n = (size_t)(last - first);
+    resizeUninitialized(n);
+    if (n) std::memcpy(ptr, first, n);
+  }
+  void clear() noexcept { sz = 0; }
+  T* data() noexcept { return reinterpret_cast<T*>(ptr); }
+  const T* data() const noexcept { return reinterpret_cast<const T*>(ptr); }
+  size_t size() const noexcept { return sz; }
+  bool empty() const noexcept { return sz == 0; }
+  T& operator[](size_t i) noexcept { return data()[i]; }
+  const T& operator[](size_t i) const noexcept { return data()[i]; }
+  bool operator==(const FlatByteVec& o) const noexcept {
+    return sz == o.sz && (sz == 0 || std::memcmp(ptr, o.ptr, sz) == 0);
+  }
+  bool operator!=(const FlatByteVec& o) const noexcept { return !(*this == o); }
 };
 
 // Flat contiguous A3M representation: aligned ASCII chars (or pre-encoded MSA codes) + 1-byte deletions with sparse overflow.
@@ -3026,10 +3086,10 @@ struct FlatMsaRows {
   int rows = 0;
   int profileRows = 0;
   int profileWidth = 0;
-  std::vector<int8_t> msa;
-  std::vector<uint8_t> deletionMatrix;
-  std::vector<int8_t> profileMsa;
-  std::vector<uint8_t> profileDel8;
+  detail::FlatByteVec<int8_t> msa;
+  detail::FlatByteVec<uint8_t> deletionMatrix;
+  detail::FlatByteVec<int8_t> profileMsa;
+  detail::FlatByteVec<uint8_t> profileDel8;
   std::vector<std::pair<size_t, int>> profileDelOverflow;
   bool hasProfile = false;
   int unpairedFrom = 0;
@@ -4593,21 +4653,11 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     out.profileWidth = profL;
     const size_t msaBytes = totalMsa * (size_t)L;
     const size_t profBytes = (size_t)nProf * (size_t)profL;
-    if (msaBytes + profBytes >= (size_t)512 * 1024) {
-      detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
-        for (size_t k = lo; k < hi; ++k) {
-          if (k == 0) out.msa.resize(msaBytes);
-          else if (k == 1) out.deletionMatrix.resize(msaBytes);
-          else if (k == 2) out.profileMsa.resize(profBytes);
-          else out.profileDel8.resize(profBytes);
-        }
-      });
-    } else {
-      out.msa.resize(msaBytes);
-      out.deletionMatrix.resize(msaBytes);
-      out.profileMsa.resize(profBytes);
-      out.profileDel8.resize(profBytes);
-    }
+    const bool adoptProfDel = profSrc && profBytes > 0 && profSrc->del8.size() == profBytes;
+    out.msa.resizeUninitialized(msaBytes);
+    out.deletionMatrix.resizeUninitialized(msaBytes);
+    out.profileMsa.resizeUninitialized(profBytes);
+    if (!adoptProfDel) out.profileDel8.resizeUninitialized(profBytes);
     if (profSrc) out.profileDelOverflow = std::move(profSrc->delOverflow);
     const size_t pEnd = (size_t)nProf;
     const size_t pairEnd = pEnd + (size_t)nPaired;
@@ -4617,7 +4667,8 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
       for (size_t r = lo; r < pHi; ++r) {
         detail::encodeRowCharsToCodes(profSrc->rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
                                       out.profileMsa.data() + r * (size_t)profL);
-        std::memcpy(out.profileDel8.data() + r * (size_t)profL, profSrc->rowDel((int)r), (size_t)profL);
+        if (!adoptProfDel)
+          std::memcpy(out.profileDel8.data() + r * (size_t)profL, profSrc->rowDel((int)r), (size_t)profL);
       }
       const size_t prLo = std::max(lo, pEnd), prHi = std::min(hi, pairEnd);
       for (size_t idx = prLo; idx < prHi; ++idx) {
@@ -4647,6 +4698,7 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     };
     if (msaBytes + profBytes >= (size_t)512 * 1024) detail::parallelFor(totalWork, 256, fillAll);
     else fillAll(0, totalWork, 0);
+    if (adoptProfDel) out.profileDel8.adopt(std::move(profSrc->del8));
     out.unpairedFrom = depth == 0 ? 0 : nPaired + 1;
     out.hasProfile = true;
     return out;
@@ -4799,60 +4851,26 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
   out.profileWidth = profL;
   const size_t msaBytes = estMsa * (size_t)msaL;
   const size_t profBytes = (size_t)nProf * (size_t)profL;
-  // When profile comes directly from already-encoded `unpaired.a`, vector::assign copies straight into
-  // uninitialized storage (eliminating a 30-70 MB zero-fill before memcpy).
-  const bool assignProfDirect = profFromUnp && profBytes > 0;
-  const bool assignMsaDirect = !resolved && nOutPaired == 0 && nOutUnpaired > 0 && msaBytes > 0 && msaL == uL;
-  if (msaBytes + profBytes >= (size_t)512 * 1024) {
-    detail::parallelFor(4, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) {
-          if (assignMsaDirect) {
-            const int8_t* src = unpaired.a.rowCodes(unpairedStart);
-            out.msa.assign(src, src + msaBytes);
-          } else {
-            out.msa.resize(msaBytes);
-          }
-        } else if (k == 1) {
-          out.deletionMatrix.resize(msaBytes);
-        } else if (k == 2) {
-          if (assignProfDirect) {
-            const int8_t* src = (const int8_t*)unpaired.a.seq.data();
-            out.profileMsa.assign(src, src + profBytes);
-          } else {
-            out.profileMsa.resize(profBytes);
-          }
-        } else {
-          if (assignProfDirect) {
-            const uint8_t* src = unpaired.a.del8.data();
-            out.profileDel8.assign(src, src + profBytes);
-          } else {
-            out.profileDel8.resize(profBytes);
-          }
-        }
-      }
-    });
-  } else {
-    if (assignMsaDirect) {
-      const int8_t* src = unpaired.a.rowCodes(unpairedStart);
-      out.msa.assign(src, src + msaBytes);
-    } else {
-      out.msa.resize(msaBytes);
-    }
-    out.deletionMatrix.resize(msaBytes);
-    if (assignProfDirect) {
-      const int8_t* src = (const int8_t*)unpaired.a.seq.data();
-      out.profileMsa.assign(src, src + profBytes);
-      out.profileDel8.assign(unpaired.a.del8.data(), unpaired.a.del8.data() + profBytes);
-    } else {
-      out.profileMsa.resize(profBytes);
-      out.profileDel8.resize(profBytes);
-    }
+  // Adopt already-encoded `unpaired.a` buffers in O(1) after fusedFill (0 alloc, 0 memcpy, 0 page faults),
+  // and allocate remaining output buffers uninitialized since fusedFill writes every byte.
+  const bool adoptProfDirect = profFromUnp && profBytes > 0 &&
+                               unpaired.a.seq.size() == profBytes && unpaired.a.del8.size() == profBytes;
+  const bool assignProfDirect = profFromUnp && profBytes > 0 && !adoptProfDirect;
+  const bool adoptProfBlockDel = profFromBlock && profBytes > 0 && profileBlock.a.del8.size() == profBytes;
+  out.msa.resizeUninitialized(msaBytes);
+  out.deletionMatrix.resizeUninitialized(msaBytes);
+  if (assignProfDirect) {
+    const int8_t* src = (const int8_t*)unpaired.a.seq.data();
+    out.profileMsa.assign(src, src + profBytes);
+    out.profileDel8.assign(unpaired.a.del8.data(), unpaired.a.del8.data() + profBytes);
+  } else if (!adoptProfDirect) {
+    out.profileMsa.resizeUninitialized(profBytes);
+    if (!adoptProfBlockDel) out.profileDel8.resizeUninitialized(profBytes);
   }
   if (profFromBlock) out.profileDelOverflow = std::move(profileBlock.a.delOverflow);
   else if (profFromUnp) out.profileDelOverflow = std::move(unpaired.a.delOverflow);
 
-  const size_t pEnd = assignProfDirect ? 0 : (size_t)nProf;
+  const size_t pEnd = (adoptProfDirect || assignProfDirect) ? 0 : (size_t)nProf;
   const size_t pairEnd = pEnd + (size_t)nOutPaired;
   const size_t totalWorkRows = pairEnd + (size_t)nOutUnpaired;
   const size_t nDedupRanges = dedupRanges.size();
@@ -4862,7 +4880,8 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
       for (size_t r = lo; r < pHi; ++r) {
         detail::encodeRowCharsToCodes(profileBlock.a.rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
                                       out.profileMsa.data() + r * (size_t)profL);
-        std::memcpy(out.profileDel8.data() + r * (size_t)profL, profileBlock.a.rowDel((int)r), (size_t)profL);
+        if (!adoptProfBlockDel)
+          std::memcpy(out.profileDel8.data() + r * (size_t)profL, profileBlock.a.rowDel((int)r), (size_t)profL);
       }
     }
     const size_t prLo = std::max(lo, pEnd), prHi = std::min(hi, pairEnd);
@@ -4896,11 +4915,9 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
       for (size_t idx = uLo; idx < uHi; ++idx) {
         const size_t i = idx - pairEnd;
         const int srcRow = unpairedStart + (int)i;
-        if (!assignMsaDirect) {
-          int8_t* dstM = out.msa.data() + ((size_t)nOutPaired + i) * (size_t)msaL;
-          std::memcpy(dstM, unpaired.a.rowCodes(srcRow), (size_t)uL);
-        }
+        int8_t* dstM = out.msa.data() + ((size_t)nOutPaired + i) * (size_t)msaL;
         uint8_t* dstD = out.deletionMatrix.data() + ((size_t)nOutPaired + i) * (size_t)msaL;
+        std::memcpy(dstM, unpaired.a.rowCodes(srcRow), (size_t)uL);
         detail::writeDelClippedRow(unpaired.a.rowDel(srcRow), uL, 127, dstD);
       }
     }
@@ -4910,6 +4927,12 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     detail::parallelFor(totalWorkRows, 256, fusedFill);
   else
     fusedFill(0, totalWorkRows, 0);
+  if (adoptProfDirect) {
+    out.profileMsa.adopt(std::move(unpaired.a.seq));
+    out.profileDel8.adopt(std::move(unpaired.a.del8));
+  } else if (adoptProfBlockDel) {
+    out.profileDel8.adopt(std::move(profileBlock.a.del8));
+  }
   out.hasProfile = true;
   out.unpairedFrom = nOutUnpaired == 0 ? 0 : unpairedFrom;
   return out;

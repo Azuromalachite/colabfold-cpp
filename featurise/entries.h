@@ -403,7 +403,7 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
 // (msaSource, msaPaired, bondOrderMatrix, declaredBondMatrix, constraint matrices, gathers, profile, deletionMean,
 // and when !keepStructural: bondMatrix, refCharge, refSpaceUid, refAtomNameChars, tokenIndex) directly into Entries.
 inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bool keepStructural = false,
-                            std::vector<int>* preallocPacked = nullptr) {
+                            std::vector<int>* preallocPacked = nullptr, RawWords* prepackedMsa = nullptr) {
   const std::string p = "batch.";
   e.t(p + "chainLengths", std::move(b.chainLengths));
   e.m(p + "tokens", b.tokens); e.m(p + "dense", b.dense); e.m(p + "subsets", b.subsets);
@@ -412,7 +412,9 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   e.m(p + "shape.tokens", b.tokens); e.m(p + "shape.dense", b.dense); e.m(p + "shape.subsets", b.subsets);
   e.m(p + "shape.queries", QUERIES); e.m(p + "shape.keys", b.keys);
   e.i(p + "aatype", b.aatype); e.t(p + "profile", std::move(b.profile)); e.t(p + "deletionMean", std::move(b.deletionMean));
-  if (b.msaPairedBits && b.msaPaired.size() == b.msa.size()) {
+  if (prepackedMsa && prepackedMsa->size() == (size_t)b.sequences * (size_t)b.tokens) {
+    e.iRaw(p + "msaPacked", std::move(*prepackedMsa));
+  } else if (b.msaPairedBits && b.msaPaired.size() == b.msa.size()) {
     // Boltz-2's msaPaired rides in bit 17 of msaPacked and is never emitted separately: pack in-place to skip a 60 MB alloc.
     packMsaCellsInto(b, b.msaPaired);
     e.i(p + "msaPacked", std::move(b.msaPaired));
