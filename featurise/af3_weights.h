@@ -222,7 +222,7 @@ inline void embedderWeights(Walk& w, const std::string& p) {
 
 inline void templateWeights(Walk& w, const std::string& p, const Dialect& d) {
   bool hasFused = w.S.has(TEMPLATE + "/a_proj/weights");
-  // nucleo1: no template embedder in the bundle, and none walked (af3_export.h builds no slot, the trunk runs no stack)
+  // nucleo1 has no protein template stack. Its optional RNA weights are read separately.
   if (const bool has = hasFused || w.S.has(TEMPLATE_SINGLE + "/query_embedding_norm/scale"); d.is("noTemplateEmbedder") || !has) {
     if (d.is("noTemplateEmbedder") == has)
       throw std::runtime_error(std::string("this bundle ") + (has ? "carries" : "does not carry") + " a template embedder and its dialect says otherwise");
@@ -372,6 +372,35 @@ inline void affinityWeights(Walk& w, const std::string& p) {
   affinityModuleWeights(w, p + ".m2", "diffuser/affinity2/affinity_module2", AFFINITY_STACK2);
 }
 
+// The original unconditioned bundle has no RNA stack. When present, use
+// the two pair-only tracks from Nucleo's RnaTemplateEmbedder.
+inline void rnaTemplateWeights(Walk& w, const Dialect& d) {
+  const std::string R = EVO + "/rna_template_embedding";
+  if (!w.S.has(R + "/linear_d/weights")) return;
+  if (d.t->name != "nucleo1") throw std::runtime_error("RNA template weights require the nucleo1 dialect");
+  const std::string p = "trunk.rnaTemplate", stack = "/__layer_stack_no_per_layer/rna_template_pairformer";
+  auto check = [&](const std::string& name, const std::vector<long long>& dims) {
+    if (w.S.dims(R + name) != dims) throw std::runtime_error("unexpected RNA template shape for " + name);
+  };
+  auto take = [&](const std::string& path, const std::string& name, const std::vector<long long>& dims) {
+    check(name, dims);
+    w.whole(p + "." + path, R + name);
+  };
+  take("sRow", "/linear_s_row/weights", {447, 128});
+  take("sCol", "/linear_s_col/weights", {447, 128});
+  take("linearD", "/linear_d/weights", {39, 128});
+  take("linearDRaw", "/linear_d_raw/weights", {1, 128});
+  take("outputLayerNormScale", "/output_layer_norm/scale", {128});
+  take("outputLayerNormOffset", "/output_layer_norm/offset", {128});
+  take("outputLinear", "/output_linear/weights", {128, 128});
+  check(stack + "/pair_transition/transition1/weights", {2, 128, 1024});
+  check(stack + "/pair_attention1/q_projection/weights", {2, 4, 32, 128});
+  w.num(p + ".channels", 128);
+  w.num(p + ".bins", 39);
+  w.num(p + ".blockCount", 2);
+  for (int b = 0; b < 2; ++b) pairTrack(w, p + ".blocks." + std::to_string(b), R + stack, b);
+}
+
 inline void distogramWeights(Walk& w, const std::string& p, const Dialect& d) {
   std::string name = "diffuser/distogram_head/half_logits/weights", biasName = "diffuser/distogram_head/half_logits/bias";
   const auto& shape = w.S.dims(name);
@@ -419,6 +448,7 @@ inline void trunkWeights(Walk& w, const Dialect& d, bool& dialectWritten) {
     w.whole("trunk.trunkPairOut", EVO + "/trunk_pair_out/weights");
   }
   for (long long i = 0; i < pairformerBlocks; ++i) pairformerBlockWeights(w, "trunk.pairformerBlocks." + std::to_string(i), i, PF);
+  rnaTemplateWeights(w, d);
   distogramWeights(w, "trunk.distogram", d);
 }
 

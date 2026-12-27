@@ -914,9 +914,13 @@ struct CifAtom {
   bool hetero;
   std::string name, altLoc, resName, chain, labelChain, entity, number, key;
   double labelSeq, x, y, z, occupancy;
+  double authSeq;  // Integer residue id, independent of the insertion code.
 };
-inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
+inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTemplate = false) {
   std::vector<CifAtom> atoms;
+  // RNA templates can interleave models. Keep all rows of their first model.
+  bool haveFirst = false;
+  std::string_view firstModel;
   const size_t n = text.size();
   size_t pos = 0;
   std::vector<std::string_view> row;
@@ -965,22 +969,29 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
     const int cOcc = findCol("occupancy");
     const size_t ncols = columns.size();
     atoms.reserve(std::min<size_t>(n / 80 + 16, 262144));
-    bool haveFirst = false;
-    std::string_view firstModel;
     while (pos <= n) {
+      const size_t start = pos;
       std::string_view line = cif_detail::nextLine(text, pos);
-      if (cif_detail::isLoopTerminator(line)) break;
+      if (cif_detail::isLoopTerminator(line)) {
+        if (rnaTemplate && cif_detail::ciEq(line, "loop_")) pos = start;
+        break;
+      }
       cif_detail::splitFields(line, row);
       if (row.empty() || row.size() < ncols) continue;
       auto pick = [&](int col, std::string_view fb) -> std::string_view { return col < 0 ? fb : row[col]; };
       std::string_view model = pick(cModel, "1");
+      if (rnaTemplate && (model == "." || model == "?")) model = "1";
       if (!haveFirst) { firstModel = model; haveFirst = true; }
-      if (model != firstModel) break;
+      if (model != firstModel) {
+        if (rnaTemplate) continue;
+        break;
+      }
       CifAtom a;
       std::string_view iCode = pick(cIns, "");
       if (iCode == "." || iCode == "?") iCode = "";
       std::string_view altLoc = pick(cAlt, "");
-      a.hetero = pick(cGroup, "ATOM") == "HETATM";
+      const auto group = pick(cGroup, "ATOM");
+      a.hetero = rnaTemplate ? !cif_detail::ciEq(group, "ATOM") : group == "HETATM";
       a.name.assign(pick(cAuthAtom, pick(cLabelAtom, "")));
       if (altLoc != "." && altLoc != "?") a.altLoc.assign(altLoc);
       std::string_view comp = pick(cAuthComp, pick(cLabelComp, ""));
@@ -996,6 +1007,7 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
       a.number.reserve(auth.size() + iCode.size());
       a.number.assign(auth);
       a.number.append(iCode);
+      a.authSeq = cif_detail::parseInt(auth);
       a.labelSeq = cif_detail::parseInt(label);
       // A label position is local to its label chain. Without it, keep the full author id
       // and the insertion code separate: ("101A", "") and ("101", "A") can coexist.
@@ -1013,7 +1025,7 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text) {
       a.occupancy = std::isnan(occ) || occ == 0 ? 0 : occ;
       atoms.push_back(std::move(a));
     }
-    return atoms;
+    if (!rnaTemplate) return atoms;
   }
   return atoms;
 }

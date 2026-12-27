@@ -35,6 +35,7 @@
 #include "search.h"
 #include "templates.h"
 #include "helico_contacts.h"
+#include "nucleo_templates.h"
 #include "annotated_policy.h"
 #include "chai_cyclic.h"
 
@@ -1199,6 +1200,8 @@ inline Af3Export exportAf3(const Args& args) {
   Expanded request;
   std::set<int> cyclicChains;  // polymer chain numbers, after the job's polymer-first ordering
   std::optional<HelicoContacts> helicoContacts;
+  std::vector<RnaTemplateSpec> rnaSpecs;
+  std::vector<RnaTemplateSlot> rnaSlots;
   std::vector<bool> topologyCovalentBonds, topologySingleBonds;
   std::vector<std::vector<JobTemplate>> jobTemplates;
   ComponentSource components(args);
@@ -1245,7 +1248,10 @@ inline Af3Export exportAf3(const Args& args) {
     {
       const Json& raw = *jobDoc;
       const Json* first = raw.isArray() ? (raw.a.empty() ? nullptr : &raw.a[0]) : &raw;
-      if (first) helicoContacts = helicoContactsFromJob(*first, familyName);
+      if (first) {
+        helicoContacts = helicoContactsFromJob(*first, familyName);
+        rnaSpecs = rnaTemplatesFromJob(*first, familyName, jobDir);
+      }
       if (const Json* cyclic = first ? first->get("cyclicChains") : nullptr; !Json::absent(cyclic)) {
         if (!cyclic->isArray()) throw std::runtime_error("cyclicChains must be a list of protein chain IDs");
         for (const auto& id : cyclic->a) {
@@ -1679,13 +1685,17 @@ inline Af3Export exportAf3(const Args& args) {
   // handed in is refused rather than dropped (and a search would send the sequences to a server for nothing)
   if (D.msaFree && (alignment.present || jobAlignment || args.has("search") || !args.option("searched").empty()))
     throw std::runtime_error(familyName + " reads no alignment (it was trained without one): drop --search/--a3m, and give it --contacts=");
-  // noTemplateEmbedder (nucleo1): refuse every template source before --searched or MMseqs2 (--search-templates /
-  // --template-search-chains) touches disk or network
+  // Nucleo uses explicit C1' slots, never AF3's protein templates. Fail before search.
   if (D.noTemplateEmbedder) {
-    bool any = !args.option("template").empty() || args.has("search-templates") || !args.option("template-search-chains").empty()
-               || (haveJob && !request.templates.empty());
-    for (auto& list : jobTemplates) any = any || !list.empty();
-    if (any) throw std::runtime_error(familyName + " takes no template (its bundle carries no template embedder)");
+    bool protein = args.has("search-templates") || !args.option("template-search-chains").empty() || (haveJob && !request.templates.empty());
+    for (const auto& list : jobTemplates) protein = protein || !list.empty();
+    if (protein) throw std::runtime_error("nucleo1 takes RNA templates alone (--template or nucleo.templates)");
+    if (args.has("no-span-chains") && (!rnaSpecs.empty() || !args.option("template").empty()))
+      throw std::runtime_error("nucleo1 does not support --no-span-chains; give independent RNA chains separate template slots");
+    for (auto& spec : rnaTemplateSpecs(args.option("template"))) rnaSpecs.push_back(std::move(spec));
+    if (rnaSpecs.size() > MAX_RNA_TEMPLATE_SLOTS) throw std::runtime_error("Nucleo supports at most 4 RNA template slots");
+    for (const auto& spec : rnaSpecs) rnaSlots.push_back(mapRnaTemplate(spec, allChains, allKinds, out.chainIds));
+    rnaSpecs.clear();
   }
   // --searched=<dir>: a search an earlier featurisation saved there (featuriseAf3Into), read back as that search set it
   if (!args.option("searched").empty()) {
@@ -2530,10 +2540,10 @@ inline Af3Export exportAf3(const Args& args) {
   bool msaMode = alignment.present || jobAlignment || args.has("search") || args.has("search-templates")
                  || !args.option("template").empty() || !args.option("template-search-chains").empty();
   for (auto& list : jobTemplates) msaMode = msaMode || !list.empty();
-  // nucleo1: the bundle has no template embedder (its RnaTemplateEmbedder, zero with no template, is not carried), so no
-  // slot is built (the trunk skips a stack of zero passes; any template was already refused before search)
-  if (D.noTemplateEmbedder) E.m("template.passes", 0);
-  else addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found, msaMode);
+  if (D.noTemplateEmbedder) {
+    E.m("template.passes", 0);
+    nucleoTemplates(E, out.said, batch, rnaSlots);
+  } else addTemplates(out, args, batch, D, chains, jobTemplates, haveJob ? &request : nullptr, found, msaMode);
   // (the job's declared bonds as LINK records, as export-model.mjs passes them to toPdb)
   batch.asymId = batch.outputAsymId;
   applyOutputResidueNumbering(batch, request, numbering.output);
