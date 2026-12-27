@@ -77,35 +77,51 @@ struct Protein {
   std::vector<Pair> spans,bonds,declared;
   std::set<int> ligand,backbone;
   explicit Protein(const Json& data) {
-    const auto& all=data.get("names")->a;
+    auto requireArray=[&](const char* key) -> const std::vector<Json>& {
+      const auto* node=data.get(key);
+      if(!node || !node->isArray()) throw std::runtime_error(std::string("Missing physicality ")+key);
+      return node->a;
+    };
+    const auto& all=requireArray("names");
+    auto requireSameLength=[&](const char* key) -> const std::vector<Json>& {
+      const auto& arr=requireArray(key);
+      if(arr.size()!=all.size()) throw std::runtime_error(std::string("Invalid physicality ")+key+" length");
+      return arr;
+    };
+    const auto& atomAsym=requireSameLength("atomAsym");
+    const auto& residueIdx=requireSameLength("residueIdx");
+    const auto& labelArr=requireSameLength("labels");
+    const auto& elemArr=requireSameLength("element");
     const auto* model=data.get("modelResidueIdx");
     if(model && (!model->isArray() || model->a.size()!=all.size()))
       throw std::runtime_error("Invalid physicality model residue positions");
     std::map<int,std::set<int>> chains; std::set<int> hasStandard;
     for(size_t i=0;i<all.size();++i) {
-      int c=integer(data.get("atomAsym")->a.at(i),"physicality chain");
-      chains[c].insert(integer(data.get("residueIdx")->a.at(i),"physicality residue",INT32_MIN));
-      if(standard(data.get("labels")->a.at(i).s)) hasStandard.insert(c);
+      if(!all[i].isString()) throw std::runtime_error("physicality atom name must be a string");
+      int c=integer(atomAsym[i],"physicality chain");
+      chains[c].insert(integer(residueIdx[i],"physicality residue",INT32_MIN));
+      if(!labelArr[i].isString()) throw std::runtime_error("physicality residue label must be a string");
+      if(standard(labelArr[i].s)) hasStandard.insert(c);
     }
     std::map<int,int> where;
     for(size_t i=0;i<all.size();++i) {
-      int c=(int)data.get("atomAsym")->a[i].n;
+      int c=(int)atomAsym[i].n;
       if(chains[c].size()<2 || !hasStandard.count(c)) continue;
       where[(int)i]=(int)idx.size();idx.push_back((int)i);
-      names.push_back(all[i].s);labels.push_back(data.get("labels")->a[i].s);
-      res.push_back((int)data.get("residueIdx")->a[i].n);chain.push_back(c);
+      names.push_back(all[i].s);labels.push_back(labelArr[i].s);
+      res.push_back((int)residueIdx[i].n);chain.push_back(c);
       position.push_back(model ? integer(model->a[i],"physicality model residue",INT32_MIN) : res.back());
-      int z=integer(data.get("element")->a.at(i),"physicality element");
-      elements.push_back(z ? elementSymbols().at(z-1) : "X");
+      int z=integer(elemArr[i],"physicality element");
+      if(z>(int)elementSymbols().size()) throw std::runtime_error("Invalid physicality element");
+      elements.push_back(z ? elementSymbols()[z-1] : "X");
     }
     auto edges=[&](const char* key) {
       std::set<Pair> unique;
-      const auto* rows=data.get(key);
-      if(!rows || !rows->isArray()) throw std::runtime_error(std::string("Missing physicality ")+key);
-      for(const auto& row:rows->a) {
+      const auto& rows=requireArray(key);
+      for(const auto& row:rows) {
         if(!row.isArray() || row.a.size()!=2) throw std::runtime_error("Invalid physicality edge");
         int a=integer(row.a[0],"physicality atom"),b=integer(row.a[1],"physicality atom");
-        if(a>=(int)all.size() || b>=(int)all.size()) throw std::runtime_error("Physicality edge outside topology");
+        if((size_t)a>=all.size() || (size_t)b>=all.size()) throw std::runtime_error("Physicality edge outside topology");
         if(where.count(a) && where.count(b)) unique.insert(pair(where.at(a),where.at(b)));
       }
       return std::vector<Pair>(unique.begin(),unique.end());
@@ -267,7 +283,9 @@ inline Json check(const Json& data,const std::vector<Point>& coordinates,const s
   Json result=object();field(result,"status")=value("not_checked");field(result,"reason")={};field(result,"mode")=value(mode);field(result,"stats")=object();
   if(mode=="no_filter") return result;
   Protein p(data);if(p.idx.empty()) return result;
-  if(coordinates.size()!=data.get("names")->a.size()) throw std::runtime_error("Physicality coordinates do not match the expected topology");
+  const auto* namesNode=data.get("names");
+  if(!namesNode || !namesNode->isArray() || coordinates.size()!=namesNode->a.size())
+    throw std::runtime_error("Physicality coordinates do not match the expected topology");
   std::vector<Point> selected;for(int i:p.idx) selected.push_back(coordinates.at(i));
   auto stats=geometry(p,selected);const auto graph=topology(p);stats.insert(graph.begin(),graph.end());
   std::string reason=stats["non_finite_atoms"]?"non_finite_atoms":"";
