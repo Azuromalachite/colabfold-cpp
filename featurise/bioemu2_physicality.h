@@ -1,300 +1,554 @@
 // BioEmu2 @7846769's physicality report, matching LocalFold's
 // shared/bioemu2/physicality.js. No coordinates are changed or samples removed.
 #pragma once
+#include <array>
+#include <cstring>
+#include <string_view>
 #include <type_traits>
 #include "bioemu2_steering.h"
 #include "input_files.h"
 
 namespace lf::bioemu2::physicality {
 using namespace lf::input;
-using Pair = std::pair<int,int>;
-using Window = std::pair<double,double>;
-using Point = std::array<double,3>;
-inline Pair pair(int a, int b) { return std::minmax(a,b); }
-inline std::pair<std::string,std::string> pair(std::string a, std::string b) { return std::minmax(a,b); }
-inline const std::vector<std::string>& standards() {
-  static const std::vector<std::string> names = {"ALA","ARG","ASN","ASP","CYS","GLN","GLU","GLY","HIS","ILE",
-      "LEU","LYS","MET","PHE","PRO","SER","THR","TRP","TYR","VAL"};
+using Pair = std::pair<int, int>;
+using Window = std::pair<double, double>;
+using Point = std::array<double, 3>;
+
+inline Pair pair(int a, int b) { return std::minmax(a, b); }
+inline std::pair<std::string, std::string> pair(std::string a, std::string b) { return std::minmax(a, b); }
+
+inline const std::array<std::string_view, 20>& standards() {
+  static constexpr std::array<std::string_view, 20> names = {
+      "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+      "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
   return names;
 }
-inline bool standard(const std::string& name) { return std::find(standards().begin(),standards().end(),name)!=standards().end(); }
+inline int standardIndex(std::string_view name) {
+  const auto& s = standards();
+  auto it = std::lower_bound(s.begin(), s.end(), name);
+  return (it != s.end() && *it == name) ? (int)(it - s.begin()) : -1;
+}
+inline bool standard(std::string_view name) { return standardIndex(name) >= 0; }
+inline bool isBackboneAtom(std::string_view s) { return s == "N" || s == "CA" || s == "C" || s == "O"; }
+inline bool isLigandName(std::string_view s) {
+  return s == "LIG" || (s.size() == 3 && s[0] == 'L' && s[1] == '0' && s[2] >= '1' && s[2] <= '9');
+}
+
 struct Reference {
-  std::set<std::string> atoms;
-  std::set<std::pair<std::string,std::string>> side;
+  std::vector<std::string> atoms;
+  std::vector<std::pair<std::string, std::string>> side;
+  bool hasAtom(std::string_view name) const {
+    auto it = std::lower_bound(atoms.begin(), atoms.end(), name);
+    return it != atoms.end() && *it == name;
+  }
 };
-inline const std::map<std::string,Reference>& references() {
+inline const std::array<Reference, 20>& references() {
   static const auto refs = [] {
-    std::map<std::string,Reference> out;
-    for (const auto& name:standards()) {
-      const auto c = parseCcdComponent(standardComponentTexts().at(name));
-      auto& r = out[name];
-      for (const auto& a:c.atoms) if(a.element!=1 && a.name!="OXT") r.atoms.insert(a.name);
-      for (const auto& b:c.bonds) {
-        const auto a=c.atoms.at(b.from).name, d=c.atoms.at(b.to).name;
-        const auto key=pair(a,d);
-        if(r.atoms.count(a) && r.atoms.count(d) && key!=pair("N","CA") && key!=pair("CA","C") && key!=pair("C","O")) r.side.insert(key);
+    std::array<Reference, 20> out;
+    const auto& names = standards();
+    for (size_t i = 0; i < names.size(); ++i) {
+      const auto c = parseCcdComponent(standardComponentTexts().at(std::string(names[i])));
+      auto& r = out[i];
+      for (const auto& a : c.atoms) if (a.element != 1 && a.name != "OXT") r.atoms.push_back(a.name);
+      std::sort(r.atoms.begin(), r.atoms.end());
+      r.atoms.erase(std::unique(r.atoms.begin(), r.atoms.end()), r.atoms.end());
+      for (const auto& b : c.bonds) {
+        const auto& a = c.atoms.at(b.from).name;
+        const auto& d = c.atoms.at(b.to).name;
+        auto key = pair(a, d);
+        if (r.hasAtom(a) && r.hasAtom(d) && key != pair("N", "CA") && key != pair("CA", "C") && key != pair("C", "O"))
+          r.side.push_back(std::move(key));
       }
+      std::sort(r.side.begin(), r.side.end());
+      r.side.erase(std::unique(r.side.begin(), r.side.end()), r.side.end());
     }
     return out;
   }();
   return refs;
 }
-template<class T> inline Json list(const std::vector<T>& values) {
-  Json out=array(); for(const auto& v:values) {
-    if constexpr(std::is_same_v<T,std::string>) out.a.push_back(value(v));
+
+template <class T> inline Json list(const std::vector<T>& values) {
+  Json out = array();
+  out.a.reserve(values.size());
+  for (const auto& v : values) {
+    if constexpr (std::is_same_v<T, std::string>) out.a.push_back(value(v));
     else out.a.push_back(number(v));
-  } return out;
+  }
+  return out;
 }
 inline Json pairs(const std::vector<Pair>& values) {
-  Json out=array(); for(auto [a,b]:values) { Json row=array(); row.a={number(a),number(b)}; out.a.push_back(row); } return out;
+  Json out = array();
+  out.a.reserve(values.size());
+  for (auto [a, b] : values) { Json row = array(); row.a = {number(a), number(b)}; out.a.push_back(std::move(row)); }
+  return out;
 }
+
 // Save the exact consumed topology before GPU execution, including atoms a
 // predictor might omit. Coordinates are joined to these identities afterward.
-template<class Numbering> inline Json metadata(const Features& f,const Job& job,Numbering numbering) {
-  Json out=object();
-  field(out,"names")=list(f.names); field(out,"labels")=list(f.labels);
-  field(out,"residueIdx")=list(f.residueIdx); field(out,"atomAsym")=list(f.atomAsym); field(out,"element")=list(f.element);
+template <class Numbering> inline Json metadata(const Features& f, const Job& job, Numbering numbering) {
+  Json out = object();
+  field(out, "names") = list(f.names);
+  field(out, "labels") = list(f.labels);
+  field(out, "residueIdx") = list(f.residueIdx);
+  field(out, "atomAsym") = list(f.atomAsym);
+  field(out, "element") = list(f.element);
   std::vector<int> positions;
-  for(size_t i=0;i<f.atomKeys.size();++i) positions.push_back(modelPosition(f,i));
-  if(positions!=f.residueIdx) field(out,"modelResidueIdx")=list(positions);
-  field(out,"bonds")=pairs(Graph(f).bonds);
-  Json keys=array(); std::map<std::tuple<std::string,int,std::string>,int> index;
-  for(size_t i=0;i<f.atomKeys.size();++i) {
-    const auto& [chain,residue,atom]=f.atomKeys[i]; index[f.atomKeys[i]]=(int)i;
-    Json row=array(); row.a={value(chain),number(numbering(chain,residue)),value(atom)}; keys.a.push_back(row);
+  positions.reserve(f.atomKeys.size());
+  for (size_t i = 0; i < f.atomKeys.size(); ++i) positions.push_back(modelPosition(f, i));
+  if (positions != f.residueIdx) field(out, "modelResidueIdx") = list(positions);
+  field(out, "bonds") = pairs(Graph(f).bonds);
+  Json keys = array();
+  keys.a.reserve(f.atomKeys.size());
+  std::map<std::tuple<std::string, int, std::string>, int> index;
+  for (size_t i = 0; i < f.atomKeys.size(); ++i) {
+    const auto& [chain, residue, atom] = f.atomKeys[i];
+    index[f.atomKeys[i]] = (int)i;
+    Json row = array();
+    row.a = {value(chain), number(numbering(chain, residue)), value(atom)};
+    keys.a.push_back(std::move(row));
   }
-  field(out,"atomKeys")=keys;
+  field(out, "atomKeys") = std::move(keys);
   std::vector<Pair> declared;
-  for(const auto* list:{&job.bonds,&job.coordination})   // (every declared bond, as colabfold-jax's bioemu2_physicality reads bonded_atom_pairs)
-    for(const auto& [a,b]:*list) declared.push_back({index.at({a.chain,a.residue,a.atom}),index.at({b.chain,b.residue,b.atom})});
-  field(out,"declared")=pairs(declared);
+  for (const auto* edges : {&job.bonds, &job.coordination})  // (every declared bond, as colabfold-jax reads bonded_atom_pairs)
+    for (const auto& [a, b] : *edges) declared.push_back({index.at({a.chain, a.residue, a.atom}), index.at({b.chain, b.residue, b.atom})});
+  field(out, "declared") = pairs(declared);
   return out;
 }
 
 struct Protein {
-  std::vector<int> idx,res,chain,resOf,position;
-  std::vector<std::string> names,labels,elements;
-  std::vector<Pair> spans,bonds,declared;
-  std::set<int> ligand,backbone;
+  std::vector<int> idx, res, chain, resOf, position;
+  std::vector<std::string> names, labels, elements;
+  std::vector<Pair> spans, bonds, declared;
+  std::vector<uint8_t> isLigand, hasBackbone;
+  std::vector<int8_t> stdIdx;
+
   explicit Protein(const Json& data) {
-    auto requireArray=[&](const char* key) -> const std::vector<Json>& {
-      const auto* node=data.get(key);
-      if(!node || !node->isArray()) throw std::runtime_error(std::string("Missing physicality ")+key);
+    auto requireArray = [&](const char* key) -> const std::vector<Json>& {
+      const auto* node = data.get(key);
+      if (!node || !node->isArray()) throw std::runtime_error(std::string("Missing physicality ") + key);
       return node->a;
     };
-    const auto& all=requireArray("names");
-    auto requireSameLength=[&](const char* key) -> const std::vector<Json>& {
-      const auto& arr=requireArray(key);
-      if(arr.size()!=all.size()) throw std::runtime_error(std::string("Invalid physicality ")+key+" length");
+    const auto& all = requireArray("names");
+    const size_t nAll = all.size();
+    auto requireSameLength = [&](const char* key) -> const std::vector<Json>& {
+      const auto& arr = requireArray(key);
+      if (arr.size() != nAll) throw std::runtime_error(std::string("Invalid physicality ") + key + " length");
       return arr;
     };
-    const auto& atomAsym=requireSameLength("atomAsym");
-    const auto& residueIdx=requireSameLength("residueIdx");
-    const auto& labelArr=requireSameLength("labels");
-    const auto& elemArr=requireSameLength("element");
-    const auto* model=data.get("modelResidueIdx");
-    if(model && (!model->isArray() || model->a.size()!=all.size()))
+    const auto& allAsym = requireSameLength("atomAsym");
+    const auto& allRes = requireSameLength("residueIdx");
+    const auto& allLabels = requireSameLength("labels");
+    const auto& allElem = requireSameLength("element");
+    const auto* model = data.get("modelResidueIdx");
+    if (model && (!model->isArray() || model->a.size() != nAll))
       throw std::runtime_error("Invalid physicality model residue positions");
-    std::map<int,std::set<int>> chains; std::set<int> hasStandard;
-    for(size_t i=0;i<all.size();++i) {
-      if(!all[i].isString()) throw std::runtime_error("physicality atom name must be a string");
-      int c=integer(atomAsym[i],"physicality chain");
-      chains[c].insert(integer(residueIdx[i],"physicality residue",INT32_MIN));
-      if(!labelArr[i].isString()) throw std::runtime_error("physicality residue label must be a string");
-      if(standard(labelArr[i].s)) hasStandard.insert(c);
+    std::map<int, std::set<int>> chains;
+    std::set<int> hasStandard;
+    for (size_t i = 0; i < nAll; ++i) {
+      if (!all[i].isString()) throw std::runtime_error("physicality atom name must be a string");
+      int c = integer(allAsym[i], "physicality chain");
+      chains[c].insert(integer(allRes[i], "physicality residue", INT32_MIN));
+      if (!allLabels[i].isString()) throw std::runtime_error("physicality residue label must be a string");
+      if (standard(allLabels[i].s)) hasStandard.insert(c);
     }
-    std::map<int,int> where;
-    for(size_t i=0;i<all.size();++i) {
-      int c=(int)atomAsym[i].n;
-      if(chains[c].size()<2 || !hasStandard.count(c)) continue;
-      where[(int)i]=(int)idx.size();idx.push_back((int)i);
-      names.push_back(all[i].s);labels.push_back(labelArr[i].s);
-      res.push_back((int)residueIdx[i].n);chain.push_back(c);
-      position.push_back(model ? integer(model->a[i],"physicality model residue",INT32_MIN) : res.back());
-      int z=integer(elemArr[i],"physicality element");
-      if(z>(int)elementSymbols().size()) throw std::runtime_error("Invalid physicality element");
-      elements.push_back(z ? elementSymbols()[z-1] : "X");
+    std::vector<int> where(nAll, -1);
+    const auto& syms = elementSymbols();
+    idx.reserve(nAll); names.reserve(nAll); labels.reserve(nAll);
+    res.reserve(nAll); chain.reserve(nAll); position.reserve(nAll); elements.reserve(nAll);
+    for (size_t i = 0; i < nAll; ++i) {
+      int c = (int)allAsym[i].n;
+      if (chains[c].size() < 2 || !hasStandard.count(c)) continue;
+      where[i] = (int)idx.size();
+      idx.push_back((int)i);
+      names.push_back(all[i].s);
+      labels.push_back(allLabels[i].s);
+      res.push_back((int)allRes[i].n);
+      chain.push_back(c);
+      position.push_back(model ? integer(model->a[i], "physicality model residue", INT32_MIN) : res.back());
+      int z = integer(allElem[i], "physicality element");
+      if (z > (int)syms.size()) throw std::runtime_error("Invalid physicality element");
+      elements.push_back(z ? syms[z - 1] : "X");
     }
-    auto edges=[&](const char* key) {
-      std::set<Pair> unique;
-      const auto& rows=requireArray(key);
-      for(const auto& row:rows) {
-        if(!row.isArray() || row.a.size()!=2) throw std::runtime_error("Invalid physicality edge");
-        int a=integer(row.a[0],"physicality atom"),b=integer(row.a[1],"physicality atom");
-        if((size_t)a>=all.size() || (size_t)b>=all.size()) throw std::runtime_error("Physicality edge outside topology");
-        if(where.count(a) && where.count(b)) unique.insert(pair(where.at(a),where.at(b)));
+    auto readEdges = [&](const char* key) {
+      const auto& rows = requireArray(key);
+      std::vector<Pair> out;
+      out.reserve(rows.size());
+      for (const auto& row : rows) {
+        if (!row.isArray() || row.a.size() != 2) throw std::runtime_error("Invalid physicality edge");
+        int a = integer(row.a[0], "physicality atom"), b = integer(row.a[1], "physicality atom");
+        if ((size_t)a >= nAll || (size_t)b >= nAll) throw std::runtime_error("Physicality edge outside topology");
+        if (where[a] >= 0 && where[b] >= 0) out.push_back(pair(where[a], where[b]));
       }
-      return std::vector<Pair>(unique.begin(),unique.end());
+      std::sort(out.begin(), out.end());
+      out.erase(std::unique(out.begin(), out.end()), out.end());
+      return out;
     };
-    bonds=edges("bonds");declared=edges("declared");
-    for(int lo=0,k=1;k<=(int)idx.size();++k) if(k==(int)idx.size() || res[k]!=res[lo] || chain[k]!=chain[lo]) { spans.push_back({lo,k});lo=k; }
-    resOf.resize(idx.size());
-    for(size_t k=0;k<spans.size();++k) for(int a=spans[k].first;a<spans[k].second;++a) resOf[a]=(int)k;
-    std::map<int,std::set<std::pair<std::string,std::string>>> internal;
-    for(auto [a,b]:bonds) if(resOf[a]==resOf[b]) internal[resOf[a]].insert(pair(names[a],names[b]));
-    const std::set<std::string> ligandNames={"LIG","L01","L02","L03","L04","L05","L06","L07","L08","L09"};
-    for(size_t k=0;k<spans.size();++k) {
-      const int lo=spans[k].first;
-      if(ligandNames.count(labels[lo])) ligand.insert((int)k);
-      const auto& b=internal[(int)k];
-      if(standard(labels[lo]) || (b.count(pair("N","CA")) && b.count(pair("CA","C")) && b.count(pair("C","O")))) backbone.insert((int)k);
+    bonds = readEdges("bonds");
+    declared = readEdges("declared");
+    const int n = (int)idx.size();
+    for (int lo = 0, k = 1; k <= n; ++k)
+      if (k == n || res[k] != res[lo] || chain[k] != chain[lo]) { spans.push_back({lo, k}); lo = k; }
+    resOf.resize(n);
+    for (size_t k = 0; k < spans.size(); ++k)
+      for (int a = spans[k].first; a < spans[k].second; ++a) resOf[a] = (int)k;
+    std::vector<uint8_t> bbMask(spans.size(), 0);
+    auto isNamePair = [](std::string_view a, std::string_view b, std::string_view x, std::string_view y) {
+      return (a == x && b == y) || (a == y && b == x);
+    };
+    for (auto [a, b] : bonds) {
+      if (resOf[a] != resOf[b]) continue;
+      uint8_t& m = bbMask[resOf[a]];
+      if (isNamePair(names[a], names[b], "N", "CA")) m |= 1;
+      else if (isNamePair(names[a], names[b], "CA", "C")) m |= 2;
+      else if (isNamePair(names[a], names[b], "C", "O")) m |= 4;
+    }
+    isLigand.assign(spans.size(), 0);
+    hasBackbone.assign(spans.size(), 0);
+    stdIdx.assign(spans.size(), -1);
+    for (size_t k = 0; k < spans.size(); ++k) {
+      const std::string& lbl = labels[spans[k].first];
+      stdIdx[k] = (int8_t)standardIndex(lbl);
+      isLigand[k] = isLigandName(lbl) ? 1 : 0;
+      hasBackbone[k] = (stdIdx[k] >= 0 || bbMask[k] == 7) ? 1 : 0;
     }
   }
 };
-inline Window window(const Protein& p,int a,int b) {
-  const auto e=pair(p.elements[a],p.elements[b]);
-  if(e==pair("S","S")) return {1.8,2.25};
-  static const std::map<std::pair<std::string,std::string>,Window> windows={
-    {pair("C","C"),{1.1,1.8}},{pair("C","N"),{1.1,1.7}},{pair("C","O"),{1,1.6}},
-    {pair("C","S"),{1.55,2.1}},{pair("C","SE"),{1.7,2.25}}};
-  auto it=windows.find(e);return it==windows.end()?Window{1,1.9}:it->second;
+
+inline Window window(const Protein& p, int a, int b) {
+  std::string_view ea = p.elements[a], eb = p.elements[b];
+  if (ea > eb) std::swap(ea, eb);
+  if (ea == "S" && eb == "S") return {1.8, 2.25};
+  if (ea == "C") {
+    if (eb == "C") return {1.1, 1.8};
+    if (eb == "N") return {1.1, 1.7};
+    if (eb == "O") return {1.0, 1.6};
+    if (eb == "S") return {1.55, 2.1};
+    if (eb == "SE") return {1.7, 2.25};
+  }
+  return {1.0, 1.9};
 }
-using Stats=std::map<std::string,int>;
+inline int maxValence(std::string_view el) {
+  if (el.size() == 1) {
+    if (el[0] == 'O') return 2;
+    if (el[0] == 'S') return 6;
+    if (el[0] == 'P') return 5;
+  }
+  return 4;
+}
+
+using Stats = std::map<std::string, int>;
+
 inline Stats topology(const Protein& p) {
-  int duplicates=0,mismatch=0;
-  std::set<std::pair<std::string,std::string>> expected,current;
-  auto tag=[&](int r,const std::string& atom){return p.labels[p.spans[r].first]+std::to_string(r)+"-"+atom;};
-  std::map<int,int> previous;
-  for(size_t k=0;k<p.spans.size();++k) {
-    auto [lo,hi]=p.spans[k];int c=p.chain[lo];
-    if(p.ligand.count((int)k)) {previous.erase(c);continue;}
-    std::set<std::string> have(p.names.begin()+lo,p.names.begin()+hi);
-    duplicates+=(int)have.size()!=hi-lo;
-    bool standardResidue=standard(p.labels[lo]);
-    if(standardResidue) mismatch+=have!=references().at(p.labels[lo]).atoms;
-    if(p.backbone.count((int)k)) {
-      auto add=[&](const std::string& a,const std::string& b){expected.insert(pair(tag((int)k,a),tag((int)k,b)));};
-      add("N","CA");add("CA","C");add("C","O");
-      if(standardResidue) for(const auto& [a,b]:references().at(p.labels[lo]).side) add(a,b);
-      if(previous.count(c) && p.position[lo]==p.position[p.spans[previous[c]].first]+1LL)
-        expected.insert(pair(tag(previous[c],"C"),tag((int)k,"N")));
-      previous[c]=(int)k;
-    } else previous.erase(c);
-  }
-  auto label=[&](int a){return tag(p.resOf[a],p.names[a]);};
-  for(auto [a,b]:p.declared) if(standard(p.labels[a]) && standard(p.labels[b])) expected.insert(pair(label(a),label(b)));
-  for(auto [a,b]:p.bonds) {
-    auto edge=pair(label(a),label(b));
-    if((standard(p.labels[a]) && standard(p.labels[b]) && !p.ligand.count(p.resOf[a]) && !p.ligand.count(p.resOf[b])) || expected.count(edge)) current.insert(edge);
-  }
-  int different=0;for(const auto& e:expected) different+=!current.count(e);for(const auto& e:current) different+=!expected.count(e);
-  return {{"duplicate_atoms",duplicates},{"atoms_mismatch",mismatch},{"bonds_mismatch",different}};
-}
-inline double distance2(const std::vector<Point>& c,int a,int b) {
-  double total=0;for(int k=0;k<3;++k){double v=c[a][k]-c[b][k];total+=v*v;}return total;
-}
-inline Stats geometry(const Protein& p,const std::vector<Point>& c) {
-  Stats stats;for(const char* k:{"bad_bonds_backbone","bad_bonds_sidechain","bad_bonds_sulfur","within_residue_clashes",
-      "valence_exceeded","isolated_atoms","same_chain_residue_clashes","cross_chain_residue_clashes","non_finite_atoms"}) stats[k]=0;
-  for(const auto& xyz:c) if(!std::all_of(xyz.begin(),xyz.end(),[](double v){return std::isfinite(v);})) ++stats["non_finite_atoms"];
-  if(stats["non_finite_atoms"]) return stats;
-  auto outside=[&](int a,int b,Window w){double d=std::sqrt(distance2(c,a,b));return d<w.first || d>w.second;};
-  std::vector<bool> bad(p.spans.size(),false);std::set<int> checked;std::set<Pair> covered;
-  std::map<int,int> previous;
-  const std::set<std::string> backbone={"N","CA","C","O"};
-  for(size_t k=0;k<p.spans.size();++k) {
-    auto [lo,hi]=p.spans[k];int chain=p.chain[lo];
-    if(p.ligand.count((int)k)) {previous.erase(chain);continue;}
-    checked.insert((int)k);std::map<std::string,int> by;
-    for(int a=lo;a<hi;++a) by[p.names[a]]=a;
-    const bool standardResidue=standard(p.labels[lo]);
-    if(standardResidue) {
-      bad[k]=(int)by.size()!=hi-lo;
-      for(const auto& name:references().at(p.labels[lo]).atoms) if(!backbone.count(name) && !by.count(name)) bad[k]=true;
+  struct EdgeKey {
+    int r1; std::string_view a1; int r2; std::string_view a2;
+    bool operator<(const EdgeKey& o) const {
+      return std::tie(r1, a1, r2, a2) < std::tie(o.r1, o.a1, o.r2, o.a2);
     }
-    if(p.backbone.count((int)k)) {
-      const std::vector<std::tuple<std::string,std::string,Window>> main={
-        {"N","CA",{1.25,1.70}},{"CA","C",{1.35,1.70}},{"C","O",{.95,1.5}},{"C","OXT",{.95,1.5}}};
-      auto add=[&](int a,int b,Window w){stats["bad_bonds_backbone"]+=outside(a,b,w);covered.insert(pair(a,b));};
-      for(const auto& [a,b,w]:main) if(by.count(a) && by.count(b)) add(by[a],by[b],w);
-      if(previous.count(chain) && by.count("N") && p.position[lo]==p.position[previous[chain]]+1LL)
-        add(previous[chain],by["N"],{1.05,1.65});
-      if(by.count("C")) previous[chain]=by["C"];else previous.erase(chain);
-    } else previous.erase(chain);
-    if(!standardResidue) continue;
-    for(const auto& [a,b]:references().at(p.labels[lo]).side) if(by.count(a) && by.count(b)) {
-      bad[k]=bad[k] || outside(by[a],by[b],window(p,by[a],by[b]));covered.insert(pair(by[a],by[b]));
-    }
-    for(auto a=by.begin();a!=by.end();++a) for(auto b=std::next(a);b!=by.end();++b) if(distance2(c,a->second,b->second)<.25) bad[k]=true;
-  }
-  for(auto [a,b]:p.bonds) {
-    if(p.elements[a]=="S" && p.elements[b]=="S") stats["bad_bonds_sulfur"]+=outside(a,b,{1.8,2.25});
-    if(covered.count({a,b}) || !checked.count(p.resOf[a]) || !checked.count(p.resOf[b])) continue;
-    if(outside(a,b,window(p,a,b))) bad[p.resOf[a]]=bad[p.resOf[b]]=true;
-  }
-  for(int r:checked) stats["bad_bonds_sidechain"]+=bad[r];
-  const int n=(int)c.size();std::set<Pair> bonded(p.bonds.begin(),p.bonds.end());
-  std::vector<bool> protein(n),eligible(n),cys(n);std::vector<int> inferred(n),neighbors(n),partners(n);
-  for(int a=0;a<n;++a) {
-    protein[a]=!p.ligand.count(p.resOf[a]);
-    eligible[a]=protein[a] && !backbone.count(p.names[a]) && p.names[a]!="OXT" &&
-      (!standard(p.labels[a]) || references().at(p.labels[a]).atoms.count(p.names[a]));
-    cys[a]=p.labels[a]=="CYS" && p.names[a]=="SG" && p.elements[a]=="S";
-  }
-  // The JS oracle uses a cell list. Keep storage linear in the input size;
-  // only neighboring cells are visited, never an N-by-N distance matrix.
-  using Cell=std::array<double,3>;
-  std::map<Cell,std::vector<int>> cells;
-  auto cell=[&](int a){return Cell{std::floor(c[a][0]/2.25),std::floor(c[a][1]/2.25),std::floor(c[a][2]/2.25)};};
-  for(int a=0;a<n;++a) cells[cell(a)].push_back(a);
-  auto visit=[&](bool sulfurOnly,auto f){
-    for(int a=0;a<n;++a) {
-      if(sulfurOnly && !cys[a]) continue;
-      const auto at=cell(a);
-      for(int x=-1;x<=1;++x) for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) {
-        const Cell near={at[0]+x,at[1]+y,at[2]+z};
-        // At large finite coordinates a unit offset can round back to the centre.
-        if((x && near[0]==at[0]) || (y && near[1]==at[1]) || (z && near[2]==at[2])) continue;
-        auto found=cells.find(near);if(found==cells.end()) continue;
-        for(int b:found->second) if(b>a && (!sulfurOnly || cys[b])) {
-          double d=distance2(c,a,b);if(d<=2.25*2.25) f(a,b,d);
-        }
-      }
+    bool operator==(const EdgeKey& o) const {
+      return r1 == o.r1 && a1 == o.a1 && r2 == o.r2 && a2 == o.a2;
     }
   };
-  visit(true,[&](int a,int b,double d){if(p.resOf[a]!=p.resOf[b] && d>=1.8*1.8){++partners[a];++partners[b];}});
-  visit(false,[&](int a,int b,double d){
-    bool bond=bonded.count({a,b}),pp=protein[a] && protein[b];
-    if(pp && d<1) ++stats["within_residue_clashes"];
-    if(pp && d<=1.9*1.9){++inferred[a];++inferred[b];}
-    double maxNeighbor=bond?std::max(2.,window(p,a,b).second):2.;
-    if(pp && d<=maxNeighbor*maxNeighbor){++neighbors[a];++neighbors[b];}
-    bool clash=d<4;
-    if(cys[a] && cys[b] && p.resOf[a]!=p.resOf[b] && d>=1.8*1.8 && d<=2.25*2.25 && partners[a]==1 && partners[b]==1) clash=false;
-    if(p.resOf[a]!=p.resOf[b] && !bond && clash) {
-      if(p.chain[a]==p.chain[b]) {if(eligible[a] && eligible[b]) ++stats["same_chain_residue_clashes"];}
-      else ++stats["cross_chain_residue_clashes"];
+  auto makeEdge = [](int r1, std::string_view a1, int r2, std::string_view a2) -> EdgeKey {
+    return (r1 > r2 || (r1 == r2 && a1 > a2)) ? EdgeKey{r2, a2, r1, a1} : EdgeKey{r1, a1, r2, a2};
+  };
+  int duplicates = 0, mismatch = 0;
+  std::vector<EdgeKey> expected, current;
+  expected.reserve(p.bonds.size() + p.declared.size() + 32);
+  current.reserve(p.bonds.size());
+  std::vector<std::string_view> have;
+  have.reserve(24);
+  std::map<int, int> previous;
+  const auto& refs = references();
+  for (size_t k = 0; k < p.spans.size(); ++k) {
+    auto [lo, hi] = p.spans[k];
+    int c = p.chain[lo];
+    if (p.isLigand[k]) { previous.erase(c); continue; }
+    have.clear();
+    for (int a = lo; a < hi; ++a) have.push_back(p.names[a]);
+    std::sort(have.begin(), have.end());
+    have.erase(std::unique(have.begin(), have.end()), have.end());
+    duplicates += (int)have.size() != hi - lo;
+    const int si = p.stdIdx[k];
+    if (si >= 0) {
+      const auto& refAtoms = refs[si].atoms;
+      bool eq = have.size() == refAtoms.size();
+      for (size_t i = 0; eq && i < have.size(); ++i) eq = (have[i] == refAtoms[i]);
+      mismatch += !eq;
     }
-  });
-  const std::map<std::string,int> maxNeighbors={{"C",4},{"N",4},{"O",2},{"S",6},{"P",5}};
-  for(int a=0;a<n;++a) {
-    auto it=maxNeighbors.find(p.elements[a]);stats["valence_exceeded"]+=inferred[a]>(it==maxNeighbors.end()?4:it->second);
-    stats["isolated_atoms"]+=protein[a] && neighbors[a]==0;
+    if (p.hasBackbone[k]) {
+      const int rk = (int)k;
+      expected.push_back(makeEdge(rk, "N", rk, "CA"));
+      expected.push_back(makeEdge(rk, "CA", rk, "C"));
+      expected.push_back(makeEdge(rk, "C", rk, "O"));
+      if (si >= 0)
+        for (const auto& [a, b] : refs[si].side) expected.push_back(makeEdge(rk, a, rk, b));
+      auto pit = previous.find(c);
+      if (pit != previous.end() && p.position[lo] == p.position[p.spans[pit->second].first] + 1LL)
+        expected.push_back(makeEdge(pit->second, "C", rk, "N"));
+      previous[c] = rk;
+    } else previous.erase(c);
   }
-  return stats;
+  for (auto [a, b] : p.declared)
+    if (p.stdIdx[p.resOf[a]] >= 0 && p.stdIdx[p.resOf[b]] >= 0)
+      expected.push_back(makeEdge(p.resOf[a], p.names[a], p.resOf[b], p.names[b]));
+  std::sort(expected.begin(), expected.end());
+  expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+  for (auto [a, b] : p.bonds) {
+    const int ra = p.resOf[a], rb = p.resOf[b];
+    EdgeKey edge = makeEdge(ra, p.names[a], rb, p.names[b]);
+    if ((p.stdIdx[ra] >= 0 && p.stdIdx[rb] >= 0 && !p.isLigand[ra] && !p.isLigand[rb]) ||
+        std::binary_search(expected.begin(), expected.end(), edge))
+      current.push_back(edge);
+  }
+  std::sort(current.begin(), current.end());
+  current.erase(std::unique(current.begin(), current.end()), current.end());
+  int different = 0;
+  size_t i = 0, j = 0;
+  while (i < expected.size() && j < current.size()) {
+    if (expected[i] == current[j]) { ++i; ++j; }
+    else if (expected[i] < current[j]) { ++different; ++i; }
+    else { ++different; ++j; }
+  }
+  different += (int)(expected.size() - i) + (int)(current.size() - j);
+  return {{"duplicate_atoms", duplicates}, {"atoms_mismatch", mismatch}, {"bonds_mismatch", different}};
 }
-inline Json check(const Json& data,const std::vector<Point>& coordinates,const std::string& mode) {
-  const std::vector<std::string> checks={"bad_bonds_backbone","bad_bonds_sidechain","bad_bonds_sulfur","within_residue_clashes",
-    "valence_exceeded","isolated_atoms","same_chain_residue_clashes","cross_chain_residue_clashes","duplicate_atoms","atoms_mismatch","bonds_mismatch"};
-  const std::map<std::string,std::vector<double>> presets={
-    {"no_violations",{0,0,0,0,0,0,0,0,0,0,0}},{"high_quality",{5,10,0,5,10,1,10,5,0,0,0}},
-    {"high_quality_per_residue",{.05,.1,0,.05,.1,.01,.1,.05,0,0,0}}};
-  if(mode!="no_filter" && !presets.count(mode)) throw std::runtime_error("Invalid --physicality preset: "+mode);
-  Json result=object();field(result,"status")=value("not_checked");field(result,"reason")={};field(result,"mode")=value(mode);field(result,"stats")=object();
-  if(mode=="no_filter") return result;
-  Protein p(data);if(p.idx.empty()) return result;
-  const auto* namesNode=data.get("names");
-  if(!namesNode || !namesNode->isArray() || coordinates.size()!=namesNode->a.size())
-    throw std::runtime_error("Physicality coordinates do not match the expected topology");
-  std::vector<Point> selected;for(int i:p.idx) selected.push_back(coordinates.at(i));
-  auto stats=geometry(p,selected);const auto graph=topology(p);stats.insert(graph.begin(),graph.end());
-  std::string reason=stats["non_finite_atoms"]?"non_finite_atoms":"";
-  if(reason.empty()) for(size_t i=0;i<checks.size();++i) {
-    double v=stats.at(checks[i]);if(mode=="high_quality_per_residue") v/=p.spans.size();
-    if(v>presets.at(mode)[i]) {reason=checks[i];break;}
+
+inline double distance2(const std::vector<Point>& c, int a, int b) {
+  const double dx = c[a][0] - c[b][0], dy = c[a][1] - c[b][1], dz = c[a][2] - c[b][2];
+  return dx * dx + dy * dy + dz * dz;
+}
+
+inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
+  int badBackbone = 0, badSidechain = 0, badSulfur = 0, withinClashes = 0, valenceExceeded = 0;
+  int isolatedAtoms = 0, sameChainClashes = 0, crossChainClashes = 0, nonFinite = 0;
+  auto makeStats = [&]() -> Stats {
+    return {{"bad_bonds_backbone", badBackbone}, {"bad_bonds_sidechain", badSidechain},
+            {"bad_bonds_sulfur", badSulfur}, {"within_residue_clashes", withinClashes},
+            {"valence_exceeded", valenceExceeded}, {"isolated_atoms", isolatedAtoms},
+            {"same_chain_residue_clashes", sameChainClashes},
+            {"cross_chain_residue_clashes", crossChainClashes}, {"non_finite_atoms", nonFinite}};
+  };
+  for (const auto& xyz : c)
+    if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) ++nonFinite;
+  if (nonFinite) return makeStats();
+
+  auto outside = [&](int a, int b, Window w) {
+    double d = std::sqrt(distance2(c, a, b));
+    return d < w.first || d > w.second;
+  };
+  const auto& refs = references();
+  std::vector<uint8_t> bad(p.spans.size(), 0);
+  std::vector<Pair> covered;
+  covered.reserve(p.bonds.size());
+  std::map<int, int> previous;
+  std::vector<std::pair<std::string_view, int>> by;
+  by.reserve(24);
+  auto findBy = [&](std::string_view name) -> int {
+    for (const auto& kv : by) if (kv.first == name) return kv.second;
+    return -1;
+  };
+  static constexpr std::array<std::tuple<std::string_view, std::string_view, Window>, 4> mainBonds = {{
+      {"N", "CA", {1.25, 1.70}}, {"CA", "C", {1.35, 1.70}}, {"C", "O", {0.95, 1.5}}, {"C", "OXT", {0.95, 1.5}}}};
+
+  for (size_t k = 0; k < p.spans.size(); ++k) {
+    auto [lo, hi] = p.spans[k];
+    int ch = p.chain[lo];
+    if (p.isLigand[k]) { previous.erase(ch); continue; }
+    by.clear();
+    for (int a = lo; a < hi; ++a) {
+      std::string_view nm = p.names[a];
+      bool found = false;
+      for (auto& kv : by) if (kv.first == nm) { kv.second = a; found = true; break; }
+      if (!found) by.push_back({nm, a});
+    }
+    const int si = p.stdIdx[k];
+    if (si >= 0) {
+      bad[k] = ((int)by.size() != hi - lo) ? 1 : 0;
+      for (const auto& name : refs[si].atoms)
+        if (!isBackboneAtom(name) && findBy(name) < 0) bad[k] = 1;
+    }
+    if (p.hasBackbone[k]) {
+      auto add = [&](int a, int b, Window w) { badBackbone += outside(a, b, w); covered.push_back(pair(a, b)); };
+      for (const auto& [na, nb, w] : mainBonds) {
+        int ia = findBy(na), ib = findBy(nb);
+        if (ia >= 0 && ib >= 0) add(ia, ib, w);
+      }
+      int iN = findBy("N"), iC = findBy("C");
+      auto pit = previous.find(ch);
+      if (pit != previous.end() && iN >= 0 && p.position[lo] == p.position[pit->second] + 1LL)
+        add(pit->second, iN, {1.05, 1.65});
+      if (iC >= 0) previous[ch] = iC;
+      else previous.erase(ch);
+    } else previous.erase(ch);
+    if (si < 0) continue;
+    for (const auto& [na, nb] : refs[si].side) {
+      int ia = findBy(na), ib = findBy(nb);
+      if (ia >= 0 && ib >= 0) {
+        if (!bad[k] && outside(ia, ib, window(p, ia, ib))) bad[k] = 1;
+        covered.push_back(pair(ia, ib));
+      }
+    }
+    for (size_t i = 0; !bad[k] && i < by.size(); ++i)
+      for (size_t j = i + 1; j < by.size(); ++j)
+        if (distance2(c, by[i].second, by[j].second) < 0.25) { bad[k] = 1; break; }
   }
-  field(result,"status")=value(reason.empty()?"passed":"rejected");if(!reason.empty()) field(result,"reason")=value(reason);
-  for(const auto& [k,v]:stats) field(field(result,"stats"),k)=number(v);
+
+  std::sort(covered.begin(), covered.end());
+  for (auto [a, b] : p.bonds) {
+    if (p.elements[a] == "S" && p.elements[b] == "S") badSulfur += outside(a, b, {1.8, 2.25});
+    if (p.isLigand[p.resOf[a]] || p.isLigand[p.resOf[b]] || std::binary_search(covered.begin(), covered.end(), Pair{a, b}))
+      continue;
+    if (outside(a, b, window(p, a, b))) bad[p.resOf[a]] = bad[p.resOf[b]] = 1;
+  }
+  for (size_t k = 0; k < p.spans.size(); ++k) if (!p.isLigand[k]) badSidechain += bad[k];
+
+  const int n = (int)c.size();
+  std::vector<int> bondOff(n + 1, 0);
+  for (auto [a, b] : p.bonds) ++bondOff[a + 1];
+  for (int i = 0; i < n; ++i) bondOff[i + 1] += bondOff[i];
+  std::vector<int> bondNbr(bondOff[n]);
+  {
+    std::vector<int> cur(bondOff.begin(), bondOff.begin() + n);
+    for (auto [a, b] : p.bonds) bondNbr[cur[a]++] = b;
+  }
+  auto isBonded = [&](int a, int b) {
+    for (int i = bondOff[a], e = bondOff[a + 1]; i < e; ++i) if (bondNbr[i] == b) return true;
+    return false;
+  };
+
+  std::vector<uint8_t> protein(n), eligible(n), cys(n);
+  std::vector<int> inferred(n, 0), neighbors(n, 0), partners(n, 0), cysAtoms;
+  for (int a = 0; a < n; ++a) {
+    const int r = p.resOf[a], si = p.stdIdx[r];
+    protein[a] = !p.isLigand[r];
+    eligible[a] = protein[a] && !isBackboneAtom(p.names[a]) && p.names[a] != "OXT" &&
+                  (si < 0 || refs[si].hasAtom(p.names[a]));
+    cys[a] = (p.labels[a] == "CYS" && p.names[a] == "SG" && p.elements[a] == "S") ? 1 : 0;
+    if (cys[a]) cysAtoms.push_back(a);
+  }
+
+  // Open-addressed cell list with intrusive linked lists (zero per-cell heap allocations).
+  struct Cell {
+    double x, y, z;
+    bool operator==(const Cell& o) const { return x == o.x && y == o.y && z == o.z; }
+  };
+  auto normZero = [](double v) { return v == 0.0 ? 0.0 : v; };
+  auto hashCell = [](const Cell& k) -> size_t {
+    uint64_t a, b, d;
+    std::memcpy(&a, &k.x, 8); std::memcpy(&b, &k.y, 8); std::memcpy(&d, &k.z, 8);
+    uint64_t h = a * 0x9e3779b97f4a7c15ULL ^ (b * 0xbf58476d1ce4e5b9ULL) ^ (d * 0x94d049bb133111ebULL);
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
+    return (size_t)h;
+  };
+  size_t cap = 16;
+  while (cap < (size_t)n * 4) cap <<= 1;
+  const size_t mask = cap - 1;
+  struct Slot { Cell key; int head = -1; uint8_t used = 0; };
+  std::vector<Slot> table(cap);
+  std::vector<Cell> atomCell(n);
+  std::vector<int> nextAtom(n, -1);
+  for (int a = 0; a < n; ++a) {
+    Cell cell{normZero(std::floor(c[a][0] / 2.25)), normZero(std::floor(c[a][1] / 2.25)),
+              normZero(std::floor(c[a][2] / 2.25))};
+    atomCell[a] = cell;
+    size_t s = hashCell(cell) & mask;
+    while (table[s].used && !(table[s].key == cell)) s = (s + 1) & mask;
+    if (!table[s].used) { table[s].key = cell; table[s].used = 1; }
+    nextAtom[a] = table[s].head;
+    table[s].head = a;
+  }
+  auto visitFrom = [&](int a, auto&& fn) {
+    const Cell& at = atomCell[a];
+    double xs[3], ys[3], zs[3];
+    int nx = 0, ny = 0, nz = 0;
+    for (int d = -1; d <= 1; ++d) {
+      double vx = normZero(at.x + d), vy = normZero(at.y + d), vz = normZero(at.z + d);
+      if (!nx || vx != xs[nx - 1]) xs[nx++] = vx;
+      if (!ny || vy != ys[ny - 1]) ys[ny++] = vy;
+      if (!nz || vz != zs[nz - 1]) zs[nz++] = vz;
+    }
+    for (int ix = 0; ix < nx; ++ix)
+      for (int iy = 0; iy < ny; ++iy)
+        for (int iz = 0; iz < nz; ++iz) {
+          Cell near{xs[ix], ys[iy], zs[iz]};
+          size_t s = hashCell(near) & mask;
+          while (table[s].used && !(table[s].key == near)) s = (s + 1) & mask;
+          if (!table[s].used) continue;
+          for (int b = table[s].head; b != -1; b = nextAtom[b])
+            if (b > a) { double d = distance2(c, a, b); if (d <= 2.25 * 2.25) fn(a, b, d); }
+        }
+  };
+
+  for (int a : cysAtoms) {
+    visitFrom(a, [&](int u, int v, double d) {
+      if (cys[v] && p.resOf[u] != p.resOf[v] && d >= 1.8 * 1.8) { ++partners[u]; ++partners[v]; }
+    });
+  }
+  for (int a = 0; a < n; ++a) {
+    visitFrom(a, [&](int u, int v, double d) {
+      const bool bond = isBonded(u, v), pp = protein[u] && protein[v];
+      if (pp && d < 1.0) ++withinClashes;
+      if (pp && d <= 1.9 * 1.9) { ++inferred[u]; ++inferred[v]; }
+      if (pp) {
+        const double maxNeighbor = bond ? std::max(2.0, window(p, u, v).second) : 2.0;
+        if (d <= maxNeighbor * maxNeighbor) { ++neighbors[u]; ++neighbors[v]; }
+      }
+      bool clash = d < 4.0;
+      if (clash && cys[u] && cys[v] && p.resOf[u] != p.resOf[v] && d >= 1.8 * 1.8 && partners[u] == 1 && partners[v] == 1)
+        clash = false;
+      if (p.resOf[u] != p.resOf[v] && !bond && clash) {
+        if (p.chain[u] == p.chain[v]) { if (eligible[u] && eligible[v]) ++sameChainClashes; }
+        else ++crossChainClashes;
+      }
+    });
+  }
+  for (int a = 0; a < n; ++a) {
+    valenceExceeded += inferred[a] > maxValence(p.elements[a]);
+    isolatedAtoms += protein[a] && neighbors[a] == 0;
+  }
+  return makeStats();
+}
+
+inline Json check(const Json& data, const std::vector<Point>& coordinates, const std::string& mode) {
+  static constexpr std::array<const char*, 11> checks = {
+      "bad_bonds_backbone", "bad_bonds_sidechain", "bad_bonds_sulfur", "within_residue_clashes",
+      "valence_exceeded", "isolated_atoms", "same_chain_residue_clashes", "cross_chain_residue_clashes",
+      "duplicate_atoms", "atoms_mismatch", "bonds_mismatch"};
+  static const std::map<std::string, std::array<double, 11>> presets = {
+      {"no_violations", {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+      {"high_quality", {5, 10, 0, 5, 10, 1, 10, 5, 0, 0, 0}},
+      {"high_quality_per_residue", {.05, .1, 0, .05, .1, .01, .1, .05, 0, 0, 0}}};
+  if (mode != "no_filter" && !presets.count(mode)) throw std::runtime_error("Invalid --physicality preset: " + mode);
+  Json result = object();
+  field(result, "status") = value("not_checked");
+  field(result, "reason") = {};
+  field(result, "mode") = value(mode);
+  field(result, "stats") = object();
+  if (mode == "no_filter") return result;
+  Protein p(data);
+  if (p.idx.empty()) return result;
+  const auto* namesNode = data.get("names");
+  if (!namesNode || !namesNode->isArray() || coordinates.size() != namesNode->a.size())
+    throw std::runtime_error("Physicality coordinates do not match the expected topology");
+  std::vector<Point> selected;
+  selected.reserve(p.idx.size());
+  for (int i : p.idx) selected.push_back(coordinates.at(i));
+  auto stats = geometry(p, selected);
+  const auto graph = topology(p);
+  stats.insert(graph.begin(), graph.end());
+  std::string reason = stats["non_finite_atoms"] ? "non_finite_atoms" : "";
+  if (reason.empty()) {
+    const auto& limits = presets.at(mode);
+    for (size_t i = 0; i < checks.size(); ++i) {
+      double v = stats.at(checks[i]);
+      if (mode == "high_quality_per_residue") v /= p.spans.size();
+      if (v > limits[i]) { reason = checks[i]; break; }
+    }
+  }
+  field(result, "status") = value(reason.empty() ? "passed" : "rejected");
+  if (!reason.empty()) field(result, "reason") = value(reason);
+  for (const auto& [k, v] : stats) field(field(result, "stats"), k) = number(v);
   return result;
 }
-} // namespace lf::bioemu2::physicality
+
+}  // namespace lf::bioemu2::physicality
