@@ -237,6 +237,9 @@ FOLD
                            pass, frame-SSSS.pdb every diffusion step
   --save-distogram         <stem>_distogram.npy, the distogram head's probabilities
   --save-embeddings        the trunk's single and pair representations beside the fold
+  --save-interchain-embeddings, --save-interchain-distogram
+                           the pair representation and the distogram between chains only, a file a chain pair:
+                           <stem>_pair_embeddings_<A>-<B>.npy (A-B and B-A) and <stem>_distogram_<A>-<B>.npy
   --embeddings-only        write the trunk's single and pair representations and stop (no diffusion)
   --load-pair-embedding=<npy>    skip the trunk and decode this pair representation (with --load-single-embedding)
   --load-single-embedding=<npy>  the trunk's single representation paired with --load-pair-embedding
@@ -732,7 +735,8 @@ static const PortSpec& portSpec(const std::string& port) {
       here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
        "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "native-sampler", "msa-draw", "recycle-tolerance",
        "save-embeddings", "embeddings-only", "pair-precision", "load-pair-embedding", "load-single-embedding",
-       "save-distogram", "chai-second-order", "frames", "affinity", "fast-affinity", "confidence"}),
+       "save-distogram", "save-interchain-embeddings", "save-interchain-distogram", "chai-second-order", "frames",
+       "affinity", "fast-affinity", "confidence"}),
       {}, false, featuriseAf3Into};
   // (an AF2 --seed is the featuriser's: it draws the alignment and writes the dropout seed into the input, as a cold fold)
   static const PortSpec AF2 = {"af2", here({"recycles", "tolerance", "use-dropout", "raw-confidences", "relax", "save-distogram",
