@@ -141,16 +141,17 @@ struct ConstraintTokens {
   std::vector<std::string> chains, chainKinds;    // the polymer chains' sequences and kinds
   std::vector<std::vector<int>> atomSlots;        // each token's real atoms, as dense slots (boltz2ForcePairs)
 };
-template <class Batch> inline ConstraintTokens constraintTokens(const Batch& batch) {
+template <class Batch> inline ConstraintTokens constraintTokens(const Batch& batch, bool everyAtom = false) {
   ConstraintTokens t;
   t.tokens = batch.tokens; t.polymerChains = (int)batch.chains.size();
   t.chains = batch.chains; t.chainKinds = batch.chainKinds; t.residue = batch.residueIndex;
   t.asym.assign(t.tokens, -1);
-  t.atomSlots.assign(t.tokens, {});
+  if (everyAtom) t.atomSlots.assign(t.tokens, {});       // (for a forced contact alone)
   for (int i = 0; i < t.tokens; ++i) {
     for (int slot = 0; slot < batch.dense; ++slot) {
       if (batch.refMask[(size_t)i * batch.dense + slot] == 0) continue;
       if (t.asym[i] < 0) t.asym[i] = batch.asymId[i] - 1;
+      if (!everyAtom) break;
       // (every real atom, as genuine Boltz-2's constraint features take a token's atom_idx .. atom_idx + atom_num)
       t.atomSlots[i].push_back(i * batch.dense + slot);
     }
