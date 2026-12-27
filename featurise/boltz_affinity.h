@@ -14,6 +14,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -49,6 +50,8 @@ inline std::string atomNameAt(const Batch& b, size_t flat) {
 // AffinityCropper.crop: the tokens kept, ascending
 inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<float>& coords, int binderAsym) {
   const int T = b.tokens, D = b.dense;
+  if (T < 0 || D < 0)
+    throw std::runtime_error("boltzAffinityCrop: negative batch dimensions");
   if (coords.size() != (size_t)T * D * 3)
     throw std::runtime_error("--affinity-coords holds " + std::to_string(coords.size()) + " floats where " +
                              std::to_string(T) + " tokens x " + std::to_string(D) + " atoms x 3 want " + std::to_string((size_t)T * D * 3));
@@ -97,7 +100,7 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
   std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return dist[x] < dist[y]; });
   const int NEIGHBOURHOOD = 10, MAX_TOKENS = 256, MAX_ATOMS = 2048, MAX_PROTEIN = 200;
   std::set<int> cropped, croppedProtein;
-  long totalAtoms = 0;
+  int64_t totalAtoms = 0;
   for (int idx : order) {
     std::vector<int> chain;
     for (int t = 0; t < T; ++t) if (asym[t] == asym[idx]) chain.push_back(t);
@@ -105,14 +108,17 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
     if ((int)chain.size() <= NEIGHBOURHOOD) take = chain;
     else {
       // the query token's residue, then its neighbours one residue each side at a time, inside +-10 residues
-      const int r = b.residueIndex[idx];
-      auto window = [&](int lo, int hi) {
+      const int64_t r = b.residueIndex[idx];
+      auto window = [&](int64_t lo, int64_t hi) {
         std::vector<int> w;
-        for (int t : chain) if (b.residueIndex[t] >= lo && b.residueIndex[t] <= hi) w.push_back(t);
+        for (int t : chain) {
+          const int64_t ri = b.residueIndex[t];
+          if (ri >= lo && ri <= hi) w.push_back(t);
+        }
         return w;
       };
       take = window(r, r);
-      for (int lo = r, hi = r; (int)take.size() < NEIGHBOURHOOD;) {
+      for (int64_t lo = r, hi = r; (int)take.size() < NEIGHBOURHOOD;) {
         if (r - lo >= NEIGHBOURHOOD)   // (Boltz's loop would never end here: refused rather than hung)
           throw std::runtime_error("the affinity crop finds fewer than 10 tokens within 10 residues of token " + std::to_string(idx));
         --lo; ++hi;
@@ -120,7 +126,7 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
       }
     }
     std::vector<int> fresh;
-    long freshAtoms = 0;
+    int64_t freshAtoms = 0;
     for (int t : take) if (!cropped.count(t)) { fresh.push_back(t); freshAtoms += atoms[t]; }
     std::set<int> protein = croppedProtein;
     for (int t : fresh) if (!b.isLigand[t]) protein.insert(t);
@@ -143,8 +149,12 @@ inline void cropBatch(Batch& b, const std::vector<int>& keep, bool paddedKeys, b
   for (auto* v : {&b.contactConditioning, &b.contactThreshold, &b.tokenDistanceRestraint, &b.tokenPairPocketRestraint, &b.contactState})
     if (!v->empty()) throw std::runtime_error("cropBatch runs before the constraints are built");
   if (!b.msaSource.empty() || !b.msaPaired.empty()) throw std::runtime_error("cropBatch runs before a family's MSA rows are built");
+  if (T < 0 || D < 0) throw std::runtime_error("cropBatch: negative batch dimensions");
   std::vector<int> newOf(T, -1);
-  for (int i = 0; i < N; ++i) newOf[keep[i]] = i;
+  for (int i = 0; i < N; ++i) {
+    if (keep[i] < 0 || keep[i] >= T) throw std::runtime_error("cropBatch: keep index out of range");
+    newOf[keep[i]] = i;
+  }
   auto perToken = [&](auto& v, size_t width) {
     if (v.empty()) return;
     if (v.size() != (size_t)T * width) throw std::runtime_error("cropBatch: a field of " + std::to_string(v.size()) + " values");
@@ -154,21 +164,29 @@ inline void cropBatch(Batch& b, const std::vector<int>& keep, bool paddedKeys, b
   };
   auto plane = [&](std::vector<float>& v) {
     if (v.empty()) return;
+    if (v.size() != (size_t)T * (size_t)T) throw std::runtime_error("cropBatch: a plane field of " + std::to_string(v.size()) + " values");
     std::vector<float> out((size_t)N * N);
     for (int i = 0; i < N; ++i) for (int j = 0; j < N; ++j) out[(size_t)i * N + j] = v[(size_t)keep[i] * T + keep[j]];
     v = std::move(out);
   };
   auto columns = [&](auto& v) {
     if (v.empty()) return;
-    const size_t rows = v.size() / T;
+    if (T == 0 || v.size() % (size_t)T != 0) throw std::runtime_error("cropBatch: a column field of " + std::to_string(v.size()) + " values");
+    const size_t rows = v.size() / (size_t)T;
     std::remove_reference_t<decltype(v)> out(rows * N);
     for (size_t r = 0; r < rows; ++r) for (int i = 0; i < N; ++i) out[r * N + i] = v[r * T + keep[i]];
     v = std::move(out);
   };
   // the gathers' inputs, read before the per-atom fields move: the atoms in order and each token's pseudo-beta slot
+  if ((b.atomCount > 0 || !b.chiralKeys.empty()) && D == 0)
+    throw std::runtime_error("cropBatch: dense width is zero");
+  if (b.atomCount < 0 || (size_t)b.atomCount > b.tokenAtomsToQueries.indices.size())
+    throw std::runtime_error("cropBatch: atom count exceeds query index table");
   std::vector<int> realAtoms, pbSlot(N, -1);
   for (int q = 0; q < b.atomCount; ++q) {
-    const int flat = b.tokenAtomsToQueries.indices[q], t = flat / D;
+    const int flat = b.tokenAtomsToQueries.indices[q];
+    if (flat < 0 || flat / D >= T) throw std::runtime_error("cropBatch: atom index out of range");
+    const int t = flat / D;
     if (newOf[t] >= 0) realAtoms.push_back(newOf[t] * D + flat % D);
   }
   for (int i = 0; i < N; ++i)
@@ -201,7 +219,9 @@ inline void cropBatch(Batch& b, const std::vector<int>& keep, bool paddedKeys, b
     for (size_t at = 0; at + 3 < b.chiralKeys.size(); at += 4) {
       int moved[4]; bool inside = true;
       for (int k = 0; k < 4; ++k) {
-        const int flat = b.chiralKeys[at + k], t = newOf[flat / D];
+        const int flat = b.chiralKeys[at + k];
+        if (flat < 0 || flat / D >= T) throw std::runtime_error("cropBatch: chiral key out of range");
+        const int t = newOf[flat / D];
         inside = inside && t >= 0; moved[k] = t * D + flat % D;
       }
       if (inside) keys.insert(keys.end(), moved, moved + 4);
@@ -216,10 +236,14 @@ inline std::vector<float> readAffinityCoords(const std::string& path) {
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f) throw std::runtime_error("cannot read --affinity-coords " + path);
   const std::streamsize bytes = f.tellg();
-  if (bytes % 4) throw std::runtime_error(path + " is not float32");
+  if (bytes < 0) throw std::runtime_error("cannot size --affinity-coords " + path);
+  if (bytes % 4 != 0) throw std::runtime_error(path + " is not float32");
   std::vector<float> v((size_t)bytes / 4);
-  f.seekg(0);
-  f.read(reinterpret_cast<char*>(v.data()), bytes);
+  if (bytes > 0) {
+    f.seekg(0);
+    if (!f.read(reinterpret_cast<char*>(v.data()), bytes) || f.gcount() != bytes)
+      throw std::runtime_error("cannot read --affinity-coords " + path);
+  }
   return v;
 }
 
