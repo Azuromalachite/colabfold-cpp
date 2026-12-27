@@ -18,6 +18,7 @@
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -34,7 +35,11 @@ inline std::vector<ScoreAtom> scoreAtoms(const std::string& dataDir) {
     out = pdbAtoms(tf, nullptr);
     const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"); int dense = (int)M.meta("batch.dense");
     const int *residue = M.i("batch.residueOfToken"), *isDna = M.i("batch.isDna"), *isRna = M.i("batch.isRna");
+    const int tokens = (int)M.meta("batch.tokens");
+    if (tokens <= 0 || dense <= 0) throw std::runtime_error("template.pdb needs a positive number of atom slots");
+    const size_t slots = (size_t)tokens * dense;
     for (auto& a : out) {
+      if (a.slot >= slots) throw std::runtime_error("template.pdb slot " + std::to_string(a.slot) + " is outside the batch");
       int token = a.slot / dense;
       a.chain = chainLabel(asym[token]);
       a.molecule = residue[token] < 0 ? 4 : isDna[token] ? 2 : isRna[token] ? 3 : 1;   // (a one-token free amino acid is not isLigand)
