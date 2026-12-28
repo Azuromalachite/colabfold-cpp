@@ -660,6 +660,7 @@ LGX C4 SI1 SING N N
     Graph gFast(F);
     ref::RefGraph gRef(F);
     check(gFast.bonds == gRef.bonds, "Graph.bonds");
+    check(Graph::bondsOnly(F) == gRef.bonds, "physicality metadata bonds");
     check(gFast.bondSet == gRef.bondSet, "Graph.bondSet");
     check(gFast.labels == gRef.labels, "Graph.labels");
     check(gFast.residue == gRef.residue, "Graph.residue");
@@ -863,6 +864,10 @@ void runBench() {
     // Warm up static tables once
     (void)steeringTables(F, st, nullptr);
     char label[64];
+    std::snprintf(label, sizeof(label), "metadata bonds L=%d", L);
+    abba(label, L <= 1000 ? 6 : 3,
+         [&] { return (double)Graph(F).bonds.size(); },
+         [&] { return (double)Graph::bondsOnly(F).size(); });
     std::snprintf(label, sizeof(label), "steeringTables L=%d (%d atoms)", L, F.atoms);
     abba(label, L <= 1000 ? 6 : 3,
          [&] { return (double)ref::steeringTables(F, st, nullptr).ints["bond_index"].size(); },

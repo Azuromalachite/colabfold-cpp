@@ -109,15 +109,16 @@ struct Graph {
   std::vector<std::array<int, 3>> angles;
   std::set<std::pair<int, int>> peptideEdges;
 
-  explicit Graph(const Features& F, bool populateSets = true) {
+ private:
+  using Pairs = std::vector<std::pair<int, int>>;
+  static Pairs buildBonds(const Features& F, const Pairs& residues) {
     const auto& names = F.names;
     if (names.size() > INT32_MAX || F.residueIdx.size() != names.size())
       throw std::runtime_error("BioEmu2: invalid atom index count");
     const int n = (int)names.size();
-    std::vector<std::pair<int, int>> rawBonds;
+    Pairs rawBonds;
     rawBonds.reserve((size_t)n + F.bondIndex.size() + 32);
     auto add = [&](int a, int b) { rawBonds.emplace_back(std::min(a, b), std::max(a, b)); };
-    auto residues = residueSpans(F.residueIdx);
     // Only the CCD atom names repeat. Resolve them against each residue's actual atoms.
     for (auto [lo, hi] : residues) {
       const auto* sb = detail::standardBondsOf(F.labels[lo]);
@@ -169,7 +170,19 @@ struct Graph {
     }
     std::sort(rawBonds.begin(), rawBonds.end());              // orders as the JavaScript's sort does (matching std::map)
     rawBonds.erase(std::unique(rawBonds.begin(), rawBonds.end()), rawBonds.end());
-    bonds = std::move(rawBonds);
+    return rawBonds;
+  }
+
+ public:
+  // Physicality metadata serializes only the sorted endpoints.
+  static Pairs bondsOnly(const Features& F) {
+    return buildBonds(F, residueSpans(F.residueIdx));
+  }
+  explicit Graph(const Features& F, bool populateSets = true) {
+    const auto residues = residueSpans(F.residueIdx);
+    bonds = buildBonds(F, residues);
+    const auto& names = F.names;
+    const int n = (int)names.size();
     if (populateSets) {
       for (const auto& e : bonds) bondSet.emplace_hint(bondSet.end(), e);
       labels.resize(n);

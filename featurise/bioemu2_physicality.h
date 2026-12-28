@@ -96,7 +96,7 @@ template <class Numbering> inline Json metadata(const Features& f, const Job& jo
   positions.reserve(f.atomKeys.size());
   for (size_t i = 0; i < f.atomKeys.size(); ++i) positions.push_back(modelPosition(f, i));
   if (positions != f.residueIdx) field(out, "modelResidueIdx") = list(positions);
-  field(out, "bonds") = pairs(Graph(f).bonds);
+  field(out, "bonds") = pairs(Graph::bondsOnly(f));
   Json keys = array();
   keys.a.reserve(f.atomKeys.size());
   std::map<std::tuple<std::string, int, std::string>, int> index;
