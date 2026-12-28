@@ -600,7 +600,14 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
           item.part.sharedText = it->second.first;
           item.part.hasChain = !chainId.empty();
           item.part.chain = chainId;
-          try { item.part.queryChain = templateQueryChain(target); }
+          try {
+            item.part.queryChain = templateQueryChain(target);
+            // (a template aimed at a nucleic chain folded, exit 0: its protein letters were aligned to bases, A, C, G
+            //  and T matching as Ala, Cys, Gly and Thr. A job's is refused in templateProblem, whose words these are)
+            if (item.part.queryChain < (int)batch.chainKinds.size()
+                && batch.chainKinds[(size_t)item.part.queryChain] != "protein")
+              throw std::runtime_error("--template=" + part + ": Only a protein chain can take a template");
+          }
           catch (...) { item.err = std::current_exception(); }
           item.part.label = path + " chain " + (item.part.hasChain ? chainId : "undefined");
         }
