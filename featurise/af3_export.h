@@ -1523,6 +1523,7 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
 
   std::vector<float> second;
   size_t bounded = 0, smiles = 0, skipped = 0, metals = 0;
+  size_t classes[4] = {};  // bit 0 bond, bit 1 angle. A three-membered ring sets both.
   for (const auto& span : batch.ligandSpans) {
     if (span.smiles || span.code.empty()) { ++smiles; continue; }
     if (span.count < 2) continue;
@@ -1563,6 +1564,7 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
         index.push_back((float)slot[i]); second.push_back((float)slot[j]);
         lower.push_back((float)cb.lower[i][j]); upperBound.push_back((float)cb.upper[i][j]);
         isBond.push_back(bond ? 1.f : 0.f); isAngle.push_back(angle ? 1.f : 0.f);
+        ++classes[(bond ? 1 : 0) | (angle ? 2 : 0)];
       }
     ++bounded;
   }
@@ -1570,8 +1572,9 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
   size_t modified = 0;
   for (const auto& span : batch.modifiedSpans) if (!span.standard) ++modified;
   if (bounded || smiles || skipped || metals || modified)
-    std::printf("pairwise distances %zu pairs in %zu spans, omitted %zu SMILES/unnamed, %zu unmatched, "
-                "%zu metal, %zu modified residue(s)\n", lower.size(), bounded, smiles, skipped, metals, modified);
+    std::printf("pairwise distances %zu pairs in %zu spans (%zu bond only, %zu angle only, %zu both, %zu clash), "
+                "omitted %zu SMILES/unnamed, %zu unmatched, %zu metal, %zu modified residue(s)\n",
+                lower.size(), bounded, classes[1], classes[2], classes[3], classes[0], smiles, skipped, metals, modified);
 #else
   (void)batch; (void)components;
 #endif
