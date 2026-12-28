@@ -1313,6 +1313,88 @@ inline void chiralGuidance(const std::vector<int>& chiralKeys, const std::vector
 #endif
 }
 
+// The stereo double bonds the two models hold cis or trans, with the geometry their reference
+// conformer takes. boltz/model/potentials/potentials.py StereoBondPotential and
+// protenix/tfg/potentials.py's of the same name: a flat bottom on |phi|, held in
+// [pi - buffer, +inf) where the reference is trans and (-inf, buffer] where it is cis, k = 1.
+// Both models use 0.52360 rad - they agree here, as they did on the inter-chain bond and did not
+// on chirality (0.52360 against 0.34906).
+//
+// A ligand span and a modified span carry their own atom-level bonds, so the quadruple is found
+// there: a double bond j=k, a substituent i on j and l on k, by lowest index so the choice is
+// deterministic. The bond must be a BRIDGE - removing it separates j from k - which leaves out
+// ring and aromatic double bonds, whose geometry is planarity rather than cis or trans.
+//
+// Boltz takes its bonds from RDKit's stereo perception; this measures the reference conformer.
+// Equivalent - keep the reference geometry - rather than the same table.
+inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::vector<float>& orient) {
+  index.clear(); orient.clear();
+#if LF_PHYS_GUIDE
+  const int dense = batch.dense;
+  if (dense <= 0 || batch.refPos.empty()) return;
+  auto at = [&](int slot, int c) { return (double)batch.refPos[(size_t)slot * 3 + (size_t)c]; };
+  auto absPhi = [&](int a, int b2, int c2, int d) {
+    double rij[3], rkj[3], rkl[3];
+    for (int c = 0; c < 3; ++c) {
+      rij[c] = at(a, c) - at(b2, c); rkj[c] = at(c2, c) - at(b2, c); rkl[c] = at(c2, c) - at(d, c);
+    }
+    auto cross = [](const double* u, const double* v, double* o) {
+      o[0] = u[1] * v[2] - u[2] * v[1]; o[1] = u[2] * v[0] - u[0] * v[2]; o[2] = u[0] * v[1] - u[1] * v[0];
+    };
+    auto dot = [](const double* u, const double* v) { return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]; };
+    double nijk[3], njkl[3];
+    cross(rij, rkj, nijk); cross(rkj, rkl, njkl);
+    const double na = std::sqrt(dot(nijk, nijk)), nb = std::sqrt(dot(njkl, njkl));
+    if (!(na > 0) || !(nb > 0)) return -1.0;
+    double cosine = dot(nijk, njkl) / (na * nb);
+    cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
+    return std::acos(cosine);                       // (|phi|: AbsDihedralPotential's variable)
+  };
+
+  // one span's double bonds, its atoms living at tokens [from, from + count), an atom a token
+  auto spanBonds = [&](int from, int count, const std::vector<CompBond>& bonds) {
+    std::vector<std::vector<int>> nb((size_t)count);
+    for (const auto& b : bonds) {
+      if (b.from < 0 || b.to < 0 || b.from >= count || b.to >= count) continue;
+      nb[(size_t)b.from].push_back(b.to); nb[(size_t)b.to].push_back(b.from);
+    }
+    for (const auto& b : bonds) {
+      if (b.order != 2 || b.from < 0 || b.to < 0 || b.from >= count || b.to >= count) continue;
+      const int j = b.from, k = b.to;
+      // a bridge: without this bond, is k still reachable from j? if so it is a ring bond
+      std::vector<char> seen((size_t)count, 0);
+      std::vector<int> stack{j};
+      seen[(size_t)j] = 1;
+      bool ring = false;
+      while (!stack.empty() && !ring) {
+        const int cur = stack.back(); stack.pop_back();
+        for (int n : nb[(size_t)cur]) {
+          if ((cur == j && n == k) || (cur == k && n == j)) continue;   // (not across the bond itself)
+          if (n == k) { ring = true; break; }
+          if (!seen[(size_t)n]) { seen[(size_t)n] = 1; stack.push_back(n); }
+        }
+      }
+      if (ring) continue;
+      int i = -1, l = -1;
+      for (int n : nb[(size_t)j]) if (n != k && (i < 0 || n < i)) i = n;
+      for (int n : nb[(size_t)k]) if (n != j && (l < 0 || n < l)) l = n;
+      if (i < 0 || l < 0) continue;                 // (a terminal double bond names no geometry)
+      const int si = (from + i) * dense, sj = (from + j) * dense, sk = (from + k) * dense, sl = (from + l) * dense;
+      if ((size_t)(sl * 3 + 2) >= batch.refPos.size()) continue;
+      const double phi = absPhi(si, sj, sk, sl);
+      if (phi < 0) continue;
+      index.push_back((float)si); index.push_back((float)sj);
+      index.push_back((float)sk); index.push_back((float)sl);
+      orient.push_back(phi > 1.5707963267948966 ? 1.f : 0.f);   // (trans above a right angle)
+    }
+  };
+  for (const auto& sp : batch.ligandSpans) spanBonds(sp.from, sp.count, sp.bonds);
+  for (const auto& sp : batch.modifiedSpans) if (!sp.oneToken) spanBonds(sp.from, sp.count, sp.bonds);
+#else
+  (void)batch; (void)index; (void)orient;
+#endif
+}
+
 inline Af3Export exportAf3(const Args& args) {
   Af3Export out;
   Entries& E = out.entries;
@@ -2580,6 +2662,7 @@ inline Af3Export exportAf3(const Args& args) {
       interchainBondPairs(constraintTokens(batch), batch.refAtomNameChars, batch.dense, request.bonds,
                           batch.connectedPairs);
     chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
+    stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient);
   }
 #endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
