@@ -500,6 +500,10 @@ int testSummariesParity(const fs::path& dir) {
     if (injectNan && n >= 2) {
       logits[0 * 64 + 7] = std::numeric_limits<float>::quiet_NaN();
       logits[(n * n - 1) * 64 + 3] = std::numeric_limits<float>::infinity();
+      if (n >= 3) {
+        logits[(n + 1) * 64 + 5] = -std::numeric_limits<float>::infinity();
+        std::fill_n(logits.data() + (2 * n) * 64, 64, -std::numeric_limits<float>::infinity());
+      }
     }
     for (const std::string& b : {baseRef, baseOpt}) {
       writeFile(b + "_model_raw_confidences.json", raw);
@@ -520,6 +524,12 @@ int testSummariesParity(const fs::path& dir) {
   runAf2Case("af2_4chain", {"A", "B", "C", "D"}, {7, 5, 11, 9}, 0, false, false);
   runAf2Case("af2_nan", {"A", "B"}, {9, 7}, 0, true, false);
   runAf2Case("af2_dup", {"A", "B"}, {7, 5}, 0, false, true);
+  // Pair lengths 127/128/129 exercise both reduction paths and both mask orders.
+  runAf2Case("af2_pair_bounds", {"A", "B", "C"}, {63, 64, 65}, 0, false, false);
+  runAf2Case("af2_short_chains", {"A", "B", "C", "D"}, {1, 7, 8, 9}, 0, true, false);
+  runAf2Case("af2_first_nan", {"A", "B"}, {1, 9}, 0, true, false);
+  runAf2Case("af2_all_nan", {"A", "B"}, {1, 1}, 0, true, false);
+  runAf2Case("af2_one", {"A"}, {1}, 2, false, false);
 
   const std::string base = (dir / "af2_short").string();
   auto expectFailure = [&](int residues, const char* reason) {

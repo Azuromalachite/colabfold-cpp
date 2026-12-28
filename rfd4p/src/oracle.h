@@ -1141,6 +1141,38 @@ inline Prepared prepareAf2(const Array& full, const Spec& spec, const std::strin
 inline double npRound4(double v) { return std::nearbyint(v * 10000.0) / 10000.0; }
 inline double npRound4f(float v) { return (double)(std::nearbyintf(v * 10000.0f) / 10000.0f); }
 
+namespace detail {
+struct TmBins {
+  double tmPerBin[64];
+
+  explicit TmBins(size_t m) {
+    const int clipped = std::max((int)m, 19);
+    const double d0 = 1.24 * std::pow((double)(clipped - 15), 1.0 / 3) - 1.8;
+    for (int k = 0; k < 64; ++k) {
+      const float c = k < 63 ? 0.25f + 0.5f * (float)k : 31.75f;   // `_calculate_bin_centers` of linspace(0, 31, 63)
+      tmPerBin[k] = 1.0 / (1 + (double)(c * c) / (d0 * d0));
+    }
+  }
+
+  double term(const float* x) const {
+    float top = x[0];
+    for (int k = 1; k < 64; ++k) top = std::max(top, x[k]);
+    float e[64];
+    for (int k = 0; k < 64; ++k) e[k] = std::exp(x[k] - top);
+    const float sum = detail::sum64(e);
+    double t[64];
+    for (int k = 0; k < 64; ++k) t[k] = (double)(e[k] / sum) * tmPerBin[k];
+    return detail::sum64(t);
+  }
+};
+
+inline bool finiteLogits64(const float* x) {
+  uint32_t nonFin = 0;
+  for (int k = 0; k < 64; ++k) { uint32_t u; std::memcpy(&u, x + k, 4); nonFin |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u); }
+  return !nonFin;
+}
+}  // namespace detail
+
 /**
  * DeepMind's `confidence.predicted_tm_score` over the residues `idx` of an `n x n x 64` PAE logit
  * array, as numpy computes it: the softmax in float32, the TM terms and their weighting in float64,
@@ -1149,13 +1181,7 @@ inline double npRound4f(float v) { return (double)(std::nearbyintf(v * 10000.0f)
 inline double predictedTmScore(const std::vector<float>& logits, size_t n, const std::vector<int>& idx,
                                const std::vector<int>* asym) {
   const size_t m = idx.size();
-  const int clipped = std::max((int)m, 19);
-  const double d0 = 1.24 * std::pow((double)(clipped - 15), 1.0 / 3) - 1.8;
-  double tmPerBin[64];
-  for (int k = 0; k < 64; ++k) {
-    const float c = k < 63 ? 0.25f + 0.5f * (float)k : 31.75f;   // `_calculate_bin_centers` of linspace(0, 31, 63)
-    tmPerBin[k] = 1.0 / (1 + (double)(c * c) / (d0 * d0));
-  }
+  const detail::TmBins bins(m);
   if (m == 0) return 0.0;
   std::unordered_map<int, size_t> freq;
   if (asym) for (size_t c = 0; c < m; ++c) ++freq[(*asym)[c]];
@@ -1168,19 +1194,8 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
     for (size_t c = 0; c < m; ++c) {
       const bool pair = !asym || ar != (*asym)[c];
       const float* x = &logits[(rowBase + (size_t)idx[c]) * 64];
-      if (!pair) {
-        uint32_t nonFin = 0;
-        for (int k = 0; k < 64; ++k) { uint32_t u; std::memcpy(&u, x + k, 4); nonFin |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u); }
-        if (!nonFin) { weighted[c] = 0.0; continue; }
-      }
-      float top = x[0];
-      for (int k = 1; k < 64; ++k) top = std::max(top, x[k]);
-      float e[64];
-      for (int k = 0; k < 64; ++k) e[k] = std::exp(x[k] - top);
-      const float sum = detail::sum64(e);
-      double t[64];
-      for (int k = 0; k < 64; ++k) t[k] = (double)(e[k] / sum) * tmPerBin[k];
-      const double term = detail::sum64(t) * (pair ? 1.0 : 0.0);
+      if (!pair && detail::finiteLogits64(x)) { weighted[c] = 0.0; continue; }
+      const double term = bins.term(x) * (pair ? 1.0 : 0.0);
       weighted[c] = term * (pair ? normed : 0.0);
     }
     const double score = pairwiseSum(weighted.data(), m);
@@ -1189,6 +1204,59 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
   }
   return ans;
 }
+
+namespace detail {
+// Read the unpadded logits in residue order. The two chains of each interface
+// contribute columns in ascending chain order, including the masked zeros.
+// Moving those zeros changes the grouping of the pairwise reduction.
+inline void readChainTm(const std::string& path, size_t n, const std::vector<int>& lengths,
+                        const std::vector<size_t>& off, Summary& s) {
+  const size_t nc = lengths.size();
+  auto file = openInput(path, n * n * 64 * sizeof(float));
+  std::vector<float> row(n * 64);
+  std::vector<double> weighted(n), norm(nc);
+  std::vector<size_t> special;
+  std::vector<TmBins> bins;
+  bins.reserve(nc);
+  s.pairIptm.assign(nc, std::vector<double>(nc));
+  for (size_t b = 0; b < nc; ++b) norm[b] = 1.0 / (1e-8 + (double)lengths[b]);
+  for (size_t a = 0; a < nc; ++a) {
+    const size_t lenA = (size_t)lengths[a];
+    bins.clear();
+    for (size_t b = 0; b < nc; ++b) bins.emplace_back((a == b ? 0 : lenA) + (size_t)lengths[b]);
+    for (size_t i = 0; i < lenA; ++i) {
+      if (std::fread(row.data(), sizeof(float), row.size(), file.get()) != row.size()) refuse("cannot read " + path);
+      const float* self = row.data() + off[a] * 64;
+      special.clear();
+      if (nc > 1) for (size_t c = 0; c < lenA; ++c)
+        if (!finiteLogits64(self + c * 64)) special.push_back(c);
+      for (size_t b = 0; b < nc; ++b) {
+        const size_t lenB = (size_t)lengths[b], m = a == b ? lenA : lenA + lenB;
+        if (a != b) {
+          double* masked = weighted.data() + (a < b ? 0 : lenB);
+          std::fill_n(masked, lenA, 0.0);
+          // A masked softmax with nonfinite inputs may still carry a NaN.
+          for (size_t c : special) masked[c] = (bins[b].term(self + c * 64) * 0.0) * 0.0;
+        }
+        double* active = weighted.data() + (a < b ? lenA : 0);
+        const float* x = row.data() + off[b] * 64;
+        for (size_t c = 0; c < lenB; ++c) active[c] = bins[b].term(x + c * 64) * norm[b];
+        const double score = pairwiseSum(weighted.data(), m);
+        double& best = s.pairIptm[std::min(a, b)][std::max(a, b)];
+        // The first row wins ties and is retained if every row is NaN.
+        if ((i == 0 && a <= b) || score > best || (std::isnan(best) && score > -1.0)) best = score;
+      }
+    }
+  }
+  for (size_t a = 0; a < nc; ++a) {
+    s.chainPtm.push_back(npRound4(s.pairIptm[a][a]));
+    for (size_t b = a; b < nc; ++b) {
+      const double value = npRound4f((float)s.pairIptm[a][b]);
+      s.pairIptm[a][b] = s.pairIptm[b][a] = value;
+    }
+  }
+}
+}  // namespace detail
 
 /**
  * `_chain_summary`: our AF2's raw confidences (`--raw-confidences`: per-residue pLDDT, the PAE, pTM
@@ -1231,26 +1299,15 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
     total += (size_t)lengths[c];
   }
   if (total != n) refuse("AF2 folded " + std::to_string(n) + " residues of the job's " + std::to_string(total));
-  std::vector<float> logits;
-  {
-    const std::string path = base + "_model_pae_logits.f32";
-    const size_t count = n * n * 64;
-    auto file = detail::openInput(path, count * sizeof(float));
-    logits.resize(count);
-    if (std::fread(logits.data(), sizeof(float), count, file.get()) != count) refuse("cannot read " + path);
-  }
   Summary s;
   s.chains = chains;
   const size_t nc = chains.size();
+  detail::readChainTm(base + "_model_pae_logits.f32", n, lengths, chainOff, s);
   s.pairPae.assign(nc, std::vector<double>(nc));
   s.pairPaeMin.assign(nc, std::vector<double>(nc));
-  s.pairIptm.assign(nc, std::vector<double>(nc));
-  std::vector<float> pairIptm32(nc * nc, 0.f);   // `chain_pair_iptm` is a float32 array
   std::vector<float> block;
   for (size_t a = 0; a < nc; ++a) {
     const size_t offA = chainOff[a], lenA = (size_t)lengths[a];
-    std::vector<int> ra(lenA);
-    for (size_t i = 0; i < lenA; ++i) ra[i] = (int)(offA + i);
     s.chainPlddt.push_back(npRound4((double)(pairwiseSum32(plddt.data() + offA, lenA) / (float)lenA) / 100.0));
     for (size_t b = 0; b < nc; ++b) {
       const size_t offB = chainOff[b], lenB = (size_t)lengths[b];
@@ -1261,19 +1318,7 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
       s.pairPaeMin[a][b] = block.empty() ? 0.0 : npRound4((double)*std::min_element(block.begin(), block.end()));
     }
     s.chainPae.push_back(s.pairPae[a][a]);
-    const double own_ptm = predictedTmScore(logits, n, ra, nullptr);
-    s.chainPtm.push_back(npRound4(own_ptm));
-    pairIptm32[a * nc + a] = (float)own_ptm;
-    for (size_t b = a + 1; b < nc; ++b) {
-      const size_t offB = chainOff[b], lenB = (size_t)lengths[b];
-      std::vector<int> both(lenA + lenB), asym(lenA + lenB);
-      for (size_t i = 0; i < lenA; ++i) { both[i] = (int)(offA + i); asym[i] = (int)a; }
-      for (size_t i = 0; i < lenB; ++i) { both[lenA + i] = (int)(offB + i); asym[lenA + i] = (int)b; }
-      const double score = predictedTmScore(logits, n, both, &asym);
-      pairIptm32[a * nc + b] = pairIptm32[b * nc + a] = (float)score;
-    }
   }
-  for (size_t a = 0; a < nc; ++a) for (size_t b = 0; b < nc; ++b) s.pairIptm[a][b] = npRound4f(pairIptm32[a * nc + b]);
   const double overallPlddt = (double)mean32(plddt) / 100.0;
   const double ranking = nc > 1 ? 0.8 * iptm + 0.2 * ptm : overallPlddt;
   s.scalars = {{"overall_plddt", round4(overallPlddt)}, {"overall_pae", round4((double)meanCorner32(pae, n, bucket))},
