@@ -37,12 +37,10 @@ void check(bool ok, const char* msg) {
   }
 }
 
-bool bitEqD(double a, double b) {
-  if (std::isnan(a) && std::isnan(b)) return true;
+bool bitEqD(const double& a, const double& b) {
   return std::memcmp(&a, &b, sizeof(double)) == 0;
 }
-bool bitEqF(float a, float b) {
-  if (std::isnan(a) && std::isnan(b)) return true;
+bool bitEqF(const float& a, const float& b) {
   return std::memcmp(&a, &b, sizeof(float)) == 0;
 }
 
@@ -580,6 +578,10 @@ lf::bioemu2::Features makeProteinFeatures(int nChains, int lenPerChain) {
 
 void testAllParity() {
   using namespace lf::bioemu2;
+  const double nanD = std::numeric_limits<double>::quiet_NaN();
+  const float nanF = std::numeric_limits<float>::quiet_NaN();
+  check(!bitEqD(-0.0, 0.0) && !bitEqF(-0.f, 0.f), "signed zero representations");
+  check(!bitEqD(nanD, -nanD) && !bitEqF(nanF, -nanF), "NaN representations");
 
   // 1. parseStereoTables parity (normal, CRLF, quotes, 1-4 underscores, edge cases)
   const std::string yaml = makeStereoYaml();
@@ -640,6 +642,56 @@ LGX C3 F1 SING N N
 LGX C4 BR1 SING N N
 LGX C4 SI1 SING N N
 )CIF";
+    // ref::steeringTables also calls the optimized ligand parser. Check this
+    // input against literal fields before comparing the two table builders.
+    const auto parsed = tier2::component(ligCif);
+    check(parsed.names == std::vector<std::string>{"C1","C2","C3","N1","O1","CL1","C4","F1","BR1","SI1"}, "component IDs");
+    check(parsed.element == std::vector<std::string>{"C","C","C","N","O","CL","C","F","BR","SI"}, "component elements");
+    check(parsed.chiral == std::vector<bool>{true,false,false,false,false,false,false,false,false,false}, "component chirality");
+    const tier2::V3 xyz[] = {{0,0,0},{1.5,0,0},{2.2,1.2,0},{-0.5,1.2,0.5},{-0.5,-1,0.8},
+                            {-0.5,-0.2,-1.3},{3.6,1.2,0.1},{1.8,2.4,0},{4.3,2.4,0.1},{4.3,0,0.1}};
+    check(parsed.xyz.size() == 10, "component coordinate count");
+    for (size_t i = 0; i < parsed.xyz.size(); ++i)
+      for (int j = 0; j < 3; ++j) check(bitEqD(parsed.xyz[i][j], xyz[i][j]), "component ideal coordinates");
+    const int edges[][2] = {{0,1},{0,3},{0,4},{0,5},{1,2},{2,6},{2,7},{6,8},{6,9}};
+    check(parsed.bonds.size() == 9, "component bond count");
+    for (size_t i = 0; i < parsed.bonds.size(); ++i) {
+      const auto& b = parsed.bonds[i];
+      check(b.a == edges[i][0] && b.b == edges[i][1] && b.order == (i == 5 ? "DOUB" : "SING") &&
+            !b.aromatic && b.stereo == (i == 5), "component bond fields");
+    }
+    check(parsed.neighbours == std::vector<std::vector<int>>{{1,3,4,5},{0,2},{1,6,7},{0},{0},{0},{2,8,9},{2},{6},{6}},
+          "component neighbour order");
+    requireBoundsBitEqual(componentBounds(parsed), ref::componentBounds(parsed), "component ideal bounds");
+
+    // One bad ideal coordinate switches *all* rows to model coordinates.
+    // The final row with the same ID wins, and unknown endpoints are ignored.
+    const auto alt = tier2::component(R"CIF(data_ALT
+loop_
+_chem_comp_atom.atom_id
+_chem_comp_atom.pdbx_model_Cartn_x_ideal
+_chem_comp_atom.pdbx_model_Cartn_y_ideal
+_chem_comp_atom.pdbx_model_Cartn_z_ideal
+_chem_comp_atom.model_Cartn_z
+_chem_comp_atom.model_Cartn_x
+_chem_comp_atom.model_Cartn_y
+A 9 8 7 3 -0.0 2
+B 6 5 ? 6 4 5
+A 3 2 1 9 7 8
+loop_
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.atom_id_1
+B A
+B NO_SUCH_ATOM
+)CIF");
+    check(alt.element == std::vector<std::string>{"C","C","C"} &&
+          alt.chiral == std::vector<bool>{false,false,false}, "component defaults");
+    check(alt.xyz == std::vector<tier2::V3>{{0,2,3},{4,5,6},{7,8,9}} && bitEqD(alt.xyz[0][0], -0.0),
+          "component fallback and signed zero");
+    check(alt.bonds.size() == 1 && alt.bonds[0].a == 2 && alt.bonds[0].b == 1 &&
+          alt.bonds[0].order == "SING" && !alt.bonds[0].aromatic && !alt.bonds[0].stereo, "component fallback bonds");
+    requireBoundsBitEqual(componentBounds(alt), ref::componentBounds(alt), "component fallback bounds");
+
     Job job;
     { Chain c; c.kind = "protein"; c.id = "A"; c.sequence = "ACGPXWYC"; job.chains.push_back(c); }
     { Chain c; c.kind = "protein"; c.id = "B"; c.sequence = "ACGPXWYC"; job.chains.push_back(c); }
@@ -809,18 +861,7 @@ LGX C4 SI1 SING N N
 
   // 7. Error-path parity: bonded pair key int32 overflow
   {
-    Features F;
-    F.names = {"N", "CA"}; F.labels = {"ALA", "ALA"}; F.residueIdx = {0, 0}; F.atomAsym = {0, 0};
-    F.molType = {PROTEIN, PROTEIN}; F.residueType = {2, 2}; F.tokenIdxAtAtom = {0, 0}; F.element = {7, 6};
-    F.atoms = 2; F.atomsPadded = 2000000000;
-    F.ints["asym_id"] = {0}; F.ints["entity_id"] = {0}; F.ints["residue_index"] = {0};
-    F.bondIndex = {{0, 1}};
-    // Note: key = 0 * nPad + 1 = 1 (ok). Put bond at atoms (1, 2) with huge nPad so 1*nPad+2 > INT32_MAX!
-    F.names.push_back("C"); F.labels.push_back("ALA"); F.residueIdx.push_back(0); F.atomAsym.push_back(0);
-    F.molType.push_back(PROTEIN); F.residueType.push_back(2); F.tokenIdxAtAtom.push_back(0); F.element.push_back(6);
-    F.atoms = 3; F.atomsPadded = 3; // verify error check directly on small vector without OOM:
-    // Use nPad = 300000000 (not allocated if nPad only used for key — actually pad(nPad) allocates, so skip huge alloc)
-    // Check overflow message parity using existing safe range (nPad = 65536, atoms 32768-32769 -> key > INT32_MAX):
+    // 32768 * 65536 + 32769 exceeds INT32_MAX with only 65536 padded atoms.
     Features Fov;
     const int A = 32770;
     Fov.names.assign(A, "C"); Fov.labels.assign(A, "UNK"); Fov.residueIdx.assign(A, 0); Fov.atomAsym.assign(A, 0);
