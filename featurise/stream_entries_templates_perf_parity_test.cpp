@@ -573,6 +573,16 @@ static lf::TemplateSlot makeSynthTemplateSlot(int tokens, uint32_t seed, int mod
   return s;
 }
 
+// The same bits, or NaN on both sides: which NaN an operation gives depends on the order the compiler puts its operands in.
+static bool sameFloats(const void* a, const void* b, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    float x, y;
+    std::memcpy(&x, (const char*)a + i * 4, 4);
+    std::memcpy(&y, (const char*)b + i * 4, 4);
+    if (std::memcmp(&x, &y, 4) != 0 && !(x != x && y != y)) return false;
+  }
+  return true;
+}
 static uint64_t testTemplateSinksParity() {
   uint64_t digest = 14695981039346656037ULL;
   // Test empty, small, odd/prime boundaries around 32/64/128, and large parallel (513^2 = 263169 >= 262144!)
@@ -641,7 +651,7 @@ static uint64_t testTemplateSinksParity() {
         check(vK == rK && vIdx.size() == rSink.idx.size() && vVal.size() == rSink.val.size(), "protenix sink size");
         if (!vIdx.empty()) {
           check(std::memcmp(vIdx.data(), rSink.idx.data(), vIdx.size() * 4) == 0, "protenix sink idx exact");
-          check(std::memcmp(vVal.data(), rSink.val.data(), vVal.size() * 4) == 0, "protenix sink val exact");
+          check(sameFloats(vVal.data(), rSink.val.data(), vVal.size()), "protenix sink val exact");
           digest = fnv1a(rSink.idx.data(), rSink.idx.size() * 4, digest);
           digest = fnv1a(rSink.val.data(), rSink.val.size() * 4, digest);
         }
@@ -655,7 +665,7 @@ static uint64_t testTemplateSinksParity() {
         check(vK == rK && vIdx.size() == rSink.idx.size() && vVal.size() == rSink.val.size(), "boltz2 sink size");
         if (!vIdx.empty()) {
           check(std::memcmp(vIdx.data(), rSink.idx.data(), vIdx.size() * 4) == 0, "boltz2 sink idx exact");
-          check(std::memcmp(vVal.data(), rSink.val.data(), vVal.size() * 4) == 0, "boltz2 sink val exact");
+          check(sameFloats(vVal.data(), rSink.val.data(), vVal.size()), "boltz2 sink val exact");
           digest = fnv1a(rSink.idx.data(), rSink.idx.size() * 4, digest);
           digest = fnv1a(rSink.val.data(), rSink.val.size() * 4, digest);
         }
@@ -669,7 +679,7 @@ static uint64_t testTemplateSinksParity() {
         check(vK == rK && vIdx.size() == rSink.idx.size() && vVal.size() == rSink.val.size(), "rf3 sink size");
         if (!vIdx.empty()) {
           check(std::memcmp(vIdx.data(), rSink.idx.data(), vIdx.size() * 4) == 0, "rf3 sink idx exact");
-          check(std::memcmp(vVal.data(), rSink.val.data(), vVal.size() * 4) == 0, "rf3 sink val exact");
+          check(sameFloats(vVal.data(), rSink.val.data(), vVal.size()), "rf3 sink val exact");
         }
         const lf::TemplateSlot slot2 = makeSynthTemplateSlot(tokens, 999u + (uint32_t)tokens + (uint32_t)mode, mode);
         std::vector<const lf::TemplateSlot*> ps = {&slot, &slot2};
@@ -681,7 +691,7 @@ static uint64_t testTemplateSinksParity() {
         check(vK == mK && vIdx.size() == mSink.idx.size() && vVal.size() == mSink.val.size(), "rf3 mean sink size");
         if (!vIdx.empty()) {
           check(std::memcmp(vIdx.data(), mSink.idx.data(), vIdx.size() * 4) == 0, "rf3 mean sink idx exact");
-          check(std::memcmp(vVal.data(), mSink.val.data(), vVal.size() * 4) == 0, "rf3 mean sink val exact");
+          check(sameFloats(vVal.data(), mSink.val.data(), vVal.size()), "rf3 mean sink val exact");
         }
         // Empty slots vector (K=1)
         std::vector<const lf::TemplateSlot*> emptyPs;
@@ -693,7 +703,7 @@ static uint64_t testTemplateSinksParity() {
         check(vK == eMeanK && vIdx.size() == eMeanSink.idx.size() && vVal.size() == eMeanSink.val.size(), "rf3 empty mean size");
         if (!vIdx.empty()) {
           check(std::memcmp(vIdx.data(), eMeanSink.idx.data(), vIdx.size() * 4) == 0, "rf3 empty mean idx exact");
-          check(std::memcmp(vVal.data(), eMeanSink.val.data(), vVal.size() * 4) == 0, "rf3 empty mean val exact");
+          check(sameFloats(vVal.data(), eMeanSink.val.data(), vVal.size()), "rf3 empty mean val exact");
         }
       }
       // 5d. sparseHf3RowsWithSink (real & nullptr)
@@ -705,7 +715,7 @@ static uint64_t testTemplateSinksParity() {
         check(vK == rK && vIdx.size() == rSink.idx.size() && vVal.size() == rSink.val.size(), "hf3 real sink size");
         if (!vIdx.empty()) {
           check(std::memcmp(vIdx.data(), rSink.idx.data(), vIdx.size() * 4) == 0, "hf3 real sink idx exact");
-          check(std::memcmp(vVal.data(), rSink.val.data(), vVal.size() * 4) == 0, "hf3 real sink val exact");
+          check(sameFloats(vVal.data(), rSink.val.data(), vVal.size()), "hf3 real sink val exact");
         }
         vIdx.clear(); vVal.clear(); vK = 0;
         lf::sparseHf3Rows(nullptr, slot.aatype, mask, tokens, vIdx, vVal, vK);
@@ -714,7 +724,7 @@ static uint64_t testTemplateSinksParity() {
         check(vK == eK && vIdx.size() == eSink.idx.size() && vVal.size() == eSink.val.size(), "hf3 empty sink size");
         if (!vIdx.empty()) {
           check(std::memcmp(vIdx.data(), eSink.idx.data(), vIdx.size() * 4) == 0, "hf3 empty sink idx exact");
-          check(std::memcmp(vVal.data(), eSink.val.data(), vVal.size() * 4) == 0, "hf3 empty sink val exact");
+          check(sameFloats(vVal.data(), eSink.val.data(), vVal.size()), "hf3 empty sink val exact");
         }
       }
       // 5e. templateGeometryWithSink (RawGeomSink vs templateGeometry)

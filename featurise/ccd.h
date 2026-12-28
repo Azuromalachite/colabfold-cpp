@@ -79,7 +79,7 @@ struct CompAtom {
   int componentSlot = -1;          // polymerResidue's: the atom's index in its component
 };
 // stereo: the dictionary's own E/Z for a double bond (_chem_comp_bond.pdbx_stereo_config, 'E',
-// 'Z' or 'N'). 0 where the column says N or is absent, so a reader that does not ask is unaffected.
+// 'Z', or 'N' for none). 0 where the column is absent or empty.
 struct CompBond { int from, to, order; char stereo = 0; };
 // a bond the job declares (bondedAtomPairs), by chain (asym, from 0), residue (from 1) and atom name
 struct BondEnd { int asym; int residue; bool hasAtom; std::string atom; };
