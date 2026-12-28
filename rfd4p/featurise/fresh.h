@@ -19,6 +19,7 @@
 #include <functional>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -219,8 +220,7 @@ struct Row {
 };
 
 [[noreturn]] inline void refuse(const string& what) {
-  fprintf(stderr, "%s\n", what.c_str());
-  exit(1);
+  throw std::runtime_error(what);
 }
 
 /** `_validate_label_seq_ids`. */

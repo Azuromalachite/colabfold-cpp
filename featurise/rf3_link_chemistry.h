@@ -31,9 +31,9 @@
 #include <unordered_map>
 #include <vector>
 
-namespace lf {
-
 #include "rdkit_valence.inc"
+
+namespace lf {
 
 // link_chemistry._is_valid_rdkit_valence: RDKit takes [XHn+c] with no radical (rdkit_valence.inc)
 inline bool rdkitValidValence(const std::string& element, int charge, int valence) {
@@ -41,11 +41,8 @@ inline bool rdkitValidValence(const std::string& element, int charge, int valenc
   if (charge < -4 || charge > 4 || valence > 12)
     throw std::runtime_error("rosettafold3 (atomworks link chemistry): " + element + " with charge " + std::to_string(charge)
                              + " and bond-order sum " + std::to_string(valence) + " is outside the RDKit valence table");
-  size_t count = 0;
-  const RdkitValenceRow* rows = rdkitValenceRows(count);
-  for (size_t i = 0; i < count; ++i)
-    if (element == rows[i].element) return (rows[i].masks[charge + 4] >> valence) & 1;
-  return false;   // (RDKit parses no such element)
+  const RdkitValenceRow* row = findRdkitValenceRow<false>(element);
+  return row ? ((row->masks[charge + 4] >> valence) & 1u) != 0 : false;   // (RDKit parses no such element)
 }
 
 // One residue's CCD graph, all atoms (hydrogens and leaving atoms included), in CCD order
@@ -645,12 +642,9 @@ inline int inferLinkOrder(const LinkResidue& a, const std::string& aName, const 
         if (!isHydrogen(res->elements[other]) && !leaving.count(other)) retained += bond.order;
       }
       const std::string& element = res->elements[i];
-      size_t count = 0;
-      const RdkitValenceRow* rows = rdkitValenceRows(count);
-      int fallback = INT32_MIN;
-      for (size_t k = 0; k < count; ++k) if (element == rows[k].element) fallback = rows[k].defaultValence;
-      if (fallback == INT32_MIN) throw std::runtime_error("Cannot infer link order: RDKit has no element " + element);
-      int capacity = std::max(total, fallback) - retained;
+      const RdkitValenceRow* row = findRdkitValenceRow<false>(element);
+      if (!row) throw std::runtime_error("Cannot infer link order: RDKit has no element " + element);
+      int capacity = std::max(total, row->defaultValence) - retained;
       if (capacity < order && rdkitValidValence(element, res->charges[i], retained + order)) capacity = order;
       order = std::min(order, capacity);
     }
