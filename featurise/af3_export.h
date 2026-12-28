@@ -1208,6 +1208,9 @@ inline Af3Export exportAf3(const Args& args) {
   const FamilyFlags& D = familyFor(familyName);
 
   std::string sequence = upper(trimWs(args.option("sequence")));
+  // (an empty piece - A::B, A: - is no chain: featuriseProtein drops it, and the alignment code below, which counted it
+  // as one, wrote one query row where --sequence=A has two. Dropped once, here)
+  { std::string kept; for (auto& c : splitNonEmpty(sequence, ':')) kept += (kept.empty() ? "" : ":") + c; sequence = kept; }
   bool haveJob = !args.option("job").empty();
   Expanded request;
   std::set<int> cyclicChains;  // polymer chain numbers, after the job's polymer-first ordering
