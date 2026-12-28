@@ -704,7 +704,7 @@ inline double torsionTerm(const double* x, int i, int j, int l, int m, int per, 
     double c = dot(mv, nv) / mn; c = std::max(-1.0, std::min(1.0, c));
     const double phi = (dot(rij, nv) < 0 ? -1.0 : 1.0) * std::acos(c);
     const double E = k * (1 + std::cos(per * phi - phase)), dV = -k * per * std::sin(per * phi - phase);
-    const double p_ = dot(rij, rkj) / rkj2, q_ = dot(rkl, rkj) / rkj2;
+    const double p_ = dot(rij, rkj) / (rkjn * rkjn), q_ = dot(rkl, rkj) / (rkjn * rkjn);
     for (int q = 0; q < 3; q++) {
         const double fi = -dV * rkjn / m2 * mv[q], fl = dV * rkjn / n2 * nv[q];
         f[3 * i + q] += fi; f[3 * m + q] += fl; f[3 * j + q] += -fi + p_ * fi - q_ * fl; f[3 * l + q] += -fl - p_ * fi + q_ * fl;
@@ -721,7 +721,7 @@ inline double angleTerm(const double* x, int i, int j, int l, double th0, double
     double c = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / rurv; c = std::max(-1.0, std::min(1.0, c));
     const double dth = std::acos(c) - th0, s = std::max(1e-12, std::sqrt(1 - c * c)), g = -k * dth / s;
     for (int q = 0; q < 3; q++) {
-        const double dci = (v[q] / rurv - c * u[q] / ru2), dcl = (u[q] / rurv - c * v[q] / rv2);
+        const double dci = (v[q] / (ru * rv) - c * u[q] / (ru * ru)), dcl = (u[q] / (ru * rv) - c * v[q] / (rv * rv));
         f[3 * i + q] -= g * dci; f[3 * l + q] -= g * dcl; f[3 * j + q] += g * (dci + dcl);
     }
     return 0.5 * k * dth * dth;
@@ -999,7 +999,7 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
         const double ru = std::sqrt(ru2), rv = std::sqrt(rv2), rurv = ru * rv;
         if (!std::isfinite(ru2) || !std::isfinite(rv2) || !std::isfinite(rurv)) { E.angle = NAN; continue; }
         if (ru2 == 0.0 || rv2 == 0.0 || rurv == 0.0) continue;
-        const double iru = 1.0 / ru, irv = 1.0 / rv, iruv = 1.0 / rurv;
+        const double iru = 1.0 / ru, irv = 1.0 / rv, iruv = iru * irv;
         double c = (ux * vx + uy * vy + uz * vz) * iruv; c = std::max(-1.0, std::min(1.0, c));
         const double dth = std::acos(c) - a.th0; E.angle += 0.5 * a.k * dth * dth;
         const double s = std::max(1e-12, std::sqrt(1.0 - c * c)), g = -a.k * dth / s;   // dE/dcos
