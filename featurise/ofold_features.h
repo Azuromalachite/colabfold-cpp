@@ -32,15 +32,17 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstring>
 #include <cmath>
 #include <map>
 #include <numeric>
-#include <regex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "af3_export.h"
@@ -90,13 +92,20 @@ inline int tok(const std::string& name) {
 }
 inline int GAP() { static const int g = tok("-"); return g; }
 inline int OTHER() { static const int o = tok("OTHER"); return o; }
-inline bool isProteinLetter(const std::string& t) { return t.size() == 1 && std::string("ACDEFGHIKLMNPQRSTVWYXZBJUO").find(t[0]) != std::string::npos; }
+inline bool isProteinLetter(const std::string& t) { return t.size() == 1 && t[0] >= 'A' && t[0] <= 'Z'; }
 // CLASS_MONOMER
 inline int classMonomer(int t) {
-  const std::string& n = tokens()[t];
-  if (n.compare(0, 4, "RNA_") == 0) return RNA;
-  if (n.compare(0, 4, "DNA_") == 0) return DNA;
-  return isProteinLetter(n) ? PROTEIN : NONE;
+  static const std::array<int, NUM_TOKENS> M = [] {
+    std::array<int, NUM_TOKENS> m{};
+    for (int i = 0; i < NUM_TOKENS; ++i) {
+      const std::string& n = tokens()[i];
+      if (n.compare(0, 4, "RNA_") == 0) m[i] = RNA;
+      else if (n.compare(0, 4, "DNA_") == 0) m[i] = DNA;
+      else m[i] = isProteinLetter(n) ? PROTEIN : NONE;
+    }
+    return m;
+  }();
+  return M[t];
 }
 // _STANDARD, _CROSS, _UNKNOWN
 inline const std::string* standardToken(int monomer, const std::string& code) {
@@ -141,19 +150,25 @@ inline const Family* familyOfType(const std::string& type) {
 }
 
 // model/layout.OFOLD_LAYOUT
-inline std::string centreName(int monomer) { return monomer == PROTEIN ? "CA" : monomer == RNA || monomer == DNA ? "C1'" : ""; }
-inline std::array<std::string, 3> frameNames(int monomer) {
+inline const char* centreNameC(int monomer) { return monomer == PROTEIN ? "CA" : monomer == RNA || monomer == DNA ? "C1'" : ""; }
+inline std::string centreName(int monomer) { return centreNameC(monomer); }
+inline std::array<const char*, 3> frameNamesC(int monomer) {
   if (monomer == PROTEIN) return {"N", "CA", "C"};
   if (monomer == RNA || monomer == DNA) return {"C1'", "C3'", "C4'"};
   return {"", "", ""};
 }
-inline std::string representativeName(int token, int monomer) {
+inline std::array<std::string, 3> frameNames(int monomer) {
+  auto c = frameNamesC(monomer);
+  return {c[0], c[1], c[2]};
+}
+inline const char* representativeNameC(int token, int monomer) {
   const std::string& n = tokens()[token];
   if (n == "G") return "CA";
   if (n == "RNA_A" || n == "RNA_G" || n == "DNA_A" || n == "DNA_G") return "C4";
   if (n == "RNA_C" || n == "RNA_U" || n == "DNA_C" || n == "DNA_T") return "C2";
   return monomer == PROTEIN ? "CB" : monomer == RNA || monomer == DNA ? "C1'" : "";
 }
+inline std::string representativeName(int token, int monomer) { return representativeNameC(token, monomer); }
 // _DENSE: each standard component's atom slots
 inline const std::vector<std::string>* denseSlots(const std::string& code) {
   static const std::map<std::string, std::vector<std::string>> D = [] {
@@ -198,19 +213,20 @@ inline const std::vector<std::string>* denseSlots(const std::string& code) {
 }
 
 // processor._MSA_TOKEN_ALIASES
-inline int alias(int t) {
-  static const std::vector<int> A = [] {
-    std::vector<int> a(NUM_TOKENS);
-    std::iota(a.begin(), a.end(), 0);
+inline const std::array<int, NUM_TOKENS>& aliasTable() {
+  static const std::array<int, NUM_TOKENS> A = [] {
+    std::array<int, NUM_TOKENS> a{};
+    for (int i = 0; i < NUM_TOKENS; ++i) a[i] = i;
     a[tok("B")] = tok("D"); a[tok("Z")] = tok("E"); a[tok("U")] = tok("C"); a[tok("J")] = tok("X"); a[tok("O")] = tok("X");
     return a;
   }();
-  return A[t];
+  return A;
 }
+inline int alias(int t) { return aliasTable()[t]; }
 // _DECODE: encode_sequence over all 128 ASCII codes for one monomer type (row 0: every code <unk>)
-inline int decode(int monomer, int letter) {
-  static const std::vector<std::array<int, 128>> D = [] {
-    std::vector<std::array<int, 128>> d(4);
+inline const std::array<std::array<int, 128>, 4>& decodeTable() {
+  static const std::array<std::array<int, 128>, 4> D = [] {
+    std::array<std::array<int, 128>, 4> d{};
     for (auto& row : d) row.fill(tok("<unk>"));
     const std::string nucleic = "NRYSWKMBDHVIX";
     for (int m = 1; m <= 3; ++m) {
@@ -224,8 +240,20 @@ inline int decode(int monomer, int letter) {
     }
     return d;
   }();
+  return D;
+}
+inline const std::array<std::array<int, 128>, 4>& decodeAliasedTable() {
+  static const std::array<std::array<int, 128>, 4> DA = [] {
+    std::array<std::array<int, 128>, 4> da = decodeTable();
+    const auto& al = aliasTable();
+    for (int m = 0; m < 4; ++m) for (int c = 0; c < 128; ++c) da[m][c] = al[da[m][c]];
+    return da;
+  }();
+  return DA;
+}
+inline int decode(int monomer, int letter) {
   if (letter < 0 || letter >= 128) throw std::runtime_error("OFold: an alignment holds a character outside ASCII");
-  return D[monomer][letter];
+  return decodeTable()[monomer][letter];
 }
 
 // folding_input.h isCifPath, which is downstream of this header
@@ -333,10 +361,13 @@ inline Input inputFromJob(const std::string& text) {
           const Json *q = t.get("queryIndices"), *s = t.get("templateIndices");
           if (Json::absent(q) || Json::absent(s) || q->a.size() != s->a.size())
             throw std::runtime_error("OFold: a template needs queryIndices and templateIndices, two lists of one length");
+          std::unordered_map<int, size_t> posIdx;
+          posIdx.reserve(q->a.size() * 2 + 1);
+          tm.map.reserve(q->a.size());
           for (size_t k = 0; k < q->a.size(); ++k) {
             const int qi = (int)q->a[k].n, si = (int)s->a[k].n;
-            auto it = std::find_if(tm.map.begin(), tm.map.end(), [&](auto& e) { return e.first == qi; });
-            if (it == tm.map.end()) tm.map.push_back({qi, si}); else it->second = si;
+            auto [it, ins] = posIdx.emplace(qi, tm.map.size());
+            if (ins) tm.map.push_back({qi, si}); else tm.map[it->second].second = si;
           }
           proto.templates.push_back(tm);
         }
@@ -386,21 +417,75 @@ struct Entry {
   std::vector<std::array<double, 3>> ref;
 };
 inline bool pythonFloat(const std::string& raw, double& out) {
-  const size_t b = raw.find_first_not_of(" \t\r\n"), e = raw.find_last_not_of(" \t\r\n");
-  if (b == std::string::npos) return false;
-  const std::string t = raw.substr(b, e - b + 1);
+  const char* p = raw.data();
+  const char* end = p + raw.size();
+  auto isTrim = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  while (p < end && isTrim(*p)) ++p;
+  while (end > p && isTrim(end[-1])) --end;
+  if (p == end) return false;
+  const char* const start = p;
   // (Python's float(): digits with single underscores between them, or nan / inf / infinity in any case)
-  static const std::regex number(R"(^[+-]?((\d(_?\d)*)(\.(\d(_?\d)*)?)?|\.\d(_?\d)*)([eE][+-]?\d(_?\d)*)?$)");
-  static const std::regex special(R"(^[+-]?(nan|inf|infinity)$)", std::regex::icase);
-  if (std::regex_match(t, special)) {
-    const bool negative = t[0] == '-';
-    const char c = (char)std::tolower((unsigned char)t[t[0] == '+' || negative ? 1 : 0]);
-    out = c == 'n' ? std::nan("") : (negative ? -INFINITY : INFINITY);
+  const bool negative = *p == '-';
+  if (*p == '+' || negative) ++p;
+  if (p == end) return false;
+  const size_t rem = (size_t)(end - p);
+  auto ieq = [](const char* a, const char* b, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+      if ((char)std::tolower((unsigned char)a[i]) != b[i]) return false;
     return true;
+  };
+  if (rem == 3 && ieq(p, "nan", 3)) { out = std::nan(""); return true; }
+  if ((rem == 3 && ieq(p, "inf", 3)) || (rem == 8 && ieq(p, "infinity", 8))) { out = negative ? -INFINITY : INFINITY; return true; }
+  bool hasUnderscore = false;
+  auto scanDigits = [&](const char*& q) -> bool {
+    if (q >= end || *q < '0' || *q > '9') return false;
+    ++q;
+    while (q < end) {
+      if (*q >= '0' && *q <= '9') { ++q; }
+      else if (*q == '_' && q + 1 < end && q[1] >= '0' && q[1] <= '9') { hasUnderscore = true; q += 2; }
+      else break;
+    }
+    return true;
+  };
+  const char* q = p;
+  if (*q == '.') {
+    ++q;
+    if (!scanDigits(q)) return false;
+  } else {
+    if (!scanDigits(q)) return false;
+    if (q < end && *q == '.') {
+      ++q;
+      if (q < end && *q >= '0' && *q <= '9') scanDigits(q);
+    }
   }
-  if (!std::regex_match(t, number)) return false;
+  if (q < end && (*q == 'e' || *q == 'E')) {
+    ++q;
+    if (q < end && (*q == '+' || *q == '-')) ++q;
+    if (!scanDigits(q)) return false;
+  }
+  if (q != end) return false;
+  const size_t len = (size_t)(end - start);
+  if (!hasUnderscore) {
+#if !defined(__APPLE__) && defined(__cpp_lib_to_chars)
+    const char* const fcStart = *start == '+' ? start + 1 : start;
+    double val = 0.0;
+    auto res = std::from_chars(fcStart, end, val);
+    if (res.ec == std::errc{} && res.ptr == end) {
+      out = val;
+      return true;
+    }
+#endif
+    if (len < 64) {
+      char buf[64];
+      std::memcpy(buf, start, len);
+      buf[len] = '\0';
+      out = std::strtod(buf, nullptr);
+      return true;
+    }
+  }
   std::string digits;
-  for (char ch : t) if (ch != '_') digits += ch;
+  digits.reserve(len);
+  for (const char* s = start; s < end; ++s) if (*s != '_') digits += *s;
   out = std::strtod(digits.c_str(), nullptr);
   return true;
 }
@@ -426,45 +511,86 @@ inline Entry parseEntry(const std::string& code, const std::string& text) {
   const int cName = col(atoms, "atom_id"), cSym = col(atoms, "type_symbol"), cLeave = col(atoms, "pdbx_leaving_atom_flag"),
             cCharge = col(atoms, "charge");
   if (cName < 0 || cSym < 0) throw std::runtime_error("OFold: " + code + "'s dictionary entry lists no atoms");
+  d.names.reserve(atoms.rows.size());
+  d.symbols.reserve(atoms.rows.size());
+  d.leaving.reserve(atoms.rows.size());
+  d.charge.reserve(atoms.rows.size());
   for (auto& row : atoms.rows) {
     d.names.push_back(trimWs(row[cName]));
     d.symbols.push_back(row[cSym]);
     d.leaving.push_back(cLeave >= 0 && row[cLeave] == "Y");
-    const std::string q = cCharge < 0 ? "?" : row[cCharge];
+    const std::string& q = cCharge < 0 ? std::string("?") : row[cCharge];
     double v = 0;
-    if (q != "?" && q != ".") {
+    if (cCharge >= 0 && q != "?" && q != ".") {
       if (!pythonFloat(q, v)) throw std::runtime_error("OFold: " + code + ": atom charge " + q + " is not a number");
     }
     d.charge.push_back(v);
   }
   // definitions._draft: the first conformer kind every atom states in full
-  for (const char* field : {"pdbx_model_Cartn_%_ideal", "model_Cartn_%"}) {
+  static const char* const COORD_FIELDS[2][3] = {
+    {"pdbx_model_Cartn_x_ideal", "pdbx_model_Cartn_y_ideal", "pdbx_model_Cartn_z_ideal"},
+    {"model_Cartn_x", "model_Cartn_y", "model_Cartn_z"}
+  };
+  for (int fi = 0; fi < 2; ++fi) {
     int c[3];
     bool ok = true;
     for (int a = 0; a < 3; ++a) {
-      std::string name(field);
-      name.replace(name.find('%'), 1, std::string(1, "xyz"[a]));
-      c[a] = col(atoms, name);
+      c[a] = col(atoms, COORD_FIELDS[fi][a]);
       if (c[a] < 0) ok = false;
     }
     if (!ok) continue;
     std::vector<std::array<double, 3>> xyz;
+    xyz.reserve(atoms.rows.size());
     for (auto& row : atoms.rows) {
       std::array<double, 3> p{};
       for (int a = 0; a < 3 && ok; ++a) ok = pythonFloat(row[c[a]], p[a]);
       if (!ok) break;
       xyz.push_back(p);
     }
-    if (ok) { d.ref = xyz; d.hasRef = true; break; }
+    if (ok) { d.ref = std::move(xyz); d.hasRef = true; break; }
   }
   const CifLoop bonds = loopOf(text, "_chem_comp_bond");
   const int b1 = col(bonds, "atom_id_1"), b2 = col(bonds, "atom_id_2");
-  if (b1 >= 0 && b2 >= 0)
+  if (b1 >= 0 && b2 >= 0) {
+    d.bonds.reserve(bonds.rows.size());
     for (auto& row : bonds.rows) d.bonds.push_back({trimWs(row[b1]), trimWs(row[b2])});
+  }
   return d;
 }
 
 inline int atomicNumber(const std::string& symbol, const std::string& code) {
+  static const std::array<std::array<int, 27>, 27> ELEM_LUT = [] {
+    std::array<std::array<int, 27>, 27> t{};
+    const auto& table = elementSymbols();
+    for (size_t i = 0; i < table.size(); ++i) {
+      const std::string& e = table[i];
+      if (e.size() == 1 && e[0] >= 'A' && e[0] <= 'Z') t[(unsigned char)(e[0] - 'A' + 1)][0] = (int)i + 1;
+      else if (e.size() == 2 && e[0] >= 'A' && e[0] <= 'Z' && e[1] >= 'A' && e[1] <= 'Z')
+        t[(unsigned char)(e[0] - 'A' + 1)][(unsigned char)(e[1] - 'A' + 1)] = (int)i + 1;
+    }
+    t['D' - 'A' + 1][0] = 1;
+    t['T' - 'A' + 1][0] = 1;
+    return t;
+  }();
+  size_t a = 0, b = symbol.size();
+  while (a < b && std::isspace((unsigned char)symbol[a])) ++a;
+  while (b > a && std::isspace((unsigned char)symbol[b - 1])) --b;
+  const size_t len = b - a;
+  if (len == 1 || len == 2) {
+    const int c0 = std::toupper((unsigned char)symbol[a]);
+    if (c0 >= 'A' && c0 <= 'Z') {
+      if (len == 1) {
+        const int z = ELEM_LUT[c0 - 'A' + 1][0];
+        if (z) return z;
+      } else {
+        const int c1 = std::toupper((unsigned char)symbol[a + 1]);
+        if (c1 >= 'A' && c1 <= 'Z') {
+          const int z = ELEM_LUT[c0 - 'A' + 1][c1 - 'A' + 1];
+          if (z) return z;
+        }
+      }
+    }
+  }
   std::string s = upper(trimWs(symbol));
   if (s == "D" || s == "T") return 1;
   const auto& table = elementSymbols();
@@ -509,30 +635,36 @@ inline Component buildComponent(const Entry& d, int chainMonomer, const std::vec
   const size_t n = d.names.size();
   std::vector<int> z(n);
   for (size_t i = 0; i < n; ++i) z[i] = atomicNumber(d.symbols[i], d.code);
-  std::map<std::string, int> index;
+  std::unordered_map<std::string_view, int> index;
+  index.reserve(n * 2 + 1);
   for (size_t i = 0; i < n; ++i) index[d.names[i]] = (int)i;   // (a repeated name: the last, as a dict comprehension)
   std::vector<std::pair<int, int>> pairs;
+  pairs.reserve(d.bonds.size());
   for (auto& [a, b] : d.bonds) {
     auto ia = index.find(a), ib = index.find(b);
     if (ia != index.end() && ib != index.end()) pairs.push_back({ia->second, ib->second});
   }
-  std::vector<std::set<int>> nbr(n);
-  for (auto& [a, b] : pairs) { nbr[a].insert(b); nbr[b].insert(a); }
-  std::vector<bool> drop(n, false);
-  for (auto& port : dropAt) {
-    auto it = index.find(port);
-    if (it == index.end()) continue;
+  std::vector<uint8_t> drop(n, 0);
+  if (!dropAt.empty()) {
+    std::vector<std::vector<int>> nbr(n);
+    for (auto& [a, b] : pairs) { nbr[a].push_back(b); nbr[b].push_back(a); }
     std::vector<int> stack;
-    for (int j : nbr[it->second]) if (d.leaving[j]) stack.push_back(j);
-    while (!stack.empty()) {
-      const int j = stack.back(); stack.pop_back();
-      if (drop[j]) continue;
-      drop[j] = true;
-      for (int k : nbr[j]) if (d.leaving[k] && !drop[k]) stack.push_back(k);
+    for (auto& port : dropAt) {
+      auto it = index.find(port);
+      if (it == index.end()) continue;
+      for (int j : nbr[it->second]) if (d.leaving[j]) stack.push_back(j);
+      while (!stack.empty()) {
+        const int j = stack.back(); stack.pop_back();
+        if (drop[j]) continue;
+        drop[j] = 1;
+        for (int k : nbr[j]) if (d.leaving[k] && !drop[k]) stack.push_back(k);
+      }
     }
   }
   Component c;
   c.code = d.code;
+  c.names.reserve(n); c.element.reserve(n); c.charge.reserve(n);
+  if (d.hasRef) c.ref.reserve(n);
   std::vector<int> renumber(n, -1);
   for (size_t i = 0; i < n; ++i) {
     if (z[i] == 1 || drop[i]) continue;
@@ -545,6 +677,7 @@ inline Component buildComponent(const Entry& d, int chainMonomer, const std::vec
   if (!d.hasRef)
     throw std::runtime_error("OFold: CCD component " + d.code + " states no ideal or model coordinates, and embedding a "
                              "conformer for it is not ported; supply it in a userCCD with coordinates");
+  c.bonds.reserve(pairs.size());
   for (auto& [a, b] : pairs) if (renumber[a] >= 0 && renumber[b] >= 0) c.bonds.push_back({renumber[a], renumber[b]});
   std::tie(c.monomer, c.token, c.encoding) = tokenClass(d.code, &d, chainMonomer);
   return c;
@@ -561,69 +694,292 @@ inline std::string pyStrip(const std::string& s) {
   return s.substr(a, b - a);
 }
 inline A3m readA3m(const std::string& text) {
-  std::vector<std::pair<std::string, std::string>> records;
-  bool have = false;
-  std::string header, seq;
+  static const std::array<uint8_t, 256> LINE_BRK = [] {
+    std::array<uint8_t, 256> t{};
+    t[(unsigned char)'\n'] = 1; t[(unsigned char)'\r'] = 1; t[(unsigned char)'\v'] = 1; t[(unsigned char)'\f'] = 1;
+    t[0x1c] = 1; t[0x1d] = 1; t[0x1e] = 1;
+    return t;
+  }();
+  static const std::array<uint8_t, 256> PY_WS = [] {
+    std::array<uint8_t, 256> t{};
+    t[(unsigned char)' '] = 1;
+    for (int c = 9; c <= 13; ++c) t[c] = 1;
+    for (int c = 0x1c; c <= 0x1f; ++c) t[c] = 1;
+    return t;
+  }();
+  A3m out;
+  const char* const data = text.data();
+  const size_t total = text.size();
+  bool have = false, skip = false, hadInsertion = false;
+  int pending = 0;
+  size_t queryWidth = 0;
+  std::string kept;
+  std::vector<int> del;
+  auto flush = [&]() {
+    if (!have || skip) return;
+    if (out.seqs.empty()) {
+      if (hadInsertion) throw std::runtime_error("OFold: an A3M query row carries insertions");
+      queryWidth = kept.size();
+      if (queryWidth > 0) {
+        const size_t est = total / (queryWidth + 8) + 4;
+        if (est > 16) { out.seqs.reserve(est); out.dels.reserve(est); }
+      }
+    }
+    out.seqs.push_back(std::move(kept));
+    out.dels.push_back(std::move(del));
+    kept.clear(); del.clear();
+  };
   // str.splitlines(): \n, \r, \r\n and the rest of Python's line boundaries in ASCII (\v, \f, \x1c-\x1e)
   size_t at = 0;
-  while (at <= text.size()) {
+  while (at < total) {
     size_t end = at;
-    while (end < text.size() && !(text[end] == '\n' || text[end] == '\r' || text[end] == '\v' || text[end] == '\f' ||
-                                  (text[end] >= 0x1c && text[end] <= 0x1e))) ++end;
-    if (end == text.size() && at == text.size()) break;
-    const std::string line = pyStrip(text.substr(at, end - at));
+    while (end < total && !LINE_BRK[(unsigned char)data[end]]) ++end;
     size_t next = end + 1;
-    if (end < text.size() && text[end] == '\r' && end + 1 < text.size() && text[end + 1] == '\n') ++next;
+    if (end < total && data[end] == '\r' && end + 1 < total && data[end + 1] == '\n') ++next;
+    size_t a = at, b = end;
+    while (a < b && PY_WS[(unsigned char)data[a]]) ++a;
+    while (b > a && PY_WS[(unsigned char)data[b - 1]]) --b;
     at = next;
-    if (line.empty() || line[0] == '#' || line[0] == ';') { if (end >= text.size()) break; continue; }
-    if (line[0] == '>') {
-      if (have) records.push_back({header, seq});
-      header = pyStrip(line.substr(1)); seq.clear(); have = true;
-    } else if (have) {
-      seq += line;
+    if (a == b || data[a] == '#' || data[a] == ';') continue;
+    if (data[a] == '>') {
+      flush();
+      size_t ha = a + 1, hb = b;
+      while (ha < hb && PY_WS[(unsigned char)data[ha]]) ++ha;
+      while (hb > ha && PY_WS[(unsigned char)data[hb - 1]]) --hb;
+      size_t ra = ha;
+      while (ra < hb && std::isspace((unsigned char)data[ra])) ++ra;
+      size_t rb = ra;
+      while (rb < hb && !std::isspace((unsigned char)data[rb])) ++rb;
+      const std::string_view rid(data + ra, rb - ra);
+      skip = !rid.empty() && (rid.compare(0, 3, "ss_") == 0 || rid.compare(0, 3, "sa_") == 0 || rid.compare(0, 3, "aa_") == 0 ||
+                              (rid.size() >= 10 && rid.compare(rid.size() - 10, 10, "_consensus") == 0));
+      have = true; pending = 0; hadInsertion = false;
+      kept.clear(); del.clear();
+      if (!skip && queryWidth > 0) { kept.reserve(queryWidth); del.reserve(queryWidth); }
+    } else if (have && !skip) {
+      const size_t n = b - a;
+      const size_t old = kept.size();
+      kept.resize(old + n);
+      del.resize(old + n);
+      char* const kp = kept.data();
+      int* const dp = del.data();
+      size_t m = old;
+      for (size_t i = a; i < b; ++i) {
+        const unsigned char c = (unsigned char)data[i];
+        if (c == '.') continue;
+        if (c >= 128) throw std::runtime_error("OFold: an A3M row holds a character outside ASCII");
+        if (c <= 'Z') { kp[m] = (char)c; dp[m] = pending; ++m; pending = 0; }
+        else { ++pending; hadInsertion = true; }
+      }
+      kept.resize(m);
+      del.resize(m);
     }
-    if (end >= text.size()) break;
   }
-  if (have) records.push_back({header, seq});
-  A3m out;
-  for (auto& [h, s] : records) {
-    std::string rid;
-    {
-      size_t a = 0;
-      while (a < h.size() && std::isspace((unsigned char)h[a])) ++a;
-      size_t b = a;
-      while (b < h.size() && !std::isspace((unsigned char)h[b])) ++b;
-      rid = h.substr(a, b - a);
-    }
-    if (!rid.empty() && (rid.compare(0, 3, "ss_") == 0 || rid.compare(0, 3, "sa_") == 0 || rid.compare(0, 3, "aa_") == 0 ||
-                         (rid.size() >= 10 && rid.compare(rid.size() - 10, 10, "_consensus") == 0)))
-      continue;
-    std::string row, kept;
-    for (char c : s) if (c != '.') row += c;
-    std::vector<int> del;
-    int pending = 0;
-    for (unsigned char c : row) {
-      if (c >= 128) throw std::runtime_error("OFold: an A3M row holds a character outside ASCII");
-      if (c <= 'Z') { kept += (char)c; del.push_back(pending); pending = 0; }
-      else ++pending;
-    }
-    if (out.seqs.empty() && kept.size() != row.size()) throw std::runtime_error("OFold: an A3M query row carries insertions");
-    out.seqs.push_back(kept);
-    out.dels.push_back(del);
-  }
+  flush();
   if (out.seqs.empty()) throw std::runtime_error("OFold: an A3M holds no rows");
+  const size_t w0 = out.seqs[0].size();
   for (auto& s : out.seqs)
-    if (s.size() != out.seqs[0].size()) throw std::runtime_error("OFold: A3M rows differ in aligned width");
+    if (s.size() != w0) throw std::runtime_error("OFold: A3M rows differ in aligned width");
   return out;
 }
+// Open-addressed flat index hash table for string_view keys (8-byte slots, zero per-entry heap allocations).
+struct FlatIdxHash {
+  struct Slot { uint32_t h; int idx; };
+  std::vector<Slot> tab;
+  size_t mask = 0;
+  explicit FlatIdxHash(size_t expected) {
+    size_t cap = 16;
+    while (cap < expected * 2 + 4) cap <<= 1;
+    tab.assign(cap, {0u, -1});
+    mask = cap - 1;
+  }
+  static uint32_t hashSv(std::string_view sv) {
+    const size_t n = sv.size();
+    const char* p = sv.data();
+    uint64_t h1 = 14695981039346656037ULL ^ (uint64_t)n;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n;
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+      uint64_t w1, w2;
+      std::memcpy(&w1, p + i, 8);
+      std::memcpy(&w2, p + i + 8, 8);
+      h1 = (h1 ^ w1) * 0xbf58476d1ce4e5b9ULL;
+      h2 = (h2 ^ w2) * 0x94d049bb133111ebULL;
+    }
+    for (; i + 8 <= n; i += 8) {
+      uint64_t w;
+      std::memcpy(&w, p + i, 8);
+      h1 = (h1 ^ w) * 0xbf58476d1ce4e5b9ULL;
+    }
+    for (; i < n; ++i) h2 = (h2 ^ (uint8_t)p[i]) * 1099511628211ULL;
+    uint64_t h = h1 ^ (h2 >> 1) ^ (h2 << 17);
+    h ^= h >> 33;
+    return (uint32_t)(h ^ (h >> 16));
+  }
+  template <class KeyAt>
+  bool insert(int idx, std::string_view sv, const KeyAt& keyAt) {
+    const uint32_t h = hashSv(sv);
+    size_t pos = h & mask;
+    for (;;) {
+      Slot& s = tab[pos];
+      if (s.idx < 0) { s.h = h; s.idx = idx; return true; }
+      if (s.h == h && keyAt(s.idx) == sv) return false;
+      pos = (pos + 1) & mask;
+    }
+  }
+  template <class KeyAt>
+  bool contains(std::string_view sv, const KeyAt& keyAt) const {
+    const uint32_t h = hashSv(sv);
+    size_t pos = h & mask;
+    for (;;) {
+      const Slot& s = tab[pos];
+      if (s.idx < 0) return false;
+      if (s.h == h && keyAt(s.idx) == sv) return true;
+      pos = (pos + 1) & mask;
+    }
+  }
+};
+
 // unique_rows: the first occurrence of each row, rows also in `exclude` out
 inline std::vector<int> uniqueRows(const std::vector<std::string>& rows, const std::set<std::string>& exclude = {}) {
-  std::set<std::string> seen;
+  FlatIdxHash seen(rows.size());
+  auto rowAt = [&](int i) -> std::string_view { return rows[(size_t)i]; };
   std::vector<int> out;
-  for (size_t i = 0; i < rows.size(); ++i) {
-    if (!seen.insert(rows[i]).second) continue;
-    if (!exclude.count(rows[i])) out.push_back((int)i);
+  out.reserve(rows.size());
+  if (exclude.empty()) {
+    for (size_t i = 0; i < rows.size(); ++i)
+      if (seen.insert((int)i, rows[i], rowAt)) out.push_back((int)i);
+  } else {
+    std::vector<std::string_view> exclVec;
+    exclVec.reserve(exclude.size());
+    FlatIdxHash excl(exclude.size());
+    auto exclAt = [&](int i) -> std::string_view { return exclVec[(size_t)i]; };
+    for (const auto& s : exclude) {
+      const int id = (int)exclVec.size();
+      exclVec.emplace_back(s);
+      excl.insert(id, exclVec.back(), exclAt);
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const std::string_view sv(rows[i]);
+      if (seen.insert((int)i, sv, rowAt) && !excl.contains(sv, exclAt)) out.push_back((int)i);
+    }
   }
+  return out;
+}
+
+// Flat contiguous A3M storage used internally by featurise() to avoid O(rows) per-row heap allocations.
+struct FlatA3m {
+  std::vector<char> seqs;
+  std::vector<uint8_t> dels8;
+  std::unordered_map<size_t, int> bigDels;
+  std::vector<uint8_t> rowHasDel;
+  size_t rows = 0, width = 0;
+  std::string_view rowView(size_t r) const { return width ? std::string_view(seqs.data() + r * width, width) : std::string_view(); }
+  int delAt(size_t idx) const {
+    const uint8_t v = dels8[idx];
+    return v < 255 ? (int)v : bigDels.at(idx);
+  }
+};
+inline FlatA3m readA3mFlat(const std::string& text) {
+  static const std::array<uint8_t, 256> LINE_BRK = [] {
+    std::array<uint8_t, 256> t{};
+    t[(unsigned char)'\n'] = 1; t[(unsigned char)'\r'] = 1; t[(unsigned char)'\v'] = 1; t[(unsigned char)'\f'] = 1;
+    t[0x1c] = 1; t[0x1d] = 1; t[0x1e] = 1;
+    return t;
+  }();
+  static const std::array<uint8_t, 256> PY_WS = [] {
+    std::array<uint8_t, 256> t{};
+    t[(unsigned char)' '] = 1;
+    for (int c = 9; c <= 13; ++c) t[c] = 1;
+    for (int c = 0x1c; c <= 0x1f; ++c) t[c] = 1;
+    return t;
+  }();
+  FlatA3m out;
+  const char* const data = text.data();
+  const size_t total = text.size();
+  bool have = false, skip = false, hadInsertion = false, rowAnyDel = false, widthMismatch = false;
+  int pending = 0;
+  size_t curStart = 0;
+  auto flush = [&]() {
+    if (!have || skip) return;
+    const size_t curLen = out.seqs.size() - curStart;
+    if (out.rows == 0) {
+      if (hadInsertion) throw std::runtime_error("OFold: an A3M query row carries insertions");
+      out.width = curLen;
+      if (curLen > 0) {
+        const size_t estRows = total / (curLen + 8) + 4;
+        if (estRows > 16) {
+          out.seqs.reserve(estRows * curLen);
+          out.dels8.reserve(estRows * curLen);
+          out.rowHasDel.reserve(estRows);
+        }
+      }
+    } else if (curLen != out.width) {
+      widthMismatch = true;
+    }
+    out.rowHasDel.push_back(rowAnyDel ? 1 : 0);
+    ++out.rows;
+    curStart = out.seqs.size();
+  };
+  size_t at = 0;
+  while (at < total) {
+    size_t end = at;
+    while (end < total && !LINE_BRK[(unsigned char)data[end]]) ++end;
+    size_t next = end + 1;
+    if (end < total && data[end] == '\r' && end + 1 < total && data[end + 1] == '\n') ++next;
+    size_t a = at, b = end;
+    while (a < b && PY_WS[(unsigned char)data[a]]) ++a;
+    while (b > a && PY_WS[(unsigned char)data[b - 1]]) --b;
+    at = next;
+    if (a == b || data[a] == '#' || data[a] == ';') continue;
+    if (data[a] == '>') {
+      flush();
+      size_t ha = a + 1, hb = b;
+      while (ha < hb && PY_WS[(unsigned char)data[ha]]) ++ha;
+      while (hb > ha && PY_WS[(unsigned char)data[hb - 1]]) --hb;
+      size_t ra = ha;
+      while (ra < hb && std::isspace((unsigned char)data[ra])) ++ra;
+      size_t rb = ra;
+      while (rb < hb && !std::isspace((unsigned char)data[rb])) ++rb;
+      const std::string_view rid(data + ra, rb - ra);
+      skip = !rid.empty() && (rid.compare(0, 3, "ss_") == 0 || rid.compare(0, 3, "sa_") == 0 || rid.compare(0, 3, "aa_") == 0 ||
+                              (rid.size() >= 10 && rid.compare(rid.size() - 10, 10, "_consensus") == 0));
+      have = true; pending = 0; hadInsertion = false; rowAnyDel = false;
+      curStart = out.seqs.size();
+    } else if (have && !skip) {
+      const size_t n = b - a;
+      const size_t old = out.seqs.size();
+      out.seqs.resize(old + n);
+      out.dels8.resize(old + n);
+      char* const kp = out.seqs.data();
+      uint8_t* const dp = out.dels8.data();
+      size_t m = old;
+      for (size_t i = a; i < b; ++i) {
+        const unsigned char c = (unsigned char)data[i];
+        if (c == '.') continue;
+        if (c >= 128) throw std::runtime_error("OFold: an A3M row holds a character outside ASCII");
+        if (c <= 'Z') {
+          kp[m] = (char)c;
+          if (pending == 0) {
+            dp[m] = 0;
+          } else {
+            rowAnyDel = true;
+            if (pending < 255) { dp[m] = (uint8_t)pending; }
+            else { dp[m] = 255; out.bigDels[m] = pending; }
+            pending = 0;
+          }
+          ++m;
+        } else {
+          ++pending; hadInsertion = true;
+        }
+      }
+      out.seqs.resize(m);
+      out.dels8.resize(m);
+    }
+  }
+  flush();
+  if (out.rows == 0) throw std::runtime_error("OFold: an A3M holds no rows");
+  if (widthMismatch) throw std::runtime_error("OFold: A3M rows differ in aligned width");
   return out;
 }
 
@@ -675,6 +1031,8 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
   std::vector<int> compChain, compRes;
   std::vector<const Chain*> chains;
   std::vector<int> chainEntity, chainCopy;
+  using CompCacheKey = std::tuple<std::string, int, std::vector<std::string>>;
+  std::map<CompCacheKey, Component> compCache;
   for (size_t ent = 0; ent < entities.size(); ++ent)
     for (size_t copy = 0; copy < entities[ent].second.size(); ++copy) {
       const Chain& ch = in.chains[entities[ent].second[copy]];
@@ -684,18 +1042,24 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
       chainCopy.push_back((int)copy);
       const int monomer = ch.kind == "protein" ? PROTEIN : ch.kind == "rna" ? RNA : ch.kind == "dna" ? DNA : NONE;
       const size_t n = ch.codes.size();
+      comps.reserve(comps.size() + n);
+      compChain.reserve(compChain.size() + n);
+      compRes.reserve(compRes.size() + n);
       for (size_t i = 0; i < n; ++i) {
         const Entry& d = entry(ch.codes[i]);
         std::vector<std::string> drop;
         if (monomer) {
           const Family* fam = familyOfType(d.type);
-          std::string first = fam ? fam->first : (monomer == PROTEIN ? "N" : "P");
-          std::string second = fam ? fam->second : (monomer == PROTEIN ? "C" : "O3'");
-          if (i > 0 && !first.empty()) drop.push_back(first);
-          if (i < n - 1 && !second.empty()) drop.push_back(second);
+          const char* first = fam ? fam->first.c_str() : (monomer == PROTEIN ? "N" : "P");
+          const char* second = fam ? fam->second.c_str() : (monomer == PROTEIN ? "C" : "O3'");
+          if (i > 0 && first[0]) drop.emplace_back(first);
+          if (i < n - 1 && second[0]) drop.emplace_back(second);
         }
         if (auto it = declared.find({ch.id, (int)i + 1}); it != declared.end()) drop.insert(drop.end(), it->second.begin(), it->second.end());
-        comps.push_back(buildComponent(d, monomer, drop));
+        CompCacheKey ckey{d.code, monomer, drop};
+        auto cit = compCache.find(ckey);
+        if (cit == compCache.end()) cit = compCache.emplace(std::move(ckey), buildComponent(d, monomer, drop)).first;
+        comps.push_back(cit->second);
         compChain.push_back(ci);
         compRes.push_back((int)i);
       }
@@ -767,21 +1131,22 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
   // (np.unique(space, return_inverse=True): components numbered in order, every one present - the inverse is the id)
 
   // --- frames (processor._frames)
-  auto named = [&](const std::vector<std::string>& wanted) {
+  auto namedC = [&](const std::vector<const char*>& wanted) {
     std::vector<int> out = tokenCentre;
-    for (int t = 0; t < T; ++t)
-      for (int a : tokenAtoms[t]) if (atomNames[a] == wanted[t]) { out[t] = a; break; }
+    for (int t = 0; t < T; ++t) {
+      const char* w = wanted[t];
+      for (int a : tokenAtoms[t]) if (atomNames[a] == w) { out[t] = a; break; }
+    }
     return out;
   };
   std::vector<std::array<int, 3>> frames(T);
   {
-    std::vector<std::vector<int>> cols(3);
+    std::vector<const char*> wanted(T);
     for (int i = 0; i < 3; ++i) {
-      std::vector<std::string> wanted(T);
-      for (int t = 0; t < T; ++t) wanted[t] = frameNames(monomerOfToken[t])[i];
-      cols[i] = named(wanted);
+      for (int t = 0; t < T; ++t) wanted[t] = frameNamesC(monomerOfToken[t])[i];
+      auto col = namedC(wanted);
+      for (int t = 0; t < T; ++t) frames[t][i] = col[t];
     }
-    for (int t = 0; t < T; ++t) frames[t] = {cols[0][t], cols[1][t], cols[2][t]};
   }
   std::vector<std::vector<int>> spaceAtoms(spaces);
   for (int a = 0; a < A; ++a) spaceAtoms[atomComp[a]].push_back(a);
@@ -832,23 +1197,31 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     const int W = 1 + ELEMENT_VOCAB + 4 * NAME_VOCAB;
     F.atomFeatures.assign((size_t)A * W, 0.f);
     for (int a = 0; a < A; ++a) {
-      std::string name = atomNames[a];
-      bool encodable = name.size() <= 4;
-      for (unsigned char ch : name) if (ch < 32 || ch >= 96) encodable = false;
-      if (!encodable) {
-        const std::string el = elementSymbols()[atomZ[a] - 1];
-        const int n = ++seen[{F.atomChain[a], el}];
-        name = el + std::to_string(n);
+      const std::string& rawName = atomNames[a];
+      bool encodable = rawName.size() <= 4;
+      if (encodable) {
+        for (unsigned char ch : rawName) if (ch < 32 || ch >= 96) { encodable = false; break; }
       }
       float* row = &F.atomFeatures[(size_t)a * W];
       row[0] = 1.f;
       if (atomZ[a] < 1 || atomZ[a] > ELEMENT_VOCAB) throw std::runtime_error("OFold: atomic number " + std::to_string(atomZ[a]) + " is past its vocabulary");
       row[atomZ[a]] = 1.f;     // (1 + (z - 1))
-      std::string padded = name;
-      padded.resize(std::max<size_t>(4, padded.size()), ' ');
-      for (int c = 0; c < 4; ++c) {
-        const int v = std::min(63, std::max(0, (int)(unsigned char)padded[c] - 32));
-        row[1 + ELEMENT_VOCAB + c * NAME_VOCAB + v] = 1.f;
+      if (encodable) {
+        const size_t nlen = rawName.size();
+        for (int c = 0; c < 4; ++c) {
+          const int v = (c < (int)nlen ? (int)(unsigned char)rawName[c] : (int)' ') - 32;
+          row[1 + ELEMENT_VOCAB + c * NAME_VOCAB + v] = 1.f;
+        }
+      } else {
+        const std::string& el = elementSymbols()[atomZ[a] - 1];
+        const int n = ++seen[{F.atomChain[a], el}];
+        const std::string name = el + std::to_string(n);
+        const size_t nlen = name.size();
+        for (int c = 0; c < 4; ++c) {
+          const unsigned char ch = c < (int)nlen ? (unsigned char)name[c] : (unsigned char)' ';
+          const int v = std::min(63, std::max(0, (int)ch - 32));
+          row[1 + ELEMENT_VOCAB + c * NAME_VOCAB + v] = 1.f;
+        }
       }
     }
   }
@@ -875,9 +1248,9 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
 
   // --- representatives
   {
-    std::vector<std::string> wanted(T);
-    for (int t = 0; t < T; ++t) wanted[t] = representativeName(tokenClass_[t], monomerOfToken[t]);
-    F.representative = named(wanted);
+    std::vector<const char*> wanted(T);
+    for (int t = 0; t < T; ++t) wanted[t] = representativeNameC(tokenClass_[t], monomerOfToken[t]);
+    F.representative = namedC(wanted);
   }
 
   // --- token bonds (processor._token_bonds)
@@ -888,10 +1261,9 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     if (c.encoding == EXACT && c.monomer > 0) continue;
     for (auto& [i, j] : c.bonds) bond(atomToken[compAtom0[k] + i], atomToken[compAtom0[k] + j]);
   }
-  {
+  if (!in.bonds.empty()) {
     std::map<AtomKey, int> keyIndex;
-    for (int a = 0; a < A; ++a) keyIndex.emplace(F.keys[a], a);   // (a repeated key: the first, as Python's dict built in order keeps the LAST)
-    for (int a = 0; a < A; ++a) keyIndex[F.keys[a]] = a;
+    for (int a = 0; a < A; ++a) keyIndex[F.keys[a]] = a;   // (a repeated key: the last, as Python's dict built in order keeps the LAST)
     for (auto& [ka, kb] : in.bonds) {
       auto fa = keyIndex.find(ka), fb = keyIndex.find(kb);
       if (fa == keyIndex.end() || fb == keyIndex.end()) {
@@ -926,7 +1298,7 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
   for (size_t k = 0; k < comps.size(); ++k) lengths[compChain[k]] += 1;
   std::vector<bool> used(C);
   for (int ci = 0; ci < C; ++ci) used[ci] = chainMonomer[ci] >= PROTEIN && chainMonomer[ci] <= DNA && lengths[ci] >= MIN_EVIDENCE_CHAIN_LENGTH;
-  struct Pool { A3m u, p; };
+  struct Pool { FlatA3m u, p; };
   std::map<int, Pool> pools;
   for (int ci = 0; ci < C; ++ci) {
     const Chain& ch = *chains[ci];
@@ -934,113 +1306,214 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     // (a DNA chain carries no alignment in AlphaFold 3's input)
     if (ch.kind == "dna" || !ch.hasUnpaired || ch.unpaired.empty()) continue;
     Pool pool;
-    pool.u = readA3m(ch.unpaired);
-    if (ch.kind == "protein" && ch.hasPaired && !ch.paired.empty()) pool.p = readA3m(ch.paired);
-    else { pool.p.seqs = {pool.u.seqs[0]}; pool.p.dels = {pool.u.dels[0]}; }
+    pool.u = readA3mFlat(ch.unpaired);
+    if (ch.kind == "protein" && ch.hasPaired && !ch.paired.empty()) pool.p = readA3mFlat(ch.paired);
+    else {
+      pool.p.width = pool.u.width;
+      pool.p.rows = 1;
+      pool.p.seqs.assign(pool.u.seqs.begin(), pool.u.seqs.begin() + pool.u.width);
+      pool.p.dels8.assign(pool.u.dels8.begin(), pool.u.dels8.begin() + pool.u.width);
+      pool.p.rowHasDel = {pool.u.rowHasDel[0]};
+      if (!pool.u.bigDels.empty()) {
+        for (const auto& [k, v] : pool.u.bigDels) if (k < pool.u.width) pool.p.bigDels[k] = v;
+      }
+    }
     pools.emplace(ci, std::move(pool));
   }
   std::vector<int> token, dele;
   int S = 1;
+  std::vector<int> poolCols;
+  std::vector<std::vector<int>> uniqueUnpaired;
+  const int gapTok = GAP();
+  const auto& decAliased = decodeAliasedTable();
   if (!pools.empty()) {
-    std::vector<int> cols;
-    for (auto& [c, _] : pools) cols.push_back(c);
-    const int J = (int)cols.size();
-    std::vector<bool> protein(J);
-    std::set<std::string> queries;
-    for (int j = 0; j < J; ++j) { protein[j] = chainMonomer[cols[j]] == PROTEIN; if (protein[j]) queries.insert(pools[cols[j]].u.seqs[0]); }
-    std::vector<std::vector<int>> block = {std::vector<int>(J, 0)};
-    if (queries.size() >= 2) {
+    for (auto& [c, _] : pools) poolCols.push_back(c);
+    const int J = (int)poolCols.size();
+    std::vector<uint8_t> protein(J);
+    std::set<std::string_view> queries;
+    for (int j = 0; j < J; ++j) {
+      protein[j] = chainMonomer[poolCols[j]] == PROTEIN ? 1 : 0;
+      if (protein[j]) queries.emplace(pools[poolCols[j]].u.rowView(0));
+    }
+    const size_t keptLimit = (size_t)std::max(1, maxMsaRows / 2);
+    std::vector<int> blockFlat(J, 0);
+    size_t blockRows = 1;
+    if (queries.size() >= 2 && keptLimit > 1) {
       size_t depth = 0;
-      for (int c : cols) depth = std::max(depth, pools[c].p.seqs.size());
-      for (size_t k = 1; k < depth; ++k) {
-        std::vector<int> cells(J, -1);
+      for (int c : poolCols) depth = std::max(depth, pools[c].p.rows);
+      blockFlat.reserve(std::min(depth, keptLimit) * (size_t)J);
+      std::vector<int> cells(J);
+      for (size_t k = 1; k < depth && blockRows < keptLimit; ++k) {
         bool any = false;
         for (int j = 0; j < J; ++j) {
-          const auto& ps = pools[cols[j]].p.seqs;
-          if (protein[j] && k < ps.size() && ps[k].find_first_not_of('-') != std::string::npos) { cells[j] = (int)k; any = true; }
+          cells[j] = -1;
+          if (!protein[j]) continue;
+          const FlatA3m& ps = pools[poolCols[j]].p;
+          if (k < ps.rows) {
+            const std::string_view rowSv = ps.rowView(k);
+            bool nonGap = false;
+            for (char ch : rowSv) if (ch != '-') { nonGap = true; break; }
+            if (nonGap) { cells[j] = (int)k; any = true; }
+          }
         }
-        if (any) block.push_back(cells);
+        if (any) {
+          blockFlat.insert(blockFlat.end(), cells.begin(), cells.end());
+          ++blockRows;
+        }
       }
     }
-    const size_t keptRows = std::min(block.size(), (size_t)std::max(1, maxMsaRows / 2));
-    block.resize(keptRows);
+    uniqueUnpaired.resize(J);
     std::vector<std::vector<int>> stacks(J);
     size_t stackDepth = 0;
     for (int j = 0; j < J; ++j) {
-      std::set<std::string> consumed;
-      for (auto& row : block) if (row[j] >= 0) consumed.insert(pools[cols[j]].p.seqs[row[j]]);
-      stacks[j] = uniqueRows(pools[cols[j]].u.seqs, consumed);
-      stackDepth = std::max(stackDepth, stacks[j].size());
+      const Pool& pool = pools[poolCols[j]];
+      const FlatA3m& uA3m = pool.u;
+      FlatIdxHash seen(uA3m.rows);
+      auto uAt = [&](int i) -> std::string_view { return uA3m.rowView((size_t)i); };
+      auto& uAll = uniqueUnpaired[j];
+      uAll.reserve(uA3m.rows);
+      for (size_t i = 0; i < uA3m.rows; ++i) {
+        if (seen.insert((int)i, uA3m.rowView(i), uAt)) uAll.push_back((int)i);
+      }
+      FlatIdxHash consumed(blockRows);
+      auto pAt = [&](int i) -> std::string_view { return pool.p.rowView((size_t)i); };
+      for (size_t b = 0; b < blockRows; ++b) {
+        const int r = blockFlat[b * (size_t)J + j];
+        if (r >= 0) consumed.insert(r, pool.p.rowView((size_t)r), pAt);
+      }
+      auto& st = stacks[j];
+      st.reserve(uAll.size());
+      for (int idx : uAll) {
+        if (!consumed.contains(uA3m.rowView((size_t)idx), pAt)) st.push_back(idx);
+      }
+      stackDepth = std::max(stackDepth, st.size());
     }
-    std::vector<std::vector<int>> pairing = block;
-    std::vector<std::vector<bool>> isPaired;
-    for (auto& row : block) { std::vector<bool> f(J); for (int j = 0; j < J; ++j) f[j] = row[j] >= 0; isPaired.push_back(f); }
-    for (size_t r = 0; r < stackDepth; ++r) {
-      std::vector<int> row(J, -1);
-      for (int j = 0; j < J; ++j) if (r < stacks[j].size()) row[j] = stacks[j][r];
-      pairing.push_back(row);
-      isPaired.push_back(std::vector<bool>(J, false));
-    }
-    if ((int)pairing.size() > maxMsaRows) { pairing.resize(maxMsaRows); isPaired.resize(maxMsaRows); }
-    S = (int)pairing.size();
-    token.assign((size_t)S * T, GAP());
+    S = (int)std::min(blockRows + stackDepth, (size_t)maxMsaRows);
+    token.assign((size_t)S * T, gapTok);
     dele.assign((size_t)S * T, 0);
-    for (int t = 0; t < T; ++t) token[t] = tokenClass_[t];
+    for (int t = 0; t < T; ++t) token[t] = alias(tokenClass_[t]);
     for (int j = 0; j < J; ++j) {
-      const int c = cols[j];
+      const int c = poolCols[j];
       const Pool& pool = pools[c];
-      for (int s = 0; s < S; ++s) {
-        const int r = pairing[s][j];
-        const std::string* row = nullptr;
-        const std::vector<int>* dl = nullptr;
-        if (r >= 0) {
-          const A3m& src = isPaired[s][j] ? pool.p : pool.u;
-          row = &src.seqs[r]; dl = &src.dels[r];
-          if (row->size() != pool.u.seqs[0].size()) throw std::runtime_error("OFold: a paired A3M row's width is not its chain's");
+      const size_t expectedW = pool.u.width;
+      const auto& cToks = chainTokens[c];
+      const int cMon = chainMonomer[c];
+      bool contiguous = !cToks.empty() && cToks.size() == expectedW && cMon >= PROTEIN && cMon <= DNA;
+      const int t0 = contiguous ? cToks[0] : 0;
+      if (contiguous) {
+        for (size_t x = 0; x < expectedW; ++x) {
+          if (cToks[x] != t0 + (int)x || position[t0 + (int)x] != (int)x || monomerOfToken[t0 + (int)x] != cMon) {
+            contiguous = false; break;
+          }
         }
-        for (int t : chainTokens[c]) {
-          const int at = position[t];
-          if (s > 0) token[(size_t)s * T + t] = decode(classMonomer(tokenClass_[t]), row ? (unsigned char)(*row)[at] : '-');
-          dele[(size_t)s * T + t] = row ? (*dl)[at] : 0;
+      }
+      const auto& st = stacks[j];
+      for (int s = 0; s < S; ++s) {
+        int r = -1;
+        bool pairedRow = false;
+        if ((size_t)s < blockRows) {
+          r = blockFlat[(size_t)s * (size_t)J + j];
+          pairedRow = r >= 0;
+        } else {
+          const size_t si = (size_t)s - blockRows;
+          if (si < st.size()) r = st[si];
+        }
+        const FlatA3m* src = nullptr;
+        if (r >= 0) {
+          src = pairedRow ? &pool.p : &pool.u;
+          if (src->width != expectedW) throw std::runtime_error("OFold: a paired A3M row's width is not its chain's");
+        }
+        if (contiguous) {
+          if (src) {
+            const size_t base = (size_t)r * expectedW;
+            if (s > 0) {
+              int* const tDst = token.data() + (size_t)s * T + t0;
+              const char* const rPtr = src->seqs.data() + base;
+              const int* const lut = decAliased[cMon].data();
+              for (size_t x = 0; x < expectedW; ++x) tDst[x] = lut[(unsigned char)rPtr[x]];
+            }
+            if (src->rowHasDel[(size_t)r]) {
+              int* const dDst = dele.data() + (size_t)s * T + t0;
+              const uint8_t* const dPtr = src->dels8.data() + base;
+              if (src->bigDels.empty()) {
+                for (size_t x = 0; x < expectedW; ++x) dDst[x] = (int)dPtr[x];
+              } else {
+                for (size_t x = 0; x < expectedW; ++x) dDst[x] = src->delAt(base + x);
+              }
+            }
+          }
+        } else {
+          const size_t base = src ? (size_t)r * expectedW : 0;
+          const char* const rPtr = src ? src->seqs.data() + base : nullptr;
+          const bool hasDel = src && src->rowHasDel[(size_t)r];
+          for (int t : cToks) {
+            const int at = position[t];
+            if (s > 0) token[(size_t)s * T + t] = decAliased[monomerOfToken[t]][rPtr ? (unsigned char)rPtr[at] : (unsigned char)'-'];
+            if (hasDel) dele[(size_t)s * T + t] = src->delAt(base + (size_t)at);
+          }
         }
       }
     }
   } else {
-    token.assign(tokenClass_.begin(), tokenClass_.end());
+    token.resize(T);
+    for (int t = 0; t < T; ++t) token[t] = alias(tokenClass_[t]);
     dele.assign(T, 0);
   }
-  for (auto& v : token) v = alias(v);
-  for (int s = 1; s < S; ++s) for (int t = 0; t < T; ++t) if (!used[tokenChain[t]]) token[(size_t)s * T + t] = GAP();
-  for (int s = 0; s < S; ++s) for (int t = 0; t < T; ++t) if (!used[tokenChain[t]]) dele[(size_t)s * T + t] = 0;
   std::vector<double> profile((size_t)T * NUM_TOKENS, 0.0), deletionMean(T, 0.0);
   for (int t = 0; t < T; ++t) profile[(size_t)t * NUM_TOKENS + alias(tokenClass_[t])] = 1.0;
-  for (auto& [c, pool] : pools) {
-    const std::vector<int> u = uniqueRows(pool.u.seqs);
-    const size_t width = pool.u.seqs[0].size();
-    std::vector<double> counts(width * NUM_TOKENS, 0.0), dsum(width, 0.0);
-    for (int r : u) {
-      const std::string& row = pool.u.seqs[r];
-      for (size_t x = 0; x < width; ++x) {
-        counts[x * NUM_TOKENS + alias(decode(chainMonomer[c], (unsigned char)row[x]))] += 1;
-        dsum[x] += pool.u.dels[r][x];
+  for (size_t j = 0; j < poolCols.size(); ++j) {
+    const int c = poolCols[j];
+    const FlatA3m& uA3m = pools[c].u;
+    const std::vector<int>& u = uniqueUnpaired[j];
+    const size_t width = uA3m.width;
+    const int* const lut = decAliased[chainMonomer[c]].data();
+    const double invDenom = (double)u.size();
+    const bool noBig = uA3m.bigDels.empty();
+    std::vector<double> colProf(width * NUM_TOKENS, 0.0), colDelMean(width, 0.0);
+    constexpr size_t BX = 64;
+    uint32_t countsTile[BX * NUM_TOKENS];
+    int64_t dsumTile[BX];
+    for (size_t x0 = 0; x0 < width; x0 += BX) {
+      const size_t bxLen = std::min(BX, width - x0);
+      std::memset(countsTile, 0, bxLen * NUM_TOKENS * sizeof(uint32_t));
+      std::memset(dsumTile, 0, bxLen * sizeof(int64_t));
+      for (int r : u) {
+        const size_t base = (size_t)r * width + x0;
+        const char* const rPtr = uA3m.seqs.data() + base;
+        for (size_t bx = 0; bx < bxLen; ++bx) ++countsTile[bx * NUM_TOKENS + lut[(unsigned char)rPtr[bx]]];
+        if (uA3m.rowHasDel[(size_t)r]) {
+          if (noBig) {
+            const uint8_t* const dPtr = uA3m.dels8.data() + base;
+            for (size_t bx = 0; bx < bxLen; ++bx) dsumTile[bx] += dPtr[bx];
+          } else {
+            for (size_t bx = 0; bx < bxLen; ++bx) dsumTile[bx] += uA3m.delAt(base + bx);
+          }
+        }
+      }
+      for (size_t bx = 0; bx < bxLen; ++bx) {
+        double* const dst = colProf.data() + (x0 + bx) * NUM_TOKENS;
+        const uint32_t* const src = countsTile + bx * NUM_TOKENS;
+        for (int k = 0; k < NUM_TOKENS; ++k) dst[k] = (double)src[k] / invDenom;
+        colDelMean[x0 + bx] = (double)dsumTile[bx] / invDenom;
       }
     }
     for (int t : chainTokens[c]) {
-      for (int k = 0; k < NUM_TOKENS; ++k) profile[(size_t)t * NUM_TOKENS + k] = counts[(size_t)position[t] * NUM_TOKENS + k] / (double)u.size();
-      deletionMean[t] = dsum[position[t]] / (double)u.size();
+      const size_t p = (size_t)position[t];
+      std::memcpy(profile.data() + (size_t)t * NUM_TOKENS, colProf.data() + p * NUM_TOKENS, NUM_TOKENS * sizeof(double));
+      deletionMean[t] = colDelMean[p];
     }
   }
   for (int ci = 0; ci < C; ++ci) {
     if (chainMonomer[ci] == PROTEIN || chainTokens[ci].empty()) continue;
     for (int s = 0; s < S; ++s) {
       bool gapped = true;
-      for (int t : chainTokens[ci]) if (token[(size_t)s * T + t] != GAP()) { gapped = false; break; }
+      for (int t : chainTokens[ci]) if (token[(size_t)s * T + t] != gapTok) { gapped = false; break; }
       if (gapped) for (int t : chainTokens[ci]) token[(size_t)s * T + t] = token[t];
     }
   }
   F.S = S;
-  F.msaTokens = token;
-  F.msaDeletions = dele;
+  F.msaTokens = std::move(token);
+  F.msaDeletions = std::move(dele);
   {
     const int W = 2 * NUM_TOKENS + 1;
     F.tokenFeatures.assign((size_t)T * W, 0.f);
@@ -1084,9 +1557,11 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     std::set<int> distinct;
     for (int t : chainTokens[ci]) distinct.insert(position[t]);
     if ((int)distinct.size() < MIN_EVIDENCE_CHAIN_LENGTH) continue;
+    std::vector<std::vector<int>> posToTokens(lengths[ci]);
+    for (int t : chainTokens[ci]) posToTokens[position[t]].push_back(t);
     for (size_t slot = 0; slot < ch.templates.size() && slot < (size_t)MAX_TEMPLATES; ++slot) {
       const Template& tm = ch.templates[slot];
-      for (int t : chainTokens[ci]) residue[slot * T + t] = GAP();
+      for (int t : chainTokens[ci]) residue[slot * T + t] = gapTok;
       auto pk = packedOf.find({ci, (int)slot});
       const int frame = pk != packedOf.end() ? pk->second : (packedOf[{ci, (int)slot}] = packed++);
       // _template_chain: the template's first chain, every residue (unresolved ones included), N CA C CB (or C4' C1' C3' C1')
@@ -1107,10 +1582,11 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
           try { d = &entry(r.resName); } catch (const std::exception&) { d = nullptr; }   // (`ccd.get(rn) or {}`)
           cls = std::get<1>(tokenClass(r.resName, d, monomer));
         }
-        for (int t : chainTokens[ci]) {
-          if (position[t] != q) continue;
+        if (q < 0 || q >= lengths[ci]) continue;
+        const std::array<double, 3>* atomPtrs[4] = {r.atom(names[0]), r.atom(names[1]), r.atom(names[2]), r.atom(names[3])};
+        for (int t : posToTokens[q]) {
           for (int i = 0; i < 4; ++i) {
-            const auto* p = r.atom(names[i]);
+            const auto* p = atomPtrs[i];
             const size_t at = (((size_t)slot * T + t) * 4 + i);
             if (p) {   // (AlphaFold 3's Structure holds coordinates as float32)
               for (int x = 0; x < 3; ++x) tpos[at * 3 + x] = (double)(float)(*p)[x];
@@ -1127,16 +1603,23 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     }
   }
   // _template_geometry
-  std::vector<double> pb((size_t)NT * T * 3), pbm((size_t)NT * T), unit((size_t)NT * T * T * 3), bbm((size_t)NT * T);
+  std::vector<double> pb((size_t)NT * T * 3), pbm((size_t)NT * T), bbm((size_t)NT * T);
   std::vector<std::array<std::array<double, 3>, 3>> rot((size_t)NT * T);
-  for (int s = 0; s < NT; ++s)
+  const int glyTok = tok("G");
+  std::array<bool, NUM_TEMPLATE_SLOTS> slotActive{};
+  for (int s = 0; s < NT; ++s) {
+    bool active = false;
+    for (int t = 0; t < T; ++t) if (frameOf[(size_t)s * T + t] >= 0) { active = true; break; }
+    slotActive[s] = active;
+    if (!active) continue;
     for (int t = 0; t < T; ++t) {
       const size_t st = (size_t)s * T + t;
+      if (frameOf[st] < 0) continue;
       const double* n = &tpos[(st * 4 + 0) * 3];
       const double* a = &tpos[(st * 4 + 1) * 3];
       const double* c = &tpos[(st * 4 + 2) * 3];
       const double* b = &tpos[(st * 4 + 3) * 3];
-      const bool gly = residue[st] == tok("G");
+      const bool gly = residue[st] == glyTok;
       for (int x = 0; x < 3; ++x) pb[st * 3 + x] = gly ? a[x] : b[x];
       pbm[st] = gly ? present[st * 4 + 1] : present[st * 4 + 3];
       double first[3], second[3];
@@ -1153,6 +1636,7 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
       for (int x = 0; x < 3; ++x) { rot[st][0][x] = e1[x]; rot[st][1][x] = e2[x]; rot[st][2][x] = e3[x]; }
       bbm[st] = present[st * 4 + 0] * present[st * 4 + 1] * present[st * 4 + 2];
     }
+  }
   float lower[39], upper[39];
   {
     const double step = (50.75 - 3.25) / 38.0;
@@ -1167,31 +1651,117 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
   F.pseudoBetaMask.assign((size_t)NT * T * T, 0.f);
   F.unitVector.assign((size_t)NT * T * T * 3, 0.f);
   F.backboneFrameMask.assign((size_t)NT * T * T, 0.f);
-  for (int s = 0; s < NT; ++s)
-    for (int i = 0; i < T; ++i) {
-      const size_t si = (size_t)s * T + i;
-      const double* ai = &tpos[(si * 4 + 1) * 3];
-      for (int j = 0; j < T; ++j) {
-        const size_t sj = (size_t)s * T + j;
-        const double same = frameOf[si] == frameOf[sj] && frameOf[si] >= 0 ? 1.0 : 0.0;
-        const double pb2 = pbm[si] * pbm[sj] * same, bb2 = bbm[si] * bbm[sj] * same;
-        const size_t ij = si * T + j;
-        F.pseudoBetaMask[ij] = (float)pb2;
-        F.backboneFrameMask[ij] = (float)bb2;
-        double d2 = 0;
-        for (int x = 0; x < 3; ++x) { const double d = pb[si * 3 + x] - pb[sj * 3 + x]; d2 += d * d; }
-        const float d2f = (float)d2;
-        for (int k = 0; k < 39; ++k)
-          F.distogram[ij * 39 + k] = (float)((d2f > lower[k] && d2f < upper[k] ? 1.0 : 0.0) * pb2);
-        const double* aj = &tpos[(sj * 4 + 1) * 3];
-        double diff[3], local[3];
-        for (int x = 0; x < 3; ++x) diff[x] = aj[x] - ai[x];
-        for (int k = 0; k < 3; ++k) local[k] = rot[si][k][0] * diff[0] + rot[si][k][1] * diff[1] + rot[si][k][2] * diff[2];
-        const double ln = std::sqrt(local[0] * local[0] + local[1] * local[1] + local[2] * local[2]) + 1e-06;
-        for (int k = 0; k < 3; ++k) F.unitVector[ij * 3 + k] = (float)(local[k] / ln * bb2);
+  struct ActiveTok {
+    int j, frame;
+    double pbm, bbm;
+    double pb0, pb1, pb2;
+    double a0, a1, a2;
+  };
+  std::vector<int> negJList;
+  std::vector<ActiveTok> activeJ;
+  negJList.reserve(T);
+  activeJ.reserve(T);
+  for (int s = 0; s < NT; ++s) {
+    if (!slotActive[s]) continue;
+    negJList.clear();
+    activeJ.clear();
+    const size_t sBase = (size_t)s * T;
+    for (int j = 0; j < T; ++j) {
+      const size_t sj = sBase + j;
+      if (frameOf[sj] >= 0) {
+        const double* const aj = &tpos[(sj * 4 + 1) * 3];
+        const double* const pbj = &pb[sj * 3];
+        activeJ.push_back({j, frameOf[sj], pbm[sj], bbm[sj], pbj[0], pbj[1], pbj[2], aj[0], aj[1], aj[2]});
+        if (std::signbit(aj[0]) && std::signbit(aj[1]) && std::signbit(aj[2])) negJList.push_back(j);
       }
     }
-  F.residueTypeIds = residue;
+    const size_t nAct = activeJ.size();
+    const ActiveTok* const actPtr = activeJ.data();
+    for (int i = 0; i < T; ++i) {
+      const size_t si = sBase + i;
+      const int fi = frameOf[si];
+      const size_t rowBase = si * (size_t)T;
+      if (fi < 0) {
+        for (int j : negJList) {
+          float* const u = &F.unitVector[(rowBase + (size_t)j) * 3];
+          u[0] = -0.0f; u[1] = -0.0f; u[2] = -0.0f;
+        }
+        continue;
+      }
+      const double* const ai = &tpos[(si * 4 + 1) * 3];
+      const double ai0 = ai[0], ai1 = ai[1], ai2 = ai[2];
+      const double pbi0 = pb[si * 3], pbi1 = pb[si * 3 + 1], pbi2 = pb[si * 3 + 2];
+      const double pbmi = pbm[si], bbmi = bbm[si];
+      const double r00 = rot[si][0][0], r01 = rot[si][0][1], r02 = rot[si][0][2];
+      const double r10 = rot[si][1][0], r11 = rot[si][1][1], r12 = rot[si][1][2];
+      const double r20 = rot[si][2][0], r21 = rot[si][2][1], r22 = rot[si][2][2];
+      if (nAct < (size_t)T) {
+        const double d0n = 0.0 - ai0, d1n = 0.0 - ai1, d2n = 0.0 - ai2;
+        const bool negSign0 = std::signbit(r00 * d0n + r01 * d1n + r02 * d2n);
+        const bool negSign1 = std::signbit(r10 * d0n + r11 * d1n + r12 * d2n);
+        const bool negSign2 = std::signbit(r20 * d0n + r21 * d1n + r22 * d2n);
+        if (negSign0 || negSign1 || negSign2) {
+          const float u0 = negSign0 ? -0.0f : 0.0f;
+          const float u1 = negSign1 ? -0.0f : 0.0f;
+          const float u2 = negSign2 ? -0.0f : 0.0f;
+          for (int j = 0; j < T; ++j) {
+            if (frameOf[sBase + j] >= 0) continue;
+            float* const u = &F.unitVector[(rowBase + (size_t)j) * 3];
+            u[0] = u0; u[1] = u1; u[2] = u2;
+          }
+        }
+      }
+      float* const distRow = F.distogram.data() + rowBase * 39;
+      float* const pbmRow = F.pseudoBetaMask.data() + rowBase;
+      float* const bbmRow = F.backboneFrameMask.data() + rowBase;
+      float* const unitRow = F.unitVector.data() + rowBase * 3;
+      for (size_t ajIdx = 0; ajIdx < nAct; ++ajIdx) {
+        const ActiveTok& at = actPtr[ajIdx];
+        const size_t j = (size_t)at.j;
+        const bool same = at.frame == fi;
+        const double pb2 = same ? pbmi * at.pbm : 0.0;
+        const double bb2 = same ? bbmi * at.bbm : 0.0;
+        if (pb2 != 0.0) {
+          pbmRow[j] = (float)pb2;
+          const double dx = pbi0 - at.pb0;
+          const double dy = pbi1 - at.pb1;
+          const double dz = pbi2 - at.pb2;
+          const float d2f = (float)(dx * dx + dy * dy + dz * dz);
+          if (d2f > lower[0] && d2f < upper[38]) {
+            if (d2f > lower[38]) {
+              distRow[j * 39 + 38] = (float)pb2;
+            } else {
+              int lo = 0, hi = 38;
+              int mid = 19; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+              mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+              mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+              mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+              mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+              if (d2f >= lower[lo + 1]) ++lo;
+              if (d2f > lower[lo] && d2f < upper[lo]) distRow[j * 39 + lo] = (float)pb2;
+            }
+          }
+        }
+        const double df0 = at.a0 - ai0, df1 = at.a1 - ai1, df2 = at.a2 - ai2;
+        const double l0 = r00 * df0 + r01 * df1 + r02 * df2;
+        const double l1 = r10 * df0 + r11 * df1 + r12 * df2;
+        const double l2 = r20 * df0 + r21 * df1 + r22 * df2;
+        float* const u = unitRow + j * 3;
+        if (bb2 != 0.0) {
+          bbmRow[j] = (float)bb2;
+          const double ln = std::sqrt(l0 * l0 + l1 * l1 + l2 * l2) + 1e-06;
+          u[0] = (float)(l0 / ln * bb2);
+          u[1] = (float)(l1 / ln * bb2);
+          u[2] = (float)(l2 / ln * bb2);
+        } else {
+          if (std::signbit(l0)) u[0] = -0.0f;
+          if (std::signbit(l1)) u[1] = -0.0f;
+          if (std::signbit(l2)) u[2] = -0.0f;
+        }
+      }
+    }
+  }
+  F.residueTypeIds = std::move(residue);
   return F;
 }
 
@@ -1348,47 +1918,117 @@ inline OfoldExport exportOfold(const Args& args) {
 
   // the structure's records, in OFold's atom order (its chains grouped by entity), and the output's tokens
   out.chainIds = F.chainIds;
-  static const std::string CHAIN_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  auto letterOf = [&](int c) { const std::string& id = F.chainIds[c]; return id.size() == 1 ? id : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]); };
-  auto padStart = [](const std::string& s, size_t n) { return s.size() >= n ? s : std::string(n - s.size(), ' ') + s; };
-  auto padEnd = [](const std::string& s, size_t n) { return s.size() >= n ? s : s + std::string(n - s.size(), ' '); };
-  auto fixed3 = [](double v) { char b[64]; snprintf(b, sizeof b, "%.3f", v); return std::string(b); };
-  auto quote = [](const std::string& s) {
-    std::string o = "\"";
+  static const char CHAIN_CHARACTERS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  auto letterOf = [&](int c) -> char { const std::string& id = F.chainIds[c]; return id.size() == 1 ? id[0] : CHAIN_CHARACTERS[c % 62]; };
+  auto appendQuote = [](std::string& o, const std::string& s) {
+    o += '"';
     for (unsigned char c : s) {
       if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
-      else if (c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+      else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
       else o += (char)c;
     }
-    return o + "\"";
+    o += '"';
+  };
+  auto appendInt = [](std::string& o, int v) {
+    char b[16];
+    char* p = b + sizeof b;
+    unsigned int uv = v < 0 ? (unsigned int)(-(int64_t)v) : (unsigned int)v;
+    do { *--p = (char)('0' + (uv % 10)); uv /= 10; } while (uv);
+    if (v < 0) *--p = '-';
+    o.append(p, (size_t)(b + sizeof b - p));
+  };
+  auto appendPadStart = [](std::string& o, const char* s, size_t len, size_t n) {
+    if (len < n) o.append(n - len, ' ');
+    o.append(s, len);
+  };
+  auto appendPadStartInt = [](std::string& o, int v, size_t n) {
+    char b[16];
+    char* p = b + sizeof b;
+    unsigned int uv = v < 0 ? (unsigned int)(-(int64_t)v) : (unsigned int)v;
+    do { *--p = (char)('0' + (uv % 10)); uv /= 10; } while (uv);
+    if (v < 0) *--p = '-';
+    const size_t len = (size_t)(b + sizeof b - p);
+    if (len < n) o.append(n - len, ' ');
+    o.append(p, len);
+  };
+  auto appendFixed3Int = [](std::string& o, int v) {
+    char b[24];
+    char* p = b + 20;
+    unsigned int uv = (unsigned int)v;
+    do { *--p = (char)('0' + (uv % 10)); uv /= 10; } while (uv);
+    b[20] = '.'; b[21] = '0'; b[22] = '0'; b[23] = '0';
+    const size_t len = (size_t)(b + 24 - p);
+    if (len < 8) o.append(8 - len, ' ');
+    o.append(p, len);
   };
   std::string pdb, atomMetadata;
+  pdb.reserve((size_t)A * 82 + F.chainIds.size() * 4 + 8);
+  atomMetadata.reserve((size_t)A * 48);
+  const bool hasBonds = !in.bonds.empty();
   std::map<ofold::AtomKey, int> atomOrder;
+  const auto& elems = elementSymbols();
   for (int a = 0; a < A; ++a) {
     const int c = F.atomChain[a];
     const std::string& kind = F.chainKinds[c];
     const bool het = F.atomHetero[a];
-    std::string resName = F.atomResName[a];
-    if (!het && (kind == "dna" || kind == "rna") && resName != "UNK") resName = padStart(resName, 3);
+    const std::string& rawRes = F.atomResName[a];
+    std::string resNameBuf;
+    const std::string* resPtr = &rawRes;
+    if (!het && (kind == "dna" || kind == "rna") && rawRes != "UNK" && rawRes.size() < 3) {
+      resNameBuf.assign(3 - rawRes.size(), ' ');
+      resNameBuf += rawRes;
+      resPtr = &resNameBuf;
+    }
+    const std::string& resName = *resPtr;
     const int z = F.atomElement[a];
-    const std::string element = elementSymbols()[z - 1];
-    const std::string symbol = element.size() == 1 ? element : element.substr(0, 1) + [&] {
-      std::string r = element.substr(1); for (auto& ch : r) ch = (char)std::tolower((unsigned char)ch); return r; }();
+    const std::string& element = elems[z - 1];
     const std::string& name = F.keys[a].atom;
-    const std::string field = name.size() < 4 && symbol.size() == 1 ? padEnd(" " + name, 4) : padEnd(name, 4).substr(0, 4);
     const int molecule = kind == "protein" ? 1 : kind == "dna" ? 2 : kind == "rna" ? 3 : 4;
-    atomOrder[F.keys[a]] = a;
-    atomMetadata += (a ? "," : "") + std::string("[") + std::to_string(a) + "," + quote(F.keys[a].chain) + "," + std::to_string(F.keys[a].residue)
-                  + "," + quote(resName) + "," + quote(name) + "," + quote(element) + "," + std::to_string(molecule) + "," + (het ? "1" : "0") + "]";
-    pdb += std::string(het ? "HETATM" : "ATOM  ") + padStart(std::to_string((a + 1) % 100000), 5) + " " + field + " "
-         + padStart(resName.substr(0, 3), 3) + " " + letterOf(c) + padEnd(padStart(std::to_string(F.keys[a].residue), 4), 8)
-         + padStart(fixed3(std::floor(a / 1000.0)), 8) + padStart(fixed3(a % 1000), 8) + padStart(fixed3(0), 8)
-         + "  1.00  0.00          " + padStart(element, 2) + "\n";
-    if (a + 1 == A || F.atomChain[a + 1] != c) pdb += "TER\n";
+    if (hasBonds) atomOrder[F.keys[a]] = a;
+    if (a) atomMetadata += ',';
+    atomMetadata += '['; appendInt(atomMetadata, a); atomMetadata += ',';
+    appendQuote(atomMetadata, F.keys[a].chain); atomMetadata += ',';
+    appendInt(atomMetadata, F.keys[a].residue); atomMetadata += ',';
+    appendQuote(atomMetadata, resName); atomMetadata += ',';
+    appendQuote(atomMetadata, name); atomMetadata += ',';
+    appendQuote(atomMetadata, element); atomMetadata += ',';
+    atomMetadata += (char)('0' + molecule); atomMetadata += ',';
+    atomMetadata += het ? '1' : '0'; atomMetadata += ']';
+    pdb.append(het ? "HETATM" : "ATOM  ", 6);
+    appendPadStartInt(pdb, (a + 1) % 100000, 5);
+    pdb += ' ';
+    if (name.size() < 4 && element.size() == 1) {
+      pdb += ' ';
+      pdb.append(name.data(), name.size());
+      if (name.size() + 1 < 4) pdb.append(3 - name.size(), ' ');
+    } else {
+      const size_t nCopy = std::min<size_t>(name.size(), 4);
+      pdb.append(name.data(), nCopy);
+      if (nCopy < 4) pdb.append(4 - nCopy, ' ');
+    }
+    pdb += ' ';
+    appendPadStart(pdb, resName.data(), std::min<size_t>(resName.size(), 3), 3);
+    pdb += ' ';
+    pdb += letterOf(c);
+    {
+      const size_t before = pdb.size();
+      appendPadStartInt(pdb, F.keys[a].residue, 4);
+      const size_t written = pdb.size() - before;
+      if (written < 8) pdb.append(8 - written, ' ');
+    }
+    appendFixed3Int(pdb, a / 1000);
+    appendFixed3Int(pdb, a % 1000);
+    pdb.append("   0.000  1.00  0.00          ", 30);
+    appendPadStart(pdb, element.data(), element.size(), 2);
+    pdb += '\n';
+    if (a + 1 == A || F.atomChain[a + 1] != c) pdb.append("TER\n", 4);
   }
-  {   // a LINK record for each declared bond, first (the port copies every line that is not an atom record)
+  if (hasBonds) {   // a LINK record for each declared bond, first (the port copies every line that is not an atom record)
     std::vector<std::pair<LinkEnd, LinkEnd>> bonds;
-    auto chainOf = [&](const std::string& id) { for (size_t c = 0; c < F.chainIds.size(); ++c) if (F.chainIds[c] == id) return letterOf((int)c); return id; };
+    auto chainOf = [&](const std::string& id) {
+      for (size_t c = 0; c < F.chainIds.size(); ++c) if (F.chainIds[c] == id) return std::string(1, letterOf((int)c));
+      return id;
+    };
     for (auto& [x, y] : in.bonds) bonds.push_back({LinkEnd{chainOf(x.chain), x.residue, x.atom}, LinkEnd{chainOf(y.chain), y.residue, y.atom}});
     std::vector<std::string> records;
     for (size_t at = 0; at < pdb.size();) {
@@ -1398,19 +2038,27 @@ inline OfoldExport exportOfold(const Args& args) {
     }
     std::string links;
     for (auto& line : pdbLinkRecords(records, bonds)) links += line + "\n";
-    pdb = links + pdb;
+    if (!links.empty()) pdb = links + pdb;
   }
-  out.pdb = pdb + "END\n";
-  std::string conf = "{\"tokens\":[";
-  for (int t = 0; t < T; ++t) conf += (t ? "," : "") + std::to_string(t);
+  pdb.append("END\n", 4);
+  out.pdb = std::move(pdb);
+  std::string conf;
+  conf.reserve((size_t)T * 14 + atomMetadata.size() + in.bonds.size() * 16 + 128);
+  conf += "{\"tokens\":[";
+  for (int t = 0; t < T; ++t) { if (t) conf += ','; appendInt(conf, t); }
   conf += "],\"token_chain_ids\":[";
-  for (int t = 0; t < T; ++t) conf += (t ? "," : "") + quote(F.chainIds[F.tokenChain[t]]);
+  for (int t = 0; t < T; ++t) { if (t) conf += ','; appendQuote(conf, F.chainIds[F.tokenChain[t]]); }
   conf += "],\"token_res_ids\":[";
-  for (int t = 0; t < T; ++t) conf += (t ? "," : "") + std::to_string(F.tokenResidue[t] + 1);
-  conf += "],\"atoms\":[" + atomMetadata + "],\"bonds\":[";
-  for (size_t b = 0; b < in.bonds.size(); ++b)
-    conf += (b ? "," : "") + std::string("[") + std::to_string(atomOrder.at(in.bonds[b].first)) + "," + std::to_string(atomOrder.at(in.bonds[b].second)) + "]";
-  out.confidence = conf + "]}";
+  for (int t = 0; t < T; ++t) { if (t) conf += ','; appendInt(conf, F.tokenResidue[t] + 1); }
+  conf += "],\"atoms\":[";
+  conf += atomMetadata;
+  conf += "],\"bonds\":[";
+  for (size_t b = 0; b < in.bonds.size(); ++b) {
+    if (b) conf += ',';
+    conf += '['; appendInt(conf, atomOrder.at(in.bonds[b].first)); conf += ','; appendInt(conf, atomOrder.at(in.bonds[b].second)); conf += ']';
+  }
+  conf += "]}";
+  out.confidence = std::move(conf);
   out.said.push_back("ofold: " + std::to_string(T) + " tokens, " + std::to_string(A) + " atoms, " + std::to_string(F.S) + " MSA rows, "
                      + std::to_string(F.chainIds.size()) + " chains");
   return out;
