@@ -1199,6 +1199,60 @@ inline void spreadOverCopies(std::vector<std::string>& a3ms, const std::vector<s
   for (auto& p : proteins) a3ms.push_back(own[std::find(held.begin(), held.end(), p) - held.begin()]);
 }
 
+// The inter-chain covalent bonds the two models' samplers hold together: Boltz-2's
+// ConnectionsPotential (boltz/model/potentials/potentials.py) and Protenix-2's
+// InterchainBondPotential (protenix/tfg/potentials.py) agree on the term -
+//
+//   E = k * max(0, d - buffer),  k = 1,  buffer = 2.0 A
+//
+// a LINEAR flat bottom with an upper bound only, no lower bound, no union grouping and no
+// negation, so each pair stands alone. Boltz keeps only bonds whose ends are in different
+// chains (featurizerv2.py: `if connection["chain_1"] == connection["chain_2"]: continue`) and
+// Protenix's interchain_bond_index is built the same way, so SAME-CHAIN BONDS ARE NOT STEERED -
+// the models leave intra-chain geometry to the network.
+//
+// Emitted as dense atom slots, two a pair, the order boltz2ForcePairs above uses.
+inline void interchainBondPairs(const ConstraintTokens& t, const std::vector<int>& nameChars,
+                                int dense, const std::vector<DeclaredBond>& bonds,
+                                std::vector<float>& pairs) {
+  pairs.clear();
+#if LF_PHYS_GUIDE
+  if (nameChars.empty() || dense <= 0) return;
+  // A dense slot's atom name. refAtomNameChars holds AlphaFold 3's encoding, ord(c) - 32 over
+  // four characters zero padded, NOT raw ASCII: a backbone nitrogen is stored 46, not 78.
+  auto nameAt = [&](int slot) {
+    std::string n;
+    for (int k = 0; k < 4; ++k) {
+      const size_t at = (size_t)slot * 4 + k;
+      if (at >= nameChars.size()) break;
+      const int c = nameChars[at];
+      if (c > 0) n.push_back((char)(c + 32));
+    }
+    return n;
+  };
+  // the dense slot an end names, or -1: its chain and residue pick the token, its name the slot
+  auto slotOfEnd = [&](const BondEnd& e) {
+    if (!e.hasAtom || e.atom.empty()) return -1;
+    for (int i = 0; i < t.tokens; ++i) {
+      if (t.asym[i] != e.asym || t.residue[i] != e.residue) continue;
+      for (int s = 0; s < dense; ++s) {
+        const int slot = i * dense + s;
+        if (nameAt(slot) == e.atom) return slot;
+      }
+    }
+    return -1;
+  };
+  for (const auto& b : bonds) {
+    if (b.from.asym == b.to.asym) continue;          // (the models steer across chains alone)
+    const int a = slotOfEnd(b.from), c = slotOfEnd(b.to);
+    if (a < 0 || c < 0) continue;                    // (an end the batch does not carry: not ours to refuse)
+    pairs.push_back((float)a); pairs.push_back((float)c);
+  }
+#else
+  (void)t; (void)nameChars; (void)dense; (void)bonds;
+#endif
+}
+
 inline Af3Export exportAf3(const Args& args) {
   Af3Export out;
   Entries& E = out.entries;
@@ -2456,6 +2510,14 @@ inline Af3Export exportAf3(const Args& args) {
       chai1ConstraintFeatures(t, request.constraints, batch.tokenDistanceRestraint, batch.tokenPairPocketRestraint);
     }
   }
+#if LF_PHYS_GUIDE
+  // The inter-chain covalent bonds boltz2 and protenix2 hold together while they sample. These come
+  // from the job's declared bonds, not from its constraints, so this sits outside the block above
+  // and runs whether or not the job carries a constraint at all.
+  if (haveJob && (D.constraintFamily == "boltz2" || D.name == "protenix2"))
+    interchainBondPairs(constraintTokens(batch), batch.refAtomNameChars, batch.dense, request.bonds,
+                        batch.connectedPairs);
+#endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
   // query and profile, including ligands. Real alignments use the MSA pool.
   if (familyBase(familyName) == "opendde" && !alignment.present && args.option("template-slots").empty()) {
