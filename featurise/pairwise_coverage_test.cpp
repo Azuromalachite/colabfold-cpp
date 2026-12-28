@@ -9,11 +9,12 @@
 // g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Ifeaturise featurise/pairwise_coverage_test.cpp
 
 #define LF_PHYS_GUIDE 1
-#include "bioemu2_steering.h"
+#include "pairwise_bounds.h"
 
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -21,29 +22,8 @@
 namespace {
 
 using lf::bioemu2::tier2::Comp;
-using lf::bioemu2::ComponentBounds;
 using lf::bioemu2::componentBounds;
-
-// The emitter under test, as af3_export.h has it. Kept in step by signature: if the real one
-// changes shape this stops compiling.
-void emitPairwiseBounds(const ComponentBounds& cb, const Comp& comp, const std::vector<int>& slot,
-                        std::vector<float>& index, std::vector<float>& second,
-                        std::vector<float>& lower, std::vector<float>& upperBound,
-                        std::vector<float>& isBond, std::vector<float>& isAngle,
-                        size_t (&classes)[4]) {
-  const auto& adj = comp.neighbours;
-  for (size_t i = 0; i < slot.size(); ++i) if (slot[i] >= 0)
-    for (size_t j = i + 1; j < slot.size(); ++j) if (slot[j] >= 0) {
-      const bool bond = cb.topo[i][j] == 1;
-      bool angle = cb.topo[i][j] == 2;
-      if (bond) for (int k : adj[i])
-        if (std::find(adj[j].begin(), adj[j].end(), k) != adj[j].end()) { angle = true; break; }
-      index.push_back((float)slot[i]); second.push_back((float)slot[j]);
-      lower.push_back((float)cb.lower[i][j]); upperBound.push_back((float)cb.upper[i][j]);
-      isBond.push_back(bond ? 1.f : 0.f); isAngle.push_back(angle ? 1.f : 0.f);
-      ++classes[(bond ? 1 : 0) | (angle ? 2 : 0)];
-    }
-}
+using lf::emitPairwiseBounds;
 
 Comp chain4() {
   // A-B-C-D in a plane, every bond 1.5 A, every angle 90 degrees. So A-C and B-D are angle pairs
@@ -80,7 +60,7 @@ Out run(const Comp& c, const std::vector<int>& slot) {
 }
 
 void near(double got, double want, const char* what) {
-  if (std::fabs(got - want) > 1e-3) {
+  if (!std::isfinite(got) || std::fabs(got - want) > 1e-3) {
     std::printf("FAIL %s: got %.4f want %.4f\n", what, got, want);
     std::abort();
   }
