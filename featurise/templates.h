@@ -806,6 +806,13 @@ inline TemplateStructure chainResidues(const std::string& text, const std::strin
         continue;
       }
     }
+    // (a blank coordinate column is no position: read as Number("") it was 0, and the atom sat at the origin. Skipped, as
+    // an mmCIF's "?" is in residuesFromCif and a blank is in nucleo_templates.h - a record cut short before them too)
+    auto blankField = [&](size_t a, size_t b) {
+      for (size_t i = a; i < b && i < lineLen; ++i) if ((unsigned char)lp[i] > ' ') return false;
+      return true;
+    };
+    if (blankField(30, 38) || blankField(38, 46) || blankField(46, 54)) { if (end == totalLen) break; continue; }
     const double x = lineLen >= 38 ? cif_detail::parsePdbFixedField(lp + 30, 8)
                                    : cif_detail::parseNumberView(sliceView(lp, lineLen, 30, 38));
     const double y = lineLen >= 46 ? cif_detail::parsePdbFixedField(lp + 38, 8)
