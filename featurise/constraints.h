@@ -358,18 +358,37 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
   ContactTable out;
   std::map<std::pair<int, float>, int> keys;
   std::vector<std::pair<int, float>> rows;
-  out.index.resize(classes.size());
-  for (size_t p = 0; p < classes.size(); ++p) {
-    int cls = (int)classes[p];
-    float d = cls >= 2 ? threshold[p] : 0.f;
-    auto key = std::make_pair(cls, d);
-    auto it = keys.find(key);
+  const size_t n = classes.size();
+  out.index.resize(n);
+  const float* clsData = classes.data();
+  float* idxData = out.index.data();
+  int hot[2] = {-1, -1};  // cached row slots for CC_UNSPECIFIED (0) and CC_UNSELECTED (1)
+  float hotZero = -1.f;   // value mapped to row 0 (no lookup and no write needed)
+  for (size_t p = 0; p < n; ++p) {
+    if (hotZero >= 0.f) {
+      while (p < n && clsData[p] == hotZero) ++p;
+      if (p == n) break;
+    }
+    const int cls = (int)clsData[p];
     int at;
-    if (it == keys.end()) { at = (int)rows.size(); keys[key] = at; rows.push_back(key); } else at = it->second;
-    out.index[p] = (float)at;
+    if (cls == CC_UNSPECIFIED || cls == CC_UNSELECTED) {
+      at = hot[cls];
+      if (at < 0) {
+        at = hot[cls] = (int)rows.size();
+        rows.push_back({cls, 0.f});
+        if (at == 0) hotZero = (float)cls;
+      }
+    } else {
+      auto key = std::make_pair(cls, cls >= 2 ? threshold[p] : 0.f);
+      auto [it, ins] = keys.emplace(key, (int)rows.size());
+      if (ins) rows.push_back(key);
+      at = it->second;
+    }
+    if (at != 0) idxData[p] = (float)at;
   }
   out.entries = (int)rows.size();
   out.table.assign((size_t)rows.size() * C, 0.f);
+  std::vector<double> x, acc;
   for (size_t r = 0; r < rows.size(); ++r) {
     auto [cls, d] = rows[r];
     float* o = out.table.data() + r * C;
@@ -379,14 +398,18 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
     if (cls < 2 || cls > 4)
       throw std::runtime_error("boltz2ContactTable: unexpected contact class " + std::to_string(cls));
     double tn = ((double)d - 4) / 16;
-    std::vector<double> x(4 + C, 0.0);
+    x.assign((size_t)(4 + C), 0.0);
     x[cls - 2] = 1; x[3] = tn;
     for (int k = 0; k < C; ++k) x[4 + k] = std::cos(2 * M_PI * (tn * fourierW[k] + fourierB[k]));
-    for (int c = 0; c < C; ++c) {
-      double sum = encoderB[c];
-      for (int k = 0; k < 4 + C; ++k) if (x[k] != 0) sum += x[k] * encoderW[(size_t)k * C + c];
-      o[c] = (float)sum;
+    acc.resize((size_t)C);
+    for (int c = 0; c < C; ++c) acc[c] = encoderB[c];
+    for (int k = 0; k < 4 + C; ++k) {
+      const double xk = x[k];
+      if (xk == 0.0) continue;
+      const float* wRow = encoderW + (size_t)k * (size_t)C;
+      for (int c = 0; c < C; ++c) acc[c] += xk * wRow[c];
     }
+    for (int c = 0; c < C; ++c) o[c] = (float)acc[c];
   }
   return out;
 }
@@ -404,27 +427,35 @@ inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const
     }
     f[6] = -1;
   };
-  std::map<std::pair<float, float>, int> keys{{{-1.f, -1.f}, 0}};
+  std::map<std::pair<float, float>, int> keys;
   std::vector<std::pair<float, float>> rows{{-1.f, -1.f}};
-  out.index.resize(contact.size());
-  for (size_t p = 0; p < contact.size(); ++p) {
-    auto key = std::make_pair(contact[p], pocket[p]);
-    auto it = keys.find(key);
-    int at;
-    if (it == keys.end()) { at = (int)rows.size(); keys[key] = at; rows.push_back(key); } else at = it->second;
-    out.index[p] = (float)at;
+  const size_t n = contact.size();
+  out.index.resize(n);
+  const float *cData = contact.data(), *pData = pocket.data();
+  float* idxData = out.index.data();
+  for (size_t p = 0; p < n; ++p) {
+    while (p < n && cData[p] == -1.f && pData[p] == -1.f) ++p;  // row 0; out.index is already zero-initialized
+    if (p == n) break;
+    auto key = std::make_pair(cData[p], pData[p]);
+    auto [it, ins] = keys.emplace(key, (int)rows.size());
+    if (ins) rows.push_back(key);
+    idxData[p] = (float)it->second;
   }
   out.entries = (int)rows.size();
   out.table.assign((size_t)rows.size() * C, 0.f);
+  std::vector<double> acc;
   for (size_t r = 1; r < rows.size(); ++r) {
     double f[14];
     rbf(rows[r].first, 6, 30, f);
     rbf(rows[r].second, 6, 20, f + 7);
-    for (int c = 0; c < C; ++c) {
-      double sum = 0;
-      for (int k = 0; k < 14; ++k) sum += f[k] * weights[(size_t)k * C + c];
-      out.table[r * C + c] = (float)sum;
+    acc.assign((size_t)C, 0.0);
+    for (int k = 0; k < 14; ++k) {
+      const double fk = f[k];
+      const float* wRow = weights + (size_t)k * (size_t)C;
+      for (int c = 0; c < C; ++c) acc[c] += fk * wRow[c];
     }
+    float* o = out.table.data() + r * (size_t)C;
+    for (int c = 0; c < C; ++c) o[c] = (float)acc[c];
   }
   return out;
 }
