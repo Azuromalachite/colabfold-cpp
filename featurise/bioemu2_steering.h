@@ -427,6 +427,71 @@ inline std::pair<double, double> cisTrans(double l1, double l2, double l3, doubl
 }
 }  // namespace tier2
 
+// The distance bounds a CCD component implies: bond and angle spreads, the cis/trans range for a
+// 1-4 pair, a van der Waals floor beyond that, then triangle smoothing over every triple.
+//
+// Factored out of ligandTables so the AF3 export path can have the same numbers. It reads ONLY the
+// component - c.xyz, c.neighbours, c.element - so it is the whole of the path-independent half;
+// mapping local atom indices onto whatever a caller's atoms are numbered stays with the caller.
+// Protenix's own builder is per residue over CCD reference structures (geometry_featurizer.py), so
+// this is the same shape of fact, from the same source.
+struct ComponentBounds {
+  std::vector<std::vector<double>> lower, upper;
+  std::vector<std::vector<int>> topo;              // 1 bond, 2 angle, 3 one-four, else further
+};
+
+inline ComponentBounds componentBounds(const tier2::Comp& c) {
+  using namespace tier2;
+  ComponentBounds out;
+  const int n = (int)c.names.size();
+  out.topo = topological(c.neighbours);
+  const auto& topo = out.topo;
+  out.lower.assign(n, std::vector<double>(n, 0.0));
+  out.upper.assign(n, std::vector<double>(n, 1000.0));
+  auto& lower = out.lower;
+  auto& upper = out.upper;
+  auto angleAt = [&](int i, int j, int k) {
+    V3 u = sub(c.xyz[i], c.xyz[j]), v = sub(c.xyz[k], c.xyz[j]);
+    return jsmath::acos(std::max(-1.0, std::min(1.0, dot(u, v) / std::sqrt(dot(u, u) * dot(v, v)))));
+  };
+      for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j) {
+          double d = dist(c.xyz[i], c.xyz[j]), l, h;
+          if (topo[i][j] == 1) { l = d - 0.01; h = d + 0.01; }
+          else if (topo[i][j] == 2) { l = d - 0.04; h = d + 0.04; }
+          else if (topo[i][j] == 3) {
+            int b = -1, cc = -1;
+            for (int x : c.neighbours[i]) if (topo[x][j] == 2) { b = x; break; }
+            if (b >= 0) for (int x : c.neighbours[j]) if (topo[x][i] == 2 && std::find(c.neighbours[b].begin(), c.neighbours[b].end(), x) != c.neighbours[b].end()) { cc = x; break; }
+            if (b < 0 || cc < 0) { l = d; h = d; }
+            else {
+              auto [cis, trans] = cisTrans(dist(c.xyz[i], c.xyz[b]), dist(c.xyz[b], c.xyz[cc]), dist(c.xyz[cc], c.xyz[j]),
+                                           angleAt(i, b, cc), angleAt(b, cc, j));
+              l = std::min(cis, trans);
+              h = std::max(cis, trans);
+            }
+          } else {
+            double vdw = rvdw(c.element[i]) + rvdw(c.element[j]);
+            l = topo[i][j] == 4 ? vdw * 0.7 : vdw;
+            l = std::min(l, d);
+            h = 1000;
+          }
+          lower[i][j] = lower[j][i] = l;
+          upper[i][j] = upper[j][i] = h;
+        }
+      for (int k = 0; k < n; ++k)
+        for (int i = 0; i < n; ++i)
+          for (int j = 0; j < n; ++j) {
+            if (i == j) continue;
+            double u = upper[i][k] + upper[k][j];
+            if (u < upper[i][j]) upper[i][j] = u;
+            double l = std::max(lower[i][k] - upper[k][j], lower[k][j] - upper[i][k]);
+            if (l > lower[i][j]) lower[i][j] = l;
+          }
+  return out;
+}
+
+
 inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
                                  const std::map<std::string, std::string>* userCcd = nullptr) {
   using namespace tier2;
@@ -445,46 +510,11 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
       for (size_t i = 0; i < c.names.size(); ++i) if (where.count(c.names[i])) map[(int)i] = where[c.names[i]];
       if (!map.empty()) {
         int n = (int)c.names.size();
-        auto topo = topological(c.neighbours);
-        std::vector<std::vector<double>> lower(n, std::vector<double>(n, 0.0)), upper(n, std::vector<double>(n, 1000.0));
-        auto angleAt = [&](int i, int j, int k) {
-          V3 u = sub(c.xyz[i], c.xyz[j]), v = sub(c.xyz[k], c.xyz[j]);
-          return jsmath::acos(std::max(-1.0, std::min(1.0, dot(u, v) / std::sqrt(dot(u, u) * dot(v, v)))));
-        };
-        for (int i = 0; i < n; ++i)
-          for (int j = i + 1; j < n; ++j) {
-            double d = dist(c.xyz[i], c.xyz[j]), l, h;
-            if (topo[i][j] == 1) { l = d - 0.01; h = d + 0.01; }
-            else if (topo[i][j] == 2) { l = d - 0.04; h = d + 0.04; }
-            else if (topo[i][j] == 3) {
-              int b = -1, cc = -1;
-              for (int x : c.neighbours[i]) if (topo[x][j] == 2) { b = x; break; }
-              if (b >= 0) for (int x : c.neighbours[j]) if (topo[x][i] == 2 && std::find(c.neighbours[b].begin(), c.neighbours[b].end(), x) != c.neighbours[b].end()) { cc = x; break; }
-              if (b < 0 || cc < 0) { l = d; h = d; }
-              else {
-                auto [cis, trans] = cisTrans(dist(c.xyz[i], c.xyz[b]), dist(c.xyz[b], c.xyz[cc]), dist(c.xyz[cc], c.xyz[j]),
-                                             angleAt(i, b, cc), angleAt(b, cc, j));
-                l = std::min(cis, trans);
-                h = std::max(cis, trans);
-              }
-            } else {
-              double vdw = rvdw(c.element[i]) + rvdw(c.element[j]);
-              l = topo[i][j] == 4 ? vdw * 0.7 : vdw;
-              l = std::min(l, d);
-              h = 1000;
-            }
-            lower[i][j] = lower[j][i] = l;
-            upper[i][j] = upper[j][i] = h;
-          }
-        for (int k = 0; k < n; ++k)
-          for (int i = 0; i < n; ++i)
-            for (int j = 0; j < n; ++j) {
-              if (i == j) continue;
-              double u = upper[i][k] + upper[k][j];
-              if (u < upper[i][j]) upper[i][j] = u;
-              double l = std::max(lower[i][k] - upper[k][j], lower[k][j] - upper[i][k]);
-              if (l > lower[i][j]) lower[i][j] = l;
-            }
+        // the same bounds the AF3 path uses: one implementation, so the two cannot drift
+        const ComponentBounds cb = componentBounds(c);
+        const auto& topo = cb.topo;
+        const auto& lower = cb.lower;
+        const auto& upper = cb.upper;
         for (int i = 0; i < n; ++i)
           for (int j = i + 1; j < n; ++j) {
             if (!map.count(i) || !map.count(j)) continue;
