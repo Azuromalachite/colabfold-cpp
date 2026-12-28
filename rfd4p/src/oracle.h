@@ -23,12 +23,14 @@
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <limits>
 #include <optional>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <tuple>
+#include <unordered_map>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -604,12 +606,202 @@ inline float meanCorner32(const std::vector<float>& m, size_t rows, size_t strid
 inline double round4(double v) { char b[64]; snprintf(b, sizeof b, "%.4f", v); return strtod(b, nullptr); }
 
 inline std::string readText(const std::string& path) {
-  std::ifstream f(path);
+  FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) refuse("cannot read " + path);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
+  std::string out;
+  if (std::fseek(f, 0, SEEK_END) == 0) {
+    const long sz = std::ftell(f);
+    if (sz > 0 && sz <= (256L * 1024L * 1024L) && std::fseek(f, 0, SEEK_SET) == 0) {
+      out.resize((size_t)sz);
+      out.resize(std::fread(out.data(), 1, (size_t)sz, f));
+    } else std::fseek(f, 0, SEEK_SET);
+  }
+  char buf[65536];
+  for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) out.append(buf, got);
+  const bool err = std::ferror(f) != 0;
+  std::fclose(f);
+  if (err) refuse("cannot read " + path);
+  return out;
 }
+
+namespace detail {
+
+inline bool skipNum(const char* d, size_t n, size_t& p) noexcept {
+  if (p < n && d[p] == '-') ++p;
+  if (p >= n) return false;
+  if (d[p] == '0') { if (++p < n && (unsigned)(d[p] - '0') <= 9u) return false; }
+  else if ((unsigned)(d[p] - '1') <= 8u) { while (++p < n && (unsigned)(d[p] - '0') <= 9u) {} }
+  else return false;
+  if (p < n && d[p] == '.') {
+    if (++p >= n || (unsigned)(d[p] - '0') > 9u) return false;
+    while (++p < n && (unsigned)(d[p] - '0') <= 9u) {}
+  }
+  if (p < n && (d[p] == 'e' || d[p] == 'E')) {
+    if (++p < n && (d[p] == '+' || d[p] == '-')) ++p;
+    if (p >= n || (unsigned)(d[p] - '0') > 9u) return false;
+    while (++p < n && (unsigned)(d[p] - '0') <= 9u) {}
+  }
+  return true;
+}
+
+template <class Fn> inline bool parseJsonArray(lf::JsonReader& r, Fn&& onElem) {
+  const char* d = r.text().data();
+  const size_t n = r.text().size();
+  if (r.pos() >= n || d[r.pos()] != '[') return false;
+  r.setPos(r.pos() + 1);
+  r.skipSpace();
+  if (r.pos() < n && d[r.pos()] == ']') { r.setPos(r.pos() + 1); return true; }
+  for (;;) {
+    if (!onElem()) return false;
+    r.skipSpace();
+    const size_t p = r.pos();
+    if (p < n && d[p] == ',') { r.setPos(p + 1); r.skipSpace(); continue; }
+    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    return false;
+  }
+}
+
+template <class Fn> inline bool parseJsonObject(lf::JsonReader& r, Fn&& onField) {
+  const char* d = r.text().data();
+  const size_t n = r.text().size();
+  if (r.pos() >= n || d[r.pos()] != '{') return false;
+  r.setPos(r.pos() + 1);
+  r.skipSpace();
+  if (r.pos() < n && d[r.pos()] == '}') { r.setPos(r.pos() + 1); return true; }
+  for (;;) {
+    r.skipSpace();
+    if (r.pos() >= n || d[r.pos()] != '"') return false;
+    const std::string key = r.readString();
+    r.skipSpace();
+    if (r.pos() >= n || d[r.pos()] != ':') return false;
+    r.setPos(r.pos() + 1);
+    r.skipSpace();
+    if (!onField(key)) return false;
+    r.skipSpace();
+    const size_t p = r.pos();
+    if (p < n && d[p] == ',') { r.setPos(p + 1); continue; }
+    if (p < n && d[p] == '}') { r.setPos(p + 1); return true; }
+    return false;
+  }
+}
+
+inline bool skipJsonValue(lf::JsonReader& r, int depth = 0) {
+  if (depth >= 256) return false;
+  r.skipSpace();
+  const char* d = r.text().data();
+  const size_t n = r.text().size();
+  size_t p = r.pos();
+  if (p >= n) return false;
+  if (d[p] == '-' || (unsigned)(d[p] - '0') <= 9u) { if (!skipNum(d, n, p)) return false; r.setPos(p); return true; }
+  if (d[p] == '[') return parseJsonArray(r, [&] { return skipJsonValue(r, depth + 1); });
+  (void)r.readValue();
+  return true;
+}
+
+inline bool parseFloatVec(lf::JsonReader& r, std::vector<float>& out) {
+  const char* d = r.text().data();
+  const size_t n = r.text().size();
+  return parseJsonArray(r, [&] {
+    const size_t p = r.pos();
+    if (p >= n || (d[p] != '-' && (unsigned)(d[p] - '0') > 9u)) return false;
+    out.push_back((float)r.readNumber());
+    return true;
+  });
+}
+
+inline bool parseMappedStrings(lf::JsonReader& r, std::vector<std::string>& out,
+                               const std::map<std::string, std::string>& named) {
+  out.clear();
+  std::string lastRaw, lastMapped;
+  bool cached = false;
+  return parseJsonArray(r, [&] {
+    if (r.pos() >= r.text().size() || r.text()[r.pos()] != '"') return false;
+    const std::string s = r.readString();
+    if (!cached || s != lastRaw) {
+      lastRaw = s;
+      const auto it = named.find(s);
+      lastMapped = it != named.end() ? it->second : s;
+      cached = true;
+    }
+    out.push_back(lastMapped);
+    return true;
+  });
+}
+
+inline bool tryParseAf3Confidences(const std::string& text, const std::map<std::string, std::string>& named,
+                                   std::vector<float>& atomPlddt, std::vector<std::string>& atomChain,
+                                   std::vector<std::string>& tokenChain, std::vector<float>& pae) {
+  try {
+    lf::JsonReader r(text);
+    r.skipSpace();
+    unsigned seen = 0;
+    const size_t n = text.size();
+    bool ok = parseJsonObject(r, [&](const std::string& key) {
+      if (key == "atom_plddts") { if (seen & 1u) return false; seen |= 1u; atomPlddt.clear(); return parseFloatVec(r, atomPlddt); }
+      if (key == "atom_chain_ids") { if (seen & 2u) return false; seen |= 2u; return parseMappedStrings(r, atomChain, named); }
+      if (key == "token_chain_ids") { if (seen & 4u) return false; seen |= 4u; return parseMappedStrings(r, tokenChain, named); }
+      if (key == "pae") {
+        if (seen & 8u) return false;
+        seen |= 8u; pae.clear();
+        bool first = true;
+        return parseJsonArray(r, [&] {
+          const bool rowOk = parseFloatVec(r, pae);
+          if (rowOk && first) { first = false; const size_t w = pae.size(); if (w > 0 && w <= 16384 && w * w <= n) pae.reserve(w * w); }
+          return rowOk;
+        });
+      }
+      return skipJsonValue(r);
+    });
+    r.skipSpace();
+    return ok && (seen & 8u) != 0u && r.pos() == n;
+  } catch (...) { return false; }
+}
+
+inline bool tryParseAf2RawConfidences(const std::string& text, std::vector<float>& plddt, std::vector<float>& pae,
+                                      double& ptm, double& iptm) {
+  try {
+    lf::JsonReader r(text);
+    r.skipSpace();
+    unsigned seen = 0;
+    iptm = 0.0;
+    const char* d = text.data();
+    const size_t n = text.size();
+    bool ok = parseJsonObject(r, [&](const std::string& key) {
+      if (key == "plddt") { if (seen & 1u) return false; seen |= 1u; plddt.clear(); return parseFloatVec(r, plddt); }
+      if (key == "pae") {
+        if (seen & 2u) return false;
+        seen |= 2u; pae.clear();
+        if (plddt.size() <= 16384 && plddt.size() * plddt.size() <= n) pae.reserve(plddt.size() * plddt.size());
+        return parseFloatVec(r, pae);
+      }
+      if (key == "ptm") {
+        const size_t p = r.pos();
+        if ((seen & 4u) || p >= n || (d[p] != '-' && (unsigned)(d[p] - '0') > 9u)) return false;
+        seen |= 4u; ptm = r.readNumber(); return true;
+      }
+      if (key == "iptm") {
+        const size_t p = r.pos();
+        if (seen & 8u) return false;
+        seen |= 8u;
+        if (p + 4 <= n && std::memcmp(d + p, "null", 4) == 0) { r.setPos(p + 4); iptm = 0.0; return true; }
+        if (p < n && (d[p] == '-' || (unsigned)(d[p] - '0') <= 9u)) { iptm = r.readNumber(); return true; }
+        return false;
+      }
+      return skipJsonValue(r);
+    });
+    r.skipSpace();
+    return ok && (seen & 7u) == 7u && r.pos() == n;
+  } catch (...) { return false; }
+}
+
+template <class T> inline T sum64(const T* a) {
+  T r[8];
+  for (int k = 0; k < 8; ++k) r[k] = a[k];
+  for (int i = 8; i < 64; i += 8) for (int k = 0; k < 8; ++k) r[k] += a[i + k];
+  return ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+}
+
+}  // namespace detail
 
 /** One atom of the refold as AF3 wrote it. */
 struct RefoldAtom { std::string chain, resName, atomName; int resId; double x, y, z, b; };
@@ -660,48 +852,67 @@ struct Summary {
 inline Summary af3Summary(const std::string& summaryPath, const std::string& confidencesPath,
                           const std::map<std::string, std::string>& named) {
   const lf::Json summary = lf::parseJson(readText(summaryPath));
-  const lf::Json full = lf::parseJson(readText(confidencesPath));
   auto numbers = [](const lf::Json* j) {
     std::vector<double> v;
     if (j && j->isArray()) for (const auto& e : j->a) v.push_back(e.isNumber() ? e.n : NAN);
     return v;
   };
-  auto strings = [&](const lf::Json* j) {
-    std::vector<std::string> v;
-    if (j && j->isArray()) for (const auto& e : j->a) v.push_back(named.count(e.s) ? named.at(e.s) : e.s);
-    return v;
-  };
-  const std::vector<double> atomPlddt = numbers(full.get("atom_plddts"));
-  const std::vector<std::string> atomChain = strings(full.get("atom_chain_ids"));
-  if (atomChain.size() != atomPlddt.size())
+  std::vector<float> plddt32, pae32;
+  std::vector<std::string> atomChain, tokenChain;
+  const std::string confText = readText(confidencesPath);
+  if (!detail::tryParseAf3Confidences(confText, named, plddt32, atomChain, tokenChain, pae32)) {
+    const lf::Json full = lf::parseJson(confText);
+    auto strings = [&](const lf::Json* j) {
+      std::vector<std::string> v;
+      if (j && j->isArray()) for (const auto& e : j->a) v.push_back(named.count(e.s) ? named.at(e.s) : e.s);
+      return v;
+    };
+    const std::vector<double> atomPlddt = numbers(full.get("atom_plddts"));
+    plddt32.assign(atomPlddt.begin(), atomPlddt.end());
+    atomChain = strings(full.get("atom_chain_ids"));
+    tokenChain = strings(full.get("token_chain_ids"));
+    const lf::Json* paeJ = full.get("pae");
+    if (!paeJ || !paeJ->isArray()) refuse(confidencesPath + " has no pae");
+    pae32.clear();
+    for (const auto& row : paeJ->a) for (const auto& v : row.a) pae32.push_back((float)v.n);
+  }
+  if (atomChain.size() != plddt32.size())
     refuse(confidencesPath + ": atom_chain_ids and atom_plddts lengths differ");
-  const std::vector<std::string> tokenChain = strings(full.get("token_chain_ids"));
-  const lf::Json* paeJ = full.get("pae");
-  if (!paeJ || !paeJ->isArray()) refuse(confidencesPath + " has no pae");
   const size_t nt = tokenChain.size();
-  std::vector<double> pae;
-  for (const auto& row : paeJ->a) for (const auto& v : row.a) pae.push_back(v.n);
-  if ((nt == 0 && !pae.empty()) || (nt > 0 && (pae.size() % nt != 0 || pae.size() / nt != nt)))
+  if ((nt == 0 && !pae32.empty()) || (nt > 0 && (pae32.size() % nt != 0 || pae32.size() / nt != nt)))
     refuse(confidencesPath + ": the pae is not tokens x tokens");
   Summary s;
-  for (const auto& c : tokenChain) if (std::find(s.chains.begin(), s.chains.end(), c) == s.chains.end()) s.chains.push_back(c);
+  std::unordered_map<std::string, size_t> chainOf;
+  for (const auto& c : tokenChain) if (chainOf.emplace(c, s.chains.size()).second) s.chains.push_back(c);
   const size_t nc = s.chains.size();
   s.pairPae.assign(nc, std::vector<double>(nc));
-  auto tokens = [&](const std::string& c) { std::vector<size_t> t; for (size_t i = 0; i < nt; ++i) if (tokenChain[i] == c) t.push_back(i); return t; };
+  std::vector<std::vector<float>> ownPlddt(nc);
+  for (size_t k = 0; k < atomChain.size(); ++k) {
+    const auto it = chainOf.find(atomChain[k]);
+    if (it != chainOf.end()) ownPlddt[it->second].push_back(plddt32[k]);
+  }
+  std::vector<std::vector<size_t>> chainTokens(nc);
+  for (size_t i = 0; i < nt; ++i) chainTokens[chainOf[tokenChain[i]]].push_back(i);
+  std::vector<float> block;
   for (size_t a = 0; a < nc; ++a) {
-    std::vector<float> own;
-    for (size_t k = 0; k < atomChain.size(); ++k) if (atomChain[k] == s.chains[a]) own.push_back((float)atomPlddt[k]);
-    s.chainPlddt.push_back(own.empty() ? 0.0 : round4((double)mean32(own) / 100.0));
-    const auto ti = tokens(s.chains[a]);
+    s.chainPlddt.push_back(ownPlddt[a].empty() ? 0.0 : round4((double)mean32(ownPlddt[a]) / 100.0));
+    const auto& ti = chainTokens[a];
     for (size_t b = 0; b < nc; ++b) {
-      const auto tj = tokens(s.chains[b]);
-      std::vector<float> block;   // pae[np.ix_(ti, tj)], row-major
-      for (const size_t i : ti) for (const size_t j : tj) block.push_back((float)pae[i * nt + j]);
+      const auto& tj = chainTokens[b];
+      block.clear();   // pae[np.ix_(ti, tj)], row-major
+      if (!tj.empty() && tj.back() - tj.front() + 1 == tj.size()) {
+        const size_t j0 = tj.front(), lenB = tj.size();
+        block.resize(ti.size() * lenB);
+        for (size_t r = 0; r < ti.size(); ++r)
+          std::memcpy(block.data() + r * lenB, pae32.data() + ti[r] * nt + j0, lenB * sizeof(float));
+      } else {
+        block.reserve(ti.size() * tj.size());
+        for (const size_t i : ti) for (const size_t j : tj) block.push_back(pae32[i * nt + j]);
+      }
       s.pairPae[a][b] = round4((double)mean32(block));
     }
     s.chainPae.push_back(s.pairPae[a][a]);
   }
-  std::vector<float> plddt32(atomPlddt.begin(), atomPlddt.end()), pae32(pae.begin(), pae.end());
   s.scalars.push_back({"overall_plddt", round4((double)mean32(plddt32) / 100.0)});
   s.scalars.push_back({"overall_pae", round4((double)mean32(pae32))});
   for (const char* key : {"ptm", "iptm", "ranking_score", "fraction_disordered", "has_clash"}) {
@@ -917,31 +1128,37 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
     tmPerBin[k] = 1.0 / (1 + (double)(c * c) / (d0 * d0));
   }
   if (m == 0) return 0.0;
-  std::vector<double> term(m), weighted(m);
-  double best = -1;
-  size_t at = 0;
-  std::vector<double> perAlignment(m);
+  std::unordered_map<int, size_t> freq;
+  if (asym) for (size_t c = 0; c < m; ++c) ++freq[(*asym)[c]];
+  std::vector<double> weighted(m);
+  double best = -1.0, ans = 0.0;
   for (size_t r = 0; r < m; ++r) {
-    size_t count = 0;
-    for (size_t c = 0; c < m; ++c) count += !asym || (*asym)[r] != (*asym)[c];
-    const double normed = 1.0 / (1e-8 + (double)count);
+    const int ar = asym ? (*asym)[r] : 0;
+    const double normed = 1.0 / (1e-8 + (double)(asym ? m - freq[ar] : m));
+    const size_t rowBase = (size_t)idx[r] * n;
     for (size_t c = 0; c < m; ++c) {
-      const bool pair = !asym || (*asym)[r] != (*asym)[c];
-      const float* x = &logits[((size_t)idx[r] * n + (size_t)idx[c]) * 64];
+      const bool pair = !asym || ar != (*asym)[c];
+      const float* x = &logits[(rowBase + (size_t)idx[c]) * 64];
+      if (!pair) {
+        uint32_t nonFin = 0;
+        for (int k = 0; k < 64; ++k) { uint32_t u; std::memcpy(&u, x + k, 4); nonFin |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u); }
+        if (!nonFin) { weighted[c] = 0.0; continue; }
+      }
       float top = x[0];
       for (int k = 1; k < 64; ++k) top = std::max(top, x[k]);
       float e[64];
       for (int k = 0; k < 64; ++k) e[k] = std::exp(x[k] - top);
-      const float sum = pairwiseSum(e, 64);
+      const float sum = detail::sum64(e);
       double t[64];
       for (int k = 0; k < 64; ++k) t[k] = (double)(e[k] / sum) * tmPerBin[k];
-      term[c] = pairwiseSum(t, 64) * (pair ? 1.0 : 0.0);
-      weighted[c] = term[c] * (pair ? normed : 0.0);
+      const double term = detail::sum64(t) * (pair ? 1.0 : 0.0);
+      weighted[c] = term * (pair ? normed : 0.0);
     }
-    perAlignment[r] = pairwiseSum(weighted.data(), m);
-    if (perAlignment[r] > best) { best = perAlignment[r]; at = r; }
+    const double score = pairwiseSum(weighted.data(), m);
+    if (r == 0) ans = score;
+    if (score > best) { best = score; ans = score; }
   }
-  return perAlignment[at];
+  return ans;
 }
 
 /**
@@ -952,25 +1169,36 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
  */
 inline Summary af2Summary(const std::string& base, const std::vector<std::string>& chains, const std::vector<int>& lengths,
                           const std::string& model) {
-  const lf::Json raw = lf::parseJson(readText(base + "_model_raw_confidences.json"));
-  if (!raw.isObject()) refuse(base + "_model_raw_confidences.json must be a JSON object");
-  const lf::Json* plddtJ = raw.get("plddt");
-  const lf::Json* paeJ = raw.get("pae");
-  const lf::Json* ptmJ = raw.get("ptm");
-  if (!plddtJ || plddtJ->kind != lf::Json::Array || !paeJ || paeJ->kind != lf::Json::Array || !ptmJ || ptmJ->kind != lf::Json::Number)
-    refuse(base + "_model_raw_confidences.json: missing or invalid plddt/pae/ptm fields");
   std::vector<float> plddt, pae;
-  for (const auto& v : plddtJ->a) plddt.push_back((float)v.n);
-  for (const auto& v : paeJ->a) pae.push_back((float)v.n);
+  double ptm = 0.0, iptm = 0.0;
+  const std::string rawText = readText(base + "_model_raw_confidences.json");
+  if (!detail::tryParseAf2RawConfidences(rawText, plddt, pae, ptm, iptm)) {
+    const lf::Json raw = lf::parseJson(rawText);
+    if (!raw.isObject()) refuse(base + "_model_raw_confidences.json must be a JSON object");
+    const lf::Json* plddtJ = raw.get("plddt");
+    const lf::Json* paeJ = raw.get("pae");
+    const lf::Json* ptmJ = raw.get("ptm");
+    if (!plddtJ || plddtJ->kind != lf::Json::Array || !paeJ || paeJ->kind != lf::Json::Array || !ptmJ || ptmJ->kind != lf::Json::Number)
+      refuse(base + "_model_raw_confidences.json: missing or invalid plddt/pae/ptm fields");
+    plddt.clear(); pae.clear();
+    plddt.reserve(plddtJ->a.size()); pae.reserve(paeJ->a.size());
+    for (const auto& v : plddtJ->a) plddt.push_back((float)v.n);
+    for (const auto& v : paeJ->a) pae.push_back((float)v.n);
+    ptm = ptmJ->n;
+    const lf::Json* iptmJ = raw.get("iptm");
+    iptm = lf::Json::absent(iptmJ) ? 0.0 : iptmJ->n;   // `prediction_result.get("iptm", 0.0)`
+  }
   const size_t n = plddt.size();
   if (n == 0) refuse(base + "_model_raw_confidences.json: empty plddt");
   if (pae.size() % n != 0 || pae.size() / n != n)
     refuse(base + "_model_raw_confidences.json: the pae is not residues x residues");
   if (chains.size() != lengths.size()) refuse("AF2 summary: chains and lengths size mismatch");
   size_t total = 0;
-  for (const int l : lengths) {
-    if (l <= 0) refuse("AF2 summary: non-positive chain length");
-    total += (size_t)l;
+  std::vector<size_t> chainOff(lengths.size());
+  for (size_t c = 0; c < lengths.size(); ++c) {
+    if (lengths[c] <= 0) refuse("AF2 summary: non-positive chain length");
+    chainOff[c] = total;
+    total += (size_t)lengths[c];
   }
   if (total != n) refuse("AF2 folded " + std::to_string(n) + " residues of the job's " + std::to_string(total));
   std::vector<float> logits(n * n * 64);
@@ -980,12 +1208,6 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
     if (f) fclose(f);
     if (!ok) refuse("cannot read " + base + "_model_pae_logits.f32");
   }
-  const double ptm = ptmJ->n;
-  const lf::Json* iptmJ = raw.get("iptm");
-  const double iptm = lf::Json::absent(iptmJ) ? 0.0 : iptmJ->n;   // `prediction_result.get("iptm", 0.0)`
-  std::vector<int> chainIndex;
-  for (size_t c = 0; c < lengths.size(); ++c) chainIndex.insert(chainIndex.end(), (size_t)lengths[c], (int)c);
-  auto residues = [&](size_t c) { std::vector<int> r; for (size_t i = 0; i < n; ++i) if (chainIndex[i] == (int)c) r.push_back((int)i); return r; };
   Summary s;
   s.chains = chains;
   const size_t nc = chains.size();
@@ -993,27 +1215,30 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
   s.pairPaeMin.assign(nc, std::vector<double>(nc));
   s.pairIptm.assign(nc, std::vector<double>(nc));
   std::vector<float> pairIptm32(nc * nc, 0.f);   // `chain_pair_iptm` is a float32 array
+  std::vector<float> block;
   for (size_t a = 0; a < nc; ++a) {
-    const auto ra = residues(a);
-    std::vector<float> own;
-    for (const int i : ra) own.push_back(plddt[(size_t)i]);
-    s.chainPlddt.push_back(npRound4((double)mean32(own) / 100.0));
+    const size_t offA = chainOff[a], lenA = (size_t)lengths[a];
+    std::vector<int> ra(lenA);
+    for (size_t i = 0; i < lenA; ++i) ra[i] = (int)(offA + i);
+    s.chainPlddt.push_back(npRound4((double)(pairwiseSum32(plddt.data() + offA, lenA) / (float)lenA) / 100.0));
     for (size_t b = 0; b < nc; ++b) {
-      const auto rb = residues(b);
-      std::vector<float> block;
-      for (const int i : ra) for (const int j : rb) block.push_back(pae[(size_t)i * n + (size_t)j]);
+      const size_t offB = chainOff[b], lenB = (size_t)lengths[b];
+      block.resize(lenA * lenB);
+      for (size_t r = 0; r < lenA; ++r)
+        std::memcpy(block.data() + r * lenB, pae.data() + (offA + r) * n + offB, lenB * sizeof(float));
       s.pairPae[a][b] = npRound4((double)mean32(block));
       s.pairPaeMin[a][b] = block.empty() ? 0.0 : npRound4((double)*std::min_element(block.begin(), block.end()));
     }
     s.chainPae.push_back(s.pairPae[a][a]);
     const double own_ptm = predictedTmScore(logits, n, ra, nullptr);
     s.chainPtm.push_back(npRound4(own_ptm));
-    for (size_t b = a; b < nc; ++b) {
-      std::vector<int> both, asym;
-      for (size_t i = 0; i < n; ++i) {
-        if (chainIndex[i] == (int)a || chainIndex[i] == (int)b) { both.push_back((int)i); asym.push_back(chainIndex[i]); }
-      }
-      const double score = predictedTmScore(logits, n, both, a != b ? &asym : nullptr);
+    pairIptm32[a * nc + a] = (float)own_ptm;
+    for (size_t b = a + 1; b < nc; ++b) {
+      const size_t offB = chainOff[b], lenB = (size_t)lengths[b];
+      std::vector<int> both(lenA + lenB), asym(lenA + lenB);
+      for (size_t i = 0; i < lenA; ++i) { both[i] = (int)(offA + i); asym[i] = (int)a; }
+      for (size_t i = 0; i < lenB; ++i) { both[lenA + i] = (int)(offB + i); asym[lenA + i] = (int)b; }
+      const double score = predictedTmScore(logits, n, both, &asym);
       pairIptm32[a * nc + b] = pairIptm32[b * nc + a] = (float)score;
     }
   }
