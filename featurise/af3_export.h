@@ -19,6 +19,7 @@
 
 #include "af3_extras.h"
 #include "af3_weights.h"     // (dialectNamed: a family's own msaDepth)
+#include "bioemu2_steering.h"   // (vdwRadii: one radius table, shared with bioemu2's steering)
 #include "boltz_affinity.h"
 #include "ccd.h"
 #include "entries.h"
@@ -1278,6 +1279,174 @@ inline void interchainBondPairs(Batch& batch, const std::vector<DeclaredBond>& b
 }
 #endif
 
+// The stereocentres Boltz-2 steers, with the handedness their reference conformer takes.
+//
+// boltz/model/potentials/potentials.py ChiralAtomPotential and protenix/tfg/potentials.py's of
+// the same name: a flat bottom on the SIGNED dihedral phi, bounded [buffer, +inf) where the
+// reference sign is positive and (-inf, -buffer] where it is negative, k = 1. Boltz's buffer is
+// 0.52360 rad. Protenix ships its own at weight 0 (configs_base.py), so this table is Boltz-2's.
+//
+// chiralKeys already names every stereocentre's atoms as dense slots, four at a time, and holds
+// EVERY ordering of every neighbour triple, since RF3 sums over them. One quadruple fixes a
+// centre's handedness, so the first of each centre is taken and the rest dropped.
+//
+// The orientation is measured on refPos, the reference conformer: the sign the dihedral takes
+// there is the sign to keep. Boltz indexes from RDKit's chiral tags instead, so this is an
+// equivalent constraint rather than the same table - it means "keep the reference handedness",
+// which is what the potential is for.
+inline void chiralGuidance(const std::vector<int>& chiralKeys, const std::vector<float>& refPos,
+                           std::vector<float>& index, std::vector<float>& orient) {
+  index.clear(); orient.clear();
+#if LF_PHYS_GUIDE
+  auto at = [&](int slot, int c) { return (double)refPos[(size_t)slot * 3 + (size_t)c]; };
+  // the signed dihedral about the j-k axis, as DihedralPotential measures it
+  auto phi = [&](const int* q) {
+    double rij[3], rkj[3], rkl[3];
+    for (int c = 0; c < 3; ++c) {
+      rij[c] = at(q[0], c) - at(q[1], c);
+      rkj[c] = at(q[2], c) - at(q[1], c);
+      rkl[c] = at(q[2], c) - at(q[3], c);
+    }
+    auto cross = [](const double* a, const double* b, double* o) {
+      o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+    };
+    auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    double nijk[3], njkl[3], cr[3];
+    cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
+    const double na = std::sqrt(dot(nijk, nijk)), nb = std::sqrt(dot(njkl, njkl));
+    if (!(na > 0) || !(nb > 0)) return 0.0;
+    double cosine = dot(nijk, njkl) / (na * nb);
+    cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
+    const double sign = dot(rkj, cr) < 0 ? -1.0 : 1.0;
+    return sign * std::acos(cosine);
+  };
+  int lastCentre = -1;
+  for (size_t k = 0; k + 3 < chiralKeys.size(); k += 4) {
+    const int* q = &chiralKeys[k];
+    if (q[0] == lastCentre) continue;                 // (one quadruple a centre; the rest repeat it)
+    bool inRange = true;
+    for (int c = 0; c < 4; ++c)
+      if (q[c] < 0 || (size_t)(q[c] * 3 + 2) >= refPos.size()) inRange = false;
+    if (!inRange) continue;
+    const double p = phi(q);
+    if (!(std::fabs(p) > 0.1)) continue;              // (a nearly flat centre names no handedness: an ideal one measures 0.6155)
+    lastCentre = q[0];
+    for (int c = 0; c < 4; ++c) index.push_back((float)q[c]);
+    orient.push_back(p > 0 ? 1.f : -1.f);
+  }
+#else
+  (void)chiralKeys; (void)refPos;
+#endif
+}
+
+// The stereo double bonds Boltz-2 holds cis or trans, with the geometry their reference
+// conformer takes. boltz/model/potentials/potentials.py StereoBondPotential and
+// protenix/tfg/potentials.py's of the same name: a flat bottom on |phi|, held in
+// [pi - buffer, +inf) where the reference is trans and (-inf, buffer] where it is cis, k = 1.
+// Both models use 0.52360 rad - they agree here, as they did on the inter-chain bond and did not
+// on chirality (0.52360 against 0.34906).
+//
+// A ligand span and a modified span carry their own atom-level bonds, so the quadruple is found
+// there: a double bond j=k, a substituent i on j and l on k, by lowest index so the choice is
+// deterministic. The bond must be a BRIDGE - removing it separates j from k - which leaves out
+// ring and aromatic double bonds, whose geometry is planarity rather than cis or trans.
+//
+// Boltz takes its bonds from RDKit's stereo perception; this measures the reference conformer.
+// Equivalent - keep the reference geometry - rather than the same table.
+inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::vector<float>& orient) {
+  index.clear(); orient.clear();
+#if LF_PHYS_GUIDE
+  const int dense = batch.dense;
+  if (dense <= 0 || batch.refPos.empty()) return;
+  auto at = [&](int slot, int c) { return (double)batch.refPos[(size_t)slot * 3 + (size_t)c]; };
+  auto absPhi = [&](int a, int b2, int c2, int d) {
+    double rij[3], rkj[3], rkl[3];
+    for (int c = 0; c < 3; ++c) {
+      rij[c] = at(a, c) - at(b2, c); rkj[c] = at(c2, c) - at(b2, c); rkl[c] = at(c2, c) - at(d, c);
+    }
+    auto cross = [](const double* u, const double* v, double* o) {
+      o[0] = u[1] * v[2] - u[2] * v[1]; o[1] = u[2] * v[0] - u[0] * v[2]; o[2] = u[0] * v[1] - u[1] * v[0];
+    };
+    auto dot = [](const double* u, const double* v) { return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]; };
+    double nijk[3], njkl[3];
+    cross(rij, rkj, nijk); cross(rkj, rkl, njkl);
+    const double na = std::sqrt(dot(nijk, nijk)), nb = std::sqrt(dot(njkl, njkl));
+    if (!(na > 0) || !(nb > 0)) return -1.0;
+    double cosine = dot(nijk, njkl) / (na * nb);
+    cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
+    return std::acos(cosine);                       // (|phi|: AbsDihedralPotential's variable)
+  };
+
+  // one span's double bonds, its atoms living at tokens [from, from + count), an atom a token
+  auto spanBonds = [&](int from, int count, const std::vector<CompBond>& bonds) {
+    std::vector<std::vector<int>> nb((size_t)count);
+    for (const auto& b : bonds) {
+      if (b.from < 0 || b.to < 0 || b.from >= count || b.to >= count) continue;
+      nb[(size_t)b.from].push_back(b.to); nb[(size_t)b.to].push_back(b.from);
+    }
+    for (const auto& b : bonds) {
+      if (b.order != 2 || b.from < 0 || b.to < 0 || b.from >= count || b.to >= count) continue;
+      const int j = b.from, k = b.to;
+      // a bridge: without this bond, is k still reachable from j? if so it is a ring bond
+      std::vector<char> seen((size_t)count, 0);
+      std::vector<int> stack{j};
+      seen[(size_t)j] = 1;
+      bool ring = false;
+      while (!stack.empty() && !ring) {
+        const int cur = stack.back(); stack.pop_back();
+        for (int n : nb[(size_t)cur]) {
+          if ((cur == j && n == k) || (cur == k && n == j)) continue;   // (not across the bond itself)
+          if (n == k) { ring = true; break; }
+          if (!seen[(size_t)n]) { seen[(size_t)n] = 1; stack.push_back(n); }
+        }
+      }
+      if (ring) continue;
+      int i = -1, l = -1;
+      for (int n : nb[(size_t)j]) if (n != k && (i < 0 || n < i)) i = n;
+      for (int n : nb[(size_t)k]) if (n != j && (l < 0 || n < l)) l = n;
+      if (i < 0 || l < 0) continue;                 // (a terminal double bond names no geometry)
+      const int si = (from + i) * dense, sj = (from + j) * dense, sk = (from + k) * dense, sl = (from + l) * dense;
+      if ((size_t)(sl * 3 + 2) >= batch.refPos.size()) continue;
+      const double phi = absPhi(si, sj, sk, sl);
+      if (phi < 0) continue;
+      index.push_back((float)si); index.push_back((float)sj);
+      index.push_back((float)sk); index.push_back((float)sl);
+      orient.push_back(phi > 1.5707963267948966 ? 1.f : 0.f);   // (trans above a right angle)
+    }
+  };
+  for (const auto& sp : batch.ligandSpans) spanBonds(sp.from, sp.count, sp.bonds);
+  for (const auto& sp : batch.modifiedSpans) if (!sp.oneToken) spanBonds(sp.from, sp.count, sp.bonds);
+#else
+  (void)batch; (void)index; (void)orient;
+#endif
+}
+
+// Each dense slot's van der Waals radius, for boltz2's steric overlap term.
+//
+// boltz/model/potentials/potentials.py VDWOverlapPotential holds every cross-chain atom pair at or
+// beyond (r_a + r_b) * (1 - 0.225), k = 1, weight 0.125 over the last 40% of the schedule and 0
+// before, every fifth iteration. Protenix's VinaStericPotential is a different function on the same
+// pairs - two Gaussians and a quadratic - so the two do NOT agree here, unlike the inter-chain bond.
+//
+// The radii are the port's own table, bioemu2_steering.h vdwRadii(), which already carries exactly
+// Boltz's values (H 1.2, C 1.7, N 1.6, O 1.55, P 1.95, S 1.8). Reusing it keeps one source.
+inline void vdwGuidance(const Batch& batch, std::vector<float>& radius) {
+  radius.clear();
+#if LF_PHYS_GUIDE
+  const size_t slots = (size_t)batch.tokens * (size_t)batch.dense;
+  if (slots == 0 || batch.refElement.size() < slots || batch.refMask.size() < slots) return;
+  const auto& table = bioemu2::vdwRadii();
+  radius.assign(slots, 0.f);
+  for (size_t s = 0; s < slots; ++s) {
+    if (batch.refMask[s] == 0) continue;                 // (a padding slot holds no atom)
+    const int z = batch.refElement[s];
+    if (z >= 1 && z <= (int)table.size()) radius[s] = (float)table[(size_t)z - 1];
+  }
+#else
+  (void)batch; (void)radius;
+#endif
+}
+
 inline Af3Export exportAf3(const Args& args) {
   Af3Export out;
   Entries& E = out.entries;
@@ -2110,6 +2279,12 @@ inline Af3Export exportAf3(const Args& args) {
   }
   o.symmetriseBonds = D.symmetriseBonds; o.centreRefConformers = D.centreRefConformers;
   o.needChiralKeys = D.chiralCentres;
+#if LF_PHYS_GUIDE
+  // boltz2's ChiralAtomPotential steers every stereocentre, so it needs the keys too under --physical-guidance. rf3 is
+  // the only family the table asks them for (dialects.inc chiralCentres): it alone reads chirality as an input feature.
+  if (args.has("physical-guidance") && D.constraintFamily == "boltz2")
+    o.needChiralKeys = true;
+#endif
   o.annotated = annotated;
   o.topologyCovalentBonds = topologyCovalentBonds;
   o.topologySingleBonds = topologySingleBonds;
@@ -2536,11 +2711,20 @@ inline Af3Export exportAf3(const Args& args) {
     }
   }
 #if LF_PHYS_GUIDE
-  // The inter-chain covalent bonds boltz2 and protenix2 hold together while they sample. These come
-  // from the job's declared bonds, not from its constraints, so this sits outside the block above
-  // and runs whether or not the job carries a constraint at all.
-  if (haveJob && (D.constraintFamily == "boltz2" || D.name == "protenix2"))
-    interchainBondPairs(batch, request.bonds, out);
+  // Boltz runs these terms under its physical_guidance_update argument, and --physical-guidance is that argument here.
+  // The tables are exported only when it is given: a job that does not ask carries none, so an asked job and an unasked
+  // one stay apart in a batch or on a server.
+  if (args.has("physical-guidance")) {
+    // (declared bonds, not constraints: this runs whether or not the job carries a constraint)
+    if (haveJob && (D.constraintFamily == "boltz2" || D.name == "protenix2")) interchainBondPairs(batch, request.bonds, out);
+    // The other three carry Boltz-2's own weights and bounds. Protenix ships others (configs_base.py: chirality at
+    // weight 0 with a projection, stereo bonds at 0.25, a Vina steric term, 20 inner steps scaled by 0.1).
+    if (D.constraintFamily == "boltz2") {
+      chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
+      stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient);
+      vdwGuidance(batch, batch.vdwRadius);
+    }
+  }
 #endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
   // query and profile, including ligands. Real alignments use the MSA pool.
