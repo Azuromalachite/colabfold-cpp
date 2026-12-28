@@ -4,11 +4,17 @@
 // Float32Arrays; the references (bond_ref, angle_ref) its doubles.
 #pragma once
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "bioemu2_features.h"
@@ -16,30 +22,60 @@
 namespace lf::bioemu2 {
 
 constexpr int PROTEIN = 0, DNA = 1, RNA = 2, NONPOLYMER = 3;
-inline std::string tokenName(int t) {
-  static const char* names[] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
-                                "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL", "UNK_PROT"};
-  return t >= 2 && t <= 22 ? names[t - 2] : "";
+namespace detail {
+inline std::string_view tokenNameView(int t) {
+  static constexpr std::string_view names[] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+                                               "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL", "UNK_PROT"};
+  return t >= 2 && t <= 22 ? names[t - 2] : std::string_view();
 }
-inline std::string nucleicToCcd(int t) {
+inline std::string_view nucleicToCcdView(int t) {
   switch (t) { case 28: return "DA"; case 30: return "DC"; case 29: return "DG"; case 31: return "DT";
                case 23: return "A"; case 25: return "C"; case 24: return "G"; case 26: return "U"; }
-  return "";
+  return {};
 }
-inline std::string dAminoToL(const std::string& code) {
-  static const std::map<std::string, std::string> m = {
+inline std::string_view dAminoToLView(std::string_view code) {
+  static constexpr std::pair<std::string_view, std::string_view> m[] = {
       {"DAL", "ALA"}, {"DAR", "ARG"}, {"DAS", "ASP"}, {"DCY", "CYS"}, {"DGL", "GLU"}, {"DGN", "GLN"}, {"DHI", "HIS"},
       {"DIL", "ILE"}, {"DLE", "LEU"}, {"DLY", "LYS"}, {"DPN", "PHE"}, {"DPR", "PRO"}, {"DSG", "ASN"}, {"DSN", "SER"},
       {"DTH", "THR"}, {"DTR", "TRP"}, {"DTY", "TYR"}, {"DVA", "VAL"}, {"MED", "MET"}};
-  auto it = m.find(code);
-  return it == m.end() ? "" : it->second;
+  auto it = std::lower_bound(std::begin(m), std::end(m), code,
+                             [](const auto& kv, std::string_view k) { return kv.first < k; });
+  return (it != std::end(m) && it->first == code) ? it->second : std::string_view();
 }
-inline bool isStandard(const std::string& label) {
-  static const std::set<std::string> s = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
-                                          "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
-                                          "A", "C", "G", "U", "DA", "DC", "DG", "DT"};
-  return s.count(label) > 0;
+inline const std::vector<std::pair<std::string, std::string>>* standardBondsOf(std::string_view label) {
+  using BondList = std::vector<std::pair<std::string, std::string>>;
+  static const std::vector<std::pair<std::string, BondList>> table = [] {
+    static const char* const codes[] = {
+        "A", "ALA", "ARG", "ASN", "ASP", "C", "CYS", "DA", "DC", "DG", "DT", "G", "GLN", "GLU",
+        "GLY", "HIS", "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "U", "VAL"};
+    std::vector<std::pair<std::string, BondList>> out;
+    out.reserve(sizeof(codes) / sizeof(codes[0]));
+    const auto& texts = standardComponentTexts();
+    for (const char* code : codes) {
+      CifLoop loop = loopOf(texts.at(code), "_chem_comp_bond");
+      auto c1 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_1") - loop.columns.begin();
+      auto c2 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_2") - loop.columns.begin();
+      BondList bl; bl.reserve(loop.rows.size());
+      for (const auto& row : loop.rows) bl.emplace_back(row[c1], row[c2]);
+      out.emplace_back(code, std::move(bl));
+    }
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return out;
+  }();
+  auto it = std::lower_bound(table.begin(), table.end(), label,
+                             [](const auto& kv, std::string_view k) { return kv.first < k; });
+  return (it != table.end() && it->first == label) ? &it->second : nullptr;
 }
+inline int findLastAtomName(const std::vector<std::string>& names, int lo, int hi, std::string_view want) {
+  for (int i = hi - 1; i >= lo; --i) if (names[i] == want) return i;
+  return -1;
+}
+}  // namespace detail
+
+inline std::string tokenName(int t) { return std::string(detail::tokenNameView(t)); }
+inline std::string nucleicToCcd(int t) { return std::string(detail::nucleicToCcdView(t)); }
+inline std::string dAminoToL(const std::string& code) { return std::string(detail::dAminoToLView(code)); }
+inline bool isStandard(const std::string& label) { return detail::standardBondsOf(label) != nullptr; }
 inline bool isCanonicalProtein(int t) { return t >= 2 && t <= 21; }
 
 inline std::vector<std::pair<int, int>> residueSpans(const std::vector<int>& res) {
@@ -64,134 +100,208 @@ struct Graph {
   std::vector<std::pair<int, int>> residue;
   std::vector<int> mol;
   std::set<int> ordinaryX;
+  std::vector<uint8_t> isOrdinaryX;
+  std::vector<std::string_view> resLabelView, atomNameView;   // zero-copy views when constructed from a live Features
   std::map<int, std::set<int>> neighbors;          // keyed in insertion order of the JavaScript Map below
   std::vector<int> neighborOrder;                  // ...which is that order
+  std::vector<int> adjHead, adjTo;                 // flat CSR adjacency (sorted ascending per atom)
   std::vector<std::array<int, 3>> angles;
   std::set<std::pair<int, int>> peptideEdges;
 
-  explicit Graph(const Features& F) {
+  explicit Graph(const Features& F, bool populateSets = true) {
     const auto& names = F.names;
     int n = (int)names.size();
-    std::map<std::pair<int, int>, bool> set;
-    auto add = [&](int a, int b) { set[{std::min(a, b), std::max(a, b)}] = true; };
+    std::vector<std::pair<int, int>> rawBonds;
+    rawBonds.reserve((size_t)n + F.bondIndex.size() + 32);
+    auto add = [&](int a, int b) { rawBonds.emplace_back(std::min(a, b), std::max(a, b)); };
     auto residues = residueSpans(F.residueIdx);
     // Only the CCD atom names repeat. Resolve them against each residue's actual atoms.
-    std::map<std::string, std::vector<std::pair<std::string, std::string>>> standardBonds;
     for (auto [lo, hi] : residues) {
-      if (!isStandard(F.labels[lo])) continue;
-      std::map<std::string, int> where;
-      for (int i = lo; i < hi; ++i) where[names[i]] = i;
-      auto [it, inserted] = standardBonds.try_emplace(F.labels[lo]);
-      if (inserted) {
-        CifLoop loop = loopOf(standardComponentTexts().at(F.labels[lo]), "_chem_comp_bond");
-        auto c1 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_1") - loop.columns.begin();
-        auto c2 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_2") - loop.columns.begin();
-        for (const auto& row : loop.rows) it->second.emplace_back(row[c1], row[c2]);
-      }
-      for (const auto& [a, b] : it->second) {
-        auto x = where.find(a), y = where.find(b);
-        if (x != where.end() && y != where.end()) add(x->second, y->second);
+      const auto* sb = detail::standardBondsOf(F.labels[lo]);
+      if (!sb) continue;
+      if (hi - lo <= 32) {
+        for (const auto& [a, b] : *sb) {
+          const int x = detail::findLastAtomName(names, lo, hi, a);
+          if (x < 0) continue;
+          const int y = detail::findLastAtomName(names, lo, hi, b);
+          if (y >= 0) add(x, y);
+        }
+      } else {
+        std::unordered_map<std::string_view, int> where;
+        where.reserve((size_t)(hi - lo) * 2);
+        for (int i = lo; i < hi; ++i) where[names[i]] = i;
+        for (const auto& [a, b] : *sb) {
+          auto x = where.find(a), y = where.find(b);
+          if (x != where.end() && y != where.end()) add(x->second, y->second);
+        }
       }
     }
     for (auto& [a, b] : F.bondIndex) add(a, b);
     std::set<int> nucleicChains;
     for (auto [lo, hi] : residues) if (F.molType[lo] == DNA || F.molType[lo] == RNA) nucleicChains.insert(F.atomAsym[lo]);
+    const std::vector<int>* modelResIdx = nullptr;
     std::pair<int, int> prev{-1, -1};
     for (auto [lo, hi] : residues) {
-      if (prev.first >= 0 && F.atomAsym[prev.first] == F.atomAsym[lo]
-          && modelPosition(F, lo) == modelPosition(F, prev.first) + 1LL) {
-        std::map<std::string, int> pa, ca;
-        for (int i = prev.first; i < prev.second; ++i) pa[names[i]] = i;
-        for (int i = lo; i < hi; ++i) ca[names[i]] = i;
-        if (nucleicChains.count(F.atomAsym[lo]) && pa.count("O3'") && ca.count("P")) add(pa["O3'"], ca["P"]);
-        if (F.molType[prev.first] == PROTEIN && F.molType[lo] == PROTEIN && pa.count("N") && pa.count("C") && ca.count("N"))
-          add(pa["C"], ca["N"]);
+      if (prev.first >= 0 && F.atomAsym[prev.first] == F.atomAsym[lo]) {
+        if (!modelResIdx) modelResIdx = &F.ints.at("residue_index");
+        if (modelResIdx->at(F.tokenIdxAtAtom.at((size_t)lo)) == modelResIdx->at(F.tokenIdxAtAtom.at((size_t)prev.first)) + 1LL) {
+          if (nucleicChains.count(F.atomAsym[lo])) {
+            const int o3 = detail::findLastAtomName(names, prev.first, prev.second, "O3'");
+            const int p = detail::findLastAtomName(names, lo, hi, "P");
+            if (o3 >= 0 && p >= 0) add(o3, p);
+          }
+          if (F.molType[prev.first] == PROTEIN && F.molType[lo] == PROTEIN) {
+            const int pN = detail::findLastAtomName(names, prev.first, prev.second, "N");
+            const int pC = detail::findLastAtomName(names, prev.first, prev.second, "C");
+            const int cN = detail::findLastAtomName(names, lo, hi, "N");
+            if (pN >= 0 && pC >= 0 && cN >= 0) add(pC, cN);
+          }
+        }
       }
       prev = {lo, hi};
     }
-    for (auto& [k, v] : set) bonds.push_back(k);              // std::map orders as the JavaScript's sort does
-    bondSet = std::set<std::pair<int, int>>(bonds.begin(), bonds.end());
-    labels.resize(n);
+    std::sort(rawBonds.begin(), rawBonds.end());              // orders as the JavaScript's sort does (matching std::map)
+    rawBonds.erase(std::unique(rawBonds.begin(), rawBonds.end()), rawBonds.end());
+    bonds = std::move(rawBonds);
+    if (populateSets) {
+      for (const auto& e : bonds) bondSet.emplace_hint(bondSet.end(), e);
+      labels.resize(n);
+    }
     residue.resize(n);
     mol = F.molType;
+    isOrdinaryX.assign((size_t)n, 0);
+    resLabelView.resize((size_t)n);
+    atomNameView.resize((size_t)n);
     for (auto [lo, hi] : residues) {
       bool protein = F.molType[lo] == PROTEIN;
       int token = protein ? F.residueType[lo] : -1;
-      std::set<int> tokens;
-      for (int i = lo; i < hi; ++i) tokens.insert(F.tokenIdxAtAtom[i]);
-      bool isX = protein && token == UNK_PROT && tokens.size() == 1;
-      std::string name = nucleicToCcd(F.residueType[lo]);
-      if (name.empty()) name = dAminoToL(F.labels[lo]);
+      bool singleToken = true;
+      const int firstTok = F.tokenIdxAtAtom[lo];
+      for (int i = lo + 1; i < hi; ++i)
+        if (F.tokenIdxAtAtom[i] != firstTok) { singleToken = false; break; }
+      bool isX = protein && token == UNK_PROT && singleToken;
+      std::string_view name = detail::nucleicToCcdView(F.residueType[lo]);
+      if (name.empty()) name = detail::dAminoToLView(F.labels[lo]);
       if (name.empty()) name = F.labels[lo];
+      const std::string_view rLbl = isX ? detail::tokenNameView(token) : name;
+      const std::pair<int, int> resKey{F.atomAsym[lo], F.residueIdx[lo]};
       for (int i = lo; i < hi; ++i) {
-        labels[i] = {isX ? tokenName(token) : name, names[i]};
-        residue[i] = {F.atomAsym[lo], F.residueIdx[lo]};
-        if (isX) ordinaryX.insert(i);
+        resLabelView[i] = rLbl;
+        atomNameView[i] = names[i];
+        residue[i] = resKey;
+        if (populateSets) labels[i] = {std::string(rLbl), names[i]};
+        if (isX) { isOrdinaryX[i] = 1; if (populateSets) ordinaryX.insert(i); }
       }
     }
-    for (auto& [i, j] : bonds) {
-      if (!neighbors.count(i)) { neighbors[i]; neighborOrder.push_back(i); }
-      if (!neighbors.count(j)) { neighbors[j]; neighborOrder.push_back(j); }
-      neighbors[i].insert(j);
-      neighbors[j].insert(i);
+    adjHead.assign((size_t)n + 1, 0);
+    for (const auto& [i, j] : bonds) {
+      if (i >= 0 && i < n) ++adjHead[(size_t)i + 1];
+      if (j != i && j >= 0 && j < n) ++adjHead[(size_t)j + 1];
     }
-    std::vector<int> centres(neighborOrder);
-    std::sort(centres.begin(), centres.end());
-    for (int c : centres) {
-      std::vector<int> b(neighbors[c].begin(), neighbors[c].end());
-      for (size_t x = 0; x < b.size(); ++x)
-        for (size_t y = x + 1; y < b.size(); ++y) angles.push_back({b[x], b[y], c});
+    for (int a = 0; a < n; ++a) adjHead[(size_t)a + 1] += adjHead[(size_t)a];
+    adjTo.resize((size_t)adjHead[(size_t)n]);
+    std::vector<int> fill(adjHead.begin(), adjHead.begin() + n);
+    for (const auto& [i, j] : bonds) {
+      if (i >= 0 && i < n) adjTo[(size_t)fill[i]++] = j;
+      if (j != i && j >= 0 && j < n) adjTo[(size_t)fill[j]++] = i;
     }
-    for (auto& [i, j] : bonds) {
-      auto& ni = labels[i].second;
-      auto& nj = labels[j].second;
-      if (!sameResidue(i, j) && residue[i].first == residue[j].first && mol[i] == PROTEIN && mol[j] == PROTEIN && ni != nj
-          && (ni == "C" || nj == "C") && (ni == "N" || nj == "N") && std::abs(residue[i].second - residue[j].second) == 1)
-        peptideEdges.insert({i, j});
+    size_t angleCount = 0;
+    for (int c = 0; c < n; ++c) {
+      const int lo = adjHead[c], hi = adjHead[c + 1], deg = hi - lo;
+      if (deg > 1) {
+        if (deg <= 16) {
+          for (int k = lo + 1; k < hi; ++k) {
+            int v = adjTo[k], p = k - 1;
+            while (p >= lo && adjTo[p] > v) { adjTo[p + 1] = adjTo[p]; --p; }
+            adjTo[p + 1] = v;
+          }
+        } else std::sort(adjTo.begin() + lo, adjTo.begin() + hi);
+        angleCount += (size_t)deg * (size_t)(deg - 1) / 2;
+      }
+    }
+    angles.reserve(angleCount);
+    for (int c = 0; c < n; ++c)
+      for (int x = adjHead[c], hi = adjHead[c + 1]; x < hi; ++x)
+        for (int y = x + 1; y < hi; ++y) angles.push_back({adjTo[x], adjTo[y], c});
+    if (populateSets) {
+      for (auto& [i, j] : bonds) {
+        if (!neighbors.count(i)) { neighbors[i]; neighborOrder.push_back(i); }
+        if (!neighbors.count(j)) { neighbors[j]; neighborOrder.push_back(j); }
+        neighbors[i].insert(j);
+        neighbors[j].insert(i);
+        if (isPeptidePair(i, j)) peptideEdges.emplace_hint(peptideEdges.end(), i, j);
+      }
     }
   }
+  std::string_view resOf(int i) const { return labels.empty() ? resLabelView[i] : std::string_view(labels[i].first); }
+  std::string_view atomOf(int i) const { return labels.empty() ? atomNameView[i] : std::string_view(labels[i].second); }
   bool sameResidue(int i, int j) const { return residue[i] == residue[j]; }
+  bool hasBond(int i, int j) const {
+    const int n = (int)residue.size();
+    return i >= 0 && i < n && j >= 0 && j < n
+           && std::binary_search(adjTo.begin() + adjHead[i], adjTo.begin() + adjHead[i + 1], j);
+  }
+  bool isPeptidePair(int i, int j) const {
+    const std::string_view ni = atomOf(i), nj = atomOf(j);
+    if (sameResidue(i, j) || residue[i].first != residue[j].first || mol[i] != PROTEIN || mol[j] != PROTEIN || ni == nj) return false;
+    if (!((ni == "C" && nj == "N") || (ni == "N" && nj == "C"))) return false;
+    const int64_t diff = (int64_t)residue[i].second - (int64_t)residue[j].second;
+    return diff == 1 || diff == -1;
+  }
   bool hasFollowing(int i, int j, std::string& out) const {
-    if (!peptideEdges.count({std::min(i, j), std::max(i, j)})) return false;
-    out = labels[i].second == "N" ? labels[i].first : labels[j].first;
+    if (!labels.empty() ? !peptideEdges.count({std::min(i, j), std::max(i, j)}) : (!isPeptidePair(i, j) || !hasBond(i, j))) return false;
+    out = std::string(atomOf(i) == "N" ? resOf(i) : resOf(j));
     return true;
   }
   bool angleFollowing(int oi, int c, int ok, std::string& out) const {
-    bool found = false;
-    if (sameResidue(c, ok)) found = hasFollowing(oi, c, out);
-    if (!found && sameResidue(c, oi)) found = hasFollowing(c, ok, out);
-    return found;
+    return (sameResidue(c, ok) && hasFollowing(oi, c, out)) || (sameResidue(c, oi) && hasFollowing(c, ok, out));
+  }
+  std::string_view followingOfEdge(int i, int j) const {
+    return isPeptidePair(i, j) ? (atomOf(i) == "N" ? resOf(i) : resOf(j)) : std::string_view();
   }
   bool isNaLinkBond(int i, int j) const {
-    auto& a = labels[i].second;
-    auto& b = labels[j].second;
-    return !sameResidue(i, j) && mol[i] == mol[j] && (mol[i] == DNA || mol[i] == RNA) && a != b
-           && (a == "O3'" || b == "O3'") && (a == "P" || b == "P") && residue[i].first == residue[j].first
-           && std::abs(residue[i].second - residue[j].second) == 1;
+    const std::string_view a = atomOf(i), b = atomOf(j);
+    if (sameResidue(i, j) || mol[i] != mol[j] || (mol[i] != DNA && mol[i] != RNA) || a == b) return false;
+    if (!((a == "O3'" && b == "P") || (a == "P" && b == "O3'")) || residue[i].first != residue[j].first) return false;
+    const int64_t diff = (int64_t)residue[i].second - (int64_t)residue[j].second;
+    return diff == 1 || diff == -1;
   }
   bool isDisulfide(int i, int j) const {
-    return labels[i] == std::make_pair(std::string("CYS"), std::string("SG")) && labels[j] == labels[i] && mol[i] == PROTEIN && mol[j] == PROTEIN;
+    return mol[i] == PROTEIN && mol[j] == PROTEIN && resOf(i) == "CYS" && atomOf(i) == "SG" && resOf(j) == "CYS" && atomOf(j) == "SG";
   }
   bool isNaLinkAngle(int oi, int c, int ok) const {
     if (!(mol[oi] == mol[c] && mol[c] == mol[ok])) return false;
     return (sameResidue(c, ok) && isNaLinkBond(oi, c)) || (sameResidue(c, oi) && isNaLinkBond(ok, c));
   }
   std::vector<std::pair<int, int>> nonbondedExclusions(int maxBonds = 3) const {
+    const int n = (int)residue.size();
     std::vector<std::pair<int, int>> out;
-    std::vector<int> depth(labels.size(), -1), queue;
-    // Map order supplies sorted sources. Each breadth-first search discovers a partner once.
-    for (const auto& entry : neighbors) {
-      const int source = entry.first;
+    out.reserve((size_t)n * 4);
+    std::vector<int> depth((size_t)n, -1), queue;
+    queue.reserve(64);
+    // Ascending atom order matches sorted map sources. Each breadth-first search discovers a partner once.
+    const int* head = adjHead.data();
+    const int* to = adjTo.data();
+    for (int source = 0; source < n; ++source) {
+      if (head[source] == head[source + 1]) continue;
       queue.clear();
       queue.push_back(source);
       depth[source] = 0;
       for (size_t q = 0; q < queue.size(); ++q) {
-        int node = queue[q];
-        if (depth[node] >= maxBonds) break;
-        for (int other : neighbors.at(node))
-          if (depth[other] < 0) { depth[other] = depth[node] + 1; queue.push_back(other); }
+        const int node = queue[q], d = depth[node];
+        if (d >= maxBonds) break;
+        for (int e = head[node], ee = head[node + 1]; e < ee; ++e) {
+          const int other = to[e];
+          if (depth[other] < 0) { depth[other] = d + 1; queue.push_back(other); }
+        }
       }
-      std::sort(queue.begin(), queue.end());
+      if (queue.size() <= 32) {
+        for (size_t k = 1; k < queue.size(); ++k) {
+          int v = queue[k]; size_t p = k;
+          while (p > 0 && queue[p - 1] > v) { queue[p] = queue[p - 1]; --p; }
+          queue[p] = v;
+        }
+      } else std::sort(queue.begin(), queue.end());
       for (int other : queue) {
         depth[other] = -1;
         if (source < other) out.emplace_back(source, other);
@@ -342,10 +452,18 @@ struct LigandTables {
 
 namespace tier2 {
 inline double rvdw(const std::string& e) {
-  static const std::map<std::string, double> r = {{"H", 1.2}, {"B", 1.8}, {"C", 1.7}, {"N", 1.6}, {"O", 1.55}, {"F", 1.5},
-                                                  {"SI", 2.1}, {"P", 1.8}, {"S", 1.8}, {"CL", 1.8}, {"BR", 1.9}, {"I", 2.1}, {"SE", 1.9}};
-  auto it = r.find(e);
-  return it == r.end() ? 1.8 : it->second;
+  if (e.size() == 1) {
+    switch (e[0]) {
+      case 'H': return 1.2; case 'C': return 1.7; case 'N': return 1.6;
+      case 'O': return 1.55; case 'F': return 1.5; case 'I': return 2.1;
+      default: return 1.8;
+    }
+  }
+  if (e.size() == 2) {
+    if (e == "SI") return 2.1;
+    if (e == "BR" || e == "SE") return 1.9;
+  }
+  return 1.8;
 }
 using V3 = std::array<double, 3>;
 inline V3 sub(const V3& p, const V3& q) { return {p[0] - q[0], p[1] - q[1], p[2] - q[2]}; }
@@ -369,54 +487,75 @@ inline Comp component(const std::string& text) {
   rejectDeclaredCcdMetalBonds(text);
   Comp c;
   CifLoop atoms = loopOf(text, "_chem_comp_atom");
-  auto col = [&](const std::string& name) { auto it = std::find(atoms.columns.begin(), atoms.columns.end(), name);
-                                            return it == atoms.columns.end() ? -1 : (int)(it - atoms.columns.begin()); };
-  auto get = [&](const std::vector<std::string>& row, const std::string& name) { int at = col(name); return at < 0 || at >= (int)row.size() ? std::string() : row[at]; };
+  auto colOf = [](const std::vector<std::string>& cols, const char* name) {
+    for (size_t i = 0; i < cols.size(); ++i) if (cols[i] == name) return (int)i;
+    return -1;
+  };
+  auto cell = [](const std::vector<std::string>& row, int at) -> const std::string& {
+    static const std::string empty;
+    return at < 0 || at >= (int)row.size() ? empty : row[at];
+  };
+  const int cAtomId = colOf(atoms.columns, "atom_id"), cElem = colOf(atoms.columns, "type_symbol"),
+            cStereo = colOf(atoms.columns, "pdbx_stereo_config");
+  const int cIdeal[3] = {colOf(atoms.columns, "pdbx_model_Cartn_x_ideal"),
+                         colOf(atoms.columns, "pdbx_model_Cartn_y_ideal"),
+                         colOf(atoms.columns, "pdbx_model_Cartn_z_ideal")};
+  const int cModel[3] = {colOf(atoms.columns, "model_Cartn_x"),
+                         colOf(atoms.columns, "model_Cartn_y"),
+                         colOf(atoms.columns, "model_Cartn_z")};
   bool ideal = true;
-  for (auto& r : atoms.rows) for (const char* a : {"x", "y", "z"}) {
-    std::string v = get(r, std::string("pdbx_model_Cartn_") + a + "_ideal");
-    char* end = nullptr;
-    double d = v.empty() ? NAN : std::strtod(v.c_str(), &end);
-    ideal = ideal && !v.empty() && end && *end == '\0' && std::isfinite(d);
+  for (const auto& r : atoms.rows) {
+    for (int k = 0; k < 3; ++k) {
+      const std::string& v = cell(r, cIdeal[k]);
+      char* end = nullptr;
+      double d = v.empty() ? NAN : std::strtod(v.c_str(), &end);
+      ideal = ideal && !v.empty() && end && *end == '\0' && std::isfinite(d);
+    }
+    if (!ideal) break;
   }
-  std::map<std::string, int> index;
-  for (auto& r : atoms.rows) {
-    index[get(r, "atom_id")] = (int)c.names.size();
-    c.names.push_back(get(r, "atom_id"));
-    std::string e = get(r, "type_symbol");
+  const int* cCoord = ideal ? cIdeal : cModel;
+  const size_t nAtoms = atoms.rows.size();
+  c.names.reserve(nAtoms); c.element.reserve(nAtoms); c.xyz.reserve(nAtoms); c.chiral.reserve(nAtoms);
+  std::unordered_map<std::string_view, int> index;
+  index.reserve(nAtoms * 2 + 8);
+  for (const auto& r : atoms.rows) {
+    const int idx = (int)c.names.size();
+    c.names.push_back(cell(r, cAtomId));
+    const std::string& e = cell(r, cElem);
     c.element.push_back(e.empty() ? "C" : upper(e));
-    V3 p;
-    int k = 0;
-    for (const char* a : {"x", "y", "z"}) p[k++] = std::strtod(get(r, ideal ? std::string("pdbx_model_Cartn_") + a + "_ideal" : std::string("model_Cartn_") + a).c_str(), nullptr);
-    c.xyz.push_back(p);
-    std::string s = get(r, "pdbx_stereo_config");
+    c.xyz.push_back({std::strtod(cell(r, cCoord[0]).c_str(), nullptr),
+                     std::strtod(cell(r, cCoord[1]).c_str(), nullptr),
+                     std::strtod(cell(r, cCoord[2]).c_str(), nullptr)});
+    const std::string& s = cell(r, cStereo);
     c.chiral.push_back(s == "R" || s == "S");
+    index[c.names.back()] = idx;
   }
   CifLoop bonds = loopOf(text, "_chem_comp_bond");
-  auto bcol = [&](const std::string& name) { auto it = std::find(bonds.columns.begin(), bonds.columns.end(), name);
-                                             return it == bonds.columns.end() ? -1 : (int)(it - bonds.columns.begin()); };
-  auto bget = [&](const std::vector<std::string>& row, const std::string& name, const std::string& fallback) {
-    int at = bcol(name); return at < 0 || at >= (int)row.size() ? fallback : row[at]; };
-  for (auto& r : bonds.rows) {
-    auto a = index.find(bget(r, "atom_id_1", ""));
-    auto b = index.find(bget(r, "atom_id_2", ""));
+  const int bA1 = colOf(bonds.columns, "atom_id_1"), bA2 = colOf(bonds.columns, "atom_id_2"),
+            bOrder = colOf(bonds.columns, "value_order"), bArom = colOf(bonds.columns, "pdbx_aromatic_flag"),
+            bStereo = colOf(bonds.columns, "pdbx_stereo_config");
+  c.bonds.reserve(bonds.rows.size());
+  for (const auto& r : bonds.rows) {
+    auto a = index.find(cell(r, bA1)), b = index.find(cell(r, bA2));
     if (a == index.end() || b == index.end()) continue;
-    std::string st = bget(r, "pdbx_stereo_config", "N");
-    c.bonds.push_back({a->second, b->second, bget(r, "value_order", "SING"), bget(r, "pdbx_aromatic_flag", "N") == "Y", st == "E" || st == "Z"});
+    const std::string& ord = (bOrder < 0 || bOrder >= (int)r.size()) ? std::string("SING") : r[bOrder];
+    const bool arom = bArom >= 0 && bArom < (int)r.size() && r[bArom] == "Y";
+    const bool st = bStereo >= 0 && bStereo < (int)r.size() && (r[bStereo] == "E" || r[bStereo] == "Z");
+    c.bonds.push_back({a->second, b->second, ord, arom, st});
   }
   c.neighbours.resize(c.names.size());
   for (auto& b : c.bonds) { c.neighbours[b.a].push_back(b.b); c.neighbours[b.b].push_back(b.a); }
   return c;
 }
 inline std::vector<std::vector<int>> topological(const std::vector<std::vector<int>>& nb) {
-  std::vector<std::vector<int>> out;
-  for (size_t s = 0; s < nb.size(); ++s) {
-    std::vector<int> d(nb.size(), -1);
-    d[s] = 0;
-    std::vector<int> queue{(int)s};
+  const size_t n = nb.size();
+  std::vector<std::vector<int>> out(n);
+  std::vector<int> queue; queue.reserve(n);
+  for (size_t s = 0; s < n; ++s) {
+    auto& d = out[s]; d.assign(n, -1); d[s] = 0;
+    queue.clear(); queue.push_back((int)s);
     for (size_t q = 0; q < queue.size(); ++q)
       for (int o : nb[queue[q]]) if (d[o] < 0) { d[o] = d[queue[q]] + 1; queue.push_back(o); }
-    out.push_back(d);
   }
   return out;
 }
@@ -440,6 +579,25 @@ struct ComponentBounds {
   std::vector<std::vector<int>> topo;              // 1 bond, 2 angle, 3 one-four, else further
 };
 
+namespace detail {
+#if defined(__GNUC__) || defined(__clang__) || defined(__CUDACC__)
+#define BIOEMU2_RESTRICT __restrict__
+#else
+#define BIOEMU2_RESTRICT
+#endif
+inline void relaxBoundsDisjoint(double* BIOEMU2_RESTRICT ui, double* BIOEMU2_RESTRICT li,
+                                const double* BIOEMU2_RESTRICT uk, const double* BIOEMU2_RESTRICT lk,
+                                double uik, double lik, int jLo, int jHi) {
+  for (int j = jLo; j < jHi; ++j) {
+    const double ukj = uk[j], u = uik + ukj;
+    ui[j] = u < ui[j] ? u : ui[j];
+    const double l1 = lik - ukj, l2 = lk[j] - uik, l = l1 < l2 ? l2 : l1;
+    li[j] = l > li[j] ? l : li[j];
+  }
+}
+#undef BIOEMU2_RESTRICT
+}  // namespace detail
+
 inline ComponentBounds componentBounds(const tier2::Comp& c) {
   using namespace tier2;
   ComponentBounds out;
@@ -448,46 +606,82 @@ inline ComponentBounds componentBounds(const tier2::Comp& c) {
   const auto& topo = out.topo;
   out.lower.assign(n, std::vector<double>(n, 0.0));
   out.upper.assign(n, std::vector<double>(n, 1000.0));
-  auto& lower = out.lower;
-  auto& upper = out.upper;
+  if (n <= 1) return out;
+  std::vector<double> L((size_t)n * n, 0.0), U((size_t)n * n, 1000.0), vdwR((size_t)n);
+  for (int i = 0; i < n; ++i) vdwR[i] = rvdw(c.element[i]);
   auto angleAt = [&](int i, int j, int k) {
     V3 u = sub(c.xyz[i], c.xyz[j]), v = sub(c.xyz[k], c.xyz[j]);
     return jsmath::acos(std::max(-1.0, std::min(1.0, dot(u, v) / std::sqrt(dot(u, u) * dot(v, v)))));
   };
-      for (int i = 0; i < n; ++i)
-        for (int j = i + 1; j < n; ++j) {
-          double d = dist(c.xyz[i], c.xyz[j]), l, h;
-          if (topo[i][j] == 1) { l = d - 0.01; h = d + 0.01; }
-          else if (topo[i][j] == 2) { l = d - 0.04; h = d + 0.04; }
-          else if (topo[i][j] == 3) {
-            int b = -1, cc = -1;
-            for (int x : c.neighbours[i]) if (topo[x][j] == 2) { b = x; break; }
-            if (b >= 0) for (int x : c.neighbours[j]) if (topo[x][i] == 2 && std::find(c.neighbours[b].begin(), c.neighbours[b].end(), x) != c.neighbours[b].end()) { cc = x; break; }
-            if (b < 0 || cc < 0) { l = d; h = d; }
-            else {
-              auto [cis, trans] = cisTrans(dist(c.xyz[i], c.xyz[b]), dist(c.xyz[b], c.xyz[cc]), dist(c.xyz[cc], c.xyz[j]),
-                                           angleAt(i, b, cc), angleAt(b, cc, j));
-              l = std::min(cis, trans);
-              h = std::max(cis, trans);
-            }
-          } else {
-            double vdw = rvdw(c.element[i]) + rvdw(c.element[j]);
-            l = topo[i][j] == 4 ? vdw * 0.7 : vdw;
-            l = std::min(l, d);
-            h = 1000;
-          }
-          lower[i][j] = lower[j][i] = l;
-          upper[i][j] = upper[j][i] = h;
+  bool allFinite = true;
+  for (int i = 0; i < n; ++i)
+    for (int j = i + 1; j < n; ++j) {
+      double d = dist(c.xyz[i], c.xyz[j]), l, h;
+      const int tij = topo[i][j];
+      if (tij == 1) { l = d - 0.01; h = d + 0.01; }
+      else if (tij == 2) { l = d - 0.04; h = d + 0.04; }
+      else if (tij == 3) {
+        int b = -1, cc = -1;
+        for (int x : c.neighbours[i]) if (topo[x][j] == 2) { b = x; break; }
+        if (b >= 0) for (int x : c.neighbours[j]) if (topo[x][i] == 2 && std::find(c.neighbours[b].begin(), c.neighbours[b].end(), x) != c.neighbours[b].end()) { cc = x; break; }
+        if (b < 0 || cc < 0) { l = d; h = d; }
+        else {
+          auto [cis, trans] = cisTrans(dist(c.xyz[i], c.xyz[b]), dist(c.xyz[b], c.xyz[cc]), dist(c.xyz[cc], c.xyz[j]),
+                                       angleAt(i, b, cc), angleAt(b, cc, j));
+          l = std::min(cis, trans);
+          h = std::max(cis, trans);
         }
-      for (int k = 0; k < n; ++k)
-        for (int i = 0; i < n; ++i)
-          for (int j = 0; j < n; ++j) {
-            if (i == j) continue;
-            double u = upper[i][k] + upper[k][j];
-            if (u < upper[i][j]) upper[i][j] = u;
-            double l = std::max(lower[i][k] - upper[k][j], lower[k][j] - upper[i][k]);
-            if (l > lower[i][j]) lower[i][j] = l;
-          }
+      } else {
+        double vdw = vdwR[i] + vdwR[j];
+        l = tij == 4 ? vdw * 0.7 : vdw;
+        l = std::min(l, d);
+        h = 1000;
+      }
+      if (!std::isfinite(l) || !std::isfinite(h) || l < 0.0 || h < 0.0) allFinite = false;
+      L[(size_t)i * n + j] = L[(size_t)j * n + i] = l;
+      U[(size_t)i * n + j] = U[(size_t)j * n + i] = h;
+    }
+  if (allFinite) {
+    // Non-negative symmetric finite bounds with diagonal (L=0, U=1000) keep row/col k invariant
+    // at every step k, so relaxing only the upper triangle j > i is bit-identical to the full loop.
+    for (int k = 0; k < n; ++k) {
+      double* uk = U.data() + (size_t)k * n;
+      double* lk = L.data() + (size_t)k * n;
+      for (int i = 0; i < k; ++i) { uk[i] = U[(size_t)i * n + k]; lk[i] = L[(size_t)i * n + k]; }
+      for (int i = 0; i < k; ++i) {
+        double* ui = U.data() + (size_t)i * n;
+        double* li = L.data() + (size_t)i * n;
+        const double uik = uk[i], lik = lk[i];
+        detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, i + 1, k);
+        detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, k + 1, n);
+      }
+      for (int i = k + 1; i < n; ++i) {
+        double* ui = U.data() + (size_t)i * n;
+        double* li = L.data() + (size_t)i * n;
+        const double uik = uk[i], lik = lk[i];
+        detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, i + 1, n);
+      }
+    }
+    for (int i = 0; i < n; ++i)
+      for (int j = i + 1; j < n; ++j) {
+        L[(size_t)j * n + i] = L[(size_t)i * n + j];
+        U[(size_t)j * n + i] = U[(size_t)i * n + j];
+      }
+  } else {
+    for (int k = 0; k < n; ++k)
+      for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j) {
+          if (i == j) continue;
+          double u = U[(size_t)i * n + k] + U[(size_t)k * n + j];
+          if (u < U[(size_t)i * n + j]) U[(size_t)i * n + j] = u;
+          double l = std::max(L[(size_t)i * n + k] - U[(size_t)k * n + j], L[(size_t)k * n + j] - U[(size_t)i * n + k]);
+          if (l > L[(size_t)i * n + j]) L[(size_t)i * n + j] = l;
+        }
+  }
+  for (int i = 0; i < n; ++i) {
+    std::memcpy(out.lower[i].data(), L.data() + (size_t)i * n, (size_t)n * sizeof(double));
+    std::memcpy(out.upper[i].data(), U.data() + (size_t)i * n, (size_t)n * sizeof(double));
+  }
   return out;
 }
 
@@ -504,24 +698,31 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
     auto code = F.molType[lo] == NONPOLYMER ? F.ligandCcd.find(F.atomAsym[lo]) : F.ligandCcd.end();
     if (code != F.ligandCcd.end()) {
       Comp c = component(componentText(ccd, code->second, userCcd));
-      std::map<std::string, int> where;
+      std::unordered_map<std::string, int> where;
+      where.reserve((size_t)(hi - lo) * 2 + 8);
       for (int k = lo; k < hi; ++k) where[trimWs(names[k])] = k;
-      std::map<int, int> map;
-      for (size_t i = 0; i < c.names.size(); ++i) if (where.count(c.names[i])) map[(int)i] = where[c.names[i]];
-      if (!map.empty()) {
-        int n = (int)c.names.size();
+      const int n = (int)c.names.size();
+      std::vector<int> map(n, -1);
+      int mappedCount = 0;
+      for (int i = 0; i < n; ++i) {
+        auto it = where.find(c.names[i]);
+        if (it != where.end()) { map[i] = it->second; ++mappedCount; }
+      }
+      if (mappedCount > 0) {
         // the same bounds the AF3 path uses: one implementation, so the two cannot drift
         const ComponentBounds cb = componentBounds(c);
         const auto& topo = cb.topo;
         const auto& lower = cb.lower;
         const auto& upper = cb.upper;
-        for (int i = 0; i < n; ++i)
+        for (int i = 0; i < n; ++i) {
+          if (map[i] < 0) continue;
           for (int j = i + 1; j < n; ++j) {
-            if (!map.count(i) || !map.count(j)) continue;
+            if (map[j] < 0) continue;
             out.boundsI.push_back(map[i]); out.boundsJ.push_back(map[j]);
             out.bondMask.push_back(topo[i][j] == 1); out.angleMask.push_back(topo[i][j] == 2);
             out.upper.push_back((float)upper[i][j]); out.lower.push_back((float)lower[i][j]);
           }
+        }
         auto hydrogenLast = [&](int p, int q) {
           int hp = c.element[p] == "H", hq = c.element[q] == "H";
           return hp != hq ? hp < hq : p < q;
@@ -541,7 +742,7 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
             }
           for (auto& ids : tuples) {
             bool all = true;
-            for (int i : ids) all = all && map.count(i);
+            for (int i : ids) all = all && map[i] >= 0;
             if (!all) continue;
             double phi = dihedral(c.xyz[ids[0]], c.xyz[ids[1]], c.xyz[ids[2]], c.xyz[ids[3]]);
             out.chiral.push_back({map[ids[0]], map[ids[1]], map[ids[2]], map[ids[3]]});
@@ -561,7 +762,7 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
           for (auto [p, q] : pairs) {
             std::array<int, 4> ids = {p, bond.a, bond.b, q};
             bool all = true;
-            for (int i : ids) all = all && map.count(i);
+            for (int i : ids) all = all && map[i] >= 0;
             if (!all) continue;
             double phi = dihedral(c.xyz[ids[0]], c.xyz[ids[1]], c.xyz[ids[2]], c.xyz[ids[3]]);
             out.stereo.push_back({map[ids[0]], map[ids[1]], map[ids[2]], map[ids[3]]});
@@ -577,7 +778,7 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
           ids.push_back(b);
           for (int x : c.neighbours[b]) if (x != a) ids.push_back(x);
           bool all = true;
-          for (int i : ids) all = all && map.count(i);
+          for (int i : ids) all = all && map[i] >= 0;
           if (all) out.planar.push_back({map[ids[0]], map[ids[1]], map[ids[2]], map[ids[3]], map[ids[4]], map[ids[5]]});
         }
       }
@@ -606,36 +807,83 @@ struct SteeringTables {
   std::map<std::string, std::vector<double>> doubles;   // the references, which the JavaScript keeps as doubles
 };
 
+namespace detail {
+struct FastStereoTable {
+  using Bucket = std::vector<std::pair<std::string_view, Reference>>;
+  std::unordered_map<std::string_view, Bucket> byRes;
+  explicit FastStereoTable(const StereoTable& src) {
+    byRes.reserve(src.size() * 2 + 8);
+    for (const auto& [res, entries] : src) {
+      Bucket b; b.reserve(entries.size());
+      for (const auto& [k, ref] : entries) b.emplace_back(k, ref);
+      byRes.emplace(res, std::move(b));
+    }
+  }
+  const Bucket* bucket(std::string_view res) const { auto it = byRes.find(res); return it == byRes.end() ? nullptr : &it->second; }
+  static const Reference* findIn(const Bucket* b, std::string_view key) {
+    if (!b || b->empty()) return nullptr;
+    auto it = std::lower_bound(b->begin(), b->end(), key, [](const auto& kv, std::string_view k) { return kv.first < k; });
+    return (it != b->end() && it->first == key) ? &it->second : nullptr;
+  }
+  bool pooled(std::string_view key, bool peptide, Ref3& out) const {
+    static constexpr std::string_view pep[4] = {"PEPTIDE", "GLY", "PRO_TRANS", "PRO_CIS"};
+    static constexpr std::string_view aa[20] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
+                                                "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
+    const std::string_view* ids = peptide ? pep : aa;
+    bool any = false;
+    double lo = INFINITY, hi = -INFINITY, s = -INFINITY;
+    for (size_t i = 0, cnt = peptide ? 4 : 20; i < cnt; ++i)
+      if (const Reference* r = findIn(bucket(ids[i]), key)) { any = true; lo = std::min(lo, (*r)[0]); hi = std::max(hi, (*r)[0]); s = std::max(s, (*r)[1]); }
+    if (!any) return false;
+    out = {lo, hi, s};
+    return true;
+  }
+};
+inline std::string_view joinCanon(std::string_view a, std::string_view mid, std::string_view b, bool hasMid, char (&buf)[64], std::string& ovf) {
+  const std::string_view lo = a < b ? a : b, hi = a < b ? b : a;
+  const size_t len = lo.size() + 1 + (hasMid ? mid.size() + 1 : 0) + hi.size();
+  char* p = len <= sizeof(buf) ? buf : (ovf.resize(len), ovf.data());
+  std::memcpy(p, lo.data(), lo.size()); p += lo.size(); *p++ = '_';
+  if (hasMid) { std::memcpy(p, mid.data(), mid.size()); p += mid.size(); *p++ = '_'; }
+  std::memcpy(p, hi.data(), hi.size());
+  return {len <= sizeof(buf) ? buf : ovf.data(), len};
+}
+}  // namespace detail
+
 inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, const CcdReader* ccd, double sigmaTolerance = 10.0,
                                      const std::map<std::string, std::string>* userCcd = nullptr) {
   SteeringTables T;
   int n = (int)F.names.size(), nPad = F.atomsPadded;
-  Graph g(F);
+  Graph g(F, /*populateSets=*/false);
   std::vector<int> chain(nPad, 0), pad(nPad, 0);
   std::vector<float> radius(nPad, 0.f);
+  const auto& vdw = vdwRadii();
   for (int a = 0; a < n; ++a) {
     chain[a] = F.atomAsym[a];
     pad[a] = 1;
     int z = std::min(F.element[a], 118);
-    radius[a] = (float)(z == 0 ? 0.0 : vdwRadii()[z - 1]);
+    radius[a] = (float)(z == 0 ? 0.0 : vdw[z - 1]);
   }
   const auto& asym = F.ints.at("asym_id");
   const auto& entity = F.ints.at("entity_id");
   int nChains = asym.empty() ? 0 : *std::max_element(asym.begin(), asym.end()) + 1;
   std::vector<int> sizes(nChains, 0);
   for (int a = 0; a < nPad; ++a) if (pad[a]) sizes[chain[a]] += 1;
-  T.ints["atom_pad_mask"] = pad;
-  T.ints["atom_chain_id"] = chain;
-  T.floats["atom_vdw_radius"] = radius;
-  T.ints["chain_sizes"] = sizes;
-  std::set<std::pair<int, int>> pairSet;
-  for (size_t t = 0; t < asym.size(); ++t) pairSet.insert({asym[t], entity[t]});
-  std::vector<std::pair<int, int>> pairs(pairSet.begin(), pairSet.end());
+  T.floats["atom_vdw_radius"] = std::move(radius);
+  std::vector<std::pair<int, int>> pairs;
+  pairs.reserve(asym.size());
+  for (size_t t = 0; t < asym.size(); ++t) pairs.emplace_back(asym[t], entity[t]);
+  std::sort(pairs.begin(), pairs.end());
+  pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
   std::vector<int> symA, symB;
   for (size_t x = 0; x < pairs.size(); ++x)
     for (size_t y = x + 1; y < pairs.size(); ++y)
       if (pairs[x].second == pairs[y].second) { symA.push_back(pairs[x].first); symB.push_back(pairs[y].first); }
-  auto rows2 = [](const std::vector<int>& a, const std::vector<int>& b) { std::vector<int> o(a); o.insert(o.end(), b.begin(), b.end()); return o; };
+  auto rows2 = [](const std::vector<int>& a, const std::vector<int>& b) {
+    std::vector<int> o; o.reserve(a.size() + b.size());
+    o.insert(o.end(), a.begin(), a.end()); o.insert(o.end(), b.begin(), b.end());
+    return o;
+  };
   T.ints["symmetric_chain_index"] = rows2(symA, symB);
   auto excl = g.nonbondedExclusions();
   std::vector<int> cross, ikey;
@@ -646,87 +894,152 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
     ikey.push_back((int)key);
     if (chain[a] != chain[b]) cross.push_back((int)key);
   }
-  T.ints["interchain_bonded_pair_key"] = cross;
+  T.ints["interchain_bonded_pair_key"] = std::move(cross);
   std::vector<int> interMask(nPad, 0);
   for (int a = 0; a < nPad; ++a) interMask[a] = pad[a] && sizes[chain[a]] > 1 ? 1 : 0;
-  T.ints["interchain_steric_atom_mask"] = interMask;
+  T.ints["atom_pad_mask"] = std::move(pad);
+  T.ints["atom_chain_id"] = std::move(chain);
+  T.ints["interchain_steric_atom_mask"] = std::move(interMask);
   std::vector<int> eligible(nPad, 0);
   for (int a = 0; a < n; ++a) {
     int mol = F.molType[a], rt = F.residueType[a];
-    bool protein = mol == PROTEIN && (isCanonicalProtein(rt) || g.ordinaryX.count(a));
-    bool nucleic = (mol == DNA || mol == RNA) && !nucleicToCcd(rt).empty();
+    bool protein = mol == PROTEIN && (isCanonicalProtein(rt) || g.isOrdinaryX[a]);
+    bool nucleic = (mol == DNA || mol == RNA) && !detail::nucleicToCcdView(rt).empty();
     eligible[a] = protein || nucleic ? 1 : 0;
   }
-  T.ints["polymer_steric_atom_mask"] = eligible;
-  T.ints["polymer_bonded_pair_key"] = ikey;
+  T.ints["polymer_bonded_pair_key"] = std::move(ikey);
   std::vector<int> la, lb;
-  for (auto& [a, b] : excl)
-    if (!g.bondSet.count({a, b}) && eligible[a] && eligible[b] && F.residueIdx[a] != F.residueIdx[b]) { la.push_back(a); lb.push_back(b); }
+  la.reserve(excl.size() / 2); lb.reserve(excl.size() / 2);
+  const size_t nBonds = g.bonds.size();
+  for (size_t e = 0, bc = 0; e < excl.size(); ++e) {
+    const auto& p = excl[e];
+    while (bc < nBonds && g.bonds[bc] < p) ++bc;
+    if (bc < nBonds && g.bonds[bc] == p) continue;
+    if (eligible[p.first] && eligible[p.second] && F.residueIdx[p.first] != F.residueIdx[p.second]) { la.push_back(p.first); lb.push_back(p.second); }
+  }
+  T.ints["polymer_steric_atom_mask"] = std::move(eligible);
   T.ints["polymer_local_clash_index"] = rows2(la, lb);
-  std::map<std::string, std::pair<bool, Ref3>> pooled;
-  std::vector<double> bondRef, angleRef;
-  std::vector<float> bondLower, bondUpper, angleLower, angleUpper;
-  std::vector<int> bi, bj;
-  for (auto& [i, j] : g.bonds) {
-    Ref3 r = bondReference(g, i, j, stereo, pooled);
-    bondRef.insert(bondRef.end(), r.begin(), r.end());
+
+  const detail::FastStereoTable fBonds(stereo.bonds), fAngles(stereo.angles),
+      fLinkBonds(stereo.linkBonds), fLinkAngles(stereo.linkAngles);
+  const auto *lbPep = fLinkBonds.bucket("PEPTIDE"), *lbGly = fLinkBonds.bucket("GLY"), *lbPro = fLinkBonds.bucket("PRO_TRANS"), *lbNa = fLinkBonds.bucket("NA");
+  const auto *laPep = fLinkAngles.bucket("PEPTIDE"), *laGly = fLinkAngles.bucket("GLY"), *laPro = fLinkAngles.bucket("PRO_TRANS"), *laNa = fLinkAngles.bucket("NA");
+  std::unordered_map<std::string, std::pair<bool, Ref3>> pooled;
+  auto lookupPooled = [&](const detail::FastStereoTable& tbl, std::string_view key, bool pep, const Ref3& fb) -> Ref3 {
+    std::string pk(key); pk += pep ? "|true" : "|false";
+    auto [it, ins] = pooled.emplace(std::move(pk), std::make_pair(false, Ref3{}));
+    if (ins) it->second.first = tbl.pooled(key, pep, it->second.second);
+    return it->second.first ? it->second.second : fb;
+  };
+  char keyBuf[64];
+  std::string keyOvf;
+  static constexpr Ref3 bondFb = {1.1, 2.2, 0.03}, angleFb = {60.0, 180.0, 3.0};
+  static constexpr Reference disulfAng = {104.2, 2.1};
+  std::vector<double> bondRef; bondRef.reserve(nBonds * 3);
+  std::vector<float> bondLower, bondUpper; bondLower.reserve(nBonds); bondUpper.reserve(nBonds);
+  std::vector<int> bondIndex(nBonds * 2);
+  std::string_view cachedRes;
+  const detail::FastStereoTable::Bucket* cachedB = nullptr;
+  for (size_t idx = 0; idx < nBonds; ++idx) {
+    const int i = g.bonds[idx].first, j = g.bonds[idx].second;
+    const std::string_view key = detail::joinCanon(g.atomOf(i), {}, g.atomOf(j), false, keyBuf, keyOvf);
+    const bool same = g.sameResidue(i, j);
+    const std::string_view fol = g.followingOfEdge(i, j);
+    const bool hasF = !fol.empty();
+    Ref3 r;
+    if (g.isOrdinaryX[i] || g.isOrdinaryX[j]) {
+      r = (same || hasF) ? lookupPooled(hasF ? fLinkBonds : fBonds, key, hasF, bondFb) : bondFb;
+    } else {
+      const Reference* ref = nullptr;
+      if (hasF) ref = detail::FastStereoTable::findIn(fol == "GLY" ? lbGly : fol == "PRO" ? lbPro : lbPep, key);
+      else if (g.isNaLinkBond(i, j)) ref = detail::FastStereoTable::findIn(lbNa, key);
+      else if (same) {
+        const std::string_view res = g.resOf(i);
+        if (res != cachedRes) { cachedRes = res; cachedB = fBonds.bucket(res); }
+        ref = detail::FastStereoTable::findIn(cachedB, key);
+      } else if (g.isDisulfide(i, j)) ref = detail::FastStereoTable::findIn(lbPep, key);
+      r = ref ? Ref3{(*ref)[0], (*ref)[0], (*ref)[1]} : bondFb;
+    }
+    bondRef.push_back(r[0]); bondRef.push_back(r[1]); bondRef.push_back(r[2]);
     auto [lo2, hi2] = geometryBounds(r, sigmaTolerance, false);
     bondLower.push_back(lo2); bondUpper.push_back(hi2);
-    bi.push_back(i); bj.push_back(j);
+    bondIndex[idx] = i; bondIndex[nBonds + idx] = j;
   }
   pooled.clear();
-  std::vector<int> ai, ak, ac;
-  for (auto& [i, k, c] : g.angles) {
-    Ref3 r = angleReference(g, i, c, k, stereo, pooled);
-    angleRef.insert(angleRef.end(), r.begin(), r.end());
+  const size_t nAngles = g.angles.size();
+  std::vector<double> angleRef; angleRef.reserve(nAngles * 3);
+  std::vector<float> angleLower, angleUpper; angleLower.reserve(nAngles); angleUpper.reserve(nAngles);
+  std::vector<int> angleIndex(nAngles * 3);
+  cachedRes = {}; cachedB = nullptr;
+  for (size_t idx = 0; idx < nAngles; ++idx) {
+    const int i = g.angles[idx][0], k = g.angles[idx][1], c = g.angles[idx][2];
+    const std::string_view key = detail::joinCanon(g.atomOf(i), g.atomOf(c), g.atomOf(k), true, keyBuf, keyOvf);
+    const bool same = g.sameResidue(i, c) && g.sameResidue(c, k);
+    std::string_view fol;
+    if (g.sameResidue(c, k)) fol = g.followingOfEdge(i, c);
+    if (fol.empty() && g.sameResidue(c, i)) fol = g.followingOfEdge(c, k);
+    const bool pep = !fol.empty();
+    Ref3 r;
+    if (g.isOrdinaryX[i] || g.isOrdinaryX[c] || g.isOrdinaryX[k]) {
+      r = (same || pep) ? lookupPooled(pep ? fLinkAngles : fAngles, key, pep, angleFb) : angleFb;
+    } else {
+      const Reference* ref = nullptr;
+      if (pep) ref = detail::FastStereoTable::findIn(fol == "GLY" ? laGly : fol == "PRO" ? laPro : laPep, key);
+      else if (g.isNaLinkAngle(i, c, k)) ref = detail::FastStereoTable::findIn(laNa, key);
+      else if (same) {
+        const std::string_view res = g.resOf(c);
+        if (res != cachedRes) { cachedRes = res; cachedB = fAngles.bucket(res); }
+        ref = detail::FastStereoTable::findIn(cachedB, key);
+      } else if (key == "CB_SG_SG" && (g.isDisulfide(c, i) || g.isDisulfide(c, k))) ref = &disulfAng;
+      r = ref ? Ref3{(*ref)[0], (*ref)[0], (*ref)[1]} : angleFb;
+    }
+    angleRef.push_back(r[0]); angleRef.push_back(r[1]); angleRef.push_back(r[2]);
     auto [lo2, hi2] = geometryBounds(r, sigmaTolerance, true);
     angleLower.push_back(lo2); angleUpper.push_back(hi2);
-    ai.push_back(i); ak.push_back(k); ac.push_back(c);
+    angleIndex[idx] = i; angleIndex[nAngles + idx] = k; angleIndex[2 * nAngles + idx] = c;
   }
-  T.doubles["bond_ref"] = bondRef;
-  T.doubles["angle_ref"] = angleRef;
-  T.ints["bond_index"] = rows2(bi, bj);
-  T.floats["bond_lower"] = bondLower;
-  T.floats["bond_upper"] = bondUpper;
-  std::vector<int> angleIndex(ai);
-  angleIndex.insert(angleIndex.end(), ak.begin(), ak.end());
-  angleIndex.insert(angleIndex.end(), ac.begin(), ac.end());
-  T.ints["angle_index"] = angleIndex;
-  T.floats["angle_lower"] = angleLower;
-  T.floats["angle_upper"] = angleUpper;
+  T.doubles["bond_ref"] = std::move(bondRef);
+  T.doubles["angle_ref"] = std::move(angleRef);
+  T.ints["bond_index"] = std::move(bondIndex);
+  T.floats["bond_lower.8"] = bondLower;
+  T.floats["bond_upper.8"] = bondUpper;
+  T.floats["bond_lower"] = std::move(bondLower);
+  T.floats["bond_upper"] = std::move(bondUpper);
+  T.ints["angle_index"] = std::move(angleIndex);
+  T.floats["angle_lower.9"] = angleLower;
+  T.floats["angle_upper.9"] = angleUpper;
+  T.floats["angle_lower"] = std::move(angleLower);
+  T.floats["angle_upper"] = std::move(angleUpper);
   LigandTables L;
   if (ccd && !F.ligandCcd.empty()) L = ligandTables(F, *ccd, userCcd);
   T.ints["rdkit_bounds_index"] = rows2(L.boundsI, L.boundsJ);
-  T.ints["rdkit_bounds_bond_mask"] = L.bondMask;
-  T.ints["rdkit_bounds_angle_mask"] = L.angleMask;
-  T.floats["rdkit_upper_bounds"] = L.upper;
-  T.floats["rdkit_lower_bounds"] = L.lower;
+  T.ints["rdkit_bounds_bond_mask"] = std::move(L.bondMask);
+  T.ints["rdkit_bounds_angle_mask"] = std::move(L.angleMask);
+  T.floats["rdkit_upper_bounds"] = std::move(L.upper);
+  T.floats["rdkit_lower_bounds"] = std::move(L.lower);
   auto rowsK = [](const auto& tuples, int k) {
-    std::vector<int> out;
+    std::vector<int> out; out.reserve(tuples.size() * (size_t)k);
     for (int r = 0; r < k; ++r) for (auto& t : tuples) out.push_back(t[r]);
     return out;
   };
   T.ints["chiral_atom_index"] = rowsK(L.chiral, 4);
-  T.ints["chiral_atom_orientations"] = L.chiralOrientation;
+  T.ints["chiral_atom_orientations"] = std::move(L.chiralOrientation);
   T.ints["stereo_bond_index"] = rowsK(L.stereo, 4);
-  T.ints["stereo_bond_orientations"] = L.stereoOrientation;
+  T.ints["stereo_bond_orientations"] = std::move(L.stereoOrientation);
   T.ints["planar_bond_index"] = rowsK(L.planar, 6);
   // hostTables (the default specs): the impropers, the chain-pair filter, spec 8's and 9's bounds
   int K = (int)L.planar.size();
   static const int improper[4][2] = {{1, 4}, {2, 5}, {3, 0}, {0, 3}};
-  std::vector<int> imp;
+  std::vector<int> imp; imp.reserve((size_t)K * 8);
   for (int r = 0; r < 4; ++r)
     for (int k = 0; k < K; ++k)
       for (int m = 0; m < 2; ++m) imp.push_back(L.planar[k][improper[r][m]]);
-  T.ints["planar_improper_index"] = imp;
+  T.ints["planar_improper_index"] = std::move(imp);
   std::vector<int> pa, pb;
   for (size_t k = 0; k < symA.size(); ++k)
     if (sizes[symA[k]] > 1 && sizes[symB[k]] > 1) { pa.push_back(symA[k]); pb.push_back(symB[k]); }
+  T.ints["chain_sizes"] = std::move(sizes);
   T.ints["symmetric_chain_pairs"] = rows2(pa, pb);
-  T.floats["bond_lower.8"] = bondLower;
-  T.floats["bond_upper.8"] = bondUpper;
-  T.floats["angle_lower.9"] = angleLower;
-  T.floats["angle_upper.9"] = angleUpper;
   return T;
 }
 
