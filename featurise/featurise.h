@@ -859,7 +859,13 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       // (a protein chain's letters arrived unchecked too: a digit or a space became a residue and folded, exit 0.
       //  job.h's own sequenceProblem, so a letter outside the twenty is refused here in the words a job uses. A job
       //  also strips a digit, space, '.', '-' or '*' as FASTA, in cleanSequence; this refuses them instead)
-      if (const auto problem = sequenceProblem(chains[i])) throw std::runtime_error(*problem);
+      // (a modified position's letter is not read: its CCD code is the residue, so entityProblem masks it before this
+      //  same check - AlphaFold 3's rule, FoldBench 8t9u and 8ski)
+      std::string letters = chains[i];
+      for (const auto& mod : o.modifications)
+        if (mod.chain == (int)i && mod.position >= 1 && mod.position <= (int)letters.size())
+          letters[(size_t)mod.position - 1] = 'X';
+      if (const auto problem = sequenceProblem(letters)) throw std::runtime_error(*problem);
       continue;
     }
     if (kinds[i] != "dna" && kinds[i] != "rna") throw std::runtime_error("--kinds takes protein, dna or rna, not '" + kinds[i] + "'");
