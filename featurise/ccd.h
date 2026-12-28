@@ -60,6 +60,7 @@
 #endif
 
 #include "jsnum.h"
+#include "parallel_pool.h"
 #include "tables.h"
 #include "ccd_metal.h"
 
@@ -1169,27 +1170,6 @@ inline std::string ccdCode(const std::string& code) {
   return u;
 }
 namespace detail {
-
-// Effective parallel worker cap (<= 8): cached once per process so hot paths never re-open
-// /sys/devices/system/cpu/online, and bounded by Linux CPU affinity (taskset / cgroups).
-inline size_t maxParallelThreads() noexcept {
-  static const size_t cached = []() noexcept -> size_t {
-    size_t n = 0;
-#if defined(__linux__)
-    cpu_set_t mask;
-    CPU_ZERO(&mask);
-    if (::sched_getaffinity(0, sizeof(mask), &mask) == 0) {
-      const int cnt = CPU_COUNT(&mask);
-      if (cnt > 0) n = (size_t)cnt;
-    }
-#endif
-    if (n == 0) n = (size_t)std::thread::hardware_concurrency();
-    if (n == 0) n = 1;
-    if (n > 8) n = 8;
-    return n;
-  }();
-  return cached;
-}
 
 // Move-only RAII read-only mmap helper for large regular files (falls back cleanly to readFile when unavailable).
 class MappedReadFile {

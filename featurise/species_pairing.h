@@ -38,9 +38,8 @@
 #include <string_view>
 #include <thread>
 #include <vector>
-#if defined(__linux__) && !defined(__CUDACC__)
-#include <sched.h>
-#endif
+
+#include "parallel_pool.h"
 
 #if defined(__CUDACC__)
 #undef LF_PAIRING_X86_AVX2
@@ -540,34 +539,14 @@ inline bool decodeCodesOnlyFast(const char* src, size_t len, size_t maxOut, uint
   return true;
 }
 
-inline size_t pairingMaxThreads() noexcept {
-  static const size_t cached = []() -> size_t {
-    size_t n = 0;
-#if defined(__linux__) && !defined(__CUDACC__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (::sched_getaffinity(0, sizeof(set), &set) == 0) {
-      const int avail = CPU_COUNT(&set);
-      if (avail > 0) n = (size_t)avail;
-    }
-#endif
-    if (n == 0) {
-      const unsigned hw = std::thread::hardware_concurrency();
-      n = hw > 0 ? (size_t)hw : 1;
-    }
-    return std::min<size_t>(n, 16);
-  }();
-  return cached;
-}
-
-// Exception-safe parallel loop helper: delegates to lf::detail::parallelFor's persistent pool when msa.h is present
-// (zero per-call thread spawns), and respects CPU affinity (sched_getaffinity) in standalone builds.
+// Exception-safe parallel loop helper backed by lf::detail::parallelFor's persistent pool
+// (zero per-call thread spawns, CPU-affinity bounded, single ODR-safe definition regardless of include order).
 template <class Fn>
 inline void pairingParallelFor(size_t total, size_t grain, Fn&& fn) {
   if (total == 0) return;
   if (grain == 0) grain = 1;
-#if defined(LF_HAS_PARALLEL_FOR)
-  if (total <= grain) {
+  const size_t maxW = lf::detail::maxParallelThreads();
+  if (total <= grain || maxW <= 1) {
     fn(size_t(0), total);
     return;
   }
@@ -588,41 +567,6 @@ inline void pairingParallelFor(size_t total, size_t grain, Fn&& fn) {
     }
   });
   if (err) std::rethrow_exception(err);
-#else
-  const size_t maxW = pairingMaxThreads();
-  const size_t chunks = 1 + (total - 1) / grain;
-  const size_t workers = std::min(maxW, chunks);
-  if (workers <= 1) {
-    fn(0, total);
-    return;
-  }
-  std::atomic<size_t> next{0};
-  std::mutex errMu;
-  std::exception_ptr err;
-  std::vector<std::thread> threads;
-  threads.reserve(workers - 1);
-  struct JoinGuard {
-    std::vector<std::thread>& ts;
-    ~JoinGuard() { for (auto& t : ts) if (t.joinable()) t.join(); }
-  } guard{threads};
-  auto runWorker = [&]() {
-    try {
-      while (true) {
-        const size_t lo = next.fetch_add(grain, std::memory_order_relaxed);
-        if (lo >= total) break;
-        const size_t hi = std::min(total, lo + grain);
-        fn(lo, hi);
-      }
-    } catch (...) {
-      std::lock_guard<std::mutex> lk(errMu);
-      if (!err) err = std::current_exception();
-    }
-  };
-  for (size_t w = 1; w < workers; ++w) threads.emplace_back(runWorker);
-  runWorker();
-  for (auto& t : threads) if (t.joinable()) t.join();
-  if (err) std::rethrow_exception(err);
-#endif
 }
 
 struct BijectiveAlignedSet {
@@ -1145,11 +1089,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
 
   size_t totalInputBytes = 0;
   for (const auto& s : a3ms) totalInputBytes += s.size();
-#if defined(LF_HAS_PARALLEL_FOR)
   const size_t maxW = lf::detail::maxParallelThreads();
-#else
-  const size_t maxW = detail::pairingMaxThreads();
-#endif
   if (totalInputBytes >= 131072 && maxW > 1) {
     // Flattened record-parallel Step 1: parse row 0 of each chain first, then split ALL chains' remaining records
     // across all cores into zero-copy code slabs (zero nested parallelFor, exact sequential fallback on any error).

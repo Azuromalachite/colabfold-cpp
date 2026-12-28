@@ -257,11 +257,11 @@ void testSpeciesPairingWithPool() {
   });
   require(nestedSum.load() == 4u * 5050u, "nested pairingParallelFor busy_ fallback exact");
 
-  // Exception propagation through pairingParallelFor pool path.
+  // Exception propagation through pairingParallelFor (independent of chunk partitioning / CPU count).
   bool caught = false;
   try {
-    lf::pairing::detail::pairingParallelFor(64, 4, [&](size_t a, size_t) {
-      if (a == 28) throw std::runtime_error("pairing_err_sentinel");
+    lf::pairing::detail::pairingParallelFor(64, 4, [&](size_t a, size_t b) {
+      if (a <= 28 && 28 < b) throw std::runtime_error("pairing_err_sentinel");
     });
   } catch (const std::runtime_error& e) {
     caught = std::string(e.what()) == "pairing_err_sentinel";
