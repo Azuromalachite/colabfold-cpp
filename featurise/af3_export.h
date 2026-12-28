@@ -1592,7 +1592,7 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
       c.neighbours[(size_t)b.from].push_back(b.to);
       c.neighbours[(size_t)b.to].push_back(b.from);
     }
-    emitPairwiseBounds(bioemu2::componentBounds(c), c, slot, index, second, lower, upperBound,
+    emitPairwiseBounds(bioemu2::componentBounds(c, /*planarRings=*/true), c, slot, index, second, lower, upperBound,
                        isBond, isAngle, classes);
     return true;
   };
@@ -1628,7 +1628,7 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
       continue;
     }
 
-    if (!src.bounds) src.bounds = bioemu2::componentBounds(src.c);
+    if (!src.bounds) src.bounds = bioemu2::componentBounds(src.c, /*planarRings=*/true);
     emitPairwiseBounds(*src.bounds, src.c, slot, index, second, lower, upperBound, isBond, isAngle, classes);
     ++bounded;
   }
@@ -1696,7 +1696,7 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
     size_t placed = 0;
     for (int s : slot) if (s >= 0) ++placed;
     if (placed < 2) { ++modSkipped; modNames.push_back(span.code); continue; }
-    emitPairwiseBounds(bioemu2::componentBounds(c), c, slot, index, second, lower, upperBound,
+    emitPairwiseBounds(bioemu2::componentBounds(c, /*planarRings=*/true), c, slot, index, second, lower, upperBound,
                        isBond, isAngle, classes);
     ++bounded;
   }
