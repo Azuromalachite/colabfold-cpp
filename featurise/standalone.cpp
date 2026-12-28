@@ -148,6 +148,7 @@ MODELS (--model=)
                  alignment (--contacts=); takes no alignment and no template
   nucleo1        Nucleo (nucleo_post_casp, Apache-2.0): Protenix v1 retrained for RNA. Takes RNA alignments and
                  optional RNA templates with the corresponding weights. Reports ptm_rna. Use --weights=<dir>
+  ofold          OFold (OTeam-AI4S, ofold-high, AGPL-3.0). Accepts a JSON job or --sequence
 
 INPUT
   --job=<job.json|input.cif>
@@ -221,7 +222,7 @@ FOLD
                            3's own, which leaves a chain with few homologs beside deep ones out of most passes
   --defaults               the model's own package's run settings where unset (run_defaults.h, every model):
                            AlphaFold 3 10 recycles and 5 samples, Boltz-2 3 and 1, Chai-1 3 passes and 5 with its
-                           second-order sampler, Protenix-2 and -1, OpenDDE(-v2), Helico, Nucleo and RoseTTAFold3 10 passes and 5,
+                           second-order sampler, Protenix-2 and -1, OpenDDE(-v2), Helico, Nucleo, OFold and RoseTTAFold3 10 passes and 5,
                            Mol-1 20 passes, IntelliFold-2 11, OpenBind-0 4 (5 samples), all 200 steps but
                            RoseTTAFold3's 50; ESMFold2 21 passes and 200 steps
   --frames=<dir>           each intermediate result as it lands: contacts-PP-of-NN.u8 after every trunk
@@ -1272,6 +1273,8 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("server").empty()) return serverClient(run, p);
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && normalizedJob(run.list);
+  if (run.model == "ofold" && (cifInput || !run.args.option("prepared").empty()))   // (before fetching: ofold_features.h)
+    throw std::runtime_error("ofold reads an AlphaFold 3 JSON job (--job=<job.json>) or --sequence; a CIF job is not ported for it");
   if (cifInput) checkCifJobFlags(run.list, run.out, "af3");
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "af3");

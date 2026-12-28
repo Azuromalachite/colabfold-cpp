@@ -36,6 +36,7 @@
 #include "af2_export.h"
 #include "esmfold2_export.h"
 #include "bioemu2_export.h"
+#include "ofold_features.h"
 #include "fetch.h"
 #include "rank.h"
 #include "species_pairing.h"
@@ -91,6 +92,7 @@ inline void writeChainIds(const std::string& dir, const std::vector<std::string>
 }
 
 inline void featuriseAf3Into(const Args& given, const std::string& dir) {
+  if (given.option("family") == "ofold") { featuriseOfoldInto(given, dir); return; }   // (its own features: ofold_features.h)
   const Args args = withPairing(given, dir);
   Af3Export out = exportAf3(args);
   for (auto& line : out.said) printf("%s\n", line.c_str());
