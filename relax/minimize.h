@@ -14,7 +14,18 @@ namespace omm_relax {
 
 // the constraints made to hold, |r - d| / d < tol, by SHAKE (mass-weighted along the bonds as they are)
 inline void applyConstraints(const System& S, std::vector<double>& x, double tol) {
+    if (S.n < 0) fail("negative atom count in SHAKE");
     for (double v : x) if (!std::isfinite(v)) fail("non-finite coordinate before SHAKE");
+    const size_t xAtoms = x.size() / 3;
+    for (const Constraint& c : S.cons) {
+        if (c.i < 0 || c.j < 0 || (size_t)c.i >= (size_t)S.n || (size_t)c.j >= (size_t)S.n ||
+            (size_t)c.i >= S.mass.size() || (size_t)c.j >= S.mass.size() ||
+            (size_t)c.i >= xAtoms || (size_t)c.j >= xAtoms)
+            fail("constraint atom index out of range in SHAKE");
+        if (!std::isfinite(c.d) || c.d <= 0.0) fail("non-positive constraint distance in SHAKE");
+        if (!std::isfinite(S.mass[c.i]) || S.mass[c.i] <= 0.0 || !std::isfinite(S.mass[c.j]) || S.mass[c.j] <= 0.0)
+            fail("non-finite coordinate in SHAKE update");
+    }
     const std::vector<double> ref = x;
     for (int it = 0; it < 1000; it++) {
         double worst = 0;
@@ -36,9 +47,16 @@ inline void applyConstraints(const System& S, std::vector<double>& x, double tol
     }
     fail("the constraints did not converge in 1000 SHAKE iterations");
 }
-inline double constraintError(const System& S, const double* x) {
+inline double constraintError(const System& S, const double* x, size_t xLen = (size_t)-1) {
+    if (S.n < 0) return std::numeric_limits<double>::quiet_NaN();
+    const size_t xAtoms = xLen == (size_t)-1 ? (size_t)S.n : xLen / 3;
     double worst = 0;
     for (const Constraint& c : S.cons) {
+        if (c.i < 0 || c.j < 0 || (size_t)c.i >= (size_t)S.n || (size_t)c.j >= (size_t)S.n ||
+            (size_t)c.i >= S.mass.size() || (size_t)c.j >= S.mass.size() ||
+            (size_t)c.i >= xAtoms || (size_t)c.j >= xAtoms)
+            return std::numeric_limits<double>::quiet_NaN();
+        if (!std::isfinite(c.d) || c.d <= 0.0) return std::numeric_limits<double>::quiet_NaN();
         double r2 = 0;
         for (int m = 0; m < 3; m++) {
             const double a = x[3 * c.i + m], b = x[3 * c.j + m];
@@ -54,7 +72,11 @@ inline double constraintError(const System& S, const double* x) {
 
 struct MinimizeStats { int evaluations = 0, passes = 0; int status = 0; };
 inline void minimize(const System& S, DeviceSystem& G, std::vector<double>& x, double tolerance, int maxIterations, MinimizeStats& st, double constraintTol = 1e-5) {
-    const int n = S.n; const double workingTol = std::max(1e-4, constraintTol); double k = 100 / workingTol;
+    const int n = S.n;
+    if (n <= 0) return;
+    if (!std::isfinite(constraintTol) || constraintTol <= 0.0) fail("invalid constraint tolerance in minimize");
+    const double workingTol = std::max(1e-4, constraintTol);
+    double k = 100 / workingTol;
     applyConstraints(S, x, workingTol);
     const std::vector<double> initial = x;
     double norm = 0; for (double v : x) norm += v * v; norm /= n; norm = norm < 1 ? 1 : std::sqrt(norm);
@@ -67,7 +89,7 @@ inline void minimize(const System& S, DeviceSystem& G, std::vector<double>& x, d
         G.getX(x.data());
         if (st.status == LBFGSERR_UNKNOWNERROR) fail("non-finite energy or gradient in minimize");
         for (double v : x) if (!std::isfinite(v)) fail("non-finite coordinate after L-BFGS in minimize");
-        const double err = constraintError(S, x.data());
+        const double err = constraintError(S, x.data(), x.size());
         if (!std::isfinite(err)) fail("non-finite constraint error in minimize");
         if (err <= workingTol) break;
         if (err >= prev2) break;

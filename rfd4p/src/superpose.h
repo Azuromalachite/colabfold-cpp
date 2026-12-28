@@ -61,7 +61,14 @@ struct Fit {
  */
 inline void jacobiEigen(const double in[9], double values[3], double vectors[9]) {
   double a[9];
-  for (int i = 0; i < 9; ++i) a[i] = in[i];
+  for (int i = 0; i < 9; ++i) {
+    if (!std::isfinite(in[i])) {
+      values[0] = values[1] = values[2] = std::numeric_limits<double>::quiet_NaN();
+      for (int k = 0; k < 9; ++k) vectors[k] = (k % 4 == 0) ? 1.0 : 0.0;
+      return;
+    }
+    a[i] = in[i];
+  }
   double v[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
   // Resolve the second eigenvalue even close to the squared relative rank threshold.
@@ -70,15 +77,17 @@ inline void jacobiEigen(const double in[9], double values[3], double vectors[9])
   for (int sweep = 0; sweep < 25; ++sweep) {
     double maxOff = 0;
     for (const auto& pq : pairs) maxOff = std::max(maxOff, std::fabs(a[pq[0] * 3 + pq[1]]));
-    if (maxOff <= tol) break;
+    if (!std::isfinite(maxOff) || maxOff <= tol) break;
     for (const auto& pq : pairs) {
       const int p = pq[0], q = pq[1];
       const double apq = a[p * 3 + q];
-      if (std::fabs(apq) <= tol) continue;
+      if (!std::isfinite(apq) || std::fabs(apq) <= tol || 2.0 * apq == 0.0) continue;
       const double app = a[p * 3 + p], aqq = a[q * 3 + q];
-      const double tau = (aqq - app) / (2 * apq);
-      const double t = tau >= 0 ? 1 / (tau + std::sqrt(1 + tau * tau))
-                                : -1 / (-tau + std::sqrt(1 + tau * tau));
+      const double tau = (aqq - app) / (2.0 * apq);
+      if (!std::isfinite(tau)) continue;
+      const double denom = (tau >= 0 ? tau : -tau) + std::sqrt(1.0 + tau * tau);
+      if (!std::isfinite(denom) || denom == 0.0) continue;
+      const double t = tau >= 0 ? 1.0 / denom : -1.0 / denom;
       const double c = 1 / std::sqrt(1 + t * t), s = t * c;
       a[p * 3 + p] = app - t * apq;
       a[q * 3 + q] = aqq + t * apq;

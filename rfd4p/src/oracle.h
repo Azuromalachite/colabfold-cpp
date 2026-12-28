@@ -584,7 +584,7 @@ template <class T> inline T pairwiseSum(const T* a, size_t n) {
   return pairwiseSum(a, n2) + pairwiseSum(a + n2, n - n2);
 }
 inline float pairwiseSum32(const float* a, size_t n) { return pairwiseSum(a, n); }
-inline float mean32(const std::vector<float>& v) { return pairwiseSum32(v.data(), v.size()) / (float)v.size(); }
+inline float mean32(const std::vector<float>& v) { return v.empty() ? 0.0f : pairwiseSum32(v.data(), v.size()) / (float)v.size(); }
 /**
  * `np.mean` of the top-left `rows x rows` of a float32 array `stride` wide, held row-major in `m`:
  * contiguous (rows == stride) it is the one pairwise sum; a strided view numpy reduces through its
@@ -673,13 +673,16 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
   };
   const std::vector<double> atomPlddt = numbers(full.get("atom_plddts"));
   const std::vector<std::string> atomChain = strings(full.get("atom_chain_ids"));
+  if (atomChain.size() != atomPlddt.size())
+    refuse(confidencesPath + ": atom_chain_ids and atom_plddts lengths differ");
   const std::vector<std::string> tokenChain = strings(full.get("token_chain_ids"));
   const lf::Json* paeJ = full.get("pae");
   if (!paeJ || !paeJ->isArray()) refuse(confidencesPath + " has no pae");
   const size_t nt = tokenChain.size();
   std::vector<double> pae;
   for (const auto& row : paeJ->a) for (const auto& v : row.a) pae.push_back(v.n);
-  if (pae.size() != nt * nt) refuse(confidencesPath + ": the pae is not tokens x tokens");
+  if ((nt == 0 && !pae.empty()) || (nt > 0 && (pae.size() % nt != 0 || pae.size() / nt != nt)))
+    refuse(confidencesPath + ": the pae is not tokens x tokens");
   Summary s;
   for (const auto& c : tokenChain) if (std::find(s.chains.begin(), s.chains.end(), c) == s.chains.end()) s.chains.push_back(c);
   const size_t nc = s.chains.size();
@@ -950,6 +953,7 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
 inline Summary af2Summary(const std::string& base, const std::vector<std::string>& chains, const std::vector<int>& lengths,
                           const std::string& model) {
   const lf::Json raw = lf::parseJson(readText(base + "_model_raw_confidences.json"));
+  if (!raw.isObject()) refuse(base + "_model_raw_confidences.json must be a JSON object");
   const lf::Json* plddtJ = raw.get("plddt");
   const lf::Json* paeJ = raw.get("pae");
   const lf::Json* ptmJ = raw.get("ptm");
@@ -960,7 +964,8 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
   for (const auto& v : paeJ->a) pae.push_back((float)v.n);
   const size_t n = plddt.size();
   if (n == 0) refuse(base + "_model_raw_confidences.json: empty plddt");
-  if (pae.size() != n * n) refuse(base + "_model_raw_confidences.json: the pae is not residues x residues");
+  if (pae.size() % n != 0 || pae.size() / n != n)
+    refuse(base + "_model_raw_confidences.json: the pae is not residues x residues");
   if (chains.size() != lengths.size()) refuse("AF2 summary: chains and lengths size mismatch");
   size_t total = 0;
   for (const int l : lengths) {
@@ -998,7 +1003,7 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
       std::vector<float> block;
       for (const int i : ra) for (const int j : rb) block.push_back(pae[(size_t)i * n + (size_t)j]);
       s.pairPae[a][b] = npRound4((double)mean32(block));
-      s.pairPaeMin[a][b] = npRound4((double)*std::min_element(block.begin(), block.end()));
+      s.pairPaeMin[a][b] = block.empty() ? 0.0 : npRound4((double)*std::min_element(block.begin(), block.end()));
     }
     s.chainPae.push_back(s.pairPae[a][a]);
     const double own_ptm = predictedTmScore(logits, n, ra, nullptr);
@@ -1048,7 +1053,9 @@ inline std::vector<RefoldAtom> readAf2Pdb(const std::string& path, const std::ve
   std::vector<char> seen;
   std::string line;
   auto trim = [](std::string t) {
-    t.erase(0, t.find_first_not_of(' '));
+    const size_t first = t.find_first_not_of(' ');
+    if (first == std::string::npos) return std::string();
+    t.erase(0, first);
     t.erase(t.find_last_not_of(' ') + 1);
     return t;
   };

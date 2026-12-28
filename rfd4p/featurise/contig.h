@@ -289,9 +289,11 @@ inline atoms::AtomArray insertExpandableSegment(const atoms::AtomArray* in, int 
     const int nAfter = (int)chainIndices.size() - nBefore;
     if (nBefore > 0) {
       const int prevResId = atoms_.site.resId[chainIndices[nBefore - 1]];
+      if (prevResId == std::numeric_limits<int>::max())
+        throw std::runtime_error("insertExpandableSegment: residue ID overflow (INT_MAX)");
       if (nAfter > 0) {
         const int nextResId = atoms_.site.resId[chainIndices[nBefore]];
-        if (nextResId > prevResId + 1) { sentinelResId = nextResId - 1; needsShift = false; }
+        if ((int64_t)nextResId > (int64_t)prevResId + 1) { sentinelResId = nextResId - 1; needsShift = false; }
         else { sentinelResId = prevResId + 1; needsShift = true; }
       } else { sentinelResId = prevResId + 1; needsShift = true; }
     } else {
@@ -403,7 +405,11 @@ inline atoms::AtomArray insertExpandableSegment(const atoms::AtomArray* in, int 
       const bool haveIid2 = !result.ids.chainIid.empty();
       for (size_t i = insertPosition + 1; i < result.n(); ++i) {
         const string& cv = haveIid2 ? result.ids.chainIid[i] : result.site.chainId[i];
-        if (cv == chainIdentifier && result.site.resId[i] >= sentinelResId) ++result.site.resId[i];
+        if (cv == chainIdentifier && result.site.resId[i] >= sentinelResId) {
+          if (result.site.resId[i] == std::numeric_limits<int>::max())
+            throw std::runtime_error("insertExpandableSegment: residue ID overflow while shifting");
+          ++result.site.resId[i];
+        }
       }
     }
     installSentinelBonds(result, insertPosition);

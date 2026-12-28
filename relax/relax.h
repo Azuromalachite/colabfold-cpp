@@ -28,7 +28,7 @@
 
 namespace omm_relax {
 
-[[noreturn]] inline void fail(const std::string& m) { fprintf(stderr, "omm relax: %s\n", m.c_str()); exit(1); }
+[[noreturn]] inline void fail(const std::string& m) { throw std::runtime_error("omm relax: " + m); }
 
 // ---- a structure: chains of residues of named atoms (positions in nm)
 struct Atom { std::string name, element; double x[3]; double bfactor = 0; };
@@ -266,6 +266,7 @@ inline std::string writePdb(const Structure& s) {
     out.reserve(nAtoms * 82 + s.chains.size() * 40 + 8);
     char buf[128]; int serial = 1;
     for (const auto& ch : s.chains) {
+        if (ch.empty()) continue;
         for (const Residue& R : ch) for (const Atom& a : R.atoms) {
             const double x = a.x[0] * 10, y = a.x[1] * 10, z = a.x[2] * 10;
             if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(a.bfactor))
@@ -696,11 +697,14 @@ inline double torsionTerm(const double* x, int i, int j, int l, int m, int per, 
     auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
     double rij[3], rkj[3], rkl[3]; for (int q = 0; q < 3; q++) { rij[q] = x[3 * i + q] - x[3 * j + q]; rkj[q] = x[3 * l + q] - x[3 * j + q]; rkl[q] = x[3 * l + q] - x[3 * m + q]; }
     double mv[3], nv[3]; cross(rij, rkj, mv); cross(rkj, rkl, nv);
-    const double m2 = dot(mv, mv), n2 = dot(nv, nv), rkjn = std::sqrt(dot(rkj, rkj));
-    double c = dot(mv, nv) / std::sqrt(m2 * n2); c = std::max(-1.0, std::min(1.0, c));
+    const double m2 = dot(mv, mv), n2 = dot(nv, nv), rkj2 = dot(rkj, rkj), rkjn = std::sqrt(rkj2);
+    const double mn = std::sqrt(m2 * n2);
+    if (!std::isfinite(m2) || !std::isfinite(n2) || !std::isfinite(rkj2) || !std::isfinite(mn)) return NAN;
+    if (m2 == 0.0 || n2 == 0.0 || rkj2 == 0.0 || mn == 0.0) return 0.0;
+    double c = dot(mv, nv) / mn; c = std::max(-1.0, std::min(1.0, c));
     const double phi = (dot(rij, nv) < 0 ? -1.0 : 1.0) * std::acos(c);
     const double E = k * (1 + std::cos(per * phi - phase)), dV = -k * per * std::sin(per * phi - phase);
-    const double p_ = dot(rij, rkj) / (rkjn * rkjn), q_ = dot(rkl, rkj) / (rkjn * rkjn);
+    const double p_ = dot(rij, rkj) / rkj2, q_ = dot(rkl, rkj) / rkj2;
     for (int q = 0; q < 3; q++) {
         const double fi = -dV * rkjn / m2 * mv[q], fl = dV * rkjn / n2 * nv[q];
         f[3 * i + q] += fi; f[3 * m + q] += fl; f[3 * j + q] += -fi + p_ * fi - q_ * fl; f[3 * l + q] += -fl - p_ * fi + q_ * fl;
@@ -710,11 +714,14 @@ inline double torsionTerm(const double* x, int i, int j, int l, int m, int per, 
 // a harmonic angle 0.5 k (theta - th0)^2 on i j l
 inline double angleTerm(const double* x, int i, int j, int l, double th0, double k, double* f) {
     double u[3], v[3]; for (int q = 0; q < 3; q++) { u[q] = x[3 * i + q] - x[3 * j + q]; v[q] = x[3 * l + q] - x[3 * j + q]; }
-    const double ru = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), rv = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    double c = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (ru * rv); c = std::max(-1.0, std::min(1.0, c));
+    const double ru2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2], rv2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    const double ru = std::sqrt(ru2), rv = std::sqrt(rv2), rurv = ru * rv;
+    if (!std::isfinite(ru2) || !std::isfinite(rv2) || !std::isfinite(rurv)) return NAN;
+    if (ru2 == 0.0 || rv2 == 0.0 || rurv == 0.0) return 0.0;
+    double c = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / rurv; c = std::max(-1.0, std::min(1.0, c));
     const double dth = std::acos(c) - th0, s = std::max(1e-12, std::sqrt(1 - c * c)), g = -k * dth / s;
     for (int q = 0; q < 3; q++) {
-        const double dci = (v[q] / (ru * rv) - c * u[q] / (ru * ru)), dcl = (u[q] / (ru * rv) - c * v[q] / (rv * rv));
+        const double dci = (v[q] / rurv - c * u[q] / ru2), dcl = (u[q] / rurv - c * v[q] / rv2);
         f[3 * i + q] -= g * dci; f[3 * l + q] -= g * dcl; f[3 * j + q] += g * (dci + dcl);
     }
     return 0.5 * k * dth * dth;
@@ -734,6 +741,27 @@ namespace detail {
 #define OMM_RELAX_RESTRICT
 #endif
 
+inline void evalNbPairScalar(
+    double xi, double yi, double zi, double qsi, double hsi, double sei, int j,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qv, const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz,
+    double& fxi, double& fyi, double& fzi, double& ei) {
+    const double dx = xi - px[j], dy = yi - py[j], dz = zi - pz[j];
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    if (!std::isfinite(r2)) { ei = NAN; return; }
+    if (r2 == 0.0) { if (!std::isnan(ei)) ei = INFINITY; return; }
+    const double ir2 = 1.0 / r2, ir = std::sqrt(ir2);
+    const double sg = hsi + hs[j], ep = sei * se[j];
+    const double sr2 = sg * sg * ir2, s6 = sr2 * sr2 * sr2, s12 = s6 * s6;
+    const double coul = qsi * qv[j] * ir;
+    ei += coul + 4.0 * ep * (s12 - s6);
+    const double g = (coul + 24.0 * ep * (2.0 * s12 - s6)) * ir2;
+    const double gx = g * dx, gy = g * dy, gz = g * dz;
+    fxi += gx; fyi += gy; fzi += gz;
+    fx[j] -= gx; fy[j] -= gy; fz[j] -= gz;
+}
+
 // Vectorized contiguous non-excluded segment [lo, hi) for one atom i (exact IEEE-754 double precision, no errno branch).
 inline void evalNbSegment(
     int i, int lo, int hi,
@@ -748,6 +776,7 @@ inline void evalNbSegment(
 #if defined(__AVX2__)
     const __m256d vxi = _mm256_set1_pd(xi), vyi = _mm256_set1_pd(yi), vzi = _mm256_set1_pd(zi);
     const __m256d vqsi = _mm256_set1_pd(qsi), vhsi = _mm256_set1_pd(hsi), vsei = _mm256_set1_pd(sei);
+    const __m256d vzero = _mm256_setzero_pd(), vinf = _mm256_set1_pd(INFINITY);
     const __m256d vone = _mm256_set1_pd(1.0), v2 = _mm256_set1_pd(2.0), v4 = _mm256_set1_pd(4.0), v24 = _mm256_set1_pd(24.0);
     __m256d vfxi = _mm256_setzero_pd(), vfyi = _mm256_setzero_pd(), vfzi = _mm256_setzero_pd(), vei = _mm256_setzero_pd();
     for (; j + 3 < hi; j += 4) {
@@ -755,6 +784,11 @@ inline void evalNbSegment(
         const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(py + j));
         const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(pz + j));
         const __m256d r2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+        const __m256d ok = _mm256_and_pd(_mm256_cmp_pd(r2, vzero, _CMP_GT_OQ), _mm256_cmp_pd(r2, vinf, _CMP_LT_OQ));
+        if (_mm256_movemask_pd(ok) != 0xF) {
+            for (int k = 0; k < 4; k++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
+            continue;
+        }
         const __m256d ir2 = _mm256_div_pd(vone, r2);
         const __m256d ir = _mm256_sqrt_pd(ir2);
         const __m256d sg = _mm256_add_pd(vhsi, _mm256_loadu_pd(hs + j));
@@ -778,6 +812,7 @@ inline void evalNbSegment(
 #elif defined(__SSE2__)
     const __m128d vxi = _mm_set1_pd(xi), vyi = _mm_set1_pd(yi), vzi = _mm_set1_pd(zi);
     const __m128d vqsi = _mm_set1_pd(qsi), vhsi = _mm_set1_pd(hsi), vsei = _mm_set1_pd(sei);
+    const __m128d vzero = _mm_setzero_pd(), vinf = _mm_set1_pd(INFINITY);
     const __m128d vone = _mm_set1_pd(1.0), v2 = _mm_set1_pd(2.0), v4 = _mm_set1_pd(4.0), v24 = _mm_set1_pd(24.0);
     __m128d vfxi = _mm_setzero_pd(), vfyi = _mm_setzero_pd(), vfzi = _mm_setzero_pd(), vei = _mm_setzero_pd();
     for (; j + 1 < hi; j += 2) {
@@ -785,6 +820,11 @@ inline void evalNbSegment(
         const __m128d dy = _mm_sub_pd(vyi, _mm_loadu_pd(py + j));
         const __m128d dz = _mm_sub_pd(vzi, _mm_loadu_pd(pz + j));
         const __m128d r2 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy)), _mm_mul_pd(dz, dz));
+        const __m128d ok = _mm_and_pd(_mm_cmpgt_pd(r2, vzero), _mm_cmplt_pd(r2, vinf));
+        if (_mm_movemask_pd(ok) != 0x3) {
+            for (int k = 0; k < 2; k++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
+            continue;
+        }
         const __m128d ir2 = _mm_div_pd(vone, r2);
         const __m128d ir = _mm_sqrt_pd(ir2);
         const __m128d sg = _mm_add_pd(vhsi, _mm_loadu_pd(hs + j));
@@ -806,19 +846,7 @@ inline void evalNbSegment(
     };
     fxi += hsum2(vfxi); fyi += hsum2(vfyi); fzi += hsum2(vfzi); ei += hsum2(vei);
 #endif
-    for (; j < hi; j++) {
-        const double dx = xi - px[j], dy = yi - py[j], dz = zi - pz[j];
-        const double r2 = dx * dx + dy * dy + dz * dz;
-        const double ir2 = 1.0 / r2, ir = std::sqrt(ir2);
-        const double sg = hsi + hs[j], ep = sei * se[j];
-        const double sr2 = sg * sg * ir2, s6 = sr2 * sr2 * sr2, s12 = s6 * s6;
-        const double coul = qsi * qv[j] * ir;
-        ei += coul + 4.0 * ep * (s12 - s6);
-        const double g = (coul + 24.0 * ep * (2.0 * s12 - s6)) * ir2;
-        const double gx = g * dx, gy = g * dy, gz = g * dz;
-        fxi += gx; fyi += gy; fzi += gz;
-        fx[j] -= gx; fy[j] -= gy; fz[j] -= gz;
-    }
+    for (; j < hi; j++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
 }
 
 // 2-way i-tiled vectorized non-excluded tail [lo, hi) for atoms (i0, i1): halves j-loads and j-force store traffic.
@@ -841,15 +869,27 @@ inline void evalNbTail2(
     const __m256d vqs0 = _mm256_set1_pd(qs0), vhs0 = _mm256_set1_pd(hs0), vse0 = _mm256_set1_pd(se0);
     const __m256d vx1 = _mm256_set1_pd(x1), vy1 = _mm256_set1_pd(y1), vz1 = _mm256_set1_pd(z1);
     const __m256d vqs1 = _mm256_set1_pd(qs1), vhs1 = _mm256_set1_pd(hs1), vse1 = _mm256_set1_pd(se1);
+    const __m256d vzero = _mm256_setzero_pd(), vinf = _mm256_set1_pd(INFINITY);
     const __m256d vone = _mm256_set1_pd(1.0), v2 = _mm256_set1_pd(2.0), v4 = _mm256_set1_pd(4.0), v24 = _mm256_set1_pd(24.0);
     __m256d vfx0 = _mm256_setzero_pd(), vfy0 = _mm256_setzero_pd(), vfz0 = _mm256_setzero_pd(), ve0 = _mm256_setzero_pd();
     __m256d vfx1 = _mm256_setzero_pd(), vfy1 = _mm256_setzero_pd(), vfz1 = _mm256_setzero_pd(), ve1 = _mm256_setzero_pd();
     for (; j + 3 < hi; j += 4) {
         const __m256d xj = _mm256_loadu_pd(px + j), yj = _mm256_loadu_pd(py + j), zj = _mm256_loadu_pd(pz + j);
-        const __m256d qj = _mm256_loadu_pd(qv + j), hsj = _mm256_loadu_pd(hs + j), sej = _mm256_loadu_pd(se + j);
-        // i0
         const __m256d dx0 = _mm256_sub_pd(vx0, xj), dy0 = _mm256_sub_pd(vy0, yj), dz0 = _mm256_sub_pd(vz0, zj);
         const __m256d r2_0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx0, dx0), _mm256_mul_pd(dy0, dy0)), _mm256_mul_pd(dz0, dz0));
+        const __m256d ok0 = _mm256_and_pd(_mm256_cmp_pd(r2_0, vzero, _CMP_GT_OQ), _mm256_cmp_pd(r2_0, vinf, _CMP_LT_OQ));
+        const __m256d dx1 = _mm256_sub_pd(vx1, xj), dy1 = _mm256_sub_pd(vy1, yj), dz1 = _mm256_sub_pd(vz1, zj);
+        const __m256d r2_1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx1, dx1), _mm256_mul_pd(dy1, dy1)), _mm256_mul_pd(dz1, dz1));
+        const __m256d ok1 = _mm256_and_pd(_mm256_cmp_pd(r2_1, vzero, _CMP_GT_OQ), _mm256_cmp_pd(r2_1, vinf, _CMP_LT_OQ));
+        if (_mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) != 0xF) {
+            for (int k = 0; k < 4; k++) {
+                evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx0, fy0, fz0, e0);
+                evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx1, fy1, fz1, e1);
+            }
+            continue;
+        }
+        const __m256d qj = _mm256_loadu_pd(qv + j), hsj = _mm256_loadu_pd(hs + j), sej = _mm256_loadu_pd(se + j);
+        // i0
         const __m256d ir2_0 = _mm256_div_pd(vone, r2_0), ir_0 = _mm256_sqrt_pd(ir2_0);
         const __m256d sg0 = _mm256_add_pd(vhs0, hsj), ep0 = _mm256_mul_pd(vse0, sej);
         const __m256d sr2_0 = _mm256_mul_pd(_mm256_mul_pd(sg0, sg0), ir2_0);
@@ -860,8 +900,6 @@ inline void evalNbTail2(
         const __m256d gx0 = _mm256_mul_pd(g0, dx0), gy0 = _mm256_mul_pd(g0, dy0), gz0 = _mm256_mul_pd(g0, dz0);
         vfx0 = _mm256_add_pd(vfx0, gx0); vfy0 = _mm256_add_pd(vfy0, gy0); vfz0 = _mm256_add_pd(vfz0, gz0);
         // i1
-        const __m256d dx1 = _mm256_sub_pd(vx1, xj), dy1 = _mm256_sub_pd(vy1, yj), dz1 = _mm256_sub_pd(vz1, zj);
-        const __m256d r2_1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx1, dx1), _mm256_mul_pd(dy1, dy1)), _mm256_mul_pd(dz1, dz1));
         const __m256d ir2_1 = _mm256_div_pd(vone, r2_1), ir_1 = _mm256_sqrt_pd(ir2_1);
         const __m256d sg1 = _mm256_add_pd(vhs1, hsj), ep1 = _mm256_mul_pd(vse1, sej);
         const __m256d sr2_1 = _mm256_mul_pd(_mm256_mul_pd(sg1, sg1), ir2_1);
@@ -883,15 +921,27 @@ inline void evalNbTail2(
     const __m128d vqs0 = _mm_set1_pd(qs0), vhs0 = _mm_set1_pd(hs0), vse0 = _mm_set1_pd(se0);
     const __m128d vx1 = _mm_set1_pd(x1), vy1 = _mm_set1_pd(y1), vz1 = _mm_set1_pd(z1);
     const __m128d vqs1 = _mm_set1_pd(qs1), vhs1 = _mm_set1_pd(hs1), vse1 = _mm_set1_pd(se1);
+    const __m128d vzero = _mm_setzero_pd(), vinf = _mm_set1_pd(INFINITY);
     const __m128d vone = _mm_set1_pd(1.0), v2 = _mm_set1_pd(2.0), v4 = _mm_set1_pd(4.0), v24 = _mm_set1_pd(24.0);
     __m128d vfx0 = _mm_setzero_pd(), vfy0 = _mm_setzero_pd(), vfz0 = _mm_setzero_pd(), ve0 = _mm_setzero_pd();
     __m128d vfx1 = _mm_setzero_pd(), vfy1 = _mm_setzero_pd(), vfz1 = _mm_setzero_pd(), ve1 = _mm_setzero_pd();
     for (; j + 1 < hi; j += 2) {
         const __m128d xj = _mm_loadu_pd(px + j), yj = _mm_loadu_pd(py + j), zj = _mm_loadu_pd(pz + j);
-        const __m128d qj = _mm_loadu_pd(qv + j), hsj = _mm_loadu_pd(hs + j), sej = _mm_loadu_pd(se + j);
-        // i0
         const __m128d dx0 = _mm_sub_pd(vx0, xj), dy0 = _mm_sub_pd(vy0, yj), dz0 = _mm_sub_pd(vz0, zj);
         const __m128d r2_0 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx0, dx0), _mm_mul_pd(dy0, dy0)), _mm_mul_pd(dz0, dz0));
+        const __m128d ok0 = _mm_and_pd(_mm_cmpgt_pd(r2_0, vzero), _mm_cmplt_pd(r2_0, vinf));
+        const __m128d dx1 = _mm_sub_pd(vx1, xj), dy1 = _mm_sub_pd(vy1, yj), dz1 = _mm_sub_pd(vz1, zj);
+        const __m128d r2_1 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx1, dx1), _mm_mul_pd(dy1, dy1)), _mm_mul_pd(dz1, dz1));
+        const __m128d ok1 = _mm_and_pd(_mm_cmpgt_pd(r2_1, vzero), _mm_cmplt_pd(r2_1, vinf));
+        if (_mm_movemask_pd(_mm_and_pd(ok0, ok1)) != 0x3) {
+            for (int k = 0; k < 2; k++) {
+                evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx0, fy0, fz0, e0);
+                evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx1, fy1, fz1, e1);
+            }
+            continue;
+        }
+        const __m128d qj = _mm_loadu_pd(qv + j), hsj = _mm_loadu_pd(hs + j), sej = _mm_loadu_pd(se + j);
+        // i0
         const __m128d ir2_0 = _mm_div_pd(vone, r2_0), ir_0 = _mm_sqrt_pd(ir2_0);
         const __m128d sg0 = _mm_add_pd(vhs0, hsj), ep0 = _mm_mul_pd(vse0, sej);
         const __m128d sr2_0 = _mm_mul_pd(_mm_mul_pd(sg0, sg0), ir2_0);
@@ -902,8 +952,6 @@ inline void evalNbTail2(
         const __m128d gx0 = _mm_mul_pd(g0, dx0), gy0 = _mm_mul_pd(g0, dy0), gz0 = _mm_mul_pd(g0, dz0);
         vfx0 = _mm_add_pd(vfx0, gx0); vfy0 = _mm_add_pd(vfy0, gy0); vfz0 = _mm_add_pd(vfz0, gz0);
         // i1
-        const __m128d dx1 = _mm_sub_pd(vx1, xj), dy1 = _mm_sub_pd(vy1, yj), dz1 = _mm_sub_pd(vz1, zj);
-        const __m128d r2_1 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx1, dx1), _mm_mul_pd(dy1, dy1)), _mm_mul_pd(dz1, dz1));
         const __m128d ir2_1 = _mm_div_pd(vone, r2_1), ir_1 = _mm_sqrt_pd(ir2_1);
         const __m128d sg1 = _mm_add_pd(vhs1, hsj), ep1 = _mm_mul_pd(vse1, sej);
         const __m128d sr2_1 = _mm_mul_pd(_mm_mul_pd(sg1, sg1), ir2_1);
@@ -922,26 +970,8 @@ inline void evalNbTail2(
     fx1 += hsum2(vfx1); fy1 += hsum2(vfy1); fz1 += hsum2(vfz1); e1 += hsum2(ve1);
 #endif
     for (; j < hi; j++) {
-        const double xj = px[j], yj = py[j], zj = pz[j], qj = qv[j], hsj = hs[j], sej = se[j];
-        const double dx0 = x0 - xj, dy0 = y0 - yj, dz0 = z0 - zj;
-        const double ir2_0 = 1.0 / (dx0 * dx0 + dy0 * dy0 + dz0 * dz0), ir_0 = std::sqrt(ir2_0);
-        const double sg0 = hs0 + hsj, ep0 = se0 * sej, sr2_0 = sg0 * sg0 * ir2_0, s6_0 = sr2_0 * sr2_0 * sr2_0, s12_0 = s6_0 * s6_0;
-        const double c0 = qs0 * qj * ir_0;
-        e0 += c0 + 4.0 * ep0 * (s12_0 - s6_0);
-        const double g0 = (c0 + 24.0 * ep0 * (2.0 * s12_0 - s6_0)) * ir2_0;
-        const double gx0 = g0 * dx0, gy0 = g0 * dy0, gz0 = g0 * dz0;
-        fx0 += gx0; fy0 += gy0; fz0 += gz0;
-
-        const double dx1 = x1 - xj, dy1 = y1 - yj, dz1 = z1 - zj;
-        const double ir2_1 = 1.0 / (dx1 * dx1 + dy1 * dy1 + dz1 * dz1), ir_1 = std::sqrt(ir2_1);
-        const double sg1 = hs1 + hsj, ep1 = se1 * sej, sr2_1 = sg1 * sg1 * ir2_1, s6_1 = sr2_1 * sr2_1 * sr2_1, s12_1 = s6_1 * s6_1;
-        const double c1 = qs1 * qj * ir_1;
-        e1 += c1 + 4.0 * ep1 * (s12_1 - s6_1);
-        const double g1 = (c1 + 24.0 * ep1 * (2.0 * s12_1 - s6_1)) * ir2_1;
-        const double gx1 = g1 * dx1, gy1 = g1 * dy1, gz1 = g1 * dz1;
-        fx1 += gx1; fy1 += gy1; fz1 += gz1;
-
-        fx[j] -= (gx0 + gx1); fy[j] -= (gy0 + gy1); fz[j] -= (gz0 + gz1);
+        evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j, px, py, pz, qv, hs, se, fx, fy, fz, fx0, fy0, fz0, e0);
+        evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j, px, py, pz, qv, hs, se, fx, fy, fz, fx1, fy1, fz1, e1);
     }
     outFx0 = fx0; outFy0 = fy0; outFz0 = fz0; outE0 = e0;
     outFx1 = fx1; outFy1 = fy1; outFz1 = fz1; outE1 = e1;
@@ -955,15 +985,21 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
     for (const Bond& b : S.bonds) {
         const double dx = x[3 * b.i] - x[3 * b.j], dy = x[3 * b.i + 1] - x[3 * b.j + 1], dz = x[3 * b.i + 2] - x[3 * b.j + 2];
         const double r = std::sqrt(dx * dx + dy * dy + dz * dz), dr = r - b.r0;
-        E.bond += 0.5 * b.k * dr * dr; const double g = b.k * dr / r;
-        f[3 * b.i] -= g * dx; f[3 * b.i + 1] -= g * dy; f[3 * b.i + 2] -= g * dz;
-        f[3 * b.j] += g * dx; f[3 * b.j + 1] += g * dy; f[3 * b.j + 2] += g * dz;
+        E.bond += 0.5 * b.k * dr * dr;
+        if (!std::isfinite(r) || r > 0.0) {
+            const double g = b.k * dr / r;
+            f[3 * b.i] -= g * dx; f[3 * b.i + 1] -= g * dy; f[3 * b.i + 2] -= g * dz;
+            f[3 * b.j] += g * dx; f[3 * b.j + 1] += g * dy; f[3 * b.j + 2] += g * dz;
+        }
     }
     for (const Angle& a : S.angles) {
         const double ux = x[3 * a.i] - x[3 * a.j], uy = x[3 * a.i + 1] - x[3 * a.j + 1], uz = x[3 * a.i + 2] - x[3 * a.j + 2];
         const double vx = x[3 * a.l] - x[3 * a.j], vy = x[3 * a.l + 1] - x[3 * a.j + 1], vz = x[3 * a.l + 2] - x[3 * a.j + 2];
         const double ru2 = ux * ux + uy * uy + uz * uz, rv2 = vx * vx + vy * vy + vz * vz;
-        const double iru = 1.0 / std::sqrt(ru2), irv = 1.0 / std::sqrt(rv2), iruv = iru * irv;
+        const double ru = std::sqrt(ru2), rv = std::sqrt(rv2), rurv = ru * rv;
+        if (!std::isfinite(ru2) || !std::isfinite(rv2) || !std::isfinite(rurv)) { E.angle = NAN; continue; }
+        if (ru2 == 0.0 || rv2 == 0.0 || rurv == 0.0) continue;
+        const double iru = 1.0 / ru, irv = 1.0 / rv, iruv = 1.0 / rurv;
         double c = (ux * vx + uy * vy + uz * vz) * iruv; c = std::max(-1.0, std::min(1.0, c));
         const double dth = std::acos(c) - a.th0; E.angle += 0.5 * a.k * dth * dth;
         const double s = std::max(1e-12, std::sqrt(1.0 - c * c)), g = -a.k * dth / s;   // dE/dcos
@@ -983,7 +1019,10 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
         const double nv0 = rkj1 * rkl2 - rkj2 * rkl1, nv1 = rkj2 * rkl0 - rkj0 * rkl2, nv2 = rkj0 * rkl1 - rkj1 * rkl0;
         const double m2 = mv0 * mv0 + mv1 * mv1 + mv2 * mv2, n2 = nv0 * nv0 + nv1 * nv1 + nv2 * nv2;
         const double rkj2_val = rkj0 * rkj0 + rkj1 * rkj1 + rkj2 * rkj2, rkjn = std::sqrt(rkj2_val);
-        double c = (mv0 * nv0 + mv1 * nv1 + mv2 * nv2) / std::sqrt(m2 * n2); c = std::max(-1.0, std::min(1.0, c));
+        const double mn = std::sqrt(m2 * n2);
+        if (!std::isfinite(m2) || !std::isfinite(n2) || !std::isfinite(rkj2_val) || !std::isfinite(mn)) { E.torsion = NAN; continue; }
+        if (m2 == 0.0 || n2 == 0.0 || rkj2_val == 0.0 || mn == 0.0) continue;
+        double c = (mv0 * nv0 + mv1 * nv1 + mv2 * nv2) / mn; c = std::max(-1.0, std::min(1.0, c));
         const double signDot = rij0 * nv0 + rij1 * nv1 + rij2 * nv2;
         const double phi = (signDot < 0 ? -1.0 : 1.0) * std::acos(c);
         const double arg = t.per * phi - t.phase;
@@ -1124,7 +1163,10 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
     }
     for (const Exception& e : S.exceptions) if (e.qq != 0 || e.eps != 0) {
         const double dx = px[e.i] - px[e.j], dy = py[e.i] - py[e.j], dz = pz[e.i] - pz[e.j];
-        const double ir2 = 1.0 / (dx * dx + dy * dy + dz * dz), ir = std::sqrt(ir2);
+        const double r2 = dx * dx + dy * dy + dz * dz;
+        if (!std::isfinite(r2)) { eNb = NAN; continue; }
+        if (r2 == 0.0) { if (!std::isnan(eNb)) eNb = INFINITY; continue; }
+        const double ir2 = 1.0 / r2, ir = std::sqrt(ir2);
         const double sr2 = e.sig * e.sig * ir2, s6 = sr2 * sr2 * sr2, s12 = s6 * s6;
         const double coul = ONE_4PI_EPS0 * e.qq * ir;
         eNb += coul + 4.0 * e.eps * (s12 - s6);

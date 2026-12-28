@@ -17,6 +17,7 @@
 #include "symmetry.h"
 #include "../../featurise/jsmath.h"
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <stdexcept>
@@ -195,12 +196,15 @@ inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inpu
   int maxInAt = -1;
   for (int i = 0; i < a.n; ++i) if (rec[i].inAt > maxInAt) maxInAt = rec[i].inAt;
   if (maxInAt >= 0 && !in.inBonds.empty()) {
+    const size_t nInAtoms = in.inAtom.size() / IN_ATOM_WORDS;
     if (maxInAt <= std::max(a.n * 8, 65536)) {
       std::vector<int> outOf((size_t)maxInAt + 1, -1);
       for (int i = 0; i < a.n; ++i) if (rec[i].inAt >= 0) outOf[rec[i].inAt] = i;
       for (size_t k = 0; k + 2 < in.inBonds.size(); k += 3) {
-        const int sp = in.inAtom[(size_t)in.inBonds[k] * IN_ATOM_WORDS];
-        const int sq = in.inAtom[(size_t)in.inBonds[k + 1] * IN_ATOM_WORDS];
+        const int ia = in.inBonds[k], ib = in.inBonds[k + 1];
+        if (ia < 0 || ib < 0 || (size_t)ia >= nInAtoms || (size_t)ib >= nInAtoms) continue;
+        const int sp = in.inAtom[(size_t)ia * IN_ATOM_WORDS];
+        const int sq = in.inAtom[(size_t)ib * IN_ATOM_WORDS];
         if (sp < 0 || sq < 0 || sp > maxInAt || sq > maxInAt) continue;
         const int pi = outOf[sp], qi = outOf[sq];
         if (pi >= 0 && qi >= 0) add(pi, qi, in.inBonds[k + 2]);
@@ -210,8 +214,10 @@ inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inpu
       outOf.reserve((size_t)a.n * 2 + 1);
       for (int i = 0; i < a.n; ++i) if (rec[i].inAt >= 0) outOf[rec[i].inAt] = i;
       for (size_t k = 0; k + 2 < in.inBonds.size(); k += 3) {
-        const int sp = in.inAtom[(size_t)in.inBonds[k] * IN_ATOM_WORDS];
-        const int sq = in.inAtom[(size_t)in.inBonds[k + 1] * IN_ATOM_WORDS];
+        const int ia = in.inBonds[k], ib = in.inBonds[k + 1];
+        if (ia < 0 || ib < 0 || (size_t)ia >= nInAtoms || (size_t)ib >= nInAtoms) continue;
+        const int sp = in.inAtom[(size_t)ia * IN_ATOM_WORDS];
+        const int sq = in.inAtom[(size_t)ib * IN_ATOM_WORDS];
         if (sp < 0 || sq < 0) continue;
         const auto p = outOf.find(sp), q = outOf.find(sq);
         if (p != outOf.end() && q != outOf.end()) add(p->second, q->second, in.inBonds[k + 2]);
@@ -264,7 +270,7 @@ inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inpu
   }
   for (size_t r = 0; r + 2 < st.size(); ++r) {
     const int cur = sub[st[r]], nxt = sub[st[r + 1]];
-    if (a.chainId[nxt] != a.chainId[cur] || a.resId[nxt] - a.resId[cur] > 1) continue;
+    if (a.chainId[nxt] != a.chainId[cur] || (int64_t)a.resId[nxt] - (int64_t)a.resId[cur] > 1) continue;
     const std::string lc = linkType(a, cur), ln = linkType(a, nxt);
     const char *c = nullptr, *nn = nullptr;
     if (peptideLink(lc) && peptideLink(ln)) { c = "C"; nn = "N"; }
@@ -702,7 +708,11 @@ inline Values bondLengthMetrics(const Array& a) {
 using V3 = std::array<float, 3>;
 inline V3 sub3(const V3& p, const V3& q) { return {q[0] - p[0], q[1] - p[1], q[2] - p[2]}; }
 inline float dot3(const V3& a, const V3& b) { return (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]; }
-inline V3 unit3(const V3& v) { const float l = (float)std::sqrt((double)dot3(v, v)); return {v[0] / l, v[1] / l, v[2] / l}; }
+inline V3 unit3(const V3& v) {
+  const float l = (float)std::sqrt((double)dot3(v, v));
+  if (!(l > 0.0f) || !std::isfinite(l)) return {NAN, NAN, NAN};
+  return {v[0] / l, v[1] / l, v[2] / l};
+}
 inline V3 cross3(const V3& a, const V3& b) {
   return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
@@ -804,7 +814,7 @@ inline std::vector<char> annotateSse(const Array& a) {
   int brRes = 0;
   for (int i = 1; i < a.n; ++i) {
     while (brRes + 1 < nRes && st[brRes + 1] <= i) ++brRes;
-    const int d = a.resId[i] - a.resId[i - 1];
+    const int64_t d = (int64_t)a.resId[i] - (int64_t)a.resId[i - 1];
     if (d != 0 && d != 1) breaks.push_back(brRes);
   }
   std::vector<V3> c;

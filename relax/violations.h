@@ -8,7 +8,11 @@
 #include "relax.h"
 #include "relax_backend.h"   // (the backend's: README.md, "A backend")
 #include <array>
+#include <cerrno>
+#include <climits>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include "af2_violations.inc"
 
 namespace omm_relax {
@@ -96,7 +100,15 @@ inline ViolationReport findViolations(const Structure& s) {
     for (const auto& ch : s.chains) for (const Residue& R : ch) {
         out.perResidue.push_back(0);
         for (const Atom& a : R.atoms) if (!finiteCoordinates(a)) out.perResidue.back() = 1;   // includes atoms outside atom14, e.g. OXT
-        R14 r{}; r.name = R.name; r.index = std::stoi(R.id);
+        R14 r{}; r.name = R.name;
+        {
+            errno = 0;
+            char* end = nullptr;
+            const long v = std::strtol(R.id.c_str(), &end, 10);
+            if (end == R.id.c_str() || errno == ERANGE || v < INT_MIN || v > INT_MAX)
+                fail("invalid residue id in findViolations: " + R.id);
+            r.index = (int)v;
+        }
         auto it = V.names.find(R.name); if (it == V.names.end()) fail("no atom14 names for " + R.name);
         r.radii = &V.vdwRadius.at(R.name);
         r.lo = &V.lo.at(R.name);
@@ -110,7 +122,7 @@ inline ViolationReport findViolations(const Structure& s) {
     // tolerance is the C-N bond's standard deviation, as AlphaFold has it)
     for (int i = 0; i + 1 < N; i++) {
         const R14 &a = rs[i], &b = rs[i + 1];
-        if (b.index - a.index != 1) continue;
+        if ((int64_t)b.index - (int64_t)a.index != 1) continue;
         const bool pro = b.name == "PRO"; const double gl = pro ? V.cn[1] : V.cn[0], gs = pro ? V.cn[3] : V.cn[2];
         bool viol = false;
         const double cn = dist(a.x[2], b.x[0], 1e-6);

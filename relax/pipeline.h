@@ -89,6 +89,8 @@ inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions&
 inline std::string relaxToPdbText(const std::string& pdb, int maxOuter, int maxIterations, unsigned seed, std::string& summary) {
     RelaxOptions o; o.maxOuter = maxOuter; o.maxIterations = maxIterations; o.seed = seed;
     RelaxResult r = relaxProtein(readPdb(pdb), o);
+    if (r.relaxed.chains.empty())
+        fail("--relax requires at least one protein chain with at least 2 residues");
     char b[256];
     snprintf(b, sizeof b, "energy %.1f -> %.1f kcal/mol, rmsd %.3f A, %d pass%s, %d residues with violations", r.einit, r.efinal, r.rmsd, r.passes, r.passes == 1 ? "" : "es", r.violatingResidues);
     summary = b;

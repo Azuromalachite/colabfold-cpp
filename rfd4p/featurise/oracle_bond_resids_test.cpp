@@ -8,7 +8,11 @@
 #include "../src/oracle.h"
 #include "../../featurise/job.h"
 #include <cassert>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <stdexcept>
+#include <unistd.h>
 
 using rfd4p::metrics::Array;
 
@@ -90,6 +94,39 @@ int main() {
   const auto& p1 = pairs->a[1].a;
   assert(p1[0].a[0].s == "B" && p1[0].a[1].n == 1 && p1[0].a[2].s == "C1");
   assert(p1[1].a[0].s == "B" && p1[1].a[1].n == 2 && p1[1].a[2].s == "O4");
+
+  // 3. predictedTmScore returns 0.0 on empty index lists, and af2Summary refuses empty plddt /
+  //    zero-length chains cleanly without crashing or OOB reads.
+  assert(rfd4p::oracle::predictedTmScore({}, 0, {}, nullptr) == 0.0);
+  {
+    char dirTmpl[] = "/tmp/oracle_af2_zero_XXXXXX";
+    char* dir = mkdtemp(dirTmpl);
+    assert(dir != nullptr);
+    const std::string base = std::string(dir) + "/job";
+    {
+      FILE* f = fopen((base + "_model_raw_confidences.json").c_str(), "wb");
+      assert(f != nullptr);
+      const char* js = "{\"plddt\":[],\"pae\":[],\"ptm\":0.0,\"iptm\":0.0}";
+      assert(fwrite(js, 1, std::strlen(js), f) == std::strlen(js));
+      fclose(f);
+    }
+    {
+      FILE* f = fopen((base + "_model_pae_logits.f32").c_str(), "wb");
+      assert(f != nullptr);
+      fclose(f);
+    }
+    bool refused = false;
+    try {
+      (void)rfd4p::oracle::af2Summary(base, {"A"}, {0}, "af2");
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    assert(refused);
+    std::remove((base + "_model_raw_confidences.json").c_str());
+    std::remove((base + "_model_pae_logits.f32").c_str());
+    std::remove((base + "_summary_confidences.json").c_str());
+    rmdir(dir);
+  }
 
   std::cout << "rfd4p oracle bondedAtomPairs 1-based residue index test passed\n";
   return 0;
