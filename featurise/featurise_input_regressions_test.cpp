@@ -170,6 +170,10 @@ int main() {
     };
     const std::string compressed = zstdFrame(plain);
 
+    bool shortFrame = false;
+    try { (void)readAlignment(write("short.a3m.zst", compressed.substr(0, compressed.size() - 1))); }
+    catch (const std::runtime_error&) { shortFrame = true; }
+    assert(shortFrame);
     assert(readAlignment(write("zst.a3m.zst", compressed)) == plain);
 
     // Line ends are normalised after decompression.

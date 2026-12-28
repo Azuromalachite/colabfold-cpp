@@ -129,10 +129,9 @@ inline std::string decompress(const std::string& in, const char* what = "input",
   }
   release(ds);
   guard.ds = nullptr;
-  if (lastRc != 0 || zi.pos < zi.size) {
-    fprintf(stderr, "%s: zstd: truncated stream\n", what);
-    exit(1);
-  }
+  // The in-memory reader can run on a batch worker. Fail just that input.
+  if (lastRc != 0 || zi.pos < zi.size)
+    throw std::runtime_error(std::string(what) + ": zstd: truncated stream");
   return out;
 }
 

@@ -52,6 +52,14 @@ int main() {
   // Two-frame "A" + "B" missing the final byte (19 B): must be refused as truncated.
   const std::string truncated = fromHex("28b52ffd20010900004128b52ffd2001090000");
   assert(truncated.size() == 19);
+  bool threw = false;
+  try { (void)lf::zstd::decompress(truncated, "truncated"); }
+  catch (const std::runtime_error& e) {
+    threw = true;
+    assert(std::string(e.what()).find("truncated: zstd:") != std::string::npos);
+  }
+  assert(threw);
+  assert(lf::zstd::decompress(singleA, "next") == "A");
 
 #ifndef _WIN32
   const auto tmpDir = std::filesystem::temp_directory_path();
@@ -81,7 +89,6 @@ int main() {
   });
   assert(early == "A");
 
-  expectExitFailure([&] { (void)lf::zstd::decompress(truncated, "truncated"); });
   expectExitFailure([&] {
     lf::zstd::decompressFile(tmpTrunc, [&](const char*, size_t) { return true; });
   });
