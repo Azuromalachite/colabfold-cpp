@@ -1430,6 +1430,22 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
     }
     for (const auto& b : bonds) {
       if (b.order != 2 || b.from < 0 || b.to < 0 || b.from >= count || b.to >= count) continue;
+      // Protenix takes only bonds RDKit tags E or Z (geometry_featurizer.py
+      // extract_stereo_bond_from_mol), so a double bond with no stereochemistry to speak of - a
+      // symmetric one, or one the source leaves unsaid - is left free. The dictionary says which
+      // those are in _chem_comp_bond.pdbx_stereo_config, so where the component came from the CCD
+      // we can ask it. A SMILES ligand has no dictionary entry and keeps the old behaviour: its
+      // stereo would have to come from the SMILES itself (colabfold-agents#8, 8163824523).
+      //
+      // Boltz-2 is left alone deliberately. Its own selection is a pickled table inside the mols/
+      // cache it ships (boltz/data/mol.py reads stereo_bond_index off the mol), not a rule this
+      // code can read, so gating it here would be a guess at what that table holds.
+      //
+      // Only 'N' is skipped, never a bond whose flag is 0: 'N' is the dictionary saying there is
+      // no stereochemistry here, while 0 is a component that was never asked - a SMILES ligand, or
+      // a CCD without the column. Treating those alike would drop every stereo bond of such a
+      // component at once.
+      if (protenix && b.stereo == 'N') continue;
       const int j = b.from, k = b.to;
       // a bridge: without this bond, is k still reachable from j? if so it is a ring bond
       std::vector<char> seen((size_t)count, 0);
