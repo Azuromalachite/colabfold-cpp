@@ -403,7 +403,9 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       return m;
     };
     // A ligand-only job has no alignment chains; splitting "" invents an empty protein MSA.
-    std::vector<std::string> chainSeqs = sequence.empty() ? std::vector<std::string>{} : splitOn(sequence, ':');
+    // (splitNonEmpty, as featuriseProtein splits it: an empty piece - A::B, :A - is no chain, and counted as one here it
+    // handed each later chain the alignment of the one before)
+    std::vector<std::string> chainSeqs = sequence.empty() ? std::vector<std::string>{} : splitNonEmpty(sequence, ':');
     std::vector<std::string> chainKinds = kinds.empty() ? std::vector<std::string>(chainSeqs.size(), "protein") : splitOn(kinds, ',');
     std::vector<std::string> a3ms = splitOn(args.option("a3m"), ',');
     std::vector<std::pair<int, int>> firstToken;      // asym -> its first token, in token order
