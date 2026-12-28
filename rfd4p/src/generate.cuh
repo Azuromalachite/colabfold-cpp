@@ -7,13 +7,20 @@
 // the same way. Everything else about a step is the conditioning, which depends on t alone and is
 // exported for every step.
 #pragma once
+#if defined(__CUDACC__) && !defined(RFD4P_GENERATE_HOST_ONLY)
 #include "../../../rfd4p/src/decoder.cuh"
 #include "../../../rfd4p/src/sampler.cuh"
+#endif
 #include "superpose.h"
 #include "assign.h"
 #include "../featurise/tables.inc"
+#include "../../featurise/jsmath.h"
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -21,6 +28,7 @@
 
 namespace rfd4p {
 
+#if defined(__CUDACC__) && !defined(RFD4P_GENERATE_HOST_ONLY)
 // x_t into the sequence features: the three CA columns and the thirty-two latent columns.
 __global__ void writeStateK(float* __restrict__ feats, const float* __restrict__ bb,
                             const float* __restrict__ ll, int n, int fdim, int latent) {
@@ -64,6 +72,7 @@ __global__ void maskEmitK(float* __restrict__ x, const float* __restrict__ emit,
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < rows * (size_t)dim && emit[i / dim] == 0.f) x[i] = 0.f;
 }
+#endif
 
 struct GenOut {
   std::vector<float> coors;      // [n, 37, 3] in Angstrom
@@ -175,8 +184,139 @@ inline double unpackDouble(const int* w) {
   return v;
 }
 
+namespace gen_detail {
+
+inline bool eqPacked4(int w, const char* s, size_t len) noexcept {
+  if (len > 4) return false;
+  const uint32_t u = (uint32_t)w;
+  for (size_t k = 0; k < len; ++k) {
+    const unsigned char c = (unsigned char)((u >> (8 * k)) & 0xffu);
+    if (c == 0 || (char)c != s[k]) return false;
+  }
+  return len == 4 || ((u >> (8 * len)) & 0xffu) == 0;
+}
+
+inline const char* inferElementNoRes(const std::string& atomName) noexcept {
+  size_t lo = 0, hi = atomName.size();
+  while (lo < hi && isspace((unsigned char)atomName[lo])) ++lo;
+  while (hi > lo && isspace((unsigned char)atomName[hi - 1])) --hi;
+  if (lo == hi || (hi - lo == 1 && toupper((unsigned char)atomName[lo]) == 'X')) return "C";
+  size_t k = lo;
+  while (k < hi && isdigit((unsigned char)atomName[k])) ++k;
+  if (k == hi) return "C";
+  const unsigned char c0 = (unsigned char)toupper((unsigned char)atomName[k]);
+  const unsigned char c1 = k + 1 < hi ? (unsigned char)toupper((unsigned char)atomName[k + 1]) : 0;
+  if (c0 == 'C' && c1 == 'L') return "CL";
+  if (c0 == 'B' && c1 == 'R') return "BR";
+  static constexpr const char* kSingle[26] = {
+      nullptr, "B", "C", nullptr, nullptr, "F", nullptr, "H", "I", nullptr, "K", nullptr, nullptr,
+      "N", "O", "P", nullptr, nullptr, "S", nullptr, nullptr, "V", "W", nullptr, "Y", nullptr};
+  if (c0 >= 'A' && c0 <= 'Z' && kSingle[c0 - 'A']) return kSingle[c0 - 'A'];
+  return "C";
+}
+
+inline char* formatUInt(char* dst, uint64_t v) noexcept {
+  char tmp[24];
+  char* p = tmp;
+  do { *p++ = (char)('0' + (v % 10u)); v /= 10u; } while (v != 0u);
+  while (p != tmp) *dst++ = *--p;
+  return dst;
+}
+
+inline char* formatInt(char* dst, int64_t v) noexcept {
+  if (v < 0) {
+    *dst++ = '-';
+    return formatUInt(dst, ~(uint64_t)v + 1u);
+  }
+  return formatUInt(dst, (uint64_t)v);
+}
+
+inline char* formatScaledInt(char* dst, uint64_t kept, bool neg, int digits) noexcept {
+  if (neg) *dst++ = '-';
+  const uint64_t p = digits == 1 ? 10u : (digits == 2 ? 100u : 1000u);
+  dst = formatUInt(dst, kept / p);
+  *dst++ = '.';
+  const uint64_t rem = kept % p;
+  if (digits == 3) {
+    dst[0] = (char)('0' + (rem / 100u));
+    dst[1] = (char)('0' + ((rem / 10u) % 10u));
+    dst[2] = (char)('0' + (rem % 10u));
+    return dst + 3;
+  }
+  if (digits == 2) {
+    dst[0] = (char)('0' + (rem / 10u));
+    dst[1] = (char)('0' + (rem % 10u));
+    return dst + 2;
+  }
+  dst[0] = (char)('0' + rem);
+  return dst + 1;
+}
+
+// Fast exact path for jsToFixed(x, digits) when |x| < 1e8 and digits in [1,3].
+// Uses std::fma residual on near-halfway values so ties match snprintf("%.60f") bit-for-bit.
+inline char* formatJsToFixedFast(char* dst, double x, int digits) noexcept {
+  if (digits < 1 || digits > 3 || !std::isfinite(x)) return nullptr;
+  const double ax = std::fabs(x);
+  if (!(ax < 1e8)) return nullptr;
+  const double p = digits == 1 ? 10.0 : (digits == 2 ? 100.0 : 1000.0);
+  const double scaled = ax * p;
+  const double fl = std::floor(scaled);
+  const double frac = scaled - fl;
+  const bool up = std::fabs(frac - 0.5) <= 1e-4
+                      ? ((frac - 0.5) + std::fma(ax, p, -scaled)) >= 0.0
+                      : (frac >= 0.5);
+  const uint64_t kept = (uint64_t)(up ? fl + 1.0 : fl);
+  return formatScaledInt(dst, kept, x < 0.0, digits);
+}
+
+inline char* formatCifCoordFast(char* dst, float v, double& roundedOut) noexcept {
+  const double scaled = (double)v * 1000.0;
+  const double fl = std::floor(scaled);
+  const double diff = scaled - fl;
+  const double rounded = std::fabs(diff - 0.5) < 1e-6
+                             ? (std::fmod(fl, 2.0) == 0.0 ? fl : fl + 1.0)
+                             : std::floor(scaled + 0.5);
+  roundedOut = rounded;
+  if (!std::isfinite(rounded) || !(std::fabs(rounded) < 1e12)) return nullptr;
+  const int64_t iv = (int64_t)rounded;
+  return formatScaledInt(dst, iv < 0 ? (uint64_t)(-iv) : (uint64_t)iv, iv < 0, 3);
+}
+
+struct OutBuf {
+  std::string& out;
+  char buf[4096];
+  char* p = buf;
+  explicit OutBuf(std::string& s) : out(s) {}
+  void flush() { if (p > buf) { out.append(buf, (size_t)(p - buf)); p = buf; } }
+  void ensure(size_t n) { if ((size_t)(buf + sizeof(buf) - p) < n) flush(); }
+  void put(char c) { ensure(1); *p++ = c; }
+  void put(const char* s, size_t n) {
+    if (n >= sizeof(buf)) { flush(); out.append(s, n); return; }
+    ensure(n);
+    std::memcpy(p, s, n);
+    p += n;
+  }
+  void put(const std::string& s) { put(s.data(), s.size()); }
+  void putSpaces(size_t n) {
+    while (n > 0) {
+      ensure(1);
+      const size_t chunk = std::min(n, (size_t)(buf + sizeof(buf) - p));
+      std::memset(p, ' ', chunk);
+      p += chunk;
+      n -= chunk;
+    }
+  }
+  void putPadL(const char* s, size_t n, size_t w) {
+    if (n < w) putSpaces(w - n);
+    put(s, n);
+  }
+};
+
+}  // namespace gen_detail
+
 /** `inferElementSymbol` (shared/rfd4p/encoding.js), on its own element table. */
 inline std::string inferElement(const std::string& atomName, const std::string& resName = "") {
+  if (resName.empty()) return std::string(gen_detail::inferElementNoRes(atomName));
   auto upper = [](std::string v) {
     while (!v.empty() && isspace((unsigned char)v.front())) v.erase(v.begin());
     while (!v.empty() && isspace((unsigned char)v.back())) v.pop_back();
@@ -415,9 +555,9 @@ inline void applyInsertion(const GenOut& g, int n, const Insertion& ins, const O
   // token's own layout, or -1.
   auto inputSlot = [&](int tk, const std::string& name) {
     if (!in.present() || name == "UNK" || name == "OXT" || name == "OP3") return -1;
+    const int* row = &in.inName[(size_t)tk * 37];
     for (int s = 0; s < 37; ++s) {
-      const int w = in.inName[(size_t)tk * 37 + s];
-      if (w && unpackString(&w, 1) == name) return s;
+      if (row[s] && gen_detail::eqPacked4(row[s], name.data(), name.size())) return s;
     }
     return -1;
   };
@@ -674,6 +814,7 @@ inline std::vector<AtomRecord> buildRecords(const GenOut& g, int n, const std::v
   const OutTables& in = naming.in;
   auto group = [&](int at) { return coordGroup && at >= 0 ? coordGroup[at] : -1; };
   std::vector<AtomRecord> out;
+  out.reserve(std::min<size_t>((size_t)std::max(n, 0) * 8, g.atomMask.size()));
   auto finite3 = [](const float* p, size_t at) {
     return p && std::isfinite(p[at * 3]) && std::isfinite(p[at * 3 + 1]) && std::isfinite(p[at * 3 + 2]);
   };
@@ -721,7 +862,7 @@ inline std::vector<AtomRecord> buildRecords(const GenOut& g, int n, const std::v
       r.intAt = finite3(condIntCrd, at) ? (int)at : -1;
       r.ownSrc = srcCompOf(i);
       place(r, 1);
-      out.push_back(r);
+      out.push_back(std::move(r));
       continue;
     }
     const int rt = g.residueType[i];
@@ -729,17 +870,20 @@ inline std::vector<AtomRecord> buildRecords(const GenOut& g, int n, const std::v
     const std::string inRes = in.present() ? unpackString(&in.resName[(size_t)i * 2], 2) : "<M>";
     const bool wasMasked = inRes == "<M>" || inRes == "UNK";
     const std::string srcResidue = wasMasked ? "." : srcCompOf(i);
+    const int* inNameRow = in.present() ? &in.inName[(size_t)i * 37] : nullptr;
     for (const int slot : tables::TOKEN_ATOM_ORDER()[rt]) {
       const size_t at = (size_t)i * 37 + slot;
       if (!g.atomMask[at]) continue;
       AtomRecord r = base;
-      r.atomName = tokenAtomName(rt, slot);
+      r.atomName = tables::TOKEN_ATOMS[rt][slot];
       r.resName = tables::TOKENS[rt];
       int is = -1;
-      if (in.present() && r.atomName != "UNK" && r.atomName != "OXT" && r.atomName != "OP3") {
+      if (inNameRow && r.atomName != "UNK" && r.atomName != "OXT" && r.atomName != "OP3") {
         for (int s2 = 0; s2 < 37; ++s2) {
-          const int w = in.inName[(size_t)i * 37 + s2];
-          if (w && unpackString(&w, 1) == r.atomName) { is = s2; break; }
+          if (inNameRow[s2] && gen_detail::eqPacked4(inNameRow[s2], r.atomName.data(), r.atomName.size())) {
+            is = s2;
+            break;
+          }
         }
       }
       const size_t ia = (size_t)i * 37 + (is < 0 ? 0 : is);
@@ -751,8 +895,12 @@ inline std::vector<AtomRecord> buildRecords(const GenOut& g, int n, const std::v
         r.occ = !wasMasked && occ > 0 ? occ : 1.0;
         r.charge = in.inCharge[ia];
       }
-      const std::string el = is >= 0 && in.inElem[ia] ? unpackString(&in.inElem[ia], 1) : std::string();
-      r.element = !el.empty() && el != "X" ? el : inferElement(r.atomName);
+      if (is >= 0 && in.inElem[ia]) {
+        r.element = unpackString(&in.inElem[ia], 1);
+        if (r.element.empty() || r.element == "X") r.element = gen_detail::inferElementNoRes(r.atomName);
+      } else {
+        r.element = gen_detail::inferElementNoRes(r.atomName);
+      }
       if (crd) r.srcComp = srcResidue;
       // A grafted motif atom names the motif it came from.
       if (!crdSource.empty() && crdSource[at] >= 0) r.srcComp = srcCompOf(crdSource[at]);
@@ -770,7 +918,7 @@ inline std::vector<AtomRecord> buildRecords(const GenOut& g, int n, const std::v
       r.intAt = from >= 0 && finite3(condIntCrd, from) ? from : (is >= 0 && finite3(condIntCrd, ia) ? (int)ia : -1);
       r.ownSrc = srcResidue;
       place(r, slot);
-      out.push_back(r);
+      out.push_back(std::move(r));
     }
   }
   return out;
@@ -779,6 +927,8 @@ inline std::vector<AtomRecord> buildRecords(const GenOut& g, int n, const std::v
 /** JavaScript's `Number.prototype.toFixed`: the nearest decimal, a tie going UP, on the exact value. */
 inline std::string jsToFixed(double x, int digits) {
   if (!std::isfinite(x)) return x != x ? "NaN" : (x > 0 ? "Infinity" : "-Infinity");
+  char fastBuf[32];
+  if (char* end = gen_detail::formatJsToFixedFast(fastBuf, x, digits)) return std::string(fastBuf, end);
   char buf[512];
   snprintf(buf, sizeof buf, "%.60f", std::fabs(x));   // the binary value, exactly
   std::string s = buf;
@@ -822,12 +972,9 @@ inline std::string cifAtomName(const std::string& name) {
  * (`formatCifCoord`, which is NumPy's and Biotite's) and printed with `toFixed(3)`.
  */
 inline std::string cifCoord(float v) {
-  const double scaled = (double)v * 1000.0;
-  const double fl = std::floor(scaled);
-  const double diff = scaled - fl;
-  double rounded;
-  if (std::fabs(diff - 0.5) < 1e-6) rounded = std::fmod(fl, 2.0) == 0 ? fl : fl + 1;
-  else rounded = std::floor(scaled + 0.5);
+  char buf[32];
+  double rounded = 0.0;
+  if (char* end = gen_detail::formatCifCoordFast(buf, v, rounded)) return std::string(buf, end);
   return jsToFixed(rounded / 1000.0, 3);
 }
 
@@ -840,25 +987,62 @@ inline std::string toCif(const std::vector<AtomRecord>& atoms) {
       "pdbx_formal_charge", "is_unindexed_insertion",
       "annotation_src-coordinate-conditioned-region_1_atom", "Cartn_x", "Cartn_y", "Cartn_z",
       "pdbx_PDB_model_num"};
-  std::string out = "data_rfd4p_design\n#\nloop_\n";
-  for (const char* c : COLUMNS) out += std::string("_atom_site.") + c + "\n";
+  std::string out;
+  if (atoms.size() <= (std::numeric_limits<size_t>::max() - 640u) / 96u) out.reserve(640u + atoms.size() * 96u);
+  gen_detail::OutBuf ob(out);
+  ob.put("data_rfd4p_design\n#\nloop_\n", 26);
+  for (const char* c : COLUMNS) { ob.put("_atom_site.", 11); ob.put(c, std::strlen(c)); ob.put('\n'); }
+  char buf[64], resBuf[24];
+  auto putAtomId = [&](const std::string& nm, bool quote) {
+    if (nm.empty()) { ob.put('.'); return; }
+    if (quote) { ob.put('"'); ob.put(nm); ob.put('"'); }
+    else ob.put(nm);
+  };
+  auto putCoord = [&](float v) {
+    double rounded = 0.0;
+    if (char* end = gen_detail::formatCifCoordFast(buf, v, rounded)) ob.put(buf, (size_t)(end - buf));
+    else ob.put(jsToFixed(rounded / 1000.0, 3));
+  };
   for (size_t i = 0; i < atoms.size(); ++i) {
     const AtomRecord& a = atoms[i];
-    const std::string atomId = cifAtomName(a.atomName);
-    const std::string comp = a.resName.empty() ? "UNK" : a.resName;
-    const std::string asym = a.chain.empty() ? "A" : a.chain;
-    const std::string charge =
-        a.charge != 0 ? (a.charge > 0 ? "+" + std::to_string(a.charge) : std::to_string(a.charge)) : "?";
-    out += (a.het ? "HETATM " : "ATOM ") + std::to_string(i + 1) + " " +
-           (a.element.empty() ? inferElement(a.atomName) : a.element) + " " + atomId + " . " +
-           comp + " " + asym + " " + std::to_string(a.entity) + " " + std::to_string(a.resId) +
-           " " + (a.insCode.empty() ? "." : a.insCode) + " " + std::to_string(a.resId) + " " +
-           comp + " " + asym + " " + atomId + " " + (std::isfinite(a.b) ? jsNumber(a.b) : "nan") +
-           " " + (std::isfinite(a.occ) ? jsToFixed(a.occ, 1) : "1.0") + " " + charge + " " +
-           (a.unindexedInsertion ? "True" : "False") + " " + (a.srcComp.empty() ? "." : a.srcComp) +
-           " " + cifCoord(a.x) + " " + cifCoord(a.y) + " " + cifCoord(a.z) + " 1\n";
+    const bool quoteId = !a.atomName.empty() &&
+                         (a.atomName.find('\'') != std::string::npos ||
+                          a.atomName.find_first_of(" \t") != std::string::npos);
+    const char* comp = a.resName.empty() ? "UNK" : a.resName.data();
+    const size_t compLen = a.resName.empty() ? 3 : a.resName.size();
+    const char* asym = a.chain.empty() ? "A" : a.chain.data();
+    const size_t asymLen = a.chain.empty() ? 1 : a.chain.size();
+    ob.put(a.het ? "HETATM " : "ATOM ", a.het ? 7 : 5);
+    ob.put(buf, (size_t)(gen_detail::formatUInt(buf, (uint64_t)i + 1u) - buf));
+    ob.put(' ');
+    if (a.element.empty()) { const char* e = gen_detail::inferElementNoRes(a.atomName); ob.put(e, std::strlen(e)); }
+    else ob.put(a.element);
+    ob.put(' '); putAtomId(a.atomName, quoteId); ob.put(" . ", 3);
+    ob.put(comp, compLen); ob.put(' '); ob.put(asym, asymLen); ob.put(' ');
+    ob.put(buf, (size_t)(gen_detail::formatInt(buf, a.entity) - buf)); ob.put(' ');
+    const size_t resLen = (size_t)(gen_detail::formatInt(resBuf, a.resId) - resBuf);
+    ob.put(resBuf, resLen); ob.put(' ');
+    if (a.insCode.empty()) ob.put('.'); else ob.put(a.insCode);
+    ob.put(' '); ob.put(resBuf, resLen); ob.put(' ');
+    ob.put(comp, compLen); ob.put(' '); ob.put(asym, asymLen); ob.put(' ');
+    putAtomId(a.atomName, quoteId); ob.put(' ');
+    if (!std::isfinite(a.b)) ob.put("nan", 3);
+    else if (a.b == 0.0) ob.put('0');
+    else { const auto r = std::to_chars(buf, buf + sizeof buf, a.b); ob.put(buf, (size_t)(r.ptr - buf)); }
+    ob.put(' ');
+    if (!std::isfinite(a.occ)) ob.put("1.0", 3);
+    else if (char* end = gen_detail::formatJsToFixedFast(buf, a.occ, 1)) ob.put(buf, (size_t)(end - buf));
+    else ob.put(jsToFixed(a.occ, 1));
+    ob.put(' ');
+    if (a.charge == 0) ob.put('?');
+    else { if (a.charge > 0) ob.put('+'); ob.put(buf, (size_t)(gen_detail::formatInt(buf, a.charge) - buf)); }
+    ob.put(a.unindexedInsertion ? " True " : " False ", a.unindexedInsertion ? 6 : 7);
+    if (a.srcComp.empty()) ob.put('.'); else ob.put(a.srcComp);
+    ob.put(' '); putCoord(a.x); ob.put(' '); putCoord(a.y); ob.put(' '); putCoord(a.z);
+    ob.put(" 1\n", 3);
   }
-  out += "#\n";
+  ob.put("#\n", 2);
+  ob.flush();
   return out;
 }
 
@@ -875,33 +1059,69 @@ inline std::string pdbAtomField(const std::string& rawName, const std::string& e
 
 /** The records as PDB (`toPdbString`), TER between chains and after the last. */
 inline std::string toPdb(const std::vector<AtomRecord>& atoms) {
-  auto padStart = [](std::string v, size_t w) { while (v.size() < w) v = " " + v; return v; };
-  std::string out = "HEADER    DE NOVO DESIGN                          01-JAN-26   RFD4\n"
-                    "TITLE     RFD4-Proteina Design\n";
-  std::string prevChain;
+  std::string out;
+  if (atoms.size() <= (std::numeric_limits<size_t>::max() - 128u) / 84u) out.reserve(128u + atoms.size() * 84u);
+  gen_detail::OutBuf ob(out);
+  ob.put("HEADER    DE NOVO DESIGN                          01-JAN-26   RFD4\n"
+         "TITLE     RFD4-Proteina Design\n", 98);
+  char prevChain = '\0';
   bool havePrev = false, prevHet = false;
+  char buf[64];
+  auto putFixedPad = [&](double x, int digits, size_t width) {
+    if (char* end = gen_detail::formatJsToFixedFast(buf, x, digits)) {
+      ob.putPadL(buf, (size_t)(end - buf), width);
+    } else {
+      const std::string fb = jsToFixed(x, digits);
+      ob.putPadL(fb.data(), fb.size(), width);
+    }
+  };
   for (size_t i = 0; i < atoms.size(); ++i) {
     const AtomRecord& a = atoms[i];
-    const std::string chain = (a.chain.empty() ? std::string("A") : a.chain).substr(0, 1);
-    if (havePrev && prevChain != chain && !prevHet) out += "TER\n";
+    const char chain = a.chain.empty() ? 'A' : a.chain[0];
+    if (havePrev && prevChain != chain && !prevHet) ob.put("TER\n", 4);
     prevChain = chain;
     prevHet = a.het;
     havePrev = true;
-    std::string el = a.element.empty() ? inferElement(a.atomName) : a.element;
-    for (char& c : el) c = (char)toupper((unsigned char)c);
-    std::string res = (a.resName.empty() ? std::string("UNK") : a.resName).substr(0, 3);
-    std::string seq = std::to_string(a.resId);
-    if (seq.size() > 4) seq = seq.substr(seq.size() - 4);
-    const std::string ins = a.insCode.empty() ? " " : a.insCode.substr(0, 1);
-    out += std::string(a.het ? "HETATM" : "ATOM  ") + padStart(std::to_string((i + 1) % 100000), 5) +
-           " " + pdbAtomField(a.atomName, el) + " " + padStart(res, 3) + " " + chain +
-           padStart(seq, 4) + ins + "   " + padStart(jsToFixed(a.x, 3), 8) +
-           padStart(jsToFixed(a.y, 3), 8) + padStart(jsToFixed(a.z, 3), 8) +
-           padStart(jsToFixed(std::isfinite(a.occ) ? a.occ : 1.0, 2), 6) +
-           padStart(jsToFixed(std::isfinite(a.b) ? a.b : 0.0, 2), 6) + "          " +
-           padStart(el.substr(0, 2), 2) + "  \n";
+    const char* elSrc = a.element.empty() ? gen_detail::inferElementNoRes(a.atomName) : a.element.data();
+    const size_t elLen = a.element.empty() ? std::strlen(elSrc) : a.element.size();
+    const char el0 = (char)toupper((unsigned char)elSrc[0]);
+    const char el1 = elLen > 1 ? (char)toupper((unsigned char)elSrc[1]) : '\0';
+    ob.put(a.het ? "HETATM" : "ATOM  ", 6);
+    ob.putPadL(buf, (size_t)(gen_detail::formatUInt(buf, ((uint64_t)i + 1u) % 100000u) - buf), 5);
+    ob.put(' ');
+    const char* nm = a.atomName.empty() ? "CA" : a.atomName.data();
+    const size_t nmLen = a.atomName.empty() ? 2 : a.atomName.size();
+    if (nmLen >= 4) {
+      ob.put(nm, 4);
+    } else if (elLen == 1 && nm[0] == el0) {
+      ob.put(' '); ob.put(nm, nmLen);
+      if (nmLen < 3) ob.putSpaces(3 - nmLen);
+    } else {
+      ob.put(nm, nmLen); ob.putSpaces(4 - nmLen);
+    }
+    ob.put(' ');
+    const char* res = a.resName.empty() ? "UNK" : a.resName.data();
+    ob.putPadL(res, a.resName.empty() ? 3 : std::min<size_t>(3, a.resName.size()), 3);
+    ob.put(' '); ob.put(chain);
+    char* seqEnd = gen_detail::formatInt(buf, a.resId);
+    size_t seqLen = (size_t)(seqEnd - buf);
+    const char* seqPtr = buf;
+    if (seqLen > 4) { seqPtr = seqEnd - 4; seqLen = 4; }
+    ob.putPadL(seqPtr, seqLen, 4);
+    ob.put(a.insCode.empty() ? ' ' : a.insCode[0]);
+    ob.put("   ", 3);
+    putFixedPad((double)a.x, 3, 8);
+    putFixedPad((double)a.y, 3, 8);
+    putFixedPad((double)a.z, 3, 8);
+    putFixedPad(std::isfinite(a.occ) ? a.occ : 1.0, 2, 6);
+    putFixedPad(std::isfinite(a.b) ? a.b : 0.0, 2, 6);
+    ob.put("          ", 10);
+    if (elLen == 1) { ob.put(' '); ob.put(el0); }
+    else { ob.put(el0); ob.put(el1); }
+    ob.put("  \n", 3);
   }
-  out += "TER\nEND\n";
+  ob.put("TER\nEND\n", 8);
+  ob.flush();
   return out;
 }
 
