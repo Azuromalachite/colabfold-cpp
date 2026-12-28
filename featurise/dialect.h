@@ -228,6 +228,14 @@ inline const FamilyFlags& familyFor(const std::string& model) {
   throw std::runtime_error("no AF3 dialect for model \"" + model + "\"");
 }
 
+// The models that ship inference-time guidance of their own, and so can honour
+// --physical-guidance. One predicate for all three places that ask - the refusal, the key
+// selection and the tables - so that a model can never be refused the flag and then handed the
+// tables, or handed the tables it was refused.
+inline bool guidanceFamily(const FamilyFlags& f) {
+  return f.constraintFamily == "boltz2" || f.name == "protenix2";
+}
+
 // ---------------------------------------------------------------- the weight walk's view
 // The conventions the featuriser alone reads: not `trunk.dialect.*` lines.
 inline bool featuriserOnlyKey(const std::string& key) {
