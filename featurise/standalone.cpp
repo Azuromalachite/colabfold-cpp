@@ -225,7 +225,7 @@ FOLD
                            second-order sampler, Protenix-2 and -1, OpenDDE(-v2), Helico, Nucleo, OFold and RoseTTAFold3 10 passes and 5,
                            Mol-1 20 passes, IntelliFold-2 11, OpenBind-0 4 (5 samples), all 200 steps but
                            RoseTTAFold3's 50; ESMFold2 21 passes and 200 steps
-  --frames=<dir>           each intermediate result as it lands: contacts-PP-of-NN.u8 after every trunk
+{guidance}  --frames=<dir>           each intermediate result as it lands: contacts-PP-of-NN.u8 after every trunk
                            pass, frame-SSSS.pdb every diffusion step
   --save-distogram         <stem>_distogram.npy, the distogram head's probabilities
   --save-embeddings        the trunk's single and pair representations beside the fold
@@ -525,6 +525,13 @@ static std::string helpFor(const std::string& port, const std::string& cmd) {
     "  --confidence=full|summary|none  full (default), omit detailed JSON, or skip scoring and ranking\n"
     "                                  none requires one GPU, writes all samples with zero B-factors\n"
     "                                  and selects the first for --out\n" : "");
+  // Built without LF_PHYS_GUIDE the flag is not accepted, so it is not offered either.
+  if (port == "af3") h.replace(h.find("{guidance}"), 10, LF_PHYS_GUIDE ?
+    "  --physical-guidance      boltz2 and protenix2 only: the inference-time guidance each ships, while sampling -\n"
+    "                           forced contacts and pockets, inter-chain bonds, chirality, stereo bonds, steric\n"
+    "                           overlap, and protenix2's pairwise distances. Off unless given, as it is upstream\n"
+    "                           (Boltz-2's --use-potentials, Protenix's guidance.enable). NOT SCORED: no FoldBench\n"
+    "                           run has yet shown that guided structures are better. Another model refuses it\n" : "");
   h.replace(h.find("{many}"), 6, manyFoldsHelp(port));
   for (size_t at = h.find("{cmd}"); at != std::string::npos; at = h.find("{cmd}", at + cmd.size())) h.replace(at, 5, cmd);
   return h;

@@ -1727,6 +1727,15 @@ inline Af3Export exportAf3(const Args& args) {
   std::string familyName = args.option("family");
   if (familyName.empty()) throw std::runtime_error("--family=<model> names the dialect (a native export reads no manifest)");
   const FamilyFlags& D = familyFor(familyName);
+#if LF_PHYS_GUIDE
+  // Only boltz2 and protenix2 ship inference-time guidance. Anywhere else the flag would be taken
+  // and do nothing at all - no tables, no banner - so it is refused here, as other flags a model
+  // cannot honour are. The same predicate chooses the keys and writes the tables below, so a model
+  // can never be refused the flag and then given the tables, or the reverse.
+  if (args.has("physical-guidance") && !guidanceFamily(D))
+    throw std::runtime_error("--physical-guidance: " + familyName +
+                             " has no inference-time guidance of its own; boltz2 and protenix2 do");
+#endif
 
   std::string sequence = upper(trimWs(args.option("sequence")));
   // (an empty piece - A::B, A: - is no chain: featuriseProtein drops it, and the alignment code below, which counted it
@@ -2568,7 +2577,7 @@ inline Af3Export exportAf3(const Args& args) {
   o.needChiralKeys = D.chiralCentres;
 #if LF_PHYS_GUIDE
   // RF3 reads the keys as features. Boltz and Protenix need them only for requested guidance.
-  if (args.has("physical-guidance") && (D.constraintFamily == "boltz2" || D.name == "protenix2")) {
+  if (args.has("physical-guidance") && guidanceFamily(D)) {
     o.needChiralKeys = true;
     o.protenixChiralKeys = D.name == "protenix2";
   }
@@ -3002,7 +3011,7 @@ inline Af3Export exportAf3(const Args& args) {
   // Boltz runs these terms under its physical_guidance_update argument, and --physical-guidance is that argument here.
   // The tables are exported only when it is given: a job that does not ask carries none, so an asked job and an unasked
   // one stay apart in a batch or on a server.
-  if (args.has("physical-guidance") && (D.constraintFamily == "boltz2" || D.name == "protenix2")) {
+  if (args.has("physical-guidance") && guidanceFamily(D)) {
     // (declared bonds, not constraints: this runs whether or not the job carries a constraint)
     if (haveJob) interchainBondPairs(batch, request.bonds, out);
     chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient, D.name == "protenix2");
