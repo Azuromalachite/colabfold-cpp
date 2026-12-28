@@ -189,6 +189,10 @@ struct Batch {
   // each dense slot's van der Waals radius, for boltz2's steric term
   // (af3_export.h vdwGuidance); 0 where the slot holds no atom. Empty unless guidance is asked for.
   std::vector<float> vdwRadius;
+  // which model's guidance constants the sampler should use: 0 boltz2, 1 protenix2. The two differ
+  // on three of the four terms (af3_export.h guidanceModelOf), so the choice cannot be a build
+  // switch - one program must be able to fold for either.
+  std::vector<float> guidanceModel;
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;
   std::vector<int> residueOfToken; std::vector<float> chainOfResidue;
