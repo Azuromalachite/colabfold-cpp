@@ -167,6 +167,10 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       canonicalSmilesLigand(s, ligandName(at));   // (esm names a SMILES ligand by canonical rank)
     }
   }
+  // (--modify on the wrong parent residue: TPO on a serine folded, exit 0. A job's is refused in modificationProblem,
+  //  whose words these are, and its userCCD codes go with it as entityProblem sends them)
+  std::vector<std::string> modifyUserCodes;
+  for (const auto& entry : components.user) modifyUserCodes.push_back(entry.first);
   // (two --modify entries on one residue: the later replaced the earlier in silence. A job's are refused in entityProblem)
   const size_t modifyFrom = o.modifications.size();
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {
@@ -175,7 +179,10 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       if (o.modifications[k].chain == m.chain && o.modifications[k].position == (int)m.position)
         throw std::runtime_error("--modify=" + spec + ": two modifications on residue " + jsNumber(m.position)
                                  + " of chain " + std::to_string(m.chain));
-    o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
+    const Component component = components.get(m.code);   // (first: an unknown code keeps ccd.h's own message)
+    if (const auto problem = modificationProblem({m.code, m.position}, splitNonEmpty(sequence, ':')[m.chain], modifyUserCodes))
+      throw std::runtime_error("--modify=" + spec + ": " + *problem);
+    o.modifications.push_back({m.chain, (int)m.position, component});
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
   if (haveJob) {
