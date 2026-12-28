@@ -1612,13 +1612,86 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
     emitPairwiseBounds(*src.bounds, src.c, slot, index, second, lower, upperBound, isBond, isAngle, classes);
     ++bounded;
   }
+  // Non-standard polymer residues. The span carries its own atoms and bonds - the CCD entry the
+  // residue was built from, coordinates included - so this needs no dictionary lookup and no
+  // change on BioEmu-2's side: it is one more kind of component the same emitter takes.
+  //
+  // A standard residue atomised only for a ligand bond is left alone: Protenix excludes standard
+  // residues at inference (json_to_feature.py exclude_std_residue), and these are those.
+  size_t modified = 0, modSkipped = 0, modMetals = 0;
+  std::vector<std::string> modNames;
+  for (const auto& span : batch.modifiedSpans) {
+    if (span.standard) continue;
+    ++modified;
+    const int count = span.oneToken ? 1 : span.count;
+    bioemu2::tier2::Comp c;
+    std::vector<int> slot;
+    bool metal = false, ok = span.from >= 0 && count > 0 && count <= batch.tokens - span.from &&
+                            !span.atoms.empty();
+    if (ok) {
+      const auto& symbols = elementSymbols();
+      std::map<std::string, size_t> byName;
+      for (const auto& a : span.atoms) {
+        if (protenixGeometryMetal(a.element)) { metal = true; break; }
+        const std::string name = trimWs(a.name);
+        if (name.empty() || !byName.emplace(name, c.names.size()).second ||
+            a.element < 1 || (size_t)a.element > symbols.size()) { ok = false; break; }
+        c.names.push_back(name);
+        c.element.push_back(upper(symbols[(size_t)a.element - 1]));
+        c.xyz.push_back({a.x, a.y, a.z});
+      }
+      if (ok && !metal) {
+        c.neighbours.resize(c.names.size());
+        for (const auto& b : span.bonds) {
+          if ((size_t)b.from >= c.names.size() || (size_t)b.to >= c.names.size() || b.from == b.to) { ok = false; break; }
+          c.neighbours[(size_t)b.from].push_back(b.to);
+          c.neighbours[(size_t)b.to].push_back(b.from);
+        }
+      }
+      // One token a residue holds all its atoms in that token's dense slots; otherwise the span's
+      // tokens each hold one, as the ligand spans do.
+      if (ok && !metal) {
+        slot.assign(c.names.size(), -1);
+        for (size_t i = 0; i < c.names.size() && ok; ++i) {
+          // An atom past the token's slots was dropped when the batch was built, and the rest with
+          // it; anything else unplaced simply binds nothing, as a ligand's leaving groups do.
+          if ((int)i >= (span.oneToken ? batch.dense : count)) break;
+          const size_t flat = span.oneToken ? (size_t)span.from * batch.dense + i
+                                            : (size_t)(span.from + (int)i) * batch.dense;
+          if (flat >= batch.refMask.size() || flat >= batch.refElement.size() || !batch.refMask[flat]) continue;
+          if (batch.refElement[flat] != span.atoms[i].element) { ok = false; break; }
+          if (flat > (size_t(1) << 24)) throw std::runtime_error("pairwise atom index exceeds float precision");
+          slot[i] = (int)flat;
+        }
+      }
+    }
+    if (metal) { ++modMetals; modNames.push_back(span.code); continue; }
+    if (!ok) {
+      ++modSkipped;
+      modNames.push_back(span.code);
+      std::fprintf(stderr, "pairwise distances skipped modified residue %s at token %d (component or atom mismatch)\n",
+                   span.code.c_str(), span.from);
+      continue;
+    }
+    size_t placed = 0;
+    for (int s : slot) if (s >= 0) ++placed;
+    if (placed < 2) { ++modSkipped; modNames.push_back(span.code); continue; }
+    emitPairwiseBounds(bioemu2::componentBounds(c), c, slot, index, second, lower, upperBound,
+                       isBond, isAngle, classes);
+    ++bounded;
+  }
   index.insert(index.end(), second.begin(), second.end());
-  size_t modified = 0;
-  for (const auto& span : batch.modifiedSpans) if (!span.standard) ++modified;
-  if (bounded || smiles || skipped || metals || modified)
+  if (bounded || smiles || skipped || metals || modified) {
     std::printf("pairwise distances %zu pairs in %zu spans (%zu bond only, %zu angle only, %zu both, %zu clash), "
                 "omitted %zu SMILES/unnamed, %zu unmatched, %zu metal, %zu modified residue(s)\n",
-                lower.size(), bounded, classes[1], classes[2], classes[3], classes[0], smiles, skipped, metals, modified);
+                lower.size(), bounded, classes[1], classes[2], classes[3], classes[0], smiles, skipped, metals,
+                modSkipped + modMetals);
+    if (!modNames.empty()) {
+      std::string names;
+      for (const auto& n : modNames) names += (names.empty() ? "" : ", ") + n;
+      std::printf("pairwise distances left out these modified residue(s): %s\n", names.c_str());
+    }
+  }
 #else
   (void)batch; (void)components;
 #endif
