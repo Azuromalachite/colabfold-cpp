@@ -1891,7 +1891,7 @@ inline std::map<string, vector<int>> outputTables(const rfd4p::atoms::AtomArray&
                                                    const vector<int>& starts, const Batch& b) {
   std::map<string, vector<int>> t;
   const auto srcIt = a.ann.strings.find("annotation_src-component_1_atom");
-  const int nTok = (int)starts.size() - 1;
+  const int nTok = starts.empty() ? 0 : (int)starts.size() - 1;
   vector<int>& name = t["g/inName"];
   vector<int>& elem = t["g/inElem"];
   vector<int>& bfac = t["g/inB"];

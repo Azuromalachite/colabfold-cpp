@@ -87,7 +87,7 @@ inline void appendFixed3(std::string& out, float fv) {
   }
   char b[64];
   const int len = std::snprintf(b, sizeof b, "%.3f", dv);
-  if (len > 0) out.append(b, (size_t)len);
+  if (len > 0) out.append(b, std::min<size_t>((size_t)len, sizeof(b) - 1));
 }
 
 // Byte-exact equivalent of snprintf("%.2f", (double)v) for IEEE-754 floats.
@@ -109,7 +109,7 @@ inline void appendFixed2(std::string& out, float fv) {
   }
   char b[64];
   const int len = std::snprintf(b, sizeof b, "%.2f", dv);
-  if (len > 0) out.append(b, (size_t)len);
+  if (len > 0) out.append(b, std::min<size_t>((size_t)len, sizeof(b) - 1));
 }
 
 struct FileGuard {
@@ -411,7 +411,7 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
         out += chains[c].id; out.push_back(' ');
-        out.push_back(a.icode == ' ' ? '.' : a.icode);
+        out.push_back((a.icode == ' ' || a.icode == '\0') ? '.' : a.icode);
         out += " n\n";
       }
     }
@@ -432,7 +432,7 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
         out += chains[c].id; out.push_back(' ');
-        out.push_back(a.icode == ' ' ? '.' : a.icode);
+        out.push_back((a.icode == ' ' || a.icode == '\0') ? '.' : a.icode);
         out.push_back('\n');
       }
     }
@@ -471,7 +471,7 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
         if (lseq > 0) structure_detail::appendUInt(out, lseq);
         else out.push_back('.');
         out.push_back(' ');
-        out.push_back(a.icode == ' ' ? '?' : a.icode);
+        out.push_back((a.icode == ' ' || a.icode == '\0') ? '?' : a.icode);
         out.push_back(' ');
         structure_detail::appendFixed3(out, x[a.slot * 3]); out.push_back(' ');
         structure_detail::appendFixed3(out, x[a.slot * 3 + 1]); out.push_back(' ');

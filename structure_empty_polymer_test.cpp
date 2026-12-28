@@ -58,6 +58,24 @@ int main() {
     check({polymer}, true);
     check({polymer, ligand, second}, true);
   }
+#ifdef SHARED_STRUCTURE
+  // Zero-initialized icode ('\0') must emit '.' / '?' rather than a NUL byte, and large floats must format safely.
+  {
+    ScoreAtom pAtom{0, "A", "ALA", "CA", "C", "ALA", 1, '\0', false, 1};
+    ScoreAtom lAtom{1, "L", "GOL", "C1", "C", "GOL", 1, '\0', true, 4};
+    std::vector<float> coords = {1e38f, -1e38f, 0.f, 1.25f, 2.5f, 3.75f};
+    std::vector<float> scores = {1e38f, 80.f};
+    const auto order = writeCif(path, coords, scores.data(), {pAtom, lAtom});
+    assert(order.size() == 2);
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), {});
+    assert(text.find('\0') == std::string::npos);
+    assert(text.find("A 1 1 ALA 1 1 A . n\n") != std::string::npos);
+    assert(text.find("L 2 GOL 1 1 L .\n") != std::string::npos);
+    assert(text.find("ALA A 1 1 ? ") != std::string::npos);
+    assert(text.find("GOL L 2 . ? ") != std::string::npos);
+  }
+#endif
   std::remove(path);
   std::puts("CIF ligand-only and protein/RNA/DNA controls passed");
 }

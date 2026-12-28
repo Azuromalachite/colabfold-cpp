@@ -57,6 +57,7 @@ inline int countSwapsChecked(const int* ref, int* probe, int n) {
 }
 
 inline int countSwaps(const std::vector<int>& ref, std::vector<int> probe) {
+  if (probe.size() != ref.size()) throw std::runtime_error("countSwaps: size mismatch");
   int swaps = 0;
   for (size_t i = 0; i < ref.size(); ++i) {
     if (probe[i] != ref[i]) {
@@ -1280,17 +1281,6 @@ struct HanoiRunner {
   }
 };
 
-inline int countSwapsSmall(const int* ref, int* probe, int n) {
-  int swaps = 0;
-  for (int i = 0; i < n; ++i) {
-    if (probe[i] == ref[i]) continue;
-    int j = i + 1;
-    while (j < n && probe[j] != ref[i]) ++j;
-    if (j < n) { std::swap(probe[i], probe[j]); ++swaps; }
-  }
-  return swaps;
-}
-
 inline std::vector<int> rankMolAtoms(const View& view) {
   const RMolecule& m = view.m;
   const int nAts = (int)m.atoms.size();
@@ -1343,7 +1333,7 @@ inline std::vector<int> rankMolAtoms(const View& view) {
           int sorted[8];
           for (int k = 0; k < deg; ++k) sorted[k] = perm[k];
           std::sort(sorted, sorted + deg);
-          const int nswaps = countSwapsSmall(perm, sorted, deg);
+          const int nswaps = countSwapsChecked(perm, sorted, deg);
           res = ctag == CHI_CW ? 2 : 1;
           if (nswaps % 2) res = res == 2 ? 1 : 2;
         }
@@ -1427,10 +1417,16 @@ inline std::vector<int> rankMolAtoms(const View& view) {
               if (dup) tooMany = true; else seen[nSeen++] = idxVal;
             }
           }
-          for (const auto& bond : atoms[nbrIdx].bonds) if (bond.nbrIdx != atomIdx) probe[nProbe++] = bond.nbrIdx;
+          for (const auto& bond : atoms[nbrIdx].bonds) {
+            if (bond.nbrIdx != atomIdx) {
+              if (nProbe < deg) probe[nProbe++] = bond.nbrIdx;
+              else { tooMany = true; break; }
+            }
+          }
+          if (nProbe != deg) tooMany = true;
           if (tooMany) result.push_back({nbr.nbrSymClass, 0});
           else {
-            const int nSwaps = countSwapsSmall(ref, probe, deg);
+            const int nSwaps = countSwapsChecked(ref, probe, deg);
             const int tag = atoms[nbrIdx].atom->tag;
             if (tag == CHI_CW) result.push_back({nbr.nbrSymClass, nSwaps % 2 ? 2 : 1});
             else if (tag == CHI_CCW) result.push_back({nbr.nbrSymClass, nSwaps % 2 ? 1 : 2});
@@ -1446,6 +1442,7 @@ inline std::vector<int> rankMolAtoms(const View& view) {
             }
           }
           for (const auto& bond : atoms[nbrIdx].bonds) if (bond.nbrIdx != atomIdx) probe.push_back(bond.nbrIdx);
+          if (probe.size() != ref.size()) tooMany = true;
           if (tooMany) result.push_back({nbr.nbrSymClass, 0});
           else {
             int nSwaps = countSwaps(ref, probe);
