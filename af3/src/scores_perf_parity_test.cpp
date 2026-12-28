@@ -394,6 +394,23 @@ void makeStructure(int nChains, int resPerChain, int seed, float volPerRes, bool
   }
 }
 
+void testDsspRanges() {
+  for (int fail : {-1, 0, 1, 2, 3}) {
+    std::array<int, 4> done{};
+    int caught = -1;
+    try {
+      scores_detail::dsspRanges(40, 4, [&](int lo, int hi) {
+        const int k = lo / 10;
+        if (k == fail) throw k;
+        done[k] = hi - lo;
+      });
+    } catch (int k) { caught = k; }
+    require(caught == fail, "DSSP range exception");
+    for (int k = 0; k < 4; ++k)
+      require(done[k] == (k == fail ? 0 : 10), "DSSP sibling range completion");
+  }
+}
+
 void testPdbRoundAndMaxAccessible() {
   for (int c = -128; c <= 127; ++c) {
     require(maxAccessible((char)c) == ref::maxAccessibleRef((char)c), "maxAccessible mismatch");
@@ -604,6 +621,7 @@ void runAbbaBench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  testDsspRanges();
   testPdbRoundAndMaxAccessible();
   testAdversarialAndFuzz();
   std::printf("scores_perf_parity_test: ALL PARITY & ADVERSARIAL CHECKS PASSED (DIFFS=0, AVX2=%d)\n",

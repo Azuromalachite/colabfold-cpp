@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -107,6 +108,27 @@ inline float maxAccessible(char aa) {
 }
 
 namespace scores_detail {
+
+// Join every started thread before propagating a launch or range failure.
+template<class Work>
+inline void dsspRanges(int n, int nt, const Work& work) {
+  if (nt <= 1 || n < 4) { work(0, n); return; }
+  std::vector<std::exception_ptr> errors(nt);
+  auto run = [&](int k) {
+    try { work((int)((int64_t)n * k / nt), (int)((int64_t)n * (k + 1) / nt)); }
+    catch (...) { errors[k] = std::current_exception(); }
+  };
+  {
+    struct Joined {
+      std::vector<std::thread> threads;
+      ~Joined() { for (auto& t : threads) t.join(); }
+    } workers;
+    workers.threads.reserve(nt - 1);
+    for (int k = 1; k < nt; ++k) workers.threads.emplace_back(run, k);
+    run(0);
+  }
+  for (const auto& e : errors) if (e) std::rethrow_exception(e);
+}
 
 inline int ctz32(uint32_t m) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
@@ -789,15 +811,7 @@ inline std::vector<int> dsspAccessibility(const std::vector<ScoreAtom>& atoms, c
       // below, so the count cannot change the answer; 512 again with the patches took twice as long: DAYLIT)
       const int nOcc = (int)occCells.size();
       const int nt = nGrid < 128 ? 1 : std::max(1, std::min((int)std::thread::hardware_concurrency(), nGrid / 128 + 1));
-      if (nt <= 1 || nOcc < 4) {
-        workCells(0, nOcc);
-      } else {
-        std::vector<std::thread> th;
-        th.reserve((size_t)(nt - 1));
-        for (int t = 1; t < nt; ++t) th.emplace_back(workCells, nOcc * t / nt, nOcc * (t + 1) / nt);
-        workCells(0, nOcc / nt);
-        for (auto& t : th) t.join();
-      }
+      scores_detail::dsspRanges(nOcc, nt, workCells);
     } else {
       // Sparse CSR flat hash table fallback for huge/scattered coordinate spans
       size_t hSize = 16;
@@ -874,15 +888,7 @@ inline std::vector<int> dsspAccessibility(const std::vector<ScoreAtom>& atoms, c
       };
       const int nUsed = (int)usedSlots.size();
       const int nt = nGrid < 128 ? 1 : std::max(1, std::min((int)std::thread::hardware_concurrency(), nGrid / 128 + 1));
-      if (nt <= 1 || nUsed < 4) {
-        workSparse(0, nUsed);
-      } else {
-        std::vector<std::thread> th;
-        th.reserve((size_t)(nt - 1));
-        for (int t = 1; t < nt; ++t) th.emplace_back(workSparse, nUsed * t / nt, nUsed * (t + 1) / nt);
-        workSparse(0, nUsed / nt);
-        for (auto& t : th) t.join();
-      }
+      scores_detail::dsspRanges(nUsed, nt, workSparse);
     }
   }
   // Exact fallback for extreme finite coordinates outside |coord| <= 1e12.
