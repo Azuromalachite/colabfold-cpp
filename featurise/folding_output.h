@@ -600,36 +600,89 @@ struct FastConfDoc {
 inline bool tryParseFlatMat2D(JsonReader& r, FlatMat2D& out) {
   const char* d = r.text().data();
   const size_t n = r.text().size();
-  if (r.pos() >= n || d[r.pos()] != '[') return false;
-  r.setPos(r.pos() + 1);
-  r.skipSpace();
-  if (r.pos() >= n || d[r.pos()] != '[') return false;
+  size_t p = r.pos();
+  if (p >= n || d[p] != '[') return false;
+  ++p;
+  auto skipWs = [&] {
+    while (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) ++p;
+  };
+  skipWs();
+  if (p >= n || d[p] != '[') return false;
   out.rows = 0;
   out.cols = 0;
   out.data.clear();
+  const auto& centi = detail_num::centiFmtTable();
   for (;;) {
-    if (r.pos() >= n || d[r.pos()] != '[') return false;
-    r.setPos(r.pos() + 1);
-    r.skipSpace();
-    if (r.pos() >= n || d[r.pos()] == ']') return false;  // empty inner row -> fallback
+    if (p >= n || d[p] != '[') return false;
+    ++p;
+    skipWs();
+    if (p >= n || d[p] == ']') return false;  // empty inner row -> fallback
     size_t col = 0;
     for (;;) {
-      if (r.pos() >= n) return false;
-      const char ch = d[r.pos()];
-      if (!(ch == '-' || (ch >= '0' && ch <= '9'))) return false;
-      out.data.push_back(r.readNumber());
+      if (p >= n) return false;
+      const char ch = d[p];
+      double val;
+      // Fast 0-ULP exact path for non-negative 0..100 decimals with 0..2 fractional digits (PAE, contact_probs).
+      // Matches strict JSON grammar (no leading zero before another digit, no trailing dot) and exact IEEE-754 double.
+      bool fastHit = false;
+      if ((unsigned)(ch - '0') <= 9u && p + 7 <= n) {
+        const char* q = d + p;
+        int ip = 0;
+        if (*q == '0') {
+          ++q;
+          if ((unsigned)(*q - '0') <= 9u) goto slow_num;  // leading zero -> let JsonReader throw exact error
+        } else {
+          ip = *q++ - '0';
+          if ((unsigned)(*q - '0') <= 9u) {
+            ip = ip * 10 + (*q++ - '0');
+            if ((unsigned)(*q - '0') <= 9u) {
+              ip = ip * 10 + (*q++ - '0');
+              if (ip > 100 || (unsigned)(*q - '0') <= 9u) goto slow_num;
+            }
+          }
+        }
+        int fp = 0;
+        if (*q == '.') {
+          ++q;
+          unsigned d1 = (unsigned)(*q - '0');
+          if (d1 > 9u) goto slow_num;
+          fp = (int)d1 * 10;
+          ++q;
+          unsigned d2 = (unsigned)(*q - '0');
+          if (d2 <= 9u) {
+            fp += (int)d2;
+            ++q;
+            if ((unsigned)(*q - '0') <= 9u) goto slow_num;
+          }
+        }
+        const char endc = *q;
+        const int k = ip * 100 + fp;
+        if (k <= detail_num::CentiFmtTable::kMaxCenti &&
+            (endc == ',' || endc == ']' || endc == ' ' || endc == '\n' || endc == '\r' || endc == '\t')) {
+          val = centi.exactVal[k];
+          p = (size_t)(q - d);
+          fastHit = true;
+        }
+      } else if (ch != '-' && (unsigned)(ch - '0') > 9u) {
+        return false;
+      }
+      slow_num:
+      if (!fastHit) {
+        r.setPos(p);
+        val = r.readNumber();
+        p = r.pos();
+      }
+      out.data.push_back(val);
       ++col;
-      size_t p = r.pos();
       if (p < n && d[p] == ',') {
-        r.setPos(p + 1);
-        if (p + 1 < n && (d[p + 1] == ' ' || d[p + 1] == '\n' || d[p + 1] == '\r' || d[p + 1] == '\t')) r.skipSpace();
+        ++p;
+        if (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) skipWs();
         continue;
       }
-      if (p < n && d[p] == ']') { r.setPos(p + 1); break; }
-      r.skipSpace();
-      p = r.pos();
-      if (p < n && d[p] == ',') { r.setPos(p + 1); r.skipSpace(); continue; }
-      if (p < n && d[p] == ']') { r.setPos(p + 1); break; }
+      if (p < n && d[p] == ']') { ++p; break; }
+      skipWs();
+      if (p < n && d[p] == ',') { ++p; skipWs(); continue; }
+      if (p < n && d[p] == ']') { ++p; break; }
       return false;
     }
     if (out.rows == 0) {
@@ -640,22 +693,90 @@ inline bool tryParseFlatMat2D(JsonReader& r, FlatMat2D& out) {
       return false;  // ragged rows -> fallback for exact error handling
     }
     ++out.rows;
-    size_t p = r.pos();
     if (p < n && d[p] == ',') {
-      r.setPos(p + 1);
-      if (p + 1 < n && (d[p + 1] == ' ' || d[p + 1] == '\n' || d[p + 1] == '\r' || d[p + 1] == '\t')) r.skipSpace();
+      ++p;
+      if (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) skipWs();
       continue;
     }
     if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
-    r.skipSpace();
-    p = r.pos();
-    if (p < n && d[p] == ',') { r.setPos(p + 1); r.skipSpace(); continue; }
+    skipWs();
+    if (p < n && d[p] == ',') { ++p; skipWs(); continue; }
     if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
     return false;
   }
 }
 
-inline bool tryParseFastConfDoc(const std::string& text, FastConfDoc& doc) {
+// Validate and skip a rectangular 2D array of JSON numbers without converting or storing them
+// (used when --confidence=summary discards unused 2D matrices like contact_probs).
+inline bool trySkipFlatMat2D(JsonReader& r) {
+  const char* d = r.text().data();
+  const size_t n = r.text().size();
+  if (r.pos() >= n || d[r.pos()] != '[') return false;
+  size_t p = r.pos() + 1;
+  auto skipWs = [&] {
+    while (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) ++p;
+  };
+  skipWs();
+  if (p >= n || d[p] != '[') return false;
+  size_t rows = 0, cols = 0;
+  for (;;) {
+    if (p >= n || d[p] != '[') return false;
+    ++p;
+    skipWs();
+    if (p >= n || d[p] == ']') return false;
+    size_t col = 0;
+    for (;;) {
+      if (p >= n) return false;
+      if (d[p] == '-') { ++p; if (p >= n) return false; }
+      if (d[p] == '0') {
+        ++p;
+        if (p < n && d[p] >= '0' && d[p] <= '9') return false;
+      } else if (d[p] >= '1' && d[p] <= '9') {
+        ++p;
+        while (p < n && d[p] >= '0' && d[p] <= '9') ++p;
+      } else {
+        return false;
+      }
+      if (p < n && d[p] == '.') {
+        ++p;
+        if (p >= n || d[p] < '0' || d[p] > '9') return false;
+        while (p < n && d[p] >= '0' && d[p] <= '9') ++p;
+      }
+      if (p < n && (d[p] == 'e' || d[p] == 'E')) {
+        ++p;
+        if (p < n && (d[p] == '+' || d[p] == '-')) ++p;
+        if (p >= n || d[p] < '0' || d[p] > '9') return false;
+        while (p < n && d[p] >= '0' && d[p] <= '9') ++p;
+      }
+      ++col;
+      if (p < n && d[p] == ',') {
+        ++p;
+        if (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) skipWs();
+        continue;
+      }
+      if (p < n && d[p] == ']') { ++p; break; }
+      skipWs();
+      if (p < n && d[p] == ',') { ++p; skipWs(); continue; }
+      if (p < n && d[p] == ']') { ++p; break; }
+      return false;
+    }
+    if (rows == 0) cols = col;
+    else if (col != cols) return false;
+    ++rows;
+    if (p < n && d[p] == ',') {
+      ++p;
+      if (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) skipWs();
+      continue;
+    }
+    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    skipWs();
+    if (p < n && d[p] == ',') { ++p; skipWs(); continue; }
+    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    return false;
+  }
+}
+
+inline bool tryParseFastConfDoc(const std::string& text, FastConfDoc& doc, bool summaryOnly = false) {
   if (text.size() < 65536) return false;
   try {
     JsonReader r(text, true);
@@ -691,19 +812,31 @@ inline bool tryParseFastConfDoc(const std::string& text, FastConfDoc& doc) {
       }
       if (looks2D) {
         const size_t savedPos = r.pos();
-        FastConfEntry entry;
-        entry.key = std::move(key);
-        if (tryParseFlatMat2D(r, entry.mat)) {
-          entry.isFlat = true;
-          anyFlat = true;
-          doc.entries.push_back(std::move(entry));
+        if (summaryOnly && key == "contact_probs") {
+          if (trySkipFlatMat2D(r)) {
+            anyFlat = true;
+          } else {
+            r.setPos(savedPos);
+            FastConfEntry entry;
+            entry.key = std::move(key);
+            entry.val = r.readValue();
+            doc.entries.push_back(std::move(entry));
+          }
         } else {
-          // Not a clean rectangular 2D numeric matrix: rewind cleanly to normal JsonReader.
-          r.setPos(savedPos);
-          entry.mat.rows = entry.mat.cols = 0;
-          std::vector<double>{}.swap(entry.mat.data);
-          entry.val = r.readValue();
-          doc.entries.push_back(std::move(entry));
+          FastConfEntry entry;
+          entry.key = std::move(key);
+          if (tryParseFlatMat2D(r, entry.mat)) {
+            entry.isFlat = true;
+            anyFlat = true;
+            doc.entries.push_back(std::move(entry));
+          } else {
+            // Not a clean rectangular 2D numeric matrix: rewind cleanly to normal JsonReader.
+            r.setPos(savedPos);
+            entry.mat.rows = entry.mat.cols = 0;
+            std::vector<double>{}.swap(entry.mat.data);
+            entry.val = r.readValue();
+            doc.entries.push_back(std::move(entry));
+          }
         }
       } else {
         FastConfEntry entry;
@@ -723,11 +856,62 @@ inline bool tryParseFastConfDoc(const std::string& text, FastConfDoc& doc) {
   }
 }
 
+inline size_t estimateFlatMatBytes(const FlatMat2D& m) {
+  const size_t R = m.rows, C = m.cols;
+  if (R == 0 || C == 0) return 2;
+  // Sample up to 64 values across the matrix to estimate %.17g output width accurately and avoid multi-MB reallocs.
+  const size_t total = R * C;
+  const size_t samples = std::min<size_t>(total, 64);
+  const size_t step = std::max<size_t>(1, total / samples);
+  size_t sampleBytes = 0;
+  char tmp[64];
+  size_t taken = 0;
+  for (size_t idx = 0; idx < total && taken < samples; idx += step, ++taken) {
+    const double v = m.data[idx];
+    sampleBytes += std::isfinite(v) ? (formatNumberToBuf(v, tmp) + 1) : 16;
+  }
+  const size_t avgPerElem = std::max<size_t>(6, (sampleBytes + taken - 1) / taken + 2);
+  return R * (C * avgPerElem + 3) + 2;
+}
+
+inline void dumpFlatMat2DRows(const FlatMat2D& m, size_t r0, size_t r1, std::string& dst, size_t estBytes) {
+  const size_t C = m.cols;
+  const auto& tbl = detail_num::centiFmtTable();
+  if (estBytes > 0) dst.reserve(dst.size() + estBytes);
+  // 16 KB L1-resident staging buffer avoids zero-initializing dst (resize) and amortizes append() by ~1000x.
+  char chunk[16384];
+  char* p = chunk;
+  char* const flushAt = chunk + sizeof(chunk) - 80;
+  auto flush = [&] {
+    if (p > chunk) {
+      dst.append(chunk, (size_t)(p - chunk));
+      p = chunk;
+    }
+  };
+  for (size_t i = r0; i < r1; ++i) {
+    if (i > 0) *p++ = ',';
+    *p++ = '[';
+    const double* row = m.data.data() + i * C;
+    for (size_t j = 0; j < C; ++j) {
+      if (j > 0) *p++ = ',';
+      p += formatNumberToBuf(row[j], p, tbl);
+      if (p >= flushAt) flush();
+    }
+    *p++ = ']';
+    if (p >= flushAt) flush();
+  }
+  flush();
+}
+
 inline void dumpFlatMat2DInto(const FlatMat2D& m, std::string& out, bool allowParallel) {
   const size_t R = m.rows, C = m.cols;
+  const size_t estTotal = estimateFlatMatBytes(m);
   if (allowParallel && R >= 128 && C >= 128) {
+    // Warm the lazy centi LUT before spawning parallel workers.
+    (void)detail_num::centiFmtTable();
     const size_t chunkRows = std::max<size_t>(32, (R + 15) / 16);
     const size_t nChunks = (R + chunkRows - 1) / chunkRows;
+    const size_t estPerRow = std::max<size_t>(C * 6 + 3, estTotal / R + 1);
     std::vector<std::string> parts(nChunks);
     std::vector<std::exception_ptr> errs(nChunks);
     lf::detail::parallelFor(nChunks, 1, [&](size_t lo, size_t hi, size_t) {
@@ -735,18 +919,7 @@ inline void dumpFlatMat2DInto(const FlatMat2D& m, std::string& out, bool allowPa
         try {
           const size_t r0 = ch * chunkRows;
           const size_t r1 = std::min(R, r0 + chunkRows);
-          std::string& dst = parts[ch];
-          dst.reserve((r1 - r0) * (C * 6 + 3));
-          for (size_t i = r0; i < r1; ++i) {
-            if (i > 0) dst.push_back(',');
-            dst.push_back('[');
-            const double* row = m.data.data() + i * C;
-            for (size_t j = 0; j < C; ++j) {
-              if (j > 0) dst.push_back(',');
-              dumpNumberInto(row[j], dst);
-            }
-            dst.push_back(']');
-          }
+          dumpFlatMat2DRows(m, r0, r1, parts[ch], (r1 - r0) * estPerRow);
         } catch (...) {
           errs[ch] = std::current_exception();
         }
@@ -761,18 +934,9 @@ inline void dumpFlatMat2DInto(const FlatMat2D& m, std::string& out, bool allowPa
     out.push_back(']');
     return;
   }
-  out.reserve(out.size() + R * (C * 6 + 3) + 2);
+  out.reserve(out.size() + estTotal);
   out.push_back('[');
-  for (size_t i = 0; i < R; ++i) {
-    if (i > 0) out.push_back(',');
-    out.push_back('[');
-    const double* row = m.data.data() + i * C;
-    for (size_t j = 0; j < C; ++j) {
-      if (j > 0) out.push_back(',');
-      dumpNumberInto(row[j], out);
-    }
-    out.push_back(']');
-  }
+  dumpFlatMat2DRows(m, 0, R, out, 0);
   out.push_back(']');
 }
 
@@ -780,7 +944,7 @@ inline std::string dumpFastConfDoc(const FastConfDoc& doc, bool allowParallel) {
   size_t est = 2 + doc.entries.size() * 4;
   for (const auto& e : doc.entries) {
     est += e.key.size() + 4;
-    if (e.isFlat) est += e.mat.rows * (e.mat.cols * 6 + 3) + 2;
+    if (e.isFlat) est += estimateFlatMatBytes(e.mat);
     else est += estimateDumpSize(e.val);
   }
   std::string out;
@@ -934,7 +1098,7 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   try {
     fullRaw = read(fullPath);
     if (summaryOnly) fs::remove(fullPath);
-    useFastConf = conf_detail::tryParseFastConfDoc(fullRaw, fastDoc)
+    useFastConf = conf_detail::tryParseFastConfDoc(fullRaw, fastDoc, summaryOnly)
         && (model == "bioemu2" || (fastDoc.find("pae") != nullptr && fastDoc.find("pae")->isFlat));
     if (!useFastConf) {
       std::vector<conf_detail::FastConfEntry>{}.swap(fastDoc.entries);
