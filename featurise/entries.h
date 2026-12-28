@@ -421,6 +421,9 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   }
 #if LF_PHYS_GUIDE
   if (!b.connectedPairs.empty()) e.t(p + "connectedPairs", b.connectedPairs);
+  if (!b.chiralIndex.empty()) {
+    e.t(p + "chiralIndex", b.chiralIndex); e.t(p + "chiralOrient", b.chiralOrient);
+  }
 #endif
   if (!b.contactState.empty()) e.t(p + "contactState", b.contactState);
   if (!b.tokenDistanceRestraint.empty()) {
@@ -522,6 +525,9 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   }
 #if LF_PHYS_GUIDE
   if (!b.connectedPairs.empty()) e.t(p + "connectedPairs", std::move(b.connectedPairs));
+  if (!b.chiralIndex.empty()) {
+    e.t(p + "chiralIndex", std::move(b.chiralIndex)); e.t(p + "chiralOrient", std::move(b.chiralOrient));
+  }
 #endif
   if (!b.contactState.empty()) e.t(p + "contactState", std::move(b.contactState));
   if (!b.tokenDistanceRestraint.empty()) {

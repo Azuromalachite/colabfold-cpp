@@ -179,6 +179,10 @@ struct Batch {
   // InterchainBondPotential hold together, as dense atom slots two at a time (constraints.h
   // interchainBondPairs). Empty unless the job declares a bond across two chains.
   std::vector<float> connectedPairs;
+  // the stereocentres boltz2's and protenix2's ChiralAtomPotential hold to their reference
+  // handedness: four dense slots a centre, and +1 or -1 for the sign the reference takes
+  // (af3_export.h chiralGuidance). Empty where the job has no stereocentre.
+  std::vector<float> chiralIndex, chiralOrient;
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;
   std::vector<int> residueOfToken; std::vector<float> chainOfResidue;
