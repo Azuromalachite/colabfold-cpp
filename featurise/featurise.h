@@ -329,7 +329,7 @@ inline Component withoutAtoms(const Component& l, const std::set<int>& drop) {
   std::map<int, int> renumber;
   for (int k = 0; k < (int)l.atoms.size(); ++k) if (!drop.count(k)) { renumber[k] = (int)out.atoms.size(); out.atoms.push_back(l.atoms[k]); }
   for (auto& b : l.bonds)
-    if (renumber.count(b.from) && renumber.count(b.to)) out.bonds.push_back({renumber[b.from], renumber[b.to], b.order});
+    if (renumber.count(b.from) && renumber.count(b.to)) out.bonds.push_back({renumber[b.from], renumber[b.to], b.order, b.stereo});
   for (size_t p = 0; p < l.residues.size(); ++p) {
     int kept = 0, first = -1;
     for (int k = l.residues[p].from; k < l.residues[p].from + l.residues[p].count; ++k) {
@@ -1206,7 +1206,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       span.atomNames.reserve(part.count);
       for (int k = 0; k < part.count; ++k) span.atomNames.push_back(ligand.atoms[part.from + k].name);
       for (auto& bd : ligand.bonds)
-        if (bd.from >= part.from && bd.from < part.from + part.count) span.bonds.push_back({bd.from - part.from, bd.to - part.from, bd.order});
+        if (bd.from >= part.from && bd.from < part.from + part.count) span.bonds.push_back({bd.from - part.from, bd.to - part.from, bd.order, bd.stereo});
       b.ligandSpans.push_back(std::move(span));
     }
     if (oneToken) {

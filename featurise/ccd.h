@@ -77,7 +77,9 @@ struct CompAtom {
   double x = 0, y = 0, z = 0;
   int componentSlot = -1;          // polymerResidue's: the atom's index in its component
 };
-struct CompBond { int from, to, order; };
+// stereo: the dictionary's own E/Z for a double bond (_chem_comp_bond.pdbx_stereo_config, 'E',
+// 'Z' or 'N'). 0 where the column says N or is absent, so a reader that does not ask is unaffected.
+struct CompBond { int from, to, order; char stereo = 0; };
 // a bond the job declares (bondedAtomPairs), by chain (asym, from 0), residue (from 1) and atom name
 struct BondEnd { int asym; int residue; bool hasAtom; std::string atom; };
 struct DeclaredBond { BondEnd from, to; int linkOrder = 1; };   // (the job's bondedAtomOrders - rf3's link chemistry)
@@ -1066,7 +1068,8 @@ inline Component parseCcdComponentView(std::string_view text, bool annotated = f
   const size_t nBondCols = bondLoop.columns.size();
   const std::string_view* const bondCells = bondLoop.cells.data();
   const int bAtom1 = bondLoop.col("atom_id_1"), bAtom2 = bondLoop.col("atom_id_2"),
-            bArom = bondLoop.col("pdbx_aromatic_flag"), bOrder = bondLoop.col("value_order");
+            bArom = bondLoop.col("pdbx_aromatic_flag"), bOrder = bondLoop.col("value_order"),
+            bStereo = bondLoop.col("pdbx_stereo_config");
   auto lookupAtom = [&](std::string_view key) -> int {
     size_t slot = hashName(key) & mapMask;
     while (byNameData[slot].val != -1) {
@@ -1095,11 +1098,18 @@ inline Component parseCcdComponentView(std::string_view text, bool annotated = f
     const std::string_view ov = bOrder >= 0 ? row[bOrder] : std::string_view("SING");
     const std::string_view av = bArom >= 0 ? row[bArom] : std::string_view();
     const bool aromatic = av.size() == 1 && (av[0] == 'Y' || av[0] == 'y');
+    // The dictionary's own answer: 'E', 'Z', or 'N' for "no stereochemistry here". 0 means the
+    // column was absent, which is NOT the same as 'N' - one says the dictionary considered the
+    // bond and found nothing to say, the other that it was never asked.
+    const std::string_view sv = bStereo >= 0 ? row[bStereo] : std::string_view();
+    const char stereo = bStereo < 0 || sv.empty() || sv == "?" || sv == "." ? (char)0
+                      : sv.size() == 1 && (sv[0] == 'E' || sv[0] == 'e') ? 'E'
+                      : sv.size() == 1 && (sv[0] == 'Z' || sv[0] == 'z') ? 'Z' : 'N';
     if (bAtom1 >= 0 && bAtom2 >= 0) {
       const int f = lookupAtom(a1), t = lookupAtom(a2);
       if (f >= 0 && t >= 0) {
         const int o = bOrder < 0 ? 1 : bondOrderInt(ov);
-        c.bonds.push_back({f, t, aromatic ? 4 : o});
+        c.bonds.push_back({f, t, aromatic ? 4 : o, stereo});
       }
     }
     c.graph.bonds.push_back({std::string(a1), std::string(a2), upperView(ov)});
@@ -1150,7 +1160,7 @@ inline Component ligandChain(const std::vector<Component>& components) {
     int from = (int)out.atoms.size();
     out.residues.push_back({comp.code, from, (int)comp.atoms.size(), comp.glycan, comp.graph, comp.type, comp.oneLetter, comp.fromUser});
     out.atoms.insert(out.atoms.end(), comp.atoms.begin(), comp.atoms.end());
-    for (auto& b : comp.bonds) out.bonds.push_back({b.from + from, b.to + from, b.order});
+    for (auto& b : comp.bonds) out.bonds.push_back({b.from + from, b.to + from, b.order, b.stereo});
     out.code += (out.code.empty() ? "" : "-") + comp.code;
     out.fromUser |= comp.fromUser;
   }
@@ -1194,7 +1204,7 @@ inline Component polymerResidue(const Component& comp, bool isTerminal, const st
     out.atoms.push_back(a);
   }
   for (auto& b : comp.bonds)
-    if (renumbered[b.from] >= 0 && renumbered[b.to] >= 0) out.bonds.push_back({renumbered[b.from], renumbered[b.to], b.order});
+    if (renumbered[b.from] >= 0 && renumbered[b.to] >= 0) out.bonds.push_back({renumbered[b.from], renumbered[b.to], b.order, b.stereo});
   return out;
 }
 
