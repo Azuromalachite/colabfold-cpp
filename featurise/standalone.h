@@ -249,7 +249,8 @@ inline const std::set<std::string>& featuriserFlags(const std::string& port) {
   static const std::map<std::string, std::set<std::string>> s = {
       {"af3", {"a3m", "affinity", "affinity-binder", "affinity-coords", "annotated-topology", "atomize", "ccd", "contacts",
                "contacts-top", "cyclic-chains", "family", "job", "kinds", "ligands", "max-msa", "mfold", "mfold-ensemble",
-               "mfold-out", "mfold-weights", "modify", "no-span-chains", "no-weights", "pair-by", "paired-a3m", "search",
+               "mfold-out", "mfold-weights", "modify", "no-span-chains", "no-weights", "pair-by", "paired-a3m",
+                 "physical-guidance", "search",
                "search-templates", "searched", "seed", "sequence", "smiles", "template", "template-search-chains",
                "template-slots", "wide-tokens"}},
       {"af2", {"a3m", "annotated-topology", "defaults", "job", "max-extra", "max-msa", "msa-mask", "pair-by", "paired-a3m",
