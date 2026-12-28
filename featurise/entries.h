@@ -427,6 +427,7 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   if (!b.stereoIndex.empty()) {
     e.t(p + "stereoIndex", b.stereoIndex); e.t(p + "stereoOrient", b.stereoOrient);
   }
+  if (!b.vdwRadius.empty()) e.t(p + "vdwRadius", b.vdwRadius);
 #endif
   if (!b.contactState.empty()) e.t(p + "contactState", b.contactState);
   if (!b.tokenDistanceRestraint.empty()) {
@@ -534,6 +535,7 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   if (!b.stereoIndex.empty()) {
     e.t(p + "stereoIndex", std::move(b.stereoIndex)); e.t(p + "stereoOrient", std::move(b.stereoOrient));
   }
+  if (!b.vdwRadius.empty()) e.t(p + "vdwRadius", std::move(b.vdwRadius));
 #endif
   if (!b.contactState.empty()) e.t(p + "contactState", std::move(b.contactState));
   if (!b.tokenDistanceRestraint.empty()) {

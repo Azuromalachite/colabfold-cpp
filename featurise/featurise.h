@@ -186,6 +186,9 @@ struct Batch {
   // the stereo double bonds boltz2's and protenix2's StereoBondPotential holds cis or trans:
   // four dense slots a bond, and 1 where the reference is trans (af3_export.h stereoGuidance)
   std::vector<float> stereoIndex, stereoOrient;
+  // each dense slot's van der Waals radius, for boltz2's and protenix2's steric terms
+  // (af3_export.h vdwGuidance); 0 where the slot holds no atom. Empty unless guidance is asked for.
+  std::vector<float> vdwRadius;
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;
   std::vector<int> residueOfToken; std::vector<float> chainOfResidue;
