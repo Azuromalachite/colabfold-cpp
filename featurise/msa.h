@@ -4123,7 +4123,8 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
       if (ranges.empty() || chain != last) ranges.push_back({c, c});
       ranges.back().to = c + 1; last = chain;
     }
-    const int nPaired = std::min(paired.a.depth, maxPaired);   // (its own query, row 0, included: create_paired's truncate)
+    // Only a block with paired hits contributes its query below the batch's own query.
+    const int nPaired = paired.a.depth > 1 ? std::min(paired.a.depth, maxPaired) : 0;
     MsaRows out;
     const detail::FlatA3m& query = unpaired.ok ? unpaired.a : paired.a;   // (its row: the exporter's own query row 0, above these)
     const int L = paired.a.length;
@@ -4538,7 +4539,8 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
       if (ranges.empty() || chain != last) ranges.push_back({c, c});
       ranges.back().to = c + 1; last = chain;
     }
-    const int nPaired = std::min(paired.a.depth, maxPaired);
+    // Only a block with paired hits contributes its query below the batch's own query.
+    const int nPaired = paired.a.depth > 1 ? std::min(paired.a.depth, maxPaired) : 0;
     FlatMsaRows out;
     const detail::FlatA3m& query = unpaired.ok ? unpaired.a : paired.a;
     const int L = paired.a.length;

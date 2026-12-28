@@ -157,6 +157,7 @@ inline Template ccdTemplate(const std::string& text, const std::string& code, bo
     }
     xyz.push_back(p);
   }
+  if (xyz.empty()) throw std::runtime_error(code + ": component has no heavy atoms");
   double mean[3];
   for (int a = 0; a < 3; ++a) {
     double s = 0;
@@ -228,7 +229,7 @@ inline std::map<std::string, std::string> parseUserCcdBlocks(const std::string& 
   std::map<std::string, std::string> out;
   for (auto& block : splitCifDataBlocks(text)) {
     std::string code = upper(stripQuotes(cifValue(block, "_chem_comp.id")));
-    if (!code.empty()) out[code] = std::move(block);
+    if (!code.empty() && code != "?" && code != ".") out[code] = std::move(block);
   }
   return out;
 }

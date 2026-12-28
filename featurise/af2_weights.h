@@ -39,7 +39,9 @@ struct Af2Tensor { std::string module, param; std::vector<long long> shape; std:
 
 inline std::vector<long long> rowMajor(const std::vector<long long>& shape) {
   std::vector<long long> s(shape.size(), 1);
-  for (int k = (int)shape.size() - 2; k >= 0; --k) s[k] = s[k + 1] * shape[k + 1];
+  for (size_t k = 0; k < shape.size(); ++k)
+    if (shape[k] < 0) throw std::runtime_error("negative dimension in rowMajor");
+  for (int k = (int)shape.size() - 2; k >= 0; --k) s[k] = mulChecked(s[k + 1], shape[k + 1], "rowMajor");
   return s;
 }
 
@@ -113,6 +115,8 @@ inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves,
       size_t cut = fused.rfind('/');
       t.module = "w/" + fused.substr(0, cut); t.param = fused.substr(cut + 1);
       auto half = shapes.dims(L.tensor);
+      if (half.back() < 0 || half.back() > LLONG_MAX / 2)
+        throw std::runtime_error(L.tensor + ": invalid half projection width");
       t.shape = half; t.shape.back() *= 2;
       for (int side = 0; side < 2; ++side) {
         Af2Part p;
@@ -126,9 +130,18 @@ inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves,
     if (L.path.find("invariant_point_attention/") != std::string::npos && ipa.count("q_point_local/bias")) {
       std::string leaf = L.path.substr(L.path.rfind("invariant_point_attention/") + 26);
       std::string base = PREFIX.at("structureModule") + L.path.substr(0, L.path.rfind("invariant_point_attention/") + 26);
+      for (const char* req : {"trainable_point_weights", "kv_point_local/bias", "q_scalar/bias", "q_scalar/weights"}) {
+        if (!ipa.count(req)) throw std::runtime_error(std::string("missing IPA tensor: ") + req);
+      }
       long long H = shapes.dims(ipa.at("trainable_point_weights"))[0];
-      long long Pq = shapes.size(ipa.at("q_point_local/bias")) / (3 * H), Pkv = shapes.size(ipa.at("kv_point_local/bias")) / (3 * H);
-      long long S = shapes.size(ipa.at("q_scalar/bias")) / H, C = shapes.dims(ipa.at("q_scalar/weights"))[0];
+      if (H <= 0 || H > LLONG_MAX / 3) throw std::runtime_error("invalid IPA head count H=" + std::to_string(H));
+      long long qPointSize = shapes.size(ipa.at("q_point_local/bias"));
+      long long kvPointSize = shapes.size(ipa.at("kv_point_local/bias"));
+      long long qScalarSize = shapes.size(ipa.at("q_scalar/bias"));
+      long long Pq = qPointSize / (3 * H), Pkv = kvPointSize / (3 * H);
+      long long S = qScalarSize / H, C = shapes.dims(ipa.at("q_scalar/weights"))[0];
+      if (Pq < 0 || Pkv < Pq || S < 0 || C < 0)
+        throw std::runtime_error("invalid IPA tensor dimensions");
       // (`dims` the view's axes; the tensor's own shape folds a point projection's last two, [3, points], into one)
       auto view = [&](const std::string& name, std::vector<long long> dims, long long off, std::vector<long long> srcStride) {
         Af2Tensor t;
@@ -147,27 +160,30 @@ inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves,
         t.module = k.substr(0, cut); t.param = k.substr(cut + 1); t.shape = shape; t.zeros = true;
         out.push_back(t);
       };
+      long long hPkv = mulChecked(H, Pkv, "IPA"), hPq = mulChecked(H, Pq, "IPA");
+      long long h3Pkv = mulChecked(3, hPkv, "IPA"), h3Pq = mulChecked(3, hPq, "IPA");
+      long long hS = mulChecked(H, S, "IPA"), twoS = mulChecked(2, S, "IPA"), twoHS = mulChecked(2, hS, "IPA");
       if (leaf == "kv_point_local/bias") {
-        view("k_point_projection/point_projection/bias", {H, 3, Pq}, 0, {Pkv, H * Pkv, 1});
-        view("v_point_projection/point_projection/bias", {H, 3, Pkv - Pq}, Pq, {Pkv, H * Pkv, 1});
+        view("k_point_projection/point_projection/bias", {H, 3, Pq}, 0, {Pkv, hPkv, 1});
+        view("v_point_projection/point_projection/bias", {H, 3, Pkv - Pq}, Pq, {Pkv, hPkv, 1});
       } else if (leaf == "kv_point_local/weights") {
-        view("k_point_projection/point_projection/weights", {C, H, 3, Pq}, 0, {3 * H * Pkv, Pkv, H * Pkv, 1});
-        view("v_point_projection/point_projection/weights", {C, H, 3, Pkv - Pq}, Pq, {3 * H * Pkv, Pkv, H * Pkv, 1});
+        view("k_point_projection/point_projection/weights", {C, H, 3, Pq}, 0, {h3Pkv, Pkv, hPkv, 1});
+        view("v_point_projection/point_projection/weights", {C, H, 3, Pkv - Pq}, Pq, {h3Pkv, Pkv, hPkv, 1});
       } else if (leaf == "q_point_local/bias") {
-        view("q_point_projection/point_projection/bias", {H, 3, Pq}, 0, {Pq, H * Pq, 1});
+        view("q_point_projection/point_projection/bias", {H, 3, Pq}, 0, {Pq, hPq, 1});
       } else if (leaf == "q_point_local/weights") {
-        view("q_point_projection/point_projection/weights", {C, H, 3, Pq}, 0, {3 * H * Pq, Pq, H * Pq, 1});
+        view("q_point_projection/point_projection/weights", {C, H, 3, Pq}, 0, {h3Pq, Pq, hPq, 1});
       } else if (leaf == "kv_scalar/bias") {
         if (multimer) { zeros("k_scalar_projection/bias", {H, S}); zeros("v_scalar_projection/bias", {H, S}); }
-        else { view("k_scalar_projection/bias", {H, S}, 0, {2 * S, 1}); view("v_scalar_projection/bias", {H, S}, S, {2 * S, 1}); }
+        else { view("k_scalar_projection/bias", {H, S}, 0, {twoS, 1}); view("v_scalar_projection/bias", {H, S}, S, {twoS, 1}); }
       } else if (leaf == "kv_scalar/weights") {
-        view("k_scalar_projection/weights", {C, H, S}, 0, {2 * H * S, 2 * S, 1});
-        view("v_scalar_projection/weights", {C, H, S}, S, {2 * H * S, 2 * S, 1});
+        view("k_scalar_projection/weights", {C, H, S}, 0, {twoHS, twoS, 1});
+        view("v_scalar_projection/weights", {C, H, S}, S, {twoHS, twoS, 1});
       } else if (leaf == "q_scalar/bias") {
         if (multimer) zeros("q_scalar_projection/bias", {H, S});
         else view("q_scalar_projection/bias", {H, S}, 0, {S, 1});
       } else if (leaf == "q_scalar/weights") {
-        view("q_scalar_projection/weights", {C, H, S}, 0, {H * S, S, 1});
+        view("q_scalar_projection/weights", {C, H, S}, 0, {hS, S, 1});
       } else {
         out.push_back(identity("w/" + key, L.tensor));
       }
@@ -177,6 +193,8 @@ inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves,
     if (L.section == "embedding" && (path == "left_single/weights" || path == "right_single/weights" || path == "preprocess_1d/weights")
         && shapes.dims(L.tensor)[0] == 22) {
       Af2Tensor t = identity("w/" + key, L.tensor);
+      if (t.shape.size() < 2)
+        throw std::runtime_error(L.tensor + " has rank " + std::to_string(t.shape.size()) + "; expected at least 2");
       long long width = t.shape[1];
       t.shape[0] = 21;
       t.parts[0].dims = t.shape; t.parts[0].off = width;
@@ -205,6 +223,8 @@ inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves,
       if (L.section == "structureModule" && L.path.find("invariant_point_attention/q_scalar_projection/") != std::string::npos)
         base = "w/" + PREFIX.at("structureModule") + L.path.substr(0, L.path.rfind("invariant_point_attention/") + 26);
     auto d = shapes.dims(ipa.at("q_scalar_projection/weights"));            // [C, H, S]
+    if (d.size() < 3)
+      throw std::runtime_error("q_scalar_projection/weights has rank " + std::to_string(d.size()) + "; expected at least 3");
     for (const char* proj : {"q_scalar_projection", "k_scalar_projection", "v_scalar_projection"}) {
       if (ipa.count(std::string(proj) + "/bias")) continue;
       Af2Tensor t;
@@ -221,7 +241,7 @@ inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves,
   for (auto& t : out) {
     std::string key = t.module + "/" + t.param;
     long long n = 1;
-    for (long long d : t.shape) n *= d;
+    for (long long d : t.shape) n = mulChecked(n, d, key);
     if (t.zeros) lines.push_back("z " + key + " " + std::to_string(n));
     for (auto& p : t.parts)
       lines.push_back("p " + key + " " + std::to_string(n) + " v " + std::to_string(p.dims.size()) + " " + join(p.dims) + " " + std::to_string(p.dst) + " "

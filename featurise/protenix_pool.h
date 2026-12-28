@@ -930,7 +930,7 @@ struct PxChain { std::string sequence, kind, paired, unpaired; };
 // False, the batch untouched, when `chains` is empty or (non-nucleo) when no protein or RNA chain has an alignment
 inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool nucleo = false,
                              const std::function<int*(size_t)>& allocPacked = {},
-                             bool dnaUnknownTo31 = false) {
+                             bool dnaUnknownTo31 = false, bool queryOnce = false) {
   const int T = b.tokens, C = (int)chains.size();
   if (C == 0) return false;
   std::vector<detail::PxRawMsa> parsedU(C), parsedP(C);
@@ -1895,9 +1895,43 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
   if (totalCells >= (size_t)256 * 1024 && R >= 64) detail::parallelFor((size_t)R, 128, scatterRows);
   else scatterRows(0, (size_t)R, 0);
 
-  b.sequences = R;
+  int outRows = R;
+  if (queryOnce && R > 1) {
+    bool self = true;
+    if (usePrepack) {
+      for (int r = 1; r < R && self; ++r) {
+        const int* row = pkDst + (size_t)r * (size_t)T;
+        for (int t = 0; t < T; ++t) {
+          if (b.seqMask[t] > 0 && (row[t] & 0xFF) != (pkDst[t] & 0xFF)) { self = false; break; }
+        }
+      }
+    } else {
+      for (int r = 1; r < R && self; ++r) {
+        for (int t = 0; t < T; ++t) {
+          if (b.seqMask[t] > 0 && msa[(size_t)r * (size_t)T + (size_t)t] != msa[(size_t)t]) { self = false; break; }
+        }
+      }
+    }
+    if (self) outRows = 1;
+  }
+  if (outRows != R) {
+    if (usePrepack) {
+      if (T > 0) {
+        std::vector<int> row0(pkDst, pkDst + (size_t)T);
+        if (!(pkDst = allocPacked((size_t)T))) throw std::runtime_error("no room for the packed alignment");
+        std::memcpy(pkDst, row0.data(), (size_t)T * sizeof(int));
+      } else {
+        (void)allocPacked(0);
+      }
+    } else {
+      msa.resize((size_t)outRows * (size_t)T);
+      del.resize((size_t)outRows * (size_t)T);
+      b.msaMask.resize((size_t)outRows * (size_t)T);
+    }
+  }
+  b.sequences = outRows;
   if (!usePrepack) { b.msa = std::move(msa); b.deletionMatrix = std::move(del); }
-  b.pairedRows = maxP;
+  b.pairedRows = std::min(maxP, outRows);
   for (int t = 0; t < T; ++t) {
     const int c = chainOf[t], k = colOf[t];
     if (c < 0 || k < 0 || k >= info[srcChain[c]].upCols || !readsMsa(c)) continue;

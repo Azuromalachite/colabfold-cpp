@@ -11,6 +11,7 @@
 // `z <name> <length>`, `p <name> <length> o|x ...` (ones; a scale folded into a projection) and `c <name> <values>`.
 // Only names and shapes are read here, from an af3-any-model blob (LocalFold bundles are no longer read: weights_dir.h).
 #pragma once
+#include <climits>
 #include <functional>
 #include <map>
 #include <set>
@@ -22,6 +23,12 @@
 #include "tables.h"
 
 namespace lf::weights {
+
+inline long long mulChecked(long long a, long long b, const std::string& ctx) {
+  if (a < 0 || b < 0) throw std::runtime_error("negative dimension in " + ctx);
+  if (a > 0 && b > LLONG_MAX / a) throw std::runtime_error("shape size overflow in " + ctx);
+  return a * b;
+}
 
 // a family's (or a variant's) conventions, read by name (dialect.h dialectRows: dialects.inc and variants.h)
 struct Dialect {
@@ -41,11 +48,17 @@ struct Shapes {
     if (it == shape.end() || it->second.empty()) throw std::runtime_error("no shape for " + n + "; a width cannot be derived from it");
     return it->second;
   }
+  long long dim(const std::string& n, size_t axis) const {
+    const auto& d = dims(n);
+    if (axis >= d.size())
+      throw std::runtime_error(n + " has rank " + std::to_string(d.size()) + "; cannot read axis " + std::to_string(axis));
+    return d[axis];
+  }
   long long size(const std::string& n) const {           // (a scalar's shape is empty: one element)
     auto it = shape.find(n);
     if (it == shape.end()) throw std::runtime_error("this bundle has no " + n);
     long long s = 1;
-    for (long long d : it->second) s *= d;
+    for (long long d : it->second) s = mulChecked(s, d, n);
     return s;
   }
   // a matrix with two rows (or, for OpenDDE's role embedding, two columns) appended from a second record: the DNA
@@ -80,11 +93,15 @@ struct Walk {
   }
   void stacked(const std::string& p, const std::string& src, long long index, int dims = 1) {   // stacked(store, src, index)
     const auto& shape = S.dims(src);
-    long long count = dims == 2 ? shape[0] * shape[1] : shape[0];
+    if (dims < 1 || shape.size() < (size_t)dims)
+      throw std::runtime_error(src + " has rank " + std::to_string(shape.size()) + "; expected at least " + std::to_string(dims));
+    if (index < 0) throw std::runtime_error(src + ": negative block index " + std::to_string(index));
+    long long count = dims == 2 ? mulChecked(shape[0], shape[1], src) : shape[0];
     if (index >= count) throw std::runtime_error(src + " has " + std::to_string(count) + " blocks; asked for " + std::to_string(index));
     long long stride = 1;
-    for (size_t k = dims; k < shape.size(); ++k) stride *= shape[k];
-    lines.push_back("b " + p + " " + src + " " + std::to_string(index * stride) + " " + std::to_string(stride));
+    for (size_t k = (size_t)dims; k < shape.size(); ++k) stride = mulChecked(stride, shape[k], src);
+    long long off = mulChecked(index, stride, src);
+    lines.push_back("b " + p + " " + src + " " + std::to_string(off) + " " + std::to_string(stride));
   }
   void stackedIfPresent(const std::string& p, const std::string& src, long long index, int dims = 1) {
     if (S.has(src)) stacked(p, src, index, dims);
@@ -155,6 +172,7 @@ inline void pairTrack(Walk& w, const std::string& p, const std::string& root, lo
   // (a PairMixer block has no triangle attention: no pairAttention weights, and the block runs without it)
   const bool attention = w.S.has(root + "/pair_attention1/q_projection/weights");
   const auto q = attention ? w.S.dims(root + "/pair_attention1/q_projection/weights") : std::vector<long long>{};
+  if (attention && q.size() < 3) throw std::runtime_error(root + "/pair_attention1/q_projection/weights has rank < 3");
   for (std::string which : {"1", "2"}) {
     if (!attention) break;
     long long gridHeads = q[1], gridDimension = q[2];
@@ -184,6 +202,8 @@ inline void embedderWeights(Walk& w, const std::string& p) {
   const auto& rel = w.S.dims(EVO + "/~_relative_encoding/position_activations/weights");
   const auto& single = w.S.dims(EVO + "/single_activations/weights");
   const auto& tf = w.S.dims(EVO + "/extra_msa_target_feat/weights");
+  if (rel.size() < 2 || single.size() < 2 || tf.size() < 2)
+    throw std::runtime_error("embedder weight has rank < 2");
   w.num(p + ".pairChannels", rel[1]); w.num(p + ".singleChannels", single[1]); w.num(p + ".msaChannels", tf[1]);
   w.num(p + ".targetFeatWidth", tf[0]); w.num(p + ".relativeWidth", rel[0]);
   T(".leftSingle", "left_single/weights"); T(".rightSingle", "right_single/weights");
@@ -262,8 +282,9 @@ inline void msaBlockWeights(Walk& w, const std::string& p, long long index) {
   auto at = [&](const std::string& path, const std::string& leaf) { w.stacked(p + path, MSA_STACK + "/" + leaf, index); };
   auto has = [&](const std::string& leaf) { return w.S.has(MSA_STACK + "/" + leaf); };
   const auto& v = w.S.dims(MSA_STACK + "/msa_attention1/v_projection/weights");
-  long long outerChannels = w.S.dims(MSA_STACK + "/outer_product_mean/left_projection/weights")[2];
-  w.num(p + ".pairChannels", w.S.dims(MSA_STACK + "/msa_attention1/pair_logits/weights")[1]);
+  if (v.size() < 4) throw std::runtime_error(MSA_STACK + "/msa_attention1/v_projection/weights has rank < 4");
+  long long outerChannels = w.S.dim(MSA_STACK + "/outer_product_mean/left_projection/weights", 2);
+  w.num(p + ".pairChannels", w.S.dim(MSA_STACK + "/msa_attention1/pair_logits/weights", 1));
   w.num(p + ".msaChannels", v[1]);
   pairTrack(w, p, MSA_STACK, index);
   std::string o = ".outerProductMean.";
@@ -279,7 +300,9 @@ inline void msaBlockWeights(Walk& w, const std::string& p, long long index) {
   if (has("outer_product_mean/product_norm/scale")) {
     at(o + "productNormScale", "outer_product_mean/product_norm/scale");
     at(o + "productNormOffset", "outer_product_mean/product_norm/offset");
-    w.num(p + o + "groups", (double)(outerChannels * outerChannels) / w.S.dims(MSA_STACK + "/outer_product_mean/product_norm/scale")[1]);
+    const long long prodNorm = w.S.dim(MSA_STACK + "/outer_product_mean/product_norm/scale", 1);
+    if (prodNorm <= 0) throw std::runtime_error("invalid outer_product_mean product_norm width");
+    w.num(p + o + "groups", (double)mulChecked(outerChannels, outerChannels, "outerChannels") / prodNorm);
   }
   std::string a = ".msaAttention1.";
   w.num(p + a + "heads", v[2]); w.num(p + a + "dimension", v[3]);
@@ -296,7 +319,8 @@ inline void msaBlockWeights(Walk& w, const std::string& p, long long index) {
 inline void pairformerBlockWeights(Walk& w, const std::string& p, long long index, const std::string& root) {
   auto at = [&](const std::string& path, const std::string& leaf) { w.stacked(p + path, root + "/" + leaf, index); };
   const auto& q = w.S.dims(root + "/single_attention_q_projection/weights");
-  long long pairChannels = w.S.dims(root + "/single_pair_logits_norm/scale")[1];
+  if (q.size() < 4) throw std::runtime_error(root + "/single_attention_q_projection/weights has rank < 4");
+  long long pairChannels = w.S.dim(root + "/single_pair_logits_norm/scale", 1);
   w.num(p + ".pairChannels", pairChannels); w.num(p + ".singleChannels", q[1]);
   pairTrack(w, p, root, index);
   at(".singlePairLogitsNormScale", "single_pair_logits_norm/scale");
@@ -411,6 +435,7 @@ inline void distogramWeights(Walk& w, const std::string& p, const Dialect& d) {
     throw std::runtime_error(std::string("this bundle ") + (present ? "carries" : "does not carry") + " " + biasName + ", and its dialect says "
                              + d.value("distogramBias") + "; one of the two is wrong and the fold would be silently different either way");
   bool mlp = d.is("mlpDistogram");
+  if (shape.size() < 2) throw std::runtime_error(name + " has rank < 2");
   w.whole(p + ".halfLogits", name);
   w.num(p + ".pairChannels", mlp ? w.S.dims("diffuser/distogram_head/hidden/weights")[0] : shape[0]);
   w.num(p + ".bins", shape[1]);
@@ -457,6 +482,7 @@ inline void confidenceWeights(Walk& w, const std::string& p) {
   auto has = [&](const std::string& name) { return w.S.has(CONFIDENCE + "/" + name); };
   bool reembedScope = has("~_boltz2_reembed/left_target_feat_project/weights");
   const auto& tf = w.S.dims(CONFIDENCE + (reembedScope ? "/~_boltz2_reembed/left_target_feat_project/weights" : "/~_embed_features/left_target_feat_project/weights"));
+  if (tf.size() < 2) throw std::runtime_error("confidence left_target_feat_project/weights has rank < 2");
   long long singleChannels = w.S.dims(CONFIDENCE + (reembedScope ? "/~_boltz2_reembed/s_norm/scale" : "/plddt_logits_ln/scale"))[0];
   long long stackBlocks = w.S.dims(CONFIDENCE_STACK + "/single_attention_q_projection/bias")[0];
   w.num(p + ".pairChannels", tf[1]); w.num(p + ".singleChannels", singleChannels); w.num(p + ".targetFeatWidth", tf[0]);
@@ -518,8 +544,9 @@ inline void confidenceWeights(Walk& w, const std::string& p) {
 inline void structuralExpanderWeights(Walk& w, const std::string& p) {
   const std::string E = STRUCTURAL_EXPANDER + "/";
   const auto& role = w.S.dims(E + "single_input_role_embedding");
+  if (role.size() < 2) throw std::runtime_error(E + "single_input_role_embedding has rank < 2");
   w.num(p + ".roles", role[0]); w.num(p + ".singleInputChannels", role[1]);
-  w.num(p + ".singleChannels", w.S.dims(E + "single_role_embedding")[1]); w.num(p + ".pairChannels", w.S.dims(E + "same_parent_embedding")[1]);
+  w.num(p + ".singleChannels", w.S.dim(E + "single_role_embedding", 1)); w.num(p + ".pairChannels", w.S.dim(E + "same_parent_embedding", 1));
   for (auto& [path, name] : std::vector<std::pair<std::string, std::string>>{
          {"singleInputRoleEmbedding", "single_input_role_embedding"}, {"singleRoleEmbedding", "single_role_embedding"},
          {"singleSplitNormScale", "single_split_norm/scale"}, {"singleSplitNormOffset", "single_split_norm/offset"},
@@ -536,11 +563,12 @@ inline void openddeConfidenceWeights(Walk& w, const std::string& p) {
   const std::string C = CONFIDENCE + "/";
   const auto& dd = w.S.dims(C + "linear_no_bias_d/weights");
   const auto& pl = w.S.dims(C + "plddt_weight");
+  if (dd.size() < 2 || pl.size() < 3) throw std::runtime_error("opendde confidence weight has insufficient rank");
   w.num(p + ".pairChannels", dd[1]); w.num(p + ".singleChannels", pl[1]);
-  w.num(p + ".singleInputChannels", w.S.dims(C + "linear_no_bias_s1/weights")[0]);
-  w.num(p + ".distanceBins", dd[0]); w.num(p + ".paeBins", w.S.dims(C + "linear_no_bias_pae/weights")[1]);
-  w.num(p + ".pdeBins", w.S.dims(C + "linear_no_bias_pde/weights")[1]); w.num(p + ".plddtBins", pl[2]);
-  w.num(p + ".resolvedBins", w.S.dims(C + "resolved_weight")[2]); w.num(p + ".denseSlots", pl[0]);
+  w.num(p + ".singleInputChannels", w.S.dim(C + "linear_no_bias_s1/weights", 0));
+  w.num(p + ".distanceBins", dd[0]); w.num(p + ".paeBins", w.S.dim(C + "linear_no_bias_pae/weights", 1));
+  w.num(p + ".pdeBins", w.S.dim(C + "linear_no_bias_pde/weights", 1)); w.num(p + ".plddtBins", pl[2]);
+  w.num(p + ".resolvedBins", w.S.dim(C + "resolved_weight", 2)); w.num(p + ".denseSlots", pl[0]);
   for (auto& [path, name] : std::vector<std::pair<std::string, std::string>>{
          {"inputStrunkLnScale", "input_strunk_ln/scale"}, {"inputStrunkLnOffset", "input_strunk_ln/offset"},
          {"s1", "linear_no_bias_s1/weights"}, {"s2", "linear_no_bias_s2/weights"}, {"distance", "linear_no_bias_d/weights"},
@@ -562,7 +590,12 @@ inline std::string txStackFor(bool perBlock) { std::string n = stackName(perBloc
 struct PairNorm { bool perBlock; std::string scaleName, projName; long long C = 0, H = 0, blocks = 3; };
 inline PairNorm atomPairNorm(const Walk& w, const std::string& stackRoot, bool perBlock) {
   PairNorm n{perBlock, stackRoot + "/pair_input_layer_norm/scale", stackRoot + "/pair_logits_projection/weights"};
-  if (perBlock) { n.C = w.S.dims(n.scaleName).back(); n.H = w.S.size(n.projName) / w.S.dims(n.projName)[0] / n.C; }
+  if (perBlock) {
+    n.C = w.S.dims(n.scaleName).back();
+    const long long b0 = w.S.dims(n.projName)[0];
+    if (n.C <= 0 || b0 <= 0) throw std::runtime_error("invalid atomPairNorm dimensions");
+    n.H = w.S.size(n.projName) / b0 / n.C;
+  }
   return n;
 }
 inline void pairNormScale0(Walk& w, const std::string& p, const PairNorm& n) {          // scale[0]
@@ -641,11 +674,12 @@ inline void conditioningWeights(Walk& w, const std::string& p, const Dialect& d,
   bool chaiCond = d.is("chaiDiffusionConditioning");
   const auto& pci = w.S.dims(HEAD + "/pair_cond_initial_projection/weights");
   const auto& sa = w.S.dims("diffuser/evoformer/single_activations/weights");
+  if (pci.size() < 2 || sa.size() < 2) throw std::runtime_error("conditioning weight has rank < 2");
   w.num(p + ".pairChannels", pci[1]);
-  w.num(p + ".seqChannels", w.S.dims(HEAD + "/single_cond_initial_projection/weights")[1]);
+  w.num(p + ".seqChannels", w.S.dim(HEAD + "/single_cond_initial_projection/weights", 1));
   w.num(p + ".trunkSingleChannels", sa[1]); w.num(p + ".targetFeatWidth", sa[0]); w.num(p + ".relativeWidth", 139);
-  w.num(p + ".trunkPairChannels", chaiCond ? pci[0] / 2.0 : splitPair ? (double)w.S.dims(HEAD + "/z_trunk_projection/weights")[0]
-                                  : projectedRelpos ? (double)(pci[0] - w.S.dims(HEAD + "/relpe_projection/weights")[1]) : (double)(pci[0] - 139));
+  w.num(p + ".trunkPairChannels", chaiCond ? pci[0] / 2.0 : splitPair ? (double)w.S.dim(HEAD + "/z_trunk_projection/weights", 0)
+                                  : projectedRelpos ? (double)(pci[0] - w.S.dim(HEAD + "/relpe_projection/weights", 1)) : (double)(pci[0] - 139));
   T(".pairCondInitialNormScale", "pair_cond_initial_norm/scale"); O(".pairCondInitialNormOffset", "pair_cond_initial_norm/offset");
   T(".pairCondInitialProjection", "pair_cond_initial_projection/weights");
   if (splitPair) {
@@ -688,6 +722,8 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   PairNorm enc = atomPairNorm(w, ENCODER + atomStack, atomPerBlock), dec = atomPairNorm(w, DECODER + atomStack, atomPerBlock);
   std::string projectionName = perBlockPair ? TX + "/" + sn + "/" + sn + "/pair_logits_projection/weights" : TX + "/" + sn + "/pair_logits_projection/weights";
   const auto& projShape = w.S.dims(projectionName);
+  if (projShape.size() < (size_t)(perBlockPair ? 4 : 2) || projShape[0] <= 0)
+    throw std::runtime_error(projectionName + " has invalid shape for diffusion pair projection");
   long long superBlocks = projShape[0], projectionStride = w.S.size(projectionName) / superBlocks;
   bool chai = d.is("chaiAtomStack");
   std::string tx = txStackFor(perBlockPair);
@@ -695,10 +731,12 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   const auto& q = w.S.dims(tx + "q_projection/weights");
   if (q.size() != 5) throw std::runtime_error("the token transformer's q_projection is rank " + std::to_string(q.size()) + ", not 5");
   long long channels = q[2], heads = q[3], dimension = q[4];
-  if (heads * dimension != channels) throw std::runtime_error("the token transformer's heads do not make its channels");
+  if (channels <= 0 || heads <= 0 || dimension <= 0 || mulChecked(heads, dimension, "q_projection") != channels)
+    throw std::runtime_error("the token transformer's heads do not make its channels");
   long long hidden = w.S.dims(tx + "ffw_transition1/weights").back();
-  if (hidden % (channels * 2) != 0) throw std::runtime_error("the token transformer's transition hidden is not a whole SwiGLU factor");
-  long long seqChannels = w.S.dims(HEAD + "/single_cond_initial_projection/weights")[1];
+  long long twoChannels = mulChecked(channels, 2, "q_projection");
+  if (hidden % twoChannels != 0) throw std::runtime_error("the token transformer's transition hidden is not a whole SwiGLU factor");
+  long long seqChannels = w.S.dim(HEAD + "/single_cond_initial_projection/weights", 1);
   w.num(p + ".seqChannels", seqChannels); w.num(p + ".perTokenChannels", 768);
   if (!chai) T(".singleCondEmbeddingNormScale", "single_cond_embedding_norm/scale");
   O(".singleCondEmbeddingNormOffset", "single_cond_embedding_norm/offset");
@@ -709,22 +747,24 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   w.num(t + ".channels", channels); w.num(t + ".heads", heads); w.num(t + ".dimension", dimension);
   w.num(t + ".blocksPerSuperBlock", q[1]); w.num(t + ".transitionFactor", (double)hidden / (channels * 2));
   w.num(t + ".condChannels", seqChannels);
-  w.num(t + ".pairChannels", perBlockPair ? w.S.dims(TX + "/" + sn + "/" + sn + "/pair_logits_projection/weights")[2]
-                                          : w.S.dims(TX + "/" + sn + "/pair_logits_projection/weights")[1]);
+  w.num(t + ".pairChannels", perBlockPair ? w.S.dim(TX + "/" + sn + "/" + sn + "/pair_logits_projection/weights", 2)
+                                          : w.S.dim(TX + "/" + sn + "/pair_logits_projection/weights", 1));
   w.flag(t + ".pairNormPerBlock", perBlockPair);
   w.flag(t + ".noResidual", d.is("diffusionNoResidual"));
   w.flag(t + ".chaiAdaLn", chai);
   std::string scaleName = TX + "/" + sn + "/" + sn + "/pair_input_layer_norm/scale";
-  long long foldChannels = perBlockPair ? w.S.dims(scaleName)[2] : 0;
+  long long foldChannels = perBlockPair ? w.S.dim(scaleName, 2) : 0;
   if (perBlockPair) w.ones(t + ".pairInputLayerNormScale", foldChannels);
   else w.whole(t + ".pairInputLayerNormScale", TX + "/pair_input_layer_norm/scale");
   for (long long s = 0; s < superBlocks; ++s) {
     std::string g = t + ".superBlocks." + std::to_string(s);
     if (perBlockPair) {
-      long long B = w.S.dims(scaleName)[1], C = foldChannels, H = projShape[3];
-      w.fold3(g + ".pairLogitsProjection", C, B, H, scaleName, s * B * C, projectionName, s * B * C * H);
+      long long B = w.S.dim(scaleName, 1), C = foldChannels, H = projShape[3];
+      long long bc = mulChecked(B, C, scaleName);
+      long long bch = mulChecked(bc, H, projectionName);
+      w.fold3(g + ".pairLogitsProjection", C, B, H, scaleName, mulChecked(s, bc, scaleName), projectionName, mulChecked(s, bch, projectionName));
     } else {
-      w.raw("b " + g + ".pairLogitsProjection " + projectionName + " " + std::to_string(s * projectionStride) + " " + std::to_string(projectionStride));
+      w.raw("b " + g + ".pairLogitsProjection " + projectionName + " " + std::to_string(mulChecked(s, projectionStride, projectionName)) + " " + std::to_string(projectionStride));
     }
     for (int inner = 0; inner < 4; ++inner) {
       std::string bp = g + ".blocks." + std::to_string(inner);
@@ -811,10 +851,10 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
 // pairformer, biased PDE/PAE heads, and pLDDT and resolved PER ATOM off an atom decoder of its own
 inline void hf3ConfidenceWeights(Walk& w, const std::string& p, const Dialect& d) {
   auto T = [&](const std::string& path, const std::string& name) { w.whole(p + path, CONFIDENCE + "/" + name); };
-  const auto& tf = w.S.dims(CONFIDENCE + "/left_target_feat_project/weights");
-  const long long C = tf[1], Cs = w.S.dims(CONFIDENCE + "/hf3_single_ln/scale")[0];
-  long long stackBlocks = w.S.dims(CONFIDENCE_STACK + "/single_attention_q_projection/bias")[0];
-  w.num(p + ".pairChannels", C); w.num(p + ".singleChannels", Cs); w.num(p + ".targetFeatWidth", tf[0] - Cs);
+  const std::string tfName = CONFIDENCE + "/left_target_feat_project/weights";
+  const long long C = w.S.dim(tfName, 1), Cs = w.S.dim(CONFIDENCE + "/hf3_single_ln/scale", 0);
+  long long stackBlocks = w.S.dim(CONFIDENCE_STACK + "/single_attention_q_projection/bias", 0);
+  w.num(p + ".pairChannels", C); w.num(p + ".singleChannels", Cs); w.num(p + ".targetFeatWidth", w.S.dim(tfName, 0) - Cs);
   w.flag(p + ".hf3", true);
   w.num(p + ".maxErrorBin", 32);      // PAE / PDE bin edges linspace(0, 32, 63) (colabfold-jax HELIXFOLD3_SETTINGS)
   for (long long i = 0; i < stackBlocks; ++i) pairformerBlockWeights(w, p + ".blocks." + std::to_string(i), i, CONFIDENCE_STACK);
@@ -835,9 +875,9 @@ inline void hf3ConfidenceWeights(Walk& w, const std::string& p, const Dialect& d
   const std::string R = CONFIDENCE + "/confidence_";
   std::string e = p + ".encoder";
   w.num(e + ".channels", 128); w.num(e + ".pairChannels", 16); w.num(e + ".heads", 4); w.num(e + ".dimension", 32);
-  w.num(e + ".perTokenChannels", w.S.dims(R + "project_atom_features_for_aggr/weights")[1]);
-  w.num(e + ".trunkSingleChannels", w.S.dims(R + "lnorm_trunk_single_cond/scale")[0]);
-  w.num(e + ".trunkPairChannels", w.S.dims(R + "embed_trunk_pair_cond/weights")[0]);
+  w.num(e + ".perTokenChannels", w.S.dim(R + "project_atom_features_for_aggr/weights", 1));
+  w.num(e + ".trunkSingleChannels", w.S.dim(R + "lnorm_trunk_single_cond/scale", 0));
+  w.num(e + ".trunkPairChannels", w.S.dim(R + "embed_trunk_pair_cond/weights", 0));
   auto TE = [&](const std::string& path, const std::string& name) { w.whole(e + path, R + name); };
   TE(".singleToPairCondRow", "single_to_pair_cond_row/weights"); TE(".singleToPairCondCol", "single_to_pair_cond_col/weights");
   TE(".embedPairOffsets", "embed_pair_offsets/weights"); TE(".embedPairDistances", "embed_pair_distances/weights");

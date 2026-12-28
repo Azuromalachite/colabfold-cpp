@@ -31,6 +31,36 @@ int main() {
         "  - {_target_: SymmetricChainCOMPotential, parameters: {buffer: 1.0}}\n");
   }, "nested flow collection");
 
+  // Duplicate keys in flow mappings, non-mapping parameters:, and non-finite/negative sigma_tolerance are refused.
+  expectThrows([] {
+    be2steer::parseSimpleYaml("x: {a: 1, a: 2}\n");
+  }, "given twice");
+  expectThrows([] {
+    be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - _target_: BondLengthPotential\n"
+        "    sigma_tolerance: 1.0\n"
+        "    parameters: 123\n"));
+  }, "parameters must be a mapping");
+  expectThrows([] {
+    be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - _target_: BondLengthPotential\n"
+        "    sigma_tolerance: -.inf\n"));
+  }, "sigma_tolerance");
+  expectThrows([] {
+    be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - _target_: BondLengthPotential\n"
+        "    sigma_tolerance: -0.5\n"));
+  }, "sigma_tolerance");
+  // Trailing comma in flow list/mapping does not append a phantom null.
+  {
+    const auto trailing = be2steer::parseSimpleYaml("a: [1, 2,]\nb: {x: 1,}\n");
+    assert(trailing.get("a")->a.size() == 2);
+    assert(trailing.get("b")->o.size() == 1);
+  }
+
   // 2. PiecewiseStepFunction validates values.size() == thresholds.size() + 1 at parse time.
   expectThrows([] {
     be2steer::potentialSpecs(be2steer::parseSimpleYaml(

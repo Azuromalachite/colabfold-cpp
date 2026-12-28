@@ -228,7 +228,7 @@ inline std::vector<std::string> userCcdCodes(const std::string& text) {
   std::vector<std::string> out;
   for (const auto& block : splitCifDataBlocks(text)) {
     std::string code = upper(stripQuotes(cifValue(block, "_chem_comp.id")));
-    if (!code.empty()) out.push_back(code);
+    if (!code.empty() && code != "?" && code != ".") out.push_back(code);
   }
   return out;
 }
@@ -274,7 +274,7 @@ inline std::optional<std::string> modificationProblem(const Modification& m, con
   if (code.empty()) return "Choose a modification";
   if (!ccdShaped(code) && std::find(userCodes.begin(), userCodes.end(), code) == userCodes.end())
     return "A CCD code is 1-5 letters or digits, like SEP or PTR, or a defined userCCD component";
-  if (!jsIsInteger(m.position) || m.position < 1) return "A position is a whole number, counting from 1";
+  if (!jsIsInteger(m.position) || m.position < 1 || m.position > INT32_MAX) return "A position is a whole number, counting from 1";
   if (m.position > (double)sequence.size())
     return "Position " + jsNumber(m.position) + " is past the end of a " + std::to_string(sequence.size()) + "-residue sequence";
   char parent = sequence[(size_t)m.position - 1];
@@ -285,6 +285,8 @@ inline std::optional<std::string> modificationProblem(const Modification& m, con
 }
 // a SMILES ligand's heavy-atom count, or a refusal in the parser's words (set by the SMILES module)
 inline int SMILES_ATOM_COUNT(const std::string& smiles) { return (int)chem::parseSmiles(smiles).atoms.size(); }
+inline constexpr int MAX_ENTITY_COPIES = 10000;
+
 inline std::optional<std::string> entityProblem(const Entity& e) {
   static const std::vector<std::string> types = {"protein", "dna", "rna", "ligand", "smiles", "bond", "crosslink",
                                                   "pocket", "contact"};
@@ -322,7 +324,7 @@ inline std::optional<std::string> entityProblem(const Entity& e) {
     return std::nullopt;
   }
   if (!jsIsInteger(e.copies) || e.copies < 1) return "Copies must be a whole number, at least 1";
-  if (e.copies > 10000) return "At most 10,000 copies";
+  if (e.copies > MAX_ENTITY_COPIES) return "At most 10,000 copies";
   std::string value = trimWs(e.value);
   if (value.empty()) {
     if (e.type == "ligand") return "Enter a CCD code";
@@ -693,6 +695,7 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
       auto& [kind, body] = entry.o[0];
       if ((kind != "protein" && kind != "rna" && kind != "dna") || !body.isObject()) continue;
       const Json* id = body.get("id");
+      if (id && id->isArray() && id->a.size() > MAX_ENTITY_COPIES) refuse("At most 10,000 copies");
       int copies = id != nullptr && id->isArray() ? (int)id->a.size() : 1;
       if (kind != "protein") { polymerCopy += copies; continue; }
       const Json* list = body.get("templates");
@@ -801,12 +804,13 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     const Json* count = body.get("count");
     if (count != nullptr) {
       double n = jsToNumber(count);
-      if (!jsIsInteger(n) || n < 1 || n > 10000) refuse(where + ": count " + jsString(count));
-      return (double)checkedInt(n, 1, 10000, where + ": count " + jsString(count));
+      if (!jsIsInteger(n) || n < 1) refuse(where + ": count " + jsString(count));
+      if (n > MAX_ENTITY_COPIES) refuse(where + ": At most 10,000 copies");
+      return (double)checkedInt(n, 1, MAX_ENTITY_COPIES, where + ": At most 10,000 copies");
     }
     const Json* id = body.get("id");
     if (id != nullptr && id->isArray()) {
-      if (id->a.size() > 10000) refuse(where + ": At most 10,000 copies");
+      if (id->a.size() > MAX_ENTITY_COPIES) refuse(where + ": At most 10,000 copies");
       return (double)std::max<size_t>(1, id->a.size());
     }
     return 1.0;
@@ -1164,7 +1168,8 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
                                                           : std::vector<std::string>{"token1", "token2", "maxDistance", "force"};
       checkKeys(body, allowed, where);
       const Json* d = body.get("maxDistance");
-      if (Json::absent(d) || !d->isNumber() || !std::isfinite(d->n) || !(d->n > 0) || d->n > (double)FLT_MAX)
+      const float fd = (d && d->isNumber()) ? (float)d->n : 0.f;
+      if (Json::absent(d) || !d->isNumber() || !std::isfinite(d->n) || !(d->n > 0) || !std::isfinite(fd) || !(fd > 0.f))
         refuse(where + ": maxDistance must be a positive finite number of Angstrom");
       bool forced = false;
       if (const Json* f = body.get("force"); !Json::absent(f) && f->kind == Json::Bool && f->b) {

@@ -73,7 +73,8 @@ inline std::optional<std::pair<std::string, double>> constraintDistance(const st
   std::string tail = constraintTrim(text.substr(at + 1));
   char* stop = nullptr;
   double v = tail.empty() ? 0 : std::strtod(tail.c_str(), &stop);
-  if (tail.empty() || *stop != '\0' || !std::isfinite(v) || !(v > 0) || v > (double)FLT_MAX) return std::nullopt;
+  const float fv = (float)v;
+  if (tail.empty() || *stop != '\0' || !std::isfinite(v) || !(v > 0) || !std::isfinite(fv) || !(fv > 0.f)) return std::nullopt;
   return std::make_pair(text.substr(0, at), v);
 }
 inline std::optional<PocketRow> parsePocket(const std::string& value) {
@@ -192,7 +193,12 @@ inline void boltz2ConstraintFeatures(const ConstraintTokens& t, const std::vecto
   int n = t.tokens;
   classes.assign((size_t)n * n, CC_UNSELECTED);
   threshold.assign((size_t)n * n, 0.f);
-  auto set = [&](int i, int j, int c, double d) { classes[(size_t)i * n + j] = c; threshold[(size_t)i * n + j] = (float)d; };
+  auto set = [&](int i, int j, int c, double d) {
+    const float fd = (float)d;
+    if (!(d > 0) || !std::isfinite(fd) || !(fd > 0.f)) throw std::runtime_error("constraint maxDistance must be a finite positive float");
+    classes[(size_t)i * n + j] = c;
+    threshold[(size_t)i * n + j] = fd;
+  };
   for (size_t k = 0; k < cs.size(); ++k) {
     if (cs[k].kind != Constraint::Pocket) continue;
     std::string where = "constraints[" + std::to_string(k) + "] pocket";
@@ -327,7 +333,8 @@ inline void checkConstraints(const std::vector<Constraint>& cs, const std::strin
     throw std::runtime_error(model + " was not trained with pocket or contact conditioning and cannot honour the job's"
                              " constraints; boltz2 and chai1 take pocket and contact constraints");
   for (size_t k = 0; k < cs.size(); ++k) {
-    if (!(cs[k].maxDistance > 0))
+    const float fd = (float)cs[k].maxDistance;
+    if (!(cs[k].maxDistance > 0) || !std::isfinite(fd) || !(fd > 0.f))
       throw std::runtime_error("constraints[" + std::to_string(k) + "]: maxDistance must be a positive number of Angstrom");
     if (cs[k].kind == Constraint::Pocket && cs[k].contacts.empty())
       throw std::runtime_error("constraints[" + std::to_string(k) + "]: a pocket needs at least one contact residue");

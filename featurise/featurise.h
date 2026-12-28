@@ -490,8 +490,15 @@ inline std::vector<char> componentStereoCentres(const CompGraph& graph, const st
     for (size_t i = 0; i < g.atoms.size(); ++i) {
       const auto it = VALENCES.find(g.atoms[i].symbol);
       if (it == VALENCES.end()) continue;
-      const int shift = g.atoms[i].symbol == "B" ? -g.atoms[i].charge : g.atoms[i].charge;
-      for (int v : it->second) if (v + shift >= valence[i]) { g.atoms[i].hydrogens = v + shift - valence[i]; break; }
+      const int64_t shift = g.atoms[i].symbol == "B" ? -(int64_t)g.atoms[i].charge : (int64_t)g.atoms[i].charge;
+      for (int v : it->second) {
+        const int64_t total = (int64_t)v + shift;
+        if (total >= (int64_t)valence[i]) {
+          const int64_t hs = total - (int64_t)valence[i];
+          g.atoms[i].hydrogens = hs > INT_MAX ? INT_MAX : (int)hs;
+          break;
+        }
+      }
     }
   }
   g.writtenNeighbours.assign(g.atoms.size(), {});
@@ -984,8 +991,13 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         }
         if (!protein && o.modifiedNucleotideKeepsOp3)   // (intellifold2, chai1: a modified nucleotide keeps its OP3)
           for (auto& a : source.atoms) if (a.name == "OP3") a.leaving = false;
+        // (chai-1 drops protein terminal OXT/OXT' on modified residues too - `chaiConformers` / `terminalAtoms == 2`,
+        // matching shared/af3/featurise/featurise.js dropsProteinTerminal)
+        const bool dropsProteinTerminal = protein && (o.chaiConformers || o.terminalAtoms == 2);
+        if (dropsProteinTerminal)
+          for (auto& a : source.atoms) if (a.name == "OXT" || a.name == "OXT'") a.leaving = true;
         const bool endsHere = o.modifiedTerminalLast ? at == (int)chain.size() - 1 : (protein ? at == (int)chain.size() - 1 : at == 0);
-        r.modification = polymerResidue(source, endsHere && !dropsTerminal
+        r.modification = polymerResidue(source, endsHere && !dropsTerminal && !dropsProteinTerminal
                                         && !o.modifiedAsOneToken && !o.modifiedLeavingAtEnds, protein ? "OXT" : "OP3");   // (boltz2: no terminal atom - featurise.js)
       }
       char parent = r.modified && !o.typedQueryRow ? parentLetter(r.modification.parent, kinds[ci]) : 0;
@@ -2339,10 +2351,19 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   }
   // a self-MSA is the query once, for the dedupeSelfMsa families: every row the query, one row (featurise.js)
   if (o.queryOnce && sequences > 1) {
+    // A one-token modified residue (Boltz-2) has its query row overwritten with UNK while the alignment's
+    // duplicate query row holds the parent residue's code; treat that pair as matching the query itself.
+    std::vector<int> oneTokenParent(tokens, -1);
+    for (const auto& span : b.modifiedSpans)
+      if (span.oneToken) oneTokenParent[span.from] = parentAatype(residues[span.residue].kind, residues[span.residue].code);
     bool self = true;
-    for (int row = 1; row < sequences && self; ++row)
-      for (int t = 0; t < polymerTokens && self; ++t)
-        self = b.msa[(size_t)row * tokens + t] == b.msa[t];
+    for (size_t at = tokens; at < (size_t)sequences * tokens && self; ++at) {
+      const int tok = (int)(at % tokens);
+      const bool gapMatch = (tok >= polymerTokens && (o.ligandMsaUnk || o.ligandResidueRestype))
+                         || (o.proteinOnlyMsa && nucleicToken[tok]);
+      const bool modMatch = oneTokenParent[tok] >= 0 && b.msa[tok] == UNK_AATYPE && b.msa[at] == oneTokenParent[tok];
+      self = b.msa[at] == b.msa[tok] || modMatch || (gapMatch && b.msa[at] == MSA_GAP);
+    }
     if (self) {
       sequences = 1; b.sequences = 1;
       b.msa.resize(tokens); b.msaMask.resize(tokens); b.deletionMatrix.resize(tokens);

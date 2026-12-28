@@ -7,6 +7,7 @@
 //                 [--wide-tokens]   (boltz2: keep a modified residue's atoms past 24, for a port that reads any batch.dense)
 #pragma once
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -318,12 +319,20 @@ inline std::vector<std::string> splitNonEmpty(const std::string& s, char sep) { 
   return out;
 }
 
+inline int32_t int32Flag(const std::string& text, const char* flag) {
+  int32_t value;
+  const auto end = text.data() + text.size();
+  auto r = std::from_chars(text.data(), end, value);
+  if (r.ec != std::errc{} || r.ptr != end) throw std::runtime_error(std::string(flag) + ": expected an int32 in " + text);
+  return value;
+}
+
 // one --modify entry, CODE@position[@chain]: the position from 1, the chain from 0. One that names no residue is refused
 inline ChainModification modifySpec(const std::string& spec, const std::string& sequence) {
   const auto parts = splitOn(spec, '@'), chains = splitNonEmpty(sequence, ':');
   const double position = parts.size() > 1 ? jsNumberOf(parts[1]) : 0, chain = parts.size() > 2 ? jsNumberOf(parts[2]) : 0;
-  if (!jsIsInteger(chain) || chain < 0 || chain >= (double)chains.size() ||
-      !jsIsInteger(position) || position < 1 || position > (double)chains[(size_t)chain].size())
+  if (!jsIsInteger(chain) || chain < 0 || chain > INT32_MAX || chain >= (double)chains.size() ||
+      !jsIsInteger(position) || position < 1 || position > INT32_MAX || position > (double)chains[(size_t)chain].size())
     throw std::runtime_error("--modify=" + spec + " names no residue: CODE@<position, from 1>[@<chain number, from 0>]");
   return {(int)chain, position, parts[0]};
 }
@@ -490,6 +499,8 @@ inline std::vector<int> templateSearchChains(const Args& args) {
 // --template-slots=N, as --max-msa is read: atoi took "abc" and "0x8" for 0, and the four slots a fold reads were kept
 // of a job's eight, without a word
 inline int templateSlots(const Args& args) {
+  if (args.has("template-slots"))
+    throw std::runtime_error("--template-slots expects a positive integer value (use --template-slots=<n>)");
   const int FOLD_SLOTS = 4;
   const std::string raw = args.option("template-slots");
   if (raw.empty()) return FOLD_SLOTS;
@@ -984,19 +995,32 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
   std::map<int, std::vector<int>> byAsym;
   std::set<std::string> known;      // (a ligand's numbers are passed over, as before; a chain the job lacks is a mistake)
   int asym = 0;
-  for (auto& entry : job.get("sequences")->a) {
-    const auto& kind = entry.o.at(0).first;
-    const auto& body = entry.o.at(0).second;
+  const Json* sequences = job.get("sequences");
+  if (!sequences || !sequences->isArray()) throw std::runtime_error(field + ": expected sequences");
+  for (auto& entry : sequences->a) {
+    if (!entry.isObject() || entry.o.empty()) throw std::runtime_error(field + ": expected sequence entry object");
+    const auto& kind = entry.o[0].first;
+    const auto& body = entry.o[0].second;
+    if (!body.isObject()) throw std::runtime_error(field + ": expected polymer body object");
     const Json* id = body.get("id");
-    std::vector<Json> ids;
-    if (id != nullptr) ids = id->isArray() ? id->a : std::vector<Json>{*id};
-    for (auto& chain : ids) known.insert(chain.s);
-    if (kind != "protein" && kind != "rna" && kind != "dna") continue;
+    if (kind != "protein" && kind != "rna" && kind != "dna") {
+      if (!Json::absent(id)) {
+        std::vector<Json> ids = id->isArray() ? id->a : std::vector<Json>{*id};
+        for (auto& chain : ids) if (chain.isString()) known.insert(chain.s);
+      }
+      continue;
+    }
+    if (Json::absent(id)) throw std::runtime_error(field + ": polymer entry is missing id");
+    const Json* sequence = body.get("sequence");
+    if (!sequence || !sequence->isString()) throw std::runtime_error(field + ": missing polymer sequence");
+    std::vector<Json> ids = id->isArray() ? id->a : std::vector<Json>{*id};
     for (auto& chain : ids) {
+      if (!chain.isString()) throw std::runtime_error(field + ": polymer id must be a string");
+      known.insert(chain.s);
       ++asym;
       const Json* values = numbering->get(chain.s);
-      if (!values) continue;
-      if (!values->isArray() || values->a.size() != body.get("sequence")->s.size())
+      if (Json::absent(values)) continue;
+      if (!values->isArray() || values->a.size() != sequence->s.size())
         throw std::runtime_error(field + " length differs from sequence for " + chain.s);
       auto& numbers = byAsym[asym];
       std::set<int> seen;
@@ -1029,7 +1053,9 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
 struct ResidueNumbering { ResidueNumbers model, output; };
 
 inline ResidueNumbering readResidueNumbering(const Json& document, const Args& args) {
-  const Json& job = document.isArray() ? document.a.at(0) : document;
+  if (document.isArray() && document.a.empty()) throw std::runtime_error("job JSON array is empty");
+  const Json& job = document.isArray() ? document.a[0] : document;
+  if (!job.isObject()) throw std::runtime_error("job JSON must be an object");
   if (job.get("_bondsAreTopology") && !args.has("annotated-topology"))
     throw std::runtime_error("_bondsAreTopology is reserved for prepare-input; use its featurise-flags.json");
   return {residueNumbers(job, "modelResidueNumbering"), residueNumbers(job, "residueNumbering")};
@@ -2310,21 +2336,24 @@ inline Af3Export exportAf3(const Args& args) {
         o.atomize.push_back({end->asym, end->residue});
   }
   // --atomize=<position>@<chain>,...: rf3's training atomises standard residues at random (train-rf3)
-  for (auto& spec : splitNonEmpty(args.option("atomize"), ',')) {
-    if (!D.atomizeLigandBonded) throw std::runtime_error("--atomize: " + familyName + " does not atomise a standard residue");
-    auto parts = splitOn(spec, '@');
-    const double pos = jsNumberOf(parts[0]);
-    const double ch = parts.size() > 1 ? jsNumberOf(parts[1]) : 0.0;
-    if (!jsIsInteger(pos) || pos < 1 || pos > INT32_MAX || !jsIsInteger(ch) || ch < 0 || ch > INT32_MAX)
-      throw std::runtime_error("--atomize=" + spec + ": want <position>[@<chain>] with integer indices");
-    o.atomize.push_back({(int)ch, (int)pos});
+  if (args.has("atomize")) throw std::runtime_error("--atomize: expected position[@chain]");
+  for (const auto& flag : args.list) if (flag.rfind("--atomize=", 0) == 0) {
+    for (const auto& spec : splitOn(flag.substr(sizeof("--atomize=") - 1), ',')) {
+      if (!D.atomizeLigandBonded) throw std::runtime_error("--atomize: " + familyName + " does not atomise a standard residue");
+      auto parts = splitOn(spec, '@');
+      if (parts.size() > 2) throw std::runtime_error("--atomize: expected position[@chain] in " + spec);
+      const int32_t pos = int32Flag(parts[0], "--atomize");
+      const int32_t ch = parts.size() == 2 ? int32Flag(parts[1], "--atomize") : 0;
+      if (pos < 1 || ch < 0) throw std::runtime_error("--atomize: expected position >= 1 and chain >= 0 in " + spec);
+      o.atomize.push_back({(int)ch, (int)pos});
+    }
   }
 
   // af3BatchFromA3m: the rows (AF3's whole pool: the trunk draws a pass's own - msa_draw.h), then featuriseProtein with
   // the dialect's conventions. AF3 pairs only when more than one distinct protein sequence is present - which also
   // decides its query-only alignment below
   std::set<std::string> proteinSeqs;
-  { auto seqs = splitOn(sequence, ':');
+  { auto seqs = splitNonEmpty(sequence, ':');
     for (size_t c = 0; c < seqs.size(); ++c)
       if ((c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein") proteinSeqs.insert(seqs[c]);
   }
@@ -2334,7 +2363,7 @@ inline Af3Export exportAf3(const Args& args) {
   if (alignment.present) {
     // each column's chain: the chains the alignment spans (every polymer chain where the columns name their kinds, the
     // protein chains otherwise) - batch.js; and AF3's pairing rule, more than one unique protein sequence
-    { auto seqs = splitOn(sequence, ':');
+    { auto seqs = splitNonEmpty(sequence, ':');
       for (size_t c = 0; c < seqs.size(); ++c) {
         const bool protein = (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein";
         if (!msaColumnKinds.empty() || protein) {
@@ -2521,7 +2550,7 @@ inline Af3Export exportAf3(const Args& args) {
   const bool if2Msa = D.familyMsa == "intellifold2";
   static const std::string EMPTY_A3M;
   if ((D.familyMsa == "boltz2" || if2Msa) && alignment.present) {
-    auto seqs = splitOn(sequence, ':');
+    auto seqs = splitNonEmpty(sequence, ':');
     std::vector<int> lengths, ids;
     for (size_t c = 0; c < seqs.size(); ++c)
       if (o.msaCoversNucleic || (c < o.chainKinds.size() ? o.chainKinds[c] : "protein") == "protein") {
@@ -2646,7 +2675,7 @@ inline Af3Export exportAf3(const Args& args) {
       };
     }
     const bool pxDnaTo31 = canPrepackPx && D.protenixDnClass;
-    familyMsaApplied = applyProtenixMsa(batch, chains, D.familyMsa == "nucleo", allocPx, pxDnaTo31);
+    familyMsaApplied = applyProtenixMsa(batch, chains, D.familyMsa == "nucleo", allocPx, pxDnaTo31, o.queryOnce);
     prepackedProtenixDnaDone = familyMsaApplied && pxDnaTo31 && !prepackedBoltzMsa.empty();
     if (!familyMsaApplied && (fromChainP || fromChainU)) {
       for (size_t c = 0; c < chains.size(); ++c) {
@@ -2657,7 +2686,7 @@ inline Af3Export exportAf3(const Args& args) {
   }
   // RoseTTAFold3: its own MSA rows and residue_is_paired, as atomworks builds them (rf3_pool.h)
   if (D.familyMsa == "rosettafold3" && alignment.present) {
-    auto seqs = splitOn(sequence, ':');
+    auto seqs = splitNonEmpty(sequence, ':');
     std::vector<std::string> kinds;
     std::vector<int> lengths, ids;
     for (size_t c = 0; c < seqs.size(); ++c) {
@@ -2698,7 +2727,7 @@ inline Af3Export exportAf3(const Args& args) {
     bool applied = false;
     if (alignment.present) {
       std::vector<ChaiChain> chains;
-      auto seqs = splitOn(sequence, ':');
+      auto seqs = splitNonEmpty(sequence, ':');
       std::vector<int> lengths, ids;
       for (size_t c = 0; c < seqs.size(); ++c) {
         ChaiChain one{seqs[c], c < o.chainKinds.size() ? o.chainKinds[c] : "protein"};
@@ -2925,7 +2954,7 @@ inline Af3Export exportAf3(const Args& args) {
   batch.residueIndex = numberedResidues(batch, numbering.model);
   // packMsaCellsRaw writes directly into zero-init-free 64-byte-aligned RawWords using streaming stores,
   // and addTemplates builds multi-part inline job templates in parallel without needing a preallocated vector.
-  std::vector<std::string> chains = splitOn(sequence, ':');
+  std::vector<std::string> chains = splitNonEmpty(sequence, ':');
   RawWords* prepackedMsaPtr = !prepackedChaiMsa.empty() ? &prepackedChaiMsa
                              : !prepackedBoltzMsa.empty() ? &prepackedBoltzMsa
                              : !prepackedAf3Msa.empty() ? &prepackedAf3Msa : nullptr;

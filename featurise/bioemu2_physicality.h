@@ -166,7 +166,7 @@ struct Protein {
       chain.push_back(c);
       position.push_back(model ? integer(model->a[i], "physicality model residue", INT32_MIN) : res.back());
       int z = integer(allElem[i], "physicality element");
-      if (z > (int)syms.size()) throw std::runtime_error("Invalid physicality element");
+      if (z < 0 || (size_t)z > syms.size()) throw std::runtime_error("Invalid physicality element");
       elements.push_back(z ? syms[z - 1] : "X");
     }
     auto readEdges = [&](const char* key) {

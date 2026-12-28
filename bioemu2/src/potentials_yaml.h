@@ -51,6 +51,94 @@ inline size_t yamlFindColon(const std::string& s) {
   return std::string::npos;
 }
 
+inline std::vector<std::string> yamlSplitFlow(const std::string& inner, const std::string& where, bool forbidNested) {
+  std::vector<std::string> parts;
+  size_t start = 0;
+  char quote = 0;
+  int nested = 0;
+  for (size_t i = 0; i < inner.size(); ++i) {
+    const char c = inner[i];
+    if (quote) {
+      if (quote == '"' && c == '\\') { ++i; continue; }
+      if (c == quote) {
+        if (quote == '\'' && i + 1 < inner.size() && inner[i + 1] == '\'') { ++i; continue; }
+        quote = 0;
+      }
+      continue;
+    }
+    if (c == '"' || c == '\'') { quote = c; continue; }
+    if (c == '[' || c == '{') {
+      if (forbidNested) throw std::runtime_error(where + ": a nested flow collection; write it as a block");
+      ++nested;
+      continue;
+    }
+    if (c == ']' || c == '}') {
+      if (forbidNested) throw std::runtime_error(where + ": a nested flow collection; write it as a block");
+      --nested;
+      continue;
+    }
+    if (c == ',' && nested == 0) {
+      parts.push_back(inner.substr(start, i - start));
+      start = i + 1;
+    }
+  }
+  if (quote) throw std::runtime_error(where + ": an unclosed quoted string");
+  const std::string tail = inner.substr(start);
+  if (!yamlTrim(tail).empty() || parts.empty()) parts.push_back(tail);
+  return parts;
+}
+
+inline size_t yamlFindFlowColon(const std::string& part) {
+  int depth = 0;
+  char quote = 0;
+  for (size_t i = 0; i < part.size(); ++i) {
+    const char c = part[i];
+    if (quote) {
+      if (quote == '"' && c == '\\') { ++i; continue; }
+      if (c == quote) {
+        if (quote == '\'' && i + 1 < part.size() && part[i + 1] == '\'') { ++i; continue; }
+        quote = 0;
+      }
+      continue;
+    }
+    if (c == '"' || c == '\'') { quote = c; continue; }
+    if (c == '[' || c == '{') ++depth;
+    else if (c == ']' || c == '}') --depth;
+    else if (c == ':' && depth == 0) return i;
+  }
+  return std::string::npos;
+}
+
+inline bool yamlUnquoteScalar(const std::string& t, std::string& out) {
+  if (t.size() >= 2 && t.front() == '"' && t.back() == '"') {
+    out.clear();
+    out.reserve(t.size() - 2);
+    for (size_t i = 1; i + 1 < t.size(); ++i) {
+      if (t[i] == '\\' && i + 2 < t.size() && (t[i + 1] == '"' || t[i + 1] == '\\')) {
+        out.push_back(t[i + 1]);
+        ++i;
+      } else {
+        out.push_back(t[i]);
+      }
+    }
+    return true;
+  }
+  if (t.size() >= 2 && t.front() == '\'' && t.back() == '\'') {
+    out.clear();
+    out.reserve(t.size() - 2);
+    for (size_t i = 1; i + 1 < t.size(); ++i) {
+      if (t[i] == '\'' && i + 2 < t.size() && t[i + 1] == '\'') {
+        out.push_back('\'');
+        ++i;
+      } else {
+        out.push_back(t[i]);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 inline lf::Json yamlScalar(const std::string& text, const std::string& where, int depth = 0) {
   constexpr int MAX_YAML_DEPTH = 128;
   if (depth > MAX_YAML_DEPTH) throw std::runtime_error(where + ": YAML nesting exceeds maximum depth");
@@ -62,39 +150,30 @@ inline lf::Json yamlScalar(const std::string& text, const std::string& where, in
   if (yamlIsNumber(t)) return yamlNumber(std::strtod(t.c_str(), nullptr));
   if (yamlIsInf(t)) return yamlNumber(t[0] == '-' ? -INF : INF);
   if (yamlIsNan(t)) return yamlNumber(std::numeric_limits<double>::quiet_NaN());
-  if (t.size() >= 2 && ((t.front() == '"' && t.back() == '"') || (t.front() == '\'' && t.back() == '\''))) return yamlString(t.substr(1, t.size() - 2));
+  std::string unquoted;
+  if (yamlUnquoteScalar(t, unquoted)) return yamlString(unquoted);
   if (t[0] == '[') {
     if (t.back() != ']') throw std::runtime_error(where + ": an unclosed flow list");
     const std::string inner = yamlTrim(t.substr(1, t.size() - 2));
     j.kind = lf::Json::Array;
     if (inner.empty()) return j;
-    size_t at = 0;
-    while (true) {
-      size_t comma = inner.find(',', at);
-      j.a.push_back(yamlScalar(inner.substr(at, comma == std::string::npos ? std::string::npos : comma - at), where, depth + 1));
-      if (comma == std::string::npos) break;
-      at = comma + 1;
-    }
+    for (const std::string& part : yamlSplitFlow(inner, where, /*forbidNested=*/false))
+      j.a.push_back(yamlScalar(part, where, depth + 1));
     return j;
   }
   if (t[0] == '{') {
     if (t.back() != '}') throw std::runtime_error(where + ": an unclosed flow mapping");
     const std::string inner = yamlTrim(t.substr(1, t.size() - 2));
-    if (inner.find_first_of("{[") != std::string::npos) throw std::runtime_error(where + ": a nested flow collection; write it as a block");
     j.kind = lf::Json::Object;
     if (inner.empty()) return j;
-    size_t at = 0;
-    while (true) {
-      size_t comma = inner.find(',', at);
-      std::string part = inner.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-      size_t colon = part.find(':');
+    for (const std::string& part : yamlSplitFlow(inner, where, /*forbidNested=*/true)) {
+      const size_t colon = yamlFindFlowColon(part);
       if (colon == std::string::npos) throw std::runtime_error(where + ": \"" + yamlTrim(part) + "\" in a flow mapping is not \"key: value\"");
-      std::string key = yamlTrim(part.substr(0, colon));
-      if (!key.empty() && (key.front() == '\'' || key.front() == '"')) key = key.substr(1);
-      if (!key.empty() && (key.back() == '\'' || key.back() == '"')) key.pop_back();
+      const std::string rawKey = yamlTrim(part.substr(0, colon));
+      std::string key;
+      if (!yamlUnquoteScalar(rawKey, key)) key = rawKey;
+      if (j.get(key)) throw std::runtime_error(where + ": " + key + " given twice");
       j.o.push_back({key, yamlScalar(part.substr(colon + 1), where, depth + 1)});
-      if (comma == std::string::npos) break;
-      at = comma + 1;
     }
     return j;
   }
@@ -107,7 +186,14 @@ inline std::string yamlUncomment(const std::string& line) {
   char quote = 0;
   for (size_t i = 0; i < line.size(); ++i) {
     const char c = line[i];
-    if (quote) { if (c == quote) quote = 0; continue; }
+    if (quote) {
+      if (quote == '"' && c == '\\') { ++i; continue; }
+      if (c == quote) {
+        if (quote == '\'' && i + 1 < line.size() && line[i + 1] == '\'') { ++i; continue; }
+        quote = 0;
+      }
+      continue;
+    }
     if (c == '"' || c == '\'') quote = c;
     else if (c == '#' && (i == 0 || isspace((unsigned char)line[i - 1]))) return line.substr(0, i);
   }
@@ -143,8 +229,9 @@ inline lf::Json parseSimpleYaml(const std::string& text) {
   auto keyValue = [&](const Line& line, const std::string& t) {
     const size_t colon = yamlFindColon(t);
     if (colon == std::string::npos) throw std::runtime_error(where(line) + ": expected \"key: value\", got \"" + t + "\"");
-    std::string key = yamlTrim(t.substr(0, colon));
-    if (key.size() >= 2 && ((key.front() == '"' && key.back() == '"') || (key.front() == '\'' && key.back() == '\''))) key = key.substr(1, key.size() - 2);
+    const std::string rawKey = yamlTrim(t.substr(0, colon));
+    std::string key;
+    if (!yamlUnquoteScalar(rawKey, key)) key = rawKey;
     return std::pair<std::string, std::string>{key, yamlTrim(t.substr(colon + 1))};
   };
   block = [&](int indent, int depth) -> lf::Json {
@@ -210,18 +297,15 @@ inline std::vector<Spec> potentialSpecs(const lf::Json& raw) {
       {"ChiralAtomPotential", {"buffer"}}, {"StereoBondPotential", {"buffer"}}, {"PlanarBondPotential", {"buffer"}},
       {"PolymerLocalClashPotential", {"minimum_distance"}}};
   auto numberOf = [](const lf::Json& v, const std::string& what) {
-    if (v.kind == lf::Json::Number) {
-      if (!std::isfinite(v.n)) throw std::runtime_error(what + " must be finite");
-      return v.n;
-    }
-    if (v.kind == lf::Json::Bool) return v.b ? 1.0 : 0.0;
-    throw std::runtime_error(what + " is not a number");
+    if (v.kind == lf::Json::Number && std::isfinite(v.n)) return v.n;
+    throw std::runtime_error(what + " must be a finite number");
   };
   std::vector<Spec> out;
   for (auto& entry : list->a) {
     if (entry.kind != lf::Json::Object) throw std::runtime_error("each potential entry must be a mapping");
     const lf::Json* target = entry.get("_target_");
-    if (!target || target->kind != lf::Json::String) throw std::runtime_error("a potential without _target_");
+    if (!target || target->kind != lf::Json::String || yamlTrim(target->s).empty())
+      throw std::runtime_error("a potential without _target_");
     const std::string kind = target->s.substr(target->s.rfind('.') + 1);
     if (std::find(types().begin(), types().end(), kind) == types().end()) {
       std::string all;
@@ -230,6 +314,8 @@ inline std::vector<Spec> potentialSpecs(const lf::Json& raw) {
     }
     Spec s; s.kind = kind;
     const lf::Json* params = entry.get("parameters");
+    if (params && params->kind != lf::Json::Null && params->kind != lf::Json::Object)
+      throw std::runtime_error(kind + " parameters must be a mapping");
     if (params && params->kind == lf::Json::Object)
       for (auto& kv : params->o) {
         const std::string& k = kv.first;

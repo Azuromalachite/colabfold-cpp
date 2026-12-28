@@ -39,15 +39,24 @@ int main() {
   std::vector<std::vector<JobTemplate>> lifted;
   jobFromJson(templ(R"("queryIndices": [], "templateIndices": null)"), &lifted);
   assert(lifted.size() == 1 && lifted[0].size() == 1 && lifted[0][0].hasMapping && lifted[0][0].mapping.empty());
-  // lifted jobFromJson refuses invalid mapping indices and does not strip templates from RNA/DNA chains
+  // Both template readers use nonnegative int32 indices.
   for (const char* badMap : {R"("queryIndices": [-1], "templateIndices": [0])",
                              R"("queryIndices": ["x"], "templateIndices": [0])",
-                             R"("queryIndices": [0], "templateIndices": [1.5])"}) {
-    bool threw = false;
-    try { std::vector<std::vector<JobTemplate>> l; jobFromJson(templ(badMap), &l); }
-    catch (const std::exception&) { threw = true; }
-    assert(threw);
+                             R"("queryIndices": [0], "templateIndices": [1.5])",
+                             R"("queryIndices": [2147483648], "templateIndices": [0])",
+                             R"("queryIndices": [0], "templateIndices": [1e30])"}) {
+    for (bool lift : {false, true}) {
+      try { jobFromJson(templ(badMap), lift ? &lifted : nullptr); assert(false); }
+      catch (const std::exception& e) { assert(std::string(e.what()).find("queryIndices") != std::string::npos); }
+    }
   }
+  const auto limit = jobFromJson(templ(R"("queryIndices": [0], "templateIndices": [2147483647])"));
+  assert(limit.entities[0].templ->mapping[0].second == INT32_MAX);
+  auto copies = [](const std::string& n) {
+    return R"([{"sequences":[{"proteinChain":{"sequence":"A","count":)" + n + "}}]}]";
+  };
+  assert(jobFromJson(copies("10000")).entities[0].copies == 10000);
+  for (const auto n : {"10001", "1e30"}) assert(refusal(copies(n)).find("10,000") != std::string::npos);
   {
     std::string rnaTempl = open(R"({"rna": {"id": "A", "sequence": "ACGU", "templates": [{"mmcif": "data_T\n_atom_site.id 1"}]}})");
     std::string why;

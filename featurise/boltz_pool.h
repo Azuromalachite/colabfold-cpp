@@ -598,6 +598,8 @@ inline FlatBoltzMsa boltzChainMsaFlat(const std::string& paired, const std::stri
       }
     }
     if (!full && !batch.empty()) processBatch(paired, true, havePaired);
+    const bool hasPairedRows = pIdx > 1 || (pIdx == 1 && pCur.next(line, maybeHasWs));
+    if (!hasPairedRows) for (auto& k : out.keys) k = -1;
   }
 
   if (out.keys.size() < target && !unpaired.empty()) {
@@ -722,6 +724,8 @@ inline std::vector<BoltzSeq> boltzChainMsa(const std::string& paired, const std:
       }
       totalCols += res.cols;
     }
+    const bool hasPairedRows = pIdx > 1 || (pIdx == 1 && pCur.next(line, maybeHasWs));
+    if (!hasPairedRows) for (auto& ar : accepted) ar.key = -1;
   }
 
   if (accepted.size() < target && !unpaired.empty()) {
@@ -816,6 +820,7 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
   std::vector<int> groupCounts;
   std::vector<int> groupChains;
   std::vector<int> groupLastChain;
+  std::vector<int> groupKeys;
   std::vector<int> groupOff;
   std::vector<std::pair<int, int>> groupItems(totalPairedEntries);
   int numGroups = 0;
@@ -826,6 +831,7 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
       groupCounts.reserve((size_t)std::min<size_t>(totalPairedEntries, (size_t)maxDenseKey + 1));
       groupChains.reserve(groupCounts.capacity());
       groupLastChain.reserve(groupCounts.capacity());
+      groupKeys.reserve(groupCounts.capacity());
       for (int c = 0; c < C; ++c) {
         if (!msa[c]) continue;
         const auto& vec = *msa[c];
@@ -839,6 +845,7 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
             groupCounts.push_back(1);
             groupChains.push_back(1);
             groupLastChain.push_back(c);
+            groupKeys.push_back(key);
           } else {
             ++groupCounts[g];
             // vec entries are grouped by ascending chain c, so distinct chain count is linear without allocations.
@@ -874,6 +881,7 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
             groupCounts.push_back(1);
             groupChains.push_back(1);
             groupLastChain.push_back(c);
+            groupKeys.push_back(key);
           } else {
             const int g = it->second;
             ++groupCounts[g];
@@ -899,10 +907,13 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
 
   std::vector<std::pair<int, int>> keptWithChains;
   keptWithChains.reserve((size_t)numGroups);
+  bool anyPositiveKept = false;
   for (int g = 0; g < numGroups; ++g) {
     if (groupCounts[g] <= 1) continue;
+    if (groupKeys[g] > 0) anyPositiveKept = true;
     keptWithChains.push_back({g, groupChains[g]});
   }
+  if (!anyPositiveKept) keptWithChains.clear();
   std::stable_sort(keptWithChains.begin(), keptWithChains.end(),
                    [](const auto& a, const auto& b2) { return a.second > b2.second; });
 
@@ -1353,14 +1364,14 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
   }
   if (denseKeys && maxDenseKey >= 0 && (int64_t)maxDenseKey > (int64_t)totalPairedEntries * 8 + 4096) denseKeys = false;
 
-  std::vector<int> groupCounts, groupChains, groupLastChain, groupOff;
+  std::vector<int> groupCounts, groupChains, groupLastChain, groupKeys, groupOff;
   std::vector<std::pair<int, int>> groupItems(totalPairedEntries);
   int numGroups = 0;
   if (totalPairedEntries > 0) {
     if (denseKeys) {
       std::vector<int> keyToGroup((size_t)maxDenseKey + 1, -1);
       const size_t estG = std::min<size_t>(totalPairedEntries, (size_t)maxDenseKey + 1);
-      groupCounts.reserve(estG); groupChains.reserve(estG); groupLastChain.reserve(estG);
+      groupCounts.reserve(estG); groupChains.reserve(estG); groupLastChain.reserve(estG); groupKeys.reserve(estG);
       for (int c = 0; c < C; ++c) {
         if (!msa[c]) continue;
         const auto& keys = msa[c]->keys;
@@ -1371,7 +1382,7 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
           if (g < 0) {
             g = numGroups++;
             keyToGroup[(size_t)key] = g;
-            groupCounts.push_back(1); groupChains.push_back(1); groupLastChain.push_back(c);
+            groupCounts.push_back(1); groupChains.push_back(1); groupLastChain.push_back(c); groupKeys.push_back(key);
           } else {
             ++groupCounts[g];
             if (groupLastChain[g] != c) { ++groupChains[g]; groupLastChain[g] = c; }
@@ -1403,7 +1414,7 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
           auto [it, inserted] = keyToGroup.emplace(key, numGroups);
           if (inserted) {
             ++numGroups;
-            groupCounts.push_back(1); groupChains.push_back(1); groupLastChain.push_back(c);
+            groupCounts.push_back(1); groupChains.push_back(1); groupLastChain.push_back(c); groupKeys.push_back(key);
           } else {
             const int g = it->second;
             ++groupCounts[g];
@@ -1429,7 +1440,13 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
 
   std::vector<std::pair<int, int>> keptWithChains;
   keptWithChains.reserve((size_t)numGroups);
-  for (int g = 0; g < numGroups; ++g) if (groupCounts[g] > 1) keptWithChains.push_back({g, groupChains[g]});
+  bool anyPositiveKept = false;
+  for (int g = 0; g < numGroups; ++g) {
+    if (groupCounts[g] <= 1) continue;
+    if (groupKeys[g] > 0) anyPositiveKept = true;
+    keptWithChains.push_back({g, groupChains[g]});
+  }
+  if (!anyPositiveKept) keptWithChains.clear();
   std::stable_sort(keptWithChains.begin(), keptWithChains.end(),
                    [](const auto& a, const auto& b2) { return a.second > b2.second; });
 

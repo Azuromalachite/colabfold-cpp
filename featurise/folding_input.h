@@ -205,11 +205,44 @@ inline void templateDate(const Block& block, const std::string& cutoff) {
   if (released > cutoff) throw std::runtime_error("Template release date exceeds max-template-date");
 }
 
-inline void resolveJson(Json& job, const fs::path& source, const std::string& model, bool annotated = false, const std::string& cutoff = "") {
+inline void resolveFileField(Json& body, const char* inlineKey, const char* pathKey, const fs::path& source,
+                             bool sandboxPaths = false) {
+  const auto* path = body.get(pathKey);
+  if (!path) return;
+  if (body.get(inlineKey)) throw std::runtime_error(std::string("Use only one of ") + inlineKey + "/" + pathKey);
+  const std::string raw = string(path, pathKey);
+  if (raw.empty() || raw.find('\0') != std::string::npos)
+    throw std::runtime_error(std::string(pathKey) + " must be a non-empty valid path");
+  const fs::path p(raw);
+  fs::path target;
+  if (sandboxPaths) {
+    if (p.is_absolute())
+      throw std::runtime_error(std::string(pathKey) + " must be a relative path within the job directory");
+    const fs::path baseDir = source.parent_path().empty() ? fs::current_path() : source.parent_path();
+    const fs::path base = fs::weakly_canonical(baseDir);
+    const fs::path resolved = fs::weakly_canonical(base / p);
+    auto baseIt = base.begin(), resIt = resolved.begin();
+    for (; baseIt != base.end(); ++baseIt, ++resIt) {
+      if (resIt == resolved.end() || *resIt != *baseIt)
+        throw std::runtime_error(std::string(pathKey) + " escapes the job directory");
+    }
+    if (resIt == resolved.end())
+      throw std::runtime_error(std::string(pathKey) + " must point to a file within the job directory");
+    target = resolved;
+  } else {
+    target = p.is_absolute() ? p : (source.parent_path().empty() ? p : source.parent_path() / p);
+  }
+  const auto text = read(target);
+  field(body, inlineKey) = value(text);
+  erase(body, pathKey);
+}
+
+inline void resolveJson(Json& job, const fs::path& source, const std::string& model, bool annotated = false,
+                        const std::string& cutoff = "", bool sandboxPaths = false) {
   if (!job.isObject()) throw std::runtime_error("Give one JSON request object per native fold");
   if (!annotated && job.get("_bondsAreTopology"))
     throw std::runtime_error("_bondsAreTopology is reserved for structural prepare-input output");
-  fileField(job, "userCCD", "userCCDPath", source);
+  resolveFileField(job, "userCCD", "userCCDPath", source, sandboxPaths);
   if (const auto* ccd = job.get("userCCD"); !Json::absent(ccd)) validateCcdReferences(string(ccd, "userCCD"), annotated);
   auto& entries = field(job, "sequences");
   if (!entries.isArray() || entries.a.empty()) throw std::runtime_error("No sequences in the folding request");
@@ -231,7 +264,7 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
     if (kind == "ligand") continue;
     const auto sequence = string(body.get("sequence"), "sequence");
     for (const auto& pair : {std::pair{"unpairedMsa", "unpairedMsaPath"}, {"pairedMsa", "pairedMsaPath"}}) {
-      fileField(body, pair.first, pair.second, source);
+      resolveFileField(body, pair.first, pair.second, source, sandboxPaths);
       if (const auto* msa = body.get(pair.first)) {
         if (msa->isNull()) throw std::runtime_error(std::string(pair.first) +
             ": null requests a database search; the native resident API requires resolved A3M (or '' for no search)");
@@ -254,7 +287,7 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
         throw std::runtime_error("AlphaFold 2 takes at most four template slots");
       for (auto& t : field(body, "templates").a) {
         keys(t, {"mmcif", "mmcifPath", "queryIndices", "templateIndices", "coordinateTarget"}, "template");
-        fileField(t, "mmcif", "mmcifPath", source);
+        resolveFileField(t, "mmcif", "mmcifPath", source, sandboxPaths);
         const auto text = string(t.get("mmcif"), "template mmcif");
         auto block = cif(text);
         if (!block.count("atom_site")) throw std::runtime_error("Template has no atom sites");
@@ -718,15 +751,19 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     if (it == block.end()) return;
     const auto& c = it->second;
     if (!c.count("idx0")) throw std::runtime_error(std::string(name) + " lacks idx0");
+    std::vector<const std::vector<std::string>*> columns;
+    for (size_t k = 0; k < width; ++k) {
+      const auto key = width == 1 ? "val" : "val" + std::to_string(k);
+      if (!c.count(key)) throw std::runtime_error(std::string(name) + " lacks " + key);
+      if (c.at(key).size() != c.at("idx0").size())
+        throw std::runtime_error(std::string(name) + ": " + key + " length differs from idx0");
+      columns.push_back(&c.at(key));
+    }
     std::set<int> indices;
     for (size_t row = 0; row < c.at("idx0").size(); ++row) {
       int i = integer(number(jsNumberOf(c.at("idx0")[row])), "annotation idx0");
       if (i >= (int)atoms.n || !indices.insert(i).second) throw std::runtime_error("Ambiguous atom indices in coordinate annotation");
-      for (size_t k = 0; k < width; ++k) {
-        const auto key = width == 1 ? "val" : "val" + std::to_string(k);
-        if (!c.count(key)) throw std::runtime_error(std::string(name) + " lacks " + key);
-        put(i, k, c.at(key)[row]);
-      }
+      for (size_t k = 0; k < width; ++k) put(i, k, (*columns[k])[row]);
     }
   };
   auto target = [](const std::string& s) -> double {
@@ -969,7 +1006,8 @@ inline Prepared prepare(const fs::path& source, const Args& args) {
     int v = integer(s, "model seed", 0);
     if (!seenSeeds.insert(v).second) throw std::runtime_error("Duplicate model seed: " + std::to_string(v));
   }
-  resolveJson(job, source, family, !result.source.empty(), args.option("max-template-date"));
+  const bool sandboxPaths = args.has("sandbox-paths");
+  resolveJson(job, source, family, !result.source.empty(), args.option("max-template-date"), sandboxPaths);
   expandCrosslinks(job);
   // A public prepared_input.cif can live elsewhere than its source. Resolve
   // external controls before publishing it, without duplicating the generated
@@ -977,10 +1015,10 @@ inline Prepared prepare(const fs::path& source, const Args& args) {
   if (!result.source.empty()) {
     auto [mode, payload] = controls(result.source);
     if (payload.get("chains")) for (auto& [id, body] : field(payload,"chains").o) {
-      fileField(body,"unpairedMsa","unpairedMsaPath",source);
-      fileField(body,"pairedMsa","pairedMsaPath",source);
+      resolveFileField(body,"unpairedMsa","unpairedMsaPath",source,sandboxPaths);
+      resolveFileField(body,"pairedMsa","pairedMsaPath",source,sandboxPaths);
       if (auto* templates=body.get("templates"); templates && templates->isArray())
-        for (auto& t:field(body,"templates").a) fileField(t,"mmcif","mmcifPath",source);
+        for (auto& t:field(body,"templates").a) resolveFileField(t,"mmcif","mmcifPath",source,sandboxPaths);
     }
     if (!mode.empty()) result.source["folding_input"]["json"]={dump(payload)};
     if (auto it=result.source.find("msa_paths_by_chain_id"); it!=result.source.end())

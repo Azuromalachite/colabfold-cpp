@@ -212,8 +212,18 @@ inline std::pair<double, double> geometryBounds(const double* ref, double tolera
 
 // the bonded-pair keys a * nPad + b as each a's sorted b's, so the overlap loop walks them beside its sorted pairs
 inline void exclusionsOf(const std::unordered_set<long long>& keys, int nPad, std::vector<std::vector<int>>& out) {
+  if (nPad <= 0) {
+    if (!keys.empty()) throw std::runtime_error("steer: exclusion key with non-positive nPad");
+    out.clear();
+    return;
+  }
   out.assign(nPad, {});
-  for (long long k : keys) out[k / nPad].push_back((int)(k % nPad));
+  for (long long k : keys) {
+    if (k < 0) throw std::runtime_error("steer: negative exclusion key");
+    const long long a = k / nPad, b = k % nPad;
+    if (a >= nPad || b >= nPad) throw std::runtime_error("steer: exclusion key out of bounds");
+    out[(size_t)a].push_back((int)b);
+  }
   for (auto& v : out) std::sort(v.begin(), v.end());
 }
 inline void exclusions(Tables& t) {

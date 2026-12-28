@@ -48,6 +48,89 @@ int main() {
     assert(file.good());
     return (dir / name).string();
   };
+  // Pin active rows at the exporter boundary, including OpenFold3's repeat-preserving main MSA.
+  auto msaRows = [&](std::string family, std::string chainB, std::string unpairedHit, bool selfOnly) {
+    auto protein = [](std::string id, std::string q, std::string u, bool paired) {
+      return R"({"protein":{"id":")" + id + R"(","sequence":")" + q + R"(","unpairedMsa":">q\n)" + q +
+          R"(\n>hit\n)" + u + R"(\n","pairedMsa":")" + (paired ? ">q\\n" + q + "\\n" : "") + R"(","templates":[]}})";
+    };
+    const auto job = write("msa.json", R"({"sequences":[)" + protein("A", "ACDEF", unpairedHit, !selfOnly) + "," +
+                           protein("B", chainB, chainB == "ACDEF" ? unpairedHit : "KKKKA", !selfOnly) + "]}");
+    const auto batch = exportAf3(Args(Flags{"--family=" + family, "--no-weights", "--job=" + job}));
+    const auto packed = values<int>(batch.entries, "batch.msaPacked");
+    std::vector<std::string> rows;
+    assert(packed.size() % 10 == 0);
+    for (size_t at = 0; at < packed.size(); at += 10) {
+      std::string row;
+      for (int c = 0; c < 10; ++c) {
+        const int cell = packed[at + c], code = cell & 255;
+        assert(code < 22 && ((cell >> 16) & 1) && ((cell >> 8) & 255) == 0);
+        row += "ARNDCQEGHILKMFPSTWYVX-"[code];
+      }
+      rows.push_back(row);
+    }
+    return rows;
+  };
+  for (auto family : {"boltz2", "intellifold2"})
+    assert((msaRows(family, "ACDEF", "ACDEG", false) == std::vector<std::string>{"ACDEFACDEF", "ACDEGACDEG"}));
+  // 3-chain Boltz-2 / IntelliFold-2 partial pairing: A and B share paired hit p1, C has query-only paired block
+  for (std::string family : {"boltz2", "intellifold2"}) {
+    const auto job = write("boltz_3chain_" + family + ".json", R"({"sequences":[
+      {"protein":{"id":"A","sequence":"AA","unpairedMsa":">q\nAA\n>u1\nAC\n","pairedMsa":">q\nAA\n>p1\nAD\n","templates":[]}},
+      {"protein":{"id":"B","sequence":"KK","unpairedMsa":">q\nKK\n>u1\nKM\n","pairedMsa":">q\nKK\n>p1\nKL\n","templates":[]}},
+      {"protein":{"id":"C","sequence":"DD","unpairedMsa":">q\nDD\n>u1\nDE\n","pairedMsa":">q\nDD\n>p1\n--\n","templates":[]}}
+    ]})");
+    const auto batch = exportAf3(Args(Flags{"--family=" + family, "--no-weights", "--job=" + job}));
+    const auto packed = values<int>(batch.entries, "batch.msaPacked");
+    std::vector<std::string> rows, flags;
+    for (size_t at = 0; at < packed.size(); at += 6) {
+      std::string row, flag;
+      for (int c = 0; c < 6; ++c) {
+        row += "ARNDCQEGHILKMFPSTWYVX-"[packed[at + c] & 255];
+        flag += ((packed[at + c] >> 17) & 1) ? '1' : '0';
+      }
+      rows.push_back(row); flags.push_back(flag);
+    }
+    assert((rows == std::vector<std::string>{"AAKKDD", "AAKKDD", "ADKLDE", "ADKL--", "ACKM--"}));
+    if (family == "boltz2")
+      assert((flags == std::vector<std::string>{"111111", "111111", "111100", "000000", "000000"}));
+  }
+  // Boltz-2 duplicate-query paired block collapses to unpaired only (no duplicate query row)
+  {
+    const auto job = write("boltz_dup_paired.json", R"({"sequences":[
+      {"protein":{"id":"A","sequence":"ACDEF","unpairedMsa":">q\nACDEF\n>u1\nACDEG\n","pairedMsa":">q\nACDEF\n>dup\nACDEF\n","templates":[]}},
+      {"protein":{"id":"B","sequence":"ACDEF","unpairedMsa":">q\nACDEF\n>u1\nACDEG\n","pairedMsa":">q\nACDEF\n>dup\nACDEF\n","templates":[]}}
+    ]})");
+    const auto batch = exportAf3(Args(Flags{"--family=boltz2", "--no-weights", "--job=" + job}));
+    const auto packed = values<int>(batch.entries, "batch.msaPacked");
+    assert(packed.size() == 20);
+  }
+  assert((msaRows("opendde", "ACDEF", "ACDEF", true) == std::vector<std::string>{"ACDEFACDEF"}));
+  // OpenDDE RNA duplicate-self MSA collapses to 1 row
+  {
+    const auto job = write("opendde_rna_self.json", R"({"sequences":[
+      {"rna":{"id":"A","sequence":"GCAUG","unpairedMsa":">q\nGCAUG\n>dup\nGCaaAUG\n"}}
+    ]})");
+    const auto batch = exportAf3(Args(Flags{"--family=opendde", "--no-weights", "--job=" + job}));
+    const auto packed = values<int>(batch.entries, "batch.msaPacked");
+    assert(packed.size() == 5);
+  }
+  // --template-slots refuses bare flag and non-positive integers
+  for (Flags bad : {Flags{"--template-slots"}, Flags{"--template-slots=0"}, Flags{"--template-slots=-5"}}) {
+    bool threw = false;
+    try { (void)templateSlots(Args(bad)); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
+  // readResidueNumbering refuses malformed JSON with std::runtime_error (not out_of_range)
+  for (std::string badJson : {std::string("[]"), std::string(R"({"sequences":[{}],"residueNumbering":{"A":[1]}})")}) {
+    bool threw = false;
+    try { (void)readResidueNumbering(Args(Flags{"--job=" + write("bad_rn.json", badJson)})); }
+    catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
+  const std::string repeated = R"(ACDEG\n>again\nACDEG)";
+  assert((msaRows("openbind0", "KKKKK", repeated, false) == std::vector<std::string>{"ACDEFKKKKK", "ACDEGKKKKA"}));
+  assert((msaRows("openfold3", "KKKKK", repeated, false) == std::vector<std::string>{"ACDEFKKKKK", "ACDEGKKKKA", "ACDEG-----"}));
   const std::string ccd = "--ccd=" + write("ccd.cif",
       "data_CA\n_chem_comp.id CA\n_chem_comp.type NON-POLYMER\nloop_\n_chem_comp_atom.atom_id\n"
       "_chem_comp_atom.type_symbol\n_chem_comp_atom.charge\n_chem_comp_atom.pdbx_model_Cartn_x_ideal\n"

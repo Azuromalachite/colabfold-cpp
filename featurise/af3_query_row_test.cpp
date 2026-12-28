@@ -80,5 +80,34 @@ int main() {
   crosslink("S:S", {{0, 1, modified("SEP")}, {1, 1, modified("SEP")}},
             {{0, 1, true, "N"}, {1, 1, true, "N"}}, 0, 2, true);
   crosslink("S", {{0, 1, modified("SEP")}}, {{0, 1, true, "N"}, {0, 1, true, "C"}}, 0, 1, false);
+  // CJW3-3: queryOnce deduplicates a query-only MSA on boltz2/rf3 even when paired with a ligand or nucleic chain.
+  const Component lig = parseCcdComponent(
+      "data_LIG\n_chem_comp.id LIG\n_chem_comp.type NON-POLYMER\n#\nloop_\n"
+      "_chem_comp_atom.atom_id\n_chem_comp_atom.type_symbol\n"
+      "_chem_comp_atom.pdbx_model_Cartn_x_ideal\n_chem_comp_atom.pdbx_model_Cartn_y_ideal\n"
+      "_chem_comp_atom.pdbx_model_Cartn_z_ideal\nC1 C 0 0 0\n#\n");
+  for (bool rf3 : {false, true}) {
+    FeaturiseOptions withLig;
+    withLig.queryOnce = true;
+    withLig.ligandMsaUnk = true;
+    withLig.ligandResidueRestype = rf3;
+    withLig.proteinOnlyMsa = true;
+    withLig.ligands = {lig};
+    withLig.msa = {{0, 0}};
+    assert(featuriseProtein("AA", withLig).sequences == 1);
+    withLig.msa = {{1, 2}};
+    assert(featuriseProtein("AA", withLig).sequences == 2);
+
+    FeaturiseOptions withDna;
+    withDna.queryOnce = true;
+    withDna.ligandMsaUnk = true;
+    withDna.ligandResidueRestype = rf3;
+    withDna.proteinOnlyMsa = true;
+    withDna.chainKinds = {"protein", "dna"};
+    withDna.msa = {{0, 0}};
+    assert(featuriseProtein("AA:AC", withDna).sequences == 1);
+    withDna.msa = {{1, 2}};
+    assert(featuriseProtein("AA:AC", withDna).sequences == 2);
+  }
   std::cout << "AF3 query-row and polymer-polymer bond controls passed\n";
 }

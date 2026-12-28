@@ -196,6 +196,7 @@ struct Entries {
   void empty(const std::string& name) { list.push_back({'t', name, "", {}}); }   // [] -> a float32 entry of length 0
 
   void write(const std::string& dir) const {
+    if (dir.empty()) throw std::runtime_error("cannot create " + dir);
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec || !std::filesystem::is_directory(dir, ec)) throw std::runtime_error("cannot create " + dir);

@@ -338,6 +338,7 @@ inline void validateStereo(const Block& block, bool annotated = true) {
     chem::Atom a;
     a.symbol=at(atoms,"type_symbol",i); a.element=elementNumber(upper(a.symbol));
     a.charge=integer(number(rfd4p::cif::safeFloat(at(atoms,"charge",i),0)),"CCD charge",INT32_MIN);
+    if (a.charge < -99 || a.charge > 99) throw std::runtime_error("CCD charge out of range");
     a.hasHydrogens=true; // The authored graph, with no inferred atoms.
     g.atoms.push_back(a);
     Vec3 point;

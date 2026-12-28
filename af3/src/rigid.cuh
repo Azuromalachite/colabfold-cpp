@@ -8,15 +8,62 @@
 // reflection is refused through the determinant's sign)
 inline void rigidAlign(float* x, const float* target, const float* w, int n,
                        float* eulerOut = nullptr, float eulerCoef = 0.f) {
-  double tot = 0, cx[3] = {0, 0, 0}, ct[3] = {0, 0, 0};
-  for (int a = 0; a < n; ++a) { tot += w[a]; for (int k = 0; k < 3; ++k) { cx[k] += w[a] * x[a * 3 + k]; ct[k] += w[a] * target[a * 3 + k]; } }
-  tot = std::max(tot, 1e-8);
-  for (int k = 0; k < 3; ++k) { cx[k] /= tot; ct[k] /= tot; }
-  double h[9] = {0};                                   // h[i][j] = sum w (t_i)(x_j)
+  double maxW = 0;
   for (int a = 0; a < n; ++a) {
-    if (w[a] == 0) continue;
-    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j)
-      h[i * 3 + j] += w[a] * (target[a * 3 + i] - ct[i]) * (x[a * 3 + j] - cx[j]);
+    double aw = std::fabs((double)w[a]);
+    if (aw > maxW) maxW = aw;
+  }
+  double invW = maxW > 0 ? 1.0 / maxW : 0.0;
+  double tot = 0, cx[3] = {0, 0, 0}, ct[3] = {0, 0, 0};
+  if (invW > 0) {
+    for (int a = 0; a < n; ++a) {
+      double wa = (double)w[a] * invW;
+      tot += wa;
+      for (int k = 0; k < 3; ++k) { cx[k] += wa * x[a * 3 + k]; ct[k] += wa * target[a * 3 + k]; }
+    }
+  }
+  double denom = std::max(tot, 1e-8 * invW);
+  double by = denom > 0 ? 1.0 / denom : 0.0;
+  for (int k = 0; k < 3; ++k) { cx[k] *= by; ct[k] *= by; }
+  // Normalize centered coordinates and weights before accumulating H (and H before H^T H)
+  // so large coordinates/weights cannot overflow to Infinity/NaN; the optimal rotation R is
+  // invariant to positive scalar rescaling (matching cpu/af3/diffusion/rigid-align.js).
+  double scaleX = 0, scaleTarget = 0;
+  if (invW > 0) {
+    for (int a = 0; a < n; ++a) {
+      if (w[a] == 0) continue;
+      for (int k = 0; k < 3; ++k) {
+        double dx = std::fabs((double)x[a * 3 + k] - cx[k]);
+        double dt = std::fabs((double)target[a * 3 + k] - ct[k]);
+        if (dx > scaleX) scaleX = dx;
+        if (dt > scaleTarget) scaleTarget = dt;
+      }
+    }
+  }
+  double invX = scaleX > 0 ? 1.0 / scaleX : 0.0;
+  double invTarget = scaleTarget > 0 ? 1.0 / scaleTarget : 0.0;
+  if (!std::isfinite(invX)) invX = 0.0;
+  if (!std::isfinite(invTarget)) invTarget = 0.0;
+  double h[9] = {0};                                   // h[i][j] = sum w (t_i)(x_j)
+  if (invW > 0 && invX > 0 && invTarget > 0) {
+    for (int a = 0; a < n; ++a) {
+      double wa = (double)w[a] * invW;
+      if (wa == 0) continue;
+      for (int i = 0; i < 3; ++i) {
+        double ti = ((double)target[a * 3 + i] - ct[i]) * invTarget;
+        for (int j = 0; j < 3; ++j)
+          h[i * 3 + j] += wa * ti * (((double)x[a * 3 + j] - cx[j]) * invX);
+      }
+    }
+  }
+  double hScale = 0;
+  for (int k = 0; k < 9; ++k) {
+    double ah = std::fabs(h[k]);
+    if (ah > hScale) hScale = ah;
+  }
+  if (hScale > 0) {
+    double invH = 1.0 / hScale;
+    if (std::isfinite(invH)) for (int k = 0; k < 9; ++k) h[k] *= invH;
   }
   // SVD of h through the eigendecomposition of h^T h
   double m[9], v[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -87,11 +134,11 @@ template <typename TX, typename TT>
 __global__ void __launch_bounds__(256)
 rigidAlignK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float* __restrict__ w, int n) {
   __shared__ double sRed[8][9];
-  __shared__ double sCx[3], sCt[3], sR[9];
+  __shared__ double sCx[3], sCt[3], sR[9], sScale[3];
   TX* x = xAll + (size_t)blockIdx.x * n * 3;
   const TT* target = targetAll + (size_t)blockIdx.x * n * 3;
   int tx = threadIdx.x, warp = tx >> 5, lane = tx & 31;
-  double tot = 0, cx0 = 0, cx1 = 0, cx2 = 0, ct0 = 0, ct1 = 0, ct2 = 0;
+  double maxW = 0;
   TX rx[16][3];
   TT rt[16][3];
   float rw[16];
@@ -103,21 +150,42 @@ rigidAlignK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float
       if (a >= n) break;
       float wa = w[a];
       rw[k] = wa;
-      TX x0 = x[a * 3], x1 = x[a * 3 + 1], x2 = x[a * 3 + 2];
-      TT t0 = target[a * 3], t1 = target[a * 3 + 1], t2 = target[a * 3 + 2];
-      rx[k][0] = x0; rx[k][1] = x1; rx[k][2] = x2;
-      rt[k][0] = t0; rt[k][1] = t1; rt[k][2] = t2;
-      double dw = wa;
-      tot += dw;
-      cx0 += dw * x0; cx1 += dw * x1; cx2 += dw * x2;
-      ct0 += dw * t0; ct1 += dw * t1; ct2 += dw * t2;
+      rx[k][0] = x[a * 3];      rx[k][1] = x[a * 3 + 1];      rx[k][2] = x[a * 3 + 2];
+      rt[k][0] = target[a * 3]; rt[k][1] = target[a * 3 + 1]; rt[k][2] = target[a * 3 + 2];
+      maxW = fmax(maxW, fabs((double)wa));
     }
   } else {
-    for (int a = tx; a < n; a += 256) {
-      double wa = w[a];
-      tot += wa;
-      cx0 += wa * x[a * 3];     cx1 += wa * x[a * 3 + 1];     cx2 += wa * x[a * 3 + 2];
-      ct0 += wa * target[a * 3]; ct1 += wa * target[a * 3 + 1]; ct2 += wa * target[a * 3 + 2];
+    for (int a = tx; a < n; a += 256) maxW = fmax(maxW, fabs((double)w[a]));
+  }
+  for (int o = 16; o; o >>= 1) maxW = fmax(maxW, __shfl_xor_sync(~0u, maxW, o));
+  if (lane == 0) sRed[warp][0] = maxW;
+  __syncthreads();
+  if (tx == 0) {
+    double mw = 0;
+    for (int k = 0; k < 8; ++k) mw = fmax(mw, sRed[k][0]);
+    sScale[0] = mw > 0 ? 1.0 / mw : 0.0;
+  }
+  __syncthreads();
+  const double invW = sScale[0];
+  double tot = 0, cx0 = 0, cx1 = 0, cx2 = 0, ct0 = 0, ct1 = 0, ct2 = 0;
+  if (invW > 0) {
+    if (reg) {
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        int a = tx + k * 256;
+        if (a >= n) break;
+        double dw = (double)rw[k] * invW;
+        tot += dw;
+        cx0 += dw * rx[k][0]; cx1 += dw * rx[k][1]; cx2 += dw * rx[k][2];
+        ct0 += dw * rt[k][0]; ct1 += dw * rt[k][1]; ct2 += dw * rt[k][2];
+      }
+    } else {
+      for (int a = tx; a < n; a += 256) {
+        double dw = (double)w[a] * invW;
+        tot += dw;
+        cx0 += dw * x[a * 3];     cx1 += dw * x[a * 3 + 1];     cx2 += dw * x[a * 3 + 2];
+        ct0 += dw * target[a * 3]; ct1 += dw * target[a * 3 + 1]; ct2 += dw * target[a * 3 + 2];
+      }
     }
   }
   for (int o = 16; o; o >>= 1) {
@@ -138,36 +206,73 @@ rigidAlignK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float
       x0 += sRed[k][1]; x1 += sRed[k][2]; x2 += sRed[k][3];
       y0 += sRed[k][4]; y1 += sRed[k][5]; y2 += sRed[k][6];
     }
-    if (t < 1e-8) t = 1e-8;
-    double invT = 1.0 / t;
+    double denom = fmax(t, 1e-8 * invW);
+    double invT = denom > 0 ? 1.0 / denom : 0.0;
     sCx[0] = x0 * invT; sCx[1] = x1 * invT; sCx[2] = x2 * invT;
     sCt[0] = y0 * invT; sCt[1] = y1 * invT; sCt[2] = y2 * invT;
   }
   __syncthreads();
   const double cx[3] = {sCx[0], sCx[1], sCx[2]}, ct[3] = {sCt[0], sCt[1], sCt[2]};
-  double h[9] = {0};
-  if (reg) {
+  double scaleX = 0, scaleT = 0;
+  if (invW > 0) {
+    if (reg) {
 #pragma unroll
-    for (int k = 0; k < 16; ++k) {
-      int a = tx + k * 256;
-      if (a >= n) break;
-      double wa = rw[k];
-      if (wa == 0) continue;
-      double dt0 = rt[k][0] - ct[0], dt1 = rt[k][1] - ct[1], dt2 = rt[k][2] - ct[2];
-      double dx0 = rx[k][0] - cx[0], dx1 = rx[k][1] - cx[1], dx2 = rx[k][2] - cx[2];
-      h[0] += wa * dt0 * dx0; h[1] += wa * dt0 * dx1; h[2] += wa * dt0 * dx2;
-      h[3] += wa * dt1 * dx0; h[4] += wa * dt1 * dx1; h[5] += wa * dt1 * dx2;
-      h[6] += wa * dt2 * dx0; h[7] += wa * dt2 * dx1; h[8] += wa * dt2 * dx2;
+      for (int k = 0; k < 16; ++k) {
+        int a = tx + k * 256;
+        if (a >= n) break;
+        if (rw[k] == 0) continue;
+        scaleX = fmax(scaleX, fmax(fabs((double)rx[k][0] - cx[0]), fmax(fabs((double)rx[k][1] - cx[1]), fabs((double)rx[k][2] - cx[2]))));
+        scaleT = fmax(scaleT, fmax(fabs((double)rt[k][0] - ct[0]), fmax(fabs((double)rt[k][1] - ct[1]), fabs((double)rt[k][2] - ct[2]))));
+      }
+    } else {
+      for (int a = tx; a < n; a += 256) {
+        if (w[a] == 0) continue;
+        scaleX = fmax(scaleX, fmax(fabs((double)x[a * 3] - cx[0]), fmax(fabs((double)x[a * 3 + 1] - cx[1]), fabs((double)x[a * 3 + 2] - cx[2]))));
+        scaleT = fmax(scaleT, fmax(fabs((double)target[a * 3] - ct[0]), fmax(fabs((double)target[a * 3 + 1] - ct[1]), fabs((double)target[a * 3 + 2] - ct[2]))));
+      }
     }
-  } else {
-    for (int a = tx; a < n; a += 256) {
-      double wa = w[a];
-      if (wa == 0) continue;
-      double dt0 = target[a * 3] - ct[0], dt1 = target[a * 3 + 1] - ct[1], dt2 = target[a * 3 + 2] - ct[2];
-      double dx0 = x[a * 3] - cx[0],      dx1 = x[a * 3 + 1] - cx[1],      dx2 = x[a * 3 + 2] - cx[2];
-      h[0] += wa * dt0 * dx0; h[1] += wa * dt0 * dx1; h[2] += wa * dt0 * dx2;
-      h[3] += wa * dt1 * dx0; h[4] += wa * dt1 * dx1; h[5] += wa * dt1 * dx2;
-      h[6] += wa * dt2 * dx0; h[7] += wa * dt2 * dx1; h[8] += wa * dt2 * dx2;
+  }
+  for (int o = 16; o; o >>= 1) {
+    scaleX = fmax(scaleX, __shfl_xor_sync(~0u, scaleX, o));
+    scaleT = fmax(scaleT, __shfl_xor_sync(~0u, scaleT, o));
+  }
+  if (lane == 0) { sRed[warp][0] = scaleX; sRed[warp][1] = scaleT; }
+  __syncthreads();
+  if (tx == 0) {
+    double sx = 0, st = 0;
+    for (int k = 0; k < 8; ++k) { sx = fmax(sx, sRed[k][0]); st = fmax(st, sRed[k][1]); }
+    double ix = sx > 0 ? 1.0 / sx : 0.0;
+    double it = st > 0 ? 1.0 / st : 0.0;
+    sScale[1] = isfinite(ix) ? ix : 0.0;
+    sScale[2] = isfinite(it) ? it : 0.0;
+  }
+  __syncthreads();
+  const double invX = sScale[1], invTgt = sScale[2];
+  double h[9] = {0};
+  if (invW > 0 && invX > 0 && invTgt > 0) {
+    if (reg) {
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        int a = tx + k * 256;
+        if (a >= n) break;
+        double wa = (double)rw[k] * invW;
+        if (wa == 0) continue;
+        double dt0 = ((double)rt[k][0] - ct[0]) * invTgt, dt1 = ((double)rt[k][1] - ct[1]) * invTgt, dt2 = ((double)rt[k][2] - ct[2]) * invTgt;
+        double dx0 = ((double)rx[k][0] - cx[0]) * invX,   dx1 = ((double)rx[k][1] - cx[1]) * invX,   dx2 = ((double)rx[k][2] - cx[2]) * invX;
+        h[0] += wa * dt0 * dx0; h[1] += wa * dt0 * dx1; h[2] += wa * dt0 * dx2;
+        h[3] += wa * dt1 * dx0; h[4] += wa * dt1 * dx1; h[5] += wa * dt1 * dx2;
+        h[6] += wa * dt2 * dx0; h[7] += wa * dt2 * dx1; h[8] += wa * dt2 * dx2;
+      }
+    } else {
+      for (int a = tx; a < n; a += 256) {
+        double wa = (double)w[a] * invW;
+        if (wa == 0) continue;
+        double dt0 = ((double)target[a * 3] - ct[0]) * invTgt, dt1 = ((double)target[a * 3 + 1] - ct[1]) * invTgt, dt2 = ((double)target[a * 3 + 2] - ct[2]) * invTgt;
+        double dx0 = ((double)x[a * 3] - cx[0]) * invX,        dx1 = ((double)x[a * 3 + 1] - cx[1]) * invX,        dx2 = ((double)x[a * 3 + 2] - cx[2]) * invX;
+        h[0] += wa * dt0 * dx0; h[1] += wa * dt0 * dx1; h[2] += wa * dt0 * dx2;
+        h[3] += wa * dt1 * dx0; h[4] += wa * dt1 * dx1; h[5] += wa * dt1 * dx2;
+        h[6] += wa * dt2 * dx0; h[7] += wa * dt2 * dx1; h[8] += wa * dt2 * dx2;
+      }
     }
   }
   for (int i = 0; i < 9; ++i) {
@@ -176,10 +281,16 @@ rigidAlignK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float
   }
   __syncthreads();
   if (tx == 0) {
+    double hScale = 0;
     for (int i = 0; i < 9; ++i) {
       double s = 0;
       for (int k = 0; k < 8; ++k) s += sRed[k][i];
       h[i] = s;
+      hScale = fmax(hScale, fabs(s));
+    }
+    if (hScale > 0) {
+      double invH = 1.0 / hScale;
+      if (isfinite(invH)) for (int i = 0; i < 9; ++i) h[i] *= invH;
     }
     double* m = sRed[0];
     double* v = sRed[1];
