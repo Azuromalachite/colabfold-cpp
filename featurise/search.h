@@ -99,6 +99,10 @@ inline Response httpOnce(const std::string& url, const std::vector<std::pair<std
   int fd = mkstemp(tmpl);
   if (fd < 0) throw std::runtime_error("cannot make a temporary file");
   close(fd);
+  struct TempFileGuard {
+    const char* path;
+    ~TempFileGuard() { if (path) std::remove(path); }
+  } guard{tmpl};
   std::string command = "curl -s -L --proto =https,http --proto-redir =https,http" + CURL_AGENT +
                         " --connect-timeout 60 --speed-limit 1024 --speed-time 120 -o " + shellQuote(tmpl) + " -w '%{http_code}'";
   if (form) {
@@ -111,7 +115,6 @@ inline Response httpOnce(const std::string& url, const std::vector<std::pair<std
   Response r;
   r.status = status == 0 ? std::atoi(code.c_str()) : 0;
   r.body = readFile(tmpl);
-  std::remove(tmpl);
   return r;
 }
 

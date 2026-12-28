@@ -167,6 +167,48 @@ int main() {
     assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
   }
 
+  // 7. StringArray must reject non-integer float offsets and indices (positive and negative).
+  {
+    auto floatBin = [](const std::vector<float>& xs) {
+      std::string s(xs.size() * 4, '\0');
+      std::memcpy(&s[0], xs.data(), s.size());
+      return s;
+    };
+    auto decodeStringArray = [&](const std::string& offBytes, int offType,
+                                 const std::string& idxBytes, int idxType) {
+      Msg data; data.k = Msg::Bin; data.s = idxBytes;
+      Msg enc; enc.k = Msg::Arr;
+      Msg sa; sa.k = Msg::Map;
+      auto put = [&](Msg& m, const std::string& k, Msg v) { m.m.push_back({k, std::move(v)}); };
+      auto mkBa = [&](int t) {
+        Msg ba; ba.k = Msg::Map;
+        Msg k; k.k = Msg::Str; k.s = "ByteArray"; put(ba, "kind", k);
+        Msg ty; ty.k = Msg::Int; ty.i = t; put(ba, "type", ty);
+        Msg arr; arr.k = Msg::Arr; arr.a.push_back(ba);
+        return arr;
+      };
+      Msg kind; kind.k = Msg::Str; kind.s = "StringArray"; put(sa, "kind", kind);
+      Msg sd; sd.k = Msg::Str; sd.s = "ABCD"; put(sa, "stringData", sd);
+      Msg off; off.k = Msg::Bin; off.s = offBytes; put(sa, "offsets", off);
+      put(sa, "offsetEncoding", mkBa(offType));
+      put(sa, "dataEncoding", mkBa(idxType));
+      enc.a.push_back(sa);
+      (void)decode(data, enc);
+    };
+    // Float32 offsets {0.9f, 3.7f} (ByteArray type 32 = float32)
+    expectThrows([&] {
+      decodeStringArray(floatBin({0.9f, 3.7f}), 32, std::string(1, '\x00'), 4);
+    });
+    // Float32 positive non-integer index {0.9f}
+    expectThrows([&] {
+      decodeStringArray(std::string("\x00\x04", 2), 4, floatBin({0.9f}), 32);
+    });
+    // Float32 negative non-integer index {-0.5f}
+    expectThrows([&] {
+      decodeStringArray(std::string("\x00\x04", 2), 4, floatBin({-0.5f}), 32);
+    });
+  }
+
   std::cout << "bcif safety, UB, and canonicalization tests passed\n";
   return 0;
 }

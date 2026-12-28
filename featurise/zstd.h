@@ -86,6 +86,11 @@ inline std::string decompress(const std::string& in, const char* what = "input",
   auto release = z.release;
 
   void* ds = create();
+  struct DStreamGuard {
+    void* ds;
+    size_t (*release)(void*);
+    ~DStreamGuard() { if (ds) release(ds); }
+  } guard{ds, release};
   init(ds);
   std::string out;
   // Leave the buffer uninitialized. Both appends read only the zo.pos bytes written by step.
@@ -95,7 +100,6 @@ inline std::string decompress(const std::string& in, const char* what = "input",
   size_t lastRc = 0;
   auto appendBounded = [&](size_t n) {
     if (n > maxBytes || out.size() > maxBytes - n) {
-      release(ds);
       throw std::runtime_error(std::string(what) + ": zstd: decompressed size exceeds limit (" +
                                std::to_string(maxBytes) + " bytes)");
     }
@@ -106,8 +110,7 @@ inline std::string decompress(const std::string& in, const char* what = "input",
     Out zo{buf.get(), chunk, 0};
     lastRc = step(ds, &zo, &zi);
     if (isError(lastRc)) {
-      fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
-      exit(1);
+      throw std::runtime_error(std::string(what) + ": zstd: " + errName(lastRc));
     }
     appendBounded(zo.pos);
     // Stop only when neither input nor output moved; an empty frame advances zi.pos with zo.pos == 0.
@@ -119,13 +122,13 @@ inline std::string decompress(const std::string& in, const char* what = "input",
     Out zo{buf.get(), chunk, 0};
     lastRc = step(ds, &zo, &none);
     if (isError(lastRc)) {
-      fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
-      exit(1);
+      throw std::runtime_error(std::string(what) + ": zstd: " + errName(lastRc));
     }
     appendBounded(zo.pos);
     if (zo.pos == 0) break;
   }
   release(ds);
+  guard.ds = nullptr;
   if (lastRc != 0 || zi.pos < zi.size) {
     fprintf(stderr, "%s: zstd: truncated stream\n", what);
     exit(1);

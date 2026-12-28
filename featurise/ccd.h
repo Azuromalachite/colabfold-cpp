@@ -192,7 +192,7 @@ struct CifLoopView {
   size_t numRows() const { return columns.empty() ? 0 : cells.size() / columns.size(); }
   std::string_view cell(size_t r, size_t c) const { return cells[r * columns.size() + c]; }
   int col(std::string_view name) const {
-    for (size_t i = 0; i < columns.size(); ++i) if (columns[i] == name) return (int)i;
+    for (size_t i = 0; i < columns.size(); ++i) if (cif_detail::ciEq(columns[i], name)) return (int)i;
     return -1;
   }
 };
@@ -389,11 +389,14 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
       if (!block.empty() && block.back() == '\r') block.pop_back();
       bool closed = false;
       std::string_view afterClose;
+      size_t afterClosePos = pos;
       while (pos <= n) {
+        const size_t closeStart = pos;
         const auto next = cif_detail::nextRawLine(text, pos);
         if (!next.empty() && next.front() == ';') {
           closed = true;
           afterClose = cif_detail::trimView(next.substr(1));
+          afterClosePos = closeStart + 1;
           break;
         }
         std::string_view part = next;
@@ -402,7 +405,12 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
         block.append(part.data(), part.size());
       }
       if (!closed) throw std::runtime_error(std::string(prefix) + " has an unterminated mmCIF text field");
-      if (!inHeader) continue;
+      if (!inHeader) {
+        if (!afterClose.empty() && afterClose[0] != '#' &&
+            (afterClosePos >= n || text[afterClosePos] != ';'))
+          pos = afterClosePos;
+        continue;
+      }
       if (loopHeader) {
         loop.singleStorage.push_back(trimWs(block));
         loop.cells.emplace_back(loop.singleStorage.back());
@@ -412,7 +420,7 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
           appendRowTokens(afterClose, pos);
         }
       } else {
-        if (single.empty() || single.back().first != loop.columns.back()) {
+        if (single.empty() || !cif_detail::ciEq(single.back().first, loop.columns.back())) {
           loop.singleStorage.push_back(trimWs(block));
           single.emplace_back(loop.columns.back(), loop.singleStorage.size() - 1);
         }
@@ -447,9 +455,15 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
       continue;
     }
     std::vector<std::string_view> tags;
-    if (cif_detail::loopColumns(text, raw, pos, tags)) {
+    size_t loopPos = pos;
+    if (cif_detail::loopColumns(text, raw, loopPos, tags)) {
       if (!loop.columns.empty()) break;
-      if (tags.empty() || !hasTagPrefix(tags.front())) continue;
+      if (tags.empty()) { pos = loopPos; continue; }
+      if (!hasTagPrefix(tags.front())) {
+        if (!cif_detail::rewindEmptyLoopTrailingScalar(text, tags, pos)) pos = loopPos;
+        continue;
+      }
+      pos = loopPos;
       loop.columns.reserve(tags.size());
       for (auto tag : tags) {
         if (!hasTagPrefix(tag)) throw std::runtime_error(std::string(prefix) + ": mixed categories in loop");
@@ -491,7 +505,7 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
     if (!inHeader) continue;
     if (isEnd(trimmed)) break;
     if (!loopHeader) {
-      if (!single.empty() && single.back().first == loop.columns.back()) continue;
+      if (!single.empty() && cif_detail::ciEq(single.back().first, loop.columns.back())) continue;
       auto nextFields = cifFields(std::string(trimmed));
       if (!nextFields.empty() && nextFields[0][0] != '#') {
         single.emplace_back(loop.columns.back(), loop.singleStorage.size());
@@ -509,7 +523,7 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
     loop.cells.reserve(loop.columns.size());
     for (std::string_view item : loop.columns) {
       std::string_view v;
-      for (const auto& [k, idx] : single) if (k == item) { v = loop.singleStorage[idx]; break; }
+      for (const auto& [k, idx] : single) if (cif_detail::ciEq(k, item)) { v = loop.singleStorage[idx]; break; }
       loop.cells.push_back(v);
     }
   }
@@ -540,10 +554,6 @@ inline std::string cifValue(const std::string& text, const std::string& key) {
   const std::string_view keyPrefix = (dot != std::string::npos && dot > 0 && dot + 1 < key.size())
                                          ? std::string_view(key).substr(0, dot + 1)
                                          : std::string_view();
-  auto tagCategory = [](std::string_view tag) -> std::string_view {
-    const size_t d = tag.find('.');
-    return d == std::string_view::npos ? tag : tag.substr(0, d + 1);
-  };
   auto firstValue = [](std::string_view value) {
     return stripQuotes(cifFields(std::string(value)).front());
   };
@@ -559,22 +569,7 @@ inline std::string cifValue(const std::string& text, const std::string& key) {
       std::vector<std::string_view> tags;
       size_t loopPos = pos;
       cif_detail::loopColumns(tv, raw, loopPos, tags);
-      // If a different-category tag appears with an inline value on the same line (e.g. an empty
-      // `loop_\n_x.a` followed by scalar `_chem_comp.id inline`), stop the loop header before it.
-      if (tags.size() >= 2) {
-        const std::string_view firstCat = tagCategory(tags.front());
-        const std::string_view lastTag = tags.back();
-        if (!cif_detail::ciStartsWith(lastTag, firstCat) || tagCategory(lastTag).size() != firstCat.size()) {
-          const size_t lastEnd = (size_t)(lastTag.data() - tv.data()) + lastTag.size();
-          size_t eol = tv.find('\n', lastEnd);
-          if (eol == std::string_view::npos) eol = n;
-          const std::string_view tail = cif_detail::trimView(tv.substr(lastEnd, eol - lastEnd));
-          if (!tail.empty() && tail[0] != '#') {
-            pos = (size_t)(lastTag.data() - tv.data());
-            continue;
-          }
-        }
-      }
+      if (cif_detail::rewindEmptyLoopTrailingScalar(tv, tags, pos)) continue;
       pos = loopPos;
       if (firstMatchingLoopPos == std::string_view::npos && !keyPrefix.empty() && !tags.empty()) {
         bool allMatch = true;
@@ -625,7 +620,7 @@ inline std::string cifValue(const std::string& text, const std::string& key) {
     const CifLoopView loop = loopViewOf(tv.substr(firstMatchingLoopPos), prefix);
     if (loop.numRows() > 0) {
       for (size_t idx = 0; idx < loop.columns.size(); ++idx) {
-        if (loop.columns[idx].size() == field.size() && cif_detail::ciStartsWith(loop.columns[idx], field))
+        if (cif_detail::ciEq(loop.columns[idx], field))
           return std::string(loop.cell(0, idx));
       }
     }
@@ -797,24 +792,7 @@ inline ChemCompMeta scanChemCompMeta(std::string_view text) {
     std::vector<std::string_view> tags;
     size_t loopPos = pos;
     if (cif_detail::loopColumns(text, raw, loopPos, tags)) {
-      auto tagCategory = [](std::string_view tag) -> std::string_view {
-        const size_t d = tag.find('.');
-        return d == std::string_view::npos ? tag : tag.substr(0, d + 1);
-      };
-      if (tags.size() >= 2) {
-        const std::string_view firstCat = tagCategory(tags.front());
-        const std::string_view lastTag = tags.back();
-        if (!cif_detail::ciStartsWith(lastTag, firstCat) || tagCategory(lastTag).size() != firstCat.size()) {
-          const size_t lastEnd = (size_t)(lastTag.data() - text.data()) + lastTag.size();
-          size_t eol = text.find('\n', lastEnd);
-          if (eol == std::string_view::npos) eol = n;
-          const std::string_view tail = cif_detail::trimView(text.substr(lastEnd, eol - lastEnd));
-          if (!tail.empty() && tail[0] != '#') {
-            pos = (size_t)(lastTag.data() - text.data());
-            continue;
-          }
-        }
-      }
+      if (cif_detail::rewindEmptyLoopTrailingScalar(text, tags, pos)) continue;
       pos = loopPos;
       if (firstChemCompLoopPos == std::string_view::npos && !tags.empty()) {
         bool allMatch = true;
@@ -870,15 +848,26 @@ inline ChemCompMeta scanChemCompMeta(std::string_view text) {
         std::string block(next.substr(1));
         if (!block.empty() && block.back() == '\r') block.pop_back();
         bool closed = false;
+        std::string_view afterClose;
+        size_t afterClosePos = pos;
         while (pos <= n) {
+          const size_t closeStart = pos;
           const auto nl = cif_detail::nextRawLine(text, pos);
-          if (!nl.empty() && nl.front() == ';') { closed = true; break; }
+          if (!nl.empty() && nl.front() == ';') {
+            closed = true;
+            afterClose = cif_detail::trimView(nl.substr(1));
+            afterClosePos = closeStart + 1;
+            break;
+          }
           std::string_view part = nl;
           if (!part.empty() && part.back() == '\r') part.remove_suffix(1);
           if (!block.empty()) block += '\n';
           block.append(part.data(), part.size());
         }
         if (!closed) throw std::runtime_error("_chem_comp has an unterminated mmCIF semicolon text block");
+        if (!afterClose.empty() && afterClose[0] != '#' &&
+            (afterClosePos >= n || text[afterClosePos] != ';'))
+          pos = afterClosePos;
         assignField(which, trimWs(block));
         break;
       }

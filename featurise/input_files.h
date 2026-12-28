@@ -337,12 +337,12 @@ inline std::string read(const fs::path& path) {
       }
     }
   }
-  if (zstd::isCompressed(bytes)) return zstd::decompress(bytes, pstr.c_str());
+  constexpr size_t MAX_DECOMPRESSED_BYTES = (size_t)256ULL << 20;
+  if (zstd::isCompressed(bytes)) return zstd::decompress(bytes, pstr.c_str(), MAX_DECOMPRESSED_BYTES);
   const bool gzip = bytes.compare(0, 2, "\x1f\x8b") == 0;
   const bool xz = bytes.compare(0, 6, std::string("\xfd" "7zXZ\0", 6)) == 0;
   if (!gzip && !xz) return bytes;
   int status = 0;
-  constexpr size_t MAX_DECOMPRESSED_BYTES = (size_t)256ULL << 20;
   const auto text = search::runCapture(std::string(gzip ? "gzip" : "xz") +
       " -dc < " + search::shellQuote(pstr), status, MAX_DECOMPRESSED_BYTES);
   if (status) throw std::runtime_error("Cannot decompress " + pstr);

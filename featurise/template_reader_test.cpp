@@ -153,5 +153,106 @@ int main() {
   coordinates();
   residueIds();
   quotedSequence();
+
+  // Regression tests for PR 1 audit findings (#1-#4).
+  {
+    // #1: Case-insensitive CifLoopView::col and single-row key comparisons.
+    const std::string upperLig =
+        "DATA_LIG\n"
+        "_CHEM_COMP.ID LIG\n"
+        "_CHEM_COMP.TYPE NON-POLYMER\n"
+        "LOOP_\n"
+        "_CHEM_COMP_ATOM.ATOM_ID\n"
+        "_CHEM_COMP_ATOM.TYPE_SYMBOL\n"
+        "_CHEM_COMP_ATOM.PDBX_MODEL_CARTN_X_IDEAL\n"
+        "_CHEM_COMP_ATOM.PDBX_MODEL_CARTN_Y_IDEAL\n"
+        "_CHEM_COMP_ATOM.PDBX_MODEL_CARTN_Z_IDEAL\n"
+        "FE Fe 0.0 0.0 0.0\n"
+        "C1 C 2.0 0.0 0.0\n"
+        "LOOP_\n"
+        "_CHEM_COMP_BOND.ATOM_ID_1\n"
+        "_CHEM_COMP_BOND.ATOM_ID_2\n"
+        "_CHEM_COMP_BOND.VALUE_ORDER\n"
+        "_CHEM_COMP_BOND.PDBX_METAL_COORDINATION_FLAG\n"
+        "FE C1 SING Y\n";
+    const auto av = loopViewOf(upperLig, "_chem_comp_atom");
+    assert(av.col("atom_id") == 0 && av.col("type_symbol") == 1 && av.numRows() == 2);
+    const auto comp = parseCcdComponent(upperLig);
+    assert(comp.code == "LIG" && comp.atoms.size() == 2 && comp.atoms[0].name == "FE" && comp.atoms[1].name == "C1");
+    bool metalThrew = false;
+    try { rejectDeclaredCcdMetalBonds(upperLig); } catch (const std::runtime_error&) { metalThrew = true; }
+    assert(metalThrew);
+
+    const std::string singleUpper =
+        "DATA_S\n"
+        "_CHEM_COMP_ATOM.ATOM_ID\n;C1\n;\n"
+        "_CHEM_COMP_ATOM.Type_Symbol C\n";
+    const auto sv = loopViewOf(singleUpper, "_chem_comp_atom");
+    assert(sv.col("atom_id") == 0 && sv.col("type_symbol") == 1 && sv.numRows() == 1);
+    assert(sv.cell(0, 0) == "C1" && sv.cell(0, 1) == "C");
+  }
+  {
+    // #2: loopViewOf rolls back when an empty unrelated loop_ is followed by a scalar tag.
+    const std::string emptyLoop =
+        "data_X\n"
+        "loop_\n"
+        "_other.a\n"
+        "_chem_comp_atom.atom_id C1\n"
+        "_chem_comp_atom.type_symbol C\n";
+    const auto lv = loopViewOf(emptyLoop, "_chem_comp_atom");
+    assert(lv.columns.size() == 2 && lv.numRows() == 1);
+    assert(lv.cell(0, 0) == "C1" && lv.cell(0, 1) == "C");
+  }
+  {
+    // #3: occupancy validation parity between single-line and multiline paths when altLoc is empty.
+    const std::string badSingle =
+        "data_occ\nloop_\n_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n_atom_site.label_seq_id\n_atom_site.label_alt_id\n"
+        "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n"
+        "ATOM CA ALA A 1 . 0.0 0.0 0.0 1.0junk\n";
+    const std::string badMulti =
+        "data_occ\nloop_\n_atom_site.group_PDB\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n"
+        "_atom_site.label_asym_id\n_atom_site.label_seq_id\n_atom_site.label_alt_id\n"
+        "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n"
+        "ATOM\n;CA\n;\nALA A 1 . 0.0 0.0 0.0 1.0junk\n";
+    for (const std::string& txt : {badSingle, badMulti}) {
+      bool threw = false;
+      try { (void)residuesFromCif(txt, nullptr); } catch (const std::runtime_error& e) {
+        threw = std::string(e.what()).find("occupancy") != std::string::npos;
+      }
+      assert(threw);
+    }
+  }
+  {
+    // #4a: parseCifAtoms(cif, rnaTemplate=true) with `; loop_` on closing semicolon line.
+    const std::string rnaTwoLoops =
+        "data_rna\n"
+        "loop_\n_atom_site.label_atom_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.pdbx_PDB_ins_code\n"
+        "CA 1 2 3\n;note\n; loop_\n"
+        "_atom_site.label_atom_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+        "N 4 5 6\n";
+    const auto rnaAtoms = parseCifAtoms(rnaTwoLoops, /*rnaTemplate=*/true);
+    assert(rnaAtoms.size() == 2 && rnaAtoms[0].name == "CA" && rnaAtoms[1].name == "N");
+
+    // #4b: scalar tag following closing column-1 ';' on the same line.
+    const std::string afterSemi =
+        "data_Y\n_other.note\n;hello\n; _chem_comp.id FOO\n";
+    assert(cifValue(afterSemi, "_chem_comp.id") == "FOO");
+    assert(scanChemCompMeta(afterSemi).code == "FOO");
+    const auto cv = loopViewOf(afterSemi, "_chem_comp");
+    assert(cv.numRows() == 1 && cv.col("id") == 0 && cv.cell(0, 0) == "FOO");
+
+    // Cleanup: semicolon field with loop_ inside _entity_poly_seq must not truncate bodyEnd.
+    const std::string polySemi =
+        "data_ps\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n"
+        "1 1 ALA\n;loop_\n_fake.tag\n;\n1 2 GLY\n" +
+        atoms + label + "CA ALA X 1 A 1 ? 1 2 3 1\nCA GLY X 1 A 2 ? 4 5 6 2\n";
+    assert(parseCifPolySeq(polySemi).at("1").size() == 2);
+    TemplatePolicy pol;
+    pol.boltzOffsets = true;
+    const auto ps = residuesFromCif(polySemi, nullptr, pol);
+    assert(ps.sequence == "AG" && (ps.fullSequence == std::vector<std::string>{"ALA", "GLY"}));
+  }
+
   std::cout << "Template reader passed\n";
 }

@@ -203,9 +203,6 @@ namespace cif_detail {
 inline bool isAsciiWs(unsigned char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
 inline unsigned char toLowerAscii(unsigned char c) { return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c; }
 inline unsigned char toUpperAscii(unsigned char c) { return (c >= 'a' && c <= 'z') ? (unsigned char)(c - 32) : c; }
-inline bool ciEq(std::string_view s, std::string_view rhs) {
-  return s.size() == rhs.size() && ciStartsWith(s, rhs);
-}
 inline size_t ciFind(std::string_view hay, std::string_view needle) {
   if (needle.empty()) return 0;
   if (hay.size() < needle.size()) return std::string_view::npos;
@@ -964,10 +961,13 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
         };
         std::string textVal(stripCr(rawLine.substr(1)));
         std::string_view afterClose;
+        size_t afterClosePos = pos;
         while (pos <= n) {
+          const size_t closeStart = pos;
           std::string_view next = cif_detail::nextRawLine(text, pos);
           if (!next.empty() && next[0] == ';') {
             afterClose = cif_detail::trimView(next.substr(1));
+            afterClosePos = closeStart + 1;
             break;
           }
           textVal.push_back('\n');
@@ -977,6 +977,9 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
         pending.emplace_back(cif_detail::trimView(textVal));
         if (!afterClose.empty() && afterClose[0] != '#') {
           if (cif_detail::isLoopTerminator(afterClose)) {
+            if (rnaTemplate && cif_detail::ciStartsWith(afterClose, "loop_") &&
+                (afterClose.size() == 5 || cif_detail::isAsciiWs((unsigned char)afterClose[5])))
+              pos = afterClosePos;
             stopAfterFlush = true;
           } else {
             cif_detail::splitFields(afterClose, row);
@@ -1084,7 +1087,9 @@ inline void parsePolySeqLoopBody(
   const size_t n = text.size();
   while (stopAtEnd ? (pos < limit) : (pos <= n)) {
     const size_t saved = pos;
-    std::string_view line = nextLine(text, pos);
+    std::string_view raw = nextRawLine(text, pos);
+    if (!raw.empty() && raw[0] == ';') { skipTextField(text, pos); continue; }
+    std::string_view line = trimView(raw);
     if (line.empty() || line[0] == '#') continue;
     if (isLoopTerminator(line)) {
       if (!stopAtEnd && saved < n) pos = saved;
@@ -1252,19 +1257,20 @@ inline CifDocIndex scanCifDocIndex(std::string_view tv) {
       if (ce >= 0 && cn >= 0 && cm >= 0) {
         const size_t bodyStart = pos;
         size_t bodyEnd = pos;
-        bool sawSemicolon = false;
         while (pos <= n) {
           const size_t saved = pos;
           std::string_view raw = nextRawLine(tv, pos);
-          if (!raw.empty() && raw[0] == ';') sawSemicolon = true;
+          if (!raw.empty() && raw[0] == ';') {
+            skipTextField(tv, pos);
+            bodyEnd = pos;
+            continue;
+          }
           std::string_view l = trimView(raw);
           if (l.empty() || l[0] == '#') { bodyEnd = pos; continue; }
           if (isLoopTerminator(l)) { if (saved < n) pos = saved; break; }
           bodyEnd = pos;
         }
         idx.polySeqLoops.push_back({ce, cn, cm, columns.size(), bodyStart, bodyEnd});
-        // If a column-1 ';' text field appeared inside the loop body, rewind so the outer loop walks it by CIF rules.
-        if (sawSemicolon) pos = bodyStart;
       }
       continue;
     }
@@ -1568,6 +1574,7 @@ inline TemplateStructure residuesFromCifWithIndex(
         const double x = cif_detail::parseCifOptionalDouble(pick(cX, "?"), "Cartn_x");
         const double y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
         const double z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
+        const double rawOcc = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
             !std::isfinite((float)x) || !std::isfinite((float)y) || !std::isfinite((float)z))
           continue;
@@ -1582,12 +1589,8 @@ inline TemplateStructure residuesFromCifWithIndex(
         }
         std::string_view altLoc = pick(cAlt, "");
         if (altLoc == "." || altLoc == "?") altLoc = {};
-        double occ = 0.0;
-        if (!altLoc.empty()) {
-          anyAltLoc = true;
-          const double rawOcc = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
-          occ = std::isnan(rawOcc) || rawOcc == 0 ? 0 : rawOcc;
-        }
+        if (!altLoc.empty()) anyAltLoc = true;
+        const double occ = std::isnan(rawOcc) || rawOcc == 0 ? 0 : rawOcc;
         atoms.push_back({pick(cAuthAtom, pick(cLabelAtom, "")), altLoc, comp, lch, pick(cEntity, ""),
                          auth, iCode, label, x, y, z, occ, lab ? (int)lseq : 0, lab});
       }

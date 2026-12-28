@@ -280,7 +280,8 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
       size_t dictBytes = 0;
       for (size_t i = 0; i + 1 < offsets.num.size(); ++i) {
         const double lo = offsets.num[i], hi = offsets.num[i + 1];
-        if (!std::isfinite(lo) || !std::isfinite(hi) || lo < 0.0 || hi < lo || hi > (double)text.size())
+        if (!std::isfinite(lo) || !std::isfinite(hi) || std::floor(lo) != lo || std::floor(hi) != hi ||
+            lo < 0.0 || hi < lo || hi > (double)text.size())
           throw std::runtime_error("BinaryCIF: StringArray offset out of range");
         const size_t len = (size_t)(hi - lo);
         if (len > MAX_DECODED_STRING_BYTES || dictBytes > MAX_DECODED_STRING_BYTES - len)
@@ -293,7 +294,8 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
       v.str.reserve(indices.num.size());
       size_t localBytes = 0;
       for (const double ix : indices.num) {
-        if (!std::isfinite(ix)) throw std::runtime_error("BinaryCIF: non-finite StringArray index");
+        if (!std::isfinite(ix) || std::floor(ix) != ix)
+          throw std::runtime_error("BinaryCIF: non-integer StringArray index");
         if (ix < 0.0) { v.str.emplace_back(); continue; }
         if (ix >= (double)strings.size()) throw std::runtime_error("BinaryCIF: StringArray index out of range");
         const string& item = strings[(size_t)ix];
@@ -394,11 +396,22 @@ inline cif::Block parseStructure(const string& bytes) {
 inline string readStructureFile(const string& path, bool* ok) {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) { *ok = false; return string(); }
+  struct FileGuard {
+    FILE* f;
+    ~FileGuard() { if (f) fclose(f); }
+  } guard{f};
+  constexpr size_t MAX_STRUCTURE_BYTES = (size_t)1ULL << 30;
   string bytes;
   char buf[65536];
   size_t got;
-  while ((got = fread(buf, 1, sizeof buf, f)) > 0) bytes.append(buf, got);
+  while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
+    if (got > MAX_STRUCTURE_BYTES || bytes.size() > MAX_STRUCTURE_BYTES - got)
+      throw std::runtime_error(path + ": structure file exceeds limit (" + std::to_string(MAX_STRUCTURE_BYTES) + " bytes)");
+    bytes.append(buf, got);
+  }
+  if (ferror(f)) throw std::runtime_error(path + ": failed reading structure file");
   fclose(f);
+  guard.f = nullptr;
   *ok = true;
   if (bytes.size() > 2 && (uint8_t)bytes[0] == 0x1f && (uint8_t)bytes[1] == 0x8b) {
     int pipefd[2];
