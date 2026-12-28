@@ -1352,17 +1352,17 @@ inline void chiralGuidance(const std::vector<int>& chiralKeys, const std::vector
 // conformer takes. boltz/model/potentials/potentials.py StereoBondPotential and
 // protenix/tfg/potentials.py's of the same name: a flat bottom on |phi|, held in
 // [pi - buffer, +inf) where the reference is trans and (-inf, buffer] where it is cis, k = 1.
-// Both models use 0.52360 rad - they agree here, as they did on the inter-chain bond and did not
-// on chirality (0.52360 against 0.34906).
+// Both models use a 0.52360 rad buffer on this term.
 //
 // A ligand span and a modified span carry their own atom-level bonds, so the quadruple is found
 // there: a double bond j=k, a substituent i on j and l on k, by lowest index so the choice is
 // deterministic. The bond must be a BRIDGE - removing it separates j from k - which leaves out
 // ring and aromatic double bonds, whose geometry is planarity rather than cis or trans.
 //
-// Boltz takes its bonds from RDKit's stereo perception; this measures the reference conformer.
-// Equivalent - keep the reference geometry - rather than the same table.
-inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::vector<float>& orient) {
+// Both references use RDKit stereo tags. CompBond carries order alone, so this bridge rule
+// remains an approximation, even when the orientation of a selected quadruple agrees.
+inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::vector<float>& orient,
+                           bool protenix = false) {
   index.clear(); orient.clear();
 #if LF_PHYS_GUIDE
   const int dense = batch.dense;
@@ -1388,6 +1388,18 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
 
   // one span's double bonds, its atoms living at tokens [from, from + count), an atom a token
   auto spanBonds = [&](int from, int count, const std::vector<CompBond>& bonds) {
+    if (bonds.empty()) return;
+    if (protenix) {
+      // geometry_featurizer.py skips the entire component if any element belongs to
+      // METAL_ATOMIC_NUMBERS. This exclusion applies to residue geometry only.
+      for (int k = 0; k < count; ++k) {
+        const size_t slot = (size_t)(from + k) * dense;
+        if (slot >= batch.refElement.size()) return;
+        const int z = batch.refElement[slot];
+        if (z == 3 || z == 4 || (z >= 11 && z <= 13) || (z >= 19 && z <= 31) ||
+            (z >= 37 && z <= 51) || (z >= 55 && z <= 84) || (z >= 87 && z <= 118)) return;
+      }
+    }
     std::vector<std::vector<int>> nb((size_t)count);
     for (const auto& b : bonds) {
       if (b.from < 0 || b.to < 0 || b.from >= count || b.to >= count) continue;
@@ -1420,13 +1432,14 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
       if (phi < 0) continue;
       index.push_back((float)si); index.push_back((float)sj);
       index.push_back((float)sk); index.push_back((float)sl);
-      orient.push_back(phi > 1.5707963267948966 ? 1.f : 0.f);   // (trans above a right angle)
+      constexpr double halfPi = 1.5707963267948966;
+      orient.push_back((protenix ? phi >= halfPi : phi > halfPi) ? 1.f : 0.f);
     }
   };
   for (const auto& sp : batch.ligandSpans) spanBonds(sp.from, sp.count, sp.bonds);
   for (const auto& sp : batch.modifiedSpans) if (!sp.oneToken) spanBonds(sp.from, sp.count, sp.bonds);
 #else
-  (void)batch; (void)index; (void)orient;
+  (void)batch; (void)index; (void)orient; (void)protenix;
 #endif
 }
 
@@ -2729,7 +2742,7 @@ inline Af3Export exportAf3(const Args& args) {
     // Each model's own constants are in the sampler's table (forceguide.cuh). Protenix gives chirality no gradient (weight 0): it
     // holds the centres by a projection, which the sampler does not have yet, so its jobs carry no chirality table.
     if (D.constraintFamily == "boltz2") chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
-    stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient);
+    stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient, D.name == "protenix2");
     vdwGuidance(batch, batch.vdwRadius);
     // 0 boltz2, 1 protenix2. The sampler cannot tell them apart otherwise.
     batch.guidanceModel.assign(1, D.name == "protenix2" ? 1.f : 0.f);
