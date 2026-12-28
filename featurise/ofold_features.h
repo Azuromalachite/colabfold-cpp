@@ -302,10 +302,17 @@ inline Input inputFromJob(const std::string& text) {
   if (Json::absent(dialect) || !dialect->isString() || dialect->s != "alphafold3")
     throw std::runtime_error("OFold reads an AlphaFold 3 job in the alphafold3 dialect (\"dialect\": \"alphafold3\")");
   Input in;
-  if (const Json* u = job->get("userCCD"); !Json::absent(u)) in.userCcd = u->s;
+  if (const Json* u = job->get("userCCD"); !Json::absent(u)) {
+    if (!u->isString()) throw std::runtime_error("OFold: userCCD must be mmCIF text");
+    in.userCcd = u->s;
+  }
   if (const Json* seeds = job->get("modelSeeds"); !Json::absent(seeds)) {
     const Json* first = seeds->isArray() ? (seeds->a.empty() ? nullptr : &seeds->a[0]) : seeds;
-    if (first) { in.hasSeed = true; in.seed = jsToNumber(first); }
+    if (first) {
+      const double s = jsToNumber(first);
+      if (!jsIsInteger(s) || s < 0) throw std::runtime_error("OFold: modelSeeds must be whole numbers from 0");
+      in.hasSeed = true; in.seed = s;
+    }
   }
   auto str = [](const Json* v) { return v && v->isString() ? v->s : std::string(); };
   const Json* sequences = job->get("sequences");
@@ -324,6 +331,7 @@ inline Input inputFromJob(const std::string& text) {
     const Json* id = body.get("id");
     if (id && id->isArray()) for (auto& v : id->a) ids.push_back(str(&v));
     else ids.push_back(str(id));
+    if (ids.empty()) throw std::runtime_error("OFold: a " + kind + " entry has no id");
     for (auto& cid : ids) {
       if (cid.empty()) throw std::runtime_error("OFold: a " + kind + " entry has no id");
       if (!seenIds.insert(cid).second) throw std::runtime_error("OFold: chain id " + cid + " is used twice");
@@ -343,44 +351,86 @@ inline Input inputFromJob(const std::string& text) {
       const std::string sequence = str(body.get("sequence"));
       if (sequence.empty()) throw std::runtime_error("OFold: the " + kind + " chain " + ids[0] + " has no sequence");
       proto.codes = polymerCodes(kind, sequence);
-      if (const Json* mods = body.get("modifications"); !Json::absent(mods) && mods->isArray())
+      if (const Json* mods = body.get("modifications"); !Json::absent(mods)) {
+        if (!mods->isArray()) throw std::runtime_error("OFold: modifications must be a list");
         for (auto& m : mods->a) {
+          if (!m.isObject()) throw std::runtime_error("OFold: each modification must be a JSON object");
           const Json* code = m.get(kind == "protein" ? "ptmType" : "modificationType");
           const Json* at = m.get(kind == "protein" ? "ptmPosition" : "basePosition");
           const double p = jsToNumber(at);
           if (!jsIsInteger(p) || p < 1 || p > (double)proto.codes.size())
             throw std::runtime_error("OFold: modification " + str(code) + " at " + jsNumber(p) + " is not a residue of its chain");
-          proto.codes[(size_t)p - 1] = str(code);
+          const std::string c = str(code);
+          if (c.empty()) throw std::runtime_error("OFold: modification at " + jsNumber(p) + " has no CCD code");
+          proto.codes[(size_t)p - 1] = c;
         }
-      if (const Json* u = body.get("unpairedMsa"); !Json::absent(u)) { proto.hasUnpaired = true; proto.unpaired = u->s; }
-      if (const Json* p = body.get("pairedMsa"); !Json::absent(p)) { proto.hasPaired = true; proto.paired = p->s; }
-      if (const Json* ts = body.get("templates"); !Json::absent(ts) && ts->isArray())
+      }
+      if (const Json* u = body.get("unpairedMsa"); !Json::absent(u)) {
+        if (!u->isString()) throw std::runtime_error("OFold: unpairedMsa must be a string");
+        proto.hasUnpaired = true; proto.unpaired = u->s;
+      }
+      if (const Json* p = body.get("pairedMsa"); !Json::absent(p)) {
+        if (!p->isString()) throw std::runtime_error("OFold: pairedMsa must be a string");
+        proto.hasPaired = true; proto.paired = p->s;
+      }
+      if (const Json* ts = body.get("templates"); !Json::absent(ts)) {
+        if (!ts->isArray()) throw std::runtime_error("OFold: templates must be a list");
         for (auto& t : ts->a) {
+          if (!t.isObject()) throw std::runtime_error("OFold: each template must be a JSON object");
+          const Json* mmcif = t.get("mmcif");
+          if (Json::absent(mmcif) || !mmcif->isString())
+            throw std::runtime_error("OFold: a template needs an inline mmcif string");
           Template tm;
-          tm.mmcif = str(t.get("mmcif"));
+          tm.mmcif = mmcif->s;
           const Json *q = t.get("queryIndices"), *s = t.get("templateIndices");
-          if (Json::absent(q) || Json::absent(s) || q->a.size() != s->a.size())
+          if (Json::absent(q) || Json::absent(s) || !q->isArray() || !s->isArray() || q->a.size() != s->a.size())
             throw std::runtime_error("OFold: a template needs queryIndices and templateIndices, two lists of one length");
           std::unordered_map<int, size_t> posIdx;
           posIdx.reserve(q->a.size() * 2 + 1);
           tm.map.reserve(q->a.size());
           for (size_t k = 0; k < q->a.size(); ++k) {
-            const int qi = (int)q->a[k].n, si = (int)s->a[k].n;
+            const Json &qv = q->a[k], &sv = s->a[k];
+            if (!qv.isNumber() || !sv.isNumber() || !jsIsInteger(qv.n) || !jsIsInteger(sv.n) ||
+                qv.n < 0 || qv.n > INT32_MAX || sv.n < 0 || sv.n > INT32_MAX)
+              throw std::runtime_error("OFold: template queryIndices and templateIndices must hold whole numbers from 0");
+            const int qi = (int)qv.n, si = (int)sv.n;
             auto [it, ins] = posIdx.emplace(qi, tm.map.size());
             if (ins) tm.map.push_back({qi, si}); else tm.map[it->second].second = si;
           }
           proto.templates.push_back(tm);
         }
+      }
     }
     for (auto& cid : ids) { Chain c = proto; c.id = cid; in.chains.push_back(c); }
   }
   // covalent_bond_pairs: the declared bonds but the coordination ones (bondedAtomTypes metalc)
-  if (const Json* pairs = job->get("bondedAtomPairs"); !Json::absent(pairs) && pairs->isArray()) {
-    const Json* types = job->get("bondedAtomTypes");
+  const Json* pairs = job->get("bondedAtomPairs");
+  const Json* types = job->get("bondedAtomTypes");
+  if (!Json::absent(pairs) && !pairs->isArray())
+    throw std::runtime_error("OFold: bondedAtomPairs must be a list");
+  const size_t pairCount = Json::absent(pairs) ? 0 : pairs->a.size();
+  if (!Json::absent(types)) {
+    if (!types->isArray() || types->a.size() != pairCount)
+      throw std::runtime_error("OFold: bondedAtomTypes must match bondedAtomPairs");
+    for (const auto& v : types->a) {
+      if (!v.isString() || (v.s != "covale" && v.s != "metalc"))
+        throw std::runtime_error("OFold: bondedAtomTypes entries must be \"covale\" or \"metalc\"");
+    }
+  }
+  if (!Json::absent(pairs)) {
     for (size_t i = 0; i < pairs->a.size(); ++i) {
-      if (!Json::absent(types) && i < types->a.size() && str(&types->a[i]) == "metalc") continue;
-      auto end = [&](const Json& e) { return AtomKey{str(&e.a[0]), (int)e.a[1].n, str(&e.a[2])}; };
-      in.bonds.push_back({end(pairs->a[i].a[0]), end(pairs->a[i].a[1])});
+      const Json& pair = pairs->a[i];
+      if (!pair.isArray() || pair.a.size() != 2)
+        throw std::runtime_error("OFold: bondedAtomPairs[" + std::to_string(i) + "] must be a pair of atoms");
+      auto end = [&](const Json& e) {
+        if (!e.isArray() || e.a.size() != 3 || !e.a[0].isString() || !e.a[2].isString() ||
+            !e.a[1].isNumber() || !jsIsInteger(e.a[1].n) || e.a[1].n < 1 || e.a[1].n > INT32_MAX)
+          throw std::runtime_error("OFold: bondedAtomPairs[" + std::to_string(i) + "] atom must be [chain, residue, atom]");
+        return AtomKey{e.a[0].s, (int)e.a[1].n, e.a[2].s};
+      };
+      AtomKey a = end(pair.a[0]), b = end(pair.a[1]);
+      if (!Json::absent(types) && types->a[i].s == "metalc") continue;
+      in.bonds.push_back({std::move(a), std::move(b)});
     }
   }
   return in;
@@ -394,8 +444,16 @@ struct CcdSource {
   void addUser(const std::string& text) {
     for (const auto& block : splitCifDataBlocks(text)) {
       std::string code = cifValue(block, "_chem_comp.id");
-      if (code.empty()) code = trimWs(block.substr(5, block.find('\n') - 5));
-      user[code] = block;
+      if (code.empty()) {
+        size_t p = 0;
+        while (p < block.size() && (block[p] == ' ' || block[p] == '\t')) ++p;
+        if (block.size() >= p + 5) {
+          const size_t nl = block.find('\n', p);
+          const size_t end = nl == std::string::npos ? block.size() : nl;
+          code = trimWs(block.substr(p + 5, end - (p + 5)));
+        }
+      }
+      if (!code.empty()) user[code] = block;
     }
   }
   std::string text(const std::string& code) const {
@@ -1002,6 +1060,7 @@ struct Features {
 };
 
 inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows) {
+  if (maxMsaRows < 1) throw std::runtime_error("OFold: maxMsaRows must be at least 1");
   Features F;
   // declared bonds: per (chain, residue), the atoms named, whose leaving groups go
   std::map<std::pair<std::string, int>, std::vector<std::string>> declared;
@@ -1860,7 +1919,7 @@ inline OfoldExport exportOfold(const Args& args) {
   int maxMsa = ofold::MAX_MSA_DEPTH;
   if (!args.option("max-msa").empty()) {
     const double v = jsNumberOf(args.option("max-msa"));
-    if (!jsIsInteger(v) || v < 1) throw std::runtime_error("--max-msa=" + args.option("max-msa") + ": want a whole number of rows from 1");
+    if (!jsIsInteger(v) || v < 1 || v > INT32_MAX) throw std::runtime_error("--max-msa=" + args.option("max-msa") + ": want a whole number of rows from 1");
     maxMsa = (int)v;
   }
   double seed = 1;
