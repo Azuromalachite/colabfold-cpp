@@ -2366,6 +2366,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     }
     if (self) {
       sequences = 1; b.sequences = 1;
+      if (b.pairedRows > 1) b.pairedRows = 1;
       b.msa.resize(tokens); b.msaMask.resize(tokens); b.deletionMatrix.resize(tokens);
     }
   }

@@ -55,11 +55,15 @@ inline std::vector<std::string> yamlSplitFlow(const std::string& inner, const st
   std::vector<std::string> parts;
   size_t start = 0;
   char quote = 0;
-  int nested = 0;
+  std::vector<char> stack;
   for (size_t i = 0; i < inner.size(); ++i) {
     const char c = inner[i];
     if (quote) {
-      if (quote == '"' && c == '\\') { ++i; continue; }
+      if (quote == '"' && c == '\\') {
+        if (i + 1 >= inner.size()) throw std::runtime_error(where + ": an unclosed quoted string");
+        ++i;
+        continue;
+      }
       if (c == quote) {
         if (quote == '\'' && i + 1 < inner.size() && inner[i + 1] == '\'') { ++i; continue; }
         quote = 0;
@@ -69,20 +73,24 @@ inline std::vector<std::string> yamlSplitFlow(const std::string& inner, const st
     if (c == '"' || c == '\'') { quote = c; continue; }
     if (c == '[' || c == '{') {
       if (forbidNested) throw std::runtime_error(where + ": a nested flow collection; write it as a block");
-      ++nested;
+      stack.push_back(c);
       continue;
     }
     if (c == ']' || c == '}') {
       if (forbidNested) throw std::runtime_error(where + ": a nested flow collection; write it as a block");
-      --nested;
+      const char expected = (c == ']') ? '[' : '{';
+      if (stack.empty() || stack.back() != expected)
+        throw std::runtime_error(where + ": unbalanced flow collection");
+      stack.pop_back();
       continue;
     }
-    if (c == ',' && nested == 0) {
+    if (c == ',' && stack.empty()) {
       parts.push_back(inner.substr(start, i - start));
       start = i + 1;
     }
   }
   if (quote) throw std::runtime_error(where + ": an unclosed quoted string");
+  if (!stack.empty()) throw std::runtime_error(where + ": unbalanced flow collection");
   const std::string tail = inner.substr(start);
   if (!yamlTrim(tail).empty() || parts.empty()) parts.push_back(tail);
   return parts;
@@ -109,34 +117,45 @@ inline size_t yamlFindFlowColon(const std::string& part) {
   return std::string::npos;
 }
 
-inline bool yamlUnquoteScalar(const std::string& t, std::string& out) {
-  if (t.size() >= 2 && t.front() == '"' && t.back() == '"') {
-    out.clear();
-    out.reserve(t.size() - 2);
-    for (size_t i = 1; i + 1 < t.size(); ++i) {
-      if (t[i] == '\\' && i + 2 < t.size() && (t[i + 1] == '"' || t[i + 1] == '\\')) {
-        out.push_back(t[i + 1]);
-        ++i;
+inline bool yamlUnquoteScalar(const std::string& t, std::string& out, const std::string& where) {
+  if (t.empty() || (t.front() != '"' && t.front() != '\'')) return false;
+  const char q = t.front();
+  out.clear();
+  out.reserve(t.size() > 2 ? t.size() - 2 : 0);
+  if (q == '"') {
+    for (size_t i = 1; i < t.size(); ++i) {
+      if (t[i] == '\\') {
+        if (i + 1 >= t.size()) throw std::runtime_error(where + ": an unclosed quoted string");
+        const char next = t[++i];
+        if (next == '"' || next == '\\') out.push_back(next);
+        else if (next == 'n') out.push_back('\n');
+        else if (next == 't') out.push_back('\t');
+        else if (next == 'r') out.push_back('\r');
+        else { out.push_back('\\'); out.push_back(next); }
+      } else if (t[i] == '"') {
+        if (i + 1 != t.size()) throw std::runtime_error(where + ": unexpected trailing characters after quoted string");
+        return true;
       } else {
         out.push_back(t[i]);
       }
     }
-    return true;
+    throw std::runtime_error(where + ": an unclosed quoted string");
   }
-  if (t.size() >= 2 && t.front() == '\'' && t.back() == '\'') {
-    out.clear();
-    out.reserve(t.size() - 2);
-    for (size_t i = 1; i + 1 < t.size(); ++i) {
-      if (t[i] == '\'' && i + 2 < t.size() && t[i + 1] == '\'') {
+  for (size_t i = 1; i < t.size(); ++i) {
+    if (t[i] == '\'') {
+      if (i + 1 < t.size() && t[i + 1] == '\'') {
         out.push_back('\'');
         ++i;
+      } else if (i + 1 == t.size()) {
+        return true;
       } else {
-        out.push_back(t[i]);
+        throw std::runtime_error(where + ": unexpected trailing characters after quoted string");
       }
+    } else {
+      out.push_back(t[i]);
     }
-    return true;
   }
-  return false;
+  throw std::runtime_error(where + ": an unclosed quoted string");
 }
 
 inline lf::Json yamlScalar(const std::string& text, const std::string& where, int depth = 0) {
@@ -151,7 +170,7 @@ inline lf::Json yamlScalar(const std::string& text, const std::string& where, in
   if (yamlIsInf(t)) return yamlNumber(t[0] == '-' ? -INF : INF);
   if (yamlIsNan(t)) return yamlNumber(std::numeric_limits<double>::quiet_NaN());
   std::string unquoted;
-  if (yamlUnquoteScalar(t, unquoted)) return yamlString(unquoted);
+  if (yamlUnquoteScalar(t, unquoted, where)) return yamlString(unquoted);
   if (t[0] == '[') {
     if (t.back() != ']') throw std::runtime_error(where + ": an unclosed flow list");
     const std::string inner = yamlTrim(t.substr(1, t.size() - 2));
@@ -171,7 +190,7 @@ inline lf::Json yamlScalar(const std::string& text, const std::string& where, in
       if (colon == std::string::npos) throw std::runtime_error(where + ": \"" + yamlTrim(part) + "\" in a flow mapping is not \"key: value\"");
       const std::string rawKey = yamlTrim(part.substr(0, colon));
       std::string key;
-      if (!yamlUnquoteScalar(rawKey, key)) key = rawKey;
+      if (!yamlUnquoteScalar(rawKey, key, where)) key = rawKey;
       if (j.get(key)) throw std::runtime_error(where + ": " + key + " given twice");
       j.o.push_back({key, yamlScalar(part.substr(colon + 1), where, depth + 1)});
     }
@@ -231,7 +250,7 @@ inline lf::Json parseSimpleYaml(const std::string& text) {
     if (colon == std::string::npos) throw std::runtime_error(where(line) + ": expected \"key: value\", got \"" + t + "\"");
     const std::string rawKey = yamlTrim(t.substr(0, colon));
     std::string key;
-    if (!yamlUnquoteScalar(rawKey, key)) key = rawKey;
+    if (!yamlUnquoteScalar(rawKey, key, where(line))) key = rawKey;
     return std::pair<std::string, std::string>{key, yamlTrim(t.substr(colon + 1))};
   };
   block = [&](int indent, int depth) -> lf::Json {

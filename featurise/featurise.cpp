@@ -211,7 +211,13 @@ static int resolveMain(int argc, char** argv) {
           // parseSource: "1QYS_A", "1QYS:A" or an accession; a four-character id is the PDB's
           size_t cut = source.find_first_of("_:");
           std::string id = lf::upper(source.substr(0, cut));
-          if (id.empty() || id[0] == '.' || id.find_first_of("/\\?# \t\r\n") != std::string::npos)
+          auto badId = [](const std::string& s) {
+            if (s.empty() || s[0] == '.') return true;
+            for (unsigned char c : s)
+              if (c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '%') return true;
+            return false;
+          };
+          if (badId(id))
             throw std::runtime_error("invalid template identifier: " + source);
           std::string chain = cut == std::string::npos ? "" : source.substr(cut + 1, source.find_first_of("_:", cut + 1) - cut - 1);
           std::vector<std::string> urls;

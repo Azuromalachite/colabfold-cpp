@@ -5,8 +5,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
-#include <stdexcept>
 #include <string>
 
 namespace lf {
@@ -162,12 +160,5 @@ inline double jsNumberOf(const std::string& text) {
 
 // Math.round: halves toward +Infinity
 inline double jsRound(double v) { double c = std::ceil(v); return c - 0.5 <= v ? c : c - 1.0; }   // Math.round, as V8 rounds
-
-// Validate that a double is a finite whole number within [lo, hi] before casting to int.
-inline int toCheckedInt(double v, int lo, int hi, const std::string& label) {
-  if (!std::isfinite(v) || v != std::floor(v) || v < (double)lo || v > (double)hi)
-    throw std::runtime_error(label + ": expected an integer in [" + std::to_string(lo) + ", " + std::to_string(hi) + "]");
-  return (int)v;
-}
 
 }  // namespace lf

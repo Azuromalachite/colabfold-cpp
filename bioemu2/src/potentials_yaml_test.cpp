@@ -117,6 +117,26 @@ int main() {
   normal.startT = 1.0; normal.endT = 0.0; normal.startVal = 2.0; normal.endVal = 0.0;
   assert(std::fabs(normal.at(0.25) - 0.5) < 1e-12);
 
+  // Unbalanced/mismatched flow delimiters and malformed quoted scalars must throw.
+  for (const char* bad : {
+      "a: [1], 2]\n",
+      "a: [1 [2, 3]\n",
+      "a: [1, {2: 3]]\n",
+      "a: \"abc\\\"\n",
+      "a: \"foo\" \"bar\"\n",
+  }) {
+    bool threw = false;
+    try { (void)be2steer::parseSimpleYaml(bad); }
+    catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
+  {
+    const auto d1 = be2steer::parseSimpleYaml("a: \"abc\\\\\"\n");
+    assert(d1.get("a") && d1.get("a")->isString() && d1.get("a")->s == "abc\\");
+    const auto d2 = be2steer::parseSimpleYaml("a: 'it''s'\n");
+    assert(d2.get("a") && d2.get("a")->isString() && d2.get("a")->s == "it's");
+  }
+
   std::cout << "BioEmu2 potentials YAML and schedule tests passed\n";
   return 0;
 }

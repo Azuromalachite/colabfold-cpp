@@ -109,5 +109,15 @@ int main() {
     withDna.msa = {{1, 2}};
     assert(featuriseProtein("AA:AC", withDna).sequences == 2);
   }
+  // queryOnce collapse must also clamp pairedRows <= sequences.
+  {
+    FeaturiseOptions pairedSelf;
+    pairedSelf.queryOnce = true;
+    pairedSelf.msa = {{0, 0}, {0, 0}};
+    pairedSelf.hasUnpairedFrom = true;
+    pairedSelf.unpairedFrom = 2;
+    const auto b = featuriseProtein("AA", pairedSelf);
+    assert(b.sequences == 1 && b.pairedRows == 1);
+  }
   std::cout << "AF3 query-row and polymer-polymer bond controls passed\n";
 }
