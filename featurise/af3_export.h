@@ -1846,8 +1846,14 @@ inline Af3Export exportAf3(const Args& args) {
     }
     flushSmilesRun(smilesRun, deferredSaid);
   }
+  // (two --modify entries on one residue: the later replaced the earlier in silence. A job's are refused in entityProblem)
+  const size_t modifyFrom = o.modifications.size();
   for (auto& spec : splitNonEmpty(args.option("modify"), ',')) {
     const ChainModification m = modifySpec(spec, sequence);
+    for (size_t k = modifyFrom; k < o.modifications.size(); ++k)
+      if (o.modifications[k].chain == m.chain && o.modifications[k].position == (int)m.position)
+        throw std::runtime_error("--modify=" + spec + ": two modifications on residue " + jsNumber(m.position)
+                                 + " of chain " + std::to_string(m.chain));
     o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
   }
   if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
