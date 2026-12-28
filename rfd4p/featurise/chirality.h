@@ -1,9 +1,9 @@
 // A structure's stereochemistry: which atoms are chiral centres and which double bonds are
 // stereogenic. Ported from `shared/rfd4p/pipeline/chirality.js`'s `ensureStereochemistryAnnotations`.
 //
-// This is the FIRST half of the chirality work - the per-atom annotation. The second is
-// `computeChiralityFeatures`, which turns these into the four tensors the model reads and needs
-// the Kabsch fit and the stereoisomer templates (both generated into `tables.inc` already).
+// Both halves of the chirality work live here: per-atom annotation (`annotate`) and
+// `features` (`computeChiralityFeatures`), which turns them into the four tensors the model reads
+// using the Kabsch fit and stereoisomer templates from `tables.inc`.
 //
 // 🔴 A STANDARD RESIDUE DOES NOT GET DETECTED, IT GETS LOOKED UP. An alanine's CA is a chiral
 // centre by definition and `STD_POLYMER_CHIRAL_CENTERS` says so; running the detector over it
@@ -736,10 +736,10 @@ inline int classifyDoubleBond(const vector<Vec3>& c, bool& ok) {
 
 // ---------------------------------------------------------------- the four tensors
 //
-// `computeChiralityFeatures`. `tokenIds` and `atomize` come from the TRANSFORMS, which the native
-// side does not have yet; passed empty, the frame and owner tensors stay at -1 exactly as the
-// reference leaves them when a raw atom array has no `token_id` - which is the configuration this
-// is gated in.
+// `computeChiralityFeatures`. `tokenIds` and `atomize` come from the native transforms (passed by
+// `featurise.cpp`); when passed empty (as in pre-transform `--dump-cif`), the frame and owner
+// tensors stay at -1, matching the reference when a raw atom array has no `token_id`.
+//
 struct Features {
   vector<float> chirality;        // [n, 6 * 3]
   vector<int> frameAtoms;         // [n, 6, 8]

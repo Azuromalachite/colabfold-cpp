@@ -1,8 +1,8 @@
 // omm's relax: the structure as AlphaFold2's clean_protein leaves it (alphafold/relax/cleanup.py: PDBFixer's
 // addMissingAtoms and addMissingHydrogens(pH 7)), on a prediction's heavy atoms.
 //   - drop single-residue chains first so they cannot affect the retained residues
-//   - OXT on each chain's last residue, where PDBFixer puts it: O + 2 v, v the part of CA->O across CA->C (PDBFixer then
-//     moves it in a soft force field with everything else fixed; not done here - it is restrained in the relax anyway)
+//   - OXT on each chain's last residue, where PDBFixer puts it: O + 2 v, v the part of CA->O across CA->C, then moved
+//     in PDBFixer's soft force field with every other heavy atom fixed (liblbfgs, below)
 //   - the heavy-atom bonds (the templates', C-N between residues, SG-SG under 0.3 nm: Topology.createDisulfideBonds)
 //   - each residue's variant (Modeller.addHydrogens): CYX for a CYS in a disulfide; a HIS at pH 7 HIE if a hydrogen on
 //     NE2 would H-bond an acceptor of another residue and one on ND1 would not, else HID; the rest by pH 7 against

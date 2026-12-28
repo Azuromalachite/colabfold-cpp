@@ -2454,7 +2454,7 @@ inline Af2Export exportAf2(const Args& args) {
   if (!isFloat32Export(weightsDir)) std::swap(bundleDir, weightsDir);
   bool isMultimer;
   if (!bundleDir.empty()) {
-    // af3-any-model's alphafold2/<model>.bin.zst: DeepMind's checkpoint, named by its model
+    // af3-any-model's alphafold2/<model>.int8.bin.zst (or other .bin.zst): DeepMind's checkpoint, named by its model
     const std::string name = checkpointName(bundleDir);
     if (name.compare(0, 6, "model_")) throw std::runtime_error(bundleDir + ": " + name + " is not an AlphaFold 2 checkpoint");
     isMultimer = name.find("multimer") != std::string::npos;

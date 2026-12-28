@@ -50,7 +50,7 @@
 //               d0 (rnaPtm; ptm.h d0Rna). Its target_feat stays 447 wide (targetDnClass false; protenixDnClass stays
 //               inherited true so DNA unknown maps to MSA slot 31). It has no AF3 protein template embedder (noTemplateEmbedder).
 //               C1' RNA templates use their own optional stack. Without slots its contribution is zero.
-// (included by dialect.h inside namespace lf)
+//   helixfold3  HelixFold3 (PaddleHelix, 2025-07-14): AlphaFold 3 base, overrides inline below. (included by dialect.h)
 
 struct FamilyVariant {
   const char* name;

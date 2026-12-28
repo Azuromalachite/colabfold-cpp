@@ -323,7 +323,7 @@ inline std::vector<ScoreChain> scoreChains(const std::vector<ScoreAtom>& atoms) 
 
 // The structure as mmCIF (AlphaFold 3's own output format), for --out=*.cif: the PDB's records as
 // an _atom_site table, the supplied per-atom pLDDT in B_iso_or_equiv (omitted
-// when no confidence head supplied it). Each chain its own entity; a polymer
+// when no confidence head supplied it). Identical chains share an entity; a polymer
 // residue carries label_seq_id - its position in its chain, 1..N, as mmCIF and AF3's own writer
 // number it - and its authored number as auth_seq_id; a ligand '.'. Returns the slots in record order, as writePdb does.
 inline std::vector<size_t> writeCif(const std::string& path, const std::vector<float>& x, const float* bfactors,

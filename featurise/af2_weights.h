@@ -1,5 +1,5 @@
 // AlphaFold 2's weights as af2 reads them, worked out from a DeepMind checkpoint as af3-any-model publishes it
-// (alphafold2/<model>.bin.zst: DeepMind's .npz arrays verbatim as records, each named by its haiku path): every
+// (alphafold2/<model>.int8.bin.zst: DeepMind's .npz arrays as records, each named by its haiku path): every
 // parameter of DeepMind's multimer graph (the names af2 reads, "w/<module>/<parameter>" - a monomer's converted onto
 // that graph as alphafold3/af2/convert.py converts it) as a strided view of the record holding it. A view is the
 // identity but for a fixed few:
@@ -237,7 +237,7 @@ inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves,
   return lines;
 }
 
-// every AF2 weight line for a DeepMind checkpoint as af3-any-model publishes it (alphafold2/<model>.bin.zst): each
+// every AF2 weight line for a DeepMind checkpoint as af3-any-model publishes it (alphafold2/<model>.int8.bin.zst): each
 // record `alphafold/alphafold_iteration/<module>/<param>` a leaf, in the section its path starts in. A multimer's is
 // told by its relative encoding (`~_relative_encoding`, which a monomer's `pair_activiations` becomes)
 inline std::vector<std::string> af2BlobWeightLines(const Shapes& shapes) {

@@ -9,7 +9,7 @@
 // float32 export - Node at every re-export, and a file per model to keep in step. The lines are the same format
 // (common.cuh's loadBundle reads them): `m <name> <value>`, `b <name> <bundle tensor> <first element> <length>`,
 // `z <name> <length>`, `p <name> <length> o|x ...` (ones; a scale folded into a projection) and `c <name> <values>`.
-// Only names and shapes are read here - an af3-any-model blob and a LocalFold bundle name their tensors alike.
+// Only names and shapes are read here, from an af3-any-model blob (LocalFold bundles are no longer read: weights_dir.h).
 #pragma once
 #include <functional>
 #include <map>
@@ -944,7 +944,7 @@ inline void atomReference(Walk& w, const std::string& p) {
   constantAtomBias(w, p + ".embedAtomFeaturesBias", HEAD + "/diffusion_embed_atom_features_bias", HEAD + "/diffusion_conformer_embedding_bias");
 }
 
-// 🔴 THE DNA UNKNOWN'S TWO ROWS (targetDnClass: Protenix-2, Mol-1, both OpenDDE releases). AF3 shares one unknown
+// 🔴 THE DNA UNKNOWN'S TWO ROWS (targetDnClass: Protenix-1/2, Mol-1, OpenDDE/v2, HelixFold3). AF3 shares one unknown
 // class (30) between RNA and DNA; these checkpoints keep a DNA unknown (DN) apart, so their target_feat is 449 wide:
 // on a DNA token the class-30 restype and profile entries move to columns 447 and 448 (af3/atom.cuh targetFeatK,
 // af3-any-model's model.hf3_dn_columns). af3-any-model's converters keep each target_feat projection's 447 rows as

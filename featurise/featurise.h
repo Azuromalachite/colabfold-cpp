@@ -103,12 +103,12 @@ struct FeaturiseOptions {
   bool protenixConformers = false;                // protenix2, mol1, opendde: on Protenix's CCD-cache conformers
   bool ccdIdealConformers = false;                // helico: a standard residue on its CCD entry's ideal coordinates
   bool boltz2ConformerSets = false;               // boltz2: each residue drawn from Boltz-2's ten stored (conformerSeed)
-  bool helixfold3Conformers = false, hf3Features = false;   // helixfold3: its conformers; its names, DNA row and profile             // helixfold3: on PaddleHelix's CCD frames, as-is
+  bool helixfold3Conformers = false, hf3Features = false;   // helixfold3: PaddleHelix CCD conformers; its names, DNA row and profile
   bool intellifold2Conformers = false;            // intellifold2: on its CCD cache's Computed conformer, uncentred
   bool esmfold2Conformers = false;                // esmfold2: on biohub's ccd.pkl Computed conformer, as-is
   int translateConformers = 0; double conformerSeed = 0;   // 0 none, 1 Protenix U(-1, 1), 2 AF3 N(0, 1) (tables.h)
   bool bondedLigandLeavingAll = false;            // esmfold2: a CCD ligand named by any declared bond drops every leaving atom
-  bool declaredBondLeavingAtoms = false;          // opendde, protenix: the leaving group at each declared bond dropped   // opendde, protenix: each conformer moved by U(-1, 1)
+  bool declaredBondLeavingAtoms = false;          // opendde, protenix: the leaving group at each declared bond dropped
   bool keepLigandLeavingAtoms = false;            // boltz2, intellifold2, chai1: a glycan ligand keeps its O1 (glycanO1Leaving)
   int entityKey = 2;                              // what one entity's chains share: 0 their letters, 1 their kind too, 2 their modifications too,
                                                   // 3 Helico, 4 nothing (nucleo1: a chain an entity)

@@ -2224,11 +2224,11 @@ int run(int argc, char** argv) try {
     else if (!a.compare(0, 10, "--recycle=")) recycleSchedule = a.substr(10);
     else { fprintf(stderr, "unknown flag %s\n", a.c_str()); return 1; }
   }
-  // 🔴 THE mmCIF READER, ON ITS OWN. The structure path is not finished - what this reads is
-  // everything that comes STRAIGHT FROM THE FILE, and the chemistry the reference derives from it
-  // (bonds, leaving atoms, chain types, the id and entity annotations) is still the exporter's.
-  // Dumping what it does read is how that half gets a gate before the other half exists, rather
-  // than landing unmeasured and being trusted because it compiles.
+  // 🔴 THE mmCIF / STRUCTURE DIAGNOSTIC DUMP (`--dump-cif`). Runs the native structure reader,
+  // derived chemistry (`deriveChemistry`, `buildBonds`, `computeIds`), annotations, chirality and
+  // optional `--unannotated` / `--select=` / `--conditions=` / `--contig=` / `--realize` / `--atomize`
+  // stages and prints their columns for `gate.py` to compare field by field against the reference.
+  //
   if (!dumpCif.empty()) {
     bool opened = false;
     const string text = rfd4p::bcif::readStructureFile(dumpCif, &opened);
