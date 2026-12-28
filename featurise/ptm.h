@@ -14,10 +14,200 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <utility>
 #include <vector>
 
+#if defined(__CUDACC__)
+#undef LF_PTM_X86_AVX2
+#define LF_PTM_X86_AVX2 0
+#elif !defined(LF_PTM_X86_AVX2)
+#if defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define LF_PTM_X86_AVX2 1
+#else
+#define LF_PTM_X86_AVX2 0
+#endif
+#endif
+#if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
+
 namespace ptm {
+
+namespace detail {
+
+struct ChainSpan { int chain, beg, end; };
+
+inline std::vector<ChainSpan> chainSpans(const int* of, int n, int nc, const int* requiredCount = nullptr) {
+  std::vector<ChainSpan> spans;
+  if (n <= 0 || nc <= 0) return spans;
+  spans.reserve((size_t)std::min(nc, n) + 4);
+  for (int j = 0; j < n;) {
+    const int c = of[j];
+    if (c < 0 || c >= nc || (requiredCount && !requiredCount[c])) { ++j; continue; }
+    int end = j + 1;
+    while (end < n && of[end] == c) ++end;
+    spans.push_back({c, j, end});
+    j = end;
+  }
+  return spans;
+}
+
+#if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+inline bool hasAvx2() noexcept {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") != 0;
+  }();
+  return yes;
+}
+
+// Accumulate 8 rows over one contiguous span [0, len) in exact left-to-right IEEE-754 double order per row.
+__attribute__((target("avx2")))
+inline void accumSpan8Avx2(const float* const p[8], int len, double acc[8]) noexcept {
+  __m256d a0 = _mm256_loadu_pd(acc);
+  __m256d a1 = _mm256_loadu_pd(acc + 4);
+  const float *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+  const float *p4 = p[4], *p5 = p[5], *p6 = p[6], *p7 = p[7];
+  int j = 0;
+  for (; j + 4 <= len; j += 4) {
+    const __m128 r0 = _mm_loadu_ps(p0 + j), r1 = _mm_loadu_ps(p1 + j);
+    const __m128 r2 = _mm_loadu_ps(p2 + j), r3 = _mm_loadu_ps(p3 + j);
+    const __m128 t0 = _mm_unpacklo_ps(r0, r1), t1 = _mm_unpackhi_ps(r0, r1);
+    const __m128 t2 = _mm_unpacklo_ps(r2, r3), t3 = _mm_unpackhi_ps(r2, r3);
+    const __m128 c0 = _mm_movelh_ps(t0, t2), c1 = _mm_movehl_ps(t2, t0);
+    const __m128 c2 = _mm_movelh_ps(t1, t3), c3 = _mm_movehl_ps(t3, t1);
+
+    const __m128 q0 = _mm_loadu_ps(p4 + j), q1 = _mm_loadu_ps(p5 + j);
+    const __m128 q2 = _mm_loadu_ps(p6 + j), q3 = _mm_loadu_ps(p7 + j);
+    const __m128 u0 = _mm_unpacklo_ps(q0, q1), u1 = _mm_unpackhi_ps(q0, q1);
+    const __m128 u2 = _mm_unpacklo_ps(q2, q3), u3 = _mm_unpackhi_ps(q2, q3);
+    const __m128 d0 = _mm_movelh_ps(u0, u2), d1 = _mm_movehl_ps(u2, u0);
+    const __m128 d2 = _mm_movelh_ps(u1, u3), d3 = _mm_movehl_ps(u3, u1);
+
+    a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(c0));
+    a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(d0));
+    a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(c1));
+    a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(d1));
+    a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(c2));
+    a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(d2));
+    a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(c3));
+    a1 = _mm256_add_pd(a1, _mm256_cvtps_pd(d3));
+  }
+  _mm256_storeu_pd(acc, a0);
+  _mm256_storeu_pd(acc + 4, a1);
+  for (; j < len; ++j) {
+    acc[0] += (double)p0[j]; acc[1] += (double)p1[j]; acc[2] += (double)p2[j]; acc[3] += (double)p3[j];
+    acc[4] += (double)p4[j]; acc[5] += (double)p5[j]; acc[6] += (double)p6[j]; acc[7] += (double)p7[j];
+  }
+}
+
+__attribute__((target("avx2")))
+inline void accumSpan4Avx2(const float* const p[4], int len, double acc[4]) noexcept {
+  __m256d a0 = _mm256_loadu_pd(acc);
+  const float *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+  int j = 0;
+  for (; j + 4 <= len; j += 4) {
+    const __m128 r0 = _mm_loadu_ps(p0 + j), r1 = _mm_loadu_ps(p1 + j);
+    const __m128 r2 = _mm_loadu_ps(p2 + j), r3 = _mm_loadu_ps(p3 + j);
+    const __m128 t0 = _mm_unpacklo_ps(r0, r1), t1 = _mm_unpackhi_ps(r0, r1);
+    const __m128 t2 = _mm_unpacklo_ps(r2, r3), t3 = _mm_unpackhi_ps(r2, r3);
+    a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_movelh_ps(t0, t2)));
+    a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_movehl_ps(t2, t0)));
+    a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_movelh_ps(t1, t3)));
+    a0 = _mm256_add_pd(a0, _mm256_cvtps_pd(_mm_movehl_ps(t3, t1)));
+  }
+  _mm256_storeu_pd(acc, a0);
+  for (; j < len; ++j) {
+    acc[0] += (double)p0[j]; acc[1] += (double)p1[j]; acc[2] += (double)p2[j]; acc[3] += (double)p3[j];
+  }
+}
+#endif
+
+// Portable scalar 8-row / 4-row vertical accumulators (breaks addsd dependency chain under nvcc/ARM64/scalar builds).
+inline void accumSpan8Scalar(const float* const p[8], int len, double acc[8]) noexcept {
+  double s0 = acc[0], s1 = acc[1], s2 = acc[2], s3 = acc[3];
+  double s4 = acc[4], s5 = acc[5], s6 = acc[6], s7 = acc[7];
+  const float *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+  const float *p4 = p[4], *p5 = p[5], *p6 = p[6], *p7 = p[7];
+  for (int j = 0; j < len; ++j) {
+    s0 += (double)p0[j]; s1 += (double)p1[j]; s2 += (double)p2[j]; s3 += (double)p3[j];
+    s4 += (double)p4[j]; s5 += (double)p5[j]; s6 += (double)p6[j]; s7 += (double)p7[j];
+  }
+  acc[0] = s0; acc[1] = s1; acc[2] = s2; acc[3] = s3;
+  acc[4] = s4; acc[5] = s5; acc[6] = s6; acc[7] = s7;
+}
+
+inline void accumSpan4Scalar(const float* const p[4], int len, double acc[4]) noexcept {
+  double s0 = acc[0], s1 = acc[1], s2 = acc[2], s3 = acc[3];
+  const float *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+  for (int j = 0; j < len; ++j) {
+    s0 += (double)p0[j]; s1 += (double)p1[j]; s2 += (double)p2[j]; s3 += (double)p3[j];
+  }
+  acc[0] = s0; acc[1] = s1; acc[2] = s2; acc[3] = s3;
+}
+
+inline void accumBlock(const float* term, int n, int nc, const int* rowIdx, int count,
+                       const ChainSpan* spans, size_t nSpans, double* outRows, size_t outStride, bool useAvx2) noexcept {
+  (void)useAvx2;
+  (void)nc;
+  if (count == 8) {
+    for (size_t s = 0; s < nSpans; ++s) {
+      const int c = spans[s].chain, beg = spans[s].beg, len = spans[s].end - beg;
+      const float* ptrs[8] = {
+        term + (size_t)rowIdx[0] * n + beg, term + (size_t)rowIdx[1] * n + beg,
+        term + (size_t)rowIdx[2] * n + beg, term + (size_t)rowIdx[3] * n + beg,
+        term + (size_t)rowIdx[4] * n + beg, term + (size_t)rowIdx[5] * n + beg,
+        term + (size_t)rowIdx[6] * n + beg, term + (size_t)rowIdx[7] * n + beg,
+      };
+      double acc[8] = {
+        outRows[0 * outStride + c], outRows[1 * outStride + c], outRows[2 * outStride + c], outRows[3 * outStride + c],
+        outRows[4 * outStride + c], outRows[5 * outStride + c], outRows[6 * outStride + c], outRows[7 * outStride + c],
+      };
+#if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && len >= 4) accumSpan8Avx2(ptrs, len, acc);
+      else
+#endif
+        accumSpan8Scalar(ptrs, len, acc);
+      for (int k = 0; k < 8; ++k) outRows[(size_t)k * outStride + c] = acc[k];
+    }
+    return;
+  }
+  if (count == 4) {
+    for (size_t s = 0; s < nSpans; ++s) {
+      const int c = spans[s].chain, beg = spans[s].beg, len = spans[s].end - beg;
+      const float* ptrs[4] = {
+        term + (size_t)rowIdx[0] * n + beg, term + (size_t)rowIdx[1] * n + beg,
+        term + (size_t)rowIdx[2] * n + beg, term + (size_t)rowIdx[3] * n + beg,
+      };
+      double acc[4] = {
+        outRows[0 * outStride + c], outRows[1 * outStride + c], outRows[2 * outStride + c], outRows[3 * outStride + c],
+      };
+#if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && len >= 4) accumSpan4Avx2(ptrs, len, acc);
+      else
+#endif
+        accumSpan4Scalar(ptrs, len, acc);
+      for (int k = 0; k < 4; ++k) outRows[(size_t)k * outStride + c] = acc[k];
+    }
+    return;
+  }
+  for (int k = 0; k < count; ++k) {
+    const float* row = term + (size_t)rowIdx[k] * n;
+    double* dst = outRows + (size_t)k * outStride;
+    for (size_t s = 0; s < nSpans; ++s) {
+      const int c = spans[s].chain, beg = spans[s].beg, end = spans[s].end;
+      double acc = dst[c];
+      for (int j = beg; j < end; ++j) acc += (double)row[j];
+      dst[c] = acc;
+    }
+  }
+}
+
+}  // namespace detail
 
 // TM-score's d0 for a token count (clipped at 19, as AF3's - below 15 it is undefined)
 inline double d0(int tokens) { return 1.24 * std::cbrt(std::max(tokens, 19) - 15.0) - 1.8; }
@@ -32,20 +222,69 @@ inline double d0Rna(int tokens) {
 struct Layout { std::vector<int> ids, of, count; int nc() const { return (int)ids.size(); } };
 inline Layout layout(const int* chainOf, const float* live, int n, const int* countOf = nullptr,
                      const float* countLive = nullptr, int countN = -1) {
-  if (!countOf) { countOf = chainOf; countLive = live; countN = n; }
+  const bool sameInput = !countOf;
+  if (sameInput) { countOf = chainOf; countLive = live; countN = n; }
   auto on = [](const float* m, int i) { return !m || m[i] > 0; };
   Layout L;
-  for (int i = 0; i < countN; ++i)
-    if (on(countLive, i) && countOf[i] >= 0 && std::find(L.ids.begin(), L.ids.end(), countOf[i]) == L.ids.end()) L.ids.push_back(countOf[i]);
+  bool needsUnique = false;
+  int lastId = -1;
+  for (int i = 0; i < countN; ++i) {
+    if (!on(countLive, i)) continue;
+    const int id = countOf[i];
+    if (id < 0 || id == lastId) continue;
+    lastId = id;
+    if (!needsUnique) {
+      if (std::find(L.ids.begin(), L.ids.end(), id) != L.ids.end()) continue;
+      L.ids.push_back(id);
+      if (L.ids.size() > 32) needsUnique = true;
+    } else {
+      L.ids.push_back(id);
+    }
+  }
   std::sort(L.ids.begin(), L.ids.end());
-  L.count.assign(L.ids.size(), 0);
-  for (int i = 0; i < countN; ++i)
-    if (on(countLive, i) && countOf[i] >= 0) L.count[std::lower_bound(L.ids.begin(), L.ids.end(), countOf[i]) - L.ids.begin()]++;
-  L.of.assign(n, -1);
-  for (int i = 0; i < n; ++i) {
-    if (!on(live, i) || chainOf[i] < 0) continue;
-    auto it = std::lower_bound(L.ids.begin(), L.ids.end(), chainOf[i]);
-    if (it != L.ids.end() && *it == chainOf[i]) L.of[i] = (int)(it - L.ids.begin());
+  if (needsUnique) L.ids.erase(std::unique(L.ids.begin(), L.ids.end()), L.ids.end());
+  const int nc = L.nc();
+  L.count.assign((size_t)nc, 0);
+  L.of.assign(n > 0 ? (size_t)n : 0, -1);
+  if (nc == 0) return L;
+  auto denseOf = [&](int id, int& cacheId, int& cacheIdx) noexcept -> int {
+    if (id == cacheId) return cacheIdx;
+    auto it = std::lower_bound(L.ids.begin(), L.ids.end(), id);
+    const int idx = (it != L.ids.end() && *it == id) ? (int)(it - L.ids.begin()) : -1;
+    cacheId = id;
+    cacheIdx = idx;
+    return idx;
+  };
+  if (sameInput) {
+    int cId = -1, cIdx = -1;
+    for (int i = 0; i < n; ++i) {
+      if (!on(live, i)) continue;
+      const int id = chainOf[i];
+      if (id < 0) continue;
+      const int idx = denseOf(id, cId, cIdx);
+      if (idx >= 0) { L.of[i] = idx; ++L.count[idx]; }
+    }
+    return L;
+  }
+  {
+    int cId = -1, cIdx = -1;
+    for (int i = 0; i < countN; ++i) {
+      if (!on(countLive, i)) continue;
+      const int id = countOf[i];
+      if (id < 0) continue;
+      const int idx = denseOf(id, cId, cIdx);
+      if (idx >= 0) ++L.count[idx];
+    }
+  }
+  {
+    int cId = -1, cIdx = -1;
+    for (int i = 0; i < n; ++i) {
+      if (!on(live, i)) continue;
+      const int id = chainOf[i];
+      if (id < 0) continue;
+      const int idx = denseOf(id, cId, cIdx);
+      if (idx >= 0) L.of[i] = idx;
+    }
   }
   return L;
 }
@@ -68,19 +307,28 @@ inline std::vector<float> tables(const Layout& L, const float* centres, int bins
 // 0 where either token has no chain. The devices' kernels compute the same (af3 tmChainK, ef2 tmInterfaceK)
 inline std::vector<float> interfaceTerm(const float* logits, int n, int bins, const Layout& L, const std::vector<float>& tab) {
   const int nc = L.nc();
+  if (n <= 0) return {};
   std::vector<float> out((size_t)n * n, 0.f);
-  for (int i = 0; i < n; ++i)
-    for (int j = 0; j < n; ++j) {
-      const int a = L.of[i], b = L.of[j];
-      if (a < 0 || b < 0) continue;
-      const float* l = logits + ((size_t)i * n + j) * bins;
-      const float* t = tab.data() + ((size_t)a * nc + b) * bins;
-      float mx = -INFINITY;
-      for (int k = 0; k < bins; ++k) mx = std::max(mx, l[k]);
-      float total = 0.f, w = 0.f;
-      for (int k = 0; k < bins; ++k) { const float e = std::exp(l[k] - mx); total += e; w += e * t[k]; }
-      out[(size_t)i * n + j] = w / total;
+  if (nc <= 0) return out;
+  const auto spans = detail::chainSpans(L.of.data(), n, nc);
+  if (spans.empty()) return out;
+  for (int i = 0; i < n; ++i) {
+    const int a = L.of[i];
+    if (a < 0 || a >= nc) continue;
+    const size_t rowBase = (size_t)i * n;
+    const float* tabRow = tab.data() + (size_t)a * nc * bins;
+    for (const auto& sp : spans) {
+      const float* t = tabRow + (size_t)sp.chain * bins;
+      for (int j = sp.beg; j < sp.end; ++j) {
+        const float* l = logits + (rowBase + (size_t)j) * bins;
+        float mx = -INFINITY;
+        for (int k = 0; k < bins; ++k) mx = std::max(mx, l[k]);
+        float total = 0.f, w = 0.f;
+        for (int k = 0; k < bins; ++k) { const float e = std::exp(l[k] - mx); total += e; w += e * t[k]; }
+        out[rowBase + (size_t)j] = w / total;
+      }
     }
+  }
   return out;
 }
 
@@ -89,42 +337,82 @@ inline std::vector<float> interfaceTerm(const float* logits, int n, int bins, co
 // token with its two nearest (by the reference conformer) is not within 25 degrees of colinear (1 - |cos| < 0.0937, or
 // two at one place). pos [n][3]: a token's reference position, live whether it has one (a ligand token is one atom)
 inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, const int* res, const float* pos, const char* live) {
-  std::vector<char> ok(n, 1);
-  for (int t = 0; t < n; ++t) {
-    if (!isLigand[t]) continue;
-    std::vector<int> local;
-    for (int u = 0; u < n; ++u) if (isLigand[u] && asym[u] == asym[t] && res[u] == res[t]) local.push_back(u);
-    if (local.size() < 3) { ok[t] = 0; continue; }
-    auto at = [&](int u, double* x) {
-      if (!live[u]) { x[0] = x[1] = x[2] = 0.0; return false; }
-      for (int d = 0; d < 3; ++d) {
-        double v = pos[(size_t)u * 3 + d];
-        if (!std::isfinite(v)) { x[0] = x[1] = x[2] = 0.0; return false; }
-        x[d] = v;
-      }
-      return true;
-    };
-    double xt[3]; const bool liveT = at(t, xt);
-    if (!liveT) { ok[t] = 0; continue; }
-    // the two nearest of the residue's other live tokens (a dead one, or the token itself, at +1e8 as AF3 costs them)
-    std::vector<std::pair<double, int>> cost;
-    for (int u : local) {
-      double xu[3]; const bool lu = at(u, xu);
-      double d = lu && liveT ? std::sqrt((xu[0] - xt[0]) * (xu[0] - xt[0]) + (xu[1] - xt[1]) * (xu[1] - xt[1]) + (xu[2] - xt[2]) * (xu[2] - xt[2])) : 0.0;
-      if (!std::isfinite(d)) d = 1e8;
-      if (!lu) d += 1e8;
-      if (u == t) d += 1e8;
-      cost.push_back({d, u});
+  if (n <= 0) return {};
+  std::vector<char> ok((size_t)n, 1);
+  std::vector<int> ligs;
+  for (int t = 0; t < n; ++t) if (isLigand[t]) ligs.push_back(t);
+  if (ligs.empty()) return ok;
+  std::sort(ligs.begin(), ligs.end(), [&](int a, int b) {
+    if (asym[a] != asym[b]) return asym[a] < asym[b];
+    if (res[a] != res[b]) return res[a] < res[b];
+    return a < b;
+  });
+  std::vector<double> gx, gy, gz;
+  std::vector<uint8_t> gLive;
+  const size_t totalLigs = ligs.size();
+  for (size_t gBeg = 0; gBeg < totalLigs;) {
+    const int ga = asym[ligs[gBeg]], gr = res[ligs[gBeg]];
+    size_t gEnd = gBeg + 1;
+    while (gEnd < totalLigs && asym[ligs[gEnd]] == ga && res[ligs[gEnd]] == gr) ++gEnd;
+    const size_t k = gEnd - gBeg;
+    if (k < 3) {
+      for (size_t i = gBeg; i < gEnd; ++i) ok[ligs[i]] = 0;
+      gBeg = gEnd;
+      continue;
     }
-    std::stable_sort(cost.begin(), cost.end(), [](auto& x, auto& y) { return x.first < y.first; });
-    double xa[3], xc[3];
-    if (!at(cost[0].second, xa) || !at(cost[1].second, xc)) { ok[t] = 0; continue; }
-    double v1[3], v2[3], n1 = 0, n2 = 0, dot = 0;
-    for (int d = 0; d < 3; ++d) { v1[d] = xa[d] - xt[d]; v2[d] = xc[d] - xt[d]; n1 += v1[d] * v1[d]; n2 += v2[d] * v2[d]; }
-    n1 = std::sqrt(n1); n2 = std::sqrt(n2);
-    if (!std::isfinite(n1) || !std::isfinite(n2) || !(n1 >= 1e-8) || !(n2 >= 1e-8)) { ok[t] = 0; continue; }   // (np.isclose(norm, 0): identical coordinates, colinear)
-    for (int d = 0; d < 3; ++d) dot += v1[d] / n1 * v2[d] / n2;
-    ok[t] = std::isfinite(dot) && (1.0 - std::fabs(dot) >= 0.0937);
+    gx.resize(k); gy.resize(k); gz.resize(k); gLive.resize(k);
+    size_t liveCount = 0;
+    for (size_t a = 0; a < k; ++a) {
+      const int u = ligs[gBeg + a];
+      if (!live[u]) {
+        gx[a] = gy[a] = gz[a] = 0.0;
+        gLive[a] = 0;
+        continue;
+      }
+      const double x0 = pos[(size_t)u * 3 + 0], x1 = pos[(size_t)u * 3 + 1], x2 = pos[(size_t)u * 3 + 2];
+      if (!std::isfinite(x0) || !std::isfinite(x1) || !std::isfinite(x2)) {
+        gx[a] = gy[a] = gz[a] = 0.0;
+        gLive[a] = 0;
+      } else {
+        gx[a] = x0; gy[a] = x1; gz[a] = x2;
+        gLive[a] = 1;
+        ++liveCount;
+      }
+    }
+    if (liveCount < 3) {
+      for (size_t i = gBeg; i < gEnd; ++i) ok[ligs[i]] = 0;
+      gBeg = gEnd;
+      continue;
+    }
+    // the two nearest of the residue's other live tokens (a dead one, or the token itself, at +1e8 as AF3 costs them)
+    for (size_t a = 0; a < k; ++a) {
+      const int t = ligs[gBeg + a];
+      if (!gLive[a]) { ok[t] = 0; continue; }
+      const double xt = gx[a], yt = gy[a], zt = gz[a];
+      double best0 = INFINITY, best1 = INFINITY;
+      size_t idx0 = 0, idx1 = 0;
+      for (size_t b = 0; b < k; ++b) {
+        double d = 1e8;
+        if (gLive[b]) {
+          if (b != a) {
+            const double dx = gx[b] - xt, dy = gy[b] - yt, dz = gz[b] - zt;
+            d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!std::isfinite(d)) d = 1e8;
+          }
+        }
+        if (d < best0) { best1 = best0; idx1 = idx0; best0 = d; idx0 = b; }
+        else if (d < best1) { best1 = d; idx1 = b; }
+      }
+      if (!gLive[idx0] || !gLive[idx1]) { ok[t] = 0; continue; }
+      const double v1x = gx[idx0] - xt, v1y = gy[idx0] - yt, v1z = gz[idx0] - zt;
+      const double v2x = gx[idx1] - xt, v2y = gy[idx1] - yt, v2z = gz[idx1] - zt;
+      const double n1 = std::sqrt(v1x * v1x + v1y * v1y + v1z * v1z);
+      const double n2 = std::sqrt(v2x * v2x + v2y * v2y + v2z * v2z);
+      if (!std::isfinite(n1) || !std::isfinite(n2) || !(n1 >= 1e-8) || !(n2 >= 1e-8)) { ok[t] = 0; continue; }   // (np.isclose(norm, 0): identical coordinates, colinear)
+      const double dot = v1x / n1 * v2x / n2 + v1y / n1 * v2y / n2 + v1z / n1 * v2z / n2;
+      ok[t] = std::isfinite(dot) && (1.0 - std::fabs(dot) >= 0.0937);
+    }
+    gBeg = gEnd;
   }
   return ok;
 }
@@ -192,17 +480,150 @@ inline Chains reduceRows(const double* rowSum, int n, const Layout& L, const cha
 // ...off the whole interface term [n x n]
 inline std::vector<double> rowSums(const float* term, int n, const Layout& L) {
   const int nc = L.nc();
+  if (n <= 0 || nc <= 0) return {};
   std::vector<double> rows((size_t)n * nc, 0.0);
-  for (int i = 0; i < n; ++i) {
-    if (L.of[i] < 0) continue;
-    double* r = rows.data() + (size_t)i * nc;
-    for (int j = 0; j < n; ++j) if (L.of[j] >= 0) r[L.of[j]] += term[(size_t)i * n + j];
+  const auto spans = detail::chainSpans(L.of.data(), n, nc);
+  if (spans.empty()) return rows;
+  if (spans.size() > (size_t)n / 2 && n >= 16) {
+    const int* of = L.of.data();
+    for (int i = 0; i < n; ++i) {
+      if (of[i] < 0) continue;
+      double* r = rows.data() + (size_t)i * nc;
+      const float* row = term + (size_t)i * n;
+      for (int j = 0; j < n; ++j) if (of[j] >= 0 && of[j] < nc) r[of[j]] += (double)row[j];
+    }
+    return rows;
+  }
+  std::vector<int> active;
+  active.reserve((size_t)n);
+  for (int i = 0; i < n; ++i) if (L.of[i] >= 0) active.push_back(i);
+  if (active.empty()) return rows;
+#if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = detail::hasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  const size_t nActive = active.size();
+  std::vector<double> strip(std::min<size_t>(nActive, 8) * (size_t)nc, 0.0);
+  size_t pos = 0;
+  while (pos < nActive) {
+    const int cnt = (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
+    std::fill_n(strip.data(), (size_t)cnt * nc, 0.0);
+    detail::accumBlock(term, n, nc, active.data() + pos, cnt, spans.data(), spans.size(), strip.data(), (size_t)nc, useAvx2);
+    for (int k = 0; k < cnt; ++k) {
+      std::copy_n(strip.data() + (size_t)k * nc, (size_t)nc, rows.data() + (size_t)active[pos + (size_t)k] * nc);
+    }
+    pos += (size_t)cnt;
   }
   return rows;
 }
 inline Chains chainScores(const float* term, int n, const Layout& L, const char* frame) {
-  const std::vector<double> rows = rowSums(term, n, L);
-  return reduceRows(rows.data(), n, L, frame);
+  const int nc = L.nc();
+  if (!nc) return {};
+  if (n <= 0) return reduceRows(nullptr, 0, L, frame);
+  auto score = [](double x, double y) {
+    if (std::isnan(x) || std::isnan(y)) return (double)NAN;
+    const double v = std::max(x, y);
+    return v == -INFINITY ? (double)NAN : v;
+  };
+  std::vector<int> active;
+  active.reserve((size_t)n);
+  for (int i = 0; i < n; ++i) {
+    const int a = L.of[i];
+    if (a >= 0 && a < nc && (!frame || frame[i])) active.push_back(i);
+  }
+  if (nc == 1) {
+    double top = -INFINITY;
+    const int count = L.count[0];
+    if (count && !active.empty()) {
+      const auto spans = detail::chainSpans(L.of.data(), n, 1, L.count.data());
+#if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+      const bool useAvx2 = detail::hasAvx2();
+#else
+      const bool useAvx2 = false;
+#endif
+      const size_t nActive = active.size();
+      const bool denseSpans = spans.size() > (size_t)n / 2 && n >= 16;
+      size_t pos = 0;
+      bool sawNan = false;
+      while (pos < nActive && !sawNan) {
+        const int cnt = (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
+        double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        if (denseSpans) {
+          const int* of = L.of.data();
+          for (int k = 0; k < cnt; ++k) {
+            const float* row = term + (size_t)active[pos + (size_t)k] * n;
+            double s = 0.0;
+            for (int j = 0; j < n; ++j) if (of[j] == 0) s += (double)row[j];
+            acc[k] = s;
+          }
+        } else if (!spans.empty()) {
+          detail::accumBlock(term, n, 1, active.data() + pos, cnt, spans.data(), spans.size(), acc, 1, useAvx2);
+        }
+        for (int k = 0; k < cnt; ++k) {
+          const double v = acc[k] / count;
+          if (std::isnan(v)) { top = v; sawNan = true; break; }
+          top = std::max(top, v);
+        }
+        pos += (size_t)cnt;
+      }
+    }
+    const double s = score(top, -INFINITY);
+    return {{s}, {s}, {NAN}};
+  }
+  Chains c;
+  c.pair.assign((size_t)nc * nc, -INFINITY); c.ptm.assign((size_t)nc, NAN); c.iptm.assign((size_t)nc, NAN);
+  if (!active.empty()) {
+    const auto spans = detail::chainSpans(L.of.data(), n, nc, L.count.data());
+#if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+    const bool useAvx2 = detail::hasAvx2();
+#else
+    const bool useAvx2 = false;
+#endif
+    const bool denseSpans = spans.size() > (size_t)n / 2 && n >= 16;
+    const size_t nActive = active.size();
+    std::vector<double> strip(std::min<size_t>(nActive, 8) * (size_t)nc, 0.0);
+    const int* of = L.of.data();
+    size_t pos = 0;
+    while (pos < nActive) {
+      const int cnt = (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
+      std::fill_n(strip.data(), (size_t)cnt * nc, 0.0);
+      if (denseSpans) {
+        for (int k = 0; k < cnt; ++k) {
+          const float* row = term + (size_t)active[pos + (size_t)k] * n;
+          double* r = strip.data() + (size_t)k * nc;
+          for (int j = 0; j < n; ++j) if (of[j] >= 0 && of[j] < nc && L.count[of[j]]) r[of[j]] += (double)row[j];
+        }
+      } else if (!spans.empty()) {
+        detail::accumBlock(term, n, nc, active.data() + pos, cnt, spans.data(), spans.size(), strip.data(), (size_t)nc, useAvx2);
+      }
+      for (int k = 0; k < cnt; ++k) {
+        const int a = of[active[pos + (size_t)k]];
+        double* top = c.pair.data() + (size_t)a * nc;
+        const double* r = strip.data() + (size_t)k * nc;
+        for (int b = 0; b < nc; ++b) {
+          if (!L.count[b] || std::isnan(top[b])) continue;
+          const double v = r[b] / L.count[b];
+          if (std::isnan(v) || v > top[b]) top[b] = v;
+        }
+      }
+      pos += (size_t)cnt;
+    }
+  }
+  for (int a = 0; a < nc; ++a) {
+    for (int b = a; b < nc; ++b) {
+      const size_t ab = (size_t)a * nc + b, ba = (size_t)b * nc + a;
+      const double x = c.pair[ab], y = c.pair[ba];
+      // Each direction wins its own ties, including opposite signed zeros.
+      c.pair[ab] = score(x, y);
+      if (a != b) c.pair[ba] = score(y, x);
+    }
+    c.ptm[a] = c.pair[(size_t)a * nc + a];
+    double sum = 0; int cnt = 0;
+    for (int b = 0; b < nc; ++b) if (b != a && std::isfinite(c.pair[(size_t)a * nc + b])) { sum += c.pair[(size_t)a * nc + b]; ++cnt; }
+    c.iptm[a] = cnt ? sum / cnt : NAN;
+  }
+  return c;
 }
 
 }  // namespace ptm
