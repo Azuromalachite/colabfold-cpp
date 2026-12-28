@@ -23,7 +23,7 @@ static void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAILED: %s\n", what); std::exit(2); }
 }
 
-// A failure must be fail()'s exit(1) with the right diagnostic, never a crash, timeout, or PDB.
+// A failure must be fail()'s std::runtime_error with the right diagnostic, never a crash, timeout, or PDB.
 static void expectFailure(const char* reason, const std::function<void()>& run) {
     int fd[2];
     check(pipe(fd) == 0, "pipe");
@@ -35,7 +35,13 @@ static void expectFailure(const char* reason, const std::function<void()>& run) 
         if (dup2(fd[1], STDOUT_FILENO) < 0 || dup2(fd[1], STDERR_FILENO) < 0) _exit(3);
         close(fd[1]);
         alarm(5);
-        run();
+        try {
+            run();
+        } catch (const std::runtime_error& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            std::fflush(nullptr);
+            _exit(1);
+        }
         std::fflush(nullptr);
         _exit(0);
     }
@@ -270,6 +276,23 @@ static void geometryTests() {
     x[5] = .1;
     check(constraintError(s, x.data()) == 0, "satisfied constraint");
     expectFailure("non-finite coordinate in SHAKE update", [&] { s.mass[0] = 0; applyConstraints(s, x, 1e-5); });
+    s.mass[0] = 1;
+    {
+        System shortMass = s; shortMass.mass.resize(1);
+        expectFailure("constraint atom index out of range in SHAKE", [&] { applyConstraints(shortMass, x, 1e-5); });
+        check(std::isnan(constraintError(shortMass, x.data(), x.size())), "short mass constraintError");
+        std::vector<double> shortX(3);
+        expectFailure("constraint atom index out of range in SHAKE", [&] { applyConstraints(s, shortX, 1e-5); });
+        check(std::isnan(constraintError(s, shortX.data(), shortX.size())), "short x constraintError");
+        DeviceSystem g;
+        MinimizeStats st;
+        for (double badTol : {(double)NAN, 0.0, -1.0}) {
+            expectFailure("invalid constraint tolerance in minimize", [&] {
+                std::vector<double> xm = x;
+                minimize(s, g, xm, 10.0, 10, st, badTol);
+            });
+        }
+    }
 
     Structure p = peptide();
     auto& ch = p.chains[0];

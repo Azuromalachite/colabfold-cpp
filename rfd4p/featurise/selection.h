@@ -13,6 +13,7 @@
 #pragma once
 #include "atoms.h"
 #include <charconv>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -343,16 +344,25 @@ class Parser {
   }
   Node binary(Node (Parser::*next)(), std::initializer_list<const char*> ops) {
     Node left = (this->*next)();
+    int chainDepth = 0;
     for (;;) {
       const char* hit = nullptr;
       for (const char* o : ops) if (isOp(o)) hit = o;
       if (!hit) return left;
       ++p_;
+      Node right = (this->*next)();
+      if ((std::strcmp(hit, "&") == 0 || std::strcmp(hit, "|") == 0) &&
+          left.k == Node::BINOP && left.op == hit) {
+        left.kids.push_back(std::move(right));
+        continue;
+      }
+      if (++chainDepth + depth_ > MAX_QUERY_DEPTH)
+        throw SyntaxError("selection query exceeds maximum nesting depth");
       Node n{Node::BINOP};
       n.op = hit;
-      n.kids.push_back(left);
-      n.kids.push_back((this->*next)());
-      left = n;
+      n.kids.push_back(std::move(left));
+      n.kids.push_back(std::move(right));
+      left = std::move(n);
     }
   }
   Node factor() {
@@ -1133,9 +1143,13 @@ inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) 
     }
     case Node::BINOP: {
       if (node.op != "&" && node.op != "|") throw Error("Unsupported binary operation: " + node.op);
-      const vector<uint8_t> x = ensureBool(ev(node.kids[0]), n), y = ensureBool(ev(node.kids[1]), n);
+      vector<uint8_t> acc = ensureBool(ev(node.kids[0]), n);
+      for (size_t k = 1; k < node.kids.size(); ++k) {
+        const vector<uint8_t> rhs = ensureBool(ev(node.kids[k]), n);
+        for (size_t i = 0; i < n; ++i) acc[i] = node.op == "&" ? (acc[i] && rhs[i]) : (acc[i] || rhs[i]);
+      }
       vector<Q> out(n);
-      for (size_t i = 0; i < n; ++i) out[i] = qb(node.op == "&" ? (x[i] && y[i]) : (x[i] || y[i]));
+      for (size_t i = 0; i < n; ++i) out[i] = qb(acc[i]);
       return arrv(std::move(out));
     }
     case Node::UNARY: {

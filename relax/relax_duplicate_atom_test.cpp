@@ -29,7 +29,13 @@ static void expectFailure(const char* prefix, const std::function<void()>& run) 
         if (dup2(fd[1], STDOUT_FILENO) < 0 || dup2(fd[1], STDERR_FILENO) < 0) _exit(3);
         close(fd[1]);
         alarm(5);
-        run();
+        try {
+            run();
+        } catch (const std::runtime_error& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            std::fflush(nullptr);
+            _exit(1);
+        }
         std::fflush(nullptr);
         _exit(0);
     }

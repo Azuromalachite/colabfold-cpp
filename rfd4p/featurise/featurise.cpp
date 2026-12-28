@@ -206,9 +206,11 @@ struct Batch {
 // Every rounding is where the reference's is - `Math.fround` at the product and at the frequency,
 // doubles everywhere else - because this is compared as bytes.
 inline vector<float> timeEmbeddingFreqs(int dim) {
+  if (dim < 0 || (dim & 1) != 0) throw std::runtime_error("timeEmbedding: dim must be a non-negative even integer");
   const int half = dim >> 1;
   vector<float> freqs((size_t)half);
-  const double scale = lf::jsmath::log(2000.0) / (half - 1);
+  if (half == 0) return freqs;
+  const double scale = half > 1 ? lf::jsmath::log(2000.0) / (half - 1) : 0.0;
   for (int i = 0; i < half; ++i) {
     freqs[(size_t)i] = (float)lf::jsmath::exp((float)(-scale * i));
   }
@@ -293,6 +295,17 @@ inline int seekFile64(FILE* fp, int64_t byteOffset) {
 #endif
 }
 
+inline int64_t fileSize64(FILE* fp) {
+#ifdef _WIN32
+  if (_fseeki64(fp, 0, SEEK_END) != 0) return -1;
+  return _ftelli64(fp);
+#else
+  if (fseeko(fp, 0, SEEK_END) != 0) return -1;
+  const off_t sz = ftello(fp);
+  return sz < 0 ? -1 : static_cast<int64_t>(sz);
+#endif
+}
+
 inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
   Weights w;
   FILE* idx = fopen((dir + "/model.idx").c_str(), "r");
@@ -304,14 +317,20 @@ inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
   char line[1024], kind[8], name[512];
   long long off, len;
   vector<std::pair<string, std::pair<long long, long long>>> keep;
+  std::set<string> seen;
   size_t total = 0;
   while (fgets(line, sizeof line, idx)) {
     if (sscanf(line, "%7s %511s %lld %lld", kind, name, &off, &len) != 4) continue;
     if (kind[0] != 't' || !wanted.count(name)) continue;
     if (off < 0 || len < 0 || len > 200000000LL ||
         off > (long long)(INT64_MAX / 4) - len ||
-        (size_t)len > std::numeric_limits<size_t>::max() - total) {
+        (uint64_t)len > (uint64_t)(std::numeric_limits<size_t>::max() / 4) - (uint64_t)total) {
       fprintf(stderr, "invalid weight entry %s in %s/model.idx\n", name, dir.c_str());
+      fclose(idx);
+      exit(1);
+    }
+    if (!seen.insert(name).second) {
+      fprintf(stderr, "duplicate weight entry %s in %s/model.idx\n", name, dir.c_str());
       fclose(idx);
       exit(1);
     }
@@ -319,16 +338,34 @@ inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
     total += (size_t)len;
   }
   fclose(idx);
+  const string binPath = dir + "/model.bin";
+  FILE* bin = fopen(binPath.c_str(), "rb");
+  if (!bin) { fprintf(stderr, "no %s\n", binPath.c_str()); exit(1); }
+  const int64_t binBytes = fileSize64(bin);
+  if (binBytes < 0) {
+    fclose(bin);
+    fprintf(stderr, "cannot size %s\n", binPath.c_str());
+    exit(1);
+  }
+  const uint64_t binFloats = static_cast<uint64_t>(binBytes) / 4;
+  for (const auto& [n, where] : keep) {
+    const uint64_t uoff = static_cast<uint64_t>(where.first);
+    const uint64_t ulen = static_cast<uint64_t>(where.second);
+    if (uoff > binFloats || ulen > binFloats - uoff) {
+      fclose(bin);
+      fprintf(stderr, "%s runs past %s\n", n.c_str(), binPath.c_str());
+      exit(1);
+    }
+  }
   w.blob.resize(total);
-  FILE* bin = fopen((dir + "/model.bin").c_str(), "rb");
-  if (!bin) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); exit(1); }
   size_t at = 0;
   for (const auto& [n, where] : keep) {
     const int64_t byteOffset = static_cast<int64_t>(where.first) * 4;
     const size_t count = static_cast<size_t>(where.second);
-    if (seekFile64(bin, byteOffset) != 0 ||
-        (count > 0 && fread(w.blob.data() + at, 4, count, bin) != count)) {
-      fprintf(stderr, "%s runs past %s/model.bin\n", n.c_str(), dir.c_str());
+    if (count > 0 &&
+        (seekFile64(bin, byteOffset) != 0 ||
+         fread(w.blob.data() + at, 4, count, bin) != count)) {
+      fprintf(stderr, "%s runs past %s\n", n.c_str(), binPath.c_str());
       fclose(bin);
       exit(1);
     }
@@ -1023,6 +1060,7 @@ struct PairPlan {
   int offIdxGrp = -1, offMolIdx = -1, offMolEnt = -1, offPathLen = -1, offNaSs = -1;
 
   static PairPlan build(const Config& cfg) {
+    if (cfg.xtPairDistDim < 3) throw std::runtime_error("xt_pair_dist_dim must be >= 3");
     PairPlan p;
     p.seqSepDim = cfg.seqSepDim;
     p.limits.resize((size_t)(cfg.xtPairDistDim - 1));
@@ -1644,8 +1682,8 @@ struct Dir {
   uint64_t streamRemaining = 0;
   explicit Dir(const string& p) : path(p) {
     std::error_code ec;
-    std::filesystem::create_directories(p, ec);
-    if (ec || !std::filesystem::is_directory(p, ec)) throw std::runtime_error("cannot make " + p);
+    if (!p.empty()) std::filesystem::create_directories(p, ec);
+    if (p.empty() || ec || !std::filesystem::is_directory(p, ec)) throw std::runtime_error("cannot make " + p);
     bin = fopen((p + "/model.bin").c_str(), "wb");
     if (!bin) throw std::runtime_error("cannot write " + p + "/model.bin");
   }
@@ -2156,6 +2194,14 @@ inline void remapBasepairSources(vector<atoms::AtomArray>& parts) {
   }
 }
 
+static string conditionGroup(const lf::Json& group, const string& key) {
+  if (group.isString()) return group.s;
+  if (group.isNumber() && std::isfinite(group.n) && std::trunc(group.n) == group.n &&
+      group.n >= -9007199254740992.0 && group.n <= 9007199254740992.0)
+    return std::to_string((long long)group.n);
+  throw std::runtime_error(key + ": condition group must be a string or an integer in [-2^53, 2^53]");
+}
+
 int run(int argc, char** argv) try {
   lf::canonicalWeightsArgs(argc, argv);   // (--int8= and --bundle=: --weights='s old names)
   using lf::Json;
@@ -2292,7 +2338,7 @@ int run(int argc, char** argv) try {
                 const Json* grp = e.get("group");
                 if (grp && !Json::absent(grp)) {
                   entry.hasGroup = true;
-                  entry.group = rfd4p::yaml::keyText(*grp);
+                  entry.group = conditionGroup(*grp, key);
                 }
                 list.push_back(entry);
               }
@@ -3015,7 +3061,7 @@ int run(int argc, char** argv) try {
               const Json* grp = e.get("group");
               if (grp && !Json::absent(grp)) {
                 entry.hasGroup = true;
-                entry.group = rfd4p::yaml::keyText(*grp);
+                entry.group = conditionGroup(*grp, key);
               }
               entries.push_back(entry);
             }

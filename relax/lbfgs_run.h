@@ -23,11 +23,12 @@ namespace omm_relax {
 constexpr int LBFGS_M = 6;   // liblbfgs's m: the pairs the recursion keeps
 
 template <class Ops> int lbfgsRun(Ops& o, double epsilon, int maxIterations, int& evaluations) {
+    if (!std::isfinite(epsilon) || epsilon < 0.0) { o.idle(); return LBFGSERR_INVALID_EPSILON; }
     const double ftol = 1e-4, wolfe = 0.9, minStep = 1e-20, maxStep = 1e20; const int maxLinesearch = 40;
     double xnorm, gnorm; double fx = o.start(xnorm, gnorm); evaluations++;
     if (!std::isfinite(fx) || !std::isfinite(xnorm) || !std::isfinite(gnorm)) { o.idle(); return LBFGSERR_UNKNOWNERROR; }
     if (xnorm < 1.0) xnorm = 1.0;
-    if (gnorm / xnorm <= epsilon) { o.idle(); return LBFGS_ALREADY_MINIMIZED; }
+    if (gnorm == 0.0 || gnorm / xnorm <= epsilon) { o.idle(); return LBFGS_ALREADY_MINIMIZED; }
     o.steepest(1.0 / gnorm);   // (d = -g / |g|, so g.d = -|g|)
     double dginit = -gnorm, step = 1.0, f1 = 0, dg1 = 0, dg = 0; int k = 1, end = 0; bool first = false;   // (first: the step-1 trial already run)
     for (;;) {

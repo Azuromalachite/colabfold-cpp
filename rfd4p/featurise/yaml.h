@@ -49,6 +49,12 @@ inline string trimmed(const string& s) {
   return s.substr(a, b - a);
 }
 
+inline bool isUnescapedDoubleQuote(const string& s, size_t i) {
+  size_t bs = 0;
+  for (size_t j = i; j > 0 && s[j - 1] == '\\'; --j) ++bs;
+  return bs % 2 == 0;
+}
+
 inline string stripComment(const string& line) {
   bool inSingle = false, inDouble = false;
   for (size_t i = 0; i < line.size(); ++i) {
@@ -57,9 +63,7 @@ inline string stripComment(const string& line) {
       if (inSingle && i + 1 < line.size() && line[i + 1] == '\'') { ++i; continue; }
       inSingle = !inSingle;
     } else if (ch == '"' && !inSingle) {
-      size_t bs = 0;
-      for (size_t j = i; j > 0 && line[j - 1] == '\\'; --j) ++bs;
-      if (bs % 2 == 0) inDouble = !inDouble;
+      if (isUnescapedDoubleQuote(line, i)) inDouble = !inDouble;
     } else if (ch == '#' && !inSingle && !inDouble) {
       if (i == 0 || isspace((unsigned char)line[i - 1])) return line.substr(0, i);
     }
@@ -124,7 +128,7 @@ inline vector<string> splitTopLevel(const string& s, char sep) {
       continue;
     }
     if (ch == '"' && !inSingle) {
-      if (i == 0 || s[i - 1] != '\\') inDouble = !inDouble;
+      if (isUnescapedDoubleQuote(s, i)) inDouble = !inDouble;
       buf += ch;
       continue;
     }
@@ -150,7 +154,7 @@ inline long topLevelColon(const string& s) {
       continue;
     }
     if (ch == '"' && !inSingle) {
-      if (i == 0 || s[i - 1] != '\\') inDouble = !inDouble;
+      if (isUnescapedDoubleQuote(s, i)) inDouble = !inDouble;
       continue;
     }
     if (!inSingle && !inDouble) {
@@ -170,7 +174,7 @@ inline int flowBalance(const string& s) {
     if (c == '\'' && !inD) {
       if (inS && j + 1 < s.size() && s[j + 1] == '\'') { ++j; continue; }
       inS = !inS;
-    } else if (c == '"' && !inS && (j == 0 || s[j - 1] != '\\')) {
+    } else if (c == '"' && !inS && isUnescapedDoubleQuote(s, j)) {
       inD = !inD;
     } else if (!inS && !inD) {
       if (c == '{' || c == '[') ++d;
@@ -239,7 +243,7 @@ class Reader {
       for (size_t j = 0; j < s.size(); ++j) {
         const char c = s[j];
         if (c == '\'' && !inD) inS = !inS;
-        else if (c == '"' && !inS && (j == 0 || s[j - 1] != '\\')) inD = !inD;
+        else if (c == '"' && !inS && isUnescapedDoubleQuote(s, j)) inD = !inD;
         else if (!inS && !inD) {
           if (c == '{' || c == '[') ++d;
           else if (c == '}' || c == ']') --d;

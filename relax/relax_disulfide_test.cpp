@@ -156,6 +156,10 @@ static void singletons() {
     require(checkClean(none, {}, 2).chains.empty(), "all singletons");
     const auto empty = relaxProtein(none, RelaxOptions{});
     require(empty.relaxed.chains.empty() && empty.passes == 0 && empty.rmsd == 0, "empty relaxation");
+    std::string summary;
+    bool refusedEmpty = false;
+    try { (void)relaxToPdbText(writePdb(none), 1, 1, 0, summary); } catch (const std::runtime_error&) { refusedEmpty = true; }
+    require(refusedEmpty, "relaxToPdbText must refuse all-singleton structures");
 }
 
 static std::string ordinary() {

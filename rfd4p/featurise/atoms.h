@@ -786,7 +786,8 @@ inline void annotateCovalentModificationsAndAtomize(AtomArray& a) {
     const string& an1 = a.site.atomName[b.u];
     const string& an2 = a.site.atomName[b.v];
     const bool sameChain = a.ids.chainIid[b.u] == a.ids.chainIid[b.v];
-    const bool adjacent = std::abs(a.site.resId[b.u] - a.site.resId[b.v]) == 1;
+    const int64_t resDiff = (int64_t)a.site.resId[b.u] - (int64_t)a.site.resId[b.v];
+    const bool adjacent = resDiff == 1 || resDiff == -1;
     const bool peptide = sameChain && adjacent && a.isProtein[b.u] && a.isProtein[b.v] &&
                          ((an1 == "C" && an2 == "N") || (an1 == "N" && an2 == "C"));
     const bool phosphodiester =
@@ -1055,6 +1056,7 @@ inline vector<vector<string>> parseOperationExpression(const string& expression)
     size_t at = 0;
     while ((at = expression.find('(', at)) != string::npos) {
       const size_t close = expression.find(')', at);
+      if (close == string::npos) throw std::runtime_error("Unclosed '(' in oper_expression: " + expression);
       groups.push_back(expression.substr(at + 1, close - at - 1));
       at = close;
     }

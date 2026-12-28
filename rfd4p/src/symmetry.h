@@ -333,6 +333,7 @@ inline bool earlyAtom(const std::string& el) {
 inline std::vector<uint8_t> conjugatedBonds(const std::vector<std::string>& element,
                                             std::vector<int> charge, const std::vector<Bond>& bonds) {
   const int n = (int)element.size();
+  if ((int)charge.size() != n) throw std::invalid_argument("conjugatedBonds: charge size mismatch");
   std::vector<detail::FastPeriodic> ptab(n);
   std::vector<uint8_t> isEarly(n);
   for (int i = 0; i < n; ++i) {
@@ -341,6 +342,8 @@ inline std::vector<uint8_t> conjugatedBonds(const std::vector<std::string>& elem
   }
   std::vector<double> contrib(bonds.size());
   for (size_t k = 0; k < bonds.size(); ++k) {
+    if (bonds[k].i < 0 || bonds[k].i >= n || bonds[k].j < 0 || bonds[k].j >= n)
+      throw std::out_of_range("conjugatedBonds: bond atom index out of range");
     const int t = bonds[k].type;
     contrib[k] = t == AROMATIC ? 1.5 : t == AROMATIC_SINGLE ? 1 : t == AROMATIC_DOUBLE ? 2
                : t == AROMATIC_TRIPLE ? 3 : t == COORDINATION ? 0 : orderByType(t, 1);
@@ -359,13 +362,13 @@ inline std::vector<uint8_t> conjugatedBonds(const std::vector<std::string>& elem
     }
     explicitV[i] = (int)std::round(s + 0.1);
   }
-  auto implicit = [&](int i, int chgIn) {
+  auto implicit = [&](int i, int chgIn) -> int64_t {
     const auto& p = ptab[i];
     if (p.dv == -1 || p.valences[p.nVal - 1] == -1) return 0;
-    int chg = chgIn;
+    int64_t chg = chgIn;
     if (isEarly[i]) chg = -chg;
     if (p.z == 6 && chg > 0) chg = -chg;
-    for (int k = 0; k < p.nVal; ++k) if (explicitV[i] <= p.valences[k] + chg) return p.valences[k] + chg - explicitV[i];
+    for (int k = 0; k < p.nVal; ++k) if ((int64_t)explicitV[i] <= (int64_t)p.valences[k] + chg) return (int64_t)p.valences[k] + chg - explicitV[i];
     return -1;
   };
   std::vector<int> violators;
@@ -376,15 +379,15 @@ inline std::vector<uint8_t> conjugatedBonds(const std::vector<std::string>& elem
     for (int i = 0; i < n; ++i) if (implicit(i, fixed[i]) < 0) return std::vector<uint8_t>(bonds.size(), 0);
     charge = std::move(fixed);
   }
-  std::vector<int> hydrogens(n);
+  std::vector<int64_t> hydrogens(n);
   for (int i = 0; i < n; ++i) hydrogens[i] = implicit(i, charge[i]);
-  auto electrons = [&](int i) {
+  auto electrons = [&](int i) -> int64_t {
     const auto& p = ptab[i];
     if (p.dv <= 1) return -1;
-    const int deg = degree[i] + hydrogens[i];
+    const int64_t deg = (int64_t)degree[i] + hydrogens[i];
     if (deg > 3) return -1;
-    const int nlp = std::max(p.nouter - p.dv - charge[i], 0);
-    int res = (p.dv - deg) + nlp;
+    const int64_t nlp = std::max<int64_t>((int64_t)p.nouter - p.dv - (int64_t)charge[i], 0);
+    int64_t res = ((int64_t)p.dv - deg) + nlp;
     if (res > 1 && explicitV[i] - degree[i] > 1) res = 1;
     return res;
   };
@@ -397,14 +400,14 @@ inline std::vector<uint8_t> conjugatedBonds(const std::vector<std::string>& elem
   for (size_t k = 0; k < bonds.size(); ++k) conj[k] = aromaticType(bonds[k].type);
   for (int i = 0; i < n; ++i) {
     if (!cand[i]) continue;
-    const int sbo = degree[i] + hydrogens[i];
+    const int64_t sbo = (int64_t)degree[i] + hydrogens[i];
     if (sbo < 2 || sbo > 3) continue;
     for (const int b1 : incident[i]) {
       if (contrib[b1] < 1.5) continue;
       for (const int b2 : incident[i]) {
         if (b1 == b2) continue;
         const int other = bonds[b2].i == i ? bonds[b2].j : bonds[b2].i;
-        if (degree[other] + hydrogens[other] > 3) continue;
+        if ((int64_t)degree[other] + hydrogens[other] > 3) continue;
         if (cand[other]) { conj[b1] = 1; conj[b2] = 1; }
       }
     }
