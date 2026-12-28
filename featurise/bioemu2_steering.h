@@ -440,7 +440,18 @@ struct ComponentBounds {
   std::vector<std::vector<int>> topo;              // 1 bond, 2 angle, 3 one-four, else further
 };
 
-inline ComponentBounds componentBounds(const tier2::Comp& c) {
+// planarRings tightens one kind of pair and is set by the AF3 guidance exporter alone: BioEmu-2
+// calls this without it and its tables do not move.
+//
+// A one-four pair inside a ring does not rotate about its middle bond, so the cis-to-trans range
+// below is far wider than the ring allows - RDKit's own bounds matrix gives benzene's para pairs
+// 0.207 A where that range gives 0.902 (colabfold-agents#8, 8165369066). Where the four atoms lie
+// in a ring AND sit flat in the reference conformer, the torsion is held at 0 or pi and the
+// reference distance is where it stays, so the interval becomes that distance with a tolerance.
+//
+// Only the flat case. On a saturated ring the cis-to-trans range is already TIGHTER than RDKit's
+// (cyclohexane 1.368 against 1.467, glucose 1.085-1.124 against 1.274-1.389), so those keep it.
+inline ComponentBounds componentBounds(const tier2::Comp& c, bool planarRings = false) {
   using namespace tier2;
   ComponentBounds out;
   const int n = (int)c.names.size();
@@ -450,6 +461,57 @@ inline ComponentBounds componentBounds(const tier2::Comp& c) {
   out.upper.assign(n, std::vector<double>(n, 1000.0));
   auto& lower = out.lower;
   auto& upper = out.upper;
+  // How far a flat one-four pair may sit from where the reference conformer puts it. RDKit's
+  // matrix gives these pairs 0.153 to 0.207 A across benzene, naphthalene, caffeine and ATP's
+  // adenine, so +/- 0.10 lands at the wide end of that and never inside it.
+  constexpr double PLANAR_14_TOLERANCE = 0.10;
+  // How far a ring atom may sit off its ring's own plane and the ring still count as flat.
+  // A benzene reads about 0, a chair or boat cyclohexane over an Angstrom.
+  constexpr double PLANAR_RING_FLAT = 0.10;
+
+  // Is i-b-cc-j inside a ring whose every atom is flat?
+  //
+  // The WHOLE ring has to be flat, not just this torsion. A boat cyclohexane has two eclipsed
+  // torsions, so testing the torsion alone calls it planar and locks a ring that in truth turns
+  // over - that is what the first version of this did, and the conformer our own featuriser
+  // generates for C1CCCCC1 is a boat, so it fired there. A flat ring is a real constraint; a flat
+  // torsion in a puckered one is a coincidence of the reference conformer.
+  auto flatInRing = [&](int i, int b, int cc, int j) {
+    // The ring: the shortest way back from j to i that does not use this path's three bonds.
+    auto onPath = [&](int u, int v) {
+      return (u == i && v == b) || (u == b && v == i) || (u == b && v == cc) ||
+             (u == cc && v == b) || (u == cc && v == j) || (u == j && v == cc);
+    };
+    std::vector<int> prev((size_t)n, -2);
+    std::vector<int> queue{j};
+    prev[(size_t)j] = -1;
+    for (size_t q = 0; q < queue.size() && prev[(size_t)i] == -2; ++q) {
+      const int cur = queue[q];
+      for (int nx : c.neighbours[(size_t)cur]) {
+        if (onPath(cur, nx) || prev[(size_t)nx] != -2) continue;
+        prev[(size_t)nx] = cur;
+        if (nx == i) break;
+        queue.push_back(nx);
+      }
+    }
+    if (prev[(size_t)i] == -2) return false;                 // no way round: not a ring
+    std::vector<int> ring{i, b, cc, j};
+    for (int at = prev[(size_t)i]; at != -1; at = prev[(size_t)at]) {
+      if (at != j) ring.push_back(at);
+      if ((int)ring.size() > n) return false;                // (a malformed graph)
+    }
+    if (ring.size() < 5) return true;                        // (three or four atoms are always flat)
+    // Flat: every ring atom close to the plane of the first three.
+    const V3 nrm = cross(sub(c.xyz[ring[1]], c.xyz[ring[0]]), sub(c.xyz[ring[2]], c.xyz[ring[0]]));
+    const double len = std::sqrt(dot(nrm, nrm));
+    if (!(len > 0)) return false;
+    for (int at : ring) {
+      const V3 r = sub(c.xyz[at], c.xyz[ring[0]]);
+      if (std::fabs(dot(r, nrm) / len) > PLANAR_RING_FLAT) return false;
+    }
+    return true;
+  };
+
   auto angleAt = [&](int i, int j, int k) {
     V3 u = sub(c.xyz[i], c.xyz[j]), v = sub(c.xyz[k], c.xyz[j]);
     return jsmath::acos(std::max(-1.0, std::min(1.0, dot(u, v) / std::sqrt(dot(u, u) * dot(v, v)))));
@@ -464,7 +526,10 @@ inline ComponentBounds componentBounds(const tier2::Comp& c) {
             for (int x : c.neighbours[i]) if (topo[x][j] == 2) { b = x; break; }
             if (b >= 0) for (int x : c.neighbours[j]) if (topo[x][i] == 2 && std::find(c.neighbours[b].begin(), c.neighbours[b].end(), x) != c.neighbours[b].end()) { cc = x; break; }
             if (b < 0 || cc < 0) { l = d; h = d; }
-            else {
+            else if (planarRings && flatInRing(i, b, cc, j)) {
+              l = d - PLANAR_14_TOLERANCE;
+              h = d + PLANAR_14_TOLERANCE;
+            } else {
               auto [cis, trans] = cisTrans(dist(c.xyz[i], c.xyz[b]), dist(c.xyz[b], c.xyz[cc]), dist(c.xyz[cc], c.xyz[j]),
                                            angleAt(i, b, cc), angleAt(b, cc, j));
               l = std::min(cis, trans);
