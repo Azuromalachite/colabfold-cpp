@@ -12,6 +12,7 @@
 #include <iostream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <unistd.h>
 
 static std::string slurp(const std::string& p) {
@@ -39,7 +40,16 @@ int main() {
   const fs::path dir = fs::temp_directory_path() / ("ofold_features_test_" + std::to_string(getpid()));
   fs::create_directories(dir);
   // three glycines and a glycerol, every component from the job's own userCCD (no network, no CCD file)
-  const std::string ccd = slurp("fixtures/ccd/GLY.cif") + slurp("fixtures/ccd/GOL.cif");
+  fs::path fixtures = fs::path(__FILE__).parent_path() / "fixtures/ccd";
+  if (!fs::is_directory(fixtures)) fixtures = fs::is_directory("fixtures/ccd") ? "fixtures/ccd" : "featurise/fixtures/ccd";
+  auto fixture = [&](const char* name) {
+    const std::string path = (fixtures / name).string();
+    const std::string text = slurp(path);
+    if (text.empty()) throw std::runtime_error("Missing or empty OFold fixture: " + path);
+    return text;
+  };
+  const std::string gol = fixture("GOL.cif");
+  const std::string ccd = fixture("GLY.cif") + gol;
   const std::string job = R"({"name": "t", "dialect": "alphafold3", "version": 2, "modelSeeds": [42], "sequences": [
       {"protein": {"id": "A", "sequence": "GGG"}}, {"ligand": {"id": "L", "ccdCodes": ["GOL"]}}], "userCCD": )" + quote(ccd) + "}";
   const std::string jobPath = (dir / "job.json").string();
@@ -118,7 +128,7 @@ int main() {
   assert(msaError(">q\nGGGGGG\n", query).find("unpaired A3M row's width") != std::string::npos);
   assert(msaError(query, ">q\nGGGG\n").find("a paired A3M row's width") != std::string::npos);
   // a CCD component stating no coordinates is refused, not embedded
-  std::string bare = slurp("fixtures/ccd/GOL.cif");
+  std::string bare = gol;
   for (size_t at; (at = bare.find("pdbx_model_Cartn_")) != std::string::npos;) bare.replace(at, 17, "pdbx_modelXCartn_");
   for (size_t at; (at = bare.find("_chem_comp_atom.model_Cartn_")) != std::string::npos;) bare.replace(at, 28, "_chem_comp_atom.modelXCartn_");
   const std::string bareJob = (dir / "bare.json").string();
