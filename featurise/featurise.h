@@ -859,6 +859,12 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   const auto& chains = b.chains;
   for (auto& c : chains) b.sequence += c;
   int residueCount = (int)b.sequence.size();
+  // (--kinds longer than --sequence: the surplus named chains that are not there and was dropped in silence, so a fold
+  //  meant to carry a DNA chain folded without one. A job cannot reach this: its kinds are its own entities, one each.
+  //  A shorter --kinds keeps its meaning, protein for the chains it does not name, as the line below has always read it)
+  if (o.chainKinds.size() > chains.size())
+    throw std::runtime_error("--kinds names " + std::to_string(o.chainKinds.size()) + " chains, but --sequence has "
+                             + std::to_string(chains.size()));
   for (size_t i = 0; i < chains.size(); ++i) b.chainKinds.push_back(i < o.chainKinds.size() ? o.chainKinds[i] : "protein");
   const auto& kinds = b.chainKinds;
   for (size_t i = 0; i < chains.size(); ++i) {      // (--kinds and --sequence arrive unchecked; a job's are checked in job.h)
