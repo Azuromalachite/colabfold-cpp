@@ -786,9 +786,9 @@ inline std::vector<int> dsspAccessibility(const std::vector<ScoreAtom>& atoms, c
         }
       };
       // (128 atoms a thread: 5CAJ's 2,106 took 5 threads at 512, and each atom is independent - summed in order
-      // below, so the count cannot change the answer; with CSR + hierarchical patches 512/thread avoids oversubscription)
+      // below, so the count cannot change the answer; 512 again with the patches took twice as long: DAYLIT)
       const int nOcc = (int)occCells.size();
-      const int nt = nGrid < 512 ? 1 : std::max(1, std::min((int)std::thread::hardware_concurrency(), nGrid / 512 + 1));
+      const int nt = nGrid < 128 ? 1 : std::max(1, std::min((int)std::thread::hardware_concurrency(), nGrid / 128 + 1));
       if (nt <= 1 || nOcc < 4) {
         workCells(0, nOcc);
       } else {
@@ -873,7 +873,7 @@ inline std::vector<int> dsspAccessibility(const std::vector<ScoreAtom>& atoms, c
         }
       };
       const int nUsed = (int)usedSlots.size();
-      const int nt = nGrid < 512 ? 1 : std::max(1, std::min((int)std::thread::hardware_concurrency(), nGrid / 512 + 1));
+      const int nt = nGrid < 128 ? 1 : std::max(1, std::min((int)std::thread::hardware_concurrency(), nGrid / 128 + 1));
       if (nt <= 1 || nUsed < 4) {
         workSparse(0, nUsed);
       } else {
