@@ -42,10 +42,16 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
   if (topology && topology->kind != Json::Bool) throw std::runtime_error("_bondsAreTopology must be boolean");
   const bool isTopology = topology && topology->b;
   const Json *pairs = job.get("bondedAtomPairs"), *orders = job.get("bondedAtomOrders"), *types = job.get("bondedAtomTypes");
+  if (!Json::absent(pairs) && !pairs->isArray()) throw std::runtime_error("bondedAtomPairs must be a list");
+  const size_t pairCount = Json::absent(pairs) ? 0 : pairs->a.size();
+  if (!Json::absent(types) && (!types->isArray() || types->a.size() != pairCount))
+    throw std::runtime_error("bondedAtomTypes must match bondedAtomPairs");
+  if (!Json::absent(orders) && (!orders->isArray() || orders->a.size() != pairCount))
+    throw std::runtime_error("bondedAtomOrders must match bondedAtomPairs");
   // (a metalc pair is not among the expanded bonds - Expanded::coordinationBonds, which ESMFold2 leaves out as
   // colabfold-jax's restraint pairs do - so the metadata is read over the others, in order)
   std::vector<size_t> covalent;
-  for (size_t i = 0; !Json::absent(pairs) && i < pairs->a.size(); ++i)
+  for (size_t i = 0; i < pairCount; ++i)
     if (Json::absent(types) || jsString(&types->a[i]) != "metalc") covalent.push_back(i);
   const size_t count = covalent.size();
   if (count > request.bonds.size()) throw std::runtime_error("Topology bond metadata exceeds the expanded bond graph");
@@ -511,7 +517,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
               if (m.numRows() == 0) m = std::move(u);
               else if (u.numRows() > 0) {
                 const bool sameFirst = u.rowSize(0) == m.rowSize(0) &&
-                    std::memcmp(u.codes.data(), m.codes.data(), m.rowSize(0)) == 0;
+                    (m.rowSize(0) == 0 || std::memcmp(u.codes.data(), m.codes.data(), m.rowSize(0)) == 0);
                 const size_t startRow = sameFirst ? 1 : 0;
                 const size_t baseOff = m.codes.size();
                 const size_t srcStart = u.offsets[startRow];
