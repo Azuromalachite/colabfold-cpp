@@ -1338,7 +1338,15 @@ inline void chiralGuidance(const std::vector<int>& chiralKeys, const std::vector
       if (q[c] < 0 || (size_t)(q[c] * 3 + 2) >= refPos.size()) inRange = false;
     if (!inRange) continue;
     const double p = phi(q);
-    if (!(std::fabs(p) > 0.1)) continue;              // (a nearly flat centre names no handedness: an ideal one measures 0.6155)
+    // A flat centre names no handedness, and it can read either 0 OR pi: both are the planar
+    // arrangement, seen from the two sides. Testing only |p| > 0.1 let the near-pi one through and
+    // emitted a handedness constraint for a coplanar centre, where a small perturbation flips the
+    // sign. NOS found it with four coplanar neighbours, where keys [0,1,2,3] and [0,1,2,4] read
+    // 0.00014 and are skipped but [0,1,3,2] reads 3.14145 and was not (colabfold-agents#8,
+    // 8149785240; reproduced here to the digit before fixing).
+    constexpr double LF_PI = 3.14159265358979323846;
+    if (!(std::fabs(p) > 0.1)) continue;              // (an ideal centre measures 0.6155)
+    if (std::fabs(std::fabs(p) - LF_PI) <= 0.1) continue;
     lastCentre = q[0];
     for (int c = 0; c < 4; ++c) index.push_back((float)q[c]);
     orient.push_back(p > 0 ? 1.f : -1.f);
