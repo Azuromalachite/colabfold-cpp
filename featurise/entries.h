@@ -424,6 +424,9 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   if (!b.chiralIndex.empty()) {
     e.t(p + "chiralIndex", b.chiralIndex); e.t(p + "chiralOrient", b.chiralOrient);
   }
+  if (!b.stereoIndex.empty()) {
+    e.t(p + "stereoIndex", b.stereoIndex); e.t(p + "stereoOrient", b.stereoOrient);
+  }
 #endif
   if (!b.contactState.empty()) e.t(p + "contactState", b.contactState);
   if (!b.tokenDistanceRestraint.empty()) {
@@ -527,6 +530,9 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   if (!b.connectedPairs.empty()) e.t(p + "connectedPairs", std::move(b.connectedPairs));
   if (!b.chiralIndex.empty()) {
     e.t(p + "chiralIndex", std::move(b.chiralIndex)); e.t(p + "chiralOrient", std::move(b.chiralOrient));
+  }
+  if (!b.stereoIndex.empty()) {
+    e.t(p + "stereoIndex", std::move(b.stereoIndex)); e.t(p + "stereoOrient", std::move(b.stereoOrient));
   }
 #endif
   if (!b.contactState.empty()) e.t(p + "contactState", std::move(b.contactState));
