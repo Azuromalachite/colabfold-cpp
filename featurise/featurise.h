@@ -857,7 +857,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   for (size_t i = 0; i < chains.size(); ++i) {      // (--kinds and --sequence arrive unchecked; a job's are checked in job.h)
     if (kinds[i] == "protein") {
       // (a protein chain's letters arrived unchecked too: a digit or a space became a residue and folded, exit 0.
-      //  job.h's own sequenceProblem, so --sequence and a job refuse the same letters with the same words)
+      //  job.h's own sequenceProblem, so a letter outside the twenty is refused here in the words a job uses. A job
+      //  also strips a digit, space, '.', '-' or '*' as FASTA, in cleanSequence; this refuses them instead)
       if (const auto problem = sequenceProblem(chains[i])) throw std::runtime_error(*problem);
       continue;
     }
