@@ -19,6 +19,7 @@
 
 #include "af3_extras.h"
 #include "af3_weights.h"     // (dialectNamed: a family's own msaDepth)
+#include "bioemu2_steering.h"   // (vdwRadii: one radius table, shared with bioemu2's steering)
 #include "boltz_affinity.h"
 #include "ccd.h"
 #include "entries.h"
@@ -1395,6 +1396,32 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
 #endif
 }
 
+// Each dense slot's van der Waals radius, for boltz2's and protenix2's steric overlap terms.
+//
+// boltz/model/potentials/potentials.py VDWOverlapPotential holds every cross-chain atom pair at or
+// beyond (r_a + r_b) * (1 - 0.225), k = 1, weight 0.125 over the first part of the schedule and 0
+// after, every fifth iteration. Protenix's VinaStericPotential is a different function on the same
+// pairs - two Gaussians and a quadratic - so the two do NOT agree here, unlike the inter-chain bond.
+//
+// The radii are the port's own table, bioemu2_steering.h vdwRadii(), which already carries exactly
+// Boltz's values (H 1.2, C 1.7, N 1.6, O 1.55, P 1.95, S 1.8). Reusing it keeps one source.
+inline void vdwGuidance(const Batch& batch, std::vector<float>& radius) {
+  radius.clear();
+#if LF_PHYS_GUIDE
+  const size_t slots = (size_t)batch.tokens * (size_t)batch.dense;
+  if (slots == 0 || batch.refElement.size() < slots || batch.refMask.size() < slots) return;
+  const auto& table = bioemu2::vdwRadii();
+  radius.assign(slots, 0.f);
+  for (size_t s = 0; s < slots; ++s) {
+    if (batch.refMask[s] == 0) continue;                 // (a padding slot holds no atom)
+    const int z = batch.refElement[s];
+    if (z >= 1 && z <= (int)table.size()) radius[s] = (float)table[(size_t)z - 1];
+  }
+#else
+  (void)batch; (void)radius;
+#endif
+}
+
 inline Af3Export exportAf3(const Args& args) {
   Af3Export out;
   Entries& E = out.entries;
@@ -2663,6 +2690,7 @@ inline Af3Export exportAf3(const Args& args) {
                           batch.connectedPairs);
     chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
     stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient);
+    vdwGuidance(batch, batch.vdwRadius);
   }
 #endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
