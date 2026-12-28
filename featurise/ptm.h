@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || !defined(__x86_64__)
 #undef LF_PTM_X86_AVX2
 #define LF_PTM_X86_AVX2 0
 #elif !defined(LF_PTM_X86_AVX2)
@@ -487,7 +487,7 @@ inline std::vector<double> rowSums(const float* term, int n, const Layout& L) {
   if (spans.size() > (size_t)n / 2 && n >= 16) {
     const int* of = L.of.data();
     for (int i = 0; i < n; ++i) {
-      if (of[i] < 0) continue;
+      if (of[i] < 0 || of[i] >= nc) continue;
       double* r = rows.data() + (size_t)i * nc;
       const float* row = term + (size_t)i * n;
       for (int j = 0; j < n; ++j) if (of[j] >= 0 && of[j] < nc) r[of[j]] += (double)row[j];
@@ -496,7 +496,7 @@ inline std::vector<double> rowSums(const float* term, int n, const Layout& L) {
   }
   std::vector<int> active;
   active.reserve((size_t)n);
-  for (int i = 0; i < n; ++i) if (L.of[i] >= 0) active.push_back(i);
+  for (int i = 0; i < n; ++i) if (L.of[i] >= 0 && L.of[i] < nc) active.push_back(i);
   if (active.empty()) return rows;
 #if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx2 = detail::hasAvx2();

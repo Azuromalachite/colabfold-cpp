@@ -234,7 +234,7 @@ int runParity() {
       std::vector<int> ch(n);
       std::vector<float> lv(n, 1.f);
       for (int i = 0; i < n; ++i) {
-        ch[i] = (i % 5 == 0) ? -1 : (i % 45) * 1000000 + (i == 7 ? INT_MAX : 0);
+        ch[i] = (i % 5 == 0) ? -1 : (i == 7 ? INT_MAX : (i % 45) * 1000000);
         if (i % 13 == 0) lv[i] = nanf1;
         if (i % 17 == 0) lv[i] = 0.f;
       }
