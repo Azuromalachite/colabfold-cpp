@@ -400,7 +400,7 @@ int testEdgeCasesAndFuzz() {
       diffs += diffContactTable(g, r, "boltz2_special");
     }
 
-    // Many unique keys (> 16 inline cap -> promotes + grows FlatKeyMap)
+    // Many unique keys (exercises std::map fallback alongside hot background slots)
     {
       const size_t n = 500;
       std::vector<float> cls(n, 1.f), thr(n, 0.f);

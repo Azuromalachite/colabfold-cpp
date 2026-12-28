@@ -12,13 +12,11 @@
 #include <cfloat>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <map>
 #include <optional>
 #include <regex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -149,23 +147,13 @@ template <class Batch> inline ConstraintTokens constraintTokens(const Batch& bat
   t.chains = batch.chains; t.chainKinds = batch.chainKinds; t.residue = batch.residueIndex;
   t.asym.assign(t.tokens, -1);
   if (everyAtom) t.atomSlots.assign(t.tokens, {});       // (for a forced contact alone)
-  const int dense = batch.dense;
-  const auto* maskData = batch.refMask.data();
-  const int* asymData = batch.asymId.data();
   for (int i = 0; i < t.tokens; ++i) {
-    const auto* row = maskData + (size_t)i * (size_t)dense;
-    if (!everyAtom) {
-      for (int slot = 0; slot < dense; ++slot) {
-        if (row[slot] != 0) { t.asym[i] = asymData[i] - 1; break; }
-      }
-    } else {
-      auto& slots = t.atomSlots[i];
-      for (int slot = 0; slot < dense; ++slot) {
-        if (row[slot] == 0) continue;
-        if (t.asym[i] < 0) t.asym[i] = asymData[i] - 1;
-        // (every real atom, as genuine Boltz-2's constraint features take a token's atom_idx .. atom_idx + atom_num)
-        slots.push_back(i * dense + slot);
-      }
+    for (int slot = 0; slot < batch.dense; ++slot) {
+      if (batch.refMask[(size_t)i * batch.dense + slot] == 0) continue;
+      if (t.asym[i] < 0) t.asym[i] = batch.asymId[i] - 1;
+      if (!everyAtom) break;
+      // (every real atom, as genuine Boltz-2's constraint features take a token's atom_idx .. atom_idx + atom_num)
+      t.atomSlots[i].push_back(i * batch.dense + slot);
     }
   }
   // Decoding the four model characters can collapse distinct CCD atom IDs.
@@ -198,284 +186,30 @@ inline std::vector<int> binderTokens(const ConstraintTokens& t, int binder, cons
   if (out.empty()) throw std::runtime_error(where + ": binder chain " + std::to_string(binder) + " has no token");
   return out;
 }
-
-namespace constraints_detail {
-
-inline uint64_t mix64(uint64_t x) noexcept {
-  x ^= x >> 33;
-  x *= 0xff51afd7ed558ccdULL;
-  x ^= x >> 33;
-  x *= 0xc4ceb9fe1a85ec53ULL;
-  x ^= x >> 33;
-  return x;
-}
-
-inline uint32_t canonFloatBits(float x) noexcept {
-  if (x == 0.0f) return 0u;
-  if (std::isnan(x)) return 0x7fc00000u;
-  uint32_t u = 0;
-  std::memcpy(&u, &x, sizeof(u));
-  return u;
-}
-
-inline uint64_t packTwoFloats(float x) noexcept {
-  uint32_t u = 0;
-  std::memcpy(&u, &x, sizeof(u));
-  return (uint64_t)u | ((uint64_t)u << 32);
-}
-
-// Stack-resident linear map for up to 16 distinct keys (zero heap allocations in typical
-// constraint workloads), automatically promoting to a flat open-addressed power-of-2 hash
-// table when > 16 distinct keys appear.
-struct FlatKeyMap {
-  static constexpr int kInlineCap = 16;
-  uint64_t inlineKeys[kInlineCap];
-  int inlineVals[kInlineCap];
-  int inlineSize = 0;
-
-  std::vector<uint64_t> tabKeys;
-  std::vector<int> tabVals;
-  std::vector<uint8_t> tabUsed;
-  size_t mask = 0;
-  size_t count = 0;
-
-  void insertTable(uint64_t key, int val) {
-    size_t s = (size_t)mix64(key) & mask;
-    while (tabUsed[s]) s = (s + 1) & mask;
-    tabUsed[s] = 1;
-    tabKeys[s] = key;
-    tabVals[s] = val;
-    ++count;
-  }
-
-  void promote() {
-    const size_t cap = 64;
-    tabKeys.assign(cap, 0ULL);
-    tabVals.assign(cap, 0);
-    tabUsed.assign(cap, 0);
-    mask = cap - 1;
-    count = 0;
-    for (int i = 0; i < inlineSize; ++i) insertTable(inlineKeys[i], inlineVals[i]);
-  }
-
-  void grow() {
-    const size_t newCap = tabKeys.size() * 2;
-    std::vector<uint64_t> ok = std::move(tabKeys);
-    std::vector<int> ov = std::move(tabVals);
-    std::vector<uint8_t> ou = std::move(tabUsed);
-    tabKeys.assign(newCap, 0ULL);
-    tabVals.assign(newCap, 0);
-    tabUsed.assign(newCap, 0);
-    mask = newCap - 1;
-    count = 0;
-    for (size_t i = 0; i < ok.size(); ++i) {
-      if (ou[i]) insertTable(ok[i], ov[i]);
-    }
-  }
-
-  int findOrInsert(uint64_t key, int newVal, bool& inserted) {
-    if (tabUsed.empty()) {
-      for (int i = 0; i < inlineSize; ++i) {
-        if (inlineKeys[i] == key) { inserted = false; return inlineVals[i]; }
-      }
-      if (inlineSize < kInlineCap) {
-        inlineKeys[inlineSize] = key;
-        inlineVals[inlineSize] = newVal;
-        ++inlineSize;
-        inserted = true;
-        return newVal;
-      }
-      promote();
-    }
-    if ((count + 1) * 2 >= tabUsed.size()) grow();
-    size_t s = (size_t)mix64(key) & mask;
-    while (tabUsed[s]) {
-      if (tabKeys[s] == key) { inserted = false; return tabVals[s]; }
-      s = (s + 1) & mask;
-    }
-    tabUsed[s] = 1;
-    tabKeys[s] = key;
-    tabVals[s] = newVal;
-    ++count;
-    inserted = true;
-    return newVal;
-  }
-};
-
-// CSR index grouping ConstraintTokens by asym id (preserving ascending token index order) with
-// per-chain monotonicity flags for O(log L) residue lookup instead of O(T) scans per constraint.
-struct TokenAsymIndex {
-  int maxAsym = -1;
-  bool useDense = false;
-  std::vector<int> off;
-  std::vector<int> tok;
-  std::vector<uint8_t> mono;
-  std::unordered_map<int, std::vector<int>> sparse;
-
-  void build(const ConstraintTokens& t) {
-    const int n = t.tokens;
-    int mx = -1;
-    for (int i = 0; i < n; ++i) {
-      if (t.asym[i] > mx) mx = t.asym[i];
-    }
-    maxAsym = mx;
-    if (mx < 0) return;
-    if (mx <= std::max(n, 4096)) {
-      useDense = true;
-      off.assign((size_t)mx + 2, 0);
-      for (int i = 0; i < n; ++i) {
-        const int a = t.asym[i];
-        if (a >= 0) ++off[(size_t)a + 1];
-      }
-      for (int a = 0; a <= mx; ++a) off[(size_t)a + 1] += off[(size_t)a];
-      tok.resize((size_t)off[(size_t)mx + 1]);
-      std::vector<int> cur(off.begin(), off.begin() + (size_t)mx + 1);
-      for (int i = 0; i < n; ++i) {
-        const int a = t.asym[i];
-        if (a >= 0) tok[(size_t)cur[(size_t)a]++] = i;
-      }
-      mono.assign((size_t)mx + 1, 1);
-      for (int a = 0; a <= mx; ++a) {
-        const int beg = off[(size_t)a], end = off[(size_t)a + 1];
-        for (int k = beg + 1; k < end; ++k) {
-          if (t.residue[tok[(size_t)k]] < t.residue[tok[(size_t)k - 1]]) { mono[(size_t)a] = 0; break; }
-        }
-      }
-    } else {
-      useDense = false;
-      for (int i = 0; i < n; ++i) {
-        if (t.asym[i] >= 0) sparse[t.asym[i]].push_back(i);
-      }
-    }
-  }
-
-  void range(int asym, const int*& ptr, int& len, bool& isMono) const noexcept {
-    if (asym < 0 || asym > maxAsym) { ptr = nullptr; len = 0; isMono = false; return; }
-    if (useDense) {
-      const int beg = off[(size_t)asym], end = off[(size_t)asym + 1];
-      ptr = tok.data() + beg;
-      len = end - beg;
-      isMono = mono[(size_t)asym] != 0;
-      return;
-    }
-    auto it = sparse.find(asym);
-    if (it == sparse.end()) { ptr = nullptr; len = 0; isMono = false; return; }
-    ptr = it->second.data();
-    len = (int)it->second.size();
-    isMono = false;
-  }
-
-  void collectMatching(const ConstraintTokens& t, int asym, int residue, bool ligand,
-                       const std::string& atom, std::vector<int>& hit) const {
-    hit.clear();
-    const int* ptr = nullptr;
-    int len = 0;
-    bool isMono = false;
-    range(asym, ptr, len, isMono);
-    if (len == 0) return;
-    if (isMono) {
-      const int* lo = std::lower_bound(ptr, ptr + len, residue,
-                                       [&](int idx, int val) { return t.residue[idx] < val; });
-      for (const int* p = lo; p < ptr + len && t.residue[*p] == residue; ++p) {
-        const int i = *p;
-        if (!ligand || t.ligandAtom[i] == atom) hit.push_back(i);
-      }
-    } else {
-      for (int k = 0; k < len; ++k) {
-        const int i = ptr[k];
-        if (t.residue[i] == residue && (!ligand || t.ligandAtom[i] == atom)) hit.push_back(i);
-      }
-    }
-  }
-
-  void resolveBoltz(const ConstraintTokens& t, const ResolvedEnd& end, const std::string& where,
-                    std::vector<int>& hit) const {
-    if (end.asym < 0) throw std::runtime_error(where + " " + describeEnd(end) + " names no token of the input");
-    const bool ligand = end.asym >= t.polymerChains, hasAtom = end.hasAtom && !end.atom.empty();
-    if (ligand && !hasAtom) throw std::runtime_error(where + " " + describeEnd(end) + ": a ligand token is named by its atom");
-    if (!ligand && hasAtom)
-      throw std::runtime_error(where + " " + describeEnd(end) + ": boltz2 conditions polymer residues, not atoms");
-    collectMatching(t, end.asym, end.residue, ligand, end.atom, hit);
-    if (hit.empty()) throw std::runtime_error(where + " " + describeEnd(end) + " names no token of the input");
-    if (ligand && hit.size() > 1)
-      throw std::runtime_error(where + " " + describeEnd(end) + ": ambiguous ligand atom matches multiple tokens");
-  }
-
-  void resolveBinder(int binder, const std::string& where, const int*& ptr, int& len) const {
-    if (binder < 0) throw std::runtime_error(where + ": binder chain " + std::to_string(binder) + " has no token");
-    bool isMono = false;
-    range(binder, ptr, len, isMono);
-    if (len == 0) throw std::runtime_error(where + ": binder chain " + std::to_string(binder) + " has no token");
-  }
-};
-
-}  // namespace constraints_detail
-
 // boltz2's contact_conditioning (classes) and contact_threshold, n x n
 inline void boltz2ConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
                                      std::vector<int>& classes, std::vector<float>& threshold) {
-  const int n = t.tokens;
-  const size_t nn = (size_t)n * (size_t)n;
-  if (cs.empty()) {
-    classes.assign(nn, CC_UNSPECIFIED);
-    threshold.assign(nn, 0.f);
-    return;
-  }
-  constraints_detail::TokenAsymIndex index;
-  index.build(t);
-  struct ResolvedPocket { const int* binderPtr; int binderLen; std::vector<int> pockets; float d; };
-  struct ResolvedContact { int i, j; float d; };
-  std::vector<ResolvedPocket> pockets;
-  std::vector<ResolvedContact> contacts;
-  std::vector<int> hit;
-  bool anySet = false;
+  int n = t.tokens;
+  classes.assign((size_t)n * n, CC_UNSELECTED);
+  threshold.assign((size_t)n * n, 0.f);
+  auto set = [&](int i, int j, int c, double d) { classes[(size_t)i * n + j] = c; threshold[(size_t)i * n + j] = (float)d; };
   for (size_t k = 0; k < cs.size(); ++k) {
     if (cs[k].kind != Constraint::Pocket) continue;
     std::string where = "constraints[" + std::to_string(k) + "] pocket";
-    const int* binderPtr = nullptr;
-    int binderLen = 0;
-    index.resolveBinder(cs[k].binder, where, binderPtr, binderLen);
-    ResolvedPocket rp{binderPtr, binderLen, {}, (float)cs[k].maxDistance};
-    rp.pockets.reserve(cs[k].contacts.size());
-    for (const auto& end : cs[k].contacts) {
-      index.resolveBoltz(t, end, where, hit);
-      for (int p : hit) rp.pockets.push_back(p);
-    }
-    if (!rp.pockets.empty()) anySet = true;
-    pockets.push_back(std::move(rp));
+    auto binder = binderTokens(t, cs[k].binder, where);
+    for (auto& end : cs[k].contacts)
+      for (int p : boltzTokens(t, end, where))
+        for (int b : binder) { set(b, p, CC_BINDER_POCKET, cs[k].maxDistance); set(p, b, CC_POCKET_BINDER, cs[k].maxDistance); }
   }
   for (size_t k = 0; k < cs.size(); ++k) {
     if (cs[k].kind != Constraint::Contact) continue;
-    index.resolveBoltz(t, cs[k].token1, "constraints[" + std::to_string(k) + "] token1", hit);
-    const int i = hit[0];
-    index.resolveBoltz(t, cs[k].token2, "constraints[" + std::to_string(k) + "] token2", hit);
-    const int j = hit[0];
-    contacts.push_back({i, j, (float)cs[k].maxDistance});
-    anySet = true;
+    int i = boltzTokens(t, cs[k].token1, "constraints[" + std::to_string(k) + "] token1")[0];
+    int j = boltzTokens(t, cs[k].token2, "constraints[" + std::to_string(k) + "] token2")[0];
+    set(i, j, CC_CONTACT, cs[k].maxDistance); set(j, i, CC_CONTACT, cs[k].maxDistance);
   }
-  classes.assign(nn, anySet ? CC_UNSELECTED : CC_UNSPECIFIED);
-  threshold.assign(nn, 0.f);
-  if (!anySet) return;
-  int* clsPtr = classes.data();
-  float* thrPtr = threshold.data();
-  for (const auto& rp : pockets) {
-    for (int p : rp.pockets) {
-      int* clsRowP = clsPtr + (size_t)p * (size_t)n;
-      float* thrRowP = thrPtr + (size_t)p * (size_t)n;
-      for (int bi = 0; bi < rp.binderLen; ++bi) {
-        const int b = rp.binderPtr[bi];
-        const size_t bp = (size_t)b * (size_t)n + (size_t)p;
-        clsPtr[bp] = CC_BINDER_POCKET; thrPtr[bp] = rp.d;
-        clsRowP[b] = CC_POCKET_BINDER; thrRowP[b] = rp.d;
-      }
-    }
-  }
-  for (const auto& rc : contacts) {
-    const size_t ij = (size_t)rc.i * (size_t)n + (size_t)rc.j;
-    const size_t ji = (size_t)rc.j * (size_t)n + (size_t)rc.i;
-    clsPtr[ij] = CC_CONTACT; thrPtr[ij] = rc.d;
-    clsPtr[ji] = CC_CONTACT; thrPtr[ji] = rc.d;
-  }
+  bool all = true;
+  for (int c : classes) if (c != CC_UNSELECTED) { all = false; break; }
+  if (all) std::fill(classes.begin(), classes.end(), CC_UNSPECIFIED);
 }
 
 // The forced constraints as genuine Boltz-2 builds them (boltz/data/feature/featurizerv2.py
@@ -498,31 +232,14 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
                              std::vector<float>& pairs, std::vector<float>& threshold,
                              std::vector<float>& group, std::vector<float>& negation) {
   pairs.clear(); threshold.clear(); group.clear(); negation.clear();
-  bool anyForce = false;
-  for (const auto& c : cs) if (c.force) { anyForce = true; break; }
-  if (!anyForce) return;
-  constraints_detail::TokenAsymIndex index;
-  index.build(t);
-  std::vector<int> hit;
-  std::vector<char> wanted;
-  std::vector<int> binderAtoms;
   int unionIndex = 0;
   // one row's whole atom product, in one group, as Boltz's cartesian_prod emits it (token1's atoms outermost)
-  auto appendProduct = [&](const std::vector<int>& lhs, const std::vector<int>& rhs, float d) {
-    const size_t add = lhs.size() * rhs.size();
-    const float grp = (float)unionIndex;
-    const size_t oldN = threshold.size();
-    pairs.reserve(pairs.size() + add * 2);
-    threshold.resize(oldN + add, d);
-    group.resize(oldN + add, grp);
-    negation.resize(oldN + add, 1.f);
-    for (int a : lhs) {
-      const float fa = (float)a;
-      for (int b : rhs) {
-        pairs.push_back(fa);
-        pairs.push_back((float)b);
+  auto product = [&](int i, int j, double d) {
+    for (int a : t.atomSlots[i])
+      for (int b : t.atomSlots[j]) {
+        pairs.push_back((float)a); pairs.push_back((float)b);
+        threshold.push_back((float)d); group.push_back((float)unionIndex); negation.push_back(1.f);
       }
-    }
     ++unionIndex;
   };
   for (size_t k = 0; k < cs.size(); ++k) {
@@ -534,43 +251,31 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
       // atom_num against the token's). Its loop walks every token and has no `break`, unlike the contact loop below,
       // so one contact row naming several tokens opens several groups - and the groups follow TOKEN order, not the
       // order the row lists its contacts in.
-      const int* binderPtr = nullptr;
-      int binderLen = 0;
-      index.resolveBinder(cs[k].binder, where + " pocket", binderPtr, binderLen);
-      binderAtoms.clear();
-      size_t binderCount = 0;
-      for (int bi = 0; bi < binderLen; ++bi) binderCount += t.atomSlots[binderPtr[bi]].size();
-      binderAtoms.reserve(binderCount);
-      for (int bi = 0; bi < binderLen; ++bi) {
-        const auto& sl = t.atomSlots[binderPtr[bi]];
-        binderAtoms.insert(binderAtoms.end(), sl.begin(), sl.end());
-      }
+      const std::vector<int> binder = binderTokens(t, cs[k].binder, where + " pocket");
+      std::vector<int> binderAtoms;
+      for (int b : binder) binderAtoms.insert(binderAtoms.end(), t.atomSlots[b].begin(), t.atomSlots[b].end());
       if (binderAtoms.empty()) throw std::runtime_error(where + ": a forced pocket's binder chain has no atom");
-      wanted.assign((size_t)t.tokens, 0);
-      int minP = t.tokens, maxP = -1;
-      for (const auto& end : cs[k].contacts) {
-        index.resolveBoltz(t, end, where + " pocket", hit);
-        for (int p : hit) {
-          wanted[(size_t)p] = 1;
-          if (p < minP) minP = p;
-          if (p > maxP) maxP = p;
-        }
-      }
-      const float d = (float)cs[k].maxDistance;
-      for (int p = minP; p <= maxP; ++p) {
+      std::vector<char> wanted((size_t)t.tokens, 0);
+      for (const auto& end : cs[k].contacts)
+        for (int p : boltzTokens(t, end, where + " pocket")) wanted[(size_t)p] = 1;
+      for (int p = 0; p < t.tokens; ++p) {
         if (!wanted[(size_t)p]) continue;
         if (t.atomSlots[p].empty()) throw std::runtime_error(where + ": a forced pocket names a token with no atom");
-        appendProduct(binderAtoms, t.atomSlots[p], d);
+        for (int a : binderAtoms)
+          for (int b : t.atomSlots[p]) {
+            pairs.push_back((float)a); pairs.push_back((float)b);
+            threshold.push_back((float)cs[k].maxDistance);
+            group.push_back((float)unionIndex); negation.push_back(1.f);
+          }
+        ++unionIndex;
       }
       continue;
     }
-    index.resolveBoltz(t, cs[k].token1, where + " token1", hit);
-    const int i = hit[0];
-    index.resolveBoltz(t, cs[k].token2, where + " token2", hit);
-    const int j = hit[0];
+    const int i = boltzTokens(t, cs[k].token1, where + " token1")[0];
+    const int j = boltzTokens(t, cs[k].token2, where + " token2")[0];
     if (t.atomSlots[i].empty() || t.atomSlots[j].empty())
       throw std::runtime_error(where + ": a forced contact names a token with no atom");
-    appendProduct(t.atomSlots[i], t.atomSlots[j], (float)cs[k].maxDistance);
+    product(i, j, cs[k].maxDistance);
   }
 }
 // boltz2's and protenix2's physical guidance, compiled out until it is scored.
@@ -582,54 +287,35 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
 // chai-1's TokenDistanceRestraint and TokenPairPocketRestraint, n x n, -1 where none
 inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
                                     std::vector<float>& contact, std::vector<float>& pocket) {
-  const int n = t.tokens;
-  const size_t nn = (size_t)n * (size_t)n;
-  if (cs.empty()) {
-    contact.assign(nn, -1.f);
-    pocket.assign(nn, -1.f);
-    return;
-  }
-  static const struct ChaiLetterLut {
-    uint8_t ok[256] = {};
-    ChaiLetterLut() {
-      for (const char* p = "ARNDCQEGHILKMFPSTWYVX"; *p; ++p) ok[(unsigned char)*p] = 1;
-    }
-  } kLetterLut;
-  constraints_detail::TokenAsymIndex index;
-  index.build(t);
-  std::vector<int> hit;
+  int n = t.tokens;
+  static const std::string letters = "ARNDCQEGHILKMFPSTWYVX";
   auto residue = [&](const ResolvedEnd& end, const std::string& where) {
     if (end.hasAtom && !end.atom.empty())
       throw std::runtime_error(where + " " + describeEnd(end) + ": chai1 conditions residues, not atoms");
     if (end.asym < 0 || end.asym >= t.polymerChains || end.asym >= (int)t.chains.size() || (end.asym < (int)t.chainKinds.size() && t.chainKinds[end.asym] != "protein"))
       throw std::runtime_error(where + " " + describeEnd(end) + ": chai1 restrains protein residues only (a ligand only as a binder)");
     const std::string& seq = t.chains[end.asym];
-    if (end.residue < 1 || end.residue > (int)seq.size() || !kLetterLut.ok[(unsigned char)seq[end.residue - 1]])
+    if (end.residue < 1 || end.residue > (int)seq.size() || letters.find(seq[end.residue - 1]) == std::string::npos)
       throw std::runtime_error(where + " " + describeEnd(end) + ": chai1 restrains standard residues only");
-    index.collectMatching(t, end.asym, end.residue, false, "", hit);
+    std::vector<int> hit;
+    for (int i = 0; i < n; ++i) if (t.asym[i] == end.asym && t.residue[i] == end.residue) hit.push_back(i);
     if (hit.size() != 1)
       throw std::runtime_error(where + " " + describeEnd(end) + ": chai1 wants a residue of exactly one token, found "
                                + std::to_string(hit.size()));
     return hit[0];
   };
-  contact.assign(nn, -1.f);
-  pocket.assign(nn, -1.f);
-  float* cPtr = contact.data();
-  float* pPtr = pocket.data();
+  contact.assign((size_t)n * n, -1.f);
+  pocket.assign((size_t)n * n, -1.f);
   for (size_t k = 0; k < cs.size(); ++k) {
     std::string where = "constraints[" + std::to_string(k) + "]";
     if (cs[k].kind == Constraint::Contact) {
-      const int i = residue(cs[k].token1, where + " token1"), j = residue(cs[k].token2, where + " token2");
-      cPtr[(size_t)i * (size_t)n + (size_t)j] = (float)cs[k].maxDistance;
+      int i = residue(cs[k].token1, where + " token1"), j = residue(cs[k].token2, where + " token2");
+      contact[(size_t)i * n + j] = (float)cs[k].maxDistance;
     } else {
-      const int* binderPtr = nullptr;
-      int binderLen = 0;
-      index.resolveBinder(cs[k].binder, where + " pocket", binderPtr, binderLen);
-      const float d = (float)cs[k].maxDistance;
-      for (const auto& end : cs[k].contacts) {
-        const int p = residue(end, where + " pocket");
-        float* rowP = pPtr + (size_t)p * (size_t)n;
-        for (int bi = 0; bi < binderLen; ++bi) rowP[binderPtr[bi]] = d;
+      auto binder = binderTokens(t, cs[k].binder, where + " pocket");
+      for (auto& end : cs[k].contacts) {
+        int p = residue(end, where + " pocket");
+        for (int b : binder) pocket[(size_t)p * n + b] = (float)cs[k].maxDistance;
       }
     }
   }
@@ -659,141 +345,60 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
                                        const float* fourierW, const float* fourierB, const float* encoderW,
                                        const float* encoderB, const float* unspecified, const float* unselected, int C) {
   ContactTable out;
+  std::map<std::pair<int, float>, int> keys;
+  std::vector<std::pair<int, float>> rows;
   const size_t n = classes.size();
   out.index.resize(n);
-  std::vector<std::pair<int, float>> rows;
-  rows.reserve(16);
-  constraints_detail::FlatKeyMap keyMap;
-  int slot0 = -1, slot1 = -1;
-  float fSlot0 = 0.f, fSlot1 = 0.f;
-  const float* const clsPtr = classes.data();
-  const float* const thrPtr = threshold.data();
-  float* const idxPtr = out.index.data();
-
-  auto processOne = [&](size_t q) {
-    const int cls = (int)clsPtr[q];
-    if (cls == CC_UNSELECTED) {
-      if (slot1 < 0) { slot1 = (int)rows.size(); fSlot1 = (float)slot1; rows.push_back({CC_UNSELECTED, 0.f}); }
-      if (slot1 != 0) idxPtr[q] = fSlot1;
-      return;
+  const float* clsData = classes.data();
+  float* idxData = out.index.data();
+  int hot[2] = {-1, -1};  // cached row slots for CC_UNSPECIFIED (0) and CC_UNSELECTED (1)
+  float hotZero = -1.f;   // value mapped to row 0 (no lookup and no write needed)
+  for (size_t p = 0; p < n; ++p) {
+    if (hotZero >= 0.f) {
+      while (p < n && clsData[p] == hotZero) ++p;
+      if (p == n) break;
     }
-    if (cls == CC_UNSPECIFIED) {
-      if (slot0 < 0) { slot0 = (int)rows.size(); fSlot0 = (float)slot0; rows.push_back({CC_UNSPECIFIED, 0.f}); }
-      if (slot0 != 0) idxPtr[q] = fSlot0;
-      return;
-    }
-    const float d = cls >= 2 ? thrPtr[q] : 0.f;
-    const uint64_t key = ((uint64_t)(uint32_t)cls << 32) | (uint64_t)constraints_detail::canonFloatBits(d);
-    bool ins = false;
-    const int at = keyMap.findOrInsert(key, (int)rows.size(), ins);
-    if (ins) rows.push_back({cls, d});
-    if (at != 0) idxPtr[q] = (float)at;
-  };
-
-  const uint64_t kOnePair = constraints_detail::packTwoFloats(1.0f);
-  const uint64_t kZeroPair = constraints_detail::packTwoFloats(0.0f);
-
-  size_t p = 0;
-  if (n > 0) {
-    processOne(0);
-    p = 1;
-    // Fast zero-store path when row 0 is CC_UNSELECTED (1.f) or CC_UNSPECIFIED (0.f):
-    // out.index is already value-initialized to 0.f, so matching 8-float chunks need zero stores.
-    if (slot1 == 0 || slot0 == 0) {
-      const uint64_t hotIn = (slot1 == 0) ? kOnePair : kZeroPair;
-      for (; p + 8 <= n; p += 8) {
-        uint64_t w0, w1, w2, w3;
-        std::memcpy(&w0, clsPtr + p, 8);
-        std::memcpy(&w1, clsPtr + p + 2, 8);
-        std::memcpy(&w2, clsPtr + p + 4, 8);
-        std::memcpy(&w3, clsPtr + p + 6, 8);
-        if (((w0 ^ hotIn) | (w1 ^ hotIn) | (w2 ^ hotIn) | (w3 ^ hotIn)) == 0ULL) continue;
-        for (size_t q = p; q < p + 8; ++q) processOne(q);
+    const int cls = (int)clsData[p];
+    int at;
+    if (cls == CC_UNSPECIFIED || cls == CC_UNSELECTED) {
+      at = hot[cls];
+      if (at < 0) {
+        at = hot[cls] = (int)rows.size();
+        rows.push_back({cls, 0.f});
+        if (at == 0) hotZero = (float)cls;
       }
-      for (; p < n; ++p) processOne(p);
     } else {
-      uint64_t hotIn = kOnePair;
-      uint64_t hotOut = 0ULL;
-      bool hotReady = false;
-      auto setHot = [&](uint64_t inBits, float fSlot) {
-        hotIn = inBits;
-        hotOut = constraints_detail::packTwoFloats(fSlot);
-        hotReady = true;
-      };
-      while (p < n) {
-        if (hotReady && p + 8 <= n) {
-          uint64_t w0, w1, w2, w3;
-          std::memcpy(&w0, clsPtr + p, 8);
-          std::memcpy(&w1, clsPtr + p + 2, 8);
-          std::memcpy(&w2, clsPtr + p + 4, 8);
-          std::memcpy(&w3, clsPtr + p + 6, 8);
-          if (((w0 ^ hotIn) | (w1 ^ hotIn) | (w2 ^ hotIn) | (w3 ^ hotIn)) == 0ULL) {
-            std::memcpy(idxPtr + p, &hotOut, 8);
-            std::memcpy(idxPtr + p + 2, &hotOut, 8);
-            std::memcpy(idxPtr + p + 4, &hotOut, 8);
-            std::memcpy(idxPtr + p + 6, &hotOut, 8);
-            p += 8;
-            continue;
-          }
-          for (size_t q = p; q < p + 8; ++q) processOne(q);
-          if (w0 == w1 && w1 == w2 && w2 == w3) {
-            if (w0 == kOnePair && slot1 >= 0) setHot(kOnePair, fSlot1);
-            else if (w0 == kZeroPair && slot0 >= 0) setHot(kZeroPair, fSlot0);
-          }
-          p += 8;
-          continue;
-        }
-        processOne(p);
-        if (!hotReady) {
-          if (slot1 >= 0) setHot(kOnePair, fSlot1);
-          else if (slot0 >= 0) setHot(kZeroPair, fSlot0);
-        }
-        ++p;
-      }
+      auto key = std::make_pair(cls, cls >= 2 ? threshold[p] : 0.f);
+      auto [it, ins] = keys.emplace(key, (int)rows.size());
+      if (ins) rows.push_back(key);
+      at = it->second;
     }
+    if (at != 0) idxData[p] = (float)at;
   }
-
   out.entries = (int)rows.size();
-  out.table.assign((size_t)rows.size() * (size_t)C, 0.f);
-  std::vector<double> acc;
-  std::vector<double> fourier;
-  bool haveFourier = false;
-  double cachedTn = 0.0;
+  out.table.assign((size_t)rows.size() * C, 0.f);
+  std::vector<double> x, acc;
   for (size_t r = 0; r < rows.size(); ++r) {
     auto [cls, d] = rows[r];
-    float* o = out.table.data() + r * (size_t)C;
+    float* o = out.table.data() + r * C;
     if (cls < 0) continue;
-    if (cls == CC_UNSPECIFIED) { if (C > 0) std::memcpy(o, unspecified, (size_t)C * sizeof(float)); continue; }
-    if (cls == CC_UNSELECTED) { if (C > 0) std::memcpy(o, unselected, (size_t)C * sizeof(float)); continue; }
+    if (cls == CC_UNSPECIFIED) { for (int c = 0; c < C; ++c) o[c] = unspecified[c]; continue; }
+    if (cls == CC_UNSELECTED) { for (int c = 0; c < C; ++c) o[c] = unselected[c]; continue; }
     if (cls < 2 || cls > 4)
       throw std::runtime_error("boltz2ContactTable: unexpected contact class " + std::to_string(cls));
-    if (C <= 0) continue;
-    const double tn = ((double)d - 4) / 16;
-    if ((int)acc.size() < C) { acc.resize((size_t)C); fourier.resize((size_t)C); }
-    // Cache Fourier cosines across same-distance rows (e.g., CC_POCKET_BINDER & CC_BINDER_POCKET share d).
-    if (!(haveFourier && tn == cachedTn && std::signbit(tn) == std::signbit(cachedTn))) {
-      for (int k = 0; k < C; ++k) fourier[(size_t)k] = std::cos(2 * M_PI * (tn * fourierW[k] + fourierB[k]));
-      cachedTn = tn;
-      haveFourier = std::isfinite(tn);
+    double tn = ((double)d - 4) / 16;
+    x.assign((size_t)(4 + C), 0.0);
+    x[cls - 2] = 1; x[3] = tn;
+    for (int k = 0; k < C; ++k) x[4 + k] = std::cos(2 * M_PI * (tn * fourierW[k] + fourierB[k]));
+    acc.resize((size_t)C);
+    for (int c = 0; c < C; ++c) acc[c] = encoderB[c];
+    for (int k = 0; k < 4 + C; ++k) {
+      const double xk = x[k];
+      if (xk == 0.0) continue;
+      const float* wRow = encoderW + (size_t)k * (size_t)C;
+      for (int c = 0; c < C; ++c) acc[c] += xk * wRow[c];
     }
-    double* a = acc.data();
-    for (int c = 0; c < C; ++c) a[c] = (double)encoderB[c];
-    {
-      const float* wRow = encoderW + (size_t)(cls - 2) * (size_t)C;
-      for (int c = 0; c < C; ++c) a[c] += 1.0 * (double)wRow[c];
-    }
-    if (tn != 0.0) {
-      const float* wRow = encoderW + (size_t)3 * (size_t)C;
-      for (int c = 0; c < C; ++c) a[c] += tn * (double)wRow[c];
-    }
-    for (int k = 0; k < C; ++k) {
-      const double xk = fourier[(size_t)k];
-      if (xk != 0.0) {
-        const float* wRow = encoderW + (size_t)(4 + k) * (size_t)C;
-        for (int c = 0; c < C; ++c) a[c] += xk * (double)wRow[c];
-      }
-    }
-    for (int c = 0; c < C; ++c) o[c] = (float)a[c];
+    for (int c = 0; c < C; ++c) o[c] = (float)acc[c];
   }
   return out;
 }
@@ -811,61 +416,35 @@ inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const
     }
     f[6] = -1;
   };
+  std::map<std::pair<float, float>, int> keys;
+  std::vector<std::pair<float, float>> rows{{-1.f, -1.f}};
   const size_t n = contact.size();
   out.index.resize(n);
-  std::vector<std::pair<float, float>> rows{{-1.f, -1.f}};
-  rows.reserve(16);
-  constraints_detail::FlatKeyMap keyMap;
-  const float* const cPtr = contact.data();
-  const float* const pPtr = pocket.data();
-  float* const idxPtr = out.index.data();
-  auto processOne = [&](size_t q) {
-    const float cv = cPtr[q], pv = pPtr[q];
-    if (cv == -1.f && pv == -1.f) return;
-    const uint64_t key = ((uint64_t)constraints_detail::canonFloatBits(cv) << 32) |
-                         (uint64_t)constraints_detail::canonFloatBits(pv);
-    bool ins = false;
-    const int at = keyMap.findOrInsert(key, (int)rows.size(), ins);
-    if (ins) rows.push_back({cv, pv});
-    idxPtr[q] = (float)at;
-  };
-  const uint64_t kNegOnePair = constraints_detail::packTwoFloats(-1.0f);
-  size_t p = 0;
-  for (; p + 8 <= n; p += 8) {
-    uint64_t c0, c1, c2, c3, pk0, pk1, pk2, pk3;
-    std::memcpy(&c0, cPtr + p, 8);
-    std::memcpy(&c1, cPtr + p + 2, 8);
-    std::memcpy(&c2, cPtr + p + 4, 8);
-    std::memcpy(&c3, cPtr + p + 6, 8);
-    std::memcpy(&pk0, pPtr + p, 8);
-    std::memcpy(&pk1, pPtr + p + 2, 8);
-    std::memcpy(&pk2, pPtr + p + 4, 8);
-    std::memcpy(&pk3, pPtr + p + 6, 8);
-    const uint64_t diff = (c0 ^ kNegOnePair) | (c1 ^ kNegOnePair) | (c2 ^ kNegOnePair) | (c3 ^ kNegOnePair) |
-                          (pk0 ^ kNegOnePair) | (pk1 ^ kNegOnePair) | (pk2 ^ kNegOnePair) | (pk3 ^ kNegOnePair);
-    if (diff == 0ULL) continue;
-    for (size_t q = p; q < p + 8; ++q) processOne(q);
+  const float *cData = contact.data(), *pData = pocket.data();
+  float* idxData = out.index.data();
+  for (size_t p = 0; p < n; ++p) {
+    while (p < n && cData[p] == -1.f && pData[p] == -1.f) ++p;  // row 0; out.index is already zero-initialized
+    if (p == n) break;
+    auto key = std::make_pair(cData[p], pData[p]);
+    auto [it, ins] = keys.emplace(key, (int)rows.size());
+    if (ins) rows.push_back(key);
+    idxData[p] = (float)it->second;
   }
-  for (; p < n; ++p) processOne(p);
-
   out.entries = (int)rows.size();
-  out.table.assign((size_t)rows.size() * (size_t)C, 0.f);
+  out.table.assign((size_t)rows.size() * C, 0.f);
   std::vector<double> acc;
-  if (rows.size() > 1 && C > 0) acc.resize((size_t)C);
   for (size_t r = 1; r < rows.size(); ++r) {
     double f[14];
     rbf(rows[r].first, 6, 30, f);
     rbf(rows[r].second, 6, 20, f + 7);
-    if (C <= 0) continue;
-    double* a = acc.data();
-    std::fill(a, a + C, 0.0);
+    acc.assign((size_t)C, 0.0);
     for (int k = 0; k < 14; ++k) {
       const double fk = f[k];
       const float* wRow = weights + (size_t)k * (size_t)C;
-      for (int c = 0; c < C; ++c) a[c] += fk * (double)wRow[c];
+      for (int c = 0; c < C; ++c) acc[c] += fk * wRow[c];
     }
     float* o = out.table.data() + r * (size_t)C;
-    for (int c = 0; c < C; ++c) o[c] = (float)a[c];
+    for (int c = 0; c < C; ++c) o[c] = (float)acc[c];
   }
   return out;
 }
