@@ -288,9 +288,9 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
     product(i, j, cs[k].maxDistance);
   }
 }
-// boltz2's and protenix2's physical guidance, compiled out until it is scored.
+// boltz2's and protenix2's physical guidance: built in, and on only for a job that asks (--physical-guidance).
 #ifndef LF_PHYS_GUIDE
-#define LF_PHYS_GUIDE 0
+#define LF_PHYS_GUIDE 1
 #endif
 
 
