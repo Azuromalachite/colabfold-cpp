@@ -158,10 +158,13 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
   }
   for (auto& code : splitNonEmpty(args.option("ligands"), ',')) o.ligands.push_back(components.get(code));
-  appendChainIds(out.chainIds, splitNonEmpty(args.option("ligands"), ',').size() + splitNonEmpty(args.option("smiles"), '|').size());
+  // (each piece trimmed, the way job.h takes a job's: the conformer seed is hashOf the piece as written)
+  std::vector<std::string> ligandSmiles = splitNonEmpty(args.option("smiles"), '|');
+  for (auto& piece : ligandSmiles) piece = trimWs(piece);
+  appendChainIds(out.chainIds, splitNonEmpty(args.option("ligands"), ',').size() + ligandSmiles.size());
   {
     std::vector<std::string> seen;
-    for (auto& s : splitNonEmpty(args.option("smiles"), '|')) {
+    for (auto& s : ligandSmiles) {
       size_t at = std::find(seen.begin(), seen.end(), s) - seen.begin();
       if (at == seen.size()) seen.push_back(s);
       canonicalSmilesLigand(s, ligandName(at));   // (esm names a SMILES ligand by canonical rank)
