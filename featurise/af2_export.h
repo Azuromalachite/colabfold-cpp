@@ -863,9 +863,11 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
     for (char c : query) { size_t at = RESTYPES.find(c); F.aatype.push_back(at == std::string::npos ? 20 : (int)at); }
     F.seqMask.assign(length, 1);
     std::vector<int> lengths = o.chainLengths.empty() ? std::vector<int>{length} : o.chainLengths;
-    int sum = 0;
+    int64_t sum = 0;
     for (int l : lengths) { if (l <= 0) throw std::runtime_error("chain lengths must be positive integers"); sum += l; }
     if (sum != length) throw std::runtime_error("chain lengths sum to " + std::to_string(sum) + "; expected " + std::to_string(length));
+    if (!o.chainSequences.empty() && o.chainSequences.size() != lengths.size())
+      throw std::runtime_error("chain sequences count differs from chain lengths");
     F.chainAware = o.chainAware && o.chainLengths.size() > 1;
     int residue = 0;
     std::vector<std::string> entities;
@@ -2381,16 +2383,35 @@ struct Af2Export { Entries entries; std::vector<std::string> said; std::string s
 // folds as the job without it (af2_topology_test.py test_unsupported_topology_is_refused; Expanded::coordinationBonds).
 // Ligands, the metals among them, are refused before this.
 inline void checkAf2Bonds(const Expanded& request, const Json& job) {
-  if (const auto* pairs = job.get("bondedAtomPairs"); !Json::absent(pairs) && !pairs->isArray())
+  const auto* pairs = job.get("bondedAtomPairs");
+  if (!Json::absent(pairs) && !pairs->isArray())
     throw std::runtime_error("bondedAtomPairs must be a list");
+  const size_t pairCount = Json::absent(pairs) ? 0 : pairs->a.size();
   const auto* topology = job.get("_bondsAreTopology");
-  if (!topology || topology->kind != Json::Bool || !topology->b) {
+  if (topology && topology->kind != Json::Bool)
+    throw std::runtime_error("_bondsAreTopology must be boolean");
+  if (!topology || !topology->b) {
     if (!request.bonds.empty()) throw std::runtime_error("AlphaFold 2 takes no declared bond; this job has one");
     return;
   }
-  if (const auto* orders = job.get("bondedAtomOrders"); !Json::absent(orders))
-    for (const auto& order : orders->a) if (order.s != "sing")
-      throw std::runtime_error("AlphaFold 2 requires single peptide bonds in structural topology");
+  const auto* types = job.get("bondedAtomTypes");
+  if (!Json::absent(types) && (!types->isArray() || types->a.size() != pairCount))
+    throw std::runtime_error("bondedAtomTypes must match bondedAtomPairs");
+  if (const auto* orders = job.get("bondedAtomOrders"); !Json::absent(orders)) {
+    if (!orders->isArray() || orders->a.size() != pairCount)
+      throw std::runtime_error("bondedAtomOrders must match bondedAtomPairs");
+    for (size_t i = 0; i < orders->a.size(); ++i) {
+      if (!Json::absent(types)) {
+        if (!types->a[i].isString()) throw std::runtime_error("bondedAtomTypes: a value that is not a string");
+        if (types->a[i].s == "metalc") continue;
+      }
+      if (!orders->a[i].isString()) throw std::runtime_error("bondedAtomOrders: a value that is not a string");
+      std::string folded = orders->a[i].s;
+      for (auto& c : folded) c = (char)std::tolower((unsigned char)c);
+      if (folded != "sing")
+        throw std::runtime_error("AlphaFold 2 requires single peptide bonds in structural topology");
+    }
+  }
   const auto model = residueNumbers(job, "modelResidueNumbering");
   for (const auto& bond : request.bonds) {
     auto from = bond.from, to = bond.to;
