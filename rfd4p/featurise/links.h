@@ -21,10 +21,12 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include "tables.inc"
+#include "../../featurise/rdkit_valence.inc"
 
 namespace rfd4p {
 namespace links {
@@ -56,24 +58,23 @@ inline string upper(string s) {
 }
 
 [[noreturn]] inline void refuse(const string& why) {
-  fprintf(stderr, "%s\n", why.c_str());
-  exit(1);
+  throw std::runtime_error(why);
 }
 
-/** `_is_valid_rdkit_valence`, read off the generated table (valence.js). */
+/** `_is_valid_rdkit_valence`, read off the generated table (featurise/rdkit_valence.inc). */
 inline bool isValidRdkitValence(const string& element, int charge, int valence) {
-  auto it = tables::RDKIT_VALENCE.find(upper(element));
-  if (it == tables::RDKIT_VALENCE.end()) return false;
+  const lf::RdkitValenceRow* row = lf::findRdkitValenceRow<true>(element);
+  if (!row) return false;
   if (charge < -4 || charge > 4 || valence < 0 || valence > 16) {
     refuse("RDKit valence probe [" + element + "H" + std::to_string(valence) + std::to_string(charge) +
            "] is outside the generated table (valence.js)");
   }
-  return (it->second[charge + 4] >> valence) & 1u;
+  return (row->masks[charge + 4] >> valence) & 1u;
 }
 inline int rdkitDefaultValence(const string& element) {
-  auto it = tables::RDKIT_DEFAULT_VALENCE.find(upper(element));
-  if (it == tables::RDKIT_DEFAULT_VALENCE.end()) refuse("Element '" + element + "' not found");
-  return it->second;
+  const lf::RdkitValenceRow* row = lf::findRdkitValenceRow<true>(element);
+  if (!row) refuse("Element '" + element + "' not found");
+  return row->defaultValence;
 }
 
 /** A component as `atom_array_from_ccd_code` reads it: every atom in order, and its bonds. */

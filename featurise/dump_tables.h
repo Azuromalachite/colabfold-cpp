@@ -149,7 +149,7 @@ inline int dumpTablesMain() {
     const RdkitValenceRow* rows = rdkitValenceRows(count);
     for (size_t i = 0; i < count; ++i) {
       printf(i ? ", " : ""); str(rows[i].element); printf(": {\"defaultValence\": %d, \"masks\": [", rows[i].defaultValence);
-      for (int c = 0; c < 9; ++c) printf(c ? ", %d" : "%d", rows[i].masks[c]);
+      for (int c = 0; c < 9; ++c) printf(c ? ", %u" : "%u", rows[i].masks[c] & 0x1fffu);
       printf("]}");
     }
   }
