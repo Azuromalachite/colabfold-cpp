@@ -80,9 +80,10 @@ inline bool isCanonicalProtein(int t) { return t >= 2 && t <= 21; }
 
 inline std::vector<std::pair<int, int>> residueSpans(const std::vector<int>& res) {
   std::vector<std::pair<int, int>> out;
+  if (res.size() > INT32_MAX) throw std::runtime_error("BioEmu2: too many atom indices");
   int lo = 0;
-  for (int i = 1; i <= (int)res.size(); ++i)
-    if (i == (int)res.size() || res[i] != res[lo]) { out.push_back({lo, i}); lo = i; }
+  for (size_t i = 1; i <= res.size(); ++i)
+    if (i == res.size() || res[i] != res[lo]) { out.push_back({lo, (int)i}); lo = (int)i; }
   return out;
 }
 
@@ -110,7 +111,9 @@ struct Graph {
 
   explicit Graph(const Features& F, bool populateSets = true) {
     const auto& names = F.names;
-    int n = (int)names.size();
+    if (names.size() > INT32_MAX || F.residueIdx.size() != names.size())
+      throw std::runtime_error("BioEmu2: invalid atom index count");
+    const int n = (int)names.size();
     std::vector<std::pair<int, int>> rawBonds;
     rawBonds.reserve((size_t)n + F.bondIndex.size() + 32);
     auto add = [&](int a, int b) { rawBonds.emplace_back(std::min(a, b), std::max(a, b)); };
@@ -136,7 +139,11 @@ struct Graph {
         }
       }
     }
-    for (auto& [a, b] : F.bondIndex) add(a, b);
+    for (auto [a, b] : F.bondIndex) {
+      if (a < 0 || a >= n || b < 0 || b >= n)
+        throw std::runtime_error("BioEmu2: bond endpoint outside the atom table");
+      add(a, b);
+    }
     std::set<int> nucleicChains;
     for (auto [lo, hi] : residues) if (F.molType[lo] == DNA || F.molType[lo] == RNA) nucleicChains.insert(F.atomAsym[lo]);
     const std::vector<int>* modelResIdx = nullptr;
@@ -195,29 +202,26 @@ struct Graph {
     }
     adjHead.assign((size_t)n + 1, 0);
     for (const auto& [i, j] : bonds) {
-      if (i >= 0 && i < n) ++adjHead[(size_t)i + 1];
-      if (j != i && j >= 0 && j < n) ++adjHead[(size_t)j + 1];
+      ++adjHead[i + 1];
+      if (j != i) ++adjHead[j + 1];
     }
-    for (int a = 0; a < n; ++a) adjHead[(size_t)a + 1] += adjHead[(size_t)a];
-    adjTo.resize((size_t)adjHead[(size_t)n]);
-    std::vector<int> fill(adjHead.begin(), adjHead.begin() + n);
-    for (const auto& [i, j] : bonds) {
-      if (i >= 0 && i < n) adjTo[(size_t)fill[i]++] = j;
-      if (j != i && j >= 0 && j < n) adjTo[(size_t)fill[j]++] = i;
-    }
+    // Use each end offset as a cursor. After filling, it points past
+    // the last neighbour. Count both ends in 64 bits before narrowing.
+    int64_t total = 0;
     size_t angleCount = 0;
-    for (int c = 0; c < n; ++c) {
-      const int lo = adjHead[c], hi = adjHead[c + 1], deg = hi - lo;
-      if (deg > 1) {
-        if (deg <= 16) {
-          for (int k = lo + 1; k < hi; ++k) {
-            int v = adjTo[k], p = k - 1;
-            while (p >= lo && adjTo[p] > v) { adjTo[p + 1] = adjTo[p]; --p; }
-            adjTo[p + 1] = v;
-          }
-        } else std::sort(adjTo.begin() + lo, adjTo.begin() + hi);
-        angleCount += (size_t)deg * (size_t)(deg - 1) / 2;
-      }
+    for (int a = 0; a < n; ++a) {
+      const int deg = adjHead[a + 1];
+      adjHead[a + 1] = (int)total;
+      total += deg;
+      if (total > INT32_MAX) throw std::runtime_error("BioEmu2: too many adjacency entries");
+      if (deg > 1) angleCount += (size_t)deg * (size_t)(deg - 1) / 2;
+    }
+    adjTo.resize((size_t)total);
+    // Sorted unique pairs (i <= j) give each row its smaller neighbours
+    // in order, then itself if present, then the larger ones in order.
+    for (const auto& [i, j] : bonds) {
+      adjTo[adjHead[i + 1]++] = j;
+      if (j != i) adjTo[adjHead[j + 1]++] = i;
     }
     angles.reserve(angleCount);
     for (int c = 0; c < n; ++c)
@@ -856,8 +860,9 @@ inline std::string_view joinCanon(std::string_view a, std::string_view mid, std:
 inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, const CcdReader* ccd, double sigmaTolerance = 10.0,
                                      const std::map<std::string, std::string>* userCcd = nullptr) {
   SteeringTables T;
-  int n = (int)F.names.size(), nPad = F.atomsPadded;
   Graph g(F, /*populateSets=*/false);
+  const int n = (int)F.names.size(), nPad = F.atomsPadded;
+  if (nPad < n) throw std::runtime_error("BioEmu2: padded atom count is too small");
   std::vector<int> chain(nPad, 0), pad(nPad, 0);
   std::vector<float> radius(nPad, 0.f);
   const auto& vdw = vdwRadii();

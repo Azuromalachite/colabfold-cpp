@@ -780,6 +780,32 @@ LGX C4 SI1 SING N N
     requireTablesBitEqual(steeringTables(F, stFast, nullptr), ref::steeringTables(F, stRef, nullptr), "L=200 protein parity");
   }
 
+  // A large row with smaller and larger neighbours, a self edge,
+  // duplicates in both directions, and one isolated atom.
+  {
+    Features f;
+    const int n = 41, centre = 18;
+    f.names.assign(n, "Z"); f.labels.assign(n, "UNK");
+    f.residueIdx.assign(n, 0); f.atomAsym.assign(n, 0);
+    f.molType.assign(n, NONPOLYMER); f.residueType.assign(n, 0);
+    f.tokenIdxAtAtom.assign(n, 0);
+    for (int i = n - 2; i >= 0; --i) {
+      f.bondIndex.emplace_back(centre, i);
+      f.bondIndex.emplace_back(i, centre);
+    }
+    ref::RefGraph old(f);
+    Graph g(f, false);
+    check(g.angles == old.angles, "sorted high-degree row");
+    check(g.nonbondedExclusions() == old.nonbondedExclusions(), "high-degree exclusions");
+    for (int end : {-1, n}) {
+      f.bondIndex.emplace_back(centre, end);
+      bool rejected = false;
+      try { (void)Graph(f, false); } catch (const std::runtime_error&) { rejected = true; }
+      check(rejected, "invalid bond endpoint");
+      f.bondIndex.pop_back();
+    }
+  }
+
   // 7. Error-path parity: bonded pair key int32 overflow
   {
     Features F;
