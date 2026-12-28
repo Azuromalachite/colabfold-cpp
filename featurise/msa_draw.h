@@ -32,6 +32,7 @@ inline uint32_t msaMix32(uint32_t x) {      // lowbias32
 
 // a pass's rows: `count` distinct indices of `rows`, ascending (every index when rows <= count)
 inline std::vector<int> msaDraw(uint64_t seed, int pass, int rows, int count) {
+  if (rows <= 0 || count <= 0) return {};
   std::vector<int> order(rows);
   for (int r = 0; r < rows; ++r) order[r] = r;
   if (rows <= count) return order;
@@ -70,12 +71,18 @@ inline std::vector<int> msaNativeRows(uint64_t seed, int pass, int rows, int cut
 // protenix's MC dropout on the recycled pair's projection (msa-draw.js): whether a seed applies it, a pass's key, the
 // keep threshold at a rate, and the element hash a kernel compares with it - (pair row, channel), so nothing overflows
 inline bool mcDropoutApplies(uint64_t seed, double odds) {
-  return odds > 0 && msaMix32(msaSeedKey(seed) ^ 0x2545f491u) < (uint32_t)std::floor(odds * 4294967296.0);
+  if (!(odds > 0.0)) return false;
+  if (odds >= 1.0) return true;
+  return msaMix32(msaSeedKey(seed) ^ 0x2545f491u) < (uint32_t)std::floor(odds * 4294967296.0);
 }
 inline uint32_t mcDropoutKey(uint64_t seed, int pass) {
   return msaMix32(msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u + 0x6d2b79f5u);
 }
-inline uint32_t mcDropoutThreshold(double rate) { return (uint32_t)std::floor(rate * 4294967296.0); }
+inline uint32_t mcDropoutThreshold(double rate) {
+  if (!(rate > 0.0)) return 0u;
+  if (rate >= 1.0) return UINT32_MAX;
+  return (uint32_t)std::floor(rate * 4294967296.0);
+}
 
 // mode: "pass" (a fresh draw every pass, AF3's), "once" (pass 0's for every pass), "prefix" (the first rows: chai-1),
 // "native" (protenix's: msaNativeRows); "slot" draws as "pass" here and is then filled per chain (msaSlotSources)
@@ -83,6 +90,7 @@ inline std::vector<int> msaDrawRows(const std::string& mode, uint64_t seed, int 
   if (mode != "pass" && mode != "once" && mode != "slot" && mode != "prefix" && mode != "native")
     throw std::runtime_error("--msa-draw=" + mode + ": not slot, pass, once, prefix or native");
   if (mode == "native") return msaNativeRows(seed, pass, rows, count);
+  if (rows <= 0 || count <= 0) return {};
   if (mode == "prefix" || rows <= count) {
     std::vector<int> v(std::min(rows, count));
     for (int r = 0; r < (int)v.size(); ++r) v[r] = r;
@@ -284,33 +292,56 @@ inline std::vector<int> msaSlotSources(const std::vector<int>& chosen, const std
     const int ch = chosen[(size_t)k];
     for (int c = 0; c < chains; ++c) rowDst[c] = ch;
   }
-  if (chains <= 0 || rows <= 1 || S == 0) return src;
-  std::vector<uint8_t> picked((size_t)rows, 0);
-  for (int r : chosen) picked[(size_t)r] = 1;
-  std::vector<int> donors;
-  donors.reserve((size_t)rows);
-  const uint8_t* const occPtr = occ.data();
+  if (rows <= 1) return src;
   const size_t nCh = (size_t)chains;
+  if ((size_t)rows > occ.size() / nCh) return src;
+  const uint8_t* const occPtr = occ.data();
+  std::vector<int> need(nCh, 0);
+  bool anyNeed = false;
+  for (int k = 0; k < S; ++k) {
+    const int ch = chosen[(size_t)k];
+    if (ch <= 0 || ch >= rows) continue;
+    const uint8_t* const rowOcc = occPtr + (size_t)ch * nCh;
+    for (int c = 0; c < chains; ++c) {
+      if (!rowOcc[(size_t)c]) { ++need[(size_t)c]; anyNeed = true; }
+    }
+  }
+  if (!anyNeed) return src;
+  std::vector<uint8_t> picked((size_t)rows, 0);
+  for (int r : chosen) if (r >= 0 && r < rows) picked[(size_t)r] = 1;
+  std::vector<int> donors;
+  donors.reserve(shuffle ? (size_t)rows : std::min((size_t)rows, (size_t)S));
   const uint32_t seedBase = msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u;
   for (int c = 0; c < chains; ++c) {
+    const size_t want = (size_t)need[(size_t)c];
+    if (want == 0) continue;
     donors.clear();
     const uint8_t* oCol = occPtr + (size_t)c;
-    for (int r = 1; r < rows; ++r) if (!picked[(size_t)r] && oCol[(size_t)r * nCh]) donors.push_back(r);
+    if (!shuffle) {
+      for (int r = 1; r < rows; ++r) {
+        if (!picked[(size_t)r] && oCol[(size_t)r * nCh]) {
+          donors.push_back(r);
+          if (donors.size() == want) break;
+        }
+      }
+    } else {
+      for (int r = 1; r < rows; ++r) if (!picked[(size_t)r] && oCol[(size_t)r * nCh]) donors.push_back(r);
+    }
     if (donors.empty()) continue;
+    const size_t dn = donors.size();
     if (shuffle) {
       uint32_t state = msaMix32(seedBase + (uint32_t)(c + 1) * 0x85ebca6bu);
-      const size_t dn = donors.size();
-      for (size_t a = 0; a + 1 < dn; ++a) {
+      const size_t stop = std::min(want, dn - 1);
+      for (size_t a = 0; a < stop; ++a) {
         state += 0x9e3779b9u;
         const size_t b = a + (size_t)(((uint64_t)msaMix32(state) * (uint32_t)(dn - a)) >> 32);
         std::swap(donors[a], donors[b]);
       }
     }
     size_t d = 0;
-    const size_t dn = donors.size();
     for (int k = 0; k < S && d < dn; ++k) {
       const int ch = chosen[(size_t)k];
-      if (ch != 0 && !occPtr[(size_t)ch * nCh + (size_t)c]) src[(size_t)k * nCh + (size_t)c] = donors[d++];
+      if (ch > 0 && ch < rows && !occPtr[(size_t)ch * nCh + (size_t)c]) src[(size_t)k * nCh + (size_t)c] = donors[d++];
     }
   }
   return src;
