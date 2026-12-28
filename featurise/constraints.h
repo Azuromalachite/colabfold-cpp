@@ -278,6 +278,12 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
     product(i, j, cs[k].maxDistance);
   }
 }
+// boltz2's and protenix2's physical guidance, compiled out until it is scored.
+#ifndef LF_PHYS_GUIDE
+#define LF_PHYS_GUIDE 0
+#endif
+
+
 // chai-1's TokenDistanceRestraint and TokenPairPocketRestraint, n x n, -1 where none
 inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
                                     std::vector<float>& contact, std::vector<float>& pocket) {
