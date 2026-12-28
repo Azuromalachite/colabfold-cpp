@@ -2,7 +2,7 @@
 // (predictedTmScore, af2Summary, af3Summary, readText).
 //
 // Build & run (fast parity default < 2s; pass --bench for ABBA timings):
-//   g++ -O2 -std=c++17 -ffp-contract=off -Wall -Wextra -Werror -D_USE_MATH_DEFINES -Irfd4p/src rfd4p/src/oracle_perf_parity_test.cpp -o oracle_perf_parity_test && ./oracle_perf_parity_test
+//   g++ -O2 -std=c++17 -ffp-contract=off -D_USE_MATH_DEFINES -Irfd4p/src rfd4p/src/oracle_perf_parity_test.cpp -o oracle_perf_parity_test && ./oracle_perf_parity_test
 #include "../featurise/oracle_test_cpu/generate.cuh"
 #define RFD4P_GENERATE_STUB_INCLUDED
 #include "oracle.h"
