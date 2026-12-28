@@ -2,6 +2,7 @@
 // product is the existing native job dialect, never a Python/JAX Input object.
 #pragma once
 #include <array>
+#include <cctype>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -111,11 +112,6 @@ inline std::pair<std::string, Json> controls(const Block& block) {
 
 inline void validateMsa(const std::string& text, size_t length, const std::string& where) {
   if (text.empty()) return;
-  // ASCII whitespace matching std::isspace in C locale (' ', '\t', '\n', '\r', '\v', '\f').
-  static constexpr uint8_t kWs[256] = {
-    0,0,0,0,0,0,0,0, 0,1,1,1,1,1,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-  };
   // 0 = lowercase insertion ('a'..'z'), 1 = aligned ('A'..'Z' or '-'), 2 = invalid.
   static constexpr auto kMsaCls = [] {
     std::array<uint8_t, 256> t{};
@@ -137,8 +133,9 @@ inline void validateMsa(const std::string& text, size_t length, const std::strin
     const size_t lineEnd = nl ? (size_t)(nl - d) : n;
     size_t a = pos, b = lineEnd;
     pos = nl ? (lineEnd + 1) : n;
-    while (a < b && kWs[(unsigned char)d[a]]) ++a;
-    while (b > a && kWs[(unsigned char)d[b - 1]]) --b;
+    // Match trimWs even when a caller has selected a different LC_CTYPE.
+    while (a < b && std::isspace((unsigned char)d[a])) ++a;
+    while (b > a && std::isspace((unsigned char)d[b - 1])) --b;
     if (a == b || d[a] == '#') continue;
     if (d[a] == '>') { check(); ++row; width = 0; }
     else {
@@ -480,9 +477,7 @@ inline void validateAtomIdentities(const rfd4p::cif::AtomSite& atoms, const Comp
   auto eqUpperCI = [](const std::string& upRef, const std::string& raw) -> bool {
     if (upRef.size() != raw.size()) return false;
     for (size_t k = 0; k < upRef.size(); ++k) {
-      unsigned char c = (unsigned char)raw[k];
-      if (c >= 'a' && c <= 'z') c = (unsigned char)(c - ('a' - 'A'));
-      if ((char)c != upRef[k]) return false;
+      if ((char)std::toupper((unsigned char)raw[k]) != upRef[k]) return false;
     }
     return true;
   };
