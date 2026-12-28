@@ -28,15 +28,12 @@
 #if LF_JSON_SIMD && !defined(__CUDACC__)
 #include <emmintrin.h>
 #endif
-#if defined(__CUDACC__)
+#include "simd_detect.h"
+#if !LF_SIMD_X86_AVX2_CAPABLE || !LF_JSON_SIMD
 #undef LF_JSON_X86_AVX2
 #define LF_JSON_X86_AVX2 0
 #elif !defined(LF_JSON_X86_AVX2)
-#if LF_JSON_SIMD && defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_JSON_X86_AVX2 1
-#else
-#define LF_JSON_X86_AVX2 0
-#endif
 #endif
 #if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -214,15 +211,7 @@ class JsonReader {
     return v;
   }
 #if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
-  static bool jsonHasAvx2() noexcept {
-    static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-      __builtin_cpu_init();
-#endif
-      return __builtin_cpu_supports("avx2") != 0;
-    }();
-    return yes;
-  }
+  static bool jsonHasAvx2() noexcept { return detail::hasAvx2(); }
   __attribute__((target("avx2")))
   static size_t scanPlainStringAvx2(const char* d, size_t i, size_t n) noexcept {
     const __m256i vQuote = _mm256_set1_epi8('"');

@@ -36,17 +36,13 @@
 #include "chai_pool.h"
 #include "jsmath.h"
 #include "msa.h"
+#include "simd_detect.h"
 
-#if defined(__CUDACC__)
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_RF3_X86_AVX2
 #define LF_RF3_X86_AVX2 0
 #elif !defined(LF_RF3_X86_AVX2)
-#if defined(__x86_64__) && \
-    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_RF3_X86_AVX2 1
-#else
-#define LF_RF3_X86_AVX2 0
-#endif
 #endif
 #if LF_RF3_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -100,15 +96,7 @@ inline int measureWidth(const char* s, const char* e, const std::array<int8_t, 2
 }
 
 #if LF_RF3_X86_AVX2
-inline bool rf3HasAvx2() noexcept {
-  static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return yes;
-}
+inline bool rf3HasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void parseProtRunAvx2(const char*& p, const char* e, int8_t* mRow, uint8_t* iRow,

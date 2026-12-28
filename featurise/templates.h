@@ -29,15 +29,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#if defined(__CUDACC__)
+#include "simd_detect.h"
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_TEMPLATES_X86_AVX2
 #define LF_TEMPLATES_X86_AVX2 0
 #elif !defined(LF_TEMPLATES_X86_AVX2)
-#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_TEMPLATES_X86_AVX2 1
-#else
-#define LF_TEMPLATES_X86_AVX2 0
-#endif
 #endif
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -52,19 +49,7 @@
 namespace lf {
 
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
-inline bool templatesHasAvx2() {
-  static const bool yes = [] {
-#if defined(__AVX2__)
-    return true;
-#else
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-#endif
-  }();
-  return yes;
-}
+inline bool templatesHasAvx2() noexcept { return detail::hasAvx2(); }
 #endif
 
 constexpr int GAP_AATYPE = 21, NUM_DENSE = 24;

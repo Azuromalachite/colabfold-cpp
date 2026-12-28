@@ -26,12 +26,13 @@
 #include <thread>
 #include <vector>
 
-#ifndef LF_AF2_X86_AVX2
-#if defined(__x86_64__) && !defined(__CUDACC__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
-#define LF_AF2_X86_AVX2 1
-#else
+#include "simd_detect.h"
+
+#if !LF_SIMD_X86_AVX2_CAPABLE
+#undef LF_AF2_X86_AVX2
 #define LF_AF2_X86_AVX2 0
-#endif
+#elif !defined(LF_AF2_X86_AVX2)
+#define LF_AF2_X86_AVX2 1
 #endif
 #if LF_AF2_X86_AVX2
 #include <immintrin.h>
@@ -273,15 +274,7 @@ inline uint64_t eqBitplanes64(const uint64_t* planes, int nPlanes, uint64_t vali
 }
 
 #if LF_AF2_X86_AVX2
-inline bool af2HasAvx2() {
-  static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return yes;
-}
+inline bool af2HasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void csa256(__m256i& h, __m256i& l, __m256i a, __m256i b, __m256i c) noexcept {
