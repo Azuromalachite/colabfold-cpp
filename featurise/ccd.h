@@ -65,6 +65,7 @@
 #include "parallel_pool.h"
 #include "tables.h"
 #include "ccd_metal.h"
+#include "zstd.h"
 
 namespace lf {
 
@@ -1329,8 +1330,10 @@ inline std::string readFile(const std::string& path) {
   return out;
 }
 // an alignment's text, its line ends '\n' (a file saved on Windows: its markers, ">101" among them, were not recognised)
+// - plain or zstd-compressed (zstd.h)
 inline std::string readAlignment(const std::string& path) {
   std::string s = readFile(path);
+  if (zstd::isCompressed(s)) s = zstd::decompress(s, path.c_str());
   for (size_t at = s.find("\r\n"), to = at, from = at; at != std::string::npos;) {      // (in one pass: an alignment can be gigabytes)
     from = at + 1; at = s.find("\r\n", from);
     const size_t end = at == std::string::npos ? s.size() : at;
