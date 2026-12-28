@@ -269,8 +269,12 @@ inline ProteinContext readProteinContext(const Json& context, const std::vector<
   return full;
 }
 inline std::optional<std::string> modificationProblem(const Modification& m, const std::string& sequence,
-                                                     const std::vector<std::string>& userCodes = {}) {
+                                                     const std::vector<std::string>& userCodes = {},
+                                                     const std::string& kind = "protein") {
   std::string code = upper(trimWs(m.code));
+  if (kind == "rna" || kind == "dna")
+    for (auto& known : commonModifications())
+      if (code == known.code) return code + " is a modified amino acid, not a base of a " + upper(kind) + " chain";
   if (code.empty()) return "Choose a modification";
   if (!ccdShaped(code) && std::find(userCodes.begin(), userCodes.end(), code) == userCodes.end())
     return "A CCD code is 1-5 letters or digits, like SEP or PTR, or a defined userCCD component";
@@ -369,11 +373,7 @@ inline std::optional<std::string> entityProblem(const Entity& e) {
   if (fault) return fault;
   std::set<double> seen;
   for (auto& m : e.modifications) {
-    std::string code = upper(trimWs(m.code));
-    if (nucleic)
-      for (auto& known : commonModifications())
-        if (code == known.code) return code + " is a modified amino acid, not a base of a " + upper(e.type) + " chain";
-    auto f = modificationProblem(m, cleaned, e.userCodes);
+    auto f = modificationProblem(m, cleaned, e.userCodes, e.type);
     if (f) return f;
     if (seen.count(m.position)) return "Two modifications on residue " + jsNumber(m.position);
     seen.insert(m.position);

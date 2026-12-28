@@ -19,6 +19,13 @@ static void expectJobThrows(const std::string& json, const char* what) {
 }
 
 int main() {
+  // Matching parent letters can belong to different chain kinds.
+  assert(lf::modificationProblem({"TPO", 1}, "T", {}, "dna"));
+  assert(lf::modificationProblem({" cso ", 1}, "C", {}, "rna"));
+  assert(!lf::modificationProblem({"CSO", 1}, "C"));
+  assert(!lf::modificationProblem({"PCA", 1}, "Q"));
+  assert(!lf::modificationProblem({"DI", 1}, "I", {}, "dna"));
+
   // 1. parseBond must return nullopt (not throw std::out_of_range from std::stoi) on overflowing residue numbers.
   auto okBond = lf::parseBond("A10:SG-B20:SG");
   assert(okBond.has_value() && okBond->first.chain == "A" && okBond->first.residue == 10 && okBond->first.atom == "SG");

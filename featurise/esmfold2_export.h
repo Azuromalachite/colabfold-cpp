@@ -169,6 +169,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   }
   // (--modify on the wrong parent residue: TPO on a serine folded, exit 0. A job's is refused in modificationProblem,
   //  whose words these are, and its userCCD codes go with it as entityProblem sends them)
+  if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
   std::vector<std::string> modifyUserCodes;
   for (const auto& entry : components.user) modifyUserCodes.push_back(entry.first);
   // (two --modify entries on one residue: the later replaced the earlier in silence. A job's are refused in entityProblem)
@@ -180,11 +181,11 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
         throw std::runtime_error("--modify=" + spec + ": two modifications on residue " + jsNumber(m.position)
                                  + " of chain " + std::to_string(m.chain));
     const Component component = components.get(m.code);   // (first: an unknown code keeps ccd.h's own message)
-    if (const auto problem = modificationProblem({m.code, m.position}, splitNonEmpty(sequence, ':')[m.chain], modifyUserCodes))
+    const std::string kind = (size_t)m.chain < o.chainKinds.size() ? o.chainKinds[m.chain] : "protein";
+    if (const auto problem = modificationProblem({m.code, m.position}, splitNonEmpty(sequence, ':')[m.chain], modifyUserCodes, kind))
       throw std::runtime_error("--modify=" + spec + ": " + *problem);
     o.modifications.push_back({m.chain, (int)m.position, component});
   }
-  if (!kinds.empty()) o.chainKinds = splitOn(kinds, ',');
   if (haveJob) {
     const int polymerCount = (int)splitNonEmpty(sequence, ':').size();
     remapSmilesBondAtoms(request.bonds, polymerCount, smilesRenames);
