@@ -74,8 +74,7 @@ struct Af2Features {
 
 struct Af2RawPass {
   int centres = 0, extras = 0;
-  RawWords msaFeat, msaMask, extraHasDeletion, extraDeletionValue, extraMsaMask;
-  std::vector<int> extraMsa;
+  RawWords msaFeat, msaMask, extraMsa, extraHasDeletion, extraDeletionValue, extraMsaMask;
 };
 struct Af2RawFeatures {
   int length = 0;
@@ -1193,7 +1192,8 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
         out.msaMask.allocate(t.n);
         af2_detail::fillFloatVal(out.msaMask.asFloat(), t.n, t.val, useAvx2);
       } else if (t.kind == 2) {
-        out.extraMsa.resize(t.n);
+        if (t.zeroExtra) out.extraMsa.allocateZeroed(t.n);
+        else out.extraMsa.allocate(t.n);
       } else if (t.kind == 3) {
         out.extraHasDeletion.allocateZeroed(t.n);
       } else if (t.kind == 4) {
@@ -2330,7 +2330,7 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
           if (useAvx2) {
             af2_detail::fillExtraRowIntAvx2(er, d8, length, rowOv, baseCell, delStore.delOverflow,
                                             delValLut255.data(),
-                                            out.extraMsa.data() + dstOff,
+                                            out.extraMsa.asInt() + dstOff,
                                             out.extraHasDeletion.asFloat() + dstOff,
                                             out.extraDeletionValue.asFloat() + dstOff);
           } else
@@ -2338,7 +2338,7 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
           {
             af2_detail::fillExtraRowIntScalar(er, d8, length, rowOv, baseCell, delStore.delOverflow,
                                               delValLut255.data(),
-                                              out.extraMsa.data() + dstOff,
+                                              out.extraMsa.asInt() + dstOff,
                                               out.extraHasDeletion.asFloat() + dstOff,
                                               out.extraDeletionValue.asFloat() + dstOff);
           }
@@ -2632,7 +2632,7 @@ inline Af2Export exportAf2(const Args& args) {
     std::string f = "f" + std::to_string(k) + "/";
     E.tRaw(f + "msa_feat", std::move(p.msaFeat));
     E.tRaw(f + "msa_mask", std::move(p.msaMask));
-    E.i(f + "extra_msa", std::move(p.extraMsa));
+    E.iRaw(f + "extra_msa", std::move(p.extraMsa));
     E.tRaw(f + "extra_has_deletion", std::move(p.extraHasDeletion));
     E.tRaw(f + "extra_deletion_value", std::move(p.extraDeletionValue));
     E.tRaw(f + "extra_msa_mask", std::move(p.extraMsaMask));

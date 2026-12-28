@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <optional>
@@ -477,27 +478,24 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     std::copy(flat.begin(), flat.end(), x0.begin());
   }
 
-  // the entries, in export_input.mjs's order
-  Entries& E = out.entries;
-  for (const char* name : {"res_type", "residue_index", "asym_id", "entity_id", "sym_id", "token_center_atom_index",
-                           "token_pad_mask", "method_feature", "pocket_feature", "msa", "msa_paired", "has_deletion", "msa_mask",
-                           "element", "name_encoding", "token_idx_at_atom", "ref_space_uid", "atom_pad_mask", "atom_mask"})
-    E.i(name, F.ints.at(name));
-  for (const char* name : {"deletion_mean", "profile", "token_bonds", "contact_threshold", "deletion_value",
-                           "template_coords", "charge", "coords_cond"})
-    E.t(name, F.floats.at(name));
-  const auto& cc = F.ints.at("contact_conditioning");
-  std::vector<int> cls((size_t)T * T, 0);
-  for (size_t p = 0; p < (size_t)T * T; ++p) for (int k = 0; k < 5; ++k) if (cc[p * 5 + k]) cls[p] = k;
-  E.i("contact_class", std::move(cls));
-  if (!x0.empty()) E.t("x0", x0);
-  // the steering potentials' tables, before hostTables (export_input.mjs's header)
+  // Compute nValid and optional steering tables before moving tensors out of F into Entries.
+  const int S = F.msaRows;
+  int nValid = 0;
+  {
+    const auto& mask = F.ints.at("msa_mask");
+    for (int s = 0; s < S; ++s) {
+      bool any = false;
+      for (int t = 0; t < T; ++t) any = any || mask[(size_t)s * T + t] != 0;
+      nValid += any ? 1 : 0;
+    }
+  }
   bool steering = false;
   std::string stereoPath;
   for (auto& a : args.list) {
     if (a == "--steering") steering = true;
     else if (a.rfind("--steering=", 0) == 0) { steering = true; stereoPath = a.substr(11); }
   }
+  bioemu2::SteeringTables steerTables;
   if (steering) {
     if (stereoPath.empty()) {
       const char* home = getenv("HOME");
@@ -508,29 +506,43 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
                         stereoPath);
       }
     }
-    bioemu2::SteeringTables S = bioemu2::steeringTables(F, bioemu2::parseStereoTables(readFile(stereoPath)), &ccd, 10.0, &job.userCcd);
+    steerTables = bioemu2::steeringTables(F, bioemu2::parseStereoTables(readFile(stereoPath)), &ccd, 10.0, &job.userCcd);
+  }
+  const bool needPhysicality = args.has("physicality");
+
+  // the entries, in export_input.mjs's order (move vectors directly into Entries; only retain residue_index if --physicality reads it)
+  Entries& E = out.entries;
+  for (const char* name : {"res_type", "residue_index", "asym_id", "entity_id", "sym_id", "token_center_atom_index",
+                           "token_pad_mask", "method_feature", "pocket_feature", "msa", "msa_paired", "has_deletion", "msa_mask",
+                           "element", "name_encoding", "token_idx_at_atom", "ref_space_uid", "atom_pad_mask", "atom_mask"}) {
+    if (needPhysicality && std::strcmp(name, "residue_index") == 0) E.i(name, F.ints.at(name));
+    else E.i(name, std::move(F.ints.at(name)));
+  }
+  for (const char* name : {"deletion_mean", "profile", "token_bonds", "contact_threshold", "deletion_value",
+                           "template_coords", "charge", "coords_cond"})
+    E.t(name, std::move(F.floats.at(name)));
+  const auto& cc = F.ints.at("contact_conditioning");
+  std::vector<int> cls((size_t)T * T, 0);
+  for (size_t p = 0; p < (size_t)T * T; ++p) for (int k = 0; k < 5; ++k) if (cc[p * 5 + k]) cls[p] = k;
+  E.i("contact_class", std::move(cls));
+  const bool hasX0 = !x0.empty();
+  if (hasX0) E.t("x0", std::move(x0));
+  // the steering potentials' tables, before hostTables (export_input.mjs's header)
+  if (steering) {
     for (const char* name : {"atom_pad_mask", "atom_chain_id", "chain_sizes", "symmetric_chain_index", "interchain_steric_atom_mask",
                              "interchain_bonded_pair_key", "polymer_steric_atom_mask", "polymer_bonded_pair_key",
                              "polymer_local_clash_index", "bond_index", "angle_index", "rdkit_bounds_index",
                              "rdkit_bounds_bond_mask", "rdkit_bounds_angle_mask", "chiral_atom_index", "chiral_atom_orientations",
                              "stereo_bond_index", "stereo_bond_orientations", "planar_bond_index"})
-      E.i(std::string("steer/") + name, S.ints.at(name));
+      E.i(std::string("steer/") + name, std::move(steerTables.ints.at(name)));
     for (const char* name : {"atom_vdw_radius", "rdkit_upper_bounds", "rdkit_lower_bounds"})
-      E.t(std::string("steer/") + name, S.floats.at(name));
+      E.t(std::string("steer/") + name, std::move(steerTables.floats.at(name)));
     for (const char* name : {"bond_ref", "angle_ref"}) {
-      const auto& d = S.doubles.at(name);
+      const auto& d = steerTables.doubles.at(name);
       std::vector<int> words(d.size() * 2);
       if (!d.empty()) std::memcpy(words.data(), d.data(), d.size() * 8);
       E.i(std::string("steer/") + name + ".bits", std::move(words));
     }
-  }
-  const int S = F.msaRows;
-  const auto& mask = F.ints.at("msa_mask");
-  int nValid = 0;
-  for (int s = 0; s < S; ++s) {
-    bool any = false;
-    for (int t = 0; t < T; ++t) any = any || mask[(size_t)s * T + t] != 0;
-    nValid += any ? 1 : 0;
   }
   // the job's modelSeeds[0] (af3's job.seed): the port folds with it unless --seed (jobFromJson's rule: the first, >= 0)
   if (const Json* seeds = json.get("modelSeeds"); !Json::absent(seeds)) {
@@ -549,7 +561,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   E.m("meta/mode", mode == "equilibrium" ? 1 : 0);
   E.m("meta/dt", F.dt);
   E.m("meta/is_dynamics_conditioned", F.isDynamicsConditioned ? 1 : 0);
-  E.m("meta/propagation_steps", x0.empty() ? 0 : propagationSteps);
+  E.m("meta/propagation_steps", !hasX0 ? 0 : propagationSteps);
 
   // the structure's records and the output's tokens, in the job's chain order
   std::vector<std::string> chainOrder;
@@ -637,12 +649,12 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     firstBond = false;
   }
   out.confidence = conf + "]";
-  if (args.has("physicality")) out.confidence += ",\"physicality\":" +
+  if (needPhysicality) out.confidence += ",\"physicality\":" +
       input::dump(bioemu2::physicality::metadata(F, job, outputResidue));
   out.confidence += "}";
   out.said = std::to_string(T) + " tokens, " + std::to_string(F.atoms) + " atoms (" + std::to_string(N) + " padded), "
            + std::to_string(S) + " MSA rows, " + mode
-           + (x0.empty() ? "" : ", propagating " + jsNumber(propagationSteps) + " step(s)") + " -> " + args.positional;
+           + (!hasX0 ? "" : ", propagating " + jsNumber(propagationSteps) + " step(s)") + " -> " + args.positional;
   return out;
 }
 
