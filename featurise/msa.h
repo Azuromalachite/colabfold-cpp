@@ -3888,29 +3888,21 @@ inline void encodeRowCharsToCodes(const char* src, int L,
   }
 }
 
-inline void writeDelFloatRow(const uint8_t* srcD, size_t baseCell, int L,
-                             const std::vector<std::pair<size_t, int>>& ov, bool hasOv,
-                             float* dst) noexcept {
-  if (!hasOv) {
-    int c = 0;
+inline void writeU8FloatRow(const uint8_t* srcD, int L, float* dst) noexcept {
+  int c = 0;
 #if LF_MSA_SSE2
-    const __m128i z = _mm_setzero_si128();
-    for (; c + 16 <= L; c += 16) {
-      const __m128i b = _mm_loadu_si128((const __m128i*)(srcD + c));
-      const __m128i lo16 = _mm_unpacklo_epi8(b, z);
-      const __m128i hi16 = _mm_unpackhi_epi8(b, z);
-      _mm_storeu_ps(dst + c + 0, _mm_cvtepi32_ps(_mm_unpacklo_epi16(lo16, z)));
-      _mm_storeu_ps(dst + c + 4, _mm_cvtepi32_ps(_mm_unpackhi_epi16(lo16, z)));
-      _mm_storeu_ps(dst + c + 8, _mm_cvtepi32_ps(_mm_unpacklo_epi16(hi16, z)));
-      _mm_storeu_ps(dst + c + 12, _mm_cvtepi32_ps(_mm_unpackhi_epi16(hi16, z)));
-    }
-#endif
-    for (; c < L; ++c) dst[c] = (float)srcD[c];
-  } else {
-    for (int c = 0; c < L; ++c) {
-      dst[c] = srcD[c] < 255 ? (float)srcD[c] : (float)lookupOverflow(ov, baseCell + (size_t)c);
-    }
+  const __m128i z = _mm_setzero_si128();
+  for (; c + 16 <= L; c += 16) {
+    const __m128i b = _mm_loadu_si128((const __m128i*)(srcD + c));
+    const __m128i lo16 = _mm_unpacklo_epi8(b, z);
+    const __m128i hi16 = _mm_unpackhi_epi8(b, z);
+    _mm_storeu_ps(dst + c + 0, _mm_cvtepi32_ps(_mm_unpacklo_epi16(lo16, z)));
+    _mm_storeu_ps(dst + c + 4, _mm_cvtepi32_ps(_mm_unpackhi_epi16(lo16, z)));
+    _mm_storeu_ps(dst + c + 8, _mm_cvtepi32_ps(_mm_unpacklo_epi16(hi16, z)));
+    _mm_storeu_ps(dst + c + 12, _mm_cvtepi32_ps(_mm_unpackhi_epi16(hi16, z)));
   }
+#endif
+  for (; c < L; ++c) dst[c] = (float)srcD[c];
 }
 
 inline void writeCodesIntRow(const int8_t* src, int L, int* dst) noexcept {
@@ -3919,13 +3911,15 @@ inline void writeCodesIntRow(const int8_t* src, int L, int* dst) noexcept {
   const __m128i z = _mm_setzero_si128();
   for (; c + 16 <= L; c += 16) {
     const __m128i b = _mm_loadu_si128((const __m128i*)(src + c));
-    // All MSA codes are non-negative (0..30), so zero-extension == sign-extension.
-    const __m128i lo16 = _mm_unpacklo_epi8(b, z);
-    const __m128i hi16 = _mm_unpackhi_epi8(b, z);
-    _mm_storeu_si128((__m128i*)(dst + c + 0), _mm_unpacklo_epi16(lo16, z));
-    _mm_storeu_si128((__m128i*)(dst + c + 4), _mm_unpackhi_epi16(lo16, z));
-    _mm_storeu_si128((__m128i*)(dst + c + 8), _mm_unpacklo_epi16(hi16, z));
-    _mm_storeu_si128((__m128i*)(dst + c + 12), _mm_unpackhi_epi16(hi16, z));
+    const __m128i s8 = _mm_cmpgt_epi8(z, b);
+    const __m128i lo16 = _mm_unpacklo_epi8(b, s8);
+    const __m128i hi16 = _mm_unpackhi_epi8(b, s8);
+    const __m128i slo16 = _mm_srai_epi16(lo16, 15);
+    const __m128i shi16 = _mm_srai_epi16(hi16, 15);
+    _mm_storeu_si128((__m128i*)(dst + c + 0), _mm_unpacklo_epi16(lo16, slo16));
+    _mm_storeu_si128((__m128i*)(dst + c + 4), _mm_unpackhi_epi16(lo16, slo16));
+    _mm_storeu_si128((__m128i*)(dst + c + 8), _mm_unpacklo_epi16(hi16, shi16));
+    _mm_storeu_si128((__m128i*)(dst + c + 12), _mm_unpackhi_epi16(hi16, shi16));
   }
 #endif
   for (; c < L; ++c) dst[c] = (int)src[c];
@@ -3947,453 +3941,6 @@ inline void writeDelClippedRow(const uint8_t* srcD, int L, uint8_t clipMax, uint
   for (; c < L; ++c) dst[c] = srcD[c] < clipMax ? srcD[c] : clipMax;
 }
 }  // namespace detail
-
-inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::string>* columnKinds,
-                             int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
-                             bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
-                             int pairing = -1, const std::string* expectedQuery = nullptr,   // (pairing: AF3's need_msa_pairing)
-                             bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false) {
-  static const std::array<int8_t, 256> PROT_LUT = [] {
-    std::array<int8_t, 256> t{};
-    for (int i = 0; i < 256; ++i) { int c = af3MsaCode((char)i); t[i] = (int8_t)(c >= 0 ? c : 20); }
-    return t;
-  }();
-  static const std::array<int8_t, 256> RNA_LUT = [] {
-    std::array<int8_t, 256> t{};
-    for (int i = 0; i < 256; ++i) { int c = nucleicMsaCode("rna", (char)i); t[i] = (int8_t)(c >= 0 ? c : 30); }
-    return t;
-  }();
-  static const std::array<int8_t, 256> DNA_LUT = [] {
-    std::array<int8_t, 256> t{};
-    for (int i = 0; i < 256; ++i) { int c = nucleicMsaCode("dna", (char)i); t[i] = (int8_t)(c >= 0 ? c : 30); }
-    return t;
-  }();
-  std::vector<uint8_t> colKind;
-  if (columnKinds) {
-    colKind.resize(columnKinds->size(), 0);
-    for (size_t c = 0; c < columnKinds->size(); ++c) {
-      if ((*columnKinds)[c] == "rna") colKind[c] = 1;
-      else if ((*columnKinds)[c] == "dna") colKind[c] = 2;
-    }
-  }
-  const uint8_t* ckPtr = colKind.empty() ? nullptr : colKind.data();
-  auto codeOfChar = [&](unsigned char ch, int column) -> int8_t {
-    if (!ckPtr) return PROT_LUT[ch];
-    const uint8_t k = ckPtr[column];
-    return k == 0 ? PROT_LUT[ch] : k == 1 ? RNA_LUT[ch] : DNA_LUT[ch];
-  };
-  struct Parsed { bool ok = false; detail::FlatA3m a; };
-  auto parse = [&](bool has, const std::string& text, size_t threads = 8) {
-    Parsed p;
-    if (!has || detail::isBlankView(text)) return p;
-    if (!detail::tryParseA3mFlat(text, columnKinds != nullptr, p.a, threads))
-      p.a = detail::flatOf(parseA3m(text, columnKinds != nullptr));   // (which names what is wrong with the text)
-    if (columnKinds && p.a.length != (int)columnKinds->size())
-      throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
-    if (chainOfColumn && (int)chainOfColumn->size() < p.a.length)
-      throw std::runtime_error("the alignment has " + std::to_string(p.a.length) + " columns and the chains " +
-                               std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
-    if (expectedQuery) {
-      if (p.a.length != (int)expectedQuery->size()) throw std::runtime_error("MSA query has wrong aligned length");
-      const char* q0 = p.a.rowSeq(0);
-      for (int c = 0; c < p.a.length; ++c)
-        if ((int)codeOfChar((unsigned char)q0[c], c) != (int)codeOfChar((unsigned char)(*expectedQuery)[c], c))
-          throw std::runtime_error("MSA query is not its sequence");
-    }
-    p.ok = true;
-    return p;
-  };
-  Parsed paired, unpaired, profileBlock;
-  // Parse each block sequentially with full 8-thread parallelFor (ParallelPool has a single busy_ owner,
-  // so spawning an outer std::thread starves one block to 1 thread).
-  paired = alignment.blocks ? parse(alignment.hasPaired, alignment.paired) : Parsed{};
-  unpaired = alignment.blocks ? parse(alignment.hasUnpaired, alignment.unpaired) : parse(true, alignment.single);
-  profileBlock = alignment.blocks ? parse(alignment.hasUnpairedProfile, alignment.unpairedProfile) : Parsed{};
-  if (paired.ok && unpaired.ok && paired.a.length != unpaired.a.length)
-    throw std::runtime_error("paired and unpaired alignments have different lengths (" +
-                             std::to_string(paired.a.length) + " vs " + std::to_string(unpaired.a.length) + ")");
-  if (profileBlock.ok && unpaired.ok && profileBlock.a.length != unpaired.a.length)
-    throw std::runtime_error("profile and unpaired alignments have different lengths (" +
-                             std::to_string(profileBlock.a.length) + " vs " + std::to_string(unpaired.a.length) + ")");
-  if (profileBlock.ok && paired.ok && profileBlock.a.length != paired.a.length)
-    throw std::runtime_error("profile and paired alignments have different lengths (" +
-                             std::to_string(profileBlock.a.length) + " vs " + std::to_string(paired.a.length) + ")");
-  if (mainMsaCap > 0) {                           // (openbind0's main MSA: the unpaired block and the profile's rows)
-    if (unpaired.ok) unpaired.a = detail::capMainMsaFlat(unpaired.a, mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
-    if (profileBlock.ok) profileBlock.a = detail::capMainMsaFlat(profileBlock.a, mainMsaCap, chainOfColumn, columnKinds, mainMsaKeepRepeats);
-  }
-  if (protenixUnpairedMsa && (unpaired.ok || paired.ok)) {   // (protenix, opendde: pairedIntoUnpaired)
-    const detail::FlatA3m* p = paired.ok ? &paired.a : nullptr;
-    unpaired.a = detail::pairedIntoUnpairedFlat(unpaired.ok ? &unpaired.a : nullptr, p, chainOfColumn, columnKinds); unpaired.ok = true;
-    if (profileBlock.ok) profileBlock.a = detail::pairedIntoUnpairedFlat(&profileBlock.a, p, chainOfColumn, columnKinds);
-  }
-  // helixfold3: each protein chain's unpaired rows deduplicated ignoring insertions (AF2's make_msa_features; colabfold-jax
-  // model_features.py dedupe_unpaired_msa), the paired block as given
-  if (dedupeUnpaired && unpaired.ok) {
-    unpaired.a = detail::pairedIntoUnpairedFlat(&unpaired.a, nullptr, chainOfColumn, columnKinds);
-    if (profileBlock.ok) profileBlock.a = detail::pairedIntoUnpairedFlat(&profileBlock.a, nullptr, chainOfColumn, columnKinds);
-  }
-  if (rf3ProfileMsa && paired.ok) {   // (rf3: the profile over each chain's query, paired and unpaired rows - msa-features.js)
-    profileBlock.a = detail::pairedIntoUnpairedFlat(profileBlock.ok ? &profileBlock.a : (unpaired.ok ? &unpaired.a : nullptr), &paired.a,
-                                                    chainOfColumn, columnKinds, 0);
-    profileBlock.ok = true;
-  }
-  if (if2ProfileMsa && paired.ok) {   // (intellifold2: each chain's own sequences, repeats gone - msa-features.js)
-    profileBlock.a = detail::pairedIntoUnpairedFlat(profileBlock.ok ? &profileBlock.a : (unpaired.ok ? &unpaired.a : nullptr), &paired.a,
-                                                    chainOfColumn, columnKinds, 2);
-    profileBlock.ok = true;
-  }
-  auto fillProfileFromFlat = [&](MsaRows& out, const detail::FlatA3m& pf) {
-    const int D = pf.depth;
-    const int L = pf.length;
-    out.profileMsa.resize((size_t)D);
-    out.profileDeletionMatrix.resize((size_t)D);
-    const bool hasOv = pf.hasOverflow();
-    auto run = [&](size_t lo, size_t hi, size_t) {
-      for (size_t r = lo; r < hi; ++r) {
-        std::vector<int> codes((size_t)L);
-        std::vector<float> del((size_t)L);
-        const char* s = (const char*)pf.seq.data() + r * (size_t)L;
-        if (!ckPtr) {
-          for (int c = 0; c < L; ++c) codes[c] = (int)PROT_LUT[(unsigned char)s[c]];
-        } else {
-          for (int c = 0; c < L; ++c) codes[c] = (int)codeOfChar((unsigned char)s[c], c);
-        }
-        detail::writeDelFloatRow(pf.del8.data() + r * (size_t)L, r * (size_t)L, L, pf.delOverflow, hasOv, del.data());
-        out.profileMsa[r] = std::move(codes);
-        out.profileDeletionMatrix[r] = std::move(del);
-      }
-    };
-    if ((size_t)D * (size_t)L >= (size_t)512 * 1024) detail::parallelFor((size_t)D, 256, run);
-    else run(0, (size_t)D, 0);
-  };
-  // 🔴 OpenBind-0 IS OpenFold3 v0.5.0, AND ITS PAIRED ROWS ARE NOT AF3's: a precomputed (ColabFold) paired alignment is
-  // taken AS GIVEN - row-aligned by the server, cropped to max_rows_paired 8,191 with no hit filter - behind one query
-  // row, and each chain's main rows (capped and deduplicated above, as create_main does) lose those its own paired rows
-  // repeat, the stack cut at max_rows 16,384 (sample_processing/msa.py create_paired_from_precomputed, create_main;
-  // featurization/msa.py). AF3's two-chain hit rule had cut 9yw4's paired block to 6,443 rows where OpenFold3 keeps
-  // 8,191; held to OpenFold3's own featuriser row for row.
-  if (mainMsaCap > 0 && paired.ok && pairing != 0) {
-    const int maxRows = 16384, maxPaired = 8191;
-    struct Range { int from, to; };
-    std::vector<Range> ranges;
-    for (int c = 0, last = -1; c < paired.a.length; ++c) {
-      int chain = chainOfColumn ? (*chainOfColumn)[c] : 0;
-      if (ranges.empty() || chain != last) ranges.push_back({c, c});
-      ranges.back().to = c + 1; last = chain;
-    }
-    const int nPaired = std::min(paired.a.depth, maxPaired);   // (its own query, row 0, included: create_paired's truncate)
-    MsaRows out;
-    const detail::FlatA3m& query = unpaired.ok ? unpaired.a : paired.a;   // (its row: the exporter's own query row 0, above these)
-    const int L = paired.a.length;
-    std::vector<std::vector<int>> lists;
-    lists.reserve(ranges.size());
-    int depth = 0;
-    for (auto& r : ranges) {
-      const int from = r.from, w = r.to - from;
-      // (the query is its own row above: a main row repeating it goes too)
-      detail::FixedSliceSet inPaired;
-      inPaired.init((size_t)nPaired + 1, (const char*)query.seq.data(), (size_t)L,
-                    (const char*)paired.a.seq.data(), (size_t)L, (size_t)from, (size_t)w);
-      inPaired.insert(1, 0);
-      for (int row = 0; row < nPaired; ++row) inPaired.insert(2, row);
-      std::vector<int> rows;
-      if (unpaired.ok) {
-        rows.reserve((size_t)unpaired.a.depth);
-        for (int row = 0; row < unpaired.a.depth; ++row) {
-          const char* p = unpaired.a.rowSeq(row) + from;
-          if (row > 0 && detail::allGaps(std::string_view(p, (size_t)w))) continue;    // (capMainMsa's pad)
-          if (inPaired.contains(p)) continue;
-          rows.push_back(row);
-        }
-      }
-      depth = std::max(depth, (int)rows.size());
-      lists.push_back(std::move(rows));
-    }
-    depth = std::min(depth, std::max(0, maxRows - nPaired - 1));
-    const size_t totalMsa = (size_t)(nPaired + depth);
-    out.msa.resize(totalMsa);
-    out.deletionMatrix.resize(totalMsa);
-    auto fillPaired = [&](size_t lo, size_t hi, size_t) {
-      for (size_t r = lo; r < hi; ++r) {
-        std::vector<int8_t> codes((size_t)L);
-        std::vector<uint8_t> d((size_t)L);
-        detail::encodeRowCharsToCodes(paired.a.rowSeq((int)r), L, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT, codes.data());
-        std::memcpy(d.data(), paired.a.rowDel((int)r), (size_t)L);
-        out.msa[r] = std::move(codes);
-        out.deletionMatrix[r] = std::move(d);
-      }
-    };
-    if ((size_t)nPaired * (size_t)L >= (size_t)512 * 1024) detail::parallelFor((size_t)nPaired, 256, fillPaired);
-    else fillPaired(0, (size_t)nPaired, 0);
-    out.unpairedFrom = depth == 0 ? 0 : nPaired + 1;
-    auto fillUnpaired = [&](size_t lo, size_t hi, size_t) {
-      for (size_t r = lo; r < hi; ++r) {
-        const int row = (int)r;
-        std::vector<int8_t> codes((size_t)L, (int8_t)21);
-        std::vector<uint8_t> d((size_t)L, 0);
-        for (size_t k = 0; k < ranges.size(); ++k) {
-          if (row < (int)lists[k].size()) {
-            const int src = lists[k][row];
-            const int from = ranges[k].from, w = ranges[k].to - from;
-            detail::encodeRowCharsToCodes(unpaired.a.rowSeq(src) + from, w, ckPtr ? ckPtr + from : nullptr,
-                                          PROT_LUT, RNA_LUT, DNA_LUT, codes.data() + from);
-            std::memcpy(d.data() + from, unpaired.a.rowDel(src) + from, (size_t)w);
-          }
-        }
-        out.msa[(size_t)nPaired + r] = std::move(codes);
-        out.deletionMatrix[(size_t)nPaired + r] = std::move(d);
-      }
-    };
-    if ((size_t)depth * (size_t)L >= (size_t)512 * 1024) detail::parallelFor((size_t)depth, 256, fillUnpaired);
-    else fillUnpaired(0, (size_t)depth, 0);
-    if (profileBlock.ok) fillProfileFromFlat(out, profileBlock.a);
-    else if (unpaired.ok) fillProfileFromFlat(out, unpaired.a);
-    out.hasProfile = true;
-    return out;
-  }
-  MsaRows out;
-  // AF3's pairing rule (msa-features.js): no paired MSA without it; with it each chain's unpaired rows that repeat its
-  // query or a paired row go. Protenix's / OpenDDE's unpaired MSA carries their paired rows by design and is left as is
-  Parsed pairedRows = pairing == 0 && !protenixUnpairedMsa ? Parsed{} : std::move(paired);
-  // (an alignment of the query alone gives applyProtenixMsa nothing to rebuild, so its second copy of the query goes here)
-  const bool queryOnly = unpaired.ok && unpaired.a.depth == 1 && (!pairedRows.ok || pairedRows.a.depth <= 1);
-  const bool resolved = pairing == 1 && unpaired.ok && (!protenixUnpairedMsa || queryOnly);
-
-  // Encode unpaired and paired buffers in place (zero extra 15 MB copy/alloc!).
-  if (unpaired.ok) detail::encodeFlatInPlace(unpaired.a, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
-  if (pairedRows.ok) detail::encodeFlatInPlace(pairedRows.a, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
-
-  std::vector<int> pairedOrder;
-  if (pairedRows.ok) {
-    if (resolved) {
-      struct Range { int chain, from, to; };
-      std::vector<Range> ranges;
-      for (int c = 0; c < pairedRows.a.length; ++c) {
-        int chain = chainOfColumn ? (*chainOfColumn)[c] : 0;
-        if (ranges.empty() || ranges.back().chain != chain) ranges.push_back({chain, c, c});
-        ranges.back().to = c + 1;
-      }
-      std::vector<std::pair<int, int>> order;   // (row, hits)
-      order.reserve((size_t)pairedRows.a.depth);
-      for (int row = 1; row < pairedRows.a.depth; ++row) {
-        int k = 0;
-        const int8_t* s = pairedRows.a.rowCodes(row);
-        for (auto& r : ranges) {
-          if (!detail::allGapsCode21(s + r.from, (size_t)(r.to - r.from))) ++k;
-        }
-        if (k >= 2) order.push_back({row, k});
-      }
-      std::stable_sort(order.begin(), order.end(), [](auto& a, auto& b) { return a.second > b.second; });
-      pairedOrder.reserve(order.size() + 1);
-      pairedOrder.push_back(0);
-      for (auto& o : order) pairedOrder.push_back(o.first);
-    } else {
-      pairedOrder.resize((size_t)pairedRows.a.depth);
-      for (int i = 0; i < pairedRows.a.depth; ++i) pairedOrder[(size_t)i] = i;
-    }
-  }
-
-  std::vector<std::pair<int, int>> dedupRanges;  // (from, to)
-  std::vector<std::vector<int>> dedupLists;
-  int dedupDepth = unpaired.ok ? unpaired.a.depth : 0;
-  if (resolved) {
-    // (against the paired block as AF3 keeps it: create_paired_features' all_rows[:max_paired_sequences], the query
-    // included - 9yrb's paired alignment runs past 8,192 rows, and a sequence only beyond the cap stays unpaired there)
-    const bool fromJob = columnKinds != nullptr;      // (only a job's alignments name their columns' kinds)
-    const int L = unpaired.a.length;
-    struct Range { int chain, from, to; };
-    std::vector<Range> ranges;
-    for (int c = 0; c < L; ++c) {
-      int chain = chainOfColumn ? (*chainOfColumn)[c] : 0;
-      if (ranges.empty() || ranges.back().chain != chain) ranges.push_back({chain, c, c});
-      ranges.back().to = c + 1;
-    }
-    const int pDepth = pairedRows.ok ? std::min((int)pairedOrder.size(), 16384 / 2) : 0;
-    dedupRanges.resize(ranges.size());
-    dedupLists.resize(ranges.size());
-    for (size_t k = 0; k < ranges.size(); ++k) dedupRanges[k] = {ranges[k].from, ranges[k].to};
-    const int8_t* uBase = (const int8_t*)unpaired.a.seq.data();
-    const int8_t* pBase = pairedRows.ok ? (const int8_t*)pairedRows.a.seq.data() : nullptr;
-    const size_t nRanges = ranges.size();
-    const int uDepth = unpaired.a.depth;
-    if ((size_t)uDepth * (size_t)L >= (size_t)512 * 1024 && uDepth >= 256) {
-      // Pre-hash unpaired rows in parallel across all cores per chain (full multi-core utilization even for 1..2 chains).
-      for (size_t k = 0; k < nRanges; ++k) {
-        const int from = ranges[k].from, w = ranges[k].to - from;
-        detail::FixedSliceSet seen;
-        seen.init((size_t)pDepth + 1, (const char*)uBase, (size_t)L,
-                  (const char*)pBase, (size_t)L, (size_t)from, (size_t)w);
-        seen.insert(1, 0);
-        if (pDepth >= 256) {
-          std::vector<uint64_t> pHashes((size_t)pDepth);
-          detail::parallelFor((size_t)pDepth, 256, [&](size_t lo, size_t hi, size_t) {
-            for (size_t i = lo; i < hi; ++i) {
-              pHashes[i] = detail::hashBytes(pBase + (size_t)pairedOrder[i] * (size_t)L + (size_t)from, (size_t)w);
-            }
-          });
-          for (int i = 0; i < pDepth; ++i) {
-            if (i + 16 < pDepth) seen.prefetchSlot(pHashes[(size_t)(i + 16)]);
-            seen.insertWithHash(2, pairedOrder[(size_t)i], pHashes[(size_t)i]);
-          }
-        } else {
-          for (int i = 0; i < pDepth; ++i) seen.insert(2, pairedOrder[(size_t)i]);
-        }
-        const size_t nCheck = (size_t)std::max(0, uDepth - 1);
-        std::vector<uint8_t> keep(nCheck, 0);
-        detail::parallelFor(nCheck, 256, [&](size_t lo, size_t hi, size_t) {
-          for (size_t idx = lo; idx < hi; ++idx) {
-            const int row = (int)idx + 1;
-            const int8_t* rp = uBase + (size_t)row * (size_t)L + (size_t)from;
-            if (!fromJob && detail::allGapsCode21(rp, (size_t)w)) continue;
-            if (seen.contains((const char*)rp)) continue;
-            keep[idx] = 1;
-          }
-        });
-        std::vector<int> rows;
-        rows.reserve(nCheck);
-        for (size_t idx = 0; idx < nCheck; ++idx) if (keep[idx]) rows.push_back((int)idx + 1);
-        while (!rows.empty() && detail::allGapsCode21(uBase + (size_t)rows.back() * (size_t)L + (size_t)from, (size_t)w))
-          rows.pop_back();
-        dedupLists[k] = std::move(rows);
-      }
-    } else {
-      for (size_t k = 0; k < nRanges; ++k) {
-        const int from = ranges[k].from, w = ranges[k].to - from;
-        detail::FixedSliceSet seen;
-        seen.init((size_t)pDepth + 1, (const char*)uBase, (size_t)L,
-                  (const char*)pBase, (size_t)L, (size_t)from, (size_t)w);
-        seen.insert(1, 0);
-        for (int i = 0; i < pDepth; ++i) seen.insert(2, pairedOrder[(size_t)i]);
-        std::vector<int> rows;
-        rows.reserve((size_t)std::max(0, uDepth - 1));
-        for (int row = 1; row < uDepth; ++row) {
-          const int8_t* rp = uBase + (size_t)row * (size_t)L + (size_t)from;
-          if (!fromJob && detail::allGapsCode21(rp, (size_t)w)) continue;
-          if (seen.contains((const char*)rp)) continue;
-          rows.push_back(row);
-        }
-        while (!rows.empty() && detail::allGapsCode21(uBase + (size_t)rows.back() * (size_t)L + (size_t)from, (size_t)w))
-          rows.pop_back();
-        dedupLists[k] = std::move(rows);
-      }
-    }
-    dedupDepth = 0;
-    for (const auto& rows : dedupLists) dedupDepth = std::max(dedupDepth, (int)rows.size());
-  }
-
-  // (msa-features.js: the rows are AF3's whole 16384-row MSA - features.py's crop, paired to half - and the trunk
-  // draws num_msa of them afresh every pass, shared/af3/msa-draw.js and msa_draw.h)
-  // (on a complex the paired block holds the query once: the paired A3M's own first row carries no species - msa-features.js)
-  const int pairedCount = pairedRows.ok ? (int)pairedOrder.size() : 0;
-  const int pairedFrom = resolved && pairedRows.ok ? 1 : 0;
-  int pairedBlock = !pairedRows.ok ? 1 : pairedCount + 1 - pairedFrom;
-  const int msaSize = 16384;
-  int pairedPool = !pairedRows.ok ? 0
-                   : pairedFrom + std::min(pairedCount - pairedFrom, std::min(pairedBlock, msaSize / 2) - 1);
-  int unpairedPool = !unpaired.ok ? 0 : std::min(dedupDepth, msaSize - std::min(pairedBlock, msaSize / 2));
-  int unpairedStart = resolved || !pairedRows.ok ? 0 : 1;
-  const int nOutPaired = std::max(0, pairedPool - pairedFrom);
-  const int nOutUnpaired = std::max(0, unpairedPool - unpairedStart);
-  const size_t estMsa = (size_t)nOutPaired + (size_t)nOutUnpaired;
-  const int unpairedFrom = nOutPaired + 1;
-
-  // Fill profile from the pre-dedup unpaired block (or separate profile block) before dedupe mutates unpaired.a,
-  // avoiding a full deep copy of `unpaired`.
-  // Fill profile (from pre-dedup unpaired or separate profile block) and scatter paired/unpaired MSA rows in one barrier.
-  const bool profFromBlock = profileBlock.ok;
-  const bool profFromUnp = !profFromBlock && unpaired.ok;
-  const int nProf = profFromBlock ? profileBlock.a.depth : (profFromUnp ? unpaired.a.depth : 0);
-  const int profL = profFromBlock ? profileBlock.a.length : (profFromUnp ? unpaired.a.length : 0);
-  const bool profHasOv = profFromBlock ? profileBlock.a.hasOverflow() : (profFromUnp ? unpaired.a.hasOverflow() : false);
-  out.profileMsa.resize((size_t)nProf);
-  out.profileDeletionMatrix.resize((size_t)nProf);
-  out.msa.resize(estMsa);
-  out.deletionMatrix.resize(estMsa);
-
-  // (a deletion count is AF3's int8, clipped at 127 - msa-features.js; the profile's rows keep the true count)
-  const size_t totalWorkRows = (size_t)nProf + (size_t)nOutPaired + (size_t)nOutUnpaired;
-  const size_t pEnd = (size_t)nProf;
-  const size_t pairEnd = pEnd + (size_t)nOutPaired;
-  const size_t nDedupRanges = dedupRanges.size();
-  const int pL = pairedRows.ok ? pairedRows.a.length : 0;
-  const int uL = unpaired.ok ? unpaired.a.length : 0;
-  auto fusedFill = [&](size_t lo, size_t hi, size_t) {
-    // 1. Profile rows [0, pEnd)
-    const size_t pLo = lo, pHi = std::min(hi, pEnd);
-    for (size_t r = pLo; r < pHi; ++r) {
-      std::vector<int> codes((size_t)profL);
-      std::vector<float> del((size_t)profL);
-      if (profFromBlock) {
-        const char* s = (const char*)profileBlock.a.seq.data() + r * (size_t)profL;
-        if (!ckPtr) {
-          for (int c = 0; c < profL; ++c) codes[c] = (int)PROT_LUT[(unsigned char)s[c]];
-        } else {
-          for (int c = 0; c < profL; ++c) codes[c] = (int)codeOfChar((unsigned char)s[c], c);
-        }
-        detail::writeDelFloatRow(profileBlock.a.del8.data() + r * (size_t)profL, r * (size_t)profL, profL,
-                                 profileBlock.a.delOverflow, profHasOv, del.data());
-      } else {
-        detail::writeCodesIntRow(unpaired.a.rowCodes((int)r), profL, codes.data());
-        detail::writeDelFloatRow(unpaired.a.del8.data() + r * (size_t)profL, r * (size_t)profL, profL,
-                                 unpaired.a.delOverflow, profHasOv, del.data());
-      }
-      out.profileMsa[r] = std::move(codes);
-      out.profileDeletionMatrix[r] = std::move(del);
-    }
-    // 2. Paired MSA rows [pEnd, pairEnd)
-    const size_t prLo = std::max(lo, pEnd), prHi = std::min(hi, pairEnd);
-    for (size_t idx = prLo; idx < prHi; ++idx) {
-      const size_t i = idx - pEnd;
-      const int srcRow = pairedOrder[(size_t)pairedFrom + i];
-      std::vector<int8_t> codes((size_t)pL);
-      std::vector<uint8_t> del((size_t)pL);
-      std::memcpy(codes.data(), pairedRows.a.rowCodes(srcRow), (size_t)pL);
-      detail::writeDelClippedRow(pairedRows.a.rowDel(srcRow), pL, 127, del.data());
-      out.msa[i] = std::move(codes);
-      out.deletionMatrix[i] = std::move(del);
-    }
-    // 3. Unpaired MSA rows [pairEnd, totalWorkRows)
-    const size_t uLo = std::max(lo, pairEnd), uHi = hi;
-    if (resolved) {
-      for (size_t idx = uLo; idx < uHi; ++idx) {
-        const size_t i = idx - pairEnd;
-        const int row = unpairedStart + (int)i;
-        std::vector<int8_t> codes((size_t)uL, (int8_t)21);
-        std::vector<uint8_t> del((size_t)uL, 0);
-        for (size_t k = 0; k < nDedupRanges; ++k) {
-          if (row < (int)dedupLists[k].size()) {
-            const int srcRow = dedupLists[k][row];
-            const int from = dedupRanges[k].first, w = dedupRanges[k].second - from;
-            std::memcpy(codes.data() + from, unpaired.a.rowCodes(srcRow) + from, (size_t)w);
-            detail::writeDelClippedRow(unpaired.a.rowDel(srcRow) + from, w, 127, del.data() + from);
-          }
-        }
-        out.msa[(size_t)nOutPaired + i] = std::move(codes);
-        out.deletionMatrix[(size_t)nOutPaired + i] = std::move(del);
-      }
-    } else {
-      for (size_t idx = uLo; idx < uHi; ++idx) {
-        const size_t i = idx - pairEnd;
-        const int srcRow = unpairedStart + (int)i;
-        std::vector<int8_t> codes((size_t)uL);
-        std::vector<uint8_t> del((size_t)uL);
-        std::memcpy(codes.data(), unpaired.a.rowCodes(srcRow), (size_t)uL);
-        detail::writeDelClippedRow(unpaired.a.rowDel(srcRow), uL, 127, del.data());
-        out.msa[(size_t)nOutPaired + i] = std::move(codes);
-        out.deletionMatrix[(size_t)nOutPaired + i] = std::move(del);
-      }
-    }
-  };
-  const int maxL = std::max({profL, pL, uL});
-  if (totalWorkRows * (size_t)std::max(1, maxL) >= (size_t)512 * 1024)
-    detail::parallelFor(totalWorkRows, 256, fusedFill);
-  else
-    fusedFill(0, totalWorkRows, 0);
-  out.hasProfile = true;
-  out.unpairedFrom = nOutUnpaired == 0 ? 0 : unpairedFrom;
-  return out;
-}
 
 // Core flat MSA assembly taking already-parsed FlatA3m blocks (used by both af3MsaFromA3mFlat and direct per-chain exportAf3 path).
 inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pairedA,
@@ -4858,7 +4405,7 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
   return out;
 }
 
-// Flat zero-intermediate twin of af3MsaFromA3m: identical logic, exact bit-for-bit codes and deletions, stored in
+// Canonical flat AF3/OpenBind-0/Protenix/RF3/IF2/HelixFold3 MSA assembly: stores exact codes and deletions in
 // 4 contiguous arrays (int8 msa, uint8 del, int8 profileMsa, uint8 profileDel8 + sparse overflow) instead of 40k+ vectors.
 inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vector<std::string>* columnKinds,
                                      int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
@@ -4873,6 +4420,9 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
       p.a = detail::flatOf(parseA3m(text, columnKinds != nullptr));
     if (columnKinds && p.a.length != (int)columnKinds->size())
       throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
+    if (chainOfColumn && (int)chainOfColumn->size() < p.a.length)
+      throw std::runtime_error("the alignment has " + std::to_string(p.a.length) + " columns and the chains " +
+                               std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
     if (expectedQuery && p.a.length != (int)expectedQuery->size())
       throw std::runtime_error("MSA query has wrong aligned length");
     p.ok = true;
@@ -4891,6 +4441,77 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
                                  profileBlock.ok, std::move(profileBlock.a), columnKinds,
                                  mainMsaCap, chainOfColumn, protenixUnpairedMsa, rf3ProfileMsa, if2ProfileMsa,
                                  pairing, expectedQuery, mainMsaKeepRepeats, dedupeUnpaired);
+}
+
+// Unpack contiguous FlatMsaRows into row-of-vectors MsaRows with bit-exact codes, deletions, and sparse >255 profile overflow.
+inline MsaRows unpackFlatMsaRows(const FlatMsaRows& flat) {
+  if (flat.rows < 0 || flat.width < 0 || flat.profileRows < 0 || flat.profileWidth < 0)
+    throw std::runtime_error("FlatMsaRows has negative dimensions");
+  const size_t nRows = (size_t)flat.rows;
+  const size_t W = (size_t)flat.width;
+  const size_t nProf = (size_t)flat.profileRows;
+  const size_t profW = (size_t)flat.profileWidth;
+  if (nRows > 0 && W > 0 && (W > flat.msa.size() / nRows || W > flat.deletionMatrix.size() / nRows))
+    throw std::runtime_error("FlatMsaRows MSA buffer truncated");
+  if (nProf > 0 && profW > 0 && (profW > flat.profileMsa.size() / nProf || profW > flat.profileDel8.size() / nProf))
+    throw std::runtime_error("FlatMsaRows profile buffer truncated");
+  const size_t msaCells = (nRows > 0 && W > 0) ? nRows * W : 0;
+  const size_t totalProfCells = (nProf > 0 && profW > 0) ? nProf * profW : 0;
+  for (const auto& kv : flat.profileDelOverflow) {
+    if (kv.first >= totalProfCells)
+      throw std::runtime_error("FlatMsaRows profileDelOverflow index out of bounds");
+  }
+  MsaRows out;
+  out.hasProfile = flat.hasProfile;
+  out.unpairedFrom = flat.unpairedFrom;
+  out.msa.resize(nRows);
+  out.deletionMatrix.resize(nRows);
+  out.profileMsa.resize(nProf);
+  out.profileDeletionMatrix.resize(nProf);
+  const size_t totalWork = nRows + nProf;
+  auto unpackRange = [&](size_t lo, size_t hi, size_t) {
+    const size_t mHi = std::min(hi, nRows);
+    for (size_t r = lo; r < mHi; ++r) {
+      if (W > 0) {
+        const int8_t* srcM = flat.msa.data() + r * W;
+        const uint8_t* srcD = flat.deletionMatrix.data() + r * W;
+        out.msa[r].assign(srcM, srcM + W);
+        out.deletionMatrix[r].assign(srcD, srcD + W);
+      }
+    }
+    const size_t pLo = std::max(lo, nRows);
+    for (size_t idx = pLo; idx < hi; ++idx) {
+      const size_t r = idx - nRows;
+      if (profW > 0) {
+        std::vector<int> codes(profW);
+        std::vector<float> del(profW);
+        detail::writeCodesIntRow(flat.profileMsa.data() + r * profW, flat.profileWidth, codes.data());
+        detail::writeU8FloatRow(flat.profileDel8.data() + r * profW, flat.profileWidth, del.data());
+        out.profileMsa[r] = std::move(codes);
+        out.profileDeletionMatrix[r] = std::move(del);
+      }
+    }
+  };
+  constexpr size_t kParThresh = (size_t)512 * 1024;
+  if (totalWork > 0 && (msaCells >= kParThresh || totalProfCells >= kParThresh - msaCells))
+    detail::parallelFor(totalWork, 256, unpackRange);
+  else
+    unpackRange(0, totalWork, 0);
+  for (const auto& kv : flat.profileDelOverflow) {
+    out.profileDeletionMatrix[kv.first / profW][kv.first % profW] = (float)kv.second;
+  }
+  return out;
+}
+
+// Row-of-vectors compatibility wrapper over canonical af3MsaFromA3mFlat.
+inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::string>* columnKinds,
+                             int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
+                             bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
+                             int pairing = -1, const std::string* expectedQuery = nullptr,   // (pairing: AF3's need_msa_pairing)
+                             bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false) {
+  return unpackFlatMsaRows(af3MsaFromA3mFlat(alignment, columnKinds, mainMsaCap, chainOfColumn,
+                                             protenixUnpairedMsa, rf3ProfileMsa, if2ProfileMsa,
+                                             pairing, expectedQuery, mainMsaKeepRepeats, dedupeUnpaired));
 }
 
 }  // namespace lf
