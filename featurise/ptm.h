@@ -18,16 +18,13 @@
 #include <utility>
 #include <vector>
 
-#if defined(__CUDACC__) || !defined(__x86_64__)
+#include "simd_detect.h"
+
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_PTM_X86_AVX2
 #define LF_PTM_X86_AVX2 0
 #elif !defined(LF_PTM_X86_AVX2)
-#if defined(__x86_64__) && \
-    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_PTM_X86_AVX2 1
-#else
-#define LF_PTM_X86_AVX2 0
-#endif
 #endif
 #if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -55,15 +52,7 @@ inline std::vector<ChainSpan> chainSpans(const int* of, int n, int nc, const int
 }
 
 #if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
-inline bool hasAvx2() noexcept {
-  static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return yes;
-}
+inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 // Accumulate 8 rows over one contiguous span [0, len) in exact left-to-right IEEE-754 double order per row.
 __attribute__((target("avx2")))

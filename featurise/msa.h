@@ -33,16 +33,12 @@
 #define LF_MSA_SSE2 0
 #endif
 #endif
-#if defined(__CUDACC__)
+#include "simd_detect.h"
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_MSA_X86_AVX2
 #define LF_MSA_X86_AVX2 0
 #elif !defined(LF_MSA_X86_AVX2)
-#if defined(__x86_64__) && \
-    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_MSA_X86_AVX2 1
-#else
-#define LF_MSA_X86_AVX2 0
-#endif
 #endif
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -62,15 +58,7 @@ namespace lf {
 
 namespace detail {
 #if LF_MSA_X86_AVX2
-inline bool msaHasAvx2() noexcept {
-  static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return yes;
-}
+inline bool msaHasAvx2() noexcept { return hasAvx2(); }
 #endif
 
 inline int ctz32(uint32_t mask) noexcept {
@@ -102,35 +90,6 @@ inline int popcnt32(uint32_t mask) noexcept {
   return (int)((((mask + (mask >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
 #endif
 }
-
-inline constexpr std::array<uint64_t, 256> makeCompact8Lut() noexcept {
-  std::array<uint64_t, 256> t{};
-  for (int m = 0; m < 256; ++m) {
-    uint64_t word = 0x8080808080808080ULL;
-    int out = 0;
-    for (int b = 0; b < 8; ++b) {
-      if ((m >> b) & 1) {
-        word = (word & ~(0xFFULL << (out * 8))) | ((uint64_t)b << (out * 8));
-        ++out;
-      }
-    }
-    t[(size_t)m] = word;
-  }
-  return t;
-}
-
-inline constexpr std::array<uint8_t, 256> makePopcnt8Lut() noexcept {
-  std::array<uint8_t, 256> t{};
-  for (int m = 0; m < 256; ++m) {
-    uint8_t c = 0;
-    for (int b = 0; b < 8; ++b) c += (uint8_t)((m >> b) & 1);
-    t[(size_t)m] = c;
-  }
-  return t;
-}
-
-inline constexpr auto COMPACT8_LUT = makeCompact8Lut();
-inline constexpr auto POPCNT8_LUT = makePopcnt8Lut();
 
 inline constexpr std::array<uint8_t, 256> makeRawScanLut(bool anyLetter) noexcept {
   std::array<uint8_t, 256> t{};

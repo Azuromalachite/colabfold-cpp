@@ -11,16 +11,13 @@
 #include <string>
 #include <vector>
 
-#if defined(__CUDACC__)
+#include "simd_detect.h"
+
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_MSA_DRAW_X86_AVX2
 #define LF_MSA_DRAW_X86_AVX2 0
 #elif !defined(LF_MSA_DRAW_X86_AVX2)
-#if defined(__x86_64__) && \
-    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_MSA_DRAW_X86_AVX2 1
-#else
-#define LF_MSA_DRAW_X86_AVX2 0
-#endif
 #endif
 #if LF_MSA_DRAW_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -149,15 +146,7 @@ inline int msaChainIndex(const int* asymId, size_t n, std::vector<int>& chainOf)
 namespace msa_draw_detail {
 
 #if LF_MSA_DRAW_X86_AVX2
-inline bool hasAvx2() {
-  static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return yes;
-}
+inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline bool packedSpanHasResidueAvx2(const int32_t* p, size_t len) {

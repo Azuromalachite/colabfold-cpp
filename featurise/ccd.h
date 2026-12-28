@@ -37,12 +37,13 @@
 #endif
 #include <vector>
 
-#ifndef LF_CCD_AVX2
-#  if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
-#    define LF_CCD_AVX2 1
-#  else
-#    define LF_CCD_AVX2 0
-#  endif
+#include "simd_detect.h"
+
+#if !LF_SIMD_X86_AVX2_CAPABLE
+#  undef LF_CCD_AVX2
+#  define LF_CCD_AVX2 0
+#elif !defined(LF_CCD_AVX2)
+#  define LF_CCD_AVX2 1
 #endif
 #ifndef LF_CCD_NEON
 #  if !defined(__CUDACC__) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && \
@@ -1566,13 +1567,9 @@ struct CcdBlockIndex {
 
 namespace detail {
 
-inline bool ccdHasAvx2() {
+inline bool ccdHasAvx2() noexcept {
 #if LF_CCD_AVX2
-  static const bool supported = []() {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return supported;
+  return hasAvx2();
 #else
   return false;
 #endif

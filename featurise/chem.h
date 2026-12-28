@@ -36,16 +36,12 @@
 #define LF_CHEM_SSE2 0
 #endif
 #endif
-#if defined(__CUDACC__)
+#include "simd_detect.h"
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_CHEM_X86_AVX2
 #define LF_CHEM_X86_AVX2 0
 #elif !defined(LF_CHEM_X86_AVX2)
-#if defined(__x86_64__) && \
-    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_CHEM_X86_AVX2 1
-#else
-#define LF_CHEM_X86_AVX2 0
-#endif
 #endif
 #if LF_CHEM_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -1691,15 +1687,7 @@ inline double hypotPreMax(const double* v, int n, double maxVal, bool hasNan) {
 }
 
 #if LF_CHEM_X86_AVX2
-inline bool chemHasAvx2() noexcept {
-  static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return yes;
-}
+inline bool chemHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 #define LF_CHEM_AVX2_FN inline __attribute__((target("avx2"), noinline))
 #define LF_CHEM_AVX2_INLINE __attribute__((always_inline, target("avx2"))) inline
 #endif

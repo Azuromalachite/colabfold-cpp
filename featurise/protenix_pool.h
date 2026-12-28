@@ -41,16 +41,12 @@
 #define LF_PROTENIX_SIMD 0
 #endif
 #endif
-#if defined(__CUDACC__)
+#include "simd_detect.h"
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_PROTENIX_X86_AVX2
 #define LF_PROTENIX_X86_AVX2 0
 #elif !defined(LF_PROTENIX_X86_AVX2)
-#if defined(__x86_64__) && \
-    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_PROTENIX_X86_AVX2 1
-#else
-#define LF_PROTENIX_X86_AVX2 0
-#endif
 #endif
 #if LF_PROTENIX_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -496,15 +492,7 @@ inline int pxCountCols(std::string_view sv, const std::array<int8_t, 256>& fused
 }
 
 #if LF_PROTENIX_X86_AVX2
-inline bool pxHasAvx2() noexcept {
-  static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return yes;
-}
+inline bool pxHasAvx2() noexcept { return hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void pxFeaturizeProtRunAvx2(const char* p, size_t n, int cols, size_t& i, int& col,

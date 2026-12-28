@@ -41,16 +41,13 @@
 #include "nucleo_templates.h"
 #include "annotated_policy.h"
 #include "chai_cyclic.h"
+#include "simd_detect.h"
 
-#if defined(__CUDACC__)
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_AF3_EXPORT_X86_AVX2
 #define LF_AF3_EXPORT_X86_AVX2 0
 #elif !defined(LF_AF3_EXPORT_X86_AVX2)
-#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_AF3_EXPORT_X86_AVX2 1
-#else
-#define LF_AF3_EXPORT_X86_AVX2 0
-#endif
 #endif
 #if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -61,19 +58,7 @@ namespace lf {
 namespace af3_export_detail {
 
 #if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
-inline bool hasAvx2() noexcept {
-  static const bool supported = [] {
-#if defined(__AVX2__)
-    return true;
-#else
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-#endif
-  }();
-  return supported;
-}
+inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void streamFillEmptyPairs0Avx2(int* ip, float* vp, size_t lo, size_t hi) noexcept {

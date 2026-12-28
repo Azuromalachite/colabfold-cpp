@@ -10,15 +10,13 @@
 #include <string>
 #include <vector>
 
-#if defined(__CUDACC__)
+#include "simd_detect.h"
+
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_AF3_EXTRAS_X86_AVX2
 #define LF_AF3_EXTRAS_X86_AVX2 0
 #elif !defined(LF_AF3_EXTRAS_X86_AVX2)
-#if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_AF3_EXTRAS_X86_AVX2 1
-#else
-#define LF_AF3_EXTRAS_X86_AVX2 0
-#endif
 #endif
 #if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -32,15 +30,7 @@ namespace lf {
 
 namespace extras_detail {
 #if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
-inline bool extrasHasAvx2() noexcept {
-  static const bool yes = [] {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return yes;
-}
+inline bool extrasHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void streamCopyIntsAvx2(int* dst, const int* src, size_t cnt) noexcept {
