@@ -16,6 +16,9 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
+#include <variant>
 #include <vector>
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -47,38 +50,13 @@ struct RawWords {
   static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(uint32_t) == 4,
                 "RawWords requires 32-bit int, float, and uint32_t");
   static constexpr size_t ALIGN = 64;
-  enum class AllocKind : uint8_t { New = 0, Calloc = 1, Mmap = 2 };
-  void* ptr = nullptr;
-  size_t count = 0;
-  AllocKind allocKind = AllocKind::New;
 
-  RawWords() noexcept = default;
-  explicit RawWords(size_t n) { allocate(n); }
-  ~RawWords() noexcept { reset(); }
-  RawWords(RawWords&& o) noexcept : ptr(o.ptr), count(o.count), allocKind(o.allocKind) {
-    o.ptr = nullptr; o.count = 0; o.allocKind = AllocKind::New;
-  }
-  RawWords& operator=(RawWords&& o) noexcept {
-    if (this != &o) {
-      reset();
-      ptr = o.ptr; count = o.count; allocKind = o.allocKind;
-      o.ptr = nullptr; o.count = 0; o.allocKind = AllocKind::New;
-    }
-    return *this;
-  }
-  RawWords(const RawWords& o) {
-    if (o.count) {
-      allocate(o.count);
-      std::memcpy(ptr, o.ptr, o.count * 4);
-    }
-  }
-  RawWords& operator=(const RawWords& o) {
-    if (this != &o) {
-      RawWords tmp(o);
-      *this = std::move(tmp);
-    }
-    return *this;
-  }
+ private:
+  enum class AllocKind : uint8_t { New = 0, Calloc = 1, Mmap = 2 };
+  void* ptr_ = nullptr;
+  size_t count_ = 0;
+  AllocKind allocKind_ = AllocKind::New;
+
   bool tryMmapHuge(size_t n) noexcept {
 #if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 #if defined(__has_feature)
@@ -87,19 +65,41 @@ struct RawWords {
     return false;
 #endif
 #endif
+    if (n > std::numeric_limits<size_t>::max() / 4) return false;
     const size_t rawBytes = n * 4;
     if (rawBytes < (size_t)2 * 1024 * 1024) return false;
     void* p = ::mmap(nullptr, rawBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     (void)::madvise(p, rawBytes, MADV_HUGEPAGE);
-    ptr = p;
-    count = n;
-    allocKind = AllocKind::Mmap;
+    ptr_ = p; count_ = n; allocKind_ = AllocKind::Mmap;
     return true;
 #else
     (void)n;
     return false;
 #endif
+  }
+
+ public:
+  RawWords() noexcept = default;
+  explicit RawWords(size_t n) { allocate(n); }
+  ~RawWords() noexcept { reset(); }
+  RawWords(RawWords&& o) noexcept : ptr_(o.ptr_), count_(o.count_), allocKind_(o.allocKind_) {
+    o.ptr_ = nullptr; o.count_ = 0; o.allocKind_ = AllocKind::New;
+  }
+  RawWords& operator=(RawWords&& o) noexcept {
+    if (this != &o) {
+      reset();
+      ptr_ = o.ptr_; count_ = o.count_; allocKind_ = o.allocKind_;
+      o.ptr_ = nullptr; o.count_ = 0; o.allocKind_ = AllocKind::New;
+    }
+    return *this;
+  }
+  RawWords(const RawWords& o) {
+    if (o.count_) { allocate(o.count_); std::memcpy(ptr_, o.ptr_, o.count_ * 4); }
+  }
+  RawWords& operator=(const RawWords& o) {
+    if (this != &o) { RawWords tmp(o); *this = std::move(tmp); }
+    return *this;
   }
   void allocate(size_t n) {
     reset();
@@ -109,12 +109,11 @@ struct RawWords {
     const size_t rawBytes = n * 4;
 #if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
     const size_t allocBytes = (rawBytes + (ALIGN - 1)) & ~(ALIGN - 1);
-    ptr = ::operator new(allocBytes, std::align_val_t{ALIGN});
+    ptr_ = ::operator new(allocBytes, std::align_val_t{ALIGN});
 #else
-    ptr = ::operator new(rawBytes);
+    ptr_ = ::operator new(rawBytes);
 #endif
-    count = n;
-    allocKind = AllocKind::New;
+    count_ = n; allocKind_ = AllocKind::New;
   }
   // Zero-initialized 4-byte word buffer (mmap+MADV_HUGEPAGE for >= 2 MB on Linux, calloc otherwise).
   void allocateZeroed(size_t n) {
@@ -122,121 +121,176 @@ struct RawWords {
     if (n == 0) return;
     if (n > std::numeric_limits<size_t>::max() / 4) throw std::bad_alloc();
     if (tryMmapHuge(n)) return;
-    ptr = std::calloc(n, 4);
-    if (!ptr) throw std::bad_alloc();
-    count = n;
-    allocKind = AllocKind::Calloc;
+    ptr_ = std::calloc(n, 4);
+    if (!ptr_) throw std::bad_alloc();
+    count_ = n; allocKind_ = AllocKind::Calloc;
   }
-  static RawWords zeroed(size_t n) {
-    RawWords r;
-    r.allocateZeroed(n);
-    return r;
-  }
+  static RawWords zeroed(size_t n) { RawWords r; r.allocateZeroed(n); return r; }
   void reset() noexcept {
-    if (ptr) {
-      if (allocKind == AllocKind::Mmap) {
+    if (ptr_) {
+      if (allocKind_ == AllocKind::Mmap) {
 #if defined(__linux__)
-        (void)::munmap(ptr, count * 4);
+        (void)::munmap(ptr_, count_ * 4);
 #endif
-      } else if (allocKind == AllocKind::Calloc) {
-        std::free(ptr);
+      } else if (allocKind_ == AllocKind::Calloc) {
+        std::free(ptr_);
       } else {
 #if defined(__cpp_aligned_new) && __cpp_aligned_new >= 201606L
-        ::operator delete(ptr, std::align_val_t{ALIGN});
+        ::operator delete(ptr_, std::align_val_t{ALIGN});
 #else
-        ::operator delete(ptr);
+        ::operator delete(ptr_);
 #endif
       }
-      ptr = nullptr;
+      ptr_ = nullptr;
     }
-    count = 0;
-    allocKind = AllocKind::New;
+    count_ = 0; allocKind_ = AllocKind::New;
   }
-  void* data() noexcept { return ptr; }
-  const void* data() const noexcept { return ptr; }
-  int* asInt() noexcept { return static_cast<int*>(ptr); }
-  const int* asInt() const noexcept { return static_cast<const int*>(ptr); }
-  float* asFloat() noexcept { return static_cast<float*>(ptr); }
-  const float* asFloat() const noexcept { return static_cast<const float*>(ptr); }
-  uint32_t* asU32() noexcept { return static_cast<uint32_t*>(ptr); }
-  const uint32_t* asU32() const noexcept { return static_cast<const uint32_t*>(ptr); }
-  size_t size() const noexcept { return count; }
-  bool empty() const noexcept { return count == 0; }
-  bool aligned32() const noexcept { return ptr != nullptr && (reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u; }
+  void* data() noexcept { return ptr_; }
+  const void* data() const noexcept { return ptr_; }
+  int* asInt() noexcept { return static_cast<int*>(ptr_); }
+  const int* asInt() const noexcept { return static_cast<const int*>(ptr_); }
+  float* asFloat() noexcept { return static_cast<float*>(ptr_); }
+  const float* asFloat() const noexcept { return static_cast<const float*>(ptr_); }
+  uint32_t* asU32() noexcept { return static_cast<uint32_t*>(ptr_); }
+  const uint32_t* asU32() const noexcept { return static_cast<const uint32_t*>(ptr_); }
+  size_t size() const noexcept { return count_; }
+  bool empty() const noexcept { return count_ == 0; }
+  bool aligned32() const noexcept { return ptr_ != nullptr && (reinterpret_cast<uintptr_t>(ptr_) & 31u) == 0u; }
 };
 
+namespace entries_detail {
+
+struct FileGuard {
+  FILE* f_ = nullptr;
+  explicit FileGuard(FILE* f) noexcept : f_(f) {}
+  FileGuard(const FileGuard&) = delete;
+  FileGuard& operator=(const FileGuard&) = delete;
+  ~FileGuard() noexcept { if (f_) { const int saved = errno; std::fclose(f_); errno = saved; } }
+  FILE* get() const noexcept { return f_; }
+  explicit operator bool() const noexcept { return f_ != nullptr; }
+  int close() noexcept { FILE* f = f_; f_ = nullptr; return f ? std::fclose(f) : 0; }
+};
+
+}  // namespace entries_detail
+
 struct Entries {
-  // (words, or a float32 / int32 vector handed over whole - an exporter's large arrays moved in, not copied: AF2's four
-  // passes at 5,120 extra rows were 289 MB copied, 0.24 s of a 394-residue featurisation)
-  struct E { char kind; std::string name; std::string value; std::vector<uint32_t> words; std::vector<float> f = {}; std::vector<int> n = {}; RawWords raw = {};
-             const void* data() const { return !raw.empty() ? raw.data() : !f.empty() ? (const void*)f.data() : !n.empty() ? (const void*)n.data() : (const void*)words.data(); }
-             size_t size() const { return !raw.empty() ? raw.size() : !f.empty() ? f.size() : !n.empty() ? n.size() : words.size(); } };
+  // Backing tensor storage is encapsulated inside a single std::variant so callers cannot read an inactive
+  // buffer when an exporter moves a vector vs RawWords; large float32/int32 arrays move in without copying.
+  struct E {
+    char kind;
+    std::string name;
+    std::string value;
+
+   private:
+    friend struct Entries;
+    using Payload = std::variant<std::monostate, std::vector<float>, std::vector<int>, RawWords>;
+    Payload payload_;
+
+    E(char k, std::string nm, std::string val, Payload p = {}) noexcept
+        : kind(k), name(std::move(nm)), value(std::move(val)), payload_(std::move(p)) {}
+
+   public:
+    E(const E&) = default;
+    E(E&&) noexcept = default;
+    E& operator=(E&&) noexcept = default;
+    E& operator=(const E& o) { if (this != &o) { E tmp(o); *this = std::move(tmp); } return *this; }
+
+    bool isMeta() const noexcept { return kind == 'm'; }
+    bool isFloat() const noexcept { return kind == 't'; }
+    bool isInt() const noexcept { return kind == 'i'; }
+    size_t size() const noexcept {
+      switch (payload_.index()) {
+        case 1: return std::get<1>(payload_).size();
+        case 2: return std::get<2>(payload_).size();
+        case 3: return std::get<3>(payload_).size();
+        default: return 0;
+      }
+    }
+    size_t bytes() const noexcept { return size() * 4; }
+    const void* data() const noexcept {
+      switch (payload_.index()) {
+        case 1: { const auto& v = std::get<1>(payload_); return v.empty() ? nullptr : v.data(); }
+        case 2: { const auto& v = std::get<2>(payload_); return v.empty() ? nullptr : v.data(); }
+        case 3: return std::get<3>(payload_).data();
+        default: return nullptr;
+      }
+    }
+    const float* asFloat() const noexcept {
+      if (kind != 't') return nullptr;
+      if (const auto* v = std::get_if<std::vector<float>>(&payload_)) return v->empty() ? nullptr : v->data();
+      if (const auto* r = std::get_if<RawWords>(&payload_)) return r->asFloat();
+      return nullptr;
+    }
+    const int* asInt() const noexcept {
+      if (kind != 'i') return nullptr;
+      if (const auto* v = std::get_if<std::vector<int>>(&payload_)) return v->empty() ? nullptr : v->data();
+      if (const auto* r = std::get_if<RawWords>(&payload_)) return r->asInt();
+      return nullptr;
+    }
+  };
+
+  static_assert(sizeof(E) <= 112, "Entries::E must remain compact (<= 112 bytes)");
+  static_assert(std::is_nothrow_move_constructible_v<E>, "Entries::E must be nothrow move-constructible");
+  static_assert(std::is_nothrow_move_assignable_v<E>, "Entries::E must be nothrow move-assignable");
+
   std::vector<E> list;
-  void m(const std::string& name, double v) { list.push_back({'m', name, jsNumber(v), {}}); }
-  void flag(const std::string& name, bool v) { list.push_back({'m', name, v ? "1" : "0", {}}); }
-  void text(const std::string& name, const std::string& v) { list.push_back({'m', name, v, {}}); }   // AF2's meta/model
+  void m(const std::string& name, double v) { list.push_back(E('m', name, jsNumber(v))); }
+  void flag(const std::string& name, bool v) { list.push_back(E('m', name, v ? "1" : "0")); }
+  void text(const std::string& name, const std::string& v) { list.push_back(E('m', name, v)); }   // AF2's meta/model
   void t(const std::string& name, const std::vector<float>& v) {
     RawWords rw(v.size());
     if (!v.empty()) std::memcpy(rw.data(), v.data(), v.size() * 4);
-    list.push_back({'t', name, "", {}, {}, {}, std::move(rw)});
+    list.push_back(E('t', name, {}, std::move(rw)));
   }
-  void t(const std::string& name, std::vector<float>&& v) { list.push_back({'t', name, "", {}, std::move(v)}); }
-  void i(const std::string& name, std::vector<int>&& v) { list.push_back({'i', name, "", {}, {}, std::move(v)}); }
-  void tRaw(const std::string& name, RawWords&& r) { list.push_back({'t', name, "", {}, {}, {}, std::move(r)}); }
-  void iRaw(const std::string& name, RawWords&& r) { list.push_back({'i', name, "", {}, {}, {}, std::move(r)}); }
-  void t(const std::string& name, const std::vector<double>& v) {   // a JS number array: Float32Array.from
-    std::vector<float> f(v.begin(), v.end());
-    t(name, std::move(f));
-  }
+  void t(const std::string& name, std::vector<float>&& v) { list.push_back(E('t', name, {}, std::move(v))); }
+  void i(const std::string& name, std::vector<int>&& v) { list.push_back(E('i', name, {}, std::move(v))); }
+  void tRaw(const std::string& name, RawWords&& r) { list.push_back(E('t', name, {}, std::move(r))); }
+  void iRaw(const std::string& name, RawWords&& r) { list.push_back(E('i', name, {}, std::move(r))); }
+  void t(const std::string& name, const std::vector<double>& v) { t(name, std::vector<float>(v.begin(), v.end())); }   // a JS number array: Float32Array.from
   void i(const std::string& name, const std::vector<int>& v) {
     RawWords rw(v.size());
     if (!v.empty()) std::memcpy(rw.data(), v.data(), v.size() * 4);
-    list.push_back({'i', name, "", {}, {}, {}, std::move(rw)});
+    list.push_back(E('i', name, {}, std::move(rw)));
   }
-  void empty(const std::string& name) { list.push_back({'t', name, "", {}}); }   // [] -> a float32 entry of length 0
+  void empty(const std::string& name) { list.push_back(E('t', name, {})); }   // [] -> a float32 entry of length 0
 
   void write(const std::string& dir) const {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec || !std::filesystem::is_directory(dir, ec)) throw std::runtime_error("cannot create " + dir);
     // (a folder used before: its index goes first, or a failure below leaves it beside another job's bytes)
-    if (remove((dir + "/model.idx").c_str()) != 0 && errno != ENOENT) throw std::runtime_error("cannot replace " + dir + "/model.idx");
+    if (std::remove((dir + "/model.idx").c_str()) != 0 && errno != ENOENT)
+      throw std::runtime_error("cannot replace " + dir + "/model.idx");
     std::string idx;
     idx.reserve(list.size() * 48);
     {
-      FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
+      entries_detail::FileGuard bin(std::fopen((dir + "/model.bin").c_str(), "wb"));
       if (!bin) throw std::runtime_error("cannot write " + dir + "/model.bin");
-      struct BinGuard {
-        FILE* f = nullptr;
-        ~BinGuard() {
-          if (f) {
-            const int saved = errno;
-            fclose(f);
-            errno = saved;
-          }
-        }
-      } binGuard{bin};
       size_t offset = 0;
-      for (auto& e : list) {
+      for (const auto& e : list) {
         if (e.kind == 'm') { idx += "m "; idx += e.name; idx.push_back(' '); idx += e.value; idx.push_back('\n'); continue; }
+        const size_t sz = e.size();
+        if (sz > std::numeric_limits<size_t>::max() - offset) throw std::overflow_error("model.bin offset overflow");
         idx.push_back(e.kind); idx.push_back(' '); idx += e.name; idx.push_back(' ');
-        idx += std::to_string(offset); idx.push_back(' '); idx += std::to_string(e.size()); idx.push_back('\n');
-        if (e.size() && fwrite(e.data(), 4, e.size(), bin) != e.size()) {
-          throw std::runtime_error("short write to " + dir + "/model.bin");
-        }
-        offset += e.size();
+        idx += std::to_string(offset); idx.push_back(' '); idx += std::to_string(sz); idx.push_back('\n');
+        if (sz && std::fwrite(e.data(), 4, sz, bin.get()) != sz) throw std::runtime_error("short write to " + dir + "/model.bin");
+        offset += sz;
       }
-      binGuard.f = nullptr;
-      if (fclose(bin) != 0) throw std::runtime_error("cannot write " + dir + "/model.bin");      // (a full disk shows at the close)
+      if (bin.close() != 0) throw std::runtime_error("cannot write " + dir + "/model.bin");      // (a full disk shows at the close)
     }
-    std::string tmp = dir + "/model.idx.tmp";
-    FILE* f = fopen(tmp.c_str(), "wb");
-    if (!f) throw std::runtime_error("cannot write " + tmp);
-    const bool whole = fwrite(idx.data(), 1, idx.size(), f) == idx.size();
-    if (fclose(f) != 0 || !whole) { remove(tmp.c_str()); throw std::runtime_error("cannot write " + tmp); }
-    if (rename(tmp.c_str(), (dir + "/model.idx").c_str()) != 0) throw std::runtime_error("cannot rename " + tmp);
+    const std::string tmp = dir + "/model.idx.tmp";
+    {
+      entries_detail::FileGuard f(std::fopen(tmp.c_str(), "wb"));
+      if (!f) throw std::runtime_error("cannot write " + tmp);
+      const bool whole = idx.empty() || std::fwrite(idx.data(), 1, idx.size(), f.get()) == idx.size();
+      if (f.close() != 0 || !whole) { std::remove(tmp.c_str()); throw std::runtime_error("cannot write " + tmp); }
+    }
+    if (std::rename(tmp.c_str(), (dir + "/model.idx").c_str()) != 0) {
+      std::remove(tmp.c_str());
+      throw std::runtime_error("cannot rename " + tmp);
+    }
   }
-  size_t words() const { size_t n = 0; for (auto& e : list) n += e.size(); return n; }
+  size_t words() const noexcept { size_t n = 0; for (const auto& e : list) n += e.size(); return n; }
 };
 
 inline void addGather(Entries& e, const std::string& name, const Gather& g) {
@@ -321,12 +375,6 @@ inline void packMsaCellsAvx2Impl(const int8_t* msa, const uint8_t* del, const ui
   }
   if constexpr (StreamStores) _mm_sfence();
 }
-
-__attribute__((target("avx2")))
-inline void packMsaCellsAvx2(const int8_t* msa, const uint8_t* del, const uint8_t* msk, const int* prd,
-                             int* dst, size_t lo, size_t hi) noexcept {
-  packMsaCellsAvx2Impl<false>(msa, del, msk, prd, dst, lo, hi);
-}
 #endif
 
 inline void packMsaCellsScalar(const int8_t* msa, const uint8_t* del, const uint8_t* msk, const int* prd,
@@ -387,58 +435,118 @@ inline std::vector<int> packMsaCells(const Batch& b) {
   return packed;
 }
 
-// featuriseProtein's returned object, walked (`withBonds` false: chai-1's `delete batch.bondMatrix`)
-inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
+namespace entries_detail {
+
+struct BatchConsumeOptions {
+  bool withBondMatrix = true;
+  bool keepStructural = false;
+  std::vector<int>* preallocPacked = nullptr;
+  RawWords* prepackedMsa = nullptr;
+  RawWords* prepackedSource = nullptr;
+  RawWords* prepackedPaired = nullptr;
+};
+
+inline size_t expectedMsaCells(const Batch& b, const char* errMsg) {
+  if (b.sequences < 0 || b.tokens < 0) throw std::runtime_error(errMsg);
+  const size_t rows = static_cast<size_t>(b.sequences);
+  const size_t cols = static_cast<size_t>(b.tokens);
+  if (cols > 0 && rows > std::numeric_limits<size_t>::max() / cols) throw std::runtime_error(errMsg);
+  return rows * cols;
+}
+
+// Single source of truth for Batch serialization (`withBondMatrix` false: chai-1's `delete batch.bondMatrix`).
+// When `Consume` is true, moves large vectors that no post-addBatch stage reads directly into Entries.
+template <bool Consume, class BatchT>
+inline void addBatchImpl(Entries& e, BatchT& b, const BatchConsumeOptions& opts) {
   const std::string p = "batch.";
-  e.t(p + "chainLengths", b.chainLengths);
+  auto emitF = [&](const std::string& name, auto& vec, bool canMove = true) {
+    if constexpr (Consume) { if (canMove) { e.t(name, std::move(vec)); return; } }
+    (void)canMove;
+    e.t(name, vec);
+  };
+  auto emitI = [&](const std::string& name, auto& vec, bool canMove = true) {
+    if constexpr (Consume) { if (canMove) { e.i(name, std::move(vec)); return; } }
+    (void)canMove;
+    e.i(name, vec);
+  };
+  auto emitGather = [&](const std::string& name, auto& g) {
+    if constexpr (Consume) addGather(e, name, std::move(g));
+    else addGather(e, name, g);
+  };
+  auto emitPrepacked = [&](const std::string& name, auto& vec, RawWords* pre, const char* err) {
+    if constexpr (Consume) {
+      if (pre) {
+        if (pre->size() != expectedMsaCells(b, err)) throw std::runtime_error(err);
+        if (!pre->empty()) e.iRaw(name, std::move(*pre));
+        return;
+      }
+    }
+    (void)pre; (void)err;
+    if (!vec.empty()) emitI(name, vec);
+  };
+
+  emitF(p + "chainLengths", b.chainLengths);
   e.m(p + "tokens", b.tokens); e.m(p + "dense", b.dense); e.m(p + "subsets", b.subsets);
-  e.m(p + "atomCount", b.atomCount); e.m(p + "sequences", b.sequences);
-  e.m(p + "pairedRows", b.pairedRows);
+  e.m(p + "atomCount", b.atomCount); e.m(p + "sequences", b.sequences); e.m(p + "pairedRows", b.pairedRows);
   e.m(p + "shape.tokens", b.tokens); e.m(p + "shape.dense", b.dense); e.m(p + "shape.subsets", b.subsets);
   e.m(p + "shape.queries", QUERIES); e.m(p + "shape.keys", b.keys);
-  e.i(p + "aatype", b.aatype); e.t(p + "profile", b.profile); e.t(p + "deletionMean", b.deletionMean);
-  {   // the MSA pool packed, an int32 a cell: code | deletion << 8 | mask << 16 (shared/af3/msa-draw.js packMsa)
-    e.i(p + "msaPacked", packMsaCells(b));
+  e.i(p + "aatype", b.aatype); emitF(p + "profile", b.profile); emitF(p + "deletionMean", b.deletionMean);
+  // The MSA pool packed, an int32 a cell: code | deletion << 8 | mask << 16 (shared/af3/msa-draw.js packMsa)
+  if constexpr (Consume) {
+    if (opts.prepackedMsa) {
+      if (opts.prepackedMsa->size() != expectedMsaCells(b, "the packed alignment is not rows x tokens"))
+        throw std::runtime_error("the packed alignment is not rows x tokens");
+      e.iRaw(p + "msaPacked", std::move(*opts.prepackedMsa));
+    } else if (b.msaPairedBits && b.msaPaired.size() == b.msa.size()) {
+      // Boltz-2's msaPaired rides in bit 17 of msaPacked and is never emitted separately: pack in-place to skip a 60 MB alloc.
+      packMsaCellsInto(b, b.msaPaired);
+      e.i(p + "msaPacked", std::move(b.msaPaired));
+    } else if (opts.preallocPacked && opts.preallocPacked->size() == b.msa.size()) {
+      packMsaCellsInto(b, *opts.preallocPacked);
+      e.i(p + "msaPacked", std::move(*opts.preallocPacked));
+    } else {
+      e.iRaw(p + "msaPacked", packMsaCellsRaw(b));
+    }
+  } else {
+    e.iRaw(p + "msaPacked", packMsaCellsRaw(b));
   }
   if (b.msaPairedBits) e.m(p + "msaPairedBits", 1);   // (Boltz-2's msa_paired, bit 17 of each cell: boltz_pool.h)
   e.i(p + "residueIndex", b.residueIndex); e.i(p + "tokenIndex", b.tokenIndex); e.i(p + "asymId", b.asymId);
   e.i(p + "entityId", b.entityId); e.i(p + "symId", b.symId); e.t(p + "seqMask", b.seqMask);
   e.t(p + "refPos", b.refPos); e.t(p + "refMask", b.refMask); e.i(p + "refElement", b.refElement);
-  e.t(p + "refCharge", b.refCharge); e.i(p + "refAtomNameChars", b.refAtomNameChars); e.i(p + "refSpaceUid", b.refSpaceUid);
-  e.i(p + "displayAtomNameChars", b.displayAtomNameChars);
-  e.t(p + "predDenseAtomMask", b.predDenseAtomMask);
+  const bool dropStruct = !opts.keepStructural;
+  emitF(p + "refCharge", b.refCharge, dropStruct);
+  emitI(p + "refAtomNameChars", b.refAtomNameChars, dropStruct);
+  emitI(p + "refSpaceUid", b.refSpaceUid, dropStruct);
+  e.i(p + "displayAtomNameChars", b.displayAtomNameChars); e.t(p + "predDenseAtomMask", b.predDenseAtomMask);
   if (b.hasBonds) {
-    if (withBondMatrix) e.t(p + "bondMatrix", b.bondMatrix);
-    e.t(p + "bondOrderMatrix", b.bondOrderMatrix);
+    if (opts.withBondMatrix) emitF(p + "bondMatrix", b.bondMatrix, dropStruct);
+    emitF(p + "bondOrderMatrix", b.bondOrderMatrix);
   }
-  if (!b.declaredBondMatrix.empty()) e.t(p + "declaredBondMatrix", b.declaredBondMatrix);
+  if (!b.declaredBondMatrix.empty()) emitF(p + "declaredBondMatrix", b.declaredBondMatrix);
   if (!b.contactConditioning.empty()) {
-    e.t(p + "contactConditioning", b.contactConditioning); e.t(p + "contactThreshold", b.contactThreshold);
+    emitF(p + "contactConditioning", b.contactConditioning); emitF(p + "contactThreshold", b.contactThreshold);
   }
   if (!b.forcePairs.empty()) {
-    e.t(p + "forcePairs", b.forcePairs); e.t(p + "forcePairThreshold", b.forcePairThreshold);
-    e.t(p + "forcePairGroup", b.forcePairGroup); e.t(p + "forcePairNegation", b.forcePairNegation);
+    emitF(p + "forcePairs", b.forcePairs); emitF(p + "forcePairThreshold", b.forcePairThreshold);
+    emitF(p + "forcePairGroup", b.forcePairGroup); emitF(p + "forcePairNegation", b.forcePairNegation);
   }
 #if LF_PHYS_GUIDE
-  if (!b.connectedPairs.empty()) e.t(p + "connectedPairs", b.connectedPairs);
-  if (!b.chiralIndex.empty()) {
-    e.t(p + "chiralIndex", b.chiralIndex); e.t(p + "chiralOrient", b.chiralOrient);
-  }
-  if (!b.stereoIndex.empty()) {
-    e.t(p + "stereoIndex", b.stereoIndex); e.t(p + "stereoOrient", b.stereoOrient);
-  }
-  if (!b.vdwRadius.empty()) e.t(p + "vdwRadius", b.vdwRadius);
-  if (!b.guidanceModel.empty()) e.t(p + "guidanceModel", b.guidanceModel);
-  if (!b.pairwiseIndex.empty()) e.t(p + "pairwiseIndex", b.pairwiseIndex);
-  if (!b.pairwiseLower.empty()) e.t(p + "pairwiseLower", b.pairwiseLower);
-  if (!b.pairwiseUpper.empty()) e.t(p + "pairwiseUpper", b.pairwiseUpper);
-  if (!b.pairwiseIsBond.empty()) e.t(p + "pairwiseIsBond", b.pairwiseIsBond);
-  if (!b.pairwiseIsAngle.empty()) e.t(p + "pairwiseIsAngle", b.pairwiseIsAngle);
+  if (!b.connectedPairs.empty()) emitF(p + "connectedPairs", b.connectedPairs);
+  if (!b.chiralIndex.empty()) { emitF(p + "chiralIndex", b.chiralIndex); emitF(p + "chiralOrient", b.chiralOrient); }
+  if (!b.stereoIndex.empty()) { emitF(p + "stereoIndex", b.stereoIndex); emitF(p + "stereoOrient", b.stereoOrient); }
+  if (!b.vdwRadius.empty()) emitF(p + "vdwRadius", b.vdwRadius);
+  if (!b.guidanceModel.empty()) emitF(p + "guidanceModel", b.guidanceModel);
+  if (!b.pairwiseIndex.empty()) emitF(p + "pairwiseIndex", b.pairwiseIndex);
+  if (!b.pairwiseLower.empty()) emitF(p + "pairwiseLower", b.pairwiseLower);
+  if (!b.pairwiseUpper.empty()) emitF(p + "pairwiseUpper", b.pairwiseUpper);
+  if (!b.pairwiseIsBond.empty()) emitF(p + "pairwiseIsBond", b.pairwiseIsBond);
+  if (!b.pairwiseIsAngle.empty()) emitF(p + "pairwiseIsAngle", b.pairwiseIsAngle);
 #endif
-  if (!b.contactState.empty()) e.t(p + "contactState", b.contactState);
+  if (!b.contactState.empty()) emitF(p + "contactState", b.contactState);
   if (!b.tokenDistanceRestraint.empty()) {
-    e.t(p + "tokenDistanceRestraint", b.tokenDistanceRestraint);
-    e.t(p + "tokenPairPocketRestraint", b.tokenPairPocketRestraint);
+    emitF(p + "tokenDistanceRestraint", b.tokenDistanceRestraint);
+    emitF(p + "tokenPairPocketRestraint", b.tokenPairPocketRestraint);
   }
   if (b.ligandSpans.empty()) e.empty(p + "ligandSpans");
   for (size_t k = 0; k < b.ligandSpans.size(); ++k) {
@@ -464,150 +572,36 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
     if (s.oneToken) e.flag(q + ".oneToken", true);
     if (s.standard) e.flag(q + ".standard", true);
   }
-  e.i(p + "residueOfToken", b.residueOfToken);
-  e.t(p + "chainOfResidue", b.chainOfResidue);
+  e.i(p + "residueOfToken", b.residueOfToken); e.t(p + "chainOfResidue", b.chainOfResidue);
   e.i(p + "isDna", b.isDna); e.i(p + "isRna", b.isRna); e.i(p + "isLigand", b.isLigand); e.i(p + "isModified", b.isModified);
-  addGather(e, p + "tokenAtomsToQueries", b.tokenAtomsToQueries);
-  addGather(e, p + "queriesToKeys", b.queriesToKeys);
-  addGather(e, p + "queriesToTokenAtoms", b.queriesToTokenAtoms);
-  addGather(e, p + "tokensToQueries", b.tokensToQueries);
-  addGather(e, p + "tokensToKeys", b.tokensToKeys);
-  addGather(e, p + "tokenAtomsToPseudoBeta", b.tokenAtomsToPseudoBeta);
-  e.i(p + "features.residueIndex", b.residueIndex); e.i(p + "features.tokenIndex", b.tokenIndex);
-  e.i(p + "features.asymId", b.asymId); e.i(p + "features.entityId", b.entityId); e.i(p + "features.symId", b.symId);
-  if (!b.msaSource.empty()) e.i(p + "msaSource", b.msaSource);   // (chai1: applyChaiMsa adds these last)
-  if (!b.msaPaired.empty() && !b.msaPairedBits) e.i(p + "msaPaired", b.msaPaired);   // (Boltz-2's rides in msaPacked)
+  emitGather(p + "tokenAtomsToQueries", b.tokenAtomsToQueries);
+  emitGather(p + "queriesToKeys", b.queriesToKeys);
+  emitGather(p + "queriesToTokenAtoms", b.queriesToTokenAtoms);
+  emitGather(p + "tokensToQueries", b.tokensToQueries);
+  emitGather(p + "tokensToKeys", b.tokensToKeys);
+  emitGather(p + "tokenAtomsToPseudoBeta", b.tokenAtomsToPseudoBeta);
+  e.i(p + "features.residueIndex", b.residueIndex); emitI(p + "features.tokenIndex", b.tokenIndex);
+  e.i(p + "features.asymId", b.asymId);
+  emitI(p + "features.entityId", b.entityId, dropStruct); emitI(p + "features.symId", b.symId, dropStruct);
+  emitPrepacked(p + "msaSource", b.msaSource, opts.prepackedSource, "the packed msaSource is not rows x tokens");
+  if (!b.msaPairedBits)
+    emitPrepacked(p + "msaPaired", b.msaPaired, opts.prepackedPaired, "the packed msaPaired is not rows x tokens");
   if (b.numMsa > 0) e.m(p + "numMsa", b.numMsa);                    // (af3BatchFromA3m sets it after that)
 }
 
-// Ownership-transfer twin of addBatch for exportAf3: moves large vectors that no post-addBatch stage reads
-// (msaSource, msaPaired, bondOrderMatrix, declaredBondMatrix, constraint matrices, gathers, profile, deletionMean,
-// and when !keepStructural: bondMatrix, refCharge, refSpaceUid, refAtomNameChars, tokenIndex) directly into Entries.
+}  // namespace entries_detail
+
+// featuriseProtein's returned object, walked (`withBondMatrix` false: chai-1's `delete batch.bondMatrix`)
+inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
+  entries_detail::addBatchImpl<false>(e, b, {withBondMatrix, false, nullptr, nullptr, nullptr, nullptr});
+}
+
+// Ownership-transfer twin of addBatch for exportAf3: moves large vectors that no post-addBatch stage reads directly into Entries.
 inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bool keepStructural = false,
                             std::vector<int>* preallocPacked = nullptr, RawWords* prepackedMsa = nullptr,
                             RawWords* prepackedSource = nullptr, RawWords* prepackedPaired = nullptr) {
-  const std::string p = "batch.";
-  e.t(p + "chainLengths", std::move(b.chainLengths));
-  e.m(p + "tokens", b.tokens); e.m(p + "dense", b.dense); e.m(p + "subsets", b.subsets);
-  e.m(p + "atomCount", b.atomCount); e.m(p + "sequences", b.sequences);
-  e.m(p + "pairedRows", b.pairedRows);
-  e.m(p + "shape.tokens", b.tokens); e.m(p + "shape.dense", b.dense); e.m(p + "shape.subsets", b.subsets);
-  e.m(p + "shape.queries", QUERIES); e.m(p + "shape.keys", b.keys);
-  e.i(p + "aatype", b.aatype); e.t(p + "profile", std::move(b.profile)); e.t(p + "deletionMean", std::move(b.deletionMean));
-  if (prepackedMsa) {
-    if (prepackedMsa->size() != (size_t)b.sequences * (size_t)b.tokens) throw std::runtime_error("the packed alignment is not rows x tokens");
-    e.iRaw(p + "msaPacked", std::move(*prepackedMsa));
-  } else if (b.msaPairedBits && b.msaPaired.size() == b.msa.size()) {
-    // Boltz-2's msaPaired rides in bit 17 of msaPacked and is never emitted separately: pack in-place to skip a 60 MB alloc.
-    packMsaCellsInto(b, b.msaPaired);
-    e.i(p + "msaPacked", std::move(b.msaPaired));
-  } else if (preallocPacked && preallocPacked->size() == b.msa.size()) {
-    packMsaCellsInto(b, *preallocPacked);
-    e.i(p + "msaPacked", std::move(*preallocPacked));
-  } else {
-    e.iRaw(p + "msaPacked", packMsaCellsRaw(b));
-  }
-  if (b.msaPairedBits) e.m(p + "msaPairedBits", 1);
-  e.i(p + "residueIndex", b.residueIndex); e.i(p + "tokenIndex", b.tokenIndex); e.i(p + "asymId", b.asymId);
-  e.i(p + "entityId", b.entityId); e.i(p + "symId", b.symId); e.t(p + "seqMask", b.seqMask);
-  e.t(p + "refPos", b.refPos); e.t(p + "refMask", b.refMask); e.i(p + "refElement", b.refElement);
-  if (keepStructural) {
-    e.t(p + "refCharge", b.refCharge); e.i(p + "refAtomNameChars", b.refAtomNameChars); e.i(p + "refSpaceUid", b.refSpaceUid);
-  } else {
-    e.t(p + "refCharge", std::move(b.refCharge)); e.i(p + "refAtomNameChars", std::move(b.refAtomNameChars)); e.i(p + "refSpaceUid", std::move(b.refSpaceUid));
-  }
-  e.i(p + "displayAtomNameChars", b.displayAtomNameChars);
-  e.t(p + "predDenseAtomMask", b.predDenseAtomMask);
-  if (b.hasBonds) {
-    if (withBondMatrix) {
-      if (keepStructural) e.t(p + "bondMatrix", b.bondMatrix);
-      else e.t(p + "bondMatrix", std::move(b.bondMatrix));
-    }
-    e.t(p + "bondOrderMatrix", std::move(b.bondOrderMatrix));
-  }
-  if (!b.declaredBondMatrix.empty()) e.t(p + "declaredBondMatrix", std::move(b.declaredBondMatrix));
-  if (!b.contactConditioning.empty()) {
-    e.t(p + "contactConditioning", std::move(b.contactConditioning)); e.t(p + "contactThreshold", std::move(b.contactThreshold));
-  }
-  if (!b.forcePairs.empty()) {
-    e.t(p + "forcePairs", std::move(b.forcePairs)); e.t(p + "forcePairThreshold", std::move(b.forcePairThreshold));
-    e.t(p + "forcePairGroup", std::move(b.forcePairGroup)); e.t(p + "forcePairNegation", std::move(b.forcePairNegation));
-  }
-#if LF_PHYS_GUIDE
-  if (!b.connectedPairs.empty()) e.t(p + "connectedPairs", std::move(b.connectedPairs));
-  if (!b.chiralIndex.empty()) {
-    e.t(p + "chiralIndex", std::move(b.chiralIndex)); e.t(p + "chiralOrient", std::move(b.chiralOrient));
-  }
-  if (!b.stereoIndex.empty()) {
-    e.t(p + "stereoIndex", std::move(b.stereoIndex)); e.t(p + "stereoOrient", std::move(b.stereoOrient));
-  }
-  if (!b.vdwRadius.empty()) e.t(p + "vdwRadius", std::move(b.vdwRadius));
-  if (!b.guidanceModel.empty()) e.t(p + "guidanceModel", std::move(b.guidanceModel));
-  if (!b.pairwiseIndex.empty()) e.t(p + "pairwiseIndex", std::move(b.pairwiseIndex));
-  if (!b.pairwiseLower.empty()) e.t(p + "pairwiseLower", std::move(b.pairwiseLower));
-  if (!b.pairwiseUpper.empty()) e.t(p + "pairwiseUpper", std::move(b.pairwiseUpper));
-  if (!b.pairwiseIsBond.empty()) e.t(p + "pairwiseIsBond", std::move(b.pairwiseIsBond));
-  if (!b.pairwiseIsAngle.empty()) e.t(p + "pairwiseIsAngle", std::move(b.pairwiseIsAngle));
-#endif
-  if (!b.contactState.empty()) e.t(p + "contactState", std::move(b.contactState));
-  if (!b.tokenDistanceRestraint.empty()) {
-    e.t(p + "tokenDistanceRestraint", std::move(b.tokenDistanceRestraint));
-    e.t(p + "tokenPairPocketRestraint", std::move(b.tokenPairPocketRestraint));
-  }
-  if (b.ligandSpans.empty()) e.empty(p + "ligandSpans");
-  for (size_t k = 0; k < b.ligandSpans.size(); ++k) {
-    const auto& s = b.ligandSpans[k];
-    std::string q = p + "ligandSpans." + std::to_string(k);
-    e.m(q + ".from", s.from); e.m(q + ".count", s.count);
-    addBonds(e, q + ".bonds", s.bonds);
-  }
-  if (b.modifiedSpans.empty()) e.empty(p + "modifiedSpans");
-  for (size_t k = 0; k < b.modifiedSpans.size(); ++k) {
-    const auto& s = b.modifiedSpans[k];
-    std::string q = p + "modifiedSpans." + std::to_string(k);
-    e.m(q + ".from", s.from); e.m(q + ".count", s.count); e.m(q + ".residue", s.residue);
-    if (s.atoms.empty()) e.empty(q + ".atoms");
-    for (size_t j = 0; j < s.atoms.size(); ++j) {
-      const auto& a = s.atoms[j];
-      std::string r = q + ".atoms." + std::to_string(j);
-      e.m(r + ".element", a.element); e.m(r + ".charge", a.charge); e.flag(r + ".leaving", a.leaving);
-      e.m(r + ".x", a.x); e.m(r + ".y", a.y); e.m(r + ".z", a.z);
-      if (a.componentSlot >= 0) e.m(r + ".componentSlot", a.componentSlot);
-    }
-    addBonds(e, q + ".bonds", s.bonds);
-    if (s.oneToken) e.flag(q + ".oneToken", true);
-    if (s.standard) e.flag(q + ".standard", true);
-  }
-  e.i(p + "residueOfToken", b.residueOfToken);
-  e.t(p + "chainOfResidue", b.chainOfResidue);
-  e.i(p + "isDna", b.isDna); e.i(p + "isRna", b.isRna); e.i(p + "isLigand", b.isLigand); e.i(p + "isModified", b.isModified);
-  addGather(e, p + "tokenAtomsToQueries", std::move(b.tokenAtomsToQueries));
-  addGather(e, p + "queriesToKeys", std::move(b.queriesToKeys));
-  addGather(e, p + "queriesToTokenAtoms", std::move(b.queriesToTokenAtoms));
-  addGather(e, p + "tokensToQueries", std::move(b.tokensToQueries));
-  addGather(e, p + "tokensToKeys", std::move(b.tokensToKeys));
-  addGather(e, p + "tokenAtomsToPseudoBeta", std::move(b.tokenAtomsToPseudoBeta));
-  e.i(p + "features.residueIndex", b.residueIndex); e.i(p + "features.tokenIndex", std::move(b.tokenIndex));
-  e.i(p + "features.asymId", b.asymId);
-  if (keepStructural) { e.i(p + "features.entityId", b.entityId); e.i(p + "features.symId", b.symId); }
-  else { e.i(p + "features.entityId", std::move(b.entityId)); e.i(p + "features.symId", std::move(b.symId)); }
-  if (prepackedSource) {
-    if (prepackedSource->size() != (size_t)b.sequences * (size_t)b.tokens)
-      throw std::runtime_error("the packed msaSource is not rows x tokens");
-    if (!prepackedSource->empty()) e.iRaw(p + "msaSource", std::move(*prepackedSource));
-  } else if (!b.msaSource.empty()) {
-    e.i(p + "msaSource", std::move(b.msaSource));
-  }
-  if (!b.msaPairedBits) {
-    if (prepackedPaired) {
-      if (prepackedPaired->size() != (size_t)b.sequences * (size_t)b.tokens)
-        throw std::runtime_error("the packed msaPaired is not rows x tokens");
-      if (!prepackedPaired->empty()) e.iRaw(p + "msaPaired", std::move(*prepackedPaired));
-    } else if (!b.msaPaired.empty()) {
-      e.i(p + "msaPaired", std::move(b.msaPaired));
-    }
-  }
-  if (b.numMsa > 0) e.m(p + "numMsa", b.numMsa);
+  entries_detail::addBatchImpl<true>(
+      e, b, {withBondMatrix, keepStructural, preallocPacked, prepackedMsa, prepackedSource, prepackedPaired});
 }
 
 }  // namespace lf
