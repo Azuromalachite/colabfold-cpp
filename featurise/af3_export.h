@@ -1253,6 +1253,66 @@ inline void interchainBondPairs(const ConstraintTokens& t, const std::vector<int
 #endif
 }
 
+// The stereocentres the two models steer, with the handedness their reference conformer takes.
+//
+// boltz/model/potentials/potentials.py ChiralAtomPotential and protenix/tfg/potentials.py's of
+// the same name: a flat bottom on the SIGNED dihedral phi, bounded [buffer, +inf) where the
+// reference sign is positive and (-inf, -buffer] where it is negative, k = 1. Boltz's buffer is
+// 0.52360 rad and Protenix's 0.34906; the sampler picks by family.
+//
+// chiralKeys already names every stereocentre's atoms as dense slots, four at a time, and holds
+// EVERY ordering of every neighbour triple, since RF3 sums over them. One quadruple fixes a
+// centre's handedness, so the first of each centre is taken and the rest dropped.
+//
+// The orientation is measured on refPos, the reference conformer: the sign the dihedral takes
+// there is the sign to keep. Boltz indexes from RDKit's chiral tags instead, so this is an
+// equivalent constraint rather than the same table - it means "keep the reference handedness",
+// which is what the potential is for.
+inline void chiralGuidance(const std::vector<int>& chiralKeys, const std::vector<float>& refPos,
+                           std::vector<float>& index, std::vector<float>& orient) {
+  index.clear(); orient.clear();
+#if LF_PHYS_GUIDE
+  auto at = [&](int slot, int c) { return (double)refPos[(size_t)slot * 3 + (size_t)c]; };
+  // the signed dihedral about the j-k axis, as DihedralPotential measures it
+  auto phi = [&](const int* q) {
+    double rij[3], rkj[3], rkl[3];
+    for (int c = 0; c < 3; ++c) {
+      rij[c] = at(q[0], c) - at(q[1], c);
+      rkj[c] = at(q[2], c) - at(q[1], c);
+      rkl[c] = at(q[2], c) - at(q[3], c);
+    }
+    auto cross = [](const double* a, const double* b, double* o) {
+      o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+    };
+    auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    double nijk[3], njkl[3], cr[3];
+    cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
+    const double na = std::sqrt(dot(nijk, nijk)), nb = std::sqrt(dot(njkl, njkl));
+    if (!(na > 0) || !(nb > 0)) return 0.0;
+    double cosine = dot(nijk, njkl) / (na * nb);
+    cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
+    const double sign = dot(rkj, cr) < 0 ? -1.0 : 1.0;
+    return sign * std::acos(cosine);
+  };
+  int lastCentre = -1;
+  for (size_t k = 0; k + 3 < chiralKeys.size(); k += 4) {
+    const int* q = &chiralKeys[k];
+    if (q[0] == lastCentre) continue;                 // (one quadruple a centre; the rest repeat it)
+    bool inRange = true;
+    for (int c = 0; c < 4; ++c)
+      if (q[c] < 0 || (size_t)(q[c] * 3 + 2) >= refPos.size()) inRange = false;
+    if (!inRange) continue;
+    const double p = phi(q);
+    if (!(p > 1e-6) && !(p < -1e-6)) continue;        // (a flat or degenerate centre names no handedness)
+    lastCentre = q[0];
+    for (int c = 0; c < 4; ++c) index.push_back((float)q[c]);
+    orient.push_back(p > 0 ? 1.f : -1.f);
+  }
+#else
+  (void)chiralKeys; (void)refPos;
+#endif
+}
+
 inline Af3Export exportAf3(const Args& args) {
   Af3Export out;
   Entries& E = out.entries;
@@ -2076,6 +2136,12 @@ inline Af3Export exportAf3(const Args& args) {
   }
   o.symmetriseBonds = D.symmetriseBonds; o.centreRefConformers = D.centreRefConformers;
   o.needChiralKeys = D.chiralCentres;
+#if LF_PHYS_GUIDE
+  // boltz2's and protenix2's ChiralAtomPotential steers every stereocentre, so those families
+  // need the keys too - rf3 is the only one the table asks for them (dialects.inc chiralCentres),
+  // because it alone reads chirality as an input feature.
+  if (D.constraintFamily == "boltz2" || D.name == "protenix2") o.needChiralKeys = true;
+#endif
   o.annotated = annotated;
   o.topologyCovalentBonds = topologyCovalentBonds;
   o.topologySingleBonds = topologySingleBonds;
@@ -2508,6 +2574,8 @@ inline Af3Export exportAf3(const Args& args) {
   if (haveJob && (D.constraintFamily == "boltz2" || D.name == "protenix2"))
     interchainBondPairs(constraintTokens(batch), batch.refAtomNameChars, batch.dense, request.bonds,
                         batch.connectedPairs);
+  if (D.constraintFamily == "boltz2" || D.name == "protenix2")
+    chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
 #endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
   // query and profile, including ligands. Real alignments use the MSA pool.
