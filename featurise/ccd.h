@@ -1567,13 +1567,11 @@ struct CcdBlockIndex {
 
 namespace detail {
 
-inline bool ccdHasAvx2() noexcept {
 #if LF_CCD_AVX2
-  return hasAvx2();
+inline bool ccdHasAvx2() noexcept { return hasAvx2(); }
 #else
-  return false;
+static constexpr bool ccdHasAvx2() noexcept { return false; }
 #endif
-}
 
 struct CcdChunkScan {
   std::vector<CcdSortedEntry> entries[2];

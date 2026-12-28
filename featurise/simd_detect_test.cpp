@@ -5,7 +5,20 @@
 //   g++ -std=c++17 -O2 -ffp-contract=off -Wall -Wextra -D_USE_MATH_DEFINES -pthread -I. featurise/simd_detect_test.cpp -o /tmp/simd_detect_test && /tmp/simd_detect_test
 //   g++ -std=c++17 -O2 -ffp-contract=off -mavx2 -Wall -Wextra -D_USE_MATH_DEFINES -pthread -I. featurise/simd_detect_test.cpp -o /tmp/simd_detect_test_avx2 && /tmp/simd_detect_test_avx2
 //   g++ -std=c++17 -O2 -ffp-contract=off -mno-avx2 -Wall -Wextra -D_USE_MATH_DEFINES -pthread -I. featurise/simd_detect_test.cpp -o /tmp/simd_detect_test_noavx2 && /tmp/simd_detect_test_noavx2
+// To exercise the two-object checks, build this file twice. Define
+// LF_SIMD_DETECT_TEST_PEER_IMPL for the second object (a host build with
+// different AVX2 flags, or an nvcc build for the disabled stub) and
+// LF_SIMD_DETECT_TEST_ODR_PEER for the object with main.
 #include "featurise/simd_detect.h"
+
+using Avx2Query = bool (*)() noexcept;
+#ifdef LF_SIMD_DETECT_TEST_PEER_IMPL
+const void* peerCompact8LutAddr() noexcept { return &lf::detail::COMPACT8_LUT; }
+const void* peerPopcnt8LutAddr() noexcept { return &lf::detail::POPCNT8_LUT; }
+bool peerHasAvx2() noexcept { return lf::detail::hasAvx2(); }
+bool peerCapable() noexcept { return LF_SIMD_X86_AVX2_CAPABLE != 0; }
+Avx2Query peerQuery() noexcept { return &lf::detail::hasAvx2; }
+#else
 
 #include <array>
 #include <atomic>
@@ -105,7 +118,8 @@ void testLutValuesAndAlignment() {
     }
     check(lf::detail::POPCNT8_LUT[static_cast<size_t>(m)] == expectedCnt, "POPCNT8_LUT exact count");
     uint64_t expectedWord = 0;
-    std::memcpy(&expectedWord, expectedBytes, sizeof(expectedWord));
+    for (unsigned b = 0; b < 8; ++b)
+      expectedWord |= static_cast<uint64_t>(expectedBytes[b]) << (8 * b);
     check(lf::detail::COMPACT8_LUT[static_cast<size_t>(m)] == expectedWord, "COMPACT8_LUT exact bytes");
   }
 
@@ -136,8 +150,8 @@ void testAllWrapperParity() {
   const bool expected = lf::detail::hasAvx2();
 #if !LF_SIMD_X86_AVX2_CAPABLE
   check(!expected, "hasAvx2() must be false when LF_SIMD_X86_AVX2_CAPABLE == 0");
-#elif defined(__AVX2__)
-  check(expected, "hasAvx2() must be true when compiled with -mavx2");
+#else
+  check(expected == (__builtin_cpu_supports("avx2") != 0), "runtime AVX2 feature bit");
 #endif
 
 #if LF_AF2_X86_AVX2
@@ -243,6 +257,8 @@ void testConcurrentDetection() {
 extern const void* peerCompact8LutAddr() noexcept;
 extern const void* peerPopcnt8LutAddr() noexcept;
 extern bool peerHasAvx2() noexcept;
+extern bool peerCapable() noexcept;
+extern Avx2Query peerQuery() noexcept;
 #endif
 
 int main() {
@@ -254,9 +270,17 @@ int main() {
         "2-TU ODR identity for COMPACT8_LUT");
   check(peerPopcnt8LutAddr() == static_cast<const void*>(&lf::detail::POPCNT8_LUT),
         "2-TU ODR identity for POPCNT8_LUT");
-  check(peerHasAvx2() == lf::detail::hasAvx2(), "2-TU ODR parity for hasAvx2()");
+  const auto query = peerQuery();
+  check(peerHasAvx2() == query(), "peer calls agree with its function pointer");
+  if (!peerCapable()) {
+    check(!query(), "disabled peer must always report false");
+  } else if (LF_SIMD_X86_AVX2_CAPABLE) {
+    check(query == &lf::detail::hasAvx2, "host objects share one query");
+    check(query() == lf::detail::hasAvx2(), "host detection agrees");
+  }
 #endif
   std::printf("PASS: simd_detect_test (%d checks, capable=%d, avx2=%d)\n",
               gChecks, LF_SIMD_X86_AVX2_CAPABLE, lf::detail::hasAvx2() ? 1 : 0);
   return 0;
 }
+#endif  // LF_SIMD_DETECT_TEST_PEER_IMPL

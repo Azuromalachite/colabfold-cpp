@@ -1,7 +1,5 @@
 // Shared runtime AVX2 feature detection and 8-bit lane compaction LUTs for featurise/ headers.
-// Keeping hasAvx2(), COMPACT8_LUT, and POPCNT8_LUT in one header ensures every caller shares a
-// single ODR-consistent static cache and a single 64-byte-aligned .rodata copy regardless of
-// include order, while remaining safe under nvcc (__CUDACC__) and non-x86 builds.
+// The LUTs have one definition across host and CUDA translation units.
 #pragma once
 
 #include <array>
@@ -20,25 +18,17 @@
 namespace lf {
 namespace detail {
 
-// Canonical runtime AVX2 predicate:
-//  - Compile-time false under __CUDACC__, non-x86_64, or unsupported compilers.
-//  - Compile-time true when built with -mavx2 / -march=native (zero runtime overhead).
-//  - Single thread-safe C++17 magic-static CPUID check on portable x86-64 builds.
+#if LF_SIMD_X86_AVX2_CAPABLE
+// All host wrappers name this same function, including with -mavx2. These
+// calls run after runtime startup, when the CPU feature bits are available.
 inline bool hasAvx2() noexcept {
-#if !LF_SIMD_X86_AVX2_CAPABLE
-  return false;
-#elif defined(__AVX2__)
-  return true;
-#else
-  static const bool supported = []() noexcept -> bool {
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("avx2") != 0;
-  }();
-  return supported;
-#endif
+  return __builtin_cpu_supports("avx2") != 0;
 }
+#else
+// No SIMD wrappers are enabled here. Keep the false stub local so an nvcc
+// object cannot supply a different definition of the host predicate.
+static constexpr bool hasAvx2() noexcept { return false; }
+#endif
 
 // For each 8-bit bitmask m, lane k holds the 0-based index of the k-th set bit in m,
 // and upper lanes k >= popcount(m) hold 0x80 (PSHUFB zeroing sentinel).
