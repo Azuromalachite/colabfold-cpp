@@ -314,7 +314,6 @@ inline int ccdParseGraphCharge(std::string_view q) {
 inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
   CifLoopView loop;
   std::vector<std::pair<std::string_view, size_t>> single;
-  size_t curRowFields = 0;
   bool inHeader = false, inBody = false, sawLoop = false, inSemi = false, captureSemi = false;
   std::string_view pendingSingle;
   std::string semiBuf;
@@ -376,11 +375,7 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
             pendingSingle = {};
           } else {
             loop.cells.emplace_back(loop.singleStorage[idx]);
-            ++curRowFields;
             inBody = true;
-            const size_t ncols = loop.columns.size();
-            if (curRowFields > ncols) break;
-            if (curRowFields == ncols) curRowFields = 0;
           }
         }
       } else if (captureSemi) {
@@ -488,7 +483,6 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
           close = trimmed.find(qc, close + 1);
         if (close != std::string_view::npos) {
           loop.cells.push_back(stripQuotesView(trimmed.substr(i, close - i + 1)));
-          ++curRowFields;
           i = close + 1;
           continue;
         }
@@ -496,16 +490,15 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
       size_t j = i + 1;
       while (j < tn && kCifDelim[(unsigned char)td[j]] != 1) ++j;
       loop.cells.push_back(stripQuotesView(trimmed.substr(i, j - i)));   // (a quote never closed: stripped all the same)
-      ++curRowFields;
       i = j;
     }
     inBody = true;
-    if (curRowFields > ncols) break;
-    if (curRowFields == ncols) curRowFields = 0;
   }
   if (inSemi && captureSemi)
     throw std::runtime_error(std::string(prefix) + " has an unterminated mmCIF semicolon text block");
-  if (curRowFields != 0)
+  // CIF 1.1 section 63 groups the entire loop body by column count.
+  // Physical lines can split a row or contain several complete rows.
+  if (!loop.columns.empty() && loop.cells.size() % loop.columns.size() != 0)
     throw std::runtime_error(std::string(prefix) + " row " + std::to_string(loop.numRows() + 1) + " does not have one value for each of the " + std::to_string(loop.columns.size()) + " columns");
   if (loop.cells.empty() && !single.empty()) {
     loop.cells.reserve(loop.columns.size());

@@ -30,8 +30,9 @@ int main() try {
     const auto out = lf::exportAf2(lf::Args(flags));
     for (const auto& entry : out.entries.list) if (entry.name == "f0/extra_msa") {
       const std::string alphabet = "ARNDCQEGHILKMFPSTWYVX-";
-      std::vector<std::string> result(entry.n.size() / query.size());
-      for (size_t i = 0; i < entry.n.size(); ++i) result.at(i / query.size()) += alphabet.at(entry.n[i]);
+      const int* codes = static_cast<const int*>(entry.data());   // (whichever storage the exporter handed over)
+      std::vector<std::string> result(entry.size() / query.size());
+      for (size_t i = 0; i < entry.size(); ++i) result.at(i / query.size()) += alphabet.at(codes[i]);
       return result;
     }
     throw std::runtime_error("missing f0/extra_msa");

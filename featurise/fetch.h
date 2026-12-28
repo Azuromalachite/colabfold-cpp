@@ -28,6 +28,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
 #include <mutex>
 #include <set>
@@ -208,20 +209,30 @@ inline long long remoteSize(const std::string& url) {
 
 // `jobs` run on up to eight threads, each said as it finishes
 inline void inParallel(const std::vector<std::function<void()>>& jobs, const std::function<void(size_t done)>& said) {
-  std::atomic<size_t> next{0}, done{0};
+  if (jobs.empty()) return;
+  std::atomic<size_t> next{0};
+  size_t done = 0;
   std::mutex m;
-  std::string failure;
+  std::exception_ptr failure;
+  auto work = [&] {
+    for (size_t k; (k = next++) < jobs.size();) {
+      std::exception_ptr error;
+      try { jobs[k](); } catch (...) { error = std::current_exception(); }
+      std::lock_guard<std::mutex> g(m);
+      if (error && !failure) failure = error;
+      try { said(++done); } catch (...) { if (!failure) failure = std::current_exception(); }
+    }
+  };
+  // The caller also drains the queue, even if no helper could start.
   std::vector<std::thread> pool;
-  for (int w = 0; w < 8; ++w)
-    pool.emplace_back([&] {
-      for (size_t k; (k = next++) < jobs.size();) {
-        try { jobs[k](); } catch (const std::exception& e) { std::lock_guard<std::mutex> g(m); if (failure.empty()) failure = e.what(); continue; }
-        std::lock_guard<std::mutex> g(m);
-        said(++done);
-      }
-    });
+  pool.reserve(7);
+  for (size_t w = 1; w < 8 && w < jobs.size(); ++w) {
+    try { pool.emplace_back(work); }
+    catch (...) { break; }
+  }
+  work();
   for (auto& t : pool) t.join();
-  if (!failure.empty()) throw std::runtime_error(failure);
+  if (failure) std::rethrow_exception(failure);
 }
 
 // --accept-model-terms=<model>[,...]: the models whose weight terms the command accepts without the prompt (set once,
