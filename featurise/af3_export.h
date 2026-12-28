@@ -2723,16 +2723,19 @@ inline Af3Export exportAf3(const Args& args) {
   // Boltz runs these terms under its physical_guidance_update argument, and --physical-guidance is that argument here.
   // The tables are exported only when it is given: a job that does not ask carries none, so an asked job and an unasked
   // one stay apart in a batch or on a server.
-  if (args.has("physical-guidance")) {
+  if (args.has("physical-guidance") && (D.constraintFamily == "boltz2" || D.name == "protenix2")) {
     // (declared bonds, not constraints: this runs whether or not the job carries a constraint)
-    if (haveJob && (D.constraintFamily == "boltz2" || D.name == "protenix2")) interchainBondPairs(batch, request.bonds, out);
-    // The other three carry Boltz-2's own weights and bounds. Protenix ships others (configs_base.py: chirality at
-    // weight 0 with a projection, stereo bonds at 0.25, a Vina steric term, 20 inner steps scaled by 0.1).
-    if (D.constraintFamily == "boltz2") {
-      chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
-      stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient);
-      vdwGuidance(batch, batch.vdwRadius);
-    }
+    if (haveJob) interchainBondPairs(batch, request.bonds, out);
+    // PLUMB's merge gave protenix2 the bond term alone, because the other three carried Boltz's own
+    // weights and bounds (configs_base.py has chirality at weight 0 with a projection, stereo bonds
+    // at 0.25, a Vina steric term). Those constants are now per model in forceguide.cuh's table and
+    // the projection is in pxproject.cuh, so the tables mean the right thing for either model and
+    // both families export them.
+    chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
+    stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient);
+    vdwGuidance(batch, batch.vdwRadius);
+    // 0 boltz2, 1 protenix2. The sampler cannot tell them apart otherwise.
+    batch.guidanceModel.assign(1, D.name == "protenix2" ? 1.f : 0.f);
   }
 #endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
