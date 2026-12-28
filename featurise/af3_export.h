@@ -1445,18 +1445,33 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
         }
       }
       if (ring) continue;
-      int i = -1, l = -1;
-      for (int n : nb[(size_t)j]) if (n != k && (i < 0 || n < i)) i = n;
-      for (int n : nb[(size_t)k]) if (n != j && (l < 0 || n < l)) l = n;
-      if (i < 0 || l < 0) continue;                 // (a terminal double bond names no geometry)
-      const int si = (from + i) * dense, sj = (from + j) * dense, sk = (from + k) * dense, sl = (from + l) * dense;
-      if ((size_t)(sl * 3 + 2) >= batch.refPos.size()) continue;
-      const double phi = absPhi(si, sj, sk, sl);
-      if (phi < 0) continue;
-      index.push_back((float)si); index.push_back((float)sj);
-      index.push_back((float)sk); index.push_back((float)sl);
+      // the substituents either side, lowest index first, as both models order them
+      std::vector<int> ni, nl;
+      for (int n : nb[(size_t)j]) if (n != k) ni.push_back(n);
+      for (int n : nb[(size_t)k]) if (n != j) nl.push_back(n);
+      if (ni.empty() || nl.empty()) continue;       // (a terminal double bond names no geometry)
+      std::sort(ni.begin(), ni.end());
+      std::sort(nl.begin(), nl.end());
+      // Protenix takes a SECOND quartet from the other pair when both carbons carry exactly two
+      // substituents, so a tetrasubstituted alkene is held on both sides rather than one
+      // (geometry_featurizer.py extract_stereo_bond_from_mol). Boltz-2 takes the first pair alone.
+      //
+      // A hydrogen substituent cannot raise the count to two here, and does not for Protenix
+      // either: this batch holds heavy atoms, and Protenix keeps only quartets whose atoms are all
+      // in its structure, which drops the hydrogen pair (geometry_featurizer.py, the
+      // idx_mol_to_atom_array filter). So the two agree on every alkene but a tetrasubstituted one.
+      const size_t quartets = (protenix && ni.size() == 2 && nl.size() == 2) ? 2 : 1;
       constexpr double halfPi = 1.5707963267948966;
-      orient.push_back((protenix ? phi >= halfPi : phi > halfPi) ? 1.f : 0.f);
+      for (size_t q = 0; q < quartets; ++q) {
+        const int i = ni[q], l = nl[q];
+        const int si = (from + i) * dense, sj = (from + j) * dense, sk = (from + k) * dense, sl = (from + l) * dense;
+        if ((size_t)(sl * 3 + 2) >= batch.refPos.size()) continue;
+        const double phi = absPhi(si, sj, sk, sl);
+        if (phi < 0) continue;
+        index.push_back((float)si); index.push_back((float)sj);
+        index.push_back((float)sk); index.push_back((float)sl);
+        orient.push_back((protenix ? phi >= halfPi : phi > halfPi) ? 1.f : 0.f);
+      }
     }
   };
   for (const auto& sp : batch.ligandSpans) spanBonds(sp.from, sp.count, sp.bonds);
