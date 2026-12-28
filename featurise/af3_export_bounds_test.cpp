@@ -9,6 +9,17 @@
 #include <unistd.h>
 #include <vector>
 
+// (a throw alone proved nothing for the exportAf3 cases below: with no --no-weights every one of them threw
+//  "the native featuriser writes the input alone", and with --no-weights but no --family, "--family=<model> names
+//  the dialect" - the valid command too, so the flag under test was never reached. They now name the flag)
+static void expectThrowsNaming(void (*fn)(), const char* what, const char* needle) {
+  std::string message;
+  try { fn(); } catch (const std::exception& e) { message = e.what(); }
+  if (message.find(needle) == std::string::npos) {
+    std::fprintf(stderr, "expected a throw naming \"%s\" for %s, got \"%s\"\n", needle, what, message.c_str());
+    assert(false);
+  }
+}
 static void expectThrows(void (*fn)(), const char* what) {
   bool threw = false;
   try {
@@ -71,18 +82,24 @@ int main() {
   expectThrows([]() { (void)lf::templateQueryChain("2147483647"); }, "templateQueryChain INT32_MAX");
 
   // 4. Non-finite --seed or out-of-range --max-msa / --atomize must throw cleanly.
-  expectThrows([]() {
-    lf::Args a({"--sequence=ACDE", "--seed=nan"});
+  // (the baseline the four below are measured against: without the bad flag the same command must fold, or a
+  //  throw proves nothing about the flag)
+  { lf::Args a({"--sequence=ACDE", "--no-weights", "--family=alphafold3"}); (void)lf::exportAf3(a); }
+  { lf::Args a({"--sequence=ACDE", "--no-weights", "--family=rosettafold3"}); (void)lf::exportAf3(a); }
+  expectThrowsNaming([]() {
+    lf::Args a({"--sequence=ACDE", "--no-weights", "--family=alphafold3", "--seed=nan"});
     (void)lf::exportAf3(a);
-  }, "exportAf3 --seed=nan");
-  expectThrows([]() {
-    lf::Args a({"--sequence=ACDE", "--max-msa=1e20"});
+  }, "exportAf3 --seed=nan", "--seed=nan");
+  expectThrowsNaming([]() {
+    lf::Args a({"--sequence=ACDE", "--no-weights", "--family=alphafold3", "--max-msa=1e20"});
     (void)lf::exportAf3(a);
-  }, "exportAf3 --max-msa=1e20");
-  expectThrows([]() {
-    lf::Args a({"--sequence=ACDE", "--model=rf3", "--atomize=1e20@0"});
+  }, "exportAf3 --max-msa=1e20", "--max-msa=1e20");
+  expectThrowsNaming([]() {
+    // (rosettafold3, the family that atomises: under alphafold3 this threw "does not atomise a standard residue",
+    //  which is a different refusal and not the int32 bound this case is for)
+    lf::Args a({"--sequence=ACDE", "--no-weights", "--family=rosettafold3", "--atomize=1e20@0"});
     (void)lf::exportAf3(a);
-  }, "exportAf3 --atomize=1e20@0");
+  }, "exportAf3 --atomize=1e20@0", "--atomize");
 
   // 5. --template-slots is a whole number: atoi read "abc" and "0x8" as 0 (four slots kept) and "8x" as 8.
   for (const char* bad : {"abc", "8x", "-3", "0", "1.5", "nan", "2147483648", "1e20"}) {
@@ -91,10 +108,10 @@ int main() {
     catch (const std::exception&) { threw = true; }
     if (!threw) { std::fprintf(stderr, "expected throw for --template-slots=%s\n", bad); assert(false); }
   }
-  expectThrows([]() {
-    lf::Args a({"--sequence=ACDE", "--template-slots=abc"});
+  expectThrowsNaming([]() {
+    lf::Args a({"--sequence=ACDE", "--no-weights", "--family=alphafold3", "--template-slots=abc"});
     (void)lf::exportAf3(a);
-  }, "exportAf3 --template-slots=abc");
+  }, "exportAf3 --template-slots=abc", "--template-slots=abc");
   assert(lf::templateSlots(lf::Args(std::vector<std::string>{})) == 4);
   assert(lf::templateSlots(lf::Args({"--template-slots=2"})) == 4);     // (never fewer than a fold reads)
   assert(lf::templateSlots(lf::Args({"--template-slots=20"})) == 20);
