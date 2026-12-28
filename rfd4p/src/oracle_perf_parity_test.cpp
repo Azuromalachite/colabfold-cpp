@@ -521,6 +521,25 @@ int testSummariesParity(const fs::path& dir) {
   runAf2Case("af2_nan", {"A", "B"}, {9, 7}, 0, true, false);
   runAf2Case("af2_dup", {"A", "B"}, {7, 5}, 0, false, true);
 
+  const std::string base = (dir / "af2_short").string();
+  auto expectFailure = [&](int residues, const char* reason) {
+    try {
+      (void)rfd4p::oracle::af2Summary(base, {"A"}, {residues}, "model_1_ptm");
+    } catch (const std::runtime_error& e) {
+      if (std::strstr(e.what(), reason)) return;
+    }
+    ++diffs;
+    std::fprintf(stderr, "DIFF expected refusal for %d residues (%s)\n", residues, reason);
+  };
+  std::string oversized = R"({"plddt":[0)";
+  for (int i = 1; i < 3073; ++i) oversized += ",0";
+  writeFile(base + "_model_raw_confidences.json", oversized + R"(],"pae":[],"ptm":0})");
+  expectFailure(3073, "exceeding the largest AF2 bucket");
+  writeFile(base + "_model_raw_confidences.json", R"({"plddt":[90,80],"pae":[0,1,2,3],"ptm":0})");
+  expectFailure(2, "cannot read");
+  writeFile(base + "_model_pae_logits.f32", std::string(2 * 2 * 64 * sizeof(float) - 1, '\0'));
+  expectFailure(2, "cannot read");
+
   return diffs;
 }
 

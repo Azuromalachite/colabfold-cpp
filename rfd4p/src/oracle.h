@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -605,9 +606,23 @@ inline float meanCorner32(const std::vector<float>& m, size_t rows, size_t strid
 /** Python's `round(x, 4)` (correctly rounded, as printf is). */
 inline double round4(double v) { char b[64]; snprintf(b, sizeof b, "%.4f", v); return strtod(b, nullptr); }
 
+namespace detail {
+inline std::unique_ptr<FILE, int (*)(FILE*)> openInput(const std::string& path, size_t minimum = 0) {
+  std::unique_ptr<FILE, int (*)(FILE*)> file(std::fopen(path.c_str(), "rb"), std::fclose);
+  if (!file) refuse("cannot read " + path);
+  // Check a regular file before reserving space for the complete input.
+  // The read itself still has to succeed, including for non-regular files.
+  struct stat info{};
+  if (minimum && ::fstat(::fileno(file.get()), &info) == 0 && S_ISREG(info.st_mode) &&
+      (info.st_size < 0 || (uint64_t)info.st_size < minimum))
+    refuse("cannot read " + path);
+  return file;
+}
+}  // namespace detail
+
 inline std::string readText(const std::string& path) {
-  FILE* f = std::fopen(path.c_str(), "rb");
-  if (!f) refuse("cannot read " + path);
+  auto file = detail::openInput(path);
+  FILE* f = file.get();
   std::string out;
   if (std::fseek(f, 0, SEEK_END) == 0) {
     const long sz = std::ftell(f);
@@ -618,9 +633,7 @@ inline std::string readText(const std::string& path) {
   }
   char buf[65536];
   for (size_t got; (got = std::fread(buf, 1, sizeof buf, f)) > 0;) out.append(buf, got);
-  const bool err = std::ferror(f) != 0;
-  std::fclose(f);
-  if (err) refuse("cannot read " + path);
+  if (std::ferror(f)) refuse("cannot read " + path);
   return out;
 }
 
@@ -870,8 +883,8 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
   };
   std::vector<float> plddt32, pae32;
   std::vector<std::string> atomChain, tokenChain;
-  const std::string confText = readText(confidencesPath);
-  if (!detail::tryParseAf3Confidences(confText, named, plddt32, atomChain, tokenChain, pae32)) {
+  if (const std::string confText = readText(confidencesPath);
+      !detail::tryParseAf3Confidences(confText, named, plddt32, atomChain, tokenChain, pae32)) {
     const lf::Json full = lf::parseJson(confText);
     auto strings = [&](const lf::Json* j) {
       std::vector<std::string> v;
@@ -1187,8 +1200,8 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
                           const std::string& model) {
   std::vector<float> plddt, pae;
   double ptm = 0.0, iptm = 0.0;
-  const std::string rawText = readText(base + "_model_raw_confidences.json");
-  if (!detail::tryParseAf2RawConfidences(rawText, plddt, pae, ptm, iptm)) {
+  if (const std::string rawText = readText(base + "_model_raw_confidences.json");
+      !detail::tryParseAf2RawConfidences(rawText, plddt, pae, ptm, iptm)) {
     const lf::Json raw = lf::parseJson(rawText);
     if (!raw.isObject()) refuse(base + "_model_raw_confidences.json must be a JSON object");
     const lf::Json* plddtJ = raw.get("plddt");
@@ -1206,6 +1219,7 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
   }
   const size_t n = plddt.size();
   if (n == 0) refuse(base + "_model_raw_confidences.json: empty plddt");
+  const size_t bucket = af2Bucket(n);  // cap n at 3072 before forming n*n*64 or allocating logits
   if (pae.size() % n != 0 || pae.size() / n != n)
     refuse(base + "_model_raw_confidences.json: the pae is not residues x residues");
   if (chains.size() != lengths.size()) refuse("AF2 summary: chains and lengths size mismatch");
@@ -1217,12 +1231,13 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
     total += (size_t)lengths[c];
   }
   if (total != n) refuse("AF2 folded " + std::to_string(n) + " residues of the job's " + std::to_string(total));
-  std::vector<float> logits(n * n * 64);
+  std::vector<float> logits;
   {
-    FILE* f = fopen((base + "_model_pae_logits.f32").c_str(), "rb");
-    const bool ok = f && fread(logits.data(), 4, logits.size(), f) == logits.size();
-    if (f) fclose(f);
-    if (!ok) refuse("cannot read " + base + "_model_pae_logits.f32");
+    const std::string path = base + "_model_pae_logits.f32";
+    const size_t count = n * n * 64;
+    auto file = detail::openInput(path, count * sizeof(float));
+    logits.resize(count);
+    if (std::fread(logits.data(), sizeof(float), count, file.get()) != count) refuse("cannot read " + path);
   }
   Summary s;
   s.chains = chains;
@@ -1259,7 +1274,6 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
     }
   }
   for (size_t a = 0; a < nc; ++a) for (size_t b = 0; b < nc; ++b) s.pairIptm[a][b] = npRound4f(pairIptm32[a * nc + b]);
-  const size_t bucket = af2Bucket(n);
   const double overallPlddt = (double)mean32(plddt) / 100.0;
   const double ranking = nc > 1 ? 0.8 * iptm + 0.2 * ptm : overallPlddt;
   s.scalars = {{"overall_plddt", round4(overallPlddt)}, {"overall_pae", round4((double)meanCorner32(pae, n, bucket))},
