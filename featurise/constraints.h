@@ -245,9 +245,32 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
   for (size_t k = 0; k < cs.size(); ++k) {
     if (!cs[k].force) continue;
     const std::string where = "constraints[" + std::to_string(k) + "]";
-    if (cs[k].kind == Constraint::Pocket)
-      // (Boltz groups a pocket its own way, which has not been held to its featuriser here yet)
-      throw std::runtime_error(where + ": force on a pocket is not implemented yet; force a contact row instead");
+    if (cs[k].kind == Constraint::Pocket) {
+      // A POCKET IS GROUPED PER CONTACT TOKEN, NOT PER ROW, and its first end is the binder CHAIN, whose whole atom
+      // range Boltz pairs against each contact token's atoms (featurizerv2.py: binder_chain's atom_idx .. atom_idx +
+      // atom_num against the token's). Its loop walks every token and has no `break`, unlike the contact loop below,
+      // so one contact row naming several tokens opens several groups - and the groups follow TOKEN order, not the
+      // order the row lists its contacts in.
+      const std::vector<int> binder = binderTokens(t, cs[k].binder, where + " pocket");
+      std::vector<int> binderAtoms;
+      for (int b : binder) binderAtoms.insert(binderAtoms.end(), t.atomSlots[b].begin(), t.atomSlots[b].end());
+      if (binderAtoms.empty()) throw std::runtime_error(where + ": a forced pocket's binder chain has no atom");
+      std::vector<char> wanted((size_t)t.tokens, 0);
+      for (const auto& end : cs[k].contacts)
+        for (int p : boltzTokens(t, end, where + " pocket")) wanted[(size_t)p] = 1;
+      for (int p = 0; p < t.tokens; ++p) {
+        if (!wanted[(size_t)p]) continue;
+        if (t.atomSlots[p].empty()) throw std::runtime_error(where + ": a forced pocket names a token with no atom");
+        for (int a : binderAtoms)
+          for (int b : t.atomSlots[p]) {
+            pairs.push_back((float)a); pairs.push_back((float)b);
+            threshold.push_back((float)cs[k].maxDistance);
+            group.push_back((float)unionIndex); negation.push_back(1.f);
+          }
+        ++unionIndex;
+      }
+      continue;
+    }
     const int i = boltzTokens(t, cs[k].token1, where + " token1")[0];
     const int j = boltzTokens(t, cs[k].token2, where + " token2")[0];
     if (t.atomSlots[i].empty() || t.atomSlots[j].empty())
