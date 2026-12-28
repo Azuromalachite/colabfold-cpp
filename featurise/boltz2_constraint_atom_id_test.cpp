@@ -17,7 +17,57 @@ template<class T> std::vector<T> values(const Entries& entries, const std::strin
   throw std::runtime_error("missing " + name);
 }
 
+#if LF_PHYS_GUIDE
+// The longer name comes first. Decoding four model characters would match
+// the wrong slot for A123 and miss A1234 altogether.
+static void checkBondNames(bool oneToken) {
+  Batch b;
+  const int ligand = oneToken ? 1 : 2;
+  b.dense = 2;
+  b.tokens = ligand + 3;
+  b.asymId.assign(ligand, 27);
+  b.asymId.insert(b.asymId.end(), {28, 28, 29});
+  b.residueIndex.assign(ligand, 3);
+  b.residueIndex.insert(b.residueIndex.end(), {1, 1, 2});
+  b.modifiedSpans.push_back({0, ligand, "MOD", 0, {{"A1234"}, {"A123"}}, {}, oneToken});
+  b.ligandSpans.push_back({ligand, 2, "LIG", {}, {"A1234", "A123"}});
+  b.refMask.assign(b.tokens * b.dense, 0);
+  b.refAtomNameChars.assign(b.refMask.size() * 4, 0);
+  auto put = [&](int slot, const std::string& name) {
+    b.refMask[slot] = 1;
+    writeAtomName(b.refAtomNameChars, slot, name, 6, false);
+  };
+  const int shortSlot = oneToken ? 1 : b.dense, first = ligand * b.dense;
+  put(0, "A1234"); put(shortSlot, "A123");
+  put(first, "A1234"); put(first + b.dense, "A123");
+  const int last = (b.tokens - 1) * b.dense;
+  put(last, "C1"); put(last + 1, "C1");
+  b.refMask[last] = 0;
+
+  Af3Export out;
+  out.chainIds.resize(29);
+  out.chainIds[26] = "AA"; out.chainIds[27] = "AB"; out.chainIds[28] = "AC";
+  const BondEnd a4{26, 3, true, "A123"}, a5{26, 3, true, "A1234"};
+  const BondEnd b4{27, 1, true, "A123"}, b5{27, 1, true, "A1234"};
+  const BondEnd ordinary{28, 2, true, "C1"};
+  interchainBondPairs(b, {{a4, b5}, {a5, b4}, {ordinary, a5}, {a4, a5}}, out);
+  const std::vector<float> expected{(float)shortSlot, (float)first, 0, (float)(first + b.dense),
+                                    (float)(last + 1), 0};
+  if (b.connectedPairs != expected || !out.said.empty()) throw std::runtime_error("wrong bond slots");
+
+  b.refMask[shortSlot] = 0;
+  interchainBondPairs(b, {{a4, b5}}, out);
+  if (!b.connectedPairs.empty() || out.said.size() != 1 ||
+      out.said[0].find("AA/3/A123") == std::string::npos || out.said[0].find("AB/1/A1234") == std::string::npos)
+    throw std::runtime_error("missing bond endpoint was not reported");
+}
+#endif
+
 int main(int argc, char** argv) try {
+#if LF_PHYS_GUIDE
+  checkBondNames(true);
+  checkBondNames(false);
+#endif
   char dir[] = "/tmp/boltz2-atom-id-XXXXXX";
   if (!mkdtemp(dir)) throw std::runtime_error("cannot create temporary directory");
   struct Cleanup { std::string path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{dir};

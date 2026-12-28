@@ -419,7 +419,9 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
     e.t(p + "forcePairs", b.forcePairs); e.t(p + "forcePairThreshold", b.forcePairThreshold);
     e.t(p + "forcePairGroup", b.forcePairGroup); e.t(p + "forcePairNegation", b.forcePairNegation);
   }
+#if LF_PHYS_GUIDE
   if (!b.connectedPairs.empty()) e.t(p + "connectedPairs", b.connectedPairs);
+#endif
   if (!b.contactState.empty()) e.t(p + "contactState", b.contactState);
   if (!b.tokenDistanceRestraint.empty()) {
     e.t(p + "tokenDistanceRestraint", b.tokenDistanceRestraint);
@@ -518,7 +520,9 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
     e.t(p + "forcePairs", std::move(b.forcePairs)); e.t(p + "forcePairThreshold", std::move(b.forcePairThreshold));
     e.t(p + "forcePairGroup", std::move(b.forcePairGroup)); e.t(p + "forcePairNegation", std::move(b.forcePairNegation));
   }
+#if LF_PHYS_GUIDE
   if (!b.connectedPairs.empty()) e.t(p + "connectedPairs", std::move(b.connectedPairs));
+#endif
   if (!b.contactState.empty()) e.t(p + "contactState", std::move(b.contactState));
   if (!b.tokenDistanceRestraint.empty()) {
     e.t(p + "tokenDistanceRestraint", std::move(b.tokenDistanceRestraint));

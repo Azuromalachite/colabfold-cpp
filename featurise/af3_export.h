@@ -1199,6 +1199,7 @@ inline void spreadOverCopies(std::vector<std::string>& a3ms, const std::vector<s
   for (auto& p : proteins) a3ms.push_back(own[std::find(held.begin(), held.end(), p) - held.begin()]);
 }
 
+#if LF_PHYS_GUIDE
 // The inter-chain covalent bonds the two models' samplers hold together: Boltz-2's
 // ConnectionsPotential (boltz/model/potentials/potentials.py) and Protenix-2's
 // InterchainBondPotential (protenix/tfg/potentials.py) agree on the term -
@@ -1212,12 +1213,13 @@ inline void spreadOverCopies(std::vector<std::string>& a3ms, const std::vector<s
 // the models leave intra-chain geometry to the network.
 //
 // Emitted as dense atom slots, two a pair, the order boltz2ForcePairs above uses.
-inline void interchainBondPairs(const ConstraintTokens& t, const std::vector<int>& nameChars,
-                                int dense, const std::vector<DeclaredBond>& bonds,
-                                std::vector<float>& pairs) {
+inline void interchainBondPairs(Batch& batch, const std::vector<DeclaredBond>& bonds, Af3Export& out) {
+  auto& pairs = batch.connectedPairs;
   pairs.clear();
-#if LF_PHYS_GUIDE
-  if (nameChars.empty() || dense <= 0) return;
+  if (std::none_of(bonds.begin(), bonds.end(), [](const DeclaredBond& b) { return b.from.asym != b.to.asym; })) return;
+  const auto t = constraintTokens(batch);
+  const int dense = batch.dense;
+  const auto& nameChars = batch.refAtomNameChars;
   // A dense slot's atom name. refAtomNameChars holds AlphaFold 3's encoding, ord(c) - 32 over
   // four characters zero padded, NOT raw ASCII: a backbone nitrogen is stored 46, not 78.
   auto nameAt = [&](int slot) {
@@ -1232,26 +1234,49 @@ inline void interchainBondPairs(const ConstraintTokens& t, const std::vector<int
   };
   // the dense slot an end names, or -1: its chain and residue pick the token, its name the slot
   auto slotOfEnd = [&](const BondEnd& e) {
-    if (!e.hasAtom || e.atom.empty()) return -1;
+    if (!e.hasAtom || e.atom.empty() || dense <= 0) return -1;
+    // The model stores just four characters. A1234 and A123 collide in that
+    // field. Use the original names for both layouts of a modified residue.
+    for (const auto& span : batch.modifiedSpans) {
+      // The first token can be masked while later tokens are still present.
+      if (batch.asymId[span.from] - 1 != e.asym || t.residue[span.from] != e.residue) continue;
+      const int count = span.oneToken ? dense : span.count;
+      for (int k = 0; k < count && (size_t)k < span.atoms.size(); ++k) {
+        const int slot = span.from * dense + (span.oneToken ? k : k * dense);
+        if (batch.refMask[slot] && span.atoms[k].name == e.atom) return slot;
+      }
+      return -1;
+    }
     for (int i = 0; i < t.tokens; ++i) {
       if (t.asym[i] != e.asym || t.residue[i] != e.residue) continue;
+      if (!t.ligandAtom[i].empty()) {
+        if (t.ligandAtom[i] == e.atom && batch.refMask[i * dense]) return i * dense;
+        continue;
+      }
       for (int s = 0; s < dense; ++s) {
         const int slot = i * dense + s;
-        if (nameAt(slot) == e.atom) return slot;
+        if (batch.refMask[slot] && nameAt(slot) == e.atom) return slot;
       }
     }
     return -1;
   };
+  auto label = [&](const BondEnd& e) {
+    const std::string chain = (size_t)e.asym < out.chainIds.size() && !out.chainIds[e.asym].empty()
+        ? out.chainIds[e.asym] : "#" + std::to_string((long long)e.asym + 1);
+    return chain + "/" + std::to_string(e.residue) + "/" + (e.hasAtom ? e.atom : "?");
+  };
   for (const auto& b : bonds) {
     if (b.from.asym == b.to.asym) continue;          // (the models steer across chains alone)
     const int a = slotOfEnd(b.from), c = slotOfEnd(b.to);
-    if (a < 0 || c < 0) continue;                    // (an end the batch does not carry: not ours to refuse)
+    if (a < 0 || c < 0) {
+      out.said.push_back("Skipped physical guidance for bond " + label(b.from) + " to " + label(b.to)
+                         + " because the batch lacks a matching atom.");
+      continue;
+    }
     pairs.push_back((float)a); pairs.push_back((float)c);
   }
-#else
-  (void)t; (void)nameChars; (void)dense; (void)bonds;
-#endif
 }
+#endif
 
 inline Af3Export exportAf3(const Args& args) {
   Af3Export out;
@@ -2515,8 +2540,7 @@ inline Af3Export exportAf3(const Args& args) {
   // from the job's declared bonds, not from its constraints, so this sits outside the block above
   // and runs whether or not the job carries a constraint at all.
   if (haveJob && (D.constraintFamily == "boltz2" || D.name == "protenix2"))
-    interchainBondPairs(constraintTokens(batch), batch.refAtomNameChars, batch.dense, request.bonds,
-                        batch.connectedPairs);
+    interchainBondPairs(batch, request.bonds, out);
 #endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
   // query and profile, including ligands. Real alignments use the MSA pool.
