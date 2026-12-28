@@ -50,7 +50,7 @@ namespace lf::fetch {
 // featurise/check_blob_pins.py holds the table to Hugging Face: each file (and companion) the same bytes at the
 // revision as at its `since` - run it after moving either.
 inline const std::string AF3_ANY_MODEL = "https://huggingface.co/sokrypton/af3-any-model/resolve/";
-inline const std::string AF3_ANY_MODEL_REVISION = "6174971c32c33c5b33ae57cc1d7b1a623b663854";
+inline const std::string AF3_ANY_MODEL_REVISION = "254b52faad9d24f1c5e8e9d5791ff5213c221fe9";
 inline const std::string AF3_ANY_MODEL_R2 = "98f787eacd6e49cdba88e044622773a8702f03fe";   // (a blob with no .source)
 struct BlobEntry { std::string name, file, since, companion = ""; };   // (companion: a file beside it, fetched with it)
 inline const std::vector<BlobEntry>& blobTable() {
@@ -82,7 +82,10 @@ inline const std::vector<BlobEntry>& blobTable() {
                            rfd4pBlob = "43ae45d2be12a7832c4105858ddf92a6277d25b2",
                            // ESM3 Small Open (biohub/esm3-sm-open-v1, MIT) with its structure encoder, written by
                            // colabfold-cuda's dev/tools/export_esm3.py; int8 in each block's four projections
-                           esm3 = "e469ca1e7cb5c2fe0a86d80aeb873b2f4ded5438";
+                           esm3 = "e469ca1e7cb5c2fe0a86d80aeb873b2f4ded5438",
+                           // OFold (OTeam-AI4S, AGPL-3.0; redistributed with the OFold authors' permission): float32,
+                           // its default until fp16/int8 are measured against it (colabfold-jax converters/ofold.py)
+                           ofold = "254b52faad9d24f1c5e8e9d5791ff5213c221fe9";
   static const std::vector<BlobEntry> t = {
     {"af3", "alphafold3/af3.int8.bin.zst", r2},     // (Google DeepMind's: academic, non-commercial use, terms first)
     {"chai1", "chai1/chai1.int8.bin.zst", chaiRestraints},
@@ -107,6 +110,8 @@ inline const std::vector<BlobEntry>& blobTable() {
     {"helixfold3", "helixfold3/helixfold3.int8.bin.zst", "6174971c32c33c5b33ae57cc1d7b1a623b663854"},
     // Mol-1 (Molence Bio, Apache-2.0)
     {"mol1", "mol1/mol1.int8.bin.zst", mol1Dn},
+    // OFold (OTeam-AI4S, AGPL-3.0, redistributed with the OFold authors' permission; ofold.fp16/int8 beside it)
+    {"ofold", "ofold/ofold.bin.zst", ofold},
     {"esm2", "lm/esm2.bin.zst", r2},                // (chai-1's ESM2 3B: int8 as published, its only form)
     {"esmc", "lm/esmc.bin.zst", ef2c4},             // (ESMFold2's ESM-C 6B: int8 as published, its only form)
     // (ESMFold2-fast's ESM-C 300M and 600M, int8 as published - 1.6e-2 relRMS from the float model)
@@ -372,11 +377,11 @@ inline std::string ccd(const std::string& root) {
 // float32 blobs with its ESM-C 6B, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
-  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico", "helixfold3"};
+  static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico", "helixfold3", "ofold"};
   return m;
 }
 inline std::string modelNames() {
-  return "af3, boltz2, chai1, protenix2, protenix1, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico, helixfold3 (af3); model_1_ptm ... model_5_ptm, "
+  return "af3, boltz2, chai1, protenix2, protenix1, intellifold2, rosettafold3, opendde, opendde_v2, openbind0, openfold3, mol1, helico, helixfold3, ofold (af3); model_1_ptm ... model_5_ptm, "
          "model_1_multimer_v3 ... model_5_multimer_v3 (af2); ef2-fast-600m, ef2-fast-300m, ef2-fast, ef2, ef2.1-fast, ef2.1 (ef2); bioemu2 (bioemu2); rfd4p (rfd4p)";
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)

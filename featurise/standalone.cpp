@@ -1098,6 +1098,8 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("server").empty()) return serverClient(run, p);
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && normalizedJob(run.list);
+  if (run.model == "ofold" && (cifInput || !run.args.option("prepared").empty()))   // (before fetching: ofold_features.h)
+    throw std::runtime_error("ofold reads an AlphaFold 3 JSON job (--job=<job.json>) or --sequence; a CIF job is not ported for it");
   if (cifInput) checkCifJobFlags(run.list, run.out, "af3");
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "af3");
