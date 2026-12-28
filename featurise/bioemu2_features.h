@@ -514,23 +514,41 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
           if (!Json::absent(e.get("unpairedMsa"))) { c.hasUnpaired = true; c.unpairedMsa = e.get("unpairedMsa")->s; }
           if (!Json::absent(e.get("pairedMsa"))) { c.hasPaired = true; c.pairedMsa = e.get("pairedMsa")->s; }
         }
-        const Json* mods = e.get("modifications");
-        if (!Json::absent(mods))
-          for (auto& m : mods->a) {
-            const std::string field = kind == "protein" ? "ptmPosition" : "basePosition";
+        if (const Json* mods = e.get("modifications"); !Json::absent(mods)) {
+          if (!mods->isArray())
+            throw std::runtime_error("BioEmu2: modifications of chain " + cid + " must be an array");
+          const std::string field = kind == "protein" ? "ptmPosition" : "basePosition";
+          const std::string type = kind == "protein" ? "ptmType" : "modificationType";
+          std::set<int> positions;
+          for (const auto& m : mods->a) {
             const Json* at = m.get(field);
             if (at == nullptr || !at->isNumber() || !jsIsInteger(at->n) || at->n < 1 || at->n > (double)c.sequence.size())
               throw std::runtime_error("BioEmu2: a modification of chain " + cid + " needs a " + field + ", a number from 1 to " + std::to_string(c.sequence.size()));
-            for (auto& had : c.modifications)
-              if (had.position == (int)at->n)
-                throw std::runtime_error("BioEmu2: two modifications on residue "
-                                         + std::to_string((int)at->n) + " of chain " + cid);
-            c.modifications.push_back({text(m.get(kind == "protein" ? "ptmType" : "modificationType")), (int)at->n});
+            if (!positions.insert((int)at->n).second)
+              throw std::runtime_error("BioEmu2: two modifications on residue "
+                                       + std::to_string((int)at->n) + " of chain " + cid);
+            const Json* code = m.get(type);
+            if (!code || !code->isString() || trimWs(code->s).empty())
+              throw std::runtime_error("BioEmu2: a modification of chain " + cid + " needs a nonempty " + type);
+            c.modifications.push_back({code->s, (int)at->n});
           }
+        }
       } else if (kind == "ligand") {
-        const Json* codes = e.get("ccdCodes");
-        if (!Json::absent(codes) && codes->isArray()) for (auto& k : codes->a) c.ccdCodes.push_back(k.s);
-        if (!Json::absent(e.get("smiles"))) { c.hasSmiles = true; c.smiles = e.get("smiles")->s; }
+        if (const Json* codes = e.get("ccdCodes"); !Json::absent(codes)) {
+          if (!codes->isArray())
+            throw std::runtime_error("BioEmu2: ccdCodes of chain " + cid + " must be an array");
+          for (const auto& k : codes->a) {
+            if (!k.isString() || trimWs(k.s).empty())
+              throw std::runtime_error("BioEmu2: chain " + cid + " needs a nonempty string for each CCD code");
+            c.ccdCodes.push_back(k.s);
+          }
+        }
+        if (const Json* smiles = e.get("smiles"); !Json::absent(smiles)) {
+          if (!smiles->isString() || trimWs(smiles->s).empty())
+            throw std::runtime_error("BioEmu2: smiles of chain " + cid + " must be a nonempty string");
+          c.hasSmiles = true;
+          c.smiles = smiles->s;
+        }
         if (c.hasSmiles ? !c.ccdCodes.empty() : c.ccdCodes.empty())
           throw std::runtime_error("BioEmu2: " + where + " (ligand) is its ccdCodes or its smiles, one of them");
       } else {
