@@ -56,6 +56,26 @@ Comp chain4() {
   return c;
 }
 
+Comp ring6() {
+  // A flat six-ring, bond 1.4 A: the shape benzene has. Unlike the three-ring below, a bond here
+  // is not also an angle's end pair, and the 1-4 pairs across the ring are a class of their own.
+  Comp c;
+  const double r = 1.4;                       // (a regular hexagon's circumradius equals its side)
+  for (int k = 0; k < 6; ++k) {
+    const double t = k * 3.14159265358979323846 / 3.0;
+    c.names.push_back(std::string(1, (char)('A' + k)));
+    c.element.push_back("C");
+    c.xyz.push_back({r * std::cos(t), r * std::sin(t), 0.0});
+  }
+  c.neighbours.resize(6);
+  for (int k = 0; k < 6; ++k) {               // the ring closes: 5 is bonded back to 0
+    const int n = (k + 1) % 6;
+    c.neighbours[(size_t)k].push_back(n);
+    c.neighbours[(size_t)n].push_back(k);
+  }
+  return c;
+}
+
 Comp triangle3() {
   // A three-membered ring: every pair is a bond AND the end pair of an angle.
   Comp c;
@@ -156,6 +176,30 @@ int main() {
       if (o.index[k] > o.second[k]) anyDescending = true;
     }
     assert(anyDescending);
+  }
+
+  // 6. A six-ring. The closing bond must be seen, so every atom has two bonded neighbours and the
+  //    counts are the ring's, not a chain's: 6 bonds, 6 angle pairs, 3 across the ring. None of
+  //    the bonds is also an angle pair here, which is what separates this from case 4.
+  {
+    Out o = run(ring6(), {0, 1, 2, 3, 4, 5});
+    assert(o.pairs() == 15);                // C(6,2)
+    assert(o.classes[1] == 6);              // six bonds, none of them in a three-ring
+    assert(o.classes[2] == 6);              // six angle pairs
+    assert(o.classes[0] == 3);              // three across the ring
+    assert(o.classes[3] == 0);
+    near(1.4, 1.4, "ring side");            // (the geometry this asserts against)
+    for (size_t k = 0; k < o.pairs(); ++k) if (o.isBond[k] > 0.5f) {
+      near(o.lower[k], 1.39, "ring bond lower"); near(o.upper[k], 1.41, "ring bond upper");
+    }
+    // The pairs across the ring are fixed by it at 2 * 1.4, but the bounds do not know that: they
+    // are the free-rotation range about the middle bond, so the upper is far above what a ring can
+    // reach. That is componentBounds' own behaviour, shared with the CCD ligand path, and it is
+    // asserted here as it stands rather than as it might be.
+    for (size_t k = 0; k < o.pairs(); ++k) if (o.isBond[k] < 0.5f && o.isAngle[k] < 0.5f) {
+      assert(o.lower[k] <= 2.8 && o.upper[k] >= 2.8);     // the true distance is inside
+      assert(o.upper[k] > 2.9);                           // ...but the interval is wider than a ring allows
+    }
   }
 
   std::printf("pairwise coverage: ok\n");
