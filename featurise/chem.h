@@ -3949,11 +3949,31 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
     }
     for (const auto& centre : p.R.chiral) c.atoms[centre.atom].stereo = true;   // (rf3's chirality features: featurise.h chiralKeysOf)
     // AROMATIC only where RDKit's aromaticity model perceives it (component.js): an aryl-aryl bond is SINGLE
+    // Which double bonds the SMILES actually gives a geometry to. RDKit tags one E or Z only
+    // where a direction mark (/ or \) reaches both ends, and Protenix holds the tagged ones
+    // alone - so `CC=CC`, written without marks, and a symmetric `CC(C)=C(C)C`, which cannot
+    // carry any, are free there and were held here.
+    //
+    // 'N' says the source was asked and gives no geometry. A marked bond keeps 0 rather than
+    // claiming 'E' or 'Z': telling those apart is a CIP question the marks alone do not settle,
+    // and the gate does not need it, since the orientation is measured on the reference
+    // conformer either way.
+    std::vector<std::vector<size_t>> incident(p.g.atoms.size());
+    for (size_t b = 0; b < p.g.bonds.size(); ++b) {
+      incident[(size_t)p.g.bonds[b].from].push_back(b);
+      incident[(size_t)p.g.bonds[b].to].push_back(b);
+    }
+    auto marked = [&](int atom, size_t self) {
+      for (size_t e : incident[(size_t)atom])
+        if (e != self && p.g.bonds[e].sideAt(atom) != 0) return true;
+      return false;
+    };
     c.bonds.reserve(p.g.bonds.size());
     for (size_t b = 0; b < p.g.bonds.size(); ++b) {
       const Bond& bd = p.g.bonds[b];
       bool closer = bd.ring && !bd.fromOpener;
-      c.bonds.push_back({closer ? bd.to : bd.from, closer ? bd.from : bd.to, p.orders[b]});
+      const char stereo = p.orders[b] == 2 && !(marked(bd.from, b) && marked(bd.to, b)) ? 'N' : (char)0;
+      c.bonds.push_back({closer ? bd.to : bd.from, closer ? bd.from : bd.to, p.orders[b], stereo});
     }
     uniqueComps.push_back(std::move(c));
   }
