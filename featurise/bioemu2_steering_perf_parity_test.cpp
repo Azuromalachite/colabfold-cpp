@@ -679,6 +679,30 @@ LGX C4 SI1 SING N N
                           "rich multi-entity steeringTables");
   }
 
+  // The first bucket in both lookups has an empty key. The following
+  // residue on the explicit C-N edge also has an empty label.
+  {
+    Features f;
+    f.names = {"U", "V", "W", "C", "N", "X"};
+    f.atoms = f.atomsPadded = (int)f.names.size();
+    f.labels.resize(f.atoms);
+    f.residueIdx = {0, 0, 0, 0, 1, 1};
+    f.atomAsym.assign(f.atoms, 0);
+    f.molType.assign(f.atoms, PROTEIN);
+    f.residueType.assign(f.atoms, 2);
+    f.tokenIdxAtAtom = {0, 0, 0, 0, 1, 1};
+    f.element.assign(f.atoms, 6);
+    f.ints["asym_id"] = f.ints["entity_id"] = {0, 0};
+    f.ints["residue_index"] = {0, 1};
+    f.bondIndex = {{0, 1}, {1, 2}, {3, 4}, {4, 5}};
+    Stereo t;
+    t.bonds[""]["U_V"] = {1.25, 0.1};
+    t.angles[""]["U_V_W"] = {111.0, 0.2};
+    t.linkBonds["PEPTIDE"]["C_N"] = {1.5, 0.3};
+    t.linkAngles["PEPTIDE"]["C_N_X"] = {112.0, 0.4};
+    requireTablesBitEqual(steeringTables(f, t, nullptr), ref::steeringTables(f, t, nullptr), "empty label");
+  }
+
   // 4. Synthetic edge cases: duplicate atom names, >32 atoms in a residue, D-amino acid, self-loop bond, long atom names (>64 chars)
   {
     Features F;

@@ -256,8 +256,11 @@ struct Graph {
   bool angleFollowing(int oi, int c, int ok, std::string& out) const {
     return (sameResidue(c, ok) && hasFollowing(oi, c, out)) || (sameResidue(c, oi) && hasFollowing(c, ok, out));
   }
-  std::string_view followingOfEdge(int i, int j) const {
-    return isPeptidePair(i, j) ? (atomOf(i) == "N" ? resOf(i) : resOf(j)) : std::string_view();
+  // An edge can exist even when its following residue has an empty label.
+  bool followingOfEdge(int i, int j, std::string_view& out) const {
+    if (!isPeptidePair(i, j)) return false;
+    out = atomOf(i) == "N" ? resOf(i) : resOf(j);
+    return true;
   }
   bool isNaLinkBond(int i, int j) const {
     const std::string_view a = atomOf(i), b = atomOf(j);
@@ -607,7 +610,11 @@ inline ComponentBounds componentBounds(const tier2::Comp& c) {
   out.lower.assign(n, std::vector<double>(n, 0.0));
   out.upper.assign(n, std::vector<double>(n, 1000.0));
   if (n <= 1) return out;
-  std::vector<double> L((size_t)n * n, 0.0), U((size_t)n * n, 1000.0), vdwR((size_t)n);
+  // Each result row is already contiguous and disjoint from every other
+  // row. Relax in those rows to avoid two more n-by-n double matrices.
+  auto& L = out.lower;
+  auto& U = out.upper;
+  std::vector<double> vdwR((size_t)n);
   for (int i = 0; i < n; ++i) vdwR[i] = rvdw(c.element[i]);
   auto angleAt = [&](int i, int j, int k) {
     V3 u = sub(c.xyz[i], c.xyz[j]), v = sub(c.xyz[k], c.xyz[j]);
@@ -638,49 +645,45 @@ inline ComponentBounds componentBounds(const tier2::Comp& c) {
         h = 1000;
       }
       if (!std::isfinite(l) || !std::isfinite(h) || l < 0.0 || h < 0.0) allFinite = false;
-      L[(size_t)i * n + j] = L[(size_t)j * n + i] = l;
-      U[(size_t)i * n + j] = U[(size_t)j * n + i] = h;
+      L[i][j] = L[j][i] = l;
+      U[i][j] = U[j][i] = h;
     }
   if (allFinite) {
     // Non-negative symmetric finite bounds with diagonal (L=0, U=1000) keep row/col k invariant
     // at every step k, so relaxing only the upper triangle j > i is bit-identical to the full loop.
     for (int k = 0; k < n; ++k) {
-      double* uk = U.data() + (size_t)k * n;
-      double* lk = L.data() + (size_t)k * n;
-      for (int i = 0; i < k; ++i) { uk[i] = U[(size_t)i * n + k]; lk[i] = L[(size_t)i * n + k]; }
+      double* uk = U[k].data();
+      double* lk = L[k].data();
+      for (int i = 0; i < k; ++i) { uk[i] = U[i][k]; lk[i] = L[i][k]; }
       for (int i = 0; i < k; ++i) {
-        double* ui = U.data() + (size_t)i * n;
-        double* li = L.data() + (size_t)i * n;
+        double* ui = U[i].data();
+        double* li = L[i].data();
         const double uik = uk[i], lik = lk[i];
         detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, i + 1, k);
         detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, k + 1, n);
       }
       for (int i = k + 1; i < n; ++i) {
-        double* ui = U.data() + (size_t)i * n;
-        double* li = L.data() + (size_t)i * n;
+        double* ui = U[i].data();
+        double* li = L[i].data();
         const double uik = uk[i], lik = lk[i];
         detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, i + 1, n);
       }
     }
     for (int i = 0; i < n; ++i)
       for (int j = i + 1; j < n; ++j) {
-        L[(size_t)j * n + i] = L[(size_t)i * n + j];
-        U[(size_t)j * n + i] = U[(size_t)i * n + j];
+        L[j][i] = L[i][j];
+        U[j][i] = U[i][j];
       }
   } else {
     for (int k = 0; k < n; ++k)
       for (int i = 0; i < n; ++i)
         for (int j = 0; j < n; ++j) {
           if (i == j) continue;
-          double u = U[(size_t)i * n + k] + U[(size_t)k * n + j];
-          if (u < U[(size_t)i * n + j]) U[(size_t)i * n + j] = u;
-          double l = std::max(L[(size_t)i * n + k] - U[(size_t)k * n + j], L[(size_t)k * n + j] - U[(size_t)i * n + k]);
-          if (l > L[(size_t)i * n + j]) L[(size_t)i * n + j] = l;
+          double u = U[i][k] + U[k][j];
+          if (u < U[i][j]) U[i][j] = u;
+          double l = std::max(L[i][k] - U[k][j], L[k][j] - U[i][k]);
+          if (l > L[i][j]) L[i][j] = l;
         }
-  }
-  for (int i = 0; i < n; ++i) {
-    std::memcpy(out.lower[i].data(), L.data() + (size_t)i * n, (size_t)n * sizeof(double));
-    std::memcpy(out.upper[i].data(), U.data() + (size_t)i * n, (size_t)n * sizeof(double));
   }
   return out;
 }
@@ -939,13 +942,13 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   std::vector<float> bondLower, bondUpper; bondLower.reserve(nBonds); bondUpper.reserve(nBonds);
   std::vector<int> bondIndex(nBonds * 2);
   std::string_view cachedRes;
-  const detail::FastStereoTable::Bucket* cachedB = nullptr;
+  const detail::FastStereoTable::Bucket* cachedB = fBonds.bucket(cachedRes);
   for (size_t idx = 0; idx < nBonds; ++idx) {
     const int i = g.bonds[idx].first, j = g.bonds[idx].second;
     const std::string_view key = detail::joinCanon(g.atomOf(i), {}, g.atomOf(j), false, keyBuf, keyOvf);
     const bool same = g.sameResidue(i, j);
-    const std::string_view fol = g.followingOfEdge(i, j);
-    const bool hasF = !fol.empty();
+    std::string_view fol;
+    const bool hasF = g.followingOfEdge(i, j, fol);
     Ref3 r;
     if (g.isOrdinaryX[i] || g.isOrdinaryX[j]) {
       r = (same || hasF) ? lookupPooled(hasF ? fLinkBonds : fBonds, key, hasF, bondFb) : bondFb;
@@ -970,15 +973,14 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   std::vector<double> angleRef; angleRef.reserve(nAngles * 3);
   std::vector<float> angleLower, angleUpper; angleLower.reserve(nAngles); angleUpper.reserve(nAngles);
   std::vector<int> angleIndex(nAngles * 3);
-  cachedRes = {}; cachedB = nullptr;
+  cachedRes = {}; cachedB = fAngles.bucket(cachedRes);
   for (size_t idx = 0; idx < nAngles; ++idx) {
     const int i = g.angles[idx][0], k = g.angles[idx][1], c = g.angles[idx][2];
     const std::string_view key = detail::joinCanon(g.atomOf(i), g.atomOf(c), g.atomOf(k), true, keyBuf, keyOvf);
     const bool same = g.sameResidue(i, c) && g.sameResidue(c, k);
     std::string_view fol;
-    if (g.sameResidue(c, k)) fol = g.followingOfEdge(i, c);
-    if (fol.empty() && g.sameResidue(c, i)) fol = g.followingOfEdge(c, k);
-    const bool pep = !fol.empty();
+    const bool pep = (g.sameResidue(c, k) && g.followingOfEdge(i, c, fol)) ||
+                     (g.sameResidue(c, i) && g.followingOfEdge(c, k, fol));
     Ref3 r;
     if (g.isOrdinaryX[i] || g.isOrdinaryX[c] || g.isOrdinaryX[k]) {
       r = (same || pep) ? lookupPooled(pep ? fLinkAngles : fAngles, key, pep, angleFb) : angleFb;
