@@ -2171,10 +2171,11 @@ inline Af3Export exportAf3(const Args& args) {
   o.symmetriseBonds = D.symmetriseBonds; o.centreRefConformers = D.centreRefConformers;
   o.needChiralKeys = D.chiralCentres;
 #if LF_PHYS_GUIDE
-  // boltz2's and protenix2's ChiralAtomPotential steers every stereocentre, so those families
-  // need the keys too - rf3 is the only one the table asks for them (dialects.inc chiralCentres),
-  // because it alone reads chirality as an input feature.
-  if (D.constraintFamily == "boltz2" || D.name == "protenix2") o.needChiralKeys = true;
+  // boltz2's and protenix2's ChiralAtomPotential steers every stereocentre, so those families need
+  // the keys too under --physical-guidance - rf3 is the only one the table asks for them
+  // (dialects.inc chiralCentres), because it alone reads chirality as an input feature.
+  if (args.has("physical-guidance") && (D.constraintFamily == "boltz2" || D.name == "protenix2"))
+    o.needChiralKeys = true;
 #endif
   o.annotated = annotated;
   o.topologyCovalentBonds = topologyCovalentBonds;
@@ -2602,13 +2603,16 @@ inline Af3Export exportAf3(const Args& args) {
     }
   }
 #if LF_PHYS_GUIDE
-  // The inter-chain covalent bonds boltz2 and protenix2 hold together while they sample. These come
-  // from the job's declared bonds, not from its constraints, so this sits outside the block above
-  // and runs whether or not the job carries a constraint at all.
-  if (haveJob && (D.constraintFamily == "boltz2" || D.name == "protenix2"))
-    interchainBondPairs(batch, request.bonds, out);
-  if (D.constraintFamily == "boltz2" || D.name == "protenix2")
+  // Boltz runs every one of these under its physical_guidance_update steering argument, and
+  // --physical-guidance is that argument here. The tables are exported ONLY when it is given, so a
+  // job that does not ask carries none and the sampler finds nothing to act on - which is what
+  // keeps an asked job and an unasked one byte-identical in a batch or on a server.
+  if (args.has("physical-guidance") && (D.constraintFamily == "boltz2" || D.name == "protenix2")) {
+    // the inter-chain covalent bonds: a job's declared bonds, not its constraints, so this runs
+    // whether or not the job carries a constraint at all
+    if (haveJob) interchainBondPairs(batch, request.bonds, out);
     chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
+  }
 #endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
   // query and profile, including ligands. Real alignments use the MSA pool.
