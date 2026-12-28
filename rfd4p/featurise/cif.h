@@ -1,10 +1,10 @@
 // mmCIF, read natively: the tokeniser, the block reader and the `_atom_site` loop.
 //
 // Ported from `shared/rfd4p/pipeline/cif.js`'s `tokenizeCif`, `parseCifBlock` and the
-// `_atom_site` half of `parseCifToAtomArray`. This is the FIRST half of the structure path - what
-// comes straight out of the file. The second half is the chemistry the reference derives from it
-// (`is_polymer`, `chem_comp_type`, `atomic_number`, the leaving-atom flags, the id and entity
-// annotations and the bonds, which need the CCD tables), and it is not here yet.
+// `_atom_site` reader, derived chemistry (`deriveChemistry`), bonds (`buildBonds`) and chain/entity
+// ids (`computeIds`) of `parseCifToAtomArray`: both what comes straight out of the file and the
+// chemistry derived from it (`is_polymer`, `chem_comp_type`, `atomic_number`, leaving-atom flags,
+// id/entity annotations and bonds from the CCD tables).
 //
 // 🔴 ITS BAR IS THE REFERENCE'S OWN COLUMNS, FIELD BY FIELD - `gate.py`'s `cif` arm dumps what
 // `parseCifToAtomArray` produces and compares every column this reads. A reader that is merely

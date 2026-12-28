@@ -1,7 +1,7 @@
 // Crosslinks (af3x's `crosslinks`): the native twin of the crosslink row in web/entities.js and of
 // shared/chem/crosslinkers.js. A crosslinker is its reacted bridge, a component of its own (XL-<name>), bonded to the
 // two residues it joined: an NHS-ester end to K NZ / S OG / T OG1 / Y OH or residue 1's N, a diazirine end to the
-// residue's last side-chain atom. The data is generated (crosslinkers.inc, tools/gen-native-featuriser-tables.mjs).
+// residue's last side-chain atom. The data is generated (crosslinkers.inc, featurise/gen_crosslinkers.py).
 #pragma once
 #include <cctype>
 #include <optional>

@@ -9,7 +9,7 @@
 // a struct, and `throw new Error(m)` is `throw std::runtime_error(m)` with the same words.
 //
 // Two steps of restoreParsed are SEAMS (RestoreHooks): fixMobileHRestored (inchi-fixmobh.js) and restoreProtons
-// (inchi-protons.js), which re-InChIfy through inchi-norm.js and are not ported yet. By default each refuses.
+// (inchi-protons.js), ported in inchi_fixmobh.h (nativeRestoreHooks()) via inchi_norm.h. By default each refuses.
 // Included by inchi_order.h, after chem.h and canon_rank.h (rdkitViewOfGraph, rankMolAtoms, rdkitCleanUp,
 // rdkitBondOrder, parseSmiles).
 #pragma once
@@ -2276,7 +2276,7 @@ namespace lf::chem::inchi {
 // the result of fixMobileHRestored (inchi-fixmobh.js): {at2, byRevrs}
 struct FixedComponent { std::vector<RestoreAtom> at2; int byRevrs = 0; };
 
-// The two steps of restoreParsed that re-InChIfy through inchi-norm.js and are not ported yet. Each has the JS
+// The two steps of restoreParsed that re-InChIfy (ported in inchi_fixmobh.h via inchi_norm.h). Each has the JS
 // function's arguments and result: fixMobileHRestored(comp, at, built) -> {at2, byRevrs} (the JS also passes
 // stereoMarks(comp).sbParity, which a port computes from comp), and restoreProtons(parsed, restored, byRevrs) -> the
 // number of bare protons, rewriting `restored` in place. The defaults refuse.

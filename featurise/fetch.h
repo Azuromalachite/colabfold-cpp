@@ -372,9 +372,9 @@ inline std::string ccd(const std::string& root) {
 }
 
 // ---------------------------------------------------------------- by model: what each binary reads
-// Every model reads af3-any-model's file for it: the AF3 lineage its int8 blob, chai-1 with ESM2 3B beside its own; AlphaFold 2's ten models DeepMind's arrays as published,
-// each whole; ESMFold2 a trunk and its ESM-C tower - the released ESMFold2 and ESMFold2-Fast af3-any-model's
-// float32 blobs with its ESM-C 6B, every one read as published.
+// Every model reads af3-any-model's file for it: the AF3 lineage its int8 blob (OFold float32), chai-1 with ESM2 3B;
+// AlphaFold 2's ten models DeepMind's arrays re-stored int8, each whole; ESMFold2 a trunk and its ESM-C tower - the
+// released ESMFold2, ESMFold2.1 and Fast models as int8 blobs with their ESM-C tower, every one read as published.
 struct ModelWeights { std::string port; std::vector<std::string> dirs; };
 inline const std::vector<std::string>& af3Models() {
   static const std::vector<std::string> m = {"af3", "boltz2", "chai1", "protenix2", "protenix1", "intellifold2", "rosettafold3", "opendde", "opendde_v2", "openbind0", "openfold3", "mol1", "helico", "helixfold3", "ofold"};

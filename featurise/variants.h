@@ -37,7 +37,7 @@
 //               four heads of 32 (every width read off the blob's shapes, as Helico's are). Its featuriser is
 //               protenix2's in every row (colabfold-jax model_registry.py: PROTENIX_FAMILY shares every _FEATURISE
 //               entry, and every convention tuple names both), so it overrides nothing.
-// (included by dialect.h inside namespace lf)
+//   helixfold3  HelixFold3 (PaddleHelix, 2025-07-14): AlphaFold 3 base, overrides inline below. (included by dialect.h)
 
 struct FamilyVariant {
   const char* name;
