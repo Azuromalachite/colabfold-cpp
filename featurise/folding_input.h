@@ -1,6 +1,10 @@
 // Annotated CIF and file-backed JSON preparation for the native ports. The
 // product is the existing native job dialect, never a Python/JAX Input object.
 #pragma once
+#include <array>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include "af2_export.h"
 #include "input_files.h"
 #include "input_stereo.h"
@@ -107,24 +111,72 @@ inline std::pair<std::string, Json> controls(const Block& block) {
 
 inline void validateMsa(const std::string& text, size_t length, const std::string& where) {
   if (text.empty()) return;
-  std::istringstream in(text);
-  std::string line;
-  size_t row = 0, width = 0;
+  // ASCII whitespace matching std::isspace in C locale (' ', '\t', '\n', '\r', '\v', '\f').
+  static constexpr uint8_t kWs[256] = {
+    0,0,0,0,0,0,0,0, 0,1,1,1,1,1,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+  };
+  // 0 = lowercase insertion ('a'..'z'), 1 = aligned ('A'..'Z' or '-'), 2 = invalid.
+  static constexpr auto kMsaCls = [] {
+    std::array<uint8_t, 256> t{};
+    for (size_t i = 0; i < 256; ++i) t[i] = 2;
+    for (size_t c = 'a'; c <= 'z'; ++c) t[c] = 0;
+    for (size_t c = 'A'; c <= 'Z'; ++c) t[c] = 1;
+    t[(unsigned char)'-'] = 1;
+    return t;
+  }();
+  const char* const d = text.data();
+  const size_t n = text.size();
+  size_t pos = 0, row = 0, width = 0;
   auto check = [&] {
     if (row && width != length) throw std::runtime_error(where + " row " + std::to_string(row) +
         " has aligned length " + std::to_string(width) + "; expected " + std::to_string(length));
   };
-  while (std::getline(in, line)) {
-    line = trimWs(line);
-    if (line.empty() || line[0] == '#') continue;
-    if (line[0] == '>') { check(); ++row; width = 0; }
+  while (pos < n) {
+    const char* nl = (const char*)std::memchr(d + pos, '\n', n - pos);
+    const size_t lineEnd = nl ? (size_t)(nl - d) : n;
+    size_t a = pos, b = lineEnd;
+    pos = nl ? (lineEnd + 1) : n;
+    while (a < b && kWs[(unsigned char)d[a]]) ++a;
+    while (b > a && kWs[(unsigned char)d[b - 1]]) --b;
+    if (a == b || d[a] == '#') continue;
+    if (d[a] == '>') { check(); ++row; width = 0; }
     else {
       if (!row) throw std::runtime_error(where + " must be FASTA/A3M text beginning with >");
-      for (unsigned char c : line) {
-        if (c >= 'a' && c <= 'z') continue;
-        if ((c >= 'A' && c <= 'Z') || c == '-') ++width;
-        else throw std::runtime_error(where + " contains an invalid alignment character");
+      uint8_t bad = 0;
+      size_t i = a;
+#if LF_JSON_SIMD && !defined(__CUDACC__)
+      const __m128i kBiasUpper = _mm_set1_epi8(63);    // c + 63 < -102 (signed) iff c in ['A'..'Z']
+      const __m128i kBiasLower = _mm_set1_epi8(31);    // c + 31 < -102 (signed) iff c in ['a'..'z']
+      const __m128i kLimit = _mm_set1_epi8(-102);
+      const __m128i kDash = _mm_set1_epi8('-');
+      const __m128i kZero = _mm_setzero_si128();
+      while (i + 16 <= b) {
+        const size_t chunkEnd = std::min(b, i + 16 * 128);  // <=128 blocks prevents uint8 lane overflow
+        __m128i sumAligned = kZero;
+        __m128i allValid = _mm_set1_epi8(-1);
+        for (; i + 16 <= chunkEnd; i += 16) {
+          const __m128i v = _mm_loadu_si128((const __m128i*)(d + i));
+          const __m128i isUpper = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasUpper), kLimit);
+          const __m128i isLower = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasLower), kLimit);
+          const __m128i isDash = _mm_cmpeq_epi8(v, kDash);
+          const __m128i isAligned = _mm_or_si128(isUpper, isDash);
+          sumAligned = _mm_sub_epi8(sumAligned, isAligned);
+          allValid = _mm_and_si128(allValid, _mm_or_si128(isAligned, isLower));
+        }
+        if (_mm_movemask_epi8(allValid) != 0xFFFF) { bad = 1; break; }
+        const __m128i sad = _mm_sad_epu8(sumAligned, kZero);
+        width += (size_t)_mm_cvtsi128_si32(sad) + (size_t)_mm_cvtsi128_si32(_mm_srli_si128(sad, 8));
       }
+#endif
+      if (!bad) {
+        for (; i < b; ++i) {
+          const uint8_t cls = kMsaCls[(unsigned char)d[i]];
+          bad |= (cls & 2u);
+          width += (cls & 1u);
+        }
+      }
+      if (bad) throw std::runtime_error(where + " contains an invalid alignment character");
     }
   }
   if (!row) throw std::runtime_error(where + " contains no alignment rows");
@@ -395,11 +447,27 @@ inline std::string structuralReference(const Block& entry, const std::string& co
 }
 
 inline std::vector<rfd4p::cif::Bond> structuralBonds(rfd4p::cif::AtomSite& atoms, const Block& source) {
-  Block normalized = source;
-  if (normalized.count("struct_conn") && normalized.at("struct_conn").count("conn_type_id"))
-    for (auto& type : normalized.at("struct_conn").at("conn_type_id"))
-      if (type == "disulf") type = "covale";
-  return rfd4p::cif::buildBonds(atoms, normalized);
+  auto scIt = source.find("struct_conn");
+  if (scIt != source.end()) {
+    auto ctIt = scIt->second.find("conn_type_id");
+    if (ctIt != scIt->second.end()) {
+      bool hasDisulf = false;
+      for (const auto& type : ctIt->second) {
+        if (type == "disulf") { hasDisulf = true; break; }
+      }
+      if (hasDisulf) {
+        // buildBonds(..., sanitize=false) only reads chem_comp_bond and struct_conn; avoid deep-copying atom_site.
+        Block normalized;
+        if (auto ccbIt = source.find("chem_comp_bond"); ccbIt != source.end())
+          normalized.emplace("chem_comp_bond", ccbIt->second);
+        auto& sc = normalized.emplace("struct_conn", scIt->second).first->second;
+        for (auto& type : sc.at("conn_type_id"))
+          if (type == "disulf") type = "covale";
+        return rfd4p::cif::buildBonds(atoms, normalized);
+      }
+    }
+  }
+  return rfd4p::cif::buildBonds(atoms, source);
 }
 
 // A structure given as a job folds without its waters, as stock AlphaFold 3's from_mmcif
@@ -409,27 +477,55 @@ inline bool isWater(const std::string& code) { return code == "HOH" || code == "
 
 inline void validateAtomIdentities(const rfd4p::cif::AtomSite& atoms, const ComponentSource& components,
                                    const std::string& model) {
-  std::map<std::pair<std::string, bool>, Component> references;
+  auto eqUpperCI = [](const std::string& upRef, const std::string& raw) -> bool {
+    if (upRef.size() != raw.size()) return false;
+    for (size_t k = 0; k < upRef.size(); ++k) {
+      unsigned char c = (unsigned char)raw[k];
+      if (c >= 'a' && c <= 'z') c = (unsigned char)(c - ('a' - 'A'));
+      if ((char)c != upRef[k]) return false;
+    }
+    return true;
+  };
+  using AtomElMap = std::unordered_map<std::string, std::string>;
+  std::unordered_map<std::string, AtomElMap> refMap[2];
   const auto& standard = standardComponentTexts();
+  const bool fixedLigRef = annotatedPolicy(model).fixedLigandReference;
+  const AtomElMap* lastMap = nullptr;
+  std::string lastCode;
+  bool lastFixed = false;
   for (size_t i = 0; i < atoms.n; ++i) {
     if (rfd4p::links::isHydrogen(atoms.element[i])) continue; // Predictors consume heavy atoms.
     if (isWater(atoms.resName[i])) continue;                    // Dropped by structural().
     const auto& code = atoms.resName[i];
     // Canonical polymers use fixed exporter tables; BioEmu also uses these for
     // canonical CCD ligands. All other entries follow ComponentSource precedence.
-    const bool fixed = standard.count(code) && (atoms.isPolymer[i] || annotatedPolicy(model).fixedLigandReference);
-    const auto key = std::make_pair(code, fixed);
-    auto entry = references.find(key);
-    if (entry == references.end())
-      entry = references.emplace(key, fixed ? parseCcdComponent(standard.at(code)) : components.get(code)).first;
-    const auto& graph = entry->second.graph;
-    const auto found = std::find(graph.names.begin(), graph.names.end(), atoms.atomName[i]);
+    const bool fixed = (atoms.isPolymer[i] || fixedLigRef) && standard.count(code);
+    const AtomElMap* atomEl = nullptr;
+    if (lastMap && lastFixed == fixed && code == lastCode) {
+      atomEl = lastMap;
+    } else {
+      auto& byCode = refMap[fixed ? 1 : 0];
+      auto it = byCode.find(code);
+      if (it == byCode.end()) {
+        const Component comp = fixed ? parseCcdComponent(standard.at(code)) : components.get(code);
+        AtomElMap m;
+        m.reserve(comp.graph.names.size() * 2 + 1);
+        for (size_t k = 0; k < comp.graph.names.size(); ++k)
+          m.emplace(comp.graph.names[k], upper(comp.graph.elements[k]));
+        it = byCode.emplace(code, std::move(m)).first;
+      }
+      atomEl = &it->second;
+      lastMap = atomEl;
+      lastCode = code;
+      lastFixed = fixed;
+    }
+    const auto found = atomEl->find(atoms.atomName[i]);
     // Subsets are valid. Do not equate reaction-dependent charges or accept an
     // alt_atom_id that the sequence/export path cannot map back to its source.
-    if (found == graph.names.end() || upper(graph.elements[found - graph.names.begin()]) != upper(atoms.element[i]))
+    if (found == atomEl->end() || !eqUpperCI(found->second, atoms.element[i]))
       throw std::runtime_error("atom_site chemistry at " + atoms.chainId[i] + ":" + std::to_string(atoms.resId[i]) +
           " " + code + ":" + atoms.atomName[i] + " (" + atoms.element[i] + ") conflicts with its component definition: " +
-          (found == graph.names.end() ? "unknown atom name" : "element mismatch"));
+          (found == atomEl->end() ? "unknown atom name" : "element mismatch"));
   }
 }
 
@@ -438,11 +534,15 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     throw std::runtime_error("Native folding cannot consume JAX-prepared residue aliases; use the original CIF");
   Prepared out; out.source = block;
   if (!block.count("atom_site")) throw std::runtime_error("A sequence-only CIF requires folding_input mode=json");
+  const auto& atomSite = block.at("atom_site");
   auto atoms = rfd4p::cif::readAtomSite(block);
   if (!atoms.n) throw std::runtime_error("CIF contains no atoms in its first conformer");
-  for (auto row : atoms.selected)
-    if (!absent(at(block.at("atom_site"), "pdbx_PDB_ins_code", row)))
-      throw std::runtime_error("Native folding cannot yet preserve residue insertion codes; use an explicitly renumbered input");
+  if (auto insIt = atomSite.find("pdbx_PDB_ins_code"); insIt != atomSite.end()) {
+    const auto& insCol = insIt->second;
+    for (auto row : atoms.selected)
+      if (!absent(insCol.at(row)))
+        throw std::runtime_error("Native folding cannot yet preserve residue insertion codes; use an explicitly renumbered input");
+  }
   rfd4p::cif::deriveChemistry(atoms, block);
   bool observed = false;
   for (size_t i = 0; i < atoms.n; ++i) observed |= std::isfinite(atoms.x[i]) && std::isfinite(atoms.y[i]) && std::isfinite(atoms.z[i]);
@@ -450,44 +550,82 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   // An atom-index annotation cannot survive an implicit model/altloc selection.
   bool indexed = false;
   for (const auto& [name, cols] : block) if (cols.count("idx0")) indexed = true;
-  if (indexed && atoms.n != block.at("atom_site").begin()->second.size())
+  if (indexed && atoms.n != atomSite.begin()->second.size())
     throw std::runtime_error("Ambiguous atom indices after CIF model/alternate-location selection");
   for (const auto& [name, cols] : block)
     if (name.rfind("condition_", 0) == 0 && !knownCondition(name))
       throw std::runtime_error("Native folding has no encoder for " + name);
-  for (const auto& [name, vals] : block.at("atom_site"))
+  for (const auto& [name, vals] : atomSite)
     if ((name.rfind("condition_", 0) == 0 || name.rfind("mask_", 0) == 0) && !knownCondition(name))
       throw std::runtime_error("Native folding has no encoder for " + name);
 
   ComponentSource components(args);
   components.annotated = true;
   std::string userCcd;
-  std::set<std::string> needed, entities;
+  std::unordered_set<std::string_view> needed, entities;
+  const auto entIt = atomSite.find("label_entity_id");
+  const std::vector<std::string>* entCol = entIt != atomSite.end() ? &entIt->second : nullptr;
+  static const std::string kQmark = "?";
+  std::string_view lastResName, lastEntId;
   for (size_t i = 0; i < atoms.n; ++i) if (!isWater(atoms.resName[i])) {
-    needed.insert(atoms.resName[i]);
-    entities.insert(at(block.at("atom_site"), "label_entity_id", atoms.selected[i]));
+    const std::string_view rn = atoms.resName[i];
+    if (needed.empty() || rn != lastResName) { needed.insert(rn); lastResName = rn; }
+    const std::string_view eid = entCol ? std::string_view(entCol->at(atoms.selected[i])) : std::string_view(kQmark);
+    if (entities.empty() || eid != lastEntId) { entities.insert(eid); lastEntId = eid; }
   }
-  if (block.count("entity_poly_seq")) {
-    const auto& seq = block.at("entity_poly_seq");
-    if (seq.count("mon_id")) for (size_t i = 0; i < seq.at("mon_id").size(); ++i)
-      if (entities.count(at(seq, "entity_id", i))) needed.insert(at(seq, "mon_id", i));
+  if (auto seqIt = block.find("entity_poly_seq"); seqIt != block.end()) {
+    const auto& seq = seqIt->second;
+    if (auto monIt = seq.find("mon_id"); monIt != seq.end()) {
+      const auto& mons = monIt->second;
+      const auto seqEntIt = seq.find("entity_id");
+      const std::vector<std::string>* seqEntCol = seqEntIt != seq.end() ? &seqEntIt->second : nullptr;
+      for (size_t i = 0; i < mons.size(); ++i) {
+        const std::string_view eid = seqEntCol ? std::string_view(seqEntCol->at(i)) : std::string_view(kQmark);
+        if (entities.count(eid)) needed.insert(mons[i]);
+      }
+    }
   }
   if (block.count("chem_comp")) {
     const auto& comp = block.at("chem_comp");
-    if (comp.count("id")) for (const auto& code : comp.at("id")) {
-      if (!needed.count(code)) continue;
-      Block entry;
-      for (const auto* cat : {"chem_comp", "chem_comp_atom", "chem_comp_bond"}) {
-        auto it = block.find(cat);
-        if (it == block.end()) continue;
-        const char* id = std::string(cat) == "chem_comp" ? "id" : "comp_id";
-        if (!it->second.count(id)) throw std::runtime_error(std::string(cat) + " lacks " + id);
-        for (size_t i = 0; i < it->second.at(id).size(); ++i)
-          if (it->second.at(id)[i] == code)
-            for (const auto& [key, values] : it->second) entry[cat][key].push_back(values[i]);
+    if (comp.count("id")) {
+      const auto& compIds = comp.at("id");
+      bool anyNeeded = false;
+      for (const auto& code : compIds) if (needed.count(code)) { anyNeeded = true; break; }
+      if (anyNeeded) {
+        static constexpr const char* kCompCats[3] = {"chem_comp", "chem_comp_atom", "chem_comp_bond"};
+        static constexpr const char* kCompIdCols[3] = {"id", "comp_id", "comp_id"};
+        const Category* catPtrs[3] = {nullptr, nullptr, nullptr};
+        std::unordered_map<std::string_view, std::vector<size_t>> catRows[3];
+        for (int ci = 0; ci < 3; ++ci) {
+          auto it = block.find(kCompCats[ci]);
+          if (it == block.end()) continue;
+          auto idIt = it->second.find(kCompIdCols[ci]);
+          if (idIt == it->second.end())
+            throw std::runtime_error(std::string(kCompCats[ci]) + " lacks " + kCompIdCols[ci]);
+          catPtrs[ci] = &it->second;
+          const auto& ids = idIt->second;
+          for (size_t i = 0; i < ids.size(); ++i)
+            if (needed.count(ids[i])) catRows[ci][ids[i]].push_back(i);
+        }
+        for (const auto& code : compIds) {
+          if (!needed.count(code)) continue;
+          Block entry;
+          for (int ci = 0; ci < 3; ++ci) {
+            if (!catPtrs[ci]) continue;
+            auto rowIt = catRows[ci].find(code);
+            if (rowIt == catRows[ci].end()) continue;
+            auto& dstCat = entry[kCompCats[ci]];
+            const auto& rows = rowIt->second;
+            for (const auto& [key, values] : *catPtrs[ci]) {
+              auto& dstCol = dstCat[key];
+              dstCol.reserve(rows.size());
+              for (size_t row : rows) dstCol.push_back(values[row]);
+            }
+          }
+          // A chem_comp identity row alone does not override a complete dictionary.
+          if (entry.count("chem_comp_atom")) userCcd += structuralReference(entry, code, components);
+        }
       }
-      // A chem_comp identity row alone does not override a complete dictionary.
-      if (entry.count("chem_comp_atom")) userCcd += structuralReference(entry, code, components);
     }
   }
   if (!userCcd.empty()) components.addUserCcd(userCcd);
@@ -497,23 +635,45 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   int waters = 0;
   std::map<std::string, std::vector<int>> chainResidues;
   std::vector<std::string> chainOrder;
-  std::set<std::tuple<std::string, int, std::string, std::string>> seen;
+  std::set<std::tuple<std::string_view, int, std::string_view, std::string_view>> seen;
   const auto starts = rfd4p::cif::residueSegments(atoms);
+  residues.reserve(starts.size());
+  std::vector<std::string_view> resAtomNames;
+  resAtomNames.reserve(32);
+  std::unordered_set<std::string_view> resAtomNamesLarge;
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
     const int first = starts[r];
     if (isWater(atoms.resName[first])) { ++waters; continue; }
     SourceResidue res{atoms.chainId[first], componentKind(atoms, first), atoms.resName[first],
         atoms.resId[first], atoms.authSeqId[first], atoms.insCode[first], {}};
-    if (!seen.emplace(res.chain, res.label, res.insertion, res.code).second)
+    if (!seen.emplace(atoms.chainId[first], res.label, atoms.insCode[first], atoms.resName[first]).second)
       throw std::runtime_error("Noncontiguous or duplicate CIF residue identity");
-    if (!chainResidues.count(res.chain)) chainOrder.push_back(res.chain);
-    chainResidues[res.chain].push_back((int)residues.size());
-    std::set<std::string> names;
-    for (int i = first; i < starts[r + 1]; ++i) {
-      if (!names.insert(atoms.atomName[i]).second) throw std::runtime_error("Duplicate atom name in CIF residue");
-      res.atoms.push_back(i); atomResidue[i] = (int)residues.size();
+    auto& cr = chainResidues[res.chain];
+    if (cr.empty()) chainOrder.push_back(res.chain);
+    const int resIdx = (int)residues.size();
+    cr.push_back(resIdx);
+    const int end = starts[r + 1];
+    const int count = end - first;
+    res.atoms.reserve((size_t)count);
+    if (count <= 32) {
+      resAtomNames.clear();
+      for (int i = first; i < end; ++i) {
+        const std::string_view nm = atoms.atomName[i];
+        for (std::string_view prev : resAtomNames)
+          if (prev == nm) throw std::runtime_error("Duplicate atom name in CIF residue");
+        resAtomNames.push_back(nm);
+        res.atoms.push_back(i); atomResidue[i] = resIdx;
+      }
+    } else {
+      resAtomNamesLarge.clear();
+      resAtomNamesLarge.reserve((size_t)count * 2);
+      for (int i = first; i < end; ++i) {
+        if (!resAtomNamesLarge.emplace(atoms.atomName[i]).second)
+          throw std::runtime_error("Duplicate atom name in CIF residue");
+        res.atoms.push_back(i); atomResidue[i] = resIdx;
+      }
     }
-    residues.push_back(res);
+    residues.push_back(std::move(res));
   }
   if (waters) fprintf(stderr, "job: dropped %d water%s, as AlphaFold 3 does\n", waters, waters == 1 ? "" : "s");
   auto bonds = structuralBonds(atoms, block);
@@ -521,20 +681,24 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   // structural topology. Metal coordination is refused by resolveJson below.
   Json pairs = array(), orders = array(), types = array();
   const auto model = args.option("family", "alphafold3");
-  std::set<std::pair<int, int>> residuePairs;
+  const auto policy = annotatedPolicy(model);
+  auto packResPair = [](int a, int b) -> uint64_t {
+    return ((uint64_t)(uint32_t)a << 32) | (uint32_t)b;
+  };
+  std::unordered_set<uint64_t> residuePairs;
   std::vector<int> position(residues.size());
   for (const auto& [chain, rs] : chainResidues)
     for (size_t i = 0; i < rs.size(); ++i) position[rs[i]] = (int)i + 1;
   for (const auto& b : bonds) {
     int l = atomResidue[b.u], r = atomResidue[b.v];
     if (l == r || l < 0 || r < 0) continue;  // within a residue, or to a dropped water
-    if (annotatedPolicy(model).singleInterResidue && b.type != rfd4p::tables::BT_ANY && b.type != rfd4p::tables::BT_SINGLE)
+    if (policy.singleInterResidue && b.type != rfd4p::tables::BT_ANY && b.type != rfd4p::tables::BT_SINGLE)
       throw std::runtime_error(model + " supports only single inter-residue bonds");
     // These families retain standard proteins as one token per residue.
-    if (annotatedPolicy(model).oneResiduePairEdge &&
+    if (policy.oneResiduePairEdge &&
         residues[l].kind == "protein" && residues[r].kind == "protein" &&
         aminoAcids().count(residues[l].code) && aminoAcids().count(residues[r].code) &&
-        !residuePairs.insert(std::minmax(l, r)).second)
+        !residuePairs.insert(packResPair(std::min(l, r), std::max(l, r))).second)
       throw std::runtime_error(model + " cannot represent multiple atom links between residue pair " +
           residues[l].chain + ":" + std::to_string(residues[l].author) + " and " +
           residues[r].chain + ":" + std::to_string(residues[r].author) + ": they collapse onto one token bond");
@@ -613,6 +777,21 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   for (const auto& [chain, groups] : frames) if (groups.size() > 1)
     throw std::runtime_error("Chain " + chain + " has multiple independent coordinate frames");
 
+  // Pre-index single inter-residue polymer backbone links once in O(|E|) instead of scanning all bonds per residue.
+  std::unordered_set<uint64_t> proteinBackboneLinks, nucleicBackboneLinks;
+  proteinBackboneLinks.reserve(residues.size());
+  for (const auto& b : bonds) {
+    if (b.type != 1) continue;
+    const int ru = atomResidue[b.u], rv = atomResidue[b.v];
+    if (ru < 0 || rv < 0 || ru == rv) continue;
+    const auto& nu = atoms.atomName[b.u];
+    const auto& nv = atoms.atomName[b.v];
+    if (nu == "C" && nv == "N") proteinBackboneLinks.insert(packResPair(ru, rv));
+    else if (nv == "C" && nu == "N") proteinBackboneLinks.insert(packResPair(rv, ru));
+    else if (nu == "O3'" && nv == "P") nucleicBackboneLinks.insert(packResPair(ru, rv));
+    else if (nv == "O3'" && nu == "P") nucleicBackboneLinks.insert(packResPair(rv, ru));
+  }
+
   for (const auto& chain : chainOrder) {
     const auto& rs = chainResidues.at(chain);
     const auto kind = residues[rs[0]].kind;
@@ -620,18 +799,14 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     field(body, "id") = value(chain);
     std::string sequence;
     int modelIndex = 1;
+    const auto& backboneLinks = (kind == "protein") ? proteinBackboneLinks : nucleicBackboneLinks;
     for (size_t p = 0; p < rs.size(); ++p) {
       const auto& r = residues[rs[p]];
       if (r.kind != kind) throw std::runtime_error("Mixed polymer kinds within chain " + chain);
       numbers.a.push_back(number(r.author));
       if (p) {
         const auto& prev = residues[rs[p-1]];
-        bool linked = false;
-        const std::string tail = kind == "protein" ? "C" : "O3'", head = kind == "protein" ? "N" : "P";
-        for (const auto& b : bonds) if (b.type == 1) {
-          auto match = [&](int l, int rr) { return atomResidue[l] == rs[p-1] && atomResidue[rr] == rs[p] && atoms.atomName[l] == tail && atoms.atomName[rr] == head; };
-          linked |= match(b.u, b.v) || match(b.v, b.u);
-        }
+        const bool linked = backboneLinks.count(packResPair(rs[p-1], rs[p])) != 0;
         modelIndex += linked ? 1 : std::max(1, r.label - prev.label);
       }
       models.a.push_back(number(modelIndex));
