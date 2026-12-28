@@ -151,6 +151,7 @@ struct FeaturiseOptions {
   bool useFlatMsa = false;
   FlatMsaRows flatMsa;
   bool needChiralKeys = true;                     // rf3: false skips unused chiral-centre lookup table
+  bool protenixChiralKeys = false;                // guidance only, one key per sorted neighbour triple
 };
 
 struct Batch {
@@ -568,13 +569,22 @@ inline std::vector<char> componentStereoCentres(const CompGraph& graph, const st
   return out;
 }
 
+// Protenix geometry_featurizer.py excludes the entire component if any atom is in this set.
+inline bool protenixGeometryMetal(int z) {
+  return z == 3 || z == 4 || (z >= 11 && z <= 13) || (z >= 19 && z <= 31) ||
+         (z >= 37 && z <= 51) || (z >= 55 && z <= 84) || (z >= 87 && z <= 118);
+}
+
 // a component's chiral plane-pair keys, as its own atom indices - RoseTTAFold3's featuriser (atomworks chirals.py,
 // take_first_chiral_subordering false): every stereocentre with 3 or 4 explicit heavy neighbours, those sorted, each
 // side (i, j, k) of them and each pair in it, all keys sorted; [from, from + count) one component of a ligand chain
 // (featurise.js chiralKeysOf)
 inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>& atoms, const std::vector<CompBond>& bonds,
-                                                    int from = 0, int count = -1, const std::vector<char>* stereo = nullptr) {
+                                                  int from = 0, int count = -1, const std::vector<char>* stereo = nullptr,
+                                                  bool protenix = false) {
   if (count < 0) count = (int)atoms.size();
+  if (protenix) for (int c = from; c < from + count; ++c)
+    if (protenixGeometryMetal(atoms[c].element)) return {};
   std::map<int, std::vector<int>> nb;
   for (auto& bd : bonds) {
     if (bd.from < from || bd.from >= from + count || bd.to < from || bd.to >= from + count) continue;
@@ -587,11 +597,13 @@ inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>&
     std::sort(bonded.begin(), bonded.end());
     if (bonded.size() != 3 && bonded.size() != 4) continue;
     // (not a P or S bonded to two oxygens, R or S in the CCD as ATP's PA and PB are: atomworks get_chiral_centers)
-    if ((atoms[c].element == 15 || atoms[c].element == 16) &&
+    if (!protenix && (atoms[c].element == 15 || atoms[c].element == 16) &&
         std::count_if(bonded.begin(), bonded.end(), [&](int k) { return atoms[k].element == 8; }) >= 2) continue;
     const int n = (int)bonded.size();
     for (int a = 0; a < n; ++a) for (int b = a + 1; b < n; ++b) for (int d = b + 1; d < n; ++d) {
       int side[3] = {bonded[a], bonded[b], bonded[d]};
+      // Sort and choose before atom-name remapping. Retain the centre-first key layout here.
+      if (protenix) { keys.push_back({c, side[0], side[1], side[2]}); continue; }
       static const int order[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}};
       for (auto& o : order) keys.push_back({c, side[o[0]], side[o[1]], side[o[2]]});
     }
@@ -2838,6 +2850,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     std::vector<int> slotFlats((size_t)std::max(0, DENSE));
     for (int r = 0; r < (int)residues.size(); ++r) {
       const ModifiedSpan* span = modSpanOfRes[(size_t)r];
+      // Protenix inference sets exclude_std_residue. Ligand components are handled below.
+      if (o.protenixChiralKeys && (!span || span->standard)) continue;
       if (span) {
         if (span->oneToken || !residues[r].modified) continue;
         std::map<std::string, int> where;
@@ -2852,7 +2866,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         }
         const std::vector<char> centres = !whole.graph.fromCcd ? std::vector<char>()
             : componentStereoCentres(whole.graph, whole.atoms, 0, (int)whole.atoms.size());
-        for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, 0, -1, !whole.graph.fromCcd ? nullptr : &centres))
+        for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, 0, -1, !whole.graph.fromCcd ? nullptr : &centres,
+                                      o.protenixChiralKeys))
           emit({whole.atoms[key[0]].name, whole.atoms[key[1]].name, whole.atoms[key[2]].name, whole.atoms[key[3]].name}, where);
         continue;
       }
@@ -2903,7 +2918,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         const std::vector<char> centres = !graph.fromCcd ? std::vector<char>()
             : componentStereoCentres(graph, whole.atoms, wholeParts[p].from, wholeParts[p].count);
         for (auto& key : chiralKeysOf(whole.atoms, whole.bonds, wholeParts[p].from, wholeParts[p].count,
-                                      !graph.fromCcd ? nullptr : &centres))
+                                      !graph.fromCcd ? nullptr : &centres, o.protenixChiralKeys))
           emit({whole.atoms[key[0]].name, whole.atoms[key[1]].name, whole.atoms[key[2]].name, whole.atoms[key[3]].name}, where);
       }
     }

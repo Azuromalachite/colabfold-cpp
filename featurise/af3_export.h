@@ -1279,7 +1279,7 @@ inline void interchainBondPairs(Batch& batch, const std::vector<DeclaredBond>& b
 }
 #endif
 
-// The stereocentres Boltz-2 steers, with the handedness their reference conformer takes.
+// Stereocentres and the handedness their reference conformer takes.
 //
 // 🔴 THERE IS A SECOND SOURCE FOR THESE FACTS. bioemu2_steering.h ligandTables() already builds
 // chiral_atom_index / chiral_atom_orientations, stereo_bond_index / stereo_bond_orientations and
@@ -1293,18 +1293,17 @@ inline void interchainBondPairs(Batch& batch, const std::vector<DeclaredBond>& b
 // boltz/model/potentials/potentials.py ChiralAtomPotential and protenix/tfg/potentials.py's of
 // the same name: a flat bottom on the SIGNED dihedral phi, bounded [buffer, +inf) where the
 // reference sign is positive and (-inf, -buffer] where it is negative, k = 1. Boltz's buffer is
-// 0.52360 rad. Protenix ships its own at weight 0 (configs_base.py), so this table is Boltz-2's.
+// 0.52360 rad. Protenix uses a projection with buffer 0.6155 and zero gradient weight.
 //
-// chiralKeys already names every stereocentre's atoms as dense slots, four at a time, and holds
-// EVERY ordering of every neighbour triple, since RF3 sums over them. One quadruple fixes a
-// centre's handedness, so the first of each centre is taken and the rest dropped.
+// Boltz takes the first usable key per centre. Protenix receives one key per distinct sorted
+// neighbour triple and wants the centre last. Measure the sign after this permutation.
 //
 // The orientation is measured on refPos, the reference conformer: the sign the dihedral takes
 // there is the sign to keep. Boltz indexes from RDKit's chiral tags instead, so this is an
 // equivalent constraint rather than the same table - it means "keep the reference handedness",
 // which is what the potential is for.
 inline void chiralGuidance(const std::vector<int>& chiralKeys, const std::vector<float>& refPos,
-                           std::vector<float>& index, std::vector<float>& orient) {
+                           std::vector<float>& index, std::vector<float>& orient, bool protenix = false) {
   index.clear(); orient.clear();
 #if LF_PHYS_GUIDE
   auto at = [&](int slot, int c) { return (double)refPos[(size_t)slot * 3 + (size_t)c]; };
@@ -1331,20 +1330,26 @@ inline void chiralGuidance(const std::vector<int>& chiralKeys, const std::vector
   };
   int lastCentre = -1;
   for (size_t k = 0; k + 3 < chiralKeys.size(); k += 4) {
-    const int* q = &chiralKeys[k];
-    if (q[0] == lastCentre) continue;                 // (one quadruple a centre; the rest repeat it)
+    const int* key = &chiralKeys[k];
+    if (!protenix && key[0] == lastCentre) continue;
+    const int centreLast[4] = {key[1], key[2], key[3], key[0]};
+    const int* q = protenix ? centreLast : key;
     bool inRange = true;
     for (int c = 0; c < 4; ++c)
       if (q[c] < 0 || (size_t)(q[c] * 3 + 2) >= refPos.size()) inRange = false;
     if (!inRange) continue;
     const double p = phi(q);
-    if (!(std::fabs(p) > 0.1)) continue;              // (a nearly flat centre names no handedness: an ideal one measures 0.6155)
-    lastCentre = q[0];
+    // A flat centre names no handedness, and it can read either 0 OR pi: both are the planar
+    // arrangement, seen from the two sides (NOS, colabfold-agents#8, 8149785240).
+    constexpr double LF_PI = 3.14159265358979323846;
+    if (!(std::fabs(p) > 0.1)) continue;              // (an ideal centre measures 0.6155)
+    if (std::fabs(std::fabs(p) - LF_PI) <= 0.1) continue;
+    lastCentre = key[0];
     for (int c = 0; c < 4; ++c) index.push_back((float)q[c]);
     orient.push_back(p > 0 ? 1.f : -1.f);
   }
 #else
-  (void)chiralKeys; (void)refPos;
+  (void)chiralKeys; (void)refPos; (void)protenix;
 #endif
 }
 
@@ -1395,9 +1400,7 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
       for (int k = 0; k < count; ++k) {
         const size_t slot = (size_t)(from + k) * dense;
         if (slot >= batch.refElement.size()) return;
-        const int z = batch.refElement[slot];
-        if (z == 3 || z == 4 || (z >= 11 && z <= 13) || (z >= 19 && z <= 31) ||
-            (z >= 37 && z <= 51) || (z >= 55 && z <= 84) || (z >= 87 && z <= 118)) return;
+        if (protenixGeometryMetal(batch.refElement[slot])) return;
       }
     }
     std::vector<std::vector<int>> nb((size_t)count);
@@ -2302,10 +2305,11 @@ inline Af3Export exportAf3(const Args& args) {
   o.symmetriseBonds = D.symmetriseBonds; o.centreRefConformers = D.centreRefConformers;
   o.needChiralKeys = D.chiralCentres;
 #if LF_PHYS_GUIDE
-  // boltz2's ChiralAtomPotential steers every stereocentre, so it needs the keys too under --physical-guidance. rf3 is
-  // the only family the table asks them for (dialects.inc chiralCentres): it alone reads chirality as an input feature.
-  if (args.has("physical-guidance") && D.constraintFamily == "boltz2")
+  // RF3 reads the keys as features. Boltz and Protenix need them only for requested guidance.
+  if (args.has("physical-guidance") && (D.constraintFamily == "boltz2" || D.name == "protenix2")) {
     o.needChiralKeys = true;
+    o.protenixChiralKeys = D.name == "protenix2";
+  }
 #endif
   o.annotated = annotated;
   o.topologyCovalentBonds = topologyCovalentBonds;
@@ -2739,9 +2743,7 @@ inline Af3Export exportAf3(const Args& args) {
   if (args.has("physical-guidance") && (D.constraintFamily == "boltz2" || D.name == "protenix2")) {
     // (declared bonds, not constraints: this runs whether or not the job carries a constraint)
     if (haveJob) interchainBondPairs(batch, request.bonds, out);
-    // Each model's own constants are in the sampler's table (forceguide.cuh). Protenix gives chirality no gradient (weight 0): it
-    // holds the centres by a projection, which the sampler does not have yet, so its jobs carry no chirality table.
-    if (D.constraintFamily == "boltz2") chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient);
+    chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient, D.name == "protenix2");
     stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient, D.name == "protenix2");
     vdwGuidance(batch, batch.vdwRadius);
     // 0 boltz2, 1 protenix2. The sampler cannot tell them apart otherwise.
