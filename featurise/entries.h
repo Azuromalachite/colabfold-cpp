@@ -429,6 +429,11 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
   }
   if (!b.vdwRadius.empty()) e.t(p + "vdwRadius", b.vdwRadius);
   if (!b.guidanceModel.empty()) e.t(p + "guidanceModel", b.guidanceModel);
+  if (!b.pairwiseIndex.empty()) e.t(p + "pairwiseIndex", b.pairwiseIndex);
+  if (!b.pairwiseLower.empty()) e.t(p + "pairwiseLower", b.pairwiseLower);
+  if (!b.pairwiseUpper.empty()) e.t(p + "pairwiseUpper", b.pairwiseUpper);
+  if (!b.pairwiseIsBond.empty()) e.t(p + "pairwiseIsBond", b.pairwiseIsBond);
+  if (!b.pairwiseIsAngle.empty()) e.t(p + "pairwiseIsAngle", b.pairwiseIsAngle);
 #endif
   if (!b.contactState.empty()) e.t(p + "contactState", b.contactState);
   if (!b.tokenDistanceRestraint.empty()) {
@@ -538,6 +543,11 @@ inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bo
   }
   if (!b.vdwRadius.empty()) e.t(p + "vdwRadius", std::move(b.vdwRadius));
   if (!b.guidanceModel.empty()) e.t(p + "guidanceModel", std::move(b.guidanceModel));
+  if (!b.pairwiseIndex.empty()) e.t(p + "pairwiseIndex", std::move(b.pairwiseIndex));
+  if (!b.pairwiseLower.empty()) e.t(p + "pairwiseLower", std::move(b.pairwiseLower));
+  if (!b.pairwiseUpper.empty()) e.t(p + "pairwiseUpper", std::move(b.pairwiseUpper));
+  if (!b.pairwiseIsBond.empty()) e.t(p + "pairwiseIsBond", std::move(b.pairwiseIsBond));
+  if (!b.pairwiseIsAngle.empty()) e.t(p + "pairwiseIsAngle", std::move(b.pairwiseIsAngle));
 #endif
   if (!b.contactState.empty()) e.t(p + "contactState", std::move(b.contactState));
   if (!b.tokenDistanceRestraint.empty()) {

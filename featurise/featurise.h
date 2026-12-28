@@ -58,6 +58,9 @@ struct LigandSpan {
   // Exact IDs of atomised tokens, kept with the span through affinity crops. Never exported as model features.
   std::vector<std::string> atomNames;
   bool fromUser = false;
+#if LF_PHYS_GUIDE
+  bool smiles = false;  // A generated name such as LIG can also be a dictionary code.
+#endif
 };
 struct ModifiedSpan {
   int from, count; std::string code; int residue;
@@ -194,6 +197,10 @@ struct Batch {
   // on three of the four terms (af3_export.h guidanceModelOf), so the choice cannot be a build
   // switch - one program must be able to fold for either.
   std::vector<float> guidanceModel;
+#if LF_PHYS_GUIDE
+  // Protenix pairwise distances. Dense slot indices in [2, M] order, followed by M entries per field.
+  std::vector<float> pairwiseIndex, pairwiseLower, pairwiseUpper, pairwiseIsBond, pairwiseIsAngle;
+#endif
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;
   std::vector<int> residueOfToken; std::vector<float> chainOfResidue;
@@ -1169,6 +1176,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
     for (auto& part : parts) {
       if (oneToken) { b.ligandSpans.push_back({ligandToken, 1, part.code, {}, {}, ligand.fromUser || part.fromUser}); break; }
       LigandSpan span{ligandToken + part.from, part.count, part.code, {}, {}, ligand.fromUser || part.fromUser};
+#if LF_PHYS_GUIDE
+      span.smiles = ligand.smiles;
+#endif
       span.atomNames.reserve(part.count);
       for (int k = 0; k < part.count; ++k) span.atomNames.push_back(ligand.atoms[part.from + k].name);
       for (auto& bd : ligand.bonds)

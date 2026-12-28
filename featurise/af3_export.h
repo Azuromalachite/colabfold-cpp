@@ -6,6 +6,7 @@
 //                 [--max-msa=1024] [--seed=<the job's modelSeeds[0], else 20260831>] [--a3m=<one a chain> [--paired-a3m=...]]
 //                 [--wide-tokens]   (boltz2: keep a modified residue's atoms past 24, for a port that reads any batch.dense)
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
@@ -1472,6 +1473,110 @@ inline void vdwGuidance(const Batch& batch, std::vector<float>& radius) {
 #endif
 }
 
+// Stage 1 of Protenix pairwise guidance. Use the existing CCD distance approximation for the
+// base intervals. The sampler applies the preset buffers and the separate VDW clamp once per job.
+// This covers atomised CCD ligand spans. Modified polymer residues and SMILES need other mappings.
+inline void pairwiseGuidance(const Batch& batch, const ComponentSource& components,
+                             std::vector<float>& index, std::vector<float>& lower,
+                             std::vector<float>& upperBound, std::vector<float>& isBond,
+                             std::vector<float>& isAngle) {
+  index.clear(); lower.clear(); upperBound.clear(); isBond.clear(); isAngle.clear();
+#if LF_PHYS_GUIDE
+  if (batch.dense <= 0 || batch.tokens <= 0) return;
+  // Cache only the component. Each occurrence has its own retained atoms and dense slot numbers.
+  struct Source {
+    std::map<std::string, size_t> atom;
+    std::vector<int> element;
+    bioemu2::tier2::Comp c;
+    std::optional<bioemu2::ComponentBounds> bounds;
+    bool metal = false;
+    bool valid = false;
+  };
+  std::map<std::string, Source> cache;
+  auto prepare = [&](const std::string& code, Source& src) {
+    Component comp;
+    try { comp = components.get(code); }
+    catch (const std::runtime_error& e) {
+      std::fprintf(stderr, "pairwise distances skipped %s (%s)\n", code.c_str(), e.what());
+      return;
+    }
+    const auto& symbols = elementSymbols();
+    auto& c = src.c;
+    for (const auto& a : comp.atoms) {
+      if (protenixGeometryMetal(a.element)) { src.metal = true; return; }
+      const std::string name = trimWs(a.name);
+      if (name.empty() || !src.atom.emplace(name, c.names.size()).second ||
+          a.element < 1 || (size_t)a.element > symbols.size()) return;
+      src.element.push_back(a.element);
+      c.names.push_back(name);
+      c.element.push_back(upper(symbols[(size_t)a.element - 1]));
+      c.xyz.push_back({a.x, a.y, a.z});
+    }
+    c.neighbours.resize(c.names.size());
+    for (const auto& b : comp.bonds) {
+      if ((size_t)b.from >= c.names.size() || (size_t)b.to >= c.names.size() || b.from == b.to) return;
+      c.neighbours[(size_t)b.from].push_back(b.to);
+      c.neighbours[(size_t)b.to].push_back(b.from);
+    }
+    src.valid = true;
+  };
+
+  std::vector<float> second;
+  size_t bounded = 0, smiles = 0, skipped = 0, metals = 0;
+  for (const auto& span : batch.ligandSpans) {
+    if (span.smiles || span.code.empty()) { ++smiles; continue; }
+    if (span.count < 2) continue;
+    auto [it, inserted] = cache.try_emplace(span.code);
+    Source& src = it->second;
+    if (inserted) prepare(span.code, src);
+    if (src.metal) { ++metals; continue; }
+    // Map every placed atom once. Unplaced dictionary atoms (e.g. leaving groups) are legal.
+    std::vector<int> slot(src.element.size(), -1);
+    bool ok = src.valid && span.from >= 0 && span.count <= batch.tokens - span.from &&
+              span.atomNames.size() == (size_t)span.count;
+    for (int k = 0; ok && k < span.count; ++k) {
+      auto a = src.atom.find(trimWs(span.atomNames[(size_t)k]));
+      const size_t flat = (size_t)(span.from + k) * batch.dense;
+      if (a == src.atom.end() || slot[a->second] >= 0 || flat >= batch.refMask.size() ||
+          flat >= batch.refElement.size() || !batch.refMask[flat] ||
+          batch.refElement[flat] != src.element[a->second]) { ok = false; break; }
+      if (flat > (size_t(1) << 24)) throw std::runtime_error("pairwise atom index exceeds float precision");
+      slot[a->second] = (int)flat;
+    }
+    if (!ok) {
+      ++skipped;
+      std::fprintf(stderr, "pairwise distances skipped %s at token %d (component or atom mismatch)\n",
+                   span.code.c_str(), span.from);
+      continue;
+    }
+
+    if (!src.bounds) src.bounds = bioemu2::componentBounds(src.c);
+    const auto& cb = *src.bounds;
+    const auto& adj = src.c.neighbours;
+    for (size_t i = 0; i < slot.size(); ++i) if (slot[i] >= 0)
+      for (size_t j = i + 1; j < slot.size(); ++j) if (slot[j] >= 0) {
+        // In a three-membered ring a bond is also the end pair of an angle.
+        const bool bond = cb.topo[i][j] == 1;
+        bool angle = cb.topo[i][j] == 2;
+        if (bond) for (int k : adj[i])
+          if (std::find(adj[j].begin(), adj[j].end(), k) != adj[j].end()) { angle = true; break; }
+        index.push_back((float)slot[i]); second.push_back((float)slot[j]);
+        lower.push_back((float)cb.lower[i][j]); upperBound.push_back((float)cb.upper[i][j]);
+        isBond.push_back(bond ? 1.f : 0.f); isAngle.push_back(angle ? 1.f : 0.f);
+      }
+    ++bounded;
+  }
+  index.insert(index.end(), second.begin(), second.end());
+  size_t modified = 0;
+  for (const auto& span : batch.modifiedSpans) if (!span.standard) ++modified;
+  if (bounded || smiles || skipped || metals || modified)
+    std::printf("pairwise distances %zu pairs in %zu spans, omitted %zu SMILES/unnamed, %zu unmatched, "
+                "%zu metal, %zu modified residue(s)\n", lower.size(), bounded, smiles, skipped, metals, modified);
+#else
+  (void)batch; (void)components;
+#endif
+}
+
 inline Af3Export exportAf3(const Args& args) {
   Af3Export out;
   Entries& E = out.entries;
@@ -2746,6 +2851,9 @@ inline Af3Export exportAf3(const Args& args) {
     chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient, D.name == "protenix2");
     stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient, D.name == "protenix2");
     vdwGuidance(batch, batch.vdwRadius);
+    if (D.name == "protenix2")
+      pairwiseGuidance(batch, components, batch.pairwiseIndex, batch.pairwiseLower,
+                       batch.pairwiseUpper, batch.pairwiseIsBond, batch.pairwiseIsAngle);
     // 0 boltz2, 1 protenix2. The sampler cannot tell them apart otherwise.
     batch.guidanceModel.assign(1, D.name == "protenix2" ? 1.f : 0.f);
   }
