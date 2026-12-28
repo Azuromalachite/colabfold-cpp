@@ -1281,6 +1281,15 @@ inline void interchainBondPairs(Batch& batch, const std::vector<DeclaredBond>& b
 
 // The stereocentres Boltz-2 steers, with the handedness their reference conformer takes.
 //
+// 🔴 THERE IS A SECOND SOURCE FOR THESE FACTS. bioemu2_steering.h ligandTables() already builds
+// chiral_atom_index / chiral_atom_orientations, stereo_bond_index / stereo_bond_orientations and
+// planar_bond_index for BioEmu-2's steering, under Boltz's own names. It is not used here, by
+// PLUMB's call (colabfold-agents#8, 8147025358): refPos covers every residue and ligand where
+// ligandTables covers CCD ligands alone, and two paths would drift. Noted so the next person
+// finds it rather than rediscovering it as I did. The two agree where they overlap - ligandTables
+// marks a stereo bond trans by |phi| > pi/2, which is the rule below and the one Boltz's bounds
+// imply.
+//
 // boltz/model/potentials/potentials.py ChiralAtomPotential and protenix/tfg/potentials.py's of
 // the same name: a flat bottom on the SIGNED dihedral phi, bounded [buffer, +inf) where the
 // reference sign is positive and (-inf, -buffer] where it is negative, k = 1. Boltz's buffer is
