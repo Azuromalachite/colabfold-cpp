@@ -282,7 +282,8 @@ inline std::string read(const fs::path& path) {
   } guard{fp};
   // Opening a directory can succeed and yield zero bytes, just like an empty file.
   std::error_code ec; if (fs::is_directory(path, ec)) throw std::runtime_error("Cannot read " + pstr);
-  constexpr size_t MAX_FILE_BYTES = (size_t)256ULL << 20;
+  // Match the search, BinaryCIF and Zstandard readers, including large combined jobs.
+  constexpr size_t MAX_FILE_BYTES = (size_t)1ULL << 30;
   std::string bytes;
 #ifdef _WIN32
   struct __stat64 st;
@@ -337,14 +338,14 @@ inline std::string read(const fs::path& path) {
       }
     }
   }
-  constexpr size_t MAX_DECOMPRESSED_BYTES = (size_t)256ULL << 20;
-  if (zstd::isCompressed(bytes)) return zstd::decompress(bytes, pstr.c_str(), MAX_DECOMPRESSED_BYTES);
+  if (zstd::isCompressed(bytes)) return zstd::decompress(bytes, pstr.c_str(), MAX_FILE_BYTES);
   const bool gzip = bytes.compare(0, 2, "\x1f\x8b") == 0;
   const bool xz = bytes.compare(0, 6, std::string("\xfd" "7zXZ\0", 6)) == 0;
   if (!gzip && !xz) return bytes;
+  std::string().swap(bytes);   // gzip and xz read the file directly
   int status = 0;
   const auto text = search::runCapture(std::string(gzip ? "gzip" : "xz") +
-      " -dc < " + search::shellQuote(pstr), status, MAX_DECOMPRESSED_BYTES);
+      " -dc < " + search::shellQuote(pstr), status, MAX_FILE_BYTES);
   if (status) throw std::runtime_error("Cannot decompress " + pstr);
   return text;
 }
