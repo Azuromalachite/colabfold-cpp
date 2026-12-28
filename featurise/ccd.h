@@ -59,6 +59,7 @@
 #  include <arm_neon.h>
 #endif
 
+#include "cif_lines.h"
 #include "jsnum.h"
 #include "parallel_pool.h"
 #include "tables.h"
@@ -170,8 +171,11 @@ inline std::vector<std::string> splitCifDataBlocks(const std::string& text) {
       if (semi) inSemi = false;
     } else if (semi) {
       inSemi = true;
-    } else if (end - at >= 5 && text.compare(at, 5, "data_") == 0) {
-      starts.push_back(at);
+    } else {
+      size_t p = at;
+      while (p < end && (text[p] == ' ' || text[p] == '\t')) ++p;
+      if (end - p >= 5 && cif_detail::ciStartsWith(std::string_view(text).substr(p, end - p), "data_"))
+        starts.push_back(at);
     }
     at = nl == std::string::npos ? text.size() : nl + 1;
   }
@@ -308,97 +312,157 @@ inline int ccdParseGraphCharge(std::string_view q) {
     return q[0] == '-' ? -d : d;
   }
   double v = NAN;
-  if (!ccdParseStrictDouble(q, v) || std::fabs(v) > 100) return 0;
+  if (!ccdParseStrictDouble(q, v) || v < -99.0 || v > 99.0) return 0;
   return (int)std::trunc(v);
 }
 inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
   CifLoopView loop;
   std::vector<std::pair<std::string_view, size_t>> single;
-  bool inHeader = false, inBody = false, sawLoop = false, inSemi = false, captureSemi = false;
-  std::string_view pendingSingle;
-  std::string semiBuf;
+  bool inHeader = false, inBody = false, loopHeader = false;
   const char* const data = text.data();
   const size_t n = text.size();
   const size_t plen = prefix.size();
-  const std::string_view textView(data, n);
-  const bool hasSemi = n > 0 && (data[0] == ';' || textView.find("\n;") != std::string_view::npos);
-  size_t start = 0;
-  while (start <= n) {
-    if (!inHeader && !hasSemi) {
-      if (start >= n) break;
-      const size_t hit = textView.find(prefix, start);
-      if (hit == std::string_view::npos) break;
-      size_t ls = hit;
-      while (ls > 0 && data[ls - 1] != '\n') --ls;
-      // Check whether a loop_ keyword appeared just before this header block.
-      sawLoop = false;
-      size_t back = ls;
-      while (back > 0) {
-        size_t pe = back - 1;
-        if (pe > 0 && data[pe - 1] == '\r') --pe;
-        size_t ps = pe;
-        while (ps > 0 && data[ps - 1] != '\n') --ps;
-        size_t pa = ps, pb = pe;
-        while (pa < pb && ccdIsSpace((unsigned char)data[pa])) ++pa;
-        while (pb > pa && ccdIsSpace((unsigned char)data[pb - 1])) --pb;
-        if (pa == pb || data[pa] == '#') { back = ps; continue; }
-        if (pb - pa >= 5 && (data[pa] == 'l' || data[pa] == 'L')) {
-          char kw[5];
-          for (size_t k = 0; k < 5; ++k) kw[k] = ccdToUpper((unsigned char)data[pa + k]);
-          if (std::memcmp(kw, "LOOP_", 5) == 0 && (pb - pa == 5 || ccdIsSpace((unsigned char)data[pa + 5])))
-            sawLoop = true;
-        }
-        break;
-      }
-      start = ls;
+  auto hasTagPrefix = [&](std::string_view sv) {
+    return sv.size() > plen && sv[plen] == '.' && cif_detail::ciStartsWith(sv, prefix);
+  };
+  auto isEnd = [&](std::string_view sv) {
+    if (sv.empty()) return false;
+    if (sv[0] == '_') return true;
+    const bool end5 = sv.size() == 5 || (sv.size() > 5 && ccdIsSpace((unsigned char)sv[5]));
+    const bool isGlobal = sv.size() >= 7 && cif_detail::ciStartsWith(sv, "global_") &&
+                          (sv.size() == 7 || ccdIsSpace((unsigned char)sv[7]));
+    return cif_detail::ciStartsWith(sv, "data_") || cif_detail::ciStartsWith(sv, "save_") || isGlobal ||
+           (cif_detail::ciStartsWith(sv, "stop_") && end5) || (cif_detail::ciStartsWith(sv, "loop_") && end5);
+  };
+  auto appendRowTokens = [&](std::string_view sv, size_t curPos) {
+    const size_t ncols = loop.columns.size();
+    if (!inBody && ncols > 0) {
+      const size_t rem = curPos <= n ? n - curPos : 0;
+      const size_t estCells = std::min<size_t>(rem / 4 + ncols, ncols * 2048);
+      if (estCells > loop.cells.capacity()) loop.cells.reserve(estCells);
     }
-    if (start >= n && !inSemi) break;
-    const void* nl = start < n ? std::memchr(data + start, '\n', n - start) : nullptr;
-    size_t end = nl ? (size_t)((const char*)nl - data) : n;
-    const size_t nextStart = nl ? end + 1 : n + 1;
-    if (end > start && data[end - 1] == '\r') --end;
-    const std::string_view rawLine(data + start, end - start);
-    start = nextStart;
-
-    const bool semi = !rawLine.empty() && rawLine[0] == ';';
-    if (inSemi) {
-      if (semi) {
-        inSemi = false;
-        if (captureSemi) {
-          std::string value = trimWs(semiBuf);
-          semiBuf.clear();
-          captureSemi = false;
-          loop.singleStorage.push_back(std::move(value));
-          const size_t idx = loop.singleStorage.size() - 1;
-          if (!pendingSingle.empty()) {
-            single.emplace_back(pendingSingle, idx);
-            pendingSingle = {};
-          } else {
-            loop.cells.emplace_back(loop.singleStorage[idx]);
-            inBody = true;
+    static constexpr uint8_t kCifDelim[256] = {
+      0,0,0,0,0,0,0,0,0,1,1,1,1,1,0,0, // \t \n \v \f \r
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      1,0,2,3,0,0,0,2,0,0,0,0,0,0,0,0, // ' '=1, '"'=2, '#'=3, '\''=2
+    };
+    size_t i = 0;
+    const char* const td = sv.data();
+    const size_t tn = sv.size();
+    while (i < tn) {
+      const uint8_t cls = kCifDelim[(unsigned char)td[i]];
+      if (cls == 1) { ++i; continue; }
+      if (cls == 3) break;
+      if (cls == 2) {
+        const char qc = td[i];
+        size_t close = sv.find(qc, i + 1);
+        while (close != std::string_view::npos && close + 1 < tn &&
+               !ccdIsSpace((unsigned char)td[close + 1]))
+          close = sv.find(qc, close + 1);
+        if (close != std::string_view::npos) {
+          loop.cells.push_back(stripQuotesView(sv.substr(i, close - i + 1)));
+          inBody = true;
+          i = close + 1;
+          continue;
+        }
+      }
+      size_t j = i + 1;
+      while (j < tn && kCifDelim[(unsigned char)td[j]] != 1) ++j;
+      loop.cells.push_back(stripQuotesView(sv.substr(i, j - i)));   // (a quote never closed: stripped all the same)
+      inBody = true;
+      i = j;
+    }
+  };
+  size_t pos = 0;
+  while (pos <= n) {
+    if (!inHeader && pos < n) {
+      const char c0 = data[pos];
+      if ((unsigned char)c0 > 32 && c0 != ';' && c0 != 'l' && c0 != 'L' && c0 != '_') {
+        const void* nl = std::memchr(data + pos, '\n', n - pos);
+        pos = nl ? (size_t)((const char*)nl - data) + 1 : n + 1;
+        continue;
+      }
+    }
+    const std::string_view raw = cif_detail::nextRawLine(text, pos);
+    if (!raw.empty() && raw.front() == ';') {
+      std::string block(raw.substr(1));
+      if (!block.empty() && block.back() == '\r') block.pop_back();
+      bool closed = false;
+      std::string_view afterClose;
+      while (pos <= n) {
+        const auto next = cif_detail::nextRawLine(text, pos);
+        if (!next.empty() && next.front() == ';') {
+          closed = true;
+          afterClose = cif_detail::trimView(next.substr(1));
+          break;
+        }
+        std::string_view part = next;
+        if (!part.empty() && part.back() == '\r') part.remove_suffix(1);
+        if (!block.empty()) block += '\n';
+        block.append(part.data(), part.size());
+      }
+      if (!closed) throw std::runtime_error(std::string(prefix) + " has an unterminated mmCIF text field");
+      if (!inHeader) continue;
+      if (loopHeader) {
+        loop.singleStorage.push_back(trimWs(block));
+        loop.cells.emplace_back(loop.singleStorage.back());
+        inBody = true;
+        if (!afterClose.empty() && afterClose[0] != '#') {
+          if (isEnd(afterClose)) break;
+          appendRowTokens(afterClose, pos);
+        }
+      } else {
+        if (single.empty() || single.back().first != loop.columns.back()) {
+          loop.singleStorage.push_back(trimWs(block));
+          single.emplace_back(loop.columns.back(), loop.singleStorage.size() - 1);
+        }
+        if (!afterClose.empty() && afterClose[0] != '#') {
+          if (hasTagPrefix(afterClose)) {
+            std::string_view rest = afterClose.substr(plen + 1);
+            size_t colEnd = 0;
+            while (colEnd < rest.size() && !ccdIsSpace((unsigned char)rest[colEnd])) ++colEnd;
+            std::string_view colName = rest.substr(0, colEnd);
+            if (!colName.empty()) {
+              loop.columns.push_back(colName);
+              size_t p = colEnd;
+              while (p < rest.size() && ccdIsSpace((unsigned char)rest[p])) ++p;
+              if (p < rest.size() && rest[p] != '#') {
+                std::string joined;
+                for (const auto& f : cifFields(std::string(rest.substr(p)))) {
+                  if (f[0] == '#') break;
+                  if (!joined.empty()) joined += ' ';
+                  joined += f;
+                }
+                if (!joined.empty()) {
+                  loop.singleStorage.push_back(stripQuotes(std::move(joined)));
+                  single.emplace_back(colName, loop.singleStorage.size() - 1);
+                }
+              }
+            }
+          } else if (isEnd(afterClose)) {
+            break;
           }
         }
-      } else if (captureSemi) {
-        if (!semiBuf.empty()) semiBuf += '\n';
-        semiBuf.append(rawLine.data(), rawLine.size());
       }
       continue;
     }
-    if (semi) {
-      inSemi = true;
-      captureSemi = inHeader && (!pendingSingle.empty() || single.empty());
-      if (captureSemi) semiBuf.assign(rawLine.data() + 1, rawLine.size() - 1);
+    std::vector<std::string_view> tags;
+    if (cif_detail::loopColumns(text, raw, pos, tags)) {
+      if (!loop.columns.empty()) break;
+      if (tags.empty() || !hasTagPrefix(tags.front())) continue;
+      loop.columns.reserve(tags.size());
+      for (auto tag : tags) {
+        if (!hasTagPrefix(tag)) throw std::runtime_error(std::string(prefix) + ": mixed categories in loop");
+        loop.columns.push_back(tag.substr(plen + 1));
+      }
+      inHeader = true;
+      loopHeader = true;
       continue;
     }
-
-    size_t a = 0, b = rawLine.size();
-    while (a < b && ccdIsSpace((unsigned char)rawLine[a])) ++a;
-    while (b > a && ccdIsSpace((unsigned char)rawLine[b - 1])) --b;
-    std::string_view trimmed = rawLine.substr(a, b - a);
-
-    if (trimmed.size() > plen && trimmed[plen] == '.' && trimmed.compare(0, plen, prefix) == 0) {
+    const std::string_view trimmed = cif_detail::trimView(raw);
+    if (trimmed.empty() || trimmed[0] == '#') continue;   // (a blank line or a comment does not end a loop)
+    if (hasTagPrefix(trimmed)) {
       if (inBody) break;
-      pendingSingle = {};
       if (!inHeader) loop.columns.reserve(16);
       std::string_view rest = trimmed.substr(plen + 1);
       size_t colEnd = 0;
@@ -406,6 +470,8 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
       std::string_view colName = rest.substr(0, colEnd);
       if (colName.empty()) continue;
       loop.columns.push_back(colName);
+      loopHeader = false;
+      inHeader = true;
       size_t p = colEnd;
       while (p < rest.size() && ccdIsSpace((unsigned char)rest[p])) ++p;
       if (p < rest.size() && rest[p] != '#') {
@@ -418,84 +484,23 @@ inline CifLoopView loopViewOf(std::string_view text, std::string_view prefix) {
         if (!joined.empty()) {
           single.emplace_back(colName, loop.singleStorage.size());
           loop.singleStorage.push_back(stripQuotes(std::move(joined)));
-        } else if (!sawLoop) {
-          pendingSingle = colName;
         }
-      } else if (!sawLoop) {
-        pendingSingle = colName;
       }
-      inHeader = true;
       continue;
     }
-    if (trimmed.empty() || trimmed[0] == '#') continue;   // (a blank line or a comment does not end a loop)
-    const char f0 = trimmed[0];
-    bool isLoop = false, isData = false;
-    if (trimmed.size() >= 5 && (f0 == 'l' || f0 == 'L' || f0 == 'd' || f0 == 'D')) {
-      char kw[5];
-      for (size_t k = 0; k < 5; ++k) kw[k] = ccdToUpper((unsigned char)trimmed[k]);
-      isLoop = std::memcmp(kw, "LOOP_", 5) == 0 && (trimmed.size() == 5 || ccdIsSpace((unsigned char)trimmed[5]));
-      isData = std::memcmp(kw, "DATA_", 5) == 0;
-    }
-    if (!inHeader) {
-      if (isLoop) sawLoop = true;
-      else if (isData || f0 == '_') sawLoop = false;
-      continue;
-    }
-    if (isLoop) {
-      if (inBody) break;
-      sawLoop = true;
-      continue;
-    }
-    if (f0 == '_' || isData) break;
-    if (!pendingSingle.empty()) {
+    if (!inHeader) continue;
+    if (isEnd(trimmed)) break;
+    if (!loopHeader) {
+      if (!single.empty() && single.back().first == loop.columns.back()) continue;
       auto nextFields = cifFields(std::string(trimmed));
       if (!nextFields.empty() && nextFields[0][0] != '#') {
-        single.emplace_back(pendingSingle, loop.singleStorage.size());
+        single.emplace_back(loop.columns.back(), loop.singleStorage.size());
         loop.singleStorage.push_back(stripQuotes(nextFields[0]));
       }
-      pendingSingle = {};
       continue;
     }
-    if (!single.empty()) continue;
-    const size_t ncols = loop.columns.size();
-    if (!inBody && ncols > 0) {
-      const size_t rem = start <= n ? n - start : 0;
-      const size_t estCells = std::min<size_t>(rem / 4 + ncols, ncols * 2048);
-      if (estCells > loop.cells.capacity()) loop.cells.reserve(estCells);
-    }
-    static constexpr uint8_t kCifDelim[256] = {
-      0,0,0,0,0,0,0,0,0,1,1,1,1,1,0,0, // \t \n \v \f \r
-      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-      1,0,2,3,0,0,0,2,0,0,0,0,0,0,0,0, // ' '=1, '"'=2, '#'=3, '\''=2
-    };
-    size_t i = 0;
-    const char* const td = trimmed.data();
-    const size_t tn = trimmed.size();
-    while (i < tn) {
-      const uint8_t cls = kCifDelim[(unsigned char)td[i]];
-      if (cls == 1) { ++i; continue; }
-      if (cls == 3) break;
-      if (cls == 2) {
-        const char qc = td[i];
-        size_t close = trimmed.find(qc, i + 1);
-        while (close != std::string_view::npos && close + 1 < tn &&
-               !ccdIsSpace((unsigned char)td[close + 1]))
-          close = trimmed.find(qc, close + 1);
-        if (close != std::string_view::npos) {
-          loop.cells.push_back(stripQuotesView(trimmed.substr(i, close - i + 1)));
-          i = close + 1;
-          continue;
-        }
-      }
-      size_t j = i + 1;
-      while (j < tn && kCifDelim[(unsigned char)td[j]] != 1) ++j;
-      loop.cells.push_back(stripQuotesView(trimmed.substr(i, j - i)));   // (a quote never closed: stripped all the same)
-      i = j;
-    }
-    inBody = true;
+    appendRowTokens(trimmed, pos);
   }
-  if (inSemi && captureSemi)
-    throw std::runtime_error(std::string(prefix) + " has an unterminated mmCIF semicolon text block");
   // CIF 1.1 section 63 groups the entire loop body by column count.
   // Physical lines can split a row or contain several complete rows.
   if (!loop.columns.empty() && loop.cells.size() % loop.columns.size() != 0)
@@ -525,68 +530,106 @@ inline CifLoop loopOf(const std::string& text, const std::string& prefix) {
   }
   return loop;
 }
-// Read a non-looped mmCIF tag's value, skipping # comments, loop headers, and `;...;` multiline text blocks; "" when absent.
+// Read a scalar value outside comments, loop headers and unrelated text fields, falling back to
+// the first row of a `<prefix>` `loop_` table (matching shared/af3/featurise/ccd-component.js chemCompValue).
 inline std::string cifValue(const std::string& text, const std::string& key) {
   // A component ID usually precedes all the atom and bond rows. Scan views up
   // to the requested value instead of splitting and copying the entire block.
-  std::string_view rest = text;
-  enum State { Top, LoopHeader, LoopBody } state = Top;
-  bool inSemi = false, pending = false;
-  std::string block;
+  const std::string_view tv(text);
+  const size_t dot = key.find('.');
+  const std::string_view keyPrefix = (dot != std::string::npos && dot > 0 && dot + 1 < key.size())
+                                         ? std::string_view(key).substr(0, dot + 1)
+                                         : std::string_view();
+  auto tagCategory = [](std::string_view tag) -> std::string_view {
+    const size_t d = tag.find('.');
+    return d == std::string_view::npos ? tag : tag.substr(0, d + 1);
+  };
   auto firstValue = [](std::string_view value) {
     return stripQuotes(cifFields(std::string(value)).front());
   };
-  while (!rest.empty()) {
-    const size_t nl = rest.find('\n');
-    std::string_view line = rest.substr(0, nl);
-    rest.remove_prefix(nl == std::string_view::npos ? rest.size() : nl + 1);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    const bool semi = !line.empty() && line[0] == ';';
-    if (inSemi) {
-      if (semi) {
-        if (pending) return trimWs(block);
-        inSemi = false;
-      } else if (pending) {
-        if (!block.empty()) block += '\n';
-        block += line;
+  size_t firstMatchingLoopPos = std::string_view::npos;
+  const size_t n = tv.size();
+  for (size_t pos = 0; pos <= n; ) {
+    const size_t lineStart = pos;
+    const auto raw = cif_detail::nextRawLine(tv, pos);
+    if (!raw.empty() && raw.front() == ';') { cif_detail::skipTextField(tv, pos); continue; }
+    const auto line = cif_detail::trimView(raw);
+    if (line.empty() || line[0] == '#') continue;
+    if (cif_detail::ciStartsWith(line, "loop_") && (line.size() == 5 || ccdIsSpace((unsigned char)line[5]))) {
+      std::vector<std::string_view> tags;
+      size_t loopPos = pos;
+      cif_detail::loopColumns(tv, raw, loopPos, tags);
+      // If a different-category tag appears with an inline value on the same line (e.g. an empty
+      // `loop_\n_x.a` followed by scalar `_chem_comp.id inline`), stop the loop header before it.
+      if (tags.size() >= 2) {
+        const std::string_view firstCat = tagCategory(tags.front());
+        const std::string_view lastTag = tags.back();
+        if (!cif_detail::ciStartsWith(lastTag, firstCat) || tagCategory(lastTag).size() != firstCat.size()) {
+          const size_t lastEnd = (size_t)(lastTag.data() - tv.data()) + lastTag.size();
+          size_t eol = tv.find('\n', lastEnd);
+          if (eol == std::string_view::npos) eol = n;
+          const std::string_view tail = cif_detail::trimView(tv.substr(lastEnd, eol - lastEnd));
+          if (!tail.empty() && tail[0] != '#') {
+            pos = (size_t)(lastTag.data() - tv.data());
+            continue;
+          }
+        }
+      }
+      pos = loopPos;
+      if (firstMatchingLoopPos == std::string_view::npos && !keyPrefix.empty() && !tags.empty()) {
+        bool allMatch = true;
+        for (auto tag : tags) {
+          if (!cif_detail::ciStartsWith(tag, keyPrefix)) { allMatch = false; break; }
+        }
+        if (allMatch) firstMatchingLoopPos = lineStart;
       }
       continue;
     }
-    if (semi) {
-      inSemi = true;
-      if (pending) block = line.substr(1);
-      if (state == LoopHeader) state = LoopBody;
-      continue;
+    if (line[0] != '_' || !cif_detail::ciStartsWith(line, key)) continue;
+    if (line.size() > key.size() && !ccdIsSpace((unsigned char)line[key.size()])) continue;
+    std::string_view rest = line.substr(key.size());
+    while (!rest.empty() && ccdIsSpace((unsigned char)rest.front())) rest.remove_prefix(1);
+    if (!rest.empty() && rest.front() != '#') return firstValue(rest);
+    while (pos <= n) {
+      const size_t saved = pos;
+      const auto next = cif_detail::nextRawLine(tv, pos);
+      if (!next.empty() && next.front() == ';') {
+        std::string block(next.substr(1));
+        if (!block.empty() && block.back() == '\r') block.pop_back();
+        bool closed = false;
+        while (pos <= n) {
+          const auto nl = cif_detail::nextRawLine(tv, pos);
+          if (!nl.empty() && nl.front() == ';') { closed = true; break; }
+          std::string_view part = nl;
+          if (!part.empty() && part.back() == '\r') part.remove_suffix(1);
+          if (!block.empty()) block += '\n';
+          block.append(part.data(), part.size());
+        }
+        if (!closed) throw std::runtime_error(key + " has an unterminated mmCIF semicolon text block");
+        return trimWs(block);
+      }
+      const auto nextTrimmed = cif_detail::trimView(next);
+      if (nextTrimmed.empty() || nextTrimmed[0] == '#') continue;
+      const bool nextLoop = cif_detail::ciStartsWith(nextTrimmed, "loop_") &&
+                            (nextTrimmed.size() == 5 || ccdIsSpace((unsigned char)nextTrimmed[5]));
+      if (nextTrimmed[0] == '_' || nextLoop || cif_detail::ciStartsWith(nextTrimmed, "data_")) {
+        pos = saved;
+        break;
+      }
+      return firstValue(nextTrimmed);
     }
-    while (!line.empty() && std::isspace((unsigned char)line.front())) line.remove_prefix(1);
-    while (!line.empty() && std::isspace((unsigned char)line.back())) line.remove_suffix(1);
-    if (line.empty() || line[0] == '#') continue;
-    const std::string keyword = upper(std::string(line.substr(0, 5)));
-    const bool isLoop = keyword == "LOOP_" && (line.size() == 5 || std::isspace((unsigned char)line[5]));
-    if (isLoop || keyword == "DATA_") {
-      pending = false;
-      state = isLoop ? LoopHeader : Top;
-      continue;
-    }
-    if (line[0] != '_') {
-      if (pending) return firstValue(line);
-      if (state == LoopHeader) state = LoopBody;
-      continue;
-    }
-    // A tag always starts unquoted. Only tokenize its value if the tag matches.
-    size_t end = 1;
-    while (end < line.size() && !std::isspace((unsigned char)line[end])) ++end;
-    const auto tag = line.substr(0, end);
-    line.remove_prefix(end);
-    while (!line.empty() && std::isspace((unsigned char)line.front())) line.remove_prefix(1);
-    const bool hasValue = !line.empty() && line[0] != '#';
-    if (state == LoopHeader && !hasValue) continue;
-    state = Top;
-    pending = tag == key;
-    if (pending && hasValue) return firstValue(line);
   }
-  if (inSemi && pending)
-    throw std::runtime_error(key + " has an unterminated mmCIF semicolon text block");
+  if (firstMatchingLoopPos != std::string_view::npos) {
+    const std::string_view prefix = std::string_view(key).substr(0, dot);
+    const std::string_view field = std::string_view(key).substr(dot + 1);
+    const CifLoopView loop = loopViewOf(tv.substr(firstMatchingLoopPos), prefix);
+    if (loop.numRows() > 0) {
+      for (size_t idx = 0; idx < loop.columns.size(); ++idx) {
+        if (loop.columns[idx].size() == field.size() && cif_detail::ciStartsWith(loop.columns[idx], field))
+          return std::string(loop.cell(0, idx));
+      }
+    }
+  }
   return "";
 }
 
@@ -719,6 +762,7 @@ inline ChemCompMeta scanChemCompMeta(std::string_view text) {
   ChemCompMeta meta;
   bool haveId = false, haveParent = false, haveType = false, haveLetter = false;
   auto checkGlycan = [&](std::string_view tv) {
+    if (tv.empty() || tv == "?" || tv == ".") return;
     constexpr std::string_view kSac = "saccharide";
     if (tv.size() < kSac.size()) return;
     const size_t limit = tv.size() - kSac.size();
@@ -733,12 +777,9 @@ inline ChemCompMeta scanChemCompMeta(std::string_view text) {
       if (leftOk && rightOk) { meta.glycan = true; break; }
     }
   };
-  const char* const data = text.data();
-  const size_t n = text.size();
-  enum State { Top, LoopHeader, LoopBody } state = Top;
-  bool inSemi = false;
-  int pendingField = 0;  // 1=id, 2=parent, 3=type, 4=oneLetter
-  std::string semiBuf;
+  auto ciEq = [](std::string_view a, std::string_view b) {
+    return a.size() == b.size() && cif_detail::ciStartsWith(a, b);
+  };
   auto assignField = [&](int which, std::string val) {
     if (which == 1) { haveId = true; meta.code = std::move(val); }
     else if (which == 2) { haveParent = true; meta.parent = std::move(val); }
@@ -746,89 +787,60 @@ inline ChemCompMeta scanChemCompMeta(std::string_view text) {
     else if (which == 4) { haveLetter = true; meta.oneLetter = std::move(val); }
   };
   constexpr std::string_view kPrefix = "_chem_comp.";
+  const size_t n = text.size();
+  size_t firstChemCompLoopPos = std::string_view::npos;
   size_t pos = 0;
-  while (pos < n) {
-    const void* nl = std::memchr(data + pos, '\n', n - pos);
-    size_t end = nl ? (size_t)((const char*)nl - data) : n;
-    const size_t nextPos = nl ? end + 1 : n;
-    if (end > pos && data[end - 1] == '\r') --end;
-    const std::string_view rawLine(data + pos, end - pos);
-    pos = nextPos;
-
-    const bool semi = !rawLine.empty() && rawLine[0] == ';';
-    if (inSemi) {
-      if (semi) {
-        inSemi = false;
-        if (pendingField) {
-          assignField(pendingField, trimWs(semiBuf));
-          semiBuf.clear();
-          pendingField = 0;
-          if (haveId && haveParent && haveType && haveLetter) break;
+  while (pos <= n) {
+    const size_t lineStart = pos;
+    const std::string_view raw = cif_detail::nextRawLine(text, pos);
+    if (!raw.empty() && raw.front() == ';') { cif_detail::skipTextField(text, pos); continue; }
+    std::vector<std::string_view> tags;
+    size_t loopPos = pos;
+    if (cif_detail::loopColumns(text, raw, loopPos, tags)) {
+      auto tagCategory = [](std::string_view tag) -> std::string_view {
+        const size_t d = tag.find('.');
+        return d == std::string_view::npos ? tag : tag.substr(0, d + 1);
+      };
+      if (tags.size() >= 2) {
+        const std::string_view firstCat = tagCategory(tags.front());
+        const std::string_view lastTag = tags.back();
+        if (!cif_detail::ciStartsWith(lastTag, firstCat) || tagCategory(lastTag).size() != firstCat.size()) {
+          const size_t lastEnd = (size_t)(lastTag.data() - text.data()) + lastTag.size();
+          size_t eol = text.find('\n', lastEnd);
+          if (eol == std::string_view::npos) eol = n;
+          const std::string_view tail = cif_detail::trimView(text.substr(lastEnd, eol - lastEnd));
+          if (!tail.empty() && tail[0] != '#') {
+            pos = (size_t)(lastTag.data() - text.data());
+            continue;
+          }
         }
-      } else if (pendingField) {
-        if (!semiBuf.empty()) semiBuf += '\n';
-        semiBuf.append(rawLine.data(), rawLine.size());
+      }
+      pos = loopPos;
+      if (firstChemCompLoopPos == std::string_view::npos && !tags.empty()) {
+        bool allMatch = true;
+        for (auto tag : tags) {
+          if (!cif_detail::ciStartsWith(tag, kPrefix)) { allMatch = false; break; }
+        }
+        if (allMatch) firstChemCompLoopPos = lineStart;
       }
       continue;
     }
-    if (semi) {
-      inSemi = true;
-      if (state == LoopHeader) state = LoopBody;
-      if (pendingField) semiBuf.assign(rawLine.data() + 1, rawLine.size() - 1);
-      continue;
-    }
-
-    size_t a = 0, b = rawLine.size();
-    while (a < b && ccdIsSpace((unsigned char)rawLine[a])) ++a;
-    while (b > a && ccdIsSpace((unsigned char)rawLine[b - 1])) --b;
-    std::string_view trimmed = rawLine.substr(a, b - a);
-    if (trimmed.empty() || trimmed[0] == '#') continue;
-
-    const char f0 = trimmed[0];
-    bool isLoop = false, isData = false;
-    if (trimmed.size() >= 5 && (f0 == 'l' || f0 == 'L' || f0 == 'd' || f0 == 'D')) {
-      char kw[5];
-      for (size_t k = 0; k < 5; ++k) kw[k] = ccdToUpper((unsigned char)trimmed[k]);
-      isLoop = std::memcmp(kw, "LOOP_", 5) == 0 && (trimmed.size() == 5 || ccdIsSpace((unsigned char)trimmed[5]));
-      isData = std::memcmp(kw, "DATA_", 5) == 0;
-    }
-    if (isLoop) { pendingField = 0; state = LoopHeader; continue; }
-    if (isData) { pendingField = 0; state = Top; continue; }
-
-    if (pendingField) {
-      if (f0 == '_') {
-        pendingField = 0;
-      } else {
-        auto nextFields = cifFields(std::string(trimmed));
-        if (!nextFields.empty() && nextFields[0][0] != '#')
-          assignField(pendingField, stripQuotes(nextFields[0]));
-        pendingField = 0;
-        if (haveId && haveParent && haveType && haveLetter) break;
-        continue;
-      }
-    }
-
-    if (f0 != '_') {
-      if (state == LoopHeader) state = LoopBody;
-      continue;
-    }
+    const std::string_view trimmed = cif_detail::trimView(raw);
+    if (trimmed.empty() || trimmed[0] != '_') continue;
     size_t kEnd = 0;
     while (kEnd < trimmed.size() && !ccdIsSpace((unsigned char)trimmed[kEnd])) ++kEnd;
-    size_t vStart = kEnd;
-    while (vStart < trimmed.size() && ccdIsSpace((unsigned char)trimmed[vStart])) ++vStart;
-    const bool hasVal = vStart < trimmed.size() && trimmed[vStart] != '#';
-    if (state == LoopHeader && !hasVal) continue;
-    state = Top;
     const std::string_view tag = trimmed.substr(0, kEnd);
-    if (tag.size() <= kPrefix.size() || tag.compare(0, kPrefix.size(), kPrefix) != 0) continue;
+    if (tag.size() <= kPrefix.size() || !cif_detail::ciStartsWith(tag, kPrefix)) continue;
     const std::string_view suf = tag.substr(kPrefix.size());
     int which = 0;
-    if (!haveId && suf == "id") which = 1;
-    else if (!haveParent && suf == "mon_nstd_parent_comp_id") which = 2;
-    else if (!haveType && suf == "type") which = 3;
-    else if (!haveLetter && suf == "one_letter_code") which = 4;
+    if (!haveId && ciEq(suf, "id")) which = 1;
+    else if (!haveParent && ciEq(suf, "mon_nstd_parent_comp_id")) which = 2;
+    else if (!haveType && ciEq(suf, "type")) which = 3;
+    else if (!haveLetter && ciEq(suf, "one_letter_code")) which = 4;
     if (!which) continue;
-    if (hasVal) {
+    size_t vStart = kEnd;
+    while (vStart < trimmed.size() && ccdIsSpace((unsigned char)trimmed[vStart])) ++vStart;
+    if (vStart < trimmed.size() && trimmed[vStart] != '#') {
       std::string_view rest = trimmed.substr(vStart);
       std::string_view tok;
       if (rest[0] == '\'' || rest[0] == '"') {
@@ -849,12 +861,54 @@ inline ChemCompMeta scanChemCompMeta(std::string_view text) {
       }
       assignField(which, std::string(tok));
       if (haveId && haveParent && haveType && haveLetter) break;
-    } else {
-      pendingField = which;
+      continue;
+    }
+    while (pos <= n) {
+      const size_t saved = pos;
+      const auto next = cif_detail::nextRawLine(text, pos);
+      if (!next.empty() && next.front() == ';') {
+        std::string block(next.substr(1));
+        if (!block.empty() && block.back() == '\r') block.pop_back();
+        bool closed = false;
+        while (pos <= n) {
+          const auto nl = cif_detail::nextRawLine(text, pos);
+          if (!nl.empty() && nl.front() == ';') { closed = true; break; }
+          std::string_view part = nl;
+          if (!part.empty() && part.back() == '\r') part.remove_suffix(1);
+          if (!block.empty()) block += '\n';
+          block.append(part.data(), part.size());
+        }
+        if (!closed) throw std::runtime_error("_chem_comp has an unterminated mmCIF semicolon text block");
+        assignField(which, trimWs(block));
+        break;
+      }
+      const auto nextTrimmed = cif_detail::trimView(next);
+      if (nextTrimmed.empty() || nextTrimmed[0] == '#') continue;
+      const bool nextLoop = cif_detail::ciStartsWith(nextTrimmed, "loop_") &&
+                            (nextTrimmed.size() == 5 || ccdIsSpace((unsigned char)nextTrimmed[5]));
+      if (nextTrimmed[0] == '_' || nextLoop || cif_detail::ciStartsWith(nextTrimmed, "data_")) {
+        pos = saved;
+        break;
+      }
+      auto nextFields = cifFields(std::string(nextTrimmed));
+      if (!nextFields.empty() && nextFields[0][0] != '#')
+        assignField(which, stripQuotes(nextFields[0]));
+      break;
+    }
+    if (haveId && haveParent && haveType && haveLetter) break;
+  }
+  if (firstChemCompLoopPos != std::string_view::npos && !(haveId && haveParent && haveType && haveLetter)) {
+    const CifLoopView loop = loopViewOf(text.substr(firstChemCompLoopPos), "_chem_comp");
+    if (loop.numRows() > 0) {
+      for (size_t idx = 0; idx < loop.columns.size(); ++idx) {
+        const std::string_view col = loop.columns[idx];
+        if (!haveId && ciEq(col, "id")) assignField(1, std::string(loop.cell(0, idx)));
+        else if (!haveParent && ciEq(col, "mon_nstd_parent_comp_id")) assignField(2, std::string(loop.cell(0, idx)));
+        else if (!haveType && ciEq(col, "type")) assignField(3, std::string(loop.cell(0, idx)));
+        else if (!haveLetter && ciEq(col, "one_letter_code")) assignField(4, std::string(loop.cell(0, idx)));
+      }
     }
   }
-  if (inSemi && pendingField)
-    throw std::runtime_error("_chem_comp has an unterminated mmCIF semicolon text block");
   return meta;
 }
 
@@ -871,7 +925,7 @@ inline Component parseCcdComponentView(std::string_view text, bool annotated = f
   }
   Component c;
   c.code = std::move(meta.code);
-  if (c.code.empty()) throw std::runtime_error("this mmCIF has no _chem_comp.id");
+  if (c.code.empty() || c.code == "?" || c.code == ".") throw std::runtime_error("this mmCIF has no _chem_comp.id");
   CifLoopView atomLoop = loopViewOf(text, "_chem_comp_atom");
   const size_t nAtomRows = atomLoop.numRows();
   const int cAtomId = atomLoop.col("atom_id"), cTypeSym = atomLoop.col("type_symbol"), cCharge = atomLoop.col("charge"),
@@ -1317,10 +1371,11 @@ inline std::string ccdText(const std::string& code, bool fetch = true) {
   struct stat st;
   if (stat(path.c_str(), &st) == 0 && st.st_size > 0) return readFile(path);
   if (!fetch) return {}; // Optional metadata recovery must not fetch custom component names.
-  std::string mk = "mkdir -p " + ccdQuote(dir);
+  std::string mk = "mkdir -p -- " + ccdQuote(dir);
   if (std::system(mk.c_str()) != 0) throw std::runtime_error("cannot create " + dir);
   std::string part = path + ".part" + std::to_string(::getpid());
-  std::string cmd = "curl -sS -L -o " + ccdQuote(part) + " -w '%{http_code}' https://files.rcsb.org/ligands/download/" + u + ".cif";
+  std::string cmd = "curl -sS -L --proto =https,http --proto-redir =https,http -o " + ccdQuote(part) +
+                    " -w '%{http_code}' -- https://files.rcsb.org/ligands/download/" + u + ".cif";
   FILE* p = popen(cmd.c_str(), "r");
   if (!p) throw std::runtime_error("could not fetch " + u + ": curl did not start");
   char status[16] = {0};
@@ -1400,23 +1455,23 @@ struct CcdBlockIndex {
   std::vector<CcdIndexEntry> slots;
   size_t count = 0;
 
-  // Bijective total order on all 1..7-byte keys (equivalent to ASCII order when bytes are non-NUL).
+  // Bijective total order on all 1..7-byte keys (normalized ASCII uppercase when bytes are non-NUL).
   static uint64_t packSortedKey(const char* p, size_t n) {
     uint64_t k = (uint64_t)n;
-    for (size_t i = 0; i < n; ++i) k |= (uint64_t)(uint8_t)p[i] << (56 - 8 * i);
+    for (size_t i = 0; i < n; ++i) k |= (uint64_t)(uint8_t)ccdToUpper((unsigned char)p[i]) << (56 - 8 * i);
     return k;
   }
   static uint64_t packInlineKey(const char* p, size_t n) {
     uint64_t k = 0;
     const size_t m = n < 8 ? n : 8;
-    if (m > 0) std::memcpy(&k, p, m);
+    for (size_t i = 0; i < m; ++i) k |= (uint64_t)(uint8_t)ccdToUpper((unsigned char)p[i]) << (8 * i);
     return k;
   }
   static uint32_t hashCode(const char* p, size_t n, uint64_t inlineKey) {
     uint64_t h = inlineKey ^ ((uint64_t)n * 0x9e3779b97f4a7c15ULL);
     if (n > 8) {
       for (size_t i = 8; i < n; ++i) {
-        h ^= (uint8_t)p[i];
+        h ^= (uint8_t)ccdToUpper((unsigned char)p[i]);
         h *= 1099511628211ULL;
       }
     }
@@ -1438,7 +1493,11 @@ struct CcdBlockIndex {
     if (e.hash != h || e.inlineKey != inlineKey) return false;
     if (len <= 8) return e.nameLen == (uint32_t)len;
     if (exactNameLen(data, size, e) != len) return false;
-    return std::memcmp(data + e.start + 5, key, len) == 0;
+    const char* stored = data + e.start + 5;
+    for (size_t i = 8; i < len; ++i) {
+      if (ccdToUpper((unsigned char)stored[i]) != ccdToUpper((unsigned char)key[i])) return false;
+    }
+    return true;
   }
 
   void initCapacity(size_t expectedBlocks) {
@@ -1552,6 +1611,14 @@ struct CcdChunkScan {
   }
 };
 
+inline bool ccdIsDataPrefix(const char* p) noexcept {
+  return (p[0] == 'd' || p[0] == 'D') &&
+         (p[1] == 'a' || p[1] == 'A') &&
+         (p[2] == 't' || p[2] == 'T') &&
+         (p[3] == 'a' || p[3] == 'A') &&
+         p[4] == '_';
+}
+
 inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, size_t cEnd, CcdChunkScan& out) {
   if (cStart >= cEnd) {
     out.totalParity = 0;
@@ -1562,7 +1629,7 @@ inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, siz
     const char ch = data[cStart];
     if (ch == ';') {
       parity ^= 1;
-    } else if (ch == 'd' && cStart + 5 <= size && std::memcmp(data + cStart, "data_", 5) == 0) {
+    } else if ((ch == 'd' || ch == 'D') && cStart + 5 <= size && ccdIsDataPrefix(data + cStart)) {
       out.push(parity, data, size, cStart);
     }
   }
@@ -1575,7 +1642,7 @@ inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, siz
     const char ch = data[i];
     if (ch == ';') {
       parity ^= 1;
-    } else if (ch == 'd' && i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+    } else if ((ch == 'd' || ch == 'D') && i + 5 <= size && ccdIsDataPrefix(data + i)) {
       out.push(parity, data, size, i);
     }
     scanPos = i;
@@ -1585,11 +1652,12 @@ inline void ccdScanChunkScalar(const char* data, size_t size, size_t cStart, siz
 
 #if LF_CCD_AVX2
 __attribute__((target("avx2"), always_inline))
-inline __m256i ccdMatch32Avx2(const char* p, __m256i vNl, __m256i vSemi, __m256i vD) {
+inline __m256i ccdMatch32Avx2(const char* p, __m256i vNl, __m256i vSemi, __m256i vD, __m256i vLowerMask) {
   const __m256i nxt = _mm256_loadu_si256((const __m256i*)(p + 1));
+  const __m256i nxtLower = _mm256_or_si256(nxt, vLowerMask);
   return _mm256_and_si256(
       _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i*)p), vNl),
-      _mm256_or_si256(_mm256_cmpeq_epi8(nxt, vSemi), _mm256_cmpeq_epi8(nxt, vD)));
+      _mm256_or_si256(_mm256_cmpeq_epi8(nxt, vSemi), _mm256_cmpeq_epi8(nxtLower, vD)));
 }
 
 __attribute__((target("avx2")))
@@ -1603,13 +1671,14 @@ inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_
     const char ch = data[cStart];
     if (ch == ';') {
       parity ^= 1;
-    } else if (ch == 'd' && cStart + 5 <= size && std::memcmp(data + cStart, "data_", 5) == 0) {
+    } else if ((ch == 'd' || ch == 'D') && cStart + 5 <= size && ccdIsDataPrefix(data + cStart)) {
       out.push(parity, data, size, cStart);
     }
   }
   const __m256i vNl = _mm256_set1_epi8('\n');
   const __m256i vSemi = _mm256_set1_epi8(';');
   const __m256i vD = _mm256_set1_epi8('d');
+  const __m256i vLowerMask = _mm256_set1_epi8(0x20);
   const size_t vecEnd = cEnd - 1;
   const char* p = data + cStart;
   const char* const pEnd = data + vecEnd;
@@ -1619,17 +1688,17 @@ inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_
       const size_t i = base + bit + 1;
       if (data[i] == ';') {
         parity ^= 1;
-      } else if (i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+      } else if (i + 5 <= size && ccdIsDataPrefix(data + i)) {
         out.push(parity, data, size, i);
       }
       m &= m - 1;
     }
   };
   for (; pEnd - p >= 256; p += 256) {
-    const __m256i q0 = _mm256_or_si256(ccdMatch32Avx2(p, vNl, vSemi, vD), ccdMatch32Avx2(p + 32, vNl, vSemi, vD));
-    const __m256i q1 = _mm256_or_si256(ccdMatch32Avx2(p + 64, vNl, vSemi, vD), ccdMatch32Avx2(p + 96, vNl, vSemi, vD));
-    const __m256i q2 = _mm256_or_si256(ccdMatch32Avx2(p + 128, vNl, vSemi, vD), ccdMatch32Avx2(p + 160, vNl, vSemi, vD));
-    const __m256i q3 = _mm256_or_si256(ccdMatch32Avx2(p + 192, vNl, vSemi, vD), ccdMatch32Avx2(p + 224, vNl, vSemi, vD));
+    const __m256i q0 = _mm256_or_si256(ccdMatch32Avx2(p, vNl, vSemi, vD, vLowerMask), ccdMatch32Avx2(p + 32, vNl, vSemi, vD, vLowerMask));
+    const __m256i q1 = _mm256_or_si256(ccdMatch32Avx2(p + 64, vNl, vSemi, vD, vLowerMask), ccdMatch32Avx2(p + 96, vNl, vSemi, vD, vLowerMask));
+    const __m256i q2 = _mm256_or_si256(ccdMatch32Avx2(p + 128, vNl, vSemi, vD, vLowerMask), ccdMatch32Avx2(p + 160, vNl, vSemi, vD, vLowerMask));
+    const __m256i q3 = _mm256_or_si256(ccdMatch32Avx2(p + 192, vNl, vSemi, vD, vLowerMask), ccdMatch32Avx2(p + 224, vNl, vSemi, vD, vLowerMask));
     const __m256i any = _mm256_or_si256(_mm256_or_si256(q0, q1), _mm256_or_si256(q2, q3));
     if (__builtin_expect(!_mm256_testz_si256(any, any), 0)) {
       const size_t k = (size_t)(p - data);
@@ -1638,8 +1707,8 @@ inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_
         if (!_mm256_testz_si256(qs[q], qs[q])) {
           const size_t off = q * 64;
           const uint64_t m =
-              (uint64_t)(uint32_t)_mm256_movemask_epi8(ccdMatch32Avx2(p + off, vNl, vSemi, vD)) |
-              ((uint64_t)(uint32_t)_mm256_movemask_epi8(ccdMatch32Avx2(p + off + 32, vNl, vSemi, vD)) << 32);
+              (uint64_t)(uint32_t)_mm256_movemask_epi8(ccdMatch32Avx2(p + off, vNl, vSemi, vD, vLowerMask)) |
+              ((uint64_t)(uint32_t)_mm256_movemask_epi8(ccdMatch32Avx2(p + off + 32, vNl, vSemi, vD, vLowerMask)) << 32);
           drainMask(k + off, m);
         }
       }
@@ -1651,7 +1720,7 @@ inline void ccdScanChunkAvx2(const char* data, size_t size, size_t cStart, size_
       const char ch = data[i];
       if (ch == ';') {
         parity ^= 1;
-      } else if (ch == 'd' && i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+      } else if ((ch == 'd' || ch == 'D') && i + 5 <= size && ccdIsDataPrefix(data + i)) {
         out.push(parity, data, size, i);
       }
     }
@@ -1672,6 +1741,7 @@ inline void ccdScanChunkNeon(const char* data, size_t size, size_t cStart, size_
   const uint8x16_t vNl = vdupq_n_u8((uint8_t)'\n');
   const uint8x16_t vSemi = vdupq_n_u8((uint8_t)';');
   const uint8x16_t vD = vdupq_n_u8((uint8_t)'d');
+  const uint8x16_t vLowerMask = vdupq_n_u8(0x20u);
 
   auto drainHits16 = [&](uint8x16_t h, size_t base) {
     uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(h), 4)), 0);
@@ -1680,7 +1750,7 @@ inline void ccdScanChunkNeon(const char* data, size_t size, size_t cStart, size_
       const size_t i = base + lane;
       if (data[i] == ';') {
         parity ^= 1;
-      } else if (i + 5 <= size && std::memcmp(data + i, "data_", 5) == 0) {
+      } else if (i + 5 <= size && ccdIsDataPrefix(data + i)) {
         out.push(parity, data, size, i);
       }
       m &= ~(0xFULL << (lane << 2));
@@ -1700,10 +1770,10 @@ inline void ccdScanChunkNeon(const char* data, size_t size, size_t cStart, size_
     const uint8x16_t p3 = vextq_u8(v2, v3, 15);
     prevVec = v3;
 
-    const uint8x16_t h0 = vandq_u8(vceqq_u8(p0, vNl), vorrq_u8(vceqq_u8(v0, vSemi), vceqq_u8(v0, vD)));
-    const uint8x16_t h1 = vandq_u8(vceqq_u8(p1, vNl), vorrq_u8(vceqq_u8(v1, vSemi), vceqq_u8(v1, vD)));
-    const uint8x16_t h2 = vandq_u8(vceqq_u8(p2, vNl), vorrq_u8(vceqq_u8(v2, vSemi), vceqq_u8(v2, vD)));
-    const uint8x16_t h3 = vandq_u8(vceqq_u8(p3, vNl), vorrq_u8(vceqq_u8(v3, vSemi), vceqq_u8(v3, vD)));
+    const uint8x16_t h0 = vandq_u8(vceqq_u8(p0, vNl), vorrq_u8(vceqq_u8(v0, vSemi), vceqq_u8(vorrq_u8(v0, vLowerMask), vD)));
+    const uint8x16_t h1 = vandq_u8(vceqq_u8(p1, vNl), vorrq_u8(vceqq_u8(v1, vSemi), vceqq_u8(vorrq_u8(v1, vLowerMask), vD)));
+    const uint8x16_t h2 = vandq_u8(vceqq_u8(p2, vNl), vorrq_u8(vceqq_u8(v2, vSemi), vceqq_u8(vorrq_u8(v2, vLowerMask), vD)));
+    const uint8x16_t h3 = vandq_u8(vceqq_u8(p3, vNl), vorrq_u8(vceqq_u8(v3, vSemi), vceqq_u8(vorrq_u8(v3, vLowerMask), vD)));
 
     if (__builtin_expect(vmaxvq_u8(vorrq_u8(vorrq_u8(h0, h1), vorrq_u8(h2, h3))) != 0, 0)) {
       if (vmaxvq_u8(h0) != 0) drainHits16(h0, k);
@@ -1718,7 +1788,7 @@ inline void ccdScanChunkNeon(const char* data, size_t size, size_t cStart, size_
     if (prevWasNl) {
       if (ch == ';') {
         parity ^= 1;
-      } else if (ch == 'd' && k + 5 <= size && std::memcmp(data + k, "data_", 5) == 0) {
+      } else if ((ch == 'd' || ch == 'D') && k + 5 <= size && ccdIsDataPrefix(data + k)) {
         out.push(parity, data, size, k);
       }
     }

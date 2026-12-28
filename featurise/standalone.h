@@ -282,6 +282,7 @@ inline void refuseUnknownFlags(const Args& args, const std::string& port) {
 // an output's folder, made before any folding starts (colabfold-cuda#6): a --out or --batch line naming a folder that
 // did not exist used to fail only when the first sample was written, after a seed's folding, with a crash
 inline void outputFolder(const std::string& out) {
+  if (out == "/dev/null") return;
   size_t slash = out.find_last_of('/');
   if (slash == std::string::npos || slash == 0) return;          // the working directory, or /
   std::string dir = out.substr(0, slash);
@@ -335,7 +336,7 @@ inline std::string tempDir() {
 
 // an input's searched alignment, if it has one, copied beside its structure: <out>.a3m
 inline void keepSearched(const std::string& dir, const std::string& out) {
-  if (!fetch::exists(dir + "/search.a3m")) return;
+  if (out == "/dev/null" || !fetch::exists(dir + "/search.a3m")) return;
   const bool structure = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif");
   const std::string to = (structure ? out.substr(0, out.size() - 4) : out) + ".a3m";
   std::error_code ec;
@@ -361,7 +362,7 @@ inline void removeInputDir(bool abandoned = false) {
     return;
   }
   const std::string quoted = search::shellQuote(parent);
-  const std::string rm = "(while kill -0 " + std::to_string(getpid()) + " 2>/dev/null; do sleep 0.05; done; rm -rf " +
+  const std::string rm = "(while kill -0 " + std::to_string(getpid()) + " 2>/dev/null; do sleep 0.05; done; rm -rf -- " +
                          quoted + ") >/dev/null 2>&1 &";
   if (system(rm.c_str())) {}
 }

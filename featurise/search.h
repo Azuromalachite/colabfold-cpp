@@ -8,10 +8,12 @@
 // native fold depends on nothing a fresh runtime has to install.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <regex>
 #include <set>
@@ -52,34 +54,58 @@ inline std::string shellQuote(const std::string& s) {
   return out + "'";
 }
 
-inline std::string runCapture(const std::string& command, int& status) {
-  FILE* p = popen(command.c_str(), "r");
-  if (!p) throw std::runtime_error("cannot run: " + command);
+inline std::string runCapture(const std::string& command, int& status, size_t maxBytes = 0) {
+  struct PopenGuard {
+    FILE* p = nullptr;
+    ~PopenGuard() { if (p) pclose(p); }
+  } guard{popen(command.c_str(), "r")};
+  if (!guard.p) throw std::runtime_error("cannot run: " + command);
   std::string out;
   char buf[65536];
   size_t n;
-  while ((n = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, n);
+  while ((n = fread(buf, 1, sizeof buf, guard.p)) > 0) {
+    if (maxBytes && (n > maxBytes || out.size() > maxBytes - n))
+      throw std::runtime_error("command output exceeds limit (" + std::to_string(maxBytes) + " bytes)");
+    out.append(buf, n);
+  }
+  FILE* p = guard.p;
+  guard.p = nullptr;
   status = pclose(p);
   return out;
 }
 
 struct Response { int status = 0; std::string body; };
 
+inline bool isHttpUrl(const std::string& url) {
+  auto startsCi = [&](const char* pfx) {
+    const size_t n = std::strlen(pfx);
+    if (url.size() <= n) return false;
+    for (size_t i = 0; i < n; ++i)
+      if (std::tolower((unsigned char)url[i]) != (unsigned char)pfx[i]) return false;
+    return true;
+  };
+  if (!startsCi("https://") && !startsCi("http://")) return false;
+  for (unsigned char c : url) if (c <= 0x20 || c == 0x7f) return false;
+  return true;
+}
+
 // one HTTP request through curl: the body, and the status it came back with (0 when it never connected, or when curl
 // did not finish: a truncated body is not a body). No overall time cap: a long chain's result is ~100 MB and the server
 // sends it slowly enough that a 600 s cap cut bacillaene's chain 5 short twice (2026-10-13); a stall (under 1 KB/s for
 // two minutes) is what ends a request instead
 inline Response httpOnce(const std::string& url, const std::vector<std::pair<std::string, std::string>>* form) {
+  if (!isHttpUrl(url)) throw std::runtime_error("unsupported URL scheme: " + url);
   char tmpl[] = "/tmp/localfold-http-XXXXXX";
   int fd = mkstemp(tmpl);
   if (fd < 0) throw std::runtime_error("cannot make a temporary file");
   close(fd);
-  std::string command = "curl -s -L" + CURL_AGENT + " --connect-timeout 60 --speed-limit 1024 --speed-time 120 -o " + shellQuote(tmpl) + " -w '%{http_code}'";
+  std::string command = "curl -s -L --proto =https,http --proto-redir =https,http" + CURL_AGENT +
+                        " --connect-timeout 60 --speed-limit 1024 --speed-time 120 -o " + shellQuote(tmpl) + " -w '%{http_code}'";
   if (form) {
     command += " -H 'Content-Type: application/x-www-form-urlencoded;charset=UTF-8'";
     for (auto& [k, v] : *form) command += " --data-urlencode " + shellQuote(k + "=" + v);
   }
-  command += " " + shellQuote(url);
+  command += " -- " + shellQuote(url);
   int status = 0;
   std::string code = runCapture(command, status);
   Response r;
@@ -109,10 +135,17 @@ inline std::string gunzip(const std::string& bytes) {
   char tmpl[] = "/tmp/localfold-gz-XXXXXX";
   int fd = mkstemp(tmpl);
   if (fd < 0) throw std::runtime_error("cannot make a temporary file");
-  if (write(fd, bytes.data(), bytes.size()) != (ssize_t)bytes.size()) { close(fd); throw std::runtime_error("short write"); }
+  if (write(fd, bytes.data(), bytes.size()) != (ssize_t)bytes.size()) { close(fd); std::remove(tmpl); throw std::runtime_error("short write"); }
   close(fd);
   int status = 0;
-  std::string out = runCapture("gzip -dc < " + shellQuote(tmpl), status);
+  constexpr size_t MAX_DECOMPRESSED_BYTES = (size_t)1ULL << 30;
+  std::string out;
+  try {
+    out = runCapture("gzip -dc < " + shellQuote(tmpl), status, MAX_DECOMPRESSED_BYTES);
+  } catch (...) {
+    std::remove(tmpl);
+    throw;
+  }
   std::remove(tmpl);
   if (status != 0) throw std::runtime_error("the MMseqs2 result did not decompress");
   return out;

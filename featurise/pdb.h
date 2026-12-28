@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -23,9 +24,10 @@ inline std::string padEnd(const std::string& s, size_t n) { return s.size() >= n
 // magnitude, which is what "the larger n" means for the absolute value) - printf rounds a tie to even
 inline void appendFixed(std::string& out, double v, int digits) {
   if (!std::isfinite(v)) { out += std::isnan(v) ? "NaN" : (v > 0 ? "Infinity" : "-Infinity"); return; }
+  if (digits < 0 || digits > 100) throw std::out_of_range("toFixed digits out of range");
   const bool negative = v < 0;
   const double av = std::fabs(v);
-  if (digits >= 0 && digits <= 6 && av < 1e10) {
+  if (digits <= 6 && av < 1e10) {
     static constexpr uint64_t POW10[7] = {1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL};
     const double scaled = av * (double)POW10[digits];
     if (scaled < 1e10) {
@@ -50,11 +52,14 @@ inline void appendFixed(std::string& out, double v, int digits) {
     }
     }
   }
-  char buf[512];
-  snprintf(buf, sizeof buf, "%.80f", av);     // glibc prints the exact binary value
-  std::string s(buf);
+  const int prec = std::max(80, digits + 1);
+  const int need = snprintf(nullptr, 0, "%.*f", prec, av);
+  std::string s((size_t)std::max(need, 0), '\0');
+  snprintf(&s[0], s.size() + 1, "%.*f", prec, av);     // glibc prints the exact binary value
   size_t dot = s.find('.');
-  std::string whole = s.substr(0, dot), frac = s.substr(dot + 1);
+  std::string whole = dot == std::string::npos ? s : s.substr(0, dot);
+  std::string frac = dot == std::string::npos ? std::string() : s.substr(dot + 1);
+  if (frac.size() <= (size_t)digits) frac.append((size_t)digits + 1 - frac.size(), '0');
   bool up = frac[digits] >= '5';
   std::string kept = whole + frac.substr(0, digits);
   if (up) {
@@ -219,7 +224,10 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   bool own = ids && !ids->empty();
   if (own) for (auto& id : *ids) own &= id.size() == 1;
   auto chainChar = [&](int asym) {
-    return own && asym >= 1 && asym <= (int)ids->size() ? (*ids)[asym - 1][0] : CHAINS[(asym - 1) % (int)CHAINS.size()];
+    if (own && asym >= 1 && asym <= (int)ids->size()) return (*ids)[asym - 1][0];
+    const int m = (int)CHAINS.size();
+    const long long off = (long long)asym - 1;
+    return CHAINS[(size_t)(((off % m) + m) % m)];
   };
   const auto& symbols = elementSymbols();
   std::vector<const std::string*> componentOf((size_t)b.tokens, nullptr);

@@ -20,7 +20,14 @@ static std::string mpBin(const std::string& s) {
   o.push_back((char)0xc4); o.push_back((char)s.size());
   return o + s;
 }
-static std::string mpInt(int v) { return std::string(1, (char)(uint8_t)v); }
+static std::string mpInt(int v) {
+  if (v >= 0 && v < 128) return std::string(1, (char)(uint8_t)v);
+  std::string o(3, '\0');
+  o[0] = (char)0xcd;
+  o[1] = (char)((v >> 8) & 0xff);
+  o[2] = (char)(v & 0xff);
+  return o;
+}
 static std::string mpArr(const std::vector<std::string>& xs) {
   std::string o(1, (char)(0x90 | xs.size()));
   for (const auto& x : xs) o += x;
@@ -95,6 +102,70 @@ int main() {
       })})}
   })})}});
   expectThrows([&] { (void)parseBinaryBlock(dupBytes); });
+
+  // 5. IntervalQuantization precision on finite ranges (hi - lo avoids ULP loss from hi/denom - lo/denom).
+  {
+    auto mpF64 = [](double v) {
+      std::string s(1, (char)0xcb);
+      uint64_t u;
+      std::memcpy(&u, &v, 8);
+      for (int i = 7; i >= 0; --i) s.push_back((char)((u >> (8 * i)) & 0xff));
+      return s;
+    };
+    uint16_t rawVals[2] = {500, 999};
+    std::string bin(4, '\0');
+    std::memcpy(&bin[0], rawVals, 4);
+    const std::string enc = mpArr({
+      mpMap({{"kind", mpStr("IntervalQuantization")}, {"min", mpF64(1000.0)}, {"max", mpF64(1000.1)}, {"numSteps", mpInt(1000)}}),
+      mpMap({{"kind", mpStr("ByteArray")}, {"type", mpInt(5)}})   // uint16
+    });
+    const std::string col = mpMap({{"name", mpStr("Cartn_x")}, {"data", mpMap({{"data", mpBin(bin)}, {"encoding", enc}})}});
+    const std::string iqBytes = mpMap({{"dataBlocks", mpArr({mpMap({
+      {"categories", mpArr({mpMap({{"name", mpStr("atom_site")}, {"columns", mpArr({col})}})})}
+    })})}});
+    const auto iqBlk = parseBinaryBlock(iqBytes);
+    const auto& vals = iqBlk.at("atom_site").at("Cartn_x");
+    const double got = std::stod(vals.at(0));
+    const double want = 1000.0 + (1000.1 - 1000.0) / 999.0 * 500.0;
+    assert(std::fabs(got - want) <= 1e-14);
+    assert(std::fabs(std::stod(vals.at(1)) - 1000.1) <= 1e-14);
+  }
+
+  // 6. readStructureFile handles gzipped file named "-" cleanly even with STDOUT_FILENO closed.
+  {
+    // Minimal valid gzip stream for "hello\n"
+    static const unsigned char gzHello[] = {
+      0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+      0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0xe7, 0x02, 0x00, 0x20, 0x30,
+      0x3a, 0x36, 0x06, 0x00, 0x00, 0x00
+    };
+    char dirTmpl[] = "/tmp/bcif_dash_XXXXXX";
+    char* dir = mkdtemp(dirTmpl);
+    assert(dir != nullptr);
+    const std::string dashPath = std::string(dir) + "/-";
+    FILE* f = fopen(dashPath.c_str(), "wb");
+    assert(f != nullptr);
+    assert(fwrite(gzHello, 1, sizeof gzHello, f) == sizeof gzHello);
+    fclose(f);
+    const pid_t cpid = fork();
+    assert(cpid >= 0);
+    if (cpid == 0) {
+      if (chdir(dir) != 0) _exit(2);
+      close(STDOUT_FILENO);
+      bool ok = false;
+      try {
+        const std::string out = readStructureFile("-", &ok);
+        _exit(ok && out == "hello\n" ? 0 : 3);
+      } catch (...) {
+        _exit(4);
+      }
+    }
+    int st = 0;
+    while (waitpid(cpid, &st, 0) < 0 && errno == EINTR) {}
+    unlink(dashPath.c_str());
+    rmdir(dir);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  }
 
   std::cout << "bcif safety, UB, and canonicalization tests passed\n";
   return 0;

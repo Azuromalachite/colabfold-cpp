@@ -15,6 +15,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace lf {
@@ -78,7 +79,8 @@ inline const Api& api(const char* what) {
  * size - a stream written without one reports UNKNOWN and a reader that trusted the field would
  * allocate nothing and silently return an empty structure.
  */
-inline std::string decompress(const std::string& in, const char* what = "input") {
+inline std::string decompress(const std::string& in, const char* what = "input",
+                              size_t maxBytes = (size_t)1ULL << 30) {
   const Api& z = api(what);
   auto create = z.create; auto init = z.init; auto step = z.step; auto isError = z.isError; auto errName = z.errName;
   auto release = z.release;
@@ -91,6 +93,14 @@ inline std::string decompress(const std::string& in, const char* what = "input")
   std::unique_ptr<char[]> buf(new char[chunk]);
   In zi{in.data(), in.size(), 0};
   size_t lastRc = 0;
+  auto appendBounded = [&](size_t n) {
+    if (n > maxBytes || out.size() > maxBytes - n) {
+      release(ds);
+      throw std::runtime_error(std::string(what) + ": zstd: decompressed size exceeds limit (" +
+                               std::to_string(maxBytes) + " bytes)");
+    }
+    out.append(buf.get(), n);
+  };
   while (zi.pos < zi.size) {
     const size_t before = zi.pos;
     Out zo{buf.get(), chunk, 0};
@@ -99,7 +109,7 @@ inline std::string decompress(const std::string& in, const char* what = "input")
       fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
       exit(1);
     }
-    out.append(buf.get(), zo.pos);
+    appendBounded(zo.pos);
     // Stop only when neither input nor output moved; an empty frame advances zi.pos with zo.pos == 0.
     if (zi.pos == before && zo.pos == 0) break;
   }
@@ -112,7 +122,7 @@ inline std::string decompress(const std::string& in, const char* what = "input")
       fprintf(stderr, "%s: zstd: %s\n", what, errName(lastRc));
       exit(1);
     }
-    out.append(buf.get(), zo.pos);
+    appendBounded(zo.pos);
     if (zo.pos == 0) break;
   }
   release(ds);

@@ -520,15 +520,22 @@ class JsonReader {
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
     double val = 0;
     auto res = std::from_chars(d + start, d + i, val);
-    if (res.ec == std::errc{} && res.ptr == d + i) return val;
+    if (res.ec == std::errc{} && res.ptr == d + i) {
+      if (!std::isfinite(val)) fail("Non-finite number in JSON");
+      return val;
+    }
 #endif
+    double parsed = 0;
     if (len < 128) {
       char buf[128];
       std::memcpy(buf, d + start, len);
       buf[len] = '\0';
-      return std::strtod(buf, nullptr);
+      parsed = std::strtod(buf, nullptr);
+    } else {
+      parsed = std::strtod(std::string(t.substr(start, len)).c_str(), nullptr);
     }
-    return std::strtod(std::string(t.substr(start, len)).c_str(), nullptr);
+    if (!std::isfinite(parsed)) fail("Non-finite number in JSON");
+    return parsed;
   }
   Json number() {
     Json v; v.kind = Json::Number;

@@ -5,14 +5,18 @@
 #pragma once
 #include "cif.h"
 #include "../../featurise/zstd.h"
+#include <cerrno>
 #include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 namespace rfd4p {
@@ -182,8 +186,10 @@ inline double reqNum(const Msg& m, const char* key) {
   return p->num();
 }
 
+inline constexpr size_t MAX_DECODED_STRING_BYTES = (size_t)128ULL << 20;
+
 /** Undo a column's encodings, last applied first (bcif.js `decode`). */
-inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
+inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_t* totalStringBytes = nullptr) {
   if (depth > 32) throw std::runtime_error("BinaryCIF: encoding nesting depth limit exceeded");
   if (encodings.k != Msg::Arr) throw std::runtime_error("BinaryCIF: encoding must be an array");
   Column v;
@@ -212,10 +218,20 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
     } else if (kind == "IntervalQuantization") {
       const double numSteps = num("numSteps");
       if (!std::isfinite(numSteps) || numSteps < 2.0) throw std::runtime_error("BinaryCIF: invalid IntervalQuantization numSteps");
-      const double lo = num("min"), step = (num("max") - lo) / (numSteps - 1);
-      for (double& x : v.num) x = lo + step * x;
+      const double lo = num("min"), hi = num("max");
+      if (!std::isfinite(lo) || !std::isfinite(hi)) throw std::runtime_error("BinaryCIF: non-finite IntervalQuantization bounds");
+      const double denom = numSteps - 1.0;
+      const double diff = hi - lo;
+      const double step = std::isfinite(diff) ? diff / denom : hi / denom - lo / denom;
+      if (!std::isfinite(step)) throw std::runtime_error("BinaryCIF: IntervalQuantization step overflow");
+      for (double& x : v.num) {
+        if (!std::isfinite(x)) throw std::runtime_error("BinaryCIF: non-finite IntervalQuantization value");
+        const double y = lo + step * x;
+        if (!std::isfinite(y)) throw std::runtime_error("BinaryCIF: IntervalQuantization value overflow");
+        x = y;
+      }
     } else if (kind == "RunLength") {
-      constexpr double MAX_RUNLENGTH_TOTAL = 1e8;
+      constexpr double MAX_RUNLENGTH_TOTAL = 16e6;
       if (v.num.size() % 2 != 0) throw std::runtime_error("BinaryCIF: incomplete RunLength pair");
       size_t total = 0;
       for (size_t i = 0; i < v.num.size(); i += 2) {
@@ -256,25 +272,40 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0) {
       checkSize(written);
       v.num.resize(written);
     } else if (kind == "StringArray") {
-      const Column offsets = decode(req(e, "offsets", Msg::Bin), req(e, "offsetEncoding", Msg::Arr), depth + 1);
-      const Column indices = decode(data, req(e, "dataEncoding", Msg::Arr), depth + 1);
+      const Column offsets = decode(req(e, "offsets", Msg::Bin), req(e, "offsetEncoding", Msg::Arr), depth + 1, totalStringBytes);
+      const Column indices = decode(data, req(e, "dataEncoding", Msg::Arr), depth + 1, totalStringBytes);
       const string& text = req(e, "stringData", Msg::Str).s;
       vector<string> strings;
       if (offsets.num.size() > 1) strings.reserve(offsets.num.size() - 1);
+      size_t dictBytes = 0;
       for (size_t i = 0; i + 1 < offsets.num.size(); ++i) {
         const double lo = offsets.num[i], hi = offsets.num[i + 1];
         if (!std::isfinite(lo) || !std::isfinite(hi) || lo < 0.0 || hi < lo || hi > (double)text.size())
           throw std::runtime_error("BinaryCIF: StringArray offset out of range");
-        strings.push_back(text.substr((size_t)lo, (size_t)(hi - lo)));
+        const size_t len = (size_t)(hi - lo);
+        if (len > MAX_DECODED_STRING_BYTES || dictBytes > MAX_DECODED_STRING_BYTES - len)
+          throw std::runtime_error("BinaryCIF: decoded string size limit exceeded");
+        dictBytes += len;
+        strings.push_back(text.substr((size_t)lo, len));
       }
       v.strings = true;
       v.str.clear();
       v.str.reserve(indices.num.size());
+      size_t localBytes = 0;
       for (const double ix : indices.num) {
         if (!std::isfinite(ix)) throw std::runtime_error("BinaryCIF: non-finite StringArray index");
         if (ix < 0.0) { v.str.emplace_back(); continue; }
         if (ix >= (double)strings.size()) throw std::runtime_error("BinaryCIF: StringArray index out of range");
-        v.str.push_back(strings[(size_t)ix]);
+        const string& item = strings[(size_t)ix];
+        if (item.size() > MAX_DECODED_STRING_BYTES || localBytes > MAX_DECODED_STRING_BYTES - item.size())
+          throw std::runtime_error("BinaryCIF: decoded string size limit exceeded");
+        localBytes += item.size();
+        if (totalStringBytes) {
+          if (item.size() > MAX_DECODED_STRING_BYTES || *totalStringBytes > MAX_DECODED_STRING_BYTES - item.size())
+            throw std::runtime_error("BinaryCIF: decoded string size limit exceeded");
+          *totalStringBytes += item.size();
+        }
+        v.str.push_back(item);
       }
     } else {
       throw std::runtime_error("BinaryCIF: unknown encoding " + kind);
@@ -305,6 +336,7 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
     throw std::runtime_error("BinaryCIF holds no data block");
   cif::Block out;
   std::set<std::pair<string, string>> fields;
+  size_t totalStringBytes = 0;
   for (const Msg& category : req(blocks->a[0], "categories", Msg::Arr).a) {
     if (category.k != Msg::Map) throw std::runtime_error("BinaryCIF: category must be a map");
     string name = req(category, "name", Msg::Str).s;
@@ -314,11 +346,11 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
     for (const Msg& column : req(category, "columns", Msg::Arr).a) {
       if (column.k != Msg::Map) throw std::runtime_error("BinaryCIF: column must be a map");
       const Msg& data = req(column, "data", Msg::Map);
-      Column values = decode(req(data, "data", Msg::Bin), req(data, "encoding", Msg::Arr));
+      Column values = decode(req(data, "data", Msg::Bin), req(data, "encoding", Msg::Arr), 0, &totalStringBytes);
       const Msg* maskMsg = column.get("mask");
       Column mask;
       const bool masked = maskMsg && maskMsg->k == Msg::Map;
-      if (masked) mask = decode(req(*maskMsg, "data", Msg::Bin), req(*maskMsg, "encoding", Msg::Arr));
+      if (masked) mask = decode(req(*maskMsg, "data", Msg::Bin), req(*maskMsg, "encoding", Msg::Arr), 0, &totalStringBytes);
       const string rawCol = req(column, "name", Msg::Str).s;
       const string col = name == "msa_paths_by_chain_id" ? rawCol : cif::dataName(rawCol);
       if (!fields.emplace(name, cif::asciiLower(col)).second)
@@ -369,14 +401,73 @@ inline string readStructureFile(const string& path, bool* ok) {
   fclose(f);
   *ok = true;
   if (bytes.size() > 2 && (uint8_t)bytes[0] == 0x1f && (uint8_t)bytes[1] == 0x8b) {
-    string quoted = "'";
-    for (const char c : path) { if (c == '\'') quoted += "'\\''"; else quoted += c; }
-    quoted += "'";
-    FILE* p = popen(("gzip -dc " + quoted).c_str(), "r");
-    if (!p) { fprintf(stderr, "%s: gzip did not start\n", path.c_str()); exit(1); }
+    int pipefd[2];
+    if (pipe(pipefd) != 0) throw std::runtime_error(path + ": cannot create pipe for gzip");
+    const char* pathArg = path.c_str();
+    const pid_t pid = fork();
+    if (pid < 0) {
+      close(pipefd[0]);
+      close(pipefd[1]);
+      throw std::runtime_error(path + ": gzip did not start");
+    }
+    if (pid == 0) {
+      if (pipefd[0] != STDOUT_FILENO) close(pipefd[0]);
+      if (pipefd[1] != STDOUT_FILENO) {
+        if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(127);
+        close(pipefd[1]);
+      }
+      const int inFd = open(pathArg, O_RDONLY);
+      if (inFd < 0) _exit(127);
+      if (inFd != STDIN_FILENO) {
+        if (dup2(inFd, STDIN_FILENO) < 0) _exit(127);
+        close(inFd);
+      }
+      char arg0[] = "gzip", arg1[] = "-dc";
+      char* const argv[] = {arg0, arg1, nullptr};
+      execvp("gzip", argv);
+      _exit(127);
+    }
+    close(pipefd[1]);
+    struct GzipChild {
+      int fd = -1;
+      pid_t pid = -1;
+      ~GzipChild() {
+        if (fd >= 0) close(fd);
+        if (pid > 0) {
+          int st = 0;
+          while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        }
+      }
+    } child{pipefd[0], pid};
+    constexpr size_t MAX_DECOMPRESSED_BYTES = (size_t)1ULL << 30;
     string out;
-    while ((got = fread(buf, 1, sizeof buf, p)) > 0) out.append(buf, got);
-    if (pclose(p) != 0) { fprintf(stderr, "%s: did not decompress as gzip\n", path.c_str()); exit(1); }
+    bool tooLarge = false;
+    bool readErr = false;
+    while (true) {
+      const ssize_t r = read(child.fd, buf, sizeof buf);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        readErr = true;
+        break;
+      }
+      if (r == 0) break;
+      const size_t n = (size_t)r;
+      if (n > MAX_DECOMPRESSED_BYTES || out.size() > MAX_DECOMPRESSED_BYTES - n) {
+        tooLarge = true;
+        break;
+      }
+      out.append(buf, n);
+    }
+    close(child.fd);
+    child.fd = -1;
+    int status = 0;
+    pid_t w = -1;
+    while ((w = waitpid(child.pid, &status, 0)) < 0 && errno == EINTR) {}
+    child.pid = -1;
+    if (tooLarge)
+      throw std::runtime_error(path + ": gzip: decompressed size exceeds limit (" + std::to_string(MAX_DECOMPRESSED_BYTES) + " bytes)");
+    if (readErr || w != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      throw std::runtime_error(path + ": did not decompress as gzip");
     return out;
   }
   return lf::zstd::isCompressed(bytes) ? lf::zstd::decompress(bytes, path.c_str()) : bytes;

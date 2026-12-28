@@ -134,6 +134,22 @@ int main() {
   assert(rnaChainKey("A", {"Y", "Z"}) == -1);
   assert(rnaChainKey("A", {"", "Z"}) == -1);
   assert(rnaChainKey("B", {}) == 1);
+  for (std::string header : {"loop_ # header\n", "loop_\n# comment\n", "LOOP_ "}) {
+    const auto body = header + "_atom_site.label_atom_id # first\n# between tags\n_atom_site.Cartn_x "
+                      "_atom_site.Cartn_y _atom_site.Cartn_z\nCA 1 2 3\nN 4 5 6\n";
+    const auto block = "data_right\n" + header + "_entity_poly_seq.entity_id _entity_poly_seq.num\n"
+                       "# comment\n_entity_poly_seq.mon_id 1 1 ALA\n" + body;
+    const auto all = "data_empty\n" + block + "data_next\n";
+    assert(cif_detail::firstAtomSiteBlock(all) == block);
+    const auto read = parseCifAtoms(all);
+    assert(read.size() == 2 && read[0].name == "CA" && read[1].z == 6);
+    assert(parseCifPolySeq(block).at("1").at(0) == std::make_pair(1, std::string("ALA")));
+    // The last tag is followed by the *first* column's value, not its own scalar value.
+    const auto component = header + "_chem_comp.type\n_chem_comp.id NON-POLYMER ABC\n";
+    assert(cifValue(component, "_chem_comp.id") == "ABC");
+    const auto ccd = loopOf(header + "_chem_comp_atom.atom_id # atom\n# element\n_chem_comp_atom.type_symbol\nC1 C\n", "_chem_comp_atom");
+    assert((ccd.rows == std::vector<std::vector<std::string>>{{"C1", "C"}}));
+  }
   coordinates();
   residueIds();
   quotedSequence();
