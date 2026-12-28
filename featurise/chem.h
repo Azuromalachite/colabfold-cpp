@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -691,7 +692,9 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
         for (auto& st : lists[host])
           if (Bond& other = g.bonds[st.bond]; other.order == 1 && other.direction == 0)
             other.direction = (own.direction == '/') == ((own.from == host) != (other.from == host)) ? '/' : '\\';
-      g.atoms[host].hydrogens = (g.atoms[host].hasHydrogens ? g.atoms[host].hydrogens : 0) + 1;
+      const int curH = g.atoms[host].hasHydrogens ? g.atoms[host].hydrogens : 0;
+      if (curH >= INT_MAX) fail("SMILES hydrogen count overflow");
+      g.atoms[host].hydrogens = curH + 1;
       g.atoms[host].hasHydrogens = true;
       drop[index] = 1;
       any = true;
@@ -2171,7 +2174,8 @@ inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, st
   // Pack shifted work matrix into contiguous 8-row strips so 8 independent row dot products
   // saturate SIMD FP pipelines while preserving exact left-to-right FP summation order.
   const int nBlocks = (n + 7) / 8;
-  ws.workP.assign((size_t)nBlocks * n, Strip8{{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}});
+  ws.workP.resize((size_t)nBlocks * n);
+  if (!ws.workP.empty()) std::memset(ws.workP.data(), 0, ws.workP.size() * sizeof(Strip8));
   Strip8* wpBase = ws.workP.data();
   for (int b = 0; b < nBlocks; ++b) {
     const int base = b * 8;

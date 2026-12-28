@@ -360,6 +360,37 @@ class BoundaryTest(unittest.TestCase):
                     job.pop('_bondsAreTopology')
                     self.assertEqual(self.prepare(job, model=model), self.prepare(transport(job), '.cif', model))
 
+    def test_coordinate_annotation_column_lengths(self):
+        for name, keys in [('coordinate', ('val0', 'val1', 'val2')), ('CoordinateGroup', ('val',))]:
+            prefix = f'_condition_{name}_1_atom.'
+            for bad in keys:
+                with self.subTest(name=name, column=bad):
+                    columns = ''.join(f'loop_\n{prefix}{k}\n1\n' + ('6\n' if k != bad else '')
+                                      for k in ('idx0', *keys))
+                    self.prepare(CIF + columns, '.cif', error=f'{bad} length differs from idx0')
+
+    def test_direct_residue_numbering_and_atomize(self):
+        def export(*flags, error=None):
+            proc = subprocess.run([str(BINARY), 'af3-featurise', str(self.root / 'out'), '--no-weights', *flags],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1 if error else 0, proc.stderr)
+            if error:
+                self.assertIn(error, proc.stderr)
+
+        for field in ('residueNumbering', 'modelResidueNumbering'):
+            for ident, number, error in [({}, 1, 'missing id'), ({'id': None}, 1, 'id'),
+                                          ({'id': 'A'}, 2**40, field), ({'id': 'A'}, -2**40, field),
+                                          ({'id': 'A'}, 99999, None)]:
+                with self.subTest(field=field, ident=ident, number=number):
+                    job = {'sequences': [{'protein': {'sequence': 'A', **ident}}], field: {'A': [number]}}
+                    source = self.root / 'numbering.json'
+                    source.write_text(json.dumps(job))
+                    export('--family=alphafold3', f'--job={source}', error=error)
+        for spec in ('1.5', '1x@0', '1@0x', '1@', '1@0@0', '1e30', '1@2147483648', '1,', '1@0'):
+            with self.subTest(atomize=spec):
+                export('--family=rosettafold3', '--sequence=AC', f'--atomize={spec}',
+                       error=None if spec == '1@0' else '--atomize:')
+
     def test_coordinate_template_is_sparse(self):
         out=self.prepare(CIF+'''loop_
 _condition_coordinate_1_atom.idx0
@@ -600,6 +631,47 @@ _condition_InternalCoordinate_1_atom.val2
                 job = request()
                 job['sequences'][0]['protein']['unpairedMsa'] = msa
                 self.prepare(job, model=model, error='has no encoder for supplied MSA')
+
+    def test_prepared_cif_msa_paths_roundtrip_and_sandbox_paths(self):
+        msa = '>query\nAG\n>hit\nA-\n'
+        (self.root / 'chain.a3m').write_text(msa)
+        source = CIF + '_msa_paths_by_chain_id.X chain.a3m\n'
+        public = self.root / 'public_msa'
+        public.mkdir()
+        published = public / 'prepared_input.cif'
+        expected = self.prepare(source, '.cif', flags=[f'--prepared={published}'])
+        self.assertTrue(published.is_file())
+        self.assertIn(str((self.root / 'chain.a3m').resolve()), published.read_text())
+        reloaded = subprocess.run(
+            [str(BINARY), 'prepare-input', f'--input={published}', f'--out={public / "reloaded"}', '--family=alphafold3'],
+            capture_output=True, text=True)
+        self.assertEqual(reloaded.returncode, 0, reloaded.stderr)
+        actual = json.loads((public / 'reloaded/job.json').read_text())
+        actual['name'] = expected['name']
+        self.assertEqual(actual, expected)
+
+        # --sandbox-paths accepts job-relative paths inside the job directory
+        job_ok = request()
+        job_ok['sequences'][0]['protein'].pop('unpairedMsa')
+        job_ok['sequences'][0]['protein']['unpairedMsaPath'] = 'chain.a3m'
+        ok = self.prepare(job_ok, flags=['--sandbox-paths'])
+        self.assertEqual(ok['sequences'][0]['protein']['unpairedMsa'], msa)
+
+        # --sandbox-paths rejects absolute paths, ../ traversal, and escaping symlinks
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: (outside / 'ext.a3m').unlink(missing_ok=True) or outside.rmdir())
+        (outside / 'ext.a3m').write_text(msa)
+        (self.root / 'escape_link.a3m').symlink_to(outside / 'ext.a3m')
+        for bad_path, expected_err in [
+            ('/etc/passwd', 'relative path'),
+            ('../' + outside.name + '/ext.a3m', 'escapes the job directory'),
+            ('escape_link.a3m', 'escapes the job directory'),
+        ]:
+            with self.subTest(bad_path=bad_path):
+                bad_job = request()
+                bad_job['sequences'][0]['protein'].pop('unpairedMsa')
+                bad_job['sequences'][0]['protein']['unpairedMsaPath'] = bad_path
+                self.prepare(bad_job, flags=['--sandbox-paths'], error=expected_err)
 
 
 if __name__=='__main__': unittest.main(verbosity=2)

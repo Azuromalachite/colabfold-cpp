@@ -31,6 +31,36 @@ int main() {
         "  - {_target_: SymmetricChainCOMPotential, parameters: {buffer: 1.0}}\n");
   }, "nested flow collection");
 
+  // Duplicate keys in flow mappings, non-mapping parameters:, and non-finite/negative sigma_tolerance are refused.
+  expectThrows([] {
+    be2steer::parseSimpleYaml("x: {a: 1, a: 2}\n");
+  }, "given twice");
+  expectThrows([] {
+    be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - _target_: BondLengthPotential\n"
+        "    sigma_tolerance: 1.0\n"
+        "    parameters: 123\n"));
+  }, "parameters must be a mapping");
+  expectThrows([] {
+    be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - _target_: BondLengthPotential\n"
+        "    sigma_tolerance: -.inf\n"));
+  }, "sigma_tolerance");
+  expectThrows([] {
+    be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - _target_: BondLengthPotential\n"
+        "    sigma_tolerance: -0.5\n"));
+  }, "sigma_tolerance");
+  // Trailing comma in flow list/mapping does not append a phantom null.
+  {
+    const auto trailing = be2steer::parseSimpleYaml("a: [1, 2,]\nb: {x: 1,}\n");
+    assert(trailing.get("a")->a.size() == 2);
+    assert(trailing.get("b")->o.size() == 1);
+  }
+
   // 2. PiecewiseStepFunction validates values.size() == thresholds.size() + 1 at parse time.
   expectThrows([] {
     be2steer::potentialSpecs(be2steer::parseSimpleYaml(
@@ -86,6 +116,26 @@ int main() {
   normal.kind = be2steer::Param::LINEAR;
   normal.startT = 1.0; normal.endT = 0.0; normal.startVal = 2.0; normal.endVal = 0.0;
   assert(std::fabs(normal.at(0.25) - 0.5) < 1e-12);
+
+  // Unbalanced/mismatched flow delimiters and malformed quoted scalars must throw.
+  for (const char* bad : {
+      "a: [1], 2]\n",
+      "a: [1 [2, 3]\n",
+      "a: [1, {2: 3]]\n",
+      "a: \"abc\\\"\n",
+      "a: \"foo\" \"bar\"\n",
+  }) {
+    bool threw = false;
+    try { (void)be2steer::parseSimpleYaml(bad); }
+    catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
+  {
+    const auto d1 = be2steer::parseSimpleYaml("a: \"abc\\\\\"\n");
+    assert(d1.get("a") && d1.get("a")->isString() && d1.get("a")->s == "abc\\");
+    const auto d2 = be2steer::parseSimpleYaml("a: 'it''s'\n");
+    assert(d2.get("a") && d2.get("a")->isString() && d2.get("a")->s == "it's");
+  }
 
   std::cout << "BioEmu2 potentials YAML and schedule tests passed\n";
   return 0;

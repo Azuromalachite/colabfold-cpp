@@ -48,6 +48,19 @@ int main() {
     assert(file.good());
     return (dir / name).string();
   };
+  // --template-slots refuses bare flag and non-positive integers
+  for (Flags bad : {Flags{"--template-slots"}, Flags{"--template-slots=0"}, Flags{"--template-slots=-5"}}) {
+    bool threw = false;
+    try { (void)templateSlots(Args(bad)); } catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
+  // readResidueNumbering refuses malformed JSON with std::runtime_error (not out_of_range)
+  for (std::string badJson : {std::string("[]"), std::string(R"({"sequences":[{}],"residueNumbering":{"A":[1]}})")}) {
+    bool threw = false;
+    try { (void)readResidueNumbering(Args(Flags{"--job=" + write("bad_rn.json", badJson)})); }
+    catch (const std::runtime_error&) { threw = true; }
+    assert(threw);
+  }
   const std::string ccd = "--ccd=" + write("ccd.cif",
       "data_CA\n_chem_comp.id CA\n_chem_comp.type NON-POLYMER\nloop_\n_chem_comp_atom.atom_id\n"
       "_chem_comp_atom.type_symbol\n_chem_comp_atom.charge\n_chem_comp_atom.pdbx_model_Cartn_x_ideal\n"
