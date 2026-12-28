@@ -118,30 +118,95 @@ inline size_t estimateDumpSize(const Json& j, int depth = 0) {
   return est;
 }
 
-inline void dumpNumberInto(double v, std::string& out) {
+namespace detail_num {
+// 32-byte aligned entry keeps exactVal + text in a single cache line for formatNumberToBuf(),
+// while compact exactVal[] keeps 0..3175 (~25 KB) hot in L1 during tryParseFlatMat2D().
+struct alignas(32) CentiFmtEntry {
+  double exactVal;
+  char text[23];
+  uint8_t len;
+};
+struct CentiFmtTable {
+  static constexpr int kMaxCenti = 10000;  // 0.00..100.00 (PAE, contact_probs, atom_plddts)
+  double exactVal[kMaxCenti + 1];
+  CentiFmtEntry entries[kMaxCenti + 1];
+  CentiFmtTable() {
+    for (int k = 0; k <= kMaxCenti; ++k) {
+      const double v = (double)k / 100.0;
+      exactVal[k] = v;
+      entries[k].exactVal = v;
+      char* buf = entries[k].text;
+      std::memset(buf, 0, sizeof(entries[k].text));
+      size_t len = 0;
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+      auto res = std::to_chars(buf, buf + sizeof(entries[k].text), v, std::chars_format::general, 17);
+      if (res.ec == std::errc{}) {
+        len = (size_t)(res.ptr - buf);
+      } else {
+        int n = std::snprintf(buf, sizeof(entries[k].text), "%.17g", v);
+        len = (n > 0 && (size_t)n < sizeof(entries[k].text)) ? (size_t)n : 0;
+      }
+#else
+      int n = std::snprintf(buf, sizeof(entries[k].text), "%.17g", v);
+      len = (n > 0 && (size_t)n < sizeof(entries[k].text)) ? (size_t)n : 0;
+#endif
+      if (len == 0 || len >= sizeof(entries[k].text)) {
+        // Defensive: disable fast hit if a non-standard runtime/locale ever overflows text[23].
+        entries[k].exactVal = std::numeric_limits<double>::quiet_NaN();
+        entries[k].len = 0;
+      } else {
+        entries[k].len = (uint8_t)len;
+      }
+    }
+  }
+};
+inline const CentiFmtTable& centiFmtTable() {
+  static const CentiFmtTable table;
+  return table;
+}
+}  // namespace detail_num
+
+// Format a finite double into `dst` (which must hold at least 64 bytes) with byte-exact %.17g parity.
+inline size_t formatNumberToBuf(double v, char* dst, const detail_num::CentiFmtTable& tbl = detail_num::centiFmtTable()) {
+  if (v > 0.0 && v <= 100.0) {
+    const int k = (int)(v * 100.0 + 0.5);
+    if ((unsigned)k <= (unsigned)detail_num::CentiFmtTable::kMaxCenti) {
+      const auto& e = tbl.entries[k];
+      if (v == e.exactVal) {
+        if (e.len <= 20) std::memcpy(dst, e.text, 20);
+        else std::memcpy(dst, e.text, e.len);
+        return e.len;
+      }
+    }
+  }
   if (!std::isfinite(v)) throw std::runtime_error("Cannot write a nonfinite JSON number");
   if (v >= -999999999999999.0 && v <= 999999999999999.0 && std::trunc(v) == v) {
     if (v == 0.0) {
-      if (std::signbit(v)) out.append("-0", 2);
-      else out.push_back('0');
-      return;
+      if (std::signbit(v)) { dst[0] = '-'; dst[1] = '0'; return 2; }
+      dst[0] = '0';
+      return 1;
     }
     int64_t iv = (int64_t)v;
     uint64_t uv = iv < 0 ? ((uint64_t)(-(iv + 1)) + 1ULL) : (uint64_t)iv;
-    char buf[24];
-    char* p = buf + sizeof(buf);
+    char tmp[24];
+    char* p = tmp + sizeof(tmp);
     do { *--p = (char)('0' + (uv % 10)); uv /= 10; } while (uv != 0);
     if (iv < 0) *--p = '-';
-    out.append(p, (size_t)(buf + sizeof(buf) - p));
-    return;
+    const size_t len = (size_t)(tmp + sizeof(tmp) - p);
+    std::memcpy(dst, p, len);
+    return len;
   }
-  char buf[64];
 #if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
-  auto res = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::general, 17);
-  if (res.ec == std::errc{}) { out.append(buf, (size_t)(res.ptr - buf)); return; }
+  auto res = std::to_chars(dst, dst + 64, v, std::chars_format::general, 17);
+  if (res.ec == std::errc{}) return (size_t)(res.ptr - dst);
 #endif
-  int len = std::snprintf(buf, sizeof buf, "%.17g", v);
-  out.append(buf, (size_t)len);
+  return (size_t)std::snprintf(dst, 64, "%.17g", v);
+}
+
+inline void dumpNumberInto(double v, std::string& out) {
+  char buf[64];
+  const size_t len = formatNumberToBuf(v, buf);
+  out.append(buf, len);
 }
 
 inline void dumpInto(const Json& j, std::string& out, bool allowParallel = false) {
