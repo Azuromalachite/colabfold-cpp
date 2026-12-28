@@ -2291,7 +2291,10 @@ inline Af3Export exportAf3(const Args& args) {
 #if LF_PHYS_GUIDE
   // boltz2's ChiralAtomPotential steers every stereocentre, so it needs the keys too under --physical-guidance. rf3 is
   // the only family the table asks them for (dialects.inc chiralCentres): it alone reads chirality as an input feature.
-  if (args.has("physical-guidance") && D.constraintFamily == "boltz2")
+  // protenix2 needs them as well: it holds the same centres by projection rather than by gradient
+  // (pxproject.cuh), so without the keys its chirality term has nothing to act on and falls silent.
+  // PLUMB's merge asked for boltz2 alone, which was right while protenix2 had only the bond term.
+  if (args.has("physical-guidance") && (D.constraintFamily == "boltz2" || D.name == "protenix2"))
     o.needChiralKeys = true;
 #endif
   o.annotated = annotated;
