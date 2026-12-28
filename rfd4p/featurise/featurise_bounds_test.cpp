@@ -71,6 +71,19 @@ int main() {
     embedRow(w, "emb", 4, 5, dst);
   }, "embedRow out-of-range index");
 
+  // 5. outputTables with empty starts must not underflow (int)starts.size() - 1 into a huge allocation.
+  {
+    rfd4p::atoms::AtomArray emptyAtoms;
+    Batch emptyBatch;
+    auto tables = outputTables(emptyAtoms, {}, emptyBatch);
+    assert(tables["g/inName"].empty());
+    assert(tables["g/inElem"].empty());
+    assert(tables["g/inB"].empty());
+    assert(tables["g/inOcc"].empty());
+    assert(tables["g/inCharge"].empty());
+    assert(tables["g/mHot"].empty());
+  }
+
   std::printf("rfd4p_featurise_bounds_test: ok\n");
   return 0;
 }
