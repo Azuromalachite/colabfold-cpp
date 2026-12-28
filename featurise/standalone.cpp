@@ -595,7 +595,8 @@ static void checkInputFlags(const std::vector<std::string>& flags, bool batch = 
     if (batch && (n == "affinity" || n == "seed" || n == "seeds") && !seen.emplace(n, a).second)
       throw std::runtime_error("--" + n + " is given twice");
     if (!inputFlags().count(n)) continue;
-    const bool isSwitch = n == "search" || n == "search-templates" || n == "no-span-chains", bare = a == "--" + n;
+    const bool isSwitch = n == "search" || n == "search-templates" || n == "no-span-chains" || n == "physical-guidance";
+    const bool bare = a == "--" + n;
     if (isSwitch != bare) throw std::runtime_error("--" + n + (bare ? " takes a value: " + a + "=<...>" : " takes no value"));
     if (seen.emplace(n, a).first->second != a) throw std::runtime_error("--" + n + " is given twice, and only the first would be read (see --help)");
     if ((n == "max-msa" || n == "max-extra") && !jsIsInteger(jsNumberOf(a.substr(n.size() + 3))))
@@ -1386,6 +1387,9 @@ static const std::set<std::string>& readsInput(const std::string& port) {
   static const std::set<std::string> AF3 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "search-templates", "template",
                                             "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa", "no-span-chains", "ccd",
                                             "contacts", "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out",
+#if LF_PHYS_GUIDE
+                                            "physical-guidance",
+#endif
                                             "cyclic-chains", "max-template-date", "prepared"};   // (contacts: helico's alone - af3_export.h refuses the rest)
   static const std::set<std::string> AF2 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "template", "template-search-chains",
                                             "max-msa", "max-extra", "msa-mask", "template-pad", "ccd", "max-template-date", "prepared"};

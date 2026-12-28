@@ -213,7 +213,7 @@ inline const std::set<std::string>& inputFlags() {
                                           "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa",
                                           "max-extra", "msa-mask", "template-pad", "no-span-chains", "ccd", "contacts",
                                           "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out",
-                                          "cyclic-chains", "max-template-date", "physicality", "prepared"};
+                                          "cyclic-chains", "max-template-date", "physicality", "physical-guidance", "prepared"};
   return s;
 }
 inline std::string flagName(const std::string& a) {
@@ -250,7 +250,10 @@ inline const std::set<std::string>& featuriserFlags(const std::string& port) {
       {"af3", {"a3m", "affinity", "affinity-binder", "affinity-coords", "annotated-topology", "atomize", "ccd", "contacts",
                "contacts-top", "cyclic-chains", "family", "job", "kinds", "ligands", "max-msa", "mfold", "mfold-ensemble",
                "mfold-out", "mfold-weights", "modify", "no-span-chains", "no-weights", "pair-by", "paired-a3m",
-                 "physical-guidance", "search",
+#if LF_PHYS_GUIDE
+               "physical-guidance",
+#endif
+               "search",
                "search-templates", "searched", "seed", "sequence", "smiles", "template", "template-search-chains",
                "template-slots", "wide-tokens"}},
       {"af2", {"a3m", "annotated-topology", "defaults", "job", "max-extra", "max-msa", "msa-mask", "pair-by", "paired-a3m",
@@ -269,6 +272,8 @@ inline void refuseUnknownFlags(const Args& args, const std::string& port) {
   if (args.positional.empty()) return;
   for (auto& a : args.list) {
     const std::string n = flagName(a);
+    if (port == "af3" && n == "physical-guidance" && a != "--physical-guidance")
+      throw std::runtime_error("--physical-guidance takes no value");
     if (a.compare(0, 2, "--") != 0 || processFlags().count(n) || featuriserFlags(port).count(n)) continue;
     throw std::runtime_error("unknown flag --" + n + ": " + port + "-featurise does not take this flag");
   }
