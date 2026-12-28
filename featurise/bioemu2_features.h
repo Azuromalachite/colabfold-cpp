@@ -476,15 +476,26 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
   if (!text(json.get("userCCDPath")).empty()) throw std::runtime_error("BioEmu2: userCCDPath is not read - inline it as userCCD");
   if (const Json* list = json.get("constraints"); !Json::absent(list) && !list->a.empty())
     throw std::runtime_error("BioEmu2: a job's constraints are not read - remove them and give the contacts with --contacts");
+  // (`"sequences": []` was a fold of 0 tokens, exit 0, with an output directory written)
+  if (sequences->a.empty()) throw std::runtime_error("BioEmu2: the job has no sequences");
   std::set<std::string> proteins; bool pairedPath = false;
+  std::set<std::string> named;
   for (auto& entry : sequences->a) {
+    const std::string where = "sequences[" + std::to_string(&entry - sequences->a.data()) + "]";
+    if (!entry.isObject() || entry.o.size() != 1)
+      throw std::runtime_error("BioEmu2: " + where + " has " + std::to_string(entry.o.size())
+                               + " keys, and an entry names one kind of chain");
     const std::string& kind = entry.o.at(0).first;
     const Json& e = entry.o.at(0).second;
     std::vector<std::string> ids;
     const Json* id = e.get("id");
     if (id && id->isArray()) for (auto& i : id->a) ids.push_back(i.s);
     else if (id) ids.push_back(id->s);
+    if (ids.empty()) throw std::runtime_error("BioEmu2: " + where + " (" + kind + ") has no id");
     for (auto& cid : ids) {
+      // (every table here is keyed by the id, so two chains sharing one took each other's records)
+      if (cid.empty() || !named.insert(cid).second)
+        throw std::runtime_error("BioEmu2: chain id \"" + cid + "\" names two chains, or none");
       Chain c;
       c.id = cid;
       c.kind = kind;
@@ -492,6 +503,8 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
         if (const Json* cyc = e.get("cyclic"); cyc && cyc->kind == Json::Bool && cyc->b)
           throw std::runtime_error("BioEmu2: cyclic chains are not supported");
         c.sequence = text(e.get("sequence"));
+        if (c.sequence.empty())
+          throw std::runtime_error("BioEmu2: " + where + " (" + kind + ") has no sequence");
         if (kind == "protein") {
           if (const Json* tmpls = e.get("templates"); tmpls && tmpls->isArray() && !tmpls->a.empty())
             throw std::runtime_error("BioEmu2: chain " + cid + " has templates, but BioEmu2 has no template stack");
@@ -506,14 +519,20 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
           for (auto& m : mods->a) {
             const std::string field = kind == "protein" ? "ptmPosition" : "basePosition";
             const Json* at = m.get(field);
-            if (at == nullptr || !at->isNumber() || at->n < 1 || at->n > (double)c.sequence.size())
+            if (at == nullptr || !at->isNumber() || !jsIsInteger(at->n) || at->n < 1 || at->n > (double)c.sequence.size())
               throw std::runtime_error("BioEmu2: a modification of chain " + cid + " needs a " + field + ", a number from 1 to " + std::to_string(c.sequence.size()));
+            for (auto& had : c.modifications)
+              if (had.position == (int)at->n)
+                throw std::runtime_error("BioEmu2: two modifications on residue "
+                                         + std::to_string((int)at->n) + " of chain " + cid);
             c.modifications.push_back({text(m.get(kind == "protein" ? "ptmType" : "modificationType")), (int)at->n});
           }
       } else if (kind == "ligand") {
         const Json* codes = e.get("ccdCodes");
         if (!Json::absent(codes) && codes->isArray()) for (auto& k : codes->a) c.ccdCodes.push_back(k.s);
         if (!Json::absent(e.get("smiles"))) { c.hasSmiles = true; c.smiles = e.get("smiles")->s; }
+        if (c.hasSmiles ? !c.ccdCodes.empty() : c.ccdCodes.empty())
+          throw std::runtime_error("BioEmu2: " + where + " (ligand) is its ccdCodes or its smiles, one of them");
       } else {
         throw std::runtime_error("BioEmu2: a " + kind + " entry is not an input it takes");
       }
