@@ -38,6 +38,9 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#if defined(__linux__) && !defined(__CUDACC__)
+#include <sched.h>
+#endif
 
 #if defined(__CUDACC__)
 #undef LF_PAIRING_X86_AVX2
@@ -237,9 +240,12 @@ struct RawByteSlab {
   ~RawByteSlab() { delete[] ptr; }
   void reserve(size_t need) {
     if (need <= cap) return;
-    size_t ncap = cap ? cap : 64;
-    while (ncap < need && ncap <= (SIZE_MAX >> 1)) ncap <<= 1;
-    if (ncap < need) ncap = need;
+    size_t ncap = need;
+    if (cap != 0) {
+      ncap = cap;
+      while (ncap < need && ncap <= (SIZE_MAX >> 1)) ncap <<= 1;
+      if (ncap < need) ncap = need;
+    }
     uint8_t* nptr = new uint8_t[ncap];
     if (sz > 0) std::memcpy(nptr, ptr, sz);
     delete[] ptr;
@@ -534,14 +540,57 @@ inline bool decodeCodesOnlyFast(const char* src, size_t len, size_t maxOut, uint
   return true;
 }
 
-// Exception-safe RAII parallel loop helper (mirrors msa.h detail::parallelFor; zero raw std::thread leaks).
+inline size_t pairingMaxThreads() noexcept {
+  static const size_t cached = []() -> size_t {
+    size_t n = 0;
+#if defined(__linux__) && !defined(__CUDACC__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (::sched_getaffinity(0, sizeof(set), &set) == 0) {
+      const int avail = CPU_COUNT(&set);
+      if (avail > 0) n = (size_t)avail;
+    }
+#endif
+    if (n == 0) {
+      const unsigned hw = std::thread::hardware_concurrency();
+      n = hw > 0 ? (size_t)hw : 1;
+    }
+    return std::min<size_t>(n, 16);
+  }();
+  return cached;
+}
+
+// Exception-safe parallel loop helper: delegates to lf::detail::parallelFor's persistent pool when msa.h is present
+// (zero per-call thread spawns), and respects CPU affinity (sched_getaffinity) in standalone builds.
 template <class Fn>
 inline void pairingParallelFor(size_t total, size_t grain, Fn&& fn) {
   if (total == 0) return;
   if (grain == 0) grain = 1;
-  const unsigned hw = std::thread::hardware_concurrency();
-  const size_t maxW = std::min<size_t>(hw > 0 ? hw : 1, 16);
-  const size_t chunks = (total + grain - 1) / grain;
+#if defined(LF_HAS_PARALLEL_FOR)
+  if (total <= grain) {
+    fn(size_t(0), total);
+    return;
+  }
+  std::atomic<size_t> next{0};
+  std::mutex errMu;
+  std::exception_ptr err;
+  const size_t chunks = 1 + (total - 1) / grain;
+  lf::detail::parallelFor(chunks, 1, [&](size_t, size_t, size_t) {
+    try {
+      while (true) {
+        const size_t lo = next.fetch_add(grain, std::memory_order_relaxed);
+        if (lo >= total) break;
+        fn(lo, std::min(total, lo + grain));
+      }
+    } catch (...) {
+      std::lock_guard<std::mutex> lk(errMu);
+      if (!err) err = std::current_exception();
+    }
+  });
+  if (err) std::rethrow_exception(err);
+#else
+  const size_t maxW = pairingMaxThreads();
+  const size_t chunks = 1 + (total - 1) / grain;
   const size_t workers = std::min(maxW, chunks);
   if (workers <= 1) {
     fn(0, total);
@@ -573,6 +622,7 @@ inline void pairingParallelFor(size_t total, size_t grain, Fn&& fn) {
   runWorker();
   for (auto& t : threads) if (t.joinable()) t.join();
   if (err) std::rethrow_exception(err);
+#endif
 }
 
 struct BijectiveAlignedSet {
@@ -1095,8 +1145,12 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
 
   size_t totalInputBytes = 0;
   for (const auto& s : a3ms) totalInputBytes += s.size();
-  const unsigned hw = std::thread::hardware_concurrency();
-  if (totalInputBytes >= 131072 && hw > 1) {
+#if defined(LF_HAS_PARALLEL_FOR)
+  const size_t maxW = lf::detail::maxParallelThreads();
+#else
+  const size_t maxW = detail::pairingMaxThreads();
+#endif
+  if (totalInputBytes >= 131072 && maxW > 1) {
     // Flattened record-parallel Step 1: parse row 0 of each chain first, then split ALL chains' remaining records
     // across all cores into zero-copy code slabs (zero nested parallelFor, exact sequential fallback on any error).
     std::vector<uint8_t> useSeqFallback(chains, 0);
@@ -1104,7 +1158,6 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     std::vector<uint64_t> row0Hash(chains, 0);
     std::vector<detail::CompactRow> row0Rec(chains);
 
-    const size_t maxW = std::min<size_t>(hw, 16);
     const size_t targetTotalChunks = std::min<size_t>(32, std::max<size_t>(chains, maxW * 2));
     struct ChunkRef { size_t c, k; };
     std::vector<ChunkRef> allChunkRefs;
@@ -1554,7 +1607,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     }
     std::vector<Occ>().swap(occ[c]);
   };
-  if (totalInputBytes >= 131072 && hw > 1) {
+  if (totalInputBytes >= 131072 && maxW > 1) {
     detail::pairingParallelFor(chains, 1, [&](size_t lo, size_t hi) {
       for (size_t c = lo; c < hi; ++c) buildChainCsr(c);
     });
@@ -1603,7 +1656,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       for (uint32_t i = 0; i < tk; ++i) csrRows[c][beg + i] = sortBuf[i].row;
     }
   };
-  if (sortTasks.size() >= 16 && totalSortRows >= 256 && hw > 1) {
+  if (sortTasks.size() >= 16 && totalSortRows >= 256 && maxW > 1) {
     detail::pairingParallelFor(sortTasks.size(), 16, runSortTasks);
   } else {
     runSortTasks(0, sortTasks.size());
@@ -1765,7 +1818,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       unpaired.push_back('\n');
     }
   };
-  if (totalInputBytes >= 131072 && hw > 1) {
+  if (totalInputBytes >= 131072 && maxW > 1) {
     detail::pairingParallelFor(chains, 1, [&](size_t lo, size_t hi) {
       for (size_t c = lo; c < hi; ++c) emitChain(c);
     });

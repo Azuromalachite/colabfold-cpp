@@ -688,6 +688,7 @@ inline void parallelFor(size_t n, size_t minPerThread, Fn&& fn) {
     fn(size_t(0), n, size_t(0));
   }
 }
+#define LF_HAS_PARALLEL_FOR 1
 
 // Fast zero-copy raw A3M record index (no sequences/deletions allocated; single-line unchanged records reference `src`).
 struct RawRec {
@@ -730,9 +731,12 @@ struct RawByteBuf {
   void clear() noexcept { sz = 0; }
   void reserve(size_t need) {
     if (need <= cap) return;
-    size_t ncap = cap ? cap : 64;
-    while (ncap < need && ncap <= (std::numeric_limits<size_t>::max() >> 1)) ncap <<= 1;
-    if (ncap < need) ncap = need;
+    size_t ncap = need;
+    if (cap != 0) {
+      ncap = cap;
+      while (ncap < need && ncap <= (std::numeric_limits<size_t>::max() >> 1)) ncap <<= 1;
+      if (ncap < need) ncap = need;
+    }
     uint8_t* nptr = new uint8_t[ncap];
     if (sz > 0) std::memcpy(nptr, ptr, sz);
     delete[] ptr;
@@ -4226,25 +4230,11 @@ inline MsaRows af3MsaFromA3m(const Alignment& alignment, const std::vector<std::
     return p;
   };
   Parsed paired, unpaired, profileBlock;
-  if (alignment.blocks && alignment.hasPaired && alignment.hasUnpaired &&
-      alignment.paired.size() >= (size_t)512 * 1024 && alignment.unpaired.size() >= (size_t)512 * 1024) {
-    std::exception_ptr pairedErr;
-    std::thread pairedTh([&]() {
-      try { paired = parse(alignment.hasPaired, alignment.paired, 4); }   // (four threads each: eight in all)
-      catch (...) { pairedErr = std::current_exception(); }
-    });
-    std::exception_ptr unpErr;
-    try { unpaired = parse(alignment.hasUnpaired, alignment.unpaired, 4); }
-    catch (...) { unpErr = std::current_exception(); }
-    pairedTh.join();
-    if (pairedErr) std::rethrow_exception(pairedErr);
-    if (unpErr) std::rethrow_exception(unpErr);
-    profileBlock = parse(alignment.hasUnpairedProfile, alignment.unpairedProfile);
-  } else {
-    paired = alignment.blocks ? parse(alignment.hasPaired, alignment.paired) : Parsed{};
-    unpaired = alignment.blocks ? parse(alignment.hasUnpaired, alignment.unpaired) : parse(true, alignment.single);
-    profileBlock = alignment.blocks ? parse(alignment.hasUnpairedProfile, alignment.unpairedProfile) : Parsed{};
-  }
+  // Parse each block sequentially with full 8-thread parallelFor (ParallelPool has a single busy_ owner,
+  // so spawning an outer std::thread starves one block to 1 thread).
+  paired = alignment.blocks ? parse(alignment.hasPaired, alignment.paired) : Parsed{};
+  unpaired = alignment.blocks ? parse(alignment.hasUnpaired, alignment.unpaired) : parse(true, alignment.single);
+  profileBlock = alignment.blocks ? parse(alignment.hasUnpairedProfile, alignment.unpairedProfile) : Parsed{};
   if (paired.ok && unpaired.ok && paired.a.length != unpaired.a.length)
     throw std::runtime_error("paired and unpaired alignments have different lengths (" +
                              std::to_string(paired.a.length) + " vs " + std::to_string(unpaired.a.length) + ")");

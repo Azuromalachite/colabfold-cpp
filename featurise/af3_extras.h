@@ -43,15 +43,6 @@ inline bool extrasHasAvx2() noexcept {
 }
 
 __attribute__((target("avx2")))
-inline void streamZeroWordsAvx2(uint32_t* dst, size_t cnt) noexcept {
-  size_t k = 0;
-  while (k < cnt && ((reinterpret_cast<uintptr_t>(dst + k) & 31u) != 0u)) dst[k++] = 0u;
-  const __m256i z = _mm256_setzero_si256();
-  for (; k + 8 <= cnt; k += 8) _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + k), z);
-  for (; k < cnt; ++k) dst[k] = 0u;
-}
-
-__attribute__((target("avx2")))
 inline void streamCopyIntsAvx2(int* dst, const int* src, size_t cnt) noexcept {
   size_t k = 0;
   while (k < cnt && ((reinterpret_cast<uintptr_t>(dst + k) & 31u) != 0u)) { dst[k] = src[k]; ++k; }
@@ -333,7 +324,7 @@ inline void addStructural(Entries& e, const Batch& b) {
   std::vector<std::vector<int>> childrenOf((size_t)b.tokens);
   for (int j = 0; j < n; ++j) childrenOf[(size_t)L.parent[j]].push_back(j);
   const size_t nn = (size_t)n * (size_t)n;
-  RawWords bondMatrixRaw(nn);
+  RawWords bondMatrixRaw = RawWords::zeroed(nn);
   {
     std::vector<std::vector<int>> bondedJ;
     const bool hasBm = b.hasBonds && !b.bondMatrix.empty();
@@ -355,35 +346,20 @@ inline void addStructural(Entries& e, const Batch& b) {
         detail::parallelFor((size_t)bt, 32, scanBondRows);
       else
         scanBondRows(0, (size_t)bt, 0);
-    }
-    if (nn > 0) {
-#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
-      const bool useStreamBm = nn >= (size_t)262144 && bondMatrixRaw.aligned32() && extras_detail::extrasHasAvx2();
-#endif
-      auto fillBm = [&](size_t lo, size_t hi, size_t) {
-        const size_t elemLo = lo * (size_t)n, elemCnt = (hi - lo) * (size_t)n;
+      if (nn > 0) {
         float* bm = bondMatrixRaw.asFloat();
-#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
-        if (useStreamBm) {
-          extras_detail::streamZeroWordsAvx2(bondMatrixRaw.asU32() + elemLo, elemCnt);
-          extras_detail::streamFenceAvx2();
-        } else
-#endif
-        {
-          std::memset(bm + elemLo, 0, elemCnt * sizeof(float));
-        }
-        if (hasBm) {
+        auto scatterBm = [&](size_t lo, size_t hi, size_t) {
           for (size_t iu = lo; iu < hi; ++iu) {
             const auto& js = bondedJ[(size_t)L.parent[iu]];
             if (js.empty()) continue;
             float* dst = bm + iu * (size_t)n;
             for (int j : js) dst[j] = 1.0f;
           }
-        }
-      };
-      if (nn >= (size_t)262144 && n >= 64) detail::parallelFor((size_t)n, 64, fillBm);
-      else fillBm(0, (size_t)n, 0);
-      if (hasBm) bondMatrixRaw.asFloat()[0] = 0.0f;
+        };
+        if (nn >= (size_t)262144 && n >= 64) detail::parallelFor((size_t)n, 64, scatterBm);
+        else scatterBm(0, (size_t)n, 0);
+        bm[0] = 0.0f;
+      }
     }
   }
   const std::string p = "sbatch.";
@@ -406,7 +382,10 @@ inline void addStructural(Entries& e, const Batch& b) {
   e.i("structural.parent", L.parent); e.i("structural.role", L.role);
   e.i("structural.residueAtomGather", std::move(L.residueAtomGather)); e.i("structural.residueRepToken", std::move(L.residueRepToken));
   // structuralPairFeatures(layout, batch.asymId)
-  RawWords sameParent(nn), twin(nn), prevBackbone(nn), nextBackbone(nn), rolePair(nn);
+  // Sparse binary matrices use OS-zeroed RawWords::zeroed(nn) (mmap/calloc) to skip 4x N*N memset passes.
+  RawWords sameParent = RawWords::zeroed(nn), twin = RawWords::zeroed(nn),
+           prevBackbone = RawWords::zeroed(nn), nextBackbone = RawWords::zeroed(nn),
+           rolePair(nn);
   std::vector<uint8_t> roleCat((size_t)n, 3);
   std::vector<int> parentAsym((size_t)n);
   for (int i = 0; i < n; ++i) {
@@ -440,32 +419,14 @@ inline void addStructural(Entries& e, const Batch& b) {
   const int* pAsym = parentAsym.data();
   const uint8_t* rCat = roleCat.data();
 #if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
-  const bool useStream = nn >= (size_t)262144 && sameParent.aligned32() && twin.aligned32()
-                      && prevBackbone.aligned32() && nextBackbone.aligned32() && rolePair.aligned32()
-                      && extras_detail::extrasHasAvx2();
+  const bool useStream = nn >= (size_t)262144 && rolePair.aligned32() && extras_detail::extrasHasAvx2();
 #endif
   auto fillStructRows = [&](size_t lo, size_t hi, size_t) {
-    const size_t elemLo = lo * (size_t)n, elemCnt = (hi - lo) * (size_t)n;
     int* sp = sameParent.asInt();
     int* tw = twin.asInt();
     int* pv = prevBackbone.asInt();
     int* nx = nextBackbone.asInt();
     int* rp = rolePair.asInt();
-#if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
-    if (useStream) {
-      extras_detail::streamZeroWordsAvx2(sameParent.asU32() + elemLo, elemCnt);
-      extras_detail::streamZeroWordsAvx2(twin.asU32() + elemLo, elemCnt);
-      extras_detail::streamZeroWordsAvx2(prevBackbone.asU32() + elemLo, elemCnt);
-      extras_detail::streamZeroWordsAvx2(nextBackbone.asU32() + elemLo, elemCnt);
-      extras_detail::streamFenceAvx2();
-    } else
-#endif
-    {
-      std::memset(sp + elemLo, 0, elemCnt * sizeof(int));
-      std::memset(tw + elemLo, 0, elemCnt * sizeof(int));
-      std::memset(pv + elemLo, 0, elemCnt * sizeof(int));
-      std::memset(nx + elemLo, 0, elemCnt * sizeof(int));
-    }
     for (size_t iu = lo; iu < hi; ++iu) {
       const int i = (int)iu;
       const size_t base = iu * (size_t)n;
