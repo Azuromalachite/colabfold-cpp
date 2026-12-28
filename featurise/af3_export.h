@@ -1499,9 +1499,40 @@ inline void vdwGuidance(const Batch& batch, std::vector<float>& radius) {
 #endif
 }
 
-// Stage 1 of Protenix pairwise guidance. Use the existing CCD distance approximation for the
-// base intervals. The sampler applies the preset buffers and the separate VDW clamp once per job.
-// This covers atomised CCD ligand spans. Modified polymer residues and SMILES need other mappings.
+// Every bounded pair of one component occurrence, given where each of its atoms was placed.
+//
+// `slot[i]` is the dense flat slot holding component atom i, or -1 where that atom is not placed:
+// unplaced dictionary atoms (leaving groups, say) are legal and simply bound nothing. Split out of
+// pairwiseGuidance so that the CCD ligands, the modified residues and the SMILES ligands below all
+// measure their bounds the same way, through bioemu2::componentBounds.
+//
+// classes counts the four kinds by bit: 0 bond, 1 angle. A three-membered ring sets both.
+inline void emitPairwiseBounds(const bioemu2::ComponentBounds& cb, const bioemu2::tier2::Comp& comp,
+                               const std::vector<int>& slot, std::vector<float>& index,
+                               std::vector<float>& second, std::vector<float>& lower,
+                               std::vector<float>& upperBound, std::vector<float>& isBond,
+                               std::vector<float>& isAngle, size_t (&classes)[4]) {
+  const auto& adj = comp.neighbours;
+  for (size_t i = 0; i < slot.size(); ++i) if (slot[i] >= 0)
+    for (size_t j = i + 1; j < slot.size(); ++j) if (slot[j] >= 0) {
+      // In a three-membered ring a bond is also the end pair of an angle.
+      const bool bond = cb.topo[i][j] == 1;
+      bool angle = cb.topo[i][j] == 2;
+      if (bond) for (int k : adj[i])
+        if (std::find(adj[j].begin(), adj[j].end(), k) != adj[j].end()) { angle = true; break; }
+      index.push_back((float)slot[i]); second.push_back((float)slot[j]);
+      lower.push_back((float)cb.lower[i][j]); upperBound.push_back((float)cb.upper[i][j]);
+      isBond.push_back(bond ? 1.f : 0.f); isAngle.push_back(angle ? 1.f : 0.f);
+      ++classes[(bond ? 1 : 0) | (angle ? 2 : 0)];
+    }
+}
+
+// Protenix pairwise guidance: the distance interval every pair of atoms inside one component is
+// held to. The sampler applies the preset buffers and the separate VDW clamp once per job.
+//
+// Three sources, each with its own walker below and all of them sharing emitPairwiseBounds:
+// atomised CCD ligand spans, modified polymer residues, and SMILES ligands. A metal anywhere in a
+// component takes the whole component out, as Protenix's own featuriser does.
 inline void pairwiseGuidance(const Batch& batch, const ComponentSource& components,
                              std::vector<float>& index, std::vector<float>& lower,
                              std::vector<float>& upperBound, std::vector<float>& isBond,
@@ -1549,9 +1580,49 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
 
   std::vector<float> second;
   size_t bounded = 0, smiles = 0, skipped = 0, metals = 0;
+  std::vector<std::string> smilesNames;
   size_t classes[4] = {};  // bit 0 bond, bit 1 angle. A three-membered ring sets both.
+  // A SMILES ligand has no dictionary entry to measure, so its bounds come from refPos, the
+  // reference conformer the batch generated for it - the same conformer the chirality and stereo
+  // tables above are read from, by PLUMB's call in colabfold-agents#8 (8147025358). Its bond graph
+  // is the span's own.
+  auto smilesBounds = [&](const LigandSpan& span) {
+    if (span.count < 2 || span.from < 0 || span.count > batch.tokens - span.from) return false;
+    bioemu2::tier2::Comp c;
+    std::vector<int> slot((size_t)span.count, -1);
+    const auto& symbols = elementSymbols();
+    for (int k = 0; k < span.count; ++k) {
+      const size_t flat = (size_t)(span.from + k) * batch.dense;
+      if (flat >= batch.refMask.size() || flat >= batch.refElement.size() ||
+          (flat * 3 + 2) >= batch.refPos.size()) return false;
+      const int el = batch.refElement[flat];
+      if (!batch.refMask[flat] || el < 1 || (size_t)el > symbols.size()) return false;
+      if (protenixGeometryMetal(el)) return false;                 // (a metal takes the whole ligand out)
+      if (flat > (size_t(1) << 24)) throw std::runtime_error("pairwise atom index exceeds float precision");
+      c.names.push_back(std::to_string(k));
+      c.element.push_back(upper(symbols[(size_t)el - 1]));
+      c.xyz.push_back({(double)batch.refPos[flat * 3], (double)batch.refPos[flat * 3 + 1],
+                       (double)batch.refPos[flat * 3 + 2]});
+      slot[(size_t)k] = (int)flat;
+    }
+    c.neighbours.resize(c.names.size());
+    for (const auto& b : span.bonds) {
+      if (b.from < 0 || b.to < 0 || (size_t)b.from >= c.names.size() ||
+          (size_t)b.to >= c.names.size() || b.from == b.to) return false;
+      c.neighbours[(size_t)b.from].push_back(b.to);
+      c.neighbours[(size_t)b.to].push_back(b.from);
+    }
+    emitPairwiseBounds(bioemu2::componentBounds(c), c, slot, index, second, lower, upperBound,
+                       isBond, isAngle, classes);
+    return true;
+  };
+
   for (const auto& span : batch.ligandSpans) {
-    if (span.smiles || span.code.empty()) { ++smiles; continue; }
+    if (span.smiles || span.code.empty()) {
+      if (smilesBounds(span)) ++bounded;
+      else { ++smiles; smilesNames.push_back(span.code.empty() ? "(unnamed)" : span.code); }
+      continue;
+    }
     if (span.count < 2) continue;
     auto [it, inserted] = cache.try_emplace(span.code);
     Source& src = it->second;
@@ -1578,29 +1649,92 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
     }
 
     if (!src.bounds) src.bounds = bioemu2::componentBounds(src.c);
-    const auto& cb = *src.bounds;
-    const auto& adj = src.c.neighbours;
-    for (size_t i = 0; i < slot.size(); ++i) if (slot[i] >= 0)
-      for (size_t j = i + 1; j < slot.size(); ++j) if (slot[j] >= 0) {
-        // In a three-membered ring a bond is also the end pair of an angle.
-        const bool bond = cb.topo[i][j] == 1;
-        bool angle = cb.topo[i][j] == 2;
-        if (bond) for (int k : adj[i])
-          if (std::find(adj[j].begin(), adj[j].end(), k) != adj[j].end()) { angle = true; break; }
-        index.push_back((float)slot[i]); second.push_back((float)slot[j]);
-        lower.push_back((float)cb.lower[i][j]); upperBound.push_back((float)cb.upper[i][j]);
-        isBond.push_back(bond ? 1.f : 0.f); isAngle.push_back(angle ? 1.f : 0.f);
-        ++classes[(bond ? 1 : 0) | (angle ? 2 : 0)];
+    emitPairwiseBounds(*src.bounds, src.c, slot, index, second, lower, upperBound, isBond, isAngle, classes);
+    ++bounded;
+  }
+  // Non-standard polymer residues. The span carries its own atoms and bonds - the CCD entry the
+  // residue was built from, coordinates included - so this needs no dictionary lookup and no
+  // change on BioEmu-2's side: it is one more kind of component the same emitter takes.
+  //
+  // A standard residue atomised only for a ligand bond is left alone: Protenix excludes standard
+  // residues at inference (json_to_feature.py exclude_std_residue), and these are those.
+  size_t modified = 0, modSkipped = 0, modMetals = 0;
+  std::vector<std::string> modNames;
+  for (const auto& span : batch.modifiedSpans) {
+    if (span.standard) continue;
+    ++modified;
+    const int count = span.oneToken ? 1 : span.count;
+    bioemu2::tier2::Comp c;
+    std::vector<int> slot;
+    bool metal = false, ok = span.from >= 0 && count > 0 && count <= batch.tokens - span.from &&
+                            !span.atoms.empty();
+    if (ok) {
+      const auto& symbols = elementSymbols();
+      std::map<std::string, size_t> byName;
+      for (const auto& a : span.atoms) {
+        if (protenixGeometryMetal(a.element)) { metal = true; break; }
+        const std::string name = trimWs(a.name);
+        if (name.empty() || !byName.emplace(name, c.names.size()).second ||
+            a.element < 1 || (size_t)a.element > symbols.size()) { ok = false; break; }
+        c.names.push_back(name);
+        c.element.push_back(upper(symbols[(size_t)a.element - 1]));
+        c.xyz.push_back({a.x, a.y, a.z});
       }
+      if (ok && !metal) {
+        c.neighbours.resize(c.names.size());
+        for (const auto& b : span.bonds) {
+          if ((size_t)b.from >= c.names.size() || (size_t)b.to >= c.names.size() || b.from == b.to) { ok = false; break; }
+          c.neighbours[(size_t)b.from].push_back(b.to);
+          c.neighbours[(size_t)b.to].push_back(b.from);
+        }
+      }
+      // One token a residue holds all its atoms in that token's dense slots; otherwise the span's
+      // tokens each hold one, as the ligand spans do.
+      if (ok && !metal) {
+        slot.assign(c.names.size(), -1);
+        for (size_t i = 0; i < c.names.size() && ok; ++i) {
+          // An atom past the token's slots was dropped when the batch was built, and the rest with
+          // it; anything else unplaced simply binds nothing, as a ligand's leaving groups do.
+          if ((int)i >= (span.oneToken ? batch.dense : count)) break;
+          const size_t flat = span.oneToken ? (size_t)span.from * batch.dense + i
+                                            : (size_t)(span.from + (int)i) * batch.dense;
+          if (flat >= batch.refMask.size() || flat >= batch.refElement.size() || !batch.refMask[flat]) continue;
+          if (batch.refElement[flat] != span.atoms[i].element) { ok = false; break; }
+          if (flat > (size_t(1) << 24)) throw std::runtime_error("pairwise atom index exceeds float precision");
+          slot[i] = (int)flat;
+        }
+      }
+    }
+    if (metal) { ++modMetals; modNames.push_back(span.code); continue; }
+    if (!ok) {
+      ++modSkipped;
+      modNames.push_back(span.code);
+      std::fprintf(stderr, "pairwise distances skipped modified residue %s at token %d (component or atom mismatch)\n",
+                   span.code.c_str(), span.from);
+      continue;
+    }
+    size_t placed = 0;
+    for (int s : slot) if (s >= 0) ++placed;
+    if (placed < 2) { ++modSkipped; modNames.push_back(span.code); continue; }
+    emitPairwiseBounds(bioemu2::componentBounds(c), c, slot, index, second, lower, upperBound,
+                       isBond, isAngle, classes);
     ++bounded;
   }
   index.insert(index.end(), second.begin(), second.end());
-  size_t modified = 0;
-  for (const auto& span : batch.modifiedSpans) if (!span.standard) ++modified;
-  if (bounded || smiles || skipped || metals || modified)
+  if (bounded || smiles || skipped || metals || modified) {
     std::printf("pairwise distances %zu pairs in %zu spans (%zu bond only, %zu angle only, %zu both, %zu clash), "
                 "omitted %zu SMILES/unnamed, %zu unmatched, %zu metal, %zu modified residue(s)\n",
-                lower.size(), bounded, classes[1], classes[2], classes[3], classes[0], smiles, skipped, metals, modified);
+                lower.size(), bounded, classes[1], classes[2], classes[3], classes[0], smiles, skipped, metals,
+                modSkipped + modMetals);
+    auto byName = [](const char* what, const std::vector<std::string>& v) {
+      if (v.empty()) return;
+      std::string names;
+      for (const auto& n : v) names += (names.empty() ? "" : ", ") + n;
+      std::printf("pairwise distances left out these %s: %s\n", what, names.c_str());
+    };
+    byName("modified residue(s)", modNames);
+    byName("SMILES ligand(s)", smilesNames);
+  }
 #else
   (void)batch; (void)components;
 #endif
