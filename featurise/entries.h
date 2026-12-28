@@ -314,7 +314,7 @@ inline void addBonds(Entries& e, const std::string& name, const std::vector<Comp
 namespace entries_detail {
 
 #if LF_ENTRIES_X86_AVX2 && !defined(__CUDACC__)
-inline bool entriesHasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool entriesHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 template <bool StreamStores>
 __attribute__((target("avx2")))

@@ -211,7 +211,6 @@ class JsonReader {
     return v;
   }
 #if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
-  static bool jsonHasAvx2() noexcept { return detail::hasAvx2(); }
   __attribute__((target("avx2")))
   static size_t scanPlainStringAvx2(const char* d, size_t i, size_t n) noexcept {
     const __m256i vQuote = _mm256_set1_epi8('"');
@@ -346,7 +345,7 @@ class JsonReader {
   template <bool writing = false>
   static size_t scanPlainString(const char* d, size_t i, size_t n) noexcept {
 #if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
-    if constexpr (!writing) if (i + 32 <= n && jsonHasAvx2()) return scanPlainStringAvx2(d, i, n);
+    if constexpr (!writing) if (i + 32 <= n && detail::hasAvx2()) return scanPlainStringAvx2(d, i, n);
 #endif
 #if LF_JSON_SIMD && !defined(__CUDACC__)
     const __m128i vQuote = _mm_set1_epi8('"');
@@ -403,7 +402,7 @@ class JsonReader {
       return std::string(d + first, len);
     }
 #if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
-    if (i < n && d[i] == '\\' && (n - i) >= 64 && jsonHasAvx2()) {
+    if (i < n && d[i] == '\\' && (n - i) >= 64 && detail::hasAvx2()) {
       return unescapeStringAvx2(d, first, n);
     }
 #endif

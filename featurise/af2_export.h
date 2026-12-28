@@ -274,7 +274,7 @@ inline uint64_t eqBitplanes64(const uint64_t* planes, int nPlanes, uint64_t vali
 }
 
 #if LF_AF2_X86_AVX2
-inline bool af2HasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool af2HasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void csa256(__m256i& h, __m256i& l, __m256i a, __m256i b, __m256i c) noexcept {

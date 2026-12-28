@@ -96,7 +96,7 @@ inline int measureWidth(const char* s, const char* e, const std::array<int8_t, 2
 }
 
 #if LF_RF3_X86_AVX2
-inline bool rf3HasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool rf3HasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void parseProtRunAvx2(const char*& p, const char* e, int8_t* mRow, uint8_t* iRow,

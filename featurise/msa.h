@@ -58,7 +58,7 @@ namespace lf {
 
 namespace detail {
 #if LF_MSA_X86_AVX2
-inline bool msaHasAvx2() noexcept { return hasAvx2(); }
+static inline bool msaHasAvx2() noexcept { return hasAvx2(); }
 #endif
 
 inline int ctz32(uint32_t mask) noexcept {

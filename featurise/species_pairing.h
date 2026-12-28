@@ -232,7 +232,7 @@ struct RawByteSlab {
 };
 
 #if LF_PAIRING_X86_AVX2
-inline bool pairingHasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool pairingHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline int countEqualBytesAvx2(const uint8_t* a, const uint8_t* b, size_t n) {

@@ -461,7 +461,7 @@ struct FlatStrSet {
 };
 
 #if LF_CHAI_X86_AVX2
-inline bool chaiHasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool chaiHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline int countDiffBytesAvx2(const uint8_t* a, const uint8_t* b, int w) {

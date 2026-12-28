@@ -58,7 +58,7 @@ namespace lf {
 namespace af3_export_detail {
 
 #if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
-inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void streamFillEmptyPairs0Avx2(int* ip, float* vp, size_t lo, size_t hi) noexcept {

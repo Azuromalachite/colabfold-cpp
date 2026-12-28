@@ -492,7 +492,7 @@ inline int pxCountCols(std::string_view sv, const std::array<int8_t, 256>& fused
 }
 
 #if LF_PROTENIX_X86_AVX2
-inline bool pxHasAvx2() noexcept { return hasAvx2(); }
+static inline bool pxHasAvx2() noexcept { return hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void pxFeaturizeProtRunAvx2(const char* p, size_t n, int cols, size_t& i, int& col,

@@ -1567,7 +1567,7 @@ struct CcdBlockIndex {
 
 namespace detail {
 
-inline bool ccdHasAvx2() noexcept {
+static inline bool ccdHasAvx2() noexcept {
 #if LF_CCD_AVX2
   return hasAvx2();
 #else

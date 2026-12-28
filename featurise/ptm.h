@@ -52,7 +52,7 @@ inline std::vector<ChainSpan> chainSpans(const int* of, int n, int nc, const int
 }
 
 #if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
-inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 // Accumulate 8 rows over one contiguous span [0, len) in exact left-to-right IEEE-754 double order per row.
 __attribute__((target("avx2")))

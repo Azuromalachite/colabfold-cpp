@@ -146,7 +146,7 @@ inline int msaChainIndex(const int* asymId, size_t n, std::vector<int>& chainOf)
 namespace msa_draw_detail {
 
 #if LF_MSA_DRAW_X86_AVX2
-inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool hasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline bool packedSpanHasResidueAvx2(const int32_t* p, size_t len) {

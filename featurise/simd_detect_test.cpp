@@ -243,6 +243,9 @@ void testConcurrentDetection() {
 extern const void* peerCompact8LutAddr() noexcept;
 extern const void* peerPopcnt8LutAddr() noexcept;
 extern bool peerHasAvx2() noexcept;
+#  ifdef LF_SIMD_DETECT_TEST_PEER_HAS_CCD
+extern bool peerCcdHasAvx2() noexcept;
+#  endif
 #endif
 
 int main() {
@@ -254,7 +257,20 @@ int main() {
         "2-TU ODR identity for COMPACT8_LUT");
   check(peerPopcnt8LutAddr() == static_cast<const void*>(&lf::detail::POPCNT8_LUT),
         "2-TU ODR identity for POPCNT8_LUT");
+#  ifdef LF_SIMD_DETECT_TEST_PEER_EXPECT_AVX2
+  check(peerHasAvx2() == (LF_SIMD_DETECT_TEST_PEER_EXPECT_AVX2 != 0),
+        "mixed-flags 2-TU peer hasAvx2() matches peer build mode");
+#  else
   check(peerHasAvx2() == lf::detail::hasAvx2(), "2-TU ODR parity for hasAvx2()");
+#  endif
+#  ifdef LF_SIMD_DETECT_TEST_PEER_HAS_CCD
+#    ifdef LF_SIMD_DETECT_TEST_PEER_EXPECT_CCD_AVX2
+  check(peerCcdHasAvx2() == (LF_SIMD_DETECT_TEST_PEER_EXPECT_CCD_AVX2 != 0),
+        "mixed-flags 2-TU peer ccdHasAvx2() matches peer build mode");
+#    else
+  check(peerCcdHasAvx2() == lf::detail::ccdHasAvx2(), "2-TU ODR parity for ccdHasAvx2()");
+#    endif
+#  endif
 #endif
   std::printf("PASS: simd_detect_test (%d checks, capable=%d, avx2=%d)\n",
               gChecks, LF_SIMD_X86_AVX2_CAPABLE, lf::detail::hasAvx2() ? 1 : 0);

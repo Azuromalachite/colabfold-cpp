@@ -1,7 +1,8 @@
 // Shared runtime AVX2 feature detection and 8-bit lane compaction LUTs for featurise/ headers.
-// Keeping hasAvx2(), COMPACT8_LUT, and POPCNT8_LUT in one header ensures every caller shares a
-// single ODR-consistent static cache and a single 64-byte-aligned .rodata copy regardless of
-// include order, while remaining safe under nvcc (__CUDACC__) and non-x86 builds.
+// Flag-invariant COMPACT8_LUT and POPCNT8_LUT have external inline constexpr linkage so every
+// TU shares a single 64-byte-aligned .rodata copy; hasAvx2() has internal linkage (static inline)
+// so TUs compiled with different flags (e.g., -mavx2 host vs -D__CUDACC__ peer vs -mno-avx2)
+// resolve their own mode-specific predicate with zero ODR collision regardless of link order.
 #pragma once
 
 #include <array>
@@ -20,11 +21,11 @@
 namespace lf {
 namespace detail {
 
-// Canonical runtime AVX2 predicate:
+// Canonical per-TU runtime AVX2 predicate (internal linkage to avoid mixed-flag ODR conflicts):
 //  - Compile-time false under __CUDACC__, non-x86_64, or unsupported compilers.
 //  - Compile-time true when built with -mavx2 / -march=native (zero runtime overhead).
-//  - Single thread-safe C++17 magic-static CPUID check on portable x86-64 builds.
-inline bool hasAvx2() noexcept {
+//  - Thread-safe C++17 magic-static CPUID check on portable x86-64 builds.
+static inline bool hasAvx2() noexcept {
 #if !LF_SIMD_X86_AVX2_CAPABLE
   return false;
 #elif defined(__AVX2__)

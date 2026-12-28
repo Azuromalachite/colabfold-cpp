@@ -49,7 +49,7 @@
 namespace lf {
 
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
-inline bool templatesHasAvx2() noexcept { return detail::hasAvx2(); }
+static inline bool templatesHasAvx2() noexcept { return detail::hasAvx2(); }
 #endif
 
 constexpr int GAP_AATYPE = 21, NUM_DENSE = 24;

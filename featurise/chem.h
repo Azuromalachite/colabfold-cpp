@@ -1687,7 +1687,7 @@ inline double hypotPreMax(const double* v, int n, double maxVal, bool hasNan) {
 }
 
 #if LF_CHEM_X86_AVX2
-inline bool chemHasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool chemHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 #define LF_CHEM_AVX2_FN inline __attribute__((target("avx2"), noinline))
 #define LF_CHEM_AVX2_INLINE __attribute__((always_inline, target("avx2"))) inline
 #endif

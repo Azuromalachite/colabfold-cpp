@@ -30,7 +30,7 @@ namespace lf {
 
 namespace extras_detail {
 #if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
-inline bool extrasHasAvx2() noexcept { return lf::detail::hasAvx2(); }
+static inline bool extrasHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
 inline void streamCopyIntsAvx2(int* dst, const int* src, size_t cnt) noexcept {
