@@ -104,6 +104,19 @@ int main() {
   const std::string smilesJob = (dir / "smiles.json").string();
   std::ofstream(smilesJob) << R"({"dialect": "alphafold3", "version": 2, "modelSeeds": [1], "sequences": [{"ligand": {"id": "L", "smiles": "CCO"}}]})";
   assert(refusal([&] { lf::exportOfold(lf::Args({out, "--no-weights", "--family=ofold", "--job=" + smilesJob})); }).find("SMILES") != std::string::npos);
+  // Both alignments must span all five residues even when only the query is requested.
+  const std::string msaJob = (dir / "msa.json").string();
+  auto msaError = [&](const std::string& u, const std::string& p) {
+    std::ofstream(msaJob) << R"({"dialect":"alphafold3","version":2,"modelSeeds":[1],"sequences":[)"
+                          << R"({"protein":{"id":"A","sequence":"GGGGG","unpairedMsa":)" << quote(u)
+                          << R"(,"pairedMsa":)" << quote(p) << R"(}}],"userCCD":)" << quote(ccd) << "}";
+    return refusal([&] { lf::exportOfold(lf::Args({out, "--no-weights", "--family=ofold", "--max-msa=1", "--job=" + msaJob})); });
+  };
+  const std::string query = ">q\nGGGGG\n";
+  assert(msaError(query + ">hit\nGGgGGG\n", "").empty());
+  assert(msaError(">q\nGGGG\n", "").find("unpaired A3M row's width") != std::string::npos);
+  assert(msaError(">q\nGGGGGG\n", query).find("unpaired A3M row's width") != std::string::npos);
+  assert(msaError(query, ">q\nGGGG\n").find("a paired A3M row's width") != std::string::npos);
   // a CCD component stating no coordinates is refused, not embedded
   std::string bare = slurp("fixtures/ccd/GOL.cif");
   for (size_t at; (at = bare.find("pdbx_model_Cartn_")) != std::string::npos;) bare.replace(at, 17, "pdbx_modelXCartn_");
