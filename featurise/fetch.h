@@ -156,7 +156,7 @@ inline const char* AF3_TERMS =
 inline bool exists(const std::string& path) { struct stat st; return stat(path.c_str(), &st) == 0; }
 inline long long fileSize(const std::string& path) { struct stat st; return stat(path.c_str(), &st) == 0 ? (long long)st.st_size : -1; }
 inline void makeDirs(const std::string& dir) {
-  if (system(("mkdir -p " + search::shellQuote(dir)).c_str()) != 0) throw std::runtime_error("cannot create " + dir);
+  if (system(("mkdir -p -- " + search::shellQuote(dir)).c_str()) != 0) throw std::runtime_error("cannot create " + dir);
 }
 
 // Where the weights live by default (a command's --weights-dir names another): ~/.cache/localfold, for every binary
@@ -178,9 +178,11 @@ struct Lock {          // one fetch of a directory at a time
 
 // one URL to one file through a `.part` (a byte range of it when `range` is given)
 inline void download(const std::string& url, const std::string& path, const std::string& range = "") {
+  if (!search::isHttpUrl(url)) throw std::runtime_error("unsupported URL scheme: " + url);
   std::string part = path + ".part";
-  std::string command = "curl -s -f -L" + search::CURL_AGENT + " --retry 3 --max-time 3600" + (range.empty() ? "" : " -r " + range) +
-                        " -o " + search::shellQuote(part) + " " + search::shellQuote(url);
+  std::string command = "curl -s -f -L --proto =https,http --proto-redir =https,http" + search::CURL_AGENT +
+                        " --retry 3 --max-time 3600" + (range.empty() ? "" : " -r " + search::shellQuote(range)) +
+                        " -o " + search::shellQuote(part) + " -- " + search::shellQuote(url);
   // 🔴 FOUR ATTEMPTS, NOT ONE: curl's --retry retries a timeout or a 5xx, not a connection dropped mid-transfer - and
   // ESM-C 6B is 5.5 GB in eight ranges of ~680 MB, one of which failed on a Colab T4's first fetch, failing the fold
   for (int attempt = 0;; ++attempt) {
@@ -194,8 +196,9 @@ inline void download(const std::string& url, const std::string& path, const std:
 
 // a file's size from its headers, after any redirect (the last Content-Length curl saw)
 inline long long remoteSize(const std::string& url) {
+  if (!search::isHttpUrl(url)) throw std::runtime_error("unsupported URL scheme: " + url);
   int status = 0;
-  std::string headers = search::runCapture("curl -s -f -L -I" + search::CURL_AGENT + " --retry 3 " + search::shellQuote(url), status);
+  std::string headers = search::runCapture("curl -s -f -L -I --proto =https,http --proto-redir =https,http" + search::CURL_AGENT + " --retry 3 -- " + search::shellQuote(url), status);
   if (status != 0) throw std::runtime_error("could not reach " + url);
   long long size = -1;
   size_t at = 0;
@@ -372,7 +375,7 @@ inline std::string ccd(const std::string& root) {
   if (exists(path)) return path;
   printf("  ccd: components.cif.gz (wwPDB, ~114 MB)\n"); fflush(stdout);
   download(CCD_URL, path + ".gz");
-  if (system(("gzip -dc " + search::shellQuote(path + ".gz") + " > " + search::shellQuote(path + ".part")).c_str()) != 0) {
+  if (system(("gzip -dc < " + search::shellQuote(path + ".gz") + " > " + search::shellQuote(path + ".part")).c_str()) != 0) {
     std::remove((path + ".part").c_str());
     throw std::runtime_error("components.cif.gz did not decompress");
   }
