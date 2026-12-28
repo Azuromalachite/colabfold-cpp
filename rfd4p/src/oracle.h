@@ -626,7 +626,10 @@ inline std::string readText(const std::string& path) {
 
 namespace detail {
 
-inline bool skipNum(const char* d, size_t n, size_t& p) noexcept {
+inline bool skipNum(lf::JsonReader& r) {
+  const char* d = r.text().data();
+  const size_t n = r.text().size();
+  size_t p = r.pos();
   if (p < n && d[p] == '-') ++p;
   if (p >= n) return false;
   if (d[p] == '0') { if (++p < n && (unsigned)(d[p] - '0') <= 9u) return false; }
@@ -636,11 +639,10 @@ inline bool skipNum(const char* d, size_t n, size_t& p) noexcept {
     if (++p >= n || (unsigned)(d[p] - '0') > 9u) return false;
     while (++p < n && (unsigned)(d[p] - '0') <= 9u) {}
   }
-  if (p < n && (d[p] == 'e' || d[p] == 'E')) {
-    if (++p < n && (d[p] == '+' || d[p] == '-')) ++p;
-    if (p >= n || (unsigned)(d[p] - '0') > 9u) return false;
-    while (++p < n && (unsigned)(d[p] - '0') <= 9u) {}
-  }
+  // At most 308 decimal digits without an exponent always fit in a finite double.
+  // Let the same converter as the full parser handle every possible overflow.
+  if (p - r.pos() > 308 || (p < n && (d[p] == 'e' || d[p] == 'E'))) (void)r.readNumber();
+  else r.setPos(p);
   return true;
 }
 
@@ -685,15 +687,17 @@ template <class Fn> inline bool parseJsonObject(lf::JsonReader& r, Fn&& onField)
   }
 }
 
-inline bool skipJsonValue(lf::JsonReader& r, int depth = 0) {
-  if (depth >= 256) return false;
+// Count the enclosing top-level object. A scalar at depth 256 is still valid.
+inline bool skipJsonValue(lf::JsonReader& r, int depth = 1) {
   r.skipSpace();
   const char* d = r.text().data();
   const size_t n = r.text().size();
-  size_t p = r.pos();
+  const size_t p = r.pos();
   if (p >= n) return false;
-  if (d[p] == '-' || (unsigned)(d[p] - '0') <= 9u) { if (!skipNum(d, n, p)) return false; r.setPos(p); return true; }
+  if (d[p] == '-' || (unsigned)(d[p] - '0') <= 9u) return skipNum(r);
+  if ((d[p] == '[' || d[p] == '{') && depth >= 256) return false;
   if (d[p] == '[') return parseJsonArray(r, [&] { return skipJsonValue(r, depth + 1); });
+  if (d[p] == '{') return parseJsonObject(r, [&](const std::string&) { return skipJsonValue(r, depth + 1); });
   (void)r.readValue();
   return true;
 }
@@ -743,12 +747,19 @@ inline bool tryParseAf3Confidences(const std::string& text, const std::map<std::
       if (key == "pae") {
         if (seen & 8u) return false;
         seen |= 8u; pae.clear();
-        bool first = true;
-        return parseJsonArray(r, [&] {
-          const bool rowOk = parseFloatVec(r, pae);
-          if (rowOk && first) { first = false; const size_t w = pae.size(); if (w > 0 && w <= 16384 && w * w <= n) pae.reserve(w * w); }
-          return rowOk;
+        // token_chain_ids may follow pae. First require a square matrix, then
+        // compare its size with the token count once the entire object is read.
+        size_t rows = 0, width = 0;
+        const bool parsed = parseJsonArray(r, [&] {
+          const size_t start = pae.size();
+          if (!parseFloatVec(r, pae)) return false;
+          if (++rows == 1) {
+            width = pae.size();
+            if (width && width <= 16384 && width * width <= n) pae.reserve(width * width);
+          }
+          return pae.size() - start == width;
         });
+        return parsed && rows == width;
       }
       return skipJsonValue(r);
     });
@@ -873,8 +884,13 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
     tokenChain = strings(full.get("token_chain_ids"));
     const lf::Json* paeJ = full.get("pae");
     if (!paeJ || !paeJ->isArray()) refuse(confidencesPath + " has no pae");
+    if (paeJ->a.size() != tokenChain.size()) refuse(confidencesPath + ": the pae is not tokens x tokens");
     pae32.clear();
-    for (const auto& row : paeJ->a) for (const auto& v : row.a) pae32.push_back((float)v.n);
+    for (const auto& row : paeJ->a) {
+      if (!row.isArray() || row.a.size() != tokenChain.size())
+        refuse(confidencesPath + ": the pae is not tokens x tokens");
+      for (const auto& v : row.a) pae32.push_back((float)v.n);
+    }
   }
   if (atomChain.size() != plddt32.size())
     refuse(confidencesPath + ": atom_chain_ids and atom_plddts lengths differ");

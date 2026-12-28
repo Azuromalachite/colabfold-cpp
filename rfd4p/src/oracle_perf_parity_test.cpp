@@ -442,13 +442,40 @@ int testSummariesParity(const fs::path& dir) {
     diffs += compareSummaries(refAf3Summary(sumPath, cp, named), rfd4p::oracle::af3Summary(sumPath, cp, named), "af3_empty");
   }
   // 1d. Invalid JSON & missing pae must throw identically
-  for (const char* badJson : {"{\"atom_plddts\":[1.0]}", "{\"pae\":[[1.0,]}", "{\"pae\":[[1.0]]} trailing"}) {
+  const auto nested = [](size_t arrays) {
+    // One outer object, the arrays and one inner object.
+    return std::string(R"({"pae":[],"extra":)") + std::string(arrays, '[') +
+           R"({"x":-1.7e+308})" + std::string(arrays, ']') + "}";
+  };
+  {
+    const std::string cp = (dir / "c_depth.json").string();
+    writeFile(cp, nested(254));
+    diffs += compareSummaries(refAf3Summary(sumPath, cp, named), rfd4p::oracle::af3Summary(sumPath, cp, named), "af3_depth256");
+  }
+  for (const auto& badJson : std::vector<std::string>{
+           R"({"atom_plddts":[1.0]})", R"({"pae":[[1.0,]})", R"({"pae":[[1.0]]} trailing)",
+           R"({"pae":[[1,2],[3,4]],"token_chain_ids":["A","B"])",
+           R"({"pae":[],"extra":[1e999]})", R"({"pae":[],"extra":NaN})",
+           std::string(R"({"pae":[],"extra":)") + std::string(309, '9') + "}", nested(255)}) {
     const std::string cp = (dir / "c_bad.json").string();
     writeFile(cp, badJson);
     bool rThrew = false, oThrew = false;
     try { (void)refAf3Summary(sumPath, cp, named); } catch (const std::runtime_error&) { rThrew = true; }
     try { (void)rfd4p::oracle::af3Summary(sumPath, cp, named); } catch (const std::runtime_error&) { oThrew = true; }
     if (!rThrew || !oThrew) { ++diffs; std::fprintf(stderr, "DIFF af3 badJson throw: ref=%d opt=%d\n", (int)rThrew, (int)oThrew); }
+  }
+  // The old reader silently reshaped ragged data. Refuse it in both the fast
+  // path and the fallback (a null pLDDT forces the latter).
+  for (const char* badShape : {
+           R"({"pae":[[1],[2,3,4]],"token_chain_ids":["A","B"]})",
+           R"({"token_chain_ids":["A","B"],"pae":[[1,2,3,4]]})",
+           R"({"atom_plddts":[null],"atom_chain_ids":["A"],"token_chain_ids":["A","B"],"pae":[[1],[2,3,4]]})"}) {
+    const std::string cp = (dir / "c_shape.json").string();
+    writeFile(cp, badShape);
+    try {
+      (void)rfd4p::oracle::af3Summary(sumPath, cp, named);
+      ++diffs; std::fprintf(stderr, "accepted invalid PAE shape: %s\n", badShape);
+    } catch (const std::runtime_error&) {}
   }
 
   // 2. af2Summary: monomer (iptm null + omitted), 2-chain asymmetric, 4-chain, non-finite logits, fallback JSON
