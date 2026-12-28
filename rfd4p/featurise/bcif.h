@@ -13,11 +13,17 @@
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <spawn.h>
 #include <stdexcept>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern "C" { extern char** environ; }
+#endif
 
 namespace rfd4p {
 namespace bcif {
@@ -414,33 +420,44 @@ inline string readStructureFile(const string& path, bool* ok) {
   guard.f = nullptr;
   *ok = true;
   if (bytes.size() > 2 && (uint8_t)bytes[0] == 0x1f && (uint8_t)bytes[1] == 0x8b) {
+    string().swap(bytes);   // gzip reads the file itself
     int pipefd[2];
+#if defined(__linux__) && defined(_GNU_SOURCE)
+    // A sibling launch must not keep this pipe open after exec.
+    if (pipe2(pipefd, O_CLOEXEC) != 0) throw std::runtime_error(path + ": cannot create pipe for gzip");
+#else
     if (pipe(pipefd) != 0) throw std::runtime_error(path + ": cannot create pipe for gzip");
-    const char* pathArg = path.c_str();
-    const pid_t pid = fork();
-    if (pid < 0) {
+    if (fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pipefd[1], F_SETFD, FD_CLOEXEC) < 0) {
       close(pipefd[0]);
       close(pipefd[1]);
-      throw std::runtime_error(path + ": gzip did not start");
+      throw std::runtime_error(path + ": cannot set close-on-exec for gzip");
     }
-    if (pid == 0) {
-      if (pipefd[0] != STDOUT_FILENO) close(pipefd[0]);
-      if (pipefd[1] != STDOUT_FILENO) {
-        if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(127);
-        close(pipefd[1]);
-      }
-      const int inFd = open(pathArg, O_RDONLY);
-      if (inFd < 0) _exit(127);
-      if (inFd != STDIN_FILENO) {
-        if (dup2(inFd, STDIN_FILENO) < 0) _exit(127);
-        close(inFd);
-      }
+#endif
+    pid_t pid = -1;
+    posix_spawn_file_actions_t actions;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (!err) {
+      // The read end may be fd 1. Close it before installing stdout. Open the file
+      // last so that a literal "-" still names a file even with closed standard fds.
+      err = posix_spawn_file_actions_addclose(&actions, pipefd[0]);
+      if (!err) err = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
+      if (!err && pipefd[1] != STDOUT_FILENO) err = posix_spawn_file_actions_addclose(&actions, pipefd[1]);
+      if (!err) err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, path.c_str(), O_RDONLY, 0);
       char arg0[] = "gzip", arg1[] = "-dc";
       char* const argv[] = {arg0, arg1, nullptr};
-      execvp("gzip", argv);
-      _exit(127);
+#ifdef __APPLE__
+      char** env = *_NSGetEnviron();
+#else
+      char** env = ::environ;
+#endif
+      if (!err) err = posix_spawnp(&pid, arg0, &actions, nullptr, argv, env);
+      posix_spawn_file_actions_destroy(&actions);
     }
     close(pipefd[1]);
+    if (err) {
+      close(pipefd[0]);
+      throw std::runtime_error(path + ": gzip did not start");
+    }
     struct GzipChild {
       int fd = -1;
       pid_t pid = -1;
