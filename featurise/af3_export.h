@@ -1889,7 +1889,10 @@ inline Af3Export exportAf3(const Args& args) {
 
   const std::vector<std::string> allChains = splitNonEmpty(sequence, ':');
   const auto ligandCodes = splitNonEmpty(args.option("ligands"), ',');
-  const auto ligandSmiles = splitNonEmpty(args.option("smiles"), '|');
+  // (each piece trimmed, the way job.h takes a job's: parseSmiles trims, so the graph was already the same, but the
+  //  conformer seed is hashOf the piece as written and "one name a distinct SMILES" below compared them as written)
+  std::vector<std::string> ligandSmiles = splitNonEmpty(args.option("smiles"), '|');
+  for (auto& piece : ligandSmiles) piece = trimWs(piece);
   appendChainIds(out.chainIds, ligandCodes.size() + ligandSmiles.size());   // (after the job's own chains, as they are built)
   // Resolve the binder before search or chemistry, in the order we build the chains below. Both passes
   // standardise exactly this ligand, and the second uses the same output asym for the crop and mask.
