@@ -193,6 +193,9 @@ struct Batch {
   // on three of the four terms (af3_export.h guidanceModelOf), so the choice cannot be a build
   // switch - one program must be able to fold for either.
   std::vector<float> guidanceModel;
+  // protenix2's PairwiseDistancePotential: the pairs, their bounds and their classes. index is
+  // [2, M] - every i then every j - as Protenix lays pairwise_distance_index out.
+  std::vector<float> pairwiseIndex, pairwiseLower, pairwiseUpper, pairwiseIsBond, pairwiseIsAngle;
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;
   std::vector<int> residueOfToken; std::vector<float> chainOfResidue;

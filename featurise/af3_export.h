@@ -1447,6 +1447,138 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
 //
 // The radii are the port's own table, bioemu2_steering.h vdwRadii(), which already carries exactly
 // Boltz's values (H 1.2, C 1.7, N 1.6, O 1.55, P 1.95, S 1.8). Reusing it keeps one source.
+// protenix2's PairwiseDistancePotential needs each component's distance bounds. They come from
+// componentBounds() - the same function ligandTables() calls, so BioEmu-2 and this cannot drift
+// (PLUMB, colabfold-agents#8, 8151421774).
+//
+// Coverage, and what is deliberately left out. Protenix's own builder walks EVERY residue with
+// exclude_std_residue=True (json_to_feature.py:400), so it bounds every non-standard component
+// wherever it sits, metals excepted. This walks the batch's ligand spans, which is CCD ligands
+// alone. Two things are therefore missing, and both are logged rather than dropped:
+//   - a modified residue inside a polymer chain (SEP, TPO, MSE): non-standard, so Protenix bounds
+//     it; not a ligand span, so this does not see it
+//   - a ligand given as SMILES: no CCD code to take a component from
+// PLUMB asked to start here and add modified residues only if their map turns out to be simple.
+inline void pairwiseGuidance(const Batch& batch, const ComponentSource& components,
+                             std::vector<float>& index, std::vector<float>& lower,
+                             std::vector<float>& upper, std::vector<float>& isBond,
+                             std::vector<float>& isAngle) {
+  index.clear(); lower.clear(); upper.clear(); isBond.clear(); isAngle.clear();
+#if LF_PHYS_GUIDE
+  const int dense = batch.dense;
+  if (dense <= 0) return;
+  std::vector<int> iHalf, jHalf;
+  int bounded = 0, noCode = 0, noComponent = 0, mismatched = 0;
+  std::vector<std::string> skipped;
+
+  for (const auto& span : batch.ligandSpans) {
+    if (span.code.empty()) {                       // a SMILES ligand carries no code
+      ++noCode;
+      continue;
+    }
+    Component comp;
+    try {
+      comp = components.get(span.code);
+    } catch (const std::exception&) {
+      ++noComponent;                               // no dictionary entry: say so, do not guess
+      skipped.push_back(span.code);
+      continue;
+    }
+    if (comp.atoms.size() < 2) continue;
+
+
+    // this exporter's own atom map: the component's atom name -> the dense slot the fold places it
+    // in. span.atomNames is in token order over the span, one atom a token.
+    std::map<std::string, int> slotOf;
+    for (size_t k = 0; k < span.atomNames.size() && (int)k < span.count; ++k)
+      slotOf[trimWs(span.atomNames[k])] = (span.from + (int)k) * dense;
+
+    // 🔴 A MATCHING CODE IS NOT A MATCHING MOLECULE. A ligand given as SMILES is named LIG here, and
+    // the dictionary has its own LIG - a different compound. Looking the code up returned that one,
+    // and five of its atom names collided with this ligand's (C4 C5 C6 C7 N1), so ten pairs of
+    // another molecule's geometry were emitted as constraints for this one. Nothing downstream
+    // could have told: the pairs are well formed, they are just from the wrong chemistry.
+    //
+    // So require the component to account for EVERY atom the fold places. A partial match is not a
+    // weaker version of the right answer, it is the wrong molecule with some names in common.
+    size_t accounted = 0;
+    for (const auto& a : comp.atoms) if (slotOf.count(trimWs(a.name))) ++accounted;
+    if (accounted < slotOf.size()) {
+      ++mismatched;
+      skipped.push_back(span.code + " (" + std::to_string(accounted) + " of " +
+                        std::to_string(slotOf.size()) + " atoms)");
+      continue;
+    }
+
+    lf::bioemu2::tier2::Comp c;
+    const auto& symbols = elementSymbols();
+    c.names.reserve(comp.atoms.size());
+    for (const auto& a : comp.atoms) {
+      c.names.push_back(trimWs(a.name));
+      c.element.push_back(a.element >= 1 && a.element <= (int)symbols.size()
+                              ? symbols[(size_t)a.element - 1] : std::string("C"));
+      c.xyz.push_back({a.x, a.y, a.z});
+    }
+    c.neighbours.assign(comp.atoms.size(), {});
+    for (const auto& bd : comp.bonds) {
+      if (bd.from < 0 || bd.to < 0 || (size_t)bd.from >= comp.atoms.size() || (size_t)bd.to >= comp.atoms.size()) continue;
+      c.neighbours[(size_t)bd.from].push_back(bd.to);
+      c.neighbours[(size_t)bd.to].push_back(bd.from);
+    }
+
+    const lf::bioemu2::ComponentBounds cb = lf::bioemu2::componentBounds(c);
+    const int n = (int)c.names.size();
+    int emitted = 0;
+    for (int i = 0; i < n; ++i)
+      for (int j = i + 1; j < n; ++j) {
+        auto a = slotOf.find(c.names[(size_t)i]);
+        auto b = slotOf.find(c.names[(size_t)j]);
+        if (a == slotOf.end() || b == slotOf.end()) continue;   // an atom the fold does not place
+        iHalf.push_back(a->second);
+        jHalf.push_back(b->second);
+        lower.push_back((float)cb.lower[(size_t)i][(size_t)j]);
+        upper.push_back((float)cb.upper[(size_t)i][(size_t)j]);
+        isBond.push_back(cb.topo[(size_t)i][(size_t)j] == 1 ? 1.f : 0.f);
+        isAngle.push_back(cb.topo[(size_t)i][(size_t)j] == 2 ? 1.f : 0.f);
+        ++emitted;
+      }
+    if (emitted) ++bounded;
+  }
+
+  // the index is [2, M]: every i, then every j, as Protenix's pairwise_distance_index is laid out
+  index.reserve(iHalf.size() * 2);
+  for (int v : iHalf) index.push_back((float)v);
+  for (int v : jHalf) index.push_back((float)v);
+
+  int nb = 0, na = 0;
+  for (size_t k = 0; k < isBond.size(); ++k) { nb += isBond[k] > 0; na += isAngle[k] > 0; }
+  if (!iHalf.empty())
+    std::printf("pairwise distances: %d component(s) bounded, %zu pair(s) (%d bond, %d angle, %zu clash)\n",
+                bounded, iHalf.size(), nb, na, iHalf.size() - (size_t)nb - (size_t)na);
+  // what Protenix would bound and this does not: named, never silently dropped
+  if (noCode)
+    std::printf("pairwise distances: %d SMILES ligand(s) left out - no CCD code to take bounds from\n", noCode);
+  if (mismatched) {
+    std::string names;
+    for (size_t k = 0; k < skipped.size() && k < 6; ++k) { if (k) names += ", "; names += skipped[k]; }
+    std::printf("pairwise distances: %d ligand(s) left out - the dictionary entry of that code is a different "
+                "molecule (%s)\n", mismatched, names.c_str());
+  }
+  if (noComponent) {
+    std::string names;
+    for (size_t k = 0; k < skipped.size() && k < 6; ++k) { if (k) names += ", "; names += skipped[k]; }
+    std::printf("pairwise distances: %d ligand(s) left out, no dictionary entry (%s)\n", noComponent, names.c_str());
+  }
+  int modified = 0;
+  for (const auto& sp : batch.modifiedSpans) if (sp.residue >= 0) ++modified;
+  if (modified)
+    std::printf("pairwise distances: %d modified residue(s) left out - this walks ligand spans, where protenix bounds "
+                "every non-standard residue\n", modified);
+#else
+  (void)batch; (void)components;
+#endif
+}
+
 inline void vdwGuidance(const Batch& batch, std::vector<float>& radius) {
   radius.clear();
 #if LF_PHYS_GUIDE
@@ -2747,6 +2879,10 @@ inline Af3Export exportAf3(const Args& args) {
     vdwGuidance(batch, batch.vdwRadius);
     // 0 boltz2, 1 protenix2. The sampler cannot tell them apart otherwise.
     batch.guidanceModel.assign(1, D.name == "protenix2" ? 1.f : 0.f);
+    // protenix2 alone: Boltz has no pairwise-distance potential, so its jobs carry no such table.
+    if (D.name == "protenix2")
+      pairwiseGuidance(batch, components, batch.pairwiseIndex, batch.pairwiseLower,
+                       batch.pairwiseUpper, batch.pairwiseIsBond, batch.pairwiseIsAngle);
   }
 #endif
   // OpenDDE's make_dummy_feature copies the final restype into both the
