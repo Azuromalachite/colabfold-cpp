@@ -1027,12 +1027,18 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     return entries.emplace(code, parseEntry(code, text)).first->second;
   };
 
-  std::vector<Component> comps;
+  using CompCacheKey = std::tuple<std::string, int, std::vector<std::string>>;
+  // Map insertions preserve addresses. The cache owns the immutable data for this call.
+  std::map<CompCacheKey, Component> compCache;
+  std::vector<const Component*> comps;
   std::vector<int> compChain, compRes;
   std::vector<const Chain*> chains;
   std::vector<int> chainEntity, chainCopy;
-  using CompCacheKey = std::tuple<std::string, int, std::vector<std::string>>;
-  std::map<CompCacheKey, Component> compCache;
+  size_t nComps = 0;
+  for (const Chain& ch : in.chains) nComps += ch.codes.size();
+  comps.reserve(nComps);
+  compChain.reserve(nComps);
+  compRes.reserve(nComps);
   for (size_t ent = 0; ent < entities.size(); ++ent)
     for (size_t copy = 0; copy < entities[ent].second.size(); ++copy) {
       const Chain& ch = in.chains[entities[ent].second[copy]];
@@ -1042,9 +1048,6 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
       chainCopy.push_back((int)copy);
       const int monomer = ch.kind == "protein" ? PROTEIN : ch.kind == "rna" ? RNA : ch.kind == "dna" ? DNA : NONE;
       const size_t n = ch.codes.size();
-      comps.reserve(comps.size() + n);
-      compChain.reserve(compChain.size() + n);
-      compRes.reserve(compRes.size() + n);
       for (size_t i = 0; i < n; ++i) {
         const Entry& d = entry(ch.codes[i]);
         std::vector<std::string> drop;
@@ -1056,10 +1059,9 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
           if (i < n - 1 && second[0]) drop.emplace_back(second);
         }
         if (auto it = declared.find({ch.id, (int)i + 1}); it != declared.end()) drop.insert(drop.end(), it->second.begin(), it->second.end());
-        CompCacheKey ckey{d.code, monomer, drop};
-        auto cit = compCache.find(ckey);
-        if (cit == compCache.end()) cit = compCache.emplace(std::move(ckey), buildComponent(d, monomer, drop)).first;
-        comps.push_back(cit->second);
+        auto [cit, added] = compCache.try_emplace(CompCacheKey{d.code, monomer, std::move(drop)});
+        if (added) cit->second = buildComponent(d, monomer, std::get<2>(cit->first));
+        comps.push_back(&cit->second);
         compChain.push_back(ci);
         compRes.push_back((int)i);
       }
@@ -1077,7 +1079,7 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
   std::vector<std::array<double, 3>> ref;
   std::vector<int> compAtom0;
   for (size_t k = 0; k < comps.size(); ++k) {
-    const Component& c = comps[k];
+    const Component& c = *comps[k];
     const int a0 = (int)atomNames.size();
     compAtom0.push_back(a0);
     const Chain& ch = *chains[compChain[k]];
@@ -1234,7 +1236,7 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     std::vector<int> compTokens(comps.size(), 0);
     for (int t = 0; t < T; ++t) compTokens[tokenComp[t]] += 1;
     for (int t = 0; t < T; ++t) {
-      const Component& c = comps[tokenComp[t]];
+      const Component& c = *comps[tokenComp[t]];
       if (!(c.monomer > 0 && c.encoding == EXACT && compTokens[tokenComp[t]] == 1)) continue;
       if (atomNames[tokenCentre[t]] != centreName(c.monomer)) continue;
       const auto* table = denseSlots(c.code);
@@ -1257,7 +1259,7 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
   F.tokenBonds.assign((size_t)T * T, 0.f);
   auto bond = [&](int ti, int tj) { if (ti != tj) F.tokenBonds[(size_t)ti * T + tj] = F.tokenBonds[(size_t)tj * T + ti] = 1.f; };
   for (size_t k = 0; k < comps.size(); ++k) {
-    const Component& c = comps[k];
+    const Component& c = *comps[k];
     if (c.encoding == EXACT && c.monomer > 0) continue;
     for (auto& [i, j] : c.bonds) bond(atomToken[compAtom0[k] + i], atomToken[compAtom0[k] + j]);
   }
