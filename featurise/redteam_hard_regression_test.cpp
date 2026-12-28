@@ -415,6 +415,22 @@ static void testAdversarialRejections(const TempDir& tmp, const std::string& ccd
       (void)exportAf3(Args(Flags{"--job=" + p, ccdFlag, "--family=chai1", "--no-weights"}));
     });
   }
+  // A forced POCKET, which was refused until its grouping was held to Boltz's featuriser: the binder chain against
+  // each contact token, one union group a token.
+  {
+    const std::string p = tmp.write("force_pocket.json",
+        R"({"name":"p","sequences":[{"protein":{"id":"A","sequence":"ACDE"}},{"ligand":{"id":"B","ccdCodes":["EOH"]}}],"constraints":[{"pocket":{"binder":"B","contacts":[["A",1],["A",3]],"maxDistance":6.0,"force":true}}]})");
+    bool threw = false;
+    try {
+      (void)exportAf3(Args(Flags{"--job=" + p, ccdFlag, "--family=boltz2", "--no-weights"}));
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check(!threw, "af3_pocket_force: boltz2 takes a forced pocket when LF_BOLTZ2_FORCE is on");
+    expectThrow("chai1_pocket_force", [&] {
+      (void)exportAf3(Args(Flags{"--job=" + p, ccdFlag, "--family=chai1", "--no-weights"}));
+    });
+  }
 #endif
 
   // Malformed JSON syntax
