@@ -1176,7 +1176,9 @@ inline std::vector<Contact> parseContacts(const Json& raw) {
       bool hasAtom = !Json::absent(atomField);
       if (hasAtom && !atomField->isString()) throw std::runtime_error("atom_name must be a string");
       const Json* resField = t->get("res_id");
-      bool hasRes = resField != nullptr;
+      // (a raw pointer check between two Json::absent ones: "res_id": null passed it as explicitly set,
+      //  then the absent() test below skipped it and the contact was pinned to residue 1 in silence)
+      bool hasRes = !Json::absent(resField);
       if (!hasAtom && !hasRes) throw std::runtime_error("res_id must be explicitly set when atom_name is None");
       int resId = 1;
       if (!Json::absent(resField)) {

@@ -1080,7 +1080,9 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
   if (polymerPolymer > 0)
     out.notes.push_back(std::to_string(polymerPolymer) + " of " + std::to_string(bonds.size())
                         + " bonded pairs join two polymer residues: their token-bond features follow the selected model's policy");
-  if (const Json* seeds = job.get("modelSeeds"); seeds != nullptr) {
+  // ("modelSeeds": null read as an empty list and pinned seed 0, where leaving the key out takes the
+  //  default. af3_export.h, bioemu2_export.h and ofold_features.h all read this key as absent)
+  if (const Json* seeds = job.get("modelSeeds"); !Json::absent(seeds)) {
     std::vector<const Json*> list;
     if (seeds->isArray()) for (auto& s : seeds->a) list.push_back(&s);
     else list.push_back(seeds);
