@@ -731,7 +731,7 @@ inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint
     __m256i anyBad = vZero;
     int eqChunks = 0;
     int eqTotal = 0;
-    auto flushEqAcc = [&]() noexcept {
+    auto flushEqAcc = [&]() __attribute__((target("avx2"))) noexcept {
       __m256i sad = _mm256_sad_epu8(eqAcc, vZero);
       __m128i lo = _mm256_castsi256_si128(sad);
       __m128i hi = _mm256_extracti128_si256(sad, 1);
@@ -1287,60 +1287,6 @@ inline void sortRawOccPacked(std::vector<RawOccPacked>& v) {
   }
   if (src != v.data()) v.swap(tmp);
 }
-
-struct PackedLabelTable {
-  struct Slot {
-    uint64_t key = 0;  // 0 = empty (valid labels are non-empty ASCII alphanumeric, so key != 0)
-    uint32_t id = UINT32_MAX;
-  };
-  std::vector<Slot> slots;
-  std::vector<uint64_t> keys;
-  size_t mask = 0;
-
-  explicit PackedLabelTable(size_t initCap = 1024) {
-    size_t cap = 64;
-    while (cap < initCap && cap <= (SIZE_MAX >> 1)) cap <<= 1;
-    slots.assign(cap, Slot{});
-    mask = cap - 1;
-    keys.reserve(cap / 2);
-  }
-
-  void rehash() {
-    size_t newCap = slots.size() * 2;
-    size_t newMask = newCap - 1;
-    std::vector<Slot> next(newCap);
-    for (const auto& s : slots) {
-      if (!s.key) continue;
-      size_t idx = (size_t)mix64(s.key) & newMask;
-      while (next[idx].key) idx = (idx + 1) & newMask;
-      next[idx] = s;
-    }
-    slots.swap(next);
-    mask = newMask;
-  }
-
-  uint32_t intern(uint64_t key) {
-    if ((keys.size() + 1) * 2 > slots.size()) rehash();
-    size_t idx = (size_t)mix64(key) & mask;
-    while (slots[idx].key) {
-      if (slots[idx].key == key) return slots[idx].id;
-      idx = (idx + 1) & mask;
-    }
-    const uint32_t id = (uint32_t)keys.size();
-    keys.push_back(key);
-    slots[idx] = {key, id};
-    return id;
-  }
-
-  uint32_t find(uint64_t key) const noexcept {
-    size_t idx = (size_t)mix64(key) & mask;
-    while (slots[idx].key) {
-      if (slots[idx].key == key) return slots[idx].id;
-      idx = (idx + 1) & mask;
-    }
-    return UINT32_MAX;
-  }
-};
 
 struct LabelTable {
   struct Slot {
