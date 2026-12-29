@@ -45,6 +45,24 @@ int main() {
     if (a.col != std::vector<int>{1, 0}) { std::cerr << "FAIL oversized buffer\n"; return 1; }
   }
 
+  // 5. maximize() finite-difference overflow (maxVal - score[i] > DBL_MAX) must not pick NaN or suboptimal cells.
+  {
+    auto expectInvalid = [](auto&& fn) {
+      try { fn(); } catch (const std::invalid_argument&) { return; }
+      std::cerr << "FAIL: expected std::invalid_argument\n";
+      std::exit(1);
+    };
+    expectInvalid([] { (void)rfd4p::assign::maximize({1.0, 2.0}, 2, 2); });
+
+    // Previously maxVal - (-1e308) overflowed to +Inf, causing maximize to pick NaN at (1, 1)!
+    const auto a1 = rfd4p::assign::maximize({1e308, 0.0, -1e308, NAN}, 2, 2);
+    if (a1.col != std::vector<int>{1, 0}) { std::cerr << "FAIL maximize picked NaN\n"; return 1; }
+
+    // Previously both -1e308 and -1.5e308 overflowed to +Inf, losing 0.5e308 of objective!
+    const auto a2 = rfd4p::assign::maximize({1e308, 1e308, -1e308, -1.5e308}, 2, 2);
+    if (a2.col != std::vector<int>{1, 0}) { std::cerr << "FAIL maximize suboptimal on wide finite scores\n"; return 1; }
+  }
+
   std::cout << "rfd4p::assign::minimize infPenalty overflow tests passed\n";
   return 0;
 }

@@ -134,13 +134,29 @@ inline Assignment minimize(const vector<double>& cost, int nRows, int nCols) {
  */
 inline Assignment maximize(const vector<double>& score, int nRows, int nCols) {
   if (nRows <= 0 || nCols <= 0) return {};
+  if (nRows == INT_MAX || nCols == INT_MAX || (size_t)nCols > SIZE_MAX / (size_t)nRows) {
+    throw std::invalid_argument("rfd4p::assign::maximize: dimensions overflow");
+  }
+  const size_t total = (size_t)nRows * (size_t)nCols;
+  if (score.size() < total) {
+    throw std::invalid_argument("rfd4p::assign::maximize: score buffer smaller than nRows * nCols");
+  }
   double maxVal = -std::numeric_limits<double>::infinity();
-  for (const double v : score) if (std::isfinite(v) && v > maxVal) maxVal = v;
-  if (!std::isfinite(maxVal)) maxVal = 0;
-  vector<double> cost(score.size());
-  for (size_t i = 0; i < score.size(); ++i) {
-    cost[i] = std::isfinite(score[i]) ? maxVal - score[i]
-                                      : std::numeric_limits<double>::infinity();
+  double minVal = std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < total; ++i) {
+    const double v = score[i];
+    if (!std::isfinite(v)) continue;
+    if (v > maxVal) maxVal = v;
+    if (v < minVal) minVal = v;
+  }
+  if (!std::isfinite(maxVal)) maxVal = minVal = 0.0;
+  // Preserve 0-ULP identical `maxVal - score[i]` when finite; scale by 0.5 only if `maxVal - minVal` overflows double.
+  const bool halfScale = !std::isfinite(maxVal - minVal);
+  vector<double> cost(total);
+  for (size_t i = 0; i < total; ++i) {
+    const double s = score[i];
+    cost[i] = std::isfinite(s) ? (halfScale ? (0.5 * maxVal - 0.5 * s) : (maxVal - s))
+                               : std::numeric_limits<double>::infinity();
   }
   return minimize(cost, nRows, nCols);
 }
