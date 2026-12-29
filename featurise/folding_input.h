@@ -653,7 +653,11 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
             for (const auto& [key, values] : *catPtrs[ci]) {
               auto& dstCol = dstCat[key];
               dstCol.reserve(rows.size());
-              for (size_t row : rows) dstCol.push_back(values[row]);
+              for (size_t row : rows) {
+                if (row >= values.size())
+                  throw std::runtime_error(std::string(kCompCats[ci]) + "." + key + " has fewer rows than " + kCompIdCols[ci]);
+                dstCol.push_back(values[row]);
+              }
             }
           }
           // A chem_comp identity row alone does not override a complete dictionary.

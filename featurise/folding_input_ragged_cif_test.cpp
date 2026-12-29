@@ -41,6 +41,34 @@ int main() {
   assert(mmcif && mmcif->isString() && mmcif->s.find("_atom_site.B_iso_or_equiv") != std::string::npos);
 
   std::remove(path);
+
+  // 2. Strict CIF mixing a single-valued _chem_comp_atom item with a multi-row loop must throw cleanly instead of OOB.
+  {
+    char p2[] = "/tmp/mixed-chem-comp-XXXXXX.cif";
+    int fd2 = mkstemps(p2, 4); assert(fd2 >= 0); close(fd2);
+    std::ofstream(p2)
+        << "data_mixed_cc\n"
+        << "_chem_comp_atom.extra_tag single_val\n"
+        << "loop_\n_chem_comp.id\n_chem_comp.type\nLIG non-polymer\n"
+        << "loop_\n_chem_comp_atom.comp_id\n_chem_comp_atom.atom_id\n_chem_comp_atom.type_symbol\n"
+        << "LIG C1 C\nLIG C2 C\n"
+        << "loop_\n_chem_comp_bond.comp_id\n_chem_comp_bond.atom_id_1\n_chem_comp_bond.atom_id_2\n_chem_comp_bond.value_order\n"
+        << "LIG C1 C2 SING\n"
+        << "loop_\n_struct_asym.id\n_struct_asym.entity_id\nL 1\n"
+        << "loop_\n_entity.id\n_entity.type\n1 non-polymer\n"
+        << "loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+        << "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+        << "_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+        << "_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n"
+        << "HETATM 1 C C1 . LIG L 1 . 0.0 0.0 0.0 1 L 1\n"
+        << "HETATM 2 C C2 . LIG L 1 . 1.5 0.0 0.0 1 L 1\n";
+    bool threw = false;
+    try { (void)lf::input::prepare(p2, Args({"unused", "--family=alphafold3"})); }
+    catch (const std::runtime_error&) { threw = true; }
+    std::remove(p2);
+    if (!threw) { std::cerr << "FAIL: mixed single-item + loop _chem_comp_atom did not throw\n"; return 1; }
+  }
+
   std::cout << "Annotated CIF coordinate template without B_iso_or_equiv/occupancy test passed\n";
   return 0;
 }
