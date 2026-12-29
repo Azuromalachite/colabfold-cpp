@@ -386,6 +386,27 @@ inline void dumpNumberInto(double v, std::string& out) {
   out.append(buf, len);
 }
 
+// Leaf helper keeps stage[4096] off recursive dumpInto frames (safe on 512 KiB stacks at deep JSON nesting).
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+inline size_t dumpNumberRunInto(const std::vector<Json>& arr, size_t start, std::string& out) {
+  const auto& tbl = detail_num::centiFmtTable();
+  char stage[4096];
+  size_t pos = 0;
+  const size_t n = arr.size();
+  size_t i = start;
+  for (; i < n && arr[i].isNumber(); ++i) {
+    if (pos + 80 > sizeof(stage)) { out.append(stage, pos); pos = 0; }
+    if (i) stage[pos++] = ',';
+    pos += formatNumberToBuf(arr[i].n, stage + pos, tbl);
+  }
+  if (pos) out.append(stage, pos);
+  return i;
+}
+
 inline void dumpInto(const Json& j, std::string& out, bool allowParallel = false) {
   if (j.isNull()) { out.append("null", 4); return; }
   if (j.kind == Json::Bool) { if (j.b) out.append("true", 4); else out.append("false", 5); return; }
@@ -428,20 +449,16 @@ inline void dumpInto(const Json& j, std::string& out, bool allowParallel = false
     }
     out.push_back('[');
     if (n > 0 && j.a[0].isNumber()) {
-      const auto& tbl = detail_num::centiFmtTable();
-      char stage[4096];
-      size_t pos = 0;
-      for (size_t i = 0; i < n; ++i) {
-        if (pos + 80 > sizeof(stage)) { out.append(stage, pos); pos = 0; }
-        if (i) stage[pos++] = ',';
+      size_t i = 0;
+      while (i < n) {
         if (j.a[i].isNumber()) {
-          pos += formatNumberToBuf(j.a[i].n, stage + pos, tbl);
+          i = dumpNumberRunInto(j.a, i, out);
         } else {
-          out.append(stage, pos); pos = 0;
+          if (i) out.push_back(',');
           dumpInto(j.a[i], out, false);
+          ++i;
         }
       }
-      if (pos) out.append(stage, pos);
     } else {
       for (size_t i = 0; i < n; ++i) {
         if (i) out.push_back(',');

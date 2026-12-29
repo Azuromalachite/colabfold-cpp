@@ -5,8 +5,8 @@
 #include "featurise/input_files.h"
 
 #include <algorithm>
-#include <cassert>
 #include <chrono>
+#include <iostream>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,7 +20,18 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 namespace {
+
+void check(bool ok, const char* msg) {
+  if (!ok) {
+    std::cerr << "FAIL: " << msg << "\n";
+    std::exit(1);
+  }
+}
 
 using Clock = std::chrono::steady_clock;
 double msSince(Clock::time_point t0) {
@@ -174,8 +185,10 @@ void runParity(std::ostream& out) {
     Hasher hc; hc.str(cifText);
     out << "serialize_120 " << std::hex << hc.h << std::dec << "\n";
     const auto reparsed = lf::input::cif(cifText);
-    assert(reparsed.at("atom_site").at("label_comp_id") == blk.at("atom_site").at("label_comp_id"));
-    assert(reparsed.at("chem_comp").at("id") == std::vector<std::string>{"ALA"});
+    check(reparsed.at("atom_site").at("label_comp_id") == blk.at("atom_site").at("label_comp_id"),
+          "reparsed atom_site.label_comp_id mismatch");
+    check(reparsed.at("chem_comp").at("id") == std::vector<std::string>{"ALA"},
+          "reparsed chem_comp.id mismatch");
 
     // Ragged category throws
     lf::input::Block rag;
@@ -222,9 +235,48 @@ void runParity(std::ostream& out) {
     js.o.push_back({"pae", std::move(mat)});
     const std::string dumped = lf::input::dump(js, true);
     const std::string dumpedSeq = lf::input::dump(js, false);
-    assert(dumped == dumpedSeq);
+    check(dumped == dumpedSeq, "parallel dump differs from sequential dump");
     Hasher hd; hd.str(dumped);
     out << "dump_full " << std::hex << hd.h << std::dec << "\n";
+
+    // Deeply nested numeric-leading JSON arrays (depth 240) must not blow a 512 KiB stack.
+    {
+      lf::Json cur = lf::input::number(1.25);
+      for (int d = 0; d < 240; ++d) {
+        lf::Json arr = lf::input::array();
+        arr.a.push_back(lf::input::number((double)d));
+        arr.a.push_back(std::move(cur));
+        arr.a.push_back(lf::input::number(9.5));
+        cur = std::move(arr);
+      }
+      struct DeepArgs { const lf::Json* root; std::string out; };
+      DeepArgs args{&cur, {}};
+      auto runDeep = +[](void* vp) -> void* {
+        auto* a = static_cast<DeepArgs*>(vp);
+        a->out = lf::input::dump(*a->root, false);
+        return nullptr;
+      };
+#if !defined(_WIN32)
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      pthread_attr_setstacksize(&attr, 512u * 1024u);
+      pthread_t thr;
+      const int rc = pthread_create(&thr, &attr, runDeep, &args);
+      pthread_attr_destroy(&attr);
+      check(rc == 0, "pthread_create for depth-240 test failed");
+      pthread_join(thr, nullptr);
+#else
+      runDeep(&args);
+#endif
+      const lf::Json reparsedDeep = lf::JsonReader(args.out).parse();
+      const lf::Json* p = &reparsedDeep;
+      for (int d = 239; d >= 0; --d) {
+        check(p->isArray() && p->a.size() == 3 && p->a[0].isNumber() && p->a[0].n == (double)d &&
+              p->a[2].isNumber() && p->a[2].n == 9.5, "depth-240 array element mismatch");
+        p = &p->a[1];
+      }
+      check(p->isNumber() && p->n == 1.25, "depth-240 leaf mismatch");
+    }
   }
 
   // 4. read / write / fileField (non-existent, directory refusal, roundtrip in local cwd subdir)
@@ -240,11 +292,12 @@ void runParity(std::ostream& out) {
     const auto f = dir / "sample.txt";
     const std::string payload = "hello w70\nline2\n";
     lf::input::write(f, payload);
-    assert(lf::input::read(f) == payload);
+    check(lf::input::read(f) == payload, "file read roundtrip mismatch");
     lf::Json body = lf::input::object();
     body.o.push_back({"dataPath", lf::input::value("sample.txt")});
     lf::input::fileField(body, "data", "dataPath", dir / "job.json", true);
-    assert(body.get("data") && body.get("data")->s == payload && !body.get("dataPath"));
+    check(body.get("data") && body.get("data")->s == payload && !body.get("dataPath"),
+          "fileField inline replacement mismatch");
     out << "io_ok 1\n";
   }
 }
