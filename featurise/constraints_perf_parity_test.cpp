@@ -470,6 +470,23 @@ int testEdgeCasesAndFuzz() {
         std::fprintf(stderr, "DIFF chai1_nan_key: unexpected NaN handling\n");
         ++diffs;
       }
+      // Regression: cls == -999 before cache is populated must not hit uninitialized sentinel.
+      std::vector<float> clsNeg = {-999.f, 0.f, -999.f};
+      std::vector<float> thrNeg = {0.f, 0.f, 0.f};
+      auto gn = lf::boltz2ContactTable(clsNeg, thrNeg, w.fw.data(), w.fb.data(), w.ew.data(), w.eb.data(), w.unspec.data(), w.unsel.data(), C);
+      auto rn = ref_baseline::boltz2ContactTable(clsNeg, thrNeg, w.fw.data(), w.fb.data(), w.ew.data(), w.eb.data(), w.unspec.data(), w.unsel.data(), C);
+      diffs += diffContactTable(gn, rn, "boltz2_cls_neg999");
+    }
+    // Regression: embedded NUL in parseConstraintDistView (< 64 and >= 64 branches match strtod *stop == '\0').
+    {
+      const std::string shortNul(std::string("A1@6.5\0junk", 11));
+      const std::string longNul(std::string("A1@6.5") + std::string(1, '\0') + std::string(70, '9'));
+      auto ps = lf::constraints_detail::parseConstraintDistView(shortNul);
+      auto pl = lf::constraints_detail::parseConstraintDistView(longNul);
+      if (!ps || !pl || ps->first != "A1" || pl->first != "A1" || ps->second != 6.5 || pl->second != 6.5) {
+        std::fprintf(stderr, "DIFF parseConstraintDistView_embedded_nul\n");
+        ++diffs;
+      }
     }
   }
 

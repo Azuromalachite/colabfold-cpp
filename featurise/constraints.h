@@ -125,7 +125,7 @@ inline std::optional<std::pair<std::string_view, double>> parseConstraintDistVie
     std::memcpy(stackBuf, tail.data(), tail.size());
     stackBuf[tail.size()] = '\0';
     v = std::strtod(stackBuf, &stop);
-    if (stop != stackBuf + tail.size() || !constraintDistanceOk(v)) return std::nullopt;
+    if (*stop != '\0' || !constraintDistanceOk(v)) return std::nullopt;
   } else {
     std::string heap(tail);
     v = std::strtod(heap.c_str(), &stop);
@@ -528,11 +528,6 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
   std::vector<int> hit, hit2, binderAtoms;
   std::vector<char> wanted;
   auto emitProduct = [&](const std::vector<int>& as, const std::vector<int>& bs, double d) {
-    const size_t nAdd = as.size() * bs.size();
-    pairs.reserve(pairs.size() + nAdd * 2u);
-    threshold.reserve(threshold.size() + nAdd);
-    group.reserve(group.size() + nAdd);
-    negation.reserve(negation.size() + nAdd);
     const float fd = (float)d;
     const float fg = (float)unionIndex;
     for (int a : as) {
@@ -660,7 +655,8 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
   int hot[2] = {-1, -1};  // cached row slots for CC_UNSPECIFIED (0) and CC_UNSELECTED (1)
   float hotZero = -1.f;   // value mapped to row 0 (no lookup and no write needed)
   uint32_t hotZeroBits = 0u;
-  int lastCls = -999;
+  bool hasLast = false;
+  int lastCls = 0;
   uint32_t lastThrBits = 0u;
   int lastAt = 0;
   for (size_t p = 0; p < n; ++p) {
@@ -695,14 +691,14 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
       const float d = cls >= 2 ? threshold[p] : 0.f;
       const uint32_t dbRaw = constraints_detail::floatBits(d);
       const uint32_t db = (dbRaw & 0x7fffffffu) == 0u ? 0u : dbRaw;
-      if (cls == lastCls && db == lastThrBits && !std::isnan(d)) {
+      if (hasLast && cls == lastCls && db == lastThrBits && !std::isnan(d)) {
         at = lastAt;
       } else {
         auto key = std::make_pair(cls, d);
         auto [it, ins] = keys.emplace(key, (int)rows.size());
         if (ins) rows.push_back(key);
         at = it->second;
-        if (!std::isnan(d)) { lastCls = cls; lastThrBits = db; lastAt = at; }
+        if (!std::isnan(d)) { hasLast = true; lastCls = cls; lastThrBits = db; lastAt = at; }
       }
     }
     if (at != 0) idxData[p] = (float)at;
