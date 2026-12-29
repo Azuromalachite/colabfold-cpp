@@ -361,6 +361,15 @@ inline Input inputFromJob(const std::string& text) {
         if (cyc->kind != Json::Bool) throw std::runtime_error("OFold: cyclic must be boolean");
         proto.cyclic = cyc->b;
       }
+      // (an alignment named by a path, which job.h reads from beside the job: read as absent here, the chain folded
+      //  from its sequence alone and nothing said so - a path to no file passed too. An empty path asks for none, as there)
+      for (const std::string field : {std::string("unpairedMsa"), std::string("pairedMsa")})
+        if (const Json* path = body.get(field + "Path"); !Json::absent(path)) {
+          if (!path->isString()) throw std::runtime_error("OFold: " + field + "Path must be a string");
+          if (!trimWs(path->s).empty())
+            throw std::runtime_error("OFold: " + field + "Path is not read - inline the alignment as " + field
+                                     + (kind == "protein" ? ", or give it with --a3m" : ""));
+        }
       const std::string sequence = str(body.get("sequence"));
       if (sequence.empty()) throw std::runtime_error("OFold: the " + kind + " chain " + ids[0] + " has no sequence");
       proto.codes = polymerCodes(kind, sequence);
