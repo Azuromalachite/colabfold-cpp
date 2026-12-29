@@ -251,6 +251,7 @@ struct Node {
   vector<string> ops;
   vector<Node> kids;   // elts / values / comparators (after `left`) / args
   bool keywords = false;
+  int height = 1;
 };
 
 inline constexpr int MAX_QUERY_DEPTH = 128;
@@ -276,6 +277,11 @@ class Parser {
     }
     ~DepthGuard() { --d; }
   };
+  int checkHeight(int h) const {
+    if (h > MAX_QUERY_DEPTH || h + depth_ - 1 > MAX_QUERY_DEPTH)
+      throw SyntaxError("selection query exceeds maximum nesting depth");
+    return h;
+  }
   const Tok& peek(size_t k = 0) const { return toks_[std::min(p_ + k, toks_.size() - 1)]; }
   bool isOp(const char* v, size_t k = 0) const { return peek(k).t == Tok::OP && peek(k).v == v; }
   bool isKw(const char* v, size_t k = 0) const { return peek(k).t == Tok::KW && peek(k).v == v; }
@@ -291,12 +297,19 @@ class Parser {
     return e;
   }
   Node boolOf(const char* kw, Node (Parser::*next)()) {
-    vector<Node> values{(this->*next)()};
-    while (isKw(kw)) { ++p_; values.push_back((this->*next)()); }
-    if (values.size() == 1) return values[0];
+    Node first = (this->*next)();
+    if (!isKw(kw)) return first;
     Node n{Node::BOOL};
     n.op = kw;
-    n.kids = std::move(values);
+    int maxH = first.height;
+    n.kids.push_back(std::move(first));
+    while (isKw(kw)) {
+      ++p_;
+      Node rhs = (this->*next)();
+      maxH = std::max(maxH, rhs.height);
+      n.kids.push_back(std::move(rhs));
+    }
+    n.height = checkHeight(maxH + 1);
     return n;
   }
   Node orTest() { return boolOf("or", &Parser::andTest); }
@@ -305,9 +318,11 @@ class Parser {
     if (isKw("not")) {
       DepthGuard guard(depth_);
       ++p_;
+      Node child = notTest();
       Node n{Node::UNARY};
       n.op = "not";
-      n.kids.push_back(notTest());
+      n.height = checkHeight(child.height + 1);
+      n.kids.push_back(std::move(child));
       return n;
     }
     return comparison();
@@ -334,17 +349,20 @@ class Parser {
     Node left = bitOr();
     Node n{Node::COMPARE};
     string op;
+    int maxH = left.height;
     while (compOp(&op)) {
-      n.ops.push_back(op);
-      n.kids.push_back(bitOr());
+      n.ops.push_back(std::move(op));
+      Node rhs = bitOr();
+      maxH = std::max(maxH, rhs.height);
+      n.kids.push_back(std::move(rhs));
     }
     if (n.ops.empty()) return left;
-    n.kids.insert(n.kids.begin(), left);
+    n.kids.insert(n.kids.begin(), std::move(left));
+    n.height = checkHeight(maxH + 1);
     return n;
   }
   Node binary(Node (Parser::*next)(), std::initializer_list<const char*> ops) {
     Node left = (this->*next)();
-    int chainDepth = 0;
     for (;;) {
       const char* hit = nullptr;
       for (const char* o : ops) if (isOp(o)) hit = o;
@@ -353,13 +371,13 @@ class Parser {
       Node right = (this->*next)();
       if ((std::strcmp(hit, "&") == 0 || std::strcmp(hit, "|") == 0) &&
           left.k == Node::BINOP && left.op == hit) {
+        left.height = checkHeight(std::max(left.height, right.height + 1));
         left.kids.push_back(std::move(right));
         continue;
       }
-      if (++chainDepth + depth_ > MAX_QUERY_DEPTH)
-        throw SyntaxError("selection query exceeds maximum nesting depth");
       Node n{Node::BINOP};
       n.op = hit;
+      n.height = checkHeight(std::max(left.height, right.height) + 1);
       n.kids.push_back(std::move(left));
       n.kids.push_back(std::move(right));
       left = std::move(n);
@@ -371,7 +389,9 @@ class Parser {
       Node n{Node::UNARY};
       n.op = peek().v;
       ++p_;
-      n.kids.push_back(factor());
+      Node child = factor();
+      n.height = checkHeight(child.height + 1);
+      n.kids.push_back(std::move(child));
       return n;
     }
     return power();
@@ -381,10 +401,12 @@ class Parser {
     if (isOp("**")) {
       DepthGuard guard(depth_);
       ++p_;
+      Node exp = factor();
       Node n{Node::BINOP};
       n.op = "**";
-      n.kids.push_back(base);
-      n.kids.push_back(factor());
+      n.height = checkHeight(std::max(base.height, exp.height) + 1);
+      n.kids.push_back(std::move(base));
+      n.kids.push_back(std::move(exp));
       return n;
     }
     return base;
@@ -400,18 +422,23 @@ class Parser {
     Node node = atom();
     for (;;) {
       if (isOp("(")) {
+        (void)checkHeight(node.height + 1);
         ++p_;
         Node call{Node::CALL};
-        call.kids.push_back(node);   // the function, then the arguments
+        int maxH = node.height;
+        call.kids.push_back(std::move(node));   // the function, then the arguments
         while (!isOp(")")) {
           if (peek().t == Tok::NAME && isOp("=", 1)) call.keywords = true;
           if (isOp("*") || isOp("**")) throw Error("Unsupported node type: Starred");
-          call.kids.push_back(expression());
+          Node arg = expression();
+          maxH = std::max(maxH, arg.height);
+          call.kids.push_back(std::move(arg));
           if (isOp(",")) ++p_;
           else break;
         }
         expectOp(")");
-        node = call;
+        call.height = checkHeight(maxH + 1);
+        node = std::move(call);
       } else if (isOp("[")) {
         throw Error("Unsupported node type: Subscript");
       } else if (isOp(".")) {
@@ -444,13 +471,17 @@ class Parser {
       Node first = expression();
       if (isOp(",")) {
         Node n{Node::TUPLE};
-        n.kids.push_back(first);
+        int maxH = first.height;
+        n.kids.push_back(std::move(first));
         while (isOp(",")) {
           ++p_;
           if (isOp(")")) break;
-          n.kids.push_back(expression());
+          Node elt = expression();
+          maxH = std::max(maxH, elt.height);
+          n.kids.push_back(std::move(elt));
         }
         expectOp(")");
+        n.height = checkHeight(maxH + 1);
         return n;
       }
       expectOp(")");
@@ -459,12 +490,16 @@ class Parser {
     if (isOp("[")) {
       ++p_;
       Node n{Node::LIST};
+      int maxH = 0;
       while (!isOp("]")) {
-        n.kids.push_back(expression());
+        Node elt = expression();
+        maxH = std::max(maxH, elt.height);
+        n.kids.push_back(std::move(elt));
         if (isOp(",")) ++p_;
         else break;
       }
       expectOp("]");
+      n.height = checkHeight(maxH + 1);
       return n;
     }
     if (t.t == Tok::KW && t.v == "lambda") throw Error("Unsupported node type: Lambda");
