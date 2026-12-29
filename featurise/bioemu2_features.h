@@ -475,7 +475,9 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
   if (sequences == nullptr || !sequences->isArray()) throw std::runtime_error("BioEmu2: the job has no sequences");
   // (paths to other files, and constraints, are refused by name rather than folded without)
   if (!text(json.get("userCCDPath")).empty()) throw std::runtime_error("BioEmu2: userCCDPath is not read - inline it as userCCD");
-  if (const Json* list = json.get("constraints"); !Json::absent(list) && !list->a.empty())
+  // (an object is not an array, so .a is empty and a constraints block written {…} instead of [{…}] walked
+  //  past this and was folded without the contacts it asked for. The three readers in job.h refuse it)
+  if (const Json* list = json.get("constraints"); !Json::absent(list) && (!list->isArray() || !list->a.empty()))
     throw std::runtime_error("BioEmu2: a job's constraints are not read - remove them and give the contacts with --contacts");
   // (a chain asked to be cyclic folded linear, exit 0: this model reads none, and the house rule is to refuse, not
   //  drop. An empty list asks for nothing and folds, as it does on AlphaFold 3 and Chai-1)
@@ -516,7 +518,9 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
         if (c.sequence.empty())
           throw std::runtime_error("BioEmu2: " + where + " (" + kind + ") has no sequence");
         if (kind == "protein") {
-          if (const Json* tmpls = e.get("templates"); tmpls && tmpls->isArray() && !tmpls->a.empty())
+          // (same shape as the constraints check above: "templates" written as an object failed isArray() and
+          //  was dropped, where a one-element list is refused by the very next line)
+          if (const Json* tmpls = e.get("templates"); !Json::absent(tmpls) && (!tmpls->isArray() || !tmpls->a.empty()))
             throw std::runtime_error("BioEmu2: chain " + cid + " has templates, but BioEmu2 has no template stack");
           if (!a3mGiven && !text(e.get("unpairedMsaPath")).empty())
             throw std::runtime_error("BioEmu2: unpairedMsaPath is not read - inline the alignment instead, or give it with --a3m");
@@ -604,6 +608,10 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
         return AtomRef{p.a[0].s, (int)r.n, p.a[2].s};
       };
       const AtomRef a = end(bonds->a[i].a[0], "from"), b = end(bonds->a[i].a[1], "to");
+      // (a bond from a residue to itself set tokenBonds[t*T+t], a token bonded to itself, and the fold went on.
+      //  The crosslink reader above refuses the same thing in its own words, as job.h does for every other family)
+      if (a.chain == b.chain && a.residue == b.residue)
+        throw std::runtime_error(where + ": A bond joins two different residues");
       // (a ligand chain has as many residues as components - AlphaFold 3's "Invalid residue ID(s) in bond", the
       // sentence job.h's jobFromJson gives every other family)
       for (const auto& [e, which] : {std::pair<const AtomRef*, const char*>{&a, "from"}, {&b, "to"}}) {
