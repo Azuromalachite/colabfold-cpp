@@ -3033,9 +3033,11 @@ inline Af3Export exportAf3(const Args& args) {
     chiralGuidance(batch.chiralKeys, batch.refPos, batch.chiralIndex, batch.chiralOrient, D.name == "protenix2");
     stereoGuidance(batch, batch.stereoIndex, batch.stereoOrient, D.name == "protenix2");
     vdwGuidance(batch, batch.vdwRadius);
-    if (D.name == "protenix2")
-      pairwiseGuidance(batch, components, batch.pairwiseIndex, batch.pairwiseLower,
-                       batch.pairwiseUpper, batch.pairwiseIsBond, batch.pairwiseIsAngle);
+    // Both models restrain these: Protenix's PairwiseDistancePotential and Boltz's
+    // PoseBustersPotential read the same RDKit intervals with the same bond and angle flags, and
+    // each applies its own buffers and penalty to them in the sampler.
+    pairwiseGuidance(batch, components, batch.pairwiseIndex, batch.pairwiseLower,
+                     batch.pairwiseUpper, batch.pairwiseIsBond, batch.pairwiseIsAngle);
     // 0 boltz2, 1 protenix2. The sampler cannot tell them apart otherwise.
     batch.guidanceModel.assign(1, D.name == "protenix2" ? 1.f : 0.f);
   }
