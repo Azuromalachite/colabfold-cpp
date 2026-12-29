@@ -301,6 +301,48 @@ int main() {
   }
   std::printf("biologicalAssemblyOne matrix/vector & oper_expression guards: PASS\n");
 
+  // 2c. unindexFlaggedTokens signed-int overflow guards (previously UBSan crashes!)
+  {
+    auto makeUnidx = [&](int res0, int res1, int grp0, int grp1) {
+      AtomArray a = makeExpandableFixture(10);
+      // 3 residues: atoms [0,1] (indexed), [2] (unindexed), [3,4] (indexed)
+      a.site.resId[0] = a.site.resId[1] = res0;
+      a.site.resId[2] = res1;
+      a.site.resId[3] = a.site.resId[4] = res0 + 1;
+      a.ann.ints["condition_index_1_residue"] = {1, 1, 0, 1, 1};
+      a.ann.ints["condition_index-group_1_token"] = {grp0, grp0, grp1, grp0, grp0};
+      a.tokenId = {0, 0, 1, 2, 2};
+      ensureChemicalFlags(a);
+      a.atomize.assign(a.n(), 0);
+      return a;
+    };
+    {
+      AtomArray a = makeUnidx(1, INT32_MAX, 0, 1);
+      expectRuntimeError([&] { unindexFlaggedTokens(a, true); }, "unindexFlaggedTokens resId=INT32_MAX overflow");
+    }
+    {
+      AtomArray a = makeUnidx(INT32_MAX - 6, -10, 0, 1);
+      // offset = (INT32_MAX - 4) - (-10) = INT32_MAX + 6 (previously UBSan int overflow!);
+      // final copied resId = -10 + offset = INT32_MAX - 4 (fits in int32!).
+      unindexFlaggedTokens(a, true);
+      require(a.site.resId.back() == INT32_MAX - 4, "unindexFlaggedTokens valid wide resId offset");
+    }
+    {
+      AtomArray a = makeUnidx(1, 2, INT32_MAX - 5, -10);
+      // shift = (INT32_MAX - 5) - (-10) + 1 = INT32_MAX + 6 (previously UBSan int overflow!);
+      // final shifted fullGrp = -10 + shift = INT32_MAX - 4 (fits in int32!).
+      unindexFlaggedTokens(a, true);
+      require(a.ann.ints["condition_index-group_1_token"].back() == INT32_MAX - 4,
+              "unindexFlaggedTokens valid wide index-group shift");
+    }
+    {
+      AtomArray a = makeUnidx(1, 2, INT32_MAX, -10);
+      // shift = INT32_MAX - (-10) + 1 = INT32_MAX + 11; final fullGrp = INT32_MAX + 1 -> throws!
+      expectRuntimeError([&] { unindexFlaggedTokens(a, true); }, "unindexFlaggedTokens fullGrp overflow");
+    }
+  }
+  std::printf("unindexFlaggedTokens int64 overflow guards: PASS\n");
+
   // 3. Paired ABBA benchmark
   for (int segLen : {200, 500, 1000, 2000}) {
     const AtomArray base = makeExpandableFixture(10);

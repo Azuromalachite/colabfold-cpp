@@ -1525,16 +1525,17 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
   }
   const vector<int> indexGroups = a.ann.ints["condition_index-group_1_token"];
 
-  std::map<string, int> nextFreeResId;
+  std::map<string, int64_t> nextFreeResId;
   for (size_t i = 0; i < n; ++i) {
     const string& cid = a.ids.chainIid[i];
+    const int64_t cand = (int64_t)a.site.resId[i] + 1;
     auto it = nextFreeResId.find(cid);
-    if (it == nextFreeResId.end() || a.site.resId[i] + 1 > it->second) {
-      nextFreeResId[cid] = a.site.resId[i] + 1;
+    if (it == nextFreeResId.end() || cand > it->second) {
+      nextFreeResId[cid] = cand;
     }
   }
-  int nextCopyTokenId = 0;
-  for (size_t i = 0; i < n; ++i) nextCopyTokenId = std::max(nextCopyTokenId, a.tokenId[i] + 1);
+  int64_t nextCopyTokenId = 0;
+  for (size_t i = 0; i < n; ++i) nextCopyTokenId = std::max<int64_t>(nextCopyTokenId, (int64_t)a.tokenId[i] + 1);
 
   std::set<int> unindexedGroupIds;
   for (size_t i = 0; i < n; ++i) if (!cIdx[i]) unindexedGroupIds.insert(indexGroups[i]);
@@ -1563,15 +1564,20 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
       }
     }
     for (const string& cid : motifChains) {
-      int minRes = INT32_MAX, maxRes = INT32_MIN;
+      int64_t minRes = INT32_MAX, maxRes = INT32_MIN;
       for (size_t i = 0; i < motif.n(); ++i) {
         if (motif.ids.chainIid[i] != cid) continue;
-        minRes = std::min(minRes, motif.site.resId[i]);
-        maxRes = std::max(maxRes, motif.site.resId[i]);
+        minRes = std::min<int64_t>(minRes, motif.site.resId[i]);
+        maxRes = std::max<int64_t>(maxRes, motif.site.resId[i]);
       }
-      const int offset = nextFreeResId[cid] - minRes;
+      const int64_t offset = nextFreeResId[cid] - minRes;
       for (size_t i = 0; i < motif.n(); ++i) {
-        if (motif.ids.chainIid[i] == cid) motif.site.resId[i] += offset;
+        if (motif.ids.chainIid[i] != cid) continue;
+        const int64_t nr = (int64_t)motif.site.resId[i] + offset;
+        if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX) {
+          throw std::runtime_error("unindexFlaggedTokens: copied residue index overflow");
+        }
+        motif.site.resId[i] = (int)nr;
       }
       nextFreeResId[cid] = maxRes + offset + 2;
     }
@@ -1582,7 +1588,10 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
     for (size_t r = 0; r + 1 < rb.size(); ++r) {
       const int s = rb[r], e = rb[r + 1];
       const int srcTok = isInference ? -1 : motif.tokenId[s];
-      for (int i = s; i < e; ++i) { motif.insertionSourceIdx[i] = srcTok; newTok[i] = nextCopyTokenId; }
+      if (nextCopyTokenId > (int64_t)INT32_MAX) {
+        throw std::runtime_error("unindexFlaggedTokens: token id overflow");
+      }
+      for (int i = s; i < e; ++i) { motif.insertionSourceIdx[i] = srcTok; newTok[i] = (int)nextCopyTokenId; }
       ++nextCopyTokenId;
     }
     motif.tokenId = newTok;
@@ -1641,7 +1650,11 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
     for (int i = s; i < e; ++i) {
       collapsedBeforeAtom[i] = nCollapsedBefore[r];
       tokenToUnindex[i] = isRemovedRes[r];
-      a.site.resId[i] -= nCollapsedBefore[r];
+      const int64_t nr = (int64_t)a.site.resId[i] - (int64_t)nCollapsedBefore[r];
+      if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX) {
+        throw std::runtime_error("unindexFlaggedTokens: collapsed residue index overflow");
+      }
+      a.site.resId[i] = (int)nr;
     }
   }
 
@@ -1654,7 +1667,7 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
   for (size_t r = 0; r + 1 < rb.size() - 1; ++r) {
     const int sPrev = rb[r], sNext = rb[r + 1];
     if (indexedArr.ids.chainIid[sPrev] == indexedArr.ids.chainIid[sNext] &&
-        indexedArr.site.resId[sNext] - indexedArr.site.resId[sPrev] == 1 &&
+        (int64_t)indexedArr.site.resId[sNext] - (int64_t)indexedArr.site.resId[sPrev] == 1 &&
         collapsedKept[sNext] > collapsedKept[sPrev]) {
       bondFlankingResidues(indexedArr, (int)r, (int)r + 1, rb);
     }
@@ -1665,14 +1678,21 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
   a = concat({indexedArr, unindexed});
   vector<int>& fullGrp = a.ann.ints["condition_index-group_1_token"];
   const vector<int>& fullIdx = a.ann.ints["condition_index_1_residue"];
-  int maxIdxGrp = INT32_MIN, minUnidxGrp = INT32_MAX;
+  int64_t maxIdxGrp = INT32_MIN, minUnidxGrp = INT32_MAX;
   bool sawIdx = false;
   for (size_t i = 0; i < a.n(); ++i) {
-    if (fullIdx[i]) { maxIdxGrp = std::max(maxIdxGrp, fullGrp[i]); sawIdx = true; }
-    else minUnidxGrp = std::min(minUnidxGrp, fullGrp[i]);
+    if (fullIdx[i]) { maxIdxGrp = std::max<int64_t>(maxIdxGrp, fullGrp[i]); sawIdx = true; }
+    else minUnidxGrp = std::min<int64_t>(minUnidxGrp, fullGrp[i]);
   }
-  const int shift = (sawIdx ? maxIdxGrp : -1) - minUnidxGrp + 1;
-  for (size_t i = 0; i < a.n(); ++i) if (!fullIdx[i]) fullGrp[i] += shift;
+  const int64_t shift = (sawIdx ? maxIdxGrp : -1) - minUnidxGrp + 1;
+  for (size_t i = 0; i < a.n(); ++i) {
+    if (fullIdx[i]) continue;
+    const int64_t ng = (int64_t)fullGrp[i] + shift;
+    if (ng < (int64_t)INT32_MIN || ng > (int64_t)INT32_MAX) {
+      throw std::runtime_error("unindexFlaggedTokens: index group overflow");
+    }
+    fullGrp[i] = (int)ng;
+  }
 
   a.isUnindexedSource.assign(a.n(), 0);
   addGlobalTokenIdAnnotation(a);
