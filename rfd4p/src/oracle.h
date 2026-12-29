@@ -849,6 +849,10 @@ inline std::vector<RefoldAtom> readRefold(const std::string& path) {
   const auto& y = column("Cartn_y");
   const auto& z = column("Cartn_z");
   const auto& b = column("B_iso_or_equiv");
+  const size_t nrows = chain.size();
+  for (const auto* col : {&comp, &atom, &seq, &auth, &x, &y, &z, &b}) {
+    if (col->size() != nrows) refuse(path + ": ragged _atom_site columns");
+  }
   std::vector<RefoldAtom> out;
   for (size_t r = 0; r < chain.size(); ++r) {
     const std::string& n = seq[r] == "." || seq[r] == "?" ? auth[r] : seq[r];
@@ -985,9 +989,16 @@ inline Values extractConfidenceMetrics(const Summary& s, const std::map<std::str
            {"fraction_disordered", "fraction_disordered", 1.0}, {"has_clash", "has_clash", 1.0}}) {
     if (const auto v = scalar(src)) m.push_back({dst, *v * scale});
   }
+  auto requireSquare = [&](const std::vector<std::vector<double>>& mat, const char* what) {
+    if (mat.size() < nc) refuse(std::string("extractConfidenceMetrics: ") + what + " has fewer rows than chains");
+    for (size_t r = 0; r < nc; ++r) {
+      if (mat[r].size() < nc) refuse(std::string("extractConfidenceMetrics: ") + what + " row has fewer columns than chains");
+    }
+  };
   for (const auto& [mat, prefix, scale] : std::vector<std::tuple<const std::vector<std::vector<double>>*, const char*, double>>{
            {&s.pairPaeMin, "min_ipae", 1.0}, {&s.pairIptm, "iptm", 100.0}}) {
     if (mat->empty()) continue;
+    requireSquare(*mat, prefix);
     for (size_t i = 0; i < nc; ++i) for (size_t j = i + 1; j < nc; ++j) {
       if (inOrder[i].empty() || inOrder[j].empty()) continue;
       std::vector<double> vals;
@@ -1001,11 +1012,14 @@ inline Values extractConfidenceMetrics(const Summary& s, const std::map<std::str
   const auto at = std::find(inOrder.begin(), inOrder.end(), coi);
   if (coi.empty() || at == inOrder.end()) return m;
   const size_t c = (size_t)(at - inOrder.begin());
+  if (c >= s.chainPlddt.size() || c >= s.chainPae.size())
+    refuse("extractConfidenceMetrics: chainPlddt/chainPae shorter than chains");
   m.push_back({"plddt_coi", s.chainPlddt[c] * 100.0});
   if (c < s.chainPtm.size() && !std::isnan(s.chainPtm[c])) m.push_back({"ptm_coi", s.chainPtm[c] * 100.0});
   m.push_back({"pae_coi", s.chainPae[c]});
   // `_coi_interface_vals`: forward and reverse averaged, either where the other is absent.
-  auto interface = [&](const std::vector<std::vector<double>>& mat) {
+  auto interface = [&](const std::vector<std::vector<double>>& mat, const char* what) {
+    requireSquare(mat, what);
     std::vector<double> out;
     for (size_t j = 0; j < nc; ++j) {
       if (j == c) continue;
@@ -1020,7 +1034,7 @@ inline Values extractConfidenceMetrics(const Summary& s, const std::map<std::str
       {&s.pairPae, "ipae_coi", false, 1.0}, {&s.pairPaeMin, "min_ipae_coi", true, 1.0}, {&s.pairIptm, "iptm_coi", false, 100.0}};
   for (const auto& [mat, name, minimum, scale] : reductions) {
     if (mat->empty()) continue;
-    const std::vector<double> vals = interface(*mat);
+    const std::vector<double> vals = interface(*mat, name);
     if (vals.empty()) continue;
     double r = 0;
     if (minimum) r = *std::min_element(vals.begin(), vals.end());

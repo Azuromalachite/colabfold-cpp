@@ -65,6 +65,46 @@ int main() {
     }
   }
 
+  // 6. readRefold on ragged _atom_site loop must refuse instead of OOB column reads.
+  {
+    std::string p = "/tmp/oracle_safety_ragged_" + std::to_string(getpid()) + ".cif";
+    {
+      std::ofstream f(p);
+      f << "data_ragged\nloop_\n"
+        << "_atom_site.label_asym_id\n_atom_site.label_comp_id\n_atom_site.label_atom_id\n"
+        << "_atom_site.label_seq_id\n_atom_site.auth_seq_id\n"
+        << "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.B_iso_or_equiv\n"
+        << "A ALA CA 1 1 0.0 0.0 0.0 10.0\n"
+        << "A ALA\n";
+    }
+    bool ok = throwsRuntime([&] { (void)rfd4p::oracle::readRefold(p); });
+    std::remove(p.c_str());
+    if (!ok) {
+      std::fprintf(stderr, "FAIL case6: ragged _atom_site did not throw\n");
+      return 1;
+    }
+  }
+
+  // 7. extractConfidenceMetrics with undersized pair matrices or chain vectors must refuse instead of OOB.
+  {
+    rfd4p::oracle::Summary s;
+    s.chains = {"A", "B"};
+    s.chainPlddt = {0.9, 0.8};
+    s.chainPae = {1.0, 2.0};
+    s.pairPaeMin = {{1.0}};  // 1x1 matrix for 2 chains
+    const std::map<std::string, std::string> toIid = {{"A", "A_1"}, {"B", "B_1"}};
+    if (!throwsRuntime([&] { (void)rfd4p::oracle::extractConfidenceMetrics(s, toIid, "A_1"); })) {
+      std::fprintf(stderr, "FAIL case7a: undersized pairPaeMin did not throw\n");
+      return 1;
+    }
+    s.pairPaeMin.clear();
+    s.chainPlddt = {0.9};  // shorter than 2 chains
+    if (!throwsRuntime([&] { (void)rfd4p::oracle::extractConfidenceMetrics(s, toIid, "B_1"); })) {
+      std::fprintf(stderr, "FAIL case7b: short chainPlddt did not throw\n");
+      return 1;
+    }
+  }
+
   std::printf("PASS oracle_safety_test\n");
   return 0;
 }
