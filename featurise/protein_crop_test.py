@@ -129,10 +129,12 @@ class ProteinCropTest(unittest.TestCase):
         stale = ': retained residue does not match the structure'
         for context, message in [({}, stem), (dict(CONTEXT, extra=1), stem),
                                  (dict(residues=['ALA', 'bad', 'GLY'], indices=[0, 2]), stem + ' CCD code'),
+                                 # Both codes match. Only the strict ordering check rejects the second index.
+                                 (dict(residues=['GLY', 'ALA'], indices=[1, 0]), stem + ' indices'),
                                  *((dict(CONTEXT, indices=idx), stem + tail) for idx, tail in
                                    (([1], ''), ([-1, 4], ' indices'), ([1, 6], ' indices'),
                                     ([1, 1], ' indices'), ([4, 1], stale), ([True, 4], ' indices'),
-                                    ([1, 3], stale)))]:
+                                    ([1.5, 4], ' indices'), ([1, 3], stale)))]:
             with self.subTest(context=context):
                 _, proc = self.prepare('esmfold2', structural(context))
                 self.assertNotEqual(proc.returncode, 0)
