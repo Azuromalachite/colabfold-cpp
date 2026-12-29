@@ -161,6 +161,13 @@ inline double jsNumberOf(const std::string& text) {
   return std::strtod(t.c_str(), nullptr);
 }
 
+// A flag's value, where Number()'s "" and blanks are 0 is not what a command line means: an empty
+// --flag= is a value the caller meant to give and did not, so it is NaN here and each flag's own
+// range check refuses it by name. Job and JSON numbers keep Number() exactly, through jsNumberOf.
+inline double jsFlagNumberOf(const std::string& text) {
+  return text.find_first_not_of(" \t\n\r\v\f") == std::string::npos ? NAN : jsNumberOf(text);
+}
+
 // Math.round: halves toward +Infinity
 inline double jsRound(double v) { double c = std::ceil(v); return c - 0.5 <= v ? c : c - 1.0; }   // Math.round, as V8 rounds
 

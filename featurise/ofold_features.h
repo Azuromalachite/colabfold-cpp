@@ -1952,7 +1952,7 @@ inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = fals
   }
   double seed = 1;
   if (!args.option("seed").empty()) {
-    seed = jsNumberOf(args.option("seed"));
+    seed = jsFlagNumberOf(args.option("seed"));
     if (!jsIsInteger(seed) || seed < 0) throw std::runtime_error("--seed=" + args.option("seed") + ": want a whole number from 0");
   } else if (in.hasSeed) seed = in.seed;
   ofold::CcdSource ccd(args);
