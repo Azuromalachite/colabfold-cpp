@@ -609,9 +609,11 @@ static void checkInputFlags(const std::vector<std::string>& flags, bool batch = 
   std::map<std::string, std::string> seen;
   for (auto& a : flags) {
     const std::string n = flagName(a);
-    // These also reach the featuriser. A line override must not hide a duplicate on the command.
+    // These also reach the featuriser. A line override must not hide a duplicate or conflict on the command.
     if (batch && (n == "affinity" || n == "seed" || n == "seeds") && !seen.emplace(n, a).second)
       throw std::runtime_error("--" + n + " is given twice");
+    if (batch && ((n == "seed" && seen.count("seeds")) || (n == "seeds" && seen.count("seed"))))
+      throw std::runtime_error("Pass either --seed or --seeds, not both");
     if (!inputFlags().count(n)) continue;
     const bool isSwitch = n == "search" || n == "search-templates" || n == "no-span-chains" || n == "physical-guidance";
     const bool bare = a == "--" + n;
@@ -903,7 +905,12 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       if (run.model.find("multimer") != std::string::npos)
         throw std::runtime_error(where + ": --use-dropout is supported only for AF2 monomers");
     }
-    for (auto& f : command) if (!lineFlags.count(flagName(f))) l.feat.push_back(f);
+    const bool lineSetsSeed = p.port == "af3" && (lineFlags.count("seed") || lineFlags.count("seeds"));
+    for (auto& f : command) {
+      const std::string n = flagName(f);
+      if (lineFlags.count(n) || (lineSetsSeed && (n == "seed" || n == "seeds"))) continue;
+      l.feat.push_back(f);
+    }
     // --affinity and per-job embedding flags on the command reach every line that does not override them
     if (!run.args.option("affinity").empty() && !lineFlags.count("affinity"))
       l.job.push_back("--affinity=" + run.args.option("affinity"));
@@ -1072,9 +1079,11 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
 
 // Check the caller's flags before AF2 adds its --defaults input limits.
 static void prepareServeDir(const Run& run, const PortSpec& p) {
-  for (auto& f : run.list)
-    if (inputFlags().count(flagName(f)))
-      throw std::runtime_error("--serve takes no input (--" + flagName(f) + "): hand it jobs with cf-" + p.port + " --server=<dir> --job=...");
+  for (auto& f : run.list) {
+    const std::string n = flagName(f);
+    if (inputFlags().count(n) || (p.port == "bioemu2" && BIOEMU2_INPUT.count(n)))
+      throw std::runtime_error("--serve takes no input (--" + n + "): hand it jobs with cf-" + p.port + " --server=<dir> --job=...");
+  }
   // (a server forgets its own --frames at each job, as it must: every job's frames in one folder would write over each
   // other - so it is refused here rather than ignored)
   if (!run.args.option("frames").empty())
@@ -1177,13 +1186,19 @@ static int serverClient(Run& run, const PortSpec& p) {
   if (p.port == "af2" && run.args.has("use-dropout") && model.find("multimer") != std::string::npos)
     throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   // the featuriser's flags for the server's model, as the server wrote them (an older cf-af3's: AlphaFold 3's own)
+  const bool clientSetsSeed = std::any_of(run.list.begin(), run.list.end(), [&](const std::string& f) {
+    const std::string fn = flagName(f);
+    return fn == "seed" || (p.port == "af3" && fn == "seeds");
+  });
   std::vector<std::string> extra;
   if (fetch::exists(dir + "/featurise")) {
     std::istringstream in(readFile(dir + "/featurise"));
     for (std::string l; std::getline(in, l);) {
       if (l.empty()) continue;
-      // a server setting the client names itself is the client's: AF2's featuriser refuses a second --seed under dropout
+      // a server setting the client names itself is the client's: AF2's featuriser refuses a second --seed under dropout,
+      // and AF3's --seed / --seeds override each other
       const std::string n = flagName(l);
+      if ((n == "seed" || (p.port == "af3" && n == "seeds")) && clientSetsSeed) continue;
       if (AF2_FEATURE_DEFAULTS.count(n) &&
           std::any_of(run.list.begin(), run.list.end(), [&](const std::string& f) { return flagName(f) == n; }))
         continue;

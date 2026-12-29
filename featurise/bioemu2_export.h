@@ -859,13 +859,13 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   std::string contactsPath = args.option("contacts");
   if (!contactsPath.empty()) contacts = bioemu2::parseContacts(parseJson(readFile(contactsPath)));
   // the page's Max MSA, when it overrides BioEmu2's own 4092 rows (shared/bioemu2/featurise.js `maxMsa`)
-  int maxMsa = bioemu2::MAX_SEQS;
-  if (!args.option("max-msa").empty()) {
-    double asked = lf::jsNumberOf(args.option("max-msa"));
-    if (!std::isfinite(asked) || !(asked >= 1) || asked > INT32_MAX || asked != std::floor(asked))
-      throw std::runtime_error("BioEmu2 Max MSA " + args.option("max-msa") + ": want a whole number of rows");
-    maxMsa = (int)asked;
-  }
+  if (args.has("max-msa"))
+    throw std::runtime_error("BioEmu2 Max MSA : want a whole number of rows");
+  const std::string rawMaxMsa = args.option("max-msa", std::to_string(bioemu2::MAX_SEQS));
+  const double asked = lf::jsFlagNumberOf(rawMaxMsa);
+  if (!std::isfinite(asked) || !(asked >= 1) || asked > INT32_MAX || asked != std::floor(asked))
+    throw std::runtime_error("BioEmu2 Max MSA " + rawMaxMsa + ": want a whole number of rows");
+  const int maxMsa = (int)asked;
   bioemu2::Features F = bioemu2::featurise(job, ccd, mode, contactsPath.empty() ? nullptr : &contacts, smiles, maxMsa);
   const int T = F.tokens, N = F.atomsPadded;
   const auto numbering = readResidueNumbering(args);
