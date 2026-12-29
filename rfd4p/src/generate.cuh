@@ -20,11 +20,13 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <string>
 #include <map>
+#include <string>
+#include <vector>
 
 namespace rfd4p {
 
@@ -110,40 +112,85 @@ inline GenOut postprocess(int n, int nTypes, const std::vector<float>& logits,
           ? (int)(allowed.size() / (size_t)allowedStride)
           : 0;
   const int maxTokenType = std::max(0, std::min(nTokenTypes, tableTokenTypes) - 1);
+  const size_t allowedSize = allowed.size();
+  const size_t logitsSize = logits.size();
+  const size_t legalSize = legal.size();
+  const int* allowedPtr = allowed.data();
+  const float* logitsPtr = logits.data();
+  const int* legalPtr = legal.data();
+  const int* cgPtr = coordGroup.data();
+  const float* presPtr = presence.data();
+  const float* cfPtr = coorsFlat.data();
+  const float* caPtr = caNm.data();
+  float* outCoorsPtr = out.coors.data();
+  uint8_t* outMaskPtr = out.atomMask.data();
   for (int i = 0; i < n; ++i) {
+    const size_t i3 = (size_t)i * 3;
+    const size_t i37 = (size_t)i * 37;
+    const size_t i111 = (size_t)i * 111;
     if (emit[i] == 0.f) {
       // Not emitted: no residue, but a padded token still carries the sampled CA in slot 1.
       if (pad[i] != 0.f) {
-        out.atomMask[(size_t)i * 37 + 1] = 1;
-        for (int k = 0; k < 3; ++k) out.coors[(size_t)i * 111 + 3 + k] = caNm[i * 3 + k] * 10.f;
+        outMaskPtr[i37 + 1] = 1;
+        outCoorsPtr[i111 + 3] = caPtr[i3] * 10.f;
+        outCoorsPtr[i111 + 4] = caPtr[i3 + 1] * 10.f;
+        outCoorsPtr[i111 + 5] = caPtr[i3 + 2] * 10.f;
       }
       continue;
     }
-    const int tt = std::max(0, std::min(maxTokenType, tokenType[i]));
-    int best = 0;
-    float bestV = -3.4028234663852886e38f;
-    for (int r = 0; r < nTypes; ++r) {
-      const size_t aIdx = (size_t)tt * (size_t)allowedStride + (size_t)r;
-      const size_t lIdx = (size_t)i * (size_t)nTypes + (size_t)r;
-      const float v = (tt < tableTokenTypes && r < allowedStride && aIdx < allowed.size() &&
-                       lIdx < logits.size() && allowed[aIdx])
-                          ? logits[lIdx]
-                          : -3.4028234663852886e38f;
-      if (v > bestV) { bestV = v; best = r; }
+    int rt = seq[i];
+    if (rt == 0) {
+      const int tt = std::max(0, std::min(maxTokenType, tokenType[i]));
+      int best = 0;
+      float bestV = -3.4028234663852886e38f;
+      if (tt < tableTokenTypes && allowedStride > 0 && nTypes > 0) {
+        const size_t aBase = (size_t)tt * (size_t)allowedStride;
+        const size_t lBase = (size_t)i * (size_t)nTypes;
+        if (aBase < allowedSize && lBase < logitsSize) {
+          const size_t rMax = std::min<size_t>(
+              std::min<size_t>((size_t)nTypes, (size_t)allowedStride),
+              std::min<size_t>(allowedSize - aBase, logitsSize - lBase));
+          const int* aRow = allowedPtr + aBase;
+          const float* lRow = logitsPtr + lBase;
+          for (size_t r = 0; r < rMax; ++r) {
+            if (aRow[r]) {
+              const float v = lRow[r];
+              if (v > bestV) { bestV = v; best = (int)r; }
+            }
+          }
+        }
+      }
+      rt = best;    // 0 is `<M>`
     }
-    const int rt = seq[i] != 0 ? seq[i] : best;    // 0 is `<M>`
     out.residueType[i] = rt;
-    for (int a = 0; a < 37; ++a) {
-      const bool required = coordGroup[(size_t)i * 37 + a] >= 0;
-      const bool present = presence[(size_t)i * 37 + a] > 0.f || a == 1 || required;
-      const size_t legIdx = rt >= 0 ? (size_t)rt * 37 + (size_t)a : legal.size();
-      if (!(legIdx < legal.size() && legal[legIdx] && present)) continue;
-      out.atomMask[(size_t)i * 37 + a] = 1;
-      for (int k = 0; k < 3; ++k) {
-        const float v = a == 1 ? caNm[i * 3 + k]
-                               : (absCoors ? coorsFlat[(size_t)i * 111 + a * 3 + k]
-                                           : coorsFlat[(size_t)i * 111 + a * 3 + k] + caNm[i * 3 + k]);
-        out.coors[(size_t)i * 111 + a * 3 + k] = v * 10.f;
+    if (rt < 0) continue;
+    const size_t legBase = (size_t)rt * 37;
+    if (legBase >= legalSize) continue;
+    const int aMax = (int)std::min<size_t>(37u, legalSize - legBase);
+    const int* legRow = legalPtr + legBase;
+    const int* cgRow = cgPtr + i37;
+    const float* presRow = presPtr + i37;
+    const float* cfRow = cfPtr + i111;
+    uint8_t* maskRow = outMaskPtr + i37;
+    float* outRow = outCoorsPtr + i111;
+    const float ca0 = caPtr[i3], ca1 = caPtr[i3 + 1], ca2 = caPtr[i3 + 2];
+    for (int a = 0; a < aMax; ++a) {
+      if (!legRow[a]) continue;
+      if (!(a == 1 || presRow[a] > 0.f || cgRow[a] >= 0)) continue;
+      maskRow[a] = 1;
+      const size_t a3 = (size_t)a * 3;
+      if (a == 1) {
+        outRow[a3] = ca0 * 10.f;
+        outRow[a3 + 1] = ca1 * 10.f;
+        outRow[a3 + 2] = ca2 * 10.f;
+      } else if (absCoors) {
+        outRow[a3] = cfRow[a3] * 10.f;
+        outRow[a3 + 1] = cfRow[a3 + 1] * 10.f;
+        outRow[a3 + 2] = cfRow[a3 + 2] * 10.f;
+      } else {
+        outRow[a3] = (cfRow[a3] + ca0) * 10.f;
+        outRow[a3 + 1] = (cfRow[a3 + 1] + ca1) * 10.f;
+        outRow[a3 + 2] = (cfRow[a3 + 2] + ca2) * 10.f;
       }
     }
   }
@@ -169,11 +216,31 @@ struct OutTables {
 
 /** `packString`'s inverse: `words` little-endian ints back to the string, stopping at a zero. */
 inline std::string unpackString(const int* w, int words) {
+  if (words <= 0) return std::string();
+  if (words <= 8) {
+    char buf[32];
+    size_t len = 0;
+    for (int wi = 0; wi < words; ++wi) {
+      uint32_t u = (uint32_t)w[wi];
+      for (int b = 0; b < 4; ++b) {
+        const char c = (char)(u & 0xffu);
+        if (!c) return std::string(buf, len);
+        buf[len++] = c;
+        u >>= 8;
+      }
+    }
+    return std::string(buf, len);
+  }
   std::string out;
-  for (int k = 0; k < words * 4; ++k) {
-    const char c = (char)(((uint32_t)w[k / 4] >> (8 * (k % 4))) & 0xffu);
-    if (!c) break;
-    out += c;
+  out.reserve((size_t)words * 4);
+  for (int wi = 0; wi < words; ++wi) {
+    uint32_t u = (uint32_t)w[wi];
+    for (int b = 0; b < 4; ++b) {
+      const char c = (char)(u & 0xffu);
+      if (!c) return out;
+      out += c;
+      u >>= 8;
+    }
   }
   return out;
 }
@@ -186,14 +253,95 @@ inline double unpackDouble(const int* w) {
 
 namespace gen_detail {
 
-inline bool eqPacked4(int w, const char* s, size_t len) noexcept {
-  if (len > 4) return false;
-  const uint32_t u = (uint32_t)w;
+struct Packed4Query {
+  uint32_t target = 0;
+  uint32_t mask = 0;
+  bool valid = false;
+};
+
+inline Packed4Query makePacked4Query(const char* s, size_t len) noexcept {
+  Packed4Query q;
+  if (len > 4) return q;
+  uint32_t t = 0;
   for (size_t k = 0; k < len; ++k) {
-    const unsigned char c = (unsigned char)((u >> (8 * k)) & 0xffu);
-    if (c == 0 || (char)c != s[k]) return false;
+    const unsigned char c = (unsigned char)s[k];
+    if (c == 0) return q;
+    t |= (uint32_t)c << (8u * k);
   }
-  return len == 4 || ((u >> (8 * len)) & 0xffu) == 0;
+  q.target = t;
+  q.mask = (len >= 3) ? 0xffffffffu : ((1u << (8u * (len + 1u))) - 1u);
+  q.valid = true;
+  return q;
+}
+
+inline bool eqPacked4(int w, const char* s, size_t len) noexcept {
+  const Packed4Query q = makePacked4Query(s, len);
+  return q.valid && (((uint32_t)w & q.mask) == q.target);
+}
+
+// 1-to-1 non-zero key for strings of length <= 7 (including embedded NULs); 0 for length > 7.
+inline uint64_t packShortKey(const std::string& s) noexcept {
+  const size_t n = s.size();
+  if (n > 7) return 0;
+  uint64_t k = (uint64_t)(n + 1u) << 56;
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+  for (size_t i = 0; i < n; ++i) k |= (uint64_t)p[i] << (8u * i);
+  return k;
+}
+
+inline uint32_t hashKeyedString(const std::string& s, uint64_t packed) noexcept {
+  if (packed != 0) {
+    uint64_t x = packed;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+  }
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < s.size(); ++i) {
+    h ^= p[i];
+    h *= 16777619u;
+  }
+  h ^= h >> 16;
+  return h;
+}
+
+// Bit-exact unrolled 3-argument V8 Math.hypot (identical IEEE-754 ops to lf::jsmath::hypot({a,b,c})).
+inline double hypot3Exact(double a, double b, double c) noexcept {
+  const double ax = std::fabs(a);
+  const double ay = std::fabs(b);
+  const double az = std::fabs(c);
+  double max = 0.0;
+  bool nan = false;
+  if (std::isnan(a)) nan = true;
+  else if (ax > max) max = ax;
+  if (std::isnan(b)) nan = true;
+  else if (ay > max) max = ay;
+  if (std::isnan(c)) nan = true;
+  else if (az > max) max = az;
+  if (max == INFINITY) return INFINITY;
+  if (nan) return NAN;
+  if (max == 0.0) return 0.0;
+  const double n0 = ax / max;
+  const double sum0 = n0 * n0;
+  const double n1 = ay / max;
+  const double summand1 = n1 * n1;
+  const double sum1 = sum0 + summand1;
+  const double comp1 = (sum1 - sum0) - summand1;
+  const double n2 = az / max;
+  const double summand2 = n2 * n2 - comp1;
+  const double sum2 = sum1 + summand2;
+  return std::sqrt(sum2) * max;
+}
+
+// Strict order-preserving bijection with chainFromCode(code) over all 2^32 int values.
+inline uint16_t canonicalChainKey(int code) noexcept {
+  const uint32_t b0 = (uint32_t)code & 0xffu;
+  const uint32_t b1 = ((uint32_t)code >> 8) & 0xffu;
+  const uint32_t c0 = b0 != 0u ? b0 : b1;
+  const uint32_t c1 = b0 != 0u ? b1 : 0u;
+  return (uint16_t)((c0 << 8) | c1);
 }
 
 inline const char* inferElementNoRes(const std::string& atomName) noexcept {
@@ -399,39 +547,180 @@ inline bool matchInsertedAtoms(const std::vector<std::string>& srcName,
                                const std::vector<std::array<double, 3>>& tgtPos,
                                std::vector<int>& outIdx) {
   const size_t nSrc = srcName.size(), nTgt = tgtName.size();
-  outIdx.assign(nSrc, -1);
-  std::map<std::string, int> byName;
-  // The LAST target of a name, as the reference's `Map.set` keeps.
-  for (size_t t = 0; t < nTgt; ++t) byName[tgtName[t]] = (int)t;
-  std::vector<uint8_t> used(nTgt, 0);
-  std::vector<int> unmatchedSrc;
-  for (size_t s = 0; s < nSrc; ++s) {
-    auto it = byName.find(srcName[s]);
-    if (it != byName.end() && !used[it->second]) { outIdx[s] = it->second; used[it->second] = 1; }
-    else unmatchedSrc.push_back((int)s);
+  if (nSrc == 0) {
+    outIdx.clear();
+    return true;
   }
-  if (unmatchedSrc.empty()) return true;
-  std::vector<int> unmatchedTgt;
-  for (size_t t = 0; t < nTgt; ++t) if (!used[t]) unmatchedTgt.push_back((int)t);
-  if (unmatchedSrc.size() > unmatchedTgt.size()) return false;
-  std::vector<double> dist(unmatchedSrc.size() * unmatchedTgt.size());
-  for (size_t r = 0; r < unmatchedSrc.size(); ++r) {
-    for (size_t c = 0; c < unmatchedTgt.size(); ++c) {
-      const int s = unmatchedSrc[r], tt = unmatchedTgt[c];
-      if (srcElem[s] != tgtElem[tt]) {
-        dist[r * unmatchedTgt.size() + c] = std::numeric_limits<double>::infinity();
+  outIdx.assign(nSrc, -1);
+  if (nTgt == 0) return false;
+
+  uint8_t usedStack[64];
+  std::vector<uint8_t> usedHeap;
+  uint8_t* used = usedStack;
+  if (nTgt <= 64) {
+    std::memset(usedStack, 0, nTgt);
+  } else {
+    usedHeap.assign(nTgt, 0);
+    used = usedHeap.data();
+  }
+
+  int unmatchedSrcStack[64];
+  std::vector<int> unmatchedSrcHeap;
+  int* unmatchedSrc = unmatchedSrcStack;
+  size_t nUnSrc = 0;
+  if (nSrc > 64) {
+    unmatchedSrcHeap.resize(nSrc);
+    unmatchedSrc = unmatchedSrcHeap.data();
+  }
+
+  if (nTgt <= 12) {
+    // Reverse linear scan finds the LAST target of a name, matching `Map.set`.
+    uint64_t tgtKeys[12];
+    for (size_t t = 0; t < nTgt; ++t) tgtKeys[t] = gen_detail::packShortKey(tgtName[t]);
+    for (size_t s = 0; s < nSrc; ++s) {
+      const std::string& sn = srcName[s];
+      const uint64_t sk = gen_detail::packShortKey(sn);
+      int found = -1;
+      if (sk != 0) {
+        for (size_t t = nTgt; t-- > 0;) {
+          if (tgtKeys[t] == sk) { found = (int)t; break; }
+        }
       } else {
-        // `Math.hypot`, V8's own (jsmath), as the reference measures it.
-        dist[r * unmatchedTgt.size() + c] =
-            lf::jsmath::hypot({srcPos[s][0] - tgtPos[tt][0], srcPos[s][1] - tgtPos[tt][1],
-                               srcPos[s][2] - tgtPos[tt][2]});
+        for (size_t t = nTgt; t-- > 0;) {
+          if (tgtKeys[t] == 0 && tgtName[t] == sn) { found = (int)t; break; }
+        }
+      }
+      if (found >= 0 && !used[found]) {
+        outIdx[s] = found;
+        used[found] = 1;
+      } else {
+        unmatchedSrc[nUnSrc++] = (int)s;
+      }
+    }
+  } else {
+    // Flat open-addressing map keeping the LAST target of each name (zero RB-tree allocations).
+    struct NameSlot {
+      uint64_t packed;
+      uint32_t hash;
+      int idx;
+    };
+    size_t cap = 32;
+    while (cap < nTgt * 2) cap <<= 1;
+    const size_t mask = cap - 1;
+    NameSlot stackTbl[128];
+    std::vector<NameSlot> heapTbl;
+    NameSlot* tbl = stackTbl;
+    if (cap <= 128) {
+      for (size_t i = 0; i < cap; ++i) stackTbl[i].idx = -1;
+    } else {
+      heapTbl.resize(cap);
+      for (size_t i = 0; i < cap; ++i) heapTbl[i].idx = -1;
+      tbl = heapTbl.data();
+    }
+    for (size_t t = 0; t < nTgt; ++t) {
+      const std::string& tn = tgtName[t];
+      const uint64_t pk = gen_detail::packShortKey(tn);
+      const uint32_t h = gen_detail::hashKeyedString(tn, pk);
+      size_t pos = (size_t)h & mask;
+      for (;;) {
+        NameSlot& sl = tbl[pos];
+        if (sl.idx < 0) {
+          sl.packed = pk;
+          sl.hash = h;
+          sl.idx = (int)t;
+          break;
+        }
+        if ((pk != 0 && sl.packed == pk) ||
+            (pk == 0 && sl.packed == 0 && sl.hash == h && tgtName[sl.idx] == tn)) {
+          sl.idx = (int)t;
+          break;
+        }
+        pos = (pos + 1) & mask;
+      }
+    }
+    for (size_t s = 0; s < nSrc; ++s) {
+      const std::string& sn = srcName[s];
+      const uint64_t pk = gen_detail::packShortKey(sn);
+      const uint32_t h = gen_detail::hashKeyedString(sn, pk);
+      size_t pos = (size_t)h & mask;
+      int found = -1;
+      for (;;) {
+        const NameSlot& sl = tbl[pos];
+        if (sl.idx < 0) break;
+        if ((pk != 0 && sl.packed == pk) ||
+            (pk == 0 && sl.packed == 0 && sl.hash == h && tgtName[sl.idx] == sn)) {
+          found = sl.idx;
+          break;
+        }
+        pos = (pos + 1) & mask;
+      }
+      if (found >= 0 && !used[found]) {
+        outIdx[s] = found;
+        used[found] = 1;
+      } else {
+        unmatchedSrc[nUnSrc++] = (int)s;
       }
     }
   }
-  const assign::Assignment a =
-      assign::minimize(dist, (int)unmatchedSrc.size(), (int)unmatchedTgt.size());
+
+  if (nUnSrc == 0) return true;
+  int unmatchedTgtStack[64];
+  std::vector<int> unmatchedTgtHeap;
+  int* unmatchedTgt = unmatchedTgtStack;
+  size_t nUnTgt = 0;
+  if (nTgt > 64) {
+    unmatchedTgtHeap.resize(nTgt);
+    unmatchedTgt = unmatchedTgtHeap.data();
+  }
+  for (size_t t = 0; t < nTgt; ++t) {
+    if (!used[t]) unmatchedTgt[nUnTgt++] = (int)t;
+  }
+  if (nUnSrc > nUnTgt) return false;
+
+  uint64_t tgtElemKeysStack[64];
+  std::vector<uint64_t> tgtElemKeysHeap;
+  uint64_t* tgtElemKeys = tgtElemKeysStack;
+  if (nUnTgt > 64) {
+    tgtElemKeysHeap.resize(nUnTgt);
+    tgtElemKeys = tgtElemKeysHeap.data();
+  }
+  for (size_t c = 0; c < nUnTgt; ++c) {
+    tgtElemKeys[c] = gen_detail::packShortKey(tgtElem[unmatchedTgt[c]]);
+  }
+
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> dist(nUnSrc * nUnTgt);
+  for (size_t r = 0; r < nUnSrc; ++r) {
+    const int s = unmatchedSrc[r];
+    const std::string& se = srcElem[s];
+    const uint64_t sek = gen_detail::packShortKey(se);
+    const double sx = srcPos[s][0], sy = srcPos[s][1], sz = srcPos[s][2];
+    double* row = dist.data() + r * nUnTgt;
+    if (sek != 0) {
+      for (size_t c = 0; c < nUnTgt; ++c) {
+        if (tgtElemKeys[c] != sek) {
+          row[c] = inf;
+        } else {
+          const int tt = unmatchedTgt[c];
+          row[c] = gen_detail::hypot3Exact(sx - tgtPos[tt][0], sy - tgtPos[tt][1],
+                                           sz - tgtPos[tt][2]);
+        }
+      }
+    } else {
+      for (size_t c = 0; c < nUnTgt; ++c) {
+        const int tt = unmatchedTgt[c];
+        if (tgtElemKeys[c] != 0 || se != tgtElem[tt]) {
+          row[c] = inf;
+        } else {
+          row[c] = gen_detail::hypot3Exact(sx - tgtPos[tt][0], sy - tgtPos[tt][1],
+                                           sz - tgtPos[tt][2]);
+        }
+      }
+    }
+  }
+  const assign::Assignment a = assign::minimize(dist, (int)nUnSrc, (int)nUnTgt);
   for (size_t k = 0; k < a.row.size(); ++k) {
-    const size_t cell = (size_t)a.row[k] * unmatchedTgt.size() + a.col[k];
+    const size_t cell = (size_t)a.row[k] * nUnTgt + (size_t)a.col[k];
     if (!std::isfinite(dist[cell])) return false;
     outIdx[unmatchedSrc[a.row[k]]] = unmatchedTgt[a.col[k]];
   }
@@ -488,39 +777,115 @@ inline Insertion predictedInsertionMapping(int n, const float* logits, const int
                                            const std::vector<uint8_t>& emitted,
                                            const std::vector<int>& chain) {
   Insertion out;
-  if (!logits || !condIndex) return out;
+  if (!logits || !condIndex || n <= 0) return out;
+  const size_t chainSize = chain.size();
+  const bool checkEmitted = !emitted.empty();
   std::vector<int> unidx, idx;
+  std::vector<uint16_t> unidxKey, idxKey;
+  unidx.reserve((size_t)std::min(n, 64));
+  idx.reserve((size_t)n);
+  uint16_t firstUnidxKey = 0;
+  bool singleChain = true;
   for (int tk = 0; tk < n; ++tk) {
-    const bool indexed = !tokenIsUnindexed(condIndex, tk);
-    if (!indexed) unidx.push_back(tk);
-    else if (emitted.empty() || emitted[tk]) idx.push_back(tk);
+    const uint16_t ck = (size_t)tk < chainSize ? gen_detail::canonicalChainKey(chain[tk]) : 0u;
+    if (tokenIsUnindexed(condIndex, tk)) {
+      if (unidx.empty()) firstUnidxKey = ck;
+      else if (ck != firstUnidxKey) singleChain = false;
+      unidx.push_back(tk);
+      unidxKey.push_back(ck);
+    } else if (!checkEmitted || emitted[tk]) {
+      idx.push_back(tk);
+      idxKey.push_back(ck);
+    }
   }
   if (unidx.empty() || idx.empty()) return out;
+  const size_t nUnidx = unidx.size();
   out.source = unidx;
-  out.target.assign(unidx.size(), -1);
+  out.target.assign(nUnidx, -1);
+
   // 🔴 ONE ASSIGNMENT PER CHAIN, as upstream solves it: an unindexed token maps onto a distinct
   // generated token of its OWN chain, never across chains - chains in sorted order, and one
   // with no generated token left unmapped.
-  auto chainOf = [&](int tk) {
-    return tk < (int)chain.size() ? chainFromCode(chain[tk]) : std::string();
-  };
-  std::vector<std::string> chains;
-  for (int tk : unidx) chains.push_back(chainOf(tk));
-  std::sort(chains.begin(), chains.end());
-  chains.erase(std::unique(chains.begin(), chains.end()), chains.end());
-  for (const std::string& c : chains) {
-    std::vector<int> rows, cols;   // rows index `unidx`, cols are tokens
-    for (size_t r = 0; r < unidx.size(); ++r) if (chainOf(unidx[r]) == c) rows.push_back((int)r);
-    for (int tk : idx) if (chainOf(tk) == c) cols.push_back(tk);
-    if (cols.empty()) continue;
-    std::vector<double> score(rows.size() * cols.size());
-    for (size_t r = 0; r < rows.size(); ++r) {
-      for (size_t k = 0; k < cols.size(); ++k) {
-        score[r * cols.size() + k] = (double)logits[(size_t)unidx[rows[r]] * n + cols[k]];
-      }
+  if (singleChain) {
+    std::vector<int> cols;
+    cols.reserve(idx.size());
+    for (size_t j = 0; j < idx.size(); ++j) {
+      if (idxKey[j] == firstUnidxKey) cols.push_back(idx[j]);
     }
-    const assign::Assignment a = assign::maximize(score, (int)rows.size(), (int)cols.size());
-    for (size_t k = 0; k < a.row.size(); ++k) out.target[rows[a.row[k]]] = cols[a.col[k]];
+    if (cols.empty()) return out;
+    const size_t nCols = cols.size();
+    std::vector<double> score(nUnidx * nCols);
+    for (size_t r = 0; r < nUnidx; ++r) {
+      const float* rowLogits = logits + (size_t)unidx[r] * (size_t)n;
+      double* sRow = score.data() + r * nCols;
+      for (size_t k = 0; k < nCols; ++k) sRow[k] = (double)rowLogits[cols[k]];
+    }
+    const assign::Assignment a = assign::maximize(score, (int)nUnidx, (int)nCols);
+    for (size_t k = 0; k < a.row.size(); ++k) out.target[a.row[k]] = cols[a.col[k]];
+    return out;
+  }
+
+  std::vector<uint16_t> uniqChains = unidxKey;
+  std::sort(uniqChains.begin(), uniqChains.end());
+  uniqChains.erase(std::unique(uniqChains.begin(), uniqChains.end()), uniqChains.end());
+  const size_t nChains = uniqChains.size();
+  auto findBucket = [&](uint16_t ck) -> size_t {
+    if (nChains <= 8) {
+      for (size_t b = 0; b < nChains; ++b) if (uniqChains[b] == ck) return b;
+      return nChains;
+    }
+    auto it = std::lower_bound(uniqChains.begin(), uniqChains.end(), ck);
+    return (it != uniqChains.end() && *it == ck) ? (size_t)(it - uniqChains.begin()) : nChains;
+  };
+
+  std::vector<size_t> rowCount(nChains, 0), colCount(nChains, 0);
+  std::vector<size_t> unidxBucket(nUnidx);
+  for (size_t r = 0; r < nUnidx; ++r) {
+    const size_t b = findBucket(unidxKey[r]);
+    unidxBucket[r] = b;
+    ++rowCount[b];
+  }
+  const size_t nIdx = idx.size();
+  std::vector<size_t> idxBucket(nIdx);
+  size_t totalCols = 0;
+  for (size_t j = 0; j < nIdx; ++j) {
+    const size_t b = findBucket(idxKey[j]);
+    idxBucket[j] = b;
+    if (b < nChains) {
+      ++colCount[b];
+      ++totalCols;
+    }
+  }
+  if (totalCols == 0) return out;
+
+  std::vector<size_t> rowOff(nChains + 1, 0), colOff(nChains + 1, 0);
+  for (size_t b = 0; b < nChains; ++b) {
+    rowOff[b + 1] = rowOff[b] + rowCount[b];
+    colOff[b + 1] = colOff[b] + colCount[b];
+  }
+  std::vector<int> allRows(nUnidx), allCols(totalCols);
+  std::vector<size_t> rowCur = rowOff, colCur = colOff;
+  for (size_t r = 0; r < nUnidx; ++r) allRows[rowCur[unidxBucket[r]]++] = (int)r;
+  for (size_t j = 0; j < nIdx; ++j) {
+    const size_t b = idxBucket[j];
+    if (b < nChains) allCols[colCur[b]++] = idx[j];
+  }
+
+  std::vector<double> score;
+  for (size_t b = 0; b < nChains; ++b) {
+    const size_t r0 = rowOff[b], nRows = rowCount[b];
+    const size_t c0 = colOff[b], nCols = colCount[b];
+    if (nCols == 0) continue;
+    score.resize(nRows * nCols);
+    const int* rowsPtr = allRows.data() + r0;
+    const int* colsPtr = allCols.data() + c0;
+    for (size_t r = 0; r < nRows; ++r) {
+      const float* rowLogits = logits + (size_t)unidx[rowsPtr[r]] * (size_t)n;
+      double* sRow = score.data() + r * nCols;
+      for (size_t k = 0; k < nCols; ++k) sRow[k] = (double)rowLogits[colsPtr[k]];
+    }
+    const assign::Assignment a = assign::maximize(score, (int)nRows, (int)nCols);
+    for (size_t k = 0; k < a.row.size(); ++k) out.target[rowsPtr[a.row[k]]] = colsPtr[a.col[k]];
   }
   return out;
 }
@@ -547,47 +912,63 @@ inline void applyInsertion(const GenOut& g, int n, const Insertion& ins, const O
     if (allMatched) *allMatched = false;
     return;
   }
+  if (dryRun && !allMatched) return;
   const OutTables& in = naming.in;
+  const bool inPresent = in.present();
   auto finite3 = [](const float* p, size_t at) {
     return p && std::isfinite(p[at * 3]) && std::isfinite(p[at * 3 + 1]) && std::isfinite(p[at * 3 + 2]);
   };
   // An input atom of token `tk` by NAME, as the page's `inByName` finds it: its slot in the
   // token's own layout, or -1.
-  auto inputSlot = [&](int tk, const std::string& name) {
-    if (!in.present() || name == "UNK" || name == "OXT" || name == "OP3") return -1;
+  auto inputSlot = [&](int tk, const char* name, size_t nameLen) {
+    if (!inPresent) return -1;
+    if (nameLen == 3 &&
+        ((name[0] == 'U' && name[1] == 'N' && name[2] == 'K') ||
+         (name[0] == 'O' && name[1] == 'X' && name[2] == 'T') ||
+         (name[0] == 'O' && name[1] == 'P' && name[2] == '3'))) {
+      return -1;
+    }
+    const gen_detail::Packed4Query pq = gen_detail::makePacked4Query(name, nameLen);
+    if (!pq.valid) return -1;
     const int* row = &in.inName[(size_t)tk * 37];
     for (int s = 0; s < 37; ++s) {
-      if (row[s] && gen_detail::eqPacked4(row[s], name.data(), name.size())) return s;
+      const uint32_t w = (uint32_t)row[s];
+      if (w && (w & pq.mask) == pq.target) return s;
     }
     return -1;
   };
+  std::vector<std::string> sn, se, tn, te;
+  std::vector<std::array<double, 3>> sp, tp;
+  std::vector<int> sSlot, tSlot, matched;
+  sn.reserve(37); se.reserve(37); sp.reserve(37); sSlot.reserve(37);
+  tn.reserve(37); te.reserve(37); tp.reserve(37); tSlot.reserve(37);
+  matched.reserve(37);
   for (size_t k = 0; k < ins.source.size(); ++k) {
     const int u = ins.source[k], tgt = ins.target[k];
     if (tgt < 0) continue;
-    std::vector<std::string> sn, se, tn, te;
-    std::vector<std::array<double, 3>> sp, tp;
-    std::vector<int> sSlot, tSlot;
+    sn.clear(); se.clear(); sp.clear(); sSlot.clear();
+    tn.clear(); te.clear(); tp.clear(); tSlot.clear();
     // 🔴 THE SOURCE IS THE MOTIF AS THE INPUT HAD IT - its own atoms, names and elements, where
     // this took the GLOBAL atom37 slot name for every residue and the first letter as the
     // element. For a protein motif the two agree; for a nucleotide C1' was matched as `CA`.
     for (int s = 0; s < 37; ++s) {
       const size_t at = (size_t)u * 37 + s;
       std::string nm, el;
-      if (in.present()) {
+      if (inPresent) {
         if (!in.inName[at]) continue;
         nm = unpackString(&in.inName[at], 1);
-        el = in.inElem[at] ? unpackString(&in.inElem[at], 1) : std::string();
-        if (el.empty()) el = inferElement(nm);
+        if (in.inElem[at]) el = unpackString(&in.inElem[at], 1);
+        if (el.empty()) el = gen_detail::inferElementNoRes(nm);
       } else {
         if (!g.atomMask[at] && !finite3(condCoord, at)) continue;
         nm = tokenAtomName(resType ? resType[u] : -1, s);
-        el = inferElement(nm);
+        el = gen_detail::inferElementNoRes(nm);
       }
       // 🔴 `OXT` AND `OP3` ARE DROPPED FROM THE SOURCE, as the reference drops them: a leaving
       // atom has no counterpart in a generated residue and would make every match fail.
       if (nm.empty() || nm == "OXT" || nm == "OP3") continue;
-      sn.push_back(nm);
-      se.push_back(el);
+      sn.push_back(std::move(nm));
+      se.push_back(std::move(el));
       std::array<double, 3> pos{0, 0, 0};
       const float* src = finite3(coords, at) ? coords : finite3(condCoord, at) ? condCoord : nullptr;
       if (src) for (int c = 0; c < 3; ++c) pos[c] = (double)src[at * 3 + c];
@@ -600,26 +981,28 @@ inline void applyInsertion(const GenOut& g, int n, const Insertion& ins, const O
       for (const int s : tables::TOKEN_ATOM_ORDER()[rt]) {
         const size_t at = (size_t)tgt * 37 + s;
         if (!g.atomMask[at]) continue;
-        const std::string nm = tokenAtomName(rt, s);
-        if (nm.empty()) continue;
-        const int is = inputSlot(tgt, nm);
+        const char* nmPtr = tables::TOKEN_ATOMS[rt][s];
+        const size_t nmLen = std::strlen(nmPtr);
+        if (nmLen == 0) continue;
+        const int is = inputSlot(tgt, nmPtr, nmLen);
+        std::string nm(nmPtr, nmLen);
         std::string el = is >= 0 && in.inElem[(size_t)tgt * 37 + is]
                              ? unpackString(&in.inElem[(size_t)tgt * 37 + is], 1) : std::string();
-        if (el.empty() || el == "X") el = inferElement(nm);
-        tn.push_back(nm);
-        te.push_back(el);
+        if (el.empty() || el == "X") el = gen_detail::inferElementNoRes(nm);
+        tn.push_back(std::move(nm));
+        te.push_back(std::move(el));
         tp.push_back({(double)g.coors[(size_t)tgt * 111 + s * 3],
                       (double)g.coors[(size_t)tgt * 111 + s * 3 + 1],
                       (double)g.coors[(size_t)tgt * 111 + s * 3 + 2]});
         tSlot.push_back(s);
       }
     }
-    std::vector<int> matched;
     if (sn.empty() || !matchInsertedAtoms(sn, se, sp, tn, te, tp, matched)) {
       // 🔴 ONE PAIR THAT CANNOT BE MATCHED REJECTS THE WHOLE MAPPING, which is what makes the
       // fallback a fallback: the reference validates every pair before applying any, and a
       // half-applied mapping would graft some motifs and silently drop others.
       if (allMatched) *allMatched = false;
+      if (dryRun) break;
       continue;
     }
     if (dryRun) continue;
@@ -684,91 +1067,174 @@ inline void alignToInputFrame(GenOut& g, int n, const float* condCoord, const fl
   // 🔴 ...AND WITH NO CONDITIONING THERE IS NO FRAME TO RETURN TO EITHER. A contig's design is the model's own
   // frame and the centroid was taken over every atom rather than a conditioned subset; the reference gates its
   // add-back on having anchors, which a job with no `condCoord` cannot have.
-  if (!condCoord) return;
+  if (!condCoord || n <= 0) return;
   const size_t slots = (size_t)n * 37;
+  const uint8_t* maskPtr = g.atomMask.data();
+  float* coorsPtr = g.coors.data();
+  const bool checkGroups = (condIntCrd != nullptr && coordGroup != nullptr);
+
   // 🔴 ONLY WHAT IS WRITTEN TAKES PART. The reference builds its records first and aligns those,
   // so an UNINDEXED motif token - never written, its coordinates grafted elsewhere - is no anchor.
   // Its conditioned coordinates were anchors here, on every unindexed job, and moved the whole
   // design by a few tenths of an angstrom against the page's.
-  auto written = [&](size_t s) { return g.atomMask[s] && !naming.skip((int)(s / 37)); };
-  // The reference coordinates: the conditioned position where there is one, else the generated.
-  std::vector<double> cwi(slots * 3, 0.0);
+  // Only anchor coordinates are ever read from `cwi` during the final fit, so collect anchors and
+  // internal-coordinate group memberships in one pass without allocating a dense [slots, 3] table.
+  struct GroupMember {
+    int gid;
+    int slot;
+    int anchorIdx;
+  };
   std::vector<int> anchors;
-  for (size_t s = 0; s < slots; ++s) {
-    if (!written(s)) continue;
-    const bool has = std::isfinite(condCoord[s * 3]) && std::isfinite(condCoord[s * 3 + 1]) &&
-                     std::isfinite(condCoord[s * 3 + 2]);
-    for (int k = 0; k < 3; ++k) {
-      cwi[s * 3 + k] = has ? (double)condCoord[s * 3 + k]
-                           : (double)g.coors[(s / 37) * 111 + (s % 37) * 3 + k];
-    }
-    if (has) anchors.push_back((int)s);
-  }
-  if (condIntCrd && coordGroup) {
-    std::map<int, std::vector<int>> byGroup;
-    for (size_t s = 0; s < slots; ++s) {
-      if (!written(s) || coordGroup[s] <= 0) continue;
-      if (!std::isfinite(condIntCrd[s * 3]) || !std::isfinite(condIntCrd[s * 3 + 1]) ||
-          !std::isfinite(condIntCrd[s * 3 + 2])) {
-        continue;
+  std::vector<GroupMember> groupMembers;
+  bool anyAnchorInGroup = false;
+  bool groupsSorted = true;
+  int prevGid = 0;
+  for (int i = 0; i < n; ++i) {
+    if (naming.skip(i)) continue;
+    const size_t base = (size_t)i * 37;
+    for (size_t a = 0; a < 37; ++a) {
+      const size_t s = base + a;
+      if (!maskPtr[s]) continue;
+      const size_t s3 = s * 3;
+      const bool has = std::isfinite(condCoord[s3]) && std::isfinite(condCoord[s3 + 1]) &&
+                       std::isfinite(condCoord[s3 + 2]);
+      int aIdx = -1;
+      if (has) {
+        aIdx = (int)anchors.size();
+        anchors.push_back((int)s);
       }
-      byGroup[coordGroup[s]].push_back((int)s);
-    }
-    for (const auto& [gid, members] : byGroup) {
-      std::vector<double> fixed, mobile;
-      for (const int s : members) {
-        for (int k = 0; k < 3; ++k) {
-          fixed.push_back((double)g.coors[(size_t)(s / 37) * 111 + (s % 37) * 3 + k]);
-          mobile.push_back((double)condIntCrd[(size_t)s * 3 + k]);
-        }
-      }
-      const superpose::Fit f = superpose::superimpose(fixed, mobile);
-      if (!f.ok) continue;
-      for (size_t k = 0; k < members.size(); ++k) {
-        const double m[3] = {mobile[k * 3] - f.mobileCenter[0], mobile[k * 3 + 1] - f.mobileCenter[1],
-                             mobile[k * 3 + 2] - f.mobileCenter[2]};
-        for (int r = 0; r < 3; ++r) {
-          cwi[(size_t)members[k] * 3 + r] = (float)(m[0] * f.R[r * 3] + m[1] * f.R[r * 3 + 1] +
-                                                    m[2] * f.R[r * 3 + 2] + f.fixedCenter[r]);
+      if (checkGroups) {
+        const int gid = coordGroup[s];
+        if (gid > 0 && std::isfinite(condIntCrd[s3]) && std::isfinite(condIntCrd[s3 + 1]) &&
+            std::isfinite(condIntCrd[s3 + 2])) {
+          if (!groupMembers.empty() && gid < prevGid) groupsSorted = false;
+          prevGid = gid;
+          groupMembers.push_back({gid, (int)s, aIdx});
+          if (aIdx >= 0) anyAnchorInGroup = true;
         }
       }
     }
   }
+
   // ...and back out of the centred frame, on any anchor at all (see the note above).
   const bool shiftIt = !anchors.empty() && centerShift &&
                        (centerShift[0] != 0.0 || centerShift[1] != 0.0 || centerShift[2] != 0.0);
-  auto shift = [&]() {
+  auto shiftOnly = [&]() {
     if (!shiftIt) return;
+    const double sx = centerShift[0], sy = centerShift[1], sz = centerShift[2];
     for (size_t s = 0; s < slots; ++s) {
-      if (!g.atomMask[s]) continue;
-      float* c = &g.coors[(size_t)(s / 37) * 111 + (s % 37) * 3];
-      for (int k = 0; k < 3; ++k) c[k] = (float)((double)c[k] + centerShift[k]);
+      if (!maskPtr[s]) continue;
+      float* c = coorsPtr + s * 3;
+      c[0] = (float)((double)c[0] + sx);
+      c[1] = (float)((double)c[1] + sy);
+      c[2] = (float)((double)c[2] + sz);
     }
   };
   // Three anchors or none for the ROTATION, as upstream's `anchor_mask.sum() < 3` (output.js has the note).
-  if (anchors.size() < 3) { shift(); return; }
-  std::vector<double> fixed, mobile;
-  for (const int s : anchors) {
-    for (int k = 0; k < 3; ++k) {
-      fixed.push_back(cwi[(size_t)s * 3 + k]);
-      mobile.push_back((double)g.coors[(size_t)(s / 37) * 111 + (s % 37) * 3 + k]);
+  if (anchors.size() < 3) {
+    shiftOnly();
+    return;
+  }
+
+  const size_t nAnchors = anchors.size();
+  std::vector<double> fixed(nAnchors * 3), mobile(nAnchors * 3);
+  for (size_t idx = 0; idx < nAnchors; ++idx) {
+    const size_t s3 = (size_t)anchors[idx] * 3;
+    fixed[idx * 3 + 0] = (double)condCoord[s3 + 0];
+    fixed[idx * 3 + 1] = (double)condCoord[s3 + 1];
+    fixed[idx * 3 + 2] = (double)condCoord[s3 + 2];
+    mobile[idx * 3 + 0] = (double)coorsPtr[s3 + 0];
+    mobile[idx * 3 + 1] = (double)coorsPtr[s3 + 1];
+    mobile[idx * 3 + 2] = (double)coorsPtr[s3 + 2];
+  }
+
+  if (anyAnchorInGroup) {
+    if (!groupsSorted) {
+      std::sort(groupMembers.begin(), groupMembers.end(), [](const GroupMember& a, const GroupMember& b) {
+        return a.gid != b.gid ? a.gid < b.gid : a.slot < b.slot;
+      });
+    }
+    std::vector<double> gFixed, gMobile;
+    const size_t totalG = groupMembers.size();
+    for (size_t lo = 0; lo < totalG;) {
+      const int gid = groupMembers[lo].gid;
+      size_t hi = lo;
+      bool runHasAnchor = false;
+      while (hi < totalG && groupMembers[hi].gid == gid) {
+        if (groupMembers[hi].anchorIdx >= 0) runHasAnchor = true;
+        ++hi;
+      }
+      if (runHasAnchor) {
+        const size_t mCount = hi - lo;
+        gFixed.resize(mCount * 3);
+        gMobile.resize(mCount * 3);
+        for (size_t k = 0; k < mCount; ++k) {
+          const size_t s3 = (size_t)groupMembers[lo + k].slot * 3;
+          gFixed[k * 3 + 0] = (double)coorsPtr[s3 + 0];
+          gFixed[k * 3 + 1] = (double)coorsPtr[s3 + 1];
+          gFixed[k * 3 + 2] = (double)coorsPtr[s3 + 2];
+          gMobile[k * 3 + 0] = (double)condIntCrd[s3 + 0];
+          gMobile[k * 3 + 1] = (double)condIntCrd[s3 + 1];
+          gMobile[k * 3 + 2] = (double)condIntCrd[s3 + 2];
+        }
+        const superpose::Fit gf = superpose::superimpose(gFixed, gMobile);
+        if (gf.ok) {
+          for (size_t k = 0; k < mCount; ++k) {
+            const int aIdx = groupMembers[lo + k].anchorIdx;
+            if (aIdx < 0) continue;
+            const double m0 = gMobile[k * 3 + 0] - gf.mobileCenter[0];
+            const double m1 = gMobile[k * 3 + 1] - gf.mobileCenter[1];
+            const double m2 = gMobile[k * 3 + 2] - gf.mobileCenter[2];
+            const size_t dst = (size_t)aIdx * 3;
+            fixed[dst + 0] = (float)(m0 * gf.R[0] + m1 * gf.R[1] + m2 * gf.R[2] + gf.fixedCenter[0]);
+            fixed[dst + 1] = (float)(m0 * gf.R[3] + m1 * gf.R[4] + m2 * gf.R[5] + gf.fixedCenter[1]);
+            fixed[dst + 2] = (float)(m0 * gf.R[6] + m1 * gf.R[7] + m2 * gf.R[8] + gf.fixedCenter[2]);
+          }
+        }
+      }
+      lo = hi;
     }
   }
+
   const superpose::Fit f = superpose::superimpose(fixed, mobile);
-  if (!f.ok) { shift(); return; }
+  if (!f.ok) {
+    shiftOnly();
+    return;
+  }
   // 🔴 ROUNDED TO FLOAT AT EACH COMPONENT, as the reference's `Math.fround` is - the writer
   // prints three decimals and a double carried to the print rounds differently in the last place.
-  for (size_t s = 0; s < slots; ++s) {
-    if (!g.atomMask[s]) continue;
-    float* c = &g.coors[(size_t)(s / 37) * 111 + (s % 37) * 3];
-    const double m[3] = {(double)c[0] - f.mobileCenter[0], (double)c[1] - f.mobileCenter[1],
-                         (double)c[2] - f.mobileCenter[2]};
-    for (int r = 0; r < 3; ++r) {
-      c[r] = (float)(m[0] * f.R[r * 3] + m[1] * f.R[r * 3 + 1] + m[2] * f.R[r * 3 + 2] +
-                     f.fixedCenter[r]);
+  const double mc0 = f.mobileCenter[0], mc1 = f.mobileCenter[1], mc2 = f.mobileCenter[2];
+  const double fc0 = f.fixedCenter[0], fc1 = f.fixedCenter[1], fc2 = f.fixedCenter[2];
+  const double r00 = f.R[0], r01 = f.R[1], r02 = f.R[2];
+  const double r10 = f.R[3], r11 = f.R[4], r12 = f.R[5];
+  const double r20 = f.R[6], r21 = f.R[7], r22 = f.R[8];
+  if (shiftIt) {
+    const double sx = centerShift[0], sy = centerShift[1], sz = centerShift[2];
+    for (size_t s = 0; s < slots; ++s) {
+      if (!maskPtr[s]) continue;
+      float* c = coorsPtr + s * 3;
+      const double m0 = (double)c[0] - mc0;
+      const double m1 = (double)c[1] - mc1;
+      const double m2 = (double)c[2] - mc2;
+      const float x = (float)(m0 * r00 + m1 * r01 + m2 * r02 + fc0);
+      const float y = (float)(m0 * r10 + m1 * r11 + m2 * r12 + fc1);
+      const float z = (float)(m0 * r20 + m1 * r21 + m2 * r22 + fc2);
+      c[0] = (float)((double)x + sx);
+      c[1] = (float)((double)y + sy);
+      c[2] = (float)((double)z + sz);
+    }
+  } else {
+    for (size_t s = 0; s < slots; ++s) {
+      if (!maskPtr[s]) continue;
+      float* c = coorsPtr + s * 3;
+      const double m0 = (double)c[0] - mc0;
+      const double m1 = (double)c[1] - mc1;
+      const double m2 = (double)c[2] - mc2;
+      c[0] = (float)(m0 * r00 + m1 * r01 + m2 * r02 + fc0);
+      c[1] = (float)(m0 * r10 + m1 * r11 + m2 * r12 + fc1);
+      c[2] = (float)(m0 * r20 + m1 * r21 + m2 * r22 + fc2);
     }
   }
-  shift();
 }
 
 /** A chain index as mmCIF/PDB names them: A..Z, then AA, BB, ... as the reference's own does. */
@@ -879,10 +1345,15 @@ inline std::vector<AtomRecord> buildRecords(const GenOut& g, int n, const std::v
       r.resName = tables::TOKENS[rt];
       int is = -1;
       if (inNameRow && r.atomName != "UNK" && r.atomName != "OXT" && r.atomName != "OP3") {
-        for (int s2 = 0; s2 < 37; ++s2) {
-          if (inNameRow[s2] && gen_detail::eqPacked4(inNameRow[s2], r.atomName.data(), r.atomName.size())) {
-            is = s2;
-            break;
+        const gen_detail::Packed4Query pq =
+            gen_detail::makePacked4Query(r.atomName.data(), r.atomName.size());
+        if (pq.valid) {
+          for (int s2 = 0; s2 < 37; ++s2) {
+            const uint32_t w = (uint32_t)inNameRow[s2];
+            if (w && (w & pq.mask) == pq.target) {
+              is = s2;
+              break;
+            }
           }
         }
       }
