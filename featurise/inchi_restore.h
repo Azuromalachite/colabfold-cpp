@@ -1723,7 +1723,7 @@ inline std::vector<RestoreAtom> atomsFromComponent(const ParsedComponent& comp) 
   }
   // stereo double bonds (/b): mark both ends, then set the bond types
   for (const auto& sb : comp.stereoBonds) {
-    if (sb.a < 0 || sb.a >= n || sb.b < 0 || sb.b >= n)
+    if (sb.a < 0 || sb.a >= n || sb.b < 0 || sb.b >= n || sb.a == sb.b)
       throw std::runtime_error("inchi-restore: stereo bond atom index out of range");
     const std::vector<int> path = cumulenePath(at, sb.a, sb.b);
     if (path.empty()) continue;
@@ -1759,6 +1759,10 @@ inline std::vector<RestoreAtom> atomsFromComponent(const ParsedComponent& comp) 
         }
       } else if (st + al) throw std::runtime_error("inchi-restore: stereo bond types");
     }
+  }
+  for (const auto& sc : comp.stereoCentres) {
+    if (sc.atom < 0 || sc.atom >= n)
+      throw std::runtime_error("inchi-restore: stereo centre atom index out of range");
   }
   return at;
 }
@@ -2263,7 +2267,12 @@ inline void inchiCleanUp(Mol& mol) {
   }
   if (!hasTarget) return;
   std::vector<int> deg(n, 0);
-  for (const auto& b : mol.bonds) { ++deg[b.a]; ++deg[b.b]; }
+  for (const auto& b : mol.bonds) {
+    if (b.a < 0 || b.a >= n || b.b < 0 || b.b >= n)
+      throw std::runtime_error("inchi-rdkit: bond atom index out of range");
+    ++deg[b.a];
+    ++deg[b.b];
+  }
   Ctx ctx{mol, std::vector<std::vector<int>>(n)};
   for (int i = 0; i < n; ++i) ctx.atomBonds[i].reserve(deg[i]);
   for (size_t k = 0; k < mol.bonds.size(); ++k) {
@@ -2361,17 +2370,30 @@ inline Mol restoreParsed(const Parsed& parsed, const RestoreHooks& hooks = Resto
     a.radical = 0;
     return a;
   };
+  auto validateStereo = [](const ParsedComponent& comp, int n) {
+    for (const auto& sb : comp.stereoBonds) {
+      if (sb.a < 0 || sb.a >= n || sb.b < 0 || sb.b >= n || sb.a == sb.b)
+        throw std::runtime_error("inchi-restore: stereo bond atom index out of range");
+    }
+    for (const auto& sc : comp.stereoCentres) {
+      if (sc.atom < 0 || sc.atom >= n)
+        throw std::runtime_error("inchi-restore: stereo centre atom index out of range");
+    }
+  };
   for (const ParsedComponent& comp : parsed.components) {
     const int n = (int)comp.atoms.size();
     if (n == 0) {
       // a component of hydrogens only (H2, a hydride): InChI's connection table holds ONE hydrogen atom, carrying
       // the rest as its hydrogens
       if (comp.hydrogens < 1) throw std::runtime_error("inchi-order: an empty component");
+      validateStereo(comp, 0);
       restored.push_back({lone(1, comp.hydrogens - 1, comp.charge)});
       byRevrs.push_back(0);
       continue;
     }
     if (n == 1) {
+      if (comp.fixedH.empty()) throw std::runtime_error("inchi-restore: fixedH shorter than atoms");
+      validateStereo(comp, 1);
       restored.push_back({lone(elementNumber(comp.atoms[0]), comp.fixedH[0], comp.charge)});
       byRevrs.push_back(0);
       continue;
@@ -2457,13 +2479,18 @@ inline StereoMarks stereoOfParsed(const Parsed& parsed) {
   StereoMarks out;
   int offset = 0;
   for (const auto& comp : parsed.components) {
+    const int n = (int)comp.atoms.size();
     for (const auto& c : comp.stereoCentres) {
+      if (c.atom < 0 || c.atom >= n)
+        throw std::runtime_error("inchi-order: stereo centre atom index out of range");
       if (c.parity != "+" && c.parity != "-") continue;
       bool plus = c.parity == "+";
       if (comp.inverted) plus = !plus;
       out.centres.push_back(StereoCentreMark{offset + c.atom, plus});
     }
     for (const auto& b : comp.stereoBonds) {
+      if (b.a < 0 || b.a >= n || b.b < 0 || b.b >= n || b.a == b.b)
+        throw std::runtime_error("inchi-order: stereo bond atom index out of range");
       if (b.parity == "?") {
         out.doubles.push_back(DoubleMark{offset + b.a, offset + b.b, false, true});
         continue;
@@ -2471,7 +2498,7 @@ inline StereoMarks stereoOfParsed(const Parsed& parsed) {
       if (b.parity != "+" && b.parity != "-") continue;
       out.doubles.push_back(DoubleMark{offset + b.a, offset + b.b, b.parity == "-", false});
     }
-    offset += comp.atoms.empty() ? (comp.hydrogens > 0 ? 1 : 0) : (int)comp.atoms.size();
+    offset += comp.atoms.empty() ? (comp.hydrogens > 0 ? 1 : 0) : n;
   }
   return out;
 }
@@ -2507,10 +2534,20 @@ inline int permutationParity(const std::vector<int>& from, const std::vector<int
 // by CIP, as it does after InchiToMol's assignBondDirs.
 inline void setDirections(Graph& graph, const std::vector<DoubleMark>& doubles) {
   if (doubles.empty()) return;
+  const int n = (int)graph.atoms.size();
+  for (const auto& d : doubles) {
+    if (d.a < 0 || d.a >= n || d.b < 0 || d.b >= n || d.a == d.b)
+      throw std::runtime_error("inchi-order: stereo bond atom index out of range");
+  }
   auto key = [](int x, int y) { return std::make_pair(std::min(x, y), std::max(x, y)); };
   std::map<std::pair<int, int>, int> bondOf;
-  for (size_t k = 0; k < graph.bonds.size(); ++k) bondOf[key(graph.bonds[k].from, graph.bonds[k].to)] = (int)k;
-  std::vector<std::vector<int>> around(graph.atoms.size());
+  for (size_t k = 0; k < graph.bonds.size(); ++k) {
+    const Bond& b = graph.bonds[k];
+    if (b.from < 0 || b.from >= n || b.to < 0 || b.to >= n)
+      throw std::runtime_error("inchi-order: bond atom index out of range");
+    bondOf[key(b.from, b.to)] = (int)k;
+  }
+  std::vector<std::vector<int>> around(n);
   for (const auto& b : graph.bonds) {
     around[b.from].push_back(b.to);
     around[b.to].push_back(b.from);
@@ -2582,10 +2619,19 @@ inline void setDirections(Graph& graph, const std::vector<DoubleMark>& doubles) 
 
 // Each atom's fragment label (smiles.js fragmentsOf): ring perception counts fragments off it.
 inline std::vector<int> fragmentLabels(int n, const std::vector<MolBond>& bonds) {
+  if (n < 0) throw std::runtime_error("inchi-order: negative atom count");
   std::vector<int> label(n, -1);
-  if (n == 0) return label;
+  if (n == 0) {
+    if (!bonds.empty()) throw std::runtime_error("inchi-order: bond atom index out of range");
+    return label;
+  }
   std::vector<int> off(n + 1, 0);
-  for (const auto& b : bonds) { ++off[b.a + 1]; ++off[b.b + 1]; }
+  for (const auto& b : bonds) {
+    if (b.a < 0 || b.a >= n || b.b < 0 || b.b >= n)
+      throw std::runtime_error("inchi-order: bond atom index out of range");
+    ++off[b.a + 1];
+    ++off[b.b + 1];
+  }
   for (int i = 0; i < n; ++i) off[i + 1] += off[i];
   std::vector<int> adj(off[n]);
   std::vector<int> cur(off.begin(), off.begin() + n);
@@ -2653,11 +2699,15 @@ inline std::vector<int> tagsFor(const Mol& mol, const std::vector<StereoCentreMa
   std::vector<int> slot(n, -1);
   int nSlots = 0;
   for (const auto& c : centres) {
-    if (c.atom >= 0 && c.atom < n && slot[c.atom] < 0) slot[c.atom] = nSlots++;
+    if (c.atom < 0 || c.atom >= n)
+      throw std::runtime_error("inchi-order: stereo centre atom index out of range");
+    if (slot[c.atom] < 0) slot[c.atom] = nSlots++;
   }
   std::vector<std::vector<int>> around(nSlots);
   for (int s = 0; s < nSlots; ++s) around[s].reserve(4);
   for (const auto& b : mol.bonds) {
+    if (b.a < 0 || b.a >= n || b.b < 0 || b.b >= n)
+      throw std::runtime_error("inchi-order: bond atom index out of range");
     const int sa = slot[b.a];
     if (sa >= 0) around[sa].push_back(b.b);
     const int sb = slot[b.b];
