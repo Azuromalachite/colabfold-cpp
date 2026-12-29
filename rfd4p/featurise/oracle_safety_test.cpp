@@ -105,6 +105,24 @@ int main() {
     }
   }
 
+  // 8. predictedTmScore with OOB idx, undersized logits, or mismatched asym must refuse instead of OOB read.
+  {
+    const std::vector<float> logits(64, 0.f);
+    if (!throwsRuntime([&] { (void)rfd4p::oracle::predictedTmScore(logits, 1, {5}, nullptr); })) {
+      std::fprintf(stderr, "FAIL case8a: predictedTmScore OOB idx did not throw\n");
+      return 1;
+    }
+    if (!throwsRuntime([&] { (void)rfd4p::oracle::predictedTmScore(logits, 2, {0}, nullptr); })) {
+      std::fprintf(stderr, "FAIL case8b: predictedTmScore short logits did not throw\n");
+      return 1;
+    }
+    const std::vector<int> shortAsym = {0};
+    if (!throwsRuntime([&] { (void)rfd4p::oracle::predictedTmScore(logits, 1, {0, 0}, &shortAsym); })) {
+      std::fprintf(stderr, "FAIL case8c: predictedTmScore mismatched asym did not throw\n");
+      return 1;
+    }
+  }
+
   std::printf("PASS oracle_safety_test\n");
   return 0;
 }

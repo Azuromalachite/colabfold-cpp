@@ -1197,6 +1197,13 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
   const size_t m = idx.size();
   const detail::TmBins bins(m);
   if (m == 0) return 0.0;
+  constexpr size_t kMaxN2 = std::numeric_limits<size_t>::max() / 64;
+  if (n == 0 || n > kMaxN2 || n > kMaxN2 / n || logits.size() < n * n * 64)
+    refuse("predictedTmScore: logits buffer smaller than n x n x 64");
+  if (asym && asym->size() != m) refuse("predictedTmScore: asym size differs from idx size");
+  for (size_t k = 0; k < m; ++k) {
+    if (idx[k] < 0 || (size_t)idx[k] >= n) refuse("predictedTmScore: residue index out of range");
+  }
   std::unordered_map<int, size_t> freq;
   if (asym) for (size_t c = 0; c < m; ++c) ++freq[(*asym)[c]];
   std::vector<double> weighted(m);
