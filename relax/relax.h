@@ -51,14 +51,28 @@ inline std::string trim(const std::string& s) { size_t a = s.find_first_not_of('
 // chosenAltLocs); the residue takes the kept conformer's name. `tags`: an entry an atom, in the structure's order
 struct AltTag { std::string alt, resName; double occupancy; };
 inline void keepOneAltLoc(Structure& s, const std::vector<AltTag>& tags) {
+    struct OccAcc { double sum = 0.0, mean = 0.0; int count = 0; };
     size_t at = 0;
     for (auto& ch : s.chains) for (Residue& R : ch) {
         const size_t from = at; at += R.atoms.size();
-        std::map<std::string, std::pair<double, int>> sum;
-        for (size_t k = from; k < at; k++) if (!tags[k].alt.empty()) { auto& e = sum[tags[k].alt]; e.first += tags[k].occupancy; e.second++; }
+        std::map<std::string, OccAcc> sum;
+        for (size_t k = from; k < at; k++) {
+            if (!std::isfinite(tags[k].occupancy)) fail("non-finite occupancy");
+            if (!tags[k].alt.empty()) {
+                auto& e = sum[tags[k].alt];
+                e.sum += tags[k].occupancy;
+                const int n = ++e.count;
+                e.mean = e.mean * ((double)(n - 1) / (double)n) + tags[k].occupancy / (double)n;
+            }
+        }
         if (sum.empty()) continue;
-        std::string best; double top = -INFINITY;
-        for (const auto& [alt, e] : sum) if (e.first / e.second > top) { best = alt; top = e.first / e.second; }
+        std::string best;
+        double top = 0.0;
+        bool hasBest = false;
+        for (const auto& [alt, e] : sum) {
+            const double mean = std::isfinite(e.sum) ? (e.sum / e.count) : e.mean;
+            if (!hasBest || mean > top) { hasBest = true; best = alt; top = mean; }
+        }
         std::vector<Atom> kept;
         for (size_t k = from; k < at; k++) if (tags[k].alt.empty() || tags[k].alt == best) { kept.push_back(R.atoms[k - from]); if (!tags[k].alt.empty()) R.name = tags[k].resName; }
         R.atoms = std::move(kept);
