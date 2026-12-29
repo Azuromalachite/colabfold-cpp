@@ -394,8 +394,8 @@ inline vector<int> recycleDepths(const string& name, int nsteps, int fullNsteps 
     errno = 0;
     char* end = nullptr;
     const long long d = strtoll(name.c_str(), &end, 10);
-    if (errno == ERANGE || end != name.c_str() + name.size() || d < 0 || d > 1024) {
-      fprintf(stderr, "recycle schedule '%s' must be an integer in [0, 1024]\n", name.c_str());
+    if (errno == ERANGE || end != name.c_str() + name.size() || d < 0 || d > INT_MAX) {
+      fprintf(stderr, "recycle schedule '%s' must be an integer in [0, %d]\n", name.c_str(), INT_MAX);
       exit(1);
     }
     return vector<int>(nsteps, std::max(1, (int)d));

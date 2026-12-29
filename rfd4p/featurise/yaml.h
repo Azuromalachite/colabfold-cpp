@@ -9,6 +9,7 @@
 // here: a list at its key's own indent, a leading `---`, and the refusal of a line left unread.
 #pragma once
 #include "../../featurise/json.h"
+#include <cerrno>
 #include <cmath>
 #include <string>
 #include <vector>

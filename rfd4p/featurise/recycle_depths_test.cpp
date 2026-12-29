@@ -93,10 +93,11 @@ int main() {
   assert((recycleDepths("4", 2) == std::vector<int>{4, 4}));
   assert((recycleDepths("1024", 2) == std::vector<int>{1024, 1024}));
   assert((recycleDepths("low", 2) == std::vector<int>{4, 1}));
-  expectRefuse("1025", "integer in [0, 1024]");
-  expectRefuse("2147483648", "integer in [0, 1024]");
-  expectRefuse("99999999999999999", "integer in [0, 1024]");
-  expectRefuse("99999999999999999999999999", "integer in [0, 1024]");
+  assert((recycleDepths("1025", 2) == std::vector<int>{1025, 1025}));
+  assert((recycleDepths("2147483647", 1) == std::vector<int>{2147483647}));
+  expectRefuse("2147483648", "integer in [0, 2147483647]");
+  expectRefuse("99999999999999999", "integer in [0, 2147483647]");
+  expectRefuse("99999999999999999999999999", "integer in [0, 2147483647]");
   expectRefuse("unknown_sched", "unknown recycle schedule");
   expectRunRefuse(R"({"contig":"10-10","recycleSchedule":true})", "recycleSchedule must be a string or integer");
   expectRunRefuse(R"({"contig":"10-10","recycle_schedule":[]})", "recycle_schedule must be a string or integer");
