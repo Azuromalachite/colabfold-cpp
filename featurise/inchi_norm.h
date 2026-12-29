@@ -2441,12 +2441,24 @@ static void initBnStructInto(BnStruct& bns, int& dirtyVerts, int& dirtyEdges, in
   pBNS->alt_path = nullptr; pBNS->max_altp = 0; pBNS->num_altp = 0;
   pBNS->pbTautFlags = nullptr; pBNS->pbTautFlagsDone = nullptr;
   pBNS->type_TACN = 0; pBNS->type_T = 0; pBNS->type_CN = 0; pBNS->edge_forbidden_mask = 0;
-  if ((int)pBNS->iedgeArr.size() < maxIedges) pBNS->iedgeArr.resize(maxIedges, 0);
-  else if (dirtyIedges > 0) std::fill_n(pBNS->iedgeArr.data(), std::min(dirtyIedges, (int)pBNS->iedgeArr.size()), 0);
-  if ((int)pBNS->vert.size() < maxVertices) pBNS->vert.resize(maxVertices);
-  else if (dirtyVerts > 0) std::fill_n(pBNS->vert.data(), std::min(dirtyVerts, (int)pBNS->vert.size()), BnsVertex{});
-  if ((int)pBNS->edge.size() < maxEdges) pBNS->edge.resize(maxEdges);
-  else if (dirtyEdges > 0) std::fill_n(pBNS->edge.data(), std::min(dirtyEdges, (int)pBNS->edge.size()), BnsEdge{});
+  if ((int)pBNS->iedgeArr.size() < maxIedges) {
+    if (dirtyIedges > 0) std::fill_n(pBNS->iedgeArr.data(), std::min(dirtyIedges, (int)pBNS->iedgeArr.size()), 0);
+    pBNS->iedgeArr.resize(maxIedges, 0);
+  } else if (dirtyIedges > 0) {
+    std::fill_n(pBNS->iedgeArr.data(), std::min(dirtyIedges, (int)pBNS->iedgeArr.size()), 0);
+  }
+  if ((int)pBNS->vert.size() < maxVertices) {
+    if (dirtyVerts > 0) std::fill_n(pBNS->vert.data(), std::min(dirtyVerts, (int)pBNS->vert.size()), BnsVertex{});
+    pBNS->vert.resize(maxVertices);
+  } else if (dirtyVerts > 0) {
+    std::fill_n(pBNS->vert.data(), std::min(dirtyVerts, (int)pBNS->vert.size()), BnsVertex{});
+  }
+  if ((int)pBNS->edge.size() < maxEdges) {
+    if (dirtyEdges > 0) std::fill_n(pBNS->edge.data(), std::min(dirtyEdges, (int)pBNS->edge.size()), BnsEdge{});
+    pBNS->edge.resize(maxEdges);
+  } else if (dirtyEdges > 0) {
+    std::fill_n(pBNS->edge.data(), std::min(dirtyEdges, (int)pBNS->edge.size()), BnsEdge{});
+  }
   const int targetAltp = std::min(maxAltp, BN_MAX_ALTP);
   if ((int)pBNS->altp.size() < targetAltp) pBNS->altp.resize(targetAltp > 0 ? targetAltp : 0);
   for (int i = 0; i < targetAltp; i += 1) {
@@ -5138,15 +5150,9 @@ static int bExistsAltPath(BnStruct* pBNS, BnData* pBD, AATG* pAATG, Atoms& at, i
       break;
   }
   thread_local Apc apc;
-  {
-    auto caps = std::move(apc.nOldCapsVert);
-    apc = Apc{};
-    if ((int)caps[0].size() < MAXVAL + 1) caps[0].assign(MAXVAL + 1, 0);
-    else std::fill_n(caps[0].data(), caps[0].size(), 0);
-    if ((int)caps[1].size() < MAXVAL + 1) caps[1].assign(MAXVAL + 1, 0);
-    else std::fill_n(caps[1].data(), caps[1].size(), 0);
-    apc.nOldCapsVert = std::move(caps);
-  }
+  clearApc(apc);
+  if ((int)apc.nOldCapsVert[0].size() < MAXVAL + 1) apc.nOldCapsVert[0].assign(MAXVAL + 1, 0);
+  if ((int)apc.nOldCapsVert[1].size() < MAXVAL + 1) apc.nOldCapsVert[1].assign(MAXVAL + 1, 0);
   thread_local std::vector<Fcd> fcd(4 * BNS_MAX_NUM_FLOW_CHANGES + 1);
   if (fcd.size() < 4 * BNS_MAX_NUM_FLOW_CHANGES + 1) fcd.resize(4 * BNS_MAX_NUM_FLOW_CHANGES + 1);
   ret = setRadEndpoints2(pBNS, pBD, RAD_SRCH_NORM);
@@ -7503,30 +7509,19 @@ static int markAltBondsAndTautGroups(Atoms& at, int numAtoms, TGroupInfo* tgi) {
   BnStruct* pBNS = usePool ? &pool.bns : &localBns;
   BnData* pBD = usePool ? &pool.bd : &localBd;
   int dummyDv = 0, dummyDe = 0, dummyDi = 0, dummyBdDv = 0;
-  initBnStructInto(*pBNS,
-                   usePool ? pool.dirtyVerts : dummyDv,
-                   usePool ? pool.dirtyEdges : dummyDe,
-                   usePool ? pool.dirtyIedges : dummyDi,
-                   at, numAtoms, BNS_ADD_ATOMS, BNS_ADD_EDGES, BN_MAX_ALTP);
-  initBnDataInto(*pBD, usePool ? pool.dirtyDataV : dummyBdDv, pBNS->max_vertices);
   struct PoolGuard {
     BnsPool& p;
     bool active;
     ~PoolGuard() noexcept {
       if (!active) return;
-      // Clear only the range touched by this molecule so subsequent smaller molecules stay O(actual size).
-      const int clrV = std::min(p.bns.num_vertices + 1, (int)p.bns.vert.size());
-      const int clrE = std::min(p.bns.num_edges + 1, (int)p.bns.edge.size());
-      int maxIe = 0;
-      for (int i = 0; i < p.bns.num_vertices && i < (int)p.bns.vert.size(); ++i) {
-        const int end = p.bns.vert[i].iedge + p.bns.vert[i].max_adj_edges;
-        if (end > maxIe) maxIe = end;
-      }
-      const int clrI = std::min(maxIe, (int)p.bns.iedgeArr.size());
+      // Clear up to max_vertices/max_edges/max_iedges because reInitBnStructForAltBns may shrink num_vertices/num_edges.
+      const int clrV = std::min(std::max(p.bns.max_vertices, p.dirtyVerts), (int)p.bns.vert.size());
+      const int clrE = std::min(std::max(p.bns.max_edges, p.dirtyEdges), (int)p.bns.edge.size());
+      const int clrI = std::min(std::max(p.bns.max_iedges, p.dirtyIedges), (int)p.bns.iedgeArr.size());
       if (clrV > 0) std::fill_n(p.bns.vert.data(), clrV, BnsVertex{});
       if (clrE > 0) std::fill_n(p.bns.edge.data(), clrE, BnsEdge{});
       if (clrI > 0) std::fill_n(p.bns.iedgeArr.data(), clrI, 0);
-      const int clrD = std::min(p.bd.max_num_vertices, (int)p.bd.BasePtr.size());
+      const int clrD = std::min(std::max(p.bd.max_num_vertices, p.dirtyDataV), (int)p.bd.BasePtr.size());
       if (clrD > 0) {
         std::fill_n(p.bd.BasePtr.data(), clrD, NO_VERTEX);
         for (int i = 0; i < clrD; ++i) p.bd.SwitchEdge[i][0] = NO_VERTEX;
@@ -7541,6 +7536,12 @@ static int markAltBondsAndTautGroups(Atoms& at, int numAtoms, TGroupInfo* tgi) {
       p.bns.pbTautFlagsDone = nullptr;
     }
   } poolGuard{pool, usePool};
+  initBnStructInto(*pBNS,
+                   usePool ? pool.dirtyVerts : dummyDv,
+                   usePool ? pool.dirtyEdges : dummyDe,
+                   usePool ? pool.dirtyIedges : dummyDi,
+                   at, numAtoms, BNS_ADD_ATOMS, BNS_ADD_EDGES, BN_MAX_ALTP);
+  initBnDataInto(*pBD, usePool ? pool.dirtyDataV : dummyBdDv, pBNS->max_vertices);
   pBNS->pbTautFlags = pbTautFlags;
   pBNS->pbTautFlagsDone = pbTautFlagsDone;
   setForbiddenEdges(pBNS, at, numAtoms, BNS_EDGE_FORBIDDEN_MASK);
