@@ -354,7 +354,7 @@ inline void validateStereo(const Block& block, bool annotated = true) {
       const auto left=indices.find(at(bonds,"atom_id_1",i)),right=indices.find(at(bonds,"atom_id_2",i));
       if (left==indices.end() || right==indices.end()) throw std::runtime_error("CCD bond names an absent atom");
       const auto order=upper(at(bonds,"value_order",i));
-      double numeric=order=="SING"?1:order=="DOUB"?2:order=="TRIP"?3:order=="AROM"?1.5:0;
+      double numeric=order=="SING"?1:order=="DOUB"?2:order=="TRIP"?3:order=="QUAD"?4:order=="AROM"?1.5:0;
       if (!numeric) throw std::runtime_error("Cannot validate CCD bond order " + order);
       const int index=(int)g.bonds.size();
       g.bonds.push_back({left->second,right->second,numeric});

@@ -1490,21 +1490,26 @@ inline void alignToInputFrame(const Array& d, const std::vector<double>& cwi, st
 
 /** A refolded design as written (upstream's `{example_id}_{oracle_name}_refolded.cif`): the design's atoms, pLDDT as B. */
 inline std::string refoldCif(const Array& d, const std::vector<double>& coord, const std::vector<double>& plddt) {
-  std::string s = "data_refold\n#\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
-                  "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n"
-                  "_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n"
-                  "_atom_site.B_iso_or_equiv\n_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n";
+  std::string rows;
   for (int i = 0; i < d.n; ++i) {
-    if (!std::isfinite(coord[(size_t)i * 3])) continue;
+    if ((size_t)i * 3 + 2 >= coord.size()) break;
+    const double cx = coord[(size_t)i * 3], cy = coord[(size_t)i * 3 + 1], cz = coord[(size_t)i * 3 + 2];
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) continue;
     const std::string name = d.atomName[i].find('\'') != std::string::npos ? "\"" + d.atomName[i] + "\"" : d.atomName[i];
-    char b[32];
-    snprintf(b, sizeof b, "%.2f", plddt[i]);
-    s += std::string(d.isPolymer[i] ? "ATOM" : "HETATM") + " " + std::to_string(i + 1) + " " + d.element[i] + " " + name +
-         " . " + d.resName[i] + " " + d.chainId[i] + " " + (d.isPolymer[i] ? std::to_string(d.resId[i]) : ".") + " ? " +
-         fixed3(coord[(size_t)i * 3]) + " " + fixed3(coord[(size_t)i * 3 + 1]) + " " + fixed3(coord[(size_t)i * 3 + 2]) +
-         " 1.00 " + b + " " + std::to_string(d.resId[i]) + " " + d.chainId[i] + " 1\n";
+    const double pv = ((size_t)i < plddt.size() && std::isfinite(plddt[i])) ? plddt[i] : 0.0;
+    char b[64];
+    snprintf(b, sizeof b, "%.2f", pv);
+    rows += std::string(d.isPolymer[i] ? "ATOM" : "HETATM") + " " + std::to_string(i + 1) + " " + d.element[i] + " " + name +
+            " . " + d.resName[i] + " " + d.chainId[i] + " " + (d.isPolymer[i] ? std::to_string(d.resId[i]) : ".") + " ? " +
+            fixed3(cx) + " " + fixed3(cy) + " " + fixed3(cz) +
+            " 1.00 " + b + " " + std::to_string(d.resId[i]) + " " + d.chainId[i] + " 1\n";
   }
-  return s + "#\n";
+  if (rows.empty()) return "data_refold\n#\n";
+  return "data_refold\n#\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+         "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n"
+         "_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n"
+         "_atom_site.B_iso_or_equiv\n_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n" +
+         rows + "#\n";
 }
 
 /** A `StructureComparisonMetric` over the whole structure: symmetry resolved, then aligned and scored. */

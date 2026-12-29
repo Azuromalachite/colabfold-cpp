@@ -358,6 +358,7 @@ inline void rdkitCleanUp(Graph& g) {
     }
   }
   for (int i : considered) {
+    if (atoms[i].charge != 0 || valence(i) != 5) continue;
     for (int index : around[i]) {
       int o = other(index, i);
       if (atoms[o].symbol == "N" && atoms[o].charge == 0 && bonds[index].order == 3) {
