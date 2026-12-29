@@ -622,6 +622,60 @@ int main() {
     std::printf("%-24s orig=%.3f ms  opt=%.3f ms  speedup=%.2fx  (DIFFS=0)\n", cs.name, refMs, optMs, refMs / optMs);
   }
 
+  // Regression: negative tokenId emits violation, INT_MAX tokenId does not OOM, and indexGroupConnectivity short-circuits.
+  {
+    auto makeMinimal = [](int tok0, int tok1) {
+      rfd4p::atoms::AtomArray a;
+      a.site.n = 2;
+      a.site.atomName = {"CB", "N"};
+      a.site.resName = {"ALA", "ALA"};
+      a.site.chainId = {"A", "A"};
+      a.site.resId = {1, 2};
+      a.tokenId = {tok0, tok1};
+      a.ids.moleculeIid = {0, 0};
+      a.ann.ints["annotation_expsegmin_1_residue"] = {1, 1};
+      a.ann.ints["condition_hotspot_1_atom"] = {1, 1};
+      MockBatch b;
+      b.tokenType = {rfd4p::tables::TT_PROTEIN};
+      b.n = 1;
+      return std::pair<rfd4p::atoms::AtomArray, MockBatch>{std::move(a), std::move(b)};
+    };
+    {
+      auto [a, b] = makeMinimal(-1, -1);
+      std::vector<Violation> v;
+      rfd4p::invariants::Context<MockBatch> ctx{a, b, 1};
+      rfd4p::invariants::expandableSegmentConditioning(ctx, v);
+      require(v.size() == 1 && v[0].count == 1, "negative tokenId must emit violation");
+    }
+    {
+      auto [a, b] = makeMinimal(-1, std::numeric_limits<int>::max());
+      std::vector<Violation> v;
+      rfd4p::invariants::Context<MockBatch> ctx{a, b, 1};
+      rfd4p::invariants::expandableSegmentConditioning(ctx, v);
+      require(v.size() == 1 && v[0].count == 2, "INT_MAX tokenId must count without OOM");
+    }
+    {
+      rfd4p::atoms::AtomArray a;
+      a.site.n = 2;
+      a.site.atomName = {"CB", "N"};
+      a.site.resName = {"ALA", "ALA"};
+      a.site.chainId = {"A", "A"};
+      a.site.resId = {1, 2};
+      a.tokenId = {0, 999999};  // OOB j must not be dereferenced when i is neither link atom
+      a.ids.moleculeIid = {0, 0};
+      a.ann.ints["condition_index-group_1_token"] = {0, 1};
+      a.bonds.push_back({0, 1, 1});
+      MockBatch b;
+      b.tokenType = {rfd4p::tables::TT_PROTEIN};
+      b.n = 1;
+      b.tokenBondPathLength = {0};
+      std::vector<Violation> v;
+      rfd4p::invariants::Context<MockBatch> ctx{a, b, 1};
+      rfd4p::invariants::indexGroupConnectivity(ctx, v);
+      require(v.empty(), "indexGroupConnectivity must short-circuit before reading tokenId[j]");
+    }
+  }
+
   std::printf("PASS invariants_perf_parity_test\n");
   return 0;
 }

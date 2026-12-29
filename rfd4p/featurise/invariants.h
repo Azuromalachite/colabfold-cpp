@@ -366,6 +366,7 @@ inline void expandableSegmentConditioning(Context<B>& c, vector<Violation>& out)
                         {"condition_hydrophobic_1_atom", 0, false}, {"condition_metal-coord_1_atom", 0, false}};
   vector<string> names;
   vector<uint8_t> seenTok((size_t)std::max(c.nTok, 0), 0);
+  std::set<int> extraTok;
   long tokCount = 0;
   const int* segPtr = segMin->data();
   const int* tokPtr = c.a.tokenId.data();
@@ -383,14 +384,16 @@ inline void expandableSegmentConditioning(Context<B>& c, vector<Violation>& out)
       if (nondefault) {
         any = true;
         const int tid = tokPtr[i];
-        if (tid >= 0) {
-          if ((size_t)tid >= seenTok.size()) seenTok.resize((size_t)tid + 1, 0);
+        if (tid >= 0 && (size_t)tid < seenTok.size()) {
           if (!seenTok[(size_t)tid]) { seenTok[(size_t)tid] = 1; ++tokCount; }
+        } else {
+          extraTok.insert(tid);
         }
       }
     }
     if (any) names.push_back(cd.name);
   }
+  tokCount += (long)extraTok.size();
   if (tokCount == 0) return;
   string list;
   for (size_t k = 0; k < names.size(); ++k) list += (k ? ", " : "") + names[k];
@@ -605,6 +608,7 @@ inline void indexGroupConnectivity(Context<B>& c, vector<Violation>& out) {
     const bool sI = standsIn(i), sJ = standsIn(j);
     const bool lI = sI || a.site.atomName[i] == link(i).first;
     const bool eI = sI || a.site.atomName[i] == link(i).second;
+    if (!lI && !eI) return false;
     const bool lJ = sJ || a.site.atomName[j] == link(j).first;
     const bool eJ = sJ || a.site.atomName[j] == link(j).second;
     return (lI && eJ) || (eI && lJ);
