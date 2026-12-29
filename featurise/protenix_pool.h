@@ -1009,7 +1009,7 @@ inline void packPxRunAvx2(int* dst, const uint8_t* tok, const uint8_t* del, size
 inline void pxFeaturizeCompactNeon(const char* p, size_t n, int cols, const uint8_t lut32[32],
                                    size_t& i, int& col, int& ins, uint8_t* mRow, uint8_t* dRow,
                                    std::vector<std::pair<int, int>>* largeIns,
-                                   bool& isAmbig, bool& hasDel) noexcept {
+                                   bool& isAmbig, bool& hasDel) {
   const uint8x16x2_t tbl = {{vld1q_u8(lut32), vld1q_u8(lut32 + 16)}};
   const uint8x16_t vA = vdupq_n_u8('A');
   const uint8x16_t va = vdupq_n_u8('a');
