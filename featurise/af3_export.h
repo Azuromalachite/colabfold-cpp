@@ -339,11 +339,11 @@ struct ComponentSource {
     }
   }
   Component get(const std::string& code) const {
+    auto type = [&](Component c) { return rdkitBonds ? chem::rdkitAromatic(std::move(c)) : c; };
     auto it = user.find(upper(code));
-    if (it != user.end()) return it->second;
-    if (const std::string* block = crosslinkerComponent(code)) return parseCcdComponent(*block, annotated);   // crosslinks.h
-    Component c = parseCcdComponent(file.empty() ? ccdText(code) : ccdFileText(file, code), annotated);
-    return rdkitBonds ? chem::rdkitAromatic(c) : c;
+    if (it != user.end()) return type(it->second);
+    if (const std::string* block = crosslinkerComponent(code)) return type(parseCcdComponent(*block, annotated));   // crosslinks.h
+    return type(parseCcdComponent(file.empty() ? ccdText(code) : ccdFileText(file, code), annotated));
   }
 };
 
@@ -2599,25 +2599,23 @@ inline Af3Export exportAf3(const Args& args) {
     if (!topologyCovalentBonds[i]) continue;
     const auto& bond = o.bonds[i];
     if (bond.from.asym == bond.to.asym && bond.from.residue == bond.to.residue) continue;
-    const std::set<std::string> peptide{"N", "C"}, nucleic{"P", "O3'", "O5'"};
-    if (peptide.count(bond.from.atom) && peptide.count(bond.to.atom)) {
-      // Annotated cyclic/reversed peptide links need atom tokens too. Sequence
-      // positions, not authored residue numbers, define ordinary C-to-N adjacency.
-      const BondEnd& carbon = bond.from.atom == "C" ? bond.from : bond.to;
-      const BondEnd& nitrogen = bond.from.atom == "N" ? bond.from : bond.to;
-      auto standardProtein = [&](const BondEnd& end) {
-        return end.asym >= 0 && end.asym < (int)allChains.size() && allKinds[end.asym] == "protein"
-          && end.residue >= 1 && end.residue <= (int)allChains[end.asym].size()
-          && !standardCode("protein", allChains[end.asym][end.residue - 1]).empty();
-      };
-      if (i >= topologySingleBonds.size() || !topologySingleBonds[i] || bond.from.atom == bond.to.atom
-          || !standardProtein(carbon) || !standardProtein(nitrogen)
-          || (carbon.asym == nitrogen.asym && nitrogen.residue == carbon.residue + 1)) continue;
+    // Skip only a canonical linear single polymer backbone bond (matching featurise.h linearPolymerBackbone):
+    // cyclic/reversed/inter-chain/non-single/non-canonical peptide or phosphodiester links need atomized endpoints.
+    if (i < topologySingleBonds.size() && topologySingleBonds[i]
+        && bond.from.asym == bond.to.asym && bond.from.asym >= 0 && bond.from.asym < (int)allChains.size()
+        && bond.from.hasAtom && bond.to.hasAtom) {
+      const BondEnd& earlier = bond.from.residue < bond.to.residue ? bond.from : bond.to;
+      const BondEnd& later = bond.from.residue < bond.to.residue ? bond.to : bond.from;
+      const auto& kind = allKinds[bond.from.asym];
+      const bool canonicalBackbone = later.residue == earlier.residue + 1
+          && (kind == "protein" ? earlier.atom == "C" && later.atom == "N"
+                                : (kind == "dna" || kind == "rna") && earlier.atom == "O3'" && later.atom == "P");
+      if (canonicalBackbone) continue;
     }
-    if (nucleic.count(bond.from.atom) && nucleic.count(bond.to.atom)) continue;
     for (const auto* end : {&bond.from, &bond.to})
       if (end->asym >= 0 && end->asym < (int)allChains.size()
-          && end->residue >= 1 && end->residue <= (int)allChains[end->asym].size())
+          && end->residue >= 1 && end->residue <= (int)allChains[end->asym].size()
+          && !standardCode(allKinds[end->asym], allChains[end->asym][end->residue - 1]).empty())
         o.atomize.push_back({end->asym, end->residue});
   }
   // --atomize=<position>@<chain>,...: rf3's training atomises standard residues at random (train-rf3)

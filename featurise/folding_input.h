@@ -112,11 +112,12 @@ inline std::pair<std::string, Json> controls(const Block& block) {
 
 inline void validateMsa(const std::string& text, size_t length, const std::string& where) {
   if (text.empty()) return;
-  // 0 = lowercase insertion ('a'..'z'), 1 = aligned ('A'..'Z' or '-'), 2 = invalid.
+  // 0 = insertion ('a'..'z' or Stockholm/Infernal '.'), 1 = aligned ('A'..'Z' or '-'), 2 = invalid.
   static constexpr auto kMsaCls = [] {
     std::array<uint8_t, 256> t{};
     for (size_t i = 0; i < 256; ++i) t[i] = 2;
     for (size_t c = 'a'; c <= 'z'; ++c) t[c] = 0;
+    t[(unsigned char)'.'] = 0;
     for (size_t c = 'A'; c <= 'Z'; ++c) t[c] = 1;
     t[(unsigned char)'-'] = 1;
     return t;
@@ -147,6 +148,7 @@ inline void validateMsa(const std::string& text, size_t length, const std::strin
       const __m128i kBiasLower = _mm_set1_epi8(31);    // c + 31 < -102 (signed) iff c in ['a'..'z']
       const __m128i kLimit = _mm_set1_epi8(-102);
       const __m128i kDash = _mm_set1_epi8('-');
+      const __m128i kDot = _mm_set1_epi8('.');
       const __m128i kZero = _mm_setzero_si128();
       while (i + 16 <= b) {
         const size_t chunkEnd = std::min(b, i + 16 * 128);  // <=128 blocks prevents uint8 lane overflow
@@ -157,9 +159,10 @@ inline void validateMsa(const std::string& text, size_t length, const std::strin
           const __m128i isUpper = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasUpper), kLimit);
           const __m128i isLower = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasLower), kLimit);
           const __m128i isDash = _mm_cmpeq_epi8(v, kDash);
+          const __m128i isDot = _mm_cmpeq_epi8(v, kDot);
           const __m128i isAligned = _mm_or_si128(isUpper, isDash);
           sumAligned = _mm_sub_epi8(sumAligned, isAligned);
-          allValid = _mm_and_si128(allValid, _mm_or_si128(isAligned, isLower));
+          allValid = _mm_and_si128(allValid, _mm_or_si128(isAligned, _mm_or_si128(isLower, isDot)));
         }
         if (_mm_movemask_epi8(allValid) != 0xFFFF) { bad = 1; break; }
         const __m128i sad = _mm_sad_epu8(sumAligned, kZero);
@@ -208,8 +211,11 @@ inline void templateDate(const Block& block, const std::string& cutoff) {
 inline void resolveFileField(Json& body, const char* inlineKey, const char* pathKey, const fs::path& source,
                              bool sandboxPaths = false) {
   const auto* path = body.get(pathKey);
-  if (!path) return;
-  if (body.get(inlineKey)) throw std::runtime_error(std::string("Use only one of ") + inlineKey + "/" + pathKey);
+  if (Json::absent(path)) {
+    if (path) erase(body, pathKey);
+    return;
+  }
+  if (!Json::absent(body.get(inlineKey))) throw std::runtime_error(std::string("Use only one of ") + inlineKey + "/" + pathKey);
   const std::string raw = string(path, pathKey);
   if (raw.empty() || raw.find('\0') != std::string::npos)
     throw std::runtime_error(std::string(pathKey) + " must be a non-empty valid path");
