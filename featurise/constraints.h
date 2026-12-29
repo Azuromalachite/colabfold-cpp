@@ -27,6 +27,10 @@ struct ConstraintEnd { std::string chain; int residue; bool hasAtom; std::string
 struct PocketRow { std::string binder; std::vector<ConstraintEnd> contacts; double maxDistance; };
 struct ContactRow { ConstraintEnd token1, token2; double maxDistance; };
 inline constexpr double DEFAULT_CONSTRAINT_DISTANCE = 6;
+// A bound is written as float32: past float32's largest (or not finite) it becomes inf and restrains nothing, so it is
+// refused (colabfold-jax #77: folding_input.py's maxDistance check)
+inline constexpr double MAX_CONSTRAINT_DISTANCE = 3.4028234663852886e38;
+inline bool constraintDistanceOk(double d) { return std::isfinite(d) && d <= MAX_CONSTRAINT_DISTANCE && (float)d > 0.f; }
 
 inline std::string constraintTrim(const std::string& s) {
   size_t a = s.find_first_not_of(" \t\r\n\f\v"), b = s.find_last_not_of(" \t\r\n\f\v");
@@ -73,9 +77,7 @@ inline std::optional<std::pair<std::string, double>> constraintDistance(const st
   std::string tail = constraintTrim(text.substr(at + 1));
   char* stop = nullptr;
   double v = tail.empty() ? 0 : std::strtod(tail.c_str(), &stop);
-  if (tail.empty() || *stop != '\0' || !std::isfinite(v) || !(v > 0) || v > (double)FLT_MAX) return std::nullopt;
-  const float fv = (float)v;
-  if (!std::isfinite(fv) || !(fv > 0.f)) return std::nullopt;
+  if (tail.empty() || *stop != '\0' || !constraintDistanceOk(v)) return std::nullopt;
   return std::make_pair(text.substr(0, at), v);
 }
 inline std::optional<PocketRow> parsePocket(const std::string& value) {
@@ -337,9 +339,8 @@ inline void checkConstraints(const std::vector<Constraint>& cs, const std::strin
     throw std::runtime_error(model + " was not trained with pocket or contact conditioning and cannot honour the job's"
                              " constraints; boltz2 and chai1 take pocket and contact constraints");
   for (size_t k = 0; k < cs.size(); ++k) {
-    const double d = cs[k].maxDistance;
-    if (!std::isfinite(d) || !(d > 0) || d > (double)FLT_MAX || !((float)d > 0.f))
-      throw std::runtime_error("constraints[" + std::to_string(k) + "]: maxDistance must be a positive number of Angstrom");
+    if (!constraintDistanceOk(cs[k].maxDistance))
+      throw std::runtime_error("constraints[" + std::to_string(k) + "]: maxDistance must be a finite positive number of Angstrom a float32 holds");
     if (cs[k].kind == Constraint::Pocket && cs[k].contacts.empty())
       throw std::runtime_error("constraints[" + std::to_string(k) + "]: a pocket needs at least one contact residue");
     if (cs[k].force && family != "boltz2")

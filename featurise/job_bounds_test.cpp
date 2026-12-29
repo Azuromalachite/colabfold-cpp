@@ -74,7 +74,7 @@ int main() {
   expectJobThrows(
       R"({"name":"t","sequences":[{"protein":{"id":"A","sequence":"ACDE"}}],"constraints":[{"contact":{"token1":["A",1],"token2":["A",2],"maxDistance":1e308}}]})",
       "constraint maxDistance 1e308",
-      "constraints[0]: maxDistance must be a positive finite number of Angstrom");
+      "constraints[0]: maxDistance must be a finite positive number of Angstrom a float32 holds");
 
   std::printf("job_bounds_test: ok\n");
   return 0;

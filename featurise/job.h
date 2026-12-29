@@ -1171,8 +1171,7 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
                                                           : std::vector<std::string>{"token1", "token2", "maxDistance", "force"};
       checkKeys(body, allowed, where);
       const Json* d = body.get("maxDistance");
-      if (Json::absent(d) || !d->isNumber() || !std::isfinite(d->n) || !(d->n > 0) || d->n > (double)FLT_MAX || !((float)d->n > 0.f))
-        refuse(where + ": maxDistance must be a positive finite number of Angstrom");
+      if (Json::absent(d) || !d->isNumber() || !constraintDistanceOk(d->n)) refuse(where + ": maxDistance must be a finite positive number of Angstrom a float32 holds");
       bool forced = false;
       if (const Json* f = body.get("force"); !Json::absent(f) && f->kind == Json::Bool && f->b) {
 #if LF_BOLTZ2_FORCE
