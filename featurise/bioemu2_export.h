@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -20,7 +22,10 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "bioemu2_features.h"
@@ -42,26 +47,79 @@ namespace bioemu2x {
 // splitA3mByChains (shared/bioemu2/inputs.js)
 inline std::vector<std::string> splitA3mByChains(const std::string& a3m, const std::vector<int>& lengths) {
   std::vector<std::string> texts(lengths.size());
-  if (lengths.empty()) return texts;
-  size_t used = 0;
-  bioemu2::detail::forEachA3mRecord(a3m, [&](const std::string& header, const std::string& row) {
-    for (auto& text : texts) text += header + "\n";
-    size_t chain = 0;
-    int column = 0;
-    for (char c : row) {
-      if (!bioemu2::detail::a3mInsertion(c)) {
-        while (chain < lengths.size() - 1 && column >= lengths[chain]) { chain += 1; column = 0; }
-        column += 1;
-      }
-      texts[chain] += c;
+  if (lengths.empty() || a3m.empty()) return texts;
+  const size_t nChains = lengths.size();
+  size_t totalCols = 0;
+  for (int len : lengths) if (len > 0) totalCols += (size_t)len;
+  if (totalCols > 0) {
+    const size_t estRows = std::max<size_t>(1, a3m.size() / (totalCols + 8));
+    const size_t hdrAllowance = std::min(a3m.size(), estRows * 16);
+    for (size_t c = 0; c < nChains; ++c) {
+      const size_t colBytes = lengths[c] > 0 ? (size_t)lengths[c] : 1;
+      texts[c].reserve(a3m.size() * colBytes / totalCols + hdrAllowance + 64);
     }
-    for (auto& text : texts) text += '\n';
-    used = std::max(used, chain + 1);
+  }
+  size_t used = 0;
+  bioemu2::detail::forEachA3mRecordView(a3m, [&](std::string_view header, std::string_view row) {
+    for (auto& text : texts) {
+      text.append(header.data(), header.size());
+      text.push_back('\n');
+    }
+    const char* rd = row.data();
+    const size_t rn = row.size();
+    size_t chain = 0, runStart = 0, i = 0;
+    int column = 0;
+    int curLen = lengths[0];
+    while (i < rn && chain < nChains - 1) {
+      const int need = curLen - column;
+      if (need > 1) {
+        const size_t step = std::min((size_t)need, rn - i);
+        int nonIns = 0;
+        const char* p = rd + i;
+        for (size_t k = 0; k < step; ++k)
+          nonIns += ((unsigned)((unsigned char)p[k] - (unsigned char)'a') > 25u) ? 1 : 0;
+        column += nonIns;
+        i += step;
+        continue;
+      }
+      if (!bioemu2::detail::a3mInsertion(rd[i])) {
+        if (column >= curLen) {
+          if (i > runStart) texts[chain].append(rd + runStart, i - runStart);
+          runStart = i;
+          do {
+            ++chain;
+            column = 0;
+            curLen = lengths[chain];
+          } while (chain < nChains - 1 && column >= curLen);
+        }
+        ++column;
+      }
+      ++i;
+    }
+    if (rn > runStart) texts[chain].append(rd + runStart, rn - runStart);
+    for (auto& text : texts) text.push_back('\n');
+    if (chain + 1 > used) used = chain + 1;
   });
   // A one-copy homomer omits whole chains. A missing piece in just one
   // record must remain an empty row so it fails the width check.
   for (size_t i = used; i < texts.size(); ++i) texts[i].clear();
   return texts;
+}
+
+inline bool hasAnyA3mRecord(std::string_view a3m) noexcept {
+  const char* d = a3m.data();
+  const size_t n = a3m.size();
+  for (size_t at = 0; at < n;) {
+    const void* nl = std::memchr(d + at, '\n', n - at);
+    const size_t end = nl ? (size_t)((const char*)nl - d) : n;
+    size_t a = at, b = end;
+    if (b > a && d[b - 1] == '\r') --b;
+    while (a < b && std::isspace((unsigned char)d[a])) ++a;
+    while (b > a && std::isspace((unsigned char)d[b - 1])) --b;
+    if (a < b && d[a] != '#') return true;
+    at = nl ? end + 1 : n;
+  }
+  return false;
 }
 
 // smilesTemplates (shared/bioemu2/inputs.js): BioEmu2's template (af3-any-model's smiles_template) - the molecule
@@ -104,128 +162,309 @@ inline bioemu2::Template smilesTemplate(const std::string& smiles) {
 
 // Keep the original atom records until a complete mapping has been chosen. Comparing
 // their identities (even for coincident atoms) makes ambiguity independent of row order.
-struct FrameAtom {
-  std::array<std::string, 3> xyz;
-  std::string alt;
+inline std::string_view trimWsView(std::string_view sv) noexcept {
+  size_t a = 0, b = sv.size();
+  while (a < b && std::isspace((unsigned char)sv[a])) ++a;
+  while (b > a && std::isspace((unsigned char)sv[b - 1])) --b;
+  return sv.substr(a, b - a);
+}
+
+inline uint64_t packShortAtomName(std::string_view sv) noexcept {
+  const size_t n = sv.size();
+  if (n > 7) return ~uint64_t(0);
+  uint64_t v = (uint64_t)n;
+  for (size_t i = 0; i < n; ++i) v |= (uint64_t)(unsigned char)sv[i] << ((i + 1) * 8);
+  return v;
+}
+
+inline bool sameAtomName(uint64_t ka, std::string_view sa, uint64_t kb, std::string_view sb) noexcept {
+  return ka == kb && (ka != ~uint64_t(0) || sa == sb);
+}
+
+inline std::optional<int> frameNumberView(std::string_view s) noexcept {
+  const char* p = s.data();
+  const char* const e = p + s.size();
+  if (p == e) return {};
+  while (p < e && std::isspace((unsigned char)*p)) ++p;
+  if (p == e) return {};
+  if (*p == '+') {
+    ++p;
+    if (p == e || !ccdIsDigit((unsigned char)*p)) return {};
+  }
+  int val = 0;
+  auto [ptr, ec] = std::from_chars(p, e, val, 10);
+  if (ec != std::errc{} || ptr != e) return {};
+  return val;
+}
+
+struct FastFrameAtom {
+  uint64_t nameKey = 0;
+  std::string_view name;
+  std::array<std::string_view, 3> xyz;
+  std::string_view alt;
   bool duplicate = false;
 };
-struct FrameResidue {
-  std::string component;
-  bool hetero;
-  std::optional<int> labelSeq;
-  std::map<std::string, FrameAtom> atoms;
-};
-struct FrameChain {
-  using Number = std::optional<int>;
-  using Index = std::map<int, std::vector<const FrameResidue*>>;
-  Index auth, label;
-  std::map<std::tuple<Number, Number, std::string, std::string, bool>, FrameResidue> residues;
 
-  void add(Number authSeq, Number labelSeq, const std::string& insertion, const std::string& comp, bool hetero,
-           const std::string& name, const std::string& alt, const std::array<std::string, 3>& xyz) {
-    auto [it, fresh] = residues.try_emplace({authSeq, labelSeq, insertion, comp, hetero},
-                                            FrameResidue{comp, hetero, labelSeq, {}});
-    auto& residue = it->second;
-    if (fresh) {
-      if (authSeq) auth[*authSeq].push_back(&residue);
-      if (labelSeq) label[*labelSeq].push_back(&residue);
+struct FastFrameResidue {
+  std::string_view component;
+  bool hetero = false;
+  bool hasLabelSeq = false;
+  int labelSeq = 0;
+  bool sorted = false;
+  std::vector<FastFrameAtom> atoms;
+
+  static bool atomLess(const FastFrameAtom& a, const FastFrameAtom& b) noexcept {
+    return a.nameKey != b.nameKey ? a.nameKey < b.nameKey : a.name < b.name;
+  }
+
+  void finalize() {
+    if (atoms.size() > 16) {
+      std::sort(atoms.begin(), atoms.end(), atomLess);
+      sorted = true;
     }
-    auto [atom, inserted] = residue.atoms.emplace(name, FrameAtom{xyz, alt, false});
-    if (!inserted) {
-      if (atom->second.alt == alt) atom->second.duplicate = true;
-      else if (alt.empty() || (!atom->second.alt.empty() && atom->second.alt != "A" && alt == "A"))
-        atom->second = FrameAtom{xyz, alt, false};
+  }
+
+  const FastFrameAtom* findAtom(uint64_t key, std::string_view name) const noexcept {
+    if (sorted) {
+      size_t lo = 0, hi = atoms.size();
+      while (lo < hi) {
+        const size_t mid = (lo + hi) >> 1;
+        const auto& m = atoms[mid];
+        if (m.nameKey < key || (m.nameKey == key && key == ~uint64_t(0) && m.name < name)) lo = mid + 1;
+        else hi = mid;
+      }
+      return (lo < atoms.size() && sameAtomName(atoms[lo].nameKey, atoms[lo].name, key, name)) ? &atoms[lo] : nullptr;
     }
+    for (const auto& a : atoms)
+      if (sameAtomName(a.nameKey, a.name, key, name)) return &a;
+    return nullptr;
   }
 };
 
-inline FrameChain::Number frameNumber(const std::string& s) {
-  if (s.empty()) return {};
-  char* end = nullptr;
-  long n = std::strtol(s.c_str(), &end, 10);
-  if (end != s.data() + s.size() || n < std::numeric_limits<int>::min() || n > std::numeric_limits<int>::max()) return {};
-  return (int)n;
-}
+struct FastResKey {
+  int authSeq = 0;
+  int labelSeq = 0;
+  std::string_view insertion;
+  std::string_view comp;
+  bool hasAuth = false;
+  bool hasLabel = false;
+  bool hetero = false;
+
+  bool operator==(const FastResKey& o) const noexcept {
+    return hasAuth == o.hasAuth && (!hasAuth || authSeq == o.authSeq) &&
+           hasLabel == o.hasLabel && (!hasLabel || labelSeq == o.labelSeq) &&
+           hetero == o.hetero && comp == o.comp && insertion == o.insertion;
+  }
+};
+
+struct FastResKeyHash {
+  size_t operator()(const FastResKey& k) const noexcept {
+    size_t h = (size_t)(k.hasAuth ? (uint32_t)k.authSeq * 2654435761u : 0x9e3779b9u);
+    h ^= (size_t)(k.hasLabel ? (uint32_t)k.labelSeq * 2246822519u : 0x85ebca6bu) + (h << 6) + (h >> 2);
+    h ^= std::hash<std::string_view>{}(k.comp) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    if (!k.insertion.empty()) h ^= std::hash<std::string_view>{}(k.insertion) + (h << 6) + (h >> 2);
+    return h ^ (size_t)k.hetero;
+  }
+};
+
+struct FastFrameChain {
+  using SeqIndex = std::unordered_map<int, std::vector<uint32_t>>;
+  std::string_view authId, labelId;
+  SeqIndex auth, label;
+  std::vector<FastFrameResidue> residues;
+  std::unordered_map<FastResKey, uint32_t, FastResKeyHash> resByKey;
+  bool hasLastRes = false;
+  FastResKey lastResKey;
+  uint32_t lastResIdx = 0;
+
+  void add(std::optional<int> authSeq, std::optional<int> labelSeq, std::string_view insertion,
+           std::string_view comp, bool hetero, std::string_view name, std::string_view alt,
+           const std::array<std::string_view, 3>& xyz) {
+    const FastResKey key{authSeq ? *authSeq : 0, labelSeq ? *labelSeq : 0, insertion, comp,
+                         authSeq.has_value(), labelSeq.has_value(), hetero};
+    uint32_t resIdx = 0;
+    if (hasLastRes && lastResKey == key) {
+      resIdx = lastResIdx;
+    } else {
+      auto [it, fresh] = resByKey.try_emplace(key, (uint32_t)residues.size());
+      resIdx = it->second;
+      if (fresh) {
+        residues.push_back(FastFrameResidue{comp, hetero, key.hasLabel, key.labelSeq, false, {}});
+        residues.back().atoms.reserve(8);
+        if (key.hasAuth) auth[key.authSeq].push_back(resIdx);
+        if (key.hasLabel) label[key.labelSeq].push_back(resIdx);
+      }
+      lastResKey = key;
+      lastResIdx = resIdx;
+      hasLastRes = true;
+    }
+    auto& residue = residues[resIdx];
+    const uint64_t nameKey = packShortAtomName(name);
+    for (auto& existing : residue.atoms) {
+      if (sameAtomName(existing.nameKey, existing.name, nameKey, name)) {
+        if (existing.alt == alt) existing.duplicate = true;
+        else if (alt.empty() || (!existing.alt.empty() && existing.alt != "A" && alt == "A"))
+          existing = FastFrameAtom{nameKey, name, xyz, alt, false};
+        return;
+      }
+    }
+    residue.atoms.push_back(FastFrameAtom{nameKey, name, xyz, alt, false});
+  }
+};
 
 // One source per (auth_asym_id, label_asym_id) pair. In particular several distinct
 // label chains can share an author ID, e.g. a protein and its ligands.
-using FrameSources = std::map<std::pair<std::string, std::string>, FrameChain>;
-inline FrameSources readFrame(const std::string& path, bool& cif) {
-  const auto text = readFile(path);
-  cif = text.find("data_") != std::string::npos && text.find("_atom_site.") != std::string::npos;
-  FrameSources sources;
-  if (cif) {
-    const auto site = loopOf(text, "_atom_site");
-    auto col = [&](const std::string& name) {
-      auto it = std::find(site.columns.begin(), site.columns.end(), name);
-      return it == site.columns.end() ? -1 : (int)(it - site.columns.begin());
-    };
-    for (auto axis : {"Cartn_x", "Cartn_y", "Cartn_z"})
-      if (col(axis) < 0) throw std::runtime_error(path + " lacks _atom_site." + axis);
-    const int group = col("group_PDB"), atom = col("label_atom_id"), ins = col("pdbx_PDB_ins_code");
-    const int alt = col("label_alt_id");
-    const int auth = col("auth_asym_id"), label = col("label_asym_id");
-    const int authSeq = col("auth_seq_id"), labelSeq = col("label_seq_id");
-    const int comp = col("label_comp_id"), authComp = col("auth_comp_id");
-    const int x = col("Cartn_x"), y = col("Cartn_y"), z = col("Cartn_z");
-    for (const auto& row : site.rows) {
-      auto at = [&](int i) { return i < 0 || row[i] == "." || row[i] == "?" ? std::string() : row[i]; };
-      if (group >= 0 && at(group) != "ATOM" && at(group) != "HETATM") continue;
-      sources[{at(auth), at(label)}].add(frameNumber(at(authSeq)), frameNumber(at(labelSeq)), at(ins),
-          at(comp).empty() ? at(authComp) : at(comp), at(group) == "HETATM", at(atom), at(alt),
-          {row[x], row[y], row[z]});
-    }
-  } else {
-    for (const auto& line : splitLines(text)) {
-      const bool het = line.compare(0, 6, "HETATM") == 0;
-      if (!het && line.compare(0, 6, "ATOM  ") != 0) continue;
-      auto field = [&](size_t start, size_t width) {
-        return start + width <= line.size() ? trimWs(line.substr(start, width)) : std::string();
-      };
-      // The exporter's five-digit residue numbers occupy the insertion column too.
-      bool extended = line.size() > 26 && std::isdigit((unsigned char)line[26]);
-      sources[{field(21, 1), ""}].add(frameNumber(field(22, extended ? 5 : 4)), {}, extended ? "" : field(26, 1),
-          field(17, 3), het, field(12, 4), field(16, 1), {field(30, 8), field(38, 8), field(46, 8)});
-    }
+struct FastChainPairHash {
+  size_t operator()(const std::pair<std::string_view, std::string_view>& p) const noexcept {
+    const size_t h1 = std::hash<std::string_view>{}(p.first);
+    const size_t h2 = std::hash<std::string_view>{}(p.second);
+    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
   }
-  return sources;
-}
-
-struct FrameTarget {
-  int output;
-  std::string component;
-  std::vector<std::string> atoms;
 };
-using FrameTargets = std::map<int, FrameTarget>;
-using FrameMatch = std::map<int, const FrameResidue*>;
+
+struct FastFrameStore {
+  std::string text;
+  CifLoopView cifSite;
+  bool cif = false;
+  std::vector<FastFrameChain> chains;
+  std::vector<size_t> sortedOrder;
+  std::unordered_map<std::pair<std::string_view, std::string_view>, size_t, FastChainPairHash> byIds;
+  bool hasLastChain = false;
+  std::string_view lastAuth, lastLabel;
+  size_t lastChainIdx = 0;
+
+  FastFrameChain& chainFor(std::string_view authId, std::string_view labelId) {
+    if (hasLastChain && lastAuth == authId && lastLabel == labelId) return chains[lastChainIdx];
+    auto [it, fresh] = byIds.try_emplace({authId, labelId}, chains.size());
+    if (fresh) {
+      chains.emplace_back();
+      chains.back().authId = authId;
+      chains.back().labelId = labelId;
+    }
+    hasLastChain = true;
+    lastAuth = authId;
+    lastLabel = labelId;
+    lastChainIdx = it->second;
+    return chains[lastChainIdx];
+  }
+
+  void parse(const std::string& path) {
+    text = readFile(path);
+    cif = text.find("_atom_site.") != std::string::npos && text.find("data_") != std::string::npos;
+    if (cif) {
+      cifSite = loopViewOf(text, "_atom_site");
+      auto col = [&](std::string_view name) -> int {
+        for (size_t i = 0; i < cifSite.columns.size(); ++i)
+          if (cifSite.columns[i] == name) return (int)i;
+        return -1;
+      };
+      for (const char* axis : {"Cartn_x", "Cartn_y", "Cartn_z"})
+        if (col(axis) < 0) throw std::runtime_error(path + " lacks _atom_site." + axis);
+      const int group = col("group_PDB"), atom = col("label_atom_id"), ins = col("pdbx_PDB_ins_code");
+      const int alt = col("label_alt_id");
+      const int auth = col("auth_asym_id"), label = col("label_asym_id");
+      const int authSeq = col("auth_seq_id"), labelSeq = col("label_seq_id");
+      const int comp = col("label_comp_id"), authComp = col("auth_comp_id");
+      const int x = col("Cartn_x"), y = col("Cartn_y"), z = col("Cartn_z");
+      const size_t nrows = cifSite.numRows(), ncols = cifSite.columns.size();
+      const std::string_view* cells = cifSite.cells.data();
+      for (size_t r = 0; r < nrows; ++r) {
+        const std::string_view* row = cells + r * ncols;
+        auto at = [&](int i) noexcept -> std::string_view {
+          if (i < 0) return {};
+          const std::string_view sv = row[(size_t)i];
+          return (sv == "." || sv == "?") ? std::string_view{} : sv;
+        };
+        const std::string_view grp = at(group);
+        if (group >= 0 && grp != "ATOM" && grp != "HETATM") continue;
+        const std::string_view compVal = at(comp);
+        chainFor(at(auth), at(label)).add(frameNumberView(at(authSeq)), frameNumberView(at(labelSeq)), at(ins),
+            compVal.empty() ? at(authComp) : compVal, grp == "HETATM", at(atom), at(alt),
+            {row[(size_t)x], row[(size_t)y], row[(size_t)z]});
+      }
+    } else {
+      const char* d = text.data();
+      const size_t total = text.size();
+      for (size_t at = 0; at <= total;) {
+        const void* nl = at < total ? std::memchr(d + at, '\n', total - at) : nullptr;
+        const size_t end = nl ? (size_t)((const char*)nl - d) : total;
+        size_t len = end - at;
+        if (len > 0 && d[at + len - 1] == '\r') --len;
+        const char* lp = d + at;
+        at = nl ? end + 1 : total + 1;
+        if (len < 6) continue;
+        const bool het = std::memcmp(lp, "HETATM", 6) == 0;
+        if (!het && std::memcmp(lp, "ATOM  ", 6) != 0) continue;
+        const std::string_view line(lp, len);
+        auto field = [&](size_t start, size_t width) noexcept -> std::string_view {
+          return start + width <= len ? trimWsView(line.substr(start, width)) : std::string_view{};
+        };
+        // The exporter's five-digit residue numbers occupy the insertion column too.
+        const bool extended = len > 26 && std::isdigit((unsigned char)lp[26]);
+        chainFor(field(21, 1), {}).add(frameNumberView(field(22, extended ? 5 : 4)), {},
+            extended ? std::string_view{} : field(26, 1), field(17, 3), het, field(12, 4), field(16, 1),
+            {field(30, 8), field(38, 8), field(46, 8)});
+      }
+    }
+    for (auto& ch : chains)
+      for (auto& res : ch.residues) res.finalize();
+    sortedOrder.resize(chains.size());
+    for (size_t i = 0; i < chains.size(); ++i) sortedOrder[i] = i;
+    std::sort(sortedOrder.begin(), sortedOrder.end(), [&](size_t a, size_t b) {
+      return std::tie(chains[a].authId, chains[a].labelId) < std::tie(chains[b].authId, chains[b].labelId);
+    });
+  }
+};
+
+struct FastTargetAtom {
+  uint64_t nameKey = 0;
+  std::string_view name;
+};
+
+struct FastTargetRes {
+  int r = 0;
+  int output = 0;
+  std::string component;
+  std::vector<FastTargetAtom> atoms;
+};
+
+using FastFrameMatch = std::vector<const FastFrameResidue*>;
 
 // Try a single numbering convention for every atom of this chain. A residue must
 // supply all its own atoms, including modified polymer components written as HETATM.
-inline FrameMatch matchFrameChain(const FrameTargets& targets, const FrameChain::Index& index, bool positional,
-                                  bool& ambiguous) {
-  FrameMatch match;
-  std::set<const FrameResidue*> usedResidues;
-  std::set<int> usedLabels;
+inline FastFrameMatch matchFastFrameChain(const std::vector<FastTargetRes>& targets, const FastFrameChain& source,
+                                          bool useLabelIndex, bool positional, bool& ambiguous) {
+  const auto& index = useLabelIndex ? source.label : source.auth;
+  FastFrameMatch match;
+  match.reserve(targets.size());
+  std::unordered_set<const FastFrameResidue*> usedResidues;
+  std::unordered_set<int> usedLabels;
+  usedResidues.reserve(targets.size() * 2 + 1);
+  usedLabels.reserve(targets.size() * 2 + 1);
   bool multiple = false;
-  for (const auto& [r, target] : targets) {
-    const int number = positional ? r : target.output;
+  for (const auto& target : targets) {
+    const int number = positional ? target.r : target.output;
     auto found = index.find(number);
     if (found == index.end()) return {};
-    const FrameResidue* selected = nullptr;
-    for (auto* residue : found->second) {
+    const FastFrameResidue* selected = nullptr;
+    for (uint32_t resIdx : found->second) {
+      const FastFrameResidue* residue = &source.residues[resIdx];
       // Minimal ATOM loops may omit the component. HETATM always requires a positive match.
       if (residue->hetero && (target.component.empty() || residue->component.empty())) continue;
       if (!target.component.empty() && !residue->component.empty() && residue->component != target.component) continue;
-      if (!std::all_of(target.atoms.begin(), target.atoms.end(),
-                       [residue](const std::string& name) { return residue->atoms.count(name); })) continue;
+      bool allAtoms = true;
+      for (const auto& need : target.atoms) {
+        if (!residue->findAtom(need.nameKey, need.name)) { allAtoms = false; break; }
+      }
+      if (!allAtoms) continue;
       if (selected) multiple = true;
       selected = residue;
     }
     if (!selected) return {};
     // Distinct target positions must map to distinct physical residues (including by mmCIF label_seq_id).
     if (!usedResidues.insert(selected).second) return {};
-    if (selected->labelSeq && !usedLabels.insert(*selected->labelSeq).second) return {};
-    match[r] = selected;
+    if (selected->hasLabelSeq && !usedLabels.insert(selected->labelSeq).second) return {};
+    match.push_back(selected);
   }
   ambiguous |= multiple;
   return match;
@@ -235,45 +474,144 @@ template <typename OutputResidue>
 inline std::vector<float> propagationFrame(const std::string& path, const bioemu2::Features& F,
                                            const OutputResidue& outputResidue,
                                            const std::map<std::string, std::string>& chainLetter = {}) {
-  bool cif;
-  const auto sources = readFrame(path, cif);
-  std::map<std::string, FrameTargets> targets;
-  for (size_t i = 0; i < F.atomKeys.size(); ++i) {
+  FastFrameStore store;
+  store.parse(path);
+  const bool cif = store.cif;
+
+  struct RawTargetChain {
+    std::string id;
+    std::vector<FastTargetRes> positions;
+    std::unordered_map<int, uint32_t> posByR;
+    bool hasLastR = false;
+    int lastR = 0;
+    uint32_t lastPosIdx = 0;
+  };
+  struct AtomRefSlot {
+    uint32_t chainIdx = 0;
+    uint32_t posIdx = 0;
+    uint64_t nameKey = 0;
+  };
+
+  const size_t nAtoms = F.atomKeys.size();
+  std::vector<RawTargetChain> rawChains;
+  std::unordered_map<std::string_view, uint32_t> chainById;
+  std::vector<AtomRefSlot> atomSlots(nAtoms);
+  bool hasLastChain = false;
+  std::string_view lastChainView;
+  uint32_t lastChainIdx = 0;
+
+  for (size_t i = 0; i < nAtoms; ++i) {
     const auto& [chain, r, name] = F.atomKeys[i];
-    auto& target = targets[chain][r];
-    if (target.atoms.empty()) {
-      target.output = outputResidue(chain, r);
-      // PDB output above three characters is truncated by the exporter.
-      if (!F.labels.empty()) target.component = cif ? F.labels.at(i) : F.labels.at(i).substr(0, 3);
+    const std::string_view cv(chain);   // backed by const F.atomKeys (stable across rawChains growth)
+    uint32_t cIdx = 0;
+    if (hasLastChain && lastChainView == cv) {
+      cIdx = lastChainIdx;
+    } else {
+      auto it = chainById.find(cv);
+      if (it == chainById.end()) {
+        cIdx = (uint32_t)rawChains.size();
+        rawChains.push_back(RawTargetChain{chain, {}, {}, false, 0, 0});
+        chainById.emplace(cv, cIdx);
+      } else {
+        cIdx = it->second;
+      }
+      hasLastChain = true;
+      lastChainView = cv;
+      lastChainIdx = cIdx;
     }
-    target.atoms.push_back(name);
+    auto& tc = rawChains[cIdx];
+    uint32_t pIdx = 0;
+    if (tc.hasLastR && tc.lastR == r) {
+      pIdx = tc.lastPosIdx;
+    } else {
+      auto [pit, fresh] = tc.posByR.try_emplace(r, (uint32_t)tc.positions.size());
+      pIdx = pit->second;
+      if (fresh) {
+        std::string comp;
+        if (!F.labels.empty()) comp = cif ? F.labels.at(i) : F.labels.at(i).substr(0, 3);
+        tc.positions.push_back(FastTargetRes{r, outputResidue(chain, r), std::move(comp), {}});
+        tc.positions.back().atoms.reserve(8);
+      }
+      tc.hasLastR = true;
+      tc.lastR = r;
+      tc.lastPosIdx = pIdx;
+    }
+    const uint64_t nk = packShortAtomName(name);
+    tc.positions[pIdx].atoms.push_back(FastTargetAtom{nk, name});
+    atomSlots[i] = AtomRefSlot{cIdx, pIdx, nk};
+  }
+
+  // Sort target chains by ID and target residues by r to preserve exact std::map matching & failure order.
+  const size_t nTargetChains = rawChains.size();
+  std::vector<uint32_t> chainPerm(nTargetChains);
+  for (size_t c = 0; c < nTargetChains; ++c) chainPerm[c] = (uint32_t)c;
+  if (!std::is_sorted(chainPerm.begin(), chainPerm.end(),
+                      [&](uint32_t a, uint32_t b) { return rawChains[a].id < rawChains[b].id; })) {
+    std::sort(chainPerm.begin(), chainPerm.end(),
+              [&](uint32_t a, uint32_t b) { return rawChains[a].id < rawChains[b].id; });
+  }
+  std::vector<uint32_t> newChainOf(nTargetChains);
+  std::vector<std::vector<uint32_t>> newPosOf(nTargetChains);
+  bool anyRemap = false;
+  for (size_t sortedC = 0; sortedC < nTargetChains; ++sortedC) {
+    const uint32_t rawC = chainPerm[sortedC];
+    newChainOf[rawC] = (uint32_t)sortedC;
+    if (rawC != sortedC) anyRemap = true;
+    auto& pos = rawChains[rawC].positions;
+    if (!std::is_sorted(pos.begin(), pos.end(), [](const FastTargetRes& a, const FastTargetRes& b) { return a.r < b.r; })) {
+      anyRemap = true;
+      const size_t m = pos.size();
+      std::vector<uint32_t> pPerm(m);
+      for (size_t k = 0; k < m; ++k) pPerm[k] = (uint32_t)k;
+      std::sort(pPerm.begin(), pPerm.end(), [&](uint32_t a, uint32_t b) { return pos[a].r < pos[b].r; });
+      std::vector<FastTargetRes> sortedPos;
+      sortedPos.reserve(m);
+      newPosOf[rawC].resize(m);
+      for (size_t k = 0; k < m; ++k) {
+        newPosOf[rawC][pPerm[k]] = (uint32_t)k;
+        sortedPos.push_back(std::move(pos[pPerm[k]]));
+      }
+      pos = std::move(sortedPos);
+    }
+  }
+  if (anyRemap) {
+    for (auto& slot : atomSlots) {
+      const uint32_t rawC = slot.chainIdx;
+      if (!newPosOf[rawC].empty()) slot.posIdx = newPosOf[rawC][slot.posIdx];
+      slot.chainIdx = newChainOf[rawC];
+    }
   }
 
   // A namespace is a candidate only if it covers the entire job bijectively.
   // Never mix an author's match for one chain with a label match for another.
-  std::map<std::string, FrameMatch> chosen;
+  std::vector<FastFrameMatch> chosen;
   std::string failure;
   for (bool byLabel : {false, true}) {
     if (byLabel && !cif) break;
-    std::map<std::string, FrameMatch> mapping;
-    std::set<std::pair<bool, std::string>> usedChains;
+    std::vector<FastFrameMatch> mapping;
+    mapping.reserve(nTargetChains);
+    std::set<std::pair<bool, std::string_view>> usedChains;
     bool ambiguous = false;
-    for (const auto& [chain, positions] : targets) {
+    for (size_t sc = 0; sc < nTargetChains; ++sc) {
+      const auto& tc = rawChains[chainPerm[sc]];
+      const std::string& chain = tc.id;
       auto letter = chainLetter.find(chain);
-      const auto& id = !cif && letter != chainLetter.end() ? letter->second : chain;
-      FrameMatch best;
-      std::pair<bool, std::string> sourceId;
-      for (const auto& [ids, source] : sources) {
-        if ((byLabel ? ids.second : ids.first) != id) continue;
+      const std::string_view id = !cif && letter != chainLetter.end() ? std::string_view(letter->second)
+                                                                      : std::string_view(chain);
+      FastFrameMatch best;
+      std::pair<bool, std::string_view> sourceId;
+      for (size_t ordIdx : store.sortedOrder) {
+        const auto& source = store.chains[ordIdx];
+        if ((byLabel ? source.labelId : source.authId) != id) continue;
         // With just one residue-number column (including PDB), try both
         // conventions on that column. Otherwise pair auth with output and label with position.
         for (bool positional : {false, true}) {
           const bool labelSeq = source.auth.empty() || (positional && !source.label.empty());
-          auto match = matchFrameChain(positions, labelSeq ? source.label : source.auth, positional, ambiguous);
+          auto match = matchFastFrameChain(tc.positions, source, labelSeq, positional, ambiguous);
           if (match.empty()) continue;
           if (!best.empty() && best != match) ambiguous = true;
           best = std::move(match);
-          sourceId = {!ids.second.empty(), ids.second.empty() ? ids.first : ids.second};
+          sourceId = {!source.labelId.empty(), source.labelId.empty() ? source.authId : source.labelId};
         }
       }
       if (best.empty() || !usedChains.insert(sourceId).second) {
@@ -281,9 +619,9 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
                  + (best.empty() ? " missing or incomplete" : " reuses a source chain");
         break;
       }
-      mapping.emplace(chain, std::move(best));
+      mapping.push_back(std::move(best));
     }
-    if (mapping.size() != targets.size()) continue;
+    if (mapping.size() != nTargetChains || nTargetChains == 0) continue;
     if (ambiguous || (!chosen.empty() && chosen != mapping))
       throw std::runtime_error(path + " has ambiguous chain or residue mappings for this input");
     chosen = std::move(mapping);
@@ -291,19 +629,23 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
   if (chosen.empty())
     throw std::runtime_error(path + " lacks a complete one-to-one atom mapping for this input:" + failure);
 
-  std::vector<float> flat;
-  flat.reserve(F.atomKeys.size() * 3);
-  for (const auto& [chain, r, name] : F.atomKeys) {
-    const auto& atom = chosen.at(chain).at(r)->atoms.at(name);
-    const auto key = chain + ":" + std::to_string(targets.at(chain).at(r).output) + ":" + name;
-    if (atom.duplicate) throw std::runtime_error(path + " has ambiguous duplicate atom " + key);
+  std::vector<float> flat(nAtoms * 3);
+  float* dst = flat.data();
+  for (size_t i = 0; i < nAtoms; ++i) {
+    const auto& slot = atomSlots[i];
+    const std::string_view nameView = std::get<2>(F.atomKeys[i]);
+    const FastFrameAtom* atom = chosen[slot.chainIdx][slot.posIdx]->findAtom(slot.nameKey, nameView);
+    auto makeErrKey = [&]() {
+      const auto& tc = rawChains[chainPerm[slot.chainIdx]];
+      return tc.id + ":" + std::to_string(tc.positions[slot.posIdx].output) + ":" + std::string(nameView);
+    };
+    if (atom->duplicate) throw std::runtime_error(path + " has ambiguous duplicate atom " + makeErrKey());
     for (int axis = 0; axis < 3; ++axis) {
-      const auto s = trimWs(atom.xyz[axis]);
-      const double value = s.empty() || s.find_first_not_of("0123456789+-.eE") != std::string::npos
-                         ? NAN : lf::jsNumberOf(s);
-      if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
-        throw std::runtime_error(path + " has invalid Cartn_" + "xyz"[axis] + " coordinate for " + key);
-      flat.push_back((float)value);
+      const std::string_view sv = trimWsView(atom->xyz[axis]);
+      double value = NAN;
+      if (!ccdParseStrictDouble(sv, value) || std::abs(value) > std::numeric_limits<float>::max())
+        throw std::runtime_error(path + " has invalid Cartn_" + "xyz"[axis] + " coordinate for " + makeErrKey());
+      dst[i * 3 + (size_t)axis] = (float)value;
     }
   }
   return flat;
@@ -311,9 +653,70 @@ inline std::vector<float> propagationFrame(const std::string& path, const bioemu
 
 using bioemu2::jsonQuote;
 
-inline std::string fixed3(double v) { char b[64]; snprintf(b, sizeof b, "%.3f", v); return b; }
-inline std::string bxPadStart(const std::string& s, size_t n) { return s.size() >= n ? s : std::string(n - s.size(), ' ') + s; }
-inline std::string bxPadEnd(const std::string& s, size_t n) { return s.size() >= n ? s : s + std::string(n - s.size(), ' '); }
+inline void appendJsonQuote(std::string& o, std::string_view s) {
+  o.push_back('"');
+  const char* d = s.data();
+  const size_t n = s.size();
+  size_t run = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const unsigned char c = (unsigned char)d[i];
+    if (c >= 0x20 && c != '"' && c != '\\') continue;
+    if (i > run) o.append(d + run, i - run);
+    if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back((char)c); }
+    else if (c == '\n') o.append("\\n", 2);
+    else if (c == '\r') o.append("\\r", 2);
+    else if (c == '\t') o.append("\\t", 2);
+    else if (c == '\b') o.append("\\b", 2);
+    else if (c == '\f') o.append("\\f", 2);
+    else { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o.append(b, 6); }
+    run = i + 1;
+  }
+  if (n > run) o.append(d + run, n - run);
+  o.push_back('"');
+}
+
+inline void appendIntFast(std::string& o, int v) {
+  if (v >= 0) {
+    char buf[16];
+    char* end = pdb_detail::writeUintDigits(buf, (uint32_t)v);
+    o.append(buf, (size_t)(end - buf));
+    return;
+  }
+  char buf[16];
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof buf, v);
+  (void)ec;
+  o.append(buf, (size_t)(ptr - buf));
+}
+
+struct BxElemInfo {
+  std::string quotedUpper;
+  char pdbCol[4];
+  uint8_t pdbColLen = 2;
+  bool oneChar = true;
+};
+
+inline const std::vector<BxElemInfo>& bxElemTable() {
+  static const std::vector<BxElemInfo> table = [] {
+    const auto& syms = elementSymbols();
+    std::vector<BxElemInfo> t(syms.size() + 1);
+    auto fill = [](BxElemInfo& e, const std::string& raw) {
+      std::string up = upper(raw);
+      e.oneChar = raw.size() == 1;
+      e.quotedUpper = jsonQuote(up);
+      if (up.size() == 1) {
+        e.pdbCol[0] = ' '; e.pdbCol[1] = up[0]; e.pdbColLen = 2;
+      } else {
+        const size_t n = std::min<size_t>(up.size(), sizeof(e.pdbCol));
+        std::memcpy(e.pdbCol, up.data(), n);
+        e.pdbColLen = (uint8_t)n;
+      }
+    };
+    fill(t[0], "X");
+    for (size_t i = 0; i < syms.size(); ++i) fill(t[i + 1], syms[i]);
+    return t;
+  }();
+  return table;
+}
 
 }  // namespace bioemu2x
 
@@ -326,8 +729,11 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
                              " [--mode=structure|equilibrium] [--contacts=<json>] [--propagate-from=<pdb|cif>] [--lag-ns=1]"
                              " [--propagation-steps=1] [--a3m=...] [--paired-a3m=...] [--max-msa=4092]");
   Json json;
-  if (!jobPath.empty()) json = parseJson(readFile(jobPath));
-  else {
+  if (!jobPath.empty()) {
+    detail::MappedReadFile mapped;
+    if (mapped.open(jobPath)) json = parseJson(mapped.view());
+    else json = parseJson(readFile(jobPath));
+  } else {
     std::string text = "{\"sequences\":[";
     size_t i = 0, at = 0;
     while (true) {
@@ -395,22 +801,40 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   bool havePaired = alignmentsOf(args.option("paired-a3m"), paired);
   if (havePaired && !haveUnpaired) throw std::runtime_error("--paired-a3m needs --a3m beside it");
   if (haveUnpaired) {
-    bool merged = splitNonEmpty(args.option("a3m"), ',').size() == 1;
+    const bool merged = splitNonEmpty(args.option("a3m"), ',').size() == 1;
     std::map<std::string, size_t> bySequence;
-    std::vector<bool> hasRows(proteins.size(), false);
+    std::vector<uint8_t> hasRows(proteins.size(), 0);
+    std::vector<std::string> upSeqs(proteins.size());
     for (size_t at = 0; at < proteins.size(); ++at) {     // (a homomer's alignment may be one copy wide: the later pieces are empty)
-      hasRows[at] = !bioemu2::detail::a3mRows(unpaired[at]).empty();
-      if (hasRows[at]) bySequence.emplace(upper(proteins[at]->sequence), at);
+      hasRows[at] = hasAnyA3mRecord(unpaired[at]) ? 1 : 0;
+      if (merged) upSeqs[at] = upper(proteins[at]->sequence);
+      if (hasRows[at] && merged) bySequence.emplace(upSeqs[at], at);
+    }
+    std::vector<size_t> uFrom(proteins.size(), 0), pFrom(proteins.size(), 0);
+    std::vector<size_t> uRefCount(unpaired.size(), 0), pRefCount(paired.size(), 0);
+    for (size_t at = 0; at < proteins.size(); ++at) {
+      if (merged && !bySequence.count(upSeqs[at]))
+        throw std::runtime_error("the merged alignment has no columns for chain " + proteins[at]->id);
+      const size_t from = merged ? (hasRows[at] ? at : bySequence[upSeqs[at]]) : at;
+      const size_t fromPaired = !havePaired ? 0 : (merged && !hasAnyA3mRecord(paired[at]) ? from : at);
+      uFrom[at] = from;
+      ++uRefCount[from];
+      if (havePaired) {
+        pFrom[at] = fromPaired;
+        ++pRefCount[fromPaired];
+      }
     }
     for (size_t at = 0; at < proteins.size(); ++at) {
-      if (merged && !bySequence.count(upper(proteins[at]->sequence)))
-        throw std::runtime_error("the merged alignment has no columns for chain " + proteins[at]->id);
-      size_t from = merged ? (hasRows[at] ? at : bySequence[upper(proteins[at]->sequence)]) : at;
-      size_t fromPaired = !havePaired ? 0 : (merged && bioemu2::detail::a3mRows(paired[at]).empty() ? from : at);
+      const size_t fu = uFrom[at];
       proteins[at]->hasUnpaired = true;
-      proteins[at]->unpairedMsa = unpaired[from];
+      proteins[at]->unpairedMsa = (--uRefCount[fu] == 0) ? std::move(unpaired[fu]) : unpaired[fu];
       proteins[at]->hasPaired = havePaired;
-      proteins[at]->pairedMsa = havePaired ? paired[fromPaired] : "";
+      if (havePaired) {
+        const size_t fp = pFrom[at];
+        proteins[at]->pairedMsa = (--pRefCount[fp] == 0) ? std::move(paired[fp]) : paired[fp];
+      } else {
+        proteins[at]->pairedMsa.clear();
+      }
     }
   }
 
@@ -439,14 +863,25 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     return n == numbering.output.end() ? residue : n->second.at(residue - 1);
   };
   // Preserve the original chain origin; only explicit within-chain gaps affect positions.
-  for (size_t atom = 0; atom < F.atomKeys.size(); ++atom) {
-    const auto& [chain, residue, name] = F.atomKeys[atom];
-    auto c = polymerAsym.find(chain);
-    if (c == polymerAsym.end()) continue;
-    auto n = numbering.model.find(c->second);
-    if (n != numbering.model.end())
-      F.ints["residue_index"][F.tokenIdxAtAtom[atom]] =
-          F.residueIdx[atom] + (n->second.at(residue - 1) - n->second.at(0)) - (residue - 1);
+  if (!numbering.model.empty()) {
+    auto& resIdxVec = F.ints["residue_index"];
+    const std::string* prevChain = nullptr;
+    const std::vector<int>* prevModel = nullptr;
+    for (size_t atom = 0; atom < F.atomKeys.size(); ++atom) {
+      const auto& [chain, residue, name] = F.atomKeys[atom];
+      if (!prevChain || *prevChain != chain) {
+        prevChain = &chain;
+        auto c = polymerAsym.find(chain);
+        if (c == polymerAsym.end()) prevModel = nullptr;
+        else {
+          auto n = numbering.model.find(c->second);
+          prevModel = (n != numbering.model.end()) ? &n->second : nullptr;
+        }
+      }
+      if (prevModel)
+        resIdxVec[F.tokenIdxAtAtom[atom]] =
+            F.residueIdx[atom] + (prevModel->at(residue - 1) - prevModel->at(0)) - (residue - 1);
+    }
   }
 
   std::string propagateFrom = args.option("propagate-from");
@@ -481,12 +916,13 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   // Compute nValid and optional steering tables before moving tensors out of F into Entries.
   const int S = F.msaRows;
   int nValid = 0;
-  {
-    const auto& mask = F.ints.at("msa_mask");
+  if (T > 0) {
+    const int* maskPtr = F.ints.at("msa_mask").data();
     for (int s = 0; s < S; ++s) {
-      bool any = false;
-      for (int t = 0; t < T; ++t) any = any || mask[(size_t)s * T + t] != 0;
-      nValid += any ? 1 : 0;
+      const int* row = maskPtr + (size_t)s * (size_t)T;
+      for (int t = 0; t < T; ++t) {
+        if (row[t] != 0) { ++nValid; break; }
+      }
     }
   }
   bool steering = false;
@@ -521,10 +957,27 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   for (const char* name : {"deletion_mean", "profile", "token_bonds", "contact_threshold", "deletion_value",
                            "template_coords", "charge", "coords_cond"})
     E.t(name, std::move(F.floats.at(name)));
-  const auto& cc = F.ints.at("contact_conditioning");
-  std::vector<int> cls((size_t)T * T, 0);
-  for (size_t p = 0; p < (size_t)T * T; ++p) for (int k = 0; k < 5; ++k) if (cc[p * 5 + k]) cls[p] = k;
-  E.i("contact_class", std::move(cls));
+  {
+    auto& cc = F.ints.at("contact_conditioning");
+    const size_t nPairs = (size_t)T * (size_t)T;
+    if (contactsPath.empty()) {
+      std::vector<int>{}.swap(cc);
+      E.iRaw("contact_class", RawWords::zeroed(nPairs));
+    } else {
+      RawWords cls = RawWords::zeroed(nPairs);
+      int* cp = cls.asInt();
+      const int* src = cc.data();
+      for (size_t p = 0; p < nPairs; ++p) {
+        const int* row = src + p * 5;
+        if (row[4]) cp[p] = 4;
+        else if (row[3]) cp[p] = 3;
+        else if (row[2]) cp[p] = 2;
+        else if (row[1]) cp[p] = 1;
+      }
+      std::vector<int>{}.swap(cc);
+      E.iRaw("contact_class", std::move(cls));
+    }
+  }
   const bool hasX0 = !x0.empty();
   if (hasX0) E.t("x0", std::move(x0));
   // the steering potentials' tables, before hostTables (export_input.mjs's header)
@@ -563,95 +1016,301 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   E.m("meta/is_dynamics_conditioned", F.isDynamicsConditioned ? 1 : 0);
   E.m("meta/propagation_steps", !hasX0 ? 0 : propagationSteps);
 
-  // the structure's records and the output's tokens, in the job's chain order
-  std::vector<std::string> chainOrder;
-  for (auto& c : job.chains) chainOrder.push_back(c.id);
-  std::map<std::string, std::vector<int>> atomsOfChain;
-  for (size_t atom = 0; atom < F.atomKeys.size(); ++atom) atomsOfChain[std::get<0>(F.atomKeys[atom])].push_back((int)atom);
-  static const std::string CHAIN_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  const auto& symbols = elementSymbols();
-  std::string pdb;
-  std::vector<int> outTokens;
-  std::vector<std::string> tokenChainIds;
-  std::vector<int> tokenResIds;
-  std::string atomMetadata;
-  std::map<std::tuple<std::string, int, std::string>, int> atomOrder;
-  int serial = 1;
-  for (size_t c = 0; c < chainOrder.size(); ++c) {
-    const std::string& id = chainOrder[c];
-    const bioemu2::Chain& chain = job.chains[c];
-    bool polymer = chain.kind == "protein" || chain.kind == "rna" || chain.kind == "dna";
-    std::set<int> modified;
-    for (auto& m : chain.modifications) modified.insert(m.position);
-    std::string letter = id.size() == 1 ? id : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]);
-    int lastToken = -1;
-    for (int atom : atomsOfChain[id]) {
-      int residue = std::get<1>(F.atomKeys[atom]);
-      const std::string& name = std::get<2>(F.atomKeys[atom]);
-      int token = F.tokenIdxAtAtom[atom];
-      if (token != lastToken) { outTokens.push_back(token); tokenChainIds.push_back(id); tokenResIds.push_back(outputResidue(id, residue)); lastToken = token; }
-      bool het = !polymer || modified.count(residue);
-      std::string resName = F.labels[atom];
-      if (!het && (chain.kind == "dna" || chain.kind == "rna") && resName != "UNK") resName = bxPadStart(resName, 3);
-      int z = F.element[atom];
-      std::string element = z == 0 ? "X" : (z - 1 < (int)symbols.size() ? symbols[z - 1] : "X");
-      std::string symbol = element.size() == 1 ? element : element.substr(0, 1) + [&] {
-        std::string r = element.substr(1); for (auto& ch : r) ch = (char)std::tolower((unsigned char)ch); return r; }();
-      std::string field = name.size() < 4 && symbol.size() == 1 ? bxPadEnd(" " + name, 4) : bxPadEnd(name, 4).substr(0, 4);
-      atomOrder[F.atomKeys[atom]] = (int)atomOrder.size();
-      atomMetadata += (atomMetadata.empty() ? "" : ",") + std::string("[") + std::to_string(atom) + "," + jsonQuote(id)
-        + "," + std::to_string(outputResidue(id, residue)) + "," + jsonQuote(resName) + "," + jsonQuote(name)
-        + "," + jsonQuote(upper(symbol)) + "," + std::to_string(F.molType[atom] + 1) + "," + (het ? "1" : "0") + "]";
-      pdb += std::string(het ? "HETATM" : "ATOM  ") + bxPadStart(std::to_string(serial % 100000), 5) + " " + field + " "
-           + bxPadStart(resName.substr(0, 3), 3) + " " + letter + bxPadEnd(bxPadStart(std::to_string(outputResidue(id, residue)), 4), 8)
-           + bxPadStart(fixed3(std::floor(atom / 1000.0)), 8) + bxPadStart(fixed3(atom % 1000), 8) + bxPadStart(fixed3(0), 8)
-           + "  1.00  0.00          " + bxPadStart(upper(symbol), 2) + "\n";
-      serial += 1;
-    }
-    pdb += "TER\n";
-  }
   // (every declared bond, a coordination bond's too: the model never read one, the structure states it)
   auto declared = job.bonds;
   declared.insert(declared.end(), job.coordination.begin(), job.coordination.end());
+  const bool hasDeclared = !declared.empty();
+
+  // the structure's records and the output's tokens, in the job's chain order
+  static const std::string CHAIN_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const size_t nChains = job.chains.size();
+  const size_t nAtomKeys = F.atomKeys.size();
+  std::vector<std::vector<int>> atomsOfChain(nChains);
+  std::unordered_map<std::string_view, size_t> chainIdxById;
+  chainIdxById.reserve(nChains * 2 + 1);
+  for (size_t c = 0; c < nChains; ++c) chainIdxById.emplace(job.chains[c].id, c);
+  {
+    bool hasPrev = false;
+    std::string_view prevId;
+    size_t prevIdx = 0;
+    for (size_t atom = 0; atom < nAtomKeys; ++atom) {
+      const std::string_view cid = std::get<0>(F.atomKeys[atom]);
+      if (!hasPrev || prevId != cid) {
+        auto it = chainIdxById.find(cid);
+        if (it == chainIdxById.end()) continue;
+        prevId = cid;
+        prevIdx = it->second;
+        hasPrev = true;
+      }
+      atomsOfChain[prevIdx].push_back((int)atom);
+    }
+  }
+
+  std::vector<std::pair<LinkEnd, LinkEnd>> linkBonds;
+  std::unordered_set<uint64_t> linkResidueTargets;
+  auto packLinkRes = [](char ch, int res) noexcept -> uint64_t {
+    return ((uint64_t)(unsigned char)ch << 32) | (uint32_t)res;
+  };
+  if (hasDeclared) {
+    auto letterFor = [&](const std::string& id) -> std::string {
+      auto it = chainIdxById.find(id);
+      if (it == chainIdxById.end()) return id;
+      const size_t c = it->second;
+      return id.size() == 1 ? id : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]);
+    };
+    linkBonds.reserve(declared.size());
+    linkResidueTargets.reserve(declared.size() * 2 + 1);
+    for (const auto& [a, b] : declared) {
+      LinkEnd la{letterFor(a.chain), outputResidue(a.chain, a.residue), a.atom};
+      LinkEnd lb{letterFor(b.chain), outputResidue(b.chain, b.residue), b.atom};
+      if (la.chain.size() == 1) linkResidueTargets.insert(packLinkRes(la.chain[0], la.residue));
+      if (lb.chain.size() == 1) linkResidueTargets.insert(packLinkRes(lb.chain[0], lb.residue));
+      linkBonds.emplace_back(std::move(la), std::move(lb));
+    }
+  }
+  const bool collectLinks = !linkResidueTargets.empty();
+  std::map<std::string, std::string> linkHeads;
+
+  struct AtomKeyView {
+    std::string_view chain;
+    int residue;
+    std::string_view atom;
+    bool operator==(const AtomKeyView& o) const noexcept {
+      return residue == o.residue && chain == o.chain && atom == o.atom;
+    }
+  };
+  struct AtomKeyViewHash {
+    size_t operator()(const AtomKeyView& k) const noexcept {
+      size_t h = std::hash<std::string_view>{}(k.chain);
+      h ^= (size_t)(uint32_t)k.residue * 2654435761u + (h << 6) + (h >> 2);
+      h ^= std::hash<std::string_view>{}(k.atom) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  std::unordered_map<AtomKeyView, int, AtomKeyViewHash> atomOrder;
+  if (hasDeclared) atomOrder.reserve(nAtomKeys * 2 + 1);
+
+  const auto& elemTbl = bxElemTable();
+  const int maxElemZ = (int)elemTbl.size() - 1;
+  std::vector<std::string> quotedChainIds(nChains);
+  for (size_t c = 0; c < nChains; ++c) quotedChainIds[c] = jsonQuote(job.chains[c].id);
+
+  std::string pdb, atomMetadata;
+  pdb.reserve(nAtomKeys * 81 + nChains * 4 + 32);
+  atomMetadata.reserve(nAtomKeys * 44 + 32);
+  std::vector<int> outTokens;
+  std::vector<uint32_t> tokenChainIdx;
+  std::vector<int> tokenResIds;
+  outTokens.reserve((size_t)std::max(T, 0));
+  tokenChainIdx.reserve((size_t)std::max(T, 0));
+  tokenResIds.reserve((size_t)std::max(T, 0));
+
+  int serial = 1;
+  for (size_t c = 0; c < nChains; ++c) {
+    const bioemu2::Chain& chain = job.chains[c];
+    const std::string& id = chain.id;
+    const std::string& qId = quotedChainIds[c];
+    const bool polymerChain = chain.kind == "protein" || chain.kind == "rna" || chain.kind == "dna";
+    const bool nucleicChain = chain.kind == "dna" || chain.kind == "rna";
+    std::vector<int> modPositions;
+    if (!chain.modifications.empty()) {
+      modPositions.reserve(chain.modifications.size());
+      for (const auto& m : chain.modifications) modPositions.push_back(m.position);
+      std::sort(modPositions.begin(), modPositions.end());
+    }
+    const std::vector<int>* outResMap = nullptr;
+    if (polymerChain && !numbering.output.empty()) {
+      auto pa = polymerAsym.find(id);
+      if (pa != polymerAsym.end()) {
+        auto nm = numbering.output.find(pa->second);
+        if (nm != numbering.output.end()) outResMap = &nm->second;
+      }
+    }
+    const char letterChar = id.size() == 1 ? id[0] : CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()];
+    int lastToken = -1;
+    for (int atom : atomsOfChain[c]) {
+      const auto& ak = F.atomKeys[(size_t)atom];
+      const int residue = std::get<1>(ak);
+      const std::string& name = std::get<2>(ak);
+      const int outRes = outResMap ? outResMap->at((size_t)(residue - 1)) : residue;
+      const int token = F.tokenIdxAtAtom[(size_t)atom];
+      if (token != lastToken) {
+        outTokens.push_back(token);
+        tokenChainIdx.push_back((uint32_t)c);
+        tokenResIds.push_back(outRes);
+        lastToken = token;
+      }
+      const bool het = !polymerChain ||
+                       (!modPositions.empty() && std::binary_search(modPositions.begin(), modPositions.end(), residue));
+      const std::string& rawLabel = F.labels[(size_t)atom];
+      char paddedResBuf[3];
+      std::string_view resView(rawLabel);
+      if (!het && nucleicChain && rawLabel != "UNK" && rawLabel.size() < 3) {
+        const size_t pad = 3 - rawLabel.size();
+        std::memset(paddedResBuf, ' ', pad);
+        std::memcpy(paddedResBuf + pad, rawLabel.data(), rawLabel.size());
+        resView = std::string_view(paddedResBuf, 3);
+      }
+      const int z = F.element[(size_t)atom];
+      const BxElemInfo& elem = elemTbl[(z >= 1 && z <= maxElemZ) ? (size_t)z : 0];
+      if (hasDeclared) {
+        const int ord = (int)atomOrder.size();
+        atomOrder[AtomKeyView{std::get<0>(ak), residue, name}] = ord;
+      }
+
+      if (!atomMetadata.empty()) atomMetadata.push_back(',');
+      atomMetadata.push_back('[');
+      appendIntFast(atomMetadata, atom);
+      atomMetadata.push_back(',');
+      atomMetadata.append(qId);
+      atomMetadata.push_back(',');
+      appendIntFast(atomMetadata, outRes);
+      atomMetadata.push_back(',');
+      appendJsonQuote(atomMetadata, resView);
+      atomMetadata.push_back(',');
+      appendJsonQuote(atomMetadata, name);
+      atomMetadata.push_back(',');
+      atomMetadata.append(elem.quotedUpper);
+      atomMetadata.push_back(',');
+      appendIntFast(atomMetadata, F.molType[(size_t)atom] + 1);
+      atomMetadata.append(het ? ",1]" : ",0]", 3);
+
+      char line[128];
+      char* p = line;
+      std::memcpy(p, het ? "HETATM" : "ATOM  ", 6);
+      p += 6;
+      p = pdb_detail::writeUintPadded5(p, (uint32_t)(serial % 100000));
+      *p++ = ' ';
+      if (name.size() < 4 && elem.oneChar) {
+        *p++ = ' ';
+        std::memcpy(p, name.data(), name.size());
+        p += name.size();
+        if (name.size() < 3) { std::memset(p, ' ', 3 - name.size()); p += 3 - name.size(); }
+      } else {
+        const size_t nCopy = std::min<size_t>(name.size(), 4);
+        std::memcpy(p, name.data(), nCopy);
+        p += nCopy;
+        if (nCopy < 4) { std::memset(p, ' ', 4 - nCopy); p += 4 - nCopy; }
+      }
+      *p++ = ' ';
+      {
+        const size_t rnLen = std::min<size_t>(resView.size(), 3);
+        if (rnLen < 3) { std::memset(p, ' ', 3 - rnLen); p += 3 - rnLen; }
+        std::memcpy(p, resView.data(), rnLen);
+        p += rnLen;
+      }
+      *p++ = ' ';
+      *p++ = letterChar;
+      char rbuf[16];
+      auto [rptr, rec] = std::to_chars(rbuf, rbuf + sizeof rbuf, outRes);
+      (void)rec;
+      const size_t rlen = (size_t)(rptr - rbuf);
+      if (rlen < 4) {
+        const size_t lp = 4 - rlen;
+        std::memset(p, ' ', lp);
+        std::memcpy(p + lp, rbuf, rlen);
+        std::memset(p + 4, ' ', 4);
+        p += 8;
+      } else if (rlen < 8) {
+        std::memcpy(p, rbuf, rlen);
+        std::memset(p + rlen, ' ', 8 - rlen);
+        p += 8;
+      } else {
+        std::memcpy(p, rbuf, rlen);
+        p += rlen;
+      }
+      if (collectLinks) {
+        const int linkRes = (rlen <= 5) ? outRes : std::stoi(std::string(line + 22, 5));
+        if (linkResidueTargets.count(packLinkRes(letterChar, linkRes))) {
+          const std::string_view atomField = trimWsView(std::string_view(line + 12, 4));
+          std::string key;
+          key.reserve(20);
+          key.push_back(letterChar);
+          key.push_back(':');
+          appendIntFast(key, linkRes);
+          key.push_back(':');
+          key.append(atomField.data(), atomField.size());
+          linkHeads.emplace(std::move(key), std::string(line, 27));
+        }
+      }
+      p = pdb_detail::writeExactIntPadded8(p, (uint32_t)(atom / 1000));
+      p = pdb_detail::writeExactIntPadded8(p, (uint32_t)(atom % 1000));
+      std::memcpy(p, "   0.000  1.00  0.00          ", 30);
+      p += 30;
+      std::memcpy(p, elem.pdbCol, elem.pdbColLen);
+      p += elem.pdbColLen;
+      *p++ = '\n';
+      pdb.append(line, (size_t)(p - line));
+      ++serial;
+    }
+    pdb.append("TER\n", 4);
+  }
   // ...and a LINK record for each declared bond (a crosslink's two among them), first (export_input.mjs): the native
   // port copies every line that is not an atom record, so the fold's PDB carries them
-  {
-    std::map<std::string, std::string> letterOf;
-    for (size_t c = 0; c < chainOrder.size(); ++c)
-      letterOf[chainOrder[c]] = chainOrder[c].size() == 1 ? chainOrder[c] : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]);
-    auto letter = [&](const std::string& id) { auto it = letterOf.find(id); return it == letterOf.end() ? id : it->second; };
-    std::vector<std::pair<LinkEnd, LinkEnd>> bonds;
-    for (auto& [a, b] : declared)
-      bonds.push_back({LinkEnd{letter(a.chain), outputResidue(a.chain, a.residue), a.atom}, LinkEnd{letter(b.chain), outputResidue(b.chain, b.residue), b.atom}});
-    std::vector<std::string> records;
-    for (size_t at = 0; at < pdb.size();) {
-      size_t end = pdb.find('\n', at);
-      records.push_back(pdb.substr(at, end - at));
-      at = end == std::string::npos ? pdb.size() : end + 1;
-    }
+  if (hasDeclared && !linkHeads.empty()) {
     std::string links;
-    for (auto& line : pdbLinkRecords(records, bonds)) links += line + "\n";
-    pdb = links + pdb;
+    links.reserve(linkBonds.size() * 74);
+    for (const auto& [from, to] : linkBonds) {
+      auto a = linkHeads.find(from.chain + ":" + std::to_string(from.residue) + ":" + from.atom);
+      auto b = linkHeads.find(to.chain + ":" + std::to_string(to.residue) + ":" + to.atom);
+      if (a != linkHeads.end() && b != linkHeads.end()) {
+        links += linkLine(a->second, b->second);
+        links.push_back('\n');
+      }
+    }
+    if (!links.empty()) {
+      pdb.append("END\n", 4);
+      links.append(pdb);
+      out.pdb = std::move(links);
+    } else {
+      pdb.append("END\n", 4);
+      out.pdb = std::move(pdb);
+    }
+  } else {
+    pdb.append("END\n", 4);
+    out.pdb = std::move(pdb);
   }
-  out.pdb = pdb + "END\n";
-  std::string conf = "{\"tokens\":[";
-  for (size_t i = 0; i < outTokens.size(); ++i) conf += (i ? "," : "") + std::to_string(outTokens[i]);
-  conf += "],\"token_chain_ids\":[";
-  for (size_t i = 0; i < tokenChainIds.size(); ++i) conf += (i ? "," : "") + jsonQuote(tokenChainIds[i]);
-  conf += "],\"token_res_ids\":[";
-  for (size_t i = 0; i < tokenResIds.size(); ++i) conf += (i ? "," : "") + std::to_string(tokenResIds[i]);
-  conf += "],\"atoms\":[" + atomMetadata + "],\"bonds\":[";
+
+  std::string conf;
+  conf.reserve(outTokens.size() * 16 + atomMetadata.size() + declared.size() * 16 + 128);
+  conf.append("{\"tokens\":[", 11);
+  for (size_t i = 0; i < outTokens.size(); ++i) {
+    if (i) conf.push_back(',');
+    appendIntFast(conf, outTokens[i]);
+  }
+  conf.append("],\"token_chain_ids\":[", 21);
+  for (size_t i = 0; i < tokenChainIdx.size(); ++i) {
+    if (i) conf.push_back(',');
+    conf.append(quotedChainIds[tokenChainIdx[i]]);
+  }
+  conf.append("],\"token_res_ids\":[", 19);
+  for (size_t i = 0; i < tokenResIds.size(); ++i) {
+    if (i) conf.push_back(',');
+    appendIntFast(conf, tokenResIds[i]);
+  }
+  conf.append("],\"atoms\":[", 11);
+  conf.append(atomMetadata);
+  conf.append("],\"bonds\":[", 11);
   bool firstBond = true;
-  for (auto& [a, b] : declared) {
-    auto ai = atomOrder.find({a.chain, a.residue, a.atom}), bi = atomOrder.find({b.chain, b.residue, b.atom});
+  for (const auto& [a, b] : declared) {
+    auto ai = atomOrder.find(AtomKeyView{a.chain, a.residue, a.atom});
+    auto bi = atomOrder.find(AtomKeyView{b.chain, b.residue, b.atom});
     if (ai == atomOrder.end() || bi == atomOrder.end()) throw std::runtime_error("Output bond references a missing atom");
-    conf += std::string(firstBond ? "" : ",") + "[" + std::to_string(ai->second) + "," + std::to_string(bi->second) + "]";
+    if (!firstBond) conf.push_back(',');
+    conf.push_back('[');
+    appendIntFast(conf, ai->second);
+    conf.push_back(',');
+    appendIntFast(conf, bi->second);
+    conf.push_back(']');
     firstBond = false;
   }
-  out.confidence = conf + "]";
-  if (needPhysicality) out.confidence += ",\"physicality\":" +
-      input::dump(bioemu2::physicality::metadata(F, job, outputResidue));
-  out.confidence += "}";
+  conf.push_back(']');
+  if (needPhysicality) {
+    conf.append(",\"physicality\":", 15);
+    conf.append(input::dump(bioemu2::physicality::metadata(F, job, outputResidue)));
+  }
+  conf.push_back('}');
+  out.confidence = std::move(conf);
   out.said = std::to_string(T) + " tokens, " + std::to_string(F.atoms) + " atoms (" + std::to_string(N) + " padded), "
            + std::to_string(S) + " MSA rows, " + mode
            + (!hasX0 ? "" : ", propagating " + jsNumber(propagationSteps) + " step(s)") + " -> " + args.positional;
