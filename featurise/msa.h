@@ -670,7 +670,6 @@ inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut,
   const __m256i vDash = _mm256_set1_epi8('-');
   const __m256i vDot = _mm256_set1_epi8('.');
   const __m256i vA = _mm256_set1_epi8('A');
-  const __m256i v15 = _mm256_set1_epi8(15);
   const __m256i v16 = _mm256_set1_epi8(16);
   const __m256i vAmbLo = _mm256_setr_epi8(
       0, -128, 0, 0, 0, 0, 0, 0, 0, -128, 0, 0, 0, 0, -128, 0,
@@ -678,35 +677,35 @@ inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut,
   const __m256i vAmbHi = _mm256_setr_epi8(
       0, 0, 0, 0, -128, 0, 0, 0, 0, -128, 0, 0, 0, 0, 0, 0,
       0, 0, 0, 0, -128, 0, 0, 0, 0, -128, 0, 0, 0, 0, 0, 0);
-  (void)v15; (void)v16; (void)vAmbLo; (void)vAmbHi;
-  __m256i validAcc = _mm256_set1_epi8(-1);
-  __m256i dashAcc = _mm256_setzero_si256();
   __m256i ambAcc = _mm256_setzero_si256();
-  (void)dashAcc;
   int aligned = 0;
-  // Branchless 32B/iter loop: eliminates unpredictable all-aligned branch mispredicts on insertion-rich rows.
   while (p + 32 <= pe) {
     const __m256i v = _mm256_loadu_si256((const __m256i*)p);
     const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoA), _mm256_cmpgt_epi8(vHiZ, v));
     const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
-    if constexpr (ForbidDash) dashAcc = _mm256_or_si256(dashAcc, isDash);
+    if constexpr (ForbidDash) {
+      if (_mm256_movemask_epi8(isDash) != 0) return false;
+    }
     const __m256i isAligned = _mm256_or_si256(isUp, isDash);
+    if constexpr (AnyLetter || !NeedAmbig) {
+      if (_mm256_movemask_epi8(isAligned) == -1) {
+        aligned += 32;
+        p += 32;
+        continue;
+      }
+    }
     const __m256i isLower = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
     const __m256i isValid = _mm256_or_si256(_mm256_or_si256(isAligned, isLower), _mm256_cmpeq_epi8(v, vDot));
-    validAcc = _mm256_and_si256(validAcc, isValid);
+    if (_mm256_movemask_epi8(isValid) != -1) return false;
     if constexpr (!AnyLetter && NeedAmbig) {
       const __m256i idx = _mm256_sub_epi8(v, vA);
-      const __m256i isHi = _mm256_cmpgt_epi8(idx, v15);
+      const __m256i isHi = _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(15));
       const __m256i aLo = _mm256_shuffle_epi8(vAmbLo, idx);
       const __m256i aHi = _mm256_shuffle_epi8(vAmbHi, _mm256_sub_epi8(idx, v16));
       ambAcc = _mm256_or_si256(ambAcc, _mm256_and_si256(isUp, _mm256_blendv_epi8(aLo, aHi, isHi)));
     }
     aligned += popcnt32((uint32_t)_mm256_movemask_epi8(isAligned));
     p += 32;
-  }
-  if (_mm256_movemask_epi8(validAcc) != -1) return false;
-  if constexpr (ForbidDash) {
-    if (_mm256_movemask_epi8(dashAcc) != 0) return false;
   }
   const auto& lut = AnyLetter ? RAW_SCAN_ANY_LUT : RAW_SCAN_PROT_LUT;
   uint8_t flags = (!AnyLetter && NeedAmbig && _mm256_movemask_epi8(ambAcc) != 0) ? 0x02u : 0x00u;
