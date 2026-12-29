@@ -1,6 +1,5 @@
 // Byte-exact parity, edge-case, error-contract, and benchmark test for featurise/af2_weights.h.
 #include <algorithm>
-#include <cassert>
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -167,17 +166,33 @@ std::string catchMsg(F&& fn) {
   return "<NO_THROW>";
 }
 
+void check(bool cond, const char* msg) {
+  if (!cond) {
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+    std::exit(1);
+  }
+}
+
+void checkEq(const std::string& got, const char* expected, const char* label) {
+  if (got != expected) {
+    std::fprintf(stderr, "FAIL %s: got='%s' expected='%s'\n", label, got.c_str(), expected);
+    std::exit(1);
+  }
+}
+
 void testAllCases(bool dump) {
   struct Case {
     const char* name;
     Shapes sh;
+    size_t wantLines;
+    uint64_t wantFnv;
   };
   std::vector<Case> cases;
-  cases.push_back({"monomer_full_48", makeCheckpoint(false, true, true, false, 48, 4)});
-  cases.push_back({"multimer_split_48", makeCheckpoint(true, true, false, false, 48, 4)});
-  cases.push_back({"multimer_fused_ipa_4", makeCheckpoint(true, true, true, false, 4, 2)});
-  cases.push_back({"monomer_notmpl_4", makeCheckpoint(false, false, true, false, 4, 1)});
-  cases.push_back({"multimer_notmpl_4", makeCheckpoint(true, false, false, false, 4, 1)});
+  cases.push_back({"monomer_full_48", makeCheckpoint(false, true, true, false, 48, 4), 9539, 0x78989dcb0bc8b658ULL});
+  cases.push_back({"multimer_split_48", makeCheckpoint(true, true, false, false, 48, 4), 9529, 0xf7973dc1a35d8a86ULL});
+  cases.push_back({"multimer_fused_ipa_4", makeCheckpoint(true, true, true, false, 4, 2), 1259, 0xd405c3c1465570a3ULL});
+  cases.push_back({"monomer_notmpl_4", makeCheckpoint(false, false, true, false, 4, 1), 1021, 0xac6da365d262a214ULL});
+  cases.push_back({"multimer_notmpl_4", makeCheckpoint(true, false, false, false, 4, 1), 1011, 0xb45f0c93323353beULL});
 
   for (const auto& c : cases) {
     auto lines = lf::weights::af2BlobWeightLines(c.sh);
@@ -186,7 +201,8 @@ void testAllCases(bool dump) {
     if (dump) {
       for (const auto& l : lines) std::printf("  %s\n", l.c_str());
     }
-    assert(!lines.empty());
+    check(lines.size() == c.wantLines, "unexpected line count for checkpoint case");
+    check(h == c.wantFnv, "unexpected FNV digest for checkpoint case");
   }
 
   // Test af2LeafLines directly: distogram head, template-free absent section, duplicate right half (last wins),
@@ -216,21 +232,33 @@ void testAllCases(bool dump) {
     add("structureModule", "fold_iteration/invariant_point_attention/k_scalar_projection/bias", "ksb", {4, 8});
     add("confidenceHeads", "predictedLddt/logits/weights", "plddt_w", {16, 50});
     add("confidenceHeads", "predictedAlignedError/logits/weights", "pae_w", {16, 64});
+    // Empty-prefix confidenceHeads: must NOT match "/affine_update/" via the prepended "w/".
+    add("confidenceHeads", "affine_update/weights", "conf_au", {16, 6});
     // Distogram head
     sh.shape["af2DistogramHalfLogitsWeights"] = {16, 64};
     sh.shape["af2DistogramHalfLogitsBias"] = {64};
     auto lines = lf::weights::af2LeafLines(leaves, sh, false);
+    const uint64_t hMono = fnv1aLines(lines);
     std::printf("CASE leaf_edges_mono lines=%zu fnv=%016llx\n",
-                lines.size(), static_cast<unsigned long long>(fnv1aLines(lines)));
+                lines.size(), static_cast<unsigned long long>(hMono));
     if (dump) {
       for (const auto& l : lines) std::printf("  %s\n", l.c_str());
     }
+    check(lines.size() == 76 && hMono == 0xe993445d79397b33ULL, "leaf_edges_mono mismatch");
+    bool sawRawAffine = false;
+    for (const auto& l : lines) {
+      if (l.find("w/affine_update/weights") != std::string::npos) sawRawAffine = true;
+      check(l.find("w/quat_rigid/rigid") == std::string::npos, "confidenceHeads affine_update must not rewrite");
+    }
+    check(sawRawAffine, "expected un-rewritten w/affine_update/weights line");
     auto linesM = lf::weights::af2LeafLines(leaves, sh, true);
+    const uint64_t hMulti = fnv1aLines(linesM);
     std::printf("CASE leaf_edges_multi lines=%zu fnv=%016llx\n",
-                linesM.size(), static_cast<unsigned long long>(fnv1aLines(linesM)));
+                linesM.size(), static_cast<unsigned long long>(hMulti));
     if (dump) {
       for (const auto& l : linesM) std::printf("  %s\n", l.c_str());
     }
+    check(linesM.size() == 76 && hMulti == 0xcda9f9654b245f7aULL, "leaf_edges_multi mismatch");
   }
 
   // Error contracts (exact messages preserved!)
@@ -238,36 +266,44 @@ void testAllCases(bool dump) {
     const std::string root = "alphafold/alphafold_iteration/";
     // 1. Not an AF2 checkpoint
     Shapes s0;
-    std::printf("ERR not_af2=%s\n", catchMsg([&] { (void)lf::weights::af2BlobWeightLines(s0); }).c_str());
+    checkEq(catchMsg([&] { (void)lf::weights::af2BlobWeightLines(s0); }),
+            "not an AlphaFold 2 checkpoint (no relative encoding)", "not_af2");
 
     // 2. Partial template embedder + outside-root record (template error must win!)
     Shapes s1 = makeCheckpoint(false, false, true, false, 1, 0);
     s1.shape[root + "evoformer/template_projection/weights"] = {64, 128};
     s1.shape["bad_outside/foo"] = {1};
-    std::printf("ERR partial_tmpl_prio=%s\n", catchMsg([&] { (void)lf::weights::af2BlobWeightLines(s1); }).c_str());
+    checkEq(catchMsg([&] { (void)lf::weights::af2BlobWeightLines(s1); }),
+            "this AlphaFold 2 checkpoint has part of a template embedder (no evoformer/template_embedding/, "
+            "evoformer/template_single_embedding/): a template-free model has none of it and every other model all of it",
+            "partial_tmpl_prio");
 
     // 3. Outside-root record
     Shapes s2 = makeCheckpoint(false, false, true, false, 1, 0);
     s2.shape["zzz_outside/foo"] = {1};
-    std::printf("ERR outside_root=%s\n", catchMsg([&] { (void)lf::weights::af2BlobWeightLines(s2); }).c_str());
+    checkEq(catchMsg([&] { (void)lf::weights::af2BlobWeightLines(s2); }),
+            "an AlphaFold 2 record outside alphafold/alphafold_iteration/: zzz_outside/foo", "outside_root");
 
     // 4. Partial section in af2LeafLines
     Shapes s3;
     s3.shape["p1"] = {4};
     std::vector<Af2Leaf> l3 = {{"templateEmbedding", "a/w", "p1"}, {"templateEmbedding", "a/b", "missing"}};
-    std::printf("ERR partial_sec=%s\n", catchMsg([&] { (void)lf::weights::af2LeafLines(l3, s3, false); }).c_str());
+    checkEq(catchMsg([&] { (void)lf::weights::af2LeafLines(l3, s3, false); }),
+            "templateEmbedding is only partly in this bundle (1 of 2 tensors absent)", "partial_sec");
 
     // 5. Missing triangle-mult right half
     Shapes s4;
     s4.shape["lp"] = {4, 4};
     std::vector<Af2Leaf> l4 = {{"evoformerStack", "triangle_multiplication_outgoing/left_projection/weights", "lp"}};
-    std::printf("ERR missing_right=%s\n", catchMsg([&] { (void)lf::weights::af2LeafLines(l4, s4, false); }).c_str());
+    checkEq(catchMsg([&] { (void)lf::weights::af2LeafLines(l4, s4, false); }),
+            "triangle_multiplication_outgoing/left_projection/weights has no right half in the bundle", "missing_right");
 
     // 6. Missing IPA required tensor
     Shapes s5;
     s5.shape["qpb"] = {12};
     std::vector<Af2Leaf> l5 = {{"structureModule", "fold_iteration/invariant_point_attention/q_point_local/bias", "qpb"}};
-    std::printf("ERR missing_ipa=%s\n", catchMsg([&] { (void)lf::weights::af2LeafLines(l5, s5, false); }).c_str());
+    checkEq(catchMsg([&] { (void)lf::weights::af2LeafLines(l5, s5, false); }),
+            "missing IPA tensor: trainable_point_weights", "missing_ipa");
 
     // 7. Invalid half projection width
     Shapes s6;
@@ -277,7 +313,8 @@ void testAllCases(bool dump) {
         {"evoformerStack", "triangle_multiplication_outgoing/left_projection/weights", "lp"},
         {"evoformerStack", "triangle_multiplication_outgoing/right_projection/weights", "rp"},
     };
-    std::printf("ERR bad_half=%s\n", catchMsg([&] { (void)lf::weights::af2LeafLines(l6, s6, false); }).c_str());
+    checkEq(catchMsg([&] { (void)lf::weights::af2LeafLines(l6, s6, false); }),
+            "lp: invalid half projection width", "bad_half");
 
     // 8. Invalid IPA H=0
     Shapes s7;
@@ -293,30 +330,33 @@ void testAllCases(bool dump) {
         {"structureModule", "fold_iteration/invariant_point_attention/q_scalar/bias", "qsb"},
         {"structureModule", "fold_iteration/invariant_point_attention/q_scalar/weights", "qsw"},
     };
-    std::printf("ERR bad_H=%s\n", catchMsg([&] { (void)lf::weights::af2LeafLines(l7, s7, false); }).c_str());
+    checkEq(catchMsg([&] { (void)lf::weights::af2LeafLines(l7, s7, false); }),
+            "invalid IPA head count H=0", "bad_H");
 
     // 9. Public helpers: rowMajor, replaceAll, af2SectionPrefixes
-    assert(lf::weights::replaceAll("a/b/a", "a", "xy") == "xy/b/xy");
-    assert(lf::weights::replaceAll("unchanged", "z", "q") == "unchanged");
+    check(lf::weights::replaceAll("a/b/a", "a", "xy") == "xy/b/xy", "replaceAll multi");
+    check(lf::weights::replaceAll("unchanged", "z", "q") == "unchanged", "replaceAll miss");
     auto rm = lf::weights::rowMajor({2, 3, 4});
-    assert((rm == std::vector<long long>{12, 4, 1}));
+    check((rm == std::vector<long long>{12, 4, 1}), "rowMajor");
     auto px = lf::weights::af2SectionPrefixes(true);
-    assert(px.at("templateEmbedding") == "evoformer/");
+    check(px.at("templateEmbedding") == "evoformer/", "af2SectionPrefixes multimer");
     auto px0 = lf::weights::af2SectionPrefixes(false);
-    assert(px0.at("templateEmbedding") == "evoformer/template_embedding/");
+    check(px0.at("templateEmbedding") == "evoformer/template_embedding/", "af2SectionPrefixes monomer");
   }
 
-  // Edge case: left_projection/ with NO leading slash in L.path (matches stock rightPath == L.path behavior)
+  // Edge case: left_projection/ with NO leading slash in key (empty confidenceHeads prefix).
   {
     Shapes sh;
     sh.shape["lp"] = {4, 4};
     sh.shape["lp2"] = {4, 4};
     std::vector<Af2Leaf> leaves = {
-        {"evoformerStack", "triangle_multiplication_outgoing/left_projection/weights", "lp"},
-        {"evoformerStack", "triangle_multiplication_outgoing/right_projection/weights", "lp2"},
+        {"confidenceHeads", "triangle_multiplication_outgoingleft_projection/weights", "lp"},
+        {"confidenceHeads", "triangle_multiplication_outgoingright_projection/weights", "lp2"},
     };
     auto lines = lf::weights::af2LeafLines(leaves, sh, false);
-    std::printf("CASE tri_ok lines=%zu fnv=%016llx\n", lines.size(), static_cast<unsigned long long>(fnv1aLines(lines)));
+    const uint64_t hTri = fnv1aLines(lines);
+    std::printf("CASE tri_ok lines=%zu fnv=%016llx\n", lines.size(), static_cast<unsigned long long>(hTri));
+    check(lines.size() == 17 && hTri == 0x85c99ee020ee4c0eULL, "tri_ok slashless left_projection mismatch");
   }
 
   std::printf("ALL_PARITY_CHECKS_OK\n");

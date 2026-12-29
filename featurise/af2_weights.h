@@ -261,7 +261,6 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
     const std::string_view pref = sectionPrefixView(L.section, multimer);
     key.clear();
     key.reserve(2 + pref.size() + pathView.size() + 32);
-    key.append("w/");
     key.append(pref);
     key.append(pathView);
 
@@ -304,11 +303,13 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
         const size_t pOff = parts.size();
         parts.push_back({rank, halfOff, dstStrideOff, srcStrideOff, 0, 0, L.tensor});
         parts.push_back({rank, halfOff, dstStrideOff, srcStrideOff, half.back(), 0, rightTensor});
+        key.insert(0, "w/");
         const size_t cut = key.rfind('/');
         out.push_back({key, cut, shapeOff, rank, pOff, 2, false});
         continue;
       }
     }
+    key.insert(0, "w/");
 
     const size_t ipaPos = L.path.rfind(kIpa);
     if (ipaPos != std::string_view::npos && hasIpaQPointBias) {
