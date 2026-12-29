@@ -564,6 +564,57 @@ struct FlatMat2D {
   size_t rows = 0;
   size_t cols = 0;
   std::vector<double> data;
+  std::unique_ptr<uint16_t[]> centiData;
+  size_t centiSize = 0;
+  size_t centiCap = 0;
+  bool isCenti = false;
+
+  size_t size() const noexcept { return isCenti ? centiSize : data.size(); }
+  bool empty() const noexcept { return size() == 0; }
+  double at(size_t idx) const {
+    if (isCenti) return detail_num::centiFmtTable().exactVal[centiData[idx]];
+    return data[idx];
+  }
+  void clear() noexcept {
+    rows = cols = 0;
+    isCenti = false;
+    centiSize = centiCap = 0;
+    centiData.reset();
+    data.clear();
+  }
+  void release() noexcept {
+    clear();
+    std::vector<double>{}.swap(data);
+  }
+  void ensureCentiCap(size_t needed) {
+    if (needed <= centiCap) return;
+    size_t newCap = centiCap ? centiCap : 256;
+    while (newCap < needed) {
+      if (newCap > SIZE_MAX / 2) { newCap = needed; break; }
+      newCap *= 2;
+    }
+    std::unique_ptr<uint16_t[]> next(new uint16_t[newCap]);
+    if (centiSize > 0) std::memcpy(next.get(), centiData.get(), centiSize * sizeof(uint16_t));
+    centiData = std::move(next);
+    centiCap = newCap;
+  }
+  void reserveCentiExact(size_t cap) {
+    if (cap <= centiCap) return;
+    std::unique_ptr<uint16_t[]> next(new uint16_t[cap]);
+    if (centiSize > 0) std::memcpy(next.get(), centiData.get(), centiSize * sizeof(uint16_t));
+    centiData = std::move(next);
+    centiCap = cap;
+  }
+  void promoteToDouble(size_t validCount, size_t reserveHint = 0) {
+    const auto& exact = detail_num::centiFmtTable().exactVal;
+    data.clear();
+    data.reserve(reserveHint > validCount ? reserveHint : (validCount + 16));
+    const uint16_t* src = centiData.get();
+    for (size_t i = 0; i < validCount; ++i) data.push_back(exact[src[i]]);
+    centiData.reset();
+    centiSize = centiCap = 0;
+    isCenti = false;
+  }
 };
 
 struct FastConfEntry {
@@ -586,7 +637,7 @@ struct FastConfDoc {
   }
   Json& fieldJson(const std::string& key) {
     if (auto* e = find(key)) {
-      if (e->isFlat) { e->isFlat = false; std::vector<double>{}.swap(e->mat.data); e->mat.rows = e->mat.cols = 0; e->val = Json{}; }
+      if (e->isFlat) { e->isFlat = false; e->mat.release(); e->val = Json{}; }
       return e->val;
     }
     entries.push_back({key, false, Json{}, {}});
@@ -594,114 +645,229 @@ struct FastConfDoc {
   }
 };
 
-// Try parsing a rectangular 2D array of finite JSON numbers directly into a contiguous double buffer
-// (12x smaller than std::vector<std::vector<Json>>, zero per-element Json ctor/dtor churn).
+// Fast 0-ULP exact parser for non-negative 0..100 decimals with 0..2 fractional digits (requires cur + 7 <= end).
+// Returns centi index 0..10000 and advances cur, or returns -1 to defer to JsonReader::readNumber().
+inline int tryFastCentiToken(const char*& cur) noexcept {
+  const char* q = cur;
+  int ip = 0;
+  if (*q == '0') {
+    ++q;
+    if ((unsigned)(*q - '0') <= 9u) return -1;
+  } else {
+    ip = *q++ - '0';
+    if ((unsigned)(*q - '0') <= 9u) {
+      ip = ip * 10 + (*q++ - '0');
+      if ((unsigned)(*q - '0') <= 9u) {
+        ip = ip * 10 + (*q++ - '0');
+        if (ip > 100 || (unsigned)(*q - '0') <= 9u) return -1;
+      }
+    }
+  }
+  int fp = 0;
+  if (*q == '.') {
+    ++q;
+    unsigned d1 = (unsigned)(*q - '0');
+    if (d1 > 9u) return -1;
+    fp = (int)d1 * 10;
+    ++q;
+    unsigned d2 = (unsigned)(*q - '0');
+    if (d2 <= 9u) {
+      fp += (int)d2;
+      ++q;
+      if ((unsigned)(*q - '0') <= 9u) return -1;
+    }
+  }
+  const char endc = *q;
+  const int k = ip * 100 + fp;
+  if (k <= detail_num::CentiFmtTable::kMaxCenti &&
+      (endc == ',' || endc == ']' || endc == ' ' || endc == '\n' || endc == '\r' || endc == '\t')) {
+    cur = q;
+    return k;
+  }
+  return -1;
+}
+
+// Try parsing a rectangular 2D array of finite JSON numbers directly into a compact uint16_t centi-index slab
+// (0..10000 => 0.00..100.00, 4x smaller than double, uninitialized allocation + raw pointer writes after row 0),
+// automatically promoting to std::vector<double> if any element falls outside the exact centi table.
 // Returns false on any non-numeric element, ragged rows, empty array, or syntax edge so caller falls back cleanly.
 inline bool tryParseFlatMat2D(JsonReader& r, FlatMat2D& out) {
-  const char* d = r.text().data();
+  const char* const base = r.text().data();
   const size_t n = r.text().size();
-  size_t p = r.pos();
-  if (p >= n || d[p] != '[') return false;
+  const char* const end = base + n;
+  const char* p = base + r.pos();
+  if (p >= end || *p != '[') return false;
   ++p;
   auto skipWs = [&] {
-    while (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) ++p;
+    while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
   };
   skipWs();
-  if (p >= n || d[p] != '[') return false;
-  out.rows = 0;
-  out.cols = 0;
-  out.data.clear();
+  if (p >= end || *p != '[') return false;
+  out.clear();
+  out.isCenti = true;
   const auto& centi = detail_num::centiFmtTable();
+
   for (;;) {
-    if (p >= n || d[p] != '[') return false;
+    if (p >= end || *p != '[') return false;
     ++p;
     skipWs();
-    if (p >= n || d[p] == ']') return false;  // empty inner row -> fallback
+    if (p >= end || *p == ']') return false;  // empty inner row -> fallback
+    const bool firstRow = (out.rows == 0);
+    if (!firstRow && (out.rows > SIZE_MAX / out.cols || out.rows * out.cols > SIZE_MAX - out.cols)) return false;
+    const size_t rowBase = firstRow ? 0 : (out.rows * out.cols);
     size_t col = 0;
-    for (;;) {
-      if (p >= n) return false;
-      const char ch = d[p];
-      double val;
-      // Fast 0-ULP exact path for non-negative 0..100 decimals with 0..2 fractional digits (PAE, contact_probs).
-      // Matches strict JSON grammar (no leading zero before another digit, no trailing dot) and exact IEEE-754 double.
-      bool fastHit = false;
-      if ((unsigned)(ch - '0') <= 9u && p + 7 <= n) {
-        const char* q = d + p;
-        int ip = 0;
-        if (*q == '0') {
-          ++q;
-          if ((unsigned)(*q - '0') <= 9u) goto slow_num;  // leading zero -> let JsonReader throw exact error
-        } else {
-          ip = *q++ - '0';
-          if ((unsigned)(*q - '0') <= 9u) {
-            ip = ip * 10 + (*q++ - '0');
-            if ((unsigned)(*q - '0') <= 9u) {
-              ip = ip * 10 + (*q++ - '0');
-              if (ip > 100 || (unsigned)(*q - '0') <= 9u) goto slow_num;
+
+    // Hot path: rows >= 1 in compact uint16_t centi mode — raw pointer writes, no firstRow/isCenti branches per element.
+    if (!firstRow && out.isCenti) {
+      const size_t cols = out.cols;
+      out.ensureCentiCap(rowBase + cols);
+      uint16_t* const rowDst = out.centiData.get() + rowBase;
+      for (;;) {
+        if (p >= end || col >= cols) return false;
+        const char ch = *p;
+        if ((unsigned)(ch - '0') <= 9u && p + 7 <= end) {
+          const int k = tryFastCentiToken(p);
+          if (k >= 0) {
+            rowDst[col++] = (uint16_t)k;
+            if (p < end && *p == ',') {
+              ++p;
+              if (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) skipWs();
+              continue;
             }
+            if (p < end && *p == ']') { ++p; break; }
+            skipWs();
+            if (p < end && *p == ',') { ++p; skipWs(); continue; }
+            if (p < end && *p == ']') { ++p; break; }
+            return false;
+          }
+        } else if (ch != '-' && (unsigned)(ch - '0') > 9u) {
+          return false;
+        }
+        // Slow number inside hot centi row: parse via JsonReader and stay centi if bit-exact, else promote.
+        r.setPos((size_t)(p - base));
+        const double val = r.readNumber();
+        p = base + r.pos();
+        bool staysCenti = false;
+        int k = 0;
+        if (!std::signbit(val) && val >= 0.0 && val <= 100.0) {
+          k = (int)(val * 100.0 + 0.5);
+          if ((unsigned)k <= (unsigned)detail_num::CentiFmtTable::kMaxCenti && val == centi.exactVal[k]) {
+            staysCenti = true;
           }
         }
-        int fp = 0;
-        if (*q == '.') {
-          ++q;
-          unsigned d1 = (unsigned)(*q - '0');
-          if (d1 > 9u) goto slow_num;
-          fp = (int)d1 * 10;
-          ++q;
-          unsigned d2 = (unsigned)(*q - '0');
-          if (d2 <= 9u) {
-            fp += (int)d2;
-            ++q;
-            if ((unsigned)(*q - '0') <= 9u) goto slow_num;
+        if (staysCenti) {
+          rowDst[col++] = (uint16_t)k;
+        } else {
+          const size_t hint = (cols > 0 && cols <= 16384 && cols * cols <= n) ? (cols * cols) : 0;
+          out.promoteToDouble(rowBase + col, hint);
+          out.data.push_back(val);
+          ++col;
+          // Finish remaining columns of this row in double mode.
+          if (p < end && *p == ',') {
+            ++p;
+            if (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) skipWs();
+            goto continue_generic_row;
           }
+          if (p < end && *p == ']') { ++p; break; }
+          skipWs();
+          if (p < end && *p == ',') { ++p; skipWs(); goto continue_generic_row; }
+          if (p < end && *p == ']') { ++p; break; }
+          return false;
         }
-        const char endc = *q;
-        const int k = ip * 100 + fp;
-        if (k <= detail_num::CentiFmtTable::kMaxCenti &&
-            (endc == ',' || endc == ']' || endc == ' ' || endc == '\n' || endc == '\r' || endc == '\t')) {
-          val = centi.exactVal[k];
-          p = (size_t)(q - d);
-          fastHit = true;
+        if (p < end && *p == ',') {
+          ++p;
+          if (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) skipWs();
+          continue;
         }
+        if (p < end && *p == ']') { ++p; break; }
+        skipWs();
+        if (p < end && *p == ',') { ++p; skipWs(); continue; }
+        if (p < end && *p == ']') { ++p; break; }
+        return false;
+      }
+      if (col != cols) return false;
+      if (out.isCenti) out.centiSize = rowBase + cols;
+      goto finish_row;
+    }
+
+  continue_generic_row:
+    for (;;) {
+      if (p >= end) return false;
+      if (!firstRow && col >= out.cols) return false;
+      const char ch = *p;
+      int fastK = -1;
+      if ((unsigned)(ch - '0') <= 9u && p + 7 <= end) {
+        fastK = tryFastCentiToken(p);
       } else if (ch != '-' && (unsigned)(ch - '0') > 9u) {
         return false;
       }
-      slow_num:
-      if (!fastHit) {
-        r.setPos(p);
-        val = r.readNumber();
-        p = r.pos();
+      if (fastK >= 0) {
+        if (out.isCenti) {
+          out.ensureCentiCap(col + 1);
+          out.centiData[col] = (uint16_t)fastK;
+          out.centiSize = col + 1;
+        } else {
+          out.data.push_back(centi.exactVal[fastK]);
+        }
+      } else {
+        r.setPos((size_t)(p - base));
+        const double val = r.readNumber();
+        p = base + r.pos();
+        if (out.isCenti) {
+          bool staysCenti = false;
+          int k = 0;
+          if (!std::signbit(val) && val >= 0.0 && val <= 100.0) {
+            k = (int)(val * 100.0 + 0.5);
+            if ((unsigned)k <= (unsigned)detail_num::CentiFmtTable::kMaxCenti && val == centi.exactVal[k]) {
+              staysCenti = true;
+            }
+          }
+          if (staysCenti) {
+            out.ensureCentiCap(col + 1);
+            out.centiData[col] = (uint16_t)k;
+            out.centiSize = col + 1;
+          } else {
+            out.promoteToDouble(col, 0);
+            out.data.push_back(val);
+          }
+        } else {
+          out.data.push_back(val);
+        }
       }
-      out.data.push_back(val);
       ++col;
-      if (p < n && d[p] == ',') {
+      if (p < end && *p == ',') {
         ++p;
-        if (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) skipWs();
+        if (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) skipWs();
         continue;
       }
-      if (p < n && d[p] == ']') { ++p; break; }
+      if (p < end && *p == ']') { ++p; break; }
       skipWs();
-      if (p < n && d[p] == ',') { ++p; skipWs(); continue; }
-      if (p < n && d[p] == ']') { ++p; break; }
+      if (p < end && *p == ',') { ++p; skipWs(); continue; }
+      if (p < end && *p == ']') { ++p; break; }
       return false;
     }
-    if (out.rows == 0) {
+    if (firstRow) {
       out.cols = col;
       // Reserve full N*N matrix in one allocation once row 0 width is known (bounded to avoid OOM on adversarial inputs).
-      if (col > 0 && col <= 16384 && col * col <= n) out.data.reserve(col * col);
+      if (col > 0 && col <= 16384 && col * col <= n) {
+        if (out.isCenti) out.reserveCentiExact(col * col);
+        else out.data.reserve(col * col);
+      }
     } else if (col != out.cols) {
-      return false;  // ragged rows -> fallback for exact error handling
+      return false;
     }
+
+  finish_row:
     ++out.rows;
-    if (p < n && d[p] == ',') {
+    if (p < end && *p == ',') {
       ++p;
-      if (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) skipWs();
+      if (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) skipWs();
       continue;
     }
-    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    if (p < end && *p == ']') { r.setPos((size_t)(p + 1 - base)); return true; }
     skipWs();
-    if (p < n && d[p] == ',') { ++p; skipWs(); continue; }
-    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    if (p < end && *p == ',') { ++p; skipWs(); continue; }
+    if (p < end && *p == ']') { r.setPos((size_t)(p + 1 - base)); return true; }
     return false;
   }
 }
@@ -709,74 +875,77 @@ inline bool tryParseFlatMat2D(JsonReader& r, FlatMat2D& out) {
 // Validate and skip a rectangular 2D array of JSON numbers without converting or storing them
 // (used when --confidence=summary discards unused 2D matrices like contact_probs).
 inline bool trySkipFlatMat2D(JsonReader& r) {
-  const char* d = r.text().data();
-  const size_t n = r.text().size();
-  if (r.pos() >= n || d[r.pos()] != '[') return false;
-  size_t p = r.pos() + 1;
+  const char* const base = r.text().data();
+  const char* const end = base + r.text().size();
+  const char* p = base + r.pos();
+  if (p >= end || *p != '[') return false;
+  ++p;
   auto skipWs = [&] {
-    while (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) ++p;
+    while (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
   };
   skipWs();
-  if (p >= n || d[p] != '[') return false;
+  if (p >= end || *p != '[') return false;
   size_t rows = 0, cols = 0;
   for (;;) {
-    if (p >= n || d[p] != '[') return false;
+    if (p >= end || *p != '[') return false;
     ++p;
     skipWs();
-    if (p >= n || d[p] == ']') return false;
+    if (p >= end || *p == ']') return false;
     size_t col = 0;
     for (;;) {
-      if (p >= n) return false;
-      if (d[p] == '-') { ++p; if (p >= n) return false; }
-      if (d[p] == '0') {
+      if (p >= end) return false;
+      if (*p == '-') { ++p; if (p >= end) return false; }
+      if (*p == '0') {
         ++p;
-        if (p < n && d[p] >= '0' && d[p] <= '9') return false;
-      } else if (d[p] >= '1' && d[p] <= '9') {
+        if (p < end && (unsigned)(*p - '0') <= 9u) return false;
+      } else if ((unsigned)(*p - '1') <= 8u) {
         ++p;
-        while (p < n && d[p] >= '0' && d[p] <= '9') ++p;
+        while (p < end && (unsigned)(*p - '0') <= 9u) ++p;
       } else {
         return false;
       }
-      if (p < n && d[p] == '.') {
+      if (p < end && *p == '.') {
         ++p;
-        if (p >= n || d[p] < '0' || d[p] > '9') return false;
-        while (p < n && d[p] >= '0' && d[p] <= '9') ++p;
+        if (p >= end || (unsigned)(*p - '0') > 9u) return false;
+        ++p;
+        while (p < end && (unsigned)(*p - '0') <= 9u) ++p;
       }
-      if (p < n && (d[p] == 'e' || d[p] == 'E')) {
+      if (p < end && (*p == 'e' || *p == 'E')) {
         ++p;
-        if (p < n && (d[p] == '+' || d[p] == '-')) ++p;
-        if (p >= n || d[p] < '0' || d[p] > '9') return false;
-        while (p < n && d[p] >= '0' && d[p] <= '9') ++p;
+        if (p < end && (*p == '+' || *p == '-')) ++p;
+        if (p >= end || (unsigned)(*p - '0') > 9u) return false;
+        ++p;
+        while (p < end && (unsigned)(*p - '0') <= 9u) ++p;
       }
       ++col;
-      if (p < n && d[p] == ',') {
+      if (p < end && *p == ',') {
         ++p;
-        if (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) skipWs();
+        if (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) skipWs();
         continue;
       }
-      if (p < n && d[p] == ']') { ++p; break; }
+      if (p < end && *p == ']') { ++p; break; }
       skipWs();
-      if (p < n && d[p] == ',') { ++p; skipWs(); continue; }
-      if (p < n && d[p] == ']') { ++p; break; }
+      if (p < end && *p == ',') { ++p; skipWs(); continue; }
+      if (p < end && *p == ']') { ++p; break; }
       return false;
     }
     if (rows == 0) cols = col;
     else if (col != cols) return false;
     ++rows;
-    if (p < n && d[p] == ',') {
+    if (p < end && *p == ',') {
       ++p;
-      if (p < n && (d[p] == ' ' || d[p] == '\n' || d[p] == '\r' || d[p] == '\t')) skipWs();
+      if (p < end && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) skipWs();
       continue;
     }
-    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    if (p < end && *p == ']') { r.setPos((size_t)(p + 1 - base)); return true; }
     skipWs();
-    if (p < n && d[p] == ',') { ++p; skipWs(); continue; }
-    if (p < n && d[p] == ']') { r.setPos(p + 1); return true; }
+    if (p < end && *p == ',') { ++p; skipWs(); continue; }
+    if (p < end && *p == ']') { r.setPos((size_t)(p + 1 - base)); return true; }
     return false;
   }
 }
 
-inline bool tryParseFastConfDoc(const std::string& text, FastConfDoc& doc, bool summaryOnly = false) {
+inline bool tryParseFastConfDoc(std::string_view text, FastConfDoc& doc, bool summaryOnly = false) {
   if (text.size() < 65536) return false;
   try {
     JsonReader r(text, true);
@@ -832,8 +1001,7 @@ inline bool tryParseFastConfDoc(const std::string& text, FastConfDoc& doc, bool 
           } else {
             // Not a clean rectangular 2D numeric matrix: rewind cleanly to normal JsonReader.
             r.setPos(savedPos);
-            entry.mat.rows = entry.mat.cols = 0;
-            std::vector<double>{}.swap(entry.mat.data);
+            entry.mat.release();
             entry.val = r.readValue();
             doc.entries.push_back(std::move(entry));
           }
@@ -864,54 +1032,110 @@ inline size_t estimateFlatMatBytes(const FlatMat2D& m) {
   const size_t samples = std::min<size_t>(total, 64);
   const size_t step = std::max<size_t>(1, total / samples);
   size_t sampleBytes = 0;
-  char tmp[64];
   size_t taken = 0;
-  for (size_t idx = 0; idx < total && taken < samples; idx += step, ++taken) {
-    const double v = m.data[idx];
-    sampleBytes += std::isfinite(v) ? (formatNumberToBuf(v, tmp) + 1) : 16;
+  if (m.isCenti && detail_num::centiPackedTable().valid) {
+    const auto& packed = detail_num::centiPackedTable();
+    const uint16_t* src = m.centiData.get();
+    for (size_t idx = 0; idx < total && taken < samples; idx += step, ++taken) {
+      sampleBytes += (size_t)packed.exactLen[src[idx]] + 1;
+    }
+  } else {
+    char tmp[64];
+    for (size_t idx = 0; idx < total && taken < samples; idx += step, ++taken) {
+      const double v = m.at(idx);
+      sampleBytes += std::isfinite(v) ? (formatNumberToBuf(v, tmp) + 1) : 16;
+    }
   }
-  const size_t avgPerElem = std::max<size_t>(6, (sampleBytes + taken - 1) / taken + 2);
+  const size_t avgPerElem = std::max<size_t>(2, (sampleBytes + taken - 1) / taken + 2);
   return R * (C * avgPerElem + 3) + 2;
 }
 
-inline void dumpFlatMat2DRows(const FlatMat2D& m, size_t r0, size_t r1, std::string& dst, size_t estBytes) {
+inline size_t estimateFastConfDocBytes(const FastConfDoc& doc) {
+  size_t est = 2 + doc.entries.size() * 4;
+  for (const auto& e : doc.entries) {
+    est += e.key.size() + 4;
+    if (e.isFlat) est += estimateFlatMatBytes(e.mat);
+    else est += estimateDumpSize(e.val);
+  }
+  return est;
+}
+
+// Single-source-of-truth row formatter for FlatMat2D supporting both compact uint16_t centi-index
+// lookup (CentiPackedTable) and double fallback, emitting chunks to any sink(const char*, size_t).
+template <class EmitFn>
+inline void formatFlatMat2DRowsToSink(const FlatMat2D& m, size_t r0, size_t r1, EmitFn&& emit) {
   const size_t C = m.cols;
-  const auto& tbl = detail_num::centiFmtTable();
-  if (estBytes > 0) dst.reserve(dst.size() + estBytes);
-  // 16 KB L1-resident staging buffer avoids zero-initializing dst (resize) and amortizes append() by ~1000x.
   char chunk[16384];
   char* p = chunk;
   char* const flushAt = chunk + sizeof(chunk) - 80;
   auto flush = [&] {
     if (p > chunk) {
-      dst.append(chunk, (size_t)(p - chunk));
+      emit(chunk, (size_t)(p - chunk));
       p = chunk;
     }
   };
-  for (size_t i = r0; i < r1; ++i) {
-    if (i > 0) *p++ = ',';
-    *p++ = '[';
-    const double* row = m.data.data() + i * C;
-    for (size_t j = 0; j < C; ++j) {
-      if (j > 0) *p++ = ',';
-      p += formatNumberToBuf(row[j], p, tbl);
+  if (m.isCenti && detail_num::centiPackedTable().valid) {
+    const uint8_t* codes = detail_num::centiPackedTable().code;
+    const uint16_t* base = m.centiData.get();
+    for (size_t i = r0; i < r1; ++i) {
+      if (i > 0) *p++ = ',';
+      *p++ = '[';
+      const uint16_t* row = base + i * C;
+      for (size_t j = 0; j < C; ++j) {
+        if (j > 0) *p++ = ',';
+        const uint16_t k = row[j];
+        if (k == 0) {
+          *p++ = '0';
+        } else {
+          p += detail_num::CentiPackedTable::formatCode(k, codes[k], p);
+        }
+        if (p >= flushAt) flush();
+      }
+      *p++ = ']';
       if (p >= flushAt) flush();
     }
-    *p++ = ']';
-    if (p >= flushAt) flush();
+  } else {
+    const auto& tbl = detail_num::centiFmtTable();
+    for (size_t i = r0; i < r1; ++i) {
+      if (i > 0) *p++ = ',';
+      *p++ = '[';
+      if (m.isCenti) {
+        const uint16_t* row = m.centiData.get() + i * C;
+        for (size_t j = 0; j < C; ++j) {
+          if (j > 0) *p++ = ',';
+          p += formatNumberToBuf(tbl.exactVal[row[j]], p, tbl);
+          if (p >= flushAt) flush();
+        }
+      } else {
+        const double* row = m.data.data() + i * C;
+        for (size_t j = 0; j < C; ++j) {
+          if (j > 0) *p++ = ',';
+          p += formatNumberToBuf(row[j], p, tbl);
+          if (p >= flushAt) flush();
+        }
+      }
+      *p++ = ']';
+      if (p >= flushAt) flush();
+    }
   }
   flush();
+}
+
+inline void dumpFlatMat2DRows(const FlatMat2D& m, size_t r0, size_t r1, std::string& dst, size_t estBytes) {
+  if (estBytes > 0) dst.reserve(dst.size() + estBytes);
+  formatFlatMat2DRowsToSink(m, r0, r1, [&](const char* ptr, size_t len) { dst.append(ptr, len); });
 }
 
 inline void dumpFlatMat2DInto(const FlatMat2D& m, std::string& out, bool allowParallel) {
   const size_t R = m.rows, C = m.cols;
   const size_t estTotal = estimateFlatMatBytes(m);
   if (allowParallel && R >= 128 && C >= 128) {
-    // Warm the lazy centi LUT before spawning parallel workers.
+    // Warm the lazy centi LUTs before spawning parallel workers.
     (void)detail_num::centiFmtTable();
+    (void)detail_num::centiPackedTable();
     const size_t chunkRows = std::max<size_t>(32, (R + 15) / 16);
     const size_t nChunks = (R + chunkRows - 1) / chunkRows;
-    const size_t estPerRow = std::max<size_t>(C * 6 + 3, estTotal / R + 1);
+    const size_t estPerRow = std::max<size_t>(C * 2 + 3, estTotal / R + 1);
     std::vector<std::string> parts(nChunks);
     std::vector<std::exception_ptr> errs(nChunks);
     lf::detail::parallelFor(nChunks, 1, [&](size_t lo, size_t hi, size_t) {
@@ -941,14 +1165,8 @@ inline void dumpFlatMat2DInto(const FlatMat2D& m, std::string& out, bool allowPa
 }
 
 inline std::string dumpFastConfDoc(const FastConfDoc& doc, bool allowParallel) {
-  size_t est = 2 + doc.entries.size() * 4;
-  for (const auto& e : doc.entries) {
-    est += e.key.size() + 4;
-    if (e.isFlat) est += estimateFlatMatBytes(e.mat);
-    else est += estimateDumpSize(e.val);
-  }
   std::string out;
-  out.reserve(est);
+  out.reserve(estimateFastConfDocBytes(doc));
   out.push_back('{');
   for (size_t k = 0; k < doc.entries.size(); ++k) {
     if (k > 0) out.push_back(',');
@@ -959,6 +1177,99 @@ inline std::string dumpFastConfDoc(const FastConfDoc& doc, bool allowParallel) {
   }
   out.push_back('}');
   return out;
+}
+
+inline void validateJsonFinite(const Json& j) {
+  if (j.isNumber()) {
+    if (!std::isfinite(j.n)) throw std::runtime_error("Cannot write a nonfinite JSON number");
+    return;
+  }
+  if (j.isArray()) {
+    for (const auto& elem : j.a) validateJsonFinite(elem);
+    return;
+  }
+  if (j.isObject()) {
+    for (const auto& [k, v] : j.o) {
+      (void)k;
+      validateJsonFinite(v);
+    }
+  }
+}
+
+inline void validateFastConfDocFinite(const FastConfDoc& doc) {
+  for (const auto& e : doc.entries) {
+    if (e.isFlat) {
+      if (e.mat.isCenti) continue;  // 0..10000 centi indices are unconditionally finite.
+      for (double v : e.mat.data) {
+        if (!std::isfinite(v)) throw std::runtime_error("Cannot write a nonfinite JSON number");
+      }
+    } else {
+      validateJsonFinite(e.val);
+    }
+  }
+}
+
+// Stream FastConfDoc directly to disk via bounded reused stripe buffers and BufferedFileWriter,
+// eliminating multi-hundred-MB output string materialization while validating finiteness before open/truncation.
+inline void writeFastConfDocStreaming(const FastConfDoc& doc, const fs::path& path, bool allowParallel) {
+  validateFastConfDocFinite(doc);
+  const size_t estTotal = estimateFastConfDocBytes(doc);
+  detail_io::BufferedFileWriter writer(path, estTotal);
+  std::string scratch;
+  writer.writeChar('{');
+  for (size_t k = 0; k < doc.entries.size(); ++k) {
+    if (k > 0) writer.writeChar(',');
+    scratch.clear();
+    dumpStringInto(doc.entries[k].key, scratch);
+    scratch.push_back(':');
+    writer.writeBytes(scratch.data(), scratch.size());
+    if (doc.entries[k].isFlat) {
+      const FlatMat2D& m = doc.entries[k].mat;
+      const size_t R = m.rows, C = m.cols;
+      writer.writeChar('[');
+      if (allowParallel && R >= 128 && C >= 128) {
+        (void)detail_num::centiFmtTable();
+        (void)detail_num::centiPackedTable();
+        const size_t nWorkers = std::min<size_t>(std::max<size_t>(1, lf::detail::maxParallelThreads()), 8);
+        const size_t estMatBytes = estimateFlatMatBytes(m);
+        const size_t estRowBytes = std::max<size_t>(C * 2 + 3, estMatBytes / R);
+        // Target ~3 MB per worker stripe to stay bounded while minimizing parallelFor futex barriers.
+        const size_t rowsPerStripe = std::clamp<size_t>((3u << 20) / estRowBytes, 64, R);
+        const size_t batchRows = nWorkers * rowsPerStripe;
+        std::vector<std::string> stripes(nWorkers);
+        for (size_t baseRow = 0; baseRow < R; baseRow += batchRows) {
+          const size_t batchEnd = std::min(R, baseRow + batchRows);
+          const size_t nChunks = (batchEnd - baseRow + rowsPerStripe - 1) / rowsPerStripe;
+          std::vector<std::exception_ptr> errs(nChunks);
+          lf::detail::parallelFor(nChunks, 1, [&](size_t lo, size_t hi, size_t) {
+            for (size_t ch = lo; ch < hi; ++ch) {
+              try {
+                const size_t r0 = baseRow + ch * rowsPerStripe;
+                const size_t r1 = std::min(batchEnd, r0 + rowsPerStripe);
+                stripes[ch].clear();
+                dumpFlatMat2DRows(m, r0, r1, stripes[ch], 0);
+              } catch (...) {
+                errs[ch] = std::current_exception();
+              }
+            }
+          });
+          for (auto& err : errs) if (err) std::rethrow_exception(err);
+          for (size_t ch = 0; ch < nChunks; ++ch) {
+            writer.writeBytes(stripes[ch].data(), stripes[ch].size());
+          }
+        }
+      } else {
+        formatFlatMat2DRowsToSink(m, 0, R, [&](const char* ptr, size_t len) { writer.writeBytes(ptr, len); });
+      }
+      writer.writeChar(']');
+    } else {
+      scratch.clear();
+      dumpInto(doc.entries[k].val, scratch, false);
+      writer.writeBytes(scratch.data(), scratch.size());
+    }
+  }
+  writer.writeChar('}');
+  writer.close();
 }
 
 inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfidence, bool allowParallel) {
@@ -1006,7 +1317,10 @@ inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfide
     auto it = chainIdx.find(tokens[i].s);
     if (it != chainIdx.end()) chainTokens[it->second].push_back(i);
   }
-  const double* paeData = paeEntry->mat.data.data();
+  const bool paeIsCenti = paeEntry->mat.isCenti;
+  const uint16_t* paeCenti = paeIsCenti ? paeEntry->mat.centiData.get() : nullptr;
+  const double* paeExact = detail_num::centiFmtTable().exactVal;
+  const double* paeData = paeIsCenti ? nullptr : paeEntry->mat.data.data();
   const size_t nPairs = nc * nc;
   const size_t nTasks = 1 + nPairs;
   std::vector<Json> pairResults(nPairs);
@@ -1016,10 +1330,14 @@ inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfide
       if (task == 0) {
         double sum = 0; bool ok = true;
         const size_t total = nTok * nTok;
-        for (size_t idx = 0; idx < total; ++idx) {
-          const double v = paeData[idx];
-          if (!std::isfinite(v)) { ok = false; break; }
-          sum += v;
+        if (paeIsCenti) {
+          for (size_t idx = 0; idx < total; ++idx) sum += paeExact[paeCenti[idx]];
+        } else {
+          for (size_t idx = 0; idx < total; ++idx) {
+            const double v = paeData[idx];
+            if (!std::isfinite(v)) { ok = false; break; }
+            sum += v;
+          }
         }
         overallPae = finishMean(sum, total, ok);
       } else {
@@ -1028,15 +1346,25 @@ inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfide
         const auto& ti = chainTokens[ci];
         const auto& tj = chainTokens[cj];
         double sum = 0; size_t cnt = 0; bool ok = true;
-        for (size_t i : ti) {
-          const double* row = paeData + i * nTok;
-          for (size_t j : tj) {
-            const double v = row[j];
-            if (!std::isfinite(v)) { ok = false; break; }
-            sum += v;
-            ++cnt;
+        if (paeIsCenti) {
+          for (size_t i : ti) {
+            const uint16_t* row = paeCenti + i * nTok;
+            for (size_t j : tj) {
+              sum += paeExact[row[j]];
+              ++cnt;
+            }
           }
-          if (!ok) break;
+        } else {
+          for (size_t i : ti) {
+            const double* row = paeData + i * nTok;
+            for (size_t j : tj) {
+              const double v = row[j];
+              if (!std::isfinite(v)) { ok = false; break; }
+              sum += v;
+              ++cnt;
+            }
+            if (!ok) break;
+          }
         }
         pairResults[idx] = finishMean(sum, cnt, ok);
       }
@@ -1069,13 +1397,25 @@ inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfide
 struct PreparedFile {
   fs::path path;
   std::string text;
+  std::unique_ptr<FastConfDoc> fastConf;
+  bool fastConfParallel = false;
+
+  PreparedFile() = default;
+  PreparedFile(fs::path p, std::string t) : path(std::move(p)), text(std::move(t)) {}
+  PreparedFile(fs::path p, std::string t, std::unique_ptr<FastConfDoc> fc, bool par = false)
+      : path(std::move(p)), text(std::move(t)), fastConf(std::move(fc)), fastConfParallel(par) {}
 };
 using PreparedSample = std::vector<PreparedFile>;
 
 inline void commitPreparedSample(PreparedSample& sample) {
   for (auto& f : sample) {
-    write(f.path, f.text);
-    std::string{}.swap(f.text);
+    if (f.fastConf) {
+      writeFastConfDocStreaming(*f.fastConf, f.path, f.fastConfParallel);
+      f.fastConf.reset();
+    } else {
+      write(f.path, f.text);
+      std::string{}.swap(f.text);
+    }
   }
   PreparedSample{}.swap(sample);
 }
@@ -1089,23 +1429,24 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   std::string cifRaw = read(output);
   const fs::path stem = output.parent_path() / output.stem();
   const fs::path fullPath = stem.string() + "_confidences.json", summaryPath = stem.string() + "_summary_confidences.json";
-  // Pre-read and flat-parse large confidence JSONs before acquiring cifMu so workers overlap numeric matrix parsing
-  // with another worker's CIF tokenization; defer any read(fullPath) error until after cif(cifRaw) for exact precedence.
-  std::string fullRaw;
+  // Zero-copy mmap large uncompressed confidence JSONs before acquiring cifMu so workers overlap numeric matrix
+  // parsing with another worker's CIF tokenization; defer any read(fullPath) error until after cif(cifRaw) for
+  // exact error precedence, and always unmap before returning or unlinking fullPath.
+  detail_io::MappedReadFile fullMapped;
   std::exception_ptr fullReadErr;
   conf_detail::FastConfDoc fastDoc;
   bool useFastConf = false;
   try {
-    fullRaw = read(fullPath);
-    if (summaryOnly) fs::remove(fullPath);
-    useFastConf = conf_detail::tryParseFastConfDoc(fullRaw, fastDoc, summaryOnly)
+    fullMapped = detail_io::MappedReadFile::open(fullPath);
+    useFastConf = conf_detail::tryParseFastConfDoc(fullMapped.view(), fastDoc, summaryOnly)
         && (model == "bioemu2" || (fastDoc.find("pae") != nullptr && fastDoc.find("pae")->isFlat));
     if (!useFastConf) {
       std::vector<conf_detail::FastConfEntry>{}.swap(fastDoc.entries);
     } else {
-      std::string{}.swap(fullRaw);
+      fullMapped.reset();
     }
   } catch (...) {
+    fullMapped.reset();
     std::vector<conf_detail::FastConfEntry>{}.swap(fastDoc.entries);
     fullReadErr = std::current_exception();
   }
@@ -1120,9 +1461,10 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
 
   Json fullDom;
   if (!useFastConf) {
-    fullDom = json(fullRaw);
-    std::string{}.swap(fullRaw);
+    fullDom = JsonReader(fullMapped.view(), true).parse();
+    fullMapped.reset();
   }
+  if (summaryOnly) fs::remove(fullPath);
   auto summary = json(read(summaryPath));
   auto& tokens = useFastConf ? fastDoc.fieldJson("token_chain_ids") : field(fullDom, "token_chain_ids");
   if (!tokens.isArray() || tokens.a.empty()) throw std::runtime_error("Native confidence output has no token identities");
@@ -1229,7 +1571,15 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
     predicted.clear();
   }
   std::string fullText;
-  if (!summaryOnly) fullText = useFastConf ? conf_detail::dumpFastConfDoc(fastDoc, allowInnerParallel) : dump(fullDom, allowInnerParallel);
+  std::unique_ptr<conf_detail::FastConfDoc> deferredFastConf;
+  if (!summaryOnly) {
+    if (useFastConf) {
+      conf_detail::validateFastConfDocFinite(fastDoc);
+      deferredFastConf = std::make_unique<conf_detail::FastConfDoc>(std::move(fastDoc));
+    } else {
+      fullText = dump(fullDom, allowInnerParallel);
+    }
+  }
   std::vector<conf_detail::FastConfEntry>{}.swap(fastDoc.entries);
   fullDom = Json{};
   auto summaryText = dump(summary, false);
@@ -1237,7 +1587,10 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   conf_detail::PreparedSample out;
   out.reserve(model == "bioemu2" ? 4 : 3);
   out.push_back({output, std::move(cifText)});
-  if (!summaryOnly) out.push_back({fullPath, std::move(fullText)});
+  if (!summaryOnly) {
+    if (deferredFastConf) out.push_back({fullPath, {}, std::move(deferredFastConf), allowInnerParallel});
+    else out.push_back({fullPath, std::move(fullText)});
+  }
   out.push_back({summaryPath, std::move(summaryText)});
   if (model == "bioemu2") out.push_back({stem.string() + "_physicality.json", dump(physicality, false)});
   return out;
@@ -1471,6 +1824,7 @@ inline void finalizeAll(const fs::path& jobPath, const fs::path& output, const s
                                              mode == ConfidenceMode::Summary);
           if (reduced)
             for (auto& file : prepared[k]) file.path = output.parent_path() / file.path.filename();
+          for (auto& file : prepared[k]) if (file.fastConf) file.fastConfParallel = true;
         } catch (...) {
           errs[k] = std::current_exception();
         }

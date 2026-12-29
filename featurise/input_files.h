@@ -11,11 +11,18 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string_view>
 #include <sys/stat.h>
 #include <unordered_set>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "json.h"
 #include "msa.h"
 #include "search.h"
@@ -164,10 +171,126 @@ inline const CentiFmtTable& centiFmtTable() {
   static const CentiFmtTable table;
   return table;
 }
+
+// Ultra-compact 10 KB L1D-resident encoding of all 10,001 centi values 0.00..100.00,
+// derived directly from CentiFmtTable (SSOT) and self-verified byte-for-byte at init time.
+// Every %.17g rendering of k/100.0 is either exact decimal (code == 0), or prefix(k) + '0'^run + digit,
+// or prefix(k-1) + '9'^run + digit with run in [12, 15] and a single trailing digit '1'..'9'.
+// Bit layout (code != 0): bit 7 = is9, bits 5..4 = (run - 12), bits 3..0 = tailDigit (1..9).
+struct CentiPackedTable {
+  uint8_t code[CentiFmtTable::kMaxCenti + 1];
+  uint8_t exactLen[CentiFmtTable::kMaxCenti + 1];  // for fast byte-size estimation
+  bool valid = true;
+
+  static inline size_t formatCode(uint16_t k, uint8_t c, char* dst) noexcept {
+    static constexpr char kDig2[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    static constexpr char kFill[2][16] = {
+        {'0','0','0','0','0','0','0','0','0','0','0','0','0','0','0','0'},
+        {'9','9','9','9','9','9','9','9','9','9','9','9','9','9','9','9'}};
+    char* p = dst;
+    if (c == 0) {
+      if (k == 10000) {
+        p[0] = '1'; p[1] = '0'; p[2] = '0';
+        return 3;
+      }
+      const unsigned ip = (unsigned)k / 100u;
+      const unsigned fp = (unsigned)k - ip * 100u;
+      if (ip >= 10u) {
+        std::memcpy(p, kDig2 + ip * 2u, 2);
+        p += 2;
+      } else {
+        *p++ = (char)('0' + ip);
+      }
+      if (fp != 0u) {
+        *p++ = '.';
+        const char* f2 = kDig2 + fp * 2u;
+        *p++ = f2[0];
+        if (f2[1] != '0') *p++ = f2[1];
+      }
+      return (size_t)(p - dst);
+    }
+    const unsigned is9 = (unsigned)c >> 7;
+    const unsigned pk = (unsigned)k - is9;
+    const unsigned ip = pk / 100u;
+    const unsigned fp = pk - ip * 100u;
+    if (ip >= 10u) {
+      std::memcpy(p, kDig2 + ip * 2u, 2);
+      p += 2;
+    } else {
+      *p++ = (char)('0' + ip);
+    }
+    *p++ = '.';
+    std::memcpy(p, kDig2 + fp * 2u, 2);
+    p += 2;
+    const unsigned run = 12u + (((unsigned)c >> 4) & 3u);
+    std::memcpy(p, kFill[is9], 16);
+    p += run;
+    *p++ = (char)('0' + (c & 0x0Fu));
+    return (size_t)(p - dst);
+  }
+
+  CentiPackedTable() {
+    const auto& tbl = centiFmtTable();
+    for (int k = 0; k <= CentiFmtTable::kMaxCenti; ++k) {
+      const auto& e = tbl.entries[k];
+      if (e.len == 0 || e.len > 22) {
+        valid = false;
+        break;
+      }
+      exactLen[k] = e.len;
+      char check[32];
+      // Try exact short representation first (code == 0).
+      const size_t n0 = formatCode((uint16_t)k, 0, check);
+      if (n0 == e.len && std::memcmp(check, e.text, e.len) == 0) {
+        code[k] = 0;
+        continue;
+      }
+      // Otherwise encode prefix + run of 12..15 zeros or nines + 1 tail digit, and round-trip verify.
+      bool matched = false;
+      if (e.len >= 16) {
+        const char tailCh = e.text[e.len - 1];
+        if (tailCh >= '1' && tailCh <= '9') {
+          const char runCh = e.text[e.len - 2];
+          if (runCh == '0' || runCh == '9') {
+            const uint8_t is9Bit = (runCh == '9') ? 0x80u : 0x00u;
+            const uint8_t tailNib = (uint8_t)(tailCh - '0');
+            for (unsigned run = 12u; run <= 15u; ++run) {
+              const uint8_t cand = (uint8_t)(is9Bit | ((run - 12u) << 4) | tailNib);
+              const size_t nc = formatCode((uint16_t)k, cand, check);
+              if (nc == e.len && std::memcmp(check, e.text, e.len) == 0) {
+                code[k] = cand;
+                matched = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!matched) {
+        valid = false;
+        break;
+      }
+    }
+  }
+};
+inline const CentiPackedTable& centiPackedTable() {
+  static const CentiPackedTable table;
+  return table;
+}
 }  // namespace detail_num
 
 // Format a finite double into `dst` (which must hold at least 64 bytes) with byte-exact %.17g parity.
 inline size_t formatNumberToBuf(double v, char* dst, const detail_num::CentiFmtTable& tbl = detail_num::centiFmtTable()) {
+  if (v == 0.0) {
+    if (std::signbit(v)) { dst[0] = '-'; dst[1] = '0'; return 2; }
+    dst[0] = '0';
+    return 1;
+  }
   if (v > 0.0 && v <= 100.0) {
     const int k = (int)(v * 100.0 + 0.5);
     if ((unsigned)k <= (unsigned)detail_num::CentiFmtTable::kMaxCenti) {
@@ -362,6 +485,256 @@ inline void write(const fs::path& path, const std::string& text) {
   guard.f = nullptr;
   if (std::fclose(fp) != 0) throw std::runtime_error("Cannot close " + pstr);
 }
+
+namespace detail_io {
+
+// Zero-copy read-only POSIX mmap view for large (>= 64 KB) regular uncompressed files,
+// transparently falling back to lf::input::read() for small, non-regular, compressed, or Windows files.
+class MappedReadFile {
+ public:
+  MappedReadFile() = default;
+  MappedReadFile(const MappedReadFile&) = delete;
+  MappedReadFile& operator=(const MappedReadFile&) = delete;
+  MappedReadFile(MappedReadFile&& other) noexcept
+      :
+#if !defined(_WIN32)
+        mapAddr_(other.mapAddr_),
+        mapLen_(other.mapLen_),
+#endif
+        owned_(std::move(other.owned_)) {
+#if !defined(_WIN32)
+    other.mapAddr_ = nullptr;
+    other.mapLen_ = 0;
+#endif
+  }
+  MappedReadFile& operator=(MappedReadFile&& other) noexcept {
+    if (this != &other) {
+      reset();
+#if !defined(_WIN32)
+      mapAddr_ = other.mapAddr_;
+      mapLen_ = other.mapLen_;
+      other.mapAddr_ = nullptr;
+      other.mapLen_ = 0;
+#endif
+      owned_ = std::move(other.owned_);
+    }
+    return *this;
+  }
+  ~MappedReadFile() { reset(); }
+
+  std::string_view view() const noexcept {
+#if !defined(_WIN32)
+    if (mapAddr_) return std::string_view(static_cast<const char*>(mapAddr_), mapLen_);
+#endif
+    return std::string_view(owned_.data(), owned_.size());
+  }
+
+  bool isMapped() const noexcept {
+#if !defined(_WIN32)
+    return mapAddr_ != nullptr;
+#else
+    return false;
+#endif
+  }
+
+  void reset() noexcept {
+#if !defined(_WIN32)
+    if (mapAddr_) {
+      (void)::munmap(mapAddr_, mapLen_);
+      mapAddr_ = nullptr;
+      mapLen_ = 0;
+    }
+#endif
+    std::string{}.swap(owned_);
+  }
+
+  static MappedReadFile open(const fs::path& path) {
+    MappedReadFile res;
+#if !defined(_WIN32)
+    constexpr size_t MAX_FILE_BYTES = (size_t)1ULL << 30;
+    constexpr size_t kMinMapBytes = 65536;
+    const std::string pstr = path.string();
+    struct stat st;
+    // Pre-gate ::open with ::stat so FIFOs, pipes, directories, missing files, and out-of-range sizes
+    // are never opened twice before falling back to lf::input::read().
+    if (::stat(pstr.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size >= (off_t)kMinMapBytes && (uint64_t)st.st_size <= (uint64_t)MAX_FILE_BYTES) {
+      int openFlags = O_RDONLY;
+#ifdef O_CLOEXEC
+      openFlags |= O_CLOEXEC;
+#endif
+      const int fd = ::open(pstr.c_str(), openFlags);
+      if (fd >= 0) {
+        struct FdGuard {
+          int f;
+          ~FdGuard() { if (f >= 0) (void)::close(f); }
+        } guard{fd};
+        struct stat fst;
+        if (::fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) &&
+            fst.st_size >= (off_t)kMinMapBytes && (uint64_t)fst.st_size <= (uint64_t)MAX_FILE_BYTES) {
+          unsigned char hdr[6] = {};
+          size_t got = 0;
+          while (got < sizeof hdr) {
+            const ssize_t n = ::pread(fd, hdr + got, sizeof(hdr) - got, (off_t)got);
+            if (n > 0) { got += (size_t)n; continue; }
+            if (n < 0 && errno == EINTR) continue;
+            break;
+          }
+          const bool isZstd = got >= 4 && hdr[0] == 0x28 && hdr[1] == 0xb5 && hdr[2] == 0x2f && hdr[3] == 0xfd;
+          const bool isGzip = got >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b;
+          const bool isXz = got == 6 && hdr[0] == 0xfd && hdr[1] == '7' && hdr[2] == 'z' &&
+                            hdr[3] == 'X' && hdr[4] == 'Z' && hdr[5] == 0x00;
+          if (got == sizeof(hdr) && !isZstd && !isGzip && !isXz) {
+            const size_t sz = (size_t)fst.st_size;
+            void* addr = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (addr != MAP_FAILED) {
+#ifdef MADV_SEQUENTIAL
+              (void)::madvise(addr, sz, MADV_SEQUENTIAL);
+#endif
+              res.mapAddr_ = addr;
+              res.mapLen_ = sz;
+              return res;
+            }
+          }
+        }
+      }
+    }
+#endif
+    res.owned_ = read(path);
+    return res;
+  }
+
+ private:
+#if !defined(_WIN32)
+  void* mapAddr_ = nullptr;
+  size_t mapLen_ = 0;
+#endif
+  std::string owned_;
+};
+
+// Streaming buffered file writer using a 256 KB L2-resident staging buffer and direct POSIX ::write()
+// (with portable FILE* fallback on Windows) so large JSON outputs never materialize in RAM.
+class BufferedFileWriter {
+ public:
+  static constexpr size_t kBufCap = 262144;
+  static constexpr size_t kDirectWriteThreshold = 65536;
+
+  explicit BufferedFileWriter(const fs::path& path, size_t estBytes = 0)
+      : pathStr_(path.string()), buf_(new char[kBufCap]) {
+#if !defined(_WIN32)
+    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    fd_ = ::open(pathStr_.c_str(), flags, 0666);
+    if (fd_ < 0) throw std::runtime_error("Cannot write " + pathStr_);
+#if defined(__linux__) && defined(FALLOC_FL_KEEP_SIZE)
+    if (estBytes >= kDirectWriteThreshold && estBytes <= (size_t)INT64_MAX) {
+      (void)::fallocate(fd_, FALLOC_FL_KEEP_SIZE, 0, (off_t)estBytes);
+    }
+#else
+    (void)estBytes;
+#endif
+#else
+    (void)estBytes;
+    fp_ = std::fopen(pathStr_.c_str(), "wb");
+    if (!fp_) throw std::runtime_error("Cannot write " + pathStr_);
+#endif
+  }
+
+  BufferedFileWriter(const BufferedFileWriter&) = delete;
+  BufferedFileWriter& operator=(const BufferedFileWriter&) = delete;
+
+  ~BufferedFileWriter() {
+#if !defined(_WIN32)
+    if (fd_ >= 0) {
+      (void)::close(fd_);
+      fd_ = -1;
+    }
+#else
+    if (fp_) {
+      std::fclose(fp_);
+      fp_ = nullptr;
+    }
+#endif
+  }
+
+  void writeChar(char c) {
+    if (len_ == kBufCap) flush();
+    buf_[len_++] = c;
+  }
+
+  void writeBytes(const char* ptr, size_t n) {
+    if (n == 0) return;
+    if (len_ + n <= kBufCap) {
+      std::memcpy(buf_.get() + len_, ptr, n);
+      len_ += n;
+      return;
+    }
+    flush();
+    if (n >= kDirectWriteThreshold) {
+      writeAllRaw(ptr, n);
+      return;
+    }
+    std::memcpy(buf_.get(), ptr, n);
+    len_ = n;
+  }
+
+  void flush() {
+    if (len_ == 0) return;
+    const size_t n = len_;
+    len_ = 0;
+    writeAllRaw(buf_.get(), n);
+  }
+
+  void close() {
+    flush();
+#if !defined(_WIN32)
+    if (fd_ >= 0) {
+      const int f = fd_;
+      fd_ = -1;
+      const int rc = ::close(f);
+      if (rc != 0 && errno != EINTR) throw std::runtime_error("Cannot close " + pathStr_);
+    }
+#else
+    if (fp_) {
+      FILE* f = fp_;
+      fp_ = nullptr;
+      if (std::fflush(f) != 0) {
+        std::fclose(f);
+        throw std::runtime_error("Cannot write " + pathStr_);
+      }
+      if (std::fclose(f) != 0) throw std::runtime_error("Cannot close " + pathStr_);
+    }
+#endif
+  }
+
+ private:
+  void writeAllRaw(const char* ptr, size_t n) {
+#if !defined(_WIN32)
+    size_t off = 0;
+    while (off < n) {
+      const ssize_t w = ::write(fd_, ptr + off, n - off);
+      if (w > 0) { off += (size_t)w; continue; }
+      if (w < 0 && errno == EINTR) continue;
+      throw std::runtime_error("Cannot write " + pathStr_);
+    }
+#else
+    if (std::fwrite(ptr, 1, n, fp_) != n) throw std::runtime_error("Cannot write " + pathStr_);
+#endif
+  }
+
+  std::string pathStr_;
+  std::unique_ptr<char[]> buf_;
+  size_t len_ = 0;
+#if !defined(_WIN32)
+  int fd_ = -1;
+#else
+  FILE* fp_ = nullptr;
+#endif
+};
+
+}  // namespace detail_io
 
 // Reuse the native CIF lexer; validate syntax at this public boundary before
 // passing tokens to the permissive RFD4 structure reader.
