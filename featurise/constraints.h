@@ -30,7 +30,7 @@ inline constexpr double DEFAULT_CONSTRAINT_DISTANCE = 6;
 // A bound is written as float32: past float32's largest (or not finite) it becomes inf and restrains nothing, so it is
 // refused (colabfold-jax #77: folding_input.py's maxDistance check)
 inline constexpr double MAX_CONSTRAINT_DISTANCE = 3.4028234663852886e38;
-inline bool constraintDistanceOk(double d) { return std::isfinite(d) && d <= MAX_CONSTRAINT_DISTANCE && (float)d > 0.f; }
+inline bool constraintDistanceOk(double d) { return std::isfinite(d) && d > 0.0 && d <= MAX_CONSTRAINT_DISTANCE && (float)d > 0.f; }
 
 inline std::string constraintTrim(const std::string& s) {
   size_t a = s.find_first_not_of(" \t\r\n\f\v"), b = s.find_last_not_of(" \t\r\n\f\v");

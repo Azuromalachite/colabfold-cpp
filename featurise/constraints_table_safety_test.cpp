@@ -129,8 +129,8 @@ int main() {
     badForce.token1 = {0, 1, false, ""};
     badForce.token2 = {0, 2, false, ""};
 
-    for (double badDist : {0.0, -5.0, 1e39, std::numeric_limits<double>::quiet_NaN(),
-                           std::numeric_limits<double>::infinity()}) {
+    for (double badDist : {0.0, -5.0, -1e39, 1e-50, 1e39, std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
       badForce.maxDistance = badDist;
       std::vector<float> p, th, g, neg, cMat, pMat;
       expectThrows([&] { boltz2ForcePairs(ct, {badForce}, p, th, g, neg); },
