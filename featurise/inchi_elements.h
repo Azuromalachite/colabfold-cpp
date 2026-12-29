@@ -1,7 +1,9 @@
 // Shared InChI 1.07.3 element table (util.c ElData: H, D, T, He..124), used by both inchi_norm.h and inchi_restore.h.
 // Stored as a constexpr flat table to avoid 1,200+ startup heap std::vector allocations and EH unwind codegen.
 #pragma once
+#include <array>
 #include <cstdint>
+#include <string_view>
 
 namespace lf::chem::inchi {
 
@@ -146,5 +148,47 @@ inline constexpr ElDatum kElTable[kElTableLen] = {
 
 // Index into kElTable for 1-based atomic number z (skipping D/T at indices 1 and 2).
 inline constexpr int elTableIndexForZ(int z) { return z > 1 ? z + 1 : 0; }
+
+namespace el_detail {
+static_assert(kElTableLen <= 127, "kElSymLut stores kElTable indices in int8_t");
+inline constexpr std::array<int8_t, 26 * 27> makeElSymLut() noexcept {
+  std::array<int8_t, 26 * 27> lut{};
+  for (auto& v : lut) v = -1;
+  for (int i = 0; i < kElTableLen; ++i) {
+    const char* s = kElTable[i].sym;
+    const unsigned char c0 = static_cast<unsigned char>(s[0]);
+    if (c0 < 'A' || c0 > 'Z') continue;
+    const int r = static_cast<int>(c0 - 'A');
+    const unsigned char c1 = static_cast<unsigned char>(s[1]);
+    if (c1 == '\0') {
+      lut[static_cast<size_t>(r * 27)] = static_cast<int8_t>(i);
+    } else if (c1 >= 'a' && c1 <= 'z' && s[2] == '\0') {
+      lut[static_cast<size_t>(r * 27 + (c1 - 'a') + 1)] = static_cast<int8_t>(i);
+    }
+  }
+  return lut;
+}
+inline constexpr std::array<int8_t, 26 * 27> kElSymLut = makeElSymLut();
+}  // namespace el_detail
+
+// O(1) lookup from element symbol ("H", "D", "T", "He".."Og", "Zy".."Zx") to kElTable index, or -1 if absent.
+inline constexpr int elTableIndexForSym(std::string_view sym) noexcept {
+  const size_t n = sym.size();
+  if (n == 0 || n > 2) return -1;
+  const unsigned char c0 = static_cast<unsigned char>(sym[0]);
+  if (c0 < 'A' || c0 > 'Z') return -1;
+  const int r = static_cast<int>(c0 - 'A');
+  if (n == 1) return el_detail::kElSymLut[static_cast<size_t>(r * 27)];
+  const unsigned char c1 = static_cast<unsigned char>(sym[1]);
+  if (c1 < 'a' || c1 > 'z') return -1;
+  return el_detail::kElSymLut[static_cast<size_t>(r * 27 + (c1 - 'a') + 1)];
+}
+
+// O(1) lookup from element symbol to 1-based atomic number (H=1, He=2..Og=118; D, T, unknown -> 0).
+inline constexpr int atomicNumberForSym(std::string_view sym) noexcept {
+  const int idx = elTableIndexForSym(sym);
+  if (idx == 0) return 1;
+  return idx >= 3 ? idx - 1 : 0;
+}
 
 }  // namespace lf::chem::inchi
