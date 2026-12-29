@@ -180,7 +180,8 @@ struct Entries {
 
    private:
     friend struct Entries;
-    using Payload = std::variant<std::monostate, std::vector<float>, std::vector<int>, RawWords>;
+    struct ZeroWords { size_t n = 0; };
+    using Payload = std::variant<std::monostate, std::vector<float>, std::vector<int>, RawWords, ZeroWords>;
     Payload payload_;
 
     E(char k, std::string nm, std::string val, Payload p = {}) noexcept
@@ -195,11 +196,13 @@ struct Entries {
     bool isMeta() const noexcept { return kind == 'm'; }
     bool isFloat() const noexcept { return kind == 't'; }
     bool isInt() const noexcept { return kind == 'i'; }
+    bool isZero() const noexcept { return payload_.index() == 4; }
     size_t size() const noexcept {
       switch (payload_.index()) {
         case 1: return std::get<1>(payload_).size();
         case 2: return std::get<2>(payload_).size();
         case 3: return std::get<3>(payload_).size();
+        case 4: return std::get<4>(payload_).n;
         default: return 0;
       }
     }
@@ -250,6 +253,8 @@ struct Entries {
     list.push_back(E('i', name, {}, std::move(rw)));
   }
   void empty(const std::string& name) { list.push_back(E('t', name, {})); }   // [] -> a float32 entry of length 0
+  void zeroFloat(const std::string& name, size_t n) { list.push_back(E('t', name, {}, E::ZeroWords{n})); }
+  void zeroInt(const std::string& name, size_t n) { list.push_back(E('i', name, {}, E::ZeroWords{n})); }
 
   void write(const std::string& dir) const {
     if (dir.empty()) throw std::runtime_error("cannot create " + dir);
@@ -271,7 +276,21 @@ struct Entries {
         if (sz > std::numeric_limits<size_t>::max() - offset) throw std::overflow_error("model.bin offset overflow");
         idx.push_back(e.kind); idx.push_back(' '); idx += e.name; idx.push_back(' ');
         idx += std::to_string(offset); idx.push_back(' '); idx += std::to_string(sz); idx.push_back('\n');
-        if (sz && std::fwrite(e.data(), 4, sz, bin.get()) != sz) throw std::runtime_error("short write to " + dir + "/model.bin");
+        if (sz) {
+          if (!e.isZero()) {
+            if (std::fwrite(e.data(), 4, sz, bin.get()) != sz) throw std::runtime_error("short write to " + dir + "/model.bin");
+          } else {
+            static constexpr size_t kZeroChunkWords = 65536;
+            static const uint32_t kZeroChunk[kZeroChunkWords]{};
+            size_t rem = sz;
+            while (rem > 0) {
+              const size_t take = std::min(rem, kZeroChunkWords);
+              if (std::fwrite(kZeroChunk, 4, take, bin.get()) != take)
+                throw std::runtime_error("short write to " + dir + "/model.bin");
+              rem -= take;
+            }
+          }
+        }
         offset += sz;
       }
       if (bin.close() != 0) throw std::runtime_error("cannot write " + dir + "/model.bin");      // (a full disk shows at the close)

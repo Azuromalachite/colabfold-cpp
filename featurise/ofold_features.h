@@ -1076,9 +1076,10 @@ struct Features {
   std::vector<bool> atomHetero;
   std::vector<std::string> chainIds, chainKinds;   // OFold's chain order
   std::vector<int> tokenChain, tokenResidue;
+  bool emptyTemplates = false;
 };
 
-inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows) {
+inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows, bool skipZeroTemplateBuffers = false) {
   if (maxMsaRows < 1) throw std::runtime_error("OFold: maxMsaRows must be at least 1");
   Features F;
   // declared bonds: per (chain, residue), the atoms named, whose leaving groups go
@@ -1725,6 +1726,13 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
     for (int i = 0; i < 38; ++i) upper[i] = lower[i + 1];
     upper[38] = 1e8f;
   }
+  bool anyActiveTemplate = false;
+  for (int s = 0; s < NT; ++s) anyActiveTemplate |= slotActive[s];
+  if (skipZeroTemplateBuffers && !anyActiveTemplate) {
+    F.emptyTemplates = true;
+    F.residueTypeIds = std::move(residue);
+    return F;
+  }
   F.distogram.assign((size_t)NT * T * T * 39, 0.f);
   F.pseudoBetaMask.assign((size_t)NT * T * T, 0.f);
   F.unitVector.assign((size_t)NT * T * T * 3, 0.f);
@@ -1846,7 +1854,7 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows)
 }  // namespace ofold
 
 // ---------------------------------------------------------------- the export: model.idx/model.bin, pdb.template, confidence
-inline OfoldExport exportOfold(const Args& args) {
+inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = false) {
   OfoldExport out;
   if (!args.has("no-weights")) throw std::runtime_error("the native featuriser writes the input alone: pass --no-weights");
   // the input flags the other AF3-lineage featurisers read and OFold's does not: refused by name rather than dropped. (Its
@@ -1948,7 +1956,7 @@ inline OfoldExport exportOfold(const Args& args) {
   } else if (in.hasSeed) seed = in.seed;
   ofold::CcdSource ccd(args);
   if (!in.userCcd.empty()) ccd.addUser(in.userCcd);
-  const ofold::Features F = ofold::featurise(in, ccd, maxMsa);
+  ofold::Features F = ofold::featurise(in, ccd, maxMsa, streamZeroTemplates);
 
   Entries& E = out.entries;
   const int T = F.T, A = F.A;
@@ -1967,32 +1975,41 @@ inline OfoldExport exportOfold(const Args& args) {
   std::vector<int> tokenIndex(T);
   std::iota(tokenIndex.begin(), tokenIndex.end(), 0);
   E.i("ofold.token_mask", ones(T));
-  E.i("ofold.residue_index", F.residueIndex);
-  E.i("ofold.chain_index", F.chainIndex);
-  E.i("ofold.entity_index", F.entityIndex);
-  E.i("ofold.symmetry_index", F.symmetryIndex);
-  E.i("ofold.token_index", tokenIndex);
-  E.t("ofold.atom_features", F.atomFeatures);
-  E.i("ofold.atom_to_token", F.atomToToken);
+  E.i("ofold.residue_index", std::move(F.residueIndex));
+  E.i("ofold.chain_index", std::move(F.chainIndex));
+  E.i("ofold.entity_index", std::move(F.entityIndex));
+  E.i("ofold.symmetry_index", std::move(F.symmetryIndex));
+  E.i("ofold.token_index", std::move(tokenIndex));
+  E.t("ofold.atom_features", std::move(F.atomFeatures));
+  E.i("ofold.atom_to_token", std::move(F.atomToToken));
   E.i("ofold.atom_mask", ones(A));
-  E.t("ofold.reference_positions", F.referencePositions);
-  E.i("ofold.reference_space_id", F.referenceSpaceId);
-  E.i("ofold.atom_token_index", F.atomTokenIndex);
-  E.i("ofold.token_representative_atom_index", F.representative);
-  E.i("ofold.frame_atom_index", F.frameAtomIndex);
-  E.i("ofold.frame_mask", F.frameMask);
-  E.t("ofold.token_features", F.tokenFeatures);
+  E.t("ofold.reference_positions", std::move(F.referencePositions));
+  E.i("ofold.reference_space_id", std::move(F.referenceSpaceId));
+  E.i("ofold.atom_token_index", std::move(F.atomTokenIndex));
+  E.i("ofold.token_representative_atom_index", std::move(F.representative));
+  E.i("ofold.frame_atom_index", std::move(F.frameAtomIndex));
+  E.i("ofold.frame_mask", std::move(F.frameMask));
+  E.t("ofold.token_features", std::move(F.tokenFeatures));
   E.i("ofold.reference_mask", ones(A));
-  E.t("ofold.reference_charges", F.referenceCharges);
-  E.t("ofold.token_bonds", F.tokenBonds);
-  E.i("ofold.msa_tokens", F.msaTokens);
-  E.i("ofold.msa_deletion_counts", F.msaDeletions);
-  E.i("ofold.atom_is_polymer", F.atomIsPolymer);
-  E.t("ofold.template.distogram", F.distogram);
-  E.t("ofold.template.pseudo_beta_mask", F.pseudoBetaMask);
-  E.i("ofold.template.residue_type_ids", F.residueTypeIds);
-  E.t("ofold.template.unit_vector", F.unitVector);
-  E.t("ofold.template.backbone_frame_mask", F.backboneFrameMask);
+  E.t("ofold.reference_charges", std::move(F.referenceCharges));
+  E.t("ofold.token_bonds", std::move(F.tokenBonds));
+  E.i("ofold.msa_tokens", std::move(F.msaTokens));
+  E.i("ofold.msa_deletion_counts", std::move(F.msaDeletions));
+  E.i("ofold.atom_is_polymer", std::move(F.atomIsPolymer));
+  if (F.emptyTemplates) {
+    const size_t nPairs = (size_t)ofold::NUM_TEMPLATE_SLOTS * (size_t)T * (size_t)T;
+    E.zeroFloat("ofold.template.distogram", nPairs * 39);
+    E.zeroFloat("ofold.template.pseudo_beta_mask", nPairs);
+    E.i("ofold.template.residue_type_ids", std::move(F.residueTypeIds));
+    E.zeroFloat("ofold.template.unit_vector", nPairs * 3);
+    E.zeroFloat("ofold.template.backbone_frame_mask", nPairs);
+  } else {
+    E.t("ofold.template.distogram", std::move(F.distogram));
+    E.t("ofold.template.pseudo_beta_mask", std::move(F.pseudoBetaMask));
+    E.i("ofold.template.residue_type_ids", std::move(F.residueTypeIds));
+    E.t("ofold.template.unit_vector", std::move(F.unitVector));
+    E.t("ofold.template.backbone_frame_mask", std::move(F.backboneFrameMask));
+  }
 
   // the structure's records, in OFold's atom order (its chains grouped by entity), and the output's tokens
   out.chainIds = F.chainIds;
@@ -2143,7 +2160,7 @@ inline OfoldExport exportOfold(const Args& args) {
 }
 
 inline void featuriseOfoldInto(const Args& args, const std::string& dir) {
-  OfoldExport out = exportOfold(args);
+  OfoldExport out = exportOfold(args, /*streamZeroTemplates=*/true);
   fetch::makeDirs(dir);
   auto write = [](const std::string& path, const std::string& text) {
     FILE* f = fopen(path.c_str(), "wb");
