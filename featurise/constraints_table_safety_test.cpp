@@ -85,5 +85,31 @@ int main() {
     }, "boltz2ContactTable negative C must throw");
   }
   std::printf("PASS boltz2ContactTable safety & NaN ordering tests\n");
+
+  // 2. chai1RestraintTable guards & NaN strict-weak-ordering non-aliasing
+  {
+    std::vector<float> weights(14 * C, 0.1f);
+    // Mixed finite (8.0f) + NaN must NOT alias NaN to 8.0f (previously collapsed to 1 finite non-zero row!)
+    const ContactTable mixed = chai1RestraintTable({-1.f, 8.f, qnan, qnan}, {-1.f, -1.f, -1.f, -1.f},
+                                                   weights.data(), C);
+    require(mixed.entries == 3 && mixed.index[0] == 0.f && mixed.index[1] == 1.f &&
+                mixed.index[2] == 2.f && mixed.index[3] == 2.f,
+            "chai1RestraintTable NaN must not alias finite contact");
+    const ContactTable mixedP = chai1RestraintTable({-1.f, -1.f, -1.f}, {-1.f, 10.f, qnan},
+                                                    weights.data(), C);
+    require(mixedP.entries == 3 && mixedP.index[1] == 1.f && mixedP.index[2] == 2.f,
+            "chai1RestraintTable NaN must not alias finite pocket");
+
+    // Pocket shorter or longer than contact must throw instead of raw-pointer heap OOB read
+    expectThrows([&] { (void)chai1RestraintTable({-1.f, 8.f}, {-1.f}, weights.data(), C); },
+                 "chai1RestraintTable short pocket must throw");
+    expectThrows([&] { (void)chai1RestraintTable({-1.f}, {-1.f, 8.f}, weights.data(), C); },
+                 "chai1RestraintTable long pocket must throw");
+
+    // Negative channel count C must throw
+    expectThrows([&] { (void)chai1RestraintTable({-1.f}, {-1.f}, weights.data(), -1); },
+                 "chai1RestraintTable negative C must throw");
+  }
+  std::printf("PASS chai1RestraintTable safety & NaN ordering tests\n");
   return 0;
 }

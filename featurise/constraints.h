@@ -432,9 +432,18 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
   }
   return out;
 }
+struct Chai1RestraintKeyLess {
+  bool operator()(const std::pair<float, float>& a, const std::pair<float, float>& b) const {
+    const int c0 = floatTableKeyCmp(a.first, b.first);
+    return c0 != 0 ? c0 < 0 : floatTableKeyCmp(a.second, b.second) < 0;
+  }
+};
 // chai-1: the restraint columns minus their no-restraint value, through chai1_restraint_trunk (14, C); row 0 zero
 inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const std::vector<float>& pocket,
                                         const float* weights, int C) {
+  if (C < 0) throw std::runtime_error("chai1RestraintTable: negative channel count");
+  if (pocket.size() != contact.size())
+    throw std::runtime_error("chai1RestraintTable: contact and pocket length mismatch");
   ContactTable out;
   auto rbf = [](double d, double lo, double hi, double* f) {
     for (int k = 0; k < 7; ++k) f[k] = 0;
@@ -446,7 +455,7 @@ inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const
     }
     f[6] = -1;
   };
-  std::map<std::pair<float, float>, int> keys;
+  std::map<std::pair<float, float>, int, Chai1RestraintKeyLess> keys;
   std::vector<std::pair<float, float>> rows{{-1.f, -1.f}};
   const size_t n = contact.size();
   out.index.resize(n);
