@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <set>
 #include <sstream>
@@ -316,19 +318,40 @@ struct Tables {
     std::vector<int> wildCenterImps;              // impropers with wildcard center (cid[0] < 0)
 };
 // atom names as small integers (buildSystem's lookups)
-inline int nameId(const std::string& n) { static std::unordered_map<std::string, int> ids; auto it = ids.find(n); if (it != ids.end()) return it->second; const int k = (int)ids.size(); ids[n] = k; return k; }
+inline int nameId(const std::string& n) {
+    static std::shared_mutex mu;
+    static std::unordered_map<std::string, int> ids;
+    {
+        std::shared_lock<std::shared_mutex> rlk(mu);
+        auto it = ids.find(n);
+        if (it != ids.end()) return it->second;
+    }
+    std::unique_lock<std::shared_mutex> wlk(mu);
+    auto it = ids.find(n);
+    if (it != ids.end()) return it->second;
+    const int k = (int)ids.size();
+    ids.emplace(n, k);
+    return k;
+}
 inline int tableClsId(const std::string& c) {
     if (c.empty()) return -1;
+    static std::shared_mutex mu;
     static std::unordered_map<std::string, int> ids;
+    {
+        std::shared_lock<std::shared_mutex> rlk(mu);
+        auto it = ids.find(c);
+        if (it != ids.end()) return it->second;
+    }
+    std::unique_lock<std::shared_mutex> wlk(mu);
     auto it = ids.find(c);
     if (it != ids.end()) return it->second;
     const int k = (int)ids.size();
-    ids[c] = k;
+    ids.emplace(c, k);
     return k;
 }
 inline const Tables& tables() {
-    static Tables T; static bool done = false;
-    if (done) return T;
+    static const Tables T = [] {
+    Tables T;
     auto skipWs = [](const char*& p, const char* end) {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
     };
@@ -499,7 +522,9 @@ inline const Tables& tables() {
             T.impsByCenter[c0].push_back(idx);
         }
     }
-    done = true; return T;
+    return T;
+    }();
+    return T;
 }
 
 // ---- a System: amber99sb on a structure that has every atom its templates want (heavy atoms, OXT, hydrogens)

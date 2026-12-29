@@ -24,7 +24,8 @@ struct ViolationTables {
     std::map<std::string, std::array<std::array<double, 14>, 14>> lo, hi;
 };
 inline const ViolationTables& violationTables() {
-    static ViolationTables V; static bool done = false; if (done) return V;
+    static const ViolationTables V = [] {
+    ViolationTables V;
     auto skipWs = [](const char*& p, const char* end) {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
     };
@@ -83,7 +84,9 @@ inline const ViolationTables& violationTables() {
         else if (tokEq(tb, te, "CACN")) { V.cacn[0] = nextDouble(p, eol); V.cacn[1] = nextDouble(p, eol); }
         else if (tokEq(tb, te, "CNCA")) { V.cnca[0] = nextDouble(p, eol); V.cnca[1] = nextDouble(p, eol); }
     }
-    done = true; return V;
+    return V;
+    }();
+    return V;
 }
 
 struct ViolationReport { std::vector<char> perResidue; int residues = 0; double fraction = 0; };

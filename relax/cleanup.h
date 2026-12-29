@@ -26,22 +26,32 @@ struct CleanInfo { int oxt = 0, hydrogens = 0, disulfides = 0, removedChains = 0
 // heavy-atom bonds of a residue in a chain position, from its template's bonds and constraints: (offset, name id) pairs
 using HeavyBond = std::pair<std::pair<int, int>, std::pair<int, int>>;
 inline const std::vector<HeavyBond>& heavyBonds(const std::string& var, char state) {
-    static std::map<std::string, std::vector<HeavyBond>> cache; const std::string key = var + " " + state;
-    auto c = cache.find(key); if (c != cache.end()) return c->second;
-    const Tables& T = tables(); auto it = T.var.find(key); if (it == T.var.end()) fail("no template " + key);
-    std::vector<HeavyBond>& out = cache[key];
-    for (const TermDef& t : it->second.terms) {
-        if (t.kind != 'B' && t.kind != 'C') continue;
-        if (t.at[0].second[0] == 'H' || t.at[1].second[0] == 'H') continue;
-        out.push_back({{t.at[0].first, t.nid[0]}, {t.at[1].first, t.nid[1]}});
-    }
-    return out;
+    static const std::map<std::string, std::vector<HeavyBond>> cache = [] {
+        std::map<std::string, std::vector<HeavyBond>> m;
+        const Tables& T = tables();
+        for (const auto& [k, v] : T.var) {
+            std::vector<HeavyBond>& out = m[k];
+            for (const TermDef& t : v.terms) {
+                if (t.kind != 'B' && t.kind != 'C') continue;
+                if (t.at[0].second[0] == 'H' || t.at[1].second[0] == 'H') continue;
+                out.push_back({{t.at[0].first, t.nid[0]}, {t.at[1].first, t.nid[1]}});
+            }
+        }
+        return m;
+    }();
+    const std::string key = var + " " + state;
+    auto c = cache.find(key);
+    if (c == cache.end()) fail("no template " + key);
+    return c->second;
 }
 
 // the hydrogen definitions on a residue's atom, in the tables' order
 inline const std::vector<const HydrogenDef*>& hydrogensOn(const std::string& res, const std::string& parent) {
-    static std::map<std::string, std::vector<const HydrogenDef*>> by; static bool done = false;
-    if (!done) { for (const HydrogenDef& h : tables().hydrogens) by[h.res + " " + h.parent].push_back(&h); done = true; }
+    static const std::map<std::string, std::vector<const HydrogenDef*>> by = [] {
+        std::map<std::string, std::vector<const HydrogenDef*>> m;
+        for (const HydrogenDef& h : tables().hydrogens) m[h.res + " " + h.parent].push_back(&h);
+        return m;
+    }();
     static const std::vector<const HydrogenDef*> none; auto it = by.find(res + " " + parent); return it == by.end() ? none : it->second;
 }
 inline std::string heavyVariant(const std::string& rn) { return rn == "HIS" ? "HIE" : rn; }   // (the heavy atoms and bonds are a residue's whatever its variant)
