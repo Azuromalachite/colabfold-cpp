@@ -839,7 +839,11 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       if (p) {
         const auto& prev = residues[rs[p-1]];
         const bool linked = backboneLinks.count(packResPair(rs[p-1], rs[p])) != 0;
-        modelIndex += linked ? 1 : std::max(1, r.label - prev.label);
+        const int64_t gap = (int64_t)r.label - (int64_t)prev.label;
+        const int64_t step = linked ? 1 : std::max<int64_t>(1, gap);
+        if (step > (int64_t)INT32_MAX - modelIndex)
+          throw std::runtime_error("Model residue index exceeds 32-bit integer range");
+        modelIndex += (int)step;
       }
       models.a.push_back(number(modelIndex));
       if (kind == "ligand") { codes.a.push_back(value(r.code)); continue; }
