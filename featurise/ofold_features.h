@@ -1646,6 +1646,7 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
       // _template_chain: the template's first chain, every residue (unresolved ones included), N CA C CB (or C4' C1' C3' C1')
       TemplatePolicy policy;
       policy.seqres = true;
+      cif_detail::checkTemplateCif(tm.mmcif);
       const TemplateStructure s = residuesFromCif(tm.mmcif, nullptr, policy);
       const std::array<std::string, 4> names = ch.kind == "protein" ? std::array<std::string, 4>{"N", "CA", "C", "CB"}
                                                                       : std::array<std::string, 4>{"C4'", "C1'", "C3'", "C1'"};

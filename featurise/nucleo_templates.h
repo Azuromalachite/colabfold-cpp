@@ -86,6 +86,7 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
     else out.c1.emplace(key, pos);
   };
   if (text.find("_atom_site.") != std::string::npos) {
+    cif_detail::checkTemplateCif(text);
     // parseCifAtoms already tracks the first observed pdbx_PDB_model_num and skips subsequent models
     const auto raw = parseCifAtoms(std::string(cif_detail::firstAtomSiteBlock(text)), /*rnaTemplate=*/true);
     std::vector<const CifAtom*> kept;
