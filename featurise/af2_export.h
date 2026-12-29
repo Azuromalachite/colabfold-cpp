@@ -2603,7 +2603,7 @@ inline Af2Export exportAf2(const Args& args) {
   {
     const std::string raw = args.option("max-extra", "1024");
     const double v = jsNumberOf(raw);
-    if (!std::isfinite(v) || v < 0 || v > INT32_MAX || v != std::floor(v))
+    if (trimWs(raw).empty() || !std::isfinite(v) || v < 0 || v > INT32_MAX || v != std::floor(v))
       throw std::runtime_error("AlphaFold 2 --max-extra=" + raw + ": want a whole number >= 0");
     o.maxExtra = (int)v;
   }

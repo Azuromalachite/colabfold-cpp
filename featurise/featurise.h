@@ -1328,7 +1328,15 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       }
       throw std::runtime_error(where + ": residue " + std::to_string(e.residue) + " has no token");
     }
-    if (span->oneToken) return span->from;
+    if (span->oneToken) {
+      if (e.hasAtom && !e.atom.empty()) {
+        bool found = false;
+        const size_t limit = std::min(span->atoms.size(), (size_t)DENSE);
+        for (size_t k = 0; k < limit; ++k) if (span->atoms[k].name == e.atom) { found = true; break; }
+        if (!found) throw std::runtime_error(where + ": " + span->code + " has no atom " + e.atom);
+      }
+      return span->from;
+    }
     for (size_t k = 0; k < span->atoms.size(); ++k) if (e.hasAtom && span->atoms[k].name == e.atom) return span->from + (int)k;
     throw std::runtime_error(where + ": " + span->code + " has no atom " + (e.hasAtom ? e.atom : "undefined"));
   };
@@ -2233,14 +2241,15 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           for (int row = 0; row < tileMaxDepth; ++row) {
             const bool inR = row < pRows;
             const size_t rowBase = (size_t)row * (size_t)pW;
-            const int8_t* pRow = inR ? pMsa + rowBase : nullptr;
-            const uint8_t* dRow = inR ? pDel8 + rowBase : nullptr;
+            const int8_t* pRow = (inR && pW > 0 && pMsa) ? pMsa + rowBase : nullptr;
+            const uint8_t* dRow = (inR && pW > 0 && pDel8) ? pDel8 + rowBase : nullptr;
             const bool rowOv = inR && hasOv && profRowHasOv[(size_t)row];
             for (int k = 0; k < tileW; ++k) {
               const int t = t0 + k;
               if (row >= tokenDepth[t]) continue;
               const int col = msaColumnOfToken[t];
-              const int code = col < 0 ? MSA_GAP : (!pRow ? -1 : (unknownEverywhere[t] ? queryRow[t] : pRow[col]));
+              const int code = col < 0 ? MSA_GAP
+                             : (!inR ? -1 : (unknownEverywhere[t] ? queryRow[t] : (pRow && col < pW ? pRow[col] : MSA_GAP)));
               if ((unsigned)code < (unsigned)RESTYPES) ++colCnt[k][code];
               if (dRow && col >= 0 && col < pW) {
                 const uint8_t d8 = dRow[col];
@@ -2254,14 +2263,17 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         const int pMsaSize = (int)o.profileMsa.size();
         const int pDelSize = (int)o.profileDeletionMatrix.size();
         for (int row = 0; row < tileMaxDepth; ++row) {
-          const int* pRow = row < pMsaSize ? o.profileMsa[(size_t)row].data() : nullptr;
+          const bool inR = row < pMsaSize;
+          const int* pRow = inR ? o.profileMsa[(size_t)row].data() : nullptr;
+          const int pRowLen = inR ? (int)o.profileMsa[(size_t)row].size() : 0;
           const float* dRow = row < pDelSize ? o.profileDeletionMatrix[(size_t)row].data() : nullptr;
           const int dRowLen = row < pDelSize ? (int)o.profileDeletionMatrix[(size_t)row].size() : 0;
           for (int k = 0; k < tileW; ++k) {
             const int t = t0 + k;
             if (row >= tokenDepth[t]) continue;
             const int col = msaColumnOfToken[t];
-            const int code = col < 0 ? MSA_GAP : (!pRow ? -1 : (unknownEverywhere[t] ? queryRow[t] : pRow[col]));
+            const int code = col < 0 ? MSA_GAP
+                           : (!inR ? -1 : (unknownEverywhere[t] ? queryRow[t] : (col < pRowLen ? pRow[col] : MSA_GAP)));
             if ((unsigned)code < (unsigned)RESTYPES) ++colCnt[k][code];
             if (col >= 0 && col < dRowLen) delSum[k] += dRow[col];
           }
