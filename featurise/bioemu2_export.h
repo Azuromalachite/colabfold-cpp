@@ -273,6 +273,8 @@ struct FastFrameChain {
   SeqIndex auth, label;
   std::vector<FastFrameResidue> residues;
   std::unordered_map<FastResKey, uint32_t, FastResKeyHash> resByKey;
+  // Large residues alone get a build-time index. Names are views into the stable input.
+  std::unordered_map<uint32_t, std::unordered_map<std::string_view, size_t>> atomIndex;
   bool hasLastRes = false;
   FastResKey lastResKey;
   uint32_t lastResIdx = 0;
@@ -298,17 +300,29 @@ struct FastFrameChain {
       lastResIdx = resIdx;
       hasLastRes = true;
     }
-    auto& residue = residues[resIdx];
+    auto& atoms = residues[resIdx].atoms;
     const uint64_t nameKey = packShortAtomName(name);
-    for (auto& existing : residue.atoms) {
-      if (sameAtomName(existing.nameKey, existing.name, nameKey, name)) {
-        if (existing.alt == alt) existing.duplicate = true;
-        else if (alt.empty() || (!existing.alt.empty() && existing.alt != "A" && alt == "A"))
-          existing = FastFrameAtom{nameKey, name, xyz, alt, false};
-        return;
+    FastFrameAtom* existing = nullptr;
+    if (atoms.size() <= 16) {
+      for (auto& a : atoms) {
+        if (sameAtomName(a.nameKey, a.name, nameKey, name)) { existing = &a; break; }
       }
+    } else {
+      // Keep indices across vector growth and interleaved residues. Compare full
+      // names here since names longer than seven bytes share the sentinel.
+      auto [pos, fresh] = atomIndex.try_emplace(resIdx);
+      auto& byName = pos->second;
+      if (fresh) {
+        byName.reserve(atoms.size() * 2);
+        for (size_t i = 0; i < atoms.size(); ++i) byName.emplace(atoms[i].name, i);
+      }
+      auto [it, added] = byName.try_emplace(name, atoms.size());
+      if (!added) existing = &atoms[it->second];
     }
-    residue.atoms.push_back(FastFrameAtom{nameKey, name, xyz, alt, false});
+    if (!existing) atoms.push_back(FastFrameAtom{nameKey, name, xyz, alt, false});
+    else if (existing->alt == alt) existing->duplicate = true;
+    else if (alt.empty() || (!existing->alt.empty() && existing->alt != "A" && alt == "A"))
+      *existing = FastFrameAtom{nameKey, name, xyz, alt, false};
   }
 };
 
@@ -406,8 +420,10 @@ struct FastFrameStore {
             {field(30, 8), field(38, 8), field(46, 8)});
       }
     }
-    for (auto& ch : chains)
+    for (auto& ch : chains) {
+      ch.atomIndex.clear();  // finalize can reorder atoms
       for (auto& res : ch.residues) res.finalize();
+    }
     sortedOrder.resize(chains.size());
     for (size_t i = 0; i < chains.size(); ++i) sortedOrder[i] = i;
     std::sort(sortedOrder.begin(), sortedOrder.end(), [&](size_t a, size_t b) {
