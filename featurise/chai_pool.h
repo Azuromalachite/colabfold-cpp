@@ -534,10 +534,10 @@ struct FlatStrSet {
 };
 
 #if LF_CHAI_X86_AVX2
-inline bool chaiHasAvx2() noexcept { return lf::detail::hasAvx2(); }
+inline bool chaiHasAvx2() noexcept { return lf::detail::hasAvx2Popcnt(); }
 
 #if LF_CHAI_X86_AVX512
-inline bool chaiHasAvx512Bw() noexcept { return lf::detail::hasAvx512BwVl(); }
+inline bool chaiHasAvx512Bw() noexcept { return lf::detail::hasAvx512BwVlPopcnt(); }
 
 __attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
 inline int countDiffBytesAvx512(const uint8_t* a, const uint8_t* b, int w) noexcept {
