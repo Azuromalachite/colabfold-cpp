@@ -76,16 +76,24 @@ inline bool isRnaTemplateResidue(const std::string& rawResName) {
 
 inline RnaPositions rnaTemplatePositions(const std::string& text) {
   RnaPositions out;
-  auto record = [&](const std::string& chain, long long residue, const std::string& name, const std::array<double, 3>& pos) {
+  std::map<std::string, int> bestRank;
+  auto record = [&](const std::string& chain, long long residue, const std::string& name,
+                    const std::array<double, 3>& pos, bool hasInsCode) {
     if (name != "C1'" && name != "C1*") return;
     for (double v : pos)
       if (std::abs(v) > std::numeric_limits<float>::max()) throw std::runtime_error("RNA template coordinate outside float range");
     if (std::find(out.chainOrder.begin(), out.chainOrder.end(), chain) == out.chainOrder.end()) out.chainOrder.push_back(chain);
     const std::string key = chain + ":" + std::to_string(residue);
-    if (name == "C1'") { if (out.exact.insert(key).second) out.c1[key] = pos; }
-    else out.c1.emplace(key, pos);
+    const int rank = (hasInsCode ? 0 : 2) + (name == "C1'" ? 1 : 0);
+    auto it = bestRank.find(key);
+    if (it == bestRank.end() || rank > it->second) {
+      bestRank[key] = rank;
+      out.c1[key] = pos;
+      if (name == "C1'") out.exact.insert(key);
+      else out.exact.erase(key);
+    }
   };
-  if (text.find("_atom_site.") != std::string::npos) {
+  if (looksLikeCif(text)) {
     cif_detail::checkTemplateCif(text);
     // parseCifAtoms already tracks the first observed pdbx_PDB_model_num and skips subsequent models
     const auto raw = parseCifAtoms(std::string(cif_detail::firstAtomSiteBlock(text)), /*rnaTemplate=*/true);
@@ -105,13 +113,26 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
     const auto keep = chosenAltLocs(alts);
     for (auto* a : kept) {
       if (auto k = keep.find(residueKey(*a)); !a->altLoc.empty() && (k == keep.end() || k->second != a->altLoc)) continue;
-      record(a->chain, (long long)a->authSeq, a->name, {a->x, a->y, a->z});
+      record(a->chain, (long long)a->authSeq, a->name, {a->x, a->y, a->z}, a->hasInsCode);
     }
     return out;
   }
   // PDB ATOM records by fixed column (accept atoms before any MODEL or inside the first MODEL,
   // stop recording coordinates once the first ENDMDL or a second MODEL is reached)
-  struct A { std::string chain, residue, name, alt; double occupancy; std::array<double, 3> p; };
+  auto parseStrictResSeq = [](const std::string& s, long long& outVal) -> bool {
+    if (s.empty()) return false;
+    size_t i = (s[0] == '+' || s[0] == '-') ? 1u : 0u;
+    if (i >= s.size()) return false;
+    for (size_t j = i; j < s.size(); ++j)
+      if (!std::isdigit((unsigned char)s[j])) return false;
+    errno = 0;
+    char* end = nullptr;
+    const long long v = std::strtoll(s.c_str(), &end, 10);
+    if (errno == ERANGE || end != s.c_str() + s.size() || v < INT_MIN || v > INT_MAX) return false;
+    outVal = v;
+    return true;
+  };
+  struct A { std::string chain, resSeq, insCode, altKey, name, alt; double occupancy; std::array<double, 3> p; };
   std::vector<A> atoms;
   std::vector<AltAtom> alts;
   std::istringstream in(text);
@@ -131,16 +152,25 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
     if (!isRnaTemplateResidue(slice(17, 20))) continue;
     const std::string xs = trimWs(slice(30, 38)), ys = trimWs(slice(38, 46)), zs = trimWs(slice(46, 54));
     if (xs.empty() || ys.empty() || zs.empty()) continue;
-    const double x = jsNumberOf(xs), y = jsNumberOf(ys), z = jsNumberOf(zs), occupancy = jsNumberOf(slice(54, 60));
+    const double x = jsNumberOf(xs), y = jsNumberOf(ys), z = jsNumberOf(zs);
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
-    atoms.push_back({slice(21, 22), trimWs(slice(22, 27)), trimWs(slice(12, 16)), trimWs(slice(16, 17)), std::isfinite(occupancy) ? occupancy : 1, {x, y, z}});
-    alts.push_back({atoms.back().chain + ":" + atoms.back().residue, atoms.back().alt, atoms.back().occupancy});
+    const std::string occs = trimWs(slice(54, 60));
+    const double occupancy = occs.empty() ? 1.0 : jsNumberOf(occs);
+    const std::string chain = slice(21, 22);
+    const std::string resSeq = trimWs(slice(22, 26));
+    const std::string insCode = trimWs(slice(26, 27));
+    std::string altKey;
+    altKey.reserve(chain.size() + 1 + resSeq.size() + 1 + insCode.size());
+    altKey.append(chain); altKey.push_back(':'); altKey.append(resSeq); altKey.push_back('\0'); altKey.append(insCode);
+    atoms.push_back({chain, resSeq, insCode, std::move(altKey), trimWs(slice(12, 16)), trimWs(slice(16, 17)),
+                     std::isfinite(occupancy) ? occupancy : 1.0, {x, y, z}});
+    alts.push_back({atoms.back().altKey, atoms.back().alt, atoms.back().occupancy});
   }
   const auto keep = chosenAltLocs(alts);
   for (auto& a : atoms) {
-    if (auto k = keep.find(a.chain + ":" + a.residue); !a.alt.empty() && (k == keep.end() || k->second != a.alt)) continue;
-    const double residue = jsParseInt(a.residue);
-    if (std::isfinite(residue) && residue >= INT_MIN && residue <= INT_MAX) record(a.chain, (long long)residue, a.name, a.p);
+    if (auto k = keep.find(a.altKey); !a.alt.empty() && (k == keep.end() || k->second != a.alt)) continue;
+    long long residue = 0;
+    if (parseStrictResSeq(a.resSeq, residue)) record(a.chain, residue, a.name, a.p, !a.insCode.empty());
   }
   return out;
 }
@@ -210,6 +240,7 @@ inline RnaTemplateSlot mapRnaTemplate(const RnaTemplateSpec& spec, const std::ve
     bool keyed = v->isObject() && !nested;
     if (nested) for (const auto& [name, sub] : v->o) keyed = keyed || sub.isObject();
     if (keyed) {
+      if (v->o.empty()) throw std::runtime_error("RNA template " + key + " must not be an empty object");
       for (const auto& [name, sub] : v->o) {
         int i = rnaChainKey(name, ids);
         if (!chains.count(i) || !values.emplace(i, &sub).second)
