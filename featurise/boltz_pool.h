@@ -37,20 +37,20 @@
 #include "chai_pool.h"   // (chaiFasta: the a3m records; chaiTokenise in chai_msa.h is the same alphabet)
 #include "simd_detect.h"
 
-#undef LF_BOLTZ_ARM64_NEON
-#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
-    (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
-    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-#  define LF_BOLTZ_ARM64_NEON 1
-#else
+#if !(defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+      (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+      (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#  undef LF_BOLTZ_ARM64_NEON
 #  define LF_BOLTZ_ARM64_NEON 0
+#elif !defined(LF_BOLTZ_ARM64_NEON)
+#  define LF_BOLTZ_ARM64_NEON 1
 #endif
 
-#undef LF_BOLTZ_AVX512VBMI2
-#if LF_MSA_X86_AVX2 && LF_SIMD_X86_AVX512VBMI2_CAPABLE && !defined(__CUDACC__)
-#  define LF_BOLTZ_AVX512VBMI2 1
-#else
+#if !(LF_MSA_X86_AVX2 && LF_SIMD_X86_AVX512_CAPABLE && !defined(__CUDACC__))
+#  undef LF_BOLTZ_AVX512VBMI2
 #  define LF_BOLTZ_AVX512VBMI2 0
+#elif !defined(LF_BOLTZ_AVX512VBMI2)
+#  define LF_BOLTZ_AVX512VBMI2 1
 #endif
 
 #if LF_BOLTZ_ARM64_NEON
@@ -426,7 +426,7 @@ inline FusedScanResult scanAndTokeniseRowAvx2(
                              _mm256_cmpgt_epi8(vIdx, v15)),
           vGap, isDash);
       const uint32_t lowMask = (uint32_t)_mm256_movemask_epi8(isLower);
-      if (lowMask == 0u && lower == 0) {
+      if (lowMask == 0u && (!dDst || lower == 0)) {
         _mm256_storeu_si256((__m256i*)(tDst + cols), tok);
         if (dDst) _mm256_storeu_si256((__m256i*)(dDst + cols), vZero);
         cols += 32;
@@ -524,7 +524,7 @@ inline FusedScanResult scanAndTokeniseRowAvx512(
       __m512i tok = _mm512_mask_shuffle_epi8(_mm512_shuffle_epi8(vLutLo, vIdx),
                                              _mm512_cmpgt_epi8_mask(vIdx, v15), vLutHi, vIdx);
       tok = _mm512_mask_mov_epi8(tok, isDashM, vGap);
-      if (isLowerM == 0 && lower == 0) {
+      if (isLowerM == 0 && (!dDst || lower == 0)) {
         _mm512_storeu_si512((void*)(tDst + cols), tok);
         if (dDst) _mm512_storeu_si512((void*)(dDst + cols), vZero);
         cols += 64;
@@ -752,7 +752,7 @@ inline FusedScanResult scanAndTokeniseRowNeon(
       }
 
       const uint8x16_t tok = vbslq_u8(isDash, vGap, vqtbl2q_u8(lut2, vsubq_u8(v, vA)));
-      if (vmaxvq_u8(isLower) == 0 && lower == 0) {
+      if (vmaxvq_u8(isLower) == 0 && (!dDst || lower == 0)) {
         vst1q_u8((uint8_t*)(tDst + cols), tok);
         if (dDst) vst1q_u8(dDst + cols, vZero);
         cols += 16;
@@ -1217,7 +1217,7 @@ inline FlatBoltzMsa boltzChainMsaFlat(const std::string& paired, const std::stri
   const auto& pLut = boltz_detail::protLut();
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx512 = LF_BOLTZ_AVX512VBMI2 && detail::hasAvx512Vbmi2();
-  const bool useAvx2 = !useAvx512 && detail::hasAvx2();
+  const bool useAvx2 = detail::hasAvx2();
 #endif
 
   const size_t target = maxSeqs == 0 ? 1 : maxSeqs;
@@ -1355,8 +1355,8 @@ inline FlatBoltzMsa boltzChainMsaFlat(const std::string& paired, const std::stri
   std::vector<PreRes> pres;
   std::vector<size_t> fOffsets, tOffsets;
   std::vector<char> flatPool, tmpClean, tmpFlat;
-  std::vector<int8_t> tokPool, tmpTok;
-  std::vector<uint8_t> delPool, tmpDel;
+  std::vector<int8_t> tokPool;
+  std::vector<uint8_t> delPool;
   std::vector<AccCopy> accCopies;
   accCopies.reserve(kMaxBatch);
 
@@ -2015,7 +2015,7 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
   const size_t tStride = (size_t)T;
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx512 = LF_BOLTZ_AVX512VBMI2 && detail::hasAvx512Vbmi2();
-  const bool useAvx2 = !useAvx512 && detail::hasAvx2();
+  const bool useAvx2 = detail::hasAvx2();
 #endif
   if (R > 0) {
     int8_t* mRow = b.msa.data();
