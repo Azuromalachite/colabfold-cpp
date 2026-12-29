@@ -16,7 +16,6 @@
 #include <charconv>
 #include <climits>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -114,6 +113,18 @@ inline bool unsetValue(const string& v) { return v.empty() || v == "." || v == "
 inline string upperOf(string s) { for (char& c : s) c = (char)toupper((unsigned char)c); return s; }
 inline string lowerOf(string s) { for (char& c : s) c = (char)tolower((unsigned char)c); return s; }
 
+inline uint8_t polyKindOfType(const string& type) {
+  if (type.find("PEPTIDE") != string::npos) return 1;
+  if (type.find("DNA") != string::npos || type.find("RNA") != string::npos) return 2;
+  return 0;
+}
+
+inline const std::unordered_set<std::string_view>& crystAidSet() {
+  static const std::unordered_set<std::string_view> s(
+      tables::CRYSTALLIZATION_AIDS.begin(), tables::CRYSTALLIZATION_AIDS.end());
+  return s;
+}
+
 /** A component's template: the generated standard set, else a fetched or the file's `_chem_comp_atom`. */
 struct Lookup {
   struct FastTemplate {
@@ -122,14 +133,19 @@ struct Lookup {
     vector<string> chargeStr;
     std::unordered_map<string, int> byName;
     std::unordered_map<string, int> byAlt;
+    uint8_t polyKind = 0;
+    bool isAid = false;
   };
   static const std::unordered_map<string, FastTemplate>& stdTemplates() {
     static const auto tbl = [] {
+      const auto& aids = crystAidSet();
       std::unordered_map<string, FastTemplate> m;
       m.reserve(tables::CCD_TEMPLATES.size() * 2);
       for (const auto& [code, st] : tables::CCD_TEMPLATES) {
         FastTemplate ft;
         ft.type = st.type;
+        ft.polyKind = polyKindOfType(ft.type);
+        ft.isAid = aids.count(code) > 0;
         ft.atoms.reserve(st.atoms.size());
         ft.chargeStr.reserve(st.atoms.size());
         ft.byName.reserve(st.atoms.size() * 2);
@@ -157,13 +173,37 @@ struct Lookup {
     const vector<string>* alts = col(b, "chem_comp_atom", "alt_atom_id");
     const vector<string>* charges = col(b, "chem_comp_atom", "charge");
     const vector<string>* leavings = col(b, "chem_comp_atom", "pdbx_leaving_atom_flag");
-    std::set<string> taken;
-    for (const auto& [k, v] : fromCat) taken.insert(k);
+    const auto& stdTbl = stdTemplates();
+    const auto& aids = crystAidSet();
+    std::unordered_set<const FastTemplate*> addedThisCall;
+    string prevId;
+    bool havePrev = false, prevSkip = false;
+    FastTemplate* prevTmpl = nullptr;
     for (size_t r = 0; r < ids->size(); ++r) {
       const string& id = (*ids)[r];
-      if (tables::CCD_TEMPLATES.count(id) || taken.count(id)) continue;
+      FastTemplate* tp = nullptr;
+      if (havePrev && id == prevId) {
+        if (prevSkip) continue;
+        tp = prevTmpl;
+      } else {
+        prevId = id;
+        havePrev = true;
+        if (stdTbl.count(id)) { prevSkip = true; prevTmpl = nullptr; continue; }
+        auto [it, inserted] = fromCat.try_emplace(id);
+        if (inserted) {
+          it->second.isAid = aids.count(id) > 0;
+          addedThisCall.insert(&it->second);
+        } else if (!addedThisCall.count(&it->second)) {
+          prevSkip = true;
+          prevTmpl = nullptr;
+          continue;
+        }
+        prevSkip = false;
+        prevTmpl = &it->second;
+        tp = prevTmpl;
+      }
       const string element = upperOf(cell(typeSym, r));
-      FastTemplate& t = fromCat[id];
+      FastTemplate& t = *tp;
       const string atom = cell(atomId, r);
       const string alt = alts ? cell(alts, r) : atom;
       const string charge = cell(charges, r);
@@ -193,6 +233,13 @@ struct Lookup {
     if (!ft->type.empty()) return ft->type;
     auto ty = types.find(code);
     return ty != types.end() ? ty->second : string();
+  }
+  uint8_t polyKindOfFast(const string& code) const {
+    const FastTemplate* ft = findFast(code);
+    if (!ft) return 0;
+    if (!ft->type.empty()) return ft->polyKind;
+    auto ty = types.find(code);
+    return ty != types.end() ? polyKindOfType(ty->second) : 0;
   }
   std::optional<Template> operator()(const string& code) const {
     const FastTemplate* ft = findFast(code);
@@ -238,6 +285,7 @@ inline void validateLabelSeqIds(const cif::Block& b) {
   string prevAsym;
   E* curE = nullptr;
   const size_t n = asym->size();
+  bool anyMissing = false;
   for (size_t i = 0; i < n; ++i) {
     const string& a = (*asym)[i];
     if (!curE || a != prevAsym) {
@@ -245,7 +293,8 @@ inline void validateLabelSeqIds(const cif::Block& b) {
       curE = &byAsym[a];
     }
     const string& s = atRef(seq, i);
-    if (s == "." || s == "?") curE->missing = true; else curE->present = true;
+    if (s.size() == 1 && (s[0] == '.' || s[0] == '?')) { curE->missing = true; anyMissing = true; }
+    else curE->present = true;
     if (ent) {
       const string& ev = atRef(ent, i);
       if (!curE->hasEnt) { curE->firstEnt = ev; curE->hasEnt = true; }
@@ -259,6 +308,7 @@ inline void validateLabelSeqIds(const cif::Block& b) {
     }
     if (ent && (!e.hasEnt || e.multiEnt)) refuse("CIF label_asym_id '" + a + "' maps to multiple label_entity_id values.");
   }
+  if (!anyMissing || !ent) return;
   std::unordered_map<string, string> types;
   const vector<string>* ids = col(b, "entity", "id");
   const vector<string>* etypes = col(b, "entity", "type");
@@ -268,12 +318,20 @@ inline void validateLabelSeqIds(const cif::Block& b) {
     while (!t.empty() && isspace((unsigned char)t.front())) t.erase(t.begin());
     types[(*ids)[r]] = std::move(t);
   }
-  if (!ent || types.empty()) return;
+  if (types.empty()) return;
+  string prevEnt;
+  bool havePrevEnt = false, prevIsPoly = false;
   for (size_t i = 0; i < n; ++i) {
     const string& s = atRef(seq, i);
-    if (s == "." || s == "?") {
-      auto it = types.find(atRef(ent, i));
-      if (it != types.end() && it->second == "polymer") {
+    if (s.size() == 1 && (s[0] == '.' || s[0] == '?')) {
+      const string& ev = atRef(ent, i);
+      if (!havePrevEnt || ev != prevEnt) {
+        prevEnt = ev;
+        havePrevEnt = true;
+        auto it = types.find(ev);
+        prevIsPoly = (it != types.end() && it->second == "polymer");
+      }
+      if (prevIsPoly) {
         refuse("CIF polymer label_asym_id '" + (*asym)[i] + "' has missing label_seq_id values. Every polymer member, "
                "including noncanonical monomers, must have a sequence ID.");
       }
@@ -283,161 +341,309 @@ inline void validateLabelSeqIds(const cif::Block& b) {
 
 /** `select_altlocs_clash_aware(seed=0)` (fresh.js `selectAltlocsClashAware`). */
 inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::Block& b, const Lookup& lookup) {
-  auto isDefault = [](const string& a) { return a.empty() || a == "." || a == "?" || a == " "; };
+  auto isDefault = [](const string& a) { return a.empty() || (a.size() == 1 && (a[0] == '.' || a[0] == '?' || a[0] == ' ')); };
   vector<char> isAlt(rows.size());
   bool any = false;
   for (size_t i = 0; i < rows.size(); ++i) { isAlt[i] = !isDefault(rows[i].alt); any = any || isAlt[i]; }
   if (!any) return rows;
+
+  struct ChainSeqKey {
+    std::string_view chain;
+    int seq;
+    bool operator==(const ChainSeqKey& o) const noexcept { return seq == o.seq && chain == o.chain; }
+  };
+  struct ChainSeqHash {
+    size_t operator()(const ChainSeqKey& k) const noexcept {
+      uint64_t h = (uint64_t)std::hash<std::string_view>{}(k.chain);
+      h ^= (uint64_t)(uint32_t)k.seq * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      return (size_t)h;
+    }
+  };
+  struct IntPairKey {
+    size_t a, c;
+    bool operator==(const IntPairKey& o) const noexcept { return a == o.a && c == o.c; }
+  };
+  struct IntPairHash {
+    size_t operator()(const IntPairKey& k) const noexcept {
+      uint64_t x = (uint64_t)k.a * 0x9e3779b97f4a7c15ULL;
+      uint64_t y = (uint64_t)k.c * 0xbf58476d1ce4e5b9ULL;
+      x ^= (y + 0x9e3779b97f4a7c15ULL + (x << 6) + (x >> 2));
+      return (size_t)x;
+    }
+  };
+  struct CellKey {
+    int64_t x, y, z;
+    bool operator==(const CellKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
+  };
+  struct CellHash {
+    size_t operator()(const CellKey& k) const noexcept {
+      uint64_t h = (uint64_t)k.x * 73856093ULL;
+      h ^= (uint64_t)k.y * 19349663ULL;
+      h ^= (uint64_t)k.z * 83492791ULL;
+      h ^= h >> 33;
+      h *= 0xff51afd7ed558ccdULL;
+      h ^= h >> 33;
+      return (size_t)h;
+    }
+  };
+
   struct Group { string chain; int seq; vector<string> letterOrder; std::map<string, vector<size_t>> letters; };
   vector<Group> residues;
-  std::map<std::pair<string, int>, size_t> index;
+  std::unordered_map<ChainSeqKey, size_t, ChainSeqHash> index;
+  std::string_view prevChain;
+  int prevSeq = 0;
+  size_t prevG = 0;
+  bool havePrevG = false;
   for (size_t i = 0; i < rows.size(); ++i) {
     if (!isAlt[i]) continue;
-    auto key = std::make_pair(rows[i].chain, rows[i].seq);
-    auto it = index.find(key);
-    if (it == index.end()) { index[key] = residues.size(); residues.push_back({rows[i].chain, rows[i].seq, {}, {}}); it = index.find(key); }
-    Group& g = residues[it->second];
-    if (!g.letters.count(rows[i].alt)) g.letterOrder.push_back(rows[i].alt);
-    g.letters[rows[i].alt].push_back(i);
+    const std::string_view ch(rows[i].chain);
+    const int sq = rows[i].seq;
+    size_t gIdx;
+    if (havePrevG && sq == prevSeq && ch == prevChain) {
+      gIdx = prevG;
+    } else {
+      auto [it, inserted] = index.try_emplace(ChainSeqKey{ch, sq}, residues.size());
+      if (inserted) residues.push_back({rows[i].chain, sq, {}, {}});
+      gIdx = it->second;
+      prevChain = ch;
+      prevSeq = sq;
+      prevG = gIdx;
+      havePrevG = true;
+    }
+    Group& g = residues[gIdx];
+    auto [lit, lIns] = g.letters.try_emplace(rows[i].alt);
+    if (lIns) g.letterOrder.push_back(rows[i].alt);
+    lit->second.push_back(i);
   }
-  std::set<string> scBonds;
+  std::unordered_set<string> scBonds;
   if (const vector<string>* a1 = col(b, "struct_conn", "ptnr1_label_asym_id")) {
+    const vector<string>* s1L = col(b, "struct_conn", "ptnr1_label_seq_id");
+    const vector<string>* s1A = col(b, "struct_conn", "ptnr1_auth_seq_id");
+    const vector<string>* at1 = col(b, "struct_conn", "ptnr1_label_atom_id");
+    const vector<string>* a2 = col(b, "struct_conn", "ptnr2_label_asym_id");
+    const vector<string>* s2L = col(b, "struct_conn", "ptnr2_label_seq_id");
+    const vector<string>* s2A = col(b, "struct_conn", "ptnr2_auth_seq_id");
+    const vector<string>* at2 = col(b, "struct_conn", "ptnr2_label_atom_id");
+    scBonds.reserve(a1->size() * 2 + 4);
+    auto side = [](const vector<string>* asym, const vector<string>* lseq, const vector<string>* aseq,
+                   const vector<string>* atom, size_t k) {
+      string s = cell(lseq, k);
+      if (s == "." && aseq) s = cell(aseq, k);
+      string out = cell(asym, k);
+      out.push_back('\x00');
+      out.append(s);
+      out.push_back('\x00');
+      out.append(cell(atom, k));
+      return out;
+    };
     for (size_t k = 0; k < a1->size(); ++k) {
-      auto side = [&](int p) {
-        const string pre = "ptnr" + std::to_string(p);
-        string s = cell(col(b, "struct_conn", pre + "_label_seq_id"), k);
-        if (s == ".") { const vector<string>* au = col(b, "struct_conn", pre + "_auth_seq_id"); if (au) s = cell(au, k); }
-        return cell(col(b, "struct_conn", pre + "_label_asym_id"), k) + '\x00' + s + '\x00' +
-               cell(col(b, "struct_conn", pre + "_label_atom_id"), k);
-      };
-      scBonds.insert(side(1) + '\x01' + side(2));
-      scBonds.insert(side(2) + '\x01' + side(1));
+      const string p1 = side(a1, s1L, s1A, at1, k);
+      const string p2 = side(a2, s2L, s2A, at2, k);
+      string k1 = p1; k1.push_back('\x01'); k1.append(p2);
+      string k2 = p2; k2.push_back('\x01'); k2.append(p1);
+      scBonds.insert(std::move(k1));
+      scBonds.insert(std::move(k2));
     }
   }
-  auto typeOf = [&](const string& comp) { return lookup.typeOfFast(comp); };
-  auto bonded = [&](size_t i, size_t j) {
+  const size_t nG = residues.size();
+  vector<size_t> resOptOffset(nG + 1, 0);
+  for (size_t g = 0; g < nG; ++g) resOptOffset[g + 1] = resOptOffset[g] + residues[g].letterOrder.size();
+  const size_t totalOpts = resOptOffset[nG];
+  vector<size_t> optGroup(totalOpts);
+  vector<const string*> optLetter(totalOpts);
+  vector<const vector<size_t>*> optAtoms(totalOpts);
+  for (size_t g = 0; g < nG; ++g) {
+    const Group& gr = residues[g];
+    const size_t off = resOptOffset[g];
+    for (size_t li = 0; li < gr.letterOrder.size(); ++li) {
+      const size_t opt = off + li;
+      const string& l = gr.letterOrder[li];
+      optGroup[opt] = g;
+      optLetter[opt] = &l;
+      optAtoms[opt] = &gr.letters.at(l);
+    }
+  }
+  string scKeyBuf;
+  char numBuf[32];
+  auto bonded = [&](size_t i, uint8_t pkA, size_t j, uint8_t pkB) {
     const Row& a = rows[i];
     const Row& c = rows[j];
-    const auto [outA, inA] = polymerizationAtoms(typeOf(a.comp));
-    const auto [outB, inB] = polymerizationAtoms(typeOf(c.comp));
+    auto polyOut = [](uint8_t pk) -> std::string_view {
+      return pk == 1 ? std::string_view("C") : (pk == 2 ? std::string_view("O3'") : std::string_view{});
+    };
+    auto polyIn = [](uint8_t pk) -> std::string_view {
+      return pk == 1 ? std::string_view("N") : (pk == 2 ? std::string_view("P") : std::string_view{});
+    };
+    const std::string_view outA = polyOut(pkA), inA = polyIn(pkA);
+    const std::string_view outB = polyOut(pkB), inB = polyIn(pkB);
     if ((!outA.empty() && a.atom == outA && c.atom == inB) || (!outB.empty() && c.atom == outB && a.atom == inA)) return true;
-    return scBonds.count(a.chain + '\x00' + std::to_string(a.seq) + '\x00' + a.atom + '\x01' + c.chain + '\x00' +
-                         std::to_string(c.seq) + '\x00' + c.atom) > 0;
+    if (scBonds.empty()) return false;
+    auto appendKey = [&](const Row& r) {
+      scKeyBuf.append(r.chain);
+      scKeyBuf.push_back('\x00');
+      auto [p, ec] = std::to_chars(numBuf, numBuf + sizeof numBuf, r.seq);
+      (void)ec;
+      scKeyBuf.append(numBuf, (size_t)(p - numBuf));
+      scKeyBuf.push_back('\x00');
+      scKeyBuf.append(r.atom);
+    };
+    scKeyBuf.clear();
+    appendKey(a);
+    scKeyBuf.push_back('\x01');
+    appendKey(c);
+    return scBonds.count(scKeyBuf) > 0;
   };
-  struct Item { size_t i, g; string letter; };
+  struct Item { size_t i, g, opt; uint8_t polyKind; };
   vector<Item> valid;
-  for (size_t g = 0; g < residues.size(); ++g) {
-    for (const string& l : residues[g].letterOrder) {
-      for (size_t i : residues[g].letters[l]) {
-        if (std::isfinite(rows[i].xyz[0]) && std::isfinite(rows[i].xyz[1]) && std::isfinite(rows[i].xyz[2])) valid.push_back({i, g, l});
+  valid.reserve(rows.size());
+  string prevComp;
+  uint8_t prevPolyKind = 0;
+  bool havePrevComp = false;
+  for (size_t g = 0; g < nG; ++g) {
+    const size_t off = resOptOffset[g];
+    const size_t nL = residues[g].letterOrder.size();
+    for (size_t li = 0; li < nL; ++li) {
+      const size_t opt = off + li;
+      for (size_t ri : *optAtoms[opt]) {
+        const Row& r = rows[ri];
+        if (std::isfinite(r.xyz[0]) && std::isfinite(r.xyz[1]) && std::isfinite(r.xyz[2])) {
+          if (!havePrevComp || r.comp != prevComp) {
+            prevComp = r.comp;
+            prevPolyKind = lookup.polyKindOfFast(r.comp);
+            havePrevComp = true;
+          }
+          valid.push_back({ri, g, opt, prevPolyKind});
+        }
       }
     }
   }
-  std::map<std::array<int64_t, 3>, vector<size_t>> grid;
   auto cellOf = [](const double* c) {
-    std::array<int64_t, 3> out{};
+    CellKey out{0, 0, 0};
+    int64_t* dst[3] = {&out.x, &out.y, &out.z};
     for (int k = 0; k < 3; ++k) {
       const double q = std::floor(c[k] / 5.0);
       // Keep +/-1 neighbour lookups inside signed int64 range.
       if (!std::isfinite(q) || q < (double)(INT64_MIN / 2) || q > (double)(INT64_MAX / 2))
         refuse("Coordinates out of range for altloc clash grid");
-      out[k] = (int64_t)q;
+      *dst[k] = (int64_t)q;
     }
     return out;
   };
-  for (size_t k = 0; k < valid.size(); ++k) grid[cellOf(rows[valid[k].i].xyz)].push_back(k);
-  struct Clash { size_t gi; string li; size_t gj; string lj; };
+  vector<CellKey> validCells(valid.size());
+  std::unordered_map<CellKey, vector<size_t>, CellHash> grid;
+  grid.reserve(valid.size() + 16);
+  for (size_t k = 0; k < valid.size(); ++k) {
+    validCells[k] = cellOf(rows[valid[k].i].xyz);
+    grid[validCells[k]].push_back(k);
+  }
+  struct Clash { size_t oi, oj, gi, gj; };
   vector<Clash> clashList;
-  std::set<string> seenClash, prefSeen;
+  std::unordered_set<IntPairKey, IntPairHash> seenClash, prefSeen;
   vector<std::pair<size_t, size_t>> prefs;
   for (size_t k = 0; k < valid.size(); ++k) {
-    const double* c = rows[valid[k].i].xyz;
-    const auto base = cellOf(c);
+    const Item& v = valid[k];
+    const double* c = rows[v.i].xyz;
+    const CellKey base = validCells[k];
     for (int64_t dx = -1; dx <= 1; ++dx) for (int64_t dy = -1; dy <= 1; ++dy) for (int64_t dz = -1; dz <= 1; ++dz) {
-      auto it = grid.find({base[0] + dx, base[1] + dy, base[2] + dz});
+      auto it = grid.find({base.x + dx, base.y + dy, base.z + dz});
       if (it == grid.end()) continue;
       for (size_t m : it->second) {
         if (m <= k) continue;
-        const Item& v = valid[k];
         const Item& w = valid[m];
         if (w.g == v.g) continue;
         const double* d2 = rows[w.i].xyz;
-        const double d = lf::jsmath::hypot(c[0] - d2[0], c[1] - d2[1], c[2] - d2[2]);
-        if (d <= 1.5 && !bonded(v.i, w.i)) {
-          const string e1 = std::to_string(v.g) + "|" + v.letter + "|" + std::to_string(w.g) + "|" + w.letter;
-          const string e2 = std::to_string(w.g) + "|" + w.letter + "|" + std::to_string(v.g) + "|" + v.letter;
-          if (!seenClash.count(e1) && !seenClash.count(e2)) { seenClash.insert(e1); clashList.push_back({v.g, v.letter, w.g, w.letter}); }
+        const double dx0 = c[0] - d2[0];
+        if (std::abs(dx0) > 5.0) continue;
+        const double dy0 = c[1] - d2[1];
+        if (std::abs(dy0) > 5.0) continue;
+        const double dz0 = c[2] - d2[2];
+        if (std::abs(dz0) > 5.0) continue;
+        if (dx0 * dx0 + dy0 * dy0 + dz0 * dz0 > 26.0) continue;
+        const double d = lf::jsmath::hypot(dx0, dy0, dz0);
+        if (d <= 1.5 && !bonded(v.i, v.polyKind, w.i, w.polyKind)) {
+          const size_t lo = v.opt < w.opt ? v.opt : w.opt;
+          const size_t hi = v.opt < w.opt ? w.opt : v.opt;
+          if (seenClash.insert({lo, hi}).second) clashList.push_back({v.opt, w.opt, v.g, w.g});
         }
         if (d <= 5) {
           const Group& gv = residues[v.g];
           const Group& gw = residues[w.g];
           const bool less = gv.chain < gw.chain || (gv.chain == gw.chain && gv.seq < gw.seq);
           const size_t a = less ? v.g : w.g, c2 = less ? w.g : v.g;
-          const string pk = std::to_string(a) + "|" + std::to_string(c2);
-          if (!prefSeen.count(pk)) { prefSeen.insert(pk); prefs.push_back({a, c2}); }
+          if (prefSeen.insert({a, c2}).second) prefs.push_back({a, c2});
         }
       }
     }
   }
-  std::set<std::pair<size_t, size_t>> prefPairs;
-  for (auto [a, c2] : prefs) { prefPairs.insert({a, c2}); prefPairs.insert({c2, a}); }
-  std::map<std::pair<size_t, string>, std::set<std::pair<size_t, string>>> clashes;
+  vector<vector<size_t>> clashAdj(totalOpts);
   for (const Clash& c : clashList) {
-    if (prefPairs.count({c.gi, c.gj})) continue;
-    clashes[{c.gi, c.li}].insert({c.gj, c.lj});
-    clashes[{c.gj, c.lj}].insert({c.gi, c.li});
+    const size_t lo = c.gi < c.gj ? c.gi : c.gj;
+    const size_t hi = c.gi < c.gj ? c.gj : c.gi;
+    if (prefSeen.count({lo, hi})) continue;
+    clashAdj[c.oi].push_back(c.oj);
+    clashAdj[c.oj].push_back(c.oi);
   }
   PyRandom rng(0);
-  vector<vector<string>> options(residues.size());
-  for (size_t g = 0; g < residues.size(); ++g) { options[g] = residues[g].letterOrder; rng.shuffle(options[g]); }
-  vector<size_t> parent(residues.size());
-  for (size_t g = 0; g < residues.size(); ++g) parent[g] = g;
-  std::function<size_t(size_t)> find = [&](size_t x) {
+  vector<vector<size_t>> options(nG);
+  for (size_t g = 0; g < nG; ++g) {
+    const size_t off = resOptOffset[g];
+    const size_t nL = residues[g].letterOrder.size();
+    options[g].resize(nL);
+    for (size_t li = 0; li < nL; ++li) options[g][li] = off + li;
+    rng.shuffle(options[g]);
+  }
+  vector<size_t> parent(nG);
+  for (size_t g = 0; g < nG; ++g) parent[g] = g;
+  auto find = [&](size_t x) {
     while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
     return x;
   };
   for (auto [a, c2] : prefs) parent[find(a)] = find(c2);
   vector<size_t> rootOrder;
-  std::map<size_t, vector<size_t>> groupMap;
-  for (size_t g = 0; g < residues.size(); ++g) {
+  vector<vector<size_t>> groupMap(nG);
+  vector<uint8_t> hasGroup(nG, 0);
+  for (size_t g = 0; g < nG; ++g) {
     const size_t r = find(g);
-    if (!groupMap.count(r)) rootOrder.push_back(r);
+    if (!hasGroup[r]) { hasGroup[r] = 1; rootOrder.push_back(r); }
     groupMap[r].push_back(g);
   }
   vector<vector<size_t>> unions;
-  for (size_t r : rootOrder) unions.push_back(groupMap[r]);
+  unions.reserve(rootOrder.size());
+  for (size_t r : rootOrder) unions.push_back(std::move(groupMap[r]));
   rng.shuffle(unions);
-  std::map<size_t, string> assignment;
-  auto countClashes = [&](size_t g, const string& l) {
+  vector<int64_t> assignedOpt(nG, -1);
+  auto countClashes = [&](size_t opt) {
     int n = 0;
-    auto it = clashes.find({g, l});
-    if (it == clashes.end()) return 0;
-    for (const auto& [og, ol] : it->second) {
-      auto a = assignment.find(og);
-      if (a != assignment.end() && a->second == ol) ++n;
+    for (size_t other : clashAdj[opt]) {
+      if (assignedOpt[optGroup[other]] == (int64_t)other) ++n;
     }
     return n;
+  };
+  auto findOptForLetter = [&](size_t g, const string& l) -> int64_t {
+    for (size_t opt : options[g]) if (*optLetter[opt] == l) return (int64_t)opt;
+    return -1;
   };
   for (auto& group : unions) {
     rng.shuffle(group);
     if (group.size() == 1) {
       const size_t g = group[0];
-      string best = options[g][0];
-      int bestScore = countClashes(g, best);
+      size_t best = options[g][0];
+      int bestScore = countClashes(best);
       for (size_t q = 1; q < options[g].size(); ++q) {
-        const int s = countClashes(g, options[g][q]);
+        const int s = countClashes(options[g][q]);
         if (s < bestScore) { best = options[g][q]; bestScore = s; }
       }
-      assignment[g] = best;
+      assignedOpt[g] = (int64_t)best;
     } else {
       std::set<string> all;
-      for (size_t g : group) for (const string& l : options[g]) all.insert(l);
+      for (size_t g : group) for (size_t opt : options[g]) all.insert(*optLetter[opt]);
       vector<string> candidates(all.begin(), all.end());
       rng.shuffle(candidates);
       auto score = [&](const string& l) {
         int supporters = 0, total = 0;
         for (size_t g : group) {
-          if (std::find(options[g].begin(), options[g].end(), l) != options[g].end()) { ++supporters; total += countClashes(g, l); }
+          const int64_t opt = findOptForLetter(g, l);
+          if (opt >= 0) { ++supporters; total += countClashes((size_t)opt); }
         }
         return std::make_pair(-supporters, total);
       };
@@ -448,20 +654,24 @@ inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::B
         if (s < bestScore) { best = candidates[q]; bestScore = s; }
       }
       for (size_t g : group) {
-        if (std::find(options[g].begin(), options[g].end(), best) != options[g].end()) assignment[g] = best;
+        const int64_t opt = findOptForLetter(g, best);
+        if (opt >= 0) assignedOpt[g] = opt;
       }
     }
   }
   int unresolved = 0;
-  for (const auto& [g, l] : assignment) unresolved += countClashes(g, l);
+  for (size_t g = 0; g < nG; ++g) if (assignedOpt[g] >= 0) unresolved += countClashes((size_t)assignedOpt[g]);
   if (unresolved > 0) {
-    refuse("No fully clash-free altloc assignment found for " + std::to_string(residues.size()) + " residues. " +
+    refuse("No fully clash-free altloc assignment found for " + std::to_string(nG) + " residues. " +
            std::to_string(unresolved / 2) + " unresolved clashes remain.");
   }
   vector<char> keep(rows.size());
   for (size_t i = 0; i < rows.size(); ++i) keep[i] = !isAlt[i];
-  for (const auto& [g, l] : assignment) for (size_t i : residues[g].letters.at(l)) keep[i] = 1;
+  for (size_t g = 0; g < nG; ++g) {
+    if (assignedOpt[g] >= 0) for (size_t i : *optAtoms[(size_t)assignedOpt[g]]) keep[i] = 1;
+  }
   vector<Row> out;
+  out.reserve(rows.size());
   for (size_t i = 0; i < rows.size(); ++i) if (keep[i]) out.push_back(rows[i]);
   return out;
 }
@@ -564,7 +774,14 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
     w.charge = atOr(colCharge, r, S_Q);
     rows.push_back(std::move(w));
   }
-  if (colAlt) rows = selectAltlocsClashAware(rows, block, lookup);
+  if (colAlt) {
+    bool anyAlt = false;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const string& a = rows[i].alt;
+      if (!a.empty() && !(a.size() == 1 && (a[0] == '.' || a[0] == '?' || a[0] == ' '))) { anyAlt = true; break; }
+    }
+    if (anyAlt) rows = selectAltlocsClashAware(rows, block, lookup);
+  }
   {
     size_t write = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -655,7 +872,7 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
   vector<uint8_t> outIsPoly;
   outIsPoly.reserve(estOut);
 
-  static const std::unordered_set<std::string_view> aids(tables::CRYSTALLIZATION_AIDS.begin(), tables::CRYSTALLIZATION_AIDS.end());
+  const auto& aids = crystAidSet();
   bool anyAid = false;
   char numBuf[32];
 
@@ -804,33 +1021,96 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
   // Crystallization aids go, unless covalently joined to something that stays.
   size_t np = outSeqVec.size();
   if (anyAid) {
-    auto resKey = [&](size_t idx) {
-      const int sq = outSeqVec[idx];
-      return cLAsym[idx] + '\x00' + std::to_string(!outIsPoly[idx] ? (int)strtol(cASeq[idx].c_str(), nullptr, 10) : sq);
+    struct AidResKey {
+      std::string_view asym;
+      int seq;
+      bool operator==(const AidResKey& o) const noexcept { return seq == o.seq && asym == o.asym; }
     };
-    std::map<string, string> parentOf;
-    std::function<string(string)> find = [&](string x) { while (parentOf[x] != x) x = parentOf[x]; return x; };
-    for (size_t idx = 0; idx < np; ++idx) { const string rk = resKey(idx); parentOf[rk] = rk; }
+    struct AidResHash {
+      size_t operator()(const AidResKey& k) const noexcept {
+        uint64_t h = (uint64_t)std::hash<std::string_view>{}(k.asym);
+        h ^= (uint64_t)(uint32_t)k.seq * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return (size_t)h;
+      }
+    };
+    std::unordered_map<AidResKey, int, AidResHash> resIdMap;
+    resIdMap.reserve(np / 8 + 16);
+    vector<int> rowResId(np);
+    vector<uint8_t> rowIsAid(np);
+    int nRes = 0;
+    std::string_view prevAsym, prevRawAuth, prevComp;
+    int prevSeq = 0, prevId = 0;
+    uint8_t prevPoly = 0, prevAid = 0;
+    bool havePrev = false;
+    for (size_t idx = 0; idx < np; ++idx) {
+      const std::string_view asym(cLAsym[idx]);
+      const uint8_t poly = outIsPoly[idx];
+      int id;
+      if (havePrev && poly == prevPoly && asym == prevAsym &&
+          (poly ? outSeqVec[idx] == prevSeq : std::string_view(cASeq[idx]) == prevRawAuth)) {
+        id = prevId;
+      } else {
+        const int sq = poly ? outSeqVec[idx] : (int)strtol(cASeq[idx].c_str(), nullptr, 10);
+        auto [it, ins] = resIdMap.try_emplace(AidResKey{asym, sq}, nRes);
+        if (ins) ++nRes;
+        id = it->second;
+        prevAsym = asym;
+        prevPoly = poly;
+        prevSeq = sq;
+        prevRawAuth = poly ? std::string_view{} : std::string_view(cASeq[idx]);
+        prevId = id;
+        havePrev = true;
+      }
+      rowResId[idx] = id;
+      const std::string_view comp(cLComp[idx]);
+      if (idx == 0 || comp != prevComp) {
+        prevComp = comp;
+        prevAid = (uint8_t)(aids.count(comp) > 0);
+      }
+      rowIsAid[idx] = prevAid;
+    }
+    vector<int> parent(nRes);
+    for (int i = 0; i < nRes; ++i) parent[i] = i;
+    auto findInt = [&](int x) {
+      while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+      return x;
+    };
     if (const vector<string>* types = col(block, "struct_conn", "conn_type_id")) {
+      const vector<string>* p1Asym = col(block, "struct_conn", "ptnr1_label_asym_id");
+      const vector<string>* p1LSeq = col(block, "struct_conn", "ptnr1_label_seq_id");
+      const vector<string>* p1ASeq = col(block, "struct_conn", "ptnr1_auth_seq_id");
+      const vector<string>* p2Asym = col(block, "struct_conn", "ptnr2_label_asym_id");
+      const vector<string>* p2LSeq = col(block, "struct_conn", "ptnr2_label_seq_id");
+      const vector<string>* p2ASeq = col(block, "struct_conn", "ptnr2_auth_seq_id");
+      static const string EMPTY_SC;
+      auto scAt = [](const vector<string>* v, size_t k) -> const string& {
+        return v && k < v->size() ? (*v)[k] : EMPTY_SC;
+      };
+      auto eqCovale = [](const string& s) {
+        if (s.size() != 6) return false;
+        static constexpr char pat[7] = "covale";
+        for (size_t i = 0; i < 6; ++i) if ((char)tolower((unsigned char)s[i]) != pat[i]) return false;
+        return true;
+      };
       for (size_t k = 0; k < types->size(); ++k) {
-        if (lowerOf((*types)[k]) != "covale") continue;
-        auto key = [&](int p) {
-          const string pre = "ptnr" + std::to_string(p);
-          string s = cell(col(block, "struct_conn", pre + "_label_seq_id"), k);
-          if (s == ".") s = cell(col(block, "struct_conn", pre + "_auth_seq_id"), k);
-          return cell(col(block, "struct_conn", pre + "_label_asym_id"), k) + '\x00' +
-                 std::to_string((int)strtol(s.c_str(), nullptr, 10));
-        };
-        const string a = key(1), c = key(2);
-        if (parentOf.count(a) && parentOf.count(c)) parentOf[find(a)] = find(c);
+        if (!eqCovale((*types)[k])) continue;
+        const string& s1 = scAt(p1LSeq, k);
+        const string& sq1 = (s1 == ".") ? scAt(p1ASeq, k) : s1;
+        const string& s2 = scAt(p2LSeq, k);
+        const string& sq2 = (s2 == ".") ? scAt(p2ASeq, k) : s2;
+        auto it1 = resIdMap.find({scAt(p1Asym, k), (int)strtol(sq1.c_str(), nullptr, 10)});
+        auto it2 = resIdMap.find({scAt(p2Asym, k), (int)strtol(sq2.c_str(), nullptr, 10)});
+        if (it1 != resIdMap.end() && it2 != resIdMap.end()) {
+          parent[findInt(it1->second)] = findInt(it2->second);
+        }
       }
     }
-    std::set<string> keepRoot;
-    for (size_t idx = 0; idx < np; ++idx) if (!aids.count(cLComp[idx])) keepRoot.insert(find(resKey(idx)));
+    vector<uint8_t> keepRoot(nRes, 0);
+    for (size_t idx = 0; idx < np; ++idx) if (!rowIsAid[idx]) keepRoot[findInt(rowResId[idx])] = 1;
     vector<uint8_t> keepRow(np, 0);
     size_t keptCount = 0;
     for (size_t idx = 0; idx < np; ++idx) {
-      if (!aids.count(cLComp[idx]) || keepRoot.count(find(resKey(idx)))) { keepRow[idx] = 1; ++keptCount; }
+      if (!rowIsAid[idx] || keepRoot[findInt(rowResId[idx])]) { keepRow[idx] = 1; ++keptCount; }
     }
     if (keptCount < np) {
       for (auto& [colName, vec] : as) {
