@@ -557,14 +557,19 @@ inline Comp component(const std::string& text) {
   c.bonds.reserve(bonds.rows.size());
   for (const auto& r : bonds.rows) {
     auto a = index.find(cell(r, bA1)), b = index.find(cell(r, bA2));
-    if (a == index.end() || b == index.end()) continue;
+    if (a == index.end() || b == index.end() || a->second == b->second) continue;
     const std::string& ord = (bOrder < 0 || bOrder >= (int)r.size()) ? std::string("SING") : r[bOrder];
     const bool arom = bArom >= 0 && bArom < (int)r.size() && r[bArom] == "Y";
     const bool st = bStereo >= 0 && bStereo < (int)r.size() && (r[bStereo] == "E" || r[bStereo] == "Z");
     c.bonds.push_back({a->second, b->second, ord, arom, st});
   }
   c.neighbours.resize(c.names.size());
-  for (auto& b : c.bonds) { c.neighbours[b.a].push_back(b.b); c.neighbours[b.b].push_back(b.a); }
+  for (auto& b : c.bonds) {
+    auto& na = c.neighbours[b.a];
+    if (std::find(na.begin(), na.end(), b.b) == na.end()) na.push_back(b.b);
+    auto& nb = c.neighbours[b.b];
+    if (std::find(nb.begin(), nb.end(), b.a) == nb.end()) nb.push_back(b.a);
+  }
   return c;
 }
 inline std::vector<std::vector<int>> topological(const std::vector<std::vector<int>>& nb) {
@@ -857,11 +862,13 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
         for (auto& bond : c.bonds) {
           if (bond.order != "DOUB" || bond.aromatic) continue;
           int a = bond.a, b = bond.b;
-          if (c.element[a] != "C" || c.element[b] != "C" || c.neighbours[a].size() != 3 || c.neighbours[b].size() != 3) continue;
+          if (a == b || c.element[a] != "C" || c.element[b] != "C" ||
+              c.neighbours[a].size() != 3 || c.neighbours[b].size() != 3) continue;
           std::vector<int> ids = {a};
           for (int x : c.neighbours[a]) if (x != b) ids.push_back(x);
           ids.push_back(b);
           for (int x : c.neighbours[b]) if (x != a) ids.push_back(x);
+          if (ids.size() != 6) continue;
           bool all = true;
           for (int i : ids) all = all && map[i] >= 0;
           if (all) out.planar.push_back({map[ids[0]], map[ids[1]], map[ids[2]], map[ids[3]], map[ids[4]], map[ids[5]]});
