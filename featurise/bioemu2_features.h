@@ -470,11 +470,15 @@ inline std::string declaredBondText(const AtomRef& a, const AtomRef& b) {
 inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3mGiven = false) {
   validateTypedBonds(json);
   Job job;
-  auto text = [](const Json* v) { return Json::absent(v) ? std::string() : v->s; };
+  auto text = [](const Json* v, const char* field) -> std::string {
+    if (Json::absent(v)) return std::string();
+    if (!v->isString()) throw std::runtime_error(std::string("BioEmu2: ") + field + " must be a string");
+    return v->s;
+  };
   const Json* sequences = json.get("sequences");
   if (sequences == nullptr || !sequences->isArray()) throw std::runtime_error("BioEmu2: the job has no sequences");
   // (paths to other files, and constraints, are refused by name rather than folded without)
-  if (!text(json.get("userCCDPath")).empty()) throw std::runtime_error("BioEmu2: userCCDPath is not read - inline it as userCCD");
+  if (!text(json.get("userCCDPath"), "userCCDPath").empty()) throw std::runtime_error("BioEmu2: userCCDPath is not read - inline it as userCCD");
   // (an object is not an array, so .a is empty and a constraints block written {…} instead of [{…}] walked
   //  past this and was folded without the contacts it asked for. The three readers in job.h refuse it)
   if (const Json* list = json.get("constraints"); !Json::absent(list) && (!list->isArray() || !list->a.empty()))
@@ -491,6 +495,8 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
   std::set<std::string> named;
   // (a modification may name a userCCD component of any shape - MY_SEP folds - so the rule below is told of them)
   const Json* userCcd = json.get("userCCD");
+  if (!Json::absent(userCcd) && !userCcd->isString())
+    throw std::runtime_error("BioEmu2: userCCD must be mmCIF text");
   const auto userCodes = userCcd && userCcd->isString() ? userCcdCodes(userCcd->s) : std::vector<std::string>();
   for (auto& entry : sequences->a) {
     const std::string where = "sequences[" + std::to_string(&entry - sequences->a.data()) + "]";
@@ -500,9 +506,19 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
     const std::string& kind = entry.o.at(0).first;
     const Json& e = entry.o.at(0).second;
     std::vector<std::string> ids;
+    if (const Json* cnt = e.get("count"); !Json::absent(cnt))
+      if (!cnt->isNumber() || !jsIsInteger(cnt->n) || cnt->n != 1)
+        throw std::runtime_error("BioEmu2: " + where + " count is not supported (name each copy in id)");
     const Json* id = e.get("id");
-    if (id && id->isArray()) for (auto& i : id->a) ids.push_back(i.s);
-    else if (id) ids.push_back(id->s);
+    if (id && id->isArray()) {
+      for (auto& i : id->a) {
+        if (!i.isString()) throw std::runtime_error("BioEmu2: " + where + " chain id must be a string");
+        ids.push_back(i.s);
+      }
+    } else if (id) {
+      if (!id->isString()) throw std::runtime_error("BioEmu2: " + where + " chain id must be a string");
+      ids.push_back(id->s);
+    }
     if (ids.empty()) throw std::runtime_error("BioEmu2: " + where + " (" + kind + ") has no id");
     for (auto& cid : ids) {
       // (every table here is keyed by the id, so two chains sharing one took each other's records)
@@ -512,9 +528,13 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
       c.id = cid;
       c.kind = kind;
       if (kind == "protein" || kind == "rna" || kind == "dna") {
-        if (const Json* cyc = e.get("cyclic"); cyc && cyc->kind == Json::Bool && cyc->b)
-          throw std::runtime_error("BioEmu2: cyclic chains are not supported");
-        c.sequence = text(e.get("sequence"));
+        if (const Json* cyc = e.get("cyclic"); !Json::absent(cyc)) {
+          if (cyc->kind != Json::Bool) throw std::runtime_error("BioEmu2: cyclic must be boolean");
+          if (cyc->b) throw std::runtime_error("BioEmu2: cyclic chains are not supported");
+        }
+        if (!Json::absent(e.get("proteinContext")))
+          throw std::runtime_error("BioEmu2: proteinContext is not supported");
+        c.sequence = text(e.get("sequence"), "sequence");
         if (c.sequence.empty())
           throw std::runtime_error("BioEmu2: " + where + " (" + kind + ") has no sequence");
         if (kind == "protein") {
@@ -522,11 +542,17 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
           //  was dropped, where a one-element list is refused by the very next line)
           if (const Json* tmpls = e.get("templates"); !Json::absent(tmpls) && (!tmpls->isArray() || !tmpls->a.empty()))
             throw std::runtime_error("BioEmu2: chain " + cid + " has templates, but BioEmu2 has no template stack");
-          if (!a3mGiven && !text(e.get("unpairedMsaPath")).empty())
+          if (!a3mGiven && !text(e.get("unpairedMsaPath"), "unpairedMsaPath").empty())
             throw std::runtime_error("BioEmu2: unpairedMsaPath is not read - inline the alignment instead, or give it with --a3m");
-          proteins.insert(c.sequence); pairedPath |= !text(e.get("pairedMsaPath")).empty();
-          if (!Json::absent(e.get("unpairedMsa"))) { c.hasUnpaired = true; c.unpairedMsa = e.get("unpairedMsa")->s; }
-          if (!Json::absent(e.get("pairedMsa"))) { c.hasPaired = true; c.pairedMsa = e.get("pairedMsa")->s; }
+          proteins.insert(c.sequence); pairedPath |= !text(e.get("pairedMsaPath"), "pairedMsaPath").empty();
+          if (const Json* u = e.get("unpairedMsa"); !Json::absent(u)) {
+            if (!u->isString()) throw std::runtime_error("BioEmu2: unpairedMsa must be a string");
+            c.hasUnpaired = true; c.unpairedMsa = u->s;
+          }
+          if (const Json* p = e.get("pairedMsa"); !Json::absent(p)) {
+            if (!p->isString()) throw std::runtime_error("BioEmu2: pairedMsa must be a string");
+            c.hasPaired = true; c.pairedMsa = p->s;
+          }
         }
         if (const Json* mods = e.get("modifications"); !Json::absent(mods)) {
           if (!mods->isArray())
