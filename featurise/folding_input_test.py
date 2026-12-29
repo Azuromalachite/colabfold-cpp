@@ -386,10 +386,18 @@ class BoundaryTest(unittest.TestCase):
                     source = self.root / 'numbering.json'
                     source.write_text(json.dumps(job))
                     export('--family=alphafold3', f'--job={source}', error=error)
-        for spec in ('1.5', '1x@0', '1@0x', '1@', '1@0@0', '1e30', '1@2147483648', '1,', '1@0'):
+        # (every one of these messages starts "--atomize:", so asking for that prefix alone was answered by
+        #  any of them: the int32 check could be dropped and each case was then satisfied by the "no residue"
+        #  refusal that follows it, reading an int that from_chars never wrote. Each case names its own.)
+        atomize = [('1.5', 'expected an int32 in 1.5'), ('1x@0', 'expected an int32 in 1x'),
+                   ('1@0x', 'expected an int32 in 0x'), ('1@', 'expected an int32 in '),
+                   ('1@0@0', 'expected position[@chain] in 1@0@0'), ('1e30', 'expected an int32 in 1e30'),
+                   ('1@2147483648', 'expected an int32 in 2147483648'),
+                   ('1,', 'expected an int32 in '), ('1@0', None)]
+        for spec, message in atomize:
             with self.subTest(atomize=spec):
                 export('--family=rosettafold3', '--sequence=AC', f'--atomize={spec}',
-                       error=None if spec == '1@0' else '--atomize:')
+                       error=None if message is None else f'--atomize: {message}')
 
     def test_coordinate_template_is_sparse(self):
         out=self.prepare(CIF+'''loop_
