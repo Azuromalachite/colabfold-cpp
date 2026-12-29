@@ -1300,10 +1300,18 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
       refuse(base + "_model_raw_confidences.json: missing or invalid plddt/pae/ptm fields");
     plddt.clear(); pae.clear();
     plddt.reserve(plddtJ->a.size()); pae.reserve(paeJ->a.size());
-    for (const auto& v : plddtJ->a) plddt.push_back((float)v.n);
-    for (const auto& v : paeJ->a) pae.push_back((float)v.n);
+    for (const auto& v : plddtJ->a) {
+      if (!v.isNumber()) refuse(base + "_model_raw_confidences.json: non-numeric entry in plddt");
+      plddt.push_back((float)v.n);
+    }
+    for (const auto& v : paeJ->a) {
+      if (!v.isNumber()) refuse(base + "_model_raw_confidences.json: non-numeric entry in pae");
+      pae.push_back((float)v.n);
+    }
     ptm = ptmJ->n;
     const lf::Json* iptmJ = raw.get("iptm");
+    if (!lf::Json::absent(iptmJ) && !iptmJ->isNumber())
+      refuse(base + "_model_raw_confidences.json: non-numeric iptm");
     iptm = lf::Json::absent(iptmJ) ? 0.0 : iptmJ->n;   // `prediction_result.get("iptm", 0.0)`
   }
   const size_t n = plddt.size();

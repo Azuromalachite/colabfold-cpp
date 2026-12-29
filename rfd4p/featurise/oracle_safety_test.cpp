@@ -123,6 +123,24 @@ int main() {
     }
   }
 
+  // 9. af2Summary fallback DOM parser must reject non-numeric plddt / pae / iptm entries.
+  {
+    std::string base = "/tmp/oracle_safety_badnum_" + std::to_string(getpid());
+    std::string rawp = base + "_model_raw_confidences.json";
+    for (const char* payload : {
+             "{\"plddt\":[\"bad\"],\"pae\":[0.0],\"ptm\":0.5}",
+             "{\"plddt\":[90.0],\"pae\":[\"bad\"],\"ptm\":0.5}",
+             "{\"plddt\":[90.0],\"pae\":[0.0],\"ptm\":0.5,\"iptm\":\"bad\"}"}) {
+      { std::ofstream f(rawp); f << payload; }
+      bool ok = throwsRuntime([&] { (void)rfd4p::oracle::af2Summary(base, {"A"}, {1}, "model_1_ptm"); });
+      std::remove(rawp.c_str());
+      if (!ok) {
+        std::fprintf(stderr, "FAIL case9: non-numeric AF2 raw confidence payload accepted: %s\n", payload);
+        return 1;
+      }
+    }
+  }
+
   std::printf("PASS oracle_safety_test\n");
   return 0;
 }
