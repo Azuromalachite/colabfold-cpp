@@ -95,5 +95,39 @@ int main() {
     require(lig.planar.empty(), "duplicate C=C bond does not emit garbage planar 6-tuple");
   }
   std::printf("PASS ligandTables duplicate-bond & self-loop guard\n");
+
+  // 2. steeringTables OOB & signed integer overflow guards
+  {
+    const auto job = jobFromAf3Json(lf::parseJson(
+        R"({"name":"prot","dialect":"alphafold3","version":4,"modelSeeds":[1],)"
+        R"("sequences":[{"protein":{"id":"A","sequence":"AA"}}]})"));
+    CcdReader emptyCcd;
+    const auto baseF = featurise(job, emptyCcd, "structure", nullptr, {});
+    const Stereo emptyStereo;
+    const auto ok = steeringTables(baseF, emptyStereo, nullptr);
+    require(!ok.floats.at("atom_vdw_radius").empty(), "valid steeringTables baseline");
+
+    {
+      Features f = baseF;
+      f.element[0] = -5;
+      expectThrows([&] { (void)steeringTables(f, emptyStereo, nullptr); }, "negative element must throw");
+    }
+    {
+      Features f = baseF;
+      f.ints["asym_id"][0] = INT32_MAX;
+      expectThrows([&] { (void)steeringTables(f, emptyStereo, nullptr); }, "INT32_MAX asym_id overflow must throw");
+    }
+    {
+      Features f = baseF;
+      f.atomAsym[0] = 5;
+      expectThrows([&] { (void)steeringTables(f, emptyStereo, nullptr); }, "atomAsym OOB must throw");
+    }
+    {
+      Features f = baseF;
+      f.ints["entity_id"].pop_back();
+      expectThrows([&] { (void)steeringTables(f, emptyStereo, nullptr); }, "entity_id/asym_id mismatch must throw");
+    }
+  }
+  std::printf("PASS steeringTables bounds & overflow guards\n");
   return 0;
 }

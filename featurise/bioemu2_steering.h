@@ -948,20 +948,35 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   Graph g(F, /*populateSets=*/false);
   const int n = (int)F.names.size(), nPad = F.atomsPadded;
   if (nPad < n) throw std::runtime_error("BioEmu2: padded atom count is too small");
+  if (F.element.size() != (size_t)n || F.atomAsym.size() != (size_t)n)
+    throw std::runtime_error("BioEmu2: steering feature atom arrays do not match atom count");
   std::vector<int> chain(nPad, 0), pad(nPad, 0);
   std::vector<float> radius(nPad, 0.f);
   const auto& vdw = vdwRadii();
   for (int a = 0; a < n; ++a) {
     chain[a] = F.atomAsym[a];
     pad[a] = 1;
+    if (F.element[a] < 0) throw std::runtime_error("BioEmu2: negative element atomic number in steeringTables");
     int z = std::min(F.element[a], 118);
     radius[a] = (float)(z == 0 ? 0.0 : vdw[z - 1]);
   }
   const auto& asym = F.ints.at("asym_id");
   const auto& entity = F.ints.at("entity_id");
-  int nChains = asym.empty() ? 0 : *std::max_element(asym.begin(), asym.end()) + 1;
+  if (entity.size() != asym.size()) throw std::runtime_error("BioEmu2: entity_id and asym_id lengths differ");
+  int nChains = 0;
+  if (!asym.empty()) {
+    const int maxAsym = *std::max_element(asym.begin(), asym.end());
+    if (maxAsym < 0 || maxAsym >= INT32_MAX)
+      throw std::runtime_error("BioEmu2: asym_id out of valid range in steeringTables");
+    nChains = maxAsym + 1;
+  }
   std::vector<int> sizes(nChains, 0);
-  for (int a = 0; a < nPad; ++a) if (pad[a]) sizes[chain[a]] += 1;
+  for (int a = 0; a < nPad; ++a) {
+    if (!pad[a]) continue;
+    if (chain[a] < 0 || chain[a] >= nChains)
+      throw std::runtime_error("BioEmu2: atomAsym out of range in steeringTables");
+    sizes[chain[a]] += 1;
+  }
   T.floats["atom_vdw_radius"] = std::move(radius);
   std::vector<std::pair<int, int>> pairs;
   pairs.reserve(asym.size());
