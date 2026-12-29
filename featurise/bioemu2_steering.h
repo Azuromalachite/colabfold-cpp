@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -232,25 +233,19 @@ struct Graph {
         throw std::runtime_error("BioEmu2: bond endpoint outside the atom table");
       add(a, b);
     }
-    std::vector<uint8_t> isNucleicChain;
-    bool anyNucleic = false;
+    std::vector<int> nucleicChains;
     for (auto [lo, hi] : residues) {
-      if (F.molType[lo] == DNA || F.molType[lo] == RNA) {
-        anyNucleic = true;
-        const int ch = F.atomAsym[lo];
-        if (ch >= 0) {
-          if (static_cast<size_t>(ch) >= isNucleicChain.size()) isNucleicChain.resize(static_cast<size_t>(ch) + 1, 0);
-          isNucleicChain[static_cast<size_t>(ch)] = 1;
-        }
-      }
+      if (F.molType[lo] == DNA || F.molType[lo] == RNA) nucleicChains.push_back(F.atomAsym[lo]);
     }
+    std::sort(nucleicChains.begin(), nucleicChains.end());
+    nucleicChains.erase(std::unique(nucleicChains.begin(), nucleicChains.end()), nucleicChains.end());
     std::pair<int, int> prev{-1, -1};
     for (auto [lo, hi] : residues) {
       if (prev.first >= 0 && F.atomAsym[prev.first] == F.atomAsym[lo]) {
         if (!modelResIdx) modelResIdx = &F.ints.at("residue_index");
         if (modelResIdx->at(F.tokenIdxAtAtom.at((size_t)lo)) == modelResIdx->at(F.tokenIdxAtAtom.at((size_t)prev.first)) + 1LL) {
           const int ch = F.atomAsym[lo];
-          if (anyNucleic && ch >= 0 && static_cast<size_t>(ch) < isNucleicChain.size() && isNucleicChain[static_cast<size_t>(ch)]) {
+          if (!nucleicChains.empty() && std::binary_search(nucleicChains.begin(), nucleicChains.end(), ch)) {
             const int o3 = detail::findLastAtomName(names, prev.first, prev.second, "O3'");
             const int p = detail::findLastAtomName(names, lo, hi, "P");
             if (o3 >= 0 && p >= 0) add(o3, p);
