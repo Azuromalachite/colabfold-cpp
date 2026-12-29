@@ -200,6 +200,8 @@ struct Batch {
 #if LF_PHYS_GUIDE
   // Protenix pairwise distances. Dense slot indices in [2, M] order, followed by M entries per field.
   std::vector<float> pairwiseIndex, pairwiseLower, pairwiseUpper, pairwiseIsBond, pairwiseIsAngle;
+  // boltz2's symmetric chains: asym IDs in [2, P] order, the pairs that are copies of one entity.
+  std::vector<float> symmetricChains;
 #endif
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present
   std::vector<LigandSpan> ligandSpans; std::vector<ModifiedSpan> modifiedSpans;

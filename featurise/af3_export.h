@@ -1523,6 +1523,38 @@ inline void vdwGuidance(const Batch& batch, std::vector<float>& radius) {
 #endif
 }
 
+// boltz2's SymmetricChainCOMPotential: the chains that are copies of one entity, as pairs of the
+// asym IDs the batch carries, in [2, P] order. Boltz pairs chain i with chain j, i < j, whenever
+// their entity_id matches (featurizer.py), and the potential then holds the two centroids apart.
+//
+// A chain whose tokens disagree about their entity is left out rather than guessed at: Boltz's
+// chains carry one entity each, so there is no matching pair for such a chain to belong to.
+inline void symmetricChainGuidance(const Batch& batch, std::vector<float>& index) {
+  index.clear();
+#if LF_PHYS_GUIDE
+  const int tokens = batch.tokens;
+  if (tokens <= 0 || (int)batch.asymId.size() < tokens || (int)batch.entityId.size() < tokens) return;
+  std::map<int, int> entityOf;                 // asym ID -> its entity, or -1 where its tokens disagree
+  for (int t = 0; t < tokens; ++t) {
+    const auto it = entityOf.find(batch.asymId[t]);
+    if (it == entityOf.end()) entityOf.emplace(batch.asymId[t], batch.entityId[t]);
+    else if (it->second != batch.entityId[t]) it->second = -1;
+  }
+  std::vector<float> first, second;
+  for (auto i = entityOf.begin(); i != entityOf.end(); ++i) {
+    if (i->second < 0) continue;
+    for (auto j = std::next(i); j != entityOf.end(); ++j)
+      if (j->second == i->second) { first.push_back((float)i->first); second.push_back((float)j->first); }
+  }
+  if (first.empty()) return;                   // (nothing is a copy of anything: no pair to hold apart)
+  index = std::move(first);
+  index.insert(index.end(), second.begin(), second.end());
+  std::printf("symmetric chains: %zu pair(s) of copies held apart\n", index.size() / 2);
+#else
+  (void)batch; (void)index;
+#endif
+}
+
 // Protenix pairwise guidance: the distance interval every pair of atoms inside one component is
 // held to. The sampler applies the preset buffers and the separate VDW clamp once per job.
 //
@@ -3038,6 +3070,9 @@ inline Af3Export exportAf3(const Args& args) {
     // each applies its own buffers and penalty to them in the sampler.
     pairwiseGuidance(batch, components, batch.pairwiseIndex, batch.pairwiseLower,
                      batch.pairwiseUpper, batch.pairwiseIsBond, batch.pairwiseIsAngle);
+    // Protenix's registry has a SymmetricChainPotential of its own, but its shipped term list is
+    // configuration rather than code, so only Boltz's is claimed here.
+    if (D.constraintFamily == "boltz2") symmetricChainGuidance(batch, batch.symmetricChains);
     // 0 boltz2, 1 protenix2. The sampler cannot tell them apart otherwise.
     batch.guidanceModel.assign(1, D.name == "protenix2" ? 1.f : 0.f);
   }
