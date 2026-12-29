@@ -209,6 +209,35 @@ int main() {
     });
   }
 
+  // MessagePack uint64 (0xcf) >= 2^63 must remain positive (not sign-wrap to negative long long).
+  {
+    std::string raw(9, '\0');
+    raw[0] = (char)0xcf;
+    for (int i = 1; i < 9; ++i) raw[i] = (char)0xff;
+    Unpacker u(raw);
+    const Msg m = u.value();
+    if (m.k != Msg::UInt || m.u != UINT64_MAX || !(m.num() > 1.8e19)) {
+      std::cerr << "FAIL: uint64(UINT64_MAX) wrapped or decoded wrong\n";
+      return 1;
+    }
+    // FixedPoint with uint64(UINT64_MAX) factor yields positive ~5.42e-19, never -10.
+    Msg data; data.k = Msg::Bin; data.s = std::string(1, '\x0a');
+    Msg enc; enc.k = Msg::Arr;
+    Msg fp; fp.k = Msg::Map;
+    { Msg k; k.k = Msg::Str; k.s = "FixedPoint"; fp.m.push_back({"kind", k}); }
+    fp.m.push_back({"factor", m});
+    Msg ba; ba.k = Msg::Map;
+    { Msg k; k.k = Msg::Str; k.s = "ByteArray"; ba.m.push_back({"kind", k}); }
+    { Msg t; t.k = Msg::Int; t.i = 4; ba.m.push_back({"type", t}); }
+    enc.a.push_back(fp);
+    enc.a.push_back(ba);
+    const Column col = decode(data, enc);
+    if (col.num.size() != 1 || !(col.num[0] > 0.0 && col.num[0] < 1e-17)) {
+      std::cerr << "FAIL: FixedPoint(UINT64_MAX) produced wrong value: " << col.num[0] << "\n";
+      return 1;
+    }
+  }
+
   std::cout << "bcif safety, UB, and canonicalization tests passed\n";
   return 0;
 }

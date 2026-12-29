@@ -38,9 +38,10 @@ using std::vector;
 
 /** A MessagePack value: the types BinaryCIF uses. */
 struct Msg {
-  enum K { Nil, Bool, Int, Float, Str, Bin, Arr, Map } k = Nil;
+  enum K { Nil, Bool, Int, UInt, Float, Str, Bin, Arr, Map } k = Nil;
   bool b = false;
   long long i = 0;
+  uint64_t u = 0;
   double f = 0;
   string s;                                  // Str and Bin
   vector<Msg> a;
@@ -49,7 +50,7 @@ struct Msg {
     for (const auto& [k2, v] : m) if (k2 == key) return &v;
     return nullptr;
   }
-  double num() const { return k == Float ? f : (double)i; }
+  double num() const { return k == Float ? f : (k == UInt ? (double)u : (double)i); }
 };
 
 class Unpacker {
@@ -75,7 +76,7 @@ class Unpacker {
       case 0xcc: v.k = Msg::Int; v.i = (long long)be(1); return v;
       case 0xcd: v.k = Msg::Int; v.i = (long long)be(2); return v;
       case 0xce: v.k = Msg::Int; v.i = (long long)be(4); return v;
-      case 0xcf: v.k = Msg::Int; v.i = (long long)be(8); return v;
+      case 0xcf: v.k = Msg::UInt; v.u = be(8); return v;
       case 0xd0: v.k = Msg::Int; v.i = (int8_t)be(1); return v;
       case 0xd1: v.k = Msg::Int; v.i = (int16_t)be(2); return v;
       case 0xd2: v.k = Msg::Int; v.i = (int32_t)be(4); return v;
@@ -196,7 +197,7 @@ inline const Msg& req(const Msg& m, const char* key, Msg::K expected) {
 }
 inline double reqNum(const Msg& m, const char* key) {
   const Msg* p = m.get(key);
-  if (!p || (p->k != Msg::Int && p->k != Msg::Float))
+  if (!p || (p->k != Msg::Int && p->k != Msg::UInt && p->k != Msg::Float))
     throw std::runtime_error(string("BinaryCIF: missing or invalid numeric field ") + key);
   return p->num();
 }
@@ -218,7 +219,7 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
     auto checkSize = [&](size_t count) {
       // Validate the decoded count without requiring srcSize or allocating from it.
       const Msg* declared = e.get("srcSize");
-      if (declared && ((declared->k != Msg::Int && declared->k != Msg::Float) || declared->num() != (double)count))
+      if (declared && ((declared->k != Msg::Int && declared->k != Msg::UInt && declared->k != Msg::Float) || declared->num() != (double)count))
         throw std::runtime_error("BinaryCIF: inconsistent " + kind + " srcSize");
     };
     if (kind == "ByteArray") {
