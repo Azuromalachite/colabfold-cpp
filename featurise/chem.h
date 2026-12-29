@@ -4028,8 +4028,13 @@ inline Component rdkitAromatic(Component c) {
   }
   for (auto& [x, y, order] : c.graph.bonds) {
     const bool hx = !index.count(x), hy = !index.count(y);      // (hydrogens)
-    if (!hx && !hy) g.bonds.push_back({index[x], index[y], order == "DOUB" ? 2.0 : order == "TRIP" ? 3.0 : 1.0});
-    else if (!hx || !hy) ++g.atoms[index[hx ? y : x]].hydrogens;
+    if (!hx && !hy) {
+      // CCD AROM and QUAD share the output code 4 but have distinct orders
+      // in the intermediate graph used for aromaticity perception.
+      const double value = order == "AROM" ? 1.5 : order == "DOUB" ? 2.0 :
+                           order == "TRIP" ? 3.0 : order == "QUAD" ? 4.0 : 1.0;
+      g.bonds.push_back({index[x], index[y], value});
+    } else if (!hx || !hy) ++g.atoms[index[hx ? y : x]].hydrogens;
   }
   const std::vector<int> orders = rdkitBondOrders(g);
   for (size_t k = 0; k < c.bonds.size(); ++k) c.bonds[k].order = orders[k];

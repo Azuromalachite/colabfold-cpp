@@ -493,6 +493,60 @@ void test2Boltz2RdkitAromaticUserCcd(const TempDir& tmp) {
     check(std::count(userOrders.begin(), userOrders.end(), 4) == 6,
           "2_cs_ura_arom_count", "expected 6 aromatic ring bonds in URA");
 
+    // Check literal dictionary orders against known values. A metal-metal QUAD
+    // would take the non-organic early return, so use a synthetic parser case.
+    cs.addUserCcd(R"cif(data_AR6
+_chem_comp.id AR6
+_chem_comp.name BENZENE
+_chem_comp.type NON-POLYMER
+loop_
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+_chem_comp_atom.pdbx_model_Cartn_x_ideal
+_chem_comp_atom.pdbx_model_Cartn_y_ideal
+_chem_comp_atom.pdbx_model_Cartn_z_ideal
+C1 C  1.4  0.0 0
+C2 C  0.7  1.2 0
+C3 C -0.7  1.2 0
+C4 C -1.4  0.0 0
+C5 C -0.7 -1.2 0
+C6 C  0.7 -1.2 0
+#
+loop_
+_chem_comp_bond.atom_id_1
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.value_order
+_chem_comp_bond.pdbx_aromatic_flag
+C1 C2 AROM Y
+C2 C3 AROM Y
+C3 C4 AROM Y
+C4 C5 AROM Y
+C5 C6 AROM Y
+C6 C1 AROM Y
+#
+data_Q4X
+_chem_comp.id Q4X
+_chem_comp.name QUAD_TEST
+_chem_comp.type NON-POLYMER
+loop_
+_chem_comp_atom.atom_id
+_chem_comp_atom.type_symbol
+_chem_comp_atom.pdbx_model_Cartn_x_ideal
+_chem_comp_atom.pdbx_model_Cartn_y_ideal
+_chem_comp_atom.pdbx_model_Cartn_z_ideal
+C1 C 0 0 0
+C2 C 1 0 0
+#
+loop_
+_chem_comp_bond.atom_id_1
+_chem_comp_bond.atom_id_2
+_chem_comp_bond.value_order
+C1 C2 QUAD
+#
+)cif");
+    check(ordersOf(cs.get("AR6")) == std::vector<int>(6, 4), "2_cs_arom", "literal AROM bonds lost");
+    check(ordersOf(cs.get("Q4X")) == std::vector<int>{4}, "2_cs_quad", "literal QUAD bond lost");
+
     // Crosslinker path parity with rdkitAromatic(parseCcdComponent(*crosslinkerComponent(...))).
     const std::string* phox = crosslinkerComponent("XL-PHOX");
     check(phox != nullptr, "2_cs_xl_exists", "XL-PHOX crosslinker missing");
