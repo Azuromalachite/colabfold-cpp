@@ -95,5 +95,24 @@ int main() {
     br.remove(-1, 99);  // OOB remove is a safe no-op
   }
   std::printf("PASS BondRows bounds & self-loop degree sync\n");
+
+  // 3. leavingGroups() column & bond bounds validation (even when leaving is all false!).
+  {
+    Comp badCols;
+    badCols.names = {"C1", "O1"};
+    badCols.element = {"C"};
+    badCols.leaving = {false, false};
+    expectThrows<std::invalid_argument>([&] { (void)leavingGroups(&badCols); },
+                                        "leavingGroups short element column must throw");
+
+    Comp badBond;
+    badBond.names = {"C1", "O1"};
+    badBond.element = {"C", "O"};
+    badBond.leaving = {false, true};
+    badBond.bonds = {{0, 99, SINGLE}};
+    expectThrows<std::out_of_range>([&] { (void)leavingGroups(&badBond); },
+                                    "leavingGroups OOB bond must throw");
+  }
+  std::printf("PASS leavingGroups bounds validation\n");
   return 0;
 }

@@ -113,8 +113,16 @@ inline vector<std::pair<int, int>> templateBonds(const Comp& c, int k) {
 /** `_leaving_groups_from_topology` (links.js `leavingGroups`). */
 inline Groups leavingGroups(const Comp* comp) {
   Groups out;
-  if (!comp || std::none_of(comp->leaving.begin(), comp->leaving.end(), [](bool b) { return b; })) return out;
-  const int n = (int)comp->names.size();
+  if (!comp) return out;
+  const size_t nSz = comp->names.size();
+  if (comp->leaving.size() != nSz || comp->element.size() != nSz)
+    throw std::invalid_argument("rfd4p::links::leavingGroups: component column lengths do not match names");
+  for (const auto& b : comp->bonds) {
+    if (b[0] < 0 || (size_t)b[0] >= nSz || b[1] < 0 || (size_t)b[1] >= nSz)
+      throw std::out_of_range("rfd4p::links::leavingGroups: bond atom index out of range");
+  }
+  if (std::none_of(comp->leaving.begin(), comp->leaving.end(), [](bool b) { return b; })) return out;
+  const int n = (int)nSz;
   vector<vector<int>> adj(n);
   for (const auto& b : comp->bonds) {
     auto addEdge = [&](int u, int v) {
