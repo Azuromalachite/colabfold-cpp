@@ -1,10 +1,11 @@
 // Verify authored CCD stereo against its reference geometry before any model sees it, ranking each centre's
 // substituents with the hierarchical CIP ranker below.
 #pragma once
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstdio>
-#include <functional>
-#include <deque>
+#include <unordered_map>
 #include "input_files.h"
 #include "canon_rank.h"
 #include "ccd_metal.h"
@@ -40,12 +41,19 @@ class CipRanker {
   // pseudoasymmetric or constitutionally equivalent pair, which Rules 3-5 would be needed for) or the digraph runs past
   // its budget.
   std::vector<int> order(int centre, const std::vector<int>& substituents) {
-    nodes_.clear(); sorted_.clear();
-    nodes_.push_back({centre, -1, 0, 0, z_[centre], mass_[centre], false, false});
+    nodes_.clear();
+    kidPool_.clear();
+    queue_.clear();
+    nodes_.push_back({centre, -1, 0, 0, z_[centre], mass_[centre], -1, 0, {-1, -1, -1}, 0});
     std::vector<int> branches;
+    branches.reserve(substituents.size());
+    const auto [rootOff, rootLen] = children(0);
     for (int s : substituents) {
       int found = -1;
-      for (int k : children(0)) if (!nodes_[k].duplicate && nodes_[k].atom == s) found = k;
+      for (int i = 0; i < rootLen; ++i) {
+        const int k = kidPool_[rootOff + i];
+        if (!nodes_[k].isDuplicate() && nodes_[k].atom == s) found = k;
+      }
       if (found < 0) throw std::runtime_error("CIP ranking names a substituent that is not bonded to its centre");
       branches.push_back(found);
     }
@@ -53,6 +61,7 @@ class CipRanker {
     for (size_t i = 1; i < branches.size(); ++i) if (!compareAll(branches[i - 1], branches[i], kRules))
       throw std::runtime_error("Native CIP ranks cannot distinguish this authored CCD stereocentre");
     std::vector<int> atoms;
+    atoms.reserve(branches.size());
     for (int b : branches) atoms.push_back(nodes_[b].atom);
     return atoms;
   }
@@ -60,71 +69,121 @@ class CipRanker {
  private:
   static constexpr int kRules = 3;              // 1a, 1b, 2
   static constexpr size_t kBudget = 2000000;    // digraph nodes for one centre
-  struct Node { int atom, parent, depth, distance, z, mass; bool duplicate, ring; std::vector<int> kids; bool grown = false; };
+  static constexpr uint8_t kFlagDuplicate = 1;
+  static constexpr uint8_t kFlagRing = 2;
+  static constexpr uint8_t kFlagGrown = 4;
+  struct Node {
+    int atom, parent, depth, distance, z, mass;
+    int kidOff, kidLen;
+    std::array<int, 3> sortedOff;
+    uint8_t flags;
+    bool isDuplicate() const noexcept { return (flags & kFlagDuplicate) != 0; }
+    bool isRing() const noexcept { return (flags & kFlagRing) != 0; }
+    bool isGrown() const noexcept { return (flags & kFlagGrown) != 0; }
+  };
+  struct Span { int off, len; };
   std::vector<int> z_, mass_;
   std::vector<std::vector<Neighbour>> bonds_;
   std::vector<int> duplicateZ2_;   // twice the mean Z of a bond duplicate, indexed by its parent atom
   std::vector<Node> nodes_;
-  std::map<std::pair<int,int>, std::vector<int>> sorted_;   // (node, rules) -> its children, highest first
+  std::vector<int> kidPool_;       // append-only storage for both raw and per-rule sorted child lists
+  std::vector<std::pair<int, int>> queue_;  // stack-disciplined reusable BFS queue across recursive compare()
 
   int add(int atom, int parent, int distance, bool duplicate, bool ring = false) {
     if (nodes_.size() >= kBudget)
       throw std::runtime_error("Native CIP ranking of this authored CCD stereocentre exceeds its digraph budget");
     const int depth = nodes_[parent].depth + 1;
-    nodes_.push_back({atom, parent, depth, distance, z_[atom], mass_[atom], duplicate, ring});
+    const uint8_t flags = (uint8_t)((duplicate ? kFlagDuplicate : 0) | (ring ? kFlagRing : 0));
+    nodes_.push_back({atom, parent, depth, distance, z_[atom], mass_[atom], -1, 0, {-1, -1, -1}, flags});
     return (int)nodes_.size() - 1;
   }
-  int ancestorDepth(int node, int atom) const {  // the depth of `atom` on the path root..node, else -1
+  int ancestorDepth(int node, int atom) const noexcept {  // the depth of `atom` on the path root..node, else -1
     for (int k = node; k >= 0; k = nodes_[k].parent) if (nodes_[k].atom == atom) return nodes_[k].depth;
     return -1;
   }
-  const std::vector<int>& children(int node) {
-    if (nodes_[node].grown) return nodes_[node].kids;
-    std::vector<int> kids;
-    if (!nodes_[node].duplicate) {
+  Span children(int node) {
+    if (nodes_[node].isGrown()) return {nodes_[node].kidOff, nodes_[node].kidLen};
+    int tmpStack[16];
+    std::vector<int> tmpHeap;
+    int nOut = 0;
+    auto pushKid = [&](int idx) {
+      if (!tmpHeap.empty()) {
+        tmpHeap.push_back(idx);
+      } else if (nOut < 16) {
+        tmpStack[nOut++] = idx;
+      } else {
+        tmpHeap.reserve(32);
+        tmpHeap.assign(tmpStack, tmpStack + nOut);
+        tmpHeap.push_back(idx);
+      }
+    };
+    if (!nodes_[node].isDuplicate()) {
       const int atom = nodes_[node].atom, depth = nodes_[node].depth;
-      const int parentAtom = nodes_[node].parent >= 0 ? nodes_[nodes_[node].parent].atom : -1;
+      const int parentNode = nodes_[node].parent;
+      const int parentAtom = parentNode >= 0 ? nodes_[parentNode].atom : -1;
       const bool atCentre = node == 0;   // (no bond-order duplicates across a bond at the centre)
       for (const auto& [other, order] : bonds_[atom]) {
         if (other == parentAtom) {                       // the bond back: its multiplicity, as duplicates
-          if (nodes_[node].parent != 0) for (int k = 1; k < order; ++k) kids.push_back(add(other, node, depth - 1, true));
+          if (parentNode != 0) for (int k = 1; k < order; ++k) pushKid(add(other, node, depth - 1, true));
           continue;
         }
         const int closure = ancestorDepth(node, other);
         if (closure >= 0) {                              // a ring closure: a duplicate, and one more a multiplicity
-          kids.push_back(add(other, node, closure, true, true));
-          for (int k = 1; k < order; ++k) kids.push_back(add(other, node, closure, true));
+          pushKid(add(other, node, closure, true, true));
+          for (int k = 1; k < order; ++k) pushKid(add(other, node, closure, true));
           continue;
         }
-        kids.push_back(add(other, node, depth + 1, false));
-        if (!atCentre) for (int k = 1; k < order; ++k) kids.push_back(add(other, node, depth + 1, true));
+        pushKid(add(other, node, depth + 1, false));
+        if (!atCentre) for (int k = 1; k < order; ++k) pushKid(add(other, node, depth + 1, true));
       }
     }
-    nodes_[node].kids = std::move(kids);
-    nodes_[node].grown = true;
-    return nodes_[node].kids;
+    const int* src = tmpHeap.empty() ? tmpStack : tmpHeap.data();
+    const int len = tmpHeap.empty() ? nOut : (int)tmpHeap.size();
+    const int off = (int)kidPool_.size();
+    if (len > 0) kidPool_.insert(kidPool_.end(), src, src + len);
+    nodes_[node].kidOff = off;
+    nodes_[node].kidLen = len;
+    nodes_[node].flags |= kFlagGrown;
+    return {off, len};
   }
   // one rule's key of a node (a phantom, -1, is 0 under every rule: below every atom, level with every non-ring node
   // under Rule 1b)
-  int key(int node, int rule) const {
+  int key(int node, int rule) const noexcept {
     if (node < 0) return 0;
     const auto& n = nodes_[node];
     if (rule == 0) {
       // Scale every Z by two so half-integers compare exactly. Ring closures keep the real atom's Z.
-      if (n.duplicate && !n.ring && !duplicateZ2_.empty()) {
+      if (n.isDuplicate() && !n.isRing() && !duplicateZ2_.empty()) {
         const int z2 = duplicateZ2_[nodes_[n.parent].atom];
         if (z2) return z2;
       }
       return 2 * n.z;
     }
-    return rule == 1 ? (n.ring ? 1000000 - n.distance : 0) : n.mass;
+    return rule == 1 ? (n.isRing() ? 1000000 - n.distance : 0) : n.mass;
   }
-  const std::vector<int>& sortedChildren(int node, int rules) {
-    const auto found = sorted_.find({node, rules});
-    if (found != sorted_.end()) return found->second;
-    std::vector<int> kids = children(node);
-    std::stable_sort(kids.begin(), kids.end(), [&](int a, int b) { return compareAll(a, b, rules) > 0; });
-    return sorted_[{node, rules}] = std::move(kids);
+  Span sortedChildren(int node, int rules) {
+    const int slot = rules - 1;
+    const int cached = nodes_[node].sortedOff[slot];
+    if (cached >= 0) return {cached, nodes_[node].kidLen};
+    const Span raw = children(node);
+    if (raw.len <= 1) {
+      nodes_[node].sortedOff[slot] = raw.off;
+      return raw;
+    }
+    int tmpStack[16];
+    std::vector<int> tmpHeap;
+    int* kids = tmpStack;
+    if (raw.len <= 16) {
+      for (int i = 0; i < raw.len; ++i) tmpStack[i] = kidPool_[raw.off + i];
+    } else {
+      tmpHeap.assign(kidPool_.begin() + raw.off, kidPool_.begin() + raw.off + raw.len);
+      kids = tmpHeap.data();
+    }
+    std::stable_sort(kids, kids + raw.len, [&](int a, int b) { return compareAll(a, b, rules) > 0; });
+    const int off = (int)kidPool_.size();
+    kidPool_.insert(kidPool_.end(), kids, kids + raw.len);
+    nodes_[node].sortedOff[slot] = off;
+    return {off, raw.len};
   }
   // Rules 0..rules-1 in turn, each over the whole digraph
   int compareAll(int a, int b, int rules) {
@@ -136,22 +195,33 @@ class CipRanker {
   // those before it). Missing substituents are phantoms.
   int compare(int a, int b, int rule) {
     if (const int c = (key(a, rule) > key(b, rule)) - (key(a, rule) < key(b, rule))) return c;
-    std::deque<std::pair<int,int>> queue{{a, b}};
-    while (!queue.empty()) {
-      const auto [x, y] = queue.front(); queue.pop_front();
-      const auto kx = x >= 0 ? sortedChildren(x, rule + 1) : std::vector<int>{};
-      const auto ky = y >= 0 ? sortedChildren(y, rule + 1) : std::vector<int>{};
-      const size_t width = std::max(kx.size(), ky.size());
-      for (size_t i = 0; i < width; ++i) {
-        const int p = i < kx.size() ? kx[i] : -1, q = i < ky.size() ? ky[i] : -1;
-        if (const int c = (key(p, rule) > key(q, rule)) - (key(p, rule) < key(q, rule))) return c;
+    const size_t qBase = queue_.size();
+    queue_.push_back({a, b});
+    size_t qh = qBase;
+    int result = 0;
+    while (qh < queue_.size()) {
+      const auto [x, y] = queue_[qh++];
+      const Span kx = x >= 0 ? sortedChildren(x, rule + 1) : Span{0, 0};
+      const Span ky = y >= 0 ? sortedChildren(y, rule + 1) : Span{0, 0};
+      const int width = kx.len > ky.len ? kx.len : ky.len;
+      const int* pool = kidPool_.data();
+      for (int i = 0; i < width; ++i) {
+        const int p = i < kx.len ? pool[kx.off + i] : -1;
+        const int q = i < ky.len ? pool[ky.off + i] : -1;
+        if (const int c = (key(p, rule) > key(q, rule)) - (key(p, rule) < key(q, rule))) {
+          result = c;
+          queue_.resize(qBase);
+          return result;
+        }
       }
-      for (size_t i = 0; i < width; ++i) {
-        const int p = i < kx.size() ? kx[i] : -1, q = i < ky.size() ? ky[i] : -1;
-        if (p >= 0 || q >= 0) queue.push_back({p, q});
+      for (int i = 0; i < width; ++i) {
+        const int p = i < kx.len ? pool[kx.off + i] : -1;
+        const int q = i < ky.len ? pool[ky.off + i] : -1;
+        if (p >= 0 || q >= 0) queue_.push_back({p, q});
       }
     }
-    return 0;
+    queue_.resize(qBase);
+    return result;
   }
 };
 
@@ -177,7 +247,7 @@ inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& 
       throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
     for (int end : {b[0], b[1]}) { valence[end] += b[2] ? b[2] : 1; aromatic[end] += !b[2]; }
   }
-  std::vector<bool> cap(n, false), must(n, false);
+  std::vector<uint8_t> cap(n, 0), must(n, 0);
   for (int i = 0; i < n; ++i) {
     if (!aromatic[i]) continue;
     const int64_t c = charge[i];
@@ -186,21 +256,32 @@ inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& 
     const int64_t diff = target - valence[i];
     if (target < 0 || diff < 0)
       throw std::runtime_error("Cannot kekulise the authored CCD's aromatic bonds to rank its stereochemistry");
-    cap[i] = diff > 0;
-    must[i] = z[i] == 6 && c == 0 && diff > 0;
+    cap[i] = diff > 0 ? 1 : 0;
+    must[i] = (z[i] == 6 && c == 0 && diff > 0) ? 1 : 0;
   }
   // Each optional vertex o (cap && !must) gets a dummy leaf vertex n + optIdx[o] during Phase 1 so standard
   // Edmonds' blossom can shift an optional vertex out of the matching when needed to cover all required carbons.
   std::vector<int> optDummy(n, -1);
   int totalN = n;
   for (int i = 0; i < n; ++i) if (cap[i] && !must[i]) optDummy[i] = totalN++;
-  std::vector<std::vector<int>> adj(totalN);
+  // Flat CSR adjacency (2 allocations instead of totalN + 1).
+  std::vector<int> adjHead(totalN + 1, 0);
   for (int idx : order) {
     const int u = bonds[idx][0], v = bonds[idx][1];
-    if (u != v && cap[u] && cap[v]) { adj[u].push_back(v); adj[v].push_back(u); }
+    if (u != v && cap[u] && cap[v]) { ++adjHead[u + 1]; ++adjHead[v + 1]; }
+  }
+  for (int i = 0; i < totalN; ++i) adjHead[i + 1] += adjHead[i];
+  std::vector<int> adjData(adjHead[totalN]), adjCur(adjHead.begin(), adjHead.end() - 1);
+  for (int idx : order) {
+    const int u = bonds[idx][0], v = bonds[idx][1];
+    if (u != v && cap[u] && cap[v]) {
+      adjData[adjCur[u]++] = v;
+      adjData[adjCur[v]++] = u;
+    }
   }
   std::vector<int> match(totalN, -1), parent(totalN, -1), base(totalN), q(totalN), used(totalN, 0), lcaMark(totalN, 0);
-  int lcaTick = 0;
+  std::vector<int> blossomMark(totalN, 0);
+  int lcaTick = 0, blossomTick = 0;
   auto lca = [&](int a, int b) {
     ++lcaTick;
     while (true) {
@@ -214,9 +295,9 @@ inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& 
       b = parent[match[b]];
     }
   };
-  auto markPath = [&](int v, int b, int child, std::vector<bool>& blossom) {
+  auto markPath = [&](int v, int b, int child, int tick) {
     while (base[v] != b) {
-      blossom[base[v]] = blossom[base[match[v]]] = true;
+      blossomMark[base[v]] = blossomMark[base[match[v]]] = tick;
       parent[v] = child;
       child = match[v];
       v = parent[match[v]];
@@ -235,10 +316,10 @@ inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& 
         if (base[v] == base[to] || match[v] == to) return false;
         if (to == root || (match[to] != -1 && parent[match[to]] != -1)) {
           const int curbase = lca(v, to);
-          std::vector<bool> blossom(totalN, false);
-          markPath(v, curbase, to, blossom);
-          markPath(to, curbase, v, blossom);
-          for (int i = 0; i < totalN; ++i) if (blossom[base[i]]) {
+          const int tick = ++blossomTick;
+          markPath(v, curbase, to, tick);
+          markPath(to, curbase, v, tick);
+          for (int i = 0; i < totalN; ++i) if (blossomMark[base[i]] == tick) {
             base[i] = curbase;
             if (!used[i]) { used[i] = 1; q[qt++] = i; }
           }
@@ -258,7 +339,7 @@ inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& 
         }
         return false;
       };
-      for (int to : adj[v]) if (visit(to)) return true;
+      for (int e = adjHead[v], eEnd = adjHead[v + 1]; e < eEnd; ++e) if (visit(adjData[e])) return true;
       if (allowUnmatchOpt && v < n && optDummy[v] >= 0 && match[v] != -1) {
         if (visit(optDummy[v])) return true;
       }
@@ -273,20 +354,27 @@ inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& 
   // ring neighbours, independent of which edge the matching happened to choose.
   if (duplicateZ2) {
     duplicateZ2->assign(n, 0);
-    std::vector<bool> seen(n, false);
+    std::vector<uint8_t> seen(n, 0);
+    std::vector<int> part;
+    part.reserve(n);
     for (int i = 0; i < n; ++i) {
       if (!aromatic[i] || seen[i]) continue;
-      std::vector<int> part{i};
-      seen[i] = true;
+      part.clear();
+      part.push_back(i);
+      seen[i] = 1;
       bool cycle = true;
       for (size_t k = 0; k < part.size(); ++k) {
         const int u = part[k];
-        if (aromatic[u] != 2 || adj[u].size() != 2 || match[u] < 0 || charge[u] || (z[u] != 6 && z[u] != 7))
+        const int deg = adjHead[u + 1] - adjHead[u];
+        if (aromatic[u] != 2 || deg != 2 || match[u] < 0 || charge[u] || (z[u] != 6 && z[u] != 7))
           cycle = false;
-        for (int v : adj[u]) if (!seen[v]) { seen[v] = true; part.push_back(v); }
+        for (int e = adjHead[u], eEnd = adjHead[u + 1]; e < eEnd; ++e) {
+          const int v = adjData[e];
+          if (!seen[v]) { seen[v] = 1; part.push_back(v); }
+        }
       }
       if (cycle && part.size() >= 4)
-        for (int u : part) (*duplicateZ2)[u] = z[adj[u][0]] + z[adj[u][1]];
+        for (int u : part) (*duplicateZ2)[u] = z[adjData[adjHead[u]]] + z[adjData[adjHead[u] + 1]];
     }
   }
   for (int idx : order) {
@@ -322,16 +410,27 @@ inline void validateStereo(const Block& block, bool annotated = true) {
                                 bonds.count("comp_id") ? at(bonds, "comp_id", i) :
                                 block.count("chem_comp") ? at(block.at("chem_comp"), "id", 0) : "");
   }
-  if (!block.count("chem_comp_atom")) return;
-  const auto& atoms = block.at("chem_comp_atom");
+  const auto atomsIt = block.find("chem_comp_atom");
+  if (atomsIt == block.end()) return;
+  const auto& atoms = atomsIt->second;
   const auto n = atoms.at("atom_id").size();
-  std::map<std::string,int> indices;
+  std::unordered_map<std::string,int> indices;
+  indices.reserve(n * 2 + 1);
   std::vector<Vec3> xyz;
   std::vector<std::string> stereo;
+  xyz.reserve(n);
+  stereo.reserve(n);
   chem::Graph g;
+  g.atoms.reserve(n);
+  static constexpr const char* kIdealCols[3] = {
+      "pdbx_model_Cartn_x_ideal", "pdbx_model_Cartn_y_ideal", "pdbx_model_Cartn_z_ideal"};
+  static constexpr const char* kModelCols[3] = {
+      "model_Cartn_x", "model_Cartn_y", "model_Cartn_z"};
   bool ideal = true;
-  for (size_t i = 0; i < n; ++i) for (const auto* axis : {"x", "y", "z"})
-    ideal &= std::isfinite(rfd4p::cif::safeFloat(at(atoms, std::string("pdbx_model_Cartn_")+axis+"_ideal", i)));
+  for (size_t i = 0; i < n && ideal; ++i)
+    for (int k = 0; k < 3; ++k)
+      ideal &= std::isfinite(rfd4p::cif::safeFloat(at(atoms, kIdealCols[k], i)));
+  const char* const* coordCols = ideal ? kIdealCols : kModelCols;
   for (size_t i = 0; i < n; ++i) {
     const auto name = at(atoms,"atom_id",i);
     if (!indices.emplace(name,(int)i).second) throw std::runtime_error("Duplicate CCD atom name " + name);
@@ -342,8 +441,7 @@ inline void validateStereo(const Block& block, bool annotated = true) {
     a.hasHydrogens=true; // The authored graph, with no inferred atoms.
     g.atoms.push_back(a);
     Vec3 point;
-    for (int k=0;k<3;++k) point[k]=rfd4p::cif::safeFloat(at(atoms,
-        (ideal ? "pdbx_model_Cartn_" : "model_Cartn_")+std::string(1,"xyz"[k])+(ideal ? "_ideal" : ""),i));
+    for (int k=0;k<3;++k) point[k]=rfd4p::cif::safeFloat(at(atoms, coordCols[k], i));
     xyz.push_back(point); stereo.push_back(at(atoms,"pdbx_stereo_config",i));
   }
   g.writtenNeighbours.resize(n);
