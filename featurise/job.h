@@ -721,16 +721,17 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
             // AlphaFold < 3.0.4's empty map, templateIndices: null, reads as [] (alphafold3 2546145)
             static const Json emptyIndices = [] { Json j; j.kind = Json::Array; return j; }();
             if (ti != nullptr && ti->kind == Json::Null && q != nullptr && q->isArray() && q->a.empty()) ti = &emptyIndices;
-            if ((q == nullptr) != (ti == nullptr) || (q && (!q->isArray() || !ti->isArray() || q->a.size() != ti->a.size())))
+            const bool hasIndices = !Json::absent(q) || !Json::absent(ti);
+            if (hasIndices && (Json::absent(q) || Json::absent(ti) || !q->isArray() || !ti->isArray() || q->a.size() != ti->a.size()))
               throw std::runtime_error("template " + std::to_string(k) + " of chain " + std::to_string(polymerCopy)
                                        + ": queryIndices and templateIndices are two lists of one length");
             JobTemplate jt;
             jt.text = mmcif->s; jt.chain = polymerCopy; jt.label = "job template " + std::to_string(k);
-            if (const Json* target = t.get("coordinateTarget")) {
+            if (const Json* target = t.get("coordinateTarget"); !Json::absent(target)) {
               if (target->kind != Json::Bool) throw std::runtime_error("coordinateTarget must be boolean");
               jt.coordinateTarget = target->b;
             }
-            if (q) {
+            if (hasIndices) {
               for (const Json* idxList : {q, ti})
                 for (const Json& v : idxList->a)
                   if (!v.isNumber() || !jsIsInteger(v.n) || v.n < 0 || v.n > (double)INT32_MAX)

@@ -75,7 +75,7 @@ void testValidateMsaExhaustive() {
       const unsigned char c = (unsigned char)ch;
       // Skip newline (splits lines) and leading/trailing whitespace when at boundary.
       if (c == '\n') continue;
-      const bool isValid = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-';
+      const bool isValid = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '.';
       // Surround with 'A' on both sides so whitespace characters cannot be trimmed away.
       std::string seq(offset + 1, 'A');
       seq.push_back((char)c);
