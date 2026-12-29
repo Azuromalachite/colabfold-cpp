@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -143,7 +144,7 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
 
 // Affinity crops keep the original residue numbers. Resolve end-to-end bonds
 // on the full, sequence-ordered batch, while both terminal groups are present.
-// The exporter writes the original chain length for every retained token.
+// The exporter writes the original model span for every retained token.
 inline void addBoltzAffinityCyclicChains(const Batch& b, const std::vector<std::string>& polymers,
                                          std::set<int>& cyclic) {
   if (b.bondMatrix.empty()) return;
@@ -171,6 +172,17 @@ inline void addBoltzAffinityCyclicChains(const Batch& b, const std::vector<std::
     }
     if (linked) cyclic.insert(asym - 1);
   }
+}
+
+// Model numbers are strictly increasing in 1..99999. Keep the complete
+// interval even when neither terminal residue survives the affinity crop.
+inline int boltzAffinityCyclicPeriod(int asym, int length, const std::map<int, std::vector<int>>& model) {
+  auto it = model.find(asym);
+  if (it == model.end()) return length;
+  const auto& numbers = it->second;
+  if (numbers.empty() || numbers.size() != (size_t)length)
+    throw std::runtime_error("Boltz-2 affinity: inconsistent cyclic chain numbering");
+  return numbers.back() - numbers.front() + 1;
 }
 
 // the Batch restricted to `keep` (ascending): every token- and atom-indexed field, the bond planes, the MSA's columns,

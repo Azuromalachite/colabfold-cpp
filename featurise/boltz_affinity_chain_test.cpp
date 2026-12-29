@@ -55,6 +55,10 @@ int main() {
     b.bondMatrix[9 * b.tokens + 1] = 1.f;
     addBoltzAffinityCyclicChains(b, chains, cyclic);
     assert(cyclic == std::set<int>{0});
+    const std::map<int, std::vector<int>> model = {{1, {11, 12, 13, 15, 16, 17, 18, 19}}};
+    assert(boltzAffinityCyclicPeriod(1, (int)chains[0].size(), model) == 9);
+    assert(boltzAffinityCyclicPeriod(1, (int)chains[0].size(), {}) == 8);
+    assert(boltzAffinityCyclicPeriod(2, (int)chains[1].size(), model) == 2);
   }
   const fs::path dir = fs::temp_directory_path() / ("boltz_affinity_chain_" + std::to_string(getpid()));
   if (!fs::create_directory(dir)) throw std::runtime_error("cannot create test directory");

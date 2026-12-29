@@ -3270,7 +3270,10 @@ inline Af3Export exportAf3(const Args& args) {
     std::vector<int> periods(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) {
       const int chain = (affinity ? batch.outputAsymId[t] : batch.asymId[t]) - 1;  // batch asym IDs start at 1; input selectors start at 0
-      if (cyclicChains.count(chain)) periods[t] = (int)allChains[chain].size();
+      if (cyclicChains.count(chain)) {
+        const int length = (int)allChains[chain].size();
+        periods[t] = affinity ? boltzAffinityCyclicPeriod(chain + 1, length, numbering.model) : length;
+      }
     }
     E.i("batch.features.cyclicPeriod", periods);
   }
