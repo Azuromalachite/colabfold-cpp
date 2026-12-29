@@ -125,11 +125,39 @@ class JsonReader {
     if (c == '-' || (c >= '0' && c <= '9')) return number();
     fail(std::string("Unexpected token ") + c);
   }
+  static size_t hashKey(std::string_view k) noexcept {
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t)k.size();
+    const auto* p = reinterpret_cast<const unsigned char*>(k.data());
+    size_t n = k.size();
+    while (n >= 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, p, 8);
+      h ^= w;
+      h *= 1099511628211ULL;
+      p += 8; n -= 8;
+    }
+    while (n--) { h ^= *p++; h *= 1099511628211ULL; }
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+    return (size_t)h;
+  }
   Json object() {
     DepthGuard guard(depth, *this);
     Json v; v.kind = Json::Object; ++i;
     space();
     if (i < t.size() && t[i] == '}') { ++i; return v; }
+    // Lazily switch from linear scan to open-addressed slot index (stores v.o index + 1)
+    // once an object reaches 32 keys, avoiding O(K^2) duplicate detection with zero overhead on small objects.
+    static constexpr size_t kIndexThreshold = 32;
+    std::vector<size_t> keySlots;
+    auto rehash = [&](size_t newCap) {
+      keySlots.assign(newCap, 0);
+      const size_t mask = newCap - 1;
+      for (size_t idx = 0; idx < v.o.size(); ++idx) {
+        size_t s = hashKey(v.o[idx].first) & mask;
+        while (keySlots[s] != 0) s = (s + 1) & mask;
+        keySlots[s] = idx + 1;
+      }
+    };
     for (;;) {
       space();
       if (i >= t.size() || t[i] != '"') fail("Expected property name");
@@ -139,13 +167,35 @@ class JsonReader {
       ++i;
       Json item = value();
       // a repeated key keeps its FIRST position and its LAST value, as JSON.parse does
-      bool replaced = false;
-      for (auto& [k, existing] : v.o)
-        if (k == key) {
-          if (strictKeys) fail("Duplicate JSON key: " + key);
-          existing = std::move(item); replaced = true; break;
+      if (keySlots.empty() && v.o.size() < kIndexThreshold) {
+        bool replaced = false;
+        for (auto& [k, existing] : v.o)
+          if (k == key) {
+            if (strictKeys) fail("Duplicate JSON key: " + key);
+            existing = std::move(item); replaced = true; break;
+          }
+        if (!replaced) v.o.emplace_back(std::move(key), std::move(item));
+      } else {
+        if (keySlots.empty()) rehash(128);
+        else if ((v.o.size() + 1) * 2 >= keySlots.size()) rehash(keySlots.size() * 2);
+        const size_t mask = keySlots.size() - 1;
+        size_t s = hashKey(key) & mask;
+        bool replaced = false;
+        while (keySlots[s] != 0) {
+          const size_t idx = keySlots[s] - 1;
+          if (v.o[idx].first == key) {
+            if (strictKeys) fail("Duplicate JSON key: " + key);
+            v.o[idx].second = std::move(item);
+            replaced = true;
+            break;
+          }
+          s = (s + 1) & mask;
         }
-      if (!replaced) v.o.emplace_back(std::move(key), std::move(item));
+        if (!replaced) {
+          keySlots[s] = v.o.size() + 1;
+          v.o.emplace_back(std::move(key), std::move(item));
+        }
+      }
       space();
       if (i < t.size() && t[i] == ',') { ++i; continue; }
       if (i < t.size() && t[i] == '}') { ++i; return v; }
