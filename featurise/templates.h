@@ -9086,7 +9086,11 @@ inline void emitHf3Half4Avx2(int jOff, __m128i vBin4, __m128i vCj4,
 }
 
 template <bool StreamStores = false>
+#if defined(__FMA__)
+__attribute__((target("avx2,fma")))
+#else
 __attribute__((target("avx2")))
+#endif
 inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
                             const float* cbX, const float* cbY, const float* cbZ,
                             const float* caX, const float* caY, const float* caZ,
@@ -9127,10 +9131,13 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
       }
       continue;
     }
-    const __m256 d0 = _mm256_sub_ps(vCbi0, _mm256_loadu_ps(cbX + j));
-    const __m256 d1 = _mm256_sub_ps(vCbi1, _mm256_loadu_ps(cbY + j));
-    const __m256 d2c = _mm256_sub_ps(vCbi2, _mm256_loadu_ps(cbZ + j));
-    const __m256 vd2 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vZero, _mm256_mul_ps(d0, d0)), _mm256_mul_ps(d1, d1)), _mm256_mul_ps(d2c, d2c));
+    using V8f = float __attribute__((vector_size(32)));
+    const V8f d0 = reinterpret_cast<V8f>(_mm256_sub_ps(vCbi0, _mm256_loadu_ps(cbX + j)));
+    const V8f d1 = reinterpret_cast<V8f>(_mm256_sub_ps(vCbi1, _mm256_loadu_ps(cbY + j)));
+    const V8f d2c = reinterpret_cast<V8f>(_mm256_sub_ps(vCbi2, _mm256_loadu_ps(cbZ + j)));
+    V8f vd2v = reinterpret_cast<V8f>(vZero);
+    vd2v += d0 * d0; vd2v += d1 * d1; vd2v += d2c * d2c;
+    const __m256 vd2 = reinterpret_cast<__m256>(vd2v);
     const __m256i vBin = geom_detail::hf3DistogramBin8Avx2(vd2, lowerHi);
     const __m256 vFr = _mm256_mul_ps(vFmi, _mm256_loadu_ps(frameMask + j));
     const __m256 vR39 = _mm256_mul_ps(vFr, vAsym);
@@ -9139,16 +9146,20 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     __m256 vU0 = vZero, vU1 = vZero, vU2 = vZero;
     const bool anyFrame = _mm256_movemask_ps(_mm256_cmp_ps(vR39, vZero, _CMP_NEQ_UQ)) != 0;
     if (anyFrame) {
-      const __m256 dx0 = _mm256_sub_ps(_mm256_loadu_ps(caX + j), vCai0);
-      const __m256 dx1 = _mm256_sub_ps(_mm256_loadu_ps(caY + j), vCai1);
-      const __m256 dx2 = _mm256_sub_ps(_mm256_loadu_ps(caZ + j), vCai2);
-      const __m256 vv0 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vZero, _mm256_mul_ps(vR0, dx0)), _mm256_mul_ps(vR3, dx1)), _mm256_mul_ps(vR6, dx2));
-      const __m256 vv1 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vZero, _mm256_mul_ps(vR1, dx0)), _mm256_mul_ps(vR4, dx1)), _mm256_mul_ps(vR7, dx2));
-      const __m256 vv2 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vZero, _mm256_mul_ps(vR2, dx0)), _mm256_mul_ps(vR5, dx1)), _mm256_mul_ps(vR8, dx2));
-      const __m256 vNorm = _mm256_sqrt_ps(_mm256_add_ps(_mm256_add_ps(_mm256_add_ps(vEps, _mm256_mul_ps(vv0, vv0)), _mm256_mul_ps(vv1, vv1)), _mm256_mul_ps(vv2, vv2)));
-      vU0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv0, vNorm), vFr), vAsym);
-      vU1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv1, vNorm), vFr), vAsym);
-      vU2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(vv2, vNorm), vFr), vAsym);
+      const V8f dx0 = reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caX + j), vCai0));
+      const V8f dx1 = reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caY + j), vCai1));
+      const V8f dx2 = reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caZ + j), vCai2));
+      V8f vv0v = reinterpret_cast<V8f>(vZero);
+      vv0v += reinterpret_cast<V8f>(vR0) * dx0; vv0v += reinterpret_cast<V8f>(vR3) * dx1; vv0v += reinterpret_cast<V8f>(vR6) * dx2;
+      V8f vv1v = reinterpret_cast<V8f>(vZero);
+      vv1v += reinterpret_cast<V8f>(vR1) * dx0; vv1v += reinterpret_cast<V8f>(vR4) * dx1; vv1v += reinterpret_cast<V8f>(vR7) * dx2;
+      V8f vv2v = reinterpret_cast<V8f>(vZero);
+      vv2v += reinterpret_cast<V8f>(vR2) * dx0; vv2v += reinterpret_cast<V8f>(vR5) * dx1; vv2v += reinterpret_cast<V8f>(vR8) * dx2;
+      const V8f vNormSq = reinterpret_cast<V8f>(vEps) + vv0v * vv0v + vv1v * vv1v + vv2v * vv2v;
+      const __m256 vNorm = _mm256_sqrt_ps(reinterpret_cast<__m256>(vNormSq));
+      vU0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(reinterpret_cast<__m256>(vv0v), vNorm), vFr), vAsym);
+      vU1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(reinterpret_cast<__m256>(vv1v), vNorm), vFr), vAsym);
+      vU2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(reinterpret_cast<__m256>(vv2v), vNorm), vFr), vAsym);
     }
     // Zero-STLF register-only 8-slot emit for full-8 active pairs (~99% of on-chain pairs).
     const __m256i vCj = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(colJ + j));
@@ -9301,7 +9312,8 @@ inline int sparseHf3RowNeon(int i, int tokens, const float* asymRow,
     const float32x4_t d0 = vsubq_f32(vCbi0, vld1q_f32(cbX + j));
     const float32x4_t d1 = vsubq_f32(vCbi1, vld1q_f32(cbY + j));
     const float32x4_t d2c = vsubq_f32(vCbi2, vld1q_f32(cbZ + j));
-    const float32x4_t vd2 = vaddq_f32(vaddq_f32(vaddq_f32(vZero, vmulq_f32(d0, d0)), vmulq_f32(d1, d1)), vmulq_f32(d2c, d2c));
+    float32x4_t vd2 = vZero;
+    vd2 += d0 * d0; vd2 += d1 * d1; vd2 += d2c * d2c;
     const int32x4_t vBin = geom_detail::hf3DistogramBin4Neon(vd2, lowerHi);
     const float32x4_t vFr = vmulq_f32(vFmi, vld1q_f32(frameMask + j));
     const float32x4_t vR39 = vmulq_f32(vFr, vAsym);
@@ -9313,10 +9325,10 @@ inline int sparseHf3RowNeon(int i, int tokens, const float* asymRow,
       const float32x4_t dx0 = vsubq_f32(vld1q_f32(caX + j), vCai0);
       const float32x4_t dx1 = vsubq_f32(vld1q_f32(caY + j), vCai1);
       const float32x4_t dx2 = vsubq_f32(vld1q_f32(caZ + j), vCai2);
-      const float32x4_t vv0 = vaddq_f32(vaddq_f32(vaddq_f32(vZero, vmulq_f32(vR0, dx0)), vmulq_f32(vR3, dx1)), vmulq_f32(vR6, dx2));
-      const float32x4_t vv1 = vaddq_f32(vaddq_f32(vaddq_f32(vZero, vmulq_f32(vR1, dx0)), vmulq_f32(vR4, dx1)), vmulq_f32(vR7, dx2));
-      const float32x4_t vv2 = vaddq_f32(vaddq_f32(vaddq_f32(vZero, vmulq_f32(vR2, dx0)), vmulq_f32(vR5, dx1)), vmulq_f32(vR8, dx2));
-      const float32x4_t vNorm = vsqrtq_f32(vaddq_f32(vaddq_f32(vaddq_f32(vEps, vmulq_f32(vv0, vv0)), vmulq_f32(vv1, vv1)), vmulq_f32(vv2, vv2)));
+      float32x4_t vv0 = vZero; vv0 += vR0 * dx0; vv0 += vR3 * dx1; vv0 += vR6 * dx2;
+      float32x4_t vv1 = vZero; vv1 += vR1 * dx0; vv1 += vR4 * dx1; vv1 += vR7 * dx2;
+      float32x4_t vv2 = vZero; vv2 += vR2 * dx0; vv2 += vR5 * dx1; vv2 += vR8 * dx2;
+      const float32x4_t vNorm = vsqrtq_f32(vEps + vv0 * vv0 + vv1 * vv1 + vv2 * vv2);
       vU0 = vmulq_f32(vmulq_f32(vdivq_f32(vv0, vNorm), vFr), vAsym);
       vU1 = vmulq_f32(vmulq_f32(vdivq_f32(vv1, vNorm), vFr), vAsym);
       vU2 = vmulq_f32(vmulq_f32(vdivq_f32(vv2, vNorm), vFr), vAsym);
