@@ -3,6 +3,8 @@
 // (template-features.js chiralCentres) and OpenDDE's structural tokens (structural-tokens.js structuralLayout /
 // structuralBatch, cpu/af3/structure/structural-expander.js structuralPairFeatures).
 #pragma once
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <map>
@@ -88,10 +90,17 @@ inline const std::map<std::string, char>& chaiEsmLetters() {
 
 // ESM2 and ESM-C share this part of the vocabulary.
 inline int esmId(char letter) {
-  static const std::string letters = "LAGVSERTIDPKQNFYMHWCX";
-  const size_t i = letters.find(letter);
-  if (i == std::string::npos) throw std::runtime_error("Invalid ESM letter");
-  return 4 + (int)i;
+  static constexpr std::array<int8_t, 256> kLut = [] {
+    std::array<int8_t, 256> t{};
+    for (size_t i = 0; i < 256; ++i) t[i] = -1;
+    const char* letters = "LAGVSERTIDPKQNFYMHWCX";
+    for (int i = 0; letters[i] != '\0'; ++i)
+      t[(unsigned char)letters[i]] = (int8_t)(4 + i);
+    return t;
+  }();
+  const int id = kLut[(unsigned char)letter];
+  if (id < 0) throw std::runtime_error("Invalid ESM letter");
+  return id;
 }
 
 // Append a full chain in place of the cropped one, leaving the retained
@@ -102,79 +111,149 @@ inline const ProteinContext* appendEsmContext(std::vector<int>& ids, const Expan
   if (it == request.proteinContexts.end()) return nullptr;
   const auto& context = it->second;
   if (context.indices.size() != retained) throw std::runtime_error("proteinContext does not match protein rows");
+  const auto& aa = aminoAcids();
+  const auto& cl = chaiEsmLetters();
+  ids.reserve(ids.size() + context.residues.size());
   for (const auto& code : context.residues) {
-    if (aminoAcids().count(code)) ids.push_back(esmId(aminoAcids().at(code)));
-    else if (chai && chaiEsmLetters().count(code)) ids.push_back(esmId(chaiEsmLetters().at(code)));
-    else ids.push_back(24);
+    auto aIt = aa.find(code);
+    if (aIt != aa.end()) ids.push_back(esmId(aIt->second));
+    else if (chai) {
+      auto cIt = cl.find(code);
+      ids.push_back(cIt != cl.end() ? esmId(cIt->second) : 24);
+    } else {
+      ids.push_back(24);
+    }
   }
   return &context;
 }
 
 // esm2Inputs: each protein chain's [BOS, residues, EOS] in ESM2's vocabulary, and each token's row (-1: none)
 inline void addEsm2Inputs(Entries& e, const Batch& b, const FeaturiseOptions& o, const Expanded& request) {
-  static const std::string LETTERS = "ARNDCQEGHILKMFPSTWYV";
-  std::map<int, char> letterOf;
+  static constexpr char LETTERS[] = "ARNDCQEGHILKMFPSTWYV";
+  const int nChains = (int)b.chainKinds.size();
+  const int nRes = (int)b.chainOfResidue.size();
+  std::vector<char> letterOf((size_t)nRes, 0);
+  const int* resOfTok = b.residueOfToken.data();
+  const int* aa = b.aatype.data();
   for (int t = 0; t < b.tokens; ++t) {
-    int r = b.residueOfToken[t];
-    if (r < 0 || letterOf.count(r)) continue;
-    letterOf[r] = b.aatype[t] >= 0 && b.aatype[t] < 20 ? LETTERS[b.aatype[t]] : 'X';
+    const int r = resOfTok[t];
+    if (r < 0 || r >= nRes || letterOf[(size_t)r] != 0) continue;
+    const int a = aa[t];
+    letterOf[(size_t)r] = (a >= 0 && a < 20) ? LETTERS[a] : 'X';
   }
-  std::vector<int> ids, chainLengths, tokenRow(b.tokens, -1);
-  std::map<int, int> rowOfResidue;
+  // Group residues per chain in O(nRes) instead of scanning chainOfResidue per chain.
+  std::vector<int> chainResOff((size_t)nChains + 1, 0);
+  for (int r = 0; r < nRes; ++r) {
+    const int ch = (int)b.chainOfResidue[(size_t)r];
+    if (ch >= 0 && ch < nChains) ++chainResOff[(size_t)ch + 1];
+  }
+  for (int ch = 0; ch < nChains; ++ch) chainResOff[(size_t)ch + 1] += chainResOff[(size_t)ch];
+  std::vector<int> chainRes((size_t)chainResOff[(size_t)nChains]);
+  {
+    std::vector<int> cur(chainResOff.begin(), chainResOff.begin() + nChains);
+    for (int r = 0; r < nRes; ++r) {
+      const int ch = (int)b.chainOfResidue[(size_t)r];
+      if (ch >= 0 && ch < nChains) chainRes[(size_t)cur[(size_t)ch]++] = r;
+    }
+  }
+  // Bucket modifications per chain in forward order to preserve last-wins semantics in O(M).
+  std::vector<int> modOff, modIdx;
+  if (!o.modifications.empty()) {
+    modOff.assign((size_t)nChains + 1, 0);
+    for (const auto& m : o.modifications)
+      if (m.chain >= 0 && m.chain < nChains) ++modOff[(size_t)m.chain + 1];
+    for (int ch = 0; ch < nChains; ++ch) modOff[(size_t)ch + 1] += modOff[(size_t)ch];
+    modIdx.resize((size_t)modOff[(size_t)nChains]);
+    std::vector<int> cur(modOff.begin(), modOff.begin() + nChains);
+    for (int i = 0; i < (int)o.modifications.size(); ++i) {
+      const int ch = o.modifications[(size_t)i].chain;
+      if (ch >= 0 && ch < nChains) modIdx[(size_t)cur[(size_t)ch]++] = i;
+    }
+  }
+  const auto& chaiMap = chaiEsmLetters();
+  std::vector<int> ids, chainLengths, tokenRow((size_t)b.tokens, -1);
+  ids.reserve((size_t)nRes + (size_t)nChains * 2);
+  chainLengths.reserve((size_t)nChains);
+  std::vector<int> rowOfResidue((size_t)nRes, -1);
   int row = 0;
-  for (int chain = 0; chain < (int)b.chainKinds.size(); ++chain) {
-    if (b.chainKinds[chain] != "protein") continue;
-    std::vector<int> residues;
-    for (int r = 0; r < (int)b.chainOfResidue.size(); ++r) if ((int)b.chainOfResidue[r] == chain) residues.push_back(r);
-    if (residues.empty()) continue;
+  for (int chain = 0; chain < nChains; ++chain) {
+    if (b.chainKinds[(size_t)chain] != "protein") continue;
+    const int rLo = chainResOff[(size_t)chain], rHi = chainResOff[(size_t)chain + 1];
+    if (rLo == rHi) continue;
+    const int* resBegin = chainRes.data() + rLo;
+    const int* resEnd = chainRes.data() + rHi;
+    const size_t nChainRes = (size_t)(rHi - rLo);
+    const int firstRes = resBegin[0];
+    // (a modified residue's restype is unknown, but ESM2 reads the letter chai-lab's gemmi table gives its code: S for SEP,
+    // X for a cap and for every code gemmi does not tabulate)
+    if (!modOff.empty()) {
+      const bool contig = (resEnd[-1] - firstRes + 1 == (int)nChainRes);
+      for (int mi = modOff[(size_t)chain]; mi < modOff[(size_t)chain + 1]; ++mi) {
+        const auto& m = o.modifications[(size_t)modIdx[(size_t)mi]];
+        const int64_t target64 = (int64_t)firstRes + (int64_t)m.position - 1;
+        if (target64 < (int64_t)firstRes || target64 > (int64_t)resEnd[-1]) continue;
+        const int target = (int)target64;
+        if (!contig) {
+          const int* hit = std::lower_bound(resBegin, resEnd, target);
+          if (hit == resEnd || *hit != target) continue;
+        }
+        auto it = chaiMap.find(m.component.code);
+        letterOf[(size_t)target] = (it == chaiMap.end()) ? 'X' : it->second;
+      }
+    }
     ids.push_back(0);
     const int first = (int)ids.size();
-    const auto* context = appendEsmContext(ids, request, chain, residues.size(), true);
-    for (size_t i = 0; i < residues.size(); ++i) {
-      int r = residues[i];
-      // (a modified residue's restype is unknown, but ESM2 reads the letter chai-lab's gemmi table gives its code: S for SEP,
-      // X for a cap and for every code gemmi does not tabulate)
-      for (auto& m : o.modifications)
-        if (m.chain == chain && m.position == r - residues[0] + 1) {
-          auto it = chaiEsmLetters().find(m.component.code);
-          letterOf[r] = it == chaiEsmLetters().end() ? 'X' : it->second;
-        }
-      auto l = letterOf.find(r);
-      const int id = esmId(l == letterOf.end() ? 'X' : l->second);
+    const auto* context = appendEsmContext(ids, request, chain, nChainRes, true);
+    if (!context) ids.reserve(ids.size() + nChainRes + 1);
+    for (size_t i = 0; i < nChainRes; ++i) {
+      const int r = resBegin[i];
+      const char ch = letterOf[(size_t)r];
+      const int id = esmId(ch == 0 ? 'X' : ch);
       const int offset = context ? context->indices[i] : (int)i;
-      if (context) ids[first + offset] = id;
+      if (context) ids[(size_t)(first + offset)] = id;
       else ids.push_back(id);
-      rowOfResidue[r] = row + offset;  // ESM2 strips BOS and EOS before gathering.
+      rowOfResidue[(size_t)r] = row + offset;  // ESM2 strips BOS and EOS before gathering.
     }
     chainLengths.push_back((int)ids.size() - first);
     row += chainLengths.back();
     ids.push_back(2);
   }
   for (int t = 0; t < b.tokens; ++t) {
-    auto it = rowOfResidue.find(b.residueOfToken[t]);
-    if (b.residueOfToken[t] >= 0 && it != rowOfResidue.end()) tokenRow[t] = it->second;
+    const int r = resOfTok[t];
+    if (r >= 0 && r < nRes && rowOfResidue[(size_t)r] >= 0) tokenRow[(size_t)t] = rowOfResidue[(size_t)r];
   }
   e.i("esm.ids", std::move(ids)); e.i("esm.chainLengths", std::move(chainLengths)); e.i("esm.tokenRow", std::move(tokenRow));
 }
 
 // chiralCentres: rf3's chiral features from the featuriser's keys (every CCD stereocentre), three impropers a side
 inline void addChiralCentres(Entries& e, const Batch& b) {
-  const double CHIRAL_ANGLE = 0.61547970867038737;    // Math.asin(1 / Math.sqrt(3)), as V8 computes it
-  std::vector<int> centers;
-  std::vector<float> angles;
+  constexpr double CHIRAL_ANGLE = 0.61547970867038737;    // Math.asin(1 / Math.sqrt(3)), as V8 computes it
+  const float chiralAngleF = (float)CHIRAL_ANGLE;
+  const size_t nChiral = b.chiralKeys.size() / 4;
+  std::vector<int> centers(nChiral * 4);
+  std::vector<float> angles(nChiral);
+  const int* ck = b.chiralKeys.data();
+  const float* rp = b.refPos.data();
+  int* cOut = centers.data();
+  float* aOut = angles.data();
   // the featuriser's keys (featurise.h chiralKeys: every CCD stereocentre, as RoseTTAFold3's featuriser builds them),
   // each sign the conformer's - the signed volume of its three neighbours about the centre (template-features.js)
-  {
-    for (size_t at = 0; at + 3 < b.chiralKeys.size(); at += 4) {
-      const int c = b.chiralKeys[at], i = b.chiralKeys[at + 1], j = b.chiralKeys[at + 2], k = b.chiralKeys[at + 3];
-      auto p = [&](int n, int d) { return (double)b.refPos[n * 3 + d] - (double)b.refPos[c * 3 + d]; };
-      double volume = p(i, 0) * (p(j, 1) * p(k, 2) - p(j, 2) * p(k, 1)) - p(i, 1) * (p(j, 0) * p(k, 2) - p(j, 2) * p(k, 0))
-                    + p(i, 2) * (p(j, 0) * p(k, 1) - p(j, 1) * p(k, 0));
-      centers.insert(centers.end(), {c, i, j, k});
-      angles.push_back((float)((volume > 0) - (volume < 0)) * (float)CHIRAL_ANGLE);
-    }
+  for (size_t idx = 0; idx < nChiral; ++idx) {
+    const size_t at = idx * 4;
+    const int c = ck[at], i = ck[at + 1], j = ck[at + 2], k = ck[at + 3];
+    const float* pc = rp + (size_t)c * 3;
+    const float* pi = rp + (size_t)i * 3;
+    const float* pj = rp + (size_t)j * 3;
+    const float* pk = rp + (size_t)k * 3;
+    const double cx = (double)pc[0], cy = (double)pc[1], cz = (double)pc[2];
+    const double ix = (double)pi[0] - cx, iy = (double)pi[1] - cy, iz = (double)pi[2] - cz;
+    const double jx = (double)pj[0] - cx, jy = (double)pj[1] - cy, jz = (double)pj[2] - cz;
+    const double kx = (double)pk[0] - cx, ky = (double)pk[1] - cy, kz = (double)pk[2] - cz;
+    const double volume = ix * (jy * kz - jz * ky) - iy * (jx * kz - jz * kx) + iz * (jx * ky - jy * kx);
+    cOut[at + 0] = c; cOut[at + 1] = i; cOut[at + 2] = j; cOut[at + 3] = k;
+    aOut[idx] = (float)((volume > 0) - (volume < 0)) * chiralAngleF;
   }
-  const double chiralCount = (double)angles.size();
+  const double chiralCount = (double)nChiral;
   e.i("chiral.centers", std::move(centers));
   e.t("chiral.angles", std::move(angles));
   e.m("chiral.count", chiralCount);
@@ -410,50 +489,95 @@ inline StructuralLayout structuralLayout(const Batch& b) {
 // expander's pair features
 inline void addStructural(Entries& e, const Batch& b) {
   StructuralLayout L = structuralLayout(b);
-  int dense = b.dense, n = L.tokens, size = n * dense;
+  const int dense = b.dense, n = L.tokens;
+  const size_t size = (size_t)n * (size_t)dense;
   Batch s;
   s.tokens = n; s.dense = dense;
   s.refPos.assign(size * 3, 0); s.refMask.assign(size, 0); s.refElement.assign(size, 0); s.refCharge.assign(size, 0);
   s.refAtomNameChars.assign(size * 4, 0); s.refSpaceUid.assign(size, 0);
+  size_t totalSources = 0;
   for (int t = 0; t < n; ++t) {
-    int from = L.parent[t];
-    for (size_t at = 0; at < L.sources[t].size(); ++at) {
-      int source = from * dense + L.sources[t][at], target = t * dense + (int)at;
-      for (int k = 0; k < 3; ++k) s.refPos[target * 3 + k] = b.refPos[source * 3 + k];
-      s.refMask[target] = b.refMask[source]; s.refElement[target] = b.refElement[source]; s.refCharge[target] = b.refCharge[source];
-      for (int c = 0; c < 4; ++c) s.refAtomNameChars[target * 4 + c] = b.refAtomNameChars[source * 4 + c];
+    const size_t from = (size_t)L.parent[(size_t)t];
+    const auto& src = L.sources[(size_t)t];
+    totalSources += src.size();
+    for (size_t at = 0; at < src.size(); ++at) {
+      const size_t source = from * (size_t)dense + (size_t)src[at];
+      const size_t target = (size_t)t * (size_t)dense + at;
+      std::memcpy(s.refPos.data() + target * 3, b.refPos.data() + source * 3, 3 * sizeof(float));
+      s.refMask[target] = b.refMask[source];
+      s.refElement[target] = b.refElement[source];
+      s.refCharge[target] = b.refCharge[source];
+      std::memcpy(s.refAtomNameChars.data() + target * 4, b.refAtomNameChars.data() + source * 4, 4 * sizeof(int));
       s.refSpaceUid[target] = b.refSpaceUid[source];
     }
   }
-  auto take = [&](const std::vector<int>& src) { std::vector<int> o(n); for (int i = 0; i < n; ++i) o[i] = src[L.parent[i]]; return o; };
+  auto take = [&](const std::vector<int>& src) {
+    std::vector<int> o((size_t)n);
+    const int* par = L.parent.data();
+    for (int i = 0; i < n; ++i) o[(size_t)i] = src[(size_t)par[i]];
+    return o;
+  };
   s.residueIndex = take(b.residueIndex);
-  s.tokenIndex.resize(n);
-  for (int i = 0; i < n; ++i) s.tokenIndex[i] = i + 1;
+  s.tokenIndex.resize((size_t)n);
+  for (int i = 0; i < n; ++i) s.tokenIndex[(size_t)i] = i + 1;
   s.asymId = take(b.asymId); s.entityId = take(b.entityId); s.symId = take(b.symId); s.aatype = take(b.aatype);
   s.residueOfToken = take(b.residueOfToken);
-  s.seqMask.resize(n);
-  for (int i = 0; i < n; ++i) s.seqMask[i] = b.seqMask[L.parent[i]];
+  s.seqMask.resize((size_t)n);
+  for (int i = 0; i < n; ++i) s.seqMask[(size_t)i] = b.seqMask[(size_t)L.parent[(size_t)i]];
   // the residue batch's atom windows: OpenDDE cuts them once, zero-padded, on the residues' atom order (OXT last)
   std::vector<int> realAtoms;
+  realAtoms.reserve(totalSources);
   for (int slot : L.residueAtomGather) if (slot >= 0) realAtoms.push_back(slot);
   atomGathers(s, realAtoms, L.pseudoBetaSlot, true, false);
-  std::vector<std::vector<int>> childrenOf((size_t)b.tokens);
-  for (int j = 0; j < n; ++j) childrenOf[(size_t)L.parent[j]].push_back(j);
+  // Flat CSR mapping parent token -> structural child tokens (2 allocations instead of b.tokens).
+  const int bt = b.tokens;
+  std::vector<int> childOff((size_t)bt + 1, 0);
+  for (int j = 0; j < n; ++j) ++childOff[(size_t)L.parent[(size_t)j] + 1];
+  for (int p = 0; p < bt; ++p) childOff[(size_t)p + 1] += childOff[(size_t)p];
+  std::vector<int> childIdx((size_t)n);
+  {
+    std::vector<int> cur(childOff.begin(), childOff.begin() + bt);
+    for (int j = 0; j < n; ++j) childIdx[(size_t)cur[(size_t)L.parent[(size_t)j]]++] = j;
+  }
+  const int* cOff = childOff.data();
+  const int* cIdx = childIdx.data();
   const size_t nn = (size_t)n * (size_t)n;
   RawWords bondMatrixRaw = RawWords::zeroed(nn);
   {
-    std::vector<std::vector<int>> bondedJ;
+    struct SmallBondRow {
+      int n = 0;
+      int fixed[8] = {};
+      std::vector<int> spill;
+      void push(int v) {
+        if (n < 8) fixed[n++] = v;
+        else spill.push_back(v);
+      }
+      bool empty() const noexcept { return n == 0; }
+    };
+    std::vector<SmallBondRow> bondedJ;
     const bool hasBm = b.hasBonds && !b.bondMatrix.empty();
     if (hasBm) {
-      const int bt = b.tokens;
       bondedJ.resize((size_t)bt);
       auto scanBondRows = [&](size_t lo, size_t hi, size_t) {
         for (size_t pi = lo; pi < hi; ++pi) {
           const float* row = b.bondMatrix.data() + pi * (size_t)bt;
           auto& dst = bondedJ[pi];
-          for (int pj = 0; pj < bt; ++pj) {
+          int pj = 0;
+          // Sign-masked 2-float skip: both +0.0f and -0.0f mask to 0 identically in either endianness.
+          for (; pj + 2 <= bt; pj += 2) {
+            uint64_t w;
+            std::memcpy(&w, row + pj, 8);
+            if ((w & 0x7FFFFFFF7FFFFFFFULL) == 0ULL) continue;
             if (row[pj] != 0.0f) {
-              for (int cj : childrenOf[(size_t)pj]) dst.push_back(cj);
+              for (int k = cOff[pj]; k < cOff[pj + 1]; ++k) dst.push(cIdx[k]);
+            }
+            if (row[pj + 1] != 0.0f) {
+              for (int k = cOff[pj + 1]; k < cOff[pj + 2]; ++k) dst.push(cIdx[k]);
+            }
+          }
+          for (; pj < bt; ++pj) {
+            if (row[pj] != 0.0f) {
+              for (int k = cOff[pj]; k < cOff[pj + 1]; ++k) dst.push(cIdx[k]);
             }
           }
         }
@@ -469,7 +593,8 @@ inline void addStructural(Entries& e, const Batch& b) {
             const auto& js = bondedJ[(size_t)L.parent[iu]];
             if (js.empty()) continue;
             float* dst = bm + iu * (size_t)n;
-            for (int j : js) dst[j] = 1.0f;
+            for (int k = 0; k < js.n; ++k) dst[js.fixed[k]] = 1.0f;
+            for (int j : js.spill) dst[j] = 1.0f;
           }
         };
         if (nn >= (size_t)262144 && n >= 64) detail::parallelFor((size_t)n, 64, scatterBm);
@@ -557,18 +682,23 @@ inline void addStructural(Entries& e, const Batch& b) {
 #endif
         std::memcpy(rp + base, rSrc, (size_t)n * sizeof(int));
       const uint8_t* twLut = TWIN_ROLE_LUT[ci];
-      for (int j : childrenOf[(size_t)pi]) {
+      for (int k = cOff[pi]; k < cOff[pi + 1]; ++k) {
+        const int j = cIdx[k];
         sp[base + (size_t)j] = 1;
         if (twLut[rCat[(size_t)j]]) tw[base + (size_t)j] = 1;
       }
       if (ci == 0) {
         if (pvi >= 0) {
-          for (int j : childrenOf[(size_t)pvi])
+          for (int k = cOff[pvi]; k < cOff[pvi + 1]; ++k) {
+            const int j = cIdx[k];
             if (rCat[(size_t)j] == 0 && pAsym[j] == ai) pv[base + (size_t)j] = 1;
+          }
         }
         if (nxi >= 0) {
-          for (int j : childrenOf[(size_t)nxi])
+          for (int k = cOff[nxi]; k < cOff[nxi + 1]; ++k) {
+            const int j = cIdx[k];
             if (rCat[(size_t)j] == 0 && pAsym[j] == ai) nx[base + (size_t)j] = 1;
+          }
         }
       }
     }
