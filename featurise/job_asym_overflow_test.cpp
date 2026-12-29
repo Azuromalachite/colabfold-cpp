@@ -1,3 +1,4 @@
+// g++ -std=c++17 -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -I. featurise/job_asym_overflow_test.cpp -o /tmp/job_asym_overflow_test && /tmp/job_asym_overflow_test
 // Regression test: 7+ letter chain IDs must not overflow int in letterAsym, and negative asym must not read OOB or match dead tokens.
 #include <climits>
 #include <cstdio>
