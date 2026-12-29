@@ -202,7 +202,7 @@ struct Batch {
   std::vector<float> pairwiseIndex, pairwiseLower, pairwiseUpper, pairwiseIsBond, pairwiseIsAngle;
   // boltz2's symmetric chains: asym IDs in [2, P] order, the pairs that are copies of one entity.
   std::vector<float> symmetricChains;
-  // boltz2's planar double bonds: six dense slots a bond, in [6, N] order.
+  // boltz2's planar double bonds: six dense slots a bond, in [N, 6] order.
   std::vector<float> planarIndex;
 #endif
   std::vector<float> contactState;                 // helico's contact map (helico_contacts.h): 0 unknown, 1 absent, 2 present

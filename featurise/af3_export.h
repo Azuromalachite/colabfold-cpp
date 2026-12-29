@@ -1508,7 +1508,7 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
 #endif
 }
 
-// boltz2's PlanarBondPotential: the six atoms about a planar double bond, in [6, N] order.
+// boltz2's PlanarBondPotential: the six atoms about a planar double bond, in [N, 6] order.
 //
 // Boltz finds them with an RDKit SMARTS, [C;X3;^2](*)(*)=[C;X3;^2](*)(*) (mmcif_with_constraints.py
 // compute_flatness_constraints), and the potential builds two impropers from each match by index -
@@ -1527,7 +1527,7 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
 //
 // Hybridisation is not tested: ^2 follows from the rest on every CCD component, so nothing here has
 // to perceive it. Checked against Boltz's own SMARTS over all 45,227 components of the dictionary -
-// 1,229 carry a planar double bond, and the rule above reproduces every one of them.
+// 1,229 carry a planar double bond. The export below omits components with unsupported elements.
 inline void planarGuidance(const Batch& batch, std::vector<float>& index) {
   index.clear();
 #if LF_PHYS_GUIDE
