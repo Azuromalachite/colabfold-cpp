@@ -31,8 +31,8 @@ int main() {
 
   expectThrows(R"({"sequences":[{"protein":{"id":"A","sequence":"ACDEF"}}],"userCCDPath":999})", "userCCDPath", "userCCDPath_int");
   expectThrows(R"({"sequences":[{"protein":{"id":"A","sequence":"ACDEF"}}],"userCCD":999})", "userCCD", "userCCD_int");
-  expectThrows(R"({"sequences":[{"protein":{"id":123,"sequence":"ACDEF"}}]})", "chain id", "id_int");
-  expectThrows(R"({"sequences":[{"protein":{"id":[123],"sequence":"ACDEF"}}]})", "chain id", "id_arr_int");
+  expectThrows(R"({"sequences":[{"protein":{"id":123,"sequence":"ACDEF"}}]})", "chain id must be a string", "id_int");
+  expectThrows(R"({"sequences":[{"protein":{"id":[123],"sequence":"ACDEF"}}]})", "chain id must be a string", "id_arr_int");
   expectThrows(R"({"sequences":[{"protein":{"id":"A","sequence":123}}]})", "sequence", "sequence_int");
   expectThrows(R"({"sequences":[{"protein":{"id":"A","sequence":"ACDEF","cyclic":"true"}}]})", "cyclic", "cyclic_str");
   expectThrows(R"({"sequences":[{"protein":{"id":"A","sequence":"ACDEF","unpairedMsa":123}}]})", "unpairedMsa", "unpairedMsa_int");
