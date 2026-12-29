@@ -36,7 +36,12 @@
 
 static int inputMain(int argc, char** argv, bool publish) {
   try {
-    lf::Args args(std::vector<std::string>(argv + 1, argv + argc));
+    std::vector<std::string> list(argv + 1, argv + argc);
+    for (auto& a : list) {
+      if (a == "--family") throw std::runtime_error("--family takes a value: --family=<...>");
+      if (a.rfind("--family=", 0) == 0) a = "--family=" + lf::input::knownFamily(a.substr(9));
+    }
+    lf::Args args(list);
     lf::standalone::applyProcessFlags(args);
     const auto source = args.option("input"), out = args.option("out");
     if (source.empty() || out.empty()) throw std::runtime_error("--input=<path> and --out=<path> are required");

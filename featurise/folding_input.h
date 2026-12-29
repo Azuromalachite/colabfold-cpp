@@ -70,6 +70,22 @@ inline bool supportsRnaMsa(const std::string& model) {
   return !D.proteinOnlyMsa || D.familyMsa == "rosettafold3";
 }
 
+// prepare-input and finalize-output's --family, by the name the policies here are keyed on. Any other spelling matched
+// none of them and was prepared as alphafold3, exit 0: --family=chai (af3-featurise's own alias) skipped chai1's
+// one-edge-per-residue-pair refusal, --family=bioemu kept two seeds and a template, and --family=alphafold2 wrote no
+// --a3m for af2-featurise, which then refused the job's own alignments. An af3-featurise alias is read as its family.
+inline std::string knownFamily(const std::string& model) {
+  if (af2(model) || model == "bioemu2") return model;
+  for (const char* name : {"esmfold2", "esmfold2_fast", "esmfold2_1", "esmfold2_1_fast", "esmfold2_lm300m", "esmfold2_lm600m"})
+    if (model == name) return model;
+  std::string known = "af2_ptm, af2_multimer, bioemu2, esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast, "
+                      "esmfold2_lm300m, esmfold2_lm600m";
+  for (const auto& row : dialectRows()) known += ", " + row.name;
+  for (const auto& [alias, name] : familyAliases()) if (alias == model) return name;
+  for (const auto& row : dialectRows()) if (row.name == model) return model;
+  throw std::runtime_error("unknown --family=" + model + "; known: " + known);
+}
+
 // RFD4 design annotations travel with predictions for downstream scoring. Only
 // coordinate targets below become folding features; model controls remain explicit.
 inline bool designAnnotation(const std::string& name) {
