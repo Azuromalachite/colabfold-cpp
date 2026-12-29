@@ -36,6 +36,49 @@ namespace rfd4p {
 // That is not because the stream is doubted: a replay is what lets a trajectory be compared when
 // the two sides disagree about how many draws a step takes, which is a wiring question and the one
 // this gate exists to answer.
+namespace detail {
+
+// Fused V8/fdlibm sin+cos sharing one range reduction (remPio2) for bit-exact 0-ULP parity
+// with separate lf::jsmath::sin(x) and lf::jsmath::cos(x) calls.
+inline void jsSinCos(double x, double& sOut, double& cOut) {
+  const int32_t ix = lf::jsmath::hi(x) & 0x7FFFFFFF;
+  if (ix <= 0x3FE921FB) {
+    sOut = lf::jsmath::kernelSin(x, 0.0, 0);
+    cOut = lf::jsmath::kernelCos(x, 0.0);
+    return;
+  }
+  if (ix >= 0x7FF00000) {
+    const double nanv = x - x;
+    sOut = nanv;
+    cOut = nanv;
+    return;
+  }
+  double y[2];
+  const int n = lf::jsmath::remPio2(x, y);
+  const double ks = lf::jsmath::kernelSin(y[0], y[1], 1);
+  const double kc = lf::jsmath::kernelCos(y[0], y[1]);
+  switch (n & 3) {
+    case 0:
+      sOut = ks;
+      cOut = kc;
+      break;
+    case 1:
+      sOut = kc;
+      cOut = -ks;
+      break;
+    case 2:
+      sOut = -ks;
+      cOut = -kc;
+      break;
+    default:
+      sOut = -kc;
+      cOut = ks;
+      break;
+  }
+}
+
+}  // namespace detail
+
 struct Rng {
   uint64_t s0, s1;
   explicit Rng(uint64_t seed = 0) {
@@ -49,7 +92,7 @@ struct Rng {
     a ^= a << 23;
     s1 = a ^ b ^ (a >> 17) ^ (b >> 26);
     // JS takes the low 53 bits of (s1 + b) and divides by 2^53.
-    return (double)((s1 + b) & ((1ull << 53) - 1)) / 9007199254740992.0;
+    return (double)((s1 + b) & ((1ull << 53) - 1)) * (1.0 / 9007199254740992.0);
   }
   /**
    * `randperm(k)`: Fisher-Yates over the SAMPLER's stream, as `flow.js` has it.
@@ -63,22 +106,55 @@ struct Rng {
    * and costs no stream - the reason every shipped example works without this existing at all.
    */
   std::vector<int> randperm(int k) {
-    std::vector<int> p(k > 0 ? k : 0);
-    for (int i = 0; i < k; ++i) p[i] = i;
+    if (k <= 0) return {};
+    std::vector<int> p((size_t)k);
+    int* pp = p.data();
+    for (int i = 0; i < k; ++i) pp[i] = i;
+    if (k <= 1) return p;
+    uint64_t a0 = s0, a1 = s1;
     for (int i = k - 1; i > 0; --i) {
-      const int j = (int)std::floor(next() * (i + 1));
-      std::swap(p[i], p[j]);
+      uint64_t a = a0;
+      const uint64_t b = a1;
+      a0 = b;
+      a ^= a << 23;
+      a1 = a ^ b ^ (a >> 17) ^ (b >> 26);
+      const double u = (double)((a1 + b) & ((1ull << 53) - 1)) * (1.0 / 9007199254740992.0);
+      const int j = (int)(u * (i + 1));
+      std::swap(pp[i], pp[j]);
     }
+    s0 = a0;
+    s1 = a1;
     return p;
   }
   void randn(float* out, size_t count) {
-    for (size_t i = 0; i < count; i += 2) {
-      const double u = std::max(next(), 1e-300);
-      const double w = next();
+    if (count == 0) return;
+    uint64_t a0 = s0, a1 = s1;
+    auto nextLocal = [&]() -> double {
+      uint64_t a = a0;
+      const uint64_t b = a1;
+      a0 = b;
+      a ^= a << 23;
+      a1 = a ^ b ^ (a >> 17) ^ (b >> 26);
+      return (double)((a1 + b) & ((1ull << 53) - 1)) * (1.0 / 9007199254740992.0);
+    };
+    const size_t pairs = count & ~(size_t)1;
+    for (size_t i = 0; i < pairs; i += 2) {
+      const double u = std::max(nextLocal(), 1e-300);
+      const double w = nextLocal();
       const double r = std::sqrt(-2.0 * lf::jsmath::log(u));
-      out[i] = (float)(r * lf::jsmath::cos(2.0 * M_PI * w));
-      if (i + 1 < count) out[i + 1] = (float)(r * lf::jsmath::sin(2.0 * M_PI * w));
+      double sv = 0.0, cv = 0.0;
+      detail::jsSinCos(2.0 * M_PI * w, sv, cv);
+      out[i] = (float)(r * cv);
+      out[i + 1] = (float)(r * sv);
     }
+    if (pairs < count) {
+      const double u = std::max(nextLocal(), 1e-300);
+      const double w = nextLocal();
+      const double r = std::sqrt(-2.0 * lf::jsmath::log(u));
+      out[pairs] = (float)(r * lf::jsmath::cos(2.0 * M_PI * w));
+    }
+    s0 = a0;
+    s1 = a1;
   }
 };
 
@@ -95,9 +171,63 @@ inline std::vector<double> linspace(double a, double b, int k) {
     exit(1);
   }
   std::vector<double> out((size_t)k);
-  for (int i = 0; i < k; ++i) out[i] = k == 1 ? a : a + (b - a) * i / (k - 1);
+  if (k == 0) return out;
+  if (k == 1) {
+    out[0] = a;
+    return out;
+  }
+  const double span = b - a;
+  const double denom = (double)(k - 1);
+  double* dst = out.data();
+  for (int i = 0; i < k; ++i) dst[i] = a + (span * (double)i) / denom;
   return out;
 }
+
+namespace detail {
+
+inline std::vector<double> buildLogSchedule(int nsteps, double p, double eps, bool subtractEps) {
+  const double a = -p;
+  const double span = eps - a;
+  const double denom = (double)nsteps;
+  std::vector<double> t((size_t)nsteps + 1);
+  double* dst = t.data();
+  double mn = 0.0, rawMx = 0.0;
+  bool allFinite = true;
+  for (int i = 0; i <= nsteps; ++i) {
+    const double e = a + (span * (double)(nsteps - i)) / denom;
+    const double v = 1.0 - std::pow(10.0, e);
+    dst[i] = v;
+    if (i == 0) {
+      mn = v;
+      rawMx = v;
+    } else {
+      mn = std::min(mn, v);
+      rawMx = std::max(rawMx, v);
+    }
+    if (!std::isfinite(v)) allFinite = false;
+  }
+  const double offset = subtractEps ? (mn - eps) : mn;
+  if (allFinite && std::isfinite(offset)) {
+    const double mx = rawMx - offset;
+    if (!(mx > 0.0) || !std::isfinite(mx)) {
+      fprintf(stderr, "log schedule degenerate with p=%g\n", p);
+      exit(1);
+    }
+    for (int i = 0; i <= nsteps; ++i) dst[i] = (dst[i] - offset) / mx;
+  } else {
+    for (int i = 0; i <= nsteps; ++i) dst[i] -= offset;
+    double mx = dst[0];
+    for (int i = 0; i <= nsteps; ++i) mx = std::max(mx, dst[i]);
+    if (!(mx > 0.0) || !std::isfinite(mx)) {
+      fprintf(stderr, "log schedule degenerate with p=%g\n", p);
+      exit(1);
+    }
+    for (int i = 0; i <= nsteps; ++i) dst[i] /= mx;
+  }
+  return t;
+}
+
+}  // namespace detail
 
 // `get_schedule_tsr_safe` without the tail multiplier: nsteps + 1 points.
 inline std::vector<double> baseSchedule(const std::string& mode, int nsteps, double p,
@@ -112,8 +242,14 @@ inline std::vector<double> baseSchedule(const std::string& mode, int nsteps, dou
       fprintf(stderr, "schedule power p must be finite and > 0 for mode power, got %g\n", p);
       exit(1);
     }
-    std::vector<double> t = linspace(std::pow(eps, 1.0 / p), 1.0, nsteps + 1);
-    for (double& v : t) v = std::pow(v, p);
+    const double a = std::pow(eps, 1.0 / p);
+    const double span = 1.0 - a;
+    const double denom = (double)nsteps;
+    std::vector<double> t((size_t)nsteps + 1);
+    double* dst = t.data();
+    for (int i = 0; i <= nsteps; ++i) {
+      dst[i] = std::pow(a + (span * (double)i) / denom, p);
+    }
     return t;
   }
   if (mode == "log") {
@@ -121,20 +257,7 @@ inline std::vector<double> baseSchedule(const std::string& mode, int nsteps, dou
       fprintf(stderr, "schedule power p must be finite and > 0 for mode log, got %g\n", p);
       exit(1);
     }
-    const std::vector<double> e = linspace(-p, eps, nsteps + 1);
-    std::vector<double> t((size_t)nsteps + 1);
-    for (int i = 0; i <= nsteps; ++i) t[i] = 1.0 - std::pow(10.0, e[nsteps - i]);
-    double mn = t[0], mx;
-    for (double v : t) mn = std::min(mn, v);
-    for (int i = 0; i <= nsteps; ++i) t[i] -= mn - eps;
-    mx = t[0];
-    for (double v : t) mx = std::max(mx, v);
-    if (!(mx > 0.0) || !std::isfinite(mx)) {
-      fprintf(stderr, "log schedule degenerate with p=%g\n", p);
-      exit(1);
-    }
-    for (int i = 0; i <= nsteps; ++i) t[i] /= mx;
-    return t;
+    return detail::buildLogSchedule(nsteps, p, eps, true);
   }
   fprintf(stderr, "schedule mode %s not supported\n", mode.c_str());
   exit(1);
@@ -251,31 +374,51 @@ inline double tsrRatio(double t, double k, double sigma) {
   return (snr * sigma * sigma + 1) / ((snr * sigma * sigma) / k + 1);
 }
 
-inline void validateTsrSchedule(const std::vector<double>& ts, const StepCfg& step) {
-  validateTsrParams(step);
-  if (step.mode != "vf_tsr") return;
-  const double k = step.tsrK, sigma = step.tsrSigma, sigma2 = sigma * sigma;
-  for (size_t i = 0; i + 1 < ts.size(); ++i) {
-    const double t = ts[i];
-    if (t < 1.0) {
-      const double oneMinusT = 1.0 - t;
-      const double snr = (t * t) / (oneMinusT * oneMinusT);
-      const double s2 = snr * sigma2;
-      const double denom = s2 / k + 1.0;
-      if (!std::isfinite(snr) || !std::isfinite(s2) || !std::isfinite(denom) || !(denom > 0.0)) {
-        fprintf(stderr, "vf_tsr schedule overflows at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g)\n",
-                i, t, k, sigma);
-        exit(1);
-      }
-    }
-    const double r = tsrRatio(t, k, sigma);
-    const double r2 = r * r;
-    if (!fitsFloat32(r) || !(r > 0.0) || !std::isfinite(r2) || !(r2 > 0.0)) {
-      fprintf(stderr, "vf_tsr ratio out of range at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g, r=%g)\n",
-              i, t, k, sigma, r);
+namespace detail {
+
+inline double validatedTsrR2(size_t i, double t, double k, double sigma, double sigma2) {
+  double r = 0.0;
+  if (t < 1.0) {
+    const double oneMinusT = 1.0 - t;
+    const double snr = (t * t) / (oneMinusT * oneMinusT);
+    const double s2 = snr * sigma2;
+    const double denom = s2 / k + 1.0;
+    if (!std::isfinite(snr) || !std::isfinite(s2) || !std::isfinite(denom) || !(denom > 0.0)) {
+      fprintf(stderr, "vf_tsr schedule overflows at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g)\n",
+              i, t, k, sigma);
       exit(1);
     }
+    const double s2Exact = snr * sigma * sigma;
+    r = (s2Exact + 1) / (s2Exact / k + 1);
+  } else if (t >= 1.0) {
+    r = sigma == 0 ? 1.0 : k;
+  } else {
+    r = tsrRatio(t, k, sigma);
   }
+  const double r2 = r * r;
+  if (!fitsFloat32(r) || !(r > 0.0) || !std::isfinite(r2) || !(r2 > 0.0)) {
+    fprintf(stderr, "vf_tsr ratio out of range at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g, r=%g)\n",
+            i, t, k, sigma, r);
+    exit(1);
+  }
+  return r2;
+}
+
+}  // namespace detail
+
+inline void validateTsrScheduleFrom(const std::vector<double>& ts, const StepCfg& step, size_t startIdx) {
+  if (step.mode != "vf_tsr") return;
+  const double k = step.tsrK, sigma = step.tsrSigma, sigma2 = sigma * sigma;
+  const size_t n = ts.size() > 0 ? ts.size() - 1 : 0;
+  const double* tp = ts.data();
+  for (size_t i = startIdx; i < n; ++i) {
+    (void)detail::validatedTsrR2(i, tp[i], k, sigma, sigma2);
+  }
+}
+
+inline void validateTsrSchedule(const std::vector<double>& ts, const StepCfg& step) {
+  validateTsrParams(step);
+  validateTsrScheduleFrom(ts, step, 0);
 }
 
 /** Whether a step of this modality draws noise - upstream's branches, per mode. */
@@ -297,8 +440,12 @@ inline std::vector<double> baseScheduleFull(const std::string& mode, int nsteps,
       fprintf(stderr, "schedule power p must be finite and > 0 for mode power, got %g\n", p);
       exit(1);
     }
-    std::vector<double> t = linspace(0.0, 1.0, nsteps + 1);
-    for (double& v : t) v = std::pow(v, p);
+    const double denom = (double)nsteps;
+    std::vector<double> t((size_t)nsteps + 1);
+    double* dst = t.data();
+    for (int i = 0; i <= nsteps; ++i) {
+      dst[i] = std::pow((double)i / denom, p);
+    }
     return t;
   }
   if (mode == "log") {
@@ -306,27 +453,208 @@ inline std::vector<double> baseScheduleFull(const std::string& mode, int nsteps,
       fprintf(stderr, "schedule power p must be finite and > 0 for mode log, got %g\n", p);
       exit(1);
     }
-    const std::vector<double> e = linspace(-p, 0.0, nsteps + 1);
-    std::vector<double> t((size_t)nsteps + 1);
-    for (int i = 0; i <= nsteps; ++i) t[i] = 1.0 - std::pow(10.0, e[nsteps - i]);
-    double mn = t[0], mx;
-    for (double v : t) mn = std::min(mn, v);
-    for (int i = 0; i <= nsteps; ++i) t[i] -= mn;
-    mx = t[0];
-    for (double v : t) mx = std::max(mx, v);
-    if (!(mx > 0.0) || !std::isfinite(mx)) {
-      fprintf(stderr, "log schedule degenerate with p=%g\n", p);
-      exit(1);
-    }
-    for (int i = 0; i <= nsteps; ++i) t[i] /= mx;
-    return t;
+    return detail::buildLogSchedule(nsteps, p, 0.0, false);
   }
   fprintf(stderr, "Schedule mode not recognized %s\n", mode.c_str());
   exit(1);
 }
 
+namespace detail {
+
+// O(1) point evaluator for monotonic withTail / baseSchedule / baseScheduleFull grids.
+// Never exits: returns false on any invalid, out-of-range, or degenerate config so callers fall
+// back to the verbatim refusal/full-grid path with 100% identical error messages and precedence.
+struct ScheduleGrid {
+  enum Mode { kUniform, kPower, kLog };
+  Mode mode = kUniform;
+  int64_t nsteps = 0;
+  int64_t fine = 0;
+  int64_t headCount = 0;
+  int64_t tailStart = 0;
+  int64_t m = 1;
+  double p = 1.0;
+  double a = 0.0;
+  double span = 0.0;
+  double denom = 1.0;
+  double offset = 0.0;
+  double mx = 1.0;
+
+  inline int64_t fineIndex(int64_t k) const {
+    return k < headCount ? k * m : tailStart + (k - headCount);
+  }
+
+  inline double evalFine(int64_t idx) const {
+    if (mode == kUniform) {
+      return a + (span * (double)idx) / denom;
+    }
+    if (mode == kPower) {
+      return std::pow(a + (span * (double)idx) / denom, p);
+    }
+    const double e = a + (span * (double)(fine - idx)) / denom;
+    return ((1.0 - std::pow(10.0, e)) - offset) / mx;
+  }
+
+  inline double eval(int64_t k) const { return evalFine(fineIndex(k)); }
+};
+
+inline bool tryInitScheduleGrid(bool tsrSafe, const SchedCfg& c, int nsteps, ScheduleGrid& g) {
+  const int64_t m = c.tailMult;
+  int64_t fine = nsteps;
+  int64_t headCount = 0;
+  int64_t tailStart = 0;
+  int64_t stepM = 1;
+  if (c.tailSteps > 0 && m >= 2) {
+    const int64_t ts = (int64_t)nsteps >= (int64_t)c.tailSteps * m
+                           ? (int64_t)c.tailSteps
+                           : (int64_t)nsteps / (2 * m);
+    if (ts > 0) {
+      const int64_t baseSteps = (int64_t)nsteps - (m - 1) * ts;
+      fine = baseSteps * m;
+      tailStart = (baseSteps - ts) * m;
+      if (baseSteps <= 0 || fine <= 0 || fine > MAX_SCHEDULE_STEPS || tailStart < 0 || tailStart > fine) {
+        return false;
+      }
+      headCount = baseSteps - ts;
+      stepM = m;
+    } else {
+      if (nsteps < 1 || nsteps > MAX_SCHEDULE_STEPS) return false;
+    }
+  } else {
+    if (nsteps < 1 || nsteps > MAX_SCHEDULE_STEPS) return false;
+  }
+  g.nsteps = nsteps;
+  g.fine = fine;
+  g.headCount = headCount;
+  g.tailStart = tailStart;
+  g.m = stepM;
+  g.denom = (double)fine;
+  if (c.mode == "uniform") {
+    g.mode = ScheduleGrid::kUniform;
+    g.a = tsrSafe ? 1e-3 : 0.0;
+    g.span = 1.0 - g.a;
+    return true;
+  }
+  if (c.mode == "power") {
+    if (!std::isfinite(c.p) || !(c.p > 0.0)) return false;
+    g.mode = ScheduleGrid::kPower;
+    g.p = c.p;
+    g.a = tsrSafe ? std::pow(1e-3, 1.0 / c.p) : 0.0;
+    g.span = 1.0 - g.a;
+    return std::isfinite(g.a) && std::isfinite(g.span);
+  }
+  if (c.mode == "log") {
+    if (!std::isfinite(c.p) || !(c.p > 0.0)) return false;
+    const double eps = tsrSafe ? 1e-3 : 0.0;
+    g.mode = ScheduleGrid::kLog;
+    g.p = c.p;
+    g.a = -c.p;
+    g.span = eps - g.a;
+    if (!std::isfinite(g.span) || !std::isfinite(g.span * g.denom) || (!tsrSafe && c.p < 1e-6)) {
+      return false;
+    }
+    const double e0 = g.a + (g.span * g.denom) / g.denom;
+    const double eLast = g.a + (g.span * 0.0) / g.denom;
+    const double t0 = 1.0 - std::pow(10.0, e0);
+    const double tLast = 1.0 - std::pow(10.0, eLast);
+    const double off = tsrSafe ? (t0 - eps) : t0;
+    const double mx = tLast - off;
+    if (!std::isfinite(t0) || !std::isfinite(tLast) || !std::isfinite(off) || !std::isfinite(mx) || !(mx > 0.0)) {
+      return false;
+    }
+    g.offset = off;
+    g.mx = mx;
+    return true;
+  }
+  return false;
+}
+
+inline std::vector<double> evalScheduleRange(const ScheduleGrid& g, int64_t kStart, int64_t kEnd) {
+  std::vector<double> out((size_t)(kEnd - kStart + 1));
+  double* dst = out.data();
+  const int64_t headEnd = std::min(kEnd + 1, g.headCount);
+  const int64_t tailBegin = std::max(kStart, g.headCount);
+  if (g.mode == ScheduleGrid::kUniform) {
+    for (int64_t k = kStart; k < headEnd; ++k) {
+      dst[(size_t)(k - kStart)] = g.a + (g.span * (double)(k * g.m)) / g.denom;
+    }
+    for (int64_t k = tailBegin, idx = g.tailStart + (tailBegin - g.headCount); k <= kEnd; ++k, ++idx) {
+      dst[(size_t)(k - kStart)] = g.a + (g.span * (double)idx) / g.denom;
+    }
+  } else if (g.mode == ScheduleGrid::kPower) {
+    for (int64_t k = kStart; k < headEnd; ++k) {
+      dst[(size_t)(k - kStart)] = std::pow(g.a + (g.span * (double)(k * g.m)) / g.denom, g.p);
+    }
+    for (int64_t k = tailBegin, idx = g.tailStart + (tailBegin - g.headCount); k <= kEnd; ++k, ++idx) {
+      dst[(size_t)(k - kStart)] = std::pow(g.a + (g.span * (double)idx) / g.denom, g.p);
+    }
+  } else {
+    for (int64_t k = kStart; k < headEnd; ++k) {
+      const double e = g.a + (g.span * (double)(g.fine - k * g.m)) / g.denom;
+      dst[(size_t)(k - kStart)] = ((1.0 - std::pow(10.0, e)) - g.offset) / g.mx;
+    }
+    for (int64_t k = tailBegin, idx = g.tailStart + (tailBegin - g.headCount); k <= kEnd; ++k, ++idx) {
+      const double e = g.a + (g.span * (double)(g.fine - idx)) / g.denom;
+      dst[(size_t)(k - kStart)] = ((1.0 - std::pow(10.0, e)) - g.offset) / g.mx;
+    }
+  }
+  return out;
+}
+
+// Returns true iff noiseSchedule(ts, c.gt, c.step) is mathematically guaranteed to succeed without
+// exiting on the monotonic grid g, using only O(1) endpoint checks.
+inline bool canSkipNoiseValidation(const ScheduleGrid& g, const ModalityCfg& c) {
+  if (!fitsFloat32(c.step.tsrK) || !(c.step.tsrK > 0.0)) return false;
+  if (!std::isfinite(c.step.tsrSigma) || !(c.step.tsrSigma >= 0.0) ||
+      !std::isfinite(c.step.tsrSigma * c.step.tsrSigma)) {
+    return false;
+  }
+  if (c.gt.clamp && (!std::isfinite(c.gt.clampVal) || !(c.gt.clampVal >= 0.0))) return false;
+  const bool isOde = (c.gt.mode == "ode");
+  if (!isOde && c.gt.mode != "1/t" && c.gt.mode != "1-t/t" && c.gt.mode != "tan") return false;
+  if (c.step.mode != "vf_tsr") return true;
+  if (!isOde && c.gt.p != 1.0) return false;
+  const double tFirst = g.eval(0);
+  const double tLastStep = g.eval(g.nsteps - 1);
+  if (!std::isfinite(tFirst) || !std::isfinite(tLastStep) ||
+      tFirst < 0.0 || tFirst > tLastStep || !(tLastStep < 1.0)) {
+    return false;
+  }
+  const double k = c.step.tsrK, sigma = c.step.tsrSigma, sigma2 = sigma * sigma;
+  const double oneMinusT = 1.0 - tLastStep;
+  const double snrMax = (tLastStep * tLastStep) / (oneMinusT * oneMinusT);
+  const double s2Max = snrMax * sigma2;
+  const double denomMax = s2Max / k + 1.0;
+  if (!std::isfinite(snrMax) || !std::isfinite(s2Max) || !std::isfinite(denomMax) ||
+      !(denomMax > 0.0) || s2Max > 1.0e307 || denomMax > 1.0e307) {
+    return false;
+  }
+  const double r0 = tsrRatio(tFirst, k, sigma);
+  const double r1 = tsrRatio(tLastStep, k, sigma);
+  if (!fitsFloat32(r0) || !(r0 > 0.0) || !std::isfinite(r0 * r0) || !(r0 * r0 > 0.0)) return false;
+  if (!fitsFloat32(r1) || !(r1 > 0.0) || !std::isfinite(r1 * r1) || !(r1 * r1 > 0.0)) return false;
+  if (std::max(r0, r1) > 3.0e38) return false;
+  if (std::min(r0, r1) < (isOde ? 1e-150 : 1e-15)) return false;
+  return true;
+}
+
+inline int findFirstAtOrAbove(const ScheduleGrid& g, double thresh) {
+  int lo = 0, hi = (int)g.nsteps + 1;
+  while (lo < hi) {
+    const int mid = lo + (hi - lo) / 2;
+    if ((float)g.eval(mid) >= thresh) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo <= (int)g.nsteps ? lo : (int)g.nsteps;
+}
+
+}  // namespace detail
+
 // `_schedule_with_tail_multiplier` over either base schedule.
 inline std::vector<double> withTail(bool tsrSafe, const SchedCfg& c, int nsteps) {
+  detail::ScheduleGrid g;
+  if (detail::tryInitScheduleGrid(tsrSafe, c, nsteps, g)) {
+    return detail::evalScheduleRange(g, 0, g.nsteps);
+  }
   auto base = [&](int k) { return tsrSafe ? baseSchedule(c.mode, k, c.p) : baseScheduleFull(c.mode, k, c.p); };
   const int64_t m = c.tailMult;
   if (c.tailSteps <= 0 || m < 2) return base(nsteps);
@@ -343,6 +671,7 @@ inline std::vector<double> withTail(bool tsrSafe, const SchedCfg& c, int nsteps)
   }
   const std::vector<double> full = base((int)fine);
   std::vector<double> out;
+  out.reserve((size_t)nsteps + 1);
   for (int64_t i = 0; i < tailStart; i += m) out.push_back(full[(size_t)i]);
   for (int64_t i = tailStart; i <= fine; ++i) out.push_back(full[(size_t)i]);
   return out;
@@ -362,43 +691,124 @@ inline std::vector<double> noiseSchedule(const std::vector<double>& ts, const Gt
     fprintf(stderr, "noiseSchedule requires at least 2 time points, got %zu\n", ts.size());
     exit(1);
   }
-  validateTsrSchedule(ts, step);
-  validateGtClamp(gtc);
-  std::vector<double> g(ts.size() - 1, 0.0);
-  if (gtc.mode == "ode") return g;
-  for (size_t i = 0; i < g.size(); ++i) {
-    const double t = std::min(std::max(ts[i], 0.0), 1.0 - 1e-5);
-    if (gtc.mode == "1/t") g[i] = 1.0 / (t + 1e-2);
-    else if (gtc.mode == "1-t/t") g[i] = (1 - t) / (t + 1e-2);
-    else if (gtc.mode == "tan")
-      g[i] = ((M_PI / 2) * lf::jsmath::sin(((1 - t) * M_PI) / 2)) /
-             (lf::jsmath::cos(((1 - t) * M_PI) / 2) + 1e-2);
-    else { fprintf(stderr, "gt not implemented %s\n", gtc.mode.c_str()); exit(1); }
+  enum GtMode { kOde, kInvT, kOneMinusTInvT, kTan, kUnknown };
+  GtMode gtMode = kUnknown;
+  if (gtc.mode == "ode") gtMode = kOde;
+  else if (gtc.mode == "1/t") gtMode = kInvT;
+  else if (gtc.mode == "1-t/t") gtMode = kOneMinusTInvT;
+  else if (gtc.mode == "tan") gtMode = kTan;
+
+  const size_t n = ts.size() - 1;
+  const bool clampInvalid = gtc.clamp && (!std::isfinite(gtc.clampVal) || !(gtc.clampVal >= 0.0));
+  if (gtMode == kOde || gtMode == kUnknown || clampInvalid) {
+    validateTsrSchedule(ts, step);
+    validateGtClamp(gtc);
+    if (gtMode == kOde) return std::vector<double>(n, 0.0);
+    fprintf(stderr, "gt not implemented %s\n", gtc.mode.c_str());
+    exit(1);
   }
-  if (gtc.p != 1.0) {
-    std::vector<double> logs(g.size());
-    double mean = 0;
-    for (size_t i = 0; i < g.size(); ++i) { logs[i] = lf::jsmath::log(g[i]); mean += logs[i]; }
-    mean /= (double)g.size();
-    for (size_t i = 0; i < g.size(); ++i) {
-      const double sig = 1.0 / (1.0 + lf::jsmath::exp(-(logs[i] - mean)));
-      const double q = std::min(std::max(std::pow(sig, gtc.p), 1e-6), 1 - 1e-6);
-      g[i] = lf::jsmath::exp(lf::jsmath::log(q / (1 - q)) + mean);
+
+  validateTsrParams(step);
+  const bool isTsr = (step.mode == "vf_tsr");
+  const double* tp = ts.data();
+  std::vector<double> g(n);
+  double* gp = g.data();
+
+  auto evalRawGt = [&](double tsVal) -> double {
+    const double t = std::min(std::max(tsVal, 0.0), 1.0 - 1e-5);
+    if (gtMode == kInvT) return 1.0 / (t + 1e-2);
+    if (gtMode == kOneMinusTInvT) return (1 - t) / (t + 1e-2);
+    double sv = 0.0, cv = 0.0;
+    detail::jsSinCos(((1 - t) * M_PI) / 2, sv, cv);
+    return ((M_PI / 2) * sv) / (cv + 1e-2);
+  };
+
+  if (gtc.p == 1.0) {
+    const bool doClamp = gtc.clamp;
+    const double clampVal = gtc.clampVal;
+    const double k = step.tsrK, sigma = step.tsrSigma, sigma2 = sigma * sigma;
+    auto runLoop = [&](auto&& rawFn) {
+      if (!isTsr) {
+        for (size_t i = 0; i < n; ++i) {
+          double v = std::max(rawFn(tp[i]), 0.0);
+          if (doClamp) v = std::min(v, clampVal);
+          gp[i] = v;
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          const double rawT = tp[i];
+          const double r2 = detail::validatedTsrR2(i, rawT, k, sigma, sigma2);
+          double v = std::max(rawFn(rawT), 0.0);
+          if (doClamp) v = std::min(v, clampVal);
+          v = v / r2;
+          if (!fitsFloat32(v)) {
+            validateTsrScheduleFrom(ts, step, i + 1);
+            fprintf(stderr,
+                    "vf_tsr noise schedule gt overflows float32 at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g, gt=%g)\n",
+                    i, rawT, k, sigma, v);
+            exit(1);
+          }
+          gp[i] = v;
+        }
+      }
+    };
+    if (gtMode == kInvT) {
+      runLoop([](double tsVal) {
+        const double t = std::min(std::max(tsVal, 0.0), 1.0 - 1e-5);
+        return 1.0 / (t + 1e-2);
+      });
+    } else if (gtMode == kOneMinusTInvT) {
+      runLoop([](double tsVal) {
+        const double t = std::min(std::max(tsVal, 0.0), 1.0 - 1e-5);
+        return (1 - t) / (t + 1e-2);
+      });
+    } else {
+      runLoop([](double tsVal) {
+        const double t = std::min(std::max(tsVal, 0.0), 1.0 - 1e-5);
+        double sv = 0.0, cv = 0.0;
+        detail::jsSinCos(((1 - t) * M_PI) / 2, sv, cv);
+        return ((M_PI / 2) * sv) / (cv + 1e-2);
+      });
+    }
+    return g;
+  }
+
+  // General gtc.p != 1.0 path: store log(g[i]) in-place inside g to eliminate the logs vector,
+  // and cache validated r^2 when vf_tsr is active so tsrRatio is computed only once per step.
+  std::vector<double> r2Buf;
+  double* r2p = nullptr;
+  if (isTsr) {
+    r2Buf.resize(n);
+    r2p = r2Buf.data();
+    const double k = step.tsrK, sigma = step.tsrSigma, sigma2 = sigma * sigma;
+    for (size_t i = 0; i < n; ++i) {
+      r2p[i] = detail::validatedTsrR2(i, tp[i], k, sigma, sigma2);
     }
   }
-  for (size_t i = 0; i < g.size(); ++i) {
-    double v = std::max(g[i], 0.0);
-    if (gtc.clamp) v = std::min(v, gtc.clampVal);
-    if (step.mode == "vf_tsr") {
-      const double r = tsrRatio(ts[i], step.tsrK, step.tsrSigma);
-      v = v / (r * r);
+  double mean = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const double lg = lf::jsmath::log(evalRawGt(tp[i]));
+    gp[i] = lg;
+    mean += lg;
+  }
+  mean /= (double)n;
+  const bool doClamp = gtc.clamp;
+  const double clampVal = gtc.clampVal;
+  const double gpPow = gtc.p;
+  for (size_t i = 0; i < n; ++i) {
+    const double sig = 1.0 / (1.0 + lf::jsmath::exp(-(gp[i] - mean)));
+    const double q = std::min(std::max(std::pow(sig, gpPow), 1e-6), 1 - 1e-6);
+    double v = std::max(lf::jsmath::exp(lf::jsmath::log(q / (1 - q)) + mean), 0.0);
+    if (doClamp) v = std::min(v, clampVal);
+    if (isTsr) {
+      v = v / r2p[i];
       if (!fitsFloat32(v)) {
         fprintf(stderr, "vf_tsr noise schedule gt overflows float32 at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g, gt=%g)\n",
-                i, ts[i], step.tsrK, step.tsrSigma, v);
+                i, tp[i], step.tsrK, step.tsrSigma, v);
         exit(1);
       }
     }
-    g[i] = v;
+    gp[i] = v;
   }
   return g;
 }
@@ -500,8 +910,17 @@ inline PartialT resolvePartialT(const PartialRequest& r, int nsteps, const Sampl
     }
     const int k = nsteps - remaining;
     out.set = true;
-    out.bbCa = (float)buildSchedule(cfg.m[0], nsteps).ts[k];
-    out.localLatents = (float)buildSchedule(cfg.m[1], nsteps).ts[k];
+    auto evalAtK = [&](const ModalityCfg& mc) -> double {
+      detail::ScheduleGrid g;
+      if (k >= 0 && k <= nsteps &&
+          detail::tryInitScheduleGrid(mc.step.mode == "vf_tsr", mc.schedule, nsteps, g) &&
+          detail::canSkipNoiseValidation(g, mc)) {
+        return g.eval(k);
+      }
+      return buildSchedule(mc, nsteps).ts[(size_t)k];
+    };
+    out.bbCa = (float)evalAtK(cfg.m[0]);
+    out.localLatents = (float)evalAtK(cfg.m[1]);
     return validate(out);
   }
   const int nSet = (hasBb ? 1 : 0) + (hasLl ? 1 : 0);
@@ -529,6 +948,17 @@ inline PartialT resolvePartialT(const PartialRequest& r, int nsteps, const Sampl
            "conversion divides by 1 - t)");
   }
   const int refN = 10000;
+  detail::ScheduleGrid gBb, gLl;
+  if (detail::tryInitScheduleGrid(cfg.m[0].step.mode == "vf_tsr", cfg.m[0].schedule, refN, gBb) &&
+      detail::canSkipNoiseValidation(gBb, cfg.m[0]) &&
+      detail::tryInitScheduleGrid(cfg.m[1].step.mode == "vf_tsr", cfg.m[1].schedule, refN, gLl) &&
+      detail::canSkipNoiseValidation(gLl, cfg.m[1])) {
+    const int k = detail::findFirstAtOrAbove(hasBb ? gBb : gLl, refVal - 1e-6);
+    out.set = true;
+    out.bbCa = (float)gBb.eval(k);
+    out.localLatents = (float)gLl.eval(k);
+    return validate(out);
+  }
   const Schedule bb = buildSchedule(cfg.m[0], refN), ll = buildSchedule(cfg.m[1], refN);
   const std::vector<double>& refTs = hasBb ? bb.ts : ll.ts;
   int k = refN;
@@ -570,21 +1000,39 @@ inline Schedule partialSchedule(int which, double partialT, int nsteps, int full
   }
   struct { const ModalityCfg& c; const char* name; Schedule build(int k) const { return buildSchedule(c, k); } } m{
       cfg.m[which], modalityName(which)};
+  const bool tsrSafe = (m.c.step.mode == "vf_tsr");
+  auto buildTail = [&](int totalSteps, bool checkStart) -> Schedule {
+    detail::ScheduleGrid g;
+    if (m.c.gt.p == 1.0 &&
+        detail::tryInitScheduleGrid(tsrSafe, m.c.schedule, totalSteps, g) &&
+        detail::canSkipNoiseValidation(g, m.c)) {
+      Schedule out;
+      out.step = m.c.step;
+      out.ts = detail::evalScheduleRange(g, (int64_t)totalSteps - nsteps, totalSteps);
+      if (checkStart && !(std::fabs((float)out.ts[0] - (float)partialT) <= 1e-6)) {
+        fprintf(stderr, "%s: partial corruption time must match the full schedule's tail\n", m.name);
+        exit(1);
+      }
+      out.gt = noiseSchedule(out.ts, m.c.gt, out.step);
+      return out;
+    }
+    const Schedule full = m.build(totalSteps);
+    Schedule out;
+    out.step = full.step;
+    out.ts.assign(full.ts.end() - (nsteps + 1), full.ts.end());
+    out.gt.assign(full.gt.end() - nsteps, full.gt.end());
+    if (checkStart && !(std::fabs((float)out.ts[0] - (float)partialT) <= 1e-6)) {
+      fprintf(stderr, "%s: partial corruption time must match the full schedule's tail\n", m.name);
+      exit(1);
+    }
+    return out;
+  };
   if (fullNsteps > 0) {
     if (nsteps > fullNsteps) {
       fprintf(stderr, "partial step count must be in [1, %d], got %d\n", fullNsteps, nsteps);
       exit(1);
     }
-    const Schedule full = m.build(fullNsteps);
-    Schedule out;
-    out.step = full.step;
-    out.ts.assign(full.ts.end() - (nsteps + 1), full.ts.end());
-    out.gt.assign(full.gt.end() - nsteps, full.gt.end());
-    if (!(std::fabs((float)out.ts[0] - (float)partialT) <= 1e-6)) {
-      fprintf(stderr, "%s: partial corruption time must match the full schedule's tail\n", m.name);
-      exit(1);
-    }
-    return out;
+    return buildTail(fullNsteps, true);
   }
   // 🔴 THE DENSE SEARCH IS WHAT SETS THE EXPANDED STEP COUNT, and it is not `nsteps / fraction`:
   // the schedules are non-linear, so how many of a dense schedule's points lie above the
@@ -595,10 +1043,16 @@ inline Schedule partialSchedule(int which, double partialT, int nsteps, int full
     exit(1);
   }
   const int dense = (int)dense64;
-  const Schedule d = m.build(dense);
   int iStart = dense;
-  for (int i = 0; i <= dense; ++i) {
-    if ((float)d.ts[i] >= partialT - 1e-6) { iStart = i; break; }
+  detail::ScheduleGrid gDense;
+  if (detail::tryInitScheduleGrid(tsrSafe, m.c.schedule, dense, gDense) &&
+      detail::canSkipNoiseValidation(gDense, m.c)) {
+    iStart = detail::findFirstAtOrAbove(gDense, partialT - 1e-6);
+  } else {
+    const Schedule d = m.build(dense);
+    for (int i = 0; i <= dense; ++i) {
+      if ((float)d.ts[i] >= partialT - 1e-6) { iStart = i; break; }
+    }
   }
   const int above = std::max(dense - iStart, 1);
   const double expandedD = (double)nsteps * (double)dense / (double)above;
@@ -607,12 +1061,7 @@ inline Schedule partialSchedule(int which, double partialT, int nsteps, int full
     exit(1);
   }
   const int expanded = pyRound(expandedD);
-  const Schedule full = m.build(expanded);
-  Schedule out;
-  out.step = full.step;
-  out.ts.assign(full.ts.end() - (nsteps + 1), full.ts.end());
-  out.gt.assign(full.gt.end() - nsteps, full.gt.end());
-  return out;
+  return buildTail(expanded, false);
 }
 
 }  // namespace rfd4p
