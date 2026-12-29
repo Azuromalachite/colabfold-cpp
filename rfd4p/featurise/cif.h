@@ -278,7 +278,7 @@ inline Block parseBlockFromTokens(vector<Token> tokens) {
 }
 
 // Single-pass streaming block parser: zero intermediate vector<Token> and zero per-cell std::map lookups.
-inline Block parseBlock(const string& text) {
+inline Block parseBlock(const string& text, bool strict = false) {
   Block block;
   const size_t n = text.size();
   const char* data = text.data();
@@ -324,7 +324,11 @@ inline Block parseBlock(const string& text) {
           }
           ++end;
         }
-        if (!closed) { pos = n; return false; }
+        if (!closed) {
+          if (strict) throw std::runtime_error("Unterminated CIF multiline value");
+          pos = n;
+          return false;
+        }
         return true;
       }
       const char ch = data[pos];
@@ -345,6 +349,7 @@ inline Block parseBlock(const string& text) {
           }
           ++j;
         }
+        if (strict && j == n) throw std::runtime_error("Unterminated CIF quoted value");
         tv.sv = std::string_view(data + pos + 1, j - pos - 1);
         tv.quoted = true;
         pos = j < n ? j + 1 : n;
@@ -362,8 +367,10 @@ inline Block parseBlock(const string& text) {
       if (tv.sv.size() >= 5 && tv.sv[4] == '_') {
         if (eqCI(tv.sv.data(), "data_", 5)) {
           tv.isData = true;
-          if (seenData) links::refuse("multiple data_ blocks: split the mmCIF before reading a single structure");
-          seenData = true;
+          if (!strict) {
+            if (seenData) links::refuse("multiple data_ blocks: split the mmCIF before reading a single structure");
+            seenData = true;
+          }
         } else if (eqCI(tv.sv.data(), "save_", 5)) tv.isSave = true;
         else if (tv.sv.size() == 5 && eqCI(tv.sv.data(), "loop_", 5)) tv.isLoop = true;
         else if (tv.sv.size() == 5 && eqCI(tv.sv.data(), "stop_", 5)) tv.isStop = true;
@@ -388,8 +395,11 @@ inline Block parseBlock(const string& text) {
   };
 
   std::set<std::pair<string, string>> fields;
+  std::unordered_set<std::string_view> strictFields;
   auto split = [&](std::string_view name, string& cat, string& col) {
     const size_t dot = name.find('.');
+    if (strict && (dot == std::string_view::npos || !strictFields.emplace(name).second))
+      throw std::runtime_error("Invalid or duplicate CIF field " + string(name));
     cat = dataName(string(name.substr(1, dot == std::string_view::npos ? std::string_view::npos : dot - 1)));
     col = dot == std::string_view::npos ? string() : string(name.substr(dot + 1));
     // The standalone input adapter uses the chain ID itself as a key here.
@@ -430,10 +440,23 @@ inline Block parseBlock(const string& text) {
     }
     return rowsEst;
   };
+  size_t blocks = 0;
   TokView cur;
   bool hasCur = nextToken(cur);
   while (hasCur) {
-    if (cur.isBoundary()) { fields.clear(); hasCur = nextToken(cur); continue; }
+    if (!cur.quoted && cur.isData) {
+      ++blocks;
+      fields.clear();
+      hasCur = nextToken(cur);
+      continue;
+    }
+    if (strict) {
+      if (!blocks) throw std::runtime_error("Expected a CIF data block before " + string(cur.sv));
+    } else if (cur.isBoundary()) {
+      fields.clear();
+      hasCur = nextToken(cur);
+      continue;
+    }
     if (!cur.quoted && cur.isLoop) {
       hasCur = nextToken(cur);
       colPtrs.clear();
@@ -444,7 +467,11 @@ inline Block parseBlock(const string& text) {
         hasCur = nextToken(cur);
       }
       const size_t ncols = colPtrs.size();
-      if (!ncols) continue;
+      if (!ncols) {
+        if (strict) throw std::runtime_error("Incomplete CIF loop");
+        continue;
+      }
+      size_t valCount = 0;
       if (hasCur && !cur.isLoopStop()) {
         const size_t estRows = estimateLoopRows(pos) + 1;
         vector<string>** const cols = colPtrs.data();
@@ -453,6 +480,7 @@ inline Block parseBlock(const string& text) {
         while (hasCur && !cur.isLoopStop()) {
           for (size_t c = 0; c < ncols && hasCur && !cur.isLoopStop(); ++c) {
             cols[c]->emplace_back(cur.sv);
+            ++valCount;
             if (c + 1 < ncols) {
               hasCur = nextToken(cur);
             } else {
@@ -491,6 +519,7 @@ inline Block parseBlock(const string& text) {
                 }
                 if (!plainOk || cnt != ncols) break;
                 for (size_t fc = 0; fc < ncols; ++fc) cols[fc]->emplace_back(fastRow[fc]);
+                valCount += ncols;
                 pos = nl ? lineEnd + 1 : n;
                 atLineStart = nl != nullptr;
               }
@@ -499,6 +528,8 @@ inline Block parseBlock(const string& text) {
           }
         }
       }
+      if (strict && (valCount == 0 || valCount % ncols != 0))
+        throw std::runtime_error("Incomplete CIF loop");
       continue;
     }
     if (!cur.quoted && !cur.sv.empty() && cur.sv[0] == '_') {
@@ -508,16 +539,21 @@ inline Block parseBlock(const string& text) {
       dst.clear();
       TokView val;
       if (nextToken(val)) {
+        if (strict && val.isLoopStop())
+          throw std::runtime_error("Missing CIF value for " + string(cur.sv));
         dst.push_back(normalizeUnquoted(val));
         hasCur = nextToken(cur);
       } else {
+        if (strict) throw std::runtime_error("Missing CIF value for " + string(cur.sv));
         dst.emplace_back();
         hasCur = false;
       }
       continue;
     }
+    if (strict) throw std::runtime_error("Unexpected CIF token " + string(cur.sv));
     hasCur = nextToken(cur);
   }
+  if (strict && blocks != 1) throw std::runtime_error("Folding input must contain exactly one CIF data block");
   return block;
 }
 

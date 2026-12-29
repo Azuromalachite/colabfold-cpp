@@ -739,37 +739,7 @@ class BufferedFileWriter {
 // Reuse the native CIF lexer; validate syntax at this public boundary before
 // passing tokens to the permissive RFD4 structure reader.
 inline Block cif(const std::string& text) {
-  auto tokens = rfd4p::cif::tokenize(text, true);
-  size_t blocks = 0, i = 0;
-  std::unordered_set<std::string_view> fields;
-  auto control = [](const auto& t) {
-    return !t.quoted && (t.value == "loop_" || t.value == "stop_" || t.value == "global_" ||
-                        t.value.rfind("data_", 0) == 0 || t.value.rfind("save_", 0) == 0 || t.value.rfind("_", 0) == 0);
-  };
-  auto header = [&](const std::string& h) {
-    if (h.find('.') == std::string::npos || !fields.emplace(h).second)
-      throw std::runtime_error("Invalid or duplicate CIF field " + h);
-  };
-  while (i < tokens.size()) {
-    const auto& t = tokens[i++];
-    if (!t.quoted && t.value.rfind("data_", 0) == 0) { ++blocks; continue; }
-    if (!blocks) throw std::runtime_error("Expected a CIF data block before " + t.value);
-    if (!t.quoted && t.value == "loop_") {
-      size_t width = 0;
-      while (i < tokens.size() && !tokens[i].quoted && tokens[i].value.rfind("_", 0) == 0) {
-        header(tokens[i++].value); ++width;
-      }
-      size_t count = 0;
-      while (i < tokens.size() && !control(tokens[i])) { ++i; ++count; }
-      if (!width || !count || count % width) throw std::runtime_error("Incomplete CIF loop");
-    } else if (!t.quoted && t.value.rfind("_", 0) == 0) {
-      header(t.value);
-      if (i == tokens.size() || control(tokens[i])) throw std::runtime_error("Missing CIF value for " + t.value);
-      ++i;
-    } else throw std::runtime_error("Unexpected CIF token " + t.value);
-  }
-  if (blocks != 1) throw std::runtime_error("Folding input must contain exactly one CIF data block");
-  return rfd4p::cif::parseBlockFromTokens(std::move(tokens));
+  return rfd4p::cif::parseBlock(text, true);
 }
 inline bool isCifReservedWord(const std::string& s) {
   auto eqCI = [](const char* p, const char* target, size_t len) {
