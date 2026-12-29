@@ -80,7 +80,12 @@ class ProteinCropTest(unittest.TestCase):
         return entries(folder)
 
     def test_internal_crop_preserves_model_and_author_positions(self):
+        # BioEmu2 has no language model to give the whole chain to, and refuses the field by name.
+        with self.assertRaisesRegex(AssertionError, 'BioEmu2: proteinContext is not supported'):
+            self.export('bioemu2', structural(CONTEXT))
         for model in MODELS:
+            if model == 'bioemu2':
+                continue
             with self.subTest(model=model):
                 features = self.export(model, structural(CONTEXT))
                 if 'batch.residueIndex' in features:
