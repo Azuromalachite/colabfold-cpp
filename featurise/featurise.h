@@ -24,21 +24,28 @@
 #include "msa.h"
 #include "tables.h"
 
-#undef LF_FEAT_X86_AVX512
+#ifndef LF_FEAT_X86_AVX512
 #if LF_SIMD_X86_AVX512_CAPABLE && !defined(__CUDACC__)
 #define LF_FEAT_X86_AVX512 1
 #else
 #define LF_FEAT_X86_AVX512 0
 #endif
+#endif
+#if LF_FEAT_X86_AVX512 && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
 
-#undef LF_FEAT_ARM_NEON
+#ifndef LF_FEAT_ARM_NEON
 #if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
     (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
     (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-#include <arm_neon.h>
 #define LF_FEAT_ARM_NEON 1
 #else
 #define LF_FEAT_ARM_NEON 0
+#endif
+#endif
+#if LF_FEAT_ARM_NEON
+#include <arm_neon.h>
 #endif
 
 namespace lf {
@@ -838,6 +845,8 @@ inline void accumProfBlockDual(const int8_t* mBase, const uint8_t* dBase, size_t
                                int nRows, int tileW, uint32_t (*colCnt)[32], uint32_t* delInt,
                                double* delSum, bool useAvx2, bool useAvx512 = false) noexcept {
   static_assert(RESTYPES == 31, "tile[][32] uses slot 31 as out-of-range sink");
+  (void)useAvx512;
+  (void)useAvx2;
   constexpr int kProfTile = 64;
   constexpr int kRowChunk = 255;
   int rowsSinceFlush = 0;
@@ -886,16 +895,12 @@ inline void accumProfBlockDual(const int8_t* mBase, const uint8_t* dBase, size_t
           addDelRowU16Avx512(d0, tileW, dTile);
           addDelRowU16Avx512(d1, tileW, dTile);
         } else
-#else
-        (void)useAvx512;
 #endif
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
         if (useAvx2 && tileW >= 32) {
           addDelRowU16Avx2(d0, tileW, dTile);
           addDelRowU16Avx2(d1, tileW, dTile);
         } else
-#else
-        (void)useAvx2;
 #endif
 #if LF_FEAT_ARM_NEON
         if (tileW >= 16) {
@@ -2619,10 +2624,20 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       return h;
     };
     auto hashRowKey = [&](int r) noexcept -> uint64_t {
-      if (r < 0) return hashBytes(letters.data(), nProt);
-      const int8_t* rowPtr = msaBase + (size_t)r * (size_t)tokens;
-      if (singleContig) return hashBytes(rowPtr + protSpans[0].start, (size_t)protSpans[0].len);
+      if (singleContig) {
+        return r < 0 ? hashBytes(letters.data(), (size_t)protSpans[0].len)
+                     : hashBytes(msaBase + (size_t)r * (size_t)tokens + protSpans[0].start, (size_t)protSpans[0].len);
+      }
       uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t)nProt * 0x9e3779b97f4a7c15ULL);
+      if (r < 0) {
+        size_t off = 0;
+        for (const auto& sp : protSpans) {
+          h = (h ^ hashBytes(letters.data() + off, (size_t)sp.len)) * 0x9e3779b97f4a7c15ULL;
+          off += (size_t)sp.len;
+        }
+        return h;
+      }
+      const int8_t* rowPtr = msaBase + (size_t)r * (size_t)tokens;
       for (const auto& sp : protSpans) h = (h ^ hashBytes(rowPtr + sp.start, (size_t)sp.len)) * 0x9e3779b97f4a7c15ULL;
       return h;
     };

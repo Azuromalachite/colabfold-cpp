@@ -241,6 +241,49 @@ void runParity(std::ostream& out) {
     std::string nm = "unaligned_L" + std::to_string(L);
     emit(nm.c_str(), lf::featuriseProtein(s, o));
   }
+
+  // 7. Discontiguous protein spans (protein:rna:protein) + modified residue + duplicate query row in MSA
+  //    Exercises hashRowKey(-1) multi-span chunking in profileOverAllRows dedup (#484).
+  {
+    const std::string p1 = "ACDEFGHIKLMN";  // 12
+    const std::string r1 = "ACGUACGU";      // 8
+    const std::string p2 = "PQRSTVWYACDE";  // 12
+    const std::string seq = p1 + ":" + r1 + ":" + p2;
+    const int W = (int)(p1.size() + r1.size() + p2.size());
+    lf::FeaturiseOptions o;
+    o.chainKinds = {"protein", "rna", "protein"};
+    lf::Component mse;
+    mse.code = "MSE";
+    mse.atoms = {{"N", 7}, {"CA", 6}, {"C", 6}, {"O", 8}, {"CB", 6}, {"CG", 6}, {"SE", 34}, {"CE", 6}};
+    mse.bonds = {{0, 1, 1}, {1, 2, 1}, {2, 3, 2}, {1, 4, 1}, {4, 5, 1}, {5, 6, 1}, {6, 7, 1}};
+    o.mseResidue = 0;  // fold MSE as one methionine token so MSA width stays W
+    o.modifications.push_back({0, 3, mse});  // chain 0, 1-based pos 3 -> modified M
+    o.profileOverAllRows = true;
+    o.useFlatMsa = true;
+    o.flatMsa = buildFlatMsa(W, 6, 0, 888, true, false, false, 0.25);
+    static const char* kAA = "ARNDCQEGHILKMFPSTWYV";
+    auto aaCode = [&](char c) -> int8_t {
+      for (int i = 0; i < 20; ++i) if (kAA[i] == c) return (int8_t)i;
+      return 20;
+    };
+    const int offP2 = (int)(p1.size() + r1.size());
+    // Keep row 0 distinct from query letters (flip col 0) so row 2 can only match the synthetic -1 query key.
+    for (int j = 0; j < (int)p1.size(); ++j) {
+      o.flatMsa.msa[(size_t)0 * W + j] = aaCode(p1[j]);
+      o.flatMsa.msa[(size_t)2 * W + j] = aaCode(p1[j]);
+    }
+    o.flatMsa.msa[(size_t)0 * W + 0] = aaCode('G');
+    o.flatMsa.msa[(size_t)0 * W + 2] = aaCode('M');
+    o.flatMsa.msa[(size_t)2 * W + 2] = aaCode('M');
+    for (int j = 0; j < (int)r1.size(); ++j) {
+      o.flatMsa.msa[(size_t)2 * W + (int)p1.size() + j] = (int8_t)(22 + (j + 1) % 4);
+    }
+    for (int j = 0; j < (int)p2.size(); ++j) {
+      o.flatMsa.msa[(size_t)0 * W + offP2 + j] = aaCode(p2[j]);
+      o.flatMsa.msa[(size_t)2 * W + offP2 + j] = aaCode(p2[j]);
+    }
+    emit("prot_rna_prot_mod_dedup", lf::featuriseProtein(seq, o));
+  }
 }
 
 void runBench() {
