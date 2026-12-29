@@ -152,6 +152,36 @@ int main() {
     assert(qk.get("C1'") && qk.get("C1'")->n == 5.0);
   }
 
+  // 5. Quoted-key inline sequence mappings and quoted scalars with ": " in sequences.
+  {
+    const auto dq = be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - \"_target_\": BondLengthPotential\n"
+        "    \"sigma_tolerance\": 0.5\n"));
+    assert(dq.size() == 1 && dq[0].kind == "BondLengthPotential" && dq[0].sigmaTolerance == 0.5);
+
+    const auto sq = be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - '_target_': BondLengthPotential\n"
+        "    'sigma_tolerance': 0.75\n"));
+    assert(sq.size() == 1 && sq[0].kind == "BondLengthPotential" && sq[0].sigmaTolerance == 0.75);
+
+    // Quoted scalar sequence item containing ": " stays a string scalar (not misrouted to mapping).
+    const auto qs = be2steer::parseSimpleYaml(
+        "items:\n"
+        "  - \"foo: bar\"\n"
+        "  - 'baz: qux'\n");
+    const auto* arr = qs.get("items");
+    assert(arr && arr->isArray() && arr->a.size() == 2 &&
+           arr->a[0].isString() && arr->a[0].s == "foo: bar" &&
+           arr->a[1].isString() && arr->a[1].s == "baz: qux");
+
+    // Bare "-" at mapping indent stops mapping cleanly (consistent with "- item").
+    expectThrows([] {
+      (void)be2steer::parseSimpleYaml("a: 1\n-\n  b: 2\n");
+    }, "unexpected \"-\"");
+  }
+
   std::cout << "BioEmu2 potentials YAML and schedule tests passed\n";
   return 0;
 }

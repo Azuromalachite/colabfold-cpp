@@ -278,7 +278,7 @@ inline lf::Json parseSimpleYaml(const std::string& text) {
   mapping = [&](int indent, int depth) -> lf::Json {
     if (depth > MAX_YAML_DEPTH) throw std::runtime_error("YAML nesting exceeds maximum depth");
     lf::Json out; out.kind = lf::Json::Object;
-    while (at < lines.size() && lines[at].indent == indent && lines[at].text.rfind("- ", 0) != 0) {
+    while (at < lines.size() && lines[at].indent == indent && !startsDash(lines[at].text)) {
       const Line line = lines[at];
       auto [key, rest] = keyValue(line, line.text);
       ++at;
@@ -301,7 +301,7 @@ inline lf::Json parseSimpleYaml(const std::string& text) {
       if (rest.empty()) {
         ++at;
         out.a.push_back(at < lines.size() && lines[at].indent > indent ? block(lines[at].indent, depth + 1) : lf::Json());
-      } else if (yamlFindColon(rest) != std::string::npos && rest[0] != '[' && rest[0] != '{' && rest[0] != '"' && rest[0] != '\'') {
+      } else if (yamlFindColon(rest) != std::string::npos && rest[0] != '[' && rest[0] != '{') {
         const std::string after = line.text.substr(2);
         const int childIndent = indent + 2 + (int)(after.size() - after.substr(after.find_first_not_of(' ')).size());
         lines[at] = {childIndent, rest, line.number};
