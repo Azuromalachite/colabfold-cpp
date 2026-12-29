@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -238,15 +239,16 @@ struct CurTree { U16 tree; bool hasTree = false; int max_len = 0, cur_len = 0, i
 // `stk[i] = new Uint16Array(n)` and keeps the storage alive for the stack's lifetime.
 struct RankStack {
   std::vector<U16*> p;
-  std::vector<std::unique_ptr<U16>> own;
+  std::deque<U16> own;
   U16*& operator[](size_t i) {
     if (i >= p.size()) p.resize(i + 1, nullptr);
     return p[i];
   }
   U16* alloc(size_t i, size_t n) {
-    own.push_back(std::make_unique<U16>(n, 0));
-    (*this)[i] = own.back().get();
-    return own.back().get();
+    own.emplace_back(n, 0);
+    U16* ptr = &own.back();
+    (*this)[i] = ptr;
+    return ptr;
   }
 };
 
@@ -270,6 +272,8 @@ struct IntRef { int v = 0; };
 // {nLength: ...}
 struct LengthRef { int nLength = 1; };
 
+struct NonStereoWork;
+
 // the arguments map_stereo_bonds4 / map_stereo_atoms4 pass down unchanged (mapCtx); the arrays are borrowed
 struct MapCtx {
   SpAtoms* at = nullptr;
@@ -283,6 +287,7 @@ struct MapCtx {
   std::vector<U16>* neighList = nullptr;
   CanonStat* pCS = nullptr;
   CurTree* curTree = nullptr;
+  NonStereoWork* nsWork = nullptr;
   int vABParityUnknown = 0;
 };
 
@@ -400,56 +405,53 @@ inline void insertionsSortAtNumbers(Arr& a, int base, int num, F comp) {
 
 // insertions_sort_NeighList_AT_NUMBERS3: a neighbour list (list[0] = count) by rank.
 inline void sortNeighListByRank3(U16& list, U16* nRankp) {
-  U16& nRank = *nRankp;
-  const int num = list[0];
-  for (int k = 1, pk = 1; k < num; k += 1, pk += 1) {
-    int i = pk;
-    int j = pk + 1;
-    const int tmp = list[j];
-    const int rj = nRank[tmp];
-    while (j > 1 && nRank[list[i]] > rj) {
-      list[j] = list[i];
-      j = i;
-      i -= 1;
+  const uint16_t* nRank = nRankp->data();
+  uint16_t* lp = list.data();
+  const int num = lp[0];
+  for (int k = 1; k < num; k += 1) {
+    int j = k + 1;
+    const uint16_t tmp = lp[j];
+    const uint16_t rj = nRank[tmp];
+    while (j > 1 && nRank[lp[j - 1]] > rj) {
+      lp[j] = lp[j - 1];
+      j -= 1;
     }
-    list[j] = tmp;
+    lp[j] = tmp;
   }
 }
 
 // insertions_sort_NeighList_AT_NUMBERS: the same, by swaps (SortNeighLists2).
 inline void sortNeighListByRank(U16& list, U16* nRankp) {
-  U16& nRank = *nRankp;
-  const int num = list[0];
-  for (int k = 1, pk = 1; k < num; k += 1, pk += 1) {
-    int i = pk;
-    int j = pk + 1;
-    const int rj = nRank[list[j]];
-    while (j > 1 && nRank[list[i]] > rj) {
-      const int t = list[i];
-      list[i] = list[j];
-      list[j] = t;
-      j = i;
-      i -= 1;
+  const uint16_t* nRank = nRankp->data();
+  uint16_t* lp = list.data();
+  const int num = lp[0];
+  for (int k = 1; k < num; k += 1) {
+    int j = k + 1;
+    const uint16_t tmp = lp[j];
+    const uint16_t rj = nRank[tmp];
+    while (j > 1 && nRank[lp[j - 1]] > rj) {
+      lp[j] = lp[j - 1];
+      j -= 1;
     }
+    lp[j] = tmp;
   }
 }
 
 // insertions_sort_NeighList_AT_NUMBERS2 (ichican2.c): move neighbours ranked below max_rj to the front, sorted.
 inline void sortNeighListBelow(U16& list, U16* nRankp, int maxRj) {
-  U16& nRank = *nRankp;
-  const int num = list[0];
-  for (int k = 1, pk = 1; k < num; k += 1, pk += 1) {
-    int i = pk;
-    int j = i + 1;
-    const int rj = MASK & nRank[list[j]];
+  const uint16_t* nRank = nRankp->data();
+  uint16_t* lp = list.data();
+  const int num = lp[0];
+  for (int k = 1; k < num; k += 1) {
+    int j = k + 1;
+    const uint16_t tmp = lp[j];
+    const int rj = MASK & nRank[tmp];
     if (rj < maxRj) {
-      while (j > 1 && rj < (MASK & nRank[list[i]])) {
-        const int t = list[i];
-        list[i] = list[j];
-        list[j] = t;
-        j = i;
-        i -= 1;
+      while (j > 1 && rj < (MASK & nRank[lp[j - 1]])) {
+        lp[j] = lp[j - 1];
+        j -= 1;
       }
+      lp[j] = tmp;
     }
   }
 }
@@ -458,32 +460,34 @@ inline void sortNeighListBelow(U16& list, U16* nRankp, int maxRj) {
 
 // CompareNeighListLex (ichisort.c).
 inline int compareNeighListLex(U16& pp1, U16& pp2, U16* nRankp) {
-  U16& nRank = *nRankp;
-  const int len1 = pp1[0];
-  const int len2 = pp2[0];
-  int len = std::min(len1, len2);
-  int diff = 0;
-  int p = 1;
-  while (len > 0 && !diff) {
-    len -= 1;
-    diff = nRank[pp1[p]] - nRank[pp2[p]];
-    p += 1;
+  const uint16_t* nRank = nRankp->data();
+  const uint16_t* p1 = pp1.data();
+  const uint16_t* p2 = pp2.data();
+  const int len1 = p1[0];
+  const int len2 = p2[0];
+  int len = len1 < len2 ? len1 : len2;
+  for (int p = 1; p <= len; p += 1) {
+    const int diff = (int)nRank[p1[p]] - (int)nRank[p2[p]];
+    if (diff) return diff;
   }
-  return diff ? diff : len1 - len2;
+  return len1 - len2;
 }
 
 // CompareNeighListLexUpToMaxRank (ichisort.c).
 inline int compareNeighListLexUpToMaxRank(U16& pp1, U16& pp2, U16* nRankp, int maxRank) {
-  U16& nRank = *nRankp;
-  int len1 = pp1[0];
-  int len2 = pp2[0];
-  int diff = 0;
-  while (len1 > 0 && nRank[pp1[len1]] > maxRank) len1 -= 1;
-  while (len2 > 0 && nRank[pp2[len2]] > maxRank) len2 -= 1;
-  int len = std::min(len1, len2);
-  int p = 1;
-  while (len-- > 0 && !(diff = nRank[pp1[p]] - nRank[pp2[p]])) p += 1;
-  return diff ? diff : len1 - len2;
+  const uint16_t* nRank = nRankp->data();
+  const uint16_t* p1 = pp1.data();
+  const uint16_t* p2 = pp2.data();
+  int len1 = p1[0];
+  int len2 = p2[0];
+  while (len1 > 0 && nRank[p1[len1]] > maxRank) len1 -= 1;
+  while (len2 > 0 && nRank[p2[len2]] > maxRank) len2 -= 1;
+  const int len = len1 < len2 ? len1 : len2;
+  for (int p = 1; p <= len; p += 1) {
+    const int diff = (int)nRank[p1[p]] - (int)nRank[p2[p]];
+    if (diff) return diff;
+  }
+  return len1 - len2;
 }
 
 // CompNeighListRanks (ichisort.c).
@@ -519,23 +523,23 @@ inline int compAtomInvariants2Only(std::vector<Invariant>& inv, int a1, int a2) 
 
 // SetInitialRanks2 (ichican2.c).
 inline int setInitialRanks2(int numAtoms, std::vector<Invariant>& inv, U16* nNewRankp, U16* nAtomNumberp) {
-  U16& nNewRank = *nNewRankp;
-  U16& nAtomNumber = *nAtomNumberp;
-  for (int i = 0; i < numAtoms; i += 1) nAtomNumber[i] = i;
-  inchiQsort(nAtomNumber, 0, numAtoms, [&](int a, int b) {
+  uint16_t* nNewRank = nNewRankp->data();
+  uint16_t* nAtomNumber = nAtomNumberp->data();
+  for (int i = 0; i < numAtoms; i += 1) nAtomNumber[i] = (uint16_t)i;
+  std::sort(nAtomNumber, nAtomNumber + numAtoms, [&](uint16_t a, uint16_t b) {
     const int c = compAtomInvariants2Only(inv, a, b);
-    return c ? c : a - b;
+    return c ? c < 0 : a < b;
   });
   int nNumDiffRanks = 1;
   if (numAtoms > 0) {
     int nCurrentRank = numAtoms;
-    nNewRank[nAtomNumber[numAtoms - 1]] = nCurrentRank;
+    nNewRank[nAtomNumber[numAtoms - 1]] = (uint16_t)nCurrentRank;
     for (int i = numAtoms - 1; i > 0; i -= 1) {
       if (compAtomInvariants2Only(inv, nAtomNumber[i - 1], nAtomNumber[i])) {
         nNumDiffRanks += 1;
         nCurrentRank = i;
       }
-      nNewRank[nAtomNumber[i - 1]] = nCurrentRank;
+      nNewRank[nAtomNumber[i - 1]] = (uint16_t)nCurrentRank;
     }
   }
   return nNumDiffRanks;
@@ -543,47 +547,229 @@ inline int setInitialRanks2(int numAtoms, std::vector<Invariant>& inv, U16* nNew
 
 // SortNeighLists2 (ichimap2.c), FIX_STEREOCOUNT_ERR not defined.
 inline void sortNeighLists2(int numAtoms, U16* nRank, std::vector<U16>& neighList, U16* nAtomNumber) {
+  const uint16_t* rankPtr = nRank->data();
+  const uint16_t* atPtr = nAtomNumber->data();
   int nPrevRank = 0;
   for (int k = 0; k < numAtoms; k += 1) {
-    const int i = (*nAtomNumber)[k];
-    if (((*nRank)[i] != k + 1 || (*nRank)[i] == nPrevRank) && neighList[i][0] > 1) {
-      sortNeighListByRank(neighList[i], nRank);
+    const int i = atPtr[k];
+    const int ri = rankPtr[i];
+    if (ri != k + 1 || ri == nPrevRank) {
+      uint16_t* lp = neighList[i].data();
+      const int deg = lp[0];
+      if (deg == 2) {
+        const uint16_t a = lp[1], b = lp[2];
+        if (rankPtr[a] > rankPtr[b]) { lp[1] = b; lp[2] = a; }
+      } else if (deg > 2) {
+        sortNeighListByRank(neighList[i], nRank);
+      }
     }
-    nPrevRank = (*nRank)[i];
+    nPrevRank = ri;
   }
 }
 
 // SortNeighLists3 (ichimap2.c).
 inline void sortNeighLists3(int numAtoms, U16* nRank, std::vector<U16>& neighList, U16* nAtomNumber) {
+  const uint16_t* rankPtr = nRank->data();
+  const uint16_t* atPtr = nAtomNumber->data();
   int nPrevRank = 0;
   for (int k = 0; k < numAtoms; k += 1) {
-    const int i = (*nAtomNumber)[k];
-    if (((*nRank)[i] != k + 1 || (*nRank)[i] == nPrevRank) && neighList[i][0] > 1) {
-      sortNeighListByRank3(neighList[i], nRank);
+    const int i = atPtr[k];
+    const int ri = rankPtr[i];
+    if (ri != k + 1 || ri == nPrevRank) {
+      uint16_t* lp = neighList[i].data();
+      const int deg = lp[0];
+      if (deg == 2) {
+        const uint16_t a = lp[1], b = lp[2];
+        if (rankPtr[a] > rankPtr[b]) { lp[1] = b; lp[2] = a; }
+      } else if (deg > 2) {
+        sortNeighListByRank3(neighList[i], nRank);
+      }
     }
-    nPrevRank = (*nRank)[i];
+    nPrevRank = ri;
+  }
+}
+
+// Exact lexicographical uint64_t key for sorted neighbor lists of length <= 4 with positive 16-bit ranks.
+// Absent trailing slots are 0 (< any valid rank >= 1), preserving compareNeighListLex{,UpToMaxRank} order exactly.
+inline bool tryPackNeighKey4(const U16& list, const uint16_t* nRank, uint64_t& outKey) noexcept {
+  const uint16_t* lp = list.data();
+  const int len = lp[0];
+  if (len > 4) return false;
+  uint64_t k = 0;
+  for (int p = 0; p < len; ++p) {
+    const uint16_t r = nRank[lp[1 + p]];
+    if (r == 0) return false;
+    k |= (uint64_t)r << (48 - p * 16);
+  }
+  outKey = k;
+  return true;
+}
+
+inline bool tryPackNeighKey4MaxRank(const U16& list, const uint16_t* nRank, int maxRank, uint64_t& outKey) noexcept {
+  const uint16_t* lp = list.data();
+  int len = lp[0];
+  while (len > 0 && nRank[lp[len]] > maxRank) len -= 1;
+  if (len > 4) return false;
+  uint64_t k = 0;
+  for (int p = 0; p < len; ++p) {
+    const uint16_t r = nRank[lp[1 + p]];
+    if (r == 0) return false;
+    k |= (uint64_t)r << (48 - p * 16);
+  }
+  outKey = k;
+  return true;
+}
+
+struct NeighKeyItem {
+  uint64_t key;
+  uint16_t atom;
+  uint32_t pos;
+};
+
+// Stable sort & rank assignment for a packed degree<=4 tie group in setNewRanksFromNeighLists3/4.
+// Uses a WL frontier fast-partition when most atoms share maxKey, keeping interior atoms in-order.
+inline void refinePackedNeighGroup(NeighKeyItem* items, int grp, int i, int r2, bool sorted, bool allEqual,
+                                   uint64_t maxKey, int nMax, uint16_t* nAtomNumber, uint16_t* nNewRank,
+                                   int& nNumDiffRanks, int& nNumNewRanks) {
+  if (allEqual) {
+    const uint16_t rVal = (uint16_t)r2;
+    for (int t = 0; t < grp; ++t) nNewRank[items[t].atom] = rVal;
+    nNumDiffRanks += 1;
+    return;
+  }
+  if (!sorted) {
+    const int nSmall = grp - nMax;
+    if (nSmall > 0 && nSmall * 4 <= grp) {
+      NeighKeyItem smallStack[64];
+      std::vector<NeighKeyItem> smallHeap;
+      NeighKeyItem* small = smallStack;
+      if (nSmall > 64) { smallHeap.resize((size_t)nSmall); small = smallHeap.data(); }
+      int si = 0, outMax = i + nSmall;
+      for (int t = 0; t < grp; ++t) {
+        if (items[t].key < maxKey) small[si++] = items[t];
+        else nAtomNumber[outMax++] = items[t].atom;
+      }
+      if (nSmall <= 24) {
+        for (int a = 1; a < nSmall; ++a) {
+          const NeighKeyItem tmp = small[a];
+          int b = a;
+          while (b > 0 && small[b - 1].key > tmp.key) { small[b] = small[b - 1]; --b; }
+          small[b] = tmp;
+        }
+      } else {
+        std::sort(small, small + nSmall, [](const NeighKeyItem& x, const NeighKeyItem& y) {
+          return x.key != y.key ? x.key < y.key : x.pos < y.pos;
+        });
+      }
+      for (int t = 0; t < nSmall; ++t) nAtomNumber[i + t] = small[t].atom;
+      const uint16_t maxRankVal = (uint16_t)r2;
+      for (int t = nSmall; t < grp; ++t) nNewRank[nAtomNumber[i + t]] = maxRankVal;
+      nNumDiffRanks += 1;
+      int curR = i + nSmall;
+      nNumNewRanks += 1;
+      nNumDiffRanks += 1;
+      nNewRank[small[nSmall - 1].atom] = (uint16_t)curR;
+      for (int t = nSmall - 2; t >= 0; --t) {
+        if (small[t].key != small[t + 1].key) {
+          curR = i + t + 1;
+          nNumDiffRanks += 1;
+          nNumNewRanks += 1;
+        }
+        nNewRank[small[t].atom] = (uint16_t)curR;
+      }
+      return;
+    }
+    if (grp <= 24) {
+      for (int a = 1; a < grp; ++a) {
+        const NeighKeyItem tmp = items[a];
+        int b = a;
+        while (b > 0 && items[b - 1].key > tmp.key) { items[b] = items[b - 1]; --b; }
+        items[b] = tmp;
+      }
+    } else {
+      std::sort(items, items + grp, [](const NeighKeyItem& x, const NeighKeyItem& y) {
+        return x.key != y.key ? x.key < y.key : x.pos < y.pos;
+      });
+    }
+    for (int t = 0; t < grp; ++t) nAtomNumber[i + t] = items[t].atom;
+  }
+  int t = grp - 1;
+  nNewRank[items[t].atom] = (uint16_t)r2;
+  nNumDiffRanks += 1;
+  while (t > 0) {
+    if (items[t - 1].key != items[t].key) {
+      r2 = i + t;
+      nNumDiffRanks += 1;
+      nNumNewRanks += 1;
+    }
+    t -= 1;
+    nNewRank[items[t].atom] = (uint16_t)r2;
   }
 }
 
 // SetNewRanksFromNeighLists (ichimap2.c), with tsort and CompNeighListRanksOrd as DifferentiateRanks2 calls it.
 inline int setNewRanksFromNeighLists(int numAtoms, std::vector<U16>& neighList, U16* nRank, U16* nNewRankp,
                                      U16* nAtomNumberp) {
-  U16& nNewRank = *nNewRankp;
-  U16& nAtomNumber = *nAtomNumberp;
-  insertionsSort(nAtomNumber, 0, numAtoms, [&](int a, int b) {
-    const int c = compNeighListRanks(a, b, nRank, neighList);
-    return c ? c : a - b;
-  });
+  const uint16_t* rankPtr = nRank->data();
+  uint16_t* nNewRank = nNewRankp->data();
+  uint16_t* nAtomNumber = nAtomNumberp->data();
+  if (numAtoms > 32) {
+    struct FullKeyItem { uint64_t neigh; uint16_t self, atom; };
+    FullKeyItem stackBuf[256];
+    std::vector<FullKeyItem> heapBuf;
+    FullKeyItem* items = stackBuf;
+    if (numAtoms > 256) {
+      heapBuf.resize((size_t)numAtoms);
+      items = heapBuf.data();
+    }
+    bool packOk = true;
+    for (int t = 0; t < numAtoms; ++t) {
+      const uint16_t a = nAtomNumber[t];
+      uint64_t nk = 0;
+      if (!tryPackNeighKey4(neighList[a], rankPtr, nk)) { packOk = false; break; }
+      items[t] = {nk, rankPtr[a], a};
+    }
+    if (packOk) {
+      std::sort(items, items + numAtoms, [](const FullKeyItem& x, const FullKeyItem& y) {
+        if (x.self != y.self) return x.self < y.self;
+        if (x.neigh != y.neigh) return x.neigh < y.neigh;
+        return x.atom < y.atom;
+      });
+      for (int t = 0; t < numAtoms; ++t) nAtomNumber[t] = items[t].atom;
+      int nNumDiffRanks = 1;
+      int nCurrentRank = numAtoms;
+      nNewRank[items[numAtoms - 1].atom] = (uint16_t)nCurrentRank;
+      for (int i = numAtoms - 1; i > 0; i -= 1) {
+        if (items[i - 1].self != items[i].self || items[i - 1].neigh != items[i].neigh) {
+          nNumDiffRanks += 1;
+          nCurrentRank = i;
+        }
+        nNewRank[items[i - 1].atom] = (uint16_t)nCurrentRank;
+      }
+      return nNumDiffRanks;
+    }
+  }
+  if (numAtoms <= 32) {
+    insertionsSort(*nAtomNumberp, 0, numAtoms, [&](int a, int b) {
+      const int c = compNeighListRanks(a, b, nRank, neighList);
+      return c ? c : a - b;
+    });
+  } else {
+    std::sort(nAtomNumber, nAtomNumber + numAtoms, [&](uint16_t a, uint16_t b) {
+      const int c = compNeighListRanks(a, b, nRank, neighList);
+      return c ? c < 0 : a < b;
+    });
+  }
   int nNumDiffRanks = 1;
   if (numAtoms > 0) {
     int nCurrentRank = numAtoms;
-    nNewRank[nAtomNumber[numAtoms - 1]] = nCurrentRank;
+    nNewRank[nAtomNumber[numAtoms - 1]] = (uint16_t)nCurrentRank;
     for (int i = numAtoms - 1; i > 0; i -= 1) {
       if (compNeighListRanks(nAtomNumber[i - 1], nAtomNumber[i], nRank, neighList)) {
         nNumDiffRanks += 1;
         nCurrentRank = i;
       }
-      nNewRank[nAtomNumber[i - 1]] = nCurrentRank;
+      nNewRank[nAtomNumber[i - 1]] = (uint16_t)nCurrentRank;
     }
   }
   return nNumDiffRanks;
@@ -592,26 +778,59 @@ inline int setNewRanksFromNeighLists(int numAtoms, std::vector<U16>& neighList, 
 // SetNewRanksFromNeighLists3 (ichimap2.c).
 inline int setNewRanksFromNeighLists3(int numAtoms, std::vector<U16>& neighList, U16* nRankp, U16* nNewRankp,
                                       U16* nAtomNumberp) {
-  U16& nRank = *nRankp;
-  U16& nNewRank = *nNewRankp;
-  U16& nAtomNumber = *nAtomNumberp;
+  const uint16_t* nRank = nRankp->data();
+  uint16_t* nNewRank = nNewRankp->data();
+  uint16_t* nAtomNumber = nAtomNumberp->data();
   int nNumDiffRanks = 0;
   int nNumNewRanks = 0;
-  if (numAtoms > 0) std::fill(nNewRank.begin(), nNewRank.begin() + numAtoms, 0);
+  if (numAtoms > 0) std::memset(nNewRank, 0, (size_t)numAtoms * sizeof(uint16_t));
+  NeighKeyItem stackBuf[512];
+  std::vector<NeighKeyItem> heapBuf;
   auto comp = [&](int a, int b) { return compareNeighListLex(neighList[a], neighList[b], nRankp); };
   for (int i = 0, r1 = 1; i < numAtoms; r1 += 1) {
     int j = nAtomNumber[i];
     int r2 = nRank[j];
     if (r1 == r2) {
-      nNewRank[j] = r2;
+      nNewRank[j] = (uint16_t)r2;
       nNumDiffRanks += 1;
       i += 1;
       continue;
     }
     r1 = r2;
-    insertionsSortAtNumbers(nAtomNumber, i, r2 - i, comp);
+    const int grp = r2 - i;
+    NeighKeyItem* items = stackBuf;
+    if (grp > 512) {
+      if ((int)heapBuf.size() < grp) heapBuf.resize((size_t)grp);
+      items = heapBuf.data();
+    }
+    bool packOk = true, sorted = true, allEqual = true;
+    uint64_t prevKey = 0, maxKey = 0;
+    int nMax = 0;
+    for (int t = 0; t < grp; ++t) {
+      const uint16_t a = nAtomNumber[i + t];
+      uint64_t k = 0;
+      if (!tryPackNeighKey4(neighList[a], nRank, k)) { packOk = false; break; }
+      if (t == 0) {
+        maxKey = k;
+        nMax = 1;
+      } else {
+        if (k < prevKey) sorted = false;
+        if (k != prevKey) allEqual = false;
+        if (k > maxKey) { maxKey = k; nMax = 1; }
+        else if (k == maxKey) ++nMax;
+      }
+      prevKey = k;
+      items[t] = {k, a, (uint32_t)t};
+    }
+    if (packOk) {
+      refinePackedNeighGroup(items, grp, i, r2, sorted, allEqual, maxKey, nMax,
+                             nAtomNumber, nNewRank, nNumDiffRanks, nNumNewRanks);
+      i = r1;
+      continue;
+    }
+    insertionsSortAtNumbers(*nAtomNumberp, i, grp, comp);
     j = r2 - 1;
-    nNewRank[nAtomNumber[j]] = r2;
+    nNewRank[nAtomNumber[j]] = (uint16_t)r2;
     nNumDiffRanks += 1;
     while (j > i) {
       if (compareNeighListLex(neighList[nAtomNumber[j - 1]], neighList[nAtomNumber[j]], nRankp)) {
@@ -620,7 +839,7 @@ inline int setNewRanksFromNeighLists3(int numAtoms, std::vector<U16>& neighList,
         nNumNewRanks += 1;
       }
       j -= 1;
-      nNewRank[nAtomNumber[j]] = r2;
+      nNewRank[nAtomNumber[j]] = (uint16_t)r2;
     }
     i = r1;
   }
@@ -630,12 +849,14 @@ inline int setNewRanksFromNeighLists3(int numAtoms, std::vector<U16>& neighList,
 // SetNewRanksFromNeighLists4 (ichimap2.c): neighbours ranked above maxRank are ignored.
 inline int setNewRanksFromNeighLists4(int numAtoms, std::vector<U16>& neighList, U16* nRankp, U16* nNewRankp,
                                       U16* nAtomNumberp, int maxRank) {
-  U16& nRank = *nRankp;
-  U16& nNewRank = *nNewRankp;
-  U16& nAtomNumber = *nAtomNumberp;
+  const uint16_t* nRank = nRankp->data();
+  uint16_t* nNewRank = nNewRankp->data();
+  uint16_t* nAtomNumber = nAtomNumberp->data();
   int nNumDiffRanks = 0;
   int nNumNewRanks = 0;
-  if (numAtoms > 0) std::fill(nNewRank.begin(), nNewRank.begin() + numAtoms, 0);
+  if (numAtoms > 0) std::memset(nNewRank, 0, (size_t)numAtoms * sizeof(uint16_t));
+  NeighKeyItem stackBuf[512];
+  std::vector<NeighKeyItem> heapBuf;
   auto comp = [&](int a, int b) {
     return compareNeighListLexUpToMaxRank(neighList[a], neighList[b], nRankp, maxRank);
   };
@@ -643,15 +864,46 @@ inline int setNewRanksFromNeighLists4(int numAtoms, std::vector<U16>& neighList,
     int j = nAtomNumber[i];
     int r2 = nRank[j];
     if (r1 == r2) {
-      nNewRank[j] = r2;
+      nNewRank[j] = (uint16_t)r2;
       nNumDiffRanks += 1;
       i += 1;
       continue;
     }
     r1 = r2;
-    insertionsSortAtNumbers(nAtomNumber, i, r2 - i, comp);
+    const int grp = r2 - i;
+    NeighKeyItem* items = stackBuf;
+    if (grp > 512) {
+      if ((int)heapBuf.size() < grp) heapBuf.resize((size_t)grp);
+      items = heapBuf.data();
+    }
+    bool packOk = true, sorted = true, allEqual = true;
+    uint64_t prevKey = 0, maxKey = 0;
+    int nMax = 0;
+    for (int t = 0; t < grp; ++t) {
+      const uint16_t a = nAtomNumber[i + t];
+      uint64_t k = 0;
+      if (!tryPackNeighKey4MaxRank(neighList[a], nRank, maxRank, k)) { packOk = false; break; }
+      if (t == 0) {
+        maxKey = k;
+        nMax = 1;
+      } else {
+        if (k < prevKey) sorted = false;
+        if (k != prevKey) allEqual = false;
+        if (k > maxKey) { maxKey = k; nMax = 1; }
+        else if (k == maxKey) ++nMax;
+      }
+      prevKey = k;
+      items[t] = {k, a, (uint32_t)t};
+    }
+    if (packOk) {
+      refinePackedNeighGroup(items, grp, i, r2, sorted, allEqual, maxKey, nMax,
+                             nAtomNumber, nNewRank, nNumDiffRanks, nNumNewRanks);
+      i = r1;
+      continue;
+    }
+    insertionsSortAtNumbers(*nAtomNumberp, i, grp, comp);
     j = r2 - 1;
-    nNewRank[nAtomNumber[j]] = r2;
+    nNewRank[nAtomNumber[j]] = (uint16_t)r2;
     nNumDiffRanks += 1;
     while (j > i) {
       if (compareNeighListLexUpToMaxRank(neighList[nAtomNumber[j - 1]], neighList[nAtomNumber[j]], nRankp,
@@ -661,7 +913,7 @@ inline int setNewRanksFromNeighLists4(int numAtoms, std::vector<U16>& neighList,
         nNumNewRanks += 1;
       }
       j -= 1;
-      nNewRank[nAtomNumber[j]] = r2;
+      nNewRank[nAtomNumber[j]] = (uint16_t)r2;
     }
     i = r1;
   }
@@ -669,9 +921,7 @@ inline int setNewRanksFromNeighLists4(int numAtoms, std::vector<U16>& neighList,
 }
 
 inline bool sameRanks(U16* a, U16* b, int n) {
-  for (int i = 0; i < n; i += 1)
-    if ((*a)[i] != (*b)[i]) return false;
-  return true;
+  return n <= 0 || std::memcmp(a->data(), b->data(), (size_t)n * sizeof(uint16_t)) == 0;
 }
 
 // DifferentiateRanks2 (ichimap2.c), bUseAltSort = 0. The library swaps its two rank pointers each round; the loop
@@ -798,13 +1048,12 @@ inline int fixCanonEquivalenceInfo(int numAtTg, U16* nSymmRank, U16* nCurrRank, 
 struct Partition {
   U16* Rank = nullptr;
   U16* AtNumber = nullptr;
-  std::unique_ptr<U16> ownRank, ownAtNumber;
+  U16 ownRank, ownAtNumber;
   Partition() = default;
   Partition(U16* r, U16* a) : Rank(r), AtNumber(a) {}
-  explicit Partition(int n)
-      : ownRank(std::make_unique<U16>(n, 0)), ownAtNumber(std::make_unique<U16>(n, 0)) {
-    Rank = ownRank.get();
-    AtNumber = ownAtNumber.get();
+  explicit Partition(int n) : ownRank(n, 0), ownAtNumber(n, 0) {
+    Rank = &ownRank;
+    AtNumber = &ownAtNumber;
   }
 };
 struct Pi {
@@ -919,7 +1168,7 @@ inline int cellGetNumberOfNodes(Partition& p, Cell& cell) {
 // A NodeSet (bit sets 1..L) as lazily allocated byte arrays; set l is sets.bits[l-1].
 struct NodeSets {
   int n = 0;
-  std::vector<std::unique_ptr<U8>> bits;
+  std::deque<U8> bits;
 };
 inline NodeSets newNodeSets(int n) {
   NodeSets s;
@@ -928,8 +1177,9 @@ inline NodeSets newNodeSets(int n) {
 }
 inline U8& nodeSet(NodeSets& sets, int l) {
   if ((int)sets.bits.size() < l) sets.bits.resize(l);
-  if (!sets.bits[l - 1]) sets.bits[l - 1] = std::make_unique<U8>(sets.n, 0);
-  return *sets.bits[l - 1];
+  U8& b = sets.bits[l - 1];
+  if ((int)b.size() < sets.n) b.assign(sets.n, 0);
+  return b;
 }
 
 // CellIntersectWithSet: mark every vertex of the cell that is not in set l.
@@ -1111,8 +1361,9 @@ inline void ctPartClear(CTable& ct, int k) {
 // CtPartFill (ichican2.c): the part of the CT that partition p fixes, at level k.
 inline void ctPartFill(std::vector<U16>& G, CanonData& pCD, Partition& p, CTable& ct, int k, int n, int nTg,
                        int nMax) {
-  U16& Rank = *p.Rank;
-  U16& AtNumber = *p.AtNumber;
+  const uint16_t* rankPtr = p.Rank->data();
+  const uint16_t* atPtr = p.AtNumber->data();
+  uint16_t* ctPtr = ct.Ctbl.data();
   k -= 1;
   int startCtbl;
   int startAtOrd;
@@ -1125,23 +1376,24 @@ inline void ctPartFill(std::vector<U16>& G, CanonData& pCD, Partition& p, CTable
   }
   if (startAtOrd < 0) return;
   if (!(startAtOrd < nMax)) return;
-  int r = MASK & Rank[AtNumber[startAtOrd]];
+  int r = MASK & rankPtr[atPtr[startAtOrd]];
   int i;
   int m;
-  for (i = startAtOrd; i < nTg && r == (MASK & Rank[m = AtNumber[i]]); i += 1, r = (r + 1) & 0xffff) {
-    ct.Ctbl[startCtbl++] = r;
+  for (i = startAtOrd; i < nTg && r == (MASK & rankPtr[m = atPtr[i]]); i += 1, r = (r + 1) & 0xffff) {
+    ctPtr[startCtbl++] = (uint16_t)r;
     U16& list = G[m];
     sortNeighListBelow(list, p.Rank, r);
-    const int nn = list[0];
+    const uint16_t* lp = list.data();
+    const int nn = lp[0];
     int rj;
-    for (int j = 1; j <= nn && (rj = MASK & Rank[list[j]]) < r; j += 1) ct.Ctbl[startCtbl++] = rj;
+    for (int j = 1; j <= nn && (rj = MASK & rankPtr[lp[j]]) < r; j += 1) ctPtr[startCtbl++] = (uint16_t)rj;
   }
   if (pCD.NumH && ct.hasNumH) {
     int nn = std::min(n, i);
     int j;
-    for (j = startAtOrd; j < nn; j += 1) ct.NumH[j] = (*pCD.NumH)[AtNumber[j]];
+    for (j = startAtOrd; j < nn; j += 1) ct.NumH[j] = (*pCD.NumH)[atPtr[j]];
     for (; j < i; j += 1) {
-      int dataPos = n + T_NUM_NO_ISOTOPIC * (AtNumber[j] - n);
+      int dataPos = n + T_NUM_NO_ISOTOPIC * (atPtr[j] - n);
       for (m = 0; m < T_NUM_NO_ISOTOPIC; m += 1) ct.NumH[nn++] = (*pCD.NumH)[dataPos++];
     }
     ct.lenNumH = nn;
@@ -3237,7 +3489,13 @@ inline int differentiateRanks2Alt(int numAtoms, std::vector<U16>& neighList, int
                                   U16* prevRank, U16* nAtomNumber) {
   U16* pnCurr = currRank;
   U16* pnPrev = prevRank;
-  insertionsSort(*nAtomNumber, 0, numAtoms, [&](int a, int b) { return (int)(*pnCurr)[a] - (int)(*pnCurr)[b]; });
+  const uint16_t* currPtr = pnCurr->data();
+  if (numAtoms <= 64) {
+    insertionsSort(*nAtomNumber, 0, numAtoms, [&](int a, int b) { return (int)currPtr[a] - (int)currPtr[b]; });
+  } else {
+    uint16_t* atp = nAtomNumber->data();
+    std::stable_sort(atp, atp + numAtoms, [currPtr](uint16_t a, uint16_t b) { return currPtr[a] < currPtr[b]; });
+  }
   do {
     U16* t = pnCurr;
     pnCurr = pnPrev;
@@ -3253,7 +3511,13 @@ inline int differentiateRanksBasic(int numAtoms, std::vector<U16>& neighList, in
                                    U16* prevRank, U16* nAtomNumber) {
   U16* pnCurr = currRank;
   U16* pnPrev = prevRank;
-  insertionsSort(*nAtomNumber, 0, numAtoms, [&](int a, int b) { return (int)(*pnCurr)[a] - (int)(*pnCurr)[b]; });
+  const uint16_t* currPtr = pnCurr->data();
+  if (numAtoms <= 64) {
+    insertionsSort(*nAtomNumber, 0, numAtoms, [&](int a, int b) { return (int)currPtr[a] - (int)currPtr[b]; });
+  } else {
+    uint16_t* atp = nAtomNumber->data();
+    std::stable_sort(atp, atp + numAtoms, [currPtr](uint16_t a, uint16_t b) { return currPtr[a] < currPtr[b]; });
+  }
   int nNumPrevRanks;
   do {
     nNumPrevRanks = nNumCurrRanks;
@@ -3263,9 +3527,15 @@ inline int differentiateRanksBasic(int numAtoms, std::vector<U16>& neighList, in
     sortNeighLists2(numAtoms, pnPrev, neighList, nAtomNumber);
     // SetNewRanksFromNeighLists with tsort and CompNeighListRanks (no index tie-break)
     U16* nRank = pnPrev;
-    U16& nNewRank = *pnCurr;
-    U16& atn = *nAtomNumber;
-    insertionsSort(atn, 0, numAtoms, [&](int a, int b) { return compNeighListRanks(a, b, nRank, neighList); });
+    uint16_t* nNewRank = pnCurr->data();
+    uint16_t* atn = nAtomNumber->data();
+    if (numAtoms <= 64) {
+      insertionsSort(*nAtomNumber, 0, numAtoms, [&](int a, int b) { return compNeighListRanks(a, b, nRank, neighList); });
+    } else {
+      std::stable_sort(atn, atn + numAtoms, [&](uint16_t a, uint16_t b) {
+        return compNeighListRanks(a, b, nRank, neighList) < 0;
+      });
+    }
     nNumCurrRanks = 1;
     if (numAtoms > 0) {
       int nCurrentRank = numAtoms;
@@ -3586,35 +3856,45 @@ inline int mightChangeOtherAtomParity(SpAtoms& at, int numAtoms, int atNo, U16* 
 
 /** insertions_sort_NeighListBySymmAndCanonRank: descending by symm rank, then canonical rank. */
 inline void sortNeighListBySymmAndCanonRank(U16& list, U16* nSymmRank, U16* nCanonRank) {
-  const int num = list[0];
-  for (int k = 1, pk = 1; k < num; k += 1, pk += 1) {
-    int i = pk;
-    int j = pk + 1;
-    for (;;) {
-      if (!(j > 1)) break;
-      const int diff = (int)(*nSymmRank)[list[i]] - (int)(*nSymmRank)[list[j]];
-      if (!(diff < 0 || (!diff && (*nCanonRank)[list[i]] < (*nCanonRank)[list[j]]))) break;
-      const uint16_t t = list[i];
-      list[i] = list[j];
-      list[j] = t;
-      j = i;
-      i -= 1;
+  const uint16_t* sr = nSymmRank->data();
+  const uint16_t* cr = nCanonRank->data();
+  uint16_t* lp = list.data();
+  const int num = lp[0];
+  for (int k = 1; k < num; k += 1) {
+    int j = k + 1;
+    const uint16_t tmp = lp[j];
+    const uint16_t srt = sr[tmp];
+    const uint16_t crt = cr[tmp];
+    while (j > 1) {
+      const uint16_t prev = lp[j - 1];
+      const int diff = (int)sr[prev] - (int)srt;
+      if (!(diff < 0 || (!diff && cr[prev] < crt))) break;
+      lp[j] = prev;
+      j -= 1;
     }
+    lp[j] = tmp;
   }
 }
 inline void sortNeighListsBySymmAndCanonRank(int numAtoms, std::vector<U16>& nl, U16* nSymmRank, U16* nCanonRank) {
   for (int i = 0; i < numAtoms; i += 1) sortNeighListBySymmAndCanonRank(nl[i], nSymmRank, nCanonRank);
 }
 
+inline void fillNeighListFromAt(std::vector<U16>& out, SpAtoms& at, int numAtoms) {
+  if ((int)out.size() != numAtoms) out.resize(numAtoms);
+  for (int i = 0; i < numAtoms; i += 1) {
+    const int val = at[i].valence;
+    U16& list = out[i];
+    if ((int)list.size() != 1 + val) list.resize(1 + val);
+    uint16_t* lp = list.data();
+    lp[0] = (uint16_t)val;
+    for (int j = 0; j < val; j += 1) lp[1 + j] = (uint16_t)at[i].neighbor[j];
+  }
+}
+
 /** CreateNeighList(num_atoms, num_atoms, sp_ATOM at, 0, NULL). */
 inline std::vector<U16> neighListFromAt(SpAtoms& at, int numAtoms) {
   std::vector<U16> out;
-  for (int i = 0; i < numAtoms; i += 1) {
-    U16 list(1 + at[i].valence);
-    list[0] = at[i].valence;
-    for (int j = 0; j < at[i].valence; j += 1) list[1 + j] = at[i].neighbor[j];
-    out.push_back(list);
-  }
+  fillNeighListFromAt(out, at, numAtoms);
   return out;
 }
 
@@ -3644,10 +3924,19 @@ inline int breakNeighborsTie(SpAtoms& at, int numAtoms, int numAtTg, int ib, int
   U16& r2a = *r2p;
   U16& a2a = *a2p;
   std::copy(nSymmRank->begin(), nSymmRank->begin() + numAtTg, r1a.begin());
-  insertionsSort(a1a, 0, numAtTg, [&](int a, int b) {
-    const int d = (int)r1a[a] - (int)r1a[b];
-    return d ? d : a - b;
-  });
+  if (numAtTg <= 16) {
+    insertionsSort(a1a, 0, numAtTg, [&](int a, int b) {
+      const int d = (int)r1a[a] - (int)r1a[b];
+      return d ? d : a - b;
+    });
+  } else {
+    const uint16_t* r1pRaw = r1a.data();
+    uint16_t* a1pRaw = a1a.data();
+    std::sort(a1pRaw, a1pRaw + numAtTg, [r1pRaw](uint16_t a, uint16_t b) {
+      const uint16_t ra = r1pRaw[a], rb = r1pRaw[b];
+      return ra != rb ? ra < rb : a < b;
+    });
+  }
   int nNumDiffRanks = sortedEquInfoToRanks(r1p, r1p, a1p, numAtTg).nNumDiffRanks;
   int numOtherNeigh = 0;
   if (at[ia].valence <= MAX_NUM_STEREO_ATOM_NEIGH && mode) {
@@ -4103,7 +4392,18 @@ struct NonStereoWork {
   U16 nAtomNumberCanon1, nAtomNumberCanon2;
   std::vector<U16> nl, nl1, nl2;
   U16 nVisited1, nVisited2;
+  bool ringNlReady = false;
 };
+
+inline void ensureNonStereoRingNl(NonStereoWork& w, SpAtoms& at, int numAtoms, U16* nSymmRank, U16* nCanonRank) {
+  if (!w.ringNlReady) {
+    fillNeighListFromAt(w.nl1, at, numAtoms);
+    fillNeighListFromAt(w.nl2, at, numAtoms);
+    sortNeighListsBySymmAndCanonRank(numAtoms, w.nl1, nSymmRank, nCanonRank);
+    sortNeighListsBySymmAndCanonRank(numAtoms, w.nl2, nSymmRank, nCanonRank);
+    w.ringNlReady = true;
+  }
+}
 
 /** RemoveCalculatedNonStereoBondParities (ichimap2.c). w = the work arrays of AllocateForNonStereoRemoval. */
 inline int removeCalculatedNonStereoBondParities(SpAtoms& at, int numAtoms, int numAtTg, RankStack& stk1, int o1,
@@ -4146,6 +4446,7 @@ inline int removeCalculatedNonStereoBondParities(SpAtoms& at, int numAtoms, int 
           nSymmRank2 = nSymmRank;
         } else {
           if (!bRingNeigh) continue;
+          ensureNonStereoRingNl(w, at, numAtoms, nSymmRank, nCanonRank);
           const int bSymmNeigh = breakNeighborsTie(at, numAtoms, numAtTg, opposite, i1, neigh, 0, 1, 0, stk1, o1,
                                                    stk2, o2, nTempRank, neighList, nSymmRank, nCanonRank, w.nl1, w.nl2);
           if (bSymmNeigh <= 0) {
@@ -4261,6 +4562,7 @@ inline int removeCalculatedNonStereoCenterParities(SpAtoms& at, int numAtoms, in
               nSymmRank2 = nSymmRank;
             } else {
               if (!bRingNeigh) continue;
+              ensureNonStereoRingNl(w, at, numAtoms, nSymmRank, nCanonRank);
               const int bSymmNeigh =
                   breakNeighborsTie(at, numAtoms, numAtTg, MAX_ATOMS + 1, i, neigh, j, k, mode, stk1, o1, stk2, o2,
                                     nTempRank, neighList, nSymmRank, nCanonRank, w.nl1, w.nl2);
@@ -4346,18 +4648,17 @@ inline int removeCalculatedNonStereoCenterParities(SpAtoms& at, int numAtoms, in
 /** RemoveCalculatedNonStereo (ichimap2.c). */
 inline int removeCalculatedNonStereo(SpAtoms& at, int numAtoms, int numAtTg, RankStack& stk1, int o1, RankStack& stk2,
                                      int o2, U16* nTempRank, std::vector<U16>& neighList, U16* nSymmRank,
-                                     U16* nCanonRank, U16* nAtomNumberCanon, CanonStat& pCS, int vABParityUnknown) {
-  NonStereoWork w;
-  w.nAtomNumberCanon1 = U16(numAtoms);
-  w.nAtomNumberCanon2 = U16(numAtoms);
-  w.nl = neighListFromAt(at, numAtoms);
-  w.nl1 = neighListFromAt(at, numAtoms);
-  w.nl2 = neighListFromAt(at, numAtoms);
-  w.nVisited1 = U16(numAtoms);
-  w.nVisited2 = U16(numAtoms);
+                                     U16* nCanonRank, U16* nAtomNumberCanon, CanonStat& pCS, int vABParityUnknown,
+                                     NonStereoWork* work = nullptr) {
+  NonStereoWork localW;
+  NonStereoWork& w = work ? *work : localW;
+  if ((int)w.nAtomNumberCanon1.size() != numAtoms) w.nAtomNumberCanon1.resize(numAtoms);
+  if ((int)w.nAtomNumberCanon2.size() != numAtoms) w.nAtomNumberCanon2.resize(numAtoms);
+  if ((int)w.nVisited1.size() != numAtoms) w.nVisited1.resize(numAtoms);
+  if ((int)w.nVisited2.size() != numAtoms) w.nVisited2.resize(numAtoms);
+  fillNeighListFromAt(w.nl, at, numAtoms);
   sortNeighListsBySymmAndCanonRank(numAtoms, w.nl, nSymmRank, nCanonRank);
-  sortNeighListsBySymmAndCanonRank(numAtoms, w.nl1, nSymmRank, nCanonRank);
-  sortNeighListsBySymmAndCanonRank(numAtoms, w.nl2, nSymmRank, nCanonRank);
+  w.ringNlReady = false;
   int nTotRemoved = 0;
   int ret = 0;
   int ret1 = 0;
@@ -5779,7 +6080,8 @@ inline int mapStereoAtoms4(const MapCtx& X, RankStack& s1, int o1, RankStack& s2
       nTotSuccess = 1;
       pCS.bFirstCT = 0;
       int i1 = removeCalculatedNonStereo(at, numAtoms, numAtTg, s1, o1 + 2, s2, o2 + 2, X.nTempRank, neighList,
-                                         X.nSymmRank, X.nCanonRankTo, &pCS.nPrevAtomNumber, pCS, X.vABParityUnknown);
+                                         X.nSymmRank, X.nCanonRankTo, &pCS.nPrevAtomNumber, pCS, X.vABParityUnknown,
+                                         X.nsWork);
       if (returnedError(i1)) return i1;
       if (i1 < 0) i1 = -(1 + i1);
       if (i1 > 0) return 4;
@@ -5896,16 +6198,17 @@ inline void markRingSystems(InpAtoms& at) {
 inline int isBondInNmaxMembRing(InpAtoms& at, int atNo, int neighOrd, int nMaxRingSize) {
   if (nMaxRingSize < 3) return 0;
   const int n = (int)at.size();
-  int levelStack[256];
+  uint16_t levelStack[256];
   int8_t srcStack[256];
   int qStack[256];
-  std::vector<int> levelHeap, qHeap;
+  U16 levelHeap;
+  std::vector<int> qHeap;
   I8 srcHeap;
-  int* nAtomLevel = levelStack;
+  uint16_t* nAtomLevel = levelStack;
   int8_t* cSource = srcStack;
   int* q = qStack;
   if (n <= 256) {
-    std::memset(levelStack, 0, (size_t)n * sizeof(int));
+    std::memset(levelStack, 0, (size_t)n * sizeof(uint16_t));
     std::memset(srcStack, 0, (size_t)n);
   } else {
     levelHeap.assign(n, 0);
@@ -6901,8 +7204,10 @@ inline void stereoNumbering(const Comp& comp, ConstNumbering& c, Numbering& resu
   zeroStacks();
   pCS.bKeepSymmRank = 0;
   pCS.bFirstCT = 1;
+  NonStereoWork nsWork;
   MapCtx X = mapCtx(at, numAtoms, numAtTg, numMax, nCanonRankFrom, nAtomNumberCanonFrom, &nCanonRankStereo,
                     &nSymmRank, &nTempRank, &nSymmStereo, *c.neighList, pCS, &curTree, vAB);
+  X.nsWork = &nsWork;
   ret = mapStereoBonds4(X, 0, stk1, 0, stk2, 0, nNumCurrRanks, 0);
   if (returnedError(ret) || !ret) throw std::runtime_error("inchi-canon: map_stereo_bonds4 " + std::to_string(ret));
   const int lenDble = pCS.nLenLinearCTStereoDble;
