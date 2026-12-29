@@ -583,6 +583,7 @@ inline void flushMultimerProfNzAvx2(const float* pr24, uint8_t cc, double lenD, 
   }
 }
 
+// Writes 24 floats (indices 0..23); dst25[23] is o49[48] (deletionMean), which is overwritten below.
 __attribute__((target("avx2")))
 inline void writeMultimerProfAvx2(const float* pr, uint8_t cc, double lenD, double denom, float* dst25) noexcept {
   const __m256d vLen = _mm256_set1_pd(lenD);
@@ -1162,9 +1163,8 @@ inline void flushProf16Neon(const uint16_t* pr32, const float* divLut, size_t lu
 }
 
 inline void flushMultimerProfNzNeon(const float* pr24, uint8_t cc, double lenD, double denom, float* dst25) noexcept {
-  const uint32_t* u = reinterpret_cast<const uint32_t*>(pr24);
   for (int g = 0; g < 20; g += 4) {
-    if ((u[g] | u[g + 1] | u[g + 2] | u[g + 3]) == 0u) continue;
+    if (vmaxvq_u32(vreinterpretq_u32_f32(vld1q_f32(pr24 + g))) == 0u) continue;
     for (int j = 0; j < 4; ++j) {
       const int code = g + j;
       if (pr24[code] != 0.0f) dst25[code] = (float)((lenD * (double)pr24[code]) / denom);
@@ -1176,6 +1176,7 @@ inline void flushMultimerProfNzNeon(const float* pr24, uint8_t cc, double lenD, 
   dst25[cc] = (float)((lenD * (double)pr24[cc] + 1.0) / denom);
 }
 
+// Writes 24 floats (indices 0..23); dst25[23] is o49[48] (deletionMean), which is overwritten below.
 inline void writeMultimerProfNeon(const float* pr, uint8_t cc, double lenD, double denom, float* dst25) noexcept {
   const float64x2_t vLen = vdupq_n_f64(lenD);
   const float64x2_t vDen = vdupq_n_f64(denom);
@@ -1869,66 +1870,10 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
   // Pre-allocate all passes' output buffers: for RawOut, calloc provides OS demand-zeroed pages
   // for large sparse/zero-default tensors (msaFeat, extraHasDeletion, extraDeletionValue) with
   // zero CPU zero-fill instructions, and extraMsa is allocated uninitialized for direct int32 fill.
-  struct AllocTask { size_t k; int kind; size_t n; float val; bool zeroExtra; };
-  std::vector<AllocTask> allocTasks;
-  allocTasks.reserve(nPasses * 6);
-  size_t totalOutFloats = 0;
   for (size_t k = 0; k < nPasses; ++k) {
-    const int centres = (int)plans[k].centers.size();
-    const int extras = (int)plans[k].extras.size();
-    const int extraSequences = std::max(1, extras);
-    F.passes[k].centres = centres;
-    F.passes[k].extras = extraSequences;
-    const size_t nMsaFeat = (size_t)centres * (size_t)length * 49;
-    const size_t nMsaMask = (size_t)centres * (size_t)length;
-    const size_t nExtra = (size_t)extraSequences * (size_t)length;
-    totalOutFloats += nMsaFeat + nMsaMask + 4 * nExtra;
-    allocTasks.push_back({k, 0, nMsaFeat, 0.0f, false});
-    allocTasks.push_back({k, 2, nExtra, 0.0f, extras == 0});
-    allocTasks.push_back({k, 3, nExtra, 0.0f, false});
-    allocTasks.push_back({k, 4, nExtra, 0.0f, false});
-    allocTasks.push_back({k, 5, nExtra, extras > 0 ? 1.0f : 0.0f, false});
-    allocTasks.push_back({k, 1, nMsaMask, 1.0f, false});
+    F.passes[k].centres = (int)plans[k].centers.size();
+    F.passes[k].extras = std::max(1, (int)plans[k].extras.size());
   }
-  std::stable_sort(allocTasks.begin(), allocTasks.end(),
-                   [](const AllocTask& a, const AllocTask& b) { return a.n > b.n; });
-  auto execAlloc = [&](size_t ti) {
-    const auto& t = allocTasks[ti];
-    OutPass& out = F.passes[t.k];
-    if constexpr (RawOut) {
-      if (t.kind == 0) {
-        out.msaFeat.allocateZeroed(t.n);
-      } else if (t.kind == 1) {
-        out.msaMask.allocate(t.n);
-        af2_detail::fillFloatVal(out.msaMask.asFloat(), t.n, t.val, useAvx2);
-      } else if (t.kind == 2) {
-        if (t.zeroExtra) out.extraMsa.allocateZeroed(t.n);
-        else out.extraMsa.allocate(t.n);
-      } else if (t.kind == 3) {
-        out.extraHasDeletion.allocateZeroed(t.n);
-      } else if (t.kind == 4) {
-        out.extraDeletionValue.allocateZeroed(t.n);
-      } else {
-        if (t.val == 0.0f) {
-          out.extraMsaMask.allocateZeroed(t.n);
-        } else {
-          out.extraMsaMask.allocate(t.n);
-          af2_detail::fillFloatVal(out.extraMsaMask.asFloat(), t.n, t.val, useAvx2);
-        }
-      }
-    } else {
-      auto allocVec = [&](std::vector<float>& v) {
-        v.resize(t.n);
-        if (t.val != 0.0f) af2_detail::fillFloatVal(v.data(), t.n, t.val, useAvx2);
-      };
-      if (t.kind == 0) allocVec(out.msaFeat);
-      else if (t.kind == 1) allocVec(out.msaMask);
-      else if (t.kind == 2) allocVec(out.extraMsa);
-      else if (t.kind == 3) allocVec(out.extraHasDeletion);
-      else if (t.kind == 4) allocVec(out.extraDeletionValue);
-      else allocVec(out.extraMsaMask);
-    }
-  };
   if constexpr (RawOut) {
     // Allocate all VM mappings on the main thread first (avoids concurrent allocator/VM lock contention),
     // then run SIMD 1.0f mask fills across workers when large.
@@ -1990,6 +1935,41 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
       for (const auto& f : fills) af2_detail::fillFloatVal(f.dst, f.n, f.val, useAvx2);
     }
   } else {
+    struct AllocTask { size_t k; int kind; size_t n; float val; };
+    std::vector<AllocTask> allocTasks;
+    allocTasks.reserve(nPasses * 6);
+    size_t totalOutFloats = 0;
+    for (size_t k = 0; k < nPasses; ++k) {
+      const int centres = F.passes[k].centres;
+      const int extraSequences = F.passes[k].extras;
+      const int extras = (int)plans[k].extras.size();
+      const size_t nMsaFeat = (size_t)centres * (size_t)length * 49;
+      const size_t nMsaMask = (size_t)centres * (size_t)length;
+      const size_t nExtra = (size_t)extraSequences * (size_t)length;
+      totalOutFloats += nMsaFeat + nMsaMask + 4 * nExtra;
+      allocTasks.push_back({k, 0, nMsaFeat, 0.0f});
+      allocTasks.push_back({k, 2, nExtra, 0.0f});
+      allocTasks.push_back({k, 3, nExtra, 0.0f});
+      allocTasks.push_back({k, 4, nExtra, 0.0f});
+      allocTasks.push_back({k, 5, nExtra, extras > 0 ? 1.0f : 0.0f});
+      allocTasks.push_back({k, 1, nMsaMask, 1.0f});
+    }
+    std::stable_sort(allocTasks.begin(), allocTasks.end(),
+                     [](const AllocTask& a, const AllocTask& b) { return a.n > b.n; });
+    auto execAlloc = [&](size_t ti) {
+      const auto& t = allocTasks[ti];
+      OutPass& out = F.passes[t.k];
+      auto allocVec = [&](std::vector<float>& v) {
+        v.resize(t.n);
+        if (t.val != 0.0f) af2_detail::fillFloatVal(v.data(), t.n, t.val, useAvx2);
+      };
+      if (t.kind == 0) allocVec(out.msaFeat);
+      else if (t.kind == 1) allocVec(out.msaMask);
+      else if (t.kind == 2) allocVec(out.extraMsa);
+      else if (t.kind == 3) allocVec(out.extraHasDeletion);
+      else if (t.kind == 4) allocVec(out.extraDeletionValue);
+      else allocVec(out.extraMsaMask);
+    };
     if (totalOutFloats >= 262144) {
       std::atomic<size_t> nextAlloc{0};
       const size_t nAllocWorkers = std::min<size_t>(allocTasks.size(), 8);
@@ -2757,7 +2737,8 @@ inline std::conditional_t<RawOut, Af2RawFeatures, Af2Features> makeA3mFeaturesIm
     // nearestCentres: the centre agreeing with the row at the most residues (a masked centre residue agrees with none)
     // Bit-sliced Harley-Seal CSA + MSB-first bitplane argmax:
     //   512 centres/block on x86-64 AVX-512 (single block for standard AF2!),
-    //   256 centres/block on x86-64 AVX2 and ARM64 NEON,
+    //   256 centres/block on x86-64 AVX2,
+    //   128 centres/block on ARM64 NEON,
     //   64 centres/block on scalar fallback.
     const bool useAvx512Path = useAvx512 && centres > 256;
     const bool useAvx2Path = !useAvx512Path && useAvx2 && centres > 64;
@@ -3920,6 +3901,24 @@ inline Af2Export exportAf2(const Args& args) {
     flatParts.reserve(slotCount * std::max<size_t>(1, chains.size()));
     std::vector<Af2TemplateSlotMeta> slotMetas(slotCount);
 
+    auto runPartBuild = [&](size_t i) {
+      Af2TemplatePartTask& pt = flatParts[i];
+      if (pt.err || !pt.built.slot.aatype.empty()) return;
+      try {
+        BuildOptions bo;
+        bo.sharedText = pt.sharedText;
+        bo.chain = pt.chain.empty() ? nullptr : &pt.chain;
+        bo.query = chains[(size_t)pt.at];
+        bo.offset = offsets[(size_t)pt.at];
+        bo.tokens = L;
+        bo.atom37 = true;
+        bo.mapping = pt.mapping;
+        pt.built = buildTemplate(bo);
+      } catch (...) {
+        pt.err = std::current_exception();
+      }
+    };
+
     for (size_t k = 0; k < slotCount; ++k) {
       Af2TemplateSlotMeta& sm = slotMetas[k];
       sm.partBegin = flatParts.size();
@@ -3964,7 +3963,12 @@ inline Af2Export exportAf2(const Args& args) {
             sm.described += (sm.described.empty() ? "" : " + ") + t.label + " of chain " + std::to_string(t.chain + 1);
           }
         }
-        if (k == 0) {
+        if (k == 0 && !searchChains.empty()) {
+          // Validate/build any local slot-0 parts before hitting the network for search templates.
+          for (size_t i = sm.partBegin; i < flatParts.size(); ++i) {
+            runPartBuild(i);
+            if (flatParts[i].err) std::rethrow_exception(flatParts[i].err);
+          }
           for (const auto& c : searchChains) {
             int at = templateQueryChain(c);
             auto it = hits.find(at);
@@ -3981,25 +3985,9 @@ inline Af2Export exportAf2(const Args& args) {
         sm.slotErr = std::current_exception();
       }
       sm.partEnd = flatParts.size();
+      if (sm.slotErr) break;
     }
 
-    auto runPartBuild = [&](size_t i) {
-      Af2TemplatePartTask& pt = flatParts[i];
-      if (pt.err) return;
-      try {
-        BuildOptions bo;
-        bo.sharedText = pt.sharedText;
-        bo.chain = pt.chain.empty() ? nullptr : &pt.chain;
-        bo.query = chains[(size_t)pt.at];
-        bo.offset = offsets[(size_t)pt.at];
-        bo.tokens = L;
-        bo.atom37 = true;
-        bo.mapping = pt.mapping;
-        pt.built = buildTemplate(bo);
-      } catch (...) {
-        pt.err = std::current_exception();
-      }
-    };
     if (flatParts.size() >= 2) {
       detail::parallelFor(flatParts.size(), 1, [&](size_t lo, size_t hi, size_t) {
         for (size_t i = lo; i < hi; ++i) runPartBuild(i);

@@ -1,9 +1,9 @@
 // Standalone 0-ULP / SHA-256 byte-exact parity, boundary, and error-message regression test
-// for featurise/af2_export.h (ARM64 NEON 256-centre & x86-64 AVX-512 512-centre / AVX2 256-centre
+// for featurise/af2_export.h (ARM64 NEON 128-centre & x86-64 AVX-512 512-centre / AVX2 256-centre
 // Harley-Seal CSA, SIMD ASCII->code encoding, untied multimer integer/LUT cluster profiles,
 // single-parse --job JSON, and zero-copy parallel multi-slot template building).
 //
-// Compile & run:
+// Compile & run (add -D_USE_MATH_DEFINES on MinGW/MSVC):
 //   c++ -std=c++17 -O3 -Wall -Wextra -ffp-contract=off -pthread -Ifeaturise featurise/af2_export_perf_parity_test.cpp -o af2_export_perf_parity_test && ./af2_export_perf_parity_test
 #include "af2_export.h"
 
@@ -21,12 +21,26 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
+
+struct TempDirGuard {
+  fs::path dir;
+  ~TempDirGuard() {
+    if (!dir.empty()) {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  }
+};
 
 static void require(bool cond, const char* msg) {
   if (!cond) {
@@ -502,7 +516,13 @@ int main() {
 
   // 2. End-to-end exportAf2 verification: --job JSON, residue numbering, topology bonds + metalc,
   //    4-slot multi-chain templates (--template and inline job templates), --use-dropout, and refusals.
-  const fs::path tmp = fs::temp_directory_path() / ("af2_export_parity_" + std::to_string(getpid()));
+#ifdef _WIN32
+  const auto pidVal = ::_getpid();
+#else
+  const auto pidVal = ::getpid();
+#endif
+  const fs::path tmp = fs::temp_directory_path() / ("af2_export_parity_" + std::to_string(pidVal));
+  TempDirGuard tmpGuard{tmp};
   fs::create_directories(tmp / "w_mono");
   fs::create_directories(tmp / "w_multi");
   {
@@ -631,7 +651,6 @@ int main() {
     checked += 2;
   }
 
-  fs::remove_all(tmp);
   std::printf("PASS: af2_export_perf_parity_test (%d SHA-256 & regression checks)\n", checked);
   return 0;
 }
