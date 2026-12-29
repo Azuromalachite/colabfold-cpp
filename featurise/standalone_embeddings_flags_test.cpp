@@ -1,3 +1,6 @@
+// CPU-only. This test calls lf::standalone::main, so link standalone.cpp beside it:
+//   c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/standalone_embeddings_flags_test.cpp featurise/standalone.cpp \
+//       -ldl -o /tmp/standalone_embeddings_flags_test && /tmp/standalone_embeddings_flags_test
 #include "standalone_api.h"
 
 #include <algorithm>

@@ -1,3 +1,6 @@
+// CPU-only. This test calls lf::standalone::main, so link standalone.cpp beside it:
+//   c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/standalone_and_featurise_safety_test.cpp featurise/standalone.cpp \
+//       -ldl -o /tmp/standalone_and_featurise_safety_test && /tmp/standalone_and_featurise_safety_test
 // Offline regression tests for standalone CLI flag validation and featurise bounds safety:
 //   1. --model=ofold CIF / --prepared refusal in single-run, --batch, and --server modes.
 //   2. --max-msa= and --max-extra= validation (reject empty/whitespace/negative/overflow; allow >=1 / >=0).
