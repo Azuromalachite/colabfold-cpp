@@ -290,22 +290,27 @@ struct Coords {
 inline Coords resolveStereoCoords(const vector<int>& indices, const cif::Annotations& ann,
                                   const cif::AtomSite& a) {
   auto finite3 = [](const vector<double>& v, int i) {
-    return std::isfinite(v[(size_t)i * 3]) && std::isfinite(v[(size_t)i * 3 + 1]) &&
-           std::isfinite(v[(size_t)i * 3 + 2]);
+    if (i < 0) return false;
+    const size_t base = (size_t)i * 3;
+    return base + 2 < v.size() && std::isfinite(v[base]) && std::isfinite(v[base + 1]) &&
+           std::isfinite(v[base + 2]);
   };
   auto crd = ann.floats.find("condition_coordinate_1_atom");
-  if (crd != ann.floats.end()) {
+  if (crd != ann.floats.end() && !indices.empty() && crd->second.size() >= a.n * 3) {
     bool all = true;
     for (int i : indices) all = all && finite3(crd->second, i);
     if (all) return {&crd->second, &a};
   }
   auto intcrd = ann.floats.find("condition_InternalCoordinate_1_atom");
   auto groups = ann.ints.find("condition_CoordinateGroup_1_atom");
-  if (intcrd != ann.floats.end() && groups != ann.ints.end() && !indices.empty()) {
+  if (intcrd != ann.floats.end() && groups != ann.ints.end() && !indices.empty() &&
+      intcrd->second.size() >= a.n * 3 && groups->second.size() >= a.n &&
+      indices[0] >= 0 && (size_t)indices[0] < groups->second.size()) {
+    const int g0 = groups->second[(size_t)indices[0]];
     bool all = true;
     for (int i : indices) {
-      all = all && finite3(intcrd->second, i) &&
-            groups->second[i] == groups->second[indices[0]];
+      all = all && i >= 0 && (size_t)i < groups->second.size() &&
+            finite3(intcrd->second, i) && groups->second[(size_t)i] == g0;
     }
     if (all) return {&intcrd->second, &a};
   }
