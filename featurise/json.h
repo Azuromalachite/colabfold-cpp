@@ -38,7 +38,15 @@
 #if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__CUDACC__)
+#if !(defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+      (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+      (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#undef LF_JSON_ARM_NEON
+#define LF_JSON_ARM_NEON 0
+#elif !defined(LF_JSON_ARM_NEON)
+#define LF_JSON_ARM_NEON 1
+#endif
+#if LF_JSON_ARM_NEON
 #include <arm_neon.h>
 #endif
 
@@ -107,10 +115,33 @@ class JsonReader {
   [[noreturn]] void fail(const std::string& what) {
     throw std::runtime_error(what + " at position " + std::to_string(i));
   }
+  static bool isWs(char c) noexcept {
+    static constexpr uint8_t kWs[256] = {
+      0,0,0,0,0,0,0,0,0,1,1,0,0,1,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+    };
+    return kWs[(unsigned char)c] != 0;
+  }
+  static uint64_t hashKey(std::string_view sv) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(sv.data());
+    size_t n = sv.size();
+    for (size_t k = 0; k < n; ++k) { h ^= p[k]; h *= 1099511628211ULL; }
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    return h;
+  }
   void space() {
     const char* d = t.data();
     const size_t n = t.size();
-    while (i < n && (d[i] == ' ' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t')) ++i;
+    while (i < n && isWs(d[i])) ++i;
   }
   Json value() {
     space();
@@ -128,27 +159,71 @@ class JsonReader {
   Json object() {
     DepthGuard guard(depth, *this);
     Json v; v.kind = Json::Object; ++i;
+    const char* d = t.data();
+    const size_t n = t.size();
     space();
-    if (i < t.size() && t[i] == '}') { ++i; return v; }
+    if (i < n && d[i] == '}') { ++i; return v; }
+    // Open-addressing key index built lazily for wide objects (>= 16 keys) to avoid O(K^2) scans.
+    std::vector<uint32_t> keySlots;
+    size_t slotMask = 0;
+    auto insertIndex = [&](uint32_t idx) {
+      size_t s = (size_t)hashKey(v.o[idx].first) & slotMask;
+      while (keySlots[s]) s = (s + 1) & slotMask;
+      keySlots[s] = idx + 1;
+    };
+    auto growSlots = [&](size_t minEntries) {
+      size_t cap = keySlots.empty() ? 64 : (keySlots.size() * 2);
+      while (cap < minEntries * 2) cap *= 2;
+      keySlots.assign(cap, 0u);
+      slotMask = cap - 1;
+      for (uint32_t idx = 0; idx < (uint32_t)v.o.size(); ++idx) insertIndex(idx);
+    };
     for (;;) {
-      space();
-      if (i >= t.size() || t[i] != '"') fail("Expected property name");
+      if (i >= n || d[i] != '"') fail("Expected property name");
       std::string key = string();
-      space();
-      if (i >= t.size() || t[i] != ':') fail("Expected ':'");
+      if (i < n && isWs(d[i])) space();
+      if (i >= n || d[i] != ':') fail("Expected ':'");
       ++i;
       Json item = value();
       // a repeated key keeps its FIRST position and its LAST value, as JSON.parse does
       bool replaced = false;
-      for (auto& [k, existing] : v.o)
-        if (k == key) {
-          if (strictKeys) fail("Duplicate JSON key: " + key);
-          existing = std::move(item); replaced = true; break;
+      if (keySlots.empty()) {
+        for (auto& [k, existing] : v.o)
+          if (k == key) {
+            if (strictKeys) fail("Duplicate JSON key: " + key);
+            existing = std::move(item); replaced = true; break;
+          }
+        if (!replaced) {
+          v.o.emplace_back(std::move(key), std::move(item));
+          if (v.o.size() == 16) growSlots(16);
         }
-      if (!replaced) v.o.emplace_back(std::move(key), std::move(item));
-      space();
-      if (i < t.size() && t[i] == ',') { ++i; continue; }
-      if (i < t.size() && t[i] == '}') { ++i; return v; }
+      } else {
+        const uint64_t h = hashKey(key);
+        size_t s = (size_t)h & slotMask;
+        while (uint32_t entry = keySlots[s]) {
+          const uint32_t idx = entry - 1;
+          if (v.o[idx].first == key) {
+            if (strictKeys) fail("Duplicate JSON key: " + key);
+            v.o[idx].second = std::move(item);
+            replaced = true;
+            break;
+          }
+          s = (s + 1) & slotMask;
+        }
+        if (!replaced) {
+          const uint32_t newIdx = (uint32_t)v.o.size();
+          v.o.emplace_back(std::move(key), std::move(item));
+          if ((v.o.size()) * 2 > keySlots.size()) growSlots(v.o.size());
+          else keySlots[s] = newIdx + 1;
+        }
+      }
+      if (i < n && isWs(d[i])) space();
+      if (i < n && d[i] == ',') {
+        ++i;
+        if (i < n && isWs(d[i])) space();
+        continue;
+      }
+      if (i < n && d[i] == '}') { ++i; return v; }
       fail("Expected ',' or '}'");
     }
   }
@@ -177,38 +252,64 @@ class JsonReader {
       }
       if (i < n && d[i] == ',') {
         ++i;
-        if (i < n && (d[i] == ' ' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t')) space();
+        while (i < n && d[i] == ' ') ++i;
+        if (i < n && isWs(d[i])) space();
         continue;
       }
       if (i < n && d[i] == ']') { ++i; return v; }
       space();
-      if (i < n && d[i] == ',') { ++i; space(); continue; }
+      if (i < n && d[i] == ',') {
+        ++i;
+        while (i < n && d[i] == ' ') ++i;
+        if (i < n && isWs(d[i])) space();
+        continue;
+      }
       if (i < n && d[i] == ']') { ++i; return v; }
       fail("Expected ',' or ']'");
     }
   }
   static void utf8(std::string& out, unsigned cp) {
-    if (cp < 0x80) out += (char)cp;
-    else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+    char tmp[4];
+    char* p = tmp;
+    utf8ToBuf(p, cp);
+    out.append(tmp, (size_t)(p - tmp));
+  }
+  static void utf8ToBuf(char*& p, unsigned cp) noexcept {
+    if (cp < 0x80) *p++ = (char)cp;
+    else if (cp < 0x800) { *p++ = (char)(0xC0 | (cp >> 6)); *p++ = (char)(0x80 | (cp & 0x3F)); }
     else if (cp < 0x10000) {
-      out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F));
+      *p++ = (char)(0xE0 | (cp >> 12)); *p++ = (char)(0x80 | ((cp >> 6) & 0x3F)); *p++ = (char)(0x80 | (cp & 0x3F));
     } else {
-      out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F));
-      out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F));
+      *p++ = (char)(0xF0 | (cp >> 18)); *p++ = (char)(0x80 | ((cp >> 12) & 0x3F));
+      *p++ = (char)(0x80 | ((cp >> 6) & 0x3F)); *p++ = (char)(0x80 | (cp & 0x3F));
     }
   }
   unsigned hex4() {
+    static constexpr int8_t kHex[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,  0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,
+      -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
     if (i + 4 > t.size()) fail("Bad unicode escape");
-    unsigned v = 0;
-    for (int k = 0; k < 4; ++k) {
-      char c = t[i++];
-      v <<= 4;
-      if (c >= '0' && c <= '9') v |= c - '0';
-      else if (c >= 'a' && c <= 'f') v |= c - 'a' + 10;
-      else if (c >= 'A' && c <= 'F') v |= c - 'A' + 10;
-      else fail("Bad unicode escape");
+    const char* d = t.data() + i;
+    const int d0 = kHex[(unsigned char)d[0]];
+    const int d1 = kHex[(unsigned char)d[1]];
+    const int d2 = kHex[(unsigned char)d[2]];
+    const int d3 = kHex[(unsigned char)d[3]];
+    if ((d0 | d1 | d2 | d3) < 0) {
+      // Advance i to match exact error position reported by the sequential loop.
+      for (int k = 0; k < 4; ++k) {
+        const int h = kHex[(unsigned char)t[i++]];
+        if (h < 0) fail("Bad unicode escape");
+      }
     }
-    return v;
+    i += 4;
+    return (unsigned)((d0 << 12) | (d1 << 8) | (d2 << 4) | d3);
   }
 #if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
   static bool jsonHasAvx2() noexcept { return detail::hasAvx2(); }
@@ -323,7 +424,6 @@ class JsonReader {
         case 'r': *dst++ = '\r'; break;
         case 't': *dst++ = '\t'; break;
         case 'u': {
-          flush();
           unsigned cp = hex4();
           if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n && d[i] == '\\' && d[i + 1] == 'u') {
             size_t save = i;
@@ -332,7 +432,7 @@ class JsonReader {
             if (low >= 0xDC00 && low < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
             else { i = save; }
           }
-          utf8(out, cp);
+          utf8ToBuf(dst, cp);
           break;
         }
         default: fail("Bad escaped character");
@@ -372,13 +472,14 @@ class JsonReader {
       }
       i += 16;
     }
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(__CUDACC__)
+#elif LF_JSON_ARM_NEON
     while (i + 16 <= n) {
       const uint8x16_t v = vld1q_u8((const unsigned char*)d + i);
       uint8x16_t hit = vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\')));
       hit = vorrq_u8(hit, vcltq_u8(v, vdupq_n_u8(0x20)));
       if constexpr (writing) hit = vorrq_u8(hit, vceqq_u8(v, vdupq_n_u8(0xed)));
-      if (vmaxvq_u8(hit)) break;  // Find the first match in the scalar tail.
+      const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+      if (mask != 0u) return i + (size_t)(__builtin_ctzll(mask) >> 2);
       i += 16;
     }
 #endif
@@ -391,6 +492,72 @@ class JsonReader {
   }
 
  private:
+  static size_t findStringEndMemchr(const char* d, size_t pos, size_t n) noexcept {
+    while (pos < n) {
+      const void* hit = std::memchr(d + pos, '"', n - pos);
+      if (!hit) return n;
+      const size_t q = (size_t)((const char*)hit - d);
+      size_t bs = 0;
+      while (q > bs && d[q - 1 - bs] == '\\') ++bs;
+      if ((bs & 1u) == 0u) return q;
+      pos = q + 1;
+    }
+    return n;
+  }
+  std::string unescapeStringFast(const char* d, size_t first, size_t n) {
+    const size_t estEnd = findStringEndMemchr(d, i, n);
+    std::string out;
+    out.reserve(estEnd > first ? (estEnd - first) : 0);
+    if (i > first) out.append(d + first, i - first);
+    char buf[16384];
+    char* dst = buf;
+    char* const bufLim = buf + sizeof(buf) - 64;
+    auto flush = [&]() {
+      if (dst > buf) { out.append(buf, (size_t)(dst - buf)); dst = buf; }
+    };
+    while (i < n) {
+      const size_t seg = i;
+      const size_t room = (size_t)(bufLim - dst);
+      const size_t lim = (n - seg > room) ? (seg + room) : n;
+      i = scanPlainString(d, i, lim);
+      const size_t run = i - seg;
+      if (run > 0) {
+        std::memcpy(dst, d + seg, run);
+        dst += run;
+      }
+      if (dst >= bufLim) { flush(); continue; }
+      if (i >= n) break;
+      const char c = d[i++];
+      if (c == '"') { flush(); return out; }
+      if ((unsigned char)c < 0x20) fail("Bad control character in string literal");
+      if (i >= n) break;
+      const char e = d[i++];
+      if (e == 'n') { *dst++ = '\n'; continue; }
+      switch (e) {
+        case '"': *dst++ = '"'; break;
+        case '\\': *dst++ = '\\'; break;
+        case '/': *dst++ = '/'; break;
+        case 'b': *dst++ = '\b'; break;
+        case 'f': *dst++ = '\f'; break;
+        case 'r': *dst++ = '\r'; break;
+        case 't': *dst++ = '\t'; break;
+        case 'u': {
+          unsigned cp = hex4();
+          if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < n && d[i] == '\\' && d[i + 1] == 'u') {
+            size_t save = i;
+            i += 2;
+            unsigned low = hex4();
+            if (low >= 0xDC00 && low < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+            else { i = save; }
+          }
+          utf8ToBuf(dst, cp);
+          break;
+        }
+        default: fail("Bad escaped character");
+      }
+    }
+    fail("Unterminated string in JSON");
+  }
   std::string string() {
     ++i;
     const char* d = t.data();
@@ -407,6 +574,9 @@ class JsonReader {
       return unescapeStringAvx2(d, first, n);
     }
 #endif
+    if (i < n && d[i] == '\\' && (n - i) >= 64) {
+      return unescapeStringFast(d, first, n);
+    }
     std::string out(d + first, i - first);
     while (i < n) {
       const size_t seg = i;
@@ -455,9 +625,11 @@ class JsonReader {
     bool fastOk = true;
     if (i < n && d[i] == '0') {
       ++i;
-    } else if (i < n && d[i] >= '1' && d[i] <= '9') {
-      while (i < n && d[i] >= '0' && d[i] <= '9') {
-        const unsigned dig = (unsigned)(d[i++] - '0');
+    } else if (i < n && (unsigned)(d[i] - '1') < 9u) {
+      while (i < n) {
+        const unsigned dig = (unsigned)(d[i] - '0');
+        if (dig >= 10u) break;
+        ++i;
         if (sigDigits < 18) { mantissa = mantissa * 10ULL + dig; ++sigDigits; }
         else fastOk = false;
       }
@@ -467,9 +639,11 @@ class JsonReader {
     int fracDigits = 0;
     if (i < n && d[i] == '.') {
       ++i;
-      if (i >= n || d[i] < '0' || d[i] > '9') fail("Unterminated fractional number");
-      while (i < n && d[i] >= '0' && d[i] <= '9') {
-        const unsigned dig = (unsigned)(d[i++] - '0');
+      if (i >= n || (unsigned)(d[i] - '0') >= 10u) fail("Unterminated fractional number");
+      while (i < n) {
+        const unsigned dig = (unsigned)(d[i] - '0');
+        if (dig >= 10u) break;
+        ++i;
         ++fracDigits;
         if (mantissa == 0 && dig == 0) continue;
         if (sigDigits < 18) { mantissa = mantissa * 10ULL + dig; ++sigDigits; }
@@ -481,9 +655,11 @@ class JsonReader {
     if (i < n && (d[i] == 'e' || d[i] == 'E')) {
       ++i;
       if (i < n && (d[i] == '+' || d[i] == '-')) { expNeg = (d[i] == '-'); ++i; }
-      if (i >= n || d[i] < '0' || d[i] > '9') fail("Exponent part is missing a number");
-      while (i < n && d[i] >= '0' && d[i] <= '9') {
-        const unsigned dig = (unsigned)(d[i++] - '0');
+      if (i >= n || (unsigned)(d[i] - '0') >= 10u) fail("Exponent part is missing a number");
+      while (i < n) {
+        const unsigned dig = (unsigned)(d[i] - '0');
+        if (dig >= 10u) break;
+        ++i;
         if (expVal < 10000) expVal = expVal * 10 + (int)dig;
         else fastOk = false;
       }
