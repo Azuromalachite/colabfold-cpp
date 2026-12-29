@@ -54,7 +54,14 @@ static void checkNonCifFlags(const std::vector<std::string>& flags) {
   }
 }
 
-static void checkCifJobFlags(const std::vector<std::string>& flags, const std::string& out, const std::string& port) {
+static void checkOfoldCif(const std::string& model, bool cifInput, const std::vector<std::string>& flags) {
+  if (model == "ofold" && (cifInput || !Args(flags).option("prepared").empty()))
+    throw std::runtime_error("ofold reads an AlphaFold 3 JSON job (--job=<job.json>) or --sequence; a CIF job is not ported for it");
+}
+
+static void checkCifJobFlags(const std::vector<std::string>& flags, const std::string& out,
+                             const std::string& port, const std::string& model) {
+  checkOfoldCif(model, true, flags);
   if (!cifPath(lf::input::fs::path(out).filename().string()))
     throw std::runtime_error("a CIF --job writes a named .cif structure (--out=<name>.cif)");
   for (const auto& f : flags) {
@@ -610,8 +617,13 @@ static void checkInputFlags(const std::vector<std::string>& flags, bool batch = 
     const bool bare = a == "--" + n;
     if (isSwitch != bare) throw std::runtime_error("--" + n + (bare ? " takes a value: " + a + "=<...>" : " takes no value"));
     if (seen.emplace(n, a).first->second != a) throw std::runtime_error("--" + n + " is given twice, and only the first would be read (see --help)");
-    if ((n == "max-msa" || n == "max-extra") && !jsIsInteger(jsNumberOf(a.substr(n.size() + 3))))
-      throw std::runtime_error(a + ": want one whole number of rows");
+    if (n == "max-msa" || n == "max-extra") {
+      const double v = jsFlagNumberOf(a.substr(n.size() + 3));
+      const double minVal = n == "max-msa" ? 1.0 : 0.0;
+      if (!jsIsInteger(v) || v < minVal || v > INT32_MAX)
+        throw std::runtime_error(a + (n == "max-msa" ? ": want one whole number of rows >= 1"
+                                                     : ": want one whole number of rows >= 0"));
+    }
   }
 }
 
@@ -884,8 +896,13 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
       if (p.job.count(n)) l.job.push_back(absoluteFlag(w[i]));
     }
     checkInputFlags(l.feat, true);
-    if (p.port == "af2" && Args(l.feat).has("use-dropout") && run.model.find("multimer") != std::string::npos)
-      throw std::runtime_error(where + ": --use-dropout is supported only for AF2 monomers");
+    for (const auto& f : l.feat) {
+      if (flagName(f) != "use-dropout") continue;
+      if (p.port != "af2" || !AF2_DROPOUT || f != "--use-dropout")
+        throw std::runtime_error(where + ": " + f + ": use --use-dropout with a supporting AF2 monomer backend");
+      if (run.model.find("multimer") != std::string::npos)
+        throw std::runtime_error(where + ": --use-dropout is supported only for AF2 monomers");
+    }
     for (auto& f : command) if (!lineFlags.count(flagName(f))) l.feat.push_back(f);
     // --affinity and per-job embedding flags on the command reach every line that does not override them
     if (!run.args.option("affinity").empty() && !lineFlags.count("affinity"))
@@ -900,7 +917,8 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
     if (!loads && !run.args.option("pair-precision").empty() && p.job.count("pair-precision") && !lineFlags.count("pair-precision"))
       l.job.push_back("--pair-precision=" + run.args.option("pair-precision"));
     l.cif = normalizedJob(l.feat);
-    if (l.cif) checkCifJobFlags(l.feat, l.out, p.port);
+    checkOfoldCif(run.model, l.cif, l.feat);
+    if (l.cif) checkCifJobFlags(l.feat, l.out, p.port, run.model);
     else checkNonCifFlags(l.feat);
     lines.push_back(l);
   }
@@ -1140,6 +1158,7 @@ static int serverClient(Run& run, const PortSpec& p) {
   if (!run.args.option("a3m").empty() && readsNoAlignment(p.port, model))
     throw std::runtime_error(model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
   const bool cifInput = normalizedJob(run.list);
+  checkOfoldCif(model, cifInput, run.list);
   std::vector<std::string> baseFlags = without(run.list, {"server"}), seededJob;
   if (cifInput) {
     std::vector<std::string> checkFlags = run.list;
@@ -1151,7 +1170,7 @@ static int serverClient(Run& run, const PortSpec& p) {
           baseFlags.push_back(l);
       }
     }
-    checkCifJobFlags(checkFlags, run.out, p.port);
+    checkCifJobFlags(checkFlags, run.out, p.port, model);
   } else {
     checkNonCifFlags(run.list);
   }
@@ -1285,9 +1304,8 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("server").empty()) return serverClient(run, p);
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && normalizedJob(run.list);
-  if (run.model == "ofold" && (cifInput || !run.args.option("prepared").empty()))   // (before fetching: ofold_features.h)
-    throw std::runtime_error("ofold reads an AlphaFold 3 JSON job (--job=<job.json>) or --sequence; a CIF job is not ported for it");
-  if (cifInput) checkCifJobFlags(run.list, run.out, "af3");
+  checkOfoldCif(run.model, cifInput, run.list);   // (before fetching: ofold_features.h)
+  if (cifInput) checkCifJobFlags(run.list, run.out, "af3", run.model);
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "af3");
   std::vector<std::string> foldArgs = {"--weights=" + w.dirs[0], "--family=" + run.model};
@@ -1316,7 +1334,7 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
     throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && normalizedJob(run.list);
-  if (cifInput) checkCifJobFlags(run.list, run.out, "af2");
+  if (cifInput) checkCifJobFlags(run.list, run.out, "af2", run.model);
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "af2");
   if (!run.args.option("serve").empty()) prepareServeDir(run, p);
@@ -1355,7 +1373,7 @@ static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
     throw std::runtime_error(run.model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && normalizedJob(run.list);
-  if (cifInput) checkCifJobFlags(run.list, run.out, "ef2");
+  if (cifInput) checkCifJobFlags(run.list, run.out, "ef2", run.model);
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "ef2");
   const std::string trunk = w.dirs[0];
@@ -1378,7 +1396,7 @@ static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("server").empty()) return serverClient(run, p);
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && normalizedJob(run.list);
-  if (cifInput) checkCifJobFlags(run.list, run.out, "bioemu2");
+  if (cifInput) checkCifJobFlags(run.list, run.out, "bioemu2", run.model);
   else if (!many) checkNonCifFlags(run.list);
   fetch::ModelWeights w = weightsFor(run, "bioemu2");
   std::vector<std::string> foldArgs = {"--weights=" + w.dirs[0]};
