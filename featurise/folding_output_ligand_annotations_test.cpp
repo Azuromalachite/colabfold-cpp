@@ -34,23 +34,33 @@ int main() {
     for (int first : {2, 1, 301}) check(source(first, first + 1), sugars(1, 2));
     check(source(2, 3), sugars(3, 2), true);  // authored numbers preserved, atom rows reversed
 
-    auto reject = [&](const Block& original, Block output) {
+    // Each case names the guard that must refuse it: several guards sit in sequence, so "something threw"
+    // passes with the intended one deleted (a later absent-atom check catches most of these by accident).
+    auto reject = [&](const Block& original, Block output, const std::string& reason) {
       try { restoreAnnotations(output, original, job); }
-      catch (const std::runtime_error&) { return; }
-      throw std::runtime_error("Accepted ambiguous or mismatched ligand atoms");
+      catch (const std::runtime_error& e) {
+        if (std::string(e.what()).rfind(reason, 0) == 0) return;
+        throw std::runtime_error("Expected \"" + reason + "\", got: " + e.what());
+      }
+      throw std::runtime_error("Accepted ambiguous or mismatched ligand atoms: " + reason);
     };
-    reject(source(2, 1), sugars(1, 2));  // two valid numberings disagree on both atoms
-    reject(source(2, 3), sugars(2, 4));  // partial overlap, neither preserved nor ordinal
-    reject(source(2, 3), sugars(2, 2));  // duplicate destination
+    reject(source(2, 1), sugars(1, 2), "Conflicting ligand numberings");  // two valid numberings disagree on both atoms
+    reject(source(2, 3), sugars(2, 4), "Ambiguous ligand residue mapping");  // partial overlap, neither preserved nor ordinal
+    reject(source(2, 3), sugars(2, 2), "Duplicate predicted atom identity");  // duplicate destination
     auto wrong = sugars(2, 3);
     wrong["atom_site"]["label_comp_id"][0] = "MAN";
-    reject(source(2, 3), wrong);
+    reject(source(2, 3), wrong, "Ambiguous ligand residue mapping");
+    // The same wrong component at ordinal positions: every atom has a destination, so only the mapping
+    // guard stands between the hotspot and the wrong sugar.
+    auto wrongOrdinal = sugars(1, 2);
+    wrongOrdinal["atom_site"]["label_comp_id"][0] = "MAN";
+    reject(source(2, 3), wrongOrdinal, "Ambiguous ligand residue mapping");
     auto element = sugars(1, 2);
     element["atom_site"]["type_symbol"][0] = "O";
-    reject(source(2, 3), element);
+    reject(source(2, 3), element, "Ligand atom element differs from prediction");
     auto missing = sugars(1, 2);
     missing["atom_site"]["label_atom_id"][0] = "C4";
-    reject(source(2, 3), missing);
+    reject(source(2, 3), missing, "Annotated source atom is absent from prediction");
     std::cout << "Repeated ligand annotation transport passed\n";
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
