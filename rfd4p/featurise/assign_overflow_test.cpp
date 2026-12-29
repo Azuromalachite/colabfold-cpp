@@ -31,6 +31,20 @@ int main() {
     assert((a.col == std::vector<int>{1, 0}));
   }
 
+  // 4. Short buffer and INT_MAX dimension guards in minimize (never read OOB or overflow nRows + 1).
+  {
+    auto expectInvalid = [](auto&& fn) {
+      try { fn(); } catch (const std::invalid_argument&) { return; }
+      std::cerr << "FAIL: expected std::invalid_argument\n";
+      std::exit(1);
+    };
+    expectInvalid([] { (void)rfd4p::assign::minimize({1.0, 2.0}, 2, 2); });
+    expectInvalid([] { (void)rfd4p::assign::minimize({1.0}, INT_MAX, 1); });
+    // Oversized buffer: trailing huge entry past nRows*nCols must be ignored.
+    const auto a = rfd4p::assign::minimize({4.0, 1.0, 2.0, 3.0, 1e308}, 2, 2);
+    if (a.col != std::vector<int>{1, 0}) { std::cerr << "FAIL oversized buffer\n"; return 1; }
+  }
+
   std::cout << "rfd4p::assign::minimize infPenalty overflow tests passed\n";
   return 0;
 }

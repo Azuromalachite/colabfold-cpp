@@ -10,9 +10,11 @@
 // exactly the inputs where it matters least and is hardest to notice.
 #pragma once
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -36,15 +38,22 @@ struct Assignment {
 inline Assignment minimize(const vector<double>& cost, int nRows, int nCols) {
   Assignment out;
   if (nRows <= 0 || nCols <= 0) return out;
+  if (nRows == INT_MAX || nCols == INT_MAX || (size_t)nCols > SIZE_MAX / (size_t)nRows) {
+    throw std::invalid_argument("rfd4p::assign::minimize: dimensions overflow");
+  }
+  const size_t total = (size_t)nRows * (size_t)nCols;
+  if (cost.size() < total) {
+    throw std::invalid_argument("rfd4p::assign::minimize: cost buffer smaller than nRows * nCols");
+  }
   // 🔴 MORE ROWS THAN COLUMNS IS SOLVED TRANSPOSED, AND THAT HALF IS LOAD-BEARING: the loop
   // below assumes every row can be matched, and without the transpose it does not TERMINATE -
   // the augmenting walk never reaches an unmatched column. (The sort afterwards keeps the pairs
   // in row order; measured, removing it changed nothing on any shape tried, so it is the
   // reference's shape rather than a rule.)
   if (nRows > nCols) {
-    vector<double> t((size_t)nCols * nRows);
+    vector<double> t(total);
     for (int r = 0; r < nRows; ++r) {
-      for (int c = 0; c < nCols; ++c) t[(size_t)c * nRows + r] = cost[(size_t)r * nCols + c];
+      for (int c = 0; c < nCols; ++c) t[(size_t)c * (size_t)nRows + (size_t)r] = cost[(size_t)r * (size_t)nCols + (size_t)c];
     }
     const Assignment flipped = minimize(t, nCols, nRows);
     vector<std::pair<int, int>> pairs;
@@ -56,15 +65,16 @@ inline Assignment minimize(const vector<double>& cost, int nRows, int nCols) {
     return out;
   }
 
-  double maxFinite = 0;
-  for (const double v : cost) {
+  double maxFinite = 0.0;
+  for (size_t i = 0; i < total; ++i) {
+    const double v = cost[i];
     if (std::isfinite(v) && std::fabs(v) > maxFinite) maxFinite = std::fabs(v);
   }
   double scale = 1.0;
-  double infPenalty = (maxFinite + 1.0) * (nRows + 1) * 1e6;
+  double infPenalty = (maxFinite + 1.0) * ((double)nRows + 1.0) * 1e6;
   if (!std::isfinite(infPenalty) || infPenalty > 1e300) {
-    scale = 1.0 / maxFinite;
-    infPenalty = 2.0 * (nRows + 1) * 1e6;
+    scale = maxFinite > 0.0 ? (1.0 / maxFinite) : 1.0;
+    infPenalty = 2.0 * ((double)nRows + 1.0) * 1e6;
   }
   const double INF = std::numeric_limits<double>::infinity();
 
