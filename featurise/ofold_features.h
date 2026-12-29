@@ -2015,7 +2015,9 @@ inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = fals
   // the structure's records, in OFold's atom order (its chains grouped by entity), and the output's tokens
   out.chainIds = F.chainIds;
   static const char CHAIN_CHARACTERS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  auto letterOf = [&](int c) -> char { const std::string& id = F.chainIds[c]; return id.size() == 1 ? id[0] : CHAIN_CHARACTERS[c % 62]; };
+  bool allSingle = !F.chainIds.empty();
+  for (const auto& id : F.chainIds) allSingle &= (id.size() == 1);
+  auto letterOf = [&](int c) -> char { return allSingle ? F.chainIds[c][0] : CHAIN_CHARACTERS[c % 62]; };
   auto appendQuote = [](std::string& o, const std::string& s) {
     o += '"';
     for (unsigned char c : s) {

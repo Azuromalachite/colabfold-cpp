@@ -30,6 +30,8 @@ inline void holdFiles(const std::string& dir, const std::vector<std::string>& na
   for (auto& [path, fd] : heldFiles()) close(fd);
   heldFiles().clear();
   for (const std::string& n : names) { int fd = open((dir + "/" + n).c_str(), O_RDONLY | O_CLOEXEC); if (fd >= 0) heldFiles()[dir + "/" + n] = fd; }
+#else
+  (void)dir; (void)names;
 #endif
 }
 inline std::string heldPath(const std::string& path) {        // where to open it now
@@ -69,6 +71,28 @@ inline void appendInt(std::string& out, int64_t v) {
   }
 }
 
+template <int Prec>
+inline void appendSnprintfFixed(std::string& out, double dv) {
+  static_assert(Prec == 2 || Prec == 3);
+  char b[64];
+  const int rawLen = std::snprintf(b, sizeof b, Prec == 3 ? "%.3f" : "%.2f", dv);
+  if (rawLen <= 0) return;
+  const size_t len = (size_t)rawLen < sizeof(b) - 1 ? (size_t)rawLen : sizeof(b) - 1;
+  // Ensure locale-independent '.' decimal separator (e.g., LC_NUMERIC=de_DE uses ',').
+  if (std::isfinite(dv) && len > (size_t)Prec) {
+    const size_t fracStart = len - (size_t)Prec;
+    size_t intEnd = (b[0] == '-' || b[0] == '+') ? 1 : 0;
+    while (intEnd < fracStart && b[intEnd] >= '0' && b[intEnd] <= '9') ++intEnd;
+    if (intEnd < fracStart && !(fracStart - intEnd == 1 && b[intEnd] == '.')) {
+      out.append(b, intEnd);
+      out.push_back('.');
+      out.append(b + fracStart, (size_t)Prec);
+      return;
+    }
+  }
+  out.append(b, len);
+}
+
 // Byte-exact equivalent of snprintf("%.3f", (double)v) for IEEE-754 floats (falls back near half-way ties or |v| > 1e6).
 inline void appendFixed3(std::string& out, float fv) {
   const double dv = (double)fv;
@@ -86,9 +110,7 @@ inline void appendFixed3(std::string& out, float fv) {
       return;
     }
   }
-  char b[64];
-  const int len = std::snprintf(b, sizeof b, "%.3f", dv);
-  if (len > 0) out.append(b, std::min<size_t>((size_t)len, sizeof(b) - 1));
+  appendSnprintfFixed<3>(out, dv);
 }
 
 // Byte-exact equivalent of snprintf("%.2f", (double)v) for IEEE-754 floats.
@@ -108,9 +130,7 @@ inline void appendFixed2(std::string& out, float fv) {
       return;
     }
   }
-  char b[64];
-  const int len = std::snprintf(b, sizeof b, "%.2f", dv);
-  if (len > 0) out.append(b, std::min<size_t>((size_t)len, sizeof(b) - 1));
+  appendSnprintfFixed<2>(out, dv);
 }
 
 struct FileGuard {
@@ -411,8 +431,13 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
                                     const std::vector<ScoreAtom>& atoms,
                                     const std::vector<std::pair<size_t, size_t>>& links = {}) {
   const size_t nCoords = x.size() / 3;
-  for (const ScoreAtom& a : atoms)
+  for (const ScoreAtom& a : atoms) {
     if (a.slot >= nCoords) throw std::runtime_error("atom slot out of coordinate bounds");
+    if (!std::isfinite(x[a.slot * 3]) || !std::isfinite(x[a.slot * 3 + 1]) || !std::isfinite(x[a.slot * 3 + 2]))
+      throw std::runtime_error("cannot write " + path + ": nonfinite coordinates");
+    if (bfactors && !std::isfinite(bfactors[a.slot]))
+      throw std::runtime_error("cannot write " + path + ": nonfinite B-factor");
+  }
   const auto chains = scoreChains(atoms);
   bool hasPolymer = false;
   for (const auto& chain : chains) hasPolymer |= chain.polymer;
@@ -433,9 +458,12 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
   }
   std::vector<size_t> order;
   order.reserve(atoms.size());
-  std::string name = path.substr(path.find_last_of('/') + 1);
-  name = name.substr(0, name.find_last_of('.'));
+  const size_t slash = path.find_last_of("/\\");
+  std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+  const size_t dot = name.find_last_of('.');
+  if (dot != std::string::npos) name.resize(dot);
   for (char& c : name) if (c <= ' ' || c > '~') c = '_';      // (a data block's name is printable ASCII with no spaces)
+  if (name.empty()) name = "structure";
   FILE* fp = fopen(path.c_str(), "w");
   if (!fp) {
     const int err = errno;

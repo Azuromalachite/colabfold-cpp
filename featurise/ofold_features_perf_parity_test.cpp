@@ -198,7 +198,9 @@ static GeomOut stockTemplateGeometry(int NT, int T, const std::vector<double>& t
 static std::pair<std::string, std::string> stockExportText(const Features& F, const Input& in) {
   const int A = F.A, T = F.T;
   static const std::string CHAIN_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-  auto letterOf = [&](int c) { const std::string& id = F.chainIds[c]; return id.size() == 1 ? id : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]); };
+  bool allSingle = !F.chainIds.empty();
+  for (const auto& id : F.chainIds) allSingle &= (id.size() == 1);
+  auto letterOf = [&](int c) { return allSingle ? F.chainIds[c] : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]); };
   auto padStart = [](const std::string& s, size_t n) { return s.size() >= n ? s : std::string(n - s.size(), ' ') + s; };
   auto padEnd = [](const std::string& s, size_t n) { return s.size() >= n ? s : s + std::string(n - s.size(), ' '); };
   auto fixed3 = [](double v) { char b[64]; std::snprintf(b, sizeof b, "%.3f", v); return std::string(b); };

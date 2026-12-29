@@ -908,17 +908,24 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     if (!std::isfinite(propagationSteps) || propagationSteps < 1 || propagationSteps > INT32_MAX || propagationSteps != std::floor(propagationSteps))
       throw std::runtime_error("BioEmu2 --propagation-steps=" + raw + ": want a whole number >= 1");
   }
+  static const std::string CHAIN_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  bool allSingleChains = !job.chains.empty();
+  for (const auto& ch : job.chains) allSingleChains &= (ch.id.size() == 1);
+  auto pdbChainChar = [&](size_t c) -> char {
+    return allSingleChains ? job.chains[c].id[0] : CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()];
+  };
+  auto pdbChainLetter = [&](size_t c) -> std::string {
+    return allSingleChains ? job.chains[c].id : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]);
+  };
   std::vector<float> x0;
   if (!propagateFrom.empty()) {
     const std::string rawLag = args.option("lag-ns", "1");
     const double lagNs = lf::jsNumberOf(rawLag);
     if (!std::isfinite(lagNs) || !(lagNs > 0))
       throw std::runtime_error("BioEmu2 --lag-ns=" + rawLag + ": want a positive finite number");
-    static const std::string PROPAGATE_CHAINS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     std::map<std::string, std::string> letterOf;
     for (size_t c = 0; c < job.chains.size(); ++c)
-      letterOf[job.chains[c].id] = job.chains[c].id.size() == 1
-          ? job.chains[c].id : std::string(1, PROPAGATE_CHAINS[c % PROPAGATE_CHAINS.size()]);
+      letterOf[job.chains[c].id] = pdbChainLetter(c);
     std::vector<float> flat = propagationFrame(propagateFrom, F, outputResidue, letterOf);
     std::vector<double> asDoubles(flat.begin(), flat.end());
     bioemu2::addPropagation(F, asDoubles, lagNs);
@@ -1038,7 +1045,6 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   const bool hasDeclared = !declared.empty();
 
   // the structure's records and the output's tokens, in the job's chain order
-  static const std::string CHAIN_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   const size_t nChains = job.chains.size();
   const size_t nAtomKeys = F.atomKeys.size();
   std::vector<std::vector<int>> atomsOfChain(nChains);
@@ -1071,8 +1077,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     auto letterFor = [&](const std::string& id) -> std::string {
       auto it = chainIdxById.find(id);
       if (it == chainIdxById.end()) return id;
-      const size_t c = it->second;
-      return id.size() == 1 ? id : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]);
+      return pdbChainLetter(it->second);
     };
     linkBonds.reserve(declared.size());
     linkResidueTargets.reserve(declared.size() * 2 + 1);
@@ -1142,7 +1147,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
         if (nm != numbering.output.end()) outResMap = &nm->second;
       }
     }
-    const char letterChar = id.size() == 1 ? id[0] : CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()];
+    const char letterChar = pdbChainChar(c);
     int lastToken = -1;
     for (int atom : atomsOfChain[c]) {
       const auto& ak = F.atomKeys[(size_t)atom];
