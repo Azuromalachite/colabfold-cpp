@@ -6,6 +6,7 @@
 // exits 1 (or fails the job). Before this, `--seeds=2,,3` folded seed 0 too and `--seed=7x` folded seed 7
 // (colabfold-cuda #95, where af3.cu had these as statics).
 #pragma once
+#include <cerrno>
 #include <charconv>
 #include <climits>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -75,18 +77,55 @@ inline bool samplesFlag(const char* arg, int& count, int most) {
   return true;
 }
 
-// Generic strict non-negative integer flag (--steps=N, --passes=N, --inputs-window=N, --recycles=N):
-// decimal digits only (no sign, no whitespace, no hex), the whole string, in [least, most].
-inline bool intFlag(const char* name, const char* arg, int& value, int least, int most = INT_MAX) {
-  const size_t len = arg ? std::strlen(arg) : 0;
+namespace detail {
+
+inline bool parseUnsignedInt(const char* arg, size_t len, int& value, int least, int most) {
+  if (!arg || len == 0 || arg[0] < '0' || arg[0] > '9') return false;
   int parsed = 0;
-  auto r = (len > 0 && arg[0] >= '0' && arg[0] <= '9')
-               ? std::from_chars(arg, arg + len, parsed)
-               : std::from_chars_result{arg, std::errc::invalid_argument};
+  auto r = std::from_chars(arg, arg + len, parsed);
   if (r.ec == std::errc{} && r.ptr == arg + len && parsed >= least && parsed <= most) {
     value = parsed;
     return true;
   }
+  return false;
+}
+
+inline bool parseNonNegativeDouble(const char* arg, size_t len, double& value, double least, bool inclusive) {
+  if (!arg || len == 0 || !((arg[0] >= '0' && arg[0] <= '9') || arg[0] == '.')) return false;
+  double parsed = 0;
+#if !defined(LF_RUN_FLAGS_USE_STRTOD) && !defined(__APPLE__) && defined(__cpp_lib_to_chars) && \
+    __cpp_lib_to_chars >= 201611L
+  auto r = std::from_chars(arg, arg + len, parsed, std::chars_format::general);
+  const bool whole = r.ec == std::errc{} && r.ptr == arg + len;
+#else   // (from_chars for a double is not in every macOS the Metal port runs on: strtod, for the same characters and no others)
+  bool whole = true;
+  for (size_t i = 0; i < len && whole; ++i) {
+    const char c = arg[i];
+    whole = (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-';
+  }
+  if (whole) {
+    std::string copy(arg, len);
+    char* end = nullptr;
+    errno = 0;
+    parsed = std::strtod(copy.c_str(), &end);
+    whole = !(errno == ERANGE && parsed == 0.0) && end == copy.c_str() + len;
+  }
+#endif
+  const bool inRange = inclusive ? (parsed >= least) : (parsed > least);
+  if (whole && std::isfinite(parsed) && inRange) {
+    value = parsed;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace detail
+
+// Generic strict non-negative integer flag (--steps=N, --passes=N, --inputs-window=N, --recycles=N):
+// decimal digits only (no sign, no whitespace, no hex), the whole string, in [least, most].
+inline bool intFlag(const char* name, const char* arg, int& value, int least, int most = INT_MAX) {
+  const size_t len = arg ? std::strlen(arg) : 0;
+  if (detail::parseUnsignedInt(arg, len, value, least, most)) return true;
   if (most < INT_MAX)
     std::fprintf(stderr, "%s takes an integer in [%d, %d], not %s\n", name, least, most, arg ? arg : "");
   else
@@ -95,28 +134,33 @@ inline bool intFlag(const char* name, const char* arg, int& value, int least, in
 }
 
 // Generic strict float flag (--step-scale=X, --sigma-max=X, --memory=X, --recycle-tolerance=X): intFlag's rule for
-// a real number - no sign, no whitespace, no hex, the whole string, finite, and at least `least`. Scientific notation
-// is allowed, since 1e2 is a number a float flag should take where --steps=1e2 is rightly refused as digits only.
-// from_chars stops at the first character it cannot use, so "0x10" and "1,6" fail the whole-string test instead of
-// becoming 16 and 1 as atof made them; it also reads "inf" and "nan" in full, which is what isfinite is for
+// a real number - no sign, no whitespace, no hex, the whole string, finite, and >= least (or > least when
+// inclusive == false). Scientific notation is allowed, since 1e2 is a number a float flag should take where
+// --steps=1e2 is rightly refused as digits only. Leading digits or '.' screens out signs (including -0), whitespace,
+// "inf" and "nan"; whole-string matching screens out hex ("0x10") and trailing garbage ("1,6", "1.5x")
 // (colabfold-cuda #574).
-inline bool doubleFlag(const char* name, const char* arg, double& value, double least) {
+inline bool doubleFlag(const char* name, const char* arg, double& value, double least, bool inclusive = true) {
   const size_t len = arg ? std::strlen(arg) : 0;
-  double parsed = 0;
-#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
-  auto r = (len > 0) ? std::from_chars(arg, arg + len, parsed, std::chars_format::general)
-                     : std::from_chars_result{arg, std::errc::invalid_argument};
-  const bool whole = r.ec == std::errc{} && r.ptr == arg + len;
-#else   // (from_chars for a double is not in every macOS the Metal port runs on: strtod, for the same characters and no others)
-  bool whole = len > 0 && std::strspn(arg, "0123456789.eE+-") == len && *arg != '+';
-  char* end = nullptr;
-  if (whole) { parsed = std::strtod(arg, &end); whole = end == arg + len; }
-#endif
-  if (whole && std::isfinite(parsed) && parsed >= least) {
-    value = parsed;
+  if (detail::parseNonNegativeDouble(arg, len, value, least, inclusive)) return true;
+  std::fprintf(stderr, "%s takes a number %s %g, not %s\n", name, inclusive ? ">=" : ">", least, arg ? arg : "");
+  return false;
+}
+
+// --schedule-split=<A>:<steps above>: strict positive finite float A, colon, strict integer steps in [1, maxSteps].
+inline bool scheduleSplitFlag(const char* arg, double& splitAt, int& splitAbove, int maxSteps = 100000) {
+  const char* colon = arg ? std::strchr(arg, ':') : nullptr;
+  const size_t aLen = colon ? (size_t)(colon - arg) : 0;
+  const char* kStr = colon ? colon + 1 : nullptr;
+  const size_t kLen = kStr ? std::strlen(kStr) : 0;
+  double a = 0;
+  int k = 0;
+  if (colon && detail::parseNonNegativeDouble(arg, aLen, a, 0.0, false) &&
+      detail::parseUnsignedInt(kStr, kLen, k, 1, maxSteps)) {
+    splitAt = a;
+    splitAbove = k;
     return true;
   }
-  std::fprintf(stderr, "%s takes a number >= %g, not %s\n", name, least, arg ? arg : "");
+  std::fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", arg ? arg : "");
   return false;
 }
 
