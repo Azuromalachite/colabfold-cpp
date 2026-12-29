@@ -4,10 +4,13 @@
 // verdicts to upstream's.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -21,11 +24,37 @@ using std::vector;
 
 struct Violation { string check, message; long count; };
 
+inline vector<int> residueStarts(const atoms::AtomArray& a);
+
 template <class BatchT>
 struct Context {
   atoms::AtomArray& a;
   const BatchT& b;
   int nTok;
+  // Lazily populated caches.
+  vector<int> resStartsCache;
+  vector<int> tokStartsCache;
+  std::array<uint8_t, 28> seqProbUniform{};
+  bool hasResStarts = false;
+  bool hasTokStarts = false;
+
+  Context(atoms::AtomArray& a_, const BatchT& b_, int nTok_) : a(a_), b(b_), nTok(nTok_) {}
+
+  const vector<int>& resStartsWithEnd() {
+    if (!hasResStarts) {
+      resStartsCache = residueStarts(a);
+      resStartsCache.push_back((int)a.n());
+      hasResStarts = true;
+    }
+    return resStartsCache;
+  }
+  const vector<int>& tokStarts() {
+    if (!hasTokStarts) {
+      tokStartsCache = atoms::tokenStarts(a);
+      hasTokStarts = true;
+    }
+    return tokStartsCache;
+  }
 };
 
 inline string fmt(const char* f, double v) {
@@ -72,12 +101,30 @@ inline const char* const SEQ_PROB_TOKENS[28] = {
 
 template <class B>
 inline void moleculesOnSeparateChains(Context<B>& c, vector<Violation>& out) {
-  std::map<string, std::set<int>> byChain;
-  for (size_t i = 0; i < c.a.n(); ++i) byChain[chainOf(c.a, i)].insert(c.a.ids.moleculeIid[i]);
+  std::map<std::string_view, std::set<int>> byChain;
+  const size_t n = c.a.n();
+  std::string_view lastChain;
+  std::set<int>* lastSet = nullptr;
+  int lastMol = 0;
+  bool hasLast = false;
+  for (size_t i = 0; i < n; ++i) {
+    const std::string_view ch = chainOf(c.a, i);
+    const int mol = c.a.ids.moleculeIid[i];
+    if (hasLast && ch == lastChain) {
+      if (mol != lastMol) { lastSet->insert(mol); lastMol = mol; }
+      continue;
+    }
+    auto& s = byChain[ch];
+    s.insert(mol);
+    lastChain = ch;
+    lastSet = &s;
+    lastMol = mol;
+    hasLast = true;
+  }
   for (const auto& [chain, mols] : byChain) {
     if (mols.size() > 1) {
       out.push_back({"multiple_molecules_on_chain",
-                     "Chain " + chain + " contains " + std::to_string(mols.size()) + " different molecules", 1});
+                     "Chain " + string(chain) + " contains " + std::to_string(mols.size()) + " different molecules", 1});
     }
   }
 }
@@ -85,49 +132,88 @@ inline void moleculesOnSeparateChains(Context<B>& c, vector<Violation>& out) {
 template <class B>
 inline void standardAnnotationLevels(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
-  vector<int> residue = residueStarts(a);
-  residue.push_back((int)a.n());
-  const vector<int> token = atoms::tokenStarts(a);
-  vector<std::pair<string, string>> levelled = {
-      {"annotation_expsegmax_1_residue", "residue"}, {"annotation_expsegmin_1_residue", "residue"},
-      {"condition_c-terminus_1_residue", "residue"}, {"condition_cath-label_1_residue", "residue"},
-      {"condition_index-group_1_token", "token"},     {"condition_index_1_residue", "residue"},
-      {"condition_n-terminus_1_residue", "residue"}, {"condition_na-ss-state_1_residue", "residue"},
-      {"condition_secondary-structure_1_residue", "residue"}};
-  for (const char* t : SEQ_PROB_TOKENS) levelled.push_back({string("condition_sequence-probability-") + t + "_1_residue", "residue"});
-  levelled.push_back({"condition_sequence_1_residue", "residue"});
-  for (const auto& [name, level] : levelled) {
-    const vector<int>& starts = level == "residue" ? residue : token;
-    // An annotation is a column of ints, strings, or floats (one or several a row).
-    std::function<bool(int, int)> same;
-    auto iit = a.ann.ints.find(name);
-    auto sit = a.ann.strings.find(name);
-    auto fit = a.ann.floats.find(name);
+  const vector<int>& residue = c.resStartsWithEnd();
+  const vector<int>& token = c.tokStarts();
+  struct LevelSpec { string name; bool isResidue; int seqProbCh; };
+  static const vector<LevelSpec> levelled = [] {
+    vector<LevelSpec> specs = {
+        {"annotation_expsegmax_1_residue", true, -1},
+        {"annotation_expsegmin_1_residue", true, -1},
+        {"condition_c-terminus_1_residue", true, -1},
+        {"condition_cath-label_1_residue", true, -1},
+        {"condition_index-group_1_token", false, -1},
+        {"condition_index_1_residue", true, -1},
+        {"condition_n-terminus_1_residue", true, -1},
+        {"condition_na-ss-state_1_residue", true, -1},
+        {"condition_secondary-structure_1_residue", true, -1}};
+    for (int ch = 0; ch < 28; ++ch)
+      specs.push_back({string("condition_sequence-probability-") + SEQ_PROB_TOKENS[ch] + "_1_residue", true, ch});
+    specs.push_back({"condition_sequence_1_residue", true, -1});
+    return specs;
+  }();
+  const size_t n = a.n();
+  for (const LevelSpec& sp : levelled) {
+    const vector<int>& starts = sp.isResidue ? residue : token;
+    long bad = 0;
+    auto iit = a.ann.ints.find(sp.name);
     if (iit != a.ann.ints.end()) {
-      same = [&, v = &iit->second](int i, int j) { return (*v)[i] == (*v)[j]; };
-    } else if (sit != a.ann.strings.end()) {
-      same = [&, v = &sit->second](int i, int j) { return (*v)[i] == (*v)[j]; };
-    } else if (fit != a.ann.floats.end() && a.n() > 0) {
-      const size_t k = fit->second.size() / a.n();
-      same = [&, v = &fit->second, k](int i, int j) {
-        for (size_t d = 0; d < k; ++d) {
-          const double x = (*v)[i * k + d], y = (*v)[j * k + d];
-          if (!(x == y || (std::isnan(x) && std::isnan(y)))) return false;
+      const auto& v = iit->second;
+      for (size_t s = 0; s + 1 < starts.size(); ++s) {
+        const int v0 = v[starts[s]];
+        for (int i = starts[s] + 1; i < starts[s + 1]; ++i) {
+          if (v[i] != v0) { ++bad; break; }
         }
-        return true;
-      };
+      }
+    } else if (auto sit = a.ann.strings.find(sp.name); sit != a.ann.strings.end()) {
+      const auto& v = sit->second;
+      for (size_t s = 0; s + 1 < starts.size(); ++s) {
+        const string& v0 = v[starts[s]];
+        for (int i = starts[s] + 1; i < starts[s + 1]; ++i) {
+          if (v[i] != v0) { ++bad; break; }
+        }
+      }
+    } else if (auto fit = a.ann.floats.find(sp.name); fit != a.ann.floats.end() && n > 0) {
+      const auto& v = fit->second;
+      const size_t k = v.size() / n;
+      if (k == 1) {
+        bool anyInf = false;
+        for (size_t s = 0; s + 1 < starts.size(); ++s) {
+          const double v0 = v[starts[s]];
+          if (std::isinf(v0)) anyInf = true;
+          if (std::isnan(v0)) {
+            for (int i = starts[s] + 1; i < starts[s + 1]; ++i) {
+              if (!std::isnan(v[i])) { ++bad; break; }
+            }
+          } else {
+            for (int i = starts[s] + 1; i < starts[s + 1]; ++i) {
+              if (v[i] != v0) { ++bad; break; }
+            }
+          }
+        }
+        // Only mark exact-uniform for sequenceProbabilities when no segment holds +-Inf
+        // (because isClose(Inf, Inf) is false while Inf == Inf is true).
+        if (sp.seqProbCh >= 0 && bad == 0 && !anyInf && v.size() == n) c.seqProbUniform[sp.seqProbCh] = 1;
+      } else {
+        for (size_t s = 0; s + 1 < starts.size(); ++s) {
+          const size_t base0 = (size_t)starts[s] * k;
+          for (int i = starts[s] + 1; i < starts[s + 1]; ++i) {
+            const size_t base = (size_t)i * k;
+            bool ok = true;
+            for (size_t d = 0; d < k; ++d) {
+              const double x = v[base + d], y = v[base0 + d];
+              if (!(x == y || (std::isnan(x) && std::isnan(y)))) { ok = false; break; }
+            }
+            if (!ok) { ++bad; break; }
+          }
+        }
+      }
     } else {
       continue;
     }
-    long bad = 0;
-    for (size_t s = 0; s + 1 < starts.size(); ++s) {
-      for (int i = starts[s] + 1; i < starts[s + 1]; ++i) {
-        if (!same(i, starts[s])) { ++bad; break; }
-      }
-    }
     if (bad) {
+      const char* level = sp.isResidue ? "residue" : "token";
       out.push_back({"standard_annotation_level_violated",
-                     "'" + name + "' (level=" + level + ") has inconsistent values in " + std::to_string(bad) + " segment(s)",
+                     "'" + sp.name + "' (level=" + level + ") has inconsistent values in " + std::to_string(bad) + " segment(s)",
                      bad});
     }
   }
@@ -135,10 +221,19 @@ inline void standardAnnotationLevels(Context<B>& c, vector<Violation>& out) {
 
 template <class B>
 inline void globalTokenIdConsistent(Context<B>& c, vector<Violation>& out) {
-  atoms::AtomArray copy = c.a;
-  atoms::addGlobalTokenIdAnnotation(copy);
+  const atoms::AtomArray& a = c.a;
+  const vector<int> starts = cif::residueSegments(a.site);
   long bad = 0;
-  for (size_t i = 0; i < c.a.n(); ++i) bad += copy.tokenId[i] != c.a.tokenId[i];
+  int next = 0;
+  for (size_t r = 0; r + 1 < starts.size(); ++r) {
+    const int s = starts[r], e = starts[r + 1];
+    if (a.atomize[s]) {
+      for (int i = s; i < e; ++i) bad += a.tokenId[i] != next++;
+    } else {
+      for (int i = s; i < e; ++i) bad += a.tokenId[i] != next;
+      ++next;
+    }
+  }
   if (bad) {
     out.push_back({"global_token_id_inconsistent",
                    "'token_id' annotation is inconsistent with recomputed values in " + std::to_string(bad) + " atom(s)", bad});
@@ -149,15 +244,28 @@ template <class B>
 inline void centroidAllOrNothing(Context<B>& c, vector<Violation>& out) {
   const vector<double>* centroid = floats3(c.a, "condition_ChainCentroid_1_atom");
   if (!centroid) return;
-  std::map<string, std::pair<bool, bool>> chains;   // some, all
+  std::map<std::string_view, std::pair<bool, bool>> chains;   // some, all
+  std::string_view lastChain;
+  std::pair<bool, bool>* lastSa = nullptr;
+  bool hasLast = false;
+  const double* cp = centroid->data();
   for (size_t i = 0; i < c.a.n(); ++i) {
-    auto& [some, all] = chains.try_emplace(chainOf(c.a, i), false, true).first->second;
-    const bool m = anyFinite3(&(*centroid)[i * 3]);
-    some = some || m;
-    all = all && m;
+    const std::string_view ch = chainOf(c.a, i);
+    std::pair<bool, bool>* sa;
+    if (hasLast && ch == lastChain) {
+      sa = lastSa;
+    } else {
+      sa = &chains.try_emplace(ch, false, true).first->second;
+      lastChain = ch;
+      lastSa = sa;
+      hasLast = true;
+    }
+    const bool m = anyFinite3(cp + i * 3);
+    sa->first = sa->first || m;
+    sa->second = sa->second && m;
   }
   long conditioned = 0;
-  vector<string> partial;
+  vector<std::string_view> partial;
   for (const auto& [chain, sa] : chains) {
     if (!sa.first) continue;
     ++conditioned;
@@ -165,7 +273,11 @@ inline void centroidAllOrNothing(Context<B>& c, vector<Violation>& out) {
   }
   if (!partial.empty()) {
     string list;
-    for (size_t k = 0; k < partial.size(); ++k) list += (k ? ", '" : "'") + partial[k] + "'";
+    for (size_t k = 0; k < partial.size(); ++k) {
+      list += (k ? ", '" : "'");
+      list.append(partial[k].data(), partial[k].size());
+      list.push_back('\'');
+    }
     out.push_back({"centroid_conditioning_partial_chain",
                    "chain(s) [" + list + "] have a centroid on only some of their atoms; the centroid is a per-chain "
                    "value and must cover every atom of the chain", (long)partial.size()});
@@ -256,53 +368,53 @@ template <class B>
 inline void bondLengths(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
   if (a.bonds.empty()) return;
-  const size_t n = a.n();
   const vector<int>* segMin = ints(a, "annotation_expsegmin_1_residue");
+  const double* const xs = a.site.x.data();
+  const double* const ys = a.site.y.data();
+  const double* const zs = a.site.z.data();
+  const double* const occ = a.site.occupancy.data();
   auto resolved = [&](int i) {
-    return std::isfinite(a.site.x[i]) && std::isfinite(a.site.y[i]) && std::isfinite(a.site.z[i]) &&
-           !(segMin && (*segMin)[i] != -1) && a.site.occupancy[i] > 0;
+    return std::isfinite(xs[i]) && std::isfinite(ys[i]) && std::isfinite(zs[i]) &&
+           !(segMin && (*segMin)[i] != -1) && occ[i] > 0;
   };
   auto tokenType = [&](int i) { return c.b.tokenType[a.tokenId[i]]; };
   auto inter = [&](const cif::Bond& bd) {
     return chainOf(a, bd.u) != chainOf(a, bd.v) || a.site.resId[bd.u] != a.site.resId[bd.v] ||
            a.site.insCode[bd.u] != a.site.insCode[bd.v];
   };
-  vector<uint8_t> outgoing(n, 0), incoming(n, 0);
+  // Fast filter: every bond with dx^2+dy^2+dz^2 <= 3.9 is strictly < 2.0 A (and finite), so skip
+  // polymerizationNames and 3-arg std::hypot completely on normal bonds.
   std::map<std::pair<string, int>, std::pair<string, string>> kindAtoms;
-  for (const cif::Bond& bd : a.bonds) {
-    if (!resolved(bd.u) || !resolved(bd.v) || !inter(bd)) continue;
-    for (const int end : {bd.u, bd.v}) {
-      auto key = std::make_pair(a.site.resName[end], tokenType(end));
-      if (!kindAtoms.count(key)) kindAtoms.emplace(std::move(key), polymerizationNames(a.site.resName[end], tokenType(end)));
-    }
-  }
-  if (!kindAtoms.empty()) {
-    // Cache the previous residue lookup (adjacent atoms almost always share resName & tokenType).
-    const string* lastRes = nullptr;
-    int lastRt = -1;
-    const std::pair<string, string>* lastPair = nullptr;
-    for (size_t i = 0; i < n; ++i) {
-      const int rt = tokenType((int)i);
-      if (!lastRes || *lastRes != a.site.resName[i] || lastRt != rt) {
-        auto it = kindAtoms.find({a.site.resName[i], rt});
-        lastRes = &a.site.resName[i];
-        lastRt = rt;
-        lastPair = (it != kindAtoms.end()) ? &it->second : nullptr;
-      }
-      if (!lastPair) continue;
-      if (!lastPair->first.empty() && a.site.atomName[i] == lastPair->first) outgoing[i] = 1;
-      if (!lastPair->second.empty() && a.site.atomName[i] == lastPair->second) incoming[i] = 1;
-    }
-  }
+  auto polyPair = [&](int k) -> const std::pair<string, string>& {
+    const int rt = tokenType(k);
+    auto key = std::make_pair(a.site.resName[k], rt);
+    auto it = kindAtoms.find(key);
+    if (it == kindAtoms.end())
+      it = kindAtoms.emplace(std::move(key), polymerizationNames(a.site.resName[k], rt)).first;
+    return it->second;
+  };
   long count = 0;
   double worst = 0;
   string details;
   int shown = 0;
   for (const cif::Bond& bd : a.bonds) {
-    if (!resolved(bd.u) || !resolved(bd.v)) continue;
     const int i = bd.u, j = bd.v;
-    const double d = std::hypot(a.site.x[i] - a.site.x[j], a.site.y[i] - a.site.y[j], a.site.z[i] - a.site.z[j]);
-    const bool polymer = inter(bd) && ((outgoing[i] && incoming[j]) || (incoming[i] && outgoing[j]));
+    if (!resolved(i) || !resolved(j)) continue;
+    const double dx = xs[i] - xs[j], dy = ys[i] - ys[j], dz = zs[i] - zs[j];
+    const double d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 <= 3.9) continue;
+    const double d = std::hypot(dx, dy, dz);
+    if (!(d > 2.0)) continue;
+    bool polymer = false;
+    if (inter(bd)) {
+      const auto& pi = polyPair(i);
+      const auto& pj = polyPair(j);
+      const bool outI = !pi.first.empty() && a.site.atomName[i] == pi.first;
+      const bool inI = !pi.second.empty() && a.site.atomName[i] == pi.second;
+      const bool outJ = !pj.first.empty() && a.site.atomName[j] == pj.first;
+      const bool inJ = !pj.second.empty() && a.site.atomName[j] == pj.second;
+      polymer = (outI && inJ) || (inI && outJ);
+    }
     const double limit = polymer ? 2.0 : 4.0;
     if (!(d > limit)) continue;
     ++count;
@@ -331,8 +443,7 @@ inline void unindexedCoordConditioning(Context<B>& c, vector<Violation>& out) {
   if (!idx) return;
   const vector<double>* crd = floats3(a, "condition_coordinate_1_atom");
   const vector<double>* intcrd = floats3(a, "condition_InternalCoordinate_1_atom");
-  vector<int> starts = residueStarts(a);
-  starts.push_back((int)a.n());
+  const vector<int>& starts = c.resStartsWithEnd();
   vector<int> bad;
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
     bool unindexed = false, coord = false;
@@ -357,13 +468,27 @@ template <class B>
 inline void conditioning(Context<B>& c, vector<Violation>& out) {
   const int M = tables::TOKEN_TO_IDX.at("<M>");
   long atomizedNotSeq = 0, nonBb = 0;
+  bool anyCandidate = false;
   for (int t = 0; t < c.nTok; ++t) {
-    if (c.b.tokenType[t] == tables::TT_ATOMIZED && c.b.conditionSequence[t] == M) ++atomizedNotSeq;
+    if (c.b.conditionSequence[t] != M) continue;
+    if (c.b.tokenType[t] == tables::TT_ATOMIZED) ++atomizedNotSeq;
+    if (!anyCandidate) {
+      for (int s = 0; s < 37; ++s) {
+        const size_t at = (size_t)t * 37 + s;
+        if (!c.b.atom37Mask[at]) continue;
+        if (std::isfinite(c.b.condCoord[at * 3]) || std::isfinite(c.b.condCoord[at * 3 + 1]) ||
+            std::isfinite(c.b.condCoord[at * 3 + 2]) || (c.b.coordGroup[at] != -1 && c.b.coordGroup[at] != 0)) {
+          anyCandidate = true;
+          break;
+        }
+      }
+    }
   }
   if (atomizedNotSeq) {
     out.push_back({"atomized_must_be_seq_conditioned",
                    std::to_string(atomizedNotSeq) + " atomized token(s) lack sequence conditioning", atomizedNotSeq});
   }
+  if (!anyCandidate) return;
   vector<uint8_t> backbone((size_t)c.nTok * 37, 0);
   const vector<int> slots = atoms::buildAtom37Slots(c.a);
   for (size_t i = 0; i < c.a.n(); ++i) {
@@ -372,14 +497,15 @@ inline void conditioning(Context<B>& c, vector<Violation>& out) {
         (c.a.isProteinBackbone[i] || c.a.isRnaBackbone[i] || c.a.isDnaBackbone[i]) ? 1 : 0;
   }
   for (int t = 0; t < c.nTok; ++t) {
+    if (c.b.conditionSequence[t] != M) continue;
     bool has = false;
     for (int s = 0; s < 37 && !has; ++s) {
       const size_t at = (size_t)t * 37 + s;
-      const bool cc = std::isfinite(c.b.condCoord[at * 3]) || std::isfinite(c.b.condCoord[at * 3 + 1]) ||
-                      std::isfinite(c.b.condCoord[at * 3 + 2]) || (c.b.coordGroup[at] != -1 && c.b.coordGroup[at] != 0);
-      has = cc && c.b.atom37Mask[at] && !backbone[at];
+      if (!c.b.atom37Mask[at] || backbone[at]) continue;
+      has = std::isfinite(c.b.condCoord[at * 3]) || std::isfinite(c.b.condCoord[at * 3 + 1]) ||
+            std::isfinite(c.b.condCoord[at * 3 + 2]) || (c.b.coordGroup[at] != -1 && c.b.coordGroup[at] != 0);
     }
-    if (has && c.b.conditionSequence[t] == M) ++nonBb;
+    if (has) ++nonBb;
   }
   if (nonBb) {
     out.push_back({"coord_conditioned_must_be_seq_conditioned",
@@ -411,25 +537,28 @@ inline void indexGroupConnectivity(Context<B>& c, vector<Violation>& out) {
   auto indexed = [&](int i) { return (idx ? (*idx)[i] != 0 : true) && !(a.atomize.size() == a.n() && a.atomize[i]); };
   auto link = [&](int i) { return polymerizationNames(a.site.resName[i], c.b.tokenType[a.tokenId[i]]); };
   auto standsIn = [&](int i) { return segMin && (*segMin)[i] != -1; };
-  auto leaving = [&](int i) { return a.site.atomName[i] == link(i).first || standsIn(i); };
-  auto entering = [&](int i) { return a.site.atomName[i] == link(i).second || standsIn(i); };
+  auto leaving = [&](int i) { return standsIn(i) || a.site.atomName[i] == link(i).first; };
+  auto entering = [&](int i) { return standsIn(i) || a.site.atomName[i] == link(i).second; };
   auto offending = [&](const cif::Bond& bd) {
     const int i = bd.u, j = bd.v;
-    return ((leaving(i) && entering(j)) || (entering(i) && leaving(j))) && indexed(i) && indexed(j) && group(i) != group(j);
+    if (group(i) == group(j) || !indexed(i) || !indexed(j)) return false;
+    return (leaving(i) && entering(j)) || (entering(i) && leaving(j));
   };
-  for (const cif::Bond& bd : a.bonds) {
-    if (!offending(bd)) continue;
-    long count = 0;
-    for (const cif::Bond& o : a.bonds) count += offending(o);
-    out.push_back({"backbone_bond_index_group",
-                   "Backbone-bonded " + a.site.chainId[bd.u] + std::to_string(a.site.resId[bd.u]) + "-" +
-                       a.site.chainId[bd.v] + std::to_string(a.site.resId[bd.v]) + " have different index groups (" +
-                       std::to_string(group(bd.u)) + ", " + std::to_string(group(bd.v)) +
-                       "), hiding connectivity from the model. Use one index group for the continuous indexed scaffold.",
-                   count});
-    return;
+  if (groups) {
+    for (const cif::Bond& bd : a.bonds) {
+      if (!offending(bd)) continue;
+      long count = 0;
+      for (const cif::Bond& o : a.bonds) count += offending(o);
+      out.push_back({"backbone_bond_index_group",
+                     "Backbone-bonded " + a.site.chainId[bd.u] + std::to_string(a.site.resId[bd.u]) + "-" +
+                         a.site.chainId[bd.v] + std::to_string(a.site.resId[bd.v]) + " have different index groups (" +
+                         std::to_string(group(bd.u)) + ", " + std::to_string(group(bd.v)) +
+                         "), hiding connectivity from the model. Use one index group for the continuous indexed scaffold.",
+                     count});
+      return;
+    }
   }
-  const vector<int> starts = atoms::tokenStarts(a);
+  const vector<int>& starts = c.tokStarts();
   vector<std::pair<int, int>> pairs;
   std::map<std::pair<int, int>, vector<int>> byGrpMol;
   for (int t = 0; t < c.nTok; ++t) {
@@ -438,12 +567,23 @@ inline void indexGroupConnectivity(Context<B>& c, vector<Violation>& out) {
   for (const auto& [gm, toks] : byGrpMol) {
     (void)gm;
     const size_t m = toks.size();
-    for (size_t i = 0; i < m; ++i) {
-      const int x = toks[i];
-      const auto* row = c.b.tokenBondPathLength.data() + (size_t)x * (size_t)c.nTok;
-      for (size_t j = i + 1; j < m; ++j) {
-        const int y = toks[j];
-        if (row[y] == 0) pairs.push_back({x, y});
+    if (m < 2) continue;
+    if (toks.back() - toks.front() + 1 == (int)m) {
+      const int lo = toks.front(), hi = toks.back();
+      for (int x = lo; x < hi; ++x) {
+        const auto* row = c.b.tokenBondPathLength.data() + (size_t)x * (size_t)c.nTok;
+        for (int y = x + 1; y <= hi; ++y) {
+          if (row[y] == 0) pairs.push_back({x, y});
+        }
+      }
+    } else {
+      for (size_t i = 0; i < m; ++i) {
+        const int x = toks[i];
+        const auto* row = c.b.tokenBondPathLength.data() + (size_t)x * (size_t)c.nTok;
+        for (size_t j = i + 1; j < m; ++j) {
+          const int y = toks[j];
+          if (row[y] == 0) pairs.push_back({x, y});
+        }
       }
     }
   }
@@ -541,88 +681,133 @@ inline bool isClose(double a, double b, bool equalNan = false) {
 template <class B>
 inline void sequenceProbabilities(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
-  vector<int> starts = residueStarts(a);
-  const size_t R = starts.size();
-  starts.push_back((int)a.n());
-  vector<std::array<double, 28>> probs(R);
-  vector<std::array<bool, 28>> spec(R);
-  for (auto& p : probs) p.fill(0);
-  for (auto& s : spec) s.fill(false);
+  const vector<int>& starts = c.resStartsWithEnd();
+  const size_t R = starts.size() > 0 ? starts.size() - 1 : 0;
+  static const std::array<string, 28> colNames = [] {
+    std::array<string, 28> names;
+    for (int ch = 0; ch < 28; ++ch) names[ch] = string("condition_sequence-probability-") + SEQ_PROB_TOKENS[ch] + "_1_residue";
+    return names;
+  }();
+  std::array<const vector<double>*, 28> cols{};
+  bool anyCol = false;
   for (int ch = 0; ch < 28; ++ch) {
-    const string tok = SEQ_PROB_TOKENS[ch];
-    const vector<double>* values = floats1(a, "condition_sequence-probability-" + tok + "_1_residue");
-    if (!values) continue;
-    long badMask = 0, badValue = 0;
-    for (size_t r = 0; r < R; ++r) {
-      const bool m0 = !std::isnan((*values)[starts[r]]);
-      bool mb = false, vb = false;
-      for (int i = starts[r]; i < starts[r + 1]; ++i) {
-        const bool m = !std::isnan((*values)[i]);
-        mb = mb || m != m0;
-        vb = vb || (m && !isClose((*values)[i], (*values)[starts[r]], true));
-      }
-      badMask += mb;
-      badValue += vb;
-      probs[r][ch] = (*values)[starts[r]];
-      spec[r][ch] = m0;
-    }
-    if (badMask) {
-      out.push_back({"sequence_probability_nonuniform_residue_mask",
-                     "sequence-probability-" + tok + " has a nonuniform mask in " + std::to_string(badMask) + " residue(s)", badMask});
-    }
-    if (badValue) {
-      out.push_back({"sequence_probability_nonuniform_residue_value",
-                     "sequence-probability-" + tok + " has nonuniform values in " + std::to_string(badValue) + " residue(s)", badValue});
-    }
+    cols[ch] = floats1(a, colNames[ch]);
+    if (cols[ch]) anyCol = true;
   }
   auto sit = a.ann.strings.find("condition_sequence_1_residue");
   const vector<string>* cSeq = sit == a.ann.strings.end() ? nullptr : &sit->second;
   vector<uint8_t> seqConditioned(R, 0);
-  bool anySpec = false, anySeq = false;
-  for (size_t r = 0; r < R; ++r) {
-    seqConditioned[r] = cSeq && (*cSeq)[starts[r]] != "<M>";
-    anySeq = anySeq || seqConditioned[r];
-    for (int ch = 0; ch < 28; ++ch) anySpec = anySpec || spec[r][ch];
+  bool anySeq = false;
+  if (cSeq) {
+    for (size_t r = 0; r < R; ++r) {
+      const uint8_t sc = (*cSeq)[starts[r]] != "<M>" ? 1 : 0;
+      seqConditioned[r] = sc;
+      anySeq = anySeq || (sc != 0);
+    }
   }
-  if (!anySpec && !anySeq) return;
-  static const std::set<string> AA = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
-                                      "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL"};
-  static const std::set<string> RNA = {"A", "C", "G", "U"}, DNA = {"DA", "DC", "DG", "DT"};
-  long nonfinite = 0, outOfRange = 0, wrongType = 0, exceeds = 0, below = 0, incomplete = 0, conflicting = 0;
+  if (!anyCol && !anySeq) return;
+
+  // Per-residue accumulators updated column-major (ch = 0..27), preserving exact ch-ascending FP summation order.
+  static const std::unordered_map<std::string_view, int> tokIdx = [] {
+    std::unordered_map<std::string_view, int> m;
+    m.reserve(64);
+    for (int ch = 0; ch < 28; ++ch) m.emplace(SEQ_PROB_TOKENS[ch], ch);
+    return m;
+  }();
+  vector<uint8_t> compatMask(R, 0);  // bit0=aa, bit1=rna, bit2=dna
+  vector<int8_t> targetCh(R, -1);
   for (size_t r = 0; r < R; ++r) {
     const string& res = a.site.resName[starts[r]];
-    const bool aa = AA.count(res) || res == "UNK" || res == "<M>";
-    const bool rna = RNA.count(res) || res == "N" || res == "<M>";
-    const bool dna = DNA.count(res) || res == "DN" || res == "<M>";
-    std::array<bool, 28> compatible{};
-    bool anyCompatible = false, fully = true, all = true;
-    double mass = 0;
-    for (int ch = 0; ch < 28; ++ch) {
-      compatible[ch] = ch < 20 ? aa : ch < 24 ? rna : dna;
-      anyCompatible = anyCompatible || compatible[ch];
-      fully = fully && (spec[r][ch] || !compatible[ch]);
-      all = all && spec[r][ch];
-      const double p = probs[r][ch];
-      const bool fin = std::isfinite(p);
-      if (spec[r][ch] && !fin) ++nonfinite;
-      if (spec[r][ch] && fin && (p < 0 || p > 1)) ++outOfRange;
-      if (spec[r][ch] && fin && p > 0 && !compatible[ch]) ++wrongType;
-      if (spec[r][ch] && fin) mass += p;
+    uint8_t cm = 0;
+    if (res == "<M>") {
+      cm = 7;
+    } else if (res == "UNK") {
+      cm = 1;
+    } else if (res == "N") {
+      cm = 2;
+    } else if (res == "DN") {
+      cm = 4;
+    } else if (auto it = tokIdx.find(res); it != tokIdx.end()) {
+      cm = it->second < 20 ? 1 : it->second < 24 ? 2 : 4;
     }
-    if (mass > 1 + 1e-6) ++exceeds;
-    const string target = cSeq ? (*cSeq)[starts[r]] : "<M>";
-    bool canonical = false;
-    for (const char* t : SEQ_PROB_TOKENS) canonical = canonical || target == t;
-    const bool noncanonical = seqConditioned[r] && !canonical;
-    if (anyCompatible && fully && !noncanonical && mass < 1 - 1e-6) ++below;
-    if (seqConditioned[r] && !all) ++incomplete;
+    compatMask[r] = cm;
     if (seqConditioned[r]) {
-      bool conflict = false;
-      for (int ch = 0; ch < 28; ++ch) {
-        conflict = conflict || (spec[r][ch] && !isClose(probs[r][ch], target == SEQ_PROB_TOKENS[ch] ? 1.0 : 0.0));
-      }
-      conflicting += conflict;
+      auto it = tokIdx.find((*cSeq)[starts[r]]);
+      if (it != tokIdx.end()) targetCh[r] = (int8_t)it->second;
     }
+  }
+
+  vector<double> mass(R, 0.0);
+  vector<uint8_t> fully(R, 1);
+  vector<uint8_t> all(R, 1);
+  vector<uint8_t> conflict(R, 0);
+  bool anySpec = false;
+  long nonfinite = 0, outOfRange = 0, wrongType = 0;
+  for (int ch = 0; ch < 28; ++ch) {
+    const vector<double>* values = cols[ch];
+    const uint8_t chBit = ch < 20 ? 1 : ch < 24 ? 2 : 4;
+    if (!values) {
+      for (size_t r = 0; r < R; ++r) {
+        all[r] = 0;
+        if (compatMask[r] & chBit) fully[r] = 0;
+      }
+      continue;
+    }
+    const double* const vp = values->data();
+    const bool skipInner = c.seqProbUniform[ch] != 0;
+    long badMask = 0, badValue = 0;
+    for (size_t r = 0; r < R; ++r) {
+      const int s0 = starts[r];
+      const double v0 = vp[s0];
+      const bool m0 = !std::isnan(v0);
+      if (!skipInner) {
+        const int s1 = starts[r + 1];
+        bool mb = false, vb = false;
+        for (int i = s0; i < s1; ++i) {
+          const double vi = vp[i];
+          const bool m = !std::isnan(vi);
+          mb = mb || m != m0;
+          vb = vb || (m && !isClose(vi, v0, true));
+        }
+        badMask += mb;
+        badValue += vb;
+      }
+      if (m0) {
+        anySpec = true;
+        const bool fin = std::isfinite(v0);
+        if (!fin) ++nonfinite;
+        else {
+          if (v0 < 0 || v0 > 1) ++outOfRange;
+          if (v0 > 0 && !(compatMask[r] & chBit)) ++wrongType;
+          mass[r] += v0;
+        }
+        if (seqConditioned[r] && !conflict[r]) {
+          if (!isClose(v0, targetCh[r] == ch ? 1.0 : 0.0)) conflict[r] = 1;
+        }
+      } else {
+        all[r] = 0;
+        if (compatMask[r] & chBit) fully[r] = 0;
+      }
+    }
+    if (badMask) {
+      const string tok = SEQ_PROB_TOKENS[ch];
+      out.push_back({"sequence_probability_nonuniform_residue_mask",
+                     "sequence-probability-" + tok + " has a nonuniform mask in " + std::to_string(badMask) + " residue(s)", badMask});
+    }
+    if (badValue) {
+      const string tok = SEQ_PROB_TOKENS[ch];
+      out.push_back({"sequence_probability_nonuniform_residue_value",
+                     "sequence-probability-" + tok + " has nonuniform values in " + std::to_string(badValue) + " residue(s)", badValue});
+    }
+  }
+  if (!anySpec && !anySeq) return;
+  long exceeds = 0, below = 0, incomplete = 0, conflicting = 0;
+  for (size_t r = 0; r < R; ++r) {
+    if (mass[r] > 1 + 1e-6) ++exceeds;
+    const bool noncanonical = seqConditioned[r] && targetCh[r] < 0;
+    if (compatMask[r] && fully[r] && !noncanonical && mass[r] < 1 - 1e-6) ++below;
+    if (seqConditioned[r] && !all[r]) ++incomplete;
+    conflicting += conflict[r];
   }
   auto push = [&](const char* check, long n, const string& msg) { if (n) out.push_back({check, msg, n}); };
   push("sequence_probability_nonfinite", nonfinite, std::to_string(nonfinite) + " specified sequence probability value(s) are not finite");
@@ -678,11 +863,12 @@ inline void centering(Context<B>& c, vector<Violation>& out) {
 template <class B>
 inline void supportsLocalLatent(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
-  const vector<int> starts = atoms::tokenStarts(a);
+  const vector<int>& starts = c.tokStarts();
   const vector<int>* idx = ints(a, "condition_index_1_residue");
   const vector<int>* segMin = ints(a, "annotation_expsegmin_1_residue");
   long missingRef = 0, invalid = 0, missing = 0;
-  for (size_t t = 0; t + 1 < starts.size(); ++t) {
+  const size_t nT = starts.size() > 0 ? std::min(starts.size() - 1, (size_t)std::max(c.nTok, 0)) : 0;
+  for (size_t t = 0; t < nT; ++t) {
     const int s = starts[t];
     bool inContext = false;
     for (int i = s; i < starts[t + 1]; ++i) inContext = inContext || (idx && !(*idx)[i]);
@@ -710,15 +896,23 @@ inline void supportsLocalLatent(Context<B>& c, vector<Violation>& out) {
 template <class B>
 inline void noOxtOnLocalLatent(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
-  std::map<string, int> residues;
-  for (const int s : residueStarts(a)) ++residues[chainOf(a, s)];
-  long bad = 0;
-  for (size_t i = 0; i < a.n(); ++i) {
-    if (a.site.atomName[i] != "OXT" || (a.atomize.size() == a.n() && a.atomize[i])) continue;
+  const size_t n = a.n();
+  vector<size_t> oxtCandidates;
+  const bool hasAtomize = a.atomize.size() == n;
+  for (size_t i = 0; i < n; ++i) {
+    if (a.site.atomName[i] != "OXT" || (hasAtomize && a.atomize[i])) continue;
     if (!c.b.supportsLocalLatent[a.tokenId[i]]) continue;
     const int ct = a.site.chainType[i];
-    const bool protein = ct == tables::CT_POLYPEPTIDE_D || ct == tables::CT_POLYPEPTIDE_L || ct == tables::CT_CYCLIC_PSEUDO_PEPTIDE;
-    if (protein && residues[chainOf(a, i)] > 1) ++bad;
+    if (ct == tables::CT_POLYPEPTIDE_D || ct == tables::CT_POLYPEPTIDE_L || ct == tables::CT_CYCLIC_PSEUDO_PEPTIDE)
+      oxtCandidates.push_back(i);
+  }
+  if (oxtCandidates.empty()) return;
+  std::map<std::string_view, int> residues;
+  const vector<int>& rStarts = c.resStartsWithEnd();
+  for (size_t r = 0; r + 1 < rStarts.size(); ++r) ++residues[chainOf(a, (size_t)rStarts[r])];
+  long bad = 0;
+  for (const size_t i : oxtCandidates) {
+    if (residues[chainOf(a, i)] > 1) ++bad;
   }
   if (bad) {
     out.push_back({"oxt_on_local_latent_token",
