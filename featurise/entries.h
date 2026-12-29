@@ -532,6 +532,8 @@ inline void addBatchImpl(Entries& e, BatchT& b, const BatchConsumeOptions& opts)
   if (!b.pairwiseUpper.empty()) emitF(p + "pairwiseUpper", b.pairwiseUpper);
   if (!b.pairwiseIsBond.empty()) emitF(p + "pairwiseIsBond", b.pairwiseIsBond);
   if (!b.pairwiseIsAngle.empty()) emitF(p + "pairwiseIsAngle", b.pairwiseIsAngle);
+  if (!b.symmetricChains.empty()) emitF(p + "symmetricChains", b.symmetricChains);
+  if (!b.planarIndex.empty()) emitF(p + "planarIndex", b.planarIndex);
 #endif
   if (!b.contactState.empty()) emitF(p + "contactState", b.contactState);
   if (!b.tokenDistanceRestraint.empty()) {
