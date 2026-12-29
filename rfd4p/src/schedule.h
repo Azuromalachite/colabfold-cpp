@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 #include "../../featurise/jsmath.h"
@@ -163,6 +164,22 @@ inline SamplerCfg defaultSampler() {
 }
 inline const char* modalityName(int which) { return which == 0 ? "bb_ca" : "local_latents"; }
 
+inline bool fitsFloat32(double x) {
+  return std::isfinite(x) && std::fabs(x) <= (double)std::numeric_limits<float>::max();
+}
+
+inline void validateTsrParams(const StepCfg& step) {
+  if (!fitsFloat32(step.tsrK) || !(step.tsrK > 0.0)) {
+    fprintf(stderr, "tsr_k must be finite and > 0, got %g\n", step.tsrK);
+    exit(1);
+  }
+  if (!std::isfinite(step.tsrSigma) || !(step.tsrSigma >= 0.0) ||
+      !std::isfinite(step.tsrSigma * step.tsrSigma)) {
+    fprintf(stderr, "tsr_sigma must be finite and >= 0 with finite square, got %g\n", step.tsrSigma);
+    exit(1);
+  }
+}
+
 /** Upstream's own checks on a sampler config, refused in its words (flow.js `resolveSampling`). */
 inline void validateSampler(const SamplerCfg& c) {
   for (const ModalityCfg& m : c.m) {
@@ -174,6 +191,7 @@ inline void validateSampler(const SamplerCfg& c) {
       fprintf(stderr, "Scale noise for sampling should be >= 0, got %g\n", m.step.scScaleNoise);
       exit(1);
     }
+    validateTsrParams(m.step);
     if (m.schedule.mode != "uniform" && m.schedule.mode != "power" && m.schedule.mode != "log") {
       fprintf(stderr, "Schedule mode not recognized %s\n", m.schedule.mode.c_str());
       exit(1);
@@ -205,6 +223,33 @@ inline double tsrRatio(double t, double k, double sigma) {
   if (t >= 1) return sigma == 0 ? 1.0 : k;      // the limit; inf / inf below
   const double snr = (t * t) / ((1 - t) * (1 - t));
   return (snr * sigma * sigma + 1) / ((snr * sigma * sigma) / k + 1);
+}
+
+inline void validateTsrSchedule(const std::vector<double>& ts, const StepCfg& step) {
+  validateTsrParams(step);
+  if (step.mode != "vf_tsr") return;
+  const double k = step.tsrK, sigma = step.tsrSigma, sigma2 = sigma * sigma;
+  for (size_t i = 0; i + 1 < ts.size(); ++i) {
+    const double t = ts[i];
+    if (t < 1.0) {
+      const double oneMinusT = 1.0 - t;
+      const double snr = (t * t) / (oneMinusT * oneMinusT);
+      const double s2 = snr * sigma2;
+      const double denom = s2 / k + 1.0;
+      if (!std::isfinite(snr) || !std::isfinite(s2) || !std::isfinite(denom) || !(denom > 0.0)) {
+        fprintf(stderr, "vf_tsr schedule overflows at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g)\n",
+                i, t, k, sigma);
+        exit(1);
+      }
+    }
+    const double r = tsrRatio(t, k, sigma);
+    const double r2 = r * r;
+    if (!fitsFloat32(r) || !(r > 0.0) || !std::isfinite(r2) || !(r2 > 0.0)) {
+      fprintf(stderr, "vf_tsr ratio out of range at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g, r=%g)\n",
+              i, t, k, sigma, r);
+      exit(1);
+    }
+  }
 }
 
 /** Whether a step of this modality draws noise - upstream's branches, per mode. */
@@ -275,6 +320,7 @@ inline std::vector<double> scheduleTsrSafe(const std::string& mode, double p, in
 // for `vf_tsr` (flow.js `noiseSchedule`).
 inline std::vector<double> noiseSchedule(const std::vector<double>& ts, const GtCfg& gtc,
                                          const StepCfg& step) {
+  validateTsrSchedule(ts, step);
   std::vector<double> g(ts.size() - 1, 0.0);
   if (gtc.mode == "ode") return g;
   for (size_t i = 0; i < g.size(); ++i) {
@@ -303,6 +349,11 @@ inline std::vector<double> noiseSchedule(const std::vector<double>& ts, const Gt
     if (step.mode == "vf_tsr") {
       const double r = tsrRatio(ts[i], step.tsrK, step.tsrSigma);
       v = v / (r * r);
+      if (!fitsFloat32(v)) {
+        fprintf(stderr, "vf_tsr noise schedule gt overflows float32 at step %zu (t=%g, tsr_k=%g, tsr_sigma=%g, gt=%g)\n",
+                i, ts[i], step.tsrK, step.tsrSigma, v);
+        exit(1);
+      }
     }
     g[i] = v;
   }
