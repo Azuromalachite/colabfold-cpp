@@ -133,5 +133,50 @@ int main() {
     require(r3.size() == 3 && r3[0] && !r3[1] && r3[2], "false segment stays false when minContacts == 0");
   }
   std::printf("PASS maskRegionsWithContacts bounds & false-region guards\n");
+
+  // 3. unindexedInsertionMapping() & designArray() bounds validation.
+  {
+    // Mismatched proposed.source / proposed.target lengths must not read proposed.target OOB.
+    Array a;
+    a.n = 1;
+    a.uii = {1};
+    a.tokenId = {0};
+    a.resName = {"ALA"};
+    std::vector<int> condIdx(37, 0);
+    Inputs in;
+    in.nTokens = 1;
+    in.condIndex = condIdx.data();
+    in.seq = {0x00414C41, 0};      // "ALA"
+    in.resName = {0x00414C41, 0};  // "ALA"
+    rfd4p::Insertion prop;
+    prop.source = {0, 1, 2};
+    prop.target = {0};             // shorter than source
+    const auto vals = unindexedInsertionMapping(a, in, prop);
+    require(vals.size() == 2 && vals[0].second == 0.0 && vals[1].second == 0.0,
+            "unindexedInsertionMapping handles target shorter than source");
+
+    // designArray() out-of-range token / resTok / condAt must throw std::out_of_range instead of OOB read.
+    rfd4p::AtomRecord rec;
+    rec.token = 5;
+    rec.resTok = 0;
+    Inputs smallIn;
+    smallIn.chainIid.assign(4, 0);
+    smallIn.compType.assign(8, 0);
+    smallIn.tok.assign(3, 0);
+    smallIn.seq.assign(2, 0);
+    smallIn.seqProb.assign(28, 0.f);
+    smallIn.hot.assign(37, 0);
+    expectThrows<std::out_of_range>([&] { (void)designArray({rec}, smallIn); },
+                                    "designArray OOB token must throw");
+    rec.token = 0;
+    rec.resTok = 5;
+    expectThrows<std::out_of_range>([&] { (void)designArray({rec}, smallIn); },
+                                    "designArray OOB resTok must throw");
+    rec.resTok = 0;
+    rec.condAt = 99;
+    expectThrows<std::out_of_range>([&] { (void)designArray({rec}, smallIn); },
+                                    "designArray OOB condAt must throw");
+  }
+  std::printf("PASS unindexedInsertionMapping & designArray bounds guards\n");
   return 0;
 }

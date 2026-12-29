@@ -307,6 +307,19 @@ inline Array designArray(const std::vector<AtomRecord>& rec, const Inputs& in) {
   for (int i = 0; i < a.n; ++i) {
     const AtomRecord& r = rec[i];
     const int t = r.resTok;
+    if (r.token < 0 || (size_t)r.token >= in.chainIid.size() / 4 ||
+        (size_t)r.token >= in.compType.size() / 8 || (size_t)r.token >= in.tok.size() / 3 ||
+        (!in.pnUnit.empty() && (size_t)r.token >= in.pnUnit.size() / 4) ||
+        (!in.tokMol.empty() && (size_t)r.token >= in.tokMol.size() / 2)) {
+      throw std::out_of_range("rfd4p::metrics::designArray: atom token index out of range");
+    }
+    if (t < 0 || (size_t)t >= in.seq.size() / 2 || (size_t)t >= in.seqProb.size() / 28 ||
+        (size_t)t >= in.tok.size() / 3) {
+      throw std::out_of_range("rfd4p::metrics::designArray: atom resTok index out of range");
+    }
+    if (r.condAt >= 0 && (size_t)r.condAt >= in.hot.size()) {
+      throw std::out_of_range("rfd4p::metrics::designArray: atom condAt index out of range");
+    }
     if (r.token != prevTok) {
       prevTok = r.token;
       cachedChainIid = unpackString(&in.chainIid[(size_t)r.token * 4], 4);
@@ -424,7 +437,8 @@ inline Values unindexedInsertionMapping(const Array& a, const Inputs& in, const 
   std::map<int, std::string> generated;
   for (const int s : tokenStarts(a)) generated[a.tokenId[s]] = a.resName[s];
   std::map<int, int> target;
-  for (size_t k = 0; k < proposed.source.size(); ++k) {
+  const size_t nProp = std::min(proposed.source.size(), proposed.target.size());
+  for (size_t k = 0; k < nProp; ++k) {
     if (proposed.target[k] >= 0) target[proposed.source[k]] = proposed.target[k];
   }
   int mismatches = 0;
