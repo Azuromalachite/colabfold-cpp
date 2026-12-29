@@ -70,6 +70,16 @@ void testEntriesZeroWords() {
   fs::remove_all(dir);
 }
 
+std::string quoteJson(const std::string& s) {
+  std::string o = "\"";
+  for (char c : s) {
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if (c == '\n') o += "\\n";
+    else o += c;
+  }
+  return o + "\"";
+}
+
 void testOfoldStreamParity() {
   namespace fs = std::filesystem;
   const fs::path base = fs::temp_directory_path() / ("ofold-zero-parity-" + std::to_string((long)getpid()));
@@ -80,8 +90,21 @@ void testOfoldStreamParity() {
   fs::create_directories(dMem);
   fs::create_directories(dStream);
 
+  // Use bundled GLY/GOL CCD entries in userCCD so the test runs fully offline with a clean $HOME.
+  fs::path fixtures = fs::path(__FILE__).parent_path() / "fixtures/ccd";
+  if (!fs::is_directory(fixtures)) fixtures = fs::is_directory("fixtures/ccd") ? "fixtures/ccd" : "featurise/fixtures/ccd";
+  const std::string ccd = slurp(fixtures / "GLY.cif") + slurp(fixtures / "GOL.cif");
+  assert(!ccd.empty());
+  const fs::path jobPath = base / "job.json";
+  {
+    std::ofstream jf(jobPath);
+    jf << R"({"name":"z","dialect":"alphafold3","version":2,"modelSeeds":[1],"sequences":[)"
+       << R"({"protein":{"id":"A","sequence":"GGG"}},{"ligand":{"id":"L","ccdCodes":["GOL"]}}],"userCCD":)"
+       << quoteJson(ccd) << "}";
+  }
+
   const std::vector<std::string> argv = {
-      dInto.string(), "--no-weights", "--family=ofold", "--sequence=ACDEF", "--seed=1"};
+      dInto.string(), "--no-weights", "--family=ofold", "--job=" + jobPath.string()};
   const lf::OfoldExport mem = lf::exportOfold(lf::Args(argv), /*streamZeroTemplates=*/false);
   const lf::OfoldExport stream = lf::exportOfold(lf::Args(argv), /*streamZeroTemplates=*/true);
 
