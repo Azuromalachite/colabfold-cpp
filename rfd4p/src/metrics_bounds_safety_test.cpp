@@ -120,5 +120,18 @@ int main() {
             "valid motif coords preserved when sibling grafted atom has condAt == -1");
   }
   std::printf("PASS coordsWithInsertion negative-index condAt guard\n");
+
+  // 2. maskRegionsWithContacts(): mismatched coord/cand lengths must not read/write OOB, and false segments stay false.
+  {
+    const std::vector<V3> pts3 = {{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {2.f, 0.f, 0.f}};
+    const auto r1 = maskRegionsWithContacts(pts3, {true}, 1, 0.5, 5.0);
+    require(r1.size() == 1 && r1[0], "coord.size() > cand.size() safe");
+    const auto r2 = maskRegionsWithContacts({{0.f, 0.f, 0.f}}, {true, true, true}, 0, 0.5, 5.0);
+    require(r2.size() == 3 && r2[0] && !r2[1] && !r2[2], "cand.size() > coord.size() safe");
+    // False segments must stay false even when minContacts <= 0!
+    const auto r3 = maskRegionsWithContacts(pts3, {true, false, true}, 0, 0.5, 5.0);
+    require(r3.size() == 3 && r3[0] && !r3[1] && r3[2], "false segment stays false when minContacts == 0");
+  }
+  std::printf("PASS maskRegionsWithContacts bounds & false-region guards\n");
   return 0;
 }

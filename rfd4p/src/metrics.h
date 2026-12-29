@@ -746,13 +746,14 @@ inline std::vector<bool> extendRegion(const std::vector<bool>& base, const std::
 }
 inline std::vector<bool> maskRegionsWithContacts(const std::vector<V3>& coord, const std::vector<bool>& cand,
                                                  int minContacts, double minD, double maxD) {
+  const size_t n = std::min(coord.size(), cand.size());
   std::vector<V3> ok;
   ok.reserve(coord.size());
   for (const V3& c : coord) if (!bad3(c)) ok.push_back(c);
-  if (ok.empty()) return std::vector<bool>(cand.size(), false);
-  std::vector<int> contacts(coord.size(), 0);
+  if (ok.empty() || n == 0) return std::vector<bool>(cand.size(), false);
+  std::vector<int> contacts(n, 0);
   const float maxHi = (float)(maxD * 1.0001 + 1e-4);
-  for (size_t i = 0; i < cand.size(); ++i) {
+  for (size_t i = 0; i < n; ++i) {
     if (!cand[i]) continue;
     const V3 ci = coord[i];
     if (bad3(ci)) continue;
@@ -771,9 +772,10 @@ inline std::vector<bool> maskRegionsWithContacts(const std::vector<V3>& coord, c
   }
   std::vector<bool> out(cand.size(), false);
   std::vector<size_t> edges;
-  for (size_t i = 0; i < cand.size(); ++i) if (cand[i] != (i == 0 ? false : (bool)cand[i - 1])) edges.push_back(i);
-  edges.push_back(coord.size());
+  for (size_t i = 0; i < n; ++i) if (cand[i] != (i == 0 ? false : (bool)cand[i - 1])) edges.push_back(i);
+  edges.push_back(n);
   for (size_t r = 0; r + 1 < edges.size(); ++r) {
+    if (!cand[edges[r]]) continue;
     int total = 0;
     for (size_t i = edges[r]; i < edges[r + 1]; ++i) total += contacts[i];
     if (total >= minContacts) for (size_t i = edges[r]; i < edges[r + 1]; ++i) out[i] = true;
