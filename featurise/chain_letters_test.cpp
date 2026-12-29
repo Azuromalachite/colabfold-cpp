@@ -11,8 +11,8 @@ static std::string letters(const std::vector<std::string>& ids) { auto v = lf::p
 
 int main() {
   require(letters({"A", "B"}) == "AB" && letters({"H", "L"}) == "HL", "one-letter ids stay");
-  require(letters({"H1", "L1"}) == "AB" && letters({"H", "LL"}) == "HB" && letters({"A", "AB"}) == "AB", "names that did not clash stay");
-  require(letters({"AA", "A"}) == "BA" && letters({"AA", "A", "B"}) == "CAB" && letters({"B", "BB"}) == "BA", "names that clashed differ");
+  require(letters({"H1", "L1"}) == "AB" && letters({"AA", "A"}) == "AB" && letters({"B", "BB", "C"}) == "ABC" && letters({"H", "LL"}) == "AB",
+          "by place as soon as one id is longer, as pdb.h");
   { std::vector<std::string> many; for (int i = 0; i < 70; ++i) many.push_back("c" + std::to_string(i));
     const std::string s = letters(many); require(s[0] == 'A' && s[61] == '9' && s[62] == 'A' && s[69] == 'H', "past 62 chains"); }
   auto charges = [](const char* smiles) { std::string s; for (auto& a : lf::chem::parseSmiles(smiles).atoms) s += std::to_string(a.charge) + " "; return s; };
