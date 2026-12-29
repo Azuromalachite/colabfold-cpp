@@ -193,90 +193,216 @@ inline std::string atomNameAt(const Batch& b, int token, int slot) {
   return name;
 }
 
+namespace structural_detail {
+
+constexpr uint64_t packAtomLit(const char* s) {
+  uint64_t v = 0, len = 0;
+  for (; s[len] != '\0'; ++len) v |= (uint64_t)(uint8_t)s[len] << (len * 8);
+  return v | (len << 32);
+}
+
+inline uint64_t packAtomNameAt(const int* chars) {
+  uint64_t v = 0, len = 0;
+  for (int c = 0; c < 4; ++c) {
+    const int x = chars[c];
+    if (x > 0) {
+      v |= (uint64_t)(uint8_t)(char)(x + 32) << (len * 8);
+      ++len;
+    }
+  }
+  return v | (len << 32);
+}
+
+constexpr bool isProteinBackbone(uint64_t k) {
+  switch (k) {
+    case packAtomLit("N"):
+    case packAtomLit("CA"):
+    case packAtomLit("C"):
+    case packAtomLit("O"):
+    case packAtomLit("OXT"):
+      return true;
+    default:
+      return false;
+  }
+}
+
+constexpr bool isNucleicBackbone(uint64_t k) {
+  switch (k) {
+    case packAtomLit("P"):
+    case packAtomLit("OP1"):
+    case packAtomLit("OP2"):
+    case packAtomLit("OP3"):
+    case packAtomLit("O1P"):
+    case packAtomLit("O2P"):
+    case packAtomLit("O3P"):
+    case packAtomLit("O5'"):
+    case packAtomLit("C5'"):
+    case packAtomLit("C4'"):
+    case packAtomLit("O4'"):
+    case packAtomLit("C3'"):
+    case packAtomLit("O3'"):
+    case packAtomLit("C2'"):
+    case packAtomLit("O2'"):
+    case packAtomLit("C1'"):
+    case packAtomLit("O5*"):
+    case packAtomLit("C5*"):
+    case packAtomLit("C4*"):
+    case packAtomLit("O4*"):
+    case packAtomLit("C3*"):
+    case packAtomLit("O3*"):
+    case packAtomLit("C2*"):
+    case packAtomLit("O2*"):
+    case packAtomLit("C1*"):
+    case packAtomLit("O5T"):
+    case packAtomLit("O3T"):
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace structural_detail
+
 inline StructuralLayout structuralLayout(const Batch& b) {
-  static const std::set<std::string> PROTEIN_BACKBONE = {"N", "CA", "C", "O", "OXT"};
-  static const std::set<std::string> NUCLEIC_BACKBONE = {"P", "OP1", "OP2", "OP3", "O1P", "O2P", "O3P", "O5'", "C5'",
-    "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'", "O5*", "C5*", "C4*", "O4*", "C3*", "O3*", "C2*", "O2*", "C1*", "O5T", "O3T"};
-  static const std::vector<std::string> PBB = {"CA", "N", "C"}, PSC = {"CB"}, NBB = {"C4'", "C4*", "C1'", "C1*"},
-    PUR = {"N9", "C4", "C8", "N7", "C5"}, PYR = {"N1", "C2", "C6", "C5", "C4"}, OTH = {"C1'", "C1*", "N9", "N1"};
+  using namespace structural_detail;
+  static constexpr uint64_t PBB[] = {packAtomLit("CA"), packAtomLit("N"), packAtomLit("C")};
+  static constexpr uint64_t PSC[] = {packAtomLit("CB")};
+  static constexpr uint64_t NBB[] = {packAtomLit("C4'"), packAtomLit("C4*"), packAtomLit("C1'"), packAtomLit("C1*")};
+  static constexpr uint64_t PUR[] = {packAtomLit("N9"), packAtomLit("C4"), packAtomLit("C8"), packAtomLit("N7"), packAtomLit("C5")};
+  static constexpr uint64_t PYR[] = {packAtomLit("N1"), packAtomLit("C2"), packAtomLit("C6"), packAtomLit("C5"), packAtomLit("C4")};
+  static constexpr uint64_t OTH[] = {packAtomLit("C1'"), packAtomLit("C1*"), packAtomLit("N9"), packAtomLit("N1")};
+
   StructuralLayout L;
-  int dense = b.dense, residueTokens = b.tokens;
+  const int dense = b.dense, residueTokens = b.tokens;
+  const size_t est = (size_t)std::max(residueTokens, 0) * 2u;
+  L.parent.reserve(est);
+  L.role.reserve(est);
+  L.sources.reserve(est);
+  L.pseudoBetaSlot.reserve(est);
+
+  std::vector<int> live, backbone, child;
+  std::vector<uint64_t> names;
+  live.reserve((size_t)std::max(dense, 0));
+  names.reserve((size_t)std::max(dense, 0));
+  backbone.reserve((size_t)std::max(dense, 0));
+  child.reserve((size_t)std::max(dense, 0));
+
+  const float* const refMask = b.refMask.data();
+  const int* const refChars = b.refAtomNameChars.data();
+
+  auto emitGroup = [&](int token, int role, const std::vector<int>& idxs, const uint64_t* pref, size_t nPref) {
+    L.parent.push_back(token);
+    L.role.push_back(role);
+    std::vector<int> src;
+    src.reserve(idxs.size());
+    for (int i : idxs) src.push_back(live[(size_t)i]);
+    L.sources.push_back(std::move(src));
+    int chosen = 0;
+    for (size_t p = 0; p < nPref; ++p) {
+      const uint64_t wanted = pref[p];
+      for (size_t at = 0; at < idxs.size(); ++at) {
+        if (names[(size_t)idxs[at]] == wanted) { chosen = (int)at; p = nPref; break; }
+      }
+    }
+    L.pseudoBetaSlot.push_back(chosen);
+  };
+
   for (int token = 0; token < residueTokens; ++token) {
-    std::vector<int> live;
-    for (int s = 0; s < dense; ++s) if (b.refMask[token * dense + s] != 0) live.push_back(s);
+    live.clear();
+    const size_t rowOff = (size_t)token * (size_t)dense;
+    for (int s = 0; s < dense; ++s) if (refMask[rowOff + (size_t)s] != 0.f) live.push_back(s);
     if (live.empty()) continue;
-    std::vector<std::string> names;
-    for (int s : live) names.push_back(atomNameAt(b, token, s));
+
     // (structural-tokens.js kindOfToken: a polymer residue's chain's kind; a token of no residue a ligand's, or a free
     // standard residue's by its CCD kind - stock OpenDDE splits a free DA, A and ALA; anything else refused)
-    int r = b.residueOfToken[token];
-    std::string kind;
+    enum Kind { K_OTHER = 0, K_PROTEIN = 1, K_DNA = 2, K_RNA = 3 };
+    Kind kind = K_OTHER;
+    const int r = b.residueOfToken[(size_t)token];
     if (r >= 0) {
-      int chain = r < (int)b.chainOfResidue.size() ? (int)b.chainOfResidue[r] : -1;
+      const int chain = r < (int)b.chainOfResidue.size() ? (int)b.chainOfResidue[(size_t)r] : -1;
       if (chain < 0 || chain >= (int)b.chainKinds.size())
         throw std::runtime_error("structural tokens: no chain kind for token " + std::to_string(token) + "'s residue " + std::to_string(r));
-      kind = b.chainKinds[chain];
+      const std::string& ks = b.chainKinds[(size_t)chain];
+      if (ks == "protein") kind = K_PROTEIN;
+      else if (ks == "dna") kind = K_DNA;
+      else if (ks == "rna") kind = K_RNA;
     } else {
       if (token >= (int)b.isLigand.size()) throw std::runtime_error("structural tokens: token " + std::to_string(token) + " has no residue and no isLigand");
-      kind = b.isLigand[token] ? "ligand" : b.isDna[token] ? "dna" : b.isRna[token] ? "rna" : "protein";
+      if (b.isLigand[(size_t)token]) kind = K_OTHER;
+      else if (b.isDna[(size_t)token]) kind = K_DNA;
+      else if (b.isRna[(size_t)token]) kind = K_RNA;
+      else kind = K_PROTEIN;
     }
-    int restype = b.aatype[token];
-    bool polymer = kind == "protein" ? restype <= 20 : (kind == "dna" || kind == "rna") ? (restype >= 22 && restype <= 30) : false;
-    struct G { int role; std::vector<int> indices; std::vector<std::string> preference; };
-    std::vector<G> groups;
+
+    const int restype = b.aatype[(size_t)token];
+    const bool polymer = (kind == K_PROTEIN) ? (restype <= 20)
+                                             : (kind == K_DNA || kind == K_RNA) ? (restype >= 22 && restype <= 30) : false;
     if (polymer && live.size() > 1) {
-      const auto& set = kind == "protein" ? PROTEIN_BACKBONE : NUCLEIC_BACKBONE;
-      std::vector<int> backbone, child;
-      for (size_t i = 0; i < live.size(); ++i) (set.count(names[i]) ? backbone : child).push_back((int)i);
-      int bbRole = kind == "protein" ? 1 : kind == "dna" ? 3 : 5, chRole = kind == "protein" ? 2 : kind == "dna" ? 4 : 6;
-      const auto& bbCentre = kind == "protein" ? PBB : NBB;
+      names.clear();
+      backbone.clear();
+      child.clear();
+      const bool isProt = (kind == K_PROTEIN);
+      for (size_t i = 0; i < live.size(); ++i) {
+        const uint64_t k = packAtomNameAt(refChars + (rowOff + (size_t)live[i]) * 4u);
+        names.push_back(k);
+        const bool isBb = isProt ? isProteinBackbone(k) : isNucleicBackbone(k);
+        (isBb ? backbone : child).push_back((int)i);
+      }
+      const int bbRole = isProt ? 1 : (kind == K_DNA ? 3 : 5);
+      const int chRole = isProt ? 2 : (kind == K_DNA ? 4 : 6);
+      const uint64_t* bbPref = isProt ? PBB : NBB;
+      const size_t bbPrefN = isProt ? (sizeof(PBB) / sizeof(PBB[0])) : (sizeof(NBB) / sizeof(NBB[0]));
       if (backbone.empty() || child.empty()) {
-        std::vector<int> all;
-        for (size_t i = 0; i < live.size(); ++i) all.push_back((int)i);
-        groups.push_back({bbRole, all, bbCentre});
+        // Every live atom belongs to the single emitted group, so reuse `backbone` / `child` directly.
+        const auto& all = child.empty() ? backbone : child;
+        emitGroup(token, bbRole, all, bbPref, bbPrefN);
       } else {
-        bool purine = restype == 22 || restype == 23 || restype == 26 || restype == 27;
-        bool pyrimidine = restype == 24 || restype == 25 || restype == 28 || restype == 29;
-        const auto& chCentre = kind == "protein" ? PSC : purine ? PUR : pyrimidine ? PYR : OTH;
-        groups.push_back({bbRole, backbone, bbCentre});
-        groups.push_back({chRole, child, chCentre});
+        const bool purine = restype == 22 || restype == 23 || restype == 26 || restype == 27;
+        const bool pyrimidine = restype == 24 || restype == 25 || restype == 28 || restype == 29;
+        const uint64_t* chPref = isProt ? PSC : purine ? PUR : pyrimidine ? PYR : OTH;
+        const size_t chPrefN = isProt ? (sizeof(PSC) / sizeof(PSC[0]))
+                                      : purine ? (sizeof(PUR) / sizeof(PUR[0]))
+                                      : pyrimidine ? (sizeof(PYR) / sizeof(PYR[0]))
+                                                   : (sizeof(OTH) / sizeof(OTH[0]));
+        emitGroup(token, bbRole, backbone, bbPref, bbPrefN);
+        emitGroup(token, chRole, child, chPref, chPrefN);
       }
     } else {
-      for (size_t i = 0; i < live.size(); ++i) groups.push_back({0, {(int)i}, {names[i]}});
-    }
-    for (auto& g : groups) {
-      L.parent.push_back(token);
-      L.role.push_back(g.role);
-      std::vector<int> src;
-      for (int i : g.indices) src.push_back(live[i]);
-      L.sources.push_back(src);
-      int chosen = 0;
-      bool found = false;
-      for (auto& wanted : g.preference) {
-        for (size_t at = 0; at < g.indices.size(); ++at)
-          if (names[g.indices[at]] == wanted) { chosen = (int)at; found = true; break; }
-        if (found) break;
+      for (int s : live) {
+        L.parent.push_back(token);
+        L.role.push_back(0);
+        L.sources.push_back({s});
+        L.pseudoBetaSlot.push_back(0);
       }
-      L.pseudoBetaSlot.push_back(chosen);
     }
   }
-  int n = L.tokens = (int)L.parent.size();
-  L.twin.assign(n, -1);
-  std::map<int, std::vector<int>> members;
-  for (int i = 0; i < n; ++i) members[L.parent[i]].push_back(i);
-  for (auto& [p, g] : members) if (g.size() == 2) { L.twin[g[0]] = g[1]; L.twin[g[1]] = g[0]; }
-  L.prevParent.assign(n, -1); L.nextParent.assign(n, -1);
-  for (int i = 0; i < n; ++i) {
-    int token = L.parent[i];
-    if (token - 1 >= 0 && b.asymId[token - 1] == b.asymId[token]) L.prevParent[i] = token - 1;
-    if (token + 1 < residueTokens && b.asymId[token + 1] == b.asymId[token]) L.nextParent[i] = token + 1;
+
+  const int n = L.tokens = (int)L.parent.size();
+  L.twin.assign((size_t)n, -1);
+  for (int i = 0; i < n;) {
+    int j = i + 1;
+    while (j < n && L.parent[(size_t)j] == L.parent[(size_t)i]) ++j;
+    if (j - i == 2) { L.twin[(size_t)i] = i + 1; L.twin[(size_t)(i + 1)] = i; }
+    i = j;
   }
-  L.residueAtomGather.assign(residueTokens * dense, -1);
-  for (int i = 0; i < n; ++i)
-    for (size_t at = 0; at < L.sources[i].size(); ++at) L.residueAtomGather[L.parent[i] * dense + L.sources[i][at]] = i * dense + (int)at;
-  L.residueRepToken.assign(residueTokens, 0);
-  std::vector<char> seen(residueTokens, 0);
-  for (int i = 0; i < n; ++i) if (!seen[L.parent[i]]) { L.residueRepToken[L.parent[i]] = i; seen[L.parent[i]] = 1; }
+  L.prevParent.assign((size_t)n, -1);
+  L.nextParent.assign((size_t)n, -1);
+  const int* const asym = b.asymId.data();
+  for (int i = 0; i < n; ++i) {
+    const int token = L.parent[(size_t)i];
+    const int aid = asym[(size_t)token];
+    if (token - 1 >= 0 && asym[(size_t)(token - 1)] == aid) L.prevParent[(size_t)i] = token - 1;
+    if (token + 1 < residueTokens && asym[(size_t)(token + 1)] == aid) L.nextParent[(size_t)i] = token + 1;
+  }
+  L.residueAtomGather.assign((size_t)residueTokens * (size_t)dense, -1);
+  for (int i = 0; i < n; ++i) {
+    const size_t base = (size_t)L.parent[(size_t)i] * (size_t)dense;
+    const auto& src = L.sources[(size_t)i];
+    for (size_t at = 0; at < src.size(); ++at)
+      L.residueAtomGather[base + (size_t)src[at]] = i * dense + (int)at;
+  }
+  L.residueRepToken.assign((size_t)residueTokens, 0);
+  for (int i = n - 1; i >= 0; --i) L.residueRepToken[(size_t)L.parent[(size_t)i]] = i;
   return L;
 }
 
