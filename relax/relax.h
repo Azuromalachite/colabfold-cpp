@@ -24,7 +24,7 @@
 #include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #endif
 #ifdef _OPENMP
@@ -1257,7 +1257,7 @@ inline void finishRowPair(
     r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
 }
 
-#elif defined(__aarch64__) || defined(_M_ARM64)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
 struct NbRowAcc {
     double fx0, fy0, fz0, e0, fx1, fy1, fz1, e1;
     int i0, i1, split, curJ;

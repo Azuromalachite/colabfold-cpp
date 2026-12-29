@@ -38,7 +38,7 @@
 #if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__CUDACC__)
 #include <arm_neon.h>
 #endif
 
@@ -372,7 +372,7 @@ class JsonReader {
       }
       i += 16;
     }
-#elif defined(__aarch64__) && defined(__ARM_NEON)
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(__CUDACC__)
     while (i + 16 <= n) {
       const uint8x16_t v = vld1q_u8((const unsigned char*)d + i);
       uint8x16_t hit = vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\')));
