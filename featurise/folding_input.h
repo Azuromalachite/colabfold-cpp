@@ -12,6 +12,16 @@
 #include "af3_export.h"
 #include "../structure.h"
 
+#undef LF_INPUT_ARM_NEON
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#  define LF_INPUT_ARM_NEON 1
+#  include <arm_neon.h>
+#else
+#  define LF_INPUT_ARM_NEON 0
+#endif
+
 namespace lf::input {
 inline bool af2(const std::string& model) { return model == "af2_ptm" || model == "af2_multimer"; }
 inline bool ef2(const std::string& model) { return model.rfind("esmfold2", 0) == 0; }
@@ -110,6 +120,44 @@ inline std::pair<std::string, Json> controls(const Block& block) {
   return {mode, payload};
 }
 
+#if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
+__attribute__((target("avx2")))
+inline bool validateMsaLineAvx2(const char* d, size_t a, size_t b, size_t& outWidth) noexcept {
+  const __m256i kBiasUpper = _mm256_set1_epi8(63);    // c + 63 < -102 (signed) iff c in ['A'..'Z']
+  const __m256i kBiasLower = _mm256_set1_epi8(31);    // c + 31 < -102 (signed) iff c in ['a'..'z']
+  const __m256i kBiasDashDot = _mm256_set1_epi8(83);  // c + 83 < -126 (signed) iff c in {'-', '.'}
+  const __m256i kLimit = _mm256_set1_epi8(-102);
+  const __m256i kLimit2 = _mm256_set1_epi8(-126);
+  const __m256i kDash = _mm256_set1_epi8('-');
+  const __m256i kZero = _mm256_setzero_si256();
+  size_t i = a;
+  size_t width = 0;
+  while (i + 32 <= b) {
+    const size_t chunkEnd = std::min(b, i + 32 * 255);  // <=255 blocks prevents uint8 lane overflow
+    __m256i sumAligned = kZero;
+    __m256i allValid = _mm256_set1_epi8(-1);
+    for (; i + 32 <= chunkEnd; i += 32) {
+      const __m256i v = _mm256_loadu_si256((const __m256i*)(d + i));
+      const __m256i isUpper = _mm256_cmpgt_epi8(kLimit, _mm256_add_epi8(v, kBiasUpper));
+      const __m256i isLower = _mm256_cmpgt_epi8(kLimit, _mm256_add_epi8(v, kBiasLower));
+      const __m256i isDashDot = _mm256_cmpgt_epi8(kLimit2, _mm256_add_epi8(v, kBiasDashDot));
+      const __m256i isDash = _mm256_cmpeq_epi8(v, kDash);
+      const __m256i isAligned = _mm256_or_si256(isUpper, isDash);
+      sumAligned = _mm256_sub_epi8(sumAligned, isAligned);
+      allValid = _mm256_and_si256(allValid, _mm256_or_si256(_mm256_or_si256(isUpper, isLower), isDashDot));
+    }
+    if ((uint32_t)_mm256_movemask_epi8(allValid) != 0xFFFFFFFFu) { outWidth = i; return false; }
+    const __m256i sad = _mm256_sad_epu8(sumAligned, kZero);
+    const __m128i lo = _mm256_castsi256_si128(sad);
+    const __m128i hi = _mm256_extracti128_si256(sad, 1);
+    const __m128i s = _mm_add_epi64(lo, hi);
+    width += (size_t)_mm_cvtsi128_si32(s) + (size_t)_mm_cvtsi128_si32(_mm_srli_si128(s, 8));
+  }
+  outWidth = width;
+  return true;
+}
+#endif
+
 inline void validateMsa(const std::string& text, size_t length, const std::string& where) {
   if (text.empty()) return;
   // 0 = insertion ('a'..'z' or Stockholm/Infernal '.'), 1 = aligned ('A'..'Z' or '-'), 2 = invalid.
@@ -122,6 +170,13 @@ inline void validateMsa(const std::string& text, size_t length, const std::strin
     t[(unsigned char)'-'] = 1;
     return t;
   }();
+  auto isWs = [](unsigned char c) noexcept -> bool {
+    // Match trimWs even when a caller has selected a different LC_CTYPE.
+    return c == ' ' || (unsigned)(c - '\t') < 5u || (c >= 0x80u && std::isspace(c));
+  };
+#if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = detail::hasAvx2();
+#endif
   const char* const d = text.data();
   const size_t n = text.size();
   size_t pos = 0, row = 0, width = 0;
@@ -134,39 +189,78 @@ inline void validateMsa(const std::string& text, size_t length, const std::strin
     const size_t lineEnd = nl ? (size_t)(nl - d) : n;
     size_t a = pos, b = lineEnd;
     pos = nl ? (lineEnd + 1) : n;
-    // Match trimWs even when a caller has selected a different LC_CTYPE.
-    while (a < b && std::isspace((unsigned char)d[a])) ++a;
-    while (b > a && std::isspace((unsigned char)d[b - 1])) --b;
+    while (a < b && isWs((unsigned char)d[a])) ++a;
+    while (b > a && isWs((unsigned char)d[b - 1])) --b;
     if (a == b || d[a] == '#') continue;
     if (d[a] == '>') { check(); ++row; width = 0; }
     else {
       if (!row) throw std::runtime_error(where + " must be FASTA/A3M text beginning with >");
       uint8_t bad = 0;
       size_t i = a;
-#if LF_JSON_SIMD && !defined(__CUDACC__)
-      const __m128i kBiasUpper = _mm_set1_epi8(63);    // c + 63 < -102 (signed) iff c in ['A'..'Z']
-      const __m128i kBiasLower = _mm_set1_epi8(31);    // c + 31 < -102 (signed) iff c in ['a'..'z']
-      const __m128i kLimit = _mm_set1_epi8(-102);
-      const __m128i kDash = _mm_set1_epi8('-');
-      const __m128i kDot = _mm_set1_epi8('.');
-      const __m128i kZero = _mm_setzero_si128();
-      while (i + 16 <= b) {
-        const size_t chunkEnd = std::min(b, i + 16 * 128);  // <=128 blocks prevents uint8 lane overflow
-        __m128i sumAligned = kZero;
-        __m128i allValid = _mm_set1_epi8(-1);
-        for (; i + 16 <= chunkEnd; i += 16) {
-          const __m128i v = _mm_loadu_si128((const __m128i*)(d + i));
-          const __m128i isUpper = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasUpper), kLimit);
-          const __m128i isLower = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasLower), kLimit);
-          const __m128i isDash = _mm_cmpeq_epi8(v, kDash);
-          const __m128i isDot = _mm_cmpeq_epi8(v, kDot);
-          const __m128i isAligned = _mm_or_si128(isUpper, isDash);
-          sumAligned = _mm_sub_epi8(sumAligned, isAligned);
-          allValid = _mm_and_si128(allValid, _mm_or_si128(isAligned, _mm_or_si128(isLower, isDot)));
+#if LF_JSON_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && (b - i) >= 32) {
+        size_t wAdd = 0;
+        if (!validateMsaLineAvx2(d, i, b, wAdd)) bad = 1;
+        else {
+          width += wAdd;
+          i += ((b - i) & ~(size_t)31);
         }
-        if (_mm_movemask_epi8(allValid) != 0xFFFF) { bad = 1; break; }
-        const __m128i sad = _mm_sad_epu8(sumAligned, kZero);
-        width += (size_t)_mm_cvtsi128_si32(sad) + (size_t)_mm_cvtsi128_si32(_mm_srli_si128(sad, 8));
+      }
+#endif
+#if LF_JSON_SIMD && !defined(__CUDACC__)
+      if (!bad && (b - i) >= 16) {
+        const __m128i kBiasUpper = _mm_set1_epi8(63);    // c + 63 < -102 (signed) iff c in ['A'..'Z']
+        const __m128i kBiasLower = _mm_set1_epi8(31);    // c + 31 < -102 (signed) iff c in ['a'..'z']
+        const __m128i kBiasDashDot = _mm_set1_epi8(83);  // c + 83 < -126 (signed) iff c in {'-', '.'}
+        const __m128i kLimit = _mm_set1_epi8(-102);
+        const __m128i kLimit2 = _mm_set1_epi8(-126);
+        const __m128i kDash = _mm_set1_epi8('-');
+        const __m128i kZero = _mm_setzero_si128();
+        while (i + 16 <= b) {
+          const size_t chunkEnd = std::min(b, i + 16 * 255);  // <=255 blocks prevents uint8 lane overflow
+          __m128i sumAligned = kZero;
+          __m128i allValid = _mm_set1_epi8(-1);
+          for (; i + 16 <= chunkEnd; i += 16) {
+            const __m128i v = _mm_loadu_si128((const __m128i*)(d + i));
+            const __m128i isUpper = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasUpper), kLimit);
+            const __m128i isLower = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasLower), kLimit);
+            const __m128i isDashDot = _mm_cmplt_epi8(_mm_add_epi8(v, kBiasDashDot), kLimit2);
+            const __m128i isDash = _mm_cmpeq_epi8(v, kDash);
+            const __m128i isAligned = _mm_or_si128(isUpper, isDash);
+            sumAligned = _mm_sub_epi8(sumAligned, isAligned);
+            allValid = _mm_and_si128(allValid, _mm_or_si128(_mm_or_si128(isUpper, isLower), isDashDot));
+          }
+          if (_mm_movemask_epi8(allValid) != 0xFFFF) { bad = 1; break; }
+          const __m128i sad = _mm_sad_epu8(sumAligned, kZero);
+          width += (size_t)_mm_cvtsi128_si32(sad) + (size_t)_mm_cvtsi128_si32(_mm_srli_si128(sad, 8));
+        }
+      }
+#elif LF_INPUT_ARM_NEON
+      if (!bad && (b - i) >= 16) {
+        const uint8x16_t vA = vdupq_n_u8('A');
+        const uint8x16_t va = vdupq_n_u8('a');
+        const uint8x16_t vDash = vdupq_n_u8('-');
+        const uint8x16_t v26 = vdupq_n_u8(26);
+        const uint8x16_t v2 = vdupq_n_u8(2);
+        const uint8x16_t vZero = vdupq_n_u8(0);
+        const uint8x16_t vAll = vdupq_n_u8(0xFF);
+        while (i + 16 <= b) {
+          const size_t chunkEnd = std::min(b, i + 16 * 255);  // <=255 blocks prevents uint8 lane overflow
+          uint8x16_t sumAligned = vZero;
+          uint8x16_t allValid = vAll;
+          for (; i + 16 <= chunkEnd; i += 16) {
+            const uint8x16_t v = vld1q_u8((const uint8_t*)(d + i));
+            const uint8x16_t isUpper = vcltq_u8(vsubq_u8(v, vA), v26);
+            const uint8x16_t isLower = vcltq_u8(vsubq_u8(v, va), v26);
+            const uint8x16_t isDash = vceqq_u8(v, vDash);
+            const uint8x16_t isDashDot = vcltq_u8(vsubq_u8(v, vDash), v2);  // '-' (45) and '.' (46) are adjacent
+            const uint8x16_t isAligned = vorrq_u8(isUpper, isDash);
+            sumAligned = vsubq_u8(sumAligned, isAligned);
+            allValid = vandq_u8(allValid, vorrq_u8(vorrq_u8(isUpper, isLower), isDashDot));
+          }
+          if (vminvq_u8(allValid) != 0xFF) { bad = 1; break; }
+          width += (size_t)vaddlvq_u8(sumAligned);
+        }
       }
 #endif
       if (!bad) {
@@ -420,24 +514,27 @@ inline std::string structuralReference(const Block& entry, const std::string& co
                                        const ComponentSource& source) {
   const auto& atoms = entry.at("chem_comp_atom");
   bool coordinates = false;
-  for (const auto& [key, values] : atoms)
-    if (key.find("Cartn_") != std::string::npos)
-      for (const auto& v : values) coordinates |= std::isfinite(rfd4p::cif::safeFloat(v));
+  for (const auto& [key, values] : atoms) {
+    if (key.find("Cartn_") == std::string::npos) continue;
+    for (const auto& v : values) {
+      if (std::isfinite(rfd4p::cif::safeFloat(v))) { coordinates = true; break; }
+    }
+    if (coordinates) break;
+  }
   if (coordinates) {
-    Block completed = entry;
     // AtomWorks omits this field. Recover only missing metadata from an unchanged
     // named graph; preserve explicit unknowns and every authored coordinate.
-    if (!entry.at("chem_comp").count("one_letter_code")) {
-      std::string text;
-      try { text = source.file.empty() ? ccdText(code, false) : ccdFileText(source.file, code); }
-      catch (const std::runtime_error&) {} // A complete custom component needs no dictionary.
-      if (!text.empty()) {
-        const auto reference = cif(text);
-        const auto graph = referenceGraph(entry);
-        if (!graph.empty() && graph == referenceGraph(reference) && reference.count("chem_comp") &&
-            reference.at("chem_comp").count("one_letter_code"))
-          completed["chem_comp"]["one_letter_code"] = reference.at("chem_comp").at("one_letter_code");
-      }
+    if (entry.at("chem_comp").count("one_letter_code")) return serialize(entry, code);
+    Block completed = entry;
+    std::string text;
+    try { text = source.file.empty() ? ccdText(code, false) : ccdFileText(source.file, code); }
+    catch (const std::runtime_error&) {} // A complete custom component needs no dictionary.
+    if (!text.empty()) {
+      const auto reference = cif(text);
+      const auto graph = referenceGraph(entry);
+      if (!graph.empty() && graph == referenceGraph(reference) && reference.count("chem_comp") &&
+          reference.at("chem_comp").count("one_letter_code"))
+        completed["chem_comp"]["one_letter_code"] = reference.at("chem_comp").at("one_letter_code");
     }
     return serialize(completed, code);
   }
@@ -526,32 +623,39 @@ inline void validateAtomIdentities(const rfd4p::cif::AtomSite& atoms, const Comp
   const bool fixedLigRef = annotatedPolicy(model).fixedLigandReference;
   const AtomElMap* lastMap = nullptr;
   std::string lastCode;
+  bool lastIsPoly = false;
   bool lastFixed = false;
   for (size_t i = 0; i < atoms.n; ++i) {
     if (rfd4p::links::isHydrogen(atoms.element[i])) continue; // Predictors consume heavy atoms.
     if (isWater(atoms.resName[i])) continue;                    // Dropped by structural().
     const auto& code = atoms.resName[i];
-    // Canonical polymers use fixed exporter tables; BioEmu also uses these for
-    // canonical CCD ligands. All other entries follow ComponentSource precedence.
-    const bool fixed = (atoms.isPolymer[i] || fixedLigRef) && standard.count(code);
+    const bool isPoly = atoms.isPolymer[i];
     const AtomElMap* atomEl = nullptr;
-    if (lastMap && lastFixed == fixed && code == lastCode) {
+    if (lastMap && lastIsPoly == isPoly && code == lastCode) {
       atomEl = lastMap;
     } else {
-      auto& byCode = refMap[fixed ? 1 : 0];
-      auto it = byCode.find(code);
-      if (it == byCode.end()) {
-        const Component comp = fixed ? parseCcdComponent(standard.at(code)) : components.get(code);
-        AtomElMap m;
-        m.reserve(comp.graph.names.size() * 2 + 1);
-        for (size_t k = 0; k < comp.graph.names.size(); ++k)
-          m.emplace(comp.graph.names[k], upper(comp.graph.elements[k]));
-        it = byCode.emplace(code, std::move(m)).first;
+      // Canonical polymers use fixed exporter tables; BioEmu also uses these for
+      // canonical CCD ligands. All other entries follow ComponentSource precedence.
+      const bool fixed = (isPoly || fixedLigRef) && standard.count(code);
+      if (lastMap && lastFixed == fixed && code == lastCode) {
+        atomEl = lastMap;
+      } else {
+        auto& byCode = refMap[fixed ? 1 : 0];
+        auto it = byCode.find(code);
+        if (it == byCode.end()) {
+          const Component comp = fixed ? parseCcdComponent(standard.at(code)) : components.get(code);
+          AtomElMap m;
+          m.reserve(comp.graph.names.size() * 2 + 1);
+          for (size_t k = 0; k < comp.graph.names.size(); ++k)
+            m.emplace(comp.graph.names[k], upper(comp.graph.elements[k]));
+          it = byCode.emplace(code, std::move(m)).first;
+        }
+        atomEl = &it->second;
+        lastFixed = fixed;
       }
-      atomEl = &it->second;
       lastMap = atomEl;
       lastCode = code;
-      lastFixed = fixed;
+      lastIsPoly = isPoly;
     }
     const auto found = atomEl->find(atoms.atomName[i]);
     // Subsets are valid. Do not equate reaction-dependent charges or accept an
@@ -667,11 +771,36 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
   std::vector<SourceResidue> residues;
   std::vector<int> atomResidue(atoms.n, -1);  // -1: a dropped water
   int waters = 0;
-  std::map<std::string, std::vector<int>> chainResidues;
+  struct ResKey {
+    std::string_view chain;
+    int label;
+    std::string_view ins;
+    std::string_view code;
+    bool operator==(const ResKey& o) const noexcept {
+      return label == o.label && chain == o.chain && ins == o.ins && code == o.code;
+    }
+  };
+  struct ResKeyHash {
+    size_t operator()(const ResKey& k) const noexcept {
+      size_t h = std::hash<std::string_view>{}(k.chain);
+      auto mix = [&](size_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+      mix(std::hash<int>{}(k.label));
+      mix(std::hash<std::string_view>{}(k.ins));
+      mix(std::hash<std::string_view>{}(k.code));
+      return h;
+    }
+  };
+  std::unordered_map<std::string, std::vector<int>> chainResidues;
   std::vector<std::string> chainOrder;
-  std::set<std::tuple<std::string_view, int, std::string_view, std::string_view>> seen;
+  std::unordered_set<ResKey, ResKeyHash> seen;
   const auto starts = rfd4p::cif::residueSegments(atoms);
   residues.reserve(starts.size());
+  seen.reserve(starts.size() * 2 + 1);
+  std::vector<uint8_t> resIsStdAA;
+  resIsStdAA.reserve(starts.size());
+  const auto& aaMap = aminoAcids();
+  std::vector<int>* lastChainVec = nullptr;
+  std::string_view lastChain;
   std::vector<std::string_view> resAtomNames;
   resAtomNames.reserve(32);
   std::unordered_set<std::string_view> resAtomNamesLarge;
@@ -680,12 +809,19 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     if (isWater(atoms.resName[first])) { ++waters; continue; }
     SourceResidue res{atoms.chainId[first], componentKind(atoms, first), atoms.resName[first],
         atoms.resId[first], atoms.authSeqId[first], atoms.insCode[first], {}};
-    if (!seen.emplace(atoms.chainId[first], res.label, atoms.insCode[first], atoms.resName[first]).second)
+    if (!seen.emplace(ResKey{atoms.chainId[first], res.label, atoms.insCode[first], atoms.resName[first]}).second)
       throw std::runtime_error("Noncontiguous or duplicate CIF residue identity");
-    auto& cr = chainResidues[res.chain];
-    if (cr.empty()) chainOrder.push_back(res.chain);
+    std::vector<int>* crPtr = (lastChainVec && res.chain == lastChain) ? lastChainVec : nullptr;
+    if (!crPtr) {
+      auto [cit, inserted] = chainResidues.emplace(res.chain, std::vector<int>{});
+      crPtr = &cit->second;
+      if (inserted) chainOrder.push_back(res.chain);
+      lastChainVec = crPtr;
+      lastChain = cit->first;
+    }
     const int resIdx = (int)residues.size();
-    cr.push_back(resIdx);
+    crPtr->push_back(resIdx);
+    resIsStdAA.push_back(res.kind == "protein" && aaMap.count(res.code) != 0 ? 1 : 0);
     const int end = starts[r + 1];
     const int count = end - first;
     res.atoms.reserve((size_t)count);
@@ -729,19 +865,22 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     if (policy.singleInterResidue && b.type != rfd4p::tables::BT_ANY && b.type != rfd4p::tables::BT_SINGLE)
       throw std::runtime_error(model + " supports only single inter-residue bonds");
     // These families retain standard proteins as one token per residue.
-    if (policy.oneResiduePairEdge &&
-        residues[l].kind == "protein" && residues[r].kind == "protein" &&
-        aminoAcids().count(residues[l].code) && aminoAcids().count(residues[r].code) &&
+    if (policy.oneResiduePairEdge && resIsStdAA[l] && resIsStdAA[r] &&
         !residuePairs.insert(packResPair(std::min(l, r), std::max(l, r))).second)
       throw std::runtime_error(model + " cannot represent multiple atom links between residue pair " +
           residues[l].chain + ":" + std::to_string(residues[l].author) + " and " +
           residues[r].chain + ":" + std::to_string(residues[r].author) + ": they collapse onto one token bond");
     Json pair = array();
+    pair.a.reserve(2);
     for (int atom : {b.u, b.v}) {
-      Json end = array(); end.a = {value(atoms.chainId[atom]), number(position[atomResidue[atom]]), value(atoms.atomName[atom])};
-      pair.a.push_back(end);
+      Json end = array();
+      end.a.reserve(3);
+      end.a.push_back(value(atoms.chainId[atom]));
+      end.a.push_back(number(position[atomResidue[atom]]));
+      end.a.push_back(value(atoms.atomName[atom]));
+      pair.a.push_back(std::move(end));
     }
-    pairs.a.push_back(pair);
+    pairs.a.push_back(std::move(pair));
     orders.a.push_back(value(b.type == 1 ? "sing" : b.type == 2 ? "doub" : b.type == 3 ? "trip" : "?"));
     types.a.push_back(value(b.type == rfd4p::tables::BT_COORDINATION ? "metalc" : "covale"));
   }
@@ -765,10 +904,12 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
         throw std::runtime_error(std::string(name) + ": " + key + " length differs from idx0");
       columns.push_back(&c.at(key));
     }
-    std::set<int> indices;
-    for (size_t row = 0; row < c.at("idx0").size(); ++row) {
-      int i = integer(number(jsNumberOf(c.at("idx0")[row])), "annotation idx0");
-      if (i >= (int)atoms.n || !indices.insert(i).second) throw std::runtime_error("Ambiguous atom indices in coordinate annotation");
+    std::vector<uint8_t> seenIdx(atoms.n, 0);
+    const auto& idxCol = c.at("idx0");
+    for (size_t row = 0; row < idxCol.size(); ++row) {
+      int i = integer(number(jsNumberOf(idxCol[row])), "annotation idx0");
+      if (i >= (int)atoms.n || seenIdx[i]) throw std::runtime_error("Ambiguous atom indices in coordinate annotation");
+      seenIdx[i] = 1;
       for (size_t k = 0; k < width; ++k) put(i, k, (*columns[k])[row]);
     }
   };
@@ -779,10 +920,16 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     return value;
   };
   annotation("condition_coordinate_1_atom", 3, [&](int i, int k, const std::string& s) { coordinates[3*i+k] = target(s); });
-  const auto annotations = rfd4p::cif::readAnnotations(atoms, block, atoms.selected);
-  if (block.at("atom_site").count("mask_coordinate_1_atom")) {
-    auto it = annotations.floats.find("condition_coordinate_1_atom");
-    if (it != annotations.floats.end()) coordinates = it->second;
+  const bool hasMaskCoord = atomSite.count("mask_coordinate_1_atom") != 0;
+  // readAnnotations() takes Block by value; skip it unless it can alter coordinates or validate basepair loops.
+  if (hasMaskCoord || block.count("condition_basepair_2_residue") != 0 ||
+      block.count("annotation_src-atom-index_1_atom") != 0 ||
+      block.count("condition_basepair-partners_1_atom") != 0) {
+    const auto annotations = rfd4p::cif::readAnnotations(atoms, block, atoms.selected);
+    if (hasMaskCoord) {
+      auto it = annotations.floats.find("condition_coordinate_1_atom");
+      if (it != annotations.floats.end()) coordinates = it->second;
+    }
   }
   annotation("condition_CoordinateGroup_1_atom", 1, [&](int i, int, const std::string& s) { group[i] = integer(number(jsNumberOf(s)), "coordinate group", -1); });
   std::vector<double> internal(atoms.n * 3, NAN);
@@ -830,12 +977,20 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     else if (nv == "O3'" && nu == "P") nucleicBackboneLinks.insert(packResPair(rv, ru));
   }
 
+  sequences.a.reserve(chainOrder.size());
   for (const auto& chain : chainOrder) {
     const auto& rs = chainResidues.at(chain);
-    const auto kind = residues[rs[0]].kind;
+    const auto& kind = residues[rs[0]].kind;
     Json body = object(), entry = object(), numbers = array(), models = array(), modifications = array(), codes = array();
     field(body, "id") = value(chain);
     std::string sequence;
+    if (kind != "ligand") {
+      numbers.a.reserve(rs.size());
+      models.a.reserve(rs.size());
+      sequence.reserve(rs.size());
+    } else {
+      codes.a.reserve(rs.size());
+    }
     int modelIndex = 1;
     const auto& backboneLinks = (kind == "protein") ? proteinBackboneLinks : nucleicBackboneLinks;
     for (size_t p = 0; p < rs.size(); ++p) {
@@ -852,13 +1007,15 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       char letter = 'X';
       bool modified = true;
       if (kind == "protein") {
-        const auto aa = aminoAcids().find(r.code);
-        if (aa != aminoAcids().end()) { letter = aa->second; modified = false; }
+        const auto aa = aaMap.find(r.code);
+        if (aa != aaMap.end()) { letter = aa->second; modified = false; }
         else if (r.code == "UNK") modified = false;
       } else {
-        std::string base = kind == "dna" && r.code.size() == 2 && r.code[0] == 'D' ? r.code.substr(1) : r.code;
+        std::string_view base = (kind == "dna" && r.code.size() == 2 && r.code[0] == 'D')
+            ? std::string_view(r.code).substr(1) : std::string_view(r.code);
         letter = 'N';
-        if (base.size() == 1 && std::string(kind == "dna" ? "ACGTN" : "ACGUN").find(base[0]) != std::string::npos) {
+        const std::string_view alphabet = (kind == "dna") ? "ACGTN" : "ACGUN";
+        if (base.size() == 1 && alphabet.find(base[0]) != std::string_view::npos) {
           letter = base[0]; modified = false;
         }
       }
@@ -874,46 +1031,76 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
         Json modification = object();
         field(modification, kind == "protein" ? "ptmType" : "modificationType") = value(r.code);
         field(modification, kind == "protein" ? "ptmPosition" : "basePosition") = number(p+1);
-        modifications.a.push_back(modification);
+        modifications.a.push_back(std::move(modification));
       }
       sequence += letter;
     }
-    if (kind == "ligand") field(body, "ccdCodes") = codes;
+    if (kind == "ligand") field(body, "ccdCodes") = std::move(codes);
     else {
-      field(body, "sequence") = value(sequence);
-      field(body, "modifications") = modifications;
+      field(body, "sequence") = value(std::move(sequence));
+      field(body, "modifications") = std::move(modifications);
       if (kind != "dna") field(body, "unpairedMsa") = value("");
       if (kind == "protein") { field(body, "pairedMsa") = value(""); field(body, "templates") = array(); }
-      field(numbering, chain) = numbers; field(modelNumbers, chain) = models;
+      field(numbering, chain) = std::move(numbers); field(modelNumbers, chain) = std::move(models);
     }
     if (frames.count(chain)) {
       if (kind != "protein") throw std::runtime_error("Coordinate templates select non-protein chain " + chain);
       Block templ;
       templ["entity_poly"] = {{"entity_id", {"1"}}, {"type", {"polypeptide(L)"}}};
       templ["struct_asym"] = {{"id", {chain}}, {"entity_id", {"1"}}};
+      auto& seqCat = templ["entity_poly_seq"];
+      auto& seqEnt = seqCat["entity_id"];
+      auto& seqNum = seqCat["num"];
+      auto& seqMon = seqCat["mon_id"];
+      seqEnt.reserve(rs.size());
+      seqNum.reserve(rs.size());
+      seqMon.reserve(rs.size());
+      auto& sites = templ["atom_site"];
+      std::vector<std::pair<const std::vector<std::string>*, std::vector<std::string>*>> copyCols;
+      copyCols.reserve(atomSite.size());
+      for (const auto& [col, vals] : atomSite) {
+        if (col.rfind("condition_", 0) && col.rfind("mask_", 0) && col.rfind("annotation_", 0))
+          copyCols.emplace_back(&vals, &sites[col]);
+      }
+      auto* colLabelSeq = &sites["label_seq_id"];
+      auto* colAuthSeq = &sites["auth_seq_id"];
+      auto* colLabelEnt = &sites["label_entity_id"];
+      auto authAtomIt = sites.find("auth_atom_id");
+      auto* colAuthAtom = authAtomIt != sites.end() ? &authAtomIt->second : nullptr;
+      auto* colOcc = &sites["occupancy"];
+      auto* colBiso = &sites["B_iso_or_equiv"];
+      auto* colCartnX = &sites["Cartn_x"];
+      auto* colCartnY = &sites["Cartn_y"];
+      auto* colCartnZ = &sites["Cartn_z"];
+      auto setCol = [](std::vector<std::string>* dst, size_t row, const std::string& v) {
+        if (dst->size() <= row) dst->resize(row + 1, "?");
+        (*dst)[row] = v;
+      };
       Json query = array();
       size_t emitted = 0;
       for (size_t p = 0; p < rs.size(); ++p) {
         const auto& r = residues[rs[p]];
-        templ["entity_poly_seq"]["entity_id"].push_back("1");
-        templ["entity_poly_seq"]["num"].push_back(std::to_string(p+1));
-        templ["entity_poly_seq"]["mon_id"].push_back(r.code);
+        const std::string pStr = std::to_string(p + 1);
+        seqEnt.push_back("1");
+        seqNum.push_back(pStr);
+        seqMon.push_back(r.code);
         bool selected = false;
         for (int atom : r.atoms) {
           if (!std::isfinite(coordinates[3*atom])) continue;
-          const std::string name = atoms.atomName[atom];
+          const std::string& name = atoms.atomName[atom];
           if (name == "OXT") continue;
           const size_t sourceRow = atoms.selected[atom];
-          for (const auto& [col, vals] : block.at("atom_site"))
-            if (col.rfind("condition_", 0) && col.rfind("mask_", 0) && col.rfind("annotation_", 0))
-              templ["atom_site"][col].push_back(vals[sourceRow]);
-          auto& sites = templ["atom_site"];
+          for (const auto& [src, dst] : copyCols) dst->push_back((*src)[sourceRow]);
           const size_t row = emitted++;
-          auto set = [&](const std::string& key, const std::string& v) { sites[key].resize(row+1, "?"); sites[key][row] = v; };
-          set("label_seq_id", std::to_string(p+1)); set("auth_seq_id", std::to_string(p+1)); set("label_entity_id", "1");
-          if (sites.count("auth_atom_id")) set("auth_atom_id", name);  // the template reader prefers the author name
-          set("occupancy", "1"); set("B_iso_or_equiv", "0");
-          for (int k = 0; k < 3; ++k) set(std::string("Cartn_") + "xyz"[k], dump(number(coordinates[3*atom+k])));
+          setCol(colLabelSeq, row, pStr);
+          setCol(colAuthSeq, row, pStr);
+          setCol(colLabelEnt, row, "1");
+          if (colAuthAtom) setCol(colAuthAtom, row, name);  // the template reader prefers the author name
+          setCol(colOcc, row, "1");
+          setCol(colBiso, row, "0");
+          setCol(colCartnX, row, dump(number(coordinates[3*atom+0])));
+          setCol(colCartnY, row, dump(number(coordinates[3*atom+1])));
+          setCol(colCartnZ, row, dump(number(coordinates[3*atom+2])));
           selected = true;
         }
         if (selected) query.a.push_back(number(p));
@@ -921,8 +1108,8 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       if (query.a.empty()) throw std::runtime_error("No encodable template atoms in chain " + chain);
       Json t = object();
       field(t, "mmcif") = value(serialize(templ, "coordinate_target"));
-      field(t, "queryIndices") = query; field(t, "templateIndices") = query; field(t, "coordinateTarget") = boolean(true);
-      field(body, "templates").a.push_back(t);
+      field(t, "queryIndices") = query; field(t, "templateIndices") = std::move(query); field(t, "coordinateTarget") = boolean(true);
+      field(body, "templates").a.push_back(std::move(t));
     }
     if (block.count("msa_paths_by_chain_id") && block.at("msa_paths_by_chain_id").count(chain))
       field(body, "unpairedMsaPath") = value(block.at("msa_paths_by_chain_id").at(chain).at(0)), erase(body, "unpairedMsa");
@@ -947,18 +1134,18 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
         if (key == "pairedMsaPath") erase(body, "pairedMsa");
       }
     }
-    field(entry, kind) = body; sequences.a.push_back(entry);
+    field(entry, kind) = std::move(body); sequences.a.push_back(std::move(entry));
   }
   if (block.count("template_hits_by_chain_id"))
     throw std::runtime_error("Native resident API needs resolved external templates in folding_input; template-hit search files are not supported yet");
   auto& job = out.job;
   field(job, "name") = value(pathStem(path)); field(job, "dialect") = value("alphafold3"); field(job, "version") = number(4);
-  field(job, "sequences") = sequences;
+  field(job, "sequences") = std::move(sequences);
   field(job, "modelSeeds") = array(); field(job, "modelSeeds").a.push_back(number(0));
-  field(job, "residueNumbering") = numbering; field(job, "modelResidueNumbering") = modelNumbers;
-  field(job, "bondedAtomPairs") = pairs; field(job, "bondedAtomTypes") = types; field(job, "bondedAtomOrders") = orders;
+  field(job, "residueNumbering") = std::move(numbering); field(job, "modelResidueNumbering") = std::move(modelNumbers);
+  field(job, "bondedAtomPairs") = std::move(pairs); field(job, "bondedAtomTypes") = std::move(types); field(job, "bondedAtomOrders") = std::move(orders);
   field(job, "_bondsAreTopology") = boolean(true);
-  if (!userCcd.empty()) field(job, "userCCD") = value(userCcd);
+  if (!userCcd.empty()) field(job, "userCCD") = value(std::move(userCcd));
   for (const auto* key : {"name", "modelSeeds", "constraints", "crosslinks", "helicoContacts"})
     if (const auto* v = control.get(key)) field(job, key) = *v;
   return out;
