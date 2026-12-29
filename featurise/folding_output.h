@@ -1163,7 +1163,7 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     const auto* p2Label = out_detail::SiteCols::findCol(links, "ptnr2_label_seq_id");
     const auto* p2Asym = out_detail::SiteCols::findCol(links, "ptnr2_label_asym_id");
     const auto* p2Atom = out_detail::SiteCols::findCol(links, "ptnr2_label_atom_id");
-    std::vector<std::string>* connTypeCol = n ? &links.at("conn_type_id") : nullptr;
+    std::vector<std::string>* connTypeCol = nullptr;
     std::vector<std::string>* valOrderCol = &links.at("pdbx_value_order");
     const uint32_t sgAid = atomIntern.findId("SG");
 
@@ -1197,8 +1197,10 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
         declMeta = declared.find(out_detail::makePackedEdge(nativeEndpoint(a), nativeEndpoint(b)));
         if (!declMeta) declMeta = declared.find(rawEdge);
       }
-      auto& type = (*connTypeCol)[i];
-      auto& order = (*valOrderCol)[i];
+      // Resolve the endpoints first, including when the type column is also missing.
+      if (!connTypeCol) connTypeCol = &links.at("conn_type_id");
+      auto& type = connTypeCol->at(i);
+      auto& order = valOrderCol->at(i);
       if (declMeta) {
         const auto& [kind, expected] = *declMeta;
         if (type == "covale" && kind == "metalc" && absent(order)) type = "metalc";
@@ -1213,13 +1215,13 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
       if (type == "covale" && backbone.contains(rawEdge) &&
           (absent(order) || out_detail::eqAsciiCI(order, "SING")) &&
           (!topology || !topology->b || declMeta != nullptr)) continue;
-      const bool cysA = (sgAid != UINT32_MAX && a.atom == sgAid &&
-                         out_detail::SiteCols::cell(pCompId, rowA) == "CYS" &&
-                         out_detail::SiteCols::cell(pTypeSym, rowA) == "S");
-      const bool cysB = (sgAid != UINT32_MAX && b.atom == sgAid &&
-                         out_detail::SiteCols::cell(pCompId, rowB) == "CYS" &&
-                         out_detail::SiteCols::cell(pTypeSym, rowB) == "S");
-      if (type == "covale" && cysA && cysB && (absent(order) || out_detail::eqAsciiCI(order, "SING")))
+      auto cysteineSulfur = [&](const out_detail::PackedEp& ep, size_t row) {
+        return sgAid != UINT32_MAX && ep.atom == sgAid &&
+               out_detail::SiteCols::cell(pCompId, row) == "CYS" &&
+               out_detail::SiteCols::cell(pTypeSym, row) == "S";
+      };
+      if (type == "covale" && cysteineSulfur(a, rowA) && cysteineSulfur(b, rowB) &&
+          (absent(order) || out_detail::eqAsciiCI(order, "SING")))
         type = "disulf";
       keep.push_back(i);
       kinds.insert(type);

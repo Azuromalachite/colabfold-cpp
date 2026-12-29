@@ -1479,6 +1479,25 @@ void runDifferentialParitySuite(const fs::path& dir) {
       "_atom_site.label_comp_id\n_atom_site.label_atom_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
       "1 A 1 CYS N 0 0 0\n2 A 2 CYS N 1 0 0\n");
 
+  {
+    auto pred = validPred;
+    auto& links = pred["struct_conn"];
+    links["id"] = {"1"};
+    links["ptnr1_label_asym_id"] = links["ptnr2_label_asym_id"] = {"A"};
+    links["ptnr1_auth_seq_id"] = {"1"};
+    links["ptnr2_auth_seq_id"] = {"2"};
+    links["ptnr1_label_atom_id"] = {"N"};
+    links["ptnr2_label_atom_id"] = {"SG"};
+    verifyThrowsSame("absent_endpoint_before_missing_type",
+        [&] { auto b = pred; publishCif(b, baseJob, {{"A", "A"}}); },
+        [&] { auto b = pred; base18d977e::publishCifBase(b, baseJob, {{"A", "A"}}); });
+    links["conn_type_id"] = {"metalc"};
+    pred["atom_site"]["label_atom_id"][1] = "SG";
+    pred["atom_site"]["type_symbol"] = {"N"};
+    verifyThrowsSame("unrelated_ragged_element_column",
+        [&] { auto b = pred; publishCif(b, baseJob, {{"A", "A"}}); (void)out_detail::fastSerializeCif(b); },
+        [&] { auto b = pred; base18d977e::publishCifBase(b, baseJob, {{"A", "A"}}); (void)serialize(b); });
+  }
   verifyThrowsSame("unexpected_chain",
       [&] { auto b = validPred; publishCif(b, baseJob, {{"Z", "A"}}); },
       [&] { auto b = validPred; base18d977e::publishCifBase(b, baseJob, {{"Z", "A"}}); });
