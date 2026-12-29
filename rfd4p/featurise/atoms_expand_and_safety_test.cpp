@@ -17,6 +17,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -197,6 +201,55 @@ AtomArray makeExpandableFixture(int baseResId = 10) {
   return a;
 }
 
+AtomArray makeSingleAtomForAsm() {
+  const std::string cif =
+      "data_asm\n"
+      "loop_\n_entity.id\n_entity.type\n1 polymer\n"
+      "loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+      "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+      "_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.Cartn_x\n"
+      "_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n"
+      "_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n_atom_site.pdbx_PDB_model_num\n"
+      "ATOM 1 C CA . ALA A 1 1 10.0 20.0 30.0 1.0 10.0 1 A 1\n";
+  return fromCif(cif, true);
+}
+
+rfd4p::cif::Block makeAsmBlock(const std::string& operExpr, const std::string& m11, const std::string& v1) {
+  rfd4p::cif::Block blk;
+  blk["pdbx_struct_assembly_gen"]["assembly_id"] = {"1"};
+  blk["pdbx_struct_assembly_gen"]["oper_expression"] = {operExpr};
+  blk["pdbx_struct_assembly_gen"]["asym_id_list"] = {"A"};
+  blk["pdbx_struct_oper_list"]["id"] = {"1"};
+  blk["pdbx_struct_oper_list"]["matrix[1][1]"] = {m11};
+  blk["pdbx_struct_oper_list"]["matrix[1][2]"] = {"0"};
+  blk["pdbx_struct_oper_list"]["matrix[1][3]"] = {"0"};
+  blk["pdbx_struct_oper_list"]["matrix[2][1]"] = {"0"};
+  blk["pdbx_struct_oper_list"]["matrix[2][2]"] = {"1"};
+  blk["pdbx_struct_oper_list"]["matrix[2][3]"] = {"0"};
+  blk["pdbx_struct_oper_list"]["matrix[3][1]"] = {"0"};
+  blk["pdbx_struct_oper_list"]["matrix[3][2]"] = {"0"};
+  blk["pdbx_struct_oper_list"]["matrix[3][3]"] = {"1"};
+  blk["pdbx_struct_oper_list"]["vector[1]"] = {v1};
+  blk["pdbx_struct_oper_list"]["vector[2]"] = {"0"};
+  blk["pdbx_struct_oper_list"]["vector[3]"] = {"0"};
+  return blk;
+}
+
+#ifndef _WIN32
+template <class F>
+bool exitsNonZero(F&& fn) {
+  std::fflush(nullptr);
+  pid_t pid = fork();
+  if (pid == 0) {
+    fn();
+    _exit(0);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid) return false;
+  return WIFEXITED(status) && WEXITSTATUS(status) != 0;
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -228,6 +281,25 @@ int main() {
     expectRuntimeError([&] { realizeExpandableSegments(a, rng, forced); }, "suffix resId overflow guard");
   }
   std::printf("realizeExpandableSegments overflow guards: PASS\n");
+
+  // 2b. biologicalAssemblyOne strict matrix/vector & oper_expression validation
+  {
+    const AtomArray one = makeSingleAtomForAsm();
+    const AtomArray ok = biologicalAssemblyOne(one, makeAsmBlock("1", "1.0", "2.5"));
+    require(ok.n() == 1 && ok.site.x[0] == 12.5 && ok.site.y[0] == 20.0 && ok.site.z[0] == 30.0,
+            "biologicalAssemblyOne valid identity+shift");
+#ifndef _WIN32
+    require(exitsNonZero([&] { (void)biologicalAssemblyOne(one, makeAsmBlock("1", "?", "0")); }),
+            "biologicalAssemblyOne must reject '?' matrix entry");
+    require(exitsNonZero([&] { (void)biologicalAssemblyOne(one, makeAsmBlock("1", "1.0", ".")); }),
+            "biologicalAssemblyOne must reject '.' vector entry");
+    require(exitsNonZero([&] { (void)biologicalAssemblyOne(one, makeAsmBlock("1", "1.0abc", "0")); }),
+            "biologicalAssemblyOne must reject trailing-garbage matrix entry");
+    require(exitsNonZero([&] { (void)biologicalAssemblyOne(one, makeAsmBlock("(1)()", "1.0", "0")); }),
+            "biologicalAssemblyOne must reject malformed oper_expression '(1)()'");
+#endif
+  }
+  std::printf("biologicalAssemblyOne matrix/vector & oper_expression guards: PASS\n");
 
   // 3. Paired ABBA benchmark
   for (int segLen : {200, 500, 1000, 2000}) {

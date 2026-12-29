@@ -1175,6 +1175,14 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
     fprintf(stderr, "%s\n", why.c_str());
     exit(1);
   };
+  auto parseOpDouble = [](const string& raw) -> double {
+    if (raw.empty() || raw == "?" || raw == ".") return NAN;
+    char* end = nullptr;
+    const double val = strtod(raw.c_str(), &end);
+    if (end == raw.c_str()) return NAN;
+    while (*end && std::isspace((unsigned char)*end)) ++end;
+    return (*end == '\0' && std::isfinite(val)) ? val : NAN;
+  };
   std::map<string, std::array<double, 12>> transform;
   if (const vector<string>* opIds = col("pdbx_struct_oper_list", "id")) {
     for (size_t r = 0; r < opIds->size(); ++r) {
@@ -1182,10 +1190,10 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
       for (int i = 1; i <= 3; ++i) {
         for (int j = 1; j <= 3; ++j) {
           const vector<string>* v = col("pdbx_struct_oper_list", "matrix[" + std::to_string(i) + "][" + std::to_string(j) + "]");
-          m[(i - 1) * 3 + (j - 1)] = v && r < v->size() ? atof((*v)[r].c_str()) : NAN;
+          m[(i - 1) * 3 + (j - 1)] = v && r < v->size() ? parseOpDouble((*v)[r]) : NAN;
         }
         const vector<string>* t = col("pdbx_struct_oper_list", "vector[" + std::to_string(i) + "]");
-        m[9 + i - 1] = t && r < t->size() ? atof((*t)[r].c_str()) : NAN;
+        m[9 + i - 1] = t && r < t->size() ? parseOpDouble((*t)[r]) : NAN;
       }
       transform[(*opIds)[r]] = m;
     }
@@ -1205,9 +1213,7 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
       stop("assembly 1 makes " + std::to_string(ops.size()) + " copies of chains " + list + " (operators " + expr +
            "); this port takes one copy of each chain - write the copies out as chains of their own");
     }
-    string name;
-    for (const string& step : ops[0]) name += step;
-    if (name != "1") {
+    if (ops[0].size() != 1 || ops[0][0] != "1") {
       stop("assembly 1 places chains " + list + " by operator " + expr + "; this port takes chains under "
            "transformation 1 only");
     }
@@ -1226,6 +1232,9 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
         const auto it = transform.find(step);
         if (it == transform.end()) stop("assembly 1 names operator " + step + ", which pdbx_struct_oper_list does not define");
         const std::array<double, 12>& m = it->second;
+        for (double v : m) {
+          if (!std::isfinite(v)) stop("assembly 1 operator " + step + " has a non-finite matrix/vector entry");
+        }
         std::array<double, 3> d;
         for (int k = 0; k < 3; ++k) d[k] = m[k * 3] * c[0] + m[k * 3 + 1] * c[1] + m[k * 3 + 2] * c[2] + m[9 + k];
         c = d;
