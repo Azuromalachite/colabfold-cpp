@@ -2046,13 +2046,18 @@ inline bool trySkipFlatMat2D(JsonReader& r) {
     size_t col = 0;
     for (;;) {
       if (p >= end) return false;
+      const char* const numStart = p;
+      size_t intDigits = 0;
+      bool hasExp = false;
       if (*p == '-') { ++p; if (p >= end) return false; }
       if (*p == '0') {
         ++p;
         if (p < end && (unsigned)(*p - '0') <= 9u) return false;
       } else if ((unsigned)(*p - '1') <= 8u) {
+        const char* const intStart = p;
         ++p;
         while (p < end && (unsigned)(*p - '0') <= 9u) ++p;
+        intDigits = (size_t)(p - intStart);
       } else {
         return false;
       }
@@ -2063,11 +2068,22 @@ inline bool trySkipFlatMat2D(JsonReader& r) {
         while (p < end && (unsigned)(*p - '0') <= 9u) ++p;
       }
       if (p < end && (*p == 'e' || *p == 'E')) {
+        hasExp = true;
         ++p;
         if (p < end && (*p == '+' || *p == '-')) ++p;
         if (p >= end || (unsigned)(*p - '0') > 9u) return false;
         ++p;
         while (p < end && (unsigned)(*p - '0') <= 9u) ++p;
+      }
+      if (hasExp || intDigits > 300) {
+        const size_t numLen = (size_t)(p - numStart);
+        if (numLen >= 64) return false;
+        char buf[64];
+        std::memcpy(buf, numStart, numLen);
+        buf[numLen] = '\0';
+        char* endPtr = nullptr;
+        const double dv = std::strtod(buf, &endPtr);
+        if (endPtr != buf + numLen || !std::isfinite(dv)) return false;
       }
       ++col;
       if (p < end && *p == ',') {

@@ -220,7 +220,10 @@ void testStrictSyntaxAndFallbackErrors() {
     return "{" + pad + "\"contact_probs\":" + (inContactProbs ? bad : good) +
            ",\"pae\":" + (inContactProbs ? good : bad) + "}";
   };
-  for (const char* badTok : {"01", "00.5", "1.", "1e+", "1.2.3", "NaN", "1.00,"}) {
+  // Non-finite numbers in contact_probs must also fail summaryOnly skip so strict JsonReader throws.
+  const std::string bigNonFiniteInt = "1" + std::string(310, '0');
+  for (const char* badTok : {"01", "00.5", "1.", "1e+", "1.2.3", "NaN", "1.00,",
+                             "1e309", "-1e309", "1e500", "1.7976931348623159e308", bigNonFiniteInt.c_str()}) {
     for (bool inCp : {false, true}) {
       for (bool summaryOnly : {false, true}) {
         std::string s = makeBadDoc(badTok, inCp);
@@ -231,6 +234,21 @@ void testStrictSyntaxAndFallbackErrors() {
         require(threw, "fallback json() rejects invalid syntax");
       }
     }
+  }
+  // Valid scientific and boundary finite numbers in contact_probs must still succeed under summaryOnly.
+  for (const char* okTok : {"1.2e-5", "1e-400", "0e999", "1.7976931348623157e308"}) {
+    std::string s = makeBadDoc(okTok, true);
+    FastConfDoc doc;
+    require(tryParseFastConfDoc(s, doc, true), "valid finite sci contact_probs stays on fast skip path");
+    require(doc.find("contact_probs") == nullptr, "valid finite sci contact_probs skipped");
+  }
+  {
+    const std::string bigFiniteInt = "1" + std::string(307, '0');
+    std::string s = makeBadDoc(bigFiniteInt, true);
+    FastConfDoc doc;
+    require(tryParseFastConfDoc(s, doc, true), "308-digit finite int falls back cleanly");
+    require(doc.find("contact_probs") != nullptr && !doc.find("contact_probs")->isFlat,
+            "308-digit finite int parsed via DOM fallback");
   }
   // Ragged contact_probs in summaryOnly falls back to DOM entry (valid JSON, still parses cleanly).
   {
@@ -474,6 +492,25 @@ void testCentiModeMidPromotionAndStreamingCommit() {
     require(!fs::exists(sumConf), "summaryOnly unmapped and removed large confidences.json");
     commitPreparedSample(prep);
     require(fs::exists(sumSumm), "summaryOnly committed summary_confidences.json");
+
+    const fs::path sumBadCif = precDir / "sum_bad.cif";
+    const fs::path sumBadConf = precDir / "sum_bad_confidences.json";
+    write(sumBadCif, cifTxt);
+    std::string badConf = buildPureCenti(nullptr);
+    const size_t cpPos = badConf.find("\"contact_probs\":[[");
+    require(cpPos != std::string::npos, "found contact_probs in fixture");
+    const size_t numPos = cpPos + std::strlen("\"contact_probs\":[[");
+    const size_t commaPos = badConf.find(',', numPos);
+    badConf.replace(numPos, commaPos - numPos, "1e309");
+    write(sumBadConf, badConf);
+    bool badThrew = false;
+    try {
+      (void)prepareFinalizeOne(job, nullptr, nullptr, sumBadCif, "alphafold3", "high_quality", false, nullptr, true);
+    } catch (const std::runtime_error& e) {
+      badThrew = std::string(e.what()).find("Non-finite number") != std::string::npos;
+    }
+    require(badThrew, "summaryOnly prepareFinalizeOne rejects non-finite contact_probs");
+    require(fs::exists(sumBadConf), "summaryOnly does not remove invalid confidences.json");
   }
 
   fs::remove_all(tmpDir, ec);
