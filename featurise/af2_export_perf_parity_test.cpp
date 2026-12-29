@@ -628,14 +628,14 @@ int main() {
     ++checked;
   }
 
-  // Verify cyclicChains and topology refusals
+  // A cyclic chain is taken; a topology bond across a numbering gap is refused
   {
     const fs::path jf = tmp / "cyc_job.json";
     std::ofstream(jf, std::ios::binary)
         << R"({"name":"cyc","modelSeeds":[1],"sequences":[{"protein":{"id":"A","sequence":"ACG"}}],"cyclicChains":["A"]})";
-    requireThrowsContaining([&] {
-      (void)lf::exportAf2(lf::Args({(tmp / "oc").string(), "--weights=" + (tmp / "w_mono").string(), "--job=" + jf.string()}));
-    }, "cyclicChains", "non-empty cyclicChains refused");
+    const auto cyc = lf::exportAf2(lf::Args({(tmp / "oc").string(), "--weights=" + (tmp / "w_mono").string(), "--job=" + jf.string()}));
+    require(std::any_of(cyc.said.begin(), cyc.said.end(), [](const std::string& s) { return s.rfind("cyclic chains:", 0) == 0; }),
+            "a cyclic chain is taken");
 
     std::ofstream(jf, std::ios::binary) << R"({
       "name":"gap_bond","modelSeeds":[1],"_bondsAreTopology":true,
