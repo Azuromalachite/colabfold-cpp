@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <deque>
+#include <charconv>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -62,6 +64,70 @@ inline Endpoint endpoint(const Category& cat, const std::string& prefix, size_t 
       at(cat, prefix + "label_atom_id", row)};
 }
 
+namespace out_detail {
+struct PackedEp {
+  uint32_t chain, atom;
+  int res;
+  bool operator==(const PackedEp& o) const noexcept { return chain == o.chain && atom == o.atom && res == o.res; }
+};
+struct PackedEpHash {
+  size_t operator()(const PackedEp& e) const noexcept {
+    uint64_t h = ((uint64_t)e.chain << 32) | e.atom;
+    h ^= (uint64_t)(uint32_t)e.res * 0x9e3779b97f4a7c15ULL;
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
+    return (size_t)h;
+  }
+};
+struct StringInterner {
+  std::deque<std::string> arena;
+  std::unordered_map<std::string_view, uint32_t> map;
+  uint32_t intern(std::string_view sv) {
+    auto it = map.find(sv);
+    if (it != map.end()) return it->second;
+    const uint32_t id = (uint32_t)arena.size();
+    arena.emplace_back(sv);
+    map.emplace(arena.back(), id);
+    return id;
+  }
+  bool lookup(std::string_view sv, uint32_t& id) const noexcept {
+    auto it = map.find(sv);
+    if (it == map.end()) return false;
+    id = it->second;
+    return true;
+  }
+};
+struct SiteCols {
+  const std::vector<std::string> *authSeq = nullptr, *labelSeq = nullptr, *asym = nullptr,
+                                 *atomId = nullptr, *compId = nullptr, *elem = nullptr;
+  static const std::vector<std::string>* findCol(const Category& cat, const char* k) noexcept {
+    auto it = cat.find(k);
+    return it == cat.end() ? nullptr : &it->second;
+  }
+  void bind(const Category& cat) noexcept {
+    authSeq = findCol(cat, "auth_seq_id");
+    labelSeq = findCol(cat, "label_seq_id");
+    asym = findCol(cat, "label_asym_id");
+    atomId = findCol(cat, "label_atom_id");
+    compId = findCol(cat, "label_comp_id");
+    elem = findCol(cat, "type_symbol");
+  }
+  static const std::string& cell(const std::vector<std::string>* col, size_t i) {
+    static const std::string kQmark = "?";
+    return col ? col->at(i) : kQmark;
+  }
+};
+inline int parseResidueId(const std::string& raw) {
+  const char* p = raw.data();
+  const char* e = p + raw.size();
+  if (p < e && ((*p >= '0' && *p <= '9') || *p == '-')) {
+    int v = 0;
+    const auto r = std::from_chars(p, e, v);
+    if (r.ec == std::errc{} && r.ptr == e) return v;
+  }
+  return integer(number(jsNumberOf(raw)), "output residue", INT32_MIN);
+}
+}  // namespace out_detail
+
 inline void publishCif(Block& predicted, const Json& job, const std::map<std::string,std::string>& chains) {
   for (auto& [name, cat] : predicted) for (auto& [key, values] : cat)
     if ((key.size() >= 7 && key.substr(key.size()-7) == "asym_id") || (name == "struct_asym" && key == "id"))
@@ -91,21 +157,30 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     return col ? col->at(i) : kQmark;
   };
   std::unordered_set<std::string_view> ids;
-  ids.reserve(nAtoms);
-  std::unordered_map<Endpoint, size_t, EndpointHash> atoms;
-  atoms.reserve(nAtoms);
+  ids.reserve(nAtoms * 2 + 16);
+  out_detail::StringInterner chainIntern, atomIntern;
+  std::unordered_map<out_detail::PackedEp, size_t, out_detail::PackedEpHash> atoms;
+  atoms.reserve(nAtoms * 2 + 16);
+  auto findAtom = [&](const std::string& ch, int res, const std::string& atName) {
+    uint32_t cid = 0, aid = 0;
+    if (!chainIntern.lookup(ch, cid) || !atomIntern.lookup(atName, aid)) return atoms.end();
+    return atoms.find({cid, aid, res});
+  };
+  auto hasAtom = [&](const Endpoint& ep) {
+    return findAtom(std::get<0>(ep), std::get<1>(ep), std::get<2>(ep)) != atoms.end();
+  };
   std::map<std::pair<std::string, int>, int> nonpolyToNative;
   std::map<std::string, int> nonpolyNext;
   for (size_t i = 0; i < nAtoms; ++i) {
     const auto& author = cell(pAuthSeq, i);
     const auto& label = cell(pLabelSeq, i);
-    const Endpoint ep{cell(pAsym, i),
-        integer(number(jsNumberOf(absent(author) ? label : author)), "output residue", INT32_MIN),
-        cell(pAtomId, i)};
-    if (!ids.emplace(colId[i]).second || !atoms.emplace(ep, i).second)
+    const auto& ch = cell(pAsym, i);
+    const int res = out_detail::parseResidueId(absent(author) ? label : author);
+    const out_detail::PackedEp pk{chainIntern.intern(ch), atomIntern.intern(cell(pAtomId, i)), res};
+    if (!ids.emplace(colId[i]).second || !atoms.emplace(pk, i).second)
       throw std::runtime_error("Duplicate predicted atom identity");
     if (absent(label)) {
-      const std::pair<std::string, int> key{std::get<0>(ep), std::get<1>(ep)};
+      const std::pair<std::string, int> key{ch, res};
       if (!nonpolyToNative.count(key)) nonpolyToNative[key] = ++nonpolyNext[key.first];
     }
     if (!std::isfinite(jsNumberOf(cell(pX, i))) || !std::isfinite(jsNumberOf(cell(pY, i))) ||
@@ -124,8 +199,9 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     // Only some families convert MSE. Require both the input site and the actual MET.SD
     // emitted by the exporter, so a retained selenium never aliases another atom.
     auto convertedMse = [&](const std::string& chain, int position, int residue) {
-      const auto sd = atoms.find({chain, residue, "SD"});
-      if (sd == atoms.end() || at(sites, "label_comp_id", sd->second) != "MET" || atoms.count({chain, residue, "SE"})) return false;
+      const auto sd = findAtom(chain, residue, "SD");
+      if (sd == atoms.end() || at(sites, "label_comp_id", sd->second) != "MET" ||
+          findAtom(chain, residue, "SE") != atoms.end()) return false;
       auto mse = [](const Json* v) {
         const auto code = v ? upper(trimWs(v->s)) : "";
         return code == "MSE" || code == "CCD_MSE";
@@ -185,7 +261,7 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     std::vector<size_t> keep;
     for (size_t i = 0; i < n; ++i) {
       const auto a = endpoint(links, "ptnr1_", i), b = endpoint(links, "ptnr2_", i);
-      if (!atoms.count(a) || !atoms.count(b)) throw std::runtime_error("Emitted bond refers to absent atoms");
+      if (!hasAtom(a) || !hasAtom(b)) throw std::runtime_error("Emitted bond refers to absent atoms");
       auto it = declared.find(edge(nativeEndpoint(a), nativeEndpoint(b)));
       if (it == declared.end()) it = declared.find(edge(a,b));
       if (it != declared.end()) {
@@ -205,8 +281,8 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
       if (type == "covale" && backbone.count(edge(a,b)) && (absent(order) || upper(order) == "SING") &&
           (!topology || !topology->b || it != declared.end())) continue;
       auto cysteineSulfur = [&](const Endpoint& atom) {
-        return std::get<2>(atom) == "SG" && at(sites, "label_comp_id", atoms.at(atom)) == "CYS" &&
-               at(sites, "type_symbol", atoms.at(atom)) == "S";
+        return std::get<2>(atom) == "SG" && at(sites, "label_comp_id", findAtom(std::get<0>(atom), std::get<1>(atom), std::get<2>(atom))->second) == "CYS" &&
+               at(sites, "type_symbol", findAtom(std::get<0>(atom), std::get<1>(atom), std::get<2>(atom))->second) == "S";
       };
       if (type == "covale" && cysteineSulfur(a) && cysteineSulfur(b) && (absent(order) || upper(order) == "SING"))
         type = "disulf";
@@ -230,38 +306,99 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     }
   }
   if (const auto* user = job.get("userCCD"); user && user->isString()) {
-    std::set<std::string> present(sites.at("label_comp_id").begin(), sites.at("label_comp_id").end());
+    std::unordered_set<std::string_view> present;
+    const auto& compCol = sites.at("label_comp_id");
+    present.reserve(compCol.size() < 64 ? compCol.size() * 2 + 1 : 128);
+    for (const auto& c : compCol) present.insert(c);
+    static constexpr std::array<const char*, 3> kCats = {"chem_comp", "chem_comp_atom", "chem_comp_bond"};
+    struct PendingCat { std::string code; Category data; size_t rows; };
+    std::array<std::vector<PendingCat>, 3> pending;
+    std::array<std::unordered_map<std::string, size_t>, 3> lastOwner;
+    std::array<std::set<std::string>, 3> extraCols;
+    std::array<uint8_t, 3> touched{};
     for (const auto& rawBlock : lf::splitCifDataBlocks(user->s)) {
       auto block = cif(rawBlock);
-      if (!block.count("chem_comp")) continue;
-      const auto code = at(block.at("chem_comp"), "id", 0);
+      const auto ccIt = block.find("chem_comp");
+      if (ccIt == block.end()) continue;
+      const auto code = at(ccIt->second, "id", 0);
       if (!present.count(code)) continue;
-      if (block.at("chem_comp").at("id").size() != 1)
+      if (ccIt->second.at("id").size() != 1)
         throw std::runtime_error("Expected one _chem_comp.id per userCCD block");
-      for (const auto* cat : {"chem_comp", "chem_comp_atom", "chem_comp_bond"}) {
-        if (!block.count(cat)) continue;
-        auto& replacement = block.at(cat);
-        const auto id = std::string(cat) == "chem_comp" ? "id" : "comp_id";
+      for (size_t ci = 0; ci < kCats.size(); ++ci) {
+        const char* cat = kCats[ci];
+        auto bit = block.find(cat);
+        if (bit == block.end()) continue;
+        auto& replacement = bit->second;
+        const char* id = ci == 0 ? "id" : "comp_id";
         // A single-component block can leave the parent ID implicit in its atom and bond loops.
         const size_t rows = replacement.begin()->second.size();
         if (!replacement.count(id)) replacement[id].assign(rows, code);
         for (const auto& owner : replacement.at(id))
           if (owner != code) throw std::runtime_error(std::string(cat) + ".comp_id conflicts with _chem_comp.id " + code);
-        auto& target = predicted[cat];
-        std::set<std::string> columns;
-        for (const auto& [k,v] : target) columns.insert(k);
-        for (const auto& [k,v] : replacement) {
+        for (const auto& [k, v] : replacement) {
           if (v.size() != rows) throw std::runtime_error(std::string("Ragged userCCD category ") + cat);
-          columns.insert(k);
+          extraCols[ci].insert(k);
         }
-        Category merged;
-        size_t old = target.count(id) ? target.at(id).size() : 0;
-        for (size_t i = 0; i < old; ++i) if (target.at(id)[i] != code)
-          for (const auto& k : columns) merged[k].push_back(at(target, k, i));
-        for (size_t i = 0; i < rows; ++i)
-          for (const auto& k : columns) merged[k].push_back(at(replacement, k, i));
-        target = std::move(merged);
+        touched[ci] = 1;
+        lastOwner[ci][code] = pending[ci].size();
+        pending[ci].push_back({code, std::move(replacement), rows});
       }
+    }
+    for (size_t ci = 0; ci < kCats.size(); ++ci) {
+      if (!touched[ci]) continue;
+      const char* cat = kCats[ci];
+      const char* id = ci == 0 ? "id" : "comp_id";
+      auto& target = predicted[cat];
+      std::set<std::string> columns = std::move(extraCols[ci]);
+      for (const auto& [k, v] : target) columns.insert(k);
+      std::vector<std::string> colNames(columns.begin(), columns.end());
+      std::vector<const std::vector<std::string>*> oldCols(colNames.size(), nullptr);
+      for (size_t j = 0; j < colNames.size(); ++j) {
+        auto it = target.find(colNames[j]);
+        if (it != target.end()) oldCols[j] = &it->second;
+      }
+      const auto idIt = target.find(id);
+      const size_t old = idIt != target.end() ? idIt->second.size() : 0;
+      const auto& owners = lastOwner[ci];
+      std::vector<uint8_t> keepOld(old, 0);
+      size_t totalRows = 0;
+      for (size_t i = 0; i < old; ++i) {
+        if (!owners.count(idIt->second[i])) { keepOld[i] = 1; ++totalRows; }
+      }
+      for (size_t idx = 0; idx < pending[ci].size(); ++idx) {
+        if (owners.at(pending[ci][idx].code) == idx) totalRows += pending[ci][idx].rows;
+      }
+      Category merged;
+      std::vector<std::vector<std::string>*> dstCols(colNames.size(), nullptr);
+      for (size_t j = 0; j < colNames.size(); ++j) {
+        auto& dst = merged[colNames[j]];
+        dst.reserve(totalRows);
+        dstCols[j] = &dst;
+      }
+      static const std::string kQmarkLocal = "?";
+      for (size_t i = 0; i < old; ++i) {
+        if (!keepOld[i]) continue;
+        for (size_t j = 0; j < colNames.size(); ++j) {
+          const auto* src = oldCols[j];
+          dstCols[j]->push_back((src && i < src->size()) ? (*src)[i] : kQmarkLocal);
+        }
+      }
+      for (size_t idx = 0; idx < pending[ci].size(); ++idx) {
+        if (owners.at(pending[ci][idx].code) != idx) continue;
+        const auto& rep = pending[ci][idx].data;
+        const size_t rows = pending[ci][idx].rows;
+        for (size_t j = 0; j < colNames.size(); ++j) {
+          auto rit = rep.find(colNames[j]);
+          auto* dst = dstCols[j];
+          if (rit != rep.end() && rit->second.size() >= rows) {
+            dst->insert(dst->end(), rit->second.begin(), rit->second.begin() + rows);
+          } else {
+            for (size_t i = 0; i < rows; ++i)
+              dst->push_back((rit != rep.end() && i < rit->second.size()) ? rit->second[i] : kQmarkLocal);
+          }
+        }
+      }
+      target = std::move(merged);
     }
   }
 }
@@ -423,18 +560,28 @@ inline bool optionalTerminalOxt(const Block& source, size_t row, const Json& job
 }
 
 inline void restoreAnnotations(Block& predicted, const Block& source, const Json& job) {
-  if (!source.count("atom_site")) return;
-  const auto& original = source.at("atom_site");
+  const auto origIt = source.find("atom_site");
+  if (origIt == source.end()) return;
+  const auto& original = origIt->second;
   bool annotated = false;
   for (const auto& [name, vals] : original) annotated |= designAnnotation(name);
   for (const auto& [name, category] : source) annotated |= designAnnotation(name);
   if (!annotated) return;
-  auto sourceAtoms = rfd4p::cif::readAtomSite(source);
-  rfd4p::cif::deriveChemistry(sourceAtoms, source);
-  const auto sourceBonds = structuralBonds(sourceAtoms, source);
   auto& sites = predicted.at("atom_site");
   const size_t oldCount = original.begin()->second.size();
   size_t newCount = sites.at("id").size();
+  // Defer expensive chemistry/bond derivation until an input atom is actually missing from predicted.
+  bool haveSourceChem = false;
+  rfd4p::cif::AtomSite sourceAtoms;
+  std::vector<rfd4p::cif::Bond> sourceBonds;
+  auto ensureSourceChem = [&] {
+    if (!haveSourceChem) {
+      sourceAtoms = rfd4p::cif::readAtomSite(source);
+      rfd4p::cif::deriveChemistry(sourceAtoms, source);
+      sourceBonds = structuralBonds(sourceAtoms, source);
+      haveSourceChem = true;
+    }
+  };
   // A ligand uses either its authored IDs or positions 1..K in source order.
   // Choosing per atom can send both C3 atoms to residue 2 for NAG IDs [2,3].
   struct LigandChain {
@@ -453,24 +600,41 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
       for (const auto& c : chainIdsOf(body)) ligands[c].length = count;
     }
   }
-  std::map<Endpoint, size_t> destination;
+  out_detail::StringInterner chainIntern, atomIntern;
+  const uint32_t idCarbon = atomIntern.intern("C");
+  out_detail::SiteCols siteCols, origCols;
+  siteCols.bind(sites);
+  origCols.bind(original);
+  auto readRes = [](const out_detail::SiteCols& cols, size_t i) {
+    const auto& author = out_detail::SiteCols::cell(cols.authSeq, i);
+    const auto& label = out_detail::SiteCols::cell(cols.labelSeq, i);
+    return out_detail::parseResidueId(absent(author) ? label : author);
+  };
+  std::unordered_map<out_detail::PackedEp, size_t, out_detail::PackedEpHash> destination;
+  destination.reserve(newCount * 2 + 16);
+  const bool hasLigands = !ligands.empty();
   for (size_t i = 0; i < newCount; ++i) {
-    const auto key = endpoint(sites, "", i);
+    const auto& chain = out_detail::SiteCols::cell(siteCols.asym, i);
+    const int res = readRes(siteCols, i);
+    const auto& atom = out_detail::SiteCols::cell(siteCols.atomId, i);
+    const out_detail::PackedEp key{chainIntern.intern(chain), atomIntern.intern(atom), res};
     if (!destination.emplace(key, i).second) throw std::runtime_error("Duplicate predicted atom identity");
-    auto ligand = ligands.find(std::get<0>(key));
+    if (!hasLigands) continue;
+    auto ligand = ligands.find(chain);
     if (ligand == ligands.end()) continue;
-    const auto code = at(sites, "label_comp_id", i);
-    const auto entry = ligand->second.native.emplace(std::get<1>(key), code).first;
+    const auto& code = out_detail::SiteCols::cell(siteCols.compId, i);
+    const auto entry = ligand->second.native.emplace(res, code).first;
     if (absent(code) || entry->second != code) throw std::runtime_error("Ambiguous predicted ligand component");
   }
-  if (!ligands.empty()) for (size_t i = 0; i < oldCount; ++i) {
-    const auto [chain, residue, atom] = endpoint(original, "", i);
+  if (hasLigands) for (size_t i = 0; i < oldCount; ++i) {
+    const auto& chain = out_detail::SiteCols::cell(origCols.asym, i);
     const auto it = ligands.find(chain);
     if (it == ligands.end()) continue;
+    const int residue = readRes(origCols, i);
     auto& ligand = it->second;
     auto& positions = ligand.positions;
     const int position = positions.emplace(residue, (int)positions.size() + 1).first->second;
-    const auto code = at(original, "label_comp_id", i);
+    const auto& code = out_detail::SiteCols::cell(origCols.compId, i);
     const auto& native = ligand.native;
     ligand.exact &= native.count(residue) && native.at(residue) == code;
     ligand.ordinal &= native.count(position) && native.at(position) == code;
@@ -484,24 +648,33 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
     if (ligand.exact && ligand.ordinal) for (const auto& [id, position] : ligand.positions)
       if (id != position) throw std::runtime_error("Conflicting ligand numberings for annotations on chain " + chain);
   }
-  std::set<Endpoint> seen;
+  std::unordered_set<out_detail::PackedEp, out_detail::PackedEpHash> seen;
+  seen.reserve(oldCount * 2 + 16);
   std::vector<int> mapping(oldCount, -1);
   for (size_t i = 0; i < oldCount; ++i) {
-    auto key = endpoint(original, "", i);
-    auto ligand = ligands.find(std::get<0>(key));
+    const auto& chain = out_detail::SiteCols::cell(origCols.asym, i);
+    int res = readRes(origCols, i);
+    const auto& atom = out_detail::SiteCols::cell(origCols.atomId, i);
+    std::map<std::string, LigandChain>::iterator ligand = hasLigands ? ligands.find(chain) : ligands.end();
     if (ligand != ligands.end() && !ligand->second.exact)
-      std::get<1>(key) = ligand->second.positions.at(std::get<1>(key));
+      res = ligand->second.positions.at(res);
+    const out_detail::PackedEp key{chainIntern.intern(chain), atomIntern.intern(atom), res};
     if (!seen.insert(key).second) throw std::runtime_error("Ambiguous atom identity for annotation transport");
     const auto found = destination.find(key);
     if (ligand != ligands.end() && found != destination.end()) {
-      const auto element = at(original, "type_symbol", i), emitted = at(sites, "type_symbol", found->second);
+      const auto& element = out_detail::SiteCols::cell(origCols.elem, i);
+      const auto& emitted = out_detail::SiteCols::cell(siteCols.elem, found->second);
       if (!absent(element) && !absent(emitted) && upper(element) != upper(emitted))
         throw std::runtime_error("Ligand atom element differs from prediction");
     }
-    const auto carbon = destination.find({std::get<0>(key), std::get<1>(key), "C"});
-    if (found != destination.end()) mapping[i] = (int)found->second;
-    else if (optionalTerminalOxt(source, i, job, sourceAtoms, sourceBonds) && carbon != destination.end() &&
-             at(sites, "label_comp_id", carbon->second) == at(original, "label_comp_id", i)) {
+    if (found != destination.end()) {
+      mapping[i] = (int)found->second;
+      continue;
+    }
+    ensureSourceChem();
+    const auto carbon = destination.find({key.chain, idCarbon, key.res});
+    if (optionalTerminalOxt(source, i, job, sourceAtoms, sourceBonds) && carbon != destination.end() &&
+        at(sites, "label_comp_id", carbon->second) == at(original, "label_comp_id", i)) {
       // Preserve the annotation endpoint, not a fabricated atom prediction.
       for (const auto* name : {"B_iso_or_equiv", "occupancy"})
         if (!sites.count(name)) sites[name].assign(newCount, "?");
@@ -516,6 +689,7 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
       sites.at("id").at(position) = std::to_string(next);
       for (const auto* name : {"Cartn_x", "Cartn_y", "Cartn_z", "B_iso_or_equiv"}) sites.at(name).at(position) = "?";
       sites.at("occupancy").at(position) = "0";
+      siteCols.bind(sites);
       for (auto& [identity, index] : destination) if (index >= position) ++index;
       for (auto& index : mapping) if (index >= (int)position) ++index;
       destination.emplace(key, position);
@@ -1546,19 +1720,43 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   if (model == "bioemu2") {
     const auto* topology = bioemuRef ? bioemuRef->get("physicality") : nullptr;
     if (!topology) throw std::runtime_error("Native BioEmu2 input lacks expected physicality topology; rebuild its featurizer");
-    std::map<Endpoint,bioemu2::physicality::Point> emitted;
-    for (size_t i=0;i<sites.at("id").size();++i)
-      emitted[endpoint(sites,"",i)]={jsNumberOf(at(sites,"Cartn_x",i)),jsNumberOf(at(sites,"Cartn_y",i)),jsNumberOf(at(sites,"Cartn_z",i))};
-    std::vector<bioemu2::physicality::Point> coordinates;
+    out_detail::StringInterner chainIntern, atomIntern;
+    out_detail::SiteCols siteCols;
+    siteCols.bind(sites);
+    const auto* colX = out_detail::SiteCols::findCol(sites, "Cartn_x");
+    const auto* colY = out_detail::SiteCols::findCol(sites, "Cartn_y");
+    const auto* colZ = out_detail::SiteCols::findCol(sites, "Cartn_z");
+    const size_t nSiteAtoms = sites.at("id").size();
+    std::unordered_map<out_detail::PackedEp, bioemu2::physicality::Point, out_detail::PackedEpHash> emitted;
+    emitted.reserve(nSiteAtoms * 2 + 16);
+    for (size_t i = 0; i < nSiteAtoms; ++i) {
+      const auto& author = out_detail::SiteCols::cell(siteCols.authSeq, i);
+      const auto& label = out_detail::SiteCols::cell(siteCols.labelSeq, i);
+      const int res = out_detail::parseResidueId(absent(author) ? label : author);
+      const out_detail::PackedEp key{
+          chainIntern.intern(out_detail::SiteCols::cell(siteCols.asym, i)),
+          atomIntern.intern(out_detail::SiteCols::cell(siteCols.atomId, i)),
+          res};
+      emitted[key] = {jsNumberOf(out_detail::SiteCols::cell(colX, i)),
+                      jsNumberOf(out_detail::SiteCols::cell(colY, i)),
+                      jsNumberOf(out_detail::SiteCols::cell(colZ, i))};
+    }
     const auto* atomKeys = topology->get("atomKeys");
     if (!atomKeys || !atomKeys->isArray())
       throw std::runtime_error("BioEmu2 physicality topology is missing its atom keys");
-    for (const auto& row:atomKeys->a) {
+    std::vector<bioemu2::physicality::Point> coordinates;
+    coordinates.reserve(atomKeys->a.size());
+    for (const auto& row : atomKeys->a) {
       if (!row.isArray() || row.a.size() < 3 || !row.a[0].isString() || !row.a[2].isString())
         throw std::runtime_error("BioEmu2 physicality topology has an incomplete atom key");
-      const Endpoint key{row.a.at(0).s,integer(row.a.at(1),"physicality residue",INT32_MIN),row.a.at(2).s};
-      const auto found=emitted.find(key);
-      coordinates.push_back(found==emitted.end()?bioemu2::physicality::Point{NAN,NAN,NAN}:found->second);
+      const int res = integer(row.a.at(1), "physicality residue", INT32_MIN);
+      uint32_t cid = 0, aid = 0;
+      if (chainIntern.lookup(row.a[0].s, cid) && atomIntern.lookup(row.a[2].s, aid)) {
+        const auto found = emitted.find({cid, aid, res});
+        coordinates.push_back(found == emitted.end() ? bioemu2::physicality::Point{NAN,NAN,NAN} : found->second);
+      } else {
+        coordinates.push_back({NAN,NAN,NAN});
+      }
     }
     physicality=bioemu2::physicality::check(*topology,coordinates,physicalityMode);
   }
