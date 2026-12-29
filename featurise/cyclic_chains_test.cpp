@@ -119,6 +119,17 @@ int main() {
     auto j = lf::bioemu2::jobFromAf3Json(lf::parseJson(R"({"cyclicChains":["B"],"sequences":[
       {"protein":{"id":"A","sequence":"ACDEF","cyclic":true}},{"protein":{"id":"B","sequence":"GG"}},{"protein":{"id":"C","sequence":"GG"}}]})"));
     assert(j.chains[0].cyclic && j.chains[1].cyclic && !j.chains[2].cyclic);
+    // BioEmu2 is told of a ring by its head-to-tail bond (ringBonds), not by a wrapped offset
+    const auto rings = lf::bioemu2::ringBonds(j);
+    assert(rings.size() == 2);
+    assert(rings[0].first.chain == "A" && rings[0].first.residue == 5 && rings[0].first.atom == "C");
+    assert(rings[0].second.chain == "A" && rings[0].second.residue == 1 && rings[0].second.atom == "N");
+    assert(rings[1].first.chain == "B" && rings[1].first.residue == 2 && rings[1].second.residue == 1);
+    auto rna = lf::bioemu2::jobFromAf3Json(lf::parseJson(R"({"cyclicChains":["R"],"sequences":[{"rna":{"id":"R","sequence":"GGAC"}}]})"));
+    const auto ringR = lf::bioemu2::ringBonds(rna);
+    assert(ringR.size() == 1 && ringR[0].first.atom == "O3'" && ringR[0].first.residue == 4 && ringR[0].second.atom == "P");
+    expectThrows([&] { lf::bioemu2::ringBonds(lf::bioemu2::jobFromAf3Json(lf::parseJson(R"({"sequences":[{"protein":{"id":"A","sequence":"G","cyclic":true}}]})"))); },
+                 "has one residue; a ring needs two", "bioemu2 one residue");
     expectThrows([&] { lf::bioemu2::jobFromAf3Json(lf::parseJson(R"({"cyclicChains":["Z"],"sequences":[{"protein":{"id":"A","sequence":"AC"}}]})")); },
                  "cyclicChains names no chain", "bioemu2 unknown");
     expectThrows([&] { lf::bioemu2::jobFromAf3Json(lf::parseJson(R"({"cyclicChains":"A","sequences":[{"protein":{"id":"A","sequence":"AC"}}]})")); },

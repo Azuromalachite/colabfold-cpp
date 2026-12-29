@@ -109,7 +109,8 @@ template <class Numbering> inline Json metadata(const Features& f, const Job& jo
   }
   field(out, "atomKeys") = std::move(keys);
   std::vector<Pair> declared;
-  for (const auto* edges : {&job.bonds, &job.coordination})  // (every declared bond, as colabfold-jax reads bonded_atom_pairs)
+  const auto rings = ringBonds(job);   // (a cyclic chain's head-to-tail bond is one more: the featuriser declared it)
+  for (const auto* edges : {&job.bonds, &job.coordination, &rings})  // (every declared bond, as colabfold-jax reads bonded_atom_pairs)
     for (const auto& [a, b] : *edges) declared.push_back({index.at({a.chain, a.residue, a.atom}), index.at({b.chain, b.residue, b.atom})});
   field(out, "declared") = pairs(declared);
   return out;

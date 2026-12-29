@@ -974,7 +974,6 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     if (needPhysicality && std::strcmp(name, "residue_index") == 0) E.i(name, F.ints.at(name));
     else E.i(name, std::move(F.ints.at(name)));
   }
-  if (F.ints.count("cyclic_period")) E.i("cyclic_period", std::move(F.ints.at("cyclic_period")));   // (a job with a cyclic chain)
   for (const char* name : {"deletion_mean", "profile", "token_bonds", "contact_threshold", "deletion_value",
                            "template_coords", "charge", "coords_cond"})
     E.t(name, std::move(F.floats.at(name)));
@@ -1037,9 +1036,11 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   E.m("meta/is_dynamics_conditioned", F.isDynamicsConditioned ? 1 : 0);
   E.m("meta/propagation_steps", !hasX0 ? 0 : propagationSteps);
 
-  // (every declared bond, a coordination bond's too: the model never read one, the structure states it)
+  // (every declared bond, a coordination bond's too: the model never read one, the structure states it; and a cyclic
+  // chain's ring bond, which the featuriser declared - shared/bioemu2/featurise.js bioemu2DeclaredBonds's twin)
   auto declared = job.bonds;
   declared.insert(declared.end(), job.coordination.begin(), job.coordination.end());
+  for (auto& ring : ringBonds(job)) declared.push_back(ring);
   const bool hasDeclared = !declared.empty();
 
   // the structure's records and the output's tokens, in the job's chain order
