@@ -3237,6 +3237,7 @@ inline Af3Export exportAf3(const Args& args) {
       std::vector<int> chainOfToken(batch.tokens);
       for (int t = 0; t < batch.tokens; ++t) chainOfToken[t] = batch.outputAsymId[t] - 1;
       batch.cyclicPeriod = cyclicPeriods(chainOfToken, batch.residueIndex, request.polymerCyclic);
+      if (familyName == "rosettafold3") joinRingEnds(batch, chainOfToken, allKinds, request.polymerCyclic);
       // Like bond-inferred rings and the affinity crop, Boltz-2 wraps in model numbering.
       if (familyName == "boltz2" && !numbering.model.empty()) {
         for (int t = 0; t < batch.tokens; ++t) if (batch.cyclicPeriod[t] > 0) {
