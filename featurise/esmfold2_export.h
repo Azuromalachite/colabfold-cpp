@@ -248,11 +248,11 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       const std::string jobPath = args.option("job");
       detail::MappedReadFile mapped;
       if (mapped.open(jobPath)) {
-        try { jobDoc = parseJson(mapped.view()); }
+        try { jobDoc = parseJobJson(mapped.view()); }
         catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
       } else {
         const std::string text = readFile(jobPath);
-        try { jobDoc = parseJson(text); }
+        try { jobDoc = parseJobJson(text); }
         catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
       }
     }

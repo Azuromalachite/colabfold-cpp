@@ -2498,7 +2498,7 @@ inline Af2Export exportAf2(const Args& args) {
     }
     if (!request.ligands.empty()) throw std::runtime_error("AlphaFold 2 folds protein chains only; this job has a ligand");
     if (!request.modifications.empty()) throw std::runtime_error("AlphaFold 2 folds the standard residues only; this job has a modified residue");
-    const Json document = parseJson(text);
+    const Json document = parseJobJson(text);
     const Json& spec = document.isArray() ? document.a.at(0) : document;
     checkAf2Bonds(request, spec);
     if (const Json* cyclic = spec.get("cyclicChains");

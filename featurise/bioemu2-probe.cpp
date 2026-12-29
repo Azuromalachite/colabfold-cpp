@@ -20,7 +20,7 @@ static std::string arg(int argc, char** argv, const std::string& name) {
 
 int main(int argc, char** argv) {
   try {
-    bioemu2::Job job = bioemu2::jobFromAf3Json(parseJson(readFile(arg(argc, argv, "job"))));
+    bioemu2::Job job = bioemu2::jobFromAf3Json(parseJobJson(readFile(arg(argc, argv, "job"))));
     std::string ccdDir = arg(argc, argv, "ccd-dir");
     bioemu2::CcdReader ccd = [&](const std::string& raw) {
       const std::string code = upper(raw);

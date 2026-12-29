@@ -1268,7 +1268,7 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
 inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
                        const std::string& msaBaseDir = "") {
   Json parsed;
-  try { parsed = parseJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
+  try { parsed = parseJobJson(text); } catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
   return jobFromJson(parsed, lifted, maxTemplates, msaBaseDir, true);
 }
 

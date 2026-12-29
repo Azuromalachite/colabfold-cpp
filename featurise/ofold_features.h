@@ -295,7 +295,7 @@ inline std::vector<std::string> polymerCodes(const std::string& kind, const std:
 // order, each id of an entry a chain
 inline Input inputFromJob(const std::string& text) {
   // (NOT the page's jobFromJson: it refuses what AlphaFold 3's reader takes - a Z or B in a protein sequence is UNK there)
-  Json parsed = parseJson(text);
+  Json parsed = parseJobJson(text);
   const Json* job = parsed.isArray() ? (parsed.a.empty() ? nullptr : &parsed.a[0]) : &parsed;
   if (!job || !job->isObject()) throw std::runtime_error("OFold: the job is not a JSON object");
   const Json* dialect = job->get("dialect");

@@ -1067,7 +1067,7 @@ inline ResidueNumbering readResidueNumbering(const Json& document, const Args& a
 
 inline ResidueNumbering readResidueNumbering(const Args& args) {
   if (args.option("job").empty()) return {};
-  return readResidueNumbering(parseJson(readFile(args.option("job"))), args);
+  return readResidueNumbering(parseJobJson(readFile(args.option("job"))), args);
 }
 
 // af3MsaFromA3m's checks of an alignment - every record's header, characters and width (parseA3m's), the first one the query -
@@ -1924,11 +1924,11 @@ inline Af3Export exportAf3(const Args& args) {
     {
       detail::MappedReadFile mapped;
       if (mapped.open(jobPath)) {
-        try { jobDoc = parseJson(mapped.view()); }
+        try { jobDoc = parseJobJson(mapped.view()); }
         catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
       } else {
         std::string text = readFile(jobPath);
-        try { jobDoc = parseJson(text); }
+        try { jobDoc = parseJobJson(text); }
         catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
       }
     }

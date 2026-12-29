@@ -747,8 +747,8 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   Json json;
   if (!jobPath.empty()) {
     detail::MappedReadFile mapped;
-    if (mapped.open(jobPath)) json = parseJson(mapped.view());
-    else json = parseJson(readFile(jobPath));
+    if (mapped.open(jobPath)) json = parseJobJson(mapped.view());
+    else json = parseJobJson(readFile(jobPath));
   } else {
     std::string text = "{\"sequences\":[";
     size_t i = 0, at = 0;
