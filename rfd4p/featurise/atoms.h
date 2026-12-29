@@ -1151,13 +1151,13 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
     string digits = raw;
     const size_t open = digits.find('('), close = digits.find(')');
     if (open != string::npos && open > 0 && (isdigit((unsigned char)digits[open - 1]) || digits[open - 1] == '.') &&
-        close != string::npos && close > open + 1 &&
+        close != string::npos && close > open + 1 && (close + 1 == digits.size() || digits[close + 1] == 'e' || digits[close + 1] == 'E') &&
         std::all_of(digits.begin() + open + 1, digits.begin() + close, [](unsigned char c) { return isdigit(c); }))
       digits.erase(open, close - open + 1);
     char* end = nullptr;
     errno = 0;
     const double val = std::strtod(digits.c_str(), &end);
-    if (digits.empty() || std::isspace(static_cast<unsigned char>(digits[0])) || !end ||
+    if (digits.empty() || digits.find_first_of("xX") != string::npos || std::isspace(static_cast<unsigned char>(digits[0])) || !end ||
         end != digits.c_str() + digits.size() || !std::isfinite(val)) {
       stop("assembly 1 operator " + opId + " has invalid " + field + ": '" + raw + "'");
     }

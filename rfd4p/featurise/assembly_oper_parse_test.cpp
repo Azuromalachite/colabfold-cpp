@@ -125,6 +125,9 @@ int main() {
     assert(std::fabs(out.site.y[0] - 1.0) < 1e-12);
   }
   expectStop(makeBlock("1.0(x)"), "has invalid matrix[1][1]: '1.0(x)'", "matrix bad uncertainty");
+  expectStop(makeBlock("1(2)3"), "has invalid matrix[1][1]: '1(2)3'", "matrix digits after uncertainty");
+  expectStop(makeBlock("1(2).3"), "has invalid matrix[1][1]: '1(2).3'", "matrix point after uncertainty");
+  expectStop(makeBlock("0x1p2"), "has invalid matrix[1][1]: '0x1p2'", "matrix hexadecimal");
   expectStop(makeBlock("(4)"), "has invalid matrix[1][1]: '(4)'", "matrix uncertainty alone");
   // Refusals: malformed, missing, non-finite, trailing/leading junk, empty, and last-row-wins duplicate.
   expectStop(makeBlock("abc"), "has invalid matrix[1][1]: 'abc'", "matrix abc");
