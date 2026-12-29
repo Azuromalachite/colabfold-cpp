@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -35,6 +36,26 @@ template<class T> static std::vector<T> values(const Af3Export& out, const std::
 }
 
 int main() {
+  {
+    // The first and last residues have two tokens each. A crop can expose
+    // the 2..7 internal link or remove both true endpoints.
+    Batch b;
+    b.tokens = 14;
+    b.outputAsymId = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3};
+    b.residueIndex = {1, 1, 2, 3, 4, 5, 6, 7, 8, 8, 1, 2, 1, 5};
+    b.bondMatrix.assign((size_t)b.tokens * b.tokens, 0.f);
+    b.bondMatrix[2 * b.tokens + 7] = 1.f;
+    b.bondMatrix[10 * b.tokens + 11] = 1.f;
+    b.bondMatrix[12 * b.tokens + 13] = 1.f;
+    b.bondMatrix[0 * b.tokens + 11] = 1.f;
+    const std::vector<std::string> chains = {"12345678", "12"};
+    std::set<int> cyclic;
+    addBoltzAffinityCyclicChains(b, chains, cyclic);
+    assert(cyclic.empty());
+    b.bondMatrix[9 * b.tokens + 1] = 1.f;
+    addBoltzAffinityCyclicChains(b, chains, cyclic);
+    assert(cyclic == std::set<int>{0});
+  }
   const fs::path dir = fs::temp_directory_path() / ("boltz_affinity_chain_" + std::to_string(getpid()));
   if (!fs::create_directory(dir)) throw std::runtime_error("cannot create test directory");
   struct Cleanup {

@@ -2819,6 +2819,7 @@ inline Af3Export exportAf3(const Args& args) {
       throw std::runtime_error("Boltz-2's affinity pass folds without templates: give it none");
     const int before = batch.tokens;
     affinityCropKeep = boltzAffinityCrop(batch, readAffinityCoords(args.option("affinity-coords")), affinityAsym);
+    addBoltzAffinityCyclicChains(batch, allChains, cyclicChains);
     cropBatch(batch, affinityCropKeep, o.paddedAtomKeys, o.qblockAtomKeys);
     out.said.push_back("affinity: " + std::to_string(batch.tokens) + " of " + std::to_string(before) + " tokens around chain " +
                        binderChain + ", " + std::to_string(batch.atomCount) + " atoms");
@@ -3268,7 +3269,7 @@ inline Af3Export exportAf3(const Args& args) {
   if (!cyclicChains.empty()) {
     std::vector<int> periods(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) {
-      const int chain = batch.asymId[t] - 1;  // batch asym IDs start at 1; input selectors start at 0
+      const int chain = (affinity ? batch.outputAsymId[t] : batch.asymId[t]) - 1;  // batch asym IDs start at 1; input selectors start at 0
       if (cyclicChains.count(chain)) periods[t] = (int)allChains[chain].size();
     }
     E.i("batch.features.cyclicPeriod", periods);
