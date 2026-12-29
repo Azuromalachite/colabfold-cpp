@@ -652,6 +652,8 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
   auto& cModel = makeCol("pdbx_PDB_model_num");
   vector<int> outSeqVec;
   outSeqVec.reserve(estOut);
+  vector<uint8_t> outIsPoly;
+  outIsPoly.reserve(estOut);
 
   static const std::unordered_set<std::string_view> aids(tables::CRYSTALLIZATION_AIDS.begin(), tables::CRYSTALLIZATION_AIDS.end());
   bool anyAid = false;
@@ -708,7 +710,7 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
       const string& group = res ? (isMse ? S_ATOM : res->group) : S_ATOM;
       const int outSeq = isPolymer ? resId : -1;
       string outSeqStr;
-      if (outSeq == -1) {
+      if (!isPolymer) {
         outSeqStr = S_DOT;
       } else {
         auto [sp, sec] = std::to_chars(numBuf, numBuf + sizeof numBuf, outSeq);
@@ -744,6 +746,7 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
         cAAtom.push_back(atom);
         cModel.push_back(S_1);
         outSeqVec.push_back(outSeq);
+        outIsPoly.push_back(isPolymer ? 1 : 0);
       };
       if (res && (hasPrev || hasNext)) {
         for (const size_t ri : res->atomIdx) {
@@ -803,7 +806,7 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
   if (anyAid) {
     auto resKey = [&](size_t idx) {
       const int sq = outSeqVec[idx];
-      return cLAsym[idx] + '\x00' + std::to_string(sq == -1 ? (int)strtol(cASeq[idx].c_str(), nullptr, 10) : sq);
+      return cLAsym[idx] + '\x00' + std::to_string(!outIsPoly[idx] ? (int)strtol(cASeq[idx].c_str(), nullptr, 10) : sq);
     };
     std::map<string, string> parentOf;
     std::function<string(string)> find = [&](string x) { while (parentOf[x] != x) x = parentOf[x]; return x; };
