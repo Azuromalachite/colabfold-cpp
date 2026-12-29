@@ -49,6 +49,14 @@ int main() {
   const std::string singleA = fromHex("28b52ffd200109000041");
   assert(lf::zstd::decompress(singleA, "singleA") == "A");
 
+  // A skippable frame first ("abc"), then "A": still a zstd stream. Its neighbours and plain text are not.
+  const std::string skipFirst = fromHex("502a4d1803000000616263") + singleA, skipLast = fromHex("5f2a4d1803000000616263") + singleA;
+  assert(lf::zstd::isCompressed(skipFirst) && lf::zstd::decompress(skipFirst, "skipFirst") == "A");
+  assert(lf::zstd::isCompressed(skipLast) && lf::zstd::decompress(skipLast, "skipLast") == "A");
+  assert(lf::zstd::isCompressed(singleA));
+  for (const char* no : {"4f2a4d1803000000", "602a4d1803000000", "28b52f", ""}) assert(!lf::zstd::isCompressed(fromHex(no)));
+  assert(!lf::zstd::isCompressed(">query\nPLUMB\n"));
+
   // Two-frame "A" + "B" missing the final byte (19 B): must be refused as truncated.
   const std::string truncated = fromHex("28b52ffd20010900004128b52ffd2001090000");
   assert(truncated.size() == 19);
