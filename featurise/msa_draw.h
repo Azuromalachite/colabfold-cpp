@@ -110,15 +110,31 @@ inline void unpackMsaRow(const MsaPoolView& pool, size_t row, size_t n, int* cod
                          int* paired = nullptr) {
   const size_t at = row * n;
   if (pool.packed) {
-    for (size_t k = 0; k < n; ++k) {
-      const int32_t v = pool.packed[at + k];
-      codes[k] = (int8_t)(v & 0xff); deletion[k] = (float)((v >> 8) & 0xff); mask[k] = (float)((v >> 16) & 1);
-      if (paired) paired[k] = (v >> 17) & 1;
+    const int32_t* const p = pool.packed + at;
+    if (!paired) {
+      for (size_t k = 0; k < n; ++k) {
+        const int32_t v = p[k];
+        codes[k] = (int8_t)(v & 0xff);
+        deletion[k] = (float)((v >> 8) & 0xff);
+        mask[k] = (float)((v >> 16) & 1);
+      }
+    } else {
+      for (size_t k = 0; k < n; ++k) {
+        const int32_t v = p[k];
+        codes[k] = (int8_t)(v & 0xff);
+        deletion[k] = (float)((v >> 8) & 0xff);
+        mask[k] = (float)((v >> 16) & 1);
+        paired[k] = (v >> 17) & 1;
+      }
     }
     return;
   }
-  for (size_t k = 0; k < n; ++k) { codes[k] = pool.codes[at + k]; deletion[k] = pool.deletion[at + k]; mask[k] = pool.mask[at + k]; }
-  if (paired) std::fill(paired, paired + n, 0);
+  static_assert(sizeof(int) == sizeof(int32_t), "unpackMsaRow expects 32-bit int");
+  const int32_t* const pc = pool.codes + at;
+  const float* const pd = pool.deletion + at;
+  const float* const pm = pool.mask + at;
+  for (size_t k = 0; k < n; ++k) { codes[k] = pc[k]; deletion[k] = pd[k]; mask[k] = pm[k]; }
+  if (paired) std::memset(paired, 0, n * sizeof(int));
 }
 
 
@@ -182,35 +198,78 @@ inline bool packedSpanHasResidueAvx2(const int32_t* p, size_t len) {
 }
 #endif
 
-inline bool packedSpanHasResidueScalar(const int32_t* p, size_t len) {
-  // Fast unrolled check: hits on k==0 for populated chains, streams 4 int32s/iter for gap chains.
+inline bool packedSpanHasResidueScalar(const int32_t* p, size_t len) noexcept {
+  // Pure branchless 8-wide scan: 0x100ffu keeps mask bit 16 and code byte 0..7, rejecting gap codes 21/31.
   size_t k = 0;
-  if (len > 0) {
-    const int32_t v0 = p[0];
-    if (((v0 >> 16) & 1) != 0) {
-      const int8_t c0 = (int8_t)(v0 & 0xff);
-      if (c0 != 21 && c0 != 31) return true;
-    }
-    k = 1;
-  }
-  for (; k + 4 <= len; k += 4) {
-    const int32_t a = p[k], b = p[k + 1], c = p[k + 2], d = p[k + 3];
-    const int32_t ba = a & 0xff, bb = b & 0xff, bc = c & 0xff, bd = d & 0xff;
-    if ((((a >> 16) & 1) && ba != 21 && ba != 31) ||
-        (((b >> 16) & 1) && bb != 21 && bb != 31) ||
-        (((c >> 16) & 1) && bc != 21 && bc != 31) ||
-        (((d >> 16) & 1) && bd != 21 && bd != 31)) {
-      return true;
-    }
+  for (; k + 8 <= len; k += 8) {
+    const uint32_t m0 = (uint32_t)p[k + 0] & 0x100ffu;
+    const uint32_t m1 = (uint32_t)p[k + 1] & 0x100ffu;
+    const uint32_t m2 = (uint32_t)p[k + 2] & 0x100ffu;
+    const uint32_t m3 = (uint32_t)p[k + 3] & 0x100ffu;
+    const uint32_t m4 = (uint32_t)p[k + 4] & 0x100ffu;
+    const uint32_t m5 = (uint32_t)p[k + 5] & 0x100ffu;
+    const uint32_t m6 = (uint32_t)p[k + 6] & 0x100ffu;
+    const uint32_t m7 = (uint32_t)p[k + 7] & 0x100ffu;
+    const uint32_t hit =
+        ((m0 >= 0x10000u) & (m0 != 0x10015u) & (m0 != 0x1001fu)) |
+        ((m1 >= 0x10000u) & (m1 != 0x10015u) & (m1 != 0x1001fu)) |
+        ((m2 >= 0x10000u) & (m2 != 0x10015u) & (m2 != 0x1001fu)) |
+        ((m3 >= 0x10000u) & (m3 != 0x10015u) & (m3 != 0x1001fu)) |
+        ((m4 >= 0x10000u) & (m4 != 0x10015u) & (m4 != 0x1001fu)) |
+        ((m5 >= 0x10000u) & (m5 != 0x10015u) & (m5 != 0x1001fu)) |
+        ((m6 >= 0x10000u) & (m6 != 0x10015u) & (m6 != 0x1001fu)) |
+        ((m7 >= 0x10000u) & (m7 != 0x10015u) & (m7 != 0x1001fu));
+    if (hit) return true;
   }
   for (; k < len; ++k) {
-    const int32_t v = p[k];
-    if (((v >> 16) & 1) != 0) {
-      const int8_t c = (int8_t)(v & 0xff);
-      if (c != 21 && c != 31) return true;
-    }
+    const uint32_t m = (uint32_t)p[k] & 0x100ffu;
+    if (m >= 0x10000u && m != 0x10015u && m != 0x1001fu) return true;
   }
   return false;
+}
+
+inline bool unpackedSpanHasResidueScalar(const int32_t* cRow, const float* mRow, size_t len) noexcept {
+  size_t k = 0;
+  for (; k + 4 <= len; k += 4) {
+    const uint32_t hit =
+        (uint32_t)((mRow[k + 0] > 0.0f) & (cRow[k + 0] != 21) & (cRow[k + 0] != 31)) |
+        (uint32_t)((mRow[k + 1] > 0.0f) & (cRow[k + 1] != 21) & (cRow[k + 1] != 31)) |
+        (uint32_t)((mRow[k + 2] > 0.0f) & (cRow[k + 2] != 21) & (cRow[k + 2] != 31)) |
+        (uint32_t)((mRow[k + 3] > 0.0f) & (cRow[k + 3] != 21) & (cRow[k + 3] != 31));
+    if (hit) return true;
+  }
+  for (; k < len; ++k) {
+    if (mRow[k] > 0.0f && cRow[k] != 21 && cRow[k] != 31) return true;
+  }
+  return false;
+}
+
+inline void unpackPackedSpan(const int32_t* p, size_t cnt, int* codes, float* deletion, float* mask,
+                             int* paired, bool fillZeroPaired) noexcept {
+  if (!paired) {
+    for (size_t k = 0; k < cnt; ++k) {
+      const int32_t v = p[k];
+      codes[k] = (int8_t)(v & 0xff);
+      deletion[k] = (float)((v >> 8) & 0xff);
+      mask[k] = (float)((v >> 16) & 1);
+    }
+  } else if (!fillZeroPaired) {
+    for (size_t k = 0; k < cnt; ++k) {
+      const int32_t v = p[k];
+      codes[k] = (int8_t)(v & 0xff);
+      deletion[k] = (float)((v >> 8) & 0xff);
+      mask[k] = (float)((v >> 16) & 1);
+      paired[k] = (v >> 17) & 1;
+    }
+  } else {
+    for (size_t k = 0; k < cnt; ++k) {
+      const int32_t v = p[k];
+      codes[k] = (int8_t)(v & 0xff);
+      deletion[k] = (float)((v >> 8) & 0xff);
+      mask[k] = (float)((v >> 16) & 1);
+      paired[k] = 0;
+    }
+  }
 }
 
 }  // namespace msa_draw_detail
@@ -221,17 +280,26 @@ inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows,
   if (rows <= 0 || n == 0 || chains <= 0) return {};
   std::vector<uint8_t> occ((size_t)rows * (size_t)chains, 0);
   struct Span { int chain; size_t beg, len; };
-  std::vector<Span> spans;
-  spans.reserve((size_t)chains + 4);
+  Span stackSpans[16];
+  std::vector<Span> heapSpans;
+  size_t nSpans = 0;
   for (size_t i = 0; i < n;) {
     const int c = chainOf[i];
     size_t j = i + 1;
     while (j < n && chainOf[j] == c) ++j;
-    spans.push_back({c, i, j - i});
+    if (heapSpans.empty() && nSpans < 16) {
+      stackSpans[nSpans++] = {c, i, j - i};
+    } else {
+      if (heapSpans.empty()) {
+        heapSpans.reserve((size_t)chains + 16);
+        heapSpans.insert(heapSpans.end(), stackSpans, stackSpans + nSpans);
+      }
+      heapSpans.push_back({c, i, j - i});
+      ++nSpans;
+    }
     i = j;
   }
-  const size_t nSpans = spans.size();
-  const Span* sp = spans.data();
+  const Span* sp = heapSpans.empty() ? stackSpans : heapSpans.data();
   if (pool.packed) {
 #if LF_MSA_DRAW_X86_AVX2
     const bool useAvx2 = msa_draw_detail::hasAvx2();
@@ -272,10 +340,8 @@ inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows,
     for (size_t s = 0; s < nSpans; ++s) {
       const int c = sp[s].chain;
       if (occRow[c]) continue;
-      const size_t beg = sp[s].beg, end = beg + sp[s].len;
-      for (size_t k = beg; k < end; ++k) {
-        if (mRow[k] > 0 && cRow[k] != 21 && cRow[k] != 31) { occRow[c] = 1; break; }
-      }
+      const size_t beg = sp[s].beg, len = sp[s].len;
+      if (msa_draw_detail::unpackedSpanHasResidueScalar(cRow + beg, mRow + beg, len)) occRow[c] = 1;
     }
   }
   return occ;
@@ -310,38 +376,53 @@ inline std::vector<int> msaSlotSources(const std::vector<int>& chosen, const std
   std::vector<uint8_t> picked((size_t)rows, 0);
   for (int r : chosen) if (r >= 0 && r < rows) picked[(size_t)r] = 1;
   std::vector<int> donors;
-  donors.reserve(shuffle ? (size_t)rows : std::min((size_t)rows, (size_t)S));
   const uint32_t seedBase = msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u;
+  const uint8_t* const pickedPtr = picked.data();
+  const int* const chPtr = chosen.data();
+  if (!shuffle) {
+    // Stream donors directly into src without allocating or filling a donor buffer.
+    for (int c = 0; c < chains; ++c) {
+      if (need[(size_t)c] == 0) continue;
+      const uint8_t* const oCol = occPtr + (size_t)c;
+      int k = 0;
+      for (int r = 1; r < rows; ++r) {
+        if (pickedPtr[(size_t)r] || !oCol[(size_t)r * nCh]) continue;
+        while (k < S) {
+          const int ch = chPtr[k];
+          if (ch > 0 && ch < rows && !occPtr[(size_t)ch * nCh + (size_t)c]) break;
+          ++k;
+        }
+        if (k >= S) break;
+        src[(size_t)k * nCh + (size_t)c] = r;
+        ++k;
+      }
+    }
+    return src;
+  }
+  donors.resize((size_t)rows);
+  int* const dPtr = donors.data();
   for (int c = 0; c < chains; ++c) {
     const size_t want = (size_t)need[(size_t)c];
     if (want == 0) continue;
-    donors.clear();
-    const uint8_t* oCol = occPtr + (size_t)c;
-    if (!shuffle) {
-      for (int r = 1; r < rows; ++r) {
-        if (!picked[(size_t)r] && oCol[(size_t)r * nCh]) {
-          donors.push_back(r);
-          if (donors.size() == want) break;
-        }
-      }
-    } else {
-      for (int r = 1; r < rows; ++r) if (!picked[(size_t)r] && oCol[(size_t)r * nCh]) donors.push_back(r);
+    const uint8_t* const oCol = occPtr + (size_t)c;
+    size_t dn = 0;
+    // Branchless donor gather avoids mispredictions on partial-occupancy chains.
+    for (int r = 1; r < rows; ++r) {
+      dPtr[dn] = r;
+      dn += (size_t)((!pickedPtr[(size_t)r]) & (oCol[(size_t)r * nCh] != 0));
     }
-    if (donors.empty()) continue;
-    const size_t dn = donors.size();
-    if (shuffle) {
-      uint32_t state = msaMix32(seedBase + (uint32_t)(c + 1) * 0x85ebca6bu);
-      const size_t stop = std::min(want, dn - 1);
-      for (size_t a = 0; a < stop; ++a) {
-        state += 0x9e3779b9u;
-        const size_t b = a + (size_t)(((uint64_t)msaMix32(state) * (uint32_t)(dn - a)) >> 32);
-        std::swap(donors[a], donors[b]);
-      }
+    if (dn == 0) continue;
+    uint32_t state = msaMix32(seedBase + (uint32_t)(c + 1) * 0x85ebca6bu);
+    const size_t stop = std::min(want, dn - 1);
+    for (size_t a = 0; a < stop; ++a) {
+      state += 0x9e3779b9u;
+      const size_t b = a + (size_t)(((uint64_t)msaMix32(state) * (uint32_t)(dn - a)) >> 32);
+      std::swap(dPtr[a], dPtr[b]);
     }
     size_t d = 0;
     for (int k = 0; k < S && d < dn; ++k) {
-      const int ch = chosen[(size_t)k];
-      if (ch > 0 && ch < rows && !occPtr[(size_t)ch * nCh + (size_t)c]) src[(size_t)k * nCh + (size_t)c] = donors[d++];
+      const int ch = chPtr[k];
+      if (ch > 0 && ch < rows && !occPtr[(size_t)ch * nCh + (size_t)c]) src[(size_t)k * nCh + (size_t)c] = dPtr[d++];
     }
   }
   return src;
@@ -360,31 +441,9 @@ inline void unpackSlotRow(const MsaPoolView& pool, int row, const int* src, cons
       size_t j = i + 1;
       while (j < n && co[j] == c) ++j;
       const int sr = src[c];
-      const int32_t* const pRow = base + (size_t)sr * n;
-      if (!paired) {
-        for (size_t k = i; k < j; ++k) {
-          const int32_t v = pRow[k];
-          codes[k] = (int8_t)(v & 0xff);
-          deletion[k] = (float)((v >> 8) & 0xff);
-          mask[k] = (float)((v >> 16) & 1);
-        }
-      } else if (sr == row) {
-        for (size_t k = i; k < j; ++k) {
-          const int32_t v = pRow[k];
-          codes[k] = (int8_t)(v & 0xff);
-          deletion[k] = (float)((v >> 8) & 0xff);
-          mask[k] = (float)((v >> 16) & 1);
-          paired[k] = (v >> 17) & 1;
-        }
-      } else {
-        for (size_t k = i; k < j; ++k) {
-          const int32_t v = pRow[k];
-          codes[k] = (int8_t)(v & 0xff);
-          deletion[k] = (float)((v >> 8) & 0xff);
-          mask[k] = (float)((v >> 16) & 1);
-          paired[k] = 0;
-        }
-      }
+      const int32_t* const pRow = base + (size_t)sr * n + i;
+      msa_draw_detail::unpackPackedSpan(pRow, j - i, codes + i, deletion + i, mask + i,
+                                        paired ? paired + i : nullptr, sr != row);
       i = j;
     }
     return;
