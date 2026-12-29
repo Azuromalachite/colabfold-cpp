@@ -32,21 +32,25 @@
 #include "simd_detect.h"
 #include "featurise.h"   // (standardComponentTexts, in tables.inc, which featurise.h includes inside lf)
 
-#undef LF_BIOEMU2_AVX2
-#if LF_SIMD_X86_AVX2_CAPABLE && !defined(__CUDACC__)
-#  define LF_BIOEMU2_AVX2 1
-#  include <immintrin.h>
-#else
+#if !(LF_SIMD_X86_AVX2_CAPABLE && !defined(__CUDACC__))
+#  undef LF_BIOEMU2_AVX2
 #  define LF_BIOEMU2_AVX2 0
+#elif !defined(LF_BIOEMU2_AVX2)
+#  define LF_BIOEMU2_AVX2 1
 #endif
-#undef LF_BIOEMU2_NEON
-#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
-    (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
-    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-#  define LF_BIOEMU2_NEON 1
-#  include <arm_neon.h>
-#else
+#if LF_BIOEMU2_AVX2
+#  include <immintrin.h>
+#endif
+#if !(defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+      (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+      (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#  undef LF_BIOEMU2_NEON
 #  define LF_BIOEMU2_NEON 0
+#elif !defined(LF_BIOEMU2_NEON)
+#  define LF_BIOEMU2_NEON 1
+#endif
+#if LF_BIOEMU2_NEON
+#  include <arm_neon.h>
 #endif
 
 namespace lf::bioemu2 {
@@ -1223,6 +1227,7 @@ struct ChainInfo { Chain chain; std::string kind; std::string payload; std::vect
 
 // (maxSeqs: the rows kept, MAX_SEQS unless --max-msa overrides it - shared/bioemu2/featurise.js msaFeatures)
 inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info, int T, int maxSeqs = MAX_SEQS) {
+  if (maxSeqs < 1) throw std::runtime_error("maxSeqs must be >= 1");
   using namespace detail;
 #if LF_BIOEMU2_AVX2
   const bool useAvx2 = lf::detail::hasAvx2();
@@ -1256,23 +1261,30 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
   if (heteromeric) {
     // Zero-copy for unwrapped A3M rows (stores string_view into source); only wrapped rows copy into owned slab.
     struct RowSlab {
-      struct Entry { const char* ptr; size_t len; uint8_t owned; };
+      struct Entry {
+        union { const char* ptr; size_t off; };
+        size_t len;
+        uint8_t owned;
+      };
       std::string ownedData;
       std::vector<Entry> entries;
       size_t size() const { return entries.size(); }
       bool empty() const { return entries.empty(); }
       std::string_view at(size_t k) const {
         const auto& e = entries[k];
-        return std::string_view(e.owned ? (ownedData.data() + (size_t)(uintptr_t)e.ptr) : e.ptr, e.len);
+        return std::string_view(e.owned ? (ownedData.data() + e.off) : e.ptr, e.len);
       }
       void push(std::string_view sv, bool isOwned) {
+        Entry e{};
+        e.len = sv.size();
+        e.owned = isOwned ? 1 : 0;
         if (isOwned) {
-          const size_t off = ownedData.size();
+          e.off = ownedData.size();
           ownedData.append(sv.data(), sv.size());
-          entries.push_back({(const char*)(uintptr_t)off, sv.size(), 1});
         } else {
-          entries.push_back({sv.data(), sv.size(), 0});
+          e.ptr = sv.data();
         }
+        entries.push_back(e);
       }
       void release() {
         std::string().swap(ownedData);
@@ -1642,6 +1654,7 @@ inline std::vector<Contact> parseContacts(const Json& raw) {
 // featuriseBioemu2. `smiles` is a SMILES chain's template, by chain id.
 inline Features featurise(const Job& job, const CcdReader& ccd, const std::string& mode, const std::vector<Contact>* contacts,
                           const std::map<std::string, Template>& smiles, int maxMsa = MAX_SEQS) {
+  if (maxSeqs < 1) throw std::runtime_error("maxSeqs must be >= 1");
   using namespace detail;
   int method = methodOf(mode);
   Features F;
