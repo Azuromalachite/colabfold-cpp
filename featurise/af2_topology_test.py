@@ -151,7 +151,12 @@ class Af2TopologyTest(unittest.TestCase):
                 with self.subTest(family=family, provenance=provenance):
                     job = request()
                     job['_bondsAreTopology'] = provenance
-                    self.export(job, family, 'takes no declared bond')
+                    # (only a boolean is a provenance flag: anything else is refused as malformed, the way
+                    #  AlphaFold 3, ESMFold2 and BioEmu2 refuse it, which af2_esmfold2_topology_bounds_test.cpp
+                    #  case 4 asserts. Either way the job is refused and no model file is written, which is what
+                    #  this case is here for)
+                    self.export(job, family, 'takes no declared bond' if provenance is False
+                                else '_bondsAreTopology must be boolean')
             job = request()
             del job['_bondsAreTopology']
             self.export(job, family, 'takes no declared bond')
