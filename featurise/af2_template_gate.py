@@ -104,7 +104,9 @@ def main():
         check_stack(export(seq, f"--template={names[0]},,{names[1]}"), empty, singles[:2])
         export(seq, "--template=" + ",".join(names + names[:1]), reject="four")
         export(job(records + records[:1]), reject="four")
-        export(seq, f"--template={names[0]}+{names[1]}", reject="chain")
+        # (the monomer guard above the slot check answers this one, and says so in its own words; "chain"
+        #  belonged to the slot check it shadows, which a multimer still reaches)
+        export(seq, f"--template={names[0]}+{names[1]}", reject="monomer takes one template part a slot")
         export(job(records[:2]), f"--template={names[0]}", reject="job")
 
         # An explicit mapping can cover a different subset of the same chain in every slot.
