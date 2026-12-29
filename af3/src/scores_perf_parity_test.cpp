@@ -91,7 +91,8 @@ inline bool hasClashExact(const std::vector<ScoreAtom>& atoms, const std::vector
   return false;
 }
 
-inline bool hasClashChainPairsExact(const std::vector<ScoreAtom>& atoms, const std::vector<ScoreChain>& chains, const float* x) {
+inline bool hasClashChainPairsExact(const std::vector<ScoreAtom>& atoms, const std::vector<ScoreChain>& chains, const float* x,
+                                    bool inclusive = false, int rf3Samples = 0) {
   struct P { float x, y, z; int chain; };
   std::vector<P> pts;
   std::vector<size_t> sizes;
@@ -123,7 +124,9 @@ inline bool hasClashChainPairsExact(const std::vector<ScoreAtom>& atoms, const s
   for (int a = 0; a + 1 < nc; ++a)
     for (int b = a + 1; b < nc; ++b) {
       const double c = close[(size_t)a * nc + b];
-      if (c > 100 || c / (double)std::min(sizes[a], sizes[b]) > 0.5) return true;
+      if (rf3Samples > 0) { if (c > 100 || c / (rf3Samples + 1e-6) > 0.5) return true; continue; }
+      const double ratio = c / (double)std::min(sizes[a], sizes[b]);
+      if (inclusive ? c >= 100 || ratio >= 0.5 : c > 100 || ratio > 0.5) return true;
     }
   return false;
 }
@@ -460,6 +463,10 @@ void verifyCase(const std::vector<ScoreAtom>& atoms, const std::vector<float>& c
     std::fprintf(stderr, "FAIL [%s]: hasClash ref=%d got=%d\n", label, (int)cRef, (int)cGot);
     std::exit(1);
   }
+  // chai-1's inclusive limits, and RoseTTAFold3's over the samples drawn together (colabfold-cpp #413)
+  require(ref::hasClashChainPairsExact(atoms, chains, coords.data(), true) == hasClashChainPairs(atoms, chains, coords.data(), true), "chai-1 clash rule");
+  for (int samples : { 1, 2, 5, 200 })
+    require(ref::hasClashChainPairsExact(atoms, chains, coords.data(), false, samples) == hasClashChainPairs(atoms, chains, coords.data(), false, samples), "RoseTTAFold3 clash rule");
   const bool pRef = ref::hasClashChainPairsExact(atoms, chains, coords.data());
   const bool pGot = hasClashChainPairs(atoms, chains, coords.data());
   if (pRef != pGot) {
