@@ -26,6 +26,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "inchi_elements.h"
@@ -70,8 +71,7 @@ namespace parse_detail {
 
 inline bool isDigit(char c) { return c >= '0' && c <= '9'; }
 
-// JavaScript's Number(text) for the strings this parser hands it: an optional sign and decimal digits, "" -> 0
-inline int jsNumber(const std::string& text) {
+inline int jsNumberView(std::string_view text) {
   if (text.empty()) return 0;
   size_t i = 0;
   int sign = 1;
@@ -79,117 +79,175 @@ inline int jsNumber(const std::string& text) {
     sign = text[0] == '-' ? -1 : 1;
     i = 1;
   }
-  if (i == text.size()) throw std::runtime_error("inchi-parse: not a number: " + text);
+  if (i == text.size()) throw std::runtime_error("inchi-parse: not a number: " + std::string(text));
   long v = 0;
   for (; i < text.size(); ++i) {
-    if (!isDigit(text[i])) throw std::runtime_error("inchi-parse: not a number: " + text);
+    if (!isDigit(text[i])) throw std::runtime_error("inchi-parse: not a number: " + std::string(text));
     v = v * 10 + (text[i] - '0');
   }
   return (int)(sign * v);
 }
 
-inline std::vector<std::string> split(const std::string& s, char sep) {   // String.prototype.split(sep)
-  std::vector<std::string> out;
+// JavaScript's Number(text) for the strings this parser hands it: an optional sign and decimal digits, "" -> 0
+inline int jsNumber(const std::string& text) { return jsNumberView(text); }
+
+template <typename Fn>
+inline void forEachSplitView(std::string_view s, char sep, Fn&& fn) {
   size_t start = 0;
   for (;;) {
     size_t at = s.find(sep, start);
-    if (at == std::string::npos) {
-      out.push_back(s.substr(start));
-      return out;
+    if (at == std::string_view::npos) {
+      fn(s.substr(start));
+      return;
     }
-    out.push_back(s.substr(start, at - start));
+    fn(s.substr(start, at - start));
     start = at + 1;
   }
+}
+
+inline std::vector<std::string> split(const std::string& s, char sep) {   // String.prototype.split(sep)
+  std::vector<std::string> out;
+  forEachSplitView(s, sep, [&](std::string_view part) { out.emplace_back(part); });
+  return out;
 }
 
 struct Formula { std::vector<std::string> atoms; int hydrogens = 0; };
 
 // One component's formula: element symbols in written (Hill) order, H counted apart (/([A-Z][a-z]?)(\d*)/g).
-inline Formula parseFormula(const std::string& text) {
+inline Formula parseFormulaView(std::string_view text) {
   Formula f;
+  f.atoms.reserve(text.size());
   size_t i = 0;
   while (i < text.size()) {
     if (!(text[i] >= 'A' && text[i] <= 'Z')) {
       i += 1;
       continue;
     }
-    std::string symbol(1, text[i++]);
-    if (i < text.size() && text[i] >= 'a' && text[i] <= 'z') symbol += text[i++];
+    const size_t symStart = i++;
+    if (i < text.size() && text[i] >= 'a' && text[i] <= 'z') i += 1;
+    const std::string_view sym = text.substr(symStart, i - symStart);
     size_t j = i;
     while (j < text.size() && isDigit(text[j])) j += 1;
-    const std::string count = text.substr(i, j - i);
+    const std::string_view count = text.substr(i, j - i);
     i = j;
-    const int n = count.empty() ? 1 : jsNumber(count);
-    if (symbol == "H") f.hydrogens += n;
-    else
-      for (int k = 0; k < n; k += 1) f.atoms.push_back(symbol);
+    const int n = count.empty() ? 1 : jsNumberView(count);
+    if (sym.size() == 1 && sym[0] == 'H') f.hydrogens += n;
+    else {
+      for (int k = 0; k < n; k += 1) f.atoms.emplace_back(sym);
+    }
   }
   return f;
 }
+inline Formula parseFormula(const std::string& text) { return parseFormulaView(text); }
 
-// "2*a;b" style component lists, expanded to `count` entries (absent layer: `count` empty strings).
-inline std::vector<std::string> expandComponents(const std::optional<std::string>& text, int count) {
-  std::vector<std::string> out;
-  if (!text) return std::vector<std::string>(count, "");
-  for (const auto& part : split(*text, ';')) {
-    // /^(\d+)\*(.*)$/
-    size_t j = 0;
-    while (j < part.size() && isDigit(part[j])) j += 1;
-    if (j > 0 && j < part.size() && part[j] == '*') {
-      const int times = jsNumber(part.substr(0, j));
-      for (int k = 0; k < times; k += 1) out.push_back(part.substr(j + 1));
-    } else {
-      out.push_back(part);
-    }
+// "2*a;b" style component lists as string_views, expanded to `count` entries.
+template <typename OutFn>
+inline void forEachExpandedComponent(const std::string* text, int count, OutFn&& push) {
+  int emitted = 0;
+  if (text) {
+    forEachSplitView(*text, ';', [&](std::string_view part) {
+      size_t j = 0;
+      while (j < part.size() && isDigit(part[j])) j += 1;
+      if (j > 0 && j < part.size() && part[j] == '*') {
+        const int times = jsNumberView(part.substr(0, j));
+        const std::string_view rest = part.substr(j + 1);
+        for (int k = 0; k < times; k += 1) { push(rest); ++emitted; }
+      } else {
+        push(part);
+        ++emitted;
+      }
+    });
   }
-  while ((int)out.size() < count) out.push_back("");
+  while (emitted < count) { push(std::string_view{}); ++emitted; }
+}
+inline std::vector<std::string> expandComponentsPtr(const std::string* text, int count) {
+  if (!text) return std::vector<std::string>(count, "");
+  std::vector<std::string> out;
+  out.reserve(count > 0 ? count : 1);
+  forEachExpandedComponent(text, count, [&](std::string_view sv) { out.emplace_back(sv); });
   return out;
 }
+inline std::vector<std::string> expandComponents(const std::optional<std::string>& text, int count) {
+  return expandComponentsPtr(text ? &*text : nullptr, count);
+}
 
-inline std::vector<std::pair<int, int>> parseConnections(const std::string& text) {
+inline std::vector<std::pair<int, int>> parseConnectionsView(std::string_view text) {
   std::vector<std::pair<int, int>> bonds;
-  std::vector<int> stack;   // -1 is JS null
+  if (text.empty()) return bonds;
+  bonds.reserve(text.size() / 2 + 1);
+  int stackBuf[32];
+  int stackTop = 0;
+  std::vector<int> stackHeap;   // -1 is JS null
+  bool usingHeap = false;
   int prev = -1;
   size_t i = 0;
   while (i < text.size()) {
     const char c = text[i];
     if (isDigit(c)) {
-      size_t j = i;
-      while (j < text.size() && isDigit(text[j])) j += 1;
-      const int n = jsNumber(text.substr(i, j - i)) - 1;
-      if (prev != -1) bonds.push_back({prev, n});
+      long v = c - '0';
+      size_t j = i + 1;
+      while (j < text.size() && isDigit(text[j])) {
+        v = v * 10 + (text[j] - '0');
+        j += 1;
+      }
+      const int n = (int)v - 1;
+      if (prev != -1) bonds.emplace_back(prev, n);
       prev = n;
       i = j;
       continue;
     }
-    if (c == '(') stack.push_back(prev);
-    else if (c == ',') {
-      if (stack.empty()) throw std::runtime_error("inchi-parse: ',' outside a branch");
-      prev = stack.back();
+    if (c == '(') {
+      if (!usingHeap) {
+        if (stackTop < 32) stackBuf[stackTop++] = prev;
+        else {
+          stackHeap.assign(stackBuf, stackBuf + stackTop);
+          stackHeap.push_back(prev);
+          usingHeap = true;
+        }
+      } else {
+        stackHeap.push_back(prev);
+      }
+    } else if (c == ',') {
+      if (usingHeap ? stackHeap.empty() : stackTop == 0)
+        throw std::runtime_error("inchi-parse: ',' outside a branch");
+      prev = usingHeap ? stackHeap.back() : stackBuf[stackTop - 1];
     } else if (c == ')') {
-      if (stack.empty()) throw std::runtime_error("inchi-parse: ')' outside a branch");
-      prev = stack.back();
-      stack.pop_back();
+      if (usingHeap ? stackHeap.empty() : stackTop == 0)
+        throw std::runtime_error("inchi-parse: ')' outside a branch");
+      if (usingHeap) {
+        prev = stackHeap.back();
+        stackHeap.pop_back();
+      } else {
+        prev = stackBuf[--stackTop];
+      }
     }
     i += 1;
   }
   return bonds;
 }
+inline std::vector<std::pair<int, int>> parseConnections(const std::string& text) {
+  return parseConnectionsView(text);
+}
+
+template <typename Fn>
+inline void forEachAtomList(std::string_view text, Fn&& fn) {
+  forEachSplitView(text, ',', [&](std::string_view part) {
+    if (part.empty()) return;
+    // /^(\d+)-(\d+)$/
+    const size_t dash = part.find('-');
+    if (dash != std::string_view::npos && dash > 0 && dash + 1 < part.size()) {
+      const int from = jsNumberView(part.substr(0, dash));
+      const int to = jsNumberView(part.substr(dash + 1));
+      for (int k = from; k <= to; k += 1) fn(k - 1);
+    } else {
+      fn(jsNumberView(part) - 1);
+    }
+  });
+}
 
 inline std::vector<int> parseAtomList(const std::string& text) {
   std::vector<int> out;
-  for (const auto& part : split(text, ',')) {
-    if (part.empty()) continue;
-    // /^(\d+)-(\d+)$/
-    const size_t dash = part.find('-');
-    if (dash != std::string::npos && dash > 0 && dash + 1 < part.size()) {
-      const int from = jsNumber(part.substr(0, dash));
-      const int to = jsNumber(part.substr(dash + 1));
-      for (int k = from; k <= to; k += 1) out.push_back(k - 1);
-    } else {
-      out.push_back(jsNumber(part) - 1);
-    }
-  }
+  forEachAtomList(text, [&](int a) { out.push_back(a); });
   return out;
 }
 
@@ -200,57 +258,63 @@ constexpr int JS_NAN = INT32_MIN + 1;
 struct Hydrogens { std::vector<int> fixedH; std::vector<MobileGroup> groups; };
 
 // "/h" of one component: fixed H per atom and the mobile groups.
-inline Hydrogens parseHydrogens(const std::string& text, int n) {
+inline Hydrogens parseHydrogensView(std::string_view text, int n) {
   Hydrogens out;
   out.fixedH.assign(n, 0);
+  if (text.empty()) return out;
   // mobile groups "(H2,3,4)", "(H-,12,17)", "(H3-2,1,2,3)": /\(H(\d*)(-(\d*))?,([0-9,]+)\)/g, removed from the text
-  std::string rest;
-  size_t i = 0;
-  while (i < text.size()) {
-    size_t j = i;
-    bool ok = text.compare(j, 2, "(H") == 0;
-    std::string h, m, list;
-    bool minus = false;
-    if (ok) {
-      j += 2;
-      size_t k = j;
-      while (k < text.size() && isDigit(text[k])) k += 1;
-      h = text.substr(j, k - j);
-      j = k;
-      if (j < text.size() && text[j] == '-') {
-        minus = true;
-        j += 1;
-        k = j;
+  std::string restBuf;
+  std::string_view rest = text;
+  if (text.find("(H") != std::string_view::npos) {
+    restBuf.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+      size_t j = i;
+      bool ok = text.compare(j, 2, "(H") == 0;
+      std::string_view h, m, list;
+      bool minus = false;
+      if (ok) {
+        j += 2;
+        size_t k = j;
         while (k < text.size() && isDigit(text[k])) k += 1;
-        m = text.substr(j, k - j);
+        h = std::string_view(text.data() + j, k - j);
         j = k;
+        if (j < text.size() && text[j] == '-') {
+          minus = true;
+          j += 1;
+          k = j;
+          while (k < text.size() && isDigit(text[k])) k += 1;
+          m = std::string_view(text.data() + j, k - j);
+          j = k;
+        }
+        if (j < text.size() && text[j] == ',') {
+          j += 1;
+          k = j;
+          while (k < text.size() && (isDigit(text[k]) || text[k] == ',')) k += 1;
+          list = std::string_view(text.data() + j, k - j);
+          j = k;
+          ok = !list.empty() && j < text.size() && text[j] == ')';
+        } else {
+          ok = false;
+        }
       }
-      if (j < text.size() && text[j] == ',') {
-        j += 1;
-        k = j;
-        while (k < text.size() && (isDigit(text[k]) || text[k] == ',')) k += 1;
-        list = text.substr(j, k - j);
-        j = k;
-        ok = !list.empty() && j < text.size() && text[j] == ')';
-      } else {
-        ok = false;
+      if (!ok) {
+        restBuf += text[i];
+        i += 1;
+        continue;
       }
+      MobileGroup g;
+      g.hydrogens = h.empty() ? 1 : jsNumberView(h);
+      g.minus = !minus ? 0 : (m.empty() ? 1 : jsNumberView(m));
+      forEachSplitView(list, ',', [&](std::string_view x) { g.endpoints.push_back(jsNumberView(x) - 1); });
+      out.groups.push_back(std::move(g));
+      i = j + 1;
     }
-    if (!ok) {
-      rest += text[i];
-      i += 1;
-      continue;
-    }
-    MobileGroup g;
-    g.hydrogens = h.empty() ? 1 : jsNumber(h);
-    g.minus = !minus ? 0 : (m.empty() ? 1 : jsNumber(m));
-    for (const auto& x : split(list, ',')) g.endpoints.push_back(jsNumber(x) - 1);
-    out.groups.push_back(g);
-    i = j + 1;
+    rest = restBuf;
   }
   // "3-7H,2H2,1,4H3": a list then H<count> (/([0-9,\-]+)H(\d*)/g)
   auto inClass = [](char c) { return isDigit(c) || c == ',' || c == '-'; };
-  i = 0;
+  size_t i = 0;
   while (i < rest.size()) {
     if (!inClass(rest[i])) {
       i += 1;
@@ -262,21 +326,24 @@ inline Hydrogens parseHydrogens(const std::string& text, int n) {
       i = j;   // no start inside this run can be followed by H either
       continue;
     }
-    const std::string atoms = rest.substr(i, j - i);
+    const std::string_view atoms = rest.substr(i, j - i);
     size_t k = j + 1;
     while (k < rest.size() && isDigit(rest[k])) k += 1;
-    const std::string digits = rest.substr(j + 1, k - j - 1);
-    const int count = digits.empty() ? 1 : jsNumber(digits);
-    for (int a : parseAtomList(atoms)) {
+    const std::string_view digits = rest.substr(j + 1, k - j - 1);
+    const int count = digits.empty() ? 1 : jsNumberView(digits);
+    forEachAtomList(atoms, [&](int a) {
       // JS: a negative index is a property no one reads; past the end the array grows with holes, and
       // `undefined + count` is NaN (the formula "H2" has no atoms and an "1H" layer)
-      if (a < 0) continue;
+      if (a < 0) return;
       if (a >= (int)out.fixedH.size()) out.fixedH.resize(a + 1, JS_HOLE);
       out.fixedH[a] = out.fixedH[a] == JS_HOLE || out.fixedH[a] == JS_NAN ? JS_NAN : out.fixedH[a] + count;
-    }
+    });
     i = k;
   }
   return out;
+}
+inline Hydrogens parseHydrogens(const std::string& text, int n) {
+  return parseHydrogensView(text, n);
 }
 
 inline const char* PARITY_CHARS = "-+?u";
@@ -286,88 +353,133 @@ inline const char* PARITY_CHARS = "-+?u";
 // A standard InChI as components in canonical order (inchi-parse.js parseInchi).
 inline Parsed parseInchi(const std::string& inchi) {
   using namespace parse_detail;
-  std::string body = inchi;
-  if (body.rfind("InChI=1S/", 0) == 0) body = body.substr(9);
-  else if (body.rfind("InChI=1/", 0) == 0) body = body.substr(8);
+  std::string_view body = inchi;
+  if (body.size() >= 9 && body.substr(0, 9) == "InChI=1S/") body.remove_prefix(9);
+  else if (body.size() >= 8 && body.substr(0, 8) == "InChI=1/") body.remove_prefix(8);
   // a bare proton is "InChI=1S/p+1": no formula, only the /p layer
-  std::vector<std::string> layers = split(body, '/');
-  if (layers[0].rfind("p", 0) == 0) layers.insert(layers.begin(), "");
-  const std::string formula = layers[0];
+  std::string_view layerViews[16];
+  std::vector<std::string_view> layerViewsHeap;
+  std::string_view* lPtr = layerViews;
+  int nLayers = 0;
+  forEachSplitView(body, '/', [&](std::string_view lv) {
+    if (nLayers < 16 && layerViewsHeap.empty()) {
+      layerViews[nLayers++] = lv;
+    } else {
+      if (layerViewsHeap.empty()) {
+        layerViewsHeap.assign(layerViews, layerViews + nLayers);
+      }
+      layerViewsHeap.push_back(lv);
+      lPtr = layerViewsHeap.data();
+      nLayers = (int)layerViewsHeap.size();
+    }
+  });
+  int firstLayerIdx = 1;
+  std::string_view formula = lPtr[0];
+  if (!formula.empty() && formula[0] == 'p') {
+    formula = "";
+    firstLayerIdx = 0;
+  }
   Parsed parsed;
   std::vector<ParsedComponent>& comps = parsed.components;
   if (!formula.empty()) {
-    for (const auto& part : split(formula, '.')) {
+    forEachSplitView(formula, '.', [&](std::string_view part) {
       // /^(\d+)([A-Z].*)$/
       size_t j = 0;
       while (j < part.size() && isDigit(part[j])) j += 1;
       const bool multiplied = j > 0 && j < part.size() && part[j] >= 'A' && part[j] <= 'Z';
-      const int times = multiplied ? jsNumber(part.substr(0, j)) : 1;
-      const Formula f = parseFormula(multiplied ? part.substr(j) : part);
+      const int times = multiplied ? jsNumberView(part.substr(0, j)) : 1;
+      Formula f = parseFormulaView(multiplied ? part.substr(j) : part);
       for (int k = 0; k < times; k += 1) {
         ParsedComponent c;
-        c.atoms = f.atoms;
+        if (k + 1 == times) c.atoms = std::move(f.atoms);
+        else c.atoms = f.atoms;
         c.hydrogens = f.hydrogens;
-        comps.push_back(c);
+        comps.push_back(std::move(c));
       }
-    }
+    });
   }
-  for (size_t li = 1; li < layers.size(); ++li) {
-    const std::string& l = layers[li];
+  for (int li = firstLayerIdx; li < nLayers; ++li) {
+    const std::string_view l = lPtr[li];
     if (l.empty()) continue;
     const char key = l[0];
-    if (!parsed.layers.count(key)) parsed.layers[key] = l.substr(1);
+    if (!parsed.layers.count(key)) parsed.layers.emplace(key, l.substr(1));
   }
-  auto layer = [&](char key) -> std::optional<std::string> {
+  auto layerPtr = [&](char key) -> const std::string* {
     auto it = parsed.layers.find(key);
-    if (it == parsed.layers.end()) return std::nullopt;
-    return it->second;
+    return it == parsed.layers.end() ? nullptr : &it->second;
   };
   const int n = (int)comps.size();
-  const auto c = expandComponents(layer('c'), n);
-  const auto h = expandComponents(layer('h'), n);
-  const auto q = expandComponents(layer('q'), n);
-  const auto b = expandComponents(layer('b'), n);
-  const auto t = expandComponents(layer('t'), n);
+  struct ViewList {
+    std::string_view stack[8];
+    std::vector<std::string_view> heap;
+    int sz = 0;
+    void push(std::string_view sv) {
+      if (heap.empty() && sz < 8) { stack[sz++] = sv; }
+      else {
+        if (heap.empty()) heap.assign(stack, stack + sz);
+        heap.push_back(sv);
+        sz = (int)heap.size();
+      }
+    }
+    std::string_view at(int i) const {
+      if (i < 0 || i >= sz) return {};
+      return heap.empty() ? stack[i] : heap[i];
+    }
+  };
+  ViewList c, h, q, b, t;
+  forEachExpandedComponent(layerPtr('c'), n, [&](std::string_view sv) { c.push(sv); });
+  forEachExpandedComponent(layerPtr('h'), n, [&](std::string_view sv) { h.push(sv); });
+  forEachExpandedComponent(layerPtr('q'), n, [&](std::string_view sv) { q.push(sv); });
+  forEachExpandedComponent(layerPtr('b'), n, [&](std::string_view sv) { b.push(sv); });
+  forEachExpandedComponent(layerPtr('t'), n, [&](std::string_view sv) { t.push(sv); });
   // /m is ONE character per component, '.' where it has no /t ("0..", "11..." for two copies of a 2* component)
-  std::vector<std::string> mm;
-  if (const auto m = layer('m'))
-    for (char ch : *m) mm.push_back(std::string(1, ch));
+  const std::string* mStr = layerPtr('m');
   for (int i = 0; i < n; ++i) {
     ParsedComponent& comp = comps[i];
-    comp.bonds = parseConnections(i < (int)c.size() ? c[i] : "");
-    const Hydrogens hy = parseHydrogens(i < (int)h.size() ? h[i] : "", (int)comp.atoms.size());
-    comp.fixedH = hy.fixedH;
-    comp.groups = hy.groups;
-    comp.charge = i < (int)q.size() && !q[i].empty() ? jsNumber(q[i]) : 0;
-    comp.stereoB = i < (int)b.size() ? b[i] : "";
-    comp.stereoT = i < (int)t.size() ? t[i] : "";
-    comp.stereoM = i < (int)mm.size() ? mm[i] : "";
-    comp.inverted = i < (int)mm.size() && mm[i] == "1";
-    for (const auto& x : split(comp.stereoB, ',')) {
-      if (x.empty()) continue;
-      // /^(\d+)-(\d+)([-+?u])$/
-      const size_t dash = x.find('-');
-      if (dash == std::string::npos || x.size() < dash + 3 || !std::strchr(PARITY_CHARS, x.back()))
-        throw std::runtime_error("inchi-parse: a malformed /b entry " + x);
-      ParsedStereoBond s;
-      s.a = jsNumber(x.substr(0, dash)) - 1;
-      s.b = jsNumber(x.substr(dash + 1, x.size() - dash - 2)) - 1;
-      s.parity = x.substr(x.size() - 1);
-      comp.stereoBonds.push_back(s);
+    comp.bonds = parseConnectionsView(c.at(i));
+    Hydrogens hy = parseHydrogensView(h.at(i), (int)comp.atoms.size());
+    comp.fixedH = std::move(hy.fixedH);
+    comp.groups = std::move(hy.groups);
+    const std::string_view qv = q.at(i);
+    comp.charge = !qv.empty() ? jsNumberView(qv) : 0;
+    const std::string_view bv = b.at(i);
+    const std::string_view tv = t.at(i);
+    if (!bv.empty()) comp.stereoB.assign(bv.data(), bv.size());
+    if (!tv.empty()) comp.stereoT.assign(tv.data(), tv.size());
+    if (mStr && i < (int)mStr->size()) {
+      comp.stereoM.assign(1, (*mStr)[i]);
+      comp.inverted = (*mStr)[i] == '1';
     }
-    for (const auto& x : split(comp.stereoT, ',')) {
-      if (x.empty()) continue;
-      // /^(\d+)([-+?u])$/
-      if (x.size() < 2 || !std::strchr(PARITY_CHARS, x.back()))
-        throw std::runtime_error("inchi-parse: a malformed /t entry " + x);
-      ParsedStereoCentre s;
-      s.atom = jsNumber(x.substr(0, x.size() - 1)) - 1;
-      s.parity = x.substr(x.size() - 1);
-      comp.stereoCentres.push_back(s);
+    if (!comp.stereoB.empty()) {
+      forEachSplitView(comp.stereoB, ',', [&](std::string_view x) {
+        if (x.empty()) return;
+        // /^(\d+)-(\d+)([-+?u])$/
+        const size_t dash = x.find('-');
+        if (dash == std::string_view::npos || x.size() < dash + 3 || !std::strchr(PARITY_CHARS, x.back()))
+          throw std::runtime_error("inchi-parse: a malformed /b entry " + std::string(x));
+        ParsedStereoBond s;
+        s.a = jsNumberView(x.substr(0, dash)) - 1;
+        s.b = jsNumberView(x.substr(dash + 1, x.size() - dash - 2)) - 1;
+        s.parity.assign(1, x.back());
+        comp.stereoBonds.push_back(std::move(s));
+      });
+    }
+    if (!comp.stereoT.empty()) {
+      forEachSplitView(comp.stereoT, ',', [&](std::string_view x) {
+        if (x.empty()) return;
+        // /^(\d+)([-+?u])$/
+        if (x.size() < 2 || !std::strchr(PARITY_CHARS, x.back()))
+          throw std::runtime_error("inchi-parse: a malformed /t entry " + std::string(x));
+        ParsedStereoCentre s;
+        s.atom = jsNumberView(x.substr(0, x.size() - 1)) - 1;
+        s.parity.assign(1, x.back());
+        comp.stereoCentres.push_back(std::move(s));
+      });
     }
   }
-  parsed.protons = layer('p') && !layer('p')->empty() ? jsNumber(*layer('p')) : 0;
-  parsed.stereoS = layer('s') ? *layer('s') : "";
+  const std::string* pStr = layerPtr('p');
+  parsed.protons = pStr && !pStr->empty() ? jsNumber(*pStr) : 0;
+  if (const std::string* sStr = layerPtr('s')) parsed.stereoS = *sStr;
   return parsed;
 }
 
@@ -393,11 +505,108 @@ constexpr int FLOW_MASK = 0x3fff;
 inline int prim(int v) { return v ^ 1; }
 }  // namespace restore_detail
 
+// Inline small-buffer edge list for BnsVertex: avoids per-vertex heap malloc/free for degree <= 8.
+struct BnsEdgeList {
+  static constexpr uint32_t kInlineCap = 8;
+  int inlineData[kInlineCap];
+  int* heapData = nullptr;
+  uint32_t sz = 0;
+  uint32_t cap = kInlineCap;
+
+  BnsEdgeList() = default;
+  ~BnsEdgeList() { delete[] heapData; }
+  BnsEdgeList(const BnsEdgeList& o) : sz(o.sz), cap(o.sz <= kInlineCap ? kInlineCap : o.sz) {
+    if (o.sz <= kInlineCap) {
+      if (o.sz) std::memcpy(inlineData, o.data(), o.sz * sizeof(int));
+    } else {
+      heapData = new int[cap];
+      std::memcpy(heapData, o.heapData, o.sz * sizeof(int));
+    }
+  }
+  BnsEdgeList& operator=(const BnsEdgeList& o) {
+    if (this == &o) return *this;
+    if (o.sz <= kInlineCap) {
+      delete[] heapData;
+      heapData = nullptr;
+      cap = kInlineCap;
+      sz = o.sz;
+      if (sz) std::memcpy(inlineData, o.data(), sz * sizeof(int));
+    } else {
+      if (cap < o.sz || !heapData) {
+        int* nb = new int[o.sz];
+        delete[] heapData;
+        heapData = nb;
+        cap = o.sz;
+      }
+      sz = o.sz;
+      std::memcpy(heapData, o.heapData, sz * sizeof(int));
+    }
+    return *this;
+  }
+  BnsEdgeList(BnsEdgeList&& o) noexcept : heapData(o.heapData), sz(o.sz), cap(o.cap) {
+    if (!heapData) {
+      if (sz) std::memcpy(inlineData, o.inlineData, sz * sizeof(int));
+      cap = kInlineCap;
+    } else {
+      o.heapData = nullptr;
+      o.cap = kInlineCap;
+    }
+    o.sz = 0;
+  }
+  BnsEdgeList& operator=(BnsEdgeList&& o) noexcept {
+    if (this == &o) return *this;
+    delete[] heapData;
+    heapData = o.heapData;
+    sz = o.sz;
+    cap = o.cap;
+    if (!heapData) {
+      if (sz) std::memcpy(inlineData, o.inlineData, sz * sizeof(int));
+      cap = kInlineCap;
+    } else {
+      o.heapData = nullptr;
+      o.cap = kInlineCap;
+    }
+    o.sz = 0;
+    return *this;
+  }
+
+  void reserve(size_t n) {
+    if (n <= cap) return;
+    uint32_t newCap = cap;
+    while (newCap < n) newCap *= 2;
+    int* nb = new int[newCap];
+    if (sz) std::memcpy(nb, data(), sz * sizeof(int));
+    delete[] heapData;
+    heapData = nb;
+    cap = newCap;
+  }
+  void assign(size_t n, int val) {
+    if (n > cap) reserve(n);
+    sz = (uint32_t)n;
+    int* d = data();
+    for (uint32_t i = 0; i < sz; ++i) d[i] = val;
+  }
+  void push_back(int v) {
+    if (sz == cap) reserve((size_t)cap * 2);
+    data()[sz++] = v;
+  }
+  size_t size() const noexcept { return sz; }
+  bool empty() const noexcept { return sz == 0; }
+  int* data() noexcept { return heapData ? heapData : inlineData; }
+  const int* data() const noexcept { return heapData ? heapData : inlineData; }
+  int& operator[](size_t i) noexcept { return data()[i]; }
+  const int& operator[](size_t i) const noexcept { return data()[i]; }
+  int* begin() noexcept { return data(); }
+  int* end() noexcept { return data() + sz; }
+  const int* begin() const noexcept { return data(); }
+  const int* end() const noexcept { return data() + sz; }
+};
+
 // the cap and flow a vertex (of its edge to s or t) and an edge both carry: edgePointer returns either
 struct CapFlow { int cap = 0, flow = 0; };
 struct BnsVertex : CapFlow {
   int cap0 = 0, flow0 = 0, type = 0;
-  std::vector<int> edges;
+  BnsEdgeList edges;
 };
 struct BnsEdge : CapFlow {
   int n1 = 0, n12 = 0, cap0 = 0, flow0 = 0, forbidden = 0;
@@ -850,9 +1059,43 @@ struct Built {
 namespace restore_detail {
 
 inline int Z_OF(const std::string& symbol) {
-  if (symbol == kElTable[0].sym) return 1;
-  for (int i = 3; i < kElTableLen; ++i)
-    if (symbol == kElTable[i].sym) return i - 1;
+  const size_t len = symbol.size();
+  if (len == 1) {
+    switch (symbol[0]) {
+      case 'H': return 1;
+      case 'B': return 5;
+      case 'C': return 6;
+      case 'N': return 7;
+      case 'O': return 8;
+      case 'F': return 9;
+      case 'P': return 15;
+      case 'S': return 16;
+      case 'K': return 19;
+      case 'V': return 23;
+      case 'Y': return 39;
+      case 'I': return 53;
+      case 'W': return 74;
+      case 'U': return 92;
+      default: return 0;
+    }
+  }
+  if (len == 2) {
+    const char c0 = symbol[0], c1 = symbol[1];
+    if (c0 == 'C' && c1 == 'l') return 17;
+    if (c0 == 'B' && c1 == 'r') return 35;
+    if (c0 == 'N' && c1 == 'a') return 11;
+    if (c0 == 'M' && c1 == 'g') return 12;
+    if (c0 == 'S' && c1 == 'i') return 14;
+    if (c0 == 'C' && c1 == 'a') return 20;
+    if (c0 == 'F' && c1 == 'e') return 26;
+    if (c0 == 'Z' && c1 == 'n') return 30;
+    if (c0 == 'S' && c1 == 'e') return 34;
+    if (c0 == 'L' && c1 == 'i') return 3;
+    for (int i = 3; i < kElTableLen; ++i) {
+      const char* s = kElTable[i].sym;
+      if (s[0] == c0 && s[1] == c1 && s[2] == '\0') return i - 1;
+    }
+  }
   return 0;
 }
 
@@ -1162,9 +1405,8 @@ inline int getAtomRestoreInfo(std::vector<RestoreAtom>& at, int iat, std::vector
 
 // The vertex/edge store the search runs on (inchi-bns.js reads these fields).
 inline int newVertex(Network& net, int type = 0) {
-  BnsVertex v;
+  BnsVertex& v = net.vertices.emplace_back();
   v.type = type;
-  net.vertices.push_back(v);
   return (int)net.vertices.size() - 1;
 }
 inline int connect(Network& net, int a, int b, int cap, int flow, int forbidden = 0) {
@@ -1311,10 +1553,31 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   const auto& cnList = CN_LIST();
   std::vector<TCGroup> pTCG;
   pTCG.reserve(groups.size() + 8);
+  auto cgSlotOfType = [](int type) -> int {
+    if (type == VT_C_POS) return 0;
+    if (type == VT_C_NEG) return 1;
+    if (type == VT_C_POS_C) return 2;
+    if (type == VT_C_NEG_C) return 3;
+    if (type == VT_C_POS_M) return 4;
+    if (type == VT_C_NEG_M) return 5;
+    if (type == VT_C_POS_ALL) return 6;
+    if (type == VT_C_NEG_ALL) return 7;
+    return -1;
+  };
+  int cgSlotIdx[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  const int numInitTG = (int)groups.size();
   auto registerG = [&](int type, int ord, int vcap, int vflow, int ecap, int eflow, int nEdges) {
     int i = -1;
-    for (size_t q = 0; q < pTCG.size(); ++q)
-      if (pTCG[q].type == type && pTCG[q].ordNum == ord) { i = (int)q; break; }
+    const int cs = (ord == 0) ? cgSlotOfType(type) : -1;
+    if (cs >= 0) {
+      i = cgSlotIdx[cs];
+    } else if (type == VT_TGROUP && ord >= 1 && ord <= numInitTG && ord <= (int)pTCG.size() &&
+               pTCG[ord - 1].type == VT_TGROUP && pTCG[ord - 1].ordNum == ord) {
+      i = ord - 1;
+    } else {
+      for (size_t q = 0; q < pTCG.size(); ++q)
+        if (pTCG[q].type == type && pTCG[q].ordNum == ord) { i = (int)q; break; }
+    }
     int created = 0;
     if (i < 0) {
       TCGroup g;
@@ -1322,6 +1585,7 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
       g.ordNum = ord;
       pTCG.push_back(g);
       i = (int)pTCG.size() - 1;
+      if (cs >= 0) cgSlotIdx[cs] = i;
       created = i + 1;
     }
     TCGroup& g = pTCG[i];
@@ -1430,19 +1694,34 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   }
 
   // ---- AddTGroups2TCGBnStruct
-  std::vector<int> tVertex(numTGroups + 1, -1);
+  int tVertexStack[32];
+  std::vector<int> tVertexHeap;
+  int* tVertexPtr = tVertexStack;
+  int tVertexCap = 32;
+  if (numTGroups + 1 <= 32) {
+    for (int q = 0; q <= numTGroups; ++q) tVertexStack[q] = -1;
+  } else {
+    tVertexHeap.assign(numTGroups + 1, -1);
+    tVertexPtr = tVertexHeap.data();
+    tVertexCap = (int)tVertexHeap.size();
+  }
   for (auto& g : pTCG) {
     if (!(g.type & VT_TGROUP)) continue;
     if (g.ordNum <= 0) throw std::runtime_error("inchi-restore: invalid tautomeric group ordinal");
     const int v = newVertex(net, g.type);
     net.vertices[v].cap = net.vertices[v].cap0 = g.stCap;
     g.vertex = v;
-    if (g.ordNum >= (int)tVertex.size()) tVertex.resize(g.ordNum + 1, -1);
-    tVertex[g.ordNum] = v;
+    if (g.ordNum >= tVertexCap) {
+      if (tVertexHeap.empty()) tVertexHeap.assign(tVertexStack, tVertexStack + tVertexCap);
+      tVertexHeap.resize(g.ordNum + 1, -1);
+      tVertexPtr = tVertexHeap.data();
+      tVertexCap = (int)tVertexHeap.size();
+    }
+    tVertexPtr[g.ordNum] = v;
   }
   for (int i = 0; i < n; i += 1) {
     if (!at[i].endpoint) continue;
-    const int vt = at[i].endpoint > 0 && at[i].endpoint < (int)tVertex.size() ? tVertex[at[i].endpoint] : -1;
+    const int vt = at[i].endpoint > 0 && at[i].endpoint < tVertexCap ? tVertexPtr[at[i].endpoint] : -1;
     if (vt < 0) throw std::runtime_error("inchi-restore: an endpoint of no tautomeric group");
     BnsVertex& ve = net.vertices[i];
     ve.type |= VT_ENDPOINT;
@@ -1457,18 +1736,18 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   const int numCg = (int)pTCG.size() - numTGroups;
   int addedCharge = 0;
   if (numCg > 0) {
-    const int fstCgVertex = (int)net.vertices.size();
+    int cgVertBySlot[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
     for (int i = 0; i < numCg; i += 1) {
       TCGroup& g = pTCG[i + fstCgGroup];
       const int v = newVertex(net, g.type);
       addStCapFlow(net.vertices[v], g.stCap, g.stFlow);
       g.vertex = v;
+      const int cs = cgSlotOfType(g.type);
+      if (cs >= 0 && cgVertBySlot[cs] < 0) cgVertBySlot[cs] = v;
     }
     auto cgVertexOfType = [&](int type) {
-      for (int j = 0; j < numCg; j += 1) {
-        if (net.vertices[fstCgVertex + j].type == type) return fstCgVertex + j;
-      }
-      return -1;
+      const int cs = cgSlotOfType(type);
+      return cs >= 0 ? cgVertBySlot[cs] : -1;
     };
     for (int c = 0; c < n; c += 1) {
       if (!pVA[c].cnListIndex) continue;
@@ -1534,22 +1813,24 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
       }
     }
     // ConnectSuperCGroup(TCG_Plus), (TCG_Minus), then the (+)/(-) connector
-    auto superConnect = [&](int superK, std::vector<int> addKs) {
+    auto superConnect = [&](int superK, const int* addKs, int nAdd) {
       int i1 = -1;
       int fst = 0;
       if (superK >= 0) {
         i1 = nGroup[superK];
         if (i1 < 0) return 0;
       } else fst = 1;
-      std::vector<int> iX{i1};
-      for (int k : addKs) {
-        const int ixx = nGroup[k];
-        if (ixx >= 0 && ixx != i1) iX.push_back(ixx);
+      int iX[5];
+      iX[0] = i1;
+      int iXLen = 1;
+      for (int ai = 0; ai < nAdd; ++ai) {
+        const int ixx = nGroup[addKs[ai]];
+        if (ixx >= 0 && ixx != i1) iX[iXLen++] = ixx;
       }
-      const int numGroups = (int)iX.size() - 1;
+      const int numGroups = iXLen - 1;
       if (numGroups < 1) return 0;
       const int pv0 = newVertex(net, VT_YVCONNECTOR);
-      std::vector<int> e0X(numGroups + 1, -1);
+      int e0X[5] = {-1, -1, -1, -1, -1};
       for (int i = fst; i <= numGroups; i += 1) {
         const int e = connect(net, pv0, pTCG[iX[i]].vertex, 0, 0);
         e0X[i] = e;
@@ -1573,9 +1854,12 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
       }
       return numGroups;
     };
-    superConnect(TCG::Plus, {TCG::Plus0, TCG::Plus_C0, TCG::Plus_M0});
-    superConnect(TCG::Minus, {TCG::Minus0, TCG::Minus_C0, TCG::Minus_M0});
-    const int ret3 = superConnect(-1, {TCG::Plus, TCG::Minus});
+    static constexpr int kPlusKs[3] = {TCG::Plus0, TCG::Plus_C0, TCG::Plus_M0};
+    static constexpr int kMinusKs[3] = {TCG::Minus0, TCG::Minus_C0, TCG::Minus_M0};
+    static constexpr int kPMKs[2] = {TCG::Plus, TCG::Minus};
+    superConnect(TCG::Plus, kPlusKs, 3);
+    superConnect(TCG::Minus, kMinusKs, 3);
+    const int ret3 = superConnect(-1, kPMKs, 2);
     const int cgCharge = totalCharge - (-tgroupCharge == 0 ? 0 : tgroupCharge) - chargeOnAtoms;
     if (ret3 > 0) {
       const int nPM = (int)net.vertices.size() - 1;
@@ -1689,17 +1973,34 @@ inline std::vector<RestoreAtom> atomsFromComponent(const ParsedComponent& comp) 
     a.symbol = comp.atoms[i];
     a.numH = comp.fixedH[i];
   }
-  std::vector<std::pair<int, int>> pairs;
-  pairs.reserve(comp.bonds.size());
-  for (const auto& p : comp.bonds) {
-    if (p.first < 0 || p.first >= n || p.second < 0 || p.second >= n || p.first == p.second)
-      throw std::runtime_error("inchi-restore: bond atom index out of range");
-    pairs.push_back(p.first < p.second ? p : std::make_pair(p.second, p.first));
+  std::pair<int, int> pairsStack[64];
+  std::vector<std::pair<int, int>> pairsHeap;
+  const size_t nBonds = comp.bonds.size();
+  std::pair<int, int>* pairsPtr = pairsStack;
+  if (nBonds > 64) {
+    pairsHeap.reserve(nBonds);
+    for (const auto& p : comp.bonds) {
+      if (p.first < 0 || p.first >= n || p.second < 0 || p.second >= n || p.first == p.second)
+        throw std::runtime_error("inchi-restore: bond atom index out of range");
+      pairsHeap.push_back(p.first < p.second ? p : std::make_pair(p.second, p.first));
+    }
+    pairsPtr = pairsHeap.data();
+  } else {
+    for (size_t bi = 0; bi < nBonds; ++bi) {
+      const auto& p = comp.bonds[bi];
+      if (p.first < 0 || p.first >= n || p.second < 0 || p.second >= n || p.first == p.second)
+        throw std::runtime_error("inchi-restore: bond atom index out of range");
+      pairsStack[bi] = p.first < p.second ? p : std::make_pair(p.second, p.first);
+    }
   }
-  std::sort(pairs.begin(), pairs.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
+  std::sort(pairsPtr, pairsPtr + nBonds, [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
     return x.second != y.second ? x.second < y.second : x.first < y.first;
   });
-  for (const auto& p : pairs) { at[p.second].neighbor.push_back(p.first); at[p.first].neighbor.push_back(p.second); }
+  for (size_t bi = 0; bi < nBonds; ++bi) {
+    const auto& p = pairsPtr[bi];
+    at[p.second].neighbor.push_back(p.first);
+    at[p.first].neighbor.push_back(p.second);
+  }
   for (auto& a : at) {
     const int deg = (int)a.neighbor.size();
     for (int i = 1; i < deg; ++i) {
@@ -1770,32 +2071,52 @@ inline void restoreBonds(Built& built, std::vector<RestoreAtom>& at) {
   auto& pVA = built.pVA;
   auto& pTCG = built.pTCG;
   auto& nGroup = built.nGroup;
-  std::vector<int> carbon;
+  int carbonEdges[2];
+  int nCarbonEdges = 0;
   for (int k : {TCG::Plus_C0, TCG::Minus_C0}) {
     const int g = nGroup[k];
-    if (g >= 0) carbon.push_back(pTCG[g].forwardEdge);
+    if (g >= 0) {
+      const int e = pTCG[g].forwardEdge;
+      if (e >= 0 && !(net.edges[e].forbidden & EDGE_FORBIDDEN_TEMP)) {
+        net.edges[e].forbidden |= EDGE_FORBIDDEN_TEMP;
+        carbonEdges[nCarbonEdges++] = e;
+      }
+    }
   }
-  const std::vector<int> carbonEdges = forbidEdges(net, carbon, EDGE_FORBIDDEN_TEMP);
   restore_detail::SearchState st;
   const auto& cnList = CN_LIST();
+  int nplusStack[32];
+  std::vector<int> nplusHeap;
   for (int ring : {6, 8}) {
-    std::vector<int> list;
+    int nNplus = 0;
+    nplusHeap.clear();
     for (size_t i = 0; i < at.size(); ++i) {
       const RestoreAtom& a = at[i];
       if (a.valence == 2 && !a.numH && !a.endpoint && pVA[i].cNumValenceElectrons == 5 &&
           pVA[i].cPeriodicRowNumber == 1 && pVA[i].nCPlusGroupEdge > 0 && pVA[i].cnListIndex > 0 &&
-          cnList[pVA[i].cnListIndex - 1].bits == CN_BITS_MNP && pVA[i].cMinRingSize && pVA[i].cMinRingSize <= ring)
-        list.push_back(pVA[i].nCPlusGroupEdge - 1);
+          cnList[pVA[i].cnListIndex - 1].bits == CN_BITS_MNP && pVA[i].cMinRingSize && pVA[i].cMinRingSize <= ring) {
+        const int e = pVA[i].nCPlusGroupEdge - 1;
+        if (e >= 0 && !(net.edges[e].forbidden & EDGE_FORBIDDEN_TEMP)) {
+          net.edges[e].forbidden |= EDGE_FORBIDDEN_TEMP;
+          if (nplusHeap.empty() && nNplus < 32) {
+            nplusStack[nNplus++] = e;
+          } else {
+            if (nplusHeap.empty()) nplusHeap.assign(nplusStack, nplusStack + nNplus);
+            nplusHeap.push_back(e);
+            nNplus = (int)nplusHeap.size();
+          }
+        }
+      }
     }
-    const std::vector<int> nplus = forbidEdges(net, list, EDGE_FORBIDDEN_TEMP);
-    if (!nplus.empty()) {
+    if (nNplus > 0) {
       runBnsRestoreOnceWithState(net, st);
-      unforbid(net, nplus, EDGE_FORBIDDEN_TEMP);
+      const int* ptr = nplusHeap.empty() ? nplusStack : nplusHeap.data();
+      for (int q = 0; q < nNplus; ++q) net.edges[ptr[q]].forbidden &= ~EDGE_FORBIDDEN_TEMP;
     }
   }
-  if (!carbonEdges.empty()) {
+  if (nCarbonEdges > 0) {
     runBnsRestoreOnceWithState(net, st);
-    unforbid(net, carbonEdges, EDGE_FORBIDDEN_TEMP);
+    for (int q = 0; q < nCarbonEdges; ++q) net.edges[carbonEdges[q]].forbidden &= ~EDGE_FORBIDDEN_TEMP;
   }
   runBnsRestoreOnceWithState(net, st);
 }
@@ -1881,8 +2202,14 @@ constexpr int NO_BOND = -1;   // JS: lastBond === null
 
 struct Ctx {
   Mol& mol;
-  std::vector<std::vector<int>> atomBonds;
+  std::vector<int> bondOff;
+  std::vector<int> bondAdj;
+  std::vector<int> pathBuf, pathBuf2;
+  std::vector<uint8_t> visitedBuf;
   int other(int k, int i) const { return mol.bonds[k].a == i ? mol.bonds[k].b : mol.bonds[k].a; }
+  const int* bondsBegin(int i) const { return bondAdj.data() + bondOff[i]; }
+  const int* bondsEnd(int i) const { return bondAdj.data() + bondOff[i + 1]; }
+  int bondCount(int i) const { return bondOff[i + 1] - bondOff[i]; }
 };
 
 // JS `ctx.mol.bonds[k]` where k may be undefined (an index nothing found): a TypeError there
@@ -1915,7 +2242,8 @@ inline int findAlternatingBonds(Ctx& ctx, int current, int z, int charge, int ne
   }
   if (maxLen <= len) return -1;
   int target = -1;
-  for (int k : ctx.atomBonds[current]) {
+  for (int idx = ctx.bondOff[current]; idx < ctx.bondOff[current + 1]; ++idx) {
+    const int k = ctx.bondAdj[idx];
     const int nb = ctx.other(k, current);
     if (visited[nb]) continue;
     const int type = mol.bonds[k].type;
@@ -1943,8 +2271,10 @@ inline void flipPath(Ctx& ctx, const std::vector<int>& path) {
   }
 }
 inline int bondBetween(Ctx& ctx, int x, int y) {
-  for (int k : ctx.atomBonds[x])
+  for (int idx = ctx.bondOff[x]; idx < ctx.bondOff[x + 1]; ++idx) {
+    const int k = ctx.bondAdj[idx];
     if (ctx.other(k, x) == y) return k;
+  }
   return -1;   // JS: undefined
 }
 
@@ -1955,49 +2285,136 @@ struct Query { std::vector<int> atoms; std::vector<std::array<int, 3>> bonds; };
 inline std::vector<std::vector<int>> substructMatches(Ctx& ctx, const Query& query) {
   Mol& mol = ctx.mol;
   const int qn = (int)query.atoms.size();
-  std::vector<std::vector<std::pair<int, int>>> qAdj(qn);
+  const int mn = (int)mol.atoms.size();
+  if (qn > mn) return {};
+  if (qn >= 16) throw std::runtime_error("inchi-rdkit: query too large");
+  // Exact element-count pre-filter: injective match requires mol to hold >= query count of each Z.
+  {
+    int reqZ[16];
+    int reqC[16];
+    int nReq = 0;
+    for (int qi = 0; qi < qn; ++qi) {
+      const int z = query.atoms[qi];
+      int slot = -1;
+      for (int r = 0; r < nReq; ++r)
+        if (reqZ[r] == z) { slot = r; break; }
+      if (slot < 0) {
+        reqZ[nReq] = z;
+        reqC[nReq] = 1;
+        ++nReq;
+      } else {
+        ++reqC[slot];
+      }
+    }
+    int haveC[16] = {};
+    for (int t = 0; t < mn; ++t) {
+      const int z = mol.atoms[t].z;
+      for (int r = 0; r < nReq; ++r) {
+        if (reqZ[r] == z) { ++haveC[r]; break; }
+      }
+    }
+    for (int r = 0; r < nReq; ++r)
+      if (haveC[r] < reqC[r]) return {};
+  }
+  std::vector<std::pair<int, int>> qAdjFlat;
+  int qOff[16] = {};
   for (const auto& qb : query.bonds) {
-    qAdj[qb[0]].push_back({qb[1], qb[2]});
-    qAdj[qb[1]].push_back({qb[0], qb[2]});
+    ++qOff[qb[0] + 1];
+    ++qOff[qb[1] + 1];
+  }
+  for (int i = 0; i < qn; ++i) qOff[i + 1] += qOff[i];
+  qAdjFlat.resize(qOff[qn]);
+  int qCur[16];
+  for (int i = 0; i < qn; ++i) qCur[i] = qOff[i];
+  for (const auto& qb : query.bonds) {
+    qAdjFlat[qCur[qb[0]]++] = {qb[1], qb[2]};
+    qAdjFlat[qCur[qb[1]]++] = {qb[0], qb[2]};
   }
   std::vector<std::vector<int>> seenKeys;
   std::vector<std::vector<int>> out;
-  std::vector<int> map(qn, -1);
-  std::vector<uint8_t> used(mol.atoms.size(), 0);
+  int mapBuf[16];
+  for (int i = 0; i < qn; ++i) mapBuf[i] = -1;
+  uint8_t usedStack[256];
+  std::vector<uint8_t> usedHeap;
+  uint8_t* used = usedStack;
+  if (mn <= 256) {
+    std::memset(usedStack, 0, (size_t)mn);
+  } else {
+    usedHeap.assign(mn, 0);
+    used = usedHeap.data();
+  }
   auto bondOk = [&](int x, int y, int type) {
     const int k = bondBetween(ctx, x, y);
     if (k < 0) return false;
     return type == UNSPECIFIED || mol.bonds[k].type == type;
   };
-  std::function<void(int)> extend = [&](int qi) {
-    if (qi == qn) {
-      std::vector<int> key = map;
-      std::sort(key.begin(), key.end());
-      if (std::find(seenKeys.begin(), seenKeys.end(), key) == seenKeys.end()) {
-        seenKeys.push_back(std::move(key));
-        out.push_back(map);
-      }
-      return;
-    }
-    for (int t = 0; t < (int)mol.atoms.size(); t += 1) {
-      if (used[t] || mol.atoms[t].z != query.atoms[qi]) continue;
-      bool ok = true;
-      for (const auto& [qj, type] : qAdj[qi]) {
-        if (qj < qi && !bondOk(map[qj], t, type)) {
-          ok = false;
-          break;
+  struct Extender {
+    Ctx& ctx;
+    const Query& query;
+    int qn, mn;
+    const int* qOff;
+    const std::pair<int, int>* qAdj;
+    int* mapBuf;
+    uint8_t* used;
+    std::vector<std::vector<int>>& seenKeys;
+    std::vector<std::vector<int>>& out;
+    decltype(bondOk)& bondOkFn;
+    void run(int qi) {
+      if (qi == qn) {
+        std::vector<int> key(mapBuf, mapBuf + qn);
+        std::sort(key.begin(), key.end());
+        if (std::find(seenKeys.begin(), seenKeys.end(), key) == seenKeys.end()) {
+          seenKeys.push_back(std::move(key));
+          out.emplace_back(mapBuf, mapBuf + qn);
         }
+        return;
       }
-      if (!ok) continue;
-      map[qi] = t;
-      used[t] = 1;
-      extend(qi + 1);
-      used[t] = 0;
-      map[qi] = -1;
+      const int targetZ = query.atoms[qi];
+      for (int t = 0; t < mn; t += 1) {
+        if (used[t] || ctx.mol.atoms[t].z != targetZ) continue;
+        bool ok = true;
+        for (int idx = qOff[qi]; idx < qOff[qi + 1]; ++idx) {
+          const int qj = qAdj[idx].first;
+          if (qj < qi && !bondOkFn(mapBuf[qj], t, qAdj[idx].second)) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) continue;
+        mapBuf[qi] = t;
+        used[t] = 1;
+        run(qi + 1);
+        used[t] = 0;
+        mapBuf[qi] = -1;
+      }
     }
   };
-  extend(0);
+  Extender ext{ctx, query, qn, mn, qOff, qAdjFlat.data(), mapBuf, used, seenKeys, out, bondOk};
+  ext.run(0);
   return out;
+}
+
+inline bool hasNeighborBond(const Ctx& ctx, int i, int z, int type) {
+  for (int idx = ctx.bondOff[i]; idx < ctx.bondOff[i + 1]; ++idx) {
+    const int k = ctx.bondAdj[idx];
+    if (ctx.mol.bonds[k].type == type && ctx.mol.atoms[ctx.other(k, i)].z == z) return true;
+  }
+  return false;
+}
+
+inline int countNeighborBond(const Ctx& ctx, int i, int z, int type) {
+  int cnt = 0;
+  for (int idx = ctx.bondOff[i]; idx < ctx.bondOff[i + 1]; ++idx) {
+    const int k = ctx.bondAdj[idx];
+    if (ctx.mol.bonds[k].type == type && ctx.mol.atoms[ctx.other(k, i)].z == z) ++cnt;
+  }
+  return cnt;
+}
+
+inline bool hasOtherZ(const Mol& mol, int z, int skip) {
+  for (int k = 0; k < (int)mol.atoms.size(); ++k)
+    if (k != skip && mol.atoms[k].z == z) return true;
+  return false;
 }
 
 inline void setBond(Ctx& ctx, int x, int y, int t) { bondAt(ctx, bondBetween(ctx, x, y)).type = t; }
@@ -2005,6 +2422,7 @@ inline void setBond(Ctx& ctx, int x, int y, int t) { bondAt(ctx, bondBetween(ctx
 inline bool valence4NCleanUp1(Ctx& ctx, int i) {
   MolAtom& a = ctx.mol.atoms[i];
   if (a.z != 7 || a.charge != -1) return false;
+  if (countNeighborBond(ctx, i, 7, DOUBLE) < 2 && !hasOtherZ(ctx.mol, 50, i)) return false;
   a.z = 50;
   a.charge = 0;
   const auto m = substructMatches(
@@ -2026,8 +2444,8 @@ inline bool valence4NCleanUp1(Ctx& ctx, int i) {
 }
 
 inline bool valence4NCleanUp2(Ctx& ctx, int i) {
-  std::vector<int> path;
-  std::vector<uint8_t> visited;
+  auto& path = ctx.pathBuf;
+  auto& visited = ctx.visitedBuf;
   const int t = findAlternatingBonds(ctx, i, 7, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path, visited);
   if (t < 0) return false;
   bondAt(ctx, lastOf(path)).type = SINGLE;
@@ -2039,13 +2457,15 @@ inline bool valence4NCleanUp2(Ctx& ctx, int i) {
 inline bool isN5(Ctx& ctx, int i) {
   const MolAtom& a = ctx.mol.atoms[i];
   int v = 0;
-  for (int k : ctx.atomBonds[i]) v += ctx.mol.bonds[k].type;
+  for (int idx = ctx.bondOff[i]; idx < ctx.bondOff[i + 1]; ++idx) v += ctx.mol.bonds[ctx.bondAdj[idx]].type;
   v += a.hs;
   return a.z == 7 && a.charge == 0 && v == 5;
 }
 
 inline bool valence5NCleanUp6(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
+  if ((countNeighborBond(ctx, i, 6, DOUBLE) < 2 || !hasNeighborBond(ctx, i, 6, SINGLE)) &&
+      !hasOtherZ(ctx.mol, 50, i)) return false;
   MolAtom& a = ctx.mol.atoms[i];
   a.z = 50;
   const auto m = substructMatches(ctx, Query{{6, 6, 50, 6, 6, 7, 6},
@@ -2066,8 +2486,8 @@ inline bool valence5NCleanUp6(Ctx& ctx, int i) {
 }
 
 inline bool valence5NCleanUp7(Ctx& ctx, int i) {
-  std::vector<int> path;
-  std::vector<uint8_t> visited;
+  auto& path = ctx.pathBuf;
+  auto& visited = ctx.visitedBuf;
   const int target = findAlternatingBonds(ctx, i, 8, 0, DOUBLE, DOUBLE, 0, 5, NO_BOND, path, visited);
   if (target < 0) return false;
   if (!isN5(ctx, i)) return false;
@@ -2090,6 +2510,7 @@ inline bool valence5NCleanUp7(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUp8(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
+  if (!hasNeighborBond(ctx, i, 6, DOUBLE) && !hasOtherZ(ctx.mol, 50, i)) return false;
   MolAtom& a = ctx.mol.atoms[i];
   a.z = 50;
   const auto m = substructMatches(
@@ -2113,6 +2534,7 @@ inline bool valence5NCleanUp8(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUp9(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
+  if (!hasNeighborBond(ctx, i, 6, DOUBLE) && !hasOtherZ(ctx.mol, 50, i)) return false;
   MolAtom& a = ctx.mol.atoms[i];
   a.z = 50;
   const auto m = substructMatches(
@@ -2134,6 +2556,14 @@ inline bool valence5NCleanUp9(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUpA(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
+  bool hasOtherNN = false;
+  for (const auto& b : ctx.mol.bonds) {
+    if (b.type == DOUBLE && b.a != i && b.b != i && ctx.mol.atoms[b.a].z == 7 && ctx.mol.atoms[b.b].z == 7) {
+      hasOtherNN = true;
+      break;
+    }
+  }
+  if (!hasOtherNN) return false;
   const auto matches = substructMatches(ctx, Query{{7, 7}, {{0, 1, DOUBLE}}});
   if (matches.empty()) return false;
   bool hasBest = false;   // JS: best === null
@@ -2143,8 +2573,8 @@ inline bool valence5NCleanUpA(Ctx& ctx, int i) {
     if (m0 == i || m1 == i) continue;
     ctx.mol.atoms[m0].z = 50;
     ctx.mol.atoms[m1].z = 50;
-    std::vector<int> path;
-    std::vector<uint8_t> visited;
+    auto& path = ctx.pathBuf;
+    auto& visited = ctx.visitedBuf;
     const int t = findAlternatingBonds(ctx, i, 50, 0, DOUBLE, DOUBLE, 0, 9, NO_BOND, path, visited);
     if (t >= 0 && (!hasBest || path.size() < best.size())) {
       best = path;
@@ -2162,8 +2592,8 @@ inline bool valence5NCleanUpA(Ctx& ctx, int i) {
 }
 
 inline bool valence5NCleanUp1(Ctx& ctx, int i) {
-  std::vector<int> path;
-  std::vector<uint8_t> visited;
+  auto& path = ctx.pathBuf;
+  auto& visited = ctx.visitedBuf;
   const int t = findAlternatingBonds(ctx, i, 7, 1, DOUBLE, DOUBLE, 0, 5, NO_BOND, path, visited);
   if (t < 0) return false;
   ctx.mol.atoms[t].charge = 0;
@@ -2173,8 +2603,8 @@ inline bool valence5NCleanUp1(Ctx& ctx, int i) {
 }
 
 inline bool valence5NCleanUp2(Ctx& ctx, int i) {
-  std::vector<int> path;
-  std::vector<uint8_t> visited;
+  auto& path = ctx.pathBuf;
+  auto& visited = ctx.visitedBuf;
   const int t = findAlternatingBonds(ctx, i, 7, -1, TRIPLE, SINGLE, 0, 2, NO_BOND, path, visited);
   if (t < 0) return false;
   const int top = lastOf(path);
@@ -2188,13 +2618,12 @@ inline bool valence5NCleanUp2(Ctx& ctx, int i) {
 }
 
 inline bool valence5NCleanUp3(Ctx& ctx, int i) {
-  std::vector<int> path;
-  std::vector<uint8_t> visited;
+  auto& path = ctx.pathBuf;
+  auto& visited = ctx.visitedBuf;
   const int t = findAlternatingBonds(ctx, i, 7, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path, visited);
   if (t < 0) return false;
-  std::vector<int> path2;
-  std::vector<uint8_t> visited2;
-  const int t2 = findAlternatingBonds(ctx, i, 8, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path2, visited2);
+  auto& path2 = ctx.pathBuf2;
+  const int t2 = findAlternatingBonds(ctx, i, 8, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path2, visited);
   if (t2 < 0) {
     ctx.mol.atoms[t].charge = -1;
     bondAt(ctx, lastOf(path)).type = SINGLE;
@@ -2204,25 +2633,28 @@ inline bool valence5NCleanUp3(Ctx& ctx, int i) {
 }
 
 inline bool valence5NCleanUp4(Ctx& ctx, int i) {
-  std::vector<std::pair<int, int>> found;
-  for (int k : ctx.atomBonds[i]) {
+  std::pair<int, int> found[2];
+  int nFound = 0;
+  for (int idx = ctx.bondOff[i]; idx < ctx.bondOff[i + 1]; ++idx) {
+    const int k = ctx.bondAdj[idx];
     const int nb = ctx.other(k, i);
     if (ctx.mol.atoms[nb].z == 14 && ctx.mol.atoms[nb].charge == -1 && ctx.mol.bonds[k].type == DOUBLE) {
-      if (found.size() >= 2) return false;
-      found.push_back({nb, k});
+      if (nFound >= 2) return false;
+      found[nFound++] = {nb, k};
     }
   }
-  if (found.size() != 2) return false;
-  for (const auto& [nb, k] : found) {
-    ctx.mol.atoms[nb].charge = 0;
-    ctx.mol.bonds[k].type = SINGLE;
+  if (nFound != 2) return false;
+  for (int q = 0; q < 2; ++q) {
+    ctx.mol.atoms[found[q].first].charge = 0;
+    ctx.mol.bonds[found[q].second].type = SINGLE;
   }
   return true;
 }
 
 inline bool valence5NCleanUp5(Ctx& ctx, int i, int z) {
-  std::vector<uint8_t> visited;
-  std::vector<int> pathU, pathC;
+  auto& visited = ctx.visitedBuf;
+  auto& pathU = ctx.pathBuf;
+  auto& pathC = ctx.pathBuf2;
   const int unchargedO = findAlternatingBonds(ctx, i, z, 0, DOUBLE, DOUBLE, 0, 7, NO_BOND, pathU, visited);
   const int chargedO = findAlternatingBonds(ctx, i, z, 1, DOUBLE, DOUBLE, 0, 7, NO_BOND, pathC, visited);
   if (unchargedO < 0 && chargedO < 0) return false;
@@ -2240,8 +2672,8 @@ inline bool valence5NCleanUp5(Ctx& ctx, int i, int z) {
 }
 
 inline bool valence5NCleanUpB(Ctx& ctx, int i) {
-  std::vector<int> path;
-  std::vector<uint8_t> visited;
+  auto& path = ctx.pathBuf;
+  auto& visited = ctx.visitedBuf;
   const int t = findAlternatingBonds(ctx, i, 6, 0, DOUBLE, DOUBLE, 0, 1, NO_BOND, path, visited);
   if (t < 0) return false;
   ctx.mol.atoms[t].charge = -1;
@@ -2262,17 +2694,18 @@ inline void inchiCleanUp(Mol& mol) {
     if (z == 7 || z == 16 || z == 17 || z == 35) { hasTarget = true; break; }
   }
   if (!hasTarget) return;
-  std::vector<int> deg(n, 0);
-  for (const auto& b : mol.bonds) { ++deg[b.a]; ++deg[b.b]; }
-  Ctx ctx{mol, std::vector<std::vector<int>>(n)};
-  for (int i = 0; i < n; ++i) ctx.atomBonds[i].reserve(deg[i]);
+  Ctx ctx{mol, std::vector<int>(n + 1, 0), {}, {}, {}, {}};
+  for (const auto& b : mol.bonds) { ++ctx.bondOff[b.a + 1]; ++ctx.bondOff[b.b + 1]; }
+  for (int i = 0; i < n; ++i) ctx.bondOff[i + 1] += ctx.bondOff[i];
+  ctx.bondAdj.resize(ctx.bondOff[n]);
+  std::vector<int> cur(ctx.bondOff.begin(), ctx.bondOff.begin() + n);
   for (size_t k = 0; k < mol.bonds.size(); ++k) {
-    ctx.atomBonds[mol.bonds[k].a].push_back((int)k);
-    ctx.atomBonds[mol.bonds[k].b].push_back((int)k);
+    ctx.bondAdj[cur[mol.bonds[k].a]++] = (int)k;
+    ctx.bondAdj[cur[mol.bonds[k].b]++] = (int)k;
   }
   auto valence = [&](int i) {
     int s = 0;
-    for (int k : ctx.atomBonds[i]) s += mol.bonds[k].type;
+    for (int idx = ctx.bondOff[i]; idx < ctx.bondOff[i + 1]; ++idx) s += mol.bonds[ctx.bondAdj[idx]].type;
     return s + mol.atoms[i].hs;
   };
   for (int i = 0; i < n; i += 1) {
@@ -2307,9 +2740,9 @@ inline void inchiCleanUp(Mol& mol) {
         break;
       }
       case 35: {
-        if (valence(i) == 3 && atom.charge == 0 && ctx.atomBonds[i].size() == 1 &&
-            mol.atoms[ctx.other(ctx.atomBonds[i][0], i)].z == 34) {
-          mol.bonds[ctx.atomBonds[i][0]].type = SINGLE;
+        if (valence(i) == 3 && atom.charge == 0 && ctx.bondCount(i) == 1) {
+          const int k0 = ctx.bondAdj[ctx.bondOff[i]];
+          if (mol.atoms[ctx.other(k0, i)].z == 34) mol.bonds[k0].type = SINGLE;
         }
         break;
       }
