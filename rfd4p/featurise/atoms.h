@@ -1141,21 +1141,45 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
     fprintf(stderr, "%s\n", why.c_str());
     exit(1);
   };
-  std::map<string, std::array<double, 12>> transform;
-  if (const vector<string>* opIds = col("pdbx_struct_oper_list", "id")) {
-    for (size_t r = 0; r < opIds->size(); ++r) {
-      std::array<double, 12> m{};
-      for (int i = 1; i <= 3; ++i) {
-        for (int j = 1; j <= 3; ++j) {
-          const vector<string>* v = col("pdbx_struct_oper_list", "matrix[" + std::to_string(i) + "][" + std::to_string(j) + "]");
-          m[(i - 1) * 3 + (j - 1)] = v && r < v->size() ? atof((*v)[r].c_str()) : NAN;
-        }
-        const vector<string>* t = col("pdbx_struct_oper_list", "vector[" + std::to_string(i) + "]");
-        m[9 + i - 1] = t && r < t->size() ? atof((*t)[r].c_str()) : NAN;
-      }
-      transform[(*opIds)[r]] = m;
+  auto parseOperNum = [&](const vector<string>* column, size_t row, const string& opId,
+                          const string& field) -> double {
+    if (!column || row >= column->size()) {
+      stop("assembly 1 operator " + opId + " is missing " + field);
     }
+    const string& raw = (*column)[row];
+    char* end = nullptr;
+    errno = 0;
+    const double val = std::strtod(raw.c_str(), &end);
+    if (raw.empty() || std::isspace(static_cast<unsigned char>(raw[0])) || !end ||
+        end != raw.c_str() + raw.size() || !std::isfinite(val)) {
+      stop("assembly 1 operator " + opId + " has invalid " + field + ": '" + raw + "'");
+    }
+    return val;
+  };
+  std::map<string, size_t> opRow;
+  if (const vector<string>* opIds = col("pdbx_struct_oper_list", "id")) {
+    for (size_t r = 0; r < opIds->size(); ++r) opRow[(*opIds)[r]] = r;
   }
+  std::map<string, std::array<double, 12>> transform;
+  auto getTransform = [&](const string& step) -> const std::array<double, 12>& {
+    auto cached = transform.find(step);
+    if (cached != transform.end()) return cached->second;
+    auto rowIt = opRow.find(step);
+    if (rowIt == opRow.end()) {
+      stop("assembly 1 names operator " + step + ", which pdbx_struct_oper_list does not define");
+    }
+    const size_t r = rowIt->second;
+    std::array<double, 12> m{};
+    for (int i = 1; i <= 3; ++i) {
+      for (int j = 1; j <= 3; ++j) {
+        const string field = "matrix[" + std::to_string(i) + "][" + std::to_string(j) + "]";
+        m[(i - 1) * 3 + (j - 1)] = parseOperNum(col("pdbx_struct_oper_list", field), r, step, field);
+      }
+      const string field = "vector[" + std::to_string(i) + "]";
+      m[9 + i - 1] = parseOperNum(col("pdbx_struct_oper_list", field), r, step, field);
+    }
+    return transform.emplace(step, m).first->second;
+  };
   vector<int> indices;
   vector<std::array<double, 3>> moved;
   bool any = false;
@@ -1185,13 +1209,17 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
       if (comma == string::npos) break;
       from = comma + 1;
     }
+    vector<const std::array<double, 12>*> stepTransforms;
+    bool resolvedOps = false;
     for (size_t i = 0; i < a.n(); ++i) {
       if (!chains.count(a.site.chainId[i])) continue;
+      if (!resolvedOps) {
+        for (const string& step : ops[0]) stepTransforms.push_back(&getTransform(step));
+        resolvedOps = true;
+      }
       std::array<double, 3> c = {a.site.x[i], a.site.y[i], a.site.z[i]};
-      for (const string& step : ops[0]) {
-        const auto it = transform.find(step);
-        if (it == transform.end()) stop("assembly 1 names operator " + step + ", which pdbx_struct_oper_list does not define");
-        const std::array<double, 12>& m = it->second;
+      for (const std::array<double, 12>* mp : stepTransforms) {
+        const std::array<double, 12>& m = *mp;
         std::array<double, 3> d;
         for (int k = 0; k < 3; ++k) d[k] = m[k * 3] * c[0] + m[k * 3 + 1] * c[1] + m[k * 3 + 2] * c[2] + m[9 + k];
         c = d;
