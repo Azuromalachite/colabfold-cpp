@@ -477,6 +477,12 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
   if (!text(json.get("userCCDPath")).empty()) throw std::runtime_error("BioEmu2: userCCDPath is not read - inline it as userCCD");
   if (const Json* list = json.get("constraints"); !Json::absent(list) && !list->a.empty())
     throw std::runtime_error("BioEmu2: a job's constraints are not read - remove them and give the contacts with --contacts");
+  // (a chain asked to be cyclic folded linear, exit 0: this model reads none, and the house rule is to refuse, not
+  //  drop. An empty list asks for nothing and folds, as it does on AlphaFold 3 and Chai-1)
+  if (const Json* cyclic = json.get("cyclicChains");
+      !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
+    throw std::runtime_error("BioEmu2: cyclic chains are not supported; cyclicChains is supported only by Chai-1"
+                             " (--model=chai1)");
   // (`"sequences": []` was a fold of 0 tokens, exit 0, with an output directory written)
   if (sequences->a.empty()) throw std::runtime_error("BioEmu2: the job has no sequences");
   std::set<std::string> proteins; bool pairedPath = false;

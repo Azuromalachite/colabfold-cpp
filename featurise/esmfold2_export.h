@@ -134,6 +134,12 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     checkConstraints(request.constraints, "esmfold2", "ESMFold2");
     for (auto& t : request.templates)
       if (t.second.kind == "upload") throw std::runtime_error("ESMFold2 takes no template; this job has one");
+    // (a chain asked to be cyclic folded linear, exit 0: this model reads none, and the rule one line above is to
+    //  refuse, not drop. An empty list asks for nothing and folds, as it does on AlphaFold 3 and Chai-1)
+    const Json& jobBody = jobDoc->isArray() ? jobDoc->a.at(0) : *jobDoc;
+    if (const Json* cyclic = jobBody.get("cyclicChains");
+        !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
+      throw std::runtime_error("ESMFold2 takes no cyclic chain; cyclicChains is supported only by Chai-1 (--model=chai1)");
     declaredBonds = esmfold2DeclaredBonds(request, *jobDoc);
     haveJob = true;
     sequence = request.sequence;
