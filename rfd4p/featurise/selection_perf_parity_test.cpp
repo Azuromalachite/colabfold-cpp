@@ -323,6 +323,10 @@ int main() {
       "+res_id == res_id",
       "1 in [1, 2, 3]",
       "'a' in ['a', 'b']",
+      "0.5 < apply_and_spread('residue', res_name, 'any')",
+      "0.5 >= apply_and_spread('residue', res_name, 'any')",
+      "0 < +[1, 2]",
+      "5 > +[1, 2]",
   };
 
   auto checkAllQueries = [&](const rfd4p::atoms::AtomArray& a, const char* label) {
@@ -331,9 +335,11 @@ int main() {
       const Val vRef = refEvaluate(tree, a);
       const Val vOpt = evaluate(tree, a);
       require(valBitEq(vRef, vOpt), (std::string(label) + " Val mismatch on: " + q).c_str());
-      const auto mRef = ensureBool(vRef, a.n());
-      const auto mOpt = evalSelection(a, q);
-      require(mRef == mOpt, (std::string(label) + " mask mismatch on: " + q).c_str());
+      if (vRef.k != Val::ARR || vRef.arr.size() == a.n()) {
+        const auto mRef = ensureBool(vRef, a.n());
+        const auto mOpt = evalSelection(a, q);
+        require(mRef == mOpt, (std::string(label) + " mask mismatch on: " + q).c_str());
+      }
     }
   };
 
@@ -352,15 +358,31 @@ int main() {
     }
   }
   {
-    // Non-empty error parity
+    // Non-empty error parity (including malformed trailing tokens after wildcard `*` in sel()).
     const auto a = makeComplex(2, 10, false);
     for (const std::string& badQ : std::vector<std::string>{
-             "res_id < 'foo'", "'foo' < res_id", "res_name < 5", "unknown_col == 1", "x in 5", "res_id is 1"}) {
+             "res_id < 'foo'", "'foo' < res_id", "res_name < 5", "unknown_col == 1", "x in 5", "res_id is 1",
+             "sel('*, A/*/1-5/CA')", "sel('*/*/*/*/*, A/*/[bad]/CA')", "sel('*, A/*/notanint/CA')",
+             "sel('*, A/*/[1-5')", "sel('*, A/*/[]/*')"}) {
       const Node tree = Parser(badQ).parse();
       std::string eRef, eOpt;
       try { (void)refEvaluate(tree, a); } catch (const std::exception& e) { eRef = e.what(); }
       try { (void)evaluate(tree, a); } catch (const std::exception& e) { eOpt = e.what(); }
       require(!eRef.empty() && eRef == eOpt, ("error parity failed on: " + badQ).c_str());
+    }
+    // Also test SC <op> Q_ARR directly on n=2 (0 < +[1, 2], 0 <= +[1, 2], 5 > +[1, 2], apply_and_spread on string list)
+    rfd4p::atoms::AtomArray two = makeComplex(1, 1, false);
+    two.site.n = 2;
+    two.site.chainId.resize(2); two.site.resName.resize(2); two.site.resId.resize(2);
+    two.site.insCode.resize(2); two.site.atomName.resize(2);
+    for (const std::string& q : std::vector<std::string>{
+             "0 < +[1, 2]", "0 <= +[1, 2]", "5 > +[1, 2]",
+             "0 < apply_and_spread('residue', ['10', '20'], 'max')"}) {
+      const Node tree = Parser(q).parse();
+      const Val vRef = refEvaluate(tree, two);
+      const Val vOpt = evaluate(tree, two);
+      require(valBitEq(vRef, vOpt), ("SC<op>Q_ARR parity failed on: " + q).c_str());
+      require(ensureBool(vRef, two.n()) == evalSelection(two, q), ("SC<op>Q_ARR mask failed on: " + q).c_str());
     }
   }
   std::printf("Parity across 3 structures + n=0 + error paths (%zu queries): 0 DIFFS\n", queries.size());

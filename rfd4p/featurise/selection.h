@@ -1080,6 +1080,7 @@ inline vector<uint8_t> pathMaskBool(const atoms::AtomArray& a, const string& que
     for (const Field& f : fs) if (f.star) return true;
     return false;
   };
+  bool allSet = false;
   for (string token : tokens) {
     token = trim(token);
     if (token.empty()) continue;
@@ -1097,6 +1098,7 @@ inline vector<uint8_t> pathMaskBool(const atoms::AtomArray& a, const string& que
     const vector<Field> chains = parseField(parts[0], false), resNames = parseField(parts[1], false),
                         resIds = parseField(parts[2], true), atomNames = parseField(parts[3], false),
                         trans = parseField(parts[4], false);
+    if (allSet) continue;
     // `transformation_id` is "1" throughout: this port expands no assembly.
     bool transOk = false;
     for (const Field& f : trans) {
@@ -1119,7 +1121,8 @@ inline vector<uint8_t> pathMaskBool(const atoms::AtomArray& a, const string& que
 
     if (anyChain && anyResName && anyResId && anyAtom) {
       std::fill(out.begin(), out.end(), (uint8_t)1);
-      break;
+      allSet = true;
+      continue;
     }
     for (size_t i = 0; i < n; ++i) {
       if (out[i]) continue;
@@ -1681,7 +1684,7 @@ inline CmpOp flipCmpOp(CmpOp op) {
   return EQ;
 }
 
-inline FastVal cmpArrScalar(const string& opStr, CmpOp op, const FastVal& arr, const Q& sc) {
+inline FastVal cmpArrScalar(const string& opStr, CmpOp op, const FastVal& arr, const Q& sc, bool flipped) {
   const size_t len = arr.arrLen();
   if (arr.isNumArr()) {
     if (sc.t != Q::NUM) {
@@ -1719,17 +1722,21 @@ inline FastVal cmpArrScalar(const string& opStr, CmpOp op, const FastVal& arr, c
     for (size_t i = 0; i < len; ++i) out[i] = applyCmpScalar(op, v[i], sc.s) ? 1 : 0;
     return FastVal::boolArr(std::move(out));
   }
-  // Q_ARR fallback
+  // Q_ARR fallback: preserve operand order when called from SC <op> ARR.
   vector<uint8_t> out(len);
-  for (size_t i = 0; i < len; ++i) out[i] = cmp(opStr, arr.qArr[i], sc) ? 1 : 0;
+  if (flipped) {
+    for (size_t i = 0; i < len; ++i) out[i] = cmp(opStr, sc, arr.qArr[i]) ? 1 : 0;
+  } else {
+    for (size_t i = 0; i < len; ++i) out[i] = cmp(opStr, arr.qArr[i], sc) ? 1 : 0;
+  }
   return FastVal::boolArr(std::move(out));
 }
 
 inline FastVal cmpFast(const string& opStr, const FastVal& left, const FastVal& right) {
   const CmpOp op = parseCmpOp(opStr);
   if (left.k == FastVal::SC && right.k == FastVal::SC) return FastVal::scalar(qb(cmp(opStr, left.sc, right.sc)));
-  if (left.isArr() && right.k == FastVal::SC) return cmpArrScalar(opStr, op, left, right.sc);
-  if (left.k == FastVal::SC && right.isArr()) return cmpArrScalar(opStr, flipCmpOp(op), right, left.sc);
+  if (left.isArr() && right.k == FastVal::SC) return cmpArrScalar(opStr, op, left, right.sc, false);
+  if (left.k == FastVal::SC && right.isArr()) return cmpArrScalar(opStr, flipCmpOp(op), right, left.sc, true);
   if (left.isArr() && right.isArr()) {
     const size_t len = left.arrLen();
     if (len != right.arrLen()) throw Error("operands could not be broadcast together");
