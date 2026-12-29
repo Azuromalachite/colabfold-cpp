@@ -231,8 +231,8 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   };
   const auto& symbols = elementSymbols();
   std::vector<const std::string*> componentOf((size_t)b.tokens, nullptr);
-  for (auto& s : b.ligandSpans) for (int k = 0; k < s.count; ++k) if (s.from + k < b.tokens) componentOf[s.from + k] = &s.code;
-  for (auto& s : b.modifiedSpans) if (!s.standard) for (int k = 0; k < s.count; ++k) if (s.from + k < b.tokens) componentOf[s.from + k] = &s.code;
+  for (auto& s : b.ligandSpans) for (int k = 0; k < s.count; ++k) if (s.from + k >= 0 && s.from + k < b.tokens) componentOf[s.from + k] = &s.code;
+  for (auto& s : b.modifiedSpans) if (!s.standard) for (int k = 0; k < s.count; ++k) if (s.from + k >= 0 && s.from + k < b.tokens) componentOf[s.from + k] = &s.code;
 
   // Only index atom heads for (asym, residue) pairs referenced by a non-empty links list.
   const bool hasLinks = links != nullptr && !links->empty();
@@ -252,6 +252,11 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   const bool collectLinks = hasLinks && !linkTargets.empty();
 
   std::vector<int> serialOfToken((size_t)b.tokens, -1);
+  std::unordered_map<int, std::vector<int>> slotSerialsOfToken;
+  for (const auto& s : b.modifiedSpans) {
+    if (s.oneToken && !s.standard && s.from >= 0 && s.from < b.tokens)
+      slotSerialsOfToken.emplace(s.from, std::vector<int>((size_t)std::max(0, b.dense), -1));
+  }
   std::string body;
   const size_t estAtoms = b.atomCount > 0 ? (size_t)b.atomCount : 0;
   body.reserve(estAtoms * 82 + 256);
@@ -325,10 +330,11 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
     }
     const bool wantLinkHere = collectLinks && linkTargets.count(packLinkTarget(asym - 1, resIdx)) != 0;
     const size_t slotBase = (size_t)token * (size_t)dense;
+    auto slotIt = slotSerialsOfToken.empty() ? slotSerialsOfToken.end() : slotSerialsOfToken.find(token);
+    int* tokenSlotSerials = slotIt != slotSerialsOfToken.end() ? slotIt->second.data() : nullptr;
     for (int atom = 0; atom < dense; ++atom) {
       const size_t slot = slotBase + (size_t)atom;
       if (!predMask[slot]) continue;
-      if (ligand && atom == 0) serialOfToken[token] = serial;
       char rawName[4];
       size_t rawLen = 0;
       const int* dc = dispChars + slot * 4;
@@ -350,6 +356,10 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
             continue;
           }
         }
+      }
+      if (ligand) {
+        if (atom == 0) serialOfToken[token] = serial;
+        if (tokenSlotSerials) tokenSlotSerials[atom] = serial;
       }
 
       const int element = refElem[slot];
@@ -481,11 +491,16 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   for (auto& s : b.ligandSpans) bondsOf(s.from, s.bonds);
   for (auto& s : b.modifiedSpans) {
     if (!s.oneToken) { bondsOf(s.from, s.bonds); continue; }
-    const int first = (s.from >= 0 && s.from < b.tokens && serialOfToken[s.from] >= 0) ? serialOfToken[s.from] : 0;     // (one token: a bond's ends are its slots, not the tokens after it)
+    if (s.standard || s.from < 0 || s.from >= b.tokens) continue;
+    auto it = slotSerialsOfToken.find(s.from);
+    if (it == slotSerialsOfToken.end()) continue;
+    const auto& slotSerials = it->second;
     for (auto& bd : s.bonds) {
-      if (bd.from >= b.dense || bd.to >= b.dense) continue;
-      partners[first + bd.from].push_back(first + bd.to);
-      partners[first + bd.to].push_back(first + bd.from);
+      if (bd.from < 0 || bd.from >= b.dense || bd.to < 0 || bd.to >= b.dense) continue;
+      const int sa = slotSerials[(size_t)bd.from], sc = slotSerials[(size_t)bd.to];
+      if (sa < 0 || sc < 0) continue;
+      partners[sa].push_back(sc);
+      partners[sc].push_back(sa);
     }
   }
   auto appendInt5 = [&](int v) {

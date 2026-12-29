@@ -25,10 +25,14 @@ struct In { const void* src; size_t size, pos; };
 struct Out { void* dst; size_t size, pos; };
 
 // (a stream may open with a skippable frame, 0x184D2A50 to 0x184D2A5F: pzstd and seekable files do)
+inline bool isCompressed(const void* data, size_t size) {
+  if (!data || size < 4) return false;
+  const auto* p = static_cast<const unsigned char*>(data);
+  return (p[0] == 0x28 && p[1] == 0xb5 && p[2] == 0x2f && p[3] == 0xfd) ||
+         ((p[0] & 0xf0) == 0x50 && p[1] == 0x2a && p[2] == 0x4d && p[3] == 0x18);
+}
 inline bool isCompressed(const std::string& bytes) {
-  if (bytes.size() < 4) return false;
-  const unsigned char a = bytes[0], b = bytes[1], c = bytes[2], d = bytes[3];
-  return (a == 0x28 && b == 0xb5 && c == 0x2f && d == 0xfd) || ((a & 0xf0) == 0x50 && b == 0x2a && c == 0x4d && d == 0x18);
+  return isCompressed(bytes.data(), bytes.size());
 }
 
 struct Api {
