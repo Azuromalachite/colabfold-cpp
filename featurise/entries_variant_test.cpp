@@ -33,7 +33,11 @@ template <class T> struct HasPtrMember<T, std::void_t<decltype(std::declval<cons
 template <class T, class = void> struct HasAllocKindMember : std::false_type {};
 template <class T> struct HasAllocKindMember<T, std::void_t<decltype(std::declval<const T&>().allocKind)>> : std::true_type {};
 
+#ifndef _GLIBCXX_DEBUG
 static_assert(sizeof(lf::Entries::E) <= 112, "Entries::E must stay compact (<= 112 bytes)");
+#else
+static_assert(sizeof(lf::Entries::E) <= 160, "Entries::E must stay compact under _GLIBCXX_DEBUG (<= 160 bytes)");
+#endif
 static_assert(std::is_nothrow_move_constructible_v<lf::Entries::E>, "Entries::E must be nothrow move-constructible");
 static_assert(std::is_nothrow_move_assignable_v<lf::Entries::E>, "Entries::E must be nothrow move-assignable");
 static_assert(!std::is_default_constructible_v<lf::Entries::E>, "Entries::E cannot be default-constructed directly");
