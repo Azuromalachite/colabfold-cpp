@@ -168,6 +168,7 @@ struct Batch {
   // 16384 rows, drawn from afresh every trunk pass (msa_draw.h), and a backend widens the rows a pass reads
   std::vector<int8_t> msa; std::vector<uint8_t> msaMask, deletionMatrix;
   std::vector<int> residueIndex, tokenIndex, asymId, entityId, symId; std::vector<float> seqMask;
+  std::vector<int> cyclicPeriod;                  // empty, or a token's cyclic chain period (cyclic.h); 0 off a ring
   std::vector<int> outputAsymId;                  // original chains, before RF3 groups covalent components into model units
   std::vector<float> refPos, refMask, predDenseAtomMask; std::vector<int> refElement; std::vector<float> refCharge;
   std::vector<int> refAtomNameChars, refSpaceUid, displayAtomNameChars;

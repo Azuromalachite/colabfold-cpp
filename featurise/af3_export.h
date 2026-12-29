@@ -24,6 +24,7 @@
 #include "bioemu2_steering.h"   // (vdwRadii: one radius table, shared with bioemu2's steering)
 #include "pairwise_bounds.h"
 #include "boltz_affinity.h"
+#include "cyclic.h"
 #include "ccd.h"
 #include "entries.h"
 #include "featurise.h"
@@ -1891,7 +1892,7 @@ inline Af3Export exportAf3(const Args& args) {
   if (args.option("job").empty()) { std::string kept; for (auto& c : splitNonEmpty(sequence, ':')) kept += (kept.empty() ? "" : ":") + c; sequence = kept; }
   bool haveJob = !args.option("job").empty();
   Expanded request;
-  std::set<int> cyclicChains;  // polymer chain numbers, after the job's polymer-first ordering
+  std::set<int> affinityCyclicChains;  // whole-chain periods survive an affinity crop
   std::optional<HelicoContacts> helicoContacts;
   std::vector<RnaTemplateSpec> rnaSpecs;
   std::vector<RnaTemplateSlot> rnaSlots;
@@ -1944,25 +1945,6 @@ inline Af3Export exportAf3(const Args& args) {
       if (first) {
         helicoContacts = helicoContactsFromJob(*first, familyName);
         rnaSpecs = rnaTemplatesFromJob(*first, familyName, jobDir);
-      }
-      if (const Json* cyclic = first ? first->get("cyclicChains") : nullptr; !Json::absent(cyclic)) {
-        if (!cyclic->isArray()) throw std::runtime_error("cyclicChains must be a list of protein chain IDs");
-        for (const auto& id : cyclic->a) {
-          if (!id.isString()) throw std::runtime_error("cyclicChains must contain protein chain IDs as strings");
-          int at = 0, found = -1;
-          for (const auto& entity : job.entities) {
-            for (const auto& name : entity.ids) {
-              if (name == id.s) {
-                if (entity.type != "protein") throw std::runtime_error("cyclicChains supports only protein chains: " + id.s);
-                found = at;
-              }
-              ++at;
-            }
-            if (entity.ids.empty()) at += (int)entity.copies;
-          }
-          if (found < 0) throw std::runtime_error("cyclicChains: unknown chain ID " + id.s);
-          cyclicChains.insert(found);
-        }
       }
       const Json* ms = first ? first->get("modelSeeds") : nullptr;
       if (ms != nullptr && !ms->isNull()) {
@@ -2187,12 +2169,9 @@ inline Af3Export exportAf3(const Args& args) {
     double value = jsNumberOf(index);
     if (!jsIsInteger(value) || value >= (double)allChains.size())
       throw std::runtime_error("--cyclic-chains: no polymer chain " + index);
-    cyclicChains.insert((int)value);
+    request.polymerCyclic.resize(allChains.size(), 0);
+    request.polymerCyclic[(size_t)value] = 1;
   }
-  if (!cyclicChains.empty() && !D.chaiTokenEmbedding)
-    throw std::runtime_error("cyclicChains/--cyclic-chains is supported only by Chai-1 (--model=chai1)");
-  for (int chain : cyclicChains) if (allKinds[chain] != "protein")
-    throw std::runtime_error("--cyclic-chains supports only protein chains: " + std::to_string(chain));
   // --a3m / --paired-a3m: one path a chain, merged row by row; a single path is a monomer's (or a complex's merged A3M)
   {
     std::vector<std::string> proteins;
@@ -2819,7 +2798,9 @@ inline Af3Export exportAf3(const Args& args) {
       throw std::runtime_error("Boltz-2's affinity pass folds without templates: give it none");
     const int before = batch.tokens;
     affinityCropKeep = boltzAffinityCrop(batch, readAffinityCoords(args.option("affinity-coords")), affinityAsym);
-    addBoltzAffinityCyclicChains(batch, allChains, cyclicChains);
+    for (size_t c = 0; c < request.polymerCyclic.size(); ++c)
+      if (request.polymerCyclic[c]) affinityCyclicChains.insert((int)c);
+    addBoltzAffinityCyclicChains(batch, allChains, affinityCyclicChains);
     cropBatch(batch, affinityCropKeep, o.paddedAtomKeys, o.qblockAtomKeys);
     out.said.push_back("affinity: " + std::to_string(batch.tokens) + " of " + std::to_string(before) + " tokens around chain " +
                        binderChain + ", " + std::to_string(batch.atomCount) + " atoms");
@@ -3244,6 +3225,30 @@ inline Af3Export exportAf3(const Args& args) {
       throw std::runtime_error("--max-msa=" + rawMsa + ": want a whole number >= 1");
     batch.numMsa = asked;
   }
+  // Build after the flat-MSA fallback, which can replace the entire batch. IDs before RF3
+  // regroups atoms are the ones in the request. An affinity crop writes full periods below.
+  if (std::find(request.polymerCyclic.begin(), request.polymerCyclic.end(), (char)1) != request.polymerCyclic.end()) {
+    if (!affinity) {
+      std::vector<int> chainOfToken(batch.tokens);
+      for (int t = 0; t < batch.tokens; ++t) chainOfToken[t] = batch.outputAsymId[t] - 1;
+      batch.cyclicPeriod = cyclicPeriods(chainOfToken, batch.residueIndex, request.polymerCyclic);
+      // Like bond-inferred rings and the affinity crop, Boltz-2 wraps in model numbering.
+      if (familyName == "boltz2" && !numbering.model.empty()) {
+        for (int t = 0; t < batch.tokens; ++t) if (batch.cyclicPeriod[t] > 0) {
+          const int c = chainOfToken[t];
+          batch.cyclicPeriod[t] = boltzAffinityCyclicPeriod(c + 1, (int)allChains.at(c).size(), numbering.model);
+        }
+      }
+    }
+    // HelixFold3 gates its residue-offset bins on an EQUAL residue index (relposSameResidue), so it is told no offset
+    // between two residues at all: a ring has nothing to wrap there, and folding it would quietly fold a linear chain
+    if (familyName == "helixfold3")
+      throw std::runtime_error("HelixFold3 reads no residue offset between residues (its relative position is gated on an "
+                               "equal residue index), so it cannot be told a chain is cyclic: fold it with another model");
+    int n = 0;
+    for (char c : request.polymerCyclic) n += c != 0;
+    out.said.push_back("job: " + std::to_string(n) + " cyclic chain" + (n == 1 ? "" : "s") + ", head to tail");
+  }
   const auto sequencePositions = batch.residueIndex;
   batch.residueIndex = numberedResidues(batch, numbering.model);
   // packMsaCellsRaw writes directly into zero-init-free 64-byte-aligned RawWords using streaming stores,
@@ -3266,13 +3271,13 @@ inline Af3Export exportAf3(const Args& args) {
   std::vector<int8_t>{}.swap(batch.msa);
   std::vector<uint8_t>{}.swap(batch.deletionMatrix);
   std::vector<uint8_t>{}.swap(batch.msaMask);
-  if (!cyclicChains.empty()) {
+  if (!affinityCyclicChains.empty()) {
     std::vector<int> periods(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) {
-      const int chain = (affinity ? batch.outputAsymId[t] : batch.asymId[t]) - 1;  // batch asym IDs start at 1; input selectors start at 0
-      if (cyclicChains.count(chain)) {
+      const int chain = batch.outputAsymId[t] - 1;  // batch asym IDs start at 1; input selectors start at 0
+      if (affinityCyclicChains.count(chain)) {
         const int length = (int)allChains[chain].size();
-        periods[t] = affinity ? boltzAffinityCyclicPeriod(chain + 1, length, numbering.model) : length;
+        periods[t] = boltzAffinityCyclicPeriod(chain + 1, length, numbering.model);
       }
     }
     E.i("batch.features.cyclicPeriod", periods);

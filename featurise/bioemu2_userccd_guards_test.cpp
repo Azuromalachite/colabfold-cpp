@@ -8,19 +8,14 @@
 int main() {
   using namespace lf;
 
-  // 1. BioEmu2 rejects cyclic polymer chains explicitly instead of silently dropping the cyclic flag.
+  // Explicit requests survive the JSON reader.
   {
     const Json jobDoc = parseJson(R"({
       "name": "cyc",
       "sequences": [{"protein": {"id": "A", "sequence": "ACDEF", "cyclic": true}}]
     })");
-    bool threw = false;
-    try {
-      (void)bioemu2::jobFromAf3Json(jobDoc);
-    } catch (const std::runtime_error& e) {
-      threw = std::string(e.what()).find("cyclic") != std::string::npos;
-    }
-    assert(threw);
+    const auto job = bioemu2::jobFromAf3Json(jobDoc);
+    assert(job.chains.size() == 1 && job.chains[0].cyclic);
   }
 
   // 2. BioEmu2 rejects protein templates explicitly because it has no template stack.

@@ -495,6 +495,8 @@ inline void addStructural(Entries& e, const Batch& b) {
   addGather(e, p + "tokenAtomsToPseudoBeta", std::move(s.tokenAtomsToPseudoBeta));
   e.i(p + "features.residueIndex", std::move(s.residueIndex)); e.i(p + "features.tokenIndex", std::move(s.tokenIndex));
   e.i(p + "features.asymId", std::move(s.asymId)); e.i(p + "features.entityId", std::move(s.entityId)); e.i(p + "features.symId", std::move(s.symId));
+  // each structural token its chain's period (colabfold-jax struct/cyclic_period): the denoiser's relative encoding wraps too
+  if (!b.cyclicPeriod.empty()) e.i(p + "features.cyclicPeriod", take(b.cyclicPeriod));
   e.i("structural.parent", L.parent); e.i("structural.role", L.role);
   e.i("structural.residueAtomGather", std::move(L.residueAtomGather)); e.i("structural.residueRepToken", std::move(L.residueRepToken));
   // structuralPairFeatures(layout, batch.asymId)

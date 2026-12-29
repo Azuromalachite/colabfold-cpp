@@ -1,4 +1,4 @@
-// Regression test: OFold refuses cyclicChains/cyclic/constraints/userCCDPath, duplicate mods, and wrong parent residues.
+// Regression test: OFold refuses a malformed cyclicChains/cyclic, constraints, userCCDPath, duplicate mods, and wrong parent residues.
 // g++ -std=c++17 -O1 -g -ffp-contract=off -pthread -fsanitize=address,undefined -fno-omit-frame-pointer -Ifeaturise featurise/ofold_dropped_fields_test.cpp -ldl -o /tmp/ofold_dropped_fields_test && /tmp/ofold_dropped_fields_test
 #include "ofold_features.h"
 #include <cassert>
@@ -30,9 +30,9 @@ int main() {
   })");
   assert(ok.chains.size() == 1 && ok.chains[0].codes[1] == "SEP");
 
-  expectThrows(R"({"dialect":"alphafold3","cyclicChains":["A"],"sequences":[{"protein":{"id":"A","sequence":"AA"}}]})", "cyclicChains", "cyclic_list");
+  // (a cyclic chain is read now: cyclic_chains_test.cpp)
+  expectThrows(R"({"dialect":"alphafold3","cyclicChains":["Z"],"sequences":[{"protein":{"id":"A","sequence":"AA"}}]})", "cyclicChains", "cyclic_unknown");
   expectThrows(R"({"dialect":"alphafold3","cyclicChains":"bad","sequences":[{"protein":{"id":"A","sequence":"AA"}}]})", "cyclicChains", "cyclic_str");
-  expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AA","cyclic":true}}]})", "cyclic", "entity_cyclic_true");
   expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AA","cyclic":"true"}}]})", "cyclic", "entity_cyclic_str");
   expectThrows(R"({"dialect":"alphafold3","constraints":"bad","sequences":[{"protein":{"id":"A","sequence":"AA"}}]})", "constraints", "constraints_str");
   expectThrows(R"({"dialect":"alphafold3","constraints":[{"pocket":{"binder":"A","contacts":[["A",1]],"maxDistance":8.0}}],"sequences":[{"protein":{"id":"A","sequence":"AA"}}]})", "constraints", "constraints_pocket");

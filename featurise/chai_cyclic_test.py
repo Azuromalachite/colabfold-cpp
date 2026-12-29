@@ -81,8 +81,7 @@ class ChaiCyclicTest(unittest.TestCase):
                           '_chem_comp_atom.pdbx_model_Cartn_y_ideal\n'
                           '_chem_comp_atom.pdbx_model_Cartn_z_ideal\nNA NA 0 0 0\n')
         job['cyclicChains'] = ['PEP']
-        named = self.export(job)
-        self.assertEqual(integers(named, PERIOD), (0,) * 4 + (4,) * 4 + (0,))
+        self.export(job, error='names some of the copies')
         job['cyclicChains'] = ['COPY', 'PEP']
         self.assertEqual(integers(self.export(job), PERIOD), (4,) * 8 + (0,))
 
@@ -127,21 +126,22 @@ class ChaiCyclicTest(unittest.TestCase):
                                (['--cyclic-chains=PEP'], 'takes a comma-separated')]:
             with self.subTest(flags=flags):
                 self.export(request(), flags, error=message)
-        for value, message in [('PEP', 'must be a list'), ([0], 'as strings'),
-                               (['UNKNOWN'], 'unknown chain ID')]:
+        for value, message in [('PEP', 'is a list of chain ids'), ([0], 'is not a string'),
+                               (['UNKNOWN'], 'no chain "UNKNOWN"')]:
             job = request()
             job['cyclicChains'] = value
             self.export(job, error=message)
         job = request()
         job['sequences'].append({'rna': dict(id='RNA', sequence='ACGU')})
         job['cyclicChains'] = ['RNA']
-        self.export(job, error='only protein chains')
+        self.assertEqual(integers(self.export(job), PERIOD), (0,) * 4 + (4,) * 4)
         del job['cyclicChains']
-        self.export(job, ['--cyclic-chains=1'], error='only protein chains')
+        self.assertEqual(integers(self.export(job, ['--cyclic-chains=1']), PERIOD), (0,) * 4 + (4,) * 4)
         job = request()
         job['cyclicChains'] = ['PEP']
         for family in ('alphafold3', 'boltz2', 'protenix2'):
-            self.export(job, family=family, error='supported only by Chai-1')
+            self.assertEqual(integers(self.export(job, family=family), PERIOD), (4,) * 4)
+        self.export(job, family='helixfold3', error='reads no residue offset')
 
 
 if __name__ == '__main__':

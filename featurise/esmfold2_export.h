@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cyclic.h"
 #include "af3_export.h"
 #include "checkpoint.h"
 #include "weights_dir.h"
@@ -268,12 +269,6 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     checkConstraints(request.constraints, "esmfold2", "ESMFold2");
     for (auto& t : request.templates)
       if (t.second.kind == "upload") throw std::runtime_error("ESMFold2 takes no template; this job has one");
-    // (a chain asked to be cyclic folded linear, exit 0: this model reads none, and the rule one line above is to
-    //  refuse, not drop. An empty list asks for nothing and folds, as it does on AlphaFold 3 and Chai-1)
-    const Json& jobBody = jobDoc->isArray() ? jobDoc->a.at(0) : *jobDoc;
-    if (const Json* cyclic = jobBody.get("cyclicChains");
-        !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
-      throw std::runtime_error("ESMFold2 takes no cyclic chain; cyclicChains is supported only by Chai-1 (--model=chai1)");
     declaredBonds = esmfold2DeclaredBonds(request, *jobDoc);
     haveJob = true;
     sequence = request.sequence;
@@ -490,10 +485,13 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   std::vector<int> asymId(b.asymId.size());
   for (size_t i = 0; i < b.asymId.size(); ++i) asymId[i] = b.asymId[i] - 1;
 
+  // a cyclic chain: its trunk's, diffusion's and confidence head's relative encodings are AF3's, and wrap (cyclic.h)
+  auto period = cyclicPeriods(asymId, residueIndex, request.polymerCyclic);
   Entries& E = out.entries;
   E.i("residue_index", std::move(residueIndex)); E.i("token_index", std::move(b.tokenIndex)); E.i("asym_id", asymId);
   E.i("entity_id", std::move(b.entityId)); E.i("sym_id", std::move(b.symId)); E.i("mol_type", molType);
   E.i("res_type", residueType); E.i("input_ids", inputIds);
+  if (!period.empty()) E.i("cyclic_period", std::move(period));
 
   // the contact rule (contacts.js): per pair, how many distogram bins lie under its threshold
   {

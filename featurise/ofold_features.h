@@ -274,6 +274,7 @@ struct Chain {
   bool hasUnpaired = false, hasPaired = false;
   std::string unpaired, paired;
   std::vector<Template> templates;
+  bool cyclic = false;                  // head to tail: its relative offset wraps at its residue count (cyclic.h)
 };
 struct AtomKey { std::string chain; int residue; std::string atom; };
 inline bool operator<(const AtomKey& a, const AtomKey& b) { return std::tie(a.chain, a.residue, a.atom) < std::tie(b.chain, b.residue, b.atom); }
@@ -314,9 +315,6 @@ inline Input inputFromJob(const std::string& text) {
     if (!list->isArray()) throw std::runtime_error("OFold: constraints must be a list");
     if (!list->a.empty()) throw std::runtime_error("OFold: constraints are not supported");
   }
-  if (const Json* cyclic = job->get("cyclicChains");
-      !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
-    throw std::runtime_error("OFold has no cyclic input; cyclicChains is supported only by Chai-1 (--model=chai1)");
   if (const Json* seeds = job->get("modelSeeds"); !Json::absent(seeds)) {
     const Json* first = seeds->isArray() ? (seeds->a.empty() ? nullptr : &seeds->a[0]) : seeds;
     if (first) {
@@ -361,7 +359,7 @@ inline Input inputFromJob(const std::string& text) {
     } else {
       if (const Json* cyc = body.get("cyclic"); !Json::absent(cyc)) {
         if (cyc->kind != Json::Bool) throw std::runtime_error("OFold: cyclic must be boolean");
-        if (cyc->b) throw std::runtime_error("OFold has no cyclic input");
+        proto.cyclic = cyc->b;
       }
       const std::string sequence = str(body.get("sequence"));
       if (sequence.empty()) throw std::runtime_error("OFold: the " + kind + " chain " + ids[0] + " has no sequence");
@@ -422,6 +420,16 @@ inline Input inputFromJob(const std::string& text) {
       }
     }
     for (auto& cid : ids) { Chain c = proto; c.id = cid; in.chains.push_back(c); }
+  }
+  // cyclicChains (job.h's rule): polymer chains by id
+  if (const Json* list = job->get("cyclicChains"); !Json::absent(list)) {
+    if (!list->isArray()) throw std::runtime_error("OFold: cyclicChains is a list of chain ids");
+    for (auto& v : list->a) {
+      auto it = std::find_if(in.chains.begin(), in.chains.end(), [&](const Chain& c) { return v.isString() && c.id == v.s; });
+      if (it == in.chains.end()) throw std::runtime_error("OFold: cyclicChains names no chain of this job (" + str(&v) + ")");
+      if (it->kind == "ligand") throw std::runtime_error("OFold: cyclicChains: chain " + v.s + " is a ligand; only a protein, RNA or DNA chain can be cyclic");
+      it->cyclic = true;
+    }
   }
   // covalent_bond_pairs: the declared bonds but the coordination ones (bondedAtomTypes metalc)
   const Json* pairs = job->get("bondedAtomPairs");
@@ -1064,6 +1072,7 @@ inline FlatA3m readA3mFlat(const std::string& text) {
 // ---------------------------------------------------------------- the features
 struct Features {
   int T = 0, A = 0, S = 0;
+  std::vector<int> cyclicPeriod;   // empty, or each token its cyclic chain's residue count (0 off a ring)
   std::vector<int> residueIndex, chainIndex, entityIndex, symmetryIndex, atomToToken, referenceSpaceId, atomTokenIndex,
                    representative, frameAtomIndex, frameMask, tokenBondsUnused, msaTokens, msaDeletions, atomIsPolymer;
   std::vector<float> atomFeatures, referencePositions, tokenFeatures, referenceCharges, tokenBonds;
@@ -1607,6 +1616,11 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
 
   // --- the rest of the dict
   F.residueIndex.resize(T); F.chainIndex.resize(T); F.entityIndex.resize(T); F.symmetryIndex.resize(T);
+  if (std::any_of(chains.begin(), chains.end(), [](const Chain* c) { return c->cyclic; })) {
+    F.cyclicPeriod.assign(T, 0);
+    for (int t = 0; t < T; ++t)
+      if (chains[tokenChain[t]]->cyclic) F.cyclicPeriod[t] = (int)chains[tokenChain[t]]->codes.size();
+  }
   for (int t = 0; t < T; ++t) {
     F.residueIndex[t] = position[t];
     F.chainIndex[t] = tokenChain[t];
@@ -1865,12 +1879,12 @@ inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = fals
   static const std::set<std::string> REFUSED = {"pair-by", "search-templates", "template", "template-search-chains",
       "template-slots", "template-pad", "no-span-chains", "modify", "max-extra", "msa-mask", "contacts", "contacts-top",
       "mfold", "mfold-weights", "mfold-ensemble", "mfold-out", "max-template-date", "physicality", "prepared", "affinity",
-      "affinity-binder", "affinity-coords", "atomize", "annotated-topology", "searched", "cyclic"};
+      "affinity-binder", "affinity-coords", "atomize", "annotated-topology", "searched"};
   for (auto& f : args.list) {
     if (f.compare(0, 2, "--") != 0) continue;
     const std::string n = f.substr(2, f.find('=') == std::string::npos ? std::string::npos : f.find('=') - 2);
     if (n == "smiles") throw std::runtime_error("OFold: SMILES ligands are not ported (OFold embeds them with its own RDKit pipeline); give the ligand by CCD code");
-    if (n == "cyclic") throw std::runtime_error("OFold has no cyclic input");
+    if (n == "cyclic") throw std::runtime_error("ofold reads cyclic chains from the job (cyclicChains, or an entry's \"cyclic\": true), not --cyclic");
     if (REFUSED.count(n)) throw std::runtime_error("ofold takes no --" + n + " (its featuriser does not read it)");
   }
   if (ofold::cifPath(args.option("job")))
@@ -1979,6 +1993,7 @@ inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = fals
   E.i("ofold.token_mask", ones(T));
   E.i("ofold.residue_index", std::move(F.residueIndex));
   E.i("ofold.chain_index", std::move(F.chainIndex));
+  if (!F.cyclicPeriod.empty()) E.i("ofold.cyclic_period", std::move(F.cyclicPeriod));
   E.i("ofold.entity_index", std::move(F.entityIndex));
   E.i("ofold.symmetry_index", std::move(F.symmetryIndex));
   E.i("ofold.token_index", std::move(tokenIndex));

@@ -2480,6 +2480,7 @@ inline Af2Export exportAf2(const Args& args) {
   // the templates the job carries inline, each with its mapping, lifted out before the reader sees the job
   std::vector<std::vector<JobTemplate>> jobTemplates;
   double jobSeed = 0;
+  std::vector<char> polymerCyclic;     // the job's cyclic chains (cyclic.h)
   if (!args.option("job").empty()) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
     const auto text = readFile(args.option("job"));
@@ -2501,9 +2502,7 @@ inline Af2Export exportAf2(const Args& args) {
     const Json document = parseJobJson(text);
     const Json& spec = document.isArray() ? document.a.at(0) : document;
     checkAf2Bonds(request, spec);
-    if (const Json* cyclic = spec.get("cyclicChains");
-        !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
-      throw std::runtime_error("AlphaFold 2 takes no cyclic chain; cyclicChains is supported only by Chai-1 (--model=chai1)");
+    polymerCyclic = request.polymerCyclic;
     // The general job reader floors fractional seeds. Do not silently change a dropout seed.
     if (dropout && seed < 0 && job.hasSeed) {
       const Json& seeds = *spec.get("modelSeeds");
@@ -2644,6 +2643,20 @@ inline Af2Export exportAf2(const Args& args) {
   E.i("asym_id", F.chainAware ? F.asymId : std::vector<int>(L, 0));
   E.i("entity_id", F.chainAware ? F.entityId : std::vector<int>(L, 0));
   E.i("sym_id", F.chainAware ? F.symId : std::vector<int>(L, 0));
+  // a cyclic chain: ColabFold's add_cyclic_offset, written as the AF3 lineage writes it (cyclic.h) - each residue its
+  // chain's period and its chain, since a monomer's chains are told apart by a residue gap and not an asym id
+  if (std::find(polymerCyclic.begin(), polymerCyclic.end(), (char)1) != polymerCyclic.end()) {
+    if (polymerCyclic.size() != chains.size()) throw std::runtime_error("cyclic chains: the job's chains are not the fold's");
+    std::vector<int> chainOf, period;
+    for (size_t chain = 0; chain < chains.size(); ++chain)
+      for (size_t local = 0; local < chains[chain].size(); ++local) {
+        chainOf.push_back((int)chain);
+        period.push_back(polymerCyclic[chain] ? (int)chains[chain].size() : 0);
+      }
+    E.i("cyclic_period", period);
+    E.i("cyclic_chain", chainOf);
+    out.said.push_back("cyclic chains: the relative offset wraps head to tail");
+  }
   for (size_t k = 0; k < F.passes.size(); ++k) {          // (each pass's arrays moved in: F is not read after)
     Af2RawPass& p = F.passes[k];
     std::string f = "f" + std::to_string(k) + "/";

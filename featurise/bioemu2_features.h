@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "cyclic.h"
 #include "ccd.h"
 #include "crosslinks.h"
 #include "json.h"
@@ -330,6 +331,7 @@ struct Chain {
   std::vector<Modification> modifications;
   bool hasUnpaired = false, hasPaired = false;
   std::string unpairedMsa, pairedMsa;
+  bool cyclic = false;     // head to tail: its relative offset wraps at its residue count (cyclic.h)
 };
 struct AtomRef { std::string chain; int residue; std::string atom; };
 // (`coordination`: the job's metalc bonds, kept apart - colabfold-jax's bioemu2_features reads covalent_bond_pairs,
@@ -483,12 +485,8 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
   //  past this and was folded without the contacts it asked for. The three readers in job.h refuse it)
   if (const Json* list = json.get("constraints"); !Json::absent(list) && (!list->isArray() || !list->a.empty()))
     throw std::runtime_error("BioEmu2: a job's constraints are not read - remove them and give the contacts with --contacts");
-  // (a chain asked to be cyclic folded linear, exit 0: this model reads none, and the house rule is to refuse, not
-  //  drop. An empty list asks for nothing and folds, as it does on AlphaFold 3 and Chai-1)
-  if (const Json* cyclic = json.get("cyclicChains");
-      !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
-    throw std::runtime_error("BioEmu2: cyclic chains are not supported; cyclicChains is supported only by Chai-1"
-                             " (--model=chai1)");
+  const Json* cyclicChains = json.get("cyclicChains");
+  if (!Json::absent(cyclicChains) && !cyclicChains->isArray()) throw std::runtime_error("BioEmu2: cyclicChains is a list of chain ids");
   // (`"sequences": []` was a fold of 0 tokens, exit 0, with an output directory written)
   if (sequences->a.empty()) throw std::runtime_error("BioEmu2: the job has no sequences");
   std::set<std::string> proteins; bool pairedPath = false;
@@ -530,7 +528,7 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
       if (kind == "protein" || kind == "rna" || kind == "dna") {
         if (const Json* cyc = e.get("cyclic"); !Json::absent(cyc)) {
           if (cyc->kind != Json::Bool) throw std::runtime_error("BioEmu2: cyclic must be boolean");
-          if (cyc->b) throw std::runtime_error("BioEmu2: cyclic chains are not supported");
+          c.cyclic = cyc->b;
         }
         if (!Json::absent(e.get("proteinContext")))
           throw std::runtime_error("BioEmu2: proteinContext is not supported");
@@ -601,6 +599,17 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
       job.chains.push_back(c);
     }
   }
+  // cyclicChains (job.h's rule): polymer chains by id
+  if (!Json::absent(cyclicChains))
+    for (auto& v : cyclicChains->a) {
+      if (!v.isString()) throw std::runtime_error("BioEmu2: cyclicChains must be a string");
+      Chain* found = nullptr;
+      for (auto& c : job.chains) if (c.id == v.s) found = &c;
+      if (found == nullptr) throw std::runtime_error("BioEmu2: cyclicChains names no chain of this job (" + v.s + ")");
+      if (found->kind != "protein" && found->kind != "rna" && found->kind != "dna")
+        throw std::runtime_error("BioEmu2: cyclicChains: chain " + v.s + " is a ligand; only a protein, RNA or DNA chain can be cyclic");
+      found->cyclic = true;
+    }
   if (pairedPath && !pairedA3mGiven && proteins.size() > 1)     // (only a heteromer has paired rows)
     throw std::runtime_error("BioEmu2: pairedMsaPath is not read - inline the alignments instead, or give them with --a3m and --paired-a3m");
   const Json* bonds = json.get("bondedAtomPairs");
@@ -1368,6 +1377,13 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
   }
   std::vector<int> resType(T), resIndex(T);
   for (int t = 0; t < T; ++t) { resType[t] = F.residueType[tokCentre[t]]; resIndex[t] = F.residueIdx[tokCentre[t]]; }
+  // a cyclic chain: each of its tokens its residue count, read by the trunk's relative encoding (bioemu2.py _relpos)
+  {
+    std::vector<char> cyclic;
+    for (auto& ci : info) cyclic.push_back(ci.chain.cyclic);
+    auto period = cyclicPeriods(tokAsym, resIndex, cyclic);
+    if (!period.empty()) F.ints["cyclic_period"] = std::move(period);
+  }
   F.ints["res_type"] = std::move(resType);
   F.ints["residue_index"] = std::move(resIndex);
   F.ints["asym_id"] = tokAsym;

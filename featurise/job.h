@@ -146,6 +146,9 @@ struct Entity {
   OptText unpairedMsa, pairedMsa;
   std::optional<EntityTemplate> templ;
   std::optional<ProteinContext> proteinContext;
+  // a head-to-tail cyclic polymer: every copy's relative-position offset wraps at its residue count (colabfold-jax
+  // cyclic_period); from the job's `cyclicChains` or the entry's `"cyclic": true`
+  bool cyclic = false;
 };
 
 struct BondRowEnd { std::string chain; int residue; bool hasAtom; std::string atom; };
@@ -295,6 +298,8 @@ inline std::optional<std::string> entityProblem(const Entity& e) {
   static const std::vector<std::string> types = {"protein", "dna", "rna", "ligand", "smiles", "bond", "crosslink",
                                                   "pocket", "contact"};
   if (std::find(types.begin(), types.end(), e.type) == types.end()) return "Unknown entity type " + e.type;
+  if (e.cyclic && e.type != "protein" && e.type != "dna" && e.type != "rna")
+    return "Only a protein, RNA or DNA chain can be cyclic";
   if (e.type == "pocket") {
     if (!parsePocket(e.value))
       return std::string("A pocket is a binder chain and the residues it sits by, as B: A9, A12, A16 @ 6 (Angstrom)");
@@ -428,6 +433,7 @@ struct Expanded {
   // every chain's id as the job names it, in asym order (the polymers, then the ligands: jobFromJson sorts them so),
   // "" for a chain the job gives no id (a --sequence input, a count of copies) - chainIdsByAsym fills those
   std::vector<std::string> polymerIds, ligandIds;
+  std::vector<char> polymerCyclic;          // one a polymer chain (chains' order): its offset wraps (cyclic_period)
   std::vector<ChainModification> modifications;
   std::vector<std::pair<int, EntityTemplate>> templates;
   std::vector<DeclaredBond> bonds;
@@ -473,7 +479,7 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
     if (e.type == "bond" || e.type == "crosslink" || e.type == "pocket" || e.type == "contact") continue;
     for (int copy = 0; copy < (int)e.copies; ++copy) {
       const std::string id = copy < (int)e.ids.size() ? e.ids[copy] : std::string();
-      if (e.type == "protein" || e.type == "dna" || e.type == "rna") x.polymerIds.push_back(id);
+      if (e.type == "protein" || e.type == "dna" || e.type == "rna") { x.polymerIds.push_back(id); x.polymerCyclic.push_back(e.cyclic); }
       else x.ligandIds.push_back(id);
       if (e.type == "protein" || e.type == "dna" || e.type == "rna") {
         for (auto& m : e.modifications) x.modifications.push_back({(int)x.chains.size(), m.position, upper(trimWs(m.code))});
@@ -789,9 +795,9 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
                          {"dna", {"sequence", "modifications", "count"}}, {"rna", {"sequence", "modifications", "count"}},
                          {"ligand", {"ligand", "ion", "count"}}}},
     {"alphafold3", {{"protein", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath", "pairedMsa",
-                                 "pairedMsaPath", "templates", "proteinContext"}},
-                    {"dna", {"id", "sequence", "modifications", "description"}},
-                    {"rna", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath"}},
+                                 "pairedMsaPath", "templates", "proteinContext", "cyclic"}},
+                    {"dna", {"id", "sequence", "modifications", "description", "cyclic"}},
+                    {"rna", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath", "cyclic"}},
                     {"ligand", {"id", "ccdCodes", "smiles", "description"}}}}};
   auto idsOf = [](const Json& body) {
     std::vector<std::string> ids;
@@ -877,6 +883,10 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     const Json* sequence = body.get("sequence");
     if (sequence == nullptr || !sequence->isString() || trimWs(sequence->s).empty()) refuse(where + ": no sequence");
     e.userCodes = userCodes;
+    if (const Json* cyclic = body.get("cyclic"); !Json::absent(cyclic)) {
+      if (cyclic->kind != Json::Bool) refuse(where + ": cyclic is true or false");
+      e.cyclic = cyclic->b;
+    }
     if (const Json* mods = body.get("modifications"); !Json::absent(mods)) {
       // (written as an object instead of a list, it was dropped in silence, so a job asking for a phosphoserine
       //  folded a plain serine. OFold's own reader refuses it, and so does BioEmu2's; templates below says it this way)
@@ -989,6 +999,34 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
           refuse("chain id \"" + id + "\" names two chains, and AlphaFold 3 refuses a duplicate id");
         seen.push_back(id);
       }
+  }
+  // cyclicChains: the polymer chains to fold head-to-tail cyclic, by id (colabfold-jax --cyclic; folding_input.py
+  // cyclic_chains). A row folds every copy alike, so a list naming some copies of an entry and not others is refused.
+  if (const Json* list = job.get("cyclicChains"); !Json::absent(list)) {
+    if (!list->isArray()) refuse("cyclicChains is a list of chain ids");
+    std::vector<std::string> named;
+    for (auto& v : list->a) {
+      if (!v.isString()) refuse("cyclicChains: chain id " + jsString(&v) + " is not a string");
+      Entity* owner = nullptr;
+      for (auto& e : out.entities)
+        if (std::find(e.ids.begin(), e.ids.end(), v.s) != e.ids.end()) owner = &e;
+      if (owner == nullptr) refuse("cyclicChains: no chain \"" + v.s + "\" in this job");
+      if (owner->type != "protein" && owner->type != "dna" && owner->type != "rna")
+        refuse("cyclicChains: chain " + v.s + " is a ligand; only a protein, RNA or DNA chain can be cyclic");
+      if (std::find(named.begin(), named.end(), v.s) == named.end()) named.push_back(v.s);
+    }
+    for (auto& e : out.entities) {
+      int hits = 0;
+      for (auto& id : e.ids) hits += std::find(named.begin(), named.end(), id) != named.end();
+      if (hits == 0) continue;
+      if (hits != (int)e.ids.size() && !e.cyclic) {
+        std::string ids;
+        for (auto& id : e.ids) ids += (ids.empty() ? "" : ", ") + id;
+        refuse("cyclicChains names some of the copies " + ids + " and not the others; copies of one entry fold alike - "
+               "name every copy, or give the cyclic chain its own entry");
+      }
+      e.cyclic = true;
+    }
   }
   // ligands after polymers, the order the featuriser builds chains in (Array.prototype.sort is stable)
   std::stable_sort(out.entities.begin(), out.entities.end(), [](const Entity& a, const Entity& b) {

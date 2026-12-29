@@ -974,6 +974,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     if (needPhysicality && std::strcmp(name, "residue_index") == 0) E.i(name, F.ints.at(name));
     else E.i(name, std::move(F.ints.at(name)));
   }
+  if (F.ints.count("cyclic_period")) E.i("cyclic_period", std::move(F.ints.at("cyclic_period")));   // (a job with a cyclic chain)
   for (const char* name : {"deletion_mean", "profile", "token_bonds", "contact_threshold", "deletion_value",
                            "template_coords", "charge", "coords_cond"})
     E.t(name, std::move(F.floats.at(name)));

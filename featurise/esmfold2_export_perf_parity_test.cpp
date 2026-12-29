@@ -148,10 +148,6 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     checkConstraints(request.constraints, "esmfold2", "ESMFold2");
     for (auto& t : request.templates)
       if (t.second.kind == "upload") throw std::runtime_error("ESMFold2 takes no template; this job has one");
-    const Json& jobBody = jobDoc->isArray() ? jobDoc->a.at(0) : *jobDoc;
-    if (const Json* cyclic = jobBody.get("cyclicChains");
-        !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
-      throw std::runtime_error("ESMFold2 takes no cyclic chain; cyclicChains is supported only by Chai-1 (--model=chai1)");
     declaredBonds = esmfold2DeclaredBondsRef(request, *jobDoc);
     haveJob = true;
     sequence = request.sequence;
@@ -285,6 +281,8 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   E.i("residue_index", residueIndex); E.i("token_index", tokenIndex); E.i("asym_id", asymId);
   E.i("entity_id", entityId); E.i("sym_id", symId); E.i("mol_type", molType);
   E.i("res_type", residueType); E.i("input_ids", inputIds);
+  const auto period = cyclicPeriods(asymId, residueIndex, request.polymerCyclic);
+  if (!period.empty()) E.i("cyclic_period", period);
   {
     int bins = 128;
     std::string bundle = args.option("weights");
@@ -1047,7 +1045,7 @@ void runParitySuite(const fs::path& dir) {
   {
     const fs::path cycJob = dir / "cyclic.json";
     writeFileBytes(cycJob, R"({"name":"cyc","dialect":"alphafold3","version":1,"sequences":[{"protein":{"id":"A","sequence":"ACDE"}}],"cyclicChains":["A"]})");
-    verifyThrowsSame("err_cyclic_chains", {"out", "--job=" + cycJob.string()});
+    verifyArgs("cyclic_chains", {"out", "--job=" + cycJob.string()}, true);
   }
   {
     const fs::path dnaMsaJob = dir / "dna_msa.json";

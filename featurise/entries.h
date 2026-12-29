@@ -598,6 +598,7 @@ inline void addBatchImpl(Entries& e, BatchT& b, const BatchConsumeOptions& opts)
   e.i(p + "features.residueIndex", b.residueIndex); emitI(p + "features.tokenIndex", b.tokenIndex);
   e.i(p + "features.asymId", b.asymId);
   emitI(p + "features.entityId", b.entityId, dropStruct); emitI(p + "features.symId", b.symId, dropStruct);
+  if (!b.cyclicPeriod.empty()) e.i(p + "features.cyclicPeriod", b.cyclicPeriod);   // (only a job with a cyclic chain)
   emitPrepacked(p + "msaSource", b.msaSource, opts.prepackedSource, "the packed msaSource is not rows x tokens");
   if (!b.msaPairedBits)
     emitPrepacked(p + "msaPaired", b.msaPaired, opts.prepackedPaired, "the packed msaPaired is not rows x tokens");
