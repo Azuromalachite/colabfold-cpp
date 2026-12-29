@@ -1080,7 +1080,11 @@ inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertio
   for (const int t : proposed.target) anyProposed = anyProposed || t >= 0;
   if (anyProposed && !anyUii) return true;
   auto motif = [&](int i) {
-    return a.grafted[i] && (finite3d(a.crdValue[i]) || (in.coordGroup && internalGroup(in.coordGroup[a.condAt[i]])));
+    const int ca = a.condAt[i];
+    const bool hasIntGroup = in.coordGroup && ca >= 0 &&
+                             (in.nTokens <= 0 || (size_t)ca < (size_t)in.nTokens * 37) &&
+                             internalGroup(in.coordGroup[ca]);
+    return a.grafted[i] && (finite3d(a.crdValue[i]) || hasIntGroup);
   };
   int placed = 0;
   for (int i = 0; i < n; ++i) {
