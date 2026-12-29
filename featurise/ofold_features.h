@@ -315,6 +315,12 @@ inline Input inputFromJob(const std::string& text) {
     if (!list->isArray()) throw std::runtime_error("OFold: constraints must be a list");
     if (!list->a.empty()) throw std::runtime_error("OFold: constraints are not supported");
   }
+  // (af3x's crosslinks, which every other family featurises as a bridge ligand bonded to its two residues - job.h: read
+  //  as absent here, the job folded without the bridge and nothing said so)
+  if (const Json* list = job->get("crosslinks"); !Json::absent(list)) {
+    if (!list->isArray()) throw std::runtime_error("OFold: crosslinks must be a list");
+    if (!list->a.empty()) throw std::runtime_error("OFold: crosslinks are not supported");
+  }
   if (const Json* seeds = job->get("modelSeeds"); !Json::absent(seeds)) {
     const Json* first = seeds->isArray() ? (seeds->a.empty() ? nullptr : &seeds->a[0]) : seeds;
     if (first) {
