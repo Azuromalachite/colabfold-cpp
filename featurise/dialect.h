@@ -52,16 +52,16 @@ inline const std::vector<DialectRow>& dialectRows() {
   return rows;
 }
 
-inline const DialectRow& dialectRow(std::string model) {
+inline const DialectRow& dialectRow(std::string_view model) {
   for (auto& [alias, name] : familyAliases()) if (alias == model) { model = name; break; }
   for (auto& r : dialectRows()) if (r.name == model) return r;
   std::string known;
   for (auto& r : dialectRows()) known += (known.empty() ? "" : ", ") + r.name;
-  throw std::runtime_error("no AF3 dialect for model \"" + model + "\"; known: " + known);
+  throw std::runtime_error("no AF3 dialect for model \"" + std::string(model) + "\"; known: " + known);
 }
 
 // the name a family-keyed choice goes by: a variant's family, else the name itself
-inline std::string familyBase(const std::string& name) {
+inline std::string familyBase(std::string_view name) {
   const DialectRow& r = dialectRow(name);
   return r.base.empty() ? r.name : r.base;
 }
@@ -222,10 +222,10 @@ inline const std::vector<FamilyFlags>& familyFlags() {
 }
 
 // shared/af3/dialect.js dialectFor: an unknown name raises
-inline const FamilyFlags& familyFor(const std::string& model) {
-  const std::string name = dialectRow(model).name;
+inline const FamilyFlags& familyFor(std::string_view model) {
+  const std::string& name = dialectRow(model).name;
   for (auto& f : familyFlags()) if (f.name == name) return f;
-  throw std::runtime_error("no AF3 dialect for model \"" + model + "\"");
+  throw std::runtime_error("no AF3 dialect for model \"" + std::string(model) + "\"");
 }
 
 // The models that ship inference-time guidance of their own, and so can honour

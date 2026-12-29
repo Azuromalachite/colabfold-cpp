@@ -94,7 +94,7 @@ struct CompGraph {
   bool hasConformer = false;                       // conformer: every atom's ideal coordinates, else its model ones,
   std::vector<std::array<double, 3>> conformer;    // else none (featurise.h componentStereoCentres; ccd-component.js)
 };
-struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph; std::string type, oneLetter; bool fromUser = false; };
+struct CompPart { std::string code; int from, count; bool glycan = false; CompGraph graph{}; std::string type{}, oneLetter{}; bool fromUser = false; };
 struct Component {
   std::string code;
   std::vector<CompAtom> atoms;

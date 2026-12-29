@@ -1196,7 +1196,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   std::vector<int> ligandStart;
   std::vector<std::string> ligandIdentity;   // (each ligand's entity key, for rf3's bonded units below)
   auto partsOf = [](const Component& l) {
-    return l.residues.empty() ? std::vector<CompPart>{{l.code, 0, (int)l.atoms.size(), l.glycan, {}, l.type, l.oneLetter, l.fromUser}} : l.residues;
+    if (!l.residues.empty()) return l.residues;
+    return std::vector<CompPart>(1, CompPart{l.code, 0, (int)l.atoms.size(), l.glycan, {}, l.type, l.oneLetter, l.fromUser});
   };
   std::vector<char> keepOwnConformer(tokens, 0);
   for (int t = 0; t < polymerTokens; ++t)

@@ -229,7 +229,11 @@ struct Entries {
     }
   };
 
+#ifndef _GLIBCXX_DEBUG
   static_assert(sizeof(E) <= 112, "Entries::E must remain compact (<= 112 bytes)");
+#else
+  static_assert(sizeof(E) <= 160, "Entries::E must remain compact under _GLIBCXX_DEBUG (<= 160 bytes)");
+#endif
   static_assert(std::is_nothrow_move_constructible_v<E>, "Entries::E must be nothrow move-constructible");
   static_assert(std::is_nothrow_move_assignable_v<E>, "Entries::E must be nothrow move-assignable");
 
