@@ -286,7 +286,7 @@ inline std::vector<RnaTemplateSpec> rnaTemplateSpecs(const std::string& arg) {
     RnaTemplateSpec spec;
     spec.label = slot;
     spec.options.kind = Json::Object;
-    if (size_t hash = slot.rfind('#'); hash != std::string::npos && slot.find('/', hash) == std::string::npos) {
+    if (size_t hash = slot.rfind('#'); hash != std::string::npos && slot.find_first_of("/\\", hash) == std::string::npos) {
       if (hash + 1 == slot.size() || slot.back() == '+') throw std::runtime_error("empty RNA template range");
       Json ranges; ranges.kind = Json::Array;
       std::istringstream list(slot.substr(hash + 1));
@@ -303,7 +303,7 @@ inline std::vector<RnaTemplateSpec> rnaTemplateSpecs(const std::string& arg) {
       spec.options.o.push_back({"ranges", ranges});
       slot = slot.substr(0, hash);
     }
-    if (size_t at = slot.rfind('@'); at != std::string::npos && slot.find('/', at) == std::string::npos) {
+    if (size_t at = slot.rfind('@'); at != std::string::npos && slot.find_first_of("/\\", at) == std::string::npos) {
       errno = 0;
       char* stop = nullptr;
       const long long query = std::strtoll(slot.c_str() + at + 1, &stop, 10);
@@ -312,7 +312,9 @@ inline std::vector<RnaTemplateSpec> rnaTemplateSpecs(const std::string& arg) {
       spec.options.o.push_back({"queryChain", number((double)query)});
       slot = slot.substr(0, at);
     }
-    if (size_t colon = slot.rfind(':'); colon != std::string::npos && slot.find('/', colon) == std::string::npos) {
+    if (size_t colon = slot.rfind(':');
+        colon != std::string::npos && slot.find_first_of("/\\", colon) == std::string::npos &&
+        !(colon == 1 && std::isalpha((unsigned char)slot[0]))) {
       spec.options.o.push_back({"chain", text(slot.substr(colon + 1))});
       slot = slot.substr(0, colon);
     }

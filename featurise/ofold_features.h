@@ -319,9 +319,9 @@ inline Input inputFromJob(const std::string& text) {
   if (const Json* seeds = job->get("modelSeeds"); !Json::absent(seeds)) {
     const Json* first = seeds->isArray() ? (seeds->a.empty() ? nullptr : &seeds->a[0]) : seeds;
     if (first) {
-      const double s = jsToNumber(first);
-      if (!jsIsInteger(s) || s < 0) throw std::runtime_error("OFold: modelSeeds must be whole numbers from 0");
-      in.hasSeed = true; in.seed = s;
+      if (!first->isNumber() || !jsIsInteger(first->n) || first->n < 0)
+        throw std::runtime_error("OFold: modelSeeds must be whole numbers from 0");
+      in.hasSeed = true; in.seed = first->n;
     }
   }
   auto str = [](const Json* v) { return v && v->isString() ? v->s : std::string(); };
@@ -372,9 +372,10 @@ inline Input inputFromJob(const std::string& text) {
           if (!m.isObject()) throw std::runtime_error("OFold: each modification must be a JSON object");
           const Json* code = m.get(kind == "protein" ? "ptmType" : "modificationType");
           const Json* at = m.get(kind == "protein" ? "ptmPosition" : "basePosition");
-          const double p = jsToNumber(at);
-          if (!jsIsInteger(p) || p < 1 || p > (double)proto.codes.size())
-            throw std::runtime_error("OFold: modification " + str(code) + " at " + jsNumber(p) + " is not a residue of its chain");
+          if (!at || !at->isNumber() || !jsIsInteger(at->n) || at->n < 1 || at->n > (double)proto.codes.size())
+            throw std::runtime_error("OFold: modification " + str(code) + " at " +
+                                     (at && at->isNumber() ? jsNumber(at->n) : std::string("NaN")) + " is not a residue of its chain");
+          const double p = at->n;
           const std::string c = str(code);
           if (c.empty()) throw std::runtime_error("OFold: modification at " + jsNumber(p) + " has no CCD code");
           if (!seenModPos.insert((int)p).second)
@@ -599,7 +600,7 @@ inline Entry parseEntry(const std::string& code, const std::string& text) {
     const std::string& q = cCharge < 0 ? std::string("?") : row[cCharge];
     double v = 0;
     if (cCharge >= 0 && q != "?" && q != ".") {
-      if (!pythonFloat(q, v)) throw std::runtime_error("OFold: " + code + ": atom charge " + q + " is not a number");
+      if (!pythonFloat(q, v) || !std::isfinite(v)) throw std::runtime_error("OFold: " + code + ": atom charge " + q + " is not a number");
     }
     d.charge.push_back(v);
   }
@@ -620,7 +621,7 @@ inline Entry parseEntry(const std::string& code, const std::string& text) {
     xyz.reserve(atoms.rows.size());
     for (auto& row : atoms.rows) {
       std::array<double, 3> p{};
-      for (int a = 0; a < 3 && ok; ++a) ok = pythonFloat(row[c[a]], p[a]);
+      for (int a = 0; a < 3 && ok; ++a) ok = pythonFloat(row[c[a]], p[a]) && std::isfinite(p[a]);
       if (!ok) break;
       xyz.push_back(p);
     }
@@ -845,7 +846,7 @@ inline A3m readA3m(const std::string& text) {
         const unsigned char c = (unsigned char)data[i];
         if (c == '.') continue;
         if (c >= 128) throw std::runtime_error("OFold: an A3M row holds a character outside ASCII");
-        if (c <= 'Z') { kp[m] = (char)c; dp[m] = pending; ++m; pending = 0; }
+        if (!(c >= 'a' && c <= 'z')) { kp[m] = (char)c; dp[m] = pending; ++m; pending = 0; }
         else { ++pending; hadInsertion = true; }
       }
       kept.resize(m);
@@ -1035,7 +1036,7 @@ inline FlatA3m readA3mFlat(const std::string& text) {
         const unsigned char c = (unsigned char)data[i];
         if (c == '.') continue;
         if (c >= 128) throw std::runtime_error("OFold: an A3M row holds a character outside ASCII");
-        if (c <= 'Z') {
+        if (!(c >= 'a' && c <= 'z')) {
           kp[m] = (char)c;
           if (pending == 0) {
             dp[m] = 0;
