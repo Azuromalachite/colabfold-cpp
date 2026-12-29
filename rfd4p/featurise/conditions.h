@@ -403,8 +403,9 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           const string cath = normalizeCatLabel(value);
           for (const int idx : indices) a.ann.strings[full][idx] = cath;
         } else if (dtype == "int") {   // C_IDXGRP: the atoms not selected keep their default groups
-          const int group = atoi(value.c_str());
-          if (std::to_string(group) != value) {
+          int group = 0;
+          const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), group);
+          if (ec != std::errc{} || ptr != value.data() + value.size() || std::to_string(group) != value) {
             fprintf(stderr, "%s takes a group number, not \"%s\".\n", annotationName.c_str(), value.c_str());
             exit(1);
           }
