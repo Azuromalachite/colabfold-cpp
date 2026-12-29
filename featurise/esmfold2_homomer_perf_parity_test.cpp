@@ -182,7 +182,10 @@ void runParityTests(bool dumpHashes) {
                                   "--a3m=" + fA3mA});
   // Modified residue (atomised token) + twinAsym
   checkCase("cli_modified_homomer", {"out", "--sequence=" + seqA + ":" + seqA,
-                                     "--a3m=" + fA3mA + "," + fA3mA, "--modify=SEP@3@0"});
+                                     "--a3m=" + fA3mA + "," + fA3mA,
+                                     // (SEP modifies a serine; position 3 of this generated sequence is not
+                                     //  one, which the parent-residue check now refuses)
+                                     "--modify=SEP@" + std::to_string(seqA.find('S') + 1) + "@0"});
   // Query-only fallback (no MSA supplied)
   checkCase("cli_no_msa", {"out", "--sequence=" + seqA + ":" + seqB});
 

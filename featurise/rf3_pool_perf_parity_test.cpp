@@ -426,9 +426,11 @@ void runParitySuite(std::ostream& out) {
       Hasher h; h.batchMsa(b);
       record("apply_heteromer_4way_reorder_atom_mask", h.h);
     }
-    // Protein and RNA with IDENTICAL letter sequence ("ACGUACGUACGU") must NOT share entity!
+    // Protein and RNA with IDENTICAL letter sequence ("ACGACGACGACG") must NOT share entity!
+    // (A, C and G are the only letters that are both amino acids and bases, so the pair can still be
+    //  spelled the same; U stopped being a protein letter when the twenty-letter check landed)
     {
-      std::string same = "ACGUACGUACGU";
+      std::string same = "ACGACGACGACG";
       std::string pS = makeA3m(same, 20, 2030, false);
       std::string uS = makeA3m(same, 25, 2031, false);
       std::string pSR = makeA3m(same, 20, 2030, true);
