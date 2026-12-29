@@ -45,11 +45,14 @@
 #undef LF_TEMPLATES_X86_AVX512
 #define LF_TEMPLATES_X86_AVX512 0
 #endif
-#if defined(__aarch64__) && !defined(__CUDACC__) && !defined(LF_TEMPLATES_ARM_NEON)
-#define LF_TEMPLATES_ARM_NEON 1
-#elif !defined(__aarch64__) || defined(__CUDACC__)
-#undef LF_TEMPLATES_ARM_NEON
-#define LF_TEMPLATES_ARM_NEON 0
+#ifndef LF_TEMPLATES_ARM_NEON
+#  if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+      (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+      (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#    define LF_TEMPLATES_ARM_NEON 1
+#  else
+#    define LF_TEMPLATES_ARM_NEON 0
+#  endif
 #endif
 #if LF_TEMPLATES_ARM_NEON
 #include <arm_neon.h>
@@ -65,17 +68,6 @@ namespace lf {
 
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
 inline bool templatesHasAvx2() noexcept { return detail::hasAvx2(); }
-#endif
-#if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-inline bool templatesHasAvx512() noexcept {
-  static const bool ok = []() noexcept {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx512f") != 0 &&
-           __builtin_cpu_supports("avx512bw") != 0 &&
-           __builtin_cpu_supports("avx512vl") != 0;
-  }();
-  return ok;
-}
 #endif
 
 constexpr int GAP_AATYPE = 21, NUM_DENSE = 24;
@@ -436,7 +428,7 @@ inline uint32_t popcnt32(uint32_t x) noexcept {
 #endif
 }
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
 inline bool splitFieldsFastAvx512(std::string_view line, std::string_view* dst, size_t maxDst, size_t& outCount) {
   const char* const p = line.data();
   const size_t n = line.size();
@@ -510,7 +502,7 @@ inline bool splitFieldsFastAvx512(std::string_view line, std::string_view* dst, 
   return true;
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
 inline bool extractAtomRowKeysAvx512(std::string_view line, int colA, int colB,
                                      std::string_view& outA, std::string_view& outB, size_t& outCount) {
   const char* const p = line.data();
@@ -886,11 +878,13 @@ inline bool extractAtomRowKeysScalar(std::string_view line, int colA, int colB,
 }
 inline const std::string_view* splitFieldsRow(std::string_view line, std::string_view* stackBuf, size_t stackCap,
                                               std::vector<std::string_view>& fallback, size_t& outCount,
-                                              bool useAvx2) {
+                                              bool useAvx2, bool useAvx512 = false) {
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-  if (useAvx2 && line.size() >= 64 && templatesHasAvx512()) {
+  if (useAvx512 && line.size() >= 64) {
     if (splitFieldsFastAvx512(line, stackBuf, stackCap, outCount)) return stackBuf;
   } else
+#else
+  (void)useAvx512;
 #endif
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
   if (useAvx2 && line.size() >= 32) {
@@ -1078,7 +1072,7 @@ inline double parseInt(std::string_view sv) {
 // 64-byte chunks containing none of {'#', '\'', '"', ';', '_'} (which covers all comments, quotes, semicolon
 // text fields, tags, and control keywords loop_/stop_/global_/data_/save_). On any special byte or tail <64B,
 // rewinds to the start of any mid-chunk token so the scalar parser handles it identically.
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
 inline size_t checkTemplateCifFastAvx512(const char* p, size_t n, size_t& i, size_t width, size_t& used) noexcept {
   const __m512i vSpace = _mm512_set1_epi8(' ');
   const __m512i v9 = _mm512_set1_epi8(9);
@@ -1242,7 +1236,7 @@ inline void checkTemplateCif(std::string_view text) {
     headers = false;
   };
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-  const bool useAvx512 = templatesHasAvx512();
+  const bool useAvx512 = detail::hasAvx512BwVlPopcnt();
 #endif
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx2 = templatesHasAvx2();
@@ -1664,7 +1658,7 @@ inline void parsePolySeqLoopBody(
     std::string_view text, size_t& pos, size_t limit, bool stopAtEnd,
     int ce, int cn, int cm, size_t ncols,
     std::string_view* rowBuf, std::vector<std::string_view>& rowFallback, bool useAvx2,
-    std::map<std::string, std::vector<std::pair<int, std::string>>>& out) {
+    std::map<std::string, std::vector<std::pair<int, std::string>>>& out, bool useAvx512 = false) {
   struct EntitySeen {
     int maxNum = 0;
     size_t loopStartIdx = 0;
@@ -1688,7 +1682,7 @@ inline void parsePolySeqLoopBody(
       break;
     }
     size_t rc = 0;
-    const std::string_view* row = splitFieldsRow(line, rowBuf, 64, rowFallback, rc, useAvx2);
+    const std::string_view* row = splitFieldsRow(line, rowBuf, 64, rowFallback, rc, useAvx2, useAvx512);
     if (rc < ncols) continue;
     const double rawNum = parseInt(row[cn]);
     if (!std::isfinite(rawNum) || rawNum < 1 || rawNum > INT_MAX) continue;
@@ -1744,6 +1738,11 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
 #else
   const bool useAvx2 = false;
 #endif
+#if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
+  const bool useAvx512 = useAvx2 && detail::hasAvx512BwVlPopcnt();
+#else
+  const bool useAvx512 = false;
+#endif
   while (pos <= n) {
     if (pos < n) {
       const char c0 = d[pos];
@@ -1765,7 +1764,7 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
       if (cif_detail::ciEq(columns[k], "_entity_poly_seq.mon_id")) cm = (int)k;
     }
     if (ce < 0 || cn < 0 || cm < 0) continue;
-    cif_detail::parsePolySeqLoopBody(text, pos, n, false, ce, cn, cm, columns.size(), rowBuf, rowFallback, useAvx2, out);
+    cif_detail::parsePolySeqLoopBody(text, pos, n, false, ce, cn, cm, columns.size(), rowBuf, rowFallback, useAvx2, out, useAvx512);
   }
   return out;
 }
@@ -1804,6 +1803,9 @@ inline CifDocIndex scanCifDocIndex(std::string_view tv) {
   rowFallback.reserve(32);
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx2 = templatesHasAvx2();
+#endif
+#if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
+  const bool useAvx512 = useAvx2 && detail::hasAvx512BwVlPopcnt();
 #endif
   auto checkPolyTag = [&](std::string_view line) {
     if (ciStartsWith(line, "loop_") && line.size() > 5 && isAsciiWs((unsigned char)line[5]))
@@ -1922,7 +1924,7 @@ inline CifDocIndex scanCifDocIndex(std::string_view tv) {
         std::string_view ch, model;
         bool fastOk = false;
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-        if (useAvx2 && l.size() >= 64 && templatesHasAvx512()) {
+        if (useAvx512 && l.size() >= 64) {
           fastOk = extractAtomRowKeysAvx512(l, cCh, cMod, ch, model, rc);
         } else
 #endif
@@ -1998,10 +2000,15 @@ inline std::map<std::string, std::vector<std::pair<int, std::string>>> parseCifP
 #else
   const bool useAvx2 = false;
 #endif
+#if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
+  const bool useAvx512 = useAvx2 && detail::hasAvx512BwVlPopcnt();
+#else
+  const bool useAvx512 = false;
+#endif
   for (const auto& lp : idx.polySeqLoops) {
     size_t pos = lp.bodyStart;
     const size_t end = std::min(lp.bodyEnd, tv.size());
-    parsePolySeqLoopBody(tv, pos, end, true, lp.ce, lp.cn, lp.cm, lp.ncols, rowBuf, rowFallback, useAvx2, out);
+    parsePolySeqLoopBody(tv, pos, end, true, lp.ce, lp.cn, lp.cm, lp.ncols, rowBuf, rowFallback, useAvx2, out, useAvx512);
   }
   return out;
 }
@@ -2050,6 +2057,11 @@ inline TemplateStructure residuesFromCifWithIndex(
   const bool useAvx2 = templatesHasAvx2();
 #else
   const bool useAvx2 = false;
+#endif
+#if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
+  const bool useAvx512 = useAvx2 && detail::hasAvx512BwVlPopcnt();
+#else
+  const bool useAvx512 = false;
 #endif
 
   if (idx.hasAtomSite && idx.atomMultiline) {
@@ -2119,7 +2131,7 @@ inline TemplateStructure residuesFromCifWithIndex(
         if (line.empty() || line[0] == '#') continue;
         if (cif_detail::isLoopTerminator(line)) break;
         size_t rc = 0;
-        const std::string_view* row = cif_detail::splitFieldsRow(line, rowBuf, 64, rowFallback, rc, useAvx2);
+        const std::string_view* row = cif_detail::splitFieldsRow(line, rowBuf, 64, rowFallback, rc, useAvx2, useAvx512);
         if (rc == 0 || rc < ncols) continue;
         auto pick = [&](int col, std::string_view fb) -> std::string_view { return col < 0 ? fb : row[col]; };
         auto pickPresent = [&](int col, std::string_view fb) -> std::string_view {
@@ -3403,7 +3415,7 @@ inline void alignPositionsRowAvx2(int i, int m, const int* prevScore, const int*
 #endif
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
 // Exact 32-lane AVX-512 int16_t Smith-Waterman row kernel via 5-step Hillis-Steele prefix scan.
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
 inline void alignPositionsRowAvx512I16(int i, int m, const int16_t* prevScore, const int16_t* prevUp,
                                        const int8_t* rowSub, int16_t* curScore, int16_t* curUp, uint8_t* tbRow,
                                        int& bestScore, int& bestI, int& bestJ) {
@@ -3649,7 +3661,7 @@ inline std::vector<std::pair<int, int>> alignPositions(const std::string& a, con
   const bool useAvx2 = templatesHasAvx2();
 #endif
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-  const bool useAvx512 = useAvx2 && templatesHasAvx512();
+  const bool useAvx512 = useAvx2 && detail::hasAvx512BwVlPopcnt();
 #endif
   // Max BLOSUM62 score is 11/residue; for min(n, m) <= 2500, max score <= 27500 (+16 < 32767) fits exact int16_t.
   if (
@@ -4078,7 +4090,7 @@ inline int boltzFullRowAvx2I16(int i, int nB, const int16_t* prevRow, const int8
 }
 #endif
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
 inline int boltzGapFreeRowAvx512I16(int i, int nB, const int16_t* prevRow, const int8_t* rowSub,
                                      int16_t* curRow, uint8_t* trRow, int& maximum,
                                      std::vector<std::pair<int, int>>& endCells) {
@@ -4129,7 +4141,7 @@ inline int boltzGapFreeRowAvx512I16(int i, int nB, const int16_t* prevRow, const
   return rowMax;
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
 inline int boltzFullRowAvx512I16(int i, int nB, const int16_t* prevRow, const int8_t* rowSub,
                                   int16_t* curRow, uint8_t* trRow, int& maximum,
                                   std::vector<std::pair<int, int>>& endCells) {
@@ -4390,7 +4402,7 @@ inline std::vector<std::pair<int, int>> boltzLocalStarts(const std::string& quer
   const bool useAvx2 = templatesHasAvx2();
 #endif
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-  const bool useAvx512 = useAvx2 && templatesHasAvx512();
+  const bool useAvx512 = useAvx2 && detail::hasAvx512BwVlPopcnt();
 #endif
   if (
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
@@ -4807,7 +4819,7 @@ inline void gemmiRowAvx2I16(int Q, int16_t ti, int16_t h1Init, int16_t fInit, in
 #endif
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
 // Exact 32-lane AVX-512 int16_t row kernel for gemmiMatchString via 5-step Hillis-Steele horizontal gap scan.
-__attribute__((target("avx512f,avx512bw,avx512vl")))
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
 inline void gemmiRowAvx512I16(int Q, int16_t ti, int16_t h1Init, int16_t fInit, int16_t gapx,
                               const int16_t* qPtr, int16_t* hPtr, int16_t* ePtr, uint8_t* zRow) {
   alignas(64) static constexpr int16_t kRamp[32] = {
@@ -5047,7 +5059,7 @@ inline std::string gemmiMatchString(const std::vector<std::string>& full, const 
 #endif
       Q > 0 && T > 0 && (size_t)Q + (size_t)T <= 8000u) {
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-    const bool useAvx512 = templatesHasAvx512();
+    const bool useAvx512 = detail::hasAvx512BwVlPopcnt();
 #endif
     std::vector<int16_t> H16((size_t)Q + 1), E16((size_t)Q + 1);
     H16[0] = 0; E16[0] = (int16_t)(gap0 + gapoe);

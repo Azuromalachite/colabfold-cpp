@@ -180,7 +180,8 @@ static void testTokenizerBoundaryParity() {
       }
       lf::cif_detail::splitFields(line, ref);
       size_t cnt = 0;
-      const auto* got = lf::cif_detail::splitFieldsRow(line, stackBuf, 64, fb, cnt, true);
+      const bool has512 = lf::detail::hasAvx512BwVlPopcnt();
+      const auto* got = lf::cif_detail::splitFieldsRow(line, stackBuf, 64, fb, cnt, true, has512);
       require(cnt == ref.size(), "splitFieldsRow count mismatch");
       for (size_t k = 0; k < cnt; ++k) require(got[k] == ref[k], "splitFieldsRow token mismatch");
       for (int colA : {-1, 0, 1, 6, 15}) {
@@ -190,7 +191,7 @@ static void testTokenizerBoundaryParity() {
           const bool sOk = lf::cif_detail::extractAtomRowKeysScalar(line, colA, colB, sA, sB, sCnt);
           (void)sOk;
 #if LF_TEMPLATES_X86_AVX512 && !defined(__CUDACC__)
-          if (lf::templatesHasAvx512()) {
+          if (has512) {
             std::string_view aA, aB;
             size_t aCnt = 0;
             const bool aOk = lf::cif_detail::extractAtomRowKeysAvx512(line, colA, colB, aA, aB, aCnt);
@@ -260,6 +261,296 @@ static std::vector<std::pair<int, int>> refAlignPositions(const std::string& a, 
   return pairs;
 }
 
+static std::vector<std::pair<int, int>> refBoltzLocalStarts(const std::string& query, const std::string& tmpl) {
+  static const int8_t M[27][27] = {
+    { 4,-2, 0,-2,-1,-2, 0,-2,-1,-1,-1,-1,-1,-2,-1,-1,-1,-1, 1, 0, 0, 0,-3,-1,-2,-1,-4},
+    {-2, 4,-3, 4, 1,-3,-1, 0,-3,-3, 0,-4,-3, 4,-1,-2, 0,-1, 0,-1,-3,-3,-4,-1,-3, 0,-4},
+    { 0,-3, 9,-3,-4,-2,-3,-3,-1,-1,-3,-1,-1,-3,-1,-3,-3,-3,-1,-1, 9,-1,-2,-1,-2,-3,-4},
+    {-2, 4,-3, 6, 2,-3,-1,-1,-3,-3,-1,-4,-3, 1,-1,-1, 0,-2, 0,-1,-3,-3,-4,-1,-3, 1,-4},
+    {-1, 1,-4, 2, 5,-3,-2, 0,-3,-3, 1,-3,-2, 0,-1,-1, 2, 0, 0,-1,-4,-2,-3,-1,-2, 4,-4},
+    {-2,-3,-2,-3,-3, 6,-3,-1, 0, 0,-3, 0, 0,-3,-1,-4,-3,-3,-2,-2,-2,-1, 1,-1, 3,-3,-4},
+    { 0,-1,-3,-1,-2,-3, 6,-2,-4,-4,-2,-4,-3, 0,-1,-2,-2,-2, 0,-2,-3,-3,-2,-1,-3,-2,-4},
+    {-2, 0,-3,-1, 0,-1,-2, 8,-3,-3,-1,-3,-2, 1,-1,-2, 0, 0,-1,-2,-3,-3,-2,-1, 2, 0,-4},
+    {-1,-3,-1,-3,-3, 0,-4,-3, 4, 3,-3, 2, 1,-3,-1,-3,-3,-3,-2,-1,-1, 3,-3,-1,-1,-3,-4},
+    {-1,-3,-1,-3,-3, 0,-4,-3, 3, 3,-3, 3, 2,-3,-1,-3,-2,-2,-2,-1,-1, 2,-2,-1,-1,-3,-4},
+    {-1, 0,-3,-1, 1,-3,-2,-1,-3,-3, 5,-2,-1, 0,-1,-1, 1, 2, 0,-1,-3,-2,-3,-1,-2, 1,-4},
+    {-1,-4,-1,-4,-3, 0,-4,-3, 2, 3,-2, 4, 2,-3,-1,-3,-2,-2,-2,-1,-1, 1,-2,-1,-1,-3,-4},
+    {-1,-3,-1,-3,-2, 0,-3,-2, 1, 2,-1, 2, 5,-2,-1,-2, 0,-1,-1,-1,-1, 1,-1,-1,-1,-1,-4},
+    {-2, 4,-3, 1, 0,-3, 0, 1,-3,-3, 0,-3,-2, 6,-1,-2, 0, 0, 1, 0,-3,-3,-4,-1,-2, 0,-4},
+    {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-4},
+    {-1,-2,-3,-1,-1,-4,-2,-2,-3,-3,-1,-3,-2,-2,-1, 7,-1,-2,-1,-1,-3,-2,-4,-1,-3,-1,-4},
+    {-1, 0,-3, 0, 2,-3,-2, 0,-3,-2, 1,-2, 0, 0,-1,-1, 5, 1, 0,-1,-3,-2,-2,-1,-1, 4,-4},
+    {-1,-1,-3,-2, 0,-3,-2, 0,-3,-2, 2,-2,-1, 0,-1,-2, 1, 5,-1,-1,-3,-3,-3,-1,-2, 0,-4},
+    { 1, 0,-1, 0, 0,-2, 0,-1,-2,-2, 0,-2,-1, 1,-1,-1, 0,-1, 4, 1,-1,-2,-3,-1,-2, 0,-4},
+    { 0,-1,-1,-1,-1,-2,-2,-2,-1,-1,-1,-1,-1, 0,-1,-1,-1,-1, 1, 5,-1, 0,-2,-1,-2,-1,-4},
+    { 0,-3, 9,-3,-4,-2,-3,-3,-1,-1,-3,-1,-1,-3,-1,-3,-3,-3,-1,-1, 9,-1,-2,-1,-2,-3,-4},
+    { 0,-3,-1,-3,-2,-1,-3,-3, 3, 2,-2, 1, 1,-3,-1,-2,-2,-3,-2, 0,-1, 4,-3,-1,-1,-2,-4},
+    {-3,-4,-2,-4,-3, 1,-2,-2,-3,-2,-3,-2,-1,-4,-1,-4,-2,-3,-3,-2,-2,-3,11,-1, 2,-2,-4},
+    {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-4},
+    {-2,-3,-2,-3,-2, 3,-3, 2,-1,-1,-2,-1,-1,-2,-1,-3,-1,-2,-2,-2,-2,-1, 2,-1, 7,-2,-4},
+    {-1, 0,-3, 1, 4,-3,-2, 0,-3,-3, 1,-3,-1, 0,-1,-1, 4, 0, 0,-1,-3,-2,-2,-1,-2, 4,-4},
+    {-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4, 1},
+  };
+  const int nA = (int)query.size(), nB = (int)tmpl.size();
+  if (nA == 0 || nB == 0) return {};
+  static const char ALPHA[] = "ABCDEFGHIKLMNPQRSTUVWXYZ*";
+  auto code = [](char ch) -> int {
+    const unsigned char c = (unsigned char)ch;
+    if (c >= 'a' && c <= 'z') ch = (char)(c - 32);
+    for (int i = 0; i < 25; ++i) if (ALPHA[i] == ch) return i + (i >= 24 ? 2 : 0);
+    return 23;
+  };
+  std::vector<int> sA(nA), sB(nB);
+  for (int i = 0; i < nA; ++i) sA[i] = code(query[i]);
+  for (int j = 0; j < nB; ++j) sB[j] = code(tmpl[j]);
+  const size_t width = (size_t)nB + 1;
+  enum : uint8_t { H = 0x1, V = 0x2, D = 0x4, START = 0x8, END = 0x10, DONE = 0x3, NONE = 0x7 };
+  std::vector<uint8_t> trace((size_t)(nA + 1) * width, 0);
+  std::memset(trace.data(), START, width);
+  for (int i = 1; i <= nA; ++i) trace[(size_t)i * width] = START;
+  constexpr int GAP = -1000;
+  std::vector<std::vector<int>> score((size_t)nA + 1, std::vector<int>(width, 0));
+  std::vector<std::pair<int, int>> endCells;
+  int maximum = 0;
+  for (int i = 1; i <= nA; ++i) {
+    for (int j = 1; j <= nB; ++j) {
+      int sc = score[i - 1][j - 1] + M[sA[i - 1]][sB[j - 1]];
+      uint8_t t = D;
+      if (i < nA && j < nB) {
+        int h = score[i][j - 1] + GAP;
+        if (h > sc) { sc = h; t = H; } else if (h == sc) t |= H;
+        int v = score[i - 1][j] + GAP;
+        if (v > sc) { sc = v; t = V; } else if (v == sc) t |= V;
+      }
+      if (sc <= 0) {
+        sc = 0;
+        t = (i < nA && j < nB) ? START : D;
+      } else if ((t & D) && sc >= maximum) {
+        if (sc > maximum) { maximum = sc; endCells.clear(); }
+        endCells.push_back({i, j});
+      }
+      if (sc > maximum) maximum = sc;
+      trace[(size_t)i * width + (size_t)j] = t;
+      score[i][j] = sc;
+    }
+  }
+  if (maximum == 0 || endCells.empty()) return {};
+  for (const auto& ec : endCells) trace[(size_t)ec.first * width + (size_t)ec.second] |= END;
+  std::vector<uint8_t> path((size_t)(nA + 1) * width, 0);
+  auto at = [&](int a, int b) { return (size_t)a * width + (size_t)b; };
+  std::vector<uint8_t> pPrev(width, 1), pRow(width, 1);
+  for (int a = 1; a <= nA; ++a) {
+    pRow[0] = 1;
+    for (int b = 1; b <= nB; ++b) {
+      uint8_t t = trace[at(a, b)];
+      if (!pPrev[b - 1]) t &= (uint8_t)~D;
+      if (!pRow[b - 1]) t &= (uint8_t)~H;
+      if (!pPrev[b]) t &= (uint8_t)~V;
+      if (t & (START | H | V | D)) pRow[b] = (t & END) ? 0 : 1;
+      else { pRow[b] = 0; t = 0; }
+      trace[at(a, b)] = t;
+    }
+    std::swap(pPrev, pRow);
+  }
+  std::vector<std::pair<int, int>> starts;
+  int iA = 0, iB = 0;
+  bool firstScan = true;
+  const int firstEndI = endCells.front().first, firstEndJ = endCells.front().second;
+  for (;;) {
+    if (path[0] == DONE || path[0] == NONE) break;
+    int a = iA, b = iB;
+    uint8_t t = 0;
+    uint8_t p = path[at(a, b)];
+    if (p) {
+      for (;;) {
+        if (p == H) {
+          t = trace[at(a, ++b)];
+          if (t & V) { path[at(--a, b)] = V; break; }
+          if (t & D) { --a; --b; path[at(a, b)] = D; break; }
+        } else if (p == V) {
+          t = trace[at(++a, b)];
+          if (t & D) { --a; --b; path[at(a, b)] = D; break; }
+        } else { ++a; ++b; }
+        p = path[at(a, b)];
+        if (!p) break;
+      }
+    }
+    if (p) t = trace[at(a, b)];
+    else {
+      if (firstScan) { a = firstEndI; b = firstEndJ - 1; firstScan = false; }
+      bool found = false;
+      for (;;) {
+        if (b < nB) ++b;
+        else if (a < nA) { ++a; b = 0; }
+        else break;
+        t = trace[at(a, b)];
+        if (t & END) { t &= D; found = true; break; }
+      }
+      if (!found) { path[0] = DONE; break; }
+      path[at(a, b)] = 0;
+    }
+    for (;;) {
+      if (t & H) { --b; path[at(a, b)] = H; }
+      else if (t & V) { --a; path[at(a, b)] = V; }
+      else if (t & D) { --a; --b; path[at(a, b)] = D; }
+      else if (t & START) { iA = a; iB = b; starts.push_back({a, b}); break; }
+      else require(false, "refBoltzLocalStarts: path with no start");
+      t = trace[at(a, b)];
+    }
+  }
+  return starts;
+}
+
+static std::string refGemmiMatchString(const std::vector<std::string>& full,
+                                       const std::vector<lf::TemplateResidue>& residues) {
+  std::unordered_map<std::string_view, int> map;
+  auto enc = [&](std::string_view s) -> int {
+    auto [it, ins] = map.emplace(s, (int)map.size());
+    return it->second;
+  };
+  std::vector<int> query, target;
+  for (const auto& r : residues) target.push_back(enc(r.resName));
+  for (const auto& name : full) query.push_back(enc(name));
+  if (map.size() > 255) return "";
+  const int Q = (int)query.size(), T = (int)target.size();
+  std::vector<int> gapo;
+  gapo.push_back(0);
+  for (size_t k = 0; k + 1 < residues.size(); ++k) gapo.push_back(lf::gemmiConnected(residues[k], residues[k + 1]) ? -2 : 0);
+  gapo.push_back(0);
+  const int gape = -1, gapoe = -2;
+  const int gap0 = gapo[0] + gape;
+  std::vector<uint8_t> z((size_t)Q * (size_t)T);
+  std::vector<int32_t> H((size_t)Q + 1), E((size_t)Q + 1);
+  H[0] = 0; E[0] = gap0 + gapoe;
+  for (int j = 1; j <= Q; ++j) { H[j] = gap0 + gape * (j - 1); E[j] = gap0 + gapoe + gape * j; }
+  for (int i = 0; i < T; ++i) {
+    int32_t h1 = gapoe + gape * i, f = gapoe + gapoe + gape * i;
+    const int32_t gapx = i + 1 < (int)gapo.size() ? gapo[i + 1] + gape : gapoe;
+    for (int j = 0; j < Q; ++j) {
+      int32_t h = H[j], e = E[j];
+      H[j] = h1;
+      h += query[j] == target[i] ? 1 : -1;
+      uint8_t dir = 0;
+      if (h < e) { dir = 1; h = e; }
+      if (h <= f) { dir = 2; h = f; }
+      h1 = h;
+      h += gapoe;
+      e += gape;
+      if (e > h) dir |= 0x08; else e = h;
+      h = h1 + gapx;
+      E[j] = e;
+      f += gape;
+      if (f > h) dir |= 0x10; else f = h;
+      z[(size_t)i * (size_t)Q + (size_t)j] = dir;
+    }
+    H[Q] = h1;
+    E[Q] = -0x40000000;
+  }
+  std::vector<std::pair<int, int>> cigar;
+  auto push = [&](int op, int length) {
+    if (cigar.empty() || cigar.back().first != op) cigar.push_back({op, length});
+    else cigar.back().second += length;
+  };
+  int i = T - 1, j = Q - 1, state = 0;
+  while (i >= 0 && j >= 0) {
+    const uint32_t tmp = z[(size_t)i * (size_t)Q + (size_t)j];
+    if (state == 0 || (tmp & (1u << (state + 2))) == 0) state = (int)(tmp & 7);
+    if (state == 0) { push(0, 1); --i; --j; }
+    else if (state == 1) { push(2, 1); --i; }
+    else { push(1, 1); --j; }
+  }
+  if (i >= 0) push(2, i + 1);
+  else if (j >= 0) push(1, j + 1);
+  std::reverse(cigar.begin(), cigar.end());
+  std::string out;
+  int p1 = 0, p2 = 0;
+  for (const auto& item : cigar) {
+    if (item.first == 0) {
+      for (int k = 0; k < item.second; ++k, ++p1, ++p2) out += query[p1] == target[p2] ? '|' : '.';
+    } else {
+      (item.first == 1 ? p1 : p2) += item.second;
+      out.append(item.second, ' ');
+    }
+  }
+  return out;
+}
+
+static lf::Geometry refTemplateGeometry(const lf::TemplateSlot& t, const std::vector<float>& multichain,
+                                        int tokens, bool chai, bool addFrameEpsilon) {
+  const auto f = lf::geom_detail::buildSoaFrames(t, tokens, addFrameEpsilon);
+  double lower[39];
+  for (int bin = 0; bin < 39; ++bin) {
+    const double edge = 3.25 + (50.75 - 3.25) * ((double)bin / 38.0);
+    lower[bin] = edge * edge;
+  }
+  float chaiEdges[38] = {};
+  if (chai) {
+    for (int e = 1; e < 38; ++e) chaiEdges[e] = (float)(3.25 + (47.5 * e) / 37);
+  }
+  std::vector<uint8_t> aligned;
+  if (chai) {
+    const auto covered = lf::coverageOf(t, tokens);
+    aligned.assign((size_t)tokens, 0);
+    for (int i = 0; i < tokens; ++i) {
+      const float* mcRow = multichain.data() + (size_t)i * (size_t)tokens;
+      bool left = false, right = false;
+      for (int j = 0; j <= i; ++j) if (covered[j] && mcRow[j]) { left = true; break; }
+      if (left) {
+        for (int j = tokens - 1; j >= i; --j) if (covered[j] && mcRow[j]) { right = true; break; }
+      }
+      aligned[i] = (left && right) ? 1 : 0;
+    }
+  }
+  const double frameEpsilon = addFrameEpsilon ? 1e-6 : 0.0;
+  lf::Geometry g;
+  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  g.pseudoBetaMask2d.resize(pairs);
+  g.backboneMask2d.resize(pairs);
+  g.unitVector.resize(pairs * 3);
+  g.bin.resize(pairs);
+  for (int i = 0; i < tokens; ++i) {
+    const float* mcRow = multichain.data() + (size_t)i * (size_t)tokens;
+    const double bmi = (double)f.betaMask[i], fmi = (double)f.frameMask[i];
+    const double bxi = f.bx[i], byi = f.by[i], bzi = f.bz[i];
+    const double txi = f.tx[i], tyi = f.ty[i], tzi = f.tz[i];
+    const double* r = f.rot.data() + (size_t)i * 9;
+    const bool alI = chai && aligned[i] != 0;
+    for (int j = 0; j < tokens; ++j) {
+      const size_t o = (size_t)i * (size_t)tokens + (size_t)j;
+      const double chain = mcRow[j];
+      const float pbm = (float)(bmi * (double)f.betaMask[j] * chain);
+      const float backbone = (float)(fmi * (double)f.frameMask[j] * chain);
+      g.pseudoBetaMask2d[o] = pbm;
+      g.backboneMask2d[o] = backbone;
+      const double dx = f.tx[j] - txi, dy = f.ty[j] - tyi, dz = f.tz[j] - tzi;
+      const double x = (r[0] * dx + r[3] * dy) + r[6] * dz;
+      const double y = (r[1] * dx + r[4] * dy) + r[7] * dz;
+      const double z = (r[2] * dx + r[5] * dy) + r[8] * dz;
+      const double length = std::sqrt((x * x + y * y) + z * z);
+      const double norm = addFrameEpsilon ? length + frameEpsilon : std::max(length, 1e-6);
+      g.unitVector[o * 3 + 0] = (float)((x / norm) * (double)backbone);
+      g.unitVector[o * 3 + 1] = (float)((y / norm) * (double)backbone);
+      g.unitVector[o * 3 + 2] = (float)((z / norm) * (double)backbone);
+      if (!chai) {
+        if (pbm != 0.0f) {
+          const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
+          g.bin[o] = lf::geom_detail::af3DistogramBin((bdx * bdx + bdy * bdy) + bdz * bdz, lower);
+        } else {
+          g.bin[o] = -1;
+        }
+      } else {
+        if (pbm > 0.0f) {
+          const double bdx = bxi - f.bx[j], bdy = byi - f.by[j], bdz = bzi - f.bz[j];
+          g.bin[o] = lf::geom_detail::chaiDistogramClass(((1e-10 + bdx * bdx) + bdy * bdy) + bdz * bdz, chaiEdges);
+        } else {
+          g.bin[o] = !mcRow[j] ? 38 : (alI && aligned[j] ? 37 : 0);
+        }
+      }
+    }
+  }
+  return g;
+}
+
 static void testAlignmentParity() {
   static const char AA[] = "ARNDCQEGHILKMFPSTWYVX*";
   std::mt19937 rng(987654u);
@@ -282,8 +573,18 @@ static void testAlignmentParity() {
   std::string longW2 = longW;
   longW2[120] = 'A';
   longW2.insert(180, "GGG");
+  const auto bStartsRef = refBoltzLocalStarts(longW, longW2);
   const auto bStarts = lf::boltzLocalStarts(longW, longW2);
-  require(!bStarts.empty(), "boltzLocalStarts non-empty on high-score sequence");
+  require(!bStarts.empty() && bStarts == bStartsRef, "boltzLocalStarts mismatch vs scalar ref");
+  for (int n : {17, 32, 33, 64, 65}) {
+    std::string qa((size_t)n, 'W'), qb((size_t)n, 'W');
+    for (int i = 0; i < n; ++i) {
+      qa[i] = AA[rng() % 21];
+      qb[i] = (rng() % 5 == 0) ? AA[rng() % 22] : qa[i];
+    }
+    require(lf::boltzLocalStarts(qa, qb) == refBoltzLocalStarts(qa, qb), "boltzLocalStarts random mismatch");
+    ++checks;
+  }
   std::vector<std::string> fullSeq;
   std::vector<lf::TemplateResidue> res;
   for (int k = 0; k < 135; ++k) {
@@ -295,96 +596,192 @@ static void testAlignmentParity() {
       res.push_back(r);
     }
   }
+  const std::string gmRef = refGemmiMatchString(fullSeq, res);
   const std::string gm = lf::gemmiMatchString(fullSeq, res);
-  require(gm.size() >= res.size(), "gemmiMatchString valid length");
+  require(gm == gmRef, "gemmiMatchString mismatch vs scalar ref");
+  ++checks;
   std::printf("  alignment differential parity: %d cases OK\n", checks);
+}
+
+static bool vecBitEqualOrNan(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::isnan(a[i]) && std::isnan(b[i])) continue;
+    uint32_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a[i], 4);
+    std::memcpy(&ub, &b[i], 4);
+    if (ua != ub) return false;
+  }
+  return true;
 }
 
 static void testGeometryAndSparseEdgeParity() {
   // Verify exact bit-level equality of SIMD geometry/sparse emitters vs dense reference row emitters
-  // across awkward token counts (not multiple of 4/8/16), NaN, -0.0f, non-unit masks, and empty slots.
+  // across awkward token counts (not multiple of 4/8/16), NaN, +/-Inf, -0.0f, non-unit masks, and empty slots.
   const std::vector<int> tokenCounts = {1, 7, 15, 17, 33, 65};
   std::mt19937 rng(13579u);
   std::uniform_real_distribution<float> dist(-30.0f, 30.0f);
+  const float qNaN = std::numeric_limits<float>::quiet_NaN();
+  const float pInf = std::numeric_limits<float>::infinity();
+  const float nInf = -std::numeric_limits<float>::infinity();
   int checks = 0;
   for (int T : tokenCounts) {
-    lf::TemplateSlot slot;
-    slot.slots = lf::NUM_DENSE;
-    slot.aatype.assign((size_t)T, 20);
-    slot.atomPositions.assign((size_t)T * lf::NUM_DENSE * 3, 0.0f);
-    slot.atomMask.assign((size_t)T * lf::NUM_DENSE, 0.0f);
-    for (int i = 0; i < T; ++i) {
-      if (i % 7 == 0) continue;  // uncovered gap residue
-      slot.aatype[i] = i % 21;
-      for (int a = 0; a < 5; ++a) {
-        slot.atomMask[(size_t)i * lf::NUM_DENSE + a] = (i % 9 == 0 && a == 3) ? 0.0f : 1.0f;
-        slot.atomPositions[((size_t)i * lf::NUM_DENSE + a) * 3 + 0] = dist(rng);
-        slot.atomPositions[((size_t)i * lf::NUM_DENSE + a) * 3 + 1] = dist(rng);
-        slot.atomPositions[((size_t)i * lf::NUM_DENSE + a) * 3 + 2] = dist(rng);
+    for (int variant = 0; variant < 2; ++variant) {
+      // variant 0: finite coords with -0.0f / non-unit masks / empty slots (exercises SIMD fast path)
+      // variant 1: injects NaN / +Inf / -Inf coords and masks (exercises non-finite fallback path)
+      lf::TemplateSlot slot;
+      slot.slots = lf::NUM_DENSE;
+      slot.aatype.assign((size_t)T, 20);
+      slot.atomPositions.assign((size_t)T * lf::NUM_DENSE * 3, 0.0f);
+      slot.atomMask.assign((size_t)T * lf::NUM_DENSE, 0.0f);
+      for (int i = 0; i < T; ++i) {
+        if (i % 7 == 0) continue;  // uncovered gap residue
+        slot.aatype[i] = i % 21;
+        for (int a = 0; a < 5; ++a) {
+          slot.atomMask[(size_t)i * lf::NUM_DENSE + a] = (i % 9 == 0 && a == 3) ? 0.0f : 1.0f;
+          slot.atomPositions[((size_t)i * lf::NUM_DENSE + a) * 3 + 0] = dist(rng);
+          slot.atomPositions[((size_t)i * lf::NUM_DENSE + a) * 3 + 1] = dist(rng);
+          slot.atomPositions[((size_t)i * lf::NUM_DENSE + a) * 3 + 2] = dist(rng);
+        }
+        ++slot.covered;
       }
-      ++slot.covered;
-    }
-    std::vector<float> mask((size_t)T * (size_t)T, 0.0f);
-    for (int i = 0; i < T; ++i) {
-      for (int j = 0; j < T; ++j) {
-        if ((i / 11) == (j / 11)) mask[(size_t)i * T + j] = (i == j && i % 5 == 0) ? -0.0f : ((i + j) % 13 == 0 ? 0.5f : 1.0f);
+      if (variant == 1) {
+        slot.atomMask[0] = 1.0f;
+        slot.atomPositions[0] = qNaN;
+        if (T >= 2) {
+          slot.atomMask[(size_t)lf::NUM_DENSE + 1] = 1.0f;
+          slot.atomPositions[((size_t)lf::NUM_DENSE + 1) * 3 + 0] = pInf;
+          slot.atomPositions[((size_t)lf::NUM_DENSE + 1) * 3 + 1] = nInf;
+        }
+        if (T >= 3) {
+          slot.atomMask[(size_t)2 * lf::NUM_DENSE + 1] = qNaN;
+        }
       }
-    }
-    // 1. sparseProtenixRows vs protenixRows + sparseRows
-    {
-      auto fr = lf::protenixRows(slot, mask, T, 39, 31, 108);
-      std::vector<int> rIdx, sIdx;
-      std::vector<float> rVal, sVal;
-      int rK = 0, sK = 0;
-      lf::sparseRows([&](size_t row, std::vector<float>& d) { fr.fill((int)(row / T), (int)(row % T), d); },
-                     (size_t)T * T, fr.width, rIdx, rVal, rK);
-      lf::sparseProtenixRows(slot, mask, T, 39, 31, sIdx, sVal, sK);
-      require(rK == sK && rIdx == sIdx && rVal.size() == sVal.size() &&
-              std::memcmp(rVal.data(), sVal.data(), rVal.size() * sizeof(float)) == 0,
-              "sparseProtenixRows bit-exact mismatch");
-      ++checks;
-    }
-    // 2. sparseBoltz2Rows vs boltz2Rows + sparseRows
-    {
-      auto fr = lf::boltz2Rows(slot, mask, T);
-      std::vector<int> rIdx, sIdx;
-      std::vector<float> rVal, sVal;
-      int rK = 0, sK = 0;
-      lf::sparseRows([&](size_t row, std::vector<float>& d) { fr.fill((int)(row / T), (int)(row % T), d); },
-                     (size_t)T * T, fr.width, rIdx, rVal, rK);
-      lf::sparseBoltz2Rows(slot, mask, T, sIdx, sVal, sK);
-      require(rK == sK && rIdx == sIdx && rVal.size() == sVal.size() &&
-              std::memcmp(rVal.data(), sVal.data(), rVal.size() * sizeof(float)) == 0,
-              "sparseBoltz2Rows bit-exact mismatch");
-      ++checks;
-    }
-    // 3. sparseRosettafold3Rows vs rosettafold3Rows + sparseRows
-    {
-      auto fr = lf::rosettafold3Rows(slot, mask, T);
-      std::vector<int> rIdx, sIdx;
-      std::vector<float> rVal, sVal;
-      int rK = 0, sK = 0;
-      lf::sparseRows([&](size_t row, std::vector<float>& d) { fr.fill((int)(row / T), (int)(row % T), d); },
-                     (size_t)T * T, fr.width, rIdx, rVal, rK);
-      lf::sparseRosettafold3Rows(slot, mask, T, sIdx, sVal, sK);
-      require(rK == sK && rIdx == sIdx && rVal.size() == sVal.size() &&
-              std::memcmp(rVal.data(), sVal.data(), rVal.size() * sizeof(float)) == 0,
-              "sparseRosettafold3Rows bit-exact mismatch");
-      ++checks;
-    }
-    // 4. sparseHf3Rows vs hf3Rows + sparseRows
-    {
-      auto fr = lf::hf3Rows(&slot, slot.aatype, mask, T);
-      std::vector<int> rIdx, sIdx;
-      std::vector<float> rVal, sVal;
-      int rK = 0, sK = 0;
-      lf::sparseRows([&](size_t row, std::vector<float>& d) { fr.fill((int)(row / T), (int)(row % T), d); },
-                     (size_t)T * T, fr.width, rIdx, rVal, rK);
-      lf::sparseHf3Rows(&slot, slot.aatype, mask, T, sIdx, sVal, sK);
-      require(rK == sK && rIdx == sIdx && rVal.size() == sVal.size() &&
-              std::memcmp(rVal.data(), sVal.data(), rVal.size() * sizeof(float)) == 0,
-              "sparseHf3Rows bit-exact mismatch");
-      ++checks;
+      std::vector<float> mask((size_t)T * (size_t)T, 0.0f);
+      for (int i = 0; i < T; ++i) {
+        for (int j = 0; j < T; ++j) {
+          if ((i / 11) == (j / 11)) mask[(size_t)i * T + j] = (i == j && i % 5 == 0) ? -0.0f : ((i + j) % 13 == 0 ? 0.5f : 1.0f);
+        }
+      }
+      if (variant == 1 && T >= 3) {
+        mask[1] = qNaN;
+        mask[2] = pInf;
+      }
+      // 0. templateGeometry parity (AF3 and Chai, with and without frame epsilon)
+      for (bool chai : {false, true}) {
+        for (bool eps : {false, true}) {
+          const auto gRef = refTemplateGeometry(slot, mask, T, chai, eps);
+          const auto gGot = lf::templateGeometry(slot, mask, T, chai, eps);
+          require(gRef.pseudoBetaMask2d.size() == gGot.pseudoBetaMask2d.size() &&
+                  vecBitEqualOrNan(gRef.pseudoBetaMask2d, gGot.pseudoBetaMask2d) &&
+                  vecBitEqualOrNan(gRef.backboneMask2d, gGot.backboneMask2d) &&
+                  vecBitEqualOrNan(gRef.unitVector, gGot.unitVector) &&
+                  gRef.bin == gGot.bin,
+                  "templateGeometry bit-exact mismatch");
+          ++checks;
+        }
+      }
+      // 1. sparseProtenixRows vs protenixRows + sparseRows
+      {
+        auto fr = lf::protenixRows(slot, mask, T, 39, 31, 108);
+        std::vector<int> rIdx, sIdx;
+        std::vector<float> rVal, sVal;
+        int rK = 0, sK = 0;
+        lf::sparseRows([&](size_t row, std::vector<float>& d) { fr.fill((int)(row / T), (int)(row % T), d); },
+                       (size_t)T * T, fr.width, rIdx, rVal, rK);
+        lf::sparseProtenixRows(slot, mask, T, 39, 31, sIdx, sVal, sK);
+        require(rK == sK && rIdx == sIdx && vecBitEqualOrNan(rVal, sVal),
+                "sparseProtenixRows bit-exact mismatch");
+        ++checks;
+      }
+      // 2. sparseBoltz2Rows vs boltz2Rows + sparseRows
+      {
+        auto fr = lf::boltz2Rows(slot, mask, T);
+        std::vector<int> rIdx, sIdx;
+        std::vector<float> rVal, sVal;
+        int rK = 0, sK = 0;
+        lf::sparseRows([&](size_t row, std::vector<float>& d) { fr.fill((int)(row / T), (int)(row % T), d); },
+                       (size_t)T * T, fr.width, rIdx, rVal, rK);
+        lf::sparseBoltz2Rows(slot, mask, T, sIdx, sVal, sK);
+        require(rK == sK && rIdx == sIdx && vecBitEqualOrNan(rVal, sVal),
+                "sparseBoltz2Rows bit-exact mismatch");
+        ++checks;
+      }
+      // 3. sparseRosettafold3Rows vs rosettafold3Rows + sparseRows
+      {
+        auto fr = lf::rosettafold3Rows(slot, mask, T);
+        std::vector<int> rIdx, sIdx;
+        std::vector<float> rVal, sVal;
+        int rK = 0, sK = 0;
+        lf::sparseRows([&](size_t row, std::vector<float>& d) { fr.fill((int)(row / T), (int)(row % T), d); },
+                       (size_t)T * T, fr.width, rIdx, rVal, rK);
+        lf::sparseRosettafold3Rows(slot, mask, T, sIdx, sVal, sK);
+        require(rK == sK && rIdx == sIdx && vecBitEqualOrNan(rVal, sVal),
+                "sparseRosettafold3Rows bit-exact mismatch");
+        ++checks;
+      }
+      // 3b. multi-slot sparseRosettafold3MeanRows (empty + active/nonfinite + second active slot)
+      {
+        lf::TemplateSlot emptySlot;
+        emptySlot.slots = lf::NUM_DENSE;
+        emptySlot.aatype.assign((size_t)T, 20);
+        emptySlot.atomPositions.assign((size_t)T * lf::NUM_DENSE * 3, 0.0f);
+        emptySlot.atomMask.assign((size_t)T * lf::NUM_DENSE, 0.0f);
+        lf::TemplateSlot slot2 = slot;
+        for (int i = 0; i < T; ++i) {
+          if (i % 3 == 0) {
+            for (int a = 0; a < 5; ++a) slot2.atomMask[(size_t)i * lf::NUM_DENSE + a] = 0.75f;
+          }
+        }
+        std::vector<float> mask2 = mask;
+        std::vector<const lf::TemplateSlot*> slots = {&emptySlot, &slot, &slot2};
+        std::vector<const std::vector<float>*> masks = {&mask2, &mask, &mask2};
+        auto fr0 = lf::rosettafold3Rows(*slots[0], *masks[0], T);
+        auto fr1 = lf::rosettafold3Rows(*slots[1], *masks[1], T);
+        auto fr2 = lf::rosettafold3Rows(*slots[2], *masks[2], T);
+        std::vector<int> rIdx, sIdx;
+        std::vector<float> rVal, sVal;
+        int rK = 0, sK = 0;
+        lf::sparseRows([&](size_t row, std::vector<float>& d) {
+          const int i = (int)(row / T), j = (int)(row % T);
+          auto slotHas = [&](size_t s) {
+            const lf::TemplateSlot& ts = *slots[s];
+            const int si = lf::backboneSlots(ts.aatype[i])[1];
+            const int sj = lf::backboneSlots(ts.aatype[j])[1];
+            const float ci = ts.atomMask[(size_t)i * lf::NUM_DENSE + si];
+            const float cj = ts.atomMask[(size_t)j * lf::NUM_DENSE + sj];
+            const float am = (*masks[s])[row];
+            return (double)ci * (double)cj * (double)am;
+          };
+          int chosen = -1;
+          for (size_t s = 0; s < slots.size(); ++s) {
+            const double has = slotHas(s);
+            if (has > 0.0) {
+              if ((float)has > 0.0f || s + 1 == slots.size()) { chosen = (int)s; break; }
+            }
+          }
+          if (chosen == 0) fr0.fill(i, j, d);
+          else if (chosen == 1) fr1.fill(i, j, d);
+          else if (chosen == 2) fr2.fill(i, j, d);
+        }, (size_t)T * T, 66, rIdx, rVal, rK);
+        lf::sparseRosettafold3MeanRows(slots, masks, T, sIdx, sVal, sK);
+        require(rK == sK && rIdx == sIdx && vecBitEqualOrNan(rVal, sVal),
+                "sparseRosettafold3MeanRows multi-slot bit-exact mismatch");
+        ++checks;
+      }
+      // 4. sparseHf3Rows vs hf3Rows + sparseRows (both non-null and nullptr slot)
+      for (const lf::TemplateSlot* tp : {(const lf::TemplateSlot*)&slot, (const lf::TemplateSlot*)nullptr}) {
+        auto fr = lf::hf3Rows(tp, slot.aatype, mask, T);
+        std::vector<int> rIdx, sIdx;
+        std::vector<float> rVal, sVal;
+        int rK = 0, sK = 0;
+        lf::sparseRows([&](size_t row, std::vector<float>& d) { fr.fill((int)(row / T), (int)(row % T), d); },
+                       (size_t)T * T, fr.width, rIdx, rVal, rK);
+        lf::sparseHf3Rows(tp, slot.aatype, mask, T, sIdx, sVal, sK);
+        require(rK == sK && rIdx == sIdx && vecBitEqualOrNan(rVal, sVal),
+                "sparseHf3Rows bit-exact mismatch");
+        ++checks;
+      }
     }
   }
   std::printf("  geometry & sparse edge-case 0-ULP parity: %d checks OK\n", checks);

@@ -1,4 +1,4 @@
-// Shared runtime AVX2 feature detection and 8-bit lane compaction LUTs for featurise/ headers.
+// Shared runtime AVX2 / AVX-512 feature detection and 8-bit lane compaction LUTs for featurise/ headers.
 // The LUTs have one definition across host and CUDA translation units.
 #pragma once
 
@@ -24,10 +24,17 @@ namespace detail {
 inline bool hasAvx2() noexcept {
   return __builtin_cpu_supports("avx2") != 0;
 }
+inline bool hasAvx512BwVlPopcnt() noexcept {
+  return __builtin_cpu_supports("avx512f") != 0 &&
+         __builtin_cpu_supports("avx512bw") != 0 &&
+         __builtin_cpu_supports("avx512vl") != 0 &&
+         __builtin_cpu_supports("popcnt") != 0;
+}
 #else
 // No SIMD wrappers are enabled here. Keep the false stub local so an nvcc
 // object cannot supply a different definition of the host predicate.
 static constexpr bool hasAvx2() noexcept { return false; }
+static constexpr bool hasAvx512BwVlPopcnt() noexcept { return false; }
 #endif
 
 // For each 8-bit bitmask m, lane k holds the 0-based index of the k-th set bit in m,
