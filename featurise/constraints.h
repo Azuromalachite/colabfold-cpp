@@ -30,7 +30,7 @@ inline constexpr double DEFAULT_CONSTRAINT_DISTANCE = 6;
 // A bound is written as float32: past float32's largest (or not finite) it becomes inf and restrains nothing, so it is
 // refused (colabfold-jax #77: folding_input.py's maxDistance check)
 inline constexpr double MAX_CONSTRAINT_DISTANCE = 3.4028234663852886e38;
-inline bool constraintDistanceOk(double d) { return std::isfinite(d) && d <= MAX_CONSTRAINT_DISTANCE && (float)d > 0.f; }
+inline bool constraintDistanceOk(double d) { return std::isfinite(d) && d > 0.0 && d <= MAX_CONSTRAINT_DISTANCE && (float)d > 0.f; }
 
 inline std::string constraintTrim(const std::string& s) {
   size_t a = s.find_first_not_of(" \t\r\n\f\v"), b = s.find_last_not_of(" \t\r\n\f\v");
@@ -257,6 +257,8 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
   for (size_t k = 0; k < cs.size(); ++k) {
     if (!cs[k].force) continue;
     const std::string where = "constraints[" + std::to_string(k) + "]";
+    if (!constraintDistanceOk(cs[k].maxDistance))
+      throw std::runtime_error(where + ": maxDistance must be a finite positive number of Angstrom a float32 holds");
     if (cs[k].kind == Constraint::Pocket) {
       // A POCKET IS GROUPED PER CONTACT TOKEN, NOT PER ROW, and its first end is the binder CHAIN, whose whole atom
       // range Boltz pairs against each contact token's atoms (featurizerv2.py: binder_chain's atom_idx .. atom_idx +
@@ -320,6 +322,8 @@ inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector
   pocket.assign((size_t)n * n, -1.f);
   for (size_t k = 0; k < cs.size(); ++k) {
     std::string where = "constraints[" + std::to_string(k) + "]";
+    if (!constraintDistanceOk(cs[k].maxDistance))
+      throw std::runtime_error(where + ": maxDistance must be a finite positive number of Angstrom a float32 holds");
     if (cs[k].kind == Constraint::Contact) {
       int i = residue(cs[k].token1, where + " token1"), j = residue(cs[k].token2, where + " token2");
       contact[(size_t)i * n + j] = (float)cs[k].maxDistance;
@@ -351,13 +355,26 @@ inline void checkConstraints(const std::vector<Constraint>& cs, const std::strin
 
 // ---------------------------------------------------------------- the per-pair term as a table (constraints.js)
 struct ContactTable { std::vector<float> index, table; int entries = 0; };
+// Strict weak ordering for float table keys: -0.0f == +0.0f, -Inf < finite < +Inf < NaN (all NaNs equivalent).
+// Prevents std::map strict-weak-ordering UB and silent aliasing of NaN keys to existing finite rows.
+inline int floatTableKeyCmp(float a, float b) {
+  const bool na = std::isnan(a), nb = std::isnan(b);
+  if (na || nb) return na == nb ? 0 : (na ? 1 : -1);
+  return a < b ? -1 : (b < a ? 1 : 0);
+}
+struct Boltz2ContactKeyLess {
+  bool operator()(const std::pair<int, float>& a, const std::pair<int, float>& b) const {
+    return a.first != b.first ? a.first < b.first : floatTableKeyCmp(a.second, b.second) < 0;
+  }
+};
 // boltz2: the WHOLE contact term per (class, distance) - it replaces the unspecified constant. Weights row-major:
 // fourier (1, C) and (C), encoder (3 + 1 + C, C) [in][out] and (C), the two constants (C).
 inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const std::vector<float>& threshold,
                                        const float* fourierW, const float* fourierB, const float* encoderW,
                                        const float* encoderB, const float* unspecified, const float* unselected, int C) {
+  if (C < 0) throw std::runtime_error("boltz2ContactTable: negative channel count");
   ContactTable out;
-  std::map<std::pair<int, float>, int> keys;
+  std::map<std::pair<int, float>, int, Boltz2ContactKeyLess> keys;
   std::vector<std::pair<int, float>> rows;
   const size_t n = classes.size();
   out.index.resize(n);
@@ -370,7 +387,10 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
       while (p < n && clsData[p] == hotZero) ++p;
       if (p == n) break;
     }
-    const int cls = (int)clsData[p];
+    const float rawCls = clsData[p];
+    if (!std::isfinite(rawCls) || rawCls < -2147483648.0f || rawCls >= 2147483648.0f)
+      throw std::runtime_error("boltz2ContactTable: contact class outside representable int range");
+    const int cls = (int)rawCls;
     int at;
     if (cls == CC_UNSPECIFIED || cls == CC_UNSELECTED) {
       at = hot[cls];
@@ -380,6 +400,8 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
         if (at == 0) hotZero = (float)cls;
       }
     } else {
+      if (cls >= 2 && p >= threshold.size())
+        throw std::runtime_error("boltz2ContactTable: threshold length shorter than classes");
       auto key = std::make_pair(cls, cls >= 2 ? threshold[p] : 0.f);
       auto [it, ins] = keys.emplace(key, (int)rows.size());
       if (ins) rows.push_back(key);
@@ -414,9 +436,18 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
   }
   return out;
 }
+struct Chai1RestraintKeyLess {
+  bool operator()(const std::pair<float, float>& a, const std::pair<float, float>& b) const {
+    const int c0 = floatTableKeyCmp(a.first, b.first);
+    return c0 != 0 ? c0 < 0 : floatTableKeyCmp(a.second, b.second) < 0;
+  }
+};
 // chai-1: the restraint columns minus their no-restraint value, through chai1_restraint_trunk (14, C); row 0 zero
 inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const std::vector<float>& pocket,
                                         const float* weights, int C) {
+  if (C < 0) throw std::runtime_error("chai1RestraintTable: negative channel count");
+  if (pocket.size() != contact.size())
+    throw std::runtime_error("chai1RestraintTable: contact and pocket length mismatch");
   ContactTable out;
   auto rbf = [](double d, double lo, double hi, double* f) {
     for (int k = 0; k < 7; ++k) f[k] = 0;
@@ -428,7 +459,7 @@ inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const
     }
     f[6] = -1;
   };
-  std::map<std::pair<float, float>, int> keys;
+  std::map<std::pair<float, float>, int, Chai1RestraintKeyLess> keys;
   std::vector<std::pair<float, float>> rows{{-1.f, -1.f}};
   const size_t n = contact.size();
   out.index.resize(n);
