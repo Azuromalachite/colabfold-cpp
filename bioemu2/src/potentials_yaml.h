@@ -46,7 +46,21 @@ inline bool yamlIsNan(const std::string& t) {
   return t == ".nan" || t == ".NaN" || t == ".NAN";
 }
 inline size_t yamlFindColon(const std::string& s) {
-  for (size_t i = 0; i < s.size(); ++i)
+  size_t i = 0;
+  if (!s.empty() && (s[0] == '"' || s[0] == '\'')) {
+    const char q = s[0];
+    ++i;
+    while (i < s.size()) {
+      if (q == '"' && s[i] == '\\') { i += 2; continue; }
+      if (s[i] == q) {
+        if (q == '\'' && i + 1 < s.size() && s[i + 1] == '\'') { i += 2; continue; }
+        ++i;
+        break;
+      }
+      ++i;
+    }
+  }
+  for (; i < s.size(); ++i)
     if (s[i] == ':' && (i + 1 == s.size() || isspace((unsigned char)s[i + 1]))) return i;
   return std::string::npos;
 }

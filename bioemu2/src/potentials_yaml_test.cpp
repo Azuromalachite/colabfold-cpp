@@ -137,6 +137,21 @@ int main() {
     assert(d2.get("a") && d2.get("a")->isString() && d2.get("a")->s == "it's");
   }
 
+  // 4. Quote-aware block keys containing ": ", escapes, and plain keys containing apostrophes.
+  {
+    const auto qk = be2steer::parseSimpleYaml(
+        "\"a: b\": 1\n"
+        "'c: d': 2\n"
+        "'it''s: ok': 3\n"
+        "\"q\\\" : r\": 4\n"
+        "C1': 5\n");
+    assert(qk.get("a: b") && qk.get("a: b")->n == 1.0);
+    assert(qk.get("c: d") && qk.get("c: d")->n == 2.0);
+    assert(qk.get("it's: ok") && qk.get("it's: ok")->n == 3.0);
+    assert(qk.get("q\" : r") && qk.get("q\" : r")->n == 4.0);
+    assert(qk.get("C1'") && qk.get("C1'")->n == 5.0);
+  }
+
   std::cout << "BioEmu2 potentials YAML and schedule tests passed\n";
   return 0;
 }
