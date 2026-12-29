@@ -69,6 +69,35 @@ int main() {
     if (!threw) { std::cerr << "FAIL: mixed single-item + loop _chem_comp_atom did not throw\n"; return 1; }
   }
 
+  // 3. Strict CIF mixing a single-valued _atom_site item with a multi-row loop must throw cleanly instead of OOB.
+  {
+    char p3[] = "/tmp/mixed-atom-site-XXXXXX.cif";
+    int fd3 = mkstemps(p3, 4); assert(fd3 >= 0); close(fd3);
+    std::ofstream(p3)
+        << "data_mixed_as\n"
+        << "_atom_site.extra_col single_val\n"
+        << "loop_\n_entity_poly.entity_id\n_entity_poly.type\n1 polypeptide(L)\n"
+        << "loop_\n_struct_asym.id\n_struct_asym.entity_id\nA 1\n"
+        << "loop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n"
+        << "1 1 ALA\n1 2 GLY\n"
+        << "loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+        << "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+        << "_atom_site.label_entity_id\n_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n"
+        << "_atom_site.Cartn_z\n_atom_site.auth_seq_id\n_atom_site.auth_asym_id\n"
+        << "_atom_site.pdbx_PDB_model_num\n_atom_site.mask_coordinate_1_atom\n"
+        << "ATOM 1 N N . ALA A 1 1 0.0 0.0 0.0 1 A 1 1\n"
+        << "ATOM 2 C CA . ALA A 1 1 1.4 0.0 0.0 1 A 1 1\n"
+        << "ATOM 3 C C . ALA A 1 1 2.4 1.0 0.0 1 A 1 1\n"
+        << "ATOM 4 N N . GLY A 1 2 3.8 1.0 0.0 2 A 1 1\n"
+        << "ATOM 5 C CA . GLY A 1 2 5.2 1.0 0.0 2 A 1 1\n"
+        << "ATOM 6 C C . GLY A 1 2 6.2 2.0 0.0 2 A 1 1\n";
+    bool threw = false;
+    try { (void)lf::input::prepare(p3, Args({"unused", "--model=af2_ptm"})); }
+    catch (const std::runtime_error&) { threw = true; }
+    std::remove(p3);
+    if (!threw) { std::cerr << "FAIL: mixed single-item + loop _atom_site did not throw\n"; return 1; }
+  }
+
   std::cout << "Annotated CIF coordinate template without B_iso_or_equiv/occupancy test passed\n";
   return 0;
 }

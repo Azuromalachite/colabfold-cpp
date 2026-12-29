@@ -909,8 +909,11 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
           if (name == "OXT") continue;
           const size_t sourceRow = atoms.selected[atom];
           for (const auto& [col, vals] : block.at("atom_site"))
-            if (col.rfind("condition_", 0) && col.rfind("mask_", 0) && col.rfind("annotation_", 0))
+            if (col.rfind("condition_", 0) && col.rfind("mask_", 0) && col.rfind("annotation_", 0)) {
+              if (sourceRow >= vals.size())
+                throw std::runtime_error("atom_site." + col + " has fewer rows than atom_site");
               templ["atom_site"][col].push_back(vals[sourceRow]);
+            }
           auto& sites = templ["atom_site"];
           const size_t row = emitted++;
           auto set = [&](const std::string& key, const std::string& v) { sites[key].resize(row+1, "?"); sites[key][row] = v; };
