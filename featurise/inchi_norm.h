@@ -531,6 +531,36 @@ struct N {
 // ===== p1-input.js: util.c element accessors, inp_ATOM helpers, ExtractOneStructure
 
 static int elNumberInInternalRefTable(const std::string& elname) {
+  static const auto lut = []() {
+    std::array<std::array<int8_t, 27>, 26> t{};
+    for (auto& row : t) row.fill((int8_t)-1);
+    for (int i = 0; i < nElDataLen; ++i) {
+      const char* s = kElTable[i].sym;
+      const unsigned c0 = (unsigned char)s[0];
+      if (c0 < 'A' || c0 > 'Z') continue;
+      if (s[1] == '\0') {
+        t[c0 - 'A'][0] = (int8_t)i;
+      } else if (s[2] == '\0' && (unsigned char)s[1] >= 'a' && (unsigned char)s[1] <= 'z') {
+        t[c0 - 'A'][(unsigned char)s[1] - 'a' + 1] = (int8_t)i;
+      }
+    }
+    return t;
+  }();
+  const size_t sz = elname.size();
+  if (sz == 1) {
+    const unsigned c0 = (unsigned char)elname[0];
+    if (c0 >= 'A' && c0 <= 'Z') {
+      const int idx = lut[c0 - 'A'][0];
+      return idx >= 0 ? idx : ERR_ELEM;
+    }
+  } else if (sz == 2) {
+    const unsigned c0 = (unsigned char)elname[0];
+    const unsigned c1 = (unsigned char)elname[1];
+    if (c0 >= 'A' && c0 <= 'Z' && c1 >= 'a' && c1 <= 'z') {
+      const int idx = lut[c0 - 'A'][c1 - 'a' + 1];
+      return idx >= 0 ? idx : ERR_ELEM;
+    }
+  }
   for (int i = 0; i < nElDataLen; i += 1) if (kElTable[i].sym == elname) return i;
   return ERR_ELEM;
 }
@@ -795,14 +825,22 @@ static int isotopicMassOf(const NormInputAtom& atom) {
 static Atoms extractStructure(const NormInputMol& mol) {
   int n = (int)mol.atoms.size();
   Atoms at(n);
-  std::vector<int> off(n + 1, 0);
+  int offBuf[129], curBuf[128], flatNBuf[256], flatBBuf[256];
+  std::vector<int> offVec, curVec, flatNVec, flatBVec;
+  int* off = offBuf;
+  int* cur = curBuf;
+  if (n + 1 > 129) { offVec.resize((size_t)n + 1); curVec.resize((size_t)n); off = offVec.data(); cur = curVec.data(); }
+  std::fill_n(off, n + 1, 0);
   for (const auto& b : mol.bonds) {
     int lo = std::min(b.a, b.b);
     if (lo >= 0 && lo < n) ++off[lo + 1];
   }
   for (int i = 1; i <= n; ++i) off[i] += off[i - 1];
   const int m = off[n];
-  std::vector<int> flatN(m), flatB(m), cur(off.begin(), off.begin() + n);
+  int* flatN = flatNBuf;
+  int* flatB = flatBBuf;
+  if (m > 256) { flatNVec.resize((size_t)m); flatBVec.resize((size_t)m); flatN = flatNVec.data(); flatB = flatBVec.data(); }
+  std::copy_n(off, n, cur);
   for (const auto& b : mol.bonds) {
     int lo = std::min(b.a, b.b), hi = std::max(b.a, b.b);
     if (lo < 0 || lo >= n) fail("inchi-norm: bad bond");
@@ -1748,7 +1786,14 @@ static int bMayDisconnectMetals(const Atoms& at, int numAt) {
 
 /** MarkDisconnectedComponents( , 0): at[].component and the atom count per component */
 static MarkedComponents markDisconnectedComponents(Atoms& at, int numAt) {
-  std::vector<int> nNewCompNumber(numAt, 0), nPrevAtom(numAt, 0), iNeigh(numAt, 0);
+  int stkBuf[3 * 128];
+  std::vector<int> stkVec;
+  int* base = stkBuf;
+  if (numAt > 128) { stkVec.resize((size_t)numAt * 3u); base = stkVec.data(); }
+  std::fill_n(base, (size_t)numAt * 3u, 0);
+  int* nNewCompNumber = base;
+  int* nPrevAtom = base + numAt;
+  int* iNeigh = base + 2 * numAt;
   int numComponents = 0;
   for (int j = 0; j < numAt; j += 1) {
     if (!nNewCompNumber[j]) {
@@ -1774,8 +1819,15 @@ static MarkedComponents markDisconnectedComponents(Atoms& at, int numAt) {
       } while (curNeqFst);
     }
   }
-  std::vector<std::array<int, 3>> componentNbr;
-  for (int i = 0; i < numComponents; i += 1) componentNbr.push_back({0, i, 0});
+  if (numComponents == 1) {
+    for (int j = 0; j < numAt; j += 1) at[j].component = 1;
+    MarkedComponents r;
+    r.numComponents = 1;
+    r.nCurAtLen.assign(1, numAt);
+    return r;
+  }
+  std::vector<std::array<int, 3>> componentNbr(numComponents);
+  for (int i = 0; i < numComponents; i += 1) componentNbr[i] = {0, i, 0};
   for (int j = 0; j < numAt; j += 1) componentNbr[nNewCompNumber[j] - 1][0] += 1;
   // qsort with cmp_components: size descending, then the first index; a total order
   std::vector<std::array<int, 3>> sorted = componentNbr;
@@ -1793,7 +1845,7 @@ static MarkedComponents markDisconnectedComponents(Atoms& at, int numAt) {
   }
   MarkedComponents r;
   r.numComponents = numComponents;
-  r.nCurAtLen = nCurAtLen;
+  r.nCurAtLen = std::move(nCurAtLen);
   return r;
 }
 
@@ -1801,7 +1853,11 @@ static MarkedComponents markDisconnectedComponents(Atoms& at, int numAt) {
 static Atoms extractConnectedComponent(const Atoms& at, int numAt, int componentNumber) {
   int cnt = 0;
   for (int i = 0; i < numAt; i += 1) if (at[i].component == componentNumber) ++cnt;
-  std::vector<int> number(numAt, 0);
+  int numBuf[128];
+  std::vector<int> numVec;
+  int* number = numBuf;
+  if (numAt > 128) { numVec.resize((size_t)numAt); number = numVec.data(); }
+  std::fill_n(number, numAt, 0);
   Atoms out;
   out.reserve(cnt);
   for (int i = 0; i < numAt; i += 1) {
@@ -2218,8 +2274,16 @@ static void addDTtoNumH(int numAtoms, Atoms& at) {
 
 /** MarkRingSystemsInp: blocks, cut vertices and ring systems (two DFS passes) */
 static int markRingSystemsInp(Atoms& at, int numAtoms, int start) {
-  std::vector<int> nStackAtom(numAtoms, 0), nRingStack(numAtoms, 0), nDfsNumber(numAtoms, 0),
-    nLowNumber(numAtoms, 0), cNeighNumb(numAtoms, 0);
+  int stkBuf[5 * 128];
+  std::vector<int> stkVec;
+  int* base = stkBuf;
+  if (numAtoms > 128) { stkVec.resize((size_t)numAtoms * 5u); base = stkVec.data(); }
+  std::fill_n(base, (size_t)numAtoms * 5u, 0);
+  int* nStackAtom = base;
+  int* nRingStack = base + numAtoms;
+  int* nDfsNumber = base + 2 * numAtoms;
+  int* nLowNumber = base + 3 * numAtoms;
+  int* cNeighNumb = base + 4 * numAtoms;
   int nNumRingSystems = 0;
   int u = start;
   int nDfs = 0;
@@ -2272,8 +2336,8 @@ static int markRingSystemsInp(Atoms& at, int numAtoms, int start) {
   nDfs = 0;
   nTopStackAtom = -1;
   nTopRingStack = -1;
-  std::fill(nDfsNumber.begin(), nDfsNumber.end(), 0);
-  std::fill(cNeighNumb.begin(), cNeighNumb.end(), 0);
+  std::fill_n(nDfsNumber, numAtoms, 0);
+  std::fill_n(cNeighNumb, numAtoms, 0);
   nLowNumber[u] = nDfsNumber[u] = ++nDfs;
   nStackAtom[++nTopStackAtom] = u;
   nRingStack[++nTopRingStack] = u;
@@ -2347,8 +2411,9 @@ static void storeGrow(std::vector<T>& a, int i, const T& x) {
   a[i] = x;
 }
 
-/** AllocateAndInitBnStruct */
-static BnStruct allocateAndInitBnStruct(Atoms& at, int numAtoms, int nMaxAddAtoms, int nMaxAddEdges, int maxAltp) {
+/** initBnStructInto: reuses existing vector storage when called from markAltBondsAndTautGroups. */
+static void initBnStructInto(BnStruct& bns, int& dirtyVerts, int& dirtyEdges, int& dirtyIedges,
+                             Atoms& at, int numAtoms, int nMaxAddAtoms, int nMaxAddEdges, int maxAltp) {
   int numBonds = 0;
   int numRad = 0;
   nMaxAddEdges += 1;  // BNS_RAD_SEARCH
@@ -2364,7 +2429,6 @@ static BnStruct allocateAndInitBnStruct(Atoms& at, int numAtoms, int nMaxAddAtom
   if (numRad) { maxVertices *= 2; maxEdges *= 2; }
   const int maxIedges = 2 * maxEdges;
   const int lenAltPath = maxVertices + 5 + 1;
-  BnStruct bns;
   BnStruct* pBNS = &bns;
   pBNS->num_atoms = numAtoms; pBNS->num_added_atoms = 0; pBNS->nMaxAddAtoms = nMaxAddAtoms;
   pBNS->num_c_groups = 0; pBNS->num_t_groups = 0;
@@ -2374,17 +2438,24 @@ static BnStruct allocateAndInitBnStruct(Atoms& at, int numAtoms, int nMaxAddAtom
   pBNS->max_iedges = maxIedges;
   pBNS->tot_st_cap = 0; pBNS->tot_st_flow = 0; pBNS->len_alt_path = lenAltPath; pBNS->bNotASimplePath = 0;
   pBNS->bChangeFlow = 0;
-  pBNS->iedgeArr.assign(maxIedges, 0);
   pBNS->alt_path = nullptr; pBNS->max_altp = 0; pBNS->num_altp = 0;
   pBNS->pbTautFlags = nullptr; pBNS->pbTautFlagsDone = nullptr;
   pBNS->type_TACN = 0; pBNS->type_T = 0; pBNS->type_CN = 0; pBNS->edge_forbidden_mask = 0;
-  pBNS->vert.assign(maxVertices, BnsVertex{});
-  pBNS->edge.assign(maxEdges, BnsEdge{});
-  int numAltp = 0;
+  if ((int)pBNS->iedgeArr.size() < maxIedges) pBNS->iedgeArr.resize(maxIedges, 0);
+  else if (dirtyIedges > 0) std::fill_n(pBNS->iedgeArr.data(), std::min(dirtyIedges, (int)pBNS->iedgeArr.size()), 0);
+  if ((int)pBNS->vert.size() < maxVertices) pBNS->vert.resize(maxVertices);
+  else if (dirtyVerts > 0) std::fill_n(pBNS->vert.data(), std::min(dirtyVerts, (int)pBNS->vert.size()), BnsVertex{});
+  if ((int)pBNS->edge.size() < maxEdges) pBNS->edge.resize(maxEdges);
+  else if (dirtyEdges > 0) std::fill_n(pBNS->edge.data(), std::min(dirtyEdges, (int)pBNS->edge.size()), BnsEdge{});
   const int targetAltp = std::min(maxAltp, BN_MAX_ALTP);
-  pBNS->altp.reserve(targetAltp > 0 ? targetAltp : 0);
-  for (; numAltp < targetAltp; numAltp += 1) pBNS->altp.push_back(newAltPath(lenAltPath));
-  pBNS->max_altp = numAltp;
+  if ((int)pBNS->altp.size() < targetAltp) pBNS->altp.resize(targetAltp > 0 ? targetAltp : 0);
+  for (int i = 0; i < targetAltp; i += 1) {
+    AltPath& ap = pBNS->altp[i];
+    ap.maxLen = lenAltPath;
+    ap.delta = 0; ap.overflow = 0; ap.pathLen = 0;
+    ap.start = ap.end = NO_VERTEX;
+  }
+  pBNS->max_altp = targetAltp;
   // vertices: their iedge windows
   pBNS->vert[0].iedge = 0;
   for (int i = 0; i < numAtoms; i += 1) {
@@ -2439,6 +2510,7 @@ static BnStruct allocateAndInitBnStruct(Atoms& at, int numAtoms, int nMaxAddAtom
     vert.num_adj_edges = j;
     vert.st_edge.cap = vert.st_edge.cap0 = MAX_AT_FLOW(at[i]);
     vert.st_edge.flow = vert.st_edge.flow0 = stFlow;
+    vert.st_edge.pass = 0;
     vert.type = BNS_VERT_TYPE_ATOM;
     totStCap += vert.st_edge.cap;
     totStFlow += vert.st_edge.flow;
@@ -2447,28 +2519,56 @@ static BnStruct allocateAndInitBnStruct(Atoms& at, int numAtoms, int nMaxAddAtom
   pBNS->num_added_edges = 0;
   pBNS->tot_st_cap = totStCap;
   pBNS->tot_st_flow = totStFlow;
+  dirtyVerts = numAtoms + 1;
+  dirtyEdges = nEdges;
+  dirtyIedges = pBNS->vert[numAtoms].iedge;
+}
+
+/** AllocateAndInitBnStruct */
+static BnStruct allocateAndInitBnStruct(Atoms& at, int numAtoms, int nMaxAddAtoms, int nMaxAddEdges, int maxAltp) {
+  BnStruct bns;
+  int dv = 0, de = 0, di = 0;
+  initBnStructInto(bns, dv, de, di, at, numAtoms, nMaxAddAtoms, nMaxAddEdges, maxAltp);
   return bns;
+}
+
+/** initBnDataInto: reuses existing BnData storage. */
+static void initBnDataInto(BnData& bd, int& dirtyV, int maxNumVertices) {
+  maxNumVertices = 2 * maxNumVertices + 2;
+  int maxLenPuPv = maxNumVertices / 2 + 1;
+  maxLenPuPv += maxLenPuPv % 2;
+  if ((int)bd.BasePtr.size() < maxNumVertices) {
+    bd.BasePtr.assign(maxNumVertices, NO_VERTEX);
+    bd.SwitchEdge.assign(maxNumVertices, std::array<int, 2>{NO_VERTEX, 0});
+    bd.Tree.assign(maxNumVertices, TREE_NOT_IN_M);
+    bd.ScanQ.assign(maxNumVertices, 0);
+  } else if (dirtyV > 0) {
+    const int clr = std::min(dirtyV, (int)bd.BasePtr.size());
+    std::fill_n(bd.BasePtr.data(), clr, NO_VERTEX);
+    for (int i = 0; i < clr; ++i) bd.SwitchEdge[i][0] = NO_VERTEX;
+    std::fill_n(bd.Tree.data(), clr, TREE_NOT_IN_M);
+  }
+  if ((int)bd.Pu.size() < maxLenPuPv) {
+    bd.Pu.assign(maxLenPuPv, 0);
+    bd.Pv.assign(maxLenPuPv, 0);
+    bd.RadEndpoints.assign(maxLenPuPv, 0);
+    bd.RadEdges.assign(maxLenPuPv, 0);
+  }
+  bd.QSize = -1;
+  bd.max_num_vertices = maxNumVertices;
+  bd.max_len_Pu_Pv = maxLenPuPv;
+  bd.nNumRadEndpoints = 0;
+  bd.nNumRadEdges = 0;
+  bd.nNumRadicals = 0;
+  bd.bRadSrchMode = 0;
+  dirtyV = 0;
 }
 
 /** AllocateAndInitBnData */
 static BnData allocateAndInitBnData(int maxNumVertices) {
-  maxNumVertices = 2 * maxNumVertices + 2;
-  int maxLenPuPv = maxNumVertices / 2 + 1;
-  maxLenPuPv += maxLenPuPv % 2;
   BnData pBD;
-  pBD.BasePtr.assign(maxNumVertices, NO_VERTEX);
-  pBD.SwitchEdge.assign(maxNumVertices, std::array<int, 2>{NO_VERTEX, 0});
-  pBD.Tree.assign(maxNumVertices, TREE_NOT_IN_M);
-  pBD.ScanQ.assign(maxNumVertices, 0);
-  pBD.QSize = -1;
-  pBD.Pu.assign(maxLenPuPv, 0);
-  pBD.Pv.assign(maxLenPuPv, 0);
-  pBD.max_num_vertices = maxNumVertices;
-  pBD.max_len_Pu_Pv = maxLenPuPv;
-  pBD.RadEndpoints.assign(maxLenPuPv, 0);
-  pBD.nNumRadEndpoints = 0;
-  pBD.RadEdges.assign(maxLenPuPv, 0);
-  pBD.nNumRadEdges = 0; pBD.nNumRadicals = 0; pBD.bRadSrchMode = 0;
+  int dv = 0;
+  initBnDataInto(pBD, dv, maxNumVertices);
   return pBD;
 }
 
@@ -2844,17 +2944,24 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
 
   // (the search ends when `done` is set, not when the answer is nonzero: a path that uses an edge of capacity 1 twice has
   // capacity 0, and the search still ends there)
+  auto fastFindBase = [&](int x) noexcept -> int {
+    const int p = basePtr[x];
+    if (p == NO_VERTEX) return NO_VERTEX;
+    if (p == BLOSSOM_BASE) return x;
+    return findBase(x, BasePtr);
+  };
+  int qSize = pBD->QSize = 0;
   bool done = false;
-  auto processEdge = [&](int u, int& bU, int v, int iuv, int& n) -> int {
-    if (swPtr[u][0] == v && get2ndEdgeVertex(pBNS, swPtr[u]) == u) return 0;
+  auto processEdge = [&](int u, int& bU, int swU0, int swU2, int v, int iuv, int& n) -> int {
+    if (swU0 == v && swU2 == u) return 0;
     if (typeTACN) {
       if (bIgnoreVertexNonTACNAtom(pBNS, u, v)) return 0;
       if (bIgnoreVertexNonTACNGroup(pBNS, u, v, SwitchEdge)) return 0;
     }
-    const int bV = findBase(v, BasePtr);
+    const int bV = fastFindBase(v);
     if (bV == NO_VERTEX) {
-      pBD->QSize += 1;
-      scanQPtr[pBD->QSize] = v;
+      qSize += 1;
+      scanQPtr[qSize] = v;
       mark(v, TREE_IN_1);
       mark(prim(v), TREE_IN_2);
       swPtr[v][0] = u;
@@ -2867,7 +2974,9 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
                && bU != bV
                && !(typeTACN && bIgnoreVertexNonTACNGroup(pBNS, prim(v), u, SwitchEdge))) {
       n += 1;
+      pBD->QSize = qSize;
       const int w = makeBlossom(pBNS, pBD, u, v, iuv, bU, bV);
+      qSize = pBD->QSize;
       if (IS_BNS_ERROR(w)) { done = true; return w; }
       bU = w;
       if (prim(w) == Vertex_t) {
@@ -2884,7 +2993,9 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
 
   do {
     const int u = scanQPtr[k];
-    int bU = findBase(u, BasePtr);
+    int bU = fastFindBase(u);
+    int swU0 = swPtr[u][0];
+    int swU2 = (swU0 >= 0) ? get2ndEdgeVertex(pBNS, swPtr[u]) : NO_VERTEX;
     int n = 0;
     const int iu = u - 2;
     if (iu >= 0) {
@@ -2897,8 +3008,8 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
           const int f = vu.st_edge.flow & EDGE_FLOW_MASK;
           const int rc = !(v & 1) ? f : (vu.st_edge.cap - f);
           if (rc > 0) {
-            const int r = processEdge(u, bU, v, iuv, n);
-            if (done) return r;
+            const int r = processEdge(u, bU, swU0, swU2, v, iuv, n);
+            if (done) { pBD->QSize = qSize; return r; }
           }
         }
         // neigh >= 1: graph edges
@@ -2914,8 +3025,8 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
           if (rc <= 0) continue;
           const int v = (iu ^ (2 * e.neighbor12 + 1)) + 2;
           if (bRadSearchPrelim && (v >> 1) > numAtoms) continue;
-          const int r = processEdge(u, bU, v, iedge, n);
-          if (done) return r;
+          const int r = processEdge(u, bU, swU0, swU2, v, iedge, n);
+          if (done) { pBD->QSize = qSize; return r; }
         }
       }
     } else {
@@ -2931,17 +3042,20 @@ static int bnsSearch(BnStruct* pBNS, BnData* pBD, int bChangeFlow) {
         const int rc = uBit ? f : (se.cap - f);
         if (rc <= 0) continue;
         const int iuv = -(v + 1);
-        const int r = processEdge(u, bU, v, iuv, n);
-        if (done) return r;
+        const int r = processEdge(u, bU, swU0, swU2, v, iuv, n);
+        if (done) { pBD->QSize = qSize; return r; }
       }
     }
     if (bRadSearch && !n) {
       // the search stopped at u
+      pBD->QSize = qSize;
       n = registerRadEndpoint(pBNS, pBD, u);
+      qSize = pBD->QSize;
       if (IS_BNS_ERROR(n)) return n;
     }
     k += 1;
-  } while (k <= pBD->QSize);
+  } while (k <= qSize);
+  pBD->QSize = qSize;
   return 0;
 }
 
@@ -3327,21 +3441,27 @@ static int bnsAdjustFlowBondsRad(BnStruct* pBNS, BnData* pBD, Atoms& at, int num
 
 /** nMinFlow2Check */
 static int nMinFlow2Check(BnStruct* pBNS, int iedge) {
-  const BnsEdge& e = pBNS->edge[iedge];
-  const int v1 = e.neighbor1;
-  const int v2 = v1 ^ e.neighbor12;
+  const BnsEdge* edges = pBNS->edge.data();
+  const BnsEdge& e = edges[iedge];
   const int f12 = e.flow & EDGE_FLOW_MASK;
   if (f12 > 0) {
+    const int* iedges = pBNS->iedgeArr.data();
+    const BnsVertex& vv1 = pBNS->vert[e.neighbor1];
+    const BnsVertex& vv2 = pBNS->vert[e.neighbor1 ^ e.neighbor12];
+    const int* ie1 = iedges + vv1.iedge;
+    const int n1 = vv1.num_adj_edges;
+    const int* ie2 = iedges + vv2.iedge;
+    const int n2 = vv2.num_adj_edges;
     int rescap1 = 0, rescap2 = 0;
-    for (int i = 0; i < pBNS->vert[v1].num_adj_edges; i += 1) {
-      const int ie = IE(pBNS, v1, i);
+    for (int i = 0; i < n1; i += 1) {
+      const int ie = ie1[i];
       if (ie == iedge) continue;
-      rescap1 += (pBNS->edge[ie].cap & EDGE_FLOW_MASK) - (pBNS->edge[ie].flow & EDGE_FLOW_MASK);
+      rescap1 += (edges[ie].cap & EDGE_FLOW_MASK) - (edges[ie].flow & EDGE_FLOW_MASK);
     }
-    for (int i = 0; i < pBNS->vert[v2].num_adj_edges; i += 1) {
-      const int ie = IE(pBNS, v2, i);
+    for (int i = 0; i < n2; i += 1) {
+      const int ie = ie2[i];
       if (ie == iedge) continue;
-      rescap2 += (pBNS->edge[ie].cap & EDGE_FLOW_MASK) - (pBNS->edge[ie].flow & EDGE_FLOW_MASK);
+      rescap2 += (edges[ie].cap & EDGE_FLOW_MASK) - (edges[ie].flow & EDGE_FLOW_MASK);
     }
     int rescap12 = std::min(rescap1, rescap2);
     rescap12 = std::min(rescap12, f12);
@@ -4969,10 +5089,8 @@ static int restoreRadicalsOnly(BnStruct* pBNS, BnData* pBD, Atoms* at) {
 /** bExistsAltPath */
 static int bExistsAltPath(BnStruct* pBNS, BnData* pBD, AATG* pAATG, Atoms& at, int numAtoms, int nVertDoubleBond,
                           int nVertSingleBond, int pathType) {
-  Apc apc = newApc();
   int ret = 0, retVal = 0, bError = 0, bSuccess = 0, bChangeFlow = 0, nDelta = 0, bDoMarkChangedBonds = 1;
   int type;
-  std::vector<Fcd> fcd(4 * BNS_MAX_NUM_FLOW_CHANGES + 1);
   Eif eif = newEif();
   switch (pathType) {
     case ALT_PATH_MODE_TAUTOM:
@@ -5019,6 +5137,18 @@ static int bExistsAltPath(BnStruct* pBNS, BnData* pBD, AATG* pAATG, Atoms& at, i
       bChangeFlow = BNS_EF_CHNG_RSTR;
       break;
   }
+  thread_local Apc apc;
+  {
+    auto caps = std::move(apc.nOldCapsVert);
+    apc = Apc{};
+    if ((int)caps[0].size() < MAXVAL + 1) caps[0].assign(MAXVAL + 1, 0);
+    else std::fill_n(caps[0].data(), caps[0].size(), 0);
+    if ((int)caps[1].size() < MAXVAL + 1) caps[1].assign(MAXVAL + 1, 0);
+    else std::fill_n(caps[1].data(), caps[1].size(), 0);
+    apc.nOldCapsVert = std::move(caps);
+  }
+  thread_local std::vector<Fcd> fcd(4 * BNS_MAX_NUM_FLOW_CHANGES + 1);
+  if (fcd.size() < 4 * BNS_MAX_NUM_FLOW_CHANGES + 1) fcd.resize(4 * BNS_MAX_NUM_FLOW_CHANGES + 1);
   ret = setRadEndpoints2(pBNS, pBD, RAD_SRCH_NORM);
   if (IS_BNS_ERROR(ret)) return ret;
   int nd = 0;
@@ -5467,8 +5597,10 @@ static int dfsFindTautInARing(TautRingCtx& ctx, int nStartAtom, int nStartAtomNe
 /** MarkTautomerGroups (no PT_xx, keto-enol or 1,5 rules: the standard flags leave them off) */
 static int markTautomerGroups(Atoms& at, int numAtoms, TGroupInfo* tgi, CGroupInfo* cgi, BnStruct* pBNS, BnData* pBD) {
   int numChanges = 0, totChanges = 0, nErr = 0;
-  std::vector<EndPoint> EndPoint_(MAXVAL);
-  std::vector<BondPos> BondPos_(MAXVAL);
+  thread_local std::vector<EndPoint> EndPoint_(MAXVAL);
+  thread_local std::vector<BondPos> BondPos_(MAXVAL);
+  if ((int)EndPoint_.size() < MAXVAL) EndPoint_.resize(MAXVAL);
+  if ((int)BondPos_.size() < MAXVAL) BondPos_.resize(MAXVAL);
   Eif eif1 = newEif(), eif2 = newEif();
   if (!tgi || !(tgi->bTautFlags & TG_FLAG_TEST_TAUT__ATOMS)) return 0;
   if (tgi->bTautFlags & (TG_FLAG_PT_22_00 | TG_FLAG_PT_16_00 | TG_FLAG_PT_06_00 | TG_FLAG_PT_39_00
@@ -7323,14 +7455,17 @@ static int makeIsotopicHGroup(Atoms& at, int numAtoms, SGroupInfo* sgi, TGroupIn
 static int markAltBondsAndTautGroups(Atoms& at, int numAtoms, TGroupInfo* tgi) {
   int bError = 0, nChanges = 0, ret;
   int bChangeFlow = BNS_EF_CHNG_RSTR | BNS_EF_ALTR_BONDS;
-  std::vector<Fcd> fcd = newFcdArray();
+  thread_local std::vector<Fcd> fcd(BNS_MAX_NUM_FLOW_CHANGES + 1);
+  if (fcd.size() < BNS_MAX_NUM_FLOW_CHANGES + 1) fcd.resize(BNS_MAX_NUM_FLOW_CHANGES + 1);
   CGroupInfo cgiObj;
   SGroupInfo sgiObj;
   CGroupInfo* cgi = &cgiObj;
   SGroupInfo* sgi = &sgiObj;
   int* pbTautFlags = &tgi->bTautFlags;
   int* pbTautFlagsDone = &tgi->bTautFlagsDone;
-  std::vector<int> nAtTypeTotals(ATTOT_ARRAY_LEN, 0);
+  thread_local std::vector<int> nAtTypeTotals(ATTOT_ARRAY_LEN, 0);
+  if ((int)nAtTypeTotals.size() < ATTOT_ARRAY_LEN) nAtTypeTotals.assign(ATTOT_ARRAY_LEN, 0);
+  else std::fill_n(nAtTypeTotals.data(), ATTOT_ARRAY_LEN, 0);
   AATG aatg;
   AATG* pAATG = &aatg;
   for (int i = 0; i < numAtoms; i += 1) {
@@ -7355,10 +7490,57 @@ static int markAltBondsAndTautGroups(Atoms& at, int numAtoms, TGroupInfo* tgi) {
   tgi->tni = Tni{};
   tgi->tni.nNumRemovedExplicitH = numRemovedExplicitH;
 
-  BnStruct bns = allocateAndInitBnStruct(at, numAtoms, BNS_ADD_ATOMS, BNS_ADD_EDGES, BN_MAX_ALTP);
-  BnStruct* pBNS = &bns;
-  BnData bd = allocateAndInitBnData(pBNS->max_vertices);
-  BnData* pBD = &bd;
+  // Bounded thread-local BNS scratch pool (avoids ~15 heap allocs + full-capacity memset per molecule).
+  struct BnsPool {
+    BnStruct bns;
+    BnData bd;
+    int dirtyVerts = 0, dirtyEdges = 0, dirtyIedges = 0, dirtyDataV = 0;
+  };
+  thread_local BnsPool pool;
+  BnStruct localBns;
+  BnData localBd;
+  const bool usePool = (numAtoms <= 512);
+  BnStruct* pBNS = usePool ? &pool.bns : &localBns;
+  BnData* pBD = usePool ? &pool.bd : &localBd;
+  int dummyDv = 0, dummyDe = 0, dummyDi = 0, dummyBdDv = 0;
+  initBnStructInto(*pBNS,
+                   usePool ? pool.dirtyVerts : dummyDv,
+                   usePool ? pool.dirtyEdges : dummyDe,
+                   usePool ? pool.dirtyIedges : dummyDi,
+                   at, numAtoms, BNS_ADD_ATOMS, BNS_ADD_EDGES, BN_MAX_ALTP);
+  initBnDataInto(*pBD, usePool ? pool.dirtyDataV : dummyBdDv, pBNS->max_vertices);
+  struct PoolGuard {
+    BnsPool& p;
+    bool active;
+    ~PoolGuard() noexcept {
+      if (!active) return;
+      // Clear only the range touched by this molecule so subsequent smaller molecules stay O(actual size).
+      const int clrV = std::min(p.bns.num_vertices + 1, (int)p.bns.vert.size());
+      const int clrE = std::min(p.bns.num_edges + 1, (int)p.bns.edge.size());
+      int maxIe = 0;
+      for (int i = 0; i < p.bns.num_vertices && i < (int)p.bns.vert.size(); ++i) {
+        const int end = p.bns.vert[i].iedge + p.bns.vert[i].max_adj_edges;
+        if (end > maxIe) maxIe = end;
+      }
+      const int clrI = std::min(maxIe, (int)p.bns.iedgeArr.size());
+      if (clrV > 0) std::fill_n(p.bns.vert.data(), clrV, BnsVertex{});
+      if (clrE > 0) std::fill_n(p.bns.edge.data(), clrE, BnsEdge{});
+      if (clrI > 0) std::fill_n(p.bns.iedgeArr.data(), clrI, 0);
+      const int clrD = std::min(p.bd.max_num_vertices, (int)p.bd.BasePtr.size());
+      if (clrD > 0) {
+        std::fill_n(p.bd.BasePtr.data(), clrD, NO_VERTEX);
+        for (int i = 0; i < clrD; ++i) p.bd.SwitchEdge[i][0] = NO_VERTEX;
+        std::fill_n(p.bd.Tree.data(), clrD, TREE_NOT_IN_M);
+      }
+      p.dirtyVerts = 0;
+      p.dirtyEdges = 0;
+      p.dirtyIedges = 0;
+      p.dirtyDataV = 0;
+      p.bns.alt_path = nullptr;
+      p.bns.pbTautFlags = nullptr;
+      p.bns.pbTautFlagsDone = nullptr;
+    }
+  } poolGuard{pool, usePool};
   pBNS->pbTautFlags = pbTautFlags;
   pBNS->pbTautFlagsDone = pbTautFlagsDone;
   setForbiddenEdges(pBNS, at, numAtoms, BNS_EDGE_FORBIDDEN_MASK);

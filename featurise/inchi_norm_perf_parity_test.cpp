@@ -72,6 +72,37 @@ int main() {
     try { (void)inchiNormalize(bad); }
     catch (const std::runtime_error&) { threw = true; }
     check(threw, "unknown element Z=999 must throw");
+
+    // >128-atom chain exercising stack-to-heap spill in extractStructure, markRingSystemsInp,
+    // markDisconnectedComponents, and extractConnectedComponent.
+    NormInputMol bigChain;
+    const int nBig = 150;
+    for (int i = 0; i < nBig; ++i) {
+      bigChain.atoms.push_back(NormInputAtom{i == 0 ? 8 : (i == 1 ? 8 : 6), "", i == 0 ? -1 : 0, 0, std::nullopt, -1, 0});
+    }
+    bigChain.bonds.push_back(NormInputBond{0, 2, 1});
+    bigChain.bonds.push_back(NormInputBond{1, 2, 2});
+    for (int i = 2; i + 1 < nBig; ++i) bigChain.bonds.push_back(NormInputBond{i, i + 1, 1});
+    auto rBig = inchiNormalize(bigChain);
+    check(rBig.components.size() == 1 && rBig.components[0].comp.atoms.size() == (size_t)nBig &&
+              rBig.components[0].comp.tgroups.size() == 1,
+          ">128-atom carboxylate must produce 1 component and 1 t-group");
+
+    // Two-character element LUT checks (Li, Na, Mg, Cl, Br, Fe, Se, Te, Pt, Au, Zy/unknown)
+    for (int z : {3, 11, 12, 17, 35, 26, 34, 52, 78, 79}) {
+      NormInputMol single;
+      single.atoms.push_back(NormInputAtom{z, "", 0, 0, std::nullopt, 0, 0});
+      auto rs = inchiNormalize(single);
+      check(rs.components.size() == 1 && rs.components[0].comp.atoms[0].z == z, "2-char element lookup parity");
+    }
+    // >512-atom molecule exercising the non-pooled BNS fallback (usePool == false).
+    NormInputMol huge;
+    const int nHuge = 520;
+    for (int i = 0; i < nHuge; ++i) huge.atoms.push_back(NormInputAtom{6, "", 0, 0, std::nullopt, -1, 0});
+    for (int i = 0; i + 1 < nHuge; ++i) huge.bonds.push_back(NormInputBond{i, i + 1, 1});
+    auto rHuge = inchiNormalize(huge);
+    check(rHuge.components.size() == 1 && rHuge.components[0].comp.atoms.size() == (size_t)nHuge,
+          ">512-atom chain must normalize cleanly via non-pooled BNS fallback");
   }
 
   // 2. Diverse corpus exercising S-oxides, nitro, azides, tautomers, salts, cages, macrocycles
