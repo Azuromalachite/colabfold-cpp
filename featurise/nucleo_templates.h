@@ -132,7 +132,7 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
     outVal = v;
     return true;
   };
-  struct A { std::string chain, resSeq, insCode, altKey, name, alt; double occupancy; std::array<double, 3> p; };
+  struct A { std::string chain, insCode, altKey, name, alt; long long residue; double occupancy; std::array<double, 3> p; };
   std::vector<A> atoms;
   std::vector<AltAtom> alts;
   std::istringstream in(text);
@@ -154,23 +154,24 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
     if (xs.empty() || ys.empty() || zs.empty()) continue;
     const double x = jsNumberOf(xs), y = jsNumberOf(ys), z = jsNumberOf(zs);
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
+    long long residue = 0;
+    if (!parseStrictResSeq(trimWs(slice(22, 26)), residue)) continue;
     const std::string occs = trimWs(slice(54, 60));
     const double occupancy = occs.empty() ? 1.0 : jsNumberOf(occs);
     const std::string chain = slice(21, 22);
-    const std::string resSeq = trimWs(slice(22, 26));
     const std::string insCode = trimWs(slice(26, 27));
+    const std::string resCanon = std::to_string(residue);
     std::string altKey;
-    altKey.reserve(chain.size() + 1 + resSeq.size() + 1 + insCode.size());
-    altKey.append(chain); altKey.push_back(':'); altKey.append(resSeq); altKey.push_back('\0'); altKey.append(insCode);
-    atoms.push_back({chain, resSeq, insCode, std::move(altKey), trimWs(slice(12, 16)), trimWs(slice(16, 17)),
+    altKey.reserve(chain.size() + 1 + resCanon.size() + 1 + insCode.size());
+    altKey.append(chain); altKey.push_back(':'); altKey.append(resCanon); altKey.push_back('\0'); altKey.append(insCode);
+    atoms.push_back({chain, insCode, std::move(altKey), trimWs(slice(12, 16)), trimWs(slice(16, 17)), residue,
                      std::isfinite(occupancy) ? occupancy : 1.0, {x, y, z}});
     alts.push_back({atoms.back().altKey, atoms.back().alt, atoms.back().occupancy});
   }
   const auto keep = chosenAltLocs(alts);
   for (auto& a : atoms) {
     if (auto k = keep.find(a.altKey); !a.alt.empty() && (k == keep.end() || k->second != a.alt)) continue;
-    long long residue = 0;
-    if (parseStrictResSeq(a.resSeq, residue)) record(a.chain, residue, a.name, a.p, !a.insCode.empty());
+    record(a.chain, a.residue, a.name, a.p, !a.insCode.empty());
   }
   return out;
 }
