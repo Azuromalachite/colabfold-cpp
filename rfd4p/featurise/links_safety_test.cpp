@@ -80,5 +80,20 @@ int main() {
                                      "Unresolved link valence");
   }
   std::printf("PASS validateLinkValence deg 13..16 guard\n");
+
+  // 2. BondRows::add() / remove() bounds checks & self-loop deg synchronization.
+  {
+    BondRows br(3);
+    expectThrows<std::out_of_range>([&] { br.add(0, 99, SINGLE); }, "BondRows::add OOB must throw");
+    expectThrows<std::out_of_range>([&] { br.add(-1, 1, SINGLE); }, "BondRows::add negative index must throw");
+    br.add(0, 0, SINGLE);
+    require(br.deg[0] == 1.0 && br.degrees()[0] == 1.0, "self-loop deg[0] matches bondOrderSum(0) == 1");
+    br.add(0, 0, DOUBLE);
+    require(br.deg[0] == 2.0 && br.degrees()[0] == 2.0, "self-loop update keeps deg[0] == 2");
+    br.remove(0, 0);
+    require(br.deg[0] == 0.0 && br.degrees()[0] == 0.0, "self-loop remove returns deg[0] to 0");
+    br.remove(-1, 99);  // OOB remove is a safe no-op
+  }
+  std::printf("PASS BondRows bounds & self-loop degree sync\n");
   return 0;
 }
