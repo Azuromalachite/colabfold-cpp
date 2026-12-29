@@ -1066,10 +1066,11 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
         CifAtom a;
         std::string_view iCode = cif_detail::trimView(pick(cIns, ""));
         if (iCode == "." || iCode == "?") iCode = "";
-        std::string_view altLoc = pick(cAlt, "");
+        std::string_view altLoc = cif_detail::trimView(pick(cAlt, ""));
         const auto group = pick(cGroup, "ATOM");
         a.hetero = rnaTemplate ? !cif_detail::ciEq(group, "ATOM") : group == "HETATM";
-        a.name.assign(pick(cAuthAtom, pick(cLabelAtom, "")));
+        a.name.assign(rnaTemplate ? pickPresent(cAuthAtom, pickPresent(cLabelAtom, ""))
+                                  : pick(cAuthAtom, pick(cLabelAtom, "")));
         if (altLoc != "." && altLoc != "?") a.altLoc.assign(altLoc);
         std::string_view comp = pickPresent(cAuthComp, pickPresent(cLabelComp, ""));
         a.resName.assign(comp);
@@ -1099,8 +1100,14 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
         // A label position is local to its label chain. Without it, keep the full author id
         // and the insertion code separate: ("101A", "") and ("101", "A") can coexist.
         if (label.empty() || label == "." || label == "?") {
-          a.key.reserve(1 + auth.size() + 1 + iCode.size());
-          a.key.push_back('A'); a.key.append(auth); a.key.push_back('\0'); a.key.append(iCode);
+          if (rnaTemplate && std::isfinite(a.authSeq) && a.authSeq >= INT_MIN && a.authSeq <= INT_MAX) {
+            const std::string canon = std::to_string((long long)a.authSeq);
+            a.key.reserve(1 + canon.size() + 1 + iCode.size());
+            a.key.push_back('A'); a.key.append(canon); a.key.push_back('\0'); a.key.append(iCode);
+          } else {
+            a.key.reserve(1 + auth.size() + 1 + iCode.size());
+            a.key.push_back('A'); a.key.append(auth); a.key.push_back('\0'); a.key.append(iCode);
+          }
         } else {
           a.key.reserve(1 + lch.size() + 1 + label.size());
           a.key.push_back('L'); a.key.append(lch); a.key.push_back('\0'); a.key.append(label);
@@ -1586,7 +1593,7 @@ inline TemplateStructure residuesFromCifWithIndex(
         const std::string_view lch = pickPresent(cLabelAsym, ch);
         const std::string_view label = pick(cLabelSeq, ".");
         const std::string_view auth = pickPresent(cAuthSeq, pickPresent(cLabelSeq, ""));
-        std::string_view iCode = pick(cIns, "");
+        std::string_view iCode = cif_detail::trimView(pick(cIns, ""));
         if (iCode == "." || iCode == "?") iCode = "";
         double lseq = cif_detail::parseInt(label);
         const bool lab = isLabelledVal(lseq);
@@ -1642,7 +1649,7 @@ inline TemplateStructure residuesFromCifWithIndex(
             earlyRank.clear();
           }
         }
-        std::string_view altLoc = pick(cAlt, "");
+        std::string_view altLoc = cif_detail::trimView(pick(cAlt, ""));
         if (altLoc == "." || altLoc == "?") altLoc = {};
         if (!altLoc.empty()) anyAltLoc = true;
         const double occ = std::isnan(rawOcc) || rawOcc == 0 ? 0 : rawOcc;
