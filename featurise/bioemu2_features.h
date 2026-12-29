@@ -487,6 +487,9 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
   if (sequences->a.empty()) throw std::runtime_error("BioEmu2: the job has no sequences");
   std::set<std::string> proteins; bool pairedPath = false;
   std::set<std::string> named;
+  // (a modification may name a userCCD component of any shape - MY_SEP folds - so the rule below is told of them)
+  const Json* userCcd = json.get("userCCD");
+  const auto userCodes = userCcd && userCcd->isString() ? userCcdCodes(userCcd->s) : std::vector<std::string>();
   for (auto& entry : sequences->a) {
     const std::string where = "sequences[" + std::to_string(&entry - sequences->a.data()) + "]";
     if (!entry.isObject() || entry.o.size() != 1)
@@ -537,6 +540,10 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
             const Json* code = m.get(type);
             if (!code || !code->isString() || trimWs(code->s).empty())
               throw std::runtime_error("BioEmu2: a modification of chain " + cid + " needs a nonempty " + type);
+            // (SEP on a threonine folded, exit 0, with the phosphoserine built. A job's is refused in
+            //  modificationProblem, job.h, whose words these are, as AlphaFold 3 and ESMFold2 give them)
+            if (const auto problem = modificationProblem({code->s, at->n}, c.sequence, userCodes, kind))
+              throw std::runtime_error(*problem);
             c.modifications.push_back({code->s, (int)at->n});
           }
         }

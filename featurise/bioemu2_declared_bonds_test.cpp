@@ -32,7 +32,7 @@ int main() {
     assert(kept("protein", "AGS", pair("[\"A\",1,\"O3'\"]", "[\"A\",2,\"P\"]"), "sing", true) == 1);
     // ...and a modified residue's link, on either end
     for (int at : {1, 2})
-      assert(kept("protein", "AGS", pair("[\"A\",1,\"C\"]", "[\"A\",2,\"N\"]"), "sing", true,
+      assert(kept("protein", "SSS", pair("[\"A\",1,\"C\"]", "[\"A\",2,\"N\"]"), "sing", true,
                   ",\"modifications\":[{\"ptmType\":\"SEP\",\"ptmPosition\":" + std::to_string(at) + "}]") == 1);
   }
   std::cout << "BioEmu2 backbone topology and declared-bond controls passed\n";
