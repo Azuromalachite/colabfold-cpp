@@ -53,13 +53,16 @@
 #if (LF_RF3_X86_AVX2 || LF_RF3_X86_AVX512) && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
-#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
-    (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
-    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-#include <arm_neon.h>
-#define LF_RF3_ARM_NEON 1
-#else
+#if !(defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+      (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+      (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#undef LF_RF3_ARM_NEON
 #define LF_RF3_ARM_NEON 0
+#elif !defined(LF_RF3_ARM_NEON)
+#define LF_RF3_ARM_NEON 1
+#endif
+#if LF_RF3_ARM_NEON
+#include <arm_neon.h>
 #endif
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -89,10 +92,15 @@ inline int rf3Ctz32(uint32_t x) noexcept {
 }
 
 inline int rf3Ctz64(uint64_t x) noexcept {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
   unsigned long idx = 0;
   _BitScanForward64(&idx, x);
   return (int)idx;
+#elif defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx = 0;
+  if (_BitScanForward(&idx, (uint32_t)x)) return (int)idx;
+  _BitScanForward(&idx, (uint32_t)(x >> 32));
+  return (int)idx + 32;
 #else
   return __builtin_ctzll(x);
 #endif
@@ -642,7 +650,7 @@ inline bool parseProtRowNeon(const char* p, const char* e, const std::array<int8
                              bool& rowHasIns, bool lazyIns) noexcept {
   static constexpr int8_t kLut0[16] = {0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14};
   static constexpr int8_t kLut1[16] = {5, 1, 15, 16, 20, 19, 17, 20, 18, 20, 20, 20, 20, 20, 20, 20};
-  const int8x16x2_t lut = {vld1q_s8(kLut0), vld1q_s8(kLut1)};
+  const int8x16x2_t lut = {{vld1q_s8(kLut0), vld1q_s8(kLut1)}};
   const uint8x16_t vA = vdupq_n_u8('A');
   const uint8x16_t v26 = vdupq_n_u8(26);
   const uint8x16_t vDash = vdupq_n_u8('-');
@@ -1160,9 +1168,9 @@ inline void scanEntitiesParallel(const std::vector<EntityScanSpec>& specs,
     const size_t total = text.size();
     const size_t lim = isPaired ? 10000 : 10001;
     size_t nChunks = 1;
+    size_t firstPos = 0;
     if (maxChunks > 1 && total >= (size_t)524288) {
       // Only chunk when file size is reasonably close to 10k records (avoid scanning 500k records past cap).
-      size_t firstPos = 0;
       while (firstPos < total && data[firstPos] != '>') {
         const void* nl = std::memchr(data + firstPos, '\n', total - firstPos);
         if (!nl) { firstPos = total; break; }
@@ -1186,9 +1194,10 @@ inline void scanEntitiesParallel(const std::vector<EntityScanSpec>& specs,
       tasks.push_back({ei, isPaired, true, data, 0, total, lim, {}, false, 0});
       return;
     }
+    if (firstPos >= total) return;
     std::vector<size_t> cuts;
     cuts.reserve(nChunks + 1);
-    cuts.push_back(0);
+    cuts.push_back(firstPos);
     for (size_t c = 1; c < nChunks; ++c) {
       size_t p = (total * c) / nChunks;
       if (p <= cuts.back()) continue;
@@ -2133,16 +2142,6 @@ inline JoinIndexResult joinEntitiesByIndex(const std::vector<MsaVec>& entities, 
   res.depth = depth;
   res.cols.swap(st.cols);
   return res;
-}
-
-inline std::string uintToStr(uint32_t v) {
-  char buf[16];
-  char* p = buf + sizeof(buf);
-  do {
-    *--p = (char)('0' + (v % 10u));
-    v /= 10u;
-  } while (v != 0u);
-  return std::string(p, (size_t)((buf + sizeof(buf)) - p));
 }
 
 }  // namespace rf3_detail
