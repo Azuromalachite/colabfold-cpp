@@ -287,6 +287,11 @@ struct Args {
     for (auto& s : list) if (s.compare(0, key.size(), key) == 0) return s.substr(key.size());
     return fallback;
   }
+  bool given(const std::string& name) const {      // (--name= counts: a value left empty is not a flag left out)
+    const std::string key = "--" + name + "=";
+    for (auto& s : list) if (s.compare(0, key.size(), key) == 0) return true;
+    return false;
+  }
   bool has(const std::string& flag) const {
     for (auto& s : list) if (s == "--" + flag) return true;
     return false;

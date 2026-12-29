@@ -1966,8 +1966,9 @@ inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = fals
     maxMsa = (int)v;
   }
   double seed = 1;
-  if (!args.option("seed").empty()) {
-    seed = jsFlagNumberOf(args.option("seed"));
+  if (args.given("seed")) {
+    const std::string text = args.option("seed");
+    seed = text.find_first_not_of(" \t\n\r\v\f") == std::string::npos ? NAN : jsNumberOf(text);
     if (!jsIsInteger(seed) || seed < 0) throw std::runtime_error("--seed=" + args.option("seed") + ": want a whole number from 0");
   } else if (in.hasSeed) seed = in.seed;
   ofold::CcdSource ccd(args);
