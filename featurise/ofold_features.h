@@ -1884,7 +1884,8 @@ inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = fals
     if (f.compare(0, 2, "--") != 0) continue;
     const std::string n = f.substr(2, f.find('=') == std::string::npos ? std::string::npos : f.find('=') - 2);
     if (n == "smiles") throw std::runtime_error("OFold: SMILES ligands are not ported (OFold embeds them with its own RDKit pipeline); give the ligand by CCD code");
-    if (n == "cyclic") throw std::runtime_error("ofold reads cyclic chains from the job (cyclicChains, or an entry's \"cyclic\": true), not --cyclic");
+    if (n == "cyclic-chains" || n == "cyclic")
+      throw std::runtime_error("ofold reads cyclic chains from the job (cyclicChains, or an entry's \"cyclic\": true), not --" + n);
     if (REFUSED.count(n)) throw std::runtime_error("ofold takes no --" + n + " (its featuriser does not read it)");
   }
   if (ofold::cifPath(args.option("job")))
@@ -1960,9 +1961,11 @@ inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = fals
     }
   }
   int maxMsa = ofold::MAX_MSA_DEPTH;
-  if (!args.option("max-msa").empty()) {
-    const double v = jsNumberOf(args.option("max-msa"));
-    if (!jsIsInteger(v) || v < 1 || v > INT32_MAX) throw std::runtime_error("--max-msa=" + args.option("max-msa") + ": want a whole number of rows from 1");
+  if (args.has("max-msa")) throw std::runtime_error("--max-msa: want a whole number of rows from 1");
+  {
+    const std::string rawMaxMsa = args.option("max-msa", std::to_string(ofold::MAX_MSA_DEPTH));
+    const double v = jsNumberOf(rawMaxMsa);
+    if (!jsIsInteger(v) || v < 1 || v > INT32_MAX) throw std::runtime_error("--max-msa=" + rawMaxMsa + ": want a whole number of rows from 1");
     maxMsa = (int)v;
   }
   double seed = 1;

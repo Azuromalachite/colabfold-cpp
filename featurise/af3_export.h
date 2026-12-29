@@ -1258,6 +1258,7 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
     if (Json::absent(id)) throw std::runtime_error(field + ": polymer entry is missing id");
     const Json* sequence = body.get("sequence");
     if (!sequence || !sequence->isString()) throw std::runtime_error(field + ": missing polymer sequence");
+    const size_t residueCount = cleanSequence(sequence->s).size();
     const Json* singlePtr[1] = {id};
     const size_t nIds = id->isArray() ? id->a.size() : 1;
     for (size_t idIdx = 0; idIdx < nIds; ++idIdx) {
@@ -1267,7 +1268,7 @@ inline ResidueNumbers residueNumbers(const Json& job, const std::string& field) 
       ++asym;
       const Json* values = numbering->get(chain.s);
       if (Json::absent(values)) continue;
-      if (!values->isArray() || values->a.size() != sequence->s.size())
+      if (!values->isArray() || values->a.size() != residueCount)
         throw std::runtime_error(field + " length differs from sequence for " + chain.s);
       auto& numbers = byAsym[asym];
       numbers.reserve(values->a.size());
