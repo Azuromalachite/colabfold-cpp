@@ -70,9 +70,11 @@ int main() {
       std::ofstream(path) << R"({"name":"empty","dialect":"alphafold3","version":3,"modelSeeds":[1],"sequences":[]})";
       std::vector<std::string> args = {"unused-output", "--no-weights", "--family=" + std::string(family)};
       if (emptyJob) args.push_back("--job=" + std::string(path));
+      // (each by its own sentence: with either guard gone a later, unrelated one still throws)
+      const char* reason = emptyJob ? "no `sequences` in that job" : "needs --job or --sequence";
       bool refused = false;
       try { exportAf3(Args(args)); }
-      catch (const std::runtime_error&) { refused = true; }
+      catch (const std::runtime_error& e) { refused = std::string(e.what()).find(reason) != std::string::npos; }
       assert(refused);
     }
   }
