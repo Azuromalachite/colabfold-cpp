@@ -703,6 +703,18 @@ inline size_t stripInsertionsAvx512(const char* src, size_t len, char* dst) noex
 
 #if LF_PAIRING_X86_AVX2
 __attribute__((target("avx2")))
+static inline void flushEqAccAvx2(__m256i& eqAcc, const __m256i vZero, int& eqTotal, int& eqChunks) noexcept {
+  const __m256i sad = _mm256_sad_epu8(eqAcc, vZero);
+  const __m128i lo = _mm256_castsi256_si128(sad);
+  const __m128i hi = _mm256_extracti128_si256(sad, 1);
+  const __m128i sum2 = _mm_add_epi64(lo, hi);
+  const __m128i hi64 = _mm_unpackhi_epi64(sum2, sum2);
+  eqTotal += (int)_mm_cvtsi128_si64(_mm_add_epi64(sum2, hi64));
+  eqAcc = vZero;
+  eqChunks = 0;
+}
+
+__attribute__((target("avx2")))
 inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint8_t* cDst, size_t& outLen,
                                 const uint8_t* qCodes, int& outScore) noexcept {
   if (len < maxOut) return false;
@@ -731,16 +743,6 @@ inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint
     __m256i anyBad = vZero;
     int eqChunks = 0;
     int eqTotal = 0;
-    auto flushEqAcc = [&]() __attribute__((target("avx2"))) noexcept {
-      __m256i sad = _mm256_sad_epu8(eqAcc, vZero);
-      __m128i lo = _mm256_castsi256_si128(sad);
-      __m128i hi = _mm256_extracti128_si256(sad, 1);
-      __m128i sum2 = _mm_add_epi64(lo, hi);
-      __m128i hi64 = _mm_unpackhi_epi64(sum2, sum2);
-      eqTotal += (int)_mm_cvtsi128_si64(_mm_add_epi64(sum2, hi64));
-      eqAcc = vZero;
-      eqChunks = 0;
-    };
     for (; i + 32 <= len; i += 32) {
       const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
       const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
@@ -755,11 +757,11 @@ inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint
       _mm256_storeu_si256(reinterpret_cast<__m256i*>(cDst + i), res);
       if (qCodes) {
         eqAcc = _mm256_sub_epi8(eqAcc, _mm256_cmpeq_epi8(res, _mm256_loadu_si256((const __m256i*)(qCodes + i))));
-        if (++eqChunks == 255) flushEqAcc();
+        if (++eqChunks == 255) flushEqAccAvx2(eqAcc, vZero, eqTotal, eqChunks);
       }
     }
     if (_mm256_movemask_epi8(anyBad) != 0) return false;
-    if (qCodes && eqChunks > 0) flushEqAcc();
+    if (qCodes && eqChunks > 0) flushEqAccAvx2(eqAcc, vZero, eqTotal, eqChunks);
     const int8_t* lut = PARSE_LUT.data();
     for (; i < len; ++i) {
       const int8_t v = lut[(unsigned char)src[i]];
