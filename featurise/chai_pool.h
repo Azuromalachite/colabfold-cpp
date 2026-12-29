@@ -44,19 +44,42 @@
 #elif !defined(LF_CHAI_X86_AVX2)
 #define LF_CHAI_X86_AVX2 1
 #endif
-#if defined(__CUDACC__)
+#if !LF_CHAI_X86_AVX2 || !LF_SIMD_X86_AVX512_CAPABLE
+#undef LF_CHAI_X86_AVX512
+#define LF_CHAI_X86_AVX512 0
+#elif !defined(LF_CHAI_X86_AVX512)
+#define LF_CHAI_X86_AVX512 1
+#endif
+#if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_CHAI_X86_SSE42
 #define LF_CHAI_X86_SSE42 0
 #elif !defined(LF_CHAI_X86_SSE42)
-#if defined(__x86_64__) && \
-    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_CHAI_X86_SSE42 1
+#endif
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#ifndef LF_CHAI_ARM_NEON
+#define LF_CHAI_ARM_NEON 1
+#endif
 #else
-#define LF_CHAI_X86_SSE42 0
+#undef LF_CHAI_ARM_NEON
+#define LF_CHAI_ARM_NEON 0
 #endif
-#endif
-#if (LF_CHAI_X86_AVX2 || LF_CHAI_X86_SSE42) && !defined(__CUDACC__)
+#if (LF_CHAI_X86_AVX2 || LF_CHAI_X86_AVX512 || LF_CHAI_X86_SSE42) && !defined(__CUDACC__)
 #include <immintrin.h>
+#endif
+#if LF_CHAI_ARM_NEON
+#include <arm_neon.h>
+#if defined(__ARM_FEATURE_CRC32) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && \
+    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#include <arm_acle.h>
+#define LF_CHAI_ARM_CRC32 1
+#else
+#define LF_CHAI_ARM_CRC32 0
+#endif
+#else
+#define LF_CHAI_ARM_CRC32 0
 #endif
 
 namespace lf {
@@ -75,19 +98,7 @@ inline uint64_t hashU64(uint64_t x) noexcept {
 }
 
 #if LF_CHAI_X86_SSE42 && !defined(__CUDACC__)
-inline bool chaiHasSse42() noexcept {
-  static const bool yes = [] {
-#if defined(__SSE4_2__)
-    return true;
-#else
-#if defined(__GNUC__) && !defined(__clang__)
-    __builtin_cpu_init();
-#endif
-    return __builtin_cpu_supports("sse4.2") != 0;
-#endif
-  }();
-  return yes;
-}
+inline bool chaiHasSse42() noexcept { return lf::detail::hasSse42(); }
 
 __attribute__((target("sse4.2")))
 inline uint64_t hashBytesCrc32(const uint8_t* p, size_t n) noexcept {
@@ -132,9 +143,58 @@ inline uint64_t hashBytesCrc32(const uint8_t* p, size_t n) noexcept {
 }
 #endif
 
-inline uint64_t hashBytes(const uint8_t* p, size_t n) noexcept {
+#if LF_CHAI_ARM_CRC32
+inline uint64_t hashBytesArmCrc32(const uint8_t* p, size_t n) noexcept {
+  constexpr uint64_t K0 = 0x9e3779b97f4a7c15ULL;
+  constexpr uint64_t K1 = 0xbf58476d1ce4e5b9ULL;
+  constexpr uint64_t K2 = 0x94d049bb133111ebULL;
+  constexpr uint64_t K3 = 0xd6e8feb86659fd93ULL;
+  uint32_t h0 = (uint32_t)(K0 ^ (uint64_t)n * K1);
+  if (n >= 32) {
+    uint32_t h1 = (uint32_t)(K1 ^ (uint64_t)n * K2);
+    uint32_t h2 = (uint32_t)(K2 ^ (uint64_t)n * K3);
+    uint32_t h3 = (uint32_t)(K3 ^ (uint64_t)n * K0);
+    while (n >= 32) {
+      uint64_t w0, w1, w2, w3;
+      std::memcpy(&w0, p, 8);
+      std::memcpy(&w1, p + 8, 8);
+      std::memcpy(&w2, p + 16, 8);
+      std::memcpy(&w3, p + 24, 8);
+      h0 = __crc32cd(h0, w0);
+      h1 = __crc32cd(h1, w1);
+      h2 = __crc32cd(h2, w2);
+      h3 = __crc32cd(h3, w3);
+      p += 32;
+      n -= 32;
+    }
+    uint64_t combined = ((uint64_t)h0 | ((uint64_t)h1 << 32)) * K1 ^
+                        ((uint64_t)h2 | ((uint64_t)h3 << 32)) * K2;
+    h0 = (uint32_t)(combined ^ (combined >> 32));
+  }
+  while (n >= 8) {
+    uint64_t w;
+    std::memcpy(&w, p, 8);
+    h0 = __crc32cd(h0, w);
+    p += 8;
+    n -= 8;
+  }
+  if (n > 0) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, n);
+    h0 = __crc32cd(h0, tail);
+  }
+  return hashU64((uint64_t)h0 ^ ((uint64_t)n * K3));
+}
+#endif
+
+inline uint64_t hashBytesWith(const uint8_t* p, size_t n, bool useSse42) noexcept {
 #if LF_CHAI_X86_SSE42 && !defined(__CUDACC__)
-  if (chaiHasSse42()) return hashBytesCrc32(p, n);
+  if (useSse42) return hashBytesCrc32(p, n);
+#elif LF_CHAI_ARM_CRC32
+  (void)useSse42;
+  return hashBytesArmCrc32(p, n);
+#else
+  (void)useSse42;
 #endif
   constexpr uint64_t K0 = 0x9e3779b97f4a7c15ULL;
   constexpr uint64_t K1 = 0xbf58476d1ce4e5b9ULL;
@@ -189,6 +249,15 @@ inline uint64_t hashBytes(const uint8_t* p, size_t n) noexcept {
     h = (h ^ tail) * K1;
   }
   return hashU64(h);
+}
+
+inline uint64_t hashBytes(const uint8_t* p, size_t n) noexcept {
+#if LF_CHAI_X86_SSE42 && !defined(__CUDACC__)
+  const bool useSse42 = chaiHasSse42();
+#else
+  const bool useSse42 = false;
+#endif
+  return hashBytesWith(p, n, useSse42);
 }
 
 inline int chaiCtz32(uint32_t mask) noexcept {
@@ -463,7 +532,167 @@ struct FlatStrSet {
 #if LF_CHAI_X86_AVX2
 inline bool chaiHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
-__attribute__((target("avx2")))
+#if LF_CHAI_X86_AVX512
+inline bool chaiHasAvx512Bw() noexcept { return lf::detail::hasAvx512BwVl(); }
+
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
+inline int countDiffBytesAvx512(const uint8_t* a, const uint8_t* b, int w) noexcept {
+  int edits = 0;
+  int col = 0;
+  for (; col + 64 <= w; col += 64) {
+    const __m512i va = _mm512_loadu_si512(reinterpret_cast<const void*>(a + col));
+    const __m512i vb = _mm512_loadu_si512(reinterpret_cast<const void*>(b + col));
+    edits += __builtin_popcountll((unsigned long long)_mm512_cmpneq_epi8_mask(va, vb));
+  }
+  for (; col + 32 <= w; col += 32) {
+    const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + col));
+    const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + col));
+    edits += __builtin_popcount((unsigned)_mm256_cmpneq_epi8_mask(va, vb));
+  }
+  for (; col < w; ++col) edits += (a[col] != b[col]);
+  return edits;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+inline void fillInt32Avx512(int* dst, size_t n, int val) noexcept {
+  const __m512i v = _mm512_set1_epi32(val);
+  size_t k = 0;
+  for (; k + 64 <= n; k += 64) {
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + k + 0), v);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + k + 16), v);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + k + 32), v);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + k + 48), v);
+  }
+  for (; k + 16 <= n; k += 16) _mm512_storeu_si512(reinterpret_cast<void*>(dst + k), v);
+  for (; k < n; ++k) dst[k] = val;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+inline void packChaiRunAvx512(int* dst, const uint8_t* tok, const uint8_t* del, size_t n) noexcept {
+  const __m512i vMask = _mm512_set1_epi32(1 << 16);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    const __m128i t16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tok + k));
+    const __m128i d16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(del + k));
+    const __m512i r = _mm512_or_si512(_mm512_or_si512(_mm512_cvtepu8_epi32(t16),
+        _mm512_slli_epi32(_mm512_cvtepu8_epi32(d16), 8)), vMask);
+    _mm512_storeu_si512(reinterpret_cast<void*>(dst + k), r);
+  }
+  for (; k < n; ++k) dst[k] = (int)tok[k] | ((int)del[k] << 8) | (1 << 16);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+inline bool hasWsAvx512(const char* p, size_t n) noexcept {
+  const __m512i v32 = _mm512_set1_epi8(32);
+  size_t i = 0;
+  for (; i + 64 <= n; i += 64) {
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(p + i));
+    if (_mm512_cmpgt_epi8_mask(v, v32) != ~0ULL) {
+      for (size_t k = i; k < i + 64; ++k) {
+        const unsigned char ch = (unsigned char)p[k];
+        if ((unsigned)(ch - 33u) >= 94u && detail::isWsChar(ch)) return true;
+      }
+    }
+  }
+  for (; i < n; ++i) {
+    const unsigned char ch = (unsigned char)p[i];
+    if ((unsigned)(ch - 33u) >= 94u && detail::isWsChar(ch)) return true;
+  }
+  return false;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl")))
+inline bool allGapsAvx512(const char* p, size_t n) noexcept {
+  const __m512i vDash = _mm512_set1_epi8('-');
+  size_t i = 0;
+  for (; i + 64 <= n; i += 64) {
+    if (_mm512_cmpeq_epi8_mask(_mm512_loadu_si512(reinterpret_cast<const void*>(p + i)), vDash) != ~0ULL)
+      return false;
+  }
+  for (; i + 8 <= n; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    if (w != 0x2d2d2d2d2d2d2d2dULL) return false;
+  }
+  for (; i < n; ++i) if (p[i] != '-') return false;
+  return true;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,popcnt")))
+inline bool findChainSlicesAvx512(const char* s, size_t n, const int* lengths, size_t nChains,
+                                  size_t* cuts, uint8_t* hasUpper) noexcept {
+  const __m512i vLoA = _mm512_set1_epi8('A' - 1);
+  const __m512i vHiZ = _mm512_set1_epi8('Z' + 1);
+  const __m512i vLoa = _mm512_set1_epi8('a' - 1);
+  const __m512i vHiz = _mm512_set1_epi8('z' + 1);
+  const __m512i vDash = _mm512_set1_epi8('-');
+  const __m512i vDot = _mm512_set1_epi8('.');
+  cuts[0] = 0;
+  for (size_t k = 0; k < nChains; ++k) hasUpper[k] = 0;
+  size_t chain = 0;
+  int col = 0;
+  int target = lengths[0];
+  size_t i = 0;
+  while (i + 64 <= n) {
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(s + i));
+    const __mmask64 uMask = _mm512_cmpgt_epi8_mask(v, vLoA) & _mm512_cmpgt_epi8_mask(vHiZ, v);
+    const __mmask64 aMask = uMask | _mm512_cmpeq_epi8_mask(v, vDash);
+    const __mmask64 lMask = _mm512_cmpgt_epi8_mask(v, vLoa) & _mm512_cmpgt_epi8_mask(vHiz, v);
+    const __mmask64 vMask = aMask | lMask | _mm512_cmpeq_epi8_mask(v, vDot);
+    if (vMask != ~0ULL) return false;
+    const int cnt = __builtin_popcountll((unsigned long long)aMask);
+    if (chain + 1 == nChains || col + cnt < target) {
+      if (uMask) hasUpper[chain] = 1;
+      col += cnt;
+      i += 64;
+      continue;
+    }
+    uint64_t remA = (uint64_t)aMask;
+    const uint64_t uBits = (uint64_t)uMask;
+    while (remA != 0ULL) {
+      const int bit = __builtin_ctzll(remA);
+      remA &= (remA - 1ULL);
+      if ((uBits >> bit) & 1ULL) hasUpper[chain] = 1;
+      ++col;
+      if (chain + 1 < nChains && col == target) {
+        cuts[chain + 1] = i + (size_t)bit + 1;
+        ++chain;
+        col = 0;
+        target = lengths[chain];
+      }
+    }
+    i += 64;
+  }
+  for (; i < n; ++i) {
+    const unsigned char ch = (unsigned char)s[i];
+    if ((unsigned)(ch - 'A') < 26u) {
+      hasUpper[chain] = 1;
+      ++col;
+      if (chain + 1 < nChains && col == target) {
+        cuts[chain + 1] = i + 1;
+        ++chain;
+        col = 0;
+        target = lengths[chain];
+      }
+    } else if (ch == '-') {
+      ++col;
+      if (chain + 1 < nChains && col == target) {
+        cuts[chain + 1] = i + 1;
+        ++chain;
+        col = 0;
+        target = lengths[chain];
+      }
+    } else if (!((unsigned)(ch - 'a') < 26u || ch == '.')) {
+      return false;
+    }
+  }
+  if (chain + 1 < nChains) return false;
+  cuts[nChains] = n;
+  return true;
+}
+#endif
+
+__attribute__((target("avx2,popcnt")))
 inline int countDiffBytesAvx2(const uint8_t* a, const uint8_t* b, int w) {
   int edits = 0;
   int col = 0;
@@ -571,7 +800,7 @@ inline bool allGapsAvx2(const char* p, size_t n) noexcept {
 
 // Insertion-tolerant contiguous-slice boundary finder for chaiSplitMerged:
 // Verifies zero junk bytes (outside A-Z, -, a-z, .), locates exact cut[0..nChains], and sets per-chain hasUpper[k].
-__attribute__((target("avx2")))
+__attribute__((target("avx2,popcnt")))
 inline bool findChainSlicesAvx2(const char* s, size_t n, const int* lengths, size_t nChains,
                                 size_t* cuts, uint8_t* hasUpper) noexcept {
   const __m256i vLoA = _mm256_set1_epi8('A' - 1);
@@ -647,9 +876,292 @@ inline bool findChainSlicesAvx2(const char* s, size_t n, const int* lengths, siz
 }
 #endif
 
-inline bool hasWsFast(const char* p, size_t n) noexcept {
+#if LF_CHAI_ARM_NEON
+inline int countDiffBytesNeon(const uint8_t* a, const uint8_t* b, int w) noexcept {
+  int eq = 0;
+  int col = 0;
+  while (col + 64 <= w) {
+    const int batchEnd = std::min(w - 63, col + 63 * 64);
+    uint8x16_t c0 = vdupq_n_u8(0), c1 = vdupq_n_u8(0), c2 = vdupq_n_u8(0), c3 = vdupq_n_u8(0);
+    for (; col < batchEnd; col += 64) {
+      c0 = vsubq_u8(c0, vceqq_u8(vld1q_u8(a + col + 0), vld1q_u8(b + col + 0)));
+      c1 = vsubq_u8(c1, vceqq_u8(vld1q_u8(a + col + 16), vld1q_u8(b + col + 16)));
+      c2 = vsubq_u8(c2, vceqq_u8(vld1q_u8(a + col + 32), vld1q_u8(b + col + 32)));
+      c3 = vsubq_u8(c3, vceqq_u8(vld1q_u8(a + col + 48), vld1q_u8(b + col + 48)));
+    }
+    eq += (int)vaddlvq_u8(c0) + (int)vaddlvq_u8(c1) + (int)vaddlvq_u8(c2) + (int)vaddlvq_u8(c3);
+  }
+  for (; col + 16 <= w; col += 16) {
+    eq += (int)vaddlvq_u8(vshrq_n_u8(vceqq_u8(vld1q_u8(a + col), vld1q_u8(b + col)), 7));
+  }
+  int edits = col - eq;
+  for (; col < w; ++col) edits += (a[col] != b[col]);
+  return edits;
+}
+
+inline void fillInt32Neon(int* dst, size_t n, int val) noexcept {
+  const int32x4_t v = vdupq_n_s32(val);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    vst1q_s32(dst + k + 0, v);
+    vst1q_s32(dst + k + 4, v);
+    vst1q_s32(dst + k + 8, v);
+    vst1q_s32(dst + k + 12, v);
+  }
+  for (; k + 4 <= n; k += 4) vst1q_s32(dst + k, v);
+  for (; k < n; ++k) dst[k] = val;
+}
+
+inline void packChaiRunNeon(int* dst, const uint8_t* tok, const uint8_t* del, size_t n) noexcept {
+  const uint32x4_t vMask = vdupq_n_u32(1u << 16);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    const uint8x16_t t16 = vld1q_u8(tok + k);
+    const uint8x16_t d16 = vld1q_u8(del + k);
+    const uint16x8_t lo16 = vorrq_u16(vmovl_u8(vget_low_u8(t16)), vshlq_n_u16(vmovl_u8(vget_low_u8(d16)), 8));
+    const uint16x8_t hi16 = vorrq_u16(vmovl_u8(vget_high_u8(t16)), vshlq_n_u16(vmovl_u8(vget_high_u8(d16)), 8));
+    vst1q_s32(dst + k + 0, vreinterpretq_s32_u32(vorrq_u32(vmovl_u16(vget_low_u16(lo16)), vMask)));
+    vst1q_s32(dst + k + 4, vreinterpretq_s32_u32(vorrq_u32(vmovl_u16(vget_high_u16(lo16)), vMask)));
+    vst1q_s32(dst + k + 8, vreinterpretq_s32_u32(vorrq_u32(vmovl_u16(vget_low_u16(hi16)), vMask)));
+    vst1q_s32(dst + k + 12, vreinterpretq_s32_u32(vorrq_u32(vmovl_u16(vget_high_u16(hi16)), vMask)));
+  }
+  for (; k < n; ++k) dst[k] = (int)tok[k] | ((int)del[k] << 8) | (1 << 16);
+}
+
+inline bool hasWsNeon(const char* p, size_t n) noexcept {
+  const uint8x16_t v33 = vdupq_n_u8(33);
+  const uint8x16_t v94 = vdupq_n_u8(94);
+  size_t i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
+    if (vmaxvq_u8(vcgeq_u8(vsubq_u8(v, v33), v94)) != 0u) {
+      for (size_t k = i; k < i + 16; ++k) {
+        const unsigned char ch = (unsigned char)p[k];
+        if ((unsigned)(ch - 33u) >= 94u && detail::isWsChar(ch)) return true;
+      }
+    }
+  }
+  for (; i < n; ++i) {
+    const unsigned char ch = (unsigned char)p[i];
+    if ((unsigned)(ch - 33u) >= 94u && detail::isWsChar(ch)) return true;
+  }
+  return false;
+}
+
+inline bool allGapsNeon(const char* p, size_t n) noexcept {
+  const uint8x16_t vDash = vdupq_n_u8('-');
+  size_t i = 0;
+  for (; i + 32 <= n; i += 32) {
+    const uint8x16_t e0 = vceqq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(p + i)), vDash);
+    const uint8x16_t e1 = vceqq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(p + i + 16)), vDash);
+    if (vminvq_u8(vandq_u8(e0, e1)) != 0xFFu) return false;
+  }
+  for (; i + 16 <= n; i += 16) {
+    if (vminvq_u8(vceqq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(p + i)), vDash)) != 0xFFu) return false;
+  }
+  for (; i < n; ++i) if (p[i] != '-') return false;
+  return true;
+}
+
+inline bool findChainSlicesNeon(const char* s, size_t n, const int* lengths, size_t nChains,
+                                size_t* cuts, uint8_t* hasUpper) noexcept {
+  const uint8x16_t vA = vdupq_n_u8('A');
+  const uint8x16_t va = vdupq_n_u8('a');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDash = vdupq_n_u8('-');
+  const uint8x16_t vDot = vdupq_n_u8('.');
+  cuts[0] = 0;
+  for (size_t k = 0; k < nChains; ++k) hasUpper[k] = 0;
+  size_t chain = 0;
+  int col = 0;
+  int target = lengths[0];
+  size_t i = 0;
+  while (i + 16 <= n) {
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(s + i));
+    const uint8x16_t isUp = vcltq_u8(vsubq_u8(v, vA), v26);
+    const uint8x16_t isAligned = vorrq_u8(isUp, vceqq_u8(v, vDash));
+    if (vminvq_u8(isAligned) == 0xFFu) {
+      if (chain + 1 == nChains || col + 16 < target) {
+        if (vmaxvq_u8(isUp) != 0u) hasUpper[chain] = 1;
+        col += 16;
+        i += 16;
+        continue;
+      }
+    } else {
+      const uint8x16_t isLower = vcltq_u8(vsubq_u8(v, va), v26);
+      const uint8x16_t isValid = vorrq_u8(vorrq_u8(isAligned, isLower), vceqq_u8(v, vDot));
+      if (vminvq_u8(isValid) != 0xFFu) return false;
+      const int cnt = (int)vaddvq_u8(vshrq_n_u8(isAligned, 7));
+      if (chain + 1 == nChains || col + cnt < target) {
+        if (vmaxvq_u8(isUp) != 0u) hasUpper[chain] = 1;
+        col += cnt;
+        i += 16;
+        continue;
+      }
+    }
+    const size_t blkEnd = i + 16;
+    for (; i < blkEnd; ++i) {
+      const unsigned char ch = (unsigned char)s[i];
+      if ((unsigned)(ch - 'A') < 26u) {
+        hasUpper[chain] = 1;
+        ++col;
+        if (chain + 1 < nChains && col == target) {
+          cuts[chain + 1] = i + 1;
+          ++chain;
+          col = 0;
+          target = lengths[chain];
+        }
+      } else if (ch == '-') {
+        ++col;
+        if (chain + 1 < nChains && col == target) {
+          cuts[chain + 1] = i + 1;
+          ++chain;
+          col = 0;
+          target = lengths[chain];
+        }
+      }
+    }
+  }
+  for (; i < n; ++i) {
+    const unsigned char ch = (unsigned char)s[i];
+    if ((unsigned)(ch - 'A') < 26u) {
+      hasUpper[chain] = 1;
+      ++col;
+      if (chain + 1 < nChains && col == target) {
+        cuts[chain + 1] = i + 1;
+        ++chain;
+        col = 0;
+        target = lengths[chain];
+      }
+    } else if (ch == '-') {
+      ++col;
+      if (chain + 1 < nChains && col == target) {
+        cuts[chain + 1] = i + 1;
+        ++chain;
+        col = 0;
+        target = lengths[chain];
+      }
+    } else if (!((unsigned)(ch - 'a') < 26u || ch == '.')) {
+      return false;
+    }
+  }
+  if (chain + 1 < nChains) return false;
+  cuts[nChains] = n;
+  return true;
+}
+#endif
+
+inline int countDiffBytesWith(const uint8_t* a, const uint8_t* b, int w,
+                              bool useAvx512, bool useAvx2) noexcept {
+#if LF_CHAI_X86_AVX512
+  if (useAvx512 && w >= 64) return countDiffBytesAvx512(a, b, w);
+#else
+  (void)useAvx512;
+#endif
 #if LF_CHAI_X86_AVX2
-  if (n >= 32 && chaiHasAvx2()) return hasWsAvx2(p, n);
+  if (useAvx2 && w >= 32) return countDiffBytesAvx2(a, b, w);
+#elif LF_CHAI_ARM_NEON
+  (void)useAvx2;
+  if (w >= 16) return countDiffBytesNeon(a, b, w);
+#else
+  (void)useAvx2;
+#endif
+  int edits = 0;
+  for (int col = 0; col < w; ++col) edits += (a[col] != b[col]);
+  return edits;
+}
+
+inline int countDiffBytesFast(const uint8_t* a, const uint8_t* b, int w) noexcept {
+#if LF_CHAI_X86_AVX512
+  const bool useAvx512 = chaiHasAvx512Bw();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_CHAI_X86_AVX2
+  const bool useAvx2 = chaiHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  return countDiffBytesWith(a, b, w, useAvx512, useAvx2);
+}
+
+inline void fillInt32With(int* dst, size_t n, int val,
+                          bool useAvx512, bool useAvx2) noexcept {
+#if LF_CHAI_X86_AVX512
+  if (useAvx512 && n >= 16) { fillInt32Avx512(dst, n, val); return; }
+#else
+  (void)useAvx512;
+#endif
+#if LF_CHAI_X86_AVX2
+  if (useAvx2 && n >= 8) { fillInt32Avx2(dst, n, val); return; }
+#elif LF_CHAI_ARM_NEON
+  (void)useAvx2;
+  if (n >= 4) { fillInt32Neon(dst, n, val); return; }
+#else
+  (void)useAvx2;
+#endif
+  std::fill_n(dst, n, val);
+}
+
+inline void fillInt32Fast(int* dst, size_t n, int val) noexcept {
+#if LF_CHAI_X86_AVX512
+  const bool useAvx512 = chaiHasAvx512Bw();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_CHAI_X86_AVX2
+  const bool useAvx2 = chaiHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  fillInt32With(dst, n, val, useAvx512, useAvx2);
+}
+
+inline void packChaiRunWith(int* dst, const uint8_t* tok, const uint8_t* del, size_t n,
+                            bool useAvx512, bool useAvx2) noexcept {
+#if LF_CHAI_X86_AVX512
+  if (useAvx512 && n >= 16) { packChaiRunAvx512(dst, tok, del, n); return; }
+#else
+  (void)useAvx512;
+#endif
+#if LF_CHAI_X86_AVX2
+  if (useAvx2 && n >= 8) { packChaiRunAvx2(dst, tok, del, n); return; }
+#elif LF_CHAI_ARM_NEON
+  (void)useAvx2;
+  if (n >= 16) { packChaiRunNeon(dst, tok, del, n); return; }
+#else
+  (void)useAvx2;
+#endif
+  for (size_t k = 0; k < n; ++k) dst[k] = (int)tok[k] | ((int)del[k] << 8) | (1 << 16);
+}
+
+inline void packChaiRunFast(int* dst, const uint8_t* tok, const uint8_t* del, size_t n) noexcept {
+#if LF_CHAI_X86_AVX512
+  const bool useAvx512 = chaiHasAvx512Bw();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_CHAI_X86_AVX2
+  const bool useAvx2 = chaiHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  packChaiRunWith(dst, tok, del, n, useAvx512, useAvx2);
+}
+
+inline bool hasWsWith(const char* p, size_t n, bool useAvx512, bool useAvx2) noexcept {
+#if LF_CHAI_X86_AVX512
+  if (useAvx512 && n >= 64) return hasWsAvx512(p, n);
+#else
+  (void)useAvx512;
+#endif
+#if LF_CHAI_X86_AVX2
+  if (useAvx2 && n >= 32) return hasWsAvx2(p, n);
+#elif LF_CHAI_ARM_NEON
+  (void)useAvx2;
+  if (n >= 16) return hasWsNeon(p, n);
+#else
+  (void)useAvx2;
 #endif
   size_t i = 0;
   for (; i + 8 <= n; i += 8) {
@@ -668,6 +1180,20 @@ inline bool hasWsFast(const char* p, size_t n) noexcept {
     if ((unsigned)(ch - 33u) >= 94u && detail::isWsChar(ch)) return true;
   }
   return false;
+}
+
+inline bool hasWsFast(const char* p, size_t n) noexcept {
+#if LF_CHAI_X86_AVX512
+  const bool useAvx512 = chaiHasAvx512Bw();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_CHAI_X86_AVX2
+  const bool useAvx2 = chaiHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  return hasWsWith(p, n, useAvx512, useAvx2);
 }
 
 inline const std::array<uint8_t, 256>& sliceFastLut() noexcept {
@@ -725,6 +1251,16 @@ inline bool findChainSlicesScalar(const char* s, size_t n, const int* lengths, s
 
 template <typename Fn>
 inline void chaiFastaForEachRange(const char* data, size_t total, Fn&& fn) {
+#if LF_CHAI_X86_AVX512
+  const bool useAvx512 = chaiHasAvx512Bw();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_CHAI_X86_AVX2
+  const bool useAvx2 = chaiHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
   size_t at = 0;
   bool open = false;
   std::string_view curHeader;
@@ -752,7 +1288,7 @@ inline void chaiFastaForEachRange(const char* data, size_t total, Fn&& fn) {
       open = true;
     } else if (open && len > 0) {
       const char* p = data + at;
-      const bool hasWs = hasWsFast(p, len);
+      const bool hasWs = hasWsWith(p, len, useAvx512, useAvx2);
       if (!hasWs && !hasPending) {
         curSeqView = std::string_view(p, len);
         hasPending = true;
@@ -801,64 +1337,51 @@ inline void appendUint(std::string& out, size_t v) {
 
 template <typename Fn>
 inline void chaiFastaForEach(const std::string& text, Fn&& fn) {
-  const char* data = text.data();
-  const size_t total = text.size();
-  size_t at = 0;
-  bool open = false;
-  std::string_view curHeader;
-  std::string_view curSeqView;
-  std::string curSeqBuf;
-  bool usingBuf = false;
-  bool hasPending = false;
-  auto flush = [&]() {
-    if (open) {
-      fn(curHeader, usingBuf ? std::string_view(curSeqBuf) : curSeqView);
-    }
-  };
-  while (at <= total) {
-    const void* nl = at < total ? std::memchr(data + at, '\n', total - at) : nullptr;
-    const size_t end = nl ? (size_t)((const char*)nl - data) : total;
-    size_t len = end - at;
-    if (len > 0 && data[at + len - 1] == '\r') --len;
-    if (len > 0 && data[at] == '>') {
-      flush();
-      curHeader = std::string_view(data + at + 1, len - 1);
-      curSeqView = {};
-      curSeqBuf.clear();
-      usingBuf = false;
-      hasPending = false;
-      open = true;
-    } else if (open && len > 0) {
-      const char* p = data + at;
-      const bool hasWs = hasWsFast(p, len);
-      if (!hasWs && !hasPending) {
-        curSeqView = std::string_view(p, len);
-        hasPending = true;
-      } else {
-        if (!usingBuf) {
-          if (!curSeqView.empty()) curSeqBuf.assign(curSeqView.data(), curSeqView.size());
-          else curSeqBuf.clear();
-          usingBuf = true;
-        }
-        if (!hasWs) {
-          curSeqBuf.append(p, len);
-        } else {
-          const size_t oldSz = curSeqBuf.size();
-          curSeqBuf.resize(oldSz + len);
-          char* dst = curSeqBuf.data() + oldSz;
-          size_t out = 0;
-          for (size_t k = 0; k < len; ++k) {
-            const char ch = p[k];
-            if (!detail::isWsChar((unsigned char)ch)) dst[out++] = ch;
-          }
-          curSeqBuf.resize(oldSz + out);
-        }
-        hasPending = true;
-      }
-    }
-    at = end + 1;
+  chaiFastaForEachRange(text.data(), text.size(), std::forward<Fn>(fn));
+}
+
+// Partition a FASTA buffer cleanly at '\n>' record boundaries; chunk 0 always owns the first '>' record.
+inline std::vector<size_t> partitionFastaChunks(const char* base, size_t total, size_t minChunkBytes = 131072) {
+  std::vector<size_t> cuts;
+  if (total < minChunkBytes * 2) return cuts;
+  size_t firstRec = 0;
+  while (firstRec < total && base[firstRec] != '>') {
+    const void* nl = std::memchr(base + firstRec, '\n', total - firstRec);
+    if (!nl) { firstRec = total; break; }
+    firstRec = (size_t)((const char*)nl - base) + 1;
   }
-  flush();
+  if (firstRec >= total) return cuts;
+  size_t secondRec = total;
+  {
+    const void* nl = std::memchr(base + firstRec, '\n', total - firstRec);
+    size_t p = nl ? (size_t)((const char*)nl - base) + 1 : total;
+    while (p < total) {
+      if (base[p] == '>') { secondRec = p; break; }
+      const void* nl2 = std::memchr(base + p, '\n', total - p);
+      if (!nl2) break;
+      p = (size_t)((const char*)nl2 - base) + 1;
+    }
+  }
+  if (secondRec >= total) return cuts;
+  const size_t numChunks = std::min<size_t>(16, std::max<size_t>(2, (total - firstRec) / minChunkBytes));
+  cuts.reserve(numChunks + 1);
+  cuts.push_back(firstRec);
+  for (size_t c = 1; c < numChunks; ++c) {
+    size_t target = firstRec + ((total - firstRec) * c) / numChunks;
+    if (target < secondRec) target = secondRec;
+    if (target <= cuts.back()) continue;
+    const void* nl = std::memchr(base + target, '\n', total - target);
+    size_t p = nl ? (size_t)((const char*)nl - base) + 1 : total;
+    while (p < total && base[p] != '>') {
+      const void* nl2 = std::memchr(base + p, '\n', total - p);
+      if (!nl2) { p = total; break; }
+      p = (size_t)((const char*)nl2 - base) + 1;
+    }
+    if (p < total && p > cuts.back()) cuts.push_back(p);
+  }
+  cuts.push_back(total);
+  if (cuts.size() < 3) cuts.clear();
+  return cuts;
 }
 
 inline std::string_view chaiChainHeaderView(std::string_view header, std::string_view wantPrefix) {
@@ -931,11 +1454,21 @@ inline int knownSourceSlot(std::string_view s) {
   return -1;
 }
 
-inline bool allGapsSv(std::string_view s) noexcept {
+inline bool allGapsSvWith(std::string_view s, bool useAvx512, bool useAvx2) noexcept {
   const char* p = s.data();
   const size_t n = s.size();
+#if LF_CHAI_X86_AVX512
+  if (useAvx512 && n >= 64) return allGapsAvx512(p, n);
+#else
+  (void)useAvx512;
+#endif
 #if LF_CHAI_X86_AVX2
-  if (n >= 32 && chaiHasAvx2()) return allGapsAvx2(p, n);
+  if (useAvx2 && n >= 32) return allGapsAvx2(p, n);
+#elif LF_CHAI_ARM_NEON
+  (void)useAvx2;
+  if (n >= 16) return allGapsNeon(p, n);
+#else
+  (void)useAvx2;
 #endif
   size_t i = 0;
   for (; i + 8 <= n; i += 8) {
@@ -945,6 +1478,20 @@ inline bool allGapsSv(std::string_view s) noexcept {
   }
   for (; i < n; ++i) if (p[i] != '-') return false;
   return true;
+}
+
+inline bool allGapsSv(std::string_view s) noexcept {
+#if LF_CHAI_X86_AVX512
+  const bool useAvx512 = chaiHasAvx512Bw();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_CHAI_X86_AVX2
+  const bool useAvx2 = chaiHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  return allGapsSvWith(s, useAvx512, useAvx2);
 }
 
 inline const std::array<uint8_t, 256>& splitClassLut() {
@@ -964,66 +1511,74 @@ inline const std::array<uint8_t, 256>& splitClassLut() {
 // numpy's npysort quicksort.cpp aquicksort_ (and heapsort.cpp aheapsort_ past its depth limit), which pandas'
 // sort_values reaches through nargsort: SMALL_QUICKSORT 15, median of three, the depth limit 2 * floor(log2 n)
 inline void npAheapsort(const std::vector<int>& v, std::vector<long>& a, long lo, long n) {
-  auto at = [&](long i) -> long& { return a[lo + i - 1]; };
+  const int* const vp = v.data();
+  long* const ap = a.data() + lo - 1;
   for (long l = n >> 1; l > 0; --l) {
-    long tmp = at(l), i = l, j = l << 1;
+    long tmp = ap[l], i = l, j = l << 1;
+    const int vtmp = vp[tmp];
     while (j <= n) {
-      if (j < n && v[at(j)] < v[at(j + 1)]) ++j;
-      if (v[tmp] < v[at(j)]) { at(i) = at(j); i = j; j += j; } else break;
+      if (j < n && vp[ap[j]] < vp[ap[j + 1]]) ++j;
+      if (vtmp < vp[ap[j]]) { ap[i] = ap[j]; i = j; j += j; } else break;
     }
-    at(i) = tmp;
+    ap[i] = tmp;
   }
   for (; n > 1;) {
-    long tmp = at(n); at(n) = at(1); --n;
+    long tmp = ap[n]; ap[n] = ap[1]; --n;
     long i = 1, j = 2;
+    const int vtmp = vp[tmp];
     while (j <= n) {
-      if (j < n && v[at(j)] < v[at(j + 1)]) ++j;
-      if (v[tmp] < v[at(j)]) { at(i) = at(j); i = j; j += j; } else break;
+      if (j < n && vp[ap[j]] < vp[ap[j + 1]]) ++j;
+      if (vtmp < vp[ap[j]]) { ap[i] = ap[j]; i = j; j += j; } else break;
     }
-    at(i) = tmp;
+    ap[i] = tmp;
   }
 }
 inline std::vector<long> npArgsortQuick(const std::vector<int>& v) {
   const long num = (long)v.size();
   std::vector<long> a(num);
-  for (long i = 0; i < num; ++i) a[i] = i;
+  long* const ap = a.data();
+  for (long i = 0; i < num; ++i) ap[i] = i;
   if (num < 2) return a;
+  const int* const vdata = v.data();
   int cdepth = 0;
   for (long n = num; n > 1; n >>= 1) ++cdepth;
   cdepth *= 2;
   long pl = 0, pr = num - 1;
-  std::vector<long> stack; std::vector<int> depth;
+  long stack[256];
+  int depth[128];
+  int sp = 0;
   for (;;) {
     if (cdepth < 0) {
       npAheapsort(v, a, pl, pr - pl + 1);
     } else {
       while (pr - pl > 15) {
         long pm = pl + ((pr - pl) >> 1);
-        if (v[a[pm]] < v[a[pl]]) std::swap(a[pm], a[pl]);
-        if (v[a[pr]] < v[a[pm]]) std::swap(a[pr], a[pm]);
-        if (v[a[pm]] < v[a[pl]]) std::swap(a[pm], a[pl]);
-        const int vp = v[a[pm]];
+        if (vdata[ap[pm]] < vdata[ap[pl]]) std::swap(ap[pm], ap[pl]);
+        if (vdata[ap[pr]] < vdata[ap[pm]]) std::swap(ap[pr], ap[pm]);
+        if (vdata[ap[pm]] < vdata[ap[pl]]) std::swap(ap[pm], ap[pl]);
+        const int vp = vdata[ap[pm]];
         long pi = pl, pj = pr - 1;
-        std::swap(a[pm], a[pj]);
+        std::swap(ap[pm], ap[pj]);
         for (;;) {
-          do ++pi; while (v[a[pi]] < vp);
-          do --pj; while (vp < v[a[pj]]);
+          do ++pi; while (vdata[ap[pi]] < vp);
+          do --pj; while (vp < vdata[ap[pj]]);
           if (pi >= pj) break;
-          std::swap(a[pi], a[pj]);
+          std::swap(ap[pi], ap[pj]);
         }
-        std::swap(a[pi], a[pr - 1]);
-        if (pi - pl < pr - pi) { stack.push_back(pi + 1); stack.push_back(pr); pr = pi - 1; }
-        else { stack.push_back(pl); stack.push_back(pi - 1); pl = pi + 1; }
-        depth.push_back(--cdepth);
+        std::swap(ap[pi], ap[pr - 1]);
+        if (pi - pl < pr - pi) { stack[sp * 2] = pi + 1; stack[sp * 2 + 1] = pr; pr = pi - 1; }
+        else { stack[sp * 2] = pl; stack[sp * 2 + 1] = pi - 1; pl = pi + 1; }
+        depth[sp++] = --cdepth;
       }
       for (long pi = pl + 1; pi <= pr; ++pi) {
-        long vi = a[pi]; int vp = v[vi]; long pj = pi;
-        while (pj > pl && vp < v[a[pj - 1]]) { a[pj] = a[pj - 1]; --pj; }
-        a[pj] = vi;
+        long vi = ap[pi]; int vp = vdata[vi]; long pj = pi;
+        while (pj > pl && vp < vdata[ap[pj - 1]]) { ap[pj] = ap[pj - 1]; --pj; }
+        ap[pj] = vi;
       }
     }
-    if (stack.empty()) break;
-    pr = stack.back(); stack.pop_back(); pl = stack.back(); stack.pop_back(); cdepth = depth.back(); depth.pop_back();
+    if (sp == 0) break;
+    --sp;
+    pl = stack[sp * 2]; pr = stack[sp * 2 + 1]; cdepth = depth[sp];
   }
   return a;
 }
@@ -1056,11 +1611,21 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
     wantPrefixes[k] = std::to_string(chainIds[k]);
     wantPrefixes[k].push_back(':');
   }
+#if LF_CHAI_X86_AVX512
+  const bool useAvx512 = chai_detail::chaiHasAvx512Bw();
+#endif
 #if LF_CHAI_X86_AVX2
   const bool useAvx2 = chai_detail::chaiHasAvx2();
 #endif
   bool allPosLens = true;
   for (size_t k = 0; k < nChains; ++k) if (lengths[k] <= 0) { allPosLens = false; break; }
+  auto appendRec = [](std::string& dst, std::string_view chHdr, const char* seqPtr, size_t seqLen) {
+    dst.push_back('>');
+    if (!chHdr.empty()) dst.append(chHdr.data(), chHdr.size());
+    dst.push_back('\n');
+    if (seqLen) dst.append(seqPtr, seqLen);
+    dst.push_back('\n');
+  };
   auto processSlice = [&](const char* sliceData, size_t sliceLen, bool firstChunk, std::vector<std::string>& dstOut) {
     std::vector<std::string> piece(nChains);
     std::vector<uint8_t> hasUpper(nChains, 0);
@@ -1082,9 +1647,18 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
       // Fast path: insertion-tolerant single-pass slice finder (zero intermediate piece copies even with lowercase insertions).
       if (allPosLens) {
         bool sliced = false;
+#if LF_CHAI_X86_AVX512
+        if (useAvx512 && n >= 64) {
+          sliced = chai_detail::findChainSlicesAvx512(s, n, lengths.data(), nChains, cuts.data(), hasUpper.data());
+        } else
+#endif
 #if LF_CHAI_X86_AVX2
         if (useAvx2 && n >= 32) {
           sliced = chai_detail::findChainSlicesAvx2(s, n, lengths.data(), nChains, cuts.data(), hasUpper.data());
+        } else
+#elif LF_CHAI_ARM_NEON
+        if (n >= 16) {
+          sliced = chai_detail::findChainSlicesNeon(s, n, lengths.data(), nChains, cuts.data(), hasUpper.data());
         } else
 #endif
         {
@@ -1094,12 +1668,7 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
           for (size_t k = 0; k < nChains; ++k) {
             if (r > 0 && !hasUpper[k] && !keepGapRows) continue;
             const std::string_view chHdr = chai_detail::chaiChainHeaderView(hdr, wantPrefixes[k]);
-            std::string& dst = dstOut[k];
-            dst.push_back('>');
-            dst.append(chHdr.data(), chHdr.size());
-            dst.push_back('\n');
-            dst.append(s + cuts[k], cuts[k + 1] - cuts[k]);
-            dst.push_back('\n');
+            appendRec(dstOut[k], chHdr, s + cuts[k], cuts[k + 1] - cuts[k]);
           }
           ++r;
           return;
@@ -1154,12 +1723,7 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
       for (size_t k = 0; k < nChains; ++k) {
         if (r > 0 && !hasUpper[k] && !keepGapRows) continue;
         const std::string_view chHdr = chai_detail::chaiChainHeaderView(hdr, wantPrefixes[k]);
-        std::string& dst = dstOut[k];
-        dst.push_back('>');
-        dst.append(chHdr.data(), chHdr.size());
-        dst.push_back('\n');
-        dst.append(piece[k]);
-        dst.push_back('\n');
+        appendRec(dstOut[k], chHdr, piece[k].data(), piece[k].size());
       }
       ++r;
     });
@@ -1167,80 +1731,36 @@ inline std::vector<std::string> chaiSplitMerged(const std::string& text, const s
 
   const size_t total = text.size();
   const char* const base = text.data();
-  // Find first '>' record start; if text is large enough, partition cleanly at '\n>' record boundaries.
-  if (total >= 262144) {
-    size_t firstRec = 0;
-    while (firstRec < total && base[firstRec] != '>') {
-      const void* nl = std::memchr(base + firstRec, '\n', total - firstRec);
-      if (!nl) { firstRec = total; break; }
-      firstRec = (size_t)((const char*)nl - base) + 1;
-    }
-    if (firstRec < total) {
-      // Find the second '>' record so chunk 0 always owns the query record (r == 0).
-      size_t secondRec = total;
-      {
-        const void* nl = std::memchr(base + firstRec, '\n', total - firstRec);
-        size_t p = nl ? (size_t)((const char*)nl - base) + 1 : total;
-        while (p < total) {
-          if (base[p] == '>') { secondRec = p; break; }
-          const void* nl2 = std::memchr(base + p, '\n', total - p);
-          if (!nl2) break;
-          p = (size_t)((const char*)nl2 - base) + 1;
-        }
+  // Partition large inputs cleanly at '\n>' record boundaries and process + assemble in parallel.
+  std::vector<size_t> cuts = chai_detail::partitionFastaChunks(base, total, 131072);
+  if (cuts.size() >= 3) {
+    const size_t nParts = cuts.size() - 1;
+    std::vector<std::vector<std::string>> parts(nParts, std::vector<std::string>(nChains));
+    detail::parallelFor(nParts, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t p = lo; p < hi; ++p) {
+        const size_t beg = cuts[p], end = cuts[p + 1];
+        const size_t len = (end > beg && end < total && base[end - 1] == '\n') ? (end - beg - 1) : (end - beg);
+        processSlice(base + beg, len, p == 0, parts[p]);
       }
-      if (secondRec < total) {
-        const size_t numChunks = std::min<size_t>(16, std::max<size_t>(2, (total - firstRec) / 131072));
-        std::vector<size_t> cuts;
-        cuts.reserve(numChunks + 1);
-        cuts.push_back(firstRec);
-        for (size_t c = 1; c < numChunks; ++c) {
-          size_t target = firstRec + ((total - firstRec) * c) / numChunks;
-          if (target < secondRec) target = secondRec;
-          if (target <= cuts.back()) continue;
-          const void* nl = std::memchr(base + target, '\n', total - target);
-          size_t p = nl ? (size_t)((const char*)nl - base) + 1 : total;
-          while (p < total && base[p] != '>') {
-            const void* nl2 = std::memchr(base + p, '\n', total - p);
-            if (!nl2) { p = total; break; }
-            p = (size_t)((const char*)nl2 - base) + 1;
-          }
-          if (p < total && p > cuts.back()) cuts.push_back(p);
-        }
-        cuts.push_back(total);
-        const size_t nParts = cuts.size() - 1;
-        if (nParts >= 2) {
-          std::vector<std::vector<std::string>> parts(nParts, std::vector<std::string>(nChains));
-          detail::parallelFor(nParts, 1, [&](size_t lo, size_t hi, size_t) {
-            for (size_t p = lo; p < hi; ++p) {
-              const size_t beg = cuts[p], end = cuts[p + 1];
-              // Trim trailing '\n' at chunk boundary so chaiFastaForEachRange sees exact same records.
-              const size_t len = (end > beg && end < total && base[end - 1] == '\n') ? (end - beg - 1) : (end - beg);
-              processSlice(base + beg, len, p == 0, parts[p]);
-            }
-          });
-          // Assemble per-chain output strings in parallel across chains.
-          auto assembleChain = [&](size_t k) {
-            size_t totLen = 0;
-            for (size_t p = 0; p < nParts; ++p) totLen += parts[p][k].size();
-            out[k].resize(totLen);
-            size_t off = 0;
-            for (size_t p = 0; p < nParts; ++p) {
-              const auto& s = parts[p][k];
-              if (!s.empty()) { std::memcpy(out[k].data() + off, s.data(), s.size()); off += s.size(); }
-              std::string{}.swap(parts[p][k]);
-            }
-          };
-          if (nChains >= 2) {
-            detail::parallelFor(nChains, 1, [&](size_t lo, size_t hi, size_t) {
-              for (size_t k = lo; k < hi; ++k) assembleChain(k);
-            });
-          } else {
-            assembleChain(0);
-          }
-          return out;
-        }
+    });
+    auto assembleChain = [&](size_t k) {
+      size_t totLen = 0;
+      for (size_t p = 0; p < nParts; ++p) totLen += parts[p][k].size();
+      out[k].reserve(totLen);
+      for (size_t p = 0; p < nParts; ++p) {
+        const auto& s = parts[p][k];
+        if (!s.empty()) out[k].append(s.data(), s.size());
+        std::string{}.swap(parts[p][k]);
       }
+    };
+    if (nChains >= 2) {
+      detail::parallelFor(nChains, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) assembleChain(k);
+      });
+    } else {
+      assembleChain(0);
     }
+    return out;
   }
   processSlice(base, total, true, out);
   return out;
@@ -1267,10 +1787,47 @@ struct ChaiFlatTable {
 inline ChaiFlatTable chaiA3mTableFlat(const std::string& a3m, uint8_t sourceSlot = 5) {
   ChaiFlatTable out;
   if (a3m.empty()) return out;
-  out.rows.reserve(a3m.size() / 128 + 16);
   const char* const lo = a3m.data();
   const char* const hi = lo + a3m.size();
   const std::less_equal<const char*> ptrLe{};
+  std::vector<size_t> cuts = chai_detail::partitionFastaChunks(lo, a3m.size(), 131072);
+  if (cuts.size() >= 3) {
+    const size_t nParts = cuts.size() - 1;
+    struct ChunkRes { std::vector<std::string_view> seqs; std::vector<std::pair<size_t, std::string>> wrapped; };
+    std::vector<ChunkRes> parts(nParts);
+    detail::parallelFor(nParts, 1, [&](size_t pLo, size_t pHi, size_t) {
+      for (size_t p = pLo; p < pHi; ++p) {
+        const size_t beg = cuts[p], end = cuts[p + 1];
+        const size_t len = (end > beg && end < a3m.size() && lo[end - 1] == '\n') ? (end - beg - 1) : (end - beg);
+        auto& res = parts[p];
+        res.seqs.reserve(len / 128 + 16);
+        chai_detail::chaiFastaForEachRange(lo + beg, len, [&](std::string_view, std::string_view seq) {
+          if (seq.empty() || (ptrLe(lo, seq.data()) && ptrLe(seq.data(), hi))) {
+            res.seqs.push_back(seq);
+          } else {
+            res.wrapped.emplace_back(res.seqs.size(), std::string(seq.data(), seq.size()));
+            res.seqs.push_back({});
+          }
+        });
+      }
+    });
+    size_t totalRows = 0;
+    for (const auto& pr : parts) totalRows += pr.seqs.size();
+    out.rows.reserve(totalRows);
+    size_t globalIdx = 0;
+    for (auto& pr : parts) {
+      for (auto& w : pr.wrapped) {
+        out.storage.push_back(std::move(w.second));
+        pr.seqs[w.first] = out.storage.back();
+      }
+      for (std::string_view sv : pr.seqs) {
+        out.rows.push_back({sv, globalIdx == 0 ? (uint8_t)3 : sourceSlot, -1});
+        ++globalIdx;
+      }
+    }
+    return out;
+  }
+  out.rows.reserve(a3m.size() / 128 + 16);
   size_t i = 0;
   chai_detail::chaiFastaForEach(a3m, [&](std::string_view, std::string_view seq) {
     std::string_view sv = seq;
@@ -1289,59 +1846,101 @@ inline ChaiFlatTable chaiServerTableFlat(const std::string& paired, const std::s
   ChaiFlatTable out;
   const size_t totalBytes = paired.size() + unpaired.size();
   const bool usePar = allowPar && totalBytes >= 131072;
-  struct RecView { std::string_view seq; uint8_t isUniref; };
-  auto collectOne = [](const std::string& txt, std::vector<RecView>& outViews, std::deque<std::string>& storage) {
-    if (txt.empty()) return;
-    outViews.reserve(txt.size() / 128 + 16);
-    const char* const lo = txt.data();
-    const char* const hi = lo + txt.size();
-    const std::less_equal<const char*> ptrLe{};
-    chai_detail::chaiFastaForEach(txt, [&](std::string_view hdr, std::string_view seq) {
+  const bool mayDedup = !paired.empty() && !unpaired.empty();
+  struct RecView { std::string_view seq; uint64_t hash; uint8_t isUniref; uint8_t isGap; };
+  struct ChunkOut { std::vector<RecView> recs; std::vector<std::pair<size_t, std::string>> wrapped; };
+  const std::less_equal<const char*> ptrLe{};
+
+  auto scanSlice = [&](const char* fullLo, const char* fullHi, const char* sliceData, size_t sliceLen,
+                       bool doHash, ChunkOut& dst) {
+#if LF_CHAI_X86_AVX512
+    const bool useAvx512 = chai_detail::chaiHasAvx512Bw();
+#else
+    const bool useAvx512 = false;
+#endif
+#if LF_CHAI_X86_AVX2
+    const bool useAvx2 = chai_detail::chaiHasAvx2();
+#else
+    const bool useAvx2 = false;
+#endif
+#if LF_CHAI_X86_SSE42 && !defined(__CUDACC__)
+    const bool useSse42 = chai_detail::chaiHasSse42();
+#else
+    const bool useSse42 = false;
+#endif
+    dst.recs.reserve(sliceLen / 128 + 16);
+    chai_detail::chaiFastaForEachRange(sliceData, sliceLen, [&](std::string_view hdr, std::string_view seq) {
       const uint8_t uref = (hdr.size() >= 6 && std::memcmp(hdr.data(), "UniRef", 6) == 0) ? 1 : 0;
-      if (seq.empty() || (ptrLe(lo, seq.data()) && ptrLe(seq.data(), hi))) {
-        outViews.push_back({seq, uref});
+      const uint8_t gap = chai_detail::allGapsSvWith(seq, useAvx512, useAvx2) ? 1 : 0;
+      const uint64_t h = (!gap && doHash) ? chai_detail::hashBytesWith(reinterpret_cast<const uint8_t*>(seq.data()), seq.size(), useSse42) : 0;
+      if (seq.empty() || (ptrLe(fullLo, seq.data()) && ptrLe(seq.data(), fullHi))) {
+        dst.recs.push_back({seq, h, uref, gap});
       } else {
-        storage.emplace_back(seq.data(), seq.size());
-        outViews.push_back({storage.back(), uref});
+        dst.wrapped.emplace_back(dst.recs.size(), std::string(seq.data(), seq.size()));
+        dst.recs.push_back({{}, h, uref, gap});
       }
     });
   };
+
   std::vector<RecView> pViews, uViews;
-  if (usePar && !paired.empty() && !unpaired.empty()) {
-    detail::parallelFor(2, 1, [&](size_t lo, size_t hi, size_t) {
-      for (size_t k = lo; k < hi; ++k) {
-        if (k == 0) collectOne(paired, pViews, out.storage);
-        else collectOne(unpaired, uViews, out.storageU);
-      }
-    });
+  if (usePar) {
+    std::vector<size_t> pCuts = chai_detail::partitionFastaChunks(paired.data(), paired.size(), 65536);
+    std::vector<size_t> uCuts = chai_detail::partitionFastaChunks(unpaired.data(), unpaired.size(), 65536);
+    if (pCuts.empty() && !paired.empty()) pCuts = {0, paired.size()};
+    if (uCuts.empty() && !unpaired.empty()) uCuts = {0, unpaired.size()};
+    const size_t nPC = pCuts.size() >= 2 ? (pCuts.size() - 1) : 0;
+    const size_t nUC = uCuts.size() >= 2 ? (uCuts.size() - 1) : 0;
+    const size_t nTasks = nPC + nUC;
+    if (nTasks > 0) {
+      std::vector<ChunkOut> pParts(nPC), uParts(nUC);
+      detail::parallelFor(nTasks, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t t = lo; t < hi; ++t) {
+          if (t < nPC) {
+            const size_t beg = pCuts[t], end = pCuts[t + 1];
+            const size_t len = (end > beg && end < paired.size() && paired[end - 1] == '\n') ? (end - beg - 1) : (end - beg);
+            scanSlice(paired.data(), paired.data() + paired.size(), paired.data() + beg, len, mayDedup, pParts[t]);
+          } else {
+            const size_t ut = t - nPC;
+            const size_t beg = uCuts[ut], end = uCuts[ut + 1];
+            const size_t len = (end > beg && end < unpaired.size() && unpaired[end - 1] == '\n') ? (end - beg - 1) : (end - beg);
+            scanSlice(unpaired.data(), unpaired.data() + unpaired.size(), unpaired.data() + beg, len, mayDedup, uParts[ut]);
+          }
+        }
+      });
+      auto mergeChunks = [](std::vector<ChunkOut>& parts, std::vector<RecView>& dst, std::deque<std::string>& storage) {
+        size_t tot = 0;
+        for (const auto& pr : parts) tot += pr.recs.size();
+        dst.reserve(tot);
+        for (auto& pr : parts) {
+          for (auto& w : pr.wrapped) {
+            storage.push_back(std::move(w.second));
+            pr.recs[w.first].seq = storage.back();
+          }
+          dst.insert(dst.end(), pr.recs.begin(), pr.recs.end());
+        }
+      };
+      mergeChunks(pParts, pViews, out.storage);
+      mergeChunks(uParts, uViews, out.storageU);
+    }
   } else {
-    collectOne(paired, pViews, out.storage);
-    collectOne(unpaired, uViews, out.storageU);
+    auto scanWhole = [&](const std::string& txt, std::vector<RecView>& dst, std::deque<std::string>& storage) {
+      if (txt.empty()) return;
+      ChunkOut c;
+      scanSlice(txt.data(), txt.data() + txt.size(), txt.data(), txt.size(), mayDedup, c);
+      for (auto& w : c.wrapped) {
+        storage.push_back(std::move(w.second));
+        c.recs[w.first].seq = storage.back();
+      }
+      dst = std::move(c.recs);
+    };
+    scanWhole(paired, pViews, out.storage);
+    scanWhole(unpaired, uViews, out.storageU);
   }
+
   const size_t nP = pViews.size(), nU = uViews.size();
   if (nP == 0 && nU <= 1) return out;
-  std::vector<uint8_t> pGap(nP, 0), uGap(nU, 0);
   const bool needDedup = nP > 0 && nU > 1;
-  std::vector<uint64_t> pHash, uHash;
-  if (needDedup) { pHash.assign(nP, 0); uHash.assign(nU, 0); }
   const size_t totalRecs = nP + (nU > 0 ? nU - 1 : 0);
-  auto scanRange = [&](size_t lo, size_t hi, size_t) {
-    for (size_t idx = lo; idx < hi; ++idx) {
-      if (idx < nP) {
-        const auto sv = pViews[idx].seq;
-        if (chai_detail::allGapsSv(sv)) pGap[idx] = 1;
-        else if (needDedup) pHash[idx] = chai_detail::hashBytes(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
-      } else {
-        const size_t ui = (idx - nP) + 1;
-        const auto sv = uViews[ui].seq;
-        if (chai_detail::allGapsSv(sv)) uGap[ui] = 1;
-        else if (needDedup) uHash[ui] = chai_detail::hashBytes(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
-      }
-    }
-  };
-  if (usePar && totalRecs >= 256) detail::parallelFor(totalRecs, 128, scanRange);
-  else scanRange(0, totalRecs, 0);
-
   out.rows.reserve(totalRecs);
   auto pushRow = [&](const RecView& rv, int keyInt) {
     const uint8_t slot = out.rows.empty() ? (uint8_t)3 : (rv.isUniref ? (uint8_t)5 : (uint8_t)1);
@@ -1349,27 +1948,27 @@ inline ChaiFlatTable chaiServerTableFlat(const std::string& paired, const std::s
   };
   if (needDedup) {
     size_t nKeepP = 0;
-    for (size_t i = 0; i < nP; ++i) if (!pGap[i]) ++nKeepP;
+    for (size_t i = 0; i < nP; ++i) if (!pViews[i].isGap) ++nKeepP;
     chai_detail::FlatStrSet pairedSeqs;
     if (nKeepP > 0) pairedSeqs.init(nKeepP);
     auto getPairedSv = [&](size_t idx) noexcept -> std::string_view { return pViews[idx].seq; };
     for (size_t i = 0; i < nP; ++i) {
-      if (pGap[i]) continue;
-      if (i + 16 < nP && !pGap[i + 16]) pairedSeqs.prefetchSlot(pHash[i + 16]);
+      if (pViews[i].isGap) continue;
+      if (i + 16 < nP && !pViews[i + 16].isGap) pairedSeqs.prefetchSlot(pViews[i + 16].hash);
       pushRow(pViews[i], (int)i);
-      pairedSeqs.insertViewWithHash(getPairedSv, i, pHash[i]);
+      pairedSeqs.insertViewWithHash(getPairedSv, i, pViews[i].hash);
     }
     for (size_t i = 1; i < nU; ++i) {
-      if (uGap[i]) continue;
+      if (uViews[i].isGap) continue;
       if (nKeepP > 0) {
-        if (i + 16 < nU && !uGap[i + 16]) pairedSeqs.prefetchSlot(uHash[i + 16]);
-        if (pairedSeqs.containsViewWithHash(getPairedSv, uViews[i].seq, uHash[i])) continue;
+        if (i + 16 < nU && !uViews[i + 16].isGap) pairedSeqs.prefetchSlot(uViews[i + 16].hash);
+        if (pairedSeqs.containsViewWithHash(getPairedSv, uViews[i].seq, uViews[i].hash)) continue;
       }
       pushRow(uViews[i], -1);
     }
   } else {
-    for (size_t i = 0; i < nP; ++i) if (!pGap[i]) pushRow(pViews[i], (int)i);
-    for (size_t i = 1; i < nU; ++i) if (!uGap[i]) pushRow(uViews[i], -1);
+    for (size_t i = 0; i < nP; ++i) if (!pViews[i].isGap) pushRow(pViews[i], (int)i);
+    for (size_t i = 1; i < nU; ++i) if (!uViews[i].isGap) pushRow(uViews[i], -1);
   }
   return out;
 }
@@ -1377,12 +1976,18 @@ inline ChaiFlatTable chaiServerTableFlat(const std::string& paired, const std::s
 // the a3m route: one file, its first record the query and the rest `source`, no key (insert_keys_for_sources
 // "uniprot" keys a uniprot file only)
 inline std::vector<ChaiTableRow> chaiA3mTable(const std::string& a3m, const std::string& source = "uniref90") {
-  std::vector<ChaiTableRow> t;
-  size_t i = 0;
-  chai_detail::chaiFastaForEach(a3m, [&](std::string_view, std::string_view seq) {
-    t.push_back({std::string(seq), i == 0 ? "query" : source, ""});
-    ++i;
-  });
+  ChaiFlatTable flat = chaiA3mTableFlat(a3m, 5);
+  std::vector<ChaiTableRow> t(flat.rows.size());
+  auto fillRange = [&](size_t lo, size_t hi, size_t) {
+    for (size_t k = lo; k < hi; ++k) {
+      const auto sv = flat.rows[k].seq;
+      t[k].seq.assign(sv.data(), sv.size());
+      if (k == 0) t[k].source.assign("query", 5);
+      else t[k].source = source;
+    }
+  };
+  if (flat.rows.size() >= 512) detail::parallelFor(flat.rows.size(), 256, fillRange);
+  else fillRange(0, flat.rows.size(), 0);
   return t;
 }
 // the ColabFold-server route (colabfold.py): the paired rows that are not all gaps, keyed by their index in the
@@ -1391,19 +1996,15 @@ inline std::vector<ChaiTableRow> chaiA3mTable(const std::string& a3m, const std:
 // that is the first HIT - chai-lab 0.6.1 drops the query of a single-protein job, and so does this)
 inline std::vector<ChaiTableRow> chaiServerTable(const std::string& paired, const std::string& unpaired) {
   static constexpr const char* kKnownNames[6] = {"BFD", "bfd_uniclust", "mgnify", "query", "uniprot", "uniref90"};
+  static constexpr size_t kKnownLens[6] = {3, 12, 6, 5, 7, 8};
   ChaiFlatTable flat = chaiServerTableFlat(paired, unpaired, true);
   std::vector<ChaiTableRow> t(flat.rows.size());
   auto fillRange = [&](size_t lo, size_t hi, size_t) {
-    std::string keyBuf;
     for (size_t k = lo; k < hi; ++k) {
       const ChaiFlatRow& r = flat.rows[k];
-      if (r.keyInt >= 0) {
-        keyBuf.clear();
-        chai_detail::appendUint(keyBuf, (size_t)r.keyInt);
-        t[k] = {std::string(r.seq), kKnownNames[r.sourceSlot], keyBuf};
-      } else {
-        t[k] = {std::string(r.seq), kKnownNames[r.sourceSlot], ""};
-      }
+      t[k].seq.assign(r.seq.data(), r.seq.size());
+      t[k].source.assign(kKnownNames[r.sourceSlot], kKnownLens[r.sourceSlot]);
+      if (r.keyInt >= 0) chai_detail::appendUint(t[k].key, (size_t)r.keyInt);
     }
   };
   if (flat.rows.size() >= 256) detail::parallelFor(flat.rows.size(), 256, fillRange);
@@ -1501,9 +2102,15 @@ inline std::vector<long> chaiParseIndices(const std::vector<ChaiTableRow>& table
 // aligned_pqt.py parse_aligned_pqt_to_msa_context: the quota over the groups in sorted name order, then the sort
 inline std::vector<ChaiTableRow> chaiParse(const std::vector<ChaiTableRow>& table) {
   std::vector<long> order = chai_detail::chaiParseIndices(table);
-  std::vector<ChaiTableRow> out;
-  out.reserve(order.size());
-  for (long i : order) out.push_back(table[i]);
+  const size_t n = order.size();
+  std::vector<ChaiTableRow> out(n);
+  if (n >= 1024) {
+    detail::parallelFor(n, 256, [&](size_t lo, size_t hi, size_t) {
+      for (size_t k = lo; k < hi; ++k) out[k] = table[(size_t)order[k]];
+    });
+  } else {
+    for (size_t k = 0; k < n; ++k) out[k] = table[(size_t)order[k]];
+  }
   return out;
 }
 
@@ -1587,66 +2194,165 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
     int& outDepth) {
   const long FULL_DEPTH = 16384, MAX_PAIRED = 8192;
   const uint64_t QUERY_KEY = packUkey(-999, -999);
-  std::vector<FlatU64IntMap> ukeys(nChains);
-  std::vector<std::vector<uint64_t>> order(nChains);
-  std::vector<int> idxScratch;
-  std::vector<int> editsBuf;
-  std::vector<int> rowList;
-  std::vector<uint64_t> rankOf;
-  std::vector<uint8_t> hasRank;
-
+  size_t totalDepth = 0;
+  int nMsas = 0, queryCount = 0;
   for (size_t c = 0; c < nChains; ++c) {
-    const int d = depths[c];
-    const int w = widths[c];
-    if (d <= 0) continue;
-    ukeys[c].init((size_t)std::max(1, d));
-    order[c].reserve((size_t)std::max(1, d));
-    ukeys[c].emplace(QUERY_KEY, 0);
-    order[c].push_back(QUERY_KEY);
-    if (d <= 1) continue;
+    totalDepth += (size_t)std::max(0, depths[c]);
+    if (depths[c] > 0) ++queryCount;
+    if (depths[c] > 1) ++nMsas;
+  }
 
-    // Check key range for fast CSR grouping (covers ColabFold server route keys 0..maxP).
+  // Per-chain scan: check if every chain qualifies for the zero-hash dense direct-index fast path
+  // (always true for ColabFold server keys 0..maxP with no duplicate keys within a chain).
+  struct ChainPrep {
     int maxKey = -1;
     size_t keyedCount = 0;
-    bool allNonNegSmall = true;
+    bool directOk = true;
+    std::vector<int> rowOfKey;   // direct path: key -> row (or -1)
+    std::vector<int> keyOrder;   // direct path: non-neg keys in first-seen row order
+    FlatU64IntMap ukeys;         // general path
+    std::vector<uint64_t> order; // general path
+  };
+  std::vector<ChainPrep> prep(nChains);
+  const bool parChains = nChains >= 2 && totalDepth >= 1024;
+
+  auto scanChain = [&](size_t c) {
+    ChainPrep& cp = prep[c];
+    const int d = depths[c];
+    if (d <= 1) return;
+    int maxK = -1;
+    size_t kCnt = 0;
     for (int r = 1; r < d; ++r) {
       const int k = keyAt(c, r);
       if (k < 0) continue;
-      ++keyedCount;
-      if (k > maxKey) maxKey = k;
+      ++kCnt;
+      if (k > maxK) maxK = k;
     }
-    if (keyedCount == 0) continue;
-
-    const uint8_t* qRow = w > 0 ? tokPtrs[c] : nullptr;
-    if ((size_t)maxKey > (size_t)d * 4 + 1024) allNonNegSmall = false;
-
-    if (allNonNegSmall) {
-      const size_t nKeys = (size_t)maxKey + 1;
-      std::vector<int> cnt(nKeys, 0);
-      bool anyDup = false;
-      for (int r = 1; r < d; ++r) {
-        const int k = keyAt(c, r);
-        if (k >= 0 && ++cnt[(size_t)k] > 1) anyDup = true;
+    cp.maxKey = maxK;
+    cp.keyedCount = kCnt;
+    if (kCnt == 0) return;
+    if ((size_t)maxK > 262144u || (size_t)maxK > (size_t)d * 4 + 1024) {
+      cp.directOk = false;
+      return;
+    }
+    cp.rowOfKey.assign((size_t)maxK + 1, -1);
+    cp.keyOrder.reserve(kCnt);
+    for (int r = 1; r < d; ++r) {
+      const int k = keyAt(c, r);
+      if (k < 0) continue;
+      if (cp.rowOfKey[(size_t)k] >= 0) {
+        cp.directOk = false;
+        std::vector<int>{}.swap(cp.rowOfKey);
+        std::vector<int>{}.swap(cp.keyOrder);
+        return;
       }
-      // Fast path when every non-negative key occurs at most once (always true for ColabFold server keys):
-      // edit distances are never read, so skip CSR/editsBuf/rankOf completely and emit packUkey(k, 0) directly.
-      if (!anyDup) {
-        for (int r = 1; r < d; ++r) {
-          const int k = keyAt(c, r);
-          if (k < 0) continue;
-          const uint64_t u = packUkey(k, 0);
-          auto [valPtr, inserted] = ukeys[c].emplace(u, r);
-          if (inserted) order[c].push_back(u);
-          else *valPtr = r;
+      cp.rowOfKey[(size_t)k] = r;
+      cp.keyOrder.push_back(k);
+    }
+  };
+  for (size_t c = 0; c < nChains; ++c) scanChain(c);
+
+  bool allDirect = true;
+  int globalMaxKey = -1;
+  size_t totalKeys = 0;
+  for (size_t c = 0; c < nChains; ++c) {
+    if (!prep[c].directOk) { allDirect = false; break; }
+    if (prep[c].maxKey > globalMaxKey) globalMaxKey = prep[c].maxKey;
+    totalKeys += prep[c].keyOrder.size();
+  }
+
+  if (allDirect) {
+    const bool hasQuery = (queryCount > 0 && queryCount >= nMsas);
+    std::vector<int> selectedKeys;
+    if (globalMaxKey >= 0 && totalKeys > 0) {
+      std::vector<int> keyCount((size_t)globalMaxKey + 1, 0);
+      std::vector<int> seenKeys;
+      seenKeys.reserve(std::min<size_t>(totalKeys, (size_t)globalMaxKey + 1));
+      for (size_t c = 0; c < nChains; ++c) {
+        for (int k : prep[c].keyOrder) {
+          if (keyCount[(size_t)k]++ == 0) seenKeys.push_back(k);
         }
+      }
+      const size_t maxExtra = (size_t)(MAX_PAIRED - (hasQuery ? 1 : 0));
+      selectedKeys.reserve(std::min(seenKeys.size(), maxExtra));
+      for (int k : seenKeys) {
+        if (keyCount[(size_t)k] >= nMsas && selectedKeys.size() < maxExtra) selectedKeys.push_back(k);
+      }
+    }
+    std::vector<std::vector<int>> rows(nChains);
+    std::vector<uint8_t> used;
+    outDepth = 0;
+    const size_t selTotal = (hasQuery ? 1u : 0u) + selectedKeys.size();
+    for (size_t c = 0; c < nChains; ++c) {
+      const int d = depths[c];
+      auto& rc = rows[c];
+      if (d <= 0) {
+        rc.assign(std::min<size_t>((size_t)FULL_DEPTH, selTotal), -1);
+        outDepth = std::max(outDepth, (int)rc.size());
         continue;
       }
-      rankOf.resize((size_t)d);
-      hasRank.assign((size_t)d, 0);
+      used.assign((size_t)d, 0);
+      rc.reserve(std::min<size_t>((size_t)FULL_DEPTH, selTotal + (size_t)d));
+      if (hasQuery) { rc.push_back(0); used[0] = 1; }
+      const auto& rok = prep[c].rowOfKey;
+      const int rokSz = (int)rok.size();
+      for (int k : selectedKeys) {
+        const int r = (k < rokSz) ? rok[(size_t)k] : -1;
+        rc.push_back(r);
+        if (r >= 0) used[(size_t)r] = 1;
+      }
+      for (int r = 0; r < d && (long)rc.size() < FULL_DEPTH; ++r) {
+        if (!used[(size_t)r]) rc.push_back(r);
+      }
+      if ((long)rc.size() > FULL_DEPTH) rc.resize(FULL_DEPTH);
+      outDepth = std::max(outDepth, (int)rc.size());
+    }
+    return rows;
+  }
+
+  // General path (supports duplicate keys with edit-distance tie-breaking and arbitrary sparse keys).
+  auto buildGeneralChain = [&](size_t c, bool intraPar) {
+    ChainPrep& cp = prep[c];
+    const int d = depths[c];
+    const int w = widths[c];
+    if (d <= 0) return;
+    cp.ukeys.init((size_t)std::max(1, d));
+    cp.order.reserve((size_t)std::max(1, d));
+    cp.ukeys.emplace(QUERY_KEY, 0);
+    cp.order.push_back(QUERY_KEY);
+    if (d <= 1 || cp.keyedCount == 0) return;
+
+    if (cp.directOk) {
+      for (int k : cp.keyOrder) {
+        const int r = cp.rowOfKey[(size_t)k];
+        const uint64_t u = packUkey(k, 0);
+        auto [valPtr, inserted] = cp.ukeys.emplace(u, r);
+        if (inserted) cp.order.push_back(u);
+        else *valPtr = r;
+      }
+      std::vector<int>{}.swap(cp.rowOfKey);
+      std::vector<int>{}.swap(cp.keyOrder);
+      return;
+    }
+
+    const uint8_t* qRow = w > 0 ? tokPtrs[c] : nullptr;
+    const bool allNonNegSmall = (size_t)cp.maxKey <= (size_t)d * 4 + 1024;
+    std::vector<uint64_t> rankOf((size_t)d);
+    std::vector<uint8_t> hasRank((size_t)d, 0);
+    std::vector<int> idxScratch;
+    std::vector<int> editsBuf;
+
+    if (allNonNegSmall) {
+      const size_t nKeys = (size_t)cp.maxKey + 1;
+      std::vector<int> cnt(nKeys, 0);
+      for (int r = 1; r < d; ++r) {
+        const int k = keyAt(c, r);
+        if (k >= 0) ++cnt[(size_t)k];
+      }
       std::vector<size_t> off(nKeys + 1, 0);
       for (size_t k = 0; k < nKeys; ++k) off[k + 1] = off[k] + (cnt[k] > 1 ? (size_t)cnt[k] : 0u);
       const size_t dupEntries = off[nKeys];
-      rowList.resize(dupEntries);
+      std::vector<int> rowList(dupEntries);
       editsBuf.resize(dupEntries);
       std::vector<size_t> cur(off.begin(), off.end() - 1);
       for (int r = 1; r < d; ++r) {
@@ -1662,26 +2368,24 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
       if (w == 0) {
         std::fill(editsBuf.begin(), editsBuf.end(), 0);
       } else {
-#if LF_CHAI_X86_AVX2
-        const bool useAvx2 = chaiHasAvx2();
-#endif
         auto computeEdits = [&](size_t lo, size_t hi, size_t) {
+#if LF_CHAI_X86_AVX512
+          const bool useAvx512 = chaiHasAvx512Bw();
+#else
+          const bool useAvx512 = false;
+#endif
+#if LF_CHAI_X86_AVX2
+          const bool useAvx2 = chaiHasAvx2();
+#else
+          const bool useAvx2 = false;
+#endif
           const uint8_t* base = tokPtrs[c];
           for (size_t p = lo; p < hi; ++p) {
             const uint8_t* rRow = base + (size_t)rowList[p] * (size_t)w;
-#if LF_CHAI_X86_AVX2
-            if (useAvx2 && w >= 32) {
-              editsBuf[p] = countDiffBytesAvx2(rRow, qRow, w);
-            } else
-#endif
-            {
-              int edits = 0;
-              for (int col = 0; col < w; ++col) edits += (rRow[col] != qRow[col]);
-              editsBuf[p] = edits;
-            }
+            editsBuf[p] = countDiffBytesWith(rRow, qRow, w, useAvx512, useAvx2);
           }
         };
-        if (dupEntries * (size_t)w >= (size_t)262144 && dupEntries >= 256)
+        if (intraPar && dupEntries * (size_t)w >= (size_t)262144 && dupEntries >= 256)
           detail::parallelFor(dupEntries, 256, computeEdits);
         else
           computeEdits(0, dupEntries, 0);
@@ -1702,17 +2406,12 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
         }
       }
     } else {
-      rankOf.resize((size_t)d);
-      hasRank.assign((size_t)d, 0);
       std::unordered_map<int, std::vector<int>> byKey;
-      byKey.reserve(keyedCount);
+      byKey.reserve(cp.keyedCount);
       for (int r = 1; r < d; ++r) {
         const int k = keyAt(c, r);
         if (k >= 0) byKey[k].push_back(r);
       }
-#if LF_CHAI_X86_AVX2
-      const bool useAvx2 = chaiHasAvx2();
-#endif
       const uint8_t* base = tokPtrs[c];
       for (auto& kv : byKey) {
         // torch.argsort over the edits, zipped with the rows in their own order (chai's: the argsort's VALUES, not
@@ -1728,18 +2427,21 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
           if (w == 0) {
             std::fill(editsBuf.begin(), editsBuf.end(), 0);
           } else {
+            const bool useAvx512 =
+#if LF_CHAI_X86_AVX512
+                chaiHasAvx512Bw();
+#else
+                false;
+#endif
+            const bool useAvx2 =
+#if LF_CHAI_X86_AVX2
+                chaiHasAvx2();
+#else
+                false;
+#endif
             for (size_t i = 0; i < n; ++i) {
               const uint8_t* rRow = base + (size_t)vec[i] * (size_t)w;
-#if LF_CHAI_X86_AVX2
-              if (useAvx2 && w >= 32) {
-                editsBuf[i] = countDiffBytesAvx2(rRow, qRow, w);
-              } else
-#endif
-              {
-                int edits = 0;
-                for (int col = 0; col < w; ++col) edits += (rRow[col] != qRow[col]);
-                editsBuf[i] = edits;
-              }
+              editsBuf[i] = countDiffBytesWith(rRow, qRow, w, useAvx512, useAvx2);
             }
           }
           idxScratch.resize(n);
@@ -1759,24 +2461,28 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
     for (int r = 1; r < d; ++r) {
       if (!hasRank[(size_t)r]) continue;
       const uint64_t u = rankOf[(size_t)r];
-      auto [valPtr, inserted] = ukeys[c].emplace(u, r);
-      if (inserted) order[c].push_back(u);
+      auto [valPtr, inserted] = cp.ukeys.emplace(u, r);
+      if (inserted) cp.order.push_back(u);
       else *valPtr = r;
     }
+  };
+
+  if (parChains) {
+    detail::parallelFor(nChains, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t c = lo; c < hi; ++c) buildGeneralChain(c, false);
+    });
+  } else {
+    for (size_t c = 0; c < nChains; ++c) buildGeneralChain(c, true);
   }
 
-  int nMsas = 0;
   size_t totalOrder = 0;
-  for (size_t c = 0; c < nChains; ++c) {
-    nMsas += depths[c] > 1;
-    totalOrder += order[c].size();
-  }
+  for (size_t c = 0; c < nChains; ++c) totalOrder += prep[c].order.size();
   FlatU64IntMap count;
   count.init(std::max<size_t>(1, totalOrder));
   std::vector<uint64_t> seen;
   seen.reserve(totalOrder);
   for (size_t c = 0; c < nChains; ++c) {
-    for (uint64_t u : order[c]) {
+    for (uint64_t u : prep[c].order) {
       auto [valPtr, inserted] = count.emplace(u, 0);
       if (inserted) seen.push_back(u);
       ++(*valPtr);
@@ -1790,22 +2496,29 @@ inline std::vector<std::vector<int>> computeChaiJoinRows(
 
   // each chain's rows: the selected ones (a missing one a padding row), then the rest in order, cut at FULL_DEPTH
   std::vector<std::vector<int>> rows(nChains);
-  outDepth = 0;
-  std::vector<uint8_t> used;
-  for (size_t c = 0; c < nChains; ++c) {
-    used.assign((size_t)depths[c], 0);
-    rows[c].reserve(std::min<size_t>((size_t)FULL_DEPTH, selected.size() + (size_t)depths[c]));
+  auto assembleRows = [&](size_t c) {
+    std::vector<uint8_t> used((size_t)depths[c], 0);
+    auto& rc = rows[c];
+    rc.reserve(std::min<size_t>((size_t)FULL_DEPTH, selected.size() + (size_t)depths[c]));
     for (uint64_t u : selected) {
-      const int r = ukeys[c].findOr(u, -1);
-      rows[c].push_back(r);
+      const int r = prep[c].ukeys.findOr(u, -1);
+      rc.push_back(r);
       if (r >= 0) used[(size_t)r] = 1;
     }
-    for (int r = 0; r < depths[c] && (long)rows[c].size() < FULL_DEPTH; ++r) {
-      if (!used[(size_t)r]) rows[c].push_back(r);
+    for (int r = 0; r < depths[c] && (long)rc.size() < FULL_DEPTH; ++r) {
+      if (!used[(size_t)r]) rc.push_back(r);
     }
-    if ((long)rows[c].size() > FULL_DEPTH) rows[c].resize(FULL_DEPTH);
-    outDepth = std::max(outDepth, (int)rows[c].size());
+    if ((long)rc.size() > FULL_DEPTH) rc.resize(FULL_DEPTH);
+  };
+  if (nChains >= 2 && totalDepth >= 2048) {
+    detail::parallelFor(nChains, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t c = lo; c < hi; ++c) assembleRows(c);
+    });
+  } else {
+    for (size_t c = 0; c < nChains; ++c) assembleRows(c);
   }
+  outDepth = 0;
+  for (size_t c = 0; c < nChains; ++c) outDepth = std::max(outDepth, (int)rows[c].size());
   return rows;
 }
 
@@ -1858,15 +2571,15 @@ inline void chaiJoinIntoBatch(Batch& b,
 
   const size_t fullCells = (size_t)depth * (size_t)tokens;
   const bool usePrepack = prepack.active();
-  bool useHashOnlyDedup = usePrepack && allCoveredOnce && fullCells > 0 &&
+  bool useHashOnlyDedup = allCoveredOnce && fullCells > 0 &&
                           preChainHashes != nullptr && preChainHashes->size() == nChains;
   for (size_t c = 0; useHashOnlyDedup && c < nChains; ++c) {
     if (widths[c] > 0 && (*preChainHashes)[c].size() != (size_t)depths[c]) useHashOnlyDedup = false;
   }
 
   // drop_duplicates over the joined tokens: the first of each, in order.
-  // When prepacking with disjoint full coverage and per-chain row hashes, dedup directly over chain slices
-  // without materializing or hashing a full depth x tokens intermediate token matrix.
+  // With disjoint full coverage and per-chain row hashes, dedup directly over chain slices without
+  // materializing, re-hashing, or compacting a full depth x tokens intermediate token matrix.
   std::vector<int> keptRows;
   keptRows.reserve((size_t)depth);
   std::unique_ptr<uint8_t[]> joinedTok;
@@ -1880,16 +2593,20 @@ inline void chaiJoinIntoBatch(Batch& b,
       if (widths[c] > 0) padHash[c] = hashBytes(padBuf.data(), (size_t)widths[c]);
     constexpr uint64_t HK0 = 0x9e3779b97f4a7c15ULL, HK1 = 0xbf58476d1ce4e5b9ULL;
     std::vector<uint64_t> rowHashes((size_t)depth);
-    for (int i = 0; i < depth; ++i) {
-      uint64_t h = HK0;
-      for (size_t c = 0; c < nChains; ++c) {
-        if (widths[c] == 0) continue;
-        const int r = ((size_t)i < rows[c].size()) ? rows[c][(size_t)i] : -1;
-        h = (h ^ ((r >= 0) ? (*preChainHashes)[c][(size_t)r] : padHash[c])) * HK1;
-        h ^= h >> 31;
+    auto hashSlice = [&](size_t lo, size_t hi, size_t) {
+      for (size_t i = lo; i < hi; ++i) {
+        uint64_t h = HK0;
+        for (size_t c = 0; c < nChains; ++c) {
+          if (widths[c] == 0) continue;
+          const int r = (i < rows[c].size()) ? rows[c][i] : -1;
+          h = (h ^ ((r >= 0) ? (*preChainHashes)[c][(size_t)r] : padHash[c])) * HK1;
+          h ^= h >> 31;
+        }
+        rowHashes[i] = hashU64(h);
       }
-      rowHashes[(size_t)i] = hashU64(h);
-    }
+    };
+    if ((size_t)depth * nChains >= 262144 && depth >= 2048) detail::parallelFor((size_t)depth, 512, hashSlice);
+    else hashSlice(0, (size_t)depth, 0);
     auto rowsEqual = [&](int a, int bRow) -> bool {
       for (size_t c = 0; c < nChains; ++c) {
         const int w = widths[c];
@@ -1999,15 +2716,19 @@ inline void chaiJoinIntoBatch(Batch& b,
     srcDst = prepack.allocSource(totalCells);
     prDst = prepack.allocPaired(totalCells);
   } else {
-    auto compactMsa = [&]() {
-      if (tokens > 0 && outDepth < depth) {
-        for (int outR = 0; outR < outDepth; ++outR) {
-          const int r = keptRows[outR];
-          if (outR != r)
-            std::memcpy(msaU8 + (size_t)outR * (size_t)tokens, msaU8 + (size_t)r * (size_t)tokens, (size_t)tokens);
+    auto compactOrResizeMsa = [&]() {
+      if (useHashOnlyDedup) {
+        b.msa.resize(totalCells);
+      } else {
+        if (tokens > 0 && outDepth < depth) {
+          for (int outR = 0; outR < outDepth; ++outR) {
+            const int r = keptRows[outR];
+            if (outR != r)
+              std::memcpy(msaU8 + (size_t)outR * (size_t)tokens, msaU8 + (size_t)r * (size_t)tokens, (size_t)tokens);
+          }
         }
+        b.msa.resize(totalCells);
       }
-      b.msa.resize(totalCells);
     };
     if (allCoveredOnce) {
       if (totalCells >= (size_t)262144) {
@@ -2017,11 +2738,11 @@ inline void chaiJoinIntoBatch(Batch& b,
             else if (k == 1) { b.msaPaired.clear(); b.msaPaired.resize(totalCells); }
             else if (k == 2) { b.msaMask.clear(); b.msaMask.resize(totalCells); }
             else if (k == 3) { b.deletionMatrix.clear(); b.deletionMatrix.resize(totalCells); }
-            else compactMsa();
+            else compactOrResizeMsa();
           }
         });
       } else {
-        compactMsa();
+        compactOrResizeMsa();
         b.msaMask.clear(); b.msaMask.resize(totalCells);
         b.deletionMatrix.clear(); b.deletionMatrix.resize(totalCells);
         b.msaSource.resize(totalCells);
@@ -2035,11 +2756,11 @@ inline void chaiJoinIntoBatch(Batch& b,
             else if (k == 1) b.msaPaired.assign(totalCells, 0);
             else if (k == 2) b.msaMask.assign(totalCells, 0);
             else if (k == 3) b.deletionMatrix.assign(totalCells, 0);
-            else compactMsa();
+            else compactOrResizeMsa();
           }
         });
       } else {
-        compactMsa();
+        compactOrResizeMsa();
         b.msaMask.assign(totalCells, 0);
         b.deletionMatrix.assign(totalCells, 0);
         b.msaSource.assign(totalCells, 4);
@@ -2060,23 +2781,19 @@ inline void chaiJoinIntoBatch(Batch& b,
     }
   }
 
-  // Row-outer, chain-inner scatter keeps each output row hot in L1 cache and packs directly into prepack arrays.
+  // Row-outer, chain-inner scatter keeps each output row hot in L1 cache and packs directly into output/prepack arrays.
   const bool fastExact = allCoveredOnce;
+  const bool writeMsaInScatter = (!usePrepack && useHashOnlyDedup);
+#if LF_CHAI_X86_AVX512
+  const bool useAvx512 = chaiHasAvx512Bw();
+#else
+  const bool useAvx512 = false;
+#endif
 #if LF_CHAI_X86_AVX2
   const bool useAvx2 = chaiHasAvx2();
+#else
+  const bool useAvx2 = false;
 #endif
-  auto fillI32 = [&](int* dst, size_t n, int val) {
-#if LF_CHAI_X86_AVX2
-    if (useAvx2 && n >= 8) { fillInt32Avx2(dst, n, val); return; }
-#endif
-    std::fill_n(dst, n, val);
-  };
-  auto packRun = [&](int* dst, const uint8_t* tok, const uint8_t* del, size_t n) {
-#if LF_CHAI_X86_AVX2
-    if (useAvx2 && n >= 8) { packChaiRunAvx2(dst, tok, del, n); return; }
-#endif
-    for (size_t k = 0; k < n; ++k) dst[k] = (int)tok[k] | ((int)del[k] << 8) | (1 << 16);
-  };
   auto scatterRest = [&](size_t lo, size_t hi, size_t) {
     for (size_t outRu = lo; outRu < hi; ++outRu) {
       const size_t i = (size_t)keptRows[outRu];
@@ -2091,12 +2808,13 @@ inline void chaiJoinIntoBatch(Batch& b,
       int* pkRow = pkDst ? (pkDst + rowBase) : nullptr;
       int* rowSrc = (pkDst ? srcDst : b.msaSource.data()) + rowBase;
       int* rowPaired = (pkDst ? prDst : b.msaPaired.data()) + rowBase;
+      int8_t* msaRow = writeMsaInScatter ? (b.msa.data() + rowBase) : nullptr;
       uint8_t* rowDel = pkDst ? nullptr : (b.deletionMatrix.data() + rowBase);
       uint8_t* rowMask = pkDst ? nullptr : (b.msaMask.data() + rowBase);
       if (pkRow && !fastExact) {
-        fillI32(pkRow, (size_t)tokens, (int)PAD);
-        fillI32(rowSrc, (size_t)tokens, 4);
-        fillI32(rowPaired, (size_t)tokens, 0);
+        fillInt32With(pkRow, (size_t)tokens, (int)PAD, useAvx512, useAvx2);
+        fillInt32With(rowSrc, (size_t)tokens, 4, useAvx512, useAvx2);
+        fillInt32With(rowPaired, (size_t)tokens, 0, useAvx512, useAvx2);
       }
       for (size_t c = 0; c < nChains; ++c) {
         const ChaiCompactContext& m = chains[c];
@@ -2108,12 +2826,14 @@ inline void chaiJoinIntoBatch(Batch& b,
           if (!fastExact) continue;
           if (isContig[c]) {
             const int dst0 = tokMap[0];
-            if (pkRow) { fillI32(pkRow + dst0, w, (int)PAD); fillI32(rowPaired + dst0, w, 0); }
-            fillI32(rowSrc + dst0, w, 4);
+            if (pkRow) { fillInt32With(pkRow + dst0, w, (int)PAD, useAvx512, useAvx2); fillInt32With(rowPaired + dst0, w, 0, useAvx512, useAvx2); }
+            else if (msaRow) std::memset(msaRow + dst0, PAD, w);
+            fillInt32With(rowSrc + dst0, w, 4, useAvx512, useAvx2);
           } else {
             for (int k = 0; k < m.width; ++k) {
               const int t = tokMap[k];
               if (pkRow) { pkRow[t] = (int)PAD; rowPaired[t] = 0; }
+              else if (msaRow) msaRow[t] = (int8_t)PAD;
               rowSrc[t] = 4;
             }
           }
@@ -2122,27 +2842,29 @@ inline void chaiJoinIntoBatch(Batch& b,
         const int srcVal = (int)m.rowSource[(size_t)r];
         const int kVal = m.rowKey[(size_t)r];
         const int pVal = (kVal >= 0 && kVal == rowKey0) ? 1 : 0;
+        const uint8_t* tSrc = m.tokens.get() + (size_t)r * w;
         const uint8_t* dSrc = m.deletions.get() + (size_t)r * w;
         if (isContig[c]) {
           const int dst0 = tokMap[0];
           if (pkRow) {
-            packRun(pkRow + dst0, m.tokens.get() + (size_t)r * w, dSrc, w);
-            fillI32(rowSrc + dst0, w, srcVal);
-            fillI32(rowPaired + dst0, w, pVal);
+            packChaiRunWith(pkRow + dst0, tSrc, dSrc, w, useAvx512, useAvx2);
+            fillInt32With(rowSrc + dst0, w, srcVal, useAvx512, useAvx2);
+            fillInt32With(rowPaired + dst0, w, pVal, useAvx512, useAvx2);
           } else {
+            if (msaRow) std::memcpy(msaRow + dst0, tSrc, w);
             std::memcpy(rowDel + dst0, dSrc, w);
             std::memset(rowMask + dst0, 1, w);
-            fillI32(rowSrc + dst0, w, srcVal);
-            if (pVal != 0 || !fastExact) fillI32(rowPaired + dst0, w, pVal);
+            fillInt32With(rowSrc + dst0, w, srcVal, useAvx512, useAvx2);
+            if (pVal != 0 || !fastExact) fillInt32With(rowPaired + dst0, w, pVal, useAvx512, useAvx2);
           }
         } else {
-          const uint8_t* tSrc = m.tokens.get() + (size_t)r * w;
           for (int k = 0; k < m.width; ++k) {
             const int t = tokMap[k];
             if (pkRow) {
               pkRow[t] = (int)tSrc[k] | ((int)dSrc[k] << 8) | (1 << 16);
               rowPaired[t] = pVal;
             } else {
+              if (msaRow) msaRow[t] = (int8_t)tSrc[k];
               rowDel[t] = dSrc[k];
               rowMask[t] = 1;
               if (pVal != 0 || !fastExact) rowPaired[t] = pVal;
@@ -2157,9 +2879,9 @@ inline void chaiJoinIntoBatch(Batch& b,
           for (const auto& sp : ligSpans)
             for (int t = sp.first; t < sp.second; ++t) pkRow[t] = (pkRow[t] & ~0xFF) | ligTok;
         } else {
-          int8_t* msaRow = b.msa.data() + rowBase;
+          int8_t* ligRow = b.msa.data() + rowBase;
           for (const auto& sp : ligSpans)
-            std::memset(msaRow + sp.first, (unsigned char)ligTok, (size_t)(sp.second - sp.first));
+            std::memset(ligRow + sp.first, (unsigned char)ligTok, (size_t)(sp.second - sp.first));
         }
       }
     }
@@ -2177,89 +2899,148 @@ inline ChaiJoined chaiJoin(const std::vector<ChaiContext>& chains, const std::ve
   constexpr int PAD = 31;                    // chai's ':' (32) in this port's alphabet, whose gap 21 is chai's 31
   const size_t nChains = chains.size();
   // Fast path when all chain tokens fit in uint8_t (0..255, always true for amino/gap/pad codes).
-  bool allByteTok = true;
+  // Fuse range check and narrowing into one pass (parallelized across chains for large inputs).
   std::vector<int> depths(nChains), widths(nChains);
-  for (size_t c = 0; c < nChains && allByteTok; ++c) {
+  size_t totalInToks = 0;
+  for (size_t c = 0; c < nChains; ++c) {
     depths[c] = chains[c].depth;
     widths[c] = chains[c].width;
-    for (int v : chains[c].tokens) {
-      if ((unsigned)v > 255u) { allByteTok = false; break; }
-    }
+    totalInToks += chains[c].tokens.size();
   }
-  if (allByteTok) {
-    std::vector<std::vector<uint8_t>> byteTok(nChains);
-    std::vector<const uint8_t*> tokPtrs(nChains, nullptr);
-    for (size_t c = 0; c < nChains; ++c) {
-      byteTok[c].resize(chains[c].tokens.size());
-      for (size_t i = 0; i < byteTok[c].size(); ++i) byteTok[c][i] = (uint8_t)chains[c].tokens[i];
-      tokPtrs[c] = byteTok[c].data();
+  std::atomic<uint8_t> allByteTok{1};
+  std::vector<std::vector<uint8_t>> byteTok(nChains);
+  std::vector<const uint8_t*> tokPtrs(nChains, nullptr);
+  auto cvtChain = [&](size_t c) {
+    if (!allByteTok.load(std::memory_order_relaxed)) return;
+    const auto& src = chains[c].tokens;
+    const size_t n = src.size();
+    auto& dst = byteTok[c];
+    dst.resize(n);
+    const int* sp = src.data();
+    uint8_t* dp = dst.data();
+    uint32_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t v = (uint32_t)sp[i];
+      bad |= (v & ~255u);
+      dp[i] = (uint8_t)v;
     }
+    if (bad != 0u) allByteTok.store(0, std::memory_order_relaxed);
+    else tokPtrs[c] = dp;
+  };
+  if (nChains >= 2 && totalInToks >= 131072) {
+    detail::parallelFor(nChains, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t c = lo; c < hi; ++c) cvtChain(c);
+    });
+  } else {
+    for (size_t c = 0; c < nChains; ++c) cvtChain(c);
+  }
+  if (allByteTok.load(std::memory_order_relaxed)) {
     int depth = 0;
     std::vector<std::vector<int>> rows = chai_detail::computeChaiJoinRows(
         nChains, depths, widths, tokPtrs,
         [&](size_t c, int r) { return chains[c].width > 0 ? chains[c].key[(size_t)r * (size_t)chains[c].width] : -1; },
         depth);
-    // Compact tok (0..31 -> uint8_t) & src (0..4 -> uint8_t) cut peak memory and speed up dedup hashing 4x.
-    std::vector<uint8_t> tok((size_t)depth * (size_t)tokens, (uint8_t)PAD);
-    for (size_t c = 0; c < nChains; ++c) {
-      const ChaiContext& m = chains[c];
-      if (m.width == 0) continue;
-      const int* tokMap = tokenOf[c].data();
-      const uint8_t* srcTok = byteTok[c].data();
-      for (size_t i = 0; i < rows[c].size(); ++i) {
-        const int r = rows[c][i];
-        if (r < 0) continue;
-        uint8_t* dst = tok.data() + i * (size_t)tokens;
-        const uint8_t* src = srcTok + (size_t)r * (size_t)m.width;
-        for (int k = 0; k < m.width; ++k) dst[tokMap[k]] = src[k];
-      }
+    const size_t fullCells = (size_t)depth * (size_t)tokens;
+    std::vector<uint8_t> tok(fullCells, (uint8_t)PAD);
+    if (fullCells > 0) {
+      auto scatterTok = [&](size_t lo, size_t hi, size_t) {
+        for (size_t i = lo; i < hi; ++i) {
+          uint8_t* dst = tok.data() + i * (size_t)tokens;
+          for (size_t c = 0; c < nChains; ++c) {
+            const ChaiContext& m = chains[c];
+            if (m.width == 0 || i >= rows[c].size()) continue;
+            const int r = rows[c][i];
+            if (r < 0) continue;
+            const int* tokMap = tokenOf[c].data();
+            const uint8_t* src = byteTok[c].data() + (size_t)r * (size_t)m.width;
+            for (int k = 0; k < m.width; ++k) dst[tokMap[k]] = src[k];
+          }
+        }
+      };
+      if (fullCells >= (size_t)262144 && depth >= 256)
+        detail::parallelFor((size_t)depth, 128, scatterTok);
+      else
+        scatterTok(0, (size_t)depth, 0);
     }
     chai_detail::FlatByteRowSet distinct;
     distinct.init(tok.data(), (size_t)tokens, (size_t)depth);
     std::vector<int> keptRows;
     keptRows.reserve((size_t)depth);
-    for (int r = 0; r < depth; ++r) {
-      if (distinct.insert(r)) keptRows.push_back(r);
+    if (fullCells >= (size_t)262144 && depth >= 256) {
+      std::vector<uint64_t> rowHashes((size_t)depth);
+#if LF_CHAI_X86_SSE42 && !defined(__CUDACC__)
+      const bool useSse42 = chai_detail::chaiHasSse42();
+#else
+      const bool useSse42 = false;
+#endif
+      detail::parallelFor((size_t)depth, 128, [&](size_t lo, size_t hi, size_t) {
+        for (size_t r = lo; r < hi; ++r)
+          rowHashes[r] = chai_detail::hashBytesWith(tok.data() + r * (size_t)tokens, (size_t)tokens, useSse42);
+      });
+      for (int r = 0; r < depth; ++r) {
+        if (r + 16 < depth) distinct.prefetchSlot(rowHashes[(size_t)(r + 16)]);
+        if (distinct.insertWithHash(r, rowHashes[(size_t)r])) keptRows.push_back(r);
+      }
+    } else {
+      for (int r = 0; r < depth; ++r) if (distinct.insert(r)) keptRows.push_back(r);
     }
     ChaiJoined j;
     j.depth = (int)keptRows.size();
     const size_t totalCells = (size_t)j.depth * (size_t)tokens;
-    j.tokens.resize(totalCells);
-    j.deletions.assign(totalCells, 0);
-    j.mask.assign(totalCells, 0);
-    j.source.assign(totalCells, 4);
-    j.paired.assign(totalCells, 0);
-    std::vector<int> rowKey((size_t)tokens, -1);
-    for (int outR = 0; outR < j.depth; ++outR) {
-      const int r = keptRows[outR];
-      const size_t dstOff = (size_t)outR * (size_t)tokens;
-      const uint8_t* tSrc = tok.data() + (size_t)r * (size_t)tokens;
-      for (int t = 0; t < tokens; ++t) j.tokens[dstOff + t] = (int)tSrc[t];
-      if (tokens == 0) continue;
-      std::fill(rowKey.begin(), rowKey.end(), -1);
-      for (size_t c = 0; c < nChains; ++c) {
-        if ((size_t)r >= rows[c].size()) continue;
-        const int sr = rows[c][(size_t)r];
-        if (sr < 0) continue;
-        const ChaiContext& m = chains[c];
-        const int* tokMap = tokenOf[c].data();
-        const size_t srcBase = (size_t)sr * (size_t)m.width;
-        for (int k = 0; k < m.width; ++k) {
-          const int t = tokMap[k];
-          const size_t from = srcBase + (size_t)k;
+    if (totalCells >= (size_t)262144) {
+      detail::parallelFor(5, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t k = lo; k < hi; ++k) {
+          if (k == 0) j.tokens.resize(totalCells);
+          else if (k == 1) j.deletions.assign(totalCells, 0);
+          else if (k == 2) j.mask.assign(totalCells, 0);
+          else if (k == 3) j.source.assign(totalCells, 4);
+          else j.paired.assign(totalCells, 0);
+        }
+      });
+    } else {
+      j.tokens.resize(totalCells);
+      j.deletions.assign(totalCells, 0);
+      j.mask.assign(totalCells, 0);
+      j.source.assign(totalCells, 4);
+      j.paired.assign(totalCells, 0);
+    }
+    if (j.depth == 0 || tokens == 0) return j;
+    auto scatterJoined = [&](size_t lo, size_t hi, size_t) {
+      std::vector<int> rowKey((size_t)tokens, -1);
+      for (size_t outR = lo; outR < hi; ++outR) {
+        const int r = keptRows[outR];
+        const size_t dstOff = outR * (size_t)tokens;
+        const uint8_t* tSrc = tok.data() + (size_t)r * (size_t)tokens;
+        for (int t = 0; t < tokens; ++t) j.tokens[dstOff + (size_t)t] = (int)tSrc[t];
+        std::fill(rowKey.begin(), rowKey.end(), -1);
+        for (size_t c = 0; c < nChains; ++c) {
+          if ((size_t)r >= rows[c].size()) continue;
+          const int sr = rows[c][(size_t)r];
+          if (sr < 0) continue;
+          const ChaiContext& m = chains[c];
+          const int* tokMap = tokenOf[c].data();
+          const size_t srcBase = (size_t)sr * (size_t)m.width;
+          for (int k = 0; k < m.width; ++k) {
+            const int t = tokMap[k];
+            const size_t from = srcBase + (size_t)k;
+            const size_t at = dstOff + (size_t)t;
+            j.deletions[at] = m.deletions[from];
+            j.mask[at] = m.mask[from];
+            j.source[at] = m.mask[from] ? m.source[from] : 4;
+            rowKey[(size_t)t] = m.key[from];
+          }
+        }
+        const int rowKey0 = rowKey[0];
+        for (int t = 0; t < tokens; ++t) {
           const size_t at = dstOff + (size_t)t;
-          j.deletions[at] = m.deletions[from];
-          j.mask[at] = m.mask[from];
-          j.source[at] = m.mask[from] ? m.source[from] : 4;
-          rowKey[(size_t)t] = m.key[from];
+          j.paired[at] = j.mask[at] && rowKey[(size_t)t] >= 0 && rowKey[(size_t)t] == rowKey0 ? 1 : 0;
         }
       }
-      const int rowKey0 = rowKey[0];
-      for (int t = 0; t < tokens; ++t) {
-        const size_t at = dstOff + (size_t)t;
-        j.paired[at] = j.mask[at] && rowKey[(size_t)t] >= 0 && rowKey[(size_t)t] == rowKey0 ? 1 : 0;
-      }
-    }
+    };
+    if (totalCells >= (size_t)262144 && j.depth >= 256)
+      detail::parallelFor((size_t)j.depth, 128, scatterJoined);
+    else
+      scatterJoined(0, (size_t)j.depth, 0);
     return j;
   }
 
