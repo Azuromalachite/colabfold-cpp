@@ -137,7 +137,10 @@ inline double jsNumberOf(const std::string& text) {
   if (t.empty()) return 0;
   if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
     for (size_t i = 2; i < t.size(); ++i) if (!std::isxdigit((unsigned char)t[i])) return NAN;
-    return (double)std::stoull(t.substr(2), nullptr, 16);
+    // (past 16 hex digits std::stoull threw a raw std::out_of_range - "Error: stoull: out of range", naming no flag -
+    //  where this returns a number for everything else. A hex integer is a hex float with exponent p0, which strtod
+    //  rounds once, as Number() does, giving Infinity where the value is past a double, as Number() also does)
+    return std::strtod((t + "p0").c_str(), nullptr);
   }
   size_t i = 0;
   if (t[i] == '+' || t[i] == '-') ++i;
