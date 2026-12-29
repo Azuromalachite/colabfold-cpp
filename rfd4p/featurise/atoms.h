@@ -670,15 +670,42 @@ inline void realizeExpandableSegments(AtomArray& a, PipelineRng& prng,
     single.site.occupancy[0] = 0.0;
     single.ann.ints["_expseg_uid"][0] = k;
     if (segLen > 0) {
-      vector<AtomArray> stubs;
-      for (int sIdx = 0; sIdx < segLen; ++sIdx) {
-        AtomArray st = single;
-        st.site.resId[0] = baseResId + sIdx;
-        st.site.authSeqId[0] = baseResId + sIdx;
-        stubs.push_back(std::move(st));
+      if ((int64_t)baseResId + (int64_t)(segLen - 1) > (int64_t)INT32_MAX) {
+        throw std::runtime_error("realizeExpandableSegments: residue index overflow");
       }
-      AtomArray run = concat(stubs);
-      run.bonds.clear();
+      const size_t L = (size_t)segLen;
+      AtomArray run;
+      run.site.extra = single.site.extra;
+      run.site.noBFactorColumn = single.site.noBFactorColumn;
+      run.site.n = L;
+      forEachColumnPair(run, single, [L](auto& dst, const auto& src) {
+        if (src.size() == 1) dst.assign(L, src[0]);
+      });
+      for (const auto& [nm, v] : single.ann.ints) {
+        if (v.size() == 1) run.ann.ints[nm].assign(L, v[0]);
+      }
+      for (const auto& [nm, v] : single.ann.strings) {
+        if (v.size() == 1) run.ann.strings[nm].assign(L, v[0]);
+      }
+      for (const auto& [nm, v] : single.ann.floats) {
+        if (v.size() == 3) {
+          auto& dst = run.ann.floats[nm];
+          dst.reserve(L * 3);
+          for (size_t i = 0; i < L; ++i) {
+            dst.push_back(v[0]);
+            dst.push_back(v[1]);
+            dst.push_back(v[2]);
+          }
+        } else if (v.size() == 1) {
+          run.ann.floats[nm].assign(L, v[0]);
+        }
+      }
+      for (int sIdx = 0; sIdx < segLen; ++sIdx) {
+        const int rid = (int)((int64_t)baseResId + (int64_t)sIdx);
+        run.site.resId[(size_t)sIdx] = rid;
+        run.site.authSeqId[(size_t)sIdx] = rid;
+      }
+      run.bonds.reserve(L > 0 ? L - 1 : 0);
       for (int sIdx = 0; sIdx + 1 < segLen; ++sIdx) {
         run.bonds.push_back({sIdx, sIdx + 1, tables::BT_SINGLE});
       }
@@ -687,12 +714,19 @@ inline void realizeExpandableSegments(AtomArray& a, PipelineRng& prng,
     if (idx + 1 < (int)a.n()) {
       AtomArray suffix = slice(a, idx + 1, (int)a.n());
       if (segLen != 1) {
+        const int64_t delta = (int64_t)segLen - 1;
         for (size_t i = 0; i < suffix.n(); ++i) {
           const string cid =
               suffix.ids.chainIid.empty() ? suffix.site.chainId[i] : suffix.ids.chainIid[i];
           if (cid != chainIid) continue;
-          suffix.site.resId[i] += segLen - 1;
-          suffix.site.authSeqId[i] += segLen - 1;
+          const int64_t nr = (int64_t)suffix.site.resId[i] + delta;
+          const int64_t na = (int64_t)suffix.site.authSeqId[i] + delta;
+          if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX ||
+              na < (int64_t)INT32_MIN || na > (int64_t)INT32_MAX) {
+            throw std::runtime_error("realizeExpandableSegments: suffix residue index overflow");
+          }
+          suffix.site.resId[i] = (int)nr;
+          suffix.site.authSeqId[i] = (int)na;
         }
       }
       parts.push_back(std::move(suffix));
@@ -1141,6 +1175,23 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
     fprintf(stderr, "%s\n", why.c_str());
     exit(1);
   };
+  auto parseOpDouble = [](const string& raw) -> double {
+    const char* const beg = raw.data();
+    const char* const endAll = beg + raw.size();
+    const char* p = beg;
+    while (p < endAll && std::isspace((unsigned char)*p)) ++p;
+    if (p == endAll) return NAN;
+    const char* q = p;
+    if (*q == '+' || *q == '-') ++q;
+    // Reject C99 hex floats (0x/0X) and embedded NUL bytes; require a standard decimal number.
+    if (q + 1 < endAll && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) return NAN;
+    if (std::memchr(beg, '\0', raw.size()) != nullptr) return NAN;
+    char* end = nullptr;
+    const double val = std::strtod(p, &end);
+    if (end == p) return NAN;
+    while (end < endAll && std::isspace((unsigned char)*end)) ++end;
+    return (end == endAll && std::isfinite(val)) ? val : NAN;
+  };
   std::map<string, std::array<double, 12>> transform;
   if (const vector<string>* opIds = col("pdbx_struct_oper_list", "id")) {
     for (size_t r = 0; r < opIds->size(); ++r) {
@@ -1148,10 +1199,10 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
       for (int i = 1; i <= 3; ++i) {
         for (int j = 1; j <= 3; ++j) {
           const vector<string>* v = col("pdbx_struct_oper_list", "matrix[" + std::to_string(i) + "][" + std::to_string(j) + "]");
-          m[(i - 1) * 3 + (j - 1)] = v && r < v->size() ? atof((*v)[r].c_str()) : NAN;
+          m[(i - 1) * 3 + (j - 1)] = v && r < v->size() ? parseOpDouble((*v)[r]) : NAN;
         }
         const vector<string>* t = col("pdbx_struct_oper_list", "vector[" + std::to_string(i) + "]");
-        m[9 + i - 1] = t && r < t->size() ? atof((*t)[r].c_str()) : NAN;
+        m[9 + i - 1] = t && r < t->size() ? parseOpDouble((*t)[r]) : NAN;
       }
       transform[(*opIds)[r]] = m;
     }
@@ -1171,9 +1222,7 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
       stop("assembly 1 makes " + std::to_string(ops.size()) + " copies of chains " + list + " (operators " + expr +
            "); this port takes one copy of each chain - write the copies out as chains of their own");
     }
-    string name;
-    for (const string& step : ops[0]) name += step;
-    if (name != "1") {
+    if (ops[0].size() != 1 || ops[0][0] != "1") {
       stop("assembly 1 places chains " + list + " by operator " + expr + "; this port takes chains under "
            "transformation 1 only");
     }
@@ -1192,6 +1241,9 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
         const auto it = transform.find(step);
         if (it == transform.end()) stop("assembly 1 names operator " + step + ", which pdbx_struct_oper_list does not define");
         const std::array<double, 12>& m = it->second;
+        for (double v : m) {
+          if (!std::isfinite(v)) stop("assembly 1 operator " + step + " has a non-finite matrix/vector entry");
+        }
         std::array<double, 3> d;
         for (int k = 0; k < 3; ++k) d[k] = m[k * 3] * c[0] + m[k * 3 + 1] * c[1] + m[k * 3 + 2] * c[2] + m[9 + k];
         c = d;
@@ -1482,16 +1534,17 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
   }
   const vector<int> indexGroups = a.ann.ints["condition_index-group_1_token"];
 
-  std::map<string, int> nextFreeResId;
+  std::map<string, int64_t> nextFreeResId;
   for (size_t i = 0; i < n; ++i) {
     const string& cid = a.ids.chainIid[i];
+    const int64_t cand = (int64_t)a.site.resId[i] + 1;
     auto it = nextFreeResId.find(cid);
-    if (it == nextFreeResId.end() || a.site.resId[i] + 1 > it->second) {
-      nextFreeResId[cid] = a.site.resId[i] + 1;
+    if (it == nextFreeResId.end() || cand > it->second) {
+      nextFreeResId[cid] = cand;
     }
   }
-  int nextCopyTokenId = 0;
-  for (size_t i = 0; i < n; ++i) nextCopyTokenId = std::max(nextCopyTokenId, a.tokenId[i] + 1);
+  int64_t nextCopyTokenId = 0;
+  for (size_t i = 0; i < n; ++i) nextCopyTokenId = std::max<int64_t>(nextCopyTokenId, (int64_t)a.tokenId[i] + 1);
 
   std::set<int> unindexedGroupIds;
   for (size_t i = 0; i < n; ++i) if (!cIdx[i]) unindexedGroupIds.insert(indexGroups[i]);
@@ -1520,15 +1573,20 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
       }
     }
     for (const string& cid : motifChains) {
-      int minRes = INT32_MAX, maxRes = INT32_MIN;
+      int64_t minRes = INT32_MAX, maxRes = INT32_MIN;
       for (size_t i = 0; i < motif.n(); ++i) {
         if (motif.ids.chainIid[i] != cid) continue;
-        minRes = std::min(minRes, motif.site.resId[i]);
-        maxRes = std::max(maxRes, motif.site.resId[i]);
+        minRes = std::min<int64_t>(minRes, motif.site.resId[i]);
+        maxRes = std::max<int64_t>(maxRes, motif.site.resId[i]);
       }
-      const int offset = nextFreeResId[cid] - minRes;
+      const int64_t offset = nextFreeResId[cid] - minRes;
       for (size_t i = 0; i < motif.n(); ++i) {
-        if (motif.ids.chainIid[i] == cid) motif.site.resId[i] += offset;
+        if (motif.ids.chainIid[i] != cid) continue;
+        const int64_t nr = (int64_t)motif.site.resId[i] + offset;
+        if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX) {
+          throw std::runtime_error("unindexFlaggedTokens: copied residue index overflow");
+        }
+        motif.site.resId[i] = (int)nr;
       }
       nextFreeResId[cid] = maxRes + offset + 2;
     }
@@ -1539,7 +1597,10 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
     for (size_t r = 0; r + 1 < rb.size(); ++r) {
       const int s = rb[r], e = rb[r + 1];
       const int srcTok = isInference ? -1 : motif.tokenId[s];
-      for (int i = s; i < e; ++i) { motif.insertionSourceIdx[i] = srcTok; newTok[i] = nextCopyTokenId; }
+      if (nextCopyTokenId > (int64_t)INT32_MAX) {
+        throw std::runtime_error("unindexFlaggedTokens: token id overflow");
+      }
+      for (int i = s; i < e; ++i) { motif.insertionSourceIdx[i] = srcTok; newTok[i] = (int)nextCopyTokenId; }
       ++nextCopyTokenId;
     }
     motif.tokenId = newTok;
@@ -1598,7 +1659,13 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
     for (int i = s; i < e; ++i) {
       collapsedBeforeAtom[i] = nCollapsedBefore[r];
       tokenToUnindex[i] = isRemovedRes[r];
-      a.site.resId[i] -= nCollapsedBefore[r];
+      if (!isRemovedRes[r]) {
+        const int64_t nr = (int64_t)a.site.resId[i] - (int64_t)nCollapsedBefore[r];
+        if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX) {
+          throw std::runtime_error("unindexFlaggedTokens: collapsed residue index overflow");
+        }
+        a.site.resId[i] = (int)nr;
+      }
     }
   }
 
@@ -1611,7 +1678,7 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
   for (size_t r = 0; r + 1 < rb.size() - 1; ++r) {
     const int sPrev = rb[r], sNext = rb[r + 1];
     if (indexedArr.ids.chainIid[sPrev] == indexedArr.ids.chainIid[sNext] &&
-        indexedArr.site.resId[sNext] - indexedArr.site.resId[sPrev] == 1 &&
+        (int64_t)indexedArr.site.resId[sNext] - (int64_t)indexedArr.site.resId[sPrev] == 1 &&
         collapsedKept[sNext] > collapsedKept[sPrev]) {
       bondFlankingResidues(indexedArr, (int)r, (int)r + 1, rb);
     }
@@ -1622,14 +1689,21 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
   a = concat({indexedArr, unindexed});
   vector<int>& fullGrp = a.ann.ints["condition_index-group_1_token"];
   const vector<int>& fullIdx = a.ann.ints["condition_index_1_residue"];
-  int maxIdxGrp = INT32_MIN, minUnidxGrp = INT32_MAX;
+  int64_t maxIdxGrp = INT32_MIN, minUnidxGrp = INT32_MAX;
   bool sawIdx = false;
   for (size_t i = 0; i < a.n(); ++i) {
-    if (fullIdx[i]) { maxIdxGrp = std::max(maxIdxGrp, fullGrp[i]); sawIdx = true; }
-    else minUnidxGrp = std::min(minUnidxGrp, fullGrp[i]);
+    if (fullIdx[i]) { maxIdxGrp = std::max<int64_t>(maxIdxGrp, fullGrp[i]); sawIdx = true; }
+    else minUnidxGrp = std::min<int64_t>(minUnidxGrp, fullGrp[i]);
   }
-  const int shift = (sawIdx ? maxIdxGrp : -1) - minUnidxGrp + 1;
-  for (size_t i = 0; i < a.n(); ++i) if (!fullIdx[i]) fullGrp[i] += shift;
+  const int64_t shift = (sawIdx ? maxIdxGrp : -1) - minUnidxGrp + 1;
+  for (size_t i = 0; i < a.n(); ++i) {
+    if (fullIdx[i]) continue;
+    const int64_t ng = (int64_t)fullGrp[i] + shift;
+    if (ng < (int64_t)INT32_MIN || ng > (int64_t)INT32_MAX) {
+      throw std::runtime_error("unindexFlaggedTokens: index group overflow");
+    }
+    fullGrp[i] = (int)ng;
+  }
 
   a.isUnindexedSource.assign(a.n(), 0);
   addGlobalTokenIdAnnotation(a);
