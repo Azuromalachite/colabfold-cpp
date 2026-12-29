@@ -142,6 +142,7 @@ MODELS (--model=)
                  first download asks you to accept the terms, or pass --accept-model-terms=alphafold3
   boltz2  chai1  protenix2  protenix1  intellifold2  rosettafold3  opendde  openbind0  openfold3  mol1
                  (chai1 also downloads ESM2 3B, 2.5 GB)
+  helixfold3     HelixFold3 (Baidu PaddleHelix) - academic non-commercial use only
   opendde_v2     OpenDDE-v2 (Aureka, OpenDDE-v2 Community License): free for research and internal use; running it
                  as a service for others needs prior notice to Aureka (ai@aureka.com)
   helico         Helico (Open-Athena, Apache-2.0): Protenix v1 conditioned on a residue contact map instead of an
@@ -402,8 +403,11 @@ FOLD
                            the best is --out, each beside it as <out>_sample<k> (1)
   --steps=N                scheduled sampler steps: 200 (134 run, the levels above sigma 256 dropped) - what
                            biohub's own fold() runs
-  --passes=N               the trunk's passes (the checkpoint's: its recycles + 1, else 4)
-  --defaults               biohub's own fold() settings where unset: 21 passes (its num_loops 20)
+  --passes=N               the trunk's passes: 21 on the released ef2-fast, ef2, ef2.1-fast and ef2.1 (biohub's
+                           own fold(), its num_loops 20); the checkpoint's recycles + 1, else 4, on the
+                           experimental 600M and 300M models and under --oracle
+  --defaults               biohub's own fold() settings where unset: 21 passes (its num_loops 20) - already
+                           the default on the released models, so it changes nothing there
   --msa-draw=slot|native   slot (default): a drawn alignment row's all-gap chain segment filled from that chain's
                            own undrawn rows; native: biohub's row-for-row stack as drawn
   --update=exponential     the sampler's step x = r^S x + (1 - r^S) d (Blitz's) rather than Euler's;
