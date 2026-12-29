@@ -2,6 +2,7 @@
 // The existing job reader stays responsible for model semantics.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
@@ -57,10 +58,56 @@ inline int integer(const Json& j, const std::string& where, int minimum = 0) {
   return (int)j.n;
 }
 inline void uniqueKeys(const Json& j) {
-  std::set<std::string> keys;
-  for (const auto& [k, v] : j.o) {
-    if (!keys.insert(k).second) throw std::runtime_error("Duplicate folding input JSON key: " + k);
-    uniqueKeys(v);
+  const size_t n = j.o.size();
+  if (n <= 16) {
+    for (size_t i = 0; i < n; ++i) {
+      const std::string& k = j.o[i].first;
+      for (size_t p = 0; p < i; ++p) {
+        if (j.o[p].first == k) throw std::runtime_error("Duplicate folding input JSON key: " + k);
+      }
+      uniqueKeys(j.o[i].second);
+    }
+  } else {
+    // Open-addressed hash table of indices preserving exact insertion-order duplicate & child recursion.
+    size_t cap = 64;
+    const size_t minCap = n * 2 + 4;
+    while (cap < minCap) cap <<= 1;
+    const size_t mask = cap - 1;
+    struct Slot { uint64_t hash; size_t idxPlus1; };
+    std::vector<Slot> tab(cap, {0, 0});
+    for (size_t i = 0; i < n; ++i) {
+      const std::string& k = j.o[i].first;
+      const char* d = k.data();
+      const size_t kn = k.size();
+      uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t)kn * 0x9e3779b97f4a7c15ULL);
+      size_t off = 0;
+      while (off + 8 <= kn) {
+        uint64_t w;
+        std::memcpy(&w, d + off, 8);
+        h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 31;
+        off += 8;
+      }
+      if (off < kn) {
+        uint64_t w = 0;
+        std::memcpy(&w, d + off, kn - off);
+        h = (h ^ w) * 0x94d049bb133111ebULL;
+      }
+      h ^= h >> 30;
+      h *= 0xbf58476d1ce4e5b9ULL;
+      h ^= h >> 27;
+      size_t slot = (size_t)h & mask;
+      for (;;) {
+        if (tab[slot].idxPlus1 == 0) {
+          tab[slot] = {h, i + 1};
+          break;
+        }
+        if (tab[slot].hash == h && j.o[tab[slot].idxPlus1 - 1].first == k)
+          throw std::runtime_error("Duplicate folding input JSON key: " + k);
+        slot = (slot + 1) & mask;
+      }
+      uniqueKeys(j.o[i].second);
+    }
   }
   for (const auto& v : j.a) uniqueKeys(v);
 }
@@ -126,6 +173,13 @@ inline size_t estimateDumpSize(const Json& j, int depth = 0) {
 }
 
 namespace detail_num {
+inline constexpr char kDig2[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
 // 32-byte aligned entry keeps exactVal + text in a single cache line for formatNumberToBuf(),
 // while compact exactVal[] keeps 0..3175 (~25 KB) hot in L1 during tryParseFlatMat2D().
 struct alignas(32) CentiFmtEntry {
@@ -183,12 +237,6 @@ struct CentiPackedTable {
   bool valid = true;
 
   static inline size_t formatCode(uint16_t k, uint8_t c, char* dst) noexcept {
-    static constexpr char kDig2[201] =
-        "0001020304050607080910111213141516171819"
-        "2021222324252627282930313233343536373839"
-        "4041424344454647484950515253545556575859"
-        "6061626364656667686970717273747576777879"
-        "8081828384858687888990919293949596979899";
     static constexpr char kFill[2][16] = {
         {'0','0','0','0','0','0','0','0','0','0','0','0','0','0','0','0'},
         {'9','9','9','9','9','9','9','9','9','9','9','9','9','9','9','9'}};
@@ -304,16 +352,22 @@ inline size_t formatNumberToBuf(double v, char* dst, const detail_num::CentiFmtT
   }
   if (!std::isfinite(v)) throw std::runtime_error("Cannot write a nonfinite JSON number");
   if (v >= -999999999999999.0 && v <= 999999999999999.0 && std::trunc(v) == v) {
-    if (v == 0.0) {
-      if (std::signbit(v)) { dst[0] = '-'; dst[1] = '0'; return 2; }
-      dst[0] = '0';
-      return 1;
-    }
     int64_t iv = (int64_t)v;
     uint64_t uv = iv < 0 ? ((uint64_t)(-(iv + 1)) + 1ULL) : (uint64_t)iv;
     char tmp[24];
     char* p = tmp + sizeof(tmp);
-    do { *--p = (char)('0' + (uv % 10)); uv /= 10; } while (uv != 0);
+    while (uv >= 100u) {
+      const unsigned q = (unsigned)(uv % 100u);
+      uv /= 100u;
+      p -= 2;
+      std::memcpy(p, detail_num::kDig2 + q * 2u, 2);
+    }
+    if (uv >= 10u) {
+      p -= 2;
+      std::memcpy(p, detail_num::kDig2 + (unsigned)uv * 2u, 2);
+    } else {
+      *--p = (char)('0' + uv);
+    }
     if (iv < 0) *--p = '-';
     const size_t len = (size_t)(tmp + sizeof(tmp) - p);
     std::memcpy(dst, p, len);
@@ -373,9 +427,26 @@ inline void dumpInto(const Json& j, std::string& out, bool allowParallel = false
       return;
     }
     out.push_back('[');
-    for (size_t i = 0; i < n; ++i) {
-      if (i) out.push_back(',');
-      dumpInto(j.a[i], out, false);
+    if (n > 0 && j.a[0].isNumber()) {
+      const auto& tbl = detail_num::centiFmtTable();
+      char stage[4096];
+      size_t pos = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (pos + 80 > sizeof(stage)) { out.append(stage, pos); pos = 0; }
+        if (i) stage[pos++] = ',';
+        if (j.a[i].isNumber()) {
+          pos += formatNumberToBuf(j.a[i].n, stage + pos, tbl);
+        } else {
+          out.append(stage, pos); pos = 0;
+          dumpInto(j.a[i], out, false);
+        }
+      }
+      if (pos) out.append(stage, pos);
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        if (i) out.push_back(',');
+        dumpInto(j.a[i], out, false);
+      }
     }
     out.push_back(']');
     return;
@@ -404,19 +475,24 @@ inline std::string read(const fs::path& path) {
     ~FileGuard() { if (f) std::fclose(f); }
   } guard{fp};
   // Opening a directory can succeed and yield zero bytes, just like an empty file.
-  std::error_code ec; if (fs::is_directory(path, ec)) throw std::runtime_error("Cannot read " + pstr);
-  // Match the search, BinaryCIF and Zstandard readers, including large combined jobs.
   constexpr size_t MAX_FILE_BYTES = (size_t)1ULL << 30;
   std::string bytes;
 #ifdef _WIN32
   struct __stat64 st;
   const bool hasStat = (_fstat64(_fileno(fp), &st) == 0);
+  const bool isDir = hasStat && ((st.st_mode & _S_IFMT) == _S_IFDIR);
   const bool isReg = hasStat && ((st.st_mode & _S_IFMT) == _S_IFREG);
 #else
   struct stat st;
   const bool hasStat = (::fstat(::fileno(fp), &st) == 0);
+  const bool isDir = hasStat && S_ISDIR(st.st_mode);
   const bool isReg = hasStat && S_ISREG(st.st_mode);
 #endif
+  if (isDir) throw std::runtime_error("Cannot read " + pstr);
+  if (!hasStat) {
+    std::error_code ec;
+    if (fs::is_directory(path, ec)) throw std::runtime_error("Cannot read " + pstr);
+  }
   auto failTooLarge = [&] {
     throw std::runtime_error("Input file exceeds limit (" + std::to_string(MAX_FILE_BYTES) + " bytes): " + pstr);
   };
@@ -742,6 +818,8 @@ inline Block cif(const std::string& text) {
   return rfd4p::cif::parseBlock(text, true);
 }
 inline bool isCifReservedWord(const std::string& s) {
+  const size_t n = s.size();
+  if (n < 5) return false;
   auto eqCI = [](const char* p, const char* target, size_t len) {
     for (size_t k = 0; k < len; ++k) {
       char c = p[k];
@@ -750,8 +828,7 @@ inline bool isCifReservedWord(const std::string& s) {
     }
     return true;
   };
-  const size_t n = s.size();
-  if (n >= 5 && s[4] == '_') {
+  if (s[4] == '_') {
     if (eqCI(s.data(), "data_", 5) || eqCI(s.data(), "save_", 5)) return true;
     if (n == 5 && (eqCI(s.data(), "loop_", 5) || eqCI(s.data(), "stop_", 5))) return true;
   } else if (n == 7 && eqCI(s.data(), "global_", 7)) {
@@ -760,23 +837,31 @@ inline bool isCifReservedWord(const std::string& s) {
   return false;
 }
 inline void quoteInto(const std::string& s, std::string& out) {
-  if (s.empty()) { out.append("''", 2); return; }
-  bool hasSpecial = (s[0] == '_' || s[0] == ';');
-  bool hasNl = false, hasSq = false, hasDq = false;
-  for (char c : s) {
-    if (c == ' ' || c == '\t' || c == '#') hasSpecial = true;
-    else if (c == '\n' || c == '\r') { hasSpecial = true; hasNl = true; }
-    else if (c == '\'') { hasSpecial = true; hasSq = true; }
-    else if (c == '"') { hasSpecial = true; hasDq = true; }
+  const size_t n = s.size();
+  if (n == 0) { out.append("''", 2); return; }
+  // Bit 0: special, bit 1: newline (\n/\r), bit 2: single quote, bit 3: double quote.
+  static constexpr std::array<uint8_t, 256> kQuoteClass = [] {
+    std::array<uint8_t, 256> t{};
+    t[(unsigned char)' '] = 1u;
+    t[(unsigned char)'\t'] = 1u;
+    t[(unsigned char)'#'] = 1u;
+    t[(unsigned char)'\n'] = 3u;
+    t[(unsigned char)'\r'] = 3u;
+    t[(unsigned char)'\''] = 5u;
+    t[(unsigned char)'"'] = 9u;
+    return t;
+  }();
+  const unsigned char* d = reinterpret_cast<const unsigned char*>(s.data());
+  unsigned flags = (d[0] == '_' || d[0] == ';') ? 1u : 0u;
+  for (size_t i = 0; i < n; ++i) flags |= kQuoteClass[d[i]];
+  if (!flags && (n < 5 || !isCifReservedWord(s))) { out.append(s.data(), n); return; }
+  if ((flags & 2u) == 0u) {
+    if ((flags & 4u) == 0u) { out.push_back('\''); out.append(s.data(), n); out.push_back('\''); return; }
+    if ((flags & 8u) == 0u) { out.push_back('"'); out.append(s.data(), n); out.push_back('"'); return; }
   }
-  if (!hasSpecial && !isCifReservedWord(s)) { out.append(s); return; }
-  if (!hasNl) {
-    if (!hasSq) { out.push_back('\''); out.append(s); out.push_back('\''); return; }
-    if (!hasDq) { out.push_back('"'); out.append(s); out.push_back('"'); return; }
-  }
-  if (s[0] == ';' || s.find("\n;") != std::string::npos || s.find("\r;") != std::string::npos)
+  if (d[0] == ';' || s.find("\n;") != std::string::npos || s.find("\r;") != std::string::npos)
     throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
-  out.append("\n;", 2); out.append(s); out.append("\n;\n", 3);
+  out.append("\n;", 2); out.append(s.data(), n); out.append("\n;\n", 3);
 }
 inline std::string quote(const std::string& s) {
   std::string out;
@@ -817,9 +902,10 @@ inline std::string serialize(const Block& block, const std::string& name = "fold
       colVecs.push_back(&vals);
     }
     const size_t ncols = colVecs.size();
+    const std::vector<std::string>* const* cv = colVecs.data();
     for (size_t r = 0; r < n; ++r) {
       for (size_t c = 0; c < ncols; ++c) {
-        quoteInto((*colVecs[c])[r], out);
+        quoteInto((*cv[c])[r], out);
         out.push_back(' ');
       }
       out.push_back('\n');
