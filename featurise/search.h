@@ -157,6 +157,22 @@ inline std::string gunzip(const std::string& bytes) {
 // readTarFiles: a ustar archive's regular files, by path ("./" stripped), in archive order
 inline std::vector<std::pair<std::string, std::string>> readTarFiles(const std::string& bytes) {
   std::vector<std::pair<std::string, std::string>> files;
+  std::vector<size_t> pathSlots;
+  auto hashTarPath = [](std::string_view sv) noexcept -> size_t {
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t)sv.size();
+    for (unsigned char c : sv) { h ^= c; h *= 1099511628211ULL; }
+    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+    return (size_t)h;
+  };
+  auto rehashTar = [&](size_t newCap) {
+    pathSlots.assign(newCap, 0);
+    const size_t mask = newCap - 1;
+    for (size_t idx = 0; idx < files.size(); ++idx) {
+      size_t s = hashTarPath(files[idx].first) & mask;
+      while (pathSlots[s] != 0) s = (s + 1) & mask;
+      pathSlots[s] = idx + 1;
+    }
+  };
   auto field = [&](size_t start, size_t length) {
     size_t end = start;
     while (end < start + length && bytes[end] != 0) ++end;
@@ -185,8 +201,30 @@ inline std::vector<std::pair<std::string, std::string>> readTarFiles(const std::
     if (type == 0 || type == '0') {
       std::string clean = path.compare(0, 2, "./") == 0 ? path.substr(2) : path;
       bool replaced = false;
-      for (auto& f : files) if (f.first == clean) { f.second = bytes.substr(dataStart, entrySize); replaced = true; }
-      if (!replaced) files.push_back({clean, bytes.substr(dataStart, entrySize)});
+      if (pathSlots.empty() && files.size() < 32) {
+        for (auto& f : files) {
+          if (f.first == clean) { f.second = bytes.substr(dataStart, entrySize); replaced = true; }
+        }
+        if (!replaced) files.emplace_back(std::move(clean), bytes.substr(dataStart, entrySize));
+      } else {
+        if (pathSlots.empty()) rehashTar(128);
+        else if ((files.size() + 1) * 2 >= pathSlots.size()) rehashTar(pathSlots.size() * 2);
+        const size_t mask = pathSlots.size() - 1;
+        size_t s = hashTarPath(clean) & mask;
+        while (pathSlots[s] != 0) {
+          const size_t idx = pathSlots[s] - 1;
+          if (files[idx].first == clean) {
+            files[idx].second = bytes.substr(dataStart, entrySize);
+            replaced = true;
+            break;
+          }
+          s = (s + 1) & mask;
+        }
+        if (!replaced) {
+          pathSlots[s] = files.size() + 1;
+          files.emplace_back(std::move(clean), bytes.substr(dataStart, entrySize));
+        }
+      }
     }
     const size_t rem = entrySize % 512;
     const size_t pad = rem ? 512 - rem : 0;
