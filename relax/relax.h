@@ -1655,8 +1655,11 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
         double eNb = 0.0;
 #ifdef _OPENMP
         if (n >= 512 && omp_get_max_threads() > 1) {
-            const int maxT = omp_get_max_threads();
-            const size_t cap = (size_t)maxT * (size_t)n;
+            constexpr int kOmpTileP = 12;
+            const int nTiles = (nPairs + kOmpTileP - 1) / kOmpTileP;
+            // At most one worker per tile. Worker zero already has fx/fy/fz.
+            const int maxT = std::min(omp_get_max_threads(), nTiles);
+            const size_t cap = (size_t)(maxT - 1) * (size_t)n;
             if (sc.ompFx.size() < cap) { sc.ompFx.resize(cap); sc.ompFy.resize(cap); sc.ompFz.resize(cap); }
             if ((int)sc.ompE.size() < maxT) sc.ompE.resize((size_t)maxT);
             if ((int)sc.ompBandBegin.size() < maxT) sc.ompBandBegin.resize((size_t)maxT);
@@ -1665,8 +1668,6 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
             double* const ompFzBase = sc.ompFz.data();
             double* const ompEBase = sc.ompE.data();
             int* const ompMinAtom = sc.ompBandBegin.data();
-            constexpr int kOmpTileP = 12;
-            const int nTiles = (nPairs + kOmpTileP - 1) / kOmpTileP;
             int actualT = 1;
             #pragma omp parallel num_threads(maxT)
             {
@@ -1679,9 +1680,9 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
                     }
                 } else {
                     if (tid == 0) actualT = nT;
-                    double* tfx = (tid == 0) ? fx : (ompFxBase + (size_t)tid * (size_t)n);
-                    double* tfy = (tid == 0) ? fy : (ompFyBase + (size_t)tid * (size_t)n);
-                    double* tfz = (tid == 0) ? fz : (ompFzBase + (size_t)tid * (size_t)n);
+                    double* tfx = (tid == 0) ? fx : (ompFxBase + (size_t)(tid - 1) * (size_t)n);
+                    double* tfy = (tid == 0) ? fy : (ompFyBase + (size_t)(tid - 1) * (size_t)n);
+                    double* tfz = (tid == 0) ? fz : (ompFzBase + (size_t)(tid - 1) * (size_t)n);
                     int firstAtom = (tid == 0) ? 0 : n;
                     double localE = 0.0;
                     const int nGroups = (nTiles + nT - 1) / nT;
@@ -1706,7 +1707,7 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
                         double sx = fx[a], sy = fy[a], sz = fz[a];
                         for (int t = 1; t < nT; t++) {
                             if (ompMinAtom[t] <= a) {
-                                const size_t off = (size_t)t * (size_t)n + (size_t)a;
+                                const size_t off = (size_t)(t - 1) * (size_t)n + (size_t)a;
                                 sx += ompFxBase[off]; sy += ompFyBase[off]; sz += ompFzBase[off];
                             }
                         }

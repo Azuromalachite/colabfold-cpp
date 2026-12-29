@@ -193,6 +193,30 @@ static void checkEnergyParity(const char* label, const System& S, const std::vec
 }
 
 int main() {
+    // Reuse the same storage and change one cache input at a time. Even a
+    // same-size change must be visible to the independent scalar reference.
+    {
+        System s;
+        s.n = 4;
+        s.x = {0,0,0, 0.5,0,0, 0,0.6,0, 0,0,0.7};
+        s.heavy.assign(s.n, 0);
+        s.q = {0.5, -0.5, 0.25, 0.75};
+        s.sig.assign(s.n, 0.3);
+        s.eps.assign(s.n, 0.2);
+        s.exceptions.push_back({0, 2, 0, 1, 0});
+        checkEnergyParity("cache_seed", s, s.x);
+        s.q[0] += 0.25;
+        checkEnergyParity("cache_q", s, s.x);
+        s.sig[0] += 0.05;
+        checkEnergyParity("cache_sig", s, s.x);
+        s.eps[0] *= 2;
+        checkEnergyParity("cache_eps", s, s.x);
+        s.exceptions[0].qq = 0.125;
+        checkEnergyParity("cache_ex_value", s, s.x);
+        s.exceptions[0].j = 3;
+        checkEnergyParity("cache_ex_index", s, s.x);
+    }
+
     // 1. Odd/even atom counts, multi-chain close-C-termini (2 interacting OXTs), OpenMP threshold (N >= 512)
     for (int L : {11, 20, 100}) {
         Structure raw = makeTestChain(L, 'A');
