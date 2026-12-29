@@ -1202,7 +1202,12 @@ struct LinkState {
     for (int i = 0; i < n; ++i) {
       if (!impacted[i] || !alive[i] || validValence(i)) continue;
       bool completable = false;
-      for (int h = 1; h <= 4 && !completable; ++h) completable = isValidRdkitValence(el(i), charge[i], (int)degree[i] + h);
+      if (degree[i] >= 0.0 && degree[i] <= 16.0) {
+        const int di = (int)degree[i];
+        for (int h = 1; h <= 4 && di + h <= 16 && !completable; ++h) {
+          completable = isValidRdkitValence(el(i), charge[i], di + h);
+        }
+      }
       if (completable) continue;
       char deg[32];
       snprintf(deg, sizeof deg, "%g", degree[i]);
