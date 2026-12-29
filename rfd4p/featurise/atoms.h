@@ -1088,11 +1088,16 @@ inline vector<vector<string>> parseOperationExpression(const string& expression)
   vector<string> groups;
   if (expression.find('(') != string::npos) {
     size_t at = 0;
-    while ((at = expression.find('(', at)) != string::npos) {
-      const size_t close = expression.find(')', at);
-      if (close == string::npos) throw std::runtime_error("Unclosed '(' in oper_expression: " + expression);
+    // A product consists entirely of parenthesized groups. Searching for
+    // the next '(' would silently drop the second operation in "(1),2".
+    while ((at = expression.find_first_not_of(" \t\n\r\f\v", at)) != string::npos) {
+      if (expression[at] != '(')
+        throw std::runtime_error("Unexpected text outside groups in oper_expression: " + expression);
+      const size_t close = expression.find_first_of("()", at + 1);
+      if (close == string::npos || expression[close] != ')')
+        throw std::runtime_error("Unclosed or nested '(' in oper_expression: " + expression);
       groups.push_back(expression.substr(at + 1, close - at - 1));
-      at = close;
+      at = close + 1;
     }
   } else {
     groups.push_back(expression);

@@ -288,6 +288,12 @@ int main() {
     const AtomArray ok = biologicalAssemblyOne(one, makeAsmBlock("1", "1.0", "2.5"));
     require(ok.n() == 1 && ok.site.x[0] == 12.5 && ok.site.y[0] == 20.0 && ok.site.z[0] == 30.0,
             "biologicalAssemblyOne valid identity+shift");
+    require(parseOperationExpression("  (1) \t (2,3)  ") == parseOperationExpression("(1)(2,3)"),
+            "spaces between complete groups keep both operations");
+    require(parseOperationExpression("1,2") == parseOperationExpression("(1,2)"),
+            "plain lists and single groups agree");
+    for (const char* expr : {"(1),2", "2,(1)", "(1)2(3)", "(1))", "((1))"})
+      expectRuntimeError([&] { (void)parseOperationExpression(expr); }, expr);
 #ifndef _WIN32
     require(exitsNonZero([&] { (void)biologicalAssemblyOne(one, makeAsmBlock("1", "?", "0")); }),
             "biologicalAssemblyOne must reject '?' matrix entry");
