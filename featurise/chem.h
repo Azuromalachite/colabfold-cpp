@@ -49,9 +49,9 @@
 #elif !defined(LF_CHEM_X86_AVX2)
 #define LF_CHEM_X86_AVX2 1
 #endif
-#if LF_SIMD_X86_AVX512F_CAPABLE && LF_CHEM_X86_AVX2 && !defined(__CUDACC__) && !defined(LF_CHEM_X86_AVX512F)
+#if LF_SIMD_X86_AVX512_CAPABLE && LF_CHEM_X86_AVX2 && !defined(__CUDACC__) && !defined(LF_CHEM_X86_AVX512F)
 #define LF_CHEM_X86_AVX512F 1
-#elif !defined(LF_CHEM_X86_AVX512F) || !LF_SIMD_X86_AVX512F_CAPABLE || !LF_CHEM_X86_AVX2 || defined(__CUDACC__)
+#elif !defined(LF_CHEM_X86_AVX512F) || !LF_SIMD_X86_AVX512_CAPABLE || !LF_CHEM_X86_AVX2 || defined(__CUDACC__)
 #undef LF_CHEM_X86_AVX512F
 #define LF_CHEM_X86_AVX512F 0
 #endif
