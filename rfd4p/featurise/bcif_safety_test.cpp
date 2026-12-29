@@ -256,6 +256,12 @@ int main() {
     });
   }
 
+  // readStructureFile with nullptr ok must not dereference null when file is missing.
+  {
+    const std::string got = readStructureFile("/tmp/bcif_nonexistent_file_000000.cif", nullptr);
+    if (!got.empty()) { std::cerr << "FAIL: nonexistent readStructureFile returned non-empty\n"; return 1; }
+  }
+
   std::cout << "bcif safety, UB, and canonicalization tests passed\n";
   return 0;
 }

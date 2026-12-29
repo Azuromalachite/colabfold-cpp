@@ -477,7 +477,10 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
       const Msg* maskMsg = column.get("mask");
       Column mask;
       const bool masked = maskMsg && maskMsg->k == Msg::Map;
-      if (masked) mask = decode(req(*maskMsg, "data", Msg::Bin), req(*maskMsg, "encoding", Msg::Arr), 0, &totalStringBytes);
+      if (masked) {
+        mask = decode(req(*maskMsg, "data", Msg::Bin), req(*maskMsg, "encoding", Msg::Arr), 0, &totalStringBytes);
+        if (mask.strings) throw std::runtime_error("BinaryCIF: mask column must be numeric");
+      }
       const string rawCol = req(column, "name", Msg::Str).s;
       const string col = name == "msa_paths_by_chain_id" ? rawCol : cif::dataName(rawCol);
       if (!seenCols.emplace(cif::asciiLower(col)).second)
@@ -529,7 +532,7 @@ inline cif::Block parseStructure(const string& bytes) {
  */
 inline string readStructureFile(const string& path, bool* ok) {
   FILE* f = fopen(path.c_str(), "rb");
-  if (!f) { *ok = false; return string(); }
+  if (!f) { if (ok) *ok = false; return string(); }
   struct FileGuard {
     FILE* f;
     ~FileGuard() { if (f) fclose(f); }
@@ -551,7 +554,7 @@ inline string readStructureFile(const string& path, bool* ok) {
   if (ferror(f)) throw std::runtime_error(path + ": failed reading structure file");
   fclose(f);
   guard.f = nullptr;
-  *ok = true;
+  if (ok) *ok = true;
   if (bytes.size() > 2 && (uint8_t)bytes[0] == 0x1f && (uint8_t)bytes[1] == 0x8b) {
     string().swap(bytes);   // gzip reads the file itself
     int pipefd[2];
