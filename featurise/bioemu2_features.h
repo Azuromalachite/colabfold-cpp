@@ -1654,7 +1654,7 @@ inline std::vector<Contact> parseContacts(const Json& raw) {
 // featuriseBioemu2. `smiles` is a SMILES chain's template, by chain id.
 inline Features featurise(const Job& job, const CcdReader& ccd, const std::string& mode, const std::vector<Contact>* contacts,
                           const std::map<std::string, Template>& smiles, int maxMsa = MAX_SEQS) {
-  if (maxSeqs < 1) throw std::runtime_error("maxSeqs must be >= 1");
+  if (maxMsa < 1) throw std::runtime_error("maxMsa must be >= 1");
   using namespace detail;
   int method = methodOf(mode);
   Features F;
