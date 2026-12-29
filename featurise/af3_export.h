@@ -482,6 +482,17 @@ inline std::vector<int> templateSearchChains(const Args& args) {
   return chains;
 }
 
+// A flag whose value is never read - "--sandbox-paths=true" - was dropped in silence, so a job asking to be
+// confined to its directory was prepared without that confinement and exited 0. templateSlots below refuses the
+// mirror case, a valued flag written bare.
+inline bool flagOnly(const Args& args, const std::string& name) {
+  const std::string key = "--" + name + "=";
+  for (const auto& s : args.list)
+    if (s.compare(0, key.size(), key) == 0)
+      throw std::runtime_error("--" + name + " takes no value (use --" + name + " on its own)");
+  return args.has(name);
+}
+
 // --template-slots=N, as --max-msa is read: atoi took "abc" and "0x8" for 0, and the four slots a fold reads were kept
 // of a job's eight, without a word
 inline int templateSlots(const Args& args) {
