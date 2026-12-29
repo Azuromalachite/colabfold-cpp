@@ -725,7 +725,7 @@ inline bool tryParseFlatMat2D(JsonReader& r, FlatMat2D& out) {
       for (;;) {
         if (p >= end || col >= cols) return false;
         const char ch = *p;
-        if ((unsigned)(ch - '0') <= 9u && p + 7 <= end) {
+        if ((unsigned)(ch - '0') <= 9u && end - p >= 7) {
           const int k = tryFastCentiToken(p);
           if (k >= 0) {
             rowDst[col++] = (uint16_t)k;
@@ -796,7 +796,7 @@ inline bool tryParseFlatMat2D(JsonReader& r, FlatMat2D& out) {
       if (!firstRow && col >= out.cols) return false;
       const char ch = *p;
       int fastK = -1;
-      if ((unsigned)(ch - '0') <= 9u && p + 7 <= end) {
+      if ((unsigned)(ch - '0') <= 9u && end - p >= 7) {
         fastK = tryFastCentiToken(p);
       } else if (ch != '-' && (unsigned)(ch - '0') > 9u) {
         return false;
@@ -1213,8 +1213,11 @@ inline void validateFastConfDocFinite(const FastConfDoc& doc) {
 // eliminating multi-hundred-MB output string materialization while validating finiteness before open/truncation.
 inline void writeFastConfDocStreaming(const FastConfDoc& doc, const fs::path& path, bool allowParallel) {
   validateFastConfDocFinite(doc);
-  const size_t estTotal = estimateFastConfDocBytes(doc);
-  detail_io::BufferedFileWriter writer(path, estTotal);
+  // KEEP_SIZE can retain unwritten blocks past EOF. Reserve a lower bound
+  // (a digit plus one delimiter per matrix element), not the stripe estimate.
+  size_t minBytes = 0;
+  for (const auto& e : doc.entries) if (e.isFlat) minBytes += 2 * e.mat.size();
+  detail_io::BufferedFileWriter writer(path, minBytes);
   std::string scratch;
   writer.writeChar('{');
   for (size_t k = 0; k < doc.entries.size(); ++k) {

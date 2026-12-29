@@ -248,7 +248,7 @@ void testStrictSyntaxAndFallbackErrors() {
     FastConfDoc doc;
     require(!tryParseFastConfDoc(s, doc, true), "duplicate contact_probs key rejected in summaryOnly");
   }
-  // Last numeric element within < 7 bytes of EOF (exercises p + 7 > n slow fallback cleanly while staying centi).
+  // Exercise both compact loops with fewer than seven bytes left at the last number.
   {
     std::string pad(70000, ' ');
     std::string s = "{" + pad + "\"pae\":[[1.25,0]]}";
@@ -258,6 +258,12 @@ void testStrictSyntaxAndFallbackErrors() {
     require(pae && pae->isFlat && pae->mat.isCenti && pae->mat.size() == 2 &&
             pae->mat.at(0) == 1.25 && pae->mat.at(1) == 0.0,
             "near-EOF element values exact in uint16_t centi mode");
+    std::string multi = "{" + pad + "\"pae\":[[1],[0]]}";
+    FastConfDoc multiDoc;
+    require(tryParseFastConfDoc(multi, multiDoc), "near-EOF second row parses cleanly");
+    const auto* m = multiDoc.find("pae");
+    require(m && m->isFlat && m->mat.isCenti && m->mat.size() == 2 && m->mat.at(1) == 0.0,
+            "near-EOF second row value exact in uint16_t centi mode");
   }
   // Wider ragged rows on r >= 1 (including final row where rowBase + cols == centiCap) must reject cleanly without OOB.
   {
@@ -375,6 +381,29 @@ void testCentiModeMidPromotionAndStreamingCommit() {
     }
     require(threw, "streaming commit rejects non-finite before open");
     require(read(sentinelPath) == "SENTINEL_UNTOUCHED", "non-finite error leaves existing file untouched");
+  }
+
+  // Exceed one 3 MiB stripe with 17-digit output. Mark each row
+  // independently so that a misplaced stripe or comma changes the bytes.
+  {
+    constexpr size_t R = 512, C = 384;
+    std::string raw = "{\"pae\":[";
+    for (size_t i = 0; i < R; ++i) {
+      raw += i ? ",[" : "[";
+      raw += std::to_string(i / 100) + "." + std::to_string(100 + i % 100).substr(1);
+      for (size_t j = 1; j < C; ++j) raw += ",0.07";
+      raw += ']';
+    }
+    raw += "]}";
+    FastConfDoc doc;
+    require(tryParseFastConfDoc(raw, doc), "multi-stripe input parses");
+    const auto* entry = doc.find("pae");
+    require(entry && entry->isFlat && entry->mat.isCenti, "multi-stripe input stays compact");
+    const std::string serial = dumpFastConfDoc(doc, false);
+    require(serial.size() > (3u << 20), "matrix spans multiple stripes");
+    const auto path = tmpDir / "stripes.json";
+    writeFastConfDocStreaming(doc, path, true);
+    require(read(path) == serial, "stripe boundaries and row order match serial output");
   }
 
   // 2. Mid-matrix promotion (row 70, col 13) for every non-centi class: negative, >100, 3-decimal, -0.0, sci.
