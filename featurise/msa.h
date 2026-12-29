@@ -4563,6 +4563,9 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
       }
     }
   };
+  if (preEncodedMask != 0u &&
+      (mainMsaCap > 0 || protenixUnpairedMsa || dedupeUnpaired || rf3ProfileMsa || if2ProfileMsa))
+    throw std::invalid_argument("af3MsaFromPreparsedFlat: preEncodedMask requires raw ASCII pre-passes disabled");
   Parsed paired{pairedOk, std::move(pairedA)};
   Parsed unpaired{unpairedOk, std::move(unpairedA)};
   Parsed profileBlock{profileOk, std::move(profileA)};
@@ -4702,9 +4705,8 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     const bool adoptProfSeq = profSrc && profBytes > 0 && profSrc->seq.size() == profBytes;
     const bool adoptProfDel = profSrc && profBytes > 0 && profSrc->del8.size() == profBytes;
     const bool profIsUnpEncoded = adoptProfSeq && unpaired.ok && profSrc == &unpaired.a;
-    const bool profPreEncoded = profSrc && (profileBlock.ok ? ((preEncodedMask & 4u) != 0u) : ((preEncodedMask & 2u) != 0u));
     // Encode profSrc in-place before scatter so out.profileMsa adopts its resident buffer in O(1) with zero double encoding.
-    if (adoptProfSeq && !profPreEncoded) detail::encodeFlatInPlace(*profSrc, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
+    if (adoptProfSeq) detail::encodeFlatInPlace(*profSrc, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
     out.msa.resizeUninitialized(msaBytes);
     out.deletionMatrix.resizeUninitialized(msaBytes);
     if (!adoptProfSeq) out.profileMsa.resizeUninitialized(profBytes);
@@ -4716,13 +4718,9 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     auto fillAll = [&](size_t lo, size_t hi, size_t) {
       const size_t pHi = std::min(hi, pEnd);
       for (size_t r = lo; r < pHi; ++r) {
-        if (!adoptProfSeq) {
-          if (profPreEncoded)
-            std::memcpy(out.profileMsa.data() + r * (size_t)profL, profSrc->rowCodes((int)r), (size_t)profL);
-          else
-            detail::encodeRowCharsToCodes(profSrc->rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
-                                          out.profileMsa.data() + r * (size_t)profL);
-        }
+        if (!adoptProfSeq)
+          detail::encodeRowCharsToCodes(profSrc->rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
+                                        out.profileMsa.data() + r * (size_t)profL);
         if (!adoptProfDel)
           std::memcpy(out.profileDel8.data() + r * (size_t)profL, profSrc->rowDel((int)r), (size_t)profL);
       }
