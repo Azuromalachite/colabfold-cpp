@@ -580,7 +580,7 @@ class MappedReadFile {
             if (n < 0 && errno == EINTR) continue;
             break;
           }
-          const bool isZstd = got >= 4 && hdr[0] == 0x28 && hdr[1] == 0xb5 && hdr[2] == 0x2f && hdr[3] == 0xfd;
+          const bool isZstd = zstd::isCompressed(hdr, got);
           const bool isGzip = got >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b;
           const bool isXz = got == 6 && hdr[0] == 0xfd && hdr[1] == '7' && hdr[2] == 'z' &&
                             hdr[3] == 'X' && hdr[4] == 'Z' && hdr[5] == 0x00;
