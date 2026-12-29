@@ -391,7 +391,14 @@ inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
 inline vector<int> recycleDepths(const string& name, int nsteps, int fullNsteps = -1) {
   if (fullNsteps < 0) fullNsteps = nsteps;
   if (!name.empty() && std::all_of(name.begin(), name.end(), [](char c) { return isdigit((unsigned char)c); })) {
-    return vector<int>(nsteps, std::max(1, atoi(name.c_str())));
+    errno = 0;
+    char* end = nullptr;
+    const long long d = strtoll(name.c_str(), &end, 10);
+    if (errno == ERANGE || end != name.c_str() + name.size() || d < 0 || d > 1024) {
+      fprintf(stderr, "recycle schedule '%s' must be an integer in [0, 1024]\n", name.c_str());
+      exit(1);
+    }
+    return vector<int>(nsteps, std::max(1, (int)d));
   }
   const vector<std::pair<int, int>>* bands = nullptr;
   for (const auto& [n, b] : tables::RECYCLE_SCHEDULES()) {
@@ -2903,7 +2910,13 @@ int run(int argc, char** argv) try {
     }
     for (const char* k : {"recycleSchedule", "recycle_schedule"}) {
       const Json* v = spec.get(k);
-      if (!Json::absent(v)) recycleSchedule = v->isNumber() ? rfd4p::yaml::keyText(*v) : v->s;
+      if (!Json::absent(v)) {
+        if (!v->isNumber() && !v->isString()) {
+          fprintf(stderr, "%s must be a string or integer\n", k);
+          return 1;
+        }
+        recycleSchedule = v->isNumber() ? rfd4p::yaml::keyText(*v) : v->s;
+      }
     }
     // `input` is a path or a list of them, and a relative one is the SPEC's (upstream's
     // `_resolve_input_path`), not the working directory's.
