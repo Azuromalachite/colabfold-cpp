@@ -295,6 +295,12 @@ int main() {
             "biologicalAssemblyOne must reject '.' vector entry");
     require(exitsNonZero([&] { (void)biologicalAssemblyOne(one, makeAsmBlock("1", "1.0abc", "0")); }),
             "biologicalAssemblyOne must reject trailing-garbage matrix entry");
+    require(exitsNonZero([&] { (void)biologicalAssemblyOne(one, makeAsmBlock("1", "0x1p0", "0")); }),
+            "biologicalAssemblyOne must reject C99 hex float matrix entry");
+    require(exitsNonZero([&] {
+              (void)biologicalAssemblyOne(one, makeAsmBlock("1", std::string("1.0\0garbage", 11), "0"));
+            }),
+            "biologicalAssemblyOne must reject embedded NUL in matrix entry");
     require(exitsNonZero([&] { (void)biologicalAssemblyOne(one, makeAsmBlock("(1)()", "1.0", "0")); }),
             "biologicalAssemblyOne must reject malformed oper_expression '(1)()'");
 #endif
@@ -339,6 +345,21 @@ int main() {
       AtomArray a = makeUnidx(1, 2, INT32_MAX, -10);
       // shift = INT32_MAX - (-10) + 1 = INT32_MAX + 11; final fullGrp = INT32_MAX + 1 -> throws!
       expectRuntimeError([&] { unindexFlaggedTokens(a, true); }, "unindexFlaggedTokens fullGrp overflow");
+    }
+    {
+      // Discarded removed residue at INT32_MIN must NOT trigger spurious collapsed-resId overflow throw.
+      AtomArray a = makeExpandableFixture(10);
+      a.site.resId[0] = a.site.resId[1] = 1;
+      a.site.resId[2] = INT32_MIN;
+      a.site.resId[3] = a.site.resId[4] = 10;
+      a.ann.ints["condition_index_1_residue"] = {0, 0, 0, 1, 1};
+      a.ann.ints["condition_index-group_1_token"] = {0, 0, 1, 2, 2};
+      a.tokenId = {0, 0, 1, 2, 2};
+      ensureChemicalFlags(a);
+      a.atomize.assign(a.n(), 0);
+      unindexFlaggedTokens(a, true);
+      require(a.site.resId[0] == 8 && a.site.resId[1] == 8,
+              "unindexFlaggedTokens skips removed INT32_MIN residue without throwing");
     }
   }
   std::printf("unindexFlaggedTokens int64 overflow guards: PASS\n");

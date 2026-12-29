@@ -1176,12 +1176,21 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
     exit(1);
   };
   auto parseOpDouble = [](const string& raw) -> double {
-    if (raw.empty() || raw == "?" || raw == ".") return NAN;
+    const char* const beg = raw.data();
+    const char* const endAll = beg + raw.size();
+    const char* p = beg;
+    while (p < endAll && std::isspace((unsigned char)*p)) ++p;
+    if (p == endAll) return NAN;
+    const char* q = p;
+    if (*q == '+' || *q == '-') ++q;
+    // Reject C99 hex floats (0x/0X) and embedded NUL bytes; require a standard decimal number.
+    if (q + 1 < endAll && q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) return NAN;
+    if (std::memchr(beg, '\0', raw.size()) != nullptr) return NAN;
     char* end = nullptr;
-    const double val = strtod(raw.c_str(), &end);
-    if (end == raw.c_str()) return NAN;
-    while (*end && std::isspace((unsigned char)*end)) ++end;
-    return (*end == '\0' && std::isfinite(val)) ? val : NAN;
+    const double val = std::strtod(p, &end);
+    if (end == p) return NAN;
+    while (end < endAll && std::isspace((unsigned char)*end)) ++end;
+    return (end == endAll && std::isfinite(val)) ? val : NAN;
   };
   std::map<string, std::array<double, 12>> transform;
   if (const vector<string>* opIds = col("pdbx_struct_oper_list", "id")) {
@@ -1650,11 +1659,13 @@ inline void unindexFlaggedTokens(AtomArray& a, bool isInference = true) {
     for (int i = s; i < e; ++i) {
       collapsedBeforeAtom[i] = nCollapsedBefore[r];
       tokenToUnindex[i] = isRemovedRes[r];
-      const int64_t nr = (int64_t)a.site.resId[i] - (int64_t)nCollapsedBefore[r];
-      if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX) {
-        throw std::runtime_error("unindexFlaggedTokens: collapsed residue index overflow");
+      if (!isRemovedRes[r]) {
+        const int64_t nr = (int64_t)a.site.resId[i] - (int64_t)nCollapsedBefore[r];
+        if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX) {
+          throw std::runtime_error("unindexFlaggedTokens: collapsed residue index overflow");
+        }
+        a.site.resId[i] = (int)nr;
       }
-      a.site.resId[i] = (int)nr;
     }
   }
 
