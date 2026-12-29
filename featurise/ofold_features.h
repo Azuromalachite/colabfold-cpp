@@ -302,10 +302,20 @@ inline Input inputFromJob(const std::string& text) {
   if (Json::absent(dialect) || !dialect->isString() || dialect->s != "alphafold3")
     throw std::runtime_error("OFold reads an AlphaFold 3 job in the alphafold3 dialect (\"dialect\": \"alphafold3\")");
   Input in;
+  if (!Json::absent(job->get("userCCDPath")))
+    throw std::runtime_error("OFold: userCCDPath is not read - inline it as userCCD");
   if (const Json* u = job->get("userCCD"); !Json::absent(u)) {
     if (!u->isString()) throw std::runtime_error("OFold: userCCD must be mmCIF text");
     in.userCcd = u->s;
   }
+  const auto userCodes = in.userCcd.empty() ? std::vector<std::string>() : userCcdCodes(in.userCcd);
+  if (const Json* list = job->get("constraints"); !Json::absent(list)) {
+    if (!list->isArray()) throw std::runtime_error("OFold: constraints must be a list");
+    if (!list->a.empty()) throw std::runtime_error("OFold: constraints are not supported");
+  }
+  if (const Json* cyclic = job->get("cyclicChains");
+      !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
+    throw std::runtime_error("OFold has no cyclic input; cyclicChains is supported only by Chai-1 (--model=chai1)");
   if (const Json* seeds = job->get("modelSeeds"); !Json::absent(seeds)) {
     const Json* first = seeds->isArray() ? (seeds->a.empty() ? nullptr : &seeds->a[0]) : seeds;
     if (first) {
@@ -348,11 +358,16 @@ inline Input inputFromJob(const std::string& text) {
       if (proto.codes.empty() || std::any_of(proto.codes.begin(), proto.codes.end(), [](auto& c) { return c.empty(); }))
         throw std::runtime_error("OFold: a ligand needs ccdCodes (a CCD code each)");
     } else {
+      if (const Json* cyc = body.get("cyclic"); !Json::absent(cyc)) {
+        if (cyc->kind != Json::Bool) throw std::runtime_error("OFold: cyclic must be boolean");
+        if (cyc->b) throw std::runtime_error("OFold has no cyclic input");
+      }
       const std::string sequence = str(body.get("sequence"));
       if (sequence.empty()) throw std::runtime_error("OFold: the " + kind + " chain " + ids[0] + " has no sequence");
       proto.codes = polymerCodes(kind, sequence);
       if (const Json* mods = body.get("modifications"); !Json::absent(mods)) {
         if (!mods->isArray()) throw std::runtime_error("OFold: modifications must be a list");
+        std::set<int> seenModPos;
         for (auto& m : mods->a) {
           if (!m.isObject()) throw std::runtime_error("OFold: each modification must be a JSON object");
           const Json* code = m.get(kind == "protein" ? "ptmType" : "modificationType");
@@ -362,6 +377,10 @@ inline Input inputFromJob(const std::string& text) {
             throw std::runtime_error("OFold: modification " + str(code) + " at " + jsNumber(p) + " is not a residue of its chain");
           const std::string c = str(code);
           if (c.empty()) throw std::runtime_error("OFold: modification at " + jsNumber(p) + " has no CCD code");
+          if (!seenModPos.insert((int)p).second)
+            throw std::runtime_error("OFold: two modifications on residue " + jsNumber(p) + " of chain " + ids[0]);
+          if (const auto problem = modificationProblem({c, p}, sequence, userCodes, kind))
+            throw std::runtime_error("OFold: " + *problem);
           proto.codes[(size_t)p - 1] = c;
         }
       }
