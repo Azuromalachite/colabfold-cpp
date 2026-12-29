@@ -325,7 +325,10 @@ struct Stereo {
 /** `ensureStereochemistryAnnotations`. `atomize` may be empty, meaning "not a polymer". */
 inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
                        const cif::Annotations& ann, const vector<uint8_t>& atomize) {
+  if (a.n > (size_t)INT32_MAX) throw std::out_of_range("chirality::annotate: atom count exceeds int32");
   const int n = (int)a.n;
+  if (!atomize.empty() && atomize.size() != (size_t)n)
+    throw std::invalid_argument("chirality::annotate: atomize length does not match atom count");
   Stereo out;
   out.chiralType.assign(n, 0);
   out.stereogenicBondAtoms.assign(n, 0);
@@ -343,7 +346,9 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
 
   vector<vector<Edge>> adj(n);
   for (const cif::Bond& b : bonds) {
-    if (b.type == tables::BT_COORDINATION) continue;
+    if (b.u < 0 || b.u >= n || b.v < 0 || b.v >= n)
+      throw std::out_of_range("chirality::annotate: bond atom index out of range");
+    if (b.u == b.v || b.type == tables::BT_COORDINATION) continue;
     adj[b.u].push_back({b.v, b.type});
     adj[b.v].push_back({b.u, b.type});
   }
@@ -762,7 +767,14 @@ struct Center {
 inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
                          const cif::Annotations& ann, const Stereo& stereo,
                          const vector<int>& tokenIds, const vector<uint8_t>& atomize) {
+  if (a.n > (size_t)INT32_MAX) throw std::out_of_range("chirality::features: atom count exceeds int32");
   const int n = (int)a.n;
+  if (stereo.chiralType.size() != (size_t)n || stereo.stereogenicBondAtoms.size() != (size_t)n)
+    throw std::invalid_argument("chirality::features: stereo annotation length does not match atom count");
+  if (!atomize.empty() && atomize.size() != (size_t)n)
+    throw std::invalid_argument("chirality::features: atomize length does not match atom count");
+  if (!tokenIds.empty() && tokenIds.size() != (size_t)n)
+    throw std::invalid_argument("chirality::features: tokenIds length does not match atom count");
   const int nBlocks = tables::MAX_OVERLAPPING_CENTERS;
   const int embedDim = nBlocks * 3;
   Features out;
@@ -773,7 +785,13 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
   out.isChiralCenter.assign(n, 0);
 
   vector<vector<int>> adj(n);
-  for (const cif::Bond& b : bonds) { adj[b.u].push_back(b.v); adj[b.v].push_back(b.u); }
+  for (const cif::Bond& b : bonds) {
+    if (b.u < 0 || b.u >= n || b.v < 0 || b.v >= n)
+      throw std::out_of_range("chirality::features: bond atom index out of range");
+    if (b.u == b.v) continue;
+    adj[b.u].push_back(b.v);
+    adj[b.v].push_back(b.u);
+  }
 
   // The centres, by their annotated chiral type. Only the geometries with a template count.
   vector<Center> centers;
@@ -908,8 +926,12 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
           for (size_t k = 0; k < support.size() && k < 8; ++k) {
             out.frameAtoms[frameBase + k] = tokenIds[support[k]];
           }
+          const int64_t owner = (int64_t)tokenIds[f.cidx] * (int64_t)nBlocks + (int64_t)block;
+          if (owner < (int64_t)INT32_MIN || owner > (int64_t)INT32_MAX) {
+            throw std::overflow_error("chirality::features: slotOwner overflows int32");
+          }
           for (int b : f.bonded) {
-            out.slotOwner[(size_t)b * nBlocks + block] = tokenIds[f.cidx] * nBlocks + block;
+            out.slotOwner[(size_t)b * nBlocks + block] = (int)owner;
           }
         }
       }

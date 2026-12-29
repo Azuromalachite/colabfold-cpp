@@ -76,5 +76,33 @@ int main() {
     require(cNeg.xyz == nullptr, "negative index falls back to AtomSite");
   }
   std::printf("PASS resolveStereoCoords bounds guards\n");
+
+  // 2. annotate() & features(): bond OOB, mismatched vector lengths, and slotOwner int32 overflow.
+  {
+    const auto s = makeFourAtomSite();
+    rfd4p::cif::Annotations ann;
+    expectThrows<std::out_of_range>([&] { (void)annotate(s, {{0, 99, 1}}, ann, {}); },
+                                    "annotate OOB bond must throw");
+    expectThrows<std::invalid_argument>([&] { (void)annotate(s, {}, ann, {1}); },
+                                        "annotate mismatched atomize length must throw");
+
+    Stereo st;
+    st.chiralType = {1, 0, 0, 0};
+    st.stereogenicBondAtoms = {0, 0, 0, 0};
+    const std::vector<rfd4p::cif::Bond> tetBonds = {{0, 1, 1}, {0, 2, 1}, {0, 3, 1}};
+    expectThrows<std::out_of_range>([&] { (void)features(s, {{0, 99, 1}}, ann, st, {}, {}); },
+                                    "features OOB bond must throw");
+    Stereo badSt;
+    badSt.chiralType = {1};
+    badSt.stereogenicBondAtoms = {0, 0, 0, 0};
+    expectThrows<std::invalid_argument>([&] { (void)features(s, tetBonds, ann, badSt, {}, {}); },
+                                        "features mismatched stereo length must throw");
+    expectThrows<std::invalid_argument>([&] { (void)features(s, tetBonds, ann, st, {0, 1}, {}); },
+                                        "features mismatched tokenIds length must throw");
+    expectThrows<std::overflow_error>([&] {
+      (void)features(s, tetBonds, ann, st, {INT32_MAX, 1, 2, 3}, {1, 1, 1, 1});
+    }, "features slotOwner int32 overflow must throw");
+  }
+  std::printf("PASS annotate & features bounds + slotOwner overflow guards\n");
   return 0;
 }
