@@ -230,38 +230,61 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     }
   }
   if (const auto* user = job.get("userCCD"); user && user->isString()) {
-    std::set<std::string> present(sites.at("label_comp_id").begin(), sites.at("label_comp_id").end());
+    const auto& compCol = sites.at("label_comp_id");
+    std::unordered_set<std::string_view> present(compCol.begin(), compCol.end());
+    static constexpr std::array<const char*, 3> kCats = {"chem_comp", "chem_comp_atom", "chem_comp_bond"};
+    struct PendingCat { std::string code; Category data; size_t rows; };
+    std::array<std::vector<PendingCat>, 3> pending;
+    std::array<std::unordered_map<std::string, size_t>, 3> lastOwner;
+    std::array<std::set<std::string>, 3> extraCols;
     for (const auto& rawBlock : lf::splitCifDataBlocks(user->s)) {
       auto block = cif(rawBlock);
-      if (!block.count("chem_comp")) continue;
-      const auto code = at(block.at("chem_comp"), "id", 0);
+      const auto ccIt = block.find("chem_comp");
+      if (ccIt == block.end()) continue;
+      const auto code = at(ccIt->second, "id", 0);
       if (!present.count(code)) continue;
-      if (block.at("chem_comp").at("id").size() != 1)
+      if (ccIt->second.at("id").size() != 1)
         throw std::runtime_error("Expected one _chem_comp.id per userCCD block");
-      for (const auto* cat : {"chem_comp", "chem_comp_atom", "chem_comp_bond"}) {
-        if (!block.count(cat)) continue;
-        auto& replacement = block.at(cat);
-        const auto id = std::string(cat) == "chem_comp" ? "id" : "comp_id";
+      for (size_t ci = 0; ci < kCats.size(); ++ci) {
+        const char* cat = kCats[ci];
+        auto bit = block.find(cat);
+        if (bit == block.end()) continue;
+        auto& replacement = bit->second;
+        const char* id = ci == 0 ? "id" : "comp_id";
         // A single-component block can leave the parent ID implicit in its atom and bond loops.
         const size_t rows = replacement.begin()->second.size();
         if (!replacement.count(id)) replacement[id].assign(rows, code);
         for (const auto& owner : replacement.at(id))
           if (owner != code) throw std::runtime_error(std::string(cat) + ".comp_id conflicts with _chem_comp.id " + code);
-        auto& target = predicted[cat];
-        std::set<std::string> columns;
-        for (const auto& [k,v] : target) columns.insert(k);
-        for (const auto& [k,v] : replacement) {
+        for (const auto& [k, v] : replacement) {
           if (v.size() != rows) throw std::runtime_error(std::string("Ragged userCCD category ") + cat);
-          columns.insert(k);
+          extraCols[ci].insert(k);
         }
-        Category merged;
-        size_t old = target.count(id) ? target.at(id).size() : 0;
-        for (size_t i = 0; i < old; ++i) if (target.at(id)[i] != code)
-          for (const auto& k : columns) merged[k].push_back(at(target, k, i));
-        for (size_t i = 0; i < rows; ++i)
-          for (const auto& k : columns) merged[k].push_back(at(replacement, k, i));
-        target = std::move(merged);
+        lastOwner[ci][code] = pending[ci].size();
+        pending[ci].push_back({code, std::move(replacement), rows});
       }
+    }
+    for (size_t ci = 0; ci < kCats.size(); ++ci) {
+      if (pending[ci].empty()) continue;
+      const char* id = ci == 0 ? "id" : "comp_id";
+      auto& target = predicted[kCats[ci]];
+      std::set<std::string> columns = std::move(extraCols[ci]);
+      for (const auto& [k, v] : target) columns.insert(k);
+      Category merged;
+      const auto idIt = target.find(id);
+      const size_t old = idIt != target.end() ? idIt->second.size() : 0;
+      const auto& owners = lastOwner[ci];
+      for (size_t i = 0; i < old; ++i)
+        if (!owners.count(idIt->second[i]))
+          for (const auto& k : columns) merged[k].push_back(at(target, k, i));
+      for (size_t idx = 0; idx < pending[ci].size(); ++idx) {
+        if (owners.at(pending[ci][idx].code) != idx) continue;
+        const auto& rep = pending[ci][idx].data;
+        const size_t rows = pending[ci][idx].rows;
+        for (size_t i = 0; i < rows; ++i)
+          for (const auto& k : columns) merged[k].push_back(at(rep, k, i));
+      }
+      target = std::move(merged);
     }
   }
 }
@@ -429,9 +452,18 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
   for (const auto& [name, vals] : original) annotated |= designAnnotation(name);
   for (const auto& [name, category] : source) annotated |= designAnnotation(name);
   if (!annotated) return;
-  auto sourceAtoms = rfd4p::cif::readAtomSite(source);
-  rfd4p::cif::deriveChemistry(sourceAtoms, source);
-  const auto sourceBonds = structuralBonds(sourceAtoms, source);
+  // Defer source chemistry/bond derivation until an input atom is actually missing from predicted.
+  bool haveSourceChem = false;
+  rfd4p::cif::AtomSite sourceAtoms;
+  std::vector<rfd4p::cif::Bond> sourceBonds;
+  auto ensureSourceChem = [&] {
+    if (!haveSourceChem) {
+      sourceAtoms = rfd4p::cif::readAtomSite(source);
+      rfd4p::cif::deriveChemistry(sourceAtoms, source);
+      sourceBonds = structuralBonds(sourceAtoms, source);
+      haveSourceChem = true;
+    }
+  };
   auto& sites = predicted.at("atom_site");
   const size_t oldCount = original.begin()->second.size();
   size_t newCount = sites.at("id").size();
@@ -498,9 +530,13 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
       if (!absent(element) && !absent(emitted) && upper(element) != upper(emitted))
         throw std::runtime_error("Ligand atom element differs from prediction");
     }
+    if (found != destination.end()) {
+      mapping[i] = (int)found->second;
+      continue;
+    }
+    ensureSourceChem();
     const auto carbon = destination.find({std::get<0>(key), std::get<1>(key), "C"});
-    if (found != destination.end()) mapping[i] = (int)found->second;
-    else if (optionalTerminalOxt(source, i, job, sourceAtoms, sourceBonds) && carbon != destination.end() &&
+    if (optionalTerminalOxt(source, i, job, sourceAtoms, sourceBonds) && carbon != destination.end() &&
              at(sites, "label_comp_id", carbon->second) == at(original, "label_comp_id", i)) {
       // Preserve the annotation endpoint, not a fabricated atom prediction.
       for (const auto* name : {"B_iso_or_equiv", "occupancy"})
