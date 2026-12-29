@@ -2,9 +2,11 @@
 // This never adds predicted atoms, changes coordinates, or invents model edges.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <deque>
 #include <charconv>
@@ -65,10 +67,71 @@ inline Endpoint endpoint(const Category& cat, const std::string& prefix, size_t 
 }
 
 namespace out_detail {
+
+inline uint64_t mix64(uint64_t x) noexcept {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+
+inline uint64_t hashSv(std::string_view sv) noexcept {
+  const size_t n = sv.size();
+  const char* p = sv.data();
+  if (n <= 8) {
+    uint64_t v = 0;
+    if (n >= 4) {
+      uint32_t lo = 0, hi = 0;
+      std::memcpy(&lo, p, 4);
+      std::memcpy(&hi, p + n - 4, 4);
+      v = ((uint64_t)hi << 32) | lo;
+    } else if (n > 0) {
+      v = ((uint64_t)(unsigned char)p[0]) |
+          ((uint64_t)(unsigned char)p[n >> 1] << 8) |
+          ((uint64_t)(unsigned char)p[n - 1] << 16);
+    }
+    return mix64(v ^ ((uint64_t)n * 0x9e3779b97f4a7c15ULL));
+  }
+  return lf::detail::hashBytes(p, n);
+}
+
+inline size_t nextPow2(size_t want) noexcept {
+  size_t cap = 16;
+  while (cap < want) cap <<= 1;
+  return cap;
+}
+
+inline bool eqAsciiCI(std::string_view a, std::string_view upperLit) noexcept {
+  if (a.size() != upperLit.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char c = (unsigned char)a[i];
+    if (c >= 'a' && c <= 'z') c = (unsigned char)(c - ('a' - 'A'));
+    if (c != (unsigned char)upperLit[i]) return false;
+  }
+  return true;
+}
+
+inline bool eqLoweredTo(std::string_view s, std::string_view expected) noexcept {
+  if (s.size() != expected.size()) return false;
+  for (size_t i = 0; i < s.size(); ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+    if (c != (unsigned char)expected[i]) return false;
+  }
+  return true;
+}
+
 struct PackedEp {
-  uint32_t chain, atom;
-  int res;
+  uint32_t chain = UINT32_MAX, atom = UINT32_MAX;
+  int res = 0;
   bool operator==(const PackedEp& o) const noexcept { return chain == o.chain && atom == o.atom && res == o.res; }
+  bool operator<(const PackedEp& o) const noexcept {
+    if (chain != o.chain) return chain < o.chain;
+    if (res != o.res) return res < o.res;
+    return atom < o.atom;
+  }
 };
 struct PackedEpHash {
   size_t operator()(const PackedEp& e) const noexcept {
@@ -78,24 +141,340 @@ struct PackedEpHash {
     return (size_t)h;
   }
 };
-struct StringInterner {
-  std::deque<std::string> arena;
-  std::unordered_map<std::string_view, uint32_t> map;
+
+// Arena-owning flat open-addressed string interner with 1-entry MRU run cache.
+class StringInterner {
+ public:
+  explicit StringInterner(size_t initialCap = 64) { rehash(nextPow2(initialCap)); }
+
   uint32_t intern(std::string_view sv) {
-    auto it = map.find(sv);
-    if (it != map.end()) return it->second;
-    const uint32_t id = (uint32_t)arena.size();
-    arena.emplace_back(sv);
-    map.emplace(arena.back(), id);
-    return id;
+    if (hasMru_ && sv == mruSv_) return mruId_;
+    if ((arena.size() + 1) * 10 >= slots_.size() * 7) rehash(slots_.size() * 2);
+    const size_t mask = slots_.size() - 1;
+    size_t idx = (size_t)hashSv(sv) & mask;
+    for (;;) {
+      Slot& sl = slots_[idx];
+      if (sl.idPlus1 == 0) {
+        const uint32_t id = (uint32_t)arena.size();
+        arena.emplace_back(sv);
+        const std::string& stored = arena.back();
+        sl = {id + 1, (uint32_t)stored.size(), stored.data()};
+        hasMru_ = true;
+        mruSv_ = stored;
+        mruId_ = id;
+        return id;
+      }
+      if (sl.len == sv.size() && (sl.len == 0 || std::memcmp(sl.ptr, sv.data(), sl.len) == 0)) {
+        const uint32_t id = sl.idPlus1 - 1;
+        hasMru_ = true;
+        mruSv_ = std::string_view(sl.ptr, sl.len);
+        mruId_ = id;
+        return id;
+      }
+      idx = (idx + 1) & mask;
+    }
   }
+
   bool lookup(std::string_view sv, uint32_t& id) const noexcept {
-    auto it = map.find(sv);
-    if (it == map.end()) return false;
-    id = it->second;
-    return true;
+    if (hasMru_ && sv == mruSv_) { id = mruId_; return true; }
+    const size_t mask = slots_.size() - 1;
+    size_t idx = (size_t)hashSv(sv) & mask;
+    for (;;) {
+      const Slot& sl = slots_[idx];
+      if (sl.idPlus1 == 0) return false;
+      if (sl.len == sv.size() && (sl.len == 0 || std::memcmp(sl.ptr, sv.data(), sl.len) == 0)) {
+        id = sl.idPlus1 - 1;
+        return true;
+      }
+      idx = (idx + 1) & mask;
+    }
   }
+
+  uint32_t findId(std::string_view sv) const noexcept {
+    uint32_t id = UINT32_MAX;
+    return lookup(sv, id) ? id : UINT32_MAX;
+  }
+
+  std::deque<std::string> arena;
+
+ private:
+  struct Slot {
+    uint32_t idPlus1 = 0;
+    uint32_t len = 0;
+    const char* ptr = nullptr;
+  };
+  void rehash(size_t newCap) {
+    slots_.assign(newCap, Slot{});
+    const size_t mask = newCap - 1;
+    for (uint32_t i = 0; i < (uint32_t)arena.size(); ++i) {
+      const std::string& s = arena[i];
+      size_t idx = (size_t)hashSv(s) & mask;
+      while (slots_[idx].idPlus1 != 0) idx = (idx + 1) & mask;
+      slots_[idx] = {i + 1, (uint32_t)s.size(), s.data()};
+    }
+  }
+  std::vector<Slot> slots_;
+  std::string_view mruSv_{};
+  uint32_t mruId_ = 0;
+  bool hasMru_ = false;
 };
+
+// 16-byte/slot flat open-addressed map PackedEp -> size_t row index.
+class FlatEpMap {
+ public:
+  explicit FlatEpMap(size_t expectedCount = 16) {
+    slots_.assign(nextPow2(std::max<size_t>(16, expectedCount * 2)), Slot{});
+  }
+  bool emplace(const PackedEp& ep, size_t row) {
+    if ((count_ + 1) * 10 >= slots_.size() * 7) grow();
+    const size_t mask = slots_.size() - 1;
+    size_t idx = PackedEpHash{}(ep) & mask;
+    for (;;) {
+      Slot& sl = slots_[idx];
+      if (sl.rowPlus1 == 0) {
+        sl = {(uint32_t)(row + 1), ep.chain, ep.atom, ep.res};
+        ++count_;
+        return true;
+      }
+      if (sl.chain == ep.chain && sl.atom == ep.atom && sl.res == ep.res) return false;
+      idx = (idx + 1) & mask;
+    }
+  }
+  bool find(const PackedEp& ep, size_t& outRow) const noexcept {
+    if (ep.chain == UINT32_MAX || ep.atom == UINT32_MAX) return false;
+    const size_t mask = slots_.size() - 1;
+    size_t idx = PackedEpHash{}(ep) & mask;
+    for (;;) {
+      const Slot& sl = slots_[idx];
+      if (sl.rowPlus1 == 0) return false;
+      if (sl.chain == ep.chain && sl.atom == ep.atom && sl.res == ep.res) {
+        outRow = (size_t)(sl.rowPlus1 - 1);
+        return true;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+  bool contains(const PackedEp& ep) const noexcept {
+    size_t dummy = 0;
+    return find(ep, dummy);
+  }
+  void shiftRowsFrom(size_t pos) noexcept {
+    for (auto& sl : slots_) {
+      if (sl.rowPlus1 != 0 && (size_t)(sl.rowPlus1 - 1) >= pos) ++sl.rowPlus1;
+    }
+  }
+ private:
+  struct Slot {
+    uint32_t rowPlus1 = 0;
+    uint32_t chain = 0;
+    uint32_t atom = 0;
+    int res = 0;
+  };
+  void grow() {
+    std::vector<Slot> old = std::move(slots_);
+    slots_.assign(old.size() * 2, Slot{});
+    const size_t mask = slots_.size() - 1;
+    for (const auto& sl : old) {
+      if (sl.rowPlus1 == 0) continue;
+      size_t idx = PackedEpHash{}({sl.chain, sl.atom, sl.res}) & mask;
+      while (slots_[idx].rowPlus1 != 0) idx = (idx + 1) & mask;
+      slots_[idx] = sl;
+    }
+  }
+  std::vector<Slot> slots_;
+  size_t count_ = 0;
+};
+
+// 12-byte/slot flat open-addressed set of PackedEp.
+class FlatEpSet {
+ public:
+  explicit FlatEpSet(size_t expectedCount = 16) {
+    slots_.assign(nextPow2(std::max<size_t>(16, expectedCount * 2)), PackedEp{});
+  }
+  bool insert(const PackedEp& ep) {
+    if ((count_ + 1) * 10 >= slots_.size() * 7) grow();
+    const size_t mask = slots_.size() - 1;
+    size_t idx = PackedEpHash{}(ep) & mask;
+    for (;;) {
+      PackedEp& sl = slots_[idx];
+      if (sl.chain == UINT32_MAX) { sl = ep; ++count_; return true; }
+      if (sl == ep) return false;
+      idx = (idx + 1) & mask;
+    }
+  }
+ private:
+  void grow() {
+    std::vector<PackedEp> old = std::move(slots_);
+    slots_.assign(old.size() * 2, PackedEp{});
+    const size_t mask = slots_.size() - 1;
+    for (const auto& sl : old) {
+      if (sl.chain == UINT32_MAX) continue;
+      size_t idx = PackedEpHash{}(sl) & mask;
+      while (slots_[idx].chain != UINT32_MAX) idx = (idx + 1) & mask;
+      slots_[idx] = sl;
+    }
+  }
+  std::vector<PackedEp> slots_;
+  size_t count_ = 0;
+};
+
+// Lazy flat open-addressed string_view set for non-monotonic atom_site.id columns.
+class FlatSvSet {
+ public:
+  explicit FlatSvSet(size_t expectedCount) {
+    slots_.assign(nextPow2(std::max<size_t>(16, expectedCount * 2)), Slot{});
+  }
+  bool insert(std::string_view sv) {
+    if ((count_ + 1) * 10 >= slots_.size() * 7) grow();
+    const size_t mask = slots_.size() - 1;
+    size_t idx = (size_t)hashSv(sv) & mask;
+    for (;;) {
+      Slot& sl = slots_[idx];
+      if (!sl.occupied) {
+        sl = {1, (uint32_t)sv.size(), sv.data()};
+        ++count_;
+        return true;
+      }
+      if (sl.len == sv.size() && (sl.len == 0 || std::memcmp(sl.ptr, sv.data(), sl.len) == 0)) return false;
+      idx = (idx + 1) & mask;
+    }
+  }
+ private:
+  struct Slot {
+    uint32_t occupied = 0;
+    uint32_t len = 0;
+    const char* ptr = nullptr;
+  };
+  void grow() {
+    std::vector<Slot> old = std::move(slots_);
+    slots_.assign(old.size() * 2, Slot{});
+    const size_t mask = slots_.size() - 1;
+    for (const auto& sl : old) {
+      if (!sl.occupied) continue;
+      size_t idx = (size_t)hashSv(std::string_view(sl.ptr, sl.len)) & mask;
+      while (slots_[idx].occupied) idx = (idx + 1) & mask;
+      slots_[idx] = sl;
+    }
+  }
+  std::vector<Slot> slots_;
+  size_t count_ = 0;
+};
+
+struct PackedEdge {
+  PackedEp a{}, b{};
+  bool operator==(const PackedEdge& o) const noexcept { return a == o.a && b == o.b; }
+};
+inline PackedEdge makePackedEdge(PackedEp u, PackedEp v) noexcept {
+  return v < u ? PackedEdge{v, u} : PackedEdge{u, v};
+}
+inline uint64_t hashPackedEdge(const PackedEdge& e) noexcept {
+  return mix64((uint64_t)PackedEpHash{}(e.a) ^ ((uint64_t)PackedEpHash{}(e.b) + 0x9e3779b97f4a7c15ULL));
+}
+
+class FlatEdgeSet {
+ public:
+  explicit FlatEdgeSet(size_t expectedCount = 16) {
+    slots_.assign(nextPow2(std::max<size_t>(16, expectedCount * 2)), PackedEdge{});
+  }
+  void insert(const PackedEdge& e) {
+    if ((count_ + 1) * 10 >= slots_.size() * 7) grow();
+    const size_t mask = slots_.size() - 1;
+    size_t idx = (size_t)hashPackedEdge(e) & mask;
+    for (;;) {
+      PackedEdge& sl = slots_[idx];
+      if (sl.a.chain == UINT32_MAX) { sl = e; ++count_; return; }
+      if (sl == e) return;
+      idx = (idx + 1) & mask;
+    }
+  }
+  bool contains(const PackedEdge& e) const noexcept {
+    if (count_ == 0 || e.a.chain == UINT32_MAX || e.b.chain == UINT32_MAX ||
+        e.a.atom == UINT32_MAX || e.b.atom == UINT32_MAX) return false;
+    const size_t mask = slots_.size() - 1;
+    size_t idx = (size_t)hashPackedEdge(e) & mask;
+    for (;;) {
+      const PackedEdge& sl = slots_[idx];
+      if (sl.a.chain == UINT32_MAX) return false;
+      if (sl == e) return true;
+      idx = (idx + 1) & mask;
+    }
+  }
+ private:
+  void grow() {
+    std::vector<PackedEdge> old = std::move(slots_);
+    slots_.assign(old.size() * 2, PackedEdge{});
+    const size_t mask = slots_.size() - 1;
+    for (const auto& sl : old) {
+      if (sl.a.chain == UINT32_MAX) continue;
+      size_t idx = (size_t)hashPackedEdge(sl) & mask;
+      while (slots_[idx].a.chain != UINT32_MAX) idx = (idx + 1) & mask;
+      slots_[idx] = sl;
+    }
+  }
+  std::vector<PackedEdge> slots_;
+  size_t count_ = 0;
+};
+
+class FlatEdgeMap {
+ public:
+  using Meta = std::pair<std::string, std::string>;
+  void reserve(size_t expectedCount) {
+    if (slots_.empty()) slots_.assign(nextPow2(std::max<size_t>(16, expectedCount * 2)), Slot{});
+    vals_.reserve(expectedCount);
+  }
+  void setOrCheckConflict(const PackedEdge& e, Meta meta) {
+    if (slots_.empty()) slots_.assign(16, Slot{});
+    if ((vals_.size() + 1) * 10 >= slots_.size() * 7) grow();
+    const size_t mask = slots_.size() - 1;
+    size_t idx = (size_t)hashPackedEdge(e) & mask;
+    for (;;) {
+      Slot& sl = slots_[idx];
+      if (sl.valPlus1 == 0) {
+        vals_.push_back(std::move(meta));
+        sl = {e, (uint32_t)vals_.size(), 0};
+        return;
+      }
+      if (sl.key == e) {
+        if (vals_[sl.valPlus1 - 1] != meta) throw std::runtime_error("Conflicting input bond metadata");
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+  }
+  const Meta* find(const PackedEdge& e) const noexcept {
+    if (vals_.empty() || e.a.chain == UINT32_MAX || e.b.chain == UINT32_MAX ||
+        e.a.atom == UINT32_MAX || e.b.atom == UINT32_MAX) return nullptr;
+    const size_t mask = slots_.size() - 1;
+    size_t idx = (size_t)hashPackedEdge(e) & mask;
+    for (;;) {
+      const Slot& sl = slots_[idx];
+      if (sl.valPlus1 == 0) return nullptr;
+      if (sl.key == e) return &vals_[sl.valPlus1 - 1];
+      idx = (idx + 1) & mask;
+    }
+  }
+  bool empty() const noexcept { return vals_.empty(); }
+ private:
+  struct Slot {
+    PackedEdge key{};
+    uint32_t valPlus1 = 0;
+    uint32_t pad = 0;
+  };
+  void grow() {
+    std::vector<Slot> old = std::move(slots_);
+    slots_.assign(old.size() * 2, Slot{});
+    const size_t mask = slots_.size() - 1;
+    for (const auto& sl : old) {
+      if (sl.valPlus1 == 0) continue;
+      size_t idx = (size_t)hashPackedEdge(sl.key) & mask;
+      while (slots_[idx].valPlus1 != 0) idx = (idx + 1) & mask;
+      slots_[idx] = sl;
+    }
+  }
+  std::vector<Slot> slots_;
+  std::vector<Meta> vals_;
+};
+
 struct SiteCols {
   const std::vector<std::string> *authSeq = nullptr, *labelSeq = nullptr, *asym = nullptr,
                                  *atomId = nullptr, *compId = nullptr, *elem = nullptr;
@@ -116,92 +495,574 @@ struct SiteCols {
     return col ? col->at(i) : kQmark;
   }
 };
-inline int parseResidueId(const std::string& raw) {
+
+inline int parseIntWithMin(const std::string& raw, const char* where, int minimum) {
   const char* p = raw.data();
   const char* e = p + raw.size();
   if (p < e && ((*p >= '0' && *p <= '9') || *p == '-')) {
     int v = 0;
     const auto r = std::from_chars(p, e, v);
-    if (r.ec == std::errc{} && r.ptr == e) return v;
+    if (r.ec == std::errc{} && r.ptr == e && v >= minimum) return v;
   }
-  return integer(number(jsNumberOf(raw)), "output residue", INT32_MIN);
+  return integer(number(jsNumberOf(raw)), where, minimum);
 }
+
+inline int parseResidueId(const std::string& raw) {
+  return parseIntWithMin(raw, "output residue", INT32_MIN);
+}
+
+inline bool tryCanonicalPosInt(const std::string& s, int32_t& out) noexcept {
+  const size_t n = s.size();
+  if (n == 0 || n > 9) return false;
+  const unsigned first = (unsigned)((unsigned char)s[0] - '1');
+  if (first > 8u) return false;
+  int32_t acc = (int32_t)(first + 1u);
+  for (size_t i = 1; i < n; ++i) {
+    const unsigned d = (unsigned)((unsigned char)s[i] - '0');
+    if (d > 9u) return false;
+    acc = acc * 10 + (int32_t)d;
+  }
+  out = acc;
+  return true;
+}
+
+inline bool isFiniteJsNumberFast(const std::string& s) {
+  const char* const p = s.data();
+  const size_t n = s.size();
+  if (n == 1 && (p[0] == '?' || p[0] == '.')) return false;
+  if (n >= 1 && n <= 300) {
+    size_t i = 0;
+    if (p[0] == '-' || p[0] == '+') {
+      if (n == 1) return false;
+      i = 1;
+    }
+    const size_t d0 = i;
+    while (i < n && (unsigned)((unsigned char)p[i] - '0') <= 9u) ++i;
+    bool any = i > d0;
+    if (i < n && p[i] == '.') {
+      ++i;
+      const size_t f0 = i;
+      while (i < n && (unsigned)((unsigned char)p[i] - '0') <= 9u) ++i;
+      any = any || (i > f0);
+    }
+    if (any && i == n) return true;
+  }
+  return std::isfinite(jsNumberOf(s));
+}
+
+inline double parseDoubleFastOrJs(const std::string& s) {
+  const char* const cur = s.data();
+  const size_t n = s.size();
+  if (n >= 1 && n <= 6 && (unsigned)((unsigned char)cur[0] - '0') <= 9u) {
+    const char* p = cur;
+    const char* const end = cur + n;
+    int ip = 0;
+    if (*p == '0') {
+      ++p;
+      if (p < end && (unsigned)((unsigned char)*p - '0') <= 9u) ip = -1;
+    } else {
+      while (p < end && (unsigned)((unsigned char)*p - '0') <= 9u) ip = ip * 10 + (*p++ - '0');
+      if (ip > 100) ip = -1;
+    }
+    if (ip >= 0) {
+      int fp = 0;
+      bool ok = true;
+      if (p < end) {
+        if (*p != '.') ok = false;
+        else {
+          ++p;
+          if (p == end || (size_t)(end - p) > 2) ok = false;
+          else {
+            const unsigned d1 = (unsigned)((unsigned char)p[0] - '0');
+            if (d1 > 9u) ok = false;
+            else {
+              fp = (int)d1 * 10;
+              if (end - p == 2) {
+                const unsigned d2 = (unsigned)((unsigned char)p[1] - '0');
+                if (d2 > 9u) ok = false;
+                else fp += (int)d2;
+              }
+              p = end;
+            }
+          }
+        }
+      }
+      if (ok && p == end) {
+        const int k = ip * 100 + fp;
+        if (k <= detail_num::CentiFmtTable::kMaxCenti) return detail_num::centiFmtTable().exactVal[k];
+      }
+    }
+  }
+  bool simpleNum = n > 0 && ((cur[0] >= '0' && cur[0] <= '9') || cur[0] == '-');
+  if (simpleNum) {
+    for (size_t k = 1; k < n; ++k) {
+      const unsigned char ch = (unsigned char)cur[k];
+      if (!((ch >= '0' && ch <= '9') || ch == '.')) { simpleNum = false; break; }
+    }
+  }
+  if (simpleNum) {
+    char* end = nullptr;
+    errno = 0;
+    const double dv = std::strtod(s.c_str(), &end);
+    return (end && *end == '\0' && end != s.c_str() && errno == 0) ? dv : jsNumberOf(s);
+  }
+  return jsNumberOf(s);
+}
+
+inline int numberedFromMap(const Json* map, const char* key, const std::string& chain, int position) {
+  const auto* vals = map ? map->get(chain) : nullptr;
+  return vals ? integer(vals->a.at((size_t)(position - 1)), key, INT32_MIN) : position;
+}
+
+// Zero-copy semicolon-aware mmCIF `data_` block splitter matching lf::splitCifDataBlocks.
+inline std::vector<std::string_view> splitCifDataBlockViews(std::string_view text) {
+  std::vector<size_t> starts;
+  bool inSemi = false;
+  const char* const d = text.data();
+  const size_t n = text.size();
+  for (size_t at = 0; at < n;) {
+    const void* nlPtr = std::memchr(d + at, '\n', n - at);
+    const size_t end = nlPtr ? (size_t)((const char*)nlPtr - d) : n;
+    const bool semi = at < end && d[at] == ';';
+    if (inSemi) {
+      if (semi) inSemi = false;
+    } else if (semi) {
+      inSemi = true;
+    } else {
+      size_t p = at;
+      while (p < end && (d[p] == ' ' || d[p] == '\t')) ++p;
+      if (end - p >= 5 && eqAsciiCI(std::string_view(d + p, 5), "DATA_")) starts.push_back(at);
+    }
+    at = nlPtr ? end + 1 : n;
+  }
+  std::vector<std::string_view> out;
+  out.reserve(starts.size());
+  for (size_t i = 0; i < starts.size(); ++i) {
+    const size_t next = (i + 1 < starts.size()) ? starts[i + 1] : n;
+    out.push_back(text.substr(starts[i], next - starts[i]));
+  }
+  return out;
+}
+
+// Zero-Block pre-filter for unused userCCD blocks: returns true ONLY when rawBlock is a syntactically
+// valid single-block CIF whose _chem_comp.id is absent from `present`. Any invalid or active block
+// returns false so cif(std::string(rawBlock)) executes untouched with exact error/merge parity.
+inline bool canSkipUnusedValidUserCcdBlock(std::string_view text,
+                                           const std::unordered_set<std::string_view>& present) {
+  const char* const d = text.data();
+  const size_t n = text.size();
+  size_t pos = 0;
+  bool atLineStart = true;
+  static constexpr uint8_t kWordStop[256] = {
+    0,0,0,0,0,0,0,0, 0,1,1,0,0,1,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+  };
+  struct Tok {
+    std::string_view sv{};
+    uint8_t quoted = 0;
+    uint8_t ctrl = 0;  // 0=val, 1=data_, 2=save_, 3=loop_, 4=stop_, 5=global_, 6=tag('_')
+  };
+  auto nextTok = [&](Tok& t, bool& ok) -> bool {
+    ok = true;
+    while (pos < n) {
+      if (atLineStart && d[pos] == ';') {
+        size_t end = pos + 1;
+        bool closed = false;
+        while (end < n) {
+          if ((d[end] == '\n' || d[end] == '\r') && end + 1 < n) {
+            size_t next = end + 1;
+            if (d[end] == '\r' && next < n && d[next] == '\n') ++next;
+            if (next < n && d[next] == ';') {
+              t = {std::string_view(d + pos + 1, end - pos - 1), 1, 0};
+              pos = next + 1;
+              atLineStart = false;
+              closed = true;
+              break;
+            }
+          }
+          ++end;
+        }
+        if (!closed) { ok = false; return false; }
+        return true;
+      }
+      const char ch = d[pos];
+      if (ch == ' ' || ch == '\t') { atLineStart = false; ++pos; continue; }
+      if (ch == '\n' || ch == '\r') { atLineStart = true; ++pos; continue; }
+      atLineStart = false;
+      if (ch == '#') {
+        while (pos < n && d[pos] != '\n' && d[pos] != '\r') ++pos;
+        continue;
+      }
+      if (ch == '\'' || ch == '"') {
+        size_t j = pos + 1;
+        while (j < n) {
+          const char* q = (const char*)std::memchr(d + j, ch, n - j);
+          if (!q) { j = n; break; }
+          j = (size_t)(q - d);
+          const char nx = j + 1 < n ? d[j + 1] : ' ';
+          if (nx == ' ' || nx == '\t' || nx == '\n' || nx == '\r') break;
+          ++j;
+        }
+        if (j == n) { ok = false; return false; }
+        t = {std::string_view(d + pos + 1, j - pos - 1), 1, 0};
+        pos = j + 1;
+        return true;
+      }
+      size_t j = pos + 1;
+      while (j < n && kWordStop[(unsigned char)d[j]] == 0) ++j;
+      const std::string_view sv(d + pos, j - pos);
+      uint8_t ctrl = 0;
+      if (sv[0] == '_') ctrl = 6;
+      else if (sv.size() >= 5 && sv[4] == '_') {
+        if (eqAsciiCI(sv.substr(0, 5), "DATA_")) ctrl = 1;
+        else if (eqAsciiCI(sv.substr(0, 5), "SAVE_")) ctrl = 2;
+        else if (sv.size() == 5 && eqAsciiCI(sv, "LOOP_")) ctrl = 3;
+        else if (sv.size() == 5 && eqAsciiCI(sv, "STOP_")) ctrl = 4;
+      } else if (sv.size() == 7 && sv[6] == '_' && eqAsciiCI(sv, "GLOBAL_")) {
+        ctrl = 5;
+      }
+      t = {sv, 0, ctrl};
+      pos = j;
+      return true;
+    }
+    return false;
+  };
+
+  std::unordered_set<std::string> lowerHeaders;
+  lowerHeaders.reserve(32);
+  auto checkHdr = [&](std::string_view hv, bool& isChemComp, bool& isChemCompId) -> bool {
+    const size_t dot = hv.find('.');
+    if (dot == std::string_view::npos) return false;
+    std::string low(hv.size(), '\0');
+    for (size_t k = 0; k < hv.size(); ++k) {
+      unsigned char c = (unsigned char)hv[k];
+      if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+      low[k] = (char)c;
+    }
+    if (!lowerHeaders.insert(low).second) return false;
+    const std::string_view cat(low.data() + 1, dot - 1);
+    const std::string_view col(low.data() + dot + 1, low.size() - dot - 1);
+    isChemComp = (cat == "chem_comp");
+    isChemCompId = isChemComp && (col == "id");
+    return true;
+  };
+
+  size_t blocks = 0;
+  bool hasChemComp = false, hasChemCompId = false;
+  std::string_view id0 = "?";
+  Tok cur;
+  bool lexOk = true;
+  bool hasCur = nextTok(cur, lexOk);
+  if (!lexOk) return false;
+  while (hasCur) {
+    if (!cur.quoted && cur.ctrl == 1) {
+      ++blocks;
+      if (blocks > 1) return false;
+      hasCur = nextTok(cur, lexOk);
+      if (!lexOk) return false;
+      continue;
+    }
+    if (!blocks) return false;
+    if (!cur.quoted && cur.ctrl == 3) {
+      hasCur = nextTok(cur, lexOk);
+      if (!lexOk) return false;
+      size_t ncols = 0, idCol = SIZE_MAX;
+      while (hasCur && !cur.quoted && cur.ctrl == 6) {
+        bool icc = false, iccid = false;
+        if (!checkHdr(cur.sv, icc, iccid)) return false;
+        if (icc) {
+          hasChemComp = true;
+          if (iccid) idCol = ncols;
+        }
+        ++ncols;
+        hasCur = nextTok(cur, lexOk);
+        if (!lexOk) return false;
+      }
+      if (!ncols) return false;
+      size_t vals = 0;
+      while (hasCur && (cur.quoted || cur.ctrl == 0)) {
+        if (vals == idCol) {
+          id0 = cur.sv;
+          hasChemCompId = true;
+          if (present.count(id0)) return false;
+        }
+        ++vals;
+        hasCur = nextTok(cur, lexOk);
+        if (!lexOk) return false;
+      }
+      if (vals == 0 || vals % ncols != 0) return false;
+      continue;
+    }
+    if (!cur.quoted && cur.ctrl == 6) {
+      bool icc = false, iccid = false;
+      if (!checkHdr(cur.sv, icc, iccid)) return false;
+      Tok val;
+      if (!nextTok(val, lexOk) || !lexOk || (!val.quoted && val.ctrl != 0)) return false;
+      if (icc) {
+        hasChemComp = true;
+        if (iccid) {
+          id0 = val.sv;
+          hasChemCompId = true;
+          if (present.count(id0)) return false;
+        }
+      }
+      hasCur = nextTok(cur, lexOk);
+      if (!lexOk) return false;
+      continue;
+    }
+    return false;
+  }
+  if (blocks != 1) return false;
+  if (!hasChemComp) return true;
+  if (!hasChemCompId) id0 = "?";
+  return !present.count(id0);
+}
+
+// Fast buffered byte-exact CIF serializer matching lf::input::serialize(block, name).
+inline void formatCifLoopRows(const std::vector<const std::string*>& colData, size_t r0, size_t r1, std::string& dst) {
+  static constexpr auto kQuoteFlags = [] {
+    std::array<uint8_t, 256> t{};
+    t[(unsigned char)' '] = 1;
+    t[(unsigned char)'\t'] = 1;
+    t[(unsigned char)'#'] = 1;
+    t[(unsigned char)'\n'] = 1 | 2;
+    t[(unsigned char)'\r'] = 1 | 2;
+    t[(unsigned char)'\''] = 1 | 4;
+    t[(unsigned char)'"'] = 1 | 8;
+    return t;
+  }();
+  const size_t ncols = colData.size();
+  const std::string* const* cols = colData.data();
+  char chunk[65536];
+  char* p = chunk;
+  char* const chunkLimit = chunk + sizeof(chunk) - 520;
+  auto flush = [&] {
+    if (p > chunk) {
+      dst.append(chunk, (size_t)(p - chunk));
+      p = chunk;
+    }
+  };
+  for (size_t r = r0; r < r1; ++r) {
+    for (size_t c = 0; c < ncols; ++c) {
+      const std::string& s = cols[c][r];
+      const size_t len = s.size();
+      if (len == 0) {
+        if (p >= chunkLimit) flush();
+        p[0] = '\''; p[1] = '\''; p[2] = ' ';
+        p += 3;
+        continue;
+      }
+      const char* const sp = s.data();
+      uint8_t flags = (sp[0] == '_' || sp[0] == ';') ? 1u : 0u;
+      for (size_t k = 0; k < len; ++k) flags |= kQuoteFlags[(unsigned char)sp[k]];
+      const bool maybeReserved = (len >= 5 && sp[4] == '_') || (len == 7 && sp[6] == '_');
+      if (flags == 0 && (!maybeReserved || !isCifReservedWord(s))) {
+        if (len <= 500) {
+          if (p >= chunkLimit) flush();
+          std::memcpy(p, sp, len);
+          p[len] = ' ';
+          p += len + 1;
+        } else {
+          flush();
+          dst.append(sp, len);
+          dst.push_back(' ');
+        }
+        continue;
+      }
+      if ((flags & 2u) == 0 && ((flags & 4u) == 0 || (flags & 8u) == 0)) {
+        const char qch = ((flags & 4u) == 0) ? '\'' : '"';
+        if (len <= 500) {
+          if (p >= chunkLimit) flush();
+          *p++ = qch;
+          std::memcpy(p, sp, len);
+          p += len;
+          *p++ = qch;
+          *p++ = ' ';
+        } else {
+          flush();
+          dst.push_back(qch);
+          dst.append(sp, len);
+          dst.push_back(qch);
+          dst.push_back(' ');
+        }
+        continue;
+      }
+      if (sp[0] == ';' || s.find("\n;") != std::string::npos || s.find("\r;") != std::string::npos)
+        throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
+      flush();
+      dst.append("\n;", 2);
+      dst.append(sp, len);
+      dst.append("\n;\n ", 4);
+    }
+    if (p >= chunkLimit) flush();
+    *p++ = '\n';
+  }
+  flush();
+}
+
+inline std::string fastSerializeCif(const Block& block, const std::string& name = "fold", bool allowParallel = false) {
+  size_t est = 32;
+  for (const auto& [cat, columns] : block) {
+    if (columns.empty()) continue;
+    const size_t n = columns.begin()->second.size();
+    est += columns.size() * (cat.size() + 20) + n * columns.size() * 8;
+  }
+  std::string out;
+  out.reserve(est);
+  out += "data_"; out += name; out += "\n#\n";
+  std::vector<const std::string*> colData;
+  for (const auto& [cat, columns] : block) {
+    if (columns.empty() || columns.begin()->second.empty()) continue;
+    const size_t n = columns.begin()->second.size();
+    if (cat == "chem_comp" && n == 1) {
+      for (const auto& [col, vals] : columns) {
+        if (vals.size() != 1) throw std::runtime_error("Ragged CIF category " + cat);
+        out.push_back('_'); out += cat; out.push_back('.'); out += col; out.push_back(' ');
+        quoteInto(vals[0], out);
+        out.push_back('\n');
+      }
+      out += "#\n";
+      continue;
+    }
+    out += "loop_\n";
+    colData.clear();
+    colData.reserve(columns.size());
+    for (const auto& [col, vals] : columns) {
+      if (vals.size() != n) throw std::runtime_error("Ragged CIF category " + cat);
+      out.push_back('_'); out += cat; out.push_back('.'); out += col; out.push_back('\n');
+      colData.push_back(vals.data());
+    }
+    if (allowParallel && n >= 4096 && colData.size() >= 4) {
+      const size_t nChunks = std::min<size_t>(8, (n + 1023) / 1024);
+      const size_t chunkRows = (n + nChunks - 1) / nChunks;
+      std::vector<std::string> parts(nChunks);
+      std::vector<std::exception_ptr> errs(nChunks);
+      const size_t estPerChunk = chunkRows * colData.size() * 7 + 64;
+      lf::detail::parallelFor(nChunks, 1, [&](size_t lo, size_t hi, size_t) {
+        for (size_t ch = lo; ch < hi; ++ch) {
+          const size_t r0 = ch * chunkRows;
+          const size_t r1 = std::min(n, r0 + chunkRows);
+          if (r0 >= r1) continue;
+          try {
+            parts[ch].reserve(estPerChunk);
+            formatCifLoopRows(colData, r0, r1, parts[ch]);
+          } catch (...) {
+            errs[ch] = std::current_exception();
+          }
+        }
+      });
+      for (auto& e : errs) if (e) std::rethrow_exception(e);
+      size_t totalAdd = 2;
+      for (const auto& pt : parts) totalAdd += pt.size();
+      if (out.capacity() < out.size() + totalAdd) out.reserve(out.size() + totalAdd);
+      for (const auto& pt : parts) out.append(pt);
+    } else {
+      formatCifLoopRows(colData, 0, n, out);
+    }
+    out += "#\n";
+  }
+  return out;
+}
+
 }  // namespace out_detail
 
 inline void publishCif(Block& predicted, const Json& job, const std::map<std::string,std::string>& chains) {
   for (auto& [name, cat] : predicted) for (auto& [key, values] : cat)
-    if ((key.size() >= 7 && key.substr(key.size()-7) == "asym_id") || (name == "struct_asym" && key == "id"))
+    if ((key.size() >= 7 && key.compare(key.size() - 7, 7, "asym_id") == 0) || (name == "struct_asym" && key == "id")) {
+      std::string_view lastFrom;
+      const std::string* lastTo = nullptr;
+      bool hasLast = false;
       for (auto& v : values) {
-        auto it = chains.find(v);
-        if (it == chains.end()) throw std::runtime_error("Unexpected native output chain " + v);
-        v = it->second;
+        if (!hasLast || v != lastFrom) {
+          auto it = chains.find(v);
+          if (it == chains.end()) throw std::runtime_error("Unexpected native output chain " + v);
+          lastFrom = it->first;
+          lastTo = &it->second;
+          hasLast = true;
+        }
+        if (v != *lastTo) v = *lastTo;
       }
-  if (!predicted.count("atom_site")) throw std::runtime_error("Native output has no atom sites");
-  const auto& sites = predicted.at("atom_site");
-  if (!sites.count("id") || sites.at("id").empty()) throw std::runtime_error("Native output has no atom IDs");
-  const auto& colId = sites.at("id");
-  const size_t nAtoms = colId.size();
-  auto colPtr = [&](const char* k) -> const std::vector<std::string>* {
-    auto it = sites.find(k);
-    return it == sites.end() ? nullptr : &it->second;
-  };
-  const auto* pAuthSeq = colPtr("auth_seq_id");
-  const auto* pLabelSeq = colPtr("label_seq_id");
-  const auto* pAsym = colPtr("label_asym_id");
-  const auto* pAtomId = colPtr("label_atom_id");
-  const auto* pX = colPtr("Cartn_x");
-  const auto* pY = colPtr("Cartn_y");
-  const auto* pZ = colPtr("Cartn_z");
-  static const std::string kQmark = "?";
-  auto cell = [&](const std::vector<std::string>* col, size_t i) -> const std::string& {
-    return col ? col->at(i) : kQmark;
-  };
-  std::unordered_set<std::string_view> ids;
-  ids.reserve(nAtoms * 2 + 16);
-  out_detail::StringInterner chainIntern, atomIntern;
-  std::unordered_map<out_detail::PackedEp, size_t, out_detail::PackedEpHash> atoms;
-  atoms.reserve(nAtoms * 2 + 16);
-  auto findAtom = [&](const std::string& ch, int res, const std::string& atName) {
-    uint32_t cid = 0, aid = 0;
-    if (!chainIntern.lookup(ch, cid) || !atomIntern.lookup(atName, aid)) return atoms.end();
-    return atoms.find({cid, aid, res});
-  };
-  auto hasAtom = [&](const Endpoint& ep) {
-    return findAtom(std::get<0>(ep), std::get<1>(ep), std::get<2>(ep)) != atoms.end();
-  };
-  std::map<std::pair<std::string, int>, int> nonpolyToNative;
-  std::map<std::string, int> nonpolyNext;
-  for (size_t i = 0; i < nAtoms; ++i) {
-    const auto& author = cell(pAuthSeq, i);
-    const auto& label = cell(pLabelSeq, i);
-    const auto& ch = cell(pAsym, i);
-    const int res = out_detail::parseResidueId(absent(author) ? label : author);
-    const out_detail::PackedEp pk{chainIntern.intern(ch), atomIntern.intern(cell(pAtomId, i)), res};
-    if (!ids.emplace(colId[i]).second || !atoms.emplace(pk, i).second)
-      throw std::runtime_error("Duplicate predicted atom identity");
-    if (absent(label)) {
-      const std::pair<std::string, int> key{ch, res};
-      if (!nonpolyToNative.count(key)) nonpolyToNative[key] = ++nonpolyNext[key.first];
     }
-    if (!std::isfinite(jsNumberOf(cell(pX, i))) || !std::isfinite(jsNumberOf(cell(pY, i))) ||
-        !std::isfinite(jsNumberOf(cell(pZ, i))))
+  auto itSites = predicted.find("atom_site");
+  if (itSites == predicted.end()) throw std::runtime_error("Native output has no atom sites");
+  const auto& sites = itSites->second;
+  auto itColId = sites.find("id");
+  if (itColId == sites.end() || itColId->second.empty()) throw std::runtime_error("Native output has no atom IDs");
+  const auto& colId = itColId->second;
+  const size_t nAtoms = colId.size();
+  const auto* pAuthSeq = out_detail::SiteCols::findCol(sites, "auth_seq_id");
+  const auto* pLabelSeq = out_detail::SiteCols::findCol(sites, "label_seq_id");
+  const auto* pAsym = out_detail::SiteCols::findCol(sites, "label_asym_id");
+  const auto* pAtomId = out_detail::SiteCols::findCol(sites, "label_atom_id");
+  const auto* pCompId = out_detail::SiteCols::findCol(sites, "label_comp_id");
+  const auto* pTypeSym = out_detail::SiteCols::findCol(sites, "type_symbol");
+  const auto* pX = out_detail::SiteCols::findCol(sites, "Cartn_x");
+  const auto* pY = out_detail::SiteCols::findCol(sites, "Cartn_y");
+  const auto* pZ = out_detail::SiteCols::findCol(sites, "Cartn_z");
+
+  out_detail::StringInterner chainIntern(32), atomIntern(256);
+  out_detail::FlatEpMap atoms(nAtoms);
+  std::unique_ptr<out_detail::FlatSvSet> fallbackIds;
+  int32_t prevCanonicalId = 0;
+
+  std::unordered_map<uint64_t, int> nonpolyToNative;
+  std::vector<int> nonpolyNext;
+  auto packChainRes = [](uint32_t cid, int res) noexcept -> uint64_t {
+    return ((uint64_t)cid << 32) | (uint32_t)res;
+  };
+
+  for (size_t i = 0; i < nAtoms; ++i) {
+    const auto& author = out_detail::SiteCols::cell(pAuthSeq, i);
+    const auto& label = out_detail::SiteCols::cell(pLabelSeq, i);
+    const uint32_t cid = chainIntern.intern(out_detail::SiteCols::cell(pAsym, i));
+    const int res = out_detail::parseResidueId(absent(author) ? label : author);
+    const uint32_t aid = atomIntern.intern(out_detail::SiteCols::cell(pAtomId, i));
+    const out_detail::PackedEp pk{cid, aid, res};
+
+    bool idUnique = true;
+    if (!fallbackIds) {
+      int32_t curId = 0;
+      if (out_detail::tryCanonicalPosInt(colId[i], curId) && curId > prevCanonicalId) {
+        prevCanonicalId = curId;
+      } else {
+        fallbackIds = std::make_unique<out_detail::FlatSvSet>(nAtoms);
+        for (size_t k = 0; k < i; ++k) (void)fallbackIds->insert(colId[k]);
+        idUnique = fallbackIds->insert(colId[i]);
+      }
+    } else {
+      idUnique = fallbackIds->insert(colId[i]);
+    }
+    if (!idUnique || !atoms.emplace(pk, i))
+      throw std::runtime_error("Duplicate predicted atom identity");
+
+    if (absent(label)) {
+      if (cid >= nonpolyNext.size()) nonpolyNext.resize((size_t)cid + 1, 0);
+      const uint64_t crKey = packChainRes(cid, res);
+      if (nonpolyToNative.find(crKey) == nonpolyToNative.end())
+        nonpolyToNative.emplace(crKey, ++nonpolyNext[cid]);
+    }
+    if (!out_detail::isFiniteJsNumberFast(out_detail::SiteCols::cell(pX, i)) ||
+        !out_detail::isFiniteJsNumberFast(out_detail::SiteCols::cell(pY, i)) ||
+        !out_detail::isFiniteJsNumberFast(out_detail::SiteCols::cell(pZ, i)))
       throw std::runtime_error("Native output has missing/nonfinite coordinates");
   }
+
   const auto* jobNumbering = job.get("residueNumbering");
-  auto nativeEndpoint = [&](const Endpoint& ep) -> Endpoint {
-    if (jobNumbering && jobNumbering->get(std::get<0>(ep))) return ep;
-    auto it = nonpolyToNative.find({std::get<0>(ep), std::get<1>(ep)});
-    return it == nonpolyToNative.end() ? ep : Endpoint{std::get<0>(ep), it->second, std::get<2>(ep)};
-  };
-  std::map<Edge, std::pair<std::string,std::string>> declared;
+  out_detail::FlatEdgeMap declared;
   if (const auto* pairs = job.get("bondedAtomPairs"); !Json::absent(pairs)) {
+    declared.reserve(pairs->a.size());
     const auto *types = job.get("bondedAtomTypes"), *orders = job.get("bondedAtomOrders");
     // Only some families convert MSE. Require both the input site and the actual MET.SD
     // emitted by the exporter, so a retained selenium never aliases another atom.
     auto convertedMse = [&](const std::string& chain, int position, int residue) {
-      const auto sd = findAtom(chain, residue, "SD");
-      if (sd == atoms.end() || at(sites, "label_comp_id", sd->second) != "MET" ||
-          findAtom(chain, residue, "SE") != atoms.end()) return false;
+      const uint32_t cid = chainIntern.findId(chain);
+      const uint32_t sdAid = atomIntern.findId("SD");
+      size_t sdRow = 0;
+      if (cid == UINT32_MAX || sdAid == UINT32_MAX || !atoms.find({cid, sdAid, residue}, sdRow) ||
+          out_detail::SiteCols::cell(pCompId, sdRow) != "MET") return false;
+      const uint32_t seAid = atomIntern.findId("SE");
+      if (seAid != UINT32_MAX && atoms.contains({cid, seAid, residue})) return false;
       auto mse = [](const Json* v) {
         const auto code = v ? upper(trimWs(v->s)) : "";
         return code == "MSE" || code == "CCD_MSE";
@@ -224,77 +1085,155 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
       return false;
     };
     for (size_t i = 0; i < pairs->a.size(); ++i) {
-      auto end = [&](const Json& v) -> Endpoint {
+      auto end = [&](const Json& v) -> out_detail::PackedEp {
         auto chain = string(&v.a.at(0), "bond chain");
         const int position = integer(v.a.at(1), "bond residue", 1);
-        const int residue = numbered(job, "residueNumbering", chain, position);
+        const int residue = out_detail::numberedFromMap(jobNumbering, "residueNumbering", chain, position);
         auto atom = string(&v.a.at(2), "bond atom");
         if (atom == "SE" && convertedMse(chain, position, residue)) atom = "SD";
-        return {chain, residue, atom};
+        return {chainIntern.intern(chain), atomIntern.intern(atom), residue};
       };
-      const auto key = edge(end(pairs->a[i].a.at(0)), end(pairs->a[i].a.at(1)));
+      const auto key = out_detail::makePackedEdge(end(pairs->a[i].a.at(0)), end(pairs->a[i].a.at(1)));
       std::pair<std::string,std::string> metadata{Json::absent(types) ? "covale" : types->a.at(i).s,
-                                               Json::absent(orders) ? "?" : orders->a.at(i).s};
-      if (declared.count(key) && declared.at(key) != metadata) throw std::runtime_error("Conflicting input bond metadata");
-      declared[key] = metadata;
+                                                  Json::absent(orders) ? "?" : orders->a.at(i).s};
+      declared.setOrCheckConflict(key, std::move(metadata));
     }
   }
-  if (predicted.count("struct_conn")) {
+  if (auto itConn = predicted.find("struct_conn"); itConn != predicted.end()) {
     // Ordinary polymer links are implicit in the sequence. Use job positions,
     // not authored-number adjacency; nonconsecutive and cyclic links remain.
     // Structural neighbors can span crop gaps: only declared edges become implicit.
     const auto* topology = job.get("_bondsAreTopology");
-    std::set<Edge> backbone;
-    for (const auto& entry : job.get("sequences")->a) {
+    const auto* seqArr = job.get("sequences");
+    size_t estBackbone = 16;
+    if (seqArr && seqArr->isArray()) {
+      for (const auto& entry : seqArr->a) {
+        const auto& [kind, body] = entry.o.at(0);
+        if (kind != "protein" && kind != "rna" && kind != "dna") continue;
+        const auto* seq = body.get("sequence");
+        const auto* id = body.get("id");
+        const size_t copies = (id && id->isArray()) ? id->a.size() : 1;
+        if (seq && seq->isString() && seq->s.size() > 1) estBackbone += (seq->s.size() - 1) * copies;
+      }
+    }
+    out_detail::FlatEdgeSet backbone(estBackbone);
+    const uint32_t aidC = atomIntern.intern("C"), aidN = atomIntern.intern("N");
+    const uint32_t aidO3p = atomIntern.intern("O3'"), aidP = atomIntern.intern("P");
+    for (const auto& entry : seqArr->a) {
       const auto& [kind, body] = entry.o.at(0);
       if (kind != "protein" && kind != "rna" && kind != "dna") continue;
       const auto* sequence = body.get("sequence");
       if (!sequence || !sequence->isString()) continue;
-      for (const auto& chain : chainIdsOf(body)) for (size_t i = 1; i < sequence->s.size(); ++i)
-        backbone.insert(edge({chain, numbered(job, "residueNumbering", chain, i), kind == "protein" ? "C" : "O3'"},
-                             {chain, numbered(job, "residueNumbering", chain, i+1), kind == "protein" ? "N" : "P"}));
+      const bool isProt = (kind == "protein");
+      const uint32_t a1 = isProt ? aidC : aidO3p;
+      const uint32_t a2 = isProt ? aidN : aidP;
+      const size_t seqLen = sequence->s.size();
+      for (const auto& chain : chainIdsOf(body)) {
+        if (seqLen <= 1) continue;
+        const uint32_t cid = chainIntern.intern(chain);
+        const Json* chainNums = jobNumbering ? jobNumbering->get(chain) : nullptr;
+        int curRes = chainNums ? integer(chainNums->a.at(0), "residueNumbering", INT32_MIN) : 1;
+        for (size_t i = 1; i < seqLen; ++i) {
+          const int nextRes = chainNums ? integer(chainNums->a.at(i), "residueNumbering", INT32_MIN) : (int)(i + 1);
+          backbone.insert(out_detail::makePackedEdge({cid, a1, curRes}, {cid, a2, nextRes}));
+          curRes = nextRes;
+        }
+      }
     }
-    auto& links = predicted.at("struct_conn");
+
+    std::vector<uint8_t> chainHasExplicitNum(chainIntern.arena.size(), 0);
+    if (jobNumbering) {
+      for (uint32_t cid = 0; cid < (uint32_t)chainIntern.arena.size(); ++cid)
+        if (jobNumbering->get(chainIntern.arena[cid])) chainHasExplicitNum[cid] = 1;
+    }
+    auto nativeEndpoint = [&](const out_detail::PackedEp& ep) -> out_detail::PackedEp {
+      if (nonpolyToNative.empty() || (ep.chain < chainHasExplicitNum.size() && chainHasExplicitNum[ep.chain])) return ep;
+      auto it = nonpolyToNative.find(packChainRes(ep.chain, ep.res));
+      return it == nonpolyToNative.end() ? ep : out_detail::PackedEp{ep.chain, ep.atom, it->second};
+    };
+
+    auto& links = itConn->second;
     const size_t n = links.at("id").size();
     if (!links.count("pdbx_value_order")) links["pdbx_value_order"].assign(n, "?");
+    const auto* p1Auth = out_detail::SiteCols::findCol(links, "ptnr1_auth_seq_id");
+    const auto* p1Label = out_detail::SiteCols::findCol(links, "ptnr1_label_seq_id");
+    const auto* p1Asym = out_detail::SiteCols::findCol(links, "ptnr1_label_asym_id");
+    const auto* p1Atom = out_detail::SiteCols::findCol(links, "ptnr1_label_atom_id");
+    const auto* p2Auth = out_detail::SiteCols::findCol(links, "ptnr2_auth_seq_id");
+    const auto* p2Label = out_detail::SiteCols::findCol(links, "ptnr2_label_seq_id");
+    const auto* p2Asym = out_detail::SiteCols::findCol(links, "ptnr2_label_asym_id");
+    const auto* p2Atom = out_detail::SiteCols::findCol(links, "ptnr2_label_atom_id");
+    std::vector<std::string>* connTypeCol = n ? &links.at("conn_type_id") : nullptr;
+    std::vector<std::string>* valOrderCol = &links.at("pdbx_value_order");
+    const uint32_t sgAid = atomIntern.findId("SG");
+
     std::set<std::string> kinds;
     std::vector<size_t> keep;
+    keep.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-      const auto a = endpoint(links, "ptnr1_", i), b = endpoint(links, "ptnr2_", i);
-      if (!hasAtom(a) || !hasAtom(b)) throw std::runtime_error("Emitted bond refers to absent atoms");
-      auto it = declared.find(edge(nativeEndpoint(a), nativeEndpoint(b)));
-      if (it == declared.end()) it = declared.find(edge(a,b));
-      if (it != declared.end()) {
-        auto& type = links.at("conn_type_id")[i]; auto& order = links.at("pdbx_value_order")[i];
-        const auto& [kind, expected] = it->second;
+      const auto& auth1 = out_detail::SiteCols::cell(p1Auth, i);
+      const auto& lab1 = out_detail::SiteCols::cell(p1Label, i);
+      const int res1 = out_detail::parseResidueId(absent(auth1) ? lab1 : auth1);
+      const out_detail::PackedEp a{
+          chainIntern.findId(out_detail::SiteCols::cell(p1Asym, i)),
+          atomIntern.findId(out_detail::SiteCols::cell(p1Atom, i)),
+          res1};
+
+      const auto& auth2 = out_detail::SiteCols::cell(p2Auth, i);
+      const auto& lab2 = out_detail::SiteCols::cell(p2Label, i);
+      const int res2 = out_detail::parseResidueId(absent(auth2) ? lab2 : auth2);
+      const out_detail::PackedEp b{
+          chainIntern.findId(out_detail::SiteCols::cell(p2Asym, i)),
+          atomIntern.findId(out_detail::SiteCols::cell(p2Atom, i)),
+          res2};
+
+      size_t rowA = 0, rowB = 0;
+      if (!atoms.find(a, rowA) || !atoms.find(b, rowB))
+        throw std::runtime_error("Emitted bond refers to absent atoms");
+
+      const out_detail::PackedEdge rawEdge = out_detail::makePackedEdge(a, b);
+      const out_detail::FlatEdgeMap::Meta* declMeta = nullptr;
+      if (!declared.empty()) {
+        declMeta = declared.find(out_detail::makePackedEdge(nativeEndpoint(a), nativeEndpoint(b)));
+        if (!declMeta) declMeta = declared.find(rawEdge);
+      }
+      auto& type = (*connTypeCol)[i];
+      auto& order = (*valOrderCol)[i];
+      if (declMeta) {
+        const auto& [kind, expected] = *declMeta;
         if (type == "covale" && kind == "metalc" && absent(order)) type = "metalc";
-        if (type != kind && !(type == "disulf" && kind == "covale")) throw std::runtime_error("Predicted bond type conflicts with input");
+        if (type != kind && !(type == "disulf" && kind == "covale"))
+          throw std::runtime_error("Predicted bond type conflicts with input");
         if (!absent(expected)) {
-          std::string current = order;
-          std::transform(current.begin(), current.end(), current.begin(), [](unsigned char c) { return std::tolower(c); });
-          if (!absent(current) && current != expected) throw std::runtime_error("Predicted bond order conflicts with input");
+          if (!absent(order) && !out_detail::eqLoweredTo(order, expected))
+            throw std::runtime_error("Predicted bond order conflicts with input");
           order = expected;
         }
       }
-      auto& type = links.at("conn_type_id")[i];
-      const auto& order = links.at("pdbx_value_order")[i];
-      if (type == "covale" && backbone.count(edge(a,b)) && (absent(order) || upper(order) == "SING") &&
-          (!topology || !topology->b || it != declared.end())) continue;
-      auto cysteineSulfur = [&](const Endpoint& atom) {
-        return std::get<2>(atom) == "SG" && at(sites, "label_comp_id", findAtom(std::get<0>(atom), std::get<1>(atom), std::get<2>(atom))->second) == "CYS" &&
-               at(sites, "type_symbol", findAtom(std::get<0>(atom), std::get<1>(atom), std::get<2>(atom))->second) == "S";
-      };
-      if (type == "covale" && cysteineSulfur(a) && cysteineSulfur(b) && (absent(order) || upper(order) == "SING"))
+      if (type == "covale" && backbone.contains(rawEdge) &&
+          (absent(order) || out_detail::eqAsciiCI(order, "SING")) &&
+          (!topology || !topology->b || declMeta != nullptr)) continue;
+      const bool cysA = (sgAid != UINT32_MAX && a.atom == sgAid &&
+                         out_detail::SiteCols::cell(pCompId, rowA) == "CYS" &&
+                         out_detail::SiteCols::cell(pTypeSym, rowA) == "S");
+      const bool cysB = (sgAid != UINT32_MAX && b.atom == sgAid &&
+                         out_detail::SiteCols::cell(pCompId, rowB) == "CYS" &&
+                         out_detail::SiteCols::cell(pTypeSym, rowB) == "S");
+      if (type == "covale" && cysA && cysB && (absent(order) || out_detail::eqAsciiCI(order, "SING")))
         type = "disulf";
       keep.push_back(i);
       kinds.insert(type);
     }
-    for (auto& [name, values] : links) {
-      std::vector<std::string> selected;
-      for (size_t i : keep) selected.push_back(values.at(i));
-      values = std::move(selected);
+    if (keep.empty()) {
+      predicted.erase(itConn);
+    } else if (keep.size() < n) {
+      for (auto& [name, values] : links) {
+        std::vector<std::string> selected;
+        selected.reserve(keep.size());
+        for (size_t idx : keep) selected.push_back(std::move(values.at(idx)));
+        values = std::move(selected);
+      }
     }
-    if (keep.empty()) predicted.erase("struct_conn");
     // Keep any pre-existing type definitions, adding only types now present.
     if (!kinds.empty()) {
       auto& type = predicted["struct_conn_type"];
@@ -309,15 +1248,24 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     std::unordered_set<std::string_view> present;
     const auto& compCol = sites.at("label_comp_id");
     present.reserve(compCol.size() < 64 ? compCol.size() * 2 + 1 : 128);
-    for (const auto& c : compCol) present.insert(c);
+    std::string_view lastComp;
+    bool hasLastComp = false;
+    for (const auto& c : compCol) {
+      if (!hasLastComp || c != lastComp) {
+        present.insert(c);
+        lastComp = c;
+        hasLastComp = true;
+      }
+    }
     static constexpr std::array<const char*, 3> kCats = {"chem_comp", "chem_comp_atom", "chem_comp_bond"};
     struct PendingCat { std::string code; Category data; size_t rows; };
     std::array<std::vector<PendingCat>, 3> pending;
     std::array<std::unordered_map<std::string, size_t>, 3> lastOwner;
     std::array<std::set<std::string>, 3> extraCols;
     std::array<uint8_t, 3> touched{};
-    for (const auto& rawBlock : lf::splitCifDataBlocks(user->s)) {
-      auto block = cif(rawBlock);
+    for (const std::string_view rawView : out_detail::splitCifDataBlockViews(user->s)) {
+      if (out_detail::canSkipUnusedValidUserCcdBlock(rawView, present)) continue;
+      auto block = cif(std::string(rawView));
       const auto ccIt = block.find("chem_comp");
       if (ccIt == block.end()) continue;
       const auto code = at(ccIt->second, "id", 0);
@@ -445,13 +1393,31 @@ inline void aggregate(Json& summary, const Json& full, bool hasConfidence, bool 
   chainIdx.reserve(nc);
   for (size_t c = 0; c < nc; ++c) chainIdx[chains[c]] = c;
   std::vector<std::vector<size_t>> chainAtoms(nc), chainTokens(nc);
-  for (size_t i = 0; i < atomChains.size(); ++i) {
-    auto it = chainIdx.find(atomChains[i].s);
-    if (it != chainIdx.end()) chainAtoms[it->second].push_back(i);
-  }
-  for (size_t i = 0; i < nTok; ++i) {
-    auto it = chainIdx.find(tokens[i].s);
-    if (it != chainIdx.end()) chainTokens[it->second].push_back(i);
+  {
+    std::string_view lastSv;
+    size_t lastC = SIZE_MAX;
+    bool hasLast = false;
+    for (size_t i = 0; i < atomChains.size(); ++i) {
+      const std::string& s = atomChains[i].s;
+      if (!hasLast || s != lastSv) {
+        auto it = chainIdx.find(s);
+        lastC = (it != chainIdx.end()) ? it->second : SIZE_MAX;
+        lastSv = (it != chainIdx.end()) ? it->first : std::string_view{};
+        hasLast = (it != chainIdx.end());
+      }
+      if (lastC != SIZE_MAX) chainAtoms[lastC].push_back(i);
+    }
+    hasLast = false;
+    for (size_t i = 0; i < nTok; ++i) {
+      const std::string& s = tokens[i].s;
+      if (!hasLast || s != lastSv) {
+        auto it = chainIdx.find(s);
+        lastC = (it != chainIdx.end()) ? it->second : SIZE_MAX;
+        lastSv = (it != chainIdx.end()) ? it->first : std::string_view{};
+        hasLast = (it != chainIdx.end());
+      }
+      if (lastC != SIZE_MAX) chainTokens[lastC].push_back(i);
+    }
   }
   // Exact-order parallel evaluation of overall_pae and every (ci, cj) chain pair (preserves 0-ULP summation order).
   const size_t nPairs = nc * nc;
@@ -564,8 +1530,8 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
   if (origIt == source.end()) return;
   const auto& original = origIt->second;
   bool annotated = false;
-  for (const auto& [name, vals] : original) annotated |= designAnnotation(name);
-  for (const auto& [name, category] : source) annotated |= designAnnotation(name);
+  for (const auto& [name, vals] : original) { (void)vals; annotated |= designAnnotation(name); }
+  for (const auto& [name, category] : source) { (void)category; annotated |= designAnnotation(name); }
   if (!annotated) return;
   auto& sites = predicted.at("atom_site");
   const size_t oldCount = original.begin()->second.size();
@@ -590,18 +1556,23 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
     std::map<int, int> positions;
     bool exact = true, ordinal = true;
   };
+  out_detail::StringInterner chainIntern(32), atomIntern(256);
+  const uint32_t idCarbon = atomIntern.intern("C");
   std::map<std::string, LigandChain> ligands;
+  std::unordered_map<uint32_t, LigandChain*> ligandByCid;
   if (const auto* seqs = job.get("sequences"); seqs && seqs->isArray()) {
     for (const auto& entry : seqs->a) {
       const auto& [kind, body] = entry.o.at(0);
       if (kind != "ligand") continue;
       const auto* codes = body.get("ccdCodes");
       const size_t count = codes && codes->isArray() ? codes->a.size() : 1;
-      for (const auto& c : chainIdsOf(body)) ligands[c].length = count;
+      for (const auto& c : chainIdsOf(body)) {
+        auto& lc = ligands[c];
+        lc.length = count;
+        ligandByCid[chainIntern.intern(c)] = &lc;
+      }
     }
   }
-  out_detail::StringInterner chainIntern, atomIntern;
-  const uint32_t idCarbon = atomIntern.intern("C");
   out_detail::SiteCols siteCols, origCols;
   siteCols.bind(sites);
   origCols.bind(original);
@@ -610,28 +1581,27 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
     const auto& label = out_detail::SiteCols::cell(cols.labelSeq, i);
     return out_detail::parseResidueId(absent(author) ? label : author);
   };
-  std::unordered_map<out_detail::PackedEp, size_t, out_detail::PackedEpHash> destination;
-  destination.reserve(newCount * 2 + 16);
-  const bool hasLigands = !ligands.empty();
+  out_detail::FlatEpMap destination(newCount);
+  const bool hasLigands = !ligandByCid.empty();
   for (size_t i = 0; i < newCount; ++i) {
-    const auto& chain = out_detail::SiteCols::cell(siteCols.asym, i);
+    const uint32_t cid = chainIntern.intern(out_detail::SiteCols::cell(siteCols.asym, i));
     const int res = readRes(siteCols, i);
-    const auto& atom = out_detail::SiteCols::cell(siteCols.atomId, i);
-    const out_detail::PackedEp key{chainIntern.intern(chain), atomIntern.intern(atom), res};
-    if (!destination.emplace(key, i).second) throw std::runtime_error("Duplicate predicted atom identity");
+    const uint32_t aid = atomIntern.intern(out_detail::SiteCols::cell(siteCols.atomId, i));
+    if (!destination.emplace({cid, aid, res}, i)) throw std::runtime_error("Duplicate predicted atom identity");
     if (!hasLigands) continue;
-    auto ligand = ligands.find(chain);
-    if (ligand == ligands.end()) continue;
+    auto lit = ligandByCid.find(cid);
+    if (lit == ligandByCid.end()) continue;
     const auto& code = out_detail::SiteCols::cell(siteCols.compId, i);
-    const auto entry = ligand->second.native.emplace(res, code).first;
+    const auto entry = lit->second->native.emplace(res, code).first;
     if (absent(code) || entry->second != code) throw std::runtime_error("Ambiguous predicted ligand component");
   }
   if (hasLigands) for (size_t i = 0; i < oldCount; ++i) {
-    const auto& chain = out_detail::SiteCols::cell(origCols.asym, i);
-    const auto it = ligands.find(chain);
-    if (it == ligands.end()) continue;
+    uint32_t cid = 0;
+    if (!chainIntern.lookup(out_detail::SiteCols::cell(origCols.asym, i), cid)) continue;
+    auto lit = ligandByCid.find(cid);
+    if (lit == ligandByCid.end()) continue;
     const int residue = readRes(origCols, i);
-    auto& ligand = it->second;
+    auto& ligand = *lit->second;
     auto& positions = ligand.positions;
     const int position = positions.emplace(residue, (int)positions.size() + 1).first->second;
     const auto& code = out_detail::SiteCols::cell(origCols.compId, i);
@@ -648,33 +1618,39 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
     if (ligand.exact && ligand.ordinal) for (const auto& [id, position] : ligand.positions)
       if (id != position) throw std::runtime_error("Conflicting ligand numberings for annotations on chain " + chain);
   }
-  std::unordered_set<out_detail::PackedEp, out_detail::PackedEpHash> seen;
-  seen.reserve(oldCount * 2 + 16);
+  out_detail::FlatEpSet seen(oldCount);
   std::vector<int> mapping(oldCount, -1);
   for (size_t i = 0; i < oldCount; ++i) {
-    const auto& chain = out_detail::SiteCols::cell(origCols.asym, i);
+    const uint32_t cid = chainIntern.intern(out_detail::SiteCols::cell(origCols.asym, i));
     int res = readRes(origCols, i);
-    const auto& atom = out_detail::SiteCols::cell(origCols.atomId, i);
-    std::map<std::string, LigandChain>::iterator ligand = hasLigands ? ligands.find(chain) : ligands.end();
-    if (ligand != ligands.end() && !ligand->second.exact)
-      res = ligand->second.positions.at(res);
-    const out_detail::PackedEp key{chainIntern.intern(chain), atomIntern.intern(atom), res};
-    if (!seen.insert(key).second) throw std::runtime_error("Ambiguous atom identity for annotation transport");
-    const auto found = destination.find(key);
-    if (ligand != ligands.end() && found != destination.end()) {
+    const uint32_t aid = atomIntern.intern(out_detail::SiteCols::cell(origCols.atomId, i));
+    LigandChain* ligPtr = nullptr;
+    if (hasLigands) {
+      auto lit = ligandByCid.find(cid);
+      if (lit != ligandByCid.end()) {
+        ligPtr = lit->second;
+        if (!ligPtr->exact) res = ligPtr->positions.at(res);
+      }
+    }
+    const out_detail::PackedEp key{cid, aid, res};
+    if (!seen.insert(key)) throw std::runtime_error("Ambiguous atom identity for annotation transport");
+    size_t foundRow = 0;
+    const bool hasFound = destination.find(key, foundRow);
+    if (ligPtr && hasFound) {
       const auto& element = out_detail::SiteCols::cell(origCols.elem, i);
-      const auto& emitted = out_detail::SiteCols::cell(siteCols.elem, found->second);
-      if (!absent(element) && !absent(emitted) && upper(element) != upper(emitted))
+      const auto& emitted = out_detail::SiteCols::cell(siteCols.elem, foundRow);
+      if (!absent(element) && !absent(emitted) && !out_detail::eqAsciiCI(element, upper(emitted)))
         throw std::runtime_error("Ligand atom element differs from prediction");
     }
-    if (found != destination.end()) {
-      mapping[i] = (int)found->second;
+    if (hasFound) {
+      mapping[i] = (int)foundRow;
       continue;
     }
     ensureSourceChem();
-    const auto carbon = destination.find({key.chain, idCarbon, key.res});
-    if (optionalTerminalOxt(source, i, job, sourceAtoms, sourceBonds) && carbon != destination.end() &&
-        at(sites, "label_comp_id", carbon->second) == at(original, "label_comp_id", i)) {
+    size_t carbonRow = 0;
+    if (optionalTerminalOxt(source, i, job, sourceAtoms, sourceBonds) &&
+        destination.find({key.chain, idCarbon, key.res}, carbonRow) &&
+        out_detail::SiteCols::cell(siteCols.compId, carbonRow) == out_detail::SiteCols::cell(origCols.compId, i)) {
       // Preserve the annotation endpoint, not a fabricated atom prediction.
       for (const auto* name : {"B_iso_or_equiv", "occupancy"})
         if (!sites.count(name)) sites[name].assign(newCount, "?");
@@ -682,15 +1658,15 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
       while (std::find(sites.at("id").begin(), sites.at("id").end(), std::to_string(next)) != sites.at("id").end()) ++next;
       // Use the published residue labels/entity, which may differ from the source.
       // Keep the missing atom within that residue's contiguous atom rows.
-      const size_t position = carbon->second + 1;
-      for (auto& [name, values] : sites) values.insert(values.begin() + position, values.at(carbon->second));
+      const size_t position = carbonRow + 1;
+      for (auto& [name, values] : sites) values.insert(values.begin() + (std::ptrdiff_t)position, values.at(carbonRow));
       for (const auto* name : {"label_atom_id", "auth_atom_id", "type_symbol", "pdbx_formal_charge"})
         if (sites.count(name)) sites.at(name).at(position) = at(original, name, i);
       sites.at("id").at(position) = std::to_string(next);
       for (const auto* name : {"Cartn_x", "Cartn_y", "Cartn_z", "B_iso_or_equiv"}) sites.at(name).at(position) = "?";
       sites.at("occupancy").at(position) = "0";
       siteCols.bind(sites);
-      for (auto& [identity, index] : destination) if (index >= position) ++index;
+      destination.shiftRowsFrom(position);
       for (auto& index : mapping) if (index >= (int)position) ++index;
       destination.emplace(key, position);
       mapping[i] = (int)position;
@@ -701,7 +1677,7 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
     if (vals.size() != oldCount) throw std::runtime_error("Annotation column length differs from source atoms");
     auto& column = sites[name]; column.assign(newCount, "?");
     for (size_t i = 0; i < oldCount; ++i) {
-      if (mapping[i] >= 0) column[mapping[i]] = vals[i];
+      if (mapping[i] >= 0) column[(size_t)mapping[i]] = vals[i];
       else if (!absent(vals[i])) throw std::runtime_error("Annotated source atom is absent from prediction: " + name);
     }
   }
@@ -711,10 +1687,10 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
     for (auto& [key, vals] : restored) if (key.rfind("idx", 0) == 0) {
       indexed = true;
       for (auto& val : vals) {
-        const int index = integer(number(jsNumberOf(val)), "annotation atom index");
-        if (index >= (int)oldCount || mapping[index] < 0)
+        const int index = out_detail::parseIntWithMin(val, "annotation atom index", 0);
+        if (index >= (int)oldCount || mapping[(size_t)index] < 0)
           throw std::runtime_error("Sparse annotation endpoint is absent from prediction: " + name);
-        val = std::to_string(mapping[index]);
+        val = std::to_string(mapping[(size_t)index]);
       }
     }
     if (!indexed) throw std::runtime_error("Annotation category has no atom indices: " + name);
@@ -1486,13 +2462,31 @@ inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfide
   chainIdx.reserve(nc);
   for (size_t c = 0; c < nc; ++c) chainIdx[chains[c]] = c;
   std::vector<std::vector<size_t>> chainAtoms(nc), chainTokens(nc);
-  for (size_t i = 0; i < atomChains.size(); ++i) {
-    auto it = chainIdx.find(atomChains[i].s);
-    if (it != chainIdx.end()) chainAtoms[it->second].push_back(i);
-  }
-  for (size_t i = 0; i < nTok; ++i) {
-    auto it = chainIdx.find(tokens[i].s);
-    if (it != chainIdx.end()) chainTokens[it->second].push_back(i);
+  {
+    std::string_view lastSv;
+    size_t lastC = SIZE_MAX;
+    bool hasLast = false;
+    for (size_t i = 0; i < atomChains.size(); ++i) {
+      const std::string& s = atomChains[i].s;
+      if (!hasLast || s != lastSv) {
+        auto it = chainIdx.find(s);
+        lastC = (it != chainIdx.end()) ? it->second : SIZE_MAX;
+        lastSv = (it != chainIdx.end()) ? it->first : std::string_view{};
+        hasLast = (it != chainIdx.end());
+      }
+      if (lastC != SIZE_MAX) chainAtoms[lastC].push_back(i);
+    }
+    hasLast = false;
+    for (size_t i = 0; i < nTok; ++i) {
+      const std::string& s = tokens[i].s;
+      if (!hasLast || s != lastSv) {
+        auto it = chainIdx.find(s);
+        lastC = (it != chainIdx.end()) ? it->second : SIZE_MAX;
+        lastSv = (it != chainIdx.end()) ? it->first : std::string_view{};
+        hasLast = (it != chainIdx.end());
+      }
+      if (lastC != SIZE_MAX) chainTokens[lastC].push_back(i);
+    }
   }
   const bool paeIsCenti = paeEntry->mat.isCenti;
   const uint16_t* paeCenti = paeIsCenti ? paeEntry->mat.centiData.get() : nullptr;
@@ -1646,9 +2640,16 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   auto& tokens = useFastConf ? fastDoc.fieldJson("token_chain_ids") : field(fullDom, "token_chain_ids");
   if (!tokens.isArray() || tokens.a.empty()) throw std::runtime_error("Native confidence output has no token identities");
   std::vector<std::string> native;
-  for (const auto& c : tokens.a) {
-    const auto id = string(&c, "token chain");
-    if (std::find(native.begin(), native.end(), id) == native.end()) native.push_back(id);
+  {
+    std::string_view lastId;
+    bool hasLastId = false;
+    for (const auto& c : tokens.a) {
+      const auto id = string(&c, "token chain");
+      if (hasLastId && c.s == lastId) continue;
+      lastId = c.s;
+      hasLastId = true;
+      if (std::find(native.begin(), native.end(), id) == native.end()) native.push_back(id);
+    }
   }
   const auto chains = mapChains(native, job, model);
   {
@@ -1656,20 +2657,71 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
     if (cifMu) lk = std::unique_lock<std::mutex>(*cifMu);
     publishCif(predicted, job, chains);
   }
-  for (auto& c : tokens.a) c.s = chains.at(c.s);
+  {
+    std::string_view lastFrom;
+    const std::string* lastTo = nullptr;
+    bool hasLast = false;
+    for (auto& c : tokens.a) {
+      if (!hasLast || c.s != lastFrom) {
+        auto it = chains.find(c.s);
+        if (it == chains.end()) throw std::out_of_range("chains.at");
+        lastFrom = it->first;
+        lastTo = &it->second;
+        hasLast = true;
+      }
+      if (c.s != *lastTo) c.s = *lastTo;
+    }
+  }
   auto& resids = useFastConf ? fastDoc.fieldJson("token_res_ids") : field(fullDom, "token_res_ids");
   if (!resids.isArray() || resids.a.size() != tokens.a.size()) throw std::runtime_error("Token residue identities have the wrong length");
-  if (!af2(model) && model != "bioemu2") for (size_t i = 0; i < resids.a.size(); ++i) {
-    const auto& chain = tokens.a[i].s;
-    const auto* byChain = job.get("modelResidueNumbering");
-    const auto* modelIds = byChain ? byChain->get(chain) : nullptr;
-    int id = integer(resids.a[i], "token residue", INT32_MIN), position = id;
-    if (modelIds) {
-      auto p = std::find_if(modelIds->a.begin(), modelIds->a.end(), [&](const auto& v) { return v.n == id; });
-      if (p == modelIds->a.end()) throw std::runtime_error("Token residue absent from prepared input");
-      position = (int)(p-modelIds->a.begin()) + 1;
+  if (!af2(model) && model != "bioemu2") {
+    const auto* byChainModel = job.get("modelResidueNumbering");
+    const auto* byChainOut = job.get("residueNumbering");
+    struct ChainNumCache {
+      const Json* modelIds = nullptr;
+      const Json* outNums = nullptr;
+      std::unordered_map<int, int> idToFirstPos;
+      bool hasFastMap = false;
+    };
+    std::unordered_map<std::string, ChainNumCache> cacheByChain;
+    std::string lastChain;
+    ChainNumCache* curCache = nullptr;
+    for (size_t i = 0; i < resids.a.size(); ++i) {
+      const auto& chain = tokens.a[i].s;
+      if (!curCache || chain != lastChain) {
+        auto [it, fresh] = cacheByChain.try_emplace(chain);
+        if (fresh) {
+          it->second.modelIds = byChainModel ? byChainModel->get(chain) : nullptr;
+          it->second.outNums = byChainOut ? byChainOut->get(chain) : nullptr;
+          if (it->second.modelIds && it->second.modelIds->a.size() > 16) {
+            const auto& arr = it->second.modelIds->a;
+            it->second.idToFirstPos.reserve(arr.size() * 2 + 1);
+            for (size_t idx = 0; idx < arr.size(); ++idx) {
+              const double vn = arr[idx].n;
+              if (std::isfinite(vn) && vn >= (double)INT32_MIN && vn <= (double)INT32_MAX && vn == (double)(int)vn)
+                it->second.idToFirstPos.try_emplace((int)vn, (int)idx + 1);
+            }
+            it->second.hasFastMap = true;
+          }
+        }
+        lastChain = chain;
+        curCache = &it->second;
+      }
+      int id = integer(resids.a[i], "token residue", INT32_MIN), position = id;
+      if (const Json* modelIds = curCache->modelIds) {
+        if (curCache->hasFastMap) {
+          auto fit = curCache->idToFirstPos.find(id);
+          if (fit == curCache->idToFirstPos.end()) throw std::runtime_error("Token residue absent from prepared input");
+          position = fit->second;
+        } else {
+          auto p = std::find_if(modelIds->a.begin(), modelIds->a.end(), [&](const auto& v) { return v.n == id; });
+          if (p == modelIds->a.end()) throw std::runtime_error("Token residue absent from prepared input");
+          position = (int)(p - modelIds->a.begin()) + 1;
+        }
+      }
+      const Json* outNums = curCache->outNums;
+      resids.a[i] = number(outNums ? integer(outNums->a.at((size_t)(position - 1)), "residueNumbering", INT32_MIN) : position);
     }
-    resids.a[i] = number(numbered(job, "residueNumbering", chain, position));
   }
   const auto& sites = predicted.at("atom_site");
   const size_t nAtoms = sites.at("id").size();
@@ -1690,21 +2742,7 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
     } else {
       Json& pj = plddts.a.emplace_back();
       pj.kind = Json::Number;
-      bool simpleNum = !b.empty() && ((b[0] >= '0' && b[0] <= '9') || b[0] == '-');
-      if (simpleNum) {
-        for (size_t k = 1; k < b.size(); ++k) {
-          const unsigned char ch = (unsigned char)b[k];
-          if (!((ch >= '0' && ch <= '9') || ch == '.')) { simpleNum = false; break; }
-        }
-      }
-      if (simpleNum) {
-        char* end = nullptr;
-        errno = 0;
-        const double dv = std::strtod(b.c_str(), &end);
-        pj.n = (end && *end == '\0' && end != b.c_str() && errno == 0) ? dv : jsNumberOf(b);
-      } else {
-        pj.n = jsNumberOf(b);
-      }
+      pj.n = out_detail::parseDoubleFastOrJs(b);
     }
   }
   if (useFastConf) {
@@ -1720,15 +2758,15 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   if (model == "bioemu2") {
     const auto* topology = bioemuRef ? bioemuRef->get("physicality") : nullptr;
     if (!topology) throw std::runtime_error("Native BioEmu2 input lacks expected physicality topology; rebuild its featurizer");
-    out_detail::StringInterner chainIntern, atomIntern;
+    out_detail::StringInterner chainIntern(32), atomIntern(128);
     out_detail::SiteCols siteCols;
     siteCols.bind(sites);
     const auto* colX = out_detail::SiteCols::findCol(sites, "Cartn_x");
     const auto* colY = out_detail::SiteCols::findCol(sites, "Cartn_y");
     const auto* colZ = out_detail::SiteCols::findCol(sites, "Cartn_z");
     const size_t nSiteAtoms = sites.at("id").size();
-    std::unordered_map<out_detail::PackedEp, bioemu2::physicality::Point, out_detail::PackedEpHash> emitted;
-    emitted.reserve(nSiteAtoms * 2 + 16);
+    out_detail::FlatEpMap emittedIdx(nSiteAtoms);
+    std::vector<bioemu2::physicality::Point> emittedPts(nSiteAtoms);
     for (size_t i = 0; i < nSiteAtoms; ++i) {
       const auto& author = out_detail::SiteCols::cell(siteCols.authSeq, i);
       const auto& label = out_detail::SiteCols::cell(siteCols.labelSeq, i);
@@ -1737,9 +2775,10 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
           chainIntern.intern(out_detail::SiteCols::cell(siteCols.asym, i)),
           atomIntern.intern(out_detail::SiteCols::cell(siteCols.atomId, i)),
           res};
-      emitted[key] = {jsNumberOf(out_detail::SiteCols::cell(colX, i)),
-                      jsNumberOf(out_detail::SiteCols::cell(colY, i)),
-                      jsNumberOf(out_detail::SiteCols::cell(colZ, i))};
+      emittedPts[i] = {out_detail::parseDoubleFastOrJs(out_detail::SiteCols::cell(colX, i)),
+                       out_detail::parseDoubleFastOrJs(out_detail::SiteCols::cell(colY, i)),
+                       out_detail::parseDoubleFastOrJs(out_detail::SiteCols::cell(colZ, i))};
+      (void)emittedIdx.emplace(key, i);
     }
     const auto* atomKeys = topology->get("atomKeys");
     if (!atomKeys || !atomKeys->isArray())
@@ -1751,14 +2790,15 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
         throw std::runtime_error("BioEmu2 physicality topology has an incomplete atom key");
       const int res = integer(row.a.at(1), "physicality residue", INT32_MIN);
       uint32_t cid = 0, aid = 0;
-      if (chainIntern.lookup(row.a[0].s, cid) && atomIntern.lookup(row.a[2].s, aid)) {
-        const auto found = emitted.find({cid, aid, res});
-        coordinates.push_back(found == emitted.end() ? bioemu2::physicality::Point{NAN,NAN,NAN} : found->second);
+      size_t rowIdx = 0;
+      if (chainIntern.lookup(row.a[0].s, cid) && atomIntern.lookup(row.a[2].s, aid) &&
+          emittedIdx.find({cid, aid, res}, rowIdx)) {
+        coordinates.push_back(emittedPts[rowIdx]);
       } else {
-        coordinates.push_back({NAN,NAN,NAN});
+        coordinates.push_back({NAN, NAN, NAN});
       }
     }
-    physicality=bioemu2::physicality::check(*topology,coordinates,physicalityMode);
+    physicality = bioemu2::physicality::check(*topology, coordinates, physicalityMode);
   }
   // Confidence and physicality describe predicted atoms only. An unresolved
   // canonical terminal OXT can still retain its authored annotation endpoint.
@@ -1768,7 +2808,7 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
     std::unique_lock<std::mutex> lk;
     if (cifMu) lk = std::unique_lock<std::mutex>(*cifMu);
     if (annotationSource) restoreAnnotations(predicted, *annotationSource, job);
-    cifText = serialize(predicted);
+    cifText = out_detail::fastSerializeCif(predicted, "fold", allowInnerParallel && !cifMu);
     predicted.clear();
   }
   std::string fullText;
@@ -1817,11 +2857,17 @@ inline conf_detail::PreparedSample prepareFinalizeCifOnly(
     std::string{}.swap(cifRaw);
     const auto& sites = predicted.at("atom_site");
     std::vector<std::string> native;
-    for (const auto& c : sites.at("label_asym_id"))
+    std::string_view lastC;
+    bool hasLastC = false;
+    for (const auto& c : sites.at("label_asym_id")) {
+      if (hasLastC && c == lastC) continue;
+      lastC = c;
+      hasLastC = true;
       if (std::find(native.begin(), native.end(), c) == native.end()) native.push_back(c);
+    }
     publishCif(predicted, job, mapChains(native, job, model));
     if (annotationSource) restoreAnnotations(predicted, *annotationSource, job);
-    cifText = serialize(predicted);
+    cifText = out_detail::fastSerializeCif(predicted, "fold", false);
   }
   conf_detail::PreparedSample out;
   out.push_back({output, std::move(cifText)});
