@@ -9,7 +9,11 @@
 #pragma once
 #include "atoms.h"
 #include "selection.h"
+#include <algorithm>
 #include <charconv>
+#include <cstdint>
+#include <string_view>
+#include <unordered_map>
 
 namespace rfd4p {
 namespace conditions {
@@ -80,21 +84,66 @@ inline void assertCoordinateGroups(atoms::AtomArray& a, const vector<int>& group
   }
   auto pit = a.ann.floats.find("condition_InternalCoordinate_1_atom");
   if (pit == a.ann.floats.end() || pit->second.size() != n * 3) return;
-  vector<uint8_t> preserved(n, 0);
-  std::set<int> ids;
-  for (const int g : groups) if (g > 0) ids.insert(g);
-  for (const int gid : ids) {
-    std::set<int> previous;
-    for (size_t i = 0; i < n; ++i) if (groups[i] == gid) previous.insert(old[i]);
-    if (previous.size() != 1 || *previous.begin() <= 0) continue;
-    const int p = *previous.begin();
-    bool same = true;
-    for (size_t i = 0; i < n && same; ++i) same = (groups[i] == gid) == (old[i] == p);
-    if (same) for (size_t i = 0; i < n; ++i) if (groups[i] == gid) preserved[i] = 1;
-  }
-  // A group whose members changed loses its saved targets, and takes new ones from the structure.
+  // Exact O(n) group-preservation test: a positive new group `gid` matches an old positive group `p`
+  // iff every atom in `gid` had `old[i] == p` AND `countNew[gid] == countOld[p]`.
+  int maxNew = 0, maxOld = 0;
   for (size_t i = 0; i < n; ++i) {
-    if (!preserved[i]) for (int c = 0; c < 3; ++c) pit->second[i * 3 + c] = NAN;
+    if (groups[i] > maxNew) maxNew = groups[i];
+    if (old[i] > maxOld) maxOld = old[i];
+  }
+  double* intcrd = pit->second.data();
+  if (maxNew <= 65536 && maxOld <= 65536) {
+    vector<int> oldCnt((size_t)maxOld + 1, 0);
+    vector<int> newCnt((size_t)maxNew + 1, 0);
+    // firstOld[gid]: 0 = unseen, >0 = unique positive old group, -1 = invalid/mixed/non-positive
+    vector<int> firstOld((size_t)maxNew + 1, 0);
+    for (size_t i = 0; i < n; ++i) {
+      const int p = old[i];
+      if (p > 0) ++oldCnt[(size_t)p];
+      const int g = groups[i];
+      if (g > 0) {
+        ++newCnt[(size_t)g];
+        int& f = firstOld[(size_t)g];
+        if (f == 0) f = (p > 0) ? p : -1;
+        else if (f != p) f = -1;
+      }
+    }
+    // A group whose members changed loses its saved targets, and takes new ones from the structure.
+    for (size_t i = 0; i < n; ++i) {
+      const int g = groups[i];
+      const bool keep = g > 0 && firstOld[(size_t)g] > 0 &&
+                        newCnt[(size_t)g] == oldCnt[(size_t)firstOld[(size_t)g]];
+      if (!keep) {
+        intcrd[i * 3] = NAN;
+        intcrd[i * 3 + 1] = NAN;
+        intcrd[i * 3 + 2] = NAN;
+      }
+    }
+  } else {
+    std::unordered_map<int, int> oldCnt, newCnt, firstOld;
+    for (size_t i = 0; i < n; ++i) {
+      const int p = old[i];
+      if (p > 0) ++oldCnt[p];
+      const int g = groups[i];
+      if (g > 0) {
+        ++newCnt[g];
+        auto [itF, ins] = firstOld.emplace(g, (p > 0) ? p : -1);
+        if (!ins && itF->second != p) itF->second = -1;
+      }
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const int g = groups[i];
+      bool keep = false;
+      if (g > 0) {
+        const int f = firstOld[g];
+        keep = f > 0 && newCnt[g] == oldCnt[f];
+      }
+      if (!keep) {
+        intcrd[i * 3] = NAN;
+        intcrd[i * 3 + 1] = NAN;
+        intcrd[i * 3 + 2] = NAN;
+      }
+    }
   }
 }
 
@@ -107,12 +156,26 @@ inline void separateCoordinateGroups(vector<atoms::AtomArray>& arrays) {
   for (atoms::AtomArray& a : arrays) {
     const size_t n = a.n();
     auto have = a.ann.ints.find("condition_CoordinateGroup_1_atom");
-    const vector<int> old = have != a.ann.ints.end() ? have->second : defaultCoordinateGroups(a);
-    vector<int> groups = old;
     auto intcrd = a.ann.floats.find("condition_InternalCoordinate_1_atom");
-    if (intcrd != a.ann.floats.end() && intcrd->second.size() == n * 3) {
+    const bool hasIntCrd = (intcrd != a.ann.floats.end() && intcrd->second.size() == n * 3);
+    if (have == a.ann.ints.end()) {
+      // defaultCoordinateGroups only produces -1 or 0 (never > 0), so no renumbering occurs.
+      if (hasIntCrd) {
+        for (size_t i = 0; i < n; ++i) {
+          for (int c = 0; c < 3; ++c) {
+            if (std::isfinite(intcrd->second[i * 3 + c])) {
+              fprintf(stderr, "Internal coordinate targets exist outside internal coordinate groups.\n");
+              exit(1);
+            }
+          }
+        }
+      }
+      continue;
+    }
+    vector<int>& groups = have->second;
+    if (hasIntCrd) {
       for (size_t i = 0; i < n; ++i) {
-        if (old[i] > 0) continue;
+        if (groups[i] > 0) continue;
         for (int c = 0; c < 3; ++c) {
           if (std::isfinite(intcrd->second[i * 3 + c])) {
             fprintf(stderr, "Internal coordinate targets exist outside internal coordinate groups.\n");
@@ -121,13 +184,35 @@ inline void separateCoordinateGroups(vector<atoms::AtomArray>& arrays) {
         }
       }
     }
-    std::set<int> ids;
-    for (const int g : old) if (g > 0) ids.insert(g);
-    for (const int gid : ids) {
-      for (size_t i = 0; i < n; ++i) if (old[i] == gid) groups[i] = next;
-      ++next;
+    int maxG = 0;
+    for (size_t i = 0; i < n; ++i) if (groups[i] > maxG) maxG = groups[i];
+    if (maxG <= 0) continue;
+    if (maxG <= 65536) {
+      vector<int> remap((size_t)maxG + 1, 0);
+      for (size_t i = 0; i < n; ++i) {
+        const int g = groups[i];
+        if (g > 0) remap[(size_t)g] = 1;
+      }
+      for (int gid = 1; gid <= maxG; ++gid) {
+        if (remap[(size_t)gid]) remap[(size_t)gid] = next++;
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const int g = groups[i];
+        if (g > 0) groups[i] = remap[(size_t)g];
+      }
+    } else {
+      vector<int> ids;
+      for (const int g : groups) if (g > 0) ids.push_back(g);
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      std::unordered_map<int, int> remap;
+      remap.reserve(ids.size());
+      for (const int gid : ids) remap[gid] = next++;
+      for (size_t i = 0; i < n; ++i) {
+        const int g = groups[i];
+        if (g > 0) groups[i] = remap[g];
+      }
     }
-    if (have != a.ann.ints.end()) have->second = groups;
   }
 }
 
@@ -136,32 +221,54 @@ inline void separateCoordinateGroups(vector<atoms::AtomArray>& arrays) {
 // dropped, stored with a trailing `.x`. This appended `.x` to anything, so `3.40.50.20` became a
 // five-field code and a typo became a label nothing maps.
 inline string normalizeCatLabel(const string& value) {
-  string label = value;
-  vector<string> parts;
+  std::string_view label = value;
+  std::string_view parts[4];
+  size_t nParts = 0;
+  bool tooMany = false;
   {
     size_t at = 0;
     while (true) {
       const size_t dot = label.find('.', at);
-      parts.push_back(label.substr(at, dot == string::npos ? string::npos : dot - at));
-      if (dot == string::npos) break;
+      const std::string_view seg = label.substr(at, dot == std::string_view::npos ? std::string_view::npos : dot - at);
+      if (nParts < 4) parts[nParts++] = seg;
+      else { tooMany = true; break; }
+      if (dot == std::string_view::npos) break;
       at = dot + 1;
     }
   }
-  if (parts.size() == 4 && parts[3] == "x") {
-    label = label.substr(0, label.size() - 2);
-    parts.pop_back();
+  if (!tooMany && nParts == 4 && parts[3] == "x") {
+    label.remove_suffix(2);
+    --nParts;
   }
-  const bool valid =
-      label == "x.x.x" ||
-      (parts.size() == 3 && parts[1] == "x" && parts[2] == "x" && tables::CATH_C.count(parts[0])) ||
-      (parts.size() == 3 && parts[2] == "x" && tables::CATH_A.count(parts[0] + "." + parts[1])) ||
-      (parts.size() == 3 && tables::CATH_T.count(label));
+  bool valid = false;
+  if (!tooMany) {
+    if (label == "x.x.x") {
+      valid = true;
+    } else if (nParts == 3) {
+      if (parts[1] == "x" && parts[2] == "x") {
+        valid = tables::CATH_C.count(string(parts[0])) > 0;
+      } else if (parts[2] == "x") {
+        string ca;
+        ca.reserve(parts[0].size() + 1 + parts[1].size());
+        ca.append(parts[0]);
+        ca.push_back('.');
+        ca.append(parts[1]);
+        valid = tables::CATH_A.count(ca) > 0;
+      } else {
+        valid = tables::CATH_T.count(string(label)) > 0;
+      }
+    }
+  }
   if (!valid) {
     fprintf(stderr, "Unknown CAT label '%s'; choose a C/A/T label from the model vocabulary, or "
                     "'x.x.x' to clear.\n", value.c_str());
     exit(1);
   }
-  return label + ".x";
+  string out;
+  out.reserve(label.size() + 2);
+  out.append(label);
+  out.append(".x");
+  return out;
 }
 
 inline bool isBooleanText(const string& v) {
@@ -179,7 +286,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
   for (const auto& [annotationName, values] : conditions) {
     auto it = tables::CONDITION_REGISTRY.find(annotationName);
     if (it == tables::CONDITION_REGISTRY.end()) continue;   // refused by name below
-    const string dtype = it->second.dtype;
+    const string& dtype = it->second.dtype;
     if (dtype == "intcrd") {
       fprintf(stderr, "C_INTCRD is a saved payload; edit C_CRDGRP instead.\n");
       exit(1);
@@ -217,10 +324,16 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
       }
     }
   }
-  const vector<int> realResId = a.site.resId;
-  if (originalResId.size() == n) a.site.resId = originalResId;
+  const bool swapResId = (originalResId.size() == n);
+  vector<int> realResId;
+  if (swapResId) {
+    realResId = std::move(a.site.resId);
+    a.site.resId = originalResId;
+  }
   // 🔴 ORDERED, because a later group's id depends on how many came before it.
   vector<std::pair<string, vector<int>>> pendingIndexGroups;
+  std::unordered_map<string, size_t> pendingPos;
+  vector<int> indices;
 
   for (const auto& [annotationName, values] : conditions) {
     // The registry, then the `C_SEQ_PROB_<token>` family (`resolveConditionSpec`):
@@ -251,28 +364,32 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
       // 🔴 A COORDINATE GROUP IS ASSIGNED OVER THE WHOLE CONDITION AT ONCE and `null` means
       // "back to the default", which is 0 where the coordinate is conditioned and -1 where it
       // is not - not the literal -1, and not zero.
-      if (!a.ann.ints.count(full)) a.ann.ints[full] = defaultCoordinateGroups(a);
-      vector<int> groups = a.ann.ints[full];
       const vector<int> defaults = defaultCoordinateGroups(a);
+      auto git = a.ann.ints.find(full);
+      if (git == a.ann.ints.end()) git = a.ann.ints.emplace(full, defaults).first;
+      vector<int> groups = git->second;
       for (const auto& [value, entries] : values) {
+        const bool isNull = value.empty() || value == "null";
+        const int parsedVal = isNull ? 0 : atoi(value.c_str());
         for (const Entry& e : entries) {
           const vector<uint8_t> mask = selection::evalSelection(a, e.select);
           for (size_t i = 0; i < n; ++i) {
             if (!mask[i]) continue;
-            groups[i] = (value.empty() || value == "null") ? defaults[i] : atoi(value.c_str());
+            groups[i] = isNull ? defaults[i] : parsedVal;
           }
         }
       }
-      assertCoordinateGroups(a, groups, a.ann.ints[full]);
-      a.ann.ints[full] = groups;
+      assertCoordinateGroups(a, groups, git->second);
+      git->second = std::move(groups);
       continue;
     }
 
     for (const auto& [value, entries] : values) {
       vector<std::pair<string, vector<int>>> groupedIndices;
+      std::unordered_map<string, size_t> groupedPos;
       for (const Entry& e : entries) {
         const vector<uint8_t> mask = selection::evalSelection(a, e.select);
-        vector<int> indices;
+        indices.clear();
         for (size_t i = 0; i < n; ++i) if (mask[i]) indices.push_back((int)i);
 
         const bool unindexedGroup =
@@ -288,16 +405,17 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
                     annotationName.c_str(), value.c_str());
             exit(1);
           }
-          auto at = std::find_if(groupedIndices.begin(), groupedIndices.end(),
-                                 [&](const auto& kv) { return kv.first == e.group; });
-          if (at == groupedIndices.end()) { groupedIndices.push_back({e.group, {}}); at = groupedIndices.end() - 1; }
-          at->second.insert(at->second.end(), indices.begin(), indices.end());
+          auto [pit, ins] = groupedPos.emplace(e.group, groupedIndices.size());
+          if (ins) groupedIndices.push_back({e.group, {}});
+          auto& dst = groupedIndices[pit->second].second;
+          dst.insert(dst.end(), indices.begin(), indices.end());
           continue;
         }
         if (dtype == "coord") {
           const bool active = coerceBool(value, annotationName.c_str());
-          if (!a.ann.floats.count(full)) a.ann.floats[full].assign(n * 3, NAN);
-          vector<double>& crd = a.ann.floats[full];
+          auto fit = a.ann.floats.find(full);
+          if (fit == a.ann.floats.end()) fit = a.ann.floats.emplace(full, vector<double>(n * 3, NAN)).first;
+          vector<double>& crd = fit->second;
           for (const int idx : indices) {
             crd[idx * 3] = active ? a.site.x[idx] : NAN;
             crd[idx * 3 + 1] = active ? a.site.y[idx] : NAN;
@@ -306,31 +424,36 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           // 🔴 AND THE COORDINATE GROUP IS RE-SYNCED, because `condition_coordinate` having
           // changed moves what the DEFAULT group is - but only where the condition was turned
           // ON, or where the group was not already a positive one somebody chose.
-          vector<int> crdGrp = a.ann.ints.count("condition_CoordinateGroup_1_atom")
-                                   ? a.ann.ints["condition_CoordinateGroup_1_atom"]
-                                   : defaultCoordinateGroups(a);
           const vector<int> defGrp = defaultCoordinateGroups(a);
+          auto git = a.ann.ints.find("condition_CoordinateGroup_1_atom");
+          vector<int> crdGrp = (git != a.ann.ints.end()) ? git->second : defGrp;
           const vector<int> before = crdGrp;
           for (const int idx : indices) {
             if (active || crdGrp[idx] <= 0) crdGrp[idx] = defGrp[idx];
           }
           // `set_absolute_coordinate_conditioning` (spec.js has the note).
           assertCoordinateGroups(a, crdGrp, before);
-          a.ann.ints["condition_CoordinateGroup_1_atom"] = crdGrp;
+          if (git != a.ann.ints.end()) git->second = std::move(crdGrp);
+          else a.ann.ints.emplace("condition_CoordinateGroup_1_atom", std::move(crdGrp));
         } else if (dtype == "seq") {
           // 🔴 TRUE OR FALSE AND NOTHING ELSE: a sequence condition copies the residue's own
           // identity (upstream's `ground_truth_value`) or masks it. This also took a literal
           // residue name - `C_SEQ: {ALA: ...}` - which upstream refuses as not a boolean.
-          if (!a.ann.strings.count(full)) a.ann.strings[full].assign(n, "<M>");
-          vector<string>& seq = a.ann.strings[full];
+          auto sit = a.ann.strings.find(full);
+          if (sit == a.ann.strings.end()) sit = a.ann.strings.emplace(full, vector<string>(n, "<M>")).first;
+          vector<string>& seq = sit->second;
           const bool on = coerceBool(value, annotationName.c_str());
           for (const int idx : indices) seq[idx] = on ? a.site.resName[idx] : string("<M>");
         } else if (dtype == "bool") {
-          if (!a.ann.ints.count(full)) a.ann.ints[full].assign(n, (int)fallback);
-          const bool b = coerceBool(value, annotationName.c_str());
-          for (const int idx : indices) a.ann.ints[full][idx] = b ? 1 : 0;
+          auto iit = a.ann.ints.find(full);
+          if (iit == a.ann.ints.end()) iit = a.ann.ints.emplace(full, vector<int>(n, (int)fallback)).first;
+          vector<int>& col = iit->second;
+          const int bv = coerceBool(value, annotationName.c_str()) ? 1 : 0;
+          for (const int idx : indices) col[idx] = bv;
         } else if (dtype == "enum") {
-          if (!a.ann.ints.count(full)) a.ann.ints[full].assign(n, (int)fallback);
+          auto iit = a.ann.ints.find(full);
+          if (iit == a.ann.ints.end()) iit = a.ann.ints.emplace(full, vector<int>(n, (int)fallback)).first;
+          vector<int>& col = iit->second;
           int enumVal = 0;
           const size_t start = (!value.empty() && value[0] == '-') ? 1u : 0u;
           bool numeric = start < value.size();
@@ -370,9 +493,11 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
             }
             enumVal = hit->second;
           }
-          for (const int idx : indices) a.ann.ints[full][idx] = enumVal;
+          for (const int idx : indices) col[idx] = enumVal;
         } else if (dtype == "centroid") {
-          if (!a.ann.floats.count(full)) a.ann.floats[full].assign(n * 3, NAN);
+          auto fit = a.ann.floats.find(full);
+          if (fit == a.ann.floats.end()) fit = a.ann.floats.emplace(full, vector<double>(n * 3, NAN)).first;
+          vector<double>& col = fit->second;
           vector<double> parts;
           bool ok = true;
           for (const string& p : selection::splitTopLevel(value, ',')) {
@@ -392,16 +517,20 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
             exit(1);
           }
           for (const int idx : indices) {
-            for (int k = 0; k < 3; ++k) a.ann.floats[full][idx * 3 + k] = parts[k];
+            col[idx * 3] = parts[0];
+            col[idx * 3 + 1] = parts[1];
+            col[idx * 3 + 2] = parts[2];
           }
         } else if (dtype == "cath") {
           // `set_cath_condition`: a label from the model's vocabulary, see `normalizeCatLabel`.
           // (This appended `.x` to whatever it was given, as the page did - so `3.40.50.20`
           // became a five-field code and a one-level `3` became `3.x`, both labels upstream
           // refuses and nothing maps.)
-          if (!a.ann.strings.count(full)) a.ann.strings[full].assign(n, "x.x.x.x");
+          auto sit = a.ann.strings.find(full);
+          if (sit == a.ann.strings.end()) sit = a.ann.strings.emplace(full, vector<string>(n, "x.x.x.x")).first;
+          vector<string>& col = sit->second;
           const string cath = normalizeCatLabel(value);
-          for (const int idx : indices) a.ann.strings[full][idx] = cath;
+          for (const int idx : indices) col[idx] = cath;
         } else if (dtype == "int") {   // C_IDXGRP: the atoms not selected keep their default groups
           int group = 0;
           const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), group);
@@ -409,8 +538,10 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
             fprintf(stderr, "%s takes a group number, not \"%s\".\n", annotationName.c_str(), value.c_str());
             exit(1);
           }
-          if (!a.ann.ints.count(full)) a.ann.ints[full] = atoms::defaultIndexGroups(a);
-          for (const int idx : indices) a.ann.ints[full][idx] = group;
+          auto iit = a.ann.ints.find(full);
+          if (iit == a.ann.ints.end()) iit = a.ann.ints.emplace(full, atoms::defaultIndexGroups(a)).first;
+          vector<int>& col = iit->second;
+          for (const int idx : indices) col[idx] = group;
         } else if (dtype == "float") {
           // A number, which a boolean is not and NaN is not either (`Number('abc')` wrote NaN,
           // which for a sequence probability means "unspecified", silently).
@@ -422,29 +553,33 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
                     annotationName.c_str(), value.c_str());
             exit(1);
           }
-          if (!a.ann.floats.count(full)) a.ann.floats[full].assign(n, fallback);
-          for (const int idx : indices) a.ann.floats[full][idx] = f;
+          auto fit = a.ann.floats.find(full);
+          if (fit == a.ann.floats.end()) fit = a.ann.floats.emplace(full, vector<double>(n, fallback)).first;
+          vector<double>& col = fit->second;
+          for (const int idx : indices) col[idx] = f;
         } else {
           if (isBooleanText(value)) {
             fprintf(stderr, "%s writes a value, so it cannot take \"%s\".\n", full.c_str(),
                     value.c_str());
             exit(1);
           }
-          if (!a.ann.strings.count(full)) a.ann.strings[full].assign(n, fallbackText);
-          for (const int idx : indices) a.ann.strings[full][idx] = value;
+          auto sit = a.ann.strings.find(full);
+          if (sit == a.ann.strings.end()) sit = a.ann.strings.emplace(full, vector<string>(n, fallbackText)).first;
+          vector<string>& col = sit->second;
+          for (const int idx : indices) col[idx] = value;
         }
       }
 
       if (!groupedIndices.empty()) {
-        if (!a.ann.ints.count("condition_index_1_residue")) {
-          a.ann.ints["condition_index_1_residue"].assign(n, 1);
-        }
+        auto iit = a.ann.ints.find("condition_index_1_residue");
+        if (iit == a.ann.ints.end()) iit = a.ann.ints.emplace("condition_index_1_residue", vector<int>(n, 1)).first;
+        vector<int>& isIdxCol = iit->second;
         for (const auto& [label, idxs] : groupedIndices) {
-          for (const int idx : idxs) a.ann.ints["condition_index_1_residue"][idx] = 0;
-          auto at = std::find_if(pendingIndexGroups.begin(), pendingIndexGroups.end(),
-                                 [&, &label = label](const auto& kv) { return kv.first == label; });
-          if (at == pendingIndexGroups.end()) { pendingIndexGroups.push_back({label, {}}); at = pendingIndexGroups.end() - 1; }
-          at->second.insert(at->second.end(), idxs.begin(), idxs.end());
+          for (const int idx : idxs) isIdxCol[idx] = 0;
+          auto [pit, ins] = pendingPos.emplace(label, pendingIndexGroups.size());
+          if (ins) pendingIndexGroups.push_back({label, {}});
+          auto& dst = pendingIndexGroups[pit->second].second;
+          dst.insert(dst.end(), idxs.begin(), idxs.end());
         }
       }
     }
@@ -461,27 +596,41 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
     // group iff they share both the default group and the current one - for every atom, a contig's new segment too,
     // which carries the group upstream's sentinel is given (contig.h; atomworks expandable_segment.py:70-88)
     if (const auto given = a.ann.ints.find("condition_index-group_1_token"); given != a.ann.ints.end()) {
-      auto key = [&](size_t i) { return std::make_pair(groupIds[i], given->second[i]); };
-      std::map<std::pair<int, int>, int> rank;
-      for (size_t i = 0; i < n; ++i) rank[key(i)] = 0;
-      int count = 0;
-      for (auto& entry : rank) entry.second = count++;
-      for (size_t i = 0; i < n; ++i) groupIds[i] = rank[key(i)];
+      struct KeyIdx { uint64_t key; size_t idx; };
+      vector<KeyIdx> items(n);
+      for (size_t i = 0; i < n; ++i) {
+        const uint64_t hi = (uint64_t)((uint32_t)groupIds[i] ^ 0x80000000u);
+        const uint64_t lo = (uint64_t)((uint32_t)given->second[i] ^ 0x80000000u);
+        items[i] = {(hi << 32) | lo, i};
+      }
+      std::sort(items.begin(), items.end(), [](const KeyIdx& x, const KeyIdx& y) { return x.key < y.key; });
+      int count = -1;
+      uint64_t prevKey = 0;
+      for (size_t i = 0; i < n; ++i) {
+        if (i == 0 || items[i].key != prevKey) {
+          ++count;
+          prevKey = items[i].key;
+        }
+        groupIds[items[i].idx] = count;
+      }
     }
     int nextId = -1;
     for (const int v : groupIds) nextId = std::max(nextId, v);
     ++nextId;
     for (const auto& [label, idxs] : pendingIndexGroups) {
-      vector<int> unindexed;
-      for (const int idx : idxs) if (!isIndexed[idx]) unindexed.push_back(idx);
-      if (unindexed.empty()) continue;
-      for (const int idx : unindexed) groupIds[idx] = nextId;
-      ++nextId;
+      bool any = false;
+      for (const int idx : idxs) {
+        if (!isIndexed[idx]) {
+          groupIds[idx] = nextId;
+          any = true;
+        }
+      }
+      if (any) ++nextId;
     }
-    a.ann.ints["condition_index-group_1_token"] = groupIds;
+    a.ann.ints["condition_index-group_1_token"] = std::move(groupIds);
   }
 
-  a.site.resId = realResId;
+  if (swapResId) a.site.resId = std::move(realResId);
   a.ids = cif::computeIds(a.site, a.bonds);
 }
 
