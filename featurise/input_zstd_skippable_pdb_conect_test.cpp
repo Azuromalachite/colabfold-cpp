@@ -73,10 +73,11 @@ std::string makeSkippableFrame(unsigned char magicLo, const std::string& userDat
 
 void testZstdSkippableMappedRead() {
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "lf_input_zstd_skippable_test";
-  std::error_code ec;
-  fs::remove_all(dir, ec);
-  fs::create_directories(dir);
+  fs::path dir;
+  for (size_t i = 0;; ++i) {
+    dir = fs::temp_directory_path() / ("lf_input_zstd_skippable_test_" + std::to_string(i));
+    if (fs::create_directory(dir)) break;   // Only clean up a directory owned by this run.
+  }
   struct Cleanup {
     fs::path p;
     ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
