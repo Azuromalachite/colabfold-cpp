@@ -947,6 +947,7 @@ inline TemplateStructure chainResidues(const std::string& text, const std::strin
 // cpu/design/mpnn/pdb.js parseCIFAtoms: the first _atom_site loop's first model
 struct CifAtom {
   bool hetero;
+  bool hasInsCode = false;
   std::string name, altLoc, resName, chain, labelChain, entity, number, key;
   double labelSeq, x, y, z, occupancy;
   double authSeq;  // Integer residue id, independent of the insertion code.
@@ -1083,6 +1084,7 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
         a.number.reserve(auth.size() + iCode.size());
         a.number.assign(auth);
         a.number.append(iCode);
+        a.hasInsCode = !iCode.empty();
         a.authSeq = cif_detail::parseInt(auth);
         a.labelSeq = cif_detail::parseInt(label);
         // A label position is local to its label chain. Without it, keep the full author id
