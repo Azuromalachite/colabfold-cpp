@@ -124,8 +124,17 @@ def main():
 
         original_lines, changed_lines = output_lines(original_path), output_lines(changed_path)
         assert len(original_lines) == len(changed_lines)
-        labels = {chr(65 + i): {old: new for old, new in zip(values, authored[chain])}
-                  for i, (chain, values) in enumerate(dense.items())}
+        # A record carries one character of chain, so pdb.h pdbText writes the job's own id when every id is a
+        # single letter and the positional letter of the asym otherwise. Read the asym order the export wrote
+        # rather than assuming the ids are A, B, C: for a job whose chains are H and L this keyed the whole
+        # comparison on letters no record holds, and `if chain in labels` below then asserted nothing changed.
+        ids = (original_path / "chain_ids.txt").read_text().split()
+        positional = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        own = bool(ids) and all(len(chain) == 1 for chain in ids)
+        letter = {chain: chain if own else positional[i % len(positional)] for i, chain in enumerate(ids)}
+        labels = {letter[chain]: {old: new for old, new in zip(values, authored[chain])}
+                  for chain, values in dense.items()}
+        assert len(labels) == len(dense), "Two polymer chains share an output chain letter"
         atoms = links = 0
         for left, right in zip(original_lines, changed_lines):
             fields = [(21, 22, 26)] if left.startswith(("ATOM  ", "HETATM")) else (
