@@ -180,6 +180,13 @@ inline void validateTsrParams(const StepCfg& step) {
   }
 }
 
+inline void validateGtClamp(const GtCfg& gtc) {
+  if (gtc.clamp && (!std::isfinite(gtc.clampVal) || !(gtc.clampVal >= 0.0))) {
+    fprintf(stderr, "gt.clamp_val must be finite and >= 0, got %g\n", gtc.clampVal);
+    exit(1);
+  }
+}
+
 /** Upstream's own checks on a sampler config, refused in its words (flow.js `resolveSampling`). */
 inline void validateSampler(const SamplerCfg& c) {
   for (const ModalityCfg& m : c.m) {
@@ -216,6 +223,7 @@ inline void validateSampler(const SamplerCfg& c) {
       fprintf(stderr, "gt not implemented %s\n", m.gt.mode.c_str());
       exit(1);
     }
+    validateGtClamp(m.gt);
   }
 }
 
@@ -321,6 +329,7 @@ inline std::vector<double> scheduleTsrSafe(const std::string& mode, double p, in
 inline std::vector<double> noiseSchedule(const std::vector<double>& ts, const GtCfg& gtc,
                                          const StepCfg& step) {
   validateTsrSchedule(ts, step);
+  validateGtClamp(gtc);
   std::vector<double> g(ts.size() - 1, 0.0);
   if (gtc.mode == "ode") return g;
   for (size_t i = 0; i < g.size(); ++i) {

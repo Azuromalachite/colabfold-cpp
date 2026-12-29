@@ -2114,10 +2114,50 @@ inline std::map<string, vector<int>> outputTables(const rfd4p::atoms::AtomArray&
  * for a structure it read, and what the refolding oracle writes into AF3's `userCCD`.
  */
 string componentDefinitions(const vector<rfd4p::cif::Block>& blocks) {
-  auto quote = [](const string& v) {
+  auto isReservedWord = [](const string& s) {
+    auto eqCI = [](const char* p, const char* target, size_t len) {
+      for (size_t k = 0; k < len; ++k) {
+        char c = p[k];
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != target[k]) return false;
+      }
+      return true;
+    };
+    const size_t n = s.size();
+    if (n >= 5 && s[4] == '_') {
+      if (eqCI(s.data(), "data_", 5) || eqCI(s.data(), "save_", 5)) return true;
+      if (n == 5 && (eqCI(s.data(), "loop_", 5) || eqCI(s.data(), "stop_", 5))) return true;
+    } else if (n == 7 && eqCI(s.data(), "global_", 7)) {
+      return true;
+    }
+    return false;
+  };
+  auto quote = [&](const string& v) -> string {
     if (v.empty()) return string("?");
-    if (v.find_first_of(" \t'\"") == string::npos && v[0] != '_' && v[0] != '#' && v[0] != ';' && v[0] != '$') return v;
-    return v.find('\'') == string::npos ? "'" + v + "'" : "\"" + v + "\"";
+    bool hasSpecial = (v[0] == '_' || v[0] == '#' || v[0] == '$' || v[0] == ';' ||
+                       v[0] == '[' || v[0] == ']');
+    bool hasNl = false, hasSq = false, hasDq = false;
+    for (char c : v) {
+      if (c == '\n' || c == '\r') { hasSpecial = true; hasNl = true; }
+      else if (c == ' ' || c == '\t' || c == '#' || std::isspace((unsigned char)c)) hasSpecial = true;
+      else if (c == '\'') { hasSpecial = true; hasSq = true; }
+      else if (c == '"') { hasSpecial = true; hasDq = true; }
+    }
+    if (!hasSpecial && !isReservedWord(v)) return v;
+    if (!hasNl) {
+      if (!hasSq) return "'" + v + "'";
+      if (!hasDq) return "\"" + v + "\"";
+    }
+    if (v[0] == ';' || v.find("\n;") != string::npos || v.find("\r;") != string::npos)
+      throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
+    return "\n;" + v + "\n;\n";
+  };
+  auto appendPair = [&](string& dst, const string& tag, const string& v) {
+    const string q = quote(v);
+    dst += tag;
+    if (q[0] != '\n') dst += ' ';
+    dst += q;
+    if (q.back() != '\n') dst += '\n';
   };
   std::set<string> seen;
   string out;
@@ -2137,11 +2177,11 @@ string componentDefinitions(const vector<rfd4p::cif::Block>& blocks) {
         const vector<string>& cids = comp->second.at("id");
         for (size_t r = 0; r < cids.size() && !wrote; ++r) {
           if (cids[r] != id) continue;
-          for (const auto& [col, v] : comp->second) if (r < v.size()) text += "_chem_comp." + col + " " + quote(v[r]) + "\n";
+          for (const auto& [col, v] : comp->second) if (r < v.size()) appendPair(text, "_chem_comp." + col, v[r]);
           wrote = true;
         }
       }
-      if (!wrote) text += "_chem_comp.id " + quote(id) + "\n";
+      if (!wrote) appendPair(text, "_chem_comp.id", id);
       text += "#\n";
       for (const char* cat : {"chem_comp_atom", "chem_comp_bond"}) {
         const auto c = block.find(cat);
@@ -2151,8 +2191,14 @@ string componentDefinitions(const vector<rfd4p::cif::Block>& blocks) {
         for (size_t r = 0; r < rows.size(); ++r) {
           if (rows[r] != id) continue;
           string line;
-          for (const auto& [col, v] : c->second) line += (line.empty() ? "" : " ") + quote(r < v.size() ? v[r] : string("?"));
-          body += line + "\n";
+          for (const auto& [col, v] : c->second) {
+            const string q = quote(r < v.size() ? v[r] : string("?"));
+            if (!line.empty() && line.back() != '\n' && q[0] != '\n') line += ' ';
+            if (q[0] == '\n' && (line.empty() || line.back() == '\n')) line.append(q, 1, string::npos);
+            else line += q;
+          }
+          if (!line.empty() && line.back() != '\n') line += '\n';
+          body += line;
         }
         if (body.empty()) continue;
         text += "loop_\n";
@@ -3093,6 +3139,10 @@ int run(int argc, char** argv) try {
         if (const Json* cv = gt ? gt->get("clamp_val") : nullptr; cv && !Json::absent(cv)) {
           if (!cv->isNumber() || !std::isfinite(cv->n)) {
             fprintf(stderr, "sampling.%s.clamp_val must be a finite number or null\n", modName);
+            return 1;
+          }
+          if (!(cv->n >= 0.0)) {
+            fprintf(stderr, "sampling.%s.clamp_val must be >= 0, got %g\n", modName, cv->n);
             return 1;
           }
           m.gt.clamp = true;
