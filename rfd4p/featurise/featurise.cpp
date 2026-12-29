@@ -2899,7 +2899,10 @@ int run(int argc, char** argv) try {
       fprintf(stderr, "%s has no contig\n", specPath.c_str());
       return 1;
     }
-    if (!Json::absent(spec.get("contig"))) contig = spec.get("contig")->s;
+    if (const Json* v = spec.get("contig"); !Json::absent(v)) {
+      if (!v->isString()) { fprintf(stderr, "contig must be a string\n"); return 1; }
+      contig = v->s;
+    }
     if (const Json* v = spec.get("nsteps"); !Json::absent(v)) {
       if (!v->isNumber() || !std::isfinite(v->n) || v->n != std::floor(v->n) ||
           !(v->n >= 1 && v->n <= 100000)) {
@@ -2924,7 +2927,15 @@ int run(int argc, char** argv) try {
       const string specDir = specPath.find('/') == string::npos ? string(".") : specPath.substr(0, specPath.rfind('/'));
       auto resolved = [&](const string& p) { return !p.empty() && p[0] == '/' ? p : specDir + "/" + p; };
       if (inputKey->isString()) inputPaths.push_back(resolved(inputKey->s));
-      else if (inputKey->isArray()) for (const Json& p : inputKey->a) if (p.isString()) inputPaths.push_back(resolved(p.s));
+      else if (inputKey->isArray()) {
+        for (const Json& p : inputKey->a) {
+          if (!p.isString()) { fprintf(stderr, "input must be a string or a list of strings\n"); return 1; }
+          inputPaths.push_back(resolved(p.s));
+        }
+      } else {
+        fprintf(stderr, "input must be a string or a list of strings\n");
+        return 1;
+      }
       if (!inputPaths.empty()) inputPath = inputPaths[0];
     }
     // 🔴 A JOB IS A SPEC, AS UPSTREAM'S CONDITION SPEC IS, unless it says `specMode: false`.
@@ -2937,38 +2948,62 @@ int run(int argc, char** argv) try {
     // port's own spelling of it.
     {
       const Json* sm = spec.get("specMode");
-      specMode = sm && !Json::absent(sm) ? (sm->kind == Json::Bool ? sm->b : sm->n != 0) : true;
+      if (sm && !Json::absent(sm)) {
+        if (sm->kind != Json::Bool && !sm->isNumber()) { fprintf(stderr, "specMode must be a boolean\n"); return 1; }
+        specMode = sm->kind == Json::Bool ? sm->b : sm->n != 0;
+      } else {
+        specMode = true;
+      }
     }
     for (const char* k : {"input_as_annotated_cif", "inputAsAnnotatedCif"}) {
       const Json* v = spec.get(k);
-      if (v && !Json::absent(v)) asAnnotatedCif = v->kind == Json::Bool ? v->b : v->n != 0;
+      if (v && !Json::absent(v)) {
+        if (v->kind != Json::Bool && !v->isNumber()) { fprintf(stderr, "%s must be a boolean\n", k); return 1; }
+        asAnnotatedCif = v->kind == Json::Bool ? v->b : v->n != 0;
+      }
     }
     // 🔴 A PARTIAL RUN IS NAMED BY THE JOB, AND THIS PARSER DID NOT READ ONE. Every field below
     // was dropped, so a job asking for partial diffusion or inverse folding was featurised - and
     // generated, with exit status 0 - as an ordinary design from noise. Camel and snake case both,
     // as `resolvePartialT` in shared/rfd4p/partial.js reads them.
     {
-      auto number = [&](const char* camel, const char* snake, double& into) {
+      auto number = [&](const char* camel, const char* snake, double& into) -> bool {
         for (const char* k : {camel, snake}) {
           const Json* v = spec.get(k);
-          if (v && !Json::absent(v)) into = v->n;
+          if (v && !Json::absent(v)) {
+            if (!v->isNumber() || !std::isfinite(v->n)) {
+              fprintf(stderr, "%s must be a finite number\n", k);
+              return false;
+            }
+            into = v->n;
+          }
         }
+        return true;
       };
-      auto flag = [&](const char* camel, const char* snake, bool& into) {
+      auto flag = [&](const char* camel, const char* snake, bool& into) -> bool {
         for (const char* k : {camel, snake}) {
           const Json* v = spec.get(k);
-          if (v && !Json::absent(v)) into = v->kind == Json::Bool ? v->b : v->n != 0;
+          if (v && !Json::absent(v)) {
+            if (v->kind != Json::Bool && !v->isNumber()) {
+              fprintf(stderr, "%s must be a boolean\n", k);
+              return false;
+            }
+            into = v->kind == Json::Bool ? v->b : v->n != 0;
+          }
         }
+        return true;
       };
-      number("partialTrajectoryFractionSteps", "partial_trajectory_fraction_steps",
-             partialReq.fraction);
-      number("partialTBackbone", "partial_t_backbone", partialReq.tBackbone);
-      number("partialTLatent", "partial_t_latent", partialReq.tLatent);
-      flag("couplePartialT", "couple_partial_t", partialReq.couple);
-      flag("inverseFolding", "inverse_folding", partialReq.inverseFolding);
+      if (!number("partialTrajectoryFractionSteps", "partial_trajectory_fraction_steps", partialReq.fraction)) return 1;
+      if (!number("partialTBackbone", "partial_t_backbone", partialReq.tBackbone)) return 1;
+      if (!number("partialTLatent", "partial_t_latent", partialReq.tLatent)) return 1;
+      if (!flag("couplePartialT", "couple_partial_t", partialReq.couple)) return 1;
+      if (!flag("inverseFolding", "inverse_folding", partialReq.inverseFolding)) return 1;
       for (const char* k : {"inverseFoldingMethod", "inverse_folding_method"}) {
         const Json* v = spec.get(k);
-        if (v && v->isString()) partialReq.inverseFoldingMethod = v->s;
+        if (v && !Json::absent(v)) {
+          if (!v->isString()) { fprintf(stderr, "%s must be a string\n", k); return 1; }
+          partialReq.inverseFoldingMethod = v->s;
+        }
       }
     }
     // The job's `metrics_tags` (upstream's), which decide the design metrics `--metrics=` computes.
@@ -2990,27 +3025,45 @@ int run(int argc, char** argv) try {
           return 1;
         }
       }
-      if (const Json* gw = sj->get("guidance_w"); gw && !Json::absent(gw) && gw->n != 1.0) {
-        fprintf(stderr, "Only support CFG when cath_code or x_motif is provided: an RFD4-Proteina batch has "
-                        "neither, so guidance_w %g cannot run (upstream asserts the same)\n", gw->n);
-        return 1;
+      if (const Json* gw = sj->get("guidance_w"); gw && !Json::absent(gw)) {
+        if (!gw->isNumber() || !std::isfinite(gw->n)) {
+          fprintf(stderr, "sampling.guidance_w must be a finite number\n");
+          return 1;
+        }
+        if (gw->n != 1.0) {
+          fprintf(stderr, "Only support CFG when cath_code or x_motif is provided: an RFD4-Proteina batch has "
+                          "neither, so guidance_w %g cannot run (upstream asserts the same)\n", gw->n);
+          return 1;
+        }
       }
       for (int dm = 0; dm < 2; ++dm) {
-        const Json* mj = sj->get(dm == 0 ? "bb_ca" : "local_latents");
+        const char* modName = dm == 0 ? "bb_ca" : "local_latents";
+        const Json* mj = sj->get(modName);
         if (!mj || Json::absent(mj)) continue;
+        if (!mj->isObject()) { fprintf(stderr, "sampling.%s must be a mapping\n", modName); return 1; }
         rfd4p::ModalityCfg& m = sampler.m[dm];
-        auto str = [&](const Json* o, const char* k, std::string& into) {
-          if (const Json* v = o ? o->get(k) : nullptr; v && v->isString()) into = v->s;
+        auto str = [&](const Json* o, const char* k, std::string& into) -> bool {
+          const Json* v = o ? o->get(k) : nullptr;
+          if (!v || Json::absent(v)) return true;
+          if (!v->isString()) { fprintf(stderr, "sampling.%s.%s must be a string\n", modName, k); return false; }
+          into = v->s;
+          return true;
         };
-        auto num = [&](const Json* o, const char* k, double& into) {
-          if (const Json* v = o ? o->get(k) : nullptr; v && v->isNumber()) into = v->n;
+        auto num = [&](const Json* o, const char* k, double& into) -> bool {
+          const Json* v = o ? o->get(k) : nullptr;
+          if (!v || Json::absent(v)) return true;
+          if (!v->isNumber() || !std::isfinite(v->n)) { fprintf(stderr, "sampling.%s.%s must be a finite number\n", modName, k); return false; }
+          into = v->n;
+          return true;
         };
         const Json* sc = mj->get("schedule");
-        str(sc, "mode", m.schedule.mode);
-        num(sc, "p", m.schedule.p);
+        if (sc && !Json::absent(sc) && !sc->isObject()) {
+          fprintf(stderr, "sampling.%s.schedule must be a mapping\n", modName);
+          return 1;
+        }
+        if (!str(sc, "mode", m.schedule.mode) || !num(sc, "p", m.schedule.p)) return 1;
         double tail = m.schedule.tailSteps, mult = m.schedule.tailMult;
-        num(sc, "tail_steps", tail);
-        num(sc, "tail_step_multiplier", mult);
+        if (!num(sc, "tail_steps", tail) || !num(sc, "tail_step_multiplier", mult)) return 1;
         if (!std::isfinite(tail) || !std::isfinite(mult) ||
             tail != std::floor(tail) || mult != std::floor(mult) ||
             tail < 0.0 || mult < 0.0 || tail > 1e6 || mult > 1e6) {
@@ -3026,9 +3079,16 @@ int run(int argc, char** argv) try {
         m.schedule.tailSteps = (int)tail;
         m.schedule.tailMult = (int)mult;
         const Json* gt = mj->get("gt");
-        str(gt, "mode", m.gt.mode);
-        num(gt, "p", m.gt.p);
-        if (const Json* cv = gt ? gt->get("clamp_val") : nullptr; cv && cv->isNumber()) {
+        if (gt && !Json::absent(gt) && !gt->isObject()) {
+          fprintf(stderr, "sampling.%s.gt must be a mapping\n", modName);
+          return 1;
+        }
+        if (!str(gt, "mode", m.gt.mode) || !num(gt, "p", m.gt.p)) return 1;
+        if (const Json* cv = gt ? gt->get("clamp_val") : nullptr; cv && !Json::absent(cv)) {
+          if (!cv->isNumber() || !std::isfinite(cv->n)) {
+            fprintf(stderr, "sampling.%s.clamp_val must be a finite number or null\n", modName);
+            return 1;
+          }
           m.gt.clamp = true;
           m.gt.clampVal = cv->n;
         } else if (cv && cv->kind == Json::Null) {
@@ -3036,13 +3096,21 @@ int run(int argc, char** argv) try {
         }
         const Json* st = mj->get("simulation_step_params");
         if (!st) st = mj->get("step");
-        str(st, "sampling_mode", m.step.mode);
-        num(st, "sc_scale_noise", m.step.scScaleNoise);
-        num(st, "t_lim_ode", m.step.tLimOde);
-        num(st, "t_lim_ode_below", m.step.tLimOdeBelow);
-        num(st, "tsr_k", m.step.tsrK);
-        num(st, "tsr_sigma", m.step.tsrSigma);
+        if (st && !Json::absent(st) && !st->isObject()) {
+          fprintf(stderr, "sampling.%s.simulation_step_params must be a mapping\n", modName);
+          return 1;
+        }
+        if (!str(st, "sampling_mode", m.step.mode) ||
+            !num(st, "sc_scale_noise", m.step.scScaleNoise) ||
+            !num(st, "t_lim_ode", m.step.tLimOde) ||
+            !num(st, "t_lim_ode_below", m.step.tLimOdeBelow) ||
+            !num(st, "tsr_k", m.step.tsrK) ||
+            !num(st, "tsr_sigma", m.step.tsrSigma)) return 1;
         if (const Json* c = st ? st->get("center_every_step") : nullptr; c && !Json::absent(c)) {
+          if (c->kind != Json::Bool && !c->isNumber()) {
+            fprintf(stderr, "sampling.%s.center_every_step must be a boolean\n", modName);
+            return 1;
+          }
           m.step.center = c->kind == Json::Bool ? c->b : c->n != 0;
         }
       }
