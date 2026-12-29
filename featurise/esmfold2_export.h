@@ -168,7 +168,7 @@ inline void widenU8ToI32Avx2(const uint8_t* __restrict__ src, int* __restrict__ 
       dst[k] = (int)src[k];
       ++k;
     }
-    for (; k + 16 <= len; k += 16) {
+    for (; len - k >= 16; k += 16) {
       const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + k));
       _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + k), _mm256_cvtepu8_epi32(bytes));
       _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + k + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8)));
@@ -176,7 +176,7 @@ inline void widenU8ToI32Avx2(const uint8_t* __restrict__ src, int* __restrict__ 
     for (; k < len; ++k) dst[k] = (int)src[k];
     return;
   }
-  for (; k + 16 <= len; k += 16) {
+  for (; len - k >= 16; k += 16) {
     const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + k));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), _mm256_cvtepu8_epi32(bytes));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(bytes, 8)));
@@ -564,7 +564,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       detail::RawByteBuf codes;
       std::vector<size_t> offsets;        // row r codes span [offsets[r], offsets[r + 1])
       std::vector<DelCell> sparseDels;    // non-zero deletions only, ordered by (row, ascending col)
-      std::vector<uint32_t> rowDelStart;  // row r sparseDels span [rowDelStart[r], rowDelStart[r + 1])
+      std::vector<size_t> rowDelStart;  // row r sparseDels span [rowDelStart[r], rowDelStart[r + 1])
       size_t numRows() const noexcept { return offsets.empty() ? 0 : offsets.size() - 1; }
       size_t rowSize(size_t r) const noexcept { return offsets[r + 1] - offsets[r]; }
     };
@@ -578,7 +578,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       size_t outAt = 0;
       size_t rowCodeStart = 0;
       bool started = false;
-      int ins = 0;
+      size_t ins = 0;
       for (size_t pos = 0; pos <= n;) {
         const void* nl = pos < n ? std::memchr(data + pos, '\n', n - pos) : nullptr;
         size_t end = nl ? (size_t)((const char*)nl - data) : n;
@@ -586,7 +586,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
         if (pos < end && data[pos] == '>') {
           if (started) {
             m.offsets.push_back(outAt);
-            m.rowDelStart.push_back((uint32_t)m.sparseDels.size());
+            m.rowDelStart.push_back(m.sparseDels.size());
           } else {
             m.offsets.push_back(0);
             m.rowDelStart.push_back(0);
@@ -633,7 +633,9 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
               if (cls == 0) { sawSpecial = true; continue; }
               if (cls == 1) { ++ins; sawSpecial = true; continue; }
               if (ins != 0) {
-                m.sparseDels.push_back({(uint32_t)(outAt - rowCodeStart), ins});
+                if (ins > INT32_MAX || outAt - rowCodeStart > INT32_MAX)
+                  throw std::runtime_error("ESMFold2 MSA insertion or column exceeds int32 range");
+                m.sparseDels.push_back({(uint32_t)(outAt - rowCodeStart), (int32_t)ins});
                 ins = 0;
               }
               outBase[outAt++] = (uint8_t)(cls - 2);
@@ -645,7 +647,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       }
       if (started) {
         m.offsets.push_back(outAt);
-        m.rowDelStart.push_back((uint32_t)m.sparseDels.size());
+        m.rowDelStart.push_back(m.sparseDels.size());
       }
       m.codes.sz = outAt;
       return m;
@@ -707,7 +709,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       out.offsets[0] = 0;
       out.rowDelStart[0] = 0;
       size_t codeBase = 0, rowBase = 0;
-      uint32_t delBase = 0;
+      size_t delBase = 0;
       for (const auto& pt : parts) {
         const size_t nr = pt.numRows();
         if (nr == 0) continue;
@@ -721,7 +723,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
         if (nd > 0) std::memcpy(out.sparseDels.data() + delBase, pt.sparseDels.data(), nd * sizeof(DelCell));
         codeBase += nc;
         rowBase += nr;
-        delBase += (uint32_t)nd;
+        delBase += nd;
       }
       out.codes.sz = totalCodes;
       return out;
@@ -856,8 +858,8 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
                   for (size_t r = startRow + 1; r < u.offsets.size(); ++r)
                     m.offsets.push_back(baseOff + (u.offsets[r] - srcStart));
 
-                  const uint32_t delBase = (uint32_t)m.sparseDels.size();
-                  const uint32_t uDelStart = u.rowDelStart[startRow];
+                  const size_t delBase = m.sparseDels.size();
+                  const size_t uDelStart = u.rowDelStart[startRow];
                   m.sparseDels.insert(m.sparseDels.end(),
                                       u.sparseDels.begin() + (std::ptrdiff_t)uDelStart,
                                       u.sparseDels.end());
@@ -886,6 +888,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
           validatedLen.push_back(SIZE_MAX);
         }
         const Msa& m = uniqueMsas[msaIdx];
+        if (chainSeqs[c].size() > INT32_MAX) throw std::runtime_error("ESMFold2 MSA width exceeds int32 range");
         query.resize(chainSeqs[c].size());
         for (size_t k = 0; k < chainSeqs[c].size(); ++k) query[k] = AA_CODE[(unsigned char)chainSeqs[c][k]];
         if (m.numRows() == 0 || m.rowSize(0) != query.size() ||
@@ -923,7 +926,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       const int firstOf = firstOfAsym[asymId[t]];
       // (by sequence position, not residue_index, which a modelResidueNumbering may space out)
       const int col = std::min(b.residueOfToken[t] - b.residueOfToken[firstOf], width - 1);
-      const int nRows = std::min(depth, (int)m.numRows());
+      const int nRows = (int)std::min<size_t>(depth, m.numRows());
       tokMsa[t] = {idx, col, width, nRows};
       if (col >= 0 && col < width) msaUsed[idx] = 1;
     }
@@ -939,7 +942,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       if (!msaUsed[u]) continue;
       const Msa& m = uniqueMsas[u];
       const int W = (int)m.rowSize(0);
-      const int nRows = std::min(depth, (int)m.numRows());
+      const int nRows = (int)std::min<size_t>(depth, m.numRows());
       uProf[u].assign((size_t)W * 33, 0u);
       uDelMean[u].assign((size_t)W, 0.0f);
       if (nRows < depth) {
@@ -954,9 +957,9 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       auto runTiles = [&](size_t tLo, size_t tHi, size_t) {
         for (size_t ti = tLo; ti < tHi; ++ti) {
           const int c0 = (int)(ti * TILE);
-          const int c1 = std::min(W, c0 + TILE);
+          const int c1 = c0 + std::min(W - c0, TILE);
           int r = 0;
-          for (; r + 4 <= nRows; r += 4) {
+          for (; nRows - r >= 4; r += 4) {
             const uint8_t* r0 = codes + (size_t)r * (size_t)W;
             const uint8_t* r1 = r0 + (size_t)W;
             const uint8_t* r2 = r1 + (size_t)W;
@@ -982,9 +985,9 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
       else
         runTiles(0, nTiles, 0);
 
-      const uint32_t nnz = m.rowDelStart[(size_t)nRows];
+      const size_t nnz = m.rowDelStart[(size_t)nRows];
       const DelCell* sp = m.sparseDels.data();
-      for (uint32_t di = 0; di < nnz; ++di) {
+      for (size_t di = 0; di < nnz; ++di) {
         const uint32_t col = sp[di].col;
         const int d = sp[di].count;
         const double term = (d > 0 && d < 256) ? delTerm[d] : (M_PI / 2) * jsmath::atan((double)(float)d / 3) / depth;
@@ -993,7 +996,7 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     }
 
     std::vector<float> stepVal((size_t)depth + 1, 0.0f);
-    for (int k = 1; k <= depth; ++k) stepVal[k] = (float)((double)stepVal[k - 1] + 1.0 / depth);
+    for (size_t k = 1; k < stepVal.size(); ++k) stepVal[k] = (float)((double)stepVal[k - 1] + 1.0 / depth);
     RawWords profileRaw = RawWords::zeroed((size_t)T * 33);
     RawWords delMeanRaw = RawWords::zeroed((size_t)T);
     float* profilePtr = profileRaw.asFloat();
@@ -1076,20 +1079,20 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
             int* dstC = rowDst + sp.tStart;
             ef2_detail::widenU8ToI32(srcC, dstC, sp.len, useAvx2, useStream);
 
-            const uint32_t d0 = sp.msa->rowDelStart[ru];
-            const uint32_t d1 = sp.msa->rowDelStart[ru + 1];
+            const size_t d0 = sp.msa->rowDelStart[ru];
+            const size_t d1 = sp.msa->rowDelStart[ru + 1];
             if (d0 < d1) {
               float* dstD = delDst + sp.tStart;
               const DelCell* dc = sp.msa->sparseDels.data();
               if (sp.colStart == 0 && sp.len == sp.width) {
-                for (uint32_t di = d0; di < d1; ++di)
+                for (size_t di = d0; di < d1; ++di)
                   dstD[dc[di].col] = (float)dc[di].count;
               } else {
                 const uint32_t cLo = (uint32_t)sp.colStart;
                 const uint32_t cHi = cLo + (uint32_t)sp.len;
-                uint32_t di = d0;
+                size_t di = d0;
                 if (d1 - d0 > 16) {
-                  di = (uint32_t)(std::lower_bound(dc + d0, dc + d1, cLo,
+                  di = (size_t)(std::lower_bound(dc + d0, dc + d1, cLo,
                                     [](const DelCell& e, uint32_t v) { return e.col < v; }) - dc);
                 }
                 for (; di < d1; ++di) {
