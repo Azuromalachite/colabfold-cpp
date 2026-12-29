@@ -2,6 +2,9 @@
 // featuriser reads them (FamilyFlags, derived by dialect.h from dialects.inc - the one table - and variants.h).
 #pragma once
 #include <cctype>
+#include <climits>
+#include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <stdexcept>
 #include <map>
