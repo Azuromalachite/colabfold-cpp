@@ -15,6 +15,15 @@
 #  define LF_SIMD_X86_AVX2_CAPABLE 0
 #endif
 
+#undef LF_SIMD_X86_AVX512F_CAPABLE
+#if !LF_SIMD_X86_AVX2_CAPABLE || defined(__CUDACC__) || !defined(__x86_64__)
+#  define LF_SIMD_X86_AVX512F_CAPABLE 0
+#elif (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 7) || (defined(__clang__) && __clang_major__ >= 10)
+#  define LF_SIMD_X86_AVX512F_CAPABLE 1
+#else
+#  define LF_SIMD_X86_AVX512F_CAPABLE 0
+#endif
+
 namespace lf {
 namespace detail {
 
@@ -28,6 +37,15 @@ inline bool hasAvx2() noexcept {
 // No SIMD wrappers are enabled here. Keep the false stub local so an nvcc
 // object cannot supply a different definition of the host predicate.
 static constexpr bool hasAvx2() noexcept { return false; }
+#endif
+
+#if LF_SIMD_X86_AVX512F_CAPABLE
+// True iff the runtime CPU supports pure AVX-512F (no DQ/BW/VL assumed).
+inline bool hasAvx512F() noexcept {
+  return __builtin_cpu_supports("avx512f") != 0;
+}
+#else
+static constexpr bool hasAvx512F() noexcept { return false; }
 #endif
 
 // For each 8-bit bitmask m, lane k holds the 0-based index of the k-th set bit in m,
