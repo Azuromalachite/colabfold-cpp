@@ -22,7 +22,12 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 #include "af3_export.h"
@@ -421,6 +426,25 @@ void runUnitTests(const fs::path& work) {
   expectThrowsContaining([] {
     (void)lf::exportAf3(lf::Args({"--no-weights", "--family=alphafold3", "--sequence=ACDE", "--physical-guidance"}));
   }, "af3 physical-guidance refused", "has no inference-time guidance");
+
+  // 5. pairwiseGuidance modCache pointer stability: same code ("SEP") with two distinct atom/bond graphs
+  //    (internal SEP without OXT + C-terminal SEP retaining OXT) in one chain under --physical-guidance.
+  {
+    const std::string sepJob =
+        "{\"name\":\"sep_term\",\"dialect\":\"alphafold3\",\"version\":1,\"modelSeeds\":[1],"
+        "\"userCCD\":" + jsonEscape(userCcdDefs()) + ","
+        "\"sequences\":[{\"protein\":{\"id\":\"A\",\"sequence\":\"ASAS\","
+        "\"modifications\":[{\"ptmType\":\"SEP\",\"ptmPosition\":2},{\"ptmType\":\"SEP\",\"ptmPosition\":4}]}}]}";
+    const std::string sp = (work / "sep_term.json").string();
+    std::ofstream(sp, std::ios::binary) << sepJob;
+    lf::Af3Export r1, r2;
+    {
+      lf::Args args({"--no-weights", "--family=protenix2", "--physical-guidance", "--job=" + sp});
+      r1 = lf::exportAf3(args);
+      r2 = lf::exportAf3(args);
+    }
+    check(sha256Export(r1) == sha256Export(r2), "internal+C-terminal SEP guidance determinism");
+  }
 }
 
 struct SuiteCase {
@@ -550,18 +574,43 @@ struct QuietStdout {
   explicit QuietStdout(bool active) {
     if (!active) return;
     std::fflush(stdout);
+#ifdef _WIN32
+    saved = ::_dup(1);
+    FILE* nullF = std::fopen("NUL", "wb");
+    if (nullF) {
+      ::_dup2(::_fileno(nullF), 1);
+      std::fclose(nullF);
+    }
+#else
     saved = ::dup(STDOUT_FILENO);
     FILE* nullF = std::fopen("/dev/null", "wb");
     if (nullF) {
       ::dup2(::fileno(nullF), STDOUT_FILENO);
       std::fclose(nullF);
     }
+#endif
   }
   ~QuietStdout() {
     if (saved >= 0) {
       std::fflush(stdout);
+#ifdef _WIN32
+      ::_dup2(saved, 1);
+      ::_close(saved);
+#else
       ::dup2(saved, STDOUT_FILENO);
       ::close(saved);
+#endif
+    }
+  }
+};
+
+struct TempDirGuard {
+  fs::path dir;
+  bool active = false;
+  ~TempDirGuard() {
+    if (active && !dir.empty()) {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
     }
   }
 };
@@ -583,11 +632,17 @@ int main(int argc, char** argv) {
     else if (a.rfind("--warmup=", 0) == 0) warmup = std::max(0, std::atoi(a.c_str() + 9));
   }
 
+#ifdef _WIN32
+  const auto pidVal = ::_getpid();
+#else
+  const auto pidVal = ::getpid();
+#endif
   const fs::path work = workArg.empty()
-      ? (fs::temp_directory_path() / ("af3_export_pp_" + std::to_string(::getpid())))
+      ? (fs::temp_directory_path() / ("af3_export_pp_" + std::to_string(pidVal)))
       : fs::path(workArg);
   std::error_code ec;
   fs::create_directories(work, ec);
+  TempDirGuard workGuard{work, workArg.empty() && !benchMode && !hashesMode};
 
   if (!benchMode && !hashesMode) {
     runUnitTests(work);
