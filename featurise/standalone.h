@@ -19,8 +19,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <climits>
+#include <cstring>
 #include <filesystem>
 #include <sstream>
 #include <cstdio>
@@ -30,6 +34,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -87,7 +92,10 @@ inline Args withPairing(const Args& args, const std::string& dir) {
 // loadChainNames). Always written - empty for a --sequence input - so a reused directory does not keep a job's ids.
 inline void writeChainIds(const std::string& dir, const std::vector<std::string>& ids) {
   std::string text;
-  for (auto& id : ids) text += id + "\n";
+  size_t total = 0;
+  for (const auto& id : ids) total += id.size() + 1;
+  text.reserve(total);
+  for (const auto& id : ids) { text += id; text += '\n'; }
   writeText(dir + "/chain_ids.txt", text);
 }
 
@@ -216,10 +224,22 @@ inline const std::set<std::string>& inputFlags() {
                                           "cyclic-chains", "max-template-date", "physicality", "physical-guidance", "prepared"};
   return s;
 }
+inline std::string_view flagNameView(std::string_view a) {
+  if (a.size() < 2 || a[0] != '-' || a[1] != '-') return {};
+  const size_t eq = a.find('=');
+  return a.substr(2, eq == std::string_view::npos ? std::string_view::npos : eq - 2);
+}
 inline std::string flagName(const std::string& a) {
-  if (a.compare(0, 2, "--") != 0) return "";
-  size_t eq = a.find('=');
-  return a.substr(2, eq == std::string::npos ? std::string::npos : eq - 2);
+  return std::string(flagNameView(a));
+}
+inline bool isInputFlag(std::string_view n) {
+  static constexpr std::string_view kSorted[] = {
+      "a3m", "ccd", "contacts", "contacts-top", "cyclic-chains", "job", "kinds", "ligands",
+      "max-extra", "max-msa", "max-template-date", "mfold", "mfold-ensemble", "mfold-out",
+      "mfold-weights", "modify", "msa-mask", "no-span-chains", "pair-by", "paired-a3m",
+      "physical-guidance", "physicality", "prepared", "search", "search-templates", "sequence",
+      "smiles", "template", "template-pad", "template-search-chains"};
+  return std::binary_search(std::begin(kSorted), std::end(kSorted), n);
 }
 
 // the process's own settings, read from the command once at startup (no environment): --msa-server=<url> (the MMseqs2
@@ -229,10 +249,13 @@ inline const std::set<std::string>& processFlags() {
   static const std::set<std::string> s = {"msa-server", "ccd-dir", "accept-model-terms"};
   return s;
 }
+inline bool isProcessFlag(std::string_view n) {
+  return n == "msa-server" || n == "ccd-dir" || n == "accept-model-terms";
+}
 inline void applyProcessFlags(const Args& args) {
   for (auto& a : args.list) {
-    const std::string n = flagName(a);
-    if (!processFlags().count(n)) continue;
+    const std::string_view n = flagNameView(a);
+    if (!isProcessFlag(n)) continue;
     const size_t eq = a.find('=');
     if (eq == std::string::npos) throw std::runtime_error(a + " takes a value: " + a + "=<...>");
     const std::string v = a.substr(eq + 1);
@@ -265,17 +288,54 @@ inline const std::set<std::string>& featuriserFlags(const std::string& port) {
                    "physicality", "propagate-from", "propagation-steps", "sequence", "steering"}}};
   return s.at(port);
 }
+inline bool isFeaturiserFlag(const std::string& port, std::string_view n) {
+  if (port == "af3") {
+    static constexpr std::string_view kSorted[] = {
+        "a3m", "affinity", "affinity-binder", "affinity-coords", "annotated-topology",
+        "atomize", "ccd", "contacts", "contacts-top", "cyclic-chains", "family", "job",
+        "kinds", "ligands", "max-msa", "mfold", "mfold-ensemble", "mfold-out",
+        "mfold-weights", "modify", "no-span-chains", "no-weights", "pair-by",
+        "paired-a3m",
+#if LF_PHYS_GUIDE
+        "physical-guidance",
+#endif
+        "search", "search-templates", "searched", "seed", "sequence", "smiles",
+        "template", "template-search-chains", "template-slots", "wide-tokens"};
+    return std::binary_search(std::begin(kSorted), std::end(kSorted), n);
+  }
+  if (port == "af2") {
+    static constexpr std::string_view kSorted[] = {
+        "a3m", "annotated-topology", "defaults", "job", "max-extra", "max-msa", "msa-mask",
+        "pair-by", "paired-a3m", "recycles", "search", "seed", "sequence", "template",
+        "template-pad", "template-search-chains", "use-dropout", "weights"};
+    return std::binary_search(std::begin(kSorted), std::end(kSorted), n);
+  }
+  if (port == "ef2") {
+    static constexpr std::string_view kSorted[] = {
+        "a3m", "annotated-topology", "ccd", "job", "kinds", "ligands", "max-msa", "modify",
+        "sequence", "smiles", "weights"};
+    return std::binary_search(std::begin(kSorted), std::end(kSorted), n);
+  }
+  if (port == "bioemu2") {
+    static constexpr std::string_view kSorted[] = {
+        "a3m", "annotated-topology", "ccd", "contacts", "job", "lag-ns", "max-msa", "mode",
+        "pair-by", "paired-a3m", "physicality", "propagate-from", "propagation-steps", "sequence",
+        "steering"};
+    return std::binary_search(std::begin(kSorted), std::end(kSorted), n);
+  }
+  return featuriserFlags(port).count(std::string(n)) != 0;  // throws std::out_of_range as s.at(port)
+}
 // a name the program does not know is refused: --a3ms=<file> featurised with no alignment, and exited 0. 🔴 ONLY A FEATURISER
 // PROGRAM'S OWN main CALLS THIS: a port hands featuriseAf3Into and its siblings the whole command, --steps and all.
 // (no output directory: the program prints its usage instead)
 inline void refuseUnknownFlags(const Args& args, const std::string& port) {
   if (args.positional.empty()) return;
   for (auto& a : args.list) {
-    const std::string n = flagName(a);
+    const std::string_view n = flagNameView(a);
     if (port == "af3" && n == "physical-guidance" && a != "--physical-guidance")
       throw std::runtime_error("--physical-guidance takes no value");
-    if (a.compare(0, 2, "--") != 0 || processFlags().count(n) || featuriserFlags(port).count(n)) continue;
-    throw std::runtime_error("unknown flag --" + n + ": " + port + "-featurise does not take this flag");
+    if (a.compare(0, 2, "--") != 0 || isProcessFlag(n) || isFeaturiserFlag(port, n)) continue;
+    throw std::runtime_error("unknown flag --" + std::string(n) + ": " + port + "-featurise does not take this flag");
   }
 }
 
@@ -310,10 +370,11 @@ struct Run {
   // ones the caller names)
   std::vector<std::string> foldFlags(const std::set<std::string>& alsoInput = {}) const {
     std::vector<std::string> f;
+    f.reserve(list.size());
     for (auto& a : list) {
-      std::string n = flagName(a);
+      const std::string_view n = flagNameView(a);
       if (n == "model" || n == "weights-dir" || n == "weights" || n == "esmc-weights" || n == "esm-weights" ||   // (weightsFor)
-          processFlags().count(n) || (inputFlags().count(n) && !alsoInput.count(n))) continue;
+          isProcessFlag(n) || (isInputFlag(n) && (alsoInput.empty() || !alsoInput.count(std::string(n))))) continue;
       f.push_back(a);
     }
     return f;
@@ -432,20 +493,61 @@ inline int featuriseAndFold(Run& run, const std::function<void(const std::string
 inline std::string af2WarmShape(const Args& args) {
   std::string seq = args.option("sequence"), a3m = args.option("a3m");
   std::string residues;
+  residues.reserve(seq.size());
   for (char c : seq) if (c != ':') residues += c;
   int depth = 1;
   if (!a3m.empty()) {
-    std::string text = readFile(a3m.substr(0, a3m.find(',')));
+    const std::string path = a3m.substr(0, a3m.find(','));
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot read " + path);
+    struct FileGuard {
+      FILE* fp;
+      ~FileGuard() { if (fp) std::fclose(fp); }
+    } guard{f};
     depth = 0;
-    std::string first;
-    for (size_t at = 0; at < text.size();) {
-      size_t end = text.find('\n', at); if (end == std::string::npos) end = text.size();
-      std::string line = text.substr(at, end - at);
-      if (!line.empty() && line[0] == '>') ++depth;
-      else if (depth == 1 && residues.empty()) for (char c : line) if (c >= 'A' && c <= 'Z') first += c;
-      at = end + 1;
+    struct stat st;
+    const bool isDir = (fstat(fileno(f), &st) == 0) && S_ISDIR(st.st_mode);
+    if (!isDir) {
+      const bool collectFirst = residues.empty();
+      std::string first;
+      std::array<char, 65536> buf;
+      bool atLineStart = true, inHeader = false;
+      for (;;) {
+        const size_t got = std::fread(buf.data(), 1, buf.size(), f);
+        if (got == 0) {
+          if (std::ferror(f)) {
+            if (errno == EINTR) { std::clearerr(f); continue; }
+            throw std::runtime_error("cannot read " + path);
+          }
+          break;
+        }
+        const char* p = buf.data();
+        const char* end = p + got;
+        while (p < end) {
+          if (atLineStart) {
+            atLineStart = false;
+            const char ch = *p++;
+            if (ch == '\n') { atLineStart = true; continue; }
+            if (ch == '>') { ++depth; inHeader = true; continue; }
+            inHeader = false;
+            if (collectFirst && depth == 1 && ch >= 'A' && ch <= 'Z') first.push_back(ch);
+            continue;
+          }
+          if (collectFirst && depth == 1 && !inHeader) {
+            const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+            const char* segEnd = nl ? nl : end;
+            for (; p < segEnd; ++p) if (*p >= 'A' && *p <= 'Z') first.push_back(*p);
+            if (nl) { p = nl + 1; atLineStart = true; }
+          } else {
+            const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+            if (!nl) break;
+            p = nl + 1;
+            atLineStart = true;
+          }
+        }
+      }
+      if (collectFirst) residues = std::move(first);
     }
-    if (residues.empty()) residues = first;
   }
   if (residues.empty()) return "";
   const size_t templates = af2TemplateSpecs(args).size();
@@ -458,14 +560,21 @@ inline std::string af2WarmShape(const Args& args) {
 
 // an ef2 warm-up shape: T,A - tokens = residues, atoms = their heavy atoms
 inline std::string ef2WarmShape(const Args& args) {
-  std::string seq = args.option("sequence");
-  static const std::string HEAVY = "A5R11N8D8C6Q9E9G4H10I8L8K9M8F11P7S6T7W14Y12V7";
+  static const auto kHeavy = [] {
+    const std::string heavy = "A5R11N8D8C6Q9E9G4H10I8L8K9M8F11P7S6T7W14Y12V7";
+    std::array<int, 256> t{};
+    for (int i = 0; i < 256; ++i) {
+      const size_t at = heavy.find(static_cast<char>(i));
+      t[i] = at == std::string::npos ? 8 : std::atoi(heavy.c_str() + at + 1);
+    }
+    return t;
+  }();
+  const std::string seq = args.option("sequence");
   int tokens = 0, atoms = 1;
-  for (char c : seq) {
+  for (unsigned char c : seq) {
     if (c == ':') continue;
     ++tokens;
-    size_t at = HEAVY.find(c);
-    atoms += at == std::string::npos ? 8 : atoi(HEAVY.c_str() + at + 1);
+    atoms += kHeavy[c];
   }
   return tokens ? std::to_string(tokens) + "," + std::to_string(atoms) : "";
 }
