@@ -2867,22 +2867,28 @@ int run(int argc, char** argv) try {
       }
       if (!chosen) chosen = &examples[0];
       spec = chosen->second;
-      // Upstream's four fields and no others, for a spec in upstream's shape: a typo'd one applies
-      // nothing (`build_annotated_atom_array_from_condition_spec`).
-      if (!flat) {
-        vector<string> unknown;
-        for (const auto& [k, v] : spec.o) {
-          if (k != "input" && k != "input_as_annotated_cif" && k != "contig" && k != "conditions") unknown.push_back(k);
-        }
-        std::sort(unknown.begin(), unknown.end());
-        if (!unknown.empty()) {
+      // Named examples (including merged global_args) use the four upstream
+      // fields. Flat jobs also accept the options and aliases read below.
+      std::set<string> fields{"conditions", "contig", "input", "input_as_annotated_cif"};
+      if (flat) {
+        fields.insert({"cifUrl", "inputCif", "input_cif", "inputAsAnnotatedCif", "specMode",
+                       "nsteps", "recycleSchedule", "recycle_schedule", "sampling",
+                       "partialTrajectoryFractionSteps", "partial_trajectory_fraction_steps",
+                       "partialTBackbone", "partial_t_backbone", "partialTLatent", "partial_t_latent",
+                       "couplePartialT", "couple_partial_t", "inverseFolding", "inverse_folding",
+                       "inverseFoldingMethod", "inverse_folding_method", "metricsTags", "metrics_tags"});
+      }
+      std::set<string> unknown;
+      for (const auto& entry : spec.o) if (!fields.count(entry.first)) unknown.insert(entry.first);
+      if (!unknown.empty()) {
+        auto namesOf = [](const std::set<string>& keys) {
           string list;
-          for (const string& u : unknown) list += (list.empty() ? "\"" : ", \"") + u + "\"";
-          fprintf(stderr, "%s: unrecognized condition_spec field(s) [%s]. Recognized fields: "
-                          "[\"conditions\", \"contig\", \"input\", \"input_as_annotated_cif\"].\n",
-                  chosen->first.c_str(), list.c_str());
-          return 1;
-        }
+          for (const auto& key : keys) list += (list.empty() ? "\"" : ", \"") + key + "\"";
+          return list;
+        };
+        fprintf(stderr, "%s: unrecognized condition_spec field(s) [%s]. Recognized fields: [%s].\n",
+                chosen->first.c_str(), namesOf(unknown).c_str(), namesOf(fields).c_str());
+        return 1;
       }
     }
     const Json* inputKey = nullptr;

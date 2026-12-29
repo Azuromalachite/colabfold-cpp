@@ -73,6 +73,16 @@ int main() {
   // Positive controls
   runSpec(R"({"contig":"10-10"})", true, "");
   runSpec(R"({"contig":"10-10","specMode":true,"sampling":{"guidance_w":1.0,"bb_ca":{"schedule":{"mode":"power","p":2.0},"gt":{"clamp_val":null},"step":{"center_every_step":false}}}})", true, "");
+  // Flat jobs accept local options and aliases. Named examples still
+  // accept only the four upstream fields after merging global_args.
+  runSpec(R"({"contig":"10-10","nsteps":5,"recycle_schedule":1,"couplePartialT":false})", true, "");
+  runSpec(R"({"global_args":{"contig":"10-10"},"one":{}})", true, "");
+  runSpec(R"({"one":{"contig":"10-10","nsteps":5}})", false, R"(unrecognized condition_spec field(s) ["nsteps"])");
+  runSpec(R"({"contig":"10-10","extra":1})", false, R"(unrecognized condition_spec field(s) ["extra"])");
+  runSpec("contig: 10-10\nzz: 1\naa: 2\n", false, R"(unrecognized condition_spec field(s) ["aa", "zz"])");
+  for (const char* spec : {R"({"contig":"A1-68,"})", R"({"contig":"A1-68,/0,"})",
+                           R"({"contig":",10-10"})", R"({"contig":"10-10,  ,5-5"})", R"({"contig":"10-10,  "})"})
+    runSpec(spec, false, "Empty contig token");
   // Wrong-type refusals
   runSpec(R"({"contig":123})", false, "contig must be a string");
   runSpec(R"({"input":123})", false, "input must be a string or a list of strings");

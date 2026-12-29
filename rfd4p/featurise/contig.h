@@ -139,7 +139,6 @@ inline vector<Token> parseContig(const string& contig) {
     at = comma == string::npos ? contig.size() + 1 : comma + 1;
     while (!tok.empty() && isspace((unsigned char)tok.front())) tok.erase(tok.begin());
     while (!tok.empty() && isspace((unsigned char)tok.back())) tok.pop_back();
-    if (tok.empty()) continue;
     out.push_back(parseToken(tok));
   }
   return out;
