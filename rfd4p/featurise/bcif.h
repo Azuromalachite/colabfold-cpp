@@ -269,7 +269,13 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
       v.num = std::move(out);
     } else if (kind == "Delta") {
       double acc = num("origin");
-      for (double& x : v.num) { acc += x; x = acc; }
+      if (!std::isfinite(acc)) throw std::runtime_error("BinaryCIF: non-finite Delta origin");
+      for (double& x : v.num) {
+        if (!std::isfinite(x)) throw std::runtime_error("BinaryCIF: non-finite Delta step");
+        acc += x;
+        if (!std::isfinite(acc)) throw std::runtime_error("BinaryCIF: Delta accumulation overflow");
+        x = acc;
+      }
     } else if (kind == "IntegerPacking") {
       const bool unsign = req(e, "isUnsigned", Msg::Bool).b;
       const double rawBc = num("byteCount");

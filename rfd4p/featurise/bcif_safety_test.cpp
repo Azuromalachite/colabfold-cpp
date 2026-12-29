@@ -238,6 +238,24 @@ int main() {
     }
   }
 
+  // Delta with non-finite origin (NaN / +/-Inf) must throw rather than emitting NaN/Inf across all rows.
+  for (double badOrigin : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity()}) {
+    expectThrows([&] {
+      Msg data; data.k = Msg::Bin; data.s = std::string(1, '\x01');
+      Msg enc; enc.k = Msg::Arr;
+      Msg dl; dl.k = Msg::Map;
+      { Msg k; k.k = Msg::Str; k.s = "Delta"; dl.m.push_back({"kind", k}); }
+      { Msg o; o.k = Msg::Float; o.f = badOrigin; dl.m.push_back({"origin", o}); }
+      Msg ba; ba.k = Msg::Map;
+      { Msg k; k.k = Msg::Str; k.s = "ByteArray"; ba.m.push_back({"kind", k}); }
+      { Msg t; t.k = Msg::Int; t.i = 4; ba.m.push_back({"type", t}); }
+      enc.a.push_back(dl);
+      enc.a.push_back(ba);
+      (void)decode(data, enc);
+    });
+  }
+
   std::cout << "bcif safety, UB, and canonicalization tests passed\n";
   return 0;
 }
