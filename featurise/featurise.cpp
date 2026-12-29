@@ -41,7 +41,7 @@ static int inputMain(int argc, char** argv, bool publish) {
     const auto source = args.option("input"), out = args.option("out");
     if (source.empty() || out.empty()) throw std::runtime_error("--input=<path> and --out=<path> are required");
     if (publish) {
-      if (args.has("all"))
+      if (lf::flagOnly(args, "all"))
         lf::input::finalizeAll(source, out, args.option("family", "alphafold3"), args.option("physicality", "high_quality"));
       else
         lf::input::finalize(source, out, args.option("family", "alphafold3"), args.option("physicality", "high_quality"));

@@ -673,5 +673,15 @@ _condition_InternalCoordinate_1_atom.val2
                 bad_job['sequences'][0]['protein']['unpairedMsaPath'] = bad_path
                 self.prepare(bad_job, flags=['--sandbox-paths'], error=expected_err)
 
+        # --sandbox-paths reads only its presence, so a value must be refused rather than dropped: written
+        # --sandbox-paths=true it was read as absent, and the job it was meant to confine was prepared
+        # without the confinement, exit 0. Either spelling is refused, naming the form that works.
+        for valued in ['--sandbox-paths=true', '--sandbox-paths=false']:
+            with self.subTest(valued=valued):
+                confined = request()
+                confined['sequences'][0]['protein'].pop('unpairedMsa')
+                confined['sequences'][0]['protein']['unpairedMsaPath'] = '/etc/passwd'
+                self.prepare(confined, flags=[valued], error='--sandbox-paths takes no value')
+
 
 if __name__=='__main__': unittest.main(verbosity=2)

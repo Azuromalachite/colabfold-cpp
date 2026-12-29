@@ -1006,7 +1006,7 @@ inline Prepared prepare(const fs::path& source, const Args& args) {
     int v = integer(s, "model seed", 0);
     if (!seenSeeds.insert(v).second) throw std::runtime_error("Duplicate model seed: " + std::to_string(v));
   }
-  const bool sandboxPaths = args.has("sandbox-paths");
+  const bool sandboxPaths = flagOnly(args, "sandbox-paths");
   resolveJson(job, source, family, !result.source.empty(), args.option("max-template-date"), sandboxPaths);
   expandCrosslinks(job);
   // A public prepared_input.cif can live elsewhere than its source. Resolve
