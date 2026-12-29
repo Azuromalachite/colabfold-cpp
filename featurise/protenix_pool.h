@@ -62,7 +62,7 @@
 #endif
 #if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && LF_PROTENIX_LITTLE_ENDIAN && !defined(LF_PROTENIX_ARM_NEON)
 #define LF_PROTENIX_ARM_NEON 1
-#elif !defined(LF_PROTENIX_ARM_NEON) || !defined(__ARM_NEON) || !(defined(__GNUC__) || defined(__clang__)) || defined(__CUDACC__) || !LF_PROTENIX_LITTLE_ENDIAN
+#elif !defined(LF_PROTENIX_ARM_NEON) || !defined(__ARM_NEON) || !(defined(__aarch64__) || defined(_M_ARM64)) || !(defined(__GNUC__) || defined(__clang__)) || defined(__CUDACC__) || !LF_PROTENIX_LITTLE_ENDIAN
 #undef LF_PROTENIX_ARM_NEON
 #define LF_PROTENIX_ARM_NEON 0
 #endif
@@ -173,7 +173,7 @@ inline const std::array<int8_t, 256>& pxFusedDnaLut() {
   return t;
 }
 inline int pxCtz32(uint32_t m) noexcept {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
   unsigned long idx = 0;
   _BitScanForward(&idx, m);
   return (int)idx;
@@ -181,34 +181,45 @@ inline int pxCtz32(uint32_t m) noexcept {
   return __builtin_ctz(m);
 #endif
 }
+#if LF_PROTENIX_X86_AVX512 || LF_PROTENIX_ARM_NEON
 inline int pxCtz64(uint64_t m) noexcept {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
   unsigned long idx = 0;
   _BitScanForward64(&idx, m);
   return (int)idx;
+#elif defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx = 0;
+  if (_BitScanForward(&idx, (uint32_t)m)) return (int)idx;
+  _BitScanForward(&idx, (uint32_t)(m >> 32));
+  return (int)idx + 32;
 #else
   return __builtin_ctzll(m);
 #endif
 }
+#endif
 inline int pxPopcnt32(uint32_t m) noexcept {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
   return (int)__popcnt(m);
 #else
   return __builtin_popcount(m);
 #endif
 }
+#if LF_PROTENIX_X86_AVX512 || LF_PROTENIX_ARM_NEON
 inline int pxPopcnt64(uint64_t m) noexcept {
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_ARM64))
   return (int)__popcnt64(m);
+#elif defined(_MSC_VER) && !defined(__clang__)
+  return (int)(__popcnt((uint32_t)m) + __popcnt((uint32_t)(m >> 32)));
 #else
   return __builtin_popcountll(m);
 #endif
 }
+#endif
 #if LF_PROTENIX_X86_AVX2
 inline bool pxHasAvx2() noexcept { return hasAvx2(); }
 #endif
 #if LF_PROTENIX_X86_AVX512
-inline bool pxHasAvx512() noexcept { return hasAvx512(); }
+inline bool pxHasAvx512() noexcept { return hasAvx512BwVlPopcnt(); }
 #endif
 #if LF_PROTENIX_ARM_NEON
 inline uint16_t pxNeonMovemask16(uint8x16_t mask) noexcept {
@@ -830,12 +841,40 @@ inline constexpr std::array<uint8_t, 256> makePxTrailIns8Lut() noexcept {
 alignas(64) inline constexpr std::array<uint64_t, 256> kPxDelDelta8 = makePxDelDelta8Lut();
 alignas(64) inline constexpr std::array<uint8_t, 256> kPxTrailIns8 = makePxTrailIns8Lut();
 
+#if LF_PROTENIX_X86_AVX2 || LF_PROTENIX_X86_AVX512
+__attribute__((target("ssse3"), always_inline))
+inline void pxEmitSlice8Sse(__m128i rawLo8, uint32_t m8, __m128i vMask31_128,
+                            int& col, int& ins, uint8_t* mRow, uint8_t* dRow,
+                            std::vector<std::pair<int, int>>* largeIns,
+                            uint64_t& ambigOr, uint64_t& delOr) {
+  const int cnt = (int)POPCNT8_LUT[m8];
+  if (__builtin_expect(cnt == 0, 0)) {
+    ins += 8;
+    return;
+  }
+  const __m128i cIdx = _mm_cvtsi64_si128((long long)COMPACT8_LUT[m8]);
+  const __m128i comp = _mm_shuffle_epi8(rawLo8, cIdx);
+  // Only the low 8 lanes of cIdx hold COMPACT8_LUT (upper 8 lanes are 0 and replicate rawLo8[0]).
+  ambigOr |= (uint64_t)_mm_cvtsi128_si64(comp);
+  _mm_storel_epi64(reinterpret_cast<__m128i*>(mRow + col), _mm_and_si128(comp, vMask31_128));
+  const uint64_t dw = kPxDelDelta8[m8];
+  const int d0 = (int)(dw & 0xFFu) + ins;
+  const uint64_t dStore = (dw & ~0xFFULL) | (uint64_t)(d0 < 127 ? d0 : 127);
+  std::memcpy(dRow + col, &dStore, 8);
+  if (__builtin_expect(d0 > 127, 0)) {
+    if (largeIns) largeIns->emplace_back(col, d0 - 127);
+  }
+  delOr |= dStore;
+  col += cnt;
+  ins = (int)kPxTrailIns8[m8];
+}
+#endif
 #if LF_PROTENIX_X86_AVX512
 __attribute__((target("avx512f,avx512bw,avx512vl")))
 inline void pxFeaturizeCompactAvx512(const char* p, size_t n, int cols, const uint8_t lut32[32],
                                      size_t& i, int& col, int& ins, uint8_t* mRow, uint8_t* dRow,
                                      std::vector<std::pair<int, int>>* largeIns,
-                                     bool& isAmbig, bool& hasDel) noexcept {
+                                     bool& isAmbig, bool& hasDel) {
   const __m128i lo16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lut32));
   const __m128i hi16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lut32 + 16));
   const __m512i vLutLo = _mm512_broadcast_i32x4(lo16);
@@ -850,28 +889,6 @@ inline void pxFeaturizeCompactAvx512(const char* p, size_t n, int cols, const ui
   const __m128i vMask31_128 = _mm_set1_epi8(31);
   uint64_t ambigOr = 0;
   uint64_t delOr = 0;
-  auto emitSlice8 = [&](__m128i rawLo8, uint32_t m8) {
-    const int cnt = (int)POPCNT8_LUT[m8];
-    if (__builtin_expect(cnt == 0, 0)) {
-      ins += 8;
-      return;
-    }
-    const __m128i cIdx = _mm_cvtsi64_si128((long long)COMPACT8_LUT[m8]);
-    const __m128i comp = _mm_shuffle_epi8(rawLo8, cIdx);
-    // Only the low 8 lanes of cIdx hold COMPACT8_LUT (upper 8 lanes are 0 and replicate rawLo8[0]).
-    ambigOr |= (uint64_t)_mm_cvtsi128_si64(comp);
-    _mm_storel_epi64(reinterpret_cast<__m128i*>(mRow + col), _mm_and_si128(comp, vMask31_128));
-    const uint64_t dw = kPxDelDelta8[m8];
-    const int d0 = (int)(dw & 0xFFu) + ins;
-    const uint64_t dStore = (dw & ~0xFFULL) | (uint64_t)(d0 < 127 ? d0 : 127);
-    std::memcpy(dRow + col, &dStore, 8);
-    if (__builtin_expect(d0 > 127, 0)) {
-      if (largeIns) largeIns->emplace_back(col, d0 - 127);
-    }
-    delOr |= dStore;
-    col += cnt;
-    ins = (int)kPxTrailIns8[m8];
-  };
   while (i + 64 <= n && col + 64 <= cols) {
     const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(p + i));
     const __m512i idx = _mm512_sub_epi8(v, vA);
@@ -889,14 +906,14 @@ inline void pxFeaturizeCompactAvx512(const char* p, size_t n, int cols, const ui
     const __m128i r1 = _mm512_extracti32x4_epi32(raw, 1);
     const __m128i r2 = _mm512_extracti32x4_epi32(raw, 2);
     const __m128i r3 = _mm512_extracti32x4_epi32(raw, 3);
-    emitSlice8(r0, (uint32_t)(cm & 0xFFu));
-    emitSlice8(_mm_srli_si128(r0, 8), (uint32_t)((cm >> 8) & 0xFFu));
-    emitSlice8(r1, (uint32_t)((cm >> 16) & 0xFFu));
-    emitSlice8(_mm_srli_si128(r1, 8), (uint32_t)((cm >> 24) & 0xFFu));
-    emitSlice8(r2, (uint32_t)((cm >> 32) & 0xFFu));
-    emitSlice8(_mm_srli_si128(r2, 8), (uint32_t)((cm >> 40) & 0xFFu));
-    emitSlice8(r3, (uint32_t)((cm >> 48) & 0xFFu));
-    emitSlice8(_mm_srli_si128(r3, 8), (uint32_t)((cm >> 56) & 0xFFu));
+    pxEmitSlice8Sse(r0, (uint32_t)(cm & 0xFFu), vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(_mm_srli_si128(r0, 8), (uint32_t)((cm >> 8) & 0xFFu), vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(r1, (uint32_t)((cm >> 16) & 0xFFu), vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(_mm_srli_si128(r1, 8), (uint32_t)((cm >> 24) & 0xFFu), vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(r2, (uint32_t)((cm >> 32) & 0xFFu), vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(_mm_srli_si128(r2, 8), (uint32_t)((cm >> 40) & 0xFFu), vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(r3, (uint32_t)((cm >> 48) & 0xFFu), vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(_mm_srli_si128(r3, 8), (uint32_t)((cm >> 56) & 0xFFu), vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
     i += 64;
   }
   if (ambigOr & 0x2020202020202020ULL) isAmbig = true;
@@ -923,7 +940,7 @@ __attribute__((target("avx2")))
 inline void pxFeaturizeCompactAvx2(const char* p, size_t n, int cols, const uint8_t lut32[32],
                                    size_t& i, int& col, int& ins, uint8_t* mRow, uint8_t* dRow,
                                    std::vector<std::pair<int, int>>* largeIns,
-                                   bool& isAmbig, bool& hasDel) noexcept {
+                                   bool& isAmbig, bool& hasDel) {
   const __m128i lo16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lut32));
   const __m128i hi16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(lut32 + 16));
   const __m256i vLutLo = _mm256_broadcastsi128_si256(lo16);
@@ -940,28 +957,6 @@ inline void pxFeaturizeCompactAvx2(const char* p, size_t n, int cols, const uint
   const __m128i vMask31_128 = _mm_set1_epi8(31);
   uint64_t ambigOr = 0;
   uint64_t delOr = 0;
-  auto emitSlice8 = [&](__m128i rawLo8, uint32_t m8) {
-    const int cnt = (int)POPCNT8_LUT[m8];
-    if (__builtin_expect(cnt == 0, 0)) {
-      ins += 8;
-      return;
-    }
-    const __m128i cIdx = _mm_cvtsi64_si128((long long)COMPACT8_LUT[m8]);
-    const __m128i comp = _mm_shuffle_epi8(rawLo8, cIdx);
-    // Only the low 8 lanes of cIdx hold COMPACT8_LUT (upper 8 lanes are 0 and replicate rawLo8[0]).
-    ambigOr |= (uint64_t)_mm_cvtsi128_si64(comp);
-    _mm_storel_epi64(reinterpret_cast<__m128i*>(mRow + col), _mm_and_si128(comp, vMask31_128));
-    const uint64_t dw = kPxDelDelta8[m8];
-    const int d0 = (int)(dw & 0xFFu) + ins;
-    const uint64_t dStore = (dw & ~0xFFULL) | (uint64_t)(d0 < 127 ? d0 : 127);
-    std::memcpy(dRow + col, &dStore, 8);
-    if (__builtin_expect(d0 > 127, 0)) {
-      if (largeIns) largeIns->emplace_back(col, d0 - 127);
-    }
-    delOr |= dStore;
-    col += cnt;
-    ins = (int)kPxTrailIns8[m8];
-  };
   while (i + 32 <= n && col + 32 <= cols) {
     const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
     const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoUp), _mm256_cmpgt_epi8(vHiUp, v));
@@ -978,10 +973,10 @@ inline void pxFeaturizeCompactAvx2(const char* p, size_t n, int cols, const uint
     const uint32_t cm = (uint32_t)_mm256_movemask_epi8(isClean);
     const __m128i r0 = _mm256_castsi256_si128(raw);
     const __m128i r1 = _mm256_extracti128_si256(raw, 1);
-    emitSlice8(r0, cm & 0xFFu);
-    emitSlice8(_mm_srli_si128(r0, 8), (cm >> 8) & 0xFFu);
-    emitSlice8(r1, (cm >> 16) & 0xFFu);
-    emitSlice8(_mm_srli_si128(r1, 8), cm >> 24);
+    pxEmitSlice8Sse(r0, cm & 0xFFu, vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(_mm_srli_si128(r0, 8), (cm >> 8) & 0xFFu, vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(r1, (cm >> 16) & 0xFFu, vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
+    pxEmitSlice8Sse(_mm_srli_si128(r1, 8), (cm >> 24) & 0xFFu, vMask31_128, col, ins, mRow, dRow, largeIns, ambigOr, delOr);
     i += 32;
   }
   if (ambigOr & 0x2020202020202020ULL) isAmbig = true;
