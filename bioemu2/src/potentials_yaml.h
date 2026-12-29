@@ -46,7 +46,21 @@ inline bool yamlIsNan(const std::string& t) {
   return t == ".nan" || t == ".NaN" || t == ".NAN";
 }
 inline size_t yamlFindColon(const std::string& s) {
-  for (size_t i = 0; i < s.size(); ++i)
+  size_t i = 0;
+  if (!s.empty() && (s[0] == '"' || s[0] == '\'')) {
+    const char q = s[0];
+    ++i;
+    while (i < s.size()) {
+      if (q == '"' && s[i] == '\\') { i += 2; continue; }
+      if (s[i] == q) {
+        if (q == '\'' && i + 1 < s.size() && s[i + 1] == '\'') { i += 2; continue; }
+        ++i;
+        break;
+      }
+      ++i;
+    }
+  }
+  for (; i < s.size(); ++i)
     if (s[i] == ':' && (i + 1 == s.size() || isspace((unsigned char)s[i + 1]))) return i;
   return std::string::npos;
 }
@@ -264,7 +278,7 @@ inline lf::Json parseSimpleYaml(const std::string& text) {
   mapping = [&](int indent, int depth) -> lf::Json {
     if (depth > MAX_YAML_DEPTH) throw std::runtime_error("YAML nesting exceeds maximum depth");
     lf::Json out; out.kind = lf::Json::Object;
-    while (at < lines.size() && lines[at].indent == indent && lines[at].text.rfind("- ", 0) != 0) {
+    while (at < lines.size() && lines[at].indent == indent && !startsDash(lines[at].text)) {
       const Line line = lines[at];
       auto [key, rest] = keyValue(line, line.text);
       ++at;
@@ -287,7 +301,7 @@ inline lf::Json parseSimpleYaml(const std::string& text) {
       if (rest.empty()) {
         ++at;
         out.a.push_back(at < lines.size() && lines[at].indent > indent ? block(lines[at].indent, depth + 1) : lf::Json());
-      } else if (yamlFindColon(rest) != std::string::npos && rest[0] != '[' && rest[0] != '{' && rest[0] != '"' && rest[0] != '\'') {
+      } else if (yamlFindColon(rest) != std::string::npos && rest[0] != '[' && rest[0] != '{') {
         const std::string after = line.text.substr(2);
         const int childIndent = indent + 2 + (int)(after.size() - after.substr(after.find_first_not_of(' ')).size());
         lines[at] = {childIndent, rest, line.number};

@@ -137,6 +137,51 @@ int main() {
     assert(d2.get("a") && d2.get("a")->isString() && d2.get("a")->s == "it's");
   }
 
+  // 4. Quote-aware block keys containing ": ", escapes, and plain keys containing apostrophes.
+  {
+    const auto qk = be2steer::parseSimpleYaml(
+        "\"a: b\": 1\n"
+        "'c: d': 2\n"
+        "'it''s: ok': 3\n"
+        "\"q\\\" : r\": 4\n"
+        "C1': 5\n");
+    assert(qk.get("a: b") && qk.get("a: b")->n == 1.0);
+    assert(qk.get("c: d") && qk.get("c: d")->n == 2.0);
+    assert(qk.get("it's: ok") && qk.get("it's: ok")->n == 3.0);
+    assert(qk.get("q\" : r") && qk.get("q\" : r")->n == 4.0);
+    assert(qk.get("C1'") && qk.get("C1'")->n == 5.0);
+  }
+
+  // 5. Quoted-key inline sequence mappings and quoted scalars with ": " in sequences.
+  {
+    const auto dq = be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - \"_target_\": BondLengthPotential\n"
+        "    \"sigma_tolerance\": 0.5\n"));
+    assert(dq.size() == 1 && dq[0].kind == "BondLengthPotential" && dq[0].sigmaTolerance == 0.5);
+
+    const auto sq = be2steer::potentialSpecs(be2steer::parseSimpleYaml(
+        "potentials:\n"
+        "  - '_target_': BondLengthPotential\n"
+        "    'sigma_tolerance': 0.75\n"));
+    assert(sq.size() == 1 && sq[0].kind == "BondLengthPotential" && sq[0].sigmaTolerance == 0.75);
+
+    // Quoted scalar sequence item containing ": " stays a string scalar (not misrouted to mapping).
+    const auto qs = be2steer::parseSimpleYaml(
+        "items:\n"
+        "  - \"foo: bar\"\n"
+        "  - 'baz: qux'\n");
+    const auto* arr = qs.get("items");
+    assert(arr && arr->isArray() && arr->a.size() == 2 &&
+           arr->a[0].isString() && arr->a[0].s == "foo: bar" &&
+           arr->a[1].isString() && arr->a[1].s == "baz: qux");
+
+    // Bare "-" at mapping indent stops mapping cleanly (consistent with "- item").
+    expectThrows([] {
+      (void)be2steer::parseSimpleYaml("a: 1\n-\n  b: 2\n");
+    }, "unexpected \"-\"");
+  }
+
   std::cout << "BioEmu2 potentials YAML and schedule tests passed\n";
   return 0;
 }
