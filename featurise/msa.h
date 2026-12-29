@@ -40,10 +40,21 @@
 #elif !defined(LF_MSA_X86_AVX2)
 #define LF_MSA_X86_AVX2 1
 #endif
+#if !defined(__ARM_NEON) || !(defined(__aarch64__) || defined(_M_ARM64)) || \
+    !(defined(__GNUC__) || defined(__clang__)) || defined(__CUDACC__) || \
+    !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#undef LF_MSA_ARM_NEON
+#define LF_MSA_ARM_NEON 0
+#elif !defined(LF_MSA_ARM_NEON)
+#define LF_MSA_ARM_NEON 1
+#endif
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #elif LF_MSA_SSE2 && !defined(__CUDACC__)
 #include <emmintrin.h>
+#endif
+#if LF_MSA_ARM_NEON
+#include <arm_neon.h>
 #endif
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -59,6 +70,16 @@ namespace lf {
 namespace detail {
 #if LF_MSA_X86_AVX2
 inline bool msaHasAvx2() noexcept { return hasAvx2(); }
+#endif
+#if LF_MSA_ARM_NEON
+inline uint32_t neonMovemask16(uint8x16_t mask) noexcept {
+  alignas(16) static constexpr uint8_t kBitWeights[16] = {
+      1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t m = vandq_u8(mask, vld1q_u8(kBitWeights));
+  const uint32_t lo = (uint32_t)vaddv_u8(vget_low_u8(m));
+  const uint32_t hi = (uint32_t)vaddv_u8(vget_high_u8(m));
+  return lo | (hi << 8);
+}
 #endif
 
 inline int ctz32(uint32_t mask) noexcept {
@@ -143,6 +164,17 @@ inline bool allBytesEqual(const uint8_t* p, size_t n) noexcept {
   for (; i + 16 <= n; i += 16) {
     const __m128i v = _mm_loadu_si128((const __m128i*)(p + i));
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(v, target)) != 0xFFFF) return false;
+  }
+#elif LF_MSA_ARM_NEON
+  const uint8x16_t target = vdupq_n_u8(VAL);
+  for (; i + 32 <= n; i += 32) {
+    const uint8x16_t eq0 = vceqq_u8(vld1q_u8(p + i), target);
+    const uint8x16_t eq1 = vceqq_u8(vld1q_u8(p + i + 16), target);
+    if (vminvq_u8(vandq_u8(eq0, eq1)) != 0xFFu) return false;
+  }
+  if (i + 16 <= n) {
+    if (vminvq_u8(vceqq_u8(vld1q_u8(p + i), target)) != 0xFFu) return false;
+    i += 16;
   }
 #endif
   constexpr uint64_t WORD = 0x0101010101010101ULL * (uint64_t)VAL;
@@ -242,6 +274,32 @@ inline const char* scanValidAlignedRun(const char* p, const char* end, bool anyL
       ok = _mm_andnot_si128(amb, ok);
       const int mask = _mm_movemask_epi8(ok);
       if (mask != 0xFFFF) return p + ctz16((unsigned)(~mask & 0xFFFF));
+      p += 16;
+    }
+  }
+#elif LF_MSA_ARM_NEON
+  const uint8x16_t vA = vdupq_n_u8((uint8_t)'A');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDash = vdupq_n_u8((uint8_t)'-');
+  if (anyLetter) {
+    while (p + 16 <= end) {
+      const uint8x16_t v = vld1q_u8((const uint8_t*)p);
+      const uint8x16_t ok = vorrq_u8(vcltq_u8(vsubq_u8(v, vA), v26), vceqq_u8(v, vDash));
+      if (vminvq_u8(ok) != 0xFFu) break;
+      p += 16;
+    }
+  } else {
+    alignas(16) static constexpr uint8_t kProtValidLo[16] = {
+        0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF};
+    alignas(16) static constexpr uint8_t kProtValidHi[16] = {
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0xFF, 0xFF,
+        0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    const uint8x16x2_t tbl = {{vld1q_u8(kProtValidLo), vld1q_u8(kProtValidHi)}};
+    while (p + 16 <= end) {
+      const uint8x16_t v = vld1q_u8((const uint8_t*)p);
+      const uint8x16_t ok = vorrq_u8(vqtbl2q_u8(tbl, vsubq_u8(v, vA)), vceqq_u8(v, vDash));
+      if (vminvq_u8(ok) != 0xFFu) break;
       p += 16;
     }
   }
@@ -612,6 +670,7 @@ inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut,
   const __m256i vDash = _mm256_set1_epi8('-');
   const __m256i vDot = _mm256_set1_epi8('.');
   const __m256i vA = _mm256_set1_epi8('A');
+  const __m256i v15 = _mm256_set1_epi8(15);
   const __m256i v16 = _mm256_set1_epi8(16);
   const __m256i vAmbLo = _mm256_setr_epi8(
       0, -128, 0, 0, 0, 0, 0, 0, 0, -128, 0, 0, 0, 0, -128, 0,
@@ -619,29 +678,25 @@ inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut,
   const __m256i vAmbHi = _mm256_setr_epi8(
       0, 0, 0, 0, -128, 0, 0, 0, 0, -128, 0, 0, 0, 0, 0, 0,
       0, 0, 0, 0, -128, 0, 0, 0, 0, -128, 0, 0, 0, 0, 0, 0);
+  (void)v15; (void)v16; (void)vAmbLo; (void)vAmbHi;
+  __m256i validAcc = _mm256_set1_epi8(-1);
+  __m256i dashAcc = _mm256_setzero_si256();
   __m256i ambAcc = _mm256_setzero_si256();
+  (void)dashAcc;
   int aligned = 0;
+  // Branchless 32B/iter loop: eliminates unpredictable all-aligned branch mispredicts on insertion-rich rows.
   while (p + 32 <= pe) {
     const __m256i v = _mm256_loadu_si256((const __m256i*)p);
     const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoA), _mm256_cmpgt_epi8(vHiZ, v));
     const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
-    if constexpr (ForbidDash) {
-      if (_mm256_movemask_epi8(isDash) != 0) return false;
-    }
+    if constexpr (ForbidDash) dashAcc = _mm256_or_si256(dashAcc, isDash);
     const __m256i isAligned = _mm256_or_si256(isUp, isDash);
-    if constexpr (AnyLetter || !NeedAmbig) {
-      if (_mm256_movemask_epi8(isAligned) == -1) {
-        aligned += 32;
-        p += 32;
-        continue;
-      }
-    }
     const __m256i isLower = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
     const __m256i isValid = _mm256_or_si256(_mm256_or_si256(isAligned, isLower), _mm256_cmpeq_epi8(v, vDot));
-    if (_mm256_movemask_epi8(isValid) != -1) return false;
+    validAcc = _mm256_and_si256(validAcc, isValid);
     if constexpr (!AnyLetter && NeedAmbig) {
       const __m256i idx = _mm256_sub_epi8(v, vA);
-      const __m256i isHi = _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(15));
+      const __m256i isHi = _mm256_cmpgt_epi8(idx, v15);
       const __m256i aLo = _mm256_shuffle_epi8(vAmbLo, idx);
       const __m256i aHi = _mm256_shuffle_epi8(vAmbHi, _mm256_sub_epi8(idx, v16));
       ambAcc = _mm256_or_si256(ambAcc, _mm256_and_si256(isUp, _mm256_blendv_epi8(aLo, aHi, isHi)));
@@ -649,8 +704,79 @@ inline bool scanRawLineStatsAvx2(const char* p, const char* pe, int& alignedOut,
     aligned += popcnt32((uint32_t)_mm256_movemask_epi8(isAligned));
     p += 32;
   }
+  if (_mm256_movemask_epi8(validAcc) != -1) return false;
+  if constexpr (ForbidDash) {
+    if (_mm256_movemask_epi8(dashAcc) != 0) return false;
+  }
   const auto& lut = AnyLetter ? RAW_SCAN_ANY_LUT : RAW_SCAN_PROT_LUT;
   uint8_t flags = (!AnyLetter && NeedAmbig && _mm256_movemask_epi8(ambAcc) != 0) ? 0x02u : 0x00u;
+  while (p + 4 <= pe) {
+    const uint8_t b0 = lut[(unsigned char)p[0]];
+    const uint8_t b1 = lut[(unsigned char)p[1]];
+    const uint8_t b2 = lut[(unsigned char)p[2]];
+    const uint8_t b3 = lut[(unsigned char)p[3]];
+    aligned += (b0 & 1u) + (b1 & 1u) + (b2 & 1u) + (b3 & 1u);
+    flags |= (uint8_t)(b0 | b1 | b2 | b3);
+    p += 4;
+  }
+  while (p < pe) {
+    const uint8_t b = lut[(unsigned char)*p++];
+    aligned += (b & 1u);
+    flags |= b;
+  }
+  if ((flags & (ForbidDash ? 0x84u : 0x80u)) != 0u) return false;
+  alignedOut = aligned;
+  hasAmbigOut = (flags & 0x02u) != 0u;
+  return true;
+}
+#endif
+
+#if LF_MSA_ARM_NEON
+template <bool AnyLetter, bool ForbidDash, bool NeedAmbig = true>
+inline bool scanRawLineStatsNeon(const char* p, const char* pe, int& alignedOut, bool& hasAmbigOut) noexcept {
+  const uint8x16_t vA = vdupq_n_u8((uint8_t)'A');
+  const uint8x16_t va = vdupq_n_u8((uint8_t)'a');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDash = vdupq_n_u8((uint8_t)'-');
+  const uint8x16_t vDot = vdupq_n_u8((uint8_t)'.');
+  alignas(16) static constexpr uint8_t kAmbLo[16] = {
+      0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0xFF, 0};
+  alignas(16) static constexpr uint8_t kAmbHi[16] = {
+      0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0};
+  const uint8x16x2_t ambTbl = {{vld1q_u8(kAmbLo), vld1q_u8(kAmbHi)}};
+  (void)ambTbl;
+  uint8x16_t validAcc = vdupq_n_u8(0xFF);
+  uint8x16_t dashAcc = vdupq_n_u8(0);
+  uint8x16_t ambAcc = vdupq_n_u8(0);
+  (void)dashAcc;
+  int aligned = 0;
+  // Branchless 16B/iter blocked loop (<=255 iters/block avoids uint8 counter overflow, zero branch mispredicts on ins=1).
+  while (p + 16 <= pe) {
+    const size_t nVecs = std::min<size_t>((size_t)(pe - p) / 16, 255);
+    uint8x16_t cntAcc = vdupq_n_u8(0);
+    for (size_t k = 0; k < nVecs; ++k, p += 16) {
+      const uint8x16_t v = vld1q_u8((const uint8_t*)p);
+      const uint8x16_t idx = vsubq_u8(v, vA);
+      const uint8x16_t isUp = vcltq_u8(idx, v26);
+      const uint8x16_t isDash = vceqq_u8(v, vDash);
+      if constexpr (ForbidDash) dashAcc = vorrq_u8(dashAcc, isDash);
+      const uint8x16_t isAligned = vorrq_u8(isUp, isDash);
+      const uint8x16_t isLower = vcltq_u8(vsubq_u8(v, va), v26);
+      const uint8x16_t isValid = vorrq_u8(vorrq_u8(isAligned, isLower), vceqq_u8(v, vDot));
+      validAcc = vandq_u8(validAcc, isValid);
+      if constexpr (!AnyLetter && NeedAmbig) {
+        ambAcc = vorrq_u8(ambAcc, vqtbl2q_u8(ambTbl, idx));
+      }
+      cntAcc = vsubq_u8(cntAcc, isAligned);
+    }
+    aligned += (int)vaddlvq_u8(cntAcc);
+  }
+  if (vminvq_u8(validAcc) != 0xFFu) return false;
+  if constexpr (ForbidDash) {
+    if (vmaxvq_u8(dashAcc) != 0u) return false;
+  }
+  const auto& lut = AnyLetter ? RAW_SCAN_ANY_LUT : RAW_SCAN_PROT_LUT;
+  uint8_t flags = (!AnyLetter && NeedAmbig && vmaxvq_u8(ambAcc) != 0u) ? 0x02u : 0x00u;
   while (p + 4 <= pe) {
     const uint8_t b0 = lut[(unsigned char)p[0]];
     const uint8_t b1 = lut[(unsigned char)p[1]];
@@ -686,6 +812,19 @@ inline bool scanRawLineStats(const char* p, const char* pe, bool anyLetter, bool
     } else {
       return forbidDash ? scanRawLineStatsAvx2<false, true, true>(p, pe, alignedOut, hasAmbigOut)
                         : scanRawLineStatsAvx2<false, false, true>(p, pe, alignedOut, hasAmbigOut);
+    }
+  }
+#elif LF_MSA_ARM_NEON
+  if (pe - p >= 16) {
+    if (anyLetter) {
+      return forbidDash ? scanRawLineStatsNeon<true, true, false>(p, pe, alignedOut, hasAmbigOut)
+                        : scanRawLineStatsNeon<true, false, false>(p, pe, alignedOut, hasAmbigOut);
+    } else if (!needAmbig) {
+      return forbidDash ? scanRawLineStatsNeon<false, true, false>(p, pe, alignedOut, hasAmbigOut)
+                        : scanRawLineStatsNeon<false, false, false>(p, pe, alignedOut, hasAmbigOut);
+    } else {
+      return forbidDash ? scanRawLineStatsNeon<false, true, true>(p, pe, alignedOut, hasAmbigOut)
+                        : scanRawLineStatsNeon<false, false, true>(p, pe, alignedOut, hasAmbigOut);
     }
   }
 #else
@@ -832,6 +971,106 @@ inline bool decodeA3mSpanAvx2(const char*& p, const char* pe, int maxOut,
 }
 #endif
 
+#if LF_MSA_ARM_NEON
+template <bool AnyLetter, bool IsQuery>
+inline bool decodeA3mSpanNeon(const char*& p, const char* pe, int maxOut,
+                              uint8_t* sqDst, uint8_t* dlDst, size_t baseCell,
+                              std::vector<std::pair<size_t, int>>& delOverflow,
+                              int& aligned, int& insertions) {
+  const uint8x16_t vA = vdupq_n_u8((uint8_t)'A');
+  const uint8x16_t va = vdupq_n_u8((uint8_t)'a');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDash = vdupq_n_u8((uint8_t)'-');
+  const uint8x16_t vDot = vdupq_n_u8((uint8_t)'.');
+  const uint8x16_t vZero = vdupq_n_u8(0);
+  alignas(16) static constexpr uint8_t kNormLo[16] = {
+      'A', 'D', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'X', 'K', 'L', 'M', 'N', 'X', 'P'};
+  alignas(16) static constexpr uint8_t kNormHi[16] = {
+      'Q', 'R', 'S', 'T', 'C', 'V', 'W', 'X', 'Y', 'E', 0, 0, 0, 0, 0, 0};
+  const uint8x16x2_t normTbl = {{vld1q_u8(kNormLo), vld1q_u8(kNormHi)}};
+  (void)normTbl;
+
+  while (p + 16 <= pe && maxOut - aligned >= 16) {
+    const uint8x16_t v = vld1q_u8((const uint8_t*)p);
+    const uint8x16_t idx = vsubq_u8(v, vA);
+    const uint8x16_t isUp = vcltq_u8(idx, v26);
+    const uint8x16_t isDash = vceqq_u8(v, vDash);
+    if constexpr (IsQuery) {
+      if (vmaxvq_u8(isDash) != 0u) return false;
+    }
+    const uint8x16_t isAligned = vorrq_u8(isUp, isDash);
+
+    uint8x16_t outV = v;
+    if constexpr (!AnyLetter) {
+      outV = vbslq_u8(isDash, vDash, vqtbl2q_u8(normTbl, idx));
+    }
+
+    if (vminvq_u8(isAligned) == 0xFFu) {
+      vst1q_u8(sqDst + aligned, outV);
+      vst1q_u8(dlDst + aligned, vZero);
+      if (insertions > 0) {
+        if (insertions < 255) dlDst[aligned] = (uint8_t)insertions;
+        else { dlDst[aligned] = 255; delOverflow.emplace_back(baseCell + (size_t)aligned, insertions); }
+        insertions = 0;
+      }
+      aligned += 16;
+      p += 16;
+      continue;
+    }
+
+    const uint8x16_t isLower = vcltq_u8(vsubq_u8(v, va), v26);
+    const uint8x16_t isValid = vorrq_u8(vorrq_u8(isAligned, isLower), vceqq_u8(v, vDot));
+    if (vminvq_u8(isValid) != 0xFFu) return false;
+    const uint32_t aMask = neonMovemask16(isAligned);
+    const uint32_t lMask = neonMovemask16(isLower);
+
+    if (aMask == 0u) {
+      insertions += popcnt32(lMask);
+      p += 16;
+      continue;
+    }
+
+    // Branchless 2 x 8-byte lane compaction via L1 COMPACT8_LUT (all writes strictly within [aligned, aligned + 16) <= maxOut).
+    const int outStart = aligned;
+    vst1q_u8(dlDst + outStart, vZero);
+    const uint8_t m0 = (uint8_t)(aMask & 0xFFu);
+    const uint8_t m1 = (uint8_t)((aMask >> 8) & 0xFFu);
+    uint8_t* dst = sqDst + outStart;
+    vst1_u8(dst, vtbl1_u8(vget_low_u8(outV), vld1_u8((const uint8_t*)&COMPACT8_LUT[m0])));
+    dst += POPCNT8_LUT[m0];
+    vst1_u8(dst, vtbl1_u8(vget_high_u8(outV), vld1_u8((const uint8_t*)&COMPACT8_LUT[m1])));
+    dst += POPCNT8_LUT[m1];
+    const int outN = (int)(dst - (sqDst + outStart));
+
+    const int firstA = ctz32(aMask);
+    const int lastA = 31 - clz32(aMask);
+    const uint32_t leadMask = (1u << firstA) - 1u;
+    const int totalLead = insertions + popcnt32(lMask & leadMask);
+    if (totalLead > 0) {
+      if (totalLead < 255) dlDst[outStart] = (uint8_t)totalLead;
+      else { dlDst[outStart] = 255; delOverflow.emplace_back(baseCell + (size_t)outStart, totalLead); }
+    }
+    uint32_t inner = (~aMask) & (((1u << lastA) - 1u) & ~leadMask);
+    while (inner != 0u) {
+      const int b = ctz32(inner);
+      const int nextA = ctz32(aMask >> b) + b;
+      const uint32_t runMask = (1u << nextA) - (1u << b);
+      const int cnt = popcnt32(lMask & runMask);
+      if (cnt > 0) {
+        const int outIdx = outStart + popcnt32(aMask & ((1u << nextA) - 1u));
+        dlDst[outIdx] = (uint8_t)cnt;
+      }
+      inner &= ~((1u << nextA) - 1u);
+    }
+    const uint32_t trailMask = (~0u << (lastA + 1)) & 0xFFFFu;
+    insertions = popcnt32(lMask & trailMask);
+    aligned = outStart + outN;
+    p += 16;
+  }
+  return true;
+}
+#endif
+
 // Insertion-tolerant span decoder: decodes [p, pe) into (sqDst, dlDst) with maxOut bound.
 inline bool decodeA3mSpanToDst(const char* p, const char* pe, bool anyLetter, bool isQuery,
                                int maxOut, uint8_t* sqDst, uint8_t* dlDst, size_t baseCell,
@@ -846,6 +1085,18 @@ inline bool decodeA3mSpanToDst(const char* p, const char* pe, bool anyLetter, bo
     } else {
       ok = isQuery ? decodeA3mSpanAvx2<false, true>(p, pe, maxOut, sqDst, dlDst, baseCell, delOverflow, aligned, insertions)
                    : decodeA3mSpanAvx2<false, false>(p, pe, maxOut, sqDst, dlDst, baseCell, delOverflow, aligned, insertions);
+    }
+    if (!ok) return false;
+  }
+#elif LF_MSA_ARM_NEON
+  if (pe - p >= 16 && maxOut - aligned >= 16) {
+    bool ok = false;
+    if (anyLetter) {
+      ok = isQuery ? decodeA3mSpanNeon<true, true>(p, pe, maxOut, sqDst, dlDst, baseCell, delOverflow, aligned, insertions)
+                   : decodeA3mSpanNeon<true, false>(p, pe, maxOut, sqDst, dlDst, baseCell, delOverflow, aligned, insertions);
+    } else {
+      ok = isQuery ? decodeA3mSpanNeon<false, true>(p, pe, maxOut, sqDst, dlDst, baseCell, delOverflow, aligned, insertions)
+                   : decodeA3mSpanNeon<false, false>(p, pe, maxOut, sqDst, dlDst, baseCell, delOverflow, aligned, insertions);
     }
     if (!ok) return false;
   }
@@ -1233,12 +1484,14 @@ inline bool tryParseA3mRaw(const std::string& text, bool anyLetter, RawA3m& out,
   out.arena.reserve(totalArena);
   for (size_t c = 0; c < nChunks; ++c) {
     const size_t aOff = out.arena.size();
-    if (!chunks[c].arena.empty()) {
+    if (chunks[c].arena.empty()) {
+      out.recs.insert(out.recs.end(), chunks[c].recs.begin(), chunks[c].recs.end());
+    } else {
       out.arena.insert(out.arena.end(), chunks[c].arena.begin(), chunks[c].arena.end());
-    }
-    for (auto& rc : chunks[c].recs) {
-      if (rc.inArena) rc.rawOff += aOff;
-      out.recs.push_back(rc);
+      for (auto& rc : chunks[c].recs) {
+        if (rc.inArena) rc.rawOff += aOff;
+        out.recs.push_back(rc);
+      }
     }
     std::vector<RawRec>().swap(chunks[c].recs);
     std::vector<char>().swap(chunks[c].arena);
@@ -1309,7 +1562,33 @@ inline bool decodeFlatSpanToDst(const char* data, const FlatRecSpan& sp, bool an
   return scanFlatRecordToDst(data, sp.start, sp.end, anyLetter, expectedLen, sqDst, dlDst, baseCell, delOverflow);
 }
 
-inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& out, size_t threads = 8) {
+inline void encodeUniformRange(const char* src, int len, const std::array<int8_t, 256>& lut, int8_t* dst, bool useAvx2) noexcept;
+
+struct FlatEncodeSpan {
+  int from = 0;
+  int len = 0;
+  uint8_t kind = 0;
+};
+
+struct FlatEncodeSpec {
+  const uint8_t* colKind = nullptr;
+  int colKindLen = 0;
+  const std::array<int8_t, 256>* protLut = nullptr;
+  const std::array<int8_t, 256>* rnaLut = nullptr;
+  const std::array<int8_t, 256>* dnaLut = nullptr;
+};
+
+inline void encodeRowWithSpans(char* p, const std::vector<FlatEncodeSpan>& spans, const FlatEncodeSpec& enc, bool useAvx2) noexcept {
+  int8_t* d = (int8_t*)p;
+  for (const auto& sp : spans) {
+    const auto& lut = sp.kind == 0 ? *enc.protLut : (sp.kind == 1 ? *enc.rnaLut : *enc.dnaLut);
+    encodeUniformRange(p + sp.from, sp.len, lut, d + sp.from, useAvx2);
+  }
+}
+
+inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& out, size_t threads = 8,
+                            const FlatEncodeSpec* enc = nullptr, bool* didEncode = nullptr) {
+  if (didEncode) *didEncode = false;
   out.seq.clear();
   out.del8.clear();
   out.delOverflow.clear();
@@ -1368,7 +1647,29 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
   }
   out.length = L;
   out.depth = 1;
-  if (row0End >= total) return true;
+  const bool doEnc = enc != nullptr && (!enc->colKind || L == enc->colKindLen);
+#if LF_MSA_X86_AVX2
+  const bool useAvx2 = doEnc && msaHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  std::vector<FlatEncodeSpan> encSpans;
+  if (doEnc) {
+    if (!enc->colKind) {
+      encSpans.push_back({0, L, 0});
+    } else {
+      for (int c = 0; c < L; ++c) {
+        const uint8_t k = enc->colKind[c];
+        if (encSpans.empty() || encSpans.back().kind != k) encSpans.push_back({c, 1, k});
+        else ++encSpans.back().len;
+      }
+    }
+    encodeRowWithSpans((char*)out.seq.data(), encSpans, *enc, useAvx2);
+  }
+  if (row0End >= total) {
+    if (didEncode) *didEncode = doEnc;
+    return true;
+  }
 
   auto parseChunk = [&](size_t cStart, size_t cEnd,
                         RawByteBuf& cSeq, RawByteBuf& cDel,
@@ -1396,6 +1697,7 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
       if (!decodeFlatSpanToDst(data, spans[i], anyLetter, L, sqBase + baseCell, dlBase + baseCell, baseCell, cOv)) {
         return false;
       }
+      if (doEnc) encodeRowWithSpans((char*)(sqBase + baseCell), encSpans, *enc, useAvx2);
     }
     cDepth = (int)addDepth;
     return true;
@@ -1408,6 +1710,7 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
     if (!parseChunk(row0End, total, out.seq, out.del8, out.delOverflow, extraDepth)) return false;
     if (extraDepth > std::numeric_limits<int>::max() - out.depth) return false;
     out.depth += extraDepth;
+    if (didEncode) *didEncode = doEnc;
     return true;
   }
 
@@ -1423,6 +1726,7 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
     if (!parseChunk(row0End, total, out.seq, out.del8, out.delOverflow, extraDepth)) return false;
     if (extraDepth > std::numeric_limits<int>::max() - out.depth) return false;
     out.depth += extraDepth;
+    if (didEncode) *didEncode = doEnc;
     return true;
   }
 
@@ -1471,6 +1775,7 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
         if (!decodeFlatSpanToDst(data, sp[i], anyLetter, L, seqBase + baseCell, delBase + baseCell, baseCell, cov)) {
           ok = false; break;
         }
+        if (doEnc) encodeRowWithSpans((char*)(seqBase + baseCell), encSpans, *enc, useAvx2);
       }
       chunks[c].ok = ok;
     }
@@ -1486,6 +1791,7 @@ inline bool tryParseA3mFlat(const std::string& text, bool anyLetter, FlatA3m& ou
     }
   }
   out.depth = (int)totalDepth;
+  if (didEncode) *didEncode = doEnc;
   return true;
 }
 
@@ -1899,6 +2205,12 @@ inline A3m parseA3m(const std::string& text, bool anyLetter = false) {
         const std::string_view rv = raw.raw((int)r);
         a.descriptions[r].assign(dv.data(), dv.size());
         a.raw[r].assign(rv.data(), rv.size());
+        if (rv.size() == (size_t)L) {
+          // Validated RawA3m row with rawLen == alignedLen has zero insertions/dots.
+          a.sequences[r].assign(rv.data(), rv.size());
+          a.deletions[r].assign((size_t)L, 0);
+          continue;
+        }
         a.sequences[r].resize((size_t)L);
         a.deletions[r].resize((size_t)L);
         localOv.clear();
@@ -1916,6 +2228,16 @@ inline A3m parseA3m(const std::string& text, bool anyLetter = false) {
             _mm_storeu_si128((__m128i*)(dlDst + c + 4), _mm_unpackhi_epi16(lo16, z));
             _mm_storeu_si128((__m128i*)(dlDst + c + 8), _mm_unpacklo_epi16(hi16, z));
             _mm_storeu_si128((__m128i*)(dlDst + c + 12), _mm_unpackhi_epi16(hi16, z));
+          }
+#elif LF_MSA_ARM_NEON
+          for (; c + 16 <= L; c += 16) {
+            const uint8x16_t b = vld1q_u8(del8Buf.data() + c);
+            const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+            const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+            vst1q_s32(dlDst + c + 0, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(lo16))));
+            vst1q_s32(dlDst + c + 4, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(lo16))));
+            vst1q_s32(dlDst + c + 8, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(hi16))));
+            vst1q_s32(dlDst + c + 12, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(hi16))));
           }
 #endif
           for (; c < L; ++c) dlDst[c] = (int)del8Buf[(size_t)c];
@@ -2583,14 +2905,14 @@ inline bool selectSpeciesPairsFlat(const std::vector<RawA3m>& al, const std::vec
   selectedFlat.reserve((size_t)maxRows * nChains);
   std::vector<const int*> ptrs(nChains, nullptr);
   std::vector<int> blockFlat;
-  std::vector<double> key;
-  std::vector<int> at;
+  struct SortKey { double key; int idx; };
+  std::vector<SortKey> sortKeys;
   int seen = 0;
   for (size_t cnt = nChains; cnt >= 2; --cnt) {
     const auto& list = byCount[cnt];
     if (list.empty()) continue;
     blockFlat.clear();
-    key.clear();
+    sortKeys.clear();
     for (uint32_t gid : list) {
       const int mh = globalSp[gid].minHits;
       const uint32_t* offs = chainOff.data() + (size_t)gid * nChains;
@@ -2605,15 +2927,16 @@ inline bool selectSpeciesPairsFlat(const std::vector<RawA3m>& al, const std::vec
           blockFlat.push_back(rIdx);
           p *= (double)std::abs(rIdx);
         }
-        key.push_back(p);
+        sortKeys.push_back({p, (int)sortKeys.size()});
       }
     }
-    const size_t nBlock = key.size();
-    at.resize(nBlock);
-    for (size_t i = 0; i < nBlock; ++i) at[i] = (int)i;
-    std::stable_sort(at.begin(), at.end(), [&](int a, int b) { return key[(size_t)a] < key[(size_t)b]; });
-    for (int i : at) {
-      const int* src = blockFlat.data() + (size_t)i * nChains;
+    const size_t nBlock = sortKeys.size();
+    // Exact tie-preserving sort equivalent to stable_sort on positive finite `p`, with zero temp allocation.
+    std::sort(sortKeys.begin(), sortKeys.end(), [](const SortKey& a, const SortKey& b) {
+      return a.key != b.key ? a.key < b.key : a.idx < b.idx;
+    });
+    for (const auto& sk : sortKeys) {
+      const int* src = blockFlat.data() + (size_t)sk.idx * nChains;
       selectedFlat.insert(selectedFlat.end(), src, src + nChains);
       ++selectedRows;
     }
@@ -2637,6 +2960,18 @@ inline bool hasUppercaseAscii(std::string_view sv) noexcept {
   for (; i + 16 <= n; i += 16) {
     const __m128i v = _mm_loadu_si128((const __m128i*)(p + i));
     if (_mm_movemask_epi8(_mm_and_si128(_mm_cmpgt_epi8(v, loA), _mm_cmpgt_epi8(hiZ, v))) != 0) return true;
+  }
+#elif LF_MSA_ARM_NEON
+  const uint8x16_t vA = vdupq_n_u8((uint8_t)'A');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  for (; i + 32 <= n; i += 32) {
+    const uint8x16_t h0 = vcltq_u8(vsubq_u8(vld1q_u8((const uint8_t*)(p + i)), vA), v26);
+    const uint8x16_t h1 = vcltq_u8(vsubq_u8(vld1q_u8((const uint8_t*)(p + i + 16)), vA), v26);
+    if (vmaxvq_u8(vorrq_u8(h0, h1)) != 0u) return true;
+  }
+  if (i + 16 <= n) {
+    if (vmaxvq_u8(vcltq_u8(vsubq_u8(vld1q_u8((const uint8_t*)(p + i)), vA), v26)) != 0u) return true;
+    i += 16;
   }
 #endif
   for (; i < n; ++i) if ((unsigned)((unsigned char)p[i] - 'A') < 26u) return true;
@@ -2844,7 +3179,12 @@ inline bool pairA3msBySpeciesFlat(const std::vector<std::string>& texts, bool an
         } else {
           const bool last = (c + 1 == nChains);
           const std::string_view sv = last ? al[c].raw(row[c]) : al[c].rawTrimmed(row[c]);
-          detail::decodeRawSliceToDst(sv, len, sDst + co, dDst + co, rowBase + co, localOv);
+          if (sv.size() == (size_t)len) {
+            std::memcpy(sDst + co, sv.data(), (size_t)len);
+            std::memset(dDst + co, 0, (size_t)len);
+          } else {
+            detail::decodeRawSliceToDst(sv, len, sDst + co, dDst + co, rowBase + co, localOv);
+          }
         }
       }
     }
@@ -3383,13 +3723,56 @@ inline size_t stripGapsAvx2(const char* src, size_t w, char* dst) noexcept {
 }
 #endif
 
-inline size_t stripGapsToDst(const char* src, size_t w, char* dst) noexcept {
+#if LF_MSA_ARM_NEON
+inline size_t stripGapsNeon(const char* src, size_t w, char* dst) noexcept {
+  const uint8x16_t vDash = vdupq_n_u8((uint8_t)'-');
+  alignas(16) static constexpr uint8_t kBitWeights[16] = {
+      1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t vWeights = vld1q_u8(kBitWeights);
+  char* out = dst;
+  size_t i = 0;
+  for (; i + 16 <= w; i += 16) {
+    const uint8x16_t v = vld1q_u8((const uint8_t*)(src + i));
+    const uint8x16_t keep = vmvnq_u8(vceqq_u8(v, vDash));
+    if (vminvq_u8(keep) == 0xFFu) {
+      vst1q_u8((uint8_t*)out, v);
+      out += 16;
+    } else if (vmaxvq_u8(keep) != 0u) {
+      const uint8x16_t m = vandq_u8(keep, vWeights);
+      const uint8_t m0 = vaddv_u8(vget_low_u8(m));
+      const uint8_t m1 = vaddv_u8(vget_high_u8(m));
+      // Since (out - dst) <= i, both 8-byte stores stay strictly within [dst, dst + w).
+      vst1_u8((uint8_t*)out, vtbl1_u8(vget_low_u8(v), vld1_u8((const uint8_t*)&COMPACT8_LUT[m0])));
+      out += POPCNT8_LUT[m0];
+      vst1_u8((uint8_t*)out, vtbl1_u8(vget_high_u8(v), vld1_u8((const uint8_t*)&COMPACT8_LUT[m1])));
+      out += POPCNT8_LUT[m1];
+    }
+  }
+  for (; i < w; ++i) if (src[i] != '-') *out++ = src[i];
+  return (size_t)(out - dst);
+}
+#endif
+
+inline size_t stripGapsToDst(const char* src, size_t w, char* dst, bool useAvx2) noexcept {
 #if LF_MSA_X86_AVX2
-  if (w >= 32 && msaHasAvx2()) return stripGapsAvx2(src, w, dst);
+  if (w >= 32 && useAvx2) return stripGapsAvx2(src, w, dst);
+#elif LF_MSA_ARM_NEON
+  (void)useAvx2;
+  if (w >= 16) return stripGapsNeon(src, w, dst);
+#else
+  (void)useAvx2;
 #endif
   char* out = dst;
   for (size_t i = 0; i < w; ++i) if (src[i] != '-') *out++ = src[i];
   return (size_t)(out - dst);
+}
+
+inline size_t stripGapsToDst(const char* src, size_t w, char* dst) noexcept {
+#if LF_MSA_X86_AVX2
+  return stripGapsToDst(src, w, dst, msaHasAvx2());
+#else
+  return stripGapsToDst(src, w, dst, false);
+#endif
 }
 
 #if LF_MSA_X86_AVX2
@@ -3438,14 +3821,56 @@ inline void encodeUniformRangeAvx2(const char* src, int len, const std::array<in
 }
 #endif
 
-inline void encodeUniformRange(const char* src, int len, const std::array<int8_t, 256>& lut, int8_t* dst) noexcept {
+#if LF_MSA_ARM_NEON
+inline void encodeUniformRangeNeon(const char* src, int len, const std::array<int8_t, 256>& lut, int8_t* dst) noexcept {
+  alignas(16) uint8_t tblBuf[32] = {};
+  std::memcpy(tblBuf, &lut[(unsigned char)'A'], 26);
+  const uint8x16x2_t tbl = {{vld1q_u8(tblBuf), vld1q_u8(tblBuf + 16)}};
+  const uint8x16_t vA = vdupq_n_u8((uint8_t)'A');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDash = vdupq_n_u8((uint8_t)'-');
+  const uint8x16_t vDashCode = vdupq_n_u8((uint8_t)lut[(unsigned char)'-']);
+  int c = 0;
+  for (; c + 16 <= len; c += 16) {
+    const uint8x16_t v = vld1q_u8((const uint8_t*)(src + c));
+    const uint8x16_t idx = vsubq_u8(v, vA);
+    const uint8x16_t isUp = vcltq_u8(idx, v26);
+    const uint8x16_t isDash = vceqq_u8(v, vDash);
+    if (vminvq_u8(vorrq_u8(isUp, isDash)) == 0xFFu) {
+      const uint8x16_t res = vbslq_u8(isDash, vDashCode, vqtbl2q_u8(tbl, idx));
+      vst1q_u8((uint8_t*)(dst + c), res);
+    } else {
+      for (int k = 0; k < 16; ++k) dst[c + k] = lut[(unsigned char)src[c + k]];
+    }
+  }
+  for (; c < len; ++c) dst[c] = lut[(unsigned char)src[c]];
+}
+#endif
+
+inline void encodeUniformRange(const char* src, int len, const std::array<int8_t, 256>& lut, int8_t* dst, bool useAvx2) noexcept {
 #if LF_MSA_X86_AVX2
-  if (len >= 32 && msaHasAvx2()) {
+  if (len >= 32 && useAvx2) {
     encodeUniformRangeAvx2(src, len, lut, dst);
     return;
   }
+#elif LF_MSA_ARM_NEON
+  (void)useAvx2;
+  if (len >= 16) {
+    encodeUniformRangeNeon(src, len, lut, dst);
+    return;
+  }
+#else
+  (void)useAvx2;
 #endif
   for (int c = 0; c < len; ++c) dst[c] = lut[(unsigned char)src[c]];
+}
+
+inline void encodeUniformRange(const char* src, int len, const std::array<int8_t, 256>& lut, int8_t* dst) noexcept {
+#if LF_MSA_X86_AVX2
+  encodeUniformRange(src, len, lut, dst, msaHasAvx2());
+#else
+  encodeUniformRange(src, len, lut, dst, false);
+#endif
 }
 
 template <bool MoveIdentity>
@@ -3464,39 +3889,60 @@ inline FlatA3m capMainMsaFlatImpl(FlatA3m& parsed, int cap, const std::vector<in
   const size_t nRanges = ranges.size();
   std::vector<std::vector<int>> lists(nRanges);
   std::vector<uint8_t> rangeIdentity(nRanges, 1);
-  // Single-chain deep MSA: pre-hash candidate rows in parallel across all cores before prefetched table insert.
-  if (nRanges == 1 && !keepRepeats && !(columnKinds && (*columnKinds)[ranges[0].from] == "dna") &&
-      (size_t)parsed.depth * (size_t)parsed.length >= (size_t)256 * 1024 && parsed.depth >= 256) {
-    const auto& r = ranges[0];
-    const int w = r.to - r.from;
-    const int limit = std::min(cap, parsed.depth);
-    std::vector<int> candRows;
-    candRows.reserve((size_t)limit);
-    for (int row = 0; row < parsed.depth && (int)candRows.size() < cap; ++row) {
-      std::string_view sv(parsed.rowSeq(row) + r.from, (size_t)w);
-      if (row > 0 && allGaps(sv)) continue;
-      candRows.push_back(row);
-    }
-    const size_t nCand = candRows.size();
-    std::vector<uint64_t> hashes(nCand);
-    parallelFor(nCand, 128, [&](size_t lo, size_t hi, size_t) {
-      for (size_t i = lo; i < hi; ++i) {
-        hashes[i] = hashBytes(parsed.rowSeq(candRows[i]) + r.from, (size_t)w);
+  // Deep MSA with fewer chains than cores: parallelize allGaps + hashing across all cores per range + prefetched insert.
+  if (!keepRepeats && (size_t)parsed.depth * (size_t)parsed.length >= (size_t)256 * 1024 &&
+      parsed.depth >= 256 && nRanges < maxParallelThreads()) {
+    std::vector<uint64_t> hashes;
+    std::vector<uint8_t> skip;
+    for (size_t k = 0; k < nRanges; ++k) {
+      const auto& r = ranges[k];
+      const bool capped = !(columnKinds && (*columnKinds)[r.from] == "dna");
+      const int w = r.to - r.from;
+      std::vector<int> kept;
+      if (capped) {
+        const int limit = std::min(cap, parsed.depth);
+        kept.reserve((size_t)limit);
+        FixedSliceSet seen;
+        seen.init((size_t)limit, (const char*)parsed.seq.data(), (size_t)parsed.length, nullptr, 0, (size_t)r.from, (size_t)w);
+        int taken = 0;
+        size_t rowStart = 0;
+        while (rowStart < (size_t)parsed.depth && taken < cap) {
+          const size_t need = (size_t)(cap - taken);
+          const size_t rem = (size_t)parsed.depth - rowStart;
+          const size_t batch = std::min(rem, need + std::max<size_t>(256, need / 4));
+          hashes.resize(batch);
+          skip.assign(batch, 0);
+          parallelFor(batch, 128, [&](size_t lo, size_t hi, size_t) {
+            for (size_t i = lo; i < hi; ++i) {
+              const int row = (int)(rowStart + i);
+              const char* p = parsed.rowSeq(row) + r.from;
+              if (row > 0 && allGaps(std::string_view(p, (size_t)w))) { skip[i] = 1; continue; }
+              hashes[i] = hashBytes(p, (size_t)w);
+            }
+          });
+          for (size_t i = 0; i < batch && taken < cap; ++i) {
+            if (i + 16 < batch && !skip[i + 16]) seen.prefetchSlot(hashes[i + 16]);
+            if (skip[i]) continue;
+            ++taken;
+            const int row = (int)(rowStart + i);
+            if (seen.insertWithHash(1, row, hashes[i])) kept.push_back(row);
+          }
+          rowStart += batch;
+        }
+      } else {
+        kept.reserve((size_t)parsed.depth);
+        for (int row = 0; row < parsed.depth; ++row) {
+          std::string_view sv(parsed.rowSeq(row) + r.from, (size_t)w);
+          if (row > 0 && allGaps(sv)) continue;
+          kept.push_back(row);
+        }
       }
-    });
-    FixedSliceSet seen;
-    seen.init((size_t)limit, (const char*)parsed.seq.data(), (size_t)parsed.length, nullptr, 0, (size_t)r.from, (size_t)w);
-    std::vector<int> kept;
-    kept.reserve(nCand);
-    for (size_t i = 0; i < nCand; ++i) {
-      if (i + 16 < nCand) seen.prefetchSlot(hashes[i + 16]);
-      if (seen.insertWithHash(1, candRows[i], hashes[i])) kept.push_back(candRows[i]);
+      uint8_t id = 1;
+      if ((int)kept.size() != parsed.depth) id = 0;
+      else for (int row = 0; row < parsed.depth; ++row) if (kept[row] != row) { id = 0; break; }
+      rangeIdentity[k] = id;
+      lists[k] = std::move(kept);
     }
-    uint8_t id = 1;
-    if ((int)kept.size() != parsed.depth) id = 0;
-    else for (int row = 0; row < parsed.depth; ++row) if (kept[row] != row) { id = 0; break; }
-    rangeIdentity[0] = id;
-    lists[0] = std::move(kept);
   } else {
     auto runRange = [&](size_t lo, size_t hi, size_t) {
       for (size_t k = lo; k < hi; ++k) {
@@ -3672,30 +4118,50 @@ inline FlatA3m pairedIntoUnpairedFlat(const FlatA3m* unpaired, const FlatA3m* pa
   };
 
   if (totalWork >= (size_t)256 * 1024 && (pDepth + uDepth) >= 256 && (dedupe == 1 || dedupe == 2)) {
-    // Stage 1: parallelize row hashing (and gap-stripping for dedupe == 2) across all cores even for 1..2 chains.
+    const size_t nP = (size_t)pDepth;
+    const size_t nU = (size_t)uDepth;
+    const size_t nAll = nP + nU;
+    std::vector<size_t> protRanges;
+    protRanges.reserve(nRanges);
     for (size_t k = 0; k < nRanges; ++k) {
-      const auto& range = ranges[k];
-      const int from = range.from, w = range.to - from;
+      const int from = ranges[k].from;
       const bool protein = !columnKinds || from >= (int)columnKinds->size() || (*columnKinds)[from] == "protein";
-      if (!protein) { runRangeSingle(k); continue; }
-      const size_t nP = (size_t)pDepth;
-      const size_t nU = (size_t)uDepth;
-      const size_t nAll = nP + nU;
-      if (dedupe == 1) {
-        std::vector<uint64_t> hashes(nAll, 0);
-        std::vector<uint8_t> skip(nAll, 0);
-        parallelFor(nAll, 256, [&](size_t lo, size_t hi, size_t) {
-          for (size_t idx = lo; idx < hi; ++idx) {
-            if (idx < nP) {
-              hashes[idx] = hashBytes(paired->rowSeq((int)idx) + from, (size_t)w);
-            } else {
-              const int row = (int)(idx - nP);
-              const char* p = unpaired->rowSeq(row) + from;
-              if (row > 0 && allGaps(std::string_view(p, (size_t)w))) { skip[idx] = 1; continue; }
-              hashes[idx] = hashBytes(p, (size_t)w);
-            }
+      if (protein) protRanges.push_back(k);
+      else runRangeSingle(k);
+    }
+    const size_t nProt = protRanges.size();
+    if (nProt > 0 && dedupe == 1) {
+      // Stage 1: hash all protein ranges in one parallel pass across all cores.
+      std::vector<std::vector<uint64_t>> allHashes(nProt);
+      std::vector<std::vector<uint8_t>> allSkip(nProt);
+      for (size_t pi = 0; pi < nProt; ++pi) {
+        allHashes[pi].resize(nAll, 0);
+        allSkip[pi].assign(nAll, 0);
+      }
+      const size_t totalJobs = nProt * nAll;
+      parallelFor(totalJobs, 256, [&](size_t lo, size_t hi, size_t) {
+        for (size_t job = lo; job < hi; ++job) {
+          const size_t pi = job / nAll;
+          const size_t idx = job - pi * nAll;
+          const auto& range = ranges[protRanges[pi]];
+          const int from = range.from, w = range.to - from;
+          if (idx < nP) {
+            allHashes[pi][idx] = hashBytes(paired->rowSeq((int)idx) + from, (size_t)w);
+          } else {
+            const int row = (int)(idx - nP);
+            const char* p = unpaired->rowSeq(row) + from;
+            if (row > 0 && allGaps(std::string_view(p, (size_t)w))) { allSkip[pi][idx] = 1; continue; }
+            allHashes[pi][idx] = hashBytes(p, (size_t)w);
           }
-        });
+        }
+      });
+      // Stage 2: deduplicate independent chains concurrently with 16-ahead slot prefetching.
+      auto dedupeOne = [&](size_t pi) {
+        const size_t k = protRanges[pi];
+        const auto& range = ranges[k];
+        const int from = range.from, w = range.to - from;
+        const auto& hashes = allHashes[pi];
+        const auto& skip = allSkip[pi];
         FixedSliceSet seen;
         seen.init(nAll, paired ? (const char*)paired->seq.data() : nullptr, (size_t)length,
                   unpaired ? (const char*)unpaired->seq.data() : nullptr, (size_t)length, (size_t)from, (size_t)w);
@@ -3712,71 +4178,134 @@ inline FlatA3m pairedIntoUnpairedFlat(const FlatA3m* unpaired, const FlatA3m* pa
           }
         }
         lists[k] = std::move(kept);
-      } else {
-        // dedupe == 2: parallel AVX2/scalar gap stripping + hashing into chunk-local compact slabs.
-        const size_t nChunks = std::min<size_t>(16, std::max<size_t>(2, nAll / 512));
-        struct StripChunk {
-          std::vector<char> slab;
-          std::vector<size_t> off;
-          std::vector<uint32_t> len;
-          std::vector<uint64_t> hash;
-          std::vector<uint8_t> skip;
-          size_t lo = 0, hi = 0;
-        };
-        std::vector<StripChunk> chunks(nChunks);
-        const size_t perChunk = (nAll + nChunks - 1) / nChunks;
-        for (size_t c = 0; c < nChunks; ++c) {
-          chunks[c].lo = std::min(nAll, c * perChunk);
-          chunks[c].hi = std::min(nAll, chunks[c].lo + perChunk);
-        }
-        parallelFor(nChunks, 1, [&](size_t cLo, size_t cHi, size_t) {
-          std::vector<char> tmp((size_t)w);
-          for (size_t c = cLo; c < cHi; ++c) {
-            auto& ch = chunks[c];
-            const size_t cnt = ch.hi - ch.lo;
-            if (cnt == 0) continue;
-            ch.slab.reserve(cnt * (size_t)std::max(1, w));
-            ch.off.resize(cnt, 0);
-            ch.len.resize(cnt, 0);
-            ch.hash.resize(cnt, 0);
-            ch.skip.assign(cnt, 0);
-            for (size_t i = 0; i < cnt; ++i) {
-              const size_t idx = ch.lo + i;
-              const char* p = nullptr;
-              if (idx < nP) {
-                p = paired->rowSeq((int)idx) + from;
-              } else {
-                const int row = (int)(idx - nP);
-                p = unpaired->rowSeq(row) + from;
-                if (row > 0 && allGaps(std::string_view(p, (size_t)w))) { ch.skip[i] = 1; continue; }
-              }
-              const size_t kl = stripGapsToDst(p, (size_t)w, tmp.data());
-              ch.off[i] = ch.slab.size();
-              ch.len[i] = (uint32_t)kl;
-              ch.slab.insert(ch.slab.end(), tmp.data(), tmp.data() + kl);
-              ch.hash[i] = hashBytes(tmp.data(), kl);
-            }
-          }
+      };
+      if (nProt >= 2) {
+        parallelFor(nProt, 1, [&](size_t lo, size_t hi, size_t) {
+          for (size_t pi = lo; pi < hi; ++pi) dedupeOne(pi);
         });
-        ArenaStringSet seen;
-        seen.init(nAll, nAll * (size_t)std::max(1, w / 2));
+      } else {
+        dedupeOne(0);
+      }
+    } else if (nProt > 0) {
+      // dedupe == 2: Stage 1 strips + hashes all chains' chunks in one parallel barrier directly into RawByteBuf slabs;
+      // Stage 2 deduplicates independent chains concurrently without copying keys into a second arena.
+      const size_t chunksPerRange = std::min<size_t>(16, std::max<size_t>(2, nAll / 512));
+      struct StripChunk {
+        RawByteBuf slab;
+        std::vector<size_t> off;
+        std::vector<uint32_t> len;
+        std::vector<uint64_t> hash;
+        std::vector<uint8_t> skip;
+        size_t lo = 0, hi = 0;
+      };
+      std::vector<std::vector<StripChunk>> rangeChunks(nProt);
+      const size_t perChunk = (nAll + chunksPerRange - 1) / chunksPerRange;
+      for (size_t pi = 0; pi < nProt; ++pi) {
+        rangeChunks[pi].resize(chunksPerRange);
+        for (size_t c = 0; c < chunksPerRange; ++c) {
+          rangeChunks[pi][c].lo = std::min(nAll, c * perChunk);
+          rangeChunks[pi][c].hi = std::min(nAll, rangeChunks[pi][c].lo + perChunk);
+        }
+      }
+      const size_t totalChunks = nProt * chunksPerRange;
+#if LF_MSA_X86_AVX2
+      const bool useAvx2 = msaHasAvx2();
+#else
+      const bool useAvx2 = false;
+#endif
+      parallelFor(totalChunks, 1, [&](size_t jLo, size_t jHi, size_t) {
+        for (size_t j = jLo; j < jHi; ++j) {
+          const size_t pi = j / chunksPerRange;
+          const size_t c = j - pi * chunksPerRange;
+          const auto& range = ranges[protRanges[pi]];
+          const int from = range.from, w = range.to - from;
+          auto& ch = rangeChunks[pi][c];
+          const size_t cnt = ch.hi - ch.lo;
+          if (cnt == 0) continue;
+          ch.slab.reserve(cnt * (size_t)std::max(1, w));
+          ch.off.resize(cnt, 0);
+          ch.len.resize(cnt, 0);
+          ch.hash.resize(cnt, 0);
+          ch.skip.assign(cnt, 0);
+          char* slabBase = (char*)ch.slab.data();
+          size_t slabPos = 0;
+          for (size_t i = 0; i < cnt; ++i) {
+            const size_t idx = ch.lo + i;
+            const char* p = nullptr;
+            if (idx < nP) {
+              p = paired->rowSeq((int)idx) + from;
+            } else {
+              const int row = (int)(idx - nP);
+              p = unpaired->rowSeq(row) + from;
+              if (row > 0 && allGaps(std::string_view(p, (size_t)w))) { ch.skip[i] = 1; continue; }
+            }
+            const size_t kl = stripGapsToDst(p, (size_t)w, slabBase + slabPos, useAvx2);
+            ch.off[i] = slabPos;
+            ch.len[i] = (uint32_t)kl;
+            ch.hash[i] = hashBytes(slabBase + slabPos, kl);
+            slabPos += kl;
+          }
+          ch.slab.setSize(slabPos);
+        }
+      });
+      auto dedupeOne = [&](size_t pi) {
+        const size_t k = protRanges[pi];
+        auto& chunks = rangeChunks[pi];
+        struct SliceSlot {
+          uint64_t hash = 0;
+          size_t off = 0;
+          uint32_t len = UINT32_MAX;
+          uint32_t chunk = 0;
+        };
+        const size_t sNeed = nAll > (std::numeric_limits<size_t>::max() >> 2) ? (nAll + 16) : (nAll * 2 + 16);
+        const size_t sCap = nextPow2(sNeed);
+        std::vector<SliceSlot> slots(sCap);
+        const size_t sMask = sCap - 1;
         std::vector<Ref> kept;
         kept.reserve(nAll);
-        for (size_t c = 0; c < nChunks; ++c) {
-          auto& ch = chunks[c];
+        for (size_t c = 0; c < chunksPerRange; ++c) {
+          const auto& ch = chunks[c];
           const size_t cnt = ch.hi - ch.lo;
+          const uint8_t* cSlab = ch.slab.data();
           for (size_t i = 0; i < cnt; ++i) {
-            if (i + 16 < cnt && !ch.skip[i + 16]) seen.prefetchSlot(ch.hash[i + 16]);
+            if (i + 16 < cnt && !ch.skip[i + 16]) prefetchWrite(&slots[(size_t)ch.hash[i + 16] & sMask]);
             if (ch.skip[i]) continue;
-            if (seen.insertWithHash(ch.slab.data() + ch.off[i], ch.len[i], ch.hash[i])) {
+            const uint64_t h = ch.hash[i];
+            const size_t off = ch.off[i];
+            const uint32_t kl = ch.len[i];
+            const uint8_t* ptr = cSlab + off;
+            size_t slotIdx = (size_t)h & sMask;
+            bool inserted = false;
+            for (;;) {
+              SliceSlot& s = slots[slotIdx];
+              if (s.len == UINT32_MAX) {
+                s.hash = h;
+                s.off = off;
+                s.len = kl;
+                s.chunk = (uint32_t)c;
+                inserted = true;
+                break;
+              }
+              if (s.hash == h && s.len == kl && (kl == 0 || std::memcmp(chunks[s.chunk].slab.data() + s.off, ptr, kl) == 0)) {
+                break;
+              }
+              slotIdx = (slotIdx + 1) & sMask;
+            }
+            if (inserted) {
               const size_t idx = ch.lo + i;
               if (idx < nP) kept.push_back({paired, (int)idx});
               else kept.push_back({unpaired, (int)(idx - nP)});
             }
           }
-          std::vector<char>().swap(ch.slab);
         }
         lists[k] = std::move(kept);
+      };
+      if (nProt >= 2) {
+        parallelFor(nProt, 1, [&](size_t lo, size_t hi, size_t) {
+          for (size_t pi = lo; pi < hi; ++pi) dedupeOne(pi);
+        });
+      } else {
+        dedupeOne(0);
       }
     }
   } else if (nRanges >= 2 && totalWork >= (size_t)256 * 1024) {
@@ -3901,6 +4430,16 @@ inline void writeU8FloatRow(const uint8_t* srcD, int L, float* dst) noexcept {
     _mm_storeu_ps(dst + c + 8, _mm_cvtepi32_ps(_mm_unpacklo_epi16(hi16, z)));
     _mm_storeu_ps(dst + c + 12, _mm_cvtepi32_ps(_mm_unpackhi_epi16(hi16, z)));
   }
+#elif LF_MSA_ARM_NEON
+  for (; c + 16 <= L; c += 16) {
+    const uint8x16_t b = vld1q_u8(srcD + c);
+    const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+    const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+    vst1q_f32(dst + c + 0, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))));
+    vst1q_f32(dst + c + 4, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))));
+    vst1q_f32(dst + c + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))));
+    vst1q_f32(dst + c + 12, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))));
+  }
 #endif
   for (; c < L; ++c) dst[c] = (float)srcD[c];
 }
@@ -3921,6 +4460,16 @@ inline void writeCodesIntRow(const int8_t* src, int L, int* dst) noexcept {
     _mm_storeu_si128((__m128i*)(dst + c + 8), _mm_unpacklo_epi16(hi16, shi16));
     _mm_storeu_si128((__m128i*)(dst + c + 12), _mm_unpackhi_epi16(hi16, shi16));
   }
+#elif LF_MSA_ARM_NEON
+  for (; c + 16 <= L; c += 16) {
+    const int8x16_t b = vld1q_s8(src + c);
+    const int16x8_t lo16 = vmovl_s8(vget_low_s8(b));
+    const int16x8_t hi16 = vmovl_s8(vget_high_s8(b));
+    vst1q_s32(dst + c + 0, vmovl_s16(vget_low_s16(lo16)));
+    vst1q_s32(dst + c + 4, vmovl_s16(vget_high_s16(lo16)));
+    vst1q_s32(dst + c + 8, vmovl_s16(vget_low_s16(hi16)));
+    vst1q_s32(dst + c + 12, vmovl_s16(vget_high_s16(hi16)));
+  }
 #endif
   for (; c < L; ++c) dst[c] = (int)src[c];
 }
@@ -3937,8 +4486,35 @@ inline void writeDelClippedRow(const uint8_t* srcD, int L, uint8_t clipMax, uint
     const __m128i v = _mm_loadu_si128((const __m128i*)(srcD + c));
     _mm_storeu_si128((__m128i*)(dst + c), _mm_min_epu8(v, mx));
   }
+#elif LF_MSA_ARM_NEON
+  const uint8x16_t mx = vdupq_n_u8(clipMax);
+  for (; c + 16 <= L; c += 16) {
+    vst1q_u8(dst + c, vminq_u8(vld1q_u8(srcD + c), mx));
+  }
 #endif
   for (; c < L; ++c) dst[c] = srcD[c] < clipMax ? srcD[c] : clipMax;
+}
+
+struct Af3CodeLuts {
+  std::array<int8_t, 256> prot;
+  std::array<int8_t, 256> rna;
+  std::array<int8_t, 256> dna;
+};
+
+inline const Af3CodeLuts& af3CodeLuts() {
+  static const Af3CodeLuts kLuts = [] {
+    Af3CodeLuts l{};
+    for (int i = 0; i < 256; ++i) {
+      int cp = af3MsaCode((char)i);
+      l.prot[(size_t)i] = (int8_t)(cp >= 0 ? cp : 20);
+      int cr = nucleicMsaCode("rna", (char)i);
+      l.rna[(size_t)i] = (int8_t)(cr >= 0 ? cr : 30);
+      int cd = nucleicMsaCode("dna", (char)i);
+      l.dna[(size_t)i] = (int8_t)(cd >= 0 ? cd : 30);
+    }
+    return l;
+  }();
+  return kLuts;
 }
 }  // namespace detail
 
@@ -3950,22 +4526,12 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
                                            int mainMsaCap = 0, const std::vector<int>* chainOfColumn = nullptr,
                                            bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
                                            int pairing = -1, const std::string* expectedQuery = nullptr,
-                                           bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false) {
-  static const std::array<int8_t, 256> PROT_LUT = [] {
-    std::array<int8_t, 256> t{};
-    for (int i = 0; i < 256; ++i) { int c = af3MsaCode((char)i); t[i] = (int8_t)(c >= 0 ? c : 20); }
-    return t;
-  }();
-  static const std::array<int8_t, 256> RNA_LUT = [] {
-    std::array<int8_t, 256> t{};
-    for (int i = 0; i < 256; ++i) { int c = nucleicMsaCode("rna", (char)i); t[i] = (int8_t)(c >= 0 ? c : 30); }
-    return t;
-  }();
-  static const std::array<int8_t, 256> DNA_LUT = [] {
-    std::array<int8_t, 256> t{};
-    for (int i = 0; i < 256; ++i) { int c = nucleicMsaCode("dna", (char)i); t[i] = (int8_t)(c >= 0 ? c : 30); }
-    return t;
-  }();
+                                           bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false,
+                                           uint8_t preEncodedMask = 0) {
+  const auto& luts = detail::af3CodeLuts();
+  const auto& PROT_LUT = luts.prot;
+  const auto& RNA_LUT = luts.rna;
+  const auto& DNA_LUT = luts.dna;
   std::vector<uint8_t> colKind;
   if (columnKinds) {
     colKind.resize(columnKinds->size(), 0);
@@ -3981,7 +4547,7 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     return k == 0 ? PROT_LUT[ch] : k == 1 ? RNA_LUT[ch] : DNA_LUT[ch];
   };
   struct Parsed { bool ok = false; detail::FlatA3m a; };
-  auto validateParsed = [&](Parsed& p) {
+  auto validateParsed = [&](Parsed& p, bool isEncoded) {
     if (!p.ok) return;
     if (columnKinds && p.a.length != (int)columnKinds->size())
       throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
@@ -3991,17 +4557,19 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     if (expectedQuery) {
       if (p.a.length != (int)expectedQuery->size()) throw std::runtime_error("MSA query has wrong aligned length");
       const char* q0 = p.a.rowSeq(0);
-      for (int c = 0; c < p.a.length; ++c)
-        if ((int)codeOfChar((unsigned char)q0[c], c) != (int)codeOfChar((unsigned char)(*expectedQuery)[c], c))
+      for (int c = 0; c < p.a.length; ++c) {
+        const int actual = isEncoded ? (int)(int8_t)q0[c] : (int)codeOfChar((unsigned char)q0[c], c);
+        if (actual != (int)codeOfChar((unsigned char)(*expectedQuery)[c], c))
           throw std::runtime_error("MSA query is not its sequence");
+      }
     }
   };
   Parsed paired{pairedOk, std::move(pairedA)};
   Parsed unpaired{unpairedOk, std::move(unpairedA)};
   Parsed profileBlock{profileOk, std::move(profileA)};
-  validateParsed(paired);
-  validateParsed(unpaired);
-  validateParsed(profileBlock);
+  validateParsed(paired, (preEncodedMask & 1u) != 0u);
+  validateParsed(unpaired, (preEncodedMask & 2u) != 0u);
+  validateParsed(profileBlock, (preEncodedMask & 4u) != 0u);
   if (paired.ok && unpaired.ok && paired.a.length != unpaired.a.length)
     throw std::runtime_error("paired and unpaired alignments have different lengths (" +
                              std::to_string(paired.a.length) + " vs " + std::to_string(unpaired.a.length) + ")");
@@ -4072,12 +4640,26 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
         const size_t uDepth = (size_t)unpaired.a.depth;
         std::vector<uint8_t> keep(uDepth, 0);
         detail::parallelFor(uDepth, 256, [&](size_t lo, size_t hi, size_t) {
+          const char* bPtrs[8];
+          uint64_t bHash[8];
+          size_t bIdx[8];
+          size_t bN = 0;
+          auto flushBatch = [&]() {
+            for (size_t b = 0; b < bN; ++b) detail::prefetchRead(&inPaired.slots[(size_t)bHash[b] & inPaired.mask]);
+            for (size_t b = 0; b < bN; ++b) {
+              if (!inPaired.containsWithHash(bPtrs[b], bHash[b])) keep[bIdx[b]] = 1;
+            }
+            bN = 0;
+          };
           for (size_t ru = lo; ru < hi; ++ru) {
             const char* p = unpaired.a.rowSeq((int)ru) + from;
             if (ru > 0 && detail::allGaps(std::string_view(p, (size_t)w))) continue;
-            if (inPaired.contains(p)) continue;
-            keep[ru] = 1;
+            bPtrs[bN] = p;
+            bHash[bN] = detail::hashBytes(p, (size_t)w);
+            bIdx[bN] = ru;
+            if (++bN == 8) flushBatch();
           }
+          if (bN > 0) flushBatch();
         });
         std::vector<int> rows;
         rows.reserve(uDepth);
@@ -4118,20 +4700,30 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     out.profileWidth = profL;
     const size_t msaBytes = totalMsa * (size_t)L;
     const size_t profBytes = (size_t)nProf * (size_t)profL;
+    const bool adoptProfSeq = profSrc && profBytes > 0 && profSrc->seq.size() == profBytes;
     const bool adoptProfDel = profSrc && profBytes > 0 && profSrc->del8.size() == profBytes;
+    const bool profIsUnpEncoded = adoptProfSeq && unpaired.ok && profSrc == &unpaired.a;
+    const bool profPreEncoded = profSrc && (profileBlock.ok ? ((preEncodedMask & 4u) != 0u) : ((preEncodedMask & 2u) != 0u));
+    // Encode profSrc in-place before scatter so out.profileMsa adopts its resident buffer in O(1) with zero double encoding.
+    if (adoptProfSeq && !profPreEncoded) detail::encodeFlatInPlace(*profSrc, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
     out.msa.resizeUninitialized(msaBytes);
     out.deletionMatrix.resizeUninitialized(msaBytes);
-    out.profileMsa.resizeUninitialized(profBytes);
+    if (!adoptProfSeq) out.profileMsa.resizeUninitialized(profBytes);
     if (!adoptProfDel) out.profileDel8.resizeUninitialized(profBytes);
     if (profSrc) out.profileDelOverflow = std::move(profSrc->delOverflow);
-    const size_t pEnd = (size_t)nProf;
+    const size_t pEnd = (adoptProfSeq && adoptProfDel) ? 0 : (size_t)nProf;
     const size_t pairEnd = pEnd + (size_t)nPaired;
-    const size_t totalWork = pEnd + totalMsa;
+    const size_t totalWork = pairEnd + (size_t)depth;
     auto fillAll = [&](size_t lo, size_t hi, size_t) {
       const size_t pHi = std::min(hi, pEnd);
       for (size_t r = lo; r < pHi; ++r) {
-        detail::encodeRowCharsToCodes(profSrc->rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
-                                      out.profileMsa.data() + r * (size_t)profL);
+        if (!adoptProfSeq) {
+          if (profPreEncoded)
+            std::memcpy(out.profileMsa.data() + r * (size_t)profL, profSrc->rowCodes((int)r), (size_t)profL);
+          else
+            detail::encodeRowCharsToCodes(profSrc->rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
+                                          out.profileMsa.data() + r * (size_t)profL);
+        }
         if (!adoptProfDel)
           std::memcpy(out.profileDel8.data() + r * (size_t)profL, profSrc->rowDel((int)r), (size_t)profL);
       }
@@ -4148,21 +4740,27 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
         const size_t outRow = (size_t)nPaired + (size_t)row;
         int8_t* dstM = out.msa.data() + outRow * (size_t)L;
         uint8_t* dstD = out.deletionMatrix.data() + outRow * (size_t)L;
-        std::memset(dstM, 21, (size_t)L);
-        std::memset(dstD, 0, (size_t)L);
         for (size_t k = 0; k < nRanges; ++k) {
+          const int from = ranges[k].from, w = ranges[k].to - from;
           if (row < (int)lists[k].size()) {
             const int src = lists[k][row];
-            const int from = ranges[k].from, w = ranges[k].to - from;
-            detail::encodeRowCharsToCodes(unpaired.a.rowSeq(src) + from, w, ckPtr ? ckPtr + from : nullptr,
-                                          PROT_LUT, RNA_LUT, DNA_LUT, dstM + from);
+            if (profIsUnpEncoded) {
+              std::memcpy(dstM + from, unpaired.a.rowCodes(src) + from, (size_t)w);
+            } else {
+              detail::encodeRowCharsToCodes(unpaired.a.rowSeq(src) + from, w, ckPtr ? ckPtr + from : nullptr,
+                                            PROT_LUT, RNA_LUT, DNA_LUT, dstM + from);
+            }
             std::memcpy(dstD + from, unpaired.a.rowDel(src) + from, (size_t)w);
+          } else {
+            std::memset(dstM + from, 21, (size_t)w);
+            std::memset(dstD + from, 0, (size_t)w);
           }
         }
       }
     };
-    if (msaBytes + profBytes >= (size_t)512 * 1024) detail::parallelFor(totalWork, 256, fillAll);
+    if (msaBytes + (pEnd ? profBytes : 0) >= (size_t)512 * 1024) detail::parallelFor(totalWork, 256, fillAll);
     else fillAll(0, totalWork, 0);
+    if (adoptProfSeq) out.profileMsa.adopt(std::move(profSrc->seq));
     if (adoptProfDel) out.profileDel8.adopt(std::move(profSrc->del8));
     out.unpairedFrom = depth == 0 ? 0 : nPaired + 1;
     out.hasProfile = true;
@@ -4173,8 +4771,8 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
   // (an alignment of the query alone gives applyProtenixMsa nothing to rebuild, so its second copy of the query goes here)
   const bool queryOnly = unpaired.ok && unpaired.a.depth == 1 && (!pairedRows.ok || pairedRows.a.depth <= 1);
   const bool resolved = pairing == 1 && unpaired.ok && (!protenixUnpairedMsa || queryOnly);
-  if (unpaired.ok) detail::encodeFlatInPlace(unpaired.a, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
-  if (pairedRows.ok) detail::encodeFlatInPlace(pairedRows.a, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
+  if (unpaired.ok && !(preEncodedMask & 2u)) detail::encodeFlatInPlace(unpaired.a, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
+  if (pairedRows.ok && !(preEncodedMask & 1u)) detail::encodeFlatInPlace(pairedRows.a, colKind, PROT_LUT, RNA_LUT, DNA_LUT);
 
   std::vector<int> pairedOrder;
   if (pairedRows.ok) {
@@ -4188,13 +4786,31 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
       }
       std::vector<std::pair<int, int>> order;
       order.reserve((size_t)pairedRows.a.depth);
-      for (int row = 1; row < pairedRows.a.depth; ++row) {
-        int k = 0;
-        const int8_t* s = pairedRows.a.rowCodes(row);
-        for (auto& r : ranges) {
-          if (!detail::allGapsCode21(s + r.from, (size_t)(r.to - r.from))) ++k;
+      const size_t nPRows = pairedRows.a.depth > 1 ? (size_t)(pairedRows.a.depth - 1) : 0;
+      if (nPRows >= 512 && nPRows * (size_t)pairedRows.a.length >= (size_t)256 * 1024) {
+        std::vector<int> hitCnt(nPRows, 0);
+        detail::parallelFor(nPRows, 256, [&](size_t lo, size_t hi, size_t) {
+          for (size_t idx = lo; idx < hi; ++idx) {
+            int k = 0;
+            const int8_t* s = pairedRows.a.rowCodes((int)idx + 1);
+            for (const auto& r : ranges) {
+              if (!detail::allGapsCode21(s + r.from, (size_t)(r.to - r.from))) ++k;
+            }
+            hitCnt[idx] = k;
+          }
+        });
+        for (size_t idx = 0; idx < nPRows; ++idx) {
+          if (hitCnt[idx] >= 2) order.push_back({(int)idx + 1, hitCnt[idx]});
         }
-        if (k >= 2) order.push_back({row, k});
+      } else {
+        for (int row = 1; row < pairedRows.a.depth; ++row) {
+          int k = 0;
+          const int8_t* s = pairedRows.a.rowCodes(row);
+          for (auto& r : ranges) {
+            if (!detail::allGapsCode21(s + r.from, (size_t)(r.to - r.from))) ++k;
+          }
+          if (k >= 2) order.push_back({row, k});
+        }
       }
       std::stable_sort(order.begin(), order.end(), [](auto& a, auto& b) { return a.second > b.second; });
       pairedOrder.reserve(order.size() + 1);
@@ -4252,13 +4868,27 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
         const size_t nCheck = (size_t)std::max(0, uDepth - 1);
         std::vector<uint8_t> keep(nCheck, 0);
         detail::parallelFor(nCheck, 256, [&](size_t lo, size_t hi, size_t) {
+          const char* bPtrs[8];
+          uint64_t bHash[8];
+          size_t bIdx[8];
+          size_t bN = 0;
+          auto flushBatch = [&]() {
+            for (size_t b = 0; b < bN; ++b) detail::prefetchRead(&seen.slots[(size_t)bHash[b] & seen.mask]);
+            for (size_t b = 0; b < bN; ++b) {
+              if (!seen.containsWithHash(bPtrs[b], bHash[b])) keep[bIdx[b]] = 1;
+            }
+            bN = 0;
+          };
           for (size_t idx = lo; idx < hi; ++idx) {
             const int row = (int)idx + 1;
             const int8_t* rp = uBase + (size_t)row * (size_t)L + (size_t)from;
             if (!fromJob && detail::allGapsCode21(rp, (size_t)w)) continue;
-            if (seen.contains((const char*)rp)) continue;
-            keep[idx] = 1;
+            bPtrs[bN] = (const char*)rp;
+            bHash[bN] = detail::hashBytes(rp, (size_t)w);
+            bIdx[bN] = idx;
+            if (++bN == 8) flushBatch();
           }
+          if (bN > 0) flushBatch();
         });
         std::vector<int> rows;
         rows.reserve(nCheck);
@@ -4323,21 +4953,25 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
   const bool adoptProfDirect = profFromUnp && profBytes > 0 &&
                                unpaired.a.seq.size() == profBytes && unpaired.a.del8.size() == profBytes;
   const bool assignProfDirect = profFromUnp && profBytes > 0 && !adoptProfDirect;
-  const bool adoptProfBlockDel = profFromBlock && profBytes > 0 && profileBlock.a.del8.size() == profBytes;
+  const bool profBlockEncoded = profFromBlock && ((preEncodedMask & 4u) != 0u);
+  const bool adoptProfBlockSeq = profFromBlock && profBytes > 0 && profileBlock.a.seq.size() == profBytes;
+  const bool adoptProfBlockBoth = profBlockEncoded && adoptProfBlockSeq && profileBlock.a.del8.size() == profBytes;
+  const bool adoptProfBlockDel = profFromBlock && !adoptProfBlockBoth && profBytes > 0 &&
+                                 profileBlock.a.del8.size() == profBytes;
   out.msa.resizeUninitialized(msaBytes);
   out.deletionMatrix.resizeUninitialized(msaBytes);
   if (assignProfDirect) {
     const int8_t* src = (const int8_t*)unpaired.a.seq.data();
     out.profileMsa.assign(src, src + profBytes);
     out.profileDel8.assign(unpaired.a.del8.data(), unpaired.a.del8.data() + profBytes);
-  } else if (!adoptProfDirect) {
-    out.profileMsa.resizeUninitialized(profBytes);
+  } else if (!adoptProfDirect && !adoptProfBlockBoth) {
+    if (!adoptProfBlockSeq) out.profileMsa.resizeUninitialized(profBytes);
     if (!adoptProfBlockDel) out.profileDel8.resizeUninitialized(profBytes);
   }
   if (profFromBlock) out.profileDelOverflow = std::move(profileBlock.a.delOverflow);
   else if (profFromUnp) out.profileDelOverflow = std::move(unpaired.a.delOverflow);
 
-  const size_t pEnd = (adoptProfDirect || assignProfDirect) ? 0 : (size_t)nProf;
+  const size_t pEnd = (adoptProfDirect || assignProfDirect || adoptProfBlockBoth) ? 0 : (size_t)nProf;
   const size_t pairEnd = pEnd + (size_t)nOutPaired;
   const size_t totalWorkRows = pairEnd + (size_t)nOutUnpaired;
   const size_t nDedupRanges = dedupRanges.size();
@@ -4345,8 +4979,17 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
     const size_t pHi = std::min(hi, pEnd);
     if (lo < pHi) {
       for (size_t r = lo; r < pHi; ++r) {
-        detail::encodeRowCharsToCodes(profileBlock.a.rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
-                                      out.profileMsa.data() + r * (size_t)profL);
+        if (adoptProfBlockSeq) {
+          if (!profBlockEncoded) {
+            detail::encodeRowCharsToCodes(profileBlock.a.rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
+                                          (int8_t*)profileBlock.a.seq.data() + r * (size_t)profL);
+          }
+        } else if (profBlockEncoded) {
+          std::memcpy(out.profileMsa.data() + r * (size_t)profL, profileBlock.a.rowCodes((int)r), (size_t)profL);
+        } else {
+          detail::encodeRowCharsToCodes(profileBlock.a.rowSeq((int)r), profL, ckPtr, PROT_LUT, RNA_LUT, DNA_LUT,
+                                        out.profileMsa.data() + r * (size_t)profL);
+        }
         if (!adoptProfBlockDel)
           std::memcpy(out.profileDel8.data() + r * (size_t)profL, profileBlock.a.rowDel((int)r), (size_t)profL);
       }
@@ -4367,14 +5010,15 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
         const int row = unpairedStart + (int)i;
         int8_t* dstM = out.msa.data() + ((size_t)nOutPaired + i) * (size_t)msaL;
         uint8_t* dstD = out.deletionMatrix.data() + ((size_t)nOutPaired + i) * (size_t)msaL;
-        std::memset(dstM, 21, (size_t)uL);
-        std::memset(dstD, 0, (size_t)uL);
         for (size_t k = 0; k < nDedupRanges; ++k) {
+          const int from = dedupRanges[k].first, w = dedupRanges[k].second - from;
           if (row < (int)dedupLists[k].size()) {
             const int srcRow = dedupLists[k][row];
-            const int from = dedupRanges[k].first, w = dedupRanges[k].second - from;
             std::memcpy(dstM + from, unpaired.a.rowCodes(srcRow) + from, (size_t)w);
             detail::writeDelClippedRow(unpaired.a.rowDel(srcRow) + from, w, 127, dstD + from);
+          } else {
+            std::memset(dstM + from, 21, (size_t)w);
+            std::memset(dstD + from, 0, (size_t)w);
           }
         }
       }
@@ -4397,8 +5041,12 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
   if (adoptProfDirect) {
     out.profileMsa.adopt(std::move(unpaired.a.seq));
     out.profileDel8.adopt(std::move(unpaired.a.del8));
-  } else if (adoptProfBlockDel) {
+  } else if (adoptProfBlockBoth) {
+    out.profileMsa.adopt(std::move(profileBlock.a.seq));
     out.profileDel8.adopt(std::move(profileBlock.a.del8));
+  } else {
+    if (adoptProfBlockSeq) out.profileMsa.adopt(std::move(profileBlock.a.seq));
+    if (adoptProfBlockDel) out.profileDel8.adopt(std::move(profileBlock.a.del8));
   }
   out.hasProfile = true;
   out.unpairedFrom = nOutUnpaired == 0 ? 0 : unpairedFrom;
@@ -4412,12 +5060,34 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
                                      bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
                                      int pairing = -1, const std::string* expectedQuery = nullptr,
                                      bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false) {
-  struct Parsed { bool ok = false; detail::FlatA3m a; };
+  const bool canPreEncode = mainMsaCap == 0 && !protenixUnpairedMsa && !dedupeUnpaired && !rf3ProfileMsa && !if2ProfileMsa;
+  std::vector<uint8_t> preColKind;
+  detail::FlatEncodeSpec encSpec;
+  const detail::FlatEncodeSpec* encPtr = nullptr;
+  if (canPreEncode) {
+    const auto& luts = detail::af3CodeLuts();
+    if (columnKinds) {
+      preColKind.resize(columnKinds->size(), 0);
+      for (size_t c = 0; c < columnKinds->size(); ++c) {
+        if ((*columnKinds)[c] == "rna") preColKind[c] = 1;
+        else if ((*columnKinds)[c] == "dna") preColKind[c] = 2;
+      }
+      encSpec.colKind = preColKind.data();
+      encSpec.colKindLen = (int)preColKind.size();
+    }
+    encSpec.protLut = &luts.prot;
+    encSpec.rnaLut = &luts.rna;
+    encSpec.dnaLut = &luts.dna;
+    encPtr = &encSpec;
+  }
+  struct Parsed { bool ok = false; bool encoded = false; detail::FlatA3m a; };
   auto parse = [&](bool has, const std::string& text, size_t threads = 8) {
     Parsed p;
     if (!has || detail::isBlankView(text)) return p;
-    if (!detail::tryParseA3mFlat(text, columnKinds != nullptr, p.a, threads))
+    if (!detail::tryParseA3mFlat(text, columnKinds != nullptr, p.a, threads, encPtr, &p.encoded)) {
       p.a = detail::flatOf(parseA3m(text, columnKinds != nullptr));
+      p.encoded = false;
+    }
     if (columnKinds && p.a.length != (int)columnKinds->size())
       throw std::runtime_error("the alignment is " + std::to_string(p.a.length) + " columns and its chains " + std::to_string(columnKinds->size()));
     if (chainOfColumn && (int)chainOfColumn->size() < p.a.length)
@@ -4437,10 +5107,13 @@ inline FlatMsaRows af3MsaFromA3mFlat(const Alignment& alignment, const std::vect
   } else {
     unpaired = parse(true, alignment.single, 8);
   }
+  const uint8_t preMask = (uint8_t)((paired.encoded ? 1u : 0u) |
+                                    (unpaired.encoded ? 2u : 0u) |
+                                    (profileBlock.encoded ? 4u : 0u));
   return af3MsaFromPreparsedFlat(paired.ok, std::move(paired.a), unpaired.ok, std::move(unpaired.a),
                                  profileBlock.ok, std::move(profileBlock.a), columnKinds,
                                  mainMsaCap, chainOfColumn, protenixUnpairedMsa, rf3ProfileMsa, if2ProfileMsa,
-                                 pairing, expectedQuery, mainMsaKeepRepeats, dedupeUnpaired);
+                                 pairing, expectedQuery, mainMsaKeepRepeats, dedupeUnpaired, preMask);
 }
 
 // Unpack contiguous FlatMsaRows into row-of-vectors MsaRows with bit-exact codes, deletions, and sparse >255 profile overflow.
