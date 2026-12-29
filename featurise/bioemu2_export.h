@@ -28,6 +28,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "chain_letters.h"
 #include "bioemu2_features.h"
 #include "af3_export.h"
 #include "inchi_order.h"   // (BioEmu2's SMILES ligand: the InChI round trip)
@@ -900,6 +901,11 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     }
   }
 
+  // each chain's letter in the PDB records and the bonds (chain_letters.h)
+  std::vector<std::string> chainIdsInOrder;
+  for (const auto& ch : job.chains) chainIdsInOrder.push_back(ch.id);
+  const std::vector<char> pdbLetters = pdbChainLetters(chainIdsInOrder);
+
   std::string propagateFrom = args.option("propagate-from");
   double propagationSteps = 1.0;
   if (!args.option("propagation-steps").empty()) {
@@ -914,11 +920,9 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     const double lagNs = lf::jsNumberOf(rawLag);
     if (!std::isfinite(lagNs) || !(lagNs > 0))
       throw std::runtime_error("BioEmu2 --lag-ns=" + rawLag + ": want a positive finite number");
-    static const std::string PROPAGATE_CHAINS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     std::map<std::string, std::string> letterOf;
     for (size_t c = 0; c < job.chains.size(); ++c)
-      letterOf[job.chains[c].id] = job.chains[c].id.size() == 1
-          ? job.chains[c].id : std::string(1, PROPAGATE_CHAINS[c % PROPAGATE_CHAINS.size()]);
+      letterOf[job.chains[c].id] = std::string(1, pdbLetters[c]);
     std::vector<float> flat = propagationFrame(propagateFrom, F, outputResidue, letterOf);
     std::vector<double> asDoubles(flat.begin(), flat.end());
     bioemu2::addPropagation(F, asDoubles, lagNs);
@@ -1038,7 +1042,6 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   const bool hasDeclared = !declared.empty();
 
   // the structure's records and the output's tokens, in the job's chain order
-  static const std::string CHAIN_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   const size_t nChains = job.chains.size();
   const size_t nAtomKeys = F.atomKeys.size();
   std::vector<std::vector<int>> atomsOfChain(nChains);
@@ -1072,7 +1075,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
       auto it = chainIdxById.find(id);
       if (it == chainIdxById.end()) return id;
       const size_t c = it->second;
-      return id.size() == 1 ? id : std::string(1, CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()]);
+      return std::string(1, pdbLetters[c]);
     };
     linkBonds.reserve(declared.size());
     linkResidueTargets.reserve(declared.size() * 2 + 1);
@@ -1142,7 +1145,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
         if (nm != numbering.output.end()) outResMap = &nm->second;
       }
     }
-    const char letterChar = id.size() == 1 ? id[0] : CHAIN_CHARACTERS[c % CHAIN_CHARACTERS.size()];
+    const char letterChar = pdbLetters[c];
     int lastToken = -1;
     for (int atom : atomsOfChain[c]) {
       const auto& ak = F.atomKeys[(size_t)atom];
