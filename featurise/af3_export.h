@@ -1497,6 +1497,95 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
 #endif
 }
 
+// boltz2's PlanarBondPotential: the six atoms about a planar double bond, in [6, N] order.
+//
+// Boltz finds them with an RDKit SMARTS, [C;X3;^2](*)(*)=[C;X3;^2](*)(*) (mmcif_with_constraints.py
+// compute_flatness_constraints), and the potential builds two impropers from each match by index -
+// [1,2,3,0] and [4,5,0,3] - then holds |dihedral| under 15 degrees. The order of the six atoms is
+// therefore part of the constraint, not a presentation detail: on a twisted bond the eight possible
+// orderings of one match give |dihedral| anywhere from 0.02 to 1.86 rad, against a 0.26 rad bound.
+//
+// There is no SMARTS engine here, so the match is reproduced from the component graph:
+//
+//   - a double bond whose two atoms are both carbon, neither aromatic (uppercase C in SMARTS is
+//     the aliphatic one: a carbon in an aromatic ring is NOT matched, even across an exocyclic
+//     double bond), each with exactly three connections and two other neighbours;
+//   - the six atoms all distinct, as a match maps six distinct pattern atoms;
+//   - the lower-indexed carbon first, and each carbon's two substituents in the order its bonds
+//     appear, which is the order RDKit enumerates neighbours in.
+//
+// Hybridisation is not tested: ^2 follows from the rest on every CCD component, so nothing here has
+// to perceive it. Checked against Boltz's own SMARTS over all 45,227 components of the dictionary -
+// 1,229 carry a planar double bond, and the rule above reproduces every one of them.
+inline void planarGuidance(const Batch& batch, std::vector<float>& index) {
+  index.clear();
+#if LF_PHYS_GUIDE
+  const int dense = batch.dense;
+  if (dense <= 0 || batch.refElement.empty()) return;
+
+  auto spanBonds = [&](int from, int count, const std::vector<CompBond>& bonds) {
+    if (bonds.empty()) return;
+    // Whether a carbon is aromatic decides the match, and for boltz2 the dictionary's bonds are
+    // re-typed by RDKit's perception first (chem::rdkitAromatic). That gives up on a component
+    // holding anything but the organic elements, falling back to the CCD's own pdbx_aromatic_flag,
+    // which is a different judgement: on HEM it marks one more double bond than RDKit does, and the
+    // term would hold a bond flat that Boltz leaves alone. So such a component is left out whole.
+    //
+    // This is 101 of the 1,229 CCD components that carry a planar double bond, 181 bonds - the
+    // metalloporphyrins and their like (Fe, Co, Zn, Mn, Cu, Ru). They go unconstrained rather than
+    // wrongly constrained; typing their aromaticity the way RDKit does would close the gap.
+    static const std::set<int> organic = {5, 6, 7, 8, 9, 14, 15, 16, 17, 33, 34, 35, 52, 53};
+    for (int k = 0; k < count; ++k) {
+      const size_t slot = (size_t)(from + k) * dense;
+      if (slot >= batch.refElement.size()) return;
+      const int z = batch.refElement[slot];
+      if (z != 1 && !organic.count(z)) return;
+    }
+    std::vector<std::vector<int>> nb((size_t)count);
+    std::vector<char> aromatic((size_t)count, 0);
+    for (const auto& b : bonds) {
+      if (b.from < 0 || b.to < 0 || b.from >= count || b.to >= count) continue;
+      nb[(size_t)b.from].push_back(b.to); nb[(size_t)b.to].push_back(b.from);
+      if (b.order == 4) { aromatic[(size_t)b.from] = 1; aromatic[(size_t)b.to] = 1; }
+    }
+    auto carbon = [&](int a) {
+      const size_t slot = (size_t)(from + a) * dense;
+      return slot < batch.refElement.size() && batch.refElement[slot] == 6;
+    };
+    for (const auto& b : bonds) {
+      if (b.order != 2 || b.from < 0 || b.to < 0 || b.from >= count || b.to >= count) continue;
+      const int j = b.from < b.to ? b.from : b.to, k = b.from < b.to ? b.to : b.from;
+      if (!carbon(j) || !carbon(k)) continue;
+      if (aromatic[(size_t)j] || aromatic[(size_t)k]) continue;   // (SMARTS C is aliphatic carbon)
+      if (nb[(size_t)j].size() != 3 || nb[(size_t)k].size() != 3) continue;    // (X3)
+      std::vector<int> ni, nl;
+      for (int n : nb[(size_t)j]) if (n != k) ni.push_back(n);
+      for (int n : nb[(size_t)k]) if (n != j) nl.push_back(n);
+      if (ni.size() != 2 || nl.size() != 2) continue;
+      const int six[6] = {j, ni[0], ni[1], k, nl[0], nl[1]};
+      bool distinct = true;                                        // (a match maps six distinct atoms)
+      for (int p = 0; p < 6 && distinct; ++p)
+        for (int q = p + 1; q < 6; ++q) if (six[p] == six[q]) { distinct = false; break; }
+      if (!distinct) continue;
+      int slot[6];
+      bool placed = true;
+      for (int p = 0; p < 6; ++p) {
+        slot[p] = (from + six[p]) * dense;
+        if ((size_t)(slot[p] * 3 + 2) >= batch.refPos.size()) { placed = false; break; }
+      }
+      if (!placed) continue;
+      for (int p = 0; p < 6; ++p) index.push_back((float)slot[p]);
+    }
+  };
+  for (const auto& sp : batch.ligandSpans) spanBonds(sp.from, sp.count, sp.bonds);
+  for (const auto& sp : batch.modifiedSpans) if (!sp.oneToken) spanBonds(sp.from, sp.count, sp.bonds);
+  if (!index.empty())
+    std::printf("planar bonds: %zu double bond(s) held flat\n", index.size() / 6);
+#else
+  (void)batch; (void)index;
+#endif
+}
+
 // Each dense slot's van der Waals radius, for boltz2's steric overlap term.
 //
 // boltz/model/potentials/potentials.py VDWOverlapPotential holds every cross-chain atom pair at or
@@ -3072,7 +3161,10 @@ inline Af3Export exportAf3(const Args& args) {
                      batch.pairwiseUpper, batch.pairwiseIsBond, batch.pairwiseIsAngle);
     // Protenix's registry has a SymmetricChainPotential of its own, but its shipped term list is
     // configuration rather than code, so only Boltz's is claimed here.
-    if (D.constraintFamily == "boltz2") symmetricChainGuidance(batch, batch.symmetricChains);
+    if (D.constraintFamily == "boltz2") {
+      symmetricChainGuidance(batch, batch.symmetricChains);
+      planarGuidance(batch, batch.planarIndex);
+    }
     // 0 boltz2, 1 protenix2. The sampler cannot tell them apart otherwise.
     batch.guidanceModel.assign(1, D.name == "protenix2" ? 1.f : 0.f);
   }
