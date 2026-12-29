@@ -9132,11 +9132,13 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
       continue;
     }
     using V8f = float __attribute__((vector_size(32)));
-    const V8f d0 = reinterpret_cast<V8f>(_mm256_sub_ps(vCbi0, _mm256_loadu_ps(cbX + j)));
-    const V8f d1 = reinterpret_cast<V8f>(_mm256_sub_ps(vCbi1, _mm256_loadu_ps(cbY + j)));
-    const V8f d2c = reinterpret_cast<V8f>(_mm256_sub_ps(vCbi2, _mm256_loadu_ps(cbZ + j)));
+    const V8f ds[3] = {
+      reinterpret_cast<V8f>(_mm256_sub_ps(vCbi0, _mm256_loadu_ps(cbX + j))),
+      reinterpret_cast<V8f>(_mm256_sub_ps(vCbi1, _mm256_loadu_ps(cbY + j))),
+      reinterpret_cast<V8f>(_mm256_sub_ps(vCbi2, _mm256_loadu_ps(cbZ + j)))
+    };
     V8f vd2v = reinterpret_cast<V8f>(vZero);
-    vd2v += d0 * d0; vd2v += d1 * d1; vd2v += d2c * d2c;
+    for (int x = 0; x < 3; ++x) vd2v += ds[x] * ds[x];
     const __m256 vd2 = reinterpret_cast<__m256>(vd2v);
     const __m256i vBin = geom_detail::hf3DistogramBin8Avx2(vd2, lowerHi);
     const __m256 vFr = _mm256_mul_ps(vFmi, _mm256_loadu_ps(frameMask + j));
@@ -9146,15 +9148,20 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     __m256 vU0 = vZero, vU1 = vZero, vU2 = vZero;
     const bool anyFrame = _mm256_movemask_ps(_mm256_cmp_ps(vR39, vZero, _CMP_NEQ_UQ)) != 0;
     if (anyFrame) {
-      const V8f dx0 = reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caX + j), vCai0));
-      const V8f dx1 = reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caY + j), vCai1));
-      const V8f dx2 = reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caZ + j), vCai2));
-      V8f vv0v = reinterpret_cast<V8f>(vZero);
-      vv0v += reinterpret_cast<V8f>(vR0) * dx0; vv0v += reinterpret_cast<V8f>(vR3) * dx1; vv0v += reinterpret_cast<V8f>(vR6) * dx2;
-      V8f vv1v = reinterpret_cast<V8f>(vZero);
-      vv1v += reinterpret_cast<V8f>(vR1) * dx0; vv1v += reinterpret_cast<V8f>(vR4) * dx1; vv1v += reinterpret_cast<V8f>(vR7) * dx2;
-      V8f vv2v = reinterpret_cast<V8f>(vZero);
-      vv2v += reinterpret_cast<V8f>(vR2) * dx0; vv2v += reinterpret_cast<V8f>(vR5) * dx1; vv2v += reinterpret_cast<V8f>(vR8) * dx2;
+      const V8f dx[3] = {
+        reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caX + j), vCai0)),
+        reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caY + j), vCai1)),
+        reinterpret_cast<V8f>(_mm256_sub_ps(_mm256_loadu_ps(caZ + j), vCai2))
+      };
+      const V8f rr0[3] = {reinterpret_cast<V8f>(vR0), reinterpret_cast<V8f>(vR3), reinterpret_cast<V8f>(vR6)};
+      const V8f rr1[3] = {reinterpret_cast<V8f>(vR1), reinterpret_cast<V8f>(vR4), reinterpret_cast<V8f>(vR7)};
+      const V8f rr2[3] = {reinterpret_cast<V8f>(vR2), reinterpret_cast<V8f>(vR5), reinterpret_cast<V8f>(vR8)};
+      V8f vv0v = reinterpret_cast<V8f>(vZero), vv1v = reinterpret_cast<V8f>(vZero), vv2v = reinterpret_cast<V8f>(vZero);
+      for (int d = 0; d < 3; ++d) {
+        vv0v += rr0[d] * dx[d];
+        vv1v += rr1[d] * dx[d];
+        vv2v += rr2[d] * dx[d];
+      }
       const V8f vNormSq = reinterpret_cast<V8f>(vEps) + vv0v * vv0v + vv1v * vv1v + vv2v * vv2v;
       const __m256 vNorm = _mm256_sqrt_ps(reinterpret_cast<__m256>(vNormSq));
       vU0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_div_ps(reinterpret_cast<__m256>(vv0v), vNorm), vFr), vAsym);
@@ -9231,9 +9238,9 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     int* oI = StreamStores ? ti : (idxRow + dst);
     float* oV = StreamStores ? tv : (valRow + dst);
     int m = 0;
-    const float d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2c = cbi2 - cbZ[j];
+    const float ds[3] = {cbi0 - cbX[j], cbi1 - cbY[j], cbi2 - cbZ[j]};
     float d2 = 0.0f;
-    d2 += d0 * d0; d2 += d1 * d1; d2 += d2c * d2c;
+    for (int x = 0; x < 3; ++x) d2 += ds[x] * ds[x];
     if (d2 > lowerHi[0] && d2 < 1e8f) {
       int loB = 0, hiB = 38;
       while (loB < hiB) {
@@ -9247,14 +9254,16 @@ inline int sparseHf3RowAvx2(int i, int tokens, const float* asymRow,
     const float r39 = fr * asym;
     if (r39 != 0.0f) {
       oI[m] = 39; oV[m] = r39; ++m;
-      const float dx0 = caX[j] - cai0, dx1 = caY[j] - cai1, dx2 = caZ[j] - cai2;
-      float v0 = 0.0f; v0 += ri[0] * dx0; v0 += ri[3] * dx1; v0 += ri[6] * dx2;
-      float v1 = 0.0f; v1 += ri[1] * dx0; v1 += ri[4] * dx1; v1 += ri[7] * dx2;
-      float v2 = 0.0f; v2 += ri[2] * dx0; v2 += ri[5] * dx1; v2 += ri[8] * dx2;
-      const float norm = std::sqrt(1e-6f + v0 * v0 + v1 * v1 + v2 * v2);
-      const float u0 = v0 / norm * fr * asym;
-      const float u1 = v1 / norm * fr * asym;
-      const float u2 = v2 / norm * fr * asym;
+      const float dx[3] = {caX[j] - cai0, caY[j] - cai1, caZ[j] - cai2};
+      float v[3];
+      for (int k = 0; k < 3; ++k) {
+        v[k] = 0.0f;
+        for (int d = 0; d < 3; ++d) v[k] += ri[d * 3 + k] * dx[d];
+      }
+      const float norm = std::sqrt(1e-6f + v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+      const float u0 = v[0] / norm * fr * asym;
+      const float u1 = v[1] / norm * fr * asym;
+      const float u2 = v[2] / norm * fr * asym;
       if (u0 != 0.0f) { oI[m] = 40; oV[m] = u0; ++m; }
       if (u1 != 0.0f) { oI[m] = 41; oV[m] = u1; ++m; }
       if (u2 != 0.0f) { oI[m] = 42; oV[m] = u2; ++m; }
@@ -9401,9 +9410,9 @@ inline int sparseHf3RowNeon(int i, int tokens, const float* asymRow,
     int* oI = idxRow + dst;
     float* oV = valRow + dst;
     int m = 0;
-    const float d0 = cbi0 - cbX[j], d1 = cbi1 - cbY[j], d2c = cbi2 - cbZ[j];
+    const float ds[3] = {cbi0 - cbX[j], cbi1 - cbY[j], cbi2 - cbZ[j]};
     float d2 = 0.0f;
-    d2 += d0 * d0; d2 += d1 * d1; d2 += d2c * d2c;
+    for (int x = 0; x < 3; ++x) d2 += ds[x] * ds[x];
     if (d2 > lowerHi[0] && d2 < 1e8f) {
       int loB = 0, hiB = 38;
       while (loB < hiB) {
@@ -9417,14 +9426,16 @@ inline int sparseHf3RowNeon(int i, int tokens, const float* asymRow,
     const float r39 = fr * asym;
     if (r39 != 0.0f) {
       oI[m] = 39; oV[m] = r39; ++m;
-      const float dx0 = caX[j] - cai0, dx1 = caY[j] - cai1, dx2 = caZ[j] - cai2;
-      float v0 = 0.0f; v0 += ri[0] * dx0; v0 += ri[3] * dx1; v0 += ri[6] * dx2;
-      float v1 = 0.0f; v1 += ri[1] * dx0; v1 += ri[4] * dx1; v1 += ri[7] * dx2;
-      float v2 = 0.0f; v2 += ri[2] * dx0; v2 += ri[5] * dx1; v2 += ri[8] * dx2;
-      const float norm = std::sqrt(1e-6f + v0 * v0 + v1 * v1 + v2 * v2);
-      const float u0 = v0 / norm * fr * asym;
-      const float u1 = v1 / norm * fr * asym;
-      const float u2 = v2 / norm * fr * asym;
+      const float dx[3] = {caX[j] - cai0, caY[j] - cai1, caZ[j] - cai2};
+      float v[3];
+      for (int k = 0; k < 3; ++k) {
+        v[k] = 0.0f;
+        for (int d = 0; d < 3; ++d) v[k] += ri[d * 3 + k] * dx[d];
+      }
+      const float norm = std::sqrt(1e-6f + v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+      const float u0 = v[0] / norm * fr * asym;
+      const float u1 = v[1] / norm * fr * asym;
+      const float u2 = v[2] / norm * fr * asym;
       if (u0 != 0.0f) { oI[m] = 40; oV[m] = u0; ++m; }
       if (u1 != 0.0f) { oI[m] = 41; oV[m] = u1; ++m; }
       if (u2 != 0.0f) { oI[m] = 42; oV[m] = u2; ++m; }
@@ -9596,11 +9607,9 @@ inline void sparseHf3RowsWithSink(const TemplateSlot* t, const std::vector<int>&
           if (m > tk) tk = m;
           continue;
         }
-        const float d0 = cbi0 - cbX[j];
-        const float d1 = cbi1 - cbY[j];
-        const float d2c = cbi2 - cbZ[j];
+        const float ds[3] = {cbi0 - cbX[j], cbi1 - cbY[j], cbi2 - cbZ[j]};
         float d2 = 0.0f;
-        d2 += d0 * d0; d2 += d1 * d1; d2 += d2c * d2c;
+        for (int x = 0; x < 3; ++x) d2 += ds[x] * ds[x];
         if (asym != 0.0f && d2 > lower[0] && d2 < 1e8f) {
           int loB = 0, hiB = 38;
           while (loB < hiB) {
@@ -9617,16 +9626,16 @@ inline void sparseHf3RowsWithSink(const TemplateSlot* t, const std::vector<int>&
         const float r39 = fr * asym;
         if (r39 != 0.0f) { idxRow[dst + m] = 39; valRow[dst + m] = r39; ++m; }
         if (!allFinite || (fr != 0.0f && asym != 0.0f)) {
-          const float dx0 = caX[j] - cai0;
-          const float dx1 = caY[j] - cai1;
-          const float dx2 = caZ[j] - cai2;
-          float v0 = 0.0f; v0 += ri[0] * dx0; v0 += ri[3] * dx1; v0 += ri[6] * dx2;
-          float v1 = 0.0f; v1 += ri[1] * dx0; v1 += ri[4] * dx1; v1 += ri[7] * dx2;
-          float v2 = 0.0f; v2 += ri[2] * dx0; v2 += ri[5] * dx1; v2 += ri[8] * dx2;
-          const float norm = std::sqrt(1e-6f + v0 * v0 + v1 * v1 + v2 * v2);
-          const float u0 = v0 / norm * fr * asym;
-          const float u1 = v1 / norm * fr * asym;
-          const float u2 = v2 / norm * fr * asym;
+          const float dx[3] = {caX[j] - cai0, caY[j] - cai1, caZ[j] - cai2};
+          float v[3];
+          for (int k = 0; k < 3; ++k) {
+            v[k] = 0.0f;
+            for (int d = 0; d < 3; ++d) v[k] += ri[d * 3 + k] * dx[d];
+          }
+          const float norm = std::sqrt(1e-6f + v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+          const float u0 = v[0] / norm * fr * asym;
+          const float u1 = v[1] / norm * fr * asym;
+          const float u2 = v[2] / norm * fr * asym;
           if (u0 != 0.0f) { idxRow[dst + m] = 40; valRow[dst + m] = u0; ++m; }
           if (u1 != 0.0f) { idxRow[dst + m] = 41; valRow[dst + m] = u1; ++m; }
           if (u2 != 0.0f) { idxRow[dst + m] = 42; valRow[dst + m] = u2; ++m; }
