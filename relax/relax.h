@@ -16,10 +16,14 @@
 #include <string>
 #include <vector>
 #include <algorithm>
-#if defined(__AVX2__)
+#include <cstdint>
+#include <cstring>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__AVX2__)
 #include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -671,21 +675,34 @@ inline System buildSystem(const Structure& s) {
             if (md) for (size_t k = 0; k < md->k.size(); k++) if (md->k[k] != 0) S.torsions.push_back({ma[0], ma[1], ma[2], ma[3], md->per[k], md->phase[k], md->k[k]});
         }
     }
-    std::vector<std::pair<long long, int>> seen;    // (pair, bonds apart): each pair at the fewest, in pair order
-    seen.reserve((size_t)S.n * 24);
-    auto key = [&](int a, int b) { const auto k = std::minmax(a, b); return (long long)k.first * S.n + k.second; };
-    for (int i = 0; i < S.n; i++) {
-        for (int j : nb[i]) seen.push_back({key(i, j), 1});
-        for (int j : nb[i]) for (int l : nb[j]) if (l != i) seen.push_back({key(i, l), 2});
-        for (int j : nb[i]) for (int l : nb[j]) for (int m : nb[l]) if (m != j && m != i) seen.push_back({key(i, m), 3});
-    }
-    std::sort(seen.begin(), seen.end());
     S.exceptions.reserve((size_t)S.n * 6);
-    for (size_t q = 0; q < seen.size(); q++) {
-        if (q > 0 && seen[q].first == seen[q - 1].first) continue;
-        const int i = (int)(seen[q].first / S.n), j = (int)(seen[q].first % S.n), d = seen[q].second;
-        if (d < 3) S.exceptions.push_back({i, j, 0, 1, 0});
-        else S.exceptions.push_back({i, j, 0.833333 * S.q[i] * S.q[j], 0.5 * (S.sig[i] + S.sig[j]), 0.5 * std::sqrt(S.eps[i] * S.eps[j])});
+    std::vector<unsigned char> minD((size_t)S.n, 0);
+    std::vector<int> touched;
+    touched.reserve(32);
+    for (int i = 0; i < S.n; i++) {
+        touched.clear();
+        for (int j : nb[i]) {
+            if (j > i) {
+                if (!minD[j]) { touched.push_back(j); minD[j] = 1; }
+                else if (minD[j] > 1) minD[j] = 1;
+            }
+            for (int l : nb[j]) if (l != i) {
+                if (l > i) {
+                    if (!minD[l]) { touched.push_back(l); minD[l] = 2; }
+                    else if (minD[l] > 2) minD[l] = 2;
+                }
+                for (int m : nb[l]) if (m != j && m > i) {
+                    if (!minD[m]) { touched.push_back(m); minD[m] = 3; }
+                }
+            }
+        }
+        std::sort(touched.begin(), touched.end());
+        for (int j : touched) {
+            const unsigned char d = minD[j];
+            minD[j] = 0;
+            if (d < 3) S.exceptions.push_back({i, j, 0, 1, 0});
+            else S.exceptions.push_back({i, j, 0.833333 * S.q[i] * S.q[j], 0.5 * (S.sig[i] + S.sig[j]), 0.5 * std::sqrt(S.eps[i] * S.eps[j])});
+        }
     }
     return S;
 }
@@ -741,6 +758,17 @@ namespace detail {
 #define OMM_RELAX_RESTRICT
 #endif
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__FMA__) && (!defined(__APPLE__) || defined(OMM_RELAX_FORCE_RUNTIME_DISPATCH))
+#define OMM_RELAX_X86_DYN 1
+inline int x86SimdLevel() {
+    static const int lvl = __builtin_cpu_supports("avx512f") ? 2 : (__builtin_cpu_supports("avx2") ? 1 : 0);
+    return lvl;
+}
+#else
+#define OMM_RELAX_X86_DYN 0
+inline int x86SimdLevel() { return 0; }
+#endif
+
 inline void evalNbPairScalar(
     double xi, double yi, double zi, double qsi, double hsi, double sei, int j,
     const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
@@ -762,176 +790,98 @@ inline void evalNbPairScalar(
     fx[j] -= gx; fy[j] -= gy; fz[j] -= gz;
 }
 
-// Vectorized contiguous non-excluded segment [lo, hi) for one atom i (exact IEEE-754 double precision, no errno branch).
-inline void evalNbSegment(
-    int i, int lo, int hi,
-    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
-    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
-    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
-    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz,
-    double& fxi, double& fyi, double& fzi, double& ei) {
-    const double xi = px[i], yi = py[i], zi = pz[i];
-    const double qsi = qs[i], hsi = hs[i], sei = se[i];
-    int j = lo;
-#if defined(__AVX2__)
-    const __m256d vxi = _mm256_set1_pd(xi), vyi = _mm256_set1_pd(yi), vzi = _mm256_set1_pd(zi);
-    const __m256d vqsi = _mm256_set1_pd(qsi), vhsi = _mm256_set1_pd(hsi), vsei = _mm256_set1_pd(sei);
-    const __m256d vzero = _mm256_setzero_pd(), vinf = _mm256_set1_pd(INFINITY);
-    const __m256d vone = _mm256_set1_pd(1.0), v2 = _mm256_set1_pd(2.0), v4 = _mm256_set1_pd(4.0), v24 = _mm256_set1_pd(24.0);
-    __m256d vfxi = _mm256_setzero_pd(), vfyi = _mm256_setzero_pd(), vfzi = _mm256_setzero_pd(), vei = _mm256_setzero_pd();
-    for (; j + 3 < hi; j += 4) {
-        const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(px + j));
-        const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(py + j));
-        const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(pz + j));
-        const __m256d r2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
-        const __m256d ok = _mm256_and_pd(_mm256_cmp_pd(r2, vzero, _CMP_GT_OQ), _mm256_cmp_pd(r2, vinf, _CMP_LT_OQ));
-        if (_mm256_movemask_pd(ok) != 0xF) {
-            for (int k = 0; k < 4; k++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
-            continue;
-        }
-        const __m256d ir2 = _mm256_div_pd(vone, r2);
-        const __m256d ir = _mm256_sqrt_pd(ir2);
-        const __m256d sg = _mm256_add_pd(vhsi, _mm256_loadu_pd(hs + j));
-        const __m256d ep = _mm256_mul_pd(vsei, _mm256_loadu_pd(se + j));
-        const __m256d sr2 = _mm256_mul_pd(_mm256_mul_pd(sg, sg), ir2);
-        const __m256d s6 = _mm256_mul_pd(_mm256_mul_pd(sr2, sr2), sr2);
-        const __m256d s12 = _mm256_mul_pd(s6, s6);
-        const __m256d coul = _mm256_mul_pd(_mm256_mul_pd(vqsi, _mm256_loadu_pd(qv + j)), ir);
-        vei = _mm256_add_pd(vei, _mm256_add_pd(coul, _mm256_mul_pd(_mm256_mul_pd(v4, ep), _mm256_sub_pd(s12, s6))));
-        const __m256d g = _mm256_mul_pd(_mm256_add_pd(coul, _mm256_mul_pd(_mm256_mul_pd(v24, ep), _mm256_sub_pd(_mm256_mul_pd(v2, s12), s6))), ir2);
-        const __m256d gx = _mm256_mul_pd(g, dx), gy = _mm256_mul_pd(g, dy), gz = _mm256_mul_pd(g, dz);
-        vfxi = _mm256_add_pd(vfxi, gx); vfyi = _mm256_add_pd(vfyi, gy); vfzi = _mm256_add_pd(vfzi, gz);
-        _mm256_storeu_pd(fx + j, _mm256_sub_pd(_mm256_loadu_pd(fx + j), gx));
-        _mm256_storeu_pd(fy + j, _mm256_sub_pd(_mm256_loadu_pd(fy + j), gy));
-        _mm256_storeu_pd(fz + j, _mm256_sub_pd(_mm256_loadu_pd(fz + j), gz));
-    }
-    auto hsum4 = [](__m256d v) {
-        double buf[4]; _mm256_storeu_pd(buf, v); return (buf[0] + buf[1]) + (buf[2] + buf[3]);
-    };
-    fxi += hsum4(vfxi); fyi += hsum4(vfyi); fzi += hsum4(vfzi); ei += hsum4(vei);
-#elif defined(__SSE2__)
-    const __m128d vxi = _mm_set1_pd(xi), vyi = _mm_set1_pd(yi), vzi = _mm_set1_pd(zi);
-    const __m128d vqsi = _mm_set1_pd(qsi), vhsi = _mm_set1_pd(hsi), vsei = _mm_set1_pd(sei);
-    const __m128d vzero = _mm_setzero_pd(), vinf = _mm_set1_pd(INFINITY);
-    const __m128d vone = _mm_set1_pd(1.0), v2 = _mm_set1_pd(2.0), v4 = _mm_set1_pd(4.0), v24 = _mm_set1_pd(24.0);
-    __m128d vfxi = _mm_setzero_pd(), vfyi = _mm_setzero_pd(), vfzi = _mm_setzero_pd(), vei = _mm_setzero_pd();
-    for (; j + 1 < hi; j += 2) {
-        const __m128d dx = _mm_sub_pd(vxi, _mm_loadu_pd(px + j));
-        const __m128d dy = _mm_sub_pd(vyi, _mm_loadu_pd(py + j));
-        const __m128d dz = _mm_sub_pd(vzi, _mm_loadu_pd(pz + j));
-        const __m128d r2 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy)), _mm_mul_pd(dz, dz));
-        const __m128d ok = _mm_and_pd(_mm_cmpgt_pd(r2, vzero), _mm_cmplt_pd(r2, vinf));
-        if (_mm_movemask_pd(ok) != 0x3) {
-            for (int k = 0; k < 2; k++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
-            continue;
-        }
-        const __m128d ir2 = _mm_div_pd(vone, r2);
-        const __m128d ir = _mm_sqrt_pd(ir2);
-        const __m128d sg = _mm_add_pd(vhsi, _mm_loadu_pd(hs + j));
-        const __m128d ep = _mm_mul_pd(vsei, _mm_loadu_pd(se + j));
-        const __m128d sr2 = _mm_mul_pd(_mm_mul_pd(sg, sg), ir2);
-        const __m128d s6 = _mm_mul_pd(_mm_mul_pd(sr2, sr2), sr2);
-        const __m128d s12 = _mm_mul_pd(s6, s6);
-        const __m128d coul = _mm_mul_pd(_mm_mul_pd(vqsi, _mm_loadu_pd(qv + j)), ir);
-        vei = _mm_add_pd(vei, _mm_add_pd(coul, _mm_mul_pd(_mm_mul_pd(v4, ep), _mm_sub_pd(s12, s6))));
-        const __m128d g = _mm_mul_pd(_mm_add_pd(coul, _mm_mul_pd(_mm_mul_pd(v24, ep), _mm_sub_pd(_mm_mul_pd(v2, s12), s6))), ir2);
-        const __m128d gx = _mm_mul_pd(g, dx), gy = _mm_mul_pd(g, dy), gz = _mm_mul_pd(g, dz);
-        vfxi = _mm_add_pd(vfxi, gx); vfyi = _mm_add_pd(vfyi, gy); vfzi = _mm_add_pd(vfzi, gz);
-        _mm_storeu_pd(fx + j, _mm_sub_pd(_mm_loadu_pd(fx + j), gx));
-        _mm_storeu_pd(fy + j, _mm_sub_pd(_mm_loadu_pd(fy + j), gy));
-        _mm_storeu_pd(fz + j, _mm_sub_pd(_mm_loadu_pd(fz + j), gz));
-    }
-    auto hsum2 = [](__m128d v) {
-        double buf[2]; _mm_storeu_pd(buf, v); return buf[0] + buf[1];
-    };
-    fxi += hsum2(vfxi); fyi += hsum2(vfyi); fzi += hsum2(vfzi); ei += hsum2(vei);
+#if defined(__AVX2__) || defined(__SSE2__)
+#if !defined(__FMA__) && defined(__GNUC__) && !defined(__clang__)
+#define OMM_RELAX_NO_FMA_CONTRACT __attribute__((optimize("fp-contract=off")))
+#else
+#define OMM_RELAX_NO_FMA_CONTRACT
 #endif
-    for (; j < hi; j++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
+#define OMM_RELAX_AVX512_TARGET __attribute__((target("avx512f"))) OMM_RELAX_NO_FMA_CONTRACT
+#define OMM_RELAX_DYN_AVX2_TARGET __attribute__((target("avx2"))) OMM_RELAX_NO_FMA_CONTRACT
+#if defined(__AVX2__)
+using NbAccVec = __m256d;
+inline NbAccVec nbZeroAcc() { return _mm256_setzero_pd(); }
+inline double nbHsumAcc(NbAccVec v) { double b[4]; _mm256_storeu_pd(b, v); return (b[0] + b[1]) + (b[2] + b[3]); }
+#define OMM_RELAX_AVX2_TARGET
+#define OMM_RELAX_FOLD256(acc, v) _mm256_add_pd((acc), (v))
+#define OMM_RELAX_FOLD512(acc, v) _mm256_add_pd(_mm256_add_pd((acc), _mm512_castpd512_pd256(v)), _mm512_extractf64x4_pd((v), 1))
+#else
+using NbAccVec = __m128d;
+inline NbAccVec nbZeroAcc() { return _mm_setzero_pd(); }
+inline double nbHsumAcc(NbAccVec v) { double b[2]; _mm_storeu_pd(b, v); return b[0] + b[1]; }
+#define OMM_RELAX_AVX2_TARGET OMM_RELAX_DYN_AVX2_TARGET
+#define OMM_RELAX_FOLD256(acc, v) _mm_add_pd(_mm_add_pd((acc), _mm256_castpd256_pd128(v)), _mm256_extractf128_pd((v), 1))
+#define OMM_RELAX_FOLD512(acc, v) _mm_add_pd(_mm_add_pd(_mm_add_pd(_mm_add_pd((acc), \
+    _mm256_castpd256_pd128(_mm512_castpd512_pd256(v))), _mm256_extractf128_pd(_mm512_castpd512_pd256(v), 1)), \
+    _mm256_castpd256_pd128(_mm512_extractf64x4_pd((v), 1))), _mm256_extractf128_pd(_mm512_extractf64x4_pd((v), 1), 1))
+#endif
+
+struct NbSegAcc { NbAccVec vfxi, vfyi, vfzi, vei; double fxi, fyi, fzi, ei; };
+struct NbRowAcc {
+    NbAccVec vfx0, vfy0, vfz0, ve0, vfx1, vfy1, vfz1, ve1;
+    double fx0, fy0, fz0, e0, fx1, fy1, fz1, e1;
+    int i0, i1, split, curJ;
+};
+inline void initRowAcc(NbRowAcc& r, int i0, int i1, int split,
+                       double fx0, double fy0, double fz0, double e0,
+                       double fx1, double fy1, double fz1, double e1) {
+    r.vfx0 = r.vfy0 = r.vfz0 = r.ve0 = nbZeroAcc();
+    r.vfx1 = r.vfy1 = r.vfz1 = r.ve1 = nbZeroAcc();
+    r.fx0 = fx0; r.fy0 = fy0; r.fz0 = fz0; r.e0 = e0;
+    r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
+    r.i0 = i0; r.i1 = i1; r.split = split; r.curJ = split;
 }
 
-// 2-way i-tiled vectorized non-excluded tail [lo, hi) for atoms (i0, i1): halves j-loads and j-force store traffic.
-inline void evalNbTail2(
-    int i0, int i1, int lo, int hi,
+#if !defined(__AVX2__)
+inline void stepSegSse2One(
+    double xi, double yi, double zi, double qsi, double hsi, double sei, int j,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qv, const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz, NbSegAcc& a) {
+    const __m128d dx = _mm_sub_pd(_mm_set1_pd(xi), _mm_loadu_pd(px + j));
+    const __m128d dy = _mm_sub_pd(_mm_set1_pd(yi), _mm_loadu_pd(py + j));
+    const __m128d dz = _mm_sub_pd(_mm_set1_pd(zi), _mm_loadu_pd(pz + j));
+    const __m128d r2 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy)), _mm_mul_pd(dz, dz));
+    const __m128d ok = _mm_and_pd(_mm_cmpgt_pd(r2, _mm_setzero_pd()), _mm_cmplt_pd(r2, _mm_set1_pd(INFINITY)));
+    if (_mm_movemask_pd(ok) != 0x3) {
+        for (int k = 0; k < 2; k++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j + k, px, py, pz, qv, hs, se, fx, fy, fz, a.fxi, a.fyi, a.fzi, a.ei);
+        return;
+    }
+    const __m128d ir2 = _mm_div_pd(_mm_set1_pd(1.0), r2), ir = _mm_sqrt_pd(ir2);
+    const __m128d sg = _mm_add_pd(_mm_set1_pd(hsi), _mm_loadu_pd(hs + j));
+    const __m128d ep = _mm_mul_pd(_mm_set1_pd(sei), _mm_loadu_pd(se + j));
+    const __m128d sr2 = _mm_mul_pd(_mm_mul_pd(sg, sg), ir2);
+    const __m128d s6 = _mm_mul_pd(_mm_mul_pd(sr2, sr2), sr2), s12 = _mm_mul_pd(s6, s6);
+    const __m128d coul = _mm_mul_pd(_mm_mul_pd(_mm_set1_pd(qsi), _mm_loadu_pd(qv + j)), ir);
+    a.vei = _mm_add_pd(a.vei, _mm_add_pd(coul, _mm_mul_pd(_mm_mul_pd(_mm_set1_pd(4.0), ep), _mm_sub_pd(s12, s6))));
+    const __m128d g = _mm_mul_pd(_mm_add_pd(coul, _mm_mul_pd(_mm_mul_pd(_mm_set1_pd(24.0), ep), _mm_sub_pd(_mm_mul_pd(_mm_set1_pd(2.0), s12), s6))), ir2);
+    const __m128d gx = _mm_mul_pd(g, dx), gy = _mm_mul_pd(g, dy), gz = _mm_mul_pd(g, dz);
+    a.vfxi = _mm_add_pd(a.vfxi, gx); a.vfyi = _mm_add_pd(a.vfyi, gy); a.vfzi = _mm_add_pd(a.vfzi, gz);
+    _mm_storeu_pd(fx + j, _mm_sub_pd(_mm_loadu_pd(fx + j), gx));
+    _mm_storeu_pd(fy + j, _mm_sub_pd(_mm_loadu_pd(fy + j), gy));
+    _mm_storeu_pd(fz + j, _mm_sub_pd(_mm_loadu_pd(fz + j), gz));
+}
+inline void stepTail2Sse2Loop(
+    NbRowAcc& r, int limit,
     const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
     const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
     const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
-    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz,
-    double& outFx0, double& outFy0, double& outFz0, double& outE0,
-    double& outFx1, double& outFy1, double& outFz1, double& outE1) {
-    // Keep both rows in local accumulators. Start with the prefix sums to preserve addition order.
-    double fx0 = outFx0, fy0 = outFy0, fz0 = outFz0, e0 = outE0;
-    double fx1 = outFx1, fy1 = outFy1, fz1 = outFz1, e1 = outE1;
-    const double x0 = px[i0], y0 = py[i0], z0 = pz[i0], qs0 = qs[i0], hs0 = hs[i0], se0 = se[i0];
-    const double x1 = px[i1], y1 = py[i1], z1 = pz[i1], qs1 = qs[i1], hs1 = hs[i1], se1 = se[i1];
-    int j = lo;
-#if defined(__AVX2__)
-    const __m256d vx0 = _mm256_set1_pd(x0), vy0 = _mm256_set1_pd(y0), vz0 = _mm256_set1_pd(z0);
-    const __m256d vqs0 = _mm256_set1_pd(qs0), vhs0 = _mm256_set1_pd(hs0), vse0 = _mm256_set1_pd(se0);
-    const __m256d vx1 = _mm256_set1_pd(x1), vy1 = _mm256_set1_pd(y1), vz1 = _mm256_set1_pd(z1);
-    const __m256d vqs1 = _mm256_set1_pd(qs1), vhs1 = _mm256_set1_pd(hs1), vse1 = _mm256_set1_pd(se1);
-    const __m256d vzero = _mm256_setzero_pd(), vinf = _mm256_set1_pd(INFINITY);
-    const __m256d vone = _mm256_set1_pd(1.0), v2 = _mm256_set1_pd(2.0), v4 = _mm256_set1_pd(4.0), v24 = _mm256_set1_pd(24.0);
-    __m256d vfx0 = _mm256_setzero_pd(), vfy0 = _mm256_setzero_pd(), vfz0 = _mm256_setzero_pd(), ve0 = _mm256_setzero_pd();
-    __m256d vfx1 = _mm256_setzero_pd(), vfy1 = _mm256_setzero_pd(), vfz1 = _mm256_setzero_pd(), ve1 = _mm256_setzero_pd();
-    for (; j + 3 < hi; j += 4) {
-        const __m256d xj = _mm256_loadu_pd(px + j), yj = _mm256_loadu_pd(py + j), zj = _mm256_loadu_pd(pz + j);
-        const __m256d dx0 = _mm256_sub_pd(vx0, xj), dy0 = _mm256_sub_pd(vy0, yj), dz0 = _mm256_sub_pd(vz0, zj);
-        const __m256d r2_0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx0, dx0), _mm256_mul_pd(dy0, dy0)), _mm256_mul_pd(dz0, dz0));
-        const __m256d ok0 = _mm256_and_pd(_mm256_cmp_pd(r2_0, vzero, _CMP_GT_OQ), _mm256_cmp_pd(r2_0, vinf, _CMP_LT_OQ));
-        const __m256d dx1 = _mm256_sub_pd(vx1, xj), dy1 = _mm256_sub_pd(vy1, yj), dz1 = _mm256_sub_pd(vz1, zj);
-        const __m256d r2_1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx1, dx1), _mm256_mul_pd(dy1, dy1)), _mm256_mul_pd(dz1, dz1));
-        const __m256d ok1 = _mm256_and_pd(_mm256_cmp_pd(r2_1, vzero, _CMP_GT_OQ), _mm256_cmp_pd(r2_1, vinf, _CMP_LT_OQ));
-        if (_mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) != 0xF) {
-            for (int k = 0; k < 4; k++) {
-                evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx0, fy0, fz0, e0);
-                evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx1, fy1, fz1, e1);
-            }
-            continue;
-        }
-        const __m256d qj = _mm256_loadu_pd(qv + j), hsj = _mm256_loadu_pd(hs + j), sej = _mm256_loadu_pd(se + j);
-        // i0
-        const __m256d ir2_0 = _mm256_div_pd(vone, r2_0), ir_0 = _mm256_sqrt_pd(ir2_0);
-        const __m256d sg0 = _mm256_add_pd(vhs0, hsj), ep0 = _mm256_mul_pd(vse0, sej);
-        const __m256d sr2_0 = _mm256_mul_pd(_mm256_mul_pd(sg0, sg0), ir2_0);
-        const __m256d s6_0 = _mm256_mul_pd(_mm256_mul_pd(sr2_0, sr2_0), sr2_0), s12_0 = _mm256_mul_pd(s6_0, s6_0);
-        const __m256d c0 = _mm256_mul_pd(_mm256_mul_pd(vqs0, qj), ir_0);
-        ve0 = _mm256_add_pd(ve0, _mm256_add_pd(c0, _mm256_mul_pd(_mm256_mul_pd(v4, ep0), _mm256_sub_pd(s12_0, s6_0))));
-        const __m256d g0 = _mm256_mul_pd(_mm256_add_pd(c0, _mm256_mul_pd(_mm256_mul_pd(v24, ep0), _mm256_sub_pd(_mm256_mul_pd(v2, s12_0), s6_0))), ir2_0);
-        const __m256d gx0 = _mm256_mul_pd(g0, dx0), gy0 = _mm256_mul_pd(g0, dy0), gz0 = _mm256_mul_pd(g0, dz0);
-        vfx0 = _mm256_add_pd(vfx0, gx0); vfy0 = _mm256_add_pd(vfy0, gy0); vfz0 = _mm256_add_pd(vfz0, gz0);
-        // i1
-        const __m256d ir2_1 = _mm256_div_pd(vone, r2_1), ir_1 = _mm256_sqrt_pd(ir2_1);
-        const __m256d sg1 = _mm256_add_pd(vhs1, hsj), ep1 = _mm256_mul_pd(vse1, sej);
-        const __m256d sr2_1 = _mm256_mul_pd(_mm256_mul_pd(sg1, sg1), ir2_1);
-        const __m256d s6_1 = _mm256_mul_pd(_mm256_mul_pd(sr2_1, sr2_1), sr2_1), s12_1 = _mm256_mul_pd(s6_1, s6_1);
-        const __m256d c1 = _mm256_mul_pd(_mm256_mul_pd(vqs1, qj), ir_1);
-        ve1 = _mm256_add_pd(ve1, _mm256_add_pd(c1, _mm256_mul_pd(_mm256_mul_pd(v4, ep1), _mm256_sub_pd(s12_1, s6_1))));
-        const __m256d g1 = _mm256_mul_pd(_mm256_add_pd(c1, _mm256_mul_pd(_mm256_mul_pd(v24, ep1), _mm256_sub_pd(_mm256_mul_pd(v2, s12_1), s6_1))), ir2_1);
-        const __m256d gx1 = _mm256_mul_pd(g1, dx1), gy1 = _mm256_mul_pd(g1, dy1), gz1 = _mm256_mul_pd(g1, dz1);
-        vfx1 = _mm256_add_pd(vfx1, gx1); vfy1 = _mm256_add_pd(vfy1, gy1); vfz1 = _mm256_add_pd(vfz1, gz1);
-        _mm256_storeu_pd(fx + j, _mm256_sub_pd(_mm256_loadu_pd(fx + j), _mm256_add_pd(gx0, gx1)));
-        _mm256_storeu_pd(fy + j, _mm256_sub_pd(_mm256_loadu_pd(fy + j), _mm256_add_pd(gy0, gy1)));
-        _mm256_storeu_pd(fz + j, _mm256_sub_pd(_mm256_loadu_pd(fz + j), _mm256_add_pd(gz0, gz1)));
-    }
-    auto hsum4 = [](__m256d v) { double buf[4]; _mm256_storeu_pd(buf, v); return (buf[0] + buf[1]) + (buf[2] + buf[3]); };
-    fx0 += hsum4(vfx0); fy0 += hsum4(vfy0); fz0 += hsum4(vfz0); e0 += hsum4(ve0);
-    fx1 += hsum4(vfx1); fy1 += hsum4(vfy1); fz1 += hsum4(vfz1); e1 += hsum4(ve1);
-#elif defined(__SSE2__)
-    const __m128d vx0 = _mm_set1_pd(x0), vy0 = _mm_set1_pd(y0), vz0 = _mm_set1_pd(z0);
-    const __m128d vqs0 = _mm_set1_pd(qs0), vhs0 = _mm_set1_pd(hs0), vse0 = _mm_set1_pd(se0);
-    const __m128d vx1 = _mm_set1_pd(x1), vy1 = _mm_set1_pd(y1), vz1 = _mm_set1_pd(z1);
-    const __m128d vqs1 = _mm_set1_pd(qs1), vhs1 = _mm_set1_pd(hs1), vse1 = _mm_set1_pd(se1);
-    const __m128d vzero = _mm_setzero_pd(), vinf = _mm_set1_pd(INFINITY);
-    const __m128d vone = _mm_set1_pd(1.0), v2 = _mm_set1_pd(2.0), v4 = _mm_set1_pd(4.0), v24 = _mm_set1_pd(24.0);
-    __m128d vfx0 = _mm_setzero_pd(), vfy0 = _mm_setzero_pd(), vfz0 = _mm_setzero_pd(), ve0 = _mm_setzero_pd();
-    __m128d vfx1 = _mm_setzero_pd(), vfy1 = _mm_setzero_pd(), vfz1 = _mm_setzero_pd(), ve1 = _mm_setzero_pd();
-    for (; j + 1 < hi; j += 2) {
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+    const double x0 = px[r.i0], y0 = py[r.i0], z0 = pz[r.i0], qs0 = qs[r.i0], hs0 = hs[r.i0], se0 = se[r.i0];
+    const double x1 = px[r.i1], y1 = py[r.i1], z1 = pz[r.i1], qs1 = qs[r.i1], hs1 = hs[r.i1], se1 = se[r.i1];
+    __m128d vfx0 = r.vfx0, vfy0 = r.vfy0, vfz0 = r.vfz0, ve0 = r.ve0;
+    __m128d vfx1 = r.vfx1, vfy1 = r.vfy1, vfz1 = r.vfz1, ve1 = r.ve1;
+    double fx0 = r.fx0, fy0 = r.fy0, fz0 = r.fz0, e0 = r.e0;
+    double fx1 = r.fx1, fy1 = r.fy1, fz1 = r.fz1, e1 = r.e1;
+    int j = r.curJ;
+    for (; j + 1 < limit; j += 2) {
         const __m128d xj = _mm_loadu_pd(px + j), yj = _mm_loadu_pd(py + j), zj = _mm_loadu_pd(pz + j);
-        const __m128d dx0 = _mm_sub_pd(vx0, xj), dy0 = _mm_sub_pd(vy0, yj), dz0 = _mm_sub_pd(vz0, zj);
+        const __m128d dx0 = _mm_sub_pd(_mm_set1_pd(x0), xj), dy0 = _mm_sub_pd(_mm_set1_pd(y0), yj), dz0 = _mm_sub_pd(_mm_set1_pd(z0), zj);
         const __m128d r2_0 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx0, dx0), _mm_mul_pd(dy0, dy0)), _mm_mul_pd(dz0, dz0));
-        const __m128d ok0 = _mm_and_pd(_mm_cmpgt_pd(r2_0, vzero), _mm_cmplt_pd(r2_0, vinf));
-        const __m128d dx1 = _mm_sub_pd(vx1, xj), dy1 = _mm_sub_pd(vy1, yj), dz1 = _mm_sub_pd(vz1, zj);
+        const __m128d dx1 = _mm_sub_pd(_mm_set1_pd(x1), xj), dy1 = _mm_sub_pd(_mm_set1_pd(y1), yj), dz1 = _mm_sub_pd(_mm_set1_pd(z1), zj);
         const __m128d r2_1 = _mm_add_pd(_mm_add_pd(_mm_mul_pd(dx1, dx1), _mm_mul_pd(dy1, dy1)), _mm_mul_pd(dz1, dz1));
+        const __m128d vzero = _mm_setzero_pd(), vinf = _mm_set1_pd(INFINITY);
+        const __m128d ok0 = _mm_and_pd(_mm_cmpgt_pd(r2_0, vzero), _mm_cmplt_pd(r2_0, vinf));
         const __m128d ok1 = _mm_and_pd(_mm_cmpgt_pd(r2_1, vzero), _mm_cmplt_pd(r2_1, vinf));
         if (_mm_movemask_pd(_mm_and_pd(ok0, ok1)) != 0x3) {
             for (int k = 0; k < 2; k++) {
@@ -941,41 +891,590 @@ inline void evalNbTail2(
             continue;
         }
         const __m128d qj = _mm_loadu_pd(qv + j), hsj = _mm_loadu_pd(hs + j), sej = _mm_loadu_pd(se + j);
-        // i0
+        const __m128d vone = _mm_set1_pd(1.0), v4 = _mm_set1_pd(4.0), v24 = _mm_set1_pd(24.0);
         const __m128d ir2_0 = _mm_div_pd(vone, r2_0), ir_0 = _mm_sqrt_pd(ir2_0);
-        const __m128d sg0 = _mm_add_pd(vhs0, hsj), ep0 = _mm_mul_pd(vse0, sej);
+        const __m128d sg0 = _mm_add_pd(_mm_set1_pd(hs0), hsj), ep0 = _mm_mul_pd(_mm_set1_pd(se0), sej);
         const __m128d sr2_0 = _mm_mul_pd(_mm_mul_pd(sg0, sg0), ir2_0);
         const __m128d s6_0 = _mm_mul_pd(_mm_mul_pd(sr2_0, sr2_0), sr2_0), s12_0 = _mm_mul_pd(s6_0, s6_0);
-        const __m128d c0 = _mm_mul_pd(_mm_mul_pd(vqs0, qj), ir_0);
+        const __m128d c0 = _mm_mul_pd(_mm_mul_pd(_mm_set1_pd(qs0), qj), ir_0);
         ve0 = _mm_add_pd(ve0, _mm_add_pd(c0, _mm_mul_pd(_mm_mul_pd(v4, ep0), _mm_sub_pd(s12_0, s6_0))));
-        const __m128d g0 = _mm_mul_pd(_mm_add_pd(c0, _mm_mul_pd(_mm_mul_pd(v24, ep0), _mm_sub_pd(_mm_mul_pd(v2, s12_0), s6_0))), ir2_0);
+        const __m128d g0 = _mm_mul_pd(_mm_add_pd(c0, _mm_mul_pd(_mm_mul_pd(v24, ep0), _mm_sub_pd(_mm_mul_pd(_mm_set1_pd(2.0), s12_0), s6_0))), ir2_0);
         const __m128d gx0 = _mm_mul_pd(g0, dx0), gy0 = _mm_mul_pd(g0, dy0), gz0 = _mm_mul_pd(g0, dz0);
         vfx0 = _mm_add_pd(vfx0, gx0); vfy0 = _mm_add_pd(vfy0, gy0); vfz0 = _mm_add_pd(vfz0, gz0);
-        // i1
+
         const __m128d ir2_1 = _mm_div_pd(vone, r2_1), ir_1 = _mm_sqrt_pd(ir2_1);
-        const __m128d sg1 = _mm_add_pd(vhs1, hsj), ep1 = _mm_mul_pd(vse1, sej);
+        const __m128d sg1 = _mm_add_pd(_mm_set1_pd(hs1), hsj), ep1 = _mm_mul_pd(_mm_set1_pd(se1), sej);
         const __m128d sr2_1 = _mm_mul_pd(_mm_mul_pd(sg1, sg1), ir2_1);
         const __m128d s6_1 = _mm_mul_pd(_mm_mul_pd(sr2_1, sr2_1), sr2_1), s12_1 = _mm_mul_pd(s6_1, s6_1);
-        const __m128d c1 = _mm_mul_pd(_mm_mul_pd(vqs1, qj), ir_1);
+        const __m128d c1 = _mm_mul_pd(_mm_mul_pd(_mm_set1_pd(qs1), qj), ir_1);
         ve1 = _mm_add_pd(ve1, _mm_add_pd(c1, _mm_mul_pd(_mm_mul_pd(v4, ep1), _mm_sub_pd(s12_1, s6_1))));
-        const __m128d g1 = _mm_mul_pd(_mm_add_pd(c1, _mm_mul_pd(_mm_mul_pd(v24, ep1), _mm_sub_pd(_mm_mul_pd(v2, s12_1), s6_1))), ir2_1);
+        const __m128d g1 = _mm_mul_pd(_mm_add_pd(c1, _mm_mul_pd(_mm_mul_pd(v24, ep1), _mm_sub_pd(_mm_mul_pd(_mm_set1_pd(2.0), s12_1), s6_1))), ir2_1);
         const __m128d gx1 = _mm_mul_pd(g1, dx1), gy1 = _mm_mul_pd(g1, dy1), gz1 = _mm_mul_pd(g1, dz1);
         vfx1 = _mm_add_pd(vfx1, gx1); vfy1 = _mm_add_pd(vfy1, gy1); vfz1 = _mm_add_pd(vfz1, gz1);
+
         _mm_storeu_pd(fx + j, _mm_sub_pd(_mm_loadu_pd(fx + j), _mm_add_pd(gx0, gx1)));
         _mm_storeu_pd(fy + j, _mm_sub_pd(_mm_loadu_pd(fy + j), _mm_add_pd(gy0, gy1)));
         _mm_storeu_pd(fz + j, _mm_sub_pd(_mm_loadu_pd(fz + j), _mm_add_pd(gz0, gz1)));
     }
-    auto hsum2 = [](__m128d v) { double buf[2]; _mm_storeu_pd(buf, v); return buf[0] + buf[1]; };
-    fx0 += hsum2(vfx0); fy0 += hsum2(vfy0); fz0 += hsum2(vfz0); e0 += hsum2(ve0);
-    fx1 += hsum2(vfx1); fy1 += hsum2(vfy1); fz1 += hsum2(vfz1); e1 += hsum2(ve1);
+    r.vfx0 = vfx0; r.vfy0 = vfy0; r.vfz0 = vfz0; r.ve0 = ve0;
+    r.vfx1 = vfx1; r.vfy1 = vfy1; r.vfz1 = vfz1; r.ve1 = ve1;
+    r.fx0 = fx0; r.fy0 = fy0; r.fz0 = fz0; r.e0 = e0;
+    r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
+    r.curJ = j;
+}
 #endif
-    for (; j < hi; j++) {
+
+#if defined(__AVX2__) || OMM_RELAX_X86_DYN
+OMM_RELAX_AVX2_TARGET inline void stepSegAvx2Loop(
+    double xi, double yi, double zi, double qsi, double hsi, double sei, int& j, int hi,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qv, const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz, NbSegAcc& a) {
+    NbAccVec vfxi = a.vfxi, vfyi = a.vfyi, vfzi = a.vfzi, vei = a.vei;
+    double fxi = a.fxi, fyi = a.fyi, fzi = a.fzi, ei = a.ei;
+    for (; j + 3 < hi; j += 4) {
+        const __m256d dx = _mm256_sub_pd(_mm256_set1_pd(xi), _mm256_loadu_pd(px + j));
+        const __m256d dy = _mm256_sub_pd(_mm256_set1_pd(yi), _mm256_loadu_pd(py + j));
+        const __m256d dz = _mm256_sub_pd(_mm256_set1_pd(zi), _mm256_loadu_pd(pz + j));
+        const __m256d r2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+        const __m256d ok = _mm256_and_pd(_mm256_cmp_pd(r2, _mm256_setzero_pd(), _CMP_GT_OQ), _mm256_cmp_pd(r2, _mm256_set1_pd(INFINITY), _CMP_LT_OQ));
+        if (_mm256_movemask_pd(ok) != 0xF) {
+#if defined(__AVX2__)
+            for (int k = 0; k < 4; k++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
+#else
+            a.vfxi = vfxi; a.vfyi = vfyi; a.vfzi = vfzi; a.vei = vei;
+            a.fxi = fxi; a.fyi = fyi; a.fzi = fzi; a.ei = ei;
+            stepSegSse2One(xi, yi, zi, qsi, hsi, sei, j, px, py, pz, qv, hs, se, fx, fy, fz, a);
+            stepSegSse2One(xi, yi, zi, qsi, hsi, sei, j + 2, px, py, pz, qv, hs, se, fx, fy, fz, a);
+            vfxi = a.vfxi; vfyi = a.vfyi; vfzi = a.vfzi; vei = a.vei;
+            fxi = a.fxi; fyi = a.fyi; fzi = a.fzi; ei = a.ei;
+#endif
+            continue;
+        }
+        const __m256d ir2 = _mm256_div_pd(_mm256_set1_pd(1.0), r2), ir = _mm256_sqrt_pd(ir2);
+        const __m256d sg = _mm256_add_pd(_mm256_set1_pd(hsi), _mm256_loadu_pd(hs + j));
+        const __m256d ep = _mm256_mul_pd(_mm256_set1_pd(sei), _mm256_loadu_pd(se + j));
+        const __m256d sr2 = _mm256_mul_pd(_mm256_mul_pd(sg, sg), ir2);
+        const __m256d s6 = _mm256_mul_pd(_mm256_mul_pd(sr2, sr2), sr2), s12 = _mm256_mul_pd(s6, s6);
+        const __m256d coul = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(qsi), _mm256_loadu_pd(qv + j)), ir);
+        const __m256d de = _mm256_add_pd(coul, _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(4.0), ep), _mm256_sub_pd(s12, s6)));
+        const __m256d g = _mm256_mul_pd(_mm256_add_pd(coul, _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(24.0), ep), _mm256_sub_pd(_mm256_mul_pd(_mm256_set1_pd(2.0), s12), s6))), ir2);
+        const __m256d gx = _mm256_mul_pd(g, dx), gy = _mm256_mul_pd(g, dy), gz = _mm256_mul_pd(g, dz);
+        vei = OMM_RELAX_FOLD256(vei, de);
+        vfxi = OMM_RELAX_FOLD256(vfxi, gx);
+        vfyi = OMM_RELAX_FOLD256(vfyi, gy);
+        vfzi = OMM_RELAX_FOLD256(vfzi, gz);
+        _mm256_storeu_pd(fx + j, _mm256_sub_pd(_mm256_loadu_pd(fx + j), gx));
+        _mm256_storeu_pd(fy + j, _mm256_sub_pd(_mm256_loadu_pd(fy + j), gy));
+        _mm256_storeu_pd(fz + j, _mm256_sub_pd(_mm256_loadu_pd(fz + j), gz));
+    }
+    a.vfxi = vfxi; a.vfyi = vfyi; a.vfzi = vfzi; a.vei = vei;
+    a.fxi = fxi; a.fyi = fyi; a.fzi = fzi; a.ei = ei;
+}
+OMM_RELAX_AVX2_TARGET inline void stepTail2Avx2Loop(
+    NbRowAcc& r, int limit,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+    const double x0 = px[r.i0], y0 = py[r.i0], z0 = pz[r.i0], qs0 = qs[r.i0], hs0 = hs[r.i0], se0 = se[r.i0];
+    const double x1 = px[r.i1], y1 = py[r.i1], z1 = pz[r.i1], qs1 = qs[r.i1], hs1 = hs[r.i1], se1 = se[r.i1];
+    NbAccVec vfx0 = r.vfx0, vfy0 = r.vfy0, vfz0 = r.vfz0, ve0 = r.ve0;
+    NbAccVec vfx1 = r.vfx1, vfy1 = r.vfy1, vfz1 = r.vfz1, ve1 = r.ve1;
+    double fx0 = r.fx0, fy0 = r.fy0, fz0 = r.fz0, e0 = r.e0;
+    double fx1 = r.fx1, fy1 = r.fy1, fz1 = r.fz1, e1 = r.e1;
+    int j = r.curJ;
+    for (; j + 3 < limit; j += 4) {
+        const __m256d xj = _mm256_loadu_pd(px + j), yj = _mm256_loadu_pd(py + j), zj = _mm256_loadu_pd(pz + j);
+        const __m256d dx0 = _mm256_sub_pd(_mm256_set1_pd(x0), xj), dy0 = _mm256_sub_pd(_mm256_set1_pd(y0), yj), dz0 = _mm256_sub_pd(_mm256_set1_pd(z0), zj);
+        const __m256d r2_0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx0, dx0), _mm256_mul_pd(dy0, dy0)), _mm256_mul_pd(dz0, dz0));
+        const __m256d dx1 = _mm256_sub_pd(_mm256_set1_pd(x1), xj), dy1 = _mm256_sub_pd(_mm256_set1_pd(y1), yj), dz1 = _mm256_sub_pd(_mm256_set1_pd(z1), zj);
+        const __m256d r2_1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx1, dx1), _mm256_mul_pd(dy1, dy1)), _mm256_mul_pd(dz1, dz1));
+        const __m256d vzero = _mm256_setzero_pd(), vinf = _mm256_set1_pd(INFINITY);
+        const __m256d ok0 = _mm256_and_pd(_mm256_cmp_pd(r2_0, vzero, _CMP_GT_OQ), _mm256_cmp_pd(r2_0, vinf, _CMP_LT_OQ));
+        const __m256d ok1 = _mm256_and_pd(_mm256_cmp_pd(r2_1, vzero, _CMP_GT_OQ), _mm256_cmp_pd(r2_1, vinf, _CMP_LT_OQ));
+        if (_mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) != 0xF) {
+#if defined(__AVX2__)
+            for (int k = 0; k < 4; k++) {
+                evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx0, fy0, fz0, e0);
+                evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx1, fy1, fz1, e1);
+            }
+#else
+            r.vfx0 = vfx0; r.vfy0 = vfy0; r.vfz0 = vfz0; r.ve0 = ve0;
+            r.vfx1 = vfx1; r.vfy1 = vfy1; r.vfz1 = vfz1; r.ve1 = ve1;
+            r.fx0 = fx0; r.fy0 = fy0; r.fz0 = fz0; r.e0 = e0;
+            r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
+            r.curJ = j;
+            stepTail2Sse2Loop(r, j + 4, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+            vfx0 = r.vfx0; vfy0 = r.vfy0; vfz0 = r.vfz0; ve0 = r.ve0;
+            vfx1 = r.vfx1; vfy1 = r.vfy1; vfz1 = r.vfz1; ve1 = r.ve1;
+            fx0 = r.fx0; fy0 = r.fy0; fz0 = r.fz0; e0 = r.e0;
+            fx1 = r.fx1; fy1 = r.fy1; fz1 = r.fz1; e1 = r.e1;
+#endif
+            continue;
+        }
+        const __m256d qj = _mm256_loadu_pd(qv + j), hsj = _mm256_loadu_pd(hs + j), sej = _mm256_loadu_pd(se + j);
+        const __m256d vone = _mm256_set1_pd(1.0), v4 = _mm256_set1_pd(4.0), v24 = _mm256_set1_pd(24.0);
+        const __m256d ir2_0 = _mm256_div_pd(vone, r2_0), ir_0 = _mm256_sqrt_pd(ir2_0);
+        const __m256d sg0 = _mm256_add_pd(_mm256_set1_pd(hs0), hsj), ep0 = _mm256_mul_pd(_mm256_set1_pd(se0), sej);
+        const __m256d sr2_0 = _mm256_mul_pd(_mm256_mul_pd(sg0, sg0), ir2_0);
+        const __m256d s6_0 = _mm256_mul_pd(_mm256_mul_pd(sr2_0, sr2_0), sr2_0), s12_0 = _mm256_mul_pd(s6_0, s6_0);
+        const __m256d c0 = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(qs0), qj), ir_0);
+        const __m256d de0 = _mm256_add_pd(c0, _mm256_mul_pd(_mm256_mul_pd(v4, ep0), _mm256_sub_pd(s12_0, s6_0)));
+        const __m256d g0 = _mm256_mul_pd(_mm256_add_pd(c0, _mm256_mul_pd(_mm256_mul_pd(v24, ep0), _mm256_sub_pd(_mm256_mul_pd(_mm256_set1_pd(2.0), s12_0), s6_0))), ir2_0);
+        const __m256d gx0 = _mm256_mul_pd(g0, dx0), gy0 = _mm256_mul_pd(g0, dy0), gz0 = _mm256_mul_pd(g0, dz0);
+
+        const __m256d ir2_1 = _mm256_div_pd(vone, r2_1), ir_1 = _mm256_sqrt_pd(ir2_1);
+        const __m256d sg1 = _mm256_add_pd(_mm256_set1_pd(hs1), hsj), ep1 = _mm256_mul_pd(_mm256_set1_pd(se1), sej);
+        const __m256d sr2_1 = _mm256_mul_pd(_mm256_mul_pd(sg1, sg1), ir2_1);
+        const __m256d s6_1 = _mm256_mul_pd(_mm256_mul_pd(sr2_1, sr2_1), sr2_1), s12_1 = _mm256_mul_pd(s6_1, s6_1);
+        const __m256d c1 = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(qs1), qj), ir_1);
+        const __m256d de1 = _mm256_add_pd(c1, _mm256_mul_pd(_mm256_mul_pd(v4, ep1), _mm256_sub_pd(s12_1, s6_1)));
+        const __m256d g1 = _mm256_mul_pd(_mm256_add_pd(c1, _mm256_mul_pd(_mm256_mul_pd(v24, ep1), _mm256_sub_pd(_mm256_mul_pd(_mm256_set1_pd(2.0), s12_1), s6_1))), ir2_1);
+        const __m256d gx1 = _mm256_mul_pd(g1, dx1), gy1 = _mm256_mul_pd(g1, dy1), gz1 = _mm256_mul_pd(g1, dz1);
+
+        ve0 = OMM_RELAX_FOLD256(ve0, de0); vfx0 = OMM_RELAX_FOLD256(vfx0, gx0); vfy0 = OMM_RELAX_FOLD256(vfy0, gy0); vfz0 = OMM_RELAX_FOLD256(vfz0, gz0);
+        ve1 = OMM_RELAX_FOLD256(ve1, de1); vfx1 = OMM_RELAX_FOLD256(vfx1, gx1); vfy1 = OMM_RELAX_FOLD256(vfy1, gy1); vfz1 = OMM_RELAX_FOLD256(vfz1, gz1);
+
+        _mm256_storeu_pd(fx + j, _mm256_sub_pd(_mm256_loadu_pd(fx + j), _mm256_add_pd(gx0, gx1)));
+        _mm256_storeu_pd(fy + j, _mm256_sub_pd(_mm256_loadu_pd(fy + j), _mm256_add_pd(gy0, gy1)));
+        _mm256_storeu_pd(fz + j, _mm256_sub_pd(_mm256_loadu_pd(fz + j), _mm256_add_pd(gz0, gz1)));
+    }
+    r.vfx0 = vfx0; r.vfy0 = vfy0; r.vfz0 = vfz0; r.ve0 = ve0;
+    r.vfx1 = vfx1; r.vfy1 = vfy1; r.vfz1 = vfz1; r.ve1 = ve1;
+    r.fx0 = fx0; r.fy0 = fy0; r.fz0 = fz0; r.e0 = e0;
+    r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
+    r.curJ = j;
+}
+#endif
+
+#if OMM_RELAX_X86_DYN
+OMM_RELAX_AVX512_TARGET inline void stepSegAvx512Loop(
+    double xi, double yi, double zi, double qsi, double hsi, double sei, int& j, int hi,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qv, const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz, NbSegAcc& a) {
+    const __m512d vxi = _mm512_set1_pd(xi), vyi = _mm512_set1_pd(yi), vzi = _mm512_set1_pd(zi);
+    const __m512d vqsi = _mm512_set1_pd(qsi), vhsi = _mm512_set1_pd(hsi), vsei = _mm512_set1_pd(sei);
+    const __m512d vzero = _mm512_setzero_pd(), vinf = _mm512_set1_pd(INFINITY);
+    const __m512d vone = _mm512_set1_pd(1.0), v2 = _mm512_set1_pd(2.0), v4 = _mm512_set1_pd(4.0), v24 = _mm512_set1_pd(24.0);
+    for (; j + 7 < hi; j += 8) {
+        const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(px + j));
+        const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(py + j));
+        const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(pz + j));
+        const __m512d r2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz));
+        const unsigned int ok = (unsigned int)_mm512_cmp_pd_mask(r2, vzero, _CMP_GT_OQ) & (unsigned int)_mm512_cmp_pd_mask(r2, vinf, _CMP_LT_OQ);
+        if (ok != 0xFFu) {
+            int sub = j;
+            stepSegAvx2Loop(xi, yi, zi, qsi, hsi, sei, sub, j + 8, px, py, pz, qv, hs, se, fx, fy, fz, a);
+            continue;
+        }
+        const __m512d ir2 = _mm512_div_pd(vone, r2), ir = _mm512_sqrt_pd(ir2);
+        const __m512d sg = _mm512_add_pd(vhsi, _mm512_loadu_pd(hs + j));
+        const __m512d ep = _mm512_mul_pd(vsei, _mm512_loadu_pd(se + j));
+        const __m512d sr2 = _mm512_mul_pd(_mm512_mul_pd(sg, sg), ir2);
+        const __m512d s6 = _mm512_mul_pd(_mm512_mul_pd(sr2, sr2), sr2), s12 = _mm512_mul_pd(s6, s6);
+        const __m512d coul = _mm512_mul_pd(_mm512_mul_pd(vqsi, _mm512_loadu_pd(qv + j)), ir);
+        const __m512d de = _mm512_add_pd(coul, _mm512_mul_pd(_mm512_mul_pd(v4, ep), _mm512_sub_pd(s12, s6)));
+        const __m512d g = _mm512_mul_pd(_mm512_add_pd(coul, _mm512_mul_pd(_mm512_mul_pd(v24, ep), _mm512_sub_pd(_mm512_mul_pd(v2, s12), s6))), ir2);
+        const __m512d gx = _mm512_mul_pd(g, dx), gy = _mm512_mul_pd(g, dy), gz = _mm512_mul_pd(g, dz);
+        a.vei = OMM_RELAX_FOLD512(a.vei, de);
+        a.vfxi = OMM_RELAX_FOLD512(a.vfxi, gx);
+        a.vfyi = OMM_RELAX_FOLD512(a.vfyi, gy);
+        a.vfzi = OMM_RELAX_FOLD512(a.vfzi, gz);
+        _mm512_storeu_pd(fx + j, _mm512_sub_pd(_mm512_loadu_pd(fx + j), gx));
+        _mm512_storeu_pd(fy + j, _mm512_sub_pd(_mm512_loadu_pd(fy + j), gy));
+        _mm512_storeu_pd(fz + j, _mm512_sub_pd(_mm512_loadu_pd(fz + j), gz));
+    }
+}
+OMM_RELAX_AVX512_TARGET inline void stepTail2Avx512Loop(
+    NbRowAcc& r, int limit,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+    const __m512d vx0 = _mm512_set1_pd(px[r.i0]), vy0 = _mm512_set1_pd(py[r.i0]), vz0 = _mm512_set1_pd(pz[r.i0]);
+    const __m512d vqs0 = _mm512_set1_pd(qs[r.i0]), vhs0 = _mm512_set1_pd(hs[r.i0]), vse0 = _mm512_set1_pd(se[r.i0]);
+    const __m512d vx1 = _mm512_set1_pd(px[r.i1]), vy1 = _mm512_set1_pd(py[r.i1]), vz1 = _mm512_set1_pd(pz[r.i1]);
+    const __m512d vqs1 = _mm512_set1_pd(qs[r.i1]), vhs1 = _mm512_set1_pd(hs[r.i1]), vse1 = _mm512_set1_pd(se[r.i1]);
+    const __m512d vzero = _mm512_setzero_pd(), vinf = _mm512_set1_pd(INFINITY);
+    const __m512d vone = _mm512_set1_pd(1.0), v2 = _mm512_set1_pd(2.0), v4 = _mm512_set1_pd(4.0), v24 = _mm512_set1_pd(24.0);
+    NbAccVec vfx0 = r.vfx0, vfy0 = r.vfy0, vfz0 = r.vfz0, ve0 = r.ve0;
+    NbAccVec vfx1 = r.vfx1, vfy1 = r.vfy1, vfz1 = r.vfz1, ve1 = r.ve1;
+    int j = r.curJ;
+    for (; j + 7 < limit; j += 8) {
+        const __m512d xj = _mm512_loadu_pd(px + j), yj = _mm512_loadu_pd(py + j), zj = _mm512_loadu_pd(pz + j);
+        const __m512d dx0 = _mm512_sub_pd(vx0, xj), dy0 = _mm512_sub_pd(vy0, yj), dz0 = _mm512_sub_pd(vz0, zj);
+        const __m512d r2_0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx0, dx0), _mm512_mul_pd(dy0, dy0)), _mm512_mul_pd(dz0, dz0));
+        const __m512d dx1 = _mm512_sub_pd(vx1, xj), dy1 = _mm512_sub_pd(vy1, yj), dz1 = _mm512_sub_pd(vz1, zj);
+        const __m512d r2_1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx1, dx1), _mm512_mul_pd(dy1, dy1)), _mm512_mul_pd(dz1, dz1));
+        const unsigned int ok = (unsigned int)_mm512_cmp_pd_mask(r2_0, vzero, _CMP_GT_OQ) & (unsigned int)_mm512_cmp_pd_mask(r2_0, vinf, _CMP_LT_OQ) &
+                                (unsigned int)_mm512_cmp_pd_mask(r2_1, vzero, _CMP_GT_OQ) & (unsigned int)_mm512_cmp_pd_mask(r2_1, vinf, _CMP_LT_OQ);
+        if (ok != 0xFFu) {
+            r.vfx0 = vfx0; r.vfy0 = vfy0; r.vfz0 = vfz0; r.ve0 = ve0;
+            r.vfx1 = vfx1; r.vfy1 = vfy1; r.vfz1 = vfz1; r.ve1 = ve1;
+            r.curJ = j;
+            stepTail2Avx2Loop(r, j + 8, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+            vfx0 = r.vfx0; vfy0 = r.vfy0; vfz0 = r.vfz0; ve0 = r.ve0;
+            vfx1 = r.vfx1; vfy1 = r.vfy1; vfz1 = r.vfz1; ve1 = r.ve1;
+            continue;
+        }
+        const __m512d qj = _mm512_loadu_pd(qv + j), hsj = _mm512_loadu_pd(hs + j), sej = _mm512_loadu_pd(se + j);
+        const __m512d ir2_0 = _mm512_div_pd(vone, r2_0), ir_0 = _mm512_sqrt_pd(ir2_0);
+        const __m512d sg0 = _mm512_add_pd(vhs0, hsj), ep0 = _mm512_mul_pd(vse0, sej);
+        const __m512d sr2_0 = _mm512_mul_pd(_mm512_mul_pd(sg0, sg0), ir2_0);
+        const __m512d s6_0 = _mm512_mul_pd(_mm512_mul_pd(sr2_0, sr2_0), sr2_0), s12_0 = _mm512_mul_pd(s6_0, s6_0);
+        const __m512d c0 = _mm512_mul_pd(_mm512_mul_pd(vqs0, qj), ir_0);
+        const __m512d de0 = _mm512_add_pd(c0, _mm512_mul_pd(_mm512_mul_pd(v4, ep0), _mm512_sub_pd(s12_0, s6_0)));
+        const __m512d g0 = _mm512_mul_pd(_mm512_add_pd(c0, _mm512_mul_pd(_mm512_mul_pd(v24, ep0), _mm512_sub_pd(_mm512_mul_pd(v2, s12_0), s6_0))), ir2_0);
+        const __m512d gx0 = _mm512_mul_pd(g0, dx0), gy0 = _mm512_mul_pd(g0, dy0), gz0 = _mm512_mul_pd(g0, dz0);
+
+        const __m512d ir2_1 = _mm512_div_pd(vone, r2_1), ir_1 = _mm512_sqrt_pd(ir2_1);
+        const __m512d sg1 = _mm512_add_pd(vhs1, hsj), ep1 = _mm512_mul_pd(vse1, sej);
+        const __m512d sr2_1 = _mm512_mul_pd(_mm512_mul_pd(sg1, sg1), ir2_1);
+        const __m512d s6_1 = _mm512_mul_pd(_mm512_mul_pd(sr2_1, sr2_1), sr2_1), s12_1 = _mm512_mul_pd(s6_1, s6_1);
+        const __m512d c1 = _mm512_mul_pd(_mm512_mul_pd(vqs1, qj), ir_1);
+        const __m512d de1 = _mm512_add_pd(c1, _mm512_mul_pd(_mm512_mul_pd(v4, ep1), _mm512_sub_pd(s12_1, s6_1)));
+        const __m512d g1 = _mm512_mul_pd(_mm512_add_pd(c1, _mm512_mul_pd(_mm512_mul_pd(v24, ep1), _mm512_sub_pd(_mm512_mul_pd(v2, s12_1), s6_1))), ir2_1);
+        const __m512d gx1 = _mm512_mul_pd(g1, dx1), gy1 = _mm512_mul_pd(g1, dy1), gz1 = _mm512_mul_pd(g1, dz1);
+
+        ve0 = OMM_RELAX_FOLD512(ve0, de0); vfx0 = OMM_RELAX_FOLD512(vfx0, gx0); vfy0 = OMM_RELAX_FOLD512(vfy0, gy0); vfz0 = OMM_RELAX_FOLD512(vfz0, gz0);
+        ve1 = OMM_RELAX_FOLD512(ve1, de1); vfx1 = OMM_RELAX_FOLD512(vfx1, gx1); vfy1 = OMM_RELAX_FOLD512(vfy1, gy1); vfz1 = OMM_RELAX_FOLD512(vfz1, gz1);
+
+        _mm512_storeu_pd(fx + j, _mm512_sub_pd(_mm512_loadu_pd(fx + j), _mm512_add_pd(gx0, gx1)));
+        _mm512_storeu_pd(fy + j, _mm512_sub_pd(_mm512_loadu_pd(fy + j), _mm512_add_pd(gy0, gy1)));
+        _mm512_storeu_pd(fz + j, _mm512_sub_pd(_mm512_loadu_pd(fz + j), _mm512_add_pd(gz0, gz1)));
+    }
+    r.vfx0 = vfx0; r.vfy0 = vfy0; r.vfz0 = vfz0; r.ve0 = ve0;
+    r.vfx1 = vfx1; r.vfy1 = vfy1; r.vfz1 = vfz1; r.ve1 = ve1;
+    r.curJ = j;
+}
+#endif
+
+#undef OMM_RELAX_FOLD512
+#undef OMM_RELAX_FOLD256
+#undef OMM_RELAX_AVX2_TARGET
+#undef OMM_RELAX_DYN_AVX2_TARGET
+#undef OMM_RELAX_AVX512_TARGET
+#undef OMM_RELAX_NO_FMA_CONTRACT
+
+inline void evalNbSegment(
+    int i, int lo, int hi,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz,
+    double& fxi, double& fyi, double& fzi, double& ei) {
+    const double xi = px[i], yi = py[i], zi = pz[i], qsi = qs[i], hsi = hs[i], sei = se[i];
+    NbSegAcc a{nbZeroAcc(), nbZeroAcc(), nbZeroAcc(), nbZeroAcc(), fxi, fyi, fzi, ei};
+    int j = lo;
+#if OMM_RELAX_X86_DYN
+    const int lvl = x86SimdLevel();
+    if (lvl >= 2 && j + 7 < hi) stepSegAvx512Loop(xi, yi, zi, qsi, hsi, sei, j, hi, px, py, pz, qv, hs, se, fx, fy, fz, a);
+#if !defined(__AVX2__)
+    if (lvl >= 1 && j + 3 < hi) stepSegAvx2Loop(xi, yi, zi, qsi, hsi, sei, j, hi, px, py, pz, qv, hs, se, fx, fy, fz, a);
+#endif
+#endif
+#if defined(__AVX2__)
+    stepSegAvx2Loop(xi, yi, zi, qsi, hsi, sei, j, hi, px, py, pz, qv, hs, se, fx, fy, fz, a);
+#else
+    for (; j + 1 < hi; j += 2) stepSegSse2One(xi, yi, zi, qsi, hsi, sei, j, px, py, pz, qv, hs, se, fx, fy, fz, a);
+#endif
+    double lfxi = a.fxi + nbHsumAcc(a.vfxi), lfyi = a.fyi + nbHsumAcc(a.vfyi), lfzi = a.fzi + nbHsumAcc(a.vfzi), lei = a.ei + nbHsumAcc(a.vei);
+    for (; j < hi; j++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j, px, py, pz, qv, hs, se, fx, fy, fz, lfxi, lfyi, lfzi, lei);
+    fxi = lfxi; fyi = lfyi; fzi = lfzi; ei = lei;
+}
+inline void advanceRowPair(
+    NbRowAcc& r, int limit, int lvl,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+#if OMM_RELAX_X86_DYN
+    if (lvl >= 2) { stepTail2Avx512Loop(r, limit, px, py, pz, qs, qv, hs, se, fx, fy, fz); return; }
+#if !defined(__AVX2__)
+    if (lvl == 1) { stepTail2Avx2Loop(r, limit, px, py, pz, qs, qv, hs, se, fx, fy, fz); return; }
+#endif
+#else
+    (void)lvl;
+#endif
+#if defined(__AVX2__)
+    stepTail2Avx2Loop(r, limit, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+#else
+    stepTail2Sse2Loop(r, limit, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+#endif
+}
+inline void finishRowPair(
+    NbRowAcc& r, int n, int lvl,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+    if (r.split >= n) return;
+    advanceRowPair(r, n, lvl, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+#if defined(__AVX2__)
+    if (r.curJ + 3 < n) stepTail2Avx2Loop(r, n, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+#else
+#if OMM_RELAX_X86_DYN
+    if (lvl >= 1 && r.curJ + 3 < n) stepTail2Avx2Loop(r, n, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+#endif
+    if (r.curJ + 1 < n) stepTail2Sse2Loop(r, n, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+#endif
+    double fx0 = r.fx0 + nbHsumAcc(r.vfx0), fy0 = r.fy0 + nbHsumAcc(r.vfy0), fz0 = r.fz0 + nbHsumAcc(r.vfz0), e0 = r.e0 + nbHsumAcc(r.ve0);
+    double fx1 = r.fx1 + nbHsumAcc(r.vfx1), fy1 = r.fy1 + nbHsumAcc(r.vfy1), fz1 = r.fz1 + nbHsumAcc(r.vfz1), e1 = r.e1 + nbHsumAcc(r.ve1);
+    const double x0 = px[r.i0], y0 = py[r.i0], z0 = pz[r.i0], qs0 = qs[r.i0], hs0 = hs[r.i0], se0 = se[r.i0];
+    const double x1 = px[r.i1], y1 = py[r.i1], z1 = pz[r.i1], qs1 = qs[r.i1], hs1 = hs[r.i1], se1 = se[r.i1];
+    for (int j = r.curJ; j < n; j++) {
         evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j, px, py, pz, qv, hs, se, fx, fy, fz, fx0, fy0, fz0, e0);
         evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j, px, py, pz, qv, hs, se, fx, fy, fz, fx1, fy1, fz1, e1);
     }
-    outFx0 = fx0; outFy0 = fy0; outFz0 = fz0; outE0 = e0;
-    outFx1 = fx1; outFy1 = fy1; outFz1 = fz1; outE1 = e1;
+    r.fx0 = fx0; r.fy0 = fy0; r.fz0 = fz0; r.e0 = e0;
+    r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
 }
+
+#elif defined(__aarch64__) || defined(_M_ARM64)
+struct NbRowAcc {
+    double fx0, fy0, fz0, e0, fx1, fy1, fz1, e1;
+    int i0, i1, split, curJ;
+};
+inline void initRowAcc(NbRowAcc& r, int i0, int i1, int split,
+                       double fx0, double fy0, double fz0, double e0,
+                       double fx1, double fy1, double fz1, double e1) {
+    r.fx0 = fx0; r.fy0 = fy0; r.fz0 = fz0; r.e0 = e0;
+    r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
+    r.i0 = i0; r.i1 = i1; r.split = split; r.curJ = split;
+}
+inline void evalNbSegment(
+    int i, int lo, int hi,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz,
+    double& fxi, double& fyi, double& fzi, double& ei) {
+    const double xi = px[i], yi = py[i], zi = pz[i], qsi = qs[i], hsi = hs[i], sei = se[i];
+    const float64x2_t vxi = vdupq_n_f64(xi), vyi = vdupq_n_f64(yi), vzi = vdupq_n_f64(zi);
+    const float64x2_t vqsi = vdupq_n_f64(qsi), vhsi = vdupq_n_f64(hsi), vsei = vdupq_n_f64(sei);
+    const float64x2_t vzero = vdupq_n_f64(0.0), vinf = vdupq_n_f64(INFINITY);
+    const float64x2_t vone = vdupq_n_f64(1.0), v2 = vdupq_n_f64(2.0), v4 = vdupq_n_f64(4.0), v24 = vdupq_n_f64(24.0);
+    int j = lo;
+    for (; j + 1 < hi; j += 2) {
+        const float64x2_t dx = vxi - vld1q_f64(px + j), dy = vyi - vld1q_f64(py + j), dz = vzi - vld1q_f64(pz + j);
+        const float64x2_t r2 = dx * dx + dy * dy + dz * dz;
+        const uint64x2_t ok = vandq_u64(vcgtq_f64(r2, vzero), vcltq_f64(r2, vinf));
+        if ((vgetq_lane_u64(ok, 0) & vgetq_lane_u64(ok, 1)) == 0) {
+            evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
+            evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j + 1, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
+            continue;
+        }
+        const float64x2_t ir2 = vone / r2, ir = vsqrtq_f64(ir2);
+        const float64x2_t sg = vhsi + vld1q_f64(hs + j), ep = vsei * vld1q_f64(se + j);
+        const float64x2_t sr2 = sg * sg * ir2, s6 = sr2 * sr2 * sr2, s12 = s6 * s6;
+        const float64x2_t coul = vqsi * vld1q_f64(qv + j) * ir;
+        const float64x2_t de = coul + v4 * ep * (s12 - s6);
+        const float64x2_t g = (coul + v24 * ep * (v2 * s12 - s6)) * ir2;
+        const float64x2_t gx = g * dx, gy = g * dy, gz = g * dz;
+        ei = (ei + vgetq_lane_f64(de, 0)) + vgetq_lane_f64(de, 1);
+        fxi = (fxi + vgetq_lane_f64(gx, 0)) + vgetq_lane_f64(gx, 1);
+        fyi = (fyi + vgetq_lane_f64(gy, 0)) + vgetq_lane_f64(gy, 1);
+        fzi = (fzi + vgetq_lane_f64(gz, 0)) + vgetq_lane_f64(gz, 1);
+        vst1q_f64(fx + j, vld1q_f64(fx + j) - gx);
+        vst1q_f64(fy + j, vld1q_f64(fy + j) - gy);
+        vst1q_f64(fz + j, vld1q_f64(fz + j) - gz);
+    }
+    for (; j < hi; j++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
+}
+inline void advanceRowPair(
+    NbRowAcc& r, int limit, int,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+    const double x0 = px[r.i0], y0 = py[r.i0], z0 = pz[r.i0], qs0 = qs[r.i0], hs0 = hs[r.i0], se0 = se[r.i0];
+    const double x1 = px[r.i1], y1 = py[r.i1], z1 = pz[r.i1], qs1 = qs[r.i1], hs1 = hs[r.i1], se1 = se[r.i1];
+    const float64x2_t vx0 = vdupq_n_f64(x0), vy0 = vdupq_n_f64(y0), vz0 = vdupq_n_f64(z0);
+    const float64x2_t vqs0 = vdupq_n_f64(qs0), vhs0 = vdupq_n_f64(hs0), vse0 = vdupq_n_f64(se0);
+    const float64x2_t vx1 = vdupq_n_f64(x1), vy1 = vdupq_n_f64(y1), vz1 = vdupq_n_f64(z1);
+    const float64x2_t vqs1 = vdupq_n_f64(qs1), vhs1 = vdupq_n_f64(hs1), vse1 = vdupq_n_f64(se1);
+    const float64x2_t vzero = vdupq_n_f64(0.0), vinf = vdupq_n_f64(INFINITY);
+    const float64x2_t vone = vdupq_n_f64(1.0), v2 = vdupq_n_f64(2.0), v4 = vdupq_n_f64(4.0), v24 = vdupq_n_f64(24.0);
+    double fx0 = r.fx0, fy0 = r.fy0, fz0 = r.fz0, e0 = r.e0;
+    double fx1 = r.fx1, fy1 = r.fy1, fz1 = r.fz1, e1 = r.e1;
+    int j = r.curJ;
+    for (; j + 1 < limit; j += 2) {
+        const float64x2_t xj = vld1q_f64(px + j), yj = vld1q_f64(py + j), zj = vld1q_f64(pz + j);
+        const float64x2_t dx0 = vx0 - xj, dy0 = vy0 - yj, dz0 = vz0 - zj;
+        const float64x2_t r2_0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+        const float64x2_t dx1 = vx1 - xj, dy1 = vy1 - yj, dz1 = vz1 - zj;
+        const float64x2_t r2_1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+        const uint64x2_t ok0 = vandq_u64(vcgtq_f64(r2_0, vzero), vcltq_f64(r2_0, vinf));
+        const uint64x2_t ok1 = vandq_u64(vcgtq_f64(r2_1, vzero), vcltq_f64(r2_1, vinf));
+        const uint64x2_t ok = vandq_u64(ok0, ok1);
+        if ((vgetq_lane_u64(ok, 0) & vgetq_lane_u64(ok, 1)) == 0) {
+            for (int k = 0; k < 2; k++) {
+                evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx0, fy0, fz0, e0);
+                evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j + k, px, py, pz, qv, hs, se, fx, fy, fz, fx1, fy1, fz1, e1);
+            }
+            continue;
+        }
+        const float64x2_t qj = vld1q_f64(qv + j), hsj = vld1q_f64(hs + j), sej = vld1q_f64(se + j);
+        const float64x2_t ir2_0 = vone / r2_0, ir_0 = vsqrtq_f64(ir2_0);
+        const float64x2_t sg0 = vhs0 + hsj, ep0 = vse0 * sej;
+        const float64x2_t sr2_0 = sg0 * sg0 * ir2_0, s6_0 = sr2_0 * sr2_0 * sr2_0, s12_0 = s6_0 * s6_0;
+        const float64x2_t c0 = vqs0 * qj * ir_0;
+        const float64x2_t de0 = c0 + v4 * ep0 * (s12_0 - s6_0);
+        const float64x2_t g0 = (c0 + v24 * ep0 * (v2 * s12_0 - s6_0)) * ir2_0;
+        const float64x2_t gx0 = g0 * dx0, gy0 = g0 * dy0, gz0 = g0 * dz0;
+
+        const float64x2_t ir2_1 = vone / r2_1, ir_1 = vsqrtq_f64(ir2_1);
+        const float64x2_t sg1 = vhs1 + hsj, ep1 = vse1 * sej;
+        const float64x2_t sr2_1 = sg1 * sg1 * ir2_1, s6_1 = sr2_1 * sr2_1 * sr2_1, s12_1 = s6_1 * s6_1;
+        const float64x2_t c1 = vqs1 * qj * ir_1;
+        const float64x2_t de1 = c1 + v4 * ep1 * (s12_1 - s6_1);
+        const float64x2_t g1 = (c1 + v24 * ep1 * (v2 * s12_1 - s6_1)) * ir2_1;
+        const float64x2_t gx1 = g1 * dx1, gy1 = g1 * dy1, gz1 = g1 * dz1;
+
+        e0 = (e0 + vgetq_lane_f64(de0, 0)) + vgetq_lane_f64(de0, 1);
+        fx0 = (fx0 + vgetq_lane_f64(gx0, 0)) + vgetq_lane_f64(gx0, 1);
+        fy0 = (fy0 + vgetq_lane_f64(gy0, 0)) + vgetq_lane_f64(gy0, 1);
+        fz0 = (fz0 + vgetq_lane_f64(gz0, 0)) + vgetq_lane_f64(gz0, 1);
+        e1 = (e1 + vgetq_lane_f64(de1, 0)) + vgetq_lane_f64(de1, 1);
+        fx1 = (fx1 + vgetq_lane_f64(gx1, 0)) + vgetq_lane_f64(gx1, 1);
+        fy1 = (fy1 + vgetq_lane_f64(gy1, 0)) + vgetq_lane_f64(gy1, 1);
+        fz1 = (fz1 + vgetq_lane_f64(gz1, 0)) + vgetq_lane_f64(gz1, 1);
+
+        vst1q_f64(fx + j, (vld1q_f64(fx + j) - gx0) - gx1);
+        vst1q_f64(fy + j, (vld1q_f64(fy + j) - gy0) - gy1);
+        vst1q_f64(fz + j, (vld1q_f64(fz + j) - gz0) - gz1);
+    }
+    r.fx0 = fx0; r.fy0 = fy0; r.fz0 = fz0; r.e0 = e0;
+    r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
+    r.curJ = j;
+}
+inline void finishRowPair(
+    NbRowAcc& r, int n, int lvl,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+    if (r.split >= n) return;
+    advanceRowPair(r, n, lvl, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+    const double x0 = px[r.i0], y0 = py[r.i0], z0 = pz[r.i0], qs0 = qs[r.i0], hs0 = hs[r.i0], se0 = se[r.i0];
+    const double x1 = px[r.i1], y1 = py[r.i1], z1 = pz[r.i1], qs1 = qs[r.i1], hs1 = hs[r.i1], se1 = se[r.i1];
+    for (int j = r.curJ; j < n; j++) {
+        evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j, px, py, pz, qv, hs, se, fx, fy, fz, r.fx0, r.fy0, r.fz0, r.e0);
+        evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j, px, py, pz, qv, hs, se, fx, fy, fz, r.fx1, r.fy1, r.fz1, r.e1);
+    }
+}
+
+#else
+struct NbRowAcc {
+    double fx0, fy0, fz0, e0, fx1, fy1, fz1, e1;
+    int i0, i1, split, curJ;
+};
+inline void initRowAcc(NbRowAcc& r, int i0, int i1, int split,
+                       double fx0, double fy0, double fz0, double e0,
+                       double fx1, double fy1, double fz1, double e1) {
+    r.fx0 = fx0; r.fy0 = fy0; r.fz0 = fz0; r.e0 = e0;
+    r.fx1 = fx1; r.fy1 = fy1; r.fz1 = fz1; r.e1 = e1;
+    r.i0 = i0; r.i1 = i1; r.split = split; r.curJ = split;
+}
+inline void evalNbSegment(
+    int i, int lo, int hi,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz,
+    double& fxi, double& fyi, double& fzi, double& ei) {
+    const double xi = px[i], yi = py[i], zi = pz[i], qsi = qs[i], hsi = hs[i], sei = se[i];
+    for (int j = lo; j < hi; j++) evalNbPairScalar(xi, yi, zi, qsi, hsi, sei, j, px, py, pz, qv, hs, se, fx, fy, fz, fxi, fyi, fzi, ei);
+}
+inline void advanceRowPair(
+    NbRowAcc& r, int limit, int,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+    const double x0 = px[r.i0], y0 = py[r.i0], z0 = pz[r.i0], qs0 = qs[r.i0], hs0 = hs[r.i0], se0 = se[r.i0];
+    const double x1 = px[r.i1], y1 = py[r.i1], z1 = pz[r.i1], qs1 = qs[r.i1], hs1 = hs[r.i1], se1 = se[r.i1];
+    int j = r.curJ;
+    for (; j < limit; j++) {
+        evalNbPairScalar(x0, y0, z0, qs0, hs0, se0, j, px, py, pz, qv, hs, se, fx, fy, fz, r.fx0, r.fy0, r.fz0, r.e0);
+        evalNbPairScalar(x1, y1, z1, qs1, hs1, se1, j, px, py, pz, qv, hs, se, fx, fy, fz, r.fx1, r.fy1, r.fz1, r.e1);
+    }
+    r.curJ = j;
+}
+inline void finishRowPair(
+    NbRowAcc& r, int n, int lvl,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz) {
+    if (r.split >= n) return;
+    advanceRowPair(r, n, lvl, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+}
+#endif
+
+// 2D L1D-cache-blocked evaluation of row-pairs [pBegin, pEnd) preserving exact pairwise and reduction order.
+template <class EvalPrefixFn>
+inline double evalNbBandBlocked(
+    int pBegin, int pEnd, int n, int lvl, const int* OMM_RELAX_RESTRICT pairSplit,
+    const double* OMM_RELAX_RESTRICT px, const double* OMM_RELAX_RESTRICT py, const double* OMM_RELAX_RESTRICT pz,
+    const double* OMM_RELAX_RESTRICT qs, const double* OMM_RELAX_RESTRICT qv,
+    const double* OMM_RELAX_RESTRICT hs, const double* OMM_RELAX_RESTRICT se,
+    double* OMM_RELAX_RESTRICT fx, double* OMM_RELAX_RESTRICT fy, double* OMM_RELAX_RESTRICT fz,
+    EvalPrefixFn&& evalPrefix) {
+    constexpr int kTileP = 12;
+    constexpr int kBlockJ = 320;   // 9 * 320 * 8B = 23 KB < 32 KB L1D; > kTileP * 7 = 84 max alignment shrink
+    NbRowAcc rows[kTileP];
+    double bandE = 0.0;
+    for (int p0 = pBegin; p0 < pEnd; p0 += kTileP) {
+        const int p1 = std::min(p0 + kTileP, pEnd);
+        const int cnt = p1 - p0;
+        int tileSplit = 0;
+        for (int k = 0; k < cnt; k++) if (pairSplit[p0 + k] > tileSplit) tileSplit = pairSplit[p0 + k];
+        if (tileSplit + kBlockJ >= n) {
+            for (int k = 0; k < cnt; k++) {
+                const int p = p0 + k, i0 = 2 * p, i1 = i0 + 1, sp = pairSplit[p];
+                double fx0 = 0, fy0 = 0, fz0 = 0, e0 = 0, fx1 = 0, fy1 = 0, fz1 = 0, e1 = 0;
+                evalPrefix(i0, sp, fx, fy, fz, fx0, fy0, fz0, e0);
+                evalPrefix(i1, sp, fx, fy, fz, fx1, fy1, fz1, e1);
+                NbRowAcc r;
+                initRowAcc(r, i0, i1, sp, fx0, fy0, fz0, e0, fx1, fy1, fz1, e1);
+                finishRowPair(r, n, lvl, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+                fx[i0] += r.fx0; fy[i0] += r.fy0; fz[i0] += r.fz0;
+                fx[i1] += r.fx1; fy[i1] += r.fy1; fz[i1] += r.fz1;
+                bandE += r.e0 + r.e1;
+            }
+            continue;
+        }
+        int limit = tileSplit + kBlockJ;
+        for (int k = 0; k < cnt; k++) {
+            const int p = p0 + k, i0 = 2 * p, i1 = i0 + 1, sp = pairSplit[p];
+            double fx0 = 0, fy0 = 0, fz0 = 0, e0 = 0, fx1 = 0, fy1 = 0, fz1 = 0, e1 = 0;
+            evalPrefix(i0, sp, fx, fy, fz, fx0, fy0, fz0, e0);
+            evalPrefix(i1, sp, fx, fy, fz, fx1, fy1, fz1, e1);
+            initRowAcc(rows[k], i0, i1, sp, fx0, fy0, fz0, e0, fx1, fy1, fz1, e1);
+            advanceRowPair(rows[k], limit, lvl, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+            limit = rows[k].curJ;
+        }
+        for (int nextEnd = rows[0].curJ + kBlockJ; nextEnd < n; nextEnd = rows[0].curJ + kBlockJ) {
+            limit = nextEnd;
+            for (int k = 0; k < cnt; k++) {
+                advanceRowPair(rows[k], limit, lvl, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+                limit = rows[k].curJ;
+            }
+        }
+        for (int k = 0; k < cnt; k++) {
+            NbRowAcc& r = rows[k];
+            finishRowPair(r, n, lvl, px, py, pz, qs, qv, hs, se, fx, fy, fz);
+            fx[r.i0] += r.fx0; fy[r.i0] += r.fy0; fz[r.i0] += r.fz0;
+            fx[r.i1] += r.fx1; fy[r.i1] += r.fy1; fz[r.i1] += r.fz1;
+            bandE += r.e0 + r.e1;
+        }
+    }
+    return bandE;
+}
+#undef OMM_RELAX_X86_DYN
 #undef OMM_RELAX_RESTRICT
 }  // namespace detail
 
@@ -1040,144 +1539,212 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
         f[3 * t.i + 2] += fi2; f[3 * t.m + 2] += fl2; f[3 * t.j + 2] += -fi2 + p_ * fi2 - q_ * fl2; f[3 * t.l + 2] += -fl2 - p_ * fi2 + q_ * fl2;
     }
     // nonbonded: all pairs, minus the excepted ones, plus the exceptions' own
-    // (SoA coordinates + precomputed per-atom constants + CSR exception segments + SSE2/AVX2 2-way i-tiling)
+    // (SoA coordinates + cached per-System constants & CSR/1-4 lists + 2D L1D-blocked SSE2/AVX2/AVX-512/NEON)
     struct NbScratch {
+        int cachedN = -1;
+        std::vector<double> savedQ, savedSig, savedEps;
+        std::vector<Exception> savedEx;
         std::vector<double> px, py, pz, qs, hsig, seps, fx, fy, fz;
-        std::vector<int> exHead, exJ;
+        std::vector<int> exHead, exJ, pairSplit;
         std::vector<std::pair<int, int>> exTmp;
+        std::vector<Exception> ex14;
+#ifdef _OPENMP
+        std::vector<double> ompFx, ompFy, ompFz, ompE;
+        std::vector<int> ompBandBegin;
+#endif
     };
     static thread_local NbScratch sc;
-    sc.px.resize((size_t)n); sc.py.resize((size_t)n); sc.pz.resize((size_t)n);
-    sc.qs.resize((size_t)n); sc.hsig.resize((size_t)n); sc.seps.resize((size_t)n);
-    sc.fx.assign((size_t)n, 0.0); sc.fy.assign((size_t)n, 0.0); sc.fz.assign((size_t)n, 0.0);
-    // A lone restrained particle has no pairs and needs no nonbonded parameters.
-    if (n > 1) for (int i = 0; i < n; i++) {
-        sc.px[i] = x[3 * i]; sc.py[i] = x[3 * i + 1]; sc.pz[i] = x[3 * i + 2];
-        sc.qs[i] = ONE_4PI_EPS0 * S.q[i];
-        sc.hsig[i] = 0.5 * S.sig[i];
-        sc.seps[i] = std::sqrt(S.eps[i]);
-    }
-    sc.exHead.assign((size_t)(n + 1), 0);
-    bool sorted = true;
-    int prevI = -1, prevJ = -1;
-    for (const Exception& e : S.exceptions) {
-        if (e.i >= e.j || e.i < prevI || (e.i == prevI && e.j <= prevJ)) { sorted = false; break; }
-        prevI = e.i; prevJ = e.j;
-    }
-    if (sorted) {
-        sc.exJ.resize(S.exceptions.size());
-        for (const Exception& e : S.exceptions) sc.exHead[e.i + 1]++;
-        for (int i = 0; i < n; i++) sc.exHead[i + 1] += sc.exHead[i];
-        size_t pos = 0;
-        for (const Exception& e : S.exceptions) sc.exJ[pos++] = e.j;
-    } else {
-        sc.exTmp.clear(); sc.exTmp.reserve(S.exceptions.size());
-        for (const Exception& e : S.exceptions) {
-            const int a = std::min(e.i, e.j), b = std::max(e.i, e.j);
-            if (a != b) sc.exTmp.push_back({a, b});
-        }
-        std::sort(sc.exTmp.begin(), sc.exTmp.end());
-        sc.exTmp.erase(std::unique(sc.exTmp.begin(), sc.exTmp.end()), sc.exTmp.end());
-        sc.exJ.resize(sc.exTmp.size());
-        for (const auto& p : sc.exTmp) sc.exHead[p.first + 1]++;
-        for (int i = 0; i < n; i++) sc.exHead[i + 1] += sc.exHead[i];
-        size_t pos = 0;
-        for (const auto& p : sc.exTmp) sc.exJ[pos++] = p.second;
-    }
-    const double* px = sc.px.data(); const double* py = sc.py.data(); const double* pz = sc.pz.data();
-    const double* qs = sc.qs.data(); const double* qv = S.q.data();
-    const double* hs = sc.hsig.data(); const double* se = sc.seps.data();
-    double* fx = sc.fx.data(); double* fy = sc.fy.data(); double* fz = sc.fz.data();
-    const int* exHead = sc.exHead.data(); const int* exJ = sc.exJ.data();
-    auto evalPrefix = [&](int idx, int limit, double* tfx, double* tfy, double* tfz,
-                          double& fxi, double& fyi, double& fzi, double& ei) {
-        int lo = idx + 1;
-        const int eb = exHead[idx], ee = exHead[idx + 1];
-        for (int k = eb; k < ee; k++) {
-            const int exj = exJ[k];
-            if (exj >= limit) break;
-            if (lo < exj) detail::evalNbSegment(idx, lo, exj, px, py, pz, qs, qv, hs, se, tfx, tfy, tfz, fxi, fyi, fzi, ei);
-            lo = exj + 1;
-        }
-        if (lo < limit) detail::evalNbSegment(idx, lo, limit, px, py, pz, qs, qv, hs, se, tfx, tfy, tfz, fxi, fyi, fzi, ei);
-    };
-    double eNb = 0.0;
     const int nPairs = n / 2;
-#ifdef _OPENMP
-    if (n >= 512 && omp_get_max_threads() > 1) {
-        const int nThreads = omp_get_max_threads();
-        std::vector<std::vector<double>> lfx((size_t)nThreads), lfy((size_t)nThreads), lfz((size_t)nThreads);
-        std::vector<double> le((size_t)nThreads, 0.0);
-        #pragma omp parallel num_threads(nThreads)
-        {
-            const int tid = omp_get_thread_num();
-            lfx[tid].assign((size_t)n, 0.0); lfy[tid].assign((size_t)n, 0.0); lfz[tid].assign((size_t)n, 0.0);
-            double* tfx = lfx[tid].data(); double* tfy = lfy[tid].data(); double* tfz = lfz[tid].data();
-            double localE = 0.0;
-            #pragma omp for schedule(dynamic, 16)
+    if (n > 1 || !S.exceptions.empty()) {
+        sc.px.resize((size_t)n); sc.py.resize((size_t)n); sc.pz.resize((size_t)n);
+        sc.fx.assign((size_t)n, 0.0); sc.fy.assign((size_t)n, 0.0); sc.fz.assign((size_t)n, 0.0);
+        for (int i = 0; i < n; i++) { sc.px[i] = x[3 * i]; sc.py[i] = x[3 * i + 1]; sc.pz[i] = x[3 * i + 2]; }
+        auto exSame = [](const std::vector<Exception>& a, const std::vector<Exception>& b) {
+            if (a.size() != b.size()) return false;
+            if (a.empty()) return true;
+            if constexpr (sizeof(Exception) == 2 * sizeof(int) + 3 * sizeof(double)) {
+                return std::memcmp(a.data(), b.data(), a.size() * sizeof(Exception)) == 0;
+            } else {
+                for (size_t k = 0; k < a.size(); k++) {
+                    if (a[k].i != b[k].i || a[k].j != b[k].j ||
+                        std::memcmp(&a[k].qq, &b[k].qq, sizeof(double)) != 0 ||
+                        std::memcmp(&a[k].sig, &b[k].sig, sizeof(double)) != 0 ||
+                        std::memcmp(&a[k].eps, &b[k].eps, sizeof(double)) != 0) return false;
+                }
+                return true;
+            }
+        };
+        const bool cacheHit = (sc.cachedN == n) &&
+            (n <= 1 || (sc.savedQ.size() == S.q.size() && sc.savedSig.size() == S.sig.size() && sc.savedEps.size() == S.eps.size() &&
+                        (S.q.empty() || std::memcmp(sc.savedQ.data(), S.q.data(), S.q.size() * sizeof(double)) == 0) &&
+                        (S.sig.empty() || std::memcmp(sc.savedSig.data(), S.sig.data(), S.sig.size() * sizeof(double)) == 0) &&
+                        (S.eps.empty() || std::memcmp(sc.savedEps.data(), S.eps.data(), S.eps.size() * sizeof(double)) == 0))) &&
+            exSame(sc.savedEx, S.exceptions);
+        if (!cacheHit) {
+            sc.cachedN = n;
+            sc.qs.resize((size_t)n); sc.hsig.resize((size_t)n); sc.seps.resize((size_t)n);
+            if (n > 1) {
+                sc.savedQ = S.q; sc.savedSig = S.sig; sc.savedEps = S.eps;
+                for (int i = 0; i < n; i++) {
+                    sc.qs[i] = ONE_4PI_EPS0 * S.q[i];
+                    sc.hsig[i] = 0.5 * S.sig[i];
+                    sc.seps[i] = std::sqrt(S.eps[i]);
+                }
+            } else {
+                sc.savedQ.clear(); sc.savedSig.clear(); sc.savedEps.clear();
+            }
+            sc.savedEx = S.exceptions;
+            sc.exHead.assign((size_t)(n + 1), 0);
+            bool sorted = true;
+            int prevI = -1, prevJ = -1;
+            for (const Exception& e : S.exceptions) {
+                if (e.i >= e.j || e.i < prevI || (e.i == prevI && e.j <= prevJ)) { sorted = false; break; }
+                prevI = e.i; prevJ = e.j;
+            }
+            if (sorted) {
+                sc.exJ.resize(S.exceptions.size());
+                for (const Exception& e : S.exceptions) sc.exHead[e.i + 1]++;
+                for (int i = 0; i < n; i++) sc.exHead[i + 1] += sc.exHead[i];
+                size_t pos = 0;
+                for (const Exception& e : S.exceptions) sc.exJ[pos++] = e.j;
+            } else {
+                sc.exTmp.clear(); sc.exTmp.reserve(S.exceptions.size());
+                for (const Exception& e : S.exceptions) {
+                    const int a = std::min(e.i, e.j), b = std::max(e.i, e.j);
+                    if (a != b) sc.exTmp.push_back({a, b});
+                }
+                std::sort(sc.exTmp.begin(), sc.exTmp.end());
+                sc.exTmp.erase(std::unique(sc.exTmp.begin(), sc.exTmp.end()), sc.exTmp.end());
+                sc.exJ.resize(sc.exTmp.size());
+                for (const auto& p : sc.exTmp) sc.exHead[p.first + 1]++;
+                for (int i = 0; i < n; i++) sc.exHead[i + 1] += sc.exHead[i];
+                size_t pos = 0;
+                for (const auto& p : sc.exTmp) sc.exJ[pos++] = p.second;
+            }
+            sc.pairSplit.resize((size_t)nPairs);
             for (int p = 0; p < nPairs; p++) {
                 const int i0 = 2 * p, i1 = i0 + 1;
                 int split = i0 + 2;
-                if (exHead[i0 + 1] > exHead[i0]) { const int last = exJ[exHead[i0 + 1] - 1] + 1; if (last > split) split = last; }
-                if (exHead[i1 + 1] > exHead[i1]) { const int last = exJ[exHead[i1 + 1] - 1] + 1; if (last > split) split = last; }
+                if (sc.exHead[i0 + 1] > sc.exHead[i0]) { const int last = sc.exJ[sc.exHead[i0 + 1] - 1] + 1; if (last > split) split = last; }
+                if (sc.exHead[i1 + 1] > sc.exHead[i1]) { const int last = sc.exJ[sc.exHead[i1 + 1] - 1] + 1; if (last > split) split = last; }
                 if (split > n) split = n;
-                double fx0 = 0, fy0 = 0, fz0 = 0, e0 = 0, fx1 = 0, fy1 = 0, fz1 = 0, e1 = 0;
-                evalPrefix(i0, split, tfx, tfy, tfz, fx0, fy0, fz0, e0);
-                evalPrefix(i1, split, tfx, tfy, tfz, fx1, fy1, fz1, e1);
-                if (split < n) detail::evalNbTail2(i0, i1, split, n, px, py, pz, qs, qv, hs, se, tfx, tfy, tfz, fx0, fy0, fz0, e0, fx1, fy1, fz1, e1);
-                tfx[i0] += fx0; tfy[i0] += fy0; tfz[i0] += fz0;
-                tfx[i1] += fx1; tfy[i1] += fy1; tfz[i1] += fz1;
-                localE += e0 + e1;
+                sc.pairSplit[p] = split;
             }
-            le[tid] = localE;
+            sc.ex14.clear();
+            for (const Exception& e : S.exceptions) if (e.qq != 0 || e.eps != 0) sc.ex14.push_back(e);
         }
-        for (int t = 0; t < nThreads; t++) {
-            if (lfx[t].empty()) continue;
-            eNb += le[t];
-            for (int a = 0; a < n; a++) { fx[a] += lfx[t][a]; fy[a] += lfy[t][a]; fz[a] += lfz[t][a]; }
-        }
-    } else
+        const double* px = sc.px.data(); const double* py = sc.py.data(); const double* pz = sc.pz.data();
+        const double* qs = sc.qs.data(); const double* qv = S.q.data();
+        const double* hs = sc.hsig.data(); const double* se = sc.seps.data();
+        double* fx = sc.fx.data(); double* fy = sc.fy.data(); double* fz = sc.fz.data();
+        const int* exHead = sc.exHead.data(); const int* exJ = sc.exJ.data();
+        const int* pairSplit = sc.pairSplit.data();
+        const int simdLvl = detail::x86SimdLevel();
+        auto evalPrefix = [&](int idx, int limit, double* tfx, double* tfy, double* tfz,
+                              double& fxi, double& fyi, double& fzi, double& ei) {
+            int lo = idx + 1;
+            const int eb = exHead[idx], ee = exHead[idx + 1];
+            for (int k = eb; k < ee; k++) {
+                const int exj = exJ[k];
+                if (exj >= limit) break;
+                if (lo < exj) detail::evalNbSegment(idx, lo, exj, px, py, pz, qs, qv, hs, se, tfx, tfy, tfz, fxi, fyi, fzi, ei);
+                lo = exj + 1;
+            }
+            if (lo < limit) detail::evalNbSegment(idx, lo, limit, px, py, pz, qs, qv, hs, se, tfx, tfy, tfz, fxi, fyi, fzi, ei);
+        };
+        double eNb = 0.0;
+#ifdef _OPENMP
+        if (n >= 512 && omp_get_max_threads() > 1) {
+            const int maxT = omp_get_max_threads();
+            const size_t cap = (size_t)maxT * (size_t)n;
+            if (sc.ompFx.size() < cap) { sc.ompFx.resize(cap); sc.ompFy.resize(cap); sc.ompFz.resize(cap); }
+            if ((int)sc.ompE.size() < maxT) sc.ompE.resize((size_t)maxT);
+            if ((int)sc.ompBandBegin.size() < maxT) sc.ompBandBegin.resize((size_t)maxT);
+            double* const ompFxBase = sc.ompFx.data();
+            double* const ompFyBase = sc.ompFy.data();
+            double* const ompFzBase = sc.ompFz.data();
+            double* const ompEBase = sc.ompE.data();
+            int* const ompMinAtom = sc.ompBandBegin.data();
+            constexpr int kOmpTileP = 12;
+            const int nTiles = (nPairs + kOmpTileP - 1) / kOmpTileP;
+            int actualT = 1;
+            #pragma omp parallel num_threads(maxT)
+            {
+                const int tid = omp_get_thread_num();
+                const int nT = omp_get_num_threads();
+                if (nT <= 1) {
+                    if (tid == 0) {
+                        actualT = 1;
+                        ompEBase[0] = detail::evalNbBandBlocked(0, nPairs, n, simdLvl, pairSplit, px, py, pz, qs, qv, hs, se, fx, fy, fz, evalPrefix);
+                    }
+                } else {
+                    if (tid == 0) actualT = nT;
+                    double* tfx = (tid == 0) ? fx : (ompFxBase + (size_t)tid * (size_t)n);
+                    double* tfy = (tid == 0) ? fy : (ompFyBase + (size_t)tid * (size_t)n);
+                    double* tfz = (tid == 0) ? fz : (ompFzBase + (size_t)tid * (size_t)n);
+                    int firstAtom = (tid == 0) ? 0 : n;
+                    double localE = 0.0;
+                    const int nGroups = (nTiles + nT - 1) / nT;
+                    for (int g = 0; g < nGroups; g++) {
+                        const int tile = g * nT + ((g & 1) ? (nT - 1 - tid) : tid);
+                        if (tile >= nTiles) continue;
+                        const int pBeg = tile * kOmpTileP;
+                        const int pEnd = std::min(pBeg + kOmpTileP, nPairs);
+                        if (firstAtom == n) {
+                            firstAtom = std::min(n, 2 * pBeg);
+                            std::fill(tfx + firstAtom, tfx + n, 0.0);
+                            std::fill(tfy + firstAtom, tfy + n, 0.0);
+                            std::fill(tfz + firstAtom, tfz + n, 0.0);
+                        }
+                        localE += detail::evalNbBandBlocked(pBeg, pEnd, n, simdLvl, pairSplit, px, py, pz, qs, qv, hs, se, tfx, tfy, tfz, evalPrefix);
+                    }
+                    ompMinAtom[tid] = firstAtom;
+                    ompEBase[tid] = localE;
+                    #pragma omp barrier
+                    #pragma omp for schedule(static)
+                    for (int a = 0; a < n; a++) {
+                        double sx = fx[a], sy = fy[a], sz = fz[a];
+                        for (int t = 1; t < nT; t++) {
+                            if (ompMinAtom[t] <= a) {
+                                const size_t off = (size_t)t * (size_t)n + (size_t)a;
+                                sx += ompFxBase[off]; sy += ompFyBase[off]; sz += ompFzBase[off];
+                            }
+                        }
+                        fx[a] = sx; fy[a] = sy; fz[a] = sz;
+                    }
+                }
+            }
+            for (int t = 0; t < actualT; t++) eNb += ompEBase[t];
+        } else
 #endif
-    {
-        for (int p = 0; p < nPairs; p++) {
-            const int i0 = 2 * p, i1 = i0 + 1;
-            int split = i0 + 2;
-            if (exHead[i0 + 1] > exHead[i0]) { const int last = exJ[exHead[i0 + 1] - 1] + 1; if (last > split) split = last; }
-            if (exHead[i1 + 1] > exHead[i1]) { const int last = exJ[exHead[i1 + 1] - 1] + 1; if (last > split) split = last; }
-            if (split > n) split = n;
-            double fx0 = 0, fy0 = 0, fz0 = 0, e0 = 0, fx1 = 0, fy1 = 0, fz1 = 0, e1 = 0;
-            evalPrefix(i0, split, fx, fy, fz, fx0, fy0, fz0, e0);
-            evalPrefix(i1, split, fx, fy, fz, fx1, fy1, fz1, e1);
-            if (split < n) detail::evalNbTail2(i0, i1, split, n, px, py, pz, qs, qv, hs, se, fx, fy, fz, fx0, fy0, fz0, e0, fx1, fy1, fz1, e1);
-            fx[i0] += fx0; fy[i0] += fy0; fz[i0] += fz0;
-            fx[i1] += fx1; fy[i1] += fy1; fz[i1] += fz1;
-            eNb += e0 + e1;
+        {
+            eNb += detail::evalNbBandBlocked(0, nPairs, n, simdLvl, pairSplit, px, py, pz, qs, qv, hs, se, fx, fy, fz, evalPrefix);
         }
-    }
-    if (n & 1) {
-        const int lastI = n - 1;
-        double fxi = 0, fyi = 0, fzi = 0, ei = 0;
-        evalPrefix(lastI, n, fx, fy, fz, fxi, fyi, fzi, ei);
-        fx[lastI] += fxi; fy[lastI] += fyi; fz[lastI] += fzi;
-        eNb += ei;
-    }
-    for (const Exception& e : S.exceptions) if (e.qq != 0 || e.eps != 0) {
-        const double dx = px[e.i] - px[e.j], dy = py[e.i] - py[e.j], dz = pz[e.i] - pz[e.j];
-        const double r2 = dx * dx + dy * dy + dz * dz;
-        if (!std::isfinite(r2)) { eNb = NAN; continue; }
-        if (r2 == 0.0) { if (!std::isnan(eNb)) eNb = INFINITY; continue; }
-        const double ir2 = 1.0 / r2, ir = std::sqrt(ir2);
-        const double sr2 = e.sig * e.sig * ir2, s6 = sr2 * sr2 * sr2, s12 = s6 * s6;
-        const double coul = ONE_4PI_EPS0 * e.qq * ir;
-        eNb += coul + 4.0 * e.eps * (s12 - s6);
-        const double g = (coul + 24.0 * e.eps * (2.0 * s12 - s6)) * ir2;
-        const double gx = g * dx, gy = g * dy, gz = g * dz;
-        fx[e.i] += gx; fy[e.i] += gy; fz[e.i] += gz;
-        fx[e.j] -= gx; fy[e.j] -= gy; fz[e.j] -= gz;
-    }
-    E.nonbonded = eNb;
-    for (int a = 0; a < n; a++) {
-        f[3 * a] += fx[a]; f[3 * a + 1] += fy[a]; f[3 * a + 2] += fz[a];
+        if (n & 1) {
+            const int lastI = n - 1;
+            double fxi = 0, fyi = 0, fzi = 0, ei = 0;
+            evalPrefix(lastI, n, fx, fy, fz, fxi, fyi, fzi, ei);
+            fx[lastI] += fxi; fy[lastI] += fyi; fz[lastI] += fzi;
+            eNb += ei;
+        }
+        for (const Exception& e : sc.ex14) {
+            const double dx = px[e.i] - px[e.j], dy = py[e.i] - py[e.j], dz = pz[e.i] - pz[e.j];
+            const double r2 = dx * dx + dy * dy + dz * dz;
+            if (!std::isfinite(r2)) { eNb = NAN; continue; }
+            if (r2 == 0.0) { if (!std::isnan(eNb)) eNb = INFINITY; continue; }
+            const double ir2 = 1.0 / r2, ir = std::sqrt(ir2);
+            const double sr2 = e.sig * e.sig * ir2, s6 = sr2 * sr2 * sr2, s12 = s6 * s6;
+            const double coul = ONE_4PI_EPS0 * e.qq * ir;
+            eNb += coul + 4.0 * e.eps * (s12 - s6);
+            const double g = (coul + 24.0 * e.eps * (2.0 * s12 - s6)) * ir2;
+            const double gx = g * dx, gy = g * dy, gz = g * dz;
+            fx[e.i] += gx; fy[e.i] += gy; fz[e.i] += gz;
+            fx[e.j] -= gx; fy[e.j] -= gy; fz[e.j] -= gz;
+        }
+        E.nonbonded = eNb;
+        for (int a = 0; a < n; a++) {
+            f[3 * a] += fx[a]; f[3 * a + 1] += fy[a]; f[3 * a + 2] += fz[a];
+        }
     }
     for (int a = 0; a < n; a++) if (restrain[a]) {
         const double dx = x[3 * a] - x0[3 * a], dy = x[3 * a + 1] - x0[3 * a + 1], dz = x[3 * a + 2] - x0[3 * a + 2];

@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -285,6 +286,26 @@ int main() {
 
             const ViolationReport vr = findViolations(prot);
             assert(vr.perResidue.size() == (size_t)N);
+
+            // 0-ULP cache hit + in-place mutation invalidation + long-range disulfide exception across L1D blocks
+            std::vector<char> rs(S.n);
+            for (int i = 0; i < S.n; ++i) rs[i] = S.heavy[i];
+            std::vector<double> f1((size_t)3 * S.n), f2((size_t)3 * S.n);
+            const Energies e1 = energyHost(S, xPert.data(), f1.data(), rs, S.x, 4184.0);
+            const Energies e2 = energyHost(S, xPert.data(), f2.data(), rs, S.x, 4184.0);
+            assert(std::memcmp(&e1, &e2, sizeof(Energies)) == 0);
+            assert(std::memcmp(f1.data(), f2.data(), f1.size() * sizeof(double)) == 0);
+            System Smut = S;
+            (void)energyHost(Smut, xPert.data(), f1.data(), rs, Smut.x, 4184.0);
+            Smut.exceptions.push_back({7, S.n - 5, -0.15, 0.32, 0.21});
+            checkEnergyParity("L=100_mutated_long_ex", Smut, xPert);
+            System SmutFresh = Smut;
+            const Energies eMut = energyHost(Smut, xPert.data(), f1.data(), rs, Smut.x, 4184.0);
+            System Sdummy; Sdummy.n = 2; Sdummy.x = {0, 0, 0, 1, 0, 0}; Sdummy.q = {1, -1}; Sdummy.sig = {.3, .3}; Sdummy.eps = {.1, .1};
+            double fdummy[6]; (void)energyHost(Sdummy, Sdummy.x.data(), fdummy, {0, 0}, Sdummy.x, 0.0);
+            const Energies eFresh = energyHost(SmutFresh, xPert.data(), f2.data(), rs, SmutFresh.x, 4184.0);
+            assert(std::memcmp(&eMut, &eFresh, sizeof(Energies)) == 0);
+            assert(std::memcmp(f1.data(), f2.data(), f1.size() * sizeof(double)) == 0);
         }
     }
     std::printf("relax_perf_parity_test: ok\n");
