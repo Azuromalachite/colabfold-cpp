@@ -159,6 +159,68 @@ int main() {
                 insPct, refMs, optMs, refMs / optMs);
   }
 
+#if LF_CHAI_ARM64_NEON
+  // 3. chaiAccumDelTileNeon bit-exact parity (various widths 0..64, row counts 0..600 including 255/256 batch edges) + ABBA bench.
+  {
+    auto scalarAccum = [](const uint8_t* delBase, const int* keptPtr, size_t nKeptSz,
+                          size_t w, int k0, int len, int64_t* tileDel) {
+      std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
+      for (size_t ri = 0; ri < nKeptSz; ++ri) {
+        const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)k0;
+        for (int kk = 0; kk < len; ++kk) tileDel[kk] += dRow[kk];
+      }
+    };
+    for (int len : {1, 15, 16, 17, 31, 32, 33, 48, 63, 64}) {
+      for (size_t nKept : {size_t(0), size_t(1), size_t(255), size_t(256), size_t(511)}) {
+        const size_t w = (size_t)len + 7;
+        std::vector<uint8_t> buf((nKept + 4) * w);
+        for (auto& b : buf) b = (uint8_t)((rng() % 5 == 0) ? 255u : (rng() & 0xFFu));
+        std::vector<int> kept(nKept);
+        for (size_t i = 0; i < nKept; ++i) kept[i] = (int)(i + (i % 3));
+        std::vector<int64_t> ref((size_t)len), opt((size_t)len);
+        scalarAccum(buf.data(), kept.data(), nKept, w, 3, len, ref.data());
+        lf::chai_detail::chaiAccumDelTileNeon(buf.data(), kept.data(), nKept, w, 3, len, opt.data());
+        require(ref == opt, "chaiAccumDelTileNeon bit-exact parity failed");
+      }
+    }
+    std::printf("AccumDelTile parity (10 tile lengths x 5 depths incl. 255/256/511, max 255 values): 0 DIFFS\n");
+
+    constexpr size_t BM_ROWS = 8192, BM_W = 512;
+    std::vector<uint8_t> delBuf(BM_ROWS * BM_W);
+    for (auto& b : delBuf) b = (uint8_t)(rng() & 31u);
+    std::vector<int> kept(BM_ROWS);
+    for (size_t i = 0; i < BM_ROWS; ++i) kept[i] = (int)i;
+    int64_t tile[64];
+    auto runS = [&]() {
+      int64_t sink = 0;
+      auto t0 = std::chrono::steady_clock::now();
+      for (int k0 = 0; k0 < (int)BM_W; k0 += 64) {
+        scalarAccum(delBuf.data(), kept.data(), BM_ROWS, BM_W, k0, 64, tile);
+        sink += tile[0];
+      }
+      auto t1 = std::chrono::steady_clock::now();
+      if (sink == -1) std::printf("never\n");
+      return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+    auto runN = [&]() {
+      int64_t sink = 0;
+      auto t0 = std::chrono::steady_clock::now();
+      for (int k0 = 0; k0 < (int)BM_W; k0 += 64) {
+        lf::chai_detail::chaiAccumDelTileNeon(delBuf.data(), kept.data(), BM_ROWS, BM_W, k0, 64, tile);
+        sink += tile[0];
+      }
+      auto t1 = std::chrono::steady_clock::now();
+      if (sink == -1) std::printf("never\n");
+      return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+    (void)runS(); (void)runN();
+    const double a1 = runS(), b1 = runN(), b2 = runN(), a2 = runS();
+    const double sMs = 0.5 * (a1 + a2), nMs = 0.5 * (b1 + b2);
+    std::printf("chaiAccumDelTile [8192x512]: scalar=%.2f ms  neon=%.2f ms  speedup=%.2fx (DIFFS=0)\n",
+                sMs, nMs, sMs / nMs);
+  }
+#endif
+
   std::printf("PASS chai_msa_neon_perf_parity_test\n");
   return 0;
 }

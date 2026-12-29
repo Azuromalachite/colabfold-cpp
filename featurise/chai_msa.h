@@ -368,6 +368,80 @@ inline void chaiTokeniseExactBytesNeon(std::string_view row, size_t width, uint8
     std::memset(delOut + out, 0, width - out);
   }
 }
+
+inline void chaiAccumDelTileNeon(const uint8_t* delBase, const int* keptPtr, size_t nKeptSz,
+                                 size_t w, int k0, int len, int64_t* tileDel) noexcept {
+  int kk = 0;
+  for (; kk + 32 <= len; kk += 32) {
+    for (int j = 0; j < 32; ++j) tileDel[kk + j] = 0;
+    size_t ri = 0;
+    while (ri < nKeptSz) {
+      // Flush into int64_t every <= 16,000,000 rows so uint32_t sums (<= 4.08e9) can never overflow.
+      const size_t outerEnd = std::min(nKeptSz, ri + (size_t)16000000);
+      uint32x4_t s0 = vdupq_n_u32(0), s1 = vdupq_n_u32(0), s2 = vdupq_n_u32(0), s3 = vdupq_n_u32(0);
+      uint32x4_t s4 = vdupq_n_u32(0), s5 = vdupq_n_u32(0), s6 = vdupq_n_u32(0), s7 = vdupq_n_u32(0);
+      while (ri < outerEnd) {
+        // Accumulate <= 255 rows in uint16_t (max 255*255 = 65025 <= 65535), then widen to uint32_t.
+        const size_t batchEnd = std::min(outerEnd, ri + (size_t)255);
+        uint16x8_t a0 = vdupq_n_u16(0), a1 = vdupq_n_u16(0), a2 = vdupq_n_u16(0), a3 = vdupq_n_u16(0);
+        for (; ri < batchEnd; ++ri) {
+          const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+          const uint8x16_t v0 = vld1q_u8(dRow);
+          const uint8x16_t v1 = vld1q_u8(dRow + 16);
+          a0 = vaddw_u8(a0, vget_low_u8(v0));
+          a1 = vaddw_high_u8(a1, v0);
+          a2 = vaddw_u8(a2, vget_low_u8(v1));
+          a3 = vaddw_high_u8(a3, v1);
+        }
+        s0 = vaddw_u16(s0, vget_low_u16(a0));
+        s1 = vaddw_high_u16(s1, a0);
+        s2 = vaddw_u16(s2, vget_low_u16(a1));
+        s3 = vaddw_high_u16(s3, a1);
+        s4 = vaddw_u16(s4, vget_low_u16(a2));
+        s5 = vaddw_high_u16(s5, a2);
+        s6 = vaddw_u16(s6, vget_low_u16(a3));
+        s7 = vaddw_high_u16(s7, a3);
+      }
+      alignas(16) uint32_t buf[32];
+      vst1q_u32(buf + 0, s0);  vst1q_u32(buf + 4, s1);
+      vst1q_u32(buf + 8, s2);  vst1q_u32(buf + 12, s3);
+      vst1q_u32(buf + 16, s4); vst1q_u32(buf + 20, s5);
+      vst1q_u32(buf + 24, s6); vst1q_u32(buf + 28, s7);
+      for (int j = 0; j < 32; ++j) tileDel[kk + j] += (int64_t)buf[j];
+    }
+  }
+  for (; kk + 16 <= len; kk += 16) {
+    for (int j = 0; j < 16; ++j) tileDel[kk + j] = 0;
+    size_t ri = 0;
+    while (ri < nKeptSz) {
+      const size_t outerEnd = std::min(nKeptSz, ri + (size_t)16000000);
+      uint32x4_t s0 = vdupq_n_u32(0), s1 = vdupq_n_u32(0), s2 = vdupq_n_u32(0), s3 = vdupq_n_u32(0);
+      while (ri < outerEnd) {
+        const size_t batchEnd = std::min(outerEnd, ri + (size_t)255);
+        uint16x8_t a0 = vdupq_n_u16(0), a1 = vdupq_n_u16(0);
+        for (; ri < batchEnd; ++ri) {
+          const uint8_t* dRow = delBase + (size_t)keptPtr[ri] * w + (size_t)(k0 + kk);
+          const uint8x16_t v0 = vld1q_u8(dRow);
+          a0 = vaddw_u8(a0, vget_low_u8(v0));
+          a1 = vaddw_high_u8(a1, v0);
+        }
+        s0 = vaddw_u16(s0, vget_low_u16(a0));
+        s1 = vaddw_high_u16(s1, a0);
+        s2 = vaddw_u16(s2, vget_low_u16(a1));
+        s3 = vaddw_high_u16(s3, a1);
+      }
+      alignas(16) uint32_t buf[16];
+      vst1q_u32(buf + 0, s0); vst1q_u32(buf + 4, s1);
+      vst1q_u32(buf + 8, s2); vst1q_u32(buf + 12, s3);
+      for (int j = 0; j < 16; ++j) tileDel[kk + j] += (int64_t)buf[j];
+    }
+  }
+  for (; kk < len; ++kk) {
+    uint64_t s = 0;
+    for (size_t ri = 0; ri < nKeptSz; ++ri) s += delBase[(size_t)keptPtr[ri] * w + (size_t)(k0 + kk)];
+    tileDel[kk] = (int64_t)s;
+  }
+}
 #endif
 
 // Tokenise directly into caller-provided uint8_t buffers of length `width` (padded with MSA_GAP / 0).
@@ -995,6 +1069,12 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
           for (size_t ri = 0; ri < nKeptSz; ++ri)
             accumTokRow(tokBase + (size_t)keptPtr[ri] * w + (size_t)k0);
           chaiAccumDelTileAvx2(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
+        } else
+#elif LF_CHAI_ARM64_NEON
+        if (len >= 16) {
+          for (size_t ri = 0; ri < nKeptSz; ++ri)
+            accumTokRow(tokBase + (size_t)keptPtr[ri] * w + (size_t)k0);
+          chaiAccumDelTileNeon(delBase, keptPtr, nKeptSz, w, k0, len, tileDel);
         } else
 #endif
         {
