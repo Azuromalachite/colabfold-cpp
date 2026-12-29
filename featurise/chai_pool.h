@@ -71,14 +71,18 @@
 #endif
 #if LF_CHAI_ARM_NEON
 #include <arm_neon.h>
-#if defined(__ARM_FEATURE_CRC32) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && \
-    defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-#include <arm_acle.h>
-#define LF_CHAI_ARM_CRC32 1
-#else
+#if !(defined(__ARM_FEATURE_CRC32) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER) && \
+      defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#undef LF_CHAI_ARM_CRC32
 #define LF_CHAI_ARM_CRC32 0
+#elif !defined(LF_CHAI_ARM_CRC32)
+#define LF_CHAI_ARM_CRC32 1
+#endif
+#if LF_CHAI_ARM_CRC32
+#include <arm_acle.h>
 #endif
 #else
+#undef LF_CHAI_ARM_CRC32
 #define LF_CHAI_ARM_CRC32 0
 #endif
 
@@ -825,7 +829,7 @@ inline bool findChainSlicesAvx2(const char* s, size_t n, const int* lengths, siz
     if (_mm256_movemask_epi8(isValid) != -1) return false;
     const uint32_t aMask = (uint32_t)_mm256_movemask_epi8(isAligned);
     const uint32_t uMask = (uint32_t)_mm256_movemask_epi8(isUp);
-    const int cnt = chaiPopcnt32(aMask);
+    const int cnt = __builtin_popcount(aMask);
     if (chain + 1 == nChains || col + cnt < target) {
       if (uMask) hasUpper[chain] = 1;
       col += cnt;
@@ -1512,25 +1516,25 @@ inline const std::array<uint8_t, 256>& splitClassLut() {
 // sort_values reaches through nargsort: SMALL_QUICKSORT 15, median of three, the depth limit 2 * floor(log2 n)
 inline void npAheapsort(const std::vector<int>& v, std::vector<long>& a, long lo, long n) {
   const int* const vp = v.data();
-  long* const ap = a.data() + lo - 1;
+  long* const ap = a.data() + lo;
   for (long l = n >> 1; l > 0; --l) {
-    long tmp = ap[l], i = l, j = l << 1;
+    long tmp = ap[l - 1], i = l, j = l << 1;
     const int vtmp = vp[tmp];
     while (j <= n) {
-      if (j < n && vp[ap[j]] < vp[ap[j + 1]]) ++j;
-      if (vtmp < vp[ap[j]]) { ap[i] = ap[j]; i = j; j += j; } else break;
+      if (j < n && vp[ap[j - 1]] < vp[ap[j]]) ++j;
+      if (vtmp < vp[ap[j - 1]]) { ap[i - 1] = ap[j - 1]; i = j; j += j; } else break;
     }
-    ap[i] = tmp;
+    ap[i - 1] = tmp;
   }
   for (; n > 1;) {
-    long tmp = ap[n]; ap[n] = ap[1]; --n;
+    long tmp = ap[n - 1]; ap[n - 1] = ap[0]; --n;
     long i = 1, j = 2;
     const int vtmp = vp[tmp];
     while (j <= n) {
-      if (j < n && vp[ap[j]] < vp[ap[j + 1]]) ++j;
-      if (vtmp < vp[ap[j]]) { ap[i] = ap[j]; i = j; j += j; } else break;
+      if (j < n && vp[ap[j - 1]] < vp[ap[j]]) ++j;
+      if (vtmp < vp[ap[j - 1]]) { ap[i - 1] = ap[j - 1]; i = j; j += j; } else break;
     }
-    ap[i] = tmp;
+    ap[i - 1] = tmp;
   }
 }
 inline std::vector<long> npArgsortQuick(const std::vector<int>& v) {
