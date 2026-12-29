@@ -749,13 +749,19 @@ int main(int argc, char** argv) {
   }
 
   if (!benchOnly) {
+    auto check = [](bool ok, const char* msg) {
+      if (!ok) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::exit(1);
+      }
+    };
     int checks = 0;
     // Direct Walk & Dialect API checks
     {
       Dialect d = dialectNamed("alphafold3");
-      assert(d.defined("distogramBias"));
-      assert(!d.is("distogramBias"));
-      assert(d.value("distogramBias") == "false");
+      check(d.defined("distogramBias"), "dialect defined(distogramBias)");
+      check(!d.is("distogramBias"), "dialect !is(distogramBias)");
+      check(d.value("distogramBias") == "false", "dialect value(distogramBias)");
       ++checks;
 
       Shapes s;
@@ -781,16 +787,31 @@ int main(int argc, char** argv) {
       w.fold2("w.f2", 2, 3, "sc", 0, "pr", 0);
       w.fold3("w.f3", 2, 3, 4, "sc", 0, "pr", 0);
       w.raw("c raw 1 2 3");
-      assert(w.lines.size() == 15);
-      assert(w.lines[0] == "m m.zero 0");
-      assert(w.lines[1] == "m m.int 42");
-      assert(w.lines[2] == "m m.frac 1.5");
-      assert(w.lines[3] == "m m.big 1e+25");
-      assert(w.lines[4] == "m m.t 1");
-      assert(w.lines[5] == "m m.f 0");
-      assert(w.lines[9] == "b w.s1 w/stk 20 10");
+      check(w.lines.size() == 15, "w.lines.size() == 15");
+      check(w.lines[0] == "m m.zero 0", "w.lines[0]");
+      check(w.lines[1] == "m m.int 42", "w.lines[1]");
+      check(w.lines[2] == "m m.frac 1.5", "w.lines[2]");
+      check(w.lines[3] == "m m.big 1e+25", "w.lines[3]");
+      check(w.lines[4] == "m m.t 1", "w.lines[4]");
+      check(w.lines[5] == "m m.f 0", "w.lines[5]");
+      check(w.lines[9] == "b w.s1 w/stk 20 10", "w.lines[9]");
       if (dumpHashes) std::cout << "walk_api lines=" << w.lines.size() << " hash=" << std::hex << fnv1aLines(w.lines) << std::dec << "\n";
       ++checks;
+
+      // S.appended-only key (absent from S.shape) must still be emitted by Walk::whole.
+      {
+        Shapes sa;
+        sa.appended["w/only_app"] = {"w/dn_only", 2, 3, false};
+        Walk wa(sa);
+        check(!wa.has("w/only_app"), "appended-only key is absent from S.shape");
+        wa.whole("w.only", "w/only_app");
+        check(wa.lines.size() == 2, "appended-only Walk::whole emits 2 views");
+        check(wa.lines[0] == "p w.only 12 v 2 2 3 0 3 1 w/only_app 0 3 1", "appended-only view 0");
+        check(wa.lines[1] == "p w.only 12 v 2 2 3 6 3 1 w/dn_only 0 3 1", "appended-only view 1");
+        wa.wholeIfPresent("w.skip", "w/only_app");
+        check(wa.lines.size() == 2, "wholeIfPresent skips appended-only key");
+        ++checks;
+      }
 
       // Verify fractional OPM groups and odd chai pci emit exact JS numbers.
       bool sawFrac = false;
@@ -800,27 +821,27 @@ int main(int argc, char** argv) {
           break;
         }
       }
-      assert(sawFrac);
+      check(sawFrac, "boltz2 fractional outerProductMean.groups");
       bool sawHalf = false;
       for (const auto& l : af3WeightLines("chai1", cases[11].shapes)) {
         if (l == "m diffusion.conditioning.trunkPairChannels 128.5") { sawHalf = true; break; }
       }
-      assert(sawHalf);
+      check(sawHalf, "chai1 odd trunkPairChannels");
       ++checks;
 
       // Direct withDnRows public API check (unchanged & joined).
       Shapes af3s = makeBundle("alphafold3");
       Shapes same = withDnRows(af3s, dialectNamed("alphafold3"), "alphafold3");
-      assert(same.appended.empty() && same.shape.size() == af3s.shape.size());
+      check(same.appended.empty() && same.shape.size() == af3s.shape.size(), "withDnRows alphafold3 unchanged");
       Shapes px = makeBundle("protenix2", false, true, false);
       Shapes pxJoined = withDnRows(px, dialectNamed("protenix2"), "protenix2");
-      assert(pxJoined.appended.size() == 6);
-      assert(pxJoined.shape[EVO + "/single_activations/weights"][0] == 449);
+      check(pxJoined.appended.size() == 6, "protenix2 appended.size() == 6");
+      check(pxJoined.shape[EVO + "/single_activations/weights"][0] == 449, "protenix2 joined width == 449");
       Shapes dde = makeBundle("opendde", false, true, false);
       Shapes ddeJoined = withDnRows(dde, dialectNamed("opendde"), "opendde");
-      assert(ddeJoined.appended.size() == 5);
-      assert(ddeJoined.shape[STRUCTURAL_EXPANDER + "/single_input_role_embedding"][1] == 449);
-      assert(ddeJoined.appended[STRUCTURAL_EXPANDER + "/single_input_role_embedding"].columns);
+      check(ddeJoined.appended.size() == 5, "opendde appended.size() == 5");
+      check(ddeJoined.shape[STRUCTURAL_EXPANDER + "/single_input_role_embedding"][1] == 449, "opendde joined width == 449");
+      check(ddeJoined.appended[STRUCTURAL_EXPANDER + "/single_input_role_embedding"].columns, "opendde columns == true");
       ++checks;
 
       // Ensure non-wide protenix2 blob without DN rows throws; partial throws; wrong shape throws.
@@ -878,6 +899,7 @@ int main(int argc, char** argv) {
         ++checks;
       }
     }
+    check(totalHash == 0x8712ab074ffcbe90ULL, "golden totalHash mismatch");
     if (!dumpHashes) {
       std::cout << "af3_weights_perf_parity_test: PASS (" << cases.size() << " configs, " << checks
                 << " check groups, lines=" << totalLines << ", hash=" << std::hex << totalHash << std::dec << ")\n";

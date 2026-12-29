@@ -202,7 +202,7 @@ struct Walk {
     size_t i = static_cast<size_t>(h) & mask_;
     for (;;) {
       Slot& sl = table_[i];
-      if (!sl.dims) {
+      if (!sl.dims && !sl.appended) {
         sl.key = key; sl.hash = h; sl.dims = dims; sl.appended = app; sl.cachedSize = 0; sl.sizeCached = false;
         return;
       }
@@ -220,14 +220,14 @@ struct Walk {
     size_t i = static_cast<size_t>(h) & mask_;
     for (;;) {
       const Slot& sl = table_[i];
-      if (!sl.dims) return nullptr;
+      if (!sl.dims && !sl.appended) return nullptr;
       if (sl.hash == h && sl.key == key) return &sl;
       i = (i + 1) & mask_;
     }
   }
 
   void buildIndex(const DnOverlay* ov) {
-    const size_t n = S.shape.size() + (ov ? ov->entries.size() : 0);
+    const size_t n = S.shape.size() + S.appended.size() + (ov ? ov->entries.size() : 0);
     size_t cap = 64;
     while (cap < (n + 8) * 2) cap <<= 1;
     table_.assign(cap, Slot{});
@@ -235,6 +235,7 @@ struct Walk {
     for (const auto& kv : S.shape) insertSlot(kv.first, &kv.second, nullptr, false);
     for (const auto& kv : S.appended) {
       if (const Slot* sl = findSlot(kv.first)) const_cast<Slot*>(sl)->appended = &kv.second;
+      else insertSlot(kv.first, nullptr, &kv.second, false);
     }
     if (ov) {
       for (const auto& e : ov->entries) insertSlot(e.matrix, &e.shape, &e.appended, true);
@@ -246,16 +247,17 @@ struct Walk {
 
   explicit Walk(const Shapes& s) : S(s) { buildIndex(nullptr); }
   Walk(const Shapes& s, const DnOverlay* ov) : S(s) { buildIndex(ov); }
+  Walk(const Walk&) = delete;
+  Walk& operator=(const Walk&) = delete;
+  Walk(Walk&&) = delete;
+  Walk& operator=(Walk&&) = delete;
 
-  bool has(std::string_view n) const noexcept { return findSlot(n) != nullptr; }
-  bool hasJoined(std::string_view root, char sep, std::string_view leaf) const {
-    keyBuf_.assign(root);
-    if (sep) keyBuf_.push_back(sep);
-    keyBuf_.append(leaf);
-    return has(keyBuf_);
+  bool has(std::string_view n) const noexcept {
+    const Slot* sl = findSlot(n);
+    return sl != nullptr && sl->dims != nullptr;
   }
   const std::vector<long long>& dimsFromSlot(const Slot* sl, std::string_view n) const {
-    if (!sl || sl->dims->empty())
+    if (!sl || !sl->dims || sl->dims->empty())
       throw std::runtime_error("no shape for " + std::string(n) + "; a width cannot be derived from it");
     return *sl->dims;
   }
@@ -267,7 +269,7 @@ struct Walk {
     return d[axis];
   }
   long long sizeFromSlot(const Slot* sl, std::string_view n) const {
-    if (!sl) throw std::runtime_error("this bundle has no " + std::string(n));
+    if (!sl || !sl->dims) throw std::runtime_error("this bundle has no " + std::string(n));
     if (!sl->sizeCached) {
       long long s = 1;
       for (long long d : *sl->dims) s = mulCheckedSv(s, d, n);
@@ -324,7 +326,7 @@ struct Walk {
     wholeSlot(p, path, {}, src, findSlot(src));
   }
   void wholeIfPresent2(std::string_view p, std::string_view path, std::string_view src) {
-    if (const Slot* sl = findSlot(src)) wholeSlot(p, path, {}, src, sl);
+    if (const Slot* sl = findSlot(src)) if (sl->dims) wholeSlot(p, path, {}, src, sl);
   }
   void stackedSlot(std::string_view p, std::string_view mid, std::string_view leaf,
                    std::string_view src, const Slot* sl, long long index, int dimsArg = 1) {
@@ -342,24 +344,6 @@ struct Walk {
     lb.put(' '); lb.put(src); lb.put(' '); lb.putLL(off); lb.put(' '); lb.putLL(stride);
     lb.finish(lines);
   }
-  void stackedCached(std::string_view p, std::string_view mid, std::string_view leaf,
-                     const Slot* sl, std::string_view fallbackName, long long index, int dimsArg = 1) {
-    if (!sl) stackedSlot(p, mid, leaf, fallbackName, nullptr, index, dimsArg);
-    const auto& shape = *sl->dims;
-    if (shape.empty()) dimsFromSlot(sl, sl->key);
-    if (dimsArg < 1 || shape.size() < static_cast<size_t>(dimsArg))
-      throw std::runtime_error(std::string(sl->key) + " has rank " + std::to_string(shape.size()) + "; expected at least " + std::to_string(dimsArg));
-    if (index < 0) throw std::runtime_error(std::string(sl->key) + ": negative block index " + std::to_string(index));
-    const long long count = dimsArg == 2 ? mulCheckedSv(shape[0], shape[1], sl->key) : shape[0];
-    if (index >= count) throw std::runtime_error(std::string(sl->key) + " has " + std::to_string(count) + " blocks; asked for " + std::to_string(index));
-    long long stride = 1;
-    for (size_t k = static_cast<size_t>(dimsArg); k < shape.size(); ++k) stride = mulCheckedSv(stride, shape[k], sl->key);
-    const long long off = mulCheckedSv(index, stride, sl->key);
-    LineBuf lb;
-    lb.put("b ", 2); lb.put(p); lb.put(mid); lb.put(leaf);
-    lb.put(' '); lb.put(sl->key); lb.put(' '); lb.putLL(off); lb.put(' '); lb.putLL(stride);
-    lb.finish(lines);
-  }
   struct CachedSlot {
     const Slot* slot = nullptr;
     long long count = 0;
@@ -369,7 +353,7 @@ struct Walk {
   CachedSlot cacheSlot(std::string_view src, int dimsArg = 1) const {
     CachedSlot c;
     c.slot = findSlot(src);
-    if (!c.slot || c.slot->dims->empty()) return c;
+    if (!c.slot || !c.slot->dims || c.slot->dims->empty()) return c;
     const auto& shape = *c.slot->dims;
     if (dimsArg < 1 || shape.size() < static_cast<size_t>(dimsArg)) return c;
     bool ok = true;
@@ -442,10 +426,10 @@ struct Walk {
     stackedSlot(p, {}, {}, src, findSlot(src), index, dimsArg);
   }
   void stackedIfPresent(const std::string& p, const std::string& src, long long index, int dimsArg = 1) {
-    if (const Slot* sl = findSlot(src)) stackedSlot(p, {}, {}, src, sl, index, dimsArg);
+    if (const Slot* sl = findSlot(src)) if (sl->dims) stackedSlot(p, {}, {}, src, sl, index, dimsArg);
   }
   void wholeIfPresent(const std::string& p, const std::string& src) {
-    if (const Slot* sl = findSlot(src)) wholeSlot(p, {}, {}, src, sl);
+    if (const Slot* sl = findSlot(src)) if (sl->dims) wholeSlot(p, {}, {}, src, sl);
   }
   void zeros2(std::string_view p, std::string_view path, long long n) {
     LineBuf lb;
