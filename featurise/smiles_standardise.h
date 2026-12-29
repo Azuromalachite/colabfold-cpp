@@ -168,6 +168,8 @@ struct RawAdj {
   int* to = toBuf;
   int* bond = bondBuf;
 
+  RawAdj(const RawAdj&) = delete;
+  RawAdj& operator=(const RawAdj&) = delete;
   explicit RawAdj(const Graph& g) : n((int)g.atoms.size()) {
     const int e2 = (int)g.bonds.size() * 2;
     if (n > 128) { headVec.resize((size_t)n); degVec.resize((size_t)n); head = headVec.data(); deg = degVec.data(); }
@@ -950,7 +952,7 @@ inline void uncharge(Working& w) {
         std::fill_n(isAcidAtom, n, (uint8_t)0);
         std::fill_n(skip, n, 0);
         forEach(acidBuf, nAcid, acidEx, [&](int i) { isAcidAtom[i] = 1; });
-        int negAtomsBuf[32];
+        int negAtomsBuf[16];
         int nNegAtoms = 0;
         std::vector<int> negAtomsEx;
         forEach(negBuf, nNeg, negEx, [&](int i) { if (!isAcidAtom[i]) push(i, negAtomsBuf, nNegAtoms, negAtomsEx); });
@@ -1251,7 +1253,7 @@ struct Elem { int kind; int obj; int number; };
 constexpr long long MAX_NATOMS = 5000, MAX_BONDTYPE = 32;
 
 struct Poss { long long rank; int o, b; };
-inline void sortPoss(Poss* data, size_t n) noexcept {
+inline void sortPoss(Poss* data, size_t n) {
   if (n <= 1) return;
   if (n <= 16) {
     // Stable insertion sort avoids std::stable_sort scratch allocations for typical atom degrees (<= 6).
