@@ -136,15 +136,28 @@ inline Structure readCif(const std::string& text) {
         a.element = cElem >= 0 && row[cElem] != "." && row[cElem] != "?" ? row[cElem] : "";
         if (a.element.empty()) { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element = std::string(1, c); break; } }
         const std::string chain = row[cChain];
+        const std::string seq = trim(row[cSeq]);
         std::string ins = (cIns >= 0 && row[cIns] != "." && row[cIns] != "?") ? row[cIns] : " ";
-        char ridBuf[16];
-        snprintf(ridBuf, sizeof ridBuf, "%4s%c", row[cSeq].c_str(), ins.empty() ? ' ' : ins[0]);
-        const std::string rid = ridBuf;
+        const char insCh = ins.empty() ? ' ' : ins[0];
+        std::string rid;
+        if (seq.size() <= 4) {
+            rid.assign(4 - seq.size(), ' ');
+            rid.append(seq);
+            rid.push_back(insCh);
+        } else if (seq.size() == 5 && insCh == ' ') {
+            rid = seq;
+        } else {
+            rid = seq;
+            if (insCh != ' ') rid.push_back(insCh);
+        }
         const std::string rname = row[cComp];
         if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
         if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
         s.chains.back().back().atoms.push_back(a);
-        tags.push_back({cAlt >= 0 && row[cAlt] != "." && row[cAlt] != "?" ? row[cAlt] : "", rname, cOcc >= 0 ? std::atof(row[cOcc].c_str()) : 1.0});
+        const double occ = (cOcc >= 0 && row[cOcc] != "." && row[cOcc] != "?")
+                               ? parseFiniteNumber(row[cOcc], "mmCIF occupancy")
+                               : 1.0;
+        tags.push_back({cAlt >= 0 && row[cAlt] != "." && row[cAlt] != "?" ? row[cAlt] : "", rname, occ});
     };
     bool done = false, inSemi = false;
     std::string semiBuf;
@@ -244,47 +257,195 @@ inline Structure readPdb(const std::string& text) {
         if (l.size() < 54) fail("a short ATOM record: " + l);
         Atom a; a.name = trim(l.substr(12, 4));
         for (int k = 0; k < 3; k++) a.x[k] = parseFiniteNumber(l.substr(30 + 8 * k, 8), "PDB coordinate") * 0.1;
-        const std::string bRaw = l.size() >= 66 ? trim(l.substr(60, 6)) : "";
+        const std::string occRaw = l.size() > 54 ? trim(l.substr(54, std::min<size_t>(6, l.size() - 54))) : "";
+        const double occ = occRaw.empty() ? 1.0 : parseFiniteNumber(occRaw, "PDB occupancy");
+        const std::string bRaw = l.size() > 60 ? trim(l.substr(60, std::min<size_t>(6, l.size() - 60))) : "";
         a.bfactor = bRaw.empty() ? 0.0 : parseFiniteNumber(bRaw, "PDB B-factor");
-        a.element = l.size() >= 78 ? trim(l.substr(76, 2)) : "";
+        a.element = l.size() > 76 ? trim(l.substr(76, std::min<size_t>(2, l.size() - 76))) : "";
         if (a.element.empty()) { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element = std::string(1, c); break; } }
         const std::string chain = l.substr(21, 1), rid = l.substr(22, 5), rname = trim(l.substr(17, 3));
         if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
         if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
         s.chains.back().back().atoms.push_back(a);
-        tags.push_back({l[16] == ' ' ? "" : l.substr(16, 1), rname, l.size() >= 60 ? std::atof(l.substr(54, 6).c_str()) : 1.0});
+        tags.push_back({l[16] == ' ' ? "" : l.substr(16, 1), rname, occ});
     }
     keepOneAltLoc(s, tags);
     return s;
 }
 
+inline void formatPdbResId(const std::string& raw, char out[6]) {
+    auto cleanChar = [](char c) -> char {
+        const unsigned char uc = (unsigned char)c;
+        return (uc >= 0x20 && uc <= 0x7e) ? c : ' ';
+    };
+    auto writeRightInt = [](char* dst, int width, unsigned val, bool neg) {
+        char digits[12];
+        int n = 0;
+        do { digits[n++] = (char)('0' + (val % 10u)); val /= 10u; } while (val != 0u);
+        if (neg) digits[n++] = '-';
+        const int pad = width - n;
+        for (int i = 0; i < pad; ++i) dst[i] = ' ';
+        for (int i = 0; i < n; ++i) dst[pad + i] = digits[n - 1 - i];
+    };
+    if (raw.size() <= 5) {
+        const size_t pad = 5 - raw.size();
+        for (size_t i = 0; i < pad; ++i) out[i] = ' ';
+        for (size_t i = 0; i < raw.size(); ++i) out[pad + i] = cleanChar(raw[i]);
+        out[5] = '\0';
+        return;
+    }
+    auto isWs = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    size_t b = 0, e = raw.size();
+    while (b < e && isWs(raw[b])) ++b;
+    while (e > b && isWs(raw[e - 1])) --e;
+    const size_t tlen = e - b;
+    if (tlen <= 5) {
+        const bool trailingSpace = (e < raw.size() && raw[e] == ' ');
+        if (trailingSpace && tlen <= 4) {
+            const size_t pad = 4 - tlen;
+            for (size_t i = 0; i < pad; ++i) out[i] = ' ';
+            for (size_t i = 0; i < tlen; ++i) out[pad + i] = cleanChar(raw[b + i]);
+            out[4] = ' ';
+        } else {
+            const size_t pad = 5 - tlen;
+            for (size_t i = 0; i < pad; ++i) out[i] = ' ';
+            for (size_t i = 0; i < tlen; ++i) out[pad + i] = cleanChar(raw[b + i]);
+        }
+        out[5] = '\0';
+        return;
+    }
+    size_t p = b;
+    bool neg = false;
+    if (p < e && (raw[p] == '-' || raw[p] == '+')) { neg = (raw[p] == '-'); ++p; }
+    const size_t digStart = p;
+    while (p < e && raw[p] >= '0' && raw[p] <= '9') ++p;
+    const size_t digEnd = p;
+    const bool hasDigits = digEnd > digStart;
+    const bool hasIcode = (digEnd + 1 == e) &&
+                          (unsigned char)raw[digEnd] >= 0x20 && (unsigned char)raw[digEnd] <= 0x7e;
+    if (hasDigits && (digEnd == e || hasIcode)) {
+        const char ic = hasIcode ? raw[digEnd] : ' ';
+        const unsigned mod = hasIcode ? (neg ? 1000u : 10000u) : (neg ? 10000u : 100000u);
+        unsigned rem = 0;
+        for (size_t i = digStart; i < digEnd; ++i)
+            rem = (rem * 10u + (unsigned)(raw[i] - '0')) % mod;
+        if (!neg) {
+            if (!hasIcode && rem >= 10000u) writeRightInt(out, 5, rem, false);
+            else { writeRightInt(out, 4, rem, false); out[4] = ic; }
+        } else {
+            if (rem == 0u) { writeRightInt(out, 4, 0u, false); out[4] = ic; }
+            else if (!hasIcode && rem >= 1000u) writeRightInt(out, 5, rem, true);
+            else { writeRightInt(out, 4, rem, true); out[4] = ic; }
+        }
+        out[5] = '\0';
+        return;
+    }
+    for (size_t i = 0; i < 5; ++i) out[i] = cleanChar(raw[e - 5 + i]);
+    out[5] = '\0';
+}
+
 // PDB text as OpenMM's PDBFile writes it (AlphaFold's relaxed output): one TER a chain, positions in A to 0.001
 inline std::string writePdb(const Structure& s) {
     size_t nAtoms = 0;
-    for (const auto& ch : s.chains) for (const Residue& R : ch) nAtoms += R.atoms.size();
+    bool usedChain[256] = {};
+    for (const auto& ch : s.chains) for (const Residue& R : ch) {
+        nAtoms += R.atoms.size();
+        if (R.chain.size() == 1) {
+            const unsigned char uc = (unsigned char)R.chain[0];
+            if (uc >= 0x20 && uc <= 0x7e) usedChain[uc] = true;
+        }
+    }
+    static constexpr char PDB_CHAINS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    static constexpr size_t PDB_CHAINS_N = sizeof(PDB_CHAINS) - 1;
+    std::unordered_map<std::string, char> chainMap;
+    size_t nextChainIdx = 0, fallbackChainIdx = 0;
+    auto mapChain = [&](const std::string& raw) -> char {
+        if (raw.empty()) return ' ';
+        if (raw.size() == 1) {
+            const unsigned char uc = (unsigned char)raw[0];
+            if (uc >= 0x20 && uc <= 0x7e) return (char)uc;
+        }
+        auto it = chainMap.find(raw);
+        if (it != chainMap.end()) return it->second;
+        while (nextChainIdx < PDB_CHAINS_N && usedChain[(unsigned char)PDB_CHAINS[nextChainIdx]]) ++nextChainIdx;
+        const char c = (nextChainIdx < PDB_CHAINS_N)
+                           ? PDB_CHAINS[nextChainIdx++]
+                           : PDB_CHAINS[fallbackChainIdx++ % PDB_CHAINS_N];
+        usedChain[(unsigned char)c] = true;
+        chainMap.emplace(raw, c);
+        return c;
+    };
+    auto sanitizeChar = [](char c) -> char {
+        const unsigned char uc = (unsigned char)c;
+        return (uc >= 0x20 && uc <= 0x7e) ? c : ' ';
+    };
+    auto formatAtomName = [&](const Atom& a, char dst[5]) {
+        for (int i = 0; i < 4; ++i) dst[i] = ' ';
+        dst[4] = '\0';
+        const bool leadSpace = a.name.size() < 4 && !a.name.empty() &&
+                               std::isalpha((unsigned char)a.name[0]) && a.element.size() < 2;
+        const size_t off = leadSpace ? 1 : 0;
+        const size_t n = std::min<size_t>(a.name.size(), 4 - off);
+        for (size_t k = 0; k < n; ++k) dst[off + k] = sanitizeChar(a.name[k]);
+    };
+    auto formatRightField = [&](const std::string& src, char* dst, size_t width) {
+        const size_t n = std::min(src.size(), width);
+        const size_t pad = width - n;
+        for (size_t i = 0; i < pad; ++i) dst[i] = ' ';
+        for (size_t i = 0; i < n; ++i) dst[pad + i] = sanitizeChar(src[i]);
+        dst[width] = '\0';
+    };
+    auto formatCoord = [](double v, char dst[9]) {
+        if (!std::isfinite(v)) fail("non-finite coordinate in writePdb");
+        if (v <= -1000.0 || v >= 10000.0) fail("coordinate out of PDB range in writePdb");
+        char tmp[32];
+        const int len = snprintf(tmp, sizeof tmp, "%8.3f", v);
+        if (len != 8) fail("coordinate out of PDB range in writePdb");
+        for (int i = 0; i < 9; ++i) dst[i] = tmp[i];
+    };
     std::string out;
     out.reserve(nAtoms * 82 + s.chains.size() * 40 + 8);
-    char buf[128]; int serial = 1;
+    char buf[128];
+    int serial = 1;
+    auto nextSerial = [&]() -> int {
+        const int s0 = serial;
+        if (++serial >= 100000) serial = 0;
+        return s0;
+    };
     for (const auto& ch : s.chains) {
         if (ch.empty()) continue;
-        for (const Residue& R : ch) for (const Atom& a : R.atoms) {
-            const double x = a.x[0] * 10, y = a.x[1] * 10, z = a.x[2] * 10;
-            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(a.bfactor))
-                fail("non-finite coordinate in writePdb");
-            char anBuf[16];
-            const char* anPtr = a.name.c_str();
-            if (a.name.size() < 4 && !a.name.empty() && std::isalpha((unsigned char)a.name[0]) && a.element.size() < 2) {
-                anBuf[0] = ' ';
-                for (size_t k = 0; k <= a.name.size(); k++) anBuf[k + 1] = a.name[k];
-                anPtr = anBuf;
+        for (const Residue& R : ch) {
+            const char chainCh = mapChain(R.chain);
+            char resName[4], resId[6];
+            formatRightField(R.name, resName, 3);
+            formatPdbResId(R.id, resId);
+            for (const Atom& a : R.atoms) {
+                const double x = a.x[0] * 10, y = a.x[1] * 10, z = a.x[2] * 10;
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(a.bfactor))
+                    fail("non-finite coordinate in writePdb");
+                char xBuf[9], yBuf[9], zBuf[9], bfBuf[32], atomName[5], elemBuf[3];
+                formatCoord(x, xBuf);
+                formatCoord(y, yBuf);
+                formatCoord(z, zBuf);
+                const double bf = std::clamp(a.bfactor, -99.99, 999.99);
+                const int bfLen = snprintf(bfBuf, sizeof bfBuf, "%6.2f", bf);
+                if (bfLen != 6) fail("B-factor out of PDB range in writePdb");
+                formatAtomName(a, atomName);
+                formatRightField(a.element, elemBuf, 2);
+                const int n = snprintf(buf, sizeof buf,
+                                       "ATOM  %5d %-4.4s %3.3s %c%5.5s   %8.8s%8.8s%8.8s  1.00%6.6s          %2.2s  \n",
+                                       nextSerial(), atomName, resName, chainCh, resId,
+                                       xBuf, yBuf, zBuf, bfBuf, elemBuf);
+                if (n > 0) out.append(buf, std::min<size_t>((size_t)n, sizeof(buf) - 1));
             }
-            const int n = snprintf(buf, sizeof buf, "ATOM  %5d %-4s %3s %s%5s   %8.3f%8.3f%8.3f  1.00%6.2f          %2s  \n",
-                                   serial++ % 100000, anPtr, R.name.c_str(), R.chain.c_str(), R.id.c_str(),
-                                   x, y, z, a.bfactor, a.element.c_str());
-            if (n > 0) out.append(buf, std::min<size_t>((size_t)n, sizeof(buf) - 1));
         }
         const Residue& L = ch.back();
-        const int n = snprintf(buf, sizeof buf, "TER   %5d      %3s %s%5s\n", serial++ % 100000, L.name.c_str(), L.chain.c_str(), L.id.c_str());
+        const char terChain = mapChain(L.chain);
+        char terResName[4], terResId[6];
+        formatRightField(L.name, terResName, 3);
+        formatPdbResId(L.id, terResId);
+        const int n = snprintf(buf, sizeof buf, "TER   %5d      %3.3s %c%5.5s\n",
+                               nextSerial(), terResName, terChain, terResId);
         if (n > 0) out.append(buf, std::min<size_t>((size_t)n, sizeof(buf) - 1));
     }
     out.append("END\n", 4);
