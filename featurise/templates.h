@@ -1064,7 +1064,7 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
           break;
         }
         CifAtom a;
-        std::string_view iCode = pick(cIns, "");
+        std::string_view iCode = cif_detail::trimView(pick(cIns, ""));
         if (iCode == "." || iCode == "?") iCode = "";
         std::string_view altLoc = pick(cAlt, "");
         const auto group = pick(cGroup, "ATOM");
@@ -1085,7 +1085,16 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
         a.number.assign(auth);
         a.number.append(iCode);
         a.hasInsCode = !iCode.empty();
-        a.authSeq = cif_detail::parseInt(auth);
+        if (rnaTemplate) {
+          std::string_view t = cif_detail::trimView(auth);
+          size_t i = (!t.empty() && (t[0] == '+' || t[0] == '-')) ? 1u : 0u;
+          bool strict = i < t.size();
+          for (size_t j = i; strict && j < t.size(); ++j)
+            if (t[j] < '0' || t[j] > '9') strict = false;
+          a.authSeq = strict ? cif_detail::parseInt(t) : NAN;
+        } else {
+          a.authSeq = cif_detail::parseInt(auth);
+        }
         a.labelSeq = cif_detail::parseInt(label);
         // A label position is local to its label chain. Without it, keep the full author id
         // and the insertion code separate: ("101A", "") and ("101", "A") can coexist.
