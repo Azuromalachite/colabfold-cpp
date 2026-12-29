@@ -89,3 +89,7 @@ class HelicoEntityTest(unittest.TestCase):
 
     def test_protenix_keeps_exact_identity(self):
         self.export('5ocm', 'protenix2')
+
+
+if __name__ == "__main__":
+    unittest.main()
