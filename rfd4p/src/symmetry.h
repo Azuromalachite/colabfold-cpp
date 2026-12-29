@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <numeric>
@@ -60,40 +62,43 @@ namespace detail {
 
 struct FastPeriodic {
   int z, dv, nVal, valences[3], nouter;
+  uint8_t early;
 };
 
 inline FastPeriodic fastPeriodic(const std::string& el) {
   const size_t len = el.size();
   if (len == 1) {
     switch (el[0]) {
-      case 'H': return {1, 1, 1, {1, 0, 0}, 1};
-      case 'B': return {5, 3, 1, {3, 0, 0}, 3};
-      case 'C': return {6, 4, 1, {4, 0, 0}, 4};
-      case 'N': return {7, 3, 1, {3, 0, 0}, 5};
-      case 'O': return {8, 2, 1, {2, 0, 0}, 6};
-      case 'F': return {9, 1, 1, {1, 0, 0}, 7};
-      case 'P': return {15, 3, 2, {3, 5, 0}, 5};
-      case 'S': return {16, 2, 3, {2, 4, 6}, 6};
-      case 'K': return {19, 1, 2, {1, -1, 0}, 1};
-      case 'I': return {53, 1, 3, {1, 3, 5}, 7};
+      case 'H': return {1, 1, 1, {1, 0, 0}, 1, 0};
+      case 'B': return {5, 3, 1, {3, 0, 0}, 3, 1};
+      case 'C': return {6, 4, 1, {4, 0, 0}, 4, 0};
+      case 'N': return {7, 3, 1, {3, 0, 0}, 5, 0};
+      case 'O': return {8, 2, 1, {2, 0, 0}, 6, 0};
+      case 'F': return {9, 1, 1, {1, 0, 0}, 7, 0};
+      case 'P': return {15, 3, 2, {3, 5, 0}, 5, 0};
+      case 'S': return {16, 2, 3, {2, 4, 6}, 6, 0};
+      case 'K': return {19, 1, 2, {1, -1, 0}, 1, 1};
+      case 'I': return {53, 1, 3, {1, 3, 5}, 7, 0};
       default: break;
     }
   } else if (len == 2) {
     const unsigned code = ((unsigned)(unsigned char)el[0] << 8) | (unsigned)(unsigned char)el[1];
     switch (code) {
-      case ('N' << 8) | 'A': return {11, 1, 2, {1, -1, 0}, 1};
-      case ('M' << 8) | 'G': return {12, 2, 2, {2, -1, 0}, 2};
-      case ('A' << 8) | 'L': return {13, 3, 1, {3, 0, 0}, 3};
-      case ('S' << 8) | 'I': return {14, 4, 1, {4, 0, 0}, 4};
-      case ('C' << 8) | 'L': return {17, 1, 1, {1, 0, 0}, 7};
-      case ('C' << 8) | 'A': return {20, 2, 2, {2, -1, 0}, 2};
-      case ('A' << 8) | 'S': return {33, 3, 2, {3, 5, 0}, 5};
-      case ('S' << 8) | 'E': return {34, 2, 3, {2, 4, 6}, 6};
-      case ('B' << 8) | 'R': return {35, 1, 1, {1, 0, 0}, 7};
+      case ('L' << 8) | 'I': return {0, -1, 1, {-1, 0, 0}, 0, 1};
+      case ('B' << 8) | 'E': return {0, -1, 1, {-1, 0, 0}, 0, 1};
+      case ('N' << 8) | 'A': return {11, 1, 2, {1, -1, 0}, 1, 1};
+      case ('M' << 8) | 'G': return {12, 2, 2, {2, -1, 0}, 2, 1};
+      case ('A' << 8) | 'L': return {13, 3, 1, {3, 0, 0}, 3, 1};
+      case ('S' << 8) | 'I': return {14, 4, 1, {4, 0, 0}, 4, 0};
+      case ('C' << 8) | 'L': return {17, 1, 1, {1, 0, 0}, 7, 0};
+      case ('C' << 8) | 'A': return {20, 2, 2, {2, -1, 0}, 2, 1};
+      case ('A' << 8) | 'S': return {33, 3, 2, {3, 5, 0}, 5, 0};
+      case ('S' << 8) | 'E': return {34, 2, 3, {2, 4, 6}, 6, 0};
+      case ('B' << 8) | 'R': return {35, 1, 1, {1, 0, 0}, 7, 0};
       default: break;
     }
   }
-  return {0, -1, 1, {-1, 0, 0}, 0};
+  return {0, -1, 1, {-1, 0, 0}, 0, 0};
 }
 
 inline uint64_t mix64(uint64_t x) {
@@ -109,159 +114,460 @@ inline uint64_t hashCombine(uint64_t h, uint64_t v) {
   return mix64(h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
 }
 
+inline bool fastStrEq(const std::string& a, const std::string& b) {
+  const size_t n = a.size();
+  if (n != b.size()) return false;
+  if (n == 0) return true;
+  const char* pa = a.data();
+  const char* pb = b.data();
+  if (pa[0] != pb[0]) return false;
+  if (n == 1) return true;
+  if (n <= 4) {
+    if (pa[1] != pb[1]) return false;
+    if (n == 2) return true;
+    if (pa[2] != pb[2]) return false;
+    return n == 3 || pa[3] == pb[3];
+  }
+  return std::memcmp(pa, pb, n) == 0;
+}
+
+inline uint64_t hashFastStr(uint64_t h, const std::string& s) {
+  const size_t len = s.size();
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+  uint64_t w = (uint64_t)len << 56;
+  if (len <= 4) {
+    if (len >= 1) w |= (uint64_t)p[0];
+    if (len >= 2) w |= (uint64_t)p[1] << 8;
+    if (len >= 3) w |= (uint64_t)p[2] << 16;
+    if (len == 4) w |= (uint64_t)p[3] << 24;
+    return (h ^ w) * 0x9e3779b97f4a7c15ULL;
+  }
+  h = (h ^ w) * 0x9e3779b97f4a7c15ULL;
+  size_t i = 0;
+  while (i + 8 <= len) {
+    uint64_t v = 0;
+    std::memcpy(&v, p + i, 8);
+    h = (h ^ v) * 0x9e3779b97f4a7c15ULL;
+    i += 8;
+  }
+  if (i < len) {
+    uint64_t v = 0;
+    for (size_t k = 0; i + k < len; ++k) v |= (uint64_t)p[i + k] << (8 * k);
+    h = (h ^ v) * 0x9e3779b97f4a7c15ULL;
+  }
+  return h;
+}
+
+struct IntToIntMap {
+  std::vector<int> keys;
+  std::vector<int> vals;
+  std::vector<uint8_t> used;
+  size_t count = 0;
+
+  void init(size_t capPow2) {
+    keys.assign(capPow2, 0);
+    vals.assign(capPow2, 0);
+    used.assign(capPow2, 0);
+    count = 0;
+  }
+
+  void grow() {
+    const size_t newCap = keys.empty() ? 16 : keys.size() * 2;
+    std::vector<int> oldK = std::move(keys);
+    std::vector<int> oldV = std::move(vals);
+    std::vector<uint8_t> oldU = std::move(used);
+    init(newCap);
+    const size_t mask = newCap - 1;
+    for (size_t i = 0; i < oldU.size(); ++i) {
+      if (!oldU[i]) continue;
+      size_t s = (size_t)mix64((uint64_t)(uint32_t)oldK[i]) & mask;
+      while (used[s]) s = (s + 1) & mask;
+      used[s] = 1;
+      keys[s] = oldK[i];
+      vals[s] = oldV[i];
+      ++count;
+    }
+  }
+
+  int findOrInsert(int key, int newVal, bool& inserted) {
+    if (keys.empty() || (count + 1) * 2 > keys.size()) grow();
+    const size_t mask = keys.size() - 1;
+    size_t s = (size_t)mix64((uint64_t)(uint32_t)key) & mask;
+    while (used[s]) {
+      if (keys[s] == key) { inserted = false; return vals[s]; }
+      s = (s + 1) & mask;
+    }
+    used[s] = 1;
+    keys[s] = key;
+    vals[s] = newVal;
+    ++count;
+    inserted = true;
+    return newVal;
+  }
+};
+
+inline void sortU64Small(uint64_t* a, int len) {
+  if (len <= 1) return;
+  auto cswap = [](uint64_t& x, uint64_t& y) {
+    if (y < x) { const uint64_t t = x; x = y; y = t; }
+  };
+  if (len == 2) { cswap(a[0], a[1]); return; }
+  if (len == 3) { cswap(a[0], a[1]); cswap(a[1], a[2]); cswap(a[0], a[1]); return; }
+  if (len == 4) {
+    cswap(a[0], a[1]); cswap(a[2], a[3]);
+    cswap(a[0], a[2]); cswap(a[1], a[3]);
+    cswap(a[1], a[2]);
+    return;
+  }
+  std::sort(a, a + len);
+}
+
 inline std::vector<std::vector<int>> automorphismsCore(
     const std::vector<int>& initCls, const std::vector<Bond>& edges,
-    const std::vector<double>& labels, int max) {
+    const std::vector<double>& labels, int max, int knownNumClasses = -1) {
   const int n = (int)initCls.size();
   std::vector<int> identity(n);
   for (int i = 0; i < n; ++i) identity[i] = i;
-  if (n == 0 || max <= 0) return {identity};
+  if (n <= 1 || max <= 0) return {identity};
+  if (knownNumClasses == n) return {identity};
 
-  // Map distinct edge labels to dense integer IDs (0 = no edge / NONE).
-  std::vector<double> uniqLabels;
+  struct ActiveClass { int start, len; };
+  std::vector<int> cls(n);
+  std::vector<int> idx(n);
+  std::vector<int> scratchOff;
+  std::vector<int> scratchCur;
+  std::vector<ActiveClass> active;
+  int numClasses = 0;
+
+  if (knownNumClasses == 1) {
+    cls.assign(n, 0);
+    std::iota(idx.begin(), idx.end(), 0);
+    active.push_back({0, n});
+    numClasses = 1;
+  } else if (knownNumClasses > 0) {
+    cls = initCls;
+    numClasses = knownNumClasses;
+    scratchOff.assign((size_t)numClasses + 1, 0);
+    for (int i = 0; i < n; ++i) ++scratchOff[(size_t)cls[i] + 1];
+    for (int c = 0; c < numClasses; ++c) scratchOff[(size_t)c + 1] += scratchOff[(size_t)c];
+    active.reserve((size_t)numClasses);
+    for (int c = 0; c < numClasses; ++c) {
+      const int len = scratchOff[(size_t)c + 1] - scratchOff[(size_t)c];
+      if (len >= 2) active.push_back({scratchOff[(size_t)c], len});
+    }
+    scratchCur.assign(scratchOff.begin(), scratchOff.begin() + numClasses);
+    for (int i = 0; i < n; ++i) idx[(size_t)scratchCur[(size_t)cls[i]]++] = i;
+  } else {
+    int minC = initCls[0], maxC = initCls[0];
+    for (int i = 1; i < n; ++i) {
+      if (initCls[i] < minC) minC = initCls[i];
+      if (initCls[i] > maxC) maxC = initCls[i];
+    }
+    const int64_t span = (int64_t)maxC - (int64_t)minC + 1;
+    if (span <= (int64_t)n * 2) {
+      std::vector<int> remap((size_t)span, -1);
+      for (int i = 0; i < n; ++i) {
+        int& slot = remap[(size_t)((int64_t)initCls[i] - minC)];
+        if (slot < 0) slot = numClasses++;
+        cls[i] = slot;
+      }
+      if (numClasses == n) return {identity};
+      scratchOff.assign((size_t)numClasses + 1, 0);
+      for (int i = 0; i < n; ++i) ++scratchOff[(size_t)cls[i] + 1];
+      for (int c = 0; c < numClasses; ++c) scratchOff[(size_t)c + 1] += scratchOff[(size_t)c];
+      active.reserve((size_t)numClasses);
+      for (int c = 0; c < numClasses; ++c) {
+        const int len = scratchOff[(size_t)c + 1] - scratchOff[(size_t)c];
+        if (len >= 2) active.push_back({scratchOff[(size_t)c], len});
+      }
+      scratchCur.assign(scratchOff.begin(), scratchOff.begin() + numClasses);
+      for (int i = 0; i < n; ++i) idx[(size_t)scratchCur[(size_t)cls[i]]++] = i;
+    } else {
+      std::iota(idx.begin(), idx.end(), 0);
+      std::sort(idx.begin(), idx.end(), [&](int a, int b) { return initCls[a] < initCls[b]; });
+      int runStart = 0;
+      cls[idx[0]] = 0;
+      for (int i = 1; i < n; ++i) {
+        if (initCls[idx[i]] != initCls[idx[i - 1]]) {
+          if (i - runStart >= 2) active.push_back({runStart, i - runStart});
+          ++numClasses;
+          runStart = i;
+        }
+        cls[idx[i]] = numClasses;
+      }
+      if (n - runStart >= 2) active.push_back({runStart, n - runStart});
+      ++numClasses;
+      if (numClasses == n) return {identity};
+    }
+  }
+
+  // Map distinct edge labels to dense integer IDs (0 = no edge / NONE) and build flat 2-pass CSR.
+  const size_t nEdges = edges.size();
+  double smallUniq[8];
+  size_t nUniq = 0;
+  std::vector<double> uniqOverflow;
   bool anyNan = false;
   auto labelIdOf = [&](double v) -> int {
     if (std::isnan(v)) { anyNan = true; return -1; }
     if (v == 0.0) v = 0.0;  // normalize -0.0
-    for (size_t k = 0; k < uniqLabels.size(); ++k) if (uniqLabels[k] == v) return (int)k + 1;
-    uniqLabels.push_back(v);
-    return (int)uniqLabels.size();
+    const size_t smallLim = nUniq < 8 ? nUniq : 8;
+    for (size_t k = 0; k < smallLim; ++k) if (smallUniq[k] == v) return (int)k + 1;
+    for (size_t k = 0; k < uniqOverflow.size(); ++k) if (uniqOverflow[k] == v) return (int)(k + 8) + 1;
+    if (nUniq < 8) {
+      smallUniq[nUniq++] = v;
+    } else {
+      uniqOverflow.push_back(v);
+      ++nUniq;
+    }
+    return (int)nUniq;
   };
 
-  std::vector<int> edgeId((size_t)n * n, 0);
-  std::vector<std::vector<int>> adj(n);
+  struct AdjEdge { int nbr, lid; };
+  std::vector<int> edgeLid(nEdges);
+  std::vector<int> adjOff((size_t)n + 1, 0);
   bool simpleGraph = true;
-  for (size_t k = 0; k < edges.size(); ++k) {
+  for (size_t k = 0; k < nEdges; ++k) {
     const int u = edges[k].i, v = edges[k].j;
-    const int lid = labelIdOf(labels[k]);
-    if (u == v || edgeId[(size_t)u * n + v] != 0) simpleGraph = false;
-    edgeId[(size_t)u * n + v] = lid;
-    edgeId[(size_t)v * n + u] = lid;
-    adj[u].push_back(v);
-    adj[v].push_back(u);
+    edgeLid[k] = labelIdOf(labels[k]);
+    if (u == v) simpleGraph = false;
+    ++adjOff[(size_t)u + 1];
+    ++adjOff[(size_t)v + 1];
   }
   if (anyNan) simpleGraph = false;
+  for (int i = 0; i < n; ++i) adjOff[(size_t)i + 1] += adjOff[(size_t)i];
 
-  // Compact initial color classes to 0..numClasses-1.
-  std::vector<int> cls = initCls;
-  int numClasses = 0;
-  {
-    std::vector<int> idx(n);
-    std::iota(idx.begin(), idx.end(), 0);
-    std::sort(idx.begin(), idx.end(), [&](int a, int b) { return cls[a] < cls[b]; });
-    std::vector<int> next(n);
-    for (int i = 0; i < n; ++i) {
-      if (i > 0 && cls[idx[i]] != cls[idx[i - 1]]) ++numClasses;
-      next[idx[i]] = numClasses;
-    }
-    ++numClasses;
-    cls.swap(next);
+  const int totalAdj = adjOff[(size_t)n];
+  std::vector<AdjEdge> adj((size_t)totalAdj);
+  scratchCur.assign(adjOff.begin(), adjOff.begin() + n);
+  for (size_t k = 0; k < nEdges; ++k) {
+    const int u = edges[k].i, v = edges[k].j, lid = edgeLid[k];
+    adj[(size_t)scratchCur[(size_t)u]++] = {v, lid};
+    adj[(size_t)scratchCur[(size_t)v]++] = {u, lid};
   }
 
-  // Integer Weisfeiler-Lehman refinement (zero snprintf / zero std::string).
+  // O(N + E) duplicate-edge detection (zero heap alloc when max degree <= 8).
+  if (simpleGraph) {
+    std::vector<int> seenStamp;
+    for (int i = 0; i < n && simpleGraph; ++i) {
+      const int beg = adjOff[(size_t)i], end = adjOff[(size_t)i + 1];
+      const int deg = end - beg;
+      if (deg <= 1) continue;
+      if (deg <= 8) {
+        for (int p = beg; p < end && simpleGraph; ++p) {
+          const int nb = adj[(size_t)p].nbr;
+          for (int q = p + 1; q < end; ++q) {
+            if (adj[(size_t)q].nbr == nb) { simpleGraph = false; break; }
+          }
+        }
+      } else {
+        if (seenStamp.empty()) seenStamp.assign(n, -1);
+        for (int p = beg; p < end; ++p) {
+          const int nb = adj[(size_t)p].nbr;
+          if (seenStamp[nb] == i) { simpleGraph = false; break; }
+          seenStamp[nb] = i;
+        }
+      }
+    }
+  }
+
+  // Only build the N*N matrix before WL for non-simple graphs (duplicate edges overwrite label).
+  std::vector<int> edgeId32;
+  if (!simpleGraph) {
+    edgeId32.assign((size_t)n * (size_t)n, 0);
+    for (size_t k = 0; k < nEdges; ++k) {
+      const int u = edges[k].i, v = edges[k].j, lid = edgeLid[k];
+      edgeId32[(size_t)u * (size_t)n + (size_t)v] = lid;
+      edgeId32[(size_t)v * (size_t)n + (size_t)u] = lid;
+    }
+    for (int i = 0; i < n; ++i) {
+      const int* rowI = edgeId32.data() + (size_t)i * (size_t)n;
+      for (int p = adjOff[(size_t)i]; p < adjOff[(size_t)i + 1]; ++p) {
+        adj[(size_t)p].lid = rowI[adj[(size_t)p].nbr];
+      }
+    }
+  }
+
+  // Partition-refinement integer Weisfeiler-Lehman (only non-singleton classes, packed uint64_t keys).
   // Partition equivalence is exact: (cls[i], sorted multiset of (cls[j], edgeId[i,j])).
-  if (numClasses < n) {
-    std::vector<int> off(n + 1, 0);
-    for (int i = 0; i < n; ++i) off[i + 1] = off[i] + (int)adj[i].size();
-    std::vector<std::pair<int, int>> nbrBuf(off[n]);
-    std::vector<int> idx(n);
-    std::vector<int> next(n);
+  if (numClasses < n && totalAdj > 0) {
+    std::vector<uint64_t> nbrBuf((size_t)totalAdj);
+    std::vector<ActiveClass> nextActive;
+    nextActive.reserve(active.size() * 2);
+
+    auto lessNbrSig = [&](int a, int b) -> bool {
+      const int oa = adjOff[(size_t)a], ob = adjOff[(size_t)b];
+      const int da = adjOff[(size_t)a + 1] - oa, db = adjOff[(size_t)b + 1] - ob;
+      if (da != db) return da < db;
+      const uint64_t* pa = nbrBuf.data() + oa;
+      const uint64_t* pb = nbrBuf.data() + ob;
+      for (int k = 0; k < da; ++k) {
+        if (pa[k] != pb[k]) return pa[k] < pb[k];
+      }
+      return false;
+    };
+    auto eqNbrSig = [&](int a, int b) -> bool {
+      const int oa = adjOff[(size_t)a], ob = adjOff[(size_t)b];
+      const int da = adjOff[(size_t)a + 1] - oa, db = adjOff[(size_t)b + 1] - ob;
+      if (da != db) return false;
+      if (da == 0) return true;
+      return std::memcmp(nbrBuf.data() + oa, nbrBuf.data() + ob, (size_t)da * sizeof(uint64_t)) == 0;
+    };
+
     for (int round = 0; round < n; ++round) {
-      for (int i = 0; i < n; ++i) {
-        const int base = off[i];
-        int p = base;
-        for (const int j : adj[i]) {
-          nbrBuf[p++] = {cls[j], edgeId[(size_t)i * n + j]};
+      for (const ActiveClass& ac : active) {
+        for (int t = ac.start; t < ac.start + ac.len; ++t) {
+          const int v = idx[(size_t)t];
+          const int beg = adjOff[(size_t)v], end = adjOff[(size_t)v + 1];
+          for (int p = beg; p < end; ++p) {
+            const AdjEdge e = adj[(size_t)p];
+            nbrBuf[(size_t)p] = ((uint64_t)(uint32_t)cls[e.nbr] << 32) | (uint32_t)e.lid;
+          }
+          sortU64Small(nbrBuf.data() + beg, end - beg);
         }
-        std::sort(nbrBuf.begin() + base, nbrBuf.begin() + p);
       }
-      std::iota(idx.begin(), idx.end(), 0);
-      auto lessSig = [&](int a, int b) {
-        if (cls[a] != cls[b]) return cls[a] < cls[b];
-        const int da = off[a + 1] - off[a], db = off[b + 1] - off[b];
-        if (da != db) return da < db;
-        const auto* pa = nbrBuf.data() + off[a];
-        const auto* pb = nbrBuf.data() + off[b];
-        for (int k = 0; k < da; ++k) {
-          if (pa[k] != pb[k]) return pa[k] < pb[k];
+
+      const int prevNumClasses = numClasses;
+      nextActive.clear();
+      for (const ActiveClass& ac : active) {
+        if (ac.len == 2) {
+          const int a = idx[(size_t)ac.start], b = idx[(size_t)ac.start + 1];
+          if (eqNbrSig(a, b)) {
+            nextActive.push_back(ac);
+          } else {
+            cls[b] = numClasses++;
+          }
+          continue;
         }
-        return false;
-      };
-      std::sort(idx.begin(), idx.end(), lessSig);
-      int nextClasses = 0;
-      next[idx[0]] = 0;
-      for (int i = 1; i < n; ++i) {
-        if (lessSig(idx[i - 1], idx[i])) ++nextClasses;
-        next[idx[i]] = nextClasses;
+        std::sort(idx.begin() + ac.start, idx.begin() + ac.start + ac.len, lessNbrSig);
+        int runStart = ac.start;
+        bool firstRun = true;
+        for (int t = ac.start + 1; t <= ac.start + ac.len; ++t) {
+          if (t < ac.start + ac.len && eqNbrSig(idx[(size_t)runStart], idx[(size_t)t])) continue;
+          const int rLen = t - runStart;
+          if (!firstRun) {
+            const int newId = numClasses++;
+            for (int q = runStart; q < t; ++q) cls[idx[(size_t)q]] = newId;
+          }
+          if (rLen >= 2) nextActive.push_back({runStart, rLen});
+          firstRun = false;
+          runStart = t;
+        }
       }
-      ++nextClasses;
-      cls.swap(next);
-      if (nextClasses == numClasses) break;
-      numClasses = nextClasses;
-      if (numClasses == n) break;
+      active.swap(nextActive);
+      if (numClasses == prevNumClasses || active.empty()) break;
     }
   }
 
   // Every vertex uniquely coloured -> only the identity automorphism exists.
   if (numClasses == n) return {identity};
 
-  // BFS order, identical to original.
+  // BFS order, identical to original (reuse `idx` for queue, `seen` later reused as `used`).
   std::vector<int> order;
-  order.reserve(n);
-  std::vector<uint8_t> seen(n, 0);
-  std::vector<int> queue;
-  queue.reserve(n);
+  order.reserve((size_t)n);
+  std::vector<uint8_t> flagBuf(n, 0);
+  idx.clear();
   for (int s = 0; s < n; ++s) {
-    if (seen[s]) continue;
-    seen[s] = 1;
-    queue.clear();
-    queue.push_back(s);
-    for (size_t q = 0; q < queue.size(); ++q) {
-      const int v = queue[q];
+    if (flagBuf[s]) continue;
+    flagBuf[s] = 1;
+    idx.clear();
+    idx.push_back(s);
+    for (size_t q = 0; q < idx.size(); ++q) {
+      const int v = idx[q];
       order.push_back(v);
-      for (const int w : adj[v]) if (!seen[w]) { seen[w] = 1; queue.push_back(w); }
+      for (int p = adjOff[(size_t)v]; p < adjOff[(size_t)v + 1]; ++p) {
+        const int w = adj[(size_t)p].nbr;
+        if (!flagBuf[w]) { flagBuf[w] = 1; idx.push_back(w); }
+      }
     }
   }
 
-  // Group vertices by WL class in strictly ascending vertex index order so
-  // trying w=v first then classMembers[cls[v]]\{v} visits the exact same
-  // candidate sequence as `for (t = -1; t < n; ++t)`.
-  std::vector<std::vector<int>> classMembers(numClasses);
-  for (int i = 0; i < n; ++i) classMembers[cls[i]].push_back(i);
+  // Group vertices by WL class in strictly ascending vertex index order (flat CSR, reusing buffers).
+  scratchOff.assign((size_t)numClasses + 1, 0);
+  for (int i = 0; i < n; ++i) ++scratchOff[(size_t)cls[i] + 1];
+  for (int c = 0; c < numClasses; ++c) scratchOff[(size_t)c + 1] += scratchOff[(size_t)c];
+  std::vector<int> classMem((size_t)n);
+  scratchCur.assign(scratchOff.begin(), scratchOff.begin() + numClasses);
+  for (int i = 0; i < n; ++i) classMem[(size_t)scratchCur[(size_t)cls[i]]++] = i;
 
-  std::vector<std::vector<std::pair<int, int>>> prevAdj(n);
-  std::vector<int> posInOrder(n, 0);
-  for (int d = 0; d < n; ++d) posInOrder[order[d]] = d;
+  // Build compact edge lookup matrix + flat prevAdj CSR for simple graphs.
+  const bool useEdgeId8 = simpleGraph && nUniq < 255;
+  std::vector<uint8_t> edgeId8;
+  struct PrevEdge { int u, lid; };
+  std::vector<int> prevOff;
+  std::vector<PrevEdge> prevEdges;
   if (simpleGraph) {
+    if (useEdgeId8) {
+      edgeId8.assign((size_t)n * (size_t)n, 0);
+      for (size_t k = 0; k < nEdges; ++k) {
+        const int u = edges[k].i, v = edges[k].j;
+        const uint8_t lid = (uint8_t)edgeLid[k];
+        edgeId8[(size_t)u * (size_t)n + (size_t)v] = lid;
+        edgeId8[(size_t)v * (size_t)n + (size_t)u] = lid;
+      }
+    } else {
+      edgeId32.assign((size_t)n * (size_t)n, 0);
+      for (size_t k = 0; k < nEdges; ++k) {
+        const int u = edges[k].i, v = edges[k].j, lid = edgeLid[k];
+        edgeId32[(size_t)u * (size_t)n + (size_t)v] = lid;
+        edgeId32[(size_t)v * (size_t)n + (size_t)u] = lid;
+      }
+    }
+    scratchCur.assign(n, 0);  // posInOrder
+    for (int d = 0; d < n; ++d) scratchCur[(size_t)order[(size_t)d]] = d;
+    prevOff.assign((size_t)n + 1, 0);
     for (int d = 0; d < n; ++d) {
-      const int v = order[d];
-      for (const int u : adj[v]) {
-        if (posInOrder[u] < d) prevAdj[d].push_back({u, edgeId[(size_t)v * n + u]});
+      const int v = order[(size_t)d];
+      int cnt = 0;
+      for (int p = adjOff[(size_t)v]; p < adjOff[(size_t)v + 1]; ++p) {
+        if (scratchCur[(size_t)adj[(size_t)p].nbr] < d) ++cnt;
+      }
+      prevOff[(size_t)d + 1] = prevOff[(size_t)d] + cnt;
+    }
+    prevEdges.resize((size_t)prevOff[(size_t)n]);
+    for (int d = 0; d < n; ++d) {
+      const int v = order[(size_t)d];
+      int dst = prevOff[(size_t)d];
+      for (int p = adjOff[(size_t)v]; p < adjOff[(size_t)v + 1]; ++p) {
+        const AdjEdge e = adj[(size_t)p];
+        if (scratchCur[(size_t)e.nbr] < d) {
+          prevEdges[(size_t)dst++] = {e.nbr, e.lid};
+        }
       }
     }
   }
 
   std::vector<std::vector<int>> out;
+  out.reserve(16);
   out.push_back(identity);
   std::vector<int> map(n, -1);
-  std::vector<uint8_t> used(n, 0);
-  std::vector<int> placedAdjCount(n, 0);
+  flagBuf.assign(n, 0);  // used
+  scratchCur.assign(n, 0);  // placedAdjCount
   int examined = 0;
+  int diffCount = 0;
 
   auto compatible = [&](int depth, int v, int w) -> bool {
     if (simpleGraph) {
-      const auto& pa = prevAdj[depth];
-      if (placedAdjCount[w] != (int)pa.size()) return false;
-      const int* rowW = edgeId.data() + (size_t)w * n;
-      for (const auto& [u, eid] : pa) {
-        if (rowW[map[u]] != eid) return false;
+      const int pb = prevOff[(size_t)depth], pe = prevOff[(size_t)depth + 1];
+      if (scratchCur[(size_t)w] != pe - pb) return false;
+      if (useEdgeId8) {
+        const uint8_t* rowW = edgeId8.data() + (size_t)w * (size_t)n;
+        for (int p = pb; p < pe; ++p) {
+          const PrevEdge peEdge = prevEdges[(size_t)p];
+          if ((int)rowW[map[peEdge.u]] != peEdge.lid) return false;
+        }
+      } else {
+        const int* rowW = edgeId32.data() + (size_t)w * (size_t)n;
+        for (int p = pb; p < pe; ++p) {
+          const PrevEdge peEdge = prevEdges[(size_t)p];
+          if (rowW[map[peEdge.u]] != peEdge.lid) return false;
+        }
       }
       return true;
     }
-    const int* rowV = edgeId.data() + (size_t)v * n;
-    const int* rowW = edgeId.data() + (size_t)w * n;
+    const int* rowV = edgeId32.data() + (size_t)v * (size_t)n;
+    const int* rowW = edgeId32.data() + (size_t)w * (size_t)n;
     for (int d = 0; d < depth; ++d) {
-      const int u = order[d];
+      const int u = order[(size_t)d];
       const int ev = rowV[u], ew = rowW[map[u]];
       if (ev < 0 || ew < 0 || ev != ew) return false;
     }
@@ -272,25 +578,32 @@ inline std::vector<std::vector<int>> automorphismsCore(
     if (examined >= max) return;
     if (depth == n) {
       ++examined;
-      if (map != identity) out.push_back(map);
+      if (diffCount > 0) out.push_back(map);
       return;
     }
-    const int v = order[depth];
-    const auto& members = classMembers[cls[v]];
+    const int v = order[(size_t)depth];
+    const int cb = scratchOff[(size_t)cls[v]], ce = scratchOff[(size_t)cls[v] + 1];
     auto tryVertex = [&](int w) {
-      if (used[w] || !compatible(depth, v, w)) return;
+      if (flagBuf[w] || !compatible(depth, v, w)) return;
       map[v] = w;
-      used[w] = 1;
-      if (simpleGraph) for (const int nb : adj[w]) ++placedAdjCount[nb];
+      flagBuf[w] = 1;
+      if (w != v) ++diffCount;
+      if (simpleGraph) {
+        for (int p = adjOff[(size_t)w]; p < adjOff[(size_t)w + 1]; ++p) ++scratchCur[(size_t)adj[(size_t)p].nbr];
+      }
       self(self, depth + 1);
-      if (simpleGraph) for (const int nb : adj[w]) --placedAdjCount[nb];
-      used[w] = 0;
+      if (simpleGraph) {
+        for (int p = adjOff[(size_t)w]; p < adjOff[(size_t)w + 1]; ++p) --scratchCur[(size_t)adj[(size_t)p].nbr];
+      }
+      if (w != v) --diffCount;
+      flagBuf[w] = 0;
       map[v] = -1;
     };
     tryVertex(v);
     if (examined >= max) return;
-    for (const int w : members) {
+    for (int p = cb; p < ce; ++p) {
       if (examined >= max) break;
+      const int w = classMem[(size_t)p];
       if (w == v) continue;
       tryVertex(w);
     }
@@ -314,9 +627,149 @@ struct UnitSigHash {
 };
 
 struct UnitPermEntry {
-  std::vector<int> indices;
+  size_t unitIdx = 0;
   const std::vector<std::vector<int>>* localPerms = nullptr;
 };
+
+struct CsrBondEdge {
+  int other;
+  int bond;
+};
+
+inline std::vector<uint8_t> conjugatedBondsImpl(const std::vector<std::string>& element,
+                                                std::vector<int> charge,
+                                                const std::vector<Bond>& bonds,
+                                                std::vector<int>* outOff,
+                                                std::vector<CsrBondEdge>* outAdj) {
+  const int n = (int)element.size();
+  if ((int)charge.size() != n) throw std::invalid_argument("conjugatedBonds: charge size mismatch");
+  const size_t nBonds = bonds.size();
+  if (nBonds == 0) {
+    if (outOff) outOff->assign((size_t)n + 1, 0);
+    if (outAdj) outAdj->clear();
+    return {};
+  }
+
+  std::vector<double> contrib(nBonds);
+  std::vector<int> off((size_t)n + 1, 0);
+  std::vector<int> degree(n, 0);
+  std::vector<double> sumV(n, 0.0);
+  for (size_t k = 0; k < nBonds; ++k) {
+    const int u = bonds[k].i, v = bonds[k].j;
+    if (u < 0 || u >= n || v < 0 || v >= n)
+      throw std::out_of_range("conjugatedBonds: bond atom index out of range");
+    const int t = bonds[k].type;
+    const double c = t == AROMATIC ? 1.5 : t == AROMATIC_SINGLE ? 1 : t == AROMATIC_DOUBLE ? 2
+                   : t == AROMATIC_TRIPLE ? 3 : t == COORDINATION ? 0 : orderByType(t, 1);
+    contrib[k] = c;
+    ++off[(size_t)u + 1];
+    ++off[(size_t)v + 1];
+    if (t != COORDINATION) { ++degree[u]; ++degree[v]; }
+    sumV[u] += c;
+    sumV[v] += c;
+  }
+  for (int i = 0; i < n; ++i) off[(size_t)i + 1] += off[(size_t)i];
+
+  auto buildCsrAdj = [&](std::vector<CsrBondEdge>& adj) {
+    adj.resize((size_t)off[(size_t)n]);
+    std::vector<int> cur(off.begin(), off.begin() + n);
+    for (size_t k = 0; k < nBonds; ++k) {
+      const int u = bonds[k].i, v = bonds[k].j;
+      adj[(size_t)cur[(size_t)u]++] = {v, (int)k};
+      adj[(size_t)cur[(size_t)v]++] = {u, (int)k};
+    }
+  };
+
+  std::vector<int> explicitV(n);
+  std::vector<FastPeriodic> ptab(n);
+  for (int i = 0; i < n; ++i) {
+    explicitV[i] = (int)std::round(sumV[i] + 0.1);
+    ptab[i] = fastPeriodic(element[i]);
+  }
+
+  auto implicit = [&](int i, int chgIn) -> int64_t {
+    const auto& p = ptab[i];
+    if (p.dv == -1 || p.valences[p.nVal - 1] == -1) return 0;
+    int64_t chg = chgIn;
+    if (p.early) chg = -chg;
+    if (p.z == 6 && chg > 0) chg = -chg;
+    for (int k = 0; k < p.nVal; ++k) {
+      if ((int64_t)explicitV[i] <= (int64_t)p.valences[k] + chg)
+        return (int64_t)p.valences[k] + chg - explicitV[i];
+    }
+    return -1;
+  };
+
+  std::vector<int64_t> hydrogens(n);
+  bool anyViolator = false;
+  for (int i = 0; i < n; ++i) {
+    hydrogens[i] = implicit(i, charge[i]);
+    if (hydrogens[i] < 0) anyViolator = true;
+  }
+  if (anyViolator) {
+    std::vector<int> fixed = charge;
+    for (int i = 0; i < n; ++i) {
+      if (hydrogens[i] < 0) fixed[i] = explicitV[i] - ptab[i].dv;
+    }
+    for (int i = 0; i < n; ++i) {
+      hydrogens[i] = implicit(i, fixed[i]);
+      if (hydrogens[i] < 0) {
+        if (outOff && outAdj) {
+          buildCsrAdj(*outAdj);
+          *outOff = std::move(off);
+        }
+        return std::vector<uint8_t>(nBonds, 0);
+      }
+    }
+    charge = std::move(fixed);
+  }
+
+  std::vector<uint8_t> cand(n, 0);
+  bool anyActiveCenter = false;
+  for (int i = 0; i < n; ++i) {
+    const auto& p = ptab[i];
+    if (p.dv <= 1) continue;
+    if (!(p.z <= 10 || (p.nouter != 5 && p.nouter != 6) || (p.nouter == 6 && p.z < 52))) continue;
+    const int64_t deg = (int64_t)degree[i] + hydrogens[i];
+    if (deg > 3) continue;
+    const int64_t nlp = std::max<int64_t>((int64_t)p.nouter - p.dv - (int64_t)charge[i], 0);
+    int64_t res = ((int64_t)p.dv - deg) + nlp;
+    if (res > 1 && explicitV[i] - degree[i] > 1) res = 1;
+    if (res > 0) {
+      cand[i] = 1;
+      if (deg >= 2 && off[(size_t)i + 1] - off[(size_t)i] >= 2) anyActiveCenter = true;
+    }
+  }
+
+  std::vector<uint8_t> conj(nBonds);
+  for (size_t k = 0; k < nBonds; ++k) conj[k] = aromaticType(bonds[k].type);
+
+  if (anyActiveCenter || (outOff && outAdj)) {
+    std::vector<CsrBondEdge> localAdj;
+    std::vector<CsrBondEdge>& adj = outAdj ? *outAdj : localAdj;
+    buildCsrAdj(adj);
+    if (anyActiveCenter) {
+      for (int i = 0; i < n; ++i) {
+        if (!cand[i]) continue;
+        const int64_t sbo = (int64_t)degree[i] + hydrogens[i];
+        if (sbo < 2 || sbo > 3) continue;
+        const int beg = off[(size_t)i], end = off[(size_t)i + 1];
+        for (int p1 = beg; p1 < end; ++p1) {
+          const int b1 = adj[(size_t)p1].bond;
+          if (contrib[(size_t)b1] < 1.5) continue;
+          for (int p2 = beg; p2 < end; ++p2) {
+            const int b2 = adj[(size_t)p2].bond;
+            if (b1 == b2) continue;
+            const int other = adj[(size_t)p2].other;
+            if (cand[other]) { conj[(size_t)b1] = 1; conj[(size_t)b2] = 1; }
+          }
+        }
+      }
+    }
+    if (outOff) *outOff = std::move(off);
+  }
+  return conj;
+}
 
 }  // namespace detail
 
@@ -332,87 +785,7 @@ inline bool earlyAtom(const std::string& el) {
 /** `conjugatedBonds` (symmetry.js): RDKit's conjugation over a unit's Kekulé bonds. */
 inline std::vector<uint8_t> conjugatedBonds(const std::vector<std::string>& element,
                                             std::vector<int> charge, const std::vector<Bond>& bonds) {
-  const int n = (int)element.size();
-  if ((int)charge.size() != n) throw std::invalid_argument("conjugatedBonds: charge size mismatch");
-  std::vector<detail::FastPeriodic> ptab(n);
-  std::vector<uint8_t> isEarly(n);
-  for (int i = 0; i < n; ++i) {
-    ptab[i] = detail::fastPeriodic(element[i]);
-    isEarly[i] = earlyAtom(element[i]) ? 1 : 0;
-  }
-  std::vector<double> contrib(bonds.size());
-  for (size_t k = 0; k < bonds.size(); ++k) {
-    if (bonds[k].i < 0 || bonds[k].i >= n || bonds[k].j < 0 || bonds[k].j >= n)
-      throw std::out_of_range("conjugatedBonds: bond atom index out of range");
-    const int t = bonds[k].type;
-    contrib[k] = t == AROMATIC ? 1.5 : t == AROMATIC_SINGLE ? 1 : t == AROMATIC_DOUBLE ? 2
-               : t == AROMATIC_TRIPLE ? 3 : t == COORDINATION ? 0 : orderByType(t, 1);
-  }
-  std::vector<std::vector<int>> incident(n);
-  for (size_t k = 0; k < bonds.size(); ++k) {
-    incident[bonds[k].i].push_back((int)k);
-    incident[bonds[k].j].push_back((int)k);
-  }
-  std::vector<int> degree(n), explicitV(n);
-  for (int i = 0; i < n; ++i) {
-    double s = 0;
-    for (const int k : incident[i]) {
-      if (bonds[k].type != COORDINATION) ++degree[i];
-      s += contrib[k];
-    }
-    explicitV[i] = (int)std::round(s + 0.1);
-  }
-  auto implicit = [&](int i, int chgIn) -> int64_t {
-    const auto& p = ptab[i];
-    if (p.dv == -1 || p.valences[p.nVal - 1] == -1) return 0;
-    int64_t chg = chgIn;
-    if (isEarly[i]) chg = -chg;
-    if (p.z == 6 && chg > 0) chg = -chg;
-    for (int k = 0; k < p.nVal; ++k) if ((int64_t)explicitV[i] <= (int64_t)p.valences[k] + chg) return (int64_t)p.valences[k] + chg - explicitV[i];
-    return -1;
-  };
-  std::vector<int> violators;
-  for (int i = 0; i < n; ++i) if (implicit(i, charge[i]) < 0) violators.push_back(i);
-  if (!violators.empty()) {
-    std::vector<int> fixed = charge;
-    for (const int i : violators) fixed[i] = explicitV[i] - ptab[i].dv;
-    for (int i = 0; i < n; ++i) if (implicit(i, fixed[i]) < 0) return std::vector<uint8_t>(bonds.size(), 0);
-    charge = std::move(fixed);
-  }
-  std::vector<int64_t> hydrogens(n);
-  for (int i = 0; i < n; ++i) hydrogens[i] = implicit(i, charge[i]);
-  auto electrons = [&](int i) -> int64_t {
-    const auto& p = ptab[i];
-    if (p.dv <= 1) return -1;
-    const int64_t deg = (int64_t)degree[i] + hydrogens[i];
-    if (deg > 3) return -1;
-    const int64_t nlp = std::max<int64_t>((int64_t)p.nouter - p.dv - (int64_t)charge[i], 0);
-    int64_t res = ((int64_t)p.dv - deg) + nlp;
-    if (res > 1 && explicitV[i] - degree[i] > 1) res = 1;
-    return res;
-  };
-  std::vector<uint8_t> cand(n, 0);
-  for (int i = 0; i < n; ++i) {
-    const auto& p = ptab[i];
-    cand[i] = ((p.z <= 10 || (p.nouter != 5 && p.nouter != 6) || (p.nouter == 6 && p.z < 52)) && electrons(i) > 0) ? 1 : 0;
-  }
-  std::vector<uint8_t> conj(bonds.size());
-  for (size_t k = 0; k < bonds.size(); ++k) conj[k] = aromaticType(bonds[k].type);
-  for (int i = 0; i < n; ++i) {
-    if (!cand[i]) continue;
-    const int64_t sbo = (int64_t)degree[i] + hydrogens[i];
-    if (sbo < 2 || sbo > 3) continue;
-    for (const int b1 : incident[i]) {
-      if (contrib[b1] < 1.5) continue;
-      for (const int b2 : incident[i]) {
-        if (b1 == b2) continue;
-        const int other = bonds[b2].i == i ? bonds[b2].j : bonds[b2].i;
-        if ((int64_t)degree[other] + hydrogens[other] > 3) continue;
-        if (cand[other]) { conj[b1] = 1; conj[b2] = 1; }
-      }
-    }
-  }
-  return conj;
+  return detail::conjugatedBondsImpl(element, std::move(charge), bonds, nullptr, nullptr);
 }
 
 /** `_resonance_normalized_bond_orders`. */
@@ -421,45 +794,50 @@ inline std::vector<double> normalizedBondOrders(const std::vector<std::string>& 
                                                 const std::vector<Bond>& bonds,
                                                 const std::vector<int>& nHeavy) {
   const int n = (int)element.size();
-  std::vector<double> raw(bonds.size()), orders(bonds.size());
-  for (size_t k = 0; k < bonds.size(); ++k) raw[k] = orders[k] = bondOrder(bonds[k].type);
-  const std::vector<uint8_t> conj = conjugatedBonds(element, charge, bonds);
-  for (size_t k = 0; k < bonds.size(); ++k) {
+  const size_t nBonds = bonds.size();
+  std::vector<double> raw(nBonds), orders(nBonds);
+  for (size_t k = 0; k < nBonds; ++k) raw[k] = orders[k] = bondOrder(bonds[k].type);
+  std::vector<int> off;
+  std::vector<detail::CsrBondEdge> adj;
+  const std::vector<uint8_t> conj = detail::conjugatedBondsImpl(element, charge, bonds, &off, &adj);
+  if (nBonds == 0) return orders;
+  for (size_t k = 0; k < nBonds; ++k) {
     if (conj[k] && (raw[k] == 1 || raw[k] == 2 || aromaticType(bonds[k].type))) orders[k] = RESONANT;
   }
-  std::vector<std::vector<std::pair<int, int>>> neighbours(n);
-  for (size_t k = 0; k < bonds.size(); ++k) {
-    neighbours[bonds[k].i].push_back({bonds[k].j, (int)k});
-    neighbours[bonds[k].j].push_back({bonds[k].i, (int)k});
-  }
   for (int centre = 0; centre < n; ++centre) {
-    const auto& adjacent = neighbours[centre];
-    if (adjacent.size() < 2) continue;
+    const int beg = off[(size_t)centre], end = off[(size_t)centre + 1];
+    if (end - beg < 2) continue;
+    int nTerm = 0;
+    for (int p = beg; p < end; ++p) {
+      const int nb = adj[(size_t)p].other;
+      if (nHeavy[nb] == 1 && !(element[nb].size() == 1 && element[nb][0] == 'C')) ++nTerm;
+    }
+    if (nTerm < 2) continue;
     // Group terminal (nHeavy == 1) non-carbon neighbours by element.
-    for (size_t a = 0; a < adjacent.size(); ++a) {
-      const int nb = adjacent[a].first;
-      if (nHeavy[nb] != 1 || element[nb] == "C") continue;
-      // Check if we already processed this element on `centre`.
+    for (int a = beg; a < end; ++a) {
+      const int nb = adj[(size_t)a].other;
+      if (nHeavy[nb] != 1 || (element[nb].size() == 1 && element[nb][0] == 'C')) continue;
+      const std::string& el = element[nb];
       bool seenEl = false;
-      for (size_t p = 0; p < a; ++p) {
-        if (nHeavy[adjacent[p].first] == 1 && element[adjacent[p].first] == element[nb]) {
-          seenEl = true;
-          break;
-        }
+      for (int p = beg; p < a; ++p) {
+        const int prev = adj[(size_t)p].other;
+        if (nHeavy[prev] == 1 && element[prev] == el) { seenEl = true; break; }
       }
       if (seenEl) continue;
       int cnt = 0;
       bool triple = false;
-      for (size_t q = a; q < adjacent.size(); ++q) {
-        if (nHeavy[adjacent[q].first] == 1 && element[adjacent[q].first] == element[nb]) {
+      for (int q = a; q < end; ++q) {
+        const int cur = adj[(size_t)q].other;
+        if (nHeavy[cur] == 1 && element[cur] == el) {
           ++cnt;
-          if (raw[adjacent[q].second] == 3) triple = true;
+          if (raw[(size_t)adj[(size_t)q].bond] == 3) triple = true;
         }
       }
       if (cnt < 2 || triple) continue;
-      for (size_t q = a; q < adjacent.size(); ++q) {
-        if (nHeavy[adjacent[q].first] == 1 && element[adjacent[q].first] == element[nb]) {
-          orders[adjacent[q].second] = RESONANT;
+      for (int q = a; q < end; ++q) {
+        const int cur = adj[(size_t)q].other;
+        if (nHeavy[cur] == 1 && element[cur] == el) {
+          orders[(size_t)adj[(size_t)q].bond] = RESONANT;
         }
       }
     }
@@ -472,14 +850,36 @@ inline std::vector<std::vector<int>> automorphisms(const std::vector<std::string
                                                    const std::vector<Bond>& edges,
                                                    const std::vector<double>& labels, int max = 1000) {
   const int n = (int)colour.size();
-  std::vector<int> initCls(n);
-  std::unordered_map<std::string, int> colId;
-  colId.reserve((size_t)n * 2 + 1);
-  for (int i = 0; i < n; ++i) {
-    auto [it, inserted] = colId.emplace(colour[i], (int)colId.size());
-    initCls[i] = it->second;
+  if (n <= 1 || max <= 0) {
+    std::vector<int> identity(n);
+    for (int i = 0; i < n; ++i) identity[i] = i;
+    return {identity};
   }
-  return detail::automorphismsCore(initCls, edges, labels, max);
+  bool allSame = true;
+  for (int i = 1; i < n; ++i) {
+    if (!detail::fastStrEq(colour[(size_t)i], colour[0])) { allSame = false; break; }
+  }
+  if (allSame) {
+    std::vector<int> initCls(n, 0);
+    return detail::automorphismsCore(initCls, edges, labels, max, 1);
+  }
+  std::vector<int> idx(n);
+  std::iota(idx.begin(), idx.end(), 0);
+  std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+    const std::string& sa = colour[(size_t)a];
+    const std::string& sb = colour[(size_t)b];
+    if (sa.size() != sb.size()) return sa.size() < sb.size();
+    return sa.empty() ? false : std::memcmp(sa.data(), sb.data(), sa.size()) < 0;
+  });
+  std::vector<int> initCls(n);
+  int numClasses = 0;
+  initCls[(size_t)idx[0]] = 0;
+  for (int i = 1; i < n; ++i) {
+    if (!detail::fastStrEq(colour[(size_t)idx[i]], colour[(size_t)idx[i - 1]])) ++numClasses;
+    initCls[(size_t)idx[i]] = numClasses;
+  }
+  ++numClasses;
+  return detail::automorphismsCore(initCls, edges, labels, max, numClasses);
 }
 
 /** `count_heavy_neighbors`. */
@@ -508,9 +908,40 @@ namespace detail {
 
 struct UnitPartition {
   std::vector<int> heavy, res, elemId;
-  std::vector<std::vector<int>> units;
-  std::vector<std::vector<Bond>> unitBonds;
+  std::vector<int> unitOff, unitAtoms;  // flat CSR of units
+  std::vector<int> bondOff;
+  std::vector<Bond> unitBonds;          // flat CSR of intra-unit bonds
+  size_t numUnits() const { return unitOff.empty() ? 0 : unitOff.size() - 1; }
 };
+
+inline void bucketUnitBonds(const View& v, UnitPartition& up, const std::vector<uint8_t>* activeUnitMask = nullptr) {
+  const int n = v.n;
+  const size_t nUnits = up.numUnits();
+  std::vector<int> atomUnit(n, -1), atomLocal(n, -1);
+  for (size_t u = 0; u < nUnits; ++u) {
+    if (activeUnitMask && !(*activeUnitMask)[u]) continue;
+    const int beg = up.unitOff[u], end = up.unitOff[u + 1];
+    for (int k = beg; k < end; ++k) {
+      const int g = up.unitAtoms[(size_t)k];
+      atomUnit[g] = (int)u;
+      atomLocal[g] = k - beg;
+    }
+  }
+  up.bondOff.assign(nUnits + 1, 0);
+  for (const Bond& b : v.bonds) {
+    const int ua = atomUnit[b.i];
+    if (ua >= 0 && ua == atomUnit[b.j]) ++up.bondOff[(size_t)ua + 1];
+  }
+  for (size_t u = 0; u < nUnits; ++u) up.bondOff[u + 1] += up.bondOff[u];
+  up.unitBonds.resize((size_t)up.bondOff[nUnits]);
+  std::vector<int> cur(up.bondOff.begin(), up.bondOff.begin() + static_cast<std::ptrdiff_t>(nUnits));
+  for (const Bond& b : v.bonds) {
+    const int ua = atomUnit[b.i];
+    if (ua >= 0 && ua == atomUnit[b.j]) {
+      up.unitBonds[(size_t)cur[(size_t)ua]++] = {atomLocal[b.i], atomLocal[b.j], b.type};
+    }
+  }
+}
 
 inline UnitPartition buildUnitPartition(const View& v, bool needBonds = true) {
   UnitPartition up;
@@ -540,177 +971,151 @@ inline UnitPartition buildUnitPartition(const View& v, bool needBonds = true) {
 
   // Exact same unit grouping and ordering as original `automorphismUnits`.
   std::vector<std::string> pnIds;
+  std::vector<uint8_t> pnNonPoly;
   std::unordered_map<std::string, int> pnSeen;
-  std::unordered_map<std::string, uint8_t> nonPolymer;
   pnSeen.reserve(64);
   std::vector<int> atomPnIdx(n, 0);
   int lastPnIdx = -1;
   for (int i = 0; i < n; ++i) {
-    if (!v.isPolymer[i]) nonPolymer[v.pnUnit[i]] = 1;
     if (i > 0 && v.pnUnit[i] == v.pnUnit[i - 1]) {
       atomPnIdx[i] = lastPnIdx;
     } else {
       auto [it, ins] = pnSeen.emplace(v.pnUnit[i], (int)pnIds.size());
-      if (ins) pnIds.push_back(v.pnUnit[i]);
+      if (ins) {
+        pnIds.push_back(v.pnUnit[i]);
+        pnNonPoly.push_back(0);
+      }
       lastPnIdx = it->second;
       atomPnIdx[i] = lastPnIdx;
     }
+    if (!v.isPolymer[i]) pnNonPoly[(size_t)lastPnIdx] = 1;
   }
   const size_t nPn = pnIds.size();
   std::vector<int> pnOrder(nPn);
   std::iota(pnOrder.begin(), pnOrder.end(), 0);
-  std::sort(pnOrder.begin(), pnOrder.end(), [&](int a, int b) { return pnIds[a] < pnIds[b]; });
+  std::sort(pnOrder.begin(), pnOrder.end(), [&](int a, int b) { return pnIds[(size_t)a] < pnIds[(size_t)b]; });
   std::vector<int> pnRank(nPn);
-  std::vector<uint8_t> pnNonPoly(nPn, 0);
-  for (size_t k = 0; k < nPn; ++k) {
-    pnRank[pnOrder[k]] = (int)k;
-    if (nonPolymer.find(pnIds[pnOrder[k]]) != nonPolymer.end()) pnNonPoly[pnOrder[k]] = 1;
-  }
+  for (size_t k = 0; k < nPn; ++k) pnRank[(size_t)pnOrder[k]] = (int)k;
 
   std::vector<int64_t> unitOf(n);
   bool alreadySorted = true;
   for (int i = 0; i < n; ++i) {
     const int pi = atomPnIdx[i];
-    unitOf[i] = pnNonPoly[pi] ? (int64_t)n + 1 + (int64_t)pnRank[pi] : (int64_t)up.res[i];
+    unitOf[i] = pnNonPoly[(size_t)pi] ? (int64_t)n + 1 + (int64_t)pnRank[(size_t)pi] : (int64_t)up.res[i];
     if (i > 0 && unitOf[i] < unitOf[i - 1]) alreadySorted = false;
   }
-  if (alreadySorted) {
-    for (int i = 0; i < n; ++i) {
-      if (i == 0 || unitOf[i] != unitOf[i - 1]) up.units.push_back({});
-      up.units.back().push_back(i);
-    }
-  } else {
-    std::vector<int> sorted(n);
-    std::iota(sorted.begin(), sorted.end(), 0);
-    std::stable_sort(sorted.begin(), sorted.end(), [&](int a, int b) { return unitOf[a] < unitOf[b]; });
-    for (size_t k = 0; k < sorted.size(); ++k) {
-      if (k == 0 || unitOf[sorted[k]] != unitOf[sorted[k - 1]]) up.units.push_back({});
-      up.units.back().push_back(sorted[k]);
+  up.unitAtoms.resize(n);
+  std::iota(up.unitAtoms.begin(), up.unitAtoms.end(), 0);
+  if (!alreadySorted) {
+    std::stable_sort(up.unitAtoms.begin(), up.unitAtoms.end(),
+                     [&](int a, int b) { return unitOf[a] < unitOf[b]; });
+  }
+  up.unitOff.reserve((size_t)n / 4 + 2);
+  up.unitOff.push_back(0);
+  for (int k = 1; k < n; ++k) {
+    if (unitOf[up.unitAtoms[(size_t)k]] != unitOf[up.unitAtoms[(size_t)k - 1]]) {
+      up.unitOff.push_back(k);
     }
   }
+  up.unitOff.push_back(n);
 
-  if (needBonds) {
-    // O(N + E) intra-unit bond bucketing (eliminates O(U * E) bond scans).
-    const size_t nUnits = up.units.size();
-    std::vector<int> atomUnit(n, -1), atomLocal(n, -1);
-    for (size_t u = 0; u < nUnits; ++u) {
-      const auto& idx = up.units[u];
-      for (size_t k = 0; k < idx.size(); ++k) {
-        atomUnit[idx[k]] = (int)u;
-        atomLocal[idx[k]] = (int)k;
-      }
-    }
-    up.unitBonds.resize(nUnits);
-    for (const Bond& b : v.bonds) {
-      const int ua = atomUnit[b.i];
-      if (ua >= 0 && ua == atomUnit[b.j]) {
-        up.unitBonds[ua].push_back({atomLocal[b.i], atomLocal[b.j], b.type});
-      }
-    }
-  }
+  if (needBonds) bucketUnitBonds(v, up, nullptr);
   return up;
-}
-
-inline void bucketUnitBonds(const View& v, UnitPartition& up, const std::vector<uint8_t>& activeUnitMask) {
-  const int n = v.n;
-  const size_t nUnits = up.units.size();
-  std::vector<int> atomUnit(n, -1), atomLocal(n, -1);
-  for (size_t u = 0; u < nUnits; ++u) {
-    if (!activeUnitMask[u]) continue;
-    const auto& idx = up.units[u];
-    for (size_t k = 0; k < idx.size(); ++k) {
-      atomUnit[idx[k]] = (int)u;
-      atomLocal[idx[k]] = (int)k;
-    }
-  }
-  up.unitBonds.resize(nUnits);
-  for (const Bond& b : v.bonds) {
-    const int ua = atomUnit[b.i];
-    if (ua >= 0 && ua == atomUnit[b.j]) {
-      up.unitBonds[ua].push_back({atomLocal[b.i], atomLocal[b.j], b.type});
-    }
-  }
 }
 
 inline const std::vector<std::vector<int>>& solveUnitCached(
     const View& v, const UnitPartition& up, size_t u, int max,
-    std::unordered_map<UnitSig, std::vector<std::vector<int>>, UnitSigHash>& cache) {
-  const auto& indices = up.units[u];
-  const auto& bonds = up.unitBonds[u];
-  const int m = (int)indices.size();
+    std::unordered_map<UnitSig, std::vector<std::vector<int>>, UnitSigHash>& cache,
+    UnitSig& sig, std::vector<int>& ranks, std::vector<int>& colIdx) {
+  const int ub = up.unitOff[u], ue = up.unitOff[u + 1];
+  const int m = ue - ub;
+  const int* indices = up.unitAtoms.data() + ub;
+  const int bb = up.bondOff[u], be = up.bondOff[u + 1];
+  const int nBonds = be - bb;
+  const Bond* bondsPtr = up.unitBonds.data() + bb;
 
   // Compute residue rank within the unit (identical to original).
-  const bool single = up.res[indices.front()] == up.res[indices.back()];
-  std::vector<int> ranks;
+  const bool single = up.res[indices[0]] == up.res[indices[m - 1]];
+  ranks.clear();
   if (!single) {
-    ranks.reserve(m);
-    for (const int g : indices) ranks.push_back(up.res[g]);
+    ranks.reserve((size_t)m);
+    for (int k = 0; k < m; ++k) ranks.push_back(up.res[indices[k]]);
     std::sort(ranks.begin(), ranks.end());
     ranks.erase(std::unique(ranks.begin(), ranks.end()), ranks.end());
   }
 
-  UnitSig sig;
   sig.n = m;
   sig.atoms.resize((size_t)m * 4);
-  uint64_t h = mix64((uint64_t)m ^ ((uint64_t)bonds.size() << 32));
+  uint64_t h = mix64((uint64_t)m ^ ((uint64_t)nBonds << 32));
   for (int k = 0; k < m; ++k) {
     const int g = indices[k];
     const int rank = v.isPolymer[g]
         ? (single ? 0 : (int)(std::lower_bound(ranks.begin(), ranks.end(), up.res[g]) - ranks.begin()))
         : -1;
-    sig.atoms[k * 4 + 0] = up.elemId[g];
-    sig.atoms[k * 4 + 1] = v.charge[g];
-    sig.atoms[k * 4 + 2] = up.heavy[g];
-    sig.atoms[k * 4 + 3] = rank;
+    sig.atoms[(size_t)k * 4 + 0] = up.elemId[g];
+    sig.atoms[(size_t)k * 4 + 1] = v.charge[g];
+    sig.atoms[(size_t)k * 4 + 2] = up.heavy[g];
+    sig.atoms[(size_t)k * 4 + 3] = rank;
     h = hashCombine(h, ((uint64_t)(uint32_t)up.elemId[g] << 32) | (uint32_t)v.charge[g]);
     h = hashCombine(h, ((uint64_t)(uint32_t)up.heavy[g] << 32) | (uint32_t)rank);
   }
-  sig.bonds.resize(bonds.size() * 3);
-  for (size_t k = 0; k < bonds.size(); ++k) {
-    sig.bonds[k * 3 + 0] = bonds[k].i;
-    sig.bonds[k * 3 + 1] = bonds[k].j;
-    sig.bonds[k * 3 + 2] = bonds[k].type;
-    h = hashCombine(h, ((uint64_t)(uint32_t)bonds[k].i << 32) | (uint32_t)bonds[k].j);
-    h = hashCombine(h, (uint64_t)(uint32_t)bonds[k].type);
+  sig.bonds.resize((size_t)nBonds * 3);
+  for (int k = 0; k < nBonds; ++k) {
+    sig.bonds[(size_t)k * 3 + 0] = bondsPtr[k].i;
+    sig.bonds[(size_t)k * 3 + 1] = bondsPtr[k].j;
+    sig.bonds[(size_t)k * 3 + 2] = bondsPtr[k].type;
+    h = hashCombine(h, ((uint64_t)(uint32_t)bondsPtr[k].i << 32) | (uint32_t)bondsPtr[k].j);
+    h = hashCombine(h, (uint64_t)(uint32_t)bondsPtr[k].type);
   }
   sig.hash = h;
 
   auto it = cache.find(sig);
   if (it != cache.end()) return it->second;
 
-  // Cache miss: compute normalized bond orders and solve automorphisms once for this unit graph class.
-  struct ColorKey {
-    int elemId, heavy, rank;
-    bool operator==(const ColorKey& o) const {
-      return elemId == o.elemId && heavy == o.heavy && rank == o.rank;
-    }
+  // Cache miss: assign dense initial colors by sorting (elemId, heavy, rank) — zero unordered_map.
+  colIdx.resize((size_t)m);
+  std::iota(colIdx.begin(), colIdx.end(), 0);
+  auto lessColor = [&](int a, int b) {
+    const int* pa = sig.atoms.data() + (size_t)a * 4;
+    const int* pb = sig.atoms.data() + (size_t)b * 4;
+    if (pa[0] != pb[0]) return pa[0] < pb[0];
+    if (pa[2] != pb[2]) return pa[2] < pb[2];
+    return pa[3] < pb[3];
   };
-  struct ColorKeyHash {
-    size_t operator()(const ColorKey& c) const {
-      uint64_t kh = mix64((uint64_t)(uint32_t)c.elemId);
-      kh = hashCombine(kh, (uint64_t)(uint32_t)c.heavy);
-      return (size_t)hashCombine(kh, (uint64_t)(uint32_t)c.rank);
-    }
-  };
-  std::vector<std::string> element;
-  std::vector<int> charge, nHeavy, initCls(m);
-  element.reserve(m);
-  charge.reserve(m);
-  nHeavy.reserve(m);
-  std::unordered_map<ColorKey, int, ColorKeyHash> colMap;
-  colMap.reserve((size_t)m * 2 + 1);
-  for (int k = 0; k < m; ++k) {
-    const int g = indices[k];
-    element.push_back(v.element[g]);
-    charge.push_back(v.charge[g]);
-    nHeavy.push_back(up.heavy[g]);
-    const int rank = sig.atoms[k * 4 + 3];
-    auto [cit, cins] = colMap.emplace(ColorKey{up.elemId[g], up.heavy[g], rank}, (int)colMap.size());
-    initCls[k] = cit->second;
+  std::sort(colIdx.begin(), colIdx.end(), lessColor);
+  std::vector<int> initCls((size_t)m);
+  int numClasses = 0;
+  initCls[(size_t)colIdx[0]] = 0;
+  for (int k = 1; k < m; ++k) {
+    const int* pa = sig.atoms.data() + (size_t)colIdx[(size_t)k - 1] * 4;
+    const int* pb = sig.atoms.data() + (size_t)colIdx[(size_t)k] * 4;
+    if (pa[0] != pb[0] || pa[2] != pb[2] || pa[3] != pb[3]) ++numClasses;
+    initCls[(size_t)colIdx[(size_t)k]] = numClasses;
   }
-  const std::vector<double> orders = normalizedBondOrders(element, charge, bonds, nHeavy);
-  auto perms = automorphismsCore(initCls, bonds, orders, max);
-  return cache.emplace(std::move(sig), std::move(perms)).first->second;
+  ++numClasses;
+
+  std::vector<std::vector<int>> perms;
+  if (numClasses == m || m <= 1 || max <= 0) {
+    std::vector<int> identity((size_t)m);
+    for (int k = 0; k < m; ++k) identity[(size_t)k] = k;
+    perms.push_back(std::move(identity));
+  } else {
+    std::vector<std::string> element;
+    std::vector<int> charge, nHeavy;
+    element.reserve((size_t)m);
+    charge.reserve((size_t)m);
+    nHeavy.reserve((size_t)m);
+    for (int k = 0; k < m; ++k) {
+      const int g = indices[k];
+      element.push_back(v.element[g]);
+      charge.push_back(v.charge[g]);
+      nHeavy.push_back(up.heavy[g]);
+    }
+    std::vector<Bond> bonds(bondsPtr, bondsPtr + nBonds);
+    const std::vector<double> orders = normalizedBondOrders(element, charge, bonds, nHeavy);
+    perms = automorphismsCore(initCls, bonds, orders, max, numClasses);
+  }
+  return cache.emplace(sig, std::move(perms)).first->second;
 }
 
 }  // namespace detail
@@ -720,12 +1125,16 @@ inline std::vector<std::vector<std::vector<int>>> automorphismUnits(const View& 
   std::vector<std::vector<std::vector<int>>> out;
   if (v.n == 0) return out;
   const detail::UnitPartition up = detail::buildUnitPartition(v);
+  const size_t nUnits = up.numUnits();
   std::unordered_map<detail::UnitSig, std::vector<std::vector<int>>, detail::UnitSigHash> cache;
   cache.reserve(64);
-  out.reserve(up.units.size());
-  for (size_t u = 0; u < up.units.size(); ++u) {
-    const auto& indices = up.units[u];
-    const auto& localPerms = detail::solveUnitCached(v, up, u, max, cache);
+  detail::UnitSig scratchSig;
+  std::vector<int> scratchRanks, scratchColIdx;
+  out.reserve(nUnits);
+  for (size_t u = 0; u < nUnits; ++u) {
+    const int ub = up.unitOff[u];
+    const int* indices = up.unitAtoms.data() + ub;
+    const auto& localPerms = detail::solveUnitCached(v, up, u, max, cache, scratchSig, scratchRanks, scratchColIdx);
     std::vector<std::vector<int>> perms;
     perms.reserve(localPerms.size());
     for (const auto& lp : localPerms) {
@@ -768,6 +1177,12 @@ inline std::vector<int> atomPermutation(const std::vector<double>& pred, const s
   const int n = (int)gtMask.size();
   std::vector<int> perm(n);
   for (int i = 0; i < n; ++i) perm[i] = i;
+  bool anyMulti = false;
+  for (const auto& rows : units) {
+    if (rows.size() > 1 && !rows[0].empty()) { anyMulti = true; break; }
+  }
+  if (!anyMulti) return perm;
+
   std::vector<uint8_t> frame(n);
   int nFrame = 0;
   for (int i = 0; i < n; ++i) {
@@ -780,55 +1195,90 @@ inline std::vector<int> atomPermutation(const std::vector<double>& pred, const s
   const double* R = fit.R;
   auto movedAt = [&](int d, double out3[3]) {
     if (!useFit) {
-      out3[0] = pred[d * 3]; out3[1] = pred[d * 3 + 1]; out3[2] = pred[d * 3 + 2];
+      out3[0] = pred[(size_t)d * 3]; out3[1] = pred[(size_t)d * 3 + 1]; out3[2] = pred[(size_t)d * 3 + 2];
       return;
     }
-    const double x = pred[d * 3] - fit.mobileCenter[0];
-    const double y = pred[d * 3 + 1] - fit.mobileCenter[1];
-    const double z = pred[d * 3 + 2] - fit.mobileCenter[2];
+    const double x = pred[(size_t)d * 3] - fit.mobileCenter[0];
+    const double y = pred[(size_t)d * 3 + 1] - fit.mobileCenter[1];
+    const double z = pred[(size_t)d * 3 + 2] - fit.mobileCenter[2];
     out3[0] = x * R[0] + y * R[1] + z * R[2] + fit.fixedCenter[0];
     out3[1] = x * R[3] + y * R[4] + z * R[5] + fit.fixedCenter[1];
     out3[2] = x * R[6] + y * R[7] + z * R[8] + fit.fixedCenter[2];
   };
+
+  std::vector<int> activePos;
+  std::vector<int> activeDestCls;
   std::vector<double> movedBuf;
   for (const auto& rows : units) {
     if (rows.size() <= 1 || rows[0].empty()) continue;
     const std::vector<int>& dest = rows[0];
     const int m = (int)dest.size();
-    std::vector<uint8_t> active(m);
-    int nActive = 0;
+    activePos.clear();
     for (int k = 0; k < m; ++k) {
+      const int dk = dest[(size_t)k];
+      if (!gtMask[dk] || (atomClasses && (*atomClasses)[dk] < 0)) continue;
       bool moves = false;
-      for (const auto& r : rows) if (r[k] != dest[k]) { moves = true; break; }
-      active[k] = gtMask[dest[k]] && moves && (!atomClasses || (*atomClasses)[dest[k]] >= 0);
-      nActive += active[k];
+      for (size_t c = 1; c < rows.size(); ++c) {
+        if (rows[c][(size_t)k] != dk) { moves = true; break; }
+      }
+      if (moves) activePos.push_back(k);
     }
+    const int nActive = (int)activePos.size();
     if (nActive == 0) continue;
-    movedBuf.resize((size_t)m * 3);
-    for (int k = 0; k < m; ++k) if (active[k]) movedAt(dest[k], &movedBuf[(size_t)k * 3]);
+    movedBuf.resize((size_t)nActive * 3);
+    if (atomClasses) activeDestCls.resize((size_t)nActive);
+    for (int a = 0; a < nActive; ++a) {
+      const int dk = dest[(size_t)activePos[(size_t)a]];
+      movedAt(dk, &movedBuf[(size_t)a * 3]);
+      if (atomClasses) activeDestCls[(size_t)a] = (*atomClasses)[dk];
+    }
     size_t best = 0;
     double bestErr = INFINITY;
-    for (size_t c = 0; c < rows.size(); ++c) {
-      const std::vector<int>& src = rows[c];
-      bool legal = true;
-      double err = 0;
-      for (int k = 0; k < m; ++k) {
-        if (!active[k]) continue;
-        if (!gtMask[src[k]] || (atomClasses && (*atomClasses)[src[k]] != (*atomClasses)[dest[k]])) {
-          legal = false;
-          break;
+    if (atomClasses) {
+      const int* clsPtr = atomClasses->data();
+      for (size_t c = 0; c < rows.size(); ++c) {
+        const int* src = rows[c].data();
+        bool legal = true;
+        double err = 0;
+        for (int a = 0; a < nActive; ++a) {
+          const int s = src[activePos[(size_t)a]];
+          if (!gtMask[s] || clsPtr[s] != activeDestCls[(size_t)a]) {
+            legal = false;
+            break;
+          }
+          const double dx = movedBuf[(size_t)a * 3] - gt[(size_t)s * 3];
+          const double dy = movedBuf[(size_t)a * 3 + 1] - gt[(size_t)s * 3 + 1];
+          const double dz = movedBuf[(size_t)a * 3 + 2] - gt[(size_t)s * 3 + 2];
+          err += dx * dx + dy * dy + dz * dz;
         }
-        const int s = src[k];
-        const double dx = movedBuf[(size_t)k * 3] - gt[s * 3];
-        const double dy = movedBuf[(size_t)k * 3 + 1] - gt[s * 3 + 1];
-        const double dz = movedBuf[(size_t)k * 3 + 2] - gt[s * 3 + 2];
-        err += dx * dx + dy * dy + dz * dz;
+        err = legal && std::isfinite(err) ? err / nActive : INFINITY;
+        if (err < bestErr) { bestErr = err; best = c; }
       }
-      err = legal && std::isfinite(err) ? err / nActive : INFINITY;
-      if (err < bestErr) { bestErr = err; best = c; }
+    } else {
+      for (size_t c = 0; c < rows.size(); ++c) {
+        const int* src = rows[c].data();
+        bool legal = true;
+        double err = 0;
+        for (int a = 0; a < nActive; ++a) {
+          const int s = src[activePos[(size_t)a]];
+          if (!gtMask[s]) {
+            legal = false;
+            break;
+          }
+          const double dx = movedBuf[(size_t)a * 3] - gt[(size_t)s * 3];
+          const double dy = movedBuf[(size_t)a * 3 + 1] - gt[(size_t)s * 3 + 1];
+          const double dz = movedBuf[(size_t)a * 3 + 2] - gt[(size_t)s * 3 + 2];
+          err += dx * dx + dy * dy + dz * dz;
+        }
+        err = legal && std::isfinite(err) ? err / nActive : INFINITY;
+        if (err < bestErr) { bestErr = err; best = c; }
+      }
     }
     const std::vector<int>& chosen = rows[best];
-    for (int k = 0; k < m; ++k) if (active[k]) perm[dest[k]] = chosen[k];
+    for (int a = 0; a < nActive; ++a) {
+      const int k = activePos[(size_t)a];
+      perm[dest[(size_t)k]] = chosen[(size_t)k];
+    }
   }
   return perm;
 }
@@ -840,10 +1290,28 @@ inline std::vector<double> permuteGtAtoms(const std::vector<double>& pred, const
   const int n = view.n;
   if (n == 0) return gt;
   if (atomClasses) {
-    std::unordered_map<int, int> counts;
-    int most = 0;
-    for (const int c : *atomClasses) if (c >= 0) { const int k = ++counts[c]; if (k > most) most = k; }
-    if (most < 2) return gt;
+    // Check if any non-negative class appears at least twice (zero heap alloc for classes in [0, 4096)).
+    uint64_t seenBits[64] = {};
+    std::vector<int> overflow;
+    bool hasDup = false;
+    for (const int c : *atomClasses) {
+      if (c < 0) continue;
+      if (c < 4096) {
+        const uint64_t bit = 1ULL << (c & 63);
+        uint64_t& word = seenBits[c >> 6];
+        if (word & bit) { hasDup = true; break; }
+        word |= bit;
+      } else {
+        overflow.push_back(c);
+      }
+    }
+    if (!hasDup && overflow.size() >= 2) {
+      std::sort(overflow.begin(), overflow.end());
+      for (size_t i = 1; i < overflow.size(); ++i) {
+        if (overflow[i] == overflow[i - 1]) { hasDup = true; break; }
+      }
+    }
+    if (!hasDup) return gt;
   }
   std::vector<uint8_t> gtMask(n);
   bool observed = false;
@@ -851,29 +1319,61 @@ inline std::vector<double> permuteGtAtoms(const std::vector<double>& pred, const
   if (!observed) return gt;
 
   detail::UnitPartition up = detail::buildUnitPartition(view, /*needBonds=*/false);
+  const size_t nUnits = up.numUnits();
 
   // Active-class & element-multiplicity pruning BEFORE bond bucketing: a unit can only
   // have a legal non-identity permutation if at least two observed atoms in it share
   // (elemId, heavy, activeClass).
-  std::vector<uint8_t> candUnit(up.units.size(), 0);
+  std::vector<uint8_t> candUnit(nUnits, 0);
   bool anyCandUnit = false;
-  for (size_t u = 0; u < up.units.size(); ++u) {
-    const auto& indices = up.units[u];
-    const int m = (int)indices.size();
+  struct CandKey {
+    int elemId, heavy, cls;
+    bool operator<(const CandKey& o) const {
+      if (elemId != o.elemId) return elemId < o.elemId;
+      if (heavy != o.heavy) return heavy < o.heavy;
+      return cls < o.cls;
+    }
+    bool operator==(const CandKey& o) const {
+      return elemId == o.elemId && heavy == o.heavy && cls == o.cls;
+    }
+  };
+  std::vector<CandKey> candKeys;
+  for (size_t u = 0; u < nUnits; ++u) {
+    const int ub = up.unitOff[u], ue = up.unitOff[u + 1];
+    const int m = ue - ub;
     if (m <= 1) continue;
+    const int* indices = up.unitAtoms.data() + ub;
     bool hasCandidatePair = false;
-    for (int a = 0; a < m && !hasCandidatePair; ++a) {
-      const int ga = indices[a];
-      if (!gtMask[ga]) continue;
-      const int ca = atomClasses ? (*atomClasses)[ga] : 0;
-      if (ca < 0) continue;
-      for (int b = a + 1; b < m; ++b) {
-        const int gb = indices[b];
-        if (!gtMask[gb]) continue;
-        if (atomClasses && (*atomClasses)[gb] != ca) continue;
-        if (up.elemId[ga] == up.elemId[gb] && up.heavy[ga] == up.heavy[gb]) {
-          hasCandidatePair = true;
-          break;
+    if (m <= 32) {
+      for (int a = 0; a < m && !hasCandidatePair; ++a) {
+        const int ga = indices[a];
+        if (!gtMask[ga]) continue;
+        const int ca = atomClasses ? (*atomClasses)[ga] : 0;
+        if (ca < 0) continue;
+        const int ea = up.elemId[ga], ha = up.heavy[ga];
+        for (int b = a + 1; b < m; ++b) {
+          const int gb = indices[b];
+          if (!gtMask[gb]) continue;
+          if (atomClasses && (*atomClasses)[gb] != ca) continue;
+          if (up.elemId[gb] == ea && up.heavy[gb] == ha) {
+            hasCandidatePair = true;
+            break;
+          }
+        }
+      }
+    } else {
+      candKeys.clear();
+      for (int a = 0; a < m; ++a) {
+        const int ga = indices[a];
+        if (!gtMask[ga]) continue;
+        const int ca = atomClasses ? (*atomClasses)[ga] : 0;
+        if (ca < 0) continue;
+        candKeys.push_back({up.elemId[ga], up.heavy[ga], ca});
+      }
+      if (candKeys.size() >= 2) {
+        std::sort(candKeys.begin(), candKeys.end());
+        for (size_t k = 1; k < candKeys.size(); ++k) {
+          if (candKeys[k] == candKeys[k - 1]) { hasCandidatePair = true; break; }
         }
       }
     }
@@ -884,14 +1384,16 @@ inline std::vector<double> permuteGtAtoms(const std::vector<double>& pred, const
   }
   if (!anyCandUnit) return gt;
 
-  detail::bucketUnitBonds(view, up, candUnit);
+  detail::bucketUnitBonds(view, up, &candUnit);
   std::unordered_map<detail::UnitSig, std::vector<std::vector<int>>, detail::UnitSigHash> cache;
   cache.reserve(64);
+  detail::UnitSig scratchSig;
+  std::vector<int> scratchRanks, scratchColIdx;
   std::vector<detail::UnitPermEntry> activeUnits;
-  for (size_t u = 0; u < up.units.size(); ++u) {
+  for (size_t u = 0; u < nUnits; ++u) {
     if (!candUnit[u]) continue;
-    const auto& localPerms = detail::solveUnitCached(view, up, u, 1000, cache);
-    if (localPerms.size() > 1) activeUnits.push_back({up.units[u], &localPerms});
+    const auto& localPerms = detail::solveUnitCached(view, up, u, 1000, cache, scratchSig, scratchRanks, scratchColIdx);
+    if (localPerms.size() > 1) activeUnits.push_back({u, &localPerms});
   }
   if (activeUnits.empty()) return gt;
 
@@ -908,64 +1410,95 @@ inline std::vector<double> permuteGtAtoms(const std::vector<double>& pred, const
   const double* R = fit.R;
   auto movedAt = [&](int d, double out3[3]) {
     if (!useFit) {
-      out3[0] = pred[d * 3]; out3[1] = pred[d * 3 + 1]; out3[2] = pred[d * 3 + 2];
+      out3[0] = pred[(size_t)d * 3]; out3[1] = pred[(size_t)d * 3 + 1]; out3[2] = pred[(size_t)d * 3 + 2];
       return;
     }
-    const double x = pred[d * 3] - fit.mobileCenter[0];
-    const double y = pred[d * 3 + 1] - fit.mobileCenter[1];
-    const double z = pred[d * 3 + 2] - fit.mobileCenter[2];
+    const double x = pred[(size_t)d * 3] - fit.mobileCenter[0];
+    const double y = pred[(size_t)d * 3 + 1] - fit.mobileCenter[1];
+    const double z = pred[(size_t)d * 3 + 2] - fit.mobileCenter[2];
     out3[0] = x * R[0] + y * R[1] + z * R[2] + fit.fixedCenter[0];
     out3[1] = x * R[3] + y * R[4] + z * R[5] + fit.fixedCenter[1];
     out3[2] = x * R[6] + y * R[7] + z * R[8] + fit.fixedCenter[2];
   };
 
   std::vector<double> out = gt;
+  std::vector<int> activePos;
+  std::vector<int> activeDestCls;
   std::vector<double> movedBuf;
-  std::vector<uint8_t> active;
   for (const auto& entry : activeUnits) {
-    const auto& dest = entry.indices;
+    const int ub = up.unitOff[entry.unitIdx], ue = up.unitOff[entry.unitIdx + 1];
+    const int* dest = up.unitAtoms.data() + ub;
     const auto& localPerms = *entry.localPerms;
-    const int m = (int)dest.size();
-    active.assign(m, 0);
-    int nActive = 0;
+    const int m = ue - ub;
+    activePos.clear();
     for (int k = 0; k < m; ++k) {
+      const int dk = dest[k];
+      if (!gtMask[dk] || (atomClasses && (*atomClasses)[dk] < 0)) continue;
       bool moves = false;
-      for (const auto& lp : localPerms) if (lp[k] != k) { moves = true; break; }
-      active[k] = gtMask[dest[k]] && moves && (!atomClasses || (*atomClasses)[dest[k]] >= 0);
-      nActive += active[k];
+      for (size_t c = 1; c < localPerms.size(); ++c) {
+        if (localPerms[c][(size_t)k] != k) { moves = true; break; }
+      }
+      if (moves) activePos.push_back(k);
     }
+    const int nActive = (int)activePos.size();
     if (nActive == 0) continue;
-    movedBuf.resize((size_t)m * 3);
-    for (int k = 0; k < m; ++k) if (active[k]) movedAt(dest[k], &movedBuf[(size_t)k * 3]);
+    movedBuf.resize((size_t)nActive * 3);
+    if (atomClasses) activeDestCls.resize((size_t)nActive);
+    for (int a = 0; a < nActive; ++a) {
+      const int dk = dest[activePos[(size_t)a]];
+      movedAt(dk, &movedBuf[(size_t)a * 3]);
+      if (atomClasses) activeDestCls[(size_t)a] = (*atomClasses)[dk];
+    }
     size_t best = 0;
     double bestErr = INFINITY;
-    for (size_t c = 0; c < localPerms.size(); ++c) {
-      const auto& lp = localPerms[c];
-      bool legal = true;
-      double err = 0;
-      for (int k = 0; k < m; ++k) {
-        if (!active[k]) continue;
-        const int s = dest[lp[k]];
-        if (!gtMask[s] || (atomClasses && (*atomClasses)[s] != (*atomClasses)[dest[k]])) {
-          legal = false;
-          break;
+    if (atomClasses) {
+      const int* clsPtr = atomClasses->data();
+      for (size_t c = 0; c < localPerms.size(); ++c) {
+        const int* lp = localPerms[c].data();
+        bool legal = true;
+        double err = 0;
+        for (int a = 0; a < nActive; ++a) {
+          const int s = dest[lp[activePos[(size_t)a]]];
+          if (!gtMask[s] || clsPtr[s] != activeDestCls[(size_t)a]) {
+            legal = false;
+            break;
+          }
+          const double dx = movedBuf[(size_t)a * 3] - gt[(size_t)s * 3];
+          const double dy = movedBuf[(size_t)a * 3 + 1] - gt[(size_t)s * 3 + 1];
+          const double dz = movedBuf[(size_t)a * 3 + 2] - gt[(size_t)s * 3 + 2];
+          err += dx * dx + dy * dy + dz * dz;
         }
-        const double dx = movedBuf[(size_t)k * 3] - gt[s * 3];
-        const double dy = movedBuf[(size_t)k * 3 + 1] - gt[s * 3 + 1];
-        const double dz = movedBuf[(size_t)k * 3 + 2] - gt[s * 3 + 2];
-        err += dx * dx + dy * dy + dz * dz;
+        err = legal && std::isfinite(err) ? err / nActive : INFINITY;
+        if (err < bestErr) { bestErr = err; best = c; }
       }
-      err = legal && std::isfinite(err) ? err / nActive : INFINITY;
-      if (err < bestErr) { bestErr = err; best = c; }
+    } else {
+      for (size_t c = 0; c < localPerms.size(); ++c) {
+        const int* lp = localPerms[c].data();
+        bool legal = true;
+        double err = 0;
+        for (int a = 0; a < nActive; ++a) {
+          const int s = dest[lp[activePos[(size_t)a]]];
+          if (!gtMask[s]) {
+            legal = false;
+            break;
+          }
+          const double dx = movedBuf[(size_t)a * 3] - gt[(size_t)s * 3];
+          const double dy = movedBuf[(size_t)a * 3 + 1] - gt[(size_t)s * 3 + 1];
+          const double dz = movedBuf[(size_t)a * 3 + 2] - gt[(size_t)s * 3 + 2];
+          err += dx * dx + dy * dy + dz * dz;
+        }
+        err = legal && std::isfinite(err) ? err / nActive : INFINITY;
+        if (err < bestErr) { bestErr = err; best = c; }
+      }
     }
     if (best != 0) {
-      const auto& chosen = localPerms[best];
-      for (int k = 0; k < m; ++k) {
-        if (!active[k]) continue;
+      const int* chosen = localPerms[best].data();
+      for (int a = 0; a < nActive; ++a) {
+        const int k = activePos[(size_t)a];
         const int d = dest[k], s = dest[chosen[k]];
-        out[d * 3 + 0] = gt[s * 3 + 0];
-        out[d * 3 + 1] = gt[s * 3 + 1];
-        out[d * 3 + 2] = gt[s * 3 + 2];
+        out[(size_t)d * 3 + 0] = gt[(size_t)s * 3 + 0];
+        out[(size_t)d * 3 + 1] = gt[(size_t)s * 3 + 1];
+        out[(size_t)d * 3 + 2] = gt[(size_t)s * 3 + 2];
       }
     }
   }
@@ -973,17 +1506,24 @@ inline std::vector<double> permuteGtAtoms(const std::vector<double>& pred, const
 }
 
 inline void permutationsOf(const std::vector<int>& items, std::vector<std::vector<int>>& out) {
-  if (items.size() <= 1) { out.push_back(items); return; }
-  for (size_t k = 0; k < items.size(); ++k) {
-    std::vector<int> rest(items);
-    rest.erase(rest.begin() + k);
-    std::vector<std::vector<int>> sub;
-    permutationsOf(rest, sub);
-    for (auto& p : sub) {
-      p.insert(p.begin(), items[k]);
-      out.push_back(p);
+  const size_t m = items.size();
+  if (m <= 1) { out.push_back(items); return; }
+  size_t fact = 1;
+  for (size_t k = 2; k <= m && fact <= 1000000; ++k) fact *= k;
+  out.reserve(out.size() + fact);
+  std::vector<int> cur(m);
+  std::vector<uint8_t> used(m, 0);
+  auto dfs = [&](auto& self, size_t depth) -> void {
+    if (depth == m) { out.push_back(cur); return; }
+    for (size_t k = 0; k < m; ++k) {
+      if (used[k]) continue;
+      used[k] = 1;
+      cur[depth] = items[k];
+      self(self, depth + 1);
+      used[k] = 0;
     }
-  }
+  };
+  dfs(dfs, 0);
 }
 
 namespace detail {
@@ -994,61 +1534,241 @@ struct SubunitGroups {
 };
 
 inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>& classes, int limit) {
-  const int n = v.n;
-  std::vector<int> molOrder;
-  std::unordered_map<int, std::vector<int>> molecules;
-  for (int i = 0; i < n; ++i) {
-    auto [it, ins] = molecules.emplace(v.molIid[i], std::vector<int>{});
-    if (ins) molOrder.push_back(v.molIid[i]);
-    it->second.push_back(i);
-  }
-  const std::vector<int> res = residueIndex(v);
-  std::vector<std::string> groupOrder;
-  std::unordered_map<std::string, std::vector<std::vector<int>>> groups;
-  for (const int mol : molOrder) {
-    const std::vector<int>& indices = molecules[mol];
-    bool anyClass = false;
-    for (const int i : indices) if (classes[i]) { anyClass = true; break; }
-    if (!anyClass) continue;
-    auto appendUInt = [](std::string& dst, size_t val) {
-      char buf[24];
-      int len = 0;
-      do { buf[len++] = (char)('0' + (val % 10)); val /= 10; } while (val);
-      while (len--) dst.push_back(buf[len]);
-    };
-    std::string key;
-    key.reserve(indices.size() * 12 + 32);
-    key += std::to_string(v.molEntity[indices[0]]);
-    key.push_back('\x1f');
-    for (size_t k = 0; k < indices.size(); ++k) {
-      const int g = indices[k];
-      if (k == 0 || v.chainIid[g] != v.chainIid[indices[k - 1]]) { key.push_back('c'); appendUInt(key, k); }
-      if (k == 0 || res[g] != res[indices[k - 1]]) { key.push_back('r'); appendUInt(key, k); }
-    }
-    for (const int g : indices) {
-      key.push_back('\x1e'); key += v.resName[g];
-      key.push_back('\x1d'); key += v.atomName[g];
-      key.push_back('\x1d'); key += v.element[g];
-      key.push_back('\x1d');
-      const int cg = classes[g];
-      if (cg >= 0 && cg <= 9) key.push_back((char)('0' + cg));
-      else key += std::to_string(cg);
-    }
-    auto [it, ins] = groups.emplace(key, std::vector<std::vector<int>>{});
-    if (ins) groupOrder.push_back(key);
-    it->second.push_back(indices);
-  }
   SubunitGroups sg;
-  for (const std::string& key : groupOrder) {
-    auto& g = groups[key];
-    for (size_t f = 2; f <= g.size(); ++f) {
-      sg.totalCount *= (int64_t)f;
-      if (sg.totalCount > limit) {
+  const int n = v.n;
+  if (n == 0) return sg;
+
+  // Pass 1: group atoms by molIid in first-appearance order (fast path for contiguous runs).
+  std::vector<int> atomMol(n);
+  std::vector<int> molCount;
+  std::vector<int> molFirstAtom;
+  std::vector<int> molLastAtom;
+  std::vector<uint8_t> molAnyClass;
+  std::vector<uint8_t> molContig;
+  IntToIntMap molMap;
+  int lastMolIdx = -1;
+  for (int i = 0; i < n; ++i) {
+    int mIdx = lastMolIdx;
+    if (i == 0 || v.molIid[i] != v.molIid[i - 1]) {
+      bool ins = false;
+      mIdx = molMap.findOrInsert(v.molIid[i], (int)molCount.size(), ins);
+      if (ins) {
+        molCount.push_back(0);
+        molFirstAtom.push_back(i);
+        molLastAtom.push_back(i);
+        molAnyClass.push_back(0);
+        molContig.push_back(1);
+      }
+      lastMolIdx = mIdx;
+    }
+    atomMol[i] = mIdx;
+    if (molCount[(size_t)mIdx] > 0 && i != molLastAtom[(size_t)mIdx] + 1) molContig[(size_t)mIdx] = 0;
+    molLastAtom[(size_t)mIdx] = i;
+    ++molCount[(size_t)mIdx];
+    if (classes[i]) molAnyClass[(size_t)mIdx] = 1;
+  }
+
+  const size_t nMols = molCount.size();
+  // Keep only active molecules that share (molEntity[first], molCount) with at least one other active molecule.
+  struct MolTag {
+    int entity;
+    int count;
+    int molIdx;
+    bool operator<(const MolTag& o) const {
+      if (entity != o.entity) return entity < o.entity;
+      if (count != o.count) return count < o.count;
+      return molIdx < o.molIdx;
+    }
+  };
+  std::vector<MolTag> activeTags;
+  activeTags.reserve(nMols);
+  for (size_t m = 0; m < nMols; ++m) {
+    if (molAnyClass[m]) activeTags.push_back({v.molEntity[molFirstAtom[m]], molCount[m], (int)m});
+  }
+  if (activeTags.size() < 2) return sg;
+
+  std::vector<uint8_t> candMol(nMols, 0);
+  bool anyCandMol = false;
+  bool anyNonContig = false;
+  std::sort(activeTags.begin(), activeTags.end());
+  for (size_t i = 0; i < activeTags.size(); ) {
+    size_t j = i + 1;
+    while (j < activeTags.size() && activeTags[j].entity == activeTags[i].entity &&
+           activeTags[j].count == activeTags[i].count) {
+      ++j;
+    }
+    if (j - i >= 2) {
+      for (size_t t = i; t < j; ++t) {
+        const size_t m = (size_t)activeTags[t].molIdx;
+        candMol[m] = 1;
+        anyCandMol = true;
+        if (!molContig[m]) anyNonContig = true;
+      }
+    }
+    i = j;
+  }
+  if (!anyCandMol) return sg;
+
+  // Pass 2: materialize atom index vectors only for non-contiguous candidates (contiguous molecules use [first, first+count)).
+  std::vector<std::vector<int>> molAtoms;
+  std::vector<size_t> molFlagOff(nMols, 0);
+  size_t totalCandAtoms = 0;
+  for (size_t m = 0; m < nMols; ++m) {
+    if (candMol[m]) {
+      molFlagOff[m] = totalCandAtoms;
+      totalCandAtoms += (size_t)molCount[m];
+    }
+  }
+  if (anyNonContig) {
+    molAtoms.resize(nMols);
+    for (size_t m = 0; m < nMols; ++m) {
+      if (candMol[m]) molAtoms[m].reserve((size_t)molCount[m]);
+    }
+    for (int i = 0; i < n; ++i) {
+      const size_t m = (size_t)atomMol[i];
+      if (candMol[m]) molAtoms[m].push_back(i);
+    }
+  }
+
+  // Only compute residueIndex(v) when at least one candidate molecule is non-contiguous.
+  std::vector<int> res;
+  if (anyNonContig) res = residueIndex(v);
+
+  // Precompute 2-bit chain/residue boundary flags and fast 64-bit structural hash in one pass per molecule.
+  std::vector<uint8_t> molFlags(totalCandAtoms);
+  auto hashAndFlagMolecule = [&](size_t m) -> uint64_t {
+    const size_t len = (size_t)molCount[m];
+    uint8_t* flags = molFlags.data() + molFlagOff[m];
+    uint64_t h = (((uint64_t)(uint32_t)v.molEntity[molFirstAtom[m]] << 32) ^ (uint64_t)len) * 0x9e3779b97f4a7c15ULL;
+    if (!anyNonContig) {
+      const int base = molFirstAtom[m];
+      for (size_t k = 0; k < len; ++k) {
+        const int g = base + (int)k;
+        uint8_t f = 0;
+        if (k == 0) {
+          f = 3;
+        } else {
+          if (!fastStrEq(v.chainIid[g], v.chainIid[g - 1])) f |= 1;
+          if (v.resId[g] != v.resId[g - 1] || !fastStrEq(v.chainId[g], v.chainId[g - 1]) ||
+              !fastStrEq(v.insCode[g], v.insCode[g - 1])) {
+            f |= 2;
+          }
+        }
+        flags[k] = f;
+        h = (h ^ (((uint64_t)f << 32) | (uint32_t)classes[g])) * 0x9e3779b97f4a7c15ULL;
+        h = hashFastStr(h, v.resName[g]);
+        h = hashFastStr(h, v.atomName[g]);
+        h = hashFastStr(h, v.element[g]);
+      }
+    } else {
+      const auto& idx = molAtoms[m];
+      for (size_t k = 0; k < len; ++k) {
+        const int g = idx[k];
+        uint8_t f = 0;
+        if (k == 0) {
+          f = 3;
+        } else {
+          const int prev = idx[k - 1];
+          if (!fastStrEq(v.chainIid[g], v.chainIid[prev])) f |= 1;
+          if (res[g] != res[prev]) f |= 2;
+        }
+        flags[k] = f;
+        h = (h ^ (((uint64_t)f << 32) | (uint32_t)classes[g])) * 0x9e3779b97f4a7c15ULL;
+        h = hashFastStr(h, v.resName[g]);
+        h = hashFastStr(h, v.atomName[g]);
+        h = hashFastStr(h, v.element[g]);
+      }
+    }
+    return mix64(h);
+  };
+
+  auto equalMolecules = [&](size_t mA, size_t mB) -> bool {
+    const size_t len = (size_t)molCount[mA];
+    if (len != (size_t)molCount[mB]) return false;
+    if (v.molEntity[molFirstAtom[mA]] != v.molEntity[molFirstAtom[mB]]) return false;
+    if (len > 0 && std::memcmp(molFlags.data() + molFlagOff[mA],
+                               molFlags.data() + molFlagOff[mB], len) != 0) {
+      return false;
+    }
+    if (molContig[mA] && molContig[mB]) {
+      const int a0 = molFirstAtom[mA], b0 = molFirstAtom[mB];
+      if (len > 0 && std::memcmp(classes.data() + a0, classes.data() + b0, len * sizeof(int)) != 0) {
+        return false;
+      }
+      for (size_t k = 0; k < len; ++k) {
+        const int ga = a0 + (int)k, gb = b0 + (int)k;
+        if (!fastStrEq(v.atomName[ga], v.atomName[gb]) || !fastStrEq(v.resName[ga], v.resName[gb]) ||
+            !fastStrEq(v.element[ga], v.element[gb])) {
+          return false;
+        }
+      }
+    } else {
+      const auto& a = molAtoms[mA];
+      const auto& b = molAtoms[mB];
+      for (size_t k = 0; k < len; ++k) {
+        const int ga = a[k], gb = b[k];
+        if (classes[ga] != classes[gb] || !fastStrEq(v.atomName[ga], v.atomName[gb]) ||
+            !fastStrEq(v.resName[ga], v.resName[gb]) || !fastStrEq(v.element[ga], v.element[gb])) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  // Hash-indexed structural grouping preserving exact first-appearance group order.
+  std::vector<std::vector<size_t>> groupMols;
+  std::vector<uint64_t> groupHash;
+  std::vector<int> groupNext;
+  size_t cap = 16;
+  while (cap < activeTags.size() * 2) cap *= 2;
+  std::vector<int> head(cap, -1);
+  const size_t mask = cap - 1;
+
+  for (size_t m = 0; m < nMols; ++m) {
+    if (!candMol[m]) continue;
+    const uint64_t h = hashAndFlagMolecule(m);
+    const size_t bucket = (size_t)h & mask;
+    int found = -1;
+    for (int g = head[bucket]; g >= 0; g = groupNext[(size_t)g]) {
+      if (groupHash[(size_t)g] == h && equalMolecules(groupMols[(size_t)g][0], m)) {
+        found = g;
+        break;
+      }
+    }
+    if (found >= 0) {
+      groupMols[(size_t)found].push_back(m);
+    } else {
+      const int gIdx = (int)groupMols.size();
+      groupMols.push_back({m});
+      groupHash.push_back(h);
+      groupNext.push_back(head[bucket]);
+      head[bucket] = gIdx;
+    }
+  }
+
+  for (const auto& gm : groupMols) {
+    for (size_t f = 2; f <= gm.size(); ++f) {
+      if (limit <= 0 || sg.totalCount > (int64_t)limit / (int64_t)f) {
         throw std::runtime_error("Subunit symmetry above " + std::to_string(limit) +
                                  " permutations is not supported, as upstream's is not");
       }
+      sg.totalCount *= (int64_t)f;
     }
-    if (g.size() >= 2) sg.groups.push_back(std::move(g));
+    if (gm.size() >= 2) {
+      std::vector<std::vector<int>> grp;
+      grp.reserve(gm.size());
+      for (const size_t m : gm) {
+        if (!anyNonContig) {
+          std::vector<int> idx((size_t)molCount[m]);
+          std::iota(idx.begin(), idx.end(), molFirstAtom[m]);
+          grp.push_back(std::move(idx));
+        } else {
+          grp.push_back(std::move(molAtoms[m]));
+        }
+      }
+      sg.groups.push_back(std::move(grp));
+    }
   }
   return sg;
 }
@@ -1063,31 +1783,40 @@ inline std::vector<std::vector<int>> subunitCandidates(const View& v, const std:
   const detail::SubunitGroups sg = detail::extractSubunitGroups(v, classes, limit);
   if (sg.totalCount == 1) return {identity};
 
-  std::vector<std::vector<std::vector<int>>> assignments = {{}};
-  for (const auto& g : sg.groups) {
-    std::vector<int> ks(g.size());
-    for (size_t k = 0; k < g.size(); ++k) ks[k] = (int)k;
-    std::vector<std::vector<int>> orders;
-    permutationsOf(ks, orders);
-    std::vector<std::vector<std::vector<int>>> next;
-    next.reserve(orders.size() * assignments.size());
-    for (const auto& o : orders) {
-      for (const auto& a : assignments) {
-        std::vector<std::vector<int>> b = a;
-        for (const int k : o) b.push_back(g[k]);
-        next.push_back(std::move(b));
-      }
-    }
-    assignments = std::move(next);
+  const size_t nGroups = sg.groups.size();
+  std::vector<std::vector<int>> groupPermsFlat(nGroups);
+  std::vector<size_t> pCount(nGroups, 0);
+  std::vector<size_t> strides(nGroups, 1);
+  for (size_t g = 0; g < nGroups; ++g) {
+    const size_t m = sg.groups[g].size();
+    std::vector<int> p(m);
+    std::iota(p.begin(), p.end(), 0);
+    size_t fact = 1;
+    for (size_t f = 2; f <= m; ++f) fact *= f;
+    groupPermsFlat[g].reserve(fact * m);
+    do {
+      groupPermsFlat[g].insert(groupPermsFlat[g].end(), p.begin(), p.end());
+      ++pCount[g];
+    } while (std::next_permutation(p.begin(), p.end()));
+    if (g > 0) strides[g] = strides[g - 1] * pCount[g - 1];
   }
-  std::vector<std::vector<int>> slots;
-  for (const auto& g : sg.groups) for (const auto& m : g) slots.push_back(m);
+
   std::vector<std::vector<int>> out;
-  out.reserve(assignments.size());
-  for (const auto& assignment : assignments) {
+  out.reserve((size_t)sg.totalCount);
+  for (int64_t ci = 0; ci < sg.totalCount; ++ci) {
     std::vector<int> cand = identity;
-    for (size_t s = 0; s < assignment.size(); ++s) {
-      for (size_t k = 0; k < slots[s].size(); ++k) cand[slots[s][k]] = assignment[s][k];
+    for (size_t g = 0; g < nGroups; ++g) {
+      const auto& grp = sg.groups[g];
+      const size_t m = grp.size();
+      const size_t pi = ((size_t)ci / strides[g]) % pCount[g];
+      const int* p = groupPermsFlat[g].data() + pi * m;
+      for (size_t a = 0; a < m; ++a) {
+        const size_t b = (size_t)p[a];
+        if (b == a) continue;
+        const auto& sa = grp[a];
+        const auto& sb = grp[b];
+        for (size_t k = 0; k < sa.size(); ++k) cand[sa[k]] = sb[k];
+      }
     }
     out.push_back(std::move(cand));
   }
@@ -1160,42 +1889,50 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
     }
   }
 
-  // Generate per-group lexicographic permutations (identical to permutationsOf(0..m-1)).
-  std::vector<std::vector<std::vector<int>>> groupPerms(nGroups);
+  // Generate per-group lexicographic permutations flat (identical to permutationsOf(0..m-1)).
+  std::vector<std::vector<int>> groupPermsFlat(nGroups);
+  std::vector<size_t> groupPermCount(nGroups, 0);
   for (size_t g = 0; g < nGroups; ++g) {
     const size_t m = sg.groups[g].size();
     std::vector<int> p(m);
     std::iota(p.begin(), p.end(), 0);
-    do { groupPerms[g].push_back(p); } while (std::next_permutation(p.begin(), p.end()));
+    size_t fact = 1;
+    for (size_t f = 2; f <= m; ++f) fact *= f;
+    groupPermsFlat[g].reserve(fact * m);
+    do {
+      groupPermsFlat[g].insert(groupPermsFlat[g].end(), p.begin(), p.end());
+      ++groupPermCount[g];
+    } while (std::next_permutation(p.begin(), p.end()));
   }
 
   // Enumerate all valid compact candidate indices in the exact order of `subunitCandidates`:
   // group 0 varies fastest (innermost), group nGroups-1 varies slowest (outermost).
-  struct CompactCand {
-    std::vector<int> permIdx;  // permIdx[g] indexes groupPerms[g]
-  };
-  std::vector<CompactCand> validCands;
+  std::vector<int> validCandPerms;
+  size_t nValid = 0;
   {
     std::vector<size_t> strides(nGroups, 1);
-    for (size_t g = 1; g < nGroups; ++g) strides[g] = strides[g - 1] * groupPerms[g - 1].size();
-    validCands.reserve((size_t)sg.totalCount);
+    for (size_t g = 1; g < nGroups; ++g) strides[g] = strides[g - 1] * groupPermCount[g - 1];
+    validCandPerms.reserve((size_t)sg.totalCount * nGroups);
     std::vector<int> cur(nGroups);
     for (int64_t ci = 0; ci < sg.totalCount; ++ci) {
       bool ok = true;
       for (size_t g = 0; g < nGroups; ++g) {
-        const int pi = (int)(((size_t)ci / strides[g]) % groupPerms[g].size());
-        cur[g] = pi;
+        const size_t pi = ((size_t)ci / strides[g]) % groupPermCount[g];
+        cur[g] = (int)pi;
         const size_t m = sg.groups[g].size();
-        const auto& p = groupPerms[g][pi];
+        const int* p = groupPermsFlat[g].data() + pi * m;
         for (size_t a = 0; a < m; ++a) {
           if (!compat[g][a * m + (size_t)p[a]]) { ok = false; break; }
         }
         if (!ok) break;
       }
-      if (ok) validCands.push_back({cur});
+      if (ok) {
+        validCandPerms.insert(validCandPerms.end(), cur.begin(), cur.end());
+        ++nValid;
+      }
     }
   }
-  if (validCands.size() <= 1) return gt;
+  if (nValid <= 1) return gt;
 
   // Constant mobile centroid (exact anchor-shifted arithmetic of superpose::superimpose)
   // and well-conditioned coordinate shifts to prevent catastrophic cancellation.
@@ -1410,7 +2147,6 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
   }
 
   // Evaluate every valid compact candidate in O(K) via bilinear tensor contraction.
-  const size_t nValid = validCands.size();
   std::vector<double> approxErr(nValid, INFINITY);
   std::vector<uint8_t> candUncertain(nValid, 0);
   double bestApprox = INFINITY;
@@ -1428,9 +2164,10 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
     double Csc[9];
     for (int k = 0; k < 9; ++k) Csc[k] = fixedBm.Csc[k];
 
+    const int* candPermRow = validCandPerms.data() + ci * nGroups;
     for (size_t g = 0; g < nGroups; ++g) {
       const size_t m = sg.groups[g].size();
-      const auto& p = groupPerms[g][validCands[ci].permIdx[g]];
+      const int* p = groupPermsFlat[g].data() + (size_t)candPermRow[g] * m;
       for (size_t a = 0; a < m; ++a) {
         const BlockMoments& bm = pairBm[g][a * m + (size_t)p[a]];
         Vsq += bm.Qsc;
@@ -1513,10 +2250,12 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
     double bestExact = INFINITY;
     for (const size_t ci : survivors) {
       std::iota(candMap.begin(), candMap.end(), 0);
+      const int* candPermRow = validCandPerms.data() + ci * nGroups;
       for (size_t g = 0; g < nGroups; ++g) {
         const auto& grp = sg.groups[g];
-        const auto& p = groupPerms[g][validCands[ci].permIdx[g]];
-        for (size_t a = 0; a < grp.size(); ++a) {
+        const size_t m = grp.size();
+        const int* p = groupPermsFlat[g].data() + (size_t)candPermRow[g] * m;
+        for (size_t a = 0; a < m; ++a) {
           const auto& sa = grp[a];
           const auto& sb = grp[p[a]];
           for (size_t k = 0; k < sa.size(); ++k) candMap[sa[k]] = sb[k];
@@ -1558,10 +2297,12 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
 
   std::vector<double> out = gt;
   if (winner != 0) {
+    const int* winnerPermRow = validCandPerms.data() + winner * nGroups;
     for (size_t g = 0; g < nGroups; ++g) {
       const auto& grp = sg.groups[g];
-      const auto& p = groupPerms[g][validCands[winner].permIdx[g]];
-      for (size_t a = 0; a < grp.size(); ++a) {
+      const size_t m = grp.size();
+      const int* p = groupPermsFlat[g].data() + (size_t)winnerPermRow[g] * m;
+      for (size_t a = 0; a < m; ++a) {
         if ((size_t)p[a] == a) continue;
         const auto& sa = grp[a];
         const auto& sb = grp[p[a]];
