@@ -2501,6 +2501,9 @@ inline Af2Export exportAf2(const Args& args) {
     const Json document = parseJson(text);
     const Json& spec = document.isArray() ? document.a.at(0) : document;
     checkAf2Bonds(request, spec);
+    if (const Json* cyclic = spec.get("cyclicChains");
+        !Json::absent(cyclic) && (!cyclic->isArray() || !cyclic->a.empty()))
+      throw std::runtime_error("AlphaFold 2 takes no cyclic chain; cyclicChains is supported only by Chai-1 (--model=chai1)");
     // The general job reader floors fractional seeds. Do not silently change a dropout seed.
     if (dropout && seed < 0 && job.hasSeed) {
       const Json& seeds = *spec.get("modelSeeds");
