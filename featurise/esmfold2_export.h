@@ -905,8 +905,8 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     for (auto& [k, idx] : chainMsaIdx) deepest = std::max(deepest, uniqueMsas[idx].numRows());
     // (16384 rows, or --max-msa where the page overrides it: ef2/export_input.mjs)
     int maxMsa = 16384;
-    if (!args.option("max-msa").empty()) {
-      double asked = jsNumberOf(args.option("max-msa"));
+    if (args.given("max-msa")) {                     // (--max-msa= is a value left empty, not a flag left out)
+      double asked = jsFlagNumberOf(args.option("max-msa"));
       if (!std::isfinite(asked) || !(asked >= 1) || asked > INT32_MAX || asked != std::floor(asked))
         throw std::runtime_error("ESMFold2 Max MSA " + args.option("max-msa") + ": want a whole number of rows");
       maxMsa = (int)asked;

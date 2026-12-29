@@ -860,8 +860,8 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   if (!contactsPath.empty()) contacts = bioemu2::parseContacts(parseJson(readFile(contactsPath)));
   // the page's Max MSA, when it overrides BioEmu2's own 4092 rows (shared/bioemu2/featurise.js `maxMsa`)
   int maxMsa = bioemu2::MAX_SEQS;
-  if (!args.option("max-msa").empty()) {
-    double asked = lf::jsNumberOf(args.option("max-msa"));
+  if (args.given("max-msa")) {                       // (--max-msa= is a value left empty, not a flag left out)
+    double asked = lf::jsFlagNumberOf(args.option("max-msa"));
     if (!std::isfinite(asked) || !(asked >= 1) || asked > INT32_MAX || asked != std::floor(asked))
       throw std::runtime_error("BioEmu2 Max MSA " + args.option("max-msa") + ": want a whole number of rows");
     maxMsa = (int)asked;
@@ -908,9 +908,9 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
 
   std::string propagateFrom = args.option("propagate-from");
   double propagationSteps = 1.0;
-  if (!args.option("propagation-steps").empty()) {
+  if (args.given("propagation-steps")) {             // (as above: --propagation-steps= asked for a number)
     const std::string raw = args.option("propagation-steps");
-    propagationSteps = lf::jsNumberOf(raw);
+    propagationSteps = lf::jsFlagNumberOf(raw);
     if (!std::isfinite(propagationSteps) || propagationSteps < 1 || propagationSteps > INT32_MAX || propagationSteps != std::floor(propagationSteps))
       throw std::runtime_error("BioEmu2 --propagation-steps=" + raw + ": want a whole number >= 1");
   }
