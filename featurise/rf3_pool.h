@@ -44,8 +44,25 @@
 #elif !defined(LF_RF3_X86_AVX2)
 #define LF_RF3_X86_AVX2 1
 #endif
-#if LF_RF3_X86_AVX2 && !defined(__CUDACC__)
+#if !LF_SIMD_X86_AVX512_CAPABLE || defined(__CUDACC__)
+#undef LF_RF3_X86_AVX512
+#define LF_RF3_X86_AVX512 0
+#elif !defined(LF_RF3_X86_AVX512)
+#define LF_RF3_X86_AVX512 1
+#endif
+#if (LF_RF3_X86_AVX2 || LF_RF3_X86_AVX512) && !defined(__CUDACC__)
 #include <immintrin.h>
+#endif
+#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#include <arm_neon.h>
+#define LF_RF3_ARM_NEON 1
+#else
+#define LF_RF3_ARM_NEON 0
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
 #endif
 
 namespace lf {
@@ -60,6 +77,26 @@ struct Rf3Msa {
 };
 
 namespace rf3_detail {
+
+inline int rf3Ctz32(uint32_t x) noexcept {
+#if defined(_MSC_VER)
+  unsigned long idx = 0;
+  _BitScanForward(&idx, x);
+  return (int)idx;
+#else
+  return __builtin_ctz(x);
+#endif
+}
+
+inline int rf3Ctz64(uint64_t x) noexcept {
+#if defined(_MSC_VER)
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, x);
+  return (int)idx;
+#else
+  return __builtin_ctzll(x);
+#endif
+}
 
 inline const std::array<int8_t, 256>& protLut() {
   static const std::array<int8_t, 256> t = [] {
@@ -99,8 +136,9 @@ inline int measureWidth(const char* s, const char* e, const std::array<int8_t, 2
 inline bool rf3HasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
 __attribute__((target("avx2")))
-inline void parseProtRunAvx2(const char*& p, const char* e, int8_t* mRow, uint8_t* iRow,
-                             int& col, int curW) noexcept {
+inline bool parseProtRowAvx2(const char* p, const char* e, const std::array<int8_t, 256>& pLut,
+                             int8_t* mRow, uint8_t* iRow, int curW, int& outCol,
+                             bool& rowHasIns, bool lazyIns) noexcept {
   // Exact rf3_detail::protLut() mapping for 'A'..'Z' (ARNDCQEGHILKMFPSTWYV -> 0..19, others -> 20) and '-' -> MSA_GAP.
   const __m256i vLutLo = _mm256_setr_epi8(
       0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14,
@@ -116,21 +154,76 @@ inline void parseProtRunAvx2(const char*& p, const char* e, int8_t* mRow, uint8_
   const __m256i v15 = _mm256_set1_epi8(15);
   const __m256i v16 = _mm256_set1_epi8(16);
   const __m256i vZero = _mm256_setzero_si256();
-  while (e - p >= 32 && curW - col >= 32) {
-    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
-    const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
-    if (_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash)) != -1) break;
-    const __m256i idx = _mm256_sub_epi8(v, vA);
-    const __m256i isHi = _mm256_cmpgt_epi8(idx, v15);
-    const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
-    const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
-    const __m256i res = _mm256_blendv_epi8(_mm256_blendv_epi8(loRes, hiRes, isHi), vGap, isDash);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(mRow + col), res);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(iRow + col), vZero);
-    col += 32;
-    p += 32;
+  bool writeIns = !lazyIns;
+  int col = 0, lower = 0;
+  while (p < e) {
+    if (lower == 0) {
+      bool hitBad = false;
+      while (e - p >= 32 && curW - col >= 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+        const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+        const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+        const uint32_t validMask = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(isUp, isDash));
+        const __m256i idx = _mm256_sub_epi8(v, vA);
+        const __m256i isHi = _mm256_cmpgt_epi8(idx, v15);
+        const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
+        const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
+        const __m256i res = _mm256_blendv_epi8(_mm256_blendv_epi8(loRes, hiRes, isHi), vGap, isDash);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(mRow + col), res);
+        if (writeIns) _mm256_storeu_si256(reinterpret_cast<__m256i*>(iRow + col), vZero);
+        if (validMask == 0xFFFFFFFFu) {
+          col += 32;
+          p += 32;
+          continue;
+        }
+        const int k = rf3Ctz32(~validMask);
+        col += k;
+        p += k;
+        hitBad = true;
+        break;
+      }
+      if (p >= e) break;
+      if (!hitBad) {
+        while (e - p >= 8 && curW - col >= 8) {
+          const int8_t c0 = pLut[(unsigned char)p[0]];
+          const int8_t c1 = pLut[(unsigned char)p[1]];
+          const int8_t c2 = pLut[(unsigned char)p[2]];
+          const int8_t c3 = pLut[(unsigned char)p[3]];
+          const int8_t c4 = pLut[(unsigned char)p[4]];
+          const int8_t c5 = pLut[(unsigned char)p[5]];
+          const int8_t c6 = pLut[(unsigned char)p[6]];
+          const int8_t c7 = pLut[(unsigned char)p[7]];
+          if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+          mRow[col + 0] = c0; mRow[col + 1] = c1; mRow[col + 2] = c2; mRow[col + 3] = c3;
+          mRow[col + 4] = c4; mRow[col + 5] = c5; mRow[col + 6] = c6; mRow[col + 7] = c7;
+          if (writeIns) { uint64_t z = 0; std::memcpy(iRow + col, &z, 8); }
+          col += 8;
+          p += 8;
+        }
+        if (p >= e) break;
+      }
+    }
+    const unsigned char ch = (unsigned char)*p++;
+    const int8_t pcode = pLut[ch];
+    if (pcode >= 0) {
+      if (col >= curW) { outCol = col + 1; return false; }
+      mRow[col] = pcode;
+      if (lower > 0) {
+        if (!writeIns) { std::memset(iRow, 0, (size_t)col); writeIns = true; }
+        rowHasIns = true;
+        iRow[col] = (uint8_t)(lower < 255 ? lower : 255);
+        lower = 0;
+      } else if (writeIns) {
+        iRow[col] = 0;
+      }
+      ++col;
+    } else if ((unsigned)(ch - 'a') < 26u) {
+      ++lower;
+      while (p < e && (unsigned)((unsigned char)*p - 'a') < 26u) { ++lower; ++p; }
+    }
   }
+  outCol = col;
+  return true;
 }
 
 __attribute__((target("avx2")))
@@ -157,6 +250,24 @@ inline void packRf3RunAvx2(int* dst, const int8_t* mSrc, const uint8_t* iSrc, si
 }
 
 __attribute__((target("avx2")))
+inline void packRf3NoInsAvx2(int* dst, const int8_t* mSrc, size_t n, int flags) noexcept {
+  const __m256i vFlags = _mm256_set1_epi32(flags);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    const __m128i m16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mSrc + k));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k),
+                        _mm256_or_si256(_mm256_cvtepu8_epi32(m16), vFlags));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k + 8),
+                        _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_srli_si128(m16, 8)), vFlags));
+  }
+  for (; k + 8 <= n; k += 8) {
+    const __m256i vM = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(mSrc + k)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), _mm256_or_si256(vM, vFlags));
+  }
+  for (; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | flags;
+}
+
+__attribute__((target("avx2")))
 inline void fillInt32Rf3Avx2(int* dst, size_t n, int val) noexcept {
   const __m256i v = _mm256_set1_epi32(val);
   size_t k = 0;
@@ -169,30 +280,715 @@ inline void fillInt32Rf3Avx2(int* dst, size_t n, int val) noexcept {
   for (; k + 8 <= n; k += 8) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), v);
   for (; k < n; ++k) dst[k] = val;
 }
+
+__attribute__((target("avx2")))
+inline bool hasUpperSliceAvx2(const char* p, const char* e) noexcept {
+  const __m256i vLo = _mm256_set1_epi8('A' - 1);
+  const __m256i vHi = _mm256_set1_epi8('Z' + 1);
+  while (e - p >= 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+    const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+    if (_mm256_movemask_epi8(isUp) != 0) return true;
+    p += 32;
+  }
+  for (; p < e; ++p) if ((unsigned)((unsigned char)*p - 'A') < 26u) return true;
+  return false;
+}
+
+__attribute__((target("avx2")))
+inline void addInsTileAvx2(uint16_t* dTile, const uint8_t* is, int len) noexcept {
+  int k = 0;
+  for (; k + 16 <= len; k += 16) {
+    const __m256i v = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(is + k)));
+    const __m256i cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dTile + k));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dTile + k), _mm256_add_epi16(cur, v));
+  }
+  for (; k < len; ++k) dTile[k] += is[k];
+}
+
+__attribute__((target("avx2,popcnt")))
+inline int countEqualI8Avx2(const int8_t* a, const int8_t* b, int w) noexcept {
+  int same = 0, k = 0;
+  for (; k + 32 <= w; k += 32) {
+    const __m256i eq = _mm256_cmpeq_epi8(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + k)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + k)));
+    same += __builtin_popcount((uint32_t)_mm256_movemask_epi8(eq));
+  }
+  for (; k < w; ++k) same += (a[k] == b[k]);
+  return same;
+}
+
+__attribute__((target("avx2")))
+inline int countEqualI32Avx2(const int* a, const int* b, int w) noexcept {
+  __m256i acc = _mm256_setzero_si256();
+  int k = 0;
+  for (; k + 8 <= w; k += 8) {
+    const __m256i eq = _mm256_cmpeq_epi32(
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + k)),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + k)));
+    acc = _mm256_sub_epi32(acc, eq);
+  }
+  int tmp[8];
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(tmp), acc);
+  int same = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+  for (; k < w; ++k) same += (a[k] == b[k]);
+  return same;
+}
+
+__attribute__((target("avx2")))
+inline bool isAllGapI8Avx2(const int8_t* row, int w) noexcept {
+  const __m256i vGap = _mm256_set1_epi8((char)MSA_GAP);
+  int k = 0;
+  for (; k + 32 <= w; k += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + k));
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vGap)) != -1) return false;
+  }
+  for (; k < w; ++k) if (row[k] != (int8_t)MSA_GAP) return false;
+  return true;
+}
+
+__attribute__((target("avx2")))
+inline bool isAllGapI32Avx2(const int* row, int w) noexcept {
+  const __m256i vGap = _mm256_set1_epi32(MSA_GAP);
+  int k = 0;
+  for (; k + 8 <= w; k += 8) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + k));
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(v, vGap)) != -1) return false;
+  }
+  for (; k < w; ++k) if (row[k] != MSA_GAP) return false;
+  return true;
+}
+
+__attribute__((target("avx2")))
+inline void invertBoolBytesAvx2(char* dst, const char* src, int n) noexcept {
+  const __m256i vZero = _mm256_setzero_si256();
+  const __m256i vOne = _mm256_set1_epi8(1);
+  int k = 0;
+  for (; k + 32 <= n; k += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + k));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k),
+                        _mm256_and_si256(_mm256_cmpeq_epi8(v, vZero), vOne));
+  }
+  for (; k < n; ++k) dst[k] = !src[k];
+}
 #endif
+
+#if LF_RF3_X86_AVX512
+inline bool rf3HasAvx512Bw() noexcept { return lf::detail::hasAvx512BwVl(); }
+inline bool rf3HasAvx512BwPopcnt() noexcept { return lf::detail::hasAvx512BwVlPopcnt(); }
+
+__attribute__((target("avx512bw,avx512vl")))
+inline bool parseProtRowAvx512(const char* p, const char* e, const std::array<int8_t, 256>& pLut,
+                               int8_t* mRow, uint8_t* iRow, int curW, int& outCol,
+                               bool& rowHasIns, bool lazyIns) noexcept {
+  const __m128i lutLo128 = _mm_setr_epi8(0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14);
+  const __m128i lutHi128 = _mm_setr_epi8(5, 1, 15, 16, 20, 19, 17, 20, 18, 20, 20, 20, 20, 20, 20, 20);
+  const __m512i vLutLo = _mm512_broadcast_i32x4(lutLo128);
+  const __m512i vLutHi = _mm512_broadcast_i32x4(lutHi128);
+  const __m512i vA = _mm512_set1_epi8('A');
+  const __m512i v26 = _mm512_set1_epi8(26);
+  const __m512i vDash = _mm512_set1_epi8('-');
+  const __m512i vGap = _mm512_set1_epi8((char)MSA_GAP);
+  const __m512i v15 = _mm512_set1_epi8(15);
+  const __m512i v16 = _mm512_set1_epi8(16);
+  const __m512i vZero = _mm512_setzero_si512();
+  const __m256i vLutLo256 = _mm512_castsi512_si256(vLutLo);
+  const __m256i vLutHi256 = _mm512_castsi512_si256(vLutHi);
+  const __m256i vA256 = _mm512_castsi512_si256(vA);
+  const __m256i v26_256 = _mm512_castsi512_si256(v26);
+  const __m256i vDash256 = _mm512_castsi512_si256(vDash);
+  const __m256i vGap256 = _mm512_castsi512_si256(vGap);
+  const __m256i v15_256 = _mm512_castsi512_si256(v15);
+  const __m256i v16_256 = _mm512_castsi512_si256(v16);
+  const __m256i vZero256 = _mm256_setzero_si256();
+  bool writeIns = !lazyIns;
+  int col = 0, lower = 0;
+  while (p < e) {
+    if (lower == 0) {
+      bool hitBad = false;
+      while (e - p >= 64 && curW - col >= 64) {
+        const __m512i v = _mm512_loadu_si512(p);
+        const __m512i idx = _mm512_sub_epi8(v, vA);
+        const __mmask64 isUp = _mm512_cmplt_epu8_mask(idx, v26);
+        const __mmask64 isDash = _mm512_cmpeq_epi8_mask(v, vDash);
+        const __mmask64 valid = isUp | isDash;
+        const __mmask64 isHi = _mm512_cmpgt_epu8_mask(idx, v15);
+        const __m512i loRes = _mm512_shuffle_epi8(vLutLo, idx);
+        __m512i res = _mm512_mask_shuffle_epi8(loRes, isHi, vLutHi, _mm512_sub_epi8(idx, v16));
+        res = _mm512_mask_mov_epi8(res, isDash, vGap);
+        _mm512_storeu_si512(mRow + col, res);
+        if (writeIns) _mm512_storeu_si512(iRow + col, vZero);
+        if (valid == ~uint64_t(0)) {
+          col += 64;
+          p += 64;
+          continue;
+        }
+        const int k = rf3Ctz64(~(uint64_t)valid);
+        col += k;
+        p += k;
+        hitBad = true;
+        break;
+      }
+      if (!hitBad && e - p >= 32 && curW - col >= 32) {
+        while (e - p >= 32 && curW - col >= 32) {
+          const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+          const __m256i idx = _mm256_sub_epi8(v, vA256);
+          const __mmask32 isUp = _mm256_cmplt_epu8_mask(idx, v26_256);
+          const __mmask32 isDash = _mm256_cmpeq_epi8_mask(v, vDash256);
+          const __mmask32 valid = isUp | isDash;
+          const __mmask32 isHi = _mm256_cmpgt_epu8_mask(idx, v15_256);
+          const __m256i loRes = _mm256_shuffle_epi8(vLutLo256, idx);
+          __m256i res = _mm256_mask_shuffle_epi8(loRes, isHi, vLutHi256, _mm256_sub_epi8(idx, v16_256));
+          res = _mm256_mask_mov_epi8(res, isDash, vGap256);
+          _mm256_storeu_si256(reinterpret_cast<__m256i*>(mRow + col), res);
+          if (writeIns) _mm256_storeu_si256(reinterpret_cast<__m256i*>(iRow + col), vZero256);
+          if (valid == 0xFFFFFFFFu) {
+            col += 32;
+            p += 32;
+            continue;
+          }
+          const int k = rf3Ctz32(~(uint32_t)valid);
+          col += k;
+          p += k;
+          hitBad = true;
+          break;
+        }
+      }
+      if (p >= e) break;
+      if (!hitBad) {
+        while (e - p >= 8 && curW - col >= 8) {
+          const int8_t c0 = pLut[(unsigned char)p[0]];
+          const int8_t c1 = pLut[(unsigned char)p[1]];
+          const int8_t c2 = pLut[(unsigned char)p[2]];
+          const int8_t c3 = pLut[(unsigned char)p[3]];
+          const int8_t c4 = pLut[(unsigned char)p[4]];
+          const int8_t c5 = pLut[(unsigned char)p[5]];
+          const int8_t c6 = pLut[(unsigned char)p[6]];
+          const int8_t c7 = pLut[(unsigned char)p[7]];
+          if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+          mRow[col + 0] = c0; mRow[col + 1] = c1; mRow[col + 2] = c2; mRow[col + 3] = c3;
+          mRow[col + 4] = c4; mRow[col + 5] = c5; mRow[col + 6] = c6; mRow[col + 7] = c7;
+          if (writeIns) { uint64_t z = 0; std::memcpy(iRow + col, &z, 8); }
+          col += 8;
+          p += 8;
+        }
+        if (p >= e) break;
+      }
+    }
+    const unsigned char ch = (unsigned char)*p++;
+    const int8_t pcode = pLut[ch];
+    if (pcode >= 0) {
+      if (col >= curW) { outCol = col + 1; return false; }
+      mRow[col] = pcode;
+      if (lower > 0) {
+        if (!writeIns) { std::memset(iRow, 0, (size_t)col); writeIns = true; }
+        rowHasIns = true;
+        iRow[col] = (uint8_t)(lower < 255 ? lower : 255);
+        lower = 0;
+      } else if (writeIns) {
+        iRow[col] = 0;
+      }
+      ++col;
+    } else if ((unsigned)(ch - 'a') < 26u) {
+      ++lower;
+      while (p < e && (unsigned)((unsigned char)*p - 'a') < 26u) { ++lower; ++p; }
+    }
+  }
+  outCol = col;
+  return true;
+}
+
+__attribute__((target("avx512bw,avx512vl")))
+inline void packRf3RunAvx512(int* dst, const int8_t* mSrc, const uint8_t* iSrc, size_t n, int flags) noexcept {
+  const __m512i vFlags = _mm512_set1_epi32(flags);
+  size_t k = 0;
+  for (; k + 32 <= n; k += 32) {
+    const __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mSrc + k));
+    const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iSrc + k));
+    const __m128i m1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mSrc + k + 16));
+    const __m128i d1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iSrc + k + 16));
+    const __m512i r0 = _mm512_or_si512(_mm512_or_si512(_mm512_cvtepu8_epi32(m0),
+        _mm512_slli_epi32(_mm512_cvtepu8_epi32(d0), 8)), vFlags);
+    const __m512i r1 = _mm512_or_si512(_mm512_or_si512(_mm512_cvtepu8_epi32(m1),
+        _mm512_slli_epi32(_mm512_cvtepu8_epi32(d1), 8)), vFlags);
+    _mm512_storeu_si512(dst + k, r0);
+    _mm512_storeu_si512(dst + k + 16, r1);
+  }
+  for (; k + 16 <= n; k += 16) {
+    const __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mSrc + k));
+    const __m128i d0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(iSrc + k));
+    _mm512_storeu_si512(dst + k, _mm512_or_si512(_mm512_or_si512(_mm512_cvtepu8_epi32(m0),
+        _mm512_slli_epi32(_mm512_cvtepu8_epi32(d0), 8)), vFlags));
+  }
+  for (; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | ((int)iSrc[k] << 8) | flags;
+}
+
+__attribute__((target("avx512bw,avx512vl")))
+inline void packRf3NoInsAvx512(int* dst, const int8_t* mSrc, size_t n, int flags) noexcept {
+  const __m512i vFlags = _mm512_set1_epi32(flags);
+  size_t k = 0;
+  for (; k + 32 <= n; k += 32) {
+    const __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mSrc + k));
+    const __m128i m1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mSrc + k + 16));
+    _mm512_storeu_si512(dst + k, _mm512_or_si512(_mm512_cvtepu8_epi32(m0), vFlags));
+    _mm512_storeu_si512(dst + k + 16, _mm512_or_si512(_mm512_cvtepu8_epi32(m1), vFlags));
+  }
+  for (; k + 16 <= n; k += 16) {
+    const __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mSrc + k));
+    _mm512_storeu_si512(dst + k, _mm512_or_si512(_mm512_cvtepu8_epi32(m0), vFlags));
+  }
+  for (; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | flags;
+}
+
+__attribute__((target("avx512bw,avx512vl")))
+inline void fillInt32Rf3Avx512(int* dst, size_t n, int val) noexcept {
+  const __m512i v = _mm512_set1_epi32(val);
+  size_t k = 0;
+  for (; k + 64 <= n; k += 64) {
+    _mm512_storeu_si512(dst + k + 0, v);
+    _mm512_storeu_si512(dst + k + 16, v);
+    _mm512_storeu_si512(dst + k + 32, v);
+    _mm512_storeu_si512(dst + k + 48, v);
+  }
+  for (; k + 16 <= n; k += 16) _mm512_storeu_si512(dst + k, v);
+  for (; k < n; ++k) dst[k] = val;
+}
+
+__attribute__((target("avx512bw,avx512vl")))
+inline bool hasUpperSliceAvx512(const char* p, const char* e) noexcept {
+  const __m512i vA = _mm512_set1_epi8('A');
+  const __m512i v26 = _mm512_set1_epi8(26);
+  while (e - p >= 64) {
+    const __m512i idx = _mm512_sub_epi8(_mm512_loadu_si512(p), vA);
+    if (_mm512_cmplt_epu8_mask(idx, v26) != 0) return true;
+    p += 64;
+  }
+  for (; p < e; ++p) if ((unsigned)((unsigned char)*p - 'A') < 26u) return true;
+  return false;
+}
+
+__attribute__((target("avx512bw,avx512vl")))
+inline void addInsTileAvx512(uint16_t* dTile, const uint8_t* is, int len) noexcept {
+  int k = 0;
+  for (; k + 32 <= len; k += 32) {
+    const __m512i v = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(is + k)));
+    const __m512i cur = _mm512_loadu_si512(dTile + k);
+    _mm512_storeu_si512(dTile + k, _mm512_add_epi16(cur, v));
+  }
+  for (; k < len; ++k) dTile[k] += is[k];
+}
+
+__attribute__((target("avx512bw,avx512vl,popcnt")))
+inline int countEqualI8Avx512(const int8_t* a, const int8_t* b, int w) noexcept {
+  int same = 0, k = 0;
+  for (; k + 64 <= w; k += 64) {
+    const __mmask64 eq = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(a + k), _mm512_loadu_si512(b + k));
+    same += __builtin_popcountll((uint64_t)eq);
+  }
+  for (; k < w; ++k) same += (a[k] == b[k]);
+  return same;
+}
+
+__attribute__((target("avx512bw,avx512vl,popcnt")))
+inline int countEqualI32Avx512(const int* a, const int* b, int w) noexcept {
+  int same = 0, k = 0;
+  for (; k + 16 <= w; k += 16) {
+    const __mmask16 eq = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512(a + k), _mm512_loadu_si512(b + k));
+    same += __builtin_popcount((uint32_t)eq);
+  }
+  for (; k < w; ++k) same += (a[k] == b[k]);
+  return same;
+}
+
+__attribute__((target("avx512bw,avx512vl")))
+inline bool isAllGapI8Avx512(const int8_t* row, int w) noexcept {
+  const __m512i vGap = _mm512_set1_epi8((char)MSA_GAP);
+  int k = 0;
+  for (; k + 64 <= w; k += 64) {
+    if (_mm512_cmpeq_epi8_mask(_mm512_loadu_si512(row + k), vGap) != ~uint64_t(0)) return false;
+  }
+  for (; k < w; ++k) if (row[k] != (int8_t)MSA_GAP) return false;
+  return true;
+}
+
+__attribute__((target("avx512bw,avx512vl")))
+inline bool isAllGapI32Avx512(const int* row, int w) noexcept {
+  const __m512i vGap = _mm512_set1_epi32(MSA_GAP);
+  int k = 0;
+  for (; k + 16 <= w; k += 16) {
+    if (_mm512_cmpeq_epi32_mask(_mm512_loadu_si512(row + k), vGap) != 0xFFFFu) return false;
+  }
+  for (; k < w; ++k) if (row[k] != MSA_GAP) return false;
+  return true;
+}
+
+__attribute__((target("avx512bw,avx512vl")))
+inline void invertBoolBytesAvx512(char* dst, const char* src, int n) noexcept {
+  const __m512i vZero = _mm512_setzero_si512();
+  const __m512i vOne = _mm512_set1_epi8(1);
+  int k = 0;
+  for (; k + 64 <= n; k += 64) {
+    const __mmask64 m = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(src + k), vZero);
+    _mm512_storeu_si512(dst + k, _mm512_maskz_mov_epi8(m, vOne));
+  }
+  for (; k < n; ++k) dst[k] = !src[k];
+}
+#endif
+
+#if LF_RF3_ARM_NEON
+inline bool parseProtRowNeon(const char* p, const char* e, const std::array<int8_t, 256>& pLut,
+                             int8_t* mRow, uint8_t* iRow, int curW, int& outCol,
+                             bool& rowHasIns, bool lazyIns) noexcept {
+  static constexpr int8_t kLut0[16] = {0, 20, 4, 3, 6, 13, 7, 8, 9, 20, 11, 10, 12, 2, 20, 14};
+  static constexpr int8_t kLut1[16] = {5, 1, 15, 16, 20, 19, 17, 20, 18, 20, 20, 20, 20, 20, 20, 20};
+  const int8x16x2_t lut = {vld1q_s8(kLut0), vld1q_s8(kLut1)};
+  const uint8x16_t vA = vdupq_n_u8('A');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDash = vdupq_n_u8('-');
+  const int8x16_t vGap = vdupq_n_s8((int8_t)MSA_GAP);
+  const uint8x16_t vZero = vdupq_n_u8(0);
+  bool writeIns = !lazyIns;
+  int col = 0, lower = 0;
+  while (p < e) {
+    if (lower == 0) {
+      bool hitBad = false;
+      while (e - p >= 32 && curW - col >= 32) {
+        const uint8x16_t v0 = vld1q_u8(reinterpret_cast<const uint8_t*>(p));
+        const uint8x16_t v1 = vld1q_u8(reinterpret_cast<const uint8_t*>(p + 16));
+        const uint8x16_t idx0 = vsubq_u8(v0, vA);
+        const uint8x16_t idx1 = vsubq_u8(v1, vA);
+        const uint8x16_t isDash0 = vceqq_u8(v0, vDash);
+        const uint8x16_t isDash1 = vceqq_u8(v1, vDash);
+        const uint8x16_t valid0 = vorrq_u8(vcltq_u8(idx0, v26), isDash0);
+        const uint8x16_t valid1 = vorrq_u8(vcltq_u8(idx1, v26), isDash1);
+        const int8x16_t res0 = vbslq_s8(isDash0, vGap, vqtbl2q_s8(lut, idx0));
+        if (vminvq_u8(vandq_u8(valid0, valid1)) == 0xFFu) {
+          const int8x16_t res1 = vbslq_s8(isDash1, vGap, vqtbl2q_s8(lut, idx1));
+          vst1q_s8(mRow + col, res0);
+          vst1q_s8(mRow + col + 16, res1);
+          if (writeIns) {
+            vst1q_u8(iRow + col, vZero);
+            vst1q_u8(iRow + col + 16, vZero);
+          }
+          col += 32;
+          p += 32;
+          continue;
+        }
+        if (vminvq_u8(valid0) == 0xFFu) {
+          const int8x16_t res1 = vbslq_s8(isDash1, vGap, vqtbl2q_s8(lut, idx1));
+          vst1q_s8(mRow + col, res0);
+          vst1q_s8(mRow + col + 16, res1);
+          if (writeIns) {
+            vst1q_u8(iRow + col, vZero);
+            vst1q_u8(iRow + col + 16, vZero);
+          }
+          const uint64_t bad = vget_lane_u64(
+              vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vmvnq_u8(valid1)), 4)), 0);
+          const int k = 16 + (rf3Ctz64(bad) >> 2);
+          col += k;
+          p += k;
+        } else {
+          vst1q_s8(mRow + col, res0);
+          if (writeIns) vst1q_u8(iRow + col, vZero);
+          const uint64_t bad = vget_lane_u64(
+              vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vmvnq_u8(valid0)), 4)), 0);
+          const int k = rf3Ctz64(bad) >> 2;
+          col += k;
+          p += k;
+        }
+        hitBad = true;
+        break;
+      }
+      if (!hitBad) {
+        while (e - p >= 16 && curW - col >= 16) {
+          const uint8x16_t v0 = vld1q_u8(reinterpret_cast<const uint8_t*>(p));
+          const uint8x16_t idx0 = vsubq_u8(v0, vA);
+          const uint8x16_t isDash0 = vceqq_u8(v0, vDash);
+          const uint8x16_t valid0 = vorrq_u8(vcltq_u8(idx0, v26), isDash0);
+          const int8x16_t res0 = vbslq_s8(isDash0, vGap, vqtbl2q_s8(lut, idx0));
+          vst1q_s8(mRow + col, res0);
+          if (writeIns) vst1q_u8(iRow + col, vZero);
+          if (vminvq_u8(valid0) == 0xFFu) {
+            col += 16;
+            p += 16;
+            continue;
+          }
+          const uint64_t bad = vget_lane_u64(
+              vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(vmvnq_u8(valid0)), 4)), 0);
+          const int k = rf3Ctz64(bad) >> 2;
+          col += k;
+          p += k;
+          hitBad = true;
+          break;
+        }
+      }
+      if (p >= e) break;
+      if (!hitBad) {
+        while (e - p >= 8 && curW - col >= 8) {
+          const int8_t c0 = pLut[(unsigned char)p[0]];
+          const int8_t c1 = pLut[(unsigned char)p[1]];
+          const int8_t c2 = pLut[(unsigned char)p[2]];
+          const int8_t c3 = pLut[(unsigned char)p[3]];
+          const int8_t c4 = pLut[(unsigned char)p[4]];
+          const int8_t c5 = pLut[(unsigned char)p[5]];
+          const int8_t c6 = pLut[(unsigned char)p[6]];
+          const int8_t c7 = pLut[(unsigned char)p[7]];
+          if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+          mRow[col + 0] = c0; mRow[col + 1] = c1; mRow[col + 2] = c2; mRow[col + 3] = c3;
+          mRow[col + 4] = c4; mRow[col + 5] = c5; mRow[col + 6] = c6; mRow[col + 7] = c7;
+          if (writeIns) { uint64_t z = 0; std::memcpy(iRow + col, &z, 8); }
+          col += 8;
+          p += 8;
+        }
+        if (p >= e) break;
+      }
+    }
+    const unsigned char ch = (unsigned char)*p++;
+    const int8_t pcode = pLut[ch];
+    if (pcode >= 0) {
+      if (col >= curW) { outCol = col + 1; return false; }
+      mRow[col] = pcode;
+      if (lower > 0) {
+        if (!writeIns) { std::memset(iRow, 0, (size_t)col); writeIns = true; }
+        rowHasIns = true;
+        iRow[col] = (uint8_t)(lower < 255 ? lower : 255);
+        lower = 0;
+      } else if (writeIns) {
+        iRow[col] = 0;
+      }
+      ++col;
+    } else if ((unsigned)(ch - 'a') < 26u) {
+      ++lower;
+      while (p < e && (unsigned)((unsigned char)*p - 'a') < 26u) { ++lower; ++p; }
+    }
+  }
+  outCol = col;
+  return true;
+}
+
+inline void packRf3RunNeon(int* dst, const int8_t* mSrc, const uint8_t* iSrc, size_t n, int flags) noexcept {
+  const uint32x4_t vFlags = vdupq_n_u32((uint32_t)flags);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    const uint8x16_t m16 = vld1q_u8(reinterpret_cast<const uint8_t*>(mSrc + k));
+    const uint8x16_t d16 = vld1q_u8(iSrc + k);
+    const uint16x8_t lo16 = vorrq_u16(vmovl_u8(vget_low_u8(m16)), vshlq_n_u16(vmovl_u8(vget_low_u8(d16)), 8));
+    const uint16x8_t hi16 = vorrq_u16(vmovl_u8(vget_high_u8(m16)), vshlq_n_u16(vmovl_u8(vget_high_u8(d16)), 8));
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst + k + 0), vorrq_u32(vmovl_u16(vget_low_u16(lo16)), vFlags));
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst + k + 4), vorrq_u32(vmovl_u16(vget_high_u16(lo16)), vFlags));
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst + k + 8), vorrq_u32(vmovl_u16(vget_low_u16(hi16)), vFlags));
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst + k + 12), vorrq_u32(vmovl_u16(vget_high_u16(hi16)), vFlags));
+  }
+  for (; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | ((int)iSrc[k] << 8) | flags;
+}
+
+inline void packRf3NoInsNeon(int* dst, const int8_t* mSrc, size_t n, int flags) noexcept {
+  const uint32x4_t vFlags = vdupq_n_u32((uint32_t)flags);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    const uint8x16_t m16 = vld1q_u8(reinterpret_cast<const uint8_t*>(mSrc + k));
+    const uint16x8_t lo16 = vmovl_u8(vget_low_u8(m16));
+    const uint16x8_t hi16 = vmovl_u8(vget_high_u8(m16));
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst + k + 0), vorrq_u32(vmovl_u16(vget_low_u16(lo16)), vFlags));
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst + k + 4), vorrq_u32(vmovl_u16(vget_high_u16(lo16)), vFlags));
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst + k + 8), vorrq_u32(vmovl_u16(vget_low_u16(hi16)), vFlags));
+    vst1q_u32(reinterpret_cast<uint32_t*>(dst + k + 12), vorrq_u32(vmovl_u16(vget_high_u16(hi16)), vFlags));
+  }
+  for (; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | flags;
+}
+
+inline void fillInt32Rf3Neon(int* dst, size_t n, int val) noexcept {
+  const int32x4_t v = vdupq_n_s32(val);
+  size_t k = 0;
+  for (; k + 16 <= n; k += 16) {
+    vst1q_s32(dst + k + 0, v);
+    vst1q_s32(dst + k + 4, v);
+    vst1q_s32(dst + k + 8, v);
+    vst1q_s32(dst + k + 12, v);
+  }
+  for (; k + 4 <= n; k += 4) vst1q_s32(dst + k, v);
+  for (; k < n; ++k) dst[k] = val;
+}
+
+inline bool hasUpperSliceNeon(const char* p, const char* e) noexcept {
+  const uint8x16_t vA = vdupq_n_u8('A');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  while (e - p >= 16) {
+    const uint8x16_t idx = vsubq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(p)), vA);
+    if (vmaxvq_u8(vcltq_u8(idx, v26)) != 0) return true;
+    p += 16;
+  }
+  for (; p < e; ++p) if ((unsigned)((unsigned char)*p - 'A') < 26u) return true;
+  return false;
+}
+
+inline void addInsTileNeon(uint16_t* dTile, const uint8_t* is, int len) noexcept {
+  int k = 0;
+  for (; k + 16 <= len; k += 16) {
+    const uint8x16_t v = vld1q_u8(is + k);
+    vst1q_u16(dTile + k, vaddw_u8(vld1q_u16(dTile + k), vget_low_u8(v)));
+    vst1q_u16(dTile + k + 8, vaddw_u8(vld1q_u16(dTile + k + 8), vget_high_u8(v)));
+  }
+  for (; k < len; ++k) dTile[k] += is[k];
+}
+
+inline int countEqualI8Neon(const int8_t* a, const int8_t* b, int w) noexcept {
+  int same = 0, k = 0;
+  while (k + 16 <= w) {
+    uint8x16_t acc = vdupq_n_u8(0);
+    const int stop = std::min(w - 15, k + 255 * 16);
+    for (; k < stop; k += 16) {
+      const uint8x16_t eq = vceqq_s8(vld1q_s8(a + k), vld1q_s8(b + k));
+      acc = vsubq_u8(acc, eq);
+    }
+    same += (int)vaddlvq_u8(acc);
+  }
+  for (; k < w; ++k) same += (a[k] == b[k]);
+  return same;
+}
+
+inline int countEqualI32Neon(const int* a, const int* b, int w) noexcept {
+  uint32x4_t acc = vdupq_n_u32(0);
+  int k = 0;
+  for (; k + 4 <= w; k += 4) {
+    const uint32x4_t eq = vceqq_s32(vld1q_s32(a + k), vld1q_s32(b + k));
+    acc = vsubq_u32(acc, eq);
+  }
+  int same = (int)vaddvq_u32(acc);
+  for (; k < w; ++k) same += (a[k] == b[k]);
+  return same;
+}
+
+inline bool isAllGapI8Neon(const int8_t* row, int w) noexcept {
+  const int8x16_t vGap = vdupq_n_s8((int8_t)MSA_GAP);
+  int k = 0;
+  for (; k + 16 <= w; k += 16) {
+    if (vminvq_u8(vceqq_s8(vld1q_s8(row + k), vGap)) != 0xFFu) return false;
+  }
+  for (; k < w; ++k) if (row[k] != (int8_t)MSA_GAP) return false;
+  return true;
+}
+
+inline bool isAllGapI32Neon(const int* row, int w) noexcept {
+  const int32x4_t vGap = vdupq_n_s32(MSA_GAP);
+  int k = 0;
+  for (; k + 4 <= w; k += 4) {
+    if (vminvq_u32(vceqq_s32(vld1q_s32(row + k), vGap)) != 0xFFFFFFFFu) return false;
+  }
+  for (; k < w; ++k) if (row[k] != MSA_GAP) return false;
+  return true;
+}
+
+inline void invertBoolBytesNeon(char* dst, const char* src, int n) noexcept {
+  const uint8x16_t vZero = vdupq_n_u8(0);
+  const uint8x16_t vOne = vdupq_n_u8(1);
+  int k = 0;
+  for (; k + 16 <= n; k += 16) {
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(src + k));
+    vst1q_u8(reinterpret_cast<uint8_t*>(dst + k), vandq_u8(vceqq_u8(v, vZero), vOne));
+  }
+  for (; k < n; ++k) dst[k] = !src[k];
+}
+#endif
+
+inline bool hasUpperSlice(const char* p, const char* e) noexcept {
+  if (p < e && (unsigned)((unsigned char)*p - 'A') < 26u) return true;
+#if LF_RF3_X86_AVX512
+  if (e - p >= 64 && rf3HasAvx512Bw()) return hasUpperSliceAvx512(p, e);
+#endif
+#if LF_RF3_X86_AVX2
+  if (e - p >= 32 && rf3HasAvx2()) return hasUpperSliceAvx2(p, e);
+#endif
+#if LF_RF3_ARM_NEON
+  if (e - p >= 16) return hasUpperSliceNeon(p, e);
+#endif
+  for (; p < e; ++p) if ((unsigned)((unsigned char)*p - 'A') < 26u) return true;
+  return false;
+}
+
+inline void fillInt32Rf3(int* dst, size_t n, int val) noexcept {
+#if LF_RF3_X86_AVX512
+  if (n >= 16 && rf3HasAvx512Bw()) { fillInt32Rf3Avx512(dst, n, val); return; }
+#endif
+#if LF_RF3_X86_AVX2
+  if (n >= 8 && rf3HasAvx2()) { fillInt32Rf3Avx2(dst, n, val); return; }
+#endif
+#if LF_RF3_ARM_NEON
+  if (n >= 4) { fillInt32Rf3Neon(dst, n, val); return; }
+#endif
+  std::fill_n(dst, n, val);
+}
+
+inline void invertBoolBytes(char* dst, const char* src, int n,
+                            bool use512 =
+#if LF_RF3_X86_AVX512
+                                rf3HasAvx512Bw()
+#else
+                                false
+#endif
+                            , bool use256 =
+#if LF_RF3_X86_AVX2
+                                rf3HasAvx2()
+#else
+                                false
+#endif
+) noexcept {
+#if LF_RF3_X86_AVX512
+  if (n >= 64 && use512) { invertBoolBytesAvx512(dst, src, n); return; }
+#else
+  (void)use512;
+#endif
+#if LF_RF3_X86_AVX2
+  if (n >= 32 && use256) { invertBoolBytesAvx2(dst, src, n); return; }
+#else
+  (void)use256;
+#endif
+#if LF_RF3_ARM_NEON
+  if (n >= 16) { invertBoolBytesNeon(dst, src, n); return; }
+#endif
+  for (int k = 0; k < n; ++k) dst[k] = !src[k];
+}
 
 template <class MsaT, class InsT>
 inline bool parseRowInto(const char* s, const char* e, const std::array<int8_t, 256>& pLut,
-                         const std::array<int8_t, 256>& tLut, MsaT* mRow, InsT* iRow, int curW, int& outCol) {
-  if (s == e) { outCol = 0; return true; }
+                         const std::array<int8_t, 256>& tLut, MsaT* mRow, InsT* iRow, int curW, int& outCol,
+                         bool* outRowHasIns = nullptr, bool lazyIns = false) {
+  if (s == e) { outCol = 0; if (outRowHasIns) *outRowHasIns = false; return true; }
   while (e > s && (e[-1] == '\n' || e[-1] == '\r')) --e;
   const bool sameLut = (&pLut == &tLut);
-#if LF_RF3_X86_AVX2
-  const bool useAvx2Prot = sameLut && std::is_same_v<MsaT, int8_t> && std::is_same_v<InsT, uint8_t> &&
-                           (&pLut == &protLut()) && rf3HasAvx2();
+  if constexpr (std::is_same_v<MsaT, int8_t> && std::is_same_v<InsT, uint8_t>) {
+    if (sameLut && &pLut == &protLut()) {
+      bool hasIns = false;
+#if LF_RF3_X86_AVX512
+      if (rf3HasAvx512Bw() && e - s >= 32 && curW >= 32) {
+        const bool ok = parseProtRowAvx512(s, e, pLut, mRow, iRow, curW, outCol, hasIns, lazyIns);
+        if (outRowHasIns) *outRowHasIns = hasIns;
+        return ok;
+      }
 #endif
+#if LF_RF3_X86_AVX2
+      if (rf3HasAvx2() && e - s >= 32 && curW >= 32) {
+        const bool ok = parseProtRowAvx2(s, e, pLut, mRow, iRow, curW, outCol, hasIns, lazyIns);
+        if (outRowHasIns) *outRowHasIns = hasIns;
+        return ok;
+      }
+#endif
+#if LF_RF3_ARM_NEON
+      if (e - s >= 16 && curW >= 16) {
+        const bool ok = parseProtRowNeon(s, e, pLut, mRow, iRow, curW, outCol, hasIns, lazyIns);
+        if (outRowHasIns) *outRowHasIns = hasIns;
+        return ok;
+      }
+#endif
+    }
+  }
+  bool writeIns = !lazyIns;
+  bool hasIns = false;
   int col = 0, lower = 0;
   const char* p = s;
   while (p < e) {
     if (sameLut && lower == 0) {
-#if LF_RF3_X86_AVX2
-      if constexpr (std::is_same_v<MsaT, int8_t> && std::is_same_v<InsT, uint8_t>) {
-        if (useAvx2Prot && e - p >= 32 && curW - col >= 32) {
-          parseProtRunAvx2(p, e, mRow, iRow, col, curW);
-          if (p >= e) break;
-        }
-      }
-#endif
       // Fast 8-byte chunk path: valid aligned protein residues ('A'-'Z', '-') all have pLut[ch] >= 0.
       while (e - p >= 8 && curW - col >= 8) {
         const int8_t c0 = pLut[(unsigned char)p[0]];
@@ -207,13 +1003,14 @@ inline bool parseRowInto(const char* s, const char* e, const std::array<int8_t, 
         if constexpr (std::is_same_v<MsaT, int8_t> && std::is_same_v<InsT, uint8_t>) {
           mRow[col + 0] = c0; mRow[col + 1] = c1; mRow[col + 2] = c2; mRow[col + 3] = c3;
           mRow[col + 4] = c4; mRow[col + 5] = c5; mRow[col + 6] = c6; mRow[col + 7] = c7;
-          uint64_t zero = 0;
-          std::memcpy(iRow + col, &zero, 8);
+          if (writeIns) { uint64_t zero = 0; std::memcpy(iRow + col, &zero, 8); }
         } else {
           mRow[col + 0] = (MsaT)c0; mRow[col + 1] = (MsaT)c1; mRow[col + 2] = (MsaT)c2; mRow[col + 3] = (MsaT)c3;
           mRow[col + 4] = (MsaT)c4; mRow[col + 5] = (MsaT)c5; mRow[col + 6] = (MsaT)c6; mRow[col + 7] = (MsaT)c7;
-          iRow[col + 0] = 0; iRow[col + 1] = 0; iRow[col + 2] = 0; iRow[col + 3] = 0;
-          iRow[col + 4] = 0; iRow[col + 5] = 0; iRow[col + 6] = 0; iRow[col + 7] = 0;
+          if (writeIns) {
+            iRow[col + 0] = 0; iRow[col + 1] = 0; iRow[col + 2] = 0; iRow[col + 3] = 0;
+            iRow[col + 4] = 0; iRow[col + 5] = 0; iRow[col + 6] = 0; iRow[col + 7] = 0;
+          }
         }
         col += 8;
         p += 8;
@@ -223,17 +1020,27 @@ inline bool parseRowInto(const char* s, const char* e, const std::array<int8_t, 
     const unsigned char ch = (unsigned char)*p++;
     const int8_t pcode = pLut[ch];
     if (pcode >= 0) {
-      if (col >= curW) { outCol = col + 1; return false; }
+      if (col >= curW) { outCol = col + 1; if (outRowHasIns) *outRowHasIns = hasIns; return false; }
       mRow[col] = (MsaT)(sameLut ? pcode : tLut[ch]);
-      iRow[col] = (InsT)(lower < 255 ? lower : 255);
+      if (lower > 0) {
+        if (!writeIns) {
+          std::memset(iRow, 0, (size_t)col * sizeof(InsT));
+          writeIns = true;
+        }
+        hasIns = true;
+        iRow[col] = (InsT)(lower < 255 ? lower : 255);
+        lower = 0;
+      } else if (writeIns) {
+        iRow[col] = 0;
+      }
       ++col;
-      lower = 0;
     } else if ((unsigned)(ch - 'a') < 26u) {
       ++lower;
       while (p < e && (unsigned)((unsigned char)*p - 'a') < 26u) { ++lower; ++p; }
     }
   }
   outCol = col;
+  if (outRowHasIns) *outRowHasIns = hasIns;
   return true;
 }
 
@@ -260,76 +1067,317 @@ struct RecSlice {
 
 // Zero-copy line scanner matching chaiFasta's record boundaries (lines starting with '>')
 // and whitespace stripping (detail::isWsChar) without allocating per-record strings.
-inline void scanA3mRecords(std::string_view text, bool isPaired, size_t limit,
-                           std::vector<RecSlice>& out, bool& hadPaired) {
-  const char* data = text.data();
-  const size_t total = text.size();
-  size_t pos = 0;
-  while (pos < total) {
-    if (data[pos] == '>') break;
-    const void* nl = std::memchr(data + pos, '\n', total - pos);
-    if (!nl) return;
-    pos = (size_t)((const char*)nl - data) + 1;
+inline void scanA3mRange(const char* data, size_t rangeBegin, size_t rangeEnd, bool isPaired,
+                         size_t limit, std::vector<RecSlice>& out, bool& hadPaired,
+                         int64_t& totalRecs, bool tagFirstUnpaired = false,
+                         bool skipFirstUnpaired = false) {
+  size_t pos = rangeBegin;
+  if (rangeBegin == 0) {
+    while (pos < rangeEnd) {
+      if (data[pos] == '>') break;
+      const void* nl = std::memchr(data + pos, '\n', rangeEnd - pos);
+      if (!nl) { totalRecs = 0; return; }
+      pos = (size_t)((const char*)nl - data) + 1;
+    }
   }
   int64_t r = 0;
-  while (pos < total && out.size() < limit) {
-    const void* hnl = std::memchr(data + pos, '\n', total - pos);
-    const size_t seqBegin = hnl ? (size_t)((const char*)hnl - data) + 1 : total;
+  while (pos < rangeEnd && out.size() < limit) {
+    const void* hnl = std::memchr(data + pos, '\n', rangeEnd - pos);
+    const size_t seqBegin = hnl ? (size_t)((const char*)hnl - data) + 1 : rangeEnd;
     size_t scan = seqBegin;
-    while (scan < total && data[scan] != '>') {
-      const void* snl = std::memchr(data + scan, '\n', total - scan);
-      if (!snl) { scan = total; break; }
+    while (scan < rangeEnd && data[scan] != '>') {
+      const void* snl = std::memchr(data + scan, '\n', rangeEnd - scan);
+      if (!snl) { scan = rangeEnd; break; }
       scan = (size_t)((const char*)snl - data) + 1;
     }
     const size_t seqEnd = scan;
     if (isPaired) {
-      bool hasUpper = false;
-      for (size_t i = seqBegin; i < seqEnd; ++i) {
-        if ((unsigned)((unsigned char)data[i] - 'A') < 26u) { hasUpper = true; break; }
-      }
-      if (hasUpper) {
+      if (hasUpperSlice(data + seqBegin, data + seqEnd)) {
         hadPaired = true;
         out.push_back({seqBegin, seqEnd, (int32_t)r});
       }
-    } else if (!(hadPaired && r == 0)) {
+    } else if (!(skipFirstUnpaired && r == 0)) {
       bool nonEmpty = false;
       for (size_t i = seqBegin; i < seqEnd; ++i) {
         if (!detail::isWsChar((unsigned char)data[i])) { nonEmpty = true; break; }
       }
-      if (nonEmpty) out.push_back({seqBegin, seqEnd, -1});
+      if (nonEmpty) out.push_back({seqBegin, seqEnd, (tagFirstUnpaired && r == 0) ? -2 : -1});
     }
     ++r;
     pos = seqEnd;
+  }
+  totalRecs = r;
+}
+
+inline void scanA3mRecords(std::string_view text, bool isPaired, size_t limit,
+                           std::vector<RecSlice>& out, bool& hadPaired) {
+  int64_t totalRecs = 0;
+  scanA3mRange(text.data(), 0, text.size(), isPaired, limit, out, hadPaired, totalRecs,
+               /*tagFirstUnpaired=*/false, /*skipFirstUnpaired=*/(!isPaired && hadPaired));
+}
+
+struct EntityScanSpec {
+  std::string_view paired, unpaired, seq;
+  bool rna = false;
+};
+
+// Parallel zero-copy A3M scanner across all entities, splitting paired/unpaired and chunking
+// large single files at "\n>" boundaries when total tasks < available threads.
+inline void scanEntitiesParallel(const std::vector<EntityScanSpec>& specs,
+                                 std::vector<std::vector<RecSlice>>& entityKept) {
+  const size_t nEnt = specs.size();
+  entityKept.assign(nEnt, {});
+  if (nEnt == 0) return;
+
+  size_t totalBytes = 0;
+  for (const auto& sp : specs) totalBytes += sp.paired.size() + sp.unpaired.size();
+  if (totalBytes < (size_t)262144) {
+    for (size_t ei = 0; ei < nEnt; ++ei) {
+      bool hadPaired = false;
+      if (!specs[ei].paired.empty()) scanA3mRecords(specs[ei].paired, true, 10000, entityKept[ei], hadPaired);
+      if (!specs[ei].unpaired.empty() && entityKept[ei].size() < 10000)
+        scanA3mRecords(specs[ei].unpaired, false, 10000, entityKept[ei], hadPaired);
+    }
+    return;
+  }
+
+  struct ScanTask {
+    size_t entity = 0;
+    bool isPaired = false;
+    bool isFirstChunk = false;
+    const char* data = nullptr;
+    size_t begin = 0, end = 0;
+    size_t limit = 10000;
+    std::vector<RecSlice> slices;
+    bool hadPaired = false;
+    int64_t totalRecs = 0;
+  };
+
+  auto addTextTasks = [&](std::vector<ScanTask>& tasks, size_t ei, std::string_view text,
+                          bool isPaired, size_t maxChunks) {
+    if (text.empty()) return;
+    const char* data = text.data();
+    const size_t total = text.size();
+    const size_t lim = isPaired ? 10000 : 10001;
+    size_t nChunks = 1;
+    if (maxChunks > 1 && total >= (size_t)524288) {
+      // Only chunk when file size is reasonably close to 10k records (avoid scanning 500k records past cap).
+      size_t firstPos = 0;
+      while (firstPos < total && data[firstPos] != '>') {
+        const void* nl = std::memchr(data + firstPos, '\n', total - firstPos);
+        if (!nl) { firstPos = total; break; }
+        firstPos = (size_t)((const char*)nl - data) + 1;
+      }
+      size_t firstRecLen = 64;
+      if (firstPos < total) {
+        const void* hnl = std::memchr(data + firstPos, '\n', total - firstPos);
+        if (hnl) {
+          size_t s = (size_t)((const char*)hnl - data) + 1;
+          const void* snl = std::memchr(data + s, '\n', total - s);
+          if (snl) firstRecLen = (size_t)((const char*)snl - data) + 1 - firstPos;
+        }
+      }
+      if (total <= lim * (std::max<size_t>(firstRecLen, 16) + 64) * 3) {
+        nChunks = std::min(maxChunks, total / (size_t)262144);
+        if (nChunks < 1) nChunks = 1;
+      }
+    }
+    if (nChunks == 1) {
+      tasks.push_back({ei, isPaired, true, data, 0, total, lim, {}, false, 0});
+      return;
+    }
+    std::vector<size_t> cuts;
+    cuts.reserve(nChunks + 1);
+    cuts.push_back(0);
+    for (size_t c = 1; c < nChunks; ++c) {
+      size_t p = (total * c) / nChunks;
+      if (p <= cuts.back()) continue;
+      const void* nl = std::memchr(data + p, '\n', total - p);
+      if (!nl) break;
+      p = (size_t)((const char*)nl - data) + 1;
+      while (p < total && data[p] != '>') {
+        const void* nl2 = std::memchr(data + p, '\n', total - p);
+        if (!nl2) { p = total; break; }
+        p = (size_t)((const char*)nl2 - data) + 1;
+      }
+      if (p < total && p > cuts.back()) cuts.push_back(p);
+    }
+    cuts.push_back(total);
+    for (size_t c = 0; c + 1 < cuts.size(); ++c) {
+      tasks.push_back({ei, isPaired, c == 0, data, cuts[c], cuts[c + 1], lim, {}, false, 0});
+    }
+  };
+
+  const size_t maxT = detail::maxParallelThreads();
+  size_t nonEmptyInputs = 0;
+  for (const auto& sp : specs) {
+    if (!sp.paired.empty()) ++nonEmptyInputs;
+    if (!sp.unpaired.empty()) ++nonEmptyInputs;
+  }
+  const size_t chunksPerInput = (nonEmptyInputs > 0 && nonEmptyInputs < maxT)
+      ? std::min<size_t>(maxT, (maxT + nonEmptyInputs - 1) / nonEmptyInputs) : 1;
+
+  std::vector<ScanTask> tasks;
+  tasks.reserve(nonEmptyInputs * chunksPerInput);
+  for (size_t ei = 0; ei < nEnt; ++ei) {
+    addTextTasks(tasks, ei, specs[ei].paired, true, chunksPerInput);
+    addTextTasks(tasks, ei, specs[ei].unpaired, false, chunksPerInput);
+  }
+  if (tasks.size() >= 2) {
+    std::atomic<size_t> nextTask{0};
+    const size_t nWorkers = std::min(tasks.size(), maxT);
+    detail::parallelFor(nWorkers, 1, [&](size_t, size_t, size_t) {
+      for (;;) {
+        const size_t ti = nextTask.fetch_add(1, std::memory_order_relaxed);
+        if (ti >= tasks.size()) break;
+        auto& tk = tasks[ti];
+        scanA3mRange(tk.data, tk.begin, tk.end, tk.isPaired, tk.limit, tk.slices,
+                     tk.hadPaired, tk.totalRecs, /*tagFirstUnpaired=*/(!tk.isPaired && tk.isFirstChunk),
+                     /*skipFirstUnpaired=*/false);
+      }
+    });
+  } else if (tasks.size() == 1) {
+    auto& tk = tasks[0];
+    scanA3mRange(tk.data, tk.begin, tk.end, tk.isPaired, tk.limit, tk.slices,
+                 tk.hadPaired, tk.totalRecs, /*tagFirstUnpaired=*/(!tk.isPaired && tk.isFirstChunk),
+                 /*skipFirstUnpaired=*/false);
+  }
+
+  // Assemble exact per-entity kept slices in deterministic order.
+  std::vector<int64_t> pairedOffset(nEnt, 0);
+  std::vector<uint8_t> entHadPaired(nEnt, 0);
+  for (const auto& tk : tasks) {
+    if (!tk.isPaired) continue;
+    auto& dst = entityKept[tk.entity];
+    const int64_t off = pairedOffset[tk.entity];
+    pairedOffset[tk.entity] += tk.totalRecs;
+    if (tk.hadPaired) entHadPaired[tk.entity] = 1;
+    if (dst.size() >= 10000 || tk.slices.empty()) continue;
+    const size_t take = std::min(tk.slices.size(), 10000 - dst.size());
+    const size_t oldSz = dst.size();
+    dst.resize(oldSz + take);
+    for (size_t i = 0; i < take; ++i) {
+      RecSlice rs = tk.slices[i];
+      rs.pairedIdx = (int32_t)(off + (int64_t)rs.pairedIdx);
+      dst[oldSz + i] = rs;
+    }
+  }
+  for (const auto& tk : tasks) {
+    if (tk.isPaired) continue;
+    auto& dst = entityKept[tk.entity];
+    if (dst.size() >= 10000 || tk.slices.empty()) continue;
+    const bool skip0 = (entHadPaired[tk.entity] != 0);
+    size_t start = 0;
+    if (skip0 && tk.slices[0].pairedIdx == -2) start = 1;
+    if (start >= tk.slices.size()) continue;
+    const size_t take = std::min(tk.slices.size() - start, 10000 - dst.size());
+    const size_t oldSz = dst.size();
+    dst.resize(oldSz + take);
+    for (size_t i = 0; i < take; ++i) {
+      RecSlice rs = tk.slices[start + i];
+      rs.pairedIdx = -1;
+      dst[oldSz + i] = rs;
+    }
   }
 }
 
 struct CompactMsa {
   int rows = 0, width = 0;
-  std::unique_ptr<int8_t[]> msa; // rows x width (uninitialized alloc; fully populated on parse)
-  std::unique_ptr<uint8_t[]> ins;// rows x width (uninitialized alloc; fully populated on parse)
-  std::vector<uint32_t> taxKey;  // 0 = "", 1 = "query", else 900000 + pairedIdx
-  bool sixDigitFast = true;      // true iff every taxKey >= 2 is in [900000, 999999]
-  bool msaInRange = true;        // true iff every entry in msa is in [0, RESTYPES)
+  std::unique_ptr<int8_t[]> msa;     // rows x width (uninitialized alloc; fully populated on parse)
+  std::unique_ptr<uint8_t[]> ins;    // rows x width (lazy when rowHasIns[r]==0 & parsed with lazyIns=true)
+  std::unique_ptr<uint8_t[]> rowHasIns; // rows (1 iff row has >=1 insertion; nullptr => treat all as 1)
+  std::vector<uint32_t> taxKey;      // 0 = "", 1 = "query", else 900000 + pairedIdx
+  bool sixDigitFast = true;          // true iff every taxKey >= 2 is in [900000, 999999]
+  bool msaInRange = true;            // true iff every entry in msa is in [0, RESTYPES)
+  bool anyIns = true;                // true iff any row may have non-zero insertions
 };
 
-inline CompactMsa parseCompactEntityFromKept(std::string_view paired, std::string_view unpaired,
-                                             std::string_view sequence, bool rna,
-                                             const std::vector<RecSlice>& kept) {
+inline void finishCompactEntitySequential(CompactMsa& m, std::string_view paired, std::string_view unpaired,
+                                          std::string_view sequence, bool rna,
+                                          const std::vector<RecSlice>& kept, int curW, bool lazyIns) {
   const auto& pLut = protLut();
   const auto& tLut = rna ? rnaLut() : pLut;
-
   const bool useFallback = kept.empty();
-  const int rows = useFallback ? 1 : (int)kept.size();
-
+  const int rows = m.rows;
   auto slicePtrs = [&](int r) -> std::pair<const char*, const char*> {
     if (useFallback) return {sequence.data(), sequence.data() + sequence.size()};
     const RecSlice& rs = kept[(size_t)r];
     const char* base = rs.pairedIdx >= 0 ? paired.data() : unpaired.data();
     return {base + rs.begin, base + rs.end};
   };
+  bool anyIns = false;
+  for (int r = 0; r < rows; ++r) {
+    auto [sr, er] = slicePtrs(r);
+    int col = 0;
+    bool rIns = false;
+    int8_t* mRow = curW > 0 ? (m.msa.get() + (size_t)r * (size_t)curW) : nullptr;
+    uint8_t* iRow = curW > 0 ? (m.ins.get() + (size_t)r * (size_t)curW) : nullptr;
+    if (!parseRowInto(sr, er, pLut, tLut, mRow, iRow, curW, col, &rIns, lazyIns)) {
+      int maxW = col;
+      for (int rr = r; rr < rows; ++rr) {
+        auto [sx, ex] = slicePtrs(rr);
+        const int w = measureWidth(sx, ex, pLut);
+        if (w > maxW) maxW = w;
+      }
+      const size_t newTotal = (size_t)rows * (size_t)maxW;
+      std::unique_ptr<int8_t[]> newMsa(new int8_t[newTotal]);
+      std::unique_ptr<uint8_t[]> newIns(new uint8_t[newTotal]);
+      for (int rr = 0; rr < r; ++rr) {
+        const bool copyIns = !lazyIns || m.rowHasIns[(size_t)rr] != 0;
+        if (curW > 0) {
+          std::memcpy(newMsa.get() + (size_t)rr * (size_t)maxW,
+                      m.msa.get() + (size_t)rr * (size_t)curW, (size_t)curW);
+          if (copyIns) {
+            std::memcpy(newIns.get() + (size_t)rr * (size_t)maxW,
+                        m.ins.get() + (size_t)rr * (size_t)curW, (size_t)curW);
+          }
+        }
+        // (rows of no width too: a first record without a residue leaves them wholly unwritten)
+        std::memset(newMsa.get() + (size_t)rr * (size_t)maxW + curW, MSA_GAP, (size_t)(maxW - curW));
+        if (copyIns) {
+          std::memset(newIns.get() + (size_t)rr * (size_t)maxW + curW, 0, (size_t)(maxW - curW));
+        }
+      }
+      m.msa = std::move(newMsa);
+      m.ins = std::move(newIns);
+      curW = maxW;
+      for (int rr = r; rr < rows; ++rr) {
+        auto [sx, ex] = slicePtrs(rr);
+        int c2 = 0;
+        bool rIns2 = false;
+        int8_t* mr = m.msa.get() + (size_t)rr * (size_t)curW;
+        uint8_t* ir = m.ins.get() + (size_t)rr * (size_t)curW;
+        parseRowInto(sx, ex, pLut, tLut, mr, ir, curW, c2, &rIns2, lazyIns);
+        m.rowHasIns[(size_t)rr] = rIns2 ? 1 : 0;
+        if (rIns2) anyIns = true;
+        if (c2 < curW) {
+          std::memset(mr + c2, MSA_GAP, (size_t)(curW - c2));
+          if (!lazyIns || rIns2) std::memset(ir + c2, 0, (size_t)(curW - c2));
+        }
+      }
+      break;
+    }
+    m.rowHasIns[(size_t)r] = rIns ? 1 : 0;
+    if (rIns) anyIns = true;
+    if (col < curW) {
+      std::memset(mRow + col, MSA_GAP, (size_t)(curW - col));
+      if (!lazyIns || rIns) std::memset(iRow + col, 0, (size_t)(curW - col));
+    }
+  }
+  m.width = curW;
+  m.anyIns = anyIns;
+}
 
-  CompactMsa m;
+inline void initCompactEntityMeta(CompactMsa& m, std::string_view paired, std::string_view unpaired,
+                                  std::string_view sequence, bool rna,
+                                  const std::vector<RecSlice>& kept, int& curW) {
+  const auto& pLut = protLut();
+  const auto& tLut = rna ? rnaLut() : pLut;
+  const bool useFallback = kept.empty();
+  const int rows = useFallback ? 1 : (int)kept.size();
+
   m.rows = rows;
+  m.anyIns = false;
   m.msaInRange = !rna;
   if (rna) {
     bool ok = true;
@@ -347,90 +1395,164 @@ inline CompactMsa parseCompactEntityFromKept(std::string_view paired, std::strin
       if (pidx > 99999) m.sixDigitFast = false;
     }
   }
+  m.rowHasIns.reset(new uint8_t[(size_t)rows]);
 
-  auto [s0, e0] = slicePtrs(0);
-  int curW = measureWidth(s0, e0, pLut);
+  const char* s0 = useFallback ? sequence.data()
+                               : ((kept[0].pairedIdx >= 0 ? paired.data() : unpaired.data()) + kept[0].begin);
+  const char* e0 = useFallback ? (sequence.data() + sequence.size())
+                               : ((kept[0].pairedIdx >= 0 ? paired.data() : unpaired.data()) + kept[0].end);
+  curW = measureWidth(s0, e0, pLut);
   if (curW > 0) {
     const size_t total = (size_t)rows * (size_t)curW;
     m.msa.reset(new int8_t[total]);
     m.ins.reset(new uint8_t[total]);
   }
+}
+
+inline CompactMsa parseCompactEntityFromKept(std::string_view paired, std::string_view unpaired,
+                                             std::string_view sequence, bool rna,
+                                             const std::vector<RecSlice>& kept, bool lazyIns = false) {
+  const auto& pLut = protLut();
+  const auto& tLut = rna ? rnaLut() : pLut;
+  CompactMsa m;
+  int curW = 0;
+  initCompactEntityMeta(m, paired, unpaired, sequence, rna, kept, curW);
+  const int rows = m.rows;
+  const bool useFallback = kept.empty();
 
   // Speculative parallel decode for large uniform-width alignments; falls back to sequential widening on overflow.
   if (curW > 0 && rows >= 256 && (size_t)rows * (size_t)curW >= (size_t)131072) {
     std::atomic<bool> overflow{false};
+    std::atomic<bool> anyInsAtomic{false};
     detail::parallelFor((size_t)rows, 128, [&](size_t lo, size_t hi, size_t) {
+      bool localIns = false;
       for (size_t ru = lo; ru < hi; ++ru) {
         if (overflow.load(std::memory_order_relaxed)) return;
-        auto [sr, er] = slicePtrs((int)ru);
+        const char* sr = useFallback ? sequence.data()
+                                     : ((kept[ru].pairedIdx >= 0 ? paired.data() : unpaired.data()) + kept[ru].begin);
+        const char* er = useFallback ? (sequence.data() + sequence.size())
+                                     : ((kept[ru].pairedIdx >= 0 ? paired.data() : unpaired.data()) + kept[ru].end);
         int col = 0;
+        bool rIns = false;
         int8_t* mRow = m.msa.get() + ru * (size_t)curW;
         uint8_t* iRow = m.ins.get() + ru * (size_t)curW;
-        if (!parseRowInto(sr, er, pLut, tLut, mRow, iRow, curW, col)) {
+        if (!parseRowInto(sr, er, pLut, tLut, mRow, iRow, curW, col, &rIns, lazyIns)) {
           overflow.store(true, std::memory_order_relaxed);
           return;
         }
+        m.rowHasIns[ru] = rIns ? 1 : 0;
+        if (rIns) localIns = true;
         if (col < curW) {
           std::memset(mRow + col, MSA_GAP, (size_t)(curW - col));
-          std::memset(iRow + col, 0, (size_t)(curW - col));
+          if (!lazyIns || rIns) std::memset(iRow + col, 0, (size_t)(curW - col));
         }
       }
+      if (localIns) anyInsAtomic.store(true, std::memory_order_relaxed);
     });
     if (!overflow.load(std::memory_order_relaxed)) {
       m.width = curW;
+      m.anyIns = anyInsAtomic.load(std::memory_order_relaxed);
       return m;
     }
   }
 
-  for (int r = 0; r < rows; ++r) {
-    auto [sr, er] = slicePtrs(r);
-    int col = 0;
-    int8_t* mRow = curW > 0 ? (m.msa.get() + (size_t)r * (size_t)curW) : nullptr;
-    uint8_t* iRow = curW > 0 ? (m.ins.get() + (size_t)r * (size_t)curW) : nullptr;
-    if (!parseRowInto(sr, er, pLut, tLut, mRow, iRow, curW, col)) {
-      int maxW = col;
-      for (int rr = r; rr < rows; ++rr) {
-        auto [sx, ex] = slicePtrs(rr);
-        const int w = measureWidth(sx, ex, pLut);
-        if (w > maxW) maxW = w;
-      }
-      const size_t newTotal = (size_t)rows * (size_t)maxW;
-      std::unique_ptr<int8_t[]> newMsa(new int8_t[newTotal]);
-      std::unique_ptr<uint8_t[]> newIns(new uint8_t[newTotal]);
-      for (int rr = 0; rr < r; ++rr) {
-        if (curW > 0) {
-          std::memcpy(newMsa.get() + (size_t)rr * (size_t)maxW,
-                      m.msa.get() + (size_t)rr * (size_t)curW, (size_t)curW);
-          std::memcpy(newIns.get() + (size_t)rr * (size_t)maxW,
-                      m.ins.get() + (size_t)rr * (size_t)curW, (size_t)curW);
-        }
-        // (rows of no width too: a first record without a residue leaves them wholly unwritten)
-        std::memset(newMsa.get() + (size_t)rr * (size_t)maxW + curW, MSA_GAP, (size_t)(maxW - curW));
-        std::memset(newIns.get() + (size_t)rr * (size_t)maxW + curW, 0, (size_t)(maxW - curW));
-      }
-      m.msa = std::move(newMsa);
-      m.ins = std::move(newIns);
-      curW = maxW;
-      for (int rr = r; rr < rows; ++rr) {
-        auto [sx, ex] = slicePtrs(rr);
-        int c2 = 0;
-        int8_t* mr = m.msa.get() + (size_t)rr * (size_t)curW;
-        uint8_t* ir = m.ins.get() + (size_t)rr * (size_t)curW;
-        parseRowInto(sx, ex, pLut, tLut, mr, ir, curW, c2);
-        if (c2 < curW) {
-          std::memset(mr + c2, MSA_GAP, (size_t)(curW - c2));
-          std::memset(ir + c2, 0, (size_t)(curW - c2));
-        }
-      }
-      break;
-    }
-    if (col < curW) {
-      std::memset(mRow + col, MSA_GAP, (size_t)(curW - col));
-      std::memset(iRow + col, 0, (size_t)(curW - col));
+  finishCompactEntitySequential(m, paired, unpaired, sequence, rna, kept, curW, lazyIns);
+  return m;
+}
+
+// Flattened multi-entity speculative parallel decode (1 barrier across all entities instead of nEnt barriers).
+inline void parseCompactEntitiesParallel(const std::vector<EntityScanSpec>& specs,
+                                         std::vector<std::vector<RecSlice>>& entityKept,
+                                         std::vector<CompactMsa>& entities, bool lazyIns) {
+  const size_t nEnt = specs.size();
+  entities.resize(nEnt);
+  if (nEnt == 1) {
+    entities[0] = parseCompactEntityFromKept(specs[0].paired, specs[0].unpaired, specs[0].seq,
+                                             specs[0].rna, entityKept[0], lazyIns);
+    std::vector<RecSlice>{}.swap(entityKept[0]);
+    return;
+  }
+
+  std::vector<int> curW(nEnt, 0);
+  size_t totalCells = 0;
+  struct RowBlock { size_t ei, lo, hi; };
+  std::vector<RowBlock> blocks;
+  for (size_t ei = 0; ei < nEnt; ++ei) {
+    initCompactEntityMeta(entities[ei], specs[ei].paired, specs[ei].unpaired, specs[ei].seq,
+                          specs[ei].rna, entityKept[ei], curW[ei]);
+    if (curW[ei] > 0) {
+      totalCells += (size_t)entities[ei].rows * (size_t)curW[ei];
+      for (size_t r = 0; r < (size_t)entities[ei].rows; r += 256)
+        blocks.push_back({ei, r, std::min<size_t>((size_t)entities[ei].rows, r + 256)});
     }
   }
-  m.width = curW;
-  return m;
+
+  if (blocks.size() >= 2 && totalCells >= (size_t)131072) {
+    const auto& pLut = protLut();
+    const auto& rLut = rnaLut();
+    std::vector<std::atomic<uint8_t>> overflow(nEnt);
+    std::vector<std::atomic<uint8_t>> anyIns(nEnt);
+    for (size_t ei = 0; ei < nEnt; ++ei) {
+      overflow[ei].store(0, std::memory_order_relaxed);
+      anyIns[ei].store(0, std::memory_order_relaxed);
+    }
+    std::atomic<size_t> nextBlock{0};
+    const size_t nWorkers = std::min(blocks.size(), detail::maxParallelThreads());
+    detail::parallelFor(nWorkers, 1, [&](size_t, size_t, size_t) {
+      for (;;) {
+        const size_t bi = nextBlock.fetch_add(1, std::memory_order_relaxed);
+        if (bi >= blocks.size()) break;
+        const size_t ei = blocks[bi].ei;
+        if (overflow[ei].load(std::memory_order_relaxed)) continue;
+        CompactMsa& m = entities[ei];
+        const auto& sp = specs[ei];
+        const auto& kept = entityKept[ei];
+        const bool useFallback = kept.empty();
+        const int w = curW[ei];
+        const auto& tLut = sp.rna ? rLut : pLut;
+        bool localIns = false;
+        for (size_t ru = blocks[bi].lo; ru < blocks[bi].hi; ++ru) {
+          if (overflow[ei].load(std::memory_order_relaxed)) break;
+          const char* sr = useFallback ? sp.seq.data()
+                                       : ((kept[ru].pairedIdx >= 0 ? sp.paired.data() : sp.unpaired.data()) + kept[ru].begin);
+          const char* er = useFallback ? (sp.seq.data() + sp.seq.size())
+                                       : ((kept[ru].pairedIdx >= 0 ? sp.paired.data() : sp.unpaired.data()) + kept[ru].end);
+          int col = 0;
+          bool rIns = false;
+          int8_t* mRow = m.msa.get() + ru * (size_t)w;
+          uint8_t* iRow = m.ins.get() + ru * (size_t)w;
+          if (!parseRowInto(sr, er, pLut, tLut, mRow, iRow, w, col, &rIns, lazyIns)) {
+            overflow[ei].store(1, std::memory_order_relaxed);
+            break;
+          }
+          m.rowHasIns[ru] = rIns ? 1 : 0;
+          if (rIns) localIns = true;
+          if (col < w) {
+            std::memset(mRow + col, MSA_GAP, (size_t)(w - col));
+            if (!lazyIns || rIns) std::memset(iRow + col, 0, (size_t)(w - col));
+          }
+        }
+        if (localIns) anyIns[ei].store(1, std::memory_order_relaxed);
+      }
+    });
+    for (size_t ei = 0; ei < nEnt; ++ei) {
+      if (curW[ei] > 0 && !overflow[ei].load(std::memory_order_relaxed)) {
+        entities[ei].width = curW[ei];
+        entities[ei].anyIns = anyIns[ei].load(std::memory_order_relaxed) != 0;
+      } else {
+        finishCompactEntitySequential(entities[ei], specs[ei].paired, specs[ei].unpaired,
+                                      specs[ei].seq, specs[ei].rna, entityKept[ei], curW[ei], lazyIns);
+      }
+      std::vector<RecSlice>{}.swap(entityKept[ei]);
+    }
+    return;
+  }
+
+  for (size_t ei = 0; ei < nEnt; ++ei) {
+    finishCompactEntitySequential(entities[ei], specs[ei].paired, specs[ei].unpaired,
+                                  specs[ei].seq, specs[ei].rna, entityKept[ei], curW[ei], lazyIns);
+    std::vector<RecSlice>{}.swap(entityKept[ei]);
+  }
 }
 
 inline CompactMsa parseCompactEntity(std::string_view paired, std::string_view unpaired,
@@ -440,7 +1562,7 @@ inline CompactMsa parseCompactEntity(std::string_view paired, std::string_view u
   bool hadPaired = false;
   if (!paired.empty()) scanA3mRecords(paired, true, 10000, kept, hadPaired);
   if (!unpaired.empty() && kept.size() < 10000) scanA3mRecords(unpaired, false, 10000, kept, hadPaired);
-  return parseCompactEntityFromKept(paired, unpaired, sequence, rna, kept);
+  return parseCompactEntityFromKept(paired, unpaired, sequence, rna, kept, /*lazyIns=*/false);
 }
 
 template <class SimFn>
@@ -514,7 +1636,31 @@ inline void buildMatchedPairs(int rowsA, const std::vector<int32_t>& rankA, int3
   emitSide(ib2, qRankB, offB, rowsByB);
 }
 
+inline uint64_t hashSv64(std::string_view sv) noexcept {
+  const char* p = sv.data();
+  size_t n = sv.size();
+  uint64_t h = 0xcbf29ce484222325ULL ^ ((uint64_t)n * 0x9e3779b97f4a7c15ULL);
+  while (n >= 8) {
+    uint64_t w;
+    std::memcpy(&w, p, 8);
+    h = (h ^ w) * 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 31;
+    p += 8;
+    n -= 8;
+  }
+  if (n > 0) {
+    uint64_t w = 0;
+    std::memcpy(&w, p, n);
+    h = (h ^ w) * 0x94d049bb133111ebULL;
+  }
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  return h;
+}
+
 // Compute shared tax ranks (0..S-1 in strictly ascending string order) for two string_view tax arrays.
+// Uses a flat open-addressed hash table (zero per-entry heap allocations).
 inline void computeSharedStringRanks(const std::vector<std::string_view>& taxA,
                                      const std::vector<std::string_view>& taxB,
                                      std::vector<int32_t>& rankA, std::vector<int32_t>& rankB,
@@ -526,18 +1672,38 @@ inline void computeSharedStringRanks(const std::vector<std::string_view>& taxA,
   rankB.assign((size_t)rowsB, -1);
   countA.clear(); countB.clear();
   qRankA = -1; qRankB = -1;
+  if (rowsA == 0 || rowsB == 0) return;
 
-  std::unordered_map<std::string_view, int32_t> idB;
-  idB.reserve((size_t)rowsB);
+  size_t cap = 16;
+  const size_t minCap = std::max<size_t>(16, (size_t)rowsB * 2);
+  while (cap < minCap) cap <<= 1;
+  const size_t mask = cap - 1;
+  struct Slot { uint64_t hash; int32_t id; };
+  std::vector<Slot> table(cap, {0, -1});
+
   std::vector<int32_t> rawB((size_t)rowsB, -1);
   std::vector<std::string_view> uniqB;
   uniqB.reserve((size_t)rowsB);
   for (int r = 0; r < rowsB; ++r) {
     const std::string_view t = taxB[(size_t)r];
     if (t.empty()) continue;
-    auto [it, ins] = idB.emplace(t, (int32_t)uniqB.size());
-    if (ins) uniqB.push_back(t);
-    rawB[(size_t)r] = it->second;
+    const uint64_t h = hashSv64(t);
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+      const int32_t id = table[idx].id;
+      if (id < 0) {
+        const int32_t nid = (int32_t)uniqB.size();
+        table[idx] = {h, nid};
+        uniqB.push_back(t);
+        rawB[(size_t)r] = nid;
+        break;
+      }
+      if (table[idx].hash == h && uniqB[(size_t)id] == t) {
+        rawB[(size_t)r] = id;
+        break;
+      }
+      idx = (idx + 1) & mask;
+    }
   }
   if (uniqB.empty()) return;
 
@@ -546,10 +1712,17 @@ inline void computeSharedStringRanks(const std::vector<std::string_view>& taxA,
   for (int r = 0; r < rowsA; ++r) {
     const std::string_view t = taxA[(size_t)r];
     if (t.empty()) continue;
-    auto it = idB.find(t);
-    if (it != idB.end()) {
-      rawA[(size_t)r] = it->second;
-      isShared[(size_t)it->second] = 1;
+    const uint64_t h = hashSv64(t);
+    size_t idx = (size_t)h & mask;
+    for (;;) {
+      const int32_t id = table[idx].id;
+      if (id < 0) break;
+      if (table[idx].hash == h && uniqB[(size_t)id] == t) {
+        rawA[(size_t)r] = id;
+        isShared[(size_t)id] = 1;
+        break;
+      }
+      idx = (idx + 1) & mask;
     }
   }
 
@@ -657,6 +1830,27 @@ inline bool computeSharedCompactRanks(const std::vector<uint32_t>& taxA,
 
 template <class T>
 inline int countEqualRow(const T* a, const T* b, int w) {
+  if constexpr (std::is_same_v<T, int8_t>) {
+#if LF_RF3_X86_AVX512
+    if (w >= 64 && rf3HasAvx512BwPopcnt()) return countEqualI8Avx512(a, b, w);
+#endif
+#if LF_RF3_X86_AVX2
+    if (w >= 32 && lf::detail::hasAvx2Popcnt()) return countEqualI8Avx2(a, b, w);
+#endif
+#if LF_RF3_ARM_NEON
+    if (w >= 16) return countEqualI8Neon(a, b, w);
+#endif
+  } else if constexpr (std::is_same_v<T, int>) {
+#if LF_RF3_X86_AVX512
+    if (w >= 16 && rf3HasAvx512BwPopcnt()) return countEqualI32Avx512(a, b, w);
+#endif
+#if LF_RF3_X86_AVX2
+    if (w >= 8 && rf3HasAvx2()) return countEqualI32Avx2(a, b, w);
+#endif
+#if LF_RF3_ARM_NEON
+    if (w >= 4) return countEqualI32Neon(a, b, w);
+#endif
+  }
   int same = 0;
   for (int k = 0; k < w; ++k) same += (a[k] == b[k]);
   return same;
@@ -664,6 +1858,27 @@ inline int countEqualRow(const T* a, const T* b, int w) {
 
 template <class T>
 inline bool isAllGapRow(const T* row, int w) {
+  if constexpr (std::is_same_v<T, int8_t>) {
+#if LF_RF3_X86_AVX512
+    if (w >= 64 && rf3HasAvx512Bw()) return isAllGapI8Avx512(row, w);
+#endif
+#if LF_RF3_X86_AVX2
+    if (w >= 32 && rf3HasAvx2()) return isAllGapI8Avx2(row, w);
+#endif
+#if LF_RF3_ARM_NEON
+    if (w >= 16) return isAllGapI8Neon(row, w);
+#endif
+  } else if constexpr (std::is_same_v<T, int>) {
+#if LF_RF3_X86_AVX512
+    if (w >= 16 && rf3HasAvx512Bw()) return isAllGapI32Avx512(row, w);
+#endif
+#if LF_RF3_X86_AVX2
+    if (w >= 8 && rf3HasAvx2()) return isAllGapI32Avx2(row, w);
+#endif
+#if LF_RF3_ARM_NEON
+    if (w >= 4) return isAllGapI32Neon(row, w);
+#endif
+  }
   for (int k = 0; k < w; ++k) if (row[k] != (T)MSA_GAP) return false;
   return true;
 }
@@ -889,12 +2104,12 @@ inline JoinIndexResult joinEntitiesByIndex(const std::vector<MsaVec>& entities, 
     (st.anyPaired[(size_t)r] ? res.pairedRows : unpairedRows).push_back(r);
   }
   res.keep.resize(E);
-  size_t depth = 0;
-  for (size_t e = 0; e < E; ++e) {
+  auto filterEntity = [&](size_t e) {
     const auto& ent = entities[e];
     const auto& col = st.cols[e];
     std::vector<uint8_t> gapCache((size_t)ent.rows, 2);  // 2 = unknown, 1 = all gap, 0 = non-gap
-    res.keep[e].reserve(unpairedRows.size());
+    auto& dst = res.keep[e];
+    dst.reserve(unpairedRows.size());
     for (int32_t r : unpairedRows) {
       const int32_t sr = col[(size_t)r];
       if (sr < 0) continue;
@@ -903,13 +2118,31 @@ inline JoinIndexResult joinEntitiesByIndex(const std::vector<MsaVec>& entities, 
         g = isAllGapRow(msaDataPtr(ent) + (size_t)sr * (size_t)ent.width, ent.width) ? 1 : 0;
         gapCache[(size_t)sr] = g;
       }
-      if (!g) res.keep[e].push_back(r);
+      if (!g) dst.push_back(r);
     }
-    depth = std::max(depth, res.keep[e].size());
+  };
+  if (E >= 2 && unpairedRows.size() >= 1024) {
+    detail::parallelFor(E, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t e = lo; e < hi; ++e) filterEntity(e);
+    });
+  } else {
+    for (size_t e = 0; e < E; ++e) filterEntity(e);
   }
+  size_t depth = 0;
+  for (size_t e = 0; e < E; ++e) depth = std::max(depth, res.keep[e].size());
   res.depth = depth;
   res.cols.swap(st.cols);
   return res;
+}
+
+inline std::string uintToStr(uint32_t v) {
+  char buf[16];
+  char* p = buf + sizeof(buf);
+  do {
+    *--p = (char)('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u);
+  return std::string(p, (size_t)((buf + sizeof(buf)) - p));
 }
 
 }  // namespace rf3_detail
@@ -1081,6 +2314,18 @@ inline std::vector<Rf3Msa> rf3JoinByTaxId(const std::vector<Rf3Msa>& msas) {
   const int outRows = (int)(nPaired + plan.depth);
   std::vector<Rf3Msa> result;
   result.reserve(msas.size());
+  const bool use512Inv =
+#if LF_RF3_X86_AVX512
+      rf3_detail::rf3HasAvx512Bw();
+#else
+      false;
+#endif
+  const bool use256Inv =
+#if LF_RF3_X86_AVX2
+      rf3_detail::rf3HasAvx2();
+#else
+      false;
+#endif
   for (size_t e = 0; e < msas.size(); ++e) {
     const Rf3Msa& src = msas[e];
     const auto& col = plan.cols[e];
@@ -1101,9 +2346,7 @@ inline std::vector<Rf3Msa> rf3JoinByTaxId(const std::vector<Rf3Msa>& msas) {
         std::memcpy(m.msa.data() + d, src.msa.data() + s, (size_t)m.width * sizeof(int));
         std::memcpy(m.ins.data() + d, src.ins.data() + s, (size_t)m.width * sizeof(int));
         std::memcpy(m.padded.data() + d, src.padded.data() + s, (size_t)m.width);
-        const char* pSrc = src.padded.data() + s;
-        char* ipDst = m.isPaired.data() + d;
-        for (int k = 0; k < m.width; ++k) ipDst[k] = !pSrc[k];
+        rf3_detail::invertBoolBytes(m.isPaired.data() + d, src.padded.data() + s, m.width, use512Inv, use256Inv);
       } else {
         std::fill(m.msa.data() + d, m.msa.data() + d + m.width, MSA_GAP);
         std::memset(m.ins.data() + d, 0, (size_t)m.width * sizeof(int));
@@ -1157,9 +2400,7 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   std::vector<EntKey> keys;
   std::vector<rf3_detail::CompactMsa> entities;
   std::vector<std::pair<int, int>> chainEntity;       // fold chain -> entity (ascending c)
-  struct EntitySpec { std::string_view paired, unpaired, seq; bool rna; };
-  std::vector<EntitySpec> entitySpecs;
-  size_t totalSpecBytes = 0;
+  std::vector<rf3_detail::EntityScanSpec> entitySpecs;
   static const std::string_view kProtein("protein"), kRna("rna"), kEmpty;
   bool allSixDigit = true;
   for (size_t c = 0; c < sequences.size(); ++c) {
@@ -1179,35 +2420,18 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
     if (eIdx < 0) {
       keys.push_back(key);
       entitySpecs.push_back({pp, up, sequences[c], kind == kRna});
-      totalSpecBytes += pp.size() + up.size();
       eIdx = (int)entitySpecs.size() - 1;
     }
     chainEntity.push_back({(int)c, eIdx});
   }
   if (entitySpecs.empty()) return false;
   const size_t nEnt = entitySpecs.size();
-  entities.reserve(nEnt);
   {
-    std::vector<std::vector<rf3_detail::RecSlice>> entityKept(nEnt);
-    auto scanOneEntity = [&](size_t ei) {
-      auto& kept = entityKept[ei];
-      bool hadPaired = false;
-      const auto& sp = entitySpecs[ei];
-      if (!sp.paired.empty()) rf3_detail::scanA3mRecords(sp.paired, true, 10000, kept, hadPaired);
-      if (!sp.unpaired.empty() && kept.size() < 10000) rf3_detail::scanA3mRecords(sp.unpaired, false, 10000, kept, hadPaired);
-    };
-    if (nEnt >= 2 && totalSpecBytes >= (size_t)262144) {
-      detail::parallelFor(nEnt, 1, [&](size_t lo, size_t hi, size_t) {
-        for (size_t ei = lo; ei < hi; ++ei) scanOneEntity(ei);
-      });
-    } else {
-      for (size_t ei = 0; ei < nEnt; ++ei) scanOneEntity(ei);
-    }
+    std::vector<std::vector<rf3_detail::RecSlice>> entityKept;
+    rf3_detail::scanEntitiesParallel(entitySpecs, entityKept);
+    rf3_detail::parseCompactEntitiesParallel(entitySpecs, entityKept, entities, /*lazyIns=*/true);
     for (size_t ei = 0; ei < nEnt; ++ei) {
-      const auto& sp = entitySpecs[ei];
-      entities.push_back(rf3_detail::parseCompactEntityFromKept(sp.paired, sp.unpaired, sp.seq, sp.rna, entityKept[ei]));
-      std::vector<rf3_detail::RecSlice>{}.swap(entityKept[ei]);
-      if (!entities.back().sixDigitFast) allSixDigit = false;
+      if (!entities[ei].sixDigitFast) allSixDigit = false;
     }
   }
 
@@ -1226,15 +2450,42 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   std::vector<int8_t> query(b.msa.begin(), b.msa.begin() + T);
   for (int t = 0; t < T; ++t) if (query[(size_t)t] == MSA_GAP) query[(size_t)t] = (int8_t)b.aatype[(size_t)t];
   // an atomised residue (several tokens on one residue) reads no alignment
-  std::unordered_map<uint64_t, int> perResidue;
-  perResidue.reserve((size_t)T);
-  auto resKey = [&](int t) -> uint64_t {
-    return ((uint64_t)(uint32_t)b.asymId[(size_t)t] << 32) | (uint32_t)b.residueIndex[(size_t)t];
-  };
-  for (int t = 0; t < T; ++t) ++perResidue[resKey(t)];
   std::vector<uint8_t> atomised((size_t)T, 0);
-  for (int t = 0; t < T; ++t) {
-    atomised[(size_t)t] = (b.seqMask[(size_t)t] > 0 && perResidue[resKey(t)] > 1) ? 1 : 0;
+  if (T > 0) {
+    size_t cap = 16;
+    while (cap < (size_t)T * 2) cap <<= 1;
+    const size_t mask = cap - 1;
+    struct ResSlot { uint64_t key; int cnt; };
+    std::vector<ResSlot> tab(cap, {0, 0});
+    auto hashRes = [](uint64_t k) noexcept -> size_t {
+      k ^= k >> 33;
+      k *= 0xff51afd7ed558ccdULL;
+      k ^= k >> 33;
+      k *= 0xc4ceb9fe1a85ec53ULL;
+      k ^= k >> 33;
+      return (size_t)k;
+    };
+    auto resKey = [&](int t) noexcept -> uint64_t {
+      return ((uint64_t)(uint32_t)b.asymId[(size_t)t] << 32) | (uint32_t)b.residueIndex[(size_t)t];
+    };
+    for (int t = 0; t < T; ++t) {
+      const uint64_t k = resKey(t);
+      size_t idx = hashRes(k) & mask;
+      for (;;) {
+        if (tab[idx].cnt == 0) { tab[idx] = {k, 1}; break; }
+        if (tab[idx].key == k) { ++tab[idx].cnt; break; }
+        idx = (idx + 1) & mask;
+      }
+    }
+    for (int t = 0; t < T; ++t) {
+      if (!(b.seqMask[(size_t)t] > 0)) continue;
+      const uint64_t k = resKey(t);
+      size_t idx = hashRes(k) & mask;
+      for (;;) {
+        if (tab[idx].key == k) { atomised[(size_t)t] = tab[idx].cnt > 1 ? 1 : 0; break; }
+        idx = (idx + 1) & mask;
+      }
+    }
   }
 
   b.sequences = rows;
@@ -1417,8 +2668,38 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
           tiles.push_back({sp.c0 + off, std::min(kTile, sp.len - off), sp.selOff + off});
       }
       const bool inRange = m.msaInRange;
+      const bool entAnyIns = m.anyIns;
+      const uint8_t* entRowHasIns = m.rowHasIns.get();
       const size_t nLive = liveSrcRows.size();
       const size_t mw = (size_t)m.width;
+      const bool use512Stat =
+#if LF_RF3_X86_AVX512
+          rf3_detail::rf3HasAvx512Bw();
+#else
+          false;
+#endif
+      const bool use256Stat =
+#if LF_RF3_X86_AVX2
+          rf3_detail::rf3HasAvx2();
+#else
+          false;
+#endif
+      auto addIns = [&](uint16_t* dTile, const uint8_t* is, int len) {
+#if LF_RF3_X86_AVX512
+        if (use512Stat && len >= 32) { rf3_detail::addInsTileAvx512(dTile, is, len); return; }
+#else
+        (void)use512Stat;
+#endif
+#if LF_RF3_X86_AVX2
+        if (use256Stat && len >= 16) { rf3_detail::addInsTileAvx2(dTile, is, len); return; }
+#else
+        (void)use256Stat;
+#endif
+#if LF_RF3_ARM_NEON
+        if (len >= 8) { rf3_detail::addInsTileNeon(dTile, is, len); return; }
+#endif
+        for (int k = 0; k < len; ++k) dTile[k] += is[k];
+      };
       auto runTiles = [&](size_t tLo, size_t tHi, size_t) {
         for (size_t ti = tLo; ti < tHi; ++ti) {
           const int col0 = tiles[ti].c0, len = tiles[ti].len, sOff = tiles[ti].selOff;
@@ -1429,23 +2710,21 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
             uint8_t tile[kTile][32] = {};
             uint16_t dTile[kTile] = {};
             for (size_t ri = r0; ri < rEnd; ++ri) {
-              const size_t mOff = (size_t)liveSrcRows[ri] * mw + (size_t)col0;
+              const int32_t sr = liveSrcRows[ri];
+              const size_t mOff = (size_t)sr * mw + (size_t)col0;
               const uint8_t* ms = reinterpret_cast<const uint8_t*>(m.msa.get() + mOff);
-              const uint8_t* is = m.ins.get() + mOff;
               uint8_t (*tc)[32] = tile;
               int k = 0;
               if (inRange) {
                 for (; k + 4 <= len; k += 4, tc += 4) {
                   ++tc[0][ms[k + 0]]; ++tc[1][ms[k + 1]]; ++tc[2][ms[k + 2]]; ++tc[3][ms[k + 3]];
-                  dTile[k + 0] += is[k + 0]; dTile[k + 1] += is[k + 1];
-                  dTile[k + 2] += is[k + 2]; dTile[k + 3] += is[k + 3];
                 }
-                for (; k < len; ++k, ++tc) { ++tc[0][ms[k]]; dTile[k] += is[k]; }
+                for (; k < len; ++k, ++tc) ++tc[0][ms[k]];
               } else {
-                for (; k < len; ++k, ++tc) {
-                  ++tc[0][clampRestype((int)(int8_t)ms[k])];
-                  dTile[k] += is[k];
-                }
+                for (; k < len; ++k, ++tc) ++tc[0][clampRestype((int)(int8_t)ms[k])];
+              }
+              if (entAnyIns && entRowHasIns[(size_t)sr] != 0) {
+                addIns(dTile, m.ins.get() + mOff, len);
               }
             }
             for (int k = 0; k < len; ++k) {
@@ -1487,19 +2766,60 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   // Single row-outer, chain-inner parallel scatter across all chains (packs directly into RawWords when prepacking).
   if (rows > 0 && T > 0) {
     const bool allCovered = (coveredTokens == T);
+    const bool use512Pk =
+#if LF_RF3_X86_AVX512
+        pkDst != nullptr && rf3_detail::rf3HasAvx512Bw();
+#else
+        false;
+#endif
+    const bool use256Pk =
 #if LF_RF3_X86_AVX2
-    const bool useAvx2 = pkDst != nullptr && rf3_detail::rf3HasAvx2();
+        pkDst != nullptr && rf3_detail::rf3HasAvx2();
+#else
+        false;
 #endif
     auto packRun = [&](int* dst, const int8_t* mSrc, const uint8_t* iSrc, size_t n, int flags) {
+#if LF_RF3_X86_AVX512
+      if (use512Pk && n >= 16) { rf3_detail::packRf3RunAvx512(dst, mSrc, iSrc, n, flags); return; }
+#else
+      (void)use512Pk;
+#endif
 #if LF_RF3_X86_AVX2
-      if (useAvx2 && n >= 8) { rf3_detail::packRf3RunAvx2(dst, mSrc, iSrc, n, flags); return; }
+      if (use256Pk && n >= 8) { rf3_detail::packRf3RunAvx2(dst, mSrc, iSrc, n, flags); return; }
+#else
+      (void)use256Pk;
+#endif
+#if LF_RF3_ARM_NEON
+      if (n >= 16) { rf3_detail::packRf3RunNeon(dst, mSrc, iSrc, n, flags); return; }
 #endif
       for (size_t k = 0; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | ((int)iSrc[k] << 8) | flags;
     };
+    auto packRunNoIns = [&](int* dst, const int8_t* mSrc, size_t n, int flags) {
+#if LF_RF3_X86_AVX512
+      if (use512Pk && n >= 16) { rf3_detail::packRf3NoInsAvx512(dst, mSrc, n, flags); return; }
+#else
+      (void)use512Pk;
+#endif
+#if LF_RF3_X86_AVX2
+      if (use256Pk && n >= 8) { rf3_detail::packRf3NoInsAvx2(dst, mSrc, n, flags); return; }
+#else
+      (void)use256Pk;
+#endif
+#if LF_RF3_ARM_NEON
+      if (n >= 16) { rf3_detail::packRf3NoInsNeon(dst, mSrc, n, flags); return; }
+#endif
+      for (size_t k = 0; k < n; ++k) dst[k] = ((int)(uint8_t)mSrc[k]) | flags;
+    };
     auto fillGap = [&](int* dst, size_t n) {
       constexpr int kGapWord = (int)MSA_GAP | (1 << 16);
+#if LF_RF3_X86_AVX512
+      if (use512Pk && n >= 16) { rf3_detail::fillInt32Rf3Avx512(dst, n, kGapWord); return; }
+#endif
 #if LF_RF3_X86_AVX2
-      if (useAvx2 && n >= 8) { rf3_detail::fillInt32Rf3Avx2(dst, n, kGapWord); return; }
+      if (use256Pk && n >= 8) { rf3_detail::fillInt32Rf3Avx2(dst, n, kGapWord); return; }
+#endif
+#if LF_RF3_ARM_NEON
+      if (n >= 4) { rf3_detail::fillInt32Rf3Neon(dst, n, kGapWord); return; }
 #endif
       std::fill_n(dst, n, kGapWord);
     };
@@ -1530,9 +2850,14 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
             }
             const size_t mOff = (size_t)srcRow * (size_t)m.width;
             const int8_t* mSrc = m.msa.get() + mOff;
-            const uint8_t* iSrc = m.ins.get() + mOff;
+            const bool hasInsRow = m.anyIns && m.rowHasIns[(size_t)srcRow] != 0;
             const int flags = (1 << 16) | (isPairedCell ? (1 << 17) : 0);
-            for (const auto& sp : cp.spans) packRun(pkRow + sp.t0, mSrc + sp.c0, iSrc + sp.c0, (size_t)sp.len, flags);
+            if (hasInsRow) {
+              const uint8_t* iSrc = m.ins.get() + mOff;
+              for (const auto& sp : cp.spans) packRun(pkRow + sp.t0, mSrc + sp.c0, iSrc + sp.c0, (size_t)sp.len, flags);
+            } else {
+              for (const auto& sp : cp.spans) packRunNoIns(pkRow + sp.t0, mSrc + sp.c0, (size_t)sp.len, flags);
+            }
           }
           continue;
         }
@@ -1556,11 +2881,19 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
           if (srcRow < 0) continue;
           const size_t mOff = (size_t)srcRow * (size_t)m.width;
           const int8_t* mSrc = m.msa.get() + mOff;
-          const uint8_t* iSrc = m.ins.get() + mOff;
-          for (const auto& sp : cp.spans) {
-            std::memcpy(mDst + sp.t0, mSrc + sp.c0, (size_t)sp.len);
-            std::memcpy(dDst + sp.t0, iSrc + sp.c0, (size_t)sp.len);
-            if (isPairedCell) std::fill_n(pDst + sp.t0, sp.len, 1);
+          const bool hasInsRow = m.anyIns && m.rowHasIns[(size_t)srcRow] != 0;
+          if (hasInsRow) {
+            const uint8_t* iSrc = m.ins.get() + mOff;
+            for (const auto& sp : cp.spans) {
+              std::memcpy(mDst + sp.t0, mSrc + sp.c0, (size_t)sp.len);
+              std::memcpy(dDst + sp.t0, iSrc + sp.c0, (size_t)sp.len);
+              if (isPairedCell) std::fill_n(pDst + sp.t0, sp.len, 1);
+            }
+          } else {
+            for (const auto& sp : cp.spans) {
+              std::memcpy(mDst + sp.t0, mSrc + sp.c0, (size_t)sp.len);
+              if (isPairedCell) std::fill_n(pDst + sp.t0, sp.len, 1);
+            }
           }
         }
       }
