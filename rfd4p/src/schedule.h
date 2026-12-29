@@ -87,8 +87,14 @@ struct Rng {
 inline constexpr double CENTERING_SCALE = 0.2;
 
 // ---------------------------------------------------------------- the time schedule
+inline constexpr int MAX_SCHEDULE_STEPS = 10000000;
+
 inline std::vector<double> linspace(double a, double b, int k) {
-  std::vector<double> out(k);
+  if (k < 0) {
+    fprintf(stderr, "linspace count must be >= 0, got %d\n", k);
+    exit(1);
+  }
+  std::vector<double> out((size_t)k);
   for (int i = 0; i < k; ++i) out[i] = k == 1 ? a : a + (b - a) * i / (k - 1);
   return out;
 }
@@ -96,15 +102,27 @@ inline std::vector<double> linspace(double a, double b, int k) {
 // `get_schedule_tsr_safe` without the tail multiplier: nsteps + 1 points.
 inline std::vector<double> baseSchedule(const std::string& mode, int nsteps, double p,
                                         double eps = 1e-3) {
+  if (nsteps < 1 || nsteps > MAX_SCHEDULE_STEPS) {
+    fprintf(stderr, "schedule nsteps must be in [1, %d], got %d\n", MAX_SCHEDULE_STEPS, nsteps);
+    exit(1);
+  }
   if (mode == "uniform") return linspace(eps, 1.0, nsteps + 1);
   if (mode == "power") {
+    if (!std::isfinite(p) || !(p > 0.0)) {
+      fprintf(stderr, "schedule power p must be finite and > 0 for mode power, got %g\n", p);
+      exit(1);
+    }
     std::vector<double> t = linspace(std::pow(eps, 1.0 / p), 1.0, nsteps + 1);
     for (double& v : t) v = std::pow(v, p);
     return t;
   }
   if (mode == "log") {
+    if (!std::isfinite(p) || !(p > 0.0)) {
+      fprintf(stderr, "schedule power p must be finite and > 0 for mode log, got %g\n", p);
+      exit(1);
+    }
     const std::vector<double> e = linspace(-p, eps, nsteps + 1);
-    std::vector<double> t(nsteps + 1);
+    std::vector<double> t((size_t)nsteps + 1);
     for (int i = 0; i <= nsteps; ++i) t[i] = 1.0 - std::pow(10.0, e[nsteps - i]);
     double mn = t[0], mx;
     for (double v : t) mn = std::min(mn, v);
@@ -261,15 +279,27 @@ inline bool isStochastic(double t, const StepCfg& step) {
 
 // `get_schedule` (no tail): the `vf` and `sc` modes' schedule, which starts AT 0.
 inline std::vector<double> baseScheduleFull(const std::string& mode, int nsteps, double p) {
+  if (nsteps < 1 || nsteps > MAX_SCHEDULE_STEPS) {
+    fprintf(stderr, "schedule nsteps must be in [1, %d], got %d\n", MAX_SCHEDULE_STEPS, nsteps);
+    exit(1);
+  }
   if (mode == "uniform") return linspace(0.0, 1.0, nsteps + 1);
   if (mode == "power") {
+    if (!std::isfinite(p) || !(p > 0.0)) {
+      fprintf(stderr, "schedule power p must be finite and > 0 for mode power, got %g\n", p);
+      exit(1);
+    }
     std::vector<double> t = linspace(0.0, 1.0, nsteps + 1);
     for (double& v : t) v = std::pow(v, p);
     return t;
   }
   if (mode == "log") {
+    if (!std::isfinite(p) || !(p > 0.0)) {
+      fprintf(stderr, "schedule power p must be finite and > 0 for mode log, got %g\n", p);
+      exit(1);
+    }
     const std::vector<double> e = linspace(-p, 0.0, nsteps + 1);
-    std::vector<double> t(nsteps + 1);
+    std::vector<double> t((size_t)nsteps + 1);
     for (int i = 0; i <= nsteps; ++i) t[i] = 1.0 - std::pow(10.0, e[nsteps - i]);
     double mn = t[0], mx;
     for (double v : t) mn = std::min(mn, v);
@@ -320,6 +350,10 @@ inline std::vector<double> scheduleTsrSafe(const std::string& mode, double p, in
 // for `vf_tsr` (flow.js `noiseSchedule`).
 inline std::vector<double> noiseSchedule(const std::vector<double>& ts, const GtCfg& gtc,
                                          const StepCfg& step) {
+  if (ts.size() < 2) {
+    fprintf(stderr, "noiseSchedule requires at least 2 time points, got %zu\n", ts.size());
+    exit(1);
+  }
   validateTsrSchedule(ts, step);
   std::vector<double> g(ts.size() - 1, 0.0);
   if (gtc.mode == "ode") return g;
@@ -480,10 +514,14 @@ inline PartialT resolvePartialT(const PartialRequest& r, int nsteps, const Sampl
     exit(1);
   }
   // Coupled: the other modality's time is the one at the same STEP of a dense reference schedule.
+  const double refVal = hasBb ? r.tBackbone : r.tLatent;
+  if (!std::isfinite(refVal) || refVal < 0.0 || refVal >= 1.0) {
+    refuse("partial-diffusion start time must be in [0, 1) (t = 1 is the clean state, and the score "
+           "conversion divides by 1 - t)");
+  }
   const int refN = 10000;
   const Schedule bb = buildSchedule(cfg.m[0], refN), ll = buildSchedule(cfg.m[1], refN);
   const std::vector<double>& refTs = hasBb ? bb.ts : ll.ts;
-  const double refVal = hasBb ? r.tBackbone : r.tLatent;
   int k = refN;
   for (int i = 0; i <= refN; ++i) {
     if ((float)refTs[i] >= refVal - 1e-6) { k = i; break; }
@@ -505,8 +543,20 @@ inline PartialT resolvePartialT(const PartialRequest& r, int nsteps, const Sampl
  */
 inline Schedule partialSchedule(int which, double partialT, int nsteps, int fullNsteps,
                                 const SamplerCfg& cfg = defaultSampler()) {
+  if (which != 0 && which != 1) {
+    fprintf(stderr, "partial schedule modality index must be 0 or 1, got %d\n", which);
+    exit(1);
+  }
+  if (!std::isfinite(partialT) || partialT < 0.0 || partialT >= 1.0) {
+    fprintf(stderr, "%s: partial corruption time must be in [0, 1), got %g\n", modalityName(which), partialT);
+    exit(1);
+  }
   if (nsteps < 1) {
     fprintf(stderr, "partial step count must be >= 1, got %d\n", nsteps);
+    exit(1);
+  }
+  if (fullNsteps < 0) {
+    fprintf(stderr, "partial fullNsteps must be >= 0, got %d\n", fullNsteps);
     exit(1);
   }
   struct { const ModalityCfg& c; const char* name; Schedule build(int k) const { return buildSchedule(c, k); } } m{
@@ -521,7 +571,7 @@ inline Schedule partialSchedule(int which, double partialT, int nsteps, int full
     out.step = full.step;
     out.ts.assign(full.ts.end() - (nsteps + 1), full.ts.end());
     out.gt.assign(full.gt.end() - nsteps, full.gt.end());
-    if (std::fabs((float)out.ts[0] - (float)partialT) > 1e-6) {
+    if (!(std::fabs((float)out.ts[0] - (float)partialT) <= 1e-6)) {
       fprintf(stderr, "%s: partial corruption time must match the full schedule's tail\n", m.name);
       exit(1);
     }
@@ -530,10 +580,9 @@ inline Schedule partialSchedule(int which, double partialT, int nsteps, int full
   // 🔴 THE DENSE SEARCH IS WHAT SETS THE EXPANDED STEP COUNT, and it is not `nsteps / fraction`:
   // the schedules are non-linear, so how many of a dense schedule's points lie above the
   // corruption time is the only thing that says how long a schedule has `nsteps` of them there.
-  constexpr int64_t MAX_SCHEDULE_STEPS = 10000000;
   const int64_t dense64 = std::max<int64_t>((int64_t)nsteps * 100, 1000);
   if (dense64 > MAX_SCHEDULE_STEPS) {
-    fprintf(stderr, "%s: partial schedule dense grid exceeds %lld steps\n", m.name, (long long)MAX_SCHEDULE_STEPS);
+    fprintf(stderr, "%s: partial schedule dense grid exceeds %d steps\n", m.name, MAX_SCHEDULE_STEPS);
     exit(1);
   }
   const int dense = (int)dense64;
