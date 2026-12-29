@@ -122,13 +122,35 @@ class ProteinCropTest(unittest.TestCase):
             self.assertEqual(set(rows[3:]), {last})
 
     def test_refuse_ambiguous_or_stale_context(self):
-        for context in [None, {}, dict(CONTEXT, extra=1), dict(residues=['ALA', 'bad', 'GLY'], indices=[0, 2]),
-                        *(dict(CONTEXT, indices=idx) for idx in
-                          ([1], [-1, 4], [1, 6], [1, 1], [4, 1], [True, 4], [1, 3]))]:
+        # (the shape guard's message is the stem of every other one here, so asking only for "proteinContext"
+        #  was answered by any of them and the indices guard could be deleted unnoticed. Each case names the
+        #  guard that answers it, in full, so widening it again takes deliberate effort)
+        stem = 'Error: X: invalid proteinContext'
+        stale = ': retained residue does not match the structure'
+        for context, message in [({}, stem), (dict(CONTEXT, extra=1), stem),
+                                 (dict(residues=['ALA', 'bad', 'GLY'], indices=[0, 2]), stem + ' CCD code'),
+                                 *((dict(CONTEXT, indices=idx), stem + tail) for idx, tail in
+                                   (([1], ''), ([-1, 4], ' indices'), ([1, 6], ' indices'),
+                                    ([1, 1], ' indices'), ([4, 1], stale), ([True, 4], ' indices'),
+                                    ([1, 3], stale)))]:
             with self.subTest(context=context):
                 _, proc = self.prepare('esmfold2', structural(context))
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertIn('proteinContext', proc.stderr)
+                self.assertEqual(proc.stderr.strip().splitlines()[-1], message)
+
+    def test_null_context_is_absent(self):
+        # (an explicit null is absent, as protein_context_validation_test.cpp asserts for both paths. The case
+        #  above asked for it to be refused, which is what it was before null was allowed. The key itself is
+        #  still carried into the prepared job, so compare without it)
+        omitted = CROP + transport({'chains': {'X': {}}}, 'controls').split('\n', 1)[1]
+        jobs = []
+        for source in [structural(None), omitted]:
+            folder, proc = self.prepare('esmfold2', source)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            jobs.append(json.loads((folder / 'job.json').read_text()))
+        self.assertIsNone(jobs[0]['sequences'][0]['protein'].pop('proteinContext'))
+        jobs[1]['name'] = jobs[0]['name']
+        self.assertEqual(jobs[0], jobs[1])
 
 
 if __name__ == '__main__':
