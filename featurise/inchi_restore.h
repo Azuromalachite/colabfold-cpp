@@ -1091,9 +1091,10 @@ inline int Z_OF(const std::string& symbol) {
     if (c0 == 'Z' && c1 == 'n') return 30;
     if (c0 == 'S' && c1 == 'e') return 34;
     if (c0 == 'L' && c1 == 'i') return 3;
+    if (c1 == '\0') return 0;
     for (int i = 3; i < kElTableLen; ++i) {
       const char* s = kElTable[i].sym;
-      if (s[0] == c0 && s[1] == c1 && s[2] == '\0') return i - 1;
+      if (s[0] == c0 && s[1] == c1) return i - 1;
     }
   }
   return 0;
@@ -1695,15 +1696,15 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
 
   // ---- AddTGroups2TCGBnStruct
   int tVertexStack[32];
+  std::fill_n(tVertexStack, 32, -1);
   std::vector<int> tVertexHeap;
   int* tVertexPtr = tVertexStack;
   int tVertexCap = 32;
-  if (numTGroups + 1 <= 32) {
-    for (int q = 0; q <= numTGroups; ++q) tVertexStack[q] = -1;
-  } else {
-    tVertexHeap.assign(numTGroups + 1, -1);
+  int tVertexSize = numTGroups + 1;
+  if (tVertexSize > tVertexCap) {
+    tVertexHeap.assign(tVertexSize, -1);
     tVertexPtr = tVertexHeap.data();
-    tVertexCap = (int)tVertexHeap.size();
+    tVertexCap = tVertexSize;
   }
   for (auto& g : pTCG) {
     if (!(g.type & VT_TGROUP)) continue;
@@ -1711,17 +1712,20 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
     const int v = newVertex(net, g.type);
     net.vertices[v].cap = net.vertices[v].cap0 = g.stCap;
     g.vertex = v;
-    if (g.ordNum >= tVertexCap) {
-      if (tVertexHeap.empty()) tVertexHeap.assign(tVertexStack, tVertexStack + tVertexCap);
-      tVertexHeap.resize(g.ordNum + 1, -1);
-      tVertexPtr = tVertexHeap.data();
-      tVertexCap = (int)tVertexHeap.size();
+    if (g.ordNum >= tVertexSize) {
+      if (g.ordNum >= tVertexCap) {
+        if (tVertexHeap.empty()) tVertexHeap.assign(tVertexStack, tVertexStack + tVertexSize);
+        tVertexHeap.resize(g.ordNum + 1, -1);
+        tVertexPtr = tVertexHeap.data();
+        tVertexCap = (int)tVertexHeap.size();
+      }
+      tVertexSize = g.ordNum + 1;
     }
     tVertexPtr[g.ordNum] = v;
   }
   for (int i = 0; i < n; i += 1) {
     if (!at[i].endpoint) continue;
-    const int vt = at[i].endpoint > 0 && at[i].endpoint < tVertexCap ? tVertexPtr[at[i].endpoint] : -1;
+    const int vt = at[i].endpoint > 0 && at[i].endpoint < tVertexSize ? tVertexPtr[at[i].endpoint] : -1;
     if (vt < 0) throw std::runtime_error("inchi-restore: an endpoint of no tautomeric group");
     BnsVertex& ve = net.vertices[i];
     ve.type |= VT_ENDPOINT;

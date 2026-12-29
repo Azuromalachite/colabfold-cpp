@@ -369,6 +369,39 @@ int main(int argc, char** argv) {
       mixBuiltAndAtoms(hEdge, built, at);
     }
 
+    // Regression: 2-byte NUL-padded 1-char element symbols must return 0 without reading s[2].
+    for (const char ch : {'H', 'B', 'C', 'N', 'O', 'F', 'P', 'S', 'K', 'V', 'Y', 'I', 'W', 'U'}) {
+      const char buf[2] = {ch, '\0'};
+      if (elementNumber(std::string(buf, 2)) != 0) {
+        std::fprintf(stderr, "FAIL: Z_OF('%c\\0') != 0\n", ch);
+        return 1;
+      }
+    }
+    // Regression: negative endpoint must throw "endpoint of no tautomeric group".
+    {
+      std::vector<RestoreAtom> at(2);
+      for (int i = 0; i < 2; ++i) {
+        at[i].z = 6;
+        at[i].symbol = "C";
+        at[i].numH = 3;
+        at[i].neighbor = {1 - i};
+        at[i].bondType = {restore_detail::BOND_SINGLE};
+        at[i].valence = 1;
+        at[i].chemBondsValence = 1;
+      }
+      at[0].endpoint = -1;
+      bool threw = false;
+      try {
+        (void)buildRestoreNetwork(at, {}, 0);
+      } catch (const std::runtime_error& e) {
+        threw = std::string(e.what()).find("endpoint of no tautomeric group") != std::string::npos;
+      }
+      if (!threw) {
+        std::fprintf(stderr, "FAIL: negative endpoint did not throw expected error\n");
+        return 1;
+      }
+    }
+
     std::printf("DIGESTS z=%016llx parse=%016llx build=%016llx big=%016llx edge=%016llx clean=%016llx rt=%016llx\n",
                 (unsigned long long)hZ, (unsigned long long)hParse, (unsigned long long)hBuild,
                 (unsigned long long)hBig, (unsigned long long)hEdge, (unsigned long long)hClean,
