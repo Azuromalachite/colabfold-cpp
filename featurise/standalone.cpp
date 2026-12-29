@@ -618,10 +618,9 @@ static void checkInputFlags(const std::vector<std::string>& flags, bool batch = 
     if (isSwitch != bare) throw std::runtime_error("--" + n + (bare ? " takes a value: " + a + "=<...>" : " takes no value"));
     if (seen.emplace(n, a).first->second != a) throw std::runtime_error("--" + n + " is given twice, and only the first would be read (see --help)");
     if (n == "max-msa" || n == "max-extra") {
-      const std::string val = a.substr(n.size() + 3);
-      const double v = jsNumberOf(val);
+      const double v = jsFlagNumberOf(a.substr(n.size() + 3));
       const double minVal = n == "max-msa" ? 1.0 : 0.0;
-      if (trimWs(val).empty() || !jsIsInteger(v) || v < minVal || v > INT32_MAX)
+      if (!jsIsInteger(v) || v < minVal || v > INT32_MAX)
         throw std::runtime_error(a + (n == "max-msa" ? ": want one whole number of rows >= 1"
                                                      : ": want one whole number of rows >= 0"));
     }
