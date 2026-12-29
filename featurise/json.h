@@ -516,6 +516,7 @@ class JsonReader {
       if (dst > buf) { out.append(buf, (size_t)(dst - buf)); dst = buf; }
     };
     while (i < n) {
+      if (dst >= bufLim) { flush(); }
       const size_t seg = i;
       const size_t room = (size_t)(bufLim - dst);
       const size_t lim = (n - seg > room) ? (seg + room) : n;
