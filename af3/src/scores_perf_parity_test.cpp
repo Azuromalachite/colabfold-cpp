@@ -436,11 +436,36 @@ void testPdbRoundAndMaxAccessible() {
     0.f, -0.f, 1e-40f, -1e-40f, 1e-7f, -1e-7f, 0.0004999f, -0.0004999f, 0.0005f, -0.0005f,
     0.0005001f, -0.0005001f, 0.0015f, -0.0015f, 0.0025f, -0.0025f, 12.3455f, -12.3455f,
     999999.999f, -999999.999f, 999999.9995f, -999999.9995f, 1e6f, -1e6f, 1000000.5f, -1000000.5f,
+    std::nextafter(8388608.0f, 0.f), -std::nextafter(8388608.0f, 0.f), 8388608.0f, -8388608.0f,
     1e7f, -1e7f, 1e12f, -1e12f, 1e20f, -1e20f,
     std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
     std::numeric_limits<float>::quiet_NaN()
   };
   for (float v : specials) checkFloat(v);
+  // Extreme finite floats (|v| >= 1e27f) previously truncated char b[32] in snprintf("%.3f"),
+  // collapsing 1e30..3.4e38 onto ~1e30..1e31 and causing false clashes in hasClash / hasClashChainPairs.
+  for (float v : {8388608.0f, -8388608.0f, 1e27f, -1e27f, 1e30f, -1e30f, 1e32f, -1e32f,
+                  1e36f, -1e36f, 1e38f, -1e38f, std::numeric_limits<float>::max(),
+                  -std::numeric_limits<float>::max()}) {
+    const float g = pdbRound(v);
+    uint32_t vb = 0, gb = 0;
+    std::memcpy(&vb, &v, 4);
+    std::memcpy(&gb, &g, 4);
+    require(vb == gb, "pdbRound extreme finite float must be exact identity");
+  }
+  {
+    std::vector<ScoreAtom> atoms = {
+        {0, "A", "ALA", "CA", "C", "ALA", 1, ' ', false, 1},
+        {1, "B", "ALA", "CA", "C", "ALA", 1, ' ', false, 1},
+    };
+    const auto chains = scoreChains(atoms);
+    const float x1[6] = {1e36f, 0.f, 0.f, 1e38f, 0.f, 0.f};
+    const float x2[6] = {1e30f, 0.f, 0.f, 1e32f, 0.f, 0.f};
+    require(!hasClash(atoms, chains, x1) && !hasClashChainPairs(atoms, chains, x1),
+            "no false clash between chains at 1e36f and 1e38f");
+    require(!hasClash(atoms, chains, x2) && !hasClashChainPairs(atoms, chains, x2),
+            "no false clash between chains at 1e30f and 1e32f");
+  }
   for (int k = -100000; k <= 100000; ++k) {
     const float base = (float)k * 0.0005f;
     checkFloat(base);

@@ -514,11 +514,15 @@ inline int evalDsspCands(uint8_t radIdx, std::vector<DsspCand>& nearC, const std
 
 // coordinates as the PDB carries them (three decimals), which is what AF3 scores
 inline float pdbRound(float v) {
+  // Every finite binary32 float with |v| >= 2^23 (8388608.0f) already has ULP >= 1.0 (exact integer,
+  // zero fractional digits), so 3-decimal rounding is the exact identity; returning early also avoids
+  // char b[32] snprintf("%.3f") truncation for |v| >= 1e27f.
+  if (!std::isfinite(v) || std::fabs(v) >= 8388608.0f) return v;
   // Exact equivalent of snprintf("%.3f") + strtof for |v| <= 1e6 away from half-way ties:
   // for 0 <= n <= 1e9, n/1000 is either an exact dyadic rational (125 | n) or >= 1/(125*2^25) > 2^-32
   // away from every float32 midpoint, so casting (double)n / 1000.0 to float cannot double-round.
   const double dv = (double)v;
-  if (std::isfinite(dv) && dv >= -1e6 && dv <= 1e6) {
+  if (dv >= -1e6 && dv <= 1e6) {
     const double scaled = std::fabs(dv) * 1000.0;
     const double fl = std::floor(scaled);
     const double frac = scaled - fl;
