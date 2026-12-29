@@ -670,15 +670,42 @@ inline void realizeExpandableSegments(AtomArray& a, PipelineRng& prng,
     single.site.occupancy[0] = 0.0;
     single.ann.ints["_expseg_uid"][0] = k;
     if (segLen > 0) {
-      vector<AtomArray> stubs;
-      for (int sIdx = 0; sIdx < segLen; ++sIdx) {
-        AtomArray st = single;
-        st.site.resId[0] = baseResId + sIdx;
-        st.site.authSeqId[0] = baseResId + sIdx;
-        stubs.push_back(std::move(st));
+      if ((int64_t)baseResId + (int64_t)(segLen - 1) > (int64_t)INT32_MAX) {
+        throw std::runtime_error("realizeExpandableSegments: residue index overflow");
       }
-      AtomArray run = concat(stubs);
-      run.bonds.clear();
+      const size_t L = (size_t)segLen;
+      AtomArray run;
+      run.site.extra = single.site.extra;
+      run.site.noBFactorColumn = single.site.noBFactorColumn;
+      run.site.n = L;
+      forEachColumnPair(run, single, [L](auto& dst, const auto& src) {
+        if (src.size() == 1) dst.assign(L, src[0]);
+      });
+      for (const auto& [nm, v] : single.ann.ints) {
+        if (v.size() == 1) run.ann.ints[nm].assign(L, v[0]);
+      }
+      for (const auto& [nm, v] : single.ann.strings) {
+        if (v.size() == 1) run.ann.strings[nm].assign(L, v[0]);
+      }
+      for (const auto& [nm, v] : single.ann.floats) {
+        if (v.size() == 3) {
+          auto& dst = run.ann.floats[nm];
+          dst.reserve(L * 3);
+          for (size_t i = 0; i < L; ++i) {
+            dst.push_back(v[0]);
+            dst.push_back(v[1]);
+            dst.push_back(v[2]);
+          }
+        } else if (v.size() == 1) {
+          run.ann.floats[nm].assign(L, v[0]);
+        }
+      }
+      for (int sIdx = 0; sIdx < segLen; ++sIdx) {
+        const int rid = (int)((int64_t)baseResId + (int64_t)sIdx);
+        run.site.resId[(size_t)sIdx] = rid;
+        run.site.authSeqId[(size_t)sIdx] = rid;
+      }
+      run.bonds.reserve(L > 0 ? L - 1 : 0);
       for (int sIdx = 0; sIdx + 1 < segLen; ++sIdx) {
         run.bonds.push_back({sIdx, sIdx + 1, tables::BT_SINGLE});
       }
@@ -687,12 +714,19 @@ inline void realizeExpandableSegments(AtomArray& a, PipelineRng& prng,
     if (idx + 1 < (int)a.n()) {
       AtomArray suffix = slice(a, idx + 1, (int)a.n());
       if (segLen != 1) {
+        const int64_t delta = (int64_t)segLen - 1;
         for (size_t i = 0; i < suffix.n(); ++i) {
           const string cid =
               suffix.ids.chainIid.empty() ? suffix.site.chainId[i] : suffix.ids.chainIid[i];
           if (cid != chainIid) continue;
-          suffix.site.resId[i] += segLen - 1;
-          suffix.site.authSeqId[i] += segLen - 1;
+          const int64_t nr = (int64_t)suffix.site.resId[i] + delta;
+          const int64_t na = (int64_t)suffix.site.authSeqId[i] + delta;
+          if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX ||
+              na < (int64_t)INT32_MIN || na > (int64_t)INT32_MAX) {
+            throw std::runtime_error("realizeExpandableSegments: suffix residue index overflow");
+          }
+          suffix.site.resId[i] = (int)nr;
+          suffix.site.authSeqId[i] = (int)na;
         }
       }
       parts.push_back(std::move(suffix));
