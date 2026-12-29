@@ -36,6 +36,20 @@ inline const std::array<int8_t, 256>& chaiAaLut() {
   return LUT;
 }
 
+// Same mapping as chaiAaLut(), except lowercase insertions 'a'..'z' map to -2 (other ignored bytes to -1).
+inline const std::array<int8_t, 256>& chaiAaLut2() {
+  static const std::array<int8_t, 256> LUT = [] {
+    std::array<int8_t, 256> t; t.fill(-1);
+    for (int c = 'a'; c <= 'z'; ++c) t[(size_t)c] = -2;
+    for (int c = 'A'; c <= 'Z'; ++c) t[(size_t)c] = 20;
+    const char* PROTEIN = "ARNDCQEGHILKMFPSTWYV";
+    for (int i = 0; i < 20; ++i) t[(unsigned char)PROTEIN[i]] = (int8_t)i;
+    t[(unsigned char)'-'] = (int8_t)MSA_GAP;
+    return t;
+  }();
+  return LUT;
+}
+
 #if LF_CHAI_X86_AVX2
 __attribute__((target("avx2")))
 inline void chaiTokeniseExactBytesAvx2(std::string_view row, size_t width, uint8_t* tokOut, uint8_t* delOut) {
@@ -216,23 +230,66 @@ inline void chaiTokeniseExactBytes(std::string_view row, size_t width, uint8_t* 
     return;
   }
 #endif
-  const int8_t* LUT = chaiAaLut().data();
+  const int8_t* LUT = chaiAaLut2().data();
   size_t out = 0;
-  int lower = 0;
+  unsigned lower = 0;
   const unsigned char* p = reinterpret_cast<const unsigned char*>(row.data());
-  const unsigned char* end = p + row.size();
-  while (p < end) {
-    const unsigned char ch = *p++;
-    const int8_t code = LUT[ch];
-    if (code >= 0) {
-      if (out >= width) return;
-      tokOut[out] = (uint8_t)code;
-      delOut[out] = (uint8_t)(lower > 255 ? 255 : lower);
-      ++out;
-      lower = 0;
-    } else {
-      lower += (unsigned)(ch - (unsigned char)'a') < 26u ? 1 : 0;
+  const unsigned char* const end = p + row.size();
+  // Pure C++17 8-wide fast path when input length matches width (clean FASTA/A3M rows).
+  if (row.size() == width) {
+    while ((size_t)(end - p) >= 8) {
+      const int8_t c0 = LUT[p[0]], c1 = LUT[p[1]], c2 = LUT[p[2]], c3 = LUT[p[3]];
+      const int8_t c4 = LUT[p[4]], c5 = LUT[p[5]], c6 = LUT[p[6]], c7 = LUT[p[7]];
+      if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+      tokOut[out + 0] = (uint8_t)c0; tokOut[out + 1] = (uint8_t)c1;
+      tokOut[out + 2] = (uint8_t)c2; tokOut[out + 3] = (uint8_t)c3;
+      tokOut[out + 4] = (uint8_t)c4; tokOut[out + 5] = (uint8_t)c5;
+      tokOut[out + 6] = (uint8_t)c6; tokOut[out + 7] = (uint8_t)c7;
+      const uint64_t zero = 0;
+      std::memcpy(delOut + out, &zero, 8);
+      p += 8;
+      out += 8;
     }
+  }
+  // 4-wide branchless speculative loop (zero mispredicts on insertions; safe since out + 4 <= width).
+  while ((size_t)(end - p) >= 4 && out + 4 <= width) {
+    if (lower >= 252u) {
+      for (int k = 0; k < 4; ++k) {
+        const int8_t c = LUT[p[k]];
+        const unsigned a = (unsigned)(c >= 0);
+        tokOut[out] = (uint8_t)c;
+        delOut[out] = (uint8_t)lower;
+        out += a;
+        lower = a ? 0u : (lower + (unsigned)(c == -2 && lower < 255u));
+      }
+      p += 4;
+      continue;
+    }
+    const int8_t c0 = LUT[p[0]], c1 = LUT[p[1]], c2 = LUT[p[2]], c3 = LUT[p[3]];
+    const unsigned a0 = (unsigned)(c0 >= 0), a1 = (unsigned)(c1 >= 0);
+    const unsigned a2 = (unsigned)(c2 >= 0), a3 = (unsigned)(c3 >= 0);
+    const unsigned l0 = (unsigned)(c0 == -2), l1 = (unsigned)(c1 == -2);
+    const unsigned l2 = (unsigned)(c2 == -2), l3 = (unsigned)(c3 == -2);
+    const unsigned d0 = lower;
+    const unsigned d1 = a0 ? 0u : (d0 + l0);
+    const unsigned d2 = a1 ? 0u : (d1 + l1);
+    const unsigned d3 = a2 ? 0u : (d2 + l2);
+    size_t o = out;
+    tokOut[o] = (uint8_t)c0; delOut[o] = (uint8_t)d0; o += a0;
+    tokOut[o] = (uint8_t)c1; delOut[o] = (uint8_t)d1; o += a1;
+    tokOut[o] = (uint8_t)c2; delOut[o] = (uint8_t)d2; o += a2;
+    tokOut[o] = (uint8_t)c3; delOut[o] = (uint8_t)d3; o += a3;
+    out = o;
+    lower = a3 ? 0u : (d3 + l3);
+    p += 4;
+  }
+  while (p < end && out < width) {
+    const int8_t c = LUT[*p++];
+    const unsigned a = (unsigned)(c >= 0);
+    tokOut[out] = (uint8_t)c;
+    delOut[out] = (uint8_t)lower;
+    out += a;
+    lower = a ? 0u : (lower + (unsigned)(c == -2 && lower < 255u));
   }
   if (out < width) {
     std::memset(tokOut + out, MSA_GAP, width - out);
@@ -241,53 +298,157 @@ inline void chaiTokeniseExactBytes(std::string_view row, size_t width, uint8_t* 
 }
 
 inline void chaiTokeniseBytes(std::string_view row, long width, std::vector<uint8_t>& tokOut, std::vector<uint8_t>& delOut) {
-  const auto& LUT = chaiAaLut();
-  tokOut.clear();
-  delOut.clear();
-  const size_t hint = width >= 0 ? (size_t)width : row.size();
-  tokOut.reserve(hint);
-  delOut.reserve(hint);
-  int lower = 0;
-  for (unsigned char ch : row) {
-    const int8_t code = LUT[ch];
-    if (code >= 0) {
-      if (width >= 0 && (long)tokOut.size() >= width) break;
-      tokOut.push_back((uint8_t)code);
-      delOut.push_back((uint8_t)(lower > 255 ? 255 : lower));
-      lower = 0;
-    } else if (ch >= 'a' && ch <= 'z') {
-      ++lower;
+  if (width >= 0) {
+    const size_t w = (size_t)width;
+    tokOut.resize(w);
+    delOut.resize(w);
+    if (w > 0) chaiTokeniseExactBytes(row, w, tokOut.data(), delOut.data());
+    return;
+  }
+  const int8_t* LUT = chaiAaLut2().data();
+  const size_t n = row.size();
+  tokOut.resize(n);
+  delOut.resize(n);
+  uint8_t* const tPtr = tokOut.data();
+  uint8_t* const dPtr = delOut.data();
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(row.data());
+  const unsigned char* const end = p + n;
+  size_t out = 0;
+  unsigned lower = 0;
+  while ((size_t)(end - p) >= 8) {
+    const int8_t c0 = LUT[p[0]], c1 = LUT[p[1]], c2 = LUT[p[2]], c3 = LUT[p[3]];
+    const int8_t c4 = LUT[p[4]], c5 = LUT[p[5]], c6 = LUT[p[6]], c7 = LUT[p[7]];
+    if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+    tPtr[out + 0] = (uint8_t)c0; tPtr[out + 1] = (uint8_t)c1;
+    tPtr[out + 2] = (uint8_t)c2; tPtr[out + 3] = (uint8_t)c3;
+    tPtr[out + 4] = (uint8_t)c4; tPtr[out + 5] = (uint8_t)c5;
+    tPtr[out + 6] = (uint8_t)c6; tPtr[out + 7] = (uint8_t)c7;
+    const uint64_t zero = 0;
+    std::memcpy(dPtr + out, &zero, 8);
+    p += 8;
+    out += 8;
+  }
+  while ((size_t)(end - p) >= 4) {
+    if (lower >= 252u) {
+      for (int k = 0; k < 4; ++k) {
+        const int8_t c = LUT[p[k]];
+        const unsigned a = (unsigned)(c >= 0);
+        tPtr[out] = (uint8_t)c;
+        dPtr[out] = (uint8_t)lower;
+        out += a;
+        lower = a ? 0u : (lower + (unsigned)(c == -2 && lower < 255u));
+      }
+      p += 4;
+      continue;
     }
+    const int8_t c0 = LUT[p[0]], c1 = LUT[p[1]], c2 = LUT[p[2]], c3 = LUT[p[3]];
+    const unsigned a0 = (unsigned)(c0 >= 0), a1 = (unsigned)(c1 >= 0);
+    const unsigned a2 = (unsigned)(c2 >= 0), a3 = (unsigned)(c3 >= 0);
+    const unsigned l0 = (unsigned)(c0 == -2), l1 = (unsigned)(c1 == -2);
+    const unsigned l2 = (unsigned)(c2 == -2), l3 = (unsigned)(c3 == -2);
+    const unsigned d0 = lower;
+    const unsigned d1 = a0 ? 0u : (d0 + l0);
+    const unsigned d2 = a1 ? 0u : (d1 + l1);
+    const unsigned d3 = a2 ? 0u : (d2 + l2);
+    size_t o = out;
+    tPtr[o] = (uint8_t)c0; dPtr[o] = (uint8_t)d0; o += a0;
+    tPtr[o] = (uint8_t)c1; dPtr[o] = (uint8_t)d1; o += a1;
+    tPtr[o] = (uint8_t)c2; dPtr[o] = (uint8_t)d2; o += a2;
+    tPtr[o] = (uint8_t)c3; dPtr[o] = (uint8_t)d3; o += a3;
+    out = o;
+    lower = a3 ? 0u : (d3 + l3);
+    p += 4;
   }
-  if (width >= 0 && (long)tokOut.size() < width) {
-    const size_t pad = (size_t)width - tokOut.size();
-    tokOut.insert(tokOut.end(), pad, (uint8_t)MSA_GAP);
-    delOut.insert(delOut.end(), pad, (uint8_t)0);
+  while (p < end) {
+    const int8_t c = LUT[*p++];
+    const unsigned a = (unsigned)(c >= 0);
+    tPtr[out] = (uint8_t)c;
+    dPtr[out] = (uint8_t)lower;
+    out += a;
+    lower = a ? 0u : (lower + (unsigned)(c == -2 && lower < 255u));
   }
+  tokOut.resize(out);
+  delOut.resize(out);
 }
 
 }  // namespace chai_detail
 
 // chai's a3m tokeniser over one row (width < 0: every column)
 inline ChaiRow chaiTokenise(std::string_view row, long width = -1) {
-  const auto& LUT = chai_detail::chaiAaLut();
+  const int8_t* LUT = chai_detail::chaiAaLut2().data();
   ChaiRow out;
-  const size_t hint = width >= 0 ? (size_t)width : row.size();
-  out.tokens.reserve(hint);
-  out.deletions.reserve(hint);
-  int lower = 0;
-  for (unsigned char ch : row) {
-    const int8_t code = LUT[ch];
-    if (code >= 0) {
-      if (width >= 0 && (long)out.tokens.size() >= width) break;
-      out.tokens.push_back((int)code);
-      out.deletions.push_back(std::min(lower, 255));
-      lower = 0;
-    } else if (ch >= 'a' && ch <= 'z') {
-      ++lower;
+  const size_t cap = width >= 0 ? (size_t)width : row.size();
+  out.tokens.resize(cap);
+  out.deletions.resize(cap);
+  int* const tPtr = out.tokens.data();
+  int* const dPtr = out.deletions.data();
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(row.data());
+  const unsigned char* const end = p + row.size();
+  size_t n = 0;
+  unsigned lower = 0;
+  if (width < 0 || row.size() == cap) {
+    while ((size_t)(end - p) >= 8) {
+      const int8_t c0 = LUT[p[0]], c1 = LUT[p[1]], c2 = LUT[p[2]], c3 = LUT[p[3]];
+      const int8_t c4 = LUT[p[4]], c5 = LUT[p[5]], c6 = LUT[p[6]], c7 = LUT[p[7]];
+      if ((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) < 0) break;
+      tPtr[n + 0] = (int)c0; tPtr[n + 1] = (int)c1;
+      tPtr[n + 2] = (int)c2; tPtr[n + 3] = (int)c3;
+      tPtr[n + 4] = (int)c4; tPtr[n + 5] = (int)c5;
+      tPtr[n + 6] = (int)c6; tPtr[n + 7] = (int)c7;
+      dPtr[n + 0] = 0; dPtr[n + 1] = 0; dPtr[n + 2] = 0; dPtr[n + 3] = 0;
+      dPtr[n + 4] = 0; dPtr[n + 5] = 0; dPtr[n + 6] = 0; dPtr[n + 7] = 0;
+      p += 8;
+      n += 8;
     }
   }
-  while (width >= 0 && (long)out.tokens.size() < width) { out.tokens.push_back(MSA_GAP); out.deletions.push_back(0); }
+  while ((size_t)(end - p) >= 4 && n + 4 <= cap) {
+    if (lower >= 252u) {
+      for (int k = 0; k < 4; ++k) {
+        const int8_t c = LUT[p[k]];
+        const unsigned a = (unsigned)(c >= 0);
+        tPtr[n] = (int)c;
+        dPtr[n] = (int)lower;
+        n += a;
+        lower = a ? 0u : (lower + (unsigned)(c == -2 && lower < 255u));
+      }
+      p += 4;
+      continue;
+    }
+    const int8_t c0 = LUT[p[0]], c1 = LUT[p[1]], c2 = LUT[p[2]], c3 = LUT[p[3]];
+    const unsigned a0 = (unsigned)(c0 >= 0), a1 = (unsigned)(c1 >= 0);
+    const unsigned a2 = (unsigned)(c2 >= 0), a3 = (unsigned)(c3 >= 0);
+    const unsigned l0 = (unsigned)(c0 == -2), l1 = (unsigned)(c1 == -2);
+    const unsigned l2 = (unsigned)(c2 == -2), l3 = (unsigned)(c3 == -2);
+    const unsigned d0 = lower;
+    const unsigned d1 = a0 ? 0u : (d0 + l0);
+    const unsigned d2 = a1 ? 0u : (d1 + l1);
+    const unsigned d3 = a2 ? 0u : (d2 + l2);
+    size_t o = n;
+    tPtr[o] = (int)c0; dPtr[o] = (int)d0; o += a0;
+    tPtr[o] = (int)c1; dPtr[o] = (int)d1; o += a1;
+    tPtr[o] = (int)c2; dPtr[o] = (int)d2; o += a2;
+    tPtr[o] = (int)c3; dPtr[o] = (int)d3; o += a3;
+    n = o;
+    lower = a3 ? 0u : (d3 + l3);
+    p += 4;
+  }
+  while (p < end && n < cap) {
+    const int8_t c = LUT[*p++];
+    const unsigned a = (unsigned)(c >= 0);
+    tPtr[n] = (int)c;
+    dPtr[n] = (int)lower;
+    n += a;
+    lower = a ? 0u : (lower + (unsigned)(c == -2 && lower < 255u));
+  }
+  if (width >= 0) {
+    if (n < cap) {
+      std::fill(tPtr + n, tPtr + cap, MSA_GAP);
+      std::fill(dPtr + n, dPtr + cap, 0);
+    }
+  } else {
+    out.tokens.resize(n);
+    out.deletions.resize(n);
+  }
   return out;
 }
 
@@ -297,6 +458,7 @@ inline std::vector<std::string> chaiRecords(const std::string& text) {
   const size_t total = text.size();
   out.reserve(total / 256 + 16);
   std::string current;
+  size_t prevLen = 0;
   size_t at = 0;
   while (at <= total) {
     const void* nl = at < total ? std::memchr(data + at, '\n', total - at) : nullptr;
@@ -306,10 +468,12 @@ inline std::vector<std::string> chaiRecords(const std::string& text) {
     while (z > a && detail::isWsChar((unsigned char)data[z - 1])) --z;
     if (a < z && data[a] == '>') {
       if (!current.empty()) {
+        prevLen = current.size();
         out.push_back(std::move(current));
         current.clear();
       }
     } else if (a < z) {
+      if (current.empty() && prevLen > (z - a)) current.reserve(prevLen);
       current.append(data + a, z - a);
     }
     at = end + 1;
@@ -326,6 +490,7 @@ inline std::vector<HeadedRecord> chaiHeadedRecords(const std::string& text) {
   const size_t total = text.size();
   out.reserve(total / 256 + 16);
   HeadedRecord current;
+  size_t prevRowLen = 0;
   size_t at = 0;
   while (at <= total) {
     const void* nl = at < total ? std::memchr(data + at, '\n', total - at) : nullptr;
@@ -334,10 +499,14 @@ inline std::vector<HeadedRecord> chaiHeadedRecords(const std::string& text) {
     while (a < z && detail::isWsChar((unsigned char)data[a])) ++a;
     while (z > a && detail::isWsChar((unsigned char)data[z - 1])) --z;
     if (a < z && data[a] == '>') {
-      if (!current.row.empty()) out.push_back(std::move(current));
+      if (!current.row.empty()) {
+        prevRowLen = current.row.size();
+        out.push_back(std::move(current));
+      }
       current.header.assign(data + a + 1, z - a - 1);
       current.row.clear();
     } else if (a < z) {
+      if (current.row.empty() && prevRowLen > (z - a)) current.row.reserve(prevRowLen);
       current.row.append(data + a, z - a);
     }
     at = end + 1;
@@ -373,8 +542,11 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
   std::vector<uint8_t> alignedFlag(nChains, 0);
   std::vector<size_t> alignedChains;
   size_t totalTableRows = 0, heavyAligned = 0;
+  for (int t = 0; t < tokens; ++t) {
+    const int a = b.asymId[t];
+    if (a >= 1 && a <= (int)nChains) tokenOf[(size_t)(a - 1)].push_back(t);
+  }
   for (size_t c = 0; c < nChains; ++c) {
-    for (int t = 0; t < tokens; ++t) if (b.asymId[t] == (int)c + 1) tokenOf[c].push_back(t);
     contexts[c].width = (int)tokenOf[c].size();
     size_t nRows = 0;
     if constexpr (Flat) nRows = c < tables.size() ? tables[c].rows.size() : 0;
@@ -563,21 +735,42 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
   {
     std::map<int, std::vector<int>> ligandTokens;
     bool ligNeedsFix = false;
+    int lastAsym = -1;
+    std::vector<int>* lastVec = nullptr;
+    const size_t ligSz = b.isLigand.size();
     for (int t = 0; t < tokens; ++t) {
-      if (t < (int)b.isLigand.size() && b.isLigand[t] && b.seqMask[t]) {
-        ligandTokens[b.asymId[t]].push_back(t);
-        if (b.asymId[t] >= 1 && b.asymId[t] <= (int)nChains) ligNeedsFix = true;
+      if ((size_t)t < ligSz && b.isLigand[t] && b.seqMask[t]) {
+        const int asym = b.asymId[t];
+        if (!lastVec || asym != lastAsym) {
+          lastVec = &ligandTokens[asym];
+          lastAsym = asym;
+        }
+        lastVec->push_back(t);
+        if (asym >= 1 && asym <= (int)nChains) ligNeedsFix = true;
       }
     }
     if (ligNeedsFix) {
-      for (int t = 0; t < tokens; ++t) {
-        if (t < (int)b.isLigand.size() && b.isLigand[t] && b.seqMask[t]) {
+      for (const auto& [asym, ts] : ligandTokens) {
+        (void)asym;
+        for (int t : ts) {
           if (!ligSpans.empty() && ligSpans.back().second == t) ++ligSpans.back().second;
           else ligSpans.push_back({t, t + 1});
         }
       }
+      // Keep ligSpans sorted by token index when multiple ligand chains interleave.
+      if (ligSpans.size() > 1) {
+        std::sort(ligSpans.begin(), ligSpans.end());
+        size_t w = 0;
+        for (size_t i = 0; i < ligSpans.size(); ++i) {
+          if (w > 0 && ligSpans[w - 1].second == ligSpans[i].first)
+            ligSpans[w - 1].second = ligSpans[i].second;
+          else ligSpans[w++] = ligSpans[i];
+        }
+        ligSpans.resize(w);
+      }
     }
     for (auto& [asym, ts] : ligandTokens) {
+      (void)asym;
       ChaiCompactContext m;
       m.depth = 1; m.width = (int)ts.size();
       std::vector<uint64_t> lh;
@@ -591,7 +784,7 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
       m.rowKey.assign(1, -1);
       m.rowSource.assign(1, (uint8_t)chaiSourceInt("query"));
       contexts.push_back(std::move(m));
-      tokenOf.push_back(ts);
+      tokenOf.push_back(std::move(ts));
       chainHashes.push_back(std::move(lh));
     }
   }
@@ -652,12 +845,19 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
         } else
 #endif
         {
+          // Batch <= 255 rows in uint16_t (max 255*255 = 65025 < 65535) so compilers auto-vectorize cleanly.
           std::memset(tileDel, 0, (size_t)len * sizeof(int64_t));
-          for (size_t ri = 0; ri < nKeptSz; ++ri) {
-            const size_t off = (size_t)keptPtr[ri] * w + (size_t)k0;
-            accumTokRow(tokBase + off);
-            const uint8_t* dRow = delBase + off;
-            for (int kk = 0; kk < len; ++kk) tileDel[kk] += (int64_t)dRow[kk];
+          uint16_t accDel[TILE];
+          for (size_t ri = 0; ri < nKeptSz; ) {
+            const size_t batchEnd = std::min(nKeptSz, ri + (size_t)255);
+            std::memset(accDel, 0, (size_t)len * sizeof(uint16_t));
+            for (; ri < batchEnd; ++ri) {
+              const size_t off = (size_t)keptPtr[ri] * w + (size_t)k0;
+              accumTokRow(tokBase + off);
+              const uint8_t* dRow = delBase + off;
+              for (int kk = 0; kk < len; ++kk) accDel[kk] = (uint16_t)(accDel[kk] + dRow[kk]);
+            }
+            for (int kk = 0; kk < len; ++kk) tileDel[kk] += (int64_t)accDel[kk];
           }
         }
         for (int kk = 0; kk < len; ++kk) {
@@ -673,7 +873,8 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
       }
     });
   } else {
-    std::vector<int> counts;
+    // Chai-1 wraps counts mod 256 (MSAProfileGenerator scatter_add in uint8); stride-32 uint8 stays L1-hot.
+    std::vector<uint8_t> counts;
     std::vector<int64_t> deletions;
     for (size_t c = 0; c < nChains; ++c) {
       const ChaiCompactContext& m = contexts[c];
@@ -681,27 +882,41 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
       const uint8_t* tokBase = m.tokens.get();
       const uint8_t* delBase = m.deletions.get();
       const auto& kept = keptPerChain[c];
+      const size_t w = (size_t)m.width;
       const double nKept = (double)kept.size();
-      counts.assign((size_t)m.width * RESTYPES, 0);
-      deletions.assign((size_t)m.width, 0);
+      counts.assign(w * 32, 0);
+      deletions.assign(w, 0);
+      uint8_t* const cntBase = counts.data();
+      int64_t* const delSumBase = deletions.data();
       for (int r : kept) {
-        const uint8_t* tRow = tokBase + (size_t)r * (size_t)m.width;
-        const uint8_t* dRow = delBase + (size_t)r * (size_t)m.width;
-        for (int k = 0; k < m.width; ++k) {
-          const int v = (int)tRow[k];
-          if (v < RESTYPES) counts[(size_t)k * RESTYPES + v] += 1;
-          deletions[(size_t)k] += (int64_t)dRow[k];
+        const size_t off = (size_t)r * w;
+        const uint8_t* tRow = tokBase + off;
+        const uint8_t* dRow = delBase + off;
+        size_t k = 0;
+        for (; k + 4 <= w; k += 4) {
+          ++cntBase[(k + 0) * 32 + tRow[k + 0]];
+          ++cntBase[(k + 1) * 32 + tRow[k + 1]];
+          ++cntBase[(k + 2) * 32 + tRow[k + 2]];
+          ++cntBase[(k + 3) * 32 + tRow[k + 3]];
+          delSumBase[k + 0] += (int64_t)dRow[k + 0];
+          delSumBase[k + 1] += (int64_t)dRow[k + 1];
+          delSumBase[k + 2] += (int64_t)dRow[k + 2];
+          delSumBase[k + 3] += (int64_t)dRow[k + 3];
+        }
+        for (; k < w; ++k) {
+          ++cntBase[k * 32 + tRow[k]];
+          delSumBase[k] += (int64_t)dRow[k];
         }
       }
-      for (int k = 0; k < m.width; ++k) {
-        int* col = counts.data() + (size_t)k * RESTYPES;
+      for (size_t k = 0; k < w; ++k) {
+        const uint8_t* col = cntBase + k * 32;
         long total = 0;
-        for (int q = 0; q < RESTYPES; ++q) { col[q] %= 256; total += col[q]; }
+        for (int q = 0; q < RESTYPES; ++q) total += (long)col[q];
         const int t = tokenOf[c][k];
         const double denom = (double)std::max(total, 1L);
         float* pDst = b.profile.data() + (size_t)t * RESTYPES;
         for (int q = 0; q < RESTYPES; ++q) pDst[q] = (float)((double)col[q] / denom);
-        b.deletionMean[t] = (float)((double)deletions[(size_t)k] / nKept);
+        b.deletionMean[t] = (float)((double)delSumBase[k] / nKept);
       }
     }
   }
