@@ -1175,7 +1175,10 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
                       : o.ccdRestype ? ccdRestype(M)
                       : o.modifiedProteinLetter ? proteinLetterAatype(M.oneLetter)
                       : o.atomizedUnknownRestype == 2 || o.atomizedUnknownRestype == 4 || ((o.atomizedUnknownRestype == 1 || o.atomizedUnknownRestype == 3) && R.kind == "protein") ? UNK_AATYPE
-                      : o.atomizedUnknownRestype == 3 ? (chaiNucleic(M.code) ? 30 : UNK_AATYPE) : parentAatype(R.kind, R.code),
+                      : o.atomizedUnknownRestype == 3 ? (chaiNucleic(M.code) ? 30 : UNK_AATYPE)
+                      // (AF3: an amino acid with no CCD parent - PXZ - is UNK, not the letter typed there: features.py reads
+                      // the chain through chain_single_letter_sequence, which gives X; its query row is this restype)
+                      : R.kind == "protein" && !parentLetter(M.parent, "protein") ? UNK_AATYPE : parentAatype(R.kind, R.code),
                number, asym, entity, sym, residue);
       int flat = token * DENSE;
       setAtom(flat, s.element, s.charge, s.x, s.y, s.z);
