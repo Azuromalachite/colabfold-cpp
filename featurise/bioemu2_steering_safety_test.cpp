@@ -129,5 +129,27 @@ int main() {
     }
   }
   std::printf("PASS steeringTables bounds & overflow guards\n");
+
+  // 3. parseStereoTables quote-stripping & missing-colon guards
+  {
+    const Stereo st = parseStereoTables(
+        "monlib:\n"
+        "  bond_data:\n"
+        "    ALA:\n"
+        "      'CA_CB':\n"
+        "        - 1.52\n"
+        "        - 0.02\n"
+        "      'CA_CB:\n"
+        "        - 9.99\n"
+        "        - 0.99\n"
+        "      ':\n"
+        "        - 8.88\n"
+        "        - 0.88\n"
+        "      no_colon_line\n");
+    const auto& ala = st.bonds.at("ALA");
+    require(ala.count("CA_CB") == 1 && ala.at("CA_CB")[0] == 1.52, "properly quoted key parsed");
+    require(ala.count("C_CA") == 0 && ala.count("CA_C") == 0, "unclosed quote key must not truncate into CA_C");
+  }
+  std::printf("PASS parseStereoTables quote & missing-colon guards\n");
   return 0;
 }

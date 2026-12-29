@@ -368,8 +368,10 @@ inline Stereo parseStereoTables(const std::string& text) {
     if (line.compare(0, 2, "- ") == 0) { list.push_back(std::strtod(line.c_str() + 2, nullptr)); continue; }
     flush();
     size_t colon = line.rfind(':');
+    if (colon == std::string::npos) continue;
     std::string k = line.substr(0, colon);
-    if (!k.empty() && (k[0] == '\'' || k[0] == '"')) k = k.substr(1, k.size() - 2);
+    if (k.size() >= 2 && (k.front() == '\'' || k.front() == '"') && k.back() == k.front())
+      k = k.substr(1, k.size() - 2);
     if (indent == 0) { section = k; table = nullptr; }
     else if (indent == 2) {
       data = k;
