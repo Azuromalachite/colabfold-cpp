@@ -318,6 +318,133 @@ void runParitySuite(std::ostream& fp) {
     Hasher h; h.batchMsa(b);
     fp << "crop_8192 " << std::hex << h.h << std::dec << "\n";
   }
+
+  // 9. Unaligned SIMD boundaries (0..129, 255, 257), all-lowercase 64B runs, ins 126..1000, duplicates with huge ins,
+  //    RNA/DNA ambiguous chars, non-ASCII bytes, pxFeaturizeCompact, pxFirstLower, pxCountCols, pxIsAllGap.
+  {
+    Hasher h;
+    const int lens[] = {0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 255, 257};
+    for (const char* kind : {"protein", "rna", "dna"}) {
+      const char* alpha = std::strcmp(kind, "rna") == 0 ? "AGCUNRYSWKMBDHV-"
+                        : std::strcmp(kind, "dna") == 0 ? "ACGTNRYSWKMBDHV-"
+                                                        : "ACDEFGHIKLMNPQRSTVWYBZUJOX-";
+      for (int L : lens) {
+        std::string q = makeSeq(L, 900 + (uint32_t)L + (uint32_t)kind[0], alpha);
+        lf::PxMsa m;
+        m.seqs.push_back(q);
+        std::string sIns = std::string(126, 'a') + q;
+        if (L > 2) sIns.insert(sIns.begin() + 127, 129, 'z');
+        if (L > 8) sIns.insert(sIns.end() - 1, 70, 'm');
+        m.seqs.push_back(sIns);
+        m.seqs.push_back(std::string((size_t)L, '-'));
+        m.seqs.push_back(q + std::string(64, 'q') + std::string("\x80\xff", 2));
+        auto fc = lf::detail::pxFeaturizeCompact(m, kind);
+        assert(fc.rows == (int)m.seqs.size() && fc.cols == L);
+        h.vec(fc.msa);
+        h.vec(fc.del);
+        const auto& flut = std::strcmp(kind, "rna") == 0 ? lf::detail::pxFusedRnaLut()
+                         : std::strcmp(kind, "dna") == 0 ? lf::detail::pxFusedDnaLut()
+                                                         : lf::detail::pxFusedProtLut();
+        for (const auto& s : m.seqs) {
+          int c = lf::detail::pxCountCols(s, flut);
+          h.bytes(&c, sizeof c);
+          const char* fl = lf::detail::pxFirstLower(s.data(), s.size());
+          int pos = fl ? (int)(fl - s.data()) : -1;
+          h.bytes(&pos, sizeof pos);
+        }
+        // Test all-gap paired row filtering (and 1 non-gap at byte 0 or L-1) via public applyProtenixMsa.
+        if (std::strcmp(kind, "protein") == 0 && L >= 5) {
+          std::string gaps((size_t)L, '-');
+          std::string gapEnd = gaps; gapEnd[(size_t)(L - 1)] = 'A';
+          std::string gapBeg = gaps; gapBeg[0] = 'A';
+          std::string qB = "ACDEFGH";
+          std::string pA = ">p0\n" + q + "\n>p1\n" + gaps + "\n>p2\n" + gapEnd + "\n>p3\n" + gapBeg + "\n";
+          std::string pB = ">p0\n" + qB + "\n>p1\n-------\n>p2\n-------\n>p3\n-------\n";
+          std::vector<lf::PxChain> gc = {{q, "protein", pA, ""}, {qB, "protein", pB, ""}};
+          lf::Batch gb = makeBatch(gc);
+          assert(lf::applyProtenixMsa(gb, gc));
+          assert(gb.pairedRows == 3);
+          h.batchMsa(gb);
+        }
+      }
+    }
+    fp << "unaligned_simd " << std::hex << h.h << std::dec << "\n";
+  }
+
+  // 10. Multi-batch (>2048 rows) with huge insertions (126/127/128/129/256/500), duplicate huge-ins rows
+  //     (must NOT double-count deletionMean!), reused paired huge-ins, and short rows in batch 2.
+  {
+    const std::string qA = makeSeq(97, 501), qB = makeSeq(83, 502);
+    const std::string dupHugeA = std::string(130, 'a') + qA.substr(0, 10) + std::string(260, 'b') + qA.substr(10);
+    const std::string bndA = std::string(126, 'c') + qA.substr(0, 1) + std::string(127, 'd') +
+                             qA.substr(1, 1) + std::string(128, 'e') + qA.substr(2) + std::string(64, 'f');
+    std::string pA = ">p0\n" + qA + "\n>p1\n" + dupHugeA + "\n";
+    std::string pB = ">p0\n" + qB + "\n>p1\n" + std::string(140, 'g') + qB + "\n";
+    std::string uA = ">u0\n" + qA + "\n>u1\n" + dupHugeA + "\n>u2\n" + bndA + "\n";
+    std::string uB = ">u0\n" + qB + "\n";
+    std::mt19937 rng(707);
+    const char* AA = "ACDEFGHIKLMNPQRSTVWY-";
+    for (int i = 0; i < 2300; ++i) {
+      std::string rA = qA, rB = qB;
+      rA[(size_t)i % qA.size()] = AA[rng() % 21];
+      rB[(size_t)i % qB.size()] = AA[rng() % 21];
+      if (i == 2100) {
+        // Short row + trailing 64B insertion inside batch 2 after full rows in batch 1.
+        uA += ">short\n" + qA.substr(0, 16) + std::string(80, 'z') + "\n";
+      } else if (i % 500 == 0) {
+        uA += ">huge_" + std::to_string(i) + "\n" + std::string(130, 'x') + rA + "\n";
+        // Exact duplicate of the huge-ins row must be ignored in deletionMean.
+        uA += ">huge_dup_" + std::to_string(i) + "\n" + std::string(130, 'x') + rA + "\n";
+      } else {
+        if ((i % 7) == 0 && rA.size() > 20) rA.insert(rA.begin() + 17, 64, 'k');
+        uA += ">u_" + std::to_string(i) + "\n" + rA + "\n";
+      }
+      uB += ">ub_" + std::to_string(i) + "\n" + rB + "\n";
+    }
+    std::vector<lf::PxChain> ch = {{qA, "protein", pA, uA}, {qB, "protein", pB, uB}};
+    lf::Batch b = makeBatch(ch);
+    assert(lf::applyProtenixMsa(b, ch));
+    Hasher h; h.batchMsa(b);
+    fp << "multibatch_huge_ins " << std::hex << h.h << std::dec << "\n";
+
+    // Also test allocPacked + dnaUnknownTo31 path with mixed DNA/RNA/protein/ligand.
+    std::string qD = makeSeq(67, 601, "ACGTN");
+    std::string qR = makeSeq(35, 602, "AGCUN");
+    std::vector<lf::PxChain> pkCh = {
+      {qA, "protein", pA, uA},
+      {qB, "protein", pB, uB},
+      {qR, "rna", "", makeA3m(qR, 64, 603, true, true, false)},
+      {qD, "dna", "", ""},
+      {"", "ligand", "", ""},
+    };
+    lf::Batch bp = makeBatch(pkCh, true);
+    std::vector<int> packed;
+    auto allocPk = [&](size_t n) -> int* { packed.assign(n, 0); return packed.data(); };
+    assert(lf::applyProtenixMsa(bp, pkCh, false, allocPk, true));
+    // Also exercise protenixMsaDnaUnknown on un-packed batch with spans 1, 15, 16, 17, 33, 65.
+    lf::Batch bd = makeBatch(pkCh, false);
+    assert(lf::applyProtenixMsa(bd, pkCh));
+    lf::protenixMsaDnaUnknown(bd);
+    Hasher hp;
+    hp.bytes(&bp.sequences, sizeof bp.sequences);
+    hp.bytes(&bp.pairedRows, sizeof bp.pairedRows);
+    hp.vec(packed);
+    hp.vec(bp.profile);
+    hp.vec(bp.deletionMean);
+    hp.batchMsa(bd);
+    fp << "prepack_dna " << std::hex << hp.h << std::dec << "\n";
+  }
+
+  // 11. Wide protein (L=1089 > 1024) exercises column-tiled fallback in pxAccumProfileTiledParallel.
+  {
+    std::string qW = makeSeq(1089, 801);
+    std::string uW = makeA3m(qW, 1100, 802, false, true, false);
+    std::vector<lf::PxChain> ch = {{qW, "protein", "", uW}};
+    lf::Batch b = makeBatch(ch);
+    assert(lf::applyProtenixMsa(b, ch));
+    Hasher h; h.batchMsa(b);
+    fp << "wide_1089 " << std::hex << h.h << std::dec << "\n";
+  }
 }
 
 void runBench() {
@@ -349,21 +476,23 @@ void runBench() {
       ch.push_back({"", "ligand", "", ""});
     }
     lf::Batch base = makeBatch(ch, false);
-    // Warmup + best of 3
+    // Warmup + median of 5
     lf::Batch bw = base;
     assert(lf::applyProtenixMsa(bw, ch));
-    double best = 1e9;
+    std::vector<double> times;
+    times.reserve(5);
     Hasher h;
-    for (int it = 0; it < 3; ++it) {
+    for (int it = 0; it < 5; ++it) {
       lf::Batch bi = base;
       auto t0 = Clock::now();
       bool ok = lf::applyProtenixMsa(bi, ch);
       double dt = msSince(t0);
       assert(ok);
-      if (dt < best) best = dt;
+      times.push_back(dt);
       if (it == 0) h.batchMsa(bi);
     }
-    printf("%-36s %7.2f ms  hash=%016llx\n", cs.name, best, (unsigned long long)h.h);
+    std::sort(times.begin(), times.end());
+    printf("%-36s %7.2f ms  hash=%016llx\n", cs.name, times[2], (unsigned long long)h.h);
   }
 }
 
