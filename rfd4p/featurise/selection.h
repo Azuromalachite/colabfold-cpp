@@ -40,7 +40,9 @@ inline vector<string> splitTopLevel(const string& s, char sep) {
       continue;
     }
     if (ch == '"' && !inSingle) {
-      if (i == 0 || s[i - 1] != '\\') inDouble = !inDouble;
+      size_t bs = 0;
+      for (size_t j = i; j > 0 && s[j - 1] == '\\'; --j) ++bs;
+      if ((bs & 1u) == 0u) inDouble = !inDouble;
       buf += ch;
       continue;
     }
@@ -1054,10 +1056,15 @@ inline vector<Field> parseField(const string& raw, bool isResId) {
   return {scalarField(v, isResId)};
 }
 
-/** `AtomSelectionStack.from_query(...).get_mask(raise_on_empty=False)`. */
-inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
+/** `AtomSelectionStack.from_query(...).get_mask(raise_on_empty=False)` as flat 0/1 bytes. */
+inline vector<uint8_t> pathMaskBool(const atoms::AtomArray& a, const string& query) {
   const size_t n = a.n();
   vector<uint8_t> out(n, 0);
+  const auto& chainIds = a.site.chainId;
+  const auto& resNamesCol = a.site.resName;
+  const auto& resIdsCol = a.site.resId;
+  const auto& atomNamesCol = a.site.atomName;
+
   vector<string> tokens;
   {
     string buf;
@@ -1069,6 +1076,10 @@ inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
     }
     tokens.push_back(buf);
   }
+  auto hasStar = [](const vector<Field>& fs) {
+    for (const Field& f : fs) if (f.star) return true;
+    return false;
+  };
   for (string token : tokens) {
     token = trim(token);
     if (token.empty()) continue;
@@ -1086,127 +1097,968 @@ inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
     const vector<Field> chains = parseField(parts[0], false), resNames = parseField(parts[1], false),
                         resIds = parseField(parts[2], true), atomNames = parseField(parts[3], false),
                         trans = parseField(parts[4], false);
-    auto any = [](const vector<Field>& fs, auto match) {
-      for (const Field& f : fs) if (f.star || match(f)) return true;
-      return false;
-    };
+    // `transformation_id` is "1" throughout: this port expands no assembly.
+    bool transOk = false;
+    for (const Field& f : trans) {
+      if (f.star || f.s == "1") { transOk = true; break; }
+    }
+    if (!transOk) continue;
+
+    const bool anyChain = hasStar(chains), anyResName = hasStar(resNames),
+               anyResId = hasStar(resIds), anyAtom = hasStar(atomNames);
+    const bool oneChain = !anyChain && chains.size() == 1;
+    const bool oneResName = !anyResName && resNames.size() == 1;
+    const bool oneAtom = !anyAtom && atomNames.size() == 1;
+    const bool oneResIdExact = !anyResId && resIds.size() == 1 && !resIds[0].isRange;
+    const bool oneResIdRange = !anyResId && resIds.size() == 1 && resIds[0].isRange;
+    const string& sChain = oneChain ? chains[0].s : query;
+    const string& sResName = oneResName ? resNames[0].s : query;
+    const string& sAtom = oneAtom ? atomNames[0].s : query;
+    const long long rLo = (oneResIdExact || oneResIdRange) ? resIds[0].id : 0;
+    const long long rHi = oneResIdRange ? resIds[0].hi : 0;
+
+    if (anyChain && anyResName && anyResId && anyAtom) {
+      std::fill(out.begin(), out.end(), (uint8_t)1);
+      break;
+    }
     for (size_t i = 0; i < n; ++i) {
       if (out[i]) continue;
-      if (!any(chains, [&](const Field& f) { return a.site.chainId[i] == f.s; })) continue;
-      if (!any(resNames, [&](const Field& f) { return a.site.resName[i] == f.s; })) continue;
-      if (!any(resIds, [&](const Field& f) {
-            return f.isRange ? (a.site.resId[i] >= f.id && a.site.resId[i] <= f.hi)
-                             : (a.site.resId[i] == f.id);
-          })) continue;
-      if (!any(atomNames, [&](const Field& f) { return a.site.atomName[i] == f.s; })) continue;
-      // `transformation_id` is "1" throughout: this port expands no assembly.
-      if (!any(trans, [&](const Field& f) { return f.s == "1"; })) continue;
+      if (!anyChain) {
+        if (oneChain) {
+          if (chainIds[i] != sChain) continue;
+        } else {
+          bool ok = false;
+          for (const Field& f : chains) if (chainIds[i] == f.s) { ok = true; break; }
+          if (!ok) continue;
+        }
+      }
+      if (!anyResName) {
+        if (oneResName) {
+          if (resNamesCol[i] != sResName) continue;
+        } else {
+          bool ok = false;
+          for (const Field& f : resNames) if (resNamesCol[i] == f.s) { ok = true; break; }
+          if (!ok) continue;
+        }
+      }
+      if (!anyResId) {
+        const long long rid = (long long)resIdsCol[i];
+        if (oneResIdExact) {
+          if (rid != rLo) continue;
+        } else if (oneResIdRange) {
+          if (rid < rLo || rid > rHi) continue;
+        } else {
+          bool ok = false;
+          for (const Field& f : resIds) {
+            if (f.isRange ? (rid >= f.id && rid <= f.hi) : (rid == f.id)) { ok = true; break; }
+          }
+          if (!ok) continue;
+        }
+      }
+      if (!anyAtom) {
+        if (oneAtom) {
+          if (atomNamesCol[i] != sAtom) continue;
+        } else {
+          bool ok = false;
+          for (const Field& f : atomNames) if (atomNamesCol[i] == f.s) { ok = true; break; }
+          if (!ok) continue;
+        }
+      }
       out[i] = 1;
     }
   }
-  vector<Q> mask(n);
-  for (size_t i = 0; i < n; ++i) mask[i] = qb(out[i]);
+  return out;
+}
+
+/** `AtomSelectionStack.from_query(...).get_mask(raise_on_empty=False)`. */
+inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
+  const vector<uint8_t> m = pathMaskBool(a, query);
+  vector<Q> mask(m.size());
+  for (size_t i = 0; i < m.size(); ++i) mask[i] = qb(m[i] != 0);
   return mask;
 }
 
-// ---------------------------------------------------------------- the evaluator
+// ---------------------------------------------------------------- fast typed internal evaluator
 
-inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) {
+namespace detail {
+
+struct FastVal {
+  enum K {
+    SC,
+    BOOL_ARR,
+    INT_ARR,
+    DBL_ARR,
+    BOOL_REF,
+    INT_REF,
+    DBL_REF,
+    STR_REF,
+    STR_CONST,
+    Q_ARR,
+    LIST
+  } k = SC;
+  Q sc;
+  vector<uint8_t> bArr;
+  vector<int> iArr;
+  vector<double> dArr;
+  vector<Q> qArr;
+  const vector<uint8_t>* bRef = nullptr;
+  const vector<int>* iRef = nullptr;
+  const vector<double>* dRef = nullptr;
+  const vector<string>* sRef = nullptr;
+  string sConst;
+  size_t nConst = 0;
+  vector<FastVal> list;
+
+  static FastVal scalar(Q q) { FastVal v; v.k = SC; v.sc = std::move(q); return v; }
+  static FastVal boolArr(vector<uint8_t> a) { FastVal v; v.k = BOOL_ARR; v.bArr = std::move(a); return v; }
+  static FastVal intArr(vector<int> a) { FastVal v; v.k = INT_ARR; v.iArr = std::move(a); return v; }
+  static FastVal dblArr(vector<double> a) { FastVal v; v.k = DBL_ARR; v.dArr = std::move(a); return v; }
+  static FastVal boolRef(const vector<uint8_t>* p) { FastVal v; v.k = BOOL_REF; v.bRef = p; return v; }
+  static FastVal intRef(const vector<int>* p) { FastVal v; v.k = INT_REF; v.iRef = p; return v; }
+  static FastVal dblRef(const vector<double>* p) { FastVal v; v.k = DBL_REF; v.dRef = p; return v; }
+  static FastVal strRef(const vector<string>* p) { FastVal v; v.k = STR_REF; v.sRef = p; return v; }
+  static FastVal strConst(string s, size_t n) { FastVal v; v.k = STR_CONST; v.sConst = std::move(s); v.nConst = n; return v; }
+  static FastVal qVec(vector<Q> a) { FastVal v; v.k = Q_ARR; v.qArr = std::move(a); return v; }
+
+  bool isArr() const { return k != SC && k != LIST; }
+  bool isNumArr() const {
+    return k == BOOL_ARR || k == INT_ARR || k == DBL_ARR || k == BOOL_REF || k == INT_REF || k == DBL_REF;
+  }
+  bool isStrArr() const { return k == STR_REF || k == STR_CONST; }
+  size_t arrLen() const {
+    switch (k) {
+      case BOOL_ARR: return bArr.size();
+      case INT_ARR: return iArr.size();
+      case DBL_ARR: return dArr.size();
+      case BOOL_REF: return bRef->size();
+      case INT_REF: return iRef->size();
+      case DBL_REF: return dRef->size();
+      case STR_REF: return sRef->size();
+      case STR_CONST: return nConst;
+      case Q_ARR: return qArr.size();
+      default: return 0;
+    }
+  }
+  double numAt(size_t i) const {
+    switch (k) {
+      case BOOL_ARR: return (double)bArr[i];
+      case INT_ARR: return (double)iArr[i];
+      case DBL_ARR: return dArr[i];
+      case BOOL_REF: return (double)(*bRef)[i];
+      case INT_REF: return (double)(*iRef)[i];
+      case DBL_REF: return (*dRef)[i];
+      default: return 0.0;
+    }
+  }
+};
+
+inline vector<Q> toQVec(const FastVal& v) {
+  switch (v.k) {
+    case FastVal::BOOL_ARR: return nums(v.bArr);
+    case FastVal::INT_ARR: return nums(v.iArr);
+    case FastVal::DBL_ARR: return nums(v.dArr);
+    case FastVal::BOOL_REF: return nums(*v.bRef);
+    case FastVal::INT_REF: return nums(*v.iRef);
+    case FastVal::DBL_REF: return nums(*v.dRef);
+    case FastVal::STR_REF: return strs(*v.sRef);
+    case FastVal::STR_CONST: return vector<Q>(v.nConst, Q::str(v.sConst));
+    case FastVal::Q_ARR: return v.qArr;
+    case FastVal::LIST: {
+      vector<Q> out;
+      out.reserve(v.list.size());
+      for (const FastVal& e : v.list) out.push_back(e.k == FastVal::SC ? e.sc : Q::obj());
+      return out;
+    }
+    case FastVal::SC:
+      throw Error("Argument is not iterable");
+  }
+  throw Error("Argument is not iterable");
+}
+
+inline Val toPublicVal(const FastVal& v) {
+  if (v.k == FastVal::SC) return scv(v.sc);
+  if (v.k == FastVal::LIST) {
+    Val out;
+    out.k = Val::LIST;
+    out.list.reserve(v.list.size());
+    for (const FastVal& e : v.list) out.list.push_back(toPublicVal(e));
+    return out;
+  }
+  return arrv(toQVec(v));
+}
+
+inline vector<uint8_t> ensureBoolFast(const FastVal& v, size_t n) {
+  auto checkLen = [&](size_t len) {
+    if (len != n) {
+      throw Error("Query resulted in mask of length " + std::to_string(len) +
+                  ", but AtomArray has length " + std::to_string(n));
+    }
+  };
+  switch (v.k) {
+    case FastVal::SC:
+      return vector<uint8_t>(n, truthy(v.sc) ? 1 : 0);
+    case FastVal::BOOL_ARR: {
+      checkLen(v.bArr.size());
+      vector<uint8_t> out(n);
+      for (size_t i = 0; i < n; ++i) out[i] = v.bArr[i] != 0 ? 1 : 0;
+      return out;
+    }
+    case FastVal::BOOL_REF: {
+      checkLen(v.bRef->size());
+      vector<uint8_t> out(n);
+      const auto& p = *v.bRef;
+      for (size_t i = 0; i < n; ++i) out[i] = p[i] != 0 ? 1 : 0;
+      return out;
+    }
+    case FastVal::INT_ARR: {
+      checkLen(v.iArr.size());
+      vector<uint8_t> out(n);
+      for (size_t i = 0; i < n; ++i) out[i] = v.iArr[i] != 0 ? 1 : 0;
+      return out;
+    }
+    case FastVal::INT_REF: {
+      checkLen(v.iRef->size());
+      vector<uint8_t> out(n);
+      const auto& p = *v.iRef;
+      for (size_t i = 0; i < n; ++i) out[i] = p[i] != 0 ? 1 : 0;
+      return out;
+    }
+    case FastVal::DBL_ARR: {
+      checkLen(v.dArr.size());
+      vector<uint8_t> out(n);
+      for (size_t i = 0; i < n; ++i) out[i] = v.dArr[i] != 0.0 ? 1 : 0;
+      return out;
+    }
+    case FastVal::DBL_REF: {
+      checkLen(v.dRef->size());
+      vector<uint8_t> out(n);
+      const auto& p = *v.dRef;
+      for (size_t i = 0; i < n; ++i) out[i] = p[i] != 0.0 ? 1 : 0;
+      return out;
+    }
+    case FastVal::STR_REF: {
+      checkLen(v.sRef->size());
+      vector<uint8_t> out(n);
+      const auto& p = *v.sRef;
+      for (size_t i = 0; i < n; ++i) out[i] = !p[i].empty() ? 1 : 0;
+      return out;
+    }
+    case FastVal::STR_CONST:
+      checkLen(v.nConst);
+      return vector<uint8_t>(n, !v.sConst.empty() ? 1 : 0);
+    case FastVal::Q_ARR: {
+      checkLen(v.qArr.size());
+      vector<uint8_t> out(n);
+      for (size_t i = 0; i < n; ++i) out[i] = truthy(v.qArr[i]) ? 1 : 0;
+      return out;
+    }
+    case FastVal::LIST: {
+      checkLen(v.list.size());
+      vector<uint8_t> out(n);
+      for (size_t i = 0; i < n; ++i) out[i] = (v.list[i].k == FastVal::SC ? truthy(v.list[i].sc) : true) ? 1 : 0;
+      return out;
+    }
+  }
+  return {};
+}
+
+inline vector<uint8_t> ensureBoolMove(FastVal&& v, size_t n) {
+  if (v.k == FastVal::BOOL_ARR) {
+    if (v.bArr.size() != n) {
+      throw Error("Query resulted in mask of length " + std::to_string(v.bArr.size()) +
+                  ", but AtomArray has length " + std::to_string(n));
+    }
+    return std::move(v.bArr);
+  }
+  return ensureBoolFast(v, n);
+}
+
+inline vector<uint8_t> saMaskBool(const atoms::AtomArray& a, const string& name) {
+  const Resolved spec = resolve(name);
+  if (spec.dtype == "twobody") {
+    throw Error("sa_mask('" + name + "') requires a one-body standard annotation, but `" +
+                spec.fullName + "` is 2-body and has no per-atom mask.");
+  }
+  const size_t n = a.n();
+  const string& f = spec.fullName;
+  vector<uint8_t> out(n, 0);
+  if (f == "condition_coordinate_1_atom" || f == "condition_InternalCoordinate_1_atom" ||
+      f == "condition_ChainCentroid_1_atom") {
+    auto it = a.ann.floats.find(f);
+    if (it != a.ann.floats.end() && it->second.size() == n * 3) {
+      const auto& v = it->second;
+      for (size_t i = 0; i < n; ++i) {
+        out[i] = (std::isfinite(v[i * 3]) || std::isfinite(v[i * 3 + 1]) || std::isfinite(v[i * 3 + 2])) ? 1 : 0;
+      }
+    }
+    return out;
+  }
+  if (f == "condition_CoordinateGroup_1_atom" || f == "condition_index-group_1_token") {
+    std::fill(out.begin(), out.end(), (uint8_t)1);
+    return out;
+  }
+  const vector<int>* iCol = nullptr;
+  const vector<string>* sCol = nullptr;
+  const vector<double>* fCol = nullptr;
+  if (auto it = a.ann.ints.find(f); it != a.ann.ints.end() && it->second.size() == n) iCol = &it->second;
+  else if (auto it = a.ann.strings.find(f); it != a.ann.strings.end() && it->second.size() == n) sCol = &it->second;
+  else if (auto it = a.ann.floats.find(f); it != a.ann.floats.end() && it->second.size() == n) fCol = &it->second;
+
+  Q def = spec.def;
+  bool isSeqProb = false, isBool = false;
+  if (f == "condition_sequence_1_residue") def = Q::str(tables::Q_MASKED);
+  else if (f == "condition_cath-label_1_residue") def = Q::str("x.x.x.x");
+  else if (f == "annotation_src-component_1_atom") def = Q::str(".");
+  else if (f == "annotation_expsegmin_1_residue" || f == "annotation_expsegmax_1_residue") def = Q::num(-1);
+  else if (f.rfind("condition_sequence-probability-", 0) == 0) { def = Q::num(NAN); isSeqProb = true; }
+  else if (spec.dtype == "bool") isBool = true;
+
+  if (!iCol && !sCol && !fCol) {
+    bool hit = false;
+    if (isSeqProb) hit = !(def.t == Q::NUM && std::isnan(def.d));
+    else if (isBool) hit = truthy(def);
+    else hit = !cmp("==", def, def);
+    if (hit) std::fill(out.begin(), out.end(), (uint8_t)1);
+    return out;
+  }
+  if (isSeqProb) {
+    if (fCol) {
+      for (size_t i = 0; i < n; ++i) out[i] = !std::isnan((*fCol)[i]) ? 1 : 0;
+    } else {
+      std::fill(out.begin(), out.end(), (uint8_t)1);
+    }
+    return out;
+  }
+  if (isBool) {
+    if (iCol) { for (size_t i = 0; i < n; ++i) out[i] = (*iCol)[i] != 0 ? 1 : 0; }
+    else if (fCol) { for (size_t i = 0; i < n; ++i) out[i] = (*fCol)[i] != 0.0 ? 1 : 0; }
+    else { for (size_t i = 0; i < n; ++i) out[i] = !(*sCol)[i].empty() ? 1 : 0; }
+    return out;
+  }
+  // differs(def)
+  if (iCol) {
+    if (def.t != Q::NUM) std::fill(out.begin(), out.end(), (uint8_t)1);
+    else for (size_t i = 0; i < n; ++i) out[i] = ((double)(*iCol)[i] != def.d) ? 1 : 0;
+  } else if (fCol) {
+    if (def.t != Q::NUM) std::fill(out.begin(), out.end(), (uint8_t)1);
+    else for (size_t i = 0; i < n; ++i) out[i] = ((*fCol)[i] != def.d) ? 1 : 0;
+  } else {
+    if (def.t != Q::STR) std::fill(out.begin(), out.end(), (uint8_t)1);
+    else for (size_t i = 0; i < n; ++i) out[i] = ((*sCol)[i] != def.s) ? 1 : 0;
+  }
+  return out;
+}
+
+inline vector<double> spreadMinDouble(const vector<int>& starts, size_t n, const vector<double>& v) {
+  vector<double> out(n);
+  for (size_t s = 0; s < starts.size(); ++s) {
+    const size_t lo = (size_t)starts[s], hi = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+    double m = INFINITY;
+    for (size_t i = lo; i < hi; ++i) {
+      const double x = v[i];
+      if (std::isnan(x)) { m = NAN; break; }
+      if (x < m) m = x;
+    }
+    for (size_t i = lo; i < hi; ++i) out[i] = m;
+  }
+  return out;
+}
+
+inline std::optional<FastVal> derivedFast(const atoms::AtomArray& a, const string& name) {
+  using namespace tables;
+  const size_t n = a.n();
+  const vector<int>& ct = a.site.chainType;
+  const vector<string>& rn = a.site.resName;
+  const vector<string>& an = a.site.atomName;
+  auto typeIn = [&](const std::unordered_set<int>& types) {
+    vector<uint8_t> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = types.count(ct[i]) ? 1 : 0;
+    return FastVal::boolArr(std::move(out));
+  };
+  auto typeEq = [&](int t) {
+    vector<uint8_t> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = ct[i] == t ? 1 : 0;
+    return FastVal::boolArr(std::move(out));
+  };
+  auto named = [&](std::initializer_list<const std::unordered_set<string>*> sets,
+                   std::initializer_list<const string*> extra, int maskedType) {
+    vector<uint8_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+      bool hit = false;
+      for (auto* s : sets) hit = hit || s->count(rn[i]);
+      for (auto* e : extra) hit = hit || rn[i] == *e;
+      if (maskedType >= 0) hit = hit || (rn[i] == Q_MASKED && ct[i] == maskedType);
+      out[i] = hit ? 1 : 0;
+    }
+    return FastVal::boolArr(std::move(out));
+  };
+  auto backbone = [&](const char* polymer, const std::unordered_set<string>& bb, bool inside) {
+    const FastVal p = *derivedFast(a, polymer);
+    vector<uint8_t> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = (p.bArr[i] && (bb.count(an[i]) > 0) == inside) ? 1 : 0;
+    return FastVal::boolArr(std::move(out));
+  };
+  auto startsMask = [&](const vector<int>& starts) {
+    vector<uint8_t> out(n, 0);
+    for (const int s : starts) out[(size_t)s] = 1;
+    return FastVal::boolArr(std::move(out));
+  };
+  if (name == "is_protein") return typeIn(Q_PROTEIN_CHAIN_TYPES);
+  if (name == "is_nucleic_acid") return typeIn(Q_NUCLEIC_CHAIN_TYPES);
+  if (name == "is_dna") return typeEq(Q_CHAIN_DNA);
+  if (name == "is_rna") return typeEq(Q_CHAIN_RNA);
+  if (name == "is_polymer") return typeIn(Q_POLYMER_CHAIN_TYPES);
+  if (name == "is_ligand") return typeIn(Q_NON_POLYMER_CHAIN_TYPES);
+  if (name == "is_standard_aa") return named({&Q_STANDARD_AA}, {}, -1);
+  if (name == "is_standard_or_unknown_aa") return named({&Q_STANDARD_AA}, {&Q_UNKNOWN_AA}, -1);
+  if (name == "is_standard_unknown_or_masked_aa") return named({&Q_STANDARD_AA}, {&Q_UNKNOWN_AA}, Q_CHAIN_POLYPEPTIDE_L);
+  if (name == "is_standard_rna") return named({&Q_STANDARD_RNA}, {}, -1);
+  if (name == "is_standard_dna") return named({&Q_STANDARD_DNA}, {}, -1);
+  if (name == "is_standard_or_unknown_rna") return named({&Q_STANDARD_RNA}, {&Q_UNKNOWN_RNA}, -1);
+  if (name == "is_standard_or_unknown_dna") return named({&Q_STANDARD_DNA}, {&Q_UNKNOWN_DNA}, -1);
+  if (name == "is_standard_unknown_or_masked_rna") return named({&Q_STANDARD_RNA}, {&Q_UNKNOWN_RNA}, Q_CHAIN_RNA);
+  if (name == "is_standard_unknown_or_masked_dna") return named({&Q_STANDARD_DNA}, {&Q_UNKNOWN_DNA}, Q_CHAIN_DNA);
+  if (name == "is_protein_backbone") return backbone("is_protein", Q_PROTEIN_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_protein_sidechain") return backbone("is_protein", Q_PROTEIN_BACKBONE_ATOM_NAMES, false);
+  if (name == "is_rna_backbone") return backbone("is_rna", Q_RNA_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_dna_backbone") return backbone("is_dna", Q_DNA_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_nucleic_acid_backbone") return backbone("is_nucleic_acid", Q_NUCLEIC_ACID_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_pyrimidine") return named({&Q_PYRIMIDINE_RESIDUES}, {}, -1);
+  if (name == "is_purine") return named({&Q_PURINE_RESIDUES}, {}, -1);
+  if (name == "is_metal") return FastVal::boolArr(vector<uint8_t>(n, 0));
+  if (name == "is_carbohydrate") return named({&Q_CARBOHYDRATE_NAMES}, {}, -1);
+  if (name == "is_tip_atom") {
+    vector<uint8_t> out(n);
+    for (size_t i = 0; i < n; ++i) {
+      auto it = Q_TIP_ATOM_NAMES.find(rn[i]);
+      out[i] = (it != Q_TIP_ATOM_NAMES.end() && it->second.count(an[i])) ? 1 : 0;
+    }
+    return FastVal::boolArr(std::move(out));
+  }
+  if (name == "is_res_start") return startsMask(residueStarts(a));
+  if (name == "is_chain_start") return startsMask(chainStarts(a));
+  if (name == "is_token_start") return startsMask(tokenStartsNoStop(a));
+  if (name == "token_id") {
+    const vector<int> starts = tokenStartsNoStop(a);
+    vector<int> out(n);
+    for (size_t t = 0; t < starts.size(); ++t) {
+      const size_t b = t + 1 < starts.size() ? (size_t)starts[t + 1] : n;
+      for (size_t i = (size_t)starts[t]; i < b; ++i) out[i] = (int)t;
+    }
+    return FastVal::intArr(std::move(out));
+  }
+  if (name == "res_min_occupancy") return FastVal::dblArr(spreadMinDouble(residueStarts(a), n, a.site.occupancy));
+  if (name == "token_min_occupancy") return FastVal::dblArr(spreadMinDouble(tokenStartsNoStop(a), n, a.site.occupancy));
+  if (name == "res_has_tip_atom") {
+    const vector<int> starts = residueStarts(a);
+    vector<uint8_t> out(n, 0);
+    for (size_t s = 0; s < starts.size(); ++s) {
+      const size_t lo = (size_t)starts[s], hi = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+      bool any = false;
+      for (size_t i = lo; i < hi; ++i) {
+        auto it = Q_TIP_ATOM_NAMES.find(rn[i]);
+        if (it != Q_TIP_ATOM_NAMES.end() && it->second.count(an[i])) { any = true; break; }
+      }
+      if (any) for (size_t i = lo; i < hi; ++i) out[i] = 1;
+    }
+    return FastVal::boolArr(std::move(out));
+  }
+  if (name == "within_chain_res_idx") {
+    const vector<string>& group = a.ids.chainIid.size() == n ? a.ids.chainIid : a.site.chainId;
+    vector<int> out(n);
+    std::unordered_map<string, int> seen;
+    const vector<int> starts = residueStarts(a);
+    for (size_t s = 0; s < starts.size(); ++s) {
+      const size_t b = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+      const int k = seen[group[(size_t)starts[s]]]++;
+      for (size_t i = (size_t)starts[s]; i < b; ++i) out[i] = k;
+    }
+    return FastVal::intArr(std::move(out));
+  }
+  return std::nullopt;
+}
+
+inline std::optional<FastVal> attributeFast(const atoms::AtomArray& a, const string& name) {
+  const size_t n = a.n();
+  const cif::AtomSite& s = a.site;
+  if (name == "x") return FastVal::dblRef(&s.x);
+  if (name == "y") return FastVal::dblRef(&s.y);
+  if (name == "z") return FastVal::dblRef(&s.z);
+  if (name == "b_factor") return s.noBFactorColumn ? std::nullopt : std::optional<FastVal>(FastVal::dblRef(&s.bFactor));
+  if (name == "altloc_id" || name == "label_alt_id") return FastVal::strRef(&s.labelAltId);
+  if (name == "transformation_id") return FastVal::strConst("1", n);
+  static const std::unordered_map<string, vector<string> cif::AtomSite::*> STR = {
+      {"element", &cif::AtomSite::element}, {"atom_name", &cif::AtomSite::atomName},
+      {"res_name", &cif::AtomSite::resName}, {"chain_id", &cif::AtomSite::chainId},
+      {"ins_code", &cif::AtomSite::insCode}, {"chem_comp_type", &cif::AtomSite::chemCompType}};
+  static const std::unordered_map<string, vector<int> cif::AtomSite::*> INT = {
+      {"label_entity_id", &cif::AtomSite::labelEntityId}, {"res_id", &cif::AtomSite::resId},
+      {"auth_seq_id", &cif::AtomSite::authSeqId}, {"charge", &cif::AtomSite::charge},
+      {"chain_type", &cif::AtomSite::chainType}, {"atomic_number", &cif::AtomSite::atomicNumber}};
+  if (auto it = STR.find(name); it != STR.end() && (s.*(it->second)).size() == n) return FastVal::strRef(&(s.*(it->second)));
+  if (auto it = INT.find(name); it != INT.end() && (s.*(it->second)).size() == n) return FastVal::intRef(&(s.*(it->second)));
+  if (name == "occupancy") return FastVal::dblRef(&s.occupancy);
+  if (name == "hetero") return FastVal::boolRef(&s.hetero);
+  if (name == "is_polymer" && s.isPolymer.size() == n) return FastVal::boolRef(&s.isPolymer);
+  if (name == "atom_id") return a.atomId.size() == n ? FastVal::intRef(&a.atomId) : FastVal::intRef(&s.atomId);
+  static const std::unordered_map<string, vector<string> cif::Ids::*> ISTR = {
+      {"pn_unit_id", &cif::Ids::pnUnitId}, {"chain_iid", &cif::Ids::chainIid},
+      {"pn_unit_iid", &cif::Ids::pnUnitIid}};
+  static const std::unordered_map<string, vector<int> cif::Ids::*> IINT = {
+      {"molecule_id", &cif::Ids::moleculeId}, {"chain_entity", &cif::Ids::chainEntity},
+      {"pn_unit_entity", &cif::Ids::pnUnitEntity}, {"molecule_entity", &cif::Ids::moleculeEntity},
+      {"molecule_iid", &cif::Ids::moleculeIid}};
+  if (auto it = ISTR.find(name); it != ISTR.end() && (a.ids.*(it->second)).size() == n) return FastVal::strRef(&(a.ids.*(it->second)));
+  if (auto it = IINT.find(name); it != IINT.end() && (a.ids.*(it->second)).size() == n) return FastVal::intRef(&(a.ids.*(it->second)));
+  static const std::unordered_map<string, vector<uint8_t> atoms::AtomArray::*> FLAGS = {
+      {"is_protein", &atoms::AtomArray::isProtein}, {"is_rna", &atoms::AtomArray::isRna},
+      {"is_dna", &atoms::AtomArray::isDna}, {"is_nucleic_acid", &atoms::AtomArray::isNucleicAcid},
+      {"is_protein_backbone", &atoms::AtomArray::isProteinBackbone},
+      {"is_rna_backbone", &atoms::AtomArray::isRnaBackbone},
+      {"is_dna_backbone", &atoms::AtomArray::isDnaBackbone},
+      {"is_nucleic_acid_backbone", &atoms::AtomArray::isNucleicAcidBackbone},
+      {"is_standard_aa", &atoms::AtomArray::isStandardAa},
+      {"is_standard_or_unknown_aa", &atoms::AtomArray::isStandardOrUnknownAa},
+      {"is_standard_unknown_or_masked_aa", &atoms::AtomArray::isStandardUnknownOrMaskedAa},
+      {"is_standard_rna", &atoms::AtomArray::isStandardRna},
+      {"is_standard_or_unknown_rna", &atoms::AtomArray::isStandardOrUnknownRna},
+      {"is_standard_unknown_or_masked_rna", &atoms::AtomArray::isStandardUnknownOrMaskedRna},
+      {"is_standard_dna", &atoms::AtomArray::isStandardDna},
+      {"is_standard_or_unknown_dna", &atoms::AtomArray::isStandardOrUnknownDna},
+      {"is_standard_unknown_or_masked_dna", &atoms::AtomArray::isStandardUnknownOrMaskedDna},
+      {"atomize", &atoms::AtomArray::atomize},
+      {"is_covalent_modification", &atoms::AtomArray::isCovalentModification},
+      {"is_unindexed_source", &atoms::AtomArray::isUnindexedSource},
+      {"supports_local_latent", &atoms::AtomArray::supportsLocalLatent}};
+  static const std::unordered_map<string, vector<int> atoms::AtomArray::*> STAGE = {
+      {"token_id", &atoms::AtomArray::tokenId},
+      {"within_chain_source_res_idx", &atoms::AtomArray::withinChainSourceResIdx},
+      {"insertion_source_idx", &atoms::AtomArray::insertionSourceIdx}};
+  if (auto it = FLAGS.find(name); it != FLAGS.end() && (a.*(it->second)).size() == n && n) return FastVal::boolRef(&(a.*(it->second)));
+  if (auto it = STAGE.find(name); it != STAGE.end() && (a.*(it->second)).size() == n && n) return FastVal::intRef(&(a.*(it->second)));
+  if (auto it = a.ann.ints.find(name); it != a.ann.ints.end() && it->second.size() == n) return FastVal::intRef(&it->second);
+  if (auto it = a.ann.strings.find(name); it != a.ann.strings.end() && it->second.size() == n) return FastVal::strRef(&it->second);
+  if (auto it = a.ann.floats.find(name); it != a.ann.floats.end()) {
+    if (it->second.size() == n) return FastVal::dblRef(&it->second);
+    if (n && it->second.size() == n * 3) return FastVal::qVec(vector<Q>(n, Q::obj()));
+  }
+  return derivedFast(a, name);
+}
+
+enum CmpOp { EQ, NE, LT, LE, GT, GE };
+
+inline CmpOp parseCmpOp(const string& op) {
+  if (op == "==") return EQ;
+  if (op == "!=") return NE;
+  if (op == "<") return LT;
+  if (op == "<=") return LE;
+  if (op == ">") return GT;
+  return GE;
+}
+
+template <class T>
+inline bool applyCmpScalar(CmpOp op, const T& x, const T& y) {
+  switch (op) {
+    case EQ: return x == y;
+    case NE: return x != y;
+    case LT: return x < y;
+    case LE: return x <= y;
+    case GT: return x > y;
+    case GE: return x >= y;
+  }
+  return false;
+}
+
+inline CmpOp flipCmpOp(CmpOp op) {
+  switch (op) {
+    case EQ: return EQ;
+    case NE: return NE;
+    case LT: return GT;
+    case LE: return GE;
+    case GT: return LT;
+    case GE: return LE;
+  }
+  return EQ;
+}
+
+inline FastVal cmpArrScalar(const string& opStr, CmpOp op, const FastVal& arr, const Q& sc) {
+  const size_t len = arr.arrLen();
+  if (arr.isNumArr()) {
+    if (sc.t != Q::NUM) {
+      if (op == EQ) return FastVal::boolArr(vector<uint8_t>(len, 0));
+      if (op == NE) return FastVal::boolArr(vector<uint8_t>(len, 1));
+      if (len > 0) throw Error("'" + opStr + "' not supported between these operand types");
+      return FastVal::boolArr({});
+    }
+    const double rhs = sc.d;
+    vector<uint8_t> out(len);
+    if (arr.k == FastVal::INT_REF || arr.k == FastVal::INT_ARR) {
+      const auto& v = arr.k == FastVal::INT_REF ? *arr.iRef : arr.iArr;
+      for (size_t i = 0; i < len; ++i) out[i] = applyCmpScalar(op, (double)v[i], rhs) ? 1 : 0;
+    } else if (arr.k == FastVal::DBL_REF || arr.k == FastVal::DBL_ARR) {
+      const auto& v = arr.k == FastVal::DBL_REF ? *arr.dRef : arr.dArr;
+      for (size_t i = 0; i < len; ++i) out[i] = applyCmpScalar(op, v[i], rhs) ? 1 : 0;
+    } else {
+      const auto& v = arr.k == FastVal::BOOL_REF ? *arr.bRef : arr.bArr;
+      for (size_t i = 0; i < len; ++i) out[i] = applyCmpScalar(op, (double)v[i], rhs) ? 1 : 0;
+    }
+    return FastVal::boolArr(std::move(out));
+  }
+  if (arr.isStrArr()) {
+    if (sc.t != Q::STR) {
+      if (op == EQ) return FastVal::boolArr(vector<uint8_t>(len, 0));
+      if (op == NE) return FastVal::boolArr(vector<uint8_t>(len, 1));
+      if (len > 0) throw Error("'" + opStr + "' not supported between these operand types");
+      return FastVal::boolArr({});
+    }
+    if (arr.k == FastVal::STR_CONST) {
+      return FastVal::boolArr(vector<uint8_t>(len, applyCmpScalar(op, arr.sConst, sc.s) ? 1 : 0));
+    }
+    const auto& v = *arr.sRef;
+    vector<uint8_t> out(len);
+    for (size_t i = 0; i < len; ++i) out[i] = applyCmpScalar(op, v[i], sc.s) ? 1 : 0;
+    return FastVal::boolArr(std::move(out));
+  }
+  // Q_ARR fallback
+  vector<uint8_t> out(len);
+  for (size_t i = 0; i < len; ++i) out[i] = cmp(opStr, arr.qArr[i], sc) ? 1 : 0;
+  return FastVal::boolArr(std::move(out));
+}
+
+inline FastVal cmpFast(const string& opStr, const FastVal& left, const FastVal& right) {
+  const CmpOp op = parseCmpOp(opStr);
+  if (left.k == FastVal::SC && right.k == FastVal::SC) return FastVal::scalar(qb(cmp(opStr, left.sc, right.sc)));
+  if (left.isArr() && right.k == FastVal::SC) return cmpArrScalar(opStr, op, left, right.sc);
+  if (left.k == FastVal::SC && right.isArr()) return cmpArrScalar(opStr, flipCmpOp(op), right, left.sc);
+  if (left.isArr() && right.isArr()) {
+    const size_t len = left.arrLen();
+    if (len != right.arrLen()) throw Error("operands could not be broadcast together");
+    if (left.isNumArr() && right.isNumArr()) {
+      vector<uint8_t> out(len);
+      for (size_t i = 0; i < len; ++i) out[i] = applyCmpScalar(op, left.numAt(i), right.numAt(i)) ? 1 : 0;
+      return FastVal::boolArr(std::move(out));
+    }
+    if (left.isStrArr() && right.isStrArr()) {
+      vector<uint8_t> out(len);
+      for (size_t i = 0; i < len; ++i) {
+        const string& a = left.k == FastVal::STR_CONST ? left.sConst : (*left.sRef)[i];
+        const string& b = right.k == FastVal::STR_CONST ? right.sConst : (*right.sRef)[i];
+        out[i] = applyCmpScalar(op, a, b) ? 1 : 0;
+      }
+      return FastVal::boolArr(std::move(out));
+    }
+    if ((left.isNumArr() && right.isStrArr()) || (left.isStrArr() && right.isNumArr())) {
+      if (op == EQ) return FastVal::boolArr(vector<uint8_t>(len, 0));
+      if (op == NE) return FastVal::boolArr(vector<uint8_t>(len, 1));
+      if (len > 0) throw Error("'" + opStr + "' not supported between these operand types");
+      return FastVal::boolArr({});
+    }
+  }
+  // Fallback for LIST / Q_ARR combinations
+  const Val r = elementwise(toPublicVal(left), toPublicVal(right), [&](const Q& x, const Q& y) { return qb(cmp(opStr, x, y)); });
+  if (r.k == Val::SC) return FastVal::scalar(r.sc);
+  vector<uint8_t> out(r.arr.size());
+  for (size_t i = 0; i < r.arr.size(); ++i) out[i] = truthy(r.arr[i]) ? 1 : 0;
+  return FastVal::boolArr(std::move(out));
+}
+
+inline FastVal inFast(bool invert, const FastVal& left, const FastVal& right) {
+  if (right.k == FastVal::SC) throw Error("Argument is not iterable");
+  vector<Q> pool = toQVec(right);
+  if (!left.isArr()) {
+    const Q& key = left.k == FastVal::SC ? left.sc : Q::obj();
+    bool hit = false;
+    for (const Q& y : pool) if (cmp("==", key, y)) { hit = true; break; }
+    return FastVal::scalar(qb(hit != invert));
+  }
+  const size_t len = left.arrLen();
+  bool anyStr = false;
+  for (const Q& y : pool) if (y.t == Q::STR) { anyStr = true; break; }
+  if (anyStr) {
+    if (left.isNumArr()) return FastVal::boolArr(vector<uint8_t>(len, invert ? 1 : 0));
+    vector<string> sPool;
+    sPool.reserve(pool.size());
+    for (const Q& y : pool) sPool.push_back(jsString(y));
+    if (left.isStrArr()) {
+      vector<uint8_t> out(len);
+      if (sPool.size() > 16) {
+        std::unordered_set<string> set(sPool.begin(), sPool.end());
+        if (left.k == FastVal::STR_CONST) {
+          return FastVal::boolArr(vector<uint8_t>(len, (set.count(left.sConst) > 0) != invert ? 1 : 0));
+        }
+        const auto& v = *left.sRef;
+        for (size_t i = 0; i < len; ++i) out[i] = ((set.count(v[i]) > 0) != invert) ? 1 : 0;
+      } else {
+        if (left.k == FastVal::STR_CONST) {
+          bool hit = std::find(sPool.begin(), sPool.end(), left.sConst) != sPool.end();
+          return FastVal::boolArr(vector<uint8_t>(len, (hit != invert) ? 1 : 0));
+        }
+        const auto& v = *left.sRef;
+        for (size_t i = 0; i < len; ++i) {
+          bool hit = false;
+          for (const string& s : sPool) if (v[i] == s) { hit = true; break; }
+          out[i] = (hit != invert) ? 1 : 0;
+        }
+      }
+      return FastVal::boolArr(std::move(out));
+    }
+    // Q_ARR with coerced string pool
+    for (size_t i = 0; i < pool.size(); ++i) pool[i] = Q::str(std::move(sPool[i]));
+    vector<uint8_t> out(len);
+    for (size_t i = 0; i < len; ++i) {
+      bool hit = false;
+      for (const Q& y : pool) if (cmp("==", left.qArr[i], y)) { hit = true; break; }
+      out[i] = (hit != invert) ? 1 : 0;
+    }
+    return FastVal::boolArr(std::move(out));
+  }
+  // No strings in pool
+  if (left.isStrArr()) return FastVal::boolArr(vector<uint8_t>(len, invert ? 1 : 0));
+  if (left.isNumArr()) {
+    vector<double> dPool;
+    dPool.reserve(pool.size());
+    for (const Q& y : pool) {
+      if (y.t == Q::NUM && !std::isnan(y.d)) dPool.push_back(y.d == 0.0 ? 0.0 : y.d);
+    }
+    vector<uint8_t> out(len);
+    if (dPool.size() > 16) {
+      std::unordered_set<double> set(dPool.begin(), dPool.end());
+      for (size_t i = 0; i < len; ++i) {
+        const double x = left.numAt(i);
+        const bool hit = !std::isnan(x) && set.count(x == 0.0 ? 0.0 : x) > 0;
+        out[i] = (hit != invert) ? 1 : 0;
+      }
+    } else {
+      for (size_t i = 0; i < len; ++i) {
+        const double x = left.numAt(i);
+        bool hit = false;
+        for (const double y : dPool) if (x == y) { hit = true; break; }
+        out[i] = (hit != invert) ? 1 : 0;
+      }
+    }
+    return FastVal::boolArr(std::move(out));
+  }
+  vector<uint8_t> out(len);
+  for (size_t i = 0; i < len; ++i) {
+    bool hit = false;
+    for (const Q& y : pool) if (cmp("==", left.qArr[i], y)) { hit = true; break; }
+    out[i] = (hit != invert) ? 1 : 0;
+  }
+  return FastVal::boolArr(std::move(out));
+}
+
+inline FastVal spreadNumericSegments(const vector<int>& starts, size_t n, const FastVal& data, const string& red) {
+  auto runTyped = [&](const auto& v) -> FastVal {
+    if (red == "all" || red == "any") {
+      const bool isAll = red == "all";
+      vector<uint8_t> out(n);
+      for (size_t s = 0; s < starts.size(); ++s) {
+        const size_t lo = (size_t)starts[s], hi = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+        bool r = isAll;
+        for (size_t i = lo; i < hi; ++i) {
+          const bool t = v[i] != 0;
+          if (isAll ? !t : t) { r = !isAll; break; }
+        }
+        const uint8_t b = r ? 1 : 0;
+        for (size_t i = lo; i < hi; ++i) out[i] = b;
+      }
+      return FastVal::boolArr(std::move(out));
+    }
+    vector<double> out(n);
+    for (size_t s = 0; s < starts.size(); ++s) {
+      const size_t lo = (size_t)starts[s], hi = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+      double r = 0.0;
+      if (red == "min") {
+        r = INFINITY;
+        for (size_t i = lo; i < hi; ++i) {
+          const double x = (double)v[i];
+          if (std::isnan(x)) { r = NAN; break; }
+          if (x < r) r = x;
+        }
+      } else if (red == "max") {
+        r = -INFINITY;
+        for (size_t i = lo; i < hi; ++i) {
+          const double x = (double)v[i];
+          if (std::isnan(x)) { r = NAN; break; }
+          if (x > r) r = x;
+        }
+      } else {
+        double acc = 0.0;
+        for (size_t i = lo; i < hi; ++i) acc += (double)v[i];
+        r = (red == "mean") ? (acc / (double)(hi - lo)) : acc;
+      }
+      for (size_t i = lo; i < hi; ++i) out[i] = r;
+    }
+    return FastVal::dblArr(std::move(out));
+  };
+  switch (data.k) {
+    case FastVal::BOOL_ARR: return runTyped(data.bArr);
+    case FastVal::BOOL_REF: return runTyped(*data.bRef);
+    case FastVal::INT_ARR: return runTyped(data.iArr);
+    case FastVal::INT_REF: return runTyped(*data.iRef);
+    case FastVal::DBL_ARR: return runTyped(data.dArr);
+    case FastVal::DBL_REF: return runTyped(*data.dRef);
+    default: return FastVal::dblArr({});
+  }
+}
+
+inline FastVal spreadNumericGroups(const vector<vector<size_t>>& groups, size_t n, const FastVal& data, const string& red) {
+  if (red == "all" || red == "any") {
+    const bool isAll = red == "all";
+    vector<uint8_t> out(n);
+    for (const auto& idx : groups) {
+      bool r = isAll;
+      for (const size_t i : idx) {
+        const bool t = data.numAt(i) != 0.0;
+        if (isAll ? !t : t) { r = !isAll; break; }
+      }
+      const uint8_t v = r ? 1 : 0;
+      for (const size_t i : idx) out[i] = v;
+    }
+    return FastVal::boolArr(std::move(out));
+  }
+  vector<double> out(n);
+  for (const auto& idx : groups) {
+    double r = 0.0;
+    if (red == "min") {
+      r = INFINITY;
+      for (const size_t i : idx) {
+        const double x = data.numAt(i);
+        if (std::isnan(x)) { r = NAN; break; }
+        if (x < r) r = x;
+      }
+    } else if (red == "max") {
+      r = -INFINITY;
+      for (const size_t i : idx) {
+        const double x = data.numAt(i);
+        if (std::isnan(x)) { r = NAN; break; }
+        if (x > r) r = x;
+      }
+    } else {
+      double acc = 0.0;
+      for (const size_t i : idx) acc += data.numAt(i);
+      r = (red == "mean") ? (acc / (double)idx.size()) : acc;
+    }
+    for (const size_t i : idx) out[i] = r;
+  }
+  return FastVal::dblArr(std::move(out));
+}
+
+inline FastVal evaluateFast(const Node& node, const atoms::AtomArray& a, int depth = 0) {
   if (depth > MAX_QUERY_DEPTH) throw Error("selection query exceeds maximum evaluation depth");
   const size_t n = a.n();
-  auto ev = [&](const Node& x) { return evaluate(x, a, depth + 1); };
+  auto ev = [&](const Node& x) { return evaluateFast(x, a, depth + 1); };
   switch (node.k) {
-    case Node::CONST: return scv(node.v);
+    case Node::CONST: return FastVal::scalar(node.v);
     case Node::LIST:
     case Node::TUPLE: {
-      Val v;
-      v.k = Val::LIST;
+      FastVal v;
+      v.k = FastVal::LIST;
+      v.list.reserve(node.kids.size());
       for (const Node& e : node.kids) v.list.push_back(ev(e));
       return v;
     }
     case Node::NAME: {
-      auto v = attribute(a, node.id);
+      auto v = attributeFast(a, node.id);
       if (!v) throw Error("Name '" + node.id + "' is not defined");
-      return arrv(std::move(*v));
+      return std::move(*v);
     }
     case Node::COMPARE: {
-      Val left = ev(node.kids[0]);
-      std::optional<Val> result;
+      FastVal left = ev(node.kids[0]);
+      std::optional<FastVal> result;
       for (size_t j = 0; j < node.ops.size(); ++j) {
         const string& op = node.ops[j];
-        Val right = ev(node.kids[j + 1]);
-        Val r;
+        FastVal right = ev(node.kids[j + 1]);
+        FastVal r;
         if (op == "in" || op == "not in") {
-          if (right.k == Val::SC) throw Error("Argument is not iterable");
-          const bool invert = op == "not in";
-          vector<Q> pool = scalars(right);
-          auto member = [](const Q& x, const vector<Q>& list) {
-            for (const Q& y : list) if (cmp("==", x, y)) return true;
-            return false;
-          };
-          if (left.k == Val::ARR) {
-            // `np.isin` makes the pool ONE array first, and numpy types a list holding any
-            // string as strings - so `res_id in [5, 6, '7']` matches nothing.
-            bool anyStr = false;
-            for (const Q& y : pool) anyStr = anyStr || y.t == Q::STR;
-            if (anyStr) for (Q& y : pool) y = Q::str(jsString(y));
-            vector<Q> out(left.arr.size());
-            for (size_t i = 0; i < out.size(); ++i) out[i] = qb(member(left.arr[i], pool) != invert);
-            r = arrv(std::move(out));
-          } else {
-            // A scalar on the left is Python's own `in`, which does not coerce.
-            r = scv(qb(member(left.k == Val::SC ? left.sc : Q::obj(), pool) != invert));
-          }
+          r = inFast(op == "not in", left, right);
         } else if (op == "is" || op == "is not") {
           throw Error("Unsupported comparison operator: " + op);
         } else {
-          r = elementwise(left, right, [&](const Q& x, const Q& y) { return qb(cmp(op, x, y)); });
+          r = cmpFast(op, left, right);
         }
-        result = result ? elementwise(*result, r, [](const Q& x, const Q& y) { return qb(truthy(x) && truthy(y)); })
-                        : r;
-        left = right;
+        if (!result) {
+          result = std::move(r);
+        } else if (result->k == FastVal::SC && r.k == FastVal::SC) {
+          result = FastVal::scalar(qb(truthy(result->sc) && truthy(r.sc)));
+        } else {
+          if (result->isArr() && r.isArr() && result->arrLen() != r.arrLen()) {
+            throw Error("operands could not be broadcast together");
+          }
+          const size_t len = result->isArr() ? result->arrLen() : (r.isArr() ? r.arrLen() : n);
+          vector<uint8_t> lhs = ensureBoolFast(*result, len);
+          const vector<uint8_t> rhs = ensureBoolFast(r, len);
+          for (size_t i = 0; i < len; ++i) lhs[i] = (lhs[i] && rhs[i]) ? 1 : 0;
+          result = FastVal::boolArr(std::move(lhs));
+        }
+        left = std::move(right);
       }
-      return *result;
+      return std::move(*result);
     }
     case Node::BOOL: {
-      vector<uint8_t> acc = ensureBool(ev(node.kids[0]), n);
+      const bool isAnd = node.op == "and";
+      vector<uint8_t> acc = ensureBoolMove(ev(node.kids[0]), n);
       for (size_t k = 1; k < node.kids.size(); ++k) {
-        const vector<uint8_t> v = ensureBool(ev(node.kids[k]), n);
-        for (size_t i = 0; i < n; ++i) acc[i] = node.op == "and" ? (acc[i] && v[i]) : (acc[i] || v[i]);
+        const FastVal rv = ev(node.kids[k]);
+        if (rv.k == FastVal::BOOL_ARR && rv.bArr.size() == n) {
+          if (isAnd) { for (size_t i = 0; i < n; ++i) acc[i] &= rv.bArr[i]; }
+          else       { for (size_t i = 0; i < n; ++i) acc[i] |= rv.bArr[i]; }
+        } else {
+          const vector<uint8_t> v = ensureBoolFast(rv, n);
+          if (isAnd) { for (size_t i = 0; i < n; ++i) acc[i] &= v[i]; }
+          else       { for (size_t i = 0; i < n; ++i) acc[i] |= v[i]; }
+        }
       }
-      return arrv(nums(acc));
+      return FastVal::boolArr(std::move(acc));
     }
     case Node::BINOP: {
       if (node.op != "&" && node.op != "|") throw Error("Unsupported binary operation: " + node.op);
-      vector<uint8_t> acc = ensureBool(ev(node.kids[0]), n);
+      const bool isAnd = node.op == "&";
+      vector<uint8_t> acc = ensureBoolMove(ev(node.kids[0]), n);
       for (size_t k = 1; k < node.kids.size(); ++k) {
-        const vector<uint8_t> rhs = ensureBool(ev(node.kids[k]), n);
-        for (size_t i = 0; i < n; ++i) acc[i] = node.op == "&" ? (acc[i] && rhs[i]) : (acc[i] || rhs[i]);
+        const FastVal rv = ev(node.kids[k]);
+        if (rv.k == FastVal::BOOL_ARR && rv.bArr.size() == n) {
+          if (isAnd) { for (size_t i = 0; i < n; ++i) acc[i] &= rv.bArr[i]; }
+          else       { for (size_t i = 0; i < n; ++i) acc[i] |= rv.bArr[i]; }
+        } else {
+          const vector<uint8_t> rhs = ensureBoolFast(rv, n);
+          if (isAnd) { for (size_t i = 0; i < n; ++i) acc[i] &= rhs[i]; }
+          else       { for (size_t i = 0; i < n; ++i) acc[i] |= rhs[i]; }
+        }
       }
-      vector<Q> out(n);
-      for (size_t i = 0; i < n; ++i) out[i] = qb(acc[i]);
-      return arrv(std::move(out));
+      return FastVal::boolArr(std::move(acc));
     }
     case Node::UNARY: {
-      const Val v = ev(node.kids[0]);
+      FastVal v = ev(node.kids[0]);
       if (node.op == "not" || node.op == "~") {
-        vector<uint8_t> b = ensureBool(v, n);
-        for (auto& x : b) x = !x;
-        return arrv(nums(b));
+        vector<uint8_t> b = ensureBoolMove(std::move(v), n);
+        for (auto& x : b) x ^= 1u;
+        return FastVal::boolArr(std::move(b));
       }
       auto check = [&](const Q& x) {
         if (x.t == Q::STR) throw Error("bad operand type for unary " + node.op + ": 'str'");
         if (node.op == "+") return x;
         return Q::num(-toNumber(x));
       };
-      if (v.k == Val::SC) return scv(check(v.sc));
-      vector<Q> out = scalars(v);
+      if (v.k == FastVal::SC) return FastVal::scalar(check(v.sc));
+      if (v.isNumArr()) {
+        const size_t len = v.arrLen();
+        if (node.op == "+") {
+          vector<double> out(len);
+          for (size_t i = 0; i < len; ++i) out[i] = v.numAt(i);
+          return FastVal::dblArr(std::move(out));
+        }
+        vector<double> out(len);
+        for (size_t i = 0; i < len; ++i) out[i] = -v.numAt(i);
+        return FastVal::dblArr(std::move(out));
+      }
+      vector<Q> out = toQVec(v);
       for (Q& x : out) x = check(x);
-      return arrv(std::move(out));
+      return FastVal::qVec(std::move(out));
     }
     case Node::CALL: {
       const Node& func = node.kids[0];
-      const vector<Node> args(node.kids.begin() + 1, node.kids.end());
+      const size_t nArgs = node.kids.size() - 1;
       if (func.k != Node::NAME) throw Error("Complex function calls not supported");
       const string& fn = func.id;
       if (fn != "apply_and_spread" && fn != "has_nan_coord" && fn != "has_bonds" && fn != "sa_mask" &&
@@ -1214,61 +2066,99 @@ inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) 
         throw Error("Function '" + fn + "' is not defined");
       }
       if (fn == "apply_and_spread") {
-        if (args.size() != 3 || node.keywords) {
+        if (nArgs != 3 || node.keywords) {
           throw Error("Function 'apply_and_spread' expects level, data, and reduction arguments");
         }
-        const Val level = ev(args[0]), data = ev(args[1]), red = ev(args[2]);
-        if (level.k != Val::SC || level.sc.t != Q::STR) throw Error("apply_and_spread() level must be a string");
-        if (red.k != Val::SC || red.sc.t != Q::STR) throw Error("apply_and_spread() reduction must be a string");
+        const FastVal level = ev(node.kids[1]), data = ev(node.kids[2]), red = ev(node.kids[3]);
+        if (level.k != FastVal::SC || level.sc.t != Q::STR) throw Error("apply_and_spread() level must be a string");
+        if (red.k != FastVal::SC || red.sc.t != Q::STR) throw Error("apply_and_spread() reduction must be a string");
         const Reduction* reduce = reduction(red.sc.s);
         if (!reduce) throw Error("Unknown apply_and_spread() reduction '" + red.sc.s + "'");
-        if (data.k == Val::SC || scalars(data).size() != n) {
+        const size_t dataLen = data.k == FastVal::LIST ? data.list.size() : (data.isArr() ? data.arrLen() : 0);
+        if (data.k == FastVal::SC || dataLen != n) {
           throw Error("apply_and_spread() data must have one value per atom");
         }
-        const vector<Q> values = scalars(data);
         const string& lv = level.sc.s;
         if (lv == "atom") throw Error("Apply and spread does not make sense for atom level.");
-        if (lv == "residue") return arrv(spreadSegments(residueStarts(a), n, values, *reduce));
-        if (lv == "token") return arrv(spreadSegments(tokenStartsNoStop(a), n, values, *reduce));
+        if (lv == "residue") {
+          const vector<int> starts = residueStarts(a);
+          if (data.isNumArr()) return spreadNumericSegments(starts, n, data, red.sc.s);
+          return FastVal::qVec(spreadSegments(starts, n, toQVec(data), *reduce));
+        }
+        if (lv == "token") {
+          const vector<int> starts = tokenStartsNoStop(a);
+          if (data.isNumArr()) return spreadNumericSegments(starts, n, data, red.sc.s);
+          return FastVal::qVec(spreadSegments(starts, n, toQVec(data), *reduce));
+        }
         if (lv == "chain" || lv == "molecule" || lv == "system") {
-          vector<string> key(n, "1");
-          if (lv == "chain") key = a.ids.chainIid.size() == n ? a.ids.chainIid : a.site.chainId;
-          if (lv == "molecule") {
-            if (a.ids.moleculeId.size() != n) throw Error("no molecule_id annotation");
-            for (size_t i = 0; i < n; ++i) key[i] = std::to_string(a.ids.moleculeId[i]);
+          if (lv == "system") {
+            if (n == 0) return FastVal::qVec({});
+            if (data.isNumArr()) {
+              vector<int> s0 = {0};
+              return spreadNumericSegments(s0, n, data, red.sc.s);
+            }
+            const vector<Q> values = toQVec(data);
+            return FastVal::qVec(vector<Q>(n, (*reduce)(values)));
           }
-          std::map<string, vector<size_t>> groups;
-          for (size_t i = 0; i < n; ++i) groups[key[i]].push_back(i);
+          vector<vector<size_t>> groups;
+          if (lv == "chain") {
+            const vector<string>& key = a.ids.chainIid.size() == n ? a.ids.chainIid : a.site.chainId;
+            std::unordered_map<string, size_t> gMap;
+            for (size_t i = 0; i < n; ++i) {
+              auto [it, ins] = gMap.emplace(key[i], groups.size());
+              if (ins) groups.emplace_back();
+              groups[it->second].push_back(i);
+            }
+          } else {
+            if (a.ids.moleculeId.size() != n) throw Error("no molecule_id annotation");
+            std::unordered_map<int, size_t> gMap;
+            for (size_t i = 0; i < n; ++i) {
+              auto [it, ins] = gMap.emplace(a.ids.moleculeId[i], groups.size());
+              if (ins) groups.emplace_back();
+              groups[it->second].push_back(i);
+            }
+          }
+          if (data.isNumArr()) return spreadNumericGroups(groups, n, data, red.sc.s);
+          const vector<Q> values = toQVec(data);
           vector<Q> spread(n);
-          for (const auto& [g, idx] : groups) {
+          for (const auto& idx : groups) {
             vector<Q> xs;
+            xs.reserve(idx.size());
             for (const size_t i : idx) xs.push_back(values[i]);
             const Q r = (*reduce)(xs);
             for (const size_t i : idx) spread[i] = r;
           }
-          return arrv(std::move(spread));
+          return FastVal::qVec(std::move(spread));
         }
         throw Error("'" + lv + "' is not a valid Level");
       }
       if (fn == "sel" || fn == "sa_mask") {
-        if (args.size() != 1 || node.keywords) throw Error("Function '" + fn + "' expects a single argument");
-        const Val arg = ev(args[0]);
-        if (arg.k != Val::SC || arg.sc.t != Q::STR) throw Error("Function '" + fn + "' argument must evaluate to a string");
-        return arrv(fn == "sel" ? pathMask(a, arg.sc.s) : saMask(a, arg.sc.s));
+        if (nArgs != 1 || node.keywords) throw Error("Function '" + fn + "' expects a single argument");
+        const FastVal arg = ev(node.kids[1]);
+        if (arg.k != FastVal::SC || arg.sc.t != Q::STR) throw Error("Function '" + fn + "' argument must evaluate to a string");
+        return FastVal::boolArr(fn == "sel" ? pathMaskBool(a, arg.sc.s) : saMaskBool(a, arg.sc.s));
       }
-      if (!args.empty() || node.keywords) throw Error("Function '" + fn + "' does not accept arguments");
-      vector<Q> out(n, qb(false));
+      if (nArgs != 0 || node.keywords) throw Error("Function '" + fn + "' does not accept arguments");
+      vector<uint8_t> out(n, 0);
       if (fn == "has_nan_coord") {
         for (size_t i = 0; i < n; ++i) {
-          out[i] = qb(std::isnan(a.site.x[i]) || std::isnan(a.site.y[i]) || std::isnan(a.site.z[i]));
+          out[i] = (std::isnan(a.site.x[i]) || std::isnan(a.site.y[i]) || std::isnan(a.site.z[i])) ? 1 : 0;
         }
       } else {
-        for (const cif::Bond& b : a.bonds) { out[b.u] = qb(true); out[b.v] = qb(true); }
+        for (const cif::Bond& b : a.bonds) { out[b.u] = 1; out[b.v] = 1; }
       }
-      return arrv(std::move(out));
+      return FastVal::boolArr(std::move(out));
     }
   }
   throw Error("Unsupported node type");
+}
+
+}  // namespace detail
+
+// ---------------------------------------------------------------- the evaluator
+
+inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) {
+  return detail::toPublicVal(detail::evaluateFast(node, a, depth));
 }
 
 }  // namespace query
@@ -1281,7 +2171,7 @@ inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) 
 inline vector<uint8_t> evalSelection(const atoms::AtomArray& a, const string& expr) {
   try {
     const query::Node tree = query::Parser(expr).parse();
-    return query::ensureBool(query::evaluate(tree, a), a.n());
+    return query::detail::ensureBoolMove(query::detail::evaluateFast(tree, a), a.n());
   } catch (const query::SyntaxError& e) {
     fprintf(stderr, "invalid selection '%s': %s\n", expr.c_str(), e.what());
   } catch (const std::exception& e) {
