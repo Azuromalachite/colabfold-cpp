@@ -127,6 +127,17 @@ int main() {
       f.ints["entity_id"].pop_back();
       expectThrows([&] { (void)steeringTables(f, emptyStereo, nullptr); }, "entity_id/asym_id mismatch must throw");
     }
+    {
+      Features f = baseF;
+      f.ints["asym_id"] = {-1, 0};
+      f.ints["entity_id"] = {0, 0};
+      expectThrows([&] { (void)steeringTables(f, emptyStereo, nullptr); }, "negative asym_id alongside 0 must throw");
+    }
+    {
+      Features f = baseF;
+      f.atomAsym.clear();
+      expectThrows([&] { (void)steeringTables(f, emptyStereo, nullptr); }, "truncated atomAsym before Graph() must throw");
+    }
   }
   std::printf("PASS steeringTables bounds & overflow guards\n");
 
@@ -139,15 +150,18 @@ int main() {
         "      'CA_CB':\n"
         "        - 1.52\n"
         "        - 0.02\n"
+        "      no_colon_line\n"
+        "        - 7.77\n"
+        "        - 0.77\n"
         "      'CA_CB:\n"
         "        - 9.99\n"
         "        - 0.99\n"
         "      ':\n"
         "        - 8.88\n"
-        "        - 0.88\n"
-        "      no_colon_line\n");
+        "        - 0.88\n");
     const auto& ala = st.bonds.at("ALA");
-    require(ala.count("CA_CB") == 1 && ala.at("CA_CB")[0] == 1.52, "properly quoted key parsed");
+    require(ala.count("CA_CB") == 1 && ala.at("CA_CB")[0] == 1.52,
+            "properly quoted key parsed and not overwritten by colon-less line");
     require(ala.count("C_CA") == 0 && ala.count("CA_C") == 0, "unclosed quote key must not truncate into CA_C");
   }
   std::printf("PASS parseStereoTables quote & missing-colon guards\n");

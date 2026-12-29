@@ -368,7 +368,7 @@ inline Stereo parseStereoTables(const std::string& text) {
     if (line.compare(0, 2, "- ") == 0) { list.push_back(std::strtod(line.c_str() + 2, nullptr)); continue; }
     flush();
     size_t colon = line.rfind(':');
-    if (colon == std::string::npos) continue;
+    if (colon == std::string::npos) { key.clear(); continue; }
     std::string k = line.substr(0, colon);
     if (k.size() >= 2 && (k.front() == '\'' || k.front() == '"') && k.back() == k.front())
       k = k.substr(1, k.size() - 2);
@@ -947,11 +947,15 @@ inline std::string_view joinCanon(std::string_view a, std::string_view mid, std:
 inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, const CcdReader* ccd, double sigmaTolerance = 10.0,
                                      const std::map<std::string, std::string>* userCcd = nullptr) {
   SteeringTables T;
-  Graph g(F, /*populateSets=*/false);
+  if (F.names.size() > (size_t)INT32_MAX) throw std::runtime_error("BioEmu2: atom count exceeds int32");
   const int n = (int)F.names.size(), nPad = F.atomsPadded;
   if (nPad < n) throw std::runtime_error("BioEmu2: padded atom count is too small");
-  if (F.element.size() != (size_t)n || F.atomAsym.size() != (size_t)n)
+  if (F.element.size() != (size_t)n || F.atomAsym.size() != (size_t)n ||
+      F.labels.size() != (size_t)n || F.molType.size() != (size_t)n ||
+      F.residueType.size() != (size_t)n || F.tokenIdxAtAtom.size() != (size_t)n ||
+      F.residueIdx.size() != (size_t)n)
     throw std::runtime_error("BioEmu2: steering feature atom arrays do not match atom count");
+  Graph g(F, /*populateSets=*/false);
   std::vector<int> chain(nPad, 0), pad(nPad, 0);
   std::vector<float> radius(nPad, 0.f);
   const auto& vdw = vdwRadii();
@@ -967,10 +971,10 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   if (entity.size() != asym.size()) throw std::runtime_error("BioEmu2: entity_id and asym_id lengths differ");
   int nChains = 0;
   if (!asym.empty()) {
-    const int maxAsym = *std::max_element(asym.begin(), asym.end());
-    if (maxAsym < 0 || maxAsym >= INT32_MAX)
+    const auto [minIt, maxIt] = std::minmax_element(asym.begin(), asym.end());
+    if (*minIt < 0 || *maxIt >= INT32_MAX)
       throw std::runtime_error("BioEmu2: asym_id out of valid range in steeringTables");
-    nChains = maxAsym + 1;
+    nChains = *maxIt + 1;
   }
   std::vector<int> sizes(nChains, 0);
   for (int a = 0; a < nPad; ++a) {
