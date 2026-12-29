@@ -18,14 +18,20 @@
 // <offset> <strides>`, `z <name> <length>`, `c`/`I <name> <length> <values>`, `m <name> <value>`.
 #pragma once
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include "af3_weights.h"
@@ -37,132 +43,314 @@ namespace lf::weights {
 struct Af2Part { std::vector<long long> dims, dstStride, srcStride; long long dst = 0; std::string src; long long off = 0; };
 struct Af2Tensor { std::string module, param; std::vector<long long> shape; std::vector<Af2Part> parts; bool zeros = false; };
 
-inline std::vector<long long> rowMajor(const std::vector<long long>& shape) {
-  std::vector<long long> s(shape.size(), 1);
-  for (size_t k = 0; k < shape.size(); ++k)
-    if (shape[k] < 0) throw std::runtime_error("negative dimension in rowMajor");
-  for (int k = (int)shape.size() - 2; k >= 0; --k) s[k] = mulChecked(s[k + 1], shape[k + 1], "rowMajor");
-  return s;
+namespace af2_detail {
+
+inline void replaceAllInPlace(std::string& s, std::string_view from, std::string_view to) {
+  if (from.empty()) return;
+  size_t at = s.find(from);
+  if (at == std::string::npos) return;
+  do {
+    s.replace(at, from.size(), to);
+    at = s.find(from, at + to.size());
+  } while (at != std::string::npos);
 }
 
-inline std::string replaceAll(std::string s, const std::string& from, const std::string& to) {
-  for (size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) s.replace(at, from.size(), to);
-  return s;
+inline void appendUint(std::string& out, uint64_t v) {
+  char buf[24];
+  char* p = buf + sizeof(buf);
+  do {
+    *--p = static_cast<char>('0' + (v % 10));
+    v /= 10;
+  } while (v != 0);
+  out.append(p, static_cast<size_t>((buf + sizeof(buf)) - p));
 }
 
-// one parameter: the section of the graph its record's path falls in, its path within that section, and the record
-struct Af2Leaf { std::string section, path, tensor; };
-
-// the parameter tables' sections and the module path each starts at
-inline std::map<std::string, std::string> af2SectionPrefixes(bool multimer) {
-  return {{"evoformerStack", "evoformer/evoformer_iteration/"}, {"extraMsaStack", "evoformer/extra_msa_stack/"},
-          {"embedding", "evoformer/"}, {"templateEmbedding", multimer ? "evoformer/" : "evoformer/template_embedding/"},
-          {"templateSingle", "evoformer/"}, {"structureModule", "structure_module/"}, {"confidenceHeads", ""}};
+inline void appendInt(std::string& out, long long v) {
+  if (v < 0) {
+    out.push_back('-');
+    appendUint(out, 0ULL - static_cast<uint64_t>(v));
+  } else {
+    appendUint(out, static_cast<uint64_t>(v));
+  }
 }
 
-// every AF2 weight line for the leaves: `shapes` the records they name
-inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves, const Shapes& shapes, bool multimer) {
-  std::vector<Af2Tensor> out;
-  using Leaf = Af2Leaf;
-  const std::map<std::string, std::string> PREFIX = af2SectionPrefixes(multimer);
-  auto identity = [&](const std::string& key, const std::string& src) {
-    Af2Tensor t;
-    size_t cut = key.rfind('/');
-    t.module = key.substr(0, cut); t.param = key.substr(cut + 1);
-    t.shape = shapes.dims(src);
-    Af2Part p;
-    p.dims = t.shape; p.dstStride = rowMajor(t.shape); p.srcStride = p.dstStride; p.src = src;
-    for (size_t k = 0; k < p.dims.size(); ++k) if (p.dims[k] == 1) p.srcStride[k] = 0;    // (make_map.py: a unit axis steps nowhere)
-    t.parts.push_back(p);
-    return t;
-  };
-  // the structure module's invariant point attention, split and reshaped (read off its shapes)
-  std::map<std::string, std::string> ipa;          // leaf name -> bundle tensor
-  for (auto& L : leaves)
-    if (L.section == "structureModule" && L.path.find("invariant_point_attention/") != std::string::npos) ipa[L.path.substr(L.path.rfind("invariant_point_attention/") + 26)] = L.tensor;
-  // ALL of a section absent is a template-free model; SOME of it absent is a broken bundle - refused, as the page's
-  // DeltaTensorStore refuses it, rather than folded with a stage missing a tensor
-  std::map<std::string, std::pair<int, int>> presence;     // section -> (present, absent)
-  for (auto& L : leaves) (shapes.has(L.tensor) ? presence[L.section].first : presence[L.section].second)++;
-  for (auto& [section, n] : presence)
+inline void appendJoinedSlice(std::string& out, const long long* data, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    if (i) out.push_back(' ');
+    appendInt(out, data[i]);
+  }
+}
+
+struct PairViewHash {
+  size_t operator()(const std::pair<std::string_view, std::string_view>& p) const noexcept {
+    const size_t h1 = std::hash<std::string_view>{}(p.first);
+    const size_t h2 = std::hash<std::string_view>{}(p.second);
+    return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+  }
+};
+
+inline bool startsWith(std::string_view s, std::string_view prefix) noexcept {
+  return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
+inline std::string_view sectionPrefixView(std::string_view section, bool multimer) {
+  if (section == "evoformerStack") return "evoformer/evoformer_iteration/";
+  if (section == "extraMsaStack") return "evoformer/extra_msa_stack/";
+  if (section == "embedding") return "evoformer/";
+  if (section == "templateEmbedding") return multimer ? "evoformer/" : "evoformer/template_embedding/";
+  if (section == "templateSingle") return "evoformer/";
+  if (section == "structureModule") return "structure_module/";
+  if (section == "confidenceHeads") return "";
+  throw std::out_of_range("unknown AF2 section");
+}
+
+inline const std::vector<long long>& checkedDims(const std::vector<long long>* cached, std::string_view name) {
+  if (!cached || cached->empty())
+    throw std::runtime_error("no shape for " + std::string(name) + "; a width cannot be derived from it");
+  return *cached;
+}
+
+inline size_t pushSlice(std::vector<long long>& arena, const long long* src, size_t n) {
+  const size_t off = arena.size();
+  arena.insert(arena.end(), src, src + n);
+  return off;
+}
+
+inline size_t pushSlice(std::vector<long long>& arena, std::initializer_list<long long> vals) {
+  const size_t off = arena.size();
+  arena.insert(arena.end(), vals.begin(), vals.end());
+  return off;
+}
+
+inline size_t pushSliceFromArena(std::vector<long long>& arena, size_t srcOff, size_t n) {
+  const size_t outOff = arena.size();
+  arena.resize(outOff + n);
+  for (size_t k = 0; k < n; ++k) arena[outOff + k] = arena[srcOff + k];
+  return outOff;
+}
+
+inline size_t pushRowMajor(std::vector<long long>& arena, size_t shapeOff, size_t rank) {
+  const size_t outOff = arena.size();
+  arena.resize(outOff + rank, 1);
+  for (size_t k = 0; k < rank; ++k)
+    if (arena[shapeOff + k] < 0) throw std::runtime_error("negative dimension in rowMajor");
+  for (int k = static_cast<int>(rank) - 2; k >= 0; --k)
+    arena[outOff + k] = mulChecked(arena[outOff + k + 1], arena[shapeOff + k + 1], "rowMajor");
+  return outOff;
+}
+
+struct LeafView { std::string_view section, path, tensor; };
+
+struct FastPart {
+  size_t rank = 0;
+  size_t dimsOff = 0, dstStrideOff = 0, srcStrideOff = 0;
+  long long dst = 0, off = 0;
+  std::string_view src;
+};
+
+struct FastTensor {
+  std::string key;
+  size_t cut = 0;
+  size_t shapeOff = 0, shapeRank = 0;
+  size_t partOff = 0, partCount = 0;
+  bool zeros = false;
+};
+
+inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leaves,
+                                              const std::vector<const std::vector<long long>*>& leafShape,
+                                              const Shapes& shapes,
+                                              bool multimer) {
+  constexpr std::string_view kIpa = "invariant_point_attention/";
+  constexpr std::string_view kTri = "triangle_multiplication_";
+  constexpr std::string_view kLeftProj = "/left_projection/";
+  constexpr std::string_view kLeftGate = "/left_gate/";
+  constexpr std::string_view kRightProj = "/right_projection/";
+  constexpr std::string_view kRightGate = "/right_gate/";
+
+  const size_t nLeaves = leaves.size();
+  std::vector<long long> arena;
+  arena.reserve(nLeaves * 10 + 64);
+  std::vector<FastPart> parts;
+  parts.reserve(nLeaves + 128);
+  std::vector<FastTensor> out;
+  out.reserve(nLeaves + 8);
+
+  // Single pre-pass: collect IPA leaf suffixes, index triangle-mult right halves,
+  // and check per-section presence (ALL absent = template-free; SOME absent = broken bundle, refused).
+  std::unordered_map<std::string_view, std::string_view> ipa;
+  std::unordered_map<std::pair<std::string_view, std::string_view>, std::string_view, PairViewHash> rightLookup;
+  std::map<std::string_view, std::pair<int, int>> presence;     // section -> (present, absent)
+  for (size_t i = 0; i < nLeaves; ++i) {
+    const auto& L = leaves[i];
+    (leafShape[i] ? presence[L.section].first : presence[L.section].second)++;
+    if (L.section == "structureModule") {
+      const size_t ipaPos = L.path.rfind(kIpa);
+      if (ipaPos != std::string_view::npos) ipa[L.path.substr(ipaPos + kIpa.size())] = L.tensor;
+    }
+    if (L.path.find(kRightProj) != std::string_view::npos || L.path.find(kRightGate) != std::string_view::npos) {
+      rightLookup[{L.section, L.path}] = L.tensor;
+    }
+  }
+  for (const auto& [section, n] : presence)
     if (n.first && n.second)
-      throw std::runtime_error(section + " is only partly in this bundle (" + std::to_string(n.second) + " of " +
+      throw std::runtime_error(std::string(section) + " is only partly in this bundle (" + std::to_string(n.second) + " of " +
                                std::to_string(n.first + n.second) + " tensors absent)");
-  for (auto& L : leaves) {
-    if (!shapes.has(L.tensor)) continue;            // (a delta model's absent tensors: a template-free model's template embedder)
-    std::string path = L.path;
+
+  auto makeIdentity = [&](std::string wkey, std::string_view src, const std::vector<long long>* cached) -> FastTensor {
+    const auto& sh = checkedDims(cached, src);
+    const size_t rank = sh.size();
+    const size_t shapeOff = pushSlice(arena, sh.data(), rank);
+    const size_t dstOff = pushRowMajor(arena, shapeOff, rank);
+    const size_t srcOff = pushSliceFromArena(arena, dstOff, rank);
+    for (size_t k = 0; k < rank; ++k) if (arena[shapeOff + k] == 1) arena[srcOff + k] = 0;    // (make_map.py: a unit axis steps nowhere)
+    const size_t pOff = parts.size();
+    parts.push_back({rank, shapeOff, dstOff, srcOff, 0, 0, src});
+    const size_t cut = wkey.rfind('/');
+    return FastTensor{std::move(wkey), cut, shapeOff, rank, pOff, 1, false};
+  };
+
+  // Lazily validated IPA dimensions (computed once on the first IPA leaf, preserving exact throw timing).
+  const bool hasIpaQPointBias = ipa.find("q_point_local/bias") != ipa.end();
+  bool ipaReady = false;
+  long long H = 0, Pq = 0, Pkv = 0, S = 0, C = 0;
+  long long hPkv = 0, hPq = 0, h3Pkv = 0, h3Pq = 0, hS = 0, twoS = 0, twoHS = 0;
+  auto ensureIpa = [&]() {
+    if (ipaReady) return;
+    for (const char* req : {"trainable_point_weights", "kv_point_local/bias", "q_scalar/bias", "q_scalar/weights"}) {
+      if (ipa.find(req) == ipa.end()) throw std::runtime_error(std::string("missing IPA tensor: ") + req);
+    }
+    const std::string tpw(ipa.at("trainable_point_weights"));
+    const std::string qpb(ipa.at("q_point_local/bias"));
+    const std::string kvpb(ipa.at("kv_point_local/bias"));
+    const std::string qsb(ipa.at("q_scalar/bias"));
+    const std::string qsw(ipa.at("q_scalar/weights"));
+    H = shapes.dims(tpw)[0];
+    if (H <= 0 || H > LLONG_MAX / 3) throw std::runtime_error("invalid IPA head count H=" + std::to_string(H));
+    Pq = shapes.size(qpb) / (3 * H);
+    Pkv = shapes.size(kvpb) / (3 * H);
+    S = shapes.size(qsb) / H;
+    C = shapes.dims(qsw)[0];
+    if (Pq < 0 || Pkv < Pq || S < 0 || C < 0)
+      throw std::runtime_error("invalid IPA tensor dimensions");
+    hPkv = mulChecked(H, Pkv, "IPA");
+    hPq = mulChecked(H, Pq, "IPA");
+    h3Pkv = mulChecked(3, hPkv, "IPA");
+    h3Pq = mulChecked(3, hPq, "IPA");
+    hS = mulChecked(H, S, "IPA");
+    twoS = mulChecked(2, S, "IPA");
+    twoHS = mulChecked(2, hS, "IPA");
+    ipaReady = true;
+  };
+
+  std::string pathBuf, key, rightPath;
+  for (size_t i = 0; i < nLeaves; ++i) {
+    const auto& L = leaves[i];
+    const std::vector<long long>* sh = leafShape[i];
+    if (!sh) continue;            // (a delta model's absent tensors: a template-free model's template embedder)
+
+    std::string_view pathView = L.path;
     if (L.section == "confidenceHeads") {
-      path = replaceAll(replaceAll(path, "predictedLddt/", "predicted_lddt_head/"), "predictedAlignedError/", "predicted_aligned_error_head/");
+      if (pathView.find("predictedLddt/") != std::string_view::npos ||
+          pathView.find("predictedAlignedError/") != std::string_view::npos) {
+        pathBuf.assign(L.path);
+        replaceAllInPlace(pathBuf, "predictedLddt/", "predicted_lddt_head/");
+        replaceAllInPlace(pathBuf, "predictedAlignedError/", "predicted_aligned_error_head/");
+        pathView = pathBuf;
+      }
     }
-    std::string key = PREFIX.at(L.section) + path;
-    if (key.find("triangle_multiplication_") != std::string::npos) {     // (the triangle multiplications' own names)
-      key = replaceAll(key, "/layer_norm_input/", "/left_norm_input/");
-      key = replaceAll(key, "/center_layer_norm/", "/center_norm/");
+    const std::string_view pref = sectionPrefixView(L.section, multimer);
+    key.clear();
+    key.reserve(2 + pref.size() + pathView.size() + 32);
+    key.append("w/");
+    key.append(pref);
+    key.append(pathView);
+
+    const bool isTriMult = key.find(kTri) != std::string::npos;
+    if (isTriMult) {     // (the triangle multiplications' own names)
+      replaceAllInPlace(key, "/layer_norm_input/", "/left_norm_input/");
+      replaceAllInPlace(key, "/center_layer_norm/", "/center_norm/");
     }
-    if (L.section == "embedding") key = replaceAll(key, "evoformer/pair_activiations/", "evoformer/~_relative_encoding/position_activations/");
-    key = replaceAll(key, "/affine_update/", "/quat_rigid/rigid/");
+    if (L.section == "embedding")
+      replaceAllInPlace(key, "evoformer/pair_activiations/", "evoformer/~_relative_encoding/position_activations/");
+    replaceAllInPlace(key, "/affine_update/", "/quat_rigid/rigid/");
+
     // the triangle multiplications' fused projection and gate: left half, then right
-    bool left = key.find("/left_projection/") != std::string::npos || key.find("/left_gate/") != std::string::npos;
-    bool right = key.find("/right_projection/") != std::string::npos || key.find("/right_gate/") != std::string::npos;
-    if (right && key.find("triangle_multiplication_") != std::string::npos) continue;     // (placed with its left half)
-    if (left && key.find("triangle_multiplication_") != std::string::npos) {
-      std::string fused = replaceAll(replaceAll(key, "/left_projection/", "/projection/"), "/left_gate/", "/gate/");
-      std::string rightPath = replaceAll(replaceAll(L.path, "/left_projection/", "/right_projection/"), "/left_gate/", "/right_gate/");
-      std::string rightTensor;
-      for (auto& R : leaves) if (R.section == L.section && R.path == rightPath) rightTensor = R.tensor;
-      if (rightTensor.empty()) throw std::runtime_error(L.path + " has no right half in the bundle");
-      Af2Tensor t;
-      size_t cut = fused.rfind('/');
-      t.module = "w/" + fused.substr(0, cut); t.param = fused.substr(cut + 1);
-      auto half = shapes.dims(L.tensor);
-      if (half.back() < 0 || half.back() > LLONG_MAX / 2)
-        throw std::runtime_error(L.tensor + ": invalid half projection width");
-      t.shape = half; t.shape.back() *= 2;
-      for (int side = 0; side < 2; ++side) {
-        Af2Part p;
-        p.dims = half; p.dstStride = rowMajor(t.shape); p.srcStride = rowMajor(half); p.dst = side ? half.back() : 0;
-        p.src = side ? rightTensor : L.tensor;
-        t.parts.push_back(p);
+    if (isTriMult) {
+      if (key.find(kRightProj) != std::string::npos || key.find(kRightGate) != std::string::npos) continue;
+      if (key.find(kLeftProj) != std::string::npos || key.find(kLeftGate) != std::string::npos) {
+        replaceAllInPlace(key, kLeftProj, "/projection/");
+        replaceAllInPlace(key, kLeftGate, "/gate/");
+        rightPath.assign(L.path);
+        replaceAllInPlace(rightPath, kLeftProj, kRightProj);
+        replaceAllInPlace(rightPath, kLeftGate, kRightGate);
+        std::string_view rightTensor;
+        if (rightPath == L.path) {
+          for (const auto& R : leaves)
+            if (R.section == L.section && R.path == rightPath) rightTensor = R.tensor;
+        } else {
+          auto rit = rightLookup.find({L.section, rightPath});
+          if (rit != rightLookup.end()) rightTensor = rit->second;
+        }
+        if (rightTensor.empty()) throw std::runtime_error(std::string(L.path) + " has no right half in the bundle");
+        const auto& half = checkedDims(sh, L.tensor);
+        if (half.back() < 0 || half.back() > LLONG_MAX / 2)
+          throw std::runtime_error(std::string(L.tensor) + ": invalid half projection width");
+        const size_t rank = half.size();
+        const size_t halfOff = pushSlice(arena, half.data(), rank);
+        const size_t shapeOff = pushSlice(arena, half.data(), rank);
+        arena[shapeOff + rank - 1] *= 2;
+        const size_t dstStrideOff = pushRowMajor(arena, shapeOff, rank);
+        const size_t srcStrideOff = pushRowMajor(arena, halfOff, rank);
+        const size_t pOff = parts.size();
+        parts.push_back({rank, halfOff, dstStrideOff, srcStrideOff, 0, 0, L.tensor});
+        parts.push_back({rank, halfOff, dstStrideOff, srcStrideOff, half.back(), 0, rightTensor});
+        const size_t cut = key.rfind('/');
+        out.push_back({key, cut, shapeOff, rank, pOff, 2, false});
+        continue;
       }
-      out.push_back(t);
-      continue;
     }
-    if (L.path.find("invariant_point_attention/") != std::string::npos && ipa.count("q_point_local/bias")) {
-      std::string leaf = L.path.substr(L.path.rfind("invariant_point_attention/") + 26);
-      std::string base = PREFIX.at("structureModule") + L.path.substr(0, L.path.rfind("invariant_point_attention/") + 26);
-      for (const char* req : {"trainable_point_weights", "kv_point_local/bias", "q_scalar/bias", "q_scalar/weights"}) {
-        if (!ipa.count(req)) throw std::runtime_error(std::string("missing IPA tensor: ") + req);
-      }
-      long long H = shapes.dims(ipa.at("trainable_point_weights"))[0];
-      if (H <= 0 || H > LLONG_MAX / 3) throw std::runtime_error("invalid IPA head count H=" + std::to_string(H));
-      long long qPointSize = shapes.size(ipa.at("q_point_local/bias"));
-      long long kvPointSize = shapes.size(ipa.at("kv_point_local/bias"));
-      long long qScalarSize = shapes.size(ipa.at("q_scalar/bias"));
-      long long Pq = qPointSize / (3 * H), Pkv = kvPointSize / (3 * H);
-      long long S = qScalarSize / H, C = shapes.dims(ipa.at("q_scalar/weights"))[0];
-      if (Pq < 0 || Pkv < Pq || S < 0 || C < 0)
-        throw std::runtime_error("invalid IPA tensor dimensions");
+
+    const size_t ipaPos = L.path.rfind(kIpa);
+    if (ipaPos != std::string_view::npos && hasIpaQPointBias) {
+      ensureIpa();
+      const std::string_view leaf = L.path.substr(ipaPos + kIpa.size());
+      const std::string_view smPref = sectionPrefixView("structureModule", multimer);
+      std::string base;
+      base.reserve(2 + smPref.size() + ipaPos + kIpa.size());
+      base.append("w/");
+      base.append(smPref);
+      base.append(L.path.substr(0, ipaPos + kIpa.size()));
       // (`dims` the view's axes; the tensor's own shape folds a point projection's last two, [3, points], into one)
-      auto view = [&](const std::string& name, std::vector<long long> dims, long long off, std::vector<long long> srcStride) {
-        Af2Tensor t;
-        std::string k = "w/" + base + name;
-        size_t cut = k.rfind('/');
-        t.module = k.substr(0, cut); t.param = k.substr(cut + 1); t.shape = dims;
-        if (name.find("point_projection") != std::string::npos) { t.shape.pop_back(); t.shape.back() = 3 * dims.back(); }
-        Af2Part p; p.dims = dims; p.dstStride = rowMajor(dims); p.src = L.tensor; p.off = off; p.srcStride = srcStride;
-        t.parts.push_back(p);
-        out.push_back(t);
+      auto view = [&](std::string_view name, std::initializer_list<long long> dims, long long off, std::initializer_list<long long> srcStride) {
+        std::string wkey;
+        wkey.reserve(base.size() + name.size());
+        wkey.append(base);
+        wkey.append(name);
+        const size_t cut = wkey.rfind('/');
+        const size_t rank = dims.size();
+        const size_t dimsOff = pushSlice(arena, dims);
+        size_t shapeOff = dimsOff;
+        size_t shapeRank = rank;
+        if (name.find("point_projection") != std::string_view::npos) {
+          shapeOff = pushSliceFromArena(arena, dimsOff, rank - 1);
+          shapeRank = rank - 1;
+          arena[shapeOff + shapeRank - 1] = 3 * arena[dimsOff + rank - 1];
+        }
+        const size_t dstStrideOff = pushRowMajor(arena, dimsOff, rank);
+        const size_t srcStrideOff = pushSlice(arena, srcStride);
+        const size_t pOff = parts.size();
+        parts.push_back({rank, dimsOff, dstStrideOff, srcStrideOff, 0, off, L.tensor});
+        out.push_back({std::move(wkey), cut, shapeOff, shapeRank, pOff, 1, false});
       };
-      auto zeros = [&](const std::string& name, std::vector<long long> shape) {
-        Af2Tensor t;
-        std::string k = "w/" + base + name;
-        size_t cut = k.rfind('/');
-        t.module = k.substr(0, cut); t.param = k.substr(cut + 1); t.shape = shape; t.zeros = true;
-        out.push_back(t);
+      auto zeros = [&](std::string_view name, std::initializer_list<long long> shape) {
+        std::string wkey;
+        wkey.reserve(base.size() + name.size());
+        wkey.append(base);
+        wkey.append(name);
+        const size_t cut = wkey.rfind('/');
+        const size_t shapeOff = pushSlice(arena, shape);
+        out.push_back({std::move(wkey), cut, shapeOff, shape.size(), 0, 0, true});
       };
-      long long hPkv = mulChecked(H, Pkv, "IPA"), hPq = mulChecked(H, Pq, "IPA");
-      long long h3Pkv = mulChecked(3, hPkv, "IPA"), h3Pq = mulChecked(3, hPq, "IPA");
-      long long hS = mulChecked(H, S, "IPA"), twoS = mulChecked(2, S, "IPA"), twoHS = mulChecked(2, hS, "IPA");
       if (leaf == "kv_point_local/bias") {
         view("k_point_projection/point_projection/bias", {H, 3, Pq}, 0, {Pkv, hPkv, 1});
         view("v_point_projection/point_projection/bias", {H, 3, Pkv - Pq}, Pq, {Pkv, hPkv, 1});
@@ -185,119 +373,272 @@ inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves,
       } else if (leaf == "q_scalar/weights") {
         view("q_scalar_projection/weights", {C, H, S}, 0, {hS, S, 1});
       } else {
-        out.push_back(identity("w/" + key, L.tensor));
+        out.push_back(makeIdentity(key, L.tensor, sh));
       }
       continue;
     }
+
     // the 22-class target feature's projections read its last 21 rows
-    if (L.section == "embedding" && (path == "left_single/weights" || path == "right_single/weights" || path == "preprocess_1d/weights")
-        && shapes.dims(L.tensor)[0] == 22) {
-      Af2Tensor t = identity("w/" + key, L.tensor);
-      if (t.shape.size() < 2)
-        throw std::runtime_error(L.tensor + " has rank " + std::to_string(t.shape.size()) + "; expected at least 2");
-      long long width = t.shape[1];
-      t.shape[0] = 21;
-      t.parts[0].dims = t.shape; t.parts[0].off = width;
-      out.push_back(t);
+    if (L.section == "embedding" && (pathView == "left_single/weights" || pathView == "right_single/weights" || pathView == "preprocess_1d/weights")
+        && checkedDims(sh, L.tensor)[0] == 22) {
+      FastTensor t = makeIdentity(key, L.tensor, sh);
+      if (t.shapeRank < 2)
+        throw std::runtime_error(std::string(L.tensor) + " has rank " + std::to_string(t.shapeRank) + "; expected at least 2");
+      const long long width = arena[t.shapeOff + 1];
+      arena[t.shapeOff] = 21;
+      parts[t.partOff].dimsOff = t.shapeOff;
+      parts[t.partOff].off = width;
+      out.push_back(std::move(t));
       continue;
     }
     // a monomer's relative-position projection onto the multimer graph's 73 features (2 * 32 + 2 residue offsets,
     // same-entity, 2 * 2 + 2 chain offsets): its 65 residue-offset rows, the rest zero (alphafold3/af2/convert.py)
-    if (!multimer && L.section == "embedding" && path == "pair_activiations/weights") {
-      Af2Tensor t = identity("w/" + key, L.tensor);
-      t.shape[0] = 73;
-      out.push_back(t);
+    if (!multimer && L.section == "embedding" && pathView == "pair_activiations/weights") {
+      FastTensor t = makeIdentity(key, L.tensor, sh);
+      const size_t newShapeOff = pushSliceFromArena(arena, t.shapeOff, t.shapeRank);
+      arena[newShapeOff] = 73;
+      t.shapeOff = newShapeOff;
+      out.push_back(std::move(t));
       continue;
     }
-    out.push_back(identity("w/" + key, L.tensor));
+    out.push_back(makeIdentity(key, L.tensor, sh));
   }
+
   // the distogram head (af2 reads it for an oracle; only the monomer's bundle carries it)
-  if (shapes.has("af2DistogramHalfLogitsWeights")) {
-    out.push_back(identity("w/distogram_head/half_logits/weights", "af2DistogramHalfLogitsWeights"));
-    out.push_back(identity("w/distogram_head/half_logits/bias", "af2DistogramHalfLogitsBias"));
+  auto dhw = shapes.shape.find("af2DistogramHalfLogitsWeights");
+  if (dhw != shapes.shape.end()) {
+    auto dhb = shapes.shape.find("af2DistogramHalfLogitsBias");
+    out.push_back(makeIdentity("w/distogram_head/half_logits/weights", "af2DistogramHalfLogitsWeights", &dhw->second));
+    out.push_back(makeIdentity("w/distogram_head/half_logits/bias", "af2DistogramHalfLogitsBias",
+                               dhb == shapes.shape.end() ? nullptr : &dhb->second));
   }
   // a multimer checkpoint's own split projections (DeepMind's): no scalar biases, so zeros, as the bundle's are
-  if (!ipa.count("q_point_local/bias") && ipa.count("q_scalar_projection/weights")) {
+  if (!hasIpaQPointBias && ipa.find("q_scalar_projection/weights") != ipa.end()) {
     std::string base;
-    for (auto& L : leaves)
-      if (L.section == "structureModule" && L.path.find("invariant_point_attention/q_scalar_projection/") != std::string::npos)
-        base = "w/" + PREFIX.at("structureModule") + L.path.substr(0, L.path.rfind("invariant_point_attention/") + 26);
-    auto d = shapes.dims(ipa.at("q_scalar_projection/weights"));            // [C, H, S]
+    const std::string_view smPref = sectionPrefixView("structureModule", multimer);
+    for (auto it = leaves.rbegin(); it != leaves.rend(); ++it) {
+      if (it->section == "structureModule" &&
+          it->path.find("invariant_point_attention/q_scalar_projection/") != std::string_view::npos) {
+        const size_t rpos = it->path.rfind(kIpa);
+        base.reserve(2 + smPref.size() + rpos + kIpa.size());
+        base.append("w/");
+        base.append(smPref);
+        base.append(it->path.substr(0, rpos + kIpa.size()));
+        break;
+      }
+    }
+    const auto& d = shapes.dims(std::string(ipa.at("q_scalar_projection/weights")));            // [C, H, S]
     if (d.size() < 3)
       throw std::runtime_error("q_scalar_projection/weights has rank " + std::to_string(d.size()) + "; expected at least 3");
     for (const char* proj : {"q_scalar_projection", "k_scalar_projection", "v_scalar_projection"}) {
-      if (ipa.count(std::string(proj) + "/bias")) continue;
-      Af2Tensor t;
-      t.module = base + proj; t.param = "bias"; t.shape = {d[1], d[2]}; t.zeros = true;
-      out.push_back(t);
+      std::string biasKey(proj);
+      biasKey.append("/bias");
+      if (ipa.find(biasKey) != ipa.end()) continue;
+      std::string wkey;
+      wkey.reserve(base.size() + std::strlen(proj) + 5);
+      wkey.append(base);
+      wkey.append(proj);
+      wkey.append("/bias");
+      const size_t cut = wkey.rfind('/');
+      const size_t shapeOff = pushSlice(arena, {d[1], d[2]});
+      out.push_back({std::move(wkey), cut, shapeOff, 2, 0, 0, true});
     }
   }
-  // export_weights.py's order: by module, then parameter
-  std::stable_sort(out.begin(), out.end(), [](const Af2Tensor& a, const Af2Tensor& b) {
-    return std::tie(a.module, a.param) < std::tie(b.module, b.param);
+
+  // export_weights.py's order: by module, then parameter (sort indices to avoid moving strings)
+  std::vector<size_t> order(out.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    const std::string_view ma(out[a].key.data(), out[a].cut);
+    const std::string_view mb(out[b].key.data(), out[b].cut);
+    if (ma != mb) return ma < mb;
+    const std::string_view pa(out[a].key.data() + out[a].cut + 1, out[a].key.size() - out[a].cut - 1);
+    const std::string_view pb(out[b].key.data() + out[b].cut + 1, out[b].key.size() - out[b].cut - 1);
+    return pa < pb;
   });
+
+  const auto& tables = af2ResidueTableLines();
   std::vector<std::string> lines;
-  auto join = [](const std::vector<long long>& v) { std::string s; for (size_t i = 0; i < v.size(); ++i) s += (i ? " " : "") + std::to_string(v[i]); return s; };
-  for (auto& t : out) {
-    std::string key = t.module + "/" + t.param;
+  lines.reserve(out.size() * 6 + tables.size() + 3);
+  for (size_t idx : order) {
+    const auto& t = out[idx];
     long long n = 1;
-    for (long long d : t.shape) n = mulChecked(n, d, key);
-    if (t.zeros) lines.push_back("z " + key + " " + std::to_string(n));
-    for (auto& p : t.parts)
-      lines.push_back("p " + key + " " + std::to_string(n) + " v " + std::to_string(p.dims.size()) + " " + join(p.dims) + " " + std::to_string(p.dst) + " "
-                      + join(p.dstStride) + " " + p.src + " " + std::to_string(p.off) + " " + join(p.srcStride));
-    lines.push_back("m " + key + "#r " + std::to_string(t.shape.size()));
-    for (size_t k = 0; k < t.shape.size(); ++k) lines.push_back("m " + key + "#" + std::to_string(k) + " " + std::to_string(t.shape[k]));
+    const long long* shPtr = arena.data() + t.shapeOff;
+    for (size_t k = 0; k < t.shapeRank; ++k) n = mulChecked(n, shPtr[k], t.key);
+    if (t.zeros) {
+      std::string line;
+      line.reserve(t.key.size() + 24);
+      line.append("z ");
+      line.append(t.key);
+      line.push_back(' ');
+      appendInt(line, n);
+      lines.push_back(std::move(line));
+    }
+    for (size_t pi = 0; pi < t.partCount; ++pi) {
+      const auto& p = parts[t.partOff + pi];
+      std::string line;
+      line.reserve(t.key.size() + p.src.size() + 64 + p.rank * 24);
+      line.append("p ");
+      line.append(t.key);
+      line.push_back(' ');
+      appendInt(line, n);
+      line.append(" v ");
+      appendUint(line, static_cast<uint64_t>(p.rank));
+      line.push_back(' ');
+      appendJoinedSlice(line, arena.data() + p.dimsOff, p.rank);
+      line.push_back(' ');
+      appendInt(line, p.dst);
+      line.push_back(' ');
+      appendJoinedSlice(line, arena.data() + p.dstStrideOff, p.rank);
+      line.push_back(' ');
+      line.append(p.src);
+      line.push_back(' ');
+      appendInt(line, p.off);
+      line.push_back(' ');
+      appendJoinedSlice(line, arena.data() + p.srcStrideOff, p.rank);
+      lines.push_back(std::move(line));
+    }
+    {
+      std::string line;
+      line.reserve(t.key.size() + 16);
+      line.append("m ");
+      line.append(t.key);
+      line.append("#r ");
+      appendUint(line, static_cast<uint64_t>(t.shapeRank));
+      lines.push_back(std::move(line));
+    }
+    for (size_t k = 0; k < t.shapeRank; ++k) {
+      std::string line;
+      line.reserve(t.key.size() + 32);
+      line.append("m ");
+      line.append(t.key);
+      line.push_back('#');
+      appendUint(line, static_cast<uint64_t>(k));
+      line.push_back(' ');
+      appendInt(line, shPtr[k]);
+      lines.push_back(std::move(line));
+    }
   }
   // the structure module's residue tables, which a checkpoint does not carry (af2_tables.inc: two of them integer)
-  for (auto& l : af2ResidueTableLines()) lines.push_back(l);
+  for (const auto& l : tables) lines.push_back(l);
   lines.push_back(std::string("m meta/multimer ") + (multimer ? "1" : "0"));
   lines.push_back(std::string("m meta/position_scale ") + (multimer ? "20.0" : "10.0"));
   lines.push_back(std::string("m meta/opm_first ") + (multimer ? "1" : "0"));
   return lines;
 }
 
+}  // namespace af2_detail
+
+inline std::vector<long long> rowMajor(const std::vector<long long>& shape) {
+  std::vector<long long> s(shape.size(), 1);
+  for (size_t k = 0; k < shape.size(); ++k)
+    if (shape[k] < 0) throw std::runtime_error("negative dimension in rowMajor");
+  for (int k = (int)shape.size() - 2; k >= 0; --k) s[k] = mulChecked(s[k + 1], shape[k + 1], "rowMajor");
+  return s;
+}
+
+inline std::string replaceAll(std::string s, const std::string& from, const std::string& to) {
+  af2_detail::replaceAllInPlace(s, from, to);
+  return s;
+}
+
+// one parameter: the section of the graph its record's path falls in, its path within that section, and the record
+struct Af2Leaf { std::string section, path, tensor; };
+
+// the parameter tables' sections and the module path each starts at
+inline std::map<std::string, std::string> af2SectionPrefixes(bool multimer) {
+  return {{"evoformerStack", "evoformer/evoformer_iteration/"}, {"extraMsaStack", "evoformer/extra_msa_stack/"},
+          {"embedding", "evoformer/"}, {"templateEmbedding", multimer ? "evoformer/" : "evoformer/template_embedding/"},
+          {"templateSingle", "evoformer/"}, {"structureModule", "structure_module/"}, {"confidenceHeads", ""}};
+}
+
+// every AF2 weight line for the leaves: `shapes` the records they name
+inline std::vector<std::string> af2LeafLines(const std::vector<Af2Leaf>& leaves, const Shapes& shapes, bool multimer) {
+  std::vector<af2_detail::LeafView> views;
+  std::vector<const std::vector<long long>*> leafShape;
+  views.reserve(leaves.size());
+  leafShape.reserve(leaves.size());
+  for (const auto& L : leaves) {
+    views.push_back({L.section, L.path, L.tensor});
+    auto it = shapes.shape.find(L.tensor);
+    leafShape.push_back(it == shapes.shape.end() ? nullptr : &it->second);
+  }
+  return af2_detail::leafViewLines(views, leafShape, shapes, multimer);
+}
+
 // every AF2 weight line for a DeepMind checkpoint as af3-any-model publishes it (alphafold2/<model>.int8.bin.zst): each
 // record `alphafold/alphafold_iteration/<module>/<param>` a leaf, in the section its path starts in. A multimer's is
 // told by its relative encoding (`~_relative_encoding`, which a monomer's `pair_activiations` becomes)
 inline std::vector<std::string> af2BlobWeightLines(const Shapes& shapes) {
-  const std::string root = "alphafold/alphafold_iteration/";
-  bool multimer = shapes.has(root + "evoformer/~_relative_encoding/position_activations/weights");
-  if (!multimer && !shapes.has(root + "evoformer/pair_activiations/weights"))
+  constexpr std::string_view kRoot = "alphafold/alphafold_iteration/";
+  constexpr std::string_view kG0 = "evoformer/template_embedding/";
+  constexpr std::string_view kG1 = "evoformer/template_projection/";
+  constexpr std::string_view kG2 = "evoformer/template_single_embedding/";
+  const bool multimer = shapes.has("alphafold/alphafold_iteration/evoformer/~_relative_encoding/position_activations/weights");
+  if (!multimer && !shapes.has("alphafold/alphafold_iteration/evoformer/pair_activiations/weights"))
     throw std::runtime_error("not an AlphaFold 2 checkpoint (no relative encoding)");
-  const std::vector<std::pair<std::string, std::string>> sections = {      // (the longest prefix first)
-      {"evoformer/evoformer_iteration/", "evoformerStack"}, {"evoformer/extra_msa_stack/", "extraMsaStack"},
-      {"evoformer/template_embedding/", multimer ? "embedding" : "templateEmbedding"}, {"structure_module/", "structureModule"},
-      {"evoformer/", "embedding"}, {"", "confidenceHeads"}};
+  struct Sec { std::string_view start, section; };
+  const Sec sections[] = {      // (the longest prefix first)
+      {"evoformer/evoformer_iteration/", "evoformerStack"},
+      {"evoformer/extra_msa_stack/", "extraMsaStack"},
+      {"evoformer/template_embedding/", multimer ? "embedding" : "templateEmbedding"},
+      {"structure_module/", "structureModule"},
+      {"evoformer/", "embedding"},
+      {"", "confidenceHeads"},
+  };
+  // Single pass over shapes.shape: count the three template groups AND collect zero-copy LeafViews + shape pointers,
+  // preserving exact check order (template-group error takes priority over outside-root error).
+  int grpCount[3] = {0, 0, 0};
+  const std::string* badOutsideRoot = nullptr;
+  const std::string* badNoSection = nullptr;
+  std::vector<af2_detail::LeafView> views;
+  std::vector<const std::vector<long long>*> leafShape;
+  views.reserve(shapes.shape.size());
+  leafShape.reserve(shapes.shape.size());
+  for (const auto& [name, dims] : shapes.shape) {
+    if (!af2_detail::startsWith(name, kRoot)) {
+      if (!badOutsideRoot) badOutsideRoot = &name;
+      continue;
+    }
+    const std::string_view rest = std::string_view(name).substr(kRoot.size());
+    if (af2_detail::startsWith(rest, kG0)) ++grpCount[0];
+    else if (af2_detail::startsWith(rest, kG1)) ++grpCount[1];
+    else if (af2_detail::startsWith(rest, kG2)) ++grpCount[2];
+    if (badOutsideRoot || badNoSection) continue;
+    for (const auto& sec : sections) {
+      if (af2_detail::startsWith(rest, sec.start)) {
+        const std::string_view prefix = af2_detail::sectionPrefixView(sec.section, multimer);
+        if (!af2_detail::startsWith(rest, prefix)) {
+          badNoSection = &name;
+          break;
+        }
+        views.push_back({sec.section, rest.substr(prefix.size()), name});
+        leafShape.push_back(&dims);
+        break;
+      }
+    }
+  }
   // a template-free model has none of the three template groups and every other model all three; some of them is a
   // damaged checkpoint, refused rather than folded with the template's torsion rows quietly dropped (af2.cu sets T = 0
   // without template_single_embedding)
   {
-    std::map<std::string, int> groups;
-    for (const char* g : {"evoformer/template_embedding/", "evoformer/template_single_embedding/", "evoformer/template_projection/"}) {
-      groups[g] = 0;
-      for (auto& kv : shapes.shape) if (!kv.first.compare(0, root.size() + strlen(g), root + g)) ++groups[g];
+    const std::string_view grpNames[3] = {kG0, kG1, kG2};
+    int present = 0;
+    std::string missing;
+    for (int i = 0; i < 3; ++i) {
+      if (grpCount[i]) ++present;
+      else {
+        if (!missing.empty()) missing.append(", ");
+        missing.append(grpNames[i]);
+      }
     }
-    int present = 0; std::string missing;
-    for (auto& [g, n] : groups) { if (n) ++present; else missing += (missing.empty() ? "" : ", ") + g; }
     if (present && present < 3)
       throw std::runtime_error("this AlphaFold 2 checkpoint has part of a template embedder (no " + missing + "): a "
                                "template-free model has none of it and every other model all of it");
   }
-  const auto PREFIX = af2SectionPrefixes(multimer);
-  std::vector<Af2Leaf> leaves;
-  for (auto& [name, dims] : shapes.shape) {
-    if (name.compare(0, root.size(), root)) throw std::runtime_error("an AlphaFold 2 record outside " + root + ": " + name);
-    std::string rest = name.substr(root.size());
-    for (auto& [start, section] : sections)
-      if (!rest.compare(0, start.size(), start)) {
-        const std::string& prefix = PREFIX.at(section);
-        if (rest.compare(0, prefix.size(), prefix)) throw std::runtime_error("no section for " + name);
-        leaves.push_back({section, rest.substr(prefix.size()), name});
-        break;
-      }
-  }
-  return af2LeafLines(leaves, shapes, multimer);
+  if (badOutsideRoot) throw std::runtime_error("an AlphaFold 2 record outside " + std::string(kRoot) + ": " + *badOutsideRoot);
+  if (badNoSection) throw std::runtime_error("no section for " + *badNoSection);
+  return af2_detail::leafViewLines(views, leafShape, shapes, multimer);
 }
 
 }  // namespace lf::weights
