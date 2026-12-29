@@ -15,6 +15,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -480,6 +481,7 @@ struct ComponentSource {
   bool annotated = false;
   bool rdkitBonds = false;           // boltz2: the dictionary's bonds typed by RDKit's aromaticity
  private:
+  mutable std::mutex resolvedMu_;
   mutable std::unordered_map<std::string, Component> resolvedCache_;
   mutable std::string cachedFile_;
   mutable bool cachedAnnotated_ = false;
@@ -487,7 +489,10 @@ struct ComponentSource {
  public:
   explicit ComponentSource(const Args& args) : file(args.option("ccd")), annotated(args.has("annotated-topology")) {}
   void addUserCcd(const std::string& text) {
-    resolvedCache_.clear();
+    {
+      std::lock_guard<std::mutex> lk(resolvedMu_);
+      resolvedCache_.clear();
+    }
     for (const auto& block : splitCifDataBlocks(text)) {
       Component c = parseCcdComponent(block, annotated);
       c.fromUser = true;
@@ -501,6 +506,7 @@ struct ComponentSource {
     };
     auto it = user.find(upper(code));
     if (it != user.end()) return type(it->second);
+    std::lock_guard<std::mutex> lk(resolvedMu_);
     if (cachedAnnotated_ != annotated || cachedRdkit_ != rdkitBonds || cachedFile_ != file) {
       resolvedCache_.clear();
       cachedAnnotated_ = annotated;
@@ -2915,6 +2921,7 @@ inline Af3Export exportAf3(const Args& args) {
   const bool if2Msa = D.familyMsa == "intellifold2";
   static const std::string EMPTY_A3M;
   bool prebuiltAf3Msa = false;
+  bool preValidatedAlignment = false;
   FlatMsaRows preAf3Rows;
   std::exception_ptr preMsaErr;
 
@@ -3110,8 +3117,10 @@ inline Af3Export exportAf3(const Args& args) {
       return;
     }
     if (!jobAlignment) {
-      try { validateAlignment(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, msaQuery); }
-      catch (...) { preMsaErr = std::current_exception(); return; }
+      try {
+        validateAlignment(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, msaQuery);
+        preValidatedAlignment = true;
+      } catch (...) { preMsaErr = std::current_exception(); return; }
     }
     if (D.familyMsa == "boltz2" || if2Msa) {
       try { runPreBoltzTables(); }
@@ -3405,7 +3414,7 @@ inline Af3Export exportAf3(const Args& args) {
     if (familyNativeMsa) {
       // Skip building the AF3 MSA pool here; the family-native MSA builder below replaces it completely.
       // If the family-native builder returns false (e.g. query-only alignment), we fall back to af3MsaFromA3m below.
-      if (!jobAlignment && !prebuiltBoltzTables && !prebuiltChaiTables)
+      if (!jobAlignment && !preValidatedAlignment && !prebuiltBoltzTables && !prebuiltChaiTables)
         validateAlignment(alignment, msaColumnKinds.empty() ? nullptr : &msaColumnKinds, msaQuery);
       o.hasUnpairedFrom = true; o.unpairedFrom = 0;
       skippedAf3Msa = true;
