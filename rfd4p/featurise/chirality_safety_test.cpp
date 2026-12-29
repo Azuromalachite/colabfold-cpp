@@ -104,5 +104,17 @@ int main() {
     }, "features slotOwner int32 overflow must throw");
   }
   std::printf("PASS annotate & features bounds + slotOwner overflow guards\n");
+
+  // 3. alignVectors, idealizeCoords, and classifyDoubleBond input size guards.
+  {
+    expectThrows<std::invalid_argument>([&] {
+      (void)alignVectors({{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}}, {{1.0, 0.0, 0.0}});
+    }, "alignVectors mismatched lengths must throw");
+    require(idealizeCoords({}, "tetrahedral").empty(), "idealizeCoords empty input returns empty");
+    bool ok = true;
+    const int side = classifyDoubleBond({{0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}}, ok);
+    require(side == 0 && !ok, "classifyDoubleBond short input returns 0 / ok=false without OOB");
+  }
+  std::printf("PASS alignVectors / idealizeCoords / classifyDoubleBond guards\n");
   return 0;
 }

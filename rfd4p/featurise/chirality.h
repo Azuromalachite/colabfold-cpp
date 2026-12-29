@@ -634,6 +634,7 @@ struct Alignment {
 };
 
 inline Alignment alignVectors(const vector<Vec3>& a, const vector<Vec3>& b) {
+  if (a.size() != b.size()) throw std::invalid_argument("chirality::alignVectors: mismatched point counts");
   Mat3 B{};
   double normSqSum = 0;
   for (size_t i = 0; i < a.size(); ++i) {
@@ -690,6 +691,7 @@ inline vector<Vec3> unitVectors(const vector<Vec3>& centered) {
 
 /** `idealizeCoords`: the template orientation closest to the observed one, rotated onto it. */
 inline vector<Vec3> idealizeCoords(const vector<Vec3>& centered, const string& geometry) {
+  if (centered.empty()) return {};
   auto it = tables::STEREOISOMER_TEMPLATES.find(geometry + ":" + std::to_string(centered.size()));
   bool finite = true;
   for (const Vec3& p : centered) {
@@ -722,6 +724,7 @@ inline vector<Vec3> idealizeCoords(const vector<Vec3>& centered, const string& g
 /** `classifyDoubleBondStereoisomer`: +1 for the substituents on one side, -1 for the other. */
 inline int classifyDoubleBond(const vector<Vec3>& c, bool& ok) {
   ok = false;
+  if (c.size() < 4) return 0;
   for (const Vec3& p : c) {
     if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return 0;
   }
