@@ -25,7 +25,24 @@ struct RelaxResult {
 
 // the heavy atoms of a structure as AlphaFold's protein.from_pdb_string keeps them (hydrogens dropped; OXT kept)
 inline Structure heavyOnly(const Structure& s) {
-    Structure h = s; for (auto& ch : h.chains) for (auto& R : ch) { std::vector<Atom> k; for (auto& a : R.atoms) if (a.element != "H") k.push_back(a); R.atoms = k; }
+    Structure h;
+    h.chains.resize(s.chains.size());
+    for (size_t ci = 0; ci < s.chains.size(); ci++) {
+        const auto& srcChain = s.chains[ci];
+        auto& dstChain = h.chains[ci];
+        dstChain.resize(srcChain.size());
+        for (size_t ri = 0; ri < srcChain.size(); ri++) {
+            const Residue& src = srcChain[ri];
+            Residue& dst = dstChain[ri];
+            dst.name = src.name;
+            dst.chain = src.chain;
+            dst.id = src.id;
+            dst.atoms.reserve(src.atoms.size());
+            for (const Atom& a : src.atoms) {
+                if (a.element.size() != 1 || a.element[0] != 'H') dst.atoms.push_back(a);
+            }
+        }
+    }
     return h;
 }
 inline void roundPdb(Structure& s) { for (auto& ch : s.chains) for (auto& R : ch) for (auto& a : R.atoms) for (int m = 0; m < 3; m++) a.x[m] = std::round(a.x[m] * 1e4) / 1e4; }
@@ -34,8 +51,11 @@ inline void roundPdb(Structure& s) { for (auto& ch : s.chains) for (auto& R : ch
 // Read each surviving residue's own CA (or first atom) before overwriting its atoms.
 inline void setResidueBFactors(Structure& s) {
     for (auto& ch : s.chains) for (auto& R : ch) {
-        const int ca = R.find("CA");
-        const double b = R.atoms[ca >= 0 ? ca : 0].bfactor;
+        size_t pick = 0;
+        for (size_t k = 0; k < R.atoms.size(); k++) {
+            if (R.atoms[k].name == "CA") { pick = k; break; }
+        }
+        const double b = R.atoms[pick].bfactor;
         for (auto& a : R.atoms) a.bfactor = b;
     }
 }
@@ -48,12 +68,18 @@ inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions&
     RelaxResult out; CleanInfo ci;
     Structure clean = cleanProtein(prediction, opt.seed, ci);
     if (clean.chains.empty()) return out;   // all chains removed: no atoms to minimize or compute RMSD over
-    std::set<int> exclude;
+    std::vector<unsigned char> excludeMask;
+    int excludeCount = 0;
     double violations = 1e30; unsigned seed = opt.seed;
     const double kR = opt.stiffness * 4.184 * 100, tol = opt.tolerance;   // kJ/mol/nm^2, kJ/mol/nm
     for (int iter = 0; violations > 0 && iter < opt.maxOuter; iter++) {
         System S = buildSystem(clean);
-        std::vector<char> rs(S.n); for (int i = 0; i < S.n; i++) rs[i] = S.heavy[i] && !exclude.count(S.resOf[i]);
+        std::vector<char> rs(S.n);
+        for (int i = 0; i < S.n; i++) {
+            const int r = S.resOf[i];
+            const bool ex = r >= 0 && (size_t)r < excludeMask.size() && excludeMask[(size_t)r];
+            rs[i] = S.heavy[i] && !ex;
+        }
         DeviceSystem G; G.setup(S, rs, S.x, kR);
         std::vector<double> x = S.x, f(3 * S.n);
         auto evaluate = [&](const char* stage) {
@@ -70,14 +96,17 @@ inline RelaxResult relaxProtein(const Structure& prediction, const RelaxOptions&
         out.efinal = evaluate("final");
         double r2 = 0; for (int i = 0; i < 3 * S.n; i++) r2 += (x[i] - S.x[i]) * (x[i] - S.x[i]); out.rmsd = std::sqrt(r2 / S.n) * 10;
         if (!std::isfinite(out.rmsd)) fail("non-finite RMSD in relaxProtein");
-        Structure minimized = clean; { int k = 0; for (auto& ch : minimized.chains) for (auto& R : ch) for (auto& a : R.atoms) { for (int m = 0; m < 3; m++) a.x[m] = x[3 * k + m]; k++; } }
+        Structure minimized = std::move(clean); { int k = 0; for (auto& ch : minimized.chains) for (auto& R : ch) for (auto& a : R.atoms) { for (int m = 0; m < 3; m++) a.x[m] = x[3 * k + m]; k++; } }
         roundPdb(minimized);   // (AlphaFold reads the minimized structure back from PDB text)
-        out.relaxed = minimized; out.passes = iter + 1;
-        Structure prot = heavyOnly(minimized);
+        out.relaxed = std::move(minimized); out.passes = iter + 1;
+        Structure prot = heavyOnly(out.relaxed);
         ViolationReport v = findViolations(prot);
         out.violations = v.perResidue; out.violatingResidues = v.residues; violations = v.fraction;
-        for (size_t r = 0; r < v.perResidue.size(); r++) if (v.perResidue[r]) exclude.insert(r);
-        out.excluded = exclude.size();
+        if (v.perResidue.size() > excludeMask.size()) excludeMask.resize(v.perResidue.size(), 0);
+        for (size_t r = 0; r < v.perResidue.size(); r++) {
+            if (v.perResidue[r] && !excludeMask[r]) { excludeMask[r] = 1; ++excludeCount; }
+        }
+        out.excluded = excludeCount;
         if (violations > 0 && iter + 1 < opt.maxOuter) { CleanInfo c2; clean = cleanProtein(prot, ++seed, c2); }   // (fresh hydrogens, as AlphaFold places them every pass)
     }
     setResidueBFactors(out.relaxed);
