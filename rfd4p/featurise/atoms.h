@@ -1147,11 +1147,18 @@ inline AtomArray biologicalAssemblyOne(const AtomArray& a, const cif::Block& blo
       stop("assembly 1 operator " + opId + " is missing " + field);
     }
     const string& raw = (*column)[row];
+    // (CIF writes a number's uncertainty in brackets after its digits, 1.23(4) or 1.23(4)e-2: the number is read without it)
+    string digits = raw;
+    const size_t open = digits.find('('), close = digits.find(')');
+    if (open != string::npos && open > 0 && (isdigit((unsigned char)digits[open - 1]) || digits[open - 1] == '.') &&
+        close != string::npos && close > open + 1 &&
+        std::all_of(digits.begin() + open + 1, digits.begin() + close, [](unsigned char c) { return isdigit(c); }))
+      digits.erase(open, close - open + 1);
     char* end = nullptr;
     errno = 0;
-    const double val = std::strtod(raw.c_str(), &end);
-    if (raw.empty() || std::isspace(static_cast<unsigned char>(raw[0])) || !end ||
-        end != raw.c_str() + raw.size() || !std::isfinite(val)) {
+    const double val = std::strtod(digits.c_str(), &end);
+    if (digits.empty() || std::isspace(static_cast<unsigned char>(digits[0])) || !end ||
+        end != digits.c_str() + digits.size() || !std::isfinite(val)) {
       stop("assembly 1 operator " + opId + " has invalid " + field + ": '" + raw + "'");
     }
     return val;

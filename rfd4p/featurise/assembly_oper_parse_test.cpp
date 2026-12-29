@@ -117,6 +117,15 @@ int main() {
     assert(out.n() == 1);
     assert(std::fabs(out.site.x[0] - 2.0) < 1e-12);
   }
+  // Positive 3: a number with its uncertainty in brackets, as CIF writes one.
+  {
+    auto out = rfd4p::atoms::biologicalAssemblyOne(
+        oneAtom(), makeBlock("1.000(2)", "0", "0", "0", "1", "0", "0", "0", "1", "1.5(3)", "-20.(1)e-1", "3.25"));
+    assert(std::fabs(out.site.x[0] - 3.5) < 1e-12);
+    assert(std::fabs(out.site.y[0] - 1.0) < 1e-12);
+  }
+  expectStop(makeBlock("1.0(x)"), "has invalid matrix[1][1]: '1.0(x)'", "matrix bad uncertainty");
+  expectStop(makeBlock("(4)"), "has invalid matrix[1][1]: '(4)'", "matrix uncertainty alone");
   // Refusals: malformed, missing, non-finite, trailing/leading junk, empty, and last-row-wins duplicate.
   expectStop(makeBlock("abc"), "has invalid matrix[1][1]: 'abc'", "matrix abc");
   expectStop(makeBlock("1", "0", "0", "0", "1", "?"), "has invalid matrix[2][3]: '?'", "matrix ?");
