@@ -25,16 +25,21 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "ccd.h"
@@ -240,19 +245,133 @@ inline void inParallel(const std::vector<std::function<void()>>& jobs, const std
 
 // --accept-model-terms=<model>[,...]: the models whose weight terms the command accepts without the prompt (set once,
 // at startup, before any fetch). One has terms to accept: alphafold3. Any other name is refused rather than ignored.
+namespace fetch_detail {
+inline const BlobEntry* findBlobEntry(std::string_view name) {
+  static const std::unordered_map<std::string_view, const BlobEntry*> kMap = [] {
+    const auto& t = blobTable();
+    std::unordered_map<std::string_view, const BlobEntry*> m;
+    m.reserve(t.size() * 2);
+    for (const auto& b : t) m[b.name] = &b;
+    return m;
+  }();
+  auto it = kMap.find(name);
+  return it == kMap.end() ? nullptr : it->second;
+}
+
+inline std::string_view trimView(std::string_view s) noexcept {
+  auto isWs = [](char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+  };
+  size_t a = 0, b = s.size();
+  while (a < b && isWs(s[a])) ++a;
+  while (b > a && isWs(s[b - 1])) --b;
+  return s.substr(a, b - a);
+}
+
+// Single POSIX open+read for small identity files (.source), avoiding stat() + FILE*/ifstream setup.
+inline bool tryReadSourceFile(const std::string& path, std::string& out) {
+  int flags = O_RDONLY;
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+  const int fd = ::open(path.c_str(), flags);
+  if (fd < 0) return false;
+  char buf[256];
+  out.clear();
+  for (;;) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n > 0) { out.append(buf, (size_t)n); continue; }
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) out.clear();
+    break;
+  }
+  ::close(fd);
+  return true;
+}
+
+inline bool sourceMatchesIdentity(const std::string& sourcePath, std::string_view since,
+                                  std::string_view file, std::string& scratch) {
+  if (tryReadSourceFile(sourcePath, scratch)) {
+    const size_t baseLen = AF3_ANY_MODEL.size();
+    if (scratch.size() != baseLen + since.size() + 1 + file.size()) return false;
+    return std::memcmp(scratch.data(), AF3_ANY_MODEL.data(), baseLen) == 0 &&
+           std::memcmp(scratch.data() + baseLen, since.data(), since.size()) == 0 &&
+           scratch[baseLen + since.size()] == '/' &&
+           std::memcmp(scratch.data() + baseLen + since.size() + 1, file.data(), file.size()) == 0;
+  }
+  return since == AF3_ANY_MODEL_R2;
+}
+
+inline const char* portOfOrNull(std::string_view name) noexcept {
+  switch (name.size()) {
+    case 3:
+      if (name == "af3") return "af3";
+      if (name == "ef2") return "ef2";
+      return nullptr;
+    case 4:
+      return (name == "mol1") ? "af3" : nullptr;
+    case 5:
+      if (name == "chai1" || name == "ofold") return "af3";
+      if (name == "ef2.1") return "ef2";
+      if (name == "rfd4p") return "rfd4p";
+      return nullptr;
+    case 6:
+      return (name == "boltz2" || name == "helico") ? "af3" : nullptr;
+    case 7:
+      if (name == "nucleo1" || name == "opendde") return "af3";
+      if (name == "bioemu2") return "bioemu2";
+      return nullptr;
+    case 8:
+      return (name == "ef2-fast") ? "ef2" : nullptr;
+    case 9:
+      return (name == "protenix2" || name == "protenix1" || name == "openbind0" || name == "openfold3") ? "af3" : nullptr;
+    case 10:
+      if (name == "opendde_v2" || name == "helixfold3") return "af3";
+      if (name == "ef2.1-fast") return "ef2";
+      return nullptr;
+    case 11:
+      return (name.substr(0, 6) == "model_" && name[6] >= '1' && name[6] <= '5' && name.substr(7, 4) == "_ptm")
+                 ? "af2"
+                 : nullptr;
+    case 12:
+      return (name == "intellifold2" || name == "rosettafold3") ? "af3" : nullptr;
+    case 13:
+      return (name == "ef2-fast-600m" || name == "ef2-fast-300m") ? "ef2" : nullptr;
+    case 19:
+      return (name.substr(0, 6) == "model_" && name[6] >= '1' && name[6] <= '5' && name.substr(7, 12) == "_multimer_v3")
+                 ? "af2"
+                 : nullptr;
+    default:
+      return nullptr;
+  }
+}
+}  // namespace fetch_detail
+
 inline std::set<std::string>& acceptedModelTerms() { static std::set<std::string> names; return names; }
 inline void acceptModelTerms(const std::string& list) {
-  std::set<std::string> names;
+  const std::string_view sv(list);
   size_t at = 0;
-  while (true) {
-    size_t end = list.find(',', at);
-    std::string n = trimWs(list.substr(at, end == std::string::npos ? std::string::npos : end - at));
-    if (n != "alphafold3") throw std::runtime_error("--accept-model-terms= takes alphafold3 (the one model whose terms are asked), not '" + n + "'");
-    names.insert(n);
-    if (end == std::string::npos) break;
+  bool hasAf3 = false;
+  for (;;) {
+    const size_t end = sv.find(',', at);
+    const std::string_view tok = fetch_detail::trimView(
+        sv.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at));
+    if (tok != "alphafold3")
+      throw std::runtime_error("--accept-model-terms= takes alphafold3 (the one model whose terms are asked), not '" +
+                               std::string(tok) + "'");
+    hasAf3 = true;
+    if (end == std::string_view::npos) break;
     at = end + 1;
   }
-  acceptedModelTerms() = names;
+  auto& names = acceptedModelTerms();
+  if (hasAf3) {
+    if (names.size() != 1 || *names.begin() != "alphafold3") {
+      names.clear();
+      names.insert("alphafold3");
+    }
+  } else {
+    names.clear();
+  }
 }
 inline bool acceptedAf3Terms() {
   if (acceptedModelTerms().count("alphafold3")) return true;
@@ -266,21 +385,35 @@ inline bool acceptedAf3Terms() {
 }
 
 inline std::string blob(const std::string& root, const std::string& name) {
-  const BlobEntry* entry = nullptr;
-  for (auto& b : blobTable()) if (b.name == name) entry = &b;
+  const BlobEntry* entry = fetch_detail::findBlobEntry(name);
   if (!entry) throw std::runtime_error("af3-any-model has no blob named " + name);
   const std::string& file = entry->file;
-  std::string dest = root + "/af3am-" + name, path = dest + "/" + file.substr(file.rfind('/') + 1), source = dest + "/.source";
-  // url: where it is fetched from (the one revision); identity: which bytes those are (the commit they date from)
-  std::string url = AF3_ANY_MODEL + AF3_ANY_MODEL_REVISION + "/" + file, identity = AF3_ANY_MODEL + entry->since + "/" + file;
+  const std::string_view fileBase = std::string_view(file).substr(file.rfind('/') + 1);
+  std::string dest;
+  dest.reserve(root.size() + 7 + name.size());
+  dest.append(root); dest.append("/af3am-", 7); dest.append(name);
+  std::string path;
+  path.reserve(dest.size() + 1 + fileBase.size());
+  path.append(dest); path.push_back('/'); path.append(fileBase);
+  std::string source;
+  source.reserve(dest.size() + 8);
+  source.append(dest); source.append("/.source", 8);
   // 🔴 A BLOB REMEMBERS WHICH BYTES IT HOLDS (<dir>/.source, the identity): a new revision keeps the file name,
   // so without it a re-pin would fold with the old bytes for ever. A blob with no .source predates it and is r2's.
-  const std::string companion = entry->companion.empty() ? "" : dest + "/" + entry->companion.substr(entry->companion.rfind('/') + 1);
+  std::string companion;
+  if (!entry->companion.empty()) {
+    const std::string_view compBase = std::string_view(entry->companion).substr(entry->companion.rfind('/') + 1);
+    companion.reserve(dest.size() + 1 + compBase.size());
+    companion.append(dest); companion.push_back('/'); companion.append(compBase);
+  }
+  std::string sourceScratch;
   auto current = [&] {
     return exists(path) && (companion.empty() || exists(companion)) &&
-           (exists(source) ? readFile(source) == identity : AF3_ANY_MODEL + AF3_ANY_MODEL_R2 + "/" + file == identity);
+           fetch_detail::sourceMatchesIdentity(source, entry->since, file, sourceScratch);
   };
   if (current()) return dest;
+  // url: where it is fetched from (the one revision); identity: which bytes those are (the commit they date from)
+  std::string url = AF3_ANY_MODEL + AF3_ANY_MODEL_REVISION + "/" + file, identity = AF3_ANY_MODEL + entry->since + "/" + file;
   if (name == "af3" && !acceptedAf3Terms())
     throw std::runtime_error("AlphaFold 3's parameters need its terms accepted first: pass --accept-model-terms=alphafold3");
   if (name == "helixfold3")
@@ -400,42 +533,29 @@ inline std::string modelNames() {
 }
 // which binary folds a model, by name alone - nothing fetched (a binary asks this before downloading anything)
 inline std::string portOf(const std::string& name) {
-  for (auto& m : af3Models()) if (m == name) return "af3";
-  bool monomer = name.size() == 11 && name.compare(0, 6, "model_") == 0 && name.compare(7, 4, "_ptm") == 0;
-  bool multimer = name.size() == 19 && name.compare(0, 6, "model_") == 0 && name.compare(7, 12, "_multimer_v3") == 0;
-  if ((monomer || multimer) && name[6] >= '1' && name[6] <= '5') return "af2";
-  if (name == "ef2-fast-600m" || name == "ef2-fast-300m" || name == "ef2" || name == "ef2-fast" || name == "ef2.1" ||
-      name == "ef2.1-fast")
-    return "ef2";
-  if (name == "bioemu2") return "bioemu2";
-  if (name == "rfd4p") return "rfd4p";
+  const char* p = fetch_detail::portOfOrNull(name);
+  if (p) return p;
   throw std::runtime_error("no model " + name + ": " + modelNames());
 }
 inline ModelWeights model(const std::string& root, const std::string& name) {
-  portOf(name);                                     // (an unknown name refused before anything is fetched)
+  const char* p = fetch_detail::portOfOrNull(name);
+  if (!p) throw std::runtime_error("no model " + name + ": " + modelNames());
   // (nucleo1: af3-any-model publishes no blob of it yet - its converted checkpoint is named, never fetched)
   if (name == "nucleo1") throw std::runtime_error("nucleo1 has no published weights yet: pass its converted checkpoint's directory, --weights=<dir>");
-  for (auto& m : af3Models())
-    if (m == name) {
-      ModelWeights w{"af3", {blob(root, name)}};
-      if (name == "chai1") w.dirs.push_back(blob(root, "esm2"));
-      return w;
-    }
-  bool monomer = name.size() == 11 && name.compare(0, 6, "model_") == 0 && name.compare(7, 4, "_ptm") == 0;
-  bool multimer = name.size() == 19 && name.compare(0, 6, "model_") == 0 && name.compare(7, 12, "_multimer_v3") == 0;
-  if ((monomer || multimer) && name[6] >= '1' && name[6] <= '5') {
-    return {"af2", {blob(root, name)}};          // (each model whole, as DeepMind published it)
+  if (p[0] == 'a' && p[2] == '3') {
+    ModelWeights w{"af3", {blob(root, name)}};
+    if (name == "chai1") w.dirs.push_back(blob(root, "esm2"));
+    return w;
   }
-  if (name == "bioemu2") return {"bioemu2", {blob(root, "bioemu2")}};     // (af3-any-model's blob, read as it is)
-  if (name == "rfd4p") return {"rfd4p", {blob(root, "rfd4p")}};     // (and its config.json, beside it)
+  if (p[0] == 'a') return {"af2", {blob(root, name)}};          // (each model whole, as DeepMind published it)
+  if (p[0] == 'b') return {"bioemu2", {blob(root, "bioemu2")}};     // (af3-any-model's blob, read as it is)
+  if (p[0] == 'r') return {"rfd4p", {blob(root, "rfd4p")}};     // (and its config.json, beside it)
   // (af3-any-model's blobs, read as published)
   if (name == "ef2-fast-600m") return {"ef2", {blob(root, "esmfold2_lm600m"), blob(root, "esmc_600m")}};
   if (name == "ef2-fast-300m") return {"ef2", {blob(root, "esmfold2_lm300m"), blob(root, "esmc_300m")}};
   if (name == "ef2" || name == "ef2-fast")          // biohub's released ESMFold2 and ESMFold2-Fast, on ESM-C 6B
     return {"ef2", {blob(root, name == "ef2" ? "esmfold2" : "esmfold2_fast"), blob(root, "esmc")}};
-  if (name == "ef2.1" || name == "ef2.1-fast")      // ...and their 2.1 releases (a retrained confidence head)
-    return {"ef2", {blob(root, name == "ef2.1" ? "esmfold2_1" : "esmfold2_1_fast"), blob(root, "esmc")}};
-  throw std::runtime_error("no model " + name + ": " + modelNames());
+  return {"ef2", {blob(root, name == "ef2.1" ? "esmfold2_1" : "esmfold2_1_fast"), blob(root, "esmc")}};
 }
 
 }  // namespace lf::fetch
