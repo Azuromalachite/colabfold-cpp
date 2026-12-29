@@ -892,7 +892,12 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
     const lf::Json full = lf::parseJson(confText);
     auto strings = [&](const lf::Json* j) {
       std::vector<std::string> v;
-      if (j && j->isArray()) for (const auto& e : j->a) v.push_back(named.count(e.s) ? named.at(e.s) : e.s);
+      if (j && j->isArray()) {
+        for (const auto& e : j->a) {
+          if (!e.isString()) refuse(confidencesPath + ": non-string entry in chain id list");
+          v.push_back(named.count(e.s) ? named.at(e.s) : e.s);
+        }
+      }
       return v;
     };
     const std::vector<double> atomPlddt = numbers(full.get("atom_plddts"));
@@ -906,7 +911,10 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
     for (const auto& row : paeJ->a) {
       if (!row.isArray() || row.a.size() != tokenChain.size())
         refuse(confidencesPath + ": the pae is not tokens x tokens");
-      for (const auto& v : row.a) pae32.push_back((float)v.n);
+      for (const auto& v : row.a) {
+        if (!v.isNumber()) refuse(confidencesPath + ": non-numeric entry in pae");
+        pae32.push_back((float)v.n);
+      }
     }
   }
   if (atomChain.size() != plddt32.size())
@@ -951,6 +959,8 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
   for (const char* key : {"ptm", "iptm", "ranking_score", "fraction_disordered", "has_clash"}) {
     const lf::Json* v = summary.get(key);
     if (lf::Json::absent(v)) continue;
+    if (v->kind != lf::Json::Bool && !v->isNumber())
+      refuse(summaryPath + ": non-numeric summary field " + key);
     s.scalars.push_back({key, v->kind == lf::Json::Bool ? (v->b ? 1.0 : 0.0) : v->n});
   }
   auto matrix = [&](const char* key) {
@@ -1012,7 +1022,7 @@ inline Values extractConfidenceMetrics(const Summary& s, const std::map<std::str
   const auto at = std::find(inOrder.begin(), inOrder.end(), coi);
   if (coi.empty() || at == inOrder.end()) return m;
   const size_t c = (size_t)(at - inOrder.begin());
-  if (c >= s.chainPlddt.size() || c >= s.chainPae.size())
+  if (s.chainPlddt.size() < nc || s.chainPae.size() < nc)
     refuse("extractConfidenceMetrics: chainPlddt/chainPae shorter than chains");
   m.push_back({"plddt_coi", s.chainPlddt[c] * 100.0});
   if (c < s.chainPtm.size() && !std::isnan(s.chainPtm[c])) m.push_back({"ptm_coi", s.chainPtm[c] * 100.0});
