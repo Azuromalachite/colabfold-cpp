@@ -42,29 +42,58 @@ inline std::string_view dAminoToLView(std::string_view code) {
                              [](const auto& kv, std::string_view k) { return kv.first < k; });
   return (it != std::end(m) && it->first == code) ? it->second : std::string_view();
 }
-inline const std::vector<std::pair<std::string, std::string>>* standardBondsOf(std::string_view label) {
-  using BondList = std::vector<std::pair<std::string, std::string>>;
-  static const std::vector<std::pair<std::string, BondList>> table = [] {
+struct StdCompBonds {
+  std::string code;
+  std::vector<std::pair<std::string, std::string>> pairs;  // original (atom_id_1, atom_id_2) pairs
+  std::vector<std::string> uniqueAtoms;                    // deduplicated atom names
+  std::vector<std::pair<uint16_t, uint16_t>> idxPairs;     // indices into uniqueAtoms
+};
+inline const StdCompBonds* standardCompOf(std::string_view label, int* outIdx = nullptr) {
+  static const std::vector<StdCompBonds> table = [] {
     static const char* const codes[] = {
         "A", "ALA", "ARG", "ASN", "ASP", "C", "CYS", "DA", "DC", "DG", "DT", "G", "GLN", "GLU",
         "GLY", "HIS", "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "U", "VAL"};
-    std::vector<std::pair<std::string, BondList>> out;
+    std::vector<StdCompBonds> out;
     out.reserve(sizeof(codes) / sizeof(codes[0]));
     const auto& texts = standardComponentTexts();
     for (const char* code : codes) {
       CifLoop loop = loopOf(texts.at(code), "_chem_comp_bond");
       auto c1 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_1") - loop.columns.begin();
       auto c2 = std::find(loop.columns.begin(), loop.columns.end(), "atom_id_2") - loop.columns.begin();
-      BondList bl; bl.reserve(loop.rows.size());
-      for (const auto& row : loop.rows) bl.emplace_back(row[c1], row[c2]);
-      out.emplace_back(code, std::move(bl));
+      StdCompBonds sc;
+      sc.code = code;
+      sc.pairs.reserve(loop.rows.size());
+      sc.idxPairs.reserve(loop.rows.size());
+      auto intern = [&](const std::string& nm) -> uint16_t {
+        for (size_t i = 0; i < sc.uniqueAtoms.size(); ++i)
+          if (sc.uniqueAtoms[i] == nm) return static_cast<uint16_t>(i);
+        const auto id = static_cast<uint16_t>(sc.uniqueAtoms.size());
+        sc.uniqueAtoms.push_back(nm);
+        return id;
+      };
+      for (const auto& row : loop.rows) {
+        const uint16_t u = intern(row[c1]);
+        const uint16_t v = intern(row[c2]);
+        sc.pairs.emplace_back(row[c1], row[c2]);
+        sc.idxPairs.emplace_back(u, v);
+      }
+      out.push_back(std::move(sc));
     }
-    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.code < b.code; });
     return out;
   }();
   auto it = std::lower_bound(table.begin(), table.end(), label,
-                             [](const auto& kv, std::string_view k) { return kv.first < k; });
-  return (it != table.end() && it->first == label) ? &it->second : nullptr;
+                             [](const auto& kv, std::string_view k) { return kv.code < k; });
+  if (it != table.end() && it->code == label) {
+    if (outIdx) *outIdx = static_cast<int>(it - table.begin());
+    return &*it;
+  }
+  if (outIdx) *outIdx = -1;
+  return nullptr;
+}
+inline const std::vector<std::pair<std::string, std::string>>* standardBondsOf(std::string_view label) {
+  const auto* sc = standardCompOf(label);
+  return sc ? &sc->pairs : nullptr;
 }
 inline int findLastAtomName(const std::vector<std::string>& names, int lo, int hi, std::string_view want) {
   for (int i = hi - 1; i >= lo; --i) if (names[i] == want) return i;
@@ -119,12 +148,70 @@ struct Graph {
     Pairs rawBonds;
     rawBonds.reserve((size_t)n + F.bondIndex.size() + 32);
     auto add = [&](int a, int b) { rawBonds.emplace_back(std::min(a, b), std::max(a, b)); };
-    // Only the CCD atom names repeat. Resolve them against each residue's actual atoms.
+    // Cache per-code atom layout within this call so repeated residues validate in O(atoms_in_res).
+    struct ResLayout {
+      int len = -1;
+      int refLo = 0;
+      std::vector<std::pair<int, int>> relBonds;
+    };
+    std::array<ResLayout, 28> layouts;
+    const detail::StdCompBonds* cachedSc = nullptr;
+    int cachedCodeIdx = -1;
+    std::string_view cachedLbl;
+    const auto* modelResIdx = F.ints.count("residue_index") ? &F.ints.at("residue_index") : nullptr;
     for (auto [lo, hi] : residues) {
-      const auto* sb = detail::standardBondsOf(F.labels[lo]);
-      if (!sb) continue;
-      if (hi - lo <= 32) {
-        for (const auto& [a, b] : *sb) {
+      const std::string_view lbl = F.labels[lo];
+      if (lbl != cachedLbl || lo == 0) {
+        cachedLbl = lbl;
+        cachedSc = detail::standardCompOf(lbl, &cachedCodeIdx);
+      }
+      if (!cachedSc) continue;
+      const int span = hi - lo;
+      if (span <= 32 && cachedCodeIdx >= 0 && cachedCodeIdx < 28) {
+        ResLayout& rl = layouts[static_cast<size_t>(cachedCodeIdx)];
+        if (rl.len == span) {
+          bool match = true;
+          const int refLo = rl.refLo;
+          for (int k = 0; k < span; ++k) {
+            if (names[lo + k] != names[refLo + k]) { match = false; break; }
+          }
+          if (match) {
+            for (const auto& [du, dv] : rl.relBonds) add(lo + du, lo + dv);
+            continue;
+          }
+        }
+        const auto& uAtoms = cachedSc->uniqueAtoms;
+        const size_t nUniq = uAtoms.size();
+        if (nUniq <= 64) {
+          int posStack[64];
+          for (size_t u = 0; u < nUniq; ++u) posStack[u] = -1;
+          for (int i = hi - 1; i >= lo; --i) {
+            const std::string& nm = names[i];
+            const size_t nmLen = nm.size();
+            const char nm0 = nmLen ? nm[0] : '\0';
+            for (size_t u = 0; u < nUniq; ++u) {
+              if (posStack[u] >= 0) continue;
+              const std::string& want = uAtoms[u];
+              if (want.size() == nmLen && (!nmLen || want[0] == nm0) && want == nm) {
+                posStack[u] = i;
+                break;
+              }
+            }
+          }
+          const bool record = (rl.len < 0);
+          if (record) { rl.len = span; rl.refLo = lo; rl.relBonds.reserve(cachedSc->idxPairs.size()); }
+          for (const auto& [u, v] : cachedSc->idxPairs) {
+            const int x = posStack[u], y = posStack[v];
+            if (x >= 0 && y >= 0) {
+              add(x, y);
+              if (record) rl.relBonds.emplace_back(x - lo, y - lo);
+            }
+          }
+          continue;
+        }
+      }
+      if (span <= 32) {
+        for (const auto& [a, b] : cachedSc->pairs) {
           const int x = detail::findLastAtomName(names, lo, hi, a);
           if (x < 0) continue;
           const int y = detail::findLastAtomName(names, lo, hi, b);
@@ -132,9 +219,9 @@ struct Graph {
         }
       } else {
         std::unordered_map<std::string_view, int> where;
-        where.reserve((size_t)(hi - lo) * 2);
+        where.reserve((size_t)span * 2);
         for (int i = lo; i < hi; ++i) where[names[i]] = i;
-        for (const auto& [a, b] : *sb) {
+        for (const auto& [a, b] : cachedSc->pairs) {
           auto x = where.find(a), y = where.find(b);
           if (x != where.end() && y != where.end()) add(x->second, y->second);
         }
@@ -145,15 +232,25 @@ struct Graph {
         throw std::runtime_error("BioEmu2: bond endpoint outside the atom table");
       add(a, b);
     }
-    std::set<int> nucleicChains;
-    for (auto [lo, hi] : residues) if (F.molType[lo] == DNA || F.molType[lo] == RNA) nucleicChains.insert(F.atomAsym[lo]);
-    const std::vector<int>* modelResIdx = nullptr;
+    std::vector<uint8_t> isNucleicChain;
+    bool anyNucleic = false;
+    for (auto [lo, hi] : residues) {
+      if (F.molType[lo] == DNA || F.molType[lo] == RNA) {
+        anyNucleic = true;
+        const int ch = F.atomAsym[lo];
+        if (ch >= 0) {
+          if (static_cast<size_t>(ch) >= isNucleicChain.size()) isNucleicChain.resize(static_cast<size_t>(ch) + 1, 0);
+          isNucleicChain[static_cast<size_t>(ch)] = 1;
+        }
+      }
+    }
     std::pair<int, int> prev{-1, -1};
     for (auto [lo, hi] : residues) {
       if (prev.first >= 0 && F.atomAsym[prev.first] == F.atomAsym[lo]) {
         if (!modelResIdx) modelResIdx = &F.ints.at("residue_index");
         if (modelResIdx->at(F.tokenIdxAtAtom.at((size_t)lo)) == modelResIdx->at(F.tokenIdxAtAtom.at((size_t)prev.first)) + 1LL) {
-          if (nucleicChains.count(F.atomAsym[lo])) {
+          const int ch = F.atomAsym[lo];
+          if (anyNucleic && ch >= 0 && static_cast<size_t>(ch) < isNucleicChain.size() && isNucleicChain[static_cast<size_t>(ch)]) {
             const int o3 = detail::findLastAtomName(names, prev.first, prev.second, "O3'");
             const int p = detail::findLastAtomName(names, lo, hi, "P");
             if (o3 >= 0 && p >= 0) add(o3, p);
@@ -168,8 +265,17 @@ struct Graph {
       }
       prev = {lo, hi};
     }
-    std::sort(rawBonds.begin(), rawBonds.end());              // orders as the JavaScript's sort does (matching std::map)
-    rawBonds.erase(std::unique(rawBonds.begin(), rawBonds.end()), rawBonds.end());
+    // Pack non-negative (a, b) into uint64_t for single-word sort/unique matching std::pair<int,int> order.
+    std::vector<uint64_t> packed;
+    packed.resize(rawBonds.size());
+    for (size_t i = 0; i < rawBonds.size(); ++i)
+      packed[i] = (static_cast<uint64_t>(static_cast<uint32_t>(rawBonds[i].first)) << 32) |
+                  static_cast<uint32_t>(rawBonds[i].second);
+    std::sort(packed.begin(), packed.end());
+    packed.erase(std::unique(packed.begin(), packed.end()), packed.end());
+    rawBonds.resize(packed.size());
+    for (size_t i = 0; i < packed.size(); ++i)
+      rawBonds[i] = {static_cast<int>(packed[i] >> 32), static_cast<int>(static_cast<uint32_t>(packed[i]))};
     return rawBonds;
   }
 
@@ -296,36 +402,49 @@ struct Graph {
   std::vector<std::pair<int, int>> nonbondedExclusions(int maxBonds = 3) const {
     const int n = (int)residue.size();
     std::vector<std::pair<int, int>> out;
-    out.reserve((size_t)n * 4);
-    std::vector<int> depth((size_t)n, -1), queue;
-    queue.reserve(64);
-    // Ascending atom order matches sorted map sources. Each breadth-first search discovers a partner once.
+    if (maxBonds <= 0 || n <= 1) return out;
+    const size_t estOut = std::max<size_t>((size_t)n * 4, bonds.size() * 8);
+    out.reserve(estOut);
+    std::vector<int> depth((size_t)n, -1), queue, visited, gt;
+    queue.reserve(32);
+    visited.reserve(64);
+    gt.reserve(32);
     const int* head = adjHead.data();
     const int* to = adjTo.data();
+    int* dep = depth.data();
     for (int source = 0; source < n; ++source) {
       if (head[source] == head[source + 1]) continue;
       queue.clear();
+      visited.clear();
+      gt.clear();
       queue.push_back(source);
-      depth[source] = 0;
+      visited.push_back(source);
+      dep[source] = 0;
       for (size_t q = 0; q < queue.size(); ++q) {
-        const int node = queue[q], d = depth[node];
-        if (d >= maxBonds) break;
+        const int node = queue[q], nd = dep[node] + 1;
+        const bool expand = nd < maxBonds;
         for (int e = head[node], ee = head[node + 1]; e < ee; ++e) {
           const int other = to[e];
-          if (depth[other] < 0) { depth[other] = d + 1; queue.push_back(other); }
+          if (dep[other] < 0) {
+            dep[other] = nd;
+            visited.push_back(other);
+            if (other > source) gt.push_back(other);
+            if (expand) queue.push_back(other);
+          }
         }
       }
-      if (queue.size() <= 32) {
-        for (size_t k = 1; k < queue.size(); ++k) {
-          int v = queue[k]; size_t p = k;
-          while (p > 0 && queue[p - 1] > v) { queue[p] = queue[p - 1]; --p; }
-          queue[p] = v;
+      for (int v : visited) dep[v] = -1;
+      if (gt.size() <= 32) {
+        for (size_t k = 1; k < gt.size(); ++k) {
+          const int v = gt[k];
+          size_t p = k;
+          while (p > 0 && gt[p - 1] > v) { gt[p] = gt[p - 1]; --p; }
+          gt[p] = v;
         }
-      } else std::sort(queue.begin(), queue.end());
-      for (int other : queue) {
-        depth[other] = -1;
-        if (source < other) out.emplace_back(source, other);
+      } else {
+        std::sort(gt.begin(), gt.end());
       }
+      for (int other : gt) out.emplace_back(source, other);
     }
     return out;
   }
@@ -659,37 +778,41 @@ inline ComponentBounds componentBounds(const tier2::Comp& c, bool planarRings = 
   // over - that is what the first version of this did, and the conformer our own featuriser
   // generates for C1CCCCC1 is a boat, so it fired there. A flat ring is a real constraint; a flat
   // torsion in a puckered one is a coincidence of the reference conformer.
+  std::vector<int> ringPrev, ringQueue, ringAtoms;
+  if (planarRings) { ringPrev.resize((size_t)n); ringQueue.reserve((size_t)n); ringAtoms.reserve((size_t)n); }
   auto flatInRing = [&](int i, int b, int cc, int j) {
     // The ring: the shortest way back from j to i that does not use this path's three bonds.
     auto onPath = [&](int u, int v) {
       return (u == i && v == b) || (u == b && v == i) || (u == b && v == cc) ||
              (u == cc && v == b) || (u == cc && v == j) || (u == j && v == cc);
     };
-    std::vector<int> prev((size_t)n, -2);
-    std::vector<int> queue{j};
-    prev[(size_t)j] = -1;
-    for (size_t q = 0; q < queue.size() && prev[(size_t)i] == -2; ++q) {
-      const int cur = queue[q];
+    ringPrev.assign((size_t)n, -2);
+    ringQueue.clear();
+    ringQueue.push_back(j);
+    ringPrev[(size_t)j] = -1;
+    for (size_t q = 0; q < ringQueue.size() && ringPrev[(size_t)i] == -2; ++q) {
+      const int cur = ringQueue[q];
       for (int nx : c.neighbours[(size_t)cur]) {
-        if (onPath(cur, nx) || prev[(size_t)nx] != -2) continue;
-        prev[(size_t)nx] = cur;
+        if (onPath(cur, nx) || ringPrev[(size_t)nx] != -2) continue;
+        ringPrev[(size_t)nx] = cur;
         if (nx == i) break;
-        queue.push_back(nx);
+        ringQueue.push_back(nx);
       }
     }
-    if (prev[(size_t)i] == -2) return false;                 // no way round: not a ring
-    std::vector<int> ring{i, b, cc, j};
-    for (int at = prev[(size_t)i]; at != -1; at = prev[(size_t)at]) {
-      if (at != j) ring.push_back(at);
-      if ((int)ring.size() > n) return false;                // (a malformed graph)
+    if (ringPrev[(size_t)i] == -2) return false;                 // no way round: not a ring
+    ringAtoms.clear();
+    ringAtoms.push_back(i); ringAtoms.push_back(b); ringAtoms.push_back(cc); ringAtoms.push_back(j);
+    for (int at = ringPrev[(size_t)i]; at != -1; at = ringPrev[(size_t)at]) {
+      if (at != j) ringAtoms.push_back(at);
+      if ((int)ringAtoms.size() > n) return false;                // (a malformed graph)
     }
-    if (ring.size() < 5) return true;                        // (three or four atoms are always flat)
+    if (ringAtoms.size() < 5) return true;                        // (three or four atoms are always flat)
     // Flat: every ring atom close to the plane of the first three.
-    const V3 nrm = cross(sub(c.xyz[ring[1]], c.xyz[ring[0]]), sub(c.xyz[ring[2]], c.xyz[ring[0]]));
+    const V3 nrm = cross(sub(c.xyz[ringAtoms[1]], c.xyz[ringAtoms[0]]), sub(c.xyz[ringAtoms[2]], c.xyz[ringAtoms[0]]));
     const double len = std::sqrt(dot(nrm, nrm));
     if (!(len > 0)) return false;
-    for (int at : ring) {
-      const V3 r = sub(c.xyz[at], c.xyz[ring[0]]);
+    for (int at : ringAtoms) {
+      const V3 r = sub(c.xyz[at], c.xyz[ringAtoms[0]]);
       if (std::fabs(dot(r, nrm) / len) > PLANAR_RING_FLAT) return false;
     }
     return true;
@@ -894,21 +1017,35 @@ struct SteeringTables {
 
 namespace detail {
 struct FastStereoTable {
-  using Bucket = std::vector<std::pair<std::string_view, Reference>>;
+  struct Entry {
+    Reference ref;
+    float lo, hi;
+  };
+  struct Bucket {
+    std::vector<std::string_view> keys;
+    std::vector<Entry> vals;
+  };
   std::unordered_map<std::string_view, Bucket> byRes;
-  explicit FastStereoTable(const StereoTable& src) {
+  FastStereoTable(const StereoTable& src, double sigmaTolerance, bool isAngle) {
     byRes.reserve(src.size() * 2 + 8);
     for (const auto& [res, entries] : src) {
-      Bucket b; b.reserve(entries.size());
-      for (const auto& [k, ref] : entries) b.emplace_back(k, ref);
+      Bucket b;
+      b.keys.reserve(entries.size());
+      b.vals.reserve(entries.size());
+      for (const auto& [k, ref] : entries) {
+        const auto [lo, hi] = geometryBounds(Ref3{ref[0], ref[0], ref[1]}, sigmaTolerance, isAngle);
+        b.keys.push_back(k);
+        b.vals.push_back({ref, lo, hi});
+      }
       byRes.emplace(res, std::move(b));
     }
   }
   const Bucket* bucket(std::string_view res) const { auto it = byRes.find(res); return it == byRes.end() ? nullptr : &it->second; }
-  static const Reference* findIn(const Bucket* b, std::string_view key) {
-    if (!b || b->empty()) return nullptr;
-    auto it = std::lower_bound(b->begin(), b->end(), key, [](const auto& kv, std::string_view k) { return kv.first < k; });
-    return (it != b->end() && it->first == key) ? &it->second : nullptr;
+  static const Entry* findIn(const Bucket* b, std::string_view key) {
+    if (!b || b->keys.empty()) return nullptr;
+    auto it = std::lower_bound(b->keys.begin(), b->keys.end(), key);
+    if (it == b->keys.end() || *it != key) return nullptr;
+    return &b->vals[static_cast<size_t>(it - b->keys.begin())];
   }
   bool pooled(std::string_view key, bool peptide, Ref3& out) const {
     static constexpr std::string_view pep[4] = {"PEPTIDE", "GLY", "PRO_TRANS", "PRO_CIS"};
@@ -918,7 +1055,10 @@ struct FastStereoTable {
     bool any = false;
     double lo = INFINITY, hi = -INFINITY, s = -INFINITY;
     for (size_t i = 0, cnt = peptide ? 4 : 20; i < cnt; ++i)
-      if (const Reference* r = findIn(bucket(ids[i]), key)) { any = true; lo = std::min(lo, (*r)[0]); hi = std::max(hi, (*r)[0]); s = std::max(s, (*r)[1]); }
+      if (const Entry* e = findIn(bucket(ids[i]), key)) {
+        any = true;
+        lo = std::min(lo, e->ref[0]); hi = std::max(hi, e->ref[0]); s = std::max(s, e->ref[1]);
+      }
     if (!any) return false;
     out = {lo, hi, s};
     return true;
@@ -958,7 +1098,10 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   T.floats["atom_vdw_radius"] = std::move(radius);
   std::vector<std::pair<int, int>> pairs;
   pairs.reserve(asym.size());
-  for (size_t t = 0; t < asym.size(); ++t) pairs.emplace_back(asym[t], entity[t]);
+  for (size_t t = 0; t < asym.size(); ++t) {
+    if (pairs.empty() || pairs.back().first != asym[t] || pairs.back().second != entity[t])
+      pairs.emplace_back(asym[t], entity[t]);
+  }
   std::sort(pairs.begin(), pairs.end());
   pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
   std::vector<int> symA, symB;
@@ -994,9 +1137,10 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
     eligible[a] = protein || nucleic ? 1 : 0;
   }
   T.ints["polymer_bonded_pair_key"] = std::move(ikey);
-  std::vector<int> la, lb;
-  la.reserve(excl.size() / 2); lb.reserve(excl.size() / 2);
   const size_t nBonds = g.bonds.size();
+  std::vector<int> la, lb;
+  const size_t estLocal = excl.size() > nBonds ? excl.size() - nBonds : 0;
+  la.reserve(estLocal); lb.reserve(estLocal);
   for (size_t e = 0, bc = 0; e < excl.size(); ++e) {
     const auto& p = excl[e];
     while (bc < nBonds && g.bonds[bc] < p) ++bc;
@@ -1006,8 +1150,10 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   T.ints["polymer_steric_atom_mask"] = std::move(eligible);
   T.ints["polymer_local_clash_index"] = rows2(la, lb);
 
-  const detail::FastStereoTable fBonds(stereo.bonds), fAngles(stereo.angles),
-      fLinkBonds(stereo.linkBonds), fLinkAngles(stereo.linkAngles);
+  const detail::FastStereoTable fBonds(stereo.bonds, sigmaTolerance, false),
+      fAngles(stereo.angles, sigmaTolerance, true),
+      fLinkBonds(stereo.linkBonds, sigmaTolerance, false),
+      fLinkAngles(stereo.linkAngles, sigmaTolerance, true);
   const auto *lbPep = fLinkBonds.bucket("PEPTIDE"), *lbGly = fLinkBonds.bucket("GLY"), *lbPro = fLinkBonds.bucket("PRO_TRANS"), *lbNa = fLinkBonds.bucket("NA");
   const auto *laPep = fLinkAngles.bucket("PEPTIDE"), *laGly = fLinkAngles.bucket("GLY"), *laPro = fLinkAngles.bucket("PRO_TRANS"), *laNa = fLinkAngles.bucket("NA");
   std::unordered_map<std::string, std::pair<bool, Ref3>> pooled;
@@ -1020,9 +1166,12 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   char keyBuf[64];
   std::string keyOvf;
   static constexpr Ref3 bondFb = {1.1, 2.2, 0.03}, angleFb = {60.0, 180.0, 3.0};
+  const auto bondFbB = geometryBounds(bondFb, sigmaTolerance, false);
+  const auto angleFbB = geometryBounds(angleFb, sigmaTolerance, true);
   static constexpr Reference disulfAng = {104.2, 2.1};
-  std::vector<double> bondRef; bondRef.reserve(nBonds * 3);
-  std::vector<float> bondLower, bondUpper; bondLower.reserve(nBonds); bondUpper.reserve(nBonds);
+  const auto disulfAngB = geometryBounds(Ref3{disulfAng[0], disulfAng[0], disulfAng[1]}, sigmaTolerance, true);
+  std::vector<double> bondRef(nBonds * 3);
+  std::vector<float> bondLower(nBonds), bondUpper(nBonds);
   std::vector<int> bondIndex(nBonds * 2);
   std::string_view cachedRes;
   const detail::FastStereoTable::Bucket* cachedB = fBonds.bucket(cachedRes);
@@ -1033,28 +1182,30 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
     std::string_view fol;
     const bool hasF = g.followingOfEdge(i, j, fol);
     Ref3 r;
+    float lo2, hi2;
     if (g.isOrdinaryX[i] || g.isOrdinaryX[j]) {
       r = (same || hasF) ? lookupPooled(hasF ? fLinkBonds : fBonds, key, hasF, bondFb) : bondFb;
+      std::tie(lo2, hi2) = geometryBounds(r, sigmaTolerance, false);
     } else {
-      const Reference* ref = nullptr;
-      if (hasF) ref = detail::FastStereoTable::findIn(fol == "GLY" ? lbGly : fol == "PRO" ? lbPro : lbPep, key);
-      else if (g.isNaLinkBond(i, j)) ref = detail::FastStereoTable::findIn(lbNa, key);
+      const detail::FastStereoTable::Entry* ent = nullptr;
+      if (hasF) ent = detail::FastStereoTable::findIn(fol == "GLY" ? lbGly : fol == "PRO" ? lbPro : lbPep, key);
+      else if (g.isNaLinkBond(i, j)) ent = detail::FastStereoTable::findIn(lbNa, key);
       else if (same) {
         const std::string_view res = g.resOf(i);
         if (res != cachedRes) { cachedRes = res; cachedB = fBonds.bucket(res); }
-        ref = detail::FastStereoTable::findIn(cachedB, key);
-      } else if (g.isDisulfide(i, j)) ref = detail::FastStereoTable::findIn(lbPep, key);
-      r = ref ? Ref3{(*ref)[0], (*ref)[0], (*ref)[1]} : bondFb;
+        ent = detail::FastStereoTable::findIn(cachedB, key);
+      } else if (g.isDisulfide(i, j)) ent = detail::FastStereoTable::findIn(lbPep, key);
+      if (ent) { r = {ent->ref[0], ent->ref[0], ent->ref[1]}; lo2 = ent->lo; hi2 = ent->hi; }
+      else { r = bondFb; lo2 = bondFbB.first; hi2 = bondFbB.second; }
     }
-    bondRef.push_back(r[0]); bondRef.push_back(r[1]); bondRef.push_back(r[2]);
-    auto [lo2, hi2] = geometryBounds(r, sigmaTolerance, false);
-    bondLower.push_back(lo2); bondUpper.push_back(hi2);
+    bondRef[idx * 3] = r[0]; bondRef[idx * 3 + 1] = r[1]; bondRef[idx * 3 + 2] = r[2];
+    bondLower[idx] = lo2; bondUpper[idx] = hi2;
     bondIndex[idx] = i; bondIndex[nBonds + idx] = j;
   }
   pooled.clear();
   const size_t nAngles = g.angles.size();
-  std::vector<double> angleRef; angleRef.reserve(nAngles * 3);
-  std::vector<float> angleLower, angleUpper; angleLower.reserve(nAngles); angleUpper.reserve(nAngles);
+  std::vector<double> angleRef(nAngles * 3);
+  std::vector<float> angleLower(nAngles), angleUpper(nAngles);
   std::vector<int> angleIndex(nAngles * 3);
   cachedRes = {}; cachedB = fAngles.bucket(cachedRes);
   for (size_t idx = 0; idx < nAngles; ++idx) {
@@ -1065,22 +1216,26 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
     const bool pep = (g.sameResidue(c, k) && g.followingOfEdge(i, c, fol)) ||
                      (g.sameResidue(c, i) && g.followingOfEdge(c, k, fol));
     Ref3 r;
+    float lo2, hi2;
     if (g.isOrdinaryX[i] || g.isOrdinaryX[c] || g.isOrdinaryX[k]) {
       r = (same || pep) ? lookupPooled(pep ? fLinkAngles : fAngles, key, pep, angleFb) : angleFb;
+      std::tie(lo2, hi2) = geometryBounds(r, sigmaTolerance, true);
     } else {
-      const Reference* ref = nullptr;
-      if (pep) ref = detail::FastStereoTable::findIn(fol == "GLY" ? laGly : fol == "PRO" ? laPro : laPep, key);
-      else if (g.isNaLinkAngle(i, c, k)) ref = detail::FastStereoTable::findIn(laNa, key);
+      const detail::FastStereoTable::Entry* ent = nullptr;
+      bool isDisulf = false;
+      if (pep) ent = detail::FastStereoTable::findIn(fol == "GLY" ? laGly : fol == "PRO" ? laPro : laPep, key);
+      else if (g.isNaLinkAngle(i, c, k)) ent = detail::FastStereoTable::findIn(laNa, key);
       else if (same) {
         const std::string_view res = g.resOf(c);
         if (res != cachedRes) { cachedRes = res; cachedB = fAngles.bucket(res); }
-        ref = detail::FastStereoTable::findIn(cachedB, key);
-      } else if (key == "CB_SG_SG" && (g.isDisulfide(c, i) || g.isDisulfide(c, k))) ref = &disulfAng;
-      r = ref ? Ref3{(*ref)[0], (*ref)[0], (*ref)[1]} : angleFb;
+        ent = detail::FastStereoTable::findIn(cachedB, key);
+      } else if (key == "CB_SG_SG" && (g.isDisulfide(c, i) || g.isDisulfide(c, k))) isDisulf = true;
+      if (ent) { r = {ent->ref[0], ent->ref[0], ent->ref[1]}; lo2 = ent->lo; hi2 = ent->hi; }
+      else if (isDisulf) { r = {disulfAng[0], disulfAng[0], disulfAng[1]}; lo2 = disulfAngB.first; hi2 = disulfAngB.second; }
+      else { r = angleFb; lo2 = angleFbB.first; hi2 = angleFbB.second; }
     }
-    angleRef.push_back(r[0]); angleRef.push_back(r[1]); angleRef.push_back(r[2]);
-    auto [lo2, hi2] = geometryBounds(r, sigmaTolerance, true);
-    angleLower.push_back(lo2); angleUpper.push_back(hi2);
+    angleRef[idx * 3] = r[0]; angleRef[idx * 3 + 1] = r[1]; angleRef[idx * 3 + 2] = r[2];
+    angleLower[idx] = lo2; angleUpper[idx] = hi2;
     angleIndex[idx] = i; angleIndex[nAngles + idx] = k; angleIndex[2 * nAngles + idx] = c;
   }
   T.doubles["bond_ref"] = std::move(bondRef);
