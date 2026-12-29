@@ -364,10 +364,15 @@ static void testHardSmilesChemistry() {
 
 // 6. Adversarial / malformed inputs must reject cleanly with std::runtime_error (never UB/crash/leak).
 static void testAdversarialRejections(const TempDir& tmp, const std::string& ccdFlag) {
-  auto expectThrow = [](const std::string& label, auto fn) {
-    bool threw = false;
-    try { fn(); } catch (const std::exception&) { threw = true; }
-    check(threw, label + ": expected exception on malformed input");
+  // (naming is optional, but a case that gives one is held to it: several of these inputs are refused by more
+  //  than one guard, and ef2_lm300m_refuses_msa was answered for its whole life by "no such directory" from a
+  //  weights path that does not exist, never reaching the alignment check it is named after)
+  auto expectThrow = [](const std::string& label, auto fn, const char* naming = nullptr) {
+    std::string got;
+    try { fn(); } catch (const std::exception& e) { got = e.what(); }
+    check(!got.empty(), label + ": expected exception on malformed input");
+    if (naming && got.find(naming) == std::string::npos)
+      check(false, label + ": expected \"" + naming + "\", got \"" + got + "\"");
   };
 
   // Malformed JSON / empty sequence / duplicate chain ID / mismatched A3M query / bad bond residue
@@ -441,9 +446,23 @@ static void testAdversarialRejections(const TempDir& tmp, const std::string& ccd
   {
     const std::string msaJob = tmp.write("ef2_msa.json",
         R"({"name":"m","sequences":[{"protein":{"id":"A","sequence":"ACDE","unpairedMsa":">q\nACDE\n>h\nACDF\n"}}]})");
+    const std::string plainJob = tmp.write("ef2_plain.json",
+        R"({"name":"m","sequences":[{"protein":{"id":"A","sequence":"ACDE"}}]})");
+    // (a directory the checkpoint is actually read from: "esmfold2_lm300m.bin" is a path that does not exist,
+    //  so every run of this case was answered by "no such directory" instead. A model.idx beside the
+    //  checkpoint is refused as a float32 export, so the directory holds the checkpoint alone.)
+    const fs::path lm300m = tmp.path / "ef2_lm300m";
+    fs::create_directories(lm300m);
+    std::ofstream(lm300m / "esmfold2_lm300m.int8.bin.zst", std::ios::binary);
     expectThrow("ef2_lm300m_refuses_msa", [&] {
-      (void)exportEsmfold2(Args(Flags{"unused-output", "--job=" + msaJob, "--weights=esmfold2_lm300m.bin", "--no-weights"}));
-    });
+      (void)exportEsmfold2(Args(Flags{"unused-output", "--job=" + msaJob, "--weights=" + lm300m.string()}));
+    }, "esmfold2_lm300m folds from the sequence alone");
+    // the baseline the refusal is measured against: the same checkpoint reads the same job without an alignment
+    check([&] {
+      try { (void)exportEsmfold2(Args(Flags{"unused-output", "--job=" + plainJob, "--weights=" + lm300m.string()}));
+      } catch (const std::exception&) { return false; }
+      return true;
+    }(), "ef2_lm300m_reads_plain_job: the checkpoint should fold a job with no alignment");
   }
 
   // Invalid SMILES syntax
