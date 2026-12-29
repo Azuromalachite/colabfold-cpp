@@ -30,6 +30,17 @@ void refused(F f, const char* msg) {
   throw std::runtime_error(msg);
 }
 
+// (the refusal by its sentence: a later guard throwing for another reason is not the one a case is for)
+template <class F>
+void refusedWith(F f, const char* reason, const char* msg) {
+  try { f(); }
+  catch (const std::runtime_error& e) {
+    if (string(e.what()).rfind(reason, 0) == 0) return;
+    throw std::runtime_error(string(msg) + " (refused, but as: " + e.what() + ")");
+  }
+  throw std::runtime_error(msg);
+}
+
 void testCheckpoint(const fs::path& root) {
   in::write(root / "a.bin.zst", "");
   in::write(root / "b.fp16.bin.zst", "");
@@ -49,11 +60,13 @@ void testFileFields(const fs::path& root) {
   auto empty = in::json(R"({"unpairedMsaPath":"empty.a3m"})");
   expand(empty);
   check(in::dump(empty) == R"({"unpairedMsa":""})", "empty file changed");
-  for (const char* path : {".", "", "missing.a3m"}) {
+  const std::pair<const char*, const char*> bad[] = {
+      {".", "Cannot read "}, {"", "unpairedMsaPath must be a non-empty valid path"}, {"missing.a3m", "Cannot read "}};
+  for (const auto& [path, reason] : bad) {
     auto j = in::object();
     in::field(j, "unpairedMsaPath") = in::value(path);
     const string original = in::dump(j);
-    refused([&] { expand(j); }, "bad path silently replaced with inline text");
+    refusedWith([&] { expand(j); }, reason, "bad path silently replaced with inline text");
     check(in::dump(j) == original, "request mutated on failed read");
   }
 }
