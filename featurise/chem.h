@@ -55,11 +55,11 @@
 #undef LF_CHEM_X86_AVX512F
 #define LF_CHEM_X86_AVX512F 0
 #endif
-#if defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && LF_CHEM_LITTLE_ENDIAN && !defined(LF_CHEM_ARM_NEON)
-#define LF_CHEM_ARM_NEON 1
-#elif !defined(LF_CHEM_ARM_NEON) || !defined(__ARM_NEON) || !(defined(__GNUC__) || defined(__clang__)) || defined(__CUDACC__) || !LF_CHEM_LITTLE_ENDIAN
+#if !(defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && LF_CHEM_LITTLE_ENDIAN)
 #undef LF_CHEM_ARM_NEON
 #define LF_CHEM_ARM_NEON 0
+#elif !defined(LF_CHEM_ARM_NEON)
+#define LF_CHEM_ARM_NEON 1
 #endif
 #if LF_CHEM_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
@@ -2270,10 +2270,10 @@ LF_CHEM_ALWAYS_INLINE double dot3Neon(double dx, double dy, double dz) noexcept 
 }
 
 LF_CHEM_ALWAYS_INLINE float64x2_t dot3x2Neon(const Vec4d& a, const Vec4d& b, const Vec4d& c) noexcept {
-  // Exact non-FMA ((dx*dx) + (dy*dy)) + (dz*dz) for 2 pairs (a-b, a-c) in parallel.
-  const float64x2_t dx = {a.x - b.x, a.x - c.x};
-  const float64x2_t dy = {a.y - b.y, a.y - c.y};
-  const float64x2_t dz = {a.z - b.z, a.z - c.z};
+  // Exact non-FMA ((dx*dx) + (dy*dy)) + (dz*dz) for 2 pairs (a-b, a-c) in parallel (when -ffp-contract=off).
+  const float64x2_t dx = vsetq_lane_f64(a.x - c.x, vdupq_n_f64(a.x - b.x), 1);
+  const float64x2_t dy = vsetq_lane_f64(a.y - c.y, vdupq_n_f64(a.y - b.y), 1);
+  const float64x2_t dz = vsetq_lane_f64(a.z - c.z, vdupq_n_f64(a.z - b.z), 1);
   return vaddq_f64(vaddq_f64(vmulq_f64(dx, dx), vmulq_f64(dy, dy)), vmulq_f64(dz, dz));
 }
 
@@ -2287,16 +2287,16 @@ LF_CHEM_ALWAYS_INLINE void kahanStepNeon(double qk, double& sum, double& compens
 inline double hypotVec4Neon(const Vec4d* LF_CHEM_RESTRICT g, int n) {
   if (n <= 0) return 0.0;
   float64x2_t vmax0 = vdupq_n_f64(0.0), vmax1 = vdupq_n_f64(0.0);
-  uint64x2_t nanAcc = vdupq_n_u64(0);
+  uint64x2_t nanXY = vdupq_n_u64(0), nanZW = vdupq_n_u64(0);
   for (int i = 0; i < n; ++i) {
     const float64x2_t xy = vld1q_f64(&g[i].x);
     const float64x2_t zw = vld1q_f64(&g[i].z);
-    nanAcc = vorrq_u64(nanAcc, vorrq_u64(vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(xy, xy)))),
-                                         vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(zw, zw))))));
+    nanXY = vorrq_u64(nanXY, vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(xy, xy)))));
+    nanZW = vorrq_u64(nanZW, vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(zw, zw)))));
     vmax0 = vmaxnmq_f64(vmax0, vabsq_f64(xy));
     vmax1 = vmaxnmq_f64(vmax1, vabsq_f64(zw));
   }
-  const int hasNan = (vgetq_lane_u64(nanAcc, 0) | vgetq_lane_u64(nanAcc, 1)) != 0;
+  const int hasNan = (vgetq_lane_u64(nanXY, 0) | vgetq_lane_u64(nanXY, 1) | vgetq_lane_u64(nanZW, 0)) != 0;
   double maxVal = vgetq_lane_f64(vmax0, 0);
   const double m1 = vgetq_lane_f64(vmax0, 1), m2 = vgetq_lane_f64(vmax1, 0);
   if (m1 > maxVal) maxVal = m1;
