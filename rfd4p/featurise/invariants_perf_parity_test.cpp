@@ -504,6 +504,29 @@ int main() {
     }
   }
 
+  // 1b. A whole residue at +-Inf is uniform by == and not by isClose: the probabilities are summed per atom, as before.
+  for (const double inf : {std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()}) {
+    rfd4p::atoms::AtomArray a; MockBatch b;
+    buildComplex(24, 3, true, true, a, b);
+    for (int i = 16; i < 24; ++i) a.ann.floats["condition_sequence-probability-ALA_1_residue"][i] = inf;
+    std::vector<Violation> got, want;
+    runAllOpt(a, b, got);
+    ref_inv::runAllRef(a, b, want);
+    assertSameViolations(got, want, "a residue at infinity");
+  }
+  // 1c. Annotations of another length are left alone (they were read past their end: CubeJerry).
+  {
+    rfd4p::atoms::AtomArray a; MockBatch b;
+    buildComplex(24, 3, true, true, a, b);
+    a.ann.ints["condition_index_1_residue"].clear();
+    a.ann.ints["condition_index_1_residue"].shrink_to_fit();
+    a.ann.strings["annotation_expsegmax_1_residue"] = {"x"};
+    a.ann.ints.erase("annotation_expsegmax_1_residue");
+    std::vector<Violation> got;
+    runAllOpt(a, b, got);
+    for (const auto& v : got) require(std::string(v.check) != "standard_annotation_level_violated", "a short annotation was read");
+  }
+
   // 2. Deliberate violations across EVERY optimized check (verify exact check, count, message, order).
   {
     rfd4p::atoms::AtomArray a; MockBatch b;

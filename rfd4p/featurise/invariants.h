@@ -158,6 +158,7 @@ inline void standardAnnotationLevels(Context<B>& c, vector<Violation>& out) {
     auto iit = a.ann.ints.find(sp.name);
     if (iit != a.ann.ints.end()) {
       const auto& v = iit->second;
+      if (v.size() != n) continue;      // (an annotation of another length says nothing, as in ints() above)
       for (size_t s = 0; s + 1 < starts.size(); ++s) {
         const int v0 = v[starts[s]];
         for (int i = starts[s] + 1; i < starts[s + 1]; ++i) {
@@ -166,6 +167,7 @@ inline void standardAnnotationLevels(Context<B>& c, vector<Violation>& out) {
       }
     } else if (auto sit = a.ann.strings.find(sp.name); sit != a.ann.strings.end()) {
       const auto& v = sit->second;
+      if (v.size() != n) continue;      // (an annotation of another length says nothing, as in ints() above)
       for (size_t s = 0; s + 1 < starts.size(); ++s) {
         const string& v0 = v[starts[s]];
         for (int i = starts[s] + 1; i < starts[s + 1]; ++i) {
