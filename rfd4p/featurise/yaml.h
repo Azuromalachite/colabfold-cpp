@@ -97,7 +97,12 @@ inline Json scalar(const string& raw) {
   size_t i = s[0] == '-' ? 1 : 0;
   const size_t d0 = i;
   while (i < s.size() && isdigit((unsigned char)s[i])) ++i;
-  if (i > d0 && i == s.size()) return number((double)strtoll(s.c_str(), nullptr, 10));
+  if (i > d0 && i == s.size()) {
+    errno = 0;
+    const long long v = strtoll(s.c_str(), nullptr, 10);
+    if (errno == ERANGE) return number(strtod(s.c_str(), nullptr));
+    return number((double)v);
+  }
   if (i > d0 && i < s.size() && s[i] == '.') {
     size_t j = i + 1;
     while (j < s.size() && isdigit((unsigned char)s[j])) ++j;
