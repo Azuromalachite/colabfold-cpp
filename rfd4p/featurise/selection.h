@@ -17,7 +17,9 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace rfd4p {
 namespace selection {
@@ -29,6 +31,7 @@ using std::vector;
 inline vector<string> splitTopLevel(const string& s, char sep) {
   vector<string> parts;
   string buf;
+  buf.reserve(std::min<size_t>(s.size(), 64));
   int depth = 0;
   bool inSingle = false, inDouble = false;
   for (size_t i = 0; i < s.size(); ++i) {
@@ -47,17 +50,28 @@ inline vector<string> splitTopLevel(const string& s, char sep) {
     if (!inSingle && !inDouble) {
       if (ch == '[' || ch == '(') ++depth;
       else if (ch == ']' || ch == ')') --depth;
-      else if (ch == sep && depth == 0) { parts.push_back(buf); buf.clear(); continue; }
+      else if (ch == sep && depth == 0) { parts.push_back(std::move(buf)); buf.clear(); continue; }
     }
     buf += ch;
   }
-  parts.push_back(buf);
+  parts.push_back(std::move(buf));
   return parts;
 }
 
+inline std::string_view trimView(std::string_view v) {
+  size_t lo = 0, hi = v.size();
+  while (lo < hi && isspace((unsigned char)v[lo])) ++lo;
+  while (hi > lo && isspace((unsigned char)v[hi - 1])) --hi;
+  return v.substr(lo, hi - lo);
+}
+
 inline string trim(string v) {
-  while (!v.empty() && isspace((unsigned char)v.front())) v.erase(v.begin());
-  while (!v.empty() && isspace((unsigned char)v.back())) v.pop_back();
+  size_t lo = 0, hi = v.size();
+  while (lo < hi && isspace((unsigned char)v[lo])) ++lo;
+  while (hi > lo && isspace((unsigned char)v[hi - 1])) --hi;
+  if (lo == 0 && hi == v.size()) return v;
+  v.erase(hi);
+  v.erase(0, lo);
   return v;
 }
 
@@ -78,14 +92,20 @@ struct Tok {
   double d = 0;
 };
 
-inline bool isKeyword(const string& w) {
-  static const std::set<string> K = {"and", "or", "not", "in", "is", "True", "False", "None",
-                                     "if", "else", "lambda", "for", "await", "yield"};
-  return K.count(w) > 0;
+inline bool isKeyword(std::string_view w) {
+  switch (w.size()) {
+    case 2: return w == "if" || w == "in" || w == "is" || w == "or";
+    case 3: return w == "and" || w == "for" || w == "not";
+    case 4: return w == "else" || w == "None" || w == "True";
+    case 5: return w == "await" || w == "False" || w == "yield";
+    case 6: return w == "lambda";
+    default: return false;
+  }
 }
 
 inline string decodeEscapes(const string& body) {
   string out;
+  out.reserve(body.size());
   for (size_t i = 0; i < body.size(); ++i) {
     const char c = body[i];
     if (c != '\\' || i + 1 >= body.size()) { out += c; continue; }
@@ -109,85 +129,117 @@ inline string decodeEscapes(const string& body) {
   return out;
 }
 
+namespace detail {
+inline bool isDec(char c) { return c >= '0' && c <= '9'; }
+inline bool isDecU(char c) { return isDec(c) || c == '_'; }
+inline bool isHexU(char c) {
+  return isDec(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '_';
+}
+inline bool isOctU(char c) { return (c >= '0' && c <= '7') || c == '_'; }
+inline bool isBinU(char c) { return c == '0' || c == '1' || c == '_'; }
+inline bool isStrPrefix(char c) {
+  return c == 'r' || c == 'R' || c == 'u' || c == 'U' ||
+         c == 'b' || c == 'B' || c == 'f' || c == 'F';
+}
+inline bool matchesQ3(const string& s, size_t pos, char q) {
+  return pos + 2 < s.size() && s[pos] == q && s[pos + 1] == q && s[pos + 2] == q;
+}
+}  // namespace detail
+
 /** A Python number literal at `i` (query.js's one regex, by hand): its length, or 0. */
 inline size_t numberLength(const string& s, size_t i, bool* complex) {
-  auto in = [&](size_t k, const char* set) { return k < s.size() && strchr(set, s[k]) && s[k]; };
-  auto dig = [&](size_t k) { return k < s.size() && isdigit((unsigned char)s[k]); };
+  const size_t n = s.size();
   *complex = false;
   size_t j = i;
-  const char* radix[3][2] = {{"xX", "0123456789abcdefABCDEF_"}, {"oO", "01234567_"}, {"bB", "01_"}};
   bool matched = false;
-  if (i < s.size() && s[i] == '0') {
-    for (auto& r : radix) {
-      if (in(i + 1, r[0]) && in(i + 2, r[1])) {
-        j = i + 2;
-        while (in(j, r[1])) ++j;
-        matched = true;
-        break;
-      }
+  if (i < n && s[i] == '0' && i + 2 < n) {
+    const char p = s[i + 1];
+    const char c2 = s[i + 2];
+    if ((p == 'x' || p == 'X') && detail::isHexU(c2)) {
+      j = i + 2;
+      while (j < n && detail::isHexU(s[j])) ++j;
+      matched = true;
+    } else if ((p == 'o' || p == 'O') && detail::isOctU(c2)) {
+      j = i + 2;
+      while (j < n && detail::isOctU(s[j])) ++j;
+      matched = true;
+    } else if ((p == 'b' || p == 'B') && detail::isBinU(c2)) {
+      j = i + 2;
+      while (j < n && detail::isBinU(s[j])) ++j;
+      matched = true;
     }
   }
   if (!matched) {
-    if (dig(i)) {
+    if (i < n && detail::isDec(s[i])) {
       j = i;
-      while (in(j, "0123456789_")) ++j;
-      if (j < s.size() && s[j] == '.') ++j;
-      while (in(j, "0123456789_")) ++j;
-    } else if (i < s.size() && s[i] == '.' && dig(i + 1)) {
+      while (j < n && detail::isDecU(s[j])) ++j;
+      if (j < n && s[j] == '.') ++j;
+      while (j < n && detail::isDecU(s[j])) ++j;
+    } else if (i + 1 < n && s[i] == '.' && detail::isDec(s[i + 1])) {
       j = i + 1;
-      while (in(j, "0123456789_")) ++j;
+      while (j < n && detail::isDecU(s[j])) ++j;
     } else {
       return 0;
     }
-    if (in(j, "eE")) {
+    if (j < n && (s[j] == 'e' || s[j] == 'E')) {
       size_t e = j + 1;
-      if (in(e, "+-")) ++e;
-      if (dig(e)) {
+      if (e < n && (s[e] == '+' || s[e] == '-')) ++e;
+      if (e < n && detail::isDec(s[e])) {
         ++e;
-        while (in(e, "0123456789_")) ++e;
+        while (e < n && detail::isDecU(s[e])) ++e;
         j = e;
       }
     }
   }
-  if (in(j, "jJ")) { *complex = true; ++j; }
+  if (j < n && (s[j] == 'j' || s[j] == 'J')) { *complex = true; ++j; }
   return j - i;
 }
 
 inline vector<Tok> tokenize(const string& src) {
+  struct OpEntry { const char* s; size_t len; };
+  static constexpr OpEntry OPS[] = {
+      {"**", 2}, {"//", 2}, {"<<", 2}, {">>", 2}, {"<=", 2}, {">=", 2}, {"==", 2}, {"!=", 2},
+      {"(", 1},  {")", 1},  {"[", 1},  {"]", 1},  {",", 1},  {"<", 1},  {">", 1},  {"&", 1},
+      {"|", 1},  {"^", 1},  {"~", 1},  {"+", 1},  {"-", 1},  {"*", 1},  {"/", 1},  {"%", 1},
+      {"@", 1},  {".", 1},  {":", 1}};
   vector<Tok> toks;
-  static const char* OPS[] = {"**", "//", "<<", ">>", "<=", ">=", "==", "!=", "(", ")", "[", "]",
-                              ",", "<", ">", "&", "|", "^", "~", "+", "-", "*", "/", "%", "@",
-                              ".", ":"};
+  toks.reserve(src.size() / 4 + 4);
+  const size_t n = src.size();
   size_t i = 0;
-  while (i < src.size()) {
+  while (i < n) {
     const char c = src[i];
     if (isspace((unsigned char)c)) { ++i; continue; }
     // A string, with an optional prefix of one or two of r/u/b/f.
     size_t pl = 0;
-    while (pl < 2 && i + pl < src.size() && strchr("rRuUbBfF", src[i + pl]) && src[i + pl]) ++pl;
-    if (i + pl < src.size() && (src[i + pl] == '\'' || src[i + pl] == '"')) {
-      string prefix = src.substr(i, pl);
-      for (char& ch : prefix) ch = (char)tolower((unsigned char)ch);
+    while (pl < 2 && i + pl < n && detail::isStrPrefix(src[i + pl])) ++pl;
+    if (i + pl < n && (src[i + pl] == '\'' || src[i + pl] == '"')) {
+      bool hasR = false, hasB = false, hasF = false;
+      for (size_t k = 0; k < pl; ++k) {
+        const char ch = (char)tolower((unsigned char)src[i + k]);
+        if (ch == 'r') hasR = true;
+        else if (ch == 'b') hasB = true;
+        else if (ch == 'f') hasF = true;
+      }
       const char quote = src[i + pl];
       size_t j = i + pl + 1;
-      const string q3(3, quote);
-      const bool triple = src.compare(j - 1, 3, q3) == 0;
+      const bool triple = detail::matchesQ3(src, j - 1, quote);
       if (triple) j += 2;
       string body;
       bool closed = false;
-      while (j < src.size()) {
-        if (src[j] == '\\' && j + 1 < src.size()) { body += src[j]; body += src[j + 1]; j += 2; continue; }
-        if (triple ? src.compare(j, 3, q3) == 0 : src[j] == quote) { closed = true; j += triple ? 3 : 1; break; }
+      while (j < n) {
+        if (src[j] == '\\' && j + 1 < n) { body += src[j]; body += src[j + 1]; j += 2; continue; }
+        if (triple ? detail::matchesQ3(src, j, quote) : src[j] == quote) {
+          closed = true;
+          j += triple ? 3 : 1;
+          break;
+        }
         if (!triple && src[j] == '\n') break;
         body += src[j];
         ++j;
       }
       if (!closed) throw SyntaxError("unterminated string literal");
-      if (prefix.find('b') != string::npos || prefix.find('f') != string::npos) {
-        throw Error(string("Unsupported node type: ") +
-                    (prefix.find('b') != string::npos ? "bytes" : "JoinedStr"));
-      }
-      toks.push_back({Tok::STR, prefix.find('r') != string::npos ? body : decodeEscapes(body)});
+      if (hasB || hasF) throw Error(string("Unsupported node type: ") + (hasB ? "bytes" : "JoinedStr"));
+      toks.push_back({Tok::STR, hasR ? std::move(body) : decodeEscapes(body), 0});
       i = j;
       continue;
     }
@@ -195,40 +247,43 @@ inline vector<Tok> tokenize(const string& src) {
     if (const size_t len = numberLength(src, i, &complex)) {
       if (complex) throw Error("Unsupported node type: complex");
       string text;
+      text.reserve(len);
       for (size_t k = i; k < i + len; ++k) if (src[k] != '_') text += src[k];
       double v = 0;
-      if (text.size() > 1 && text[0] == '0' && strchr("xXoObB", text[1])) {
-        const int base = strchr("xX", text[1]) ? 16 : strchr("oO", text[1]) ? 8 : 2;
+      if (text.size() > 1 && text[0] == '0' &&
+          (text[1] == 'x' || text[1] == 'X' || text[1] == 'o' || text[1] == 'O' ||
+           text[1] == 'b' || text[1] == 'B')) {
+        const char p = text[1];
+        const int base = (p == 'x' || p == 'X') ? 16 : (p == 'o' || p == 'O') ? 8 : 2;
         for (size_t k = 2; k < text.size(); ++k) {
           const char ch = (char)tolower((unsigned char)text[k]);
-          v = v * base + (isdigit((unsigned char)ch) ? ch - '0' : ch - 'a' + 10);
+          v = v * base + (detail::isDec(ch) ? ch - '0' : ch - 'a' + 10);
         }
       } else {
         v = strtod(text.c_str(), nullptr);
       }
-      Tok t{Tok::NUM, text};
-      t.d = v;
-      toks.push_back(t);
+      toks.push_back({Tok::NUM, std::move(text), v});
       i += len;
       continue;
     }
     if (isalpha((unsigned char)c) || c == '_') {
       size_t j = i;
-      while (j < src.size() && (isalnum((unsigned char)src[j]) || src[j] == '_')) ++j;
-      const string w = src.substr(i, j - i);
-      toks.push_back({isKeyword(w) ? Tok::KW : Tok::NAME, w});
+      while (j < n && (isalnum((unsigned char)src[j]) || src[j] == '_')) ++j;
+      string w = src.substr(i, j - i);
+      const Tok::T kind = isKeyword(w) ? Tok::KW : Tok::NAME;
+      toks.push_back({kind, std::move(w), 0});
       i = j;
       continue;
     }
-    const char* op = nullptr;
-    for (const char* o : OPS) {
-      if (src.compare(i, strlen(o), o) == 0) { op = o; break; }
+    const OpEntry* op = nullptr;
+    for (const OpEntry& o : OPS) {
+      if (c == o.s[0] && (o.len == 1 || (i + 1 < n && src[i + 1] == o.s[1]))) { op = &o; break; }
     }
     if (!op) throw SyntaxError(string("invalid character '") + c + "'");
-    toks.push_back({Tok::OP, op});
-    i += strlen(op);
+    toks.push_back({Tok::OP, string(op->s, op->len), 0});
+    i += op->len;
   }
-  toks.push_back({Tok::END, ""});
+  toks.push_back({Tok::END, "", 0});
   return toks;
 }
 
@@ -245,7 +300,7 @@ struct Q {
 };
 
 struct Node {
-  enum K { CONST, LIST, TUPLE, NAME, COMPARE, BOOL, BINOP, UNARY, CALL } k;
+  enum K { CONST, LIST, TUPLE, NAME, COMPARE, BOOL, BINOP, UNARY, CALL } k = CONST;
   Q v;
   string id, op;
   vector<string> ops;
@@ -253,6 +308,12 @@ struct Node {
   bool keywords = false;
   int height = 1;
 };
+
+inline Node makeNode(Node::K k) {
+  Node n;
+  n.k = k;
+  return n;
+}
 
 inline constexpr int MAX_QUERY_DEPTH = 128;
 
@@ -299,7 +360,7 @@ class Parser {
   Node boolOf(const char* kw, Node (Parser::*next)()) {
     Node first = (this->*next)();
     if (!isKw(kw)) return first;
-    Node n{Node::BOOL};
+    Node n = makeNode(Node::BOOL);
     n.op = kw;
     int maxH = first.height;
     n.kids.push_back(std::move(first));
@@ -319,7 +380,7 @@ class Parser {
       DepthGuard guard(depth_);
       ++p_;
       Node child = notTest();
-      Node n{Node::UNARY};
+      Node n = makeNode(Node::UNARY);
       n.op = "not";
       n.height = checkHeight(child.height + 1);
       n.kids.push_back(std::move(child));
@@ -347,7 +408,7 @@ class Parser {
   }
   Node comparison() {
     Node left = bitOr();
-    Node n{Node::COMPARE};
+    Node n = makeNode(Node::COMPARE);
     string op;
     int maxH = left.height;
     while (compOp(&op)) {
@@ -369,13 +430,13 @@ class Parser {
       if (!hit) return left;
       ++p_;
       Node right = (this->*next)();
-      if ((std::strcmp(hit, "&") == 0 || std::strcmp(hit, "|") == 0) &&
+      if (hit[1] == '\0' && (hit[0] == '&' || hit[0] == '|') &&
           left.k == Node::BINOP && left.op == hit) {
         left.height = checkHeight(std::max(left.height, right.height + 1));
         left.kids.push_back(std::move(right));
         continue;
       }
-      Node n{Node::BINOP};
+      Node n = makeNode(Node::BINOP);
       n.op = hit;
       n.height = checkHeight(std::max(left.height, right.height) + 1);
       n.kids.push_back(std::move(left));
@@ -386,7 +447,7 @@ class Parser {
   Node factor() {
     if (isOp("+") || isOp("-") || isOp("~")) {
       DepthGuard guard(depth_);
-      Node n{Node::UNARY};
+      Node n = makeNode(Node::UNARY);
       n.op = peek().v;
       ++p_;
       Node child = factor();
@@ -402,7 +463,7 @@ class Parser {
       DepthGuard guard(depth_);
       ++p_;
       Node exp = factor();
-      Node n{Node::BINOP};
+      Node n = makeNode(Node::BINOP);
       n.op = "**";
       n.height = checkHeight(std::max(base.height, exp.height) + 1);
       n.kids.push_back(std::move(base));
@@ -424,7 +485,7 @@ class Parser {
       if (isOp("(")) {
         (void)checkHeight(node.height + 1);
         ++p_;
-        Node call{Node::CALL};
+        Node call = makeNode(Node::CALL);
         int maxH = node.height;
         call.kids.push_back(std::move(node));   // the function, then the arguments
         while (!isOp(")")) {
@@ -449,28 +510,46 @@ class Parser {
     }
   }
   Node atom() {
-    const Tok t = peek();
-    if (t.t == Tok::NUM) { ++p_; Node n{Node::CONST}; n.v = Q::num(t.d); return n; }
+    const Tok& t = peek();
+    if (t.t == Tok::NUM) {
+      const double d = t.d;
+      ++p_;
+      Node n = makeNode(Node::CONST);
+      n.v = Q::num(d);
+      return n;
+    }
     if (t.t == Tok::STR) {
       string v;
-      while (peek().t == Tok::STR) { v += peek().v; ++p_; }
-      Node n{Node::CONST};
-      n.v = Q::str(v);
+      if (peek(1).t != Tok::STR) {
+        v = t.v;
+        ++p_;
+      } else {
+        while (peek().t == Tok::STR) { v += peek().v; ++p_; }
+      }
+      Node n = makeNode(Node::CONST);
+      n.v = Q::str(std::move(v));
       return n;
     }
     if (t.t == Tok::KW && (t.v == "True" || t.v == "False" || t.v == "None")) {
+      const bool isNone = (t.v == "None");
+      const bool isTrue = (t.v == "True");
       ++p_;
-      Node n{Node::CONST};
-      if (t.v != "None") n.v = Q::num(t.v == "True" ? 1 : 0);
+      Node n = makeNode(Node::CONST);
+      if (!isNone) n.v = Q::num(isTrue ? 1 : 0);
       return n;
     }
-    if (t.t == Tok::NAME) { ++p_; Node n{Node::NAME}; n.id = t.v; return n; }
+    if (t.t == Tok::NAME) {
+      Node n = makeNode(Node::NAME);
+      n.id = t.v;
+      ++p_;
+      return n;
+    }
     if (isOp("(")) {
       ++p_;
-      if (isOp(")")) { ++p_; return Node{Node::TUPLE}; }
+      if (isOp(")")) { ++p_; return makeNode(Node::TUPLE); }
       Node first = expression();
       if (isOp(",")) {
-        Node n{Node::TUPLE};
+        Node n = makeNode(Node::TUPLE);
         int maxH = first.height;
         n.kids.push_back(std::move(first));
         while (isOp(",")) {
@@ -489,7 +568,7 @@ class Parser {
     }
     if (isOp("[")) {
       ++p_;
-      Node n{Node::LIST};
+      Node n = makeNode(Node::LIST);
       int maxH = 0;
       while (!isOp("]")) {
         Node elt = expression();
@@ -529,36 +608,70 @@ inline bool truthy(const Q& x) {
   }
 }
 
-inline bool cmp(const string& op, const Q& x, const Q& y) {
-  if (op == "==" || op == "!=") {
+namespace detail {
+enum class CmpOp { EQ, NE, LT, LE, GT, GE, INVALID };
+inline CmpOp parseCmpOp(const string& op) {
+  if (op == "==") return CmpOp::EQ;
+  if (op == "!=") return CmpOp::NE;
+  if (op == "<") return CmpOp::LT;
+  if (op == "<=") return CmpOp::LE;
+  if (op == ">") return CmpOp::GT;
+  if (op == ">=") return CmpOp::GE;
+  return CmpOp::INVALID;
+}
+inline bool cmpFast(CmpOp c, const string& op, const Q& x, const Q& y) {
+  if (c == CmpOp::EQ || c == CmpOp::NE) {
     bool eq;
     if (x.t == Q::NUL || y.t == Q::NUL) eq = x.t == y.t;
     else if (x.t != y.t) eq = false;
     else if (x.t == Q::NUM) eq = x.d == y.d;
     else if (x.t == Q::STR) eq = x.s == y.s;
     else eq = false;
-    return op == "==" ? eq : !eq;
+    return c == CmpOp::EQ ? eq : !eq;
   }
   if (x.t == Q::NUL || y.t == Q::NUL || x.t != y.t || x.t == Q::OBJ) {
     throw Error("'" + op + "' not supported between these operand types");
   }
   if (x.t == Q::NUM) {
-    return op == "<" ? x.d < y.d : op == "<=" ? x.d <= y.d : op == ">" ? x.d > y.d : x.d >= y.d;
+    return c == CmpOp::LT ? x.d < y.d : c == CmpOp::LE ? x.d <= y.d : c == CmpOp::GT ? x.d > y.d : x.d >= y.d;
   }
-  return op == "<" ? x.s < y.s : op == "<=" ? x.s <= y.s : op == ">" ? x.s > y.s : x.s >= y.s;
+  return c == CmpOp::LT ? x.s < y.s : c == CmpOp::LE ? x.s <= y.s : c == CmpOp::GT ? x.s > y.s : x.s >= y.s;
+}
+inline vector<Q> boolsToQ(const vector<uint8_t>& b) {
+  vector<Q> out(b.size());
+  for (size_t i = 0; i < b.size(); ++i) out[i] = qb(b[i] != 0);
+  return out;
+}
+}  // namespace detail
+
+inline bool cmp(const string& op, const Q& x, const Q& y) {
+  return detail::cmpFast(detail::parseCmpOp(op), op, x, y);
 }
 
 inline vector<Q> scalars(const Val& v) {
   if (v.k == Val::ARR) return v.arr;
   if (v.k == Val::LIST) {
     vector<Q> out;
+    out.reserve(v.list.size());
     for (const Val& e : v.list) out.push_back(e.k == Val::SC ? e.sc : Q::obj());
     return out;
   }
   throw Error("Argument is not iterable");
 }
 
-inline Val elementwise(const Val& a, const Val& b, const std::function<Q(const Q&, const Q&)>& f) {
+namespace detail {
+inline vector<Q> scalarsMove(Val&& v) {
+  if (v.k == Val::ARR) return std::move(v.arr);
+  if (v.k == Val::LIST) {
+    vector<Q> out;
+    out.reserve(v.list.size());
+    for (Val& e : v.list) out.push_back(e.k == Val::SC ? std::move(e.sc) : Q::obj());
+    return out;
+  }
+  throw Error("Argument is not iterable");
+}
+template <class F>
+inline Val elementwiseFn(const Val& a, const Val& b, F&& f) {
   if (a.k == Val::SC && b.k == Val::SC) return scv(f(a.sc, b.sc));
   if (a.k == Val::ARR && b.k == Val::ARR) {
     if (a.arr.size() != b.arr.size()) throw Error("operands could not be broadcast together");
@@ -577,17 +690,32 @@ inline Val elementwise(const Val& a, const Val& b, const std::function<Q(const Q
     return arrv(std::move(out));
   }
   // A Python list on one side: numpy makes it an array, so it broadcasts by position.
-  return elementwise(a.k == Val::LIST ? arrv(scalars(a)) : a, b.k == Val::LIST ? arrv(scalars(b)) : b, f);
+  return elementwiseFn(a.k == Val::LIST ? arrv(scalars(a)) : a, b.k == Val::LIST ? arrv(scalars(b)) : b, f);
+}
+}  // namespace detail
+
+inline Val elementwise(const Val& a, const Val& b, const std::function<Q(const Q&, const Q&)>& f) {
+  return detail::elementwiseFn(a, b, f);
 }
 
 inline vector<uint8_t> ensureBool(const Val& v, size_t n) {
-  vector<uint8_t> out;
   if (v.k == Val::SC) return vector<uint8_t>(n, truthy(v.sc));
-  for (const Q& q : scalars(v)) out.push_back(truthy(q));
-  if (out.size() != n) {
-    throw Error("Query resulted in mask of length " + std::to_string(out.size()) +
+  if (v.k == Val::ARR) {
+    if (v.arr.size() != n) {
+      throw Error("Query resulted in mask of length " + std::to_string(v.arr.size()) +
+                  ", but AtomArray has length " + std::to_string(n));
+    }
+    vector<uint8_t> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = truthy(v.arr[i]);
+    return out;
+  }
+  const vector<Q> sc = scalars(v);
+  if (sc.size() != n) {
+    throw Error("Query resulted in mask of length " + std::to_string(sc.size()) +
                 ", but AtomArray has length " + std::to_string(n));
   }
+  vector<uint8_t> out(n);
+  for (size_t i = 0; i < n; ++i) out[i] = truthy(sc[i]);
   return out;
 }
 
@@ -642,14 +770,84 @@ inline double toNumber(const Q& q) {
   if (q.t == Q::NUM) return q.d;
   if (q.t == Q::NUL) return 0;
   if (q.t == Q::STR) {
-    const string t = trim(q.s);
-    if (t.empty()) return 0;
+    const std::string_view sv = trimView(q.s);
+    if (sv.empty()) return 0;
+    if (sv.size() == q.s.size()) {
+      char* end = nullptr;
+      const double v = strtod(q.s.c_str(), &end);
+      return end && *end == 0 ? v : NAN;
+    }
+    const string t(sv);
     char* end = nullptr;
     const double v = strtod(t.c_str(), &end);
     return end && *end == 0 ? v : NAN;
   }
   return NAN;
 }
+
+namespace detail {
+enum class RedKind { NONE, ALL, ANY, MAX, MIN, SUM, MEAN };
+inline RedKind redKindOf(const string& name) {
+  if (name == "all") return RedKind::ALL;
+  if (name == "any") return RedKind::ANY;
+  if (name == "max") return RedKind::MAX;
+  if (name == "min") return RedKind::MIN;
+  if (name == "sum") return RedKind::SUM;
+  if (name == "mean") return RedKind::MEAN;
+  return RedKind::NONE;
+}
+template <class Access>
+inline Q reduceAccess(RedKind rk, size_t count, Access&& get) {
+  switch (rk) {
+    case RedKind::ALL:
+      for (size_t i = 0; i < count; ++i) if (!truthy(get(i))) return qb(false);
+      return qb(true);
+    case RedKind::ANY:
+      for (size_t i = 0; i < count; ++i) if (truthy(get(i))) return qb(true);
+      return qb(false);
+    case RedKind::MAX: {
+      double m = -INFINITY;
+      for (size_t i = 0; i < count; ++i) {
+        const double v = toNumber(get(i));
+        if (std::isnan(v)) return Q::num(NAN);
+        if (v > m) m = v;
+      }
+      return Q::num(m);
+    }
+    case RedKind::MIN: {
+      double m = INFINITY;
+      for (size_t i = 0; i < count; ++i) {
+        const double v = toNumber(get(i));
+        if (std::isnan(v)) return Q::num(NAN);
+        if (v < m) m = v;
+      }
+      return Q::num(m);
+    }
+    case RedKind::SUM: {
+      double s = 0;
+      for (size_t i = 0; i < count; ++i) s += toNumber(get(i));
+      return Q::num(s);
+    }
+    case RedKind::MEAN: {
+      double s = 0;
+      for (size_t i = 0; i < count; ++i) s += toNumber(get(i));
+      return Q::num(s / count);
+    }
+    default:
+      return Q{};
+  }
+}
+inline vector<Q> spreadSegmentsFast(const vector<int>& starts, size_t n, const vector<Q>& values,
+                                    RedKind rk) {
+  vector<Q> out(n);
+  for (size_t s = 0; s < starts.size(); ++s) {
+    const size_t a = starts[s], b = s + 1 < starts.size() ? starts[s + 1] : n;
+    const Q r = reduceAccess(rk, b - a, [&](size_t k) -> const Q& { return values[a + k]; });
+    for (size_t i = a; i < b; ++i) out[i] = r;
+  }
+  return out;
+}
+}  // namespace detail
 
 inline const Reduction* reduction(const string& name) {
   static const std::map<string, Reduction> R = {
@@ -717,6 +915,11 @@ inline std::optional<vector<Q>> derived(const atoms::AtomArray& a, const string&
     for (size_t i = 0; i < n; ++i) out[i] = qb(types.count(ct[i]));
     return out;
   };
+  auto typeEq = [&](int t) {
+    vector<Q> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = qb(ct[i] == t);
+    return out;
+  };
   auto named = [&](std::initializer_list<const std::unordered_set<string>*> sets,
                    std::initializer_list<const string*> extra, int maskedType) {
     vector<Q> out(n);
@@ -729,10 +932,30 @@ inline std::optional<vector<Q>> derived(const atoms::AtomArray& a, const string&
     }
     return out;
   };
-  auto backbone = [&](const char* polymer, const std::unordered_set<string>& bb, bool inside) {
-    const vector<Q> p = *derived(a, polymer);
+  auto backboneSet = [&](const std::unordered_set<int>& types, const std::unordered_set<string>& bb, bool inside) {
     vector<Q> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = qb(truthy(p[i]) && (bb.count(an[i]) > 0) == inside);
+    for (size_t i = 0; i < n; ++i) out[i] = qb(types.count(ct[i]) && (bb.count(an[i]) > 0) == inside);
+    return out;
+  };
+  auto backboneEq = [&](int t, const std::unordered_set<string>& bb, bool inside) {
+    vector<Q> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = qb(ct[i] == t && (bb.count(an[i]) > 0) == inside);
+    return out;
+  };
+  auto minOcc = [&](const vector<int>& starts) {
+    const auto& occ = a.site.occupancy;
+    vector<Q> out(n);
+    for (size_t s = 0; s < starts.size(); ++s) {
+      const size_t lo = starts[s], hi = s + 1 < starts.size() ? starts[s + 1] : n;
+      double m = INFINITY;
+      for (size_t i = lo; i < hi; ++i) {
+        const double v = (double)occ[i];
+        if (std::isnan(v)) { m = NAN; break; }
+        if (v < m) m = v;
+      }
+      const Q r = Q::num(m);
+      for (size_t i = lo; i < hi; ++i) out[i] = r;
+    }
     return out;
   };
   auto startsMask = [&](const vector<int>& starts) {
@@ -742,8 +965,8 @@ inline std::optional<vector<Q>> derived(const atoms::AtomArray& a, const string&
   };
   if (name == "is_protein") return typeIn(Q_PROTEIN_CHAIN_TYPES);
   if (name == "is_nucleic_acid") return typeIn(Q_NUCLEIC_CHAIN_TYPES);
-  if (name == "is_dna") return typeIn({Q_CHAIN_DNA});
-  if (name == "is_rna") return typeIn({Q_CHAIN_RNA});
+  if (name == "is_dna") return typeEq(Q_CHAIN_DNA);
+  if (name == "is_rna") return typeEq(Q_CHAIN_RNA);
   if (name == "is_polymer") return typeIn(Q_POLYMER_CHAIN_TYPES);
   if (name == "is_ligand") return typeIn(Q_NON_POLYMER_CHAIN_TYPES);
   if (name == "is_standard_aa") return named({&Q_STANDARD_AA}, {}, -1);
@@ -755,11 +978,11 @@ inline std::optional<vector<Q>> derived(const atoms::AtomArray& a, const string&
   if (name == "is_standard_or_unknown_dna") return named({&Q_STANDARD_DNA}, {&Q_UNKNOWN_DNA}, -1);
   if (name == "is_standard_unknown_or_masked_rna") return named({&Q_STANDARD_RNA}, {&Q_UNKNOWN_RNA}, Q_CHAIN_RNA);
   if (name == "is_standard_unknown_or_masked_dna") return named({&Q_STANDARD_DNA}, {&Q_UNKNOWN_DNA}, Q_CHAIN_DNA);
-  if (name == "is_protein_backbone") return backbone("is_protein", Q_PROTEIN_BACKBONE_ATOM_NAMES, true);
-  if (name == "is_protein_sidechain") return backbone("is_protein", Q_PROTEIN_BACKBONE_ATOM_NAMES, false);
-  if (name == "is_rna_backbone") return backbone("is_rna", Q_RNA_BACKBONE_ATOM_NAMES, true);
-  if (name == "is_dna_backbone") return backbone("is_dna", Q_DNA_BACKBONE_ATOM_NAMES, true);
-  if (name == "is_nucleic_acid_backbone") return backbone("is_nucleic_acid", Q_NUCLEIC_ACID_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_protein_backbone") return backboneSet(Q_PROTEIN_CHAIN_TYPES, Q_PROTEIN_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_protein_sidechain") return backboneSet(Q_PROTEIN_CHAIN_TYPES, Q_PROTEIN_BACKBONE_ATOM_NAMES, false);
+  if (name == "is_rna_backbone") return backboneEq(Q_CHAIN_RNA, Q_RNA_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_dna_backbone") return backboneEq(Q_CHAIN_DNA, Q_DNA_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_nucleic_acid_backbone") return backboneSet(Q_NUCLEIC_CHAIN_TYPES, Q_NUCLEIC_ACID_BACKBONE_ATOM_NAMES, true);
   if (name == "is_pyrimidine") return named({&Q_PYRIMIDINE_RESIDUES}, {}, -1);
   if (name == "is_purine") return named({&Q_PURINE_RESIDUES}, {}, -1);
   // Never true, because upstream's never is: `np.isin(res_name, METAL_ELEMENTS)` over a frozenset
@@ -786,20 +1009,36 @@ inline std::optional<vector<Q>> derived(const atoms::AtomArray& a, const string&
     }
     return out;
   }
-  if (name == "res_min_occupancy") return spreadSegments(residueStarts(a), n, nums(a.site.occupancy), *reduction("min"));
-  if (name == "token_min_occupancy") return spreadSegments(tokenStartsNoStop(a), n, nums(a.site.occupancy), *reduction("min"));
-  if (name == "res_has_tip_atom") return spreadSegments(residueStarts(a), n, *derived(a, "is_tip_atom"), *reduction("any"));
+  if (name == "res_min_occupancy") return minOcc(residueStarts(a));
+  if (name == "token_min_occupancy") return minOcc(tokenStartsNoStop(a));
+  if (name == "res_has_tip_atom") {
+    const vector<int> starts = residueStarts(a);
+    vector<Q> out(n);
+    for (size_t s = 0; s < starts.size(); ++s) {
+      const size_t lo = starts[s], hi = s + 1 < starts.size() ? starts[s + 1] : n;
+      bool hit = false;
+      for (size_t i = lo; i < hi; ++i) {
+        auto it = Q_TIP_ATOM_NAMES.find(rn[i]);
+        if (it != Q_TIP_ATOM_NAMES.end() && it->second.count(an[i])) { hit = true; break; }
+      }
+      const Q r = qb(hit);
+      for (size_t i = lo; i < hi; ++i) out[i] = r;
+    }
+    return out;
+  }
   if (name == "within_chain_res_idx") {
     // `get_within_group_res_idx`: a residue's ordinal within its chain (by `chain_iid` where
     // there is one), counted over residue starts.
     const vector<string>& group = a.ids.chainIid.size() == n ? a.ids.chainIid : a.site.chainId;
     vector<Q> out(n);
-    std::map<string, int> seen;
+    std::unordered_map<std::string_view, int> seen;
     const vector<int> starts = residueStarts(a);
+    seen.reserve(starts.size() / 8 + 4);
     for (size_t s = 0; s < starts.size(); ++s) {
       const size_t b = s + 1 < starts.size() ? starts[s + 1] : n;
       const int k = seen[group[starts[s]]]++;
-      for (size_t i = starts[s]; i < b; ++i) out[i] = Q::num(k);
+      const Q qk = Q::num(k);
+      for (size_t i = starts[s]; i < b; ++i) out[i] = qk;
     }
     return out;
   }
@@ -900,11 +1139,24 @@ inline Resolved resolve(const string& name) {
     else if (c.defaultIsStr) r.def = Q::str(c.defaultStr);
     return r;
   }
-  for (const string token : tables::STANDARD_POLYMER_RESIDUES) {
-    const string full = "condition_sequence-probability-" + token + "_1_residue";
-    if (name == "C_SEQ_PROB_" + token || name == "sequence-probability-" + token || name == full) {
-      return {full, "float", Q::num(NAN)};
-    }
+  static const std::unordered_set<std::string_view> kStdRes = [] {
+    std::unordered_set<std::string_view> s;
+    for (const char* tok : tables::STANDARD_POLYMER_RESIDUES) s.insert(tok);
+    return s;
+  }();
+  std::string_view tok;
+  const std::string_view nv(name);
+  if (nv.rfind("C_SEQ_PROB_", 0) == 0) tok = nv.substr(11);
+  else if (nv.rfind("sequence-probability-", 0) == 0) tok = nv.substr(21);
+  else if (nv.rfind("condition_sequence-probability-", 0) == 0 && nv.size() > 41 &&
+           nv.compare(nv.size() - 10, 10, "_1_residue") == 0) {
+    tok = nv.substr(31, nv.size() - 41);
+  }
+  if (!tok.empty() && kStdRes.count(tok)) {
+    string full = "condition_sequence-probability-";
+    full.append(tok.data(), tok.size());
+    full.append("_1_residue");
+    return {std::move(full), "float", Q::num(NAN)};
   }
   throw Error("Unrecognized Condition/StandardAnnotation name: " + name);
 }
@@ -929,36 +1181,82 @@ inline vector<Q> saMask(const atoms::AtomArray& a, const string& name) {
     }
     return out;
   }
-  std::optional<vector<Q>> values;
-  if (auto it = a.ann.ints.find(f); it != a.ann.ints.end() && it->second.size() == n) values = nums(it->second);
-  else if (auto it = a.ann.strings.find(f); it != a.ann.strings.end() && it->second.size() == n) values = strs(it->second);
-  else if (auto it = a.ann.floats.find(f); it != a.ann.floats.end() && it->second.size() == n) values = nums(it->second);
+  enum class SaKind { ALL_TRUE, NOT_NAN_NUM, TRUTHY, DIFFERS };
+  SaKind kind = SaKind::DIFFERS;
   Q def = spec.def;
-  std::function<bool(const Q&)> mask;
-  auto differs = [](const Q& d) { return [d](const Q& v) { return !cmp("==", v, d); }; };
   if (f == "condition_CoordinateGroup_1_atom" || f == "condition_index-group_1_token") {
-    mask = [](const Q&) { return true; };
+    kind = SaKind::ALL_TRUE;
   } else if (f == "condition_sequence_1_residue") {
     def = Q::str(tables::Q_MASKED);
-    mask = differs(def);
   } else if (f == "condition_cath-label_1_residue") {
     def = Q::str("x.x.x.x");
-    mask = differs(def);
   } else if (f == "annotation_src-component_1_atom") {
     def = Q::str(".");
-    mask = differs(def);
   } else if (f == "annotation_expsegmin_1_residue" || f == "annotation_expsegmax_1_residue") {
     def = Q::num(-1);
-    mask = differs(def);
   } else if (f.rfind("condition_sequence-probability-", 0) == 0) {
     def = Q::num(NAN);
-    mask = [](const Q& v) { return !(v.t == Q::NUM && std::isnan(v.d)); };
+    kind = SaKind::NOT_NAN_NUM;
   } else if (spec.dtype == "bool") {
-    mask = [](const Q& v) { return truthy(v); };
-  } else {
-    mask = differs(def);
+    kind = SaKind::TRUTHY;
   }
-  for (size_t i = 0; i < n; ++i) out[i] = qb(mask(values ? (*values)[i] : def));
+  if (kind == SaKind::ALL_TRUE) {
+    std::fill(out.begin(), out.end(), qb(true));
+    return out;
+  }
+  if (auto it = a.ann.ints.find(f); it != a.ann.ints.end() && it->second.size() == n) {
+    const auto& col = it->second;
+    if (kind == SaKind::NOT_NAN_NUM) { std::fill(out.begin(), out.end(), qb(true)); return out; }
+    if (kind == SaKind::TRUTHY) {
+      for (size_t i = 0; i < n; ++i) out[i] = qb(col[i] != 0);
+      return out;
+    }
+    if (def.t == Q::NUM) {
+      const double d = def.d;
+      for (size_t i = 0; i < n; ++i) out[i] = qb((double)col[i] != d);
+    } else {
+      std::fill(out.begin(), out.end(), qb(true));
+    }
+    return out;
+  }
+  if (auto it = a.ann.strings.find(f); it != a.ann.strings.end() && it->second.size() == n) {
+    const auto& col = it->second;
+    if (kind == SaKind::NOT_NAN_NUM) { std::fill(out.begin(), out.end(), qb(true)); return out; }
+    if (kind == SaKind::TRUTHY) {
+      for (size_t i = 0; i < n; ++i) out[i] = qb(!col[i].empty());
+      return out;
+    }
+    if (def.t == Q::STR) {
+      const string& d = def.s;
+      for (size_t i = 0; i < n; ++i) out[i] = qb(col[i] != d);
+    } else {
+      std::fill(out.begin(), out.end(), qb(true));
+    }
+    return out;
+  }
+  if (auto it = a.ann.floats.find(f); it != a.ann.floats.end() && it->second.size() == n) {
+    const auto& col = it->second;
+    if (kind == SaKind::NOT_NAN_NUM) {
+      for (size_t i = 0; i < n; ++i) out[i] = qb(!std::isnan((double)col[i]));
+      return out;
+    }
+    if (kind == SaKind::TRUTHY) {
+      for (size_t i = 0; i < n; ++i) out[i] = qb((double)col[i] != 0);
+      return out;
+    }
+    if (def.t == Q::NUM) {
+      const double d = def.d;
+      for (size_t i = 0; i < n; ++i) out[i] = qb(!((double)col[i] == d));
+    } else {
+      std::fill(out.begin(), out.end(), qb(true));
+    }
+    return out;
+  }
+  // Absent column: evaluate mask against `def` once.
+  const bool hit = kind == SaKind::NOT_NAN_NUM ? !(def.t == Q::NUM && std::isnan(def.d))
+                   : kind == SaKind::TRUTHY    ? truthy(def)
+                                               : !cmp("==", def, def);
+  std::fill(out.begin(), out.end(), qb(hit));
   return out;
 }
 
@@ -1000,9 +1298,15 @@ inline Field scalarField(const string& value, bool isResId) {
   return f;
 }
 
+inline Field makeStarField() {
+  Field f;
+  f.star = true;
+  return f;
+}
+
 inline vector<Field> parseField(const string& raw, bool isResId) {
   const string v = trim(raw);
-  if (v == "*" || v.empty()) return {Field{true}};
+  if (v == "*" || v.empty()) return {makeStarField()};
   if (v.find('[') != string::npos || v.find(']') != string::npos) {
     if (!(v.front() == '[' && v.back() == ']')) throw Error("Malformed bracket list in selection field: '" + v + "'");
     vector<string> items;
@@ -1016,8 +1320,9 @@ inline vector<Field> parseField(const string& raw, bool isResId) {
     items.erase(std::remove(items.begin(), items.end(), string()), items.end());
     if (items.empty()) throw Error("Empty bracket list in selection field: '" + v + "'");
     vector<Field> out;
+    out.reserve(items.size());
     for (const string& item : items) {
-      if (item == "*") { out.push_back(Field{true}); continue; }
+      if (item == "*") { out.push_back(makeStarField()); continue; }
       if (isResId) {
         // `^(-?\d+)-(-?\d+)$`: a range, which may count down.
         size_t at = item[0] == '-' ? 1 : 0;
@@ -1057,6 +1362,52 @@ inline vector<Field> parseField(const string& raw, bool isResId) {
 /** `AtomSelectionStack.from_query(...).get_mask(raise_on_empty=False)`. */
 inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
   const size_t n = a.n();
+  struct CompiledStr {
+    bool star = false;
+    vector<string> vals;
+    std::unordered_set<std::string_view> set;
+    explicit CompiledStr(const vector<Field>& fs) {
+      for (const Field& f : fs) { if (f.star) { star = true; return; } }
+      vals.reserve(fs.size());
+      for (const Field& f : fs) vals.push_back(f.s);
+      if (vals.size() >= 8) {
+        set.reserve(vals.size() * 2);
+        for (const string& s : vals) set.insert(s);
+      }
+    }
+    bool match(const string& x) const {
+      if (star) return true;
+      if (!set.empty()) return set.count(x) > 0;
+      if (vals.size() == 1) return x == vals[0];
+      for (const string& v : vals) if (x == v) return true;
+      return false;
+    }
+  };
+  struct CompiledId {
+    bool star = false;
+    vector<long long> singles;
+    vector<std::pair<long long, long long>> ranges;
+    std::unordered_set<long long> set;
+    explicit CompiledId(const vector<Field>& fs) {
+      for (const Field& f : fs) { if (f.star) { star = true; return; } }
+      for (const Field& f : fs) {
+        if (f.isRange) ranges.push_back({f.id, f.hi});
+        else singles.push_back(f.id);
+      }
+      if (singles.size() >= 8) {
+        set.reserve(singles.size() * 2);
+        for (long long v : singles) set.insert(v);
+      }
+    }
+    bool match(long long x) const {
+      if (star) return true;
+      for (const auto& r : ranges) if (x >= r.first && x <= r.second) return true;
+      if (!set.empty()) return set.count(x) > 0;
+      if (singles.size() == 1) return x == singles[0];
+      for (long long v : singles) if (x == v) return true;
+      return false;
+    }
+  };
   vector<uint8_t> out(n, 0);
   vector<string> tokens;
   {
@@ -1065,14 +1416,15 @@ inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
     for (const char ch : query) {
       if (ch == '[') ++depth;
       else if (ch == ']') --depth;
-      if (ch == ',' && depth == 0) { tokens.push_back(buf); buf.clear(); } else { buf += ch; }
+      if (ch == ',' && depth == 0) { tokens.push_back(std::move(buf)); buf.clear(); } else { buf += ch; }
     }
-    tokens.push_back(buf);
+    tokens.push_back(std::move(buf));
   }
-  for (string token : tokens) {
-    token = trim(token);
+  for (string& token : tokens) {
+    token = trim(std::move(token));
     if (token.empty()) continue;
     vector<string> parts;
+    parts.reserve(5);
     {
       size_t from = 0;
       while (true) {
@@ -1083,30 +1435,25 @@ inline vector<Q> pathMask(const atoms::AtomArray& a, const string& query) {
       }
     }
     while (parts.size() < 5) parts.push_back("*");
-    const vector<Field> chains = parseField(parts[0], false), resNames = parseField(parts[1], false),
-                        resIds = parseField(parts[2], true), atomNames = parseField(parts[3], false),
-                        trans = parseField(parts[4], false);
-    auto any = [](const vector<Field>& fs, auto match) {
-      for (const Field& f : fs) if (f.star || match(f)) return true;
-      return false;
-    };
+    const vector<Field> chainsF = parseField(parts[0], false), resNamesF = parseField(parts[1], false),
+                        resIdsF = parseField(parts[2], true), atomNamesF = parseField(parts[3], false),
+                        transF = parseField(parts[4], false);
+    // `transformation_id` is "1" throughout: this port expands no assembly.
+    bool transOk = false;
+    for (const Field& f : transF) if (f.star || f.s == "1") { transOk = true; break; }
+    if (!transOk) continue;
+    const CompiledStr chains(chainsF), resNames(resNamesF), atomNames(atomNamesF);
+    const CompiledId resIds(resIdsF);
     for (size_t i = 0; i < n; ++i) {
       if (out[i]) continue;
-      if (!any(chains, [&](const Field& f) { return a.site.chainId[i] == f.s; })) continue;
-      if (!any(resNames, [&](const Field& f) { return a.site.resName[i] == f.s; })) continue;
-      if (!any(resIds, [&](const Field& f) {
-            return f.isRange ? (a.site.resId[i] >= f.id && a.site.resId[i] <= f.hi)
-                             : (a.site.resId[i] == f.id);
-          })) continue;
-      if (!any(atomNames, [&](const Field& f) { return a.site.atomName[i] == f.s; })) continue;
-      // `transformation_id` is "1" throughout: this port expands no assembly.
-      if (!any(trans, [&](const Field& f) { return f.s == "1"; })) continue;
+      if (!chains.match(a.site.chainId[i])) continue;
+      if (!resNames.match(a.site.resName[i])) continue;
+      if (!resIds.match(a.site.resId[i])) continue;
+      if (!atomNames.match(a.site.atomName[i])) continue;
       out[i] = 1;
     }
   }
-  vector<Q> mask(n);
-  for (size_t i = 0; i < n; ++i) mask[i] = qb(out[i]);
-  return mask;
+  return detail::boolsToQ(out);
 }
 
 // ---------------------------------------------------------------- the evaluator
@@ -1139,74 +1486,134 @@ inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) 
         if (op == "in" || op == "not in") {
           if (right.k == Val::SC) throw Error("Argument is not iterable");
           const bool invert = op == "not in";
-          vector<Q> pool = scalars(right);
-          auto member = [](const Q& x, const vector<Q>& list) {
-            for (const Q& y : list) if (cmp("==", x, y)) return true;
-            return false;
-          };
+          const bool needRight = (j + 1 < node.ops.size());
+          vector<Q> pool = needRight ? scalars(right) : detail::scalarsMove(std::move(right));
           if (left.k == Val::ARR) {
             // `np.isin` makes the pool ONE array first, and numpy types a list holding any
             // string as strings - so `res_id in [5, 6, '7']` matches nothing.
             bool anyStr = false;
-            for (const Q& y : pool) anyStr = anyStr || y.t == Q::STR;
-            if (anyStr) for (Q& y : pool) y = Q::str(jsString(y));
-            vector<Q> out(left.arr.size());
-            for (size_t i = 0; i < out.size(); ++i) out[i] = qb(member(left.arr[i], pool) != invert);
-            r = arrv(std::move(out));
+            for (const Q& y : pool) if (y.t == Q::STR) { anyStr = true; break; }
+            if (anyStr) {
+              for (Q& y : pool) y = Q::str(jsString(y));
+              vector<Q> out(left.arr.size());
+              if (pool.size() >= 8) {
+                std::unordered_set<std::string_view> set;
+                set.reserve(pool.size() * 2);
+                for (const Q& y : pool) set.insert(y.s);
+                for (size_t i = 0; i < out.size(); ++i) {
+                  const Q& x = left.arr[i];
+                  const bool hit = (x.t == Q::STR) && (set.count(x.s) > 0);
+                  out[i] = qb(hit != invert);
+                }
+              } else {
+                for (size_t i = 0; i < out.size(); ++i) {
+                  const Q& x = left.arr[i];
+                  bool hit = false;
+                  if (x.t == Q::STR) {
+                    for (const Q& y : pool) if (x.s == y.s) { hit = true; break; }
+                  }
+                  out[i] = qb(hit != invert);
+                }
+              }
+              r = arrv(std::move(out));
+            } else {
+              vector<Q> out(left.arr.size());
+              if (pool.size() >= 8) {
+                bool hasNull = false;
+                std::unordered_set<double> numSet;
+                numSet.reserve(pool.size() * 2);
+                for (const Q& y : pool) {
+                  if (y.t == Q::NUL) hasNull = true;
+                  else if (y.t == Q::NUM && !std::isnan(y.d)) numSet.insert(y.d == 0.0 ? 0.0 : y.d);
+                }
+                for (size_t i = 0; i < out.size(); ++i) {
+                  const Q& x = left.arr[i];
+                  bool hit = false;
+                  if (x.t == Q::NUL) hit = hasNull;
+                  else if (x.t == Q::NUM && !std::isnan(x.d)) hit = numSet.count(x.d == 0.0 ? 0.0 : x.d) > 0;
+                  out[i] = qb(hit != invert);
+                }
+              } else {
+                for (size_t i = 0; i < out.size(); ++i) {
+                  const Q& x = left.arr[i];
+                  bool hit = false;
+                  for (const Q& y : pool) if (detail::cmpFast(detail::CmpOp::EQ, "==", x, y)) { hit = true; break; }
+                  out[i] = qb(hit != invert);
+                }
+              }
+              r = arrv(std::move(out));
+            }
           } else {
             // A scalar on the left is Python's own `in`, which does not coerce.
-            r = scv(qb(member(left.k == Val::SC ? left.sc : Q::obj(), pool) != invert));
+            const Q sc = left.k == Val::SC ? left.sc : Q::obj();
+            bool hit = false;
+            for (const Q& y : pool) if (detail::cmpFast(detail::CmpOp::EQ, "==", sc, y)) { hit = true; break; }
+            r = scv(qb(hit != invert));
           }
         } else if (op == "is" || op == "is not") {
           throw Error("Unsupported comparison operator: " + op);
         } else {
-          r = elementwise(left, right, [&](const Q& x, const Q& y) { return qb(cmp(op, x, y)); });
+          const detail::CmpOp cop = detail::parseCmpOp(op);
+          r = detail::elementwiseFn(left, right, [&](const Q& x, const Q& y) {
+            return qb(detail::cmpFast(cop, op, x, y));
+          });
         }
-        result = result ? elementwise(*result, r, [](const Q& x, const Q& y) { return qb(truthy(x) && truthy(y)); })
-                        : r;
-        left = right;
+        result = result
+                     ? detail::elementwiseFn(*result, r, [](const Q& x, const Q& y) { return qb(truthy(x) && truthy(y)); })
+                     : std::move(r);
+        if (j + 1 < node.ops.size()) left = std::move(right);
       }
-      return *result;
+      return std::move(*result);
     }
     case Node::BOOL: {
+      const bool isAnd = (node.op == "and");
       vector<uint8_t> acc = ensureBool(ev(node.kids[0]), n);
       for (size_t k = 1; k < node.kids.size(); ++k) {
         const vector<uint8_t> v = ensureBool(ev(node.kids[k]), n);
-        for (size_t i = 0; i < n; ++i) acc[i] = node.op == "and" ? (acc[i] && v[i]) : (acc[i] || v[i]);
+        if (isAnd) {
+          for (size_t i = 0; i < n; ++i) acc[i] = (uint8_t)(acc[i] && v[i]);
+        } else {
+          for (size_t i = 0; i < n; ++i) acc[i] = (uint8_t)(acc[i] || v[i]);
+        }
       }
-      return arrv(nums(acc));
+      return arrv(detail::boolsToQ(acc));
     }
     case Node::BINOP: {
       if (node.op != "&" && node.op != "|") throw Error("Unsupported binary operation: " + node.op);
+      const bool isAnd = (node.op == "&");
       vector<uint8_t> acc = ensureBool(ev(node.kids[0]), n);
       for (size_t k = 1; k < node.kids.size(); ++k) {
         const vector<uint8_t> rhs = ensureBool(ev(node.kids[k]), n);
-        for (size_t i = 0; i < n; ++i) acc[i] = node.op == "&" ? (acc[i] && rhs[i]) : (acc[i] || rhs[i]);
+        if (isAnd) {
+          for (size_t i = 0; i < n; ++i) acc[i] = (uint8_t)(acc[i] && rhs[i]);
+        } else {
+          for (size_t i = 0; i < n; ++i) acc[i] = (uint8_t)(acc[i] || rhs[i]);
+        }
       }
-      vector<Q> out(n);
-      for (size_t i = 0; i < n; ++i) out[i] = qb(acc[i]);
-      return arrv(std::move(out));
+      return arrv(detail::boolsToQ(acc));
     }
     case Node::UNARY: {
-      const Val v = ev(node.kids[0]);
+      Val v = ev(node.kids[0]);
       if (node.op == "not" || node.op == "~") {
         vector<uint8_t> b = ensureBool(v, n);
         for (auto& x : b) x = !x;
-        return arrv(nums(b));
+        return arrv(detail::boolsToQ(b));
       }
+      const bool isPlus = (node.op == "+");
       auto check = [&](const Q& x) {
         if (x.t == Q::STR) throw Error("bad operand type for unary " + node.op + ": 'str'");
-        if (node.op == "+") return x;
+        if (isPlus) return x;
         return Q::num(-toNumber(x));
       };
       if (v.k == Val::SC) return scv(check(v.sc));
-      vector<Q> out = scalars(v);
+      vector<Q> out = detail::scalarsMove(std::move(v));
       for (Q& x : out) x = check(x);
       return arrv(std::move(out));
     }
     case Node::CALL: {
       const Node& func = node.kids[0];
-      const vector<Node> args(node.kids.begin() + 1, node.kids.end());
+      const size_t nArgs = node.kids.size() - 1;
+      auto argAt = [&](size_t idx) -> const Node& { return node.kids[idx + 1]; };
       if (func.k != Node::NAME) throw Error("Complex function calls not supported");
       const string& fn = func.id;
       if (fn != "apply_and_spread" && fn != "has_nan_coord" && fn != "has_bonds" && fn != "sa_mask" &&
@@ -1214,36 +1621,51 @@ inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) 
         throw Error("Function '" + fn + "' is not defined");
       }
       if (fn == "apply_and_spread") {
-        if (args.size() != 3 || node.keywords) {
+        if (nArgs != 3 || node.keywords) {
           throw Error("Function 'apply_and_spread' expects level, data, and reduction arguments");
         }
-        const Val level = ev(args[0]), data = ev(args[1]), red = ev(args[2]);
+        const Val level = ev(argAt(0));
+        Val data = ev(argAt(1));
+        const Val red = ev(argAt(2));
         if (level.k != Val::SC || level.sc.t != Q::STR) throw Error("apply_and_spread() level must be a string");
         if (red.k != Val::SC || red.sc.t != Q::STR) throw Error("apply_and_spread() reduction must be a string");
-        const Reduction* reduce = reduction(red.sc.s);
-        if (!reduce) throw Error("Unknown apply_and_spread() reduction '" + red.sc.s + "'");
-        if (data.k == Val::SC || scalars(data).size() != n) {
+        const detail::RedKind rk = detail::redKindOf(red.sc.s);
+        if (rk == detail::RedKind::NONE) throw Error("Unknown apply_and_spread() reduction '" + red.sc.s + "'");
+        if (data.k == Val::SC) {
           throw Error("apply_and_spread() data must have one value per atom");
         }
-        const vector<Q> values = scalars(data);
+        const vector<Q> values = detail::scalarsMove(std::move(data));
+        if (values.size() != n) {
+          throw Error("apply_and_spread() data must have one value per atom");
+        }
         const string& lv = level.sc.s;
         if (lv == "atom") throw Error("Apply and spread does not make sense for atom level.");
-        if (lv == "residue") return arrv(spreadSegments(residueStarts(a), n, values, *reduce));
-        if (lv == "token") return arrv(spreadSegments(tokenStartsNoStop(a), n, values, *reduce));
-        if (lv == "chain" || lv == "molecule" || lv == "system") {
-          vector<string> key(n, "1");
-          if (lv == "chain") key = a.ids.chainIid.size() == n ? a.ids.chainIid : a.site.chainId;
-          if (lv == "molecule") {
-            if (a.ids.moleculeId.size() != n) throw Error("no molecule_id annotation");
-            for (size_t i = 0; i < n; ++i) key[i] = std::to_string(a.ids.moleculeId[i]);
-          }
-          std::map<string, vector<size_t>> groups;
+        if (lv == "residue") return arrv(detail::spreadSegmentsFast(residueStarts(a), n, values, rk));
+        if (lv == "token") return arrv(detail::spreadSegmentsFast(tokenStartsNoStop(a), n, values, rk));
+        if (lv == "system") {
+          const Q r = detail::reduceAccess(rk, n, [&](size_t k) -> const Q& { return values[k]; });
+          return arrv(vector<Q>(n, r));
+        }
+        if (lv == "chain") {
+          const vector<string>& key = a.ids.chainIid.size() == n ? a.ids.chainIid : a.site.chainId;
+          std::unordered_map<std::string_view, vector<size_t>> groups;
           for (size_t i = 0; i < n; ++i) groups[key[i]].push_back(i);
           vector<Q> spread(n);
-          for (const auto& [g, idx] : groups) {
-            vector<Q> xs;
-            for (const size_t i : idx) xs.push_back(values[i]);
-            const Q r = (*reduce)(xs);
+          for (const auto& kv : groups) {
+            const auto& idx = kv.second;
+            const Q r = detail::reduceAccess(rk, idx.size(), [&](size_t k) -> const Q& { return values[idx[k]]; });
+            for (const size_t i : idx) spread[i] = r;
+          }
+          return arrv(std::move(spread));
+        }
+        if (lv == "molecule") {
+          if (a.ids.moleculeId.size() != n) throw Error("no molecule_id annotation");
+          std::unordered_map<int, vector<size_t>> groups;
+          for (size_t i = 0; i < n; ++i) groups[a.ids.moleculeId[i]].push_back(i);
+          vector<Q> spread(n);
+          for (const auto& kv : groups) {
+            const auto& idx = kv.second;
+            const Q r = detail::reduceAccess(rk, idx.size(), [&](size_t k) -> const Q& { return values[idx[k]]; });
             for (const size_t i : idx) spread[i] = r;
           }
           return arrv(std::move(spread));
@@ -1251,12 +1673,12 @@ inline Val evaluate(const Node& node, const atoms::AtomArray& a, int depth = 0) 
         throw Error("'" + lv + "' is not a valid Level");
       }
       if (fn == "sel" || fn == "sa_mask") {
-        if (args.size() != 1 || node.keywords) throw Error("Function '" + fn + "' expects a single argument");
-        const Val arg = ev(args[0]);
+        if (nArgs != 1 || node.keywords) throw Error("Function '" + fn + "' expects a single argument");
+        const Val arg = ev(argAt(0));
         if (arg.k != Val::SC || arg.sc.t != Q::STR) throw Error("Function '" + fn + "' argument must evaluate to a string");
         return arrv(fn == "sel" ? pathMask(a, arg.sc.s) : saMask(a, arg.sc.s));
       }
-      if (!args.empty() || node.keywords) throw Error("Function '" + fn + "' does not accept arguments");
+      if (nArgs != 0 || node.keywords) throw Error("Function '" + fn + "' does not accept arguments");
       vector<Q> out(n, qb(false));
       if (fn == "has_nan_coord") {
         for (size_t i = 0; i < n; ++i) {
