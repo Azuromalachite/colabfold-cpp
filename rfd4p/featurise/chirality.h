@@ -142,6 +142,31 @@ struct WlResidueGraph {
     }
     edgeOff[(size_t)size] = totalLocal;
   }
+
+  void build(int s, int e, const int* adjOff, const Edge* adjEdges) {
+    start = s;
+    size = e - s;
+    fullDeg.resize((size_t)size);
+    edgeOff.resize((size_t)size + 1);
+    edgeTo.clear();
+    edgeType.clear();
+    int totalLocal = 0;
+    for (int li = 0; li < size; ++li) {
+      const int u = s + li;
+      const int p0 = adjOff[u], p1 = adjOff[u + 1];
+      fullDeg[li] = p1 - p0;
+      edgeOff[li] = totalLocal;
+      for (int p = p0; p < p1; ++p) {
+        const Edge& edge = adjEdges[p];
+        if (edge.to >= s && edge.to < e) {
+          edgeTo.push_back(edge.to - s);
+          edgeType.push_back(edge.type);
+          ++totalLocal;
+        }
+      }
+    }
+    edgeOff[(size_t)size] = totalLocal;
+  }
 };
 
 struct WlScratch {
@@ -154,6 +179,7 @@ struct WlScratch {
     uint32_t len;
     int li;
   };
+  vector<int> degBuf;
   vector<int> cls;
   vector<int> nextCls;
   vector<InitKey> initKeys;
@@ -170,16 +196,19 @@ inline const vector<int>& wlIntClasses(const cif::AtomSite& a, const WlResidueGr
   ws.initKeys.clear();
   ws.initKeys.reserve((size_t)m);
 
+  const int* degPtr = g.fullDeg.data();
+  if (excl >= 0) {
+    // Decrement only neighbors of `excl` in O(deg(excl)) instead of scanning all edges of all vertices.
+    ws.degBuf.assign(g.fullDeg.begin(), g.fullDeg.end());
+    for (int p = g.edgeOff[excl], pe = g.edgeOff[excl + 1]; p < pe; ++p) {
+      --ws.degBuf[g.edgeTo[p]];
+    }
+    degPtr = ws.degBuf.data();
+  }
   for (int li = 0; li < m; ++li) {
     if (li == excl) continue;
-    int deg = g.fullDeg[li];
-    if (excl >= 0) {
-      for (int p = g.edgeOff[li], pe = g.edgeOff[li + 1]; p < pe; ++p) {
-        if (g.edgeTo[p] == excl) --deg;
-      }
-    }
     const int u = g.start + li;
-    ws.initKeys.push_back({a.atomicNumber[u], a.charge[u], (int)a.isAromatic[u], deg, li});
+    ws.initKeys.push_back({a.atomicNumber[u], a.charge[u], (int)a.isAromatic[u], degPtr[li], li});
   }
 
   const int active = (int)ws.initKeys.size();
@@ -287,29 +316,48 @@ struct Coords {
   }
 };
 
-inline Coords resolveStereoCoords(const vector<int>& indices, const cif::Annotations& ann,
-                                  const cif::AtomSite& a) {
+struct StereoCoordSources {
+  const vector<double>* crd = nullptr;
+  const vector<double>* intcrd = nullptr;
+  const vector<int>* groups = nullptr;
+
+  static StereoCoordSources from(const cif::Annotations& ann) {
+    StereoCoordSources s;
+    if (auto it = ann.floats.find("condition_coordinate_1_atom"); it != ann.floats.end()) s.crd = &it->second;
+    if (auto it = ann.floats.find("condition_InternalCoordinate_1_atom"); it != ann.floats.end()) s.intcrd = &it->second;
+    if (auto it = ann.ints.find("condition_CoordinateGroup_1_atom"); it != ann.ints.end()) s.groups = &it->second;
+    return s;
+  }
+};
+
+inline Coords resolveStereoCoordsSpan(const int* indices, size_t count, const StereoCoordSources& src,
+                                      const cif::AtomSite& a) {
   auto finite3 = [](const vector<double>& v, int i) {
     return std::isfinite(v[(size_t)i * 3]) && std::isfinite(v[(size_t)i * 3 + 1]) &&
            std::isfinite(v[(size_t)i * 3 + 2]);
   };
-  auto crd = ann.floats.find("condition_coordinate_1_atom");
-  if (crd != ann.floats.end()) {
+  if (src.crd) {
     bool all = true;
-    for (int i : indices) all = all && finite3(crd->second, i);
-    if (all) return {&crd->second, &a};
-  }
-  auto intcrd = ann.floats.find("condition_InternalCoordinate_1_atom");
-  auto groups = ann.ints.find("condition_CoordinateGroup_1_atom");
-  if (intcrd != ann.floats.end() && groups != ann.ints.end() && !indices.empty()) {
-    bool all = true;
-    for (int i : indices) {
-      all = all && finite3(intcrd->second, i) &&
-            groups->second[i] == groups->second[indices[0]];
+    for (size_t k = 0; k < count; ++k) {
+      if (!finite3(*src.crd, indices[k])) { all = false; break; }
     }
-    if (all) return {&intcrd->second, &a};
+    if (all) return {src.crd, &a};
+  }
+  if (src.intcrd && src.groups && count > 0) {
+    const int g0 = (*src.groups)[indices[0]];
+    bool all = true;
+    for (size_t k = 0; k < count; ++k) {
+      const int idx = indices[k];
+      if (!finite3(*src.intcrd, idx) || (*src.groups)[idx] != g0) { all = false; break; }
+    }
+    if (all) return {src.intcrd, &a};
   }
   return {nullptr, &a};
+}
+
+inline Coords resolveStereoCoords(const vector<int>& indices, const cif::Annotations& ann,
+                                  const cif::AtomSite& a) {
+  return resolveStereoCoordsSpan(indices.data(), indices.size(), StereoCoordSources::from(ann), a);
 }
 
 struct Stereo {
@@ -336,17 +384,27 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
     return m;
   }();
 
-  vector<vector<Edge>> adj(n);
+  // Flat CSR adjacency (2 heap allocations instead of O(n) per-atom vectors).
+  vector<int> adjOff((size_t)n + 1, 0);
   for (const cif::Bond& b : bonds) {
     if (b.type == tables::BT_COORDINATION) continue;
-    adj[b.u].push_back({b.v, b.type});
-    adj[b.v].push_back({b.u, b.type});
+    ++adjOff[(size_t)b.u + 1];
+    ++adjOff[(size_t)b.v + 1];
   }
+  for (int i = 0; i < n; ++i) adjOff[(size_t)i + 1] += adjOff[(size_t)i];
+  vector<int> adjCur(adjOff.begin(), adjOff.end() - 1);
+  vector<Edge> adjEdges((size_t)adjOff[(size_t)n]);
+  for (const cif::Bond& b : bonds) {
+    if (b.type == tables::BT_COORDINATION) continue;
+    adjEdges[(size_t)adjCur[(size_t)b.u]++] = {b.v, b.type};
+    adjEdges[(size_t)adjCur[(size_t)b.v]++] = {b.u, b.type};
+  }
+  const StereoCoordSources coordSrc = StereoCoordSources::from(ann);
 
   const vector<int> starts = cif::residueSegments(a);
   WlResidueGraph resGraph;
   WlScratch wlScratch;
-  vector<int> bfsStamp(n, 0);
+  vector<int> bfsStamp;
   int bfsEpoch = 0;
   vector<int> frontier, nextFrontier;
   for (size_t r = 0; r + 1 < starts.size(); ++r) {
@@ -354,7 +412,11 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
     const string& resName = a.resName[s];
     // A masked residue and an expandable segment's sentinel have no chemistry to read.
     bool range = resName.find('-') != string::npos;
-    for (char ch : resName) range = range && (isdigit((unsigned char)ch) || ch == '-');
+    if (range) {
+      for (char ch : resName) {
+        if (!isdigit((unsigned char)ch) && ch != '-') { range = false; break; }
+      }
+    }
     if (resName == "<M>" || range) continue;
 
     const bool atomized = atomize.empty() ? !a.isPolymer[s] : atomize[s] != 0;
@@ -376,21 +438,25 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
     bool graphBuilt = false;
     auto ensureGraph = [&]() {
       if (!graphBuilt) {
-        resGraph.build(s, e, adj);
+        resGraph.build(s, e, adjOff.data(), adjEdges.data());
         graphBuilt = true;
       }
     };
 
     for (int c = s; c < e; ++c) {
       if (a.isAromatic[c]) continue;
-      const vector<Edge>& nbs = adj[c];
-      if (nbs.size() != 3 && nbs.size() != 4) continue;
+      const int p0 = adjOff[(size_t)c], p1 = adjOff[(size_t)c + 1];
+      const int deg = p1 - p0;
+      if (deg != 3 && deg != 4) continue;
+      const Edge* nbs = adjEdges.data() + p0;
       bool allSingle = true;
-      for (const Edge& edge : nbs) allSingle = allSingle && edge.type == tables::BT_SINGLE;
+      for (int k = 0; k < deg; ++k) {
+        if (nbs[k].type != tables::BT_SINGLE) { allSingle = false; break; }
+      }
       const int z = a.atomicNumber[c], q = a.charge[c];
       // (a sulfoxide and a phosphine oxide are centres with a double bond)
-      if (!allSingle && z != 16 && !(z == 15 && nbs.size() == 4)) continue;
-      if (nbs.size() == 3) {
+      if (!allSingle && z != 16 && !(z == 15 && deg == 4)) continue;
+      if (deg == 3) {
         // Three heavy neighbours is sp3 only for a neutral carbon (one implicit hydrogen) or a
         // trivalent sulfur or phosphorus (a lone pair).
         if (!((z == 6 && q == 0) || z == 16 || z == 15)) continue;
@@ -400,45 +466,38 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
       // A phosphate or sulfate centre is not a stereocentre however it looks.
       if (z == 15 || z == 16) {
         int oxygens = 0;
-        for (const Edge& edge : nbs) oxygens += a.atomicNumber[edge.to] == 8 ? 1 : 0;
+        for (int k = 0; k < deg; ++k) oxygens += a.atomicNumber[nbs[k].to] == 8 ? 1 : 0;
         if (oxygens >= 2) continue;
-      }
-      if (a.isAromatic[c]) {
-        bool metal = false;
-        for (const Edge& edge : nbs) {
-          string el = a.element[edge.to];
-          for (char& ch : el) ch = (char)toupper((unsigned char)ch);
-          metal = metal || tables::METAL_ELEMENTS.count(el) > 0;
-        }
-        if (metal) continue;
       }
       ensureGraph();
       const vector<int>& wl = wlIntClasses(a, resGraph, c, wlScratch);
       int nbCls[4];
-      const size_t deg = nbs.size();
-      for (size_t k = 0; k < deg; ++k) {
+      for (int k = 0; k < deg; ++k) {
         const int to = nbs[k].to;
         nbCls[k] = (to >= s && to < e && to != c) ? wl[to - s] : -1;
       }
       bool allDistinct = true;
-      for (size_t i = 0; i < deg && allDistinct; ++i) {
-        for (size_t j = i + 1; j < deg; ++j) {
+      for (int i = 0; i < deg && allDistinct; ++i) {
+        for (int j = i + 1; j < deg; ++j) {
           if (nbCls[i] == nbCls[j]) { allDistinct = false; break; }
         }
       }
       if (!allDistinct) continue;
 
-      vector<int> all{c};
-      for (const Edge& edge : nbs) all.push_back(edge.to);
-      const Coords src = resolveStereoCoords(all, ann, a);
-      if (!std::isfinite(src.at(c, 0)) || !std::isfinite(src.at(c, 1)) || !std::isfinite(src.at(c, 2))) continue;
+      int allBuf[5];
+      allBuf[0] = c;
+      for (int k = 0; k < deg; ++k) allBuf[1 + k] = nbs[k].to;
+      const Coords src = resolveStereoCoordsSpan(allBuf, (size_t)(deg + 1), coordSrc, a);
+      const double cx = src.at(c, 0), cy = src.at(c, 1), cz = src.at(c, 2);
+      if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) continue;
       double v[3][3];
       bool finite = true;
       for (int k = 0; k < 3; ++k) {
-        for (int ax = 0; ax < 3; ++ax) {
-          v[k][ax] = src.at(nbs[k].to, ax) - src.at(c, ax);
-          finite = finite && std::isfinite(v[k][ax]);
-        }
+        const int to = nbs[k].to;
+        v[k][0] = src.at(to, 0) - cx;
+        v[k][1] = src.at(to, 1) - cy;
+        v[k][2] = src.at(to, 2) - cz;
+        finite = finite && std::isfinite(v[k][0]) && std::isfinite(v[k][1]) && std::isfinite(v[k][2]);
       }
       if (!finite) continue;
       const double cr[3] = {v[1][1] * v[2][2] - v[1][2] * v[2][1],
@@ -458,36 +517,41 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
     // A double bond is stereogenic when each end has one or two neighbours and, where it has
     // two, they are topologically different - otherwise there is nothing for the sides to be.
     bool hasDoubleCand = false;
-    for (int u = s; u < e; ++u) {
+    for (int u = s; u < e && !hasDoubleCand; ++u) {
       if (a.isAromatic[u]) continue;
-      for (const Edge& edge : adj[u]) {
+      for (int p = adjOff[(size_t)u], pe = adjOff[(size_t)u + 1]; p < pe; ++p) {
+        const Edge& edge = adjEdges[(size_t)p];
         const int v = edge.to;
         if (v > u && v >= s && v < e && edge.type == tables::BT_DOUBLE && !a.isAromatic[v]) {
           hasDoubleCand = true;
           break;
         }
       }
-      if (hasDoubleCand) break;
     }
     if (!hasDoubleCand) continue;
+    if (bfsStamp.empty()) bfsStamp.assign((size_t)n, 0);
     ensureGraph();
     const vector<int>& wlFull = wlIntClasses(a, resGraph, -1, wlScratch);
     for (int u = s; u < e; ++u) {
-      for (const Edge& edge : adj[u]) {
+      if (a.isAromatic[u]) continue;
+      for (int p = adjOff[(size_t)u], pe = adjOff[(size_t)u + 1]; p < pe; ++p) {
+        const Edge& edge = adjEdges[(size_t)p];
         const int v = edge.to;
         if (v <= u || v < s || v >= e || edge.type != tables::BT_DOUBLE) continue;
-        if (a.isAromatic[u] || a.isAromatic[v]) continue;
+        if (a.isAromatic[v]) continue;
         int left[2], right[2];
         int leftN = 0, rightN = 0;
-        for (const Edge& e2 : adj[u]) {
-          if (e2.to != v) {
-            if (leftN < 2) left[leftN] = e2.to;
+        for (int q = adjOff[(size_t)u], qe = adjOff[(size_t)u + 1]; q < qe; ++q) {
+          const int to = adjEdges[(size_t)q].to;
+          if (to != v) {
+            if (leftN < 2) left[leftN] = to;
             ++leftN;
           }
         }
-        for (const Edge& e2 : adj[v]) {
-          if (e2.to != u) {
-            if (rightN < 2) right[rightN] = e2.to;
+        for (int q = adjOff[(size_t)v], qe = adjOff[(size_t)v + 1]; q < qe; ++q) {
+          const int to = adjEdges[(size_t)q].to;
+          if (to != u) {
+            if (rightN < 2) right[rightN] = to;
             ++rightN;
           }
         }
@@ -509,8 +573,8 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
         for (int step = 0; step < 5 && !frontier.empty() && !inSmallRing; ++step) {
           nextFrontier.clear();
           for (int x : frontier) {
-            for (const Edge& e2 : adj[x]) {
-              const int y = e2.to;
+            for (int q = adjOff[(size_t)x], qe = adjOff[(size_t)x + 1]; q < qe; ++q) {
+              const int y = adjEdges[(size_t)q].to;
               if (y == u) continue;
               if (y == v) { inSmallRing = true; break; }
               if (bfsStamp[y] != bfsEpoch) {
@@ -623,10 +687,10 @@ struct Alignment {
   double rssd = 0;
 };
 
-inline Alignment alignVectors(const vector<Vec3>& a, const vector<Vec3>& b) {
+inline Alignment alignVectorsPtr(const Vec3* a, const Vec3* b, size_t n) {
   Mat3 B{};
   double normSqSum = 0;
-  for (size_t i = 0; i < a.size(); ++i) {
+  for (size_t i = 0; i < n; ++i) {
     for (int k = 0; k < 3; ++k) normSqSum += a[i][k] * a[i][k] + b[i][k] * b[i][k];
     for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) B[p][q] += a[i][p] * b[i][q];
   }
@@ -659,13 +723,21 @@ inline Alignment alignVectors(const vector<Vec3>& a, const vector<Vec3>& b) {
   return out;
 }
 
-inline vector<Vec3> applyRotation(const Mat3& R, const vector<Vec3>& pts) {
-  vector<Vec3> out(pts.size());
-  for (size_t i = 0; i < pts.size(); ++i) {
+inline Alignment alignVectors(const vector<Vec3>& a, const vector<Vec3>& b) {
+  return alignVectorsPtr(a.data(), b.data(), a.size());
+}
+
+inline void applyRotationPtr(const Mat3& R, const Vec3* pts, size_t n, Vec3* out) {
+  for (size_t i = 0; i < n; ++i) {
     for (int r = 0; r < 3; ++r) {
       out[i][r] = R[r][0] * pts[i][0] + R[r][1] * pts[i][1] + R[r][2] * pts[i][2];
     }
   }
+}
+
+inline vector<Vec3> applyRotation(const Mat3& R, const vector<Vec3>& pts) {
+  vector<Vec3> out(pts.size());
+  applyRotationPtr(R, pts.data(), pts.size(), out.data());
   return out;
 }
 
@@ -678,42 +750,112 @@ inline vector<Vec3> unitVectors(const vector<Vec3>& centered) {
   return unit;
 }
 
+inline const vector<vector<Vec3>>* lookupStereoTemplate(int ct, size_t nBonded) {
+  if (nBonded > 8) return nullptr;
+  // Map chiralType {1,2,3} -> 0 ("tetrahedral"), 4 -> 1 ("square_planar"),
+  // 5 -> 2 ("trigonal_bipyramidal"), 6 -> 3 ("octahedral").
+  static const std::array<std::array<const vector<vector<Vec3>>*, 9>, 4> kTbl = [] {
+    std::array<std::array<const vector<vector<Vec3>>*, 9>, 4> t{};
+    const char* names[4] = {"tetrahedral", "square_planar", "trigonal_bipyramidal", "octahedral"};
+    for (int g = 0; g < 4; ++g) {
+      for (size_t k = 0; k <= 8; ++k) {
+        auto it = tables::STEREOISOMER_TEMPLATES.find(string(names[g]) + ":" + std::to_string(k));
+        if (it != tables::STEREOISOMER_TEMPLATES.end()) t[(size_t)g][k] = &it->second;
+      }
+    }
+    return t;
+  }();
+  int g = -1;
+  if (ct == 1 || ct == 2 || ct == 3) g = 0;
+  else if (ct == 4) g = 1;
+  else if (ct == 5) g = 2;
+  else if (ct == 6) g = 3;
+  return g >= 0 ? kTbl[(size_t)g][nBonded] : nullptr;
+}
+
+inline const vector<Vec3>* lookupDoubleBondTemplate(int side, size_t ln, size_t rn) {
+  if ((side != -1 && side != 1) || (ln != 1 && ln != 2) || (rn != 1 && rn != 2)) return nullptr;
+  static const std::array<std::array<std::array<const vector<Vec3>*, 2>, 2>, 2> kDb = [] {
+    std::array<std::array<std::array<const vector<Vec3>*, 2>, 2>, 2> t{};
+    for (int s = 0; s < 2; ++s) {
+      const int sv = s == 0 ? -1 : 1;
+      for (int l = 0; l < 2; ++l) {
+        for (int r = 0; r < 2; ++r) {
+          auto it = tables::DOUBLE_BOND_TEMPLATES.find(
+              std::to_string(sv) + ":" + std::to_string(l + 1) + ":" + std::to_string(r + 1));
+          if (it != tables::DOUBLE_BOND_TEMPLATES.end()) t[(size_t)s][(size_t)l][(size_t)r] = &it->second;
+        }
+      }
+    }
+    return t;
+  }();
+  return kDb[side == 1 ? 1 : 0][ln - 1][rn - 1];
+}
+
+inline void idealizeCoordsWithTemplate(const Vec3* centered, size_t n,
+                                       const vector<vector<Vec3>>* tpl, Vec3* out) {
+  bool finite = true;
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(centered[i][0]) || !std::isfinite(centered[i][1]) || !std::isfinite(centered[i][2])) {
+      finite = false;
+      break;
+    }
+  }
+  if (!tpl || !finite) {
+    for (size_t i = 0; i < n; ++i) {
+      for (int k = 0; k < 3; ++k) out[i][k] = (float)centered[i][k];
+    }
+    return;
+  }
+  Vec3 unitStack[8];
+  vector<Vec3> unitHeap;
+  Vec3* unit = unitStack;
+  if (n > 8) { unitHeap.resize(n); unit = unitHeap.data(); }
+  for (size_t i = 0; i < n; ++i) {
+    const double len = std::max(lf::jsmath::hypot(centered[i][0], centered[i][1], centered[i][2]), 1e-8);
+    for (int k = 0; k < 3; ++k) unit[i][k] = centered[i][k] / len;
+  }
+  size_t best = 0;
+  double bestRmsd = INFINITY;
+  Mat3 bestRot{};
+  const double sqrtN = std::sqrt((double)n);
+  const auto& variants = *tpl;
+  for (size_t i = 0; i < variants.size(); ++i) {
+    const Alignment al = alignVectorsPtr(unit, variants[i].data(), n);
+    const double rmsd = al.rssd / sqrtN;
+    if (rmsd < bestRmsd) {
+      bestRmsd = rmsd;
+      best = i;
+      bestRot = al.rotation;
+    }
+  }
+  // Cache bestRot during the search to avoid re-running Jacobi SVD on the winning template.
+  if (bestRmsd == INFINITY && !variants.empty()) {
+    bestRot = alignVectorsPtr(unit, variants[0].data(), n).rotation;
+  }
+  const auto& chosen = variants[best];
+  for (size_t i = 0; i < chosen.size(); ++i) {
+    for (int r = 0; r < 3; ++r) {
+      out[i][r] = (float)(bestRot[r][0] * chosen[i][0] + bestRot[r][1] * chosen[i][1] +
+                          bestRot[r][2] * chosen[i][2]);
+    }
+  }
+}
+
 /** `idealizeCoords`: the template orientation closest to the observed one, rotated onto it. */
 inline vector<Vec3> idealizeCoords(const vector<Vec3>& centered, const string& geometry) {
   auto it = tables::STEREOISOMER_TEMPLATES.find(geometry + ":" + std::to_string(centered.size()));
-  bool finite = true;
-  for (const Vec3& p : centered) {
-    finite = finite && std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
-  }
-  if (it == tables::STEREOISOMER_TEMPLATES.end() || !finite) {
-    vector<Vec3> out(centered.size());
-    for (size_t i = 0; i < centered.size(); ++i) {
-      for (int k = 0; k < 3; ++k) out[i][k] = (float)centered[i][k];
-    }
-    return out;
-  }
-  const vector<Vec3> unit = unitVectors(centered);
-  size_t best = 0;
-  double bestRmsd = INFINITY;
-  const double sqrtN = std::sqrt((double)centered.size());
-  for (size_t i = 0; i < it->second.size(); ++i) {
-    const double rmsd = alignVectors(unit, it->second[i]).rssd / sqrtN;
-    if (rmsd < bestRmsd) { bestRmsd = rmsd; best = i; }
-  }
-  const vector<Vec3> rotated = applyRotation(alignVectors(unit, it->second[best]).rotation,
-                                             it->second[best]);
-  vector<Vec3> out(rotated.size());
-  for (size_t i = 0; i < rotated.size(); ++i) {
-    for (int k = 0; k < 3; ++k) out[i][k] = (float)rotated[i][k];
-  }
+  vector<Vec3> out(centered.size());
+  idealizeCoordsWithTemplate(centered.data(), centered.size(),
+                             it == tables::STEREOISOMER_TEMPLATES.end() ? nullptr : &it->second,
+                             out.data());
   return out;
 }
 
-/** `classifyDoubleBondStereoisomer`: +1 for the substituents on one side, -1 for the other. */
-inline int classifyDoubleBond(const vector<Vec3>& c, bool& ok) {
+inline int classifyDoubleBondPtr(const Vec3* c, size_t n, bool& ok) {
   ok = false;
-  for (const Vec3& p : c) {
-    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(c[i][0]) || !std::isfinite(c[i][1]) || !std::isfinite(c[i][2])) return 0;
   }
   Vec3 axis{c[1][0] - c[0][0], c[1][1] - c[0][1], c[1][2] - c[0][2]};
   const double len = lf::jsmath::hypot(axis[0], axis[1], axis[2]);
@@ -732,6 +874,11 @@ inline int classifyDoubleBond(const vector<Vec3>& c, bool& ok) {
   if (std::fabs(cosine) < 0.5) return 0;
   ok = true;
   return cosine > 0 ? 1 : -1;
+}
+
+/** `classifyDoubleBondStereoisomer`: +1 for the substituents on one side, -1 for the other. */
+inline int classifyDoubleBond(const vector<Vec3>& c, bool& ok) {
+  return classifyDoubleBondPtr(c.data(), c.size(), ok);
 }
 
 // ---------------------------------------------------------------- the four tensors
@@ -767,25 +914,39 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
   out.tetrahedralVertices.assign((size_t)n * 4, -1);
   out.isChiralCenter.assign(n, 0);
 
-  vector<vector<int>> adj(n);
-  for (const cif::Bond& b : bonds) { adj[b.u].push_back(b.v); adj[b.v].push_back(b.u); }
+  // Flat CSR adjacency (2 heap allocations instead of O(n) per-atom vectors).
+  vector<int> adjOff((size_t)n + 1, 0);
+  for (const cif::Bond& b : bonds) { ++adjOff[(size_t)b.u + 1]; ++adjOff[(size_t)b.v + 1]; }
+  for (int i = 0; i < n; ++i) adjOff[(size_t)i + 1] += adjOff[(size_t)i];
+  vector<int> adjCur(adjOff.begin(), adjOff.end() - 1);
+  vector<int> adjTo((size_t)adjOff[(size_t)n]);
+  for (const cif::Bond& b : bonds) {
+    adjTo[(size_t)adjCur[(size_t)b.u]++] = b.v;
+    adjTo[(size_t)adjCur[(size_t)b.v]++] = b.u;
+  }
+  const StereoCoordSources coordSrc = StereoCoordSources::from(ann);
 
   // The centres, by their annotated chiral type. Only the geometries with a template count.
-  vector<Center> centers;
+  struct FastCenter {
+    int idx = 0;
+    int ct = 0;
+    size_t bOff = 0;
+    size_t bLen = 0;
+    const vector<vector<Vec3>>* tpl = nullptr;
+  };
+  vector<int> centerBonded;
+  vector<FastCenter> centers;
   for (int i = 0; i < n; ++i) {
     const int ct = stereo.chiralType[i];
-    string geometry;
-    if (ct == 1 || ct == 2 || ct == 3) geometry = "tetrahedral";      // CW, CCW, unspecified-hand
-    else if (ct == 4) geometry = "square_planar";
-    else if (ct == 5) geometry = "trigonal_bipyramidal";
-    else if (ct == 6) geometry = "octahedral";
-    if (geometry.empty()) continue;
-    vector<int> bonded = adj[i];
-    std::sort(bonded.begin(), bonded.end());
-    if (!tables::STEREOISOMER_TEMPLATES.count(geometry + ":" + std::to_string(bonded.size()))) {
-      continue;
-    }
-    centers.push_back({i, bonded, geometry});
+    if (ct < 1 || ct > 6) continue;
+    const int p0 = adjOff[(size_t)i], p1 = adjOff[(size_t)i + 1];
+    const size_t deg = (size_t)(p1 - p0);
+    const vector<vector<Vec3>>* tpl = lookupStereoTemplate(ct, deg);
+    if (!tpl) continue;
+    const size_t bOff = centerBonded.size();
+    centerBonded.insert(centerBonded.end(), adjTo.data() + p0, adjTo.data() + p1);
+    std::sort(centerBonded.data() + bOff, centerBonded.data() + bOff + deg);
+    centers.push_back({i, ct, bOff, deg, tpl});
   }
 
   // 🔴 `tetrahedral_vertices` IS FILLED ONLY WHERE THE CALLER HAS TOKEN IDS, and until the batch
@@ -797,37 +958,56 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
   // 🔴 AND A THREE-COORDINATE CENTRE USES ITSELF AS THE FOURTH VERTEX. The lone pair has no
   // atom, so the centre stands in for it - dropping to three entries would change the shape and
   // padding with -1 would name a vertex that is not there.
-  if (!tokenIds.empty()) {
-    for (const Center& c : centers) {
-      if (c.geometry != "tetrahedral") continue;
-      if (c.bonded.size() != 3 && c.bonded.size() != 4) continue;
-      vector<int> support{c.idx};
-      support.insert(support.end(), c.bonded.begin(), c.bonded.end());
+  if (!tokenIds.empty() && !atomize.empty()) {
+    for (const FastCenter& c : centers) {
+      if (c.ct < 1 || c.ct > 3) continue;
+      if (c.bLen != 3 && c.bLen != 4) continue;
+      if (a.isPolymer[c.idx] || !atomize[c.idx]) continue;
+      const int* bonded = centerBonded.data() + c.bOff;
       bool ok = true;
-      for (const int idx : support) {
-        const bool ligand = !a.isPolymer[idx];
-        if (!ligand || atomize.empty() || !atomize[idx]) { ok = false; break; }
+      for (size_t k = 0; k < c.bLen; ++k) {
+        const int idx = bonded[k];
+        if (a.isPolymer[idx] || !atomize[idx]) { ok = false; break; }
       }
       if (!ok) continue;
-      vector<int> v = c.bonded;
-      if (v.size() == 3) v.push_back(c.idx);
+      int v[4];
+      for (size_t k = 0; k < c.bLen; ++k) v[k] = bonded[k];
+      if (c.bLen == 3) v[3] = c.idx;
       for (int k = 0; k < 4; ++k) out.tetrahedralVertices[(size_t)c.idx * 4 + k] = tokenIds[v[k]];
     }
   }
 
-  struct Frame { bool isCenter; int cidx; vector<int> bonded; vector<Vec3> rotated; };
+  struct Frame { bool isCenter; int cidx; size_t bOff; size_t bLen; size_t rOff; size_t rLen; };
+  vector<int> frameBonded;
+  vector<Vec3> frameRotated;
   vector<Frame> frames;
-  for (const Center& c : centers) {
+  frames.reserve(centers.size());
+  for (const FastCenter& c : centers) {
     if (!atomize.empty() && !atomize[c.idx]) continue;
-    vector<int> all{c.idx};
-    for (int b : c.bonded) all.push_back(b);
-    const Coords src = resolveStereoCoords(all, ann, a);
-    vector<Vec3> centered;
-    for (int b : c.bonded) {
-      centered.push_back({src.at(b, 0) - src.at(c.idx, 0), src.at(b, 1) - src.at(c.idx, 1),
-                          src.at(b, 2) - src.at(c.idx, 2)});
+    const int* bonded = centerBonded.data() + c.bOff;
+    int allStack[9];
+    vector<int> allHeap;
+    int* all = allStack;
+    if (c.bLen + 1 > 9) { allHeap.resize(c.bLen + 1); all = allHeap.data(); }
+    all[0] = c.idx;
+    for (size_t k = 0; k < c.bLen; ++k) all[1 + k] = bonded[k];
+    const Coords src = resolveStereoCoordsSpan(all, c.bLen + 1, coordSrc, a);
+    const double cx = src.at(c.idx, 0), cy = src.at(c.idx, 1), cz = src.at(c.idx, 2);
+    Vec3 centeredStack[8];
+    vector<Vec3> centeredHeap;
+    Vec3* centered = centeredStack;
+    if (c.bLen > 8) { centeredHeap.resize(c.bLen); centered = centeredHeap.data(); }
+    for (size_t k = 0; k < c.bLen; ++k) {
+      const int b = bonded[k];
+      centered[k] = {src.at(b, 0) - cx, src.at(b, 1) - cy, src.at(b, 2) - cz};
     }
-    frames.push_back({true, c.idx, c.bonded, idealizeCoords(centered, c.geometry)});
+    const size_t fbOff = frameBonded.size();
+    frameBonded.insert(frameBonded.end(), bonded, bonded + c.bLen);
+    const size_t rLen = c.tpl ? c.tpl->front().size() : c.bLen;
+    const size_t rOff = frameRotated.size();
+    frameRotated.resize(rOff + rLen);
+    idealizeCoordsWithTemplate(centered, c.bLen, c.tpl, frameRotated.data() + rOff);
+    frames.push_back({true, c.idx, fbOff, c.bLen, rOff, rLen});
   }
 
   // The stereogenic double bonds, each aligned onto its planar template.
@@ -836,56 +1016,79 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
     const int left = b.u, right = b.v;
     if (!stereo.stereogenicBondAtoms[left] || !stereo.stereogenicBondAtoms[right]) continue;
     if (!atomize.empty() && (!atomize[left] || !atomize[right])) continue;
-    vector<int> ln, rn;
-    for (int x : adj[left]) if (x != right) ln.push_back(x);
-    for (int x : adj[right]) if (x != left) rn.push_back(x);
-    std::sort(ln.begin(), ln.end());
-    std::sort(rn.begin(), rn.end());
-    if (ln.empty() || ln.size() > 2 || rn.empty() || rn.size() > 2) continue;
-    vector<int> indices{left, right};
-    for (int x : ln) indices.push_back(x);
-    for (int x : rn) indices.push_back(x);
-    const Coords src = resolveStereoCoords(indices, ann, a);
-    vector<Vec3> coords;
+    int ln[2], rn[2];
+    size_t lLen = 0, rLen = 0;
+    for (int p = adjOff[(size_t)left], pe = adjOff[(size_t)left + 1]; p < pe; ++p) {
+      const int x = adjTo[(size_t)p];
+      if (x != right) { if (lLen < 2) ln[lLen] = x; ++lLen; }
+    }
+    for (int p = adjOff[(size_t)right], pe = adjOff[(size_t)right + 1]; p < pe; ++p) {
+      const int x = adjTo[(size_t)p];
+      if (x != left) { if (rLen < 2) rn[rLen] = x; ++rLen; }
+    }
+    if (lLen == 0 || lLen > 2 || rLen == 0 || rLen > 2) continue;
+    if (lLen == 2 && ln[0] > ln[1]) std::swap(ln[0], ln[1]);
+    if (rLen == 2 && rn[0] > rn[1]) std::swap(rn[0], rn[1]);
+    int indices[6];
+    size_t idxN = 0;
+    indices[idxN++] = left;
+    indices[idxN++] = right;
+    for (size_t k = 0; k < lLen; ++k) indices[idxN++] = ln[k];
+    for (size_t k = 0; k < rLen; ++k) indices[idxN++] = rn[k];
+    const Coords src = resolveStereoCoordsSpan(indices, idxN, coordSrc, a);
+    Vec3 coords[6];
     bool finite = true;
-    for (int idx : indices) {
-      coords.push_back({src.at(idx, 0), src.at(idx, 1), src.at(idx, 2)});
-      finite = finite && std::isfinite(coords.back()[0]) && std::isfinite(coords.back()[1]) &&
-               std::isfinite(coords.back()[2]);
+    for (size_t k = 0; k < idxN; ++k) {
+      const int idx = indices[k];
+      coords[k] = {src.at(idx, 0), src.at(idx, 1), src.at(idx, 2)};
+      finite = finite && std::isfinite(coords[k][0]) && std::isfinite(coords[k][1]) &&
+               std::isfinite(coords[k][2]);
     }
     if (!finite) continue;
-    const vector<int> refIdx{left, right, ln[0], rn[0]};
-    vector<Vec3> ref;
-    for (int idx : refIdx) ref.push_back({src.at(idx, 0), src.at(idx, 1), src.at(idx, 2)});
+    const Vec3 ref[4] = {coords[0], coords[1], coords[2], coords[2 + lLen]};
     bool ok = false;
-    const int side = classifyDoubleBond(ref, ok);
+    const int side = classifyDoubleBondPtr(ref, 4, ok);
     if (!ok) continue;
-    auto tpl = tables::DOUBLE_BOND_TEMPLATES.find(
-        std::to_string(side) + ":" + std::to_string(ln.size()) + ":" + std::to_string(rn.size()));
-    if (tpl == tables::DOUBLE_BOND_TEMPLATES.end()) continue;
-    Vec3 mid{(src.at(left, 0) + src.at(right, 0)) / 2, (src.at(left, 1) + src.at(right, 1)) / 2,
-             (src.at(left, 2) + src.at(right, 2)) / 2};
-    vector<Vec3> centered;
-    for (const Vec3& c : coords) centered.push_back({c[0] - mid[0], c[1] - mid[1], c[2] - mid[2]});
-    const vector<Vec3> rotated = applyRotation(alignVectors(centered, tpl->second).rotation,
-                                               tpl->second);
-    vector<Vec3> rounded(rotated.size());
-    for (size_t i = 0; i < rotated.size(); ++i) {
-      for (int k = 0; k < 3; ++k) rounded[i][k] = (float)rotated[i][k];
+    const vector<Vec3>* tpl = lookupDoubleBondTemplate(side, lLen, rLen);
+    if (!tpl) continue;
+    const Vec3 mid{(coords[0][0] + coords[1][0]) / 2, (coords[0][1] + coords[1][1]) / 2,
+                   (coords[0][2] + coords[1][2]) / 2};
+    Vec3 centered[6];
+    for (size_t k = 0; k < idxN; ++k) {
+      centered[k] = {coords[k][0] - mid[0], coords[k][1] - mid[1], coords[k][2] - mid[2]};
     }
-    frames.push_back({false, left, indices, rounded});
+    const Mat3 rot = alignVectorsPtr(centered, tpl->data(), idxN).rotation;
+    const size_t fbOff = frameBonded.size();
+    frameBonded.insert(frameBonded.end(), indices, indices + idxN);
+    const size_t rOff = frameRotated.size();
+    const size_t rN = tpl->size();
+    frameRotated.resize(rOff + rN);
+    for (size_t i = 0; i < rN; ++i) {
+      for (int k = 0; k < 3; ++k) {
+        frameRotated[rOff + i][k] = (float)(rot[k][0] * (*tpl)[i][0] + rot[k][1] * (*tpl)[i][1] +
+                                            rot[k][2] * (*tpl)[i][2]);
+      }
+    }
+    frames.push_back({false, left, fbOff, idxN, rOff, rN});
   }
 
   // 🔴 EACH FRAME TAKES THE FIRST BLOCK NONE OF ITS ATOMS ALREADY OCCUPIES, which is what makes
   // six blocks enough for overlapping centres - two centres sharing an atom land in different
   // blocks, and a block is only free if EVERY atom of the frame is free in it.
-  std::map<int, vector<int>> atomBlocks;
+  const bool useMask = nBlocks > 0 && nBlocks <= 8;
+  vector<uint8_t> atomBlockMask(useMask ? (size_t)n : 0, 0);
+  vector<int> touchedAtoms;
+  std::map<int, vector<int>> atomBlocksDup;
+  bool anyDup = !useMask;
+  if (useMask) touchedAtoms.reserve(frames.size() * 4);
   for (const Frame& f : frames) {
+    const int* bonded = frameBonded.data() + f.bOff;
+    const Vec3* rotated = frameRotated.data() + f.rOff;
     for (int block = 0; block < nBlocks; ++block) {
       const int offset = block * 3;
       bool occupied = false;
-      for (int b : f.bonded) {
-        const size_t base = (size_t)b * embedDim + offset;
+      for (size_t k = 0; k < f.bLen; ++k) {
+        const size_t base = (size_t)bonded[k] * embedDim + offset;
         if (out.chirality[base] != 0 || out.chirality[base + 1] != 0 ||
             out.chirality[base + 2] != 0) {
           occupied = true;
@@ -894,24 +1097,54 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
       }
       if (occupied) continue;
       if (!tokenIds.empty()) {
-        vector<int> support{f.isCenter ? f.cidx : f.bonded[0], f.isCenter ? f.cidx : f.bonded[1]};
-        for (int b : f.bonded) support.push_back(b);
+        int supportStack[10];
+        vector<int> supportHeap;
+        int* support = supportStack;
+        const size_t supN = 2 + f.bLen;
+        if (supN > 10) { supportHeap.resize(supN); support = supportHeap.data(); }
+        support[0] = f.isCenter ? f.cidx : bonded[0];
+        support[1] = f.isCenter ? f.cidx : bonded[1];
+        for (size_t k = 0; k < f.bLen; ++k) support[2 + k] = bonded[k];
         bool all = true;
-        for (int idx : support) all = all && (atomize.empty() || atomize[idx]);
+        if (!atomize.empty()) {
+          for (size_t k = 0; k < supN; ++k) {
+            if (!atomize[support[k]]) { all = false; break; }
+          }
+        }
         if (all) {
           const size_t frameBase = ((size_t)f.cidx * nBlocks + block) * 8;
-          for (size_t k = 0; k < support.size() && k < 8; ++k) {
+          for (size_t k = 0; k < supN && k < 8; ++k) {
             out.frameAtoms[frameBase + k] = tokenIds[support[k]];
           }
-          for (int b : f.bonded) {
-            out.slotOwner[(size_t)b * nBlocks + block] = tokenIds[f.cidx] * nBlocks + block;
+          const int owner = tokenIds[f.cidx] * nBlocks + block;
+          for (size_t k = 0; k < f.bLen; ++k) {
+            out.slotOwner[(size_t)bonded[k] * nBlocks + block] = owner;
           }
         }
       }
-      for (size_t k = 0; k < f.bonded.size(); ++k) {
-        const size_t base = (size_t)f.bonded[k] * embedDim + offset;
-        for (int ax = 0; ax < 3; ++ax) out.chirality[base + ax] = (float)f.rotated[k][ax];
-        atomBlocks[f.bonded[k]].push_back(block);
+      const uint8_t bit = useMask ? (uint8_t)(1u << block) : 0;
+      for (size_t k = 0; k < f.bLen; ++k) {
+        const int atomIdx = bonded[k];
+        const size_t base = (size_t)atomIdx * embedDim + offset;
+        for (int ax = 0; ax < 3; ++ax) out.chirality[base + ax] = (float)rotated[k][ax];
+        if (!anyDup) {
+          uint8_t& mask = atomBlockMask[(size_t)atomIdx];
+          if (mask == 0) touchedAtoms.push_back(atomIdx);
+          if (mask & bit) {
+            // Exact fallback only if a degenerate zero-vector frame re-writes the same block.
+            anyDup = true;
+            for (int ta : touchedAtoms) {
+              const uint8_t m = atomBlockMask[(size_t)ta];
+              auto& vec = atomBlocksDup[ta];
+              for (int b = 0; b < nBlocks; ++b) if (m & (1u << b)) vec.push_back(b);
+            }
+            atomBlocksDup[atomIdx].push_back(block);
+          } else {
+            mask |= bit;
+          }
+        } else {
+          atomBlocksDup[atomIdx].push_back(block);
+        }
       }
       break;
     }
@@ -919,21 +1152,43 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
 
   // The unoccupied blocks of an atom repeat its occupied ones, cycling - so every block carries
   // a direction rather than a zero the model would read as "no chirality here".
-  for (auto& [atomIdx, blocks] : atomBlocks) {
-    vector<int> occupied = blocks;
-    std::sort(occupied.begin(), occupied.end());
-    vector<int> empty;
-    for (int b = 0; b < nBlocks; ++b) {
-      if (std::find(occupied.begin(), occupied.end(), b) == occupied.end()) empty.push_back(b);
+  if (!anyDup) {
+    for (int atomIdx : touchedAtoms) {
+      const uint8_t mask = atomBlockMask[(size_t)atomIdx];
+      int occ[8];
+      int occN = 0;
+      for (int b = 0; b < nBlocks; ++b) if (mask & (1u << b)) occ[occN++] = b;
+      int emptyIdx = 0;
+      for (int b = 0; b < nBlocks; ++b) {
+        if (mask & (1u << b)) continue;
+        const int source = occ[emptyIdx % occN];
+        ++emptyIdx;
+        const size_t dst = (size_t)atomIdx * embedDim + b * 3;
+        const size_t src = (size_t)atomIdx * embedDim + source * 3;
+        for (int ax = 0; ax < 3; ++ax) out.chirality[dst + ax] = out.chirality[src + ax];
+        if (!tokenIds.empty()) {
+          out.slotOwner[(size_t)atomIdx * nBlocks + b] =
+              out.slotOwner[(size_t)atomIdx * nBlocks + source];
+        }
+      }
     }
-    for (size_t i = 0; i < empty.size(); ++i) {
-      const int target = empty[i], source = occupied[i % occupied.size()];
-      const size_t dst = (size_t)atomIdx * embedDim + target * 3;
-      const size_t src = (size_t)atomIdx * embedDim + source * 3;
-      for (int ax = 0; ax < 3; ++ax) out.chirality[dst + ax] = out.chirality[src + ax];
-      if (!tokenIds.empty()) {
-        out.slotOwner[(size_t)atomIdx * nBlocks + target] =
-            out.slotOwner[(size_t)atomIdx * nBlocks + source];
+  } else {
+    for (auto& [atomIdx, blocks] : atomBlocksDup) {
+      vector<int> occupied = blocks;
+      std::sort(occupied.begin(), occupied.end());
+      vector<int> empty;
+      for (int b = 0; b < nBlocks; ++b) {
+        if (std::find(occupied.begin(), occupied.end(), b) == occupied.end()) empty.push_back(b);
+      }
+      for (size_t i = 0; i < empty.size(); ++i) {
+        const int target = empty[i], source = occupied[i % occupied.size()];
+        const size_t dst = (size_t)atomIdx * embedDim + target * 3;
+        const size_t src = (size_t)atomIdx * embedDim + source * 3;
+        for (int ax = 0; ax < 3; ++ax) out.chirality[dst + ax] = out.chirality[src + ax];
+        if (!tokenIds.empty()) {
+          out.slotOwner[(size_t)atomIdx * nBlocks + target] =
+              out.slotOwner[(size_t)atomIdx * nBlocks + source];
+        }
       }
     }
   }
