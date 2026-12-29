@@ -470,7 +470,7 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
         case 's': next = start + 1; return makeOrganic("S", 16, true);
         case 'p': next = start + 1; return makeOrganic("P", 15, true);
         case 'b': next = start + 1; return makeOrganic("B", 5, true);
-        case '*': fail("`*` (any atom) has no element and cannot be folded");
+        case '*': fail("`*` (any atom) has no element and cannot be folded"); break;
         default: fail("\"" + std::string(1, one) + "\" is not an organic-subset atom; bracket it");
       }
     }

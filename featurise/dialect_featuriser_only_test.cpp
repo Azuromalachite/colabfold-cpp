@@ -29,6 +29,12 @@ int main() {
   assert(familyFor("protenix2").ccdRestype);
   assert(familyFor("helico").protenixTemplateSlots);
   assert(!familyFor("helico").ccdRestype);
+  // Ensure string_view lookups bind safely without GCC -Wdangling-reference on temporaries/literals.
+  const DialectRow& aliasRow = dialectRow(std::string("af3"));
+  assert(aliasRow.name == "alphafold3");
+  const FamilyFlags& tmpFam = familyFor(std::string("rf3"));
+  assert(tmpFam.name == "rosettafold3");
+  assert(familyBase("helico") == "protenix2");
 
   std::cout << "dialect_featuriser_only_test: OK\n";
   return 0;

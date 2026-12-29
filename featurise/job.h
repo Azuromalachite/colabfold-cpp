@@ -125,7 +125,7 @@ inline std::optional<std::string> nucleicProblem(const std::string& s, const std
 struct Modification { std::string code; double position; };
 struct OptText { bool present = false; std::string text; };     // null / a string ("" is the asked-for none)
 // a row's template: "search", or "upload" - an inline mmCIF and, where the job gives one, its residue mapping
-struct EntityTemplate { std::string kind; std::string text; bool hasMapping = false; std::vector<std::pair<int, int>> mapping; };
+struct EntityTemplate { std::string kind; std::string text{}; bool hasMapping = false; std::vector<std::pair<int, int>> mapping{}; };
 // For a structural crop, the tower still reads all original CCD residues.
 // indices maps each retained sequence position (not an author ID) to its source.
 struct ProteinContext {
