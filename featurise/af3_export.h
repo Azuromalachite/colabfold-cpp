@@ -2739,7 +2739,7 @@ inline Af3Export exportAf3(const Args& args) {
   o.translateConformers = D.translateConformers;
   {
     const std::string rawSeed = args.option("seed", conformerSeed);
-    const double seedVal = jsNumberOf(rawSeed);
+    const double seedVal = jsFlagNumberOf(rawSeed);
     if (!std::isfinite(seedVal)) throw std::runtime_error("--seed=" + rawSeed + ": want a finite number");
     o.conformerSeed = seedVal;
   }

@@ -2598,7 +2598,7 @@ inline Af2Export exportAf2(const Args& args) {
   }
   {
     const std::string raw = args.option("recycles", "3");
-    const double v = jsNumberOf(raw);
+    const double v = jsFlagNumberOf(raw);
     if (!std::isfinite(v) || v < 0 || v > 1024 || v != std::floor(v))
       throw std::runtime_error("AlphaFold 2 --recycles=" + raw + ": want an integer in 0..1024");
     o.recycles = (int)v;
@@ -2607,7 +2607,7 @@ inline Af2Export exportAf2(const Args& args) {
   o.maxMsa = af2MsaLimit(args, slotCount != 0);
   {
     const std::string raw = args.option("max-extra", "1024");
-    const double v = jsNumberOf(raw);
+    const double v = jsFlagNumberOf(raw);
     if (!std::isfinite(v) || v < 0 || v > INT32_MAX || v != std::floor(v))
       throw std::runtime_error("AlphaFold 2 --max-extra=" + raw + ": want a whole number >= 0");
     o.maxExtra = (int)v;
@@ -2617,13 +2617,13 @@ inline Af2Export exportAf2(const Args& args) {
     out.entries.m("meta/dropout_seed", o.seed);
   } else {
     const std::string raw = args.option("seed", jsNumber(jobSeed));
-    const double v = jsNumberOf(raw);
+    const double v = jsFlagNumberOf(raw);
     if (!std::isfinite(v)) throw std::runtime_error("AlphaFold 2 --seed=" + raw + ": want a finite number");
     o.seed = v;
   }
   {
     const std::string raw = args.option("msa-mask", "0.15");
-    const double v = jsNumberOf(raw);
+    const double v = jsFlagNumberOf(raw);
     if (!std::isfinite(v) || v < 0.0 || v > 1.0)
       throw std::runtime_error("AlphaFold 2 --msa-mask=" + raw + ": want a finite number in [0, 1]");
     o.maskFraction = v;
