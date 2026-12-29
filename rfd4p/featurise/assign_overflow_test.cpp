@@ -2,8 +2,11 @@
 // c++ -std=c++17 -O2 rfd4p/featurise/assign_overflow_test.cpp -o /tmp/assign_overflow_test && /tmp/assign_overflow_test
 #include "../src/assign.h"
 #include <cassert>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <vector>
 
 int main() {
@@ -40,9 +43,11 @@ int main() {
     };
     expectInvalid([] { (void)rfd4p::assign::minimize({1.0, 2.0}, 2, 2); });
     expectInvalid([] { (void)rfd4p::assign::minimize({1.0}, INT_MAX, 1); });
-    // Oversized buffer: trailing huge entry past nRows*nCols must be ignored.
-    const auto a = rfd4p::assign::minimize({4.0, 1.0, 2.0, 3.0, 1e308}, 2, 2);
-    if (a.col != std::vector<int>{1, 0}) { std::cerr << "FAIL oversized buffer\n"; return 1; }
+    // Oversized buffer: trailing 1e308 past nRows*nCols must be ignored (fails before fix due to scale underflow / shift).
+    const auto aMin = rfd4p::assign::minimize({2e-100, 1e-100, 1e-100, 2e-100, 1e308}, 2, 2);
+    if (aMin.col != std::vector<int>{1, 0}) { std::cerr << "FAIL minimize oversized buffer\n"; return 1; }
+    const auto aMax = rfd4p::assign::maximize({0.0, 1.0, 1.0, 0.0, 1e308}, 2, 2);
+    if (aMax.col != std::vector<int>{1, 0}) { std::cerr << "FAIL maximize oversized buffer\n"; return 1; }
   }
 
   // 5. maximize() finite-difference overflow (maxVal - score[i] > DBL_MAX) must not pick NaN or suboptimal cells.
