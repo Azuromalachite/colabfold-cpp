@@ -331,7 +331,8 @@ inline norm_detail::Atoms inpAtomsFromRestore(const std::vector<RestoreAtom>& ou
     norm_detail::InpAtom& a = atoms.emplace_back();
     a.elname = NN::elementSymbolOf(s.z);
     a.el_number = s.z ? s.z : NN::getPeriodicTableNumber(a.elname);
-    if (s.valence < 0 || s.valence > norm_detail::MAXVAL) {
+    if (s.valence < 0 || s.valence > norm_detail::MAXVAL ||
+        (size_t)s.valence > s.neighbor.size() || (size_t)s.valence > s.bondType.size()) {
       throw std::runtime_error("inchi-norm: too many bonds");
     }
     a.valence = s.valence;
