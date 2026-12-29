@@ -108,8 +108,9 @@ int main() {
     in.coordGroup = buf.data() + 1;
     in.condCoord = condCrd.data();
     in.inAtom.assign(IN_ATOM_WORDS, 0);
-    in.inAtom[0] = 0;  // atom 0 belongs to token 0 (unindexed)
-    in.inAtom[4] = 0;  // slot 0 -> condAt 0 has finite condCoord -> expected == 1
+    in.inAtom[0] = 0;   // atom 0 belongs to token 0 (unindexed)
+    in.inAtom[1] = 16;  // flags & 16 -> expected == 1 (unpatched 4014fd1 saw placed==2 != 1 and wiped cwi[3..5] to NaN!)
+    in.inAtom[4] = 0;   // slot 0 -> condAt 0 has finite condCoord
 
     rfd4p::Insertion prop;
     prop.source = {0};
@@ -118,6 +119,12 @@ int main() {
     require(coordsWithInsertion(a, in, prop, cwi), "coordsWithInsertion succeeded");
     require(cwi.size() == 6 && cwi[3] == 1.0 && cwi[4] == 2.0 && cwi[5] == 3.0,
             "valid motif coords preserved when sibling grafted atom has condAt == -1");
+
+    // Also test ca >= in.nTokens * 37 upper bound (must not read past coordGroup end or wipe cwi[3..5]).
+    a.condAt[0] = 37;
+    require(coordsWithInsertion(a, in, prop, cwi), "coordsWithInsertion high condAt safe");
+    require(cwi.size() == 6 && cwi[3] == 1.0 && cwi[4] == 2.0 && cwi[5] == 3.0,
+            "valid motif coords preserved when sibling grafted atom has condAt >= nTokens*37");
   }
   std::printf("PASS coordsWithInsertion negative-index condAt guard\n");
 
@@ -176,6 +183,40 @@ int main() {
     rec.condAt = 99;
     expectThrows<std::out_of_range>([&] { (void)designArray({rec}, smallIn); },
                                     "designArray OOB condAt must throw");
+
+    // designArray() OOB crdAt / intAt must throw std::out_of_range.
+    std::vector<float> dummyCond(37 * 3, 0.f);
+    smallIn.nTokens = 1;
+    smallIn.condCoord = dummyCond.data();
+    smallIn.condIntCrd = dummyCond.data();
+    rec.condAt = 0;
+    rec.crdAt = 37;
+    expectThrows<std::out_of_range>([&] { (void)designArray({rec}, smallIn); },
+                                    "designArray OOB crdAt must throw");
+    rec.crdAt = -1;
+    rec.intAt = 37;
+    expectThrows<std::out_of_range>([&] { (void)designArray({rec}, smallIn); },
+                                    "designArray OOB intAt must throw");
+
+    // extendRegion() with shorter ext vector must not read ext OOB.
+    const auto extOut = extendRegion({true, false}, {true});
+    require(extOut.size() == 2 && extOut[0] && !extOut[1], "extendRegion shorter ext safe");
+
+    // structureComparison() with mask longer than c.size()/3 must not read c OOB.
+    const auto cmp = structureComparison({0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1});
+    require(cmp.ok && cmp.n == 1 && cmp.rmsd == 0.0, "structureComparison longer mask safe");
+
+    // unindexedInsertionMapping() & sequenceSimilarityToInput() short seq/tok must throw.
+    Inputs shortSeq = in;
+    shortSeq.seq.clear();
+    expectThrows<std::out_of_range>([&] { (void)unindexedInsertionMapping(a, shortSeq, prop); },
+                                    "unindexedInsertionMapping short seq must throw");
+    Inputs shortTok;
+    shortTok.nTokens = 1;
+    Array protA;
+    protA.n = 1; protA.isProtein = {1}; protA.resName = {"ALA"}; protA.chainIid = {"A"}; protA.resId = {1};
+    expectThrows<std::out_of_range>([&] { (void)sequenceSimilarityToInput(protA, shortTok); },
+                                    "sequenceSimilarityToInput short tok must throw");
   }
   std::printf("PASS unindexedInsertionMapping & designArray bounds guards\n");
   return 0;
