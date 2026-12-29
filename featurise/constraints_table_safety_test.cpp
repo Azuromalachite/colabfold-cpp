@@ -111,5 +111,41 @@ int main() {
                  "chai1RestraintTable negative C must throw");
   }
   std::printf("PASS chai1RestraintTable safety & NaN ordering tests\n");
+
+  // 3. boltz2ForcePairs & chai1ConstraintFeatures consistent constraintDistanceOk guards
+  {
+    ConstraintTokens ct;
+    ct.tokens = 2;
+    ct.polymerChains = 1;
+    ct.chains = {"AA"};
+    ct.chainKinds = {"protein"};
+    ct.asym = {0, 0};
+    ct.residue = {1, 2};
+    ct.atomSlots = {{0}, {1}};
+
+    Constraint badForce;
+    badForce.kind = Constraint::Contact;
+    badForce.force = true;
+    badForce.token1 = {0, 1, false, ""};
+    badForce.token2 = {0, 2, false, ""};
+
+    for (double badDist : {0.0, -5.0, 1e39, std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+      badForce.maxDistance = badDist;
+      std::vector<float> p, th, g, neg, cMat, pMat;
+      expectThrows([&] { boltz2ForcePairs(ct, {badForce}, p, th, g, neg); },
+                   "boltz2ForcePairs bad maxDistance must throw");
+      expectThrows([&] { chai1ConstraintFeatures(ct, {badForce}, cMat, pMat); },
+                   "chai1ConstraintFeatures bad maxDistance must throw");
+    }
+
+    badForce.maxDistance = 8.0;
+    std::vector<float> p, th, g, neg, cMat, pMat;
+    boltz2ForcePairs(ct, {badForce}, p, th, g, neg);
+    require(p.size() == 2 && th.size() == 1 && th[0] == 8.f, "boltz2ForcePairs valid distance");
+    chai1ConstraintFeatures(ct, {badForce}, cMat, pMat);
+    require(cMat.size() == 4 && cMat[1] == 8.f, "chai1ConstraintFeatures valid distance");
+  }
+  std::printf("PASS boltz2ForcePairs & chai1ConstraintFeatures maxDistance tests\n");
   return 0;
 }

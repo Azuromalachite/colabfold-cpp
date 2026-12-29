@@ -257,6 +257,8 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
   for (size_t k = 0; k < cs.size(); ++k) {
     if (!cs[k].force) continue;
     const std::string where = "constraints[" + std::to_string(k) + "]";
+    if (!constraintDistanceOk(cs[k].maxDistance))
+      throw std::runtime_error(where + ": maxDistance must be a finite positive number of Angstrom a float32 holds");
     if (cs[k].kind == Constraint::Pocket) {
       // A POCKET IS GROUPED PER CONTACT TOKEN, NOT PER ROW, and its first end is the binder CHAIN, whose whole atom
       // range Boltz pairs against each contact token's atoms (featurizerv2.py: binder_chain's atom_idx .. atom_idx +
@@ -320,6 +322,8 @@ inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector
   pocket.assign((size_t)n * n, -1.f);
   for (size_t k = 0; k < cs.size(); ++k) {
     std::string where = "constraints[" + std::to_string(k) + "]";
+    if (!constraintDistanceOk(cs[k].maxDistance))
+      throw std::runtime_error(where + ": maxDistance must be a finite positive number of Angstrom a float32 holds");
     if (cs[k].kind == Constraint::Contact) {
       int i = residue(cs[k].token1, where + " token1"), j = residue(cs[k].token2, where + " token2");
       contact[(size_t)i * n + j] = (float)cs[k].maxDistance;
