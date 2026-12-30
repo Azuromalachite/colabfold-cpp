@@ -47,6 +47,18 @@ lbfgsfloatval_t evalAlwaysNaN(void*, const lbfgsfloatval_t*, lbfgsfloatval_t* g,
   return std::numeric_limits<double>::quiet_NaN();
 }
 
+// Smooth objective 0.5*(x+2)^2 with finite f everywhere, but g(0) = NaN.
+// Under OWL-QN (c=1, x0=1), the first projected trial hits x=0 with lower finite f but NaN g.
+lbfgsfloatval_t evalOwlqnNaNAtZero(void*, const lbfgsfloatval_t* x, lbfgsfloatval_t* g, int n, lbfgsfloatval_t) {
+  double f = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const double u = x[i] + 2.0;
+    f += 0.5 * u * u;
+    g[i] = (x[i] == 0.0) ? std::numeric_limits<double>::quiet_NaN() : u;
+  }
+  return f;
+}
+
 }  // namespace
 
 int main() {
@@ -102,6 +114,33 @@ int main() {
     const int rc = lbfgs(1, x, &fx, evalAlwaysNaN, nullptr, nullptr, &p);
     assert(rc == LBFGSERR_UNKNOWNERROR);
     assert(std::isfinite(x[0]) && std::fabs(x[0] - 0.25) < 1e-12);
+  }
+
+  // 5. OWL-QN finite lower objective with NaN raw gradient at projected zero (x0=1, c=1):
+  //    must reject the x=0 trial (never falsely converge with pg=0 at NaN gradient).
+  {
+    lbfgs_parameter_t p;
+    lbfgs_parameter_init(&p);
+    p.orthantwise_c = 1.0;
+    p.linesearch = LBFGS_LINESEARCH_BACKTRACKING;
+    double x[1] = {1.0};
+    double fx = 0.0;
+    const int rc = lbfgs(1, x, &fx, evalOwlqnNaNAtZero, nullptr, nullptr, &p);
+    assert(rc != LBFGS_SUCCESS && rc != LBFGS_ALREADY_MINIMIZED);
+    assert(std::isfinite(x[0]) && x[0] > 0.0);
+  }
+
+  // 6. OWL-QN starting directly at x0=0 with NaN gradient: initial pseudo-gradient must
+  //    preserve NaN so lbfgs returns LBFGSERR_UNKNOWNERROR rather than LBFGS_ALREADY_MINIMIZED.
+  {
+    lbfgs_parameter_t p;
+    lbfgs_parameter_init(&p);
+    p.orthantwise_c = 1.0;
+    p.linesearch = LBFGS_LINESEARCH_BACKTRACKING;
+    double x[1] = {0.0};
+    double fx = 0.0;
+    const int rc = lbfgs(1, x, &fx, evalOwlqnNaNAtZero, nullptr, nullptr, &p);
+    assert(rc == LBFGSERR_UNKNOWNERROR);
   }
 
   std::printf("PASS lbfgs_morethuente_nonfinite_test\n");

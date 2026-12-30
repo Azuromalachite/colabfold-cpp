@@ -988,11 +988,13 @@ static int line_search_backtracking_owlqn(
         ++count;
 
         dgtest = 0.;
+        int grad_nonfinite = 0;
         for (i = 0;i < n;++i) {
+            if (!isfinite(g[i])) grad_nonfinite = 1;
             dgtest += (x[i] - xp[i]) * gp[i];
         }
 
-        const int eval_nonfinite = !isfinite(*f) || !isfinite(norm) || !isfinite(dgtest);
+        const int eval_nonfinite = !isfinite(*f) || !isfinite(norm) || !isfinite(dgtest) || grad_nonfinite;
         last_nonfinite = eval_nonfinite;
 
         if (!eval_nonfinite && *f <= finit + param->ftol * dgtest) {
@@ -1563,7 +1565,10 @@ static void owlqn_pseudo_gradient(
 
     /* Compute the psuedo-gradients. */
     for (i = start;i < end;++i) {
-        if (x[i] < 0.) {
+        if (!isfinite(g[i])) {
+            /* Preserve non-finite gradient so outer convergence checks never see pg[i] == 0. */
+            pg[i] = g[i];
+        } else if (x[i] < 0.) {
             /* Differentiable. */
             pg[i] = g[i] - c;
         } else if (0. < x[i]) {
