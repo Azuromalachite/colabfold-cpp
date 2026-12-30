@@ -209,13 +209,13 @@ lf::FlatMsaRows buildFlatMsa(int width, int mainRows, int profRows, uint32_t see
   fm.rows = mainRows;
   fm.msa.resize((size_t)mainRows * (size_t)width);
   fm.deletionMatrix.resize((size_t)mainRows * (size_t)width);
-  std::memset(fm.deletionMatrix.data(), 0, (size_t)mainRows * (size_t)width);
+  if (!fm.deletionMatrix.empty()) std::memset(fm.deletionMatrix.data(), 0, fm.deletionMatrix.size());
   fm.profileWidth = width;
   fm.profileRows = profRows;
   fm.hasProfile = profRows > 0;
   fm.profileMsa.resize((size_t)profRows * (size_t)width);
   fm.profileDel8.resize((size_t)profRows * (size_t)width);
-  std::memset(fm.profileDel8.data(), 0, (size_t)profRows * (size_t)width);
+  if (!fm.profileDel8.empty()) std::memset(fm.profileDel8.data(), 0, fm.profileDel8.size());
 
   std::mt19937 rng(seed);
   auto fillMatrix = [&](auto& m, auto& d, int R, bool allowOv) {
