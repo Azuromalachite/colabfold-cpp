@@ -15,22 +15,50 @@ import subprocess
 import tempfile
 
 
+def _check(condition, message=""):
+    if not condition:
+        raise AssertionError(message)
+
+
 def entries(path):
     binary = (path / "model.bin").read_bytes()
+    if len(binary) % 4 != 0:
+        raise ValueError(f"model.bin byte length {len(binary)} is not a multiple of 4")
+    total_words = len(binary) // 4
     result = {}
-    for line in (path / "model.idx").read_text().splitlines():
-        kind, name, *values = line.split()
+    for lineno, line in enumerate((path / "model.idx").read_text().splitlines(), 1):
+        parts = line.split()
+        if len(parts) < 2:
+            raise ValueError(f"malformed model.idx line {lineno}: {line!r}")
+        kind, name, *values = parts
+        if name in result:
+            raise ValueError(f"duplicate model.idx key {name!r} at line {lineno}")
         if kind == "m":
+            if not values:
+                raise ValueError(f"missing metadata value for {name!r} at line {lineno}")
             result[name] = (kind, tuple(values))
-        else:
-            offset, size = map(int, values)
+        elif kind in ("t", "i"):
+            if len(values) != 2:
+                raise ValueError(f"malformed {kind!r} entry for {name!r} at line {lineno}")
+            offset, size = int(values[0]), int(values[1])
+            if offset < 0 or size < 0:
+                raise ValueError(f"negative offset/size for {name!r} at line {lineno}: {offset}, {size}")
+            if offset + size > total_words:
+                raise ValueError(
+                    f"out-of-bounds slice for {name!r} at line {lineno}: {offset} + {size} > {total_words}"
+                )
             result[name] = (kind, binary[4 * offset:4 * (offset + size)])
+        else:
+            raise ValueError(f"unknown model.idx entry kind {kind!r} for {name!r} at line {lineno}")
     return result
 
 
 def integers(features, name):
     kind, data = features[name]
-    assert kind == "i", name
+    if kind != "i":
+        raise ValueError(f"expected integer entry for {name!r}, got {kind!r}")
+    if len(data) % 4 != 0:
+        raise ValueError(f"integer entry {name!r} byte length {len(data)} is not a multiple of 4")
     return struct.unpack("<" + "i" * (len(data) // 4), data)
 
 
@@ -58,22 +86,22 @@ def esmfold2_gap_bonds(features, chain_ids, job):
         if not left or not right or name in declared or 22 not in (restype[left[0]], restype[right[0]]):
             continue
         links = [(i, j) for i in left for j in right if struct.unpack_from("<f", data, 4 * (i * n + j))[0]]
-        assert len(links) == 1, (name, "expected one dense ESMFold2 backbone link", links)
+        _check(len(links) == 1, (name, "expected one dense ESMFold2 backbone link", links))
         i, j = links[0]
         for index in (i * n + j, j * n + i):
-            assert struct.unpack_from("<f", data, 4 * index)[0] == 1, (name, i, j)
+            _check(struct.unpack_from("<f", data, 4 * index)[0] == 1, (name, i, j))
             struct.pack_into("<f", expected, 4 * index, 0)
     return kind, expected
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", type=Path, required=True)
     parser.add_argument("--ccd", type=Path, required=True)
     parser.add_argument("--featuriser-dir", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--family", default="af3")
     parser.add_argument("--fold-bundle", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     source = json.loads(args.job.read_text())
     if isinstance(source, list):
         source, = source
@@ -85,10 +113,10 @@ def main():
         ids = body["id"] if isinstance(body["id"], list) else [body["id"]]
         for chain in ids:
             dense[chain] = list(range(1, len(body["sequence"]) + 1))
-    assert dense, "The gate needs at least one polymer chain"
+    _check(dense, "The gate needs at least one polymer chain")
     authored = {chain: [100 * (i + 1) + 3 * r for r in values]
                 for i, (chain, values) in enumerate(dense.items())}
-    assert max(max(v) for v in authored.values()) <= 9999
+    _check(max(max(v) for v in authored.values()) <= 9999, "authored residue numbers exceed 9999")
     base = copy.deepcopy(source)
     base["residueNumbering"] = dense
     base["modelResidueNumbering"] = source.get("modelResidueNumbering") or dense
@@ -109,21 +137,22 @@ def main():
             command += ([f"--weights={args.fold_bundle.resolve()}"] if args.fold_bundle
                         else ["--no-weights", f"--family={args.family}", "--seed=7"])
             completed = subprocess.run(command, capture_output=True, text=True)
-            assert completed.returncode == 0, completed.stdout + completed.stderr
+            _check(completed.returncode == 0, completed.stdout + completed.stderr)
             return path, entries(path)
 
         original_path, original = export(base, "original")
         changed_path, changed = export(renumbered, "renumbered")
-        assert original.keys() == changed.keys()
+        _check(original.keys() == changed.keys(),
+               f"Authored labels changed feature keys: {sorted(original.keys() ^ changed.keys())}")
         different = [name for name in original if original[name] != changed[name]]
-        assert not different, f"Authored labels changed model features: {different}"
+        _check(not different, f"Authored labels changed model features: {different}")
 
         # PDB atom identity and every explicit LINK must follow the authored labels.
         def output_lines(path):
             return (path / ("pdb.template" if args.fold_bundle else "template.pdb")).read_text().splitlines()
 
         original_lines, changed_lines = output_lines(original_path), output_lines(changed_path)
-        assert len(original_lines) == len(changed_lines)
+        _check(len(original_lines) == len(changed_lines), "output template line count mismatch")
         # A record carries one character of chain, so pdb.h pdbText writes the job's own id when every id is a
         # single letter and the positional letter of the asym otherwise. Read the asym order the export wrote
         # rather than assuming the ids are A, B, C: for a job whose chains are H and L this keyed the whole
@@ -134,7 +163,7 @@ def main():
         letter = {chain: chain if own else positional[i % len(positional)] for i, chain in enumerate(ids)}
         labels = {letter[chain]: {old: new for old, new in zip(values, authored[chain])}
                   for chain, values in dense.items()}
-        assert len(labels) == len(dense), "Two polymer chains share an output chain letter"
+        _check(len(labels) == len(dense), "Two polymer chains share an output chain letter")
         atoms = links = 0
         for left, right in zip(original_lines, changed_lines):
             fields = [(21, 22, 26)] if left.startswith(("ATOM  ", "HETATM")) else (
@@ -144,10 +173,10 @@ def main():
                 chain, number = left[chain_at], int(left[start:stop])
                 if chain in labels:
                     expected = expected[:start] + f"{labels[chain][number]:4d}" + expected[stop:]
-            assert right == expected, (left, right, expected)
+            _check(right == expected, (left, right, expected))
             atoms += left.startswith(("ATOM  ", "HETATM"))
             links += left.startswith("LINK  ")
-        assert atoms
+        _check(atoms, "expected at least one output atom")
 
         # The default is dense sequence positions even with arbitrary output IDs.
         default = copy.deepcopy(renumbered)
@@ -156,7 +185,7 @@ def main():
         explicit_dense = copy.deepcopy(default)
         explicit_dense["modelResidueNumbering"] = dense
         _, dense_features = export(explicit_dense, "dense")
-        assert default_features == dense_features
+        _check(default_features == dense_features, "default model numbering differed from explicit dense")
 
         # A true missing segment survives as an explicit model-position gap.
         gap = copy.deepcopy(explicit_dense)
@@ -169,24 +198,29 @@ def main():
                                         "batch.outputAsymId" if "batch.outputAsymId" in original else "batch.asymId"))
         zero = int(bool(args.fold_bundle))
         model_maps = [base["modelResidueNumbering"].get(c, values) for c, values in dense.items()]
-        for sequence, position, chain in zip(integers(dense_features, residue_key),
-                                            integers(original, residue_key),
-                                            integers(original, chain_key)):
+        dense_res = integers(dense_features, residue_key)
+        orig_res = integers(original, residue_key)
+        orig_chain = integers(original, chain_key)
+        _check(len(dense_res) == len(orig_res) == len(orig_chain), "token count mismatch against original")
+        for sequence, position, chain in zip(dense_res, orig_res, orig_chain):
             expected = (model_maps[chain + zero - 1][sequence + zero - 1] - zero
                         if chain + zero <= len(dense) else sequence)
-            assert position == expected, (sequence, position, chain)
-        for before, after, chain in zip(integers(dense_features, residue_key),
-                                        integers(gap_features, residue_key),
-                                        integers(gap_features, chain_key)):
+            _check(position == expected, (sequence, position, chain))
+        gap_res = integers(gap_features, residue_key)
+        gap_chain = integers(gap_features, chain_key)
+        _check(len(dense_res) == len(gap_res) == len(gap_chain), "token count mismatch against gap")
+        for before, after, chain in zip(dense_res, gap_res, gap_chain):
             expected = before + (4 if chain + zero <= len(dense) and before + zero > 1 else 0)
-            assert after == expected, (before, after, chain)
+            _check(after == expected, (before, after, chain))
         allowed = {residue_key, "batch.features.residueIndex", "sbatch.residueIndex", "sbatch.features.residueIndex"}
         if args.fold_bundle:
             expected_bonds = esmfold2_gap_bonds(dense_features, dense, source)
-            assert gap_features["token_bonds"] == expected_bonds, "Unexpected ESMFold2 bond change at model gap"
+            _check(gap_features["token_bonds"] == expected_bonds, "Unexpected ESMFold2 bond change at model gap")
             allowed.add("token_bonds")
+        _check(gap_features.keys() == dense_features.keys(),
+               f"Model positions changed feature keys: {sorted(gap_features.keys() ^ dense_features.keys())}")
         unexpected = [k for k in gap_features if gap_features[k] != dense_features[k] and k not in allowed]
-        assert not unexpected, f"Model positions changed sequence-addressed features: {unexpected}"
+        _check(not unexpected, f"Model positions changed sequence-addressed features: {unexpected}")
         print(json.dumps(dict(status="passed", features=len(original), output_atoms=atoms, output_links=links,
                               family=args.family, esmfold2=bool(args.fold_bundle))))
 
