@@ -70,6 +70,17 @@ int main() {
       try { fn(); } catch (const Refusal&) { refused = true; }
       assert(refused);
     };
+    auto expectRefusedWith = [](auto fn, const std::string& needle) {
+      bool refused = false;
+      try { fn(); } catch (const Refusal& e) {
+        refused = true;
+        if (std::string(e.what()).find(needle) == std::string::npos) {
+          std::cerr << "expected \"" << needle << "\", got: " << e.what() << "\n";
+          assert(false);
+        }
+      }
+      assert(refused);
+    };
 
     const std::string jobDir = (tmp / "job_dir").string();
     // Empty msaBaseDir is refused both via jobFromJson and direct resolveJobPath.
@@ -103,8 +114,11 @@ int main() {
     }
 
     // alphafold3 RNA refuses pairedMsa and pairedMsaPath.
-    expectRefused([&] { (void)jobFromJson(af3RnaJob("pairedMsa", msa), nullptr, 4, jobDir); });
-    expectRefused([&] { (void)jobFromJson(af3RnaJob("pairedMsaPath", "rna.a3m"), nullptr, 4, jobDir); });
+    const std::string msaJson = ">q\\n" + rna + "\\n>h1\\nAGCGUACUGCCGUGGAAACACGGCAGUACGCU\\n";
+    expectRefusedWith([&] { (void)jobFromJson(af3RnaJob("pairedMsa", msaJson), nullptr, 4, jobDir); },
+                      "pairedMsa is not a field of this entry");
+    expectRefusedWith([&] { (void)jobFromJson(af3RnaJob("pairedMsaPath", "rna.a3m"), nullptr, 4, jobDir); },
+                      "pairedMsaPath is not a field of this entry");
 
     fs::remove_all(tmp);
   }
