@@ -612,6 +612,16 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
       } else {
         throw std::runtime_error("BioEmu2: a " + kind + " entry is not an input it takes");
       }
+      // (an alignment on a chain that is not a protein was read past: the MSA stack below walks `protein` alone, so
+      //  an RNA, DNA or ligand chain's rows had nowhere to go and the job folded with exit 0 and no word - a DNA one
+      //  that prepare-input passes through for this family among them. ESMFold2, the other family with no
+      //  non-protein encoder, refuses it in these words on its own --job path (esmfold2_export.h), and
+      //  folding_input.h gives the same sentence for bioemu2's resident path; the three readers in job.h refuse the
+      //  field by name. An empty alignment is the asked-for none, as everywhere here, and stays)
+      if (kind != "protein")
+        for (const char* field : {"unpairedMsa", "pairedMsa", "unpairedMsaPath", "pairedMsaPath"})
+          if (!text(e.get(field), field).empty())
+            throw std::runtime_error("BioEmu2 has no encoder for supplied " + upper(kind) + " MSA");
       job.chains.push_back(c);
     }
   }
