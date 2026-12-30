@@ -71,7 +71,7 @@ inline std::string_view stripCommentView(std::string_view line) noexcept {
 inline void splitTopLevelView(std::string_view s, char sep, vector<std::string_view>& parts) {
   parts.clear();
   size_t start = 0;
-  int depth = 0;
+  string stack;
   bool inSingle = false, inDouble = false;
   for (size_t i = 0; i < s.size(); ++i) {
     const char ch = s[i];
@@ -85,11 +85,19 @@ inline void splitTopLevelView(std::string_view s, char sep, vector<std::string_v
       continue;
     }
     if (!inSingle && !inDouble) {
-      if (ch == '[' || ch == '{' || ch == '(') ++depth;
-      else if (ch == ']' || ch == '}' || ch == ')') --depth;
-      else if (ch == sep && depth == 0) { parts.push_back(s.substr(start, i - start)); start = i + 1; }
+      if (ch == '[') stack.push_back(']');
+      else if (ch == '{') stack.push_back('}');
+      else if (ch == '(') stack.push_back(')');
+      else if (ch == ']' || ch == '}' || ch == ')') {
+        if (stack.empty() || stack.back() != ch) throw std::runtime_error("Mismatched YAML flow delimiter");
+        stack.pop_back();
+      } else if (ch == sep && stack.empty()) {
+        parts.push_back(s.substr(start, i - start));
+        start = i + 1;
+      }
     }
   }
+  if (inSingle || inDouble || !stack.empty()) throw std::runtime_error("Unclosed YAML flow value");
   parts.push_back(s.substr(start));
 }
 
@@ -116,26 +124,39 @@ inline long topLevelColonView(std::string_view s) noexcept {
   return -1;
 }
 
-inline int flowBalanceView(std::string_view s) noexcept {
-  int d = 0;
+// Carry matching closers and quote state across continuation lines. Only a
+// standalone flow value must close its outermost container at the very end.
+struct FlowState {
+  string stack;
   bool inS = false, inD = false;
-  for (size_t j = 0; j < s.size(); ++j) {
-    const char c = s[j];
-    if (c == '\'' && !inD) {
-      if (inS && j + 1 < s.size() && s[j + 1] == '\'') { ++j; continue; }
-      inS = !inS;
-    } else if (c == '"' && !inS && isUnescapedDQView(s, j)) {
-      inD = !inD;
-    } else if (!inS && !inD) {
-      if (c == '{' || c == '[') ++d;
-      else if (c == '}' || c == ']') {
-        --d;
-        if (d < 0) return -1;
+
+  int scan(std::string_view s, bool rooted = false) {
+    for (size_t j = 0; j < s.size(); ++j) {
+      const char c = s[j];
+      if (c == '\'' && !inD) {
+        if (inS && j + 1 < s.size() && s[j + 1] == '\'') { ++j; continue; }
+        inS = !inS;
+      } else if (c == '"' && !inS && isUnescapedDQView(s, j)) {
+        inD = !inD;
+      } else if (!inS && !inD) {
+        if (c == '{') stack.push_back('}');
+        else if (c == '[') stack.push_back(']');
+        else if (c == '}' || c == ']') {
+          if (stack.empty() || stack.back() != c) return -1;
+          stack.pop_back();
+          if (rooted && stack.empty() && j + 1 != s.size()) return -1;
+        }
       }
     }
+    return (int)stack.size();
   }
-  if (inS || inD) return -1;
-  return d;
+};
+
+inline int flowBalanceView(std::string_view s) {
+  FlowState state;
+  const bool rooted = !s.empty() && (s.front() == '{' || s.front() == '[');
+  const int depth = state.scan(s, rooted);
+  return state.inS || state.inD ? -1 : depth;
 }
 
 inline double strtodView(std::string_view sv) {
@@ -375,20 +396,6 @@ inline Json flow(const string& text, int depth = 0) {
 class Reader {
  public:
   explicit Reader(const string& text) {
-    auto unclosed = [](std::string_view s) noexcept -> int {
-      int d = 0;
-      bool inS = false, inD = false;
-      for (size_t j = 0; j < s.size(); ++j) {
-        const char c = s[j];
-        if (c == '\'' && !inD) inS = !inS;
-        else if (c == '"' && !inS && detail::isUnescapedDQView(s, j)) inD = !inD;
-        else if (!inS && !inD) {
-          if (c == '{' || c == '[') ++d;
-          else if (c == '}' || c == ']') --d;
-        }
-      }
-      return d;
-    };
     const char* const data = text.data();
     const size_t total = text.size();
     lines_.reserve(total / 24 + 8);
@@ -411,7 +418,8 @@ class Reader {
       size_t indent = 0;
       while (indent < cleaned.size() && cleaned[indent] == ' ') ++indent;
       const std::string_view firstContent = cleaned.substr(indent);
-      int bal = unclosed(firstContent);
+      detail::FlowState state;
+      int bal = state.scan(firstContent);
       if (bal <= 0) {
         if (bal != 0) throw std::runtime_error("Unclosed YAML flow container");
         lines_.push_back({indent, string(firstContent)});
@@ -423,10 +431,10 @@ class Reader {
         if (!next.empty()) {
           content.push_back(' ');
           content.append(next.data(), next.size());
-          bal += unclosed(next);
+          bal = state.scan(next);
         }
       }
-      if (unclosed(content) != 0) throw std::runtime_error("Unclosed YAML flow container");
+      if (bal != 0) throw std::runtime_error("Unclosed YAML flow container");
       lines_.push_back({indent, std::move(content)});
     }
   }
