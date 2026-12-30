@@ -693,6 +693,7 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
   // Single O(N) pre-index of `in` by chainId.
   struct ChainIdx {
     vector<int> atomIndices;
+    bool sortedResIds = true;
     int minResId = INT32_MAX;
     int maxResId = INT32_MIN;
     int firstChainType = -1;
@@ -713,6 +714,7 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
       }
       cur->atomIndices.push_back((int)i);
       const int rid = in.site.resId[i];
+      if (rid < cur->maxResId) cur->sortedResIds = false;
       if (rid < cur->minResId) cur->minResId = rid;
       if (rid > cur->maxResId) cur->maxResId = rid;
       const int ct = in.site.chainType[i];
@@ -795,9 +797,19 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
       piece.tokIdx = (int)tokIdx;
       if (cit != chainIndex.end()) {
         const vector<int>& cAtoms = cit->second.atomIndices;
-        for (const int idx : cAtoms) {
-          const int rid = in.site.resId[(size_t)idx];
-          if (rid >= tok.start && rid <= tok.end) piece.selected.push_back(idx);
+        if (cit->second.sortedResIds) {
+          // Search just this chain's subsequence. Keep ties and the original atom order.
+          const auto& ids = in.site.resId;
+          const auto lo = std::lower_bound(cAtoms.begin(), cAtoms.end(), tok.start,
+              [&](int idx, int rid) { return ids[(size_t)idx] < rid; });
+          const auto hi = std::upper_bound(lo, cAtoms.end(), tok.end,
+              [&](int rid, int idx) { return rid < ids[(size_t)idx]; });
+          piece.selected.assign(lo, hi);
+        } else {
+          for (const int idx : cAtoms) {
+            const int rid = in.site.resId[(size_t)idx];
+            if (rid >= tok.start && rid <= tok.end) piece.selected.push_back(idx);
+          }
         }
       }
       if (piece.selected.empty()) {
@@ -1751,7 +1763,7 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
       }
     }
   }
-  return {assembled, originalResId};
+  return {std::move(assembled), std::move(originalResId)};
 }
 
 }  // namespace contig
