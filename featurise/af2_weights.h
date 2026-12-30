@@ -385,10 +385,10 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
       FastTensor t = makeIdentity(key, L.tensor, sh);
       if (t.shapeRank < 2)
         throw std::runtime_error(std::string(L.tensor) + " has rank " + std::to_string(t.shapeRank) + "; expected at least 2");
-      const long long width = arena[t.shapeOff + 1];
+      const long long rowStride = arena[parts[t.partOff].srcStrideOff];
       arena[t.shapeOff] = 21;
       parts[t.partOff].dimsOff = t.shapeOff;
-      parts[t.partOff].off = width;
+      parts[t.partOff].off = rowStride;
       out.push_back(std::move(t));
       continue;
     }
