@@ -721,6 +721,45 @@ int main() {
   // Case E: Dir streaming integrity (truncated endTensor, chunk overflow, close while incomplete)
   checkStreamDir<featurise::Dir>(tmpRoot);
 
+  // Case F: Direct AVX2 vs scalar reference parity on computeDistRow across IEEE-754 edges & cathLevel edges.
+  {
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float ninf = -pinf;
+    // 19 tokens (not a multiple of 8) spanning all-below, all-above, mixed, exact boundary ties, -0.0f, NaN, +/-Inf.
+    vector<float> caX = {-0.0f, 0.05f, 0.1f, 0.2f, 0.5f, 1.0f, 1.5f, 2.0f,
+                         3.0f,  3.1f,  10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f,
+                         qnan,  pinf,  ninf};
+    vector<float> caY(caX.size(), 0.f), caZ(caX.size(), 0.f);
+    for (int distDim : {3, 30, 65, 67}) {
+      for (bool dupLim : {false, true}) {
+        featurise::Config c = makeDefaultConfig(1);
+        c.xtPairDistDim = distDim;
+        c.xtPairDistMin = dupLim ? 1.0 : 0.1;
+        c.xtPairDistMax = dupLim ? 1.0 : 3.0;
+        const featurise::PairPlan plan = featurise::PairPlan::build(c);
+        vector<int> got(caX.size(), -1);
+        for (size_t i = 0; i < caX.size(); ++i) {
+          plan.computeDistRow((int)caX.size(), caX[i], caY[i], caZ[i],
+                              caX.data(), caY.data(), caZ.data(), got.data());
+          for (size_t j = 0; j < caX.size(); ++j) {
+            const float dx = caX[i] - caX[j], dy = caY[i] - caY[j], dz = caZ[i] - caZ[j];
+            const float r = (float)std::sqrt((float)(dx * dx + dy * dy + dz * dz));
+            int refBin = 0;
+            while (refBin < (int)plan.limits.size() && plan.limits[(size_t)refBin] < r) ++refBin;
+            check(got[j] == refBin, "computeDistRow AVX2/scalar IEEE-754 edge mismatch");
+          }
+        }
+      }
+    }
+    check(featurise::cathLevel("1.10.8.10", 0) == "1.10.8.10", "cathLevel cut=0");
+    check(featurise::cathLevel("1.10.8.10", 1) == "1.10.8", "cathLevel cut=1");
+    check(featurise::cathLevel("1.10.8.10", 2) == "1.10", "cathLevel cut=2");
+    check(featurise::cathLevel("1.10.8.10", 3) == "1", "cathLevel cut=3");
+    check(featurise::cathLevel("1.10.8.10", 5) == "1", "cathLevel cut>dots");
+    check(featurise::cathLevel("nodots", 2) == "nodots", "cathLevel no dots");
+  }
+
   std::filesystem::remove_all(tmpRoot, ec);
   printf("RFD4P FEATURISE PARITY PASS | DIGEST=%016llx\n", (unsigned long long)digest);
   return 0;

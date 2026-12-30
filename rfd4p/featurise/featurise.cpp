@@ -142,7 +142,7 @@ struct Batch {
   vector<int> tokenBondPathLength;              // [n, n]
   vector<int> naSsPair, naSsPairMask;           // [n, n]
 
-  void resize(int tokens) {
+  void resize(int tokens, bool initTokenBonds = true) {
     n = tokens;
     const size_t t = tokens, a = t * 37, p = t * t;
     residueType.assign(t, 0);          // 0 is `<M>`
@@ -190,11 +190,13 @@ struct Batch {
     chiralSlotOwner.assign(t * 6, -1);
     naSsState.assign(t, 0);
     naSsStateMask.assign(t, 0);
-    bondMask.assign(p, 0);
-    isAromatic.assign(p, 0);
-    bondOrder.assign(p, 0);
-    canonicalPolymerOrdering.assign(p, 0);
-    tokenBondPathLength.assign(p, 0);
+    if (initTokenBonds) {
+      bondMask.assign(p, 0);
+      isAromatic.assign(p, 0);
+      bondOrder.assign(p, 0);
+      canonicalPolymerOrdering.assign(p, 0);
+      tokenBondPathLength.assign(p, 0);
+    }
     naSsPair.assign(p, 0);
     naSsPairMask.assign(p, 0);
   }
@@ -527,8 +529,10 @@ inline vector<float> alignedChirality(const Batch& b, const vector<float>& xBb,
   const int F = n ? (int)(b.chiralFrameAtoms.size() / ((size_t)n * S)) : 0, K = F - 2;
   vector<float> out(b.chirality.begin(), b.chirality.end());
   if (F < 2) return out;
-  std::map<int, std::array<double, 9>> rotations;
-  std::map<int, std::array<double, 3>> origins;
+  const size_t totalSlots = (size_t)n * S;
+  vector<int> frameIdx(totalSlots, -1);
+  vector<std::array<double, 9>> rotations;
+  vector<std::array<double, 3>> origins;
   for (int ci = 0; ci < n; ++ci) {
     if (!b.paddingMask[ci]) continue;
     for (int sl = 0; sl < S; ++sl) {
@@ -554,23 +558,26 @@ inline vector<float> alignedChirality(const Batch& b, const vector<float>& xBb,
         const double tv[3] = {tx, ty, tz};
         for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) C[i * 3 + j] += sv[i] * tv[j];
       }
-      rotations[ci * S + sl] = properRotation(C);
-      origins[ci * S + sl] = {ox, oy, oz};
+      frameIdx[(size_t)ci * S + sl] = (int)rotations.size();
+      rotations.push_back(properRotation(C));
+      origins.push_back({ox, oy, oz});
     }
   }
-  for (int i = 0; i < n; ++i) {
-    for (int sl = 0; sl < S; ++sl) {
-      const int owner = b.chiralSlotOwner[(size_t)i * S + sl];
-      if (owner < 0) continue;
-      const auto it = rotations.find(owner);
-      if (it == rotations.end()) continue;
-      const auto& R = it->second;
-      const auto& orig = origins.at(owner);
-      const size_t o = (size_t)i * 18 + sl * 3;
-      const double v[3] = {b.chirality[o], b.chirality[o + 1], b.chirality[o + 2]};
-      for (int j = 0; j < 3; ++j) {
-        const double rot = v[0] * R[j] + v[1] * R[3 + j] + v[2] * R[6 + j];
-        out[o + j] = (float)(translate ? rot + orig[j] : rot);
+  if (!rotations.empty()) {
+    for (int i = 0; i < n; ++i) {
+      for (int sl = 0; sl < S; ++sl) {
+        const int owner = b.chiralSlotOwner[(size_t)i * S + sl];
+        if (owner < 0 || (size_t)owner >= totalSlots) continue;
+        const int fIdx = frameIdx[(size_t)owner];
+        if (fIdx < 0) continue;
+        const auto& R = rotations[(size_t)fIdx];
+        const auto& orig = origins[(size_t)fIdx];
+        const size_t o = (size_t)i * 18 + sl * 3;
+        const double v[3] = {b.chirality[o], b.chirality[o + 1], b.chirality[o + 2]};
+        for (int j = 0; j < 3; ++j) {
+          const double rot = v[0] * R[j] + v[1] * R[3 + j] + v[2] * R[6 + j];
+          out[o + j] = (float)(translate ? rot + orig[j] : rot);
+        }
       }
     }
   }
@@ -647,10 +654,22 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
   vector<float> data((size_t)n * dim, 0.f);
 
   std::unordered_map<int, int> crdMap;
+  vector<int> crdLut;
+  bool useCrdLut = false;
   if (!crdPerm.empty() && !crdUniq.empty()) {
-    crdMap.reserve(crdUniq.size());
-    for (size_t k = 0; k < crdUniq.size(); ++k) {
-      if (k < crdPerm.size()) crdMap.emplace(crdUniq[k], crdPerm[k]);
+    const size_t cnt = std::min(crdUniq.size(), crdPerm.size());
+    int minG = INT32_MAX, maxG = INT32_MIN;
+    for (size_t k = 0; k < cnt; ++k) {
+      if (crdUniq[k] < minG) minG = crdUniq[k];
+      if (crdUniq[k] > maxG) maxG = crdUniq[k];
+    }
+    if (minG >= 0 && maxG <= 4095) {
+      useCrdLut = true;
+      crdLut.assign((size_t)maxG + 1, -1);
+      for (size_t k = 0; k < cnt; ++k) crdLut[(size_t)crdUniq[k]] = crdPerm[k];
+    } else {
+      crdMap.reserve(cnt);
+      for (size_t k = 0; k < cnt; ++k) crdMap.emplace(crdUniq[k], crdPerm[k]);
     }
   }
   auto embedCached = [&](SeqBlock& blk, int embDim, int idxVal, float* dst) {
@@ -667,10 +686,12 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
     memcpy(dst, blk.table + (size_t)idxVal * (size_t)embDim, (size_t)embDim * sizeof(float));
   };
 
-  const vector<float> chir =
-      wantsChirality && cfg.noiseAlignChirality
-          ? alignedChirality(b, xBb, cfg.noiseAlignChiralityTranslate)
-          : b.chirality;
+  vector<float> alignedChirBuf;
+  const float* chirPtr = b.chirality.data();
+  if (wantsChirality && cfg.noiseAlignChirality) {
+    alignedChirBuf = alignedChirality(b, xBb, cfg.noiseAlignChiralityTranslate);
+    chirPtr = alignedChirBuf.data();
+  }
   for (int i = 0; i < n; ++i) {
     if (!b.paddingMask[i]) continue;
     size_t off = (size_t)i * dim;
@@ -778,15 +799,19 @@ inline vector<float> seqFeatures(const Batch& b, const Config& cfg, const Weight
           for (int k = 0; k < 37; ++k) {
             const int gid = b.coordGroup[(size_t)i * 37 + k];
             int mapped = gid;
-            if (gid != -1 && !crdMap.empty()) {
-              const auto at = crdMap.find(gid);
-              if (at != crdMap.end()) mapped = at->second;
+            if (gid != -1) {
+              if (useCrdLut) {
+                if (gid >= 0 && (size_t)gid < crdLut.size() && crdLut[(size_t)gid] >= 0) mapped = crdLut[(size_t)gid];
+              } else if (!crdMap.empty()) {
+                const auto at = crdMap.find(gid);
+                if (at != crdMap.end()) mapped = at->second;
+              }
             }
             d[k] = (float)mapped;
           }
           break;
         case SeqKind::Chirality:
-          memcpy(d, chir.data() + (size_t)i * 18, 18 * sizeof(float));
+          memcpy(d, chirPtr + (size_t)i * 18, 18 * sizeof(float));
           break;
         case SeqKind::ChainCentroidXyz: {
           bool ok = true;
@@ -992,32 +1017,79 @@ inline void computeDistRowAvx2(int n, float xi, float yi, float zi,
   const float lim0 = nLim > 0 ? lim[0] : 0.f;
   const float limLast = nLim > 0 ? lim[nLim - 1] : 0.f;
   int j = 0;
-  for (; j + 8 <= n; j += 8) {
-    const __m256 dx = _mm256_sub_ps(vxi, _mm256_loadu_ps(caX + j));
-    const __m256 dy = _mm256_sub_ps(vyi, _mm256_loadu_ps(caY + j));
-    const __m256 dz = _mm256_sub_ps(vzi, _mm256_loadu_ps(caZ + j));
-    const __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
-                                    _mm256_mul_ps(dz, dz));
-    const __m256 vr = _mm256_sqrt_ps(d2);
-    float rBuf[8];
-    _mm256_storeu_ps(rBuf, vr);
-    for (int lane = 0; lane < 8; ++lane) {
-      const float r = rBuf[lane];
-      int bin = 0;
-      if (!monotonicLimits || nLim <= 0) {
-        while (bin < nLim && lim[bin] < r) ++bin;
-      } else if (!(lim0 < r)) {
-        bin = 0;
-      } else if (limLast < r) {
-        bin = nLim;
-      } else {
-        bin = (int)(((double)r - (double)limMin) * invStep);
-        if (bin < 0) bin = 0;
-        else if (bin >= nLim) bin = nLim - 1;
-        while (bin > 0 && !(lim[bin - 1] < r)) --bin;
-        while (bin < nLim && lim[bin] < r) ++bin;
+  if (monotonicLimits && nLim >= 2 && nLim <= 64) {
+    // Pure AVX2 branchless binning: zero float[8] spill, zero double casts, exact for every
+    // IEEE-754 float (including NaN, +/-Inf, -0.0f, exact boundary ties, and duplicate limits)
+    // because _CMP_LT_OQ evaluates (lim[k] < r) strictly and returns 0 for NaN.
+    __m256 vLim[64];
+    for (int k = 0; k < nLim; ++k) vLim[k] = _mm256_set1_ps(lim[k]);
+    const __m256 vLim0 = vLim[0];
+    const __m256 vLimLast = vLim[nLim - 1];
+    const __m256i vZero = _mm256_setzero_si256();
+    const __m256i vNLim = _mm256_set1_epi32(nLim);
+    const int endK = nLim - 1;
+    for (; j + 8 <= n; j += 8) {
+      const __m256 dx = _mm256_sub_ps(vxi, _mm256_loadu_ps(caX + j));
+      const __m256 dy = _mm256_sub_ps(vyi, _mm256_loadu_ps(caY + j));
+      const __m256 dz = _mm256_sub_ps(vzi, _mm256_loadu_ps(caZ + j));
+      const __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                                      _mm256_mul_ps(dz, dz));
+      const __m256 vr = _mm256_sqrt_ps(d2);
+      const __m256 mLast = _mm256_cmp_ps(vLimLast, vr, _CMP_LT_OQ);
+      if (_mm256_movemask_ps(mLast) == 0xFF) {
+        _mm256_storeu_si256((__m256i*)(rowBins + j), vNLim);
+        continue;
       }
-      rowBins[j + lane] = bin;
+      const __m256 m0 = _mm256_cmp_ps(vLim0, vr, _CMP_LT_OQ);
+      if (_mm256_movemask_ps(m0) == 0) {
+        _mm256_storeu_si256((__m256i*)(rowBins + j), vZero);
+        continue;
+      }
+      __m256i acc0 = _mm256_sub_epi32(vZero, _mm256_castps_si256(m0));
+      __m256i acc1 = _mm256_sub_epi32(vZero, _mm256_castps_si256(mLast));
+      __m256i acc2 = vZero;
+      __m256i acc3 = vZero;
+      int k = 1;
+      for (; k + 4 <= endK; k += 4) {
+        acc0 = _mm256_sub_epi32(acc0, _mm256_castps_si256(_mm256_cmp_ps(vLim[k], vr, _CMP_LT_OQ)));
+        acc1 = _mm256_sub_epi32(acc1, _mm256_castps_si256(_mm256_cmp_ps(vLim[k + 1], vr, _CMP_LT_OQ)));
+        acc2 = _mm256_sub_epi32(acc2, _mm256_castps_si256(_mm256_cmp_ps(vLim[k + 2], vr, _CMP_LT_OQ)));
+        acc3 = _mm256_sub_epi32(acc3, _mm256_castps_si256(_mm256_cmp_ps(vLim[k + 3], vr, _CMP_LT_OQ)));
+      }
+      for (; k < endK; ++k) {
+        acc0 = _mm256_sub_epi32(acc0, _mm256_castps_si256(_mm256_cmp_ps(vLim[k], vr, _CMP_LT_OQ)));
+      }
+      const __m256i sum = _mm256_add_epi32(_mm256_add_epi32(acc0, acc1), _mm256_add_epi32(acc2, acc3));
+      _mm256_storeu_si256((__m256i*)(rowBins + j), sum);
+    }
+  } else {
+    for (; j + 8 <= n; j += 8) {
+      const __m256 dx = _mm256_sub_ps(vxi, _mm256_loadu_ps(caX + j));
+      const __m256 dy = _mm256_sub_ps(vyi, _mm256_loadu_ps(caY + j));
+      const __m256 dz = _mm256_sub_ps(vzi, _mm256_loadu_ps(caZ + j));
+      const __m256 d2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                                      _mm256_mul_ps(dz, dz));
+      const __m256 vr = _mm256_sqrt_ps(d2);
+      float rBuf[8];
+      _mm256_storeu_ps(rBuf, vr);
+      for (int lane = 0; lane < 8; ++lane) {
+        const float r = rBuf[lane];
+        int bin = 0;
+        if (!monotonicLimits || nLim <= 0) {
+          while (bin < nLim && lim[bin] < r) ++bin;
+        } else if (!(lim0 < r)) {
+          bin = 0;
+        } else if (limLast < r) {
+          bin = nLim;
+        } else {
+          bin = (int)(((double)r - (double)limMin) * invStep);
+          if (bin < 0) bin = 0;
+          else if (bin >= nLim) bin = nLim - 1;
+          while (bin > 0 && !(lim[bin - 1] < r)) --bin;
+          while (bin < nLim && lim[bin] < r) ++bin;
+        }
+        rowBins[j + lane] = bin;
+      }
     }
   }
   for (; j < n; ++j) {
@@ -1203,24 +1275,64 @@ inline void fillPairRow(const Batch& b, const PairPlan& plan, int i, bool skipDi
     const int offMolEnt = plan.offMolEnt;
     const int offPathLen = plan.offPathLen;
     const int offNaSs = plan.offNaSs;
+    bool allLive = true;
+    for (int j = 0; j < n; ++j) if (!pad[j]) { allLive = false; break; }
+    // Fast path for the standard full-feature layout on zero-initialized rowOut:
+    // hoists all 11 per-pair presence/padding checks and skips redundant +0.0f stores.
+    if (allLive && offBondMask >= 0 && offIsAromatic >= 0 && offCanonical >= 0 &&
+        offBondOrder >= 0 && offIdxGrp >= 0 && offMolIdx >= 0 && offMolEnt >= 0 &&
+        offPathLen >= 0 && offNaSs >= 0) {
+      float* d = rowOut;
+      if (offDist >= 0) {
+        for (int j = 0; j < n; ++j, d += dim) {
+          d[offDist + rowBins[j]] = 1.f;
+          if (const uint8_t bm = bondMaskRow[j]) d[offBondMask] = (float)bm;
+          if (const uint8_t ar = isAromRow[j]) d[offIsAromatic] = (float)ar;
+          if (const int8_t cn = canonRow[j]) d[offCanonical] = (float)cn;
+          d[offBondOrder + bondOrderRow[j]] = 1.f;
+          if (idxGrp[j] == grpI) d[offIdxGrp] = 1.f;
+          if (molIid[j] == molI) d[offMolIdx] = 1.f;
+          if (molEnt[j] == entI) d[offMolEnt] = 1.f;
+          const int pl = pathLenRow[j];
+          d[offPathLen + (pl < maxPath ? pl : maxPath)] = 1.f;
+          if (const int ns = naSsPairRow[j]) d[offNaSs] = (float)ns;
+          if (const int nm = naSsPairMaskRow[j]) d[offNaSs + 1] = (float)nm;
+        }
+      } else {
+        for (int j = 0; j < n; ++j, d += dim) {
+          if (const uint8_t bm = bondMaskRow[j]) d[offBondMask] = (float)bm;
+          if (const uint8_t ar = isAromRow[j]) d[offIsAromatic] = (float)ar;
+          if (const int8_t cn = canonRow[j]) d[offCanonical] = (float)cn;
+          d[offBondOrder + bondOrderRow[j]] = 1.f;
+          if (idxGrp[j] == grpI) d[offIdxGrp] = 1.f;
+          if (molIid[j] == molI) d[offMolIdx] = 1.f;
+          if (molEnt[j] == entI) d[offMolEnt] = 1.f;
+          const int pl = pathLenRow[j];
+          d[offPathLen + (pl < maxPath ? pl : maxPath)] = 1.f;
+          if (const int ns = naSsPairRow[j]) d[offNaSs] = (float)ns;
+          if (const int nm = naSsPairMaskRow[j]) d[offNaSs + 1] = (float)nm;
+        }
+      }
+      return;
+    }
     float* d = rowOut;
     for (int j = 0; j < n; ++j, d += dim) {
       if (!pad[j]) continue;
       if (offDist >= 0) d[offDist + rowBins[j]] = 1.f;
-      if (offBondMask >= 0) d[offBondMask] = (float)bondMaskRow[j];
-      if (offIsAromatic >= 0) d[offIsAromatic] = (float)isAromRow[j];
-      if (offCanonical >= 0) d[offCanonical] = (float)canonRow[j];
+      if (offBondMask >= 0 && bondMaskRow[j]) d[offBondMask] = (float)bondMaskRow[j];
+      if (offIsAromatic >= 0 && isAromRow[j]) d[offIsAromatic] = (float)isAromRow[j];
+      if (offCanonical >= 0 && canonRow[j]) d[offCanonical] = (float)canonRow[j];
       if (offBondOrder >= 0) d[offBondOrder + bondOrderRow[j]] = 1.f;
-      if (offIdxGrp >= 0) d[offIdxGrp] = idxGrp[j] == grpI ? 1.f : 0.f;
-      if (offMolIdx >= 0) d[offMolIdx] = molIid[j] == molI ? 1.f : 0.f;
-      if (offMolEnt >= 0) d[offMolEnt] = molEnt[j] == entI ? 1.f : 0.f;
+      if (offIdxGrp >= 0 && idxGrp[j] == grpI) d[offIdxGrp] = 1.f;
+      if (offMolIdx >= 0 && molIid[j] == molI) d[offMolIdx] = 1.f;
+      if (offMolEnt >= 0 && molEnt[j] == entI) d[offMolEnt] = 1.f;
       if (offPathLen >= 0) {
         const int pl = pathLenRow[j];
         d[offPathLen + (pl < maxPath ? pl : maxPath)] = 1.f;
       }
       if (offNaSs >= 0) {
-        d[offNaSs] = (float)naSsPairRow[j];
-        d[offNaSs + 1] = (float)naSsPairMaskRow[j];
+        if (const int ns = naSsPairRow[j]) d[offNaSs] = (float)ns;
+        if (const int nm = naSsPairMaskRow[j]) d[offNaSs + 1] = (float)nm;
       }
     }
     return;
@@ -1331,11 +1443,16 @@ using PipelineRng = atoms::PipelineRng;
 
 // `extract_cath_code_by_level`: `code.rsplit(".", cut)[0]`.
 inline string cathLevel(const string& code, int cut) {
-  vector<size_t> dots;
-  for (size_t k = 0; k < code.size(); ++k) if (code[k] == '.') dots.push_back(k);
-  if (cut <= 0 || dots.empty()) return code;
-  const size_t take = std::min((size_t)cut, dots.size());
-  return code.substr(0, dots[dots.size() - take]);
+  if (cut <= 0) return code;
+  int rem = cut;
+  size_t lastDot = string::npos;
+  for (size_t k = code.size(); k-- > 0;) {
+    if (code[k] == '.') {
+      lastDot = k;
+      if (--rem == 0) return code.substr(0, k);
+    }
+  }
+  return lastDot == string::npos ? code : code.substr(0, lastDot);
 }
 inline int cathAt(const std::unordered_map<string, int>& m, const string& key) {
   const auto it = m.find(key);
@@ -1392,105 +1509,91 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
   const vector<int> tokStarts = atoms::tokenStarts(a);
   const int nTokens = tokStarts.empty() ? 0 : (int)tokStarts.size() - 1;
   Batch b;
-  b.resize(nTokens);
+  b.resize(nTokens, /*initTokenBonds=*/false);
   b.chiralFrameAtoms.assign((size_t)nTokens * 48, -1);
   for (int k = 0; k < 3; ++k) b.centroidWithoutCond[k] = centroid.v[k];
   for (int k = 0; k < 3; ++k) b.centerShift[k] = centroid.shift[k];
   if (nTokens == 0) return b;
 
-  std::unordered_set<string> uniqueChainSet(a.ids.chainIid.begin(), a.ids.chainIid.end());
-  vector<string> uniqueChains(uniqueChainSet.begin(), uniqueChainSet.end());
+  std::unordered_set<std::string_view> uniqueChainSet;
+  vector<string> uniqueChains;
+  for (size_t i = 0; i < nAtoms; ++i) {
+    if (i > 0 && a.ids.chainIid[i] == a.ids.chainIid[i - 1]) continue;
+    if (uniqueChainSet.insert(a.ids.chainIid[i]).second) uniqueChains.push_back(a.ids.chainIid[i]);
+  }
   std::sort(uniqueChains.begin(), uniqueChains.end());
-  std::unordered_map<string, int> chainToIdx;
-  chainToIdx.reserve(uniqueChains.size());
+  std::unordered_map<std::string_view, int> chainToIdx;
+  chainToIdx.reserve(uniqueChains.size() * 2 + 1);
   for (size_t i = 0; i < uniqueChains.size(); ++i) chainToIdx[uniqueChains[i]] = (int)i;
-  std::set<int> molSet(a.ids.moleculeIid.begin(), a.ids.moleculeIid.end());
+
+  std::set<int> molSet;
+  for (size_t i = 0; i < nAtoms; ++i) {
+    if (i > 0 && a.ids.moleculeIid[i] == a.ids.moleculeIid[i - 1]) continue;
+    molSet.insert(a.ids.moleculeIid[i]);
+  }
   const vector<int> uniqueMols(molSet.begin(), molSet.end());
   std::unordered_map<int, int> molToIdx;
-  molToIdx.reserve(uniqueMols.size());
+  molToIdx.reserve(uniqueMols.size() * 2 + 1);
   for (size_t i = 0; i < uniqueMols.size(); ++i) molToIdx[uniqueMols[i]] = (int)i;
   const vector<int> chainPerm = prng.permutation((int)uniqueChains.size());
   const vector<int> molPerm = prng.permutation((int)uniqueMols.size());
 
-  std::set<int> entSet(a.ids.moleculeEntity.begin(), a.ids.moleculeEntity.end());
+  std::set<int> entSet;
+  for (size_t i = 0; i < nAtoms; ++i) {
+    if (i > 0 && a.ids.moleculeEntity[i] == a.ids.moleculeEntity[i - 1]) continue;
+    entSet.insert(a.ids.moleculeEntity[i]);
+  }
   const vector<int> uniqueEntities(entSet.begin(), entSet.end());
   std::unordered_map<int, int> entityToIdx;
-  entityToIdx.reserve(uniqueEntities.size());
+  entityToIdx.reserve(uniqueEntities.size() * 2 + 1);
   for (size_t i = 0; i < uniqueEntities.size(); ++i) entityToIdx[uniqueEntities[i]] = (int)i;
-  vector<int> entityIds(nAtoms);
-  for (size_t i = 0; i < nAtoms; ++i) entityIds[i] = entityToIdx[a.ids.moleculeEntity[i]];
 
-  vector<string> cSeqNames(nAtoms, "<M>");
   auto cSeqIt = a.ann.strings.find("condition_sequence_1_residue");
-  if (cSeqIt != a.ann.strings.end() && cSeqIt->second.size() == nAtoms) cSeqNames = cSeqIt->second;
+  const vector<string>* cSeqPtr =
+      cSeqIt != a.ann.strings.end() && cSeqIt->second.size() == nAtoms ? &cSeqIt->second : nullptr;
+  std::unordered_map<std::string_view, int> maskedChainEnt;
   if (isInference) {
     int nextEntity = (int)uniqueEntities.size();
-    std::unordered_set<string> maskedChainSet;
-    for (size_t i = 0; i < nAtoms; ++i) {
-      if (cSeqNames[i] != "<M>") continue;
-      maskedChainSet.insert(a.ids.chainIid[i]);
-    }
-    vector<string> maskedChains(maskedChainSet.begin(), maskedChainSet.end());
-    std::sort(maskedChains.begin(), maskedChains.end());
-    if (!maskedChains.empty()) {
-      std::unordered_map<string, int> maskedChainEnt;
-      maskedChainEnt.reserve(maskedChains.size());
-      for (const string& cid : maskedChains) maskedChainEnt[cid] = nextEntity++;
+    vector<string> maskedChains;
+    if (!cSeqPtr) {
+      maskedChains = uniqueChains;
+    } else {
+      std::unordered_set<std::string_view> maskedChainSet;
+      std::string_view lastMaskedChain;
+      bool hasLastMasked = false;
       for (size_t i = 0; i < nAtoms; ++i) {
-        const auto it = maskedChainEnt.find(a.ids.chainIid[i]);
-        if (it != maskedChainEnt.end()) entityIds[i] = it->second;
+        if ((*cSeqPtr)[i] != "<M>") continue;
+        const string& cid = a.ids.chainIid[i];
+        if (hasLastMasked && cid == lastMaskedChain) continue;
+        lastMaskedChain = cid;
+        hasLastMasked = true;
+        if (maskedChainSet.insert(cid).second) maskedChains.push_back(cid);
+      }
+      std::sort(maskedChains.begin(), maskedChains.end());
+    }
+    if (!maskedChains.empty()) {
+      maskedChainEnt.reserve(maskedChains.size() * 2 + 1);
+      // Key by string_view into uniqueChains (which stays alive for buildStructureBatch).
+      for (const string& cid : maskedChains) {
+        const auto uit = chainToIdx.find(cid);
+        if (uit != chainToIdx.end()) maskedChainEnt[uniqueChains[(size_t)uit->second]] = nextEntity++;
       }
     }
   }
 
-  vector<int> atomTokenType(nAtoms, tables::TT_UNKNOWN);
-  for (size_t i = 0; i < nAtoms; ++i) {
-    if (a.isStandardUnknownOrMaskedDna[i]) atomTokenType[i] = tables::TT_DNA;
-    if (a.isStandardUnknownOrMaskedRna[i]) atomTokenType[i] = tables::TT_RNA;
-    if (a.isStandardUnknownOrMaskedAa[i]) atomTokenType[i] = tables::TT_PROTEIN;
-    auto it = tables::TOKEN_TO_IDX.find(a.site.resName[i]);
-    if (it != tables::TOKEN_TO_IDX.end()) {
-      const int tid = tables::TOKEN_GROUP_TYPE[it->second];
-      if (tid != tables::TT_UNKNOWN && tid >= 0) atomTokenType[i] = tid;
-    }
-    if (a.atomize[i]) atomTokenType[i] = tables::TT_ATOMIZED;
-  }
-
-  // `is_resolved_mask` spreads over a token with ALL, not ANY - one unobserved atom makes the
-  // whole token unresolved, where the context and sequence masks spread with ANY.
-  vector<uint8_t> atomResolved(nAtoms);
-  for (size_t i = 0; i < nAtoms; ++i) {
-    atomResolved[i] = a.site.occupancy[i] > 0.0 && !std::isnan(a.site.x[i]) &&
-                      !std::isnan(a.site.y[i]) && !std::isnan(a.site.z[i]);
-  }
   auto idxIt = a.ann.ints.find("condition_index_1_residue");
-  vector<uint8_t> unindexed(nAtoms, 0);
-  if (idxIt != a.ann.ints.end() && idxIt->second.size() == nAtoms) {
-    for (size_t i = 0; i < nAtoms; ++i) unindexed[i] = idxIt->second[i] ? 0 : 1;
-  }
-  vector<uint8_t> resolvedSpread(nAtoms, 0), inContextSpread(nAtoms, 0);
-  for (int t = 0; t < nTokens; ++t) {
-    const int s = tokStarts[t], e = tokStarts[t + 1];
-    bool all = true, any = false;
-    for (int i = s; i < e; ++i) { all = all && atomResolved[i]; any = any || unindexed[i]; }
-    for (int i = s; i < e; ++i) { resolvedSpread[i] = all; inContextSpread[i] = any; }
-  }
+  const vector<int>* idxCol =
+      idxIt != a.ann.ints.end() && idxIt->second.size() == nAtoms ? &idxIt->second : nullptr;
 
   // `encodeResNames(..., '<A>')`: an atomised atom encodes as `<A>` whatever it is called, and
   // a masked non-atomised residue stays `<M>` even where the residue name would resolve.
   const int idxAtomized = tables::TOKEN_TO_IDX.count("<A>") ? tables::TOKEN_TO_IDX.at("<A>") : 0;
   const int idxMasked = tables::TOKEN_TO_IDX.count("<M>") ? tables::TOKEN_TO_IDX.at("<M>") : 0;
-  auto encode = [&](const string& name, size_t i) {
+  auto encodeToken = [&](const string& name, size_t i) {
     if (a.atomize[i]) return idxAtomized;
     auto it = tables::TOKEN_TO_IDX.find(name);
     return it == tables::TOKEN_TO_IDX.end() ? idxAtomized : it->second;
   };
-  vector<int> atomResidueType(nAtoms), atomCSeq(nAtoms);
-  for (size_t i = 0; i < nAtoms; ++i) {
-    atomResidueType[i] = encode(a.site.resName[i], i);
-    atomCSeq[i] = encode(cSeqNames[i], i);
-    if (cSeqNames[i] == "<M>" && !a.atomize[i]) atomCSeq[i] = idxMasked;
-  }
 
   // 🔴 RECOMPUTED HERE, ON THE CENTRED ATOMS, because that is where the reference calls it -
   // the chirality fit reads coordinates, and the gate's own earlier dump ran it before the
@@ -1528,18 +1631,89 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
   const vector<string>* cCath =
       cathIt != a.ann.strings.end() && cathIt->second.size() == nAtoms ? &cathIt->second : nullptr;
 
+  std::string_view prevChainIid;
+  int prevChainPerm = 0, prevMaskedEnt = -1;
+  bool hasPrevChain = false;
+  int prevMolIid = 0, prevMolPerm = 0;
+  bool hasPrevMol = false;
+  int prevEntRaw = 0, prevEntMapped = 0;
+  bool hasPrevEnt = false;
+  std::string_view prevCath;
+  bool hasPrevCath = false;
+  int prevCathIdx[3] = {-1, -1, -1};
+  const bool hasMaskedChains = !maskedChainEnt.empty();
   for (int t = 0; t < nTokens; ++t) {
     const int i = tokStarts[t];
-    b.residueType[t] = atomResidueType[i];
-    b.conditionSequence[t] = atomCSeq[i];
-    b.tokenType[t] = atomTokenType[i];
+    const int e = tokStarts[t + 1];
+    // Per-token residueType, conditionSequence, and tokenType (only tokStarts[t] is ever read).
+    const string& rn = a.site.resName[i];
+    if (a.atomize[i]) {
+      b.residueType[t] = idxAtomized;
+      b.conditionSequence[t] = idxAtomized;
+      b.tokenType[t] = tables::TT_ATOMIZED;
+    } else {
+      auto rnIt = tables::TOKEN_TO_IDX.find(rn);
+      b.residueType[t] = rnIt == tables::TOKEN_TO_IDX.end() ? idxAtomized : rnIt->second;
+      if (!cSeqPtr) {
+        b.conditionSequence[t] = idxMasked;
+      } else {
+        const string& cs = (*cSeqPtr)[i];
+        b.conditionSequence[t] = (cs == "<M>") ? idxMasked : encodeToken(cs, (size_t)i);
+      }
+      int tt = tables::TT_UNKNOWN;
+      if (a.isStandardUnknownOrMaskedDna[i]) tt = tables::TT_DNA;
+      if (a.isStandardUnknownOrMaskedRna[i]) tt = tables::TT_RNA;
+      if (a.isStandardUnknownOrMaskedAa[i]) tt = tables::TT_PROTEIN;
+      if (rnIt != tables::TOKEN_TO_IDX.end()) {
+        const int tid = tables::TOKEN_GROUP_TYPE[rnIt->second];
+        if (tid != tables::TT_UNKNOWN && tid >= 0) tt = tid;
+      }
+      b.tokenType[t] = tt;
+    }
     b.tokIdx[t] = a.tokenId[i];
-    b.chainIid[t] = chainPerm[chainToIdx[a.ids.chainIid[i]]];
-    b.moleculeIid[t] = molPerm[molToIdx[a.ids.moleculeIid[i]]];
-    b.moleculeEntityId[t] = entityIds[i];
+    const string& cid = a.ids.chainIid[i];
+    if (!hasPrevChain || cid != prevChainIid) {
+      prevChainIid = cid;
+      hasPrevChain = true;
+      prevChainPerm = chainPerm[chainToIdx[cid]];
+      if (hasMaskedChains) {
+        auto mit = maskedChainEnt.find(cid);
+        prevMaskedEnt = mit == maskedChainEnt.end() ? -1 : mit->second;
+      } else {
+        prevMaskedEnt = -1;
+      }
+    }
+    b.chainIid[t] = prevChainPerm;
+    const int mid = a.ids.moleculeIid[i];
+    if (!hasPrevMol || mid != prevMolIid) {
+      prevMolIid = mid;
+      hasPrevMol = true;
+      prevMolPerm = molPerm[molToIdx[mid]];
+    }
+    b.moleculeIid[t] = prevMolPerm;
+    if (prevMaskedEnt >= 0) {
+      b.moleculeEntityId[t] = prevMaskedEnt;
+    } else {
+      const int me = a.ids.moleculeEntity[i];
+      if (!hasPrevEnt || me != prevEntRaw) {
+        prevEntRaw = me;
+        hasPrevEnt = true;
+        prevEntMapped = entityToIdx[me];
+      }
+      b.moleculeEntityId[t] = prevEntMapped;
+    }
     b.supportsLocalLatent[t] = a.supportsLocalLatent[i];
-    b.isInContextConditioning[t] = inContextSpread[i];
-    b.isResolvedMask[t] = resolvedSpread[i];
+    // `is_resolved_mask` spreads with ALL over the token; `isInContextConditioning` with ANY.
+    bool allRes = true, anyUnidx = false;
+    for (int k = i; k < e; ++k) {
+      if (allRes && !(a.site.occupancy[k] > 0.0 && !std::isnan(a.site.x[k]) &&
+                      !std::isnan(a.site.y[k]) && !std::isnan(a.site.z[k]))) {
+        allRes = false;
+      }
+      if (!anyUnidx && idxCol && !(*idxCol)[k]) anyUnidx = true;
+    }
+    b.isInContextConditioning[t] = anyUnidx ? 1 : 0;
+    b.isResolvedMask[t] = allRes ? 1 : 0;
     b.insertionSourceIdx[t] = a.insertionSourceIdx.size() == nAtoms ? a.insertionSourceIdx[i] : -1;
     b.coordCondMask[t] = cCrd && std::isfinite((*cCrd)[i * 3]) &&
                          std::isfinite((*cCrd)[i * 3 + 1]) && std::isfinite((*cCrd)[i * 3 + 2]);
@@ -1551,40 +1725,47 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
       // stored `C.A.T.x` gives `C.A.T`, `C.A` and `C` - and looked up on its own, -1 where the
       // map has no such code.
       const string& code = (*cCath)[i];
-      const int idx[3] = {cathAt(tables::CATH_C, cathLevel(code, 3)),
-                          cathAt(tables::CATH_A, cathLevel(code, 2)),
-                          cathAt(tables::CATH_T, cathLevel(code, 1))};
-      for (int k = 0; k < 3; ++k) b.cathLabel[(size_t)t * 3 + k] = idx[k];
+      if (!hasPrevCath || code != prevCath) {
+        prevCath = code;
+        hasPrevCath = true;
+        prevCathIdx[0] = cathAt(tables::CATH_C, cathLevel(code, 3));
+        prevCathIdx[1] = cathAt(tables::CATH_A, cathLevel(code, 2));
+        prevCathIdx[2] = cathAt(tables::CATH_T, cathLevel(code, 1));
+      }
+      for (int k = 0; k < 3; ++k) b.cathLabel[(size_t)t * 3 + k] = prevCathIdx[k];
     }
     if (cCen) {
       for (int k = 0; k < 3; ++k) b.chainCentroid[(size_t)t * 3 + k] = (float)(*cCen)[i * 3 + k];
     }
-    for (int k = 0; k < 18; ++k) b.chirality[(size_t)t * 18 + k] = chir.chirality[(size_t)i * 18 + k];
-    for (int k = 0; k < 48; ++k) {
-      b.chiralFrameAtoms[(size_t)t * 48 + k] = chir.frameAtoms[(size_t)i * 48 + k];
-    }
-    for (int k = 0; k < 6; ++k) b.chiralSlotOwner[(size_t)t * 6 + k] = chir.slotOwner[(size_t)i * 6 + k];
-    for (int k = 0; k < 4; ++k) {
-      b.tetrahedralVertices[(size_t)t * 4 + k] = chir.tetrahedralVertices[(size_t)i * 4 + k];
-    }
+    memcpy(b.chirality.data() + (size_t)t * 18, chir.chirality.data() + (size_t)i * 18, 18 * sizeof(float));
+    memcpy(b.chiralFrameAtoms.data() + (size_t)t * 48, chir.frameAtoms.data() + (size_t)i * 48, 48 * sizeof(int));
+    memcpy(b.chiralSlotOwner.data() + (size_t)t * 6, chir.slotOwner.data() + (size_t)i * 6, 6 * sizeof(int));
+    memcpy(b.tetrahedralVertices.data() + (size_t)t * 4, chir.tetrahedralVertices.data() + (size_t)i * 4, 4 * sizeof(int));
   }
 
   const vector<int> slots = atoms::buildAtom37Slots(a);
+  const bool hasIdxAnn = idxIt != a.ann.ints.end();
   for (size_t i = 0; i < nAtoms; ++i) {
     const int s = slots[i];
     if (s < 0) continue;
     const size_t ts = (size_t)a.tokenId[i] * 37 + s;
     b.atom37Mask[ts] = 1;
-    b.coords[ts * 3] = (float)a.coordToBeNoisedX[i];
-    b.coords[ts * 3 + 1] = (float)a.coordToBeNoisedY[i];
-    b.coords[ts * 3 + 2] = (float)a.coordToBeNoisedZ[i];
+    const float cx = (float)a.coordToBeNoisedX[i];
+    const float cy = (float)a.coordToBeNoisedY[i];
+    const float cz = (float)a.coordToBeNoisedZ[i];
+    b.coords[ts * 3] = cx;
+    b.coords[ts * 3 + 1] = cy;
+    b.coords[ts * 3 + 2] = cz;
+    b.coordsNm[ts * 3] = cx / 10.0f;
+    b.coordsNm[ts * 3 + 1] = cy / 10.0f;
+    b.coordsNm[ts * 3 + 2] = cz / 10.0f;
     const int z = a.site.atomicNumber[i];
     b.groundTruthElement[ts] = z;
-    b.element[ts] = cSeqNames[i] != "<M>" ? z : -1;
+    b.element[ts] = (cSeqPtr && (*cSeqPtr)[i] != "<M>") ? z : -1;
     b.charge[ts] = a.site.charge[i];
     if (cCrd) for (int k = 0; k < 3; ++k) b.condCoord[ts * 3 + k] = (float)(*cCrd)[i * 3 + k];
     if (cInt) for (int k = 0; k < 3; ++k) b.condInternalCoord[ts * 3 + k] = (float)(*cInt)[i * 3 + k];
-    b.conditionIndex[ts] = idxIt != a.ann.ints.end() ? (idxIt->second[i] ? 1 : 0) : 1;
+    b.conditionIndex[ts] = hasIdxAnn ? (idxIt->second[i] ? 1 : 0) : 1;
     b.coordGroup[ts] = cCrdGrp ? (*cCrdGrp)[i] : -1;
     b.hotspot[ts] = cHot && (*cHot)[i] ? 1 : 0;
     b.rasaBinned[ts] = cRas ? (*cRas)[i] : 0;
@@ -1605,7 +1786,6 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
       b.incidentBondTypeCounts[((size_t)a.tokenId[end] * 37 + s) * 10 + bond.type] += 1;
     }
   }
-  for (size_t i = 0; i < b.coords.size(); ++i) b.coordsNm[i] = b.coords[i] / 10.0f;
 
   atoms::TokenBondFeatures tb = atoms::computeTokenBondFeatures(a, pathLengthCutoff,
                                                                 isInference);
@@ -1615,6 +1795,7 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
   b.bondOrder.assign(tb.bondOrder.begin(), tb.bondOrder.end());
   b.tokenBondPathLength.assign(tb.pathLength.begin(), tb.pathLength.end());
 
+  // b.seqProb is already initialized to NaN by b.resize(); only overwrite present columns.
   for (int k = 0; k < 28; ++k) {
     const string key =
         string("condition_sequence-probability-") + tables::STANDARD_POLYMER_RESIDUES[k] +
@@ -1624,11 +1805,6 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
       const vector<double>& col = it->second;
       for (int t = 0; t < nTokens; ++t) {
         b.seqProb[(size_t)k * nTokens + t] = (float)col[tokStarts[t]];
-      }
-    } else {
-      const float qnan = std::nanf("");
-      for (int t = 0; t < nTokens; ++t) {
-        b.seqProb[(size_t)k * nTokens + t] = qnan;
       }
     }
   }
@@ -1824,10 +2000,11 @@ inline void writePairFeatures(Dir& outDir, const string& name, const Batch& b,
   for (int r0 = 0; r0 < n; r0 += rowsPerChunk) {
     const int rc = std::min(rowsPerChunk, n - r0);
     const size_t chunkFloats = (size_t)rc * rowStride;
-    if (r0 > 0) memset(chunk.data(), 0, chunkFloats * sizeof(float));
     for (int dr = 0; dr < rc; ++dr) {
+      float* rowDst = chunk.data() + (size_t)dr * rowStride;
+      if (r0 > 0) memset(rowDst, 0, rowStride * sizeof(float));
       fillPairRow(b, plan, r0 + dr, skipDists, caX.data(), caY.data(), caZ.data(), rowBins.data(),
-                  chunk.data() + (size_t)dr * rowStride);
+                  rowDst);
     }
     outDir.writeChunk(chunk.data(), chunkFloats);
   }
@@ -3463,8 +3640,13 @@ int run(int argc, char** argv) try {
   // the reference builds those features with `rng.randperm` after `sampleInitialNoise` has run.
   // Drawing it later would give the same permutation from a different point in the stream, and
   // writing the raw labels into `in/seq` differed from the exporter in 909 of 104052 values.
-  std::set<int> crdUniqSet(b.coordGroup.begin(), b.coordGroup.end());
-  crdUniqSet.erase(-1);
+  std::set<int> crdUniqSet;
+  int prevCrdGrp = -1;
+  for (int g : b.coordGroup) {
+    if (g == -1 || g == prevCrdGrp) continue;
+    prevCrdGrp = g;
+    crdUniqSet.insert(g);
+  }
   const vector<int> crdUniq(crdUniqSet.begin(), crdUniqSet.end());
   // One stream, consumed exactly as `sample_noise` then the step loop do: the backbone, its
   // per-molecule offsets, the latents, then a permutation at the top of every step.
