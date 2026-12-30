@@ -132,6 +132,7 @@ inline void moleculesOnSeparateChains(Context<B>& c, vector<Violation>& out) {
 template <class B>
 inline void standardAnnotationLevels(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
+  if (a.ann.ints.empty() && a.ann.strings.empty() && a.ann.floats.empty()) return;
   const vector<int>& residue = c.resStartsWithEnd();
   const vector<int>& token = c.tokStarts();
   struct LevelSpec { string name; bool isResidue; int seqProbCh; };
@@ -224,17 +225,29 @@ inline void standardAnnotationLevels(Context<B>& c, vector<Violation>& out) {
 template <class B>
 inline void globalTokenIdConsistent(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
-  const vector<int> starts = cif::residueSegments(a.site);
+  const size_t n = a.n();
+  if (n == 0) return;
+  // The other cached residue starts omit resName. Match cif::residueSegments
+  // here, walking its runs directly without allocating another starts vector.
+  const auto& ch = a.site.chainId;
+  const auto& rid = a.site.resId;
+  const auto& rn = a.site.resName;
+  const auto& ic = a.site.insCode;
+  const uint8_t* atz = a.atomize.data();
+  const int* tid = a.tokenId.data();
   long bad = 0;
   int next = 0;
-  for (size_t r = 0; r + 1 < starts.size(); ++r) {
-    const int s = starts[r], e = starts[r + 1];
-    if (a.atomize[s]) {
-      for (int i = s; i < e; ++i) bad += a.tokenId[i] != next++;
+  size_t s = 0;
+  while (s < n) {
+    size_t e = s + 1;
+    while (e < n && ch[e] == ch[s] && rid[e] == rid[s] && rn[e] == rn[s] && ic[e] == ic[s]) ++e;
+    if (atz[s]) {
+      for (size_t i = s; i < e; ++i) bad += tid[i] != next++;
     } else {
-      for (int i = s; i < e; ++i) bad += a.tokenId[i] != next;
+      for (size_t i = s; i < e; ++i) bad += tid[i] != next;
       ++next;
     }
+    s = e;
   }
   if (bad) {
     out.push_back({"global_token_id_inconsistent",
@@ -683,8 +696,6 @@ inline bool isClose(double a, double b, bool equalNan = false) {
 template <class B>
 inline void sequenceProbabilities(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
-  const vector<int>& starts = c.resStartsWithEnd();
-  const size_t R = starts.size() > 0 ? starts.size() - 1 : 0;
   static const std::array<string, 28> colNames = [] {
     std::array<string, 28> names;
     for (int ch = 0; ch < 28; ++ch) names[ch] = string("condition_sequence-probability-") + SEQ_PROB_TOKENS[ch] + "_1_residue";
@@ -692,12 +703,17 @@ inline void sequenceProbabilities(Context<B>& c, vector<Violation>& out) {
   }();
   std::array<const vector<double>*, 28> cols{};
   bool anyCol = false;
-  for (int ch = 0; ch < 28; ++ch) {
-    cols[ch] = floats1(a, colNames[ch]);
-    if (cols[ch]) anyCol = true;
+  if (!a.ann.floats.empty()) {
+    for (int ch = 0; ch < 28; ++ch) {
+      cols[ch] = floats1(a, colNames[ch]);
+      if (cols[ch]) anyCol = true;
+    }
   }
   auto sit = a.ann.strings.find("condition_sequence_1_residue");
   const vector<string>* cSeq = sit == a.ann.strings.end() ? nullptr : &sit->second;
+  if (!anyCol && !cSeq) return;
+  const vector<int>& starts = c.resStartsWithEnd();
+  const size_t R = starts.size() > 0 ? starts.size() - 1 : 0;
   vector<uint8_t> seqConditioned(R, 0);
   bool anySeq = false;
   if (cSeq) {
