@@ -414,10 +414,10 @@ template <class Site, class Dict, class HasH>
 void validateInferredPolymerBond(const Site& a, int i, int j, const vector<double>& degree, HasH hasH, Dict& dict) {
   for (const int idx : {i, j}) {
     const Groups& groups = dict.leaving(a.resName[idx]);
-    const int expected = defaultValence(a.element[idx]).value_or(0) + a.charge[idx];
+    const int64_t expected = (int64_t)defaultValence(a.element[idx]).value_or(0) + (int64_t)a.charge[idx];
     auto g = groups.find(a.atomName[idx]);
     const bool declared = g != groups.end() && !g->second.empty();
-    if (degree[idx] >= expected && !declared && !hasH(idx)) {
+    if (degree[idx] >= (double)expected && !declared && !hasH(idx)) {
       refuse("Cannot infer polymer bond at " + a.resName[idx] + "/" + a.atomName[idx] +
              ": no free valence or declared leaving group");
     }
@@ -690,9 +690,9 @@ struct LinkState {
   bool overvalent(int i, const vector<double>& degree) const {
     std::optional<int> expected = defaultValence(el(i));
     if (!expected) return false;
-    int e = *expected;
-    if (el(i) != "C") e += charge[i];
-    return degree[i] > e;
+    int64_t e = *expected;
+    if (el(i) != "C") e += (int64_t)charge[i];
+    return degree[i] > (double)e;
   }
   vector<BondRows::Row> interResidueBonds() const {
     vector<BondRows::Row> out;
@@ -1093,7 +1093,9 @@ struct LinkState {
         }
         displace = maybeFixOvervalentCarbon(i, degree, removed, impacted);
       } else if (element == "N" || element == "O") {
-        displaceHydrogens(i, (int)(liveDeg[(size_t)i] - *defaultValence(element) - charge[i]), removed);
+        const double excess = liveDeg[(size_t)i] - (double)*defaultValence(element) - (double)charge[i];
+        const int drop = excess >= (double)n ? n : (excess > 0.0 ? (int)excess : 0);
+        displaceHydrogens(i, drop, removed);
       }
       for (const int gone : displace) {
         for (const auto& [nb, t] : bonds.of(gone)) bonds.remove(gone, nb);
