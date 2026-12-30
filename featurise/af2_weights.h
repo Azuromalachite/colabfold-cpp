@@ -183,6 +183,7 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
   for (size_t i = 0; i < nLeaves; ++i) {
     const auto& L = leaves[i];
     (leafShape[i] ? presence[L.section].first : presence[L.section].second)++;
+    if (!leafShape[i]) continue;
     if (L.section == "structureModule") {
       const size_t ipaPos = L.path.rfind(kIpa);
       if (ipaPos != std::string_view::npos) ipa[L.path.substr(ipaPos + kIpa.size())] = L.tensor;
@@ -292,6 +293,11 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
         }
         if (rightTensor.empty()) throw std::runtime_error(std::string(L.path) + " has no right half in the bundle");
         const auto& half = checkedDims(sh, L.tensor);
+        const auto& rHalf = shapes.dims(std::string(rightTensor));
+        if (rHalf != half) {
+          throw std::runtime_error(std::string(L.tensor) + " and " + std::string(rightTensor) +
+                                   " have mismatched shapes for fused projection");
+        }
         if (half.back() < 0 || half.back() > LLONG_MAX / 2)
           throw std::runtime_error(std::string(L.tensor) + ": invalid half projection width");
         const size_t rank = half.size();
@@ -385,10 +391,10 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
       FastTensor t = makeIdentity(key, L.tensor, sh);
       if (t.shapeRank < 2)
         throw std::runtime_error(std::string(L.tensor) + " has rank " + std::to_string(t.shapeRank) + "; expected at least 2");
-      const long long width = arena[t.shapeOff + 1];
+      const long long rowStride = arena[parts[t.partOff].srcStrideOff];
       arena[t.shapeOff] = 21;
       parts[t.partOff].dimsOff = t.shapeOff;
-      parts[t.partOff].off = width;
+      parts[t.partOff].off = rowStride;
       out.push_back(std::move(t));
       continue;
     }
