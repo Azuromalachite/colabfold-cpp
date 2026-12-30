@@ -3,6 +3,7 @@
 #pragma once
 #include <charconv>
 #include <cctype>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -81,6 +82,8 @@ inline bool tryFastDecimal(bool neg, uint64_t mant, bool mantOk, bool expOk, int
     return true;
   }
   if (!expOk || decExp < -22 || decExp > 22) return false;
+  // Directed rounding can distinguish -round(x) from round(-x).
+  if (decExp != 0 && std::fegetround() != FE_TONEAREST) return false;
   static constexpr double kPow10[23] = {
       1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
       1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
@@ -95,7 +98,7 @@ inline bool tryFastDecimal(bool neg, uint64_t mant, bool mantOk, bool expOk, int
 // Fast exact formatter for common 1..4 decimal-place values (e.g. PDB/mmCIF coordinates):
 // for a in [minA, maxA] and d in 1..4, 10^-d >> ulp(maxA), so at most one d-decimal rounds to a.
 inline bool tryFormatFixedDec(char* out, size_t& pos, double a, double minA, double maxA) noexcept {
-  if (!(a >= minA && a <= maxA)) return false;
+  if (!(a >= minA && a <= maxA) || std::fegetround() != FE_TONEAREST) return false;
   static constexpr double kScales[4] = {10.0, 100.0, 1000.0, 10000.0};
   static constexpr uint64_t kIntScales[4] = {10ULL, 100ULL, 1000ULL, 10000ULL};
   for (int d = 0; d < 4; ++d) {

@@ -13,6 +13,7 @@
 // global numbers; the chain-level fields - AF3's names - are AF3's everywhere.
 #pragma once
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <utility>
@@ -410,6 +411,8 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
     if (d < b0) { b1 = b0; i1 = i0; b0 = d; i0 = b; }
     else if (d < b1) { b1 = d; i1 = b; }
   };
+  // Directed rounding can give a-b and b-a different magnitudes.
+  const bool symmetric = std::fegetround() == FE_TONEAREST;
   const size_t totalLigs = ligs.size();
   for (size_t gBeg = 0; gBeg < totalLigs;) {
     const int ga = asym[ligs[gBeg]], gr = res[ligs[gBeg]];
@@ -452,7 +455,7 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
     best1.assign(k, INFINITY);
     idx0.assign(k, 0);
     idx1.assign(k, 0);
-    if (liveCount == k) {
+    if (symmetric && liveCount == k) {
       for (size_t a = 0; a < k; ++a) {
         // Process self-cost (b == a) before b > a so ties against 1e8 match ascending-b stable_sort order.
         pushBest(1e8, a, best0[a], best1[a], idx0[a], idx1[a]);

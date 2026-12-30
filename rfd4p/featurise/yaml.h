@@ -11,6 +11,7 @@
 #include "../../featurise/json.h"
 #include <cctype>
 #include <cerrno>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -285,7 +286,7 @@ inline Json scalarView(std::string_view raw) {
         const int decExp = (eneg ? -exp : exp) - fracDigits;
         if (mantOk) {
           if (mant == 0u) return number(neg ? -0.0 : 0.0);
-          if (expOk && decExp >= -22 && decExp <= 22) {
+          if (expOk && decExp >= -22 && decExp <= 22 && std::fegetround() == FE_TONEAREST) {
             double v = (double)mant;
             if (decExp > 0) v *= kPow10[decExp];
             else if (decExp < 0) v /= kPow10[-decExp];
@@ -297,7 +298,8 @@ inline Json scalarView(std::string_view raw) {
     } else if (j == s.size()) {
       if (mantOk) {
         if (mant == 0u) return number(neg ? -0.0 : 0.0);
-        if (fracDigits <= 22) return number(neg ? -((double)mant / kPow10[fracDigits]) : ((double)mant / kPow10[fracDigits]));
+        if (fracDigits <= 22 && std::fegetround() == FE_TONEAREST)
+          return number(neg ? -((double)mant / kPow10[fracDigits]) : ((double)mant / kPow10[fracDigits]));
       }
       return number(detail::strtodView(s));
     }

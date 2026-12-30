@@ -1,6 +1,5 @@
 #include "run_flags.h"
 
-#include <cassert>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -143,9 +142,11 @@ int main(int argc, char** argv) {
                           "1e2", "1e-3", "1.5e-3", "3.141592653589793", "9007199254740991",
                           "1e22", "1e-22", "160", "0.01", "0.002", "42.5", "123456.789"}) {
       double got = -1.0;
-      assert(doubleFlag("--x", s, got, 0.0, true));
-      double ref = std::strtod(s, nullptr);
-      assert(bitsOf(got) == bitsOf(ref));
+      const double ref = std::strtod(s, nullptr);
+      if (!doubleFlag("--x", s, got, 0.0, true) || bitsOf(got) != bitsOf(ref)) {
+        std::fprintf(stderr, "doubleFlag parity failed for %s\n", s);
+        return 1;
+      }
     }
     std::printf("run_flags_parity_hash=%016llx\n", (unsigned long long)h);
   }

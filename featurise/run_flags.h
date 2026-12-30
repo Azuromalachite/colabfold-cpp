@@ -7,6 +7,7 @@
 // (colabfold-cuda #95, where af3.cu had these as statics).
 #pragma once
 #include <cerrno>
+#include <cfenv>
 #include <charconv>
 #include <climits>
 #include <cmath>
@@ -71,7 +72,7 @@ inline bool parseNonNegativeDouble(const char* arg, size_t len, double& value, d
   uint64_t mant = 0;
   bool anyDigit = false;
   bool clingerOk = true;
-  int fracDigits = 0;
+  size_t fracDigits = 0;
   constexpr uint64_t kMaxExactMant = (1ULL << 53) - 1ULL;  // 9007199254740991
   while (i < len) {
     const unsigned char c = static_cast<unsigned char>(arg[i]);
@@ -114,6 +115,7 @@ inline bool parseNonNegativeDouble(const char* arg, size_t len, double& value, d
       const unsigned char c = static_cast<unsigned char>(arg[i]);
       if (c < '0' || c > '9') break;
       if (eVal < 10000) eVal = eVal * 10 + static_cast<int>(c - '0');
+      else clingerOk = false;  // A truncated exponent could cancel the decimal scale.
       ++i;
     }
     exp10 = negExp ? -eVal : eVal;
@@ -122,12 +124,12 @@ inline bool parseNonNegativeDouble(const char* arg, size_t len, double& value, d
 
   double parsed = 0.0;
   bool usedFast = false;
-  if (clingerOk) {
+  if (clingerOk && fracDigits <= (size_t)INT_MAX / 2 && std::fegetround() == FE_TONEAREST) {
     if (mant == 0) {
       parsed = 0.0;
       usedFast = true;
     } else {
-      const int netExp = exp10 - fracDigits;
+      const int netExp = exp10 - static_cast<int>(fracDigits);
       // Exact powers of 10 in IEEE-754 double: 10^0 .. 10^22 (5^22 < 2^53).
       static constexpr double kPow10[23] = {
           1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,

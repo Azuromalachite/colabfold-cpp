@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <charconv>
 #include <climits>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -367,7 +368,7 @@ inline size_t formatUnsigned(uint64_t uv, char* dst) noexcept {
   return len;
 }
 
-inline void pushText(vector<string>& dst, double x) {
+inline void pushText(vector<string>& dst, double x, bool nearest = std::fegetround() == FE_TONEAREST) {
   if (std::isfinite(x)) {
     const double ax = std::fabs(x);
     if (ax < 1e15 && x == (double)(long long)x) {
@@ -387,7 +388,7 @@ inline void pushText(vector<string>& dst, double x) {
     }
     // Exact milli-decimal fast path (e.g. FixedPoint factor=10/100/1000 coordinates/B-factors).
     // In [0.001, 1e9), fixed <= scientific length and spacing 1e-3 is >> IEEE-754 ULP.
-    if (ax >= 0.001 && ax < 1e9) {
+    if (nearest && ax >= 0.001 && ax < 1e9) {
       const long long q = std::llround(x * 1000.0);
       if ((double)q / 1000.0 == x) {
         char buf[32];
@@ -482,6 +483,7 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
         dst.reserve(n);
         const double* mPtr = mask.num.data();
         const size_t mSize = mask.num.size();
+        const bool nearest = !values.strings && std::fegetround() == FE_TONEAREST;
         if (values.strings) {
           const size_t mLim = std::min(n, mSize);
           for (size_t i = 0; i < mLim; ++i) {
@@ -492,16 +494,16 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
           for (size_t i = mLim; i < n; ++i) dst.push_back(std::move(values.str[i]));
         } else if (!masked) {
           const double* vPtr = values.num.data();
-          for (size_t i = 0; i < n; ++i) bcif_detail::pushText(dst, vPtr[i]);
+          for (size_t i = 0; i < n; ++i) bcif_detail::pushText(dst, vPtr[i], nearest);
         } else {
           const double* vPtr = values.num.data();
           const size_t mLim = std::min(n, mSize);
           for (size_t i = 0; i < mLim; ++i) {
             if (mPtr[i] == 1) { dst.emplace_back("."); continue; }
             if (mPtr[i] == 2) { dst.emplace_back("?"); continue; }
-            bcif_detail::pushText(dst, vPtr[i]);
+            bcif_detail::pushText(dst, vPtr[i], nearest);
           }
-          for (size_t i = mLim; i < n; ++i) bcif_detail::pushText(dst, vPtr[i]);
+          for (size_t i = mLim; i < n; ++i) bcif_detail::pushText(dst, vPtr[i], nearest);
         }
       }
     }
