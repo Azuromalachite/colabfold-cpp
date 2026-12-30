@@ -50,14 +50,22 @@ inline void streamFenceAvx2() noexcept { _mm_sfence(); }
 
 // af3ContactClasses: CLASS_NUCLEIC 0, CLASS_LIGAND 1, CLASS_AMINO 2 + restype, CLASS_PROTEIN 22
 inline std::vector<int> af3ContactClasses(const Batch& b) {
-  std::vector<int> classes(b.tokens, 22);
+  if (b.tokens < 0)
+    throw std::runtime_error("af3ContactClasses: negative token count");
+  const size_t n = (size_t)b.tokens;
+  if (b.aatype.size() < n || b.isDna.size() < n || b.isRna.size() < n)
+    throw std::runtime_error("af3ContactClasses: token feature arrays shorter than tokens");
+  std::vector<int> classes(n, 22);
   for (int t = 0; t < b.tokens; ++t) {
     int restype = b.aatype[t];
     if (restype >= 22 || b.isDna[t] || b.isRna[t]) classes[t] = 0;   // (a modified base may be typed UNK)
     else if (restype < 20) classes[t] = 2 + restype;
   }
   for (auto& s : b.ligandSpans)
-    for (int at = 0; at < s.count; ++at) if (s.from + at < b.tokens) classes[s.from + at] = 1;
+    for (int at = 0; at < s.count; ++at) {
+      const int64_t pos = (int64_t)s.from + at;
+      if (pos >= 0 && pos < b.tokens) classes[(size_t)pos] = 1;
+    }
   return classes;
 }
 
@@ -111,6 +119,10 @@ inline const ProteinContext* appendEsmContext(std::vector<int>& ids, const Expan
   if (it == request.proteinContexts.end()) return nullptr;
   const auto& context = it->second;
   if (context.indices.size() != retained) throw std::runtime_error("proteinContext does not match protein rows");
+  for (int idx : context.indices) {
+    if (idx < 0 || (size_t)idx >= context.residues.size())
+      throw std::runtime_error("proteinContext index out of range");
+  }
   const auto& aa = aminoAcids();
   const auto& cl = chaiEsmLetters();
   ids.reserve(ids.size() + context.residues.size());
@@ -230,6 +242,7 @@ inline void addChiralCentres(Entries& e, const Batch& b) {
   constexpr double CHIRAL_ANGLE = 0.61547970867038737;    // Math.asin(1 / Math.sqrt(3)), as V8 computes it
   const float chiralAngleF = (float)CHIRAL_ANGLE;
   const size_t nChiral = b.chiralKeys.size() / 4;
+  const size_t nRefAtoms = b.refPos.size() / 3;
   std::vector<int> centers(nChiral * 4);
   std::vector<float> angles(nChiral);
   const int* ck = b.chiralKeys.data();
@@ -241,6 +254,10 @@ inline void addChiralCentres(Entries& e, const Batch& b) {
   for (size_t idx = 0; idx < nChiral; ++idx) {
     const size_t at = idx * 4;
     const int c = ck[at], i = ck[at + 1], j = ck[at + 2], k = ck[at + 3];
+    if (c < 0 || i < 0 || j < 0 || k < 0 ||
+        (size_t)c >= nRefAtoms || (size_t)i >= nRefAtoms ||
+        (size_t)j >= nRefAtoms || (size_t)k >= nRefAtoms)
+      throw std::runtime_error("addChiralCentres: chiral atom index out of range");
     const float* pc = rp + (size_t)c * 3;
     const float* pi = rp + (size_t)i * 3;
     const float* pj = rp + (size_t)j * 3;
