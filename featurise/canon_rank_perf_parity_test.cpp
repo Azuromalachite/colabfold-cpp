@@ -125,6 +125,55 @@ int main() {
   check(hCanon == 0x5f011e7f4b2251bbULL, "canon_rank bit-exact hash mismatch");
   check(hStd   == 0xb8f9b77ae59832dbULL, "standardisedSmiles bit-exact hash mismatch");
 
+  // 2b. Extended edge-case parity lock (empty, singleton, symmetric cages, fused polyaromatics,
+  //     cyclic peptide macrocycle, dendrimer, disconnected chiral salts, ringStereo, possibleStereoCentres).
+  {
+    auto mixI = [](uint64_t& h, const std::vector<int>& v) {
+      size_t n = v.size();
+      mixVal(h, n);
+      if (n) fnvMix(h, v.data(), n * sizeof(int));
+    };
+    auto mixC = [](uint64_t& h, const std::vector<char>& v) {
+      size_t n = v.size();
+      mixVal(h, n);
+      if (n) fnvMix(h, v.data(), n);
+    };
+    std::string d3 = "C";
+    for (int k = 0; k < 3; ++k) d3 = "C(" + d3 + ")(" + d3 + ")" + d3;
+    const std::vector<std::string> extra = {
+      "c1cc2ccc3ccc4ccc5ccc6ccc1c7c2c3c4c5c67",
+      "C1CC2C3CC(C1)C4CC(C2)C5CC(C3)C(C4)C5",
+      "c1ccc2c(c1)ccc3c2ccc4c3cccc4",
+      "c1cc2cccc3ccc4cccc1c4c23",
+      "c1ccccc1",
+      "C1=CC=C2C(=C1)C=CC3=CC4=CC=CC=C4C=C32",
+      "C[C@H]1CC[C@@H](C)CC1.C[C@H]1CC[C@H](C)CC1.C[C@@H]1CC[C@H](C)CC1",
+      "CC(=O)[O-].CC(=O)[O-].CC(=O)[O-].[Al+3]",
+      "CC[C@H]1C(=O)N(C)[C@@H](CC(C)C)C(=O)N(C)[C@@H](CC(C)C)C(=O)N[C@H](C)C(=O)N[C@@H](C)C(=O)N(C)[C@@H](CC(C)C)C(=O)N[C@@H](C(C)C)C(=O)N(C)[C@@H](CC(C)C)C(=O)N(C)CC(=O)N(C)[C@@H](C(C)C)C(=O)N1",
+      "O=C(O)[C@@H]1CCCN1C(=O)[C@@H](Cc2ccccc2)NC(=O)[C@@H](Cc3ccc(O)cc3)NC(=O)[C@@H](CC(C)C)NC(=O)[C@@H](CCC(=O)O)NC(=O)[C@@H](CCCCN)NC(=O)[C@@H](CO)NC(=O)[C@H](C)N",
+      d3,
+      "C12C3C4C5C1C6C2C7C3C8C4C9C5C6C7C89",
+      "C/C=C/C=C\\C/C=C/C=C\\C/C=C/C=C\\C/C=C/C=C\\C",
+      "[Na+]",
+    };
+    uint64_t hExtra = 14695981039346656037ULL;
+    lf::chem::Graph empty;
+    auto ve = lf::chem::canon::rdkitViewOfGraph(empty);
+    mixI(hExtra, lf::chem::canon::rankMolAtoms(ve));
+    mixI(hExtra, lf::chem::rdkitBondOrders(empty));
+    mixC(hExtra, lf::chem::canon::possibleStereoCentres(empty));
+    for (const auto& s : extra) {
+      auto g = lf::chem::parseSmiles(s, true);
+      auto v = lf::chem::canon::rdkitViewOfGraph(g);
+      mixI(hExtra, lf::chem::canon::rankMolAtoms(v));
+      mixI(hExtra, lf::chem::canon::assignAtomCIPRanks(v.m));
+      mixI(hExtra, lf::chem::rdkitBondOrders(g));
+      mixC(hExtra, lf::chem::canon::possibleStereoCentres(g));
+      for (const auto& rs : v.m.ringStereo) mixI(hExtra, rs);
+    }
+    check(hExtra == 0xddb8d20d7ece876cULL, "extended edge-case parity hash mismatch");
+  }
+
   // 3. Performance smoke check (100 iterations over the corpus)
   auto t0 = Clock::now();
   size_t totalRanked = 0;
