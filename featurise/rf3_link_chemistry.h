@@ -866,7 +866,8 @@ inline void validate(const Graph& g, const std::vector<int>& impacted) {
     const int q = g.charge[(size_t)a];
     if (rdkitValidValenceView(el, q, deg)) continue;
     bool completes = false;
-    for (int h = 1; h <= 4 && !completes; ++h) completes = rdkitValidValenceView(el, q, deg + h);
+    for (int h = 1; h <= 4 && !completes && deg <= 12 - h; ++h)
+      completes = rdkitValidValenceView(el, q, deg + h);
     if (completes) continue;
     throw std::runtime_error("rosettafold3 refuses this bond, as atomworks does: unresolved link valence at " + g.where(a)
                              + " (element=" + std::string(el) + ", charge=" + std::to_string(q)
