@@ -160,9 +160,10 @@ inline std::vector<int> cyclicPeriods(const std::vector<int>& chainOfToken, cons
 template <class Batch>
 inline void joinRingEnds(Batch& b, const std::vector<int>& chainOfToken, const std::vector<std::string>& kinds,
                          const std::vector<char>& cyclic) {
+  if (b.tokens <= 0) return;
   const size_t n = static_cast<size_t>(b.tokens);
   const size_t nChains = cyclic.size() < kinds.size() ? cyclic.size() : kinds.size();
-  if (nChains == 0 || n == 0) return;
+  if (nChains == 0) return;
 
   constexpr size_t kStackChains = 64;
   int stackMap[kStackChains];
@@ -183,6 +184,7 @@ inline void joinRingEnds(Batch& b, const std::vector<int>& chainOfToken, const s
     }
   }
   if (nActive == 0) return;
+  if (chainOfToken.size() < n) throw std::out_of_range("joinRingEnds: chainOfToken shorter than batch tokens");
 
   const size_t denseU = b.dense > 0 ? static_cast<size_t>(b.dense) : static_cast<size_t>(0);
   const size_t maxSize = (std::numeric_limits<size_t>::max)();
@@ -192,7 +194,7 @@ inline void joinRingEnds(Batch& b, const std::vector<int>& chainOfToken, const s
   const bool matMulOk = (n <= maxSize / n) &&
                         (b.bondMatrix.empty() || b.bondMatrix.size() >= n * n) &&
                         (b.bondOrderMatrix.empty() || b.bondOrderMatrix.size() >= n * n);
-  const bool fastOk = (b.residueIndex.size() >= n) && denseMulOk && matMulOk;
+  const bool fastOk = (chainOfToken.size() >= n) && (b.residueIndex.size() >= n) && denseMulOk && matMulOk;
 
   if (!fastOk) {
     // Exact per-chain fallback preserves std::out_of_range timing and partial-mutation semantics on malformed batches.
@@ -200,7 +202,7 @@ inline void joinRingEnds(Batch& b, const std::vector<int>& chainOfToken, const s
       if (chainToActive[c] < 0) continue;
       int first = 0, last = 0;
       bool any = false;
-      for (size_t t = 0; t < n; ++t) if (chainOfToken[t] == static_cast<int>(c)) {
+      for (size_t t = 0; t < n; ++t) if (chainOfToken.at(t) == static_cast<int>(c)) {
         const int r = b.residueIndex.at(t);
         first = any ? (std::min)(first, r) : r;
         last = any ? (std::max)(last, r) : r;
@@ -209,7 +211,7 @@ inline void joinRingEnds(Batch& b, const std::vector<int>& chainOfToken, const s
       if (!any || first == last) continue;
       auto holder = [&](int r, char name) {
         int at = -1;
-        for (size_t t = 0; t < n; ++t) if (chainOfToken[t] == static_cast<int>(c) && b.residueIndex[t] == r)
+        for (size_t t = 0; t < n; ++t) if (chainOfToken.at(t) == static_cast<int>(c) && b.residueIndex[t] == r)
           for (int k = 0; k < b.dense; ++k) {
             const int* s = &b.displayAtomNameChars.at((t * static_cast<size_t>(b.dense) + static_cast<size_t>(k)) * 4 + 3) - 3;
             if (s[0] != name - 32 || s[1] || s[2] || s[3]) continue;
