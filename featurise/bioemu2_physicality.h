@@ -120,8 +120,8 @@ struct Protein {
   std::vector<int> idx, res, chain, resOf, position;
   std::vector<std::string> names, labels, elements;
   std::vector<Pair> spans, bonds, declared;
-  std::vector<uint8_t> isLigand, hasBackbone;
-  std::vector<int8_t> stdIdx;
+  std::vector<uint8_t> isLigand, hasBackbone, atomIsLigand;
+  std::vector<int8_t> stdIdx, atomStdIdx;
 
   explicit Protein(const Json& data) {
     auto requireArray = [&](const char* key) -> const std::vector<Json>& {
@@ -206,11 +206,20 @@ struct Protein {
     isLigand.assign(spans.size(), 0);
     hasBackbone.assign(spans.size(), 0);
     stdIdx.assign(spans.size(), -1);
+    atomIsLigand.assign(n, 0);
+    atomStdIdx.assign(n, -1);
     for (size_t k = 0; k < spans.size(); ++k) {
-      const std::string& lbl = labels[spans[k].first];
-      stdIdx[k] = (int8_t)standardIndex(lbl);
-      isLigand[k] = isLigandName(lbl) ? 1 : 0;
-      hasBackbone[k] = (stdIdx[k] >= 0 || bbMask[k] == 7) ? 1 : 0;
+      const auto [lo, hi] = spans[k];
+      const std::string& lbl = labels[lo];
+      const int8_t si = (int8_t)standardIndex(lbl);
+      const uint8_t lig = isLigandName(lbl) ? 1 : 0;
+      stdIdx[k] = si;
+      isLigand[k] = lig;
+      hasBackbone[k] = (si >= 0 || bbMask[k] == 7) ? 1 : 0;
+      for (int a = lo; a < hi; ++a) {
+        if (labels[a] == lbl) { atomStdIdx[a] = si; atomIsLigand[a] = lig; }
+        else { atomStdIdx[a] = (int8_t)standardIndex(labels[a]); atomIsLigand[a] = isLigandName(labels[a]) ? 1 : 0; }
+      }
     }
   }
 };
@@ -290,14 +299,14 @@ inline Stats topology(const Protein& p) {
     } else previous.erase(c);
   }
   for (auto [a, b] : p.declared)
-    if (p.stdIdx[p.resOf[a]] >= 0 && p.stdIdx[p.resOf[b]] >= 0)
+    if (p.atomStdIdx[a] >= 0 && p.atomStdIdx[b] >= 0)
       expected.push_back(makeEdge(p.resOf[a], p.names[a], p.resOf[b], p.names[b]));
   std::sort(expected.begin(), expected.end());
   expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
   for (auto [a, b] : p.bonds) {
     const int ra = p.resOf[a], rb = p.resOf[b];
     EdgeKey edge = makeEdge(ra, p.names[a], rb, p.names[b]);
-    if ((p.stdIdx[ra] >= 0 && p.stdIdx[rb] >= 0 && !p.isLigand[ra] && !p.isLigand[rb]) ||
+    if ((p.atomStdIdx[a] >= 0 && p.atomStdIdx[b] >= 0 && !p.atomIsLigand[a] && !p.atomIsLigand[b]) ||
         std::binary_search(expected.begin(), expected.end(), edge))
       current.push_back(edge);
   }
@@ -420,8 +429,8 @@ inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
   std::vector<uint8_t> protein(n), eligible(n), cys(n);
   std::vector<int> inferred(n, 0), neighbors(n, 0), partners(n, 0), cysAtoms;
   for (int a = 0; a < n; ++a) {
-    const int r = p.resOf[a], si = p.stdIdx[r];
-    protein[a] = !p.isLigand[r];
+    const int si = p.atomStdIdx[a];
+    protein[a] = !p.atomIsLigand[a];
     eligible[a] = protein[a] && !isBackboneAtom(p.names[a]) && p.names[a] != "OXT" &&
                   (si < 0 || refs[si].hasAtom(p.names[a]));
     cys[a] = (p.labels[a] == "CYS" && p.names[a] == "SG" && p.elements[a] == "S") ? 1 : 0;
