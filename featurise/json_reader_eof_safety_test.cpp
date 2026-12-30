@@ -54,5 +54,21 @@ int main() {
     require(rOk.readNumber() == -42.5, "valid negative number");
   }
   std::printf("PASS JsonReader::readNumber EOF guard\n");
+
+  // 2. JsonReader::readString() at EOF (null-pointer offset UB) and non-quoted text
+  {
+    lf::JsonReader rEmpty(std::string_view{});
+    expectThrows([&] { (void)rEmpty.readString(); }, "readString() on empty view must throw without null-offset UB");
+
+    lf::JsonReader rNoQuote("xhello\"");
+    expectThrows([&] { (void)rNoQuote.readString(); }, "readString() on non-quoted text must throw");
+
+    // Control: valid strings (empty, plain, escaped) still parse cleanly.
+    lf::JsonReader rOk("\"hello\\nworld\"");
+    require(rOk.readString() == "hello\nworld", "valid escaped JSON string");
+    lf::JsonReader rEmptyStr("\"\"");
+    require(rEmptyStr.readString().empty(), "empty JSON string");
+  }
+  std::printf("PASS JsonReader::readString EOF & opening-quote guard\n");
   return 0;
 }

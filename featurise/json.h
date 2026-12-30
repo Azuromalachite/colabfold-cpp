@@ -560,9 +560,10 @@ class JsonReader {
     fail("Unterminated string in JSON");
   }
   std::string string() {
-    ++i;
     const char* d = t.data();
     const size_t n = t.size();
+    if (i >= n || d[i] != '"') fail("Expected '\"' at start of JSON string");
+    ++i;
     const size_t first = i;
     i = scanPlainString(d, i, n);
     if (i < n && d[i] == '"') {
