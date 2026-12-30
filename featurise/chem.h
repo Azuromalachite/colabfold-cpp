@@ -4506,6 +4506,7 @@ inline Component rdkitAromatic(Component c) {
     atom.element = a.element; atom.charge = (int)a.charge; atom.hasHydrogens = true;
     g.atoms.push_back(atom);
   }
+  if (c.graph.bonds.empty()) return c;
   for (auto& [x, y, order] : c.graph.bonds) {
     const bool hx = !index.count(x), hy = !index.count(y);      // (hydrogens)
     if (!hx && !hy) {
@@ -4517,7 +4518,31 @@ inline Component rdkitAromatic(Component c) {
     } else if (!hx || !hy) ++g.atoms[index[hx ? y : x]].hydrogens;
   }
   const std::vector<int> orders = rdkitBondOrders(g);
-  for (size_t k = 0; k < c.bonds.size(); ++k) c.bonds[k].order = orders[k];
+  if (orders.size() != g.bonds.size()) return c;
+  bool aligned = (orders.size() == c.bonds.size());
+  if (aligned) {
+    for (size_t k = 0; k < c.bonds.size(); ++k) {
+      const int u = std::min(c.bonds[k].from, c.bonds[k].to);
+      const int v = std::max(c.bonds[k].from, c.bonds[k].to);
+      const int gu = std::min(g.bonds[k].from, g.bonds[k].to);
+      const int gv = std::max(g.bonds[k].from, g.bonds[k].to);
+      if (u != gu || v != gv) { aligned = false; break; }
+    }
+  }
+  if (aligned) {
+    for (size_t k = 0; k < c.bonds.size(); ++k) c.bonds[k].order = orders[k];
+  } else {
+    std::map<std::pair<int, int>, int> byPair;
+    for (size_t k = 0; k < g.bonds.size(); ++k) {
+      const int u = std::min(g.bonds[k].from, g.bonds[k].to);
+      const int v = std::max(g.bonds[k].from, g.bonds[k].to);
+      byPair[{u, v}] = orders[k];
+    }
+    for (auto& b : c.bonds) {
+      const auto it = byPair.find({std::min(b.from, b.to), std::max(b.from, b.to)});
+      if (it != byPair.end()) b.order = it->second;
+    }
+  }
   return c;
 }
 
