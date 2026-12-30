@@ -119,7 +119,7 @@ inline bool finiteNumber(const std::string& v) {      // Number.isFinite(Number(
   if (v.empty() || v == "?" || v == ".") return false;
   char* end = nullptr;
   double d = std::strtod(v.c_str(), &end);
-  return end && *end == '\0' && std::isfinite(d);
+  return end != v.c_str() && end == v.c_str() + v.size() && std::isfinite(d);
 }
 
 inline Template ccdTemplate(const std::string& text, const std::string& code, bool removeLeaving = false) {
@@ -175,7 +175,15 @@ inline Template ccdTemplate(const std::string& text, const std::string& code, bo
     const std::string& ts = colAt(row, cSym);
     t.element.push_back(atomicNumber(ts.empty() ? "X" : ts));
     const std::string& q = colAt(row, cCharge);
-    t.charge.push_back(q.empty() || q == "?" || q == "." ? 0.0 : std::strtod(q.c_str(), nullptr));
+    if (q.empty() || q == "?" || q == ".") {
+      t.charge.push_back(0.0);
+    } else {
+      if (!finiteNumber(q)) throw std::runtime_error(code + ": atom " + name + " has invalid charge " + q);
+      const double chg = std::strtod(q.c_str(), nullptr);
+      if (!std::isfinite(chg) || std::fabs(chg) > (double)FLT_MAX)
+        throw std::runtime_error(code + ": atom " + name + " has out-of-range charge " + q);
+      t.charge.push_back(chg);
+    }
     std::array<double, 3> p{};
     // One retained heavy atom has no internal geometry: centering gives zero
     // even when its authored CCD omits both ideal and model coordinates.
@@ -1771,6 +1779,14 @@ inline std::vector<Contact> parseContacts(const Json& raw) {
   return out;
 }
 
+inline int paddedAtomCount(int64_t nAtoms) {
+  if (nAtoms < 0 || nAtoms > (int64_t)INT32_MAX - (int64_t)(WINDOW - 1))
+    throw std::runtime_error("BioEmu2: padded atom count overflows int32");
+  const int64_t nPad = ((nAtoms + (int64_t)(WINDOW - 1)) / (int64_t)WINDOW) * (int64_t)WINDOW;
+  if (nPad > (int64_t)INT32_MAX) throw std::runtime_error("BioEmu2: padded atom count overflows int32");
+  return (int)nPad;
+}
+
 // featuriseBioemu2. `smiles` is a SMILES chain's template, by chain id.
 inline Features featurise(const Job& job, const CcdReader& ccd, const std::string& mode, const std::vector<Contact>* contacts,
                           const std::map<std::string, Template>& smiles, int maxMsa = MAX_SEQS) {
@@ -2013,9 +2029,11 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
   }
 
   // Pass 2: single-allocation population of F and padded atom arrays.
+  if (totalAtoms > (size_t)INT32_MAX)
+    throw std::runtime_error("BioEmu2: padded atom count overflows int32");
+  const int nPad = paddedAtomCount((int64_t)totalAtoms);
   const int nAtoms = (int)totalAtoms;
   const int nTokens = (int)totalTokens;
-  const int nPad = (nAtoms + WINDOW - 1) / WINDOW * WINDOW;
   F.labels.reserve(totalAtoms);
   F.element.reserve(totalAtoms);
   F.names.reserve(totalAtoms);
