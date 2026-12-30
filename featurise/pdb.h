@@ -18,8 +18,55 @@
 
 namespace lf {
 
-inline std::string padStart(const std::string& s, size_t n) { return s.size() >= n ? s : std::string(n - s.size(), ' ') + s; }
-inline std::string padEnd(const std::string& s, size_t n) { return s.size() >= n ? s : s + std::string(n - s.size(), ' '); }
+inline std::string padStart(const std::string& s, size_t n) {
+  if (s.size() >= n) return s;
+  std::string out;
+  out.reserve(n);
+  out.append(n - s.size(), ' ');
+  out.append(s);
+  return out;
+}
+inline std::string padEnd(const std::string& s, size_t n) {
+  if (s.size() >= n) return s;
+  std::string out;
+  out.reserve(n);
+  out.append(s);
+  out.append(n - s.size(), ' ');
+  return out;
+}
+namespace pdb_detail {
+inline constexpr char kDig2[201] =
+    "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+    "5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+// Fast exact decimal integer formatter into a caller buffer (returns pointer past last digit).
+inline char* writeUintDigits(char* dst, uint32_t v) noexcept {
+  char tmp[12];
+  char* q = tmp + sizeof tmp;
+  while (v >= 100u) {
+    const uint32_t rem = (v % 100u) * 2u;
+    v /= 100u;
+    q -= 2;
+    q[0] = kDig2[rem];
+    q[1] = kDig2[rem + 1];
+  }
+  if (v >= 10u) {
+    const uint32_t rem = v * 2u;
+    q -= 2;
+    q[0] = kDig2[rem];
+    q[1] = kDig2[rem + 1];
+  } else {
+    *--q = (char)('0' + v);
+  }
+  const size_t len = (size_t)((tmp + sizeof tmp) - q);
+  std::memcpy(dst, q, len);
+  return dst + len;
+}
+
+inline bool isAsciiSpace(char c) noexcept {
+  return c == ' ' || (unsigned)(c - '\t') < 5u;
+}
+}  // namespace pdb_detail
 // Number.prototype.toFixed: the double's EXACT decimal value rounded at `digits`, a tie going up (away from zero in
 // magnitude, which is what "the larger n" means for the absolute value) - printf rounds a tie to even
 inline void appendFixed(std::string& out, double v, int digits) {
@@ -31,25 +78,41 @@ inline void appendFixed(std::string& out, double v, int digits) {
     static constexpr uint64_t POW10[7] = {1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL, 1000000ULL};
     const double scaled = av * (double)POW10[digits];
     if (scaled < 1e10) {
-    const double floored = std::floor(scaled);
-    const double frac = scaled - floored;
-    // Fast path whenever `scaled` is safely away from a half-way tie (1 ULP <= 1.9e-6 << 1e-4).
-    if (frac == 0.0 || std::fabs(frac - 0.5) > 1e-4) {
-      const uint64_t rounded = (uint64_t)(floored + (frac >= 0.5 ? 1.0 : 0.0));
-      if (negative) out.push_back('-');
-      char ibuf[32];
-      const uint64_t ip = rounded / POW10[digits];
-      auto [ptr, ec] = std::to_chars(ibuf, ibuf + sizeof ibuf, ip);
-      out.append(ibuf, (size_t)(ptr - ibuf));
-      if (digits > 0) {
-        out.push_back('.');
-        uint64_t fp = rounded % POW10[digits];
-        char fbuf[8];
-        for (int k = digits - 1; k >= 0; --k) { fbuf[k] = (char)('0' + (fp % 10)); fp /= 10; }
-        out.append(fbuf, (size_t)digits);
+      const uint64_t flooredI = (uint64_t)scaled;
+      const double frac = scaled - (double)flooredI;
+      // Fast path whenever `scaled` is safely away from a half-way tie (1 ULP <= 1.9e-6 << 1e-4).
+      if (frac == 0.0 || std::fabs(frac - 0.5) > 1e-4) {
+        const uint64_t rounded = flooredI + (frac >= 0.5 ? 1ULL : 0ULL);
+        char buf[40];
+        char* p = buf;
+        if (negative) *p++ = '-';
+        const uint64_t ip = rounded / POW10[digits];
+        if (ip <= 0xFFFFFFFFULL) {
+          p = pdb_detail::writeUintDigits(p, (uint32_t)ip);
+        } else {
+          auto [ptr, ec] = std::to_chars(p, buf + sizeof buf, ip);
+          (void)ec;
+          p = ptr;
+        }
+        if (digits > 0) {
+          *p++ = '.';
+          uint32_t fp = (uint32_t)(rounded % POW10[digits]);
+          char* q = p + digits;
+          int rem = digits;
+          while (rem >= 2) {
+            const uint32_t r2 = (fp % 100u) * 2u;
+            fp /= 100u;
+            q -= 2;
+            q[0] = pdb_detail::kDig2[r2];
+            q[1] = pdb_detail::kDig2[r2 + 1];
+            rem -= 2;
+          }
+          if (rem) p[0] = (char)('0' + fp);
+          p += digits;
+        }
+        out.append(buf, (size_t)(p - buf));
+        return;
       }
-      return;
-    }
     }
   }
   const int prec = std::max(80, digits + 1);
@@ -80,8 +143,20 @@ inline std::string toFixed(double v, int digits) {
 // shared/af3/structure/pdb.js linkLine: the LINK record joining two atom records (or their heads) - name 13-16,
 // residue name 18-20, chain 22, residue number 23-26, the second end from column 43
 inline std::string linkLine(const std::string& a, const std::string& b) {
-  auto end = [](const std::string& r) { return r.substr(12, 4) + " " + r.substr(17, 3) + " " + r.substr(21, 6); };
-  return "LINK        " + end(a) + std::string(15, ' ') + end(b);
+  auto appendEnd = [](std::string& out, const std::string& r) {
+    out.append(r, 12, 4);
+    out.push_back(' ');
+    out.append(r, 17, 3);
+    out.push_back(' ');
+    out.append(r, 21, 6);
+  };
+  std::string out;
+  out.reserve(57);
+  out.append("LINK        ", 12);
+  appendEnd(out, a);
+  out.append(15, ' ');
+  appendEnd(out, b);
+  return out;
 }
 
 // shared/af3/structure/pdb.js pdbLinkRecords: LINK records for declared bonds over a PDB's own atom records, each end
@@ -91,16 +166,58 @@ inline std::vector<std::string> pdbLinkRecords(const std::vector<std::string>& r
                                                const std::vector<std::pair<LinkEnd, LinkEnd>>& bonds) {
   std::vector<std::string> lines;
   if (bonds.empty()) return lines;
-  std::map<std::string, std::string> byAtom;
-  for (auto& r : records) {
+  auto parseIntField = [](const std::string& r) -> int {
+    const size_t avail = r.size() > 22 ? std::min<size_t>(5, r.size() - 22) : 0;
+    const char* p = r.data() + (r.size() > 22 ? 22 : r.size());
+    const char* e = p + avail;
+    while (p < e && pdb_detail::isAsciiSpace(*p)) ++p;
+    int val = 0;
+    auto res = std::from_chars(p, e, val);
+    if (res.ec == std::errc{}) return val;
+    return std::stoi(r.substr(22, 5));
+  };
+  std::unordered_map<std::string, size_t> byAtom;
+  byAtom.reserve(records.size() + 4);
+  for (size_t idx = 0; idx < records.size(); ++idx) {
+    const auto& r = records[idx];
     if (r.rfind("ATOM", 0) != 0 && r.rfind("HETATM", 0) != 0) continue;
-    std::string key = r.substr(21, 1) + ":" + std::to_string(std::stoi(r.substr(22, 5))) + ":" + trimWs(r.substr(12, 4));
-    byAtom.emplace(key, r);
+    std::string key;
+    key.reserve(16);
+    if (r.size() > 21) key.push_back(r[21]);
+    else key.append(r.substr(21, 1));
+    key.push_back(':');
+    char rbuf[16];
+    const int resNum = parseIntField(r);
+    auto [rp, rec] = std::to_chars(rbuf, rbuf + sizeof rbuf, resNum);
+    (void)rec;
+    key.append(rbuf, (size_t)(rp - rbuf));
+    key.push_back(':');
+    size_t na = 12, nz = std::min<size_t>(16, r.size());
+    while (na < nz && pdb_detail::isAsciiSpace(r[na])) ++na;
+    while (nz > na && pdb_detail::isAsciiSpace(r[nz - 1])) --nz;
+    key.append(r.data() + na, nz - na);
+    byAtom.emplace(std::move(key), idx);
   }
+  lines.reserve(bonds.size());
+  std::string keyA, keyC;
+  auto fillKey = [](std::string& key, const LinkEnd& e) {
+    key.clear();
+    key.append(e.chain);
+    key.push_back(':');
+    char rbuf[16];
+    auto [rp, rec] = std::to_chars(rbuf, rbuf + sizeof rbuf, e.residue);
+    (void)rec;
+    key.append(rbuf, (size_t)(rp - rbuf));
+    key.push_back(':');
+    key.append(e.atom);
+  };
   for (auto& [from, to] : bonds) {
-    auto a = byAtom.find(from.chain + ":" + std::to_string(from.residue) + ":" + from.atom);
-    auto c = byAtom.find(to.chain + ":" + std::to_string(to.residue) + ":" + to.atom);
-    if (a != byAtom.end() && c != byAtom.end()) lines.push_back(linkLine(a->second, c->second));
+    fillKey(keyA, from);
+    auto a = byAtom.find(keyA);
+    if (a == byAtom.end()) continue;
+    fillKey(keyC, to);
+    auto c = byAtom.find(keyC);
+    if (c != byAtom.end()) lines.push_back(linkLine(records[a->second], records[c->second]));
   }
   return lines;
 }
@@ -123,27 +240,47 @@ inline char* writeFixedPadded8Fast(char* dst, double v) noexcept {
   const double av = std::fabs(v);
   if (av < 1e7) {
     const double scaled = av * 1000.0;
-    const double floored = std::floor(scaled);
-    const double frac = scaled - floored;
+    const uint64_t flooredI = (uint64_t)scaled;
+    const double frac = scaled - (double)flooredI;
     if (frac == 0.0 || std::fabs(frac - 0.5) > 1e-4) {
-      const uint64_t rounded = (uint64_t)(floored + (frac >= 0.5 ? 1.0 : 0.0));
-      char buf[32];
-      char* p = buf;
+      const uint64_t rounded = flooredI + (frac >= 0.5 ? 1ULL : 0ULL);
+      uint32_t ip = (uint32_t)(rounded / 1000ULL);
+      const uint32_t fp = (uint32_t)(rounded % 1000ULL);
+      const uint32_t hi = fp / 100u;
+      const uint32_t lo2 = (fp % 100u) * 2u;
+      if (ip < 10000u && (!negative || ip < 1000u)) {
+        char* p = dst + 4;
+        while (ip >= 100u) {
+          const uint32_t rem = (ip % 100u) * 2u;
+          ip /= 100u;
+          p -= 2;
+          p[0] = kDig2[rem];
+          p[1] = kDig2[rem + 1];
+        }
+        if (ip >= 10u) {
+          const uint32_t rem = ip * 2u;
+          p -= 2;
+          p[0] = kDig2[rem];
+          p[1] = kDig2[rem + 1];
+        } else {
+          *--p = (char)('0' + ip);
+        }
+        if (negative) *--p = '-';
+        while (p > dst) *--p = ' ';
+        dst[4] = '.';
+        dst[5] = (char)('0' + hi);
+        dst[6] = kDig2[lo2];
+        dst[7] = kDig2[lo2 + 1];
+        return dst + 8;
+      }
+      char* p = dst;
       if (negative) *p++ = '-';
-      const uint64_t ip = rounded / 1000ULL;
-      auto [ptr, ec] = std::to_chars(p, buf + sizeof buf, ip);
-      (void)ec;
-      p = ptr;
-      *p++ = '.';
-      uint64_t fp = rounded % 1000ULL;
-      p[2] = (char)('0' + (fp % 10)); fp /= 10;
-      p[1] = (char)('0' + (fp % 10)); fp /= 10;
-      p[0] = (char)('0' + (fp % 10));
-      p += 3;
-      const size_t len = (size_t)(p - buf);
-      if (len < 8) { std::memset(dst, ' ', 8 - len); dst += 8 - len; }
-      std::memcpy(dst, buf, len);
-      return dst + len;
+      p = writeUintDigits(p, ip);
+      p[0] = '.';
+      p[1] = (char)('0' + hi);
+      p[2] = kDig2[lo2];
+      p[3] = kDig2[lo2 + 1];
+      return p + 4;
     }
   }
   return nullptr;
@@ -161,50 +298,51 @@ inline void appendFixedPadded8(std::string& dst, double v) {
   dst.append(numBuf);
 }
 
-// Fast exact decimal integer formatter into a caller buffer (returns pointer past last digit).
-inline char* writeUintDigits(char* dst, uint32_t v) noexcept {
-  static constexpr char DIG2[201] =
-      "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
-      "5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-  char tmp[12];
-  char* q = tmp + sizeof tmp;
+inline char* writeUintPadded5(char* dst, uint32_t v) noexcept {
+  char* p = dst + 5;
   while (v >= 100u) {
     const uint32_t rem = (v % 100u) * 2u;
     v /= 100u;
-    q -= 2;
-    q[0] = DIG2[rem];
-    q[1] = DIG2[rem + 1];
+    p -= 2;
+    p[0] = kDig2[rem];
+    p[1] = kDig2[rem + 1];
   }
   if (v >= 10u) {
     const uint32_t rem = v * 2u;
-    q -= 2;
-    q[0] = DIG2[rem];
-    q[1] = DIG2[rem + 1];
+    p -= 2;
+    p[0] = kDig2[rem];
+    p[1] = kDig2[rem + 1];
   } else {
-    *--q = (char)('0' + v);
+    *--p = (char)('0' + v);
   }
-  const size_t len = (size_t)((tmp + sizeof tmp) - q);
-  std::memcpy(dst, q, len);
-  return dst + len;
-}
-
-inline char* writeUintPadded5(char* dst, uint32_t v) noexcept {
-  char tmp[12];
-  char* end = writeUintDigits(tmp, v);
-  const size_t len = (size_t)(end - tmp);
-  if (len < 5) { std::memset(dst, ' ', 5 - len); dst += 5 - len; }
-  std::memcpy(dst, tmp, len);
-  return dst + len;
+  while (p > dst) *--p = ' ';
+  return dst + 5;
 }
 
 // Fast exact formatting of integer template slot < 2^24 (where (float)slot is exact): "<spaces><slot>.000".
 inline char* writeExactIntPadded8(char* dst, uint32_t v) noexcept {
-  char tmp[12];
-  char* end = writeUintDigits(tmp, v);
-  const size_t ilen = (size_t)(end - tmp);
-  if (ilen < 4) { std::memset(dst, ' ', 4 - ilen); dst += 4 - ilen; }
-  std::memcpy(dst, tmp, ilen);
-  dst += ilen;
+  if (v < 10000u) {
+    char* p = dst + 4;
+    while (v >= 100u) {
+      const uint32_t rem = (v % 100u) * 2u;
+      v /= 100u;
+      p -= 2;
+      p[0] = kDig2[rem];
+      p[1] = kDig2[rem + 1];
+    }
+    if (v >= 10u) {
+      const uint32_t rem = v * 2u;
+      p -= 2;
+      p[0] = kDig2[rem];
+      p[1] = kDig2[rem + 1];
+    } else {
+      *--p = (char)('0' + v);
+    }
+    while (p > dst) *--p = ' ';
+    std::memcpy(dst + 4, ".000", 4);
+    return dst + 8;
+  }
+  dst = writeUintDigits(dst, v);
   std::memcpy(dst, ".000", 4);
   return dst + 4;
 }
@@ -230,6 +368,8 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
     return CHAINS[(size_t)(((off % m) + m) % m)];
   };
   const auto& symbols = elementSymbols();
+  const size_t symCount = symbols.size();
+  const std::string* symData = symbols.data();
   std::vector<const std::string*> componentOf((size_t)b.tokens, nullptr);
   for (auto& s : b.ligandSpans) for (int k = 0; k < s.count; ++k) if (s.from + k >= 0 && s.from + k < b.tokens) componentOf[s.from + k] = &s.code;
   for (auto& s : b.modifiedSpans) if (!s.standard) for (int k = 0; k < s.count; ++k) if (s.from + k >= 0 && s.from + k < b.tokens) componentOf[s.from + k] = &s.code;
@@ -237,7 +377,7 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   // Only index atom heads for (asym, residue) pairs referenced by a non-empty links list.
   const bool hasLinks = links != nullptr && !links->empty();
   std::unordered_set<uint64_t> linkTargets;
-  std::map<std::string, std::string> headOf;     // (asym, residue, atom) -> its record's head, for the LINK records
+  std::unordered_map<std::string, std::string> headOf;     // (asym, residue, atom) -> its record's head, for the LINK records
   auto packLinkTarget = [](int asym0, int res) -> uint64_t {
     return ((uint64_t)(uint32_t)asym0 << 32) | (uint32_t)res;
   };
@@ -251,7 +391,9 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   }
   const bool collectLinks = hasLinks && !linkTargets.empty();
 
-  std::vector<int> serialOfToken((size_t)b.tokens, -1);
+  const bool hasLigandsOrMod = !b.ligandSpans.empty() || !b.modifiedSpans.empty();
+  std::vector<int> serialOfToken;
+  if (hasLigandsOrMod) serialOfToken.assign((size_t)b.tokens, -1);
   std::unordered_map<int, std::vector<int>> slotSerialsOfToken;
   for (const auto& s : b.modifiedSpans) {
     if (s.oneToken && !s.standard && s.from >= 0 && s.from < b.tokens)
@@ -260,6 +402,13 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   std::string body;
   const size_t estAtoms = b.atomCount > 0 ? (size_t)b.atomCount : 0;
   body.reserve(estAtoms * 82 + 256);
+  // Batch formatted atom lines through a stack buffer to amortize body.append overhead.
+  char outBuf[16384];
+  char* outPtr = outBuf;
+  char* const outLim = outBuf + sizeof(outBuf) - 256;
+  auto flushOut = [&]() {
+    if (outPtr > outBuf) { body.append(outBuf, (size_t)(outPtr - outBuf)); outPtr = outBuf; }
+  };
   int serial = 1;
   const int dense = b.dense;
   const int* dispChars = b.displayAtomNameChars.data();
@@ -309,9 +458,14 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
     const int resIdx = b.residueIndex[token];
     const char chChar = chainChar(asym);
     char rbuf[16];
-    auto [rptr, rec] = std::to_chars(rbuf, rbuf + sizeof rbuf, resIdx);
-    (void)rec;
-    const size_t rlen = (size_t)(rptr - rbuf);
+    size_t rlen;
+    if (resIdx >= 0) {
+      rlen = (size_t)(writeUintDigits(rbuf, (uint32_t)resIdx) - rbuf);
+    } else {
+      auto [rptr, rec] = std::to_chars(rbuf, rbuf + sizeof rbuf, resIdx);
+      (void)rec;
+      rlen = (size_t)(rptr - rbuf);
+    }
     char resColBuf[16];
     size_t resColLen = 0;
     if (rlen < 4) {
@@ -332,6 +486,18 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
     const size_t slotBase = (size_t)token * (size_t)dense;
     auto slotIt = slotSerialsOfToken.empty() ? slotSerialsOfToken.end() : slotSerialsOfToken.find(token);
     int* tokenSlotSerials = slotIt != slotSerialsOfToken.end() ? slotIt->second.data() : nullptr;
+    const bool filterHf3Here = hf3TerminalOnly && ligand == nullptr;
+    int hf3MinPos = 0, hf3MaxPos = 0;
+    bool hasHf3Span = false;
+    if (filterHf3Here) {
+      auto it = hf3PolymerSpan.find(asym);
+      if (it != hf3PolymerSpan.end()) {
+        hasHf3Span = true;
+        hf3MinPos = it->second.first;
+        hf3MaxPos = it->second.second;
+      }
+    }
+    const int hf3Pos = residue >= 0 ? residue : token;
     for (int atom = 0; atom < dense; ++atom) {
       const size_t slot = slotBase + (size_t)atom;
       if (!predMask[slot]) continue;
@@ -343,18 +509,14 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
         if (code > 0) rawName[rawLen++] = (char)(code + 32);
       }
       size_t na = 0, nz = rawLen;
-      while (na < nz && std::isspace((unsigned char)rawName[na])) ++na;
-      while (nz > na && std::isspace((unsigned char)rawName[nz - 1])) --nz;
+      while (na < nz && isAsciiSpace(rawName[na])) ++na;
+      while (nz > na && isAsciiSpace(rawName[nz - 1])) --nz;
       const char* namePtr = rawName + na;
       const size_t nameLen = nz - na;
-      if (hf3TerminalOnly && ligand == nullptr && nameLen == 3) {
-        auto it = hf3PolymerSpan.find(asym);
-        if (it != hf3PolymerSpan.end()) {
-          const int pos = residue >= 0 ? residue : token;
-          if ((std::memcmp(namePtr, "OXT", 3) == 0 && pos != it->second.second) ||
-              (std::memcmp(namePtr, "OP3", 3) == 0 && pos != it->second.first)) {
-            continue;
-          }
+      if (hasHf3Span && nameLen == 3) {
+        if ((std::memcmp(namePtr, "OXT", 3) == 0 && hf3Pos != hf3MaxPos) ||
+            (std::memcmp(namePtr, "OP3", 3) == 0 && hf3Pos != hf3MinPos)) {
+          continue;
         }
       }
       if (ligand) {
@@ -364,12 +526,13 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
 
       const int element = refElem[slot];
       static const std::string DEFAULT_C = "C";
-      const std::string& symbol = element >= 1 && element <= (int)symbols.size() ? symbols[element - 1] : DEFAULT_C;
+      const std::string& symbol = element >= 1 && (size_t)element <= symCount ? symData[element - 1] : DEFAULT_C;
 
-      char line[192];
-      char* p = line;
       const bool stackFast = resColLen <= 16 && symbol.size() <= 4;
       if (stackFast) {
+        if (outPtr >= outLim) flushOut();
+        char* const lineStart = outPtr;
+        char* p = outPtr;
         std::memcpy(p, ligand == nullptr ? "ATOM  " : "HETATM", 6);
         p += 6;
         p = writeUintPadded5(p, (uint32_t)(serial % 100000));
@@ -398,7 +561,7 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
           key.append(rbuf, rlen);
           key.push_back(':');
           key.append(namePtr, nameLen);
-          headOf.emplace(std::move(key), std::string(line, (size_t)(p - line)));
+          headOf.emplace(std::move(key), std::string(lineStart, (size_t)(p - lineStart)));
         }
         bool coordsDone = true;
         if (templateMode) {
@@ -423,12 +586,14 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
           std::memcpy(p, symbol.data(), symbol.size());
           p += symbol.size();
           *p++ = '\n';
-          body.append(line, (size_t)(p - line));
+          outPtr = p;
           ++serial;
           continue;
         }
-        body.append(line, (size_t)(p - line));
+        outPtr = p;
+        flushOut();
       } else {
+        flushOut();
         const size_t lineStart = body.size();
         body.append(ligand == nullptr ? "ATOM  " : "HETATM", 6);
         char sbuf[16];
@@ -475,51 +640,54 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
       body.push_back('\n');
       ++serial;
     }
-    if (token + 1 < b.tokens && b.asymId[token + 1] != asym) body.append("TER\n", 4);
-  }
-  std::map<int, std::vector<int>> partners;
-  auto bondsOf = [&](int from, const std::vector<CompBond>& bonds) {
-    for (auto& bd : bonds) {
-      const int ta = from + bd.from, tc = from + bd.to;
-      if (ta < 0 || ta >= b.tokens || tc < 0 || tc >= b.tokens) continue;
-      const int sa = serialOfToken[ta], sc = serialOfToken[tc];
-      if (sa < 0 || sc < 0) continue;
-      partners[sa].push_back(sc);
-      partners[sc].push_back(sa);
-    }
-  };
-  for (auto& s : b.ligandSpans) bondsOf(s.from, s.bonds);
-  for (auto& s : b.modifiedSpans) {
-    if (!s.oneToken) { bondsOf(s.from, s.bonds); continue; }
-    if (s.standard || s.from < 0 || s.from >= b.tokens) continue;
-    auto it = slotSerialsOfToken.find(s.from);
-    if (it == slotSerialsOfToken.end()) continue;
-    const auto& slotSerials = it->second;
-    for (auto& bd : s.bonds) {
-      if (bd.from < 0 || bd.from >= b.dense || bd.to < 0 || bd.to >= b.dense) continue;
-      const int sa = slotSerials[(size_t)bd.from], sc = slotSerials[(size_t)bd.to];
-      if (sa < 0 || sc < 0) continue;
-      partners[sa].push_back(sc);
-      partners[sc].push_back(sa);
+    if (token + 1 < b.tokens && b.asymId[token + 1] != asym) {
+      if (outPtr >= outLim) flushOut();
+      std::memcpy(outPtr, "TER\n", 4);
+      outPtr += 4;
     }
   }
-  auto appendInt5 = [&](int v) {
-    char cbuf[16];
-    auto [p, ec] = std::to_chars(cbuf, cbuf + sizeof cbuf, v);
-    (void)ec;
-    const size_t len = (size_t)(p - cbuf);
-    if (len < 5) body.append(5 - len, ' ');
-    body.append(cbuf, len);
-  };
-  for (auto& [atom, bonded] : partners)
-    for (size_t start = 0; start < bonded.size(); start += 4) {
-      // (a serial is five digits: past 99,999 atoms it wraps - as every serial field here - so the columns stay where
-      // readers look; mmCIF holds such a fold whole)
-      body.append("CONECT", 6);
-      appendInt5(atom % 100000);
-      for (size_t k = start; k < std::min(bonded.size(), start + 4); ++k) appendInt5(bonded[k] % 100000);
-      body.push_back('\n');
+  flushOut();
+  if (hasLigandsOrMod) {
+    std::map<int, std::vector<int>> partners;
+    auto bondsOf = [&](int from, const std::vector<CompBond>& bonds) {
+      for (auto& bd : bonds) {
+        const int ta = from + bd.from, tc = from + bd.to;
+        if (ta < 0 || ta >= b.tokens || tc < 0 || tc >= b.tokens) continue;
+        const int sa = serialOfToken[ta], sc = serialOfToken[tc];
+        if (sa < 0 || sc < 0) continue;
+        partners[sa].push_back(sc);
+        partners[sc].push_back(sa);
+      }
+    };
+    for (auto& s : b.ligandSpans) bondsOf(s.from, s.bonds);
+    for (auto& s : b.modifiedSpans) {
+      if (!s.oneToken) { bondsOf(s.from, s.bonds); continue; }
+      if (s.standard || s.from < 0 || s.from >= b.tokens) continue;
+      auto it = slotSerialsOfToken.find(s.from);
+      if (it == slotSerialsOfToken.end()) continue;
+      const auto& slotSerials = it->second;
+      for (auto& bd : s.bonds) {
+        if (bd.from < 0 || bd.from >= b.dense || bd.to < 0 || bd.to >= b.dense) continue;
+        const int sa = slotSerials[(size_t)bd.from], sc = slotSerials[(size_t)bd.to];
+        if (sa < 0 || sc < 0) continue;
+        partners[sa].push_back(sc);
+        partners[sc].push_back(sa);
+      }
     }
+    for (auto& [atom, bonded] : partners)
+      for (size_t start = 0; start < bonded.size(); start += 4) {
+        // (a serial is five digits: past 99,999 atoms it wraps - as every serial field here - so the columns stay where
+        // readers look; mmCIF holds such a fold whole)
+        if (outPtr >= outLim) flushOut();
+        std::memcpy(outPtr, "CONECT", 6);
+        outPtr += 6;
+        outPtr = writeUintPadded5(outPtr, (uint32_t)(atom % 100000));
+        for (size_t k = start; k < std::min(bonded.size(), start + 4); ++k)
+          outPtr = writeUintPadded5(outPtr, (uint32_t)(bonded[k] % 100000));
+        *outPtr++ = '\n';
+      }
+    flushOut();
+  }
   body.append("END\n", 4);
   if (collectLinks && !headOf.empty()) {
     std::string prefix;
@@ -553,15 +721,15 @@ inline std::string pdbTemplateText(const Batch& b, const std::vector<DeclaredBon
 // helixfold3's written atoms: of a template.pdb's polymer (ATOM) records, an OXT only at its chain's last residue and an
 // OP3 only at its first (colabfold-jax confidences.helixfold3_written_atoms: res_id min / max over the chain's polymer atoms)
 inline std::string hf3WrittenAtoms(const std::string& pdb) {
-  auto parseResidue = [](std::string_view l) -> int {
-    const size_t avail = std::min<size_t>(8, l.size() - 22);
-    const char* p = l.data() + 22;
+  auto parseResidue = [](const char* line, size_t len) -> int {
+    const size_t avail = std::min<size_t>(8, len - 22);
+    const char* p = line + 22;
     const char* e = p + avail;
-    while (p < e && std::isspace((unsigned char)*p)) ++p;
+    while (p < e && pdb_detail::isAsciiSpace(*p)) ++p;
     int val = 0;
     auto res = std::from_chars(p, e, val);
     if (res.ec == std::errc{}) return val;
-    return std::stoi(std::string(l.substr(22, avail)));
+    return std::stoi(std::string(line + 22, avail));
   };
   auto isTer = [](const char* line, size_t len) -> bool {
     return len >= 3 && std::memcmp(line, "TER", 3) == 0 &&
@@ -571,19 +739,30 @@ inline std::string hf3WrittenAtoms(const std::string& pdb) {
   const char* data = pdb.data();
   const size_t total = pdb.size();
   size_t seg = 0;
+  uint64_t lastKey = ~0ULL;
+  std::pair<int, int>* lastRng = nullptr;
   for (size_t at = 0; at < total;) {
     const void* nl = std::memchr(data + at, '\n', total - at);
     const size_t e = nl ? (size_t)((const char*)nl - data) : total;
     const size_t len = e - at;
     if (isTer(data + at, len)) {
       ++seg;
+      lastKey = ~0ULL;
+      lastRng = nullptr;
     } else if (len >= 27 && std::memcmp(data + at, "ATOM  ", 6) == 0) {
       const uint64_t key = ((uint64_t)seg << 8) | (unsigned char)data[at + 21];
-      const int r = parseResidue(std::string_view(data + at, len));
-      auto [it, inserted] = range.emplace(key, std::make_pair(r, r));
-      if (!inserted) {
-        if (r < it->second.first) it->second.first = r;
-        if (r > it->second.second) it->second.second = r;
+      const int r = parseResidue(data + at, len);
+      if (key == lastKey && lastRng != nullptr) {
+        if (r < lastRng->first) lastRng->first = r;
+        if (r > lastRng->second) lastRng->second = r;
+      } else {
+        auto [it, inserted] = range.emplace(key, std::make_pair(r, r));
+        if (!inserted) {
+          if (r < it->second.first) it->second.first = r;
+          if (r > it->second.second) it->second.second = r;
+        }
+        lastKey = key;
+        lastRng = &it->second;
       }
     }
     at = e + 1;
@@ -591,6 +770,10 @@ inline std::string hf3WrittenAtoms(const std::string& pdb) {
   std::string out;
   out.reserve(total);
   seg = 0;
+  lastKey = ~0ULL;
+  lastRng = nullptr;
+  bool spanOpen = false;
+  size_t spanStart = 0;
   for (size_t at = 0; at < total;) {
     const void* nl = std::memchr(data + at, '\n', total - at);
     const size_t e = nl ? (size_t)((const char*)nl - data) : total;
@@ -598,21 +781,38 @@ inline std::string hf3WrittenAtoms(const std::string& pdb) {
     bool drop = false;
     if (isTer(data + at, len)) {
       ++seg;
+      lastKey = ~0ULL;
+      lastRng = nullptr;
     } else if (len >= 27 && std::memcmp(data + at, "ATOM  ", 6) == 0) {
       const char* nm = data + at + 12;
-      const uint64_t key = ((uint64_t)seg << 8) | (unsigned char)data[at + 21];
-      if (std::memcmp(nm, " OXT", 4) == 0) {
-        drop = parseResidue(std::string_view(data + at, len)) != range.at(key).second;
-      } else if (std::memcmp(nm, " OP3", 4) == 0) {
-        drop = parseResidue(std::string_view(data + at, len)) != range.at(key).first;
+      const bool isOxt = std::memcmp(nm, " OXT", 4) == 0;
+      const bool isOp3 = !isOxt && std::memcmp(nm, " OP3", 4) == 0;
+      if (isOxt || isOp3) {
+        const uint64_t key = ((uint64_t)seg << 8) | (unsigned char)data[at + 21];
+        if (key != lastKey || lastRng == nullptr) {
+          lastRng = &range.at(key);
+          lastKey = key;
+        }
+        const int r = parseResidue(data + at, len);
+        drop = isOxt ? (r != lastRng->second) : (r != lastRng->first);
       }
     }
-    if (!drop && (!out.empty() || len > 0)) {
-      out.append(data + at, len);
-      out.push_back('\n');
+    const bool keep = !drop && (spanOpen || !out.empty() || len > 0);
+    if (keep) {
+      if (nl) {
+        if (!spanOpen) { spanStart = at; spanOpen = true; }
+      } else {
+        if (spanOpen) { out.append(data + spanStart, at - spanStart); spanOpen = false; }
+        out.append(data + at, len);
+        out.push_back('\n');
+      }
+    } else if (spanOpen) {
+      out.append(data + spanStart, at - spanStart);
+      spanOpen = false;
     }
     at = e + 1;
   }
+  if (spanOpen) out.append(data + spanStart, total - spanStart);
   while (out.size() >= 2 && out[out.size() - 1] == '\n' && out[out.size() - 2] == '\n') out.pop_back();
   return out;
 }
