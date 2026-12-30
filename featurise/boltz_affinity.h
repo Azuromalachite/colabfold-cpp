@@ -99,7 +99,10 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
     }
     if (at < 0) throw std::runtime_error("token " + std::to_string(t) + " has no " + (want ? want : "atom") + " to centre the affinity crop on");
     atoms[(size_t)t] = live;
-    std::memcpy(centre.data() + (size_t)t * 3, coordPtr + (base + (size_t)at) * 3, 3 * sizeof(float));
+    const float* p = coordPtr + (base + (size_t)at) * 3;
+    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+      throw std::runtime_error("token " + std::to_string(t) + " has non-finite coordinates for the affinity crop");
+    std::memcpy(centre.data() + (size_t)t * 3, p, 3 * sizeof(float));
   }
   // Compact binder coordinates and compare squared distances before a single sqrt per token (exact 0-ULP monotone).
   const size_t nBinder = binderIdx.size();
@@ -269,6 +272,7 @@ inline void cropBatch(Batch& b, const std::vector<int>& keep, bool paddedKeys, b
   std::vector<int> newOf(T, -1);
   for (int i = 0; i < N; ++i) {
     if (keep[i] < 0 || keep[i] >= T) throw std::runtime_error("cropBatch: keep index out of range");
+    if (i > 0 && keep[i] <= keep[i - 1]) throw std::runtime_error("cropBatch: keep indices must be strictly ascending");
     newOf[keep[i]] = i;
   }
   const int* kp = keep.data();
@@ -326,8 +330,16 @@ inline void cropBatch(Batch& b, const std::vector<int>& keep, bool paddedKeys, b
     const int t = flat / D;
     if (newOf[t] >= 0) realAtoms.push_back(newOf[t] * D + flat % D);
   }
-  for (int i = 0; i < N; ++i)
-    if (b.tokenAtomsToPseudoBeta.mask[kp[i]] > 0) pbSlot[(size_t)i] = b.tokenAtomsToPseudoBeta.indices[kp[i]] - kp[i] * D;
+  if (N > 0 && (b.tokenAtomsToPseudoBeta.mask.size() < (size_t)T ||
+                b.tokenAtomsToPseudoBeta.indices.size() < (size_t)T))
+    throw std::runtime_error("cropBatch: pseudo-beta gather table shorter than token count");
+  for (int i = 0; i < N; ++i) {
+    if (b.tokenAtomsToPseudoBeta.mask[kp[i]] > 0) {
+      const int64_t slot = (int64_t)b.tokenAtomsToPseudoBeta.indices[kp[i]] - (int64_t)kp[i] * (int64_t)D;
+      if (slot < 0 || slot >= (int64_t)D) throw std::runtime_error("cropBatch: pseudo-beta slot out of range");
+      pbSlot[(size_t)i] = (int)slot;
+    }
+  }
   const int firstIndex = b.tokenIndex.empty() ? 1 : b.tokenIndex[0];
   perToken(b.aatype, 1); perToken(b.profile, RESTYPES); perToken(b.deletionMean, 1);
   perToken(b.residueIndex, 1); perToken(b.asymId, 1); perToken(b.entityId, 1); perToken(b.symId, 1); perToken(b.seqMask, 1);
@@ -343,6 +355,8 @@ inline void cropBatch(Batch& b, const std::vector<int>& keep, bool paddedKeys, b
   auto remap = [&](auto& spans) {
     size_t outN = 0;
     for (size_t si = 0; si < spans.size(); ++si) {
+      if (spans[si].from < 0 || spans[si].count < 0 || spans[si].from > T - spans[si].count)
+        throw std::runtime_error("cropBatch: span out of range");
       int inside = 0;
       for (int k = 0; k < spans[si].count; ++k) inside += newOf[spans[si].from + k] >= 0;
       if (inside == 0) continue;
@@ -396,6 +410,8 @@ inline std::vector<float> readAffinityCoords(const std::string& path) {
 // the affinity head's inputs beside the batch: its profile (the query row's one-hot: Boltz's max_seqs=1 profile, the
 // deletion mean zero) and the binder's tokens
 inline std::vector<float> affinityProfile(const Batch& b) {
+  if (b.tokens < 0 || b.msa.size() < (size_t)b.tokens || b.msaMask.size() < (size_t)b.tokens)
+    throw std::runtime_error("affinityProfile: inconsistent token count or MSA buffer size");
   std::vector<float> p((size_t)b.tokens * RESTYPES, 0.f);
   for (int t = 0; t < b.tokens; ++t) {
     const int v = b.msa[t];
