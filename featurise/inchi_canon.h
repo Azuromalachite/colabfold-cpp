@@ -2285,6 +2285,11 @@ inline Numbering canonicalNumbering(const Comp& comp) {
     const int g = comp.atoms[i].endpoint;
     if (g < 0 || g > (int)tgroups.size())
       throw std::runtime_error("inchi-canon: atom " + std::to_string(i) + " has endpoint " + std::to_string(g));
+    for (int j : comp.atoms[i].neighbors) {
+      if (j < 0 || j >= numAtoms || j == i)
+        throw std::runtime_error("inchi-canon: atom " + std::to_string(i) + " has invalid neighbor " +
+                                 std::to_string(j));
+    }
   }
   // nEndpointAtomNumber: each t-group's endpoints by atom index (CountTautomerGroups)
   std::vector<Ints> tgEndpoints(tgroups.size());
@@ -7482,6 +7487,8 @@ struct SortKey {
 // The INChI fields CompINChI2 reads, from a component as parseInchi would return it.
 inline SortKey inchiSortKey(const OrderComponent& c) {
   const int n = (int)c.atoms.size();
+  if (c.fixedH.size() < c.atoms.size())
+    throw std::runtime_error("inchi-canon: fixedH shorter than atoms");
   SortKey k;
   k.n = n;
   const auto& syms = lf::elementSymbols();
@@ -7493,6 +7500,8 @@ inline SortKey inchiSortKey(const OrderComponent& c) {
   }
   std::vector<Ints> nb(n);
   for (const auto& bd : c.bonds) {
+    if (bd.first < 0 || bd.first >= n || bd.second < 0 || bd.second >= n || bd.first == bd.second)
+      throw std::runtime_error("inchi-canon: bond endpoint out of range");
     nb[bd.first].push_back(bd.second);
     nb[bd.second].push_back(bd.first);
   }
