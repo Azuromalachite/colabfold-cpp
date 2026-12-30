@@ -227,6 +227,34 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Case 4b: Short optional annotation columns must not create empty keys on nonempty output,
+  //          so subsequent concat() with another array carrying those keys succeeds cleanly.
+  {
+    AtomArray a = makeSyntheticComplex(6, 1, {2}, false, true);
+    a.ann.ints["opt_short_i"] = {7};
+    a.ann.strings["opt_short_s"] = {"x"};
+    a.ann.floats["opt_short_f"] = {1.5};
+    PipelineRng rng(13);
+    realizeExpandableSegments(a, rng, {3});
+    if (a.n() != 8) { std::fprintf(stderr, "FAIL: unexpected expanded size\n"); return 1; }
+    if (a.ann.ints.count("opt_short_i") || a.ann.strings.count("opt_short_s") ||
+        a.ann.floats.count("opt_short_f")) {
+      std::fprintf(stderr, "FAIL: short optional annotation leaked empty key into expanded output\n");
+      return 1;
+    }
+    AtomArray b = makeSyntheticComplex(2, 1, {}, false, true);
+    b.ann.ints["opt_short_i"] = {10, 20};
+    b.ann.strings["opt_short_s"] = {"p", "q"};
+    b.ann.floats["opt_short_f"] = {2.0, 3.0};
+    const AtomArray merged = concat({a, b});
+    if (merged.n() != 10 || merged.ann.ints.at("opt_short_i").size() != 10 ||
+        merged.ann.strings.at("opt_short_s").size() != 10 ||
+        merged.ann.floats.at("opt_short_f").size() != 10) {
+      std::fprintf(stderr, "FAIL: concat after expand with short optional columns failed\n");
+      return 1;
+    }
+  }
+
   // Case 5: Large realistic multi-sentinel workload (N=4000 atoms, K=32 sentinels, 4 chains).
   std::vector<int> bigSents;
   std::vector<int> bigLens;

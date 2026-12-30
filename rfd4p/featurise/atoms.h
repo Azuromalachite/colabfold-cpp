@@ -861,8 +861,8 @@ inline void realizeExpandableSegments(AtomArray& a, PipelineRng& prng,
   forEachColumnPair(out, a, copyCol);
 
   for (const auto& [nm, v] : a.ann.ints) {
-    auto& dst = out.ann.ints[nm];
     if (nm == "_expseg_uid") {
+      auto& dst = out.ann.ints[nm];
       dst.reserve(totalOut);
       for (size_t i = 0; i < nOrig; ++i) {
         const int k = sentIdxAt[i];
@@ -873,18 +873,18 @@ inline void realizeExpandableSegments(AtomArray& a, PipelineRng& prng,
           if (L > 0) dst.insert(dst.end(), L, k);
         }
       }
-    } else {
-      copyCol(dst, v);
+    } else if (v.size() == nOrig) {
+      copyCol(out.ann.ints[nm], v);
     }
   }
   for (const auto& [nm, v] : a.ann.strings) {
-    copyCol(out.ann.strings[nm], v);
+    if (v.size() == nOrig) copyCol(out.ann.strings[nm], v);
   }
   for (const auto& [nm, v] : a.ann.floats) {
-    auto& dst = out.ann.floats[nm];
     if (v.size() == nOrig) {
-      copyCol(dst, v);
+      copyCol(out.ann.floats[nm], v);
     } else if (v.size() == nOrig * 3) {
+      auto& dst = out.ann.floats[nm];
       dst.reserve(totalOut * 3);
       for (size_t i = 0; i < nOrig; ++i) {
         const int k = sentIdxAt[i];
