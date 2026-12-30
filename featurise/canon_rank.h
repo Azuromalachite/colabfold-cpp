@@ -1019,7 +1019,7 @@ inline std::vector<char> possibleStereoCentres(const Graph& g) {
 inline std::vector<char> conformerStereoCentres(const Graph& g, const std::vector<int>& handed,
                                                 const std::vector<std::vector<int>>& orders, bool includeUnassigned) {
   RMolecule m = rdkitMolecule(g);
-  for (size_t i = 0; i < handed.size() && i < m.atoms.size(); ++i) {
+  for (size_t i = 0; i < handed.size() && i < orders.size() && i < m.atoms.size(); ++i) {
     if (handed[i] == CHI_UNSPECIFIED) continue;
     std::vector<int> ref;
     for (int b : m.atomBonds[i]) ref.push_back(m.other(b, (int)i));
@@ -1053,7 +1053,8 @@ inline View rdkitViewOfGraph(const Graph& g, const std::vector<int>* presetTags 
   v.m = rdkitMolecule(g);
   RMolecule& m = v.m;
   if (presetTags) {
-    for (size_t index = 0; index < presetTags->size(); ++index) m.atoms[index].tag = (*presetTags)[index];
+    const size_t nTags = std::min(presetTags->size(), m.atoms.size());
+    for (size_t index = 0; index < nTags; ++index) m.atoms[index].tag = (*presetTags)[index];
   } else {
     bool hasChiral = false;
     for (int index = 0; index < n; ++index) {

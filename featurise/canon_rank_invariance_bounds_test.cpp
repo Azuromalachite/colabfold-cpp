@@ -54,5 +54,19 @@ int main() {
             "deg=4 [C@] with addHs=false must be canonically invariant across substituent order");
   }
   std::printf("PASS canon_rank numSwaps ensureBonds canonical invariance\n");
+
+  // 2. Bounds safety in rdkitViewOfGraph (presetTags > n) & conformerStereoCentres (orders < handed)
+  {
+    const auto g = lf::chem::parseSmiles("CC", true);
+    const std::vector<int> tags = {0, 0, 1, 2};
+    const auto v = lf::chem::canon::rdkitViewOfGraph(g, &tags);
+    require(v.heavyCount == 2, "rdkitViewOfGraph must not write OOB when presetTags.size() > g.atoms.size()");
+
+    const std::vector<int> handed = {0, 1};
+    const std::vector<std::vector<int>> orders = {{1}};
+    const auto centres = lf::chem::canon::conformerStereoCentres(g, handed, orders, false);
+    require(centres.size() == 2, "conformerStereoCentres must not read OOB when orders.size() < handed.size()");
+  }
+  std::printf("PASS rdkitViewOfGraph & conformerStereoCentres bounds\n");
   return 0;
 }
