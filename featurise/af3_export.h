@@ -1672,8 +1672,9 @@ inline void chiralGuidance(const std::vector<int>& chiralKeys, const std::vector
     const int centreLast[4] = {key[1], key[2], key[3], key[0]};
     const int* q = protenix ? centreLast : key;
     bool inRange = true;
+    const size_t maxSlot = refPos.size() / 3;
     for (int c = 0; c < 4; ++c)
-      if (q[c] < 0 || (size_t)(q[c] * 3 + 2) >= refPos.size()) inRange = false;
+      if (q[c] < 0 || (size_t)q[c] >= maxSlot) inRange = false;
     if (!inRange) continue;
     const double p = phi(q);
     // A flat centre names no handedness, and it can read either 0 OR pi: both are the planar
@@ -1709,8 +1710,9 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
 #if LF_PHYS_GUIDE
   const int dense = batch.dense;
   if (dense <= 0 || batch.refPos.empty()) return;
-  auto at = [&](int slot, int c) { return (double)batch.refPos[(size_t)slot * 3 + (size_t)c]; };
-  auto absPhi = [&](int a, int b2, int c2, int d) {
+  const size_t maxSlot = batch.refPos.size() / 3;
+  auto at = [&](size_t slot, int c) { return (double)batch.refPos[slot * 3 + (size_t)c]; };
+  auto absPhi = [&](size_t a, size_t b2, size_t c2, size_t d) {
     double rij[3], rkj[3], rkl[3];
     for (int c = 0; c < 3; ++c) {
       rij[c] = at(a, c) - at(b2, c); rkj[c] = at(c2, c) - at(b2, c); rkl[c] = at(c2, c) - at(d, c);
@@ -1734,12 +1736,12 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
   std::vector<int> stack, ni, nl;
   // one span's double bonds, its atoms living at tokens [from, from + count), an atom a token
   auto spanBonds = [&](int from, int count, const std::vector<CompBond>& bonds) {
-    if (bonds.empty() || count <= 0) return;
+    if (bonds.empty() || count <= 0 || from < 0) return;
     if (protenix) {
       // geometry_featurizer.py skips the entire component if any element belongs to
       // METAL_ATOMIC_NUMBERS. This exclusion applies to residue geometry only.
       for (int k = 0; k < count; ++k) {
-        const size_t slot = (size_t)(from + k) * dense;
+        const size_t slot = ((size_t)from + (size_t)k) * (size_t)dense;
         if (slot >= batch.refElement.size()) return;
         if (protenixGeometryMetal(batch.refElement[slot])) return;
       }
@@ -1780,8 +1782,11 @@ inline void stereoGuidance(const Batch& batch, std::vector<float>& index, std::v
       constexpr double halfPi = 1.5707963267948966;
       for (size_t q = 0; q < quartets; ++q) {
         const int i = ni[q], l = nl[q];
-        const int si = (from + i) * dense, sj = (from + j) * dense, sk = (from + k) * dense, sl = (from + l) * dense;
-        if ((size_t)(sl * 3 + 2) >= batch.refPos.size()) continue;
+        const size_t si = ((size_t)from + (size_t)i) * (size_t)dense;
+        const size_t sj = ((size_t)from + (size_t)j) * (size_t)dense;
+        const size_t sk = ((size_t)from + (size_t)k) * (size_t)dense;
+        const size_t sl = ((size_t)from + (size_t)l) * (size_t)dense;
+        if (si >= maxSlot || sj >= maxSlot || sk >= maxSlot || sl >= maxSlot) continue;
         const double phi = absPhi(si, sj, sk, sl);
         if (phi < 0) continue;
         index.push_back((float)si); index.push_back((float)sj);
@@ -1828,18 +1833,19 @@ inline void planarGuidance(const Batch& batch, std::vector<float>& index) {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1
   };
+  const size_t maxSlot = batch.refPos.size() / 3;
   std::vector<std::vector<int>> nb;
   std::vector<char> aromatic;
   std::vector<int> ni, nl;
   auto spanBonds = [&](int from, int count, const std::vector<CompBond>& bonds) {
-    if (bonds.empty() || count <= 0) return;
+    if (bonds.empty() || count <= 0 || from < 0) return;
     // Whether a carbon is aromatic decides the match, and for boltz2 the dictionary's bonds are
     // re-typed by RDKit's perception first (chem::rdkitAromatic). That gives up on a component
     // holding anything but the organic elements, falling back to the CCD's own pdbx_aromatic_flag,
     // which is a different judgement: on HEM it marks one more double bond than RDKit does, and the
     // term would hold a bond flat that Boltz leaves alone. So such a component is left out whole.
     for (int k = 0; k < count; ++k) {
-      const size_t slot = (size_t)(from + k) * dense;
+      const size_t slot = ((size_t)from + (size_t)k) * (size_t)dense;
       if (slot >= batch.refElement.size()) return;
       const int z = batch.refElement[slot];
       if (z < 1 || z > 53 || !kPlanarAllowedZ[z]) return;
@@ -1853,7 +1859,7 @@ inline void planarGuidance(const Batch& batch, std::vector<float>& index) {
       if (b.order == 4) { aromatic[(size_t)b.from] = 1; aromatic[(size_t)b.to] = 1; }
     }
     auto carbon = [&](int a) {
-      const size_t slot = (size_t)(from + a) * dense;
+      const size_t slot = ((size_t)from + (size_t)a) * (size_t)dense;
       return slot < batch.refElement.size() && batch.refElement[slot] == 6;
     };
     for (const auto& b : bonds) {
@@ -1871,11 +1877,11 @@ inline void planarGuidance(const Batch& batch, std::vector<float>& index) {
       for (int p = 0; p < 6 && distinct; ++p)
         for (int q = p + 1; q < 6; ++q) if (six[p] == six[q]) { distinct = false; break; }
       if (!distinct) continue;
-      int slot[6];
+      size_t slot[6];
       bool placed = true;
       for (int p = 0; p < 6; ++p) {
-        slot[p] = (from + six[p]) * dense;
-        if ((size_t)(slot[p] * 3 + 2) >= batch.refPos.size()) { placed = false; break; }
+        slot[p] = ((size_t)from + (size_t)six[p]) * (size_t)dense;
+        if (slot[p] >= maxSlot) { placed = false; break; }
       }
       if (!placed) continue;
       for (int p = 0; p < 6; ++p) index.push_back((float)slot[p]);
