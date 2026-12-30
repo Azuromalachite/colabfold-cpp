@@ -161,7 +161,8 @@ inline std::string jsNumber(double v) {
   }
   char buf[64];
   size_t sciLen = 0;
-#ifdef __APPLE__
+#if defined(__APPLE__) && (!defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+                           __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 130300)
   // (std::to_chars for a double needs macOS 13.3's libc++, and the Metal port runs on 13.0: the fewest
   // significant digits whose correctly rounded decimal reads back as the same double - which is what
   // to_chars' shortest form is, since printf rounds to the nearest)
@@ -216,7 +217,8 @@ inline std::string jsNumber(double v) {
 // the libc++ symbol needs macOS 13.3, and a call to it does not compile against an older deployment target.
 inline std::string toCharsShortest(double v) {
   char buf[64];
-#ifdef __APPLE__
+#if defined(__APPLE__) && (!defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+                           __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 130300)
   if (std::isnan(v)) return std::signbit(v) ? "-nan" : "nan";
   if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
   const bool neg = std::signbit(v);
