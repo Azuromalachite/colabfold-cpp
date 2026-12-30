@@ -68,5 +68,18 @@ int main() {
     require(centres.size() == 2, "conformerStereoCentres must not read OOB when orders.size() < handed.size()");
   }
   std::printf("PASS rdkitViewOfGraph & conformerStereoCentres bounds\n");
+
+  // 3. SmallVec::reserve(c > N) preserves existing inline elements
+  {
+    lf::chem::canon::SmallVec<int, 4> sv;
+    sv.push_back(42);
+    sv.push_back(99);
+    sv.reserve(8);
+    require(sv.size() == 2 && sv[0] == 42 && sv[1] == 99,
+            "SmallVec::reserve must preserve existing inline elements when promoting to heap");
+    sv.push_back(7);
+    require(sv.size() == 3 && sv[2] == 7, "SmallVec::push_back after reserve");
+  }
+  std::printf("PASS SmallVec::reserve inline migration\n");
   return 0;
 }

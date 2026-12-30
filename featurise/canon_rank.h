@@ -1161,7 +1161,17 @@ struct SmallVec {
   size_t len = 0;
   std::vector<T> heap;
   bool useHeap = false;
-  void reserve(size_t c) { if (c > N) { useHeap = true; heap.reserve(c); } }
+  void reserve(size_t c) {
+    if (c > N) {
+      if (!useHeap) {
+        heap.reserve(c);
+        heap.assign(buf, buf + len);
+        useHeap = true;
+      } else {
+        heap.reserve(c);
+      }
+    }
+  }
   void push_back(const T& v) {
     if (!useHeap) {
       if (len < N) { buf[len++] = v; return; }
