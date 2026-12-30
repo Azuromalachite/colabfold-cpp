@@ -75,5 +75,18 @@ int main() {
     }
   }
   std::printf("PASS ccdTemplate charge validation\n");
+
+  // 2. paddedAtomCount int64 overflow guard
+  {
+    require(paddedAtomCount(0) == 0, "paddedAtomCount(0)");
+    require(paddedAtomCount(1) == WINDOW, "paddedAtomCount(1)");
+    require(paddedAtomCount(WINDOW) == WINDOW, "paddedAtomCount(WINDOW)");
+    const int64_t maxSafe = ((int64_t)INT32_MAX / WINDOW) * WINDOW;
+    require(paddedAtomCount(maxSafe) == (int)maxSafe, "paddedAtomCount(maxSafe)");
+    expectThrows([&] { (void)paddedAtomCount(maxSafe + 1); }, "paddedAtomCount overflow past max multiple must throw");
+    expectThrows([&] { (void)paddedAtomCount(INT32_MAX); }, "paddedAtomCount(INT32_MAX) must throw");
+    expectThrows([&] { (void)paddedAtomCount(-1); }, "paddedAtomCount(-1) must throw");
+  }
+  std::printf("PASS paddedAtomCount overflow guards\n");
   return 0;
 }

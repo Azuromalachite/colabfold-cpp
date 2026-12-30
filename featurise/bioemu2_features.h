@@ -1779,6 +1779,14 @@ inline std::vector<Contact> parseContacts(const Json& raw) {
   return out;
 }
 
+inline int paddedAtomCount(int64_t nAtoms) {
+  if (nAtoms < 0 || nAtoms > (int64_t)INT32_MAX - (int64_t)(WINDOW - 1))
+    throw std::runtime_error("BioEmu2: padded atom count overflows int32");
+  const int64_t nPad = ((nAtoms + (int64_t)(WINDOW - 1)) / (int64_t)WINDOW) * (int64_t)WINDOW;
+  if (nPad > (int64_t)INT32_MAX) throw std::runtime_error("BioEmu2: padded atom count overflows int32");
+  return (int)nPad;
+}
+
 // featuriseBioemu2. `smiles` is a SMILES chain's template, by chain id.
 inline Features featurise(const Job& job, const CcdReader& ccd, const std::string& mode, const std::vector<Contact>* contacts,
                           const std::map<std::string, Template>& smiles, int maxMsa = MAX_SEQS) {
@@ -2021,9 +2029,11 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
   }
 
   // Pass 2: single-allocation population of F and padded atom arrays.
+  if (totalAtoms > (size_t)INT32_MAX)
+    throw std::runtime_error("BioEmu2: padded atom count overflows int32");
+  const int nPad = paddedAtomCount((int64_t)totalAtoms);
   const int nAtoms = (int)totalAtoms;
   const int nTokens = (int)totalTokens;
-  const int nPad = (nAtoms + WINDOW - 1) / WINDOW * WINDOW;
   F.labels.reserve(totalAtoms);
   F.element.reserve(totalAtoms);
   F.names.reserve(totalAtoms);
