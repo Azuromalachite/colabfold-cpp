@@ -617,6 +617,32 @@ _condition_InternalCoordinate_1_atom.val2
                           (CIF+'_extra.a\n;unterminated','Unterminated CIF multiline value')]:
             self.prepare(bad,'.cif',error=error)
 
+    def test_unknown_family_is_refused(self):
+        # (every refusal at this boundary is keyed on the family's name, and a spelling none of them matched was
+        #  prepared as alphafold3, exit 0: --family=bioemu kept the two seeds bioemu2 is refused, and --family=af2
+        #  wrote none of the --a3m files af2-featurise then asks for)
+        job = request(); job['modelSeeds'] = [1, 2]
+        self.prepare(job, model='bioemu2', error='one seed')
+        for family in ('bioemu', 'BioEmu2', 'ef2', 'esmfold2_bogus', 'af2', 'alphafold2', 'blotz2', ''):
+            with self.subTest(family=family):
+                self.prepare(job, model=family, error=f'unknown --family={family}; known: af2_ptm')
+        self.prepare(request(), flags=['--family'], error='--family takes a value')
+        # An alias af3-featurise takes is read as its family, so that family's refusals answer it.
+        self.assertEqual(self.prepare(request(), model='af3'), self.prepare(request(), model='alphafold3'))
+        source = CIF.replace('ALA', 'CYS').replace('GLY', 'CYS')
+        source = source.replace('6 ATOM', '10 ATOM S SG CYS X 1 1 101 2 -2 1 1 0\n6 ATOM')
+        source = source.replace('#\n', '11 ATOM C CB CYS X 1 2 102 4 -1 1 1 0\n'
+                                '12 ATOM S SG CYS X 1 2 102 4 -2 1 1 0\n#\n')
+        source += ('loop_\n_struct_conn.conn_type_id\n'
+                   '_struct_conn.ptnr1_label_asym_id\n_struct_conn.ptnr1_label_comp_id\n'
+                   '_struct_conn.ptnr1_label_seq_id\n_struct_conn.ptnr1_label_atom_id\n'
+                   '_struct_conn.ptnr2_label_asym_id\n_struct_conn.ptnr2_label_comp_id\n'
+                   '_struct_conn.ptnr2_label_seq_id\n_struct_conn.ptnr2_label_atom_id\n'
+                   '_struct_conn.pdbx_value_order\ncovale X CYS 1 SG X CYS 2 SG sing\n')
+        for family in ('chai1', 'chai'):
+            with self.subTest(family=family):
+                self.prepare(source, '.cif', family, error='chai1 cannot represent multiple atom links')
+
     def test_esmfold2_protein_msa_policy(self):
         msa = '>query\nAG\n>hit\nA-\n'
         (self.root / 'chain.a3m').write_text(msa)
