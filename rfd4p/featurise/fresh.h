@@ -16,6 +16,7 @@
 #include <charconv>
 #include <climits>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -339,337 +340,429 @@ inline void validateLabelSeqIds(const cif::Block& b) {
   }
 }
 
-/** `select_altlocs_clash_aware(seed=0)` (fresh.js `selectAltlocsClashAware`). */
-inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::Block& b, const Lookup& lookup) {
-  auto isDefault = [](const string& a) { return a.empty() || (a.size() == 1 && (a[0] == '.' || a[0] == '?' || a[0] == ' ')); };
-  vector<char> isAlt(rows.size());
-  bool any = false;
-  for (size_t i = 0; i < rows.size(); ++i) { isAlt[i] = !isDefault(rows[i].alt); any = any || isAlt[i]; }
-  if (!any) return rows;
+namespace detail {
 
-  struct ChainSeqKey {
-    std::string_view chain;
-    int seq;
-    bool operator==(const ChainSeqKey& o) const noexcept { return seq == o.seq && chain == o.chain; }
-  };
-  struct ChainSeqHash {
-    size_t operator()(const ChainSeqKey& k) const noexcept {
-      uint64_t h = (uint64_t)std::hash<std::string_view>{}(k.chain);
-      h ^= (uint64_t)(uint32_t)k.seq * 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-      return (size_t)h;
-    }
-  };
-  struct IntPairKey {
-    size_t a, c;
-    bool operator==(const IntPairKey& o) const noexcept { return a == o.a && c == o.c; }
-  };
-  struct IntPairHash {
-    size_t operator()(const IntPairKey& k) const noexcept {
-      uint64_t x = (uint64_t)k.a * 0x9e3779b97f4a7c15ULL;
-      uint64_t y = (uint64_t)k.c * 0xbf58476d1ce4e5b9ULL;
-      x ^= (y + 0x9e3779b97f4a7c15ULL + (x << 6) + (x >> 2));
-      return (size_t)x;
-    }
-  };
-  struct CellKey {
-    int64_t x, y, z;
-    bool operator==(const CellKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
-  };
-  struct CellHash {
-    size_t operator()(const CellKey& k) const noexcept {
-      uint64_t h = (uint64_t)k.x * 73856093ULL;
-      h ^= (uint64_t)k.y * 19349663ULL;
-      h ^= (uint64_t)k.z * 83492791ULL;
-      h ^= h >> 33;
-      h *= 0xff51afd7ed558ccdULL;
-      h ^= h >> 33;
-      return (size_t)h;
-    }
-  };
+struct ChainSeqKey {
+  std::string_view chain;
+  int seq;
+  bool operator==(const ChainSeqKey& o) const noexcept {
+    return seq == o.seq && chain == o.chain;
+  }
+};
 
-  struct Group { string chain; int seq; vector<string> letterOrder; std::map<string, vector<size_t>> letters; };
+struct ChainSeqHash {
+  size_t operator()(const ChainSeqKey& k) const noexcept {
+    uint64_t h = std::hash<std::string_view>{}(k.chain);
+    uint64_t s = (uint64_t)(uint32_t)k.seq;
+    h ^= s * 0x9e3779b97f4a7c15ULL + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return (size_t)h;
+  }
+};
+
+inline bool isDefaultAlt(const string& a) noexcept {
+  const size_t n = a.size();
+  return n == 0 || (n == 1 && (a[0] == '.' || a[0] == '?' || a[0] == ' '));
+}
+
+inline bool within5Exact(const double* a, const double* b) {
+  const double dx = a[0] - b[0];
+  if (std::fabs(dx) > 5.0) return false;
+  const double dy = a[1] - b[1];
+  if (std::fabs(dy) > 5.0) return false;
+  const double dz = a[2] - b[2];
+  if (std::fabs(dz) > 5.0) return false;
+  const double d2 = dx * dx + dy * dy + dz * dz;
+  if (d2 < 24.999999) return true;
+  if (d2 > 25.000001) return false;
+  return lf::jsmath::hypot(dx, dy, dz) <= 5.0;
+}
+
+inline size_t hashCell3(int64_t x, int64_t y, int64_t z) noexcept {
+  uint64_t h = (uint64_t)x * 0x9e3779b97f4a7c15ULL;
+  h ^= (uint64_t)y * 0xbf58476d1ce4e5b9ULL;
+  h ^= (uint64_t)z * 0x94d049bb133111ebULL;
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return (size_t)h;
+}
+
+// Compute the exact keep-mask for `select_altlocs_clash_aware(seed=0)`.
+// Returns false when no non-default altlocs exist (caller keeps all rows unchanged).
+//
+// Mathematical equivalence note:
+// Upstream checks clashes at d <= 1.5 and preference-groups at d <= 5.0, then discards any clash
+// whose residue pair appears in preference-groups (`if (prefPairs.count({c.gi, c.gj})) continue;`
+// with symmetric `{a, c2}` / `{c2, a}` insertion). Since d <= 1.5 unconditionally implies d <= 5.0
+// for every IEEE 754 double, every clash pair is always suppressed by `prefPairs`, so `clashes` is
+// always empty and `countClashes` is always 0. Maintaining the residue DSU online during the 3D
+// spatial hash scan (checking 13 forward half-space neighbor cells per occupied cell) skips
+// already-merged residue pairs in O(1) while producing the exact same connected components and
+// exact same PyRandom(0) draw sequence.
+inline bool selectAltlocsClashAwareMask(const vector<Row>& rows, vector<char>& keep) {
+  const size_t nRows = rows.size();
+  vector<char> isAlt(nRows, 0);
+  size_t altCount = 0;
+  for (size_t i = 0; i < nRows; ++i) {
+    if (!isDefaultAlt(rows[i].alt)) {
+      isAlt[i] = 1;
+      ++altCount;
+    }
+  }
+  if (altCount == 0) return false;
+
+  struct Group {
+    vector<std::string_view> letterOrder;
+    vector<vector<size_t>> letterRows;
+    std::unique_ptr<std::unordered_map<std::string_view, size_t>> letterIndex;
+  };
   vector<Group> residues;
+  residues.reserve(altCount / 4 + 4);
   std::unordered_map<ChainSeqKey, size_t, ChainSeqHash> index;
+  index.reserve(altCount / 2 + 8);
+  bool hasPrev = false;
   std::string_view prevChain;
   int prevSeq = 0;
   size_t prevG = 0;
-  bool havePrevG = false;
-  for (size_t i = 0; i < rows.size(); ++i) {
+  for (size_t i = 0; i < nRows; ++i) {
     if (!isAlt[i]) continue;
-    const std::string_view ch(rows[i].chain);
+    const std::string_view ch = rows[i].chain;
     const int sq = rows[i].seq;
     size_t gIdx;
-    if (havePrevG && sq == prevSeq && ch == prevChain) {
+    if (hasPrev && sq == prevSeq && ch == prevChain) {
       gIdx = prevG;
     } else {
-      auto [it, inserted] = index.try_emplace(ChainSeqKey{ch, sq}, residues.size());
-      if (inserted) residues.push_back({rows[i].chain, sq, {}, {}});
+      auto [it, ins] = index.emplace(ChainSeqKey{ch, sq}, residues.size());
+      if (ins) residues.emplace_back();
       gIdx = it->second;
+      hasPrev = true;
       prevChain = ch;
       prevSeq = sq;
       prevG = gIdx;
-      havePrevG = true;
     }
     Group& g = residues[gIdx];
-    auto [lit, lIns] = g.letters.try_emplace(rows[i].alt);
-    if (lIns) g.letterOrder.push_back(rows[i].alt);
-    lit->second.push_back(i);
-  }
-  std::unordered_set<string> scBonds;
-  if (const vector<string>* a1 = col(b, "struct_conn", "ptnr1_label_asym_id")) {
-    const vector<string>* s1L = col(b, "struct_conn", "ptnr1_label_seq_id");
-    const vector<string>* s1A = col(b, "struct_conn", "ptnr1_auth_seq_id");
-    const vector<string>* at1 = col(b, "struct_conn", "ptnr1_label_atom_id");
-    const vector<string>* a2 = col(b, "struct_conn", "ptnr2_label_asym_id");
-    const vector<string>* s2L = col(b, "struct_conn", "ptnr2_label_seq_id");
-    const vector<string>* s2A = col(b, "struct_conn", "ptnr2_auth_seq_id");
-    const vector<string>* at2 = col(b, "struct_conn", "ptnr2_label_atom_id");
-    scBonds.reserve(a1->size() * 2 + 4);
-    auto side = [](const vector<string>* asym, const vector<string>* lseq, const vector<string>* aseq,
-                   const vector<string>* atom, size_t k) {
-      string s = cell(lseq, k);
-      if (s == "." && aseq) s = cell(aseq, k);
-      string out = cell(asym, k);
-      out.push_back('\x00');
-      out.append(s);
-      out.push_back('\x00');
-      out.append(cell(atom, k));
-      return out;
-    };
-    for (size_t k = 0; k < a1->size(); ++k) {
-      const string p1 = side(a1, s1L, s1A, at1, k);
-      const string p2 = side(a2, s2L, s2A, at2, k);
-      string k1 = p1; k1.push_back('\x01'); k1.append(p2);
-      string k2 = p2; k2.push_back('\x01'); k2.append(p1);
-      scBonds.insert(std::move(k1));
-      scBonds.insert(std::move(k2));
+    const std::string_view alt = rows[i].alt;
+    size_t li = g.letterOrder.size();
+    if (g.letterIndex) {
+      auto [lit, lins] = g.letterIndex->emplace(alt, li);
+      if (lins) {
+        g.letterOrder.push_back(alt);
+        g.letterRows.emplace_back();
+      } else {
+        li = lit->second;
+      }
+    } else {
+      for (size_t q = 0; q < g.letterOrder.size(); ++q) {
+        if (g.letterOrder[q] == alt) { li = q; break; }
+      }
+      if (li == g.letterOrder.size()) {
+        g.letterOrder.push_back(alt);
+        g.letterRows.emplace_back();
+        if (g.letterOrder.size() > 16) {
+          g.letterIndex = std::make_unique<std::unordered_map<std::string_view, size_t>>();
+          g.letterIndex->reserve(g.letterOrder.size() * 2);
+          for (size_t q = 0; q < g.letterOrder.size(); ++q) g.letterIndex->emplace(g.letterOrder[q], q);
+        }
+      }
     }
+    g.letterRows[li].push_back(i);
   }
-  const size_t nG = residues.size();
-  vector<size_t> resOptOffset(nG + 1, 0);
-  for (size_t g = 0; g < nG; ++g) resOptOffset[g + 1] = resOptOffset[g] + residues[g].letterOrder.size();
-  const size_t totalOpts = resOptOffset[nG];
-  vector<size_t> optGroup(totalOpts);
-  vector<const string*> optLetter(totalOpts);
-  vector<const vector<size_t>*> optAtoms(totalOpts);
-  for (size_t g = 0; g < nG; ++g) {
-    const Group& gr = residues[g];
-    const size_t off = resOptOffset[g];
-    for (size_t li = 0; li < gr.letterOrder.size(); ++li) {
-      const size_t opt = off + li;
-      const string& l = gr.letterOrder[li];
-      optGroup[opt] = g;
-      optLetter[opt] = &l;
-      optAtoms[opt] = &gr.letters.at(l);
-    }
-  }
-  string scKeyBuf;
-  char numBuf[32];
-  auto bonded = [&](size_t i, uint8_t pkA, size_t j, uint8_t pkB) {
-    const Row& a = rows[i];
-    const Row& c = rows[j];
-    auto polyOut = [](uint8_t pk) -> std::string_view {
-      return pk == 1 ? std::string_view("C") : (pk == 2 ? std::string_view("O3'") : std::string_view{});
-    };
-    auto polyIn = [](uint8_t pk) -> std::string_view {
-      return pk == 1 ? std::string_view("N") : (pk == 2 ? std::string_view("P") : std::string_view{});
-    };
-    const std::string_view outA = polyOut(pkA), inA = polyIn(pkA);
-    const std::string_view outB = polyOut(pkB), inB = polyIn(pkB);
-    if ((!outA.empty() && a.atom == outA && c.atom == inB) || (!outB.empty() && c.atom == outB && a.atom == inA)) return true;
-    if (scBonds.empty()) return false;
-    auto appendKey = [&](const Row& r) {
-      scKeyBuf.append(r.chain);
-      scKeyBuf.push_back('\x00');
-      auto [p, ec] = std::to_chars(numBuf, numBuf + sizeof numBuf, r.seq);
-      (void)ec;
-      scKeyBuf.append(numBuf, (size_t)(p - numBuf));
-      scKeyBuf.push_back('\x00');
-      scKeyBuf.append(r.atom);
-    };
-    scKeyBuf.clear();
-    appendKey(a);
-    scKeyBuf.push_back('\x01');
-    appendKey(c);
-    return scBonds.count(scKeyBuf) > 0;
-  };
-  struct Item { size_t i, g, opt; uint8_t polyKind; };
-  vector<Item> valid;
-  valid.reserve(rows.size());
-  string prevComp;
-  uint8_t prevPolyKind = 0;
-  bool havePrevComp = false;
-  for (size_t g = 0; g < nG; ++g) {
-    const size_t off = resOptOffset[g];
-    const size_t nL = residues[g].letterOrder.size();
-    for (size_t li = 0; li < nL; ++li) {
-      const size_t opt = off + li;
-      for (size_t ri : *optAtoms[opt]) {
-        const Row& r = rows[ri];
-        if (std::isfinite(r.xyz[0]) && std::isfinite(r.xyz[1]) && std::isfinite(r.xyz[2])) {
-          if (!havePrevComp || r.comp != prevComp) {
-            prevComp = r.comp;
-            prevPolyKind = lookup.polyKindOfFast(r.comp);
-            havePrevComp = true;
+
+  const size_t G = residues.size();
+  struct ValidItem { double x, y, z; uint32_t g; };
+  struct CellCoord { int64_t x, y, z; };
+  vector<ValidItem> valid;
+  vector<CellCoord> validCell;
+  valid.reserve(altCount);
+  validCell.reserve(altCount);
+  for (size_t g = 0; g < G; ++g) {
+    for (size_t li = 0; li < residues[g].letterRows.size(); ++li) {
+      for (size_t i : residues[g].letterRows[li]) {
+        const double* c = rows[i].xyz;
+        if (std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2])) {
+          int64_t cell[3];
+          for (int axis = 0; axis < 3; ++axis) {
+            const double q = std::floor(c[axis] / 5.0);
+            // Keep +/-1 neighbour lookups inside signed int64 range.
+            if (!std::isfinite(q) || q < (double)(INT64_MIN / 2) || q > (double)(INT64_MAX / 2))
+              refuse("Coordinates out of range for altloc clash grid");
+            cell[axis] = (int64_t)q;
           }
-          valid.push_back({ri, g, opt, prevPolyKind});
+          valid.push_back({c[0], c[1], c[2], (uint32_t)g});
+          validCell.push_back({cell[0], cell[1], cell[2]});
         }
       }
     }
   }
-  auto cellOf = [](const double* c) {
-    CellKey out{0, 0, 0};
-    int64_t* dst[3] = {&out.x, &out.y, &out.z};
-    for (int k = 0; k < 3; ++k) {
-      const double q = std::floor(c[k] / 5.0);
-      // Keep +/-1 neighbour lookups inside signed int64 range.
-      if (!std::isfinite(q) || q < (double)(INT64_MIN / 2) || q > (double)(INT64_MAX / 2))
-        refuse("Coordinates out of range for altloc clash grid");
-      *dst[k] = (int64_t)q;
-    }
-    return out;
-  };
-  vector<CellKey> validCells(valid.size());
-  std::unordered_map<CellKey, vector<size_t>, CellHash> grid;
-  grid.reserve(valid.size() + 16);
-  for (size_t k = 0; k < valid.size(); ++k) {
-    validCells[k] = cellOf(rows[valid[k].i].xyz);
-    grid[validCells[k]].push_back(k);
-  }
-  struct Clash { size_t oi, oj, gi, gj; };
-  vector<Clash> clashList;
-  std::unordered_set<IntPairKey, IntPairHash> seenClash, prefSeen;
-  vector<std::pair<size_t, size_t>> prefs;
-  for (size_t k = 0; k < valid.size(); ++k) {
-    const Item& v = valid[k];
-    const double* c = rows[v.i].xyz;
-    const CellKey base = validCells[k];
-    for (int64_t dx = -1; dx <= 1; ++dx) for (int64_t dy = -1; dy <= 1; ++dy) for (int64_t dz = -1; dz <= 1; ++dz) {
-      auto it = grid.find({base.x + dx, base.y + dy, base.z + dz});
-      if (it == grid.end()) continue;
-      for (size_t m : it->second) {
-        if (m <= k) continue;
-        const Item& w = valid[m];
-        if (w.g == v.g) continue;
-        const double* d2 = rows[w.i].xyz;
-        const double dx0 = c[0] - d2[0];
-        if (std::abs(dx0) > 5.0) continue;
-        const double dy0 = c[1] - d2[1];
-        if (std::abs(dy0) > 5.0) continue;
-        const double dz0 = c[2] - d2[2];
-        if (std::abs(dz0) > 5.0) continue;
-        if (dx0 * dx0 + dy0 * dy0 + dz0 * dz0 > 26.0) continue;
-        const double d = lf::jsmath::hypot(dx0, dy0, dz0);
-        if (d <= 1.5 && !bonded(v.i, v.polyKind, w.i, w.polyKind)) {
-          const size_t lo = v.opt < w.opt ? v.opt : w.opt;
-          const size_t hi = v.opt < w.opt ? w.opt : v.opt;
-          if (seenClash.insert({lo, hi}).second) clashList.push_back({v.opt, w.opt, v.g, w.g});
-        }
-        if (d <= 5) {
-          const Group& gv = residues[v.g];
-          const Group& gw = residues[w.g];
-          const bool less = gv.chain < gw.chain || (gv.chain == gw.chain && gv.seq < gw.seq);
-          const size_t a = less ? v.g : w.g, c2 = less ? w.g : v.g;
-          if (prefSeen.insert({a, c2}).second) prefs.push_back({a, c2});
-        }
-      }
-    }
-  }
-  vector<vector<size_t>> clashAdj(totalOpts);
-  for (const Clash& c : clashList) {
-    const size_t lo = c.gi < c.gj ? c.gi : c.gj;
-    const size_t hi = c.gi < c.gj ? c.gj : c.gi;
-    if (prefSeen.count({lo, hi})) continue;
-    clashAdj[c.oi].push_back(c.oj);
-    clashAdj[c.oj].push_back(c.oi);
-  }
-  PyRandom rng(0);
-  vector<vector<size_t>> options(nG);
-  for (size_t g = 0; g < nG; ++g) {
-    const size_t off = resOptOffset[g];
-    const size_t nL = residues[g].letterOrder.size();
-    options[g].resize(nL);
-    for (size_t li = 0; li < nL; ++li) options[g][li] = off + li;
-    rng.shuffle(options[g]);
-  }
-  vector<size_t> parent(nG);
-  for (size_t g = 0; g < nG; ++g) parent[g] = g;
-  auto find = [&](size_t x) {
+
+  vector<uint32_t> parent(G);
+  vector<uint8_t> rank(G, 0);
+  for (size_t g = 0; g < G; ++g) parent[g] = (uint32_t)g;
+  auto dsuFind = [&](uint32_t x) noexcept -> uint32_t {
     while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
     return x;
   };
-  for (auto [a, c2] : prefs) parent[find(a)] = find(c2);
-  vector<size_t> rootOrder;
-  vector<vector<size_t>> groupMap(nG);
-  vector<uint8_t> hasGroup(nG, 0);
-  for (size_t g = 0; g < nG; ++g) {
-    const size_t r = find(g);
-    if (!hasGroup[r]) { hasGroup[r] = 1; rootOrder.push_back(r); }
-    groupMap[r].push_back(g);
-  }
-  vector<vector<size_t>> unions;
-  unions.reserve(rootOrder.size());
-  for (size_t r : rootOrder) unions.push_back(std::move(groupMap[r]));
-  rng.shuffle(unions);
-  vector<int64_t> assignedOpt(nG, -1);
-  auto countClashes = [&](size_t opt) {
-    int n = 0;
-    for (size_t other : clashAdj[opt]) {
-      if (assignedOpt[optGroup[other]] == (int64_t)other) ++n;
+  auto dsuUnion = [&](uint32_t a, uint32_t b) noexcept {
+    a = dsuFind(a);
+    b = dsuFind(b);
+    if (a == b) return;
+    if (rank[a] < rank[b]) std::swap(a, b);
+    parent[b] = a;
+    if (rank[a] == rank[b]) ++rank[a];
+  };
+
+  const size_t V = valid.size();
+  if (G > 1 && V > 1) {
+    struct CellMeta {
+      int64_t x, y, z;
+      double minX, maxX, minY, maxY, minZ, maxZ;
+      uint32_t start, count, firstG;
+      uint8_t singleG;
+    };
+    size_t cap = 16;
+    const size_t need = V * 2 + 4;
+    while (cap < need && cap <= (SIZE_MAX >> 2)) cap <<= 1;
+    const size_t mask = cap - 1;
+    vector<uint32_t> slotCell(cap, UINT32_MAX);
+    vector<CellMeta> cells;
+    cells.reserve(V);
+    vector<uint32_t> itemCell(V);
+    for (size_t k = 0; k < V; ++k) {
+      const CellCoord cc = validCell[k];
+      const ValidItem& vi = valid[k];
+      size_t slot = hashCell3(cc.x, cc.y, cc.z) & mask;
+      uint32_t cid;
+      while (true) {
+        const uint32_t cur = slotCell[slot];
+        if (cur == UINT32_MAX) {
+          cid = (uint32_t)cells.size();
+          slotCell[slot] = cid;
+          cells.push_back({cc.x, cc.y, cc.z, vi.x, vi.x, vi.y, vi.y, vi.z, vi.z, 0u, 1u, vi.g, 1u});
+          break;
+        }
+        CellMeta& cm = cells[cur];
+        if (cm.x == cc.x && cm.y == cc.y && cm.z == cc.z) {
+          cid = cur;
+          ++cm.count;
+          if (vi.x < cm.minX) cm.minX = vi.x;
+          if (vi.x > cm.maxX) cm.maxX = vi.x;
+          if (vi.y < cm.minY) cm.minY = vi.y;
+          if (vi.y > cm.maxY) cm.maxY = vi.y;
+          if (vi.z < cm.minZ) cm.minZ = vi.z;
+          if (vi.z > cm.maxZ) cm.maxZ = vi.z;
+          if (vi.g != cm.firstG) cm.singleG = 0u;
+          break;
+        }
+        slot = (slot + 1) & mask;
+      }
+      itemCell[k] = cid;
     }
-    return n;
-  };
-  auto findOptForLetter = [&](size_t g, const string& l) -> int64_t {
-    for (size_t opt : options[g]) if (*optLetter[opt] == l) return (int64_t)opt;
-    return -1;
-  };
+
+    const size_t nCells = cells.size();
+    vector<uint32_t> writePos(nCells);
+    uint32_t off = 0;
+    for (size_t c = 0; c < nCells; ++c) {
+      cells[c].start = off;
+      writePos[c] = off;
+      off += cells[c].count;
+    }
+    vector<ValidItem> gridItems(V);
+    for (size_t k = 0; k < V; ++k) {
+      gridItems[writePos[itemCell[k]]++] = valid[k];
+    }
+
+    auto findCell = [&](int64_t x, int64_t y, int64_t z) noexcept -> uint32_t {
+      size_t slot = hashCell3(x, y, z) & mask;
+      while (true) {
+        const uint32_t cur = slotCell[slot];
+        if (cur == UINT32_MAX) return UINT32_MAX;
+        const CellMeta& cm = cells[cur];
+        if (cm.x == x && cm.y == y && cm.z == z) return cur;
+        slot = (slot + 1) & mask;
+      }
+    };
+
+    // 1. Self-cell pairs (only needed for cells containing >= 2 distinct residues).
+    for (size_t c = 0; c < nCells; ++c) {
+      if (cells[c].singleG) continue;
+      const uint32_t s = cells[c].start;
+      const uint32_t e = s + cells[c].count;
+      for (uint32_t i = s; i < e; ++i) {
+        const uint32_t gi = gridItems[i].g;
+        uint32_t ri = dsuFind(gi);
+        const double* pi = &gridItems[i].x;
+        for (uint32_t j = i + 1; j < e; ++j) {
+          const uint32_t rj = dsuFind(gridItems[j].g);
+          if (ri == rj) continue;
+          if (within5Exact(pi, &gridItems[j].x)) {
+            dsuUnion(ri, rj);
+            ri = dsuFind(gi);
+          }
+        }
+      }
+    }
+
+    // 2. Half-space 13 forward neighbor offsets (every unordered adjacent cell pair checked once).
+    static constexpr int8_t kFwd[13][3] = {
+      {0, 0, 1},
+      {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
+      {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
+      {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
+      {1, 1, -1}, {1, 1, 0}, {1, 1, 1},
+    };
+    for (size_t c = 0; c < nCells; ++c) {
+      CellMeta& cm = cells[c];
+      const uint32_t cStart = cm.start;
+      const uint32_t cEnd = cStart + cm.count;
+      if (!cm.singleG) {
+        const uint32_t r0 = dsuFind(gridItems[cStart].g);
+        bool allSame = true;
+        for (uint32_t i = cStart + 1; i < cEnd; ++i) {
+          if (dsuFind(gridItems[i].g) != r0) { allSame = false; break; }
+        }
+        if (allSame) { cm.singleG = 1u; cm.firstG = r0; }
+      }
+      const bool cSingle = (cm.singleG != 0);
+      for (int o = 0; o < 13; ++o) {
+        const uint32_t nb = findCell(cm.x + kFwd[o][0], cm.y + kFwd[o][1], cm.z + kFwd[o][2]);
+        if (nb == UINT32_MAX) continue;
+        CellMeta& nm = cells[nb];
+        // Exact IEEE-monotonic AABB rejection: if min(b) - max(a) > 5.0 then every pair has |dx| > 5.0.
+        if (nm.minX - cm.maxX > 5.0 || cm.minX - nm.maxX > 5.0 ||
+            nm.minY - cm.maxY > 5.0 || cm.minY - nm.maxY > 5.0 ||
+            nm.minZ - cm.maxZ > 5.0 || cm.minZ - nm.maxZ > 5.0) continue;
+        bool nbSingle = (nm.singleG != 0);
+        const uint32_t nbStart = nm.start;
+        const uint32_t nbEnd = nbStart + nm.count;
+        if (!nbSingle) {
+          const uint32_t nr0 = dsuFind(gridItems[nbStart].g);
+          bool allSame = true;
+          for (uint32_t j = nbStart + 1; j < nbEnd; ++j) {
+            if (dsuFind(gridItems[j].g) != nr0) { allSame = false; break; }
+          }
+          if (allSame) {
+            nm.singleG = 1u;
+            nm.firstG = nr0;
+            nbSingle = true;
+          }
+        }
+        uint32_t nbRoot = nbSingle ? dsuFind(nm.firstG) : UINT32_MAX;
+        if (cSingle && nbSingle && dsuFind(cm.firstG) == nbRoot) continue;
+        bool mergedPair = false;
+        for (uint32_t i = cStart; i < cEnd && !mergedPair; ++i) {
+          const uint32_t gi = gridItems[i].g;
+          uint32_t ri = dsuFind(gi);
+          if (nbSingle && ri == nbRoot) continue;
+          const double* pi = &gridItems[i].x;
+          if (nm.minX - pi[0] > 5.0 || pi[0] - nm.maxX > 5.0 ||
+              nm.minY - pi[1] > 5.0 || pi[1] - nm.maxY > 5.0 ||
+              nm.minZ - pi[2] > 5.0 || pi[2] - nm.maxZ > 5.0) continue;
+          for (uint32_t j = nbStart; j < nbEnd; ++j) {
+            const uint32_t rj = dsuFind(gridItems[j].g);
+            if (ri == rj) continue;
+            if (within5Exact(pi, &gridItems[j].x)) {
+              dsuUnion(ri, rj);
+              ri = dsuFind(gi);
+              if (nbSingle) {
+                nbRoot = ri;
+                if (cSingle) mergedPair = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  PyRandom rng(0);
+  vector<vector<uint32_t>> optIdx(G);
+  for (size_t g = 0; g < G; ++g) {
+    const size_t m = residues[g].letterOrder.size();
+    optIdx[g].resize(m);
+    for (size_t q = 0; q < m; ++q) optIdx[g][q] = (uint32_t)q;
+    rng.shuffle(optIdx[g]);
+  }
+  vector<int> rootToUnion(G, -1);
+  vector<vector<size_t>> unions;
+  unions.reserve(G);
+  for (size_t g = 0; g < G; ++g) {
+    const uint32_t r = dsuFind((uint32_t)g);
+    int ui = rootToUnion[r];
+    if (ui < 0) {
+      ui = (int)unions.size();
+      rootToUnion[r] = ui;
+      unions.emplace_back();
+    }
+    unions[(size_t)ui].push_back(g);
+  }
+  rng.shuffle(unions);
+
+  vector<int> chosenLetter(G, -1);
+  vector<std::pair<std::string_view, int>> candidates;
+  vector<std::string_view> rawLetters;
   for (auto& group : unions) {
     rng.shuffle(group);
     if (group.size() == 1) {
       const size_t g = group[0];
-      size_t best = options[g][0];
-      int bestScore = countClashes(best);
-      for (size_t q = 1; q < options[g].size(); ++q) {
-        const int s = countClashes(options[g][q]);
-        if (s < bestScore) { best = options[g][q]; bestScore = s; }
-      }
-      assignedOpt[g] = (int64_t)best;
+      chosenLetter[g] = (int)optIdx[g][0];
     } else {
-      std::set<string> all;
-      for (size_t g : group) for (size_t opt : options[g]) all.insert(*optLetter[opt]);
-      vector<string> candidates(all.begin(), all.end());
-      rng.shuffle(candidates);
-      auto score = [&](const string& l) {
-        int supporters = 0, total = 0;
-        for (size_t g : group) {
-          const int64_t opt = findOptForLetter(g, l);
-          if (opt >= 0) { ++supporters; total += countClashes((size_t)opt); }
-        }
-        return std::make_pair(-supporters, total);
-      };
-      string best = candidates[0];
-      auto bestScore = score(best);
-      for (size_t q = 1; q < candidates.size(); ++q) {
-        const auto s = score(candidates[q]);
-        if (s < bestScore) { best = candidates[q]; bestScore = s; }
-      }
+      rawLetters.clear();
       for (size_t g : group) {
-        const int64_t opt = findOptForLetter(g, best);
-        if (opt >= 0) assignedOpt[g] = opt;
+        for (std::string_view l : residues[g].letterOrder) rawLetters.push_back(l);
+      }
+      std::sort(rawLetters.begin(), rawLetters.end());
+      candidates.clear();
+      for (size_t i = 0; i < rawLetters.size(); ) {
+        size_t j = i + 1;
+        while (j < rawLetters.size() && rawLetters[j] == rawLetters[i]) ++j;
+        candidates.push_back({rawLetters[i], (int)(j - i)});
+        i = j;
+      }
+      rng.shuffle(candidates);
+      size_t bestIdx = 0;
+      int bestSupp = candidates[0].second;
+      for (size_t q = 1; q < candidates.size(); ++q) {
+        if (candidates[q].second > bestSupp) {
+          bestSupp = candidates[q].second;
+          bestIdx = q;
+        }
+      }
+      const std::string_view best = candidates[bestIdx].first;
+      for (size_t g : group) {
+        const Group& gr = residues[g];
+        if (gr.letterIndex) {
+          auto it = gr.letterIndex->find(best);
+          if (it != gr.letterIndex->end()) chosenLetter[g] = (int)it->second;
+        } else {
+          for (size_t li = 0; li < gr.letterOrder.size(); ++li) {
+            if (gr.letterOrder[li] == best) { chosenLetter[g] = (int)li; break; }
+          }
+        }
       }
     }
   }
-  int unresolved = 0;
-  for (size_t g = 0; g < nG; ++g) if (assignedOpt[g] >= 0) unresolved += countClashes((size_t)assignedOpt[g]);
-  if (unresolved > 0) {
-    refuse("No fully clash-free altloc assignment found for " + std::to_string(nG) + " residues. " +
-           std::to_string(unresolved / 2) + " unresolved clashes remain.");
+
+  keep.resize(nRows);
+  for (size_t i = 0; i < nRows; ++i) keep[i] = !isAlt[i];
+  for (size_t g = 0; g < G; ++g) {
+    if (chosenLetter[g] >= 0) {
+      for (size_t i : residues[g].letterRows[(size_t)chosenLetter[g]]) keep[i] = 1;
+    }
   }
-  vector<char> keep(rows.size());
-  for (size_t i = 0; i < rows.size(); ++i) keep[i] = !isAlt[i];
-  for (size_t g = 0; g < nG; ++g) {
-    if (assignedOpt[g] >= 0) for (size_t i : *optAtoms[(size_t)assignedOpt[g]]) keep[i] = 1;
-  }
+  return true;
+}
+
+}  // namespace detail
+
+/** `select_altlocs_clash_aware(seed=0)` (fresh.js `selectAltlocsClashAware`). */
+inline vector<Row> selectAltlocsClashAware(const vector<Row>& rows, const cif::Block& b, const Lookup& lookup) {
+  (void)b;
+  (void)lookup;
+  vector<char> keep;
+  if (!detail::selectAltlocsClashAwareMask(rows, keep)) return rows;
   vector<Row> out;
   out.reserve(rows.size());
   for (size_t i = 0; i < rows.size(); ++i) if (keep[i]) out.push_back(rows[i]);
@@ -775,14 +868,26 @@ inline cif::Block prepareFreshBlock(const cif::Block& block, const vector<cif::B
     rows.push_back(std::move(w));
   }
   if (colAlt) {
-    bool anyAlt = false;
-    for (size_t i = 0; i < rows.size(); ++i) {
-      const string& a = rows[i].alt;
-      if (!a.empty() && !(a.size() == 1 && (a[0] == '.' || a[0] == '?' || a[0] == ' '))) { anyAlt = true; break; }
+    vector<char> keepAlt;
+    if (detail::selectAltlocsClashAwareMask(rows, keepAlt)) {
+      size_t write = 0;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        // Hydrogens stay until the link products are built (links.h), which count them.
+        if (!keepAlt[i] || rows[i].comp == "HOH" || rows[i].comp == "DOD") continue;
+        if (write != i) rows[write] = std::move(rows[i]);
+        ++write;
+      }
+      rows.resize(write);
+    } else {
+      size_t write = 0;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].comp == "HOH" || rows[i].comp == "DOD") continue;
+        if (write != i) rows[write] = std::move(rows[i]);
+        ++write;
+      }
+      rows.resize(write);
     }
-    if (anyAlt) rows = selectAltlocsClashAware(rows, block, lookup);
-  }
-  {
+  } else {
     size_t write = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
       // Hydrogens stay until the link products are built (links.h), which count them.
