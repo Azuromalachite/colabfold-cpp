@@ -387,21 +387,41 @@ inline string stripComment(const string& line) {
 inline Json scalarView(std::string_view raw) {
   const std::string_view s = detail::trimView(raw);
   if (s.empty()) return Json{};
-  if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
-    const std::string_view inner = s.substr(1, s.size() - 2);
+  if (s.front() == '"' || s.front() == '\'') {
+    const char q = s.front();
     string out;
-    out.reserve(inner.size());
-    if (s.front() == '\'') {
-      for (size_t i = 0; i < inner.size(); ++i) {
-        out.push_back(inner[i]);
-        if (inner[i] == '\'' && i + 1 < inner.size() && inner[i + 1] == '\'') ++i;
+    out.reserve(s.size());
+    bool closed = false;
+    if (q == '\'') {
+      for (size_t i = 1; i < s.size(); ++i) {
+        if (s[i] == '\'') {
+          if (i + 1 < s.size() && s[i + 1] == '\'') {
+            out.push_back('\'');
+            ++i;
+            continue;
+          }
+          if (i != s.size() - 1) throw std::runtime_error("Trailing characters after YAML quoted string");
+          closed = true;
+          break;
+        }
+        out.push_back(s[i]);
       }
     } else {
-      for (size_t i = 0; i < inner.size(); ++i) {
-        if (inner[i] == '\\' && i + 1 < inner.size()) { out.push_back(inner[++i]); continue; }
-        out.push_back(inner[i]);
+      for (size_t i = 1; i < s.size(); ++i) {
+        if (s[i] == '\\') {
+          if (i + 1 >= s.size()) throw std::runtime_error("Unclosed YAML quoted string");
+          out.push_back(s[++i]);
+          continue;
+        }
+        if (s[i] == '"') {
+          if (i != s.size() - 1) throw std::runtime_error("Trailing characters after YAML quoted string");
+          closed = true;
+          break;
+        }
+        out.push_back(s[i]);
       }
     }
+    if (!closed) throw std::runtime_error("Unclosed YAML quoted string");
     return strMove(std::move(out));
   }
   if (s == "true" || s == "True" || s == "TRUE") return boolean(true);

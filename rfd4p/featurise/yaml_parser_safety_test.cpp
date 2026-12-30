@@ -80,5 +80,19 @@ int main() {
     require(bigNeg.isNumber() && bigNeg.n == -1e20, "-1e20 integer scalar must not clamp to LLONG_MIN");
   }
   std::printf("PASS large integer scalar precision\n");
+
+  // 4. Unclosed escaped quotes & adjacent quoted tokens in scalarView / parseSpec
+  {
+    expectThrows([] { (void)scalar("\"abc\\\""); }, "unclosed escaped quote must throw");
+    expectThrows([] { (void)flow("\"abc\\\""); }, "flow unclosed escaped quote must throw");
+    expectThrows([] { (void)parseSpec("k: \"a\" \"b\"\n"); }, "adjacent double-quoted scalars must throw");
+    expectThrows([] { (void)parseSpec("k: 'a' 'b'\n"); }, "adjacent single-quoted scalars must throw");
+    // Controls: valid escaped quotes & empty quotes continue to pass cleanly.
+    require(scalar("\"\"").s == "", "empty double-quoted string");
+    require(scalar("''").s == "", "empty single-quoted string");
+    require(scalar("\"say \\\"hi\\\"\"").s == "say \"hi\"", "valid escaped double quotes");
+    require(scalar("'it''s ok'").s == "it's ok", "valid escaped single quotes");
+  }
+  std::printf("PASS quoted scalar boundary checks\n");
   return 0;
 }
