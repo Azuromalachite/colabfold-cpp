@@ -355,7 +355,9 @@ inline std::map<std::string, std::string> readComponents(const std::string& path
   for (size_t k = 0; k < starts.size(); ++k) {
     const std::string block = text.substr(starts[k], (k + 1 < starts.size() ? starts[k + 1] : text.size()) - starts[k]);
     const size_t eol = block.find('\n');
-    out.emplace(block.substr(5, eol - 5), block);
+    std::string code = eol == std::string::npos ? block.substr(5) : block.substr(5, eol - 5);
+    while (!code.empty() && std::isspace((unsigned char)code.back())) code.pop_back();
+    out.emplace(std::move(code), block);
   }
   return out;
 }
@@ -1806,6 +1808,15 @@ struct Scores {
   std::string chainOfInterest;
 };
 
+inline void writeFileChecked(const std::string& path, const std::string& content) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) refuse("cannot open '" + path + "' for writing: " + std::strerror(errno));
+  out.write(content.data(), (std::streamsize)content.size());
+  out.flush();
+  out.close();
+  if (!out) refuse("cannot write '" + path + "': " + std::strerror(errno));
+}
+
 /**
  * Refold one design with every oracle its tags admit and score it: the oracles' confidences
  * (`<key>.<metric>`), the refolding RMSDs and the pass criteria, merged as
@@ -1820,7 +1831,12 @@ inline Scores refoldDesign(const Array& full, const std::vector<double>& fullCwi
   Scores scores;
   Values& out = scores.values;
   if (active.empty()) return scores;
-  mkdir(run.dir.c_str(), 0755);
+  if (mkdir(run.dir.c_str(), 0755) != 0) {
+    const int err = errno;
+    struct stat st{};
+    if (err != EEXIST || stat(run.dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+      refuse("cannot create oracle directory '" + run.dir + "': " + std::strerror(err));
+  }
   // The design as the oracle is handed it (`remove_terminal_oxygen_atoms`), its coordinates-with-insertion beside it.
   const std::vector<int> keep = withoutTerminalOxygens(full);
   const Array design = subset(full, keep);
@@ -1848,7 +1864,7 @@ inline Scores refoldDesign(const Array& full, const std::vector<double>& fullCwi
     const Prepared p = af2 ? prepareAf2(input, *spec, stem(run, *spec), inputCwi)
                            : prepare(input, *spec, stem(run, *spec), run.seed, run.components);
     const std::string base = run.dir + "/" + stem(run, *spec);
-    std::ofstream(base + "_job.json") << p.job << "\n";
+    writeFileChecked(base + "_job.json", p.job + "\n");
     if (spec->saveId.empty()) {
       const auto [c, u] = chainOfInterestOf(p.design);
       chainOfInterest = u ? c : "";
@@ -1907,7 +1923,7 @@ inline Scores refoldDesign(const Array& full, const std::vector<double>& fullCwi
     alignToInputFrame(p.design, inputCwi, r.coord);
     // As the refolded mmCIF stores it, which is what upstream's refolding metrics read back.
     for (double& v : r.coord) if (std::isfinite(v)) v = strtod(fixed3(v).c_str(), nullptr);
-    std::ofstream(base + "_refolded.cif") << refoldCif(p.design, r.coord, r.plddt);
+    writeFileChecked(base + "_refolded.cif", refoldCif(p.design, r.coord, r.plddt));
     for (const auto& [k, v] : r.confidences) out.push_back({r.label() + "." + k, v});
     refolds.push_back(std::move(r));
   }
