@@ -3383,6 +3383,10 @@ inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainO
   if (chainOfColumn && (int)chainOfColumn->size() < parsed.length)
     throw std::runtime_error("the alignment has " + std::to_string(parsed.length) + " columns and the chains " +
                              std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
+  if (columnKinds && (int)columnKinds->size() < parsed.length)
+    throw std::runtime_error("the alignment is " + std::to_string(parsed.length) + " columns and its chains " +
+                             std::to_string(columnKinds->size()));
+  const int effCap = std::max(0, cap);
   struct Range { int chain, from, to; };
   std::vector<Range> ranges;
   for (int c = 0; c < parsed.length; ++c) {
@@ -3398,12 +3402,12 @@ inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainO
     const int w = r.to - r.from;
     std::vector<int> kept;
     if (capped) {
-      const int limit = std::min(cap, parsed.depth);
+      const int limit = std::max(0, std::min(effCap, parsed.depth));
       kept.reserve((size_t)limit);
       std::unordered_set<std::string_view> seen;
       seen.reserve((size_t)limit);
       int taken = 0;
-      for (int row = 0; row < parsed.depth && taken < cap; ++row) {
+      for (int row = 0; row < parsed.depth && taken < effCap; ++row) {
         std::string_view sv(parsed.sequences[row].data() + r.from, (size_t)w);
         if (row > 0 && detail::allGaps(sv)) continue;
         ++taken;
@@ -3878,6 +3882,10 @@ inline FlatA3m capMainMsaFlatImpl(FlatA3m& parsed, int cap, const std::vector<in
   if (chainOfColumn && (int)chainOfColumn->size() < parsed.length)
     throw std::runtime_error("the alignment has " + std::to_string(parsed.length) + " columns and the chains " +
                              std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
+  if (columnKinds && (int)columnKinds->size() < parsed.length)
+    throw std::runtime_error("the alignment is " + std::to_string(parsed.length) + " columns and its chains " +
+                             std::to_string(columnKinds->size()));
+  const int effCap = std::max(0, cap);
   struct Range { int chain, from, to; };
   std::vector<Range> ranges;
   for (int c = 0; c < parsed.length; ++c) {
@@ -3899,14 +3907,14 @@ inline FlatA3m capMainMsaFlatImpl(FlatA3m& parsed, int cap, const std::vector<in
       const int w = r.to - r.from;
       std::vector<int> kept;
       if (capped) {
-        const int limit = std::min(cap, parsed.depth);
+        const int limit = std::max(0, std::min(effCap, parsed.depth));
         kept.reserve((size_t)limit);
         FixedSliceSet seen;
         seen.init((size_t)limit, (const char*)parsed.seq.data(), (size_t)parsed.length, nullptr, 0, (size_t)r.from, (size_t)w);
         int taken = 0;
         size_t rowStart = 0;
-        while (rowStart < (size_t)parsed.depth && taken < cap) {
-          const size_t need = (size_t)(cap - taken);
+        while (rowStart < (size_t)parsed.depth && taken < effCap) {
+          const size_t need = (size_t)(effCap - taken);
           const size_t rem = (size_t)parsed.depth - rowStart;
           const size_t batch = std::min(rem, need + std::max<size_t>(256, need / 4));
           hashes.resize(batch);
@@ -3919,7 +3927,7 @@ inline FlatA3m capMainMsaFlatImpl(FlatA3m& parsed, int cap, const std::vector<in
               hashes[i] = hashBytes(p, (size_t)w);
             }
           });
-          for (size_t i = 0; i < batch && taken < cap; ++i) {
+          for (size_t i = 0; i < batch && taken < effCap; ++i) {
             if (i + 16 < batch && !skip[i + 16]) seen.prefetchSlot(hashes[i + 16]);
             if (skip[i]) continue;
             ++taken;
@@ -3950,12 +3958,12 @@ inline FlatA3m capMainMsaFlatImpl(FlatA3m& parsed, int cap, const std::vector<in
         const int w = r.to - r.from;
         std::vector<int> kept;
         if (capped) {
-          const int limit = std::min(cap, parsed.depth);
+          const int limit = std::max(0, std::min(effCap, parsed.depth));
           kept.reserve((size_t)limit);
           FixedSliceSet seen;
           if (!keepRepeats) seen.init((size_t)limit, (const char*)parsed.seq.data(), (size_t)parsed.length, nullptr, 0, (size_t)r.from, (size_t)w);
           int taken = 0;
-          for (int row = 0; row < parsed.depth && taken < cap; ++row) {
+          for (int row = 0; row < parsed.depth && taken < effCap; ++row) {
             std::string_view sv(parsed.rowSeq(row) + r.from, (size_t)w);
             if (row > 0 && allGaps(sv)) continue;
             ++taken;
