@@ -246,12 +246,16 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
   pairs.clear(); threshold.clear(); group.clear(); negation.clear();
   int unionIndex = 0;
   // one row's whole atom product, in one group, as Boltz's cartesian_prod emits it (token1's atoms outermost)
-  auto product = [&](int i, int j, double d) {
-    for (int a : t.atomSlots[i])
-      for (int b : t.atomSlots[j]) {
-        pairs.push_back((float)a); pairs.push_back((float)b);
-        threshold.push_back((float)d); group.push_back((float)unionIndex); negation.push_back(1.f);
+  auto emitProduct = [&](const std::vector<int>& as, const std::vector<int>& bs, double d) {
+    const float fd = (float)d;
+    const float fg = (float)unionIndex;
+    for (int a : as) {
+      const float fa = (float)a;
+      for (int b : bs) {
+        pairs.push_back(fa); pairs.push_back((float)b);
+        threshold.push_back(fd); group.push_back(fg); negation.push_back(1.f);
       }
+    }
     ++unionIndex;
   };
   for (size_t k = 0; k < cs.size(); ++k) {
@@ -275,13 +279,7 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
       for (int p = 0; p < t.tokens; ++p) {
         if (!wanted[(size_t)p]) continue;
         if (t.atomSlots[p].empty()) throw std::runtime_error(where + ": a forced pocket names a token with no atom");
-        for (int a : binderAtoms)
-          for (int b : t.atomSlots[p]) {
-            pairs.push_back((float)a); pairs.push_back((float)b);
-            threshold.push_back((float)cs[k].maxDistance);
-            group.push_back((float)unionIndex); negation.push_back(1.f);
-          }
-        ++unionIndex;
+        emitProduct(binderAtoms, t.atomSlots[p], cs[k].maxDistance);
       }
       continue;
     }
@@ -289,7 +287,7 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
     const int j = boltzTokens(t, cs[k].token2, where + " token2")[0];
     if (t.atomSlots[i].empty() || t.atomSlots[j].empty())
       throw std::runtime_error(where + ": a forced contact names a token with no atom");
-    product(i, j, cs[k].maxDistance);
+    emitProduct(t.atomSlots[i], t.atomSlots[j], cs[k].maxDistance);
   }
 }
 // boltz2's and protenix2's physical guidance: built in, and on only for a job that asks (--physical-guidance).
@@ -380,6 +378,7 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
   out.index.resize(n);
   const float* clsData = classes.data();
   float* idxData = out.index.data();
+  int last = -1;  // Keep a row index across vector growth.
   int hot[2] = {-1, -1};  // cached row slots for CC_UNSPECIFIED (0) and CC_UNSELECTED (1)
   float hotZero = -1.f;   // value mapped to row 0 (no lookup and no write needed)
   for (size_t p = 0; p < n; ++p) {
@@ -403,9 +402,13 @@ inline ContactTable boltz2ContactTable(const std::vector<float>& classes, const 
       if (cls >= 2 && p >= threshold.size())
         throw std::runtime_error("boltz2ContactTable: threshold length shorter than classes");
       auto key = std::make_pair(cls, cls >= 2 ? threshold[p] : 0.f);
-      auto [it, ins] = keys.emplace(key, (int)rows.size());
-      if (ins) rows.push_back(key);
-      at = it->second;
+      if (last >= 0 && rows[last].first == cls && floatTableKeyCmp(rows[last].second, key.second) == 0) {
+        at = last;
+      } else {
+        auto [it, ins] = keys.try_emplace(key, (int)rows.size());
+        if (ins) rows.push_back(key);
+        at = last = it->second;
+      }
     }
     if (at != 0) idxData[p] = (float)at;
   }
@@ -461,6 +464,7 @@ inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const
   };
   std::map<std::pair<float, float>, int, Chai1RestraintKeyLess> keys;
   std::vector<std::pair<float, float>> rows{{-1.f, -1.f}};
+  int last = 0;
   const size_t n = contact.size();
   out.index.resize(n);
   const float *cData = contact.data(), *pData = pocket.data();
@@ -469,9 +473,12 @@ inline ContactTable chai1RestraintTable(const std::vector<float>& contact, const
     while (p < n && cData[p] == -1.f && pData[p] == -1.f) ++p;  // row 0; out.index is already zero-initialized
     if (p == n) break;
     auto key = std::make_pair(cData[p], pData[p]);
-    auto [it, ins] = keys.emplace(key, (int)rows.size());
-    if (ins) rows.push_back(key);
-    idxData[p] = (float)it->second;
+    if (floatTableKeyCmp(rows[last].first, key.first) || floatTableKeyCmp(rows[last].second, key.second)) {
+      auto [it, ins] = keys.try_emplace(key, (int)rows.size());
+      if (ins) rows.push_back(key);
+      last = it->second;
+    }
+    idxData[p] = (float)last;
   }
   out.entries = (int)rows.size();
   out.table.assign((size_t)rows.size() * C, 0.f);
