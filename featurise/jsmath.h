@@ -24,27 +24,32 @@
 
 namespace lf::jsmath {
 
-inline int32_t hi(double x) { uint64_t b; std::memcpy(&b, &x, 8); return (int32_t)(b >> 32); }
-inline uint32_t lo(double x) { uint64_t b; std::memcpy(&b, &x, 8); return (uint32_t)b; }
-inline double words(uint32_t h, uint32_t l) { uint64_t b = ((uint64_t)h << 32) | l; double x; std::memcpy(&x, &b, 8); return x; }
-inline double withLow(double x, uint32_t l) { return words((uint32_t)hi(x), l); }
+inline uint64_t toBits(double x) noexcept { uint64_t b; std::memcpy(&b, &x, 8); return b; }
+inline double fromBits(uint64_t b) noexcept { double x; std::memcpy(&x, &b, 8); return x; }
+inline int32_t hi(double x) noexcept { return static_cast<int32_t>(toBits(x) >> 32); }
+inline uint32_t lo(double x) noexcept { return static_cast<uint32_t>(toBits(x)); }
+inline double words(uint32_t h, uint32_t l) noexcept { return fromBits((static_cast<uint64_t>(h) << 32) | l); }
+inline double withLow(double x, uint32_t l) noexcept { return fromBits((toBits(x) & 0xFFFFFFFF00000000ULL) | l); }
 
 inline double kernelSin(double x, double y, int iy) {
-  const double half = 5.00000000000000000000e-01, S1 = words(0xBFC55555, 0x55555549), S2 = words(0x3F811111, 0x1110F8A6),
-               S3 = words(0xBF2A01A0, 0x19C161D5), S4 = words(0x3EC71DE3, 0x57B1FE7D), S5 = words(0xBE5AE5E6, 0x8A2B9CEB),
-               S6 = words(0x3DE5D93A, 0x5ACFD57C);
-  int32_t ix = hi(x) & 0x7FFFFFFF;
-  if (ix < 0x3E400000 && (int)x == 0) return x;
+  constexpr double half = 0.5,
+                   S1 = -0x1.5555555555549p-3, S2 = 0x1.111111110f8a6p-7,
+                   S3 = -0x1.a01a019c161d5p-13, S4 = 0x1.71de357b1fe7dp-19,
+                   S5 = -0x1.ae5e68a2b9cebp-26, S6 = 0x1.5d93a5acfd57cp-33;
+  const uint64_t ax = toBits(x) & 0x7FFFFFFFFFFFFFFFULL;
+  if (ax < 0x3E40000000000000ULL) return x;
   double z = x * x, v = z * x, r = S2 + z * (S3 + z * (S4 + z * (S5 + z * S6)));
   if (iy == 0) return x + v * (S1 + z * r);
   return x - ((z * (half * y - v * r) - y) - v * S1);
 }
 
 inline double kernelCos(double x, double y) {
-  const double one = 1.0, C1 = words(0x3FA55555, 0x5555554C), C2 = words(0xBF56C16C, 0x16C15177), C3 = words(0x3EFA01A0, 0x19CB1590),
-               C4 = words(0xBE927E4F, 0x809C52AD), C5 = words(0x3E21EE9E, 0xBDB4B1C4), C6 = words(0xBDA8FAE9, 0xBE8838D4);
-  int32_t ix = hi(x) & 0x7FFFFFFF;
-  if (ix < 0x3E400000 && (int)x == 0) return one;
+  constexpr double one = 1.0,
+                   C1 = 0x1.555555555554cp-5, C2 = -0x1.6c16c16c15177p-10,
+                   C3 = 0x1.a01a019cb1590p-16, C4 = -0x1.27e4f809c52adp-22,
+                   C5 = 0x1.1ee9ebdb4b1c4p-29, C6 = -0x1.8fae9be8838d4p-37;
+  const int32_t ix = hi(x) & 0x7FFFFFFF;
+  if (ix < 0x3E400000) return one;
   double z = x * x, r = z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * C6)))));
   if (ix < 0x3FD33333) return one - (0.5 * z - (z * r - x * y));
   double qx = ix > 0x3FE90000 ? 0.28125 : words((uint32_t)(ix - 0x00200000), 0);
@@ -54,14 +59,16 @@ inline double kernelCos(double x, double y) {
 
 // __ieee754_rem_pio2 for |x| up to 2^19 (pi/2) - a conformer's angles are nowhere near; beyond that it refuses
 inline int remPio2(double x, double* y) {
-  static const int32_t npio2_hw[] = {
+  static constexpr int32_t npio2_hw[] = {
     0x3FF921FB, 0x400921FB, 0x4012D97C, 0x401921FB, 0x401F6A7A, 0x4022D97C, 0x4025FDBB, 0x402921FB, 0x402C463A, 0x402F6A7A,
     0x4031475C, 0x4032D97C, 0x40346B9C, 0x4035FDBB, 0x40378FDB, 0x403921FB, 0x403AB41B, 0x403C463A, 0x403DD85A, 0x403F6A7A,
     0x40407E4C, 0x4041475C, 0x4042106C, 0x4042D97C, 0x4043A28C, 0x40446B9C, 0x404534AC, 0x4045FDBB, 0x4046C6CB, 0x40478FDB,
     0x404858EB, 0x404921FB};
-  const double half = 0.5, invpio2 = words(0x3FE45F30, 0x6DC9C883), pio2_1 = words(0x3FF921FB, 0x54400000),
-               pio2_1t = words(0x3DD0B461, 0x1A626331), pio2_2 = words(0x3DD0B461, 0x1A600000), pio2_2t = words(0x3BA3198A, 0x2E037073),
-               pio2_3 = words(0x3BA3198A, 0x2E000000), pio2_3t = words(0x397B839A, 0x252049C1);
+  constexpr double half = 0.5,
+                   invpio2 = 0x1.45f306dc9c883p-1, pio2_1 = 0x1.921fb54400000p+0,
+                   pio2_1t = 0x1.0b4611a626331p-34, pio2_2 = 0x1.0b4611a600000p-34,
+                   pio2_2t = 0x1.3198a2e037073p-69, pio2_3 = 0x1.3198a2e000000p-69,
+                   pio2_3t = 0x1.b839a252049c1p-104;
   int32_t hx = hi(x), ix = hx & 0x7FFFFFFF;
   if (ix <= 0x3FE921FB) { y[0] = x; y[1] = 0; return 0; }
   if (ix < 0x4002D97C) {
@@ -126,11 +133,11 @@ inline double cos(double x) {
 }
 
 namespace detail {
-inline const double pS0 = words(0x3FC55555, 0x55555555), pS1 = words(0xBFD4D612, 0x03EB6F7D), pS2 = words(0x3FC9C155, 0x0E884455),
-                    pS3 = words(0xBFA48228, 0xB5688F3B), pS4 = words(0x3F49EFE0, 0x7501B288), pS5 = words(0x3F023DE1, 0x0DFDF709),
-                    qS1 = words(0xC0033A27, 0x1C8A2D4B), qS2 = words(0x40002AE5, 0x9C598AC8), qS3 = words(0xBFE6066C, 0x1B8D0159),
-                    qS4 = words(0x3FB3B8C5, 0xB12E9282), pio2_hi = words(0x3FF921FB, 0x54442D18),
-                    pio2_lo = words(0x3C91A626, 0x33145C07), pio4_hi = words(0x3FE921FB, 0x54442D18), pi = words(0x400921FB, 0x54442D18);
+inline constexpr double pS0 = 0x1.5555555555555p-3, pS1 = -0x1.4d61203eb6f7dp-2, pS2 = 0x1.9c1550e884455p-3,
+                        pS3 = -0x1.48228b5688f3bp-5, pS4 = 0x1.9efe07501b288p-11, pS5 = 0x1.23de10dfdf709p-15,
+                        qS1 = -0x1.33a271c8a2d4bp+1, qS2 = 0x1.02ae59c598ac8p+1, qS3 = -0x1.6066c1b8d0159p-1,
+                        qS4 = 0x1.3b8c5b12e9282p-4, pio2_hi = 0x1.921fb54442d18p+0,
+                        pio2_lo = 0x1.1a62633145c07p-54, pio4_hi = 0x1.921fb54442d18p-1, pi = 0x1.921fb54442d18p+1;
 inline double P(double t) { return t * (pS0 + t * (pS1 + t * (pS2 + t * (pS3 + t * (pS4 + t * pS5))))); }
 inline double Q(double t) { return 1.0 + t * (qS1 + t * (qS2 + t * (qS3 + t * qS4))); }
 }  // namespace detail
@@ -186,18 +193,19 @@ inline double acos(double x) {
 
 // Math.atan (fdlibm s_atan.c)
 inline double atan(double x) {
-  static const double atanhi[] = {words(0x3FDDAC67, 0x0561BB4F), words(0x3FE921FB, 0x54442D18), words(0x3FEF730B, 0xD281F69B),
-                                  words(0x3FF921FB, 0x54442D18)};
-  static const double atanlo[] = {words(0x3C7A2B7F, 0x222F65E2), words(0x3C81A626, 0x33145C07), words(0x3C700788, 0x7AF0CBBD),
-                                  words(0x3C91A626, 0x33145C07)};
-  static const double aT[] = {words(0x3FD55555, 0x5555550D), words(0xBFC99999, 0x9998EBC4), words(0x3FC24924, 0x920083FF),
-                              words(0xBFBC71C6, 0xFE231671), words(0x3FB745CD, 0xC54C206E), words(0xBFB3B0F2, 0xAF749A6D),
-                              words(0x3FB10D66, 0xA0D03D51), words(0xBFADDE2D, 0x52DEFD9A), words(0x3FA97B4B, 0x24760DEB),
-                              words(0xBFA2B444, 0x2C6A6C2F), words(0x3F90AD3A, 0xE322DA11)};
-  int32_t hx = hi(x), ix = hx & 0x7FFFFFFF;
+  static constexpr double atanhi[] = {0x1.dac670561bb4fp-2, 0x1.921fb54442d18p-1, 0x1.f730bd281f69bp-1,
+                                      0x1.921fb54442d18p+0};
+  static constexpr double atanlo[] = {0x1.a2b7f222f65e2p-56, 0x1.1a62633145c07p-55, 0x1.007887af0cbbdp-56,
+                                      0x1.1a62633145c07p-54};
+  static constexpr double aT[] = {0x1.555555555550dp-2, -0x1.999999998ebc4p-3, 0x1.24924920083ffp-3,
+                                  -0x1.c71c6fe231671p-4, 0x1.745cdc54c206ep-4, -0x1.3b0f2af749a6dp-4,
+                                  0x1.10d66a0d03d51p-4, -0x1.dde2d52defd9ap-5, 0x1.97b4b24760debp-5,
+                                  -0x1.2b4442c6a6c2fp-5, 0x1.0ad3ae322da11p-6};
+  const uint64_t bx = toBits(x), ax = bx & 0x7FFFFFFFFFFFFFFFULL;
+  const int32_t hx = static_cast<int32_t>(bx >> 32), ix = hx & 0x7FFFFFFF;
   int id;
   if (ix >= 0x44100000) {
-    if (ix > 0x7FF00000 || (ix == 0x7FF00000 && lo(x) != 0)) return x + x;
+    if (ax > 0x7FF0000000000000ULL) return x + x;
     return hx > 0 ? atanhi[3] + atanlo[3] : -atanhi[3] - atanlo[3];
   }
   if (ix < 0x3FDC0000) {
@@ -221,24 +229,27 @@ inline double atan(double x) {
 
 // Math.atan2 (V8's ieee754::atan2, fdlibm e_atan2.c with V8's `m &= 1` past 2^60)
 inline double atan2(double y, double x) {
-  static const double tiny = 1.0e-300, pi_o_4 = words(0x3FE921FB, 0x54442D18), pi_o_2 = words(0x3FF921FB, 0x54442D18),
-                      pi = words(0x400921FB, 0x54442D18), pi_lo = words(0x3CA1A626, 0x33145C07);
-  int32_t hx = hi(x), ix = hx & 0x7FFFFFFF, hy = hi(y), iy = hy & 0x7FFFFFFF;
-  uint32_t lx = lo(x), ly = lo(y);
-  if (((uint32_t)ix | ((lx | (0u - lx)) >> 31)) > 0x7FF00000u || ((uint32_t)iy | ((ly | (0u - ly)) >> 31)) > 0x7FF00000u) return x + y;
-  if ((((uint32_t)hx - 0x3FF00000u) | lx) == 0) return atan(y);
-  int m = (int)(((uint32_t)hy >> 31) | (((uint32_t)hx >> 30) & 2u));
-  if ((iy | (int32_t)ly) == 0) {
+  constexpr double tiny = 1.0e-300,
+                   pi_o_4 = 0x1.921fb54442d18p-1, pi_o_2 = 0x1.921fb54442d18p+0,
+                   pi = 0x1.921fb54442d18p+1, pi_lo = 0x1.1a62633145c07p-53;
+  const uint64_t bx = toBits(x), by = toBits(y);
+  const uint64_t absX = bx & 0x7FFFFFFFFFFFFFFFULL, absY = by & 0x7FFFFFFFFFFFFFFFULL;
+  if (absX > 0x7FF0000000000000ULL || absY > 0x7FF0000000000000ULL) return x + y;
+  if (bx == 0x3FF0000000000000ULL) return atan(y);
+  const int32_t hx = static_cast<int32_t>(bx >> 32), hy = static_cast<int32_t>(by >> 32);
+  int m = static_cast<int>((by >> 63) | ((bx >> 62) & 2ULL));
+  if (absY == 0) {
     switch (m) { case 0: case 1: return y; case 2: return pi + tiny; default: return -pi - tiny; }
   }
-  if ((ix | (int32_t)lx) == 0) return hy < 0 ? -pi_o_2 - tiny : pi_o_2 + tiny;
-  if (ix == 0x7FF00000) {
-    if (iy == 0x7FF00000) {
+  if (absX == 0) return hy < 0 ? -pi_o_2 - tiny : pi_o_2 + tiny;
+  if (absX == 0x7FF0000000000000ULL) {
+    if (absY == 0x7FF0000000000000ULL) {
       switch (m) { case 0: return pi_o_4 + tiny; case 1: return -pi_o_4 - tiny; case 2: return 3.0 * pi_o_4 + tiny; default: return -3.0 * pi_o_4 - tiny; }
     }
     switch (m) { case 0: return 0.0; case 1: return -0.0; case 2: return pi + tiny; default: return -pi - tiny; }
   }
-  if (iy == 0x7FF00000) return hy < 0 ? -pi_o_2 - tiny : pi_o_2 + tiny;
+  if (absY == 0x7FF0000000000000ULL) return hy < 0 ? -pi_o_2 - tiny : pi_o_2 + tiny;
+  const int32_t ix = hx & 0x7FFFFFFF, iy = hy & 0x7FFFFFFF;
   int k = (iy - ix) >> 20;
   double z;
   if (k > 60) { z = pi_o_2 + 0.5 * pi_lo; m &= 1; }
@@ -248,6 +259,53 @@ inline double atan2(double y, double x) {
 }
 
 // Math.hypot (builtins/math.tq MathHypot)
+inline double hypot(double a, double b) noexcept {
+  const uint64_t aa = toBits(a) & 0x7FFFFFFFFFFFFFFFULL;
+  const uint64_t ab = toBits(b) & 0x7FFFFFFFFFFFFFFFULL;
+  if ((aa | ab) >= 0x7FF0000000000000ULL) {
+    if (aa == 0x7FF0000000000000ULL || ab == 0x7FF0000000000000ULL) return INFINITY;
+    if (aa > 0x7FF0000000000000ULL || ab > 0x7FF0000000000000ULL) return NAN;
+  }
+  // Non-negative finite IEEE-754 bits order identically to double; integer select avoids branch mispredicts & libm fmin/fmax.
+  const bool aLtB = aa < ab;
+  const uint64_t mnBits = aLtB ? aa : ab;
+  const uint64_t mxBits = aLtB ? ab : aa;
+  if (mxBits == 0) return 0.0;
+  const double mx = fromBits(mxBits);
+  const double r = fromBits(mnBits) / mx;
+  return std::sqrt(1.0 + r * r) * mx;
+}
+inline double hypot(double a, double b, double c) noexcept {
+  const uint64_t aa = toBits(a) & 0x7FFFFFFFFFFFFFFFULL;
+  const uint64_t ab = toBits(b) & 0x7FFFFFFFFFFFFFFFULL;
+  const uint64_t ac = toBits(c) & 0x7FFFFFFFFFFFFFFFULL;
+  if ((aa | ab | ac) >= 0x7FF0000000000000ULL) {
+    if (aa == 0x7FF0000000000000ULL || ab == 0x7FF0000000000000ULL || ac == 0x7FF0000000000000ULL) return INFINITY;
+    if (aa > 0x7FF0000000000000ULL || ab > 0x7FF0000000000000ULL || ac > 0x7FF0000000000000ULL) return NAN;
+  }
+  const double fa = fromBits(aa), fb = fromBits(ab), fc = fromBits(ac);
+  double max = fa >= fb ? fa : fb;
+  if (fc > max) max = fc;
+  if (max == 0.0) return 0.0;
+  // Unconditional divisions avoid unpredictable branch mispredicts while preserving exact (a, b, c) Kahan order.
+  const double n0 = fa / max;
+  const double n1 = fb / max;
+  const double n2 = fc / max;
+  double sum = n0 * n0;
+  double compensation = 0.0;
+  {
+    const double summand = n1 * n1 - compensation;
+    const double preliminary = sum + summand;
+    compensation = (preliminary - sum) - summand;
+    sum = preliminary;
+  }
+  {
+    const double summand = n2 * n2 - compensation;
+    const double preliminary = sum + summand;
+    sum = preliminary;
+  }
+  return std::sqrt(sum) * max;
+}
 inline double hypot(std::initializer_list<double> values) {
   if (values.size() == 0) return 0;
   double max = 0;
@@ -267,7 +325,10 @@ inline double hypot(std::initializer_list<double> values) {
   }
   return std::sqrt(sum) * max;
 }
-template <typename... T> inline double hypot(T... v) { return hypot({(double)v...}); }
+template <typename... T> inline double hypot(T... v) {
+  if constexpr (sizeof...(T) == 2 || sizeof...(T) == 3) return hypot(static_cast<double>(v)...);
+  else return hypot({static_cast<double>(v)...});
+}
 
 // Math.round (CodeStubAssembler::Float64Round): ceil, less one unless ceil - 1/2 <= x - so -0.4 is -0
 inline double round(double v) {
@@ -286,29 +347,30 @@ namespace detail {
 // bit pattern fdlibm intends, and the first attempt at this file wrote `Lg7` as a mangled copy of
 // `Lg3`'s hex - which put 19% of arguments one ulp out, a residual indistinguishable from "V8 is
 // not fdlibm after all" until the constants were checked one at a time.
-inline const double ln2_hi = 6.93147180369123816490e-01, ln2_lo = 1.90821492927058770002e-10,
-                    Lg1 = 6.666666666666735130e-01, Lg2 = 3.999999999940941908e-01,
-                    Lg3 = 2.857142874366239149e-01, Lg4 = 2.222219843214978396e-01,
-                    Lg5 = 1.818357216161805012e-01, Lg6 = 1.531383769920937332e-01,
-                    Lg7 = 1.479819860511658591e-01;
+inline constexpr double ln2_hi = 6.93147180369123816490e-01, ln2_lo = 1.90821492927058770002e-10,
+                        Lg1 = 6.666666666666735130e-01, Lg2 = 3.999999999940941908e-01,
+                        Lg3 = 2.857142874366239149e-01, Lg4 = 2.222219843214978396e-01,
+                        Lg5 = 1.818357216161805012e-01, Lg6 = 1.531383769920937332e-01,
+                        Lg7 = 1.479819860511658591e-01;
 }  // namespace detail
 
 inline double log(double x) {
-  int32_t hx = hi(x);
-  uint32_t lx = lo(x);
+  uint64_t bx = toBits(x);
+  int32_t hx = static_cast<int32_t>(bx >> 32);
   int32_t k = 0;
   if (hx < 0x00100000) {                       // x < 2**-1022
-    if (((hx & 0x7fffffff) | (int32_t)lx) == 0) return -INFINITY;
+    if ((bx & 0x7FFFFFFFFFFFFFFFULL) == 0) return -INFINITY;
     if (hx < 0) return NAN;
     k -= 54;
-    x *= words(0x43500000, 0);                 // subnormal: scale up by 2**54
-    hx = hi(x);
+    x *= 0x1.0p+54;                            // subnormal: scale up by 2**54
+    bx = toBits(x);
+    hx = static_cast<int32_t>(bx >> 32);
   }
   if (hx >= 0x7ff00000) return x + x;
   k += (hx >> 20) - 1023;
   hx &= 0x000fffff;
   const int32_t i0 = (hx + 0x95f64) & 0x100000;
-  x = words((uint32_t)(hx | (i0 ^ 0x3ff00000)), lo(x));   // normalise x or x/2
+  x = fromBits((static_cast<uint64_t>(static_cast<uint32_t>(hx | (i0 ^ 0x3ff00000))) << 32) | (bx & 0xFFFFFFFFULL));
   k += i0 >> 20;
   const double f = x - 1.0;
   if ((0x000fffff & (2 + hx)) < 3) {           // |f| < 2**-20
@@ -343,24 +405,25 @@ inline double log(double x) {
 
 // Math.exp (V8's ieee754::exp, fdlibm e_exp.c)
 namespace detail {
-inline const double halF[2] = {0.5, -0.5};
-inline const double o_threshold = 7.09782712893383973096e+02,
-                    u_threshold = -7.45133219101941108420e+02,
-                    ln2HI[2] = {6.93147180369123816490e-01, -6.93147180369123816490e-01},
-                    ln2LO[2] = {1.90821492927058770002e-10, -1.90821492927058770002e-10},
-                    invln2 = 1.44269504088896338700e+00,
-                    P1 = 1.66666666666666019037e-01, P2 = -2.77777777770155933842e-03,
-                    P3 = 6.61375632143793436117e-05, P4 = -1.65339022054652515390e-06,
-                    P5 = 4.13813679705723846039e-08, twom1000 = 9.33263618503218878990e-302;
+inline constexpr double halF[2] = {0.5, -0.5};
+inline constexpr double o_threshold = 7.09782712893383973096e+02,
+                        u_threshold = -7.45133219101941108420e+02,
+                        ln2HI[2] = {6.93147180369123816490e-01, -6.93147180369123816490e-01},
+                        ln2LO[2] = {1.90821492927058770002e-10, -1.90821492927058770002e-10},
+                        invln2 = 1.44269504088896338700e+00,
+                        P1 = 1.66666666666666019037e-01, P2 = -2.77777777770155933842e-03,
+                        P3 = 6.61375632143793436117e-05, P4 = -1.65339022054652515390e-06,
+                        P5 = 4.13813679705723846039e-08, twom1000 = 9.33263618503218878990e-302;
 }  // namespace detail
 
 inline double exp(double x) {
-  const int32_t hx0 = hi(x);
-  const int32_t xsb = (int32_t)((uint32_t)hx0 >> 31);
-  const int32_t hx = hx0 & 0x7fffffff;
+  const uint64_t bx = toBits(x);
+  const int32_t xsb = static_cast<int32_t>(bx >> 63);
+  const uint64_t ax = bx & 0x7FFFFFFFFFFFFFFFULL;
+  const int32_t hx = static_cast<int32_t>(ax >> 32);
   if (hx >= 0x40862E42) {                      // |x| >= 709.78
     if (hx >= 0x7ff00000) {
-      if (((hx & 0xfffff) | (int32_t)lo(x)) != 0) return x + x;   // NaN
+      if (ax > 0x7ff0000000000000ULL) return x + x;   // NaN
       return xsb == 0 ? x : 0.0;
     }
     if (x > detail::o_threshold) return INFINITY;
@@ -387,10 +450,10 @@ inline double exp(double x) {
   const double c =
       x - z * (detail::P1 + z * (detail::P2 + z * (detail::P3 + z * (detail::P4 + z * detail::P5))));
   if (k == 0) return 1.0 - ((x * c) / (c - 2.0) - x);
-  double y = 1.0 - ((lo_ - (x * c) / (2.0 - c)) - hi_);
-  if (k >= -1021) return words((uint32_t)(hi(y) + ((uint32_t)k << 20)), lo(y));
-  y = words((uint32_t)(hi(y) + ((uint32_t)(k + 1000) << 20)), lo(y));
-  return y * detail::twom1000;
+  const double y = 1.0 - ((lo_ - (x * c) / (2.0 - c)) - hi_);
+  if (k >= -1021) return fromBits(toBits(y) + (static_cast<uint64_t>(static_cast<uint32_t>(k)) << 52));
+  const double ys = fromBits(toBits(y) + (static_cast<uint64_t>(static_cast<uint32_t>(k + 1000)) << 52));
+  return ys * detail::twom1000;
 }
 
 }  // namespace lf::jsmath
