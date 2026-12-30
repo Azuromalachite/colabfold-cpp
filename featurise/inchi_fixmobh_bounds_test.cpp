@@ -79,5 +79,35 @@ int main() {
                                     "fillOutCmp2mh OOB endpoint must throw");
   }
   std::printf("PASS fillOutCmp2mh endpoint bounds\n");
+
+  // 3. addRemoveProtonsRestr() numAtoms bounds & restoreProtons() vector lengths / -INT32_MIN UB
+  {
+    lf::chem::inchi::norm_detail::Atoms at(1);
+    int numProt = 0;
+    expectThrows<std::out_of_range>([&] { (void)addRemoveProtonsRestr(at, 5, numProt, 0, 0, 0); },
+                                    "addRemoveProtonsRestr numAtoms > at.size() must throw");
+    expectThrows<std::out_of_range>([&] { (void)addRemoveProtonsRestr(at, -1, numProt, 0, 0, 0); },
+                                    "addRemoveProtonsRestr negative numAtoms must throw");
+
+    Parsed parsed;
+    parsed.protons = 1;
+    ParsedComponent comp; comp.atoms = {"C"};
+    parsed.components.push_back(comp);
+    std::vector<std::vector<RestoreAtom>> emptyRestored;
+    std::vector<int> byRevrs = {0};
+    expectThrows<std::invalid_argument>([&] { (void)restoreProtons(parsed, emptyRestored, byRevrs); },
+                                        "restoreProtons short restored must throw");
+
+    RestoreAtom a; a.z = 6; a.symbol = "C"; a.numH = 4; a.valence = 0; a.chemBondsValence = 0;
+    std::vector<std::vector<RestoreAtom>> oneRestored = {{a}};
+    std::vector<int> emptyByRevrs;
+    expectThrows<std::invalid_argument>([&] { (void)restoreProtons(parsed, oneRestored, emptyByRevrs); },
+                                        "restoreProtons short byRevrs must throw");
+
+    std::vector<int> minByRevrs = {INT32_MIN};
+    expectThrows<std::overflow_error>([&] { (void)restoreProtons(parsed, oneRestored, minByRevrs); },
+                                      "restoreProtons INT32_MIN negation must throw without signed overflow UB");
+  }
+  std::printf("PASS addRemoveProtonsRestr & restoreProtons bounds/overflow guards\n");
   return 0;
 }

@@ -754,6 +754,9 @@ inline int hasChargedNeighbor(const Atoms& at, int iat) {
 // `mask && AaTypMask[...]` (a logical, not a bitwise, and) is kept
 inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numProt, int nNumProtAddedByRestr,
                                  int bNormalizationFlags, int numTg) {
+  if (numAtoms < 0 || (size_t)numAtoms > at.size()) {
+    throw std::out_of_range("inchi-fixmobh: numAtoms out of range");
+  }
   using namespace norm_detail;
   using protons_detail::hasChargedNeighbor;
   using NN = norm_detail::N;
@@ -901,6 +904,9 @@ inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector
                                    std::vector<int>& byRevrs,
                                    std::vector<fixmobh_detail::ReInchifyCacheEntry>* cache) {
   const auto& comps = parsed.components;
+  if (restored.size() < comps.size() || byRevrs.size() < comps.size()) {
+    throw std::invalid_argument("inchi-fixmobh: restored or byRevrs shorter than parsed.components");
+  }
   int numProt = parsed.protons;
   std::vector<norm_detail::ReInchified> info;
   info.reserve(comps.size());
@@ -944,6 +950,9 @@ inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector
       at.push_back(protons_detail::inpAtomOf(out[i],
                                              hasStereo && i < (int)marks.sbParity.size() ? marks.sbParity[i] : 0,
                                              hasStereo && i < (int)marks.pParity.size() ? marks.pParity[i] : 0));
+    }
+    if (byRevrs[k] == INT32_MIN) {
+      throw std::overflow_error("inchi-fixmobh: byRevrs negation overflows int32");
     }
     addRemoveProtonsRestr(at, n, box, -byRevrs[k], info[k].flags, info[k].numTGroups);
     for (int i = 0; i < n; i += 1) {
