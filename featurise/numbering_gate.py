@@ -62,6 +62,24 @@ def integers(features, name):
     return struct.unpack("<" + "i" * (len(data) // 4), data)
 
 
+def _check_secondary_residue_indices(label, features, residue_key):
+    primary = integers(features, residue_key)
+    if "batch.features.residueIndex" in features:
+        got = integers(features, "batch.features.residueIndex")
+        _check(got == primary, (label, "batch.features.residueIndex mismatch", got, primary))
+    sbatch_keys = [k for k in ("sbatch.residueIndex", "sbatch.features.residueIndex") if k in features]
+    if sbatch_keys:
+        _check("structural.parent" in features, (label, "sbatch residueIndex present without structural.parent"))
+        parents = integers(features, "structural.parent")
+        n_primary = len(primary)
+        for idx, parent in enumerate(parents):
+            _check(0 <= parent < n_primary, (label, "out-of-bounds structural.parent", idx, parent, n_primary))
+        expected_sbatch = tuple(primary[p] for p in parents)
+        for key in sbatch_keys:
+            got = integers(features, key)
+            _check(got == expected_sbatch, (label, f"{key} mismatch", got, expected_sbatch))
+
+
 def esmfold2_gap_bonds(features, chain_ids, job):
     """The synthetic gap breaks only implicit protein links between residues 1 and 2."""
     declared = set()
@@ -164,19 +182,31 @@ def main(argv=None):
         labels = {letter[chain]: {old: new for old, new in zip(values, authored[chain])}
                   for chain, values in dense.items()}
         _check(len(labels) == len(dense), "Two polymer chains share an output chain letter")
-        atoms = links = 0
+        atoms = links = matched_polymer_atoms = 0
+        seen_chains = set()
         for left, right in zip(original_lines, changed_lines):
-            fields = [(21, 22, 26)] if left.startswith(("ATOM  ", "HETATM")) else (
+            is_atom = left.startswith(("ATOM  ", "HETATM"))
+            fields = [(21, 22, 26)] if is_atom else (
                 [(21, 22, 26), (51, 52, 56)] if left.startswith("LINK  ") else [])
             expected = left
             for chain_at, start, stop in fields:
+                _check(len(left) >= stop, ("truncated PDB record", left))
                 chain, number = left[chain_at], int(left[start:stop])
                 if chain in labels:
+                    _check(number in labels[chain], ("unexpected residue number in PDB record", chain, number, left))
                     expected = expected[:start] + f"{labels[chain][number]:4d}" + expected[stop:]
+                    if is_atom:
+                        matched_polymer_atoms += 1
+                        seen_chains.add(chain)
             _check(right == expected, (left, right, expected))
-            atoms += left.startswith(("ATOM  ", "HETATM"))
+            atoms += is_atom
             links += left.startswith("LINK  ")
         _check(atoms, "expected at least one output atom")
+        _check(matched_polymer_atoms > 0, "no polymer atoms matched expected chain letters")
+        _check(
+            seen_chains == set(labels),
+            f"missing polymer chains in output template: {sorted(set(labels) - seen_chains)}",
+        )
 
         # The default is dense sequence positions even with arbitrary output IDs.
         default = copy.deepcopy(renumbered)
@@ -202,21 +232,43 @@ def main(argv=None):
         orig_res = integers(original, residue_key)
         orig_chain = integers(original, chain_key)
         _check(len(dense_res) == len(orig_res) == len(orig_chain), "token count mismatch against original")
+        _check(len(dense_res) > 0, "expected at least one token")
         for sequence, position, chain in zip(dense_res, orig_res, orig_chain):
-            expected = (model_maps[chain + zero - 1][sequence + zero - 1] - zero
-                        if chain + zero <= len(dense) else sequence)
+            _check(chain + zero >= 1, ("invalid chain index", chain, zero))
+            if chain + zero <= len(dense):
+                chain_map = model_maps[chain + zero - 1]
+                _check(
+                    1 <= sequence + zero <= len(chain_map),
+                    ("invalid dense residue index", sequence, chain, len(chain_map), zero),
+                )
+                expected = chain_map[sequence + zero - 1] - zero
+            else:
+                expected = sequence
             _check(position == expected, (sequence, position, chain))
         gap_res = integers(gap_features, residue_key)
         gap_chain = integers(gap_features, chain_key)
         _check(len(dense_res) == len(gap_res) == len(gap_chain), "token count mismatch against gap")
         for before, after, chain in zip(dense_res, gap_res, gap_chain):
-            expected = before + (4 if chain + zero <= len(dense) and before + zero > 1 else 0)
+            _check(chain + zero >= 1, ("invalid gap chain index", chain, zero))
+            if chain + zero <= len(dense):
+                chain_map = model_maps[chain + zero - 1]
+                _check(
+                    1 <= before + zero <= len(chain_map),
+                    ("invalid gap dense residue index", before, chain, len(chain_map), zero),
+                )
+                expected = before + (4 if before + zero > 1 else 0)
+            else:
+                expected = before
             _check(after == expected, (before, after, chain))
-        allowed = {residue_key, "batch.features.residueIndex", "sbatch.residueIndex", "sbatch.features.residueIndex"}
+        for label, features in (("original", original), ("dense", dense_features), ("gap", gap_features)):
+            _check_secondary_residue_indices(label, features, residue_key)
+        allowed = {residue_key}
         if args.fold_bundle:
             expected_bonds = esmfold2_gap_bonds(dense_features, dense, source)
             _check(gap_features["token_bonds"] == expected_bonds, "Unexpected ESMFold2 bond change at model gap")
             allowed.add("token_bonds")
+        else:
+            allowed.update({"batch.features.residueIndex", "sbatch.residueIndex", "sbatch.features.residueIndex"})
         _check(gap_features.keys() == dense_features.keys(),
                f"Model positions changed feature keys: {sorted(gap_features.keys() ^ dense_features.keys())}")
         unexpected = [k for k in gap_features if gap_features[k] != dense_features[k] and k not in allowed]

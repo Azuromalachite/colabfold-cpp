@@ -25,17 +25,43 @@ def request(sequence='ACG', model=(1, 2, 3), output=(101, 105, 109)):
 
 def entries(path):
     binary = (path / 'model.bin').read_bytes()
+    if len(binary) % 4 != 0:
+        raise ValueError(f'model.bin byte length {len(binary)} is not a multiple of 4')
+    total_words = len(binary) // 4
     result = {}
-    for line in (path / 'model.idx').read_text().splitlines():
-        kind, name, *values = line.split()
-        result[name] = (kind, tuple(values) if kind == 'm' else
-                        binary[4 * int(values[0]):4 * (int(values[0]) + int(values[1]))])
+    for lineno, line in enumerate((path / 'model.idx').read_text().splitlines(), 1):
+        parts = line.split()
+        if len(parts) < 2:
+            raise ValueError(f'malformed model.idx line {lineno}: {line!r}')
+        kind, name, *values = parts
+        if name in result:
+            raise ValueError(f'duplicate model.idx key {name!r} at line {lineno}')
+        if kind == 'm':
+            if not values:
+                raise ValueError(f'missing metadata value for {name!r} at line {lineno}')
+            result[name] = (kind, tuple(values))
+        elif kind in ('t', 'i'):
+            if len(values) != 2:
+                raise ValueError(f'malformed {kind!r} entry for {name!r} at line {lineno}')
+            offset, size = int(values[0]), int(values[1])
+            if offset < 0 or size < 0:
+                raise ValueError(f'negative offset/size for {name!r} at line {lineno}: {offset}, {size}')
+            if offset + size > total_words:
+                raise ValueError(
+                    f'out-of-bounds slice for {name!r} at line {lineno}: {offset} + {size} > {total_words}'
+                )
+            result[name] = (kind, binary[4 * offset:4 * (offset + size)])
+        else:
+            raise ValueError(f'unknown model.idx entry kind {kind!r} for {name!r} at line {lineno}')
     return result
 
 
 def integers(features, name):
     kind, data = features[name]
-    assert kind == 'i'
+    if kind != 'i':
+        raise ValueError(f'expected integer entry for {name!r}, got {kind!r}')
+    if len(data) % 4 != 0:
+        raise ValueError(f'integer entry {name!r} byte length {len(data)} is not a multiple of 4')
     return struct.unpack('<' + 'i' * (len(data) // 4), data)
 
 

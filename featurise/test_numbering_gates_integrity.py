@@ -174,7 +174,15 @@ class NumberingGatesIntegrityTests(unittest.TestCase):
                 variant = out_dir.name
                 job = json.loads((out_dir / "job.json").read_text(encoding="utf-8"))
                 authored = [n - 1 for c in ("LONGA", "LONGB") for n in job["residueNumbering"][c]]
-                model = [n - 1 for c in ("LONGA", "LONGB") for n in job["modelResidueNumbering"][c]]
+                if port == "af2":
+                    model = [n - 1 for c in ("LONGA", "LONGB") for n in job["modelResidueNumbering"][c]]
+                else:
+                    model = []
+                    origin = 0
+                    for c in ("LONGA", "LONGB"):
+                        nums = job["modelResidueNumbering"][c]
+                        model.extend(origin + (n - nums[0]) for n in nums)
+                        origin += len(nums)
                 idx = ["i residue_index 0 5"]
                 blob = struct.pack("<5i", *model)
                 off = 5
@@ -201,12 +209,22 @@ class NumberingGatesIntegrityTests(unittest.TestCase):
                 write_export(out_dir, idx, blob)
                 if port == "bioemu2":
                     toks = job["residueNumbering"]["LONGA"] + job["residueNumbering"]["LONGB"]
-                    atoms = [["CA", "LONGA", 1], ["CA", "LONGB", 1]]
+                    atoms = []
+                    pdb_lines = []
+                    serial = 1
+                    for cid, letter in (("LONGA", "A"), ("LONGB", "B")):
+                        for res_id in job["residueNumbering"][cid]:
+                            atoms.append([serial - 1, cid, res_id, "ALA", "CA", "C", 1, 0])
+                            pdb_lines.append(
+                                f"ATOM  {serial:5d}  CA  ALA {letter}{res_id:4d}"
+                                "       0.000   0.000   0.000  1.00  0.00           C"
+                            )
+                            serial += 1
                     (out_dir / "confidence.template.json").write_text(
                         json.dumps({"token_res_ids": toks, "atoms": atoms}),
                         encoding="utf-8",
                     )
-                    (out_dir / "pdb.template").write_text("ATOM 1\nATOM 2\n", encoding="utf-8")
+                    (out_dir / "pdb.template").write_text("\n".join(pdb_lines) + "\nEND\n", encoding="utf-8")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return fake_run
 
@@ -241,7 +259,15 @@ class NumberingGatesIntegrityTests(unittest.TestCase):
             f"    port, variant = out.parent.name, out.name\n"
             f"    job = json.loads((out / 'job.json').read_text())\n"
             f"    authored = [n - 1 for c in ('LONGA', 'LONGB') for n in job['residueNumbering'][c]]\n"
-            f"    model = [n - 1 for c in ('LONGA', 'LONGB') for n in job['modelResidueNumbering'][c]]\n"
+            f"    if port == 'af2':\n"
+            f"        model = [n - 1 for c in ('LONGA', 'LONGB') for n in job['modelResidueNumbering'][c]]\n"
+            f"    else:\n"
+            f"        model = []\n"
+            f"        origin = 0\n"
+            f"        for c in ('LONGA', 'LONGB'):\n"
+            f"            nums = job['modelResidueNumbering'][c]\n"
+            f"            model.extend(origin + (n - nums[0]) for n in nums)\n"
+            f"            origin += len(nums)\n"
             f"    idx = ['i residue_index 0 5']\n"
             f"    blob = struct.pack('<5i', *model)\n"
             f"    off = 5\n"
@@ -255,8 +281,14 @@ class NumberingGatesIntegrityTests(unittest.TestCase):
             f"    (out / 'model.bin').write_bytes(blob)\n"
             f"    if port == 'bioemu2':\n"
             f"        toks = job['residueNumbering']['LONGA'] + job['residueNumbering']['LONGB']\n"
-            f"        (out / 'confidence.template.json').write_text(json.dumps({{'token_res_ids': toks, 'atoms': [['CA','LONGA',1],['CA','LONGB',1]]}}))\n"
-            f"        (out / 'pdb.template').write_text('ATOM 1\\nATOM 2\\n')\n"
+            f"        atoms, lines, serial = [], [], 1\n"
+            f"        for cid, ch in (('LONGA', 'A'), ('LONGB', 'B')):\n"
+            f"            for r in job['residueNumbering'][cid]:\n"
+            f"                atoms.append([serial - 1, cid, r, 'ALA', 'CA', 'C', 1, 0])\n"
+            f"                lines.append(f'ATOM  {{serial:5d}}  CA  ALA {{ch}}{{r:4d}}       0.000   0.000   0.000  1.00  0.00           C')\n"
+            f"                serial += 1\n"
+            f"        (out / 'confidence.template.json').write_text(json.dumps({{'token_res_ids': toks, 'atoms': atoms}}))\n"
+            f"        (out / 'pdb.template').write_text('\\n'.join(lines) + '\\nEND\\n')\n"
             f"    return subprocess.CompletedProcess(cmd, 0, '', '')\n"
             f"with patch.object(numbering_extra_gate.subprocess, 'run', side_effect=fake_run):\n"
             f"    numbering_extra_gate.main(['--ccd', {str(ccd_path)!r}, '--af2-weights', {str(weights)!r}, '--out', {str(out_opt)!r}])\n"
