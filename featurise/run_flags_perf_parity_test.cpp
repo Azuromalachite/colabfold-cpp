@@ -148,7 +148,42 @@ int main(int argc, char** argv) {
         return 1;
       }
     }
+    // seedsFlag keeps the first 16 values in a stack array and spills the rest to a heap vector
+    // (run_flags.h). Nothing asserted the spilled list: with `heap.assign(stack, stack + nStack)`
+    // off by one - dropping seed #16 of every list longer than 16 - this test printed a different
+    // hash and still exited 0, and run_flags_test never crosses the boundary (it feeds 1-3 seeds).
+    // Pin the spill explicitly, so a failure names the defect instead of moving an opaque digest.
+    {
+      std::vector<uint64_t> spill = {77};
+      if (!seedsFlag("1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20", spill)) {
+        std::fprintf(stderr, "seedsFlag rejected a valid 20-seed list\n");
+        return 1;
+      }
+      if (spill.size() != 20) {
+        std::fprintf(stderr, "seedsFlag kept %zu of 20 seeds across the 16-value stack/heap spill\n",
+                     spill.size());
+        return 1;
+      }
+      for (size_t i = 0; i < spill.size(); ++i) {
+        if (spill[i] != (uint64_t)(i + 1)) {
+          std::fprintf(stderr, "seedsFlag seed %zu is %llu, want %llu (stack/heap spill reordered "
+                               "or dropped a value)\n",
+                       i, (unsigned long long)spill[i], (unsigned long long)(i + 1));
+          return 1;
+        }
+      }
+    }
+
     std::printf("run_flags_parity_hash=%016llx\n", (unsigned long long)h);
+    // The digest above was printed and never compared, so every flag parser it covers
+    // (samplesFlag, seedFlag, seedsFlag, intFlag, doubleFlag, scheduleSplitFlag) could change
+    // its accepted set, its parsed value or its diagnostic with this test still exiting 0.
+    // Recorded on origin/faster@2515dcf; it mixes only parse results and stderr text, no timings.
+    if (h != 0xb53c9d1792533b86ULL) {
+      std::fprintf(stderr, "FAIL run_flags parity hash is %016llx, want b53c9d1792533b86\n",
+                   (unsigned long long)h);
+      return 1;
+    }
   }
 
   if (bench) {

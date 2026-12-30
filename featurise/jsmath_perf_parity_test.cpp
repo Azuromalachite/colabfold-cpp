@@ -156,18 +156,38 @@ int main(int argc, char** argv) {
     mix(hHyp3, lf::jsmath::hypot(1, 2.0f, 2.0));
     mix(hHyp4, lf::jsmath::hypot(std::initializer_list<double>{}));
 
-    std::printf("sin=%016llx\n", (unsigned long long)hSin);
-    std::printf("cos=%016llx\n", (unsigned long long)hCos);
-    std::printf("asin=%016llx\n", (unsigned long long)hAsin);
-    std::printf("acos=%016llx\n", (unsigned long long)hAcos);
-    std::printf("atan=%016llx\n", (unsigned long long)hAtan);
-    std::printf("atan2=%016llx\n", (unsigned long long)hAtan2);
-    std::printf("hypot2=%016llx\n", (unsigned long long)hHyp2);
-    std::printf("hypot3=%016llx\n", (unsigned long long)hHyp3);
-    std::printf("hypot4=%016llx\n", (unsigned long long)hHyp4);
-    std::printf("round=%016llx\n", (unsigned long long)hRound);
-    std::printf("log=%016llx\n", (unsigned long long)hLog);
-    std::printf("exp=%016llx\n", (unsigned long long)hExp);
+    // The digests above were printed and never compared, so every kernel in jsmath.h could be
+    // rewritten - or replaced with the wrong function outright - with this test still exiting 0.
+    // Pin them. jsmath.h exists to reproduce V8's Math bit-for-bit (see its header), and the only
+    // libm it calls are fabs/sqrt/ceil, which IEEE-754 requires to be exactly rounded, so these
+    // digests are reproducible on every conforming platform. Recorded on origin/faster@2515dcf
+    // built with the documented line (-O2 -ffp-contract=off); -ffp-contract=off is load-bearing.
+    const struct { const char* name; unsigned long long got, want; } goldens[] = {
+        {"sin", (unsigned long long)hSin, 0x8cf737b11a4a4aceULL},
+        {"cos", (unsigned long long)hCos, 0xfeb321087ee2ba98ULL},
+        {"asin", (unsigned long long)hAsin, 0x4172dd981c116c78ULL},
+        {"acos", (unsigned long long)hAcos, 0x33d61734c9743911ULL},
+        {"atan", (unsigned long long)hAtan, 0x67e8a3609ef4a863ULL},
+        {"atan2", (unsigned long long)hAtan2, 0x248729813ae9ba19ULL},
+        {"hypot2", (unsigned long long)hHyp2, 0x38360d6d96bc9830ULL},
+        {"hypot3", (unsigned long long)hHyp3, 0x755fb7759b260c61ULL},
+        {"hypot4", (unsigned long long)hHyp4, 0xc67421bb84b9da06ULL},
+        {"round", (unsigned long long)hRound, 0xddbbcfebd8d30101ULL},
+        {"log", (unsigned long long)hLog, 0xc68802bf39464a22ULL},
+        {"exp", (unsigned long long)hExp, 0xf93e0ddde966bdd8ULL},
+    };
+    int bad = 0;
+    for (const auto& g : goldens) {
+      std::printf("%s=%016llx\n", g.name, g.got);
+      if (g.got != g.want) {
+        std::fprintf(stderr, "FAIL jsmath %s digest is %016llx, want %016llx\n", g.name, g.got, g.want);
+        ++bad;
+      }
+    }
+    if (bad) {
+      std::fprintf(stderr, "FAIL jsmath_perf_parity_test: %d of 12 kernels are not bit-exact\n", bad);
+      return 1;
+    }
   }
 
   if (bench) {
