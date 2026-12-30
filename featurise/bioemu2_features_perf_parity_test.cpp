@@ -347,6 +347,102 @@ void testProtCodeAllBytes() {
   }
 }
 
+void testSimdEncoderAndHelperEdgeCases() {
+  using namespace lf::bioemu2;
+  using namespace lf::bioemu2::detail;
+  const bool useAvx2 = lf::detail::hasAvx2();
+  // 1. alignedWidth across 0..100 and >8192 bytes (forces 255-iter uint8 accumulator flush on NEON and AVX2).
+  for (int len = 0; len <= 100; ++len) {
+    std::string s((size_t)len, 'A');
+    size_t expected = (size_t)len;
+    for (int i = 0; i < len; i += 3) { s[i] = (char)('a' + (i % 26)); --expected; }
+    assert(alignedWidth(s, useAvx2) == expected);
+  }
+  {
+    std::string big(9000, 'a');
+    for (size_t i = 0; i < big.size(); i += 17) big[i] = 'G';
+    size_t exp = 0;
+    for (char c : big) exp += a3mInsertion(c) ? 0 : 1;
+    assert(alignedWidth(big, useAvx2) == exp);
+    assert(hasNonGap(big, useAvx2));
+    std::string gaps(9000, '-');
+    assert(!hasNonGap(gaps, useAvx2));
+    for (int pos : {0, 15, 16, 31, 32, 63, 64, 8999}) {
+      gaps[(size_t)pos] = 'A';
+      assert(hasNonGap(gaps, useAvx2));
+      gaps[(size_t)pos] = '-';
+    }
+  }
+  // 2. Encode parity vs refEncodeRows across awkward widths, boundary-crossing insertions, >256 del flush, trailing ins.
+  const std::vector<int> widths = {1, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 260};
+  std::mt19937 rng(2026048u);
+  static const char AA[] = "ARNDCEQGHILKMFPSTWYVXBZOUJ-";
+  for (int w : widths) {
+    Chain ch; ch.id = "A"; ch.kind = "protein"; ch.sequence.assign((size_t)w, 'A');
+    std::vector<std::string> rows;
+    // Clean row (n == w)
+    std::string clean((size_t)w, 'A');
+    for (int i = 0; i < w; ++i) clean[i] = AA[(size_t)(i + w) % 27];
+    rows.push_back(clean);
+    // Boundary-crossing insertion row
+    std::string bnd;
+    for (int i = 0; i < w; ++i) {
+      if (i == 0 || i == 7 || i == 8 || i == 15 || i == 16 || i == 31 || i == 32 || i == 63 || i == 64 || (i % 13 == 5)) {
+        bnd.append((size_t)(1 + (i % 4)), (char)('a' + (i % 26)));
+      }
+      bnd.push_back(AA[rng() % 27]);
+    }
+    if (w >= 4) bnd.append(5, 'z');
+    rows.push_back(bnd);
+    // All-insertion prefix of 40 lowercase chars (>32B AVX2 & >16B NEON all-insertion chunk!)
+    rows.push_back(std::string(40, 'k') + clean);
+    // Alternating aA... to exercise >256 deletions stack-buffer flush when w >= 260
+    std::string alt;
+    alt.reserve((size_t)w * 2);
+    for (int i = 0; i < w; ++i) { alt.push_back('a'); alt.push_back(AA[i % 27]); }
+    rows.push_back(alt);
+
+    auto ref = refEncodeRows(rows, ch);
+    PackedMsa pm;
+    pm.reserve((int)rows.size(), w);
+    for (size_t r = 0; r < rows.size(); ++r) pm.appendEncoded(rows[r], ch, r + 1, nullptr, useAvx2);
+    assert(pm.rows == (int)ref.size());
+    for (size_t r = 0; r < ref.size(); ++r) {
+      for (int c = 0; c < w; ++c) assert(pm.res[r * (size_t)w + (size_t)c] == (int8_t)ref[r].res[(size_t)c]);
+      std::map<int, int> gotDels;
+      for (int di = pm.delOff[r]; di < pm.delOff[r + 1]; ++di) gotDels[pm.dels[di].first] = pm.dels[di].second;
+      assert(gotDels == ref[r].dels);
+    }
+  }
+  // 3. Every single byte value 0..255 in clean (n==width), insertion (n>width), and deferredBadChar paths.
+  for (int b = 0; b < 256; ++b) {
+    const unsigned char chByte = (unsigned char)b;
+    const int expectedCode = refProtCode((char)chByte);
+    for (int pos : {0, 15, 16, 31, 32, 47}) {
+      for (bool withIns : {false, true}) {
+        std::string row(48, 'A');
+        row[(size_t)pos] = (char)chByte;
+        if (withIns) row.insert(row.begin() + (pos > 0 ? pos - 1 : 0), 2, 'q');
+        const int w = 48 - (a3mInsertion((char)chByte) ? 1 : 0);
+        Chain ch; ch.id = "A"; ch.kind = "protein"; ch.sequence.assign((size_t)w, 'A');
+        PackedMsa pm; pm.reserve(1, w);
+        int bad = -1;
+        pm.appendEncoded(row, ch, 1, &bad, useAvx2);
+        if (expectedCode < 0 && !a3mInsertion((char)chByte)) {
+          assert(bad == b);
+        } else {
+          assert(bad == -1);
+          auto ref = refEncodeRows({row}, ch);
+          for (int c = 0; c < w; ++c) assert(pm.res[(size_t)c] == (int8_t)ref[0].res[(size_t)c]);
+          std::map<int, int> gotDels;
+          for (int di = pm.delOff[0]; di < pm.delOff[1]; ++di) gotDels[pm.dels[di].first] = pm.dels[di].second;
+          assert(gotDels == ref[0].dels);
+        }
+      }
+    }
+  }
+}
+
 void testForEachRecordEdgeCases() {
   std::vector<std::string> inputs = {
       "",
@@ -478,6 +574,7 @@ int main() {
   };
 
   testProtCodeAllBytes();
+  testSimdEncoderAndHelperEdgeCases();
   testForEachRecordEdgeCases();
   testErrorOrdering(dummyCcd);
   testTemplateAndFeaturiseParity(dummyCcd);
