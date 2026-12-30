@@ -178,11 +178,13 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
     std::vector<Ref> flat;
     std::vector<std::array<double, 3>> heavyX;
     std::vector<int> atomNameIds;
+    std::vector<unsigned char> heavyElem;
     std::vector<std::vector<int>> resOf(s.chains.size());
     std::vector<int> resAtomOff;
     flat.reserve(totalAtoms);
     heavyX.reserve(totalAtoms);
     atomNameIds.reserve(totalAtoms);
+    heavyElem.reserve(totalAtoms);
     resAtomOff.reserve(totalRes);
     int maxNameId = -1;
     for (int c = 0; c < (int)s.chains.size(); c++) {
@@ -195,6 +197,7 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
                 const int id = fastNameId(atoms[a].name);
                 if (id > maxNameId) maxNameId = id;
                 atomNameIds.push_back(id);
+                heavyElem.push_back(cleanup_detail::elemCode(atoms[a].element));
                 heavyX.push_back({atoms[a].x[0], atoms[a].x[1], atoms[a].x[2]});
                 flat.push_back({c, r, a});
             }
@@ -418,9 +421,11 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         accBuilt = true;
         acc.reserve((size_t)nh / 2);
         for (int i = 0; i < nh; i++) {
-            const Ref& f = flat[i];
-            const unsigned char ec = cleanup_detail::elemCode(s.chains[f.c][f.r].atoms[f.a].element);
-            if (ec == 1 || ec == 3) acc.push_back({i, f.c, f.r});
+            const unsigned char ec = heavyElem[i];
+            if (ec == 1 || ec == 3) {
+                const Ref& f = flat[i];
+                acc.push_back({i, f.c, f.r});
+            }
         }
         if (acc.size() < 64) return;
         const auto& p0 = heavyX[acc[0].idx];
@@ -557,7 +562,7 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
             N.atoms.reserve(R.atoms.size() + 16);
             for (int a = 0; a < (int)R.atoms.size(); a++) {
                 const int old = baseOld + a;
-                const unsigned char ec = cleanup_detail::elemCode(R.atoms[a].element);
+                const unsigned char ec = heavyElem[old];
                 const double bf = R.atoms[a].bfactor;
                 const int me = (int)pos.size();
                 const int meLocal = (int)N.atoms.size();
