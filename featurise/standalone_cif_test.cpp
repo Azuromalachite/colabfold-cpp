@@ -1,3 +1,6 @@
+// CPU-only. This test calls lf::standalone::main, so link standalone.cpp beside it:
+//   c++ -std=c++17 -O2 -ffp-contract=off -pthread featurise/standalone_cif_test.cpp featurise/standalone.cpp \
+//       -ldl -o /tmp/standalone_cif_test && /tmp/standalone_cif_test
 #include <chrono>
 #include "chem.h"
 #include "folding_output.h"
