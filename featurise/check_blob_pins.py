@@ -33,26 +33,63 @@ def oid(rev, path):
     return (found[0].get("lfs") or {}).get("oid") or found[0].get("oid")
 
 
-def main():
-    if len(sys.argv) < 2:
+def entry_paths(entry):
+    return [entry["file"]] + ([entry["companion"]] if entry.get("companion") else [])
+
+
+def parse_args(argv):
+    if not argv:
         sys.exit(__doc__)
-    blobs = json.loads(subprocess.run([sys.argv[1], "dump-tables"], check=True, capture_output=True, text=True).stdout)["blobs"]
+    if argv in (["-h"], ["--help"]):
+        print(__doc__, end="")
+        sys.exit(0)
+    binary = argv[0]
+    if binary.startswith("-"):
+        sys.exit(f"expected <featurise binary> first, got {binary}")
+    if len(argv) == 1:
+        return binary, None
+    if len(argv) > 2:
+        sys.exit(f"unexpected arguments: {' '.join(argv[1:])} (expected at most --since=<name>)")
+    flag = argv[1]
+    if not flag.startswith("--since="):
+        sys.exit(f"unknown argument: {flag} (expected --since=<name>)")
+    since = flag.split("=", 1)[1]
+    if not since or not since.strip():
+        sys.exit("missing name in --since=<name>")
+    return binary, since
+
+
+def main(argv=None):
+    binary, since = parse_args(sys.argv[1:] if argv is None else argv)
+    blobs = json.loads(subprocess.run([binary, "dump-tables"], check=True, capture_output=True, text=True).stdout)["blobs"]
     revision, files = blobs["revision"], blobs["files"]
-    since = next((a.split("=", 1)[1] for a in sys.argv[2:] if a.startswith("--since=")), None)
     if since is not None:
         entry = next((f for f in files if f["name"] == since), None)
         if entry is None:
             sys.exit(f"no file named {since}")
-        target, found = oid(revision, entry["file"]), None
+        paths = entry_paths(entry)
+        targets = {}
+        for path in paths:
+            digest = oid(revision, path)
+            if digest is None:
+                sys.exit(f"{since}: {path} is not in af3-any-model at {revision[:8]}")
+            targets[path] = digest
+        found = None
         for c in get(f"{API}/commits/{revision}?limit=1000"):   # newest first
-            if oid(c["id"], entry["file"]) != target:
+            if any(oid(c["id"], path) != targets[path] for path in paths):
                 break
             found = c
-        print(f"{since}: {entry['file']} has had its bytes since {found['id']} ({found['title'][:70]})")
+        if found is None:
+            sys.exit(f"{since}: no commit in history of {revision[:8]} matches current bytes for {', '.join(paths)}")
+        title = (found.get("title") or "")[:70]
+        if len(paths) == 1:
+            print(f"{since}: {paths[0]} has had its bytes since {found['id']} ({title})")
+        else:
+            print(f"{since}: {', '.join(paths)} have had their bytes since {found['id']} ({title})")
         return
     failures, checked = [], 0
     for f in files:
-        for path in [f["file"]] + ([f["companion"]] if f["companion"] else []):
+        for path in entry_paths(f):
             at, then = oid(revision, path), oid(f["since"], path)
             checked += 1
             if at is None:
