@@ -773,6 +773,9 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
             for (const auto& [key, values] : *catPtrs[ci]) {
               auto& dstCol = dstCat[key];
               dstCol.reserve(rows.size());
+              // catRows collects source indices in increasing order.
+              if (!rows.empty() && rows.back() >= values.size())
+                throw std::runtime_error(std::string(kCompCats[ci]) + "." + key + " has fewer rows than " + kCompIdCols[ci]);
               for (size_t row : rows) dstCol.push_back(values[row]);
             }
           }
@@ -1074,9 +1077,15 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       auto& sites = templ["atom_site"];
       std::vector<std::pair<const std::vector<std::string>*, std::vector<std::string>*>> copyCols;
       copyCols.reserve(atomSite.size());
+      // A single-valued item can share the category with looped columns.
+      // Only rows actually selected for the template need to be present.
+      const std::string* shortest = nullptr;
+      size_t copyRows = 0;
       for (const auto& [col, vals] : atomSite) {
-        if (col.rfind("condition_", 0) && col.rfind("mask_", 0) && col.rfind("annotation_", 0))
+        if (col.rfind("condition_", 0) && col.rfind("mask_", 0) && col.rfind("annotation_", 0)) {
           copyCols.emplace_back(&vals, &sites[col]);
+          if (!shortest || vals.size() < copyRows) { shortest = &col; copyRows = vals.size(); }
+        }
       }
       auto* colLabelSeq = &sites["label_seq_id"];
       auto* colAuthSeq = &sites["auth_seq_id"];
@@ -1106,6 +1115,8 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
           const std::string& name = atoms.atomName[atom];
           if (name == "OXT") continue;
           const size_t sourceRow = atoms.selected[atom];
+          if (shortest && sourceRow >= copyRows)
+            throw std::runtime_error("atom_site." + *shortest + " has fewer rows than atom_site");
           for (const auto& [src, dst] : copyCols) dst->push_back((*src)[sourceRow]);
           const size_t row = emitted++;
           setCol(colLabelSeq, row, pStr);
