@@ -20,6 +20,7 @@
 #include "metrics.h"
 #include "../featurise/cif.h"
 #include "../../featurise/json.h"
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -1380,7 +1381,12 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
   j += "\"chain_ids\": [" + ids + "], \"chain_plddt\": " + list(s.chainPlddt) + ", \"chain_ptm\": " + list(s.chainPtm) +
        ", \"chain_pae\": " + list(s.chainPae) + ", \"chain_pair_pae\": " + matrix(s.pairPae) + ", \"chain_pair_pae_min\": " +
        matrix(s.pairPaeMin) + ", \"chain_pair_iptm\": " + matrix(s.pairIptm) + ", \"af2_model_name\": " + jsonString(model) + "}";
-  std::ofstream(base + "_summary_confidences.json") << j << "\n";
+  const std::string outPath = base + "_summary_confidences.json";
+  std::ofstream out(outPath);
+  out << j << "\n";
+  out.flush();
+  out.close();
+  if (!out) refuse("cannot write " + outPath);
   return s;
 }
 
@@ -1398,18 +1404,48 @@ inline std::vector<RefoldAtom> readAf2Pdb(const std::string& path, const std::ve
     t.erase(t.find_last_not_of(' ') + 1);
     return t;
   };
+  auto parseIntField = [&](const std::string& raw, const char* field) -> int {
+    const std::string s = trim(raw);
+    if (s.empty() || std::isspace((unsigned char)s[0]))
+      refuse(path + ": invalid " + field + " field in ATOM record");
+    errno = 0;
+    char* end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (errno == ERANGE || end != s.c_str() + s.size() ||
+        v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
+      refuse(path + ": invalid " + field + " field in ATOM record");
+    }
+    return (int)v;
+  };
+  auto parseDoubleField = [&](const std::string& raw, const char* field) -> double {
+    const std::string s = trim(raw);
+    if (s.empty() || std::isspace((unsigned char)s[0]))
+      refuse(path + ": invalid " + field + " field in ATOM record");
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (errno == ERANGE || end != s.c_str() + s.size() || !std::isfinite(v)) {
+      refuse(path + ": invalid " + field + " field in ATOM record");
+    }
+    return v;
+  };
   while (std::getline(f, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.compare(0, 6, "ENDMDL") == 0) break;
     if (line.compare(0, 4, "ATOM") != 0) continue;
     if (line.size() < 54) refuse(path + ": truncated ATOM record");
     const char chain = line[21];
     if (std::find(seen.begin(), seen.end(), chain) == seen.end()) seen.push_back(chain);
     const size_t k = (size_t)(std::find(seen.begin(), seen.end(), chain) - seen.begin());
     if (k >= order.size()) refuse(path + " has more chains than the job");
-    const double bfac = line.size() >= 66 ? strtod(line.substr(60, 6).c_str(), nullptr) : 0.0;
-    atoms.push_back({order[k], trim(line.substr(17, 3)), trim(line.substr(12, 4)), atoi(line.substr(22, 4).c_str()),
-                     strtod(line.substr(30, 8).c_str(), nullptr), strtod(line.substr(38, 8).c_str(), nullptr),
-                     strtod(line.substr(46, 8).c_str(), nullptr), bfac});
+    const int resId = parseIntField(line.substr(22, 4), "resId");
+    const double x = parseDoubleField(line.substr(30, 8), "x");
+    const double y = parseDoubleField(line.substr(38, 8), "y");
+    const double z = parseDoubleField(line.substr(46, 8), "z");
+    const double bfac = line.size() >= 66 ? parseDoubleField(line.substr(60, 6), "bfac") : 0.0;
+    atoms.push_back({order[k], trim(line.substr(17, 3)), trim(line.substr(12, 4)), resId, x, y, z, bfac});
   }
+  if (f.bad()) refuse("cannot read " + path);
   if (seen.size() != order.size()) refuse(path + " has " + std::to_string(seen.size()) + " chains, the job " + std::to_string(order.size()));
   return atoms;
 }
