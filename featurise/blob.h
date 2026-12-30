@@ -18,16 +18,20 @@ namespace lf {
 struct BlobRecord { std::string scope, name, dtype; std::vector<int32_t> shape; size_t bytes; };
 
 // an IEEE float16's bits as a float (every value exact: float32 holds all of float16)
-inline float halfToFloat(uint16_t h) {
-  const uint32_t sign = (uint32_t)(h & 0x8000) << 16, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
+inline float halfToFloat(uint16_t h) noexcept {
+  const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+  const uint32_t exp = (uint32_t)(h >> 10) & 0x1fu;
+  const uint32_t man = (uint32_t)(h & 0x3ffu);
   // Half subnormals are integer multiples of 2^-24, all exactly representable
   // as normal floats. Keep the sign (including -0) and NaN payloads as bits.
   const float sub = (float)man * 0x1p-24f;
-  uint32_t subBits;
-  memcpy(&subBits, &sub, 4);
-  const uint32_t normal = ((exp == 0x1f ? 0xffu : exp + 112) << 23) | (man << 13);
+  uint32_t subBits = 0;
+  std::memcpy(&subBits, &sub, 4);
+  const uint32_t normal = ((exp == 0x1fu ? 0xffu : exp + 112u) << 23) | (man << 13);
   const uint32_t bits = sign | (exp ? normal : subBits);
-  float f; memcpy(&f, &bits, 4); return f;
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
 }
 
 // a float32 or float16 record's payload as floats; a coded (int8) one or any other dtype is refused by name
@@ -39,16 +43,18 @@ inline std::vector<float> blobFloats(const BlobRecord& r, const std::string& pay
     if (r.bytes % 4 != 0)
       throw std::runtime_error(r.scope + "/" + r.name + " has unaligned float32 byte count in " + path);
     out.resize(r.bytes / 4);
-    if (r.bytes) memcpy(out.data(), payload.data(), r.bytes);
+    if (r.bytes) std::memcpy(out.data(), payload.data(), r.bytes);
   } else if (r.dtype == "float16") {
     if (r.bytes % 2 != 0)
       throw std::runtime_error(r.scope + "/" + r.name + " has odd float16 byte count in " + path);
-    out.resize(r.bytes / 2);
+    const size_t n = r.bytes / 2;
+    out.resize(n);
     const char* data = payload.data();
-    for (size_t i = 0; i < out.size(); ++i) {
+    float* const dst = out.data();
+    for (size_t i = 0; i < n; ++i) {
       uint16_t h;
-      memcpy(&h, data + 2 * i, 2);
-      out[i] = halfToFloat(h);
+      std::memcpy(&h, data + 2 * i, 2);
+      dst[i] = halfToFloat(h);
     }
   } else throw std::runtime_error(r.scope + "/" + r.name + " is " + r.dtype + " in " + path + ", not float32 or float16");
   return out;
@@ -58,47 +64,63 @@ inline std::vector<float> blobFloats(const BlobRecord& r, const std::string& pay
 // is to be read (else `payload` is empty), and `fn` returns false to stop
 inline void forEachBlobRecord(const std::string& path, const std::function<bool(const BlobRecord&)>& wants,
                               const std::function<bool(const BlobRecord&, const std::string&)>& fn) {
-  std::string buf;                       // the bytes not yet parsed
+  std::string buf;                       // leftover unconsumed bytes across chunk boundaries
+  std::string payload;                   // reusable buffer for wanted payloads
+  static const std::string kEmpty;
   BlobRecord rec;
   size_t skip = 0;                       // payload bytes still to pass over
   bool inPayload = false, keep = false, done = false;
   zstd::decompressFile(path, [&](const char* p, size_t n) {
-    buf.append(p, n);
+    bool fromBuf = false;
+    const char* src = p;
+    size_t srcLen = n;
+    if (!buf.empty()) {
+      buf.append(p, n);
+      src = buf.data();
+      srcLen = buf.size();
+      fromBuf = true;
+    }
     size_t at = 0;
     for (;;) {
       if (inPayload) {
         if (!keep) {
-          size_t take = std::min(skip, buf.size() - at);
+          const size_t take = std::min(skip, srcLen - at);
           at += take; skip -= take;
           if (skip) break;
           inPayload = false;
           continue;
         }
-        if (buf.size() - at < rec.bytes) break;
+        if (srcLen - at < rec.bytes) break;
         inPayload = false;
-        if (!fn(rec, buf.substr(at, rec.bytes))) { done = true; break; }
+        payload.assign(src + at, rec.bytes);
+        if (!fn(rec, payload)) { done = true; break; }
         at += rec.bytes;
         continue;
       }
-      if (buf.size() - at < 20) break;
+      if (srcLen - at < 20) break;
       int32_t h[5];
-      memcpy(h, buf.data() + at, 20);
+      std::memcpy(h, src + at, 20);
       if (h[0] < 0 || h[1] < 0 || h[2] < 0 || h[3] < 0) throw std::runtime_error(path + ": a malformed record header");
-      const size_t head = 20 + (size_t)h[0] + h[1] + h[2] + 4 * (size_t)h[3];
-      if (buf.size() - at < head) break;
-      const char* q = buf.data() + at + 20;
-      rec.scope.assign(q, h[0]); q += h[0];
-      rec.name.assign(q, h[1]); q += h[1];
-      rec.dtype.assign(q, h[2]); q += h[2];
-      rec.shape.resize(h[3]);
-      memcpy(rec.shape.data(), q, 4 * (size_t)h[3]);
+      const size_t head = 20 + (size_t)h[0] + (size_t)h[1] + (size_t)h[2] + 4u * (size_t)h[3];
+      if (srcLen - at < head) break;
+      const char* q = src + at + 20;
+      rec.scope.assign(q, (size_t)h[0]); q += h[0];
+      rec.name.assign(q, (size_t)h[1]); q += h[1];
+      rec.dtype.assign(q, (size_t)h[2]); q += h[2];
+      rec.shape.resize((size_t)h[3]);
+      if (h[3] > 0) std::memcpy(rec.shape.data(), q, 4u * (size_t)h[3]);
       rec.bytes = (size_t)(uint32_t)h[4];
       at += head;
       keep = wants(rec);
       inPayload = true; skip = rec.bytes;
-      if (!keep && !fn(rec, std::string())) { done = true; break; }
+      if (!keep && !fn(rec, kEmpty)) { done = true; break; }
     }
-    buf.erase(0, at);
+    if (fromBuf) {
+      if (at == buf.size()) buf.clear();
+      else if (at > 0) buf.erase(0, at);
+    } else if (at < n) {
+      buf.assign(p + at, n - at);
+    }
     return !done;
   });
   if (!done && (inPayload || !buf.empty())) throw std::runtime_error(path + ": a truncated record");
