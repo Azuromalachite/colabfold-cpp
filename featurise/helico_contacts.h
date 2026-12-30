@@ -254,6 +254,16 @@ inline std::vector<ContactPair> readContactFile(const std::string& path, const s
 // the batch's contactState (tokens x tokens, as floats) and a one-line account of what was kept
 inline std::string helicoContactPairs(Batch& b, const std::vector<ContactPair>& pairs, size_t top,
                                      const std::string& path, const std::vector<std::vector<int>>* positions = nullptr) {
+  if (b.tokens < 0 || (size_t)b.tokens > b.residueOfToken.size())
+    throw std::runtime_error("helicoContactPairs: inconsistent token count and residueOfToken");
+  if (positions) {
+    if (positions->size() != b.chains.size())
+      throw std::runtime_error("helicoContactPairs: positions chain count mismatch");
+    for (size_t i = 0; i < b.chains.size(); ++i) {
+      if ((*positions)[i].size() != b.chains[i].size())
+        throw std::runtime_error("helicoContactPairs: positions length mismatch for chain " + std::to_string(i));
+    }
+  }
   // each polymer chain's first global residue (residueOfToken counts polymer residues in chain order)
   const int nChains = (int)b.chains.size();
   std::vector<int> start;
