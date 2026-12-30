@@ -641,6 +641,88 @@ int main() {
     checkThrowsSame({">q\nAC*E\n", ">q\nDFGH\n"}, "species", "invalid_residue");
     checkThrowsSame({">q\nACDE\n>h\nAC*E\n", ">q\nDFGH\n"}, "species", "invalid_residue_row1");
     checkThrowsSame({">q0\nACDE\n", ">q1\nACDE\n"}, "species", "homomer");
+    // High-bit (>127) invalid byte inside 64B SIMD decode window (both len == width and len > width)
+    {
+      std::string q0(65, 'A'), q1(65, 'C'), bad = q0, badIns = "abc" + q0;
+      bad[37] = (char)(unsigned char)0x80;
+      badIns[40] = (char)(unsigned char)0xFF;
+      checkThrowsSame({">q0\n" + q0 + "\n>h\n" + bad + "\n", ">q1\n" + q1 + "\n"}, "species", "high_bit_noins_65");
+      checkThrowsSame({">q0\n" + q0 + "\n>h\n" + badIns + "\n", ">q1\n" + q1 + "\n"}, "species", "high_bit_ins_65");
+    }
+    ++checks;
+  }
+
+  // 6b. SIMD boundary widths (0..129), readRows insertion compaction, mixed >8-digit taxids,
+  //     early-exhausting chain K-way merge, CRLF/no-trailing-NL/wrapped emit, and adversarial TaxID headers
+  {
+    std::mt19937 rng(98765);
+    // Boundary widths for readRows + pairBySpecies (no-insertion fast path + branchless insertion path + aliases)
+    const int widths[] = {1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129};
+    for (int W : widths) {
+      std::string q0 = randSeq(W, rng), q1 = randSeq(W, rng);
+      if (q0 == q1) q1[0] = (q1[0] == 'A') ? 'C' : 'A';
+      std::string a0 = ">q0\r\n" + q0 + "\r\n";
+      std::string a1 = "  >q1  \n" + q1 + "\n";
+      for (int r = 1; r <= 12; ++r) {
+        std::string hdr0 = "UniRef100_A" + std::to_string(r) + " Ion channel I1 Tax=Item TaxID=" +
+                           std::to_string(100 + (r % 4)) + " RepID=P" + std::to_string(r) + "_SP" + std::to_string(r % 4);
+        std::string hdr1 = "UniRef100_B" + std::to_string(r) + " Tax=Item TaxID=" +
+                           std::to_string(100 + (r % 4)) + " RepID=Q" + std::to_string(r) + "_SP" + std::to_string(r % 4);
+        std::string s0 = q0, s1 = q1;
+        s0[(size_t)(r % W)] = "ACDEFGHIKLMNPQRSTVWY-"[r % 21];
+        s1[(size_t)(r % W)] = "ACDEFGHIKLMNPQRSTVWY-"[(r + 3) % 21];
+        if (r % 3 == 0) { s0.insert(0, "ab.z"); s0.push_back('m'); }
+        if (r % 4 == 0) { s1.insert((size_t)(W / 2), "xy.pq"); }
+        if (r == 11) { s0[0] = 'B'; s1[0] = 'Z'; }  // alias fallback parity
+        a0 += ">" + hdr0 + (r == 12 ? "\n" : "\r\n") + s0 + (r == 12 ? "" : "\r\n");
+        a1 += ">" + hdr1 + "\n" + s1 + (r == 12 ? "" : "\n");
+      }
+      // Verify readRows SIMD insertion stripping exactness
+      const auto rrRef = ref_pairing::readRows(a0);
+      const auto rrGot = lf::pairing::readRows(a0);
+      assert(rrRef.size() == rrGot.size());
+      for (size_t i = 0; i < rrRef.size(); ++i) {
+        assert(rrRef[i].header == rrGot[i].header);
+        assert(rrRef[i].text == rrGot[i].text);
+        assert(rrRef[i].aligned == rrGot[i].aligned);
+      }
+      checkPairedExact({a0, a1}, "species", "simd_width_species");
+      checkPairedExact({a0, a1}, "taxid", "simd_width_taxid");
+    }
+
+    // Early-exhausting chain in 3-chain K-way merge + parallel path (>131 KB) + mixed >8-digit taxids
+    {
+      const int W = 72;
+      std::string q0 = randSeq(W, rng), q1 = randSeq(W, rng), q2 = randSeq(W, rng);
+      q0[0] = 'A'; q1[0] = 'C'; q2[0] = 'D';
+      std::string a0 = ">q0\n" + q0 + "\n";
+      std::string a1 = ">q1\n" + q1 + "\n";
+      std::string a2 = ">q2\n" + q2 + "\n";
+      // Chain 0 only has early labels "AAA01".."AAA05" (exhausts quickly in K-way merge)
+      for (int r = 1; r <= 8; ++r) {
+        std::string s = q0; s[(size_t)(r % W)] = 'W';
+        a0 += ">UniRef100_C0_" + std::to_string(r) + " Tax=Foo TaxID=100" + std::to_string(r % 5) +
+              " RepID=X" + std::to_string(r) + "_AAA0" + std::to_string(r % 5) + "\n" + s + "\n";
+      }
+      // Chains 1 and 2 have 1200 rows spanning both early and late labels (including 10-digit taxids)
+      for (int r = 1; r <= 1200; ++r) {
+        int sp = r % 200;
+        char mn[6] = {(char)('A' + (sp / 26) % 26), (char)('A' + sp % 26), 'A', '0', (char)('0' + sp % 10), 0};
+        std::string tid = (r % 17 == 0) ? ("123456789" + std::to_string(sp)) : std::to_string(1000 + sp);
+        std::string s1 = q1, s2 = q2;
+        s1[(size_t)(r % W)] = "ACDEFGHIKLMNPQRSTVWY-"[r % 21];
+        s1[(size_t)((r * 7) % W)] = "ACDEFGHIKLMNPQRSTVWY-"[(r + 5) % 21];
+        s2[(size_t)(r % W)] = "ACDEFGHIKLMNPQRSTVWY-"[(r + 2) % 21];
+        s2[(size_t)((r * 11) % W)] = "ACDEFGHIKLMNPQRSTVWY-"[(r + 9) % 21];
+        if (r % 5 == 0) { s1.insert(3, "ins"); s2.insert(5, "a.b"); }
+        a1 += ">UniRef100_C1_" + std::to_string(r) + " Info I Tax=Org TaxID=" + tid +
+              " RepID=Y" + std::to_string(r) + "_" + (r <= 5 ? ("AAA0" + std::to_string(r % 5)) : std::string(mn)) + "\n" + s1 + "\n";
+        a2 += ">UniRef100_C2_" + std::to_string(r) + " Info I Tax=Org TaxID=" + tid +
+              " RepID=Z" + std::to_string(r) + "_" + (r <= 5 ? ("AAA0" + std::to_string(r % 5)) : std::string(mn)) + "\n" + s2 + "\n";
+      }
+      checkPairedExact({a0, a1, a2}, "species", "early_exhaust_3chain_species");
+      checkPairedExact({a0, a1, a2}, "taxid", "early_exhaust_3chain_long_taxid");
+    }
     ++checks;
   }
 

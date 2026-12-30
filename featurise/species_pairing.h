@@ -48,6 +48,36 @@
 #elif !defined(LF_PAIRING_X86_AVX2)
 #define LF_PAIRING_X86_AVX2 1
 #endif
+
+#if !LF_PAIRING_X86_AVX2 || !LF_SIMD_X86_AVX512_CAPABLE
+#undef LF_PAIRING_X86_AVX512
+#define LF_PAIRING_X86_AVX512 0
+#elif !defined(LF_PAIRING_X86_AVX512)
+#define LF_PAIRING_X86_AVX512 1
+#endif
+
+#if !(defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && \
+      (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && \
+      (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#undef LF_PAIRING_ARM_NEON
+#define LF_PAIRING_ARM_NEON 0
+#elif !defined(LF_PAIRING_ARM_NEON)
+#define LF_PAIRING_ARM_NEON 1
+#endif
+#if LF_PAIRING_ARM_NEON
+#include <arm_neon.h>
+#endif
+
+#if !(LF_PAIRING_ARM_NEON && defined(__ARM_FEATURE_CRC32) && !defined(_MSC_VER))
+#undef LF_PAIRING_ARM_CRC32
+#define LF_PAIRING_ARM_CRC32 0
+#elif !defined(LF_PAIRING_ARM_CRC32)
+#define LF_PAIRING_ARM_CRC32 1
+#endif
+#if LF_PAIRING_ARM_CRC32
+#include <arm_acle.h>
+#endif
+
 #if LF_PAIRING_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
@@ -106,7 +136,94 @@ inline uint64_t mix64(uint64_t x) noexcept {
   return x;
 }
 
-inline uint64_t hashBytes(const void* data, size_t len) noexcept {
+#if LF_PAIRING_X86_AVX2
+inline bool pairingHasSse42() noexcept { return lf::detail::hasSse42(); }
+
+__attribute__((target("sse4.2")))
+inline uint64_t hashBytesCrc32X86(const void* data, size_t len) noexcept {
+  const auto* p = (const uint8_t*)data;
+  uint64_t c0 = 0x9e3779b97f4a7c15ULL ^ (uint64_t)len;
+  uint64_t c1 = 0xbf58476d1ce4e5b9ULL ^ (uint64_t)len;
+  uint64_t c2 = 0x94d049bb133111ebULL ^ (uint64_t)len;
+  uint64_t c3 = 0xd6e8feb86659fd93ULL ^ (uint64_t)len;
+  while (len >= 32) {
+    uint64_t w0, w1, w2, w3;
+    std::memcpy(&w0, p, 8);
+    std::memcpy(&w1, p + 8, 8);
+    std::memcpy(&w2, p + 16, 8);
+    std::memcpy(&w3, p + 24, 8);
+    c0 = _mm_crc32_u64(c0, w0);
+    c1 = _mm_crc32_u64(c1, w1);
+    c2 = _mm_crc32_u64(c2, w2);
+    c3 = _mm_crc32_u64(c3, w3);
+    p += 32;
+    len -= 32;
+  }
+  while (len >= 8) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    c0 = _mm_crc32_u64(c0, v);
+    p += 8;
+    len -= 8;
+  }
+  if (len) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, len);
+    c1 = _mm_crc32_u64(c1, tail);
+  }
+  const uint64_t h = mix64((c0 & 0xFFFFFFFFULL) | (c1 << 32)) ^
+                     mix64((c2 & 0xFFFFFFFFULL) | (c3 << 32));
+  return h ? h : 1ULL;
+}
+#endif
+
+#if LF_PAIRING_ARM_CRC32
+inline uint64_t hashBytesCrc32Arm(const void* data, size_t len) noexcept {
+  const auto* p = (const uint8_t*)data;
+  uint32_t c0 = (uint32_t)(0x7f4a7c15u ^ (uint32_t)len);
+  uint32_t c1 = (uint32_t)(0x1ce4e5b9u ^ (uint32_t)len);
+  uint32_t c2 = (uint32_t)(0x133111ebu ^ (uint32_t)len);
+  uint32_t c3 = (uint32_t)(0x6659fd93u ^ (uint32_t)len);
+  while (len >= 32) {
+    uint64_t w0, w1, w2, w3;
+    std::memcpy(&w0, p, 8);
+    std::memcpy(&w1, p + 8, 8);
+    std::memcpy(&w2, p + 16, 8);
+    std::memcpy(&w3, p + 24, 8);
+    c0 = __crc32cd(c0, w0);
+    c1 = __crc32cd(c1, w1);
+    c2 = __crc32cd(c2, w2);
+    c3 = __crc32cd(c3, w3);
+    p += 32;
+    len -= 32;
+  }
+  while (len >= 8) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    c0 = __crc32cd(c0, v);
+    p += 8;
+    len -= 8;
+  }
+  if (len) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p, len);
+    c1 = __crc32cd(c1, tail);
+  }
+  const uint64_t h = mix64((uint64_t)c0 | ((uint64_t)c1 << 32)) ^
+                     mix64((uint64_t)c2 | ((uint64_t)c3 << 32));
+  return h ? h : 1ULL;
+}
+#endif
+
+inline uint64_t hashBytesWith(const void* data, size_t len, bool useSse42) noexcept {
+#if LF_PAIRING_ARM_CRC32
+  (void)useSse42;
+  return hashBytesCrc32Arm(data, len);
+#elif LF_PAIRING_X86_AVX2
+  if (useSse42) return hashBytesCrc32X86(data, len);
+#else
+  (void)useSse42;
+#endif
   const auto* p = (const uint8_t*)data;
   constexpr uint64_t K0 = 0x9e3779b97f4a7c15ULL;
   constexpr uint64_t K1 = 0xbf58476d1ce4e5b9ULL;
@@ -164,6 +281,14 @@ inline uint64_t hashBytes(const void* data, size_t len) noexcept {
     h = mix64(h);
   }
   return h ? h : 1ULL;
+}
+
+inline uint64_t hashBytes(const void* data, size_t len) noexcept {
+#if LF_PAIRING_X86_AVX2
+  return hashBytesWith(data, len, pairingHasSse42());
+#else
+  return hashBytesWith(data, len, false);
+#endif
 }
 
 inline void prefetchRead(const void* p) noexcept {
@@ -234,6 +359,57 @@ struct RawByteSlab {
 #if LF_PAIRING_X86_AVX2
 inline bool pairingHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
+#if LF_PAIRING_X86_AVX512
+inline bool pairingHasAvx512Bw() noexcept { return lf::detail::hasAvx512Bw(); }
+inline bool pairingHasAvx512Vbmi2() noexcept { return lf::detail::hasAvx512Vbmi2(); }
+
+__attribute__((target("avx512f,avx512bw,popcnt")))
+inline int countEqualBytesAvx512(const uint8_t* a, const uint8_t* b, size_t n) noexcept {
+  size_t i = 0;
+  int total = 0;
+  for (; i + 128 <= n; i += 128) {
+    const uint64_t m0 = (uint64_t)_mm512_cmpeq_epi8_mask(
+        _mm512_loadu_si512(reinterpret_cast<const void*>(a + i)),
+        _mm512_loadu_si512(reinterpret_cast<const void*>(b + i)));
+    const uint64_t m1 = (uint64_t)_mm512_cmpeq_epi8_mask(
+        _mm512_loadu_si512(reinterpret_cast<const void*>(a + i + 64)),
+        _mm512_loadu_si512(reinterpret_cast<const void*>(b + i + 64)));
+    total += __builtin_popcountll(m0) + __builtin_popcountll(m1);
+  }
+  for (; i + 64 <= n; i += 64) {
+    const uint64_t m = (uint64_t)_mm512_cmpeq_epi8_mask(
+        _mm512_loadu_si512(reinterpret_cast<const void*>(a + i)),
+        _mm512_loadu_si512(reinterpret_cast<const void*>(b + i)));
+    total += __builtin_popcountll(m);
+  }
+  if (i < n) {
+    const uint64_t rem = (uint64_t)(n - i);
+    const __mmask64 tailMask = (rem >= 64u) ? ~__mmask64(0) : ((__mmask64(1) << rem) - 1u);
+    const __m512i va = _mm512_maskz_loadu_epi8(tailMask, a + i);
+    const __m512i vb = _mm512_maskz_loadu_epi8(tailMask, b + i);
+    total += __builtin_popcountll((uint64_t)_mm512_mask_cmpeq_epi8_mask(tailMask, va, vb));
+  }
+  return total;
+}
+
+__attribute__((target("avx512f,avx512bw")))
+inline bool allGapCodes21Avx512(const uint8_t* p, size_t n) noexcept {
+  const __m512i v21 = _mm512_set1_epi8(21);
+  size_t i = 0;
+  for (; i + 64 <= n; i += 64) {
+    if ((uint64_t)_mm512_cmpeq_epi8_mask(_mm512_loadu_si512(reinterpret_cast<const void*>(p + i)), v21) != ~0ULL)
+      return false;
+  }
+  if (i < n) {
+    const uint64_t rem = (uint64_t)(n - i);
+    const __mmask64 tailMask = (rem >= 64u) ? ~__mmask64(0) : ((__mmask64(1) << rem) - 1u);
+    const __m512i v = _mm512_maskz_loadu_epi8(tailMask, p + i);
+    if (_mm512_mask_cmpeq_epi8_mask(tailMask, v, v21) != tailMask) return false;
+  }
+  return true;
+}
+#endif
+
 __attribute__((target("avx2")))
 inline int countEqualBytesAvx2(const uint8_t* a, const uint8_t* b, size_t n) {
   const __m256i vZero = _mm256_setzero_si256();
@@ -276,11 +452,59 @@ inline bool allGapCodes21Avx2(const uint8_t* p, size_t n) noexcept {
 }
 #endif
 
-inline int countEqualBytes(const uint8_t* a, const uint8_t* b, size_t n, bool useAvx2) {
+#if LF_PAIRING_ARM_NEON
+inline int countEqualBytesNeon(const uint8_t* a, const uint8_t* b, size_t n) noexcept {
+  size_t i = 0;
+  int total = 0;
+  while (i + 32 <= n) {
+    size_t chunkEnd = i + 255 * 32;
+    if (chunkEnd > n) chunkEnd = n;
+    uint8x16_t acc0 = vdupq_n_u8(0);
+    uint8x16_t acc1 = vdupq_n_u8(0);
+    for (; i + 32 <= chunkEnd; i += 32) {
+      acc0 = vsubq_u8(acc0, vceqq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+      acc1 = vsubq_u8(acc1, vceqq_u8(vld1q_u8(a + i + 16), vld1q_u8(b + i + 16)));
+    }
+    total += (int)vaddlvq_u8(acc0) + (int)vaddlvq_u8(acc1);
+  }
+  if (i + 16 <= n) {
+    uint8x16_t eq = vsubq_u8(vdupq_n_u8(0), vceqq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+    total += (int)vaddlvq_u8(eq);
+    i += 16;
+  }
+  for (; i < n; ++i) total += (a[i] == b[i]);
+  return total;
+}
+
+inline bool allGapCodes21Neon(const uint8_t* p, size_t n) noexcept {
+  const uint8x16_t v21 = vdupq_n_u8(21);
+  size_t i = 0;
+  for (; i + 32 <= n; i += 32) {
+    uint8x16_t m0 = vceqq_u8(vld1q_u8(p + i), v21);
+    uint8x16_t m1 = vceqq_u8(vld1q_u8(p + i + 16), v21);
+    if (vminvq_u8(vandq_u8(m0, m1)) == 0) return false;
+  }
+  for (; i + 16 <= n; i += 16) {
+    if (vminvq_u8(vceqq_u8(vld1q_u8(p + i), v21)) == 0) return false;
+  }
+  for (; i < n; ++i) if (p[i] != 21) return false;
+  return true;
+}
+#endif
+
+inline int countEqualBytes(const uint8_t* a, const uint8_t* b, size_t n, bool useAvx2, bool useAvx512Bw = false) {
+#if LF_PAIRING_X86_AVX512
+  if (useAvx512Bw && n >= 64) return countEqualBytesAvx512(a, b, n);
+#else
+  (void)useAvx512Bw;
+#endif
 #if LF_PAIRING_X86_AVX2
   if (useAvx2 && n >= 32) return countEqualBytesAvx2(a, b, n);
 #else
   (void)useAvx2;
+#endif
+#if LF_PAIRING_ARM_NEON
+  if (n >= 16) return countEqualBytesNeon(a, b, n);
 #endif
   int eq = 0;
   size_t i = 0;
@@ -296,11 +520,19 @@ inline int countEqualBytes(const uint8_t* a, const uint8_t* b, size_t n, bool us
   return eq;
 }
 
-inline bool allGapCodes21(const uint8_t* p, size_t n, bool useAvx2) noexcept {
+inline bool allGapCodes21(const uint8_t* p, size_t n, bool useAvx2, bool useAvx512Bw = false) noexcept {
+#if LF_PAIRING_X86_AVX512
+  if (useAvx512Bw && n >= 64) return allGapCodes21Avx512(p, n);
+#else
+  (void)useAvx512Bw;
+#endif
 #if LF_PAIRING_X86_AVX2
   if (useAvx2 && n >= 32) return allGapCodes21Avx2(p, n);
 #else
   (void)useAvx2;
+#endif
+#if LF_PAIRING_ARM_NEON
+  if (n >= 16) return allGapCodes21Neon(p, n);
 #endif
   size_t i = 0;
   for (; i + 8 <= n; i += 8) {
@@ -339,17 +571,19 @@ inline std::string_view labelOfView(std::string_view header, bool wantTaxid) noe
     if (!((unsigned)(c - 'A') < 26u || (unsigned)(c - 'a') < 26u || (unsigned)(c - '0') < 10u)) return {};
   }
   // Locate the FIRST " TaxID=" starting at offset 10, strictly before `rep`.
-  size_t searchPos = 11;
+  // Scanning for 'I' avoids false hits on " Tax=" in UniRef100 headers while preserving exact first-match order.
+  size_t searchPos = 14;
   size_t tax = std::string_view::npos;
-  while (searchPos + 6 < rep) {
-    const void* hit = std::memchr(p + searchPos, 'T', rep - searchPos);
+  while (searchPos + 3 < rep) {
+    const void* hit = std::memchr(p + searchPos, 'I', rep - 3 - searchPos);
     if (!hit) return {};
-    const size_t t = (size_t)((const char*)hit - p);
-    if (p[t - 1] == ' ' && t + 6 < rep && std::memcmp(p + t, "TaxID=", 6) == 0) {
-      tax = t - 1;
+    const size_t idx = (size_t)((const char*)hit - p);
+    if (p[idx - 4] == ' ' && p[idx - 3] == 'T' && p[idx - 2] == 'a' && p[idx - 1] == 'x' &&
+        p[idx + 1] == 'D' && p[idx + 2] == '=') {
+      tax = idx - 4;
       break;
     }
-    searchPos = t + 1;
+    searchPos = idx + 1;
   }
   if (tax == std::string_view::npos) return {};
   size_t end = tax + 7;
@@ -373,12 +607,117 @@ struct CompactRow {
 // on the 22 non-alias characters, HHblits codes are a bijection with aligned characters, so kept
 // non-alias rows compare directly against flat `codes`. Rows containing any alias character
 // ('B','Z','U','J','O') store their exact aligned bytes in `aliasPool`.
+#if LF_PAIRING_X86_AVX512
+__attribute__((target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,popcnt")))
+inline bool decodeCodesOnlyAvx512(const char* src, size_t len, size_t maxOut, uint8_t* cDst, size_t& outLen,
+                                  const uint8_t* qCodes, int& outScore) noexcept {
+  if (len < maxOut) return false;
+  const __m512i lutLo = _mm512_loadu_si512(reinterpret_cast<const void*>(PARSE_LUT.data()));
+  const __m512i lutHi = _mm512_loadu_si512(reinterpret_cast<const void*>(PARSE_LUT.data() + 64));
+  const __m512i v32 = _mm512_set1_epi8(32);
+
+  size_t i = 0;
+  size_t out = 0;
+  int eqTotal = 0;
+
+  if (len == maxOut) {
+    // Zero-insertion branchless fast path: any valid row with len == maxOut cannot contain insertions.
+    __mmask64 badMask = 0;
+    for (; i + 64 <= len; i += 64) {
+      const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+      badMask |= _mm512_movepi8_mask(v);
+      const __m512i res = _mm512_permutex2var_epi8(lutLo, v, lutHi);
+      badMask |= ~_mm512_cmplt_epu8_mask(res, v32);
+      _mm512_storeu_si512(reinterpret_cast<void*>(cDst + i), res);
+      if (qCodes) {
+        eqTotal += __builtin_popcountll((uint64_t)_mm512_cmpeq_epi8_mask(
+            res, _mm512_loadu_si512(reinterpret_cast<const void*>(qCodes + i))));
+      }
+    }
+    if (badMask != 0) return false;
+    const int8_t* lut = PARSE_LUT.data();
+    for (; i < len; ++i) {
+      const int8_t v = lut[(unsigned char)src[i]];
+      if ((unsigned)v >= 32u) return false;
+      cDst[i] = (uint8_t)v;
+      if (qCodes) eqTotal += ((uint8_t)v == qCodes[i]);
+    }
+    outLen = len;
+    if (qCodes) outScore = eqTotal;
+    return true;
+  }
+
+  // Insertion-present branchless path (len > maxOut): single VPCOMPRESSB per 64B, zero coin-flip branches.
+  const __m512i vNeg2 = _mm512_set1_epi8(-2);
+  while (i + 64 <= len) {
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+    if (_mm512_movepi8_mask(v) != 0) return false;
+    const __m512i res = _mm512_permutex2var_epi8(lutLo, v, lutHi);
+    const __mmask64 validMask = _mm512_cmplt_epu8_mask(res, v32);
+    const __mmask64 insMask = _mm512_cmpeq_epi8_mask(res, vNeg2);
+    if ((validMask | insMask) != ~__mmask64(0)) return false;
+    const size_t cnt = (size_t)__builtin_popcountll((uint64_t)validMask);
+    if (out + cnt > maxOut) return false;
+    _mm512_mask_compressstoreu_epi8(cDst + out, validMask, res);
+    out += cnt;
+    i += 64;
+  }
+  const int8_t* lut = PARSE_LUT.data();
+  for (; i < len; ++i) {
+    const int8_t v = lut[(unsigned char)src[i]];
+    if (v == -2) continue;
+    if ((unsigned)v >= 32u || out >= maxOut) return false;
+    cDst[out++] = (uint8_t)v;
+  }
+  outLen = out;
+  if (qCodes && out == maxOut) outScore = countEqualBytesAvx512(qCodes, cDst, out);
+  return true;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi2,popcnt")))
+inline size_t stripInsertionsAvx512(const char* src, size_t len, char* dst) noexcept {
+  const __m512i va = _mm512_set1_epi8('a');
+  const __m512i v26 = _mm512_set1_epi8(26);
+  const __m512i vDot = _mm512_set1_epi8('.');
+  size_t i = 0, out = 0;
+  for (; i + 64 <= len; i += 64) {
+    const __m512i v = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+    const __mmask64 isLower = _mm512_cmplt_epu8_mask(_mm512_sub_epi8(v, va), v26);
+    const __mmask64 isDot = _mm512_cmpeq_epi8_mask(v, vDot);
+    const __mmask64 keep = ~(isLower | isDot);
+    if (keep == ~__mmask64(0)) {
+      _mm512_storeu_si512(reinterpret_cast<void*>(dst + out), v);
+      out += 64;
+    } else if (keep) {
+      _mm512_mask_compressstoreu_epi8(dst + out, keep, v);
+      out += (size_t)__builtin_popcountll((uint64_t)keep);
+    }
+  }
+  for (; i < len; ++i) {
+    const char c = src[i];
+    if ((unsigned char)(c - 'a') >= 26u && c != '.') dst[out++] = c;
+  }
+  return out;
+}
+#endif
+
 #if LF_PAIRING_X86_AVX2
 __attribute__((target("avx2")))
-inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint8_t* cDst, size_t& outLen) noexcept {
-  // Exact HHblits codes for standard non-aliased uppercase A..Z ('A'..'Z' except B/J/O/U/Z) and '-'.
-  // Standard non-aliased uppercase letters have PARSE_LUT in 0..20 (A=0,C=1,D=2,E=3,F=4,G=5,H=6,I=7,K=8,L=9,M=10,N=11,P=12,Q=13,R=14,S=15,T=16,V=17,W=18,Y=19,X=20)
-  // Aliased letters B(1), J(9), O(14), U(20), Z(25) are marked -1 so any block containing them falls back cleanly.
+static inline void flushEqAccAvx2(__m256i& eqAcc, const __m256i vZero, int& eqTotal, int& eqChunks) noexcept {
+  const __m256i sad = _mm256_sad_epu8(eqAcc, vZero);
+  const __m128i lo = _mm256_castsi256_si128(sad);
+  const __m128i hi = _mm256_extracti128_si256(sad, 1);
+  const __m128i sum2 = _mm_add_epi64(lo, hi);
+  const __m128i hi64 = _mm_unpackhi_epi64(sum2, sum2);
+  eqTotal += (int)_mm_cvtsi128_si64(_mm_add_epi64(sum2, hi64));
+  eqAcc = vZero;
+  eqChunks = 0;
+}
+
+__attribute__((target("avx2")))
+inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint8_t* cDst, size_t& outLen,
+                                const uint8_t* qCodes, int& outScore) noexcept {
+  if (len < maxOut) return false;
   const __m256i vLutLo = _mm256_setr_epi8(
       0, -1, 1, 2, 3, 4, 5, 6, 7, -1, 8, 9, 10, 11, -1, 12,
       0, -1, 1, 2, 3, 4, 5, 6, 7, -1, 8, 9, 10, 11, -1, 12);
@@ -388,16 +727,59 @@ inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint
   const __m256i vA = _mm256_set1_epi8('A');
   const __m256i vLo = _mm256_set1_epi8('A' - 1);
   const __m256i vHi = _mm256_set1_epi8('Z' + 1);
-  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
-  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
   const __m256i vDash = _mm256_set1_epi8('-');
-  const __m256i vDot = _mm256_set1_epi8('.');
   const __m256i vGap = _mm256_set1_epi8(21);
   const __m256i v15 = _mm256_set1_epi8(15);
   const __m256i v16 = _mm256_set1_epi8(16);
+  const __m256i vZero = _mm256_setzero_si256();
+  const __m256i vAll1 = _mm256_set1_epi8(-1);
 
   size_t i = 0;
   size_t out = 0;
+
+  if (len == maxOut) {
+    // Zero-insertion branchless fast path (32B/iter, single validation check at end).
+    __m256i eqAcc = vZero;
+    __m256i anyBad = vZero;
+    int eqChunks = 0;
+    int eqTotal = 0;
+    for (; i + 32 <= len; i += 32) {
+      const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+      const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
+      const __m256i isDash = _mm256_cmpeq_epi8(v, vDash);
+      const __m256i isAligned = _mm256_or_si256(isUp, isDash);
+      const __m256i idx = _mm256_sub_epi8(v, vA);
+      const __m256i isHi = _mm256_cmpgt_epi8(idx, v15);
+      const __m256i loRes = _mm256_shuffle_epi8(vLutLo, idx);
+      const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
+      const __m256i res = _mm256_blendv_epi8(_mm256_blendv_epi8(loRes, hiRes, isHi), vGap, isDash);
+      anyBad = _mm256_or_si256(anyBad, _mm256_or_si256(res, _mm256_andnot_si256(isAligned, vAll1)));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(cDst + i), res);
+      if (qCodes) {
+        eqAcc = _mm256_sub_epi8(eqAcc, _mm256_cmpeq_epi8(res, _mm256_loadu_si256((const __m256i*)(qCodes + i))));
+        if (++eqChunks == 255) flushEqAccAvx2(eqAcc, vZero, eqTotal, eqChunks);
+      }
+    }
+    if (_mm256_movemask_epi8(anyBad) != 0) return false;
+    if (qCodes && eqChunks > 0) flushEqAccAvx2(eqAcc, vZero, eqTotal, eqChunks);
+    const int8_t* lut = PARSE_LUT.data();
+    for (; i < len; ++i) {
+      const int8_t v = lut[(unsigned char)src[i]];
+      if ((unsigned)v >= 32u) return false;
+      cDst[i] = (uint8_t)v;
+      if (qCodes) eqTotal += ((uint8_t)v == qCodes[i]);
+    }
+    outLen = len;
+    if (qCodes) outScore = eqTotal;
+    return true;
+  }
+
+  // Insertion-present branchless path (len > maxOut): always compact 4x8B via COMPACT8_LUT, zero coin-flip branches.
+  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
+  const __m256i vDot = _mm256_set1_epi8('.');
+  __m256i anyInvalid = vZero;
+  __m256i anyAlias = vZero;
   while (i + 32 <= len && out + 32 <= maxOut) {
     const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
     const __m256i isUp = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v));
@@ -411,42 +793,30 @@ inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint
     const __m256i hiRes = _mm256_shuffle_epi8(vLutHi, _mm256_sub_epi8(idx, v16));
     const __m256i res = _mm256_blendv_epi8(_mm256_blendv_epi8(loRes, hiRes, isHi), vGap, isDash);
 
-    if (aMask == 0xFFFFFFFFu) {
-      // Any aliased letter (B/J/O/U/Z) produces -1 (sign bit set) -> fall back cleanly to dual-buffer decoder.
-      if (_mm256_movemask_epi8(res) != 0) return false;
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(cDst + out), res);
-      out += 32;
-      i += 32;
-      continue;
-    }
-
     const __m256i isLower = _mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v));
     const __m256i isValid = _mm256_or_si256(_mm256_or_si256(isAligned, isLower), _mm256_cmpeq_epi8(v, vDot));
-    if (_mm256_movemask_epi8(isValid) != -1) return false;
-    // Check alias sign bit only on aligned lanes (non-aligned lanes are discarded by COMPACT8_LUT).
-    if (_mm256_movemask_epi8(_mm256_and_si256(res, isAligned)) != 0) return false;
+    anyInvalid = _mm256_or_si256(anyInvalid, _mm256_andnot_si256(isValid, vAll1));
+    anyAlias = _mm256_or_si256(anyAlias, _mm256_and_si256(res, isAligned));
 
-    if (aMask != 0u) {
-      const __m128i lo128 = _mm256_castsi256_si128(res);
-      const __m128i hi128 = _mm256_extracti128_si256(res, 1);
-      const uint8_t m0 = (uint8_t)(aMask & 0xFFu);
-      const uint8_t m1 = (uint8_t)((aMask >> 8) & 0xFFu);
-      const uint8_t m2 = (uint8_t)((aMask >> 16) & 0xFFu);
-      const uint8_t m3 = (uint8_t)((aMask >> 24) & 0xFFu);
-      uint8_t* dst = cDst + out;
-      // All four 8-byte stores stay strictly inside [cDst + out, cDst + out + 32) <= cDst + maxOut.
-      _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(lo128, _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m0])));
-      dst += POPCNT8_LUT[m0];
-      _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(_mm_srli_si128(lo128, 8), _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m1])));
-      dst += POPCNT8_LUT[m1];
-      _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(hi128, _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m2])));
-      dst += POPCNT8_LUT[m2];
-      _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(_mm_srli_si128(hi128, 8), _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m3])));
-      dst += POPCNT8_LUT[m3];
-      out = (size_t)(dst - cDst);
-    }
+    const __m128i lo128 = _mm256_castsi256_si128(res);
+    const __m128i hi128 = _mm256_extracti128_si256(res, 1);
+    const uint8_t m0 = (uint8_t)(aMask & 0xFFu);
+    const uint8_t m1 = (uint8_t)((aMask >> 8) & 0xFFu);
+    const uint8_t m2 = (uint8_t)((aMask >> 16) & 0xFFu);
+    const uint8_t m3 = (uint8_t)((aMask >> 24) & 0xFFu);
+    uint8_t* dst = cDst + out;
+    _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(lo128, _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m0])));
+    dst += POPCNT8_LUT[m0];
+    _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(_mm_srli_si128(lo128, 8), _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m1])));
+    dst += POPCNT8_LUT[m1];
+    _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(hi128, _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m2])));
+    dst += POPCNT8_LUT[m2];
+    _mm_storel_epi64((__m128i*)dst, _mm_shuffle_epi8(_mm_srli_si128(hi128, 8), _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m3])));
+    dst += POPCNT8_LUT[m3];
+    out = (size_t)(dst - cDst);
     i += 32;
   }
+  if (_mm256_movemask_epi8(_mm256_or_si256(anyInvalid, anyAlias)) != 0) return false;
   const int8_t* lut = PARSE_LUT.data();
   for (; i < len; ++i) {
     const int8_t v = lut[(unsigned char)src[i]];
@@ -455,21 +825,233 @@ inline bool decodeCodesOnlyAvx2(const char* src, size_t len, size_t maxOut, uint
     cDst[out++] = (uint8_t)v;
   }
   outLen = out;
+  if (qCodes && out == maxOut) outScore = countEqualBytesAvx2(qCodes, cDst, out);
   return true;
+}
+
+__attribute__((target("avx2")))
+inline size_t stripInsertionsAvx2(const char* src, size_t len, char* dst) noexcept {
+  const __m256i vLoa = _mm256_set1_epi8('a' - 1);
+  const __m256i vHiz = _mm256_set1_epi8('z' + 1);
+  const __m256i vDot = _mm256_set1_epi8('.');
+  size_t i = 0, out = 0;
+  for (; i + 32 <= len; i += 32) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i isIns = _mm256_or_si256(_mm256_and_si256(_mm256_cmpgt_epi8(v, vLoa), _mm256_cmpgt_epi8(vHiz, v)),
+                                          _mm256_cmpeq_epi8(v, vDot));
+    const uint32_t keep = ~(uint32_t)_mm256_movemask_epi8(isIns);
+    if (keep == 0xFFFFFFFFu) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + out), v);
+      out += 32;
+    } else if (keep != 0u) {
+      const __m128i lo128 = _mm256_castsi256_si128(v);
+      const __m128i hi128 = _mm256_extracti128_si256(v, 1);
+      const uint8_t m0 = (uint8_t)(keep & 0xFFu);
+      const uint8_t m1 = (uint8_t)((keep >> 8) & 0xFFu);
+      const uint8_t m2 = (uint8_t)((keep >> 16) & 0xFFu);
+      const uint8_t m3 = (uint8_t)((keep >> 24) & 0xFFu);
+      char* d = dst + out;
+      _mm_storel_epi64((__m128i*)d, _mm_shuffle_epi8(lo128, _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m0])));
+      d += POPCNT8_LUT[m0];
+      _mm_storel_epi64((__m128i*)d, _mm_shuffle_epi8(_mm_srli_si128(lo128, 8), _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m1])));
+      d += POPCNT8_LUT[m1];
+      _mm_storel_epi64((__m128i*)d, _mm_shuffle_epi8(hi128, _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m2])));
+      d += POPCNT8_LUT[m2];
+      _mm_storel_epi64((__m128i*)d, _mm_shuffle_epi8(_mm_srli_si128(hi128, 8), _mm_loadl_epi64((const __m128i*)&COMPACT8_LUT[m3])));
+      d += POPCNT8_LUT[m3];
+      out = (size_t)(d - dst);
+    }
+  }
+  for (; i < len; ++i) {
+    const char c = src[i];
+    if ((unsigned char)(c - 'a') >= 26u && c != '.') dst[out++] = c;
+  }
+  return out;
+}
+#endif
+
+#if LF_PAIRING_ARM_NEON
+inline bool decodeCodesOnlyNeon(const char* src, size_t len, size_t maxOut, uint8_t* cDst, size_t& outLen,
+                                const uint8_t* qCodes, int& outScore) noexcept {
+  if (len < maxOut) return false;
+  // code + 1 for non-alias uppercase A..Z (0 for aliases B/J/O/U/Z and indices 26..31).
+  // A=1,C=2,D=3,E=4,F=5,G=6,H=7,I=8,K=9,L=10,M=11,N=12,P=13,Q=14,R=15,S=16,T=17,V=18,W=19,Y=20,X=21; '-'=22.
+  alignas(16) static constexpr uint8_t kTbl0[16] = {
+      1, 0, 2, 3, 4, 5, 6, 7, 8, 0, 9, 10, 11, 12, 0, 13};
+  alignas(16) static constexpr uint8_t kTbl1[16] = {
+      14, 15, 16, 17, 0, 18, 19, 21, 20, 0, 0, 0, 0, 0, 0, 0};
+  alignas(8) static constexpr uint8_t kPow2[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+
+  const uint8x16x2_t tbl = {{vld1q_u8(kTbl0), vld1q_u8(kTbl1)}};
+  const uint8x16_t vA = vdupq_n_u8('A');
+  const uint8x16_t vDash = vdupq_n_u8('-');
+  const uint8x16_t v22 = vdupq_n_u8(22);
+  const uint8x16_t v1 = vdupq_n_u8(1);
+
+  size_t i = 0;
+
+  if (len == maxOut) {
+    // Zero-insertion branchless fast path: 2x16B unrolled, single vminvq check at end of row!
+    uint8x16_t minRes = vdupq_n_u8(1);
+    uint8x16_t eqAcc0 = vdupq_n_u8(0);
+    uint8x16_t eqAcc1 = vdupq_n_u8(0);
+    int eqChunks = 0;
+    int eqTotal = 0;
+    for (; i + 32 <= len; i += 32) {
+      const uint8x16_t v0 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i));
+      const uint8x16_t v1v = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i + 16));
+      const uint8x16_t r0 = vbslq_u8(vceqq_u8(v0, vDash), v22, vqtbl2q_u8(tbl, vsubq_u8(v0, vA)));
+      const uint8x16_t r1 = vbslq_u8(vceqq_u8(v1v, vDash), v22, vqtbl2q_u8(tbl, vsubq_u8(v1v, vA)));
+      minRes = vminq_u8(minRes, vminq_u8(r0, r1));
+      const uint8x16_t c0 = vsubq_u8(r0, v1);
+      const uint8x16_t c1 = vsubq_u8(r1, v1);
+      vst1q_u8(cDst + i, c0);
+      vst1q_u8(cDst + i + 16, c1);
+      if (qCodes) {
+        eqAcc0 = vsubq_u8(eqAcc0, vceqq_u8(c0, vld1q_u8(qCodes + i)));
+        eqAcc1 = vsubq_u8(eqAcc1, vceqq_u8(c1, vld1q_u8(qCodes + i + 16)));
+        if (++eqChunks == 255) {
+          eqTotal += (int)vaddlvq_u8(eqAcc0) + (int)vaddlvq_u8(eqAcc1);
+          eqAcc0 = vdupq_n_u8(0);
+          eqAcc1 = vdupq_n_u8(0);
+          eqChunks = 0;
+        }
+      }
+    }
+    if (i + 16 <= len) {
+      const uint8x16_t v0 = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i));
+      const uint8x16_t r0 = vbslq_u8(vceqq_u8(v0, vDash), v22, vqtbl2q_u8(tbl, vsubq_u8(v0, vA)));
+      minRes = vminq_u8(minRes, r0);
+      const uint8x16_t c0 = vsubq_u8(r0, v1);
+      vst1q_u8(cDst + i, c0);
+      if (qCodes) {
+        eqAcc0 = vsubq_u8(eqAcc0, vceqq_u8(c0, vld1q_u8(qCodes + i)));
+        ++eqChunks;
+      }
+      i += 16;
+    }
+    if (vminvq_u8(minRes) == 0) return false;
+    if (qCodes && eqChunks > 0) eqTotal += (int)vaddlvq_u8(eqAcc0) + (int)vaddlvq_u8(eqAcc1);
+    const int8_t* lut = PARSE_LUT.data();
+    for (; i < len; ++i) {
+      const int8_t v = lut[(unsigned char)src[i]];
+      if ((unsigned)v >= 32u) return false;
+      cDst[i] = (uint8_t)v;
+      if (qCodes) eqTotal += ((uint8_t)v == qCodes[i]);
+    }
+    outLen = len;
+    if (qCodes) outScore = eqTotal;
+    return true;
+  }
+
+  // Insertion-present branchless path (len > maxOut): zero coin-flip branches, single validation check at end!
+  const uint8x16_t va = vdupq_n_u8('a');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDot = vdupq_n_u8('.');
+  const uint8x16_t vPow2q = vcombine_u8(vld1_u8(kPow2), vld1_u8(kPow2));
+  uint8x16_t allOk = vdupq_n_u8(0xFFu);
+  size_t out = 0;
+
+  while (i + 16 <= len && out + 16 <= maxOut) {
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i));
+    const uint8x16_t isDash = vceqq_u8(v, vDash);
+    const uint8x16_t res1 = vbslq_u8(isDash, v22, vqtbl2q_u8(tbl, vsubq_u8(v, vA)));
+    const uint8x16_t isAligned = vtstq_u8(res1, res1);
+    const uint8x16_t isIns = vorrq_u8(vcltq_u8(vsubq_u8(v, va), v26), vceqq_u8(v, vDot));
+    allOk = vandq_u8(allOk, vorrq_u8(isAligned, isIns));
+
+    const uint8x16_t bits = vandq_u8(isAligned, vPow2q);
+    const uint8x8_t p1 = vpadd_u8(vget_low_u8(bits), vget_high_u8(bits));
+    const uint8x8_t p2 = vpadd_u8(p1, p1);
+    const uint8x8_t p3 = vpadd_u8(p2, p2);
+    const uint16_t mask16 = vget_lane_u16(vreinterpret_u16_u8(p3), 0);
+    const uint8_t m0 = (uint8_t)(mask16 & 0xFFu);
+    const uint8_t m1 = (uint8_t)(mask16 >> 8);
+    const uint8x16_t codes = vsubq_u8(res1, v1);
+    uint8_t* dst = cDst + out;
+    vst1_u8(dst, vtbl1_u8(vget_low_u8(codes), vld1_u8(reinterpret_cast<const uint8_t*>(&COMPACT8_LUT[m0]))));
+    dst += POPCNT8_LUT[m0];
+    vst1_u8(dst, vtbl1_u8(vget_high_u8(codes), vld1_u8(reinterpret_cast<const uint8_t*>(&COMPACT8_LUT[m1]))));
+    dst += POPCNT8_LUT[m1];
+    out = (size_t)(dst - cDst);
+    i += 16;
+  }
+  if (vminvq_u8(allOk) == 0) return false;
+  const int8_t* lut = PARSE_LUT.data();
+  for (; i < len; ++i) {
+    const int8_t v = lut[(unsigned char)src[i]];
+    if (v == -2) continue;
+    if ((unsigned)v >= 32u || out >= maxOut) return false;
+    cDst[out++] = (uint8_t)v;
+  }
+  outLen = out;
+  if (qCodes && out == maxOut) outScore = countEqualBytesNeon(qCodes, cDst, out);
+  return true;
+}
+
+inline size_t stripInsertionsNeon(const char* src, size_t len, char* dst) noexcept {
+  alignas(8) static constexpr uint8_t kPow2[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t va = vdupq_n_u8('a');
+  const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDot = vdupq_n_u8('.');
+  const uint8x8_t vPow2 = vld1_u8(kPow2);
+  size_t i = 0, out = 0;
+  for (; i + 16 <= len; i += 16) {
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(src + i));
+    const uint8x16_t isIns = vorrq_u8(vcltq_u8(vsubq_u8(v, va), v26), vceqq_u8(v, vDot));
+    if (vmaxvq_u8(isIns) == 0) {
+      vst1q_u8(reinterpret_cast<uint8_t*>(dst + out), v);
+      out += 16;
+    } else {
+      const uint8x16_t keep = vmvnq_u8(isIns);
+      const uint8_t m0 = vaddv_u8(vand_u8(vget_low_u8(keep), vPow2));
+      const uint8_t m1 = vaddv_u8(vand_u8(vget_high_u8(keep), vPow2));
+      uint8_t* d = reinterpret_cast<uint8_t*>(dst + out);
+      if (m0) {
+        vst1_u8(d, vtbl1_u8(vget_low_u8(v), vld1_u8(reinterpret_cast<const uint8_t*>(&COMPACT8_LUT[m0]))));
+        d += POPCNT8_LUT[m0];
+      }
+      if (m1) {
+        vst1_u8(d, vtbl1_u8(vget_high_u8(v), vld1_u8(reinterpret_cast<const uint8_t*>(&COMPACT8_LUT[m1]))));
+        d += POPCNT8_LUT[m1];
+      }
+      out = (size_t)(reinterpret_cast<char*>(d) - dst);
+    }
+  }
+  for (; i < len; ++i) {
+    const char c = src[i];
+    if ((unsigned char)(c - 'a') >= 26u && c != '.') dst[out++] = c;
+  }
+  return out;
 }
 #endif
 
 // Insertion-tolerant code-only fast decoder for non-alias rows (returns false on alias/invalid/overflow -> exact fallback).
-inline bool decodeCodesOnlyFast(const char* src, size_t len, size_t maxOut, uint8_t* cDst, size_t& outLen, bool useAvx2) noexcept {
+// When qCodes != nullptr, also computes exact query match count in-register on no-insertion rows (or L1-hot SIMD fallback).
+inline bool decodeCodesOnlyFast(const char* src, size_t len, size_t maxOut, uint8_t* cDst, size_t& outLen, bool useAvx2,
+                                const uint8_t* qCodes, int& outScore, bool useAvx512Vbmi2 = false) noexcept {
+#if LF_PAIRING_X86_AVX512
+  if (useAvx512Vbmi2 && len >= 64 && maxOut >= 64) {
+    return decodeCodesOnlyAvx512(src, len, maxOut, cDst, outLen, qCodes, outScore);
+  }
+#else
+  (void)useAvx512Vbmi2;
+#endif
 #if LF_PAIRING_X86_AVX2
   if (useAvx2 && len >= 32 && maxOut >= 32) {
-    return decodeCodesOnlyAvx2(src, len, maxOut, cDst, outLen);
+    return decodeCodesOnlyAvx2(src, len, maxOut, cDst, outLen, qCodes, outScore);
   }
 #else
   (void)useAvx2;
 #endif
+#if LF_PAIRING_ARM_NEON
+  if (len >= 16 && maxOut >= 16) {
+    return decodeCodesOnlyNeon(src, len, maxOut, cDst, outLen, qCodes, outScore);
+  }
+#endif
   const int8_t* lut = PARSE_LUT.data();
   size_t i = 0, out = 0;
+  int eq = 0;
   while (i + 4 <= len && out + 4 <= maxOut) {
     const int8_t v0 = lut[(unsigned char)src[i + 0]];
     const int8_t v1 = lut[(unsigned char)src[i + 1]];
@@ -480,6 +1062,10 @@ inline bool decodeCodesOnlyFast(const char* src, size_t len, size_t maxOut, uint
       cDst[out + 1] = (uint8_t)v1;
       cDst[out + 2] = (uint8_t)v2;
       cDst[out + 3] = (uint8_t)v3;
+      if (qCodes) {
+        eq += ((uint8_t)v0 == qCodes[out + 0]) + ((uint8_t)v1 == qCodes[out + 1]) +
+              ((uint8_t)v2 == qCodes[out + 2]) + ((uint8_t)v3 == qCodes[out + 3]);
+      }
       out += 4;
       i += 4;
       continue;
@@ -488,17 +1074,45 @@ inline bool decodeCodesOnlyFast(const char* src, size_t len, size_t maxOut, uint
       const int8_t v = lut[(unsigned char)src[i++]];
       if (v == -2) continue;
       if ((unsigned)v >= 32u || out >= maxOut) return false;
-      cDst[out++] = (uint8_t)v;
+      cDst[out] = (uint8_t)v;
+      if (qCodes) eq += ((uint8_t)v == qCodes[out]);
+      ++out;
     }
   }
   for (; i < len; ++i) {
     const int8_t v = lut[(unsigned char)src[i]];
     if (v == -2) continue;
     if ((unsigned)v >= 32u || out >= maxOut) return false;
-    cDst[out++] = (uint8_t)v;
+    cDst[out] = (uint8_t)v;
+    if (qCodes) eq += ((uint8_t)v == qCodes[out]);
+    ++out;
   }
   outLen = out;
+  if (qCodes) outScore = eq;
   return true;
+}
+
+inline size_t stripInsertionsFast(const char* src, size_t len, char* dst, bool useAvx2,
+                                  bool useAvx512Vbmi2 = false) noexcept {
+#if LF_PAIRING_X86_AVX512
+  if (useAvx512Vbmi2 && len >= 64) return stripInsertionsAvx512(src, len, dst);
+#else
+  (void)useAvx512Vbmi2;
+#endif
+#if LF_PAIRING_X86_AVX2
+  if (useAvx2 && len >= 32) return stripInsertionsAvx2(src, len, dst);
+#else
+  (void)useAvx2;
+#endif
+#if LF_PAIRING_ARM_NEON
+  if (len >= 16) return stripInsertionsNeon(src, len, dst);
+#endif
+  size_t out = 0;
+  for (size_t i = 0; i < len; ++i) {
+    const char c = src[i];
+    if ((unsigned char)(c - 'a') >= 26u && c != '.') dst[out++] = c;
+  }
+  return out;
 }
 
 // Exception-safe parallel loop helper backed by lf::detail::parallelFor's persistent pool
@@ -533,15 +1147,20 @@ inline void pairingParallelFor(size_t total, size_t grain, Fn&& fn) {
 
 struct BijectiveAlignedSet {
   struct Slot {
-    uint64_t hash = 0;
-    uint32_t ref = 0;    // row index into rows (if !hasAlias), or index into aliasOffsets (if hasAlias)
-    uint8_t hasAlias = 0;
+    uint32_t tag = 0;         // non-zero upper 32 bits of 64-bit hash (1 if upper 32 bits == 0)
+    uint32_t refAndFlag = 0;  // (ref << 1) | hasAlias
   };
   std::vector<Slot> slots;
   std::vector<char> aliasPool;
   std::vector<size_t> aliasOffsets;
+  std::vector<uint64_t> aliasHashes;
   size_t count = 0;
   size_t mask = 0;
+
+  static uint32_t makeTag(uint64_t h) noexcept {
+    const uint32_t t = (uint32_t)(h >> 32);
+    return t ? t : 1u;
+  }
 
   void init(size_t estEntries) {
     size_t cap = 64;
@@ -552,14 +1171,16 @@ struct BijectiveAlignedSet {
     count = 0;
   }
 
-  void rehash() {
-    size_t newCap = slots.size() * 2;
-    size_t newMask = newCap - 1;
+  void rehash(const std::vector<CompactRow>& rows) {
+    const size_t newCap = slots.size() * 2;
+    const size_t newMask = newCap - 1;
     std::vector<Slot> next(newCap);
     for (const auto& s : slots) {
-      if (!s.hash) continue;
-      size_t idx = (size_t)s.hash & newMask;
-      while (next[idx].hash) idx = (idx + 1) & newMask;
+      if (!s.tag) continue;
+      const uint32_t ref = s.refAndFlag >> 1;
+      const uint64_t h = (s.refAndFlag & 1u) ? aliasHashes[ref] : rows[ref].codeHash;
+      size_t idx = (size_t)h & newMask;
+      while (next[idx].tag) idx = (idx + 1) & newMask;
       next[idx] = s;
     }
     slots.swap(next);
@@ -574,16 +1195,18 @@ struct BijectiveAlignedSet {
   // Returns slot index in `slots` if absent (caller must insert after validating), or SIZE_MAX if duplicate.
   size_t findOrPrepare(uint64_t h, const char* alignedData, const uint8_t* codeData, size_t len,
                        uint8_t hasAlias, bool hasInvalid, const std::vector<CompactRow>& rows, size_t width) {
-    if ((count + 1) * 2 > slots.size()) rehash();
+    if ((count + 1) * 2 > slots.size()) rehash(rows);
+    const uint32_t tag = makeTag(h);
     size_t idx = (size_t)h & mask;
-    while (slots[idx].hash) {
-      if (slots[idx].hash == h && slots[idx].hasAlias == hasAlias && !hasInvalid && len == width) {
+    while (slots[idx].tag) {
+      if (slots[idx].tag == tag && (slots[idx].refAndFlag & 1u) == hasAlias && !hasInvalid && len == width) {
+        const uint32_t ref = slots[idx].refAndFlag >> 1;
         if (!hasAlias) {
-          if (len == 0 || std::memcmp(rows[slots[idx].ref].codePtr, codeData, len) == 0) {
+          if (len == 0 || std::memcmp(rows[ref].codePtr, codeData, len) == 0) {
             return SIZE_MAX;
           }
         } else {
-          const size_t off = aliasOffsets[slots[idx].ref];
+          const size_t off = aliasOffsets[ref];
           if (len == 0 || std::memcmp(aliasPool.data() + off, alignedData, len) == 0) {
             return SIZE_MAX;
           }
@@ -595,71 +1218,77 @@ struct BijectiveAlignedSet {
   }
 
   void commit(size_t idx, uint64_t h, uint32_t rowIndex, const char* alignedData, size_t len, uint8_t hasAlias) {
+    const uint32_t tag = makeTag(h);
     if (!hasAlias) {
-      slots[idx] = {h, rowIndex, 0};
+      slots[idx] = {tag, rowIndex << 1};
     } else {
       const uint32_t aid = (uint32_t)aliasOffsets.size();
       aliasOffsets.push_back(aliasPool.size());
+      aliasHashes.push_back(h);
       aliasPool.insert(aliasPool.end(), alignedData, alignedData + len);
-      slots[idx] = {h, aid, 1};
+      slots[idx] = {tag, (aid << 1) | 1u};
     }
     ++count;
   }
 };
 
-struct PackedLabelTable {
-  struct Slot {
-    uint64_t key = 0;  // 0 = empty (valid labels are non-empty ASCII alphanumeric, so key != 0)
-    uint32_t id = UINT32_MAX;
-  };
-  std::vector<Slot> slots;
-  std::vector<uint64_t> keys;
-  size_t mask = 0;
-
-  explicit PackedLabelTable(size_t initCap = 1024) {
-    size_t cap = 64;
-    while (cap < initCap && cap <= (SIZE_MAX >> 1)) cap <<= 1;
-    slots.assign(cap, Slot{});
-    mask = cap - 1;
-    keys.reserve(cap / 2);
-  }
-
-  void rehash() {
-    size_t newCap = slots.size() * 2;
-    size_t newMask = newCap - 1;
-    std::vector<Slot> next(newCap);
-    for (const auto& s : slots) {
-      if (!s.key) continue;
-      size_t idx = (size_t)mix64(s.key) & newMask;
-      while (next[idx].key) idx = (idx + 1) & newMask;
-      next[idx] = s;
-    }
-    slots.swap(next);
-    mask = newMask;
-  }
-
-  uint32_t intern(uint64_t key) {
-    if ((keys.size() + 1) * 2 > slots.size()) rehash();
-    size_t idx = (size_t)mix64(key) & mask;
-    while (slots[idx].key) {
-      if (slots[idx].key == key) return slots[idx].id;
-      idx = (idx + 1) & mask;
-    }
-    const uint32_t id = (uint32_t)keys.size();
-    keys.push_back(key);
-    slots[idx] = {key, id};
-    return id;
-  }
-
-  uint32_t find(uint64_t key) const noexcept {
-    size_t idx = (size_t)mix64(key) & mask;
-    while (slots[idx].key) {
-      if (slots[idx].key == key) return slots[idx].id;
-      idx = (idx + 1) & mask;
-    }
-    return UINT32_MAX;
-  }
+struct RawOccPacked {
+  uint64_t labelKey = 0;
+  int row = 0;
+  int score = 0;
 };
+
+// Stable histogram-adaptive LSD radix sort on RawOccPacked::labelKey (preserves ascending row order on ties).
+inline void sortRawOccPacked(std::vector<RawOccPacked>& v) {
+  const size_t n = v.size();
+  if (n <= 1) return;
+  if (n <= 256) {
+    std::sort(v.begin(), v.end(), [](const RawOccPacked& a, const RawOccPacked& b) {
+      return a.labelKey != b.labelKey ? a.labelKey < b.labelKey : a.row < b.row;
+    });
+    return;
+  }
+  uint32_t hist[8][256]{};
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t k = v[i].labelKey;
+    ++hist[0][(k >> 0) & 0xFFu];
+    ++hist[1][(k >> 8) & 0xFFu];
+    ++hist[2][(k >> 16) & 0xFFu];
+    ++hist[3][(k >> 24) & 0xFFu];
+    ++hist[4][(k >> 32) & 0xFFu];
+    ++hist[5][(k >> 40) & 0xFFu];
+    ++hist[6][(k >> 48) & 0xFFu];
+    ++hist[7][(k >> 56) & 0xFFu];
+  }
+  int activePasses[8];
+  int nPasses = 0;
+  const uint64_t k0 = v[0].labelKey;
+  for (int b = 0; b < 8; ++b) {
+    if (hist[b][(k0 >> (b * 8)) & 0xFFu] < n) activePasses[nPasses++] = b;
+  }
+  if (nPasses == 0) return;
+
+  std::vector<RawOccPacked> tmp(n);
+  RawOccPacked* src = v.data();
+  RawOccPacked* dst = tmp.data();
+  for (int p = 0; p < nPasses; ++p) {
+    const int b = activePasses[p];
+    const int shift = b * 8;
+    uint32_t* cnt = hist[b];
+    uint32_t sum = 0;
+    for (int i = 0; i < 256; ++i) {
+      const uint32_t c = cnt[i];
+      cnt[i] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t byteVal = (uint32_t)((src[i].labelKey >> shift) & 0xFFu);
+      dst[cnt[byteVal]++] = src[i];
+    }
+    std::swap(src, dst);
+  }
+  if (src != v.data()) v.swap(tmp);
+}
 
 struct LabelTable {
   struct Slot {
@@ -776,6 +1405,7 @@ inline std::vector<Row> readRows(const std::string& a3m) {
   std::vector<Row> rows;
   const char* base = a3m.data();
   const size_t total = a3m.size();
+  rows.reserve(std::max<size_t>(16, total / 256));
   size_t at = 0;
   while (at < total) {
     const char* nl = (const char*)std::memchr(base + at, '\n', total - at);
@@ -792,9 +1422,20 @@ inline std::vector<Row> readRows(const std::string& a3m) {
     if (rows.empty()) throw std::runtime_error("an alignment has residues before its first '>' header");
     rows.back().text.append(base + start, end - start);
   }
+#if LF_PAIRING_X86_AVX2
+  const bool useAvx2 = detail::pairingHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+#if LF_PAIRING_X86_AVX512
+  const bool useAvx512Vbmi2 = detail::pairingHasAvx512Vbmi2();
+#else
+  const bool useAvx512Vbmi2 = false;
+#endif
   for (auto& r : rows) {
-    r.aligned.reserve(r.text.size());
-    for (char c : r.text) if ((unsigned char)(c - 'a') >= 26u && c != '.') r.aligned.push_back(c);
+    r.aligned.resize(r.text.size());
+    const size_t outLen = detail::stripInsertionsFast(r.text.data(), r.text.size(), r.aligned.data(), useAvx2, useAvx512Vbmi2);
+    r.aligned.resize(outLen);
   }
   return rows;
 }
@@ -816,14 +1457,22 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
   if (chains < 2) throw std::runtime_error("--pair-by pairs a complex's chains: give one --a3m a chain");
   const bool wantTaxid = (key == "taxid");
 #if LF_PAIRING_X86_AVX2
+  const bool useSse42 = detail::pairingHasSse42();
   const bool useAvx2 = detail::pairingHasAvx2();
 #else
+  const bool useSse42 = false;
   const bool useAvx2 = false;
+#endif
+#if LF_PAIRING_X86_AVX512
+  const bool useAvx512Bw = detail::pairingHasAvx512Bw();
+  const bool useAvx512Vbmi2 = detail::pairingHasAvx512Vbmi2();
+#else
+  const bool useAvx512Bw = false;
+  const bool useAvx512Vbmi2 = false;
 #endif
 
   struct ChunkRec {
     const char* hdrPtr = nullptr;
-    const char* labelPtr = nullptr;
     uint64_t hash = 0;
     uint64_t labelKey = 0;
     size_t textOff = 0;
@@ -831,8 +1480,8 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     size_t aliasOff = 0;
     uint32_t hdrLen = 0;
     uint32_t textLen = 0;
-    uint32_t labelLen = 0;
-    uint8_t flags = 0;  // bit 0 = multiLine, bit 1 = hasAlias, bit 2 = longLabel (>8 bytes)
+    int32_t score = 0;
+    uint8_t flags = 0;  // bit 0 = multiLine, bit 1 = hasAlias, bit 2 = hasLabel, bit 3 = longLabel (>8 bytes)
   };
   struct ChainChunk {
     size_t chain = 0;
@@ -845,11 +1494,11 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     bool hasError = false;
     bool hasLongLabel = false;
   };
-  struct RawOcc {
-    uint64_t labelKey = 0;
+  struct RawOccLong {
     const char* labelPtr = nullptr;
     uint32_t labelLen = 0;
     int row = 0;
+    int score = 0;
   };
 
   std::vector<std::vector<detail::CompactRow>> rows(chains);
@@ -858,7 +1507,8 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
   std::vector<std::vector<ChainChunk>> chainChunks(chains);
   std::vector<std::string> queryAligned(chains);
   std::vector<size_t> widths(chains, 0);
-  std::vector<std::vector<RawOcc>> rawOcc(chains);
+  std::vector<std::vector<detail::RawOccPacked>> rawOcc(chains);
+  std::vector<std::vector<RawOccLong>> rawOccLong(chains);
   std::vector<uint8_t> chainLongLabel(chains, 0);
   std::vector<uint8_t> chainHasAlias(chains, 0);
 
@@ -869,6 +1519,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     seqCodeSlabs[c] = detail::RawByteSlab{};
     chainChunks[c].clear();
     rawOcc[c].clear();
+    rawOccLong[c].clear();
     chainLongLabel[c] = 0;
     chainHasAlias[c] = 0;
 
@@ -909,6 +1560,9 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       }
 
       const bool isFirst = rows[c].empty();
+      const std::string_view label = isFirst ? std::string_view{} : detail::labelOfView({curHdrPtr, curHdrLen}, wantTaxid);
+      const uint8_t* qCodes = (!isFirst && !label.empty() && widths[c] > 0) ? rows[c][0].codePtr : nullptr;
+      int rowScore = 0;
       size_t alignedLen = 0;
       uint8_t hasAlias = 0;
       bool hasInvalid = false;
@@ -916,7 +1570,8 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
 
       if (!isFirst && widths[c] > 0) {
         if (codeBuf.size() < widths[c]) codeBuf.resize(widths[c]);
-        if (detail::decodeCodesOnlyFast(txtPtr, txtLen, widths[c], codeBuf.data(), alignedLen, useAvx2) &&
+        if (detail::decodeCodesOnlyFast(txtPtr, txtLen, widths[c], codeBuf.data(), alignedLen, useAvx2,
+                                        qCodes, rowScore, useAvx512Vbmi2) &&
             alignedLen == widths[c]) {
           usedCodeOnly = true;
         }
@@ -941,11 +1596,14 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
         alignedLen = (size_t)(aDst - alignedBuf.data());
         hasAlias = (flags & 32) ? 1 : 0;
         hasInvalid = (flags < 0);
+        if (qCodes && alignedLen == widths[c] && !hasInvalid) {
+          rowScore = detail::countEqualBytes(qCodes, codeBuf.data(), alignedLen, useAvx2, useAvx512Bw);
+        }
       }
 
       // Sync pointers before lookup if seqCodeSlabs grew on previous rows.
-      const uint64_t h = hasAlias ? detail::hashBytes(alignedBuf.data(), alignedLen)
-                                  : detail::hashBytes(codeBuf.data(), alignedLen);
+      const uint64_t h = hasAlias ? detail::hashBytesWith(alignedBuf.data(), alignedLen, useSse42)
+                                  : detail::hashBytesWith(codeBuf.data(), alignedLen, useSse42);
       const size_t slotIdx = seen.findOrPrepare(h, alignedBuf.data(), codeBuf.data(), alignedLen,
                                                 hasAlias, hasInvalid, rows[c], widths[c]);
       if (slotIdx == SIZE_MAX) return;
@@ -986,7 +1644,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       cr.hdrPtr = curHdrPtr;
       cr.hdrLen = curHdrLen;
       cr.codePtr = seqCodeSlabs[c].data() + oldCodeSize;
-      cr.codeHash = hasAlias ? detail::hashBytes(cr.codePtr, alignedLen) : h;
+      cr.codeHash = hasAlias ? detail::hashBytesWith(cr.codePtr, alignedLen, useSse42) : h;
       if (hasAlias) chainHasAlias[c] = 1;
       if (isMulti) {
         cr.arenaChunk = -2;
@@ -1001,12 +1659,9 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       rows[c].push_back(cr);
       seen.commit(slotIdx, h, rowIdx, alignedBuf.data(), alignedLen, hasAlias);
 
-      if (rowIdx > 0) {
-        const std::string_view label = detail::labelOfView({curHdrPtr, curHdrLen}, wantTaxid);
-        if (!label.empty()) {
-          if (label.size() > 8) chainLongLabel[c] = 1;
-          rawOcc[c].push_back({detail::packLabel64(label), label.data(), (uint32_t)label.size(), (int)rowIdx});
-        }
+      if (rowIdx > 0 && !label.empty()) {
+        if (label.size() > 8) chainLongLabel[c] = 1;
+        rawOcc[c].push_back({detail::packLabel64(label), (int)rowIdx, rowScore});
       }
     };
 
@@ -1060,7 +1715,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     std::vector<uint64_t> row0Hash(chains, 0);
     std::vector<detail::CompactRow> row0Rec(chains);
 
-    const size_t targetTotalChunks = std::min<size_t>(32, std::max<size_t>(chains, maxW * 2));
+    const size_t targetTotalChunks = std::min<size_t>(64, std::max<size_t>(chains, maxW * 4));
     struct ChunkRef { size_t c, k; };
     std::vector<ChunkRef> allChunkRefs;
     allChunkRefs.reserve(targetTotalChunks + chains);
@@ -1128,13 +1783,13 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       widths[c] = al0.size();
       queryAligned[c] = std::move(al0);
       row0HasAlias[c] = (flags0 & 32) ? 1 : 0;
-      row0Hash[c] = row0HasAlias[c] ? detail::hashBytes(queryAligned[c].data(), widths[c])
-                                    : detail::hashBytes(seqCodeSlabs[c].data(), widths[c]);
+      row0Hash[c] = row0HasAlias[c] ? detail::hashBytesWith(queryAligned[c].data(), widths[c], useSse42)
+                                    : detail::hashBytesWith(seqCodeSlabs[c].data(), widths[c], useSse42);
       detail::CompactRow cr0;
       cr0.hdrPtr = hdr0Ptr;
       cr0.hdrLen = hdr0Len;
       cr0.codePtr = seqCodeSlabs[c].data();
-      cr0.codeHash = row0HasAlias[c] ? detail::hashBytes(cr0.codePtr, widths[c]) : row0Hash[c];
+      cr0.codeHash = row0HasAlias[c] ? detail::hashBytesWith(cr0.codePtr, widths[c], useSse42) : row0Hash[c];
       if (isMulti0) {
         cr0.arenaChunk = -2;
         cr0.textOff = seqTextArenas[c].size();
@@ -1209,6 +1864,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
           uint32_t curTextLen = 0;
           uint8_t curTextPieces = 0;
 
+          const uint8_t* qCodes = row0Rec[c].codePtr;
           auto flushRec = [&]() -> bool {
             if (!hasRow) return true;
             const char* txtPtr = nullptr;
@@ -1221,6 +1877,10 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
               txtPtr = base + curTextOff;
               txtLen = curTextLen;
             }
+            const std::string_view label = detail::labelOfView({curHdrPtr, curHdrLen}, wantTaxid);
+            const uint8_t* scoreRef = label.empty() ? nullptr : qCodes;
+            int rowScore = 0;
+
             const size_t codeOff = ch.codeSlab.size();
             ch.codeSlab.ensureExtra(width);
             uint8_t* cDst = ch.codeSlab.data() + codeOff;
@@ -1228,8 +1888,10 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
             uint8_t recFlags = isMulti ? 1u : 0u;
             uint64_t h = 0;
             size_t aliasOff = 0;
-            if (detail::decodeCodesOnlyFast(txtPtr, txtLen, width, cDst, alignedLen, useAvx2) && alignedLen == width) {
-              h = detail::hashBytes(cDst, width);
+            if (detail::decodeCodesOnlyFast(txtPtr, txtLen, width, cDst, alignedLen, useAvx2,
+                                            scoreRef, rowScore, useAvx512Vbmi2) &&
+                alignedLen == width) {
+              h = detail::hashBytesWith(cDst, width, useSse42);
             } else {
               if (alignedBuf.size() < txtLen) {
                 alignedBuf.resize(txtLen);
@@ -1249,13 +1911,14 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
               alignedLen = (size_t)(aDst - alignedBuf.data());
               if (alignedLen != width || flags < 0) return false;
               std::memcpy(cDst, codeTmp.data(), width);
+              if (scoreRef) rowScore = detail::countEqualBytes(scoreRef, cDst, width, useAvx2, useAvx512Bw);
               if (flags & 32) {
                 recFlags |= 2u;
                 aliasOff = ch.aliasArena.size();
                 ch.aliasArena.insert(ch.aliasArena.end(), alignedBuf.data(), alignedBuf.data() + width);
-                h = detail::hashBytes(alignedBuf.data(), width);
+                h = detail::hashBytesWith(alignedBuf.data(), width, useSse42);
               } else {
-                h = detail::hashBytes(cDst, width);
+                h = detail::hashBytesWith(cDst, width, useSse42);
               }
             }
             ch.codeSlab.setSize(codeOff + width);
@@ -1265,17 +1928,17 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
               finalTextOff = ch.multiArena.size();
               ch.multiArena.append(txtPtr, txtLen);
             }
-            const std::string_view label = detail::labelOfView({curHdrPtr, curHdrLen}, wantTaxid);
             uint64_t lKey = 0;
             if (!label.empty()) {
+              recFlags |= 4u;
               lKey = detail::packLabel64(label);
               if (label.size() > 8) {
-                recFlags |= 4u;
+                recFlags |= 8u;
                 ch.hasLongLabel = true;
               }
             }
-            ch.recs.push_back(ChunkRec{curHdrPtr, label.data(), h, lKey, finalTextOff, codeOff, aliasOff,
-                                       curHdrLen, txtLen, (uint32_t)label.size(), recFlags});
+            ch.recs.push_back(ChunkRec{curHdrPtr, h, lKey, finalTextOff, codeOff, aliasOff,
+                                       curHdrLen, txtLen, (int32_t)rowScore, recFlags});
             return true;
           };
 
@@ -1322,6 +1985,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       if (!useSeqFallback[c]) {
         for (const auto& ch : chainChunks[c]) {
           if (ch.hasError) { useSeqFallback[c] = 1; break; }
+          if (ch.hasLongLabel) chainLongLabel[c] = 1;
         }
       }
     }
@@ -1330,19 +1994,23 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       if (useSeqFallback[c]) parseChainExact(c);
     }
 
-    // Parallel per-chain zero-copy prefetched dedup merge for all clean chains.
+    bool anyLongPre = false;
+    for (uint8_t fl : chainLongLabel) if (fl) { anyLongPre = true; break; }
+
+    // Parallel per-chain zero-copy prefetched dedup merge + radix sort (for !anyLongPre) for all clean chains.
     auto mergeChain = [&](size_t c) {
-      if (useSeqFallback[c]) return;
+      if (useSeqFallback[c]) {
+        if (!anyLongPre) detail::sortRawOccPacked(rawOcc[c]);
+        return;
+      }
       const size_t width = widths[c];
       size_t totalRecs = 1;
-      for (const auto& ch : chainChunks[c]) {
-        totalRecs += ch.recs.size();
-        if (ch.hasLongLabel) chainLongLabel[c] = 1;
-      }
+      for (const auto& ch : chainChunks[c]) totalRecs += ch.recs.size();
       detail::BijectiveAlignedSet seen;
       seen.init(totalRecs);
       rows[c].reserve(totalRecs);
-      rawOcc[c].reserve(totalRecs);
+      if (anyLongPre) rawOccLong[c].reserve(totalRecs);
+      else rawOcc[c].reserve(totalRecs);
 
       // Insert row 0 first.
       const size_t s0 = seen.findOrPrepare(row0Hash[c], queryAligned[c].data(), row0Rec[c].codePtr,
@@ -1369,97 +2037,193 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
           detail::CompactRow cr;
           cr.hdrPtr = rec.hdrPtr;
           cr.codePtr = cPtr;
-          cr.codeHash = hasAlias ? detail::hashBytes(cPtr, width) : rec.hash;
+          cr.codeHash = hasAlias ? detail::hashBytesWith(cPtr, width, useSse42) : rec.hash;
           cr.textOff = rec.textOff;
           cr.hdrLen = rec.hdrLen;
           cr.textLen = rec.textLen;
           cr.arenaChunk = (rec.flags & 1u) ? (int32_t)k : -1;
           rows[c].push_back(cr);
           seen.commit(slotIdx, rec.hash, rowIdx, aPtr, width, hasAlias);
-          if (rec.labelLen > 0) {
-            rawOcc[c].push_back({rec.labelKey, rec.labelPtr, rec.labelLen, (int)rowIdx});
+          if (rec.flags & 4u) {
+            if (anyLongPre) {
+              const std::string_view sv = detail::labelOfView({rec.hdrPtr, rec.hdrLen}, wantTaxid);
+              rawOccLong[c].push_back({sv.data(), (uint32_t)sv.size(), (int)rowIdx, rec.score});
+            } else {
+              rawOcc[c].push_back({rec.labelKey, (int)rowIdx, rec.score});
+            }
           }
         }
         // Release per-chunk temporary vectors no longer needed (codeSlab & multiArena stay alive for pointers).
         std::vector<ChunkRec>().swap(chainChunks[c][k].recs);
         std::vector<char>().swap(chainChunks[c][k].aliasArena);
       }
+      if (!anyLongPre) detail::sortRawOccPacked(rawOcc[c]);
     };
     detail::pairingParallelFor(chains, 1, [&](size_t lo, size_t hi) {
       for (size_t c = lo; c < hi; ++c) mergeChain(c);
     });
   } else {
     for (size_t c = 0; c < chains; ++c) parseChainExact(c);
+    bool anyLongSeq = false;
+    for (uint8_t fl : chainLongLabel) if (fl) { anyLongSeq = true; break; }
+    if (!anyLongSeq) {
+      for (size_t c = 0; c < chains; ++c) detail::sortRawOccPacked(rawOcc[c]);
+    }
   }
 
   bool homomer = true;
   for (size_t c = 1; c < chains; ++c) if (queryAligned[c] != queryAligned[0]) homomer = false;
   if (homomer) throw std::runtime_error("--pair-by: every chain is the same sequence, and AlphaFold-Multimer does not pair a homomer");
 
-  // steps 2-3: per label, each chain's rows by descending identity (ties in row order)
+  // steps 2-3: group valid labels (present on >=2 chains, <=600 per chain), in exact lexicographical label order,
+  // and select the top `take` rows per chain by descending query identity (ties in ascending row order).
   bool anyLongLabel = false;
   for (uint8_t fl : chainLongLabel) if (fl) { anyLongLabel = true; break; }
 
-  struct Occ {
-    uint32_t lid;
-    int row;
+  struct ValidGroup {
+    uint32_t present;
+    uint32_t take;
   };
-  std::vector<std::vector<Occ>> occ(chains);
-  size_t numLabels = 0;
-  std::vector<uint32_t> counts;
-  std::vector<uint32_t> validLids;
+  struct RowScore {
+    int row;
+    int score;
+  };
+
+  std::vector<ValidGroup> validGroups;
+  std::vector<uint32_t> grpBeg;  // flat [numValid * chains]
+  std::vector<uint32_t> grpCnt;  // flat [numValid * chains]
+  std::vector<std::vector<RowScore>> longCsr;  // used only if anyLongLabel == true
+  std::vector<size_t> spanPairs(chains + 1, 0);
+  spanPairs[chains] = 1;  // query pair
 
   if (!anyLongLabel) {
-    size_t estLabels = 1024;
-    for (size_t c = 0; c + 1 < chains; ++c) estLabels += rawOcc[c].size();
-    detail::PackedLabelTable labelTable(estLabels);
+    // Linear K-way merge across pre-sorted rawOcc[c]: zero hash table, zero counts matrix, zero CSR scatter,
+    // and validGroups are emitted directly in exact ascending labelKey (lexicographical) order.
+    std::vector<size_t> pos(chains, 0);
+    std::vector<size_t> activeChains;
+    activeChains.reserve(chains);
     for (size_t c = 0; c < chains; ++c) {
-      occ[c].reserve(rawOcc[c].size());
-      const bool lastChain = (c + 1 == chains);
-      for (const auto& ro : rawOcc[c]) {
-        const uint32_t lid = lastChain ? labelTable.find(ro.labelKey) : labelTable.intern(ro.labelKey);
-        if (lid == UINT32_MAX) continue;
-        occ[c].push_back({lid, ro.row});
+      if (!rawOcc[c].empty()) activeChains.push_back(c);
+    }
+    size_t minNonEmpty = SIZE_MAX;
+    for (size_t c : activeChains) minNonEmpty = std::min(minNonEmpty, rawOcc[c].size());
+    if (minNonEmpty != SIZE_MAX) {
+      validGroups.reserve(minNonEmpty);
+      grpBeg.reserve(minNonEmpty * chains);
+      grpCnt.reserve(minNonEmpty * chains);
+    }
+    std::vector<uint32_t> curBeg(chains, 0);
+    std::vector<uint32_t> curCnt(chains, 0);
+
+    while (activeChains.size() >= 2) {
+      uint64_t minKey = UINT64_MAX;
+      for (size_t c : activeChains) {
+        const uint64_t k = rawOcc[c][pos[c]].labelKey;
+        if (k < minKey) minKey = k;
       }
-      std::vector<RawOcc>().swap(rawOcc[c]);
-    }
-    numLabels = labelTable.keys.size();
-    counts.assign(numLabels * chains, 0);
-    for (size_t c = 0; c < chains; ++c) {
-      for (const auto& o : occ[c]) ++counts[(size_t)o.lid * chains + c];
-    }
-    validLids.reserve(numLabels);
-    for (uint32_t lid = 0; lid < numLabels; ++lid) {
-      size_t present = 0;
+      uint32_t present = 0;
+      uint32_t take = 600;
       bool tooMany = false;
-      const uint32_t* rc = counts.data() + (size_t)lid * chains;
-      for (size_t c = 0; c < chains; ++c) {
-        if (rc[c] == 0) continue;
-        ++present;
-        if (rc[c] > 600) { tooMany = true; break; }
+      std::fill(curBeg.begin(), curBeg.end(), 0u);
+      std::fill(curCnt.begin(), curCnt.end(), 0u);
+      for (size_t i = 0; i < activeChains.size();) {
+        const size_t c = activeChains[i];
+        const auto& v = rawOcc[c];
+        size_t p = pos[c];
+        if (v[p].labelKey == minKey) {
+          const size_t beg = p;
+          const size_t sz = v.size();
+          do { ++p; } while (p < sz && v[p].labelKey == minKey);
+          const uint32_t cnt = (uint32_t)(p - beg);
+          pos[c] = p;
+          curBeg[c] = (uint32_t)beg;
+          curCnt[c] = cnt;
+          ++present;
+          if (cnt > 600) tooMany = true;
+          else if (cnt < take) take = cnt;
+          if (p == sz) {
+            activeChains[i] = activeChains.back();
+            activeChains.pop_back();
+            continue;
+          }
+        }
+        ++i;
       }
-      if (present > 1 && !tooMany) validLids.push_back(lid);
+      if (present > 1 && !tooMany) {
+        validGroups.push_back({present, take});
+        grpBeg.insert(grpBeg.end(), curBeg.begin(), curBeg.end());
+        grpCnt.insert(grpCnt.end(), curCnt.begin(), curCnt.end());
+        spanPairs[present] += take;
+      }
     }
-    std::sort(validLids.begin(), validLids.end(),
-              [&](uint32_t a, uint32_t b) { return labelTable.keys[a] < labelTable.keys[b]; });
+
+    // Parallel in-place selection on precomputed scores inside rawOcc[c] (zero codePtr reads!).
+    const size_t numValid = validGroups.size();
+    auto selectChain = [&](size_t c) {
+      auto& v = rawOcc[c];
+      auto cmp = [](const detail::RawOccPacked& a, const detail::RawOccPacked& b) {
+        return a.score != b.score ? a.score > b.score : a.row < b.row;
+      };
+      for (size_t vid = 0; vid < numValid; ++vid) {
+        const uint32_t len = grpCnt[vid * chains + c];
+        if (len <= 1) continue;
+        const uint32_t beg = grpBeg[vid * chains + c];
+        const uint32_t tk = validGroups[vid].take;
+        if (tk == 1) {
+          // Single linear argmax: rawOcc[c][beg..beg+len) is in ascending row order, so strict '>' breaks ties exact.
+          size_t bestIdx = beg;
+          int bestScore = v[beg].score;
+          for (size_t i = beg + 1, e = beg + len; i < e; ++i) {
+            if (v[i].score > bestScore) { bestScore = v[i].score; bestIdx = i; }
+          }
+          if (bestIdx != beg) v[beg] = v[bestIdx];
+        } else if (len == 2) {
+          if (v[beg + 1].score > v[beg].score) std::swap(v[beg], v[beg + 1]);
+        } else if (tk < len) {
+          std::partial_sort(v.begin() + (ptrdiff_t)beg, v.begin() + (ptrdiff_t)(beg + tk),
+                            v.begin() + (ptrdiff_t)(beg + len), cmp);
+        } else {
+          std::sort(v.begin() + (ptrdiff_t)beg, v.begin() + (ptrdiff_t)(beg + len), cmp);
+        }
+      }
+    };
+    if (numValid >= 64 && maxW > 1) {
+      detail::pairingParallelFor(chains, 1, [&](size_t lo, size_t hi) {
+        for (size_t c = lo; c < hi; ++c) selectChain(c);
+      });
+    } else {
+      for (size_t c = 0; c < chains; ++c) selectChain(c);
+    }
   } else {
+    // Fallback for >8-byte labels (rare 9+ digit taxids): LabelTable + precomputed scores.
+    struct OccLong { uint32_t lid; int row; int score; };
+    std::vector<std::vector<OccLong>> occ(chains);
     detail::LabelTable labelTable(1024);
     for (size_t c = 0; c < chains; ++c) {
-      occ[c].reserve(rawOcc[c].size());
+      if (rawOccLong[c].empty() && !rawOcc[c].empty()) {
+        rawOccLong[c].reserve(rawOcc[c].size());
+        for (const auto& ro : rawOcc[c]) {
+          const auto& cr = rows[c][(size_t)ro.row];
+          const std::string_view sv = detail::labelOfView({cr.hdrPtr, cr.hdrLen}, wantTaxid);
+          rawOccLong[c].push_back({sv.data(), (uint32_t)sv.size(), ro.row, ro.score});
+        }
+      }
+      occ[c].reserve(rawOccLong[c].size());
       const bool lastChain = (c + 1 == chains);
-      for (const auto& ro : rawOcc[c]) {
+      for (const auto& ro : rawOccLong[c]) {
         const std::string_view sv(ro.labelPtr, ro.labelLen);
         const uint32_t lid = lastChain ? labelTable.find(sv) : labelTable.intern(sv);
         if (lid == UINT32_MAX) continue;
-        occ[c].push_back({lid, ro.row});
+        occ[c].push_back({lid, ro.row, ro.score});
       }
-      std::vector<RawOcc>().swap(rawOcc[c]);
+      std::vector<RawOccLong>().swap(rawOccLong[c]);
     }
-    numLabels = labelTable.views.size();
-    counts.assign(numLabels * chains, 0);
+    const size_t numLabels = labelTable.views.size();
+    std::vector<uint32_t> counts(numLabels * chains, 0);
     for (size_t c = 0; c < chains; ++c) {
       for (const auto& o : occ[c]) ++counts[(size_t)o.lid * chains + c];
     }
+    std::vector<uint32_t> validLids;
     validLids.reserve(numLabels);
     for (uint32_t lid = 0; lid < numLabels; ++lid) {
       size_t present = 0;
@@ -1474,148 +2238,140 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     }
     std::sort(validLids.begin(), validLids.end(),
               [&](uint32_t a, uint32_t b) { return labelTable.views[a] < labelTable.views[b]; });
-  }
 
-  const size_t numValid = validLids.size();
-  std::vector<uint32_t> lidToVid(numLabels, UINT32_MAX);
-  std::vector<uint32_t> takePerVid(numValid, 600);
-  for (size_t vid = 0; vid < numValid; ++vid) {
-    const uint32_t lid = validLids[vid];
-    lidToVid[lid] = (uint32_t)vid;
-    uint32_t tk = 600;
-    const uint32_t* rc = counts.data() + (size_t)lid * chains;
+    const size_t numValid = validLids.size();
+    std::vector<uint32_t> lidToVid(numLabels, UINT32_MAX);
+    validGroups.resize(numValid);
+    grpBeg.assign(numValid * chains, 0);
+    grpCnt.assign(numValid * chains, 0);
+    for (size_t vid = 0; vid < numValid; ++vid) {
+      const uint32_t lid = validLids[vid];
+      lidToVid[lid] = (uint32_t)vid;
+      uint32_t present = 0, tk = 600;
+      const uint32_t* rc = counts.data() + (size_t)lid * chains;
+      for (size_t c = 0; c < chains; ++c) {
+        grpCnt[vid * chains + c] = rc[c];
+        if (rc[c] > 0) { ++present; if (rc[c] < tk) tk = rc[c]; }
+      }
+      validGroups[vid] = {present, tk};
+      spanPairs[present] += tk;
+    }
+    longCsr.resize(chains);
     for (size_t c = 0; c < chains; ++c) {
-      if (rc[c] > 0 && rc[c] < tk) tk = rc[c];
-    }
-    takePerVid[vid] = tk;
-  }
-
-  std::vector<std::vector<uint32_t>> offsets(chains);
-  std::vector<std::vector<int>> csrRows(chains);
-  auto buildChainCsr = [&](size_t c) {
-    std::vector<uint32_t> cursor(numValid);
-    offsets[c].resize(numValid + 1);
-    uint32_t sum = 0;
-    for (size_t vid = 0; vid < numValid; ++vid) {
-      offsets[c][vid] = sum;
-      cursor[vid] = sum;
-      sum += counts[(size_t)validLids[vid] * chains + c];
-    }
-    offsets[c][numValid] = sum;
-    csrRows[c].resize(sum);
-    for (const auto& o : occ[c]) {
-      const uint32_t vid = lidToVid[o.lid];
-      if (vid != UINT32_MAX) csrRows[c][cursor[vid]++] = o.row;
-    }
-    std::vector<Occ>().swap(occ[c]);
-  };
-  if (totalInputBytes >= 131072 && maxW > 1) {
-    detail::pairingParallelFor(chains, 1, [&](size_t lo, size_t hi) {
-      for (size_t c = lo; c < hi; ++c) buildChainCsr(c);
-    });
-  } else {
-    for (size_t c = 0; c < chains; ++c) buildChainCsr(c);
-  }
-
-  // Flatten all multi-hit (chain, vid) identity scoring & partial_sort tasks across ALL cores.
-  struct SortTask { size_t c; size_t vid; };
-  std::vector<SortTask> sortTasks;
-  size_t totalSortRows = 0;
-  for (size_t c = 0; c < chains; ++c) {
-    for (size_t vid = 0; vid < numValid; ++vid) {
-      const uint32_t len = offsets[c][vid + 1] - offsets[c][vid];
-      if (len > 1) {
-        sortTasks.push_back({c, vid});
-        totalSortRows += len;
+      std::vector<uint32_t> cursor(numValid);
+      uint32_t sum = 0;
+      for (size_t vid = 0; vid < numValid; ++vid) {
+        grpBeg[vid * chains + c] = sum;
+        cursor[vid] = sum;
+        sum += grpCnt[vid * chains + c];
+      }
+      longCsr[c].resize(sum);
+      for (const auto& o : occ[c]) {
+        const uint32_t vid = lidToVid[o.lid];
+        if (vid != UINT32_MAX) longCsr[c][cursor[vid]++] = {o.row, o.score};
+      }
+      std::vector<OccLong>().swap(occ[c]);
+      auto& v = longCsr[c];
+      auto cmp = [](const RowScore& a, const RowScore& b) {
+        return a.score != b.score ? a.score > b.score : a.row < b.row;
+      };
+      for (size_t vid = 0; vid < numValid; ++vid) {
+        const uint32_t len = grpCnt[vid * chains + c];
+        if (len <= 1) continue;
+        const uint32_t beg = grpBeg[vid * chains + c];
+        const uint32_t tk = validGroups[vid].take;
+        if (tk == 1) {
+          size_t bestIdx = beg;
+          int bestScore = v[beg].score;
+          for (size_t i = beg + 1, e = beg + len; i < e; ++i) {
+            if (v[i].score > bestScore) { bestScore = v[i].score; bestIdx = i; }
+          }
+          if (bestIdx != beg) v[beg] = v[bestIdx];
+        } else if (tk < len) {
+          std::partial_sort(v.begin() + (ptrdiff_t)beg, v.begin() + (ptrdiff_t)(beg + tk),
+                            v.begin() + (ptrdiff_t)(beg + len), cmp);
+        } else {
+          std::sort(v.begin() + (ptrdiff_t)beg, v.begin() + (ptrdiff_t)(beg + len), cmp);
+        }
       }
     }
   }
-  auto runSortTasks = [&](size_t lo, size_t hi) {
-    struct ScoredRow {
-      int score;
-      int row;
-    };
-    std::vector<ScoredRow> sortBuf;
-    auto cmp = [](const ScoredRow& a, const ScoredRow& b) {
-      return a.score != b.score ? a.score > b.score : a.row < b.row;
-    };
-    for (size_t t = lo; t < hi; ++t) {
-      const size_t c = sortTasks[t].c;
-      const size_t vid = sortTasks[t].vid;
-      const uint32_t beg = offsets[c][vid];
-      const uint32_t len = offsets[c][vid + 1] - beg;
-      const uint32_t tk = std::min(len, takePerVid[vid]);
-      const size_t width = widths[c];
-      const uint8_t* qCodes = rows[c][0].codePtr;
-      sortBuf.resize(len);
-      for (uint32_t i = 0; i < len; ++i) {
-        const int r = csrRows[c][beg + i];
-        const int sc = detail::countEqualBytes(qCodes, rows[c][(size_t)r].codePtr, width, useAvx2);
-        sortBuf[i] = {sc, r};
-      }
-      if (tk < len) std::partial_sort(sortBuf.begin(), sortBuf.begin() + tk, sortBuf.end(), cmp);
-      else std::sort(sortBuf.begin(), sortBuf.end(), cmp);
-      for (uint32_t i = 0; i < tk; ++i) csrRows[c][beg + i] = sortBuf[i].row;
+
+  // step 4: most chains first, then by |product of row numbers| (ties in the order made), cropped to 1024.
+  // Because step 5 only needs the unordered set of all paired rows (handled directly from validGroups in emitChain),
+  // we skip materializing & sorting spans strictly below the 1024 crop cutoff and partial_sort the boundary span.
+  size_t totalPairs = 0;
+  for (size_t s = 2; s <= chains; ++s) totalPairs += spanPairs[s];
+  const size_t croppedPairs = std::min(totalPairs, (size_t)1024);
+
+  size_t minNeededSpan = 2;
+  {
+    size_t acc = 0;
+    for (size_t s = chains; s >= 2; --s) {
+      acc += spanPairs[s];
+      if (acc >= croppedPairs) { minNeededSpan = s; break; }
     }
-  };
-  if (sortTasks.size() >= 16 && totalSortRows >= 256 && maxW > 1) {
-    detail::pairingParallelFor(sortTasks.size(), 16, runSortTasks);
-  } else {
-    runSortTasks(0, sortTasks.size());
   }
 
-  std::vector<std::vector<int>> bySpan(chains + 1);   // chains spanned -> pairs (row a chain, -1 for none)
-  bySpan[chains].resize(chains, 0);                   // the query's pair
+  std::vector<std::vector<int>> bySpan(chains + 1);
+  for (size_t s = minNeededSpan; s <= chains; ++s) bySpan[s].reserve(spanPairs[s] * chains);
+  bySpan[chains].resize(chains, 0);  // the query's pair
+
+  const size_t numValid = validGroups.size();
   for (size_t vid = 0; vid < numValid; ++vid) {
-    size_t present = 0, take = 600;
-    for (size_t c = 0; c < chains; ++c) {
-      const size_t cnt = offsets[c][vid + 1] - offsets[c][vid];
-      if (cnt == 0) continue;
-      ++present;
-      if (cnt < take) take = cnt;
-    }
-    if (present <= 1 || take == 0) continue;
+    const uint32_t present = validGroups[vid].present;
+    if (present < minNeededSpan) continue;
+    const uint32_t take = validGroups[vid].take;
     auto& bucket = bySpan[present];
     const size_t oldSz = bucket.size();
-    bucket.resize(oldSz + take * chains, -1);
+    bucket.resize(oldSz + (size_t)take * chains, -1);
+    const uint32_t* bRow = grpBeg.data() + vid * chains;
+    const uint32_t* cRow = grpCnt.data() + vid * chains;
     for (size_t c = 0; c < chains; ++c) {
-      const uint32_t beg = offsets[c][vid];
-      if (offsets[c][vid + 1] == beg) continue;
-      for (size_t i = 0; i < take; ++i) bucket[oldSz + i * chains + c] = csrRows[c][beg + i];
+      if (cRow[c] == 0) continue;
+      const uint32_t beg = bRow[c];
+      if (!anyLongLabel) {
+        const auto* src = rawOcc[c].data() + beg;
+        for (uint32_t i = 0; i < take; ++i) bucket[oldSz + (size_t)i * chains + c] = src[i].row;
+      } else {
+        const auto* src = longCsr[c].data() + beg;
+        for (uint32_t i = 0; i < take; ++i) bucket[oldSz + (size_t)i * chains + c] = src[i].row;
+      }
     }
   }
 
-  // step 4: most chains first, then by |product of row numbers| (ties in the order made)
-  size_t totalPairs = 0;
-  for (size_t s = 2; s <= chains; ++s) totalPairs += bySpan[s].size() / chains;
-  std::vector<int> uncropped;
-  uncropped.reserve(totalPairs * chains);
-  for (size_t s = chains; s >= 2; --s) {
+  std::vector<int> cropped;
+  cropped.reserve(croppedPairs * chains);
+  struct ProdIdx {
+    long long prod;
+    uint32_t idx;
+  };
+  std::vector<ProdIdx> pi;
+  for (size_t s = chains; s >= minNeededSpan && cropped.size() < croppedPairs * chains; --s) {
     const auto& list = bySpan[s];
     const size_t n = list.size() / chains;
     if (n == 0) continue;
-    std::vector<long long> product(n);
+    pi.resize(n);
     for (size_t i = 0; i < n; ++i) {
       // (numpy's int64 product and abs: a product past 2^63 wraps, as np.prod's does, and abs leaves INT64_MIN negative)
       uint64_t p = 1;
       const int* rowPtr = list.data() + i * chains;
       for (size_t c = 0; c < chains; ++c) p *= (uint64_t)(int64_t)rowPtr[c];
       const long long v = (long long)p;
-      product[i] = v < 0 && v != LLONG_MIN ? -v : v;
+      pi[i] = {v < 0 && v != LLONG_MIN ? -v : v, (uint32_t)i};
     }
-    std::vector<size_t> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-      return product[a] != product[b] ? product[a] < product[b] : a < b;
-    });
-    for (size_t i : order) {
-      const int* rowPtr = list.data() + i * chains;
-      uncropped.insert(uncropped.end(), rowPtr, rowPtr + chains);
+    const size_t remaining = croppedPairs - cropped.size() / chains;
+    const size_t need = std::min(n, remaining);
+    auto cmp = [](const ProdIdx& a, const ProdIdx& b) {
+      return a.prod != b.prod ? a.prod < b.prod : a.idx < b.idx;
+    };
+    if (need < n) std::partial_sort(pi.begin(), pi.begin() + (ptrdiff_t)need, pi.end(), cmp);
+    else std::sort(pi.begin(), pi.end(), cmp);
+    for (size_t k = 0; k < need; ++k) {
+      const int* rowPtr = list.data() + (size_t)pi[k].idx * chains;
+      cropped.insert(cropped.end(), rowPtr, rowPtr + chains);
     }
   }
-  // (step 5 drops the unpaired rows that repeat ANY paired row, the crop's casualties included: AlphaFold's
-  // deduplicate_unpaired_sequences runs before crop_chains)
-  const size_t croppedPairs = std::min(totalPairs, (size_t)1024);      // crop_chains: MSA_CROP_SIZE / 2
 
   Paired out;
   out.pairs = croppedPairs - 1;
@@ -1625,6 +2381,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
   auto emitChain = [&](size_t c) {
     const size_t width = widths[c];
     const char* a3mBase = a3ms[c].data();
+    const size_t a3mSize = a3ms[c].size();
     const char* seqArenaBase = seqTextArenas[c].data();
     const size_t nRows = rows[c].size();
 
@@ -1632,6 +2389,22 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       if (cr.arenaChunk == -1) return a3mBase + cr.textOff;
       if (cr.arenaChunk == -2) return seqArenaBase + cr.textOff;
       return chainChunks[c][(size_t)cr.arenaChunk].multiArena.data() + cr.textOff;
+    };
+
+    auto writeRow = [&](char*& dst, const detail::CompactRow& cr) noexcept {
+      if (cr.arenaChunk == -1 && cr.hdrPtr > a3mBase && cr.hdrPtr[-1] == '>' &&
+          cr.hdrPtr + cr.hdrLen + 1 == a3mBase + cr.textOff && cr.hdrPtr[cr.hdrLen] == '\n' &&
+          cr.textOff + cr.textLen < a3mSize && a3mBase[cr.textOff + cr.textLen] == '\n') {
+        const size_t recBytes = (size_t)cr.hdrLen + (size_t)cr.textLen + 3;
+        std::memcpy(dst, cr.hdrPtr - 1, recBytes);
+        dst += recBytes;
+        return;
+      }
+      *dst++ = '>';
+      if (cr.hdrLen) { std::memcpy(dst, cr.hdrPtr, cr.hdrLen); dst += cr.hdrLen; }
+      *dst++ = '\n';
+      if (cr.textLen) { std::memcpy(dst, rowTextPtr(cr), cr.textLen); dst += cr.textLen; }
+      *dst++ = '\n';
     };
 
     // Zero-alias bijection bypass: when no row in chain `c` contains an aliased residue (B/Z/U/J/O),
@@ -1642,13 +2415,36 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     detail::CodeRowSet pairedCodes;
     if (needCodeSet) pairedCodes.init(width, totalPairs);
     bool hasAllGapPaired = false;
-    for (size_t p = 0; p < totalPairs; ++p) {
-      const int r = uncropped[p * chains + c];
-      if (r < 0) {
+
+    // Mark query row 0 + every row paired across all uncropped validGroups (exact step-5 pre-crop semantics).
+    isPairedRow[0] = 1;
+    if (needCodeSet) pairedCodes.insertPtrWithHash(rows[c][0].codePtr, rows[c][0].codeHash);
+    for (size_t vid = 0; vid < numValid; ++vid) {
+      const uint32_t cnt = grpCnt[vid * chains + c];
+      if (cnt == 0) {
         hasAllGapPaired = true;
-      } else if (!isPairedRow[(size_t)r]) {
-        isPairedRow[(size_t)r] = 1;
-        if (needCodeSet) pairedCodes.insertPtrWithHash(rows[c][(size_t)r].codePtr, rows[c][(size_t)r].codeHash);
+      } else {
+        const uint32_t beg = grpBeg[vid * chains + c];
+        const uint32_t tk = validGroups[vid].take;
+        if (!anyLongLabel) {
+          const auto* src = rawOcc[c].data() + beg;
+          for (uint32_t i = 0; i < tk; ++i) {
+            const size_t r = (size_t)src[i].row;
+            if (!isPairedRow[r]) {
+              isPairedRow[r] = 1;
+              if (needCodeSet) pairedCodes.insertPtrWithHash(rows[c][r].codePtr, rows[c][r].codeHash);
+            }
+          }
+        } else {
+          const auto* src = longCsr[c].data() + beg;
+          for (uint32_t i = 0; i < tk; ++i) {
+            const size_t r = (size_t)src[i].row;
+            if (!isPairedRow[r]) {
+              isPairedRow[r] = 1;
+              if (needCodeSet) pairedCodes.insertPtrWithHash(rows[c][r].codePtr, rows[c][r].codeHash);
+            }
+          }
+        }
       }
     }
 
@@ -1656,7 +2452,7 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     size_t pairedBytes = 0;
     const size_t gapRowBytes = 5 + width + 1;
     for (size_t p = 0; p < croppedPairs; ++p) {
-      const int r = uncropped[p * chains + c];
+      const int r = cropped[p * chains + c];
       if (r < 0) {
         pairedBytes += gapRowBytes;
       } else {
@@ -1665,25 +2461,22 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
       }
     }
     std::string& paired = out.paired[c];
-    paired.reserve(pairedBytes);
+    paired.resize(pairedBytes);
     std::string gapLine;
     if (nonGap < croppedPairs) {
-      gapLine.reserve(gapRowBytes);
-      gapLine.append(">gap\n", 5);
-      gapLine.append(width, '-');
-      gapLine.push_back('\n');
+      gapLine.resize(gapRowBytes);
+      std::memcpy(gapLine.data(), ">gap\n", 5);
+      std::memset(gapLine.data() + 5, '-', width);
+      gapLine[5 + width] = '\n';
     }
+    char* pDst = paired.data();
     for (size_t p = 0; p < croppedPairs; ++p) {
-      const int r = uncropped[p * chains + c];
+      const int r = cropped[p * chains + c];
       if (r < 0) {
-        paired.append(gapLine);
+        std::memcpy(pDst, gapLine.data(), gapRowBytes);
+        pDst += gapRowBytes;
       } else {
-        const auto& cr = rows[c][(size_t)r];
-        paired.push_back('>');
-        paired.append(cr.hdrPtr, cr.hdrLen);
-        paired.push_back('\n');
-        paired.append(rowTextPtr(cr), cr.textLen);
-        paired.push_back('\n');
+        writeRow(pDst, rows[c][(size_t)r]);
       }
     }
 
@@ -1695,29 +2488,18 @@ inline Paired pairBySpecies(const std::vector<std::string>& a3ms, const std::str
     for (size_t r = 0; r < nRows && keepUnpaired.size() < room; ++r) {
       if (isPairedRow[r]) continue;
       const uint8_t* ptr = rows[c][r].codePtr;
-      if (hasAllGapPaired && detail::allGapCodes21(ptr, width, useAvx2)) continue;
+      if (hasAllGapPaired && detail::allGapCodes21(ptr, width, useAvx2, useAvx512Bw)) continue;
       if (needCodeSet && pairedCodes.containsWithHash(ptr, rows[c][r].codeHash)) continue;
       keepUnpaired.push_back(r);
       unpairedBytes += 1 + rows[c][r].hdrLen + 1 + rows[c][r].textLen + 1;
     }
 
     std::string& unpaired = out.unpaired[c];
-    unpaired.reserve(unpairedBytes);
-    {
-      const auto& q = rows[c][0];
-      unpaired.push_back('>');
-      unpaired.append(q.hdrPtr, q.hdrLen);
-      unpaired.push_back('\n');
-      unpaired.append(rowTextPtr(q), q.textLen);
-      unpaired.push_back('\n');
-    }
+    unpaired.resize(unpairedBytes);
+    char* uDst = unpaired.data();
+    writeRow(uDst, rows[c][0]);
     for (size_t r : keepUnpaired) {
-      const auto& cr = rows[c][r];
-      unpaired.push_back('>');
-      unpaired.append(cr.hdrPtr, cr.hdrLen);
-      unpaired.push_back('\n');
-      unpaired.append(rowTextPtr(cr), cr.textLen);
-      unpaired.push_back('\n');
+      writeRow(uDst, rows[c][r]);
     }
   };
   if (totalInputBytes >= 131072 && maxW > 1) {
