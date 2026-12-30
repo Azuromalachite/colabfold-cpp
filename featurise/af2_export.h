@@ -3726,12 +3726,20 @@ inline Af2Export exportAf2(const Args& args) {
   std::string a3mPath = args.option("a3m");
   if (sequence.empty() && a3mPath.empty()) throw std::runtime_error("--sequence or --a3m names the input");
   if (args.has("search") && sequence.empty()) throw std::runtime_error("--search needs --sequence");
-  std::vector<std::string> chains = splitNonEmpty(sequence, ':');
+  std::vector<std::string> chains;
+  if (!sequence.empty()) {
+    chains = splitOn(sequence, ':');
+    for (auto& c : chains) {
+      c = trimWs(c);
+      if (c.empty()) throw std::runtime_error("--sequence has an empty chain");
+    }
+  }
   std::string a3m;
   search::Hits hits;
   bool searched = false;
   if (args.has("search")) {
     if (!a3mPath.empty()) throw std::runtime_error("--search and --a3m both name the alignment");
+    if (!args.option("paired-a3m").empty()) throw std::runtime_error("--search and --paired-a3m both name the alignment");
     auto started = std::chrono::steady_clock::now();
     auto say = [&](const std::string& m) { fprintf(stderr, "search: %s\n", m.c_str()); };
     if (chains.size() == 1) { auto s = search::searchOne(chains[0], say); a3m = s.a3m; hits = s.hits; }
