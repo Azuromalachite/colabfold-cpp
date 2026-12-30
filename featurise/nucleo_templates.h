@@ -8,7 +8,9 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -16,6 +18,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "ccd.h"
@@ -60,118 +63,345 @@ inline int rnaChainKey(const std::string& key, const std::vector<std::string>& c
   return -1;
 }
 
-inline bool isRnaTemplateResidue(const std::string& rawResName) {
-  const std::string r = upper(trimWs(rawResName));
-  if (r.empty() || r == "." || r == "?") return false;
-  static const std::set<std::string> nonRna = {
-    // 20 standard amino acids + non-canonical/unknown protein residues
-    "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
-    "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
-    "UNK", "MSE", "SEC", "PYL",
-    // standard DNA residues
-    "DA", "DC", "DG", "DT", "DN", "DI", "DU",
+inline bool isRnaTemplateResidueView(std::string_view rawResName) noexcept {
+  const std::string_view r = cif_detail::trimView(rawResName);
+  const size_t len = r.size();
+  if (len == 0 || (len == 1 && (r[0] == '.' || r[0] == '?'))) return false;
+  if (len < 2 || len > 3) return true;
+  auto up = [](unsigned char c) noexcept -> uint32_t {
+    return (c >= 'a' && c <= 'z') ? (uint32_t)(c - 32u) : (uint32_t)c;
   };
-  return nonRna.count(r) == 0;
+  const uint32_t code = (up((unsigned char)r[0]) << 16) | (up((unsigned char)r[1]) << 8) |
+                        (len == 3 ? up((unsigned char)r[2]) : 0u);
+  constexpr auto p2 = [](char a, char b) constexpr noexcept -> uint32_t {
+    return ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8);
+  };
+  constexpr auto p3 = [](char a, char b, char c) constexpr noexcept -> uint32_t {
+    return ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8) | (uint32_t)(uint8_t)c;
+  };
+  switch (code) {
+    // 20 standard amino acids + non-canonical/unknown protein residues
+    case p3('A','L','A'): case p3('A','R','G'): case p3('A','S','N'): case p3('A','S','P'):
+    case p3('C','Y','S'): case p3('G','L','N'): case p3('G','L','U'): case p3('G','L','Y'):
+    case p3('H','I','S'): case p3('I','L','E'): case p3('L','E','U'): case p3('L','Y','S'):
+    case p3('M','E','T'): case p3('P','H','E'): case p3('P','R','O'): case p3('S','E','R'):
+    case p3('T','H','R'): case p3('T','R','P'): case p3('T','Y','R'): case p3('V','A','L'):
+    case p3('U','N','K'): case p3('M','S','E'): case p3('S','E','C'): case p3('P','Y','L'):
+    // standard DNA residues
+    case p2('D','A'): case p2('D','C'): case p2('D','G'): case p2('D','T'):
+    case p2('D','N'): case p2('D','I'): case p2('D','U'):
+      return false;
+    default:
+      return true;
+  }
+}
+
+inline bool isRnaTemplateResidue(const std::string& rawResName) {
+  return isRnaTemplateResidueView(rawResName);
 }
 
 inline RnaPositions rnaTemplatePositions(const std::string& text) {
   RnaPositions out;
   std::map<std::string, int> bestRank;
-  auto record = [&](const std::string& chain, long long residue, const std::string& name,
+  auto record = [&](const std::string& chain, long long residue, bool isExactC1,
                     const std::array<double, 3>& pos, bool hasInsCode) {
-    if (name != "C1'" && name != "C1*") return;
     for (double v : pos)
       if (std::abs(v) > std::numeric_limits<float>::max()) throw std::runtime_error("RNA template coordinate outside float range");
     if (std::find(out.chainOrder.begin(), out.chainOrder.end(), chain) == out.chainOrder.end()) out.chainOrder.push_back(chain);
     const std::string key = chain + ":" + std::to_string(residue);
-    const int rank = (hasInsCode ? 0 : 2) + (name == "C1'" ? 1 : 0);
+    const int rank = (hasInsCode ? 0 : 2) + (isExactC1 ? 1 : 0);
     auto it = bestRank.find(key);
     if (it == bestRank.end() || rank > it->second) {
       bestRank[key] = rank;
       out.c1[key] = pos;
-      if (name == "C1'") out.exact.insert(key);
+      if (isExactC1) out.exact.insert(key);
       else out.exact.erase(key);
     }
   };
+  auto parseStrictResSeqView = [](std::string_view s, long long& outVal) noexcept -> bool {
+    if (s.empty()) return false;
+    size_t i = (s[0] == '+' || s[0] == '-') ? 1u : 0u;
+    if (i >= s.size()) return false;
+    bool neg = (s[0] == '-');
+    // Reject any non-digit character; accumulate with overflow guard against INT_MIN..INT_MAX.
+    for (size_t j = i; j < s.size(); ++j)
+      if ((unsigned char)(s[j] - '0') >= 10u) return false;
+    while (i < s.size() && s[i] == '0') ++i;
+    if (i == s.size()) { outVal = 0; return true; }
+    if (s.size() - i > 10) return false;
+    long long v = 0;
+    for (size_t j = i; j < s.size(); ++j) v = v * 10 + (s[j] - '0');
+    if (neg) v = -v;
+    if (v < INT_MIN || v > INT_MAX) return false;
+    outVal = v;
+    return true;
+  };
+  struct C1Candidate {
+    std::string chain;
+    std::string altKey;
+    std::string altLoc;
+    long long residue;
+    std::array<double, 3> pos;
+    bool isExactC1;
+    bool hasInsCode;
+  };
   if (looksLikeCif(text)) {
     cif_detail::checkTemplateCif(text);
-    // parseCifAtoms already tracks the first observed pdbx_PDB_model_num and skips subsequent models
-    const auto raw = parseCifAtoms(std::string(cif_detail::firstAtomSiteBlock(text)), /*rnaTemplate=*/true);
-    std::vector<const CifAtom*> kept;
-    kept.reserve(raw.size());
-    for (auto& a : raw) {
-      if (a.hetero) continue;
-      if (!isRnaTemplateResidue(a.resName)) continue;
-      if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z) || !std::isfinite(a.authSeq)
-          || a.authSeq < INT_MIN || a.authSeq > INT_MAX) continue;
-      kept.push_back(&a);
-    }
-    auto residueKey = [](const CifAtom& a) { return a.chain + ":" + a.key; };
+    const std::string_view block = cif_detail::firstAtomSiteBlock(text);
+    const size_t n = block.size();
+    size_t pos = 0;
+    bool haveFirst = false;
+    std::string firstModel;
+    std::vector<std::string_view> row;
+    row.reserve(32);
+    std::vector<C1Candidate> c1List;
     std::vector<AltAtom> alts;
-    alts.reserve(kept.size());
-    for (auto* a : kept) alts.push_back({residueKey(*a), a->altLoc, a->occupancy});
-    const auto keep = chosenAltLocs(alts);
-    for (auto* a : kept) {
-      if (auto k = keep.find(residueKey(*a)); !a->altLoc.empty() && (k == keep.end() || k->second != a->altLoc)) continue;
-      record(a->chain, (long long)a->authSeq, a->name, {a->x, a->y, a->z}, a->hasInsCode);
+    while (pos <= n) {
+      std::string_view raw = cif_detail::nextRawLine(block, pos);
+      if (!raw.empty() && raw[0] == ';') { cif_detail::skipTextField(block, pos); continue; }
+      std::vector<std::string_view> columns;
+      if (!cif_detail::loopColumns(block, raw, pos, columns)) continue;
+      if (columns.empty() || !cif_detail::ciStartsWith(columns[0], "_atom_site.")) continue;
+      auto findCol = [&](std::string_view suffix) -> int {
+        for (size_t k = 0; k < columns.size(); ++k) {
+          std::string_view c = columns[k];
+          size_t at = cif_detail::ciFind(c, "_atom_site.");
+          if (at != std::string_view::npos && cif_detail::ciEq(c.substr(at + 11), suffix)) return (int)k;
+        }
+        return -1;
+      };
+      const int cModel = findCol("pdbx_PDB_model_num");
+      const int cIns = findCol("pdbx_PDB_ins_code");
+      const int cAlt = findCol("label_alt_id");
+      const int cGroup = findCol("group_PDB");
+      const int cAuthAtom = findCol("auth_atom_id");
+      const int cLabelAtom = findCol("label_atom_id");
+      const int cAuthComp = findCol("auth_comp_id");
+      const int cLabelComp = findCol("label_comp_id");
+      const int cAuthAsym = findCol("auth_asym_id");
+      const int cLabelAsym = findCol("label_asym_id");
+      const int cLabelSeq = findCol("label_seq_id");
+      const int cAuthSeq = findCol("auth_seq_id");
+      const int cX = findCol("Cartn_x");
+      const int cY = findCol("Cartn_y");
+      const int cZ = findCol("Cartn_z");
+      const int cOcc = findCol("occupancy");
+      const size_t ncols = columns.size();
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+      const bool useAvx2 = templatesHasAvx2();
+#else
+      const bool useAvx2 = false;
+#endif
+      std::string_view rowBuf[64];
+      std::vector<std::string> pending;
+      size_t head = 0;
+
+      auto emitRow = [&](auto&& getField) {
+        auto pick = [&](int col, std::string_view fb) -> std::string_view {
+          return col < 0 ? fb : getField(col);
+        };
+        auto pickPresent = [&](int col, std::string_view fb) -> std::string_view {
+          if (col < 0) return fb;
+          std::string_view v = getField(col);
+          return v.empty() || v == "." || v == "?" ? fb : v;
+        };
+        std::string_view model = pick(cModel, "1");
+        if (model == "." || model == "?") model = "1";
+        if (!haveFirst) { firstModel.assign(model); haveFirst = true; }
+        if (model != firstModel) return;
+        // Validate numeric fields on every first-model row so malformed non-RNA rows preserve parseCifAtoms exceptions.
+        const double x = cif_detail::parseCifOptionalDouble(pick(cX, "?"), "Cartn_x");
+        const double y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
+        const double z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
+        const double occRaw = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
+        if (!cif_detail::ciEq(pick(cGroup, "ATOM"), "ATOM")) return;
+        const std::string_view comp = pickPresent(cAuthComp, pickPresent(cLabelComp, ""));
+        if (!isRnaTemplateResidueView(comp)) return;
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+        const std::string_view auth = pickPresent(cAuthSeq, pickPresent(cLabelSeq, ""));
+        long long authSeq = 0;
+        if (!parseStrictResSeqView(cif_detail::trimView(auth), authSeq)) return;
+        std::string_view altLoc = cif_detail::trimView(pick(cAlt, ""));
+        if (altLoc == "." || altLoc == "?") altLoc = {};
+        const std::string_view name = pickPresent(cAuthAtom, pickPresent(cLabelAtom, ""));
+        const bool isExactC1 = (name == "C1'");
+        const bool isC1 = isExactC1 || (name == "C1*");
+        if (altLoc.empty() && !isC1) return;
+        std::string_view iCode = cif_detail::trimView(pick(cIns, ""));
+        if (iCode == "." || iCode == "?") iCode = {};
+        const std::string_view ch = pickPresent(cAuthAsym, pickPresent(cLabelAsym, "A"));
+        std::string altKey;
+        if (!altLoc.empty()) {
+          const std::string_view lch = pickPresent(cLabelAsym, ch);
+          const std::string_view label = pick(cLabelSeq, ".");
+          if (label.empty() || label == "." || label == "?") {
+            char numBuf[32];
+            const int len = std::snprintf(numBuf, sizeof(numBuf), "%lld", authSeq);
+            const std::string_view canon(numBuf, len > 0 ? (size_t)len : 0u);
+            altKey.reserve(ch.size() + 2 + canon.size() + 1 + iCode.size());
+            altKey.append(ch); altKey.push_back(':');
+            altKey.push_back('A'); altKey.append(canon); altKey.push_back('\0'); altKey.append(iCode);
+          } else {
+            altKey.reserve(ch.size() + 2 + lch.size() + 1 + label.size());
+            altKey.append(ch); altKey.push_back(':');
+            altKey.push_back('L'); altKey.append(lch); altKey.push_back('\0'); altKey.append(label);
+          }
+          const double occ = (std::isnan(occRaw) || occRaw == 0.0) ? 0.0 : occRaw;
+          alts.push_back({altKey, std::string(altLoc), occ});
+        }
+        if (isC1) {
+          c1List.push_back({std::string(ch), std::move(altKey), std::string(altLoc), authSeq,
+                            {x, y, z}, isExactC1, !iCode.empty()});
+        }
+      };
+
+      while (pos <= n) {
+        const size_t start = pos;
+        std::string_view rawLine = cif_detail::nextRawLine(block, pos);
+        bool stopAfterFlush = false;
+        if (!rawLine.empty() && rawLine[0] == ';') {
+          auto stripCr = [](std::string_view sv) -> std::string_view {
+            return !sv.empty() && sv.back() == '\r' ? sv.substr(0, sv.size() - 1) : sv;
+          };
+          std::string textVal(stripCr(rawLine.substr(1)));
+          std::string_view afterClose;
+          size_t afterClosePos = pos;
+          while (pos <= n) {
+            const size_t closeStart = pos;
+            std::string_view next = cif_detail::nextRawLine(block, pos);
+            if (!next.empty() && next[0] == ';') {
+              afterClose = cif_detail::trimView(next.substr(1));
+              afterClosePos = closeStart + 1;
+              break;
+            }
+            textVal.push_back('\n');
+            std::string_view part = stripCr(next);
+            textVal.append(part.data(), part.size());
+          }
+          pending.emplace_back(cif_detail::trimView(textVal));
+          if (!afterClose.empty() && afterClose[0] != '#') {
+            if (cif_detail::isLoopTerminator(afterClose)) {
+              if (cif_detail::ciStartsWith(afterClose, "loop_") &&
+                  (afterClose.size() == 5 || cif_detail::isAsciiWs((unsigned char)afterClose[5])))
+                pos = afterClosePos;
+              stopAfterFlush = true;
+            } else {
+              cif_detail::splitFields(afterClose, row);
+              for (std::string_view f : row) pending.emplace_back(f);
+            }
+          }
+        } else {
+          std::string_view line = cif_detail::trimView(rawLine);
+          if (line.empty() || line[0] == '#') continue;
+          if (cif_detail::isLoopTerminator(line)) {
+            if (cif_detail::ciStartsWith(line, "loop_") &&
+                (line.size() == 5 || cif_detail::isAsciiWs((unsigned char)line[5])))
+              pos = start;
+            break;
+          }
+          size_t rc = 0;
+          const std::string_view* fields = cif_detail::splitFieldsRow(line, rowBuf, 64, row, rc, useAvx2);
+          if (pending.empty() && rc == ncols) {
+            emitRow([&](int col) -> std::string_view { return fields[col]; });
+            continue;
+          }
+          for (size_t k = 0; k < rc; ++k) pending.emplace_back(fields[k]);
+        }
+        while (pending.size() - head >= ncols) {
+          const std::string* cur = pending.data() + head;
+          head += ncols;
+          emitRow([&](int col) -> std::string_view { return std::string_view(cur[col]); });
+        }
+        if (head == pending.size()) { pending.clear(); head = 0; }
+        else if (head >= 256) { pending.erase(pending.begin(), pending.begin() + (std::ptrdiff_t)head); head = 0; }
+        if (stopAfterFlush) break;
+      }
+    }
+    const auto keep = alts.empty() ? std::map<std::string, std::string>{} : chosenAltLocs(alts);
+    for (const auto& a : c1List) {
+      if (!a.altLoc.empty()) {
+        auto k = keep.find(a.altKey);
+        if (k == keep.end() || k->second != a.altLoc) continue;
+      }
+      record(a.chain, a.residue, a.isExactC1, a.pos, a.hasInsCode);
     }
     return out;
   }
   // PDB ATOM records by fixed column (accept atoms before any MODEL or inside the first MODEL,
   // stop recording coordinates once the first ENDMDL or a second MODEL is reached)
-  auto parseStrictResSeq = [](const std::string& s, long long& outVal) -> bool {
-    if (s.empty()) return false;
-    size_t i = (s[0] == '+' || s[0] == '-') ? 1u : 0u;
-    if (i >= s.size()) return false;
-    for (size_t j = i; j < s.size(); ++j)
-      if (!std::isdigit((unsigned char)s[j])) return false;
-    errno = 0;
-    char* end = nullptr;
-    const long long v = std::strtoll(s.c_str(), &end, 10);
-    if (errno == ERANGE || end != s.c_str() + s.size() || v < INT_MIN || v > INT_MAX) return false;
-    outVal = v;
-    return true;
-  };
-  struct A { std::string chain, insCode, altKey, name, alt; long long residue; double occupancy; std::array<double, 3> p; };
-  std::vector<A> atoms;
+  std::vector<C1Candidate> atoms;
   std::vector<AltAtom> alts;
-  std::istringstream in(text);
+  const char* cur = text.data();
+  const char* const end = cur + text.size();
   bool seenModel = false;
-  for (std::string line; std::getline(in, line);) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    auto slice = [&](size_t a, size_t b) { return a >= line.size() ? std::string() : line.substr(a, b - a); };
-    const std::string rec = slice(0, 6);
-    if (rec.compare(0, 5, "MODEL") == 0 && (rec.size() == 5 || std::isspace((unsigned char)rec[5]))) {
+  while (cur < end) {
+    const void* nl = std::memchr(cur, '\n', (size_t)(end - cur));
+    const char* lineEnd = nl ? (const char*)nl : end;
+    size_t len = (size_t)(lineEnd - cur);
+    if (len > 0 && cur[len - 1] == '\r') --len;
+    const char* const p = cur;
+    cur = nl ? lineEnd + 1 : end;
+
+    if (len >= 5 && p[0] == 'M' && std::memcmp(p, "MODEL", 5) == 0 &&
+        (len == 5 || std::isspace((unsigned char)p[5]))) {
       if (seenModel) break;
       seenModel = true;
       continue;
     }
-    if (rec == "ENDMDL" && (line.size() == 6 || std::isspace((unsigned char)line[6]))) break;
-    if (rec != "ATOM  ") continue;
-    if (line.size() < 54) continue;
-    if (!isRnaTemplateResidue(slice(17, 20))) continue;
-    const std::string xs = trimWs(slice(30, 38)), ys = trimWs(slice(38, 46)), zs = trimWs(slice(46, 54));
+    if (len >= 6 && p[0] == 'E' && std::memcmp(p, "ENDMDL", 6) == 0 &&
+        (len == 6 || std::isspace((unsigned char)p[6]))) {
+      break;
+    }
+    if (len < 54 || p[0] != 'A' || std::memcmp(p, "ATOM  ", 6) != 0) continue;
+
+    const std::string_view altView = cif_detail::trimView(std::string_view(p + 16, 1));
+    const std::string_view nameView = cif_detail::trimView(std::string_view(p + 12, 4));
+    const bool isExactC1 = (nameView == "C1'");
+    const bool isC1 = isExactC1 || (nameView == "C1*");
+    if (altView.empty() && !isC1) continue;
+    if (!isRnaTemplateResidueView(std::string_view(p + 17, 3))) continue;
+
+    const std::string_view xs = cif_detail::trimView(std::string_view(p + 30, 8));
+    const std::string_view ys = cif_detail::trimView(std::string_view(p + 38, 8));
+    const std::string_view zs = cif_detail::trimView(std::string_view(p + 46, 8));
     if (xs.empty() || ys.empty() || zs.empty()) continue;
-    const double x = jsNumberOf(xs), y = jsNumberOf(ys), z = jsNumberOf(zs);
+    const double x = cif_detail::parsePdbFixedField(p + 30, 8);
+    const double y = cif_detail::parsePdbFixedField(p + 38, 8);
+    const double z = cif_detail::parsePdbFixedField(p + 46, 8);
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
     long long residue = 0;
-    if (!parseStrictResSeq(trimWs(slice(22, 26)), residue)) continue;
-    const std::string occs = trimWs(slice(54, 60));
-    const double occupancy = occs.empty() ? 1.0 : jsNumberOf(occs);
-    const std::string chain = slice(21, 22);
-    const std::string insCode = trimWs(slice(26, 27));
-    const std::string resCanon = std::to_string(residue);
+    if (!parseStrictResSeqView(cif_detail::trimView(std::string_view(p + 22, 4)), residue)) continue;
+
+    const std::string_view insCode = cif_detail::trimView(std::string_view(p + 26, 1));
     std::string altKey;
-    altKey.reserve(chain.size() + 1 + resCanon.size() + 1 + insCode.size());
-    altKey.append(chain); altKey.push_back(':'); altKey.append(resCanon); altKey.push_back('\0'); altKey.append(insCode);
-    atoms.push_back({chain, insCode, std::move(altKey), trimWs(slice(12, 16)), trimWs(slice(16, 17)), residue,
-                     std::isfinite(occupancy) ? occupancy : 1.0, {x, y, z}});
-    alts.push_back({atoms.back().altKey, atoms.back().alt, atoms.back().occupancy});
+    if (!altView.empty()) {
+      double occupancy = 1.0;
+      if (len > 54) {
+        const size_t occLen = std::min<size_t>(6, len - 54);
+        const std::string_view occs = cif_detail::trimView(std::string_view(p + 54, occLen));
+        if (!occs.empty()) occupancy = cif_detail::parsePdbFixedField(p + 54, occLen);
+      }
+      if (!std::isfinite(occupancy)) occupancy = 1.0;
+      char numBuf[32];
+      const int nlen = std::snprintf(numBuf, sizeof(numBuf), "%lld", residue);
+      const std::string_view resCanon(numBuf, nlen > 0 ? (size_t)nlen : 0u);
+      altKey.reserve(2 + resCanon.size() + 1 + insCode.size());
+      altKey.push_back(p[21]); altKey.push_back(':'); altKey.append(resCanon);
+      altKey.push_back('\0'); altKey.append(insCode);
+      alts.push_back({altKey, std::string(altView), occupancy});
+    }
+    if (isC1) {
+      atoms.push_back({std::string(1, p[21]), std::move(altKey), std::string(altView), residue,
+                       {x, y, z}, isExactC1, !insCode.empty()});
+    }
   }
-  const auto keep = chosenAltLocs(alts);
-  for (auto& a : atoms) {
-    if (auto k = keep.find(a.altKey); !a.alt.empty() && (k == keep.end() || k->second != a.alt)) continue;
-    record(a.chain, a.residue, a.name, a.p, !a.insCode.empty());
+  const auto keep = alts.empty() ? std::map<std::string, std::string>{} : chosenAltLocs(alts);
+  for (const auto& a : atoms) {
+    if (!a.altLoc.empty()) {
+      auto k = keep.find(a.altKey);
+      if (k == keep.end() || k->second != a.altLoc) continue;
+    }
+    record(a.chain, a.residue, a.isExactC1, a.pos, a.hasInsCode);
   }
   return out;
 }
