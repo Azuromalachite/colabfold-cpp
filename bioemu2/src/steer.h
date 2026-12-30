@@ -45,6 +45,17 @@ inline double frChecked(double v, const std::string& what) {
   if (!std::isfinite(r)) throw std::runtime_error(what + " must resolve to a finite float32");
   return r;
 }
+namespace detail {
+// Avoid allocating `kind + "." + field` on the finite happy path.
+inline double frCheckedPair(double v, const std::string& kind, const char* field) {
+  constexpr double FLT_LIM = (double)std::numeric_limits<float>::max();
+  if (!std::isfinite(v) || std::fabs(v) > FLT_LIM)
+    throw std::runtime_error(kind + "." + field + " must resolve to a finite float32");
+  const double r = (double)(float)v;
+  if (!std::isfinite(r)) throw std::runtime_error(kind + "." + field + " must resolve to a finite float32");
+  return r;
+}
+}  // namespace detail
 
 // ---- schedules and specs ------------------------------------------------------------------------------------------
 // a parameter: a constant, or one of BioEmu2's three schedules of normalised time t
@@ -147,14 +158,24 @@ struct StepParams {
 };
 inline StepParams stepParameters(double t, const std::vector<Spec>& specs) {
   StepParams out;
-  for (auto& s : specs) {
-    out.guidance.push_back(frChecked(s.has("guidance_weight") ? s.params.at("guidance_weight").at(t) : 0.0, s.kind + ".guidance_weight"));
-    out.resampling.push_back(frChecked(s.has("resampling_weight") ? s.params.at("resampling_weight").at(t) : 1.0, s.kind + ".resampling_weight"));
+  const size_t S = specs.size();
+  out.guidance.reserve(S);
+  out.resampling.reserve(S);
+  for (const auto& s : specs) {
+    const auto ig = s.params.find("guidance_weight");
+    const auto ir = s.params.find("resampling_weight");
+    out.guidance.push_back(detail::frCheckedPair(ig != s.params.end() ? ig->second.at(t) : 0.0, s.kind, "guidance_weight"));
+    out.resampling.push_back(detail::frCheckedPair(ir != s.params.end() ? ir->second.at(t) : 1.0, s.kind, "resampling_weight"));
   }
-  for (auto& k : paramNames())
-    for (auto& s : specs)
-      out.buffers[k].push_back(s.has(k) ? frChecked(s.params.at(k).at(t), s.kind + "." + k)
-                                        : std::numeric_limits<double>::quiet_NaN());
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  for (const auto& k : paramNames()) {
+    auto& vec = out.buffers[k];
+    vec.reserve(S);
+    for (const auto& s : specs) {
+      const auto it = s.params.find(k);
+      vec.push_back(it != s.params.end() ? detail::frCheckedPair(it->second.at(t), s.kind, k.c_str()) : qnan);
+    }
+  }
   return out;
 }
 inline std::vector<int> guidanceInterval(double t, const std::vector<Spec>& specs,
@@ -163,7 +184,8 @@ inline std::vector<int> guidanceInterval(double t, const std::vector<Spec>& spec
   for (size_t i = 0; i < specs.size(); ++i) {
     if (prm && prm->guidance[i] == 0) continue;
     const auto& s = specs[i];
-    const double value = s.has("guidance_interval") ? s.params.at("guidance_interval").at(t) : 1.0;
+    const auto it = s.params.find("guidance_interval");
+    const double value = it != s.params.end() ? it->second.at(t) : 1.0;
     const double interval = std::isfinite(value) ? std::trunc(value) : 0.0;
     if (!std::isfinite(value) || interval < 1.0 || interval > (double)INT_MAX)
       throw std::runtime_error(s.kind + ": invalid guidance_interval " + std::to_string(value) +
@@ -236,22 +258,26 @@ inline void hostTables(Tables& t, const std::vector<Spec>& specs) {
   exclusions(t);
   static const int improper[4][2] = {{1, 4}, {2, 5}, {3, 0}, {0, 3}};
   t.planarImp.clear();
+  t.planarImp.reserve(t.planar.size() * 2);
   for (size_t k = 0; k < t.planar.size(); ++k)
     for (int m = 0; m < 2; ++m)
       t.planarImp.push_back({t.planar[k][improper[0][m]], t.planar[k][improper[1][m]], t.planar[k][improper[2][m]],
                              t.planar[k][improper[3][m]]});
   t.pairA.clear(); t.pairB.clear();
+  t.pairA.reserve(t.symA.size()); t.pairB.reserve(t.symA.size());
   for (size_t k = 0; k < t.symA.size(); ++k)
     if (t.chainSizes[t.symA[k]] > 1 && t.chainSizes[t.symB[k]] > 1) { t.pairA.push_back(t.symA[k]); t.pairB.push_back(t.symB[k]); }
   for (size_t i = 0; i < specs.size(); ++i) {
     if (specs[i].kind == "BondLengthPotential") {
       auto& lo = t.bondLower[(int)i]; auto& hi = t.bondUpper[(int)i]; lo.clear(); hi.clear();
+      lo.reserve(t.bondRef.size() / 3); hi.reserve(t.bondRef.size() / 3);
       for (size_t k = 0; k * 3 < t.bondRef.size(); ++k) {
         auto b = geometryBounds(&t.bondRef[k * 3], specs[i].sigmaTolerance, false);
         lo.push_back(fr(b.first)); hi.push_back(fr(b.second));
       }
     } else if (specs[i].kind == "BondAnglePotential") {
       auto& lo = t.angleLower[(int)i]; auto& hi = t.angleUpper[(int)i]; lo.clear(); hi.clear();
+      lo.reserve(t.angleRef.size() / 3); hi.reserve(t.angleRef.size() / 3);
       for (size_t k = 0; k * 3 < t.angleRef.size(); ++k) {
         auto b = geometryBounds(&t.angleRef[k * 3], specs[i].sigmaTolerance, true);
         lo.push_back(fr(b.first)); hi.push_back(fr(b.second));
@@ -287,16 +313,17 @@ template <class G>
 inline double dihedral(const double* c, int i, int j, int k, int l, double* grad, G gFn) {
   V rij = sub(c, i, j), rkj = sub(c, k, j), rkl = sub(c, k, l);
   V n1 = cross(rij, rkj), n2 = cross(rkj, rkl), m = cross(n1, n2);
-  double L = std::sqrt(dot(rkj, rkj));
-  double sin = dot(rkj, m) / L, cos = dot(n1, n2);
-  double theta = lf::jsmath::atan2(sin, cos);
-  double g = gFn(theta);
+  const double L = std::sqrt(dot(rkj, rkj));
+  const double rkjDotM = dot(rkj, m);
+  const double sin = rkjDotM / L, cos = dot(n1, n2);
+  const double theta = lf::jsmath::atan2(sin, cos);
+  const double g = gFn(theta);
   if (grad && g != 0) {
-    double denom = sin * sin + cos * cos;
-    double gs = (g * cos) / denom, gc = (-g * sin) / denom;
+    const double denom = sin * sin + cos * cos;
+    const double gs = (g * cos) / denom, gc = (-g * sin) / denom;
     V gn1 = scale(n2, gc), gn2 = scale(n1, gc);
     V grkj = {m[0] * gs / L, m[1] * gs / L, m[2] * gs / L};
-    double proj = (gs * dot(rkj, m)) / (L * L * L);
+    const double proj = (gs * rkjDotM) / (L * L * L);
     grkj = {grkj[0] - proj * rkj[0], grkj[1] - proj * rkj[1], grkj[2] - proj * rkj[2]};
     V gm = scale(rkj, gs / L);
     V a = cross(n2, gm), b = cross(gm, n1);
@@ -612,7 +639,7 @@ struct SpatialWorkspace {
   std::vector<uint8_t> pflags;  // bit 0: interEligible, bit 1: polyEligible
 
   // Raw unordered half-shell candidates + counting sort buffers for canonical (a, b) ordering
-  std::vector<RawPair> rawInter, rawIntra;
+  std::vector<RawPair> rawInter, rawIntra, smallSort;
   std::vector<int> deg, head, sortedB;
 
   // Scratch for SymmetricChainCOM and standalone energy()/energies()/nearPairs()
@@ -620,6 +647,7 @@ struct SpatialWorkspace {
   std::vector<int> tmpAtoms;
   std::vector<FlatParams> tmpFps;
   std::vector<SpecKind> tmpKinds;
+  std::vector<double> tmpEn, tmpEc;
 
   // Verlet cache (used during steeredSample across gs=0,5,10,15 and FK->GD(gs=0), and fkcSample tN->tC)
   struct VerletChannel {
@@ -660,6 +688,32 @@ struct SpatialWorkspace {
   template <class Fn>
   void forEachCanonicalPair(int nPad, const std::vector<RawPair>& raw, const std::vector<std::vector<int>>* ex, Fn&& fn) {
     if (raw.empty()) return;
+    // Sparse fast-path: skip O(nPad) bucket-sort zeroing/scan when pair count is small relative to nPad.
+    if (raw.size() <= 128 || raw.size() * 4 < (size_t)nPad) {
+      smallSort = raw;
+      std::sort(smallSort.begin(), smallSort.end(), [](const RawPair& x, const RawPair& y) {
+        return x.a != y.a ? x.a < y.a : x.b < y.b;
+      });
+      size_t q = 0;
+      const size_t R = smallSort.size();
+      while (q < R) {
+        const int a = smallSort[q].a;
+        if (!ex || a >= (int)ex->size() || (*ex)[a].empty()) {
+          while (q < R && smallSort[q].a == a) { fn(a, smallSort[q].b); ++q; }
+        } else {
+          const auto& mine = (*ex)[a];
+          const size_t exN = mine.size();
+          size_t at = 0;
+          while (q < R && smallSort[q].a == a) {
+            const int b = smallSort[q++].b;
+            while (at < exN && mine[at] < b) ++at;
+            if (at < exN && mine[at] == b) continue;
+            fn(a, b);
+          }
+        }
+      }
+      return;
+    }
     bucketSortRaw(nPad, raw);
     for (int a = 0; a < nPad; ++a) {
       const int lo = head[a], hi = head[a + 1];
@@ -757,7 +811,7 @@ struct SpatialWorkspace {
     }
 
     const int64_t gx = dim[0] + 2, gy = dim[1] + 2, gz = dim[2] + 2;
-    const int64_t denseLimit = std::max<int64_t>(32768, 8 * (int64_t)M + 4096);
+    const int64_t denseLimit = std::max<int64_t>(131072, 16 * (int64_t)M + 4096);
     g.useDense = (gx <= 512 && gy <= 512 && gz <= 512 && gx * gy * gz <= denseLimit);
     cellCount.clear();
     if (chain) cellChain.clear();
@@ -1101,7 +1155,8 @@ inline void checkFiniteAtoms(const double* c, const std::vector<int>& atoms) {
 // ---- CSR Atom-to-Term Incidence & Compiled Sampling Plan ------------------------------------------------------------
 struct CsrIncidence {
   std::vector<int> start, terms;
-  void build(int nPad, int nTerms, const std::function<void(int, const std::function<void(int)>&)>& forAtomOfTerm) {
+  template <class ForAtom>
+  void build(int nPad, int nTerms, ForAtom&& forAtomOfTerm) {
     std::vector<int> deg(nPad, 0);
     auto countFn = [&](int a) { if (a >= 0 && a < nPad) ++deg[a]; };
     for (int k = 0; k < nTerms; ++k) forAtomOfTerm(k, countFn);
@@ -1409,7 +1464,8 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
       const int nChain = (int)t.chainSizes.size();
       ws.com.assign(nChain * 3, 0.0);
       ws.count.assign(nChain, 0.0);
-      ws.gcom.assign(nChain * 3, 0.0);
+      const bool doGrad = (grad != nullptr && weight != 0.0);
+      if (doGrad) ws.gcom.assign(nChain * 3, 0.0);
       for (int a = 0; a < nPad; ++a) {
         if (!t.pad[a]) continue;
         const int ch = t.chain[a];
@@ -1456,13 +1512,18 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
       if (t.rbI.empty()) return 0.0;
       const double bb = fr(fp.bondBuffer), ab = fr(fp.angleBuffer), cb = fr(fp.clashBuffer);
       const double mb = std::min(bb, ab);
+      const double loFB = fr(1 - bb), hiFB = fr(1 + bb);
+      const double loFA = fr(1 - ab), hiFA = fr(1 + ab);
+      const double loFM = fr(1 - mb), hiFM = fr(1 + mb);
+      const double loFC = fr(1 - cb);
       bool dummy = false;
       for (size_t k = 0; k < t.rbI.size(); ++k) {
         const bool bond = t.rbBond[k] != 0, ang = t.rbAngle[k] != 0;
         const double lo0 = fr(t.rbLower[k]), hi0 = fr(t.rbUpper[k]);
-        const double buffer = bond && !ang ? bb : !bond && ang ? ab : bond && ang ? mb : cb;
-        const double lo = fr(lo0 * fr(1 - buffer));
-        const double hi = bond || ang ? fr(hi0 * fr(1 + buffer)) : INF;
+        const double loF = bond && !ang ? loFB : !bond && ang ? loFA : bond && ang ? loFM : loFC;
+        const double hiF = bond && !ang ? hiFB : !bond && ang ? hiFA : hiFM;
+        const double lo = fr(lo0 * loF);
+        const double hi = bond || ang ? fr(hi0 * hiF) : INF;
         double lo2, hi2;
         safeDist2Bounds(lo, hi, lo2, hi2);
         total += evalDistFlatBottom(c, t.rbI[k], t.rbJ[k], lo, hi, lo2, hi2, grad, weight, dummy);
@@ -1475,18 +1536,19 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
       const auto& idx = sk == SK_CHIRAL ? t.chiral : sk == SK_STEREO ? t.stereo : t.planarImp;
       if (idx.empty()) return 0.0;
       const double b = fr(fp.buffer);
+      const double negB = -b;
+      const double piMinusB = (sk == SK_STEREO) ? fr(fr(M_PI) - b) : 0.0;
+      const bool absolute = (sk != SK_CHIRAL);
       for (size_t k = 0; k < idx.size(); ++k) {
         double lo, hi;
-        bool absolute = false;
         if (sk == SK_CHIRAL) {
           const bool o = t.chiralOri[k] != 0;
-          lo = o ? b : -INF; hi = o ? INF : -b;
+          lo = o ? b : -INF; hi = o ? INF : negB;
         } else if (sk == SK_STEREO) {
           const bool o = t.stereoOri[k] != 0;
-          lo = o ? fr(fr(M_PI) - b) : -INF; hi = o ? INF : b;
-          absolute = true;
+          lo = o ? piMinusB : -INF; hi = o ? INF : b;
         } else {
-          lo = -INF; hi = b; absolute = true;
+          lo = -INF; hi = b;
         }
         double here = 0.0;
         dihedral(c, idx[k][0], idx[k][1], idx[k][2], idx[k][3], grad, [&](double theta) {
@@ -1757,13 +1819,19 @@ inline void rigidAlignInto(const std::vector<double>& x, const std::vector<doubl
   const double by = 1 / std::max(total, 1e-8);
   for (int axis = 0; axis < 3; ++axis) { centre[axis] *= by; centreTarget[axis] *= by; }
   double h[9] = {0};
+  const double cx = centre[0], cy = centre[1], cz = centre[2];
+  const double ctx = centreTarget[0], cty = centreTarget[1], ctz = centreTarget[2];
   for (int atom = 0; atom < atoms; ++atom) {
     const double w = weights[atom];
     if (w == 0) continue;
-    for (int i = 0; i < 3; ++i) {
-      const double a = target[atom * 3 + i] - centreTarget[i];
-      for (int j = 0; j < 3; ++j) h[i * 3 + j] += w * a * (x[atom * 3 + j] - centre[j]);
-    }
+    const int a3 = atom * 3;
+    const double dx = x[a3] - cx, dy = x[a3 + 1] - cy, dz = x[a3 + 2] - cz;
+    const double wtx = w * (target[a3] - ctx);
+    const double wty = w * (target[a3 + 1] - cty);
+    const double wtz = w * (target[a3 + 2] - ctz);
+    h[0] += wtx * dx; h[1] += wtx * dy; h[2] += wtx * dz;
+    h[3] += wty * dx; h[4] += wty * dy; h[5] += wty * dz;
+    h[6] += wtz * dx; h[7] += wtz * dy; h[8] += wtz * dz;
   }
   double hth[9];
   for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) {
@@ -1874,17 +1942,35 @@ inline std::vector<double> schedule(int numSteps) {
   return out;
 }
 
+inline void centreAndRotateInto(const std::vector<double>& x, const std::vector<double>& mask,
+                                const std::array<double, 9>& rot, const std::array<double, 3>& trans,
+                                std::vector<double>& out) {
+  const size_t n = mask.size();
+  double w = 0, c0 = 0, c1 = 0, c2 = 0;
+  const double* xp = x.data();
+  for (size_t a = 0; a < n; ++a) if (mask[a] != 0) {
+    w += 1;
+    c0 += xp[a * 3]; c1 += xp[a * 3 + 1]; c2 += xp[a * 3 + 2];
+  }
+  c0 /= w; c1 /= w; c2 /= w;
+  out.resize(x.size());
+  if (x.size() > n * 3) std::fill(out.begin() + n * 3, out.end(), 0.0);
+  double* op = out.data();
+  const double r0 = rot[0], r1 = rot[1], r2 = rot[2];
+  const double r3 = rot[3], r4 = rot[4], r5 = rot[5];
+  const double r6 = rot[6], r7 = rot[7], r8 = rot[8];
+  const double t0 = trans[0], t1 = trans[1], t2 = trans[2];
+  for (size_t a = 0; a < n; ++a) {
+    const double v0 = xp[a * 3] - c0, v1 = xp[a * 3 + 1] - c1, v2 = xp[a * 3 + 2] - c2;
+    op[a * 3] = v0 * r0 + v1 * r3 + v2 * r6 + t0;
+    op[a * 3 + 1] = v0 * r1 + v1 * r4 + v2 * r7 + t1;
+    op[a * 3 + 2] = v0 * r2 + v1 * r5 + v2 * r8 + t2;
+  }
+}
 inline std::vector<double> centreAndRotate(const std::vector<double>& x, const std::vector<double>& mask,
                                            const std::array<double, 9>& rot, const std::array<double, 3>& trans) {
-  const size_t n = mask.size();
-  double w = 0, centre[3] = {0, 0, 0};
-  for (size_t a = 0; a < n; ++a) if (mask[a] != 0) { w += 1; for (int d = 0; d < 3; ++d) centre[d] += x[a * 3 + d]; }
-  for (int d = 0; d < 3; ++d) centre[d] /= w;
-  std::vector<double> out(x.size(), 0.0);
-  for (size_t a = 0; a < n; ++a) {
-    const double v[3] = {x[a * 3] - centre[0], x[a * 3 + 1] - centre[1], x[a * 3 + 2] - centre[2]};
-    for (int s = 0; s < 3; ++s) out[a * 3 + s] = v[0] * rot[s] + v[1] * rot[3 + s] + v[2] * rot[6 + s] + trans[s];
-  }
+  std::vector<double> out;
+  centreAndRotateInto(x, mask, rot, trans, out);
   return out;
 }
 inline std::vector<double> rotateOnly(const std::vector<double>& x, const std::array<double, 9>& rot) {
@@ -1910,9 +1996,11 @@ inline std::vector<int> systematicResample(const std::vector<double>& w, int gro
   std::vector<int> out(w.size());
   if (group <= 0 || u.size() != w.size() / group + (w.size() % group != 0))
     throw std::invalid_argument("resampling needs one uniform per group");
+  std::vector<double> cum;
+  cum.reserve((size_t)std::min<size_t>((size_t)group, w.size()));
   for (size_t g = 0; g < u.size(); ++g) {
     const int n = (int)std::min<size_t>(group, w.size() - g * group);
-    std::vector<double> cum;
+    cum.clear();
     double s = 0;
     for (int i = 0; i < n; ++i) { s += w[g * group + i]; cum.push_back(s); }
     for (int i = 0; i < n; ++i) {
@@ -1951,6 +2039,8 @@ struct ParticleGdState {
   std::vector<uint8_t> specForceFull;        // per spec index: if >25% atoms moved, bypass CSR walk & run linear scan!
   std::vector<int> specDirtySince;           // per spec index: last gs whose movedAtoms were folded into activeBits
   std::vector<std::vector<int>> moveLog;     // moveLog[gs] = atoms that moved at substep gs
+  std::vector<double> coef;                  // per-spec guidance weights reused across steps
+  std::vector<int> seen;                     // last substep that evaluated each firing set
 
   struct RbStepBounds {
     std::vector<double> lo, hi, lo2Safe, hi2Safe;
@@ -1965,6 +2055,8 @@ struct ParticleGdState {
     specForceFull.assign(nSpecs, 1);
     specDirtySince.assign(nSpecs, -1);
     moveLog.resize(std::max(1, gdSteps));
+    coef.assign(nSpecs, 0.0);
+    seen.assign((size_t)std::max(0, gdSteps), -1);
   }
 };
 
@@ -2048,12 +2140,14 @@ inline double evalLocalSpecActive(SpecKind sk, int si, const double* c, const Ta
       const int K = (int)idx.size();
       if (K == 0) return 0.0;
       const double b = fr(fp.buffer);
+      const double negB = -b;
+      const double piMinusB = (sk == SK_STEREO) ? fr(fr(M_PI) - b) : 0.0;
+      const bool absolute = (sk != SK_CHIRAL);
       forActiveTerms(K, full, bits, [&](int k) {
         double lo, hi;
-        bool absolute = false;
-        if (sk == SK_CHIRAL) { const bool o = t.chiralOri[k] != 0; lo = o ? b : -INF; hi = o ? INF : -b; }
-        else if (sk == SK_STEREO) { const bool o = t.stereoOri[k] != 0; lo = o ? fr(fr(M_PI) - b) : -INF; hi = o ? INF : b; absolute = true; }
-        else { lo = -INF; hi = b; absolute = true; }
+        if (sk == SK_CHIRAL) { const bool o = t.chiralOri[k] != 0; lo = o ? b : -INF; hi = o ? INF : negB; }
+        else if (sk == SK_STEREO) { const bool o = t.stereoOri[k] != 0; lo = o ? piMinusB : -INF; hi = o ? INF : b; }
+        else { lo = -INF; hi = b; }
         double here = 0.0;
         bool v = false;
         dihedral(c, idx[k][0], idx[k][1], idx[k][2], idx[k][3], grad, [&](double theta) {
@@ -2315,6 +2409,11 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
   std::vector<std::vector<double>> each(P);
   std::vector<double> un(P);
   std::vector<int> idx(P);
+  std::vector<double> nextE(P);
+  std::vector<int> activeSpecs;
+  activeSpecs.reserve(specs.size());
+  std::vector<int> firing((size_t)std::max(0, o.gdSteps), -1);
+  Particles pickScratch(P);
 
   // Adaptive Verlet skin for VDW across gs=0,5,10,15 (1.15 A on normal/sparse proteins covers typical GD drift!)
   constexpr double VERLET_SKIN = 1.15;
@@ -2466,10 +2565,10 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
       const size_t S = specs.size();
 
       // Precompute active spec list once outside particle loop
-      std::vector<int> activeSpecs;
+      activeSpecs.clear();
       for (size_t i = 0; i < S; ++i) if (prm.guidance[i] != 0.0) activeSpecs.push_back((int)i);
       // firing[gs]: the first substep that fires the same specs as gs (-1: none does)
-      std::vector<int> firing((size_t)std::max(0, o.gdSteps), -1);
+      std::fill(firing.begin(), firing.end(), -1);
       for (int gs = 0; gs < o.gdSteps; ++gs) {
         const auto fires = [&](int si, int g) { return g % interval[si] == 0; };
         bool any = false;
@@ -2493,8 +2592,10 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
             for (size_t i = 0; i < n3; ++i) at[i] = x0p[i] + 0.0;
           }
           std::fill(st.specDirtySince.begin(), st.specDirtySince.end(), -1);
-          std::vector<double> coef(S, 0.0);
-          std::vector<int> seen(firing.size(), -1);        // (the last substep that evaluated each set of specs)
+          auto& coef = st.coef;
+          std::fill(coef.begin(), coef.end(), 0.0);
+          auto& seen = st.seen;
+          std::fill(seen.begin(), seen.end(), -1);        // (the last substep that evaluated each set of specs)
           int lastChange = -1;                             // (the last substep that changed upd)
           bool anyUpdNonZero = false;
 
@@ -2612,15 +2713,26 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
     }
     STEER_TIMES.guidance += since(phase);
     phase = std::chrono::steady_clock::now();
-    for (int p = 0; p < P; ++p) idx[p] = p;
-    if (resample) idx = systematicResample(w, group, draws.uniform(uniformIndex, groups));
+    bool isIdentity = true;
+    if (resample) {
+      idx = systematicResample(w, group, draws.uniform(uniformIndex, groups));
+      for (int p = 0; p < P; ++p) if (idx[p] != p) { isIdentity = false; break; }
+    } else {
+      for (int p = 0; p < P; ++p) idx[p] = p;
+    }
     if (trace) trace->push_back({k, resample, w, idx, energy});
-    auto pick = [&](Particles& v) { Particles out(P); for (int p = 0; p < P; ++p) out[p] = v[idx[p]]; v.swap(out); };
-    pick(x); pick(noisy); pick(x0); pick(sgu);
-    { std::vector<double> e(P); for (int p = 0; p < P; ++p) e[p] = energy[idx[p]]; energy.swap(e); }
-    if (withComp) pick(comp);
+    if (!isIdentity) {
+      auto pick = [&](Particles& v) {
+        for (int p = 0; p < P; ++p) pickScratch[p] = v[idx[p]];
+        v.swap(pickScratch);
+      };
+      pick(x); pick(noisy); pick(x0); pick(sgu);
+      for (int p = 0; p < P; ++p) nextE[p] = energy[idx[p]];
+      energy.swap(nextE);
+      if (withComp) pick(comp);
+    }
     hasPrev = hasPrev || resample;
-    ePrev = energy;
+    ePrev.swap(energy);
     const double step = (o.stepScale * (sT - tHat)) / std::max(tHat, 1e-12);
     // Parallel (when large) or inline weighted rigid alignment across all particles
     auto alignParticle = [&](int p) {
@@ -2685,6 +2797,9 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
   Particles eps;
   std::vector<detail::FlatParams> fpN, fpC;
   std::vector<detail::SpatialWorkspace> pWs(P);
+  Particles reheated(P), next(P), scratchX(P), scratchComp(withComp ? P : 0);
+  std::vector<double> eN(P), eC(P);
+  std::vector<int> idx(P);
 
   for (int k = 0; k < nt; ++k) {
     const double sC = sig[k], sN = sig[k + 1], sHat = k > 0 ? sig[k - 1] : sC;
@@ -2693,45 +2808,58 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
     const double tHat = tFromSigma(sHat);
     draws.step(k, rot, trans, eps);
     if (trace) trace->x.push_back(x);
-    Particles reheated(P);
     const double sv = std::sqrt(variance);
     forParticles(P, [&](int p) {
-      x[p] = centreAndRotate(x[p], mask, rot[p], trans[p]);
-      if (withComp) comp[p] = centreAndRotate(comp[p], mask, rot[p], trans[p]);
+      centreAndRotateInto(x[p], mask, rot[p], trans[p], scratchX[p]);
+      x[p].swap(scratchX[p]);
+      if (withComp) {
+        centreAndRotateInto(comp[p], mask, rot[p], trans[p], scratchComp[p]);
+        comp[p].swap(scratchComp[p]);
+      }
       reheated[p].resize(x[p].size());
-      for (size_t i = 0; i < x[p].size(); ++i) reheated[p][i] = x[p][i] + sv * eps[p][i];
+      const double* xp = x[p].data();
+      const double* ep = eps[p].data();
+      double* rp = reheated[p].data();
+      const size_t sz = x[p].size();
+      for (size_t i = 0; i < sz; ++i) rp[i] = xp[i] + sv * ep[i];
     });
     DenoisedGrad dg = denoiseWithGrad(reheated, sHat, withComp ? &comp : nullptr, tHat);
     const StepParams prmN = stepParameters(tN, specs), prmC = stepParameters(tC, specs);
     detail::extractAllFlatParams(prmN, specs.size(), fpN);
     detail::extractAllFlatParams(prmC, specs.size(), fpC);
-    std::vector<double> eN(P), eC(P);
     // Evaluate BOTH tN and tC on identical dg.den[p] in one parallel dispatch (sharing the Verlet list at disp=0!)
     forParticles(P, [&](int p) {
       auto& ws = pWs[p];
       ws.invalidateVerlet();
-      std::vector<double> en, ec;
       detail::evalCompiledStep(dg.den[p].data(), tables, plan, fpN, specs, nullptr,
-                               true, &en, nullptr, nullptr, true, nullptr, ws, true, 0.0);
-      double sn = 0.0; for (double v : en) sn = sn + v;
+                               true, &ws.tmpEn, nullptr, nullptr, true, nullptr, ws, true, 0.0);
+      double sn = 0.0; for (double v : ws.tmpEn) sn = sn + v;
       eN[p] = sn;
       detail::evalCompiledStep(dg.den[p].data(), tables, plan, fpC, specs, nullptr,
-                               true, &ec, nullptr, nullptr, true, nullptr, ws, true, 0.0);
-      double sc = 0.0; for (double v : ec) sc = sc + v;
+                               true, &ws.tmpEc, nullptr, nullptr, true, nullptr, ws, true, 0.0);
+      double sc = 0.0; for (double v : ws.tmpEc) sc = sc + v;
       eC[p] = sc;
     });
     bool finite = std::isfinite(dg.u);
     for (int p = 0; p < P; ++p) finite = finite && std::isfinite(eN[p]) && std::isfinite(eC[p]);
     const double bHat = fr(betaOf(sHat, o.betaPower)), bN = fr(betaOf(sN, o.betaPower)), bC = fr(betaOf(sC, o.betaPower));
-    Particles next(P);
     for (int p = 0; p < P; ++p) {
       const auto& r = reheated[p];
       double align = 0;
       next[p].resize(r.size());
-      for (size_t i = 0; i < r.size(); ++i) {
-        const double score = (dg.den[p][i] - r[i]) / (sHat * sHat);
-        align += -bHat * dg.gx[p][i] * score * (sC * sC - sN * sN) / 2;
-        next[p][i] = r[i] + sHat * (sHat - sN) * score - 0.5 * variance * bHat * dg.gx[p][i];
+      const double sHat2 = sHat * sHat;
+      const double stepSHat = sHat * (sHat - sN);
+      const double halfVarB = 0.5 * variance * bHat;
+      const double halfDiffS = (sC * sC - sN * sN) / 2;
+      const double* rp = r.data();
+      const double* dp = dg.den[p].data();
+      const double* gxp = dg.gx[p].data();
+      double* np = next[p].data();
+      const size_t sz = r.size();
+      for (size_t i = 0; i < sz; ++i) {
+        const double score = (dp[i] - rp[i]) / sHat2;
+        align += -bHat * gxp[i] * score * halfDiffS;
+        np[i] = rp[i] + stepSHat * score - halfVarB * gxp[i];
       }
       logw[p] = logw[p] - bN * eN[p] + bC * eC[p] + align + bHat * dg.gs[p] * (sC - sN);
     }
@@ -2746,11 +2874,20 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
       for (int i = g0; i < g0 + n; ++i) sq += w[i] * w[i];
       if (1 / (n * sq) < o.essThreshold) resample = true;
     }
-    std::vector<int> idx(P);
-    for (int p = 0; p < P; ++p) idx[p] = p;
-    if (resample) idx = systematicResample(w, group, draws.uniform(k, groups));
-    for (int p = 0; p < P; ++p) x[p] = next[idx[p]];
-    if (withComp) { Particles c(P); for (int p = 0; p < P; ++p) c[p] = comp[idx[p]]; comp.swap(c); }
+    bool isIdentity = true;
+    if (resample) {
+      idx = systematicResample(w, group, draws.uniform(k, groups));
+      for (int p = 0; p < P; ++p) if (idx[p] != p) { isIdentity = false; break; }
+    }
+    if (isIdentity) {
+      x.swap(next);
+    } else {
+      for (int p = 0; p < P; ++p) x[p] = next[idx[p]];
+      if (withComp) {
+        for (int p = 0; p < P; ++p) scratchComp[p] = comp[idx[p]];
+        comp.swap(scratchComp);
+      }
+    }
     if (resample) std::fill(logw.begin(), logw.end(), 0.0);
     if (progress) progress(k + 1, nt);
   }
