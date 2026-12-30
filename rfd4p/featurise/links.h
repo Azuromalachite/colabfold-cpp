@@ -635,7 +635,7 @@ struct BondRows {
     for (const Row& r : entries) {
       if (r.seq < 0) continue;
       d[(size_t)r.i] += degreeWeight(r.t);
-      d[(size_t)r.j] += degreeWeight(r.t);
+      if (r.j != r.i) d[(size_t)r.j] += degreeWeight(r.t);
     }
     return d;
   }

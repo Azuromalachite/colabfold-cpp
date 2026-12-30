@@ -1,10 +1,11 @@
-// Regression tests for valence-table bounds, BondRows bounds/self-loop degree sync,
-// and leavingGroups validation in rfd4p/featurise/links.h.
-// Compile & run:
-//   c++ -std=c++17 -O1 -Wall -Wextra -ffp-contract=off \
-//     -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE \
-//     -fsanitize=undefined -fno-sanitize-recover=all -Irfd4p/featurise \
-//     rfd4p/featurise/links_safety_test.cpp -o /tmp/links_safety && /tmp/links_safety
+/* Regression tests for valence-table bounds, BondRows bounds/self-loop degree sync,
+ * and leavingGroups validation in rfd4p/featurise/links.h.
+ * Compile & run:
+ *   c++ -std=c++17 -O1 -Wall -Wextra -Werror -ffp-contract=off \
+ *     -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE \
+ *     -fsanitize=undefined -fno-sanitize-recover=all -Irfd4p/featurise \
+ *     rfd4p/featurise/links_safety_test.cpp -o /tmp/links_safety && /tmp/links_safety
+ */
 #include "links.h"
 
 #include <cstdio>
@@ -90,6 +91,10 @@ int main() {
     require(br.deg[0] == 1.0 && br.degrees()[0] == 1.0, "self-loop deg[0] matches bondOrderSum(0) == 1");
     br.add(0, 0, DOUBLE);
     require(br.deg[0] == 2.0 && br.degrees()[0] == 2.0, "self-loop update keeps deg[0] == 2");
+    // Exercise the !exactDeg fallback in degrees() (triggered by bond type >= 9) with a live self-loop.
+    br.add(1, 2, 9);
+    require(!br.exactDeg && br.deg[0] == 2.0 && br.degrees()[0] == 2.0,
+            "!exactDeg fallback in degrees() must not double-count self-loop");
     br.remove(0, 0);
     require(br.deg[0] == 0.0 && br.degrees()[0] == 0.0, "self-loop remove returns deg[0] to 0");
     br.remove(-1, 99);  // OOB remove is a safe no-op
