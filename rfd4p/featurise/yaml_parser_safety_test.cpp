@@ -71,5 +71,14 @@ int main() {
                  "nested list item under mapping list item must throw, not create key '- b'");
   }
   std::printf("PASS list-item continuation !isItem guard\n");
+
+  // 3. Large integer scalars exceeding LLONG_MAX / LLONG_MIN must not clamp to LLONG_MAX
+  {
+    const auto bigPos = scalar("100000000000000000000");
+    const auto bigNeg = scalar("-100000000000000000000");
+    require(bigPos.isNumber() && bigPos.n == 1e20, "1e20 integer scalar must not clamp to LLONG_MAX");
+    require(bigNeg.isNumber() && bigNeg.n == -1e20, "-1e20 integer scalar must not clamp to LLONG_MIN");
+  }
+  std::printf("PASS large integer scalar precision\n");
   return 0;
 }

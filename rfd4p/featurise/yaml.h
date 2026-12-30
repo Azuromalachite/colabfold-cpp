@@ -429,14 +429,7 @@ inline Json scalarView(std::string_view raw) {
   }
   if (i > d0 && i == s.size()) {
     if (mantOk) return number(mant == 0u ? 0.0 : (neg ? -(double)mant : (double)mant));
-    if (s.size() < 128u) {
-      char tmp[128];
-      std::memcpy(tmp, s.data(), s.size());
-      tmp[s.size()] = '\0';
-      return number((double)std::strtoll(tmp, nullptr, 10));
-    }
-    string owned(s);
-    return number((double)std::strtoll(owned.c_str(), nullptr, 10));
+    return number(detail::strtodView(s));
   }
   if (i > d0 && i < s.size() && s[i] == '.') {
     size_t j = i + 1;
