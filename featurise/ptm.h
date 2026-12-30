@@ -505,12 +505,17 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
       return a < b;
     });
   }
-  std::vector<double> gx, gy, gz, best0, best1;
+  std::vector<double> gx, gy, gz, best0, best1, limSq;
   std::vector<size_t> idx0, idx1;
   std::vector<uint8_t> gLive;
-  auto pushBest = [](double d, size_t b, double& b0, double& b1, size_t& i0, size_t& i1) noexcept {
-    if (d < b0) { b1 = b0; i1 = i0; b0 = d; i0 = b; }
-    else if (d < b1) { b1 = d; i1 = b; }
+  // Conservative upper bound on b1^2 so finite d2 > limSq => sqrt(d2) >= b1 under all 4 IEEE-754 rounding modes.
+  auto upperSq = [](double b1) noexcept -> double {
+    return b1 < 1e150 ? b1 * b1 * (1.0 + 1e-12) + 1e-300 : INFINITY;
+  };
+  auto pushBest = [](double d, size_t b, double& b0, double& b1, size_t& i0, size_t& i1) noexcept -> bool {
+    if (d < b0) { b1 = b0; i1 = i0; b0 = d; i0 = b; return true; }
+    if (d < b1) { b1 = d; i1 = b; return true; }
+    return false;
   };
   // Directed rounding can give a-b and b-a different magnitudes.
   const bool symmetric = std::fegetround() == FE_TONEAREST;
@@ -554,33 +559,41 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
     // ascending-b tie-breaking; otherwise fall back to the direct scan so dead-atom 1e8 ties match verbatim.
     best0.assign(k, INFINITY);
     best1.assign(k, INFINITY);
+    limSq.assign(k, INFINITY);
     idx0.assign(k, 0);
     idx1.assign(k, 0);
     if (symmetric && liveCount == k) {
       for (size_t a = 0; a < k; ++a) {
         // Process self-cost (b == a) before b > a so ties against 1e8 match ascending-b stable_sort order.
-        pushBest(1e8, a, best0[a], best1[a], idx0[a], idx1[a]);
+        if (pushBest(1e8, a, best0[a], best1[a], idx0[a], idx1[a])) limSq[a] = upperSq(best1[a]);
         const double xt = gx[a], yt = gy[a], zt = gz[a];
+        double limA = limSq[a];
         for (size_t b = a + 1; b < k; ++b) {
           const double dx = gx[b] - xt, dy = gy[b] - yt, dz = gz[b] - zt;
-          double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+          const double d2 = dx * dx + dy * dy + dz * dz;
+          const double thresh = limA > limSq[b] ? limA : limSq[b];
+          if (d2 > thresh && d2 <= 1e300) continue;
+          double d = std::sqrt(d2);
           if (!std::isfinite(d)) d = 1e8;
-          pushBest(d, b, best0[a], best1[a], idx0[a], idx1[a]);
-          pushBest(d, a, best0[b], best1[b], idx0[b], idx1[b]);
+          if (pushBest(d, b, best0[a], best1[a], idx0[a], idx1[a])) { limA = upperSq(best1[a]); limSq[a] = limA; }
+          if (pushBest(d, a, best0[b], best1[b], idx0[b], idx1[b])) limSq[b] = upperSq(best1[b]);
         }
       }
     } else {
       for (size_t a = 0; a < k; ++a) {
         if (!gLive[a]) continue;
         const double xt = gx[a], yt = gy[a], zt = gz[a];
+        double limA = INFINITY;
         for (size_t b = 0; b < k; ++b) {
           double d = 1e8;
           if (gLive[b] && b != a) {
             const double dx = gx[b] - xt, dy = gy[b] - yt, dz = gz[b] - zt;
-            d = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 > limA && d2 <= 1e300) continue;
+            d = std::sqrt(d2);
             if (!std::isfinite(d)) d = 1e8;
           }
-          pushBest(d, b, best0[a], best1[a], idx0[a], idx1[a]);
+          if (pushBest(d, b, best0[a], best1[a], idx0[a], idx1[a])) limA = upperSq(best1[a]);
         }
       }
     }
