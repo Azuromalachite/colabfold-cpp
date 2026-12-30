@@ -17,6 +17,7 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 
 namespace rfd4p {
@@ -80,14 +81,20 @@ struct Tok {
   double d = 0;
 };
 
-inline bool isKeyword(const string& w) {
-  static const std::set<string> K = {"and", "or", "not", "in", "is", "True", "False", "None",
-                                     "if", "else", "lambda", "for", "await", "yield"};
-  return K.count(w) > 0;
+inline bool isKeyword(std::string_view w) {
+  switch (w.size()) {
+    case 2: return w == "if" || w == "in" || w == "is" || w == "or";
+    case 3: return w == "and" || w == "for" || w == "not";
+    case 4: return w == "else" || w == "None" || w == "True";
+    case 5: return w == "await" || w == "False" || w == "yield";
+    case 6: return w == "lambda";
+    default: return false;
+  }
 }
 
 inline string decodeEscapes(const string& body) {
   string out;
+  out.reserve(body.size());
   for (size_t i = 0; i < body.size(); ++i) {
     const char c = body[i];
     if (c != '\\' || i + 1 >= body.size()) { out += c; continue; }
@@ -217,8 +224,8 @@ inline vector<Tok> tokenize(const string& src) {
     if (isalpha((unsigned char)c) || c == '_') {
       size_t j = i;
       while (j < src.size() && (isalnum((unsigned char)src[j]) || src[j] == '_')) ++j;
-      const string w = src.substr(i, j - i);
-      toks.push_back({isKeyword(w) ? Tok::KW : Tok::NAME, w});
+      const std::string_view w(src.data() + i, j - i);
+      toks.push_back({isKeyword(w) ? Tok::KW : Tok::NAME, string(w)});
       i = j;
       continue;
     }
