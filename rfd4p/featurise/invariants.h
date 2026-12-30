@@ -710,7 +710,8 @@ inline void sequenceProbabilities(Context<B>& c, vector<Violation>& out) {
     }
   }
   auto sit = a.ann.strings.find("condition_sequence_1_residue");
-  const vector<string>* cSeq = sit == a.ann.strings.end() ? nullptr : &sit->second;
+  const vector<string>* cSeq =
+      sit == a.ann.strings.end() || sit->second.size() != a.n() ? nullptr : &sit->second;
   if (!anyCol && !cSeq) return;
   const vector<int>& starts = c.resStartsWithEnd();
   const size_t R = starts.size() > 0 ? starts.size() - 1 : 0;
