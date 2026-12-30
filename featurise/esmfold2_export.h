@@ -238,7 +238,6 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   std::string kinds = args.option("kinds");
   ComponentSource components(args);
   Expanded request;
-  std::vector<DeclaredBond> declaredBonds;
   bool haveJob = false;
   double jobSeed = -1;       // the job's modelSeeds[0], recorded as job.seed (af3's): the port folds with it unless --seed
   std::vector<OptText> jobUnpaired, jobPaired;
@@ -269,7 +268,6 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     checkConstraints(request.constraints, "esmfold2", "ESMFold2");
     for (auto& t : request.templates)
       if (t.second.kind == "upload") throw std::runtime_error("ESMFold2 takes no template; this job has one");
-    declaredBonds = esmfold2DeclaredBonds(request, *jobDoc);
     haveJob = true;
     sequence = request.sequence;
     kinds.clear();
@@ -337,11 +335,8 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     }
   }
   if (haveJob) {
-    const int polymerCount = (int)chainSeqs.size();
-    remapSmilesBondAtoms(request.bonds, polymerCount, smilesRenames);
-    remapSmilesBondAtoms(request.coordinationBonds, polymerCount, smilesRenames);
-    remapSmilesBondAtoms(declaredBonds, polymerCount, smilesRenames);
-    o.bonds = std::move(declaredBonds);
+    resolveBondAtoms(request, (int)chainSeqs.size(), o, smilesRenames);
+    o.bonds = esmfold2DeclaredBonds(request, *jobDoc);
     o.coordinationBonds = request.coordinationBonds;   // (resolved, refused like a bond, read by no feature)
   }
   // featuriseForEsmfold2: AF3's featuriser with no terminal atoms, symmetric bonds and an atomised residue bonded in

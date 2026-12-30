@@ -7,7 +7,7 @@
 //       -fsanitize=address,undefined -pthread -I featurise featurise/job_parsebond_case_test.cpp -lz -ldl
 //       -o /tmp/opencode/job_parsebond_case_test && /tmp/opencode/job_parsebond_case_test
 
-#include "job.h"
+#include "featurise.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -57,14 +57,45 @@ int main() {
             {"protein": {"id": "A", "sequence": "ACDE"}},
             {"ligand": {"id": "B", "ccdCodes": ["LIG"]}}
           ],
-          "bondedAtomPairs": [[["A", 2, "SG"], ["B", 1, "Cl1"]]]
+          "bondedAtomPairs": [[["A", 2, "sg"], ["B", 1, "Cl1"]]]
         })");
     const lf::Job job = lf::jobFromJson(doc);
-    const lf::Expanded exp = lf::expandEntities(job.entities);
+    lf::Expanded exp = lf::expandEntities(job.entities);
     require(exp.bonds.size() == 1, "one expanded bond");
-    require(exp.bonds[0].from.hasAtom && exp.bonds[0].from.atom == "SG", "expanded from atom SG");
+    require(exp.bonds[0].from.hasAtom && exp.bonds[0].from.atom == "sg", "expanded from atom sg");
     require(exp.bonds[0].to.hasAtom && exp.bonds[0].to.atom == "Cl1",
             "expanded to atom preserves mixed-case Cl1 (not CL1)");
+    lf::FeaturiseOptions o;
+    o.ligands.resize(1);
+    o.ligands[0].atoms = {{"CL1"}, {"Cl1"}};
+    lf::resolveBondAtoms(exp, 1, o, {});
+    require(exp.bonds[0].from.atom == "SG", "legacy lower-case protein atom resolves");
+    require(exp.bonds[0].to.atom == "Cl1", "exact ligand atom wins even with CL1 first");
+  }
+
+  // 4. A nearby part cannot supply the exact match. A modified residue may have both.
+  {
+    lf::Expanded exp;
+    exp.coordinationBonds.push_back({{0, 2, true, "Sg"}, {1, 2, true, "Cl1"}});
+    lf::FeaturiseOptions o;
+    o.modifications.push_back({0, 2, {}});
+    o.modifications.back().component.atoms = {{"SG"}, {"Sg"}};
+    o.ligands.resize(1);
+    o.ligands[0].atoms = {{"Cl1"}, {"CL1"}};
+    o.ligands[0].residues = {{"A", 0, 1}, {"B", 1, 1}};
+    lf::resolveBondAtoms(exp, 1, o, {});
+    require(exp.coordinationBonds[0].from.atom == "Sg", "exact modified atom wins");
+    require(exp.coordinationBonds[0].to.atom == "CL1", "fallback in addressed part only");
+  }
+
+  // 5. Resolve against SMILES source IDs before canonical renaming, exactly once.
+  {
+    lf::Expanded exp;
+    exp.bonds.push_back({{0, 1, true, "Cl1"}, {0, 1, true, "cl1"}});
+    lf::FeaturiseOptions o;
+    o.ligands.resize(1);
+    lf::resolveBondAtoms(exp, 0, o, {{0, {{"Cl1", "CL1"}, {"CL1", "CL2"}}}});
+    require(exp.bonds[0].from.atom == "CL1" && exp.bonds[0].to.atom == "CL2", "SMILES source names");
   }
 
   std::printf("job_parsebond_case_test: ok\n");

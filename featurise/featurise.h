@@ -181,6 +181,50 @@ struct FeaturiseOptions {
   bool protenixChiralKeys = false;                // guidance only, one key per sorted neighbour triple
 };
 
+// Resolve once, before leaving-atom selection and export. A job names the original
+// SMILES atoms, and the same spelling can name different atoms in adjacent parts.
+inline void resolveBondAtoms(Expanded& request, int polymerChains, const FeaturiseOptions& o,
+                             const std::map<int, std::map<std::string, std::string>>& renames) {
+  auto resolve = [&](BondEnd& e) {
+    if (!e.hasAtom || e.atom.empty() || e.asym < 0 || e.residue < 1) return;
+    const std::string folded = upper(e.atom);
+    if (folded == e.atom) return;
+    const Component* component = nullptr;
+    if (e.asym < polymerChains) {
+      for (const auto& m : o.modifications)
+        if (m.chain == e.asym && m.position == e.residue) component = &m.component;
+      if (!component) { e.atom = folded; return; }  // Standard residues use uppercase names.
+    } else {
+      const int li = e.asym - polymerChains;
+      if (li >= (int)o.ligands.size()) return;
+      const auto it = renames.find(li);
+      if (it != renames.end()) {
+        if (it->second.count(e.atom)) return;
+        if (it->second.count(folded)) { e.atom = folded; return; }
+      }
+      component = &o.ligands[li];
+    }
+    int from = 0, count = (int)component->atoms.size();
+    if (component->residues.size() > 1) {
+      if (e.residue > (int)component->residues.size()) return;
+      const auto& part = component->residues[e.residue - 1];
+      from = part.from;
+      count = part.count;
+    }
+    bool fallback = false;
+    for (int k = 0; k < count; ++k) {
+      const auto& name = component->atoms[from + k].name;
+      if (name == e.atom) return;
+      if (name == folded) fallback = true;
+    }
+    if (fallback) e.atom = folded;
+  };
+  for (auto* bonds : {&request.bonds, &request.coordinationBonds}) {
+    for (auto& b : *bonds) { resolve(b.from); resolve(b.to); }
+    remapSmilesBondAtoms(*bonds, polymerChains, renames);
+  }
+}
+
 struct Batch {
   std::string sequence;
   std::vector<std::string> chains, chainKinds;

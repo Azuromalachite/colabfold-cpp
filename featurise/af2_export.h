@@ -3600,7 +3600,7 @@ inline void checkAf2Bonds(const Expanded& request, const Json& job) {
     auto from = bond.from, to = bond.to;
     if (from.residue > to.residue) std::swap(from, to);
     if (from.asym != to.asym || to.residue != from.residue + 1
-        || !from.hasAtom || !to.hasAtom || from.atom != "C" || to.atom != "N")
+        || !from.hasAtom || !to.hasAtom || upper(from.atom) != "C" || upper(to.atom) != "N")
       throw std::runtime_error("AlphaFold 2 supports only adjacent peptide bonds in structural topology");
     auto numbers = model.find(from.asym + 1);
     if (numbers != model.end() && numbers->second.at(to.residue - 1) != numbers->second.at(from.residue - 1) + 1)

@@ -3588,11 +3588,6 @@ inline Af3Export exportAf3(const Args& args) {
     }
     o.modifications.reserve(request.modifications.size());
     for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
-    const int polymerCount = (int)allChains.size();
-    remapSmilesBondAtoms(request.bonds, polymerCount, smilesRenames);
-    remapSmilesBondAtoms(request.coordinationBonds, polymerCount, smilesRenames);
-    o.bonds = request.bonds;
-    o.coordinationBonds = request.coordinationBonds;
   }
   for (auto& code : ligandCodes) o.ligands.push_back(components.get(code));
   if (!ligandSmiles.empty()) {
@@ -3661,6 +3656,11 @@ inline Af3Export exportAf3(const Args& args) {
     if (const auto problem = modificationProblem({m.code, m.position}, allChains[m.chain], modifyUserCodes, kind))
       throw std::runtime_error("--modify=" + spec + ": " + *problem);
     o.modifications.push_back({m.chain, (int)m.position, component});
+  }
+  if (haveJob) {
+    resolveBondAtoms(request, (int)allChains.size(), o, smilesRenames);
+    o.bonds = request.bonds;
+    o.coordinationBonds = request.coordinationBonds;
   }
   // (UNK on an X, as a job made from an mmCIF may list it, modifies nothing: the labs' code reads it as the plain X)
   const auto& typed = allChains;
