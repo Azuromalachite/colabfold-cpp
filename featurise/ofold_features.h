@@ -35,6 +35,7 @@
 #include <charconv>
 #include <cstring>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -869,7 +870,7 @@ inline A3m readA3m(const std::string& text) {
         const unsigned char c = (unsigned char)data[i];
         if (c == '.') continue;
         if (c >= 128) throw std::runtime_error("OFold: an A3M row holds a character outside ASCII");
-        if (c <= 'Z') { kp[m] = (char)c; dp[m] = pending; ++m; pending = 0; }
+        if (!(c >= 'a' && c <= 'z')) { kp[m] = (char)c; dp[m] = pending; ++m; pending = 0; }
         else { ++pending; hadInsertion = true; }
       }
       kept.resize(m);
@@ -1059,7 +1060,7 @@ inline FlatA3m readA3mFlat(const std::string& text) {
         const unsigned char c = (unsigned char)data[i];
         if (c == '.') continue;
         if (c >= 128) throw std::runtime_error("OFold: an A3M row holds a character outside ASCII");
-        if (c <= 'Z') {
+        if (!(c >= 'a' && c <= 'z')) {
           kp[m] = (char)c;
           if (pending == 0) {
             dp[m] = 0;
@@ -1642,12 +1643,22 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
     F.entityIndex[t] = chainEntity[tokenChain[t]];
     F.symmetryIndex[t] = chainCopy[tokenChain[t]];
   }
+  auto checkedFloat = [](double v, const char* what) -> float {
+    if (!std::isfinite(v) || std::fabs(v) > (double)std::numeric_limits<float>::max())
+      throw std::runtime_error(std::string("OFold: ") + what + " out of float32 range");
+    return (float)v;
+  };
   F.atomToToken = atomToken;
   F.referencePositions.resize((size_t)A * 3);
-  for (int a = 0; a < A; ++a) for (int x = 0; x < 3; ++x) F.referencePositions[(size_t)a * 3 + x] = (float)pos[a][x];
-  F.referenceSpaceId = atomComp;
+  for (int a = 0; a < A; ++a)
+    for (int x = 0; x < 3; ++x) F.referencePositions[(size_t)a * 3 + x] = checkedFloat(pos[a][x], "reference position");
+  std::vector<int> spaceMap(spaces, -1);
+  int nextSpace = 0;
+  for (int s = 0; s < spaces; ++s) if (counts[s] > 0) spaceMap[s] = nextSpace++;
+  F.referenceSpaceId.resize(A);
+  for (int a = 0; a < A; ++a) F.referenceSpaceId[a] = spaceMap[atomComp[a]];
   F.referenceCharges.resize(A);
-  for (int a = 0; a < A; ++a) F.referenceCharges[a] = (float)atomCharge[a];
+  for (int a = 0; a < A; ++a) F.referenceCharges[a] = checkedFloat(atomCharge[a], "reference charge");
   F.atomIsPolymer.resize(A);
   for (int a = 0; a < A; ++a) F.atomIsPolymer[a] = isPolymerKind(chains[F.atomChain[a]]->kind) ? 1 : 0;
   F.tokenChain = tokenChain;
@@ -1699,7 +1710,7 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
             const auto* p = atomPtrs[i];
             const size_t at = (((size_t)slot * T + t) * 4 + i);
             if (p) {   // (AlphaFold 3's Structure holds coordinates as float32)
-              for (int x = 0; x < 3; ++x) tpos[at * 3 + x] = (double)(float)(*p)[x];
+              for (int x = 0; x < 3; ++x) tpos[at * 3 + x] = (double)checkedFloat((*p)[x], "template coordinate");
               present[at] = 1.0;
             } else {
               for (int x = 0; x < 3; ++x) tpos[at * 3 + x] = 0.0;
@@ -1843,19 +1854,22 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
           const double dx = pbi0 - at.pb0;
           const double dy = pbi1 - at.pb1;
           const double dz = pbi2 - at.pb2;
-          const float d2f = (float)(dx * dx + dy * dy + dz * dz);
-          if (d2f > lower[0] && d2f < upper[38]) {
-            if (d2f > lower[38]) {
-              distRow[j * 39 + 38] = (float)pb2;
-            } else {
-              int lo = 0, hi = 38;
-              int mid = 19; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-              mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-              mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-              mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-              mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-              if (d2f >= lower[lo + 1]) ++lo;
-              if (d2f > lower[lo] && d2f < upper[lo]) distRow[j * 39 + lo] = (float)pb2;
+          const double d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 > (double)lower[0] && d2 < (double)upper[38]) {
+            const float d2f = (float)d2;
+            if (d2f > lower[0] && d2f < upper[38]) {
+              if (d2f > lower[38]) {
+                distRow[j * 39 + 38] = (float)pb2;
+              } else {
+                int lo = 0, hi = 38;
+                int mid = 19; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+                mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+                mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+                mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+                mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+                if (d2f >= lower[lo + 1]) ++lo;
+                if (d2f > lower[lo] && d2f < upper[lo]) distRow[j * 39 + lo] = (float)pb2;
+              }
             }
           }
         }
