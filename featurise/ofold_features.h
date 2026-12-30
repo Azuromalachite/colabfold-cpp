@@ -401,7 +401,7 @@ inline Input inputFromJob(const std::string& text) {
             throw std::runtime_error("OFold: two modifications on residue " + jsNumber(p) + " of chain " + ids[0]);
           if (const auto problem = modificationProblem({c, p}, sequence, userCodes, kind))
             throw std::runtime_error("OFold: " + *problem);
-          proto.codes[(size_t)p - 1] = c;
+          proto.codes[(size_t)p - 1] = upper(trimWs(c));
         }
       }
       if (const Json* u = body.get("unpairedMsa"); !Json::absent(u)) {
@@ -517,11 +517,11 @@ struct CcdSource {
           code = trimWs(block.substr(p + 5, end - (p + 5)));
         }
       }
-      if (!code.empty()) user[code] = block;
+      if (!code.empty()) user[upper(trimWs(code))] = block;
     }
   }
   std::string text(const std::string& code) const {
-    auto it = user.find(code);
+    auto it = user.find(upper(trimWs(code)));
     if (it != user.end()) return it->second;
     return file.empty() ? ccdText(code) : ccdFileText(file, code);
   }
