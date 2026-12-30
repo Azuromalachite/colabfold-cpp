@@ -325,9 +325,10 @@ inline Input inputFromJob(const std::string& text) {
   if (const Json* seeds = job->get("modelSeeds"); !Json::absent(seeds)) {
     const Json* first = seeds->isArray() ? (seeds->a.empty() ? nullptr : &seeds->a[0]) : seeds;
     if (first) {
-      if (!first->isNumber() || !jsIsInteger(first->n) || first->n < 0)
-        throw std::runtime_error("OFold: modelSeeds must be whole numbers from 0");
-      in.hasSeed = true; in.seed = first->n;
+      // (a seed may be written as text, "42", as FoldBench's jobs do and every other family reads)
+      const double s = first->isNumber() ? first->n : first->isString() && !trimWs(first->s).empty() ? jsToNumber(first) : -1;
+      if (!jsIsInteger(s) || s < 0) throw std::runtime_error("OFold: modelSeeds must be whole numbers from 0");
+      in.hasSeed = true; in.seed = s;
     }
   }
   auto str = [](const Json* v) { return v && v->isString() ? v->s : std::string(); };

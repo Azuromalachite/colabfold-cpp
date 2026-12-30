@@ -162,6 +162,17 @@ int main(int argc, char** argv) {
       (void)lf::ofold::inputFromJob(
           R"({"dialect":"alphafold3","version":2,"modelSeeds":["bad"],"sequences":[{"protein":{"id":"A","sequence":"GGG"}}]})");
     }, "model_seed_nan");
+    for (const char* seed : {R"("")", R"(" ")", "null", "true", "[]", R"("1.5")", R"("-1")"})
+      expectThrow([&] {
+        (void)lf::ofold::inputFromJob(std::string(R"({"dialect":"alphafold3","version":2,"modelSeeds":[)") + seed +
+                                      R"(],"sequences":[{"protein":{"id":"A","sequence":"GGG"}}]})");
+      }, "model_seed_not_a_number");
+    // FoldBench's jobs write their seeds as text, and every family reads the first of them.
+    for (const char* seeds : {R"(["42","66"])", R"([42,66])", R"("42")", "42"}) {
+      const auto in = lf::ofold::inputFromJob(std::string(R"({"dialect":"alphafold3","version":2,"modelSeeds":)") + seeds +
+                                              R"(,"sequences":[{"protein":{"id":"A","sequence":"GGG"}}]})");
+      assert(in.hasSeed && in.seed == 42.0);
+    }
     expectThrow([&] {
       (void)lf::ofold::inputFromJob(
           R"({"dialect":"alphafold3","version":2,"sequences":[{"protein":{"id":"A","sequence":"GGG","unpairedMsa":123}}]})");
