@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "json.h"
@@ -879,10 +880,20 @@ inline Merged mergeByChain(const std::vector<std::string>& chainA3ms, const std:
     bool fastOk = true;
     for (uint8_t f : uOk) if (!f) { fastOk = false; break; }
     std::vector<detail::RawA3m> pRaw;
+    std::vector<std::string> ownedPaired;
     if (fastOk && m.hasPaired) {
+      constexpr bool pairedByRef = std::is_lvalue_reference_v<decltype(pairedAt(size_t{}))>;
       pRaw.resize(nChains);
+      if constexpr (!pairedByRef) ownedPaired.reserve(nChains);
       for (size_t c = 0; c < nChains; ++c) {
-        const auto& full = pairedAt(c);
+        const std::string& full = [&]() -> const std::string& {
+          if constexpr (pairedByRef) {
+            return pairedAt(c);
+          } else {
+            ownedPaired.emplace_back(pairedAt(c));
+            return ownedPaired.back();
+          }
+        }();
         if (full.empty() || !detail::tryParseA3mRaw(full, false, pRaw[c], 8)) { fastOk = false; break; }
       }
     }
