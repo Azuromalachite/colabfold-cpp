@@ -849,6 +849,10 @@ inline std::vector<RefoldAtom> readRefold(const std::string& path) {
   const auto& y = column("Cartn_y");
   const auto& z = column("Cartn_z");
   const auto& b = column("B_iso_or_equiv");
+  const size_t nrows = chain.size();
+  for (const auto* col : {&comp, &atom, &seq, &auth, &x, &y, &z, &b}) {
+    if (col->size() != nrows) refuse(path + ": ragged _atom_site columns");
+  }
   std::vector<RefoldAtom> out;
   for (size_t r = 0; r < chain.size(); ++r) {
     const std::string& n = seq[r] == "." || seq[r] == "?" ? auth[r] : seq[r];
@@ -888,7 +892,12 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
     const lf::Json full = lf::parseJson(confText);
     auto strings = [&](const lf::Json* j) {
       std::vector<std::string> v;
-      if (j && j->isArray()) for (const auto& e : j->a) v.push_back(named.count(e.s) ? named.at(e.s) : e.s);
+      if (j && j->isArray()) {
+        for (const auto& e : j->a) {
+          if (!e.isString()) refuse(confidencesPath + ": non-string entry in chain id list");
+          v.push_back(named.count(e.s) ? named.at(e.s) : e.s);
+        }
+      }
       return v;
     };
     const std::vector<double> atomPlddt = numbers(full.get("atom_plddts"));
@@ -902,7 +911,10 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
     for (const auto& row : paeJ->a) {
       if (!row.isArray() || row.a.size() != tokenChain.size())
         refuse(confidencesPath + ": the pae is not tokens x tokens");
-      for (const auto& v : row.a) pae32.push_back((float)v.n);
+      for (const auto& v : row.a) {
+        if (!v.isNumber()) refuse(confidencesPath + ": non-numeric entry in pae");
+        pae32.push_back((float)v.n);
+      }
     }
   }
   if (atomChain.size() != plddt32.size())
@@ -947,6 +959,8 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
   for (const char* key : {"ptm", "iptm", "ranking_score", "fraction_disordered", "has_clash"}) {
     const lf::Json* v = summary.get(key);
     if (lf::Json::absent(v)) continue;
+    if (v->kind != lf::Json::Bool && !v->isNumber())
+      refuse(summaryPath + ": non-numeric summary field " + key);
     s.scalars.push_back({key, v->kind == lf::Json::Bool ? (v->b ? 1.0 : 0.0) : v->n});
   }
   auto matrix = [&](const char* key) {
@@ -985,9 +999,16 @@ inline Values extractConfidenceMetrics(const Summary& s, const std::map<std::str
            {"fraction_disordered", "fraction_disordered", 1.0}, {"has_clash", "has_clash", 1.0}}) {
     if (const auto v = scalar(src)) m.push_back({dst, *v * scale});
   }
+  auto requireSquare = [&](const std::vector<std::vector<double>>& mat, const char* what) {
+    if (mat.size() < nc) refuse(std::string("extractConfidenceMetrics: ") + what + " has fewer rows than chains");
+    for (size_t r = 0; r < nc; ++r) {
+      if (mat[r].size() < nc) refuse(std::string("extractConfidenceMetrics: ") + what + " row has fewer columns than chains");
+    }
+  };
   for (const auto& [mat, prefix, scale] : std::vector<std::tuple<const std::vector<std::vector<double>>*, const char*, double>>{
            {&s.pairPaeMin, "min_ipae", 1.0}, {&s.pairIptm, "iptm", 100.0}}) {
     if (mat->empty()) continue;
+    requireSquare(*mat, prefix);
     for (size_t i = 0; i < nc; ++i) for (size_t j = i + 1; j < nc; ++j) {
       if (inOrder[i].empty() || inOrder[j].empty()) continue;
       std::vector<double> vals;
@@ -1001,11 +1022,14 @@ inline Values extractConfidenceMetrics(const Summary& s, const std::map<std::str
   const auto at = std::find(inOrder.begin(), inOrder.end(), coi);
   if (coi.empty() || at == inOrder.end()) return m;
   const size_t c = (size_t)(at - inOrder.begin());
+  if (s.chainPlddt.size() < nc || s.chainPae.size() < nc)
+    refuse("extractConfidenceMetrics: chainPlddt/chainPae shorter than chains");
   m.push_back({"plddt_coi", s.chainPlddt[c] * 100.0});
   if (c < s.chainPtm.size() && !std::isnan(s.chainPtm[c])) m.push_back({"ptm_coi", s.chainPtm[c] * 100.0});
   m.push_back({"pae_coi", s.chainPae[c]});
   // `_coi_interface_vals`: forward and reverse averaged, either where the other is absent.
-  auto interface = [&](const std::vector<std::vector<double>>& mat) {
+  auto interface = [&](const std::vector<std::vector<double>>& mat, const char* what) {
+    requireSquare(mat, what);
     std::vector<double> out;
     for (size_t j = 0; j < nc; ++j) {
       if (j == c) continue;
@@ -1020,7 +1044,7 @@ inline Values extractConfidenceMetrics(const Summary& s, const std::map<std::str
       {&s.pairPae, "ipae_coi", false, 1.0}, {&s.pairPaeMin, "min_ipae_coi", true, 1.0}, {&s.pairIptm, "iptm_coi", false, 100.0}};
   for (const auto& [mat, name, minimum, scale] : reductions) {
     if (mat->empty()) continue;
-    const std::vector<double> vals = interface(*mat);
+    const std::vector<double> vals = interface(*mat, name);
     if (vals.empty()) continue;
     double r = 0;
     if (minimum) r = *std::min_element(vals.begin(), vals.end());
@@ -1183,6 +1207,13 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
   const size_t m = idx.size();
   const detail::TmBins bins(m);
   if (m == 0) return 0.0;
+  constexpr size_t kMaxN2 = std::numeric_limits<size_t>::max() / 64;
+  if (n == 0 || n > kMaxN2 || n > kMaxN2 / n || logits.size() < n * n * 64)
+    refuse("predictedTmScore: logits buffer smaller than n x n x 64");
+  if (asym && asym->size() != m) refuse("predictedTmScore: asym size differs from idx size");
+  for (size_t k = 0; k < m; ++k) {
+    if (idx[k] < 0 || (size_t)idx[k] >= n) refuse("predictedTmScore: residue index out of range");
+  }
   std::unordered_map<int, size_t> freq;
   if (asym) for (size_t c = 0; c < m; ++c) ++freq[(*asym)[c]];
   std::vector<double> weighted(m);
@@ -1279,10 +1310,18 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
       refuse(base + "_model_raw_confidences.json: missing or invalid plddt/pae/ptm fields");
     plddt.clear(); pae.clear();
     plddt.reserve(plddtJ->a.size()); pae.reserve(paeJ->a.size());
-    for (const auto& v : plddtJ->a) plddt.push_back((float)v.n);
-    for (const auto& v : paeJ->a) pae.push_back((float)v.n);
+    for (const auto& v : plddtJ->a) {
+      if (!v.isNumber()) refuse(base + "_model_raw_confidences.json: non-numeric entry in plddt");
+      plddt.push_back((float)v.n);
+    }
+    for (const auto& v : paeJ->a) {
+      if (!v.isNumber()) refuse(base + "_model_raw_confidences.json: non-numeric entry in pae");
+      pae.push_back((float)v.n);
+    }
     ptm = ptmJ->n;
     const lf::Json* iptmJ = raw.get("iptm");
+    if (!lf::Json::absent(iptmJ) && !iptmJ->isNumber())
+      refuse(base + "_model_raw_confidences.json: non-numeric iptm");
     iptm = lf::Json::absent(iptmJ) ? 0.0 : iptmJ->n;   // `prediction_result.get("iptm", 0.0)`
   }
   const size_t n = plddt.size();
