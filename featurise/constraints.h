@@ -146,24 +146,38 @@ struct ConstraintTokens {
   std::vector<std::vector<int>> atomSlots;        // each token's real atoms, as dense slots (boltz2ForcePairs)
 };
 template <class Batch> inline ConstraintTokens constraintTokens(const Batch& batch, bool everyAtom = false) {
+  if (batch.tokens < 0 || batch.dense < 0)
+    throw std::runtime_error("constraintTokens: negative token or dense slot count");
   ConstraintTokens t;
   t.tokens = batch.tokens; t.polymerChains = (int)batch.chains.size();
   t.chains = batch.chains; t.chainKinds = batch.chainKinds; t.residue = batch.residueIndex;
-  t.asym.assign(t.tokens, -1);
-  if (everyAtom) t.atomSlots.assign(t.tokens, {});       // (for a forced contact alone)
+  const size_t nTok = (size_t)t.tokens;
+  const size_t uDense = (size_t)batch.dense;
+  if (batch.asymId.size() < nTok || batch.residueIndex.size() < nTok)
+    throw std::runtime_error("constraintTokens: token metadata shorter than tokens");
+  if (nTok > 0 && uDense > 0 && nTok > batch.refMask.size() / uDense)
+    throw std::runtime_error("constraintTokens: refMask shorter than tokens * dense");
+  if (everyAtom && nTok > 0 && uDense > 0 && nTok > (size_t)INT_MAX / uDense)
+    throw std::runtime_error("constraintTokens: dense atom slot index overflow");
+  t.asym.assign(nTok, -1);
+  if (everyAtom) t.atomSlots.assign(nTok, {});       // (for a forced contact alone)
   for (int i = 0; i < t.tokens; ++i) {
+    const size_t base = (size_t)i * uDense;
     for (int slot = 0; slot < batch.dense; ++slot) {
-      if (batch.refMask[(size_t)i * batch.dense + slot] == 0) continue;
+      if (batch.refMask[base + (size_t)slot] == 0) continue;
       if (t.asym[i] < 0) t.asym[i] = batch.asymId[i] - 1;
       if (!everyAtom) break;
       // (every real atom, as genuine Boltz-2's constraint features take a token's atom_idx .. atom_idx + atom_num)
-      t.atomSlots[i].push_back(i * batch.dense + slot);
+      t.atomSlots[i].push_back((int)(base + (size_t)slot));
     }
   }
   // Decoding the four model characters can collapse distinct CCD atom IDs.
-  t.ligandAtom.resize(t.tokens);
-  for (const auto& span : batch.ligandSpans)
+  t.ligandAtom.resize(nTok);
+  for (const auto& span : batch.ligandSpans) {
+    if (span.from < 0 || (size_t)span.from > nTok || span.atomNames.size() > nTok - (size_t)span.from)
+      throw std::runtime_error("constraintTokens: ligandSpan atomNames exceed token range");
     std::copy(span.atomNames.begin(), span.atomNames.end(), t.ligandAtom.begin() + span.from);
+  }
   return t;
 }
 inline std::string describeEnd(const ResolvedEnd& e) {
@@ -194,6 +208,8 @@ inline std::vector<int> binderTokens(const ConstraintTokens& t, int binder, cons
 inline void boltz2ConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
                                      std::vector<int>& classes, std::vector<float>& threshold) {
   int n = t.tokens;
+  if (n < 0 || (n > 0 && (size_t)n > std::vector<int>().max_size() / (size_t)n))
+    throw std::runtime_error("boltz2ConstraintFeatures: invalid token count");
   classes.assign((size_t)n * n, CC_UNSELECTED);
   threshold.assign((size_t)n * n, 0.f);
   auto set = [&](int i, int j, int c, double d) {
@@ -261,6 +277,8 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
   for (size_t k = 0; k < cs.size(); ++k) {
     if (!cs[k].force) continue;
     const std::string where = "constraints[" + std::to_string(k) + "]";
+    if (t.tokens < 0 || t.atomSlots.size() < (size_t)t.tokens)
+      throw std::runtime_error(where + ": forced constraints require constraintTokens(batch, everyAtom=true)");
     if (!constraintDistanceOk(cs[k].maxDistance))
       throw std::runtime_error(where + ": maxDistance must be a finite positive number of Angstrom a float32 holds");
     if (cs[k].kind == Constraint::Pocket) {
@@ -300,6 +318,8 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
 inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
                                     std::vector<float>& contact, std::vector<float>& pocket) {
   int n = t.tokens;
+  if (n < 0 || (n > 0 && (size_t)n > std::vector<float>().max_size() / (size_t)n))
+    throw std::runtime_error("chai1ConstraintFeatures: invalid token count");
   static const std::string letters = "ARNDCQEGHILKMFPSTWYVX";
   auto residue = [&](const ResolvedEnd& end, const std::string& where) {
     if (end.hasAtom && !end.atom.empty())
