@@ -146,8 +146,54 @@ inline bool excludedMetal(int z) {
   return z >= 0 && z < 104 && m[z] != 0;
 }
 
+inline int ctz64(uint64_t x) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_ctzll(x);
+#else
+  int n = 0;
+  while ((x & 1ULL) == 0ULL) { x >>= 1; ++n; }
+  return n;
+#endif
+}
+
+// Flat zero-heap (for n,m <= 128) undirected adjacency over Graph.
+struct RawAdj {
+  int n = 0;
+  int headBuf[128], degBuf[128];
+  int nextBuf[256], toBuf[256], bondBuf[256];
+  std::vector<int> headVec, degVec, nextVec, toVec, bondVec;
+  int* head = headBuf;
+  int* deg = degBuf;
+  int* next = nextBuf;
+  int* to = toBuf;
+  int* bond = bondBuf;
+
+  RawAdj(const RawAdj&) = delete;
+  RawAdj& operator=(const RawAdj&) = delete;
+  explicit RawAdj(const Graph& g) : n((int)g.atoms.size()) {
+    const int e2 = (int)g.bonds.size() * 2;
+    if (n > 128) { headVec.resize((size_t)n); degVec.resize((size_t)n); head = headVec.data(); deg = degVec.data(); }
+    if (e2 > 256) {
+      nextVec.resize((size_t)e2); toVec.resize((size_t)e2); bondVec.resize((size_t)e2);
+      next = nextVec.data(); to = toVec.data(); bond = bondVec.data();
+    }
+    std::fill_n(head, n, -1);
+    std::fill_n(deg, n, 0);
+    int pos = 0;
+    for (int k = 0; k < (int)g.bonds.size(); ++k) {
+      const Bond& b = g.bonds[k];
+      to[pos] = b.to; bond[pos] = k; next[pos] = head[b.from]; head[b.from] = pos++; ++deg[b.from];
+      to[pos] = b.from; bond[pos] = k; next[pos] = head[b.to]; head[b.to] = pos++; ++deg[b.to];
+    }
+  }
+};
+
 // ---------------------------------------------------------------- the molecule, as a Graph RDKit's view is read from
 inline int hsOf(const Atom& a) { return a.hasHydrogens ? a.hydrogens : 0; }
+inline void fillBondOrderSums(const Graph& g, double* sums) {
+  std::fill_n(sums, g.atoms.size(), 0.0);
+  for (const auto& b : g.bonds) { sums[b.from] += b.order; sums[b.to] += b.order; }
+}
 inline std::vector<double> bondOrderSums(const Graph& g) {
   std::vector<double> sums(g.atoms.size(), 0.0);
   for (const auto& b : g.bonds) { sums[b.from] += b.order; sums[b.to] += b.order; }
@@ -160,8 +206,13 @@ inline int kekuleValence(const Graph& g, int i) {
 }
 // SanitizeMol's strict valence check (Atom.cpp calculateExplicitValence), over the Kekule orders
 inline void checkValences(const Graph& g) {
-  const std::vector<double> sums = bondOrderSums(g);
-  for (int i = 0; i < (int)g.atoms.size(); ++i) {
+  const int n = (int)g.atoms.size();
+  double sumsBuf[128];
+  std::vector<double> sumsVec;
+  double* sums = sumsBuf;
+  if (n > 128) { sumsVec.resize((size_t)n); sums = sumsVec.data(); }
+  fillBondOrderSums(g, sums);
+  for (int i = 0; i < n; ++i) {
     const Atom& a = g.atoms[i];
     double accum = (a.bracket ? hsOf(a) : 0) + sums[i];
     const auto& ovalens = valenceList(a.element);
@@ -578,10 +629,26 @@ inline void restoreRdkitTags(Graph& g, const std::vector<int>& before) {
 // uses only raw element, charge, degree, and Kekule bond orders (zero ring/aromaticity perception).
 inline bool mayMatchNormalizer(const Graph& g) {
   const int n = (int)g.atoms.size();
-  std::vector<int> deg(n, 0);
-  std::vector<double> boSum(n, 0.0);
-  std::vector<uint8_t> hasDblO(n, 0);
-  std::vector<uint8_t> hasOH1(n, 0);
+  int degBuf[128];
+  double boBuf[128];
+  uint8_t dblOBuf[128], oh1Buf[128];
+  std::vector<int> degVec;
+  std::vector<double> boVec;
+  std::vector<uint8_t> dblOVec, oh1Vec;
+  int* deg = degBuf;
+  double* boSum = boBuf;
+  uint8_t* hasDblO = dblOBuf;
+  uint8_t* hasOH1 = oh1Buf;
+  if (n > 128) {
+    degVec.resize((size_t)n); boVec.resize((size_t)n);
+    dblOVec.resize((size_t)n); oh1Vec.resize((size_t)n);
+    deg = degVec.data(); boSum = boVec.data();
+    hasDblO = dblOVec.data(); hasOH1 = oh1Vec.data();
+  }
+  std::fill_n(deg, n, 0);
+  std::fill_n(boSum, n, 0.0);
+  std::fill_n(hasDblO, n, (uint8_t)0);
+  std::fill_n(hasOH1, n, (uint8_t)0);
   for (const auto& b : g.bonds) {
     ++deg[b.from]; ++deg[b.to];
     boSum[b.from] += b.order; boSum[b.to] += b.order;
@@ -592,18 +659,10 @@ inline bool mayMatchNormalizer(const Graph& g) {
     if (b.order == 2) {
       if (c.element == 8) ++hasDblO[b.from];
       if (a.element == 8) ++hasDblO[b.to];
-      // Bad amide tautomer 1/2: acyclic C=N with N having 0 or 1 H
-      if (!b.ring) {
-        if ((a.element == 6 && c.element == 7 && (hsOf(c) == 0 || hsOf(c) == 1)) ||
-            (c.element == 6 && a.element == 7 && (hsOf(a) == 0 || hsOf(a) == 1))) {
-          // check lazily below via hasOH1
-        }
-      }
     } else if (b.order == 3) {
       // Diazonium N or Odd azide: N#N
       if (a.element == 7 && c.element == 7) return true;
-    }
-    if (b.order == 1) {
+    } else if (b.order == 1) {
       if (a.element == 6 && c.element == 8 && deg[b.to] == 1 && hsOf(c) == 1) hasOH1[b.from] = 1;
       if (c.element == 6 && a.element == 8 && deg[b.from] == 1 && hsOf(a) == 1) hasOH1[b.to] = 1;
     }
@@ -685,13 +744,270 @@ inline void normalize(Working& w) {
   }
 }
 
+// Iterative O(V+E) bridge finder: inRing[v] is 1 iff atom v lies on at least one cycle.
+// Any atom with inRing[v] == 0 cannot be aromatic in RDKit and has no aromatic incident bonds.
+inline void computeAtomsInRing(const RawAdj& adj, uint8_t* inRing) {
+  const int n = adj.n;
+  std::fill_n(inRing, n, (uint8_t)0);
+  int tinBuf[128], lowBuf[128];
+  std::vector<int> tinVec, lowVec;
+  int* tin = tinBuf;
+  int* low = lowBuf;
+  if (n > 128) { tinVec.resize((size_t)n); lowVec.resize((size_t)n); tin = tinVec.data(); low = lowVec.data(); }
+  std::fill_n(tin, n, 0);
+  std::fill_n(low, n, 0);
+  struct DfsFrame { int u, pEdge, ei; };
+  DfsFrame stkBuf[128];
+  std::vector<DfsFrame> stkVec;
+  DfsFrame* stk = stkBuf;
+  if (n > 128) { stkVec.resize((size_t)n); stk = stkVec.data(); }
+  int top = 0;
+  int timer = 0;
+  for (int start = 0; start < n; ++start) {
+    if (tin[start] || adj.deg[start] < 2) continue;
+    tin[start] = low[start] = ++timer;
+    stk[top++] = {start, -1, adj.head[start]};
+    while (top > 0) {
+      DfsFrame& f = stk[top - 1];
+      if (f.ei < 0) {
+        const int u = f.u, pEdge = f.pEdge;
+        --top;
+        if (top > 0) {
+          const int p = stk[top - 1].u;
+          if (low[u] < low[p]) low[p] = low[u];
+          if (low[u] <= tin[p] && pEdge >= 0) { inRing[u] = 1; inRing[p] = 1; }
+        }
+        continue;
+      }
+      const int ei = f.ei;
+      f.ei = adj.next[ei];
+      if (adj.bond[ei] == f.pEdge) continue;
+      const int v = adj.to[ei];
+      if (!tin[v]) {
+        tin[v] = low[v] = ++timer;
+        stk[top++] = {v, adj.bond[ei], adj.head[v]};
+      } else {
+        if (tin[v] < low[f.u]) low[f.u] = tin[v];
+        inRing[f.u] = 1;
+        inRing[v] = 1;
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------- uncharge_mol (MolStandardize/Charge.cpp Uncharger)
 inline void uncharge(Working& w) {
-  bool anyCharged = false;
-  for (const auto& a : w.g.atoms) if (a.charge != 0) { anyCharged = true; break; }
+  bool anyCharged = false, anyNeg = false;
+  for (const auto& a : w.g.atoms) {
+    if (a.charge != 0) { anyCharged = true; if (a.charge == -1) anyNeg = true; }
+  }
   if (!anyCharged) return;
+  const int n = (int)w.g.atoms.size();
+  // Fast path: when w is not yet fresh, avoid expensive rdkitMolecule() (ring/aromaticity perception)
+  // if no atom whose aromaticity uncharge queries lies on a cycle.
+  if (!w.fresh) {
+    RawAdj rawAdj(w.g);
+    uint8_t inRingBuf[128];
+    std::vector<uint8_t> inRingVec;
+    uint8_t* inRing = inRingBuf;
+    if (n > 128) { inRingVec.resize((size_t)n); inRing = inRingVec.data(); }
+    if (anyNeg) computeAtomsInRing(rawAdj, inRing);
+    else std::fill_n(inRing, n, (uint8_t)0);
+    bool inRingComputed = anyNeg;
+    bool needPerception = false;
+    auto zOf = [&](int i) { return w.g.atoms[i].element; };
+    auto chOf = [&](int i) { return w.g.atoms[i].charge; };
+    auto rawType = [&](int k) {
+      double o = w.g.bonds[k].order;
+      return o == 1 ? SINGLE : o == 2 ? DOUBLE : o == 3 ? TRIPLE : 0;
+    };
+    auto rawSingle = [&](int k) { return rawType(k) == SINGLE; };
+    if (anyNeg) {
+      for (int i = 0; i < n && !needPerception; ++i) {
+        const int c = chOf(i), zi = zOf(i);
+        if (c != -1) continue;
+        if (zi == 7 && w.sanitized && inRing[i]) { needPerception = true; break; }
+        if (zi == 8 || zi == 16) {
+          if (inRing[i]) { needPerception = true; break; }
+          for (int ei = rawAdj.head[i]; ei >= 0; ei = rawAdj.next[ei]) {
+            const int x = rawAdj.to[ei], zx = zOf(x);
+            if (zx == 6 || zx == 16 || zx == 7 || zx == 15 || (zi == 8 && (zx == 17 || zx == 35 || zx == 53))) {
+              if (inRing[x]) { needPerception = true; break; }
+              for (int ej = rawAdj.head[x]; ej >= 0; ej = rawAdj.next[ej]) {
+                const int xt = rawAdj.to[ej];
+                if (xt == i) continue;
+                const int zt = zOf(xt);
+                if ((zt == 8 || zt == 16) && inRing[xt]) { needPerception = true; break; }
+              }
+              if (needPerception) break;
+            }
+          }
+        }
+      }
+    }
+    if (!needPerception) {
+      auto negNbr = [&](int i) {
+        int c = 0;
+        for (int ei = rawAdj.head[i]; ei >= 0; ei = rawAdj.next[ei]) if (chOf(rawAdj.to[ei]) == -1) ++c;
+        return c;
+      };
+      auto posNbr = [&](int i) {
+        for (int ei = rawAdj.head[i]; ei >= 0; ei = rawAdj.next[ei]) {
+          const int fc = chOf(rawAdj.to[ei]);
+          if (fc >= 1 && fc <= 4) return true;
+        }
+        return false;
+      };
+      auto os = [&](int a) { int za = zOf(a); return za == 8 || za == 16; };
+      int pBuf[16], qBuf[16], negBuf[16], acidBuf[16];
+      int nP = 0, nQ = 0, nNeg = 0, nAcid = 0;
+      std::vector<int> pEx, qEx, negEx, acidEx;
+      auto push = [](int v, int* buf, int& cnt, std::vector<int>& ex) {
+        if (cnt < 16) buf[cnt++] = v;
+        else ex.push_back(v);
+      };
+      for (int i = 0; i < n; ++i) {
+        const int c = chOf(i);
+        if (c == 0) continue;
+        const bool positive = c >= 1 && c <= 4;
+        if (positive) {
+          const int nn = negNbr(i);
+          if (hsOf(w.g.atoms[i]) > 0 && (nn == 0 || nn >= 2)) push(i, pBuf, nP, pEx);
+          if (hsOf(w.g.atoms[i]) == 0 && nn == 0) push(i, qBuf, nQ, qEx);
+          continue;
+        }
+        if (c != -1) continue;
+        if (!posNbr(i)) push(i, negBuf, nNeg, negEx);
+        bool isAcid = false;
+        if (os(i)) {
+          for (int ei = rawAdj.head[i]; ei >= 0; ei = rawAdj.next[ei]) {
+            const int x = rawAdj.to[ei], zx = zOf(x), sb = rawAdj.bond[ei];
+            if (rawSingle(sb) && (zx == 6 || zx == 16) && chOf(x) == 0) {
+              for (int ej = rawAdj.head[x]; ej >= 0; ej = rawAdj.next[ej]) {
+                const int xt = rawAdj.to[ej];
+                if (xt != i && rawType(rawAdj.bond[ej]) == DOUBLE && os(xt)) isAcid = true;
+              }
+            }
+            if (rawSingle(sb) && (zx == 7 || zx == 15) && chOf(x) == 1) {
+              bool dbl = false, other = false;
+              for (int ej = rawAdj.head[x]; ej >= 0; ej = rawAdj.next[ej]) {
+                const int xt = rawAdj.to[ej], tb = rawAdj.bond[ej];
+                if (xt == i) continue;
+                if (rawType(tb) == DOUBLE && os(xt)) dbl = true;
+                else if (rawSingle(tb) && os(xt) && chOf(xt) == -1) other = true;
+              }
+              if (dbl && other) isAcid = true;
+            }
+          }
+        }
+        if (zOf(i) == 8) {
+          for (int ei = rawAdj.head[i]; ei >= 0; ei = rawAdj.next[ei]) {
+            const int x = rawAdj.to[ei], zx = zOf(x), sb = rawAdj.bond[ei];
+            if (!rawSingle(sb) || !(zx == 17 || zx == 35 || zx == 53) || chOf(x) < 1 || chOf(x) > 3) continue;
+            for (int ej = rawAdj.head[x]; ej >= 0; ej = rawAdj.next[ej]) {
+              const int xt = rawAdj.to[ej];
+              if (xt != i && rawSingle(rawAdj.bond[ej]) && zOf(xt) == 8 && chOf(xt) == -1) isAcid = true;
+            }
+          }
+        }
+        if (isAcid) push(i, acidBuf, nAcid, acidEx);
+      }
+      auto canRemovePos = [&](int i) {
+        bool carbonOrEarly = zOf(i) == 6 || isEarlyAtom(zOf(i));
+        if (!carbonOrEarly && hsOf(w.g.atoms[i]) == 0) return 0;
+        return carbonOrEarly ? 1 : -1;
+      };
+      auto hDeltaNeg = [&](int i) {
+        bool early = isEarlyAtom(zOf(i));
+        if (early && hsOf(w.g.atoms[i]) == 0) return 0;
+        return early ? -1 : 1;
+      };
+      auto forEach = [](int* buf, int cnt, const std::vector<int>& ex, auto&& fn) {
+        for (int i = 0; i < cnt; ++i) fn(buf[i]);
+        for (int v : ex) fn(v);
+      };
+      int qMatched = 0;
+      forEach(qBuf, nQ, qEx, [&](int i) { qMatched += chOf(i); });
+      forEach(pBuf, nP, pEx, [&](int i) { if (!canRemovePos(i)) qMatched += chOf(i); });
+      const int totalNeg = nNeg + (int)negEx.size();
+      const int totalAcid = nAcid + (int)acidEx.size();
+      const bool needsRank = qMatched > 0 && (totalNeg > 0 || totalAcid > 0);
+      bool multiPosAcidNbr = false;
+      forEach(acidBuf, nAcid, acidEx, [&](int idx) {
+        int pc = 0;
+        for (int ei = rawAdj.head[idx]; ei >= 0; ei = rawAdj.next[ei]) if (chOf(rawAdj.to[ei]) > 0) ++pc;
+        if (pc >= 2) multiPosAcidNbr = true;
+      });
+      if (!needsRank && !multiPosAcidNbr) {
+        uint8_t isAcidBuf[128];
+        int skipBuf[128];
+        std::vector<uint8_t> isAcidVec;
+        std::vector<int> skipVec;
+        uint8_t* isAcidAtom = isAcidBuf;
+        int* skip = skipBuf;
+        if (n > 128) {
+          isAcidVec.resize((size_t)n); skipVec.resize((size_t)n);
+          isAcidAtom = isAcidVec.data(); skip = skipVec.data();
+        }
+        std::fill_n(isAcidAtom, n, (uint8_t)0);
+        std::fill_n(skip, n, 0);
+        forEach(acidBuf, nAcid, acidEx, [&](int i) { isAcidAtom[i] = 1; });
+        int negAtomsBuf[16];
+        int nNegAtoms = 0;
+        std::vector<int> negAtomsEx;
+        forEach(negBuf, nNeg, negEx, [&](int i) { if (!isAcidAtom[i]) push(i, negAtomsBuf, nNegAtoms, negAtomsEx); });
+        forEach(acidBuf, nAcid, acidEx, [&](int idx) {
+          for (int ei = rawAdj.head[idx]; ei >= 0; ei = rawAdj.next[ei]) {
+            const int nbr = rawAdj.to[ei], fc = chOf(nbr);
+            if (fc > 0) {
+              if (skip[nbr] < fc) { skip[nbr] += 1; skip[idx] = 1; }
+              break;
+            }
+          }
+        });
+        forEach(acidBuf, nAcid, acidEx, [&](int i) { if (!skip[i]) push(i, negAtomsBuf, nNegAtoms, negAtomsEx); });
+        auto setHsFast = [&](int i, int h) {
+          if (w.g.atoms[i].chirality && h != hsOf(w.g.atoms[i])) {
+            if (!inRingComputed) { computeAtomsInRing(rawAdj, inRing); inRingComputed = true; }
+            if (zOf(i) == 7 && h == 0 && rawAdj.deg[i] == 3 && !inRing[i]) w.g.atoms[i].chirality = 0;
+            else throw std::runtime_error("standardise: uncharging a stereocentre changes its hydrogens, which this port does not follow");
+          }
+          w.g.atoms[i].hydrogens = h; w.g.atoms[i].hasHydrogens = true; w.g.atoms[i].bracket = true;
+        };
+        bool changed = false;
+        int surplus = (nNegAtoms + (int)negAtomsEx.size()) - qMatched;
+        if (surplus) {
+          forEach(negAtomsBuf, nNegAtoms, negAtomsEx, [&](int i) {
+            if (!surplus) return;
+            int d = hDeltaNeg(i);
+            if (d != 0) {
+              setHsFast(i, hsOf(w.g.atoms[i]) + d);
+              w.g.atoms[i].charge += 1;
+              changed = true;
+              --surplus;
+            }
+          });
+        }
+        int net = 0;
+        for (const auto& a : w.g.atoms) net += a.charge;
+        if (net > 0) {
+          forEach(pBuf, nP, pEx, [&](int i) {
+            while (chOf(i) > 0 && net > 0) {
+              int d = canRemovePos(i);
+              if (!d) break;
+              setHsFast(i, hsOf(w.g.atoms[i]) + d);
+              w.g.atoms[i].charge -= 1;
+              changed = true;
+              --net;
+            }
+          });
+        }
+        if (changed) w.markDirty();
+        return;
+      }
+    }
+  }
   w.ensureFresh();
-  int n = (int)w.g.atoms.size();
   auto negNbr = [&](int i) { int c = 0; for (auto& s : w.nb[i]) if (w.charge(s.atom) == -1) ++c; return c; };
   auto posNbr = [&](int i) { for (auto& s : w.nb[i]) if (w.charge(s.atom) >= 1 && w.charge(s.atom) <= 4) return true; return false; };
   std::vector<int> p, q, neg, acid;
@@ -837,14 +1153,26 @@ inline void uncharge(Working& w) {
 // flatten_tartrate_mol: a free tartaric acid fragment (OC(=O)C(O)C(O)C(=O)O, every degree as written) loses its tags
 inline void flattenTartrate(Working& w) {
   const int n = (int)w.g.atoms.size();
+  if (n < 10) return;
   bool anyChiralC = false;
-  for (const auto& a : w.g.atoms) if (a.element == 6 && a.chirality) { anyChiralC = true; break; }
-  if (!anyChiralC) return;
-  std::vector<int> deg(n, 0);
+  int nO = 0;
+  for (const auto& a : w.g.atoms) {
+    if (a.element == 6 && a.chirality) anyChiralC = true;
+    else if (a.element == 8) ++nO;
+  }
+  if (!anyChiralC || nO < 6) return;
+  int degBuf[128];
+  std::vector<int> degVec;
+  int* deg = degBuf;
+  if (n > 128) { degVec.resize((size_t)n); deg = degVec.data(); }
+  std::fill_n(deg, n, 0);
   for (const auto& b : w.g.bonds) { ++deg[b.from]; ++deg[b.to]; }
+  int deg1O = 0;
+  for (int i = 0; i < n; ++i) if (w.g.atoms[i].element == 8 && deg[i] == 1) ++deg1O;
+  if (deg1O < 6) return;
   bool cand = false;
   for (const auto& b : w.g.bonds) {
-    if (b.order != 1) continue;
+    if (b.order != 1 && !b.aromatic) continue;
     const Atom& a = w.g.atoms[b.from];
     const Atom& c = w.g.atoms[b.to];
     if (a.element == 6 && c.element == 6 && deg[b.from] == 3 && deg[b.to] == 3 && (a.chirality || c.chirality)) {
@@ -853,6 +1181,43 @@ inline void flattenTartrate(Working& w) {
     }
   }
   if (!cand) return;
+  // Exact raw-graph necessary condition before invoking expensive rdkitMolecule() perception.
+  if (!w.fresh) {
+    RawAdj rawAdj(w.g);
+    auto rawSingleOrArom = [&](int k) { return w.g.bonds[k].order == 1 || w.g.bonds[k].aromatic; };
+    auto rawDouble = [&](int k) { return w.g.bonds[k].order == 2; };
+    auto halfRaw = [&](int c, int other) {
+      if (w.g.atoms[c].element != 6 || rawAdj.deg[c] != 3) return false;
+      bool hydroxy = false, carboxyl = false;
+      for (int ei = rawAdj.head[c]; ei >= 0; ei = rawAdj.next[ei]) {
+        const int sa = rawAdj.to[ei], sb = rawAdj.bond[ei];
+        if (sa == other) {
+          if (!rawSingleOrArom(sb)) return false;
+          continue;
+        }
+        if (w.g.atoms[sa].element == 8 && rawAdj.deg[sa] == 1 && rawSingleOrArom(sb)) { hydroxy = true; continue; }
+        if (w.g.atoms[sa].element == 6 && rawAdj.deg[sa] == 3 && rawSingleOrArom(sb)) {
+          int dbl = 0, sgl = 0;
+          for (int ej = rawAdj.head[sa]; ej >= 0; ej = rawAdj.next[ej]) {
+            const int ta = rawAdj.to[ej], tb = rawAdj.bond[ej];
+            if (ta == c) continue;
+            if (w.g.atoms[ta].element == 8 && rawAdj.deg[ta] == 1) {
+              if (rawDouble(tb)) ++dbl;
+              else if (rawSingleOrArom(tb)) ++sgl;
+            }
+          }
+          if (dbl == 1 && sgl == 1) carboxyl = true;
+        }
+      }
+      return hydroxy && carboxyl;
+    };
+    bool matchedRaw = false;
+    for (const auto& b : w.g.bonds) {
+      if (b.order != 1 && !b.aromatic) continue;
+      if (halfRaw(b.from, b.to) && halfRaw(b.to, b.from)) { matchedRaw = true; break; }
+    }
+    if (!matchedRaw) return;
+  }
   w.ensureFresh();
   for (int c3 = 0; c3 < (int)w.g.atoms.size(); ++c3) {
     for (auto& mid : w.nb[c3]) {
@@ -887,106 +1252,152 @@ enum { DIR_NONE = 0, UPRIGHT = 1, DOWNRIGHT = 2 };
 struct Elem { int kind; int obj; int number; };
 constexpr long long MAX_NATOMS = 5000, MAX_BONDTYPE = 32;
 
+struct Poss { long long rank; int o, b; };
+inline void sortPoss(Poss* data, size_t n) {
+  if (n <= 1) return;
+  if (n <= 16) {
+    // Stable insertion sort avoids std::stable_sort scratch allocations for typical atom degrees (<= 6).
+    for (size_t i = 1; i < n; ++i) {
+      Poss key = data[i];
+      size_t j = i;
+      while (j > 0 && key.rank < data[j - 1].rank) { data[j] = data[j - 1]; --j; }
+      data[j] = key;
+    }
+    return;
+  }
+  std::stable_sort(data, data + n, [](const Poss& x, const Poss& y) { return x.rank < y.rank; });
+}
+
 struct Fragment {
   RMolecule m;
   std::vector<int> ranks;
   std::vector<int> type, dir, ringClosureIdx, stereo;   // per bond
-  std::vector<std::vector<int>> stereoAtoms;
+  std::vector<std::array<int, 2>> stereoAtoms;          // inline pair (-1, -1) when absent
   std::vector<int> tag;                                   // per atom
   std::vector<Elem> stack;
-  std::vector<std::vector<int>> ringClosures, travOrder;
+  // Flat order-preserving singly-linked pools (zero per-atom heap allocations).
+  std::vector<int> rcHead, rcTail, rcBond, rcNext;
+  std::vector<int> travHead, travTail, travBond, travNext;
   int other(int b, int a) const { return m.other(b, a); }
   int degree(int a) const { return (int)m.atomBonds[a].size(); }
   bool inRing(int b) const { return m.bondRingCount[b] > 0; }
+  void appendRc(int a, int b) {
+    const int id = (int)rcBond.size();
+    rcBond.push_back(b);
+    rcNext.push_back(-1);
+    if (rcTail[a] < 0) rcHead[a] = id;
+    else rcNext[rcTail[a]] = id;
+    rcTail[a] = id;
+  }
+  void appendTrav(int a, int b) {
+    const int id = (int)travBond.size();
+    travBond.push_back(b);
+    travNext.push_back(-1);
+    if (travTail[a] < 0) travHead[a] = id;
+    else travNext[travTail[a]] = id;
+    travTail[a] = id;
+  }
 
   void findCycles(int startAtom, int startInBond, std::vector<int>& colors) {
-    struct Frame {
-      int atom;
-      std::vector<std::tuple<long long, int, int>> possibles;
-      size_t idx = 0;
-    };
+    struct Frame { int atom; size_t off, len, idx; };
+    const size_t na = m.atoms.size();
+    std::vector<Poss> pool;
+    pool.reserve(m.bonds.size() * 2 + 8);
     std::vector<Frame> frames;
+    frames.reserve(std::min<size_t>(na, 64));
     auto pushAtom = [&](int atom, int inBond) {
       colors[atom] = GREY;
-      std::vector<std::tuple<long long, int, int>> possibles;
-      possibles.reserve(m.atomBonds[atom].size());
+      const size_t off = pool.size();
       for (int b : m.atomBonds[atom]) {
         if (b == inBond) continue;
         int o = other(b, atom);
         long long rank = ranks[o];
         if (colors[o] == GREY) rank = rank - (MAX_BONDTYPE + 1) * MAX_NATOMS * MAX_NATOMS + (MAX_BONDTYPE - type[b]) * MAX_NATOMS;
         else if (inRing(b)) rank += (MAX_BONDTYPE - type[b]) * MAX_NATOMS * MAX_NATOMS;
-        possibles.emplace_back(rank, o, b);
+        pool.push_back({rank, o, b});
       }
-      if (possibles.size() > 1)
-        std::stable_sort(possibles.begin(), possibles.end(), [](auto& x, auto& y) { return std::get<0>(x) < std::get<0>(y); });
-      frames.push_back({atom, std::move(possibles), 0});
+      const size_t len = pool.size() - off;
+      sortPoss(pool.data() + off, len);
+      frames.push_back({atom, off, len, 0});
     };
     pushAtom(startAtom, startInBond);
     while (!frames.empty()) {
       auto& f = frames.back();
-      if (f.idx == f.possibles.size()) {
+      if (f.idx == f.len) {
         colors[f.atom] = BLACK;
+        pool.resize(f.off);
         frames.pop_back();
         continue;
       }
-      auto [rank, o, b] = f.possibles[f.idx++];
-      if (colors[o] == WHITE) pushAtom(o, b);
-      else if (colors[o] == GREY) { ringClosures[o].push_back(b); ringClosures[f.atom].push_back(b); }
+      const Poss p = pool[f.off + f.idx++];
+      if (colors[p.o] == WHITE) pushAtom(p.o, p.b);
+      else if (colors[p.o] == GREY) { appendRc(p.o, p.b); appendRc(f.atom, p.b); }
     }
   }
-  void buildStack(int startAtom, int startInBond, std::vector<int>& colors, std::vector<char>& cyclesAvailable) {
+  void buildStack(int startAtom, int startInBond, std::vector<int>& colors, bool needTrav) {
     struct Frame {
       int atom;
-      std::vector<int> trav;
-      std::vector<std::tuple<long long, int, int>> possibles;
-      size_t k = 0;
-      bool pendingClose = false;
-      int closeK = 0;
+      size_t off, len, k;
+      bool pendingClose;
+      int closeK;
     };
-    std::vector<int> seenStamp(m.atoms.size(), 0);
+    const size_t na = m.atoms.size();
+    std::vector<int> seenStamp(na, 0);
     int stamp = 0;
+    uint64_t availWords[16];
+    std::fill_n(availWords, 16, ~0ULL);
+    std::vector<Poss> pool;
+    pool.reserve(m.bonds.size() * 2 + 8);
     std::vector<Frame> frames;
+    frames.reserve(std::min<size_t>(na, 64));
+    stack.reserve(na * 2 + m.bonds.size() + 8);
+    int closedBuf[16];
+    std::vector<int> closedExtra;
     auto pushAtom = [&](int atom, int inBond) {
       ++stamp;
       seenStamp[atom] = stamp;
       stack.push_back({S_ATOM, atom, -1});
       colors[atom] = GREY;
-      std::vector<int> trav;
-      if (inBond >= 0) trav.push_back(inBond);
-      if (!ringClosures[atom].empty()) {
-        std::vector<int> closed;
-        for (int b : ringClosures[atom]) {
-          trav.push_back(b);
+      if (needTrav && inBond >= 0) appendTrav(atom, inBond);
+      if (rcHead[atom] >= 0) {
+        int nClosed = 0;
+        closedExtra.clear();
+        for (int ni = rcHead[atom]; ni >= 0; ni = rcNext[ni]) {
+          const int b = rcBond[ni];
+          if (needTrav) appendTrav(atom, b);
           seenStamp[other(b, atom)] = stamp;
           if (ringClosureIdx[b] > 0) {
             stack.push_back({S_BOND, b, atom});
             stack.push_back({S_RING, -1, ringClosureIdx[b]});
-            closed.push_back(ringClosureIdx[b] - 1);
+            const int cid = ringClosureIdx[b] - 1;
+            if (nClosed < 16) closedBuf[nClosed++] = cid;
+            else closedExtra.push_back(cid);
           } else {
             int lowest = -1;
-            for (int c = 0; c < (int)cyclesAvailable.size(); ++c) if (cyclesAvailable[c]) { lowest = c; break; }
+            for (int wi = 0; wi < 16; ++wi) {
+              if (availWords[wi]) { lowest = wi * 64 + ctz64(availWords[wi]); break; }
+            }
             if (lowest < 0) throw std::runtime_error("Too many rings open at once. SMILES cannot be generated.");
-            cyclesAvailable[lowest] = 0;
+            availWords[lowest >> 6] &= ~(1ULL << (lowest & 63));
             ringClosureIdx[b] = lowest + 1;
             stack.push_back({S_RING, -1, lowest + 1});
           }
         }
-        for (int c : closed) cyclesAvailable[c] = 1;
+        for (int i = 0; i < nClosed; ++i) availWords[closedBuf[i] >> 6] |= (1ULL << (closedBuf[i] & 63));
+        for (int cid : closedExtra) availWords[cid >> 6] |= (1ULL << (cid & 63));
       }
-      std::vector<std::tuple<long long, int, int>> possibles;
-      possibles.reserve(m.atomBonds[atom].size());
+      const size_t off = pool.size();
       for (int b : m.atomBonds[atom]) {
         if (b == inBond) continue;
         int o = other(b, atom);
         if (colors[o] != WHITE || seenStamp[o] == stamp) continue;
         long long rank = ranks[o];
         if (inRing(b)) rank += (MAX_BONDTYPE - type[b]) * MAX_NATOMS * MAX_NATOMS;
-        possibles.emplace_back(rank, o, b);
+        pool.push_back({rank, o, b});
       }
-      if (possibles.size() > 1)
-        std::stable_sort(possibles.begin(), possibles.end(), [](auto& x, auto& y) { return std::get<0>(x) < std::get<0>(y); });
-      frames.push_back({atom, std::move(trav), std::move(possibles), 0, false, 0});
+      const size_t len = pool.size() - off;
+      sortPoss(pool.data() + off, len);
+      frames.push_back({atom, off, len, 0, false, 0});
     };
     pushAtom(startAtom, startInBond);
     while (!frames.empty()) {
@@ -996,32 +1407,32 @@ struct Fragment {
         f.pendingClose = false;
       }
       bool descended = false;
-      while (f.k < f.possibles.size()) {
-        size_t k = f.k++;
-        auto [rank, o, b] = f.possibles[k];
-        if (colors[o] != WHITE) continue;
-        f.trav.push_back(b);
-        bool branch = k + 1 != f.possibles.size();
+      while (f.k < f.len) {
+        const size_t k = f.k++;
+        const Poss p = pool[f.off + k];
+        if (colors[p.o] != WHITE) continue;
+        if (needTrav) appendTrav(f.atom, p.b);
+        const bool branch = k + 1 != f.len;
         if (branch) {
           stack.push_back({S_OPEN, -1, (int)k});
           f.pendingClose = true;
           f.closeK = (int)k;
         }
-        stack.push_back({S_BOND, b, f.atom});
-        pushAtom(o, b);
+        stack.push_back({S_BOND, p.b, f.atom});
+        pushAtom(p.o, p.b);
         descended = true;
         break;
       }
       if (!descended) {
-        travOrder[f.atom] = std::move(f.trav);
         colors[f.atom] = BLACK;
+        pool.resize(f.off);
         frames.pop_back();
       }
     }
   }
 
   // ---- Canon.cpp's double bond canonicalisation
-  bool canonicalizable(int b) const { return type[b] == DOUBLE && stereo[b] >= STEREOZ && stereo[b] <= STEREOE + 2 && stereoAtoms[b].size() == 2; }
+  bool canonicalizable(int b) const { return type[b] == DOUBLE && stereo[b] >= STEREOZ && stereo[b] <= STEREOE + 2 && stereoAtoms[b][0] >= 0; }
   bool canHaveDirection(int b) const { return type[b] == SINGLE || type[b] == AROMATIC; }
   static int flip(int d) { return d == UPRIGHT ? DOWNRIGHT : d == DOWNRIGHT ? UPRIGHT : d; }
   void setFromNeighbor(int source, bool sourceFlipped, int target, bool targetFlipped) {
@@ -1034,7 +1445,7 @@ struct Fragment {
     if (stereo[dbl] == STEREOE) d = dir[refControlling];
     else if (stereo[dbl] == STEREOZ) d = flip(dir[refControlling]);
     if (d == DIR_NONE) throw std::runtime_error("standardise: stereo not set");
-    auto has = [&](int a) { return std::find(stereoAtoms[dbl].begin(), stereoAtoms[dbl].end(), a) != stereoAtoms[dbl].end(); };
+    auto has = [&](int a) { return stereoAtoms[dbl][0] == a || stereoAtoms[dbl][1] == a; };
     if (degree(refAtom) == 3 && !has(other(refControlling, refAtom))) d = flip(d);
     if (degree(targetAtom) == 3 && !has(other(targetBond, targetAtom))) d = flip(d);
     if (refFlipped != targetFlipped) d = flip(d);
@@ -1164,7 +1575,7 @@ struct Fragment {
         if (e.kind != S_BOND) continue;
         int b = e.obj;
         if (dir[b] != DIR_NONE) dir[b] = DIR_NONE;
-        if (stereo[b] != STEREONONE) { stereo[b] = STEREONONE; stereoAtoms[b].clear(); }
+        if (stereo[b] != STEREONONE) { stereo[b] = STEREONONE; stereoAtoms[b] = {-1, -1}; }
       }
       return false;
     }
@@ -1179,9 +1590,8 @@ struct Fragment {
       if (e.kind != S_BOND) continue;
       int b = e.obj;
       if (dir[b] != DIR_NONE) dir[b] = DIR_NONE;
-      bool unvisited = false;
-      for (int a : stereoAtoms[b]) if (!atomVisit[a]) unvisited = true;
-      if (!canonicalizable(b) || unvisited) { stereo[b] = STEREONONE; stereoAtoms[b].clear(); continue; }
+      bool unvisited = stereoAtoms[b][0] >= 0 && (!atomVisit[stereoAtoms[b][0]] || !atomVisit[stereoAtoms[b][1]]);
+      if (!canonicalizable(b) || unvisited) { stereo[b] = STEREONONE; stereoAtoms[b] = {-1, -1}; continue; }
       auto& cur = nbrs[b];
       for (int end : {m.bonds[b].a, m.bonds[b].b})
         for (int nb : m.atomBonds[end]) {
@@ -1205,7 +1615,7 @@ struct Fragment {
         int cur = connected.front();
         connected.pop_front();
         if (seen[cur] || !bondVisit[cur]) continue;
-        if (!canonicalizable(cur)) { stereo[cur] = STEREONONE; stereoAtoms[cur].clear(); seen[cur] = 1; continue; }
+        if (!canonicalizable(cur)) { stereo[cur] = STEREONONE; stereoAtoms[cur] = {-1, -1}; seen[cur] = 1; continue; }
         canonicalizeDoubleBond(cur, bondVisit, atomVisit, bondDirCounts, atomDirCounts);
         seen[cur] = 1;
         for (int nb : nbrs[cur]) if (!seen[nb]) connected.push_back(nb);
@@ -1272,27 +1682,53 @@ struct Fragment {
   // ---- canonicalizeFragment
   void canonicalize(int start) {
     int na = (int)m.atoms.size(), nb = (int)m.bonds.size();
+    bool hasChiral = false;
+    for (int a = 0; a < na; ++a) if (tag[a] != CHI_UNSPECIFIED) { hasChiral = true; break; }
+    bool anyCanonDbl = false;
+    for (int b = 0; b < nb; ++b) if (canonicalizable(b)) { anyCanonDbl = true; break; }
+    rcHead.assign((size_t)na, -1);
+    rcTail.assign((size_t)na, -1);
+    rcBond.clear(); rcNext.clear();
+    if (hasChiral) {
+      travHead.assign((size_t)na, -1);
+      travTail.assign((size_t)na, -1);
+      travBond.clear(); travNext.clear();
+      travBond.reserve((size_t)nb * 2 + 8);
+      travNext.reserve((size_t)nb * 2 + 8);
+    }
     std::vector<int> colors(na, WHITE);
-    ringClosures.assign(na, {});
-    travOrder.assign(na, {});
-    std::vector<int> tcolors = colors;
+    std::vector<int> tcolors(na, WHITE);
     findCycles(start, -1, tcolors);
-    std::vector<char> cyclesAvailable(1024, 1);
-    buildStack(start, -1, colors, cyclesAvailable);
+    buildStack(start, -1, colors, hasChiral);
     // chiral atoms: the parity of the traversal's neighbour order against the atom's own
-    std::vector<char> swaps(na, 0);
+    std::vector<char> swaps(hasChiral ? (size_t)na : 0, 0);
     int firstAtom = stack.front().obj;
-    for (int a = 0; a < na; ++a) {
-      if (tag[a] == CHI_UNSPECIFIED) continue;
-      std::vector<int> order = travOrder[a];
-      for (int b : m.atomBonds[a]) if (std::find(order.begin(), order.end(), b) == order.end()) order.push_back(b);
-      int n = countSwaps(m.atomBonds[a], order);
-      bool unsaturated = false;
-      for (int b : m.atomBonds[a]) if (m.bonds[b].aromatic || m.bonds[b].type == DOUBLE || m.bonds[b].type == TRIPLE) unsaturated = true;
-      int explicitHs = m.atoms[a].explicitHs;
-      bool fourth = explicitHs == 1 || m.atoms[a].hs == 1;
-      if (degree(a) == 3 && ((a == firstAtom && explicitHs == 1) || (!fourth && ringClosures[a].size() == 1 && !unsaturated))) ++n;
-      swaps[a] = n % 2;
+    if (hasChiral) {
+      std::vector<int> order;
+      for (int a = 0; a < na; ++a) {
+        if (tag[a] == CHI_UNSPECIFIED) continue;
+        order.clear();
+        for (int ni = travHead[a]; ni >= 0; ni = travNext[ni]) order.push_back(travBond[ni]);
+        for (int b : m.atomBonds[a]) if (std::find(order.begin(), order.end(), b) == order.end()) order.push_back(b);
+        int n = countSwaps(m.atomBonds[a], order);
+        bool unsaturated = false;
+        for (int b : m.atomBonds[a]) if (m.bonds[b].aromatic || m.bonds[b].type == DOUBLE || m.bonds[b].type == TRIPLE) unsaturated = true;
+        int explicitHs = m.atoms[a].explicitHs;
+        bool fourth = explicitHs == 1 || m.atoms[a].hs == 1;
+        int rcCount = 0;
+        for (int ni = rcHead[a]; ni >= 0; ni = rcNext[ni]) ++rcCount;
+        if (degree(a) == 3 && ((a == firstAtom && explicitHs == 1) || (!fourth && rcCount == 1 && !unsaturated))) ++n;
+        swaps[a] = n % 2;
+      }
+    }
+    if (!hasChiral && !anyCanonDbl) {
+      for (auto& e : stack) {
+        if (e.kind != S_BOND) continue;
+        int b = e.obj;
+        dir[b] = DIR_NONE;
+        if (stereo[b] != STEREONONE) { stereo[b] = STEREONONE; stereoAtoms[b] = {-1, -1}; }
+      }
+      return;
     }
     std::vector<int> atomVisit(na, 0), bondVisit(nb, 0);
     int pos = 1;
@@ -1301,26 +1737,29 @@ struct Fragment {
       else if (e.kind == S_BOND) { bondVisit[e.obj] = pos; dir[e.obj] = DIR_NONE; }
       ++pos;
     }
-    std::vector<int> bondDirCounts(nb, 0), atomDirCounts(na, 0);
+    std::vector<int> bondDirCounts(anyCanonDbl ? (size_t)nb : 0, 0);
+    std::vector<int> atomDirCounts(anyCanonDbl ? (size_t)na : 0, 0);
     bool hasStereoDbl = canonicalizeDoubleBonds(bondVisit, atomVisit, bondDirCounts, atomDirCounts);
-    std::vector<char> adjusted(na, 0);
-    auto invert = [&](int a) { tag[a] = tag[a] == CHI_CW ? CHI_CCW : tag[a] == CHI_CCW ? CHI_CW : tag[a]; };
-    for (auto& e : stack) {
-      if (e.kind != S_ATOM || tag[e.obj] == CHI_UNSPECIFIED) continue;
-      int a = e.obj;
-      if (!m.ringStereo[a].empty()) {
-        if (!adjusted[a]) { tag[a] = CHI_CCW; adjusted[a] = 1; }
-        for (int v : m.ringStereo[a]) {
-          int nbr = std::abs(v) - 1;
-          if (adjusted[nbr] || atomVisit[nbr] <= atomVisit[a]) continue;
-          tag[nbr] = tag[a];
-          if (v < 0) invert(nbr);
-          if (swaps[a]) { if (!swaps[nbr]) invert(nbr); }
-          else if (swaps[nbr]) invert(nbr);
-          adjusted[nbr] = 1;
+    if (hasChiral) {
+      std::vector<char> adjusted(na, 0);
+      auto invert = [&](int a) { tag[a] = tag[a] == CHI_CW ? CHI_CCW : tag[a] == CHI_CCW ? CHI_CW : tag[a]; };
+      for (auto& e : stack) {
+        if (e.kind != S_ATOM || tag[e.obj] == CHI_UNSPECIFIED) continue;
+        int a = e.obj;
+        if (!m.ringStereo[a].empty()) {
+          if (!adjusted[a]) { tag[a] = CHI_CCW; adjusted[a] = 1; }
+          for (int v : m.ringStereo[a]) {
+            int nbr = std::abs(v) - 1;
+            if (adjusted[nbr] || atomVisit[nbr] <= atomVisit[a]) continue;
+            tag[nbr] = tag[a];
+            if (v < 0) invert(nbr);
+            if (swaps[a]) { if (!swaps[nbr]) invert(nbr); }
+            else if (swaps[nbr]) invert(nbr);
+            adjusted[nbr] = 1;
+          }
+        } else if (swaps[a]) {
+          invert(a);
         }
-      } else if (swaps[a]) {
-        invert(a);
       }
     }
     if (hasStereoDbl) {
@@ -1469,7 +1908,7 @@ inline std::string fragmentSmiles(const Graph& g) {
   f.ranks = rankMolAtoms(v);
   f.m = std::move(v.m);
   int nb = (int)f.m.bonds.size(), na = (int)f.m.atoms.size();
-  f.type.resize(nb); f.dir.assign(nb, DIR_NONE); f.ringClosureIdx.assign(nb, 0); f.stereo.resize(nb); f.stereoAtoms.resize(nb);
+  f.type.resize(nb); f.dir.assign(nb, DIR_NONE); f.ringClosureIdx.assign(nb, 0); f.stereo.resize(nb); f.stereoAtoms.assign(nb, {-1, -1});
   for (int b = 0; b < nb; ++b) {
     const RBond& r = f.m.bonds[b];
     f.type[b] = r.aromatic ? (int)AROMATIC : r.type;
@@ -1481,7 +1920,11 @@ inline std::string fragmentSmiles(const Graph& g) {
   f.totalValence.resize(na);
   f.radical.resize(na);
   f.m.ringStereo.resize(na);
-  const std::vector<double> sums = bondOrderSums(g);
+  double sumsBuf[128];
+  std::vector<double> sumsVec;
+  double* sums = sumsBuf;
+  if (na > 128) { sumsVec.resize((size_t)na); sums = sumsVec.data(); }
+  fillBondOrderSums(g, sums);
   for (int a = 0; a < na; ++a) {
     f.tag[a] = f.m.atoms[a].tag;
     const int kval = (int)std::lround(hsOf(g.atoms[a]) + sums[a]);

@@ -97,6 +97,44 @@ int main() {
 
   check(hStd == 0x205a44ec18b13e54ULL, "standardisedSmiles bit-exact hash mismatch");
 
+  // 2b. Adversarial edge cases exercising RawAdj >128-atom/bond spill, bridge/ring checks,
+  //     aromatic vs acyclic charged groups, tartrate pre-filter, chiral amine uncharge, and errors.
+  {
+    // Acyclic vs aromatic charged groups (uncharge fast-path vs perception fallback)
+    check(lf::chem::standardisedSmiles("c1ccc(C(=O)[O-])cc1") == "O=C(O)c1ccccc1", "benzoate uncharge");
+    check(lf::chem::standardisedSmiles("c1ccc([N+](=O)[O-])cc1") == "O=[N+]([O-])c1ccccc1", "nitrobenzene kept");
+    check(lf::chem::standardisedSmiles("c1ccc(S(=O)(=O)[O-])cc1") == "O=S(=O)(O)c1ccccc1", "benzenesulfonate uncharge");
+    check(lf::chem::standardisedSmiles("c1ccc([O-])cc1") == "Oc1ccccc1", "phenolate fallback");
+    check(lf::chem::standardisedSmiles("c1cc[nH+]cc1") == "c1ccncc1", "pyridinium uncharge");
+    check(lf::chem::standardisedSmiles("CC[N@H+](C)CC") == "CCN(C)CC", "chiral acyclic amine uncharge drops tag");
+    check(lf::chem::standardisedSmiles("[Li]OC") == "C[O-].[Li+]", "Li alkoxide split");
+    check(lf::chem::standardisedSmiles("[K]OCCC") == "CCC[O-].[K+]", "K alkoxide split");
+    // Tartrate vs non-tartrate C>=4 O>=6 chiral C-C acid
+    check(lf::chem::standardisedSmiles("O=C(O)[C@H](O)[C@@H](O)C(=O)O") == "O=C(O)C(O)C(O)C(=O)O", "tartrate flattened");
+    check(lf::chem::standardisedSmiles("O=C(O)[C@H](O)[C@@H](O)[C@H](O)C(=O)O") == "O=C(O)[C@@H](O)[C@H](O)[C@@H](O)C(=O)O", "C5 trihydroxy diacid kept");
+    // Large >128-atom charged chain exercising heap spill paths in RawAdj, computeAtomsInRing, and stack buffers.
+    std::string bigChain = "O=C([O-])";
+    for (int i = 0; i < 140; ++i) bigChain += "C";
+    bigChain += "C(=O)O";
+    std::string bigOut = lf::chem::standardisedSmiles(bigChain);
+    check(bigOut.find("O=C(O)") != std::string::npos && bigOut.find("[O-]") == std::string::npos, "large >128-atom chain uncharged");
+    // Large >128-atom chiral aromatic + charged molecule
+    std::string bigArom = "c1ccc(";
+    for (int i = 0; i < 130; ++i) bigArom += "C";
+    bigArom += "[C@H](O)C(=O)[O-])cc1";
+    std::string bigAromOut = lf::chem::standardisedSmiles(bigArom);
+    check(bigAromOut.find("[O-]") == std::string::npos && bigAromOut.find("@") != std::string::npos, "large chiral arom uncharged");
+    // Empty/invalid inputs must throw cleanly
+    for (const char* bad : {"[C@H](C)(O)N.[Na+]", "[Fe+2]", "invalid_smiles!!"}) {
+      bool threw = false;
+      try { (void)lf::chem::standardisedSmiles(bad); } catch (const std::exception&) { threw = true; }
+      check(threw, "invalid/excluded SMILES must throw");
+    }
+    // Single-atom & disconnected bracketed salt
+    check(lf::chem::standardisedSmiles("[C]") == "[C]", "isolated carbon radical");
+    check(lf::chem::standardisedSmiles("[O-].[Na+]") == "[Na+]", "largest fragment chooser picks Na+");
+  }
+
   // 3. Performance smoke check (100 iterations)
   auto t0 = Clock::now();
   size_t totalLen = 0;
