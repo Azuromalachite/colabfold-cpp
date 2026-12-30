@@ -8,6 +8,10 @@
 #define RFD4P_FEATURISE_NO_MAIN
 #endif
 #include "rfd4p/featurise/featurise.cpp"
+// The checks include process control, in particular waitpid.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdio>
 #include <filesystem>

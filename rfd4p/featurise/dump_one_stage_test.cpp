@@ -9,6 +9,10 @@
 #define RFD4P_FEATURISE_NO_MAIN
 #endif
 #include "rfd4p/featurise/featurise.cpp"
+// The checks include process control, in particular waitpid.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -104,6 +108,9 @@ int main() {
   assert(realized != plain && atomized != plain && atomized != realized);
   // --contig= composes with --conditions= (applyContig runs first) and is not a second stage there.
   assert(stage({out, d, cond, contig}) != onlyCond);
+  assert(stage({out, d, "--split=1"}) == plain);
+  assert(stage({out, d, "--split=0", sel}) == onlySel);
+  refused({out, d, sel, "--split=1"}, "--split is read by --dump-cif's plain dump only");
 
   // 🔴 TWO STAGES: refused by name. Each of these used to print the winner's dump and exit 0 -
   // `--unannotated --select=...` was byte-identical to `--unannotated` alone.

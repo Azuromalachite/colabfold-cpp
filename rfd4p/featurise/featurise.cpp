@@ -2542,9 +2542,9 @@ int run(int argc, char** argv) try {
         fprintf(stderr, "--dump-cif runs one stage: %s name %zu. Give one.\n", list.c_str(), asked.size());
         return 1;
       }
-      if (!asked.empty() && (realize || atomize)) {
+      if (!asked.empty() && (realize || atomize || splitAt > 0)) {
         fprintf(stderr, "%s is read by --dump-cif's plain dump only, not by %s\n",
-                atomize ? "--atomize" : "--realize", asked[0]);
+                atomize ? "--atomize" : realize ? "--realize" : "--split", asked[0]);
         return 1;
       }
     }
