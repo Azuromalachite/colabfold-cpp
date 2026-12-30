@@ -81,7 +81,78 @@ int main() {
   constexpr uint64_t kExpectedRtHash = 0x38a30f24c3c6825aULL;
   check(hFresh == kExpectedRtHash, "inchiRoundTrip corpus hash drifted from baseline");
 
-  // 2. Performance smoke check (25 iterations)
+  // 2. Direct stereoMarks (tetrahedral centre + allene graph path + double bond)
+  {
+    lf::chem::inchi::ParsedComponent comp;
+    comp.atoms = {"C", "C", "C", "C", "O"};
+    comp.fixedH = {2, 0, 2, 0, 1};
+    comp.bonds = {{0, 1}, {1, 2}, {2, 3}, {3, 4}};
+    comp.stereoCentres.push_back({1, "+"});  // fixedH==0 && "C" -> triggers allene graph path
+    comp.stereoCentres.push_back({3, "+"});
+    comp.stereoBonds.push_back({2, 3, "+"});
+    const auto sm = lf::chem::inchi::stereoMarks(comp);
+    check(sm.pParity.size() == 5 && sm.sbParity.size() == 5, "stereoMarks output sizes");
+    check(sm.pParity[1] == 1 && sm.pParity[3] == 1, "stereoMarks pParity flags");
+    check(sm.sbParity[2] == 1 && sm.sbParity[3] == 1, "stereoMarks sbParity flags");
+    // Non-allene fast path (needGraph == false)
+    comp.fixedH[1] = 1;
+    comp.stereoCentres.resize(1);
+    const auto smFast = lf::chem::inchi::stereoMarks(comp);
+    check(smFast.pParity[1] == 1 && smFast.pParity[3] == 0, "stereoMarks fast path pParity");
+  }
+
+  // 3. Protonated/deprotonated chiral species (non-zero /p + stereo)
+  for (const char* smi : {"[NH3+][C@@H](C)C(=O)O", "C[C@H](O)C(=O)[O-]", "N[C@@H](CC(=O)[O-])C(=O)O"}) {
+    std::string j1 = lf::chem::inchi::roundTripSummaryJson(lf::chem::inchi::inchiRoundTrip(smi));
+    std::string j2 = lf::chem::inchi::roundTripSummaryJson(lf::chem::inchi::inchiRoundTrip(smi, sharedHooks));
+    check(j1 == j2 && !j1.empty(), "charged chiral species parity");
+  }
+
+  // 4. >128-atom connected component (isSingleComponent heap fallback) + disconnected >128
+  {
+    const int nBig = 140;
+    std::string bigChain(nBig, 'C');
+    auto rtBig = lf::chem::inchi::inchiRoundTrip(bigChain, sharedHooks);
+    check((int)rtBig.atoms.size() == nBig, ">128-atom chain round-trip atom count");
+    lf::chem::inchi::norm_detail::Atoms g(nBig);
+    for (int i = 0; i < nBig; ++i) {
+      g[i].valence = 0;
+      if (i > 0) g[i].neighbor[g[i].valence++] = i - 1;
+      if (i + 1 < nBig) g[i].neighbor[g[i].valence++] = i + 1;
+    }
+    check(lf::chem::inchi::fixmobh_detail::isSingleComponent(g, nBig), "140-atom chain connected");
+    // Disconnect node 139
+    g[138].valence = 1;
+    g[139].valence = 0;
+    check(!lf::chem::inchi::fixmobh_detail::isSingleComponent(g, nBig), "140-atom split disconnected");
+  }
+
+  // 5. inpAtomsFromRestore vector-length bounds guard
+  {
+    lf::chem::inchi::RestoreAtom bad;
+    bad.z = 6;
+    bad.valence = 2;
+    bad.neighbor = {0};  // intentionally shorter than valence
+    bad.bondType = {1, 1};
+    bool threw = false;
+    try {
+      (void)lf::chem::inchi::fixmobh_detail::inpAtomsFromRestore({bad});
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    check(threw, "inpAtomsFromRestore must reject neighbor.size() < valence");
+    bad.neighbor = {0, 0};
+    bad.bondType = {1};  // intentionally shorter than valence
+    threw = false;
+    try {
+      (void)lf::chem::inchi::fixmobh_detail::inpAtomsFromRestore({bad});
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    check(threw, "inpAtomsFromRestore must reject bondType.size() < valence");
+  }
+
+  // 6. Performance smoke check (25 iterations)
   auto t0 = Clock::now();
   size_t totalAtoms = 0;
   for (int it = 0; it < 25; ++it) {

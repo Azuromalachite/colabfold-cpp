@@ -321,21 +321,66 @@ inline Cmp2mh fillOutCmp2mh(const std::vector<TiGroup>& ti, const std::vector<in
   return c;
 }
 
-inline std::vector<NormInpAtom> reInchifyInput(const std::vector<RestoreAtom>& out) {
-  std::vector<NormInpAtom> v;
-  v.reserve(out.size());
-  for (const auto& a : out) {
-    NormInpAtom x;
-    x.z = a.z;
-    x.neighbors.assign(a.neighbor.begin(), a.neighbor.begin() + a.valence);
-    x.bondTypes.assign(a.bondType.begin(), a.bondType.begin() + a.valence);
-    x.chemBondsValence = a.chemBondsValence;
-    x.numH = a.numH;
-    x.charge = a.charge;
-    x.radical = a.radical;
-    v.push_back(std::move(x));
+inline norm_detail::Atoms inpAtomsFromRestore(const std::vector<RestoreAtom>& out) {
+  using NN = norm_detail::N;
+  const size_t n = out.size();
+  norm_detail::Atoms atoms;
+  atoms.reserve(n);
+  for (size_t i = 0; i < n; i += 1) {
+    const auto& s = out[i];
+    norm_detail::InpAtom& a = atoms.emplace_back();
+    a.elname = NN::elementSymbolOf(s.z);
+    a.el_number = s.z ? s.z : NN::getPeriodicTableNumber(a.elname);
+    if (s.valence < 0 || s.valence > norm_detail::MAXVAL ||
+        (size_t)s.valence > s.neighbor.size() || (size_t)s.valence > s.bondType.size()) {
+      throw std::runtime_error("inchi-norm: too many bonds");
+    }
+    a.valence = s.valence;
+    for (int j = 0; j < s.valence; j += 1) {
+      const int nb = s.neighbor[j];
+      if (nb < 0 || (size_t)nb >= n || (size_t)nb == i) {
+        throw std::runtime_error("inchi-norm: bad bond");
+      }
+      a.neighbor[j] = nb;
+      a.bond_type[j] = s.bondType[j];
+    }
+    a.chem_bonds_valence = s.chemBondsValence;
+    a.num_H = s.numH;
+    a.charge = s.charge;
+    a.radical = s.radical;
+    a.orig_at_number = (int)i + 1;
   }
-  return v;
+  return atoms;
+}
+
+inline bool isSingleComponent(const norm_detail::Atoms& at, int n) {
+  if (n <= 1) return n == 1;
+  auto bfs = [&](auto* seen, auto* stk) -> bool {
+    int top = 0, visited = 1;
+    seen[0] = 1;
+    stk[top++] = 0;
+    while (top > 0) {
+      const int u = stk[--top];
+      const int val = at[u].valence;
+      for (int j = 0; j < val; ++j) {
+        const int v = at[u].neighbor[j];
+        if (!seen[v]) {
+          seen[v] = 1;
+          ++visited;
+          stk[top++] = v;
+        }
+      }
+    }
+    return visited == n;
+  };
+  if (n <= 128) {
+    uint8_t seen[128]{};
+    int stk[128];
+    return bfs(seen, stk);
+  }
+  std::vector<uint8_t> seen(n, 0);
+  std::vector<int> stk(n);
+  return bfs(seen.data(), stk.data());
 }
 
 }  // namespace fixmobh_detail
@@ -345,31 +390,41 @@ struct StereoMarksFlags { std::vector<int> sbParity, pParity; };
 
 inline StereoMarksFlags stereoMarks(const ParsedComponent& comp) {
   const int n = (int)comp.atoms.size();
-  std::vector<int> valence(n, 0);
-  std::vector<std::vector<int>> neighbor(n);
-  for (const auto& [a, b] : comp.bonds) {
-    valence[a] += 1; valence[b] += 1;
-    neighbor[a].push_back(b); neighbor[b].push_back(a);
-  }
-  for (auto& nb : neighbor) std::stable_sort(nb.begin(), nb.end());
   StereoMarksFlags m;
   m.sbParity.assign(n, 0);
   m.pParity.assign(n, 0);
   auto allene = [&](int i) { const auto& s = comp.atoms[i]; return s == "C" || s == "Si" || s == "Ge"; };
   auto fixedH = [&](int i) { return i < (int)comp.fixedH.size() ? comp.fixedH[i] : INT32_MIN; };
   auto plus = [](int x, int h) { return h == INT32_MIN || h == INT32_MIN + 1 ? INT32_MIN : x + h; };   // JS NaN
+  bool needGraph = false;
   for (const auto& c : comp.stereoCentres) {
-    const int v = c.atom;
-    if (valence[v] == 2 && fixedH(v) == 0 && allene(v)) {
-      const int jv = neighbor[v][0];
-      const int jn = neighbor[v][1];
-      if (plus(valence[jv], fixedH(jv)) == 3 && allene(jv) && plus(valence[jn], fixedH(jn)) == 3 && allene(jn)) {
-        m.sbParity[jv] = 1;
-        m.sbParity[jn] = 1;
-        continue;
+    if (fixedH(c.atom) == 0 && allene(c.atom)) { needGraph = true; break; }
+  }
+  if (!comp.stereoCentres.empty()) {
+    if (!needGraph) {
+      for (const auto& c : comp.stereoCentres) m.pParity[c.atom] = 1;
+    } else {
+      std::vector<int> valence(n, 0);
+      std::vector<std::vector<int>> neighbor(n);
+      for (const auto& [a, b] : comp.bonds) {
+        valence[a] += 1; valence[b] += 1;
+        neighbor[a].push_back(b); neighbor[b].push_back(a);
+      }
+      for (const auto& c : comp.stereoCentres) {
+        const int v = c.atom;
+        if (valence[v] == 2 && fixedH(v) == 0 && allene(v)) {
+          auto& nb = neighbor[v];
+          const int jv = nb[0] < nb[1] ? nb[0] : nb[1];
+          const int jn = nb[0] < nb[1] ? nb[1] : nb[0];
+          if (plus(valence[jv], fixedH(jv)) == 3 && allene(jv) && plus(valence[jn], fixedH(jn)) == 3 && allene(jn)) {
+            m.sbParity[jv] = 1;
+            m.sbParity[jn] = 1;
+            continue;
+          }
+        }
+        m.pParity[v] = 1;
       }
     }
-    m.pParity[v] = 1;
   }
   for (const auto& sb : comp.stereoBonds) {
     m.sbParity[sb.a] = 1;
@@ -405,21 +460,10 @@ inline bool sameRestoreAtoms(const std::vector<RestoreAtom>& a, const std::vecto
   return true;
 }
 
-inline bool canReuseReInchified(const std::vector<NormInpAtom>& reIn) {
-  using NN = norm_detail::N;
-  const int n = (int)reIn.size();
-  if (n <= 1) return false;
-  norm_detail::Atoms inp = NN::inpAtomsFrom(reIn);
-  if (NN::fixOddThings(n, inp, norm_detail::STD_TAUT_FLAGS & 0x00040000, 1) > 0) return false;
-  if (NN::disconnectSaltsCount(inp, n) > 0) return false;
-  if (NN::bMayDisconnectMetals(inp, n)) return false;
-  if (NN::markDisconnectedComponents(inp, n).numComponents != 1) return false;
-  return true;
-}
-
 inline FixedComponent fixMobileHRestoredImpl(const ParsedComponent& comp, std::vector<RestoreAtom>& at, Built& built,
                                              const std::vector<int>* sbParityIn,
                                              std::vector<ReInchifyCacheEntry>* cacheOut) {
+  using NN = norm_detail::N;
   Network& net = built.net;
   auto& pVA = built.pVA;
   auto& pTCG = built.pTCG;
@@ -430,19 +474,35 @@ inline FixedComponent fixMobileHRestoredImpl(const ParsedComponent& comp, std::v
   ti.reserve(comp.groups.size());
   for (const auto& g : comp.groups) ti.push_back(TiGroup{g.hydrogens + g.minus, g.minus, g.endpoints});
   std::vector<RestoreAtom> at2;
-  std::vector<NormInpAtom> lastReIn;
+  bool lastReusable = false;
   Cmp2mh pc2i;
   auto makeOne = [&]() {
     at2 = at;
     copyBnsToAtom(built, at2);
-    lastReIn = reInchifyInput(at2);
-    NormCompView rev = norm_detail::N::inchiReInchifyComponent(lastReIn);
+    norm_detail::Atoms inp = inpAtomsFromRestore(at2);
+    const int n = (int)inp.size();
+    for (auto& a : inp) a.component = 1;
+    const int odd = NN::fixOddThings(n, inp, 1, 1);
+    // Single-pass reuse proof directly on post-fixOddThings `inp` (STD_TAUT_FLAGS & 0x00040000 is truthy,
+    // matching bFixBug=1), avoiding a second inpAtomsFrom + fixOddThings + 3-vector markDisconnectedComponents.
+    lastReusable = cacheOut && n >= 1 && odd == 0 &&
+                   NN::disconnectSaltsCount(inp, n) == 0 &&
+                   NN::bMayDisconnectMetals(inp, n) == 0 &&
+                   isSingleComponent(inp, n);
+    int doneFlags = 0;
+    const int iso = NN::bNumHeterAtomHasIsotopicH(inp, n);
+    if (iso & 1) doneFlags |= norm_detail::TG_FLAG_FOUND_ISOTOPIC_H_DONE;
+    if (iso & 2) doneFlags |= norm_detail::TG_FLAG_FOUND_ISOTOPIC_ATOM_DONE;
+    NN::NormRun run = NN::normalizeComponentAtomsMove(std::move(inp), norm_detail::STD_TAUT_FLAGS, doneFlags);
+    NormCompView rev = NN::componentView(run);
+    rev.removedProtons = run.tgi.tni.nNumRemovedProtons;
+    rev.flags = run.tgi.tni.bNormalizationFlags;
     pc2i = fillOutCmp2mh(ti, comp.fixedH, at2, pVA, rev, comp.charge);
     return rev;
   };
   NormCompView rev = makeOne();
   auto done = [&]() {
-    if (cacheOut && canReuseReInchified(lastReIn)) {
+    if (cacheOut && lastReusable) {
       if (cacheOut->size() >= 32) cacheOut->clear();
       cacheOut->push_back(ReInchifyCacheEntry{
           at2, norm_detail::ReInchified{rev.removedProtons, rev.flags, (int)rev.tgroups.size()}});
@@ -840,7 +900,15 @@ inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector
         }
       }
     }
-    if (!hit) r = norm_detail::N::inchiReInchify(fixmobh_detail::reInchifyInput(restored[k]));
+    if (!hit) {
+      norm_detail::N::NormStructure s = norm_detail::N::normalizeStructureMove(
+          fixmobh_detail::inpAtomsFromRestore(restored[k]));
+      if (s.comps.size() != 1) {
+        throw std::runtime_error("inchi-norm: a restored component that re-InChIfies as several is not ported");
+      }
+      const auto& t = s.comps[0].tgi;
+      r = norm_detail::ReInchified{t.tni.nNumRemovedProtons, t.tni.bNormalizationFlags, t.num_t_groups};
+    }
     info.push_back(r);
     numProt -= r.removedProtons;
   }
@@ -851,11 +919,15 @@ inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector
     auto& out = restored[k];
     const int n = (int)out.size();
     if (!n) continue;
-    StereoMarksFlags marks = stereoMarks(comps[k]);
+    const bool hasStereo = !comps[k].stereoCentres.empty() || !comps[k].stereoBonds.empty();
+    StereoMarksFlags marks;
+    if (hasStereo) marks = stereoMarks(comps[k]);
     norm_detail::Atoms at;
+    at.reserve(n);
     for (int i = 0; i < n; i += 1) {
-      at.push_back(protons_detail::inpAtomOf(out[i], i < (int)marks.sbParity.size() ? marks.sbParity[i] : 0,
-                                             i < (int)marks.pParity.size() ? marks.pParity[i] : 0));
+      at.push_back(protons_detail::inpAtomOf(out[i],
+                                             hasStereo && i < (int)marks.sbParity.size() ? marks.sbParity[i] : 0,
+                                             hasStereo && i < (int)marks.pParity.size() ? marks.pParity[i] : 0));
     }
     addRemoveProtonsRestr(at, n, box, -byRevrs[k], info[k].flags, info[k].numTGroups);
     for (int i = 0; i < n; i += 1) {
