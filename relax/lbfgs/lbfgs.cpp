@@ -948,6 +948,7 @@ static int line_search_backtracking_owlqn(
     )
 {
     int i, count = 0;
+    int last_nonfinite = 0;
     lbfgsfloatval_t width = 0.5, norm = 0.;
     lbfgsfloatval_t finit = *f, dgtest;
 
@@ -991,22 +992,25 @@ static int line_search_backtracking_owlqn(
             dgtest += (x[i] - xp[i]) * gp[i];
         }
 
-        if (*f <= finit + param->ftol * dgtest) {
+        const int eval_nonfinite = !isfinite(*f) || !isfinite(norm) || !isfinite(dgtest);
+        last_nonfinite = eval_nonfinite;
+
+        if (!eval_nonfinite && *f <= finit + param->ftol * dgtest) {
             /* The sufficient decrease condition. */
             return count;
         }
 
         if (*stp < param->min_step) {
             /* The step is the minimum value. */
-            return LBFGSERR_MINIMUMSTEP;
+            return last_nonfinite ? LBFGSERR_UNKNOWNERROR : LBFGSERR_MINIMUMSTEP;
         }
         if (*stp > param->max_step) {
             /* The step is the maximum value. */
-            return LBFGSERR_MAXIMUMSTEP;
+            return last_nonfinite ? LBFGSERR_UNKNOWNERROR : LBFGSERR_MAXIMUMSTEP;
         }
         if (param->max_linesearch <= count) {
             /* Maximum number of iteration. */
-            return LBFGSERR_MAXIMUMLINESEARCH;
+            return last_nonfinite ? LBFGSERR_UNKNOWNERROR : LBFGSERR_MAXIMUMLINESEARCH;
         }
 
         (*stp) *= width;
@@ -1122,6 +1126,20 @@ static int line_search_morethuente(
 
         ftest1 = finit + *stp * dgtest;
         ++count;
+
+        /* Guard non-finite trial evaluations (+Inf / NaN) before update_trial_interval,
+           which would otherwise emit *stp = NaN (on +Inf) or expand 5x and corrupt (stx, fx, dgx) (on NaN). */
+        if (!isfinite(*f) || !isfinite(dg)) {
+            if (*stp <= param->min_step || param->max_linesearch <= count) {
+                return LBFGSERR_UNKNOWNERROR;
+            }
+            const lbfgsfloatval_t next_stp = stx + 0.5 * (*stp - stx);
+            if (!isfinite(next_stp) || next_stp == *stp || next_stp == stx || next_stp < param->min_step) {
+                return LBFGSERR_UNKNOWNERROR;
+            }
+            *stp = next_stp;
+            continue;
+        }
 
         /* Test for errors and convergence. */
         if (brackt && ((*stp <= stmin || stmax <= *stp) || uinfo != 0)) {
