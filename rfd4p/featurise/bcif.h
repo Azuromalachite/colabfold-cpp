@@ -16,8 +16,12 @@
 #include <spawn.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #ifdef __APPLE__
 #include <crt_externs.h>
@@ -103,8 +107,12 @@ class Unpacker {
     return d_[p_++];
   }
   uint64_t be(int count) {
+    const size_t c = (size_t)count;
+    if (c > n_ - p_) throw std::runtime_error("BinaryCIF: truncated");
+    const uint8_t* b = d_ + p_;
+    p_ += c;
     uint64_t v = 0;
-    for (int c = 0; c < count; ++c) v = (v << 8) | byte();
+    for (size_t i = 0; i < c; ++i) v = (v << 8) | b[i];
     return v;
   }
   Msg str(uint64_t len) {
@@ -248,10 +256,13 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
         total += (size_t)reps;
       }
       checkSize(total);
-      vector<double> out;
-      out.reserve(total);
+      vector<double> out(total);
+      double* dst = out.data();
+      size_t off = 0;
       for (size_t i = 0; i < v.num.size(); i += 2) {
-        out.insert(out.end(), (size_t)v.num[i + 1], v.num[i]);
+        const size_t cnt = (size_t)v.num[i + 1];
+        std::fill_n(dst + off, cnt, v.num[i]);
+        off += cnt;
       }
       v.num = std::move(out);
     } else if (kind == "Delta") {
@@ -281,11 +292,14 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
       const Column offsets = decode(req(e, "offsets", Msg::Bin), req(e, "offsetEncoding", Msg::Arr), depth + 1, totalStringBytes);
       const Column indices = decode(data, req(e, "dataEncoding", Msg::Arr), depth + 1, totalStringBytes);
       const string& text = req(e, "stringData", Msg::Str).s;
-      vector<string> strings;
+      const char* txtData = text.data();
+      vector<std::string_view> strings;
       if (offsets.num.size() > 1) strings.reserve(offsets.num.size() - 1);
       size_t dictBytes = 0;
-      for (size_t i = 0; i + 1 < offsets.num.size(); ++i) {
-        const double lo = offsets.num[i], hi = offsets.num[i + 1];
+      const double* offPtr = offsets.num.data();
+      const size_t nOff = offsets.num.size();
+      for (size_t i = 0; i + 1 < nOff; ++i) {
+        const double lo = offPtr[i], hi = offPtr[i + 1];
         if (!std::isfinite(lo) || !std::isfinite(hi) || std::floor(lo) != lo || std::floor(hi) != hi ||
             lo < 0.0 || hi < lo || hi > (double)text.size())
           throw std::runtime_error("BinaryCIF: StringArray offset out of range");
@@ -293,18 +307,19 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
         if (len > MAX_DECODED_STRING_BYTES || dictBytes > MAX_DECODED_STRING_BYTES - len)
           throw std::runtime_error("BinaryCIF: decoded string size limit exceeded");
         dictBytes += len;
-        strings.push_back(text.substr((size_t)lo, len));
+        strings.emplace_back(txtData + (size_t)lo, len);
       }
       v.strings = true;
       v.str.clear();
       v.str.reserve(indices.num.size());
       size_t localBytes = 0;
+      const size_t nDict = strings.size();
       for (const double ix : indices.num) {
         if (!std::isfinite(ix) || std::floor(ix) != ix)
           throw std::runtime_error("BinaryCIF: non-integer StringArray index");
         if (ix < 0.0) { v.str.emplace_back(); continue; }
-        if (ix >= (double)strings.size()) throw std::runtime_error("BinaryCIF: StringArray index out of range");
-        const string& item = strings[(size_t)ix];
+        if (ix >= (double)nDict) throw std::runtime_error("BinaryCIF: StringArray index out of range");
+        const std::string_view item = strings[(size_t)ix];
         if (item.size() > MAX_DECODED_STRING_BYTES || localBytes > MAX_DECODED_STRING_BYTES - item.size())
           throw std::runtime_error("BinaryCIF: decoded string size limit exceeded");
         localBytes += item.size();
@@ -313,7 +328,7 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
             throw std::runtime_error("BinaryCIF: decoded string size limit exceeded");
           *totalStringBytes += item.size();
         }
-        v.str.push_back(item);
+        v.str.emplace_back(item);
       }
     } else {
       throw std::runtime_error("BinaryCIF: unknown encoding " + kind);
@@ -324,12 +339,107 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
   return v;
 }
 
+namespace bcif_detail {
+inline constexpr char kDig2[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+inline size_t formatUnsigned(uint64_t uv, char* dst) noexcept {
+  char tmp[24];
+  char* p = tmp + sizeof(tmp);
+  while (uv >= 100u) {
+    const unsigned q = (unsigned)(uv % 100u);
+    uv /= 100u;
+    p -= 2;
+    std::memcpy(p, kDig2 + q * 2u, 2);
+  }
+  if (uv >= 10u) {
+    p -= 2;
+    std::memcpy(p, kDig2 + (unsigned)uv * 2u, 2);
+  } else {
+    *--p = (char)('0' + uv);
+  }
+  const size_t len = (size_t)(tmp + sizeof(tmp) - p);
+  std::memcpy(dst, p, len);
+  return len;
+}
+
+inline void pushText(vector<string>& dst, double x) {
+  if (std::isfinite(x)) {
+    const double ax = std::fabs(x);
+    if (ax < 1e15 && x == (double)(long long)x) {
+      const long long iv = (long long)x;
+      char buf[32];
+      size_t pos = 0;
+      uint64_t uv;
+      if (iv < 0) {
+        buf[pos++] = '-';
+        uv = (uint64_t)(-(iv + 1)) + 1ULL;
+      } else {
+        uv = (uint64_t)iv;
+      }
+      pos += formatUnsigned(uv, buf + pos);
+      dst.emplace_back(buf, pos);
+      return;
+    }
+    // Exact milli-decimal fast path (e.g. FixedPoint factor=10/100/1000 coordinates/B-factors).
+    // In [0.001, 1e9), fixed <= scientific length and spacing 1e-3 is >> IEEE-754 ULP.
+    if (ax >= 0.001 && ax < 1e9) {
+      const long long q = std::llround(x * 1000.0);
+      if ((double)q / 1000.0 == x) {
+        char buf[32];
+        size_t pos = 0;
+        uint64_t uq;
+        if (q < 0) {
+          buf[pos++] = '-';
+          uq = (uint64_t)(-(q + 1)) + 1ULL;
+        } else {
+          uq = (uint64_t)q;
+        }
+        const uint64_t ip = uq / 1000ULL;
+        unsigned fp = (unsigned)(uq - ip * 1000ULL);
+        pos += formatUnsigned(ip, buf + pos);
+        if (fp != 0u) {
+          buf[pos++] = '.';
+          const unsigned d0 = fp / 100u;
+          fp -= d0 * 100u;
+          buf[pos++] = (char)('0' + d0);
+          if (fp != 0u) {
+            const char* f2 = kDig2 + fp * 2u;
+            buf[pos++] = f2[0];
+            if (f2[1] != '0') buf[pos++] = f2[1];
+          }
+        }
+        dst.emplace_back(buf, pos);
+        return;
+      }
+    }
+  }
+  dst.push_back(lf::toCharsShortest(x));
+}
+}  // namespace bcif_detail
+
 /** `String(x)`: an integral value as its digits, any other as the shortest text that reads back. */
 inline string text(double x) {
-  if (std::isfinite(x) && std::fabs(x) < 1e15 && x == (double)(long long)x) {
-    char buf[32];
-    auto res = std::to_chars(buf, buf + sizeof(buf), (long long)x);
-    return string(buf, res.ptr);
+  if (std::isfinite(x)) {
+    const double ax = std::fabs(x);
+    if (ax < 1e15 && x == (double)(long long)x) {
+      const long long iv = (long long)x;
+      char buf[32];
+      size_t pos = 0;
+      uint64_t uv;
+      if (iv < 0) {
+        buf[pos++] = '-';
+        uv = (uint64_t)(-(iv + 1)) + 1ULL;
+      } else {
+        uv = (uint64_t)iv;
+      }
+      pos += bcif_detail::formatUnsigned(uv, buf + pos);
+      return string(buf, pos);
+    }
   }
   return lf::toCharsShortest(x);
 }
@@ -343,7 +453,7 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
   if (!blocks || blocks->k != Msg::Arr || blocks->a.empty() || blocks->a[0].k != Msg::Map)
     throw std::runtime_error("BinaryCIF holds no data block");
   cif::Block out;
-  std::set<std::pair<string, string>> fields;
+  std::unordered_map<string, std::unordered_set<string>> fields;
   size_t totalStringBytes = 0;
   for (const Msg& category : req(blocks->a[0], "categories", Msg::Arr).a) {
     if (category.k != Msg::Map) throw std::runtime_error("BinaryCIF: category must be a map");
@@ -351,6 +461,7 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
     if (!name.empty() && name[0] == '_') name.erase(0, 1);
     name = cif::dataName(name);
     auto& cat = out[name];
+    auto& seenCols = fields[name];
     for (const Msg& column : req(category, "columns", Msg::Arr).a) {
       if (column.k != Msg::Map) throw std::runtime_error("BinaryCIF: column must be a map");
       const Msg& data = req(column, "data", Msg::Map);
@@ -361,7 +472,7 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
       if (masked) mask = decode(req(*maskMsg, "data", Msg::Bin), req(*maskMsg, "encoding", Msg::Arr), 0, &totalStringBytes);
       const string rawCol = req(column, "name", Msg::Str).s;
       const string col = name == "msa_paths_by_chain_id" ? rawCol : cif::dataName(rawCol);
-      if (!fields.emplace(name, cif::asciiLower(col)).second)
+      if (!seenCols.emplace(cif::asciiLower(col)).second)
         throw std::runtime_error("Duplicate CIF field _" + name + "." + rawCol);
       vector<string>& dst = cat[col];
       if (!masked && values.strings) {
@@ -369,20 +480,28 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
       } else {
         const size_t n = values.strings ? values.str.size() : values.num.size();
         dst.reserve(n);
+        const double* mPtr = mask.num.data();
+        const size_t mSize = mask.num.size();
         if (values.strings) {
-          for (size_t i = 0; i < n; ++i) {
-            if (i < mask.num.size() && mask.num[i] == 1) { dst.emplace_back("."); continue; }
-            if (i < mask.num.size() && mask.num[i] == 2) { dst.emplace_back("?"); continue; }
+          const size_t mLim = std::min(n, mSize);
+          for (size_t i = 0; i < mLim; ++i) {
+            if (mPtr[i] == 1) { dst.emplace_back("."); continue; }
+            if (mPtr[i] == 2) { dst.emplace_back("?"); continue; }
             dst.push_back(std::move(values.str[i]));
           }
+          for (size_t i = mLim; i < n; ++i) dst.push_back(std::move(values.str[i]));
         } else if (!masked) {
-          for (size_t i = 0; i < n; ++i) dst.push_back(text(values.num[i]));
+          const double* vPtr = values.num.data();
+          for (size_t i = 0; i < n; ++i) bcif_detail::pushText(dst, vPtr[i]);
         } else {
-          for (size_t i = 0; i < n; ++i) {
-            if (i < mask.num.size() && mask.num[i] == 1) { dst.emplace_back("."); continue; }
-            if (i < mask.num.size() && mask.num[i] == 2) { dst.emplace_back("?"); continue; }
-            dst.push_back(text(values.num[i]));
+          const double* vPtr = values.num.data();
+          const size_t mLim = std::min(n, mSize);
+          for (size_t i = 0; i < mLim; ++i) {
+            if (mPtr[i] == 1) { dst.emplace_back("."); continue; }
+            if (mPtr[i] == 2) { dst.emplace_back("?"); continue; }
+            bcif_detail::pushText(dst, vPtr[i]);
           }
+          for (size_t i = mLim; i < n; ++i) bcif_detail::pushText(dst, vPtr[i]);
         }
       }
     }
@@ -408,6 +527,11 @@ inline string readStructureFile(const string& path, bool* ok) {
   } guard{f};
   constexpr size_t MAX_STRUCTURE_BYTES = (size_t)1ULL << 30;
   string bytes;
+  struct stat st;
+  if (::fstat(::fileno(f), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+      (uint64_t)st.st_size <= (uint64_t)MAX_STRUCTURE_BYTES) {
+    bytes.reserve((size_t)st.st_size);
+  }
   char buf[65536];
   size_t got;
   while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
