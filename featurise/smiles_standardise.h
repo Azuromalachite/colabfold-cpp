@@ -976,6 +976,9 @@ inline void uncharge(Working& w) {
         };
         bool changed = false;
         int surplus = (nNegAtoms + (int)negAtomsEx.size()) - qMatched;
+        // Intentional `surplus != 0` (including negative surplus when 0 < negAtoms < qMatched):
+        // matches RDKit Charge.cpp (`unsigned int neg_surplus`) and genuine Boltz-2 standardize()
+        // on multi-[n+] / single-phosphate flavins in fixtures/boltz2_standardise.tsv.gz.
         if (surplus) {
           forEach(negAtomsBuf, nNegAtoms, negAtomsEx, [&](int i) {
             if (!surplus) return;
@@ -1121,6 +1124,7 @@ inline void uncharge(Working& w) {
   };
   bool changed = false;
   int surplus = (int)negAtoms.size() - qMatched;
+  // Intentional `surplus != 0` (matching RDKit Charge.cpp unsigned `neg_surplus` and Boltz-2).
   if (surplus) {
     for (auto& pr : negAtoms) {
       int i = pr.second, d = hDeltaNeg(i);
