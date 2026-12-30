@@ -597,10 +597,16 @@ static fetch::ModelWeights weightsFor(const Run& run, const std::string& port) {
     return w;
   }
   // (several GPUs, a process each: one fetches while the others wait on the lock, then find the weights there)
-  int lock = mgRank() >= 0 ? open((run.home + "/.localfold-fetch.lock").c_str(), O_CREAT | O_RDWR, 0644) : -1;
-  if (lock >= 0) flock(lock, LOCK_EX);
+  struct LockGuard {
+    int fd = -1;
+    ~LockGuard() {
+      if (fd >= 0) { flock(fd, LOCK_UN); close(fd); }
+    }
+  };
+  LockGuard lock;
+  lock.fd = mgRank() >= 0 ? open((run.home + "/.localfold-fetch.lock").c_str(), O_CREAT | O_RDWR, 0644) : -1;
+  if (lock.fd >= 0) flock(lock.fd, LOCK_EX);
   fetch::ModelWeights w = fetch::model(run.home, run.model);
-  if (lock >= 0) { flock(lock, LOCK_UN); close(lock); }
   return w;
 }
 
@@ -973,7 +979,15 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
   { std::lock_guard<std::mutex> hold(BATCH_DIRS_MU); BATCH_DIRS.assign(lines.size(), ""); BATCH_DIRS.push_back(serve); }
   // (the server sends each job's output to the job's log, through file descriptor 1: the logs are printed through a
   // copy of it taken now)
-  FILE* console = fdopen(dup(1), "w");
+  int consoleFd = dup(1);
+  if (consoleFd < 0)
+    throw std::runtime_error(std::string("cannot duplicate stdout for --batch: ") + strerror(errno));
+  FILE* console = fdopen(consoleFd, "w");
+  if (!console) {
+    const int err = errno;
+    close(consoleFd);
+    throw std::runtime_error(std::string("cannot open batch console stream: ") + strerror(err));
+  }
   // (the server ends at the last job, every line reported by then; ending sooner it failed - starting up, say - and the
   // featuriser's thread may still be writing, so its directories stay, as a single fold's do)
   std::atexit([] {
