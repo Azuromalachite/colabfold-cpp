@@ -307,32 +307,10 @@ inline uint32_t hashKeyedString(const std::string& s, uint64_t packed) noexcept 
   return h;
 }
 
-// Bit-exact unrolled 3-argument V8 Math.hypot (identical IEEE-754 ops to lf::jsmath::hypot({a,b,c})).
-inline double hypot3Exact(double a, double b, double c) noexcept {
-  const double ax = std::fabs(a);
-  const double ay = std::fabs(b);
-  const double az = std::fabs(c);
-  double max = 0.0;
-  bool nan = false;
-  if (std::isnan(a)) nan = true;
-  else if (ax > max) max = ax;
-  if (std::isnan(b)) nan = true;
-  else if (ay > max) max = ay;
-  if (std::isnan(c)) nan = true;
-  else if (az > max) max = az;
-  if (max == INFINITY) return INFINITY;
-  if (nan) return NAN;
-  if (max == 0.0) return 0.0;
-  const double n0 = ax / max;
-  const double sum0 = n0 * n0;
-  const double n1 = ay / max;
-  const double summand1 = n1 * n1;
-  const double sum1 = sum0 + summand1;
-  const double comp1 = (sum1 - sum0) - summand1;
-  const double n2 = az / max;
-  const double summand2 = n2 * n2 - comp1;
-  const double sum2 = sum1 + summand2;
-  return std::sqrt(sum2) * max;
+// Keep the same initializer-list overload as the original assignment costs.
+// Unrolling its compensated sum here changes contraction on FMA targets.
+inline double hypot3Exact(double a, double b, double c) {
+  return lf::jsmath::hypot({a, b, c});
 }
 
 // Strict order-preserving bijection with chainFromCode(code) over all 2^32 int values.
