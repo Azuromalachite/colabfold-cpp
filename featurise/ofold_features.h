@@ -304,6 +304,15 @@ inline Input inputFromJob(const std::string& text) {
   const Json* dialect = job->get("dialect");
   if (Json::absent(dialect) || !dialect->isString() || dialect->s != "alphafold3")
     throw std::runtime_error("OFold reads an AlphaFold 3 job in the alphafold3 dialect (\"dialect\": \"alphafold3\")");
+  // (`version` was read as absent: a job of a dialect version this reader does not know was folded under version 1's
+  //  rules and nothing said so. job.h's jobFromJson refuses it for every other family, in these words. A job without a
+  //  version is still read - this reader has always taken one, and job.h's both-or-neither rule is the page's, not its)
+  if (const Json* v = job->get("version"); !Json::absent(v)) {
+    const double n = jsToNumber(v);
+    static const std::vector<double> KNOWN = {1, 2, 3, 4};
+    if (std::find(KNOWN.begin(), KNOWN.end(), n) == KNOWN.end())
+      throw std::runtime_error("OFold: version " + jsString(v) + " of the alphafold3 dialect is not one this reader reads (1, 2, 3, 4)");
+  }
   Input in;
   if (!Json::absent(job->get("userCCDPath")))
     throw std::runtime_error("OFold: userCCDPath is not read - inline it as userCCD");

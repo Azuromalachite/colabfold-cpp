@@ -536,6 +536,14 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
   };
   const Json* sequences = json.get("sequences");
   if (sequences == nullptr || !sequences->isArray()) throw std::runtime_error("BioEmu2: the job has no sequences");
+  // (`version` was read as absent here too: a job of a dialect version this reader does not know was folded under
+  //  version 1's rules, exit 0, nothing said. job.h's jobFromJson refuses it for every other family, in these words)
+  if (const Json* v = json.get("version"); !Json::absent(v)) {
+    const double n = jsToNumber(v);
+    static const std::vector<double> KNOWN = {1, 2, 3, 4};
+    if (std::find(KNOWN.begin(), KNOWN.end(), n) == KNOWN.end())
+      throw std::runtime_error("BioEmu2: version " + jsString(v) + " of the alphafold3 dialect is not one this reader reads (1, 2, 3, 4)");
+  }
   // (paths to other files, and constraints, are refused by name rather than folded without)
   if (!text(json.get("userCCDPath"), "userCCDPath").empty()) throw std::runtime_error("BioEmu2: userCCDPath is not read - inline it as userCCD");
   // (an object is not an array, so .a is empty and a constraints block written {…} instead of [{…}] walked
