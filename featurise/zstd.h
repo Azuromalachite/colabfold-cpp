@@ -78,6 +78,24 @@ inline const Api& api(const char* what) {
   return a;
 }
 
+struct DStreamGuard {
+  void* ds = nullptr;
+  size_t (*release)(void*) = nullptr;
+  DStreamGuard(void* d, size_t (*rel)(void*)) noexcept : ds(d), release(rel) {}
+  DStreamGuard(const DStreamGuard&) = delete;
+  DStreamGuard& operator=(const DStreamGuard&) = delete;
+  ~DStreamGuard() { if (ds) release(ds); }
+  void reset() noexcept { if (ds) { void* d = ds; ds = nullptr; release(d); } }
+};
+struct FileGuard {
+  FILE* f = nullptr;
+  explicit FileGuard(FILE* fp) noexcept : f(fp) {}
+  FileGuard(const FileGuard&) = delete;
+  FileGuard& operator=(const FileGuard&) = delete;
+  ~FileGuard() { if (f) fclose(f); }
+  void reset() noexcept { if (f) { FILE* fp = f; f = nullptr; fclose(fp); } }
+};
+
 /**
  * The whole stream, decompressed into a string.
  *
@@ -92,12 +110,12 @@ inline std::string decompress(const std::string& in, const char* what = "input",
   auto release = z.release;
 
   void* ds = create();
-  struct DStreamGuard {
-    void* ds;
-    size_t (*release)(void*);
-    ~DStreamGuard() { if (ds) release(ds); }
-  } guard{ds, release};
-  init(ds);
+  if (!ds) throw std::runtime_error(std::string(what) + ": zstd: out of memory");
+  DStreamGuard guard(ds, release);
+  const size_t initRc = init(ds);
+  if (isError(initRc)) {
+    throw std::runtime_error(std::string(what) + ": zstd: " + errName(initRc));
+  }
   std::string out;
   // Leave the buffer uninitialized. Both appends read only the zo.pos bytes written by step.
   constexpr size_t chunk = 1u << 20;
@@ -133,8 +151,7 @@ inline std::string decompress(const std::string& in, const char* what = "input",
     appendBounded(zo.pos);
     if (zo.pos == 0) break;
   }
-  release(ds);
-  guard.ds = nullptr;
+  guard.reset();
   // The in-memory reader can run on a batch worker. Fail just that input.
   if (lastRc != 0 || zi.pos < zi.size)
     throw std::runtime_error(std::string(what) + ": zstd: truncated stream");
@@ -149,8 +166,12 @@ inline void decompressFile(const std::string& path, const std::function<bool(con
   const Api& z = api(path.c_str());
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) { fprintf(stderr, "no %s\n", path.c_str()); exit(1); }
+  FileGuard fileGuard(f);
   void* ds = z.create();
-  z.init(ds);
+  if (!ds) { fprintf(stderr, "%s: zstd: out of memory\n", path.c_str()); exit(1); }
+  DStreamGuard dsGuard(ds, z.release);
+  const size_t initRc = z.init(ds);
+  if (z.isError(initRc)) { fprintf(stderr, "%s: zstd: %s\n", path.c_str(), z.errName(initRc)); exit(1); }
   // The decoder reads only got bytes from fread. The sink reads only zo.pos bytes from step.
   constexpr size_t chunk = 1u << 20;
   std::unique_ptr<char[]> in(new char[chunk]);
@@ -168,6 +189,10 @@ inline void decompressFile(const std::string& path, const std::function<bool(con
       if (zi.pos == before && zo.pos == 0) { stalled = true; break; }
     }
   }
+  if (more && ferror(f)) {
+    fprintf(stderr, "%s: read error\n", path.c_str());
+    exit(1);
+  }
   // Drain buffered output only while the last frame has not finished.
   for (In none{nullptr, 0, 0}; more && !stalled && lastRc != 0;) {
     Out zo{out.get(), chunk, 0};
@@ -176,8 +201,8 @@ inline void decompressFile(const std::string& path, const std::function<bool(con
     if (zo.pos) more = sink(out.get(), zo.pos);
     if (zo.pos == 0) break;
   }
-  z.release(ds);
-  fclose(f);
+  dsGuard.reset();
+  fileGuard.reset();
   if (more && (lastRc != 0 || stalled)) {
     fprintf(stderr, "%s: zstd: truncated stream\n", path.c_str());
     exit(1);
@@ -193,10 +218,17 @@ inline std::string readTextOrCompressed(const std::string& path, bool* ok = null
     fprintf(stderr, "no %s\n", path.c_str());
     exit(1);
   }
+  FileGuard fileGuard(f);
   char buf[65536];
   size_t got;
   while ((got = fread(buf, 1, sizeof buf, f)) > 0) text.append(buf, got);
-  fclose(f);
+  const bool readErr = ferror(f) != 0;
+  fileGuard.reset();
+  if (readErr) {
+    if (ok) { *ok = false; return {}; }
+    fprintf(stderr, "cannot read %s\n", path.c_str());
+    exit(1);
+  }
   if (ok) *ok = true;
   return isCompressed(text) ? decompress(text, path.c_str()) : text;
 }
