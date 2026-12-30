@@ -522,6 +522,62 @@ struct Applied {
   vector<int> originalResId;
 };
 
+namespace detail {
+
+inline int sentinelIntDefault(const string& key, bool hasCondIndex) {
+  if (key == "condition_index-group_1_token") {
+    if (!hasCondIndex) return 0;
+    auto spec = tables::ANNOTATIONS_1BODY.find("condition_index_1_residue");
+    const int idxDefault = spec == tables::ANNOTATIONS_1BODY.end() ? 0 : (int)spec->second.fallback;
+    return idxDefault ? 0 : 1;
+  }
+  auto spec = tables::ANNOTATIONS_1BODY.find(key);
+  return spec == tables::ANNOTATIONS_1BODY.end() ? 0 : (int)spec->second.fallback;
+}
+
+inline double sentinelFloatDefault(const string& key) {
+  auto spec = tables::ANNOTATIONS_1BODY.find(key);
+  return spec == tables::ANNOTATIONS_1BODY.end() ? NAN : spec->second.fallback;
+}
+
+inline string sentinelStringDefault(const string& key) {
+  if (key == "condition_cath-label_1_residue") return "x.x.x.x";
+  auto spec = tables::ANNOTATIONS_1BODY.find(key);
+  return spec == tables::ANNOTATIONS_1BODY.end() ? string() : string(spec->second.text);
+}
+
+inline void writeSentinelSiteOverrides(cif::AtomSite& site, size_t pos, const string& chainId,
+                                       const string& resName, int sentinelResId, int chainType,
+                                       uint8_t isPolymer, int labelEntityId) {
+  site.chainId[pos] = chainId;
+  site.resName[pos] = resName;
+  site.atomName[pos] = "UNK";
+  site.element[pos] = "X";
+  site.x[pos] = site.y[pos] = site.z[pos] = NAN;
+  site.hetero[pos] = 1;
+  site.resId[pos] = sentinelResId;
+  site.authSeqId[pos] = sentinelResId;
+  site.insCode[pos] = "";
+  site.occupancy[pos] = 0.0;
+  site.bFactor[pos] = NAN;
+  site.charge[pos] = 0;
+  site.atomicNumber[pos] = 0;
+  site.isAromatic[pos] = 0;
+  site.isLeavingAtom[pos] = 0;
+  site.chemCompType[pos] = "NON-POLYMER";
+  site.chainType[pos] = chainType;
+  site.isPolymer[pos] = isPolymer;
+  site.labelEntityId[pos] = labelEntityId;
+}
+
+inline uint64_t bondPairKey(int u, int v) {
+  const uint32_t a = (uint32_t)std::min(u, v);
+  const uint32_t b = (uint32_t)std::max(u, v);
+  return ((uint64_t)a << 32) | (uint64_t)b;
+}
+
+}  // namespace detail
+
 /**
  * `applyContig`: the input structure subsetted to the preserved segments, with the expandable
  * ones spliced in.
@@ -544,7 +600,7 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
     else runs.back().push_back(t);
   }
   vector<vector<Token>> nonEmpty;
-  for (auto& r : runs) if (!r.empty()) nonEmpty.push_back(std::move(r));
+  for (auto& r : runs) if (!r.empty()) nonEmpty.push_back(r);
   if (nonEmpty.empty()) {
     fprintf(stderr, "Contig string produced no chain runs.\n");
     exit(1);
@@ -553,20 +609,14 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
   // same): a duplicated segment name, overlapping preserved segments, a range past its chain, a
   // suffix disagreeing with its anchor, and an input with nothing to preserve.
   {
-    std::unordered_map<std::string_view, int> seenNames;
-    seenNames.reserve(tokens.size() * 2 + 1);
-    std::set<std::string_view> dupes;
+    std::map<string, int> seenNames;
+    std::set<string> dupes;
     for (const Token& t : tokens) {
       if (t.kind == Token::EXPANDABLE && !t.name.empty() && seenNames[t.name]++) dupes.insert(t.name);
     }
     if (!dupes.empty()) {
       string list;
-      for (const std::string_view d : dupes) {
-        if (!list.empty()) list += ',';
-        list += '"';
-        list += d;
-        list += '"';
-      }
+      for (const string& d : dupes) list += (list.empty() ? "" : ",") + ("\"" + d + "\"");
       fprintf(stderr, "Duplicate expandable-segment name(s) in contig: [%s]\n", list.c_str());
       exit(1);
     }
@@ -597,131 +647,208 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
     }
   }
 
-  std::unordered_set<std::string_view> claimed;
-  claimed.reserve(nonEmpty.size() * 2 + 1);
+  std::set<string> claimed;
   for (const auto& run : nonEmpty) {
     for (const Token& t : run) if (t.kind == Token::PRESERVED) claimed.insert(t.chainId);
   }
-  // Lazy `createChainIdGenerator`: A..Z then AA..ZZ, skipping anything a preserved segment claims.
-  int synthCursor = 0;
-  auto nextSynthChainId = [&]() -> string {
-    while (synthCursor < 26 + 26 * 26) {
-      string s;
-      if (synthCursor < 26) {
-        s.assign(1, static_cast<char>('A' + synthCursor));
-      } else {
-        const int idx = synthCursor - 26;
-        s.reserve(2);
-        s.push_back(static_cast<char>('A' + idx / 26));
-        s.push_back(static_cast<char>('A' + idx % 26));
-      }
-      ++synthCursor;
-      if (!claimed.count(s)) return s;
+  // `createChainIdGenerator`: A..Z then AA..ZZ, skipping anything a preserved segment claims.
+  vector<string> synth;
+  for (char c = 'A'; c <= 'Z'; ++c) {
+    const string s(1, c);
+    if (!claimed.count(s)) synth.push_back(s);
+  }
+  for (char c = 'A'; c <= 'Z' && synth.size() < 702; ++c) {
+    for (char d = 'A'; d <= 'Z'; ++d) {
+      const string s = string(1, c) + d;
+      if (!claimed.count(s)) synth.push_back(s);
     }
-    fprintf(stderr, "ran out of chain ids\n");
-    exit(1);
-  };
+  }
+  size_t synthAt = 0;
 
   struct Run { vector<Token> tokens; string chainId; };
   vector<Run> chainRuns;
-  chainRuns.reserve(nonEmpty.size());
-  std::unordered_set<string> seen;
-  seen.reserve(nonEmpty.size() * 2 + 1);
-  for (auto& runTokens : nonEmpty) {
+  std::set<string> seen;
+  for (const auto& runTokens : nonEmpty) {
     string chainId;
-    bool hasCid = false;
-    for (const Token& t : runTokens) {
-      if (t.kind != Token::PRESERVED) continue;
-      if (!hasCid) { chainId = t.chainId; hasCid = true; }
-      else if (t.chainId != chainId) {
+    std::set<string> cids;
+    for (const Token& t : runTokens) if (t.kind == Token::PRESERVED) cids.insert(t.chainId);
+    if (!cids.empty()) {
+      if (cids.size() > 1) {
         fprintf(stderr, "An output chain mixes preserved segments from multiple chains\n");
         exit(1);
       }
+      chainId = *cids.begin();
+    } else {
+      if (synthAt >= synth.size()) { fprintf(stderr, "ran out of chain ids\n"); exit(1); }
+      chainId = synth[synthAt++];
     }
-    if (!hasCid) chainId = nextSynthChainId();
-    if (!seen.insert(chainId).second) {
+    if (seen.count(chainId)) {
       fprintf(stderr, "Contig produces two separate output chains both named %s\n", chainId.c_str());
       exit(1);
     }
-    chainRuns.push_back({std::move(runTokens), std::move(chainId)});
+    seen.insert(chainId);
+    chainRuns.push_back({runTokens, chainId});
   }
 
-  // Single-pass index of input atoms by chain (avoids 3 full O(in.n()) scans per preserved token).
-  struct InChainInfo {
-    int minRes = INT32_MAX, maxRes = INT32_MIN;
-    int firstType = -1;
-    bool hasType = false, multiType = false;
-    vector<int> atoms;
+  // Single O(N) pre-index of `in` by chainId.
+  struct ChainIdx {
+    vector<int> atomIndices;
+    int minResId = INT32_MAX;
+    int maxResId = INT32_MIN;
+    int firstChainType = -1;
+    bool multiChainType = false;
   };
-  std::unordered_map<std::string_view, InChainInfo> inChains;
-  {
-    std::string_view lastC{};
-    InChainInfo* lastInfo = nullptr;
-    for (size_t i = 0; i < in.n(); ++i) {
-      const std::string_view c = in.site.chainId[i];
-      if (!lastInfo || c != lastC) {
-        lastC = c;
-        lastInfo = &inChains[c];
+  const size_t inN = in.n();
+  std::unordered_map<std::string_view, ChainIdx> chainIndex;
+  const bool inHasIid = !in.ids.chainIid.empty() && in.ids.chainIid.size() == inN;
+  bool uniformDefaultIid = true;
+  if (inN > 0) {
+    std::string_view prevCid;
+    ChainIdx* cur = nullptr;
+    for (size_t i = 0; i < inN; ++i) {
+      const std::string_view cid = in.site.chainId[i];
+      if (!cur || cid != prevCid) {
+        prevCid = cid;
+        cur = &chainIndex[cid];
       }
+      cur->atomIndices.push_back((int)i);
       const int rid = in.site.resId[i];
-      if (rid < lastInfo->minRes) lastInfo->minRes = rid;
-      if (rid > lastInfo->maxRes) lastInfo->maxRes = rid;
+      if (rid < cur->minResId) cur->minResId = rid;
+      if (rid > cur->maxResId) cur->maxResId = rid;
       const int ct = in.site.chainType[i];
-      if (!lastInfo->hasType) { lastInfo->firstType = ct; lastInfo->hasType = true; }
-      else if (ct != lastInfo->firstType) { lastInfo->multiType = true; }
-      lastInfo->atoms.push_back((int)i);
+      if (cur->firstChainType == -1) cur->firstChainType = ct;
+      else if (ct != cur->firstChainType) cur->multiChainType = true;
+      if (uniformDefaultIid && inHasIid) {
+        const string& iid = in.ids.chainIid[i];
+        if (iid.size() != cid.size() + 2 ||
+            iid.compare(0, cid.size(), cid.data(), cid.size()) != 0 ||
+            iid[cid.size()] != '_' || iid[cid.size() + 1] != '1') {
+          uniformDefaultIid = false;
+        }
+      }
     }
   }
 
-  struct Prepared {
-    bool have = false;
-    atoms::AtomArray preserved;
-    vector<int> originalResId;
-    std::map<int, std::pair<int, int>> tokenOffsets;
+  struct PreservedPiece {
+    vector<int> selected;
+    vector<int> baseResIds;
+    int firstAtomUid = 0;
+    int firstResLen = 0;
+    int lastResStart = 0;
+    int firstResId = 0;
+    int lastResId = 0;
+    int tokIdx = -1;
   };
+  struct Chunk {
+    bool isSentinel = false;
+    bool iidCanonical = false;
+    string chainId;
+    int resIdShift = 0;
+    int pieceIdx = -1;
+    vector<int> customResIds;
+    int atomUid = -1;
+    int resId = 1;
+    int segMin = 0, segMax = 0, segUid = 0;
+    int chainType = tables::CT_POLYPEPTIDE_L;
+    uint8_t isPolymer = 1;
+    int labelEntityId = 1;
+    int rootOrigAtomIdx = -1;
+    string defaultResName;
+    string finalResName;
+  };
+  struct BondEvent {
+    bool isPiece = false;
+    int pieceIdx = -1;
+    int uidU = -1, uidV = -1;
+    int type = tables::BT_SINGLE;
+    bool alive = true;
+  };
+  struct PreparedRun {
+    bool have = false;
+    vector<int> pieceIds;
+  };
+
+  vector<PreservedPiece> allPieces;
+  vector<int> atomPiece(inN, -1);
+  vector<int> atomUidOfIn(inN, -1);
+  int nextAtomUid = 0;
+
+  const vector<int>* inExpMin = nullptr;
+  if (auto it = in.ann.ints.find("annotation_expsegmin_1_residue");
+      it != in.ann.ints.end() && it->second.size() == inN) {
+    inExpMin = &it->second;
+  }
+  const vector<int>* inExpUid = nullptr;
+  if (auto it = in.ann.ints.find("_expseg_uid");
+      it != in.ann.ints.end() && it->second.size() == inN) {
+    inExpUid = &it->second;
+  }
+
   auto buildRunPreserved = [&](const Run& run) {
-    Prepared out;
-    vector<atoms::AtomArray> pieces;
-    int cursor = 0, nextResId = 1;
+    PreparedRun out;
+    int nextResId = 1;
     for (size_t tokIdx = 0; tokIdx < run.tokens.size(); ++tokIdx) {
       const Token& tok = run.tokens[tokIdx];
       if (tok.kind != Token::PRESERVED) continue;
-      auto cit = inChains.find(tok.chainId);
-      vector<int> selected;
-      if (cit != inChains.end()) {
-        const auto& info = cit->second;
-        selected.reserve(info.atoms.size());
-        for (const int idx : info.atoms) {
-          const int rid = in.site.resId[idx];
-          if (rid >= tok.start && rid <= tok.end) selected.push_back(idx);
+      auto cit = chainIndex.find(tok.chainId);
+      PreservedPiece piece;
+      piece.tokIdx = (int)tokIdx;
+      if (cit != chainIndex.end()) {
+        const vector<int>& cAtoms = cit->second.atomIndices;
+        for (const int idx : cAtoms) {
+          const int rid = in.site.resId[(size_t)idx];
+          if (rid >= tok.start && rid <= tok.end) piece.selected.push_back(idx);
         }
       }
-      if (selected.empty()) {
+      if (piece.selected.empty()) {
         fprintf(stderr, "Preserved segment '%s%d-%d' matched no atoms.\n", tok.chainId.c_str(),
                 tok.start, tok.end);
         exit(1);
       }
-      const int chainMin = cit->second.minRes, chainMax = cit->second.maxRes;
+      const int chainMin = cit->second.minResId;
+      const int chainMax = cit->second.maxResId;
       if (tok.start < chainMin || tok.end > chainMax) {
         fprintf(stderr, "Preserved segment '%s%d-%d' runs outside chain %s, whose residues are "
                         "%d-%d.\n", tok.chainId.c_str(), tok.start, tok.end, tok.chainId.c_str(),
                 chainMin, chainMax);
         exit(1);
       }
-      atoms::AtomArray segment = atoms::slice(in, selected);
-      const vector<int> rb = cif::residueSegments(segment.site);
-      for (size_t r = 0; r + 1 < rb.size(); ++r) {
-        for (int i = rb[r]; i < rb[r + 1]; ++i) segment.site.resId[i] = nextResId + (int)r;
+      const size_t m = piece.selected.size();
+      piece.baseResIds.resize(m);
+      int r = 0;
+      int lastStart = 0;
+      int firstEnd = -1;
+      for (size_t k = 0; k < m; ++k) {
+        if (k > 0) {
+          const int prev = piece.selected[k - 1], cur = piece.selected[k];
+          if (in.site.chainId[(size_t)cur] != in.site.chainId[(size_t)prev] ||
+              in.site.resId[(size_t)cur] != in.site.resId[(size_t)prev] ||
+              in.site.resName[(size_t)cur] != in.site.resName[(size_t)prev] ||
+              in.site.insCode[(size_t)cur] != in.site.insCode[(size_t)prev]) {
+            if (firstEnd < 0) firstEnd = (int)k;
+            ++r;
+            lastStart = (int)k;
+          }
+        }
+        piece.baseResIds[k] = nextResId + r;
       }
-      out.originalResId.reserve(out.originalResId.size() + selected.size());
-      for (const int idx : selected) out.originalResId.push_back(in.site.resId[idx]);
-      out.tokenOffsets[(int)tokIdx] = {cursor, cursor + (int)segment.n()};
-      cursor += (int)segment.n();
-      nextResId += (int)rb.size() - 1;
-      pieces.push_back(std::move(segment));
-    }
-    if (!pieces.empty()) {
-      out.preserved = pieces.size() == 1 ? std::move(pieces[0]) : atoms::concat(pieces);
+      if (firstEnd < 0) firstEnd = (int)m;
+      piece.firstResLen = firstEnd;
+      piece.lastResStart = lastStart;
+      piece.firstResId = piece.baseResIds.front();
+      piece.lastResId = piece.baseResIds.back();
+      nextResId += r + 1;
+
+      const int pieceId = (int)allPieces.size();
+      piece.firstAtomUid = nextAtomUid;
+      nextAtomUid += (int)m;
+      for (size_t k = 0; k < m; ++k) {
+        const int orig = piece.selected[k];
+        atomPiece[(size_t)orig] = pieceId;
+        atomUidOfIn[(size_t)orig] = piece.firstAtomUid + (int)k;
+      }
+      allPieces.push_back(std::move(piece));
+      out.pieceIds.push_back(pieceId);
       out.have = true;
     }
     return out;
@@ -731,64 +858,279 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
     int anchor = -1;
     for (const Token& t : run.tokens) {
       if (t.kind != Token::PRESERVED) continue;
-      auto cit = inChains.find(t.chainId);
-      if (cit != inChains.end()) {
-        if (cit->second.multiType) {
+      auto cit = chainIndex.find(t.chainId);
+      if (cit != chainIndex.end()) {
+        if (cit->second.multiChainType) {
           fprintf(stderr, "Input chain '%s' contains multiple ChainTypes -- a contig run anchored on "
                           "this chain can't unambiguously default an unsuffixed expandable segment's "
                           "type. Split this chain into separately-named chains upstream.\n",
                   t.chainId.c_str());
           exit(1);
         }
-        if (cit->second.hasType) anchor = cit->second.firstType;
+        if (cit->second.firstChainType >= 0) anchor = cit->second.firstChainType;
       }
       break;
     }
-    int requested = -1;
-    bool hasReq = false;
+    std::set<int> requested;
     for (const Token& t : run.tokens) {
-      if (t.kind != Token::EXPANDABLE || t.chainType < 0) continue;
-      if (!hasReq) { requested = t.chainType; hasReq = true; }
-      else if (t.chainType != requested) {
-        fprintf(stderr, "Chain run requests conflicting chain types.\n");
-        exit(1);
-      }
+      if (t.kind == Token::EXPANDABLE && t.chainType >= 0) requested.insert(t.chainType);
     }
-    if (!hasReq) return anchor >= 0 ? anchor : (int)tables::CT_POLYPEPTIDE_L;
-    if (anchor >= 0 && requested != anchor) {
-      fprintf(stderr, "An expandable segment explicitly specifies chain type %d, which disagrees "
-                      "with its run's anchor chain type %d.\n", requested, anchor);
+    if (requested.size() > 1) {
+      fprintf(stderr, "Chain run requests conflicting chain types.\n");
       exit(1);
     }
-    return requested;
+    if (requested.empty()) return anchor >= 0 ? anchor : (int)tables::CT_POLYPEPTIDE_L;
+    const int chainType = *requested.begin();
+    if (anchor >= 0 && chainType != anchor) {
+      fprintf(stderr, "An expandable segment explicitly specifies chain type %d, which disagrees "
+                      "with its run's anchor chain type %d.\n", chainType, anchor);
+      exit(1);
+    }
+    return chainType;
   };
 
   bool haveAssembled = false;
-  atoms::AtomArray assembled;
-  vector<int> originalResId;
+  bool anyExpandable = false;
+  size_t curTotalAtoms = 0;
+  size_t atomsAfterLastExp = 0;
+  int lastExpAtomUid = -1;
+  string lastExpDefaultResName;
+  int curMaxEntityId = 0;
+  int curMaxUid = -1;
+  vector<Chunk> chunks;
+  vector<BondEvent> bondEvents;
+  std::unordered_map<uint64_t, vector<int>> sentinelBondEvents;
 
-  auto processRun = [&](const Run& run, Prepared& prep) {
-    const int chainType = resolveRunChainType(run);
-    const int runStart = haveAssembled ? (int)assembled.n() : 0;
-    const int prepN = prep.have ? (int)prep.preserved.n() : 0;
-    if (prep.have) {
-      if (!haveAssembled) {
-        assembled = std::move(prep.preserved);
-      } else {
-        if (assembled.ann.ints.count("_expseg_uid") && !prep.preserved.ann.ints.count("_expseg_uid")) {
-          prep.preserved.ann.ints["_expseg_uid"].assign(prep.preserved.n(), -1);
+  auto chunkAtomCount = [&](const Chunk& c) -> int {
+    return c.isSentinel ? 1 : (int)allPieces[(size_t)c.pieceIdx].selected.size();
+  };
+  auto chunkResIdAt = [&](const Chunk& c, int localIdx) -> int {
+    if (c.isSentinel) return c.resId + c.resIdShift;
+    if (!c.customResIds.empty()) return c.customResIds[(size_t)localIdx];
+    return allPieces[(size_t)c.pieceIdx].baseResIds[(size_t)localIdx] + c.resIdShift;
+  };
+  auto chunkFirstResId = [&](const Chunk& c) -> int {
+    return chunkResIdAt(c, 0);
+  };
+  auto chunkLastResId = [&](const Chunk& c) -> int {
+    return chunkResIdAt(c, chunkAtomCount(c) - 1);
+  };
+  auto chunkChainAt = [&](const Chunk& c, int localIdx) -> string {
+    if (c.iidCanonical) return c.chainId + "_1";
+    return in.ids.chainIid[(size_t)allPieces[(size_t)c.pieceIdx].selected[(size_t)localIdx]];
+  };
+  auto chunkResNameAt = [&](const Chunk& c, int localIdx, int activeSentinelChunk) -> const string& {
+    if (c.isSentinel) {
+      return (&c == &chunks[(size_t)activeSentinelChunk]) ? c.defaultResName : c.finalResName;
+    }
+    return in.site.resName[(size_t)allPieces[(size_t)c.pieceIdx].selected[(size_t)localIdx]];
+  };
+  auto chunkInsCodeAt = [&](const Chunk& c, int localIdx) -> const string& {
+    static const string EMPTY_INS;
+    if (c.isSentinel) return EMPTY_INS;
+    return in.site.insCode[(size_t)allPieces[(size_t)c.pieceIdx].selected[(size_t)localIdx]];
+  };
+  auto chunkAtomNameAt = [&](const Chunk& c, int localIdx) -> const string& {
+    static const string UNK_ATOM = "UNK";
+    if (c.isSentinel) return UNK_ATOM;
+    return in.site.atomName[(size_t)allPieces[(size_t)c.pieceIdx].selected[(size_t)localIdx]];
+  };
+  auto chunkAtomUidAt = [&](const Chunk& c, int localIdx) -> int {
+    if (c.isSentinel) return c.atomUid;
+    return allPieces[(size_t)c.pieceIdx].firstAtomUid + localIdx;
+  };
+  auto chunkExpandableAt = [&](const Chunk& c, int localIdx) -> bool {
+    if (c.isSentinel) return c.segMin != -1;
+    const int orig = allPieces[(size_t)c.pieceIdx].selected[(size_t)localIdx];
+    return inExpMin != nullptr && (*inExpMin)[(size_t)orig] != -1;
+  };
+
+  auto stepPrev = [&](int& ci, int& li) -> bool {
+    if (li > 0) { --li; return true; }
+    if (ci > 0) { --ci; li = chunkAtomCount(chunks[(size_t)ci]) - 1; return true; }
+    return false;
+  };
+  auto stepNext = [&](int& ci, int& li) -> bool {
+    if (li + 1 < chunkAtomCount(chunks[(size_t)ci])) { ++li; return true; }
+    if (ci + 1 < (int)chunks.size()) { ++ci; li = 0; return true; }
+    return false;
+  };
+
+  auto symbolicInstallSentinelBonds = [&](size_t sentChunkIdx, const string& sentinelChainId,
+                                          const string& sentinelChainIdentifier,
+                                          int sentinelChainType, int sentinelUid) {
+    const std::pair<string, string> p = cif::polymerizationAtoms("", sentinelChainType);
+    if (p.first.empty() || p.second.empty()) return;
+    const string& termName = p.first;
+    const string& startName = p.second;
+
+    int prevUid = -1, nextUid = -1;
+    if (uniformDefaultIid) {
+      if (sentChunkIdx > 0) {
+        const Chunk& prevC = chunks[sentChunkIdx - 1];
+        if (prevC.chainId == sentinelChainId) {
+          if (prevC.isSentinel) {
+            if (prevC.segMin != -1) prevUid = prevC.atomUid;
+          } else {
+            const PreservedPiece& pp = allPieces[(size_t)prevC.pieceIdx];
+            const int ps = pp.lastResStart, pe = (int)pp.selected.size();
+            for (int k = ps; k < pe; ++k) {
+              const int orig = pp.selected[(size_t)k];
+              if (in.site.atomName[(size_t)orig] == termName ||
+                  (pe - ps == 1 && inExpMin && (*inExpMin)[(size_t)orig] != -1)) {
+                prevUid = pp.firstAtomUid + k;
+                break;
+              }
+            }
+          }
         }
-        assembled = atoms::concat({assembled, prep.preserved});
       }
+      if (sentChunkIdx + 1 < chunks.size()) {
+        const Chunk& nextC = chunks[sentChunkIdx + 1];
+        if (nextC.chainId == sentinelChainId) {
+          if (nextC.isSentinel) {
+            if (nextC.segMin != -1) nextUid = nextC.atomUid;
+          } else {
+            const PreservedPiece& np = allPieces[(size_t)nextC.pieceIdx];
+            const int ns = 0, ne = np.firstResLen;
+            for (int k = ns; k < ne; ++k) {
+              const int orig = np.selected[(size_t)k];
+              if (in.site.atomName[(size_t)orig] == startName ||
+                  (ne - ns == 1 && inExpMin && (*inExpMin)[(size_t)orig] != -1)) {
+                nextUid = np.firstAtomUid + k;
+                break;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // Exact residue-boundary walk handling arbitrary custom `in.ids.chainIid` (including
+      // resId/resName collisions across chunk boundaries).
+      const int activeIdx = (int)sentChunkIdx;
+      auto sameResPos = [&](int ci1, int li1, int ci2, int li2) {
+        const Chunk& c1 = chunks[(size_t)ci1];
+        const Chunk& c2 = chunks[(size_t)ci2];
+        return c1.chainId == c2.chainId &&
+               chunkResIdAt(c1, li1) == chunkResIdAt(c2, li2) &&
+               chunkResNameAt(c1, li1, activeIdx) == chunkResNameAt(c2, li2, activeIdx) &&
+               chunkInsCodeAt(c1, li1) == chunkInsCodeAt(c2, li2);
+      };
+      int rsCi = activeIdx, rsLi = 0;
+      {
+        int pci = rsCi, pli = rsLi;
+        while (stepPrev(pci, pli) && sameResPos(pci, pli, rsCi, rsLi)) {
+          rsCi = pci; rsLi = pli;
+        }
+      }
+      int reCi = activeIdx, reLi = 0;
+      {
+        int nci = reCi, nli = reLi;
+        while (stepNext(nci, nli) && sameResPos(reCi, reLi, nci, nli)) {
+          reCi = nci; reLi = nli;
+        }
+      }
+      // Previous residue ends at stepPrev(rsCi, rsLi).
+      {
+        int peCi = rsCi, peLi = rsLi;
+        if (stepPrev(peCi, peLi)) {
+          int psCi = peCi, psLi = peLi;
+          int resLen = 1;
+          int pci = psCi, pli = psLi;
+          while (stepPrev(pci, pli) && sameResPos(pci, pli, psCi, psLi)) {
+            psCi = pci; psLi = pli; ++resLen;
+          }
+          if (chunkChainAt(chunks[(size_t)psCi], psLi) == sentinelChainIdentifier) {
+            int ci = psCi, li = psLi;
+            for (int step = 0; step < resLen; ++step) {
+              const Chunk& c = chunks[(size_t)ci];
+              if (chunkAtomNameAt(c, li) == termName || (resLen == 1 && chunkExpandableAt(c, li))) {
+                prevUid = chunkAtomUidAt(c, li);
+                break;
+              }
+              if (step + 1 < resLen) stepNext(ci, li);
+            }
+          }
+        }
+      }
+      // Next residue starts at stepNext(reCi, reLi).
+      {
+        int nsCi = reCi, nsLi = reLi;
+        if (stepNext(nsCi, nsLi)) {
+          int neCi = nsCi, neLi = nsLi;
+          int resLen = 1;
+          int nci = neCi, nli = neLi;
+          while (stepNext(nci, nli) && sameResPos(neCi, neLi, nci, nli)) {
+            neCi = nci; neLi = nli; ++resLen;
+          }
+          if (chunkChainAt(chunks[(size_t)nsCi], nsLi) == sentinelChainIdentifier) {
+            int ci = nsCi, li = nsLi;
+            for (int step = 0; step < resLen; ++step) {
+              const Chunk& c = chunks[(size_t)ci];
+              if (chunkAtomNameAt(c, li) == startName || (resLen == 1 && chunkExpandableAt(c, li))) {
+                nextUid = chunkAtomUidAt(c, li);
+                break;
+              }
+              if (step + 1 < resLen) stepNext(ci, li);
+            }
+          }
+        }
+      }
+    }
+
+    if (prevUid < 0 && nextUid < 0) return;
+    if (prevUid >= 0 && nextUid >= 0) {
+      auto it = sentinelBondEvents.find(detail::bondPairKey(prevUid, nextUid));
+      if (it != sentinelBondEvents.end()) {
+        for (const int evIdx : it->second) bondEvents[(size_t)evIdx].alive = false;
+        it->second.clear();
+      }
+    }
+    auto hasAliveBond = [&](int x, int y) {
+      auto it = sentinelBondEvents.find(detail::bondPairKey(x, y));
+      if (it == sentinelBondEvents.end()) return false;
+      for (const int evIdx : it->second) {
+        if (bondEvents[(size_t)evIdx].alive) return true;
+      }
+      return false;
+    };
+    auto addSentinelBond = [&](int x, int y) {
+      if (hasAliveBond(x, y)) return;
+      const int evIdx = (int)bondEvents.size();
+      bondEvents.push_back(BondEvent{false, -1, x, y, tables::BT_SINGLE, true});
+      sentinelBondEvents[detail::bondPairKey(x, y)].push_back(evIdx);
+    };
+    if (prevUid >= 0) addSentinelBond(prevUid, sentinelUid);
+    if (nextUid >= 0) addSentinelBond(sentinelUid, nextUid);
+  };
+
+  auto processRun = [&](const Run& run, const PreparedRun& prep) {
+    const int runChainType = resolveRunChainType(run);
+    std::map<int, size_t> liveChunk;
+    if (prep.have) {
       haveAssembled = true;
-      originalResId.insert(originalResId.end(), prep.originalResId.begin(),
-                           prep.originalResId.end());
+      for (const int pieceId : prep.pieceIds) {
+        const PreservedPiece& piece = allPieces[(size_t)pieceId];
+        for (const int orig : piece.selected) {
+          if (in.site.labelEntityId[(size_t)orig] > curMaxEntityId) {
+            curMaxEntityId = in.site.labelEntityId[(size_t)orig];
+          }
+          if (inExpUid && (*inExpUid)[(size_t)orig] > curMaxUid) {
+            curMaxUid = (*inExpUid)[(size_t)orig];
+          }
+        }
+        Chunk c;
+        c.isSentinel = false;
+        c.iidCanonical = !inHasIid || uniformDefaultIid;
+        c.chainId = run.chainId;
+        c.pieceIdx = pieceId;
+        liveChunk[piece.tokIdx] = chunks.size();
+        chunks.push_back(std::move(c));
+        curTotalAtoms += piece.selected.size();
+        bondEvents.push_back(BondEvent{true, pieceId, -1, -1, 0, true});
+      }
     }
-    int runTail = runStart + prepN;
-    std::map<int, std::pair<int, int>> live;
-    for (const auto& [idx, se] : prep.tokenOffsets) {
-      live[idx] = {runStart + se.first, runStart + se.second};
-    }
+
     bool firstExpandable = true;
     for (size_t tokIdx = 0; tokIdx < run.tokens.size(); ++tokIdx) {
       const Token& tok = run.tokens[tokIdx];
@@ -797,57 +1139,274 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
       for (size_t j = tokIdx + 1; j < run.tokens.size(); ++j) {
         if (run.tokens[j].kind == Token::PRESERVED) { nextIdx = (int)j; break; }
       }
-      int insertPosition = 0;
+      bool isNewChain = false;
+      bool insertBefore = true;
+      size_t insertChunkPos = chunks.size();
       if (nextIdx >= 0) {
-        const int atomIdx = live[nextIdx].first;
-        assembled = insertExpandableSegment(&assembled, tok.segMin, tok.segMax,
-                                            InsertWhere{atomIdx, true, false, "", -1});
-        insertPosition = atomIdx;
-      } else if (!live.empty()) {
-        const int atomIdx = runTail - 1;
-        assembled = insertExpandableSegment(&assembled, tok.segMin, tok.segMax,
-                                            InsertWhere{atomIdx, false, false, "", -1});
-        insertPosition = atomIdx + 1;
+        insertChunkPos = liveChunk[nextIdx];
+        insertBefore = true;
+      } else if (!liveChunk.empty()) {
+        insertChunkPos = chunks.size();
+        insertBefore = false;
       } else if (firstExpandable) {
-        assembled = insertExpandableSegment(haveAssembled ? &assembled : nullptr, tok.segMin,
-                                            tok.segMax,
-                                            InsertWhere{-1, true, true, run.chainId, chainType});
+        isNewChain = true;
+        insertChunkPos = chunks.size();
         haveAssembled = true;
-        insertPosition = runTail;
       } else {
-        assembled = insertExpandableSegment(&assembled, tok.segMin, tok.segMax,
-                                            InsertWhere{runTail - 1, false, false, "", -1});
-        insertPosition = runTail;
+        insertChunkPos = chunks.size();
+        insertBefore = false;
       }
+
+      const int segUid = ++curMaxUid;
+      const int sentUid = nextAtomUid++;
+      const string defaultResName = std::to_string(tok.segMin) + "-" + std::to_string(tok.segMax);
+      const string finalResName = tok.name.empty() ? defaultResName : tok.name;
+
+      Chunk sent;
+      sent.isSentinel = true;
+      sent.iidCanonical = true;
+      sent.atomUid = sentUid;
+      sent.segMin = tok.segMin;
+      sent.segMax = tok.segMax;
+      sent.segUid = segUid;
+      sent.defaultResName = defaultResName;
+      sent.finalResName = finalResName;
+
+      bool needsShift = false;
+      string chainIdentifier;
+
+      if (isNewChain) {
+        sent.chainId = run.chainId;
+        sent.resId = 1;
+        sent.chainType = runChainType >= 0 ? runChainType : tables::CT_POLYPEPTIDE_L;
+        sent.isPolymer = sent.chainType <= tables::CT_RNA ? 1 : 0;
+        if (!chunks.empty()) {
+          const Chunk& srcC = chunks.back();
+          if (srcC.isSentinel) {
+            sent.rootOrigAtomIdx = srcC.rootOrigAtomIdx;
+          } else {
+            sent.rootOrigAtomIdx = allPieces[(size_t)srcC.pieceIdx].selected.back();
+          }
+          if (sent.chainId != srcC.chainId) {
+            sent.labelEntityId = curMaxEntityId + 1;
+          } else {
+            sent.labelEntityId = srcC.isSentinel
+                                     ? srcC.labelEntityId
+                                     : in.site.labelEntityId[(size_t)sent.rootOrigAtomIdx];
+          }
+        } else {
+          sent.rootOrigAtomIdx = -1;
+          sent.labelEntityId = 1;
+        }
+        if (sent.labelEntityId > curMaxEntityId) curMaxEntityId = sent.labelEntityId;
+        chunks.push_back(std::move(sent));
+        ++curTotalAtoms;
+      } else {
+        const size_t srcChunkIdx = insertBefore ? insertChunkPos : insertChunkPos - 1;
+        const Chunk& srcC = chunks[srcChunkIdx];
+        const int srcLocalIdx = insertBefore ? 0 : chunkAtomCount(srcC) - 1;
+        sent.chainId = srcC.chainId;
+        if (srcC.isSentinel) {
+          sent.rootOrigAtomIdx = srcC.rootOrigAtomIdx;
+          sent.chainType = srcC.chainType;
+          sent.isPolymer = srcC.isPolymer;
+          sent.labelEntityId = srcC.labelEntityId;
+        } else {
+          const int orig = allPieces[(size_t)srcC.pieceIdx].selected[(size_t)srcLocalIdx];
+          sent.rootOrigAtomIdx = orig;
+          sent.chainType = in.site.chainType[(size_t)orig];
+          sent.isPolymer = in.site.isPolymer[(size_t)orig];
+          sent.labelEntityId = in.site.labelEntityId[(size_t)orig];
+        }
+        chainIdentifier = uniformDefaultIid ? sent.chainId : chunkChainAt(srcC, srcLocalIdx);
+
+        bool hasBefore = false, hasAfter = false;
+        int prevResId = 0, nextResId = 0, firstResId = 0;
+        if (uniformDefaultIid) {
+          for (size_t ci = insertChunkPos; ci > 0; --ci) {
+            if (chunks[ci - 1].chainId == sent.chainId) {
+              hasBefore = true;
+              prevResId = chunkLastResId(chunks[ci - 1]);
+              break;
+            }
+          }
+          for (size_t ci = insertChunkPos; ci < chunks.size(); ++ci) {
+            if (chunks[ci].chainId == sent.chainId) {
+              hasAfter = true;
+              nextResId = chunkFirstResId(chunks[ci]);
+              break;
+            }
+          }
+          if (!hasBefore) firstResId = nextResId;
+        } else {
+          for (size_t ci = insertChunkPos; ci > 0 && !hasBefore; --ci) {
+            const Chunk& c = chunks[ci - 1];
+            if (c.iidCanonical) {
+              if (c.chainId + "_1" == chainIdentifier) {
+                hasBefore = true;
+                prevResId = chunkLastResId(c);
+              }
+            } else {
+              const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+              for (int k = (int)pp.selected.size() - 1; k >= 0; --k) {
+                if (in.ids.chainIid[(size_t)pp.selected[(size_t)k]] == chainIdentifier) {
+                  hasBefore = true;
+                  prevResId = chunkResIdAt(c, k);
+                  break;
+                }
+              }
+            }
+          }
+          for (size_t ci = insertChunkPos; ci < chunks.size() && !hasAfter; ++ci) {
+            const Chunk& c = chunks[ci];
+            if (c.iidCanonical) {
+              if (c.chainId + "_1" == chainIdentifier) {
+                hasAfter = true;
+                nextResId = chunkFirstResId(c);
+              }
+            } else {
+              const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+              for (int k = 0; k < (int)pp.selected.size(); ++k) {
+                if (in.ids.chainIid[(size_t)pp.selected[(size_t)k]] == chainIdentifier) {
+                  hasAfter = true;
+                  nextResId = chunkResIdAt(c, k);
+                  break;
+                }
+              }
+            }
+          }
+          if (!hasBefore) firstResId = nextResId;
+        }
+
+        if (hasBefore) {
+          if (prevResId == std::numeric_limits<int>::max())
+            throw std::runtime_error("insertExpandableSegment: residue ID overflow (INT_MAX)");
+          if (hasAfter) {
+            if ((int64_t)nextResId > (int64_t)prevResId + 1) {
+              sent.resId = nextResId - 1;
+              needsShift = false;
+            } else {
+              sent.resId = prevResId + 1;
+              needsShift = true;
+            }
+          } else {
+            sent.resId = prevResId + 1;
+            needsShift = true;
+          }
+        } else {
+          if (firstResId > 0) {
+            sent.resId = firstResId - 1;
+            needsShift = false;
+          } else {
+            sent.resId = firstResId;
+            needsShift = true;
+          }
+        }
+
+        const int sentinelResIdVal = sent.resId;
+        const int sentinelChainTypeVal = sent.chainType;
+        const string sentinelChainIdVal = sent.chainId;
+        chunks.insert(chunks.begin() + (ptrdiff_t)insertChunkPos, std::move(sent));
+        for (auto& [k, cIdx] : liveChunk) {
+          if (cIdx >= insertChunkPos) ++cIdx;
+        }
+        ++curTotalAtoms;
+
+        if (needsShift) {
+          auto shiftCanonicalChunk = [&](Chunk& c) {
+            if (c.isSentinel) {
+              const int r = c.resId + c.resIdShift;
+              if (r >= sentinelResIdVal) {
+                if (r == std::numeric_limits<int>::max())
+                  throw std::runtime_error("insertExpandableSegment: residue ID overflow while shifting");
+                ++c.resIdShift;
+              }
+            } else if (c.customResIds.empty()) {
+              const int lo = allPieces[(size_t)c.pieceIdx].firstResId + c.resIdShift;
+              const int hi = allPieces[(size_t)c.pieceIdx].lastResId + c.resIdShift;
+              if (hi < sentinelResIdVal) return;
+              if (lo >= sentinelResIdVal) {
+                if (hi == std::numeric_limits<int>::max())
+                  throw std::runtime_error("insertExpandableSegment: residue ID overflow while shifting");
+                ++c.resIdShift;
+              } else {
+                const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+                c.customResIds.resize(pp.baseResIds.size());
+                for (size_t k = 0; k < pp.baseResIds.size(); ++k) {
+                  int r = pp.baseResIds[k] + c.resIdShift;
+                  if (r >= sentinelResIdVal) {
+                    if (r == std::numeric_limits<int>::max())
+                      throw std::runtime_error("insertExpandableSegment: residue ID overflow while shifting");
+                    ++r;
+                  }
+                  c.customResIds[k] = r;
+                }
+                c.resIdShift = 0;
+              }
+            } else {
+              for (int& r : c.customResIds) {
+                if (r >= sentinelResIdVal) {
+                  if (r == std::numeric_limits<int>::max())
+                    throw std::runtime_error("insertExpandableSegment: residue ID overflow while shifting");
+                  ++r;
+                }
+              }
+            }
+          };
+
+          for (size_t ci = insertChunkPos + 1; ci < chunks.size(); ++ci) {
+            Chunk& c = chunks[ci];
+            if (uniformDefaultIid) {
+              if (c.chainId != sentinelChainIdVal) continue;
+              shiftCanonicalChunk(c);
+            } else if (c.iidCanonical) {
+              if (c.chainId + "_1" != chainIdentifier) continue;
+              shiftCanonicalChunk(c);
+            } else {
+              const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+              if (c.customResIds.empty()) {
+                c.customResIds.resize(pp.baseResIds.size());
+                for (size_t k = 0; k < pp.baseResIds.size(); ++k) {
+                  c.customResIds[k] = pp.baseResIds[k] + c.resIdShift;
+                }
+                c.resIdShift = 0;
+              }
+              for (size_t k = 0; k < pp.selected.size(); ++k) {
+                if (in.ids.chainIid[(size_t)pp.selected[k]] == chainIdentifier &&
+                    c.customResIds[k] >= sentinelResIdVal) {
+                  if (c.customResIds[k] == std::numeric_limits<int>::max())
+                    throw std::runtime_error("insertExpandableSegment: residue ID overflow while shifting");
+                  ++c.customResIds[k];
+                }
+              }
+            }
+          }
+        }
+
+        symbolicInstallSentinelBonds(insertChunkPos, sentinelChainIdVal, chainIdentifier,
+                                     sentinelChainTypeVal, sentUid);
+      }
+
+      if (!uniformDefaultIid) {
+        for (Chunk& c : chunks) c.iidCanonical = true;
+      }
+      anyExpandable = true;
+      atomsAfterLastExp = curTotalAtoms;
+      lastExpAtomUid = sentUid;
+      lastExpDefaultResName = defaultResName;
       firstExpandable = false;
-      originalResId.insert(originalResId.begin() + insertPosition, EXPANDABLE_SEGMENT_RES_ID);
-      for (auto& [k, se] : live) {
-        if (se.first >= insertPosition) ++se.first;
-        if (se.second >= insertPosition) ++se.second;
-      }
-      ++runTail;
-      assembled.site.resName[insertPosition] =
-          tok.name.empty() ? std::to_string(tok.segMin) + "-" + std::to_string(tok.segMax)
-                           : tok.name;
     }
   };
 
-  vector<std::pair<Run, Prepared>> pending;
+  vector<std::pair<Run, PreparedRun>> pending;
   for (const Run& run : chainRuns) {
-    Prepared prep = buildRunPreserved(run);
+    PreparedRun prep = buildRunPreserved(run);
     if (!haveAssembled && !prep.have) { pending.push_back({run, std::move(prep)}); continue; }
     processRun(run, prep);
-    const int unblocked = (int)assembled.n();
+    const size_t unblockedChunks = chunks.size();
     for (auto& [prun, pprep] : pending) processRun(prun, pprep);
     if (!pending.empty()) {
-      vector<int> reorder;
-      reorder.reserve(assembled.n());
-      for (int i = unblocked; i < (int)assembled.n(); ++i) reorder.push_back(i);
-      for (int i = 0; i < unblocked; ++i) reorder.push_back(i);
-      assembled = atoms::slice(assembled, reorder);
-      vector<int> moved(reorder.size());
-      for (size_t i = 0; i < reorder.size(); ++i) moved[i] = originalResId[reorder[i]];
-      originalResId = std::move(moved);
+      std::rotate(chunks.begin(), chunks.begin() + (ptrdiff_t)unblockedChunks, chunks.end());
     }
     pending.clear();
   }
@@ -856,38 +1415,343 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
     pending.clear();
   }
 
-  // Every chain's lowest residue number becomes 1 (single pass min + single pass shift).
-  if (assembled.n() > 0) {
-    std::unordered_map<std::string_view, int> minByChain;
-    std::string_view lastC{};
-    int* lastMin = nullptr;
-    for (size_t i = 0; i < assembled.n(); ++i) {
-      const std::string_view c = assembled.site.chainId[i];
-      if (!lastMin || c != lastC) {
-        lastC = c;
-        auto [it, inserted] = minByChain.emplace(c, INT32_MAX);
-        (void)inserted;
-        lastMin = &it->second;
-      }
-      if (assembled.site.resId[i] < *lastMin) *lastMin = assembled.site.resId[i];
+  // Single pre-sized materialization of `assembled` and `originalResId`.
+  const size_t totalN = curTotalAtoms;
+  atoms::AtomArray assembled;
+  vector<int> originalResId(totalN);
+  vector<int> uidToFinalPos((size_t)nextAtomUid, -1);
+
+  if (inN == 0) {
+    assembled.site.n = totalN;
+    atoms::forEachColumn(assembled, [totalN](auto& column) {
+      using V = std::decay_t<decltype(column)>;
+      if constexpr (std::is_same_v<V, vector<string>>) column.assign(totalN, string());
+      else if constexpr (std::is_same_v<V, vector<double>>) column.assign(totalN, 0.0);
+      else column.assign(totalN, 0);
+    });
+    assembled.site.atomId.assign(totalN, 1);
+    assembled.site.labelAltId.assign(totalN, ".");
+    vector<int>& segMinCol = assembled.ann.ints["annotation_expsegmin_1_residue"];
+    vector<int>& segMaxCol = assembled.ann.ints["annotation_expsegmax_1_residue"];
+    vector<int>& segUidCol = assembled.ann.ints["_expseg_uid"];
+    segMinCol.resize(totalN);
+    segMaxCol.resize(totalN);
+    segUidCol.resize(totalN);
+    for (size_t pos = 0; pos < totalN; ++pos) {
+      const Chunk& c = chunks[pos];
+      uidToFinalPos[(size_t)c.atomUid] = (int)pos;
+      detail::writeSentinelSiteOverrides(assembled.site, pos, c.chainId, c.finalResName,
+                                         c.resId + c.resIdShift, c.chainType, c.isPolymer,
+                                         c.labelEntityId);
+      segMinCol[pos] = c.segMin;
+      segMaxCol[pos] = c.segMax;
+      segUidCol[pos] = c.segUid;
+      originalResId[pos] = EXPANDABLE_SEGMENT_RES_ID;
     }
-    bool anyShift = false;
-    for (const auto& [c, m] : minByChain) {
-      if (m != 1) { anyShift = true; break; }
-    }
-    if (anyShift) {
-      lastMin = nullptr;
-      for (size_t i = 0; i < assembled.n(); ++i) {
-        const std::string_view c = assembled.site.chainId[i];
-        if (!lastMin || c != lastC) {
-          lastC = c;
-          lastMin = &minByChain.find(c)->second;
+  } else {
+    assembled.site.n = totalN;
+    assembled.site.noBFactorColumn = in.site.noBFactorColumn;
+    assembled.site.extra = in.site.extra;
+
+    vector<int> gatherIdx(totalN);
+    {
+      size_t pos = 0;
+      for (const Chunk& c : chunks) {
+        if (c.isSentinel) {
+          uidToFinalPos[(size_t)c.atomUid] = (int)pos;
+          gatherIdx[pos] = c.rootOrigAtomIdx;
+          originalResId[pos] = EXPANDABLE_SEGMENT_RES_ID;
+          ++pos;
+        } else {
+          const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+          for (size_t k = 0; k < pp.selected.size(); ++k) {
+            const int orig = pp.selected[k];
+            uidToFinalPos[(size_t)(pp.firstAtomUid + (int)k)] = (int)pos;
+            gatherIdx[pos] = orig;
+            originalResId[pos] = in.site.resId[(size_t)orig];
+            ++pos;
+          }
         }
-        assembled.site.resId[i] += 1 - *lastMin;
+      }
+    }
+
+    const bool skipIdsGather = anyExpandable && atomsAfterLastExp == totalN;
+    auto isIdsCol = [&](const void* ptr) -> bool {
+      return ptr == &assembled.ids.pnUnitId || ptr == &assembled.ids.chainIid ||
+             ptr == &assembled.ids.pnUnitIid || ptr == &assembled.ids.moleculeId ||
+             ptr == &assembled.ids.chainEntity || ptr == &assembled.ids.pnUnitEntity ||
+             ptr == &assembled.ids.moleculeEntity || ptr == &assembled.ids.moleculeIid;
+    };
+    // Detect contiguous source spans in `gatherIdx` once so each column copies contiguous runs
+    // directly (enabling memcpy for POD columns and avoiding default-init on strings).
+    struct GatherSpan {
+      int srcStart;
+      int len;
+    };
+    vector<GatherSpan> gatherSpans;
+    if (totalN > 0) {
+      int runStart = gatherIdx[0];
+      int runLen = 1;
+      for (size_t pos = 1; pos < totalN; ++pos) {
+        if (gatherIdx[pos] == runStart + runLen) {
+          ++runLen;
+        } else {
+          gatherSpans.push_back({runStart, runLen});
+          runStart = gatherIdx[pos];
+          runLen = 1;
+        }
+      }
+      gatherSpans.push_back({runStart, runLen});
+    }
+    atoms::forEachColumnPair(assembled, in, [&](auto& dst, const auto& src) {
+      if (src.size() != inN) return;
+      if (static_cast<const void*>(&dst) == &assembled.site.resId) return;
+      if (skipIdsGather && isIdsCol(&dst)) return;
+      dst.reserve(totalN);
+      for (const GatherSpan& sp : gatherSpans) {
+        dst.insert(dst.end(), src.begin() + sp.srcStart, src.begin() + sp.srcStart + sp.len);
+      }
+    });
+
+    // Apply preserved resIds and sentinel site overrides in one pass over chunks.
+    assembled.site.resId.resize(totalN);
+    {
+      size_t pos = 0;
+      for (const Chunk& c : chunks) {
+        if (c.isSentinel) {
+          detail::writeSentinelSiteOverrides(assembled.site, pos, c.chainId, c.finalResName,
+                                             c.resId + c.resIdShift, c.chainType, c.isPolymer,
+                                             c.labelEntityId);
+          ++pos;
+        } else {
+          const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+          if (c.customResIds.empty()) {
+            const int sh = c.resIdShift;
+            for (size_t k = 0; k < pp.baseResIds.size(); ++k) {
+              assembled.site.resId[pos + k] = pp.baseResIds[k] + sh;
+            }
+          } else {
+            for (size_t k = 0; k < c.customResIds.size(); ++k) {
+              assembled.site.resId[pos + k] = c.customResIds[k];
+            }
+          }
+          pos += pp.selected.size();
+        }
+      }
+    }
+
+    // Materialize annotations.
+    const bool hasCondIndex = in.ann.ints.count("condition_index_1_residue") != 0;
+    for (const auto& [key, v] : in.ann.ints) {
+      if (v.size() != inN) {
+        if (!anyExpandable) assembled.ann.ints[key];
+        continue;
+      }
+      vector<int>& dst = assembled.ann.ints[key];
+      dst.resize(totalN);
+      const bool isMin = key == "annotation_expsegmin_1_residue";
+      const bool isMax = key == "annotation_expsegmax_1_residue";
+      const bool isUid = key == "_expseg_uid";
+      const int defVal = (isMin || isMax || isUid) ? 0 : detail::sentinelIntDefault(key, hasCondIndex);
+      size_t pos = 0;
+      for (const Chunk& c : chunks) {
+        if (c.isSentinel) {
+          dst[pos++] = isMin ? c.segMin : (isMax ? c.segMax : (isUid ? c.segUid : defVal));
+        } else {
+          const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+          for (size_t k = 0; k < pp.selected.size(); ++k) {
+            dst[pos++] = v[(size_t)pp.selected[k]];
+          }
+        }
+      }
+    }
+    if (anyExpandable) {
+      auto ensureExpInt = [&](const char* key, int kind) {
+        if (in.ann.ints.count(key) && in.ann.ints.at(key).size() == inN) return;
+        vector<int>& dst = assembled.ann.ints[key];
+        dst.assign(totalN, -1);
+        size_t pos = 0;
+        for (const Chunk& c : chunks) {
+          if (c.isSentinel) {
+            dst[pos++] = kind == 0 ? c.segMin : (kind == 1 ? c.segMax : c.segUid);
+          } else {
+            pos += allPieces[(size_t)c.pieceIdx].selected.size();
+          }
+        }
+      };
+      ensureExpInt("annotation_expsegmin_1_residue", 0);
+      ensureExpInt("annotation_expsegmax_1_residue", 1);
+      ensureExpInt("_expseg_uid", 2);
+    }
+    for (const auto& [key, v] : in.ann.floats) {
+      const double defVal = detail::sentinelFloatDefault(key);
+      if (v.size() == inN) {
+        vector<double>& dst = assembled.ann.floats[key];
+        dst.resize(totalN);
+        size_t pos = 0;
+        for (const Chunk& c : chunks) {
+          if (c.isSentinel) {
+            dst[pos++] = defVal;
+          } else {
+            const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+            for (size_t k = 0; k < pp.selected.size(); ++k) {
+              dst[pos++] = v[(size_t)pp.selected[k]];
+            }
+          }
+        }
+      } else if (v.size() == inN * 3) {
+        vector<double>& dst = assembled.ann.floats[key];
+        dst.resize(totalN * 3);
+        size_t pos = 0;
+        for (const Chunk& c : chunks) {
+          if (c.isSentinel) {
+            dst[pos * 3] = defVal;
+            dst[pos * 3 + 1] = defVal;
+            dst[pos * 3 + 2] = defVal;
+            ++pos;
+          } else {
+            const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+            for (size_t k = 0; k < pp.selected.size(); ++k) {
+              const size_t srcBase = (size_t)pp.selected[k] * 3;
+              dst[pos * 3] = v[srcBase];
+              dst[pos * 3 + 1] = v[srcBase + 1];
+              dst[pos * 3 + 2] = v[srcBase + 2];
+              ++pos;
+            }
+          }
+        }
+      } else if (!anyExpandable) {
+        assembled.ann.floats[key];
+      }
+    }
+    for (const auto& [key, v] : in.ann.strings) {
+      if (v.size() != inN) {
+        if (!anyExpandable) assembled.ann.strings[key];
+        continue;
+      }
+      vector<string>& dst = assembled.ann.strings[key];
+      dst.resize(totalN);
+      const string defVal = detail::sentinelStringDefault(key);
+      size_t pos = 0;
+      for (const Chunk& c : chunks) {
+        if (c.isSentinel) {
+          dst[pos++] = defVal;
+        } else {
+          const PreservedPiece& pp = allPieces[(size_t)c.pieceIdx];
+          for (size_t k = 0; k < pp.selected.size(); ++k) {
+            dst[pos++] = v[(size_t)pp.selected[k]];
+          }
+        }
       }
     }
   }
-  return {std::move(assembled), std::move(originalResId)};
+
+  // Single O(E) bucketing pass over `in.bonds`, then emit in exact `bondEvents` order.
+  vector<vector<cif::Bond>> pieceBonds(allPieces.size());
+  size_t totalSurvivingBonds = 0;
+  for (const cif::Bond& b : in.bonds) {
+    if (b.u < 0 || (size_t)b.u >= inN || b.v < 0 || (size_t)b.v >= inN) continue;
+    const int pu = atomPiece[(size_t)b.u];
+    if (pu >= 0 && pu == atomPiece[(size_t)b.v]) {
+      pieceBonds[(size_t)pu].push_back(
+          cif::Bond{atomUidOfIn[(size_t)b.u], atomUidOfIn[(size_t)b.v], b.type});
+      ++totalSurvivingBonds;
+    }
+  }
+  assembled.bonds.reserve(totalSurvivingBonds + bondEvents.size());
+  for (const BondEvent& ev : bondEvents) {
+    if (ev.isPiece) {
+      for (const cif::Bond& b : pieceBonds[(size_t)ev.pieceIdx]) {
+        const int nu = uidToFinalPos[(size_t)b.u];
+        const int nv = uidToFinalPos[(size_t)b.v];
+        assembled.bonds.push_back(cif::Bond{std::min(nu, nv), std::max(nu, nv), b.type});
+      }
+    } else if (ev.alive) {
+      const int nu = uidToFinalPos[(size_t)ev.uidU];
+      const int nv = uidToFinalPos[(size_t)ev.uidV];
+      assembled.bonds.push_back(cif::Bond{std::min(nu, nv), std::max(nu, nv), ev.type});
+    }
+  }
+
+  // At most one `cif::computeIds` call, matching stock's exact state at the last expandable segment
+  // (before final chain renumbering and while the last sentinel still carries its `min-max` resName).
+  if (anyExpandable) {
+    const int lastExpFinalPos = uidToFinalPos[(size_t)lastExpAtomUid];
+    string savedLastResName;
+    savedLastResName.swap(assembled.site.resName[(size_t)lastExpFinalPos]);
+    assembled.site.resName[(size_t)lastExpFinalPos] = lastExpDefaultResName;
+
+    if (atomsAfterLastExp == totalN) {
+      assembled.ids = cif::computeIds(assembled.site, assembled.bonds);
+    } else {
+      const size_t m = atomsAfterLastExp;
+      cif::AtomSite subSite;
+      subSite.n = m;
+      subSite.chainId.assign(assembled.site.chainId.begin(), assembled.site.chainId.begin() + (ptrdiff_t)m);
+      subSite.isPolymer.assign(assembled.site.isPolymer.begin(), assembled.site.isPolymer.begin() + (ptrdiff_t)m);
+      subSite.resId.assign(assembled.site.resId.begin(), assembled.site.resId.begin() + (ptrdiff_t)m);
+      subSite.resName.assign(assembled.site.resName.begin(), assembled.site.resName.begin() + (ptrdiff_t)m);
+      subSite.atomName.assign(assembled.site.atomName.begin(), assembled.site.atomName.begin() + (ptrdiff_t)m);
+      vector<cif::Bond> subBonds;
+      subBonds.reserve(assembled.bonds.size());
+      for (const cif::Bond& b : assembled.bonds) {
+        if (b.u < (int)m && b.v < (int)m) subBonds.push_back(b);
+      }
+      cif::Ids subIds = cif::computeIds(subSite, subBonds);
+      auto spliceIds = [m](auto& dst, auto& prefix) {
+        if (dst.empty()) {
+          dst = std::move(prefix);
+        } else {
+          for (size_t i = 0; i < m; ++i) dst[i] = std::move(prefix[i]);
+        }
+      };
+      spliceIds(assembled.ids.pnUnitId, subIds.pnUnitId);
+      spliceIds(assembled.ids.chainIid, subIds.chainIid);
+      spliceIds(assembled.ids.pnUnitIid, subIds.pnUnitIid);
+      spliceIds(assembled.ids.moleculeId, subIds.moleculeId);
+      spliceIds(assembled.ids.chainEntity, subIds.chainEntity);
+      spliceIds(assembled.ids.pnUnitEntity, subIds.pnUnitEntity);
+      spliceIds(assembled.ids.moleculeEntity, subIds.moleculeEntity);
+      spliceIds(assembled.ids.moleculeIid, subIds.moleculeIid);
+    }
+
+    assembled.site.resName[(size_t)lastExpFinalPos].swap(savedLastResName);
+  }
+
+  // Every chain's lowest residue number becomes 1 (single-pass min + conditional shift).
+  if (totalN > 0) {
+    std::unordered_map<std::string_view, int> chainMinRes;
+    std::string_view prevCid;
+    int* curMin = nullptr;
+    for (size_t i = 0; i < totalN; ++i) {
+      const std::string_view cid = assembled.site.chainId[i];
+      if (!curMin || cid != prevCid) {
+        prevCid = cid;
+        auto [it, ins] = chainMinRes.try_emplace(cid, INT32_MAX);
+        curMin = &it->second;
+      }
+      if (assembled.site.resId[i] < *curMin) *curMin = assembled.site.resId[i];
+    }
+    bool anyShift = false;
+    for (const auto& [cid, mn] : chainMinRes) {
+      if (mn != 1) { anyShift = true; break; }
+    }
+    if (anyShift) {
+      prevCid = {};
+      bool haveCur = false;
+      int curOffset = 0;
+      for (size_t i = 0; i < totalN; ++i) {
+        const std::string_view cid = assembled.site.chainId[i];
+        if (!haveCur || cid != prevCid) {
+          prevCid = cid;
+          haveCur = true;
+          curOffset = 1 - chainMinRes[cid];
+        }
+        if (curOffset != 0) assembled.site.resId[i] += curOffset;
+      }
+    }
+  }
+  return {assembled, originalResId};
 }
 
 }  // namespace contig
