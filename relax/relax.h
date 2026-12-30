@@ -123,7 +123,8 @@ inline Structure readCif(const std::string& text) {
         return tok[0] == '_' || cifEqCI(tok, "loop_") || cifEqCI(tok, "stop_") || cifEqCI(tok, "global_") ||
                cifStartsWithCI(tok, "data_") || cifStartsWithCI(tok, "save_");
     };
-    std::string lastChain = "\x01", lastRes;
+    std::string lastChain, lastRes;
+    bool haveChain = false;
     int cGroup = -1, cAtom = -1, cElem = -1, cComp = -1, cChain = -1, cSeq = -1, cIns = -1, cX = -1, cY = -1, cZ = -1, cB = -1, cModel = -1, cAlt = -1, cOcc = -1;
     std::vector<AltTag> tags;
     std::string firstModel;
@@ -157,7 +158,7 @@ inline Structure readCif(const std::string& text) {
             if (insCh != ' ') rid.push_back(insCh);
         }
         const std::string rname = row[cComp];
-        if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
+        if (!haveChain || chain != lastChain) { s.chains.emplace_back(); lastChain = chain; haveChain = true; lastRes = ""; }
         if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
         s.chains.back().back().atoms.push_back(a);
         const double occ = (cOcc >= 0 && row[cOcc] != "." && row[cOcc] != "?")
@@ -250,7 +251,8 @@ inline Structure readCif(const std::string& text) {
 
 inline Structure readPdb(const std::string& text) {
     if (isCifText(text)) return readCif(text);
-    Structure s; std::istringstream in(text); std::string l; std::string lastChain = "\x01", lastRes = "";
+    Structure s; std::istringstream in(text); std::string l; std::string lastChain, lastRes = "";
+    bool haveChain = false;
     bool seenModel = false;
     std::vector<AltTag> tags;
     while (std::getline(in, l)) {
@@ -259,7 +261,7 @@ inline Structure readPdb(const std::string& text) {
             if (seenModel) throw std::runtime_error("multiple MODEL records: split the PDB before relaxation");
             seenModel = true;
         }
-        if (l.compare(0, 4, "ATOM") != 0 && l.compare(0, 6, "HETATM") != 0) { if (l.compare(0, 3, "TER") == 0) lastChain = "\x01"; continue; }
+        if (l.compare(0, 4, "ATOM") != 0 && l.compare(0, 6, "HETATM") != 0) { if (l.compare(0, 3, "TER") == 0) { haveChain = false; lastRes.clear(); } continue; }
         if (l.size() < 54) fail("a short ATOM record: " + l);
         Atom a; a.name = trim(l.substr(12, 4));
         for (int k = 0; k < 3; k++) a.x[k] = parseFiniteNumber(l.substr(30 + 8 * k, 8), "PDB coordinate") * 0.1;
@@ -270,7 +272,7 @@ inline Structure readPdb(const std::string& text) {
         a.element = l.size() > 76 ? trim(l.substr(76, std::min<size_t>(2, l.size() - 76))) : "";
         if (a.element.empty()) { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element = std::string(1, c); break; } }
         const std::string chain = l.substr(21, 1), rid = l.substr(22, 5), rname = trim(l.substr(17, 3));
-        if (chain != lastChain) { s.chains.emplace_back(); lastChain = chain; lastRes = ""; }
+        if (!haveChain || chain != lastChain) { s.chains.emplace_back(); lastChain = chain; haveChain = true; lastRes = ""; }
         if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
         s.chains.back().back().atoms.push_back(a);
         tags.push_back({l[16] == ' ' ? "" : l.substr(16, 1), rname, occ});
@@ -1685,6 +1687,10 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
         if (!std::isfinite(ru2) || !std::isfinite(rv2) || !std::isfinite(rurv)) { E.angle = NAN; continue; }
         if (ru2 == 0.0 || rv2 == 0.0 || rurv == 0.0) continue;
         const double iru = 1.0 / ru, irv = 1.0 / rv, iruv = iru * irv;
+        if (!std::isfinite(iruv) || !std::isfinite(iru * iru) || !std::isfinite(irv * irv)) {
+            E.angle += angleTerm(x, a.i, a.j, a.l, a.th0, a.k, f);
+            continue;
+        }
         double c = (ux * vx + uy * vy + uz * vz) * iruv; c = std::max(-1.0, std::min(1.0, c));
         const double dth = std::acos(c) - a.th0; E.angle += 0.5 * a.k * dth * dth;
         const double s = std::max(1e-12, std::sqrt(1.0 - c * c)), g = -a.k * dth / s;   // dE/dcos
@@ -1714,8 +1720,10 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
         E.torsion += t.k * (1.0 + std::cos(arg));
         const double dV = -t.k * t.per * std::sin(arg);
         const double irkj2 = 1.0 / rkj2_val;
-        const double p_ = (rij0 * rkj0 + rij1 * rkj1 + rij2 * rkj2) * irkj2;
-        const double q_ = (rkl0 * rkj0 + rkl1 * rkj1 + rkl2 * rkj2) * irkj2;
+        const double p_ = std::isfinite(irkj2) ? (rij0 * rkj0 + rij1 * rkj1 + rij2 * rkj2) * irkj2
+                                               : (rij0 * rkj0 + rij1 * rkj1 + rij2 * rkj2) / rkj2_val;
+        const double q_ = std::isfinite(irkj2) ? (rkl0 * rkj0 + rkl1 * rkj1 + rkl2 * rkj2) * irkj2
+                                               : (rkl0 * rkj0 + rkl1 * rkj1 + rkl2 * rkj2) / rkj2_val;
         const double ci = -dV * rkjn / m2, cl = dV * rkjn / n2;
         const double fi0 = ci * mv0, fl0 = cl * nv0;
         const double fi1 = ci * mv1, fl1 = cl * nv1;
