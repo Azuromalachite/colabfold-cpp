@@ -555,12 +555,22 @@ static int getPeriodicTableNumber(const std::string& elname) {
 }
 static int getElValence(int nPeriodicNum, int charge, int valNum) {
   if (charge < MIN_ATOM_CHARGE || charge > MAX_ATOM_CHARGE || valNum < 0 || valNum >= MAX_NUM_VALENCES) return 0;
+  if (nPeriodicNum < 0 || nPeriodicNum >= nElDataLen - 1) return 0;
   const auto& e = kElTable[elTableIndexForZ(nPeriodicNum)];
   return valNum < e.valLen[NEUTRAL_STATE + charge] ? e.val[NEUTRAL_STATE + charge][valNum] : 0;
 }
-static int getElType(int nPeriodicNum) { return kElTable[nPeriodicNum + 1].type; }
-static int isElAMetal(int nPeriodicNum) { return (kElTable[nPeriodicNum + 1].type & IS_METAL) != 0 ? 1 : 0; }
-static int ifSkipAddH(int nPeriodicNum) { return kElTable[nPeriodicNum > 1 ? nPeriodicNum + 1 : 0].doNotAddH; }
+static int getElType(int nPeriodicNum) {
+  if (nPeriodicNum < -1 || nPeriodicNum >= nElDataLen - 1) return 0;
+  return kElTable[nPeriodicNum + 1].type;
+}
+static int isElAMetal(int nPeriodicNum) {
+  if (nPeriodicNum < -1 || nPeriodicNum >= nElDataLen - 1) return 0;
+  return (kElTable[nPeriodicNum + 1].type & IS_METAL) != 0 ? 1 : 0;
+}
+static int ifSkipAddH(int nPeriodicNum) {
+  if (nPeriodicNum < 0 || nPeriodicNum >= nElDataLen - 1) return 0;
+  return kElTable[nPeriodicNum > 1 ? nPeriodicNum + 1 : 0].doNotAddH;
+}
 static int getAtomicMassFromElnum(int nAtNum) {
   nAtNum -= 1;
   if (nAtNum > 0) nAtNum += 2;
@@ -788,7 +798,11 @@ static int isotopicMassOf(const NormInputAtom& atom) {
   if (!atom.isotope) return 0;
   int z = atom.symbol.empty() ? atom.z : getPeriodicTableNumber(atom.symbol);
   int w = rdkitRoundedWeight(z);
-  if (w < 0) w = kElTable[z > 1 ? z + 1 : 0].mass;
+  if (w < 0) {
+    if (z < 1 || z >= nElDataLen - 1)
+      fail("inchi-norm: unknown element " + (atom.symbol.empty() ? std::to_string(z) : atom.symbol));
+    w = kElTable[z > 1 ? z + 1 : 0].mass;
+  }
   return ISOTOPIC_SHIFT_FLAG + atom.isotope - w;
 }
 
@@ -7916,6 +7930,8 @@ static Atoms inpAtomsFrom(const std::vector<NormInpAtom>& atoms) {
     InpAtom& a = out.emplace_back();
     a.elname = !s.elname.empty() ? s.elname : elementSymbolOf(s.z);
     a.el_number = s.z ? s.z : getPeriodicTableNumber(a.elname);
+    if (a.el_number < 1 || a.el_number >= nElDataLen - 1)
+      fail("inchi-norm: unknown element " + a.elname);
     if (s.neighbors.size() > MAXVAL) fail("inchi-norm: too many bonds");
     if (s.bondTypes.size() != s.neighbors.size()) fail("inchi-norm: expected one bond type per neighbor");
     a.valence = (int)s.neighbors.size();
