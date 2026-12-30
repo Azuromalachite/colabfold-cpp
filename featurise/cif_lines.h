@@ -1,14 +1,20 @@
 // Line-oriented CIF readers share the same token-based STAR loop header scanner.
 #pragma once
-#include <cctype>
+#include <cstring>
 #include <string_view>
 #include <vector>
 
 namespace lf::cif_detail {
+inline unsigned char asciiLower(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+}
+inline bool asciiSpace(unsigned char c) {
+  return c == ' ' || (unsigned)(c - '\t') <= 4;
+}
 inline bool ciStartsWith(std::string_view s, std::string_view pfx) {
   if (s.size() < pfx.size()) return false;
   for (size_t i = 0; i < pfx.size(); ++i)
-    if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)pfx[i])) return false;
+    if (asciiLower((unsigned char)s[i]) != asciiLower((unsigned char)pfx[i])) return false;
   return true;
 }
 inline bool ciEq(std::string_view a, std::string_view b) {
@@ -16,8 +22,8 @@ inline bool ciEq(std::string_view a, std::string_view b) {
 }
 inline std::string_view trimView(std::string_view s) {
   size_t a = 0, b = s.size();
-  while (a < b && std::isspace((unsigned char)s[a])) ++a;
-  while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+  while (a < b && asciiSpace((unsigned char)s[a])) ++a;
+  while (b > a && asciiSpace((unsigned char)s[b - 1])) --b;
   return s.substr(a, b - a);
 }
 inline std::string_view nextRawLine(std::string_view text, size_t& pos) {
@@ -32,19 +38,33 @@ inline std::string_view nextLine(std::string_view text, size_t& pos) {
   return trimView(nextRawLine(text, pos));
 }
 // Advance past a CIF 1.1 semicolon-delimited text field (§17-18) whose opening column-1 ';' line was just consumed.
-// If non-comment tokens follow the closing column-1 ';' on the same line, rewind pos right after ';'.
-inline void skipTextField(std::string_view text, size_t& pos) {
+// Returns true if closed by a column-1 ';', false if unterminated at EOF.
+// If whitespace-delimited non-comment tokens follow the closing column-1 ';' on the same line, rewind pos right after ';'.
+inline bool skipTextFieldChecked(std::string_view text, size_t& pos) noexcept {
+  const char* const d = text.data();
   const size_t n = text.size();
-  while (pos <= n) {
-    const size_t lineStart = pos;
-    std::string_view raw = nextRawLine(text, pos);
-    if (!raw.empty() && raw[0] == ';') {
-      const std::string_view tail = trimView(raw.substr(1));
-      if (!tail.empty() && tail[0] != '#' && (lineStart + 1 >= n || text[lineStart + 1] != ';'))
-        pos = lineStart + 1;
-      break;
+  size_t s = pos;
+  while (s < n) {
+    const void* hit = std::memchr(d + s, ';', n - s);
+    if (!hit) break;
+    const size_t sp = (size_t)((const char*)hit - d);
+    if (sp == 0 || d[sp - 1] == '\n') {
+      const void* nl = std::memchr(d + sp, '\n', n - sp);
+      const size_t eol = nl ? (size_t)((const char*)nl - d) : n;
+      pos = nl ? eol + 1 : n + 1;
+      if (sp + 1 < eol && asciiSpace((unsigned char)d[sp + 1])) {
+        const std::string_view tail = trimView(text.substr(sp + 1, eol - sp - 1));
+        if (!tail.empty() && tail[0] != '#') pos = sp + 1;
+      }
+      return true;
     }
+    s = sp + 1;
   }
+  pos = n + 1;
+  return false;
+}
+inline void skipTextField(std::string_view text, size_t& pos) noexcept {
+  (void)skipTextFieldChecked(text, pos);
 }
 // If an empty loop_ header consumed a following different-category scalar tag with an inline value
 // on the same line (e.g. `loop_\n_other.a\n_chem_comp.id FOO`), rewind pos to that scalar tag.
@@ -70,14 +90,14 @@ inline bool rewindEmptyLoopTrailingScalar(std::string_view text, const std::vect
 // first value, even if it follows the last tag on the same line.
 inline bool loopColumns(std::string_view text, std::string_view raw, size_t& pos, std::vector<std::string_view>& columns) {
   const std::string_view line = trimView(raw);
-  if (!ciStartsWith(line, "loop_") || (line.size() > 5 && !std::isspace((unsigned char)line[5]))) return false;
+  if (!ciStartsWith(line, "loop_") || (line.size() > 5 && !asciiSpace((unsigned char)line[5]))) return false;
   size_t i = (size_t)(line.data() - text.data()) + 5;
   while (i < text.size()) {
-    if (std::isspace((unsigned char)text[i])) { ++i; continue; }
+    if (asciiSpace((unsigned char)text[i])) { ++i; continue; }
     if (text[i] == '#') { nextRawLine(text, i); continue; }
     if (text[i] != '_') break;
     const size_t tag = i++;
-    while (i < text.size() && !std::isspace((unsigned char)text[i])) ++i;
+    while (i < text.size() && !asciiSpace((unsigned char)text[i])) ++i;
     columns.push_back(text.substr(tag, i - tag));
   }
   // Only a column-one semicolon starts a text field. Retain its leading space otherwise.

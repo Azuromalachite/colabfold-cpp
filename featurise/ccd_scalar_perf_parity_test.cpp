@@ -335,8 +335,10 @@ inline lf::CifLoopView loopViewOf(std::string_view text, std::string_view prefix
         const auto next = lf::cif_detail::nextRawLine(text, pos);
         if (!next.empty() && next.front() == ';') {
           closed = true;
-          afterClose = lf::cif_detail::trimView(next.substr(1));
-          afterClosePos = closeStart + 1;
+          if (next.size() > 1 && ccdIsSpace((unsigned char)next[1])) {
+            afterClose = lf::cif_detail::trimView(next.substr(1));
+            afterClosePos = closeStart + 1;
+          }
           break;
         }
         std::string_view part = next;
@@ -469,6 +471,35 @@ inline lf::CifLoopView loopViewOf(std::string_view text, std::string_view prefix
   return loop;
 }
 
+template <typename Fn>
+inline void forEachCategoryLoop(std::string_view tv, size_t startPos, std::string_view keyPrefix, Fn&& onLoop) {
+  const size_t n = tv.size();
+  for (size_t pos = startPos; pos <= n; ) {
+    const size_t lineStart = pos;
+    const auto raw = lf::cif_detail::nextRawLine(tv, pos);
+    if ((lineStart == 0 || tv[lineStart - 1] == '\n') && !raw.empty() && raw.front() == ';') {
+      lf::cif_detail::skipTextField(tv, pos);
+      continue;
+    }
+    const auto line = lf::cif_detail::trimView(raw);
+    if (line.empty() || line[0] == '#') continue;
+    if (lf::cif_detail::ciStartsWith(line, "loop_") && (line.size() == 5 || ccdIsSpace((unsigned char)line[5]))) {
+      std::vector<std::string_view> tags;
+      size_t loopPos = pos;
+      lf::cif_detail::loopColumns(tv, raw, loopPos, tags);
+      if (lf::cif_detail::rewindEmptyLoopTrailingScalar(tv, tags, pos)) continue;
+      pos = loopPos;
+      if (!tags.empty()) {
+        bool allMatch = true;
+        for (auto tag : tags) {
+          if (!lf::cif_detail::ciStartsWith(tag, keyPrefix)) { allMatch = false; break; }
+        }
+        if (allMatch && onLoop(lineStart, tags)) return;
+      }
+    }
+  }
+}
+
 inline std::string cifValue(const std::string& text, const std::string& key) {
   const std::string_view tv(text);
   const size_t dot = key.find('.');
@@ -538,13 +569,29 @@ inline std::string cifValue(const std::string& text, const std::string& key) {
   if (firstMatchingLoopPos != std::string_view::npos) {
     const std::string_view prefix = std::string_view(key).substr(0, dot);
     const std::string_view field = std::string_view(key).substr(dot + 1);
-    const lf::CifLoopView loop = loopViewOf(tv.substr(firstMatchingLoopPos), prefix);
-    if (loop.numRows() > 0) {
-      for (size_t idx = 0; idx < loop.columns.size(); ++idx) {
-        if (lf::cif_detail::ciEq(loop.columns[idx], field))
-          return std::string(loop.cell(0, idx));
-      }
-    }
+    std::string found;
+    forEachCategoryLoop(tv, firstMatchingLoopPos, keyPrefix,
+                        [&](size_t loopStart, const std::vector<std::string_view>& loopTags) -> bool {
+                                          bool hasField = false;
+                                          for (auto tag : loopTags) {
+                                            if (lf::cif_detail::ciEq(tag.substr(keyPrefix.size()), field)) {
+                                              hasField = true;
+                                              break;
+                                            }
+                                          }
+                                          if (!hasField) return false;
+                                          const lf::CifLoopView loop = loopViewOf(tv.substr(loopStart), prefix);
+                                          if (loop.numRows() > 0) {
+                                            for (size_t idx = 0; idx < loop.columns.size(); ++idx) {
+                                              if (lf::cif_detail::ciEq(loop.columns[idx], field)) {
+                                                found = std::string(loop.cell(0, idx));
+                                                return true;
+                                              }
+                                            }
+                                          }
+                                          return false;
+                                        });
+    return found;
   }
   return "";
 }
@@ -743,8 +790,10 @@ inline lf::ChemCompMeta scanChemCompMeta(std::string_view text) {
           const auto nl = lf::cif_detail::nextRawLine(text, pos);
           if (!nl.empty() && nl.front() == ';') {
             closed = true;
-            afterClose = lf::cif_detail::trimView(nl.substr(1));
-            afterClosePos = closeStart + 1;
+            if (nl.size() > 1 && ccdIsSpace((unsigned char)nl[1])) {
+              afterClose = lf::cif_detail::trimView(nl.substr(1));
+              afterClosePos = closeStart + 1;
+            }
             break;
           }
           std::string_view part = nl;
@@ -775,16 +824,33 @@ inline lf::ChemCompMeta scanChemCompMeta(std::string_view text) {
     if (haveId && haveParent && haveType && haveLetter) break;
   }
   if (firstChemCompLoopPos != std::string_view::npos && !(haveId && haveParent && haveType && haveLetter)) {
-    const lf::CifLoopView loop = loopViewOf(text.substr(firstChemCompLoopPos), "_chem_comp");
-    if (loop.numRows() > 0) {
-      for (size_t idx = 0; idx < loop.columns.size(); ++idx) {
-        const std::string_view col = loop.columns[idx];
-        if (!haveId && ciEq(col, "id")) assignField(1, std::string(loop.cell(0, idx)));
-        else if (!haveParent && ciEq(col, "mon_nstd_parent_comp_id")) assignField(2, std::string(loop.cell(0, idx)));
-        else if (!haveType && ciEq(col, "type")) assignField(3, std::string(loop.cell(0, idx)));
-        else if (!haveLetter && ciEq(col, "one_letter_code")) assignField(4, std::string(loop.cell(0, idx)));
-      }
-    }
+    forEachCategoryLoop(
+        text, firstChemCompLoopPos, kPrefix,
+        [&](size_t loopStart, const std::vector<std::string_view>& loopTags) -> bool {
+          bool hasNeeded = false;
+          for (auto tag : loopTags) {
+            const std::string_view col = tag.substr(kPrefix.size());
+            if ((!haveId && ciEq(col, "id")) ||
+                (!haveParent && ciEq(col, "mon_nstd_parent_comp_id")) ||
+                (!haveType && ciEq(col, "type")) ||
+                (!haveLetter && ciEq(col, "one_letter_code"))) {
+              hasNeeded = true;
+              break;
+            }
+          }
+          if (!hasNeeded) return false;
+          const lf::CifLoopView loop = loopViewOf(text.substr(loopStart), "_chem_comp");
+          if (loop.numRows() > 0) {
+            for (size_t idx = 0; idx < loop.columns.size(); ++idx) {
+              const std::string_view col = loop.columns[idx];
+              if (!haveId && ciEq(col, "id")) assignField(1, std::string(loop.cell(0, idx)));
+              else if (!haveParent && ciEq(col, "mon_nstd_parent_comp_id")) assignField(2, std::string(loop.cell(0, idx)));
+              else if (!haveType && ciEq(col, "type")) assignField(3, std::string(loop.cell(0, idx)));
+              else if (!haveLetter && ciEq(col, "one_letter_code")) assignField(4, std::string(loop.cell(0, idx)));
+            }
+          }
+          return haveId && haveParent && haveType && haveLetter;
+        });
   }
   return meta;
 }
