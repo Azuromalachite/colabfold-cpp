@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <dirent.h>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -247,8 +248,8 @@ LF_PART_FN(2) Esmfold2Export exportEsmfold2(const Args& args)
   std::optional<Json> jobDoc;
   if (!args.option("job").empty()) {
     if (!sequence.empty()) throw std::runtime_error("--job and --sequence both name the input");
+    const std::string jobPath = args.option("job");
     {
-      const std::string jobPath = args.option("job");
       detail::MappedReadFile mapped;
       if (mapped.open(jobPath)) {
         try { jobDoc = parseJobJson(mapped.view()); }
@@ -259,7 +260,9 @@ LF_PART_FN(2) Esmfold2Export exportEsmfold2(const Args& args)
         catch (const std::exception& e) { throw Refusal(std::string("that is not JSON: ") + e.what()); }
       }
     }
-    Job job = jobFromJson(*jobDoc);
+    const std::filesystem::path jp(jobPath);
+    const std::string jobDir = jp.has_parent_path() ? jp.parent_path().string() : ".";
+    Job job = jobFromJson(*jobDoc, nullptr, 4, jobDir);
     if (job.hasSeed) jobSeed = job.seed;
     for (auto& note : job.notes) out.said.push_back("job: " + note);
     if (job.hasAlignments && args.option("a3m").empty()) {
