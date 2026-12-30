@@ -1295,7 +1295,12 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
     }
     std::vector<int> order(nb.size());
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return dist[x] < dist[y]; });
+    std::stable_sort(order.begin(), order.end(), [&](int x, int y) {
+      const double dx = dist[x], dy = dist[y];
+      const bool nx = std::isnan(dx), ny = std::isnan(dy);
+      if (nx != ny) return !nx;
+      return !nx && dx < dy;
+    });
     f = {nb[order[0]], centre, nb[order[1]]};
   }
   F.frameAtomIndex.resize((size_t)T * 3);

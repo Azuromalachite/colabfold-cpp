@@ -85,5 +85,41 @@ int main() {
     }
   }
   std::printf("PASS ofold_features userCCD/ptmType case normalization\n");
+
+  // 2. Extreme 1e308 coordinates overflowing centres -> NaN dist must not violate strict weak ordering in std::stable_sort
+  {
+    lf::Args emptyArgs({});
+    const std::string ccdStr =
+        "data_BIG\n"
+        "_chem_comp.id BIG\n"
+        "_chem_comp.type NON-POLYMER\n"
+        "loop_\n"
+        "_chem_comp_atom.atom_id\n"
+        "_chem_comp_atom.type_symbol\n"
+        "_chem_comp_atom.charge\n"
+        "_chem_comp_atom.pdbx_leaving_atom_flag\n"
+        "_chem_comp_atom.pdbx_model_Cartn_x_ideal\n"
+        "_chem_comp_atom.pdbx_model_Cartn_y_ideal\n"
+        "_chem_comp_atom.pdbx_model_Cartn_z_ideal\n"
+        "C1 C 0 N 1e308 0.0 0.0\n"
+        "C2 C 0 N 1e308 1.0 0.0\n"
+        "C3 C 0 N 1e308 2.0 0.0\n"
+        "C4 C 0 N 1e308 3.0 0.0\n";
+    const std::string jobText =
+        "{\"name\":\"big_test\",\"dialect\":\"alphafold3\",\"version\":4,\"modelSeeds\":[1],"
+        "\"userCCD\":\"" + jsonEscape(ccdStr) + "\","
+        "\"sequences\":[{\"ligand\":{\"id\":\"L\",\"ccdCodes\":[\"BIG\"]}}]}";
+    const auto in = lf::ofold::inputFromJob(jobText);
+    lf::ofold::CcdSource src(emptyArgs);
+    src.addUser(in.userCcd);
+    bool caught = false;
+    try {
+      (void)lf::ofold::featurise(in, src, /*msaDepth=*/1);
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    require(caught, "1e308 ligand coords must throw cleanly in checkedFloat without UB in stable_sort");
+  }
+  std::printf("PASS ofold_features NaN-safe frame neighbor sort\n");
   return 0;
 }
