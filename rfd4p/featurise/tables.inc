@@ -4,6 +4,8 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <initializer_list>
 #include <unordered_map>
 #include <unordered_set>
 #include <cmath>
@@ -40,7 +42,14 @@ inline const std::array<const char*, 147> TOKENS = {
 };
 
 // `TOKEN_TO_IDX`: a residue name to its vocabulary index, which IS its `residue_type`.
-inline const std::unordered_map<std::string, int> TOKEN_TO_IDX = {
+// The generated entries below are unchanged. Build the owning strings from a range of literals
+// instead of asking the compiler to construct and destroy several thousand temporary strings.
+inline std::unordered_map<std::string, int> stringIndex(
+    std::initializer_list<std::pair<const char*, int>> rows) {
+  return std::unordered_map<std::string, int>(rows.begin(), rows.end());
+}
+
+inline const std::unordered_map<std::string, int> TOKEN_TO_IDX = stringIndex({
     {"<M>", 0}, {"ALA", 1}, {"ARG", 2}, {"ASN", 3},
     {"ASP", 4}, {"CYS", 5}, {"GLN", 6}, {"GLU", 7},
     {"GLY", 8}, {"HIS", 9}, {"ILE", 10}, {"LEU", 11},
@@ -78,7 +87,7 @@ inline const std::unordered_map<std::string, int> TOKEN_TO_IDX = {
     {"MAN", 136}, {"FUC", 137}, {"GLC", 138}, {"GAL", 139},
     {"BGC", 140}, {"SIA", 141}, {"NDG", 142}, {"XYP", 143},
     {"GLA", 144}, {"A2G", 145}, {"NGA", 146},
-};
+});
 
 // `token_group_by_idx`: each token's TOKEN TYPE id, which `convertToProteinaBatch` reads to
 // decide a token's type from its residue name. -1 where the group names no known type.
@@ -606,7 +615,7 @@ inline const std::unordered_map<std::string, ConditionSpec> CONDITION_REGISTRY =
 inline const std::unordered_map<std::string, int> CATH_C = {
     {"1", 0}, {"2", 1}, {"3", 2}, {"4", 3}, {"6", 4},
 };
-inline const std::unordered_map<std::string, int> CATH_A = {
+inline const std::unordered_map<std::string, int> CATH_A = stringIndex({
     {"1.10", 0}, {"1.20", 1}, {"1.25", 2}, {"1.40", 3}, {"1.50", 4}, {"2.10", 5},
     {"2.100", 6}, {"2.102", 7}, {"2.105", 8}, {"2.110", 9}, {"2.115", 10}, {"2.120", 11},
     {"2.130", 12}, {"2.140", 13}, {"2.150", 14}, {"2.160", 15}, {"2.170", 16}, {"2.180", 17},
@@ -615,8 +624,8 @@ inline const std::unordered_map<std::string, int> CATH_A = {
     {"3.30", 30}, {"3.40", 31}, {"3.50", 32}, {"3.55", 33}, {"3.60", 34}, {"3.65", 35},
     {"3.70", 36}, {"3.75", 37}, {"3.80", 38}, {"3.90", 39}, {"4.10", 40}, {"6.10", 41},
     {"6.20", 42},
-};
-inline const std::unordered_map<std::string, int> CATH_T = {
+});
+inline const std::unordered_map<std::string, int> CATH_T = stringIndex({
     {"1.10.10", 0}, {"1.10.100", 1}, {"1.10.1000", 2}, {"1.10.101", 3}, {"1.10.1020", 4}, {"1.10.1030", 5},
     {"1.10.1040", 6}, {"1.10.1050", 7}, {"1.10.1060", 8}, {"1.10.1070", 9}, {"1.10.1080", 10}, {"1.10.1090", 11},
     {"1.10.110", 12}, {"1.10.1100", 13}, {"1.10.1130", 14}, {"1.10.1140", 15}, {"1.10.1160", 16}, {"1.10.1170", 17},
@@ -863,10 +872,10 @@ inline const std::unordered_map<std::string, int> CATH_T = {
     {"6.20.390", 1458}, {"6.20.40", 1459}, {"6.20.400", 1460}, {"6.20.410", 1461}, {"6.20.420", 1462}, {"6.20.430", 1463},
     {"6.20.440", 1464}, {"6.20.450", 1465}, {"6.20.460", 1466}, {"6.20.50", 1467}, {"6.20.60", 1468}, {"6.20.70", 1469},
     {"6.20.80", 1470}, {"6.20.90", 1471},
-};
+});
 
 // The chemistry `parseCifToAtomArray` derives from a structure's own columns.
-inline const std::unordered_map<std::string, int> ELEMENT_TO_ATOMIC_NUMBER = {
+inline const std::unordered_map<std::string, int> ELEMENT_TO_ATOMIC_NUMBER = stringIndex({
     {"H", 1},
     {"D", 1},
     {"T", 1},
@@ -961,7 +970,7 @@ inline const std::unordered_map<std::string, int> ELEMENT_TO_ATOMIC_NUMBER = {
     {"TH", 90},
     {"PA", 91},
     {"U", 92},
-};
+});
 
 inline const std::unordered_set<std::string> METAL_ELEMENTS = {
     "LI", "BE", "NA", "MG", "AL", "K", "CA", "SC", "TI", "V", "CR", "MN", "FE", "CO", "NI", "CU", "ZN", "GA", "RB", "SR", "Y", "ZR", "NB", "MO", "TC", "RU", "RH", "PD", "AG", "CD", "IN", "SN", "CS", "BA", "LA", "CE", "PR", "ND", "PM", "SM", "EU", "GD", "TB", "DY", "HO", "ER", "TM", "YB", "LU", "HF", "TA", "W", "RE", "OS", "IR", "PT", "AU", "HG", "TL", "PB", "BI",
@@ -1254,7 +1263,7 @@ inline const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
 };
 
 // A standard residue's own chiral centres: `<residue>:<atom>` -> the chiral type.
-inline const std::unordered_map<std::string, int> STD_POLYMER_CHIRAL_CENTERS = {
+inline const std::unordered_map<std::string, int> STD_POLYMER_CHIRAL_CENTERS = stringIndex({
     {"ALA:CA", 2},
     {"ARG:CA", 2},
     {"ASN:CA", 2},
@@ -1304,7 +1313,7 @@ inline const std::unordered_map<std::string, int> STD_POLYMER_CHIRAL_CENTERS = {
     {"U:C2'", 1},
     {"U:C3'", 2},
     {"U:C4'", 1},
-};
+});
 
 inline const std::unordered_map<std::string, int> CHIRAL_TYPE = {
     {"CHI_UNSPECIFIED", 0},
@@ -1559,7 +1568,8 @@ inline const std::unordered_set<std::string> Q_PYRIMIDINE_RESIDUES = {
 inline const std::unordered_set<std::string> Q_PURINE_RESIDUES = {
     "A", "G", "DA", "DG",
 };
-inline const std::unordered_set<std::string> Q_CARBOHYDRATE_NAMES = {
+inline const std::unordered_set<std::string> Q_CARBOHYDRATE_NAMES = [] {
+  static constexpr const char* raw[] = {
     "045", "05L", "07E", "07Y", "08U", "09X", "0AT", "0BD", "0H0", "0HX", "0LP", "0MK",
     "0NZ", "0TS", "0UB", "0V4", "0WK", "0XY", "0YT", "10M", "12E", "145", "147", "149",
     "14T", "15L", "16F", "16G", "16O", "17T", "18D", "18O", "18T", "1AR", "1BW", "1CF",
@@ -1658,7 +1668,9 @@ inline const std::unordered_set<std::string> Q_CARBOHYDRATE_NAMES = {
     "Z4Y", "Z57", "Z5J", "Z5L", "Z61", "Z6G", "Z6H", "Z6J", "Z6W", "Z8H", "Z8T", "Z9D",
     "Z9E", "Z9H", "Z9K", "Z9L", "Z9M", "Z9N", "Z9W", "ZB0", "ZB1", "ZB2", "ZB3", "ZCD",
     "ZCZ", "ZD0", "ZDC", "ZDM", "ZDO", "ZEE", "ZEL", "ZGE", "ZMR",
-};
+  };
+  return std::unordered_set<std::string>(raw, raw + sizeof(raw) / sizeof(raw[0]));
+}();
 inline const std::string Q_UNKNOWN_AA = "UNK";
 inline const std::string Q_UNKNOWN_RNA = "N";
 inline const std::string Q_UNKNOWN_DNA = "DN";

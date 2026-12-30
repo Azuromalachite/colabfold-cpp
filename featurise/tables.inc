@@ -57,8 +57,10 @@ inline const std::vector<ConformerEntry>& rnaConformers() {
 inline const ConformerEntry& unkCcdConformer() { static const ConformerEntry e = {'X', 20, {{0, "N", 7, 0, 1.827, -0.498, -1.278}, {1, "CA", 6, 0, 2.145, -1.162, -2.517}, {2, "C", 6, 0, 1.576, -0.429, -3.719}, {3, "O", 8, 0, 0.85, 0.554, -3.635}, {4, "CB", 6, 0, 1.719, -2.634, -2.491}, {5, "CG", 6, 0, 0.211, -2.855, -2.469}}, {{0, "N", 7, 0, 1.827, -0.498, -1.278}, {1, "CA", 6, 0, 2.145, -1.162, -2.517}, {2, "C", 6, 0, 1.576, -0.429, -3.719}, {3, "O", 8, 0, 0.85, 0.554, -3.635}, {4, "CB", 6, 0, 1.719, -2.634, -2.491}, {5, "CG", 6, 0, 0.211, -2.855, -2.469}, {6, "OXT", 8, 0, 1.959, -0.964, -4.903}}}; return e; }
 
 // shared/af3/featurise/modified-parents.js: a peptide component's standard parent (a template's modified residue)
+// Keep the large literal lists trivial. The range constructor builds the strings in a loop,
+// so the compiler does not emit a separate construction and cleanup path for each entry.
 inline const std::map<std::string, std::string>& modifiedParents() {
-  static const std::map<std::string, std::string> table = {
+  static constexpr std::pair<const char*, const char*> raw[] = {
     {"143", "CYS"},
     {"200", "PHE"},
     {"432", "SER"},
@@ -1231,11 +1233,12 @@ inline const std::map<std::string, std::string>& modifiedParents() {
     {"ZZD", "CYS"},
     {"ZZJ", "ALA"},
   };
+  static const std::map<std::string, std::string> table(raw, raw + sizeof(raw) / sizeof(raw[0]));
   return table;
 }
 
 inline const std::map<std::string, std::string>& standardComponentTexts() {
-  static const std::map<std::string, std::string> table = {
+  static constexpr std::pair<const char*, const char*> raw[] = {
     {"ALA", R"CIF(data_ALA
 _chem_comp.id ALA
 _chem_comp.type "L-PEPTIDE LINKING"
@@ -3227,6 +3230,7 @@ U C5 H5 SING N
 U C6 H6 SING N
 )CIF"},
   };
+  static const std::map<std::string, std::string> table(raw, raw + sizeof(raw) / sizeof(raw[0]));
   return table;
 }
 
