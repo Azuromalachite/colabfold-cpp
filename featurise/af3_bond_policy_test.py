@@ -88,6 +88,21 @@ class Af3BondPolicyTest(unittest.TestCase):
         matrix = struct.unpack('<' + 'f' * (len(data) // 4), data)
         self.assertEqual(matrix, (0, expected, expected, 0))
 
+    def link(self, features, ends):
+        """Each named endpoint is an atom token of its residue and the declared link is a token bond both ways."""
+        residues = integers(features, 'batch.residueIndex')
+        n = len(residues)
+        dense = int(features['batch.dense'][1][0])
+        chars = integers(features, 'batch.refAtomNameChars')
+        names = [''.join(chr(v + 32) for v in chars[4*t*dense:4*t*dense+4]).strip() for t in range(n)]
+        matrix = struct.unpack('<' + 'f' * (n * n), features['batch.bondMatrix'][1])
+        for (first, atomA), (second, atomB) in ends:
+            self.assertGreater(residues.count(first), 1)    # an endpoint of such a link is atomized
+            self.assertGreater(residues.count(second), 1)
+            a = next(t for t in range(n) if residues[t] == first and names[t] == atomA)
+            b = next(t for t in range(n) if residues[t] == second and names[t] == atomB)
+            self.assertEqual((matrix[n*a+b], matrix[n*b+a]), (1, 1))
+
     def test_protenix_query_rows(self):
         from folding_input_test import request as single_chain
         for family in ('protenix2', 'mol1'):
@@ -194,9 +209,10 @@ class Af3BondPolicyTest(unittest.TestCase):
         matrix = struct.unpack('<144f', linked['batch.bondMatrix'][1])
         self.assertEqual((matrix[12*a+b], matrix[12*b+a]), (1, 1))
         self.edge(self.export(request(atoms=('C', 'N'), topology=True), 'openbind0'), 0)
+        # O5'-P is no phosphodiester backbone link (that is O3'-P), so both nucleotides atomize and keep it.
         nucleic = request(atoms=("O5'", 'P'), topology=True)
         nucleic['sequences'] = [{'dna': dict(id='A', sequence='AC')}]
-        self.export(nucleic, 'openbind0', 'both endpoints must be atomized')
+        self.link(self.export(nucleic, 'openbind0'), [((1, "O5'"), (2, 'P'))])
 
     def test_rf3_refuses_only_unrepresentable_annotated_links(self):
         self.edge(self.export(request(), 'rosettafold3'), 0)  # Existing JSON convention.
@@ -374,10 +390,11 @@ class Af3BondPolicyTest(unittest.TestCase):
             self.edge(self.export(ordinary, 'openbind0'), 0)  # Authored 101/109 is still adjacent.
             ordinary['modelResidueNumbering']['A'] = [1, 5]
             self.export(ordinary, 'openbind0', 'both endpoints must be atomized')
+        # Only a canonical linear *single* C-to-N link is implicit; a non-single order atomizes both ends and keeps it.
         for order in ('doub', 'trip', '?'):
             job = request(atoms=('N', 'C'), topology=True)
             job['bondedAtomOrders'] = [order]
-            self.export(job, 'openbind0', 'both endpoints must be atomized')
+            self.link(self.export(job, 'openbind0'), [((1, 'N'), (2, 'C'))])
         for atoms in [('N', 'C'), ('N', 'N'), ('C', 'C')]:
             job = request(atoms=atoms, topology=True)
             if atoms == ('N', 'C'):
@@ -389,8 +406,16 @@ class Af3BondPolicyTest(unittest.TestCase):
                     plain.pop(key, None)
                 self.assertEqual(self.export(job, 'openbind0'), self.export(plain, 'openbind0'))
             else:
-                self.export(job, 'openbind0', 'both endpoints must be atomized')
+                # N-N and C-C are no backbone link either, whatever the order, so both ends atomize and keep it.
+                self.link(self.export(job, 'openbind0'), [((1, atoms[0]), (2, atoms[1]))])
         self.edge(self.export(request(atoms=('N', 'C')), 'openbind0'), 0)
+        # The refusal survives for an end that cannot be atomized: an unmodified unknown 'X' has no component to
+        # draw atoms from, so a macrocyclic link onto it is unrepresentable rather than merely noncanonical.
+        job = request(sequence='XAGVL', atoms=('C', 'N'), topology=True)
+        job['bondedAtomPairs'] = [[['A', 5, 'C'], ['A', 1, 'N']]]
+        job['modelResidueNumbering']['A'] = list(range(1, 6))
+        job['residueNumbering']['A'] = list(range(101, 106))
+        self.export(job, 'openbind0', 'both endpoints must be atomized')
 
     def test_lineage_refuses_adjacent_noncanonical_links(self):
         for family in LINEAGE:
