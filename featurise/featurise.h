@@ -2305,16 +2305,29 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           v.swap(out);
         };
         take(b.msa); take(b.msaMask); take(b.deletionMatrix);
+        int keptPaired = 0;
+        for (int r : keep) if (r < unpairedFrom) ++keptPaired;
         sequences = (int)keep.size(); b.sequences = sequences;
+        unpairedFrom = (!o.hasUnpairedFrom && sequences == 1) ? 0 : keptPaired;
+        b.pairedRows = unpairedFrom;
       }
     }
   }
   if (o.zeroDeletions) std::fill(b.deletionMatrix.begin(), b.deletionMatrix.end(), 0.f);
   const bool useFlatProf = o.useFlatMsa && o.flatMsa.profileRows > 0;
   const bool useProfileRows = useFlatProf || (!o.useFlatMsa && !o.profileMsa.empty());
+  const int flatProfW = useFlatProf ? o.flatMsa.profileWidth : 0;
+  const int flatProfMsaRows = (useFlatProf && flatProfW > 0 && o.flatMsa.profileMsa.data())
+      ? (int)std::min<size_t>((size_t)o.flatMsa.profileRows, o.flatMsa.profileMsa.size() / (size_t)flatProfW)
+      : 0;
+  const int flatProfDelRows = (useFlatProf && flatProfW > 0 && o.flatMsa.profileDel8.data())
+      ? (int)std::min<size_t>((size_t)o.flatMsa.profileRows, o.flatMsa.profileDel8.size() / (size_t)flatProfW)
+      : 0;
+  const bool hasUnpairedSlice = unpairedFrom >= 0 && unpairedFrom < sequences;
+  const int profileStart = hasUnpairedSlice ? unpairedFrom : 0;
   b.profile.assign((size_t)tokens * RESTYPES, 0);
   b.deletionMean.assign(tokens, 0);
-  const int profileDepth = !useProfileRows ? std::max(1, sequences - unpairedFrom)
+  const int profileDepth = !useProfileRows ? (hasUnpairedSlice ? std::max(1, sequences - profileStart) : 1)
                          : std::max(1, useFlatProf ? o.flatMsa.profileRows : (int)o.profileMsa.size());
   auto ownProfile = [&](int t) { return nucleicToken[t] && (msaColumnOfToken[t] < 0 || o.proteinOnlyMsa); };
   std::map<int, int> depthOfChain;
@@ -2335,7 +2348,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       if (!useProfileRows) {
         const int8_t* base = b.msa.data();
         for (int row = profileDepth - 1; row >= 1; --row) {
-          const int8_t* mRow = base + (size_t)(unpairedFrom + row) * (size_t)tokens;
+          const int8_t* mRow = base + (size_t)(profileStart + row) * (size_t)tokens;
           bool found = false;
           for (const auto& r : sp) {
             if (!detail::allGapsCode21(mRow + r.start, (size_t)r.len)) {
@@ -2349,7 +2362,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           if (found) { deepest = row + 1; break; }
         }
       } else if (useFlatProf) {
-        const int pRows = o.flatMsa.profileRows, pW = o.flatMsa.profileWidth;
+        const int pRows = flatProfMsaRows, pW = flatProfW;
         const int8_t* base = o.flatMsa.profileMsa.data();
         for (int row = std::min(profileDepth, pRows) - 1; row >= 1; --row) {
           const int8_t* pRow = base + (size_t)row * (size_t)pW;
@@ -2407,9 +2420,9 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   // Tiled in L1-resident column blocks of up to 64 aligned tokens across threads; unaligned (ligand) tokens are O(1).
   constexpr int PROF_TILE = 64;
   std::vector<uint8_t> profRowHasOv;
-  if (useFlatProf && !o.flatMsa.profileDelOverflow.empty() && o.flatMsa.profileWidth > 0) {
+  if (useFlatProf && !o.flatMsa.profileDelOverflow.empty() && flatProfW > 0) {
     profRowHasOv.assign((size_t)o.flatMsa.profileRows, 0);
-    const size_t pW = (size_t)o.flatMsa.profileWidth;
+    const size_t pW = (size_t)flatProfW;
     for (const auto& kv : o.flatMsa.profileDelOverflow) {
       const size_t r = kv.first / pW;
       if (r < profRowHasOv.size()) profRowHasOv[r] = 1;
@@ -2420,7 +2433,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   std::vector<std::pair<int, int>> dupProfTokens;  // (dst token, src token) for multi-atom PTM residues sharing one MSA col
   tiles.reserve((size_t)(tokens / PROF_TILE) + 8);
   if (useFlatProf) {
-    const int pW = o.flatMsa.profileWidth;
+    const int pW = flatProfW;
     for (int t = 0; t < tokens; ) {
       if (isOwnProf[t] || tokenDepth[t] <= 0) { ++t; continue; }
       const int col0 = msaColumnOfToken[t];
@@ -2496,21 +2509,23 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
       std::memset(delInt, 0, (size_t)tileW * sizeof(uint32_t));
       std::memset(delSum, 0, (size_t)tileW * sizeof(double));
       if (!useProfileRows) {
-        const size_t base0 = (size_t)unpairedFrom * (size_t)tokens + (size_t)t0;
+        const size_t base0 = (size_t)profileStart * (size_t)tokens + (size_t)t0;
         detail::accumProfBlockDual(b.msa.data() + base0, b.deletionMatrix.data() + base0, (size_t)tokens,
                                    tileMaxDepth, tileW, colCnt, delInt, delSum, profAvx2, profAvx512);
         for (int k = 0; k < tileW; ++k) delSum[k] += (double)delInt[k];
       } else if (useFlatProf) {
-        const int pRows = o.flatMsa.profileRows, pW = o.flatMsa.profileWidth;
-        const int8_t* pMsa = o.flatMsa.profileMsa.data();
-        const uint8_t* pDel8 = o.flatMsa.profileDel8.data();
+        const int pRows = o.flatMsa.profileRows, pW = flatProfW;
+        const int8_t* pMsa = o.flatMsa.profileMsa.empty() ? nullptr : o.flatMsa.profileMsa.data();
+        const uint8_t* pDel8 = o.flatMsa.profileDel8.empty() ? nullptr : o.flatMsa.profileDel8.data();
         const auto& ov = o.flatMsa.profileDelOverflow;
         const bool hasOv = !profRowHasOv.empty();
-        if (fastContig) {
+        const int limR = std::min(tileMaxDepth, pRows);
+        const bool canFastContig = fastContig && pMsa != nullptr && flatProfMsaRows >= limR &&
+                                   (pDel8 == nullptr || flatProfDelRows >= limR);
+        if (canFastContig) {
           const int col0 = msaColumnOfToken[t0];
-          const int limR = std::min(tileMaxDepth, pRows);
           if (!hasOv) {
-            detail::accumProfBlockDual(pMsa + col0, pDel8 + col0, (size_t)pW, limR, tileW,
+            detail::accumProfBlockDual(pMsa + col0, pDel8 ? pDel8 + col0 : nullptr, (size_t)pW, limR, tileW,
                                        colCnt, delInt, delSum, profAvx2, profAvx512);
           } else {
             int row = 0;
@@ -2519,18 +2534,20 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
                 int runEnd = row + 1;
                 while (runEnd < limR && !profRowHasOv[(size_t)runEnd]) ++runEnd;
                 const size_t rowOff = (size_t)row * (size_t)pW + (size_t)col0;
-                detail::accumProfBlockDual(pMsa + rowOff, pDel8 + rowOff, (size_t)pW, runEnd - row, tileW,
+                detail::accumProfBlockDual(pMsa + rowOff, pDel8 ? pDel8 + rowOff : nullptr, (size_t)pW, runEnd - row, tileW,
                                            colCnt, delInt, delSum, profAvx2, profAvx512);
                 row = runEnd;
               } else {
                 const size_t rowOff = (size_t)row * (size_t)pW + (size_t)col0;
                 const int8_t* pRow = pMsa + rowOff;
-                const uint8_t* dRow = pDel8 + rowOff;
+                const uint8_t* dRow = pDel8 ? pDel8 + rowOff : nullptr;
                 for (int k = 0; k < tileW; ++k) {
                   const int code = pRow[k];
                   if ((unsigned)code < (unsigned)RESTYPES) ++colCnt[k][code];
-                  const uint8_t d8 = dRow[k];
-                  delSum[k] += d8 < 255 ? (double)d8 : (double)(float)detail::lookupOverflow(ov, rowOff + (size_t)k);
+                  if (dRow) {
+                    const uint8_t d8 = dRow[k];
+                    delSum[k] += d8 < 255 ? (double)d8 : (double)(float)detail::lookupOverflow(ov, rowOff + (size_t)k);
+                  }
                 }
                 ++row;
               }
@@ -2541,8 +2558,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
           for (int row = 0; row < tileMaxDepth; ++row) {
             const bool inR = row < pRows;
             const size_t rowBase = (size_t)row * (size_t)pW;
-            const int8_t* pRow = (inR && pW > 0 && pMsa) ? pMsa + rowBase : nullptr;
-            const uint8_t* dRow = (inR && pW > 0 && pDel8) ? pDel8 + rowBase : nullptr;
+            const int8_t* pRow = (row < flatProfMsaRows && pW > 0 && pMsa) ? pMsa + rowBase : nullptr;
+            const uint8_t* dRow = (row < flatProfDelRows && pW > 0 && pDel8) ? pDel8 + rowBase : nullptr;
             const bool rowOv = inR && hasOv && profRowHasOv[(size_t)row];
             for (int k = 0; k < tileW; ++k) {
               const int t = t0 + k;
