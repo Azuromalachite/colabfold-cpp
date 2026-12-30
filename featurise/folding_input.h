@@ -1182,15 +1182,15 @@ inline Prepared prepare(const fs::path& source, const Args& args) {
     } else result = structural(block, payload, args, source);
   }
   auto& job = result.job;
-  if (!args.option("name").empty()) field(job, "name") = value(args.option("name"));
+  if (args.given("name")) field(job, "name") = value(args.option("name"));
   const auto name = string(job.get("name"), "name");
   if (name.empty() || name == "." || name == ".." || name.find_first_of("/\\\r\n") != std::string::npos)
     throw std::runtime_error("Job name must be a nonempty filename without path separators");
   const std::string family = args.option("family", "alphafold3");
   const bool multiSeedOk = !af2(family) && !ef2(family) && family != "bioemu2";
-  if (!args.option("seed").empty() && !args.option("seeds").empty())
+  if (args.given("seed") && args.given("seeds"))
     throw std::runtime_error("Pass either --seed or --seeds, not both");
-  if (!args.option("seeds").empty()) {
+  if (args.given("seeds")) {
     if (!multiSeedOk) throw std::runtime_error("Give one seed per native fold");
     Json list = array();
     const std::string raw = args.option("seeds");
@@ -1203,7 +1203,7 @@ inline Prepared prepare(const fs::path& source, const Args& args) {
       pos = comma + 1;
     }
     field(job, "modelSeeds") = list;
-  } else if (!args.option("seed").empty()) {
+  } else if (args.given("seed")) {
     field(job, "modelSeeds") = array();
     field(job, "modelSeeds").a.push_back(number(parseSeedToken(args.option("seed"), "seed")));
   }

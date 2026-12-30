@@ -3798,6 +3798,11 @@ inline Af3Export exportAf3(const Args& args) {
     std::fill(batch.profile.begin(), batch.profile.end(), 0.0f);
     std::fill(batch.deletionMean.begin(), batch.deletionMean.end(), 0.0f);
   }
+  // (--contacts-top=: a value left empty is a value the caller meant to give and did not. helicoContactState reads the
+  //  count from a string and cannot tell a blank from an absent one - it would quietly keep the default top - so the
+  //  blank is refused by name here, ahead of all three paths below, rather than inside helico_contacts.h)
+  if (args.given("contacts-top") && args.option("contacts-top").empty())
+    throw std::runtime_error("--contacts-top=: want a count of pairs");
   // helico's contact map (helico_contacts.h), which no other family reads: refused for them rather than dropped
   if (helicoContacts) {
     if (!args.option("contacts").empty() || !args.option("contacts-top").empty())
