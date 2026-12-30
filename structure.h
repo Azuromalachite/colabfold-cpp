@@ -172,13 +172,6 @@ inline bool isNucleotideView(std::string_view r) noexcept {
   return isDnaRes(r);
 }
 
-inline double parsePdbOcc(const char* p) noexcept {
-  char buf[7];
-  std::memcpy(buf, p, 6);
-  buf[6] = '\0';
-  return std::strtod(buf, nullptr);
-}
-
 struct FileGuard {
   FILE* f = nullptr;
   explicit FileGuard(FILE* fp) noexcept : f(fp) {}
@@ -388,7 +381,15 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
       a.element.assign(el.data(), el.size());
     }
     if (coords) for (int k = 0; k < 3; ++k) coords->push_back(xyz[k]);
-    alts.push_back({d[16], len >= 60 ? structure_detail::parsePdbOcc(d + 54) : 1.0});
+    double occ = 1.0;
+    if (len > 54) {
+      const size_t occLen = std::min<size_t>(6, len - 54);
+      if (!structure_detail::trimPdbWs(d + 54, occLen).empty()) {
+        double parsed = 0.0;
+        occ = structure_detail::tryParsePdbDouble(d + 54, occLen, parsed) ? parsed : 0.0;
+      }
+    }
+    alts.push_back({d[16], occ});
     anyAlt |= d[16] != ' ';
     out.push_back(std::move(a));
   }
@@ -399,8 +400,11 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
     std::map<char, std::pair<double, int>> sum;
     for (e = i; e < out.size() && out[e].chain == out[i].chain && out[e].seq == out[i].seq && out[e].icode == out[i].icode; ++e)
       if (alts[e].first != ' ') { auto& s = sum[alts[e].first]; s.first += alts[e].second; ++s.second; }
-    char best = ' '; double top = -INFINITY;
-    for (auto& [alt, s] : sum) if (s.first / s.second > top) { best = alt; top = s.first / s.second; }
+    char best = ' '; double top = -INFINITY; bool hasBest = false;
+    for (auto& [alt, s] : sum) {
+      const double mean = s.first / s.second;
+      if (!hasBest || (std::isnan(top) && !std::isnan(mean)) || mean > top) { best = alt; top = mean; hasBest = true; }
+    }
     for (size_t k = i; k < e; ++k) {
       if (alts[k].first != ' ' && alts[k].first != best) continue;
       if (coords) { for (int m = 0; m < 3; ++m) (*coords)[3 * kept + m] = (*coords)[3 * k + m]; out[k].slot = kept; }
@@ -419,7 +423,10 @@ inline std::vector<std::string>& chainNames() { static thread_local std::vector<
 inline void loadChainNames(const std::string& dir) {
   chainNames().clear();
   std::ifstream in(heldPath(dir + "/chain_ids.txt"));
-  for (std::string line; std::getline(in, line);) if (!line.empty()) chainNames().push_back(line);
+  for (std::string line; std::getline(in, line);) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!line.empty()) chainNames().push_back(line);
+  }
 }
 // A chain's label from its asymId (1-based): the input's id, else A ... Z, AA, AB ... - the confidence
 // files' and AF3's
@@ -522,9 +529,15 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
   }
   std::vector<size_t> order;
   order.reserve(atoms.size());
-  std::string name = path.substr(path.find_last_of('/') + 1);
-  name = name.substr(0, name.find_last_of('.'));
-  for (char& c : name) if (c <= ' ' || c > '~') c = '_';      // (a data block's name is printable ASCII with no spaces)
+  const size_t slash = path.find_last_of("/\\");
+  std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+  const size_t dot = name.find_last_of('.');
+  if (dot != std::string::npos) name.resize(dot);
+  for (char& c : name) {
+    const unsigned char uc = (unsigned char)c;
+    if (uc <= ' ' || uc > '~' || c == '\'' || c == '"' || c == ';') c = '_';
+  }
+  if (name.empty()) name = "structure";
   FILE* fp = fopen(path.c_str(), "w");
   if (!fp) {
     const int err = errno;
@@ -741,7 +754,8 @@ inline std::vector<std::pair<size_t, size_t>> pdbLinks(const std::string& path) 
     size_t end = nl ? (size_t)((const char*)nl - d) : n;
     size_t len = end - pos;
     if (len > 0 && d[pos + len - 1] == '\r') --len;
-    if (len >= 27 && (std::memcmp(d + pos, "ATOM", 4) == 0 || std::memcmp(d + pos, "HETATM", 6) == 0)) {
+    if (index > 0 && len >= 6 && std::memcmp(d + pos, "ENDMDL", 6) == 0) break;
+    if (len >= 54 && (std::memcmp(d + pos, "ATOM  ", 6) == 0 || std::memcmp(d + pos, "HETATM", 6) == 0)) {
       const auto k = structure_detail::makeLinkKey(d + pos, 12);
       const size_t hk = keyHash(k);
       if ((bloom0 & (uint64_t{1} << (hk & 63u))) && (bloom1 & (uint64_t{1} << ((hk >> 6) & 63u)))) {
