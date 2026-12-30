@@ -1,8 +1,12 @@
-// Standalone 0-ULP parity and warm-ABBA benchmark for lf::chem::distanceBounds in featurise/chem.h.
+// Standalone parity check and warm timing for lf::chem::distanceBounds.
+// Use this same driver in both trees on the same platform. Run the base without
+// arguments, then pass its DIGEST value (including 0x) to the candidate.
 // Build:
 //   g++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Ifeaturise featurise/chem_distance_bounds_perf_parity_test.cpp -lzstd -lz -pthread -o /tmp/t && /tmp/t
 #include "chem.h"
+#include <charconv>
 #include <chrono>
+#include <string_view>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -17,16 +21,41 @@ void fnvMix(uint64_t& h, const void* p, size_t n) {
 
 void hashBounds(uint64_t& h, const lf::chem::Bounds& B) {
   fnvMix(h, &B.n, sizeof(B.n));
+  auto mixSize = [&](size_t n) { fnvMix(h, &n, sizeof(n)); };
+  mixSize(B.rings.size());
+  for (const auto& ring : B.rings) {
+    mixSize(ring.size());
+    if (!ring.empty()) fnvMix(h, ring.data(), ring.size() * sizeof(int));
+  }
+  mixSize(B.lower.size());
+  mixSize(B.upper.size());
+  mixSize(B.sigma.size());
+  mixSize(B.pi.size());
+  mixSize(B.torsions.size());
   if (!B.lower.empty()) fnvMix(h, B.lower.data(), B.lower.size() * sizeof(double));
   if (!B.upper.empty()) fnvMix(h, B.upper.data(), B.upper.size() * sizeof(double));
   if (!B.sigma.empty()) fnvMix(h, B.sigma.data(), B.sigma.size() * sizeof(int));
   if (!B.pi.empty()) fnvMix(h, B.pi.data(), B.pi.size() * sizeof(int));
-  if (!B.torsions.empty()) fnvMix(h, B.torsions.data(), B.torsions.size() * sizeof(B.torsions[0]));
+  for (const auto& torsion : B.torsions) fnvMix(h, torsion.data(), torsion.size() * sizeof(int));
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 2) {
+    std::fprintf(stderr, "usage: %s [reference-hex-digest]\n", argv[0]);
+    return 2;
+  }
+  uint64_t reference = 0;
+  if (argc == 2) {
+    std::string_view hex(argv[1]);
+    if (hex.substr(0, 2) == "0x" || hex.substr(0, 2) == "0X") hex.remove_prefix(2);
+    const auto result = std::from_chars(hex.data(), hex.data() + hex.size(), reference, 16);
+    if (result.ec != std::errc{} || result.ptr != hex.data() + hex.size()) {
+      std::fprintf(stderr, "invalid reference digest: %s\n", argv[1]);
+      return 2;
+    }
+  }
   using Clock = std::chrono::steady_clock;
   const std::vector<std::string> smiles = {
       "CC(=O)Oc1ccccc1C(=O)O",  // aspirin
@@ -50,6 +79,12 @@ int main() {
     hashBounds(digest, B);
   }
 
+  if (argc == 2 && digest != reference) {
+    std::fprintf(stderr, "FAIL chem_distance_bounds_perf_parity_test expected=0x%016llx got=0x%016llx\n",
+                 (unsigned long long)reference, (unsigned long long)digest);
+    return 1;
+  }
+
   // Warmup + timed reps
   for (int w = 0; w < 5; ++w) {
     for (const auto& g : graphs) (void)lf::chem::distanceBounds(g);
@@ -59,12 +94,13 @@ int main() {
   for (int rep = 0; rep < 30; ++rep) {
     for (const auto& g : graphs) {
       const lf::chem::Bounds B = lf::chem::distanceBounds(g);
-      check ^= (uint64_t)B.lower.size() ^ (uint64_t)B.torsions.size();
+      check += B.lower.size() + B.torsions.size();
+      if (!B.lower.empty()) fnvMix(check, &B.lower[(size_t)rep % B.lower.size()], sizeof(double));
     }
   }
   const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count() / 30.0;
   std::printf("DIGEST=0x%016llx CHECK=%llu MS=%.4f\n",
               (unsigned long long)digest, (unsigned long long)check, ms);
-  std::printf("PASS chem_distance_bounds_perf_parity_test\n");
+  if (argc == 2) std::printf("PASS chem_distance_bounds_perf_parity_test\n");
   return 0;
 }
