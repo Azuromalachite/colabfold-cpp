@@ -2156,7 +2156,11 @@ inline bool substructMatchUnique(Ctx& ctx, const Query& query, std::array<int, 8
       } else {
         bool same = true;
         for (int k = 0; k < qn; ++k) if (key[k] != firstKey[k]) { same = false; break; }
+        // Extra edges can give one atom set several embeddings. The original
+        // query-order search kept the lexicographically first mapping.
         if (!same) foundCount = 2;
+        else if (std::lexicographical_compare(map, map + qn, out.begin(), out.begin() + qn))
+          std::copy_n(map, qn, out.begin());
       }
       return;
     }

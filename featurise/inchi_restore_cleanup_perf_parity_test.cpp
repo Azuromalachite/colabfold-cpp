@@ -17,6 +17,35 @@
 
 namespace {
 
+bool sameSetOrder(bool reverse) {
+  using namespace lf::chem::inchi;
+  using namespace lf::chem::inchi::rdkit_detail;
+  const Query query{{6, 6, 50, 6, 6, 7, 6},
+                    {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, DOUBLE}, {3, 4, UNSPECIFIED},
+                     {4, 5, SINGLE}, {5, 0, DOUBLE}, {2, 6, SINGLE}}};
+  Mol mol;
+  for (int z : query.atoms) mol.atoms.push_back({z});
+  for (auto e : query.bonds) mol.bonds.push_back({e[0], e[1], e[2] == UNSPECIFIED ? SINGLE : e[2]});
+  // Two extra edges allow query vertices 1 and 3 to trade places.
+  mol.bonds.push_back({0, 3, SINGLE});
+  mol.bonds.push_back({1, 4, SINGLE});
+  if (reverse) std::swap(mol.bonds[1], mol.bonds[2]);
+  Ctx ctx{mol, {0}, {}};
+  for (int i = 0; i < (int)mol.atoms.size(); ++i) {
+    for (int k = 0; k < (int)mol.bonds.size(); ++k)
+      if (mol.bonds[k].a == i || mol.bonds[k].b == i) ctx.bondAdj.push_back(k);
+    ctx.bondOff.push_back(ctx.bondAdj.size());
+  }
+  const auto ref = substructMatches(ctx, query);
+  std::array<int, 8> got{};
+  if (ref.size() != 1 || !substructMatchUnique(ctx, query, got) ||
+      !std::equal(ref.front().begin(), ref.front().end(), got.begin())) return false;
+  mol.atoms[2].z = 7;
+  if (!valence5NCleanUp6(ctx, 2)) return false;
+  auto type = [&](int i, int j) { return bondAt(ctx, bondBetween(ctx, i, j)).type; };
+  return type(0, 1) == DOUBLE && type(1, 2) == SINGLE && type(0, 3) == SINGLE && type(2, 3) == DOUBLE;
+}
+
 void fnvMix(uint64_t& h, const void* p, size_t n) {
   const auto* b = static_cast<const uint8_t*>(p);
   for (size_t i = 0; i < n; ++i) {
@@ -35,6 +64,10 @@ void mixStr(uint64_t& h, const std::string& s) {
 
 int main() {
   using Clock = std::chrono::steady_clock;
+  if (!sameSetOrder(false) || !sameSetOrder(true)) {
+    std::fprintf(stderr, "FAIL same atom set with two mappings\n");
+    return 1;
+  }
 
   // Corpus mixing standard drugs, multi-nitro/N5 aromatics (which exercise valence5NCleanUp6..A
   // before charge-separating -NO2), conjugated polyenes (setDirections), azides, heterocycles,
