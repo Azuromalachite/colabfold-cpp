@@ -39,6 +39,17 @@
 #if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
+#if !defined(__ARM_NEON) || !(defined(__aarch64__) || defined(_M_ARM64)) || \
+    !(defined(__GNUC__) || defined(__clang__)) || defined(__CUDACC__) || \
+    !defined(__BYTE_ORDER__) || (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
+#undef LF_TEMPLATES_ARM_NEON
+#define LF_TEMPLATES_ARM_NEON 0
+#elif !defined(LF_TEMPLATES_ARM_NEON)
+#define LF_TEMPLATES_ARM_NEON 1
+#endif
+#if LF_TEMPLATES_ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include "ccd.h"
 #include "featurise.h"
@@ -707,6 +718,113 @@ inline double parseInt(std::string_view sv) {
   return neg ? -(double)val : (double)val;
 }
 
+// Count plain values in bulk. On encountering any special byte, return to
+// the scalar reader at a token boundary. An unfinished token can overlap
+// two blocks, so restore the count from just before its first character.
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+__attribute__((target("avx2,popcnt")))
+inline size_t checkTemplateCifFastAvx2(const char* p, size_t n, size_t& i, size_t width, size_t& used) noexcept {
+  const __m256i vSpace = _mm256_set1_epi8(' ');
+  const __m256i vLo = _mm256_set1_epi8(8);
+  const __m256i vHi = _mm256_set1_epi8(14);
+  const __m256i vHash = _mm256_set1_epi8('#');
+  const __m256i vSq = _mm256_set1_epi8('\'');
+  const __m256i vDq = _mm256_set1_epi8('"');
+  const __m256i vSemi = _mm256_set1_epi8(';');
+  const __m256i vUnder = _mm256_set1_epi8('_');
+  size_t curUsed = used;
+  bool inTok = false;
+  size_t tokStart = i;
+  size_t usedBeforeTok = curUsed;
+  size_t simdNext = n;
+  while (i + 32 <= n) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+    const __m256i sp = _mm256_or_si256(
+        _mm256_or_si256(_mm256_or_si256(_mm256_cmpeq_epi8(v, vHash), _mm256_cmpeq_epi8(v, vSq)),
+                        _mm256_or_si256(_mm256_cmpeq_epi8(v, vDq), _mm256_cmpeq_epi8(v, vSemi))),
+        _mm256_cmpeq_epi8(v, vUnder));
+    if (!_mm256_testz_si256(sp, sp)) {
+      simdNext = i + 32;
+      if (inTok) { i = tokStart; curUsed = usedBeforeTok; }
+      used = width ? (curUsed % width) : 0;
+      return simdNext;
+    }
+    const __m256i isWs = _mm256_or_si256(
+        _mm256_cmpeq_epi8(v, vSpace),
+        _mm256_and_si256(_mm256_cmpgt_epi8(v, vLo), _mm256_cmpgt_epi8(vHi, v)));
+    const uint32_t wsMask = (uint32_t)_mm256_movemask_epi8(isWs);
+    const uint32_t nonWs = ~wsMask;
+    const uint32_t prevNonWs = (nonWs << 1) | (inTok ? 1u : 0u);
+    const uint32_t starts = nonWs & ~prevNonWs;
+    const size_t nStarts = (size_t)popcnt32(starts);
+    const bool endInTok = (nonWs >> 31) != 0u;
+    if (endInTok && starts != 0) {
+      tokStart = i + (size_t)(31u - (uint32_t)__builtin_clz(starts));
+      usedBeforeTok = curUsed + (nStarts - 1);
+    }
+    curUsed += nStarts;
+    inTok = endInTok;
+    i += 32;
+  }
+  if (inTok) { i = tokStart; curUsed = usedBeforeTok; }
+  used = width ? (curUsed % width) : 0;
+  return simdNext;
+}
+#endif
+#if LF_TEMPLATES_ARM_NEON
+inline uint32_t neonMovemask16(uint8x16_t v) noexcept {
+  static constexpr uint8_t kBits[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t masked = vandq_u8(v, vld1q_u8(kBits));
+  return (uint32_t)vaddv_u8(vget_low_u8(masked)) | ((uint32_t)vaddv_u8(vget_high_u8(masked)) << 8);
+}
+
+inline size_t checkTemplateCifFastNeon(const char* p, size_t n, size_t& i, size_t width, size_t& used) noexcept {
+  const uint8x16_t vSpace = vdupq_n_u8(' ');
+  const uint8x16_t v9 = vdupq_n_u8(9);
+  const uint8x16_t v4 = vdupq_n_u8(4);
+  const uint8x16_t vHash = vdupq_n_u8('#');
+  const uint8x16_t vSq = vdupq_n_u8('\'');
+  const uint8x16_t vDq = vdupq_n_u8('"');
+  const uint8x16_t vSemi = vdupq_n_u8(';');
+  const uint8x16_t vUnder = vdupq_n_u8('_');
+  size_t curUsed = used;
+  bool inTok = false;
+  size_t tokStart = i;
+  size_t usedBeforeTok = curUsed;
+  size_t simdNext = n;
+  while (i + 16 <= n) {
+    const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
+    const uint8x16_t sp = vorrq_u8(
+        vorrq_u8(vorrq_u8(vceqq_u8(v, vHash), vceqq_u8(v, vSq)),
+                 vorrq_u8(vceqq_u8(v, vDq), vceqq_u8(v, vSemi))),
+        vceqq_u8(v, vUnder));
+    if (vmaxvq_u32(vreinterpretq_u32_u8(sp)) != 0) {
+      simdNext = i + 16;
+      if (inTok) { i = tokStart; curUsed = usedBeforeTok; }
+      used = width ? (curUsed % width) : 0;
+      return simdNext;
+    }
+    const uint8x16_t isWs = vorrq_u8(vceqq_u8(v, vSpace), vcleq_u8(vsubq_u8(v, v9), v4));
+    const uint32_t wsMask = neonMovemask16(isWs);
+    const uint32_t nonWs = (~wsMask) & 0xFFFFu;
+    const uint32_t prevNonWs = ((nonWs << 1) & 0xFFFFu) | (inTok ? 1u : 0u);
+    const uint32_t starts = nonWs & ~prevNonWs;
+    const size_t nStarts = (size_t)popcnt32(starts);
+    const bool endInTok = (nonWs >> 15) != 0u;
+    if (endInTok && starts != 0) {
+      tokStart = i + (size_t)(31u - (uint32_t)__builtin_clz(starts));
+      usedBeforeTok = curUsed + (nStarts - 1);
+    }
+    curUsed += nStarts;
+    inTok = endInTok;
+    i += 16;
+  }
+  if (inTok) { i = tokStart; curUsed = usedBeforeTok; }
+  used = width ? (curUsed % width) : 0;
+  return simdNext;
+}
+#endif
+
 // Check the original token stream before the permissive template readers discard
 // short rows or stop at the first model. A row can span lines and a line can
 // contain multiple rows. EOF at a row boundary needs no final newline or '#'.
@@ -723,9 +841,28 @@ inline void checkTemplateCif(std::string_view text) {
     width = 0;
     headers = false;
   };
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = lf::detail::hasAvx2Popcnt();
+#endif
+#if (LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)) || LF_TEMPLATES_ARM_NEON
+  size_t simdNext = 0;
+#endif
   for (size_t i = 0; i < n;) {
+    if (space(text[i])) { ++i; continue; }
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
+    if (useAvx2 && !headers && i >= simdNext && i + 32 <= n && (i == 0 || space(text[i - 1]))) {
+      simdNext = checkTemplateCifFastAvx2(text.data(), n, i, width, used);
+      if (i >= n) break;
+      if (space(text[i])) { ++i; continue; }
+    }
+#elif LF_TEMPLATES_ARM_NEON
+    if (!headers && i >= simdNext && i + 16 <= n && (i == 0 || space(text[i - 1]))) {
+      simdNext = checkTemplateCifFastNeon(text.data(), n, i, width, used);
+      if (i >= n) break;
+      if (space(text[i])) { ++i; continue; }
+    }
+#endif
     const char c = text[i];
-    if (space(c)) { ++i; continue; }
     if (c == '#') {
       while (i < n && !eol(text[i])) ++i;
       continue;
