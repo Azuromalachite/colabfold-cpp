@@ -10,6 +10,7 @@
 // library and RDKit's InchiToMol do; the BioEmu2 names come off RDKit's CanonicalRankAtoms of it (canon_rank.h).
 // Held to the JavaScript by LocalFold's tools/check-inchi-order.mjs --native=<chem-probe> (chem-probe inchi-order).
 #pragma once
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -77,7 +78,50 @@ inline std::vector<Stereo0D> stereo0DOf(const InchiInput& input) {
   }
   if (!hasEZ) return out;
   const int ng = (int)graph.atoms.size();
-  auto flip = [](char d) -> char { return d == '/' ? '\\' : '/'; };
+  auto flip = [](char d) noexcept -> char { return d == '/' ? '\\' : '/'; };
+  const auto& gb = graph.bonds;
+  if (ng <= 48 && gb.size() <= 96) {
+    auto going = [&](int x, int y) noexcept -> char {
+      for (const auto& e : gb) {
+        if (e.from == x && e.to == y) return e.direction;
+        if (e.to == x && e.from == y) return e.direction ? flip(e.direction) : 0;
+      }
+      return 0;
+    };
+    for (const auto& b : m.bonds) {
+      if (b.stereo != 2 && b.stereo != 3) continue;
+      if (b.a >= n || b.b >= n) continue;
+      const int a = std::min(b.a, b.b);
+      const int c = std::max(b.a, b.b);
+      int L = -1, R = -1;
+      char dLa = 0, dcR = 0;
+      for (const auto& e : gb) {
+        int x = -1;
+        if (e.from == a && e.to != c) x = e.to;
+        else if (e.to == a && e.from != c) x = e.from;
+        if (x < 0) continue;
+        const char d = going(x, a);
+        if (d != 0) { L = x; dLa = d; break; }
+      }
+      for (const auto& e : gb) {
+        int x = -1;
+        if (e.from == c && e.to != a) x = e.to;
+        else if (e.to == c && e.from != a) x = e.from;
+        if (x < 0) continue;
+        const char d = going(c, x);
+        if (d != 0) { R = x; dcR = d; break; }
+      }
+      if (L == -1 || R == -1) throw std::runtime_error("inchi-roundtrip: a double bond's E/Z without marks");
+      const bool cis = dLa != dcR;
+      Stereo0D s;
+      s.type = 'b';
+      s.central = 0;   // JS: undefined
+      s.neighbor = {L, a, c, R};
+      s.parity = cis ? "odd" : "even";
+      out.push_back(std::move(s));
+    }
+    return out;
+  }
   struct AdjDir { int to; char dir; };
   std::vector<int> off(ng + 1, 0);
   for (const auto& b : graph.bonds) { ++off[b.from + 1]; ++off[b.to + 1]; }
@@ -157,7 +201,7 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
   }
   nin.bonds.reserve(L.input.bonds.size());
   for (const auto& b : L.input.bonds) nin.bonds.push_back(NormInputBond{b.a, b.b, b.order});
-  const NormResult norm = inchiNormalize(nin);
+  NormResult norm = inchiNormalize(nin);
   const std::vector<Stereo0D> stereo0D = stereo0DOf(L.input);
   const size_t nComps = norm.components.size();
   std::vector<OrderComponent> components;
@@ -166,16 +210,16 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
   orders.reserve(nComps);
   std::vector<int> local;
   if (!stereo0D.empty()) local.assign(L.input.atoms.size(), -1);
-  for (const NormComponent& c : norm.components) {
+  for (NormComponent& c : norm.components) {
     // componentView's comp as canonicalNumbering reads it, and an endpoint whose group did not survive
     // (CountTautomerGroups) is an ordinary atom with its own hydrogens
     Comp comp;
     comp.atoms.reserve(c.comp.atoms.size());
-    for (const NormAtomView& v : c.comp.atoms) {
+    for (NormAtomView& v : c.comp.atoms) {
       CompAtom a;
       a.z = v.z;
-      a.neighbors = v.neighbors;
-      a.bondTypes = v.bondTypes;
+      a.neighbors = std::move(v.neighbors);
+      a.bondTypes = std::move(v.bondTypes);
       a.numH = v.numH;
       a.endpoint = v.endpoint;
       a.charge = v.charge;
@@ -191,7 +235,7 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
       comp.atoms.push_back(std::move(a));
     }
     comp.tgroups.reserve(c.comp.tgroups.size());
-    for (const auto& g : c.comp.tgroups) comp.tgroups.push_back(CompTGroup{g.numH, g.numMinus, g.endpoints});
+    for (auto& g : c.comp.tgroups) comp.tgroups.push_back(CompTGroup{g.numH, g.numMinus, std::move(g.endpoints)});
     comp.removedH.reserve(c.comp.removedH.size());
     for (const auto& h : c.comp.removedH) comp.removedH.push_back(CompRemovedH{h.neighbor, h.origIndex});
     comp.considerTaut = false;   // JS: undefined (componentView never sets it)
@@ -229,7 +273,7 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
       for (size_t i = 0; i < c.atoms.size(); ++i) if (c.atoms[i] >= 0) local[c.atoms[i]] = -1;
       for (size_t k = 0; k < c.comp.removedH.size(); ++k) if (c.comp.removedH[k].origIndex >= 0) local[c.comp.removedH[k].origIndex] = -1;
     }
-    const Numbering can = canonicalNumbering(comp);
+    Numbering can = canonicalNumbering(comp);
     std::vector<int> at(n);
     for (int i = 0; i < n; i += 1) at[can.rank[i] - 1] = i;
     OrderComponent out;
@@ -239,9 +283,9 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
     for (int i : at) out.fixedH.push_back(comp.atoms[i].endpoint ? 0 : comp.atoms[i].numH);
     out.charge = c.charge;
     out.stereoBonds.reserve(can.stereoBonds.size());
-    for (const auto& b : can.stereoBonds) out.stereoBonds.push_back(OrderBond{b.rankA - 1, b.rankB - 1, b.parity});
+    for (auto& b : can.stereoBonds) out.stereoBonds.push_back(OrderBond{b.rankA - 1, b.rankB - 1, std::move(b.parity)});
     out.stereoCentres.reserve(can.stereoCentres.size());
-    for (const auto& t : can.stereoCentres) out.stereoCentres.push_back(OrderCentre{t.rank - 1, t.parity});
+    for (auto& t : can.stereoCentres) out.stereoCentres.push_back(OrderCentre{t.rank - 1, std::move(t.parity)});
     out.inverted = can.inverted;
     out.compInv2Abs = can.compInv2Abs ? *can.compInv2Abs : 0;
     out.bonds.reserve((size_t)n + 8);
@@ -251,7 +295,16 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
         if (i < j) out.bonds.push_back({ri, can.rank[j] - 1});
       }
     }
-    if (!comp.tgroups.empty()) {
+    if (comp.tgroups.size() == 1) {
+      const CompTGroup& g = comp.tgroups[0];
+      OrderGroup og;
+      og.hydrogens = g.numH;
+      og.minus = g.numMinus;
+      og.endpoints.reserve(g.endpoints->size());
+      for (int e : *g.endpoints) og.endpoints.push_back(can.rank[e] - 1);
+      if (og.endpoints.size() > 1) std::stable_sort(og.endpoints.begin(), og.endpoints.end());
+      out.groups.push_back(std::move(og));
+    } else if (!comp.tgroups.empty()) {
       std::vector<int> tg(comp.tgroups.size());
       for (size_t k = 0; k < comp.tgroups.size(); ++k) tg[k] = (int)k;
       std::stable_sort(tg.begin(), tg.end(), [&](int x, int y) { return can.tgroupRank[x] < can.tgroupRank[y]; });
@@ -263,7 +316,7 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
         og.minus = g.numMinus;
         og.endpoints.reserve(g.endpoints->size());
         for (int e : *g.endpoints) og.endpoints.push_back(can.rank[e] - 1);
-        std::stable_sort(og.endpoints.begin(), og.endpoints.end());
+        if (og.endpoints.size() > 1) std::stable_sort(og.endpoints.begin(), og.endpoints.end());
         out.groups.push_back(std::move(og));
       }
     }
@@ -279,6 +332,9 @@ inline InchiLayers inchiLayers(const std::string& smiles) {
     L.components = std::move(components);
   } else {
     const std::vector<int> sorted = orderComponents(components);
+    size_t totalOrd = 0;
+    for (int k : sorted) totalOrd += orders[k].size();
+    L.order.reserve(totalOrd);
     L.components.reserve(sorted.size());
     for (int k : sorted) L.order.insert(L.order.end(), orders[k].begin(), orders[k].end());
     for (int k : sorted) L.components.push_back(std::move(components[k]));
@@ -366,58 +422,210 @@ inline RoundTrip inchiRoundTrip(const std::string& smiles, const RestoreHooks& h
   const int n = x.view.heavyCount;
   const auto& m = x.view.m;
   x.atoms.reserve(n);
-  for (int i = 0; i < n; i += 1) x.atoms.push_back(RoundTripAtom{m.atoms[i].element, m.atoms[i].charge});
+  bool allHeavy = true;
+  for (int i = 0; i < n; i += 1) {
+    const int el = m.atoms[i].element;
+    if (el == 1) allHeavy = false;
+    x.atoms.push_back(RoundTripAtom{el, m.atoms[i].charge});
+  }
   x.bonds.reserve(m.bonds.size());
   for (const auto& b : m.bonds)
     if (b.a < n && b.b < n) x.bonds.push_back(RoundTripBond{b.a, b.b, b.aromatic ? 4 : b.type});
   x.order.reserve(n);
   const int ordSz = (int)layerOrder.size();
   for (int i = 0; i < n; i += 1) x.order.push_back(i < ordSz ? layerOrder[i] : -1);
-  std::vector<int> heavy;
-  heavy.reserve(n);
-  std::vector<int> index(n, -1);
-  for (int i = 0; i < n; i += 1) {
-    if (m.atoms[i].element != 1) {
-      index[i] = (int)heavy.size();
-      heavy.push_back(i);
-    }
-  }
   x.bioemu2.names = bioemu2Names(x.view);
-  x.bioemu2.element.reserve(heavy.size());
-  x.bioemu2.charge.reserve(heavy.size());
-  for (int i : heavy) {
-    x.bioemu2.element.push_back(m.atoms[i].element);
-    x.bioemu2.charge.push_back(m.atoms[i].charge);
+  if (allHeavy) {
+    x.bioemu2.element.reserve(n);
+    x.bioemu2.charge.reserve(n);
+    for (int i = 0; i < n; ++i) {
+      x.bioemu2.element.push_back(m.atoms[i].element);
+      x.bioemu2.charge.push_back(m.atoms[i].charge);
+    }
+    x.bioemu2.bonds.reserve(x.bonds.size());
+    for (const auto& b : x.bonds)
+      if (b.from >= 0 && b.from < n && b.to >= 0 && b.to < n)
+        x.bioemu2.bonds.push_back({b.from, b.to});
+  } else {
+    std::vector<int> heavy;
+    heavy.reserve(n);
+    std::vector<int> index(n, -1);
+    for (int i = 0; i < n; i += 1) {
+      if (m.atoms[i].element != 1) {
+        index[i] = (int)heavy.size();
+        heavy.push_back(i);
+      }
+    }
+    x.bioemu2.element.reserve(heavy.size());
+    x.bioemu2.charge.reserve(heavy.size());
+    for (int i : heavy) {
+      x.bioemu2.element.push_back(m.atoms[i].element);
+      x.bioemu2.charge.push_back(m.atoms[i].charge);
+    }
+    x.bioemu2.bonds.reserve(x.bonds.size());
+    for (const auto& b : x.bonds)
+      if (b.from >= 0 && b.from < n && b.to >= 0 && b.to < n && index[b.from] >= 0 && index[b.to] >= 0)
+        x.bioemu2.bonds.push_back({index[b.from], index[b.to]});
   }
-  x.bioemu2.bonds.reserve(x.bonds.size());
-  for (const auto& b : x.bonds)
-    if (b.from >= 0 && b.from < n && b.to >= 0 && b.to < n && index[b.from] >= 0 && index[b.to] >= 0)
-      x.bioemu2.bonds.push_back({index[b.from], index[b.to]});
   return x;
 }
 
+namespace roundtrip_detail {
+struct JsonBuf {
+  std::string& out;
+  char buf[512];
+  size_t len = 0;
+
+  explicit JsonBuf(std::string& s) : out(s) {}
+  void flush() {
+    if (len) {
+      out.append(buf, len);
+      len = 0;
+    }
+  }
+  void ensure(size_t need) {
+    if (len + need > sizeof(buf)) flush();
+  }
+  void putChar(char c) {
+    if (len == sizeof(buf)) flush();
+    buf[len++] = c;
+  }
+  template <size_t N>
+  void putLit(const char (&lit)[N]) {
+    constexpr size_t n = N - 1;
+    if (n <= sizeof(buf)) {
+      ensure(n);
+      std::memcpy(buf + len, lit, n);
+      len += n;
+    } else {
+      flush();
+      out.append(lit, n);
+    }
+  }
+  void putStr(const std::string& s) {
+    const size_t n = s.size();
+    if (n <= 128) {
+      ensure(n);
+      if (n) std::memcpy(buf + len, s.data(), n);
+      len += n;
+    } else {
+      flush();
+      out.append(s);
+    }
+  }
+  void putInt(int v) {
+    static constexpr char kDigits[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    ensure(16);
+    char* p = buf + len;
+    unsigned int u;
+    if (v < 0) {
+      *p++ = '-';
+      u = 0u - (unsigned int)v;
+    } else {
+      u = (unsigned int)v;
+    }
+    if (u < 10u) {
+      *p++ = (char)('0' + u);
+    } else if (u < 100u) {
+      const char* d = kDigits + u * 2u;
+      p[0] = d[0];
+      p[1] = d[1];
+      p += 2;
+    } else {
+      char tmp[16];
+      char* e = tmp + sizeof(tmp);
+      char* q = e;
+      while (u >= 100u) {
+        const unsigned int r = (u % 100u) * 2u;
+        u /= 100u;
+        q -= 2;
+        q[0] = kDigits[r];
+        q[1] = kDigits[r + 1];
+      }
+      if (u >= 10u) {
+        const char* d = kDigits + u * 2u;
+        q -= 2;
+        q[0] = d[0];
+        q[1] = d[1];
+      } else {
+        *--q = (char)('0' + u);
+      }
+      const size_t n = (size_t)(e - q);
+      std::memcpy(p, q, n);
+      p += n;
+    }
+    len = (size_t)(p - buf);
+  }
+  void putIntList(const std::vector<int>& v) {
+    putChar('[');
+    for (size_t i = 0; i < v.size(); ++i) {
+      if (i) putChar(',');
+      putInt(v[i]);
+    }
+    putChar(']');
+  }
+};
+}  // namespace roundtrip_detail
+
 // tools/check-inchi-order.mjs's summary(x), as JSON.stringify writes it: what chem-probe inchi-order prints
 inline std::string roundTripSummaryJson(const RoundTrip& x) {
-  auto list = [](const std::vector<int>& v) {
-    std::string s = "[";
-    for (size_t i = 0; i < v.size(); ++i) s += (i ? "," : "") + std::to_string(v[i]);
-    return s + "]";
-  };
-  std::string s = "{\"atoms\":[";
-  for (size_t i = 0; i < x.atoms.size(); ++i)
-    s += std::string(i ? "," : "") + "[" + std::to_string(x.atoms[i].element) + "," + std::to_string(x.atoms[i].charge) +
-         "," + std::to_string(x.mol.atoms[i].hs) + "]";
-  s += "],\"bonds\":[";
-  for (size_t i = 0; i < x.bonds.size(); ++i)
-    s += std::string(i ? "," : "") + "[" + std::to_string(x.bonds[i].from) + "," + std::to_string(x.bonds[i].to) + "," +
-         std::to_string(x.bonds[i].order) + "]";
-  s += "],\"order\":" + list(x.order) + ",\"bioemu2\":{\"names\":[";
-  for (size_t i = 0; i < x.bioemu2.names.size(); ++i) s += std::string(i ? "," : "") + "\"" + x.bioemu2.names[i] + "\"";
-  s += "],\"element\":" + list(x.bioemu2.element) + ",\"charge\":" + list(x.bioemu2.charge) + ",\"bonds\":[";
-  for (size_t i = 0; i < x.bioemu2.bonds.size(); ++i)
-    s += std::string(i ? "," : "") + "[" + std::to_string(x.bioemu2.bonds[i].first) + "," +
-         std::to_string(x.bioemu2.bonds[i].second) + "]";
-  return s + "]}}";
+  std::string s;
+  s.reserve(96 + x.atoms.size() * 10 + x.bonds.size() * 10 + x.order.size() * 4 +
+            x.bioemu2.names.size() * 6 + x.bioemu2.element.size() * 4 + x.bioemu2.charge.size() * 3 +
+            x.bioemu2.bonds.size() * 8);
+  roundtrip_detail::JsonBuf jb(s);
+  jb.putLit("{\"atoms\":[");
+  for (size_t i = 0; i < x.atoms.size(); ++i) {
+    if (i) jb.putChar(',');
+    jb.putChar('[');
+    jb.putInt(x.atoms[i].element);
+    jb.putChar(',');
+    jb.putInt(x.atoms[i].charge);
+    jb.putChar(',');
+    jb.putInt(x.mol.atoms[i].hs);
+    jb.putChar(']');
+  }
+  jb.putLit("],\"bonds\":[");
+  for (size_t i = 0; i < x.bonds.size(); ++i) {
+    if (i) jb.putChar(',');
+    jb.putChar('[');
+    jb.putInt(x.bonds[i].from);
+    jb.putChar(',');
+    jb.putInt(x.bonds[i].to);
+    jb.putChar(',');
+    jb.putInt(x.bonds[i].order);
+    jb.putChar(']');
+  }
+  jb.putLit("],\"order\":");
+  jb.putIntList(x.order);
+  jb.putLit(",\"bioemu2\":{\"names\":[");
+  for (size_t i = 0; i < x.bioemu2.names.size(); ++i) {
+    if (i) jb.putChar(',');
+    jb.putChar('"');
+    jb.putStr(x.bioemu2.names[i]);
+    jb.putChar('"');
+  }
+  jb.putLit("],\"element\":");
+  jb.putIntList(x.bioemu2.element);
+  jb.putLit(",\"charge\":");
+  jb.putIntList(x.bioemu2.charge);
+  jb.putLit(",\"bonds\":[");
+  for (size_t i = 0; i < x.bioemu2.bonds.size(); ++i) {
+    if (i) jb.putChar(',');
+    jb.putChar('[');
+    jb.putInt(x.bioemu2.bonds[i].first);
+    jb.putChar(',');
+    jb.putInt(x.bioemu2.bonds[i].second);
+    jb.putChar(']');
+  }
+  jb.putLit("]}}");
+  jb.flush();
+  return s;
 }
 
 }  // namespace lf::chem::inchi
