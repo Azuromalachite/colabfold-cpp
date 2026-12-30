@@ -37,16 +37,37 @@
 #endif
 #endif
 #include "simd_detect.h"
+#if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
+    defined(_WIN32) || defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define LF_CHEM_LITTLE_ENDIAN 1
+#else
+#define LF_CHEM_LITTLE_ENDIAN 0
+#endif
 #if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_CHEM_X86_AVX2
 #define LF_CHEM_X86_AVX2 0
 #elif !defined(LF_CHEM_X86_AVX2)
 #define LF_CHEM_X86_AVX2 1
 #endif
+#if LF_SIMD_X86_AVX512_CAPABLE && LF_CHEM_X86_AVX2 && !defined(__CUDACC__) && !defined(LF_CHEM_X86_AVX512F)
+#define LF_CHEM_X86_AVX512F 1
+#elif !defined(LF_CHEM_X86_AVX512F) || !LF_SIMD_X86_AVX512_CAPABLE || !LF_CHEM_X86_AVX2 || defined(__CUDACC__)
+#undef LF_CHEM_X86_AVX512F
+#define LF_CHEM_X86_AVX512F 0
+#endif
+#if !(defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__) && LF_CHEM_LITTLE_ENDIAN)
+#undef LF_CHEM_ARM_NEON
+#define LF_CHEM_ARM_NEON 0
+#elif !defined(LF_CHEM_ARM_NEON)
+#define LF_CHEM_ARM_NEON 1
+#endif
 #if LF_CHEM_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #elif LF_CHEM_SSE2 && !defined(__CUDACC__)
 #include <emmintrin.h>
+#endif
+#if LF_CHEM_ARM_NEON
+#include <arm_neon.h>
 #endif
 
 #include "ccd.h"
@@ -1494,6 +1515,81 @@ inline Bounds distanceBounds(const Graph& g) {
   return B;
 }
 
+#if LF_CHEM_X86_AVX512F
+__attribute__((target("avx512f"), noinline))
+inline void smoothUpperRowAvx512F(double* uRow, const double* ukp, double ik, int jBeg, int n) noexcept {
+  const __m512d vIk = _mm512_set1_pd(ik);
+  int j = jBeg;
+  for (; j + 8 <= n; j += 8) {
+    const __m512d through = _mm512_add_pd(vIk, _mm512_loadu_pd(ukp + j));
+    const __m512d cur = _mm512_loadu_pd(uRow + j);
+    const __mmask8 lt = _mm512_cmp_pd_mask(through, cur, _CMP_LT_OQ);
+    if (lt) _mm512_storeu_pd(uRow + j, _mm512_mask_mov_pd(cur, lt, through));
+  }
+  for (; j < n; ++j) {
+    const double through = ik + ukp[j];
+    if (through < uRow[j]) uRow[j] = through;
+  }
+}
+__attribute__((target("avx512f"), noinline))
+inline void smoothLowerRowAvx512F(double* lRow, const double* lkp, const double* ukp,
+                                  double lik, double uik, int jBeg, int n) noexcept {
+  const __m512d vLik = _mm512_set1_pd(lik);
+  const __m512d vUik = _mm512_set1_pd(uik);
+  int j = jBeg;
+  for (; j + 8 <= n; j += 8) {
+    const __m512d a = _mm512_sub_pd(vLik, _mm512_loadu_pd(ukp + j));
+    const __m512d b = _mm512_sub_pd(_mm512_loadu_pd(lkp + j), vUik);
+    const __m512d best = _mm512_mask_mov_pd(b, _mm512_cmp_pd_mask(a, b, _CMP_GT_OQ), a);
+    const __m512d cur = _mm512_loadu_pd(lRow + j);
+    const __mmask8 gt = _mm512_cmp_pd_mask(best, cur, _CMP_GT_OQ);
+    if (gt) _mm512_storeu_pd(lRow + j, _mm512_mask_mov_pd(cur, gt, best));
+  }
+  for (; j < n; ++j) {
+    const double a = lik - ukp[j], b = lkp[j] - uik;
+    const double best = a > b ? a : b;
+    if (best > lRow[j]) lRow[j] = best;
+  }
+}
+#endif
+#if LF_CHEM_X86_AVX2
+__attribute__((target("avx2"), noinline))
+inline void smoothUpperRowAvx2(double* uRow, const double* ukp, double ik, int jBeg, int n) noexcept {
+  const __m256d vIk = _mm256_set1_pd(ik);
+  int j = jBeg;
+  for (; j + 4 <= n; j += 4) {
+    const __m256d through = _mm256_add_pd(vIk, _mm256_loadu_pd(ukp + j));
+    const __m256d cur = _mm256_loadu_pd(uRow + j);
+    const __m256d lt = _mm256_cmp_pd(through, cur, _CMP_LT_OQ);
+    if (_mm256_movemask_pd(lt)) _mm256_storeu_pd(uRow + j, _mm256_blendv_pd(cur, through, lt));
+  }
+  for (; j < n; ++j) {
+    const double through = ik + ukp[j];
+    if (through < uRow[j]) uRow[j] = through;
+  }
+}
+__attribute__((target("avx2"), noinline))
+inline void smoothLowerRowAvx2(double* lRow, const double* lkp, const double* ukp,
+                               double lik, double uik, int jBeg, int n) noexcept {
+  const __m256d vLik = _mm256_set1_pd(lik);
+  const __m256d vUik = _mm256_set1_pd(uik);
+  int j = jBeg;
+  for (; j + 4 <= n; j += 4) {
+    const __m256d a = _mm256_sub_pd(vLik, _mm256_loadu_pd(ukp + j));
+    const __m256d b = _mm256_sub_pd(_mm256_loadu_pd(lkp + j), vUik);
+    const __m256d best = _mm256_blendv_pd(b, a, _mm256_cmp_pd(a, b, _CMP_GT_OQ));
+    const __m256d cur = _mm256_loadu_pd(lRow + j);
+    const __m256d gt = _mm256_cmp_pd(best, cur, _CMP_GT_OQ);
+    if (_mm256_movemask_pd(gt)) _mm256_storeu_pd(lRow + j, _mm256_blendv_pd(cur, best, gt));
+  }
+  for (; j < n; ++j) {
+    const double a = lik - ukp[j], b = lkp[j] - uik;
+    const double best = a > b ? a : b;
+    if (best > lRow[j]) lRow[j] = best;
+  }
+}
+#endif
+
 inline int smoothBounds(Bounds& B) {
   int n = B.n;
   auto& lower = B.lower;
@@ -1534,6 +1630,12 @@ inline int smoothBounds(Bounds& B) {
   }
   // Symmetric non-negative finite matrices: row/col k are invariant during step k (since diag == 0),
   // so only the contiguous upper triangle is updated during O(N^3) smoothing and mirrored once at the end.
+#if LF_CHEM_X86_AVX512F
+  const bool useAvx512F = n >= 16 && lf::detail::hasAvx512F();
+#endif
+#if LF_CHEM_X86_AVX2
+  const bool useAvx2 = n >= 8 && lf::detail::hasAvx2();
+#endif
   std::vector<double> uk(n), lk(n);
   for (int k = 0; k < n; ++k) {
     for (int m = 0; m < k; ++m) uk[m] = upper[(size_t)m * n + k];
@@ -1544,6 +1646,30 @@ inline int smoothBounds(Bounds& B) {
       if (i == k) continue;
       const double ik = ukp[i];
       double* uRow = upper.data() + (size_t)i * n;
+#if LF_CHEM_X86_AVX512F
+      if (useAvx512F && n - (i + 1) >= 8) { smoothUpperRowAvx512F(uRow, ukp, ik, i + 1, n); continue; }
+#endif
+#if LF_CHEM_X86_AVX2
+      if (useAvx2 && n - (i + 1) >= 4) { smoothUpperRowAvx2(uRow, ukp, ik, i + 1, n); continue; }
+#endif
+#if LF_CHEM_ARM_NEON
+      {
+        const float64x2_t vIk = vdupq_n_f64(ik);
+        int j = i + 1;
+        for (; j + 2 <= n; j += 2) {
+          const float64x2_t through = vaddq_f64(vIk, vld1q_f64(ukp + j));
+          const float64x2_t cur = vld1q_f64(uRow + j);
+          const uint64x2_t lt = vcltq_f64(through, cur);
+          if (vgetq_lane_u64(lt, 0) | vgetq_lane_u64(lt, 1))
+            vst1q_f64(uRow + j, vbslq_f64(lt, through, cur));
+        }
+        for (; j < n; ++j) {
+          const double through = ik + ukp[j];
+          if (through < uRow[j]) uRow[j] = through;
+        }
+        continue;
+      }
+#endif
       for (int j = i + 1; j < n; ++j) {
         const double through = ik + ukp[j];
         if (through < uRow[j]) uRow[j] = through;
@@ -1560,6 +1686,34 @@ inline int smoothBounds(Bounds& B) {
       if (i == k) continue;
       const double lik = lkp[i], uik = ukp[i];
       double* lRow = lower.data() + (size_t)i * n;
+#if LF_CHEM_X86_AVX512F
+      if (useAvx512F && n - (i + 1) >= 8) { smoothLowerRowAvx512F(lRow, lkp, ukp, lik, uik, i + 1, n); continue; }
+#endif
+#if LF_CHEM_X86_AVX2
+      if (useAvx2 && n - (i + 1) >= 4) { smoothLowerRowAvx2(lRow, lkp, ukp, lik, uik, i + 1, n); continue; }
+#endif
+#if LF_CHEM_ARM_NEON
+      {
+        const float64x2_t vLik = vdupq_n_f64(lik);
+        const float64x2_t vUik = vdupq_n_f64(uik);
+        int j = i + 1;
+        for (; j + 2 <= n; j += 2) {
+          const float64x2_t a = vsubq_f64(vLik, vld1q_f64(ukp + j));
+          const float64x2_t b = vsubq_f64(vld1q_f64(lkp + j), vUik);
+          const float64x2_t best = vbslq_f64(vcgtq_f64(a, b), a, b);
+          const float64x2_t cur = vld1q_f64(lRow + j);
+          const uint64x2_t gt = vcgtq_f64(best, cur);
+          if (vgetq_lane_u64(gt, 0) | vgetq_lane_u64(gt, 1))
+            vst1q_f64(lRow + j, vbslq_f64(gt, best, cur));
+        }
+        for (; j < n; ++j) {
+          const double a = lik - ukp[j], b = lkp[j] - uik;
+          const double best = a > b ? a : b;
+          if (best > lRow[j]) lRow[j] = best;
+        }
+        continue;
+      }
+#endif
       for (int j = i + 1; j < n; ++j) {
         const double a = lik - ukp[j], b = lkp[j] - uik;
         const double best = a > b ? a : b;
@@ -2110,6 +2264,197 @@ LF_CHEM_AVX2_FN double normAndChangeAvx2(double* LF_CHEM_RESTRICT nxt, const dou
 }
 #endif
 
+#if LF_CHEM_ARM_NEON
+LF_CHEM_ALWAYS_INLINE double dot3Neon(double dx, double dy, double dz) noexcept {
+  return (dx * dx + dy * dy) + dz * dz;
+}
+
+LF_CHEM_ALWAYS_INLINE float64x2_t dot3x2Neon(const Vec4d& a, const Vec4d& b, const Vec4d& c) noexcept {
+  // Exact non-FMA ((dx*dx) + (dy*dy)) + (dz*dz) for 2 pairs (a-b, a-c) in parallel (when -ffp-contract=off).
+  const float64x2_t dx = vsetq_lane_f64(a.x - c.x, vdupq_n_f64(a.x - b.x), 1);
+  const float64x2_t dy = vsetq_lane_f64(a.y - c.y, vdupq_n_f64(a.y - b.y), 1);
+  const float64x2_t dz = vsetq_lane_f64(a.z - c.z, vdupq_n_f64(a.z - b.z), 1);
+  return vaddq_f64(vaddq_f64(vmulq_f64(dx, dx), vmulq_f64(dy, dy)), vmulq_f64(dz, dz));
+}
+
+LF_CHEM_ALWAYS_INLINE void kahanStepNeon(double qk, double& sum, double& compensation) noexcept {
+  const double summand = qk - compensation;
+  const double preliminary = sum + summand;
+  compensation = (preliminary - sum) - summand;
+  sum = preliminary;
+}
+
+inline double hypotVec4Neon(const Vec4d* LF_CHEM_RESTRICT g, int n) {
+  if (n <= 0) return 0.0;
+  float64x2_t vmax0 = vdupq_n_f64(0.0), vmax1 = vdupq_n_f64(0.0);
+  uint64x2_t nanXY = vdupq_n_u64(0), nanZW = vdupq_n_u64(0);
+  for (int i = 0; i < n; ++i) {
+    const float64x2_t xy = vld1q_f64(&g[i].x);
+    const float64x2_t zw = vld1q_f64(&g[i].z);
+    nanXY = vorrq_u64(nanXY, vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(xy, xy)))));
+    nanZW = vorrq_u64(nanZW, vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(zw, zw)))));
+    vmax0 = vmaxnmq_f64(vmax0, vabsq_f64(xy));
+    vmax1 = vmaxnmq_f64(vmax1, vabsq_f64(zw));
+  }
+  const int hasNan = (vgetq_lane_u64(nanXY, 0) | vgetq_lane_u64(nanXY, 1) | vgetq_lane_u64(nanZW, 0)) != 0;
+  double maxVal = vgetq_lane_f64(vmax0, 0);
+  const double m1 = vgetq_lane_f64(vmax0, 1), m2 = vgetq_lane_f64(vmax1, 0);
+  if (m1 > maxVal) maxVal = m1;
+  if (m2 > maxVal) maxVal = m2;
+  if (maxVal == INFINITY) return INFINITY;
+  if (hasNan) return NAN;
+  if (maxVal == 0.0) return 0.0;
+  const float64x2_t vMax = vdupq_n_f64(maxVal);
+  double sum = 0.0, compensation = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const float64x2_t dxy = vdivq_f64(vabsq_f64(vld1q_f64(&g[i].x)), vMax);
+    const float64x2_t qxy = vmulq_f64(dxy, dxy);
+    const double dz = std::fabs(g[i].z) / maxVal;
+    kahanStepNeon(vgetq_lane_f64(qxy, 0), sum, compensation);
+    kahanStepNeon(vgetq_lane_f64(qxy, 1), sum, compensation);
+    kahanStepNeon(dz * dz, sum, compensation);
+  }
+  return fastSqrtBase(sum) * maxVal;
+}
+
+inline double hypotPreMaxNeon(const double* LF_CHEM_RESTRICT v, int n, double maxVal, bool hasNan) {
+  if (maxVal == INFINITY) return INFINITY;
+  if (hasNan) return NAN;
+  if (maxVal == 0.0) return 0.0;
+  const float64x2_t vMax = vdupq_n_f64(maxVal);
+  double sum = 0.0, compensation = 0.0;
+  int i = 0;
+  for (; i + 2 <= n; i += 2) {
+    const float64x2_t d = vdivq_f64(vabsq_f64(vld1q_f64(v + i)), vMax);
+    const float64x2_t q = vmulq_f64(d, d);
+    kahanStepNeon(vgetq_lane_f64(q, 0), sum, compensation);
+    kahanStepNeon(vgetq_lane_f64(q, 1), sum, compensation);
+  }
+  for (; i < n; ++i) {
+    const double d = std::fabs(v[i]) / maxVal;
+    kahanStepNeon(d * d, sum, compensation);
+  }
+  return fastSqrtBase(sum) * maxVal;
+}
+
+inline void stripMatvec8Neon(const Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
+                             double* LF_CHEM_RESTRICT nxt, int n, int nBlocks, double& maxVal, int& hasNan) {
+  float64x2_t vmax = vdupq_n_f64(0.0);
+  uint64x2_t nanAcc = vdupq_n_u64(0);
+  const size_t blockStride = (size_t)n;
+  for (int b = 0; b < nBlocks; ++b) {
+    const Strip8* wp = wpBase + (size_t)b * blockStride;
+    float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+    float64x2_t a2 = vdupq_n_f64(0.0), a3 = vdupq_n_f64(0.0);
+    for (int j = 0; j < n; ++j, ++wp) {
+      const float64x2_t vj = vdupq_n_f64(vec[j]);
+      a0 = vaddq_f64(a0, vmulq_f64(vld1q_f64(wp->v + 0), vj));
+      a1 = vaddq_f64(a1, vmulq_f64(vld1q_f64(wp->v + 2), vj));
+      a2 = vaddq_f64(a2, vmulq_f64(vld1q_f64(wp->v + 4), vj));
+      a3 = vaddq_f64(a3, vmulq_f64(vld1q_f64(wp->v + 6), vj));
+    }
+    const int base = b * 8;
+    if (base + 8 <= n) {
+      vst1q_f64(nxt + base + 0, a0);
+      vst1q_f64(nxt + base + 2, a1);
+      vst1q_f64(nxt + base + 4, a2);
+      vst1q_f64(nxt + base + 6, a3);
+      nanAcc = vorrq_u64(nanAcc, vorrq_u64(
+          vorrq_u64(vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a0, a0)))),
+                    vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a1, a1))))),
+          vorrq_u64(vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a2, a2)))),
+                    vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(a3, a3)))))));
+      vmax = vmaxnmq_f64(vmax, vmaxnmq_f64(vmaxnmq_f64(vabsq_f64(a0), vabsq_f64(a1)),
+                                           vmaxnmq_f64(vabsq_f64(a2), vabsq_f64(a3))));
+    } else {
+      double s[8];
+      vst1q_f64(s + 0, a0); vst1q_f64(s + 2, a1); vst1q_f64(s + 4, a2); vst1q_f64(s + 6, a3);
+      const int lim = n - base;
+      double m = 0.0;
+      int hn = 0;
+      for (int r = 0; r < lim; ++r) {
+        const double val = s[r];
+        nxt[base + r] = val;
+        hn |= (val != val);
+        const double a = std::fabs(val);
+        if (a > m) m = a;
+      }
+      if (hn) nanAcc = vorrq_u64(nanAcc, vdupq_n_u64(1));
+      vmax = vmaxnmq_f64(vmax, vdupq_n_f64(m));
+    }
+  }
+  double m = vgetq_lane_f64(vmax, 0);
+  const double m1 = vgetq_lane_f64(vmax, 1);
+  if (m1 > m) m = m1;
+  maxVal = m;
+  hasNan = (vgetq_lane_u64(nanAcc, 0) | vgetq_lane_u64(nanAcc, 1)) != 0;
+}
+
+inline double stripQuotient8Neon(const Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
+                                 int n, int nBlocks) {
+  double quotient = 0.0;
+  const size_t blockStride = (size_t)n;
+  for (int b = 0; b < nBlocks; ++b) {
+    const Strip8* wp = wpBase + (size_t)b * blockStride;
+    float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
+    float64x2_t a2 = vdupq_n_f64(0.0), a3 = vdupq_n_f64(0.0);
+    for (int j = 0; j < n; ++j, ++wp) {
+      const float64x2_t vj = vdupq_n_f64(vec[j]);
+      a0 = vaddq_f64(a0, vmulq_f64(vld1q_f64(wp->v + 0), vj));
+      a1 = vaddq_f64(a1, vmulq_f64(vld1q_f64(wp->v + 2), vj));
+      a2 = vaddq_f64(a2, vmulq_f64(vld1q_f64(wp->v + 4), vj));
+      a3 = vaddq_f64(a3, vmulq_f64(vld1q_f64(wp->v + 6), vj));
+    }
+    double s[8];
+    vst1q_f64(s + 0, a0); vst1q_f64(s + 2, a1); vst1q_f64(s + 4, a2); vst1q_f64(s + 6, a3);
+    const int base = b * 8, lim = (base + 8 <= n) ? 8 : (n - base);
+    for (int r = 0; r < lim; ++r) quotient += vec[base + r] * s[r];
+  }
+  return quotient;
+}
+
+inline void deflateStrip8Neon(Strip8* LF_CHEM_RESTRICT wpBase, const double* LF_CHEM_RESTRICT vec,
+                              double quotient, int n, int nBlocks) {
+  for (int b = 0; b < nBlocks; ++b) {
+    const int base = b * 8;
+    const int lim = (base + 8 <= n) ? 8 : (n - base);
+    double qv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int r = 0; r < lim; ++r) qv[r] = quotient * vec[base + r];
+    const float64x2_t q0 = vld1q_f64(qv + 0), q1 = vld1q_f64(qv + 2);
+    const float64x2_t q2 = vld1q_f64(qv + 4), q3 = vld1q_f64(qv + 6);
+    Strip8* wp = wpBase + (size_t)b * n;
+    for (int j = 0; j < n; ++j, ++wp) {
+      const float64x2_t vj = vdupq_n_f64(vec[j]);
+      vst1q_f64(wp->v + 0, vsubq_f64(vld1q_f64(wp->v + 0), vmulq_f64(q0, vj)));
+      vst1q_f64(wp->v + 2, vsubq_f64(vld1q_f64(wp->v + 2), vmulq_f64(q1, vj)));
+      vst1q_f64(wp->v + 4, vsubq_f64(vld1q_f64(wp->v + 4), vmulq_f64(q2, vj)));
+      vst1q_f64(wp->v + 6, vsubq_f64(vld1q_f64(wp->v + 6), vmulq_f64(q3, vj)));
+    }
+  }
+}
+
+inline double normAndChangeNeon(double* LF_CHEM_RESTRICT nxt, const double* LF_CHEM_RESTRICT vec,
+                                int n, double length) {
+  const float64x2_t vLen = vdupq_n_f64(length);
+  float64x2_t vchg = vdupq_n_f64(0.0);
+  int i = 0;
+  for (; i + 2 <= n; i += 2) {
+    const float64x2_t q = vdivq_f64(vld1q_f64(nxt + i), vLen);
+    vst1q_f64(nxt + i, q);
+    vchg = vmaxnmq_f64(vchg, vabsq_f64(vsubq_f64(q, vld1q_f64(vec + i))));
+  }
+  double change = vgetq_lane_f64(vchg, 0);
+  const double c1 = vgetq_lane_f64(vchg, 1);
+  if (c1 > change) change = c1;
+  for (; i < n; ++i) {
+    nxt[i] /= length;
+    const double diff = std::fabs(nxt[i] - vec[i]);
+    if (diff > change) change = diff;
+  }
+  return change;
+}
+#endif
+
 struct EmbedWorkspace {
   std::vector<double> chosen2, toCentre, metric, vec, next;
   std::vector<Strip8> workP;
@@ -2197,6 +2542,8 @@ inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, st
     {
 #if LF_CHEM_X86_AVX2
       double length = useAvx2 ? hypotPreMaxAvx2(vec, n, initMax, initNan) : hypotPreMax(vec, n, initMax, initNan);
+#elif LF_CHEM_ARM_NEON
+      double length = hypotPreMaxNeon(vec, n, initMax, initNan);
 #else
       double length = hypotPreMax(vec, n, initMax, initNan);
 #endif
@@ -2210,10 +2557,16 @@ inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, st
       if (useAvx2) stripMatvec8Avx2(wpBase, vec, nxt, n, nBlocks, maxVal, hasNan);
       else
 #endif
+#if LF_CHEM_ARM_NEON
+      stripMatvec8Neon(wpBase, vec, nxt, n, nBlocks, maxVal, hasNan);
+#else
       stripMatvec8Base(wpBase, vec, nxt, n, nBlocks, maxVal, hasNan);
+#endif
 #if LF_CHEM_X86_AVX2
       const double length = useAvx2 ? hypotPreMaxAvx2(nxt, n, maxVal, hasNan != 0)
                                     : hypotPreMax(nxt, n, maxVal, hasNan != 0);
+#elif LF_CHEM_ARM_NEON
+      const double length = hypotPreMaxNeon(nxt, n, maxVal, hasNan != 0);
 #else
       const double length = hypotPreMax(nxt, n, maxVal, hasNan != 0);
 #endif
@@ -2225,6 +2578,9 @@ inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, st
           change = normAndChangeAvx2(nxt, vec, n, length);
         } else
 #endif
+#if LF_CHEM_ARM_NEON
+        change = normAndChangeNeon(nxt, vec, n, length);
+#else
         {
           for (int i = 0; i < n; ++i) nxt[i] /= length;
           for (int i = 0; i < n; ++i) {
@@ -2232,6 +2588,7 @@ inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, st
             if (diff > change) change = diff;
           }
         }
+#endif
       } else {
         for (int i = 0; i < n; ++i) nxt[i] /= length;
         for (int i = 0; i < n; ++i) change = jmax(change, std::fabs(nxt[i] - vec[i]));
@@ -2244,6 +2601,8 @@ inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, st
 #if LF_CHEM_X86_AVX2
     const double quotient = useAvx2 ? stripQuotient8Avx2(wpBase, vec, n, nBlocks)
                                     : stripQuotient8Base(wpBase, vec, n, nBlocks);
+#elif LF_CHEM_ARM_NEON
+    const double quotient = stripQuotient8Neon(wpBase, vec, n, nBlocks);
 #else
     const double quotient = stripQuotient8Base(wpBase, vec, n, nBlocks);
 #endif
@@ -2254,7 +2613,11 @@ inline bool embedBoundsWith(const Bounds& B, double seed, EmbedWorkspace& ws, st
       if (useAvx2) deflateStrip8Avx2(wpBase, vec, quotient, n, nBlocks);
       else
 #endif
+#if LF_CHEM_ARM_NEON
+      deflateStrip8Neon(wpBase, vec, quotient, n, nBlocks);
+#else
       deflateStrip8Base(wpBase, vec, quotient, n, nBlocks);
+#endif
     }
   }
   return true;
@@ -2494,15 +2857,32 @@ inline double projectOntoBoundsVec4Base(Vec4d* LF_CHEM_RESTRICT p, const PackedB
         const int j = idx[a];
         const double dx = xi - p[j].x, dy = yi - p[j].y, dz = zi - p[j].z;
         const double d2 = (dx * dx + dy * dy) + dz * dz;
-        if ((d2 > guard[a].lowGuard) & (d2 < guard[a].highGuard)) continue;
-        const double distance = fastSqrtBase(d2);
-        const BoundPair& c = lh[a];
-        const bool below = distance < c.low;
-        const bool above = distance > c.high;
-        if (LF_CHEM_UNLIKELY(!(below | above))) continue;
-        const double target = below ? c.low : c.high;
-        const double diff = target - distance;
-        const double violation = std::fabs(diff);
+        double distance, diff, violation;
+        if (d2 <= guard[a].lowGuard) {
+          distance = fastSqrtBase(d2);
+          const double low = lh[a].low;
+          if (!LF_CHEM_UNLIKELY(!(distance < low))) {
+            diff = low - distance;
+            violation = diff;
+          } else {
+            const double high = lh[a].high;
+            if (LF_CHEM_UNLIKELY(distance > high)) { diff = high - distance; violation = -diff; }
+            else continue;
+          }
+        } else if (d2 >= guard[a].highGuard) {
+          distance = fastSqrtBase(d2);
+          const double high = lh[a].high;
+          if (!LF_CHEM_UNLIKELY(!(distance > high))) {
+            diff = high - distance;
+            violation = -diff;
+          } else {
+            const double low = lh[a].low;
+            if (LF_CHEM_UNLIKELY(distance < low)) { diff = low - distance; violation = diff; }
+            else continue;
+          }
+        } else {
+          continue;
+        }
         if (violation > worst) worst = violation;
         double mj = moved[j];
         if (LF_CHEM_UNLIKELY(distance < 1e-9)) {
@@ -3172,6 +3552,100 @@ inline double boundsErrorPairsVec4Base(const Vec4d* LF_CHEM_RESTRICT p,
   return error;
 }
 
+#if LF_CHEM_ARM_NEON
+template <bool WithGrad, bool UseActive, bool HasLimit>
+inline double boundsErrorPairsVec4Neon(const Vec4d* LF_CHEM_RESTRICT p,
+                                       const PackedBounds& PB, const ActiveErrList& act,
+                                       double errorLimit, Vec4d* LF_CHEM_RESTRICT g) {
+  const int n = PB.n;
+  if constexpr (WithGrad) {
+    if (n > 0) std::memset(g, 0, (size_t)n * sizeof(Vec4d));
+  }
+  double error = 0.0;
+  auto evalOne = [&](const Vec4d& pi, int j, double low2, double high2, double sq,
+                     double& gxi, double& gyi, double& gzi) -> bool {
+    if (sq > high2) {
+      const double over = sq / high2 - 1.0;
+      error += over * over;
+      if constexpr (HasLimit) { if (!(error < errorLimit)) return false; }
+      if constexpr (WithGrad) {
+        const double scale = (4.0 * over) / high2;
+        const double sx = scale * (pi.x - p[j].x), sy = scale * (pi.y - p[j].y), sz = scale * (pi.z - p[j].z);
+        gxi += sx; gyi += sy; gzi += sz;
+        g[j].x -= sx; g[j].y -= sy; g[j].z -= sz;
+      }
+    } else if (sq < low2) {
+      const double ratio = (2.0 * low2) / (low2 + sq), over = ratio - 1.0;
+      error += over * over;
+      if constexpr (HasLimit) { if (!(error < errorLimit)) return false; }
+      if constexpr (WithGrad) {
+        const double scale = (-2.0 * over * ratio * ratio) / low2;
+        const double sx = scale * (pi.x - p[j].x), sy = scale * (pi.y - p[j].y), sz = scale * (pi.z - p[j].z);
+        gxi += sx; gyi += sy; gzi += sz;
+        g[j].x -= sx; g[j].y -= sy; g[j].z -= sz;
+      }
+    }
+    return true;
+  };
+  if constexpr (UseActive) {
+    const size_t* LF_CHEM_RESTRICT aRow = act.rowStart.data();
+    const double* LF_CHEM_RESTRICT aLo2 = act.low2.data();
+    const double* LF_CHEM_RESTRICT aHi2 = act.high2.data();
+    const int* LF_CHEM_RESTRICT idx = act.idx.data();
+    for (int i = 0; i < n; ++i) {
+      size_t a = aRow[i];
+      const size_t aEnd = aRow[i + 1];
+      if (a == aEnd) continue;
+      const Vec4d pi = p[i];
+      double gxi = 0.0, gyi = 0.0, gzi = 0.0;
+      if constexpr (WithGrad) { gxi = g[i].x; gyi = g[i].y; gzi = g[i].z; }
+      for (; a + 2 <= aEnd; a += 2) {
+        const int j0 = idx[a], j1 = idx[a + 1];
+        const float64x2_t sqv = dot3x2Neon(pi, p[j0], p[j1]);
+        const uint64x2_t fail = vorrq_u64(vcgtq_f64(sqv, vld1q_f64(aHi2 + a)),
+                                          vcltq_f64(sqv, vld1q_f64(aLo2 + a)));
+        const uint64_t f0 = vgetq_lane_u64(fail, 0), f1 = vgetq_lane_u64(fail, 1);
+        if (!(f0 | f1)) continue;
+        if (f0 && !evalOne(pi, j0, aLo2[a], aHi2[a], vgetq_lane_f64(sqv, 0), gxi, gyi, gzi)) return error;
+        if (f1 && !evalOne(pi, j1, aLo2[a + 1], aHi2[a + 1], vgetq_lane_f64(sqv, 1), gxi, gyi, gzi)) return error;
+      }
+      for (; a < aEnd; ++a) {
+        const int j = idx[a];
+        const double sq = dot3Neon(pi.x - p[j].x, pi.y - p[j].y, pi.z - p[j].z);
+        if (!evalOne(pi, j, aLo2[a], aHi2[a], sq, gxi, gyi, gzi)) return error;
+      }
+      if constexpr (WithGrad) { g[i].x = gxi; g[i].y = gyi; g[i].z = gzi; }
+    }
+  } else {
+    const size_t* LF_CHEM_RESTRICT pbRow = PB.rowStart.data();
+    const double* LF_CHEM_RESTRICT pbLow2 = PB.low2.data();
+    const double* LF_CHEM_RESTRICT pbHigh2 = PB.high2.data();
+    for (int i = 0; i < n; ++i) {
+      const Vec4d pi = p[i];
+      double gxi = 0.0, gyi = 0.0, gzi = 0.0;
+      if constexpr (WithGrad) { gxi = g[i].x; gyi = g[i].y; gzi = g[i].z; }
+      size_t k = pbRow[i];
+      int j = i + 1;
+      for (; j + 2 <= n; j += 2, k += 2) {
+        const float64x2_t sqv = dot3x2Neon(pi, p[j], p[j + 1]);
+        const uint64x2_t fail = vorrq_u64(vcgtq_f64(sqv, vld1q_f64(pbHigh2 + k)),
+                                          vcltq_f64(sqv, vld1q_f64(pbLow2 + k)));
+        const uint64_t f0 = vgetq_lane_u64(fail, 0), f1 = vgetq_lane_u64(fail, 1);
+        if (!(f0 | f1)) continue;
+        if (f0 && !evalOne(pi, j, pbLow2[k], pbHigh2[k], vgetq_lane_f64(sqv, 0), gxi, gyi, gzi)) return error;
+        if (f1 && !evalOne(pi, j + 1, pbLow2[k + 1], pbHigh2[k + 1], vgetq_lane_f64(sqv, 1), gxi, gyi, gzi)) return error;
+      }
+      for (; j < n; ++j, ++k) {
+        const double sq = dot3Neon(pi.x - p[j].x, pi.y - p[j].y, pi.z - p[j].z);
+        if (!evalOne(pi, j, pbLow2[k], pbHigh2[k], sq, gxi, gyi, gzi)) return error;
+      }
+      if constexpr (WithGrad) { g[i].x = gxi; g[i].y = gyi; g[i].z = gzi; }
+    }
+  }
+  return error;
+}
+#endif
+
 #if LF_CHEM_X86_AVX2
 template <bool WithGrad, bool HasLimit>
 LF_CHEM_AVX2_INLINE bool accumViolPairVec4Avx2(double squared, __m256d d, int j, double low2, double high2,
@@ -3520,7 +3994,11 @@ inline Refined refineCoordinatesWith(const std::vector<double>& coordinates, con
       return boundsErrorNonPlanarRestraintsVec4<WG, HL>(p, PR, lim, err, g);
     }
 #endif
+#if LF_CHEM_ARM_NEON
+    err = boundsErrorPairsVec4Neon<WG, UA, HL>(p, PB, errAct, lim, g);
+#else
     err = boundsErrorPairsVec4Base<WG, UA, HL>(p, PB, errAct, lim, g);
+#endif
     if constexpr (HL) { if (!(err < lim)) return err; }
     return boundsErrorRestraintsVec4<WG, HL>(p, PR, lim, err, g);
   };
@@ -3538,6 +4016,8 @@ inline Refined refineCoordinatesWith(const std::vector<double>& coordinates, con
     if (size < 0.0) {
 #if LF_CHEM_X86_AVX2
       size = useAvx2 ? hypotVec4Avx2(ws.g.data(), n) : hypotVec4Base(ws.g.data(), n);
+#elif LF_CHEM_ARM_NEON
+      size = hypotVec4Neon(ws.g.data(), n);
 #else
       size = hypotVec4Base(ws.g.data(), n);
 #endif
