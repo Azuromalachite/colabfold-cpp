@@ -1455,33 +1455,298 @@ inline void applyOutputResidueNumbering(Batch& batch, Expanded& request, const R
   }
 }
 
-inline std::string a3mQuery(const std::string& text) { return parseA3m(text.substr(0, text.find("\n>", text.find("\n>") + 1)), true).sequences[0]; }
+namespace detail {
+
+// Validate a merged multi-chain A3M before chaiSplitMerged so ragged rows, interior whitespace,
+// invalid characters, or an all-gap query row are never silently stripped or dropped with gap slices.
+inline void validateMergedA3m(const std::string& text, size_t expectedCols) {
+  const char* data = text.data();
+  const size_t n = text.size();
+  auto validateRange = [&](size_t rangeStart, size_t rangeEnd, bool checkFirstNonGap,
+                           size_t& recCountOut, std::string& errOut) {
+    bool inRec = false, hasNonGap = false;
+    std::string_view desc;
+    size_t rawLen = 0, cols = 0, records = 0;
+    auto finish = [&]() -> bool {
+      if (!inRec) return true;
+      if (rawLen == 0) {
+        errOut = "A3M sequence " + std::string(desc) + " is empty";
+        return false;
+      }
+      if (cols != expectedCols) {
+        errOut = "A3M row " + std::string(desc) + " has aligned length " + std::to_string(cols)
+                 + "; expected " + std::to_string(expectedCols);
+        return false;
+      }
+      if (checkFirstNonGap && records == 1 && !hasNonGap) {
+        errOut = "A3M query row " + std::string(desc) + " contains only gaps";
+        return false;
+      }
+      return true;
+    };
+    for (size_t pos = rangeStart; pos < rangeEnd;) {
+      const void* nl = std::memchr(data + pos, '\n', rangeEnd - pos);
+      const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : rangeEnd;
+      size_t s = pos, e = lineEnd;
+      if (s < e && isWsChar((unsigned char)data[s])) {
+        while (s < e && isWsChar((unsigned char)data[s])) ++s;
+      }
+      if (e > s && isWsChar((unsigned char)data[e - 1])) {
+        while (e > s && isWsChar((unsigned char)data[e - 1])) --e;
+      }
+      pos = lineEnd < rangeEnd ? lineEnd + 1 : rangeEnd;
+      if (s == e || data[s] == '#') continue;
+      if (data[s] == '>') {
+        if (!finish()) { recCountOut = records; return; }
+        size_t ds = s + 1;
+        while (ds < e && isWsChar((unsigned char)data[ds])) ++ds;
+        if (ds == e) {
+          errOut = "A3M contains an empty FASTA header";
+          recCountOut = records;
+          return;
+        }
+        desc = std::string_view(data + ds, e - ds);
+        inRec = true;
+        hasNonGap = false;
+        rawLen = 0;
+        cols = 0;
+        ++records;
+        continue;
+      }
+      if (!inRec) {
+        errOut = "A3M sequence data appears before the first FASTA header";
+        recCountOut = records;
+        return;
+      }
+      const char* p = data + s;
+      const char* const pe = data + e;
+      while (p < pe) {
+        const char* runEnd = detail::scanValidAlignedRun(p, pe, true);
+        const size_t runLen = (size_t)(runEnd - p);
+        if (runLen > 0) {
+          cols += runLen;
+          if (checkFirstNonGap && records == 1 && !hasNonGap) {
+            for (const char* q = p; q < runEnd; ++q) {
+              if (*q != '-') { hasNonGap = true; break; }
+            }
+          }
+          p = runEnd;
+          if (p == pe) break;
+        }
+        const char ch = *p++;
+        if ((ch >= 'a' && ch <= 'z') || ch == '.') continue;
+        if (isWsChar((unsigned char)ch)) {
+          errOut = "A3M sequence " + std::string(desc) + " contains whitespace";
+        } else {
+          errOut = "A3M sequence " + std::string(desc) + " contains invalid residue \"" + std::string(1, ch) + "\"";
+        }
+        recCountOut = records;
+        return;
+      }
+      rawLen += e - s;
+    }
+    (void)finish();
+    recCountOut = records;
+  };
+
+  std::vector<size_t> cuts = chai_detail::partitionFastaChunks(data, n, 131072);
+  if (!cuts.empty()) {
+    // Reject non-comment data before the first '>' record.
+    for (size_t pos = 0; pos < cuts[0];) {
+      const void* nl = std::memchr(data + pos, '\n', cuts[0] - pos);
+      const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : cuts[0];
+      size_t s = pos, e = lineEnd;
+      while (s < e && isWsChar((unsigned char)data[s])) ++s;
+      while (e > s && isWsChar((unsigned char)data[e - 1])) --e;
+      pos = lineEnd < cuts[0] ? lineEnd + 1 : cuts[0];
+      if (s < e && data[s] != '#') throw std::runtime_error("A3M sequence data appears before the first FASTA header");
+    }
+    const size_t nChunks = cuts.size() - 1;
+    std::vector<std::string> chunkErr(nChunks);
+    detail::parallelFor(nChunks, 1, [&](size_t lo, size_t hi, size_t) {
+      for (size_t c = lo; c < hi; ++c) {
+        size_t ignoredRecs = 0;
+        validateRange(cuts[c], cuts[c + 1], c == 0, ignoredRecs, chunkErr[c]);
+      }
+    });
+    for (const auto& err : chunkErr) {
+      if (!err.empty()) throw std::runtime_error(err);
+    }
+    return;
+  }
+
+  size_t totalRecords = 0;
+  std::string err;
+  validateRange(0, n, true, totalRecords, err);
+  if (!err.empty()) throw std::runtime_error(err);
+  if (totalRecords == 0) throw std::runtime_error("A3M contains no sequences");
+}
+
+}  // namespace detail
+
+inline std::string a3mQuery(const std::string& text) {
+  bool inFirst = false;
+  std::string query;
+  const char* data = text.data();
+  const size_t n = text.size();
+  for (size_t pos = 0; pos < n;) {
+    const void* nl = std::memchr(data + pos, '\n', n - pos);
+    const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : n;
+    size_t s = pos, e = lineEnd;
+    while (s < e && detail::isWsChar((unsigned char)data[s])) ++s;
+    while (e > s && detail::isWsChar((unsigned char)data[e - 1])) --e;
+    pos = lineEnd < n ? lineEnd + 1 : n;
+    if (s == e || data[s] == '#') continue;
+    if (data[s] == '>') {
+      if (inFirst) break;
+      size_t ds = s + 1;
+      while (ds < e && detail::isWsChar((unsigned char)data[ds])) ++ds;
+      if (ds == e) return {};
+      inFirst = true;
+      continue;
+    }
+    if (!inFirst) break;
+    for (size_t k = s; k < e; ++k) {
+      const char ch = data[k];
+      if ((ch >= 'A' && ch <= 'Z') || ch == '-') query.push_back(ch);
+      else if ((ch >= 'a' && ch <= 'z') || ch == '.') continue;
+      else return {};
+    }
+  }
+  return query;
+}
+
+namespace detail {
+
+inline bool hasAtLeastTwoFasta(const std::string& text) {
+  const char* d = text.data();
+  const size_t n = text.size();
+  int count = 0;
+  for (size_t at = 0; at < n;) {
+    const void* nl = std::memchr(d + at, '\n', n - at);
+    const size_t end = nl ? (size_t)((const char*)nl - d) : n;
+    size_t s = at;
+    while (s < end && isWsChar((unsigned char)d[s])) ++s;
+    if (s < end && d[s] == '>') {
+      if (++count >= 2) return true;
+    }
+    if (!nl) break;
+    at = end + 1;
+  }
+  return false;
+}
+
+// True iff line 0 is a strict ColabFold complex header: `#<posint>(,<posint>)*\t<posint>(,<posint>)*`
+// with matching comma-separated counts and optional trailing CR/whitespace.
+inline bool isColabFoldHeaderLine(const std::string& text, size_t* nextPosOut = nullptr) {
+  const char* data = text.data();
+  const size_t n = text.size();
+  if (n < 4 || data[0] != '#') return false;
+  const void* nl = std::memchr(data, '\n', n);
+  const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : n;
+  size_t e = lineEnd;
+  while (e > 0 && isWsChar((unsigned char)data[e - 1])) --e;
+  auto parsePosIntList = [&](size_t& k, size_t limit, size_t& countOut) -> bool {
+    countOut = 0;
+    while (true) {
+      size_t digits = 0;
+      bool nonZero = false;
+      while (k < limit && data[k] >= '0' && data[k] <= '9') {
+        if (data[k] != '0') nonZero = true;
+        ++digits;
+        ++k;
+      }
+      if (digits == 0 || !nonZero) return false;
+      ++countOut;
+      if (k < limit && data[k] == ',') { ++k; continue; }
+      return true;
+    }
+  };
+  size_t k = 1, nLen = 0, nCopy = 0;
+  if (!parsePosIntList(k, e, nLen)) return false;
+  if (k >= e || data[k] != '\t') return false;
+  ++k;
+  if (!parsePosIntList(k, e, nCopy)) return false;
+  if (k != e || nLen != nCopy) return false;
+  if (nextPosOut) {
+    if (!nl) return false;
+    *nextPosOut = lineEnd + 1;
+  }
+  return true;
+}
+
+}  // namespace detail
 
 // ColabFold's complex A3M ("#<lengths>\t<copies>", the paired block, then from ">101" each chain's own rows, padded with
 // gaps) as that block and one alignment a chain. False, and nothing changed, for any other file. A file with no ">101"
 // block is the paired block alone, each chain's own alignment its query (ColabFold's unserialize_msa reads it so): read
 // as one unpaired text, each chain's rows were deduplicated apart and the pairing shifted (colabfold-a3m.js twin)
 inline bool splitColabFoldA3m(std::vector<std::string>& unpaired, std::vector<std::string>& paired, const std::vector<std::string>& proteins) {
-  const size_t own = unpaired[0].find("\n>101\n");
-  const bool needNl = !(own != std::string::npos || unpaired[0].empty() || unpaired[0].back() == '\n');
-  std::string textBuf;
-  if (needNl) { textBuf.reserve(unpaired[0].size() + 1); textBuf = unpaired[0]; textBuf.push_back('\n'); }
-  const std::string& text = needNl ? textBuf : unpaired[0];
-  const size_t header = text.find_first_not_of("#0123456789,\t");
-  if (text.empty() || text[0] != '#' || text.find("\n>101\t102") != header) return false;
-  const size_t at = own != std::string::npos ? own : text.size() - 1;
+  if (unpaired.empty() || unpaired[0].empty()) return false;
+  const std::string& text = unpaired[0];
+  const char* data = text.data();
+  const size_t n = text.size();
+  // Line 0 must be a strict ColabFold #<lengths>\t<copies> header followed by a newline.
+  size_t pos = 0;
+  if (!detail::isColabFoldHeaderLine(text, &pos)) return false;
+  // First non-blank, non-comment line after the '#' header must be the paired block header ">101\t102" (or ">101\t102\t...").
+  bool foundPairedHeader = false;
+  while (pos < n) {
+    const void* nl = std::memchr(data + pos, '\n', n - pos);
+    const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : n;
+    size_t s = pos, e = lineEnd;
+    while (s < e && detail::isWsChar((unsigned char)data[s])) ++s;
+    while (e > s && detail::isWsChar((unsigned char)data[e - 1])) --e;
+    pos = lineEnd < n ? lineEnd + 1 : n;
+    if (s == e || data[s] == '#') continue;
+    const std::string_view sv(data + s, e - s);
+    if (sv == ">101\t102" || (sv.size() > 8 && sv.substr(0, 9) == ">101\t102\t")) foundPairedHeader = true;
+    break;
+  }
+  if (!foundPairedHeader) return false;
+  // Locate the start of the unpaired per-chain block (first trimmed line equal to ">101").
+  size_t ownStart = n;
+  while (pos < n) {
+    const size_t lineStart = pos;
+    const void* nl = std::memchr(data + pos, '\n', n - pos);
+    const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : n;
+    size_t s = pos, e = lineEnd;
+    while (s < e && detail::isWsChar((unsigned char)data[s])) ++s;
+    while (e > s && detail::isWsChar((unsigned char)data[e - 1])) --e;
+    pos = lineEnd < n ? lineEnd + 1 : n;
+    if (e - s == 4 && std::memcmp(data + s, ">101", 4) == 0) { ownStart = lineStart; break; }
+  }
   const std::string query = a3mQuery(text);
+  size_t totalProteinCols = 0;
+  for (const auto& p : proteins) totalProteinCols += p.size();
+  if (query.empty()) {
+    detail::validateMergedA3m(text, totalProteinCols);
+    throw std::runtime_error("ColabFold paired A3M query is empty");
+  }
+  if (query.find('-') != std::string::npos) {
+    throw std::runtime_error("ColabFold paired A3M query contains gaps");
+  }
   std::vector<int> lengths, ids;      // the chains that it covers (not the header's lengths, which a trimmed file may keep)
-  for (size_t c = 0, columns = 0; c < proteins.size() && columns < query.size(); ++c) {
+  size_t columns = 0;
+  for (size_t c = 0; c < proteins.size() && columns < query.size(); ++c) {
     lengths.push_back((int)proteins[c].size()); ids.push_back((int)c + 1);
     columns += proteins[c].size();
   }
-  std::string pairedBlock = text.substr(0, at + 1);
+  if (columns != query.size()) return false;
+  detail::validateMergedA3m(text, columns);
+  std::string pairedBlock;
+  if (ownStart < n) {
+    pairedBlock = text.substr(0, ownStart);
+  } else {
+    pairedBlock = text;
+    if (!pairedBlock.empty() && pairedBlock.back() != '\n') pairedBlock.push_back('\n');
+  }
   std::string unpMerged;
-  unpMerged.reserve(7 + query.size() + (text.size() - at));
+  unpMerged.reserve(8 + query.size() + (n - ownStart));
   unpMerged.append(">query\n", 7);
   unpMerged.append(query);
-  unpMerged.append(text, at, std::string::npos);
+  unpMerged.push_back('\n');
+  if (ownStart < n) unpMerged.append(data + ownStart, n - ownStart);
   paired = {std::move(pairedBlock)};
   unpaired = chaiSplitMerged(unpMerged, lengths, ids);
   return true;
@@ -1492,15 +1757,99 @@ inline std::vector<std::string> colabFoldChains(const std::string& text, const s
   std::vector<std::string> distinct;
   size_t columns = 0;
   for (auto& p : proteins) if (!std::count(distinct.begin(), distinct.end(), p)) { distinct.push_back(p); columns += p.size(); }
-  return !text.empty() && text[0] == '#' && a3mQuery(text).size() == columns ? distinct : proteins;
+  return detail::isColabFoldHeaderLine(text) && a3mQuery(text).size() == columns ? distinct : proteins;
+}
+
+// drop a merged split's leading all-gap record (another chain's query), preserving downstream query mismatch checks
+inline std::string dropLeadingGapRow(const std::string& a3m, const std::string& sequence) {
+  const char* data = a3m.data();
+  const size_t n = a3m.size();
+  bool inFirst = false, hasGap = false;
+  size_t nextRecPos = n;
+  for (size_t pos = 0; pos < n;) {
+    const size_t lineStart = pos;
+    const void* nl = std::memchr(data + pos, '\n', n - pos);
+    const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : n;
+    size_t s = pos, e = lineEnd;
+    while (s < e && detail::isWsChar((unsigned char)data[s])) ++s;
+    while (e > s && detail::isWsChar((unsigned char)data[e - 1])) --e;
+    pos = lineEnd < n ? lineEnd + 1 : n;
+    if (s == e || data[s] == '#') continue;
+    if (data[s] == '>') {
+      if (inFirst) { nextRecPos = lineStart; break; }
+      size_t ds = s + 1;
+      while (ds < e && detail::isWsChar((unsigned char)data[ds])) ++ds;
+      if (ds == e) return a3m;
+      inFirst = true;
+      continue;
+    }
+    if (!inFirst) return a3m;
+    for (size_t k = s; k < e; ++k) {
+      const char ch = data[k];
+      if (ch == '-') hasGap = true;
+      else if ((ch >= 'a' && ch <= 'z') || ch == '.') continue;
+      else return a3m;
+    }
+  }
+  if (!inFirst || !hasGap) return a3m;
+  if (nextRecPos >= n) return ">query\n" + sequence + "\n";
+  // Only prepend ">query\n<sequence>\n" when rest's first record has ambiguity-normalized aligned
+  // columns matching sequence AND contains [a-z.] insertions (an insertion-bearing homolog whose
+  // insertions would otherwise be dropped as row 0). A mismatched or gapped record is returned
+  // as-is so downstream query validation (a3mQueryMatches / validateA3mQuery) rejects it instead
+  // of fabricating a query.
+  auto normProt = [](unsigned char c) -> char {
+    const uint8_t to = detail::AMBIG_LUT[c];
+    return to ? (char)to : (char)c;
+  };
+  std::string seqNorm;
+  seqNorm.reserve(sequence.size());
+  for (unsigned char c : sequence) seqNorm.push_back(normProt(c));
+  std::string nextAligned;
+  bool inNext = false, nextValid = true, nextHasIns = false;
+  for (size_t pos = nextRecPos; pos < n;) {
+    const void* nl = std::memchr(data + pos, '\n', n - pos);
+    const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : n;
+    size_t s = pos, e = lineEnd;
+    while (s < e && detail::isWsChar((unsigned char)data[s])) ++s;
+    while (e > s && detail::isWsChar((unsigned char)data[e - 1])) --e;
+    pos = lineEnd < n ? lineEnd + 1 : n;
+    if (s == e || data[s] == '#') continue;
+    if (data[s] == '>') {
+      if (inNext) break;
+      size_t ds = s + 1;
+      while (ds < e && detail::isWsChar((unsigned char)data[ds])) ++ds;
+      if (ds == e) { nextValid = false; break; }
+      inNext = true;
+      continue;
+    }
+    if (!inNext) { nextValid = false; break; }
+    for (size_t k = s; k < e; ++k) {
+      const unsigned char ch = (unsigned char)data[k];
+      if ((ch >= 'A' && ch <= 'Z') || ch == '-') nextAligned.push_back(normProt(ch));
+      else if ((ch >= 'a' && ch <= 'z') || ch == '.') nextHasIns = true;
+      else { nextValid = false; break; }
+    }
+    if (!nextValid) break;
+  }
+  const std::string rest = a3m.substr(nextRecPos);
+  if (nextValid && nextHasIns && nextAligned == seqNorm) return ">query\n" + sequence + "\n" + rest;
+  return rest;
 }
 
 // the held chains' alignments (merged, or one each) as one for each protein chain: a copy takes its own chain's rows
-inline void spreadOverCopies(std::vector<std::string>& a3ms, const std::vector<std::string>& held, const std::vector<std::string>& proteins) {
+inline void spreadOverCopies(std::vector<std::string>& a3ms, const std::vector<std::string>& held,
+                             const std::vector<std::string>& proteins, bool keepGapRows = false,
+                             bool alreadyValidated = false) {
   if (a3ms.empty() || held == proteins) return;
   std::vector<int> lengths, ids;
-  for (auto& p : held) { lengths.push_back((int)p.size()); ids.push_back((int)lengths.size()); }
-  const std::vector<std::string> own = a3ms.size() == held.size() ? a3ms : chaiSplitMerged(a3ms[0], lengths, ids, true);
+  size_t totalCols = 0;
+  for (auto& p : held) { lengths.push_back((int)p.size()); ids.push_back((int)lengths.size()); totalCols += p.size(); }
+  if (!alreadyValidated && a3ms.size() != held.size()) detail::validateMergedA3m(a3ms[0], totalCols);
+  std::vector<std::string> own = a3ms.size() == held.size() ? a3ms : chaiSplitMerged(a3ms[0], lengths, ids, keepGapRows);
+  if (!keepGapRows && a3ms.size() != held.size()) {
+    for (size_t k = 0; k < own.size(); ++k) own[k] = dropLeadingGapRow(own[k], held[k]);
+  }
   a3ms.clear();
   for (auto& p : proteins) a3ms.push_back(own[std::find(held.begin(), held.end(), p) - held.begin()]);
 }
@@ -2738,8 +3087,20 @@ inline Af3Export exportAf3(const Args& args) {
       if (!coversAllChains && !hasP && unpaired.size() == 1 && !trimWs(unpaired[0]).empty() && proteins.size() > 1) {
         const std::vector<std::string> held = colabFoldChains(unpaired[0], proteins);
         hasP = splitColabFoldA3m(unpaired, paired, held);
-        spreadOverCopies(unpaired, held, proteins);
-        spreadOverCopies(paired, held, proteins);
+        if (!hasP && held == proteins && detail::isColabFoldHeaderLine(unpaired[0])) {
+          size_t totalCols = 0;
+          for (const auto& p : held) totalCols += p.size();
+          const std::string q = a3mQuery(unpaired[0]);
+          if (q.size() == totalCols && q.find('-') != std::string::npos) {
+            detail::validateMergedA3m(unpaired[0], totalCols);
+            std::vector<int> lengths, ids;
+            for (const auto& p : held) { lengths.push_back((int)p.size()); ids.push_back((int)lengths.size()); }
+            unpaired = chaiSplitMerged(unpaired[0], lengths, ids, false);
+            for (size_t k = 0; k < unpaired.size(); ++k) unpaired[k] = dropLeadingGapRow(unpaired[k], held[k]);
+          }
+        }
+        spreadOverCopies(unpaired, held, proteins, false);
+        spreadOverCopies(paired, held, proteins, true, hasP);
       }
       if (coversAllChains) {
         for (size_t i = 0; i < allChains.size(); ++i)
@@ -3048,33 +3409,16 @@ inline Af3Export exportAf3(const Args& args) {
     }
     const auto& own = *ownPtr;
     const auto& pairedOwn = *pairedOwnPtr;
-    auto hasAtLeastTwoFasta = [](const std::string& text) -> bool {
-      const char* d = text.data();
-      const size_t n = text.size();
-      int count = 0;
-      for (size_t at = 0; at < n;) {
-        const void* nl = std::memchr(d + at, '\n', n - at);
-        const size_t end = nl ? (size_t)((const char*)nl - d) : n;
-        size_t len = end - at;
-        if (len > 0 && d[at + len - 1] == '\r') --len;
-        if (len > 0 && d[at] == '>') {
-          if (++count >= 2) return true;
-        }
-        if (!nl) break;
-        at = end + 1;
-      }
-      return false;
-    };
     bool serverRoute = false;
     for (size_t c = 0; c < pairedOwn.size(); ++c)
-      if (c < preChaiChains.size() && preChaiChains[c].kind == "protein" && hasAtLeastTwoFasta(pairedOwn[c])) { serverRoute = true; break; }
+      if (c < preChaiChains.size() && preChaiChains[c].kind == "protein" && detail::hasAtLeastTwoFasta(pairedOwn[c])) { serverRoute = true; break; }
     preChaiTables.resize(preChaiChains.size());
     preChaiSynthPaired.resize(preChaiChains.size());
     std::vector<size_t> activeChai;
     size_t activeChaiBytes = 0, maxChaiBytes = 0;
     for (size_t c = 0; c < preChaiChains.size() && c < own.size(); ++c) {
       if (preChaiChains[c].kind != "protein") continue;
-      if (own[c].empty() && (c >= pairedOwn.size() || !hasAtLeastTwoFasta(pairedOwn[c]))) continue;
+      if (own[c].empty() && (c >= pairedOwn.size() || !detail::hasAtLeastTwoFasta(pairedOwn[c]))) continue;
       const size_t cb = own[c].size() + (c < pairedOwn.size() ? pairedOwn[c].size() : 0);
       activeChai.push_back(c);
       activeChaiBytes += cb;
@@ -3625,7 +3969,7 @@ inline Af3Export exportAf3(const Args& args) {
         splitP = alignment.blocks && alignment.hasPaired ? split(alignment.paired, true) : std::vector<std::string>(seqs.size());
         // (a chain with no hit at all has only padding in the paired block, which would count in its profile as a row)
         const auto& Uref = fromChainU ? chainUnpaired : splitU;
-        auto queryOnly = [](const std::string& a3m) { return a3m.find("\n>") == std::string::npos; };
+        auto queryOnly = [](const std::string& a3m) { return !detail::hasAtLeastTwoFasta(a3m); };
         std::vector<std::string> pairedHits;
         for (size_t c = 0; c < splitP.size(); ++c) {
           if (queryOnly(splitP[c]) || (c < Uref.size() && !queryOnly(Uref[c]))) continue;
@@ -3852,11 +4196,13 @@ inline Af3Export exportAf3(const Args& args) {
   const std::string stated = dRow.value("msaDepth");
   const std::string depth = stated == "null" ? "1024" : stated;
   {
+    if (args.has("max-msa"))
+      throw std::runtime_error("--max-msa expects a positive integer value (use --max-msa=<n>)");
     const std::string rawMsa = args.option("max-msa", depth);
-    const double asked = jsNumberOf(rawMsa);
+    const double asked = jsFlagNumberOf(rawMsa);
     if (!std::isfinite(asked) || asked < 1 || asked > INT32_MAX || asked != std::floor(asked))
       throw std::runtime_error("--max-msa=" + rawMsa + ": want a whole number >= 1");
-    batch.numMsa = asked;
+    batch.numMsa = (int)asked;
   }
   // Build after the flat-MSA fallback, which can replace the entire batch. IDs before RF3
   // regroups atoms are the ones in the request. An affinity crop writes full periods below.

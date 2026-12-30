@@ -1282,19 +1282,28 @@ inline void chaiFastaForEachRange(const char* data, size_t total, Fn&& fn) {
     const size_t end = nl ? (size_t)((const char*)nl - data) : total;
     size_t len = end - at;
     if (len > 0 && data[at + len - 1] == '\r') --len;
-    if (len > 0 && data[at] == '>') {
+    size_t s = 0;
+    if (len > 0 && detail::isWsChar((unsigned char)data[at])) {
+      while (s < len && detail::isWsChar((unsigned char)data[at + s])) ++s;
+    }
+    if (s < len && data[at + s] == '#') {
+      at = end + 1;
+      continue;
+    }
+    if (s < len && data[at + s] == '>') {
       flush();
-      curHeader = std::string_view(data + at + 1, len - 1);
+      curHeader = std::string_view(data + at + s + 1, len - s - 1);
       curSeqView = {};
       curSeqBuf.clear();
       usingBuf = false;
       hasPending = false;
       open = true;
-    } else if (open && len > 0) {
-      const char* p = data + at;
-      const bool hasWs = hasWsWith(p, len, useAvx512, useAvx2);
+    } else if (open && s < len) {
+      const char* p = data + at + s;
+      const size_t rem = len - s;
+      const bool hasWs = hasWsWith(p, rem, useAvx512, useAvx2);
       if (!hasWs && !hasPending) {
-        curSeqView = std::string_view(p, len);
+        curSeqView = std::string_view(p, rem);
         hasPending = true;
       } else {
         if (!usingBuf) {
@@ -1303,13 +1312,13 @@ inline void chaiFastaForEachRange(const char* data, size_t total, Fn&& fn) {
           usingBuf = true;
         }
         if (!hasWs) {
-          curSeqBuf.append(p, len);
+          curSeqBuf.append(p, rem);
         } else {
           const size_t oldSz = curSeqBuf.size();
-          curSeqBuf.resize(oldSz + len);
+          curSeqBuf.resize(oldSz + rem);
           char* dst = curSeqBuf.data() + oldSz;
           size_t out = 0;
-          for (size_t k = 0; k < len; ++k) {
+          for (size_t k = 0; k < rem; ++k) {
             const char ch = p[k];
             if (!detail::isWsChar((unsigned char)ch)) dst[out++] = ch;
           }
@@ -1344,15 +1353,23 @@ inline void chaiFastaForEach(const std::string& text, Fn&& fn) {
   chaiFastaForEachRange(text.data(), text.size(), std::forward<Fn>(fn));
 }
 
-// Partition a FASTA buffer cleanly at '\n>' record boundaries; chunk 0 always owns the first '>' record.
+inline bool fastaLineStartsWithGt(const char* base, size_t pos, size_t end) {
+  while (pos < end && detail::isWsChar((unsigned char)base[pos])) ++pos;
+  return pos < end && base[pos] == '>';
+}
+
+// Partition a FASTA buffer cleanly at record boundaries (lines starting with optional whitespace + '>');
+// chunk 0 always owns the first '>' record.
 inline std::vector<size_t> partitionFastaChunks(const char* base, size_t total, size_t minChunkBytes = 131072) {
   std::vector<size_t> cuts;
   if (total < minChunkBytes * 2) return cuts;
   size_t firstRec = 0;
-  while (firstRec < total && base[firstRec] != '>') {
+  while (firstRec < total) {
     const void* nl = std::memchr(base + firstRec, '\n', total - firstRec);
+    const size_t end = nl ? (size_t)((const char*)nl - base) : total;
+    if (fastaLineStartsWithGt(base, firstRec, end)) break;
     if (!nl) { firstRec = total; break; }
-    firstRec = (size_t)((const char*)nl - base) + 1;
+    firstRec = end + 1;
   }
   if (firstRec >= total) return cuts;
   size_t secondRec = total;
@@ -1360,10 +1377,11 @@ inline std::vector<size_t> partitionFastaChunks(const char* base, size_t total, 
     const void* nl = std::memchr(base + firstRec, '\n', total - firstRec);
     size_t p = nl ? (size_t)((const char*)nl - base) + 1 : total;
     while (p < total) {
-      if (base[p] == '>') { secondRec = p; break; }
       const void* nl2 = std::memchr(base + p, '\n', total - p);
+      const size_t end2 = nl2 ? (size_t)((const char*)nl2 - base) : total;
+      if (fastaLineStartsWithGt(base, p, end2)) { secondRec = p; break; }
       if (!nl2) break;
-      p = (size_t)((const char*)nl2 - base) + 1;
+      p = end2 + 1;
     }
   }
   if (secondRec >= total) return cuts;
@@ -1376,10 +1394,12 @@ inline std::vector<size_t> partitionFastaChunks(const char* base, size_t total, 
     if (target <= cuts.back()) continue;
     const void* nl = std::memchr(base + target, '\n', total - target);
     size_t p = nl ? (size_t)((const char*)nl - base) + 1 : total;
-    while (p < total && base[p] != '>') {
+    while (p < total) {
       const void* nl2 = std::memchr(base + p, '\n', total - p);
+      const size_t end2 = nl2 ? (size_t)((const char*)nl2 - base) : total;
+      if (fastaLineStartsWithGt(base, p, end2)) break;
       if (!nl2) { p = total; break; }
-      p = (size_t)((const char*)nl2 - base) + 1;
+      p = end2 + 1;
     }
     if (p < total && p > cuts.back()) cuts.push_back(p);
   }
