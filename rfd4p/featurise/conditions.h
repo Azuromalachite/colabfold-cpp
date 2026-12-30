@@ -68,6 +68,9 @@ inline void assertCoordinateGroups(atoms::AtomArray& a, const vector<int>& group
     fprintf(stderr, "%s\n", why);
     exit(1);
   };
+  if (groups.size() != n || old.size() != n) {
+    refuse("Coordinate group annotation length does not match atom count.");
+  }
   auto it = a.ann.floats.find("condition_coordinate_1_atom");
   const vector<double>* absolute = it != a.ann.floats.end() && it->second.size() == n * 3 ? &it->second : nullptr;
   auto finite3 = [](const double* v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); };
@@ -158,7 +161,7 @@ inline void separateCoordinateGroups(vector<atoms::AtomArray>& arrays) {
     auto have = a.ann.ints.find("condition_CoordinateGroup_1_atom");
     auto intcrd = a.ann.floats.find("condition_InternalCoordinate_1_atom");
     const bool hasIntCrd = (intcrd != a.ann.floats.end() && intcrd->second.size() == n * 3);
-    if (have == a.ann.ints.end()) {
+    if (have == a.ann.ints.end() || have->second.size() != n) {
       // defaultCoordinateGroups only produces -1 or 0 (never > 0), so no renumbering occurs.
       if (hasIntCrd) {
         for (size_t i = 0; i < n; ++i) {
@@ -367,6 +370,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
       const vector<int> defaults = defaultCoordinateGroups(a);
       auto git = a.ann.ints.find(full);
       if (git == a.ann.ints.end()) git = a.ann.ints.emplace(full, defaults).first;
+      else if (git->second.size() != n) git->second = defaults;
       vector<int> groups = git->second;
       for (const auto& [value, entries] : values) {
         const bool isNull = value.empty() || value == "null";
@@ -415,6 +419,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           const bool active = coerceBool(value, annotationName.c_str());
           auto fit = a.ann.floats.find(full);
           if (fit == a.ann.floats.end()) fit = a.ann.floats.emplace(full, vector<double>(n * 3, NAN)).first;
+          else if (fit->second.size() != n * 3) fit->second.assign(n * 3, NAN);
           vector<double>& crd = fit->second;
           for (const int idx : indices) {
             crd[idx * 3] = active ? a.site.x[idx] : NAN;
@@ -426,7 +431,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           // ON, or where the group was not already a positive one somebody chose.
           const vector<int> defGrp = defaultCoordinateGroups(a);
           auto git = a.ann.ints.find("condition_CoordinateGroup_1_atom");
-          vector<int> crdGrp = (git != a.ann.ints.end()) ? git->second : defGrp;
+          vector<int> crdGrp = (git != a.ann.ints.end() && git->second.size() == n) ? git->second : defGrp;
           const vector<int> before = crdGrp;
           for (const int idx : indices) {
             if (active || crdGrp[idx] <= 0) crdGrp[idx] = defGrp[idx];
@@ -441,18 +446,21 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           // residue name - `C_SEQ: {ALA: ...}` - which upstream refuses as not a boolean.
           auto sit = a.ann.strings.find(full);
           if (sit == a.ann.strings.end()) sit = a.ann.strings.emplace(full, vector<string>(n, "<M>")).first;
+          else if (sit->second.size() != n) sit->second.assign(n, "<M>");
           vector<string>& seq = sit->second;
           const bool on = coerceBool(value, annotationName.c_str());
           for (const int idx : indices) seq[idx] = on ? a.site.resName[idx] : string("<M>");
         } else if (dtype == "bool") {
           auto iit = a.ann.ints.find(full);
           if (iit == a.ann.ints.end()) iit = a.ann.ints.emplace(full, vector<int>(n, (int)fallback)).first;
+          else if (iit->second.size() != n) iit->second.assign(n, (int)fallback);
           vector<int>& col = iit->second;
           const int bv = coerceBool(value, annotationName.c_str()) ? 1 : 0;
           for (const int idx : indices) col[idx] = bv;
         } else if (dtype == "enum") {
           auto iit = a.ann.ints.find(full);
           if (iit == a.ann.ints.end()) iit = a.ann.ints.emplace(full, vector<int>(n, (int)fallback)).first;
+          else if (iit->second.size() != n) iit->second.assign(n, (int)fallback);
           vector<int>& col = iit->second;
           int enumVal = 0;
           const size_t start = (!value.empty() && value[0] == '-') ? 1u : 0u;
@@ -497,6 +505,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
         } else if (dtype == "centroid") {
           auto fit = a.ann.floats.find(full);
           if (fit == a.ann.floats.end()) fit = a.ann.floats.emplace(full, vector<double>(n * 3, NAN)).first;
+          else if (fit->second.size() != n * 3) fit->second.assign(n * 3, NAN);
           vector<double>& col = fit->second;
           vector<double> parts;
           bool ok = true;
@@ -528,6 +537,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           // refuses and nothing maps.)
           auto sit = a.ann.strings.find(full);
           if (sit == a.ann.strings.end()) sit = a.ann.strings.emplace(full, vector<string>(n, "x.x.x.x")).first;
+          else if (sit->second.size() != n) sit->second.assign(n, "x.x.x.x");
           vector<string>& col = sit->second;
           const string cath = normalizeCatLabel(value);
           for (const int idx : indices) col[idx] = cath;
@@ -540,6 +550,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           }
           auto iit = a.ann.ints.find(full);
           if (iit == a.ann.ints.end()) iit = a.ann.ints.emplace(full, atoms::defaultIndexGroups(a)).first;
+          else if (iit->second.size() != n) iit->second = atoms::defaultIndexGroups(a);
           vector<int>& col = iit->second;
           for (const int idx : indices) col[idx] = group;
         } else if (dtype == "float") {
@@ -555,6 +566,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           }
           auto fit = a.ann.floats.find(full);
           if (fit == a.ann.floats.end()) fit = a.ann.floats.emplace(full, vector<double>(n, fallback)).first;
+          else if (fit->second.size() != n) fit->second.assign(n, fallback);
           vector<double>& col = fit->second;
           for (const int idx : indices) col[idx] = f;
         } else {
@@ -565,6 +577,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
           }
           auto sit = a.ann.strings.find(full);
           if (sit == a.ann.strings.end()) sit = a.ann.strings.emplace(full, vector<string>(n, fallbackText)).first;
+          else if (sit->second.size() != n) sit->second.assign(n, fallbackText);
           vector<string>& col = sit->second;
           for (const int idx : indices) col[idx] = value;
         }
@@ -573,6 +586,7 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
       if (!groupedIndices.empty()) {
         auto iit = a.ann.ints.find("condition_index_1_residue");
         if (iit == a.ann.ints.end()) iit = a.ann.ints.emplace("condition_index_1_residue", vector<int>(n, 1)).first;
+        else if (iit->second.size() != n) iit->second.assign(n, 1);
         vector<int>& isIdxCol = iit->second;
         for (const auto& [label, idxs] : groupedIndices) {
           for (const int idx : idxs) isIdxCol[idx] = 0;
@@ -595,7 +609,8 @@ inline void applyConditions(atoms::AtomArray& a, const Spec& conditions,
     // `sync_index_groups` (RFD4-Proteina conditions_reporting.py:309-329, preserve_manual_edits): two atoms share a
     // group iff they share both the default group and the current one - for every atom, a contig's new segment too,
     // which carries the group upstream's sentinel is given (contig.h; atomworks expandable_segment.py:70-88)
-    if (const auto given = a.ann.ints.find("condition_index-group_1_token"); given != a.ann.ints.end()) {
+    if (const auto given = a.ann.ints.find("condition_index-group_1_token");
+        given != a.ann.ints.end() && given->second.size() == n) {
       struct KeyIdx { uint64_t key; size_t idx; };
       vector<KeyIdx> items(n);
       for (size_t i = 0; i < n; ++i) {
