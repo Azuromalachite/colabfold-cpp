@@ -9,6 +9,8 @@
 // here: a list at its key's own indent, a leading `---`, and the refusal of a line left unread.
 #pragma once
 #include "../../featurise/json.h"
+#include <array>
+#include <cassert>
 #include <cctype>
 #include <cerrno>
 #include <cfenv>
@@ -16,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,18 +55,202 @@ inline bool isUnescapedDQView(std::string_view s, size_t i) noexcept {
   return (bs & 1u) == 0u;
 }
 
-inline std::string_view stripCommentView(std::string_view line) noexcept {
-  bool inSingle = false, inDouble = false;
+// Byte class for fast YAML quote/delimiter scanning:
+//   0 = ordinary ASCII byte (not ws, not syntax char, < 0x80)
+//   1 = ASCII whitespace (' ', '\t', '\n', '\v', '\f', '\r')
+//   2 = YAML syntax char ('\'', '"', '#', '[', '{', ']', '}', ',', ':', '-')
+//   4 = non-ASCII byte (>= 0x80; fallback to std::isspace)
+constexpr std::array<uint8_t, 256> makeYamlByteTable() noexcept {
+  std::array<uint8_t, 256> t{};
+  for (int c = 0x80; c < 256; ++c) t[(size_t)c] = 4u;
+  t[(unsigned char)' '] = 1u;
+  t[(unsigned char)'\t'] = 1u;
+  t[(unsigned char)'\n'] = 1u;
+  t[(unsigned char)'\v'] = 1u;
+  t[(unsigned char)'\f'] = 1u;
+  t[(unsigned char)'\r'] = 1u;
+  t[(unsigned char)'\''] = 2u;
+  t[(unsigned char)'"'] = 2u;
+  t[(unsigned char)'#'] = 2u;
+  t[(unsigned char)'['] = 2u;
+  t[(unsigned char)'{'] = 2u;
+  t[(unsigned char)']'] = 2u;
+  t[(unsigned char)'}'] = 2u;
+  t[(unsigned char)','] = 2u;
+  t[(unsigned char)':'] = 2u;
+  t[(unsigned char)'-'] = 2u;
+  return t;
+}
+inline constexpr auto kYamlByte = makeYamlByteTable();
+
+struct DelimStack {
+  uint64_t bits = 0;  // bit k: 0 = ']', 1 = '}'
+  size_t n = 0;
+  std::unique_ptr<string> ovf;
+  DelimStack() = default;
+  DelimStack(const DelimStack&) = delete;
+  DelimStack& operator=(const DelimStack&) = delete;
+  DelimStack(DelimStack&&) = delete;
+  DelimStack& operator=(DelimStack&&) = delete;
+  // Invariant: `ovf` is only non-empty while `n == 64`.
+  bool empty() const noexcept { return n == 0; }
+  size_t size() const noexcept { return (n == 64u && ovf) ? n + ovf->size() : n; }
+  void clear() noexcept { n = 0; bits = 0; if (ovf) ovf->clear(); }
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  void pushOverflow(char c) {
+    if (!ovf) ovf = std::make_unique<string>();
+    ovf->push_back(c);
+  }
+  void push(char c) {
+    if (n < 64u) {
+      const uint64_t bit = (uint64_t)(c == '}') << n;
+      bits = (bits & ~(1ULL << n)) | bit;
+      ++n;
+      return;
+    }
+    pushOverflow(c);
+  }
+  char back() const noexcept {
+    assert(n > 0);
+    if (n == 64u && ovf && !ovf->empty()) return ovf->back();
+    return ((bits >> (n - 1u)) & 1ULL) ? '}' : ']';
+  }
+  void pop() noexcept {
+    assert(n > 0);
+    if (n == 64u && ovf && !ovf->empty()) ovf->pop_back();
+    else --n;
+  }
+};
+
+struct QuoteState {
+  uint8_t mode = 0;          // 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+  bool atTokenStart = true;
+  bool allowBlockDash = true;
+  bool afterQuote = false;   // true after a closing quote before any non-ws char (JSON-style key:val)
+  bool inQuote() const noexcept { return mode != 0u; }
+};
+
+// Advance quote and token-start state for s[i] (fast-skipping ordinary runs and quoted spans).
+// Returns true if s[i] (and any skipped run) was fully handled and needs no delimiter/separator
+// inspection by the caller.
+inline bool advanceQuote(std::string_view s, size_t& i, QuoteState& qs,
+                         char extraSep = '\0', bool inFlow = false) noexcept {
+  const char* const p = s.data();
+  const size_t n = s.size();
+  const char ch = p[i];
+  if (qs.mode == 0u) {
+    const uint8_t cls = kYamlByte[(unsigned char)ch];
+    if (cls == 0u && ch != extraSep) {
+      qs.atTokenStart = false;
+      qs.allowBlockDash = false;
+      qs.afterQuote = false;
+      if (extraSep == '\0' || kYamlByte[(unsigned char)extraSep] != 0u) {
+        while (i + 1 < n && kYamlByte[(unsigned char)p[i + 1]] == 0u) ++i;
+      } else {
+        while (i + 1 < n && kYamlByte[(unsigned char)p[i + 1]] == 0u && p[i + 1] != extraSep) ++i;
+      }
+      return true;
+    }
+    if ((cls == 1u || (cls == 4u && std::isspace((unsigned char)ch))) && ch != extraSep) {
+      return true;
+    }
+    if (ch == '\'' && qs.atTokenStart) {
+      qs.mode = 1u;
+      qs.atTokenStart = false;
+      qs.allowBlockDash = false;
+      qs.afterQuote = false;
+      while (i + 1 < n) {
+        ++i;
+        if (p[i] == '\'') {
+          if (i + 1 < n && p[i + 1] == '\'') { ++i; continue; }
+          qs.mode = 0u;
+          qs.afterQuote = true;
+          break;
+        }
+      }
+      return true;
+    }
+    if (ch == '"' && qs.atTokenStart) {
+      qs.mode = 2u;
+      qs.atTokenStart = false;
+      qs.allowBlockDash = false;
+      qs.afterQuote = false;
+      while (i + 1 < n) {
+        ++i;
+        if (p[i] == '\\') {
+          if (i + 1 < n) ++i;
+          continue;
+        }
+        if (p[i] == '"') {
+          qs.mode = 0u;
+          qs.afterQuote = true;
+          break;
+        }
+      }
+      return true;
+    }
+    if (ch == '[' || ch == '{' || (inFlow && ch == ',') || (extraSep != '\0' && ch == extraSep)) {
+      qs.atTokenStart = true;
+      qs.allowBlockDash = false;
+      qs.afterQuote = false;
+    } else if (ch == ':' && ((inFlow && qs.afterQuote) || i + 1 == n || isWs((unsigned char)p[i + 1]))) {
+      qs.atTokenStart = true;
+      qs.allowBlockDash = false;
+      qs.afterQuote = false;
+    } else if (!inFlow && qs.allowBlockDash && qs.atTokenStart && ch == '-' &&
+               (i + 1 == n || isWs((unsigned char)p[i + 1]))) {
+      qs.atTokenStart = true;
+      qs.afterQuote = false;
+    } else {
+      qs.atTokenStart = false;
+      qs.allowBlockDash = false;
+      qs.afterQuote = false;
+    }
+    return false;
+  }
+  if (qs.mode == 1u) {
+    for (;;) {
+      if (p[i] == '\'') {
+        if (i + 1 < n && p[i + 1] == '\'') {
+          ++i;
+          if (i + 1 >= n) break;
+          ++i;
+          continue;
+        }
+        qs.mode = 0u;
+        qs.atTokenStart = false;
+        qs.afterQuote = true;
+        break;
+      }
+      if (i + 1 >= n) break;
+      ++i;
+    }
+    return true;
+  }
+  for (;;) {
+    if (p[i] == '"' && isUnescapedDQView(s, i)) {
+      qs.mode = 0u;
+      qs.atTokenStart = false;
+      qs.afterQuote = true;
+      break;
+    }
+    if (i + 1 >= n) break;
+    ++i;
+  }
+  return true;
+}
+
+inline std::string_view stripCommentView(std::string_view line, QuoteState qs = {}, size_t flowDepth = 0) noexcept {
+  if (line.empty() || !std::memchr(line.data(), '#', line.size())) return line;
   for (size_t i = 0; i < line.size(); ++i) {
     const char ch = line[i];
-    if (ch == '\'' && !inDouble) {
-      if (inSingle && i + 1 < line.size() && line[i + 1] == '\'') { ++i; continue; }
-      inSingle = !inSingle;
-    } else if (ch == '"' && !inSingle) {
-      if (isUnescapedDQView(line, i)) inDouble = !inDouble;
-    } else if (ch == '#' && !inSingle && !inDouble) {
-      if (i == 0 || isWs((unsigned char)line[i - 1])) return line.substr(0, i);
-    }
+    if (ch == '#' && !qs.inQuote() && (i == 0 || isWs((unsigned char)line[i - 1])))
+      return line.substr(0, i);
+    if (advanceQuote(line, i, qs, '\0', flowDepth > 0u)) continue;
+    if (ch == '[' || ch == '{') ++flowDepth;
+    else if ((ch == ']' || ch == '}') && flowDepth > 0u) --flowDepth;
   }
   return line;
 }
@@ -71,92 +258,66 @@ inline std::string_view stripCommentView(std::string_view line) noexcept {
 inline void splitTopLevelView(std::string_view s, char sep, vector<std::string_view>& parts) {
   parts.clear();
   size_t start = 0;
-  string stack;
-  bool inSingle = false, inDouble = false;
+  DelimStack stack;
+  QuoteState qs;
+  qs.allowBlockDash = false;
   for (size_t i = 0; i < s.size(); ++i) {
     const char ch = s[i];
-    if (ch == '\'' && !inDouble) {
-      if (inSingle && i + 1 < s.size() && s[i + 1] == '\'') { ++i; continue; }
-      inSingle = !inSingle;
-      continue;
-    }
-    if (ch == '"' && !inSingle) {
-      if (isUnescapedDQView(s, i)) inDouble = !inDouble;
-      continue;
-    }
-    if (!inSingle && !inDouble) {
-      if (ch == '[') stack.push_back(']');
-      else if (ch == '{') stack.push_back('}');
-      else if (ch == '(') stack.push_back(')');
-      else if (ch == ']' || ch == '}' || ch == ')') {
-        if (stack.empty() || stack.back() != ch) throw std::runtime_error("Mismatched YAML flow delimiter");
-        stack.pop_back();
-      } else if (ch == sep && stack.empty()) {
-        parts.push_back(s.substr(start, i - start));
-        start = i + 1;
-      }
+    if (advanceQuote(s, i, qs, stack.empty() ? sep : '\0', true)) continue;
+    if (ch == '[') stack.push(']');
+    else if (ch == '{') stack.push('}');
+    else if (ch == ']' || ch == '}') {
+      if (stack.empty() || stack.back() != ch)
+        throw std::runtime_error("Mismatched YAML flow delimiter: " + string(s.substr(0, 64)));
+      stack.pop();
+    } else if (stack.empty() && ch == sep) {
+      parts.push_back(s.substr(start, i - start));
+      start = i + 1;
     }
   }
-  if (inSingle || inDouble || !stack.empty()) throw std::runtime_error("Unclosed YAML flow value");
+  if (qs.inQuote() || !stack.empty())
+    throw std::runtime_error("Unclosed YAML flow container: " + string(s.substr(0, 64)));
   parts.push_back(s.substr(start));
 }
 
-inline long topLevelColonView(std::string_view s) noexcept {
-  int depth = 0;
-  bool inSingle = false, inDouble = false;
+inline long topLevelColonView(std::string_view s, bool inFlow = false) {
+  DelimStack stack;
+  QuoteState qs;
+  if (inFlow) qs.allowBlockDash = false;
   for (size_t i = 0; i < s.size(); ++i) {
     const char ch = s[i];
-    if (ch == '\'' && !inDouble) {
-      if (inSingle && i + 1 < s.size() && s[i + 1] == '\'') { ++i; continue; }
-      inSingle = !inSingle;
-      continue;
-    }
-    if (ch == '"' && !inSingle) {
-      if (isUnescapedDQView(s, i)) inDouble = !inDouble;
-      continue;
-    }
-    if (!inSingle && !inDouble) {
-      if (ch == '[' || ch == '{' || ch == '(') ++depth;
-      else if (ch == ']' || ch == '}' || ch == ')') --depth;
-      else if (ch == ':' && depth == 0 && (i + 1 == s.size() || isWs((unsigned char)s[i + 1]))) return (long)i;
+    const bool afterQuote = qs.afterQuote;
+    if (advanceQuote(s, i, qs, '\0', inFlow || !stack.empty())) continue;
+    if (ch == '[') stack.push(']');
+    else if (ch == '{') stack.push('}');
+    else if (ch == ']' || ch == '}') {
+      if (!stack.empty() && stack.back() == ch) stack.pop();
+    } else if (ch == ':' && stack.empty() &&
+               ((inFlow && afterQuote) || i + 1 == s.size() || isWs((unsigned char)s[i + 1]))) {
+      return (long)i;
     }
   }
   return -1;
 }
 
-// Carry matching closers and quote state across continuation lines. Only a
-// standalone flow value must close its outermost container at the very end.
-struct FlowState {
-  string stack;
-  bool inS = false, inD = false;
-
-  int scan(std::string_view s, bool rooted = false) {
-    for (size_t j = 0; j < s.size(); ++j) {
-      const char c = s[j];
-      if (c == '\'' && !inD) {
-        if (inS && j + 1 < s.size() && s[j + 1] == '\'') { ++j; continue; }
-        inS = !inS;
-      } else if (c == '"' && !inS && isUnescapedDQView(s, j)) {
-        inD = !inD;
-      } else if (!inS && !inD) {
-        if (c == '{') stack.push_back('}');
-        else if (c == '[') stack.push_back(']');
-        else if (c == '}' || c == ']') {
-          if (stack.empty() || stack.back() != c) return -1;
-          stack.pop_back();
-          if (rooted && stack.empty() && j + 1 != s.size()) return -1;
-        }
-      }
-    }
-    return (int)stack.size();
-  }
-};
-
 inline int flowBalanceView(std::string_view s) {
-  FlowState state;
+  s = trimView(s);
   const bool rooted = !s.empty() && (s.front() == '{' || s.front() == '[');
-  const int depth = state.scan(s, rooted);
-  return state.inS || state.inD ? -1 : depth;
+  DelimStack stack;
+  QuoteState qs;
+  for (size_t j = 0; j < s.size(); ++j) {
+    const char c = s[j];
+    if (advanceQuote(s, j, qs, '\0', !stack.empty())) continue;
+    if (c == '{') stack.push('}');
+    else if (c == '[') stack.push(']');
+    else if (c == '}' || c == ']') {
+      if (stack.empty() || stack.back() != c) return -1;
+      stack.pop();
+      if (rooted && stack.empty() && j + 1 < s.size()) return -1;
+    }
+  }
+  if (qs.inQuote()) return -1;
+  return (int)stack.size();
 }
 
 inline double strtodView(std::string_view sv) {
@@ -354,7 +515,7 @@ inline Json flowView(std::string_view text, int depth = 0) {
   const std::string_view s = detail::trimView(text);
   if (!s.empty() && (s.front() == '{' || s.front() == '[')) {
     const char close = s.front() == '{' ? '}' : ']';
-    if (s.size() < 2 || s.back() != close || detail::flowBalanceView(s) != 0)
+    if (s.size() < 2 || s.back() != close)
       throw std::runtime_error("Unclosed YAML flow container: " + string(s.substr(0, 64)));
   }
   if (s.size() >= 2 && s.front() == '{' && s.back() == '}') {
@@ -367,7 +528,7 @@ inline Json flowView(std::string_view text, int depth = 0) {
     for (std::string_view part : parts) {
       const std::string_view p = detail::trimView(part);
       if (p.empty()) continue;
-      const long c = detail::topLevelColonView(p);
+      const long c = detail::topLevelColonView(p, true);
       if (c < 0) throw std::runtime_error("Invalid YAML flow mapping entry: " + string(p));
       put(obj, keyText(scalarView(p.substr(0, (size_t)c))), flowView(p.substr((size_t)c + 1), depth + 1));
     }
@@ -396,6 +557,19 @@ inline Json flow(const string& text, int depth = 0) {
 class Reader {
  public:
   explicit Reader(const string& text) {
+    auto advance = [](std::string_view s, detail::DelimStack& stack, detail::QuoteState& qs) -> bool {
+      for (size_t j = 0; j < s.size(); ++j) {
+        const char c = s[j];
+        if (detail::advanceQuote(s, j, qs, '\0', !stack.empty())) continue;
+        if (c == '{') stack.push('}');
+        else if (c == '[') stack.push(']');
+        else if (c == '}' || c == ']') {
+          if (stack.empty() || stack.back() != c) return false;
+          stack.pop();
+        }
+      }
+      return true;
+    };
     const char* const data = text.data();
     const size_t total = text.size();
     lines_.reserve(total / 24 + 8);
@@ -411,6 +585,7 @@ class Reader {
       return true;
     };
     std::string_view rawLine;
+    detail::DelimStack stack;
     while (nextRawLine(rawLine)) {
       std::string_view cleaned = detail::stripCommentView(rawLine);
       while (!cleaned.empty() && detail::isWs((unsigned char)cleaned.back())) cleaned.remove_suffix(1);
@@ -418,23 +593,26 @@ class Reader {
       size_t indent = 0;
       while (indent < cleaned.size() && cleaned[indent] == ' ') ++indent;
       const std::string_view firstContent = cleaned.substr(indent);
-      detail::FlowState state;
-      int bal = state.scan(firstContent);
-      if (bal <= 0) {
-        if (bal != 0) throw std::runtime_error("Unclosed YAML flow container");
+      stack.clear();
+      detail::QuoteState qs;
+      if (!advance(firstContent, stack, qs))
+        throw std::runtime_error("Mismatched YAML flow delimiter");
+      if (stack.empty()) {
+        if (qs.inQuote()) throw std::runtime_error("Unclosed YAML quoted string");
         lines_.push_back({indent, string(firstContent)});
         continue;
       }
       string content(firstContent);
-      while (bal > 0 && nextRawLine(rawLine)) {
-        const std::string_view next = detail::trimView(detail::stripCommentView(rawLine));
+      while (!stack.empty() && nextRawLine(rawLine)) {
+        const std::string_view next = detail::trimView(detail::stripCommentView(rawLine, qs, stack.size()));
         if (!next.empty()) {
           content.push_back(' ');
           content.append(next.data(), next.size());
-          bal = state.scan(next);
+          if (!advance(next, stack, qs))
+            throw std::runtime_error("Mismatched YAML flow delimiter");
         }
       }
-      if (bal != 0) throw std::runtime_error("Unclosed YAML flow container");
+      if (!stack.empty() || qs.inQuote()) throw std::runtime_error("Unclosed YAML flow container");
       lines_.push_back({indent, std::move(content)});
     }
   }
