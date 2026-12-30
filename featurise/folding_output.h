@@ -43,7 +43,7 @@ inline std::vector<std::string> orderedChains(const Json& job) {
 inline int numbered(const Json& job, const char* key, const std::string& chain, int position) {
   const auto* map = job.get(key);
   const auto* vals = map ? map->get(chain) : nullptr;
-  return vals ? integer(vals->a.at(position-1), key, INT32_MIN) : position;
+  return vals ? integer(vals->a.at(static_cast<size_t>(static_cast<int64_t>(position) - 1)), key, INT32_MIN) : position;
 }
 using Endpoint = std::tuple<std::string, int, std::string>;
 using Edge = std::pair<Endpoint, Endpoint>;
@@ -611,7 +611,7 @@ inline double parseDoubleFastOrJs(const std::string& s) {
 
 inline int numberedFromMap(const Json* map, const char* key, const std::string& chain, int position) {
   const auto* vals = map ? map->get(chain) : nullptr;
-  return vals ? integer(vals->a.at((size_t)(position - 1)), key, INT32_MIN) : position;
+  return vals ? integer(vals->a.at(static_cast<size_t>(static_cast<int64_t>(position) - 1)), key, INT32_MIN) : position;
 }
 
 // Zero-copy semicolon-aware mmCIF `data_` block splitter matching lf::splitCifDataBlocks.
@@ -2738,7 +2738,7 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
         }
       }
       const Json* outNums = curCache->outNums;
-      resids.a[i] = number(outNums ? integer(outNums->a.at((size_t)(position - 1)), "residueNumbering", INT32_MIN) : position);
+      resids.a[i] = number(outNums ? integer(outNums->a.at(static_cast<size_t>(static_cast<int64_t>(position) - 1)), "residueNumbering", INT32_MIN) : position);
     }
   }
   const auto& sites = predicted.at("atom_site");
