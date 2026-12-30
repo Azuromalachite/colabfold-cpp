@@ -1087,7 +1087,57 @@ inline vector<uint8_t> pathMaskBool(const atoms::AtomArray& a, const string& que
     for (const Field& f : fs) if (f.star) return true;
     return false;
   };
+  struct StrMatcher {
+    bool any = false;
+    string single;
+    vector<string> small;
+    std::unordered_set<std::string_view> large;
+    void init(const vector<Field>& fs, bool star) {
+      any = star;
+      if (any) return;
+      small.reserve(fs.size());
+      for (const Field& f : fs) {
+        if (std::find(small.begin(), small.end(), f.s) == small.end()) small.push_back(f.s);
+      }
+      if (small.size() == 1) {
+        single = small[0];
+      } else if (small.size() > 6) {
+        large.reserve(small.size() * 2);
+        for (const string& s : small) large.insert(s);
+      }
+    }
+    bool empty() const { return !any && small.empty(); }
+    bool match(const string& s) const {
+      if (any) return true;
+      if (small.size() == 1) return s == single;
+      if (!large.empty()) return large.count(s) > 0;
+      for (const string& v : small) if (s == v) return true;
+      return false;
+    }
+  };
+  struct ParsedToken {
+    StrMatcher chains, resNames, atomNames;
+    bool anyResId = false;
+    bool oneResIdExact = false;
+    long long exactResId = 0;
+    vector<std::pair<long long, long long>> resIntervals;
+    bool matchResId(long long rid) const {
+      if (anyResId) return true;
+      if (oneResIdExact) return rid == exactResId;
+      if (resIntervals.size() == 1) return rid >= resIntervals[0].first && rid <= resIntervals[0].second;
+      size_t lo = 0, hi = resIntervals.size();
+      while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1);
+        if (resIntervals[mid].second < rid) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo < resIntervals.size() && rid >= resIntervals[lo].first && rid <= resIntervals[lo].second;
+    }
+  };
+
   bool allSet = false;
+  vector<ParsedToken> active;
+  active.reserve(tokens.size());
   for (string token : tokens) {
     token = trim(token);
     if (token.empty()) continue;
@@ -1115,67 +1165,162 @@ inline vector<uint8_t> pathMaskBool(const atoms::AtomArray& a, const string& que
 
     const bool anyChain = hasStar(chains), anyResName = hasStar(resNames),
                anyResId = hasStar(resIds), anyAtom = hasStar(atomNames);
-    const bool oneChain = !anyChain && chains.size() == 1;
-    const bool oneResName = !anyResName && resNames.size() == 1;
-    const bool oneAtom = !anyAtom && atomNames.size() == 1;
-    const bool oneResIdExact = !anyResId && resIds.size() == 1 && !resIds[0].isRange;
-    const bool oneResIdRange = !anyResId && resIds.size() == 1 && resIds[0].isRange;
-    const string& sChain = oneChain ? chains[0].s : query;
-    const string& sResName = oneResName ? resNames[0].s : query;
-    const string& sAtom = oneAtom ? atomNames[0].s : query;
-    const long long rLo = (oneResIdExact || oneResIdRange) ? resIds[0].id : 0;
-    const long long rHi = oneResIdRange ? resIds[0].hi : 0;
-
     if (anyChain && anyResName && anyResId && anyAtom) {
-      std::fill(out.begin(), out.end(), (uint8_t)1);
       allSet = true;
       continue;
     }
-    for (size_t i = 0; i < n; ++i) {
-      if (out[i]) continue;
-      if (!anyChain) {
-        if (oneChain) {
-          if (chainIds[i] != sChain) continue;
+    ParsedToken pt;
+    pt.chains.init(chains, anyChain);
+    pt.resNames.init(resNames, anyResName);
+    pt.atomNames.init(atomNames, anyAtom);
+    if (pt.chains.empty() || pt.resNames.empty() || pt.atomNames.empty()) continue;
+    pt.anyResId = anyResId;
+    if (!anyResId) {
+      vector<std::pair<long long, long long>> ivs;
+      ivs.reserve(resIds.size());
+      for (const Field& f : resIds) {
+        if (f.isRange) {
+          if (f.id <= f.hi) ivs.emplace_back(f.id, f.hi);
         } else {
-          bool ok = false;
-          for (const Field& f : chains) if (chainIds[i] == f.s) { ok = true; break; }
-          if (!ok) continue;
+          ivs.emplace_back(f.id, f.id);
         }
       }
-      if (!anyResName) {
-        if (oneResName) {
-          if (resNamesCol[i] != sResName) continue;
-        } else {
-          bool ok = false;
-          for (const Field& f : resNames) if (resNamesCol[i] == f.s) { ok = true; break; }
-          if (!ok) continue;
-        }
-      }
-      if (!anyResId) {
-        const long long rid = (long long)resIdsCol[i];
-        if (oneResIdExact) {
-          if (rid != rLo) continue;
-        } else if (oneResIdRange) {
-          if (rid < rLo || rid > rHi) continue;
-        } else {
-          bool ok = false;
-          for (const Field& f : resIds) {
-            if (f.isRange ? (rid >= f.id && rid <= f.hi) : (rid == f.id)) { ok = true; break; }
+      if (ivs.empty()) continue;
+      std::sort(ivs.begin(), ivs.end());
+      pt.resIntervals.reserve(ivs.size());
+      for (const auto& iv : ivs) {
+        if (!pt.resIntervals.empty()) {
+          auto& prev = pt.resIntervals.back();
+          if (prev.second == std::numeric_limits<long long>::max() || iv.first <= prev.second + 1) {
+            if (iv.second > prev.second) prev.second = iv.second;
+            continue;
           }
-          if (!ok) continue;
         }
+        pt.resIntervals.push_back(iv);
       }
-      if (!anyAtom) {
-        if (oneAtom) {
-          if (atomNamesCol[i] != sAtom) continue;
-        } else {
-          bool ok = false;
-          for (const Field& f : atomNames) if (atomNamesCol[i] == f.s) { ok = true; break; }
-          if (!ok) continue;
-        }
+      if (pt.resIntervals.size() == 1 && pt.resIntervals[0].first == pt.resIntervals[0].second) {
+        pt.oneResIdExact = true;
+        pt.exactResId = pt.resIntervals[0].first;
       }
-      out[i] = 1;
     }
+    active.push_back(std::move(pt));
+  }
+
+  if (allSet) {
+    std::fill(out.begin(), out.end(), (uint8_t)1);
+    return out;
+  }
+  if (active.empty() || n == 0) return out;
+
+  // Fast path: single active token with residue-run coalescing (no hash-table overhead).
+  if (active.size() == 1) {
+    const ParsedToken& pt = active[0];
+    if (pt.chains.any && pt.resNames.any && pt.anyResId) {
+      for (size_t i = 0; i < n; ++i) {
+        if (pt.atomNames.match(atomNamesCol[i])) out[i] = 1;
+      }
+      return out;
+    }
+    for (size_t i = 0; i < n;) {
+      const string& curChain = chainIds[i];
+      const string& curResName = resNamesCol[i];
+      const int curResId = resIdsCol[i];
+      size_t runEnd = i + 1;
+      while (runEnd < n && resIdsCol[runEnd] == curResId &&
+             chainIds[runEnd] == curChain && resNamesCol[runEnd] == curResName) {
+        ++runEnd;
+      }
+      if (pt.chains.match(curChain) && pt.matchResId((long long)curResId) && pt.resNames.match(curResName)) {
+        if (pt.atomNames.any) {
+          std::memset(out.data() + i, 1, runEnd - i);
+        } else {
+          for (size_t j = i; j < runEnd; ++j) {
+            if (pt.atomNames.match(atomNamesCol[j])) out[j] = 1;
+          }
+        }
+      }
+      i = runEnd;
+    }
+    return out;
+  }
+
+  // Multi-token path: index tokens by chain and exact (chain, resId) for O(N) single-pass evaluation.
+  vector<uint32_t> wildChainGeneral;
+  std::unordered_map<long long, vector<uint32_t>> wildChainExactRes;
+  struct ChainBucket {
+    vector<uint32_t> general;
+    std::unordered_map<long long, vector<uint32_t>> exactRes;
+  };
+  std::unordered_map<std::string_view, ChainBucket> byChain;
+  byChain.reserve(active.size());
+  for (uint32_t idx = 0; idx < (uint32_t)active.size(); ++idx) {
+    const ParsedToken& pt = active[idx];
+    if (pt.chains.any) {
+      if (pt.oneResIdExact) wildChainExactRes[pt.exactResId].push_back(idx);
+      else wildChainGeneral.push_back(idx);
+    } else {
+      for (const string& c : pt.chains.small) {
+        ChainBucket& cb = byChain[c];
+        if (pt.oneResIdExact) cb.exactRes[pt.exactResId].push_back(idx);
+        else cb.general.push_back(idx);
+      }
+    }
+  }
+
+  vector<uint32_t> matchedAtomToks;
+  matchedAtomToks.reserve(16);
+  const string* cachedChainPtr = nullptr;
+  const ChainBucket* cachedBucket = nullptr;
+  for (size_t i = 0; i < n;) {
+    const string& curChain = chainIds[i];
+    const string& curResName = resNamesCol[i];
+    const int curResId = resIdsCol[i];
+    const long long rid = (long long)curResId;
+    size_t runEnd = i + 1;
+    while (runEnd < n && resIdsCol[runEnd] == curResId &&
+           chainIds[runEnd] == curChain && resNamesCol[runEnd] == curResName) {
+      ++runEnd;
+    }
+    if (!cachedChainPtr || *cachedChainPtr != curChain) {
+      cachedChainPtr = &curChain;
+      auto it = byChain.find(curChain);
+      cachedBucket = (it == byChain.end()) ? nullptr : &it->second;
+    }
+    bool allAtoms = false;
+    matchedAtomToks.clear();
+    auto checkList = [&](const vector<uint32_t>& idxs, bool checkResId) {
+      for (const uint32_t tidx : idxs) {
+        const ParsedToken& pt = active[tidx];
+        if (checkResId && !pt.matchResId(rid)) continue;
+        if (!pt.resNames.match(curResName)) continue;
+        if (pt.atomNames.any) { allAtoms = true; return; }
+        matchedAtomToks.push_back(tidx);
+      }
+    };
+    if (cachedBucket) {
+      if (!cachedBucket->exactRes.empty()) {
+        auto eit = cachedBucket->exactRes.find(rid);
+        if (eit != cachedBucket->exactRes.end()) checkList(eit->second, false);
+      }
+      if (!allAtoms && !cachedBucket->general.empty()) checkList(cachedBucket->general, true);
+    }
+    if (!allAtoms && !wildChainExactRes.empty()) {
+      auto wit = wildChainExactRes.find(rid);
+      if (wit != wildChainExactRes.end()) checkList(wit->second, false);
+    }
+    if (!allAtoms && !wildChainGeneral.empty()) checkList(wildChainGeneral, true);
+
+    if (allAtoms) {
+      std::memset(out.data() + i, 1, runEnd - i);
+    } else if (!matchedAtomToks.empty()) {
+      for (size_t j = i; j < runEnd; ++j) {
+        const string& an = atomNamesCol[j];
+        for (const uint32_t tidx : matchedAtomToks) {
+          if (active[tidx].atomNames.match(an)) { out[j] = 1; break; }
+        }
+      }
+    }
+    i = runEnd;
   }
   return out;
 }
@@ -1480,9 +1625,25 @@ inline std::optional<FastVal> derivedFast(const atoms::AtomArray& a, const strin
   const vector<int>& ct = a.site.chainType;
   const vector<string>& rn = a.site.resName;
   const vector<string>& an = a.site.atomName;
+  auto makeTypeMask = [](const std::unordered_set<int>& types, uint64_t& mask) -> bool {
+    mask = 0;
+    for (int t : types) {
+      if (t < 0 || t >= 64) return false;
+      mask |= (1ULL << (unsigned)t);
+    }
+    return true;
+  };
   auto typeIn = [&](const std::unordered_set<int>& types) {
     vector<uint8_t> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = types.count(ct[i]) ? 1 : 0;
+    uint64_t mask = 0;
+    if (makeTypeMask(types, mask)) {
+      for (size_t i = 0; i < n; ++i) {
+        const unsigned t = (unsigned)ct[i];
+        out[i] = (t < 64u && ((mask >> t) & 1ULL)) ? 1 : 0;
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) out[i] = types.count(ct[i]) ? 1 : 0;
+    }
     return FastVal::boolArr(std::move(out));
   };
   auto typeEq = [&](int t) {
@@ -1493,19 +1654,71 @@ inline std::optional<FastVal> derivedFast(const atoms::AtomArray& a, const strin
   auto named = [&](std::initializer_list<const std::unordered_set<string>*> sets,
                    std::initializer_list<const string*> extra, int maskedType) {
     vector<uint8_t> out(n);
+    const string* prevRn = nullptr;
+    int prevCt = 0;
+    uint8_t prevHit = 0;
     for (size_t i = 0; i < n; ++i) {
+      const string& curRn = rn[i];
+      const int curCt = ct[i];
+      if (prevRn && *prevRn == curRn && (maskedType < 0 || prevCt == curCt)) {
+        out[i] = prevHit;
+        continue;
+      }
       bool hit = false;
-      for (auto* s : sets) hit = hit || s->count(rn[i]);
-      for (auto* e : extra) hit = hit || rn[i] == *e;
-      if (maskedType >= 0) hit = hit || (rn[i] == Q_MASKED && ct[i] == maskedType);
-      out[i] = hit ? 1 : 0;
+      for (auto* s : sets) if (s->count(curRn)) { hit = true; break; }
+      if (!hit) for (auto* e : extra) if (curRn == *e) { hit = true; break; }
+      if (!hit && maskedType >= 0) hit = (curRn == Q_MASKED && curCt == maskedType);
+      prevRn = &curRn;
+      prevCt = curCt;
+      prevHit = hit ? 1 : 0;
+      out[i] = prevHit;
     }
     return FastVal::boolArr(std::move(out));
   };
-  auto backbone = [&](const char* polymer, const std::unordered_set<string>& bb, bool inside) {
-    const FastVal p = *derivedFast(a, polymer);
+  auto backboneSet = [&](const std::unordered_set<int>& polyTypes, const std::unordered_set<string>& bb, bool inside) {
     vector<uint8_t> out(n);
-    for (size_t i = 0; i < n; ++i) out[i] = (p.bArr[i] && (bb.count(an[i]) > 0) == inside) ? 1 : 0;
+    uint64_t mask = 0;
+    const bool fastMask = makeTypeMask(polyTypes, mask);
+    vector<std::string_view> bbList;
+    if (bb.size() <= 16) {
+      bbList.reserve(bb.size());
+      for (const string& s : bb) bbList.emplace_back(s);
+    }
+    const bool fastBb = !bbList.empty();
+    for (size_t i = 0; i < n; ++i) {
+      const bool isPoly = fastMask ? ((unsigned)ct[i] < 64u && ((mask >> (unsigned)ct[i]) & 1ULL))
+                                   : (polyTypes.count(ct[i]) > 0);
+      if (!isPoly) { out[i] = 0; continue; }
+      bool inBb = false;
+      if (fastBb) {
+        const std::string_view cur = an[i];
+        for (const std::string_view b : bbList) if (cur == b) { inBb = true; break; }
+      } else {
+        inBb = bb.count(an[i]) > 0;
+      }
+      out[i] = (inBb == inside) ? 1 : 0;
+    }
+    return FastVal::boolArr(std::move(out));
+  };
+  auto backboneEq = [&](int polyType, const std::unordered_set<string>& bb, bool inside) {
+    vector<uint8_t> out(n);
+    vector<std::string_view> bbList;
+    if (bb.size() <= 16) {
+      bbList.reserve(bb.size());
+      for (const string& s : bb) bbList.emplace_back(s);
+    }
+    const bool fastBb = !bbList.empty();
+    for (size_t i = 0; i < n; ++i) {
+      if (ct[i] != polyType) { out[i] = 0; continue; }
+      bool inBb = false;
+      if (fastBb) {
+        const std::string_view cur = an[i];
+        for (const std::string_view b : bbList) if (cur == b) { inBb = true; break; }
+      } else {
+        inBb = bb.count(an[i]) > 0;
+      }
+      out[i] = (inBb == inside) ? 1 : 0;
+    }
     return FastVal::boolArr(std::move(out));
   };
   auto startsMask = [&](const vector<int>& starts) {
@@ -1528,20 +1741,27 @@ inline std::optional<FastVal> derivedFast(const atoms::AtomArray& a, const strin
   if (name == "is_standard_or_unknown_dna") return named({&Q_STANDARD_DNA}, {&Q_UNKNOWN_DNA}, -1);
   if (name == "is_standard_unknown_or_masked_rna") return named({&Q_STANDARD_RNA}, {&Q_UNKNOWN_RNA}, Q_CHAIN_RNA);
   if (name == "is_standard_unknown_or_masked_dna") return named({&Q_STANDARD_DNA}, {&Q_UNKNOWN_DNA}, Q_CHAIN_DNA);
-  if (name == "is_protein_backbone") return backbone("is_protein", Q_PROTEIN_BACKBONE_ATOM_NAMES, true);
-  if (name == "is_protein_sidechain") return backbone("is_protein", Q_PROTEIN_BACKBONE_ATOM_NAMES, false);
-  if (name == "is_rna_backbone") return backbone("is_rna", Q_RNA_BACKBONE_ATOM_NAMES, true);
-  if (name == "is_dna_backbone") return backbone("is_dna", Q_DNA_BACKBONE_ATOM_NAMES, true);
-  if (name == "is_nucleic_acid_backbone") return backbone("is_nucleic_acid", Q_NUCLEIC_ACID_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_protein_backbone") return backboneSet(Q_PROTEIN_CHAIN_TYPES, Q_PROTEIN_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_protein_sidechain") return backboneSet(Q_PROTEIN_CHAIN_TYPES, Q_PROTEIN_BACKBONE_ATOM_NAMES, false);
+  if (name == "is_rna_backbone") return backboneEq(Q_CHAIN_RNA, Q_RNA_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_dna_backbone") return backboneEq(Q_CHAIN_DNA, Q_DNA_BACKBONE_ATOM_NAMES, true);
+  if (name == "is_nucleic_acid_backbone") return backboneSet(Q_NUCLEIC_CHAIN_TYPES, Q_NUCLEIC_ACID_BACKBONE_ATOM_NAMES, true);
   if (name == "is_pyrimidine") return named({&Q_PYRIMIDINE_RESIDUES}, {}, -1);
   if (name == "is_purine") return named({&Q_PURINE_RESIDUES}, {}, -1);
   if (name == "is_metal") return FastVal::boolArr(vector<uint8_t>(n, 0));
   if (name == "is_carbohydrate") return named({&Q_CARBOHYDRATE_NAMES}, {}, -1);
   if (name == "is_tip_atom") {
     vector<uint8_t> out(n);
+    const string* prevRn = nullptr;
+    const std::unordered_set<string>* prevSet = nullptr;
     for (size_t i = 0; i < n; ++i) {
-      auto it = Q_TIP_ATOM_NAMES.find(rn[i]);
-      out[i] = (it != Q_TIP_ATOM_NAMES.end() && it->second.count(an[i])) ? 1 : 0;
+      const string& curRn = rn[i];
+      if (!prevRn || *prevRn != curRn) {
+        prevRn = &curRn;
+        auto it = Q_TIP_ATOM_NAMES.find(curRn);
+        prevSet = (it == Q_TIP_ATOM_NAMES.end()) ? nullptr : &it->second;
+      }
+      out[i] = (prevSet && prevSet->count(an[i])) ? 1 : 0;
     }
     return FastVal::boolArr(std::move(out));
   }
@@ -1562,14 +1782,21 @@ inline std::optional<FastVal> derivedFast(const atoms::AtomArray& a, const strin
   if (name == "res_has_tip_atom") {
     const vector<int> starts = residueStarts(a);
     vector<uint8_t> out(n, 0);
+    const string* prevRn = nullptr;
+    const std::unordered_set<string>* prevSet = nullptr;
     for (size_t s = 0; s < starts.size(); ++s) {
       const size_t lo = (size_t)starts[s], hi = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
       bool any = false;
       for (size_t i = lo; i < hi; ++i) {
-        auto it = Q_TIP_ATOM_NAMES.find(rn[i]);
-        if (it != Q_TIP_ATOM_NAMES.end() && it->second.count(an[i])) { any = true; break; }
+        const string& curRn = rn[i];
+        if (!prevRn || *prevRn != curRn) {
+          prevRn = &curRn;
+          auto it = Q_TIP_ATOM_NAMES.find(curRn);
+          prevSet = (it == Q_TIP_ATOM_NAMES.end()) ? nullptr : &it->second;
+        }
+        if (prevSet && prevSet->count(an[i])) { any = true; break; }
       }
-      if (any) for (size_t i = lo; i < hi; ++i) out[i] = 1;
+      if (any) std::memset(out.data() + lo, 1, hi - lo);
     }
     return FastVal::boolArr(std::move(out));
   }
