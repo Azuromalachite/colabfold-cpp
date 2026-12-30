@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -332,18 +333,21 @@ struct StereoCoordSources {
 
 inline Coords resolveStereoCoordsSpan(const int* indices, size_t count, const StereoCoordSources& src,
                                       const cif::AtomSite& a) {
-  auto finite3 = [](const vector<double>& v, int i) {
+  if (!count || !indices) return {nullptr, &a};
+  auto finite3 = [&](const vector<double>& v, int i) {
+    if (i < 0 || (size_t)i >= a.n) return false;
     return std::isfinite(v[(size_t)i * 3]) && std::isfinite(v[(size_t)i * 3 + 1]) &&
            std::isfinite(v[(size_t)i * 3 + 2]);
   };
-  if (src.crd) {
+  if (src.crd && src.crd->size() / 3 >= a.n) {
     bool all = true;
     for (size_t k = 0; k < count; ++k) {
       if (!finite3(*src.crd, indices[k])) { all = false; break; }
     }
     if (all) return {src.crd, &a};
   }
-  if (src.intcrd && src.groups && count > 0) {
+  if (src.intcrd && src.intcrd->size() / 3 >= a.n && src.groups && src.groups->size() >= a.n &&
+      indices[0] >= 0 && (size_t)indices[0] < a.n) {
     const int g0 = (*src.groups)[indices[0]];
     bool all = true;
     for (size_t k = 0; k < count; ++k) {
@@ -365,9 +369,28 @@ struct Stereo {
   vector<uint8_t> stereogenicBondAtoms;
 };
 
+// Validate endpoints before the first pass indexes the flat adjacency offsets.
+inline vector<int> bondOffsets(int n, const vector<cif::Bond>& bonds, bool skipCoordination) {
+  vector<int> off((size_t)n + 1, 0);
+  size_t edges = 0;
+  for (const cif::Bond& b : bonds) {
+    if (b.u < 0 || b.u >= n || b.v < 0 || b.v >= n)
+      throw std::out_of_range("chirality: bond atom index out of range");
+    if (b.u == b.v || (skipCoordination && b.type == tables::BT_COORDINATION)) continue;
+    if (++edges > (size_t)INT32_MAX / 2) throw std::overflow_error("chirality: too many bond entries");
+    ++off[(size_t)b.u + 1];
+    ++off[(size_t)b.v + 1];
+  }
+  for (int i = 0; i < n; ++i) off[(size_t)i + 1] += off[(size_t)i];
+  return off;
+}
+
 /** `ensureStereochemistryAnnotations`. `atomize` may be empty, meaning "not a polymer". */
 inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
                        const cif::Annotations& ann, const vector<uint8_t>& atomize) {
+  if (a.n > (size_t)INT32_MAX) throw std::out_of_range("chirality::annotate: atom count exceeds int32");
+  if (!atomize.empty() && atomize.size() != a.n)
+    throw std::invalid_argument("chirality::annotate: atomize length does not match atom count");
   const int n = (int)a.n;
   Stereo out;
   out.chiralType.assign(n, 0);
@@ -385,17 +408,11 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
   }();
 
   // Flat CSR adjacency (2 heap allocations instead of O(n) per-atom vectors).
-  vector<int> adjOff((size_t)n + 1, 0);
-  for (const cif::Bond& b : bonds) {
-    if (b.type == tables::BT_COORDINATION) continue;
-    ++adjOff[(size_t)b.u + 1];
-    ++adjOff[(size_t)b.v + 1];
-  }
-  for (int i = 0; i < n; ++i) adjOff[(size_t)i + 1] += adjOff[(size_t)i];
+  const auto adjOff = bondOffsets(n, bonds, true);
   vector<int> adjCur(adjOff.begin(), adjOff.end() - 1);
   vector<Edge> adjEdges((size_t)adjOff[(size_t)n]);
   for (const cif::Bond& b : bonds) {
-    if (b.type == tables::BT_COORDINATION) continue;
+    if (b.u == b.v || b.type == tables::BT_COORDINATION) continue;
     adjEdges[(size_t)adjCur[(size_t)b.u]++] = {b.v, b.type};
     adjEdges[(size_t)adjCur[(size_t)b.v]++] = {b.u, b.type};
   }
@@ -723,8 +740,13 @@ inline Alignment alignVectorsPtr(const Vec3* a, const Vec3* b, size_t n) {
   return out;
 }
 
+inline Alignment alignVectorsPtr(const Vec3* a, size_t n, const vector<Vec3>& b) {
+  if (n != b.size()) throw std::invalid_argument("chirality::alignVectors: mismatched point counts");
+  return alignVectorsPtr(a, b.data(), n);
+}
+
 inline Alignment alignVectors(const vector<Vec3>& a, const vector<Vec3>& b) {
-  return alignVectorsPtr(a.data(), b.data(), a.size());
+  return alignVectorsPtr(a.data(), a.size(), b);
 }
 
 inline void applyRotationPtr(const Mat3& R, const Vec3* pts, size_t n, Vec3* out) {
@@ -794,6 +816,7 @@ inline const vector<Vec3>* lookupDoubleBondTemplate(int side, size_t ln, size_t 
 
 inline void idealizeCoordsWithTemplate(const Vec3* centered, size_t n,
                                        const vector<vector<Vec3>>* tpl, Vec3* out) {
+  if (!n) return;
   bool finite = true;
   for (size_t i = 0; i < n; ++i) {
     if (!std::isfinite(centered[i][0]) || !std::isfinite(centered[i][1]) || !std::isfinite(centered[i][2])) {
@@ -801,7 +824,7 @@ inline void idealizeCoordsWithTemplate(const Vec3* centered, size_t n,
       break;
     }
   }
-  if (!tpl || !finite) {
+  if (!tpl || tpl->empty() || !finite) {
     for (size_t i = 0; i < n; ++i) {
       for (int k = 0; k < 3; ++k) out[i][k] = (float)centered[i][k];
     }
@@ -821,7 +844,7 @@ inline void idealizeCoordsWithTemplate(const Vec3* centered, size_t n,
   const double sqrtN = std::sqrt((double)n);
   const auto& variants = *tpl;
   for (size_t i = 0; i < variants.size(); ++i) {
-    const Alignment al = alignVectorsPtr(unit, variants[i].data(), n);
+    const Alignment al = alignVectorsPtr(unit, n, variants[i]);
     const double rmsd = al.rssd / sqrtN;
     if (rmsd < bestRmsd) {
       bestRmsd = rmsd;
@@ -831,7 +854,7 @@ inline void idealizeCoordsWithTemplate(const Vec3* centered, size_t n,
   }
   // Cache bestRot during the search to avoid re-running Jacobi SVD on the winning template.
   if (bestRmsd == INFINITY && !variants.empty()) {
-    bestRot = alignVectorsPtr(unit, variants[0].data(), n).rotation;
+    bestRot = alignVectorsPtr(unit, n, variants[0]).rotation;
   }
   const auto& chosen = variants[best];
   for (size_t i = 0; i < chosen.size(); ++i) {
@@ -854,6 +877,7 @@ inline vector<Vec3> idealizeCoords(const vector<Vec3>& centered, const string& g
 
 inline int classifyDoubleBondPtr(const Vec3* c, size_t n, bool& ok) {
   ok = false;
+  if (n < 4) return 0;
   for (size_t i = 0; i < n; ++i) {
     if (!std::isfinite(c[i][0]) || !std::isfinite(c[i][1]) || !std::isfinite(c[i][2])) return 0;
   }
@@ -904,6 +928,13 @@ struct Center {
 inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
                          const cif::Annotations& ann, const Stereo& stereo,
                          const vector<int>& tokenIds, const vector<uint8_t>& atomize) {
+  if (a.n > (size_t)INT32_MAX) throw std::out_of_range("chirality::features: atom count exceeds int32");
+  if (stereo.chiralType.size() != a.n || stereo.stereogenicBondAtoms.size() != a.n)
+    throw std::invalid_argument("chirality::features: stereo annotation length does not match atom count");
+  if (!atomize.empty() && atomize.size() != a.n)
+    throw std::invalid_argument("chirality::features: atomize length does not match atom count");
+  if (!tokenIds.empty() && tokenIds.size() != a.n)
+    throw std::invalid_argument("chirality::features: tokenIds length does not match atom count");
   const int n = (int)a.n;
   const int nBlocks = tables::MAX_OVERLAPPING_CENTERS;
   const int embedDim = nBlocks * 3;
@@ -915,12 +946,11 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
   out.isChiralCenter.assign(n, 0);
 
   // Flat CSR adjacency (2 heap allocations instead of O(n) per-atom vectors).
-  vector<int> adjOff((size_t)n + 1, 0);
-  for (const cif::Bond& b : bonds) { ++adjOff[(size_t)b.u + 1]; ++adjOff[(size_t)b.v + 1]; }
-  for (int i = 0; i < n; ++i) adjOff[(size_t)i + 1] += adjOff[(size_t)i];
+  const auto adjOff = bondOffsets(n, bonds, false);
   vector<int> adjCur(adjOff.begin(), adjOff.end() - 1);
   vector<int> adjTo((size_t)adjOff[(size_t)n]);
   for (const cif::Bond& b : bonds) {
+    if (b.u == b.v) continue;
     adjTo[(size_t)adjCur[(size_t)b.u]++] = b.v;
     adjTo[(size_t)adjCur[(size_t)b.v]++] = b.u;
   }
@@ -1012,7 +1042,7 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
 
   // The stereogenic double bonds, each aligned onto its planar template.
   for (const cif::Bond& b : bonds) {
-    if (b.type != tables::BT_DOUBLE) continue;
+    if (b.u == b.v || b.type != tables::BT_DOUBLE) continue;
     const int left = b.u, right = b.v;
     if (!stereo.stereogenicBondAtoms[left] || !stereo.stereogenicBondAtoms[right]) continue;
     if (!atomize.empty() && (!atomize[left] || !atomize[right])) continue;
@@ -1057,7 +1087,7 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
     for (size_t k = 0; k < idxN; ++k) {
       centered[k] = {coords[k][0] - mid[0], coords[k][1] - mid[1], coords[k][2] - mid[2]};
     }
-    const Mat3 rot = alignVectorsPtr(centered, tpl->data(), idxN).rotation;
+    const Mat3 rot = alignVectorsPtr(centered, idxN, *tpl).rotation;
     const size_t fbOff = frameBonded.size();
     frameBonded.insert(frameBonded.end(), indices, indices + idxN);
     const size_t rOff = frameRotated.size();
@@ -1116,9 +1146,11 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
           for (size_t k = 0; k < supN && k < 8; ++k) {
             out.frameAtoms[frameBase + k] = tokenIds[support[k]];
           }
-          const int owner = tokenIds[f.cidx] * nBlocks + block;
+          const int64_t owner = (int64_t)tokenIds[f.cidx] * nBlocks + block;
+          if (owner < INT32_MIN || owner > INT32_MAX)
+            throw std::overflow_error("chirality::features: slotOwner overflows int32");
           for (size_t k = 0; k < f.bLen; ++k) {
-            out.slotOwner[(size_t)bonded[k] * nBlocks + block] = owner;
+            out.slotOwner[(size_t)bonded[k] * nBlocks + block] = (int)owner;
           }
         }
       }
