@@ -16,19 +16,23 @@
 // Residues are numbered 1.. within their chain. A residue the model atomises (a modified one) takes its first token.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <climits>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
-#include <map>
 #include <optional>
-#include <set>
 #include <fstream>
 #include <unistd.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 #include "featurise.h"
 #include "json.h"
@@ -51,25 +55,27 @@ inline std::optional<HelicoContacts> helicoContactsFromJob(const Json& job, cons
   const Json* control = job.get("helicoContacts");
   if (!control) return std::nullopt;     // absent != an explicitly empty map
   if (family != "helico") throw std::runtime_error("helicoContacts is only supported by helico");
-  auto keys = [](const Json& value, const std::set<std::string>& allowed) {
-    if (!value.isObject()) throw std::runtime_error("helicoContacts requires objects");
-    for (const auto& [key, item] : value.o)
-      if (!allowed.count(key)) throw std::runtime_error("helicoContacts: unsupported field " + key);
-  };
   auto positive = [](const Json& value) {
     if (!value.isNumber() || !std::isfinite(value.n) || value.n != std::floor(value.n) ||
         value.n < 1 || value.n > std::numeric_limits<int>::max())
       throw std::runtime_error("helicoContacts positions must be positive integers");
     return (int)value.n;
   };
-  keys(*control, {"pairs", "sequencePositions"});
-  const Json* pairs = control->get("pairs"), *positions = control->get("sequencePositions");
+  if (!control->isObject()) throw std::runtime_error("helicoContacts requires objects");
+  const Json* pairs = nullptr;
+  const Json* positions = nullptr;
+  for (const auto& [key, item] : control->o) {
+    if (key == "pairs") { if (!pairs) pairs = &item; }
+    else if (key == "sequencePositions") { if (!positions) positions = &item; }
+    else throw std::runtime_error("helicoContacts: unsupported field " + key);
+  }
   if (!pairs || !pairs->isArray()) throw std::runtime_error("helicoContacts.pairs must be a list");
   if (positions && !positions->isObject()) throw std::runtime_error("helicoContacts.sequencePositions must map chain IDs to positions");
   const Json* sequences = job.get("sequences");
   if (!sequences || !sequences->isArray()) throw std::runtime_error("helicoContacts requires explicit job sequences");
   HelicoContacts out;
-  std::map<std::string, int> chains;
+  std::unordered_map<std::string_view, int> chains;
+  chains.reserve(sequences->a.size() * 2 + 1);
   for (const auto& entry : sequences->a) {
     if (!entry.isObject() || entry.o.size() != 1) throw std::runtime_error("helicoContacts requires one chain kind per entry");
     const auto& [kind, body] = entry.o.front();
@@ -78,11 +84,14 @@ inline std::optional<HelicoContacts> helicoContactsFromJob(const Json& job, cons
     const auto* ids = body.get("id"), *sequence = body.get("sequence");
     if (!ids || !sequence || !sequence->isString()) throw std::runtime_error("helicoContacts requires explicit polymer IDs and sequences");
     const size_t residueCount = cleanSequence(sequence->s).size();  // same positions as expandEntities
-    const auto copies = ids->isArray() ? ids->a : std::vector<Json>{*ids};
-    for (const auto& id : copies) {
+    const bool isArr = ids->isArray();
+    const size_t nCopies = isArr ? ids->a.size() : 1u;
+    for (size_t ci = 0; ci < nCopies; ++ci) {
+      const Json& id = isArr ? ids->a[ci] : *ids;
       if (!id.isString() || id.s.empty() || !chains.emplace(id.s, (int)chains.size()).second)
         throw std::runtime_error("helicoContacts requires unique polymer chain IDs");
       std::vector<int> source;
+      source.reserve(residueCount);
       const auto* values = positions ? positions->get(id.s) : nullptr;
       if (values) {
         if (!values->isArray() || values->a.size() != residueCount)
@@ -92,7 +101,9 @@ inline std::optional<HelicoContacts> helicoContactsFromJob(const Json& job, cons
           if (!source.empty() && n <= source.back()) throw std::runtime_error("helicoContacts.sequencePositions must be strictly increasing");
           source.push_back(n);
         }
-      } else for (size_t i = 0; i < residueCount; ++i) source.push_back((int)i + 1);
+      } else {
+        for (size_t i = 0; i < residueCount; ++i) source.push_back((int)i + 1);
+      }
       out.sequencePositions.push_back(std::move(source));
     }
   }
@@ -104,19 +115,45 @@ inline std::optional<HelicoContacts> helicoContactsFromJob(const Json& job, cons
     auto found = chains.find(value->a[0].s);
     if (found == chains.end()) throw std::runtime_error("helicoContacts endpoint names absent polymer chain " + value->a[0].s);
     int chain = found->second, residue = positive(value->a[1]);
-    if ((size_t)residue > out.sequencePositions[chain].size()) throw std::runtime_error("helicoContacts endpoint is outside its chain");
+    if ((size_t)residue > out.sequencePositions[(size_t)chain].size()) throw std::runtime_error("helicoContacts endpoint is outside its chain");
     return std::make_pair(chain, residue);
   };
-  std::map<std::pair<std::pair<int, int>, std::pair<int, int>>, int> seen;
+  struct PairKey {
+    int c0, r0, c1, r1;
+    bool operator==(const PairKey& o) const noexcept {
+      return c0 == o.c0 && r0 == o.r0 && c1 == o.c1 && r1 == o.r1;
+    }
+  };
+  struct PairKeyHash {
+    size_t operator()(const PairKey& k) const noexcept {
+      const uint64_t a = ((uint64_t)(uint32_t)k.c0 << 32) | (uint32_t)k.r0;
+      const uint64_t b = ((uint64_t)(uint32_t)k.c1 << 32) | (uint32_t)k.r1;
+      uint64_t h = a ^ (b * 0x9e3779b97f4a7c15ULL + 0x517cc1b727220a95ULL);
+      h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+      h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+      h ^= h >> 31;
+      return (size_t)h;
+    }
+  };
+  std::unordered_map<PairKey, int, PairKeyHash> seen;
+  seen.reserve(pairs->a.size() * 2 + 1);
+  out.pairs.reserve(pairs->a.size());
   for (const auto& pair : pairs->a) {
-    keys(pair, {"residue1", "residue2", "state"});
-    auto a = endpoint(pair.get("residue1")), b = endpoint(pair.get("residue2"));
-    const auto* state = pair.get("state");
+    if (!pair.isObject()) throw std::runtime_error("helicoContacts requires objects");
+    const Json *r1 = nullptr, *r2 = nullptr, *state = nullptr;
+    for (const auto& [key, item] : pair.o) {
+      if (key == "residue1") { if (!r1) r1 = &item; }
+      else if (key == "residue2") { if (!r2) r2 = &item; }
+      else if (key == "state") { if (!state) state = &item; }
+      else throw std::runtime_error("helicoContacts: unsupported field " + key);
+    }
+    auto a = endpoint(r1), b = endpoint(r2);
     if (!state || !state->isString() || (state->s != "present" && state->s != "absent"))
       throw std::runtime_error("helicoContacts state must be present or absent");
     int value = state->s == "present" ? 2 : 1;
-    auto key = std::make_pair(std::min(a, b), std::max(a, b));
-    auto [previous, added] = seen.emplace(key, value);
+    const auto lo = std::min(a, b);
+    const auto hi = std::max(a, b);
+    auto [previous, added] = seen.emplace(PairKey{lo.first, lo.second, hi.first, hi.second}, value);
     if (!added && previous->second != value) throw std::runtime_error("helicoContacts has contradictory states for a residue pair");
     if (added) out.pairs.push_back({a.first, a.second, b.first, b.second, value});
   }
@@ -130,6 +167,7 @@ inline std::vector<ContactPair> readContactFile(const std::string& path, const s
     Json doc = parseJson(text);
     const Json* pairs = doc.get("pairs");
     if (!pairs || !pairs->isArray()) throw std::runtime_error(path + ": a JSON contact file wants a \"pairs\" list (cf-mfold's contacts.json)");
+    out.reserve(pairs->a.size());
     for (const Json& p : pairs->a) {
       if (!p.isArray() || p.a.size() < 2 || !p.a[0].isNumber() || !p.a[1].isNumber())
         throw std::runtime_error(path + ": every entry of \"pairs\" is [i, j]");
@@ -140,45 +178,71 @@ inline std::vector<ContactPair> readContactFile(const std::string& path, const s
     }
     return out;
   }
-  std::istringstream in(text);
-  std::string line;
+  auto isWs = [](unsigned char c) noexcept -> bool {
+    return c == ' ' || (unsigned)(c - '\t') < 5u || (c >= 0x80u && std::isspace(c));
+  };
+  const char* const data = text.data();
+  const size_t total = text.size();
+  out.reserve(total / 16 + 16);
+  size_t at = 0;
   int lineNo = 0;
-  auto residue = [&](const std::string& field, int& chain, int& res) {
-    size_t colon = field.find(':');
-    std::string number = field;
+  auto parseResidue = [&](std::string_view field, int& chain, int& res) {
+    const size_t colon = field.find(':');
+    std::string_view num = field;
     chain = 0;
-    if (colon != std::string::npos) {
-      std::string id = field.substr(0, colon);
+    if (colon != std::string_view::npos) {
+      const std::string_view id = field.substr(0, colon);
       if (id.size() != 1 || id[0] < 'A' || id[0] > 'Z')
-        throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": a chain is one letter A.. (the polymer chains in order), not " + id);
+        throw std::runtime_error(path + ":" + std::to_string(lineNo) +
+            ": a chain is one letter A.. (the polymer chains in order), not " + std::string(id));
       chain = id[0] - 'A';
-      number = field.substr(colon + 1);
+      num = field.substr(colon + 1);
     }
-    char* end = nullptr;
-    errno = 0;
-    long long v = std::strtoll(number.c_str(), &end, 10);
-    if (number.empty() || *end || errno == ERANGE || v < 1 || v > INT_MAX)
-      throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": not a residue number: " + field);
+    size_t idx = (!num.empty() && num[0] == '+') ? 1u : 0u;
+    if (idx >= num.size())
+      throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": not a residue number: " + std::string(field));
+    uint64_t v = 0;
+    for (; idx < num.size(); ++idx) {
+      const unsigned d = (unsigned)(unsigned char)num[idx] - (unsigned)'0';
+      if (d > 9u || v > (uint64_t)INT_MAX)
+        throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": not a residue number: " + std::string(field));
+      v = v * 10u + d;
+    }
+    if (v < 1u || v > (uint64_t)INT_MAX)
+      throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": not a residue number: " + std::string(field));
     res = (int)v;
   };
-  while (std::getline(in, line)) {
+  while (at < total) {
+    const void* nl = std::memchr(data + at, '\n', total - at);
+    const size_t lineEnd = nl ? (size_t)((const char*)nl - data) : total;
+    const char* const lineStart = data + at;
+    size_t lineLen = lineEnd - at;
+    at = nl ? (lineEnd + 1) : total;
     ++lineNo;
-    size_t hash = line.find('#');
-    if (hash != std::string::npos) line = line.substr(0, hash);
-    std::istringstream f(line);
-    std::vector<std::string> w;
-    for (std::string x; f >> x;) w.push_back(x);
-    if (w.empty()) continue;
-    if (w.size() != 2 && w.size() != 3)
+    const void* hash = std::memchr(lineStart, '#', lineLen);
+    if (hash) lineLen = (size_t)((const char*)hash - lineStart);
+    std::string_view w[4];
+    int nw = 0;
+    size_t pos = 0;
+    while (pos < lineLen) {
+      while (pos < lineLen && isWs((unsigned char)lineStart[pos])) ++pos;
+      if (pos >= lineLen) break;
+      const size_t t0 = pos;
+      while (pos < lineLen && !isWs((unsigned char)lineStart[pos])) ++pos;
+      if (nw == 4) break;
+      w[nw++] = std::string_view(lineStart + t0, pos - t0);
+    }
+    if (nw == 0) continue;
+    if (nw != 2 && nw != 3)
       throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": want `i j [present|absent]`");
     ContactPair c{};
-    residue(w[0], c.chainA, c.resA);
-    residue(w[1], c.chainB, c.resB);
+    parseResidue(w[0], c.chainA, c.resA);
+    parseResidue(w[1], c.chainB, c.resB);
     c.state = 2;
-    if (w.size() == 3) {
+    if (nw == 3) {
       if (w[2] == "present" || w[2] == "2") c.state = 2;
       else if (w[2] == "absent" || w[2] == "1") c.state = 1;
-      else throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": a state is present or absent, not " + w[2]);
+      else throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": a state is present or absent, not " + std::string(w[2]));
     }
     out.push_back(c);
   }
@@ -189,42 +253,53 @@ inline std::vector<ContactPair> readContactFile(const std::string& path, const s
 inline std::string helicoContactPairs(Batch& b, const std::vector<ContactPair>& pairs, size_t top,
                                      const std::string& path, const std::vector<std::vector<int>>* positions = nullptr) {
   // each polymer chain's first global residue (residueOfToken counts polymer residues in chain order)
+  const int nChains = (int)b.chains.size();
   std::vector<int> start;
+  start.reserve((size_t)nChains);
   int residues = 0;
   for (const auto& c : b.chains) { start.push_back(residues); residues += (int)c.size(); }
-  std::vector<int> tokenOf(residues, -1);
+  std::vector<int> tokenOf((size_t)residues, -1);
+  int* const tokOf = tokenOf.data();
+  const int* const resOfTok = b.residueOfToken.data();
   for (int t = 0; t < b.tokens; ++t) {
-    int r = b.residueOfToken[t];
-    if (r >= 0 && r < residues && tokenOf[r] < 0) tokenOf[r] = t;
+    const int r = resOfTok[t];
+    if (r >= 0 && r < residues && tokOf[r] < 0) tokOf[r] = t;
   }
   const size_t T = (size_t)b.tokens;
   b.contactState.assign(T * T, 0.f);
+  float* const cs = b.contactState.data();
+  const int* const starts = start.data();
+  const std::string* const chainPtr = b.chains.data();
+  const std::vector<int>* const posPtr = positions ? positions->data() : nullptr;
   int kept = 0, close = 0, outside = 0, present = 0;
   const size_t limit = std::min(top, pairs.size());
   for (size_t k = 0; k < limit; ++k) {
     const ContactPair& p = pairs[k];
-    auto token = [&](int chain, int res) {
-      if (chain < 0 || chain >= (int)b.chains.size() || res < 1 || res > (int)b.chains[chain].size()) return -1;
-      return tokenOf[start[chain] + res - 1];
-    };
-    int ti = token(p.chainA, p.resA), tj = token(p.chainB, p.resB);
+    const int ti = (p.chainA >= 0 && p.chainA < nChains && p.resA >= 1 && (size_t)p.resA <= chainPtr[p.chainA].size())
+        ? tokOf[starts[p.chainA] + p.resA - 1] : -1;
+    const int tj = (p.chainB >= 0 && p.chainB < nChains && p.resB >= 1 && (size_t)p.resB <= chainPtr[p.chainB].size())
+        ? tokOf[starts[p.chainB] + p.resB - 1] : -1;
     if (ti < 0 || tj < 0) {
-      if (positions) throw std::runtime_error("helicoContacts endpoint has no consumed token");
+      if (posPtr) throw std::runtime_error("helicoContacts endpoint has no consumed token");
       ++outside; continue;
     }
-    auto position = [&](int chain, int residue) { return positions ? positions->at(chain).at(residue - 1) : residue; };
-    if (p.chainA == p.chainB && std::abs(position(p.chainA, p.resA) - position(p.chainB, p.resB)) < HELICO_MIN_SEPARATION) { ++close; continue; }
-    b.contactState[(size_t)ti * T + tj] = (float)p.state;
-    b.contactState[(size_t)tj * T + ti] = (float)p.state;
+    if (p.chainA == p.chainB) {
+      const int pa = posPtr ? posPtr[p.chainA][(size_t)(p.resA - 1)] : p.resA;
+      const int pb = posPtr ? posPtr[p.chainB][(size_t)(p.resB - 1)] : p.resB;
+      if (std::abs(pa - pb) < HELICO_MIN_SEPARATION) { ++close; continue; }
+    }
+    const float st = (float)p.state;
+    cs[(size_t)ti * T + (size_t)tj] = st;
+    cs[(size_t)tj * T + (size_t)ti] = st;
     ++kept;
-    if (p.state == 2) ++present;
+    present += (p.state == 2) ? 1 : 0;
   }
   if (outside) throw std::runtime_error(path + ": " + std::to_string(outside) + " pair(s) name a residue the input does not have");
-  std::ostringstream said;
-  said << "contacts: " << kept << " pairs from " << path << " (" << present << " present, " << kept - present << " absent";
-  if (close) said << "; " << close << " closer than " << HELICO_MIN_SEPARATION << " in sequence dropped";
-  said << "), every other pair unknown";
-  return said.str();
+  std::string said = "contacts: " + std::to_string(kept) + " pairs from " + path + " (" +
+                     std::to_string(present) + " present, " + std::to_string(kept - present) + " absent";
+  if (close) said += "; " + std::to_string(close) + " closer than " + std::to_string(HELICO_MIN_SEPARATION) + " in sequence dropped";
+  said += "), every other pair unknown";
+  return said;
 }
 
 inline std::string helicoContactState(Batch& b, const std::string& path, const std::string& text, const std::string& topArg) {
