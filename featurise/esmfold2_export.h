@@ -904,13 +904,13 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
     size_t deepest = 1;
     for (auto& [k, idx] : chainMsaIdx) deepest = std::max(deepest, uniqueMsas[idx].numRows());
     // (16384 rows, or --max-msa where the page overrides it: ef2/export_input.mjs)
-    int maxMsa = 16384;
-    if (!args.option("max-msa").empty()) {
-      double asked = jsNumberOf(args.option("max-msa"));
-      if (!std::isfinite(asked) || !(asked >= 1) || asked > INT32_MAX || asked != std::floor(asked))
-        throw std::runtime_error("ESMFold2 Max MSA " + args.option("max-msa") + ": want a whole number of rows");
-      maxMsa = (int)asked;
-    }
+    if (args.has("max-msa"))
+      throw std::runtime_error("ESMFold2 Max MSA : want a whole number of rows");
+    const std::string rawMaxMsa = args.option("max-msa", "16384");
+    const double asked = jsFlagNumberOf(rawMaxMsa);
+    if (!std::isfinite(asked) || !(asked >= 1) || asked > INT32_MAX || asked != std::floor(asked))
+      throw std::runtime_error("ESMFold2 Max MSA " + rawMaxMsa + ": want a whole number of rows");
+    const int maxMsa = (int)asked;
     const int depth = (int)std::min<size_t>((size_t)maxMsa, deepest);
     struct TokenMsa { size_t msaIdx = SIZE_MAX; int col = -1; int width = 0; int nRows = 0; };
     std::vector<TokenMsa> tokMsa(T);
