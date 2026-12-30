@@ -78,12 +78,12 @@ inline std::vector<std::string> splitA3mByChains(const std::string& a3m, const s
         int nonIns = 0;
         const char* p = rd + i;
         for (size_t k = 0; k < step; ++k)
-          nonIns += ((unsigned)((unsigned char)p[k] - (unsigned char)'a') > 25u) ? 1 : 0;
+          nonIns += ((unsigned)((unsigned char)p[k] - (unsigned char)'a') > 25u && p[k] != '.') ? 1 : 0;
         column += nonIns;
         i += step;
         continue;
       }
-      if (!bioemu2::detail::a3mInsertion(rd[i])) {
+      if (!bioemu2::detail::a3mInsertion(rd[i]) && rd[i] != '.') {
         if (column >= curLen) {
           if (i > runStart) texts[chain].append(rd + runStart, i - runStart);
           runStart = i;

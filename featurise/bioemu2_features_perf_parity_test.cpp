@@ -56,7 +56,9 @@ std::vector<std::string> refA3mRows(const std::string& a3m, const lf::bioemu2::C
   refForEachA3mRecord(a3m, [&](const std::string&, const std::string& row) {
     if (chain)
       lf::bioemu2::detail::checkRowWidth(*chain, out.size() + 1,
-                                         row.size() - std::count_if(row.begin(), row.end(), lf::bioemu2::detail::a3mInsertion));
+                                         row.size() - std::count_if(row.begin(), row.end(), [](char c) {
+                                           return lf::bioemu2::detail::a3mInsertion(c) || c == '.';
+                                         }));
     out.push_back(row);
   });
   return out;
@@ -69,6 +71,7 @@ std::vector<lf::bioemu2::detail::Row> refEncodeRows(const std::vector<std::strin
     int count = 0;
     for (char c : row) {
       if (lf::bioemu2::detail::a3mInsertion(c)) { count += 1; continue; }
+      if (c == '.') continue;
       if (count) { r.dels[(int)r.res.size()] = count; count = 0; }
       int code = refProtCode(c);
       if (code < 0) throw std::runtime_error(std::string("BioEmu2: ") + c + " is not an MSA residue");
@@ -423,12 +426,12 @@ void testSimdEncoderAndHelperEdgeCases() {
         std::string row(48, 'A');
         row[(size_t)pos] = (char)chByte;
         if (withIns) row.insert(row.begin() + (pos > 0 ? pos - 1 : 0), 2, 'q');
-        const int w = 48 - (a3mInsertion((char)chByte) ? 1 : 0);
+        const int w = 48 - ((a3mInsertion((char)chByte) || chByte == '.') ? 1 : 0);
         Chain ch; ch.id = "A"; ch.kind = "protein"; ch.sequence.assign((size_t)w, 'A');
         PackedMsa pm; pm.reserve(1, w);
         int bad = -1;
         pm.appendEncoded(row, ch, 1, &bad, useAvx2);
-        if (expectedCode < 0 && !a3mInsertion((char)chByte)) {
+        if (expectedCode < 0 && !a3mInsertion((char)chByte) && chByte != '.') {
           assert(bad == b);
         } else {
           assert(bad == -1);

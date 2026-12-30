@@ -810,6 +810,7 @@ __attribute__((target("avx2")))
 inline size_t countInsertionsAvx2(const char* p, size_t n) noexcept {
   const __m256i vOff = _mm256_set1_epi8((char)('a' + 128));
   const __m256i vLim = _mm256_set1_epi8((char)(26 - 128));
+  const __m256i vDot = _mm256_set1_epi8('.');
   const __m256i vZero = _mm256_setzero_si256();
   size_t i = 0, total = 0;
   while (i + 32 <= n) {
@@ -817,7 +818,8 @@ inline size_t countInsertionsAvx2(const char* p, size_t n) noexcept {
     const size_t lim = std::min(n - (n - i) % 32, i + 255 * 32);
     for (; i < lim; i += 32) {
       const __m256i v = _mm256_loadu_si256((const __m256i*)(p + i));
-      const __m256i m = _mm256_cmpgt_epi8(vLim, _mm256_sub_epi8(v, vOff));
+      const __m256i m = _mm256_or_si256(_mm256_cmpgt_epi8(vLim, _mm256_sub_epi8(v, vOff)),
+                                        _mm256_cmpeq_epi8(v, vDot));
       acc = _mm256_sub_epi8(acc, m);
     }
     const __m256i s = _mm256_sad_epu8(acc, vZero);
@@ -825,19 +827,21 @@ inline size_t countInsertionsAvx2(const char* p, size_t n) noexcept {
     _mm256_store_si256((__m256i*)q, s);
     total += (size_t)(q[0] + q[1] + q[2] + q[3]);
   }
-  for (; i < n; ++i) total += (size_t)a3mInsertion(p[i]);
+  for (; i < n; ++i) total += (size_t)(a3mInsertion(p[i]) || p[i] == '.');
   return total;
 }
 
 __attribute__((target("avx2")))
 inline bool hasNonGapAvx2(const char* p, size_t n) noexcept {
   const __m256i vGap = _mm256_set1_epi8('-');
+  const __m256i vDot = _mm256_set1_epi8('.');
   size_t i = 0;
   for (; i + 32 <= n; i += 32) {
     const __m256i v = _mm256_loadu_si256((const __m256i*)(p + i));
-    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vGap)) != -1) return true;
+    const __m256i skip = _mm256_or_si256(_mm256_cmpeq_epi8(v, vGap), _mm256_cmpeq_epi8(v, vDot));
+    if (_mm256_movemask_epi8(skip) != -1) return true;
   }
-  for (; i < n; ++i) if (p[i] != '-') return true;
+  for (; i < n; ++i) if (p[i] != '-' && p[i] != '.') return true;
   return false;
 }
 
@@ -955,6 +959,7 @@ inline void encodeA3mRowAvx2(const char* p, size_t n, int8_t* dst, int width,
   for (; i < n; ++i) {
     const unsigned char c = (unsigned char)p[i];
     if (a3mInsertion((char)c)) { ++count; continue; }
+    if (c == '.') continue;
     if (count) { dels.emplace_back(col, count); count = 0; }
     const int8_t code = lut[c];
     if (code < 0) {
@@ -970,29 +975,32 @@ inline void encodeA3mRowAvx2(const char* p, size_t n, int8_t* dst, int width,
 inline size_t countInsertionsNeon(const char* p, size_t n) noexcept {
   const uint8x16_t vA = vdupq_n_u8((uint8_t)'a');
   const uint8x16_t v26 = vdupq_n_u8(26);
+  const uint8x16_t vDot = vdupq_n_u8((uint8_t)'.');
   size_t i = 0, total = 0;
   while (i + 16 <= n) {
     uint8x16_t acc = vdupq_n_u8(0);
     const size_t lim = std::min(n - (n - i) % 16, i + 255 * 16);
     for (; i < lim; i += 16) {
       const uint8x16_t v = vld1q_u8((const uint8_t*)(p + i));
-      const uint8x16_t m = vcltq_u8(vsubq_u8(v, vA), v26);
+      const uint8x16_t m = vorrq_u8(vcltq_u8(vsubq_u8(v, vA), v26), vceqq_u8(v, vDot));
       acc = vsubq_u8(acc, m);
     }
     total += (size_t)vaddlvq_u8(acc);
   }
-  for (; i < n; ++i) total += (size_t)a3mInsertion(p[i]);
+  for (; i < n; ++i) total += (size_t)(a3mInsertion(p[i]) || p[i] == '.');
   return total;
 }
 
 inline bool hasNonGapNeon(const char* p, size_t n) noexcept {
   const uint8x16_t vGap = vdupq_n_u8((uint8_t)'-');
+  const uint8x16_t vDot = vdupq_n_u8((uint8_t)'.');
   size_t i = 0;
   for (; i + 16 <= n; i += 16) {
     const uint8x16_t v = vld1q_u8((const uint8_t*)(p + i));
-    if (vmaxvq_u8(vmvnq_u8(vceqq_u8(v, vGap))) != 0) return true;
+    const uint8x16_t skip = vorrq_u8(vceqq_u8(v, vGap), vceqq_u8(v, vDot));
+    if (vmaxvq_u8(vmvnq_u8(skip)) != 0) return true;
   }
-  for (; i < n; ++i) if (p[i] != '-') return true;
+  for (; i < n; ++i) if (p[i] != '-' && p[i] != '.') return true;
   return false;
 }
 
@@ -1088,6 +1096,7 @@ inline void encodeA3mRowNeon(const char* p, size_t n, int8_t* dst, int width,
   for (; i < n; ++i) {
     const unsigned char c = (unsigned char)p[i];
     if (a3mInsertion((char)c)) { ++count; continue; }
+    if (c == '.') continue;
     if (count) { dels.emplace_back(col, count); count = 0; }
     const int8_t code = lut[c];
     if (code < 0) {
@@ -1111,13 +1120,13 @@ inline size_t alignedWidth(std::string_view row, bool useAvx2 = false) {
   (void)useAvx2;
 #endif
   size_t w = row.size();
-  for (char c : row) if (a3mInsertion(c)) --w;
+  for (char c : row) if (a3mInsertion(c) || c == '.') --w;
   return w;
 }
 inline bool eqUpperNoGaps(std::string_view raw, std::string_view target) {
   size_t j = 0;
   for (unsigned char c : raw) {
-    if (c == '-') continue;
+    if (c == '-' || c == '.') continue;
     if (j >= target.size() || (char)std::toupper(c) != target[j]) return false;
     ++j;
   }
@@ -1141,7 +1150,7 @@ inline bool hasNonGap(std::string_view row, bool useAvx2 = false) {
 #else
   (void)useAvx2;
 #endif
-  for (char c : row) if (c != '-') return true;
+  for (char c : row) if (c != '-' && c != '.') return true;
   return false;
 }
 inline std::vector<std::string> a3mRows(const std::string& a3m, const Chain* chain = nullptr) {
@@ -1158,7 +1167,10 @@ inline std::string queryOf(const std::string& row) {
   for (char c : row) if (!a3mInsertion(c) && c != '-' && c != '.') out += c;
   return upper(out);
 }
-inline std::string noGaps(std::string s) { s.erase(std::remove(s.begin(), s.end(), '-'), s.end()); return s; }
+inline std::string noGaps(std::string s) {
+  s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == '-' || c == '.'; }), s.end());
+  return s;
+}
 struct Row { std::vector<int> res; std::map<int, int> dels; };
 inline std::vector<Row> encodeRows(const std::vector<std::string>& rows, const Chain& chain) {
   const auto& lut = protCodeLut();
@@ -1170,6 +1182,7 @@ inline std::vector<Row> encodeRows(const std::vector<std::string>& rows, const C
     int count = 0;
     for (unsigned char c : row) {
       if (a3mInsertion((char)c)) { count += 1; continue; }
+      if (c == '.') continue;
       if (count) { r.dels[(int)r.res.size()] = count; count = 0; }
       int code = lut[c];
       if (code < 0) throw std::runtime_error(std::string("BioEmu2: ") + (char)c + " is not an MSA residue");
@@ -1217,6 +1230,7 @@ struct PackedMsa {
       int count = 0;
       for (unsigned char c : raw) {
         if (a3mInsertion((char)c)) { ++count; continue; }
+        if (c == '.') continue;
         if (count) { dels.emplace_back(col, count); count = 0; }
         const int8_t code = lut[c];
         if (code < 0) {
