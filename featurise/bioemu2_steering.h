@@ -533,8 +533,10 @@ inline Stereo parseStereoTables(const std::string& text) {
     if (line.compare(0, 2, "- ") == 0) { list.push_back(std::strtod(line.c_str() + 2, nullptr)); continue; }
     flush();
     size_t colon = line.rfind(':');
+    if (colon == std::string::npos) { key.clear(); continue; }
     std::string k = line.substr(0, colon);
-    if (!k.empty() && (k[0] == '\'' || k[0] == '"')) k = k.substr(1, k.size() - 2);
+    if (k.size() >= 2 && (k.front() == '\'' || k.front() == '"') && k.back() == k.front())
+      k = k.substr(1, k.size() - 2);
     if (indent == 0) { section = k; table = nullptr; }
     else if (indent == 2) {
       data = k;
@@ -722,14 +724,19 @@ inline Comp component(const std::string& text) {
   c.bonds.reserve(bonds.rows.size());
   for (const auto& r : bonds.rows) {
     auto a = index.find(cell(r, bA1)), b = index.find(cell(r, bA2));
-    if (a == index.end() || b == index.end()) continue;
+    if (a == index.end() || b == index.end() || a->second == b->second) continue;
     const std::string& ord = (bOrder < 0 || bOrder >= (int)r.size()) ? std::string("SING") : r[bOrder];
     const bool arom = bArom >= 0 && bArom < (int)r.size() && r[bArom] == "Y";
     const bool st = bStereo >= 0 && bStereo < (int)r.size() && (r[bStereo] == "E" || r[bStereo] == "Z");
     c.bonds.push_back({a->second, b->second, ord, arom, st});
   }
   c.neighbours.resize(c.names.size());
-  for (auto& b : c.bonds) { c.neighbours[b.a].push_back(b.b); c.neighbours[b.b].push_back(b.a); }
+  for (auto& b : c.bonds) {
+    auto& na = c.neighbours[b.a];
+    if (std::find(na.begin(), na.end(), b.b) == na.end()) na.push_back(b.b);
+    auto& nb = c.neighbours[b.b];
+    if (std::find(nb.begin(), nb.end(), b.a) == nb.end()) nb.push_back(b.a);
+  }
   return c;
 }
 inline std::vector<std::vector<int>> topological(const std::vector<std::vector<int>>& nb) {
@@ -1026,11 +1033,13 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
         for (auto& bond : c.bonds) {
           if (bond.order != "DOUB" || bond.aromatic) continue;
           int a = bond.a, b = bond.b;
-          if (c.element[a] != "C" || c.element[b] != "C" || c.neighbours[a].size() != 3 || c.neighbours[b].size() != 3) continue;
+          if (a == b || c.element[a] != "C" || c.element[b] != "C" ||
+              c.neighbours[a].size() != 3 || c.neighbours[b].size() != 3) continue;
           std::vector<int> ids = {a};
           for (int x : c.neighbours[a]) if (x != b) ids.push_back(x);
           ids.push_back(b);
           for (int x : c.neighbours[b]) if (x != a) ids.push_back(x);
+          if (ids.size() != 6) continue;
           bool all = true;
           for (int i : ids) all = all && map[i] >= 0;
           if (all) out.planar.push_back({map[ids[0]], map[ids[1]], map[ids[2]], map[ids[3]], map[ids[4]], map[ids[5]]});
@@ -1124,23 +1133,42 @@ inline std::string_view joinCanon(std::string_view a, std::string_view mid, std:
 inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, const CcdReader* ccd, double sigmaTolerance = 10.0,
                                      const std::map<std::string, std::string>* userCcd = nullptr) {
   SteeringTables T;
-  Graph g(F, /*populateSets=*/false);
+  if (F.names.size() > (size_t)INT32_MAX) throw std::runtime_error("BioEmu2: atom count exceeds int32");
   const int n = (int)F.names.size(), nPad = F.atomsPadded;
   if (nPad < n) throw std::runtime_error("BioEmu2: padded atom count is too small");
+  if (F.element.size() != (size_t)n || F.atomAsym.size() != (size_t)n ||
+      F.labels.size() != (size_t)n || F.molType.size() != (size_t)n ||
+      F.residueType.size() != (size_t)n || F.tokenIdxAtAtom.size() != (size_t)n ||
+      F.residueIdx.size() != (size_t)n)
+    throw std::runtime_error("BioEmu2: steering feature atom arrays do not match atom count");
+  Graph g(F, /*populateSets=*/false);
   std::vector<int> chain(nPad, 0), pad(nPad, 0);
   std::vector<float> radius(nPad, 0.f);
   const auto& vdw = vdwRadii();
   for (int a = 0; a < n; ++a) {
     chain[a] = F.atomAsym[a];
     pad[a] = 1;
+    if (F.element[a] < 0) throw std::runtime_error("BioEmu2: negative element atomic number in steeringTables");
     int z = std::min(F.element[a], 118);
     radius[a] = (float)(z == 0 ? 0.0 : vdw[z - 1]);
   }
   const auto& asym = F.ints.at("asym_id");
   const auto& entity = F.ints.at("entity_id");
-  int nChains = asym.empty() ? 0 : *std::max_element(asym.begin(), asym.end()) + 1;
+  if (entity.size() != asym.size()) throw std::runtime_error("BioEmu2: entity_id and asym_id lengths differ");
+  int nChains = 0;
+  if (!asym.empty()) {
+    const auto [minIt, maxIt] = std::minmax_element(asym.begin(), asym.end());
+    if (*minIt < 0 || *maxIt >= INT32_MAX)
+      throw std::runtime_error("BioEmu2: asym_id out of valid range in steeringTables");
+    nChains = *maxIt + 1;
+  }
   std::vector<int> sizes(nChains, 0);
-  for (int a = 0; a < nPad; ++a) if (pad[a]) sizes[chain[a]] += 1;
+  for (int a = 0; a < nPad; ++a) {
+    if (!pad[a]) continue;
+    if (chain[a] < 0 || chain[a] >= nChains)
+      throw std::runtime_error("BioEmu2: atomAsym out of range in steeringTables");
+    sizes[chain[a]] += 1;
+  }
   T.floats["atom_vdw_radius"] = std::move(radius);
   std::vector<std::pair<int, int>> pairs;
   pairs.reserve(asym.size());
