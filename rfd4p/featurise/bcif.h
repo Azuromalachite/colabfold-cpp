@@ -38,9 +38,10 @@ using std::vector;
 
 /** A MessagePack value: the types BinaryCIF uses. */
 struct Msg {
-  enum K { Nil, Bool, Int, Float, Str, Bin, Arr, Map } k = Nil;
+  enum K { Nil, Bool, Int, UInt, Float, Str, Bin, Arr, Map } k = Nil;
   bool b = false;
   long long i = 0;
+  uint64_t u = 0;
   double f = 0;
   string s;                                  // Str and Bin
   vector<Msg> a;
@@ -49,7 +50,7 @@ struct Msg {
     for (const auto& [k2, v] : m) if (k2 == key) return &v;
     return nullptr;
   }
-  double num() const { return k == Float ? f : (double)i; }
+  double num() const { return k == Float ? f : (k == UInt ? (double)u : (double)i); }
 };
 
 class Unpacker {
@@ -75,7 +76,7 @@ class Unpacker {
       case 0xcc: v.k = Msg::Int; v.i = (long long)be(1); return v;
       case 0xcd: v.k = Msg::Int; v.i = (long long)be(2); return v;
       case 0xce: v.k = Msg::Int; v.i = (long long)be(4); return v;
-      case 0xcf: v.k = Msg::Int; v.i = (long long)be(8); return v;
+      case 0xcf: v.k = Msg::UInt; v.u = be(8); return v;
       case 0xd0: v.k = Msg::Int; v.i = (int8_t)be(1); return v;
       case 0xd1: v.k = Msg::Int; v.i = (int16_t)be(2); return v;
       case 0xd2: v.k = Msg::Int; v.i = (int32_t)be(4); return v;
@@ -196,7 +197,7 @@ inline const Msg& req(const Msg& m, const char* key, Msg::K expected) {
 }
 inline double reqNum(const Msg& m, const char* key) {
   const Msg* p = m.get(key);
-  if (!p || (p->k != Msg::Int && p->k != Msg::Float))
+  if (!p || (p->k != Msg::Int && p->k != Msg::UInt && p->k != Msg::Float))
     throw std::runtime_error(string("BinaryCIF: missing or invalid numeric field ") + key);
   return p->num();
 }
@@ -218,7 +219,7 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
     auto checkSize = [&](size_t count) {
       // Validate the decoded count without requiring srcSize or allocating from it.
       const Msg* declared = e.get("srcSize");
-      if (declared && ((declared->k != Msg::Int && declared->k != Msg::Float) || declared->num() != (double)count))
+      if (declared && ((declared->k != Msg::Int && declared->k != Msg::UInt && declared->k != Msg::Float) || declared->num() != (double)count))
         throw std::runtime_error("BinaryCIF: inconsistent " + kind + " srcSize");
     };
     if (kind == "ByteArray") {
@@ -268,7 +269,13 @@ inline Column decode(const Msg& data, const Msg& encodings, int depth = 0, size_
       v.num = std::move(out);
     } else if (kind == "Delta") {
       double acc = num("origin");
-      for (double& x : v.num) { acc += x; x = acc; }
+      if (!std::isfinite(acc)) throw std::runtime_error("BinaryCIF: non-finite Delta origin");
+      for (double& x : v.num) {
+        if (!std::isfinite(x)) throw std::runtime_error("BinaryCIF: non-finite Delta step");
+        acc += x;
+        if (!std::isfinite(acc)) throw std::runtime_error("BinaryCIF: Delta accumulation overflow");
+        x = acc;
+      }
     } else if (kind == "IntegerPacking") {
       const bool unsign = req(e, "isUnsigned", Msg::Bool).b;
       const double rawBc = num("byteCount");
@@ -470,7 +477,10 @@ inline cif::Block parseBinaryBlock(const string& bytes) {
       const Msg* maskMsg = column.get("mask");
       Column mask;
       const bool masked = maskMsg && maskMsg->k == Msg::Map;
-      if (masked) mask = decode(req(*maskMsg, "data", Msg::Bin), req(*maskMsg, "encoding", Msg::Arr), 0, &totalStringBytes);
+      if (masked) {
+        mask = decode(req(*maskMsg, "data", Msg::Bin), req(*maskMsg, "encoding", Msg::Arr), 0, &totalStringBytes);
+        if (mask.strings) throw std::runtime_error("BinaryCIF: mask column must be numeric");
+      }
       const string rawCol = req(column, "name", Msg::Str).s;
       const string col = name == "msa_paths_by_chain_id" ? rawCol : cif::dataName(rawCol);
       if (!seenCols.emplace(cif::asciiLower(col)).second)
@@ -522,7 +532,7 @@ inline cif::Block parseStructure(const string& bytes) {
  */
 inline string readStructureFile(const string& path, bool* ok) {
   FILE* f = fopen(path.c_str(), "rb");
-  if (!f) { *ok = false; return string(); }
+  if (!f) { if (ok) *ok = false; return string(); }
   struct FileGuard {
     FILE* f;
     ~FileGuard() { if (f) fclose(f); }
@@ -544,7 +554,7 @@ inline string readStructureFile(const string& path, bool* ok) {
   if (ferror(f)) throw std::runtime_error(path + ": failed reading structure file");
   fclose(f);
   guard.f = nullptr;
-  *ok = true;
+  if (ok) *ok = true;
   if (bytes.size() > 2 && (uint8_t)bytes[0] == 0x1f && (uint8_t)bytes[1] == 0x8b) {
     string().swap(bytes);   // gzip reads the file itself
     int pipefd[2];
