@@ -531,8 +531,8 @@ struct N {
 // ===== p1-input.js: util.c element accessors, inp_ATOM helpers, ExtractOneStructure
 
 static int elNumberInInternalRefTable(const std::string& elname) {
-  for (int i = 0; i < nElDataLen; i += 1) if (kElTable[i].sym == elname) return i;
-  return ERR_ELEM;
+  const int idx = elTableIndexForSym(elname);
+  return idx >= 0 && idx < nElDataLen ? idx : ERR_ELEM;
 }
 static int getPeriodicTableNumber(const std::string& elname) {
   if (elname.size() == 1) {
