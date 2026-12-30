@@ -471,7 +471,7 @@ inline bool selectAltlocsClashAwareMask(const vector<Row>& rows, vector<char>& k
   }
 
   const size_t G = residues.size();
-  struct ValidItem { double x, y, z; uint32_t g; };
+  struct ValidItem { double xyz[3]; uint32_t g; };
   struct CellCoord { int64_t x, y, z; };
   vector<ValidItem> valid;
   vector<CellCoord> validCell;
@@ -490,7 +490,7 @@ inline bool selectAltlocsClashAwareMask(const vector<Row>& rows, vector<char>& k
               refuse("Coordinates out of range for altloc clash grid");
             cell[axis] = (int64_t)q;
           }
-          valid.push_back({c[0], c[1], c[2], (uint32_t)g});
+          valid.push_back({{c[0], c[1], c[2]}, (uint32_t)g});
           validCell.push_back({cell[0], cell[1], cell[2]});
         }
       }
@@ -539,19 +539,19 @@ inline bool selectAltlocsClashAwareMask(const vector<Row>& rows, vector<char>& k
         if (cur == UINT32_MAX) {
           cid = (uint32_t)cells.size();
           slotCell[slot] = cid;
-          cells.push_back({cc.x, cc.y, cc.z, vi.x, vi.x, vi.y, vi.y, vi.z, vi.z, 0u, 1u, vi.g, 1u});
+          cells.push_back({cc.x, cc.y, cc.z, vi.xyz[0], vi.xyz[0], vi.xyz[1], vi.xyz[1], vi.xyz[2], vi.xyz[2], 0u, 1u, vi.g, 1u});
           break;
         }
         CellMeta& cm = cells[cur];
         if (cm.x == cc.x && cm.y == cc.y && cm.z == cc.z) {
           cid = cur;
           ++cm.count;
-          if (vi.x < cm.minX) cm.minX = vi.x;
-          if (vi.x > cm.maxX) cm.maxX = vi.x;
-          if (vi.y < cm.minY) cm.minY = vi.y;
-          if (vi.y > cm.maxY) cm.maxY = vi.y;
-          if (vi.z < cm.minZ) cm.minZ = vi.z;
-          if (vi.z > cm.maxZ) cm.maxZ = vi.z;
+          if (vi.xyz[0] < cm.minX) cm.minX = vi.xyz[0];
+          if (vi.xyz[0] > cm.maxX) cm.maxX = vi.xyz[0];
+          if (vi.xyz[1] < cm.minY) cm.minY = vi.xyz[1];
+          if (vi.xyz[1] > cm.maxY) cm.maxY = vi.xyz[1];
+          if (vi.xyz[2] < cm.minZ) cm.minZ = vi.xyz[2];
+          if (vi.xyz[2] > cm.maxZ) cm.maxZ = vi.xyz[2];
           if (vi.g != cm.firstG) cm.singleG = 0u;
           break;
         }
@@ -592,11 +592,11 @@ inline bool selectAltlocsClashAwareMask(const vector<Row>& rows, vector<char>& k
       for (uint32_t i = s; i < e; ++i) {
         const uint32_t gi = gridItems[i].g;
         uint32_t ri = dsuFind(gi);
-        const double* pi = &gridItems[i].x;
+        const double* pi = gridItems[i].xyz;
         for (uint32_t j = i + 1; j < e; ++j) {
           const uint32_t rj = dsuFind(gridItems[j].g);
           if (ri == rj) continue;
-          if (within5Exact(pi, &gridItems[j].x)) {
+          if (within5Exact(pi, gridItems[j].xyz)) {
             dsuUnion(ri, rj);
             ri = dsuFind(gi);
           }
@@ -655,14 +655,14 @@ inline bool selectAltlocsClashAwareMask(const vector<Row>& rows, vector<char>& k
           const uint32_t gi = gridItems[i].g;
           uint32_t ri = dsuFind(gi);
           if (nbSingle && ri == nbRoot) continue;
-          const double* pi = &gridItems[i].x;
+          const double* pi = gridItems[i].xyz;
           if (nm.minX - pi[0] > 5.0 || pi[0] - nm.maxX > 5.0 ||
               nm.minY - pi[1] > 5.0 || pi[1] - nm.maxY > 5.0 ||
               nm.minZ - pi[2] > 5.0 || pi[2] - nm.maxZ > 5.0) continue;
           for (uint32_t j = nbStart; j < nbEnd; ++j) {
             const uint32_t rj = dsuFind(gridItems[j].g);
             if (ri == rj) continue;
-            if (within5Exact(pi, &gridItems[j].x)) {
+            if (within5Exact(pi, gridItems[j].xyz)) {
               dsuUnion(ri, rj);
               ri = dsuFind(gi);
               if (nbSingle) {
