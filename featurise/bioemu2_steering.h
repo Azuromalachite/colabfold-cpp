@@ -132,6 +132,7 @@ struct Graph {
   std::vector<int> mol;
   std::set<int> ordinaryX;
   std::vector<uint8_t> isOrdinaryX;
+  std::vector<uint8_t> termFlag;                   // bit 0: chain's first residue, bit 1: chain's last residue (when L >= 2)
   std::vector<std::string_view> resLabelView, atomNameView;   // zero-copy views when constructed from a live Features
   std::map<int, std::set<int>> neighbors;          // keyed in insertion order of the JavaScript Map below
   std::vector<int> neighborOrder;                  // ...which is that order
@@ -291,8 +292,35 @@ struct Graph {
     residue.resize(n);
     mol = F.molType;
     isOrdinaryX.assign((size_t)n, 0);
+    termFlag.assign((size_t)n, 0);
     resLabelView.resize((size_t)n);
     atomNameView.resize((size_t)n);
+    // Per-chain dense residue index bounds for polymer chains so explicit head-to-tail
+    // ring-closure bonds (last C -> first N for cyclic proteins, last O3' -> first P for
+    // cyclic DNA/RNA) can be recognized as polymer links rather than generic bounds.
+    auto isPolymer = [](int m) noexcept { return m == PROTEIN || m == DNA || m == RNA; };
+    std::unordered_map<int, std::pair<int, int>> chainSpans;
+    int lastCh = -1;
+    std::pair<int, int>* lastSpan = nullptr;
+    for (auto [lo, hi] : residues) {
+      const int ch = F.atomAsym[lo];
+      if (ch < 0 || !isPolymer(F.molType[lo])) continue;
+      const int r = F.residueIdx[lo];
+      if (lastSpan && lastCh == ch) {
+        if (r < lastSpan->first) lastSpan->first = r;
+        if (r > lastSpan->second) lastSpan->second = r;
+      } else {
+        auto [it, inserted] = chainSpans.emplace(ch, std::pair<int, int>{r, r});
+        lastCh = ch;
+        lastSpan = &it->second;
+        if (!inserted) {
+          if (r < lastSpan->first) lastSpan->first = r;
+          if (r > lastSpan->second) lastSpan->second = r;
+        }
+      }
+    }
+    lastCh = -1;
+    lastSpan = nullptr;
     for (auto [lo, hi] : residues) {
       bool protein = F.molType[lo] == PROTEIN;
       int token = protein ? F.residueType[lo] : -1;
@@ -305,11 +333,25 @@ struct Graph {
       if (name.empty()) name = detail::dAminoToLView(F.labels[lo]);
       if (name.empty()) name = F.labels[lo];
       const std::string_view rLbl = isX ? detail::tokenNameView(token) : name;
-      const std::pair<int, int> resKey{F.atomAsym[lo], F.residueIdx[lo]};
+      const int ch = F.atomAsym[lo], rIdx = F.residueIdx[lo];
+      uint8_t tFlag = 0;
+      if (ch >= 0 && isPolymer(F.molType[lo])) {
+        if (!lastSpan || lastCh != ch) {
+          auto it = chainSpans.find(ch);
+          lastCh = ch;
+          lastSpan = it == chainSpans.end() ? nullptr : &it->second;
+        }
+        if (lastSpan && lastSpan->first < lastSpan->second) {
+          if (rIdx == lastSpan->first) tFlag |= 1u;
+          if (rIdx == lastSpan->second) tFlag |= 2u;
+        }
+      }
+      const std::pair<int, int> resKey{ch, rIdx};
       for (int i = lo; i < hi; ++i) {
         resLabelView[i] = rLbl;
         atomNameView[i] = names[i];
         residue[i] = resKey;
+        termFlag[i] = tFlag;
         if (populateSets) labels[i] = {std::string(rLbl), names[i]};
         if (isX) { isOrdinaryX[i] = 1; if (populateSets) ordinaryX.insert(i); }
       }
@@ -359,12 +401,20 @@ struct Graph {
     return i >= 0 && i < n && j >= 0 && j < n
            && std::binary_search(adjTo.begin() + adjHead[i], adjTo.begin() + adjHead[i + 1], j);
   }
+  bool isCyclicRingPair(int tail, int head) const {
+    const int n = (int)termFlag.size();
+    return tail >= 0 && tail < n && head >= 0 && head < n
+           && residue[tail].first == residue[head].first
+           && (termFlag[tail] & 2u) != 0 && (termFlag[head] & 1u) != 0
+           && hasBond(tail, head);
+  }
   bool isPeptidePair(int i, int j) const {
     const std::string_view ni = atomOf(i), nj = atomOf(j);
     if (sameResidue(i, j) || residue[i].first != residue[j].first || mol[i] != PROTEIN || mol[j] != PROTEIN || ni == nj) return false;
     if (!((ni == "C" && nj == "N") || (ni == "N" && nj == "C"))) return false;
     const int64_t diff = (int64_t)residue[i].second - (int64_t)residue[j].second;
-    return diff == 1 || diff == -1;
+    if (diff == 1 || diff == -1) return true;
+    return ni == "C" ? isCyclicRingPair(i, j) : isCyclicRingPair(j, i);
   }
   bool hasFollowing(int i, int j, std::string& out) const {
     if (!labels.empty() ? !peptideEdges.count({std::min(i, j), std::max(i, j)}) : (!isPeptidePair(i, j) || !hasBond(i, j))) return false;
@@ -385,7 +435,8 @@ struct Graph {
     if (sameResidue(i, j) || mol[i] != mol[j] || (mol[i] != DNA && mol[i] != RNA) || a == b) return false;
     if (!((a == "O3'" && b == "P") || (a == "P" && b == "O3'")) || residue[i].first != residue[j].first) return false;
     const int64_t diff = (int64_t)residue[i].second - (int64_t)residue[j].second;
-    return diff == 1 || diff == -1;
+    if (diff == 1 || diff == -1) return true;
+    return a == "O3'" ? isCyclicRingPair(i, j) : isCyclicRingPair(j, i);
   }
   bool isDisulfide(int i, int j) const {
     return mol[i] == PROTEIN && mol[j] == PROTEIN && resOf(i) == "CYS" && atomOf(i) == "SG" && resOf(j) == "CYS" && atomOf(j) == "SG";
