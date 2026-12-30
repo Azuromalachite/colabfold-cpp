@@ -1558,25 +1558,35 @@ inline void interchainBondPairs(Batch& batch, const std::vector<DeclaredBond>& b
   firstModSpan.reserve(batch.modifiedSpans.size());
   for (size_t idx = 0; idx < batch.modifiedSpans.size(); ++idx) {
     const auto& span = batch.modifiedSpans[idx];
+    if (span.from < 0 || (size_t)span.from >= batch.asymId.size() || (size_t)span.from >= t.residue.size()) continue;
     firstModSpan.try_emplace(packKey(batch.asymId[span.from] - 1, t.residue[span.from]), idx);
   }
   std::unordered_map<uint64_t, int> firstTokByKey;
-  firstTokByKey.reserve((size_t)std::max(0, t.tokens));
-  for (int i = 0; i < t.tokens; ++i) {
+  const int safeTok = (int)std::min<size_t>((size_t)std::max(0, t.tokens),
+                                            std::min(t.asym.size(), t.residue.size()));
+  firstTokByKey.reserve((size_t)safeTok);
+  for (int i = 0; i < safeTok; ++i) {
     if (t.asym[i] >= 0) firstTokByKey.try_emplace(packKey(t.asym[i], t.residue[i]), i);
   }
   // the dense slot an end names, or -1: its chain and residue pick the token, its name the slot
   auto slotOfEnd = [&](const BondEnd& e) {
     if (!e.hasAtom || e.atom.empty() || dense <= 0) return -1;
+    const size_t uDense = (size_t)dense;
+    const size_t maskSize = batch.refMask.size();
     // The model stores just four characters. A1234 and A123 collide in that
     // field. Use the original names for both layouts of a modified residue.
     auto mit = firstModSpan.find(packKey(e.asym, e.residue));
     if (mit != firstModSpan.end()) {
       const auto& span = batch.modifiedSpans[mit->second];
       const int count = span.oneToken ? dense : span.count;
+      if (span.from < 0 || count <= 0 || (size_t)span.from > maskSize / uDense) return -1;
+      const size_t base = (size_t)span.from * uDense;
       for (int k = 0; k < count && (size_t)k < span.atoms.size(); ++k) {
-        const int slot = span.from * dense + (span.oneToken ? k : k * dense);
-        if (batch.refMask[slot] && span.atoms[k].name == e.atom) return slot;
+        const size_t uk = (size_t)k;
+        if (!span.oneToken && uk > (maskSize - base) / uDense) break;
+        const size_t slot = base + (span.oneToken ? uk : uk * uDense);
+        if (slot >= maskSize || slot > (size_t)INT_MAX) break;
+        if (batch.refMask[slot] && span.atoms[k].name == e.atom) return (int)slot;
       }
       return -1;
     }
@@ -1584,22 +1594,26 @@ inline void interchainBondPairs(Batch& batch, const std::vector<DeclaredBond>& b
     if (tit == firstTokByKey.end()) return -1;
     uint32_t wantPacked = 0;
     const bool hasPacked = packEndAtom4(e.atom, wantPacked);
-    for (int i = tit->second; i < t.tokens; ++i) {
+    for (int i = tit->second; i < safeTok; ++i) {
       if (t.asym[i] != e.asym || t.residue[i] != e.residue) continue;
-      if (!t.ligandAtom[i].empty()) {
-        if (t.ligandAtom[i] == e.atom && batch.refMask[i * dense]) return i * dense;
+      if ((size_t)i > maskSize / uDense) break;
+      const size_t base = (size_t)i * uDense;
+      if ((size_t)i < t.ligandAtom.size() && !t.ligandAtom[i].empty()) {
+        if (t.ligandAtom[i] == e.atom && base < maskSize && base <= (size_t)INT_MAX && batch.refMask[base])
+          return (int)base;
         continue;
       }
       if (!hasPacked) continue;
       for (int s = 0; s < dense; ++s) {
-        const int slot = i * dense + s;
-        if (batch.refMask[slot] && packSlot4(slot) == wantPacked) return slot;
+        const size_t slot = base + (size_t)s;
+        if (slot >= maskSize || slot > (size_t)INT_MAX) break;
+        if (batch.refMask[slot] && packSlot4((int)slot) == wantPacked) return (int)slot;
       }
     }
     return -1;
   };
   auto label = [&](const BondEnd& e) {
-    const std::string chain = (size_t)e.asym < out.chainIds.size() && !out.chainIds[e.asym].empty()
+    const std::string chain = e.asym >= 0 && (size_t)e.asym < out.chainIds.size() && !out.chainIds[e.asym].empty()
         ? out.chainIds[e.asym] : "#" + std::to_string((long long)e.asym + 1);
     return chain + "/" + std::to_string(e.residue) + "/" + (e.hasAtom ? e.atom : "?");
   };
