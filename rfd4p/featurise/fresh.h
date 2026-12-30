@@ -483,8 +483,9 @@ inline bool selectAltlocsClashAwareMask(const vector<Row>& rows, vector<char>& k
         const double* c = rows[i].xyz;
         if (std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2])) {
           int64_t cell[3];
+          constexpr double kGridCell = 5.0625;  // > 5.0 + 0.5*ulp(5.0) so fl(b-a) <= 5.0 stays within +/-1 cell
           for (int axis = 0; axis < 3; ++axis) {
-            const double q = std::floor(c[axis] / 5.0);
+            const double q = std::floor(c[axis] / kGridCell);
             // Keep +/-1 neighbour lookups inside signed int64 range.
             if (!std::isfinite(q) || q < (double)(INT64_MIN / 2) || q > (double)(INT64_MAX / 2))
               refuse("Coordinates out of range for altloc clash grid");
