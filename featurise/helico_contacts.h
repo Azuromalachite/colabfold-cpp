@@ -27,7 +27,9 @@
 #include <limits>
 #include <optional>
 #include <fstream>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -344,6 +346,7 @@ inline std::string shellQuote(const std::string& s) {
 }
 inline std::string mfoldBinary(const std::string& given) {
   if (!given.empty()) return given;
+#ifndef _WIN32
   char self[4096];
   ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
   if (n > 0) {
@@ -352,6 +355,7 @@ inline std::string mfoldBinary(const std::string& given) {
     for (const std::string& c : {dir + "/cf-mfold", dir + "/../../cf-mfold"})
       if (access(c.c_str(), X_OK) == 0) return c;
   }
+#endif
   return "cf-mfold";      // (the PATH)
 }
 inline std::string predictedContacts(const Batch& b, const std::string& binaryArg, const std::string& weights,
@@ -370,6 +374,10 @@ inline std::string predictedContacts(const Batch& b, const std::string& binaryAr
       throw std::runtime_error("--mfold-ensemble=" + ensembleArg + ": want a count of realisations");
     ensemble = (int)v;
   }
+#ifdef _WIN32
+  (void)binaryArg; (void)weights; (void)ensemble; (void)seed; (void)said;
+  throw std::runtime_error("--contacts=mfold is not supported on Windows");
+#else
   char dirT[] = "/tmp/cf-mfold-XXXXXX";
   if (!mkdtemp(dirT)) throw std::runtime_error("--contacts=mfold: cannot make a temporary directory");
   const std::string dir = dirT, binary = mfoldBinary(binaryArg);
@@ -390,6 +398,7 @@ inline std::string predictedContacts(const Batch& b, const std::string& binaryAr
                              " and name them with --mfold-weights=<dir> if they are not beside it)");
   said = "contacts: predicted by cf-mfold (" + std::to_string(ensemble) + " realisations, seed " + std::to_string(seed) + ")";
   return text.str();
+#endif
 }
 
 }  // namespace lf
