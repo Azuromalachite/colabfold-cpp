@@ -908,9 +908,9 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
 
   std::string propagateFrom = args.option("propagate-from");
   double propagationSteps = 1.0;
-  if (!args.option("propagation-steps").empty()) {
+  if (args.given("propagation-steps")) {             // (as above: --propagation-steps= asked for a number)
     const std::string raw = args.option("propagation-steps");
-    propagationSteps = lf::jsNumberOf(raw);
+    propagationSteps = lf::jsFlagNumberOf(raw);
     if (!std::isfinite(propagationSteps) || propagationSteps < 1 || propagationSteps > INT32_MAX || propagationSteps != std::floor(propagationSteps))
       throw std::runtime_error("BioEmu2 --propagation-steps=" + raw + ": want a whole number >= 1");
   }

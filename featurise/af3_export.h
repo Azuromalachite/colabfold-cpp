@@ -676,8 +676,8 @@ inline int templateSlots(const Args& args) {
     throw std::runtime_error("--template-slots expects a positive integer value (use --template-slots=<n>)");
   const int FOLD_SLOTS = 4;
   const std::string raw = args.option("template-slots");
-  if (raw.empty()) return FOLD_SLOTS;
-  const double asked = jsNumberOf(raw);
+  if (!args.given("template-slots")) return FOLD_SLOTS;   // (--template-slots= asked for a number, and said none)
+  const double asked = jsFlagNumberOf(raw);
   if (!std::isfinite(asked) || asked < 1 || asked > INT32_MAX || asked != std::floor(asked))
     throw std::runtime_error("--template-slots=" + raw + ": want a whole number >= 1");
   return std::max(FOLD_SLOTS, (int)asked);
