@@ -1524,6 +1524,7 @@ inline std::vector<int> rankMolAtoms(const View& view) {
       const int nbrIdx = nbr.nbrIdx;
       const int nbrSym = nbr.nbrSymClass();
       if (isRingAtom && atoms[nbrIdx].ctag != CHI_UNSPECIFIED) {
+        ensureBonds(nbrIdx);
         const int deg = atoms[nbrIdx].degree;
         bool tooMany = false;
         if (deg <= 8) {

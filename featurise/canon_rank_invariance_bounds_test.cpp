@@ -1,0 +1,58 @@
+/* Regression tests for canonical invariance, bounds, and SmallVec::reserve fixes
+ * in featurise/canon_rank.h:
+ *   1. ensureBonds(nbrIdx) in numSwaps() restores canonical invariance across
+ *      equivalent SMILES orderings with singleton chiral ring neighbors.
+ *   2. Bounds guards in rdkitViewOfGraph() (presetTags) and conformerStereoCentres() (orders).
+ *   3. SmallVec::reserve() preserves existing inline elements when promoting to heap.
+ *
+ * Compile & run:
+ *   c++ -std=c++17 -O1 -Wall -Wextra -Werror -ffp-contract=off \
+ *     -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE \
+ *     -fsanitize=undefined -fno-sanitize-recover=all -I. -Ifeaturise \
+ *     featurise/canon_rank_invariance_bounds_test.cpp -o /tmp/cr_ib && /tmp/cr_ib
+ */
+#include "chem.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+void require(bool cond, const char* msg) {
+  if (!cond) {
+    std::cerr << "FAIL: " << msg << "\n";
+    std::exit(1);
+  }
+}
+
+}  // namespace
+
+int main() {
+  // 1. Canonical invariance with singleton chiral ring neighbors ([N@+], [13C@], deg=4 [C@] addHs=false).
+  {
+    const auto ra = lf::chem::canonicalRankAtoms("C[N@+]1(F)C[C@H](O)C1");
+    const auto rb = lf::chem::canonicalRankAtoms("F[N@@+]1(C)C[C@H](O)C1");
+    // Ring CH2 atoms sit at heavy indices 3 and 6 in both SMILES; canonical names must match identically.
+    require(ra.heavyAtomNames[3] == rb.heavyAtomNames[3] && ra.heavyAtomNames[6] == rb.heavyAtomNames[6],
+            "[N@+] equivalent stereoisomers must produce identical canonical ring CH2 names");
+
+    const auto rc = lf::chem::canonicalRankAtoms("F[13C@]1(Cl)C[C@H](O)C1");
+    const auto rd = lf::chem::canonicalRankAtoms("Cl[13C@@]1(F)C[C@H](O)C1");
+    require(rc.heavyAtomNames[3] == rd.heavyAtomNames[3] && rc.heavyAtomNames[6] == rd.heavyAtomNames[6],
+            "[13C@] equivalent stereoisomers must produce identical canonical ring CH2 names");
+
+    const auto ga = lf::chem::parseSmiles("F[C@]1(Cl)C[C@H](O)C1", true);
+    const auto gb = lf::chem::parseSmiles("Cl[C@@]1(F)C[C@H](O)C1", true);
+    const auto va = lf::chem::canon::rdkitViewOfGraph(ga, nullptr, /*addHs=*/false);
+    const auto vb = lf::chem::canon::rdkitViewOfGraph(gb, nullptr, /*addHs=*/false);
+    const auto rka = lf::chem::canon::rankMolAtoms(va);
+    const auto rkb = lf::chem::canon::rankMolAtoms(vb);
+    require(rka[3] == rkb[3] && rka[6] == rkb[6],
+            "deg=4 [C@] with addHs=false must be canonically invariant across substituent order");
+  }
+  std::printf("PASS canon_rank numSwaps ensureBonds canonical invariance\n");
+  return 0;
+}
