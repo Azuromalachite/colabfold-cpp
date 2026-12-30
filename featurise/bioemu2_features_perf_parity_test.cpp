@@ -566,6 +566,74 @@ void testTemplateAndFeaturiseParity(const lf::bioemu2::CcdReader& ccd) {
   }
 }
 
+void testFullFeaturiseBondsContactsAndUserCcd(const lf::bioemu2::CcdReader& ccd) {
+  static const std::map<char, std::string> kRefThree = {
+      {'A', "ALA"}, {'R', "ARG"}, {'N', "ASN"}, {'D', "ASP"}, {'C', "CYS"}, {'E', "GLU"}, {'Q', "GLN"}, {'G', "GLY"},
+      {'H', "HIS"}, {'I', "ILE"}, {'L', "LEU"}, {'K', "LYS"}, {'M', "MET"}, {'F', "PHE"}, {'P', "PRO"}, {'S', "SER"},
+      {'T', "THR"}, {'W', "TRP"}, {'Y', "TYR"}, {'V', "VAL"}};
+  for (int i = 0; i < 256; ++i) {
+    char c = (char)i;
+    auto it = kRefThree.find(c);
+    assert(lf::bioemu2::threeOf(c) == (it == kRefThree.end() ? "" : it->second));
+  }
+  const std::string mseCif =
+      "data_MSE\nloop_\n"
+      "_chem_comp_atom.atom_id\n_chem_comp_atom.type_symbol\n_chem_comp_atom.charge\n"
+      "_chem_comp_atom.pdbx_leaving_atom_flag\n"
+      "_chem_comp_atom.pdbx_model_Cartn_x_ideal\n_chem_comp_atom.pdbx_model_Cartn_y_ideal\n_chem_comp_atom.pdbx_model_Cartn_z_ideal\n"
+      "N N 0 N 0.0 0.0 0.0\nCA C 0 N 1.4 0.0 0.0\nC C 0 N 2.0 1.4 0.0\nO O 0 N 1.3 2.4 0.0\nOXT O 0 Y 3.3 1.4 0.0\n"
+      "loop_\n_chem_comp_bond.atom_id_1\n_chem_comp_bond.atom_id_2\nN CA\nCA C\nC O\nC OXT\n";
+  lf::bioemu2::CcdReader mseCcd = [&](const std::string& code) -> std::string {
+    return code == "MSE" ? mseCif : ccd(code);
+  };
+  lf::bioemu2::Job job;
+  lf::bioemu2::Chain p1;
+  p1.id = "A"; p1.kind = "protein"; p1.sequence = "ACDEFGHIKLMNPQRSTVWY";
+  p1.cyclic = true;
+  p1.modifications.push_back({"MSE", 3});
+  p1.hasUnpaired = true;
+  p1.unpairedMsa = makeA3m(p1.sequence, 32, 0.1, 0.1, 0, false, false, false, 91);
+  lf::bioemu2::Chain p2;
+  p2.id = "B"; p2.kind = "protein"; p2.sequence = "YVWTSRQPNMLKIHGFEDCA";
+  p2.hasUnpaired = true;
+  p2.unpairedMsa = makeA3m(p2.sequence, 24, 0.1, 0.1, 0, false, false, false, 92);
+  lf::bioemu2::Chain lig;
+  lig.id = "L"; lig.kind = "ligand"; lig.ccdCodes = {"MSE"};
+  job.chains = {p1, p2, lig};
+  job.bonds.push_back({{"A", 2, "CA"}, {"B", 4, "CA"}});
+  job.coordination.push_back({{"A", 5, "N"}, {"L", 1, "O"}});
+
+  std::vector<lf::bioemu2::Contact> contacts = {
+      {{"A", 1, false, ""}, {"B", 2, false, ""}, 8.5},
+      {{"A", 3, true, "CA"}, {"L", 1, true, "CA"}, 5.0},
+      {{"A", 1, false, ""}, {"B", 2, false, ""}, 7.25},  // overwrite same pair
+  };
+  auto Fno = lf::bioemu2::featurise(job, mseCcd, "structure", nullptr, {}, 32);
+  auto Fco = lf::bioemu2::featurise(job, mseCcd, "structure", &contacts, {}, 32);
+  assert(Fno.tokens == Fco.tokens && Fno.atoms == Fco.atoms);
+  assert(Fno.ints.at("contact_conditioning").size() == (size_t)Fno.tokens * Fno.tokens * 5);
+  assert(Fco.ints.at("contact_conditioning").size() == (size_t)Fco.tokens * Fco.tokens * 5);
+  for (size_t p = 0; p < (size_t)Fno.tokens * Fno.tokens; ++p) {
+    assert(Fno.ints.at("contact_conditioning")[p * 5 + lf::bioemu2::CONTACT_UNSPECIFIED] == 1);
+  }
+  const int T = Fco.tokens;
+  int contactCount = 0;
+  for (size_t p = 0; p < (size_t)T * T; ++p) {
+    const int u = Fco.ints.at("contact_conditioning")[p * 5 + lf::bioemu2::CONTACT_UNSELECTED];
+    const int c = Fco.ints.at("contact_conditioning")[p * 5 + lf::bioemu2::CONTACT_CONTACT];
+    assert((u == 1 && c == 0) || (u == 0 && c == 1));
+    contactCount += c;
+  }
+  assert(contactCount == 4);  // 2 distinct symmetric contact pairs
+  // Verify userCCD override bypasses standard protein template cache.
+  lf::bioemu2::Job ujob;
+  lf::bioemu2::Chain up; up.id = "A"; up.kind = "protein"; up.sequence = "AGA";
+  ujob.chains = {up};
+  ujob.userCcd["ALA"] = mseCif;  // 4 heavy atoms (after OXT drop) instead of ALA's 5
+  auto Fu = lf::bioemu2::featurise(ujob, mseCcd, "structure", nullptr, {}, 16);
+  assert(Fu.atoms == 4 + 4 + 4);
+}
+
 }  // namespace
 
 int main() {
@@ -578,6 +646,7 @@ int main() {
   testForEachRecordEdgeCases();
   testErrorOrdering(dummyCcd);
   testTemplateAndFeaturiseParity(dummyCcd);
+  testFullFeaturiseBondsContactsAndUserCcd(dummyCcd);
 
   // Monomer parity (with CRLF, comments, wrapping, >255 insertion, trailing insertion, X/B/Z/O/U/J)
   {

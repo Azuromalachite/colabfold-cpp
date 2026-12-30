@@ -11,12 +11,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -82,13 +84,18 @@ inline int protCode(char c) {
 }
 inline int rnaCode(char c) { switch (c) { case 'A': return 23; case 'G': return 24; case 'C': return 25; case 'U': return 26; case 'N': return 27; } return -1; }
 inline int dnaCode(char c) { switch (c) { case 'A': return 28; case 'G': return 29; case 'C': return 30; case 'T': return 31; case 'N': return 32; } return -1; }
+inline const char* threeOfCstr(char c) {
+  switch (c) {
+    case 'A': return "ALA"; case 'R': return "ARG"; case 'N': return "ASN"; case 'D': return "ASP";
+    case 'C': return "CYS"; case 'E': return "GLU"; case 'Q': return "GLN"; case 'G': return "GLY";
+    case 'H': return "HIS"; case 'I': return "ILE"; case 'L': return "LEU"; case 'K': return "LYS";
+    case 'M': return "MET"; case 'F': return "PHE"; case 'P': return "PRO"; case 'S': return "SER";
+    case 'T': return "THR"; case 'W': return "TRP"; case 'Y': return "TYR"; case 'V': return "VAL";
+    default: return "";
+  }
+}
 inline std::string threeOf(char c) {
-  static const std::map<char, std::string> t = {
-      {'A', "ALA"}, {'R', "ARG"}, {'N', "ASN"}, {'D', "ASP"}, {'C', "CYS"}, {'E', "GLU"}, {'Q', "GLN"}, {'G', "GLY"},
-      {'H', "HIS"}, {'I', "ILE"}, {'L', "LEU"}, {'K', "LYS"}, {'M', "MET"}, {'F', "PHE"}, {'P', "PRO"}, {'S', "SER"},
-      {'T', "THR"}, {'W', "TRP"}, {'Y', "TYR"}, {'V', "VAL"}};
-  auto it = t.find(c);
-  return it == t.end() ? "" : it->second;
+  return std::string(threeOfCstr(c));
 }
 inline std::string unknownCcd(const std::string& kind) { return kind == "protein" ? "UNK" : kind == "dna" ? "DN" : "N"; }
 
@@ -286,24 +293,25 @@ inline std::vector<Residue> polymerResidues(const CcdReader& ccd, const std::str
                                             const std::map<std::string, std::string>* userCcd = nullptr) {
   bool hasMods = !modifications.empty();
   std::map<int, std::string> mods;
-  for (auto& m : modifications) mods[m.position] = m.code;
+  if (hasMods) for (auto& m : modifications) mods[m.position] = m.code;
+  const bool hasUserCcd = userCcd != nullptr && !userCcd->empty();
   char unknownLetter = kind == "protein" ? 'X' : 'N';
   std::unordered_map<std::string, Template> localCache;
   auto& cache = stdCache ? *stdCache : localCache;
   const auto& standard = standardComponentTexts();
+  std::string keyBuf;
   auto cachedStandard = [&](const std::string& ccdCode, const std::vector<std::string>& drop, char tag) -> Template {
-    const std::string upperCode = upper(ccdCode);
-    const bool userOverride = userCcd && userCcd->count(upperCode) != 0;
+    const bool userOverride = hasUserCcd && userCcd->count(upper(ccdCode)) != 0;
     if (!userOverride) {
-      std::string key;
-      key.reserve(ccdCode.size() + 2);
-      key.push_back(tag);
-      key.push_back('\x1f');
-      key += ccdCode;
-      auto it = cache.find(key);
+      keyBuf.clear();
+      keyBuf.reserve(ccdCode.size() + 2);
+      keyBuf.push_back(tag);
+      keyBuf.push_back('\x1f');
+      keyBuf += ccdCode;
+      auto it = cache.find(keyBuf);
       if (it != cache.end()) return it->second;
       Template t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode, userCcd), ccdCode), drop);
-      if (standard.count(ccdCode)) cache.emplace(std::move(key), t);
+      if (standard.count(ccdCode)) cache.emplace(keyBuf, t);
       return t;
     }
     return dropAtoms(ccdTemplate(componentText(ccd, ccdCode, userCcd), ccdCode), drop);
@@ -313,30 +321,36 @@ inline std::vector<Residue> polymerResidues(const CcdReader& ccd, const std::str
   static const std::vector<std::string> kDropBoth = {"OXT", "OP3"};
   std::vector<Residue> out;
   out.reserve(sequence.size());
+  const std::string unkCcd = unknownCcd(kind);
+  const bool isProt = kind == "protein";
+  const bool isRna = kind == "rna";
   for (size_t at = 0; at < sequence.size(); ++at) {
     int position = (int)at + 1;
     char letter = sequence[at];
-    auto mod = mods.find(position);
-    std::string code = mod == mods.end() ? "" : mod->second;
-    bool haveCode = mod != mods.end();
-    if (!haveCode && letter == unknownLetter) { code = unknownCcd(kind); haveCode = true; }
-    if (haveCode && code != unknownCcd(kind)) {
+    std::string code;
+    bool haveCode = false;
+    if (hasMods) {
+      auto mod = mods.find(position);
+      if (mod != mods.end()) { code = mod->second; haveCode = true; }
+    }
+    if (!haveCode && letter == unknownLetter) { code = unkCcd; haveCode = true; }
+    if (haveCode && code != unkCcd) {
       out.push_back({cachedStandard(code, kDropBoth, 'B'), UNK_PROT, true, "", code});
       continue;
     }
-    if (kind == "protein") {
-      std::string three = threeOf(letter);
-      std::string ccdCode = haveCode || three.empty() ? "ALA" : three;
+    if (isProt) {
+      const char* three = threeOfCstr(letter);
+      std::string ccdCode = haveCode || three[0] == '\0' ? "ALA" : three;
       Template t = cachedStandard(ccdCode, kDropOxt, 'O');
       int p = protCode(letter);
       int restype = !haveCode ? (p < 0 ? UNK_PROT : p) : UNK_PROT;
       out.push_back({std::move(t), restype, false, "CA", restype == UNK_PROT ? "UNK" : ccdCode});
     } else {
-      std::string ccdCode = kind == "rna" ? std::string(1, letter) : "D" + std::string(1, letter);
-      if (haveCode) ccdCode = unknownCcd(kind);
+      std::string ccdCode = isRna ? std::string(1, letter) : "D" + std::string(1, letter);
+      if (haveCode) ccdCode = unkCcd;
       Template t = cachedStandard(ccdCode, kDropOp3, 'P');
       bool unknown = haveCode || letter == 'N';
-      int restype = kind == "rna" ? rnaCode(unknown ? 'N' : letter) : dnaCode(unknown ? 'N' : letter);
+      int restype = isRna ? rnaCode(unknown ? 'N' : letter) : dnaCode(unknown ? 'N' : letter);
       if (restype < 0) throw std::runtime_error(std::string("BioEmu2: ") + letter + " is not a " + upper(kind) + " residue");
       std::string label = unknown ? (hasMods ? ccdCode : "UNK") : ccdCode;
       out.push_back({std::move(t), restype, false, "C1'", label});
@@ -394,9 +408,6 @@ inline std::string chainLetterAt(int index) {
 inline void crosslinkChains(const Json* crosslinks, Job& job) {
   if (Json::absent(crosslinks)) return;
   if (!crosslinks->isArray()) throw std::runtime_error("BioEmu2: crosslinks must be a list");
-  static const std::map<char, std::string> three = {{'A', "ALA"}, {'R', "ARG"}, {'N', "ASN"}, {'D', "ASP"},
-    {'C', "CYS"}, {'Q', "GLN"}, {'E', "GLU"}, {'G', "GLY"}, {'H', "HIS"}, {'I', "ILE"}, {'L', "LEU"}, {'K', "LYS"},
-    {'M', "MET"}, {'F', "PHE"}, {'P', "PRO"}, {'S', "SER"}, {'T', "THR"}, {'W', "TRP"}, {'Y', "TYR"}, {'V', "VAL"}};
   // jobFromJson names dropped pairs by polymer-first chain label, even for nonconsecutive input IDs.
   std::map<std::string, int> asymOfId;
   for (bool ligands : {false, true}) for (const auto& c : job.chains)
@@ -455,8 +466,8 @@ inline void crosslinkChains(const Json* crosslinks, Job& job) {
         std::string restype;
         for (auto& m : chain->modifications) if (m.position == residue) { restype = m.code; break; }
         if (restype.empty()) {
-          auto it = three.find(chain->sequence[residue - 1]);
-          restype = it == three.end() ? "UNK" : it->second;
+          const char* t3 = threeOfCstr(chain->sequence[residue - 1]);
+          restype = t3[0] == '\0' ? "UNK" : t3;
         }
         std::string atom;
         if ((k == 0 ? xl->end1 : xl->end2) == "nhs") {
@@ -634,7 +645,7 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
       } else {
         throw std::runtime_error("BioEmu2: a " + kind + " entry is not an input it takes");
       }
-      job.chains.push_back(c);
+      job.chains.push_back(std::move(c));
     }
   }
   // cyclicChains (job.h's rule): polymer chains by id
@@ -1239,12 +1250,34 @@ inline float deletionTransform(int d) {
   return (float)((double)half * (double)(float)jsmath::atan((double)(float)((double)del / 3)));
 }
 struct ChainInfo { Chain chain; std::string kind; std::string payload; std::vector<std::string> codes; std::vector<Residue> residues; int from, to; };
-}  // namespace detail
+struct ChainView {
+  const Chain* chain = nullptr;
+  std::string_view kind;
+  std::string_view payload;
+  const std::vector<std::string>* codes = nullptr;
+  std::vector<int> restypes;
+  int from = 0, to = 0;
+};
+inline std::vector<ChainView> viewsFromChainInfo(const std::vector<ChainInfo>& info) {
+  std::vector<ChainView> views;
+  views.reserve(info.size());
+  for (const auto& c : info) {
+    ChainView v;
+    v.chain = &c.chain;
+    v.kind = c.kind;
+    v.payload = c.payload;
+    v.codes = &c.codes;
+    v.restypes.reserve(c.residues.size());
+    for (const auto& r : c.residues) v.restypes.push_back(r.restype);
+    v.from = c.from;
+    v.to = c.to;
+    views.push_back(std::move(v));
+  }
+  return views;
+}
 
-// (maxSeqs: the rows kept, MAX_SEQS unless --max-msa overrides it - shared/bioemu2/featurise.js msaFeatures)
-inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info, int T, int maxSeqs = MAX_SEQS) {
+inline void msaFeaturesImpl(Features& F, const std::vector<ChainView>& info, int T, int maxSeqs = MAX_SEQS) {
   if (maxSeqs < 1) throw std::runtime_error("maxSeqs must be >= 1");
-  using namespace detail;
 #if LF_BIOEMU2_AVX2
   const bool useAvx2 = lf::detail::hasAvx2();
 #else
@@ -1310,7 +1343,7 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     std::vector<RowSlab> pairedRows((size_t)nChains), unpaired((size_t)nChains);
     int depth = maxSeqs - 1;
     for (int i : protein) {
-      const auto& chain = info[i].chain;
+      const auto& chain = *info[i].chain;
       const std::string seqUp = upper(seqs[i]);
       if (chain.hasPaired && !chain.pairedMsa.empty()) {
         size_t inputRow = 0;
@@ -1340,7 +1373,7 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
       depth = std::min(depth, (int)pairedRows[i].size());
     }
     for (int i : protein) {
-      const auto& chain = info[i].chain;
+      const auto& chain = *info[i].chain;
       const auto& u = unpaired[i];
       const std::string seqUp = upper(seqs[i]);
       const int start = !u.empty() && eqUpperNoGaps(u.at(0), seqUp) ? 1 : 0;
@@ -1380,7 +1413,7 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     }
   } else {
     for (int i : protein) {
-      const auto& chain = info[i].chain;
+      const auto& chain = *info[i].chain;
       // Only heteromers consume paired hits, but supplied alignments still need valid widths.
       if (chain.hasPaired && !chain.pairedMsa.empty()) {
         size_t inputRow = 0;
@@ -1431,10 +1464,10 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     }
   }
   for (int c = 0; c < nChains; ++c) {
-    const size_t expected = info[c].residues.size();
+    const size_t expected = info[c].restypes.size();
     if (hasMsa[c]) {
       if ((size_t)msas[c].width != expected)
-        throw std::runtime_error("BioEmu2: MSA row 0 of chain " + info[c].chain.id +
+        throw std::runtime_error("BioEmu2: MSA row 0 of chain " + info[c].chain->id +
                                  " has length " + std::to_string(msas[c].width) +
                                  ", expected " + std::to_string(expected));
       continue;
@@ -1443,7 +1476,7 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
     pm.width = (int)expected;
     pm.rows = 1;
     pm.res.reserve(expected);
-    for (auto& res : info[c].residues) pm.res.push_back((int8_t)res.restype);
+    for (int rt : info[c].restypes) pm.res.push_back((int8_t)rt);
     pm.delOff = {0, 0};
     hasMsa[c] = 1;
   }
@@ -1577,52 +1610,103 @@ inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info,
   F.msaRows = S;
 }
 
-inline void contactFeatures(Features& F, const std::vector<Contact>& contacts, const std::vector<detail::ChainInfo>& info,
-                            const std::vector<int>& centre, int T) {
+inline void contactFeaturesImpl(Features& F, const std::vector<Contact>& contacts, const std::vector<ChainView>& info,
+                                const std::vector<int>& centre, int T) {
   std::vector<int> resAtToken(T, 0), local(T, 0);
   for (size_t a = 0; a < F.tokenIdxAtAtom.size(); ++a) resAtToken[F.tokenIdxAtAtom[a]] = F.residueIdx[a];
-  std::vector<std::string> names(T);
-  for (int t = 0; t < T; ++t) names[t] = F.names[centre[t]];
-  std::map<std::string, const detail::ChainInfo*> chainOf;
-  for (auto& c : info) {
-    chainOf[c.chain.id] = &c;
-    for (int t = c.from; t < c.to; ++t) local[t] = resAtToken[t] - resAtToken[c.from];
+  std::unordered_map<std::string_view, size_t> chainIdxOf;
+  chainIdxOf.reserve(info.size() + 1);
+  std::vector<uint8_t> chainMono(info.size(), 1);
+  for (size_t ci = 0; ci < info.size(); ++ci) {
+    const auto& c = info[ci];
+    chainIdxOf[c.chain->id] = ci;
+    const int r0 = c.from < c.to ? resAtToken[c.from] : 0;
+    int prev = INT32_MIN;
+    bool mono = true;
+    for (int t = c.from; t < c.to; ++t) {
+      const int v = resAtToken[t] - r0;
+      local[t] = v;
+      if (v < prev) mono = false;
+      prev = v;
+    }
+    chainMono[ci] = mono ? 1 : 0;
   }
   auto describe = [](const ContactToken& t) {
     return "[\"" + t.chain + "\"," + std::to_string(t.residue) + "," + (t.hasAtom ? "\"" + t.atom + "\"" : "null") + "]";
   };
-  auto resolve = [&](const ContactToken& token) {
-    auto it = chainOf.find(token.chain);
-    if (it == chainOf.end()) throw std::runtime_error("contact token " + describe(token) + ": no chain " + token.chain);
-    const auto& c = *it->second;
+  auto resolve = [&](const ContactToken& token) -> int {
+    auto it = chainIdxOf.find(token.chain);
+    if (it == chainIdxOf.end()) throw std::runtime_error("contact token " + describe(token) + ": no chain " + token.chain);
+    const size_t ci = it->second;
+    const auto& c = info[ci];
     if (c.kind == "ccd" || c.kind == "smiles") {
       if (!token.hasAtom) throw std::runtime_error("contact token " + describe(token) + " addresses a ligand and must name an atom");
       if (token.residue != 1) throw std::runtime_error("contact token " + describe(token) + ": a ligand has one residue");
     } else {
       if (c.kind == "branched" && !token.hasAtom)
         throw std::runtime_error("contact token " + describe(token) + " addresses a branched entity and must name an atom");
-      int length = c.kind == "branched" ? (int)c.codes.size() : (int)c.payload.size();
+      int length = c.kind == "branched" ? (int)c.codes->size() : (int)c.payload.size();
       if (token.residue > length)
         throw std::runtime_error("contact token " + describe(token) + ": res_id exceeds the chain length " + std::to_string(length));
     }
-    std::vector<int> sel;
-    for (int t = c.from; t < c.to; ++t) if (local[t] == token.residue - 1) sel.push_back(t);
-    if (token.hasAtom) { std::vector<int> k; for (int t : sel) if (names[t] == token.atom) k.push_back(t); sel = k; }
-    else if (sel.size() > 1) { std::vector<int> k; for (int t : sel) if (names[t] == "CA" || names[t] == "C1'") k.push_back(t); sel = k; }
-    if (sel.size() != 1) throw std::runtime_error("contact token " + describe(token) + " does not match exactly one token");
-    return sel[0];
+    const int target = token.residue - 1;
+    auto selectRange = [&](int lo, int hi) -> int {
+      if (token.hasAtom) {
+        int found = -1, count = 0;
+        for (int t = lo; t < hi; ++t) {
+          if (local[t] == target && F.names[centre[t]] == token.atom) { found = t; ++count; }
+        }
+        if (count != 1) throw std::runtime_error("contact token " + describe(token) + " does not match exactly one token");
+        return found;
+      }
+      int total = 0, first = -1, caCount = 0, caFound = -1;
+      for (int t = lo; t < hi; ++t) {
+        if (local[t] != target) continue;
+        if (total == 0) first = t;
+        ++total;
+        const std::string& nm = F.names[centre[t]];
+        if (nm == "CA" || nm == "C1'") { caFound = t; ++caCount; }
+      }
+      if (total == 1) return first;
+      if (total > 1 && caCount == 1) return caFound;
+      throw std::runtime_error("contact token " + describe(token) + " does not match exactly one token");
+    };
+    if (chainMono[ci]) {
+      auto beg = local.begin() + c.from;
+      auto end = local.begin() + c.to;
+      auto lb = std::lower_bound(beg, end, target);
+      auto ub = std::upper_bound(lb, end, target);
+      return selectRange((int)(lb - local.begin()), (int)(ub - local.begin()));
+    }
+    return selectRange(c.from, c.to);
   };
-  std::vector<int> cls((size_t)T * T, CONTACT_UNSELECTED);
-  std::vector<float> threshold((size_t)T * T, 0.f);
+  const size_t TT = (size_t)T * (size_t)T;
+  std::vector<int> out(TT * 5, 0);
+  for (size_t p = 0; p < TT; ++p) out[p * 5 + CONTACT_UNSELECTED] = 1;
+  std::vector<float> threshold(TT, 0.f);
   for (auto& contact : contacts) {
-    int i = resolve(contact.a), j = resolve(contact.b);
-    cls[(size_t)i * T + j] = cls[(size_t)j * T + i] = CONTACT_CONTACT;
-    threshold[(size_t)i * T + j] = threshold[(size_t)j * T + i] = (float)contact.distance;
+    const int i = resolve(contact.a), j = resolve(contact.b);
+    const size_t pij = (size_t)i * (size_t)T + (size_t)j;
+    const size_t pji = (size_t)j * (size_t)T + (size_t)i;
+    out[pij * 5 + CONTACT_UNSELECTED] = 0;
+    out[pij * 5 + CONTACT_CONTACT] = 1;
+    out[pji * 5 + CONTACT_UNSELECTED] = 0;
+    out[pji * 5 + CONTACT_CONTACT] = 1;
+    threshold[pij] = threshold[pji] = (float)contact.distance;
   }
-  std::vector<int> out((size_t)T * T * 5, 0);
-  for (size_t p = 0; p < (size_t)T * T; ++p) out[p * 5 + cls[p]] = 1;
-  F.ints["contact_conditioning"] = out;
-  F.floats["contact_threshold"] = threshold;
+  F.ints["contact_conditioning"] = std::move(out);
+  F.floats["contact_threshold"] = std::move(threshold);
+}
+}  // namespace detail
+
+// (maxSeqs: the rows kept, MAX_SEQS unless --max-msa overrides it - shared/bioemu2/featurise.js msaFeatures)
+inline void msaFeatures(Features& F, const std::vector<detail::ChainInfo>& info, int T, int maxSeqs = MAX_SEQS) {
+  detail::msaFeaturesImpl(F, detail::viewsFromChainInfo(info), T, maxSeqs);
+}
+
+inline void contactFeatures(Features& F, const std::vector<Contact>& contacts, const std::vector<detail::ChainInfo>& info,
+                            const std::vector<int>& centre, int T) {
+  detail::contactFeaturesImpl(F, contacts, detail::viewsFromChainInfo(info), centre, T);
 }
 
 // parseContacts
@@ -1674,138 +1758,378 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
   using namespace detail;
   int method = methodOf(mode);
   Features F;
-  std::set<std::string> bonded;
+  std::unordered_set<std::string_view> bonded;
+  bonded.reserve(job.bonds.size() * 2 + 1);
   for (auto& [a, b] : job.bonds) { bonded.insert(a.chain); bonded.insert(b.chain); }
-  struct EntityGroup { std::string kind, payload; std::vector<std::string> codes; std::vector<Modification> mods; std::vector<Chain> chains; };
+  struct EntityGroup {
+    std::string kind, payload;
+    std::vector<std::string> codes;
+    std::vector<Modification> mods;
+    std::vector<const Chain*> chains;
+  };
   std::vector<EntityGroup> entities;
-  std::map<std::string, int> index;
-  for (auto& chain : job.chains) {
+  entities.reserve(job.chains.size());
+  std::unordered_map<std::string, int> index;
+  index.reserve(job.chains.size() + 1);
+  for (const auto& chain : job.chains) {
     std::vector<std::pair<std::string, int>> mods;
-    for (auto& m : chain.modifications) mods.push_back({m.code, m.position});
-    std::sort(mods.begin(), mods.end());
+    if (!chain.modifications.empty()) {
+      mods.reserve(chain.modifications.size());
+      for (auto& m : chain.modifications) mods.push_back({m.code, m.position});
+      std::sort(mods.begin(), mods.end());
+    }
     EntityGroup g;
     std::string key;
     if (chain.kind == "protein" || chain.kind == "rna" || chain.kind == "dna") {
       g.kind = chain.kind; g.payload = chain.sequence;
+      g.mods.reserve(mods.size());
       for (auto& [c, p] : mods) g.mods.push_back({c, p});
-      key = chain.kind + "\x1f" + chain.sequence;
-      for (auto& [c, p] : mods) key += "\x1f" + c + "@" + std::to_string(p);
+      key.reserve(chain.kind.size() + 1 + chain.sequence.size() + mods.size() * 12);
+      key += chain.kind; key.push_back('\x1f'); key += chain.sequence;
+      for (auto& [c, p] : mods) { key.push_back('\x1f'); key += c; key.push_back('@'); key += std::to_string(p); }
     } else if (chain.hasSmiles) {
       g.kind = "smiles"; g.payload = chain.smiles; key = "smiles\x1f" + chain.smiles;
     } else if (chain.ccdCodes.size() == 1 && !bonded.count(chain.id)) {
       g.kind = "ccd"; g.payload = chain.ccdCodes[0]; key = "ccd\x1f" + chain.ccdCodes[0];
     } else {
       g.kind = "branched"; g.codes = chain.ccdCodes; key = "branched";
-      for (auto& c : chain.ccdCodes) key += "\x1f" + c;
+      for (auto& c : chain.ccdCodes) { key.push_back('\x1f'); key += c; }
     }
-    auto it = index.find(key);
-    if (it == index.end()) { index[key] = (int)entities.size(); entities.push_back(g); it = index.find(key); }
-    entities[it->second].chains.push_back(chain);
+    auto [it, inserted] = index.emplace(std::move(key), (int)entities.size());
+    if (inserted) entities.push_back(std::move(g));
+    entities[it->second].chains.push_back(&chain);
   }
-  std::vector<double> coords, charge;
-  std::vector<int> restypeOfAtom;
-  std::vector<int> tokAsym, tokEntity, tokSym, tokCentre;
-  std::vector<ChainInfo> info;
-  int nAtoms = 0, nTokens = 0, nRes = 0, chainCount = 0;
-  std::unordered_map<std::string, Template> polymerCache;
+
+  // Pass 1: resolve templates by pointer (zero Template/Chain deep copies) and validate centre atoms in exact order.
+  struct CachedTpl {
+    Template t;
+    int centreCa = -1;
+    int centreC1p = -1;
+    void indexCentres() {
+      for (int i = 0; i < (int)t.names.size(); ++i) {
+        if (centreCa < 0 && t.names[i] == "CA") centreCa = i;
+        if (centreC1p < 0 && t.names[i] == "C1'") centreC1p = i;
+      }
+    }
+  };
+  struct ResRef {
+    const Template* t = nullptr;
+    int restype = 0;
+    int centreIdx = -1;
+    bool perAtom = false;
+    std::string label;
+  };
+  struct ResolvedChain {
+    const Chain* chain = nullptr;
+    size_t entityId = 0, symId = 0;
+    int mol = 0;
+    std::vector<ResRef> residues;
+  };
+
+  std::unordered_map<std::string, CachedTpl> polymerCache;
+  polymerCache.reserve(48);
+  std::deque<CachedTpl> ownedTemplates;
+  const auto& standard = standardComponentTexts();
+  const bool hasUserCcd = !job.userCcd.empty();
+  static const std::vector<std::string> kDropOxt = {"OXT"};
+  static const std::vector<std::string> kDropOp3 = {"OP3"};
+  static const std::vector<std::string> kDropBoth = {"OXT", "OP3"};
+  std::string keyBuf;
+  auto resolvePolymerTpl = [&](const std::string& ccdCode, const std::vector<std::string>& drop, char tag) -> const CachedTpl* {
+    const bool userOverride = hasUserCcd && job.userCcd.count(upper(ccdCode)) != 0;
+    if (!userOverride) {
+      keyBuf.clear();
+      keyBuf.reserve(ccdCode.size() + 2);
+      keyBuf.push_back(tag);
+      keyBuf.push_back('\x1f');
+      keyBuf += ccdCode;
+      auto it = polymerCache.find(keyBuf);
+      if (it != polymerCache.end()) return &it->second;
+      CachedTpl ct;
+      ct.t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode, &job.userCcd), ccdCode), drop);
+      ct.indexCentres();
+      if (standard.count(ccdCode)) {
+        auto [ins, ok] = polymerCache.emplace(keyBuf, std::move(ct));
+        return &ins->second;
+      }
+      ownedTemplates.push_back(std::move(ct));
+      return &ownedTemplates.back();
+    }
+    CachedTpl ct;
+    ct.t = dropAtoms(ccdTemplate(componentText(ccd, ccdCode, &job.userCcd), ccdCode), drop);
+    ct.indexCentres();
+    ownedTemplates.push_back(std::move(ct));
+    return &ownedTemplates.back();
+  };
+
+  std::vector<ResolvedChain> resolvedChains;
+  resolvedChains.reserve(job.chains.size());
+  size_t totalAtoms = 0, totalTokens = 0, totalBonds = 0;
+  int chainCount = 0;
+  std::array<const CachedTpl*, 256> protQuick{};
   for (size_t entityId = 0; entityId < entities.size(); ++entityId) {
-    auto& g = entities[entityId];
+    const auto& g = entities[entityId];
+    // Pre-resolve mods map once per polymer entity.
+    const bool isPoly = (g.kind == "protein" || g.kind == "rna" || g.kind == "dna");
+    const bool isProt = (g.kind == "protein");
+    const bool isRna = (g.kind == "rna");
+    const bool hasMods = !g.mods.empty();
+    std::map<int, std::string> modsMap;
+    if (isPoly && hasMods) for (const auto& m : g.mods) modsMap[m.position] = m.code;
+    const std::string unkCcd = isPoly ? unknownCcd(g.kind) : std::string();
+    const char unknownLetter = isProt ? 'X' : 'N';
+    // For branched entities, compute atomsByRes once per entity.
+    std::map<int, std::vector<std::string>> branchedAtomsByRes;
+    if (g.kind == "branched") {
+      std::unordered_set<std::string_view> entityIds;
+      entityIds.reserve(g.chains.size() + 1);
+      for (const Chain* cp : g.chains) entityIds.insert(cp->id);
+      for (const auto& [a, b] : job.bonds)
+        for (const AtomRef* end : {&a, &b})
+          if (entityIds.count(end->chain)) branchedAtomsByRes[end->residue - 1].push_back(end->atom);
+    }
     for (size_t symId = 0; symId < g.chains.size(); ++symId) {
-      const Chain& chain = g.chains[symId];
+      const Chain& chain = *g.chains[symId];
       chainCount += 1;
-      std::vector<Residue> residues;
-      int mol;
-      if (g.kind == "protein" || g.kind == "rna" || g.kind == "dna") {
-        residues = polymerResidues(ccd, g.kind, g.payload, g.mods, &polymerCache, &job.userCcd);
-        mol = g.kind == "protein" ? MOL_PROTEIN : g.kind == "dna" ? MOL_DNA : MOL_RNA;
+      ResolvedChain rc;
+      rc.chain = &chain;
+      rc.entityId = entityId;
+      rc.symId = symId;
+      if (isPoly) {
+        rc.mol = isProt ? MOL_PROTEIN : (g.kind == "dna" ? MOL_DNA : MOL_RNA);
+        rc.residues.reserve(g.payload.size());
+        for (size_t at = 0; at < g.payload.size(); ++at) {
+          const int position = (int)at + 1;
+          const char letter = g.payload[at];
+          std::string code;
+          bool haveCode = false;
+          if (hasMods) {
+            auto mod = modsMap.find(position);
+            if (mod != modsMap.end()) { code = mod->second; haveCode = true; }
+          }
+          if (!haveCode && letter == unknownLetter) { code = unkCcd; haveCode = true; }
+          if (haveCode && code != unkCcd) {
+            const CachedTpl* ct = resolvePolymerTpl(code, kDropBoth, 'B');
+            rc.residues.push_back({&ct->t, UNK_PROT, -1, true, std::move(code)});
+            totalAtoms += ct->t.names.size();
+            totalTokens += ct->t.names.size();
+            totalBonds += ct->t.bonds.size();
+            continue;
+          }
+          if (isProt) {
+            const CachedTpl* ct = nullptr;
+            const char* three = threeOfCstr(letter);
+            const char* ccdPtr = (haveCode || three[0] == '\0') ? "ALA" : three;
+            if (!hasUserCcd && !haveCode) {
+              const unsigned char uc = (unsigned char)letter;
+              ct = protQuick[uc];
+              if (!ct) {
+                ct = resolvePolymerTpl(ccdPtr, kDropOxt, 'O');
+                protQuick[uc] = ct;
+              }
+            } else {
+              ct = resolvePolymerTpl(ccdPtr, kDropOxt, 'O');
+            }
+            const int p = protCode(letter);
+            const int restype = !haveCode ? (p < 0 ? UNK_PROT : p) : UNK_PROT;
+            const std::string label = restype == UNK_PROT ? std::string("UNK") : std::string(ccdPtr);
+            if (ct->centreCa < 0) throw std::runtime_error("BioEmu2: " + label + " has no CA");
+            rc.residues.push_back({&ct->t, restype, ct->centreCa, false, label});
+            totalAtoms += ct->t.names.size();
+            totalTokens += 1;
+          } else {
+            std::string ccdCode = isRna ? std::string(1, letter) : ("D" + std::string(1, letter));
+            if (haveCode) ccdCode = unkCcd;
+            const CachedTpl* ct = resolvePolymerTpl(ccdCode, kDropOp3, 'P');
+            const bool unknown = haveCode || letter == 'N';
+            const int restype = isRna ? rnaCode(unknown ? 'N' : letter) : dnaCode(unknown ? 'N' : letter);
+            if (restype < 0) throw std::runtime_error(std::string("BioEmu2: ") + letter + " is not a " + upper(g.kind) + " residue");
+            std::string label = unknown ? (hasMods ? ccdCode : std::string("UNK")) : ccdCode;
+            if (ct->centreC1p < 0) throw std::runtime_error("BioEmu2: " + label + " has no C1'");
+            rc.residues.push_back({&ct->t, restype, ct->centreC1p, false, std::move(label)});
+            totalAtoms += ct->t.names.size();
+            totalTokens += 1;
+          }
+        }
       } else if (g.kind == "ccd") {
-        residues = {{ccdTemplate(componentText(ccd, g.payload, &job.userCcd), g.payload), UNK_PROT, true, "", g.payload}};
-        mol = MOL_LIGAND;
+        CachedTpl ct;
+        ct.t = ccdTemplate(componentText(ccd, g.payload, &job.userCcd), g.payload);
+        ownedTemplates.push_back(std::move(ct));
+        const Template* tp = &ownedTemplates.back().t;
+        rc.residues.push_back({tp, UNK_PROT, -1, true, g.payload});
+        rc.mol = MOL_LIGAND;
         F.ligandCcd[chainCount - 1] = g.payload;
+        totalAtoms += tp->names.size();
+        totalTokens += tp->names.size();
+        totalBonds += tp->bonds.size();
       } else if (g.kind == "smiles") {
         auto it = smiles.find(chain.id);
         if (it == smiles.end()) throw std::runtime_error("BioEmu2: SMILES chain " + chain.id + " needs a template");
-        residues = {{it->second, UNK_PROT, true, "", "UNK"}};
-        mol = MOL_LIGAND;
+        const Template* tp = &it->second;
+        rc.residues.push_back({tp, UNK_PROT, -1, true, "UNK"});
+        rc.mol = MOL_LIGAND;
+        totalAtoms += tp->names.size();
+        totalTokens += tp->names.size();
+        totalBonds += tp->bonds.size();
       } else {
-        std::set<std::string> entityIds;
-        for (auto& c : g.chains) entityIds.insert(c.id);
-        std::map<int, std::vector<std::string>> atomsByRes;
-        for (auto& [a, b] : job.bonds)
-          for (const AtomRef* end : {&a, &b})
-            if (entityIds.count(end->chain)) atomsByRes[end->residue - 1].push_back(end->atom);
+        rc.residues.reserve(g.codes.size());
         for (size_t i = 0; i < g.codes.size(); ++i) {
           std::string text = componentText(ccd, g.codes[i], &job.userCcd);
-          bool remove = atomsByRes.count((int)i) ? isLeavingAtomDonor(text, atomsByRes[(int)i]) : false;
-          residues.push_back({ccdTemplate(text, g.codes[i], remove), UNK_PROT, true, "", g.codes[i]});
+          auto bit = branchedAtomsByRes.find((int)i);
+          bool remove = bit != branchedAtomsByRes.end() ? isLeavingAtomDonor(text, bit->second) : false;
+          CachedTpl ct;
+          ct.t = ccdTemplate(text, g.codes[i], remove);
+          ownedTemplates.push_back(std::move(ct));
+          const Template* tp = &ownedTemplates.back().t;
+          rc.residues.push_back({tp, UNK_PROT, -1, true, g.codes[i]});
+          totalAtoms += tp->names.size();
+          totalTokens += tp->names.size();
+          totalBonds += tp->bonds.size();
         }
-        mol = MOL_LIGAND;
+        rc.mol = MOL_LIGAND;
       }
-      int chainTokenStart = nTokens;
-      for (size_t rLocal = 0; rLocal < residues.size(); ++rLocal) {
-        const Residue& res = residues[rLocal];
-        const Template& t = res.t;
-        int n = (int)t.names.size();
-        for (int i = 0; i < n; ++i) {
-          F.labels.push_back(res.label);
-          for (int a = 0; a < 3; ++a) coords.push_back(t.coords[i * 3 + a]);
-          F.element.push_back(t.element[i]);
-          charge.push_back(t.charge[i]);
-          F.names.push_back(t.names[i]);
-          F.residueIdx.push_back(nRes);
-          F.molType.push_back(mol);
-          F.residueType.push_back(res.restype);
-          F.tokenIdxAtAtom.push_back(res.perAtom ? nTokens + i : nTokens);
-          F.atomKeys.push_back({chain.id, (int)rLocal + 1, t.names[i]});
-        }
-        if (res.perAtom) for (auto& [a, b] : t.bonds) F.bondIndex.push_back({a + nAtoms, b + nAtoms});
-        if (res.perAtom) {
-          for (int i = 0; i < n; ++i) tokCentre.push_back(nAtoms + i);
-          nTokens += n;
-        } else {
-          auto it = std::find(t.names.begin(), t.names.end(), res.centre);
-          if (it == t.names.end()) throw std::runtime_error("BioEmu2: " + res.label + " has no " + res.centre);
-          tokCentre.push_back(nAtoms + (int)(it - t.names.begin()));
-          nTokens += 1;
-        }
-        nAtoms += n;
-        nRes += 1;
-      }
-      for (int i = 0; i < nTokens - chainTokenStart; ++i) {
-        tokAsym.push_back(chainCount - 1);
-        tokEntity.push_back((int)entityId);
-        tokSym.push_back((int)symId);
-      }
-      info.push_back({chain, g.kind, g.payload, g.codes, residues, chainTokenStart, nTokens});
+      resolvedChains.push_back(std::move(rc));
     }
   }
-  for (size_t a = 0; a < F.tokenIdxAtAtom.size(); ++a) F.atomAsym.push_back(tokAsym[F.tokenIdxAtAtom[a]]);
-  // declared covalent bonds
+
+  // Pass 2: single-allocation population of F and padded atom arrays.
+  const int nAtoms = (int)totalAtoms;
+  const int nTokens = (int)totalTokens;
+  const int nPad = (nAtoms + WINDOW - 1) / WINDOW * WINDOW;
+  F.labels.reserve(totalAtoms);
+  F.element.reserve(totalAtoms);
+  F.names.reserve(totalAtoms);
+  F.residueIdx.reserve(totalAtoms);
+  F.molType.reserve(totalAtoms);
+  F.residueType.reserve(totalAtoms);
+  F.tokenIdxAtAtom.reserve(totalAtoms);
+  F.atomKeys.reserve(totalAtoms);
+  F.atomAsym.reserve(totalAtoms);
+  F.bondIndex.reserve(totalBonds + job.bonds.size() + job.chains.size());
+  std::vector<float> templateCoords((size_t)nPad * 3, 0.f);
+  std::vector<float> chargeOut((size_t)nPad, 0.f);
+  std::vector<int> nameEncoding((size_t)nPad * 4, 0);
+  std::vector<int> tokAsym, tokEntity, tokSym, tokCentre;
+  tokAsym.reserve(totalTokens);
+  tokEntity.reserve(totalTokens);
+  tokSym.reserve(totalTokens);
+  tokCentre.reserve(totalTokens);
+  std::vector<ChainView> views;
+  views.reserve(resolvedChains.size());
+
+  // Per-chain residue->atom offset table for O(1) declared-bond lookup (zero O(N_atoms) hash table).
+  struct ChainAtomSpan {
+    std::string_view id;
+    std::vector<int> resAtomOff;
+  };
+  std::vector<ChainAtomSpan> chainSpans;
+  chainSpans.reserve(resolvedChains.size());
+  int curAtom = 0, curToken = 0, curRes = 0;
+  for (size_t ci = 0; ci < resolvedChains.size(); ++ci) {
+    const auto& rc = resolvedChains[ci];
+    const auto& g = entities[rc.entityId];
+    const Chain& chain = *rc.chain;
+    const int asymId = (int)ci;
+    const int chainTokenStart = curToken;
+    ChainAtomSpan span;
+    span.id = chain.id;
+    span.resAtomOff.reserve(rc.residues.size() + 1);
+    ChainView view;
+    view.chain = &chain;
+    view.kind = g.kind;
+    view.payload = g.payload;
+    view.codes = &g.codes;
+    view.restypes.reserve(rc.residues.size());
+    for (size_t rLocal = 0; rLocal < rc.residues.size(); ++rLocal) {
+      const ResRef& res = rc.residues[rLocal];
+      const Template& t = *res.t;
+      const int n = (int)t.names.size();
+      span.resAtomOff.push_back(curAtom);
+      view.restypes.push_back(res.restype);
+      if (n > 0) {
+        const float* srcCoords = t.coords.data();
+        float* dstCoords = templateCoords.data() + (size_t)curAtom * 3;
+        std::memcpy(dstCoords, srcCoords, (size_t)n * 3 * sizeof(float));
+      }
+      float* dstCharge = chargeOut.data() + curAtom;
+      int* dstNameEnc = nameEncoding.data() + (size_t)curAtom * 4;
+      for (int i = 0; i < n; ++i) {
+        F.labels.push_back(res.label);
+        F.element.push_back(t.element[i]);
+        dstCharge[i] = (float)t.charge[i];
+        const std::string& nm = t.names[i];
+        F.names.push_back(nm);
+        for (int k = 0; k < 4; ++k)
+          dstNameEnc[i * 4 + k] = k < (int)nm.size() ? (int)(unsigned char)nm[k] - 32 : 0;
+        F.residueIdx.push_back(curRes);
+        F.molType.push_back(rc.mol);
+        F.residueType.push_back(res.restype);
+        F.tokenIdxAtAtom.push_back(res.perAtom ? curToken + i : curToken);
+        F.atomKeys.emplace_back(chain.id, (int)rLocal + 1, nm);
+        F.atomAsym.push_back(asymId);
+      }
+      if (res.perAtom) {
+        for (const auto& [a, b] : t.bonds) F.bondIndex.push_back({a + curAtom, b + curAtom});
+        for (int i = 0; i < n; ++i) tokCentre.push_back(curAtom + i);
+        curToken += n;
+      } else {
+        tokCentre.push_back(curAtom + res.centreIdx);
+        curToken += 1;
+      }
+      curAtom += n;
+      curRes += 1;
+    }
+    span.resAtomOff.push_back(curAtom);
+    chainSpans.push_back(std::move(span));
+    const int chainToks = curToken - chainTokenStart;
+    tokAsym.insert(tokAsym.end(), (size_t)chainToks, asymId);
+    tokEntity.insert(tokEntity.end(), (size_t)chainToks, (int)rc.entityId);
+    tokSym.insert(tokSym.end(), (size_t)chainToks, (int)rc.symId);
+    view.from = chainTokenStart;
+    view.to = curToken;
+    views.push_back(std::move(view));
+  }
+
+  // Declared covalent bonds: exact last-wins atom resolution in O(B * atoms_per_residue) with zero O(N_atoms) map.
   const auto rings = ringBonds(job);
   if (!job.bonds.empty() || !job.coordination.empty() || !rings.empty()) {
-    std::unordered_map<std::string, int> keyIndex;
-    keyIndex.reserve(F.atomKeys.size() + 1);
-    for (size_t i = 0; i < F.atomKeys.size(); ++i) {
-      auto& [c, r, n] = F.atomKeys[i];
-      keyIndex[c + "\x1f" + std::to_string(r) + "\x1f" + n] = (int)i;
-    }
+    std::unordered_map<std::string_view, std::vector<size_t>> spansByChain;
+    spansByChain.reserve(chainSpans.size() + 1);
+    for (size_t ci = 0; ci < chainSpans.size(); ++ci) spansByChain[chainSpans[ci].id].push_back(ci);
+    auto findAtom = [&](const AtomRef& e) -> int {
+      if (e.residue < 1) return -1;
+      auto it = spansByChain.find(e.chain);
+      if (it == spansByChain.end()) return -1;
+      const auto& cis = it->second;
+      for (size_t idx = cis.size(); idx-- > 0;) {
+        const auto& sp = chainSpans[cis[idx]];
+        if ((size_t)e.residue < sp.resAtomOff.size()) {
+          const int beg = sp.resAtomOff[e.residue - 1];
+          const int end = sp.resAtomOff[e.residue];
+          for (int a = end - 1; a >= beg; --a) {
+            if (F.names[a] == e.atom) return a;
+          }
+        }
+      }
+      return -1;
+    };
     // (a coordination bond is resolved as a covalent one is, and refused in the same words, then left out of the features;
     // a cyclic chain's ring bond is one more covalent one, ringBonds)
     for (const auto* list : {&job.bonds, &job.coordination, &rings})
       for (auto& [a, b] : *list) {
-        auto ia = keyIndex.find(a.chain + "\x1f" + std::to_string(a.residue) + "\x1f" + a.atom);
-        auto ib = keyIndex.find(b.chain + "\x1f" + std::to_string(b.residue) + "\x1f" + b.atom);
+        const int ia = findAtom(a);
+        const int ib = findAtom(b);
         if (list == &rings)
           for (auto* end : {&a, &b})
-            if (keyIndex.count(end->chain + "\x1f" + std::to_string(end->residue) + "\x1f" + end->atom) == 0)
+            if (findAtom(*end) < 0)
               throw std::runtime_error("BioEmu2: cyclic chain " + end->chain + ": residue " + std::to_string(end->residue) +
                                        " has no " + end->atom + " atom to close its ring on");
-        if (ia == keyIndex.end() || ib == keyIndex.end())
+        if (ia < 0 || ib < 0)
           throw std::runtime_error("BioEmu2: the declared bond " + declaredBondText(a, b) + " names an atom that is not there");
-        if (list != &job.coordination) F.bondIndex.push_back({ia->second, ib->second});
+        if (list != &job.coordination) F.bondIndex.push_back({ia, ib});
       }
   }
-  int T = nTokens;
+  const int T = nTokens;
   F.tokens = T;
   F.atoms = nAtoms;
   std::vector<float> tokenBonds((size_t)T * T, 0.f);
@@ -1817,43 +2141,39 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
   for (int t = 0; t < T; ++t) { resType[t] = F.residueType[tokCentre[t]]; resIndex[t] = F.residueIdx[tokCentre[t]]; }
   F.ints["res_type"] = std::move(resType);
   F.ints["residue_index"] = std::move(resIndex);
-  F.ints["asym_id"] = tokAsym;
-  F.ints["entity_id"] = tokEntity;
-  F.ints["sym_id"] = tokSym;
-  F.ints["token_center_atom_index"] = tokCentre;
+  F.ints["asym_id"] = std::move(tokAsym);
+  F.ints["entity_id"] = std::move(tokEntity);
+  F.ints["sym_id"] = std::move(tokSym);
   F.ints["token_pad_mask"] = std::vector<int>(T, 1);
   F.floats["token_bonds"] = std::move(tokenBonds);
   F.ints["method_feature"] = std::vector<int>(T, method);
   F.ints["pocket_feature"] = std::vector<int>(T, 0);
-  std::vector<int> cc((size_t)T * T * 5, 0);
-  for (size_t p = 0; p < (size_t)T * T; ++p) cc[p * 5] = 1;
-  F.ints["contact_conditioning"] = std::move(cc);
-  F.floats["contact_threshold"] = std::vector<float>((size_t)T * T, 0.f);
-  msaFeatures(F, info, T, maxMsa);
-  if (contacts) contactFeatures(F, *contacts, info, tokCentre, T);
-  int nPad = (nAtoms + WINDOW - 1) / WINDOW * WINDOW;
+  msaFeaturesImpl(F, views, T, maxMsa);
+  if (contacts) {
+    contactFeaturesImpl(F, *contacts, views, tokCentre, T);
+  } else {
+    std::vector<int> cc((size_t)T * T * 5, 0);
+    for (size_t p = 0; p < (size_t)T * T; ++p) cc[p * 5] = 1;
+    F.ints["contact_conditioning"] = std::move(cc);
+    F.floats["contact_threshold"] = std::vector<float>((size_t)T * T, 0.f);
+  }
+  F.ints["token_center_atom_index"] = std::move(tokCentre);
   F.atomsPadded = nPad;
-  auto padInts = [&](const std::vector<int>& v, int width, int fill) {
-    std::vector<int> out((size_t)nPad * width, fill);
+  auto padInts = [&](const std::vector<int>& v, int fill) {
+    std::vector<int> out((size_t)nPad, fill);
     std::copy(v.begin(), v.end(), out.begin());
     return out;
   };
-  auto padFloats = [&](const std::vector<double>& v, int width) {
-    std::vector<float> out((size_t)nPad * width, 0.f);
-    for (size_t i = 0; i < v.size(); ++i) out[i] = (float)v[i];
-    return out;
-  };
-  std::vector<int> nameEncoding;
-  for (auto& name : F.names)
-    for (int i = 0; i < 4; ++i) nameEncoding.push_back(i < (int)name.size() ? (int)(unsigned char)name[i] - 32 : 0);
-  F.floats["template_coords"] = padFloats(coords, 3);
-  F.ints["element"] = padInts(F.element, 1, 0);
-  F.floats["charge"] = padFloats(charge, 1);
-  F.ints["name_encoding"] = padInts(nameEncoding, 4, 0);
-  F.ints["token_idx_at_atom"] = padInts(F.tokenIdxAtAtom, 1, -1);
-  F.ints["ref_space_uid"] = padInts(F.residueIdx, 1, -1);
-  F.ints["atom_pad_mask"] = padInts(std::vector<int>(nAtoms, 1), 1, 0);
-  F.ints["atom_mask"] = padInts(std::vector<int>(nAtoms, 1), 1, 0);
+  F.floats["template_coords"] = std::move(templateCoords);
+  F.ints["element"] = padInts(F.element, 0);
+  F.floats["charge"] = std::move(chargeOut);
+  F.ints["name_encoding"] = std::move(nameEncoding);
+  F.ints["token_idx_at_atom"] = padInts(F.tokenIdxAtAtom, -1);
+  F.ints["ref_space_uid"] = padInts(F.residueIdx, -1);
+  std::vector<int> atomPadMask((size_t)nPad, 0);
+  std::fill_n(atomPadMask.begin(), nAtoms, 1);
+  F.ints["atom_mask"] = atomPadMask;
+  F.ints["atom_pad_mask"] = std::move(atomPadMask);
   F.floats["coords_cond"] = std::vector<float>((size_t)nPad * 3, 0.f);
   return F;
 }
