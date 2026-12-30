@@ -13,6 +13,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,7 +24,9 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "tables.inc"
 #include "../../featurise/rdkit_valence.inc"
@@ -46,14 +49,25 @@ inline double degreeWeight(int t) {
   return t >= 0 && t < 9 ? order[t] : t;
 }
 /** atomworks `DEFAULT_VALENCE` by an UPPER CASE element: its `Cl` and `Br` never match. */
-inline std::optional<int> defaultValence(const string& el) {
-  static const std::map<string, int> v = {{"H", 1}, {"C", 4}, {"N", 3}, {"O", 2}, {"F", 1}, {"B", 3}};
-  auto it = v.find(el);
-  return it == v.end() ? std::nullopt : std::optional<int>(it->second);
+inline std::optional<int> defaultValence(const string& el) noexcept {
+  if (el.size() != 1) return std::nullopt;
+  switch (el[0]) {
+    case 'H': return 1;
+    case 'C': return 4;
+    case 'N': return 3;
+    case 'O': return 2;
+    case 'F': return 1;
+    case 'B': return 3;
+    default: return std::nullopt;
+  }
 }
-inline bool isHydrogen(const string& e) { return e == "H" || e == "H2" || e == "D" || e == "T"; }
+inline bool isHydrogen(const string& e) noexcept {
+  const size_t n = e.size();
+  if (n == 1) return e[0] == 'H' || e[0] == 'D' || e[0] == 'T';
+  return n == 2 && e[0] == 'H' && e[1] == '2';
+}
 inline string upper(string s) {
-  for (char& c : s) c = (char)toupper((unsigned char)c);
+  for (char& c : s) if (c >= 'a' && c <= 'z') c = (char)(c - 32);
   return s;
 }
 
@@ -110,36 +124,41 @@ inline Groups leavingGroups(const Comp* comp) {
     addEdge(b[0], b[1]);
     addEdge(b[1], b[0]);
   }
-  vector<uint8_t> visited(n, 0);
+  vector<uint32_t> visited((size_t)n, 0), atomSeen((size_t)n, 0);
+  uint32_t stamp = 0, atomStamp = 0;
   vector<int> queue, component;
+  queue.reserve((size_t)n);
+  component.reserve((size_t)n);
   for (int atom = 0; atom < n; ++atom) {
     vector<vector<int>> groups;
-    // A set iterated in insertion order: the neighbours as they were added, minus those reached.
-    vector<int> unvisited = adj[atom];
-    while (!unvisited.empty()) {
-      const int start = unvisited.front();
-      unvisited.erase(unvisited.begin());
-      std::fill(visited.begin(), visited.end(), 0);
-      visited[atom] = 1;
-      visited[start] = 1;
+    const auto& nbs = adj[(size_t)atom];
+    if (++atomStamp == 0u) { std::fill(atomSeen.begin(), atomSeen.end(), 0u); atomStamp = 1u; }
+    // Mark neighbours reached by earlier components of this same `atom` in O(1) via generation stamps.
+    for (size_t ni = 0; ni < nbs.size(); ++ni) {
+      const int start = nbs[ni];
+      if (atomSeen[(size_t)start] == atomStamp) continue;
+      if (++stamp == 0u) { std::fill(visited.begin(), visited.end(), 0u); stamp = 1u; }
+      visited[(size_t)atom] = stamp;
+      visited[(size_t)start] = stamp;
       queue.clear();
       component.clear();
       queue.push_back(start);
       for (size_t q = 0; q < queue.size(); ++q) {
         const int node = queue[q];
         component.push_back(node);
-        for (const int nb : adj[node]) {
-          if (!visited[nb]) { visited[nb] = 1; queue.push_back(nb); }
+        for (const int nb : adj[(size_t)node]) {
+          if (visited[(size_t)nb] != stamp) { visited[(size_t)nb] = stamp; queue.push_back(nb); }
         }
       }
-      unvisited.erase(std::remove_if(unvisited.begin(), unvisited.end(), [&](int x) { return x != atom && visited[x] != 0; }),
-                      unvisited.end());
+      for (size_t kj = ni + 1; kj < nbs.size(); ++kj) {
+        if (visited[(size_t)nbs[kj]] == stamp) atomSeen[(size_t)nbs[kj]] = atomStamp;
+      }
       bool hasHeavy = false;
       bool heavyLeaving = true, allLeaving = true;
       for (const int x : component) {
-        const bool lv = (bool)comp->leaving[x];
+        const bool lv = (bool)comp->leaving[(size_t)x];
         if (!lv) allLeaving = false;
-        if (comp->element[x] != "H") { hasHeavy = true; if (!lv) heavyLeaving = false; }
+        if (comp->element[(size_t)x] != "H") { hasHeavy = true; if (!lv) heavyLeaving = false; }
       }
       const bool leaving = hasHeavy ? heavyLeaving : allLeaving;
       if (leaving) {
@@ -149,11 +168,11 @@ inline Groups leavingGroups(const Comp* comp) {
     }
     if (groups.empty()) continue;
     std::stable_sort(groups.begin(), groups.end(), [](const vector<int>& a, const vector<int>& b) { return a[0] < b[0]; });
-    vector<vector<string>>& named = out[comp->names[atom]];
+    vector<vector<string>>& named = out[comp->names[(size_t)atom]];
     for (const auto& g : groups) {
       vector<string> names;
       names.reserve(g.size());
-      for (const int x : g) names.push_back(comp->names[x]);
+      for (const int x : g) names.push_back(comp->names[(size_t)x]);
       named.push_back(std::move(names));
     }
   }
@@ -185,13 +204,18 @@ struct StaticStdDict {
           std::find(tables::WATER_LIKE_CCDS.begin(), tables::WATER_LIKE_CCDS.end(), code) != tables::WATER_LIKE_CCDS.end();
       Groups g = skip ? Groups{} : leavingGroups(&c);
       std::unordered_map<string, int> lbt;
+      std::unordered_map<std::string_view, int> nameIdx;
+      if (!g.empty()) {
+        nameIdx.reserve(c.names.size() * 2 + 1);
+        for (size_t ni = 0; ni < c.names.size(); ++ni) nameIdx.emplace(c.names[ni], (int)ni);
+      }
       for (const auto& [atomName, grps] : g) {
-        const auto k = std::find(c.names.begin(), c.names.end(), atomName);
-        if (k == c.names.end()) continue;
-        std::set<string> set;
-        for (const auto& grp : grps) set.insert(grp.begin(), grp.end());
-        for (const auto& [nb, t] : templateBonds(c, (int)(k - c.names.begin()))) {
-          if (set.count(c.names[nb]) && t != SINGLE) { lbt[atomName] = t; break; }
+        const auto kIt = nameIdx.find(atomName);
+        if (kIt == nameIdx.end()) continue;
+        std::unordered_set<std::string_view> set;
+        for (const auto& grp : grps) for (const auto& gn : grp) set.insert(gn);
+        for (const auto& [nb, t] : templateBonds(c, kIt->second)) {
+          if (set.count(c.names[(size_t)nb]) && t != SINGLE) { lbt[atomName] = t; break; }
         }
       }
       comps.emplace(code, std::move(c));
@@ -232,27 +256,42 @@ struct Dictionary {
   static std::optional<Comp> fromBlock(const Block& b, const string& code) {
     const vector<string>* ids = col(b, "chem_comp_atom", "comp_id");
     if (!ids) return std::nullopt;
+    const vector<string>* atomIds = col(b, "chem_comp_atom", "atom_id");
+    const vector<string>* typeSyms = col(b, "chem_comp_atom", "type_symbol");
+    const vector<string>* charges = col(b, "chem_comp_atom", "charge");
+    const vector<string>* leavingFlags = col(b, "chem_comp_atom", "pdbx_leaving_atom_flag");
     Comp c;
-    std::map<string, int> index;
+    std::unordered_map<std::string_view, int> index;
     for (size_t r = 0; r < ids->size(); ++r) {
       if ((*ids)[r] != code) continue;
-      const string name = cell(col(b, "chem_comp_atom", "atom_id"), r);
-      index[name] = (int)c.names.size();
-      c.names.push_back(name);
-      c.element.push_back(upper(cell(col(b, "chem_comp_atom", "type_symbol"), r)));
-      const string charge = cell(col(b, "chem_comp_atom", "charge"), r);
+      const int idx = (int)c.names.size();
+      if (atomIds && r < atomIds->size()) {
+        const string& name = (*atomIds)[r];
+        index[name] = idx;
+        c.names.push_back(name);
+      } else {
+        static const string kEmpty;
+        index[kEmpty] = idx;
+        c.names.emplace_back();
+      }
+      c.element.push_back(upper(cell(typeSyms, r)));
+      const string charge = cell(charges, r);
       c.charge.push_back(unset(charge) ? 0 : (int)strtol(charge.c_str(), nullptr, 10));
-      c.leaving.push_back(cell(col(b, "chem_comp_atom", "pdbx_leaving_atom_flag"), r) == "Y");
+      c.leaving.push_back(cell(leavingFlags, r) == "Y");
     }
     if (c.names.empty()) return std::nullopt;
     if (const vector<string>* bc = col(b, "chem_comp_bond", "comp_id")) {
+      const vector<string>* a1Col = col(b, "chem_comp_bond", "atom_id_1");
+      const vector<string>* a2Col = col(b, "chem_comp_bond", "atom_id_2");
+      const vector<string>* ordCol = col(b, "chem_comp_bond", "value_order");
+      const vector<string>* aromCol = col(b, "chem_comp_bond", "pdbx_aromatic_flag");
       for (size_t r = 0; r < bc->size(); ++r) {
         if ((*bc)[r] != code) continue;
-        auto i = index.find(cell(col(b, "chem_comp_bond", "atom_id_1"), r));
-        auto j = index.find(cell(col(b, "chem_comp_bond", "atom_id_2"), r));
+        auto i = index.find(cell(a1Col, r));
+        auto j = index.find(cell(a2Col, r));
         if (i == index.end() || j == index.end()) continue;
-        string order = cell(col(b, "chem_comp_bond", "value_order"), r, "SING");
-        string arom = cell(col(b, "chem_comp_bond", "pdbx_aromatic_flag"), r, "N");
+        string order = cell(ordCol, r, "SING");
+        string arom = cell(aromCol, r, "N");
         if (order.empty()) order = "SING";
         if (arom.empty()) arom = "N";
         auto t = tables::COMP_BOND_ORDER_TO_TYPE.find(upper(order) + ":" + upper(arom));
@@ -647,7 +686,7 @@ struct LinkState {
   vector<BondRows::Row> interResidueBonds() const {
     vector<BondRows::Row> out;
     for (const BondRows::Row& r : bonds.entries) {
-      if (r.seq < 0 || r.t == COORDINATION) continue;
+      if (r.seq < 0 || r.t == COORDINATION || residue[(size_t)r.i] == residue[(size_t)r.j]) continue;
       if (a.chainId[r.i] != a.chainId[r.j] || a.resId[r.i] != a.resId[r.j] || a.insCode[r.i] != a.insCode[r.j]) {
         out.push_back(r);
       }
@@ -655,14 +694,19 @@ struct LinkState {
     return out;
   }
   vector<bool> interMask() const {
-    vector<bool> m(n, false);
+    vector<bool> m((size_t)n, false);
     for (const BondRows::Row& r : bonds.entries) {
-      if (r.seq < 0 || r.t == COORDINATION) continue;
+      if (r.seq < 0 || r.t == COORDINATION || residue[(size_t)r.i] == residue[(size_t)r.j]) continue;
       if (a.chainId[r.i] != a.chainId[r.j] || a.resId[r.i] != a.resId[r.j] || a.insCode[r.i] != a.insCode[r.j]) {
-        m[r.i] = m[r.j] = true;
+        m[(size_t)r.i] = m[(size_t)r.j] = true;
       }
     }
     return m;
+  }
+  const vector<double>& liveDegrees(vector<double>& scratch) const {
+    if (bonds.exactDeg) return bonds.deg;
+    scratch = bonds.degrees();
+    return scratch;
   }
 
   /** `_displace_hydrogens`, unresolved ones first. */
@@ -680,18 +724,27 @@ struct LinkState {
   }
 
   /** `_remove_ccd_leaving_atoms`, resolved atoms preserved. */
-  void removeCcdLeavingAtoms(const vector<BondRows::Row>& inter) {
+  bool removeCcdLeavingAtomsImpl(const vector<BondRows::Row>& inter) {
     vector<uint8_t> interM((size_t)n, 0), polymerLink((size_t)n, 0);
     for (const auto& r : inter) { interM[(size_t)r.i] = 1; interM[(size_t)r.j] = 1; }
     vector<int> withInter;
     withInter.reserve(inter.size() * 2);
     for (int i = 0; i < n; ++i) if (interM[(size_t)i]) withInter.push_back(i);
+    string lastPRes0, lastPRes1;
+    int lastPCt0 = -1, lastPCt1 = -1;
+    std::pair<string, string> lastPS0, lastPS1;
     for (const auto& r : inter) {
-      const auto s0 = dict.polymerizationAtoms(a.resName[r.i], a.chainType[r.i]);
-      const auto s1 = dict.polymerizationAtoms(a.resName[r.j], a.chainType[r.j]);
+      if (a.chainType[r.i] != lastPCt0 || a.resName[r.i] != lastPRes0) {
+        lastPCt0 = a.chainType[r.i]; lastPRes0 = a.resName[r.i];
+        lastPS0 = dict.polymerizationAtoms(lastPRes0, lastPCt0);
+      }
+      if (a.chainType[r.j] != lastPCt1 || a.resName[r.j] != lastPRes1) {
+        lastPCt1 = a.chainType[r.j]; lastPRes1 = a.resName[r.j];
+        lastPS1 = dict.polymerizationAtoms(lastPRes1, lastPCt1);
+      }
       const string& p0 = a.atomName[r.i];
       const string& p1 = a.atomName[r.j];
-      if ((p0 == s0.first && p1 == s1.second) || (p0 == s0.second && p1 == s1.first)) {
+      if ((p0 == lastPS0.first && p1 == lastPS1.second) || (p0 == lastPS0.second && p1 == lastPS1.first)) {
         polymerLink[(size_t)r.i] = polymerLink[(size_t)r.j] = 1;
       }
     }
@@ -713,8 +766,14 @@ struct LinkState {
     int current = -1;
     vector<int> curMembers;
     vector<uint8_t> curFinite;
+    const Groups* lastG = nullptr;
+    string lastGRes;
     for (const int i : withInter) {
-      const Groups& g = dict.leaving(a.resName[i]);
+      if (!lastG || a.resName[i] != lastGRes) {
+        lastGRes = a.resName[i];
+        lastG = &dict.leaving(lastGRes);
+      }
+      const Groups& g = *lastG;
       auto it = g.find(a.atomName[i]);
       if (it == g.end() || it->second.empty()) continue;
       const vector<vector<string>>& groups = it->second;
@@ -763,10 +822,10 @@ struct LinkState {
     }
     bool anyLeaving = false;
     for (int i = 0; i < n; ++i) if (leaving[(size_t)i]) { anyLeaving = true; break; }
-    if (!anyLeaving) return;
-    const vector<BondRows::Row> rows = bonds.list();
+    if (!anyLeaving) return false;
     for (int pass = 0; pass < 2; ++pass) {
-      for (const auto& r : rows) {
+      for (const auto& r : bonds.entries) {
+        if (r.seq < 0) continue;
         const int l = pass == 0 ? r.i : r.j, o = pass == 0 ? r.j : r.i;
         if (!leaving[(size_t)l] || interM[(size_t)o] || leaving[(size_t)o]) continue;
         refuse("Leaving atom '" + a.atomName[l] + "' in residue " + a.resName[l] + " (index " + std::to_string(index(l)) +
@@ -775,29 +834,47 @@ struct LinkState {
       }
     }
     for (int i = 0; i < n; ++i) if (leaving[(size_t)i]) kill(i);
+    return true;
   }
+  void removeCcdLeavingAtoms(const vector<BondRows::Row>& inter) { (void)removeCcdLeavingAtomsImpl(inter); }
 
   /** `_restore_leaving_bond_orders_or_raise`. */
-  void restoreLeavingBondOrdersOrRaise() {
-    vector<double> gained(n, 0.0);
-    for (const auto& r : interResidueBonds()) {
-      gained[r.i] += bondOrder(r.t);
-      gained[r.j] += bondOrder(r.t);
+  void restoreLeavingBondOrdersOrRaiseImpl(const vector<BondRows::Row>* cachedInter) {
+    vector<double> gained((size_t)n, 0.0);
+    if (cachedInter) {
+      for (const auto& r : *cachedInter) {
+        gained[(size_t)r.i] += bondOrder(r.t);
+        gained[(size_t)r.j] += bondOrder(r.t);
+      }
+    } else {
+      for (const auto& r : interResidueBonds()) {
+        gained[(size_t)r.i] += bondOrder(r.t);
+        gained[(size_t)r.j] += bondOrder(r.t);
+      }
     }
-    vector<double> degree = bonds.degrees();
+    vector<double> degreeScratch;
+    const vector<double>* degreePtr = nullptr;
     std::set<int> removed;
     for (int i = 0; i < n; ++i) {
-      if (!gained[i]) continue;
+      if (!gained[(size_t)i]) continue;
       const int type = dict.leavingBondType(a.resName[i], a.atomName[i]);
       const int lost = type < 0 ? 0 : bondOrder(type);
-      if (lost <= gained[i]) continue;
+      if (lost <= gained[(size_t)i]) continue;
+      if (!degreePtr) degreePtr = &liveDegrees(degreeScratch);
+      const vector<double>& degree = *degreePtr;
+      double curDeg = degree[(size_t)i];
       const Comp* t = dict.comp(a.resName[i]);
       const int k = (int)(std::find(t->names.begin(), t->names.end(), a.atomName[i]) - t->names.begin());
       double expected = 0;
       for (const auto& [nb, bt] : templateBonds(*t, k)) expected += degreeWeight(bt);
       const string where = a.resName[i] + "/" + a.atomName[i];
-      const double times = std::min(lost - gained[i], expected - degree[i]);
+      const double times = std::min(lost - gained[(size_t)i], expected - curDeg);
+      if (times > 0 && bonds.exactDeg && degreeScratch.empty()) {
+        degreeScratch = bonds.deg;
+        degreePtr = &degreeScratch;
+      }
       for (int step = 0; step < times; ++step) {
+        vector<double>& mDeg = degreeScratch;
         struct Cand { string state; int nb; bool hasH; int charge; };
         vector<Cand> candidates;
         for (const auto& [nb, bt] : bonds.of(i)) {
@@ -806,7 +883,7 @@ struct LinkState {
           for (const auto& [x, xt] : bonds.of(nb)) if (!isHydrogen(el(x))) heavy.push_back(x);
           const bool hasH = !bonds.hydrogensOf(nb, a.element).empty();
           const int c = charge[nb] == -1 ? 0 : charge[nb];
-          const int valence = (int)degree[nb] + 1 - (hasH ? 1 : 0);
+          const int valence = (int)mDeg[(size_t)nb] + 1 - (hasH ? 1 : 0);
           if (heavy.size() == 1 && heavy[0] == i && (hasH || charge[nb] == -1) && isValidRdkitValence(el(nb), c, valence)) {
             candidates.push_back({el(nb) + "," + std::to_string(c) + "," + std::to_string(valence), nb, hasH, c});
           }
@@ -819,16 +896,18 @@ struct LinkState {
         bonds.remove(i, pick->nb);
         bonds.add(i, pick->nb, DOUBLE);
         charge[pick->nb] = pick->charge;
-        degree[i] += 1;
-        degree[pick->nb] += pick->hasH ? 0 : 1;
+        mDeg[(size_t)i] += 1;
+        mDeg[(size_t)pick->nb] += pick->hasH ? 0 : 1;
+        curDeg = mDeg[(size_t)i];
       }
-      if (degree[i] < expected) {
+      if (curDeg < expected) {
         refuse("Unsupported bond-order rearrangement at " + where +
                ": provide explicit product bond orders instead of inferring a replacement double bond");
       }
     }
     for (const int h : removed) kill(h);
   }
+  void restoreLeavingBondOrdersOrRaise() { restoreLeavingBondOrdersOrRaiseImpl(nullptr); }
 
   /** `_lower_multiple_bond` (without implicit hydrogens no donor hands one over, as upstream). */
   bool lowerMultipleBond(int i, vector<double>& degree, bool requireOvervalentPartner, vector<bool>& impacted) {
@@ -1030,7 +1109,8 @@ struct LinkState {
     static const std::map<string, int> PRODUCT = {
         {"B,0,4", -1}, {"C,1,4", 0}, {"N,0,4", 1}, {"O,-1,2", 0}, {"O,0,1", -1},
         {"P,0,4", 1},  {"S,0,3", 1}, {"SE,0,1", -1}, {"SE,0,3", 1}};
-    const vector<double> degree = bonds.degrees();
+    vector<double> degreeScratch;
+    const vector<double>& degree = liveDegrees(degreeScratch);
     const vector<bool> inter = interMask();
     const int numRes = n > 0 ? residue[(size_t)n - 1] + 1 : 0;
     vector<int> resAlive((size_t)numRes, 0);
@@ -1093,7 +1173,7 @@ struct LinkState {
   bool hasAmideBond(int nIdx) const {
     for (const auto& [c, ct] : bonds.of(nIdx)) {
       if (el(c) != "C") continue;
-      for (const auto& [o, ot] : bonds.of(c)) if (el(o) == "O" && bonds.type(c, o) == DOUBLE) return true;
+      for (const auto& [o, ot] : bonds.of(c)) if (el(o) == "O" && ot == DOUBLE) return true;
     }
     return false;
   }
@@ -1117,7 +1197,8 @@ struct LinkState {
 
   /** `_validate_link_valence`. */
   void validateLinkValence(const vector<bool>& impacted) {
-    const vector<double> degree = bonds.degrees();
+    vector<double> degreeScratch;
+    const vector<double>& degree = liveDegrees(degreeScratch);
     for (int i = 0; i < n; ++i) {
       if (!impacted[i] || !alive[i] || validValence(i)) continue;
       bool completable = false;
@@ -1133,7 +1214,8 @@ struct LinkState {
 
   Product result() const {
     Product p{alive, charge, {}};
-    for (const auto& r : bonds.list()) p.bonds.push_back({r.i, r.j, r.t});
+    p.bonds.reserve(bonds.live);
+    for (const auto& r : bonds.entries) if (r.seq >= 0) p.bonds.push_back({r.i, r.j, r.t});
     return p;
   }
 };
@@ -1144,8 +1226,8 @@ Product resolveLinkChemistry(const Site& a, Dict& dict, const vector<std::array<
   LinkState<Site, Dict> L(a, dict, rows);
   const auto inter = L.interResidueBonds();
   if (inter.empty()) return L.result();
-  L.removeCcdLeavingAtoms(inter);
-  L.restoreLeavingBondOrdersOrRaise();
+  const bool removedAny = L.removeCcdLeavingAtomsImpl(inter);
+  L.restoreLeavingBondOrdersOrRaiseImpl(removedAny ? nullptr : &inter);
   vector<bool> impacted = L.resolveOvervalentAtoms();
   bool any = false;
   for (int i = 0; i < L.n; ++i) any = any || (impacted[i] && L.alive[i]);
