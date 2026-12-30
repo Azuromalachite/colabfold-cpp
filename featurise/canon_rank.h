@@ -1019,7 +1019,7 @@ inline std::vector<char> possibleStereoCentres(const Graph& g) {
 inline std::vector<char> conformerStereoCentres(const Graph& g, const std::vector<int>& handed,
                                                 const std::vector<std::vector<int>>& orders, bool includeUnassigned) {
   RMolecule m = rdkitMolecule(g);
-  for (size_t i = 0; i < handed.size() && i < m.atoms.size(); ++i) {
+  for (size_t i = 0; i < handed.size() && i < orders.size() && i < m.atoms.size(); ++i) {
     if (handed[i] == CHI_UNSPECIFIED) continue;
     std::vector<int> ref;
     for (int b : m.atomBonds[i]) ref.push_back(m.other(b, (int)i));
@@ -1053,7 +1053,8 @@ inline View rdkitViewOfGraph(const Graph& g, const std::vector<int>* presetTags 
   v.m = rdkitMolecule(g);
   RMolecule& m = v.m;
   if (presetTags) {
-    for (size_t index = 0; index < presetTags->size(); ++index) m.atoms[index].tag = (*presetTags)[index];
+    const size_t nTags = std::min(presetTags->size(), m.atoms.size());
+    for (size_t index = 0; index < nTags; ++index) m.atoms[index].tag = (*presetTags)[index];
   } else {
     bool hasChiral = false;
     for (int index = 0; index < n; ++index) {
@@ -1160,7 +1161,17 @@ struct SmallVec {
   size_t len = 0;
   std::vector<T> heap;
   bool useHeap = false;
-  void reserve(size_t c) { if (c > N) { useHeap = true; heap.reserve(c); } }
+  void reserve(size_t c) {
+    if (c > N) {
+      if (!useHeap) {
+        heap.reserve(c);
+        heap.assign(buf, buf + len);
+        useHeap = true;
+      } else {
+        heap.reserve(c);
+      }
+    }
+  }
   void push_back(const T& v) {
     if (!useHeap) {
       if (len < N) { buf[len++] = v; return; }
@@ -1524,6 +1535,7 @@ inline std::vector<int> rankMolAtoms(const View& view) {
       const int nbrIdx = nbr.nbrIdx;
       const int nbrSym = nbr.nbrSymClass();
       if (isRingAtom && atoms[nbrIdx].ctag != CHI_UNSPECIFIED) {
+        ensureBonds(nbrIdx);
         const int deg = atoms[nbrIdx].degree;
         bool tooMany = false;
         if (deg <= 8) {
