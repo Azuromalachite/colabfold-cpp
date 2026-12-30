@@ -206,7 +206,11 @@ struct Entries {
         default: return 0;
       }
     }
-    size_t bytes() const noexcept { return size() * 4; }
+    size_t bytes() const {
+      const size_t n = size();
+      if (n > std::numeric_limits<size_t>::max() / 4) throw std::overflow_error("Entries::E::bytes overflow");
+      return n * 4;
+    }
     const void* data() const noexcept {
       switch (payload_.index()) {
         case 1: { const auto& v = std::get<1>(payload_); return v.empty() ? nullptr : v.data(); }
@@ -401,13 +405,22 @@ inline void packMsaCellsScalar(const int8_t* msa, const uint8_t* del, const uint
   }
 }
 
+inline void validateMsaBuffers(const Batch& b) {
+  const size_t n = b.msa.size();
+  if (b.deletionMatrix.size() != n || b.msaMask.size() != n)
+    throw std::runtime_error("MSA buffer sizes do not match msa");
+  if (b.msaPairedBits && b.msaPaired.size() != n)
+    throw std::runtime_error("msaPaired size does not match msa");
+}
+
 inline void packMsaCellsPtr(const Batch& b, int* dst, bool allowStream) {
+  validateMsaBuffers(b);
   const size_t n = b.msa.size();
   if (n == 0) return;
   const int8_t* msa = b.msa.data();
   const uint8_t* del = b.deletionMatrix.data();
   const uint8_t* msk = b.msaMask.data();
-  const int* prd = (b.msaPairedBits && b.msaPaired.size() == n) ? b.msaPaired.data() : nullptr;
+  const int* prd = b.msaPairedBits ? b.msaPaired.data() : nullptr;
 #if LF_ENTRIES_X86_AVX2 && !defined(__CUDACC__)
   const bool useAvx2 = entriesHasAvx2();
   const bool useStream = useAvx2 && allowStream && n >= (size_t)512 * 1024;
@@ -429,6 +442,7 @@ inline void packMsaCellsPtr(const Batch& b, int* dst, bool allowStream) {
 
 // Packs batch MSA cells into `packed` (safe in-place when `&packed == &b.msaPaired`).
 inline void packMsaCellsInto(const Batch& b, std::vector<int>& packed) {
+  entries_detail::validateMsaBuffers(b);
   const size_t n = b.msa.size();
   if (packed.size() != n) packed.resize(n);
   if (n == 0) return;
@@ -437,6 +451,7 @@ inline void packMsaCellsInto(const Batch& b, std::vector<int>& packed) {
 }
 
 inline RawWords packMsaCellsRaw(const Batch& b) {
+  entries_detail::validateMsaBuffers(b);
   RawWords packed(b.msa.size());
   if (!packed.empty()) entries_detail::packMsaCellsPtr(b, packed.asInt(), packed.aligned32());
   return packed;
