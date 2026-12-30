@@ -2148,8 +2148,14 @@ inline Component polymerResidue(const Component& comp, bool isTerminal, const st
     out.atoms.back().componentSlot = (int)i;
   }
   out.bonds.reserve(comp.bonds.size());
-  for (const auto& b : comp.bonds)
-    if (renumbered[b.from] >= 0 && renumbered[b.to] >= 0) out.bonds.push_back({renumbered[b.from], renumbered[b.to], b.order, b.stereo});
+  for (const auto& b : comp.bonds) {
+    if (b.from < 0 || (size_t)b.from >= nAtoms || b.to < 0 || (size_t)b.to >= nAtoms) {
+      throw std::out_of_range("polymerResidue: bond atom index out of range");
+    }
+    if (renumbered[b.from] >= 0 && renumbered[b.to] >= 0) {
+      out.bonds.push_back({renumbered[b.from], renumbered[b.to], b.order, b.stereo});
+    }
+  }
   return out;
 }
 
