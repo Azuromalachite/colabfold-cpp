@@ -633,12 +633,22 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
       // A ring bond written with a different symbol at each end takes the OPENER's, which is what
       // RDKit's SMILES parser does and so what genuine Boltz-2 produces: "C=1CCC#1" closes double,
       // "C#1CCC=1" closes triple. An aromatic opener stays aromatic and is kekulised later, so
-      // "C:1CCC-1" also closes double. Refusing the molecule here lost three fixture rows that
-      // Boltz-2 standardises, and silently dropping to the closer's symbol would change the order.
+      // "C:1CCC-1" also closes double. Refusing the molecule here lost the one fixture row
+      // "C=1CCC#1" that Boltz-2 standardises, and silently dropping to the closer's symbol
+      // would change the order.
       char symbol = o.symbol != 0 ? o.symbol : here;
       bool bothAromatic = g.atoms[o.atom].aromatic && g.atoms[previous].aromatic;
       double order = symbol == 0 ? (bothAromatic ? 1.5 : 1) : bondSymbolOrder(symbol);
-      char direction = isDirection(o.symbol) ? o.symbol : (isDirection(here) ? (here == '/' ? '\\' : '/') : 0);
+      // A direction mark only ever belongs to a single bond. Once the opener has named a double,
+      // triple or aromatic bond, a direction written at the closing digit must not become this
+      // bond's direction: RDKit keeps it as a raw mark but derives the same E/Z with or without
+      // it, whereas here `direction` feeds `side` and so the embedded geometry. Without the order
+      // test, "C=1CCC/1" would give a DOUBLE ring bond carrying side -1/+1, and "F/C=1.C(\Cl)/1"
+      // would embed differently from "F/C=1.C(\Cl)1" though both are the same Z molecule.
+      char direction = order != 1
+                           ? 0
+                           : (isDirection(o.symbol) ? o.symbol
+                                                    : (isDirection(here) ? (here == '/' ? '\\' : '/') : 0));
       addBond(o.atom, previous, order, direction, true);
       int created = (int)g.bonds.size() - 1;
       g.bonds[created].label = std::stoi(label);

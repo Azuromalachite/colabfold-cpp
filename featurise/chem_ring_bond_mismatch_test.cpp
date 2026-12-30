@@ -42,6 +42,16 @@ int main() {
   expect("C:1CCC-1", "C1=CCC1");
   expect("C:1CCC#1", "C1=CCC1");
 
+  // A direction mark at the closing digit must not land on a non-single ring bond. KESTREL
+  // caught this on the first revision: without the order test these three Z molecules embedded
+  // differently from one another, because `direction` feeds `side` and so the geometry.
+  // RDKit derives STEREOZ for all three, which is the behaviour matched here.
+  expect("F/C=1.C(\\Cl)1", "F/C=C\\Cl");
+  expect("F/C=1.C(\\Cl)/1", "F/C=C\\Cl");
+  expect("F/C=1.C(\\Cl)\\1", "F/C=C\\Cl");
+  expect("C=1CCC/1", "C1=CCC1");
+  expect("C=1CCC\\1", "C1=CCC1");
+
   // Controls: agreeing ends, and one end unwritten, are unchanged by this.
   expect("C=1CCC=1", "C1=CCC1");
   expect("C=1CCC1", "C1=CCC1");
