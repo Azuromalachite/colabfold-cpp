@@ -1098,6 +1098,7 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     size_t estBackbone = 16;
     if (seqArr && seqArr->isArray()) {
       for (const auto& entry : seqArr->a) {
+        if (!entry.isObject() || entry.o.empty()) continue;
         const auto& [kind, body] = entry.o.at(0);
         if (kind != "protein" && kind != "rna" && kind != "dna") continue;
         const auto* seq = body.get("sequence");

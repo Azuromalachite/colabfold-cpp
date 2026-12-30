@@ -70,6 +70,12 @@ void testPublishCifMissingSequences() {
   Json job2 = json(R"({"sequences":"not-an-array","bondedAtomPairs":[[["A",1,"SE"],["A",2,"N"]]]})");
   publishCif(b2, job2, {{"A", "A"}});
   check(b2.count("struct_conn") == 1, "publishCif with non-array sequences does not crash");
+
+  // Malformed sequence entries (empty object / null) with struct_conn prepass
+  Block b3 = makeSimpleCifBlock();
+  Json job3 = json(R"({"sequences":[{},null]})");
+  publishCif(b3, job3, {{"A", "A"}});
+  check(b3.count("struct_conn") == 1, "publishCif with empty/null sequence entries skips cleanly in prepass");
 }
 
 void testAggregateNullChecks() {
