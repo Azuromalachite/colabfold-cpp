@@ -46,6 +46,7 @@ struct PyRandom {
     mti = 624;
   }
   void initByArray(const vector<uint32_t>& key) {
+    if (key.empty()) throw std::invalid_argument("PyRandom::initByArray: key must not be empty");
     initGenrand(19650218u);
     int i = 1, j = 0;
     for (int k = std::max<int>(624, (int)key.size()); k > 0; --k) {
@@ -84,8 +85,13 @@ struct PyRandom {
     y ^= y >> 18;
     return y;
   }
-  uint32_t getrandbits(int k) { return genrand() >> (32 - k); }
+  uint32_t getrandbits(int k) {
+    if (k == 0) return 0u;
+    if (k < 0 || k > 32) throw std::out_of_range("PyRandom::getrandbits: k out of [0, 32]");
+    return genrand() >> (32 - k);
+  }
   uint32_t randbelow(uint32_t n) {
+    if (n == 0u) throw std::invalid_argument("PyRandom::randbelow: n must be > 0");
     int k = 0;
     for (uint32_t v = n; v; v >>= 1) ++k;
     uint32_t r = getrandbits(k);
