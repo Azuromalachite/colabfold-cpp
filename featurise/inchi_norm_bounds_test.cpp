@@ -42,6 +42,11 @@ int main(int argc, char** argv) {
 
   auto runElTableBounds = [&] {
     using N = norm_detail::N;
+    for (int z : {INT_MIN, 0, 125, INT_MAX}) {
+      check(N::getAtomicMassFromElnum(z) == 0, "unknown number has no mass");
+      check(throwsMessage([&] { (void)N::elementSymbolOf(z); }, "inchi-norm: unknown element"),
+            "unknown number has no symbol");
+    }
     for (int badZ : {-100, -2, 125, norm_detail::ERR_ELEM, INT_MAX}) {
       check(N::getElType(badZ) == 0, "getElType returns 0 for out-of-range Z");
       check(N::isElAMetal(badZ) == 0, "isElAMetal returns 0 for out-of-range Z");

@@ -572,10 +572,8 @@ static int ifSkipAddH(int nPeriodicNum) {
   return kElTable[nPeriodicNum > 1 ? nPeriodicNum + 1 : 0].doNotAddH;
 }
 static int getAtomicMassFromElnum(int nAtNum) {
-  nAtNum -= 1;
-  if (nAtNum > 0) nAtNum += 2;
-  if (nAtNum >= 0 && nAtNum < nElDataLen) return kElTable[nAtNum].mass;
-  return 0;
+  if (nAtNum < 1 || nAtNum >= nElDataLen - 1) return 0;
+  return kElTable[elTableIndexForZ(nAtNum)].mass;
 }
 static int getEndpointValence(int el) {
   switch (el) {
@@ -783,7 +781,7 @@ static const std::string& elementSymbolOf(int z) {
     }
     return t;
   }();
-  if (!(z >= 1 && z + 1 < nElDataLen) || syms[z].empty())
+  if (z < 1 || z >= nElDataLen - 1 || syms[z].empty())
     fail("inchi-norm: unknown element " + std::to_string(z) + " (the library returns no InChI)");
   return syms[z];
 }
