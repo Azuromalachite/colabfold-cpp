@@ -1,10 +1,17 @@
 // g++ -std=c++17 -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -Ifeaturise featurise/bioemu2_bounds_test.cpp -o /tmp/bioemu2_bounds_test && /tmp/bioemu2_bounds_test
 #include "bioemu2_export.h"
-#include <cassert>
+#include <cstdlib>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+static void require(bool ok, const char* what) {
+  if (!ok) {
+    std::fprintf(stderr, "bioemu2_bounds_test failed: %s\n", what);
+    std::exit(1);
+  }
+}
 
 static void expectThrows(void (*fn)(), const char* what) {
   bool threw = false;
@@ -15,7 +22,7 @@ static void expectThrows(void (*fn)(), const char* what) {
   }
   if (!threw) {
     std::fprintf(stderr, "expected throw for %s\n", what);
-    assert(false);
+    std::exit(1);
   }
 }
 
@@ -61,23 +68,23 @@ int main() {
     }
     lf::Args a({"out", "--sequence=" + seq});
     auto exp = lf::exportBioemu2(a);
-    assert(!exp.pdb.empty());
+    require(!exp.pdb.empty(), "empty PDB output");
     // A non-empty PDB says nothing of the ids: 'A' + 26 ('[') and 'A' + 27 ('\\') export one just as well.
     // The ids themselves: A..Z then AA, AB, one per chain, in the JSON that is read back.
     const lf::Json conf = lf::parseJson(exp.confidence);
     const lf::Json* ids = conf.get("token_chain_ids");
-    assert(ids && ids->isArray());
+    require(ids && ids->isArray(), "token_chain_ids missing or not an array");
     std::vector<std::string> seen;
     for (const auto& id : ids->a) {
-      assert(id.isString());
+      require(id.isString(), "non-string entry in token_chain_ids");
       if (seen.empty() || seen.back() != id.s) seen.push_back(id.s);
     }
-    assert(seen.size() == 28);
+    require(seen.size() == 28, "expected 28 successive chain IDs");
     for (int i = 0; i < 28; ++i) {
       const std::string want = i < 26 ? std::string(1, (char)('A' + i)) : std::string("A") + (char)('A' + i - 26);
       if (seen[i] != want) {
         std::fprintf(stderr, "chain %d: id '%s', want '%s'\n", i, seen[i].c_str(), want.c_str());
-        assert(false);
+        std::exit(1);
       }
     }
     // and the one-character PDB chain column: positional letters A..Z then a, b, never a punctuation mark.
@@ -91,7 +98,7 @@ int main() {
     }
     if (letters != "ABCDEFGHIJKLMNOPQRSTUVWXYZab") {
       std::fprintf(stderr, "PDB chain letters '%s'\n", letters.c_str());
-      assert(false);
+      std::exit(1);
     }
   }
 
