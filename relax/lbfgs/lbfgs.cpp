@@ -206,13 +206,6 @@ static void owlqn_pseudo_gradient(
     const int end
     );
 
-static void owlqn_project(
-    lbfgsfloatval_t* d,
-    const lbfgsfloatval_t* sign,
-    const int start,
-    const int end
-    );
-
 
 #if     defined(USE_SSE) && (defined(__SSE__) || defined(__SSE2__))
 static int round_out_variables(int n)
@@ -264,6 +257,7 @@ int lbfgs(
     lbfgs_parameter_t param = (_param != NULL) ? (*_param) : _defparam;
     const int m = param.m;
 
+    lbfgsfloatval_t *slab = NULL;
     lbfgsfloatval_t *xp = NULL;
     lbfgsfloatval_t *g = NULL, *gp = NULL, *pg = NULL;
     lbfgsfloatval_t *d = NULL, *w = NULL, *pf = NULL;
@@ -367,49 +361,62 @@ int lbfgs(
         }
     }
 
-    /* Allocate working space. */
-    xp = (lbfgsfloatval_t*)vecalloc((size_t)n * sizeof(lbfgsfloatval_t));
-    g = (lbfgsfloatval_t*)vecalloc((size_t)n * sizeof(lbfgsfloatval_t));
-    gp = (lbfgsfloatval_t*)vecalloc((size_t)n * sizeof(lbfgsfloatval_t));
-    d = (lbfgsfloatval_t*)vecalloc((size_t)n * sizeof(lbfgsfloatval_t));
-    w = (lbfgsfloatval_t*)vecalloc((size_t)n * sizeof(lbfgsfloatval_t));
-    if (xp == NULL || g == NULL || gp == NULL || d == NULL || w == NULL) {
-        ret = LBFGSERR_OUTOFMEMORY;
-        goto lbfgs_exit;
-    }
-
-    if (param.orthantwise_c != 0.) {
-        /* Allocate working space for OW-LQN. */
-        pg = (lbfgsfloatval_t*)vecalloc((size_t)n * sizeof(lbfgsfloatval_t));
-        if (pg == NULL) {
+    /* Allocate working space and limited memory as a single contiguous slab. */
+    {
+        const int use_owlqn = (param.orthantwise_c != 0.);
+        const size_t n_sz = (size_t)n;
+        const size_t elem_sz = sizeof(lbfgsfloatval_t);
+        const size_t pad = ((n_sz * elem_sz) % 4096u == 0u) ? 8u : 0u;
+        if (m < 0 || n_sz > SIZE_MAX - pad || (size_t)m > SIZE_MAX / 2u - 6u) {
             ret = LBFGSERR_OUTOFMEMORY;
             goto lbfgs_exit;
         }
-    }
-
-    /* Allocate limited memory storage. */
-    lm = (iteration_data_t*)vecalloc((size_t)m * sizeof(iteration_data_t));
-    if (lm == NULL) {
-        ret = LBFGSERR_OUTOFMEMORY;
-        goto lbfgs_exit;
-    }
-
-    /* Initialize the limited memory. */
-    for (i = 0;i < m;++i) {
-        it = &lm[i];
-        it->alpha = 0;
-        it->ys = 0;
-        it->s = (lbfgsfloatval_t*)vecalloc((size_t)n * sizeof(lbfgsfloatval_t));
-        it->y = (lbfgsfloatval_t*)vecalloc((size_t)n * sizeof(lbfgsfloatval_t));
-        if (it->s == NULL || it->y == NULL) {
+        const size_t stride = n_sz + pad;
+        const size_t n_vecs = (size_t)(use_owlqn ? 6 : 5) + (size_t)m * 2u;
+        if (stride > SIZE_MAX / elem_sz || n_vecs > SIZE_MAX / (stride * elem_sz)) {
             ret = LBFGSERR_OUTOFMEMORY;
             goto lbfgs_exit;
         }
-    }
-
-    /* Allocate an array for storing previous values of the objective function. */
-    if (0 < param.past) {
-        pf = (lbfgsfloatval_t*)vecalloc((size_t)param.past * sizeof(lbfgsfloatval_t));
+        const size_t vec_bytes = n_vecs * stride * elem_sz;
+        const size_t lm_bytes = (size_t)m * sizeof(iteration_data_t);
+        if ((size_t)m > SIZE_MAX / sizeof(iteration_data_t) || lm_bytes > SIZE_MAX - vec_bytes) {
+            ret = LBFGSERR_OUTOFMEMORY;
+            goto lbfgs_exit;
+        }
+        const size_t pf_bytes = (0 < param.past) ? (size_t)param.past * elem_sz : 0u;
+        if ((0 < param.past && (size_t)param.past > SIZE_MAX / elem_sz) || pf_bytes > SIZE_MAX - (vec_bytes + lm_bytes)) {
+            ret = LBFGSERR_OUTOFMEMORY;
+            goto lbfgs_exit;
+        }
+        slab = (lbfgsfloatval_t*)vecalloc(vec_bytes + lm_bytes + pf_bytes);
+        if (slab == NULL) {
+            ret = LBFGSERR_OUTOFMEMORY;
+            goto lbfgs_exit;
+        }
+        lbfgsfloatval_t *cur = slab;
+        xp = cur; cur += stride;
+        g  = cur; cur += stride;
+        gp = cur; cur += stride;
+        d  = cur; cur += stride;
+        w  = cur; cur += stride;
+        if (use_owlqn) {
+            pg = cur; cur += stride;
+        }
+        lbfgsfloatval_t *lm_base = cur;
+        cur += (size_t)m * 2u * stride;
+        if (lm_bytes > 0) {
+            lm = (iteration_data_t*)(void*)cur;
+            for (i = 0; i < m; ++i) {
+                it = &lm[i];
+                it->alpha = 0;
+                it->ys = 0;
+                it->s = lm_base + (size_t)(2 * i) * stride;
+                it->y = lm_base + (size_t)(2 * i + 1) * stride;
+            }
+        }
+        if (pf_bytes > 0) {
+            pf = (lbfgsfloatval_t*)(void*)((unsigned char*)(void*)cur + lm_bytes);
+        }
     }
 
 #ifdef __cplusplus
@@ -434,23 +441,21 @@ int lbfgs(
         }
 
         /*
-            Compute the direction;
-            we assume the initial hessian matrix H_0 as the identity matrix.
+            Compute the steepest-descent direction (-g or -pg) and both initial
+            norms in one pass (exact sequential reduction order for 0-ULP parity).
          */
-        if (param.orthantwise_c == 0.) {
-            vecncpy(d, g, n);
-        } else {
-            vecncpy(d, pg, n);
-        }
-
-        /*
-           Make sure that the initial variables are not a minimizer.
-         */
-        vec2norm(&xnorm, x, n);
-        if (param.orthantwise_c == 0.) {
-            vec2norm(&gnorm, g, n);
-        } else {
-            vec2norm(&gnorm, pg, n);
+        {
+            const lbfgsfloatval_t *src = (param.orthantwise_c == 0.) ? g : pg;
+            lbfgsfloatval_t xsum = 0., gsum = 0.;
+            for (i = 0; i < n; ++i) {
+                const lbfgsfloatval_t xi = x[i];
+                const lbfgsfloatval_t gi = src[i];
+                d[i] = -gi;
+                xsum += xi * xi;
+                gsum += gi * gi;
+            }
+            xnorm = (lbfgsfloatval_t)sqrt(xsum);
+            gnorm = (lbfgsfloatval_t)sqrt(gsum);
         }
         if (!isfinite(fx) || !isfinite(xnorm) || !isfinite(gnorm)) {
             ret = LBFGSERR_UNKNOWNERROR;
@@ -474,8 +479,8 @@ int lbfgs(
         end = 0;
         for (;;) {
             /* Store the current position and gradient vectors. */
-            veccpy(xp, x, n);
-            veccpy(gp, g, n);
+            memcpy(xp, x, (size_t)n * sizeof(lbfgsfloatval_t));
+            memcpy(gp, g, (size_t)n * sizeof(lbfgsfloatval_t));
 
             /* Search for an optimal step. */
             if (param.orthantwise_c == 0.) {
@@ -489,23 +494,29 @@ int lbfgs(
             }
             if (ls < 0) {
                 /* Revert to the previous point. */
-                veccpy(x, xp, n);
-                veccpy(g, gp, n);
+                memcpy(x, xp, (size_t)n * sizeof(lbfgsfloatval_t));
+                memcpy(g, gp, (size_t)n * sizeof(lbfgsfloatval_t));
                 ret = ls;
                 goto lbfgs_exit;
             }
 
-            /* Compute x and g norms. */
-            vec2norm(&xnorm, x, n);
-            if (param.orthantwise_c == 0.) {
-                vec2norm(&gnorm, g, n);
-            } else {
-                vec2norm(&gnorm, pg, n);
+            /* Compute x and g norms in one pass (0-ULP bit-exact). */
+            {
+                const lbfgsfloatval_t *src = (param.orthantwise_c == 0.) ? g : pg;
+                lbfgsfloatval_t xsum = 0., gsum = 0.;
+                for (i = 0; i < n; ++i) {
+                    const lbfgsfloatval_t xi = x[i];
+                    const lbfgsfloatval_t gi = src[i];
+                    xsum += xi * xi;
+                    gsum += gi * gi;
+                }
+                xnorm = (lbfgsfloatval_t)sqrt(xsum);
+                gnorm = (lbfgsfloatval_t)sqrt(gsum);
             }
 
             if (!isfinite(fx) || !isfinite(xnorm) || !isfinite(gnorm)) {
-                veccpy(x, xp, n);
-                veccpy(g, gp, n);
+                memcpy(x, xp, (size_t)n * sizeof(lbfgsfloatval_t));
+                memcpy(g, gp, (size_t)n * sizeof(lbfgsfloatval_t));
                 ret = LBFGSERR_UNKNOWNERROR;
                 goto lbfgs_exit;
             }
@@ -558,65 +569,109 @@ int lbfgs(
             }
 
             /*
-                Update vectors s and y:
-                    s_{k+1} = x_{k+1} - x_{k} = \step * d_{k}.
-                    y_{k+1} = g_{k+1} - g_{k}.
+                Update vectors s and y and compute ys = y.s, yy = y.y in one pass
+                (exact element order for 0-ULP bit-exactness).
              */
             it = &lm[end];
-            vecdiff(it->s, x, xp, n);
-            vecdiff(it->y, g, gp, n);
-
-            /*
-                Compute scalars ys and yy:
-                    ys = y^t \cdot s = 1 / \rho.
-                    yy = y^t \cdot y.
-                Notice that yy is used for scaling the hessian matrix H_0 (Cholesky factor).
-             */
-            vecdot(&ys, it->y, it->s, n);
-            vecdot(&yy, it->y, it->y, n);
+            {
+                lbfgsfloatval_t *s_cur = it->s;
+                lbfgsfloatval_t *y_cur = it->y;
+                ys = 0.;
+                yy = 0.;
+                for (i = 0; i < n; ++i) {
+                    const lbfgsfloatval_t si = x[i] - xp[i];
+                    const lbfgsfloatval_t yi = g[i] - gp[i];
+                    s_cur[i] = si;
+                    y_cur[i] = yi;
+                    ys += yi * si;
+                    yy += yi * yi;
+                }
+            }
             it->ys = ys;
 
             /*
-                Recursive formula to compute dir = -(H \cdot g).
-                    This is described in page 779 of:
-                    Jorge Nocedal.
-                    Updating Quasi-Newton Matrices with Limited Storage.
-                    Mathematics of Computation, Vol. 35, No. 151,
-                    pp. 773--782, 1980.
+                Recursive formula to compute dir = -(H \cdot g), with adjacent
+                vecadd/vecdot pairs fused (13 passes vs 26 for m=6, 0-ULP exact).
              */
             bound = (m <= k) ? m : k;
             ++k;
             end = (end + 1) % m;
 
-            /* Compute the steepest direction. */
-            if (param.orthantwise_c == 0.) {
-                /* Compute the negative of gradients. */
-                vecncpy(d, g, n);
-            } else {
-                vecncpy(d, pg, n);
-            }
-
-            j = end;
-            for (i = 0;i < bound;++i) {
-                j = (j + m - 1) % m;    /* if (--j == -1) j = m-1; */
-                it = &lm[j];
-                /* \alpha_{j} = \rho_{j} s^{t}_{j} \cdot q_{k+1}. */
-                vecdot(&it->alpha, it->s, d, n);
-                it->alpha /= it->ys;
-                /* q_{i} = q_{i+1} - \alpha_{i} y_{i}. */
-                vecadd(d, it->y, -it->alpha, n);
-            }
-
-            vecscale(d, ys / yy, n);
-
-            for (i = 0;i < bound;++i) {
-                it = &lm[j];
-                /* \beta_{j} = \rho_{j} y^t_{j} \cdot \gamma_{i}. */
-                vecdot(&beta, it->y, d, n);
-                beta /= it->ys;
-                /* \gamma_{i+1} = \gamma_{i} + (\alpha_{j} - \beta_{j}) s_{j}. */
-                vecadd(d, it->s, it->alpha - beta, n);
-                j = (j + 1) % m;        /* if (++j == m) j = 0; */
+            {
+                const lbfgsfloatval_t *src = (param.orthantwise_c == 0.) ? g : pg;
+                const lbfgsfloatval_t scale = ys / yy;
+                int t;
+                if (bound <= 0) {
+                    for (t = 0; t < n; ++t) d[t] = (-src[t]) * scale;
+                } else {
+                    /* First step: fuse d = -src with first dot(s_j, d). */
+                    j = (end + m - 1) % m;
+                    it = &lm[j];
+                    {
+                        const lbfgsfloatval_t *s_cur = it->s;
+                        lbfgsfloatval_t dot = 0.;
+                        for (t = 0; t < n; ++t) {
+                            const lbfgsfloatval_t dt = -src[t];
+                            d[t] = dt;
+                            dot += s_cur[t] * dt;
+                        }
+                        it->alpha = dot / it->ys;
+                    }
+                    /* Remaining loop-1 steps: fuse vecadd(d, y_j, -alpha_j) with next dot(s_next, d). */
+                    for (i = 1; i < bound; ++i) {
+                        const int j_next = (j + m - 1) % m;
+                        iteration_data_t *it_next = &lm[j_next];
+                        const lbfgsfloatval_t neg_alpha = -it->alpha;
+                        const lbfgsfloatval_t *y_cur = it->y;
+                        const lbfgsfloatval_t *s_next = it_next->s;
+                        lbfgsfloatval_t dot = 0.;
+                        for (t = 0; t < n; ++t) {
+                            const lbfgsfloatval_t dt = d[t] + neg_alpha * y_cur[t];
+                            d[t] = dt;
+                            dot += s_next[t] * dt;
+                        }
+                        it_next->alpha = dot / it_next->ys;
+                        j = j_next;
+                        it = it_next;
+                    }
+                    /* Transition: fuse last loop-1 vecadd, scale by ys/yy, and first loop-2 dot(y_j, d). */
+                    {
+                        const lbfgsfloatval_t neg_alpha = -it->alpha;
+                        const lbfgsfloatval_t *y_cur = it->y;
+                        lbfgsfloatval_t dot = 0.;
+                        for (t = 0; t < n; ++t) {
+                            const lbfgsfloatval_t dt = (d[t] + neg_alpha * y_cur[t]) * scale;
+                            d[t] = dt;
+                            dot += y_cur[t] * dt;
+                        }
+                        beta = dot / it->ys;
+                    }
+                    /* Remaining loop-2 steps: fuse vecadd(d, s_j, alpha_j - beta) with next dot(y_next, d). */
+                    for (i = 1; i < bound; ++i) {
+                        const int j_next = (j + 1) % m;
+                        iteration_data_t *it_next = &lm[j_next];
+                        const lbfgsfloatval_t coeff = it->alpha - beta;
+                        const lbfgsfloatval_t *s_cur = it->s;
+                        const lbfgsfloatval_t *y_next = it_next->y;
+                        lbfgsfloatval_t dot = 0.;
+                        for (t = 0; t < n; ++t) {
+                            const lbfgsfloatval_t dt = d[t] + coeff * s_cur[t];
+                            d[t] = dt;
+                            dot += y_next[t] * dt;
+                        }
+                        beta = dot / it_next->ys;
+                        j = j_next;
+                        it = it_next;
+                    }
+                    /* Final loop-2 vecadd. */
+                    {
+                        const lbfgsfloatval_t coeff = it->alpha - beta;
+                        const lbfgsfloatval_t *s_cur = it->s;
+                        for (t = 0; t < n; ++t) {
+                            d[t] += coeff * s_cur[t];
+                        }
+                    }
+                }
             }
 
             /*
@@ -638,22 +693,7 @@ int lbfgs(
     }
 #ifdef __cplusplus
     catch (...) {
-        vecfree(pf);
-
-        /* Free memory blocks used by this function. */
-        if (lm != NULL) {
-            for (i = 0;i < m;++i) {
-                vecfree(lm[i].s);
-                vecfree(lm[i].y);
-            }
-            vecfree(lm);
-        }
-        vecfree(pg);
-        vecfree(w);
-        vecfree(d);
-        vecfree(gp);
-        vecfree(g);
-        vecfree(xp);
+        vecfree(slab);
         throw;
     }
 #endif
@@ -664,22 +704,7 @@ lbfgs_exit:
         *ptr_fx = fx;
     }
 
-    vecfree(pf);
-
-    /* Free memory blocks used by this function. */
-    if (lm != NULL) {
-        for (i = 0;i < m;++i) {
-            vecfree(lm[i].s);
-            vecfree(lm[i].y);
-        }
-        vecfree(lm);
-    }
-    vecfree(pg);
-    vecfree(w);
-    vecfree(d);
-    vecfree(gp);
-    vecfree(g);
-    vecfree(xp);
+    vecfree(slab);
 
     return ret;
 }
@@ -842,11 +867,14 @@ static int line_search_backtracking(
     dgtest = param->ftol * dginit;
 
     for (;;) {
-        veccpy(x, xp, n);
-        vecadd(x, s, *stp, n);
+        const lbfgsfloatval_t stp_v = *stp;
+        int idx;
+        for (idx = 0; idx < n; ++idx) {
+            x[idx] = xp[idx] + stp_v * s[idx];
+        }
 
         /* Evaluate the function and gradient values. */
-        *f = cd->proc_evaluate(cd->instance, x, g, cd->n, *stp);
+        *f = cd->proc_evaluate(cd->instance, x, g, cd->n, stp_v);
 
         ++count;
 
@@ -930,15 +958,23 @@ static int line_search_backtracking_owlqn(
     }
 
     for (;;) {
-        /* Update the current point. */
-        veccpy(x, xp, n);
-        vecadd(x, s, *stp, n);
-
-        /* The current point is projected onto the orthant. */
-        owlqn_project(x, wp, param->orthantwise_start, param->orthantwise_end);
+        /* Update the current point and project onto the orthant in one pass. */
+        const lbfgsfloatval_t stp_v = *stp;
+        const int ow_s = param->orthantwise_start;
+        const int ow_e = param->orthantwise_end;
+        for (i = 0; i < ow_s; ++i) {
+            x[i] = xp[i] + stp_v * s[i];
+        }
+        for (i = ow_s; i < ow_e; ++i) {
+            const lbfgsfloatval_t xi = xp[i] + stp_v * s[i];
+            x[i] = (xi * wp[i] <= 0) ? 0 : xi;
+        }
+        for (i = ow_e; i < n; ++i) {
+            x[i] = xp[i] + stp_v * s[i];
+        }
 
         /* Evaluate the function and gradient values. */
-        *f = cd->proc_evaluate(cd->instance, x, g, cd->n, *stp);
+        *f = cd->proc_evaluate(cd->instance, x, g, cd->n, stp_v);
 
         /* Compute the L1 norm of the variables and add it to the object value. */
         norm = owlqn_x1norm(x, param->orthantwise_start, param->orthantwise_end);
@@ -1066,10 +1102,15 @@ static int line_search_morethuente(
 
         /*
             Compute the current value of x:
-                x <- x + (*stp) * s.
+                x <- xp + (*stp) * s.
          */
-        veccpy(x, xp, n);
-        vecadd(x, s, *stp, n);
+        {
+            const lbfgsfloatval_t stp_v = *stp;
+            int idx;
+            for (idx = 0; idx < n; ++idx) {
+                x[idx] = xp[idx] + stp_v * s[idx];
+            }
+        }
 
         /* Evaluate the function and gradient values. */
         *f = cd->proc_evaluate(cd->instance, x, g, cd->n, *stp);
@@ -1521,21 +1562,5 @@ static void owlqn_pseudo_gradient(
 
     for (i = end;i < n;++i) {
         pg[i] = g[i];
-    }
-}
-
-static void owlqn_project(
-    lbfgsfloatval_t* d,
-    const lbfgsfloatval_t* sign,
-    const int start,
-    const int end
-    )
-{
-    int i;
-
-    for (i = start;i < end;++i) {
-        if (d[i] * sign[i] <= 0) {
-            d[i] = 0;
-        }
     }
 }
