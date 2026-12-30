@@ -2468,28 +2468,39 @@ int run(int argc, char** argv) try {
     dst = (int)v;
     return true;
   };
+  // 🔴 AN EMPTY VALUE IS A VALUE THE CALLER MEANT TO GIVE AND DID NOT, refused by name rather than
+  // read as a flag left out (#426, and #560 for prepare-input's non-path flags). `--ccd-dir=` has
+  // refused one since it landed; every other valued flag here read its value with `.substr` and
+  // then tested it with `.empty()`, so a blank was indistinguishable from an absent flag - and for
+  // `--dump-cif=`, `--select=`, `--contig=` and `--conditions=` that test is the DUMP MODE
+  // SELECTOR, so a blank silently ran a different diagnostic and exited 0.
+  auto valued = [](const string& a, size_t n, const char* what, string& dst) -> bool {
+    if (a.size() == n) { fprintf(stderr, "%s names no %s\n", a.c_str(), what); return false; }
+    dst = a.substr(n);
+    return true;
+  };
   for (int i = 1; i < argc; ++i) {
     const string a = argv[i];
     if (a.rfind("--", 0) != 0) { out = a; continue; }
-    if (!a.compare(0, 7, "--spec=")) specPath = a.substr(7);
-    else if (!a.compare(0, 10, "--example=")) exampleId = a.substr(10);
-    else if (!a.compare(0, 6, "--ccd=")) ccdFile = a.substr(6);
+    if (!a.compare(0, 7, "--spec=")) { if (!valued(a, 7, "file", specPath)) return 1; }
+    else if (!a.compare(0, 10, "--example=")) { if (!valued(a, 10, "example", exampleId)) return 1; }
+    else if (!a.compare(0, 6, "--ccd=")) { if (!valued(a, 6, "file", ccdFile)) return 1; }
     else if (!a.compare(0, 10, "--ccd-dir=")) {   // (the fetched-component cache, cpp/featurise/ccd.h)
       if (a.size() == 10) { fprintf(stderr, "--ccd-dir= names no directory\n"); return 1; }
       lf::setCcdCacheDir(a.substr(10));
     }
-    else if (!a.compare(0, 10, "--weights=")) weightsDir = a.substr(10);
-    else if (!a.compare(0, 11, "--dump-cif=")) dumpCif = a.substr(11);
+    else if (!a.compare(0, 10, "--weights=")) { if (!valued(a, 10, "directory", weightsDir)) return 1; }
+    else if (!a.compare(0, 11, "--dump-cif=")) { if (!valued(a, 11, "file", dumpCif)) return 1; }
     else if (!a.compare(0, 8, "--split=")) {
       if (!parseStrictInt("--split", a.c_str() + 8, 0, INT32_MAX, splitAt)) return 1;
     }
     else if (a == "--realize") realize = true;
     else if (a == "--atomize") { realize = true; atomize = true; }
     else if (a == "--unannotated") unannotated = true;
-    else if (!a.compare(0, 9, "--contig=")) contigStr = a.substr(9);
-    else if (!a.compare(0, 9, "--select=")) selectStr = a.substr(9);
-    else if (!a.compare(0, 13, "--conditions=")) condJson = a.substr(13);
-    else if (!a.compare(0, 9, "--config=")) configPath = a.substr(9);
+    else if (!a.compare(0, 9, "--contig=")) { if (!valued(a, 9, "contig", contigStr)) return 1; }
+    else if (!a.compare(0, 9, "--select=")) { if (!valued(a, 9, "selection", selectStr)) return 1; }
+    else if (!a.compare(0, 13, "--conditions=")) { if (!valued(a, 13, "conditions", condJson)) return 1; }
+    else if (!a.compare(0, 9, "--config=")) { if (!valued(a, 9, "file", configPath)) return 1; }
     else if (!a.compare(0, 7, "--seed=")) {   // (strict: featurise/run_flags.h)
       uint64_t value = 0;
       if (!lf::seedFlag(a.c_str() + 7, value, INT32_MAX)) return 1;
@@ -2502,7 +2513,7 @@ int run(int argc, char** argv) try {
       if (!parseStrictInt("--length", a.c_str() + 9, 1, 100000, length)) return 1;
     }
     else if (a == "--generate") generate = true;
-    else if (!a.compare(0, 10, "--recycle=")) recycleSchedule = a.substr(10);
+    else if (!a.compare(0, 10, "--recycle=")) { if (!valued(a, 10, "schedule", recycleSchedule)) return 1; }
     else { fprintf(stderr, "unknown flag %s\n", a.c_str()); return 1; }
   }
   // 🔴 THE mmCIF / STRUCTURE DIAGNOSTIC DUMP (`--dump-cif`). Runs the native structure reader,
@@ -2511,6 +2522,32 @@ int run(int argc, char** argv) try {
   // stages and prints their columns for `gate.py` to compare field by field against the reference.
   //
   if (!dumpCif.empty()) {
+    // 🔴 ONE DIAGNOSTIC STAGE A RUN, AND IT SAYS SO. The stages below are a chain of
+    // `if (asked) { ...; return 0; }`, so whichever came first won and every other stage the
+    // caller asked for was dropped byte for byte, rc=0 - `--unannotated --select=...` is
+    // identical to `--unannotated` alone. `--realize` / `--atomize` are read by the plain dump
+    // only, so a stage flag dropped those too. The comment above lists all six as though they
+    // compose; they do not, and a dropped diagnostic reads as a passing one.
+    {
+      vector<const char*> asked;
+      if (unannotated) asked.push_back("--unannotated");
+      if (!selectStr.empty()) asked.push_back("--select=");
+      if (!condJson.empty()) asked.push_back("--conditions=");
+      // `--contig=` is a stage of its own, and the one that also composes - `--conditions=` runs it
+      // over the structure first (`applyContig`, below) against the input's own numbering.
+      if (!contigStr.empty() && condJson.empty()) asked.push_back("--contig=");
+      if (asked.size() > 1) {
+        string list;
+        for (const char* k : asked) list += (list.empty() ? "" : ", ") + string(k);
+        fprintf(stderr, "--dump-cif runs one stage: %s name %zu. Give one.\n", list.c_str(), asked.size());
+        return 1;
+      }
+      if (!asked.empty() && (realize || atomize)) {
+        fprintf(stderr, "%s is read by --dump-cif's plain dump only, not by %s\n",
+                atomize ? "--atomize" : "--realize", asked[0]);
+        return 1;
+      }
+    }
     bool opened = false;
     const string text = rfd4p::bcif::readStructureFile(dumpCif, &opened);
     if (!opened) { fprintf(stderr, "no %s\n", dumpCif.c_str()); return 1; }
