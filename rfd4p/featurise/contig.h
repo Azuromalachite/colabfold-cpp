@@ -192,12 +192,14 @@ inline vector<Token> parseContig(const string& contig) {
  * second half a run of two expandable segments comes out unbonded.
  */
 inline std::pair<int, int> flankingBondAtoms(const atoms::AtomArray& a, int sentinelIdx) {
+  if (sentinelIdx < 0 || (size_t)sentinelIdx >= a.n())
+    throw std::out_of_range("flankingBondAtoms: sentinelIdx out of range");
   const int ct = a.site.chainType[sentinelIdx];
   const std::pair<string, string> p = cif::polymerizationAtoms("", ct);
   if (p.first.empty() || p.second.empty()) return {-1, -1};
   const string& termName = p.first;
   const string& startName = p.second;
-  const bool haveIid = !a.ids.chainIid.empty();
+  const bool haveIid = a.ids.chainIid.size() == a.n();
   const string& chainVal = haveIid ? a.ids.chainIid[sentinelIdx] : a.site.chainId[sentinelIdx];
   auto chainAt = [&](int i) -> const string& {
     return haveIid ? a.ids.chainIid[i] : a.site.chainId[i];
