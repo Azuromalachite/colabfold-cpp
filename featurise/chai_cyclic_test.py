@@ -10,6 +10,7 @@ from af2_topology_test import entries, integers
 
 BINARY = Path(os.environ.get('LOCALFOLD_TEST_NATIVE', Path(__file__).with_name('featurise'))).absolute()
 PERIOD = 'batch.features.cyclicPeriod'
+OFOLD_PERIOD = 'ofold.cyclic_period'
 
 
 def request():
@@ -84,6 +85,22 @@ class ChaiCyclicTest(unittest.TestCase):
         self.export(job, error='names some of the copies')
         job['cyclicChains'] = ['COPY', 'PEP']
         self.assertEqual(integers(self.export(job), PERIOD), (4,) * 8 + (0,))
+
+    def test_ofold_shares_the_copies_and_chain_id_rules(self):
+        # OFold reads the job itself (ofold_features.h inputFromJob), deliberately: job.h's reader refuses what
+        # AlphaFold 3's own takes. The cyclicChains rules still have to agree, so pin them on this family too.
+        job = request()
+        job['sequences'][0]['protein']['id'] = ['COPY', 'PEP']
+        job['cyclicChains'] = ['PEP']
+        self.export(job, error='names some of the copies', family='ofold')
+        job['cyclicChains'] = [0]
+        self.export(job, error='is not a string', family='ofold')
+        job['cyclicChains'] = ['COPY', 'PEP']
+        self.assertEqual(integers(self.export(job, family='ofold'), OFOLD_PERIOD), (4,) * 8)
+        # an entry marked cyclic is the rule's own way out, as it is for every other family
+        del job['cyclicChains']
+        job['sequences'][0]['protein']['cyclic'] = True
+        self.assertEqual(integers(self.export(job, family='ofold'), OFOLD_PERIOD), (4,) * 8)
 
     def test_atomized_modification_uses_residue_count(self):
         job = request()
