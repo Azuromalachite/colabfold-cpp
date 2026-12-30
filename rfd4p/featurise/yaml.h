@@ -387,21 +387,41 @@ inline string stripComment(const string& line) {
 inline Json scalarView(std::string_view raw) {
   const std::string_view s = detail::trimView(raw);
   if (s.empty()) return Json{};
-  if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
-    const std::string_view inner = s.substr(1, s.size() - 2);
+  if (s.front() == '"' || s.front() == '\'') {
+    const char q = s.front();
     string out;
-    out.reserve(inner.size());
-    if (s.front() == '\'') {
-      for (size_t i = 0; i < inner.size(); ++i) {
-        out.push_back(inner[i]);
-        if (inner[i] == '\'' && i + 1 < inner.size() && inner[i + 1] == '\'') ++i;
+    out.reserve(s.size());
+    bool closed = false;
+    if (q == '\'') {
+      for (size_t i = 1; i < s.size(); ++i) {
+        if (s[i] == '\'') {
+          if (i + 1 < s.size() && s[i + 1] == '\'') {
+            out.push_back('\'');
+            ++i;
+            continue;
+          }
+          if (i != s.size() - 1) throw std::runtime_error("Trailing characters after YAML quoted string");
+          closed = true;
+          break;
+        }
+        out.push_back(s[i]);
       }
     } else {
-      for (size_t i = 0; i < inner.size(); ++i) {
-        if (inner[i] == '\\' && i + 1 < inner.size()) { out.push_back(inner[++i]); continue; }
-        out.push_back(inner[i]);
+      for (size_t i = 1; i < s.size(); ++i) {
+        if (s[i] == '\\') {
+          if (i + 1 >= s.size()) throw std::runtime_error("Unclosed YAML quoted string");
+          out.push_back(s[++i]);
+          continue;
+        }
+        if (s[i] == '"') {
+          if (i != s.size() - 1) throw std::runtime_error("Trailing characters after YAML quoted string");
+          closed = true;
+          break;
+        }
+        out.push_back(s[i]);
       }
     }
+    if (!closed) throw std::runtime_error("Unclosed YAML quoted string");
     return strMove(std::move(out));
   }
   if (s == "true" || s == "True" || s == "TRUE") return boolean(true);
@@ -429,14 +449,7 @@ inline Json scalarView(std::string_view raw) {
   }
   if (i > d0 && i == s.size()) {
     if (mantOk) return number(mant == 0u ? 0.0 : (neg ? -(double)mant : (double)mant));
-    if (s.size() < 128u) {
-      char tmp[128];
-      std::memcpy(tmp, s.data(), s.size());
-      tmp[s.size()] = '\0';
-      return number((double)std::strtoll(tmp, nullptr, 10));
-    }
-    string owned(s);
-    return number((double)std::strtoll(owned.c_str(), nullptr, 10));
+    return number(detail::strtodView(s));
   }
   if (i > d0 && i < s.size() && s[i] == '.') {
     size_t j = i + 1;
@@ -655,7 +668,7 @@ class Reader {
         const std::string_view v = detail::trimView(rest.substr((size_t)c + 1));
         const bool firstList = pos_ < lines_.size() && isItem(lines_[pos_].content);
         put(item, k, v.empty() ? block(firstList ? keyIndent : keyIndent + 1, depth + 1) : valueOf(v, depth + 1));
-        while (pos_ < lines_.size() && lines_[pos_].indent > listIndent) {
+        while (pos_ < lines_.size() && lines_[pos_].indent > listIndent && !isItem(lines_[pos_].content)) {
           const string& sub = lines_[pos_].content;
           const long sc = detail::topLevelColonView(sub);
           if (sc < 0) break;
@@ -669,6 +682,11 @@ class Reader {
         arr.a.push_back(std::move(item));
       }
       return arr;
+    }
+    if ((lines_[pos_].content[0] == '{' || lines_[pos_].content[0] == '[') &&
+        detail::topLevelColonView(lines_[pos_].content) < 0) {
+      const string& line = lines_[pos_++].content;
+      return flowView(line, depth);
     }
     Json obj = object();
     const size_t mapIndent = lines_[pos_].indent;
@@ -694,7 +712,7 @@ inline Json parseSpec(const string& text) {
     try {
       return lf::JsonReader(t).parse();
     } catch (const std::exception&) {
-      return flowView(t);
+      return Reader(text).parse();
     }
   }
   return Reader(text).parse();
