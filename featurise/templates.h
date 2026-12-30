@@ -1130,9 +1130,88 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
     const int cZ = findCol("Cartn_z");
     const int cOcc = findCol("occupancy");
     const size_t ncols = columns.size();
+    const bool useAvx2 = templatesHasAvx2();
+    std::string_view rowBuf[64];
     atoms.reserve(std::min<size_t>(n / 80 + 16, 262144));
     std::vector<std::string> pending;
     size_t head = 0;
+
+    auto emitRow = [&](auto&& getField) -> bool {
+      auto pick = [&](int col, std::string_view fb) -> std::string_view {
+        return col < 0 ? fb : getField(col);
+      };
+      auto pickPresent = [&](int col, std::string_view fb) -> std::string_view {
+        if (col < 0) return fb;
+        std::string_view v = getField(col);
+        return v.empty() || v == "." || v == "?" ? fb : v;
+      };
+      std::string_view model = pick(cModel, "1");
+      if (rnaTemplate && (model == "." || model == "?")) model = "1";
+      if (!haveFirst) { firstModel.assign(model); haveFirst = true; }
+      if (model != firstModel) {
+        if (rnaTemplate) return false;
+        return true;
+      }
+      CifAtom a;
+      std::string_view iCode = cif_detail::trimView(pick(cIns, ""));
+      if (iCode == "." || iCode == "?") iCode = "";
+      std::string_view altLoc = cif_detail::trimView(pick(cAlt, ""));
+      const auto group = pick(cGroup, "ATOM");
+      a.hetero = rnaTemplate ? !cif_detail::ciEq(group, "ATOM") : group == "HETATM";
+      a.name.assign(rnaTemplate ? pickPresent(cAuthAtom, pickPresent(cLabelAtom, ""))
+                                : pick(cAuthAtom, pick(cLabelAtom, "")));
+      if (altLoc != "." && altLoc != "?") a.altLoc.assign(altLoc);
+      std::string_view comp = pickPresent(cAuthComp, pickPresent(cLabelComp, ""));
+      a.resName.assign(comp);
+      for (char& ch : a.resName) ch = (char)cif_detail::toUpperAscii((unsigned char)ch);
+      std::string_view ch = pickPresent(cAuthAsym, pickPresent(cLabelAsym, "A"));
+      std::string_view lch = pickPresent(cLabelAsym, ch);
+      a.chain.assign(ch);
+      a.labelChain.assign(lch);
+      a.entity.assign(pick(cEntity, ""));
+      std::string_view label = pick(cLabelSeq, ".");
+      std::string_view auth = pickPresent(cAuthSeq, pickPresent(cLabelSeq, ""));
+      a.number.reserve(auth.size() + iCode.size());
+      a.number.assign(auth);
+      a.number.append(iCode);
+      a.hasInsCode = !iCode.empty();
+      if (rnaTemplate) {
+        std::string_view t = cif_detail::trimView(auth);
+        size_t i = (!t.empty() && (t[0] == '+' || t[0] == '-')) ? 1u : 0u;
+        bool strict = i < t.size();
+        for (size_t j = i; strict && j < t.size(); ++j)
+          if (t[j] < '0' || t[j] > '9') strict = false;
+        a.authSeq = strict ? cif_detail::parseInt(t) : NAN;
+      } else {
+        a.authSeq = cif_detail::parseInt(auth);
+      }
+      a.labelSeq = cif_detail::parseInt(label);
+      // A label position is local to its label chain. Without it, keep the full author id
+      // and the insertion code separate: ("101A", "") and ("101", "A") can coexist.
+      if (label.empty() || label == "." || label == "?") {
+        if (rnaTemplate && std::isfinite(a.authSeq) && a.authSeq >= INT_MIN && a.authSeq <= INT_MAX) {
+          char numBuf[32];
+          const int len = std::snprintf(numBuf, sizeof(numBuf), "%lld", (long long)a.authSeq);
+          const std::string_view canon(numBuf, len > 0 ? (size_t)len : 0u);
+          a.key.reserve(1 + canon.size() + 1 + iCode.size());
+          a.key.push_back('A'); a.key.append(canon); a.key.push_back('\0'); a.key.append(iCode);
+        } else {
+          a.key.reserve(1 + auth.size() + 1 + iCode.size());
+          a.key.push_back('A'); a.key.append(auth); a.key.push_back('\0'); a.key.append(iCode);
+        }
+      } else {
+        a.key.reserve(1 + lch.size() + 1 + label.size());
+        a.key.push_back('L'); a.key.append(lch); a.key.push_back('\0'); a.key.append(label);
+      }
+      a.x = cif_detail::parseCifOptionalDouble(pick(cX, "?"), "Cartn_x");
+      a.y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
+      a.z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
+      double occ = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
+      a.occupancy = std::isnan(occ) || occ == 0 ? 0 : occ;
+      atoms.push_back(std::move(a));
+      return false;
+    };
+
     while (pos <= n) {
       const size_t start = pos;
       std::string_view rawLine = cif_detail::nextRawLine(text, pos);
@@ -1177,84 +1256,22 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
             pos = start;
           break;
         }
-        cif_detail::splitFields(line, row);
-        for (std::string_view f : row) pending.emplace_back(f);
+        size_t rc = 0;
+        const std::string_view* fields = cif_detail::splitFieldsRow(line, rowBuf, 64, row, rc, useAvx2);
+        if (pending.empty() && rc == ncols) {
+          if (emitRow([&](int col) -> std::string_view { return fields[col]; })) break;
+          continue;
+        }
+        for (size_t k = 0; k < rc; ++k) pending.emplace_back(fields[k]);
       }
       bool stopLoop = false;
       while (pending.size() - head >= ncols) {
         const std::string* cur = pending.data() + head;
         head += ncols;
-        auto pick = [&](int col, std::string_view fb) -> std::string_view {
-          return col < 0 ? fb : std::string_view(cur[col]);
-        };
-        auto pickPresent = [&](int col, std::string_view fb) -> std::string_view {
-          if (col < 0) return fb;
-          std::string_view v(cur[col]);
-          return v.empty() || v == "." || v == "?" ? fb : v;
-        };
-        std::string_view model = pick(cModel, "1");
-        if (rnaTemplate && (model == "." || model == "?")) model = "1";
-        if (!haveFirst) { firstModel.assign(model); haveFirst = true; }
-        if (model != firstModel) {
-          if (rnaTemplate) continue;
+        if (emitRow([&](int col) -> std::string_view { return std::string_view(cur[col]); })) {
           stopLoop = true;
           break;
         }
-        CifAtom a;
-        std::string_view iCode = cif_detail::trimView(pick(cIns, ""));
-        if (iCode == "." || iCode == "?") iCode = "";
-        std::string_view altLoc = cif_detail::trimView(pick(cAlt, ""));
-        const auto group = pick(cGroup, "ATOM");
-        a.hetero = rnaTemplate ? !cif_detail::ciEq(group, "ATOM") : group == "HETATM";
-        a.name.assign(rnaTemplate ? pickPresent(cAuthAtom, pickPresent(cLabelAtom, ""))
-                                  : pick(cAuthAtom, pick(cLabelAtom, "")));
-        if (altLoc != "." && altLoc != "?") a.altLoc.assign(altLoc);
-        std::string_view comp = pickPresent(cAuthComp, pickPresent(cLabelComp, ""));
-        a.resName.assign(comp);
-        for (char& ch : a.resName) ch = (char)cif_detail::toUpperAscii((unsigned char)ch);
-        std::string_view ch = pickPresent(cAuthAsym, pickPresent(cLabelAsym, "A"));
-        std::string_view lch = pickPresent(cLabelAsym, ch);
-        a.chain.assign(ch);
-        a.labelChain.assign(lch);
-        a.entity.assign(pick(cEntity, ""));
-        std::string_view label = pick(cLabelSeq, ".");
-        std::string_view auth = pickPresent(cAuthSeq, pickPresent(cLabelSeq, ""));
-        a.number.reserve(auth.size() + iCode.size());
-        a.number.assign(auth);
-        a.number.append(iCode);
-        a.hasInsCode = !iCode.empty();
-        if (rnaTemplate) {
-          std::string_view t = cif_detail::trimView(auth);
-          size_t i = (!t.empty() && (t[0] == '+' || t[0] == '-')) ? 1u : 0u;
-          bool strict = i < t.size();
-          for (size_t j = i; strict && j < t.size(); ++j)
-            if (t[j] < '0' || t[j] > '9') strict = false;
-          a.authSeq = strict ? cif_detail::parseInt(t) : NAN;
-        } else {
-          a.authSeq = cif_detail::parseInt(auth);
-        }
-        a.labelSeq = cif_detail::parseInt(label);
-        // A label position is local to its label chain. Without it, keep the full author id
-        // and the insertion code separate: ("101A", "") and ("101", "A") can coexist.
-        if (label.empty() || label == "." || label == "?") {
-          if (rnaTemplate && std::isfinite(a.authSeq) && a.authSeq >= INT_MIN && a.authSeq <= INT_MAX) {
-            const std::string canon = std::to_string((long long)a.authSeq);
-            a.key.reserve(1 + canon.size() + 1 + iCode.size());
-            a.key.push_back('A'); a.key.append(canon); a.key.push_back('\0'); a.key.append(iCode);
-          } else {
-            a.key.reserve(1 + auth.size() + 1 + iCode.size());
-            a.key.push_back('A'); a.key.append(auth); a.key.push_back('\0'); a.key.append(iCode);
-          }
-        } else {
-          a.key.reserve(1 + lch.size() + 1 + label.size());
-          a.key.push_back('L'); a.key.append(lch); a.key.push_back('\0'); a.key.append(label);
-        }
-        a.x = cif_detail::parseCifOptionalDouble(pick(cX, "?"), "Cartn_x");
-        a.y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
-        a.z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
-        double occ = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
-        a.occupancy = std::isnan(occ) || occ == 0 ? 0 : occ;
-        atoms.push_back(std::move(a));
       }
       if (stopLoop) break;
       if (head == pending.size()) { pending.clear(); head = 0; }
