@@ -1130,7 +1130,11 @@ inline std::vector<CifAtom> parseCifAtoms(const std::string& text, bool rnaTempl
     const int cZ = findCol("Cartn_z");
     const int cOcc = findCol("occupancy");
     const size_t ncols = columns.size();
+#if LF_TEMPLATES_X86_AVX2 && !defined(__CUDACC__)
     const bool useAvx2 = templatesHasAvx2();
+#else
+    const bool useAvx2 = false;
+#endif
     std::string_view rowBuf[64];
     atoms.reserve(std::min<size_t>(n / 80 + 16, 262144));
     std::vector<std::string> pending;
