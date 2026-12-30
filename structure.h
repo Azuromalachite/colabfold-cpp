@@ -53,20 +53,28 @@ struct ScoreAtom {
 
 namespace structure_detail {
 
+inline char* writeUIntRev(char* p, uint64_t v) noexcept {
+  do { *--p = (char)('0' + (v % 10)); v /= 10; } while (v != 0);
+  return p;
+}
+
 inline void appendUInt(std::string& out, uint64_t v) {
   char buf[24];
-  char* p = buf + sizeof(buf);
-  do { *--p = (char)('0' + (v % 10)); v /= 10; } while (v != 0);
+  char* p = writeUIntRev(buf + sizeof(buf), v);
   out.append(p, (size_t)(buf + sizeof(buf) - p));
 }
 
 inline void appendInt(std::string& out, int64_t v) {
+  char buf[25];
+  char* end = buf + sizeof(buf);
+  char* p;
   if (v < 0) {
-    out.push_back('-');
-    appendUInt(out, (uint64_t)(-(v + 1)) + 1ULL);
+    p = writeUIntRev(end, (uint64_t)(-(v + 1)) + 1ULL);
+    *--p = '-';
   } else {
-    appendUInt(out, (uint64_t)v);
+    p = writeUIntRev(end, (uint64_t)v);
   }
+  out.append(p, (size_t)(end - p));
 }
 
 // Byte-exact equivalent of snprintf("%.3f", (double)v) for IEEE-754 floats (falls back near half-way ties or |v| > 1e6).
@@ -78,11 +86,17 @@ inline void appendFixed3(std::string& out, float fv) {
     const double frac = scaled - fl;
     if (std::fabs(frac - 0.5) >= 1e-5) {
       const uint64_t n = (uint64_t)(frac > 0.5 ? fl + 1.0 : fl);
-      if (std::signbit(dv)) out.push_back('-');
-      appendUInt(out, n / 1000ULL);
       const uint64_t r = n % 1000ULL;
-      char tail[4] = {'.', (char)('0' + (r / 100ULL)), (char)('0' + ((r / 10ULL) % 10ULL)), (char)('0' + (r % 10ULL))};
-      out.append(tail, 4);
+      char buf[32];
+      char* end = buf + sizeof(buf);
+      char* p = end;
+      *--p = (char)('0' + (r % 10ULL));
+      *--p = (char)('0' + ((r / 10ULL) % 10ULL));
+      *--p = (char)('0' + (r / 100ULL));
+      *--p = '.';
+      p = writeUIntRev(p, n / 1000ULL);
+      if (std::signbit(dv)) *--p = '-';
+      out.append(p, (size_t)(end - p));
       return;
     }
   }
@@ -100,17 +114,69 @@ inline void appendFixed2(std::string& out, float fv) {
     const double frac = scaled - fl;
     if (std::fabs(frac - 0.5) >= 1e-5) {
       const uint64_t n = (uint64_t)(frac > 0.5 ? fl + 1.0 : fl);
-      if (std::signbit(dv)) out.push_back('-');
-      appendUInt(out, n / 100ULL);
       const uint64_t r = n % 100ULL;
-      char tail[3] = {'.', (char)('0' + (r / 10ULL)), (char)('0' + (r % 10ULL))};
-      out.append(tail, 3);
+      char buf[32];
+      char* end = buf + sizeof(buf);
+      char* p = end;
+      *--p = (char)('0' + (r % 10ULL));
+      *--p = (char)('0' + (r / 10ULL));
+      *--p = '.';
+      p = writeUIntRev(p, n / 100ULL);
+      if (std::signbit(dv)) *--p = '-';
+      out.append(p, (size_t)(end - p));
       return;
     }
   }
   char b[64];
   const int len = std::snprintf(b, sizeof b, "%.2f", dv);
   if (len > 0) out.append(b, std::min<size_t>((size_t)len, sizeof(b) - 1));
+}
+
+inline constexpr uint32_t pack3Aa(char a, char b, char c) noexcept {
+  return ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8) | (uint32_t)(uint8_t)c;
+}
+
+inline char aaOneLetter(std::string_view r) noexcept {
+  if (r.size() != 3) return 'X';
+  switch (pack3Aa(r[0], r[1], r[2])) {
+    case pack3Aa('A','L','A'): return 'A';
+    case pack3Aa('A','R','G'): return 'R';
+    case pack3Aa('A','S','N'): return 'N';
+    case pack3Aa('A','S','P'): return 'D';
+    case pack3Aa('C','Y','S'): return 'C';
+    case pack3Aa('G','L','N'): return 'Q';
+    case pack3Aa('G','L','U'): return 'E';
+    case pack3Aa('G','L','Y'): return 'G';
+    case pack3Aa('H','I','S'): return 'H';
+    case pack3Aa('I','L','E'): return 'I';
+    case pack3Aa('L','E','U'): return 'L';
+    case pack3Aa('L','Y','S'): return 'K';
+    case pack3Aa('M','E','T'): return 'M';
+    case pack3Aa('P','H','E'): return 'F';
+    case pack3Aa('P','R','O'): return 'P';
+    case pack3Aa('S','E','R'): return 'S';
+    case pack3Aa('T','H','R'): return 'T';
+    case pack3Aa('T','R','P'): return 'W';
+    case pack3Aa('T','Y','R'): return 'Y';
+    case pack3Aa('V','A','L'): return 'V';
+    default: return 'X';
+  }
+}
+
+inline bool isDnaRes(std::string_view r) noexcept {
+  return r.size() == 2 && r[0] == 'D' && (r[1] == 'A' || r[1] == 'C' || r[1] == 'G' || r[1] == 'T');
+}
+
+inline bool isNucleotideView(std::string_view r) noexcept {
+  if (r.size() == 1) return r[0] == 'A' || r[0] == 'C' || r[0] == 'G' || r[0] == 'U';
+  return isDnaRes(r);
+}
+
+inline double parsePdbOcc(const char* p) noexcept {
+  char buf[7];
+  std::memcpy(buf, p, 6);
+  buf[6] = '\0';
+  return std::strtod(buf, nullptr);
 }
 
 struct FileGuard {
@@ -322,7 +388,7 @@ inline std::vector<ScoreAtom> pdbAtoms(std::istream& in, std::vector<float>* coo
       a.element.assign(el.data(), el.size());
     }
     if (coords) for (int k = 0; k < 3; ++k) coords->push_back(xyz[k]);
-    alts.push_back({d[16], len >= 60 ? std::atof(line.substr(54, 6).c_str()) : 1.0});
+    alts.push_back({d[16], len >= 60 ? structure_detail::parsePdbOcc(d + 54) : 1.0});
     anyAlt |= d[16] != ' ';
     out.push_back(std::move(a));
   }
@@ -359,9 +425,10 @@ inline void loadChainNames(const std::string& dir) {
 // files' and AF3's
 inline std::string outputChainLabel(int asym, const std::vector<std::string>& names) {
   if (asym >= 1 && asym <= (int)names.size()) return names[asym - 1];
-  std::string s;
-  for (int at = asym - 1; at >= 0; at = at / 26 - 1) s.insert(s.begin(), (char)('A' + at % 26));
-  return s;
+  char buf[16];
+  char* p = buf + sizeof(buf);
+  for (int at = asym - 1; at >= 0; at = at / 26 - 1) *--p = (char)('A' + at % 26);
+  return std::string(p, (size_t)(buf + sizeof(buf) - p));
 }
 inline std::string chainLabel(int asym) { return outputChainLabel(asym, chainNames()); }
 inline const std::map<std::string, char>& aminoAcids() {
@@ -372,7 +439,7 @@ inline const std::map<std::string, char>& aminoAcids() {
   return m;
 }
 inline bool isNucleotide(const std::string& r) {
-  return r == "A" || r == "C" || r == "G" || r == "U" || r == "DA" || r == "DC" || r == "DG" || r == "DT";
+  return structure_detail::isNucleotideView(r);
 }
 
 struct Residue { std::vector<size_t> atoms; char aa; std::string key; };
@@ -382,18 +449,33 @@ struct Residue { std::vector<size_t> atoms; char aa; std::string key; };
 struct ScoreChain { std::string id; std::vector<Residue> residues; bool protein = false, polymer = false; };
 inline std::vector<ScoreChain> scoreChains(const std::vector<ScoreAtom>& atoms) {
   std::vector<ScoreChain> chains;
+  int lastSeq = 0;
+  char lastIcode = '\0';
+  const std::string* lastRes = nullptr;
   for (size_t i = 0; i < atoms.size(); ++i) {
     const ScoreAtom& a = atoms[i];
-    if (chains.empty() || chains.back().id != a.chain) { chains.push_back({}); chains.back().id = a.chain; }
+    const bool newChain = chains.empty() || chains.back().id != a.chain;
+    if (newChain) {
+      chains.push_back({});
+      chains.back().id = a.chain;
+    }
     ScoreChain& c = chains.back();
-    std::string key = std::to_string(a.seq) + a.icode + a.res;
-    if (c.residues.empty() || c.residues.back().key != key) {
-      auto it = aminoAcids().find(a.res);
-      c.residues.push_back({ {}, it == aminoAcids().end() ? 'X' : it->second, key });
+    const bool sameRes = !newChain && lastRes != nullptr && a.seq == lastSeq && a.icode == lastIcode && *lastRes == a.res;
+    if (!sameRes) {
+      lastSeq = a.seq;
+      lastIcode = a.icode;
+      lastRes = &a.res;
+      std::string key;
+      key.reserve(16 + a.res.size());
+      structure_detail::appendInt(key, a.seq);
+      key.push_back(a.icode);
+      key.append(a.res);
+      const char aa = structure_detail::aaOneLetter(a.res);
+      c.residues.push_back({{}, aa, std::move(key)});
       // (UNK, a protein chain's unknown residue - an X in its sequence - is protein as AlphaFold 3 has it: a chain of them
       // was written a non-polymer entity of several residues, which a reader refuses)
-      if ((it != aminoAcids().end() || a.res == "UNK") && !a.het) c.protein = c.polymer = true;
-      if (isNucleotide(a.res) && !a.het) c.polymer = true;
+      if ((aa != 'X' || a.res == "UNK") && !a.het) c.protein = c.polymer = true;
+      if (structure_detail::isNucleotideView(a.res) && !a.het) c.polymer = true;
       if (a.molecule == 1) c.protein = c.polymer = true;
       if (a.molecule == 2 || a.molecule == 3) c.polymer = true;
     }
@@ -422,12 +504,19 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
   std::vector<int> entityOf(chains.size());
   std::vector<size_t> firstOfEntity;
   {
-    std::map<std::string, int> byContent;
+    std::unordered_map<std::string, int> byContent;
+    byContent.reserve(chains.size());
+    std::string key;
     for (size_t c = 0; c < chains.size(); ++c) {
-      std::string key = chains[c].polymer ? "P" : "L";
-      for (auto& r : chains[c].residues) key += " " + atoms[r.atoms[0]].comp;
-      auto it = byContent.find(key);
-      if (it == byContent.end()) { it = byContent.emplace(key, (int)firstOfEntity.size() + 1).first; firstOfEntity.push_back(c); }
+      key.clear();
+      key.reserve(chains[c].residues.size() * 4 + 2);
+      key.push_back(chains[c].polymer ? 'P' : 'L');
+      for (const auto& r : chains[c].residues) {
+        key.push_back(' ');
+        key.append(atoms[r.atoms[0]].comp);
+      }
+      auto [it, inserted] = byContent.emplace(key, (int)firstOfEntity.size() + 1);
+      if (inserted) firstOfEntity.push_back(c);
       entityOf[c] = it->second;
     }
   }
@@ -450,10 +539,11 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
     out += chains[firstOfEntity[e]].polymer ? " polymer\n" : " non-polymer\n";
   }
   // the polymers' types and sequences, and the chains' entities (what AF3's own reader requires)
-  auto dnaRes = [](const std::string& r) { return r == "DA" || r == "DC" || r == "DG" || r == "DT"; };
   auto polyType = [&](const ScoreChain& c) {
     if (c.protein) return "polypeptide(L)";
-    for (auto& r : c.residues) if (atoms[r.atoms[0]].molecule == 2 || dnaRes(atoms[r.atoms[0]].res)) return "polydeoxyribonucleotide";
+    for (const auto& r : c.residues)
+      if (atoms[r.atoms[0]].molecule == 2 || structure_detail::isDnaRes(atoms[r.atoms[0]].res))
+        return "polydeoxyribonucleotide";
     return "polyribonucleotide";
   };
   // A loop with no rows is invalid CIF; ligand-only outputs have no polymer categories.
@@ -599,7 +689,7 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
   if (std::fclose(toClose) != 0 || bad) throw std::runtime_error("cannot write " + path);      // (a full disk shows at the close)
   return order;
 }
-inline bool cifPath(const std::string& p) { return p.size() > 4 && p.substr(p.size() - 4) == ".cif"; }
+inline bool cifPath(const std::string& p) { return p.size() > 4 && p.compare(p.size() - 4, 4, ".cif") == 0; }
 
 // Preserve declared links from the featuriser's atom records, including modified residues.
 inline std::vector<std::pair<size_t, size_t>> pdbLinks(const std::string& path) {
@@ -624,6 +714,8 @@ inline std::vector<std::pair<size_t, size_t>> pdbLinks(const std::string& path) 
   std::vector<std::pair<structure_detail::LinkKey10, structure_detail::LinkKey10>> keys;
   struct Match { size_t firstIndex = 0; uint8_t count = 0; };
   std::unordered_map<structure_detail::LinkKey10, Match, structure_detail::LinkKey10Hash> needed;
+  structure_detail::LinkKey10Hash keyHash;
+  uint64_t bloom0 = 0, bloom1 = 0;
   for (size_t pos = 0; pos < n;) {
     const void* nl = std::memchr(d + pos, '\n', n - pos);
     size_t end = nl ? (size_t)((const char*)nl - d) : n;
@@ -632,6 +724,9 @@ inline std::vector<std::pair<size_t, size_t>> pdbLinks(const std::string& path) 
     if (len >= 57 && std::memcmp(d + pos, "LINK", 4) == 0) {
       auto ka = structure_detail::makeLinkKey(d + pos, 12);
       auto kb = structure_detail::makeLinkKey(d + pos, 42);
+      const size_t ha = keyHash(ka), hb = keyHash(kb);
+      bloom0 |= (uint64_t{1} << (ha & 63u)) | (uint64_t{1} << (hb & 63u));
+      bloom1 |= (uint64_t{1} << ((ha >> 6) & 63u)) | (uint64_t{1} << ((hb >> 6) & 63u));
       keys.push_back({ka, kb});
       needed.emplace(ka, Match{});
       needed.emplace(kb, Match{});
@@ -639,7 +734,7 @@ inline std::vector<std::pair<size_t, size_t>> pdbLinks(const std::string& path) 
     pos = nl ? end + 1 : n;
   }
   if (keys.empty()) return {};
-  // Pass 2: match only the sparse set of atom keys referenced by LINK records.
+  // Pass 2: match only the sparse set of atom keys referenced by LINK records (bloom-filtered before hash lookup).
   size_t index = 0;
   for (size_t pos = 0; pos < n;) {
     const void* nl = std::memchr(d + pos, '\n', n - pos);
@@ -647,10 +742,14 @@ inline std::vector<std::pair<size_t, size_t>> pdbLinks(const std::string& path) 
     size_t len = end - pos;
     if (len > 0 && d[pos + len - 1] == '\r') --len;
     if (len >= 27 && (std::memcmp(d + pos, "ATOM", 4) == 0 || std::memcmp(d + pos, "HETATM", 6) == 0)) {
-      auto it = needed.find(structure_detail::makeLinkKey(d + pos, 12));
-      if (it != needed.end()) {
-        if (it->second.count == 0) it->second.firstIndex = index;
-        if (it->second.count < 2) ++it->second.count;
+      const auto k = structure_detail::makeLinkKey(d + pos, 12);
+      const size_t hk = keyHash(k);
+      if ((bloom0 & (uint64_t{1} << (hk & 63u))) && (bloom1 & (uint64_t{1} << ((hk >> 6) & 63u)))) {
+        auto it = needed.find(k);
+        if (it != needed.end()) {
+          if (it->second.count == 0) it->second.firstIndex = index;
+          if (it->second.count < 2) ++it->second.count;
+        }
       }
       ++index;
     }
