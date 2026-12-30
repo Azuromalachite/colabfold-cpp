@@ -250,10 +250,7 @@ static int resolveMain(int argc, char** argv) {
           named = source;
         }
         std::string file = out + "/template-" + std::to_string(k) + (lf::looksLikeCif(text) ? ".cif" : ".pdb");
-        FILE* f = fopen(file.c_str(), "wb");
-        if (!f) throw std::runtime_error("cannot write " + file);
-        fwrite(text.data(), 1, text.size(), f);
-        fclose(f);
+        lf::writeText(file, text);
         entry = "{\"chain\": " + std::to_string(rows[k].chain) + ", \"kind\": " + jsonString(kind) + ", \"file\": " + jsonString(file)
               + ", \"chainId\": " + (hasChainId ? jsonString(chainId) : "null") + ", \"source\": " + jsonString(named) + "}";
       }
