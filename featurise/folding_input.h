@@ -293,19 +293,22 @@ inline void validateMsa(const std::string& text, size_t length, const std::strin
   check();
 }
 
+inline bool isIsoDateString(std::string_view date) {
+  if (date.size() != 10 || date[4] != '-' || date[7] != '-') return false;
+  for (size_t i = 0; i < date.size(); ++i)
+    if (i != 4 && i != 7 && !std::isdigit((unsigned char)date[i])) return false;
+  const int year = (date[0] - '0') * 1000 + (date[1] - '0') * 100 + (date[2] - '0') * 10 + (date[3] - '0');
+  const int month = (date[5] - '0') * 10 + (date[6] - '0');
+  const int day = (date[8] - '0') * 10 + (date[9] - '0');
+  const int days[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
+  return year > 0 && month >= 1 && month <= 12 && day >= 1 &&
+      day <= days[month] + (month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+}
+
 inline void templateDate(const Block& block, const std::string& cutoff) {
   if (cutoff.empty()) return;
   // CIF dates use ISO order, so the oldest revision is also the lexical minimum.
-  auto valid = [](const std::string& date) {
-    if (date.size() != 10 || date[4] != '-' || date[7] != '-') return false;
-    for (size_t i = 0; i < date.size(); ++i)
-      if (i != 4 && i != 7 && !std::isdigit((unsigned char)date[i])) return false;
-    const int year = std::stoi(date.substr(0,4)), month = std::stoi(date.substr(5,2)), day = std::stoi(date.substr(8,2));
-    const int days[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
-    return year > 0 && month >= 1 && month <= 12 && day >= 1 &&
-        day <= days[month] + (month == 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
-  };
-  if (!valid(cutoff)) throw std::runtime_error("max-template-date must be YYYY-MM-DD");
+  if (!isIsoDateString(cutoff)) throw std::runtime_error("max-template-date must be YYYY-MM-DD");
   std::string released;
   for (const auto& field : {std::pair{"pdbx_audit_revision_history", "revision_date"},
                             std::pair{"database_PDB_rev", "date"}}) {
@@ -314,8 +317,253 @@ inline void templateDate(const Block& block, const std::string& cutoff) {
     for (const auto& date : cat->second.at(field.second))
       if (!absent(date) && (released.empty() || date < released)) released = date;
   }
-  if (!valid(released)) throw std::runtime_error("Template release date is unknown; cannot enforce max-template-date");
+  if (!isIsoDateString(released)) throw std::runtime_error("Template release date is unknown; cannot enforce max-template-date");
   if (released > cutoff) throw std::runtime_error("Template release date exceeds max-template-date");
+}
+
+// Zero-allocation streaming strict CIF validator & release-date scanner for template mmCIFs.
+// Returns true iff the text is a strictly valid single-block CIF (matching rfd4p::cif::parseBlock(text, true));
+// on any syntax error, duplicate field, or unusual construct, returns false so the caller falls back to cif(text)
+// for byte-identical exception diagnostics.
+inline bool tryValidateTemplateCifFast(std::string_view text, bool needDate,
+                                       bool& outHasAtomSite, std::string& outMinDate) {
+  outHasAtomSite = false;
+  outMinDate.clear();
+  const char* const d = text.data();
+  const size_t n = text.size();
+  size_t pos = 0;
+  bool atLineStart = true;
+
+  auto eqCI = [](const char* p, const char* target, size_t len) noexcept {
+    for (size_t k = 0; k < len; ++k) {
+      char c = p[k];
+      if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+      if (c != target[k]) return false;
+    }
+    return true;
+  };
+  static constexpr uint8_t kLineCls[256] = {
+    0,0,0,0,0,0,0,0, 0,1,2,0,0,2,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,4,3,0,0,0,4, 0,0,0,0,0,0,0,0,
+  };
+  static constexpr uint8_t kWordStop[256] = {
+    0,0,0,0,0,0,0,0, 0,1,1,0,0,1,0,0,
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+    1,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+  };
+  struct Tok {
+    std::string_view sv{};
+    uint8_t quoted = 0;
+    uint8_t ctrl = 0;  // 0=val, 1=data_, 2=save_, 3=loop_, 4=stop_, 5=global_, 6=tag('_')
+  };
+  auto nextTok = [&](Tok& t, bool& ok) -> bool {
+    ok = true;
+    while (pos < n) {
+      if (atLineStart && d[pos] == ';') {
+        size_t end = pos + 1;
+        bool closed = false;
+        while (end < n) {
+          if ((d[end] == '\n' || d[end] == '\r') && end + 1 < n) {
+            size_t next = end + 1;
+            if (d[end] == '\r' && next < n && d[next] == '\n') ++next;
+            if (next < n && d[next] == ';') {
+              t = {std::string_view(d + pos + 1, end - pos - 1), 1, 0};
+              pos = next + 1;
+              atLineStart = false;
+              closed = true;
+              break;
+            }
+          }
+          ++end;
+        }
+        if (!closed) { ok = false; return false; }
+        return true;
+      }
+      const char ch = d[pos];
+      if (ch == '\n' || ch == '\r') { atLineStart = true; ++pos; continue; }
+      if (ch == ' ' || ch == '\t') { atLineStart = false; ++pos; continue; }
+      atLineStart = false;
+      if (ch == '#') {
+        const char* nl = (const char*)std::memchr(d + pos, '\n', n - pos);
+        const char* cr = (const char*)std::memchr(d + pos, '\r', nl ? (size_t)(nl - (d + pos)) : (n - pos));
+        if (cr) pos = (size_t)(cr - d);
+        else if (nl) pos = (size_t)(nl - d);
+        else pos = n;
+        continue;
+      }
+      if (ch == '\'' || ch == '"') {
+        size_t j = pos + 1;
+        while (j < n) {
+          const char* q = (const char*)std::memchr(d + j, ch, n - j);
+          if (!q) { j = n; break; }
+          j = (size_t)(q - d);
+          const char nx = j + 1 < n ? d[j + 1] : ' ';
+          if (nx == ' ' || nx == '\t' || nx == '\n' || nx == '\r') break;
+          ++j;
+        }
+        if (j == n) { ok = false; return false; }
+        t = {std::string_view(d + pos + 1, j - pos - 1), 1, 0};
+        pos = j + 1;
+        return true;
+      }
+      size_t j = pos + 1;
+      while (j < n && kWordStop[(unsigned char)d[j]] == 0) ++j;
+      const std::string_view sv(d + pos, j - pos);
+      uint8_t ctrl = 0;
+      if (sv[0] == '_') ctrl = 6;
+      else if (sv.size() >= 5 && sv[4] == '_') {
+        if (eqCI(sv.data(), "data_", 5)) ctrl = 1;
+        else if (eqCI(sv.data(), "save_", 5)) ctrl = 2;
+        else if (sv.size() == 5 && eqCI(sv.data(), "loop_", 5)) ctrl = 3;
+        else if (sv.size() == 5 && eqCI(sv.data(), "stop_", 5)) ctrl = 4;
+      } else if (sv.size() == 7 && sv[6] == '_' && eqCI(sv.data(), "global_", 7)) {
+        ctrl = 5;
+      }
+      t = {sv, 0, ctrl};
+      pos = j;
+      return true;
+    }
+    return false;
+  };
+  auto updateDate = [&](std::string_view sv) {
+    if (sv.empty() || sv == "." || sv == "?") return;
+    if (outMinDate.empty() || sv < std::string_view(outMinDate)) outMinDate.assign(sv.data(), sv.size());
+  };
+
+  std::unordered_set<std::string> lowerHeaders;
+  lowerHeaders.reserve(64);
+  auto checkHdr = [&](std::string_view hv, bool& isDateField) -> bool {
+    isDateField = false;
+    const size_t dot = hv.find('.');
+    if (dot == std::string_view::npos) return false;
+    std::string low(hv.size(), '\0');
+    for (size_t k = 0; k < hv.size(); ++k) {
+      unsigned char c = (unsigned char)hv[k];
+      if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+      low[k] = (char)c;
+    }
+    if (!lowerHeaders.insert(low).second) return false;
+    const std::string_view cat(low.data() + 1, dot - 1);
+    const std::string_view col(low.data() + dot + 1, low.size() - dot - 1);
+    if (cat == "atom_site") outHasAtomSite = true;
+    else if (needDate &&
+             ((cat == "pdbx_audit_revision_history" && col == "revision_date") ||
+              (cat == "database_pdb_rev" && col == "date"))) {
+      isDateField = true;
+    }
+    return true;
+  };
+
+  size_t blocks = 0;
+  Tok cur;
+  bool lexOk = true;
+  bool hasCur = nextTok(cur, lexOk);
+  if (!lexOk) return false;
+  while (hasCur) {
+    if (!cur.quoted && cur.ctrl == 1) {
+      ++blocks;
+      if (blocks > 1) return false;
+      hasCur = nextTok(cur, lexOk);
+      if (!lexOk) return false;
+      continue;
+    }
+    if (!blocks) return false;
+    if (!cur.quoted && cur.ctrl == 3) {
+      hasCur = nextTok(cur, lexOk);
+      if (!lexOk) return false;
+      size_t ncols = 0;
+      uint64_t dateColMask = 0;
+      bool hasWideDateCol = false;
+      std::vector<size_t> wideDateCols;
+      while (hasCur && !cur.quoted && cur.ctrl == 6) {
+        bool isDate = false;
+        if (!checkHdr(cur.sv, isDate)) return false;
+        if (isDate) {
+          if (ncols < 64) dateColMask |= (1ULL << ncols);
+          else { hasWideDateCol = true; wideDateCols.push_back(ncols); }
+        }
+        ++ncols;
+        hasCur = nextTok(cur, lexOk);
+        if (!lexOk) return false;
+      }
+      if (!ncols) return false;
+      const bool anyDate = (dateColMask != 0) || hasWideDateCol;
+      size_t valCount = 0;
+      while (hasCur && (cur.quoted || cur.ctrl == 0)) {
+        for (size_t c = 0; c < ncols && hasCur && (cur.quoted || cur.ctrl == 0); ++c) {
+          if (anyDate) {
+            if (c < 64) {
+              if ((dateColMask >> c) & 1ULL) updateDate(cur.sv);
+            } else if (hasWideDateCol &&
+                       std::find(wideDateCols.begin(), wideDateCols.end(), c) != wideDateCols.end()) {
+              updateDate(cur.sv);
+            }
+          }
+          ++valCount;
+          if (c + 1 < ncols) {
+            hasCur = nextTok(cur, lexOk);
+            if (!lexOk) return false;
+          } else {
+            // Fast-path complete plain unquoted loop rows directly without string copies or allocations.
+            while (!anyDate && ncols <= 64 && pos < n) {
+              size_t p = pos;
+              bool ls = atLineStart;
+              while (p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\r' || d[p] == '\n')) {
+                if (d[p] == '\n' || d[p] == '\r') ls = true;
+                ++p;
+              }
+              if (p >= n || !ls || d[p] == ';') break;
+              const char* nl = (const char*)std::memchr(d + p, '\n', n - p);
+              const size_t lineEnd = nl ? (size_t)(nl - d) : n;
+              size_t q = p;
+              size_t cnt = 0;
+              bool plainOk = true;
+              while (q < lineEnd) {
+                const uint8_t cls = kLineCls[(unsigned char)d[q]];
+                if (cls == 1) { ++q; continue; }
+                if (cls == 2) {
+                  if (q + 1 == lineEnd) { ++q; continue; }
+                  plainOk = false;
+                  break;
+                }
+                if (cls >= 3) { plainOk = false; break; }
+                size_t e = q + 1;
+                while (e < lineEnd && kWordStop[(unsigned char)d[e]] == 0) ++e;
+                const size_t wlen = e - q;
+                if (d[q] == '_' || (wlen >= 5 && d[q + 4] == '_') || (wlen == 7 && d[q + 6] == '_') || cnt >= ncols) {
+                  plainOk = false;
+                  break;
+                }
+                ++cnt;
+                q = e;
+              }
+              if (!plainOk || cnt != ncols) break;
+              valCount += ncols;
+              pos = nl ? lineEnd + 1 : n;
+              atLineStart = (nl != nullptr);
+            }
+            hasCur = nextTok(cur, lexOk);
+            if (!lexOk) return false;
+          }
+        }
+      }
+      if (valCount == 0 || valCount % ncols != 0) return false;
+      continue;
+    }
+    if (!cur.quoted && cur.ctrl == 6) {
+      bool isDate = false;
+      if (!checkHdr(cur.sv, isDate)) return false;
+      Tok val;
+      if (!nextTok(val, lexOk) || !lexOk || (!val.quoted && val.ctrl != 0)) return false;
+      if (isDate) updateDate(val.sv);
+      hasCur = nextTok(cur, lexOk);
+      if (!lexOk) return false;
+      continue;
+    }
+    return false;
+  }
+  return blocks == 1;
 }
 
 inline void resolveFileField(Json& body, const char* inlineKey, const char* pathKey, const fs::path& source,
@@ -405,21 +653,51 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
         keys(t, {"mmcif", "mmcifPath", "queryIndices", "templateIndices", "coordinateTarget"}, "template");
         resolveFileField(t, "mmcif", "mmcifPath", source, sandboxPaths);
         const auto text = string(t.get("mmcif"), "template mmcif");
-        auto block = cif(text);
-        if (!block.count("atom_site")) throw std::runtime_error("Template has no atom sites");
         const auto* target = t.get("coordinateTarget");
-        if (!target || !target->b) templateDate(block, cutoff);
+        const bool checkDate = (!target || !target->b) && !cutoff.empty();
+        bool hasAtomSite = false;
+        std::string minDate;
+        if (tryValidateTemplateCifFast(text, checkDate, hasAtomSite, minDate)) {
+          if (!hasAtomSite) throw std::runtime_error("Template has no atom sites");
+          if (checkDate) {
+            if (!isIsoDateString(cutoff)) throw std::runtime_error("max-template-date must be YYYY-MM-DD");
+            if (!isIsoDateString(minDate))
+              throw std::runtime_error("Template release date is unknown; cannot enforce max-template-date");
+            if (minDate > cutoff) throw std::runtime_error("Template release date exceeds max-template-date");
+          }
+        } else {
+          auto block = cif(text);
+          if (!block.count("atom_site")) throw std::runtime_error("Template has no atom sites");
+          if (!target || !target->b) templateDate(block, cutoff);
+        }
         const auto *q = t.get("queryIndices"), *ti = t.get("templateIndices");
         // Match the common reader's AlphaFold < 3.0.4 empty-map compatibility.
         static const Json emptyIndices = array();
         if (ti && ti->isNull() && q && q->isArray() && q->a.empty()) ti = &emptyIndices;
         if (!q || !ti || !q->isArray() || !ti->isArray() || q->a.size() != ti->a.size())
           throw std::runtime_error("Template queryIndices and templateIndices must be two lists of one length");
-        std::set<int> queries, targets;
-        for (size_t i = 0; i < q->a.size(); ++i) {
-          int qi = integer(q->a[i], "queryIndices"), tj = integer(ti->a[i], "templateIndices");
-          if (qi >= (int)sequence.size() || !queries.insert(qi).second || !targets.insert(tj).second)
+        const size_t nMap = q->a.size();
+        std::vector<uint8_t> seenQuery(sequence.size(), 0);
+        std::vector<uint8_t> seenTargetSmall;
+        std::unordered_set<int> seenTargetLarge;
+        constexpr int kTargetBitsetLimit = 65536;
+        if (nMap > 0) seenTargetSmall.assign(std::min<size_t>(nMap * 2 + 64, (size_t)kTargetBitsetLimit), 0);
+        for (size_t i = 0; i < nMap; ++i) {
+          const int qi = integer(q->a[i], "queryIndices"), tj = integer(ti->a[i], "templateIndices");
+          if (qi >= (int)sequence.size() || seenQuery[(size_t)qi])
             throw std::runtime_error("Template mapping contains duplicate or out-of-range indices");
+          seenQuery[(size_t)qi] = 1;
+          if (tj < kTargetBitsetLimit) {
+            if ((size_t)tj >= seenTargetSmall.size()) {
+              size_t newSz = std::min<size_t>((size_t)kTargetBitsetLimit, std::max<size_t>((size_t)tj + 1, seenTargetSmall.size() * 2));
+              seenTargetSmall.resize(newSz, 0);
+            }
+            if (seenTargetSmall[(size_t)tj])
+              throw std::runtime_error("Template mapping contains duplicate or out-of-range indices");
+            seenTargetSmall[(size_t)tj] = 1;
+          } else if (!seenTargetLarge.insert(tj).second) {
+            throw std::runtime_error("Template mapping contains duplicate or out-of-range indices");
+          }
         }
       }
     }
