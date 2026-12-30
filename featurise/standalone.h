@@ -522,7 +522,7 @@ inline std::string af2WarmShape(const Args& args) {
   const size_t templates = af2TemplateSpecs(args).size();
   int maxMsa = af2MsaLimit(args, templates || !args.option("template-search-chains").empty());
   int maxExtra = atoi(args.option("max-extra", "1024").c_str());
-  if (args.has("search")) depth = maxMsa + maxExtra;          // (a search is usually deep)
+  if (args.has("search")) depth = (int)std::min((long long)maxMsa + maxExtra, (long long)INT_MAX);  // (a search is usually deep; both limits reach INT32_MAX)
   int n = std::min(depth, maxMsa), e = std::max(1, std::min(depth - n, maxExtra));
   return std::to_string(residues) + "," + std::to_string(n) + "," + std::to_string(e) + "," + std::to_string(templates);
 }
