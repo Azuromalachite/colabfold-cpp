@@ -630,12 +630,12 @@ inline Graph parseSmiles(const std::string& text, bool rdkitHydrogens = false) {
       openRings.erase(open);
       char here = pending;
       pending = 0;
+      // A ring bond written with a different symbol at each end takes the OPENER's, which is what
+      // RDKit's SMILES parser does and so what genuine Boltz-2 produces: "C=1CCC#1" closes double,
+      // "C#1CCC=1" closes triple. An aromatic opener stays aromatic and is kekulised later, so
+      // "C:1CCC-1" also closes double. Refusing the molecule here lost three fixture rows that
+      // Boltz-2 standardises, and silently dropping to the closer's symbol would change the order.
       char symbol = o.symbol != 0 ? o.symbol : here;
-      if (o.symbol != 0 && here != 0 && o.symbol != here) {
-        if (!(isDirection(o.symbol) && isDirection(here)))
-          fail("ring bond " + label + " is " + std::string(1, o.symbol) + " at one end and " + std::string(1, here) + " at the other");
-        symbol = o.symbol;
-      }
       bool bothAromatic = g.atoms[o.atom].aromatic && g.atoms[previous].aromatic;
       double order = symbol == 0 ? (bothAromatic ? 1.5 : 1) : bondSymbolOrder(symbol);
       char direction = isDirection(o.symbol) ? o.symbol : (isDirection(here) ? (here == '/' ? '\\' : '/') : 0);
