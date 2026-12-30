@@ -73,6 +73,28 @@ int main() {
     assert(f.bondMask[0 * 3 + 1] == 0 && f.bondMask[0 * 3 + 2] == 0);
   }
 
+  // 1b. Interleaved borrowers with fillResIdGaps=true AND out-of-range bond endpoints:
+  //     must use the same validated molecular graph in direct-edge, connectivity, and path passes.
+  for (bool fillGaps : {false, true}) {
+    AtomArray a = makeSimpleArray(5);
+    // Tokens: 0 (direct, res 1), 1 (borrower -> 0, res 2), 2 (direct, res 3),
+    //         3 (borrower -> 2, res 4), 4 (direct, res 5).
+    a.insertionSourceIdx = {-1, 0, -1, 2, -1};
+    a.site.atomName = {"SG", "CA", "SG", "CA", "SG"};
+    a.site.resName = {"CYS", "ALA", "CYS", "ALA", "CYS"};
+    a.bonds.push_back({0, 2, 1});
+    a.bonds.push_back({2, 4, 1});
+    a.bonds.push_back({-1, 2, 1});   // out-of-range negative endpoint
+    a.bonds.push_back({0, 99, 1});   // out-of-range upper endpoint
+    const auto f = rfd4p::atoms::computeTokenBondFeatures(a, 64, fillGaps);
+    assert(f.n == 5);
+    assert(f.bondMask[0 * 5 + 2] == 1 && f.bondMask[2 * 5 + 4] == 1);
+    assert(f.pathLength[0 * 5 + 2] == 1 && f.pathLength[2 * 5 + 4] == 1);
+    assert(f.pathLength[0 * 5 + 4] == 2 && f.pathLength[4 * 5 + 0] == 2);
+    // Borrowers inherit from their direct source tokens without corrupting direct rows.
+    assert(f.bondMask[1 * 5 + 2] == 0 && f.bondMask[3 * 5 + 4] == 0);
+  }
+
   // 2. Invalid insertionSourceIdx (out of range, negative < -1, or borrower->borrower) must throw.
   {
     AtomArray a = makeSimpleArray(3);

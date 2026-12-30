@@ -2365,6 +2365,9 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     for (int i = tokenBounds[t]; i < tokenBounds[t + 1]; ++i) isDirectAtom[i] = 1;
   }
 
+  auto validBond = [&](const cif::Bond& b) {
+    return b.u >= 0 && (size_t)b.u < nAtoms && b.v >= 0 && (size_t)b.v < nAtoms;
+  };
   vector<int> edgeTok1, edgeTok2, edgeBt, edgeAtom1, edgeAtom2;
   edgeTok1.reserve(a.bonds.size());
   edgeTok2.reserve(a.bonds.size());
@@ -2372,7 +2375,7 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
   edgeAtom1.reserve(a.bonds.size());
   edgeAtom2.reserve(a.bonds.size());
   for (const cif::Bond& b : a.bonds) {
-    if (b.u < 0 || (size_t)b.u >= nAtoms || b.v < 0 || (size_t)b.v >= nAtoms) continue;
+    if (!validBond(b)) continue;
     if (!isDirectAtom[b.u] || !isDirectAtom[b.v]) continue;
     const int d1 = globalToDirect[(size_t)atomToToken[b.u]];
     const int d2 = globalToDirect[(size_t)atomToToken[b.v]];
@@ -2517,7 +2520,10 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
       const int rx = findComp(x), ry = findComp(y);
       if (rx != ry) comp[ry] = rx;
     };
-    for (const cif::Bond& b : a.bonds) unionComp(atomToRes[b.u], atomToRes[b.v]);
+    for (const cif::Bond& b : a.bonds) {
+      if (!validBond(b)) continue;
+      unionComp(atomToRes[b.u], atomToRes[b.v]);
+    }
 
     vector<int> resIds(nRes);
     std::map<int, std::map<string, vector<int>>> grpChainMembers;
@@ -2530,6 +2536,7 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     allTok1.reserve(a.bonds.size());
     allTok2.reserve(a.bonds.size());
     for (const cif::Bond& b : a.bonds) {
+      if (!validBond(b)) continue;
       const int t1 = atomToToken[b.u], t2 = atomToToken[b.v];
       if (t1 != t2) { allTok1.push_back(t1); allTok2.push_back(t2); }
     }
