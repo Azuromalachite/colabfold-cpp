@@ -226,6 +226,8 @@ inline std::vector<std::vector<int>> automorphismsCore(
     const std::vector<int>& initCls, const std::vector<Bond>& edges,
     const std::vector<double>& labels, int max, int knownNumClasses = -1) {
   const int n = (int)initCls.size();
+  if (labels.size() < edges.size())
+    throw std::invalid_argument("automorphisms: labels size smaller than edges size");
   std::vector<int> identity(n);
   for (int i = 0; i < n; ++i) identity[i] = i;
   if (n <= 1 || max <= 0) return {identity};
@@ -248,7 +250,11 @@ inline std::vector<std::vector<int>> automorphismsCore(
     cls = initCls;
     numClasses = knownNumClasses;
     scratchOff.assign((size_t)numClasses + 1, 0);
-    for (int i = 0; i < n; ++i) ++scratchOff[(size_t)cls[i] + 1];
+    for (int i = 0; i < n; ++i) {
+      if (cls[i] < 0 || cls[i] >= numClasses)
+        throw std::out_of_range("automorphisms: initial class index out of range");
+      ++scratchOff[(size_t)cls[i] + 1];
+    }
     for (int c = 0; c < numClasses; ++c) scratchOff[(size_t)c + 1] += scratchOff[(size_t)c];
     active.reserve((size_t)numClasses);
     for (int c = 0; c < numClasses; ++c) {
@@ -328,6 +334,8 @@ inline std::vector<std::vector<int>> automorphismsCore(
   bool simpleGraph = true;
   for (size_t k = 0; k < nEdges; ++k) {
     const int u = edges[k].i, v = edges[k].j;
+    if (u < 0 || u >= n || v < 0 || v >= n)
+      throw std::out_of_range("automorphisms: edge vertex index out of range");
     edgeLid[k] = labelIdOf(labels[k]);
     if (u == v) simpleGraph = false;
     ++adjOff[(size_t)u + 1];
@@ -850,6 +858,8 @@ inline std::vector<std::vector<int>> automorphisms(const std::vector<std::string
                                                    const std::vector<Bond>& edges,
                                                    const std::vector<double>& labels, int max = 1000) {
   const int n = (int)colour.size();
+  if (labels.size() < edges.size())
+    throw std::invalid_argument("automorphisms: labels size smaller than edges size");
   if (n <= 1 || max <= 0) {
     std::vector<int> identity(n);
     for (int i = 0; i < n; ++i) identity[i] = i;
@@ -884,12 +894,17 @@ inline std::vector<std::vector<int>> automorphisms(const std::vector<std::string
 
 /** `count_heavy_neighbors`. */
 inline std::vector<int> heavyNeighbours(const View& v) {
-  std::vector<int> c(v.n, 0);
+  if (v.n < 0) throw std::invalid_argument("heavyNeighbours: negative atom count");
+  if (v.element.size() < (size_t)v.n)
+    throw std::invalid_argument("heavyNeighbours: element size smaller than atom count");
+  std::vector<int> c((size_t)v.n, 0);
   auto hydrogen = [](const std::string& e) { return e == "H" || e == "D" || e == "T"; };
   for (const Bond& b : v.bonds) {
-    if (hydrogen(v.element[b.i]) || hydrogen(v.element[b.j])) continue;
-    ++c[b.i];
-    ++c[b.j];
+    if (b.i < 0 || b.i >= v.n || b.j < 0 || b.j >= v.n)
+      throw std::out_of_range("heavyNeighbours: bond atom index out of range");
+    if (hydrogen(v.element[(size_t)b.i]) || hydrogen(v.element[(size_t)b.j])) continue;
+    ++c[(size_t)b.i];
+    ++c[(size_t)b.j];
   }
   return c;
 }
@@ -916,29 +931,36 @@ struct UnitPartition {
 
 inline void bucketUnitBonds(const View& v, UnitPartition& up, const std::vector<uint8_t>* activeUnitMask = nullptr) {
   const int n = v.n;
+  if (n < 0) throw std::invalid_argument("bucketUnitBonds: negative atom count");
   const size_t nUnits = up.numUnits();
-  std::vector<int> atomUnit(n, -1), atomLocal(n, -1);
+  if (activeUnitMask && activeUnitMask->size() < nUnits)
+    throw std::invalid_argument("bucketUnitBonds: activeUnitMask size mismatch");
+  std::vector<int> atomUnit((size_t)n, -1), atomLocal((size_t)n, -1);
   for (size_t u = 0; u < nUnits; ++u) {
     if (activeUnitMask && !(*activeUnitMask)[u]) continue;
     const int beg = up.unitOff[u], end = up.unitOff[u + 1];
     for (int k = beg; k < end; ++k) {
       const int g = up.unitAtoms[(size_t)k];
-      atomUnit[g] = (int)u;
-      atomLocal[g] = k - beg;
+      if (g < 0 || g >= n)
+        throw std::out_of_range("bucketUnitBonds: unit atom index out of range");
+      atomUnit[(size_t)g] = (int)u;
+      atomLocal[(size_t)g] = k - beg;
     }
   }
   up.bondOff.assign(nUnits + 1, 0);
   for (const Bond& b : v.bonds) {
-    const int ua = atomUnit[b.i];
-    if (ua >= 0 && ua == atomUnit[b.j]) ++up.bondOff[(size_t)ua + 1];
+    if (b.i < 0 || b.i >= n || b.j < 0 || b.j >= n)
+      throw std::out_of_range("bucketUnitBonds: bond atom index out of range");
+    const int ua = atomUnit[(size_t)b.i];
+    if (ua >= 0 && ua == atomUnit[(size_t)b.j]) ++up.bondOff[(size_t)ua + 1];
   }
   for (size_t u = 0; u < nUnits; ++u) up.bondOff[u + 1] += up.bondOff[u];
   up.unitBonds.resize((size_t)up.bondOff[nUnits]);
   std::vector<int> cur(up.bondOff.begin(), up.bondOff.begin() + static_cast<std::ptrdiff_t>(nUnits));
   for (const Bond& b : v.bonds) {
-    const int ua = atomUnit[b.i];
-    if (ua >= 0 && ua == atomUnit[b.j]) {
-      up.unitBonds[(size_t)cur[(size_t)ua]++] = {atomLocal[b.i], atomLocal[b.j], b.type};
+    const int ua = atomUnit[(size_t)b.i];
+    if (ua >= 0 && ua == atomUnit[(size_t)b.j]) {
+      up.unitBonds[(size_t)cur[(size_t)ua]++] = {atomLocal[(size_t)b.i], atomLocal[(size_t)b.j], b.type};
     }
   }
 }
