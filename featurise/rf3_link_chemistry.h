@@ -177,6 +177,8 @@ struct Graph {
       offset.push_back((int)name.size());
       const uint8_t fin = rs[r].finite ? 1u : 0u;
       const size_t n = rs[r].names.size();
+      if (rs[r].elements.size() != n || rs[r].charges.size() != n || rs[r].leaving.size() != n)
+        throw std::runtime_error("linkchem: mismatched LinkResidue column lengths in " + rs[r].code);
       for (size_t k = 0; k < n; ++k) {
         res.push_back((int)r);
         name.emplace_back(rs[r].names[k]);
@@ -193,10 +195,19 @@ struct Graph {
     inter.reserve(links.size());
     for (size_t r = 0; r < rs.size(); ++r) {
       const int off = offset[r];
-      for (const auto& b : rs[r].bonds)
+      const int n = (int)rs[r].names.size();
+      for (const auto& b : rs[r].bonds) {
+        if (b.i < 0 || b.i >= n || b.j < 0 || b.j >= n)
+          throw std::runtime_error("linkchem: intra-residue bond index out of range in " + rs[r].code);
         add(off + b.i, off + b.j, b.order, b.aromatic ? AROMATIC : typeOf(b.order));
+      }
     }
     for (const auto& l : links) {
+      if (l.ra < 0 || (size_t)l.ra >= rs.size() || l.rb < 0 || (size_t)l.rb >= rs.size())
+        throw std::runtime_error("linkchem: LinkBond residue index out of range");
+      if (l.a < 0 || (size_t)l.a >= rs[(size_t)l.ra].names.size() ||
+          l.b < 0 || (size_t)l.b >= rs[(size_t)l.rb].names.size())
+        throw std::runtime_error("linkchem: LinkBond atom index out of range");
       const int ia = offset[l.ra] + l.a, ib = offset[l.rb] + l.b;
       if (bondIdx.find(packKey(ia, ib)) >= 0) continue;   // (biotite's BondList keeps one bond per atom pair)
       add(ia, ib, l.order, typeOf(l.order));
@@ -429,8 +440,14 @@ inline bool residueHasLeaving(const LinkResidue& r) noexcept {
 }
 
 inline std::vector<std::vector<int>> residueNeighbours(const LinkResidue& r) {
-  std::vector<std::vector<int>> nbrs(r.names.size());
-  for (const auto& b : r.bonds) { nbrs[(size_t)b.i].push_back(b.j); nbrs[(size_t)b.j].push_back(b.i); }
+  const int n = (int)r.names.size();
+  std::vector<std::vector<int>> nbrs((size_t)n);
+  for (const auto& b : r.bonds) {
+    if (b.i < 0 || b.i >= n || b.j < 0 || b.j >= n)
+      throw std::runtime_error("linkchem: residue bond index out of range in " + r.code);
+    nbrs[(size_t)b.i].push_back(b.j);
+    nbrs[(size_t)b.j].push_back(b.i);
+  }
   return nbrs;
 }
 
@@ -866,7 +883,7 @@ inline void validate(const Graph& g, const std::vector<int>& impacted) {
     const int q = g.charge[(size_t)a];
     if (rdkitValidValenceView(el, q, deg)) continue;
     bool completes = false;
-    for (int h = 1; h <= 4 && !completes; ++h) completes = rdkitValidValenceView(el, q, deg + h);
+    for (int h = 1; h <= 4 && deg + h <= 12 && !completes; ++h) completes = rdkitValidValenceView(el, q, deg + h);
     if (completes) continue;
     throw std::runtime_error("rosettafold3 refuses this bond, as atomworks does: unresolved link valence at " + g.where(a)
                              + " (element=" + std::string(el) + ", charge=" + std::to_string(q)
@@ -887,10 +904,18 @@ inline int inferLinkOrder(const LinkResidue& a, const std::string& aName, const 
   const std::string* nameArr[2] = {&aName, &bName};
   int idxArr[2] = {-1, -1};
   for (int p = 0; p < 2; ++p) {
-    const auto f = std::find(resArr[p]->names.begin(), resArr[p]->names.end(), *nameArr[p]);
-    if (f == resArr[p]->names.end())
-      throw std::runtime_error("Cannot infer link order: missing CCD atom " + resArr[p]->code + "/" + *nameArr[p]);
-    idxArr[p] = (int)(f - resArr[p]->names.begin());
+    const LinkResidue& res = *resArr[p];
+    const size_t n = res.names.size();
+    if (res.elements.size() != n || res.charges.size() != n || res.leaving.size() != n)
+      throw std::runtime_error("Cannot infer link order: mismatched LinkResidue column lengths in " + res.code);
+    for (const auto& bond : res.bonds) {
+      if (bond.i < 0 || (size_t)bond.i >= n || bond.j < 0 || (size_t)bond.j >= n)
+        throw std::runtime_error("Cannot infer link order: bond index out of range in " + res.code);
+    }
+    const auto f = std::find(res.names.begin(), res.names.end(), *nameArr[p]);
+    if (f == res.names.end())
+      throw std::runtime_error("Cannot infer link order: missing CCD atom " + res.code + "/" + *nameArr[p]);
+    idxArr[p] = (int)(f - res.names.begin());
   }
   std::vector<uint8_t> leavingMask[2];
   std::vector<int> stamp, queue, comp;
