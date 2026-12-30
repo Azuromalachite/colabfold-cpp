@@ -1952,7 +1952,7 @@ inline void centreAndRotateInto(const std::vector<double>& x, const std::vector<
     w += 1;
     c0 += xp[a * 3]; c1 += xp[a * 3 + 1]; c2 += xp[a * 3 + 2];
   }
-  c0 /= w; c1 /= w; c2 /= w;
+  if (w > 0.0) { c0 /= w; c1 /= w; c2 /= w; }
   out.resize(x.size());
   if (x.size() > n * 3) std::fill(out.begin() + n * 3, out.end(), 0.0);
   double* op = out.data();
@@ -2440,7 +2440,7 @@ inline Particles steeredSample(const Denoise& denoise, const Tables& tables, con
         wSum += 1.0;
         ctr[0] += xp[a * 3]; ctr[1] += xp[a * 3 + 1]; ctr[2] += xp[a * 3 + 2];
       }
-      ctr[0] /= wSum; ctr[1] /= wSum; ctr[2] /= wSum;
+      if (wSum > 0.0) { ctr[0] /= wSum; ctr[1] /= wSum; ctr[2] /= wSum; }
       const auto& rp = rot[p];
       const auto& tp = trans[p];
       scratchX[p].resize(x[p].size());

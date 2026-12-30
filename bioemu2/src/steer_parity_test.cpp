@@ -270,6 +270,55 @@ static void testNearPairsAndEnergies() {
 }
 
 static void testSafetyGuards() {
+  // centreAndRotate with all-zero mask must not divide 0/0 -> NaN.
+  {
+    const std::vector<double> x = {1.0, 2.0, 3.0,  4.0, 5.0, 6.0};
+    const std::vector<double> mask = {0.0, 0.0};
+    const std::array<double, 9> rot = {1, 0, 0,  0, 1, 0,  0, 0, 1};
+    const std::array<double, 3> trans = {10.0, -5.0, 2.0};
+    const auto out = be2steer::centreAndRotate(x, mask, rot, trans);
+    check(out.size() == 6, "centreAndRotate zero mask size");
+    for (double v : out) check(std::isfinite(v), "centreAndRotate zero mask finite");
+    check(out[0] == 11.0 && out[1] == -3.0 && out[2] == 5.0, "centreAndRotate zero mask values");
+  }
+
+  // steeredSample prepParticle with all-zero mask must not produce NaN.
+  {
+    be2steer::Tables t;
+    t.nPad = 2;
+    t.pad = {1, 1};
+    t.chain = {0, 0};
+    t.chainSizes = {2};
+    t.radius = {1.7, 1.7};
+    t.interMask = {0, 0};
+    t.polyMask = {0, 0};
+    const std::vector<be2steer::Spec> specs;
+    const std::vector<double> mask = {0.0, 0.0};
+    be2steer::SteerSettings o;
+    o.steps = 2;
+    o.gdSteps = 0;
+    o.resamplingInterval = 0;
+    be2steer::Draws draws;
+    draws.x0 = [] { return be2steer::Particles{{1.0, 2.0, 3.0,  4.0, 5.0, 6.0}}; };
+    draws.step = [](int, std::vector<std::array<double, 9>>& rot,
+                    std::vector<std::array<double, 3>>& trans, be2steer::Particles& eps) {
+      rot = {{1, 0, 0,  0, 1, 0,  0, 0, 1}};
+      trans = {{0.0, 0.0, 0.0}};
+      eps = {{0.0, 0.0, 0.0,  0.0, 0.0, 0.0}};
+    };
+    draws.uniform = [](int, int g) { return std::vector<double>(g, 0.5); };
+    bool called = false, sawAllFinite = true;
+    auto denoise = [&](const be2steer::Particles& noisy, double, const be2steer::Particles*) {
+      called = true;
+      for (const auto& p : noisy) for (double v : p) if (!std::isfinite(v)) sawAllFinite = false;
+      return noisy;
+    };
+    const auto out = be2steer::steeredSample(denoise, t, mask, 1, draws, o, specs);
+    check(called && sawAllFinite, "steeredSample prepParticle zero mask passes finite coords to denoiser");
+    check(out.size() == 1 && out[0].size() == 6, "steeredSample zero mask shape");
+    for (double v : out.at(0)) check(std::isfinite(v), "steeredSample zero mask returns finite coords");
+  }
+
   // 1. P <= 0 throws std::invalid_argument in both steeredSample and fkcSample (#148/#167).
   std::vector<double> ref;
   auto t = makeTopology(8, 0, 1, ref);
