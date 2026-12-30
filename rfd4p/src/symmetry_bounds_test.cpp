@@ -143,6 +143,18 @@ int main() {
     up.unitAtoms = {0, 5};
     ok &= check(throwsEx<std::out_of_range>([&] { detail::bucketUnitBonds(v, up); }),
                 "bucketUnitBonds OOB unitAtom did not throw out_of_range");
+    up.unitAtoms = {0};
+    up.unitOff = {0, 2};
+    ok &= check(throwsEx<std::out_of_range>([&] { detail::bucketUnitBonds(v, up); }),
+                "bucketUnitBonds past-end unitOff did not throw out_of_range");
+    up.unitAtoms = {0, 1};
+    up.unitOff = {-1, 1};
+    ok &= check(throwsEx<std::out_of_range>([&] { detail::bucketUnitBonds(v, up); }),
+                "bucketUnitBonds negative unitOff did not throw out_of_range");
+    up.unitOff = {1, 0};
+    ok &= check(throwsEx<std::out_of_range>([&] { detail::bucketUnitBonds(v, up); }),
+                "bucketUnitBonds descending unitOff did not throw out_of_range");
+    up.unitOff = {0, 2};
     up.unitAtoms = {0, 1};
     detail::bucketUnitBonds(v, up);
     ok &= check(up.unitBonds.size() == 1 && up.unitBonds[0].i == 0 && up.unitBonds[0].j == 1,

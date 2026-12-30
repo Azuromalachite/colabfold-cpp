@@ -939,6 +939,8 @@ inline void bucketUnitBonds(const View& v, UnitPartition& up, const std::vector<
   for (size_t u = 0; u < nUnits; ++u) {
     if (activeUnitMask && !(*activeUnitMask)[u]) continue;
     const int beg = up.unitOff[u], end = up.unitOff[u + 1];
+    if (beg < 0 || end < beg || (size_t)end > up.unitAtoms.size())
+      throw std::out_of_range("bucketUnitBonds: unitOff range out of bounds");
     for (int k = beg; k < end; ++k) {
       const int g = up.unitAtoms[(size_t)k];
       if (g < 0 || g >= n)
