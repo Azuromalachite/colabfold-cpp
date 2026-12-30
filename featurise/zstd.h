@@ -48,12 +48,14 @@ inline Api loadApi(const char* what) {
   // statically links the decompressor (metal/build.sh does, for exactly that reason) exports these symbols into
   // its own image, and `RTLD_DEFAULT` finds them there; a Mac with Homebrew's zstd has `libzstd.1.dylib`; Linux
   // keeps `libzstd.so.1`. The comment above still holds for the Linux case: nothing is linked at build time.
-  void* lib = dlsym(RTLD_DEFAULT, "ZSTD_createDStream") ? RTLD_DEFAULT : nullptr;
+  bool found = dlsym(RTLD_DEFAULT, "ZSTD_createDStream") != nullptr;
+  void* lib = RTLD_DEFAULT;
   for (const char* name : {"libzstd.so.1", "libzstd.so", "libzstd.1.dylib", "libzstd.dylib"}) {
-    if (lib) break;
+    if (found) break;
     lib = dlopen(name, RTLD_NOW);
+    found = lib != nullptr;
   }
-  if (!lib) {
+  if (!found) {
     fprintf(stderr, "%s is zstd and this needs libzstd (libzstd.so.1 / libzstd.1.dylib), or a port that links "
                     "the decompressor: %s\n", what, dlerror());
     exit(1);
