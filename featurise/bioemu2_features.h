@@ -645,6 +645,12 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
       } else {
         throw std::runtime_error("BioEmu2: a " + kind + " entry is not an input it takes");
       }
+      // Only protein chains consume alignments. Treat empty fields as absent
+      // and report any supplied alignment that would otherwise be discarded.
+      if (kind != "protein")
+        for (const char* field : {"unpairedMsa", "pairedMsa", "unpairedMsaPath", "pairedMsaPath"})
+          if (!text(e.get(field), field).empty())
+            throw std::runtime_error("BioEmu2 has no encoder for supplied " + upper(kind) + " MSA");
       job.chains.push_back(std::move(c));
     }
   }
