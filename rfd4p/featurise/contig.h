@@ -302,10 +302,55 @@ struct InsertWhere {
  */
 inline atoms::AtomArray insertExpandableSegment(const atoms::AtomArray* in, int segMin, int segMax,
                                                 const InsertWhere& where) {
+  if (segMin < 0 || segMax < segMin) {
+    throw std::runtime_error("insertExpandableSegment: invalid segment length range");
+  }
   const size_t n = in ? in->n() : 0;
+  if (n >= (size_t)std::numeric_limits<int>::max()) {
+    throw std::runtime_error("insertExpandableSegment: atom count overflow");
+  }
   if (n == 0 && !where.newChain) {
     fprintf(stderr, "Cannot insert an expandable segment into an empty array without a new chain\n");
     exit(1);
+  }
+  if (!where.newChain && (where.atomIdx < 0 || (size_t)where.atomIdx >= n)) {
+    throw std::runtime_error("insertExpandableSegment: atomIdx out of range");
+  }
+  if (in) {
+    if (!in->ids.chainIid.empty() && in->ids.chainIid.size() != n) {
+      throw std::runtime_error("insertExpandableSegment: ids.chainIid size mismatch");
+    }
+    const auto& s = in->site;
+    const bool siteOk =
+        s.element.size() == n && s.atomName.size() == n && s.resName.size() == n &&
+        s.chainId.size() == n && s.insCode.size() == n && s.labelAltId.size() == n &&
+        s.chemCompType.size() == n && s.labelEntityId.size() == n && s.resId.size() == n &&
+        s.authSeqId.size() == n && s.atomId.size() == n && s.charge.size() == n &&
+        s.atomicNumber.size() == n && s.chainType.size() == n && s.x.size() == n &&
+        s.y.size() == n && s.z.size() == n && s.bFactor.size() == n && s.occupancy.size() == n &&
+        s.hetero.size() == n && s.isPolymer.size() == n && s.isAromatic.size() == n &&
+        s.isLeavingAtom.size() == n;
+    if (!siteOk) {
+      throw std::runtime_error("insertExpandableSegment: site column size mismatch");
+    }
+    for (const auto& [key, src] : in->ann.ints) {
+      if (src.size() != n) {
+        throw std::runtime_error("insertExpandableSegment: int annotation '" + key + "' size mismatch");
+      }
+    }
+    for (const auto& [key, src] : in->ann.strings) {
+      if (src.size() != n) {
+        throw std::runtime_error("insertExpandableSegment: string annotation '" + key + "' size mismatch");
+      }
+    }
+    for (const auto& [key, src] : in->ann.floats) {
+      auto spec = tables::ANNOTATIONS_1BODY.find(key);
+      const int cols = (n && src.size() == n * 3) ? 3
+                       : (spec != tables::ANNOTATIONS_1BODY.end() && spec->second.cols > 1 ? spec->second.cols : 1);
+      if (cols <= 0 || (n > 0 && (size_t)cols > SIZE_MAX / n) || src.size() != n * (size_t)cols) {
+        throw std::runtime_error("insertExpandableSegment: float annotation '" + key + "' size mismatch");
+      }
+    }
   }
   const bool haveIid = in && !in->ids.chainIid.empty();
   auto inChainAt = [&](int i) -> const string& {
@@ -372,6 +417,9 @@ inline atoms::AtomArray insertExpandableSegment(const atoms::AtomArray* in, int 
     result.site.n = n + 1;
     atoms::forEachColumnPair(result, *in, [&](auto& dst, const auto& src) {
       if (src.empty()) return;
+      if (src.size() != n) {
+        throw std::runtime_error("insertExpandableSegment: column size mismatch");
+      }
       dst.reserve(n + 1);
       dst.insert(dst.end(), src.begin(), src.begin() + insertPosition);
       dst.push_back(src[sourceAtomIdx]);
