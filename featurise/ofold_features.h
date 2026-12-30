@@ -334,6 +334,9 @@ inline Input inputFromJob(const std::string& text) {
   if (Json::absent(sequences) || !sequences->isArray() || sequences->a.empty())
     throw std::runtime_error("OFold: the job lists no sequences");
   std::set<std::string> seenIds;
+  // each entry's ids, with whether the entry is itself cyclic: the copies rule below needs that grouping, and
+  // in.chains no longer carries it once an entry's ids have each become a chain
+  std::vector<std::pair<std::vector<std::string>, bool>> entryIds;
   for (auto& entry : sequences->a) {
     if (!entry.isObject() || entry.o.size() != 1)
       throw std::runtime_error("OFold: each entry of `sequences` is an object with one key (protein, rna, dna or ligand)");
@@ -426,15 +429,30 @@ inline Input inputFromJob(const std::string& text) {
       }
     }
     for (auto& cid : ids) { Chain c = proto; c.id = cid; in.chains.push_back(c); }
+    entryIds.push_back({ids, proto.cyclic});
   }
   // cyclicChains (job.h's rule): polymer chains by id
   if (const Json* list = job->get("cyclicChains"); !Json::absent(list)) {
     if (!list->isArray()) throw std::runtime_error("OFold: cyclicChains is a list of chain ids");
+    std::vector<std::string> named;
     for (auto& v : list->a) {
-      auto it = std::find_if(in.chains.begin(), in.chains.end(), [&](const Chain& c) { return v.isString() && c.id == v.s; });
+      if (!v.isString()) throw std::runtime_error("OFold: cyclicChains: chain id " + jsString(&v) + " is not a string");
+      auto it = std::find_if(in.chains.begin(), in.chains.end(), [&](const Chain& c) { return c.id == v.s; });
       if (it == in.chains.end()) throw std::runtime_error("OFold: cyclicChains names no chain of this job (" + str(&v) + ")");
       if (it->kind == "ligand") throw std::runtime_error("OFold: cyclicChains: chain " + v.s + " is a ligand; only a protein, RNA or DNA chain can be cyclic");
       it->cyclic = true;
+      if (std::find(named.begin(), named.end(), v.s) == named.end()) named.push_back(v.s);
+    }
+    // copies of one entry fold alike: naming some of an entry's ids and not the others would fold two chains of one
+    // entity, with one sequence and one alignment row, under different topology
+    for (auto& [ids, entryCyclic] : entryIds) {
+      int hits = 0;
+      for (auto& id : ids) hits += std::find(named.begin(), named.end(), id) != named.end();
+      if (hits == 0 || entryCyclic || hits == (int)ids.size()) continue;
+      std::string all;
+      for (auto& id : ids) all += (all.empty() ? "" : ", ") + id;
+      throw std::runtime_error("OFold: cyclicChains names some of the copies " + all + " and not the others; copies of one "
+                               "entry fold alike - name every copy, or give the cyclic chain its own entry");
     }
   }
   // covalent_bond_pairs: the declared bonds but the coordination ones (bondedAtomTypes metalc)
