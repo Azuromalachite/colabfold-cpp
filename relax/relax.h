@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <cstdint>
@@ -45,7 +46,16 @@ inline bool finiteCoordinates(const Atom& a) {
     return std::isfinite(a.x[0]) && std::isfinite(a.x[1]) && std::isfinite(a.x[2]);
 }
 
-inline std::string trim(const std::string& s) { size_t a = s.find_first_not_of(' '), b = s.find_last_not_of(' '); return a == std::string::npos ? "" : s.substr(a, b - a + 1); }
+inline std::string_view trimView(std::string_view s) noexcept {
+    size_t a = 0, b = s.size();
+    while (a < b && s[a] == ' ') ++a;
+    while (b > a && s[b - 1] == ' ') --b;
+    return s.substr(a, b - a);
+}
+inline std::string trim(const std::string& s) {
+    const std::string_view v = trimView(s);
+    return std::string(v.data(), v.size());
+}
 
 // one alternate location a residue: the highest mean occupancy, ties to the first in name order (templates.h
 // chosenAltLocs); the residue takes the kept conformer's name. `tags`: an entry an atom, in the structure's order
@@ -79,7 +89,7 @@ inline void keepOneAltLoc(Structure& s, const std::vector<AltTag>& tags) {
     }
 }
 
-inline bool cifStartsWithCI(const std::string& s, const char* prefix) {
+inline bool cifStartsWithCIView(std::string_view s, const char* prefix) noexcept {
     size_t n = 0;
     while (prefix[n]) ++n;
     if (s.size() < n) return false;
@@ -88,110 +98,232 @@ inline bool cifStartsWithCI(const std::string& s, const char* prefix) {
     return true;
 }
 
-inline bool cifEqCI(const std::string& s, const char* word) {
+inline bool cifEqCIView(std::string_view s, const char* word) noexcept {
     size_t n = 0;
     while (word[n]) ++n;
-    return s.size() == n && cifStartsWithCI(s, word);
+    return s.size() == n && cifStartsWithCIView(s, word);
 }
 
-inline double parseFiniteNumber(const std::string& raw, const char* what) {
-    std::string t = trim(raw);
+inline bool cifStartsWithCI(const std::string& s, const char* prefix) { return cifStartsWithCIView(s, prefix); }
+
+inline bool cifEqCI(const std::string& s, const char* word) { return cifEqCIView(s, word); }
+
+// Exact IEEE-754 binary64 fast path (Clinger 1990 Theorem 1: <=15 sig digits and <=10^15 frac are exact
+// in binary64, so a single signed division is 0-ULP correctly rounded across all 4 rounding modes).
+inline bool tryParseFixedDoubleRelax(std::string_view sv, double& out) noexcept {
+    static constexpr double kPow10[16] = {
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+    const size_t n = sv.size();
+    if (n == 0 || n > 24) return false;
+    size_t i = 0;
+    bool neg = false;
+    if (sv[i] == '-') { neg = true; ++i; }
+    else if (sv[i] == '+') { ++i; }
+    uint64_t mant = 0;
+    int sig = 0, frac = 0;
+    bool seenDot = false, anyDigit = false;
+    for (; i < n; ++i) {
+        const unsigned char c = (unsigned char)sv[i];
+        const unsigned d = (unsigned)(c - '0');
+        if (d < 10u) {
+            anyDigit = true;
+            if (sig > 0 || d != 0u) {
+                if (++sig > 15) return false;
+                mant = mant * 10u + d;
+            }
+            if (seenDot) {
+                if (++frac > 15) return false;
+            }
+        } else if (c == '.' && !seenDot) {
+            seenDot = true;
+        } else {
+            return false;
+        }
+    }
+    if (!anyDigit) return false;
+    const double num = neg ? -(double)mant : (double)mant;
+    out = frac == 0 ? num : num / kPow10[frac];
+    return true;
+}
+
+inline double parseFiniteNumberView(std::string_view raw, const char* what) {
+    const std::string_view t = trimView(raw);
     if (t.empty()) fail(std::string("missing ") + what);
+    double fast = 0.0;
+    if (tryParseFixedDoubleRelax(t, fast)) return fast;
+    char stackBuf[64];
+    std::string heapBuf;
+    const char* cstr = nullptr;
+    if (t.size() < sizeof(stackBuf)) {
+        std::memcpy(stackBuf, t.data(), t.size());
+        stackBuf[t.size()] = '\0';
+        cstr = stackBuf;
+    } else {
+        heapBuf.assign(t.data(), t.size());
+        cstr = heapBuf.c_str();
+    }
     char* end = nullptr;
     errno = 0;
-    double v = std::strtod(t.c_str(), &end);
-    if (end == t.c_str() || *end != '\0' || errno == ERANGE || !std::isfinite(v))
-        fail(std::string("non-finite ") + what + ": " + t);
+    const double v = std::strtod(cstr, &end);
+    if (end == cstr || *end != '\0' || errno == ERANGE || !std::isfinite(v))
+        fail(std::string("non-finite ") + what + ": " + std::string(t));
     return v;
 }
 
+inline double parseFiniteNumber(const std::string& raw, const char* what) {
+    return parseFiniteNumberView(raw, what);
+}
+
 inline bool isCifText(const std::string& text) {
-    std::istringstream in(text);
-    std::string l;
-    while (std::getline(in, l)) {
-        if (!l.empty() && l.back() == '\r') l.pop_back();
-        size_t a = l.find_first_not_of(" \t");
-        if (a == std::string::npos || l[a] == '#') continue;
-        if (l.compare(0, 6, "ATOM  ") == 0 || l.compare(0, 6, "HETATM") == 0) return false;
-        size_t b = l.find_last_not_of(" \t");
-        std::string t = l.substr(a, b - a + 1);
-        if (cifStartsWithCI(t, "data_")) return true;
-        if (cifEqCI(t, "loop_") || (cifStartsWithCI(t, "loop_") && (t[5] == ' ' || t[5] == '\t' || t[5] == '#'))) return true;
-        if (cifStartsWithCI(t, "_atom_site.")) return true;
+    const char* cur = text.data();
+    const char* const end = cur + text.size();
+    while (cur < end) {
+        const void* nl = std::memchr(cur, '\n', (size_t)(end - cur));
+        const char* lineEnd = nl ? (const char*)nl : end;
+        size_t len = (size_t)(lineEnd - cur);
+        if (len > 0 && cur[len - 1] == '\r') --len;
+        const std::string_view l(cur, len);
+        cur = nl ? lineEnd + 1 : end;
+        size_t a = 0;
+        while (a < len && (l[a] == ' ' || l[a] == '\t')) ++a;
+        if (a == len || l[a] == '#') continue;
+        if ((len >= 6 && std::memcmp(l.data(), "ATOM  ", 6) == 0) ||
+            (len >= 6 && std::memcmp(l.data(), "HETATM", 6) == 0)) return false;
+        size_t b = len;
+        while (b > a && (l[b - 1] == ' ' || l[b - 1] == '\t')) --b;
+        const std::string_view t = l.substr(a, b - a);
+        if (cifStartsWithCIView(t, "data_")) return true;
+        if (cifEqCIView(t, "loop_") ||
+            (cifStartsWithCIView(t, "loop_") && (t[5] == ' ' || t[5] == '\t' || t[5] == '#'))) return true;
+        if (cifStartsWithCIView(t, "_atom_site.")) return true;
     }
     return false;
 }
 
 inline Structure readCif(const std::string& text) {
     Structure s;
-    std::istringstream in(text);
-    std::string l;
     std::vector<std::string> cols, curRow;
     enum { SCAN, LOOP_COLS, LOOP_DATA } state = SCAN;
     auto colOf = [&](const char* name) -> int {
-        for (size_t i = 0; i < cols.size(); ++i) if (cifEqCI(cols[i], name)) return (int)i;
+        for (size_t i = 0; i < cols.size(); ++i) if (cifEqCIView(cols[i], name)) return (int)i;
         return -1;
     };
-    auto isLoopStop = [](const std::string& tok, bool quoted) {
+    auto isLoopStopView = [](std::string_view tok, bool quoted) noexcept {
         if (quoted || tok.empty()) return false;
-        return tok[0] == '_' || cifEqCI(tok, "loop_") || cifEqCI(tok, "stop_") || cifEqCI(tok, "global_") ||
-               cifStartsWithCI(tok, "data_") || cifStartsWithCI(tok, "save_");
+        return tok[0] == '_' || cifEqCIView(tok, "loop_") || cifEqCIView(tok, "stop_") || cifEqCIView(tok, "global_") ||
+               cifStartsWithCIView(tok, "data_") || cifStartsWithCIView(tok, "save_");
     };
     std::string lastChain, lastRes;
     bool haveChain = false;
     int cGroup = -1, cAtom = -1, cElem = -1, cComp = -1, cChain = -1, cSeq = -1, cIns = -1, cX = -1, cY = -1, cZ = -1, cB = -1, cModel = -1, cAlt = -1, cOcc = -1;
     std::vector<AltTag> tags;
+    bool anyAlt = false;
+    size_t totalAtoms = 0;
     std::string firstModel;
-    auto emitRow = [&](const std::vector<std::string>& row) {
-        if (cGroup >= 0 && row[cGroup] != "ATOM" && row[cGroup] != "HETATM") return;
+    auto emitRowView = [&](auto&& fieldAt) {
+        if (cGroup >= 0) {
+            const std::string_view g = fieldAt(cGroup);
+            if (g != "ATOM" && g != "HETATM") return;
+        }
         if (cModel >= 0) {
-            if (firstModel.empty()) firstModel = row[cModel];
-            else if (row[cModel] != firstModel) return;
+            const std::string_view m = fieldAt(cModel);
+            if (firstModel.empty()) firstModel.assign(m.data(), m.size());
+            else if (m != firstModel) return;
         }
         Atom a;
-        a.name = row[cAtom];
-        a.x[0] = parseFiniteNumber(row[cX], "mmCIF Cartn_x") * 0.1;
-        a.x[1] = parseFiniteNumber(row[cY], "mmCIF Cartn_y") * 0.1;
-        a.x[2] = parseFiniteNumber(row[cZ], "mmCIF Cartn_z") * 0.1;
-        a.bfactor = (cB >= 0 && row[cB] != "." && row[cB] != "?") ? parseFiniteNumber(row[cB], "mmCIF B_iso_or_equiv") : 0.0;
-        a.element = cElem >= 0 && row[cElem] != "." && row[cElem] != "?" ? row[cElem] : "";
-        if (a.element.empty()) { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element = std::string(1, c); break; } }
-        const std::string chain = row[cChain];
-        const std::string seq = trim(row[cSeq]);
-        std::string ins = (cIns >= 0 && row[cIns] != "." && row[cIns] != "?") ? row[cIns] : " ";
-        const char insCh = ins.empty() ? ' ' : ins[0];
-        std::string rid;
-        if (seq.size() <= 4) {
-            rid.assign(4 - seq.size(), ' ');
-            rid.append(seq);
-            rid.push_back(insCh);
-        } else if (seq.size() == 5 && insCh == ' ') {
-            rid = seq;
+        const std::string_view nm = fieldAt(cAtom);
+        a.name.assign(nm.data(), nm.size());
+        a.x[0] = parseFiniteNumberView(fieldAt(cX), "mmCIF Cartn_x") * 0.1;
+        a.x[1] = parseFiniteNumberView(fieldAt(cY), "mmCIF Cartn_y") * 0.1;
+        a.x[2] = parseFiniteNumberView(fieldAt(cZ), "mmCIF Cartn_z") * 0.1;
+        if (cB >= 0) {
+            const std::string_view bf = fieldAt(cB);
+            a.bfactor = (bf != "." && bf != "?") ? parseFiniteNumberView(bf, "mmCIF B_iso_or_equiv") : 0.0;
         } else {
-            rid = seq;
-            if (insCh != ' ') rid.push_back(insCh);
+            a.bfactor = 0.0;
         }
-        const std::string rname = row[cComp];
-        if (!haveChain || chain != lastChain) { s.chains.emplace_back(); lastChain = chain; haveChain = true; lastRes = ""; }
-        if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
-        s.chains.back().back().atoms.push_back(a);
-        const double occ = (cOcc >= 0 && row[cOcc] != "." && row[cOcc] != "?")
-                               ? parseFiniteNumber(row[cOcc], "mmCIF occupancy")
-                               : 1.0;
-        tags.push_back({cAlt >= 0 && row[cAlt] != "." && row[cAlt] != "?" ? row[cAlt] : "", rname, occ});
+        if (cElem >= 0) {
+            const std::string_view el = fieldAt(cElem);
+            if (el != "." && el != "?") a.element.assign(el.data(), el.size());
+        }
+        if (a.element.empty()) {
+            for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element.assign(1, c); break; }
+        }
+        const std::string_view chain = fieldAt(cChain);
+        const std::string_view seq = trimView(fieldAt(cSeq));
+        char insCh = ' ';
+        if (cIns >= 0) {
+            const std::string_view ins = fieldAt(cIns);
+            if (ins != "." && ins != "?") insCh = ins.empty() ? ' ' : ins[0];
+        }
+        char ridBuf[32];
+        std::string ridHeap;
+        std::string_view ridView;
+        if (seq.size() <= 4) {
+            const size_t pad = 4 - seq.size();
+            for (size_t k = 0; k < pad; ++k) ridBuf[k] = ' ';
+            std::memcpy(ridBuf + pad, seq.data(), seq.size());
+            ridBuf[4] = insCh;
+            ridView = std::string_view(ridBuf, 5);
+        } else if (seq.size() == 5 && insCh == ' ') {
+            ridView = seq;
+        } else if (seq.size() < sizeof(ridBuf)) {
+            std::memcpy(ridBuf, seq.data(), seq.size());
+            size_t rlen = seq.size();
+            if (insCh != ' ') ridBuf[rlen++] = insCh;
+            ridView = std::string_view(ridBuf, rlen);
+        } else {
+            ridHeap.assign(seq.data(), seq.size());
+            if (insCh != ' ') ridHeap.push_back(insCh);
+            ridView = ridHeap;
+        }
+        const std::string_view rname = fieldAt(cComp);
+        if (!haveChain || chain != lastChain) {
+            s.chains.emplace_back();
+            lastChain.assign(chain.data(), chain.size());
+            haveChain = true;
+            lastRes.clear();
+        }
+        if (ridView != lastRes) {
+            Residue r;
+            r.name.assign(rname.data(), rname.size());
+            r.chain.assign(chain.data(), chain.size());
+            r.id.assign(ridView.data(), ridView.size());
+            s.chains.back().push_back(std::move(r));
+            lastRes.assign(ridView.data(), ridView.size());
+        }
+        s.chains.back().back().atoms.push_back(std::move(a));
+        double occ = 1.0;
+        if (cOcc >= 0) {
+            const std::string_view os = fieldAt(cOcc);
+            if (os != "." && os != "?") occ = parseFiniteNumberView(os, "mmCIF occupancy");
+        }
+        std::string_view alt;
+        if (cAlt >= 0) {
+            const std::string_view av = fieldAt(cAlt);
+            if (av != "." && av != "?") alt = av;
+        }
+        if (!alt.empty() && !anyAlt) {
+            anyAlt = true;
+            tags.resize(totalAtoms, AltTag{"", "", 1.0});
+        }
+        if (anyAlt) {
+            tags.push_back({std::string(alt.data(), alt.size()), std::string(rname.data(), rname.size()), occ});
+        }
+        ++totalAtoms;
     };
     bool done = false, inSemi = false;
     std::string semiBuf;
-    auto feed = [&](const std::string& tok, bool quoted) {
+    auto feed = [&](std::string_view tok, bool quoted) {
         if (done) return;
         if (state == SCAN) {
-            if (!quoted && cifEqCI(tok, "loop_")) { state = LOOP_COLS; cols.clear(); }
+            if (!quoted && cifEqCIView(tok, "loop_")) { state = LOOP_COLS; cols.clear(); }
             return;
         }
         if (state == LOOP_COLS) {
-            if (!quoted && !tok.empty() && tok[0] == '_') { cols.push_back(tok); return; }
-            if (!quoted && cifEqCI(tok, "loop_")) { cols.clear(); return; }
-            if (cols.empty() || !cifStartsWithCI(cols[0], "_atom_site.")) {
+            if (!quoted && !tok.empty() && tok[0] == '_') { cols.emplace_back(tok.data(), tok.size()); return; }
+            if (!quoted && cifEqCIView(tok, "loop_")) { cols.clear(); return; }
+            if (cols.empty() || !cifStartsWithCIView(cols[0], "_atom_site.")) {
                 state = SCAN; cols.clear();
                 return;
             }
@@ -210,88 +342,172 @@ inline Structure readCif(const std::string& text) {
                 fail("mmCIF _atom_site loop is missing required columns");
             state = LOOP_DATA;
             curRow.clear();
+            curRow.reserve(cols.size());
         }
         if (state == LOOP_DATA) {
-            if (isLoopStop(tok, quoted)) {
+            if (isLoopStopView(tok, quoted)) {
                 if (!curRow.empty()) fail("mmCIF _atom_site loop ended with an incomplete row");
                 done = true;
                 return;
             }
-            curRow.push_back(tok);
-            if (curRow.size() == cols.size()) { emitRow(curRow); curRow.clear(); }
+            curRow.emplace_back(tok.data(), tok.size());
+            if (curRow.size() == cols.size()) {
+                emitRowView([&](int col) -> std::string_view { return curRow[(size_t)col]; });
+                curRow.clear();
+            }
         }
     };
-    while (!done && std::getline(in, l)) {
-        if (!l.empty() && l.back() == '\r') l.pop_back();
-        size_t i = 0, n = l.size();
+    const char* cur = text.data();
+    const char* const end = cur + text.size();
+    std::string_view rowBuf[64];
+    while (!done && cur < end) {
+        const void* nl = std::memchr(cur, '\n', (size_t)(end - cur));
+        const char* lineEnd = nl ? (const char*)nl : end;
+        size_t n = (size_t)(lineEnd - cur);
+        if (n > 0 && cur[n - 1] == '\r') --n;
+        const char* const l = cur;
+        cur = nl ? lineEnd + 1 : end;
+        size_t i = 0;
         if (inSemi) {
-            if (!l.empty() && l[0] == ';') {
+            if (n > 0 && l[0] == ';') {
                 inSemi = false;
                 feed(semiBuf, true);
                 semiBuf.clear();
                 i = 1;
             } else {
                 if (!semiBuf.empty()) semiBuf += '\n';
-                semiBuf += l;
+                semiBuf.append(l, n);
                 continue;
             }
-        } else if (!l.empty() && l[0] == ';') {
+        } else if (n > 0 && l[0] == ';') {
             inSemi = true;
-            semiBuf = l.substr(1);
+            semiBuf.assign(l + 1, n - 1);
             continue;
+        }
+        // Fast zero-alloc single-line row path inside LOOP_DATA when curRow is empty and row fits stack buffer.
+        if (state == LOOP_DATA && curRow.empty() && cols.size() <= 64) {
+            size_t rc = 0, p = i;
+            bool fastOk = true;
+            while (p < n) {
+                while (p < n && (l[p] == ' ' || l[p] == '\t')) ++p;
+                if (p >= n || l[p] == '#') break;
+                if (l[p] == '\'' || l[p] == '"') {
+                    const char q = l[p++];
+                    const size_t start = p;
+                    while (p < n && !(l[p] == q && (p + 1 == n || l[p + 1] == ' ' || l[p + 1] == '\t'))) ++p;
+                    if (rc >= 64) { fastOk = false; break; }
+                    rowBuf[rc++] = std::string_view(l + start, p - start);
+                    if (p < n) ++p;
+                } else {
+                    const size_t start = p;
+                    while (p < n && l[p] != ' ' && l[p] != '\t') ++p;
+                    const std::string_view tok(l + start, p - start);
+                    if (isLoopStopView(tok, false) || rc >= 64) { fastOk = false; break; }
+                    rowBuf[rc++] = tok;
+                }
+            }
+            if (fastOk && rc == cols.size()) {
+                emitRowView([&](int col) -> std::string_view { return rowBuf[col]; });
+                continue;
+            }
+            if (fastOk && rc == 0) continue;
         }
         while (!done && i < n) {
             while (i < n && (l[i] == ' ' || l[i] == '\t')) ++i;
             if (i >= n || l[i] == '#') break;
             if (l[i] == '\'' || l[i] == '"') {
-                char q = l[i++];
-                size_t start = i;
+                const char q = l[i++];
+                const size_t start = i;
                 while (i < n && !(l[i] == q && (i + 1 == n || l[i + 1] == ' ' || l[i + 1] == '\t'))) ++i;
-                feed(l.substr(start, i - start), true);
+                feed(std::string_view(l + start, i - start), true);
                 if (i < n) ++i;
             } else {
-                size_t start = i;
+                const size_t start = i;
                 while (i < n && l[i] != ' ' && l[i] != '\t') ++i;
-                feed(l.substr(start, i - start), false);
+                feed(std::string_view(l + start, i - start), false);
             }
         }
     }
     if (inSemi) fail("mmCIF has an unterminated semicolon text field");
     if (!done && state == LOOP_DATA && !curRow.empty())
         fail("mmCIF _atom_site loop ended with an incomplete row");
-    keepOneAltLoc(s, tags);
+    if (anyAlt) keepOneAltLoc(s, tags);
     return s;
 }
 
 inline Structure readPdb(const std::string& text) {
     if (isCifText(text)) return readCif(text);
-    Structure s; std::istringstream in(text); std::string l; std::string lastChain, lastRes = "";
+    Structure s;
+    std::string lastChain, lastRes;
     bool haveChain = false;
     bool seenModel = false;
     std::vector<AltTag> tags;
-    while (std::getline(in, l)) {
-        if (!l.empty() && l.back() == '\r') l.pop_back();
-        if (l.compare(0, 6, "MODEL ") == 0 || l == "MODEL") {
+    bool anyAlt = false;
+    size_t totalAtoms = 0;
+    const char* cur = text.data();
+    const char* const end = cur + text.size();
+    while (cur < end) {
+        const void* nl = std::memchr(cur, '\n', (size_t)(end - cur));
+        const char* lineEnd = nl ? (const char*)nl : end;
+        size_t len = (size_t)(lineEnd - cur);
+        if (len > 0 && cur[len - 1] == '\r') --len;
+        const char* const l = cur;
+        cur = nl ? lineEnd + 1 : end;
+
+        if ((len >= 6 && l[0] == 'M' && std::memcmp(l, "MODEL ", 6) == 0) ||
+            (len == 5 && l[0] == 'M' && std::memcmp(l, "MODEL", 5) == 0)) {
             if (seenModel) throw std::runtime_error("multiple MODEL records: split the PDB before relaxation");
             seenModel = true;
         }
-        if (l.compare(0, 4, "ATOM") != 0 && l.compare(0, 6, "HETATM") != 0) { if (l.compare(0, 3, "TER") == 0) { haveChain = false; lastRes.clear(); } continue; }
-        if (l.size() < 54) fail("a short ATOM record: " + l);
-        Atom a; a.name = trim(l.substr(12, 4));
-        for (int k = 0; k < 3; k++) a.x[k] = parseFiniteNumber(l.substr(30 + 8 * k, 8), "PDB coordinate") * 0.1;
-        const std::string occRaw = l.size() > 54 ? trim(l.substr(54, std::min<size_t>(6, l.size() - 54))) : "";
-        const double occ = occRaw.empty() ? 1.0 : parseFiniteNumber(occRaw, "PDB occupancy");
-        const std::string bRaw = l.size() > 60 ? trim(l.substr(60, std::min<size_t>(6, l.size() - 60))) : "";
-        a.bfactor = bRaw.empty() ? 0.0 : parseFiniteNumber(bRaw, "PDB B-factor");
-        a.element = l.size() > 76 ? trim(l.substr(76, std::min<size_t>(2, l.size() - 76))) : "";
-        if (a.element.empty()) { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element = std::string(1, c); break; } }
-        const std::string chain = l.substr(21, 1), rid = l.substr(22, 5), rname = trim(l.substr(17, 3));
-        if (!haveChain || chain != lastChain) { s.chains.emplace_back(); lastChain = chain; haveChain = true; lastRes = ""; }
-        if (rid != lastRes) { Residue r; r.name = rname; r.chain = chain; r.id = rid; s.chains.back().push_back(r); lastRes = rid; }
-        s.chains.back().back().atoms.push_back(a);
-        tags.push_back({l[16] == ' ' ? "" : l.substr(16, 1), rname, occ});
+        const bool isAtom = (len >= 4 && l[0] == 'A' && std::memcmp(l, "ATOM", 4) == 0);
+        const bool isHet = !isAtom && (len >= 6 && l[0] == 'H' && std::memcmp(l, "HETATM", 6) == 0);
+        if (!isAtom && !isHet) {
+            if (len >= 3 && l[0] == 'T' && std::memcmp(l, "TER", 3) == 0) { haveChain = false; lastRes.clear(); }
+            continue;
+        }
+        if (len < 54) fail("a short ATOM record: " + std::string(l, len));
+        Atom a;
+        const std::string_view nm = trimView(std::string_view(l + 12, 4));
+        a.name.assign(nm.data(), nm.size());
+        a.x[0] = parseFiniteNumberView(std::string_view(l + 30, 8), "PDB coordinate") * 0.1;
+        a.x[1] = parseFiniteNumberView(std::string_view(l + 38, 8), "PDB coordinate") * 0.1;
+        a.x[2] = parseFiniteNumberView(std::string_view(l + 46, 8), "PDB coordinate") * 0.1;
+        const std::string_view occRaw = len > 54 ? trimView(std::string_view(l + 54, std::min<size_t>(6, len - 54))) : std::string_view();
+        const double occ = occRaw.empty() ? 1.0 : parseFiniteNumberView(occRaw, "PDB occupancy");
+        const std::string_view bRaw = len > 60 ? trimView(std::string_view(l + 60, std::min<size_t>(6, len - 60))) : std::string_view();
+        a.bfactor = bRaw.empty() ? 0.0 : parseFiniteNumberView(bRaw, "PDB B-factor");
+        const std::string_view el = len > 76 ? trimView(std::string_view(l + 76, std::min<size_t>(2, len - 76))) : std::string_view();
+        if (!el.empty()) a.element.assign(el.data(), el.size());
+        else { for (char c : a.name) if (std::isalpha((unsigned char)c)) { a.element.assign(1, c); break; } }
+        const std::string_view chain(l + 21, 1);
+        const std::string_view rid(l + 22, 5);
+        const std::string_view rname = trimView(std::string_view(l + 17, 3));
+        if (!haveChain || chain != lastChain) {
+            s.chains.emplace_back();
+            lastChain.assign(chain.data(), chain.size());
+            haveChain = true;
+            lastRes.clear();
+        }
+        if (rid != lastRes) {
+            Residue r;
+            r.name.assign(rname.data(), rname.size());
+            r.chain.assign(chain.data(), chain.size());
+            r.id.assign(rid.data(), rid.size());
+            s.chains.back().push_back(std::move(r));
+            lastRes.assign(rid.data(), rid.size());
+        }
+        s.chains.back().back().atoms.push_back(std::move(a));
+        const bool hasAlt = (l[16] != ' ');
+        if (hasAlt && !anyAlt) {
+            anyAlt = true;
+            tags.resize(totalAtoms, AltTag{"", "", 1.0});
+        }
+        if (anyAlt) {
+            tags.push_back({hasAlt ? std::string(1, l[16]) : std::string(), std::string(rname.data(), rname.size()), occ});
+        }
+        ++totalAtoms;
     }
-    keepOneAltLoc(s, tags);
+    if (anyAlt) keepOneAltLoc(s, tags);
     return s;
 }
 
