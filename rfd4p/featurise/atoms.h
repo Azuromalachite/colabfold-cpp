@@ -755,111 +755,265 @@ inline void realizeExpandableSegments(AtomArray& a, PipelineRng& prng,
   }
   a.ann.ints["_expseg_uid"].assign(a.n(), -1);
 
-  for (int k = (int)sentinels.size() - 1; k >= 0; --k) {
-    const int idx = sentinels[k], segLen = lengths[k];
-    int prevNeighbour = -1, nextNeighbour = -1;
-    for (const cif::Bond& b : a.bonds) {
-      const int other = b.u == idx ? b.v : (b.v == idx ? b.u : -1);
-      if (other < 0) continue;
-      if (other < idx) prevNeighbour = std::max(prevNeighbour, other);   // (the nearest on each side)
-      else if (nextNeighbour == -1 || other < nextNeighbour) nextNeighbour = other;
-    }
-    const int baseResId = a.site.resId[idx];
-    const string chainIid =
-        a.ids.chainIid.empty() ? a.site.chainId[idx] : a.ids.chainIid[idx];
+  const size_t nOrig = a.n();
+  const size_t nSent = sentinels.size();
+  const bool useChainIid = !a.ids.chainIid.empty();
+  auto chainOf = [&](size_t i) -> const string& {
+    return useChainIid ? a.ids.chainIid[i] : a.site.chainId[i];
+  };
 
-    vector<AtomArray> parts;
-    if (idx > 0) parts.push_back(slice(a, 0, idx));
-    AtomArray single = slice(a, idx, idx + 1);
-    single.site.resName[0] = "<M>";
-    single.site.atomName[0] = "UNK";
-    single.site.element[0] = "X";
-    single.site.atomicNumber[0] = 0;
-    single.site.x[0] = single.site.y[0] = single.site.z[0] = NAN;
-    single.site.occupancy[0] = 0.0;
-    single.ann.ints["_expseg_uid"][0] = k;
-    if (segLen > 0) {
-      if ((int64_t)baseResId + (int64_t)(segLen - 1) > (int64_t)INT32_MAX) {
-        throw std::runtime_error("realizeExpandableSegments: residue index overflow");
-      }
-      const size_t L = (size_t)segLen;
-      AtomArray run;
-      run.site.extra = single.site.extra;
-      run.site.noBFactorColumn = single.site.noBFactorColumn;
-      run.site.n = L;
-      forEachColumnPair(run, single, [L](auto& dst, const auto& src) {
-        if (src.size() == 1) dst.assign(L, src[0]);
-      });
-      for (const auto& [nm, v] : single.ann.ints) {
-        if (v.size() == 1) run.ann.ints[nm].assign(L, v[0]);
-      }
-      for (const auto& [nm, v] : single.ann.strings) {
-        if (v.size() == 1) run.ann.strings[nm].assign(L, v[0]);
-      }
-      for (const auto& [nm, v] : single.ann.floats) {
-        if (v.size() == 3) {
-          auto& dst = run.ann.floats[nm];
-          dst.reserve(L * 3);
-          for (size_t i = 0; i < L; ++i) {
-            dst.push_back(v[0]);
-            dst.push_back(v[1]);
-            dst.push_back(v[2]);
-          }
-        } else if (v.size() == 1) {
-          run.ann.floats[nm].assign(L, v[0]);
-        }
-      }
-      for (int sIdx = 0; sIdx < segLen; ++sIdx) {
-        const int rid = (int)((int64_t)baseResId + (int64_t)sIdx);
-        run.site.resId[(size_t)sIdx] = rid;
-        run.site.authSeqId[(size_t)sIdx] = rid;
-      }
-      run.bonds.reserve(L > 0 ? L - 1 : 0);
-      for (int sIdx = 0; sIdx + 1 < segLen; ++sIdx) {
-        run.bonds.push_back({sIdx, sIdx + 1, tables::BT_SINGLE});
-      }
-      parts.push_back(std::move(run));
-    }
-    if (idx + 1 < (int)a.n()) {
-      AtomArray suffix = slice(a, idx + 1, (int)a.n());
-      if (segLen != 1) {
-        const int64_t delta = (int64_t)segLen - 1;
-        for (size_t i = 0; i < suffix.n(); ++i) {
-          const string cid =
-              suffix.ids.chainIid.empty() ? suffix.site.chainId[i] : suffix.ids.chainIid[i];
-          if (cid != chainIid) continue;
-          const int64_t nr = (int64_t)suffix.site.resId[i] + delta;
-          const int64_t na = (int64_t)suffix.site.authSeqId[i] + delta;
-          if (nr < (int64_t)INT32_MIN || nr > (int64_t)INT32_MAX ||
-              na < (int64_t)INT32_MIN || na > (int64_t)INT32_MAX) {
-            throw std::runtime_error("realizeExpandableSegments: suffix residue index overflow");
-          }
-          suffix.site.resId[i] = (int)nr;
-          suffix.site.authSeqId[i] = (int)na;
-        }
-      }
-      parts.push_back(std::move(suffix));
-    }
-    // `slice` drops a bond that spans the sentinel (a ring closure, a covalent ligand) or ends on it.
-    // Upstream keeps both kinds, the second on the first new residue.
-    vector<cif::Bond> kept;
-    for (const cif::Bond& b : a.bonds) {
-      const int u = std::min(b.u, b.v), v = std::max(b.u, b.v);
-      const bool endsOnIt = (u == idx && v != nextNeighbour) || (v == idx && u != prevNeighbour);
-      if ((u < idx && v > idx) || (endsOnIt && segLen > 0)) kept.push_back({u, v > idx ? v + segLen - 1 : v, b.type});
-    }
-    a = parts.empty() ? slice(a, 0, 0) : concat(parts);
-    a.bonds.insert(a.bonds.end(), kept.begin(), kept.end());
+  vector<int> sentIdxAt(nOrig, -1);
+  for (size_t k = 0; k < nSent; ++k) sentIdxAt[(size_t)sentinels[k]] = (int)k;
 
-    if (segLen > 0) {
-      if (prevNeighbour != -1) a.bonds.push_back({prevNeighbour, idx, tables::BT_SINGLE});
-      if (nextNeighbour != -1) {
-        a.bonds.push_back({idx + segLen - 1, nextNeighbour + segLen - 1, tables::BT_SINGLE});
+  // Preserve exact right-to-left overflow checks and exception messages per chain in O(N).
+  struct ChainRange {
+    bool has = false;
+    int64_t minRes = 0, maxRes = 0, minAuth = 0, maxAuth = 0;
+  };
+  std::unordered_map<string, ChainRange> suffixRange;
+  suffixRange.reserve(16);
+  for (size_t i = nOrig; i-- > 0;) {
+    const string& cid = chainOf(i);
+    auto& cr = suffixRange[cid];
+    const int k = sentIdxAt[i];
+    if (k < 0) {
+      const int64_t r = a.site.resId[i], au = a.site.authSeqId[i];
+      if (!cr.has) {
+        cr.has = true;
+        cr.minRes = cr.maxRes = r;
+        cr.minAuth = cr.maxAuth = au;
+      } else {
+        cr.minRes = std::min(cr.minRes, r);
+        cr.maxRes = std::max(cr.maxRes, r);
+        cr.minAuth = std::min(cr.minAuth, au);
+        cr.maxAuth = std::max(cr.maxAuth, au);
       }
-    } else if (prevNeighbour != -1 && nextNeighbour != -1) {
-      a.bonds.push_back({prevNeighbour, nextNeighbour - 1, tables::BT_SINGLE});
+      continue;
+    }
+    const int segLen = lengths[(size_t)k];
+    const int64_t baseRes = a.site.resId[i];
+    if (segLen > 0 && baseRes + (int64_t)(segLen - 1) > (int64_t)INT32_MAX) {
+      throw std::runtime_error("realizeExpandableSegments: residue index overflow");
+    }
+    if (segLen != 1 && cr.has) {
+      const int64_t delta = (int64_t)segLen - 1;
+      if (cr.minRes + delta < (int64_t)INT32_MIN || cr.maxRes + delta > (int64_t)INT32_MAX ||
+          cr.minAuth + delta < (int64_t)INT32_MIN || cr.maxAuth + delta > (int64_t)INT32_MAX) {
+        throw std::runtime_error("realizeExpandableSegments: suffix residue index overflow");
+      }
+      cr.minRes += delta;
+      cr.maxRes += delta;
+      cr.minAuth += delta;
+      cr.maxAuth += delta;
+    }
+    if (segLen > 0) {
+      const int64_t runLo = baseRes;
+      const int64_t runHi = baseRes + (int64_t)(segLen - 1);
+      if (!cr.has) {
+        cr.has = true;
+        cr.minRes = cr.minAuth = runLo;
+        cr.maxRes = cr.maxAuth = runHi;
+      } else {
+        cr.minRes = std::min(cr.minRes, runLo);
+        cr.maxRes = std::max(cr.maxRes, runHi);
+        cr.minAuth = std::min(cr.minAuth, runLo);
+        cr.maxAuth = std::max(cr.maxAuth, runHi);
+      }
     }
   }
+
+  // Compute exact final output offsets and per-sentinel prefix deltas in O(N).
+  vector<int> newPos(nOrig, -1);
+  vector<int> prefixDelta(nSent + 1, 0);
+  for (size_t k = 0; k < nSent; ++k) {
+    prefixDelta[k + 1] = prefixDelta[k] + (lengths[k] - 1);
+  }
+  size_t totalOut = 0;
+  for (size_t i = 0; i < nOrig; ++i) {
+    const int k = sentIdxAt[i];
+    if (k < 0) {
+      newPos[i] = (int)totalOut++;
+    } else {
+      newPos[i] = (int)totalOut;
+      totalOut += (size_t)lengths[(size_t)k];
+    }
+  }
+
+  // Single-pass column materialization (O(N_out) instead of O(K * N)).
+  AtomArray out;
+  out.site.noBFactorColumn = a.site.noBFactorColumn;
+  out.site.extra = a.site.extra;
+  out.site.n = totalOut;
+
+  auto copyCol = [&](auto& dst, const auto& src) {
+    if (src.size() != nOrig) return;
+    dst.reserve(totalOut);
+    for (size_t i = 0; i < nOrig; ++i) {
+      const int k = sentIdxAt[i];
+      if (k < 0) {
+        dst.push_back(src[i]);
+      } else {
+        const size_t L = (size_t)lengths[(size_t)k];
+        if (L > 0) dst.insert(dst.end(), L, src[i]);
+      }
+    }
+  };
+  forEachColumnPair(out, a, copyCol);
+
+  for (const auto& [nm, v] : a.ann.ints) {
+    auto& dst = out.ann.ints[nm];
+    if (nm == "_expseg_uid") {
+      dst.reserve(totalOut);
+      for (size_t i = 0; i < nOrig; ++i) {
+        const int k = sentIdxAt[i];
+        if (k < 0) {
+          dst.push_back(-1);
+        } else {
+          const size_t L = (size_t)lengths[(size_t)k];
+          if (L > 0) dst.insert(dst.end(), L, k);
+        }
+      }
+    } else {
+      copyCol(dst, v);
+    }
+  }
+  for (const auto& [nm, v] : a.ann.strings) {
+    copyCol(out.ann.strings[nm], v);
+  }
+  for (const auto& [nm, v] : a.ann.floats) {
+    auto& dst = out.ann.floats[nm];
+    if (v.size() == nOrig) {
+      copyCol(dst, v);
+    } else if (v.size() == nOrig * 3) {
+      dst.reserve(totalOut * 3);
+      for (size_t i = 0; i < nOrig; ++i) {
+        const int k = sentIdxAt[i];
+        const size_t cnt = (k < 0) ? 1u : (size_t)lengths[(size_t)k];
+        const double v0 = v[i * 3], v1 = v[i * 3 + 1], v2 = v[i * 3 + 2];
+        for (size_t r = 0; r < cnt; ++r) {
+          dst.push_back(v0);
+          dst.push_back(v1);
+          dst.push_back(v2);
+        }
+      }
+    }
+  }
+
+  // Apply sentinel overrides and exact cumulative per-chain residue ID shifts in one pass.
+  std::unordered_map<string, int64_t> chainShift;
+  chainShift.reserve(16);
+  size_t outPos = 0;
+  for (size_t i = 0; i < nOrig; ++i) {
+    const string& cid = chainOf(i);
+    int64_t& shift = chainShift[cid];
+    const int k = sentIdxAt[i];
+    if (k < 0) {
+      if (shift != 0) {
+        out.site.resId[outPos] = (int)((int64_t)a.site.resId[i] + shift);
+        out.site.authSeqId[outPos] = (int)((int64_t)a.site.authSeqId[i] + shift);
+      }
+      ++outPos;
+    } else {
+      const int segLen = lengths[(size_t)k];
+      const int64_t baseRes = (int64_t)a.site.resId[i] + shift;
+      for (int sIdx = 0; sIdx < segLen; ++sIdx) {
+        const size_t p = outPos + (size_t)sIdx;
+        out.site.resName[p] = "<M>";
+        out.site.atomName[p] = "UNK";
+        out.site.element[p] = "X";
+        out.site.atomicNumber[p] = 0;
+        out.site.x[p] = out.site.y[p] = out.site.z[p] = NAN;
+        out.site.occupancy[p] = 0.0;
+        const int rid = (int)(baseRes + (int64_t)sIdx);
+        out.site.resId[p] = rid;
+        out.site.authSeqId[p] = rid;
+      }
+      outPos += (size_t)segLen;
+      shift += (int64_t)segLen - 1;
+    }
+  }
+
+  // Exact bond remapping: O(E) for non-sentinel bonds + O(K * deg) right-to-left replay for sentinel-incident bonds.
+  vector<cif::Bond> outBonds;
+  outBonds.reserve(a.bonds.size() + totalAdded + nSent * 2);
+  vector<cif::Bond> activeSent;
+  activeSent.reserve(nSent * 4);
+  for (const cif::Bond& b : a.bonds) {
+    if (b.u < 0 || (size_t)b.u >= nOrig || b.v < 0 || (size_t)b.v >= nOrig) continue;
+    const bool su = sentIdxAt[(size_t)b.u] >= 0;
+    const bool sv = sentIdxAt[(size_t)b.v] >= 0;
+    if (!su && !sv) {
+      const int nu = newPos[(size_t)b.u], nv = newPos[(size_t)b.v];
+      outBonds.push_back({std::min(nu, nv), std::max(nu, nv), b.type});
+    } else {
+      activeSent.push_back(b);
+    }
+  }
+
+  vector<cif::Bond> nextActive;
+  nextActive.reserve(activeSent.size() + nSent * 2);
+  auto finalizePos = [&](int p, int idx, int pfx) -> int {
+    return p < idx ? newPos[(size_t)p] : p + pfx;
+  };
+  for (int k = (int)nSent - 1; k >= 0; --k) {
+    const int idx = sentinels[(size_t)k], segLen = lengths[(size_t)k];
+    const int pfx = prefixDelta[(size_t)k];
+    int prevNeighbour = -1, nextNeighbour = -1;
+    for (const cif::Bond& b : activeSent) {
+      const int other = b.u == idx ? b.v : (b.v == idx ? b.u : -1);
+      if (other < 0) continue;
+      if (other < idx) prevNeighbour = std::max(prevNeighbour, other);
+      else if (nextNeighbour == -1 || other < nextNeighbour) nextNeighbour = other;
+    }
+
+    // Internal chain bonds for the expanded run (never touch any remaining sentinel < idx).
+    const int runStart = idx + pfx;
+    for (int sIdx = 0; sIdx + 1 < segLen; ++sIdx) {
+      outBonds.push_back({runStart + sIdx, runStart + sIdx + 1, tables::BT_SINGLE});
+    }
+
+    auto emitOrKeep = [&](int u, int v, int type) {
+      const bool touchesRemaining =
+          (u < idx && sentIdxAt[(size_t)u] >= 0) || (v < idx && sentIdxAt[(size_t)v] >= 0);
+      if (touchesRemaining) {
+        nextActive.push_back({u, v, type});
+      } else {
+        const int fu = finalizePos(u, idx, pfx);
+        const int fv = finalizePos(v, idx, pfx);
+        outBonds.push_back({std::min(fu, fv), std::max(fu, fv), type});
+      }
+    };
+
+    nextActive.clear();
+    for (const cif::Bond& b : activeSent) {
+      const int u = std::min(b.u, b.v), v = std::max(b.u, b.v);
+      if (u != idx && v != idx) {
+        const int nu = u > idx ? u + segLen - 1 : u;
+        const int nv = v > idx ? v + segLen - 1 : v;
+        emitOrKeep(nu, nv, b.type);
+      } else {
+        const bool endsOnIt = (u == idx && v != nextNeighbour) || (v == idx && u != prevNeighbour);
+        if (endsOnIt && segLen > 0) {
+          const int nv = v > idx ? v + segLen - 1 : v;
+          emitOrKeep(u, nv, b.type);
+        }
+      }
+    }
+
+    if (segLen > 0) {
+      if (prevNeighbour != -1) emitOrKeep(prevNeighbour, idx, tables::BT_SINGLE);
+      if (nextNeighbour != -1) {
+        emitOrKeep(idx + segLen - 1, nextNeighbour + segLen - 1, tables::BT_SINGLE);
+      }
+    } else if (prevNeighbour != -1 && nextNeighbour != -1) {
+      emitOrKeep(prevNeighbour, nextNeighbour - 1, tables::BT_SINGLE);
+    }
+
+    activeSent.swap(nextActive);
+  }
+
+  out.bonds = std::move(outBonds);
+  a = std::move(out);
   std::stable_sort(a.bonds.begin(), a.bonds.end(), [](const cif::Bond& x, const cif::Bond& y) {
     return x.u != y.u ? x.u < y.u : x.v < y.v;
   });
