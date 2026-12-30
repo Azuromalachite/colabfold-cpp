@@ -85,7 +85,9 @@ inline void rigidAlign(std::vector<float>& x, const std::vector<float>& target, 
 // (x and the target float in the samplers; train-of3's rollout aligns its float64 positions onto the denoiser's answer)
 template <typename TX, typename TT>
 __global__ void __launch_bounds__(256)
-rigidAlignK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float* __restrict__ w, int n) {
+rigidAlignK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float* __restrict__ w, int n)
+#if !defined(LF_KSHARD) || LF_KSHARD == 0      // (its body stands once in a driver of several parts: af3/src/kshard.h)
+{
   __shared__ double sRed[8][9];
   __shared__ double sCx[3], sCt[3], sR[9];
   TX* x = xAll + (size_t)blockIdx.x * n * 3;
@@ -274,4 +276,7 @@ rigidAlignK(TX* __restrict__ xAll, const TT* __restrict__ targetAll, const float
     }
   }
 }
+#else
+;
+#endif
 #endif
