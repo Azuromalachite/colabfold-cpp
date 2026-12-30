@@ -1720,7 +1720,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         const int t = (int)(std::find(b.residueOfToken.begin(), b.residueOfToken.end(), residue) - b.residueOfToken.begin());
         if (!residues[residue].modified) return t;
         const auto& atoms = residues[residue].modification.atoms;
-        for (size_t k = 0; k < atoms.size(); ++k) if (atoms[k].name == atom) return t + (int)k;
+        for (size_t k = 0; k < atoms.size(); ++k) if (atoms[k].name == atom) return t + (o.modifiedAsOneToken ? 0 : (int)k);
         return -1;
       };
       const int from = tokenOf(first, "C"), to = tokenOf(first + 1, "N");
@@ -2036,7 +2036,7 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
         unitEntity[k] = polymerEntities + e + 1;
       }
       for (int k = 0; k < L; ++k) {
-        int r = find(k), from = ligandStart[k], to = from + (int)ligands[k].atoms.size();
+        int r = find(k), from = ligandStart[k], to = from + (freeResidue(k) ? 1 : (int)ligands[k].atoms.size());
         for (int t = from; t < to; ++t) { b.asymId[t] = b.asymId[ligandStart[r]]; b.entityId[t] = unitEntity[r]; }
       }
     }
