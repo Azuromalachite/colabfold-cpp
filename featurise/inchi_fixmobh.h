@@ -241,6 +241,9 @@ inline Cmp2mh fillOutCmp2mh(const std::vector<TiGroup>& ti, const std::vector<in
   c.bHasDifference |= c.nNumTgInChI != c.nNumTgRevrs ? 1 : 0;
   auto count = [&](int side, const std::vector<int>& endpoints) {
     for (int iat : endpoints) {
+      if (iat < 0 || (size_t)iat >= pVA.size() || (size_t)iat >= at2.size()) {
+        throw std::out_of_range("inchi-fixmobh: mobile-H endpoint atom index out of range");
+      }
       const int isN = pVA[iat].cNumValenceElectrons == 5 && pVA[iat].cPeriodicRowNumber == 1 ? 1 : 0;
       const int isO = pVA[iat].cNumValenceElectrons == 6 ? 1 : 0;
       if (isN + isO != 1) throw std::runtime_error("inchi-fixmobh: RI_ERR_SYNTAX (a mobile-H endpoint that is neither N nor O)");
@@ -569,10 +572,12 @@ inline FixedComponent fixMobileHRestoredImpl(const ParsedComponent& comp, std::v
       removeMask(curEdges);
       for (size_t i = 0; i < dbN.size() && !cur; i += 1) {
         const int iat = dbN[i];
-        const int k1 = net.vertices[iat].edges[0];
+        const auto& vEdges = net.vertices[iat].edges;
+        if (vEdges.empty()) continue;
+        const int k1 = vEdges[0];
         int e = NO_VERTEX;
         if (net.edges[k1].flow) e = k1;
-        else if (net.edges[net.vertices[iat].edges[1]].flow) e = net.vertices[iat].edges[1];
+        else if (vEdges.size() > 1 && net.edges[vEdges[1]].flow) e = vEdges[1];
         if (e == NO_VERTEX) continue;
         const int ieMinus = pVA[iat].nCMinusGroupEdge - 1;
         BnsEdge& peMinus = net.edges[ieMinus];

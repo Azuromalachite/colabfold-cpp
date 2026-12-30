@@ -64,5 +64,20 @@ int main() {
     require(marks.pParity.size() == 3 && marks.pParity[0] == 1, "INT32_MAX fixedH must not overflow");
   }
   std::printf("PASS stereoMarks bounds & overflow guard\n");
+
+  // 2. fillOutCmp2mh() endpoint bounds
+  {
+    std::vector<fixmobh_detail::TiGroup> ti = {{1, 0, {-1}}};
+    std::vector<int> fixedH = {0};
+    std::vector<RestoreAtom> at2(1);
+    std::vector<ValAt> pVA(1);
+    fixmobh_detail::NormCompView rev;
+    expectThrows<std::out_of_range>([&] { (void)fixmobh_detail::fillOutCmp2mh(ti, fixedH, at2, pVA, rev, 0); },
+                                    "fillOutCmp2mh negative endpoint must throw");
+    ti[0].endpoints = {5};
+    expectThrows<std::out_of_range>([&] { (void)fixmobh_detail::fillOutCmp2mh(ti, fixedH, at2, pVA, rev, 0); },
+                                    "fillOutCmp2mh OOB endpoint must throw");
+  }
+  std::printf("PASS fillOutCmp2mh endpoint bounds\n");
   return 0;
 }
