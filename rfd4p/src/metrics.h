@@ -24,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 
 namespace rfd4p {
@@ -241,8 +242,20 @@ inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inpu
   }
   st.push_back((int)sub.size());
 
-  struct StdBondSpec { std::string p, q; int type; };
-  static const std::unordered_map<std::string, std::vector<StdBondSpec>> parsedStdBonds = [] {
+  auto packAtom4 = [](const std::string& s, uint32_t& out) -> bool {
+    if (s.size() > 4) return false;
+    uint32_t k = 0;
+    for (size_t i = 0; i < s.size(); ++i) k |= (uint32_t)(unsigned char)s[i] << (i * 8);
+    out = k;
+    return true;
+  };
+  struct StdBondSpec {
+    std::string p, q;
+    uint32_t p4 = 0, q4 = 0;
+    bool pPacked = false, qPacked = false;
+    int type = 1;
+  };
+  static const std::unordered_map<std::string, std::vector<StdBondSpec>> parsedStdBonds = [&] {
     std::unordered_map<std::string, std::vector<StdBondSpec>> tbl;
     tbl.reserve(tables::STD_RESIDUE_BONDS.size() * 2 + 1);
     for (const auto& [resName, bondMap] : tables::STD_RESIDUE_BONDS) {
@@ -250,21 +263,47 @@ inline void designBonds(Array& a, const std::vector<AtomRecord>& rec, const Inpu
       specs.reserve(bondMap.size());
       for (const auto& [pair, type] : bondMap) {
         const size_t colon = pair.find(':');
-        specs.push_back({pair.substr(0, colon), pair.substr(colon + 1), type});
+        StdBondSpec ps;
+        ps.p = pair.substr(0, colon);
+        ps.q = pair.substr(colon + 1);
+        ps.pPacked = packAtom4(ps.p, ps.p4);
+        ps.qPacked = packAtom4(ps.q, ps.q4);
+        ps.type = type;
+        specs.push_back(std::move(ps));
       }
       tbl.emplace(resName, std::move(specs));
     }
     return tbl;
   }();
 
+  std::vector<uint32_t> resKey4;
+  std::vector<uint8_t> resPacked;
   for (size_t r = 0; r + 1 < st.size(); ++r) {
     const auto it = parsedStdBonds.find(a.resName[sub[st[r]]]);
     if (it == parsedStdBonds.end()) continue;
     const int rStart = st[r], rEnd = st[r + 1];
+    const size_t rLen = (size_t)(rEnd - rStart);
+    resKey4.resize(rLen);
+    resPacked.resize(rLen);
+    for (size_t k = 0; k < rLen; ++k) {
+      uint32_t key = 0;
+      const bool pk = packAtom4(a.atomName[sub[rStart + (int)k]], key);
+      resPacked[k] = pk ? 1 : 0;
+      resKey4[k] = key;
+    }
     for (const auto& spec : it->second) {
-      for (int x = rStart; x < rEnd; ++x) {
-        if (a.atomName[sub[x]] != spec.p) continue;
-        for (int y = rStart; y < rEnd; ++y) if (a.atomName[sub[y]] == spec.q) add(sub[x], sub[y], spec.type);
+      if (spec.pPacked && spec.qPacked) {
+        for (size_t x = 0; x < rLen; ++x) {
+          if (!resPacked[x] || resKey4[x] != spec.p4) continue;
+          for (size_t y = 0; y < rLen; ++y) {
+            if (resPacked[y] && resKey4[y] == spec.q4) add(sub[rStart + (int)x], sub[rStart + (int)y], spec.type);
+          }
+        }
+      } else {
+        for (int x = rStart; x < rEnd; ++x) {
+          if (a.atomName[sub[x]] != spec.p) continue;
+          for (int y = rStart; y < rEnd; ++y) if (a.atomName[sub[y]] == spec.q) add(sub[x], sub[y], spec.type);
+        }
       }
     }
   }
@@ -764,6 +803,108 @@ inline std::vector<bool> extendRegion(const std::vector<bool>& base, const std::
   for (size_t i = 0; i < n; ++i) out[i] = base[i] || ((left[i] || (change[i] && !base[i])) && i < ext.size() && ext[i]);
   return out;
 }
+struct SpatialGrid3D {
+  struct Slot {
+    int64_t cx = 0, cy = 0, cz = 0;
+    uint32_t off = 0, count = 0;
+    bool used = false;
+  };
+  double invCell = 0.0;
+  std::vector<Slot> table;
+  std::vector<uint32_t> items;
+  size_t mask = 0;
+
+  static uint64_t hashKey(int64_t x, int64_t y, int64_t z) noexcept {
+    uint64_t h = (uint64_t)x * 0x9e3779b97f4a7c15ULL;
+    h ^= (uint64_t)y * 0xbf58476d1ce4e5b9ULL;
+    h ^= (uint64_t)z * 0x94d049bb133111ebULL;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+  }
+
+  template <class GetCoord>
+  bool build(size_t count, double cellSize, GetCoord&& getCoord) {
+    if (count == 0 || !(cellSize > 0.0) || !std::isfinite(cellSize)) return false;
+    invCell = 1.0 / cellSize;
+    std::vector<std::array<int64_t, 3>> cells(count);
+    for (size_t i = 0; i < count; ++i) {
+      double p[3];
+      getCoord(i, p);
+      if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) ||
+          std::fabs(p[0]) > 1e8 || std::fabs(p[1]) > 1e8 || std::fabs(p[2]) > 1e8) {
+        return false;
+      }
+      cells[i] = {(int64_t)std::floor(p[0] * invCell), (int64_t)std::floor(p[1] * invCell),
+                  (int64_t)std::floor(p[2] * invCell)};
+    }
+    size_t cap = 64;
+    while (cap < count * 2) cap <<= 1;
+    mask = cap - 1;
+    table.assign(cap, Slot{});
+    std::vector<size_t> slotOf(count);
+    for (size_t i = 0; i < count; ++i) {
+      size_t idx = (size_t)hashKey(cells[i][0], cells[i][1], cells[i][2]) & mask;
+      while (table[idx].used &&
+             (table[idx].cx != cells[i][0] || table[idx].cy != cells[i][1] || table[idx].cz != cells[i][2])) {
+        idx = (idx + 1) & mask;
+      }
+      if (!table[idx].used) {
+        table[idx].used = true;
+        table[idx].cx = cells[i][0];
+        table[idx].cy = cells[i][1];
+        table[idx].cz = cells[i][2];
+      }
+      ++table[idx].count;
+      slotOf[i] = idx;
+    }
+    uint32_t running = 0;
+    for (Slot& s : table) {
+      if (s.used) {
+        s.off = running;
+        running += s.count;
+        s.count = 0;
+      }
+    }
+    items.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+      Slot& s = table[slotOf[i]];
+      items[s.off + s.count++] = (uint32_t)i;
+    }
+    return true;
+  }
+
+  template <class Fn>
+  bool forEachNeighbor(double x, double y, double z, Fn&& fn) const {
+    if (std::fabs(x) > 1e8 || std::fabs(y) > 1e8 || std::fabs(z) > 1e8) return false;
+    const int64_t bx = (int64_t)std::floor(x * invCell);
+    const int64_t by = (int64_t)std::floor(y * invCell);
+    const int64_t bz = (int64_t)std::floor(z * invCell);
+    for (int64_t dx = -1; dx <= 1; ++dx) {
+      for (int64_t dy = -1; dy <= 1; ++dy) {
+        for (int64_t dz = -1; dz <= 1; ++dz) {
+          const int64_t cx = bx + dx, cy = by + dy, cz = bz + dz;
+          size_t idx = (size_t)hashKey(cx, cy, cz) & mask;
+          while (table[idx].used) {
+            if (table[idx].cx == cx && table[idx].cy == cy && table[idx].cz == cz) {
+              const uint32_t beg = table[idx].off, end = beg + table[idx].count;
+              for (uint32_t p = beg; p < end; ++p) {
+                if (!fn(items[p])) return true;
+              }
+              break;
+            }
+            idx = (idx + 1) & mask;
+          }
+        }
+      }
+    }
+    return true;
+  }
+};
+
 inline std::vector<bool> maskRegionsWithContacts(const std::vector<V3>& coord, const std::vector<bool>& cand,
                                                  int minContacts, double minD, double maxD) {
   const size_t n = std::min(coord.size(), cand.size());
@@ -773,20 +914,33 @@ inline std::vector<bool> maskRegionsWithContacts(const std::vector<V3>& coord, c
   if (ok.empty() || n == 0) return std::vector<bool>(cand.size(), false);
   std::vector<int> contacts(n, 0);
   const float maxHi = (float)(maxD * 1.0001 + 1e-4);
+  SpatialGrid3D grid;
+  const bool useGrid = maxD > 0.0 && std::isfinite(maxD) && ok.size() >= 32 &&
+                       grid.build(ok.size(), (double)maxHi * 1.0002 + 1e-4, [&](size_t idx, double out[3]) {
+                         out[0] = (double)ok[idx][0];
+                         out[1] = (double)ok[idx][1];
+                         out[2] = (double)ok[idx][2];
+                       });
   for (size_t i = 0; i < n; ++i) {
     if (!cand[i]) continue;
     const V3 ci = coord[i];
     if (bad3(ci)) continue;
     int cnt = 0;
-    for (const V3& q : ok) {
+    auto checkPt = [&](const V3& q) {
       const float dx = q[0] - ci[0];
-      if (maxD > 0.0 && std::fabs(dx) > maxHi) continue;
+      if (maxD > 0.0 && std::fabs(dx) > maxHi) return;
       const float dy = q[1] - ci[1];
-      if (maxD > 0.0 && std::fabs(dy) > maxHi) continue;
+      if (maxD > 0.0 && std::fabs(dy) > maxHi) return;
       const float dz = q[2] - ci[2];
-      if (maxD > 0.0 && std::fabs(dz) > maxHi) continue;
+      if (maxD > 0.0 && std::fabs(dz) > maxHi) return;
       const float d = (float)std::sqrt((double)((dx * dx + dy * dy) + dz * dz));
       if (d <= maxD && d > minD) ++cnt;
+    };
+    if (!useGrid || !grid.forEachNeighbor((double)ci[0], (double)ci[1], (double)ci[2], [&](uint32_t j) {
+          checkPt(ok[j]);
+          return true;
+        })) {
+      for (const V3& q : ok) checkPt(q);
     }
     contacts[i] = cnt;
   }
@@ -903,35 +1057,46 @@ inline Secondary secondaryStructure(const Array& a) {
 }
 
 inline std::string chainOfInterest(const Array& a) {
-  std::set<std::string> chainSet(a.chainIid.begin(), a.chainIid.end());
-  std::vector<std::string> chains(chainSet.begin(), chainSet.end());
-  if (chains.size() < 2) return chains.empty() ? std::string() : chains[0];
-  std::vector<std::string> protein;
-  for (const auto& ch : chains) {
-    bool all = true;
-    for (int i = 0; i < a.n; ++i) if (a.chainIid[i] == ch && !a.isProtein[i]) all = false;
-    if (all) protein.push_back(ch);
-  }
-  if (protein.size() == 1) return protein[0];
-  if (protein.empty()) return chains[0];
-  auto mean = [&](const std::string& ch, auto test) {
-    int total = 0, hit = 0;
-    for (int i = 0; i < a.n; ++i) if (a.chainIid[i] == ch) { ++total; hit += test(i); }
-    return (double)hit / total;
+  struct ChainStats {
+    int total = 0;
+    bool allProtein = true;
+    int seqHit = 0;
+    int crdHit = 0;
+    int intHit = 0;
   };
+  std::map<std::string_view, ChainStats> stats;
+  for (int i = 0; i < a.n; ++i) {
+    ChainStats& s = stats[a.chainIid[i]];
+    ++s.total;
+    if (!a.isProtein[i]) s.allProtein = false;
+    if (a.cSeq[i] != MASKED) ++s.seqHit;
+    if (a.crd[i]) ++s.crdHit;
+    if (a.internal[i]) ++s.intHit;
+  }
+  if (stats.size() < 2) return stats.empty() ? std::string() : std::string(stats.begin()->first);
+  std::vector<std::pair<std::string_view, const ChainStats*>> protein;
+  protein.reserve(stats.size());
+  for (const auto& kv : stats) {
+    if (kv.second.allProtein) protein.push_back({kv.first, &kv.second});
+  }
+  if (protein.size() == 1) return std::string(protein[0].first);
+  if (protein.empty()) return std::string(stats.begin()->first);
   std::vector<double> seq;
-  for (const auto& ch : protein) seq.push_back(mean(ch, [&](int i) { return a.cSeq[i] != MASKED; }));
+  seq.reserve(protein.size());
+  for (const auto& p : protein) seq.push_back((double)p.second->seqHit / p.second->total);
   const double m = *std::min_element(seq.begin(), seq.end());
-  std::vector<std::string> least;
-  for (size_t k = 0; k < protein.size(); ++k) if (seq[k] == m) least.push_back(protein[k]);
-  if (least.size() == 1) return least[0];
+  std::vector<size_t> least;
+  for (size_t k = 0; k < protein.size(); ++k) if (seq[k] == m) least.push_back(k);
+  if (least.size() == 1) return std::string(protein[least[0]].first);
   std::vector<double> crd;
-  for (const auto& ch : least) {
-    crd.push_back(mean(ch, [&](int i) { return (bool)a.crd[i]; }) + mean(ch, [&](int i) { return (bool)a.internal[i]; }));
+  crd.reserve(least.size());
+  for (size_t k : least) {
+    const ChainStats& s = *protein[k].second;
+    crd.push_back((double)s.crdHit / s.total + (double)s.intHit / s.total);
   }
   const double mc = *std::min_element(crd.begin(), crd.end());
-  for (size_t k = 0; k < least.size(); ++k) if (crd[k] == mc) return least[k];
-  return least[0];
+  for (size_t i = 0; i < least.size(); ++i) if (crd[i] == mc) return std::string(protein[least[i]].first);
+  return std::string(protein[least[0]].first);
 }
 
 inline Values sseFractions(const std::vector<int>& v, const std::string& suffix) {
@@ -986,21 +1151,54 @@ inline Values sseAccuracy(const Array& a, const Secondary& ss) {
 }
 
 inline Values hotspotObedience(const Array& a, double limit = 4.5) {
-  std::vector<int> hot;
-  for (int i = 0; i < a.n; ++i) if (a.hot[i]) hot.push_back(i);
-  if (hot.empty()) return {{"hotspot_obedience", NAN}};
-  std::set<std::string> chains;
-  for (int i : hot) chains.insert(a.chainIid[i]);
-  int obeyed = 0;
-  for (const auto& ch : chains) {
-    std::vector<int> binder;
-    for (int j = 0; j < a.n; ++j) if (a.chainIid[j] != ch && !a.crd[j]) binder.push_back(j);
-    for (int i : hot) {
-      if (a.chainIid[i] != ch) continue;
-      for (int j : binder) if (dist32(a.coord, i, j) < limit) { ++obeyed; break; }
+  std::unordered_map<std::string_view, std::vector<int>> hotByChain;
+  size_t hotCount = 0;
+  for (int i = 0; i < a.n; ++i) {
+    if (a.hot[i]) {
+      hotByChain[a.chainIid[i]].push_back(i);
+      ++hotCount;
     }
   }
-  return {{"hotspot_obedience", (double)obeyed / hot.size()}};
+  if (hotCount == 0) return {{"hotspot_obedience", NAN}};
+  std::vector<int> allBinder;
+  allBinder.reserve((size_t)a.n);
+  for (int j = 0; j < a.n; ++j) if (!a.crd[j]) allBinder.push_back(j);
+  int obeyed = 0;
+  std::vector<int> binder;
+  binder.reserve(allBinder.size());
+  for (const auto& [ch, hotAtoms] : hotByChain) {
+    binder.clear();
+    for (int j : allBinder) if (a.chainIid[j] != ch) binder.push_back(j);
+    if (binder.empty()) continue;
+    SpatialGrid3D grid;
+    const bool useGrid = limit > 0.0 && std::isfinite(limit) && binder.size() >= 32 &&
+                         grid.build(binder.size(), limit * 1.0002 + 1e-4, [&](size_t idx, double out[3]) {
+                           const int j = binder[idx];
+                           out[0] = (double)(float)a.coord[(size_t)j * 3];
+                           out[1] = (double)(float)a.coord[(size_t)j * 3 + 1];
+                           out[2] = (double)(float)a.coord[(size_t)j * 3 + 2];
+                         });
+    for (int i : hotAtoms) {
+      bool hit = false;
+      const double hx = (double)(float)a.coord[(size_t)i * 3];
+      const double hy = (double)(float)a.coord[(size_t)i * 3 + 1];
+      const double hz = (double)(float)a.coord[(size_t)i * 3 + 2];
+      if (!useGrid || !std::isfinite(hx) || !std::isfinite(hy) || !std::isfinite(hz) ||
+          !grid.forEachNeighbor(hx, hy, hz, [&](uint32_t idx) {
+            if (dist32(a.coord, i, binder[idx]) < limit) {
+              hit = true;
+              return false;
+            }
+            return true;
+          })) {
+        for (int j : binder) {
+          if (dist32(a.coord, i, j) < limit) { hit = true; break; }
+        }
+      }
+      if (hit) ++obeyed;
+    }
+  }
+  return {{"hotspot_obedience", (double)obeyed / hotCount}};
 }
 
 /** Protein residue identity against the indexed input's own residue names. */
@@ -1049,12 +1247,18 @@ inline FitMap fitOnto(const std::vector<double>& fixed, const std::vector<double
 }
 
 inline void stageGroup(const Array& a, std::vector<double>& cwi, const std::vector<int>& atoms) {
-  std::vector<double> coord(a.coord.begin(), a.coord.end());
-  std::vector<double> ref((size_t)a.n * 3, 0.0);
-  for (const int i : atoms) for (int c = 0; c < 3; ++c) ref[(size_t)i * 3 + c] = a.intCrd[i][c];
-  const FitMap fit = fitOnto(coord, ref, atoms, atoms);
+  std::vector<double> f, m;
+  f.reserve(atoms.size() * 3);
+  m.reserve(atoms.size() * 3);
   for (const int i : atoms) {
-    const auto v = fit(ref[(size_t)i * 3], ref[(size_t)i * 3 + 1], ref[(size_t)i * 3 + 2]);
+    for (int c = 0; c < 3; ++c) {
+      f.push_back(a.coord[(size_t)i * 3 + c]);
+      m.push_back(a.intCrd[i][c]);
+    }
+  }
+  const FitMap fit{superpose::superimpose(f, m)};
+  for (const int i : atoms) {
+    const auto v = fit(a.intCrd[i][0], a.intCrd[i][1], a.intCrd[i][2]);
     for (int c = 0; c < 3; ++c) cwi[(size_t)i * 3 + c] = v[c];
   }
 }
@@ -1213,22 +1417,77 @@ inline std::vector<int> classesOf(const std::vector<uint8_t>& subset) {
 /** `motifRmsd`. */
 template <class Sel>
 inline Values motifRmsd(const Array& a, const std::vector<double>& cwi, Sel selected) {
-  std::set<int> values(a.coordGroup.begin(), a.coordGroup.end());
+  struct GroupBucket {
+    std::vector<int> atoms;
+    std::vector<uint8_t> mask;
+    bool anySelected = false;
+  };
+  std::map<int, GroupBucket> groups;
+  for (int i = 0; i < a.n; ++i) {
+    GroupBucket& gb = groups[a.coordGroup[i]];
+    gb.atoms.push_back(i);
+    const uint8_t m = selected(i) ? 1 : 0;
+    gb.mask.push_back(m);
+    if (m) gb.anySelected = true;
+  }
+  std::vector<const GroupBucket*> active;
+  active.reserve(groups.size());
+  for (const auto& kv : groups) {
+    if (kv.second.anySelected) active.push_back(&kv.second);
+  }
+  if (active.empty()) return {};
+
+  std::vector<int> atomGroup((size_t)a.n, -1), atomLocal((size_t)a.n, -1);
+  for (size_t gi = 0; gi < active.size(); ++gi) {
+    const auto& atoms = active[gi]->atoms;
+    for (size_t k = 0; k < atoms.size(); ++k) {
+      atomGroup[atoms[k]] = (int)gi;
+      atomLocal[atoms[k]] = (int)k;
+    }
+  }
+  std::vector<std::vector<symmetry::Bond>> groupBonds(active.size());
+  for (size_t k = 0; k < a.bonds.size(); ++k) {
+    const int b0 = a.bonds[k].first, b1 = a.bonds[k].second;
+    if (b0 >= 0 && b0 < a.n && b1 >= 0 && b1 < a.n) {
+      const int g0 = atomGroup[b0];
+      if (g0 >= 0 && g0 == atomGroup[b1]) {
+        groupBonds[(size_t)g0].push_back({atomLocal[b0], atomLocal[b1], a.bondType[k]});
+      }
+    }
+  }
+
   int total = 0;
   double weighted = 0;
-  for (const int value : values) {
-    std::vector<int> atoms;
-    for (int i = 0; i < a.n; ++i) if (a.coordGroup[i] == value) atoms.push_back(i);
-    const symmetry::View view = sliceView(a, atoms);
+  for (size_t gi = 0; gi < active.size(); ++gi) {
+    const auto& atoms = active[gi]->atoms;
+    const auto& mask = active[gi]->mask;
+    symmetry::View view;
+    view.n = (int)atoms.size();
+    view.element.reserve(view.n); view.charge.reserve(view.n); view.isPolymer.reserve(view.n);
+    view.chainId.reserve(view.n); view.chainIid.reserve(view.n); view.resId.reserve(view.n);
+    view.insCode.reserve(view.n); view.resName.reserve(view.n); view.atomName.reserve(view.n);
+    view.pnUnit.reserve(view.n); view.molIid.reserve(view.n); view.molEntity.reserve(view.n);
     std::vector<double> pred(atoms.size() * 3), gt(atoms.size() * 3);
-    std::vector<uint8_t> mask(atoms.size());
     for (size_t k = 0; k < atoms.size(); ++k) {
+      const int g = atoms[k];
+      view.element.push_back(a.element[g]);
+      view.charge.push_back(a.charge[g]);
+      view.isPolymer.push_back(a.isPolymer[g]);
+      view.chainId.push_back(a.chainId[g]);
+      view.chainIid.push_back(a.chainIid[g]);
+      view.resId.push_back(a.resId[g]);
+      view.insCode.push_back(a.insCode[g]);
+      view.resName.push_back(a.resName[g]);
+      view.atomName.push_back(a.atomName[g]);
+      view.pnUnit.push_back(a.pnUnit[g]);
+      view.molIid.push_back(a.molIid[g]);
+      view.molEntity.push_back(a.molEntity[g]);
       for (int c = 0; c < 3; ++c) {
-        pred[k * 3 + c] = a.coord[(size_t)atoms[k] * 3 + c];
-        gt[k * 3 + c] = cwi[(size_t)atoms[k] * 3 + c];
+        pred[k * 3 + c] = a.coord[(size_t)g * 3 + c];
+        gt[k * 3 + c] = cwi[(size_t)g * 3 + c];
       }
-      mask[k] = selected(atoms[k]);
     }
+    view.bonds = std::move(groupBonds[gi]);
     gt = symmetry::permuteGtSubunits(pred, gt, view, mask, mask, true);
     const std::vector<int> classes = classesOf(mask);
     gt = symmetry::permuteGtAtoms(pred, gt, view, classes.empty() ? nullptr : &classes, &mask);
