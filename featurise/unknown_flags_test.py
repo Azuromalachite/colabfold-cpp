@@ -74,6 +74,37 @@ class UnknownFlags(unittest.TestCase):
                 r = self.run_port(port, f'--sequence={SEQUENCE}', *run)
                 self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_a_known_name_in_a_form_the_exporter_does_not_read_is_refused(self):
+        # (each of these used to featurise with the flag unread, and exit 0)
+        for port, run in RUNS.items():
+            if run is None:
+                continue
+            for flags, said in ((['--max-msa', '4'], '--max-msa takes a value'), (['--max-msa'], '--max-msa takes a value'),
+                                (['--max-msa=4', '--max-msa=8'], '--max-msa is given twice'),
+                                (['--max-msa=8', '--max-msa=4'], '--max-msa is given twice'),
+                                (['--annotated-topology=true'], '--annotated-topology takes no value'),
+                                (['stray'], 'unexpected argument stray')):
+                with self.subTest(port=port, flags=flags):
+                    r = self.run_port(port, f'--sequence={SEQUENCE}', *run, *flags)
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn(said, r.stderr)
+            with self.subTest(port=port, flags='the same flag twice'):
+                r = self.run_port(port, f'--sequence={SEQUENCE}', *run, '--max-msa=4', '--max-msa=4')
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_switches_are_the_names_the_exporters_read_bare(self):
+        text = (ROOT / 'standalone.h').read_text()
+        body = text[text.index('featuriserSwitches() {'):]
+        switches = set(re.findall(r'"([a-z0-9-]+)"', body[:body.index('return s;')]))
+        # (read by args.has only to refuse the bare form, in the exporter's own sentence)
+        refused_bare = {'atomize', 'max-msa', 'template-slots'}
+        for port, header in EXPORTERS.items():
+            with self.subTest(port=port):
+                bare = set(re.findall(r'args\.has\("([a-z0-9-]+)"', (ROOT / header).read_text())) - refused_bare
+                self.assertEqual(bare - switches, set())
+                valued = set(re.findall(r'args\.(?:option|given)\("([a-z0-9-]+)"', (ROOT / header).read_text()))
+                self.assertEqual(valued & switches, set())
+
     def test_the_lists_hold_every_name_the_exporters_read(self):
         for port, header in EXPORTERS.items():
             with self.subTest(port=port):

@@ -268,14 +268,40 @@ inline const std::set<std::string>& featuriserFlags(const std::string& port) {
 // a name the program does not know is refused: --a3ms=<file> featurised with no alignment, and exited 0. 🔴 ONLY A FEATURISER
 // PROGRAM'S OWN main CALLS THIS: a port hands featuriseAf3Into and its siblings the whole command, --steps and all.
 // (no output directory: the program prints its usage instead)
+//
+// A name it knows is held to the form its exporter reads, as the front end's checkInputFlags holds a cf- command (an
+// exporter reads a flag's first value only, and a switch only when bare): `--seed 7` and a bare `--seed` featurised
+// with the job's seed, `--seed=7 --seed=1` and `--seed=1 --seed=7` wrote different inputs, `--physicality=high_quality`
+// wrote no topology, and `af3-featurise --seed 7 out` wrote into a directory named 7 - each exiting 0.
+inline const std::set<std::string>& featuriserSwitches() {          // (read by args.has: bare, or not read at all)
+  static const std::set<std::string> s = {"annotated-topology", "defaults", "no-span-chains", "no-weights", "physical-guidance",
+                                          "physicality", "search", "search-templates", "use-dropout", "wide-tokens"};
+  return s;
+}
 inline void refuseUnknownFlags(const Args& args, const std::string& port) {
   if (args.positional.empty()) return;
+  std::map<std::string, std::string> seen;
+  bool placed = false;
   for (auto& a : args.list) {
     const std::string n = flagName(a);
+    if (a.compare(0, 2, "--") != 0) {
+      if (placed) throw std::runtime_error("unexpected argument " + a + ": " + port + "-featurise takes one output directory (" +
+                                           args.positional + "), and a flag's value as --name=value");
+      placed = true;
+      continue;
+    }
     if (port == "af3" && n == "physical-guidance" && a != "--physical-guidance")
       throw std::runtime_error("--physical-guidance takes no value");
-    if (a.compare(0, 2, "--") != 0 || processFlags().count(n) || featuriserFlags(port).count(n)) continue;
-    throw std::runtime_error("unknown flag --" + n + ": " + port + "-featurise does not take this flag");
+    if (processFlags().count(n)) continue;
+    if (!featuriserFlags(port).count(n))
+      throw std::runtime_error("unknown flag --" + n + ": " + port + "-featurise does not take this flag");
+    const bool bare = a == "--" + n;
+    // (--steering is read bare and with a path; the other three are refused bare by exportAf3, in its own sentence)
+    static const std::set<std::string> either = {"steering", "atomize", "cyclic-chains", "template-slots"};
+    if (!either.count(n) && featuriserSwitches().count(n) != bare)
+      throw std::runtime_error("--" + n + (bare ? " takes a value: --" + n + "=<...>" : " takes no value"));
+    if (n != "atomize" && seen.emplace(n, a).first->second != a)        // (--atomize is read at every place it is given)
+      throw std::runtime_error("--" + n + " is given twice, and only the first would be read");
   }
 }
 
