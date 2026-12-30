@@ -8,6 +8,7 @@
 #include "relax_backend.h"   // (the backend's: README.md, "A backend")
 #include "lbfgs/lbfgs.h"
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 namespace omm_relax {
@@ -15,6 +16,7 @@ namespace omm_relax {
 // the constraints made to hold, |r - d| / d < tol, by SHAKE (mass-weighted along the bonds as they are)
 inline void applyConstraints(const System& S, std::vector<double>& x, double tol) {
     if (S.n < 0) fail("negative atom count in SHAKE");
+    if (!std::isfinite(tol) || tol <= 0.0) fail("invalid tolerance in SHAKE");
     for (double v : x) if (!std::isfinite(v)) fail("non-finite coordinate before SHAKE");
     const size_t xAtoms = x.size() / 3;
     for (const Constraint& c : S.cons) {
@@ -34,7 +36,7 @@ inline void applyConstraints(const System& S, std::vector<double>& x, double tol
     for (int it = 0; it < 1000; it++) {
         double worst = 0;
         for (const Constraint& c : S.cons) {
-            const int i3 = 3 * c.i, j3 = 3 * c.j;
+            const size_t i3 = (size_t)c.i * 3, j3 = (size_t)c.j * 3;
             double d[3], r[3], r2 = 0, dot = 0;
             for (int m = 0; m < 3; m++) { d[m] = xp[i3 + m] - xp[j3 + m]; r[m] = rp[i3 + m] - rp[j3 + m]; r2 += d[m] * d[m]; }
             const double err = std::fabs(std::sqrt(r2) - c.d) / c.d;
@@ -62,7 +64,7 @@ inline double constraintError(const System& S, const double* x, size_t xLen = (s
             (size_t)c.i >= xAtoms || (size_t)c.j >= xAtoms)
             return std::numeric_limits<double>::quiet_NaN();
         if (!std::isfinite(c.d) || c.d <= 0.0) return std::numeric_limits<double>::quiet_NaN();
-        const int i3 = 3 * c.i, j3 = 3 * c.j;
+        const size_t i3 = (size_t)c.i * 3, j3 = (size_t)c.j * 3;
         const double a0 = x[i3], b0 = x[j3];
         const double a1 = x[i3 + 1], b1 = x[j3 + 1];
         const double a2 = x[i3 + 2], b2 = x[j3 + 2];
@@ -84,10 +86,16 @@ inline double constraintError(const System& S, const double* x, size_t xLen = (s
 struct MinimizeStats { int evaluations = 0, passes = 0; int status = 0; };
 inline void minimize(const System& S, DeviceSystem& G, std::vector<double>& x, double tolerance, int maxIterations, MinimizeStats& st, double constraintTol = 1e-5) {
     const int n = S.n;
-    if (n <= 0) return;
+    if (n < 0) fail("negative atom count in minimize");
+    if ((size_t)n > SIZE_MAX / 3 || x.size() != (size_t)n * 3)
+        fail("position vector size mismatch in minimize");
+    if (!std::isfinite(tolerance) || tolerance < 0.0) fail("invalid tolerance in minimize");
+    if (maxIterations < 0) fail("negative maxIterations in minimize");
     if (!std::isfinite(constraintTol) || constraintTol <= 0.0) fail("invalid constraint tolerance in minimize");
+    if (n == 0) return;
     const double workingTol = std::max(1e-4, constraintTol);
     double k = 100 / workingTol;
+    if (!std::isfinite(k)) fail("constraint stiffness overflow in minimize");
     applyConstraints(S, x, workingTol);
     const std::vector<double> initial = x;
     double norm = 0; for (double v : x) norm += v * v; norm /= n; norm = norm < 1 ? 1 : std::sqrt(norm);
@@ -104,7 +112,10 @@ inline void minimize(const System& S, DeviceSystem& G, std::vector<double>& x, d
         if (!std::isfinite(err)) fail("non-finite constraint error in minimize");
         if (err <= workingTol) break;
         if (err >= prev2) break;
-        prev2 = prev1; prev1 = err; k *= 10;
+        prev2 = prev1; prev1 = err;
+        const double nextK = k * 10;
+        if (!std::isfinite(nextK)) fail("constraint stiffness overflow in minimize");
+        k = nextK;
         if (err > 100 * workingTol) G.putX(initial.data());
     }
     G.setConstraintK(0);
