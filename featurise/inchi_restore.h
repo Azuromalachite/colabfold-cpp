@@ -1885,7 +1885,8 @@ constexpr int NO_BOND = -1;   // JS: lastBond === null
 
 struct Ctx {
   Mol& mol;
-  std::vector<std::vector<int>> atomBonds;
+  std::vector<size_t> bondOff;
+  std::vector<int> bondAdj;
   int other(int k, int i) const { return mol.bonds[k].a == i ? mol.bonds[k].b : mol.bonds[k].a; }
 };
 
@@ -1919,7 +1920,8 @@ inline int findAlternatingBonds(Ctx& ctx, int current, int z, int charge, int ne
   }
   if (maxLen <= len) return -1;
   int target = -1;
-  for (int k : ctx.atomBonds[current]) {
+  for (size_t idx = ctx.bondOff[current]; idx < ctx.bondOff[current + 1]; ++idx) {
+    const int k = ctx.bondAdj[idx];
     const int nb = ctx.other(k, current);
     if (visited[nb]) continue;
     const int type = mol.bonds[k].type;
@@ -1947,8 +1949,10 @@ inline void flipPath(Ctx& ctx, const std::vector<int>& path) {
   }
 }
 inline int bondBetween(Ctx& ctx, int x, int y) {
-  for (int k : ctx.atomBonds[x])
+  for (size_t idx = ctx.bondOff[x]; idx < ctx.bondOff[x + 1]; ++idx) {
+    const int k = ctx.bondAdj[idx];
     if (ctx.other(k, x) == y) return k;
+  }
   return -1;   // JS: undefined
 }
 
@@ -2043,7 +2047,8 @@ inline bool valence4NCleanUp2(Ctx& ctx, int i) {
 inline bool isN5(Ctx& ctx, int i) {
   const MolAtom& a = ctx.mol.atoms[i];
   int v = 0;
-  for (int k : ctx.atomBonds[i]) v += ctx.mol.bonds[k].type;
+  for (size_t idx = ctx.bondOff[i]; idx < ctx.bondOff[i + 1]; ++idx)
+    v += ctx.mol.bonds[ctx.bondAdj[idx]].type;
   v += a.hs;
   return a.z == 7 && a.charge == 0 && v == 5;
 }
@@ -2209,7 +2214,8 @@ inline bool valence5NCleanUp3(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUp4(Ctx& ctx, int i) {
   std::vector<std::pair<int, int>> found;
-  for (int k : ctx.atomBonds[i]) {
+  for (size_t idx = ctx.bondOff[i]; idx < ctx.bondOff[i + 1]; ++idx) {
+    const int k = ctx.bondAdj[idx];
     const int nb = ctx.other(k, i);
     if (ctx.mol.atoms[nb].z == 14 && ctx.mol.atoms[nb].charge == -1 && ctx.mol.bonds[k].type == DOUBLE) {
       if (found.size() >= 2) return false;
@@ -2266,22 +2272,26 @@ inline void inchiCleanUp(Mol& mol) {
     if (z == 7 || z == 16 || z == 17 || z == 35) { hasTarget = true; break; }
   }
   if (!hasTarget) return;
-  std::vector<int> deg(n, 0);
+  Ctx ctx{mol, std::vector<size_t>(mol.atoms.size() + 1, 0), {}};
   for (const auto& b : mol.bonds) {
     if (b.a < 0 || b.a >= n || b.b < 0 || b.b >= n)
       throw std::runtime_error("inchi-rdkit: bond atom index out of range");
-    ++deg[b.a];
-    ++deg[b.b];
+    ++ctx.bondOff[b.a];
+    ++ctx.bondOff[b.b];
   }
-  Ctx ctx{mol, std::vector<std::vector<int>>(n)};
-  for (int i = 0; i < n; ++i) ctx.atomBonds[i].reserve(deg[i]);
-  for (size_t k = 0; k < mol.bonds.size(); ++k) {
-    ctx.atomBonds[mol.bonds[k].a].push_back((int)k);
-    ctx.atomBonds[mol.bonds[k].b].push_back((int)k);
+  // Inclusive ends become row starts as we fill backward. Keep the final
+  // sentinel and the original visit order, even for repeated endpoints.
+  for (size_t i = 1; i < ctx.bondOff.size(); ++i) ctx.bondOff[i] += ctx.bondOff[i - 1];
+  ctx.bondAdj.resize(ctx.bondOff.back());
+  for (size_t k = mol.bonds.size(); k > 0;) {
+    const auto& b = mol.bonds[--k];
+    ctx.bondAdj[--ctx.bondOff[b.b]] = (int)k;
+    ctx.bondAdj[--ctx.bondOff[b.a]] = (int)k;
   }
   auto valence = [&](int i) {
     int s = 0;
-    for (int k : ctx.atomBonds[i]) s += mol.bonds[k].type;
+    for (size_t idx = ctx.bondOff[i]; idx < ctx.bondOff[i + 1]; ++idx)
+      s += mol.bonds[ctx.bondAdj[idx]].type;
     return s + mol.atoms[i].hs;
   };
   for (int i = 0; i < n; i += 1) {
@@ -2316,9 +2326,9 @@ inline void inchiCleanUp(Mol& mol) {
         break;
       }
       case 35: {
-        if (valence(i) == 3 && atom.charge == 0 && ctx.atomBonds[i].size() == 1 &&
-            mol.atoms[ctx.other(ctx.atomBonds[i][0], i)].z == 34) {
-          mol.bonds[ctx.atomBonds[i][0]].type = SINGLE;
+        if (valence(i) == 3 && atom.charge == 0 && ctx.bondOff[i + 1] - ctx.bondOff[i] == 1 &&
+            mol.atoms[ctx.other(ctx.bondAdj[ctx.bondOff[i]], i)].z == 34) {
+          mol.bonds[ctx.bondAdj[ctx.bondOff[i]]].type = SINGLE;
         }
         break;
       }
