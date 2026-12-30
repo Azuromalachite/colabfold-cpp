@@ -13,7 +13,9 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -297,37 +299,208 @@ inline Fit superimpose(const vector<double>& fixed, const vector<double>& mobile
 /** Zero-copy masked superposition matching superimpose(picked(fixed), picked(mobile)) to 0 ULP. */
 inline Fit superimposeMasked(const vector<double>& fixed, const vector<double>& mobile,
                              const vector<uint8_t>& frame) {
-  const size_t m = std::min({frame.size(), fixed.size() / 3, mobile.size() / 3});
-  size_t first = m, n = 0;
-  for (size_t i = 0; i < m; ++i) {
-    if (!frame[i]) continue;
-    if (first == m) first = i;
-    ++n;
-  }
-  if (n == 0) return Fit{};
-  const double f0[3] = {fixed[first * 3], fixed[first * 3 + 1], fixed[first * 3 + 2]};
-  const double m0[3] = {mobile[first * 3], mobile[first * 3 + 1], mobile[first * 3 + 2]};
-  double fixedCenter[3] = {0, 0, 0}, mobileCenter[3] = {0, 0, 0};
-  for (size_t i = first; i < m; ++i) {
-    if (!frame[i]) continue;
-    for (int k = 0; k < 3; ++k) {
-      fixedCenter[k] += fixed[i * 3 + k] - f0[k];
-      mobileCenter[k] += mobile[i * 3 + k] - m0[k];
+  const size_t fm = std::min(fixed.size() / 3, mobile.size() / 3);
+  const size_t m = std::min(frame.size(), fm);
+  if (m == 0) return Fit{};
+  const uint8_t* mask = frame.data();
+  size_t first = 0;
+  while (first + 16 <= m) {
+    uint64_t w0 = 0, w1 = 0;
+    std::memcpy(&w0, mask + first, 8);
+    std::memcpy(&w1, mask + first + 8, 8);
+    if ((w0 | w1) != 0) {
+      if (w0 == 0) first += 8;
+      break;
     }
+    first += 16;
   }
-  for (int k = 0; k < 3; ++k) {
-    fixedCenter[k] = f0[k] + fixedCenter[k] / n;
-    mobileCenter[k] = m0[k] + mobileCenter[k] / n;
-    if (!std::isfinite(fixedCenter[k]) || !std::isfinite(mobileCenter[k])) return Fit{};
+  while (first + 8 <= m) {
+    uint64_t word = 0;
+    std::memcpy(&word, mask + first, 8);
+    if (word != 0) break;
+    first += 8;
   }
+  while (first < m && !mask[first]) ++first;
+  if (first == m) return Fit{};
+
+  const double* fp = fixed.data();
+  const double* mp = mobile.data();
+  const double f0 = fp[first * 3], f1 = fp[first * 3 + 1], f2 = fp[first * 3 + 2];
+  const double m0 = mp[first * 3], m1 = mp[first * 3 + 1], m2 = mp[first * 3 + 2];
+  double fc0 = 0.0 + (f0 - f0), fc1 = 0.0 + (f1 - f1), fc2 = 0.0 + (f2 - f2);
+  double mc0 = 0.0 + (m0 - m0), mc1 = 0.0 + (m1 - m1), mc2 = 0.0 + (m2 - m2);
+
+  constexpr size_t kIdxBuf = 2048;
+  uint32_t activeIdx[kIdxBuf];
+  const bool canCacheIdx = (m <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
+  if (canCacheIdx) activeIdx[0] = static_cast<uint32_t>(first);
+  size_t n = 1;
+  size_t last = first;
+  size_t i = first + 1;
+
+  while (canCacheIdx && i + 16 <= m && n + 16 <= kIdxBuf) {
+    uint64_t w0 = 0, w1 = 0;
+    std::memcpy(&w0, mask + i, 8);
+    std::memcpy(&w1, mask + i + 8, 8);
+    if ((w0 | w1) == 0) {
+      i += 16;
+      continue;
+    }
+    if (w0 == 0x0101010101010101ULL && w1 == 0x0101010101010101ULL) {
+      const double* fcur = fp + i * 3;
+      const double* mcur = mp + i * 3;
+      for (size_t k = 0; k < 16; ++k, fcur += 3, mcur += 3) {
+        activeIdx[n++] = static_cast<uint32_t>(i + k);
+        fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+        mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+      }
+      last = i + 15;
+      i += 16;
+      continue;
+    }
+    if (w0 != 0) {
+      uint32_t lo = 0, hi = 0;
+      std::memcpy(&lo, mask + i, 4);
+      std::memcpy(&hi, mask + i + 4, 4);
+      if (lo != 0) {
+        for (size_t k = 0; k < 4; ++k) {
+          if (!mask[i + k]) continue;
+          const size_t idx = i + k;
+          activeIdx[n++] = static_cast<uint32_t>(idx);
+          last = idx;
+          const double* fcur = fp + idx * 3;
+          const double* mcur = mp + idx * 3;
+          fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+          mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+        }
+      }
+      if (hi != 0) {
+        for (size_t k = 4; k < 8; ++k) {
+          if (!mask[i + k]) continue;
+          const size_t idx = i + k;
+          activeIdx[n++] = static_cast<uint32_t>(idx);
+          last = idx;
+          const double* fcur = fp + idx * 3;
+          const double* mcur = mp + idx * 3;
+          fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+          mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+        }
+      }
+    }
+    if (w1 != 0) {
+      uint32_t lo = 0, hi = 0;
+      std::memcpy(&lo, mask + i + 8, 4);
+      std::memcpy(&hi, mask + i + 12, 4);
+      if (lo != 0) {
+        for (size_t k = 8; k < 12; ++k) {
+          if (!mask[i + k]) continue;
+          const size_t idx = i + k;
+          activeIdx[n++] = static_cast<uint32_t>(idx);
+          last = idx;
+          const double* fcur = fp + idx * 3;
+          const double* mcur = mp + idx * 3;
+          fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+          mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+        }
+      }
+      if (hi != 0) {
+        for (size_t k = 12; k < 16; ++k) {
+          if (!mask[i + k]) continue;
+          const size_t idx = i + k;
+          activeIdx[n++] = static_cast<uint32_t>(idx);
+          last = idx;
+          const double* fcur = fp + idx * 3;
+          const double* mcur = mp + idx * 3;
+          fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+          mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+        }
+      }
+    }
+    i += 16;
+  }
+  while (canCacheIdx && i < m && n < kIdxBuf) {
+    if (mask[i]) {
+      activeIdx[n++] = static_cast<uint32_t>(i);
+      last = i;
+      const double* fcur = fp + i * 3;
+      const double* mcur = mp + i * 3;
+      fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+      mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+    }
+    ++i;
+  }
+  while (i + 16 <= m) {
+    uint64_t w0 = 0, w1 = 0;
+    std::memcpy(&w0, mask + i, 8);
+    std::memcpy(&w1, mask + i + 8, 8);
+    if ((w0 | w1) == 0) {
+      i += 16;
+      continue;
+    }
+    if (w0 == 0x0101010101010101ULL && w1 == 0x0101010101010101ULL) {
+      const double* fcur = fp + i * 3;
+      const double* mcur = mp + i * 3;
+      for (size_t k = 0; k < 16; ++k, fcur += 3, mcur += 3) {
+        fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+        mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+      }
+      n += 16;
+      last = i + 15;
+      i += 16;
+      continue;
+    }
+    for (size_t k = 0; k < 16; ++k) {
+      if (!mask[i + k]) continue;
+      const size_t idx = i + k;
+      ++n;
+      last = idx;
+      const double* fcur = fp + idx * 3;
+      const double* mcur = mp + idx * 3;
+      fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+      mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+    }
+    i += 16;
+  }
+  for (; i < m; ++i) {
+    if (!mask[i]) continue;
+    ++n;
+    last = i;
+    const double* fcur = fp + i * 3;
+    const double* mcur = mp + i * 3;
+    fc0 += fcur[0] - f0; fc1 += fcur[1] - f1; fc2 += fcur[2] - f2;
+    mc0 += mcur[0] - m0; mc1 += mcur[1] - m1; mc2 += mcur[2] - m2;
+  }
+
+  const double dn = static_cast<double>(n);
+  const double fixedCenter[3] = {f0 + fc0 / dn, f1 + fc1 / dn, f2 + fc2 / dn};
+  const double mobileCenter[3] = {m0 + mc0 / dn, m1 + mc1 / dn, m2 + mc2 / dn};
+  if (!std::isfinite(fixedCenter[0]) || !std::isfinite(mobileCenter[0]) ||
+      !std::isfinite(fixedCenter[1]) || !std::isfinite(mobileCenter[1]) ||
+      !std::isfinite(fixedCenter[2]) || !std::isfinite(mobileCenter[2])) {
+    return Fit{};
+  }
+
   double h[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-  for (size_t i = first; i < m; ++i) {
-    if (!frame[i]) continue;
-    const double mv[3] = {mobile[i * 3] - mobileCenter[0], mobile[i * 3 + 1] - mobileCenter[1],
-                          mobile[i * 3 + 2] - mobileCenter[2]};
-    const double fv[3] = {fixed[i * 3] - fixedCenter[0], fixed[i * 3 + 1] - fixedCenter[1],
-                          fixed[i * 3 + 2] - fixedCenter[2]};
-    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) h[r * 3 + c] += mv[r] * fv[c];
+  if (canCacheIdx && n <= kIdxBuf) {
+    for (size_t k = 0; k < n; ++k) {
+      const size_t idx = static_cast<size_t>(activeIdx[k]) * 3;
+      const double mv[3] = {mp[idx] - mobileCenter[0], mp[idx + 1] - mobileCenter[1],
+                            mp[idx + 2] - mobileCenter[2]};
+      const double fv[3] = {fp[idx] - fixedCenter[0], fp[idx + 1] - fixedCenter[1],
+                            fp[idx + 2] - fixedCenter[2]};
+      for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) h[r * 3 + c] += mv[r] * fv[c];
+    }
+  } else {
+    const size_t endLimit = last + 1;
+    for (size_t j = first; j < endLimit; ++j) {
+      if (!mask[j]) continue;
+      const size_t idx = j * 3;
+      const double mv[3] = {mp[idx] - mobileCenter[0], mp[idx + 1] - mobileCenter[1],
+                            mp[idx + 2] - mobileCenter[2]};
+      const double fv[3] = {fp[idx] - fixedCenter[0], fp[idx + 1] - fixedCenter[1],
+                            fp[idx + 2] - fixedCenter[2]};
+      for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) h[r * 3 + c] += mv[r] * fv[c];
+    }
   }
   return fitFromCovariance(h, fixedCenter, mobileCenter);
 }
