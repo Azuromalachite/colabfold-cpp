@@ -394,24 +394,32 @@ inline StereoMarksFlags stereoMarks(const ParsedComponent& comp) {
   m.sbParity.assign(n, 0);
   m.pParity.assign(n, 0);
   auto allene = [&](int i) { const auto& s = comp.atoms[i]; return s == "C" || s == "Si" || s == "Ge"; };
-  auto fixedH = [&](int i) { return i < (int)comp.fixedH.size() ? comp.fixedH[i] : INT32_MIN; };
-  auto plus = [](int x, int h) { return h == INT32_MIN || h == INT32_MIN + 1 ? INT32_MIN : x + h; };   // JS NaN
+  auto fixedH = [&](int i) { return i >= 0 && i < (int)comp.fixedH.size() ? comp.fixedH[i] : INT32_MIN; };
+  auto plus = [](int x, int h) -> int64_t {
+    return (h == INT32_MIN || h == INT32_MIN + 1) ? (int64_t)INT32_MIN : (int64_t)x + (int64_t)h;
+  };   // JS NaN
   bool needGraph = false;
   for (const auto& c : comp.stereoCentres) {
+    if (c.atom < 0 || c.atom >= n) throw std::out_of_range("inchi-fixmobh: stereoCentre atom index out of range");
     if (fixedH(c.atom) == 0 && allene(c.atom)) { needGraph = true; break; }
   }
   if (!comp.stereoCentres.empty()) {
     if (!needGraph) {
-      for (const auto& c : comp.stereoCentres) m.pParity[c.atom] = 1;
+      for (const auto& c : comp.stereoCentres) {
+        if (c.atom < 0 || c.atom >= n) throw std::out_of_range("inchi-fixmobh: stereoCentre atom index out of range");
+        m.pParity[c.atom] = 1;
+      }
     } else {
       std::vector<int> valence(n, 0);
       std::vector<std::vector<int>> neighbor(n);
       for (const auto& [a, b] : comp.bonds) {
+        if (a < 0 || a >= n || b < 0 || b >= n) throw std::out_of_range("inchi-fixmobh: bond atom index out of range");
         valence[a] += 1; valence[b] += 1;
         neighbor[a].push_back(b); neighbor[b].push_back(a);
       }
       for (const auto& c : comp.stereoCentres) {
         const int v = c.atom;
+        if (v < 0 || v >= n) throw std::out_of_range("inchi-fixmobh: stereoCentre atom index out of range");
         if (valence[v] == 2 && fixedH(v) == 0 && allene(v)) {
           auto& nb = neighbor[v];
           const int jv = nb[0] < nb[1] ? nb[0] : nb[1];
@@ -427,6 +435,9 @@ inline StereoMarksFlags stereoMarks(const ParsedComponent& comp) {
     }
   }
   for (const auto& sb : comp.stereoBonds) {
+    if (sb.a < 0 || sb.a >= n || sb.b < 0 || sb.b >= n) {
+      throw std::out_of_range("inchi-fixmobh: stereoBond atom index out of range");
+    }
     m.sbParity[sb.a] = 1;
     m.sbParity[sb.b] = 1;
   }
