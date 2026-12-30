@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <random>
 #include <string>
 #include <string_view>
@@ -101,7 +102,7 @@ void testTokeniseParity() {
       std::string row(offset, 'A');
       row.push_back((char)(unsigned char)ch);
       row.append("ACDEFGHIKLMNPQRSTVWY-BJOUXZ");
-      for (size_t width : {0UL, 1UL, 7UL, 8UL, offset + 10, offset + 40, offset + 80}) {
+      for (size_t width : std::initializer_list<size_t>{0, 1, 7, 8, offset + 10, offset + 40, offset + 80}) {
         std::vector<uint8_t> gt(width, 0xEE), gd(width, 0xEE), rt(width, 0xEE), rd(width, 0xEE);
         lf::chai_detail::chaiTokeniseExactBytes(row, width, gt.data(), gd.data());
         refTokeniseExactBytes(row, width, rt.data(), rd.data());
@@ -263,16 +264,19 @@ void verifyProfileWrapAndBatching() {
   // Serial path (< 262144 cells) with >256 rows so uint8 wraparound mod 256 is verified.
   {
     const int w = 48, depth = 300;
-    const std::string q = makeSeq(w, 101);
+    std::string q = makeSeq(w, 101);
+    q[0] = 'R';
+    q[16] = q[17] = 'A';
     std::vector<std::string> rows;
     rows.reserve((size_t)depth);
     rows.push_back(q);
     for (int r = 1; r < depth; ++r) {
       std::string s = q;
-      // Change columns [16..47] so rows are unique while column 0 keeps `depth` copies of q[0] (wraps mod 256!).
-      const int pos = 16 + (r % 32);
-      s[(size_t)pos] = "ARNDCQEGHILKMFPSTWYV-"[(r / 32) % 21];
-      if (r % 3 == 0) s.insert(s.begin() + 1, 'g');
+      // A single repeated symbol normalises to 1 both with and without wrapping.
+      s[0] = r % 256 ? 'A' : 'R';
+      s[16] = "ARNDCQEGHILKMFPSTWYV"[r % 20];
+      s[17] = "ARNDCQEGHILKMFPSTWYV"[r / 20];
+      if (r % 3 == 0) s.insert(s.begin(), 'g');
       rows.push_back(std::move(s));
     }
     lf::Batch b = makeBatch({w}, 2);
@@ -307,16 +311,46 @@ void verifyProfileWrapAndBatching() {
     }
   }
 
-  // Tiled path (>= 262144 cells) with non-multiple-of-64 width (137) and >255 rows (600) + interleaved ligands.
+  // Three column tiles, including a partial tile, after quota and deduplication.
   {
-    const int w = 137, depth = 600;
-    const std::string q = makeSeq(w, 202);
-    auto rows = makeRows(q, depth, 0.05, 203);
+    constexpr int w = 137, depth = 2049;
+    static_assert(w * depth >= 262144 && depth <= 20 * 20 * 20);
+    std::string q = makeSeq(w, 202);
+    q.replace(1, 4, "AAAR");
+    std::vector<std::string> rows;
+    std::vector<unsigned> counts((size_t)w * lf::RESTYPES);
+    std::vector<int64_t> sums(w);
+    std::vector<uint8_t> tok(w), del(w);
+    for (int r = 0; r < depth; ++r) {
+      std::string row = q;
+      // Encode the row in three visible columns. Lowercase runs alone would deduplicate.
+      for (int i = 1, v = r; i <= 3; ++i, v /= 20) row[(size_t)i] = "ARNDCQEGHILKMFPSTWYV"[v % 20];
+      row[4] = r % 256 ? 'A' : 'R';
+      row.insert(w - 1, (size_t)(r % 257), 'g');
+      row.insert(64, (size_t)(r % 3), 'a');
+      row.insert(31, (size_t)(r % 2), 'g');
+      refTokeniseExactBytes(row, w, tok.data(), del.data());
+      for (int k = 0; k < w; ++k) {
+        ++counts[(size_t)k * lf::RESTYPES + tok[k]];
+        sums[k] += del[k];
+      }
+      rows.push_back(std::move(row));
+    }
     lf::Batch b = makeBatch({w}, 3, {1, 2, 1});  // ligNeedsFix=true + interleaved asym ids!
     std::vector<lf::ChaiChain> chains{{q, "protein"}};
     std::vector<lf::ChaiFlatTable> tables = vecOfFlat(makeFlatTable(rows));
     const bool ok = lf::applyChaiMsaFlat(b, chains, tables, true);
     require(ok, "tiled applyChaiMsaFlat returned true");
+    for (int k = 0; k < w; ++k) {
+      const size_t base = (size_t)k * lf::RESTYPES;
+      unsigned total = 0;
+      for (int i = 0; i < lf::RESTYPES; ++i) total += counts[base + i] % 256;
+      for (int i = 0; i < lf::RESTYPES; ++i) {
+        const float expected = (float)((double)(counts[base + i] % 256) / std::max(1u, total));
+        require(b.profile[base + i] == expected, "tiled profile after count wrap");
+      }
+      require(b.deletionMean[k] == (float)((double)sums[k] / depth), "tiled deletion mean");
+    }
   }
 
   // Query-only alignment must return false and leave batch untouched.

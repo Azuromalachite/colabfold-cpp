@@ -269,29 +269,35 @@ inline std::string_view trimView(std::string_view s) noexcept {
 }
 
 // Single POSIX open+read for small identity files (.source), avoiding stat() + FILE*/ifstream setup.
-inline bool tryReadSourceFile(const std::string& path, std::string& out) {
+enum class SourceRead { Ok, Missing, Failed };
+inline SourceRead tryReadSourceFile(const std::string& path, std::string& out) {
   int flags = O_RDONLY;
 #ifdef O_CLOEXEC
   flags |= O_CLOEXEC;
 #endif
-  const int fd = ::open(path.c_str(), flags);
-  if (fd < 0) return false;
-  char buf[256];
   out.clear();
+  int fd;
+  do { fd = ::open(path.c_str(), flags); } while (fd < 0 && errno == EINTR);
+  if (fd < 0) return errno == ENOENT ? SourceRead::Missing : SourceRead::Failed;
+  struct CloseSource {
+    int fd;
+    ~CloseSource() { ::close(fd); }
+  } closer{fd};
+  char buf[256];
   for (;;) {
     const ssize_t n = ::read(fd, buf, sizeof(buf));
     if (n > 0) { out.append(buf, (size_t)n); continue; }
     if (n < 0 && errno == EINTR) continue;
-    if (n < 0) out.clear();
-    break;
+    if (n == 0) return SourceRead::Ok;
+    out.clear();
+    return SourceRead::Failed;
   }
-  ::close(fd);
-  return true;
 }
 
 inline bool sourceMatchesIdentity(const std::string& sourcePath, std::string_view since,
                                   std::string_view file, std::string& scratch) {
-  if (tryReadSourceFile(sourcePath, scratch)) {
+  const auto status = tryReadSourceFile(sourcePath, scratch);
+  if (status == SourceRead::Ok) {
     const size_t baseLen = AF3_ANY_MODEL.size();
     if (scratch.size() != baseLen + since.size() + 1 + file.size()) return false;
     return std::memcmp(scratch.data(), AF3_ANY_MODEL.data(), baseLen) == 0 &&
@@ -299,7 +305,7 @@ inline bool sourceMatchesIdentity(const std::string& sourcePath, std::string_vie
            scratch[baseLen + since.size()] == '/' &&
            std::memcmp(scratch.data() + baseLen + since.size() + 1, file.data(), file.size()) == 0;
   }
-  return since == AF3_ANY_MODEL_R2;
+  return status == SourceRead::Missing && since == AF3_ANY_MODEL_R2;
 }
 
 inline const char* portOfOrNull(std::string_view name) noexcept {
