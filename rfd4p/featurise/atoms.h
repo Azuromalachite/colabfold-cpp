@@ -23,6 +23,7 @@
 #include <cstring>
 #include <functional>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 
@@ -236,10 +237,19 @@ inline AtomArray slice(const AtomArray& a, const vector<int>& indices) {
   out.site.extra = a.site.extra;
   const size_t nOrig = a.n();
   const size_t nOut = indices.size();
+  const int* idxPtr = indices.data();
   auto take = [&](auto& dst, const auto& src) {
     if (src.size() != nOrig) return;
-    dst.reserve(nOut);
-    for (int idx : indices) dst.push_back(src[idx]);
+    using Elem = std::decay_t<decltype(src[0])>;
+    if constexpr (std::is_trivially_copyable_v<Elem>) {
+      dst.resize(nOut);
+      Elem* dp = dst.data();
+      const Elem* sp = src.data();
+      for (size_t i = 0; i < nOut; ++i) dp[i] = sp[idxPtr[i]];
+    } else {
+      dst.reserve(nOut);
+      for (size_t i = 0; i < nOut; ++i) dst.push_back(src[idxPtr[i]]);
+    }
   };
   forEachColumnPair(out, a, take);
   out.site.n = nOut;
@@ -256,12 +266,14 @@ inline AtomArray slice(const AtomArray& a, const vector<int>& indices) {
     // A three-wide annotation is `n * 3` long, so it is resliced a ROW at a time.
     if (v.size() == nOrig) { take(dst, v); continue; }
     if (v.size() != nOrig * 3) continue;
-    dst.reserve(nOut * 3);
-    for (int idx : indices) {
-      const double* row = v.data() + (size_t)idx * 3;
-      dst.push_back(row[0]);
-      dst.push_back(row[1]);
-      dst.push_back(row[2]);
+    dst.resize(nOut * 3);
+    double* dp = dst.data();
+    const double* sp = v.data();
+    for (size_t i = 0; i < nOut; ++i) {
+      const double* row = sp + (size_t)idxPtr[i] * 3;
+      dp[i * 3] = row[0];
+      dp[i * 3 + 1] = row[1];
+      dp[i * 3 + 2] = row[2];
     }
   }
   vector<int> oldToNew(nOrig, -1);
@@ -508,6 +520,77 @@ inline AtomArray fromCif(const string& text, bool asAnnotatedCif = true, const v
  * a polypeptide chain and the RNA or DNA equivalent on a nucleic one - which is how a contig's
  * stubs are protein at all, and why the chain type has to be right before this runs.
  */
+namespace atoms_detail {
+
+inline constexpr uint32_t pack3(char a, char b, char c) noexcept {
+  return ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8) | (uint32_t)(uint8_t)c;
+}
+
+inline uint32_t packAtom4(std::string_view s) noexcept {
+  if (s.empty() || s.size() > 4) return 0u;
+  uint32_t k = 0u;
+  for (char ch : s) {
+    if (ch == '\0') return 0u;
+    k = (k << 8) | (uint8_t)ch;
+  }
+  return k;
+}
+
+inline bool isProteinBackboneAtom(std::string_view s) noexcept {
+  if (s.size() == 1) return s[0] == 'N' || s[0] == 'C' || s[0] == 'O';
+  return s.size() == 2 && s[0] == 'C' && s[1] == 'A';
+}
+
+inline bool isNaBackboneAtom(std::string_view s) noexcept {
+  if (s.size() == 1) return s[0] == 'P';
+  if (s.size() == 3) {
+    switch (pack3(s[0], s[1], s[2])) {
+      case pack3('O','P','1'): case pack3('O','P','2'):
+      case pack3('O','5','\''): case pack3('C','5','\''):
+      case pack3('C','4','\''): case pack3('O','4','\''):
+      case pack3('C','3','\''): case pack3('O','3','\''):
+      case pack3('C','2','\''): case pack3('O','2','\''):
+      case pack3('C','1','\''):
+        return true;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+inline bool isDnaBackboneAtom(std::string_view s) noexcept {
+  return isNaBackboneAtom(s) && !(s.size() == 3 && s[0] == 'O' && s[1] == '2' && s[2] == '\'');
+}
+
+inline bool isStdAaRes(std::string_view s) noexcept {
+  if (s.size() != 3) return false;
+  switch (pack3(s[0], s[1], s[2])) {
+    case pack3('A','L','A'): case pack3('A','R','G'): case pack3('A','S','N'): case pack3('A','S','P'):
+    case pack3('C','Y','S'): case pack3('G','L','N'): case pack3('G','L','U'): case pack3('G','L','Y'):
+    case pack3('H','I','S'): case pack3('I','L','E'): case pack3('L','E','U'): case pack3('L','Y','S'):
+    case pack3('M','E','T'): case pack3('P','H','E'): case pack3('P','R','O'): case pack3('S','E','R'):
+    case pack3('T','H','R'): case pack3('T','R','P'): case pack3('T','Y','R'): case pack3('V','A','L'):
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool isStdRnaRes(std::string_view s) noexcept {
+  if (s.size() != 1) return false;
+  const char c = s[0];
+  return c == 'A' || c == 'C' || c == 'G' || c == 'U';
+}
+
+inline bool isStdDnaRes(std::string_view s) noexcept {
+  if (s.size() != 2 || s[0] != 'D') return false;
+  const char c = s[1];
+  return c == 'A' || c == 'C' || c == 'G' || c == 'T';
+}
+
+}  // namespace atoms_detail
+
 inline void ensureChemicalFlags(AtomArray& a) {
   const size_t n = a.n();
   auto fill = [n](vector<uint8_t>& v) { v.assign(n, 0); };
@@ -520,37 +603,63 @@ inline void ensureChemicalFlags(AtomArray& a) {
                              &a.isStandardUnknownOrMaskedDna}) {
     fill(*v);
   }
+  uint8_t* pProt = a.isProtein.data();
+  uint8_t* pRna = a.isRna.data();
+  uint8_t* pDna = a.isDna.data();
+  uint8_t* pNa = a.isNucleicAcid.data();
+  uint8_t* pProtBb = a.isProteinBackbone.data();
+  uint8_t* pRnaBb = a.isRnaBackbone.data();
+  uint8_t* pDnaBb = a.isDnaBackbone.data();
+  uint8_t* pNaBb = a.isNucleicAcidBackbone.data();
+  uint8_t* pStdAa = a.isStandardAa.data();
+  uint8_t* pStdUnkAa = a.isStandardOrUnknownAa.data();
+  uint8_t* pStdMaskAa = a.isStandardUnknownOrMaskedAa.data();
+  uint8_t* pStdRna = a.isStandardRna.data();
+  uint8_t* pStdUnkRna = a.isStandardOrUnknownRna.data();
+  uint8_t* pStdMaskRna = a.isStandardUnknownOrMaskedRna.data();
+  uint8_t* pStdDna = a.isStandardDna.data();
+  uint8_t* pStdUnkDna = a.isStandardOrUnknownDna.data();
+  uint8_t* pStdMaskDna = a.isStandardUnknownOrMaskedDna.data();
+
+  const string* lastRes = nullptr;
+  bool stdAa = false, stdUnkAa = false, stdRna = false, stdUnkRna = false;
+  bool stdDna = false, stdUnkDna = false, isMask = false;
   for (size_t i = 0; i < n; ++i) {
     const string& res = a.site.resName[i];
-    const string& atom = a.site.atomName[i];
+    if (!lastRes || *lastRes != res) {
+      lastRes = &res;
+      stdAa = atoms_detail::isStdAaRes(res);
+      stdUnkAa = stdAa || res == "UNK";
+      stdRna = atoms_detail::isStdRnaRes(res);
+      stdUnkRna = stdRna || res == "N";
+      stdDna = atoms_detail::isStdDnaRes(res);
+      stdUnkDna = stdDna || res == "DN";
+      isMask = res == "<M>";
+    }
+    const std::string_view atom = a.site.atomName[i];
     const int ct = a.site.chainType[i];
     const bool prot = ct == tables::CT_POLYPEPTIDE_L || ct == tables::CT_POLYPEPTIDE_D;
     const bool rna = ct == tables::CT_RNA;
     const bool dna = ct == tables::CT_DNA;
     const bool na = rna || dna || ct == tables::CT_DNA_RNA_HYBRID;
-    a.isProtein[i] = prot;
-    a.isRna[i] = rna;
-    a.isDna[i] = dna;
-    a.isNucleicAcid[i] = na;
-    a.isProteinBackbone[i] = prot && tables::PROTEIN_BACKBONE_ATOMS.count(atom) > 0;
-    a.isRnaBackbone[i] = rna && tables::RNA_BACKBONE_ATOMS.count(atom) > 0;
-    a.isDnaBackbone[i] = dna && tables::DNA_BACKBONE_ATOMS.count(atom) > 0;
-    a.isNucleicAcidBackbone[i] = na && tables::NA_BACKBONE_ATOMS.count(atom) > 0;
-    const bool stdAa = tables::STANDARD_AA.count(res) > 0;
-    const bool stdUnkAa = stdAa || res == "UNK";
-    a.isStandardAa[i] = stdAa;
-    a.isStandardOrUnknownAa[i] = stdUnkAa;
-    a.isStandardUnknownOrMaskedAa[i] = stdUnkAa || (res == "<M>" && prot);
-    const bool stdRna = tables::STANDARD_RNA.count(res) > 0;
-    const bool stdUnkRna = stdRna || res == "N";
-    a.isStandardRna[i] = stdRna;
-    a.isStandardOrUnknownRna[i] = stdUnkRna;
-    a.isStandardUnknownOrMaskedRna[i] = stdUnkRna || (res == "<M>" && rna);
-    const bool stdDna = tables::STANDARD_DNA.count(res) > 0;
-    const bool stdUnkDna = stdDna || res == "DN";
-    a.isStandardDna[i] = stdDna;
-    a.isStandardOrUnknownDna[i] = stdUnkDna;
-    a.isStandardUnknownOrMaskedDna[i] = stdUnkDna || (res == "<M>" && dna);
+    pProt[i] = prot;
+    pRna[i] = rna;
+    pDna[i] = dna;
+    pNa[i] = na;
+    pProtBb[i] = prot && atoms_detail::isProteinBackboneAtom(atom);
+    const bool naBb = na && atoms_detail::isNaBackboneAtom(atom);
+    pRnaBb[i] = rna && naBb;
+    pDnaBb[i] = dna && naBb && !(atom.size() == 3 && atom[0] == 'O' && atom[1] == '2' && atom[2] == '\'');
+    pNaBb[i] = naBb;
+    pStdAa[i] = stdAa;
+    pStdUnkAa[i] = stdUnkAa;
+    pStdMaskAa[i] = stdUnkAa || (isMask && prot);
+    pStdRna[i] = stdRna;
+    pStdUnkRna[i] = stdUnkRna;
+    pStdMaskRna[i] = stdUnkRna || (isMask && rna);
+    pStdDna[i] = stdDna;
+    pStdUnkDna[i] = stdUnkDna;
+    pStdMaskDna[i] = stdUnkDna || (isMask && dna);
   }
 }
 
@@ -771,9 +880,8 @@ inline void filterUnwantedAtoms(AtomArray& a) {
   vector<int> keep;
   keep.reserve(a.n());
   for (size_t i = 0; i < a.n(); ++i) {
-    string elem = a.site.element[i];
-    for (char& c : elem) c = (char)std::toupper((unsigned char)c);
-    if (elem == "H" || elem == "D") continue;
+    const string& elem = a.site.element[i];
+    if (elem.size() == 1 && (elem[0] == 'H' || elem[0] == 'h' || elem[0] == 'D' || elem[0] == 'd')) continue;
     const string& atomName = a.site.atomName[i];
     if (a.isProtein[i] && atomName == "OXT" && a.site.isLeavingAtom[i]) continue;
     if (a.isNucleicAcid[i] && atomName == "OP3") continue;
@@ -838,9 +946,16 @@ inline void annotateCovalentModificationsAndAtomize(AtomArray& a) {
   if (const auto marked = a.ann.ints.find("atomize"); marked != a.ann.ints.end()) {
     for (size_t i = 0; i < n; ++i) a.atomize[i] |= marked->second[i];
   }
+  const string* lastRes = nullptr;
+  bool lastAtomiseBase = false;
   for (size_t r = 0; r < nRes; ++r) {
     const int s = starts[r], e = starts[r + 1];
-    const bool atomise = !localLatentResidues().count(a.site.resName[s]) || a.atomize[s];
+    const string& rn = a.site.resName[s];
+    if (!lastRes || *lastRes != rn) {
+      lastRes = &rn;
+      lastAtomiseBase = !localLatentResidues().count(rn);
+    }
+    const bool atomise = lastAtomiseBase || a.atomize[s];
     for (int i = s; i < e; ++i) {
       a.isCovalentModification[i] = resIsCovMod[r];
       a.atomize[i] = atomise ? 1 : 0;
@@ -951,9 +1066,9 @@ inline const std::unordered_set<string>& conditionableResidues() {
  */
 inline void finalizeAndCanonicalizeSequenceConditioning(AtomArray& a) {
   const size_t n = a.n();
-  vector<string> seqIn(n, "<M>");
   auto cSeqIt = a.ann.strings.find("condition_sequence_1_residue");
-  if (cSeqIt != a.ann.strings.end() && cSeqIt->second.size() == n) seqIn = cSeqIt->second;
+  const vector<string>* seqInPtr =
+      (cSeqIt != a.ann.strings.end() && cSeqIt->second.size() == n) ? &cSeqIt->second : nullptr;
   auto crdIt = a.ann.floats.find("condition_coordinate_1_atom");
   const vector<double>* crd =
       crdIt != a.ann.floats.end() && crdIt->second.size() == n * 3 ? &crdIt->second : nullptr;
@@ -961,12 +1076,20 @@ inline void finalizeAndCanonicalizeSequenceConditioning(AtomArray& a) {
   const vector<int>* grp =
       grpIt != a.ann.ints.end() && grpIt->second.size() == n ? &grpIt->second : nullptr;
 
+  static const string kMask = "<M>";
   vector<string> sequence(n);
   vector<uint8_t> conditioned(n, 0), required(n, 0);
+  const string* lastRes = nullptr;
+  bool allowed = false;
   for (size_t i = 0; i < n; ++i) {
-    const bool allowed = conditionableResidues().count(a.site.resName[i]) > 0;
-    const bool existing = seqIn[i] != "<M>";
-    sequence[i] = allowed ? seqIn[i] : a.site.resName[i];
+    const string& rn = a.site.resName[i];
+    if (!lastRes || *lastRes != rn) {
+      lastRes = &rn;
+      allowed = conditionableResidues().count(rn) > 0;
+    }
+    const string& si = seqInPtr ? (*seqInPtr)[i] : kMask;
+    const bool existing = si != "<M>";
+    sequence[i] = allowed ? si : rn;
     conditioned[i] = (existing || !allowed) ? 1 : 0;
     bool req = conditioned[i] || (a.atomize.size() == n && a.atomize[i]);
     const bool hasCrd =
@@ -990,21 +1113,27 @@ inline void finalizeAndCanonicalizeSequenceConditioning(AtomArray& a) {
       if (!conditioned[i]) sequence[i] = a.site.resName[i];
     }
   }
-  a.ann.strings["condition_sequence_1_residue"] = sequence;
+  vector<string>& seqOut = a.ann.strings["condition_sequence_1_residue"];
+  seqOut = std::move(sequence);
 
   const vector<int> res = cif::residueSegments(a.site);
   vector<uint8_t> seqAtoms(n, 0);
   for (size_t r = 0; r + 1 < res.size(); ++r) {
     const int s = res[r], e = res[r + 1];
     bool any = false;
-    for (int i = s; i < e && !any; ++i) any = sequence[i] != "<M>";
+    for (int i = s; i < e && !any; ++i) any = seqOut[i] != "<M>";
     if (any) for (int i = s; i < e; ++i) seqAtoms[i] = 1;
   }
 
   // A probability that disagrees with C_SEQ is refused, not overwritten (transforms.js).
   string conflicts;
+  string probKey;
+  probKey.reserve(48);
   for (const char* tok : tables::STANDARD_POLYMER_RESIDUES) {
-    auto it = a.ann.floats.find(string("condition_sequence-probability-") + tok + "_1_residue");
+    probKey.assign("condition_sequence-probability-");
+    probKey.append(tok);
+    probKey.append("_1_residue");
+    auto it = a.ann.floats.find(probKey);
     if (it == a.ann.floats.end() || it->second.size() != n) continue;
     int residues = 0;
     for (size_t r = 0; r + 1 < res.size(); ++r) {
@@ -1012,7 +1141,7 @@ inline void finalizeAndCanonicalizeSequenceConditioning(AtomArray& a) {
       for (int i = res[r]; i < res[r + 1] && !conflict; ++i) {
         const float p = (float)it->second[i];
         if (!seqAtoms[i] || std::isnan(p)) continue;
-        const double expected = sequence[i] == tok ? 1.0 : 0.0;
+        const double expected = seqOut[i] == tok ? 1.0 : 0.0;
         conflict = !(std::fabs((double)p - expected) <= 1e-8 + 1e-5 * expected);
       }
       residues += conflict;
@@ -1025,15 +1154,17 @@ inline void finalizeAndCanonicalizeSequenceConditioning(AtomArray& a) {
   }
 
   for (const char* tok : tables::STANDARD_POLYMER_RESIDUES) {
-    const string key = string("condition_sequence-probability-") + tok + "_1_residue";
-    auto it = a.ann.floats.find(key);
+    probKey.assign("condition_sequence-probability-");
+    probKey.append(tok);
+    probKey.append("_1_residue");
+    auto it = a.ann.floats.find(probKey);
     vector<double> prob = it != a.ann.floats.end() && it->second.size() == n
                               ? it->second
                               : vector<double>(n, NAN);
     bool anyMask = false;
     for (size_t i = 0; i < n; ++i) {
       if (seqAtoms[i]) {
-        prob[i] = sequence[i] == tok ? 1.0 : 0.0;
+        prob[i] = seqOut[i] == tok ? 1.0 : 0.0;
         anyMask = true;
       } else if (!std::isfinite(prob[i])) {
         prob[i] = NAN;
@@ -1041,8 +1172,8 @@ inline void finalizeAndCanonicalizeSequenceConditioning(AtomArray& a) {
         anyMask = true;
       }
     }
-    if (anyMask) a.ann.floats[key] = prob;
-    else a.ann.floats.erase(key);
+    if (anyMask) a.ann.floats[probKey] = std::move(prob);
+    else if (it != a.ann.floats.end()) a.ann.floats.erase(it);
   }
 }
 
@@ -1753,9 +1884,10 @@ inline Centroid centerAndFeaturizeCentroid(AtomArray& a) {
   auto crdIt = a.ann.floats.find("condition_coordinate_1_atom");
   vector<double>* crd =
       crdIt != a.ann.floats.end() && crdIt->second.size() == n * 3 ? &crdIt->second : nullptr;
-  vector<uint8_t> coordMask(n, 0);
+  vector<uint8_t> coordMask;
   bool anyCoordCond = false;
   if (crd) {
+    coordMask.assign(n, 0);
     for (size_t i = 0; i < n; ++i) {
       if (std::isfinite((*crd)[i * 3]) && std::isfinite((*crd)[i * 3 + 1]) &&
           std::isfinite((*crd)[i * 3 + 2])) {
@@ -1803,7 +1935,7 @@ inline Centroid centerAndFeaturizeCentroid(AtomArray& a) {
   long uCount = 0;
   bool anyNotCond = false;
   for (size_t i = 0; i < n; ++i) {
-    if (coordMask[i]) continue;
+    if (anyCoordCond && coordMask[i]) continue;
     anyNotCond = true;
     if (!std::isfinite(a.coordToBeNoisedX[i]) || !std::isfinite(a.coordToBeNoisedY[i]) ||
         !std::isfinite(a.coordToBeNoisedZ[i])) {
@@ -1844,9 +1976,16 @@ inline void addSupportsLocalLatentAnnotation(AtomArray& a) {
     if (any) for (int i = s; i < e; ++i) inContext[i] = 1;
   }
   a.supportsLocalLatent.assign(n, 0);
+  const bool hasAtomize = a.atomize.size() == n;
+  const string* lastRes = nullptr;
+  bool hasLatent = false;
   for (size_t i = 0; i < n; ++i) {
-    a.supportsLocalLatent[i] = localLatentResidues().count(a.site.resName[i]) &&
-                               !(a.atomize.size() == n && a.atomize[i]) && !inContext[i];
+    const string& rn = a.site.resName[i];
+    if (!lastRes || *lastRes != rn) {
+      lastRes = &rn;
+      hasLatent = localLatentResidues().count(rn) > 0;
+    }
+    a.supportsLocalLatent[i] = hasLatent && !(hasAtomize && a.atomize[i]) && !inContext[i];
   }
 }
 
@@ -1880,52 +2019,89 @@ inline const std::map<string, int>& atom37KeyToSlot() {
  * carbon the slot some amino acid happens to use for that name.
  */
 inline vector<int> buildAtom37Slots(const AtomArray& a) {
-  static const std::unordered_map<string, std::unordered_map<string, int>> kByRes = [] {
-    std::unordered_map<string, std::unordered_map<string, int>> m;
+  struct ResAtomTable {
+    enum : size_t { kCap = 64 };  // >= 37 slots, power of 2
+    uint32_t keys[kCap];
+    int8_t vals[kCap];
+    std::unordered_map<string, int> fallback;
+    bool hasFallback = false;
+
+    ResAtomTable() {
+      std::memset(keys, 0, sizeof(keys));
+      std::memset(vals, -1, sizeof(vals));
+    }
+    void emplace(std::string_view atom, int slot) {
+      const uint32_t pk = atoms_detail::packAtom4(atom);
+      if (pk == 0u) {
+        hasFallback = true;
+        fallback.emplace(string(atom), slot);
+        return;
+      }
+      size_t p = ((pk * 2654435761u) >> 26) & (kCap - 1u);
+      while (keys[p] != 0u) {
+        if (keys[p] == pk) return;
+        p = (p + 1u) & (kCap - 1u);
+      }
+      keys[p] = pk;
+      vals[p] = (int8_t)slot;
+    }
+    int lookup(std::string_view atom) const noexcept {
+      const uint32_t pk = atoms_detail::packAtom4(atom);
+      if (pk != 0u) {
+        size_t p = ((pk * 2654435761u) >> 26) & (kCap - 1u);
+        while (keys[p] != 0u) {
+          if (keys[p] == pk) return vals[p];
+          p = (p + 1u) & (kCap - 1u);
+        }
+        return -1;
+      }
+      if (!hasFallback) return -1;
+      const auto it = fallback.find(string(atom));
+      return it != fallback.end() ? it->second : -1;
+    }
+  };
+  static const std::unordered_map<string, ResAtomTable> kByRes = [] {
+    std::unordered_map<string, ResAtomTable> m;
     for (size_t t = 0; t < tables::TOKENS.size(); ++t) {
       const string res = tables::TOKENS[t];
       if (res == "<M>" || !localLatentResidues().count(res)) continue;
-      auto& resMap = m[res];
-      const bool isStdAa = tables::STANDARD_AA.count(res) > 0;
-      auto* unkMap = isStdAa ? &m["UNK"] : nullptr;
+      auto& resTbl = m[res];
+      const bool isStdAa = atoms_detail::isStdAaRes(res);
+      auto* unkTbl = isStdAa ? &m["UNK"] : nullptr;
       for (int slot = 0; slot < 37; ++slot) {
-        string atom = tables::TOKEN_ATOMS[t][slot];
-        while (!atom.empty() && std::isspace((unsigned char)atom.front())) atom.erase(atom.begin());
-        while (!atom.empty() && std::isspace((unsigned char)atom.back())) atom.pop_back();
-        if (atom.empty()) continue;
-        resMap.emplace(atom, slot);
-        if (unkMap) unkMap->emplace(atom, slot);
+        std::string_view atom = tables::TOKEN_ATOMS[t][slot];
+        size_t lo = 0, hi = atom.size();
+        while (lo < hi && std::isspace((unsigned char)atom[lo])) ++lo;
+        while (hi > lo && std::isspace((unsigned char)atom[hi - 1])) --hi;
+        if (lo == hi) continue;
+        atom = atom.substr(lo, hi - lo);
+        resTbl.emplace(atom, slot);
+        if (unkTbl) unkTbl->emplace(atom, slot);
       }
     }
     return m;
   }();
   const size_t n = a.n();
   vector<int> slots(n, -1);
+  int* slotsPtr = slots.data();
   const bool hasAtomize = a.atomize.size() == n;
+  const uint8_t* atomizePtr = hasAtomize ? a.atomize.data() : nullptr;
   const string* lastRes = nullptr;
-  const std::unordered_map<string, int>* lastMap = nullptr;
-  string trimmed;
+  const ResAtomTable* lastTbl = nullptr;
   for (size_t i = 0; i < n; ++i) {
-    if (hasAtomize && a.atomize[i]) { slots[i] = 1; continue; }
+    if (atomizePtr && atomizePtr[i]) { slotsPtr[i] = 1; continue; }
     const string& res = a.site.resName[i];
     if (!lastRes || *lastRes != res) {
       const auto rit = kByRes.find(res);
       lastRes = &res;
-      lastMap = (rit != kByRes.end()) ? &rit->second : nullptr;
+      lastTbl = (rit != kByRes.end()) ? &rit->second : nullptr;
     }
-    if (!lastMap) continue;
+    if (!lastTbl) continue;
     const string& raw = a.site.atomName[i];
     size_t lo = 0, hi = raw.size();
     while (lo < hi && std::isspace((unsigned char)raw[lo])) ++lo;
     while (hi > lo && std::isspace((unsigned char)raw[hi - 1])) --hi;
-    if (lo == 0 && hi == raw.size()) {
-      const auto it = lastMap->find(raw);
-      if (it != lastMap->end()) slots[i] = it->second;
-    } else {
-      trimmed.assign(raw, lo, hi - lo);
-      const auto it = lastMap->find(trimmed);
-      if (it != lastMap->end()) slots[i] = it->second;
-    }
+    if (hi > lo) slotsPtr[i] = lastTbl->lookup(std::string_view(raw.data() + lo, hi - lo));
   }
   return slots;
 }
@@ -2039,38 +2215,53 @@ inline vector<int16_t> computeTokenPathLengths(const vector<int>& tok1, const ve
 
   if (cutoff <= 0) return dist;
 
-  // Depth-capped timestamped BFS from each source (zero O(V) clears per source).
+  // Level-by-level timestamped BFS from each unique source node (no depth[] array, zero O(V) clears per source).
   vector<uint32_t> visStamp(nNodes, 0);
-  vector<int> depth(nNodes, 0);
+  vector<int> nodeDone(nNodes, -1);
   uint32_t stamp = 0;
+  const int* headPtr = head.data();
+  const int* adjPtr = adj.data();
+  const int* srcHeadPtr = srcHead.data();
+  const int* srcNextPtr = srcNext.data();
+  int* qPtr = queue.data();
+  uint32_t* stampPtr = visStamp.data();
   for (int cid = 0; cid < nComps; ++cid) {
     const auto& cs = compSources[(size_t)cid];
     if (cs.size() <= 1) continue;
     for (const int s : cs) {
+      const int root = sources[(size_t)s];
+      int16_t* row = dist.data() + (size_t)s * nSources;
+      if (nodeDone[(size_t)root] != -1) {
+        std::memcpy(row, dist.data() + (size_t)nodeDone[(size_t)root] * nSources,
+                    nSources * sizeof(int16_t));
+        continue;
+      }
+      nodeDone[(size_t)root] = s;
       if (++stamp == 0) {
         std::fill(visStamp.begin(), visStamp.end(), 0);
         stamp = 1;
       }
-      const int root = sources[(size_t)s];
-      int16_t* row = dist.data() + (size_t)s * nSources;
-      visStamp[(size_t)root] = stamp;
-      depth[(size_t)root] = 0;
+      stampPtr[(size_t)root] = stamp;
       size_t qh = 0, qt = 0;
-      queue[qt++] = root;
-      while (qh < qt) {
-        const int u = queue[qh++];
-        const int du = depth[(size_t)u];
-        if (du >= cutoff) continue;
-        const int nd = du + 1;
-        const int e0 = head[(size_t)u], e1 = head[(size_t)u + 1];
-        for (int e = e0; e < e1; ++e) {
-          const int v = adj[(size_t)e];
-          if (visStamp[(size_t)v] != stamp) {
-            visStamp[(size_t)v] = stamp;
-            depth[(size_t)v] = nd;
-            queue[qt++] = v;
-            for (int t = srcHead[(size_t)v]; t != -1; t = srcNext[(size_t)t]) {
-              row[(size_t)t] = (int16_t)nd;
+      qPtr[qt++] = root;
+      for (int nd = 1; nd <= cutoff && qh < qt; ++nd) {
+        const size_t levelEnd = qt;
+        const int16_t nd16 = (int16_t)nd;
+        while (qh < levelEnd) {
+          const int u = qPtr[qh++];
+          const int e0 = headPtr[(size_t)u], e1 = headPtr[(size_t)u + 1];
+          for (int e = e0; e < e1; ++e) {
+            const int v = adjPtr[(size_t)e];
+            if (stampPtr[(size_t)v] != stamp) {
+              stampPtr[(size_t)v] = stamp;
+              qPtr[qt++] = v;
+              int t = srcHeadPtr[(size_t)v];
+              if (t != -1) {
+                do {
+                  row[(size_t)t] = nd16;
+                  t = srcNextPtr[(size_t)t];
+                } while (t != -1);
+              }
             }
           }
         }
@@ -2130,13 +2321,13 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
   for (size_t t = 0; t < nTotal; ++t) {
     for (int i = tokenBounds[t]; i < tokenBounds[t + 1]; ++i) atomToToken[i] = (int)t;
   }
-  vector<int> insSrc(nAtoms, -1);
-  if (a.insertionSourceIdx.size() == nAtoms) insSrc = a.insertionSourceIdx;
+  const bool hasInsSrc = a.insertionSourceIdx.size() == nAtoms;
+  const int* insSrcPtr = hasInsSrc ? a.insertionSourceIdx.data() : nullptr;
   vector<int> srcPerTok(nTotal);
   vector<uint8_t> isTokWithSrc(nTotal);
   size_t nDirect = 0;
   for (size_t t = 0; t < nTotal; ++t) {
-    srcPerTok[t] = insSrc[tokenBounds[t]];
+    srcPerTok[t] = insSrcPtr ? insSrcPtr[tokenBounds[t]] : -1;
     isTokWithSrc[t] = srcPerTok[t] != -1;
     if (!isTokWithSrc[t]) ++nDirect;
   }
@@ -2300,7 +2491,7 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     }
     vector<int> comp(nRes);
     for (size_t r = 0; r < nRes; ++r) comp[r] = (int)r;
-    std::function<int(int)> findComp = [&](int x) {
+    auto findComp = [&](int x) {
       while (comp[x] != x) { comp[x] = comp[comp[x]]; x = comp[x]; }
       return x;
     };
