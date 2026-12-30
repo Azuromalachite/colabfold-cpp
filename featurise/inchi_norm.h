@@ -7951,8 +7951,12 @@ static Atoms inpAtomsFrom(const std::vector<NormInpAtom>& atoms) {
     for (int j = 0; j < a.valence; j += 1) {
       const int nb = s.neighbors[j];
       if (nb < 0 || (size_t)nb >= atoms.size() || (size_t)nb == i) fail("inchi-norm: bad bond");
+      if (isInTheList(a.neighbor, nb, j) >= 0) fail("inchi-norm: multiple bonds between two atoms");
+      const int bt = s.bondTypes[j];
+      if (bt < BOND_TYPE_SINGLE || bt > BOND_TYPE_ALTERN)
+        fail("inchi-norm: unrecognized bond type (the library returns no InChI)");
       a.neighbor[j] = nb;
-      a.bond_type[j] = s.bondTypes[j];
+      a.bond_type[j] = bt;
     }
     if (s.chemBondsValence) a.chem_bonds_valence = *s.chemBondsValence;
     else { int t = 0; for (int b : s.bondTypes) t += b; a.chem_bonds_valence = t; }
@@ -7962,6 +7966,14 @@ static Atoms inpAtomsFrom(const std::vector<NormInpAtom>& atoms) {
     a.charge = s.charge;
     a.radical = s.radical;
     a.orig_at_number = (int)i + 1;
+  }
+  for (size_t i = 0; i < out.size(); i += 1) {
+    for (int j = 0; j < out[i].valence; j += 1) {
+      const int nb = out[i].neighbor[j];
+      const int k = twinIndex(out, nb, (int)i);
+      if (k < 0 || out[nb].bond_type[k] != out[i].bond_type[j])
+        fail("inchi-norm: asymmetric bond");
+    }
   }
   return out;
 }
