@@ -1759,8 +1759,21 @@ static int bMayDisconnectMetals(const Atoms& at, int numAt) {
 }
 
 /** MarkDisconnectedComponents( , 0): at[].component and the atom count per component */
-static MarkedComponents markDisconnectedComponents(Atoms& at, int numAt) {
-  std::vector<int> nNewCompNumber(numAt, 0), nPrevAtom(numAt, 0), iNeigh(numAt, 0);
+static MarkedComponents markDisconnectedComponents(Atoms& at, int numAt, bool keepLengths = true) {
+  constexpr size_t kLocalAtoms = 128;
+  int local[3 * kLocalAtoms];
+  std::vector<int> storage;
+  const size_t n = (size_t)numAt;
+  int* base = local;
+  if (n <= kLocalAtoms) {
+    std::fill_n(local, 3 * n, 0);
+  } else {
+    storage.resize(3 * n);
+    base = storage.data();
+  }
+  int* nNewCompNumber = base;
+  int* nPrevAtom = base + n;
+  int* iNeigh = nPrevAtom + n;
   int numComponents = 0;
   for (int j = 0; j < numAt; j += 1) {
     if (!nNewCompNumber[j]) {
@@ -1786,26 +1799,28 @@ static MarkedComponents markDisconnectedComponents(Atoms& at, int numAt) {
       } while (curNeqFst);
     }
   }
-  std::vector<std::array<int, 3>> componentNbr;
-  for (int i = 0; i < numComponents; i += 1) componentNbr.push_back({0, i, 0});
-  for (int j = 0; j < numAt; j += 1) componentNbr[nNewCompNumber[j] - 1][0] += 1;
-  // qsort with cmp_components: size descending, then the first index; a total order
-  std::vector<std::array<int, 3>> sorted = componentNbr;
-  std::stable_sort(sorted.begin(), sorted.end(), [](const std::array<int, 3>& a, const std::array<int, 3>& b) {
-    int c = (b[0] - a[0]) ? (b[0] - a[0]) : (a[1] - b[1]);
-    return c < 0;
-  });
-  std::vector<int> nCurAtLen(numComponents, 0);
-  for (int i = 0; i < numComponents; i += 1) {
-    nCurAtLen[i] = sorted[i][0];
-    componentNbr[sorted[i][1]][2] = i + 1;
-  }
-  for (int j = 0; j < numAt; j += 1) {
-    at[j].component = componentNbr[nNewCompNumber[j] - 1][2];
-  }
   MarkedComponents r;
   r.numComponents = numComponents;
-  r.nCurAtLen = nCurAtLen;
+  if (numComponents == 1) {
+    for (int j = 0; j < numAt; ++j) at[j].component = 1;
+    if (keepLengths) r.nCurAtLen.push_back(numAt);
+    return r;
+  }
+  // Each discovery index is unique, giving a total order even on size ties.
+  std::vector<std::array<int, 2>> sorted(numComponents);
+  for (int i = 0; i < numComponents; ++i) sorted[i] = {0, i};
+  for (int j = 0; j < numAt; ++j) ++sorted[nNewCompNumber[j] - 1][0];
+  std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+    return a[0] != b[0] ? a[0] > b[0] : a[1] < b[1];
+  });
+  // Traversal is complete. Its predecessor array can hold the permutation.
+  int* remap = nPrevAtom;
+  if (keepLengths) r.nCurAtLen.resize(numComponents);
+  for (int i = 0; i < numComponents; ++i) {
+    if (keepLengths) r.nCurAtLen[i] = sorted[i][0];
+    remap[sorted[i][1]] = i + 1;
+  }
+  for (int j = 0; j < numAt; ++j) at[j].component = remap[nNewCompNumber[j] - 1];
   return r;
 }
 
@@ -7816,15 +7831,15 @@ static Prep preprocessStructureMove(Atoms&& orig) {
   if (fixOddThings(n, at, STD_TAUT_FLAGS & 0x00040000, 1) > 0) done |= TG_FLAG_FIX_ODD_THINGS_DONE;
   if (disconnectSaltsCount(at, n) > 0 && disconnectSalts(at, n) > 0) done |= TG_FLAG_DISCONNECT_SALTS_DONE;
   int bDisconnectCoord = bMayDisconnectMetals(at, n);
-  int numComponents = markDisconnectedComponents(at, n).numComponents;
+  int numComponents = markDisconnectedComponents(at, n, false).numComponents;
   int iso = bNumHeterAtomHasIsotopicH(at, n);
   if (iso & 1) done |= TG_FLAG_FOUND_ISOTOPIC_H_DONE;
   if (iso & 2) done |= TG_FLAG_FOUND_ISOTOPIC_ATOM_DONE;
   if (bDisconnectCoord) {
-    markDisconnectedComponents(at, n);
+    // The intervening isotope scan is read-only. The marks are still current.
     if (disconnectMetals(at, n) > 0) {
       done |= TG_FLAG_DISCONNECT_COORD_DONE;
-      numComponents = markDisconnectedComponents(at, n).numComponents;
+      numComponents = markDisconnectedComponents(at, n, false).numComponents;
       if (removeIonPairs(n, at) > 0) done |= TG_FLAG_FIX_ODD_THINGS_DONE;
     }
   }
