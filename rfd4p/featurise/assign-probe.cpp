@@ -13,7 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
+#include <vector>
 
 static bool parseInt(const char* s, int& out) {
   if (!s || !*s) return false;
@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "assign-probe: mode must be 'n' or 'x', got '%s'\n", argv[4]);
     return 2;
   }
-  if (nR > 0 && nC > 0 && (size_t)nR > std::numeric_limits<size_t>::max() / (size_t)nC) {
+  if (nR > 0 && nC > 0 && (size_t)nR > std::vector<double>().max_size() / (size_t)nC) {
     fprintf(stderr, "assign-probe: matrix size overflow\n");
     return 2;
   }
