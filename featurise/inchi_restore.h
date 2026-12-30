@@ -393,11 +393,68 @@ constexpr int FLOW_MASK = 0x3fff;
 inline int prim(int v) { return v ^ 1; }
 }  // namespace restore_detail
 
+// Inline-storage int vector for BnsVertex::edges (avoids per-vertex heap alloc for degree <= 8).
+struct SmallEdgeVec {
+  static constexpr size_t kInline = 8;
+  int buf[kInline]{};
+  size_t len = 0;
+  std::vector<int> heap;
+  bool spilled = false;
+
+  size_t size() const noexcept { return spilled ? heap.size() : len; }
+  bool empty() const noexcept { return size() == 0; }
+  int* data() noexcept { return spilled ? heap.data() : buf; }
+  const int* data() const noexcept { return spilled ? heap.data() : buf; }
+  int* begin() noexcept { return data(); }
+  int* end() noexcept { return data() + size(); }
+  const int* begin() const noexcept { return data(); }
+  const int* end() const noexcept { return data() + size(); }
+  int& operator[](size_t i) noexcept { return data()[i]; }
+  const int& operator[](size_t i) const noexcept { return data()[i]; }
+  void clear() noexcept {
+    len = 0;
+    heap.clear();
+    spilled = false;
+  }
+  void spillTo(size_t cap) {
+    if (spilled) return;
+    heap.reserve(cap);
+    heap.assign(buf, buf + len);
+    spilled = true;
+  }
+  void reserve(size_t n) {
+    if (spilled) {
+      heap.reserve(n);
+    } else if (n > kInline) {
+      spillTo(n);
+    }
+  }
+  void assign(size_t n, int val) {
+    if (n <= kInline && !spilled) {
+      len = n;
+      for (size_t i = 0; i < n; ++i) buf[i] = val;
+    } else {
+      spilled = true;
+      heap.assign(n, val);
+    }
+  }
+  void push_back(int v) {
+    if (!spilled) {
+      if (len < kInline) {
+        buf[len++] = v;
+        return;
+      }
+      spillTo(kInline * 2);
+    }
+    heap.push_back(v);
+  }
+};
+
 // the cap and flow a vertex (of its edge to s or t) and an edge both carry: edgePointer returns either
 struct CapFlow { int cap = 0, flow = 0; };
 struct BnsVertex : CapFlow {
   int cap0 = 0, flow0 = 0, type = 0;
-  std::vector<int> edges;
+  SmallEdgeVec edges;
 };
 struct BnsEdge : CapFlow {
   int n1 = 0, n12 = 0, cap0 = 0, flow0 = 0, forbidden = 0;
@@ -850,10 +907,7 @@ struct Built {
 namespace restore_detail {
 
 inline int Z_OF(const std::string& symbol) {
-  if (symbol == kElTable[0].sym) return 1;
-  for (int i = 3; i < kElTableLen; ++i)
-    if (symbol == kElTable[i].sym) return i - 1;
-  return 0;
+  return lf::chem::inchi::atomicNumberForSym(symbol);
 }
 
 }  // namespace restore_detail
@@ -2008,6 +2062,139 @@ inline std::vector<std::vector<int>> substructMatches(Ctx& ctx, const Query& que
   return out;
 }
 
+// Connected-query unique match helper for valence cleanup queries (qn <= 8, trivial
+// automorphism group, anchored at rarest query atomic number such as Sn tag z == 50).
+// Returns true iff there is exactly one distinct matched atom set, storing its mapping in `out`.
+inline bool substructMatchUnique(Ctx& ctx, const Query& query, std::array<int, 8>& out) {
+  const Mol& mol = ctx.mol;
+  const int n = (int)mol.atoms.size();
+  const int qn = (int)query.atoms.size();
+  if (qn <= 0 || qn > 8 || n < qn) return false;
+
+  int root = 0;
+  int bestCount = n + 1;
+  for (int qi = 0; qi < qn; ++qi) {
+    int cnt = 0;
+    const int qz = query.atoms[qi];
+    for (int t = 0; t < n; ++t) if (mol.atoms[t].z == qz) ++cnt;
+    if (cnt == 0) return false;
+    if (cnt < bestCount) { bestCount = cnt; root = qi; }
+  }
+
+  // Build adjacency and BFS spanning tree of the connected query starting from `root`.
+  int qDeg[8]{};
+  int qNbr[8][8]{};
+  int qBType[8][8]{};
+  for (const auto& qb : query.bonds) {
+    const int u = qb[0], v = qb[1], bt = qb[2];
+    qNbr[u][qDeg[u]] = v; qBType[u][qDeg[u]] = bt; ++qDeg[u];
+    qNbr[v][qDeg[v]] = u; qBType[v][qDeg[v]] = bt; ++qDeg[v];
+  }
+  int order[8]{};
+  int posOf[8]{-1, -1, -1, -1, -1, -1, -1, -1};
+  int parentIdx[8]{-1, -1, -1, -1, -1, -1, -1, -1};
+  int parentBond[8]{};
+  int qHead = 0, qTail = 0;
+  order[qTail] = root;
+  posOf[root] = qTail++;
+  while (qHead < qTail) {
+    const int u = order[qHead++];
+    for (int e = 0; e < qDeg[u]; ++e) {
+      const int v = qNbr[u][e];
+      if (posOf[v] < 0) {
+        order[qTail] = v;
+        posOf[v] = qTail;
+        parentIdx[qTail] = u;
+        parentBond[qTail] = qBType[u][e];
+        ++qTail;
+      }
+    }
+  }
+  if (qTail != qn) return false;  // disconnected fallback not expected here
+
+  // Precompute back-edges for each BFS depth.
+  int backCnt[8]{};
+  int backOther[8][8]{};
+  int backType[8][8]{};
+  for (int d = 1; d < qn; ++d) {
+    const int qi = order[d];
+    for (int e = 0; e < qDeg[qi]; ++e) {
+      const int qj = qNbr[qi][e];
+      if (posOf[qj] < d && qj != parentIdx[d]) {
+        backOther[d][backCnt[d]] = qj;
+        backType[d][backCnt[d]] = qBType[qi][e];
+        ++backCnt[d];
+      }
+    }
+  }
+
+  std::vector<uint8_t> used((size_t)n, 0);
+  int map[8]{-1, -1, -1, -1, -1, -1, -1, -1};
+  std::array<int, 8> firstKey{};
+  int foundCount = 0;
+
+  auto bondOk = [&](int x, int y, int type) -> bool {
+    const int k = bondBetween(ctx, x, y);
+    if (k < 0) return false;
+    return type == UNSPECIFIED || mol.bonds[k].type == type;
+  };
+
+  auto dfs = [&](auto& self, int d) -> void {
+    if (foundCount > 1) return;
+    if (d == qn) {
+      std::array<int, 8> key{};
+      for (int k = 0; k < qn; ++k) {
+        const int v = map[k];
+        int j = k;
+        while (j > 0 && key[j - 1] > v) { key[j] = key[j - 1]; --j; }
+        key[j] = v;
+      }
+      if (foundCount == 0) {
+        firstKey = key;
+        for (int k = 0; k < qn; ++k) out[k] = map[k];
+        foundCount = 1;
+      } else {
+        bool same = true;
+        for (int k = 0; k < qn; ++k) if (key[k] != firstKey[k]) { same = false; break; }
+        if (!same) foundCount = 2;
+      }
+      return;
+    }
+    const int qi = order[d];
+    const int qz = query.atoms[qi];
+    const int pAtom = map[parentIdx[d]];
+    const int pType = parentBond[d];
+    for (size_t idx = ctx.bondOff[pAtom]; idx < ctx.bondOff[pAtom + 1]; ++idx) {
+      const MolBond& mb = mol.bonds[ctx.bondAdj[idx]];
+      if (pType != UNSPECIFIED && mb.type != pType) continue;
+      const int t = mb.a == pAtom ? mb.b : mb.a;
+      if (used[t] || mol.atoms[t].z != qz) continue;
+      bool ok = true;
+      for (int b = 0; b < backCnt[d]; ++b) {
+        if (!bondOk(map[backOther[d][b]], t, backType[d][b])) { ok = false; break; }
+      }
+      if (!ok) continue;
+      map[qi] = t;
+      used[t] = 1;
+      self(self, d + 1);
+      used[t] = 0;
+      map[qi] = -1;
+      if (foundCount > 1) return;
+    }
+  };
+
+  const int rootZ = query.atoms[root];
+  for (int t = 0; t < n && foundCount <= 1; ++t) {
+    if (mol.atoms[t].z != rootZ) continue;
+    map[root] = t;
+    used[t] = 1;
+    dfs(dfs, 1);
+    used[t] = 0;
+    map[root] = -1;
+  }
+  return foundCount == 1;
+}
+
 inline void setBond(Ctx& ctx, int x, int y, int t) { bondAt(ctx, bondBetween(ctx, x, y)).type = t; }
 
 inline bool valence4NCleanUp1(Ctx& ctx, int i) {
@@ -2015,14 +2202,15 @@ inline bool valence4NCleanUp1(Ctx& ctx, int i) {
   if (a.z != 7 || a.charge != -1) return false;
   a.z = 50;
   a.charge = 0;
-  const auto m = substructMatches(
-      ctx, Query{{6, 7, 50, 7, 7}, {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, DOUBLE}, {3, 4, SINGLE}, {4, 0, DOUBLE}}});
-  if (m.size() != 1) {
+  std::array<int, 8> q{};
+  if (!substructMatchUnique(
+          ctx, Query{{6, 7, 50, 7, 7}, {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, DOUBLE}, {3, 4, SINGLE}, {4, 0, DOUBLE}}},
+          q)) {
     a.z = 7;
     a.charge = -1;
     return false;
   }
-  const int q0 = m[0][0], q1 = m[0][1], q2 = m[0][2], q3 = m[0][3], q4 = m[0][4];
+  const int q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3], q4 = q[4];
   setBond(ctx, q0, q1, DOUBLE);
   setBond(ctx, q1, q2, SINGLE);
   setBond(ctx, q2, q3, SINGLE);
@@ -2057,14 +2245,14 @@ inline bool valence5NCleanUp6(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
   MolAtom& a = ctx.mol.atoms[i];
   a.z = 50;
-  const auto m = substructMatches(ctx, Query{{6, 6, 50, 6, 6, 7, 6},
-                                             {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, DOUBLE}, {3, 4, UNSPECIFIED},
-                                              {4, 5, SINGLE}, {5, 0, DOUBLE}, {2, 6, SINGLE}}});
-  if (m.size() != 1) {
+  std::array<int, 8> q{};
+  if (!substructMatchUnique(ctx, Query{{6, 6, 50, 6, 6, 7, 6},
+                                       {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, DOUBLE}, {3, 4, UNSPECIFIED},
+                                        {4, 5, SINGLE}, {5, 0, DOUBLE}, {2, 6, SINGLE}}},
+                            q)) {
     a.z = 7;
     return false;
   }
-  const auto& q = m[0];
   setBond(ctx, q[0], q[1], DOUBLE);
   setBond(ctx, q[1], q[2], SINGLE);
   setBond(ctx, q[4], q[5], DOUBLE);
@@ -2082,14 +2270,14 @@ inline bool valence5NCleanUp7(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
   MolAtom& a = ctx.mol.atoms[i];
   a.z = 50;
-  const auto m = substructMatches(ctx, Query{{6, 6, 50, 7, 6, 8, 6},
-                                             {{0, 1, UNSPECIFIED}, {1, 2, DOUBLE}, {2, 3, DOUBLE}, {3, 4, SINGLE},
-                                              {4, 5, SINGLE}, {5, 0, SINGLE}, {2, 6, SINGLE}}});
-  if (m.size() != 1) {
+  std::array<int, 8> q{};
+  if (!substructMatchUnique(ctx, Query{{6, 6, 50, 7, 6, 8, 6},
+                                       {{0, 1, UNSPECIFIED}, {1, 2, DOUBLE}, {2, 3, DOUBLE}, {3, 4, SINGLE},
+                                        {4, 5, SINGLE}, {5, 0, SINGLE}, {2, 6, SINGLE}}},
+                            q)) {
     a.z = 7;
     return false;
   }
-  const auto& q = m[0];
   setBond(ctx, q[1], q[2], SINGLE);
   flipPath(ctx, path);
   ctx.mol.atoms[target].charge = -1;
@@ -2101,14 +2289,14 @@ inline bool valence5NCleanUp8(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
   MolAtom& a = ctx.mol.atoms[i];
   a.z = 50;
-  const auto m = substructMatches(
-      ctx, Query{{6, 7, 6, 7, 7, 50},
-                 {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, SINGLE}, {3, 4, DOUBLE}, {4, 0, SINGLE}, {5, 0, DOUBLE}}});
-  if (m.size() != 1) {
+  std::array<int, 8> q{};
+  if (!substructMatchUnique(
+          ctx, Query{{6, 7, 6, 7, 7, 50},
+                     {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, SINGLE}, {3, 4, DOUBLE}, {4, 0, SINGLE}, {5, 0, DOUBLE}}},
+          q)) {
     a.z = 7;
     return false;
   }
-  const auto& q = m[0];
   setBond(ctx, q[1], q[2], SINGLE);
   setBond(ctx, q[2], q[3], DOUBLE);
   setBond(ctx, q[3], q[4], SINGLE);
@@ -2124,14 +2312,14 @@ inline bool valence5NCleanUp9(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
   MolAtom& a = ctx.mol.atoms[i];
   a.z = 50;
-  const auto m = substructMatches(
-      ctx, Query{{6, 7, 7, 6, 6, 50},
-                 {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, SINGLE}, {3, 4, DOUBLE}, {4, 0, SINGLE}, {5, 0, DOUBLE}}});
-  if (m.size() != 1) {
+  std::array<int, 8> q{};
+  if (!substructMatchUnique(
+          ctx, Query{{6, 7, 7, 6, 6, 50},
+                     {{0, 1, SINGLE}, {1, 2, DOUBLE}, {2, 3, SINGLE}, {3, 4, DOUBLE}, {4, 0, SINGLE}, {5, 0, DOUBLE}}},
+          q)) {
     a.z = 7;
     return false;
   }
-  const auto& q = m[0];
   setBond(ctx, q[0], q[1], DOUBLE);
   setBond(ctx, q[1], q[2], SINGLE);
   setBond(ctx, q[5], q[0], SINGLE);
@@ -2143,24 +2331,37 @@ inline bool valence5NCleanUp9(Ctx& ctx, int i) {
 
 inline bool valence5NCleanUpA(Ctx& ctx, int i) {
   if (!isN5(ctx, i)) return false;
-  const auto matches = substructMatches(ctx, Query{{7, 7}, {{0, 1, DOUBLE}}});
-  if (matches.empty()) return false;
+  const int n = (int)ctx.mol.atoms.size();
   bool hasBest = false;   // JS: best === null
   std::vector<int> best;
-  for (const auto& mm : matches) {
-    const int m0 = mm[0], m1 = mm[1];
-    if (m0 == i || m1 == i) continue;
-    ctx.mol.atoms[m0].z = 50;
-    ctx.mol.atoms[m1].z = 50;
-    std::vector<int> path;
-    std::vector<uint8_t> visited;
-    const int t = findAlternatingBonds(ctx, i, 50, 0, DOUBLE, DOUBLE, 0, 9, NO_BOND, path, visited);
-    if (t >= 0 && (!hasBest || path.size() < best.size())) {
-      best = path;
-      hasBest = true;
+  std::vector<int> nbrs;
+  for (int m0 = 0; m0 < n; ++m0) {
+    if (m0 == i || ctx.mol.atoms[m0].z != 7) continue;
+    nbrs.clear();
+    for (size_t idx = ctx.bondOff[m0]; idx < ctx.bondOff[m0 + 1]; ++idx) {
+      const MolBond& mb = ctx.mol.bonds[ctx.bondAdj[idx]];
+      if (mb.type != DOUBLE) continue;
+      const int m1 = mb.a == m0 ? mb.b : mb.a;
+      if (m1 > m0 && m1 != i && ctx.mol.atoms[m1].z == 7) nbrs.push_back(m1);
     }
-    ctx.mol.atoms[m0].z = 7;
-    ctx.mol.atoms[m1].z = 7;
+    if (nbrs.empty()) continue;
+    if (nbrs.size() > 1) {
+      std::sort(nbrs.begin(), nbrs.end());
+      nbrs.erase(std::unique(nbrs.begin(), nbrs.end()), nbrs.end());
+    }
+    for (int m1 : nbrs) {
+      ctx.mol.atoms[m0].z = 50;
+      ctx.mol.atoms[m1].z = 50;
+      std::vector<int> path;
+      std::vector<uint8_t> visited;
+      const int t = findAlternatingBonds(ctx, i, 50, 0, DOUBLE, DOUBLE, 0, 9, NO_BOND, path, visited);
+      if (t >= 0 && (!hasBest || path.size() < best.size())) {
+        best = std::move(path);
+        hasBest = true;
+      }
+      ctx.mol.atoms[m0].z = 7;
+      ctx.mol.atoms[m1].z = 7;
+    }
   }
   if (hasBest && !best.empty()) {
     flipPath(ctx, best);
@@ -2549,35 +2750,50 @@ inline void setDirections(Graph& graph, const std::vector<DoubleMark>& doubles) 
     if (d.a < 0 || d.a >= n || d.b < 0 || d.b >= n || d.a == d.b)
       throw std::runtime_error("inchi-order: stereo bond atom index out of range");
   }
-  auto key = [](int x, int y) { return std::make_pair(std::min(x, y), std::max(x, y)); };
-  std::map<std::pair<int, int>, int> bondOf;
-  for (size_t k = 0; k < graph.bonds.size(); ++k) {
-    const Bond& b = graph.bonds[k];
+  std::vector<int> deg((size_t)n, 0);
+  for (const Bond& b : graph.bonds) {
     if (b.from < 0 || b.from >= n || b.to < 0 || b.to >= n)
       throw std::runtime_error("inchi-order: bond atom index out of range");
-    bondOf[key(b.from, b.to)] = (int)k;
+    ++deg[(size_t)b.from];
+    ++deg[(size_t)b.to];
   }
-  std::vector<std::vector<int>> around(n);
-  for (const auto& b : graph.bonds) {
-    around[b.from].push_back(b.to);
-    around[b.to].push_back(b.from);
+  std::vector<int> off((size_t)n + 1, 0);
+  for (int i = 0; i < n; ++i) off[(size_t)i + 1] = off[(size_t)i] + deg[(size_t)i];
+  struct AdjSlot { int nbr, bondIdx; };
+  std::vector<AdjSlot> adj((size_t)off[(size_t)n]);
+  std::vector<int> cur(off.begin(), off.begin() + n);
+  for (size_t k = 0; k < graph.bonds.size(); ++k) {
+    const Bond& b = graph.bonds[k];
+    adj[(size_t)cur[(size_t)b.from]++] = {b.to, (int)k};
+    adj[(size_t)cur[(size_t)b.to]++] = {b.from, (int)k};
   }
+  auto findBond = [&](int x, int y) -> int {
+    // Scan in reverse to preserve last-writer-wins semantics matching bondOf[key(x,y)] = k.
+    for (int p = off[(size_t)x + 1]; p-- > off[(size_t)x];) {
+      if (adj[(size_t)p].nbr == y) return adj[(size_t)p].bondIdx;
+    }
+    throw std::out_of_range("inchi-order: missing bond between stereo neighbours");
+  };
   auto flip = [](char d) { return d == '/' ? '\\' : '/'; };
   auto going = [&](int x, int y) -> char {   // direction of the bond read x -> y, or 0 (JS null)
-    const Bond& b = graph.bonds[bondOf.at(key(x, y))];
+    const Bond& b = graph.bonds[(size_t)findBond(x, y)];
     if (b.direction == 0) return 0;
     return b.from == x ? b.direction : flip(b.direction);
   };
   auto setGoing = [&](int x, int y, char d) {
-    Bond& b = graph.bonds[bondOf.at(key(x, y))];
+    Bond& b = graph.bonds[(size_t)findBond(x, y)];
     b.direction = b.from == x ? d : flip(d);
   };
+  std::vector<int> sideA, sideB;
+  sideA.reserve(8);
+  sideB.reserve(8);
   for (auto todo = doubles; !todo.empty();) {
     // a polyene in chain order: two of its bonds marked independently can leave the one between them no choice
     auto next = std::find_if(todo.begin(), todo.end(), [&](const auto& e) {
-      for (int end : {e.a, e.b})
-        for (int x : around[end])
-          if (going(end, x) != 0) return true;
+      for (int end : {e.a, e.b}) {
+        for (int p = off[(size_t)end]; p < off[(size_t)end + 1]; ++p)
+          if (going(end, adj[(size_t)p].nbr) != 0) return true;
+      }
       return false;
     });
     if (next == todo.end()) next = todo.begin();
@@ -2585,11 +2801,12 @@ inline void setDirections(Graph& graph, const std::vector<DoubleMark>& doubles) 
     todo.erase(next);
     const int a = d.a, b = d.b;
     const bool cis = d.cis;
-    std::vector<int> sideA, sideB;
-    for (int x : around[a])
-      if (x != b) sideA.push_back(x);
-    for (int x : around[b])
-      if (x != a) sideB.push_back(x);
+    sideA.clear();
+    sideB.clear();
+    for (int p = off[(size_t)a]; p < off[(size_t)a + 1]; ++p)
+      if (adj[(size_t)p].nbr != b) sideA.push_back(adj[(size_t)p].nbr);
+    for (int p = off[(size_t)b]; p < off[(size_t)b + 1]; ++p)
+      if (adj[(size_t)p].nbr != a) sideB.push_back(adj[(size_t)p].nbr);
     if (sideA.empty() || sideB.empty()) continue;
     const int la = *std::max_element(sideA.begin(), sideA.end());
     const int rb = *std::max_element(sideB.begin(), sideB.end());
