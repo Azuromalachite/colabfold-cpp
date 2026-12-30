@@ -1,6 +1,7 @@
 // Byte-exact parity dump and benchmark suite for featurise/featurise.h::featuriseProtein().
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -57,6 +58,124 @@ struct Hasher {
     vec(b.chiralKeys);
   }
 };
+
+// The digests are for comparing two builds. Alone they accept any Batch, so each case is also
+// held to what its sequence and its alignment say the Batch is.
+int gChecks = 0;
+void check(bool ok, const char* name, const char* what) {
+  ++gChecks;
+  if (!ok) {
+    fprintf(stderr, "FAIL: %s: %s\n", name, what);
+    std::exit(1);
+  }
+}
+
+constexpr int kClasses = 31;  // a profile row's width
+
+int proteinCode(char c) {
+  static const char* order = "ARNDCQEGHILKMFPSTWYV";
+  const char* at = std::strchr(order, c);
+  return at && c ? (int)(at - order) : 20;
+}
+
+// What holds for any Batch of polymer chains, whatever the alignment options: one token a residue,
+// numbered from 1 within its chain, chains numbered from 1, protein letters in the residue order
+// above, the query as row 0 of the pool, and a protein token's profile a distribution.
+// `chains` is the sequence as featurised (a modified residue under its parent's letter).
+void checkTokens(const char* name, const lf::Batch& b, const std::vector<std::string>& chains,
+                 const std::vector<std::string>& kinds) {
+  size_t total = 0;
+  for (const auto& c : chains) total += c.size();
+  const size_t T = (size_t)b.tokens;
+  check(T == total, name, "one token a residue");
+  check(b.aatype.size() == T && b.residueIndex.size() == T && b.asymId.size() == T && b.entityId.size() == T &&
+        b.symId.size() == T && b.isDna.size() == T && b.isRna.size() == T && b.isLigand.size() == T, name, "per-token fields are one a token");
+  check(b.sequences >= 1 && b.msa.size() == (size_t)b.sequences * T && b.msaMask.size() == b.msa.size() &&
+        b.deletionMatrix.size() == b.msa.size(), name, "the pool is sequences x tokens");
+  check(b.profile.size() == T * kClasses && b.deletionMean.size() == T, name, "a profile row and a deletion mean a token");
+  if (T != total) return;
+  size_t t = 0;
+  for (size_t c = 0; c < chains.size(); ++c) {
+    const std::string kind = c < kinds.size() ? kinds[c] : "protein";
+    for (size_t r = 0; r < chains[c].size(); ++r, ++t) {
+      check(b.residueIndex[t] == (int)r + 1, name, "residues number from 1 within a chain");
+      check(b.asymId[t] == (int)c + 1, name, "chains number from 1");
+      check(b.isRna[t] == (kind == "rna") && b.isDna[t] == (kind == "dna") && b.isLigand[t] == 0, name, "the kind flags follow chainKinds");
+      float sum = 0;
+      for (int j = 0; j < kClasses; ++j) {
+        const float v = b.profile[t * kClasses + (size_t)j];
+        check(v >= 0.f && v <= 1.f, name, "a profile entry is a frequency");
+        sum += v;
+      }
+      check(b.deletionMean[t] >= 0.f, name, "a deletion mean is not negative");
+      if (kind != "protein") continue;
+      check(b.aatype[t] == proteinCode(chains[c][r]), name, "a protein token's aatype is its letter's");
+      check(b.msa[t] == (int8_t)b.aatype[t] && b.msaMask[t] == 1 && b.deletionMatrix[t] == 0, name, "row 0 of the pool is the query");
+      check(std::fabs(sum - 1.f) < 1e-4f, name, "a protein token's profile sums to 1");
+    }
+  }
+  for (uint8_t m : b.msaMask) check(m <= 1, name, "the pool mask is 0 or 1");
+}
+
+// The pool under default options: the query, then the alignment's rows as given. Only the leading
+// `proteinCols` columns are read: a nucleic column of a protein alignment is not the alignment's.
+void checkPoolIsAlignment(const char* name, const lf::Batch& b, const lf::FlatMsaRows& fm, size_t proteinCols) {
+  const size_t T = (size_t)b.tokens;
+  check(b.sequences == fm.rows + 1 && (int)T == fm.width, name, "the pool is the query and every alignment row");
+  if (b.sequences != fm.rows + 1 || (int)T != fm.width) return;
+  check(proteinCols > 0 && proteinCols <= T, name, "the case has protein columns");
+  bool rows = true, dels = true, mask = true;
+  for (size_t r = 0; r < (size_t)fm.rows; ++r) {
+    for (size_t t = 0; t < proteinCols && t < T; ++t) {
+      const size_t i = r * T + t;
+      rows = rows && b.msa[T + i] == fm.msa[i];
+      dels = dels && b.deletionMatrix[T + i] == fm.deletionMatrix[i];
+      mask = mask && b.msaMask[T + i] == 1;
+    }
+  }
+  check(rows, name, "pool rows are the alignment's rows");
+  check(dels, name, "pool deletions are the alignment's deletions");
+  check(mask, name, "an alignment row is unmasked");
+}
+
+// The profile block read one cell at a time: a class's share of the profile rows, and the mean
+// deletion count, a count of 255 standing for the value the overflow list holds for that cell.
+void checkProfileIsColumnShare(const char* name, const lf::Batch& b, const lf::FlatMsaRows& fm, size_t proteinCols) {
+  const size_t T = (size_t)b.tokens, R = (size_t)fm.profileRows;
+  check(fm.hasProfile && R > 0 && (int)T == fm.profileWidth, name, "the case carries a profile block");
+  if (!fm.hasProfile || R == 0 || (int)T != fm.profileWidth) return;
+  size_t overflowed = 0;
+  for (size_t t = 0; t < proteinCols && t < T; ++t) {
+    int count[kClasses] = {};
+    double deletions = 0;
+    for (size_t r = 0; r < R; ++r) {
+      const size_t cell = r * T + t;
+      const int code = fm.profileMsa[cell];
+      if (code >= 0 && code < kClasses) ++count[code];
+      int d = fm.profileDel8[cell];
+      if (d == 255) {
+        d = -1;
+        for (const auto& kv : fm.profileDelOverflow) if (kv.first == cell) d = kv.second;
+        check(d >= 255, name, "a saturated deletion has its overflow entry");
+        ++overflowed;
+      }
+      deletions += d;
+    }
+    for (int j = 0; j < kClasses; ++j)
+      check(b.profile[t * kClasses + (size_t)j] == (float)((double)count[j] / (double)R), name, "profile is the class's share of the profile rows");
+    check(b.deletionMean[t] == (float)(deletions / (double)R), name, "deletionMean is the mean deletion count of the profile rows");
+  }
+  check(proteinCols < T || overflowed == fm.profileDelOverflow.size(), name, "every overflow entry was a saturated cell");
+  check(fm.profileDelOverflow.empty() || overflowed > 0, name, "a protein column holds a deletion count past 254");
+}
+
+void checkOneHotProfile(const char* name, const lf::Batch& b) {
+  for (size_t t = 0; t < (size_t)b.tokens; ++t) {
+    for (int j = 0; j < kClasses; ++j)
+      check(b.profile[t * kClasses + (size_t)j] == (j == b.aatype[t] ? 1.f : 0.f), name, "the profile is the query's one-hot");
+    check(b.deletionMean[t] == 0.f, name, "no deletions");
+  }
+}
 
 std::string makeProt(int L, uint32_t seed) {
   static const char AA[] = "ACDEFGHIKLMNPQRSTVWY";
@@ -146,13 +265,23 @@ void runParity(std::ostream& out) {
     o.centreRefConformers = true;
     o.translateConformers = 2;
     o.conformerSeed = 42;
-    emit("af3_flat_prof_ov", lf::featuriseProtein(seq, o));
+    const lf::Batch bPlain = lf::featuriseProtein(seq, o);
+    emit("af3_flat_prof_ov", bPlain);
+    checkTokens("af3_flat_prof_ov", bPlain, {sA, sR, sD}, o.chainKinds);
+    checkPoolIsAlignment("af3_flat_prof_ov", bPlain, o.flatMsa, sA.size());
+    check(!o.flatMsa.profileDelOverflow.empty(), "af3_flat_prof_ov", "the case has deletion counts past 254");
+    checkProfileIsColumnShare("af3_flat_prof_ov", bPlain, o.flatMsa, sA.size());
 
     // Prepack path
     std::vector<int> pk;
     lf::Batch bPk = lf::featuriseProtein(seq, o, nullptr, [&](size_t n) { pk.resize(n); return pk.data(); });
     Hasher hp; hp.batch(bPk); hp.vec(pk);
     out << "af3_flat_prepack " << std::hex << hp.h << std::dec << "\n";
+    check(bPk.tokens == bPlain.tokens && bPk.aatype == bPlain.aatype && bPk.residueIndex == bPlain.residueIndex &&
+          bPk.asymId == bPlain.asymId, "af3_flat_prepack", "the prepack path builds the same tokens");
+    check(bPk.profile == bPlain.profile && bPk.deletionMean == bPlain.deletionMean, "af3_flat_prepack",
+          "the prepack path builds the same profile and deletion mean");
+    check(!pk.empty(), "af3_flat_prepack", "the prepack buffer was asked for");
   }
 
   // 2. Boltz-2: profileOverAllRows + proteinOnlyMsa + zeroDeletions + ligandMsaUnk + duplicate rows
@@ -166,11 +295,24 @@ void runParity(std::ostream& out) {
     o.zeroDeletions = true;
     o.profileOverAllRows = true;
     o.ligandMsaUnk = true;
-    emit("boltz2_allrows_ponly", lf::featuriseProtein(sA + ":" + sB + ":" + sR, o));
+    const lf::Batch bZero = lf::featuriseProtein(sA + ":" + sB + ":" + sR, o);
+    emit("boltz2_allrows_ponly", bZero);
+    checkTokens("boltz2_allrows_ponly", bZero, {sA, sB, sR}, o.chainKinds);
+    bool anyDeletion = false;
+    for (uint8_t d : bZero.deletionMatrix) anyDeletion = anyDeletion || d != 0;
+    for (float d : bZero.deletionMean) anyDeletion = anyDeletion || d != 0.f;
+    check(!anyDeletion, "boltz2_allrows_ponly", "zeroDeletions leaves no deletion count and no deletion mean");
 
     // Same with non-zero deletions to test exact float32 deletionMean accumulation order
     o.zeroDeletions = false;
-    emit("boltz2_allrows_withdel", lf::featuriseProtein(sA + ":" + sB + ":" + sR, o));
+    const lf::Batch bDel = lf::featuriseProtein(sA + ":" + sB + ":" + sR, o);
+    emit("boltz2_allrows_withdel", bDel);
+    checkTokens("boltz2_allrows_withdel", bDel, {sA, sB, sR}, o.chainKinds);
+    check(bDel.msa == bZero.msa && bDel.profile == bZero.profile, "boltz2_allrows_withdel", "zeroDeletions changes neither the pool's letters nor the profile");
+    double poolDeletions = 0, meanDeletions = 0;
+    for (uint8_t d : bDel.deletionMatrix) poolDeletions += d;
+    for (size_t t = 0; t < sA.size() + sB.size(); ++t) meanDeletions += bDel.deletionMean[t];
+    check(poolDeletions > 0 && meanDeletions > 0, "boltz2_allrows_withdel", "without zeroDeletions the protein columns carry deletions");
   }
 
   // 3. HelixFold3: hf3Features with all-live and masked rows + duplicate query row
@@ -181,7 +323,9 @@ void runParity(std::ostream& out) {
     o.useFlatMsa = true;
     o.flatMsa = buildFlatMsa(104, 350, 0, 303, true, false, true, 0.1);
     o.hf3Features = true;
-    emit("hf3_features", lf::featuriseProtein(sA + ":" + sR + ":" + sD, o));
+    const lf::Batch bHf3 = lf::featuriseProtein(sA + ":" + sR + ":" + sD, o);
+    emit("hf3_features", bHf3);
+    checkTokens("hf3_features", bHf3, {sA, sR, sD}, o.chainKinds);
   }
 
   // 4. OpenDDE/Protenix: nativeNonproteinMsa + queryOnce + translateConformers=1
@@ -195,7 +339,9 @@ void runParity(std::ostream& out) {
     o.queryOnce = true;
     o.translateConformers = 1;
     o.conformerSeed = 7;
-    emit("native_nonprot_msa", lf::featuriseProtein(sA + ":" + sR, o));
+    const lf::Batch bNative = lf::featuriseProtein(sA + ":" + sR, o);
+    emit("native_nonprot_msa", bNative);
+    checkTokens("native_nonprot_msa", bNative, {sA, sR}, o.chainKinds);
   }
 
   // 5. OpenBind-0: dnaGapMsa + edge cases (singleton, nucleic-only, all-gap self-MSA)
@@ -206,15 +352,23 @@ void runParity(std::ostream& out) {
     o.useFlatMsa = true;
     o.flatMsa = buildFlatMsa(56, 128, 0, 505, true, false, false);
     o.dnaGapMsa = true;
-    emit("dna_gap_msa", lf::featuriseProtein(sA + ":" + sD, o));
+    const lf::Batch bGap = lf::featuriseProtein(sA + ":" + sD, o);
+    emit("dna_gap_msa", bGap);
+    checkTokens("dna_gap_msa", bGap, {sA, sD}, o.chainKinds);
 
     lf::FeaturiseOptions oSingle;
-    emit("singleton_prot", lf::featuriseProtein("M", oSingle));
+    const lf::Batch bSingle = lf::featuriseProtein("M", oSingle);
+    emit("singleton_prot", bSingle);
+    checkTokens("singleton_prot", bSingle, {"M"}, {"protein"});
+    check(bSingle.sequences == 1 && bSingle.aatype[0] == 12, "singleton_prot", "one methionine, alone in its pool");
+    checkOneHotProfile("singleton_prot", bSingle);
 
     lf::FeaturiseOptions oDnaOnly;
     oDnaOnly.chainKinds = {"dna"};
     oDnaOnly.dnaGapMsa = true;
-    emit("dna_only_gap", lf::featuriseProtein(sD, oDnaOnly));
+    const lf::Batch bDna = lf::featuriseProtein(sD, oDnaOnly);
+    emit("dna_only_gap", bDna);
+    checkTokens("dna_only_gap", bDna, {sD}, oDnaOnly.chainKinds);
 
     // Self-MSA queryOnce collapse
     lf::FeaturiseOptions oSelf;
@@ -227,7 +381,11 @@ void runParity(std::ostream& out) {
     std::memset(oSelf.flatMsa.deletionMatrix.data(), 0, 320);
     for (int r = 0; r < 10; ++r)
       for (int c = 0; c < 32; ++c) oSelf.flatMsa.msa[(size_t)r * 32 + c] = (int8_t)lf::aatypeFor(sA[(size_t)c]);
-    emit("self_msa_query_once", lf::featuriseProtein(sA, oSelf));
+    const lf::Batch bSelf = lf::featuriseProtein(sA, oSelf);
+    emit("self_msa_query_once", bSelf);
+    checkTokens("self_msa_query_once", bSelf, {sA}, {"protein"});
+    check(bSelf.sequences == 1, "self_msa_query_once", "ten copies of the query collapse to the query");
+    checkOneHotProfile("self_msa_query_once", bSelf);
   }
 
   // 6. Unaligned widths (<8, 15, 31, 63, 65) + translateConformers=3
@@ -239,7 +397,11 @@ void runParity(std::ostream& out) {
     o.translateConformers = 3;
     o.conformerSeed = 99;
     std::string nm = "unaligned_L" + std::to_string(L);
-    emit(nm.c_str(), lf::featuriseProtein(s, o));
+    const lf::Batch bL = lf::featuriseProtein(s, o);
+    emit(nm.c_str(), bL);
+    checkTokens(nm.c_str(), bL, {s}, {"protein"});
+    checkPoolIsAlignment(nm.c_str(), bL, o.flatMsa, s.size());
+    checkProfileIsColumnShare(nm.c_str(), bL, o.flatMsa, s.size());
   }
 
   // 7. Discontiguous protein spans (protein:rna:protein) + modified residue + duplicate query row in MSA
@@ -282,7 +444,11 @@ void runParity(std::ostream& out) {
       o.flatMsa.msa[(size_t)0 * W + offP2 + j] = aaCode(p2[j]);
       o.flatMsa.msa[(size_t)2 * W + offP2 + j] = aaCode(p2[j]);
     }
-    emit("prot_rna_prot_mod_dedup", lf::featuriseProtein(seq, o));
+    const lf::Batch bMod = lf::featuriseProtein(seq, o);
+    emit("prot_rna_prot_mod_dedup", bMod);
+    std::string p1Mod = p1;
+    p1Mod[2] = 'M';  // MSE at position 3 folds to methionine
+    checkTokens("prot_rna_prot_mod_dedup", bMod, {p1Mod, r1, p2}, o.chainKinds);
   }
 }
 
@@ -398,6 +564,6 @@ int main(int argc, char** argv) {
     printf("\n=== BENCHMARKS (best of 5) ===\n");
     runBench();
   }
-  printf("featurise_perf_parity_test: OK\n");
+  printf("featurise_perf_parity_test: OK (%d checks)\n", gChecks);
   return 0;
 }
