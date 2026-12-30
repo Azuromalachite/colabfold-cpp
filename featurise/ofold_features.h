@@ -401,7 +401,7 @@ inline Input inputFromJob(const std::string& text) {
             throw std::runtime_error("OFold: two modifications on residue " + jsNumber(p) + " of chain " + ids[0]);
           if (const auto problem = modificationProblem({c, p}, sequence, userCodes, kind))
             throw std::runtime_error("OFold: " + *problem);
-          proto.codes[(size_t)p - 1] = c;
+          proto.codes[(size_t)p - 1] = upper(trimWs(c));
         }
       }
       if (const Json* u = body.get("unpairedMsa"); !Json::absent(u)) {
@@ -517,11 +517,11 @@ struct CcdSource {
           code = trimWs(block.substr(p + 5, end - (p + 5)));
         }
       }
-      if (!code.empty()) user[code] = block;
+      if (!code.empty()) user[upper(trimWs(code))] = block;
     }
   }
   std::string text(const std::string& code) const {
-    auto it = user.find(code);
+    auto it = user.find(upper(trimWs(code)));
     if (it != user.end()) return it->second;
     return file.empty() ? ccdText(code) : ccdFileText(file, code);
   }
@@ -1295,7 +1295,12 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
     }
     std::vector<int> order(nb.size());
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return dist[x] < dist[y]; });
+    std::stable_sort(order.begin(), order.end(), [&](int x, int y) {
+      const double dx = dist[x], dy = dist[y];
+      const bool nx = std::isnan(dx), ny = std::isnan(dy);
+      if (nx != ny) return !nx;
+      return !nx && dx < dy;
+    });
     f = {nb[order[0]], centre, nb[order[1]]};
   }
   F.frameAtomIndex.resize((size_t)T * 3);
