@@ -655,7 +655,7 @@ class Reader {
         const std::string_view v = detail::trimView(rest.substr((size_t)c + 1));
         const bool firstList = pos_ < lines_.size() && isItem(lines_[pos_].content);
         put(item, k, v.empty() ? block(firstList ? keyIndent : keyIndent + 1, depth + 1) : valueOf(v, depth + 1));
-        while (pos_ < lines_.size() && lines_[pos_].indent > listIndent) {
+        while (pos_ < lines_.size() && lines_[pos_].indent > listIndent && !isItem(lines_[pos_].content)) {
           const string& sub = lines_[pos_].content;
           const long sc = detail::topLevelColonView(sub);
           if (sc < 0) break;
@@ -669,6 +669,11 @@ class Reader {
         arr.a.push_back(std::move(item));
       }
       return arr;
+    }
+    if ((lines_[pos_].content[0] == '{' || lines_[pos_].content[0] == '[') &&
+        detail::topLevelColonView(lines_[pos_].content) < 0) {
+      const string& line = lines_[pos_++].content;
+      return flowView(line, depth);
     }
     Json obj = object();
     const size_t mapIndent = lines_[pos_].indent;
@@ -694,7 +699,7 @@ inline Json parseSpec(const string& text) {
     try {
       return lf::JsonReader(t).parse();
     } catch (const std::exception&) {
-      return flowView(t);
+      return Reader(text).parse();
     }
   }
   return Reader(text).parse();
