@@ -116,7 +116,45 @@ inline void accumSpan4Avx2(const float* const p[4], int len, double acc[4]) noex
 }
 #endif
 
-// Portable scalar 8-row / 4-row vertical accumulators (breaks addsd dependency chain under nvcc/ARM64/scalar builds).
+// Portable scalar 8-row / 4-row vertical accumulators (breaks addsd dependency chain under nvcc/ARM64/scalar builds)
+// while preserving strict left-to-right IEEE-754 addition order per row.
+// On AArch64 (32 FP registers), a 16-row unrolled kernel keeps all 16 accumulators live without spilling.
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define LF_PTM_SCALAR_MAX_BATCH 16
+inline void accumSpan16Scalar(const float* const p[16], int len, double acc[16]) noexcept {
+  double s0 = acc[0], s1 = acc[1], s2 = acc[2], s3 = acc[3];
+  double s4 = acc[4], s5 = acc[5], s6 = acc[6], s7 = acc[7];
+  double s8 = acc[8], s9 = acc[9], s10 = acc[10], s11 = acc[11];
+  double s12 = acc[12], s13 = acc[13], s14 = acc[14], s15 = acc[15];
+  const float *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+  const float *p4 = p[4], *p5 = p[5], *p6 = p[6], *p7 = p[7];
+  const float *p8 = p[8], *p9 = p[9], *p10 = p[10], *p11 = p[11];
+  const float *p12 = p[12], *p13 = p[13], *p14 = p[14], *p15 = p[15];
+  int j = 0;
+  for (; j + 4 <= len; j += 4) {
+    for (int t = 0; t < 4; ++t) {
+      const int jj = j + t;
+      s0 += (double)p0[jj]; s1 += (double)p1[jj]; s2 += (double)p2[jj]; s3 += (double)p3[jj];
+      s4 += (double)p4[jj]; s5 += (double)p5[jj]; s6 += (double)p6[jj]; s7 += (double)p7[jj];
+      s8 += (double)p8[jj]; s9 += (double)p9[jj]; s10 += (double)p10[jj]; s11 += (double)p11[jj];
+      s12 += (double)p12[jj]; s13 += (double)p13[jj]; s14 += (double)p14[jj]; s15 += (double)p15[jj];
+    }
+  }
+  for (; j < len; ++j) {
+    s0 += (double)p0[j]; s1 += (double)p1[j]; s2 += (double)p2[j]; s3 += (double)p3[j];
+    s4 += (double)p4[j]; s5 += (double)p5[j]; s6 += (double)p6[j]; s7 += (double)p7[j];
+    s8 += (double)p8[j]; s9 += (double)p9[j]; s10 += (double)p10[j]; s11 += (double)p11[j];
+    s12 += (double)p12[j]; s13 += (double)p13[j]; s14 += (double)p14[j]; s15 += (double)p15[j];
+  }
+  acc[0] = s0; acc[1] = s1; acc[2] = s2; acc[3] = s3;
+  acc[4] = s4; acc[5] = s5; acc[6] = s6; acc[7] = s7;
+  acc[8] = s8; acc[9] = s9; acc[10] = s10; acc[11] = s11;
+  acc[12] = s12; acc[13] = s13; acc[14] = s14; acc[15] = s15;
+}
+#else
+#define LF_PTM_SCALAR_MAX_BATCH 8
+#endif
+
 inline void accumSpan8Scalar(const float* const p[8], int len, double acc[8]) noexcept {
   double s0 = acc[0], s1 = acc[1], s2 = acc[2], s3 = acc[3];
   double s4 = acc[4], s5 = acc[5], s6 = acc[6], s7 = acc[7];
@@ -143,6 +181,22 @@ inline void accumBlock(const float* term, int n, int nc, const int* rowIdx, int 
                        const ChainSpan* spans, size_t nSpans, double* outRows, size_t outStride, bool useAvx2) noexcept {
   (void)useAvx2;
   (void)nc;
+#if LF_PTM_SCALAR_MAX_BATCH == 16
+  if (count == 16) {
+    for (size_t s = 0; s < nSpans; ++s) {
+      const int c = spans[s].chain, beg = spans[s].beg, len = spans[s].end - beg;
+      const float* ptrs[16];
+      double acc[16];
+      for (int k = 0; k < 16; ++k) {
+        ptrs[k] = term + (size_t)rowIdx[k] * n + beg;
+        acc[k] = outRows[(size_t)k * outStride + c];
+      }
+      accumSpan16Scalar(ptrs, len, acc);
+      for (int k = 0; k < 16; ++k) outRows[(size_t)k * outStride + c] = acc[k];
+    }
+    return;
+  }
+#endif
   if (count == 8) {
     for (size_t s = 0; s < nSpans; ++s) {
       const int c = spans[s].chain, beg = spans[s].beg, len = spans[s].end - beg;
@@ -216,6 +270,7 @@ inline Layout layout(const int* chainOf, const float* live, int n, const int* co
   auto on = [](const float* m, int i) { return !m || m[i] > 0; };
   Layout L;
   bool needsUnique = false;
+  bool needSort = false;
   int lastId = -1;
   for (int i = 0; i < countN; ++i) {
     if (!on(countLive, i)) continue;
@@ -224,13 +279,15 @@ inline Layout layout(const int* chainOf, const float* live, int n, const int* co
     lastId = id;
     if (!needsUnique) {
       if (std::find(L.ids.begin(), L.ids.end(), id) != L.ids.end()) continue;
+      if (!L.ids.empty() && id < L.ids.back()) needSort = true;
       L.ids.push_back(id);
       if (L.ids.size() > 32) needsUnique = true;
     } else {
+      if (!L.ids.empty() && id < L.ids.back()) needSort = true;
       L.ids.push_back(id);
     }
   }
-  std::sort(L.ids.begin(), L.ids.end());
+  if (needSort) std::sort(L.ids.begin(), L.ids.end());
   if (needsUnique) L.ids.erase(std::unique(L.ids.begin(), L.ids.end()), L.ids.end());
   const int nc = L.nc();
   L.count.assign((size_t)nc, 0);
@@ -329,15 +386,30 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
   if (n <= 0) return {};
   std::vector<char> ok((size_t)n, 1);
   std::vector<int> ligs;
-  for (int t = 0; t < n; ++t) if (isLigand[t]) ligs.push_back(t);
+  bool needSort = false;
+  int prevA = 0, prevR = 0;
+  for (int t = 0; t < n; ++t) {
+    if (!isLigand[t]) continue;
+    if (!ligs.empty() && (asym[t] < prevA || (asym[t] == prevA && res[t] < prevR))) needSort = true;
+    prevA = asym[t];
+    prevR = res[t];
+    ligs.push_back(t);
+  }
   if (ligs.empty()) return ok;
-  std::sort(ligs.begin(), ligs.end(), [&](int a, int b) {
-    if (asym[a] != asym[b]) return asym[a] < asym[b];
-    if (res[a] != res[b]) return res[a] < res[b];
-    return a < b;
-  });
-  std::vector<double> gx, gy, gz;
+  if (needSort) {
+    std::sort(ligs.begin(), ligs.end(), [&](int a, int b) {
+      if (asym[a] != asym[b]) return asym[a] < asym[b];
+      if (res[a] != res[b]) return res[a] < res[b];
+      return a < b;
+    });
+  }
+  std::vector<double> gx, gy, gz, best0, best1;
+  std::vector<size_t> idx0, idx1;
   std::vector<uint8_t> gLive;
+  auto pushBest = [](double d, size_t b, double& b0, double& b1, size_t& i0, size_t& i1) noexcept {
+    if (d < b0) { b1 = b0; i1 = i0; b0 = d; i0 = b; }
+    else if (d < b1) { b1 = d; i1 = b; }
+  };
   const size_t totalLigs = ligs.size();
   for (size_t gBeg = 0; gBeg < totalLigs;) {
     const int ga = asym[ligs[gBeg]], gr = res[ligs[gBeg]];
@@ -373,28 +445,47 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
       gBeg = gEnd;
       continue;
     }
-    // the two nearest of the residue's other live tokens (a dead one, or the token itself, at +1e8 as AF3 costs them)
-    for (size_t a = 0; a < k; ++a) {
-      const int t = ligs[gBeg + a];
-      if (!gLive[a]) { ok[t] = 0; continue; }
-      const double xt = gx[a], yt = gy[a], zt = gz[a];
-      double best0 = INFINITY, best1 = INFINITY;
-      size_t idx0 = 0, idx1 = 0;
-      for (size_t b = 0; b < k; ++b) {
-        double d = 1e8;
-        if (gLive[b]) {
-          if (b != a) {
+    // the two nearest of the residue's other live tokens (a dead one, or the token itself, at +1e8 as AF3 costs them).
+    // When all atoms in the residue are live, the symmetric upper-triangle pass halves sqrt calls while preserving exact
+    // ascending-b tie-breaking; otherwise fall back to the direct scan so dead-atom 1e8 ties match verbatim.
+    best0.assign(k, INFINITY);
+    best1.assign(k, INFINITY);
+    idx0.assign(k, 0);
+    idx1.assign(k, 0);
+    if (liveCount == k) {
+      for (size_t a = 0; a < k; ++a) {
+        // Process self-cost (b == a) before b > a so ties against 1e8 match ascending-b stable_sort order.
+        pushBest(1e8, a, best0[a], best1[a], idx0[a], idx1[a]);
+        const double xt = gx[a], yt = gy[a], zt = gz[a];
+        for (size_t b = a + 1; b < k; ++b) {
+          const double dx = gx[b] - xt, dy = gy[b] - yt, dz = gz[b] - zt;
+          double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (!std::isfinite(d)) d = 1e8;
+          pushBest(d, b, best0[a], best1[a], idx0[a], idx1[a]);
+          pushBest(d, a, best0[b], best1[b], idx0[b], idx1[b]);
+        }
+      }
+    } else {
+      for (size_t a = 0; a < k; ++a) {
+        if (!gLive[a]) continue;
+        const double xt = gx[a], yt = gy[a], zt = gz[a];
+        for (size_t b = 0; b < k; ++b) {
+          double d = 1e8;
+          if (gLive[b] && b != a) {
             const double dx = gx[b] - xt, dy = gy[b] - yt, dz = gz[b] - zt;
             d = std::sqrt(dx * dx + dy * dy + dz * dz);
             if (!std::isfinite(d)) d = 1e8;
           }
+          pushBest(d, b, best0[a], best1[a], idx0[a], idx1[a]);
         }
-        if (d < best0) { best1 = best0; idx1 = idx0; best0 = d; idx0 = b; }
-        else if (d < best1) { best1 = d; idx1 = b; }
       }
-      if (!gLive[idx0] || !gLive[idx1]) { ok[t] = 0; continue; }
-      const double v1x = gx[idx0] - xt, v1y = gy[idx0] - yt, v1z = gz[idx0] - zt;
-      const double v2x = gx[idx1] - xt, v2y = gy[idx1] - yt, v2z = gz[idx1] - zt;
+    }
+    for (size_t a = 0; a < k; ++a) {
+      const int t = ligs[gBeg + a];
+      if (!gLive[a] || !gLive[idx0[a]] || !gLive[idx1[a]]) { ok[t] = 0; continue; }
+      const double xt = gx[a], yt = gy[a], zt = gz[a];
+      const double v1x = gx[idx0[a]] - xt, v1y = gy[idx0[a]] - yt, v1z = gz[idx0[a]] - zt;
+      const double v2x = gx[idx1[a]] - xt, v2y = gy[idx1[a]] - yt, v2z = gz[idx1[a]] - zt;
       const double n1 = std::sqrt(v1x * v1x + v1y * v1y + v1z * v1z);
       const double n2 = std::sqrt(v2x * v2x + v2y * v2y + v2z * v2z);
       if (!std::isfinite(n1) || !std::isfinite(n2) || !(n1 >= 1e-8) || !(n2 >= 1e-8)) { ok[t] = 0; continue; }   // (np.isclose(norm, 0): identical coordinates, colinear)
@@ -493,10 +584,11 @@ inline std::vector<double> rowSums(const float* term, int n, const Layout& L) {
   const bool useAvx2 = false;
 #endif
   const size_t nActive = active.size();
-  std::vector<double> strip(std::min<size_t>(nActive, 8) * (size_t)nc, 0.0);
+  const int maxBatch = useAvx2 ? 8 : LF_PTM_SCALAR_MAX_BATCH;
+  std::vector<double> strip(std::min<size_t>(nActive, (size_t)maxBatch) * (size_t)nc, 0.0);
   size_t pos = 0;
   while (pos < nActive) {
-    const int cnt = (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
+    const int cnt = (maxBatch == 16 && pos + 16 <= nActive) ? 16 : (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
     std::fill_n(strip.data(), (size_t)cnt * nc, 0.0);
     detail::accumBlock(term, n, nc, active.data() + pos, cnt, spans.data(), spans.size(), strip.data(), (size_t)nc, useAvx2);
     for (int k = 0; k < cnt; ++k) {
@@ -535,9 +627,10 @@ inline Chains chainScores(const float* term, int n, const Layout& L, const char*
       const bool denseSpans = spans.size() > (size_t)n / 2 && n >= 16;
       size_t pos = 0;
       bool sawNan = false;
+      const int maxBatch = useAvx2 ? 8 : LF_PTM_SCALAR_MAX_BATCH;
       while (pos < nActive && !sawNan) {
-        const int cnt = (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
-        double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        const int cnt = (maxBatch == 16 && pos + 16 <= nActive) ? 16 : (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
+        double acc[LF_PTM_SCALAR_MAX_BATCH] = {};
         if (denseSpans) {
           const int* of = L.of.data();
           for (int k = 0; k < cnt; ++k) {
@@ -571,11 +664,12 @@ inline Chains chainScores(const float* term, int n, const Layout& L, const char*
 #endif
     const bool denseSpans = spans.size() > (size_t)n / 2 && n >= 16;
     const size_t nActive = active.size();
-    std::vector<double> strip(std::min<size_t>(nActive, 8) * (size_t)nc, 0.0);
+    const int maxBatch = useAvx2 ? 8 : LF_PTM_SCALAR_MAX_BATCH;
+    std::vector<double> strip(std::min<size_t>(nActive, (size_t)maxBatch) * (size_t)nc, 0.0);
     const int* of = L.of.data();
     size_t pos = 0;
     while (pos < nActive) {
-      const int cnt = (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
+      const int cnt = (maxBatch == 16 && pos + 16 <= nActive) ? 16 : (pos + 8 <= nActive) ? 8 : (pos + 4 <= nActive) ? 4 : (int)(nActive - pos);
       std::fill_n(strip.data(), (size_t)cnt * nc, 0.0);
       if (denseSpans) {
         for (int k = 0; k < cnt; ++k) {
