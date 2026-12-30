@@ -108,26 +108,81 @@ struct RawConformerSet { const char* residue; std::vector<std::vector<RawAtom>> 
 #include "dialect.h"
 
 // shared/af3/featurise/reference-conformers.js conformerFor / aatypeFor
+namespace tables_detail {
+struct ProteinLut {
+  std::array<const ConformerEntry*, 256> entry{};
+  std::array<int, 256> aatype{};
+  ProteinLut() {
+    const auto& table = proteinConformers();
+    const ConformerEntry* fallback = nullptr;
+    for (const auto& e : table) {
+      if (e.code == 'X') { fallback = &e; break; }
+    }
+    if (!fallback) throw std::logic_error("no X conformer");
+    entry.fill(fallback);
+    aatype.fill(fallback->aatype);
+    for (const auto& e : table) {
+      const unsigned char u = static_cast<unsigned char>(e.code);
+      if (entry[u] == fallback) {
+        entry[u] = &e;
+        aatype[u] = e.aatype;
+      }
+    }
+  }
+};
+inline const ProteinLut& proteinLut() {
+  static const ProteinLut lut;
+  return lut;
+}
+struct NucleicLut {
+  std::array<std::array<const ConformerEntry*, 256>, 2> entry{};
+  std::array<std::array<int, 256>, 2> aatype{};
+  NucleicLut() {
+    auto fill = [&](int slot, const std::vector<ConformerEntry>& table) {
+      entry[slot].fill(nullptr);
+      aatype[slot].fill(-1);
+      for (const auto& e : table) {
+        const unsigned char u = static_cast<unsigned char>(e.code);
+        if (!entry[slot][u]) {
+          entry[slot][u] = &e;
+          aatype[slot][u] = e.aatype;
+        }
+      }
+    };
+    fill(0, dnaConformers());
+    fill(1, rnaConformers());
+  }
+};
+inline const NucleicLut& nucleicLut() {
+  static const NucleicLut lut;
+  return lut;
+}
+inline int nucleicKindIndex(const std::string& kind) noexcept {
+  if (kind.size() != 3) return -1;
+  const char* k = kind.data();
+  if (k[1] != 'n' || k[2] != 'a') return -1;
+  return (k[0] == 'd') ? 0 : (k[0] == 'r') ? 1 : -1;
+}
+}  // namespace tables_detail
+
 inline const ConformerEntry& proteinEntry(char code) {
-  for (auto& e : proteinConformers()) if (e.code == code) return e;
-  for (auto& e : proteinConformers()) if (e.code == 'X') return e;
-  throw std::logic_error("no X conformer");
+  return *tables_detail::proteinLut().entry[static_cast<unsigned char>(code)];
 }
 inline const std::vector<ConformerAtom>& conformerFor(char code, bool cTerminal) {
   const auto& e = proteinEntry(code);
   return cTerminal ? e.terminal : e.internal;
 }
-inline int aatypeFor(char code) { return proteinEntry(code).aatype; }
+inline int aatypeFor(char code) {
+  return tables_detail::proteinLut().aatype[static_cast<unsigned char>(code)];
+}
 // reference-conformers-nucleic.js: nullptr / -1 for anything that is not a nucleotide of that kind
 inline const ConformerEntry* nucleicEntry(const std::string& kind, char code) {
-  const std::vector<ConformerEntry>* t = kind == "dna" ? &dnaConformers() : kind == "rna" ? &rnaConformers() : nullptr;
-  if (!t) return nullptr;
-  for (auto& e : *t) if (e.code == code) return &e;
-  return nullptr;
+  const int which = tables_detail::nucleicKindIndex(kind);
+  return which >= 0 ? tables_detail::nucleicLut().entry[which][static_cast<unsigned char>(code)] : nullptr;
 }
 inline int nucleicAatypeFor(const std::string& kind, char code) {
-  const auto* e = nucleicEntry(kind, code);
-  return e ? e->aatype : -1;
+  const int which = tables_detail::nucleicKindIndex(kind);
+  return which >= 0 ? tables_detail::nucleicLut().aatype[which][static_cast<unsigned char>(code)] : -1;
 }
 
 
