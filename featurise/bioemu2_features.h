@@ -175,7 +175,15 @@ inline Template ccdTemplate(const std::string& text, const std::string& code, bo
     const std::string& ts = colAt(row, cSym);
     t.element.push_back(atomicNumber(ts.empty() ? "X" : ts));
     const std::string& q = colAt(row, cCharge);
-    t.charge.push_back(q.empty() || q == "?" || q == "." ? 0.0 : std::strtod(q.c_str(), nullptr));
+    if (q.empty() || q == "?" || q == ".") {
+      t.charge.push_back(0.0);
+    } else {
+      if (!finiteNumber(q)) throw std::runtime_error(code + ": atom " + name + " has invalid charge " + q);
+      const double chg = std::strtod(q.c_str(), nullptr);
+      if (!std::isfinite(chg) || std::fabs(chg) > (double)FLT_MAX)
+        throw std::runtime_error(code + ": atom " + name + " has out-of-range charge " + q);
+      t.charge.push_back(chg);
+    }
     std::array<double, 3> p{};
     // One retained heavy atom has no internal geometry: centering gives zero
     // even when its authored CCD omits both ideal and model coordinates.
