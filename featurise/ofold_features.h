@@ -481,6 +481,21 @@ inline Input inputFromJob(const std::string& text) {
         throw std::runtime_error("OFold: bondedAtomTypes entries must be \"covale\" or \"metalc\"");
     }
   }
+  // (bondedAtomOrders, the sibling of bondedAtomTypes above: not read at all here, so a list of the wrong length or
+  //  holding a word that is no bond order featurised without a murmur. An order changes no feature of this port - it is
+  //  publication metadata, as job.h's validateTypedBonds says - but a job that states one wrongly is a job to refuse,
+  //  which job.h and bioemu2_features.h both do, in these words)
+  if (const Json* orders = job->get("bondedAtomOrders"); !Json::absent(orders)) {
+    if (!orders->isArray() || orders->a.size() != pairCount)
+      throw std::runtime_error("OFold: bondedAtomOrders must match bondedAtomPairs");
+    for (const auto& v : orders->a) {
+      if (!v.isString()) throw std::runtime_error("OFold: bondedAtomOrders: a value that is not a string");
+      std::string folded = v.s;
+      for (auto& c : folded) c = (char)std::tolower((unsigned char)c);
+      if (!bondOrders().count(folded))
+        throw std::runtime_error("OFold: bondedAtomOrders: \"" + v.s + "\" is not one of sing, doub, trip, quad, arom, delo, pi, poly, ? or .");
+    }
+  }
   if (!Json::absent(pairs)) {
     for (size_t i = 0; i < pairs->a.size(); ++i) {
       const Json& pair = pairs->a[i];
