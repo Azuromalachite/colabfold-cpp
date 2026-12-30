@@ -183,6 +183,7 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
   for (size_t i = 0; i < nLeaves; ++i) {
     const auto& L = leaves[i];
     (leafShape[i] ? presence[L.section].first : presence[L.section].second)++;
+    if (!leafShape[i]) continue;
     if (L.section == "structureModule") {
       const size_t ipaPos = L.path.rfind(kIpa);
       if (ipaPos != std::string_view::npos) ipa[L.path.substr(ipaPos + kIpa.size())] = L.tensor;

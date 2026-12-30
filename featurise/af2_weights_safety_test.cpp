@@ -45,5 +45,18 @@ int main() {
             ("rank-3 slice offset must be 256 (row-0 stride), got: " + lines[0]).c_str());
   }
   std::printf("PASS af2_weights rank-3 slice offset\n");
+
+  // 2. Wholly absent structureModule section must be skipped cleanly without throwing in IPA bias synthesis.
+  {
+    lf::weights::Shapes shapes;
+    shapes.shape["emb_w"] = {21, 64};
+    const std::vector<lf::weights::Af2Leaf> leaves = {
+        {"embedding", "left_single/weights", "emb_w"},
+        {"structureModule", "fold_iteration/invariant_point_attention/q_scalar_projection/weights", "missing_q_w"},
+    };
+    const auto lines = lf::weights::af2LeafLines(leaves, shapes, true);
+    require(!lines.empty(), "absent structureModule must succeed cleanly");
+  }
+  std::printf("PASS af2_weights absent structureModule section\n");
   return 0;
 }
