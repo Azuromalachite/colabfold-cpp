@@ -766,6 +766,14 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   bioemu2::Job job = bioemu2::jobFromAf3Json(json, !args.option("a3m").empty(), !args.option("paired-a3m").empty());
   // (--propagate-from implies equilibrium mode)
   const bool propagating = !args.option("propagate-from").empty();
+  // (--lag-ns and --propagation-steps are read for a --propagate-from frame alone: without one the lag was never even
+  //  parsed - --lag-ns=banana passed - and --propagation-steps=5 wrote meta/propagation_steps 0, a structure-mode input,
+  //  and exited 0. A frame named and left empty, --propagate-from=, dropped the propagation the same way)
+  if (args.given("propagate-from") && !propagating)
+    throw std::runtime_error("--propagate-from=: a value left empty (give --propagate-from=<pdb|cif>, or leave the flag out)");
+  if (!propagating)
+    for (const char* n : {"lag-ns", "propagation-steps"})
+      if (args.given(n)) throw std::runtime_error(std::string("--") + n + " describes a --propagate-from frame, and there is none");
   std::string mode = args.option("mode", propagating ? "equilibrium" : "structure");
   if (propagating && mode != "equilibrium") throw std::runtime_error("--propagate-from samples in equilibrium mode, not --mode=" + mode);
   if (mode != "structure" && mode != "equilibrium") throw std::runtime_error("--mode=" + mode + ": structure or equilibrium");
@@ -949,7 +957,13 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
   std::string stereoPath;
   for (auto& a : args.list) {
     if (a == "--steering") steering = true;
-    else if (a.rfind("--steering=", 0) == 0) { steering = true; stereoPath = a.substr(11); }
+    else if (a.rfind("--steering=", 0) == 0) {
+      // (--steering= is a table the caller meant to name and did not: an empty path read as the bare flag, so the run
+      //  fetched BioEmu2's own stereo_chemistry.yaml, steered with it and exited 0)
+      steering = true; stereoPath = a.substr(11);
+      if (stereoPath.empty())
+        throw std::runtime_error("--steering=: a value left empty (--steering=<stereo_chemistry.yaml>, or --steering on its own for BioEmu2's table)");
+    }
   }
   bioemu2::SteeringTables steerTables;
   if (steering) {

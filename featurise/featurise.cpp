@@ -34,9 +34,37 @@
 #include "folding_output.h"
 #include "dump_tables.h"
 
+// prepare-input and finalize-output read their flags by name, and nothing held the rest: a misspelled --sede=9, a bare
+// --seed and `--seed 9` each prepared the job at its own seed and exited 0, as the four featuriser programs did before
+// refuseUnknownFlags (standalone.h). The same rule here: a name the tool does not read is refused, and one it reads is
+// held to the form it is read in - args.given and args.option read --name=value, flagOnly and args.has the bare switch.
+static void refuseUnknownInputFlags(const std::vector<std::string>& list, bool publish) {
+  static const std::set<std::string> prepareValued = {"input", "out", "family", "prepared", "name", "seed", "seeds",
+                                                      "max-template-date", "ccd"},
+                                     prepareSwitches = {"sandbox-paths", "annotated-topology"},
+                                     publishValued = {"input", "out", "family", "physicality"}, publishSwitches = {"all"};
+  const std::string tool = publish ? "finalize-output" : "prepare-input";
+  std::map<std::string, std::string> seen;
+  for (const auto& a : list) {
+    if (a.compare(0, 2, "--") != 0)
+      throw std::runtime_error("unexpected argument " + a + ": " + tool + " takes --input=<path> and --out=<path>, and a flag's value as --name=value");
+    const std::string n = lf::standalone::flagName(a);
+    if (lf::standalone::processFlags().count(n)) continue;
+    const bool isSwitch = (publish ? publishSwitches : prepareSwitches).count(n) != 0;
+    if (!isSwitch && !(publish ? publishValued : prepareValued).count(n))
+      throw std::runtime_error("unknown flag --" + n + ": " + tool + " does not take this flag");
+    const bool bare = a == "--" + n;
+    if (isSwitch != bare)
+      throw std::runtime_error("--" + n + (bare ? " takes a value: --" + n + "=<...>" : " takes no value (use --" + n + " on its own)"));
+    if (seen.emplace(n, a).first->second != a)
+      throw std::runtime_error("--" + n + " is given twice, and only the first would be read");
+  }
+}
+
 static int inputMain(int argc, char** argv, bool publish) {
   try {
     std::vector<std::string> list(argv + 1, argv + argc);
+    refuseUnknownInputFlags(list, publish);
     for (auto& a : list) {
       if (a == "--family") throw std::runtime_error("--family takes a value: --family=<...>");
       if (a.rfind("--family=", 0) == 0) a = "--family=" + lf::input::knownFamily(a.substr(9));
@@ -52,6 +80,9 @@ static int inputMain(int argc, char** argv, bool publish) {
         lf::input::finalize(source, out, args.option("family", "alphafold3"), args.option("physicality", "high_quality"));
     } else {
       const auto preparedOut = args.option("prepared", (lf::input::fs::path(out) / "prepared_input.cif").string());
+      // (--prepared= is option()'s empty value, not its fallback, and prepareToDir takes an empty path for "write none":
+      //  the public prepared_input.cif was neither written where asked nor at its default, with exit 0)
+      if (preparedOut.empty()) throw std::runtime_error("--prepared=: a value left empty (give --prepared=<path>, or leave the flag out)");
       lf::input::prepareToDir(source, out, args, preparedOut);
     }
     return 0;
