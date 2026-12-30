@@ -34,6 +34,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1238,9 +1239,17 @@ struct PairPlan {
   }
 };
 
+// Both the layout and padding are fixed for the whole tensor, including streamed chunks.
+inline bool useDensePairRows(const Batch& b, const PairPlan& p) {
+  return p.allUnique && p.offBondMask >= 0 && p.offIsAromatic >= 0 && p.offCanonical >= 0 &&
+         p.offBondOrder >= 0 && p.offIdxGrp >= 0 && p.offMolIdx >= 0 && p.offMolEnt >= 0 &&
+         p.offPathLen >= 0 && p.offNaSs >= 0 &&
+         std::find(b.paddingMask.begin(), b.paddingMask.end(), 0) == b.paddingMask.end();
+}
+
 inline void fillPairRow(const Batch& b, const PairPlan& plan, int i, bool skipDists,
                         const float* caX, const float* caY, const float* caZ,
-                        int* rowBins, float* rowOut) {
+                        int* rowBins, float* rowOut, bool denseRows = false) {
   const int n = b.n;
   const int dim = plan.dim;
   if (!b.paddingMask[i] || n <= 0 || dim <= 0) return;
@@ -1275,13 +1284,8 @@ inline void fillPairRow(const Batch& b, const PairPlan& plan, int i, bool skipDi
     const int offMolEnt = plan.offMolEnt;
     const int offPathLen = plan.offPathLen;
     const int offNaSs = plan.offNaSs;
-    bool allLive = true;
-    for (int j = 0; j < n; ++j) if (!pad[j]) { allLive = false; break; }
-    // Fast path for the standard full-feature layout on zero-initialized rowOut:
-    // hoists all 11 per-pair presence/padding checks and skips redundant +0.0f stores.
-    if (allLive && offBondMask >= 0 && offIsAromatic >= 0 && offCanonical >= 0 &&
-        offBondOrder >= 0 && offIdxGrp >= 0 && offMolIdx >= 0 && offMolEnt >= 0 &&
-        offPathLen >= 0 && offNaSs >= 0) {
+    // rowOut is zeroed before use in both writers.
+    if (denseRows) {
       float* d = rowOut;
       if (offDist >= 0) {
         for (int j = 0; j < n; ++j, d += dim) {
@@ -1373,6 +1377,7 @@ inline vector<float> pairFeatures(const Batch& b, const Config& cfg, const vecto
   dimOut = plan.dim;
   vector<float> data((size_t)n * (size_t)n * (size_t)plan.dim, 0.f);
   if (n <= 0 || plan.dim <= 0) return data;
+  const bool denseRows = useDensePairRows(b, plan);
   vector<float> caX, caY, caZ;
   vector<int> rowBins;
   if (!skipDists && plan.hasDist) {
@@ -1389,7 +1394,7 @@ inline vector<float> pairFeatures(const Batch& b, const Config& cfg, const vecto
   const size_t rowStride = (size_t)n * (size_t)plan.dim;
   for (int i = 0; i < n; ++i) {
     fillPairRow(b, plan, i, skipDists, caX.data(), caY.data(), caZ.data(), rowBins.data(),
-                data.data() + (size_t)i * rowStride);
+                data.data() + (size_t)i * rowStride, denseRows);
   }
   return data;
 }
@@ -1744,7 +1749,6 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
   }
 
   const vector<int> slots = atoms::buildAtom37Slots(a);
-  const bool hasIdxAnn = idxIt != a.ann.ints.end();
   for (size_t i = 0; i < nAtoms; ++i) {
     const int s = slots[i];
     if (s < 0) continue;
@@ -1765,7 +1769,7 @@ inline Batch buildStructureBatch(atoms::AtomArray& a, const atoms::Centroid& cen
     b.charge[ts] = a.site.charge[i];
     if (cCrd) for (int k = 0; k < 3; ++k) b.condCoord[ts * 3 + k] = (float)(*cCrd)[i * 3 + k];
     if (cInt) for (int k = 0; k < 3; ++k) b.condInternalCoord[ts * 3 + k] = (float)(*cInt)[i * 3 + k];
-    b.conditionIndex[ts] = hasIdxAnn ? (idxIt->second[i] ? 1 : 0) : 1;
+    b.conditionIndex[ts] = idxCol ? ((*idxCol)[i] ? 1 : 0) : 1;
     b.coordGroup[ts] = cCrdGrp ? (*cCrdGrp)[i] : -1;
     b.hotspot[ts] = cHot && (*cHot)[i] ? 1 : 0;
     b.rasaBinned[ts] = cRas ? (*cRas)[i] : 0;
@@ -1981,6 +1985,7 @@ inline void writePairFeatures(Dir& outDir, const string& name, const Batch& b,
   const uint64_t total = (uint64_t)n * (uint64_t)rowStride;
   outDir.beginTensor(name, total);
   if (total == 0) { outDir.endTensor(); return; }
+  const bool denseRows = useDensePairRows(b, plan);
   vector<float> caX, caY, caZ;
   vector<int> rowBins;
   if (!skipDists && plan.hasDist) {
@@ -2004,7 +2009,7 @@ inline void writePairFeatures(Dir& outDir, const string& name, const Batch& b,
       float* rowDst = chunk.data() + (size_t)dr * rowStride;
       if (r0 > 0) memset(rowDst, 0, rowStride * sizeof(float));
       fillPairRow(b, plan, r0 + dr, skipDists, caX.data(), caY.data(), caZ.data(), rowBins.data(),
-                  rowDst);
+                  rowDst, denseRows);
     }
     outDir.writeChunk(chunk.data(), chunkFloats);
   }
