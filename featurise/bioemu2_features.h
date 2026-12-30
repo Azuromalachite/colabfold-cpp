@@ -119,7 +119,7 @@ inline bool finiteNumber(const std::string& v) {      // Number.isFinite(Number(
   if (v.empty() || v == "?" || v == ".") return false;
   char* end = nullptr;
   double d = std::strtod(v.c_str(), &end);
-  return end && *end == '\0' && std::isfinite(d);
+  return end != v.c_str() && end == v.c_str() + v.size() && std::isfinite(d);
 }
 
 inline Template ccdTemplate(const std::string& text, const std::string& code, bool removeLeaving = false) {

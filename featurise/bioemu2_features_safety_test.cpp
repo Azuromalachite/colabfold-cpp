@@ -69,6 +69,10 @@ int main() {
       expectThrows([&] { (void)ccdTemplate(makeCcdWithCharge(bad), "CHG"); },
                    "ccdTemplate must reject invalid/non-finite/overflow charge");
     }
+    for (const std::string& badNul : {std::string("\0NaN", 4), std::string("1\0bad", 5)}) {
+      expectThrows([&] { (void)ccdTemplate(makeCcdWithCharge(badNul), "CHG"); },
+                   "ccdTemplate must reject embedded-NUL charge");
+    }
   }
   std::printf("PASS ccdTemplate charge validation\n");
   return 0;
