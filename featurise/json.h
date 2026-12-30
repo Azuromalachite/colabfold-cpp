@@ -618,6 +618,7 @@ class JsonReader {
   double parseNumberValue() {
     const char* d = t.data();
     const size_t n = t.size();
+    if (i >= n) fail("Unexpected end of JSON while reading number");
     const size_t start = i;
     bool neg = false;
     if (d[i] == '-') { neg = true; ++i; }
