@@ -1442,7 +1442,13 @@ inline std::vector<RefoldAtom> readAf2Pdb(const std::string& path, const std::ve
     const double x = parseDoubleField(line.substr(30, 8), "x");
     const double y = parseDoubleField(line.substr(38, 8), "y");
     const double z = parseDoubleField(line.substr(46, 8), "z");
-    const double bfac = line.size() >= 66 ? parseDoubleField(line.substr(60, 6), "bfac") : 0.0;
+    double bfac = 0.0;
+    if (line.size() >= 66) {
+      bfac = parseDoubleField(line.substr(60, 6), "bfac");
+    } else if (line.size() > 60) {
+      const std::string partialBfac = trim(line.substr(60));
+      if (!partialBfac.empty()) bfac = parseDoubleField(partialBfac, "bfac");
+    }
     atoms.push_back({order[k], trim(line.substr(17, 3)), trim(line.substr(12, 4)), resId, x, y, z, bfac});
   }
   if (f.bad()) refuse("cannot read " + path);

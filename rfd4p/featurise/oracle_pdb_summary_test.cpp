@@ -165,6 +165,44 @@ int main() {
                 "af2Summary normal write path failed");
   }
 
+  // 5. Partial/unpadded B-factor columns (61-65 chars) vs missing B-factor (<=60 chars or trailing spaces).
+  {
+    const std::string p = "/tmp/oracle_pdb_partial_bfac_" + pid + ".pdb";
+    // 5a. Valid unpadded 64-char B-factor ("90.5") must be parsed, not silently zeroed.
+    {
+      std::ofstream f(p);
+      f << makeAtomLine('A', "   1", "   1.000", "   2.000", "   3.000", "90.5") << "\n";
+    }
+    const auto atoms = rfd4p::oracle::readAf2Pdb(p, {"A"});
+    std::remove(p.c_str());
+    ok &= check(atoms.size() == 1 && std::fabs(atoms[0].b - 90.5) < 1e-9,
+                "valid 64-char unpadded B-factor was not parsed");
+
+    // 5b. Partial non-finite / malformed B-factors on 61-65 char lines must throw.
+    for (const char* badPartial : {"  nan", "  inf", " -inf", " 12x"}) {
+      {
+        std::ofstream f(p);
+        f << makeAtomLine('A', "   1", "   1.000", "   2.000", "   3.000", badPartial) << "\n";
+      }
+      const bool threw = throwsRuntime([&] { (void)rfd4p::oracle::readAf2Pdb(p, {"A"}); });
+      std::remove(p.c_str());
+      ok &= check(threw, "partial non-finite/malformed B-factor was silently accepted");
+    }
+
+    // 5c. 60-char record (occupancy only, no B-factor) and 63-char record (trailing spaces in cols 61-63)
+    // must preserve the existing 0.0 convention for missing trailing columns.
+    for (const char* emptyTail : {"", "   "}) {
+      {
+        std::ofstream f(p);
+        f << makeAtomLine('A', "   1", "   1.000", "   2.000", "   3.000", emptyTail) << "\n";
+      }
+      const auto a0 = rfd4p::oracle::readAf2Pdb(p, {"A"});
+      std::remove(p.c_str());
+      ok &= check(a0.size() == 1 && std::fabs(a0[0].b) < 1e-9,
+                  "missing/blank partial B-factor did not preserve 0.0 convention");
+    }
+  }
+
   if (!ok) return 1;
   std::printf("PASS oracle_pdb_summary_test\n");
   return 0;
