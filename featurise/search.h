@@ -154,21 +154,123 @@ inline std::string gunzip(const std::string& bytes) {
   return out;
 }
 
+namespace search_detail {
+
+inline bool isAllZero512(const char* p) noexcept {
+  for (size_t k = 0; k < 512; k += 8) {
+    uint64_t w = 0;
+    std::memcpy(&w, p + k, 8);
+    if (w != 0) return false;
+  }
+  return true;
+}
+
+inline std::string_view trimWsView(std::string_view sv) noexcept {
+  size_t a = 0, b = sv.size();
+  while (a < b && std::isspace((unsigned char)sv[a])) ++a;
+  while (b > a && std::isspace((unsigned char)sv[b - 1])) --b;
+  return sv.substr(a, b - a);
+}
+
+inline bool isJsWs(unsigned char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+// Exact bit-for-bit equivalent of jsNumberOf(std::string(sv)) without heap allocation on common tokens.
+inline double jsNumberView(std::string_view sv) {
+  size_t a = 0, b = sv.size();
+  while (a < b && isJsWs((unsigned char)sv[a])) ++a;
+  while (b > a && isJsWs((unsigned char)sv[b - 1])) --b;
+  const std::string_view t = sv.substr(a, b - a);
+  if (t.empty()) return 0.0;
+  // Fast exact integer path (<= 15 decimal digits fit losslessly in IEEE-754 double).
+  if (t.size() <= 15) {
+    uint64_t v = 0;
+    size_t i = 0;
+    while (i < t.size() && (unsigned)(t[i] - '0') < 10u) {
+      v = v * 10u + (uint64_t)(t[i] - '0');
+      ++i;
+    }
+    if (i == t.size()) return (double)v;
+  }
+  if (t.size() >= 64 || (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')))
+    return jsNumberOf(std::string(t));
+  size_t i = 0;
+  if (t[i] == '+' || t[i] == '-') ++i;
+  if (i < t.size() && t.substr(i) == "Infinity") return t[0] == '-' ? -INFINITY : INFINITY;
+  const size_t d = i;
+  while (i < t.size() && (unsigned)(t[i] - '0') < 10u) ++i;
+  bool any = i > d;
+  if (i < t.size() && t[i] == '.') {
+    ++i;
+    const size_t f = i;
+    while (i < t.size() && (unsigned)(t[i] - '0') < 10u) ++i;
+    any = any || i > f;
+  }
+  if (!any) return NAN;
+  if (i < t.size() && (t[i] == 'e' || t[i] == 'E')) {
+    ++i;
+    if (i < t.size() && (t[i] == '+' || t[i] == '-')) ++i;
+    const size_t e = i;
+    while (i < t.size() && (unsigned)(t[i] - '0') < 10u) ++i;
+    if (i == e) return NAN;
+  }
+  if (i != t.size()) return NAN;
+  char buf[64];
+  std::memcpy(buf, t.data(), t.size());
+  buf[t.size()] = '\0';
+  return std::strtod(buf, nullptr);
+}
+
+inline bool isAsciiAlnum(unsigned char c) noexcept {
+  return (unsigned)(c - '0') < 10u || (unsigned)(c - 'A') < 26u || (unsigned)(c - 'a') < 26u;
+}
+
+inline bool isTemplateShape(std::string_view sv) noexcept {
+  if (sv.size() < 6 || sv[4] != '_') return false;
+  for (size_t i = 0; i < 4; ++i) if (!isAsciiAlnum((unsigned char)sv[i])) return false;
+  for (size_t i = 5; i < sv.size(); ++i) if (!isAsciiAlnum((unsigned char)sv[i])) return false;
+  return true;
+}
+
+inline bool isValidAaChar(unsigned char c) noexcept {
+  switch (c) {
+    case 'A': case 'R': case 'N': case 'D': case 'C': case 'Q': case 'E': case 'G':
+    case 'H': case 'I': case 'L': case 'K': case 'M': case 'F': case 'P': case 'S':
+    case 'T': case 'W': case 'Y': case 'V': case 'X':
+      return true;
+    default:
+      return false;
+  }
+}
+
+}  // namespace search_detail
+
 // readTarFiles: a ustar archive's regular files, by path ("./" stripped), in archive order
 inline std::vector<std::pair<std::string, std::string>> readTarFiles(const std::string& bytes) {
   std::vector<std::pair<std::string, std::string>> files;
-  auto field = [&](size_t start, size_t length) {
-    size_t end = start;
-    while (end < start + length && bytes[end] != 0) ++end;
-    return bytes.substr(start, end - start);
+  const char* base = bytes.data();
+  const size_t total = bytes.size();
+  auto fieldView = [&](size_t start, size_t length) noexcept -> std::string_view {
+    const void* nul = std::memchr(base + start, '\0', length);
+    const size_t n = nul ? (size_t)(static_cast<const char*>(nul) - (base + start)) : length;
+    return {base + start, n};
   };
-  for (size_t offset = 0; offset + 512 <= bytes.size();) {
-    bool zero = true;
-    for (size_t k = 0; k < 512; ++k) if (bytes[offset + k] != 0) { zero = false; break; }
-    if (zero) break;
-    std::string name = field(offset, 100), prefix = field(offset + 345, 155);
-    std::string path = prefix.empty() ? name : prefix + "/" + name;
-    std::string size8 = trimWs(field(offset + 124, 12));
+  char pathBuf[257];
+  for (size_t offset = 0; offset + 512 <= total;) {
+    if (search_detail::isAllZero512(base + offset)) break;
+    const std::string_view name = fieldView(offset, 100);
+    const std::string_view prefix = fieldView(offset + 345, 155);
+    std::string_view path;
+    if (prefix.empty()) {
+      path = name;
+    } else {
+      std::memcpy(pathBuf, prefix.data(), prefix.size());
+      pathBuf[prefix.size()] = '/';
+      std::memcpy(pathBuf + prefix.size() + 1, name.data(), name.size());
+      path = {pathBuf, prefix.size() + 1 + name.size()};
+    }
+    const std::string_view size8 = search_detail::trimWsView(fieldView(offset + 124, 12));
     uint64_t size = 0;
     for (char c : size8) {
       if (c < '0' || c > '7') throw std::runtime_error("MMseqs2 result contains an invalid tar entry size");
@@ -177,20 +279,25 @@ inline std::vector<std::pair<std::string, std::string>> readTarFiles(const std::
       size = size * 8 + (uint64_t)(c - '0');
     }
     const size_t dataStart = offset + 512;
-    if (path.empty() || size > bytes.size() - dataStart)
+    if (path.empty() || size > total - dataStart)
       throw std::runtime_error("MMseqs2 result contains a truncated tar entry");
     const size_t entrySize = (size_t)size;
     const size_t dataEnd = dataStart + entrySize;
-    unsigned char type = (unsigned char)bytes[offset + 156];
+    const unsigned char type = (unsigned char)base[offset + 156];
     if (type == 0 || type == '0') {
-      std::string clean = path.compare(0, 2, "./") == 0 ? path.substr(2) : path;
+      const std::string_view clean = (path.size() >= 2 && path[0] == '.' && path[1] == '/') ? path.substr(2) : path;
       bool replaced = false;
-      for (auto& f : files) if (f.first == clean) { f.second = bytes.substr(dataStart, entrySize); replaced = true; }
-      if (!replaced) files.push_back({clean, bytes.substr(dataStart, entrySize)});
+      for (auto& f : files) {
+        if (f.first == clean) {
+          f.second.assign(base + dataStart, entrySize);
+          replaced = true;
+        }
+      }
+      if (!replaced) files.emplace_back(std::string(clean), std::string(base + dataStart, entrySize));
     }
     const size_t rem = entrySize % 512;
     const size_t pad = rem ? 512 - rem : 0;
-    if (pad > bytes.size() - dataEnd) break;
+    if (pad > total - dataEnd) break;
     offset = dataEnd + pad;
   }
   return files;
@@ -205,24 +312,47 @@ inline const std::string* findFile(const std::vector<std::pair<std::string, std:
 
 // queryBlock: the \0-separated block whose first line is >id
 inline std::string queryBlock(const std::string& contents, int queryId) {
-  const std::string head = ">" + std::to_string(queryId);
-  for (size_t start = 0; start < contents.size();) {
-    size_t end = contents.find('\0', start);
-    if (end == std::string::npos) end = contents.size();
+  char headBuf[24];
+  const int headLen = std::snprintf(headBuf, sizeof(headBuf), ">%d", queryId);
+  const std::string_view head(headBuf, (size_t)headLen);
+  const char* data = contents.data();
+  const size_t total = contents.size();
+  for (size_t start = 0; start < total;) {
+    const void* z = std::memchr(data + start, '\0', total - start);
+    size_t end = z ? (size_t)(static_cast<const char*>(z) - data) : total;
     size_t first = start;
-    while (first < end && std::isspace((unsigned char)contents[first])) ++first;
+    while (first < end && std::isspace((unsigned char)data[first])) ++first;
     // Match as if all CRs had been removed, without copying unrelated blocks.
     size_t pos = first, k = 0;
     while (pos < end) {
-      if (contents[pos] == '\r') { ++pos; continue; }
-      if (k == head.size() || contents[pos] != head[k]) break;
+      const char ch = data[pos];
+      if (ch == '\r') { ++pos; continue; }
+      if (k == head.size() || ch != head[k]) break;
       ++k; ++pos;
     }
-    if (k == head.size() && (pos == end || std::isspace((unsigned char)contents[pos]))) {
-      while (end > first && std::isspace((unsigned char)contents[end - 1])) --end;
-      std::string block = contents.substr(first, end - first);
-      if (auto cr = block.find('\r'); cr != std::string::npos)
-        block.erase(std::remove(block.begin() + cr, block.end(), '\r'), block.end());
+    if (k == head.size() && (pos == end || std::isspace((unsigned char)data[pos]))) {
+      while (end > first && std::isspace((unsigned char)data[end - 1])) --end;
+      const char* blk = data + first;
+      const size_t blkLen = end - first;
+      const void* firstCr = std::memchr(blk, '\r', blkLen);
+      if (!firstCr) return std::string(blk, blkLen);
+      // Single-pass CR-skipping copy (avoids copying the whole block then memmoving in place).
+      const size_t prefix = (size_t)(static_cast<const char*>(firstCr) - blk);
+      std::string block;
+      block.reserve(blkLen);
+      block.append(blk, prefix);
+      const char* p = blk + prefix + 1;
+      const char* e = blk + blkLen;
+      while (p < e) {
+        const void* nxt = std::memchr(p, '\r', (size_t)(e - p));
+        if (!nxt) {
+          block.append(p, (size_t)(e - p));
+          break;
+        }
+        const char* cr = static_cast<const char*>(nxt);
+        block.append(p, (size_t)(cr - p));
+        p = cr + 1;
+      }
       return block;
     }
     start = end + 1;
@@ -236,35 +366,79 @@ using Hits = std::map<int, std::vector<Hit>>;
 inline Hits extractTemplateHits(const std::vector<std::pair<std::string, std::string>>& files) {
   Hits hits;
   const std::string* m8 = findFile(files, "pdb70.m8");
-  if (!m8) return hits;
-  for (auto& raw : splitLines(*m8)) {
-    std::vector<std::string> parts;
-    std::string line = trimWs(raw), cur;
-    for (char c : line) { if (std::isspace((unsigned char)c)) { if (!cur.empty()) parts.push_back(cur), cur.clear(); } else cur += c; }
-    if (!cur.empty()) parts.push_back(cur);
-    if (parts.size() < 12) continue;
-    double chainIndex = jsNumberOf(parts[0]) - 101;
-    if (!(std::isfinite(chainIndex) && std::floor(chainIndex) == chainIndex) || chainIndex < 0 || chainIndex > (double)INT_MAX) continue;
-    std::string target = parts[1];
-    size_t us = target.find('_');
-    Hit h;
-    std::string id = target.substr(0, us);
-    for (auto& c : id) c = (char)std::tolower((unsigned char)c);
-    h.id = id;
-    h.chain = us == std::string::npos ? "A" : target.substr(us + 1, target.find('_', us + 1) - us - 1);
-    h.target = target;
-    h.identity = jsNumberOf(parts[2]); h.evalue = jsNumberOf(parts[10]); h.bits = jsNumberOf(parts[11]);
-    h.queryStart = jsNumberOf(parts[6]); h.templateStart = jsNumberOf(parts[8]);
-    h.cigar = parts.size() > 12 ? parts[12] : "";
-    hits[(int)chainIndex].push_back(h);
+  if (!m8 || m8->empty()) return hits;
+  const char* data = m8->data();
+  const size_t total = m8->size();
+  int lastChain = -1;
+  std::vector<Hit>* lastVec = nullptr;
+  for (size_t start = 0; start <= total;) {
+    const void* nl = start < total ? std::memchr(data + start, '\n', total - start) : nullptr;
+    size_t end = nl ? (size_t)(static_cast<const char*>(nl) - data) : total;
+    size_t lineEnd = end;
+    if (lineEnd > start && data[lineEnd - 1] == '\r') --lineEnd;
+    const std::string_view line = search_detail::trimWsView({data + start, lineEnd - start});
+    if (!line.empty()) {
+      std::string_view tok[13];
+      size_t nTok = 0;
+      size_t pos = 0;
+      const size_t lLen = line.size();
+      while (pos < lLen && nTok < 13) {
+        while (pos < lLen && std::isspace((unsigned char)line[pos])) ++pos;
+        if (pos >= lLen) break;
+        const size_t ts = pos;
+        while (pos < lLen && !std::isspace((unsigned char)line[pos])) ++pos;
+        tok[nTok++] = line.substr(ts, pos - ts);
+      }
+      if (nTok >= 12) {
+        const double chainIndex = search_detail::jsNumberView(tok[0]) - 101.0;
+        if (std::isfinite(chainIndex) && std::floor(chainIndex) == chainIndex &&
+            chainIndex >= 0.0 && chainIndex <= (double)INT_MAX) {
+          const int ci = (int)chainIndex;
+          const std::string_view target = tok[1];
+          const size_t us = target.find('_');
+          Hit h;
+          const std::string_view idView = us == std::string_view::npos ? target : target.substr(0, us);
+          h.id.resize(idView.size());
+          for (size_t i = 0; i < idView.size(); ++i) h.id[i] = (char)std::tolower((unsigned char)idView[i]);
+          if (us == std::string_view::npos) {
+            h.chain = "A";
+          } else {
+            const size_t us2 = target.find('_', us + 1);
+            h.chain.assign(target.substr(us + 1, us2 == std::string_view::npos ? std::string_view::npos : us2 - us - 1));
+          }
+          h.target.assign(target.data(), target.size());
+          h.identity = search_detail::jsNumberView(tok[2]);
+          h.evalue = search_detail::jsNumberView(tok[10]);
+          h.bits = search_detail::jsNumberView(tok[11]);
+          h.queryStart = search_detail::jsNumberView(tok[6]);
+          h.templateStart = search_detail::jsNumberView(tok[8]);
+          if (nTok > 12) h.cigar.assign(tok[12].data(), tok[12].size());
+          if (ci != lastChain || !lastVec) {
+            lastChain = ci;
+            lastVec = &hits[ci];
+          }
+          lastVec->push_back(std::move(h));
+        }
+      }
+    }
+    if (!nl) break;
+    start = end + 1;
   }
   return hits;
 }
 
 inline std::string normalizedSequence(const std::string& s) {
   std::string v;
-  for (char c : s) if (!std::isspace((unsigned char)c)) v += (char)std::toupper((unsigned char)c);
-  if (v.empty() || v.find_first_not_of("ARNDCQEGHILKMFPSTWYVX") != std::string::npos)
+  v.reserve(s.size());
+  for (char c : s) {
+    const unsigned char uc = (unsigned char)c;
+    if (std::isspace(uc)) continue;
+    const unsigned char up = (unsigned char)std::toupper(uc);
+    if (!search_detail::isValidAaChar(up))
+      throw std::runtime_error("Sequence must contain only standard amino-acid letters or X");
+    v.push_back((char)up);
+  }
+  if (v.empty())
     throw std::runtime_error("Sequence must contain only standard amino-acid letters or X");
   return v;
 }
@@ -342,8 +516,8 @@ inline std::vector<std::string> searchPaired(const std::vector<std::string>& uni
 // fetchMmseqs2Templates: the server's mmCIF for each "<pdb>_<chain>" target, by lower-case name
 inline std::map<std::string, std::string> fetchTemplates(const std::vector<std::string>& targets) {
   std::vector<std::string> wanted;
-  static const std::regex SHAPE(R"(^[A-Za-z0-9]{4}_[A-Za-z0-9]+$)");
-  for (auto& t : targets) if (std::regex_match(t, SHAPE) && std::find(wanted.begin(), wanted.end(), t) == wanted.end()) wanted.push_back(t);
+  for (auto& t : targets)
+    if (search_detail::isTemplateShape(t) && std::find(wanted.begin(), wanted.end(), t) == wanted.end()) wanted.push_back(t);
   std::map<std::string, std::string> structures;
   if (wanted.empty()) return structures;
   std::string list;
@@ -391,13 +565,13 @@ inline std::string_view stripSeq(std::string_view raw, int expectedLen, std::vec
   scratch.clear();
   scratch.reserve((size_t)expectedLen);
   for (char c : raw) {
-    if (!((c >= 'a' && c <= 'z') || c == '.')) scratch.push_back(c);
+    if ((unsigned)((unsigned char)c - 'a') >= 26u && c != '.') scratch.push_back(c);
   }
   return {scratch.data(), scratch.size()};
 }
 
 inline bool isNonGappedRaw(std::string_view raw) noexcept {
-  for (char c : raw) if (c >= 'A' && c <= 'Z') return true;
+  for (char c : raw) if ((unsigned)((unsigned char)c - 'A') < 26u) return true;
   return false;
 }
 
@@ -441,7 +615,7 @@ inline std::vector<int> dedupUnpairedRows(const detail::RawA3m& u, const detail:
     } else {
       const size_t off = pPool.size();
       for (char c : raw) {
-        if (!((c >= 'a' && c <= 'z') || c == '.')) pPool.push_back(c);
+        if ((unsigned)((unsigned char)c - 'a') >= 26u && c != '.') pPool.push_back(c);
       }
       pRefs[(size_t)r] = {off, pPool.size() - off, 1};
       sv = {pPool.data() + off, pPool.size() - off};
@@ -596,10 +770,16 @@ inline void appendMultimerRaw(std::string& out, const std::vector<detail::RawA3m
     qSeq[c].assign(sv.data(), sv.size());
   }
   std::vector<std::pair<std::string, std::vector<int>>> groups;
+  std::vector<int> groupOfChain(nChains, 0);
   for (size_t c = 0; c < nChains; ++c) {
     auto g = std::find_if(groups.begin(), groups.end(), [&](const auto& e) { return e.first == qSeq[c]; });
-    if (g == groups.end()) groups.push_back({qSeq[c], {(int)c}});
-    else g->second.push_back((int)c);
+    if (g == groups.end()) {
+      groupOfChain[c] = (int)groups.size();
+      groups.push_back({qSeq[c], {(int)c}});
+    } else {
+      groupOfChain[c] = (int)(g - groups.begin());
+      g->second.push_back((int)c);
+    }
   }
   std::vector<size_t> depths(nChains);
   for (size_t c = 0; c < nChains; ++c) depths[c] = rowIdx ? (*rowIdx)[c].size() : (size_t)al[c].depth();
@@ -613,7 +793,8 @@ inline void appendMultimerRaw(std::string& out, const std::vector<detail::RawA3m
   struct GroupMeta { std::string hdr; size_t depth; };
   std::vector<GroupMeta> metas;
   metas.reserve(groups.size());
-  for (const auto& [q, chains] : groups) {
+  for (size_t gi = 0; gi < groups.size(); ++gi) {
+    const auto& chains = groups[gi].second;
     size_t depth = 0;
     std::string label;
     for (int c : chains) {
@@ -624,7 +805,7 @@ inline void appendMultimerRaw(std::string& out, const std::vector<detail::RawA3m
     for (size_t pos = 1; pos < depth; ++pos) {
       std::string_view desc;
       for (size_t c = 0; c < nChains; ++c) {
-        if (qSeq[c] == q && pos < depths[c]) {
+        if (groupOfChain[c] == (int)gi && pos < depths[c]) {
           const int r = rowAt(c, pos);
           if (desc.empty()) desc = al[c].desc(r);
           addBytes += (c + 1 < nChains) ? al[c].rawTrimmed(r).size() : al[c].raw(r).size();
@@ -643,12 +824,11 @@ inline void appendMultimerRaw(std::string& out, const std::vector<detail::RawA3m
     out.push_back('\n');
   }
   for (size_t gi = 0; gi < groups.size(); ++gi) {
-    const auto& q = groups[gi].first;
     const auto& meta = metas[gi];
     for (size_t pos = 1; pos < meta.depth; ++pos) {
       std::string_view desc;
       for (size_t c = 0; c < nChains; ++c) {
-        if (qSeq[c] == q && pos < depths[c]) {
+        if (groupOfChain[c] == (int)gi && pos < depths[c]) {
           desc = al[c].desc(rowAt(c, pos));
           break;
         }
@@ -657,7 +837,7 @@ inline void appendMultimerRaw(std::string& out, const std::vector<detail::RawA3m
       out.append(desc);
       out.push_back('\n');
       for (size_t c = 0; c < nChains; ++c) {
-        if (qSeq[c] == q && pos < depths[c]) {
+        if (groupOfChain[c] == (int)gi && pos < depths[c]) {
           const int r = rowAt(c, pos);
           out.append((c + 1 < nChains) ? al[c].rawTrimmed(r) : al[c].raw(r));
         } else {
