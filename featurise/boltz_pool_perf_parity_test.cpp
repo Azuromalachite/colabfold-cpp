@@ -44,6 +44,14 @@ struct Hasher {
       vec(s.deletions);
     }
   }
+  void flatBoltz(const lf::FlatBoltzMsa& m) {
+    vec(m.keys);
+    vec(m.rowOff);
+    vec(m.tokens);
+    vec(m.deletions);
+    const uint8_t hd = m.hasDeletions ? 1 : 0;
+    val(hd);
+  }
   void batchMsa(const lf::Batch& b) {
     val(b.sequences);
     val(b.pairedRows);
@@ -361,6 +369,139 @@ void runBench() {
               best4C, best4A, best4Tot, best4I, (unsigned long long)h4, (unsigned long long)hi4);
 }
 
+void testFlatAndPackedParity() {
+  // 1. Unaligned lengths hitting every scalar / NEON(16) / AVX2(32) / AVX-512(64) boundary.
+  const int lens[] = {0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257};
+  for (int li = 0; li < (int)(sizeof(lens) / sizeof(lens[0])); ++li) {
+    const int L = lens[li];
+    const std::string q = makeSeq(L, 500 + (uint32_t)li);
+    const std::string p = L ? makeA3m(q, 32, 600 + (uint32_t)li) : std::string(">q\n\n>g\n---\n");
+    const std::string u = L ? makeA3m(q, 48, 700 + (uint32_t)li) : std::string(">u0\n\n>u1\n---\n");
+    const auto leg = lf::boltzChainMsa(p, u, 8192);
+    const auto flParD = lf::boltzChainMsaFlat(p, u, 8192, true, true);
+    const auto flSeqD = lf::boltzChainMsaFlat(p, u, 8192, true, false);
+    const auto flParN = lf::boltzChainMsaFlat(p, u, 8192, false, true);
+    const auto flSeqN = lf::boltzChainMsaFlat(p, u, 8192, false, false);
+    Hasher h0, h1, h2, h3;
+    h0.flatBoltz(flParD);
+    h1.flatBoltz(flSeqD);
+    assert(h0.h == h1.h);
+    h2.flatBoltz(flParN);
+    h3.flatBoltz(flSeqN);
+    assert(h2.h == h3.h);
+    assert(flParD.size() == leg.size());
+    assert(flParN.size() == leg.size());
+    assert(flParN.deletions.empty());
+    for (size_t r = 0; r < leg.size(); ++r) {
+      assert(flParD.keys[r] == leg[r].key);
+      assert(flParN.keys[r] == leg[r].key);
+      const size_t ro = flParD.rowOff[r];
+      const size_t n = flParD.rowOff[r + 1] - ro;
+      assert(n == leg[r].tokens.size());
+      assert(n == leg[r].deletions.size());
+      for (size_t k = 0; k < n; ++k) {
+        assert(flParD.tokens[ro + k] == (int8_t)leg[r].tokens[k]);
+        assert(flParN.tokens[ro + k] == (int8_t)leg[r].tokens[k]);
+        assert(flParD.deletions[ro + k] == (uint8_t)leg[r].deletions[k]);
+      }
+    }
+  }
+
+  // 2. applyBoltzMsa vs applyBoltzMsaFlat (unpacked and packed, Boltz-2 and IF2) on non-contiguous & mixed runs.
+  {
+    const std::string qA = makeSeq(95, 801), qB = makeSeq(73, 802);
+    const std::string pA = makeA3m(qA, 180, 803), pB = makeA3m(qB, 140, 804);
+    const std::string uA = makeA3m(qA, 320, 805), uB = makeA3m(qB, 290, 806);
+    std::vector<std::vector<lf::BoltzSeq>> leg = {
+        lf::boltzChainMsa(pA, uA, 8192), lf::boltzChainMsa(pB, uB, 8192)};
+    std::vector<lf::FlatBoltzMsa> flD = {
+        lf::boltzChainMsaFlat(pA, uA, 8192, true, false), lf::boltzChainMsaFlat(pB, uB, 8192, true, false)};
+    std::vector<lf::FlatBoltzMsa> flN = {
+        lf::boltzChainMsaFlat(pA, uA, 8192, false, false), lf::boltzChainMsaFlat(pB, uB, 8192, false, false)};
+    // Include inactive tokens, a ligand token, a non-contiguous residueIndex jump, and an unaligned chain.
+    const int T = 95 + 2 + 73 + 1;
+    std::vector<int> asym(T), resIdx(T), isLig(T, 0);
+    std::vector<float> seqMask(T, 1.f);
+    std::vector<int8_t> query(T, 0);
+    int idx = 0;
+    for (int i = 0; i < 95; ++i, ++idx) { asym[idx] = 1; resIdx[idx] = (i == 50) ? 55 : i + 1; query[idx] = (int8_t)(i % 20); }
+    asym[idx] = 1; resIdx[idx] = 200; seqMask[idx] = 0.f; ++idx;
+    asym[idx] = 99; resIdx[idx] = 1; seqMask[idx] = 0.f; ++idx;
+    for (int i = 0; i < 73; ++i, ++idx) { asym[idx] = 2; resIdx[idx] = i + 1; query[idx] = (int8_t)((i + 3) % 20); }
+    asym[idx] = 3; resIdx[idx] = 1; isLig[idx] = 1; query[idx] = 5; ++idx;
+    lf::Batch base = makeSyntheticBatch(T, asym, resIdx, seqMask, isLig, query);
+
+    for (bool if2 : {false, true}) {
+      lf::Batch bLeg = base, bFlat = base, bPk = base;
+      std::vector<int> pk;
+      assert(lf::applyBoltzMsa(bLeg, leg, if2));
+      assert(lf::applyBoltzMsaFlat(bFlat, if2 ? flD : flN, if2));
+      assert(lf::applyBoltzMsaFlat(bPk, if2 ? flD : flN, if2, [&](size_t n) { pk.resize(n); return pk.data(); }));
+      Hasher hL, hF;
+      hL.batchMsa(bLeg);
+      hF.batchMsa(bFlat);
+      assert(hL.h == hF.h);
+      assert(bPk.sequences == bLeg.sequences);
+      assert(bPk.profile == bLeg.profile);
+      assert(bPk.deletionMean == bLeg.deletionMean);
+      assert(pk.size() == (size_t)bLeg.sequences * (size_t)T);
+      for (size_t i = 0; i < pk.size(); ++i) {
+        const int want = (int)(uint8_t)bLeg.msa[i] |
+                         ((int)bLeg.deletionMatrix[i] << 8) |
+                         ((int)bLeg.msaMask[i] << 16) |
+                         ((!if2 && bLeg.msaPaired[i]) ? (1 << 17) : 0);
+        assert(pk[i] == want);
+      }
+    }
+  }
+
+  // 3. Pathological >255 lowercase insertions, whitespace-heavy rows, and T > 4096 (256-col tiled fallback).
+  {
+    const std::string longLower = ">q\n" + std::string(16, 'A') + std::string(260, 'x') + std::string(33, 'C') + "\n"
+                                  ">w\nAC \tDE\r\nFGHIJKLMNOPQRSTUVWXYZ\n";
+    auto flP = lf::boltzChainMsaFlat(longLower, "", 8192, true, true);
+    auto flS = lf::boltzChainMsaFlat(longLower, "", 8192, true, false);
+    auto lg = lf::boltzChainMsa(longLower, "", 8192);
+    assert(flP.size() == 2 && flS.size() == 2 && lg.size() == 2);
+    assert(flP.deletions[16] == 255 && flS.deletions[16] == 255 && lg[0].deletions[16] == 255);
+
+    const int T = 4150;
+    std::vector<int> asym(T, 1), resIdx(T), isLig(T, 0);
+    std::vector<float> seqMask(T, 1.f);
+    std::vector<int8_t> query(T, 0);
+    for (int i = 0; i < T; ++i) { resIdx[i] = i + 1; query[i] = (int8_t)(i % 20); }
+    std::vector<std::vector<lf::BoltzSeq>> leg(1);
+    std::vector<lf::FlatBoltzMsa> fl(1);
+    fl[0].hasDeletions = true;
+    fl[0].rowOff.push_back(0);
+    for (int r = 0; r < 140; ++r) {
+      lf::BoltzSeq bs;
+      bs.key = r;
+      bs.tokens.resize(T);
+      bs.deletions.resize(T);
+      fl[0].keys.push_back(r);
+      for (int i = 0; i < T; ++i) {
+        const int tok = (i + r) % 22;
+        const int del = (i + r) % 5;
+        bs.tokens[i] = tok;
+        bs.deletions[i] = del;
+        fl[0].tokens.push_back((int8_t)tok);
+        fl[0].deletions.push_back((uint8_t)del);
+      }
+      fl[0].rowOff.push_back(fl[0].tokens.size());
+      leg[0].push_back(std::move(bs));
+    }
+    lf::Batch bLeg = makeSyntheticBatch(T, asym, resIdx, seqMask, isLig, query);
+    lf::Batch bFlat = bLeg;
+    assert(lf::applyBoltzMsa(bLeg, leg, true));
+    assert(lf::applyBoltzMsaFlat(bFlat, fl, true));
+    Hasher hL, hF;
+    hL.batchMsa(bLeg);
+    hF.batchMsa(bFlat);
+    assert(hL.h == hF.h);
+  }
+}
+
 void runGoldenCheck() {
   const std::string qA = makeSeq(50, 101), qB = makeSeq(40, 102);
   const std::string uA = makeA3m(qA, 300, 201), uB = makeA3m(qB, 250, 202);
@@ -370,14 +511,23 @@ void runGoldenCheck() {
   std::vector<std::vector<lf::BoltzSeq>> msas(2);
   msas[0] = lf::boltzChainMsa(pA, uA, 8192);
   msas[1] = lf::boltzChainMsa(pB, uB, 8192);
-  lf::Batch b1 = base, b2 = base;
+  std::vector<lf::FlatBoltzMsa> fmsas(2);
+  fmsas[0] = lf::boltzChainMsaFlat(pA, uA, 8192, true, false);
+  fmsas[1] = lf::boltzChainMsaFlat(pB, uB, 8192, true, false);
+  lf::Batch b1 = base, b2 = base, b3 = base, b4 = base;
+  std::vector<int> pk3, pk4;
   assert(lf::applyBoltzMsa(b1, msas, false));
   assert(lf::applyBoltzMsa(b2, msas, true));
-  Hasher h1, h2;
+  assert(lf::applyBoltzMsaFlat(b3, fmsas, false, [&](size_t n) { pk3.resize(n); return pk3.data(); }));
+  assert(lf::applyBoltzMsaFlat(b4, fmsas, true, [&](size_t n) { pk4.resize(n); return pk4.data(); }));
+  Hasher h1, h2, h3, h4;
   h1.boltzSeqs(msas[0]); h1.boltzSeqs(msas[1]); h1.batchMsa(b1);
   h2.boltzSeqs(msas[0]); h2.boltzSeqs(msas[1]); h2.batchMsa(b2);
-  std::printf("golden_boltz=%016llx golden_if2=%016llx\n",
-              (unsigned long long)h1.h, (unsigned long long)h2.h);
+  h3.flatBoltz(fmsas[0]); h3.flatBoltz(fmsas[1]); h3.batchMsa(b3); h3.vec(pk3);
+  h4.flatBoltz(fmsas[0]); h4.flatBoltz(fmsas[1]); h4.batchMsa(b4); h4.vec(pk4);
+  std::printf("golden_boltz=%016llx golden_if2=%016llx golden_pk_boltz=%016llx golden_pk_if2=%016llx\n",
+              (unsigned long long)h1.h, (unsigned long long)h2.h,
+              (unsigned long long)h3.h, (unsigned long long)h4.h);
 }
 
 }  // namespace
@@ -389,6 +539,7 @@ int main(int argc, char** argv) {
   }
   testUnitEdgeCases();
   testCapsAndLimits();
+  testFlatAndPackedParity();
   runGoldenCheck();
   if (bench) runBench();
   std::printf("boltz_pool_perf_parity_test: OK\n");
