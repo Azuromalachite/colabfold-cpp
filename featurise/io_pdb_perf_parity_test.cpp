@@ -169,6 +169,35 @@ static void testReadFile() {
   }
 }
 
+// The chain letter (column 22) of every ATOM/HETATM record, one per run of records sharing it.
+static std::string chainColumnRuns(const std::string& pdb) {
+  std::string runs;
+  for (size_t at = 0; at < pdb.size();) {
+    size_t e = pdb.find('\n', at);
+    if (e == std::string::npos) e = pdb.size();
+    if (e - at >= 22 && (pdb.compare(at, 6, "ATOM  ") == 0 || pdb.compare(at, 6, "HETATM") == 0)) {
+      if (runs.empty() || runs.back() != pdb[at + 21]) runs.push_back(pdb[at + 21]);
+    }
+    at = e + 1;
+  }
+  return runs;
+}
+
+// Both chain letters (columns 22 and 52) of every LINK record.
+static std::string linkChainColumns(const std::string& pdb) {
+  std::string out;
+  for (size_t at = 0; at < pdb.size();) {
+    size_t e = pdb.find('\n', at);
+    if (e == std::string::npos) e = pdb.size();
+    if (e - at >= 52 && pdb.compare(at, 6, "LINK  ") == 0) {
+      out.push_back(pdb[at + 21]);
+      out.push_back(pdb[at + 51]);
+    }
+    at = e + 1;
+  }
+  return out;
+}
+
 static void testPdbAndLinks() {
   // Empty batch and negative atomCount safety
   {
@@ -207,6 +236,33 @@ static void testPdbAndLinks() {
         "pdbTemplateText nullptr == emptyLinks");
   check(lf::pdbTemplateText(b, nullptr, &ids1) == lf::pdbTemplateText(b, nullptr, &idsLong),
         "pdbTemplateText multi-char chain ids fallback");
+
+  // Caller ids that differ from the positional letters. ids1 above IS the positional A, B, C, D, so every
+  // comparison made with it holds just as well for a writer that never reads the caller's ids.
+  {
+    const std::vector<std::string> idsOwn = {"X", "q", "7", "Z"};
+    const std::vector<std::string> idsOwnOneLong = {"X", "q", "77", "Z"};
+    const std::string positional = lf::pdbTemplateText(b, nullptr, nullptr);
+    check(chainColumnRuns(positional) == "ABCD", "pdbTemplateText without ids writes the positional letters");
+    check(chainColumnRuns(lf::pdbTemplateText(b, nullptr, &ids1)) == "ABCD", "pdbTemplateText ids A,B,C,D");
+    check(chainColumnRuns(lf::pdbTemplateText(b, nullptr, &idsLong)) == "ABCD",
+          "pdbTemplateText one multi-char id sends every chain to its positional letter");
+
+    const std::string own = lf::pdbTemplateText(b, nullptr, &idsOwn);
+    check(chainColumnRuns(own) == "Xq7Z", "pdbTemplateText writes the caller's single-letter ids");
+    check(own != positional, "pdbTemplateText caller ids change the text");
+    check(chainColumnRuns(lf::pdbText(b, std::vector<float>((size_t)b.tokens * (size_t)b.dense * 3, 0.0f), nullptr, &idsOwn)) == "Xq7Z",
+          "pdbText writes the caller's single-letter ids");
+    check(lf::pdbTemplateText(b, nullptr, &idsOwnOneLong) == positional,
+          "pdbTemplateText caller ids with one multi-char id == positional text");
+
+    // The LINK records carry the caller's letter as well: b1 joins two atoms of the first chain.
+    const std::vector<lf::DeclaredBond> oneLink = {b1};
+    const std::string ownLinks = lf::pdbTemplateText(b, &oneLink, &idsOwn);
+    check(linkChainColumns(lf::pdbTemplateText(b, &oneLink, &ids1)) == "AA", "LINK record chain letters, positional");
+    check(linkChainColumns(ownLinks) == "XX", "LINK record chain letters follow the caller's ids");
+    check(chainColumnRuns(ownLinks) == "Xq7Z", "pdbTemplateText with links writes the caller's ids");
+  }
 
   const std::string tLinks = lf::pdbTemplateText(b, &mixedLinks, &ids1);
   check(tLinks.rfind("LINK        ", 0) == 0, "pdbTemplateText emits LINK prefix");

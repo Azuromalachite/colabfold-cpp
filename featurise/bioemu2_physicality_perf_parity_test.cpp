@@ -1,7 +1,9 @@
 // Standalone parity + benchmark suite for lf::bioemu2::physicality (W74).
-// Verifies exact output digest parity across realistic multi-chain proteins,
-// disulfide ambiguity, ligands, extreme coordinates (1e100), non-finite atoms,
-// and all filter presets, plus timed microbenchmarks under --bench.
+// Verifies exact parity of topology(), geometry() and check() with the plain reference below (every pair of
+// atoms, no cell list; sorted edge sets, no hash table) across realistic multi-chain proteins, disulfide
+// ambiguity, ligands, extreme coordinates (1e100), non-finite atoms, and all filter presets, plus timed
+// microbenchmarks under --bench. The digest that is printed is a fingerprint to compare across builds by hand:
+// nothing here reads it, which is why the reference is what the exit status stands on.
 #include "bioemu2_physicality.h"
 #include <chrono>
 #include <cmath>
@@ -10,7 +12,10 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace be = lf::bioemu2;
@@ -135,6 +140,236 @@ lf::Json makeLigandJson() {
   })");
 }
 
+// ---- Reference: the report as it was before the integer half-shell cell list and the O(B) edge table (f5164f8),
+// with #554's per-atom labels. Every unordered pair of atoms is visited; nothing is shared with the header's
+// neighbour search, edge table, element codes or chain cache, only its Protein and its two lookup tables
+// (window, maxValence), which that change left alone.
+namespace ref {
+
+ph::Stats topology(const ph::Protein& p) {
+  using Edge = std::tuple<int, std::string, int, std::string>;
+  auto edge = [](int r1, std::string a1, int r2, std::string a2) -> Edge {
+    return (r1 > r2 || (r1 == r2 && a1 > a2)) ? Edge{r2, a2, r1, a1} : Edge{r1, a1, r2, a2};
+  };
+  int duplicates = 0, mismatch = 0;
+  std::set<Edge> expected, current;
+  std::map<int, int> previous;
+  const auto& refs = ph::references();
+  for (size_t k = 0; k < p.spans.size(); ++k) {
+    const int lo = p.spans[k].first, hi = p.spans[k].second, c = p.chain[lo];
+    if (p.isLigand[k]) { previous.erase(c); continue; }
+    std::set<std::string> have(p.names.begin() + lo, p.names.begin() + hi);
+    duplicates += (int)have.size() != hi - lo;
+    const int si = p.stdIdx[k];
+    if (si >= 0) mismatch += !std::equal(have.begin(), have.end(), refs[si].atoms.begin(), refs[si].atoms.end());
+    if (p.hasBackbone[k]) {
+      const int rk = (int)k;
+      expected.insert(edge(rk, "N", rk, "CA"));
+      expected.insert(edge(rk, "CA", rk, "C"));
+      expected.insert(edge(rk, "C", rk, "O"));
+      if (si >= 0)
+        for (const auto& [a, b] : refs[si].side) expected.insert(edge(rk, a, rk, b));
+      auto pit = previous.find(c);
+      if (pit != previous.end() && p.position[lo] == p.position[p.spans[pit->second].first] + 1LL)
+        expected.insert(edge(pit->second, "C", rk, "N"));
+      previous[c] = rk;
+    } else previous.erase(c);
+  }
+  for (auto [a, b] : p.declared)
+    if (p.atomStdIdx[a] >= 0 && p.atomStdIdx[b] >= 0)
+      expected.insert(edge(p.resOf[a], p.names[a], p.resOf[b], p.names[b]));
+  for (auto [a, b] : p.bonds) {
+    const Edge e = edge(p.resOf[a], p.names[a], p.resOf[b], p.names[b]);
+    if ((p.atomStdIdx[a] >= 0 && p.atomStdIdx[b] >= 0 && !p.atomIsLigand[a] && !p.atomIsLigand[b]) || expected.count(e))
+      current.insert(e);
+  }
+  int different = 0;
+  for (const auto& e : expected) different += !current.count(e);
+  for (const auto& e : current) different += !expected.count(e);
+  return {{"duplicate_atoms", duplicates}, {"atoms_mismatch", mismatch}, {"bonds_mismatch", different}};
+}
+
+ph::Stats geometry(const ph::Protein& p, const std::vector<ph::Point>& c) {
+  int badBackbone = 0, badSidechain = 0, badSulfur = 0, withinClashes = 0, valenceExceeded = 0;
+  int isolatedAtoms = 0, sameChainClashes = 0, crossChainClashes = 0, nonFinite = 0;
+  auto stats = [&]() -> ph::Stats {
+    return {{"bad_bonds_backbone", badBackbone}, {"bad_bonds_sidechain", badSidechain},
+            {"bad_bonds_sulfur", badSulfur}, {"within_residue_clashes", withinClashes},
+            {"valence_exceeded", valenceExceeded}, {"isolated_atoms", isolatedAtoms},
+            {"same_chain_residue_clashes", sameChainClashes},
+            {"cross_chain_residue_clashes", crossChainClashes}, {"non_finite_atoms", nonFinite}};
+  };
+  for (const auto& xyz : c)
+    if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) ++nonFinite;
+  if (nonFinite) return stats();
+
+  auto dist2 = [&](int a, int b) {
+    const double dx = c[a][0] - c[b][0], dy = c[a][1] - c[b][1], dz = c[a][2] - c[b][2];
+    return dx * dx + dy * dy + dz * dz;
+  };
+  auto outside = [&](int a, int b, ph::Window w) {
+    const double d = std::sqrt(dist2(a, b));
+    return d < w.first || d > w.second;
+  };
+  const auto& refs = ph::references();
+  std::vector<uint8_t> bad(p.spans.size(), 0);
+  std::set<ph::Pair> covered;
+  std::map<int, int> previous;
+  for (size_t k = 0; k < p.spans.size(); ++k) {
+    const int lo = p.spans[k].first, hi = p.spans[k].second, ch = p.chain[lo];
+    if (p.isLigand[k]) { previous.erase(ch); continue; }
+    std::vector<std::pair<std::string, int>> by;  // first-seen order, the last atom of a repeated name
+    for (int a = lo; a < hi; ++a) {
+      bool found = false;
+      for (auto& kv : by) if (kv.first == p.names[a]) { kv.second = a; found = true; break; }
+      if (!found) by.push_back({p.names[a], a});
+    }
+    auto findBy = [&](const std::string& name) -> int {
+      for (const auto& kv : by) if (kv.first == name) return kv.second;
+      return -1;
+    };
+    const int si = p.stdIdx[k];
+    if (si >= 0) {
+      bad[k] = ((int)by.size() != hi - lo) ? 1 : 0;
+      for (const auto& name : refs[si].atoms)
+        if (!ph::isBackboneAtom(name) && findBy(name) < 0) bad[k] = 1;
+    }
+    if (p.hasBackbone[k]) {
+      auto add = [&](int a, int b, ph::Window w) { badBackbone += outside(a, b, w); covered.insert(ph::pair(a, b)); };
+      const int iN = findBy("N"), iCA = findBy("CA"), iC = findBy("C"), iO = findBy("O"), iOXT = findBy("OXT");
+      if (iN >= 0 && iCA >= 0) add(iN, iCA, {1.25, 1.70});
+      if (iCA >= 0 && iC >= 0) add(iCA, iC, {1.35, 1.70});
+      if (iC >= 0 && iO >= 0) add(iC, iO, {0.95, 1.5});
+      if (iC >= 0 && iOXT >= 0) add(iC, iOXT, {0.95, 1.5});
+      auto pit = previous.find(ch);
+      if (pit != previous.end() && iN >= 0 && p.position[lo] == p.position[pit->second] + 1LL)
+        add(pit->second, iN, {1.05, 1.65});
+      if (iC >= 0) previous[ch] = iC;
+      else previous.erase(ch);
+    } else previous.erase(ch);
+    if (si < 0) continue;
+    for (const auto& [na, nb] : refs[si].side) {
+      const int ia = findBy(na), ib = findBy(nb);
+      if (ia >= 0 && ib >= 0) {
+        if (!bad[k] && outside(ia, ib, ph::window(p, ia, ib))) bad[k] = 1;
+        covered.insert(ph::pair(ia, ib));
+      }
+    }
+    for (size_t i = 0; !bad[k] && i < by.size(); ++i)
+      for (size_t j = i + 1; j < by.size(); ++j)
+        if (dist2(by[i].second, by[j].second) < 0.25) { bad[k] = 1; break; }
+  }
+  for (auto [a, b] : p.bonds) {
+    if (p.elements[a] == "S" && p.elements[b] == "S") badSulfur += outside(a, b, {1.8, 2.25});
+    if (p.isLigand[p.resOf[a]] || p.isLigand[p.resOf[b]] || covered.count(ph::Pair{a, b})) continue;
+    if (outside(a, b, ph::window(p, a, b))) bad[p.resOf[a]] = bad[p.resOf[b]] = 1;
+  }
+  for (size_t k = 0; k < p.spans.size(); ++k) if (!p.isLigand[k]) badSidechain += bad[k];
+
+  const int n = (int)c.size();
+  const std::set<ph::Pair> bonded(p.bonds.begin(), p.bonds.end());
+  std::vector<uint8_t> protein(n), eligible(n), cys(n);
+  std::vector<int> inferred(n, 0), neighbors(n, 0), partners(n, 0);
+  for (int a = 0; a < n; ++a) {
+    const int si = p.atomStdIdx[a];
+    protein[a] = !p.atomIsLigand[a];
+    eligible[a] = protein[a] && !ph::isBackboneAtom(p.names[a]) && p.names[a] != "OXT" &&
+                  (si < 0 || refs[si].hasAtom(p.names[a]));
+    cys[a] = p.labels[a] == "CYS" && p.names[a] == "SG" && p.elements[a] == "S";
+  }
+  const double reach = 2.25 * 2.25;
+  for (int u = 0; u < n; ++u)
+    for (int v = u + 1; v < n; ++v) {
+      const double d = dist2(u, v);
+      if (d <= reach && cys[u] && cys[v] && p.resOf[u] != p.resOf[v] && d >= 1.8 * 1.8) { ++partners[u]; ++partners[v]; }
+    }
+  for (int u = 0; u < n; ++u)
+    for (int v = u + 1; v < n; ++v) {
+      const double d = dist2(u, v);
+      if (!(d <= reach)) continue;
+      const bool bond = bonded.count({u, v}) > 0, pp = protein[u] && protein[v];
+      if (pp && d < 1.0) ++withinClashes;
+      if (pp && d <= 1.9 * 1.9) { ++inferred[u]; ++inferred[v]; }
+      if (pp) {
+        const double maxNeighbor = bond ? std::max(2.0, ph::window(p, u, v).second) : 2.0;
+        if (d <= maxNeighbor * maxNeighbor) { ++neighbors[u]; ++neighbors[v]; }
+      }
+      bool clash = d < 4.0;
+      if (clash && cys[u] && cys[v] && p.resOf[u] != p.resOf[v] && d >= 1.8 * 1.8 && partners[u] == 1 && partners[v] == 1)
+        clash = false;
+      if (p.resOf[u] != p.resOf[v] && !bond && clash) {
+        if (p.chain[u] == p.chain[v]) { if (eligible[u] && eligible[v]) ++sameChainClashes; }
+        else ++crossChainClashes;
+      }
+    }
+  for (int a = 0; a < n; ++a) {
+    valenceExceeded += inferred[a] > ph::maxValence(p.elements[a]);
+    isolatedAtoms += protein[a] && neighbors[a] == 0;
+  }
+  return stats();
+}
+
+}  // namespace ref
+
+int gChecks = 0;
+ph::Stats gSeen;  // the largest value the reference gave each statistic, over every case
+
+std::string statsText(const ph::Stats& st) {
+  std::string out;
+  for (const auto& kv : st) out += kv.first + "=" + std::to_string(kv.second) + " ";
+  return out;
+}
+void expectStats(const std::string& what, const ph::Stats& got, const ph::Stats& want) {
+  ++gChecks;
+  for (const auto& kv : want) gSeen[kv.first] = std::max(gSeen[kv.first], kv.second);
+  if (got == want) return;
+  std::fprintf(stderr, "FAIL: %s\n  header:    %s\n  reference: %s\n", what.c_str(), statsText(got).c_str(),
+               statsText(want).c_str());
+  std::exit(1);
+}
+void expect(bool ok, const std::string& what) {
+  ++gChecks;
+  if (ok) return;
+  std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+  std::exit(1);
+}
+
+// topology(), geometry() and each preset's check() of one case against the reference. Returns nothing: it exits.
+void expectCase(const std::string& name, const lf::Json* meta, const std::vector<ph::Point>* all,
+                const ph::Protein& p, const std::vector<ph::Point>& sel) {
+  const ph::Stats wantTopology = ref::topology(p), wantGeometry = ref::geometry(p, sel);
+  expectStats(name + " topology", ph::topology(p), wantTopology);
+  expectStats(name + " geometry", ph::geometry(p, sel), wantGeometry);
+  if (!meta) return;
+  ph::Stats want = wantGeometry;
+  want.insert(wantTopology.begin(), wantTopology.end());
+  static const char* const kChecks[11] = {
+      "bad_bonds_backbone", "bad_bonds_sidechain", "bad_bonds_sulfur", "within_residue_clashes",
+      "valence_exceeded", "isolated_atoms", "same_chain_residue_clashes", "cross_chain_residue_clashes",
+      "duplicate_atoms", "atoms_mismatch", "bonds_mismatch"};
+  static const std::map<std::string, std::array<double, 11>> kLimits = {
+      {"no_violations", {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+      {"high_quality", {5, 10, 0, 5, 10, 1, 10, 5, 0, 0, 0}},
+      {"high_quality_per_residue", {.05, .1, 0, .05, .1, .01, .1, .05, 0, 0, 0}}};
+  for (const auto& [mode, limits] : kLimits) {
+    const lf::Json r = ph::check(*meta, *all, mode);
+    ph::Stats got;
+    for (const auto& kv : r.get("stats")->o) got[kv.first] = (int)kv.second.n;
+    expectStats(name + " check(" + mode + ") stats", got, want);
+    std::string reason = want.at("non_finite_atoms") ? "non_finite_atoms" : "";
+    for (size_t i = 0; reason.empty() && i < 11; ++i) {
+      double v = want.at(kChecks[i]);
+      if (mode == "high_quality_per_residue") v /= (double)p.spans.size();
+      if (v > limits[i]) reason = kChecks[i];
+    }
+    expect(r.get("status")->s == (reason.empty() ? "passed" : "rejected"),
+           name + " check(" + mode + ") status " + r.get("status")->s + ", reference reason '" + reason + "'");
+    expect(reason.empty() ? r.get("reason")->isNull() : r.get("reason")->s == reason,
+           name + " check(" + mode + ") reason, reference '" + reason + "'");
+  }
+  expect(ph::check(*meta, *all, "no_filter").get("status")->s == "not_checked", name + " check(no_filter)");
+}
+
 template <class Fn>
 double timeMs(Fn&& fn, int iters) {
   fn();  // warmup
@@ -163,6 +398,7 @@ int main(int argc, char** argv) {
   for (const CaseData* cd : {&small, &complex480, &large1200, &cysRich, &dense}) {
     fnvStr(h, cd->name);
     const auto sel = makeSelectedCoords(cd->protein, cd->coords);
+    expectCase(cd->name, &cd->meta, &cd->coords, cd->protein, sel);
     fnvStats(h, ph::topology(cd->protein));
     fnvStats(h, ph::geometry(cd->protein, sel));
     for (const char* m : modes) {
@@ -179,6 +415,12 @@ int main(int argc, char** argv) {
         {3.9, 0.0, 0.0}, {5.3, 0.2, 0.0}, {6.6, 0.0, 0.0}, {6.8, 1.2, 0.0}, {5.0, 1.5, 0.0}, {4.0, 2.5, 0.0},
         {2.1, 2.5, 0.0}, {3.5, 2.5, 0.0}, {4.0, 3.6, 0.0},
         {9.0, 9.0, 9.0}, {10.4, 9.0, 9.0}, {11.8, 9.0, 9.0}, {12.0, 10.2, 9.0}};
+    expectCase("ligand", &lig, &coords, p, makeSelectedCoords(p, coords));
+    // The declared SG-SG bond above is 2.0 A long, inside its window, and no other case has a sulfur-sulfur bond:
+    // stretched to 2.6 A it is the one bad_bonds_sulfur here. (Not in the digest, which stays as it was.)
+    std::vector<ph::Point> stretched = coords;
+    stretched[11] = {4.6, 2.5, 0.0};
+    expectCase("ligand_stretched_disulfide", &lig, &stretched, p, makeSelectedCoords(p, stretched));
     fnvStr(h, "ligand");
     fnvStats(h, ph::topology(p));
     fnvStats(h, ph::geometry(p, makeSelectedCoords(p, coords)));
@@ -190,24 +432,28 @@ int main(int argc, char** argv) {
     const auto sel = makeSelectedCoords(small.protein, small.coords);
     std::vector<ph::Point> ext(sel.size(), {1e100, -1e100, 1e100});
     for (size_t i = 0; i < ext.size(); i += 3) ext[i] = {1e100 + 2.0, -1e100, 1e100};
+    expectCase("extreme1e100", nullptr, nullptr, small.protein, ext);
     fnvStr(h, "extreme1e100");
     fnvStats(h, ph::geometry(small.protein, ext));
 
     std::vector<ph::Point> neg0 = sel;
     for (size_t i = 0; i < neg0.size(); ++i)
       neg0[i] = {(i % 2 ? -0.0 : 0.0) + (i % 5) * 0.45, -0.01 * static_cast<double>(i % 7), 0.0};
+    expectCase("neg0", nullptr, nullptr, small.protein, neg0);
     fnvStr(h, "neg0");
     fnvStats(h, ph::geometry(small.protein, neg0));
 
     // Boundary just above 1e14 triggers fallback path too.
     std::vector<ph::Point> edge15 = sel;
     for (auto& pt : edge15) { pt[0] += 1.0001e14; pt[1] -= 1.0001e14; }
+    expectCase("edge1e14", nullptr, nullptr, small.protein, edge15);
     fnvStr(h, "edge1e14");
     fnvStats(h, ph::geometry(small.protein, edge15));
 
     // Non-finite early exit.
     std::vector<ph::Point> nanC = sel;
     nanC[nanC.size() / 2][1] = std::numeric_limits<double>::quiet_NaN();
+    expectCase("nan", nullptr, nullptr, small.protein, nanC);
     fnvStr(h, "nan");
     fnvStats(h, ph::geometry(small.protein, nanC));
   }
@@ -229,14 +475,20 @@ int main(int argc, char** argv) {
         {0.0, 0.0, 0.0}, {1.45, 0.0, 0.0}, {2.9, 0.0, 0.0}, {3.1, 1.2, 0.0},
         {2.5, 2.0, 0.0}, {1.5, 1.5, 0.0}, {1.45, 0.01, 0.0}, {4.0, 2.0, 0.0}, {4.5, 3.0, 0.0},
         {4.2, 0.0, 0.0}, {5.6, 0.0, 0.0}, {7.0, 0.0, 0.0}, {7.2, 1.2, 0.0}};
+    expectCase("modelResIdx_SE_P_dup", &sev, &coords, p, makeSelectedCoords(p, coords));
     fnvStr(h, "modelResIdx_SE_P_dup");
     fnvStats(h, ph::topology(p));
     fnvStats(h, ph::geometry(p, makeSelectedCoords(p, coords)));
     for (const char* m : modes) fnvStr(h, lf::input::dump(ph::check(sev, coords, m)));
   }
 
+  // Agreement on a statistic that no case ever raises is agreement on nothing: 0 == 0 for any neighbour search.
+  for (const auto& kv : gSeen)
+    expect(kv.second > 0, "no case raises " + kv.first + " (reference: " + statsText(gSeen) + ")");
+  expect(gSeen.size() == 12, "the reference reports 12 statistics, saw " + std::to_string(gSeen.size()));
+
   if (!bench) {
-    std::printf("bioemu2_physicality_perf_parity_test: OK h=%016llx\n",
+    std::printf("bioemu2_physicality_perf_parity_test: OK (%d checks against the reference) h=%016llx\n", gChecks,
                 static_cast<unsigned long long>(h));
     return 0;
   }

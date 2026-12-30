@@ -62,6 +62,37 @@ int main() {
     lf::Args a({"out", "--sequence=" + seq});
     auto exp = lf::exportBioemu2(a);
     assert(!exp.pdb.empty());
+    // A non-empty PDB says nothing of the ids: 'A' + 26 ('[') and 'A' + 27 ('\\') export one just as well.
+    // The ids themselves: A..Z then AA, AB, one per chain, in the JSON that is read back.
+    const lf::Json conf = lf::parseJson(exp.confidence);
+    const lf::Json* ids = conf.get("token_chain_ids");
+    assert(ids && ids->isArray());
+    std::vector<std::string> seen;
+    for (const auto& id : ids->a) {
+      assert(id.isString());
+      if (seen.empty() || seen.back() != id.s) seen.push_back(id.s);
+    }
+    assert(seen.size() == 28);
+    for (int i = 0; i < 28; ++i) {
+      const std::string want = i < 26 ? std::string(1, (char)('A' + i)) : std::string("A") + (char)('A' + i - 26);
+      if (seen[i] != want) {
+        std::fprintf(stderr, "chain %d: id '%s', want '%s'\n", i, seen[i].c_str(), want.c_str());
+        assert(false);
+      }
+    }
+    // and the one-character PDB chain column: positional letters A..Z then a, b, never a punctuation mark.
+    std::string letters;
+    for (size_t at = 0; at < exp.pdb.size();) {
+      size_t e = exp.pdb.find('\n', at);
+      if (e == std::string::npos) e = exp.pdb.size();
+      if (e - at >= 22 && exp.pdb.compare(at, 6, "ATOM  ") == 0 && (letters.empty() || letters.back() != exp.pdb[at + 21]))
+        letters.push_back(exp.pdb[at + 21]);
+      at = e + 1;
+    }
+    if (letters != "ABCDEFGHIJKLMNOPQRSTUVWXYZab") {
+      std::fprintf(stderr, "PDB chain letters '%s'\n", letters.c_str());
+      assert(false);
+    }
   }
 
   std::printf("bioemu2_bounds_test: ok\n");

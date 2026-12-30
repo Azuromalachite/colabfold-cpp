@@ -265,6 +265,14 @@ inline std::string fixed3(double v) { char b[64]; std::snprintf(b, sizeof b, "%.
 inline std::string bxPadStart(const std::string& s, size_t n) { return s.size() >= n ? s : std::string(n - s.size(), ' ') + s; }
 inline std::string bxPadEnd(const std::string& s, size_t n) { return s.size() >= n ? s : s + std::string(n - s.size(), ' '); }
 
+// A..Z, then AA, AB, ...: frozen here, so the reference names a --sequence input's chains by itself. While both
+// sides called bioemu2::chainLetterAt, any change to it moved both and the >26-chain case compared it with itself.
+inline std::string chainLetterAt(int index) {
+  std::string out;
+  for (int n = index + 1; n > 0; n = (n - 1) / 26) out = std::string(1, (char)('A' + (n - 1) % 26)) + out;
+  return out;
+}
+
 inline Bioemu2Export exportBioemu2(const Args& args) {
   using bioemu2::jsonQuote;
   Bioemu2Export out;
@@ -281,7 +289,7 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
     while (true) {
       size_t colon = sequence.find(':', at);
       std::string s = upper(sequence.substr(at, colon == std::string::npos ? std::string::npos : colon - at));
-      text += std::string(i ? "," : "") + "{\"protein\":{\"id\":" + jsonQuote(bioemu2::chainLetterAt((int)i)) + ",\"sequence\":" + jsonQuote(s) + "}}";
+      text += std::string(i ? "," : "") + "{\"protein\":{\"id\":" + jsonQuote(ref::chainLetterAt((int)i)) + ",\"sequence\":" + jsonQuote(s) + "}}";
       ++i;
       if (colon == std::string::npos) break;
       at = colon + 1;
@@ -725,7 +733,33 @@ void runParitySuite(const fs::path& dir) {
       seq += makeProtSeq(4 + (c % 3), 200u + (uint32_t)c);
     }
     const lf::Args args({(dir / "out_30ch").string(), "--sequence=" + seq});
-    assertExportBitExact(lf::exportBioemu2(args), ref::exportBioemu2(args), "30-chain --sequence");
+    const auto got30 = lf::exportBioemu2(args);
+    assertExportBitExact(got30, ref::exportBioemu2(args), "30-chain --sequence");
+
+    // Parity alone holds for two exports that are wrong together, so the ids this case is here for are also
+    // spelled out: 30 chains, A..Z then AA..AD in the JSON, and A..Z then a..d in the PDB's one-letter column.
+    const lf::Json conf = lf::parseJson(got30.confidence);
+    const lf::Json* ids = conf.get("token_chain_ids");
+    check(ids && ids->isArray() && !ids->a.empty(), "30-chain --sequence: token_chain_ids present");
+    std::vector<std::string> seen;
+    for (const auto& id : ids->a)
+      if (seen.empty() || seen.back() != id.s) seen.push_back(id.s);
+    std::vector<std::string> want;
+    for (char c = 'A'; c <= 'Z'; ++c) want.emplace_back(1, c);
+    for (const char* two : {"AA", "AB", "AC", "AD"}) want.emplace_back(two);
+    std::string seenText;
+    for (const auto& id : seen) seenText += id + " ";
+    check(seen == want, "30-chain --sequence: chain ids are A..Z, AA..AD, got " + seenText);
+    std::string letters;
+    for (size_t at = 0; at < got30.pdb.size();) {
+      size_t e = got30.pdb.find('\n', at);
+      if (e == std::string::npos) e = got30.pdb.size();
+      if (e - at >= 22 && got30.pdb.compare(at, 6, "ATOM  ") == 0 &&
+          (letters.empty() || letters.back() != got30.pdb[at + 21]))
+        letters.push_back(got30.pdb[at + 21]);
+      at = e + 1;
+    }
+    check(letters == "ABCDEFGHIJKLMNOPQRSTUVWXYZabcd", "30-chain --sequence: PDB chain letters, got " + letters);
   }
 
   // 3. Complex job: multi-chain protein + DNA + RNA + crosslinks (DSSO -> HETATM + LINK + bonds)
