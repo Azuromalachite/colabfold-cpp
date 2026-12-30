@@ -263,10 +263,20 @@ inline void hostTables(Tables& t, const std::vector<Spec>& specs) {
     for (int m = 0; m < 2; ++m)
       t.planarImp.push_back({t.planar[k][improper[0][m]], t.planar[k][improper[1][m]], t.planar[k][improper[2][m]],
                              t.planar[k][improper[3][m]]});
+  if (t.symA.size() != t.symB.size())
+    throw std::runtime_error("steer: symA and symB length mismatch");
+  if (t.bondRef.size() % 3 != 0)
+    throw std::runtime_error("steer: bondRef length must be a multiple of 3");
+  if (t.angleRef.size() % 3 != 0)
+    throw std::runtime_error("steer: angleRef length must be a multiple of 3");
   t.pairA.clear(); t.pairB.clear();
   t.pairA.reserve(t.symA.size()); t.pairB.reserve(t.symA.size());
-  for (size_t k = 0; k < t.symA.size(); ++k)
+  const int nChains = (int)t.chainSizes.size();
+  for (size_t k = 0; k < t.symA.size(); ++k) {
+    if (t.symA[k] < 0 || t.symA[k] >= nChains || t.symB[k] < 0 || t.symB[k] >= nChains)
+      throw std::runtime_error("steer: symmetric chain index out of bounds");
     if (t.chainSizes[t.symA[k]] > 1 && t.chainSizes[t.symB[k]] > 1) { t.pairA.push_back(t.symA[k]); t.pairB.push_back(t.symB[k]); }
+  }
   for (size_t i = 0; i < specs.size(); ++i) {
     if (specs[i].kind == "BondLengthPotential") {
       auto& lo = t.bondLower[(int)i]; auto& hi = t.bondUpper[(int)i]; lo.clear(); hi.clear();
@@ -1257,22 +1267,30 @@ struct CompiledPlan {
     angleBounds.resize(specs.size());
     for (size_t i = 0; i < specs.size(); ++i) {
       if (kinds[i] == SK_BOND_LEN) {
+        if (t.bondJ.size() < t.bondI.size())
+          throw std::runtime_error("steer: bondJ shorter than bondI");
         auto itLo = t.bondLower.find((int)i);
         auto itHi = t.bondUpper.find((int)i);
         if (itLo != t.bondLower.end() && itHi != t.bondUpper.end()) {
+          const size_t K = t.bondI.size();
+          if (itLo->second.size() < K || itHi->second.size() < K)
+            throw std::runtime_error("steer: bond bounds shorter than bondI");
           auto& bb = bondBounds[i];
           bb.lo = &itLo->second; bb.hi = &itHi->second;
-          const size_t K = t.bondI.size();
           bb.lo2Safe.resize(K); bb.hi2Safe.resize(K);
           for (size_t k = 0; k < K; ++k) safeDist2Bounds((*bb.lo)[k], (*bb.hi)[k], bb.lo2Safe[k], bb.hi2Safe[k]);
         }
       } else if (kinds[i] == SK_BOND_ANG) {
+        if (t.angleJ.size() < t.angleI.size() || t.angleC.size() < t.angleI.size())
+          throw std::runtime_error("steer: angleJ/angleC shorter than angleI");
         auto itLo = t.angleLower.find((int)i);
         auto itHi = t.angleUpper.find((int)i);
         if (itLo != t.angleLower.end() && itHi != t.angleUpper.end()) {
+          const size_t K = t.angleI.size();
+          if (itLo->second.size() < K || itHi->second.size() < K)
+            throw std::runtime_error("steer: angle bounds shorter than angleI");
           auto& ab = angleBounds[i];
           ab.lo = &itLo->second; ab.hi = &itHi->second;
-          const size_t K = t.angleI.size();
           ab.fast.resize(K);
           for (size_t k = 0; k < K; ++k) ab.fast[k] = makeAngleFastBound((*ab.lo)[k], (*ab.hi)[k]);
         }
@@ -1296,12 +1314,18 @@ struct CompiledPlan {
         });
       if (!t.clashI.empty())
         incClash.build(nPad, (int)t.clashI.size(), [&](int k, const auto& add) { add(t.clashI[k]); add(t.clashJ[k]); });
-      if (!t.bondI.empty())
+      if (!t.bondI.empty()) {
+        if (t.bondJ.size() < t.bondI.size())
+          throw std::runtime_error("steer: bondJ shorter than bondI");
         incBond.build(nPad, (int)t.bondI.size(), [&](int k, const auto& add) { add(t.bondI[k]); add(t.bondJ[k]); });
-      if (!t.angleI.empty())
+      }
+      if (!t.angleI.empty()) {
+        if (t.angleJ.size() < t.angleI.size() || t.angleC.size() < t.angleI.size())
+          throw std::runtime_error("steer: angleJ/angleC shorter than angleI");
         incAngle.build(nPad, (int)t.angleI.size(), [&](int k, const auto& add) {
           add(t.angleI[k]); add(t.angleJ[k]); add(t.angleC[k]);
         });
+      }
     }
   }
 };
@@ -1571,16 +1595,23 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
       return total;
     }
     case SK_BOND_LEN: {
+      if (t.bondJ.size() < t.bondI.size())
+        throw std::runtime_error("steer: bondJ shorter than bondI");
       bool dummy = false;
       if (plan && i >= 0 && (size_t)i < plan->bondBounds.size() && plan->bondBounds[i].lo) {
         const auto& bb = plan->bondBounds[i];
         const auto& lo = *bb.lo;
         const auto& hi = *bb.hi;
+        if (lo.size() < t.bondI.size() || hi.size() < t.bondI.size() ||
+            bb.lo2Safe.size() < t.bondI.size() || bb.hi2Safe.size() < t.bondI.size())
+          throw std::runtime_error("steer: bond bounds shorter than bondI");
         for (size_t k = 0; k < t.bondI.size(); ++k)
           total += evalDistFlatBottom(c, t.bondI[k], t.bondJ[k], lo[k], hi[k], bb.lo2Safe[k], bb.hi2Safe[k], grad, weight, dummy);
       } else {
         const auto& lo = t.bondLower.at(i);
         const auto& hi = t.bondUpper.at(i);
+        if (lo.size() < t.bondI.size() || hi.size() < t.bondI.size())
+          throw std::runtime_error("steer: bond bounds shorter than bondI");
         for (size_t k = 0; k < t.bondI.size(); ++k) {
           double lo2, hi2;
           safeDist2Bounds(lo[k], hi[k], lo2, hi2);
@@ -1590,16 +1621,22 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
       return total;
     }
     case SK_BOND_ANG: {
+      if (t.angleJ.size() < t.angleI.size() || t.angleC.size() < t.angleI.size())
+        throw std::runtime_error("steer: angleJ/angleC shorter than angleI");
       bool dummy = false;
       if (plan && i >= 0 && (size_t)i < plan->angleBounds.size() && plan->angleBounds[i].lo) {
         const auto& ab = plan->angleBounds[i];
         const auto& lo = *ab.lo;
         const auto& hi = *ab.hi;
+        if (lo.size() < t.angleI.size() || hi.size() < t.angleI.size() || ab.fast.size() < t.angleI.size())
+          throw std::runtime_error("steer: angle bounds shorter than angleI");
         for (size_t k = 0; k < t.angleI.size(); ++k)
           total += evalAngleFast(c, t.angleI[k], t.angleJ[k], t.angleC[k], lo[k], hi[k], ab.fast[k], grad, weight, dummy);
       } else {
         const auto& lo = t.angleLower.at(i);
         const auto& hi = t.angleUpper.at(i);
+        if (lo.size() < t.angleI.size() || hi.size() < t.angleI.size())
+          throw std::runtime_error("steer: angle bounds shorter than angleI");
         for (size_t k = 0; k < t.angleI.size(); ++k) {
           double e = 0.0;
           angle(c, t.angleI[k], t.angleJ[k], t.angleC[k], grad, [&](double theta) {
