@@ -70,8 +70,10 @@ inline double constraintError(const System& S, const double* x, size_t xLen = (s
             !std::isfinite(a1) || !std::isfinite(b1) ||
             !std::isfinite(a2) || !std::isfinite(b2))
             return std::numeric_limits<double>::quiet_NaN();
-        const double d0 = a0 - b0, d1 = a1 - b1, d2 = a2 - b2;
-        const double r2 = ((d0 * d0) + (d1 * d1)) + (d2 * d2);
+        double r2 = 0;
+        r2 += std::pow(a0 - b0, 2);
+        r2 += std::pow(a1 - b1, 2);
+        r2 += std::pow(a2 - b2, 2);
         const double err = std::fabs(std::sqrt(r2) - c.d) / c.d;
         if (!std::isfinite(err)) return std::numeric_limits<double>::quiet_NaN();
         worst = std::max(worst, err);

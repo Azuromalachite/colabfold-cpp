@@ -2850,7 +2850,7 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
       const double sHat2 = sHat * sHat;
       const double stepSHat = sHat * (sHat - sN);
       const double halfVarB = 0.5 * variance * bHat;
-      const double halfDiffS = (sC * sC - sN * sN) / 2;
+      const double diffS = sC * sC - sN * sN;
       const double* rp = r.data();
       const double* dp = dg.den[p].data();
       const double* gxp = dg.gx[p].data();
@@ -2858,7 +2858,7 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
       const size_t sz = r.size();
       for (size_t i = 0; i < sz; ++i) {
         const double score = (dp[i] - rp[i]) / sHat2;
-        align += -bHat * gxp[i] * score * halfDiffS;
+        align += -bHat * gxp[i] * score * diffS / 2;
         np[i] = rp[i] + stepSHat * score - halfVarB * gxp[i];
       }
       logw[p] = logw[p] - bN * eN[p] + bC * eC[p] + align + bHat * dg.gs[p] * (sC - sN);

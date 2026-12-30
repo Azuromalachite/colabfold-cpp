@@ -9,6 +9,7 @@
 #include "relax_backend.h"   // (the backend's: README.md, "A backend")
 #include <array>
 #include <cerrno>
+#include <cfenv>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -130,6 +131,7 @@ struct ResFast {
 };
 
 struct FastTables {
+    bool nearest = std::fegetround() == FE_TONEAREST;
     std::vector<ResFast> entries;
     std::array<int, 20> stdIdx{};
     const ResFast* find(const std::string& name) const {
@@ -211,7 +213,7 @@ inline const FastTables& fastTables() {
                     const double lo = (*e.lo)[a][b], hi = (*e.hi)[a][b];
                     if (lo != (*e.lo)[b][a] || hi != (*e.hi)[b][a]) sym = false;
                     // Conservative squared bounds so d2 in [lo2Safe, hi2Safe] strictly implies sqrt(d2) in [lo, hi].
-                    if (!(std::isfinite(lo) && std::isfinite(hi) && lo <= hi)) {
+                    if (!F.nearest || !(std::isfinite(lo) && std::isfinite(hi) && lo <= hi)) {
                         e.lo2Safe[a][b] = 1.0;
                         e.hi2Safe[a][b] = 0.0;
                         continue;
@@ -386,9 +388,16 @@ inline ViolationReport findViolations(const Structure& s) {
     }
 
     const int N = static_cast<int>(rs.size());
-    auto dist = [](const double* a, const double* b, double eps) {
-        const double d0 = a[0] - b[0], d1 = a[1] - b[1], d2 = a[2] - b[2];
-        return std::sqrt(((eps + d0 * d0) + d1 * d1) + d2 * d2);
+    auto dist2 = [](const double* a, const double* b, double eps) {
+        double sum = eps;
+        for (int m = 0; m < 3; ++m) {
+            const double d = a[m] - b[m];
+            sum += d * d;
+        }
+        return sum;
+    };
+    auto dist = [&](const double* a, const double* b, double eps) {
+        return std::sqrt(dist2(a, b, eps));
     };
     // between residues: the peptide bond and its two angles (all_atom.between_residue_bond_loss; the CA-C-N angle's
     // tolerance is the C-N bond's standard deviation, as AlphaFold has it)
@@ -431,6 +440,9 @@ inline ViolationReport findViolations(const Structure& s) {
         const std::vector<char> hit = deviceClashes(N, hx, hidx);
         for (int i = 0; i < N; i++) if (hit[i]) out.perResidue[i] = 1;
     }
+    // Directed rounding can change both the cached bounds and |a-b| vs |b-a|.
+    const bool nearest = std::fegetround() == FE_TONEAREST;
+    const bool useSquared = nearest && F.nearest;
     // within residues: every atom pair against its bounds
     for (int i = 0; i < N; i++) {
         if (out.perResidue[i]) continue;
@@ -441,16 +453,15 @@ inline ViolationReport findViolations(const Structure& s) {
         const int nAtoms = rf.nAtoms;
         const uint16_t exMask = r.exMask;
         bool viol = false;
-        if (rf.symmetric) {
+        if (nearest && rf.symmetric) {
             for (int a = 0; a < nAtoms && !viol; a++) {
                 if (!(exMask & (1u << a))) continue;
                 const double* xa = r.x[a];
                 for (int b = a + 1; b < nAtoms; b++) {
                     if (!(exMask & (1u << b))) continue;
                     const double* xb = r.x[b];
-                    const double d0 = xa[0] - xb[0], d1 = xa[1] - xb[1], d2 = xa[2] - xb[2];
-                    const double d2s = ((1e-10 + d0 * d0) + d1 * d1) + d2 * d2;
-                    if (d2s >= L2[a][b] && d2s <= H2[a][b]) continue;
+                    const double d2s = dist2(xa, xb, 1e-10);
+                    if (useSquared && d2s >= L2[a][b] && d2s <= H2[a][b]) continue;
                     const double d = std::sqrt(d2s);
                     if (!(d >= L[a][b] && d <= H[a][b])) { viol = true; break; }
                 }
@@ -462,9 +473,8 @@ inline ViolationReport findViolations(const Structure& s) {
                 for (int b = 0; b < nAtoms; b++) {
                     if (a == b || !(exMask & (1u << b))) continue;
                     const double* xb = r.x[b];
-                    const double d0 = xa[0] - xb[0], d1 = xa[1] - xb[1], d2 = xa[2] - xb[2];
-                    const double d2s = ((1e-10 + d0 * d0) + d1 * d1) + d2 * d2;
-                    if (d2s >= L2[a][b] && d2s <= H2[a][b]) continue;
+                    const double d2s = dist2(xa, xb, 1e-10);
+                    if (useSquared && d2s >= L2[a][b] && d2s <= H2[a][b]) continue;
                     const double d = std::sqrt(d2s);
                     if (!(d >= L[a][b] && d <= H[a][b])) { viol = true; break; }
                 }
