@@ -820,14 +820,29 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     Json* seqs = nullptr;
     if (first != nullptr && first->isObject()) for (auto& [k, v] : first->o) if (k == "sequences") seqs = &v;
     int polymerCopy = 0;
+    auto advancePolymerCopy = [&](int delta) {
+      if (delta > INT_MAX - polymerCopy) refuse("At most 10,000 copies");
+      polymerCopy += delta;
+    };
     if (seqs != nullptr && seqs->isArray()) for (auto& entry : seqs->a) {
       if (!entry.isObject() || entry.o.empty()) continue;
       auto& [kind, body] = entry.o[0];
-      if ((kind != "protein" && kind != "rna" && kind != "dna") || !body.isObject()) continue;
+      if (!body.isObject()) continue;
+      if (kind == "proteinChain" || kind == "rnaSequence" || kind == "dnaSequence") {
+        const Json* count = body.get("count");
+        int copies = 1;
+        if (count != nullptr) {
+          const double n = jsToNumber(count);
+          if (jsIsInteger(n) && n >= 1 && n <= MAX_ENTITY_COPIES) copies = (int)n;
+        }
+        advancePolymerCopy(copies);
+        continue;
+      }
+      if (kind != "protein" && kind != "rna" && kind != "dna") continue;
       const Json* id = body.get("id");
       if (id && id->isArray() && id->a.size() > MAX_ENTITY_COPIES) refuse("At most 10,000 copies");
-      int copies = id != nullptr && id->isArray() ? (int)id->a.size() : 1;
-      if (kind != "protein") { polymerCopy += copies; continue; }
+      const int copies = id != nullptr && id->isArray() ? (int)std::max<size_t>(1, id->a.size()) : 1;
+      if (kind != "protein") { advancePolymerCopy(copies); continue; }
       const Json* list = body.get("templates");
       if (!Json::absent(list) && !list->isArray()) refuse("chain " + std::to_string(polymerCopy) + ": templates is not a list");
       for (int c = 0; c < copies; ++c) {
@@ -867,7 +882,7 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
             if (lifted->size() <= k) lifted->resize(k + 1);
             (*lifted)[k].push_back(std::move(jt));
           }
-        ++polymerCopy;
+        advancePolymerCopy(1);
       }
       body.o.erase(std::remove_if(body.o.begin(), body.o.end(), [](auto& kv) { return kv.first == "templates"; }), body.o.end());
     }
