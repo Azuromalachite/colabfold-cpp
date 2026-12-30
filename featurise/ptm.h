@@ -30,6 +30,17 @@
 #if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
+#if !defined(LF_PTM_ARM64_NEON)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__) && \
+    (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define LF_PTM_ARM64_NEON 1
+#else
+#define LF_PTM_ARM64_NEON 0
+#endif
+#endif
+#if LF_PTM_ARM64_NEON && !defined(__CUDACC__)
+#include <arm_neon.h>
+#endif
 
 namespace ptm {
 
@@ -117,6 +128,86 @@ inline void accumSpan4Avx2(const float* const p[4], int len, double acc[4]) noex
 }
 #endif
 
+#if LF_PTM_ARM64_NEON && !defined(__CUDACC__)
+// Accumulate 2 rows over [0, len) in exact left-to-right IEEE-754 double order per row via float64x2_t.
+inline void accumSpanPairNeonStep(const float* p0, const float* p1, int j, float64x2_t& a) noexcept {
+  const float32x4_t r0 = vld1q_f32(p0 + j);
+  const float32x4_t r1 = vld1q_f32(p1 + j);
+  const float32x4_t z0 = vzip1q_f32(r0, r1);
+  const float32x4_t z1 = vzip2q_f32(r0, r1);
+  a = vaddq_f64(a, vcvt_f64_f32(vget_low_f32(z0)));
+  a = vaddq_f64(a, vcvt_high_f64_f32(z0));
+  a = vaddq_f64(a, vcvt_f64_f32(vget_low_f32(z1)));
+  a = vaddq_f64(a, vcvt_high_f64_f32(z1));
+}
+
+inline void accumSpan16Neon(const float* const p[16], int len, double acc[16]) noexcept {
+  float64x2_t a0 = vld1q_f64(acc + 0), a1 = vld1q_f64(acc + 2);
+  float64x2_t a2 = vld1q_f64(acc + 4), a3 = vld1q_f64(acc + 6);
+  float64x2_t a4 = vld1q_f64(acc + 8), a5 = vld1q_f64(acc + 10);
+  float64x2_t a6 = vld1q_f64(acc + 12), a7 = vld1q_f64(acc + 14);
+  const float *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+  const float *p4 = p[4], *p5 = p[5], *p6 = p[6], *p7 = p[7];
+  const float *p8 = p[8], *p9 = p[9], *p10 = p[10], *p11 = p[11];
+  const float *p12 = p[12], *p13 = p[13], *p14 = p[14], *p15 = p[15];
+  int j = 0;
+  for (; j + 4 <= len; j += 4) {
+    accumSpanPairNeonStep(p0, p1, j, a0);
+    accumSpanPairNeonStep(p2, p3, j, a1);
+    accumSpanPairNeonStep(p4, p5, j, a2);
+    accumSpanPairNeonStep(p6, p7, j, a3);
+    accumSpanPairNeonStep(p8, p9, j, a4);
+    accumSpanPairNeonStep(p10, p11, j, a5);
+    accumSpanPairNeonStep(p12, p13, j, a6);
+    accumSpanPairNeonStep(p14, p15, j, a7);
+  }
+  vst1q_f64(acc + 0, a0); vst1q_f64(acc + 2, a1);
+  vst1q_f64(acc + 4, a2); vst1q_f64(acc + 6, a3);
+  vst1q_f64(acc + 8, a4); vst1q_f64(acc + 10, a5);
+  vst1q_f64(acc + 12, a6); vst1q_f64(acc + 14, a7);
+  for (; j < len; ++j) {
+    acc[0] += (double)p0[j]; acc[1] += (double)p1[j]; acc[2] += (double)p2[j]; acc[3] += (double)p3[j];
+    acc[4] += (double)p4[j]; acc[5] += (double)p5[j]; acc[6] += (double)p6[j]; acc[7] += (double)p7[j];
+    acc[8] += (double)p8[j]; acc[9] += (double)p9[j]; acc[10] += (double)p10[j]; acc[11] += (double)p11[j];
+    acc[12] += (double)p12[j]; acc[13] += (double)p13[j]; acc[14] += (double)p14[j]; acc[15] += (double)p15[j];
+  }
+}
+
+inline void accumSpan8Neon(const float* const p[8], int len, double acc[8]) noexcept {
+  float64x2_t a0 = vld1q_f64(acc + 0), a1 = vld1q_f64(acc + 2);
+  float64x2_t a2 = vld1q_f64(acc + 4), a3 = vld1q_f64(acc + 6);
+  const float *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+  const float *p4 = p[4], *p5 = p[5], *p6 = p[6], *p7 = p[7];
+  int j = 0;
+  for (; j + 4 <= len; j += 4) {
+    accumSpanPairNeonStep(p0, p1, j, a0);
+    accumSpanPairNeonStep(p2, p3, j, a1);
+    accumSpanPairNeonStep(p4, p5, j, a2);
+    accumSpanPairNeonStep(p6, p7, j, a3);
+  }
+  vst1q_f64(acc + 0, a0); vst1q_f64(acc + 2, a1);
+  vst1q_f64(acc + 4, a2); vst1q_f64(acc + 6, a3);
+  for (; j < len; ++j) {
+    acc[0] += (double)p0[j]; acc[1] += (double)p1[j]; acc[2] += (double)p2[j]; acc[3] += (double)p3[j];
+    acc[4] += (double)p4[j]; acc[5] += (double)p5[j]; acc[6] += (double)p6[j]; acc[7] += (double)p7[j];
+  }
+}
+
+inline void accumSpan4Neon(const float* const p[4], int len, double acc[4]) noexcept {
+  float64x2_t a0 = vld1q_f64(acc + 0), a1 = vld1q_f64(acc + 2);
+  const float *p0 = p[0], *p1 = p[1], *p2 = p[2], *p3 = p[3];
+  int j = 0;
+  for (; j + 4 <= len; j += 4) {
+    accumSpanPairNeonStep(p0, p1, j, a0);
+    accumSpanPairNeonStep(p2, p3, j, a1);
+  }
+  vst1q_f64(acc + 0, a0); vst1q_f64(acc + 2, a1);
+  for (; j < len; ++j) {
+    acc[0] += (double)p0[j]; acc[1] += (double)p1[j]; acc[2] += (double)p2[j]; acc[3] += (double)p3[j];
+  }
+}
+#endif
+
 // Portable scalar 8-row / 4-row vertical accumulators (breaks addsd dependency chain under nvcc/ARM64/scalar builds)
 // while preserving strict left-to-right IEEE-754 addition order per row.
 // On AArch64 (32 FP registers), a 16-row unrolled kernel keeps all 16 accumulators live without spilling.
@@ -192,7 +283,11 @@ inline void accumBlock(const float* term, int n, int nc, const int* rowIdx, int 
         ptrs[k] = term + (size_t)rowIdx[k] * n + beg;
         acc[k] = outRows[(size_t)k * outStride + c];
       }
-      accumSpan16Scalar(ptrs, len, acc);
+#if LF_PTM_ARM64_NEON && !defined(__CUDACC__)
+      if (len >= 4) accumSpan16Neon(ptrs, len, acc);
+      else
+#endif
+        accumSpan16Scalar(ptrs, len, acc);
       for (int k = 0; k < 16; ++k) outRows[(size_t)k * outStride + c] = acc[k];
     }
     return;
@@ -214,6 +309,9 @@ inline void accumBlock(const float* term, int n, int nc, const int* rowIdx, int 
 #if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
       if (useAvx2 && len >= 4) accumSpan8Avx2(ptrs, len, acc);
       else
+#elif LF_PTM_ARM64_NEON && !defined(__CUDACC__)
+      if (len >= 4) accumSpan8Neon(ptrs, len, acc);
+      else
 #endif
         accumSpan8Scalar(ptrs, len, acc);
       for (int k = 0; k < 8; ++k) outRows[(size_t)k * outStride + c] = acc[k];
@@ -232,6 +330,9 @@ inline void accumBlock(const float* term, int n, int nc, const int* rowIdx, int 
       };
 #if LF_PTM_X86_AVX2 && !defined(__CUDACC__)
       if (useAvx2 && len >= 4) accumSpan4Avx2(ptrs, len, acc);
+      else
+#elif LF_PTM_ARM64_NEON && !defined(__CUDACC__)
+      if (len >= 4) accumSpan4Neon(ptrs, len, acc);
       else
 #endif
         accumSpan4Scalar(ptrs, len, acc);
