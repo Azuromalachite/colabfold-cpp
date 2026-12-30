@@ -229,6 +229,20 @@ static uint64_t testPackMsaCellsRaw() {
       } else if (pairedMode == 2) {
         b.msaPairedBits = true;
         b.msaPaired.resize(n > 0 ? n - 1 : 0);
+        if (n != 0) {
+          // A short paired buffer is invalid only when its bits are requested.
+          const auto rejectsShort = [](auto pack) {
+            try {
+              pack();
+            } catch (const std::runtime_error& e) {
+              return std::string(e.what()) == "msaPaired size does not match msa";
+            }
+            return false;
+          };
+          check(rejectsShort([&] { (void)lf::packMsaCells(b); }), "packMsaCells rejects short msaPaired");
+          check(rejectsShort([&] { (void)lf::packMsaCellsRaw(b); }), "packMsaCellsRaw rejects short msaPaired");
+          b.msaPairedBits = false;  // Keep the same data for unpaired scalar parity below.
+        }
       }
       // Scalar reference
       std::vector<int> ref(n);

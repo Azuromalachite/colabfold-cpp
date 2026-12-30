@@ -1,7 +1,7 @@
 // Offline regression test for OFold A3M/CCD/JSON safety and Nucleo Windows template path parsing:
 //   1. ofold_features.h: readA3m / readA3mFlat treat ASCII > 'Z' non-lowercase symbols (e.g. '|') as aligned, not insertions.
 //   2. ofold_features.h: parseEntry rejects non-finite CCD charge and falls back from non-finite ideal coords to finite model coords.
-//   3. ofold_features.h: inputFromJob requires JSON numbers for modelSeeds and ptmPosition/basePosition (no JS coercion).
+//   3. ofold_features.h: inputFromJob accepts whole-number seeds as text and requires numeric modification positions.
 //   4. nucleo_templates.h: rnaTemplateSpecs handles Windows '\' separators, '#'/'@' in directories, and drive colons ('C:...').
 //   5. helico_contacts.h: builds on Windows/MinGW, mfoldBinary returns given/default path, and predictedContacts refuses cleanly on Windows.
 //
@@ -189,11 +189,11 @@ void testOfoldParseEntryNonFinite(const std::string& golCif) {
   }
 }
 
-// Case 3 (Bug #4): inputFromJob must require JSON numbers for modelSeeds and ptmPosition/basePosition.
+// Case 3 (Bug #4): Seeds can be text. Modification positions must be JSON numbers.
 void testOfoldJsonNumericStrictness() {
   for (const char* badSeeds : {
-           "[null]", "[false]", "[true]", "[\"\"]", "[\"42\"]", "[[]]", "[[1]]",
-           "true", "false", "\"\"", "\"7\""}) {
+           "[null]", "[false]", "[true]", "[\"\"]", "[\"  \"]", "[\"-1\"]", "[\"1.5\"]", "[[]]", "[[1]]",
+           "true", "false", "\"\"", "\"x\""}) {
     const std::string j = std::string(R"({"dialect":"alphafold3","version":2,"modelSeeds":)") + badSeeds +
                           R"(,"sequences":[{"protein":{"id":"A","sequence":"GGG"}}]})";
     expectThrow([&] { (void)lf::ofold::inputFromJob(j); }, badSeeds);
@@ -204,6 +204,12 @@ void testOfoldJsonNumericStrictness() {
     const auto z = lf::ofold::inputFromJob(
         R"({"dialect":"alphafold3","version":2,"modelSeeds":[0],"sequences":[{"protein":{"id":"A","sequence":"GGG"}}]})");
     check(z.hasSeed && z.seed == 0.0, "seed_zero_ok");
+    const auto arrayText = lf::ofold::inputFromJob(
+        R"({"dialect":"alphafold3","version":2,"modelSeeds":["42"],"sequences":[{"protein":{"id":"A","sequence":"GGG"}}]})");
+    check(arrayText.hasSeed && arrayText.seed == 42.0, "seed_array_text_ok");
+    const auto scalarText = lf::ofold::inputFromJob(
+        R"({"dialect":"alphafold3","version":2,"modelSeeds":"7","sequences":[{"protein":{"id":"A","sequence":"GGG"}}]})");
+    check(scalarText.hasSeed && scalarText.seed == 7.0, "seed_scalar_text_ok");
     const auto empty = lf::ofold::inputFromJob(
         R"({"dialect":"alphafold3","version":2,"modelSeeds":[],"sequences":[{"protein":{"id":"A","sequence":"GGG"}}]})");
     check(!empty.hasSeed, "seed_empty_ok");
