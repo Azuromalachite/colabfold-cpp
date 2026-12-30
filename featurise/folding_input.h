@@ -1505,6 +1505,10 @@ inline Prepared prepare(const fs::path& source, const Args& args) {
     if (!seenSeeds.insert(v).second) throw std::runtime_error("Duplicate model seed: " + std::to_string(v));
   }
   const bool sandboxPaths = flagOnly(args, "sandbox-paths");
+  // (--max-template-date= is a cutoff the caller meant to give and did not: resolveJson takes an empty cutoff for none,
+  //  so every template passed whatever its release date, and the job was prepared with exit 0)
+  if (args.given("max-template-date") && args.option("max-template-date").empty())
+    throw std::runtime_error("max-template-date must be YYYY-MM-DD");
   resolveJson(job, source, family, !result.source.empty(), args.option("max-template-date"), sandboxPaths);
   expandCrosslinks(job);
   // A public prepared_input.cif can live elsewhere than its source. Resolve

@@ -2932,6 +2932,11 @@ inline Af3Export exportAf3(const Args& args) {
   const std::string secondBinder = args.option("affinity-binder");
   const std::string binderChain = secondBinder.empty() ? args.option("affinity") : secondBinder;
   int affinityAsym = 0;
+  // (the binder is resolved for boltz2 alone, so any other family took --affinity=<anything> unchecked - a chain the
+  //  input does not have included - and featuriseAf3Into recorded affinity.args beside an input no affinity head reads.
+  //  The second pass below has always said so, for --affinity-coords)
+  if (familyName != "boltz2" && !binderChain.empty())
+    throw std::runtime_error("only boltz2 predicts affinity (--affinity)");
   if (familyName == "boltz2" && !binderChain.empty()) {
     const int ligands = (int)(request.ligands.size() + ligandCodes.size() + ligandSmiles.size());
     affinityAsym = affinityChainAsym(binderChain, out.chainIds, (int)allChains.size(), ligands);
@@ -4161,6 +4166,15 @@ inline Af3Export exportAf3(const Args& args) {
   //  blank is refused by name here, ahead of all three paths below, rather than inside helico_contacts.h)
   if (args.given("contacts-top") && args.option("contacts-top").empty())
     throw std::runtime_error("--contacts-top=: want a count of pairs");
+  // (the --mfold flags are cf-mfold's, read for --contacts=mfold alone: beside a --contacts file, or with no --contacts
+  //  at all, --mfold-out=<file> wrote no file and --mfold-ensemble=banana was never parsed, each exiting 0 - as
+  //  --contacts-top without a map is refused below. And --mfold-ensemble= is a count left empty, where
+  //  predictedContacts would quietly keep its 8)
+  for (const char* n : {"mfold", "mfold-weights", "mfold-ensemble", "mfold-out"})
+    if (args.given(n) && args.option("contacts") != "mfold")
+      throw std::runtime_error(std::string("--") + n + " is cf-mfold's, read for --contacts=mfold, and there is none");
+  if (args.given("mfold-ensemble") && args.option("mfold-ensemble").empty())
+    throw std::runtime_error("--mfold-ensemble=: want a count of realisations");
   // helico's contact map (helico_contacts.h), which no other family reads: refused for them rather than dropped
   if (helicoContacts) {
     if (!args.option("contacts").empty() || !args.option("contacts-top").empty())
