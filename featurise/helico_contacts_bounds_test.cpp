@@ -72,6 +72,81 @@ int main() {
     }
   }
 
+  // 5. Short/empty residueOfToken with positive b.tokens must throw instead of heap-OOB-reading.
+  {
+    lf::Batch b;
+    b.tokens = 8;
+    b.chains = {"AAAAAAAA"};
+    bool threw = false;
+    try {
+      (void)lf::helicoContactState(b, "contacts.txt", "1 7\n", "");
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    if (!threw) {
+      std::fprintf(stderr, "FAIL case5: short residueOfToken was not rejected\n");
+      return 1;
+    }
+  }
+
+  // 6. Negative b.tokens must throw instead of wrapping (size_t)T * T.
+  {
+    lf::Batch b;
+    b.tokens = -1;
+    b.chains = {"AAAAAAAA"};
+    bool threw = false;
+    try {
+      (void)lf::helicoContactPairs(b, {}, 0, "contacts.txt");
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    if (!threw) {
+      std::fprintf(stderr, "FAIL case6: negative b.tokens was not rejected\n");
+      return 1;
+    }
+  }
+
+  // 7. Mismatched positions outer/inner sizes must throw instead of heap-OOB-reading posPtr.
+  {
+    lf::Batch b;
+    b.tokens = 8;
+    b.chains = {"AAAAAAAA"};
+    b.residueOfToken = {0, 1, 2, 3, 4, 5, 6, 7};
+    std::vector<std::vector<int>> badInner = {{1, 2}};
+    bool threwInner = false;
+    try {
+      (void)lf::helicoContactPairs(b, {{0, 1, 0, 7, 2}}, 1, "test", &badInner);
+    } catch (const std::runtime_error&) {
+      threwInner = true;
+    }
+    std::vector<std::vector<int>> badOuter = {};
+    bool threwOuter = false;
+    try {
+      (void)lf::helicoContactPairs(b, {{0, 1, 0, 7, 2}}, 1, "test", &badOuter);
+    } catch (const std::runtime_error&) {
+      threwOuter = true;
+    }
+    if (!threwInner || !threwOuter) {
+      std::fprintf(stderr, "FAIL case7: mismatched positions dimensions were not rejected\n");
+      return 1;
+    }
+  }
+
+  // 8. Positive control: valid batch & positions emit symmetric contactState cleanly.
+  {
+    lf::Batch b;
+    b.tokens = 8;
+    b.chains = {"AAAAAAAA"};
+    b.residueOfToken = {0, 1, 2, 3, 4, 5, 6, 7};
+    std::vector<std::vector<int>> goodPos = {{1, 2, 3, 4, 5, 6, 7, 8}};
+    const std::string msg = lf::helicoContactPairs(b, {{0, 1, 0, 7, 2}}, 1, "test", &goodPos);
+    if (msg.find("1 pairs") == std::string::npos || b.contactState.size() != 64 ||
+        b.contactState[0 * 8 + 6] != 2.f || b.contactState[6 * 8 + 0] != 2.f) {
+      std::fprintf(stderr, "FAIL case8: valid positions positive control failed\n");
+      return 1;
+    }
+  }
+
   std::printf("PASS helico_contacts_bounds_test\n");
   return 0;
 }
