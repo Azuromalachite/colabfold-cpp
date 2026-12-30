@@ -544,6 +544,11 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
     if (std::find(KNOWN.begin(), KNOWN.end(), n) == KNOWN.end())
       throw std::runtime_error("BioEmu2: version " + jsString(v) + " of the alphafold3 dialect is not one this reader reads (1, 2, 3, 4)");
   }
+  // (`dialect` was not read at all: "alphafoldserver", "chai", 7 - each folded as an alphafold3 job, exit 0. OFold's
+  //  reader refuses any dialect but alphafold3, in these words, and job.h's one it does not know. A job that states none
+  //  is still read: this reader has always taken one, and --sequence builds one)
+  if (const Json* d = json.get("dialect"); !Json::absent(d) && (!d->isString() || d->s != "alphafold3"))
+    throw std::runtime_error("BioEmu2 reads an AlphaFold 3 job in the alphafold3 dialect (\"dialect\": \"alphafold3\")");
   // (paths to other files, and constraints, are refused by name rather than folded without)
   if (!text(json.get("userCCDPath"), "userCCDPath").empty()) throw std::runtime_error("BioEmu2: userCCDPath is not read - inline it as userCCD");
   // (an object is not an array, so .a is empty and a constraints block written {…} instead of [{…}] walked
@@ -568,6 +573,32 @@ inline Job jobFromAf3Json(const Json& json, bool a3mGiven = false, bool pairedA3
                                + " keys, and an entry names one kind of chain");
     const std::string& kind = entry.o.at(0).first;
     const Json& e = entry.o.at(0).second;
+    // (a field this reader does not know was dropped without a word: "modification" for "modifications" folded the
+    //  plain residue, exit 0, and templates on an RNA chain went nowhere. job.h's checkKeys refuses it for every other
+    //  family, in this sentence. The alignment fields stay on every entry - an empty one is read as absent and a
+    //  supplied one refused by name below - and count stays for the count of 1 this reader takes)
+    if (kind == "protein" || kind == "rna" || kind == "dna" || kind == "ligand") {
+      static const std::vector<std::string> POLYMER = {"id", "sequence", "modifications", "description", "unpairedMsa",
+                                                       "unpairedMsaPath", "pairedMsa", "pairedMsaPath", "cyclic", "count"};
+      static const std::vector<std::string> PROTEIN_ONLY = {"templates", "proteinContext"};
+      static const std::vector<std::string> LIGAND = {"id", "ccdCodes", "smiles", "description", "count", "unpairedMsa",
+                                                      "unpairedMsaPath", "pairedMsa", "pairedMsaPath"};
+      auto list = [&]() {
+        std::string s;
+        for (const auto& k : (kind == "ligand" ? LIGAND : POLYMER)) { if (!s.empty()) s += ", "; s += k; }
+        if (kind == "protein") for (const auto& k : PROTEIN_ONLY) { s += ", "; s += k; }
+        return s;
+      };
+      auto known = [&](const std::string& k) {
+        if (kind == "ligand") return std::find(LIGAND.begin(), LIGAND.end(), k) != LIGAND.end();
+        return std::find(POLYMER.begin(), POLYMER.end(), k) != POLYMER.end()
+               || (kind == "protein" && std::find(PROTEIN_ONLY.begin(), PROTEIN_ONLY.end(), k) != PROTEIN_ONLY.end());
+      };
+      if (e.isObject())
+        for (const auto& [k, v] : e.o)
+          if (!known(k)) throw std::runtime_error("BioEmu2: " + where + " (" + kind + "): " + k
+                                             + " is not a field of this entry - BioEmu2 takes " + list());
+    }
     std::vector<std::string> ids;
     if (const Json* cnt = e.get("count"); !Json::absent(cnt))
       if (!cnt->isNumber() || !jsIsInteger(cnt->n) || cnt->n != 1)

@@ -356,6 +356,28 @@ inline Input inputFromJob(const std::string& text) {
       throw std::runtime_error("OFold: a sequence of kind " + kind + " (protein, rna, dna and ligand are AlphaFold 3's)");
     if (!entry.o[0].second.isObject()) throw std::runtime_error("OFold: the " + kind + " entry is not an object");
     const Json& body = entry.o[0].second;
+    // (a field this reader does not know was dropped without a word: count: 3 folded one copy, "modification" for
+    //  "modifications" folded the plain residue, "cyclic": true on a ligand went nowhere. job.h's checkKeys refuses
+    //  each for every other family, in this sentence, and these are its lists - but for templates on RNA and DNA, which
+    //  this port does read, and the alignment fields on them, where an empty one asks for none and is held to that below)
+    {
+      static const std::map<std::string, std::vector<std::string>> ALLOWED = {
+        {"protein", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath", "pairedMsa",
+                     "pairedMsaPath", "templates", "proteinContext", "cyclic"}},
+        {"rna", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath", "pairedMsa",
+                 "pairedMsaPath", "templates", "cyclic"}},
+        {"dna", {"id", "sequence", "modifications", "description", "unpairedMsa", "unpairedMsaPath", "pairedMsa",
+                 "pairedMsaPath", "templates", "cyclic"}},
+        {"ligand", {"id", "ccdCodes", "smiles", "description"}}};
+      const auto& allowed = ALLOWED.at(kind);
+      for (const auto& [k, v] : body.o)
+        if (std::find(allowed.begin(), allowed.end(), k) == allowed.end()) {
+          std::string list;
+          for (auto& a : allowed) list += (list.empty() ? "" : ", ") + a;
+          throw std::runtime_error("OFold: sequences[" + std::to_string(&entry - sequences->a.data()) + "] (" + kind + "): " + k
+                                   + " is not a field of this entry - OFold takes " + list);
+        }
+    }
     std::vector<std::string> ids;
     const Json* id = body.get("id");
     if (id && id->isArray()) for (auto& v : id->a) ids.push_back(str(&v));
@@ -415,10 +437,19 @@ inline Input inputFromJob(const std::string& text) {
       }
       if (const Json* u = body.get("unpairedMsa"); !Json::absent(u)) {
         if (!u->isString()) throw std::runtime_error("OFold: unpairedMsa must be a string");
+        // (a DNA chain carries no alignment in AlphaFold 3's input, so the profile never reads one: type-checked here
+        //  and then dropped, the chain folded from its sequence and nothing said. job.h refuses the field on a DNA
+        //  entry and BioEmu2 a supplied one; an empty one asks for none, as on a protein)
+        if (kind == "dna" && !trimWs(u->s).empty())
+          throw std::runtime_error("OFold: unpairedMsa on the DNA chain " + ids[0] + " is not read (an alignment is a protein or RNA chain's)");
         proto.hasUnpaired = true; proto.unpaired = u->s;
       }
       if (const Json* p = body.get("pairedMsa"); !Json::absent(p)) {
         if (!p->isString()) throw std::runtime_error("OFold: pairedMsa must be a string");
+        // (...and a paired one is read for a protein chain alone)
+        if (kind != "protein" && !trimWs(p->s).empty())
+          throw std::runtime_error("OFold: pairedMsa on the " + std::string(kind == "dna" ? "DNA" : "RNA") + " chain " + ids[0]
+                                   + " is not read (a paired alignment is a protein chain's)");
         proto.hasPaired = true; proto.paired = p->s;
       }
       if (const Json* ts = body.get("templates"); !Json::absent(ts)) {

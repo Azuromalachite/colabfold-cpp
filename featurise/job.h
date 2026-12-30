@@ -1077,6 +1077,9 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
     e.pairedMsa = readMsa("pairedMsa", "pairedMsaPath");
     if (type->second.first == "protein") {
       const Json* ust = body.get("useStructureTemplate");
+      // (written "true" or 1 it failed the Bool test below and the chain folded with no template and nothing said, where
+      //  true asks for the search)
+      if (!Json::absent(ust) && ust->kind != Json::Bool) refuse(where + ": useStructureTemplate is true or false");
       if (ust != nullptr && ust->kind == Json::Bool && ust->b) e.templ = EntityTemplate{"search"};
       else if (const Json* t = body.get("templates"); !Json::absent(t)) {
         // readTemplates
@@ -1364,6 +1367,10 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
       const Json* d = body.get("maxDistance");
       if (Json::absent(d) || !d->isNumber() || !constraintDistanceOk(d->n)) refuse(where + ": maxDistance must be a finite positive number of Angstrom a float32 holds");
       bool forced = false;
+      // (a force that is not a boolean - "true", 1 - failed the Bool test below and was read as no force at all, where
+      //  force: true is refused or steers the sampler. cyclic and coordinateTarget above are held to a boolean the same way)
+      if (const Json* f = body.get("force"); !Json::absent(f) && f->kind != Json::Bool)
+        refuse(where + ": force is true or false");
       if (const Json* f = body.get("force"); !Json::absent(f) && f->kind == Json::Bool && f->b) {
 #if LF_BOLTZ2_FORCE
         // boltz2 steers its sampler toward a forced constraint as well as conditioning its trunk on it. Whether this
