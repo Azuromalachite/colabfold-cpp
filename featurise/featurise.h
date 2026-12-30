@@ -769,6 +769,9 @@ inline void accumProfBlockDual(const int8_t* mBase, const uint8_t* dBase, size_t
       rowsSinceFlush = 0;
     }
   }
+  if (rowsSinceFlush > 0) {
+    for (int k = 0; k < tileW; ++k) { delSum[k] += (double)delInt[k]; delInt[k] = 0; }
+  }
 }
 
 inline void accumProfRow(const int8_t* mRow, const uint8_t* dRow, int tileW,
