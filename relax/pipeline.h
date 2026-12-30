@@ -51,6 +51,7 @@ inline void roundPdb(Structure& s) { for (auto& ch : s.chains) for (auto& R : ch
 // Read each surviving residue's own CA (or first atom) before overwriting its atoms.
 inline void setResidueBFactors(Structure& s) {
     for (auto& ch : s.chains) for (auto& R : ch) {
+        if (R.atoms.empty()) continue;
         size_t pick = 0;
         for (size_t k = 0; k < R.atoms.size(); k++) {
             if (R.atoms[k].name == "CA") { pick = k; break; }
