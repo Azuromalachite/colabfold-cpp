@@ -1223,6 +1223,11 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
         for (size_t idx : keep) selected.push_back(std::move(values.at(idx)));
         values = std::move(selected);
       }
+    } else {
+      for (auto& [name, values] : links) {
+        if (values.size() < n) (void)values.at(values.size());
+        else if (values.size() > n) values.resize(n);
+      }
     }
     // Keep any pre-existing type definitions, adding only types now present.
     if (!kinds.empty()) {
