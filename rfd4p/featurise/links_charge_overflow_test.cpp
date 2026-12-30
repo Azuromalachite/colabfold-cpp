@@ -70,16 +70,31 @@ int main() {
   }
 
   // 4. Full resolveLinkChemistry with O(charge=-3) and large bond type must never trigger UBSan
-  //    (throws expected unresolved-link-valence runtime_error from validateLinkValence, never UB).
+  //    (throws expected Unresolved link valence runtime_error, never out-of-table probe error or UB).
   {
     const TestSite s = makePairSite("O", -3);
-    bool threw = false;
+    bool threwExpected = false;
     try {
       (void)rfd4p::links::resolveLinkChemistry(s, dict, {{0, 1, INT_MAX}});
-    } catch (const std::runtime_error&) {
-      threw = true;
+    } catch (const std::runtime_error& e) {
+      threwExpected = std::string(e.what()).find("Unresolved link valence") != std::string::npos;
     }
-    assert(threw);
+    assert(threwExpected);
+  }
+
+  // 5. Boundary deg=13 (where deg+h reaches 17 > 16) must skip out-of-table probes and throw
+  //    "Unresolved link valence", never "outside the generated table".
+  {
+    const TestSite s = makePairSite("O", 0);
+    bool threwExpected = false;
+    try {
+      (void)rfd4p::links::resolveLinkChemistry(s, dict, {{0, 1, 13}});
+    } catch (const std::runtime_error& e) {
+      const std::string msg = e.what();
+      threwExpected = msg.find("Unresolved link valence") != std::string::npos &&
+                      msg.find("outside the generated table") == std::string::npos;
+    }
+    assert(threwExpected);
   }
 
   std::printf("PASS links_charge_overflow_test\n");
