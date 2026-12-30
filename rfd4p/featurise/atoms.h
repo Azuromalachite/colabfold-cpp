@@ -254,18 +254,18 @@ inline AtomArray slice(const AtomArray& a, const vector<int>& indices) {
   forEachColumnPair(out, a, take);
   out.site.n = nOut;
   for (const auto& [name, v] : a.ann.ints) {
-    auto& dst = out.ann.ints[name];
-    take(dst, v);
+    if (v.size() != nOrig) continue;
+    take(out.ann.ints[name], v);
   }
   for (const auto& [name, v] : a.ann.strings) {
-    auto& dst = out.ann.strings[name];
-    take(dst, v);
+    if (v.size() != nOrig) continue;
+    take(out.ann.strings[name], v);
   }
   for (const auto& [name, v] : a.ann.floats) {
-    auto& dst = out.ann.floats[name];
     // A three-wide annotation is `n * 3` long, so it is resliced a ROW at a time.
-    if (v.size() == nOrig) { take(dst, v); continue; }
+    if (v.size() == nOrig) { take(out.ann.floats[name], v); continue; }
     if (v.size() != nOrig * 3) continue;
+    auto& dst = out.ann.floats[name];
     dst.resize(nOut * 3);
     double* dp = dst.data();
     const double* sp = v.data();
@@ -305,13 +305,12 @@ inline AtomArray slice(const AtomArray& a, int from, int to) {
   };
   forEachColumnPair(out, a, takeRange);
   out.site.n = nOut;
-  for (const auto& [name, v] : a.ann.ints) takeRange(out.ann.ints[name], v);
-  for (const auto& [name, v] : a.ann.strings) takeRange(out.ann.strings[name], v);
+  for (const auto& [name, v] : a.ann.ints) if (v.size() == nOrig) takeRange(out.ann.ints[name], v);
+  for (const auto& [name, v] : a.ann.strings) if (v.size() == nOrig) takeRange(out.ann.strings[name], v);
   for (const auto& [name, v] : a.ann.floats) {
-    auto& dst = out.ann.floats[name];
-    if (v.size() == nOrig) { takeRange(dst, v); continue; }
+    if (v.size() == nOrig) { takeRange(out.ann.floats[name], v); continue; }
     if (v.size() != nOrig * 3) continue;
-    dst.assign(v.begin() + (size_t)lo * 3, v.begin() + (size_t)hi * 3);
+    out.ann.floats[name].assign(v.begin() + (size_t)lo * 3, v.begin() + (size_t)hi * 3);
   }
   out.bonds.reserve(a.bonds.size());
   for (const cif::Bond& b : a.bonds) {
@@ -368,7 +367,9 @@ inline AtomArray concat(const vector<AtomArray>& parts) {
     const int fb = (int)fallback(k).first;
     for (const AtomArray& p : parts) {
       auto it = p.ann.ints.find(k);
-      if (it == p.ann.ints.end()) dst.insert(dst.end(), p.n(), fb);
+      if (it == p.ann.ints.end() || it->second.empty()) dst.insert(dst.end(), p.n(), fb);
+      else if (it->second.size() != p.n())
+        throw std::runtime_error("concat: int annotation '" + k + "' size mismatch");
       else dst.insert(dst.end(), it->second.begin(), it->second.begin() + p.n());
     }
   }
@@ -378,7 +379,9 @@ inline AtomArray concat(const vector<AtomArray>& parts) {
     const string fb = fallback(k).second;
     for (const AtomArray& p : parts) {
       auto it = p.ann.strings.find(k);
-      if (it == p.ann.strings.end()) dst.insert(dst.end(), p.n(), fb);
+      if (it == p.ann.strings.end() || it->second.empty()) dst.insert(dst.end(), p.n(), fb);
+      else if (it->second.size() != p.n())
+        throw std::runtime_error("concat: string annotation '" + k + "' size mismatch");
       else dst.insert(dst.end(), it->second.begin(), it->second.begin() + p.n());
     }
   }
@@ -390,7 +393,9 @@ inline AtomArray concat(const vector<AtomArray>& parts) {
     for (const AtomArray& p : parts) {
       auto it = p.ann.floats.find(k);
       const size_t cnt = p.n() * (size_t)cols;
-      if (it == p.ann.floats.end()) dst.insert(dst.end(), cnt, fb);
+      if (it == p.ann.floats.end() || it->second.empty()) dst.insert(dst.end(), cnt, fb);
+      else if (it->second.size() != cnt)
+        throw std::runtime_error("concat: float annotation '" + k + "' width/size mismatch");
       else dst.insert(dst.end(), it->second.begin(), it->second.begin() + cnt);
     }
   }
@@ -2325,15 +2330,26 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
   const int* insSrcPtr = hasInsSrc ? a.insertionSourceIdx.data() : nullptr;
   vector<int> srcPerTok(nTotal);
   vector<uint8_t> isTokWithSrc(nTotal);
+  vector<int> globalToDirect(nTotal, -1), directToGlobal;
+  directToGlobal.reserve(nTotal);
   size_t nDirect = 0;
   for (size_t t = 0; t < nTotal; ++t) {
     srcPerTok[t] = insSrcPtr ? insSrcPtr[tokenBounds[t]] : -1;
     isTokWithSrc[t] = srcPerTok[t] != -1;
-    if (!isTokWithSrc[t]) ++nDirect;
+    if (!isTokWithSrc[t]) {
+      globalToDirect[t] = (int)nDirect++;
+      directToGlobal.push_back((int)t);
+    }
   }
   vector<int> toksWithSrc, srcToks;
   for (size_t t = 0; t < nTotal; ++t) {
-    if (isTokWithSrc[t]) { toksWithSrc.push_back((int)t); srcToks.push_back(srcPerTok[t]); }
+    if (!isTokWithSrc[t]) continue;
+    const int src = srcPerTok[t];
+    if (src < 0 || (size_t)src >= nTotal || globalToDirect[(size_t)src] < 0) {
+      throw std::runtime_error("computeTokenBondFeatures: invalid insertionSourceIdx");
+    }
+    toksWithSrc.push_back((int)t);
+    srcToks.push_back(globalToDirect[(size_t)src]);
   }
 
   vector<int> idxGrp;
@@ -2349,6 +2365,9 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     for (int i = tokenBounds[t]; i < tokenBounds[t + 1]; ++i) isDirectAtom[i] = 1;
   }
 
+  auto validBond = [&](const cif::Bond& b) {
+    return b.u >= 0 && (size_t)b.u < nAtoms && b.v >= 0 && (size_t)b.v < nAtoms;
+  };
   vector<int> edgeTok1, edgeTok2, edgeBt, edgeAtom1, edgeAtom2;
   edgeTok1.reserve(a.bonds.size());
   edgeTok2.reserve(a.bonds.size());
@@ -2356,10 +2375,12 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
   edgeAtom1.reserve(a.bonds.size());
   edgeAtom2.reserve(a.bonds.size());
   for (const cif::Bond& b : a.bonds) {
+    if (!validBond(b)) continue;
     if (!isDirectAtom[b.u] || !isDirectAtom[b.v]) continue;
-    const int t1 = atomToToken[b.u], t2 = atomToToken[b.v];
-    if (t1 == t2) continue;
-    edgeTok1.push_back(t1); edgeTok2.push_back(t2); edgeBt.push_back(b.type);
+    const int d1 = globalToDirect[(size_t)atomToToken[b.u]];
+    const int d2 = globalToDirect[(size_t)atomToToken[b.v]];
+    if (d1 < 0 || d2 < 0 || d1 == d2) continue;
+    edgeTok1.push_back(d1); edgeTok2.push_back(d2); edgeBt.push_back(b.type);
     edgeAtom1.push_back(b.u); edgeAtom2.push_back(b.v);
   }
 
@@ -2499,7 +2520,10 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
       const int rx = findComp(x), ry = findComp(y);
       if (rx != ry) comp[ry] = rx;
     };
-    for (const cif::Bond& b : a.bonds) unionComp(atomToRes[b.u], atomToRes[b.v]);
+    for (const cif::Bond& b : a.bonds) {
+      if (!validBond(b)) continue;
+      unionComp(atomToRes[b.u], atomToRes[b.v]);
+    }
 
     vector<int> resIds(nRes);
     std::map<int, std::map<string, vector<int>>> grpChainMembers;
@@ -2512,6 +2536,7 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     allTok1.reserve(a.bonds.size());
     allTok2.reserve(a.bonds.size());
     for (const cif::Bond& b : a.bonds) {
+      if (!validBond(b)) continue;
       const int t1 = atomToToken[b.u], t2 = atomToToken[b.v];
       if (t1 != t2) { allTok1.push_back(t1); allTok2.push_back(t2); }
     }
@@ -2587,13 +2612,32 @@ inline TokenBondFeatures computeTokenBondFeatures(const AtomArray& a, int pathLe
     out.pathLength = std::move(dPath);
     return out;
   }
+  bool contiguousDirect = true;
   for (size_t i = 0; i < nDirect; ++i) {
-    const size_t s = i * nDirect, d = i * nTotal;
-    std::memcpy(out.bondMask.data() + d, dMaskPtr + s, nDirect * sizeof(uint8_t));
-    std::memcpy(out.bondOrder.data() + d, dOrderPtr + s, nDirect * sizeof(int16_t));
-    std::memcpy(out.isAromatic.data() + d, dAromPtr + s, nDirect * sizeof(uint8_t));
-    std::memcpy(out.pathLength.data() + d, dPath.data() + s, nDirect * sizeof(int16_t));
-    std::memcpy(out.canonical.data() + d, dCanonPtr + s, nDirect * sizeof(int8_t));
+    if (directToGlobal[i] != (int)i) { contiguousDirect = false; break; }
+  }
+  if (contiguousDirect) {
+    for (size_t i = 0; i < nDirect; ++i) {
+      const size_t s = i * nDirect, d = i * nTotal;
+      std::memcpy(out.bondMask.data() + d, dMaskPtr + s, nDirect * sizeof(uint8_t));
+      std::memcpy(out.bondOrder.data() + d, dOrderPtr + s, nDirect * sizeof(int16_t));
+      std::memcpy(out.isAromatic.data() + d, dAromPtr + s, nDirect * sizeof(uint8_t));
+      std::memcpy(out.pathLength.data() + d, dPath.data() + s, nDirect * sizeof(int16_t));
+      std::memcpy(out.canonical.data() + d, dCanonPtr + s, nDirect * sizeof(int8_t));
+    }
+  } else {
+    for (size_t i = 0; i < nDirect; ++i) {
+      const size_t gi = (size_t)directToGlobal[i];
+      const size_t sRow = i * nDirect, dRow = gi * nTotal;
+      for (size_t j = 0; j < nDirect; ++j) {
+        const size_t gj = (size_t)directToGlobal[j];
+        out.bondMask[dRow + gj] = dMaskPtr[sRow + j];
+        out.bondOrder[dRow + gj] = dOrderPtr[sRow + j];
+        out.isAromatic[dRow + gj] = dAromPtr[sRow + j];
+        out.pathLength[dRow + gj] = dPath[sRow + j];
+        out.canonical[dRow + gj] = dCanonPtr[sRow + j];
+      }
+    }
   }
   std::set<int> borrowerGroups;
   for (const int t : toksWithSrc) borrowerGroups.insert(tokGroups[t]);
