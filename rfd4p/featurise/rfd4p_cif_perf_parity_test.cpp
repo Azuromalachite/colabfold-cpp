@@ -466,6 +466,63 @@ static void testFreshChemistryAndIds(uint64_t& digest) {
   }
 }
 
+static void testReadAnnotationsAndCompBondFast() {
+  // Verify compBondTypeFast matches tables::COMP_BOND_ORDER_TO_TYPE for all known + fallback inputs.
+  for (const auto& [k, want] : tables::COMP_BOND_ORDER_TO_TYPE) {
+    const size_t colon = k.find(':');
+    const string ord = k.substr(0, colon);
+    const string ar = k.substr(colon + 1);
+    check(cif::compBondTypeFast(ord, ar) == want, "compBondTypeFast upper exact");
+    string ordLow = ord, arLow = ar;
+    for (char& c : ordLow) c = (char)std::tolower((unsigned char)c);
+    for (char& c : arLow) c = (char)std::tolower((unsigned char)c);
+    check(cif::compBondTypeFast(ordLow, arLow) == want, "compBondTypeFast lower exact");
+  }
+  check(cif::compBondTypeFast("", "") == tables::BT_SINGLE, "compBondTypeFast defaults SING:N");
+  check(cif::compBondTypeFast("DELO", "Y") == tables::BT_ANY, "compBondTypeFast unknown -> BT_ANY");
+
+  // Legacy 2-col (idx0, val0) promotion + CATH fallback + 3-wide coords + basepairs + masks + >7-char atom name.
+  const string annCif =
+      "data_ann\n"
+      "loop_\n_chem_comp_atom.comp_id\n_chem_comp_atom.atom_id\n"
+      "_chem_comp_atom.pdbx_aromatic_flag\n_chem_comp_atom.pdbx_leaving_atom_flag\n"
+      "LIG VERYLONGATOM Y Y\n"
+      "loop_\n_chem_comp_bond.comp_id\n_chem_comp_bond.atom_id_1\n_chem_comp_bond.atom_id_2\n"
+      "_chem_comp_bond.value_order\n_chem_comp_bond.pdbx_aromatic_flag\n"
+      "LIG C1 VERYLONGATOM DOUB Y\n"
+      "loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n"
+      "_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+      "_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+      "_atom_site.condition_cath-label_1_residue\n_atom_site.mask_index_1_residue\n"
+      "HETATM 1 C C1 LIG A 1 0.0 0.0 0.0 1.10.8.10 1\n"
+      "HETATM 2 C VERYLONGATOM LIG A 1 1.4 0.0 0.0 1.10.8.10 0\n"
+      "loop_\n_condition_hotspot_1_atom.idx0\n_condition_hotspot_1_atom.val0\n"
+      "0 1\n1 0\n"
+      "loop_\n_condition_coordinate_1_atom.idx0\n_condition_coordinate_1_atom.val0\n"
+      "_condition_coordinate_1_atom.val1\n_condition_coordinate_1_atom.val2\n"
+      "0 1.5 2.5 3.5\n"
+      "loop_\n_condition_basepair_2_residue.idx0\n_condition_basepair_2_residue.idx1\n"
+      "0 1\n";
+  const cif::Block blk = cif::parseBlock(annCif);
+  cif::AtomSite site = cif::readAtomSite(blk);
+  cif::deriveChemistry(site, blk);
+  check(site.isAromatic[1] == 1 && site.isLeavingAtom[1] == 1, "deriveChemistry >7-char atom flags");
+  const cif::Annotations ann = cif::readAnnotations(site, blk, site.selected);
+  check(ann.ints.at("condition_hotspot_1_atom") == vector<int>({1, 0}), "legacy 2-col promotion");
+  check(ann.ints.at("condition_index_1_residue") == vector<int>({1, 0}), "mask_index_1_residue rewrite");
+  check(!ann.ints.count("mask_index_1_residue"), "mask_index_1_residue erased");
+  check(ann.strings.at("condition_cath-label_1_residue")[0] == "1.10.8.10", "CATH text column");
+  check(ann.floats.at("condition_coordinate_1_atom")[0] == 1.5 &&
+        ann.floats.at("condition_coordinate_1_atom")[2] == 3.5, "3-wide coordinate annotation");
+  check(ann.strings.at("condition_basepair-partners_1_atom")[0] == "1" &&
+        ann.strings.at("condition_basepair-partners_1_atom")[1] == "0", "basepair partners");
+  // Empty selected must omit 1-body keys (matching original loop semantics).
+  const cif::Annotations emptyAnn = cif::readAnnotations(site, blk, {});
+  check(!emptyAnn.ints.count("condition_hotspot_1_atom"), "empty selected omits 1-body keys");
+  const vector<cif::Bond> bs = cif::buildBonds(site, blk, nullptr, false);
+  check(bs.size() == 1 && bs[0].type == tables::BT_AROMATIC_DOUBLE, "buildBonds >7-char atom overlay");
+}
+
 int main(int argc, char** argv) {
   if (argc == 2) {
     const string mode = argv[1];
@@ -505,6 +562,7 @@ int main(int argc, char** argv) {
   testTokenizerAndParseBlock(digest);
   testBondRowsKnuthR(digest);
   testFreshChemistryAndIds(digest);
+  testReadAnnotationsAndCompBondFast();
 
   std::printf("PASS rfd4p_cif_perf_parity_test DIGEST=%016llx\n", (unsigned long long)digest);
   return 0;

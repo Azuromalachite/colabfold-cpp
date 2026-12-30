@@ -719,6 +719,71 @@ struct AtomSite {
  * which is not cosmetic: a ligand's `label_seq_id` is `.` and so -1 for every one of its atoms,
  * which would collapse a whole het group into one residue.
  */
+inline uint64_t packAtomKey7(std::string_view s) {
+  const size_t n = s.size();
+  if (n > 7) return 0;
+  uint64_t k = (uint64_t)(n + 1) << 56;
+  for (size_t i = 0; i < n; ++i) k |= (uint64_t)(unsigned char)s[i] << (8 * i);
+  return k;
+}
+
+inline int compBondTypeFast(std::string_view orderRaw, std::string_view aromRaw) {
+  const std::string_view o = orderRaw.empty() ? std::string_view("SING") : orderRaw;
+  const std::string_view a = aromRaw.empty() ? std::string_view("N") : aromRaw;
+  if (o.size() != 4 || a.size() != 1) return tables::BT_ANY;
+  const char a0 = (a[0] >= 'a' && a[0] <= 'z') ? (char)(a[0] - 32) : a[0];
+  if (a0 != 'N' && a0 != 'Y') return tables::BT_ANY;
+  auto up = [](char c) -> char { return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c; };
+  const uint32_t tag = ((uint32_t)(unsigned char)up(o[0]) << 24) |
+                       ((uint32_t)(unsigned char)up(o[1]) << 16) |
+                       ((uint32_t)(unsigned char)up(o[2]) << 8) |
+                       (uint32_t)(unsigned char)up(o[3]);
+  constexpr uint32_t kSING = ((uint32_t)'S' << 24) | ((uint32_t)'I' << 16) | ((uint32_t)'N' << 8) | 'G';
+  constexpr uint32_t kDOUB = ((uint32_t)'D' << 24) | ((uint32_t)'O' << 16) | ((uint32_t)'U' << 8) | 'B';
+  constexpr uint32_t kTRIP = ((uint32_t)'T' << 24) | ((uint32_t)'R' << 16) | ((uint32_t)'I' << 8) | 'P';
+  constexpr uint32_t kQUAD = ((uint32_t)'Q' << 24) | ((uint32_t)'U' << 16) | ((uint32_t)'A' << 8) | 'D';
+  constexpr uint32_t kAROM = ((uint32_t)'A' << 24) | ((uint32_t)'R' << 16) | ((uint32_t)'O' << 8) | 'M';
+  if (a0 == 'N') {
+    if (tag == kSING) return tables::BT_SINGLE;
+    if (tag == kDOUB) return tables::BT_DOUBLE;
+    if (tag == kTRIP) return tables::BT_TRIPLE;
+    if (tag == kQUAD) return tables::BT_QUADRUPLE;
+    if (tag == kAROM) return tables::BT_AROMATIC;
+  } else {
+    if (tag == kSING) return tables::BT_AROMATIC_SINGLE;
+    if (tag == kDOUB) return tables::BT_AROMATIC_DOUBLE;
+    if (tag == kTRIP) return tables::BT_AROMATIC_TRIPLE;
+    if (tag == kAROM) return tables::BT_AROMATIC;
+  }
+  return tables::BT_ANY;
+}
+
+struct StdAromaticSet {
+  std::unordered_set<uint64_t> packed;
+  std::unordered_set<string> wide;
+  bool contains(const string& atomName) const {
+    if (const uint64_t pk = packAtomKey7(atomName)) return packed.count(pk) != 0;
+    return wide.count(atomName) != 0;
+  }
+};
+
+inline const std::unordered_map<string, StdAromaticSet>& staticStdAromaticByRes() {
+  static const auto tbl = [] {
+    std::unordered_map<string, StdAromaticSet> m;
+    for (const string& entry : tables::STD_RESIDUE_AROMATIC) {
+      const size_t colon = entry.find(':');
+      if (colon == string::npos) continue;
+      const string res = entry.substr(0, colon);
+      const string atom = entry.substr(colon + 1);
+      auto& s = m[res];
+      if (const uint64_t pk = packAtomKey7(atom)) s.packed.insert(pk);
+      else s.wide.insert(atom);
+    }
+    return m;
+  }();
+  return tbl;
+}
+
 inline void deriveChemistry(AtomSite& a, const Block& block) {
   auto table = [&](const char* cat, const char* col) -> const vector<string>* {
     auto c = block.find(cat);
@@ -727,7 +792,7 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
     return it == c->second.end() ? nullptr : &it->second;
   };
   // `_chem_comp.type`, by component id.
-  std::unordered_map<string, string> compType;
+  std::unordered_map<std::string_view, string> compType;
   if (const vector<string>* ids = table("chem_comp", "id")) {
     const vector<string>* types = table("chem_comp", "type");
     if (!types) types = table("chem_comp", "pdbx_type");
@@ -739,26 +804,43 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
       compType[(*ids)[i]] = std::move(up);
     }
   }
-  // `_chem_comp_atom`, by `<comp>:<atom>`.
-  std::unordered_map<string, bool> ccaArom, ccaLeaving;
+  // `_chem_comp_atom`, grouped by `comp_id` with packed uint64_t atom keys (bits: 1=hasAr, 2=isAr, 4=hasLv, 8=isLv).
+  struct CompAtomFlags {
+    std::unordered_map<uint64_t, uint8_t> packed;
+    std::unordered_map<std::string_view, uint8_t> wide;
+    uint8_t lookup(const string& atomName) const {
+      if (const uint64_t pk = packAtomKey7(atomName)) {
+        auto it = packed.find(pk);
+        return it == packed.end() ? 0 : it->second;
+      }
+      auto it = wide.find(atomName);
+      return it == wide.end() ? 0 : it->second;
+    }
+  };
+  std::unordered_map<std::string_view, CompAtomFlags> ccaByComp;
   if (const vector<string>* cids = table("chem_comp_atom", "comp_id")) {
     const vector<string>* aids = table("chem_comp_atom", "atom_id");
     const vector<string>* aroms = table("chem_comp_atom", "pdbx_aromatic_flag");
     const vector<string>* leavs = table("chem_comp_atom", "pdbx_leaving_atom_flag");
-    if (aids) {
-      const size_t lim = std::min(cids->size(), aids->size());
-      if (aroms) ccaArom.reserve(lim);
-      if (leavs) ccaLeaving.reserve(lim);
-    }
+    std::string_view prevCid;
+    CompAtomFlags* prevFlags = nullptr;
     for (size_t i = 0; aids && i < cids->size() && i < aids->size(); ++i) {
       // An unset flag says nothing: a raw RCSB file's `_chem_comp_atom` has no flag columns, and
       // a fetched entry merged into it pads them with '?'.
       auto flag = [](const vector<string>* v, size_t idx) { return v && idx < v->size() && ((*v)[idx] == "Y" || (*v)[idx] == "N"); };
       const bool hasAr = flag(aroms, i), hasLv = flag(leavs, i);
       if (!hasAr && !hasLv) continue;
-      const string key = (*cids)[i] + ":" + (*aids)[i];
-      if (hasAr) ccaArom[key] = (*aroms)[i] == "Y";
-      if (hasLv) ccaLeaving[key] = (*leavs)[i] == "Y";
+      const std::string_view cid = (*cids)[i];
+      if (!prevFlags || cid != prevCid) {
+        prevCid = cid;
+        prevFlags = &ccaByComp[cid];
+      }
+      uint8_t& slot = [&]() -> uint8_t& {
+        if (const uint64_t pk = packAtomKey7((*aids)[i])) return prevFlags->packed[pk];
+        return prevFlags->wide[(*aids)[i]];
+      }();
+      if (hasAr) slot = (uint8_t)((slot & ~3u) | 1u | ((*aroms)[i] == "Y" ? 2u : 0u));
+      if (hasLv) slot = (uint8_t)((slot & ~12u) | 4u | ((*leavs)[i] == "Y" ? 8u : 0u));
     }
   }
   // `_entity.type` and `_entity_poly`, which say what KIND of chain each one is.
@@ -801,14 +883,15 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
   a.isLeavingAtom.assign(a.n, 0);
   a.chainType.assign(a.n, 0);
   a.isPolymer.assign(a.n, 0);
-  const bool hasCcaArom = !ccaArom.empty();
-  const bool hasCcaLeaving = !ccaLeaving.empty();
-  string key, up;
-  key.reserve(16);
+  const bool hasCca = !ccaByComp.empty();
+  const auto& stdAromTbl = staticStdAromaticByRes();
+  string up;
   up.reserve(4);
-  string prevRes;
+  std::string_view prevRes;
   bool havePrevRes = false;
-  bool prevIsAA = false, prevIsDNA = false, prevIsRNA = false, prevHasStdArom = false;
+  bool prevIsAA = false, prevIsDNA = false, prevIsRNA = false;
+  const CompAtomFlags* prevCca = nullptr;
+  const StdAromaticSet* prevStdArom = nullptr;
   string prevCompType;
   for (size_t k = 0; k < a.n; ++k) {
     const string& rn = a.resName[k];
@@ -819,8 +902,14 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
       prevIsAA = tables::AA_RESIDUES.count(rn) != 0;
       prevIsDNA = !prevIsAA && tables::DNA_RESIDUES.count(rn) != 0;
       prevIsRNA = !prevIsAA && !prevIsDNA && tables::RNA_RESIDUES.count(rn) != 0;
-      prevHasStdArom = (rn == "HIS" || rn == "PHE" || rn == "TRP" || rn == "TYR" ||
-                        rn == "A" || rn == "G" || rn == "DA" || rn == "DG");
+      if (hasCca) {
+        auto it = ccaByComp.find(rn);
+        prevCca = it == ccaByComp.end() ? nullptr : &it->second;
+      } else {
+        prevCca = nullptr;
+      }
+      auto sa = stdAromTbl.find(rn);
+      prevStdArom = sa == stdAromTbl.end() ? nullptr : &sa->second;
       auto ct = compType.find(rn);
       if (ct != compType.end()) prevCompType = ct->second;
       else if (rn == "GLY") prevCompType = "PEPTIDE LINKING";
@@ -829,28 +918,15 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
       else if (prevIsRNA) prevCompType = "RNA LINKING";
       else prevCompType = "NON-POLYMER";
     }
-    if (hasCcaArom || hasCcaLeaving || prevHasStdArom) {
-      key.clear();
-      key.append(rn);
-      key.push_back(':');
-      key.append(an);
+    const uint8_t flags = prevCca ? prevCca->lookup(an) : 0;
+    if (flags & 1u) {
+      a.isAromatic[k] = (flags & 2u) ? 1 : 0;
+    } else if (prevStdArom) {
+      a.isAromatic[k] = prevStdArom->contains(an) ? 1 : 0;
     }
-    if (hasCcaArom) {
-      auto ar = ccaArom.find(key);
-      a.isAromatic[k] = ar != ccaArom.end() ? (ar->second ? 1 : 0)
-                                            : (prevHasStdArom && tables::STD_RESIDUE_AROMATIC.count(key) ? 1 : 0);
-    } else if (prevHasStdArom) {
-      a.isAromatic[k] = tables::STD_RESIDUE_AROMATIC.count(key) ? 1 : 0;
-    }
-    bool foundLeaving = false;
-    if (hasCcaLeaving) {
-      auto lv = ccaLeaving.find(key);
-      if (lv != ccaLeaving.end()) {
-        a.isLeavingAtom[k] = lv->second ? 1 : 0;
-        foundLeaving = true;
-      }
-    }
-    if (!foundLeaving) {
+    if (flags & 4u) {
+      a.isLeavingAtom[k] = (flags & 8u) ? 1 : 0;
+    } else {
       const bool aa = prevIsAA && an == "OXT";
       const bool na = (prevIsRNA || prevIsDNA) && an == "OP3";
       a.isLeavingAtom[k] = (aa || na) ? 1 : 0;
@@ -880,8 +956,8 @@ inline void deriveChemistry(AtomSite& a, const Block& block) {
   }
 
   // The chain type is decided ONCE a chain, from its FIRST atom, and applied to all of them.
-  std::unordered_map<string, int> byChain;
-  string prevChain;
+  std::unordered_map<std::string_view, int> byChain;
+  std::string_view prevChain;
   bool havePrevChain = false;
   for (size_t k = 0; k < a.n; ++k) {
     const string& cid = a.chainId[k];
@@ -1127,20 +1203,21 @@ struct Annotations {
   std::map<string, vector<string>> strings;
 };
 
-inline Annotations readAnnotations(const AtomSite& a, Block block,
+inline Annotations readAnnotations(const AtomSite& a, const Block& block,
                                    const vector<size_t>& selected) {
   Annotations out;
   auto cat = block.find("atom_site");
   if (cat == block.end()) return out;
-  // An older file keeps a one-value annotation in a `loop_` of its own, keyed by `idx0`: it becomes an
-  // `_atom_site` column here. (Such a file's `mask_*` loops have no effect upstream, so they are left.)
-  for (auto c = block.begin(); c != block.end();) {
-    const auto& [name, loop] = *c;
+  // An older file keeps a one-value annotation in a `loop_` of its own, keyed by `idx0`: promote it
+  // into a local overlay instead of deep-copying the entire mmCIF `Block`.
+  std::map<string, vector<string>> promoted;
+  for (const auto& [name, loop] : block) {
     const bool annotation = name.rfind("condition_", 0) == 0 || name.rfind("annotation_", 0) == 0;
-    if (!annotation || loop.size() != 2 || !loop.count("idx0") || !loop.count("val0")) { ++c; continue; }
+    if (!annotation || loop.size() != 2 || !loop.count("idx0") || !loop.count("val0")) continue;
     const vector<string>& idx0 = loop.at("idx0");
     const vector<string>& val0 = loop.at("val0");
-    vector<string>& column = cat->second[name];
+    vector<string>& column = promoted[name];
+    if (auto ex = cat->second.find(name); ex != cat->second.end()) column = ex->second;
     const bool pair = name == "annotation_src-atom-index_1_atom" || name == "condition_basepair-partners_1_atom";
     for (size_t r = 0; r < idx0.size() && r < val0.size(); ++r) {
       const int i = pair ? basepairIndex(idx0[r]) : safeInt(idx0[r], -1);
@@ -1152,10 +1229,10 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
       column.resize(selected.back() + 1);
       column[selected[i]] = val0[r];
     }
-    c = block.erase(c);
   }
-  const auto& cols = cat->second;
-  for (const auto& [name, values] : cols) {
+  static const string EMPTY_S;
+  const size_t nSel = selected.size();
+  auto consume1Body = [&](const string& name, const vector<string>& values) {
     const tables::AnnotationSpec* spec = nullptr;
     tables::AnnotationSpec derived{"", 1, 0, ""};
     auto known = tables::ANNOTATIONS_1BODY.find(name);
@@ -1168,24 +1245,67 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
     } else if (name.rfind("mask_sequence-probability-", 0) == 0 || name == "atomize") {
       derived = {"bool", 1, 0, ""};
       spec = &derived;
-    } else if (name == "condition_cath-label_1_residue" && !block.count(name)) {
+    } else if (name == "condition_cath-label_1_residue" && (!block.count(name) || promoted.count(name))) {
       derived = {"str", 1, 0, "x.x.x.x"};
       spec = &derived;
     }
-    if (!spec || spec->cols != 1) continue;
-    const string type = spec->type;
-    for (size_t k = 0; k < selected.size(); ++k) {
-      const string raw = selected[k] < values.size() ? values[selected[k]] : string();
-      if (name == "annotation_src-atom-index_1_atom") out.ints[name].push_back(basepairIndex(raw));
-      else if (type == "int") out.ints[name].push_back(safeInt(raw, (int)spec->fallback));
-      else if (type == "bool") out.ints[name].push_back(safeBool(raw, spec->fallback != 0) ? 1 : 0);
-      else if (type == "float") out.floats[name].push_back(safeFloat(raw, spec->fallback));
-      else out.strings[name].push_back(unset(raw) ? string(spec->text) : raw);
+    if (!spec || spec->cols != 1 || nSel == 0) return;
+    const size_t vSize = values.size();
+    const char* const type = spec->type;
+    if (name == "annotation_src-atom-index_1_atom") {
+      vector<int>& dst = out.ints[name];
+      dst.reserve(dst.size() + nSel);
+      for (size_t k = 0; k < nSel; ++k) {
+        const size_t row = selected[k];
+        dst.push_back(basepairIndex(row < vSize ? values[row] : EMPTY_S));
+      }
+    } else if (std::strcmp(type, "int") == 0) {
+      const int fb = (int)spec->fallback;
+      vector<int>& dst = out.ints[name];
+      dst.reserve(dst.size() + nSel);
+      for (size_t k = 0; k < nSel; ++k) {
+        const size_t row = selected[k];
+        dst.push_back(safeInt(row < vSize ? values[row] : EMPTY_S, fb));
+      }
+    } else if (std::strcmp(type, "bool") == 0) {
+      const bool fb = spec->fallback != 0;
+      vector<int>& dst = out.ints[name];
+      dst.reserve(dst.size() + nSel);
+      for (size_t k = 0; k < nSel; ++k) {
+        const size_t row = selected[k];
+        dst.push_back(safeBool(row < vSize ? values[row] : EMPTY_S, fb) ? 1 : 0);
+      }
+    } else if (std::strcmp(type, "float") == 0) {
+      const double fb = spec->fallback;
+      vector<double>& dst = out.floats[name];
+      dst.reserve(dst.size() + nSel);
+      for (size_t k = 0; k < nSel; ++k) {
+        const size_t row = selected[k];
+        dst.push_back(safeFloat(row < vSize ? values[row] : EMPTY_S, fb));
+      }
+    } else {
+      const string fbText(spec->text);
+      vector<string>& dst = out.strings[name];
+      dst.reserve(dst.size() + nSel);
+      for (size_t k = 0; k < nSel; ++k) {
+        const size_t row = selected[k];
+        const string& raw = row < vSize ? values[row] : EMPTY_S;
+        dst.push_back(unset(raw) ? fbText : raw);
+      }
     }
+  };
+  const auto& cols = cat->second;
+  for (const auto& [name, values] : cols) {
+    if (!promoted.empty() && promoted.count(name)) continue;
+    consume1Body(name, values);
+  }
+  for (const auto& [name, values] : promoted) {
+    consume1Body(name, values);
   }
   // The three-wide categories, each its own `loop_` keyed by `idx0`.
   for (const auto& [name, spec] : tables::ANNOTATIONS_1BODY) {
     if (spec.cols == 1) continue;
+    if (!promoted.empty() && promoted.count(name)) continue;
     auto c = block.find(name);
     if (c == block.end()) continue;
     vector<double>& arr = out.floats[name];
@@ -1197,15 +1317,18 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
     const vector<string>* idx0 = col("idx0");
     const vector<string>* val0 = col("val0");
     const size_t rows = idx0 ? idx0->size() : (val0 ? val0->size() : 0);
+    vector<const vector<string>*> valCols((size_t)spec.cols, nullptr);
+    for (int ch = 0; ch < spec.cols; ++ch) valCols[(size_t)ch] = col("val" + std::to_string(ch));
+    const bool isInt = std::strcmp(spec.type, "int") == 0;
+    const int fbInt = (int)spec.fallback;
     for (size_t r = 0; r < rows; ++r) {
       const int atomIdx = idx0 ? safeInt((*idx0)[r], -1) : (int)r;
       if (atomIdx < 0 || atomIdx >= (int)a.n) continue;
+      double* dst = arr.data() + (size_t)atomIdx * (size_t)spec.cols;
       for (int ch = 0; ch < spec.cols; ++ch) {
-        const vector<string>* v = col("val" + std::to_string(ch));
-        const string raw = v && r < v->size() ? (*v)[r] : string();
-        arr[(size_t)atomIdx * spec.cols + ch] =
-            string(spec.type) == "int" ? (double)safeInt(raw, (int)spec.fallback)
-                                       : safeFloat(raw, spec.fallback);
+        const vector<string>* v = valCols[(size_t)ch];
+        const string& raw = v && r < v->size() ? (*v)[r] : EMPTY_S;
+        dst[ch] = isInt ? (double)safeInt(raw, fbInt) : safeFloat(raw, spec.fallback);
       }
     }
   }
@@ -1234,23 +1357,26 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
       vector<int>& src = out.ints["annotation_src-atom-index_1_atom"];
       src.resize(a.n);
       for (size_t k = 0; k < a.n; ++k) src[k] = (int)k;
-      out.strings["condition_basepair-partners_1_atom"] = partners;
+      out.strings["condition_basepair-partners_1_atom"] = std::move(partners);
     }
   }
   // Upstream's read aliases (conditions.py), which its first release's binder inputs are written in.
-  for (const string what : {"hotspot_1_atom", "pistack_1_atom", "hydrophobic_1_atom"}) {
-    const auto it = cols.find("mask_" + what);
-    if (it == cols.end() || out.ints.count("condition_" + what)) continue;
-    vector<int>& flags = out.ints["condition_" + what];
+  for (const char* what : {"hotspot_1_atom", "pistack_1_atom", "hydrophobic_1_atom"}) {
+    const string maskKey = string("mask_") + what;
+    const auto it = cols.find(maskKey);
+    const string condKey = string("condition_") + what;
+    if (it == cols.end() || out.ints.count(condKey)) continue;
+    vector<int>& flags = out.ints[condKey];
+    flags.reserve(flags.size() + nSel);
     for (const size_t row : selected) flags.push_back(row < it->second.size() && safeBool(it->second[row]));
   }
   // The legacy masks, which REPLACE the condition columns they shadow.
-  if (out.ints.count("mask_index_1_residue")) {
-    out.ints["condition_index_1_residue"] = out.ints["mask_index_1_residue"];
-    out.ints.erase("mask_index_1_residue");
+  if (auto mi = out.ints.find("mask_index_1_residue"); mi != out.ints.end()) {
+    out.ints["condition_index_1_residue"] = std::move(mi->second);
+    out.ints.erase(mi);
   }
-  if (out.ints.count("mask_sequence_1_residue")) {
-    const vector<int> mask = out.ints["mask_sequence_1_residue"];
+  if (auto ms = out.ints.find("mask_sequence_1_residue"); ms != out.ints.end()) {
+    const vector<int>& mask = ms->second;
     vector<string> seq(a.n);
     auto existing = out.strings.find("condition_sequence_1_residue");
     for (size_t i = 0; i < a.n; ++i) {
@@ -1258,17 +1384,19 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
       const bool have = existing != out.strings.end() && existing->second[i] != "<M>";
       seq[i] = have ? existing->second[i] : a.resName[i];
     }
-    out.strings["condition_sequence_1_residue"] = seq;
-    out.ints.erase("mask_sequence_1_residue");
+    out.strings["condition_sequence_1_residue"] = std::move(seq);
+    out.ints.erase(ms);
   }
-  if (out.ints.count("mask_coordinate_1_atom")) {
-    const vector<int> mask = out.ints["mask_coordinate_1_atom"];
+  if (auto mc = out.ints.find("mask_coordinate_1_atom"); mc != out.ints.end()) {
+    const vector<int>& mask = mc->second;
     vector<double>& crd = out.floats["condition_coordinate_1_atom"];
-    const vector<double> existing = crd;
+    const bool hasExisting = crd.size() == a.n * 3;
+    vector<double> existing;
+    if (hasExisting) existing = std::move(crd);
     crd.assign(a.n * 3, NAN);
     for (size_t i = 0; i < a.n; ++i) {
       if (!mask[i]) continue;
-      if (existing.size() == a.n * 3) {
+      if (hasExisting) {
         for (int ch = 0; ch < 3; ++ch) crd[i * 3 + ch] = existing[i * 3 + ch];
       } else {
         crd[i * 3] = a.x[i];
@@ -1276,7 +1404,7 @@ inline Annotations readAnnotations(const AtomSite& a, Block block,
         crd[i * 3 + 2] = a.z[i];
       }
     }
-    out.ints.erase("mask_coordinate_1_atom");
+    out.ints.erase(mc);
   }
   return out;
 }
@@ -1430,7 +1558,42 @@ inline void keepSite(AtomSite& a, const vector<bool>& keep) {
 struct ResBondMatrix {
   int numAtoms = 0;
   std::unordered_map<string, int> atomSlot;
+  vector<uint64_t> packedKeys;
+  vector<int> packedVals;
+  uint32_t packedMask = 0;
   vector<int8_t> mat;  // numAtoms x numAtoms, -1 if unbonded else bond type
+
+  void buildPackedIndex() {
+    size_t cap = 8;
+    while (cap < atomSlot.size() * 2 + 2) cap <<= 1;
+    packedKeys.assign(cap, 0);
+    packedVals.assign(cap, -1);
+    packedMask = (uint32_t)(cap - 1);
+    for (const auto& [nm, slot] : atomSlot) {
+      const uint64_t pk = packAtomKey7(nm);
+      if (!pk) continue;
+      uint32_t h = (uint32_t)((pk * 11400714819323198485ULL) >> 32) & packedMask;
+      while (packedKeys[h] != 0) h = (h + 1) & packedMask;
+      packedKeys[h] = pk;
+      packedVals[h] = slot;
+    }
+  }
+
+  int findSlot(const string& nm) const {
+    if (const uint64_t pk = packAtomKey7(nm)) {
+      if (!packedKeys.empty()) {
+        uint32_t h = (uint32_t)((pk * 11400714819323198485ULL) >> 32) & packedMask;
+        while (true) {
+          const uint64_t cur = packedKeys[h];
+          if (cur == pk) return packedVals[h];
+          if (cur == 0) return -1;
+          h = (h + 1) & packedMask;
+        }
+      }
+    }
+    auto it = atomSlot.find(nm);
+    return it == atomSlot.end() ? -1 : it->second;
+  }
 };
 
 inline const std::unordered_map<string, ResBondMatrix>& staticCcdBondMatrices() {
@@ -1450,6 +1613,7 @@ inline const std::unordered_map<string, ResBondMatrix>& staticCcdBondMatrices() 
         rbm.mat[(size_t)u * (size_t)rbm.numAtoms + (size_t)v] = (int8_t)b[2];
         rbm.mat[(size_t)v * (size_t)rbm.numAtoms + (size_t)u] = (int8_t)b[2];
       }
+      rbm.buildPackedIndex();
       m.emplace(res, std::move(rbm));
     }
     return m;
@@ -1476,19 +1640,15 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
     const vector<string>* a2s = table("chem_comp_bond", "atom_id_2");
     const vector<string>* orders = table("chem_comp_bond", "value_order");
     const vector<string>* aroms = table("chem_comp_bond", "pdbx_aromatic_flag");
-    std::unordered_map<string, vector<std::tuple<string, string, int>>> fileEdges;
+    std::unordered_map<std::string_view, vector<std::tuple<std::string_view, std::string_view, int>>> fileEdges;
     for (size_t i = 0; a1s && a2s && i < comps->size() && i < a1s->size() && i < a2s->size(); ++i) {
-      const string& x = (*a1s)[i];
-      const string& y = (*a2s)[i];
-      string order = orders && i < orders->size() && !(*orders)[i].empty() ? (*orders)[i] : "SING";
-      string arom = aroms && i < aroms->size() && !(*aroms)[i].empty() ? (*aroms)[i] : "N";
-      for (char& ch : order) ch = (char)toupper((unsigned char)ch);
-      for (char& ch : arom) ch = (char)toupper((unsigned char)ch);
-      auto it = tables::COMP_BOND_ORDER_TO_TYPE.find(order + ":" + arom);
-      const int bt = it == tables::COMP_BOND_ORDER_TO_TYPE.end() ? tables::BT_ANY : it->second;
-      fileEdges[(*comps)[i]].emplace_back(x, y, bt);
+      const std::string_view orderSv = orders && i < orders->size() ? std::string_view((*orders)[i]) : std::string_view();
+      const std::string_view aromSv = aroms && i < aroms->size() ? std::string_view((*aroms)[i]) : std::string_view();
+      const int bt = compBondTypeFast(orderSv, aromSv);
+      fileEdges[(*comps)[i]].emplace_back((*a1s)[i], (*a2s)[i], bt);
     }
-    for (const auto& [comp, edges] : fileEdges) {
+    for (const auto& [compSv, edges] : fileEdges) {
+      const string comp(compSv);
       ResBondMatrix rbm;
       auto stIt = staticBonds.find(comp);
       if (stIt != staticBonds.end()) {
@@ -1497,8 +1657,9 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
       }
       for (const auto& [x, y, bt] : edges) {
         (void)bt;
-        if (!rbm.atomSlot.count(x)) rbm.atomSlot[x] = rbm.numAtoms++;
-        if (!rbm.atomSlot.count(y)) rbm.atomSlot[y] = rbm.numAtoms++;
+        const string xs(x), ys(y);
+        if (!rbm.atomSlot.count(xs)) rbm.atomSlot[xs] = rbm.numAtoms++;
+        if (!rbm.atomSlot.count(ys)) rbm.atomSlot[ys] = rbm.numAtoms++;
       }
       rbm.mat.assign((size_t)rbm.numAtoms * (size_t)rbm.numAtoms, (int8_t)-1);
       if (stIt != staticBonds.end()) {
@@ -1510,10 +1671,11 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
         }
       }
       for (const auto& [x, y, bt] : edges) {
-        const int u = rbm.atomSlot[x], v = rbm.atomSlot[y];
+        const int u = rbm.atomSlot[string(x)], v = rbm.atomSlot[string(y)];
         rbm.mat[(size_t)u * (size_t)rbm.numAtoms + (size_t)v] = (int8_t)bt;
         rbm.mat[(size_t)v * (size_t)rbm.numAtoms + (size_t)u] = (int8_t)bt;
       }
+      rbm.buildPackedIndex();
       overlayBonds.emplace(comp, std::move(rbm));
     }
   }
@@ -1550,21 +1712,18 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
         return h;
       }
     };
-    std::unordered_map<AtomKey, int, AtomKeyHash> lastAtomIdx;
-    bool builtIndex = false;
+    struct ConnQuery {
+      size_t row;
+      AtomKey end[2];
+    };
+    vector<ConnQuery> queries;
+    static const string EMPTY_S;
     for (size_t row = 0; row < types->size(); ++row) {
       if ((*types)[row] != "covale" && (*types)[row] != "metalc") continue;   // add_bond_types_from_struct_conn, both presets
       if (s1 && row < s1->size() && (*s1)[row] != "1_555") continue;
       if (s2 && row < s2->size() && (*s2)[row] != "1_555") continue;
-      if (!builtIndex) {
-        lastAtomIdx.reserve((size_t)n);
-        // Last match wins, matching the original forward scan.
-        for (int i = 0; i < n; ++i) lastAtomIdx[{a.chainId[i], a.resName[i], a.atomName[i], a.resId[i]}] = i;
-        builtIndex = true;
-      }
-      int found[2] = {-1, -1};
+      ConnQuery q{row, {}};
       for (int p = 0; p < 2; ++p) {
-        static const string EMPTY_S;
         const string& asym = pAsym[p] && row < pAsym[p]->size() ? (*pAsym[p])[row] : EMPTY_S;
         const string& comp = pComp[p] && row < pComp[p]->size() ? (*pComp[p])[row] : EMPTY_S;
         const string& lseq = pSeq[p] && row < pSeq[p]->size() ? (*pSeq[p])[row] : EMPTY_S;
@@ -1572,22 +1731,56 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
         const string& seq = (lseq == "." && !aseq.empty()) ? aseq : lseq;
         const int seqInt = safeInt(seq, -999999);
         const string& atomName = pAtom[p] && row < pAtom[p]->size() ? (*pAtom[p])[row] : EMPTY_S;
-        auto it = lastAtomIdx.find({asym, comp, atomName, seqInt});
-        if (it != lastAtomIdx.end()) found[p] = it->second;
+        q.end[p] = {asym, comp, atomName, seqInt};
       }
-      if (found[0] >= 0 && found[1] >= 0 && found[0] != found[1]) {
-        int bt;
-        if ((*types)[row] == "metalc") bt = tables::BT_COORDINATION;
-        else {
-          const string o = ord && row < ord->size() ? (*ord)[row] : string("?");
-          auto it = tables::STRUCT_CONN_ORDER_TO_TYPE.find(o);
-          if (it != tables::STRUCT_CONN_ORDER_TO_TYPE.end()) bt = it->second;
-          else if (o == "?" || o == "." || o.empty()) bt = links::inferLinkOrder(a, found[0], found[1], dict, !sanitize);
-          else links::refuse("Unsupported struct_conn bond order: '" + o + "'");
+      queries.push_back(q);
+    }
+    if (!queries.empty()) {
+      vector<std::pair<int, int>> matched(queries.size(), {-1, -1});
+      if (queries.size() <= 4) {
+        // Direct single-pass scan avoids an O(n) hash map for the typical 1-4 covalent/metal links.
+        for (int i = 0; i < n; ++i) {
+          const int ri = a.resId[i];
+          const string& ci = a.chainId[i];
+          const string& rni = a.resName[i];
+          const string& ani = a.atomName[i];
+          for (size_t qi = 0; qi < queries.size(); ++qi) {
+            for (int p = 0; p < 2; ++p) {
+              const AtomKey& k = queries[qi].end[p];
+              if (ri == k.seq && ci == k.ch && rni == k.res && ani == k.atom) {
+                (p == 0 ? matched[qi].first : matched[qi].second) = i;
+              }
+            }
+          }
         }
-        // Chemical preparation needs concrete orders.
-        if (sanitize && bt == tables::BT_ANY) bt = tables::BT_SINGLE;
-        linkRows.push_back({std::min(found[0], found[1]), std::max(found[0], found[1]), bt});
+      } else {
+        std::unordered_map<AtomKey, int, AtomKeyHash> lastAtomIdx;
+        lastAtomIdx.reserve((size_t)n);
+        for (int i = 0; i < n; ++i) lastAtomIdx[{a.chainId[i], a.resName[i], a.atomName[i], a.resId[i]}] = i;
+        for (size_t qi = 0; qi < queries.size(); ++qi) {
+          auto it0 = lastAtomIdx.find(queries[qi].end[0]);
+          auto it1 = lastAtomIdx.find(queries[qi].end[1]);
+          if (it0 != lastAtomIdx.end()) matched[qi].first = it0->second;
+          if (it1 != lastAtomIdx.end()) matched[qi].second = it1->second;
+        }
+      }
+      for (size_t qi = 0; qi < queries.size(); ++qi) {
+        const size_t row = queries[qi].row;
+        const int f0 = matched[qi].first, f1 = matched[qi].second;
+        if (f0 >= 0 && f1 >= 0 && f0 != f1) {
+          int bt;
+          if ((*types)[row] == "metalc") bt = tables::BT_COORDINATION;
+          else {
+            const string o = ord && row < ord->size() ? (*ord)[row] : string("?");
+            auto it = tables::STRUCT_CONN_ORDER_TO_TYPE.find(o);
+            if (it != tables::STRUCT_CONN_ORDER_TO_TYPE.end()) bt = it->second;
+            else if (o == "?" || o == "." || o.empty()) bt = links::inferLinkOrder(a, f0, f1, dict, !sanitize);
+            else links::refuse("Unsupported struct_conn bond order: '" + o + "'");
+          }
+          // Chemical preparation needs concrete orders.
+          if (sanitize && bt == tables::BT_ANY) bt = tables::BT_SINGLE;
+          linkRows.push_back({std::min(f0, f1), std::max(f0, f1), bt});
+        }
       }
     }
   }
@@ -1628,8 +1821,7 @@ inline vector<Bond> buildBonds(AtomSite& a, const Block& block, const vector<Blo
     int* slots = stackSlots;
     if (cnt > 128) { slotScratch.resize((size_t)cnt); slots = slotScratch.data(); }
     for (int k = 0; k < cnt; ++k) {
-      auto it = rbm->atomSlot.find(a.atomName[(size_t)(s + k)]);
-      slots[k] = it == rbm->atomSlot.end() ? -1 : it->second;
+      slots[k] = rbm->findSlot(a.atomName[(size_t)(s + k)]);
     }
     const int M = rbm->numAtoms;
     const int8_t* mat = rbm->mat.data();
@@ -1892,16 +2084,47 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
     return false;
   };
 
+  struct SmallWlKey {
+    uint8_t len = 0;
+    uint32_t v[5] = {0, 0, 0, 0, 0};
+    bool operator==(const SmallWlKey& o) const {
+      return len == o.len && v[0] == o.v[0] && v[1] == o.v[1] && v[2] == o.v[2] && v[3] == o.v[3] && v[4] == o.v[4];
+    }
+  };
+  struct SmallWlKeyHash {
+    size_t operator()(const SmallWlKey& k) const {
+      uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)k.len * 0xbf58476d1ce4e5b9ULL;
+      for (uint8_t i = 0; i < k.len; ++i) {
+        h ^= (uint64_t)k.v[i] + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      }
+      return (size_t)h;
+    }
+  };
+  auto sortSmallNb = [](uint32_t* a, size_t m) {
+    auto sw = [](uint32_t& x, uint32_t& y) { if (x > y) std::swap(x, y); };
+    if (m == 2) { sw(a[0], a[1]); }
+    else if (m == 3) { sw(a[0], a[1]); sw(a[1], a[2]); sw(a[0], a[1]); }
+    else if (m == 4) { sw(a[0], a[1]); sw(a[2], a[3]); sw(a[0], a[2]); sw(a[1], a[3]); sw(a[1], a[2]); }
+  };
+
   // Generic fast levelEntities accepting integer or string keys for level/lowerId/lowerEntity.
   auto levelEntitiesIntLower = [&](const vector<string>& level,
                                    const vector<int>& lowerId,
                                    const vector<string>& lowerEntity) -> vector<int> {
     std::unordered_map<std::string_view, vector<int>> membersByInst;
     vector<string> instances;
+    std::string_view prevLvl;
+    vector<int>* prevVec = nullptr;
     for (int i = 0; i < n; ++i) {
-      auto [it, inserted] = membersByInst.try_emplace(level[i]);
+      if (prevVec && level[i] == prevLvl) {
+        prevVec->push_back(i);
+        continue;
+      }
+      prevLvl = level[i];
+      auto [it, inserted] = membersByInst.try_emplace(prevLvl);
       if (inserted) instances.push_back(level[i]);
-      it->second.push_back(i);
+      prevVec = &it->second;
+      prevVec->push_back(i);
     }
     std::sort(instances.begin(), instances.end());
     vector<int> instOfAtom(n, -1);
@@ -1917,8 +2140,13 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
     std::unordered_map<std::string_view, uint32_t> labelIntern;
     uint32_t nextBaseId = 0;
     bool safeIntWl = true;
+    std::string_view prevEnt;
+    bool hasPrevEnt = false;
     for (int i = 0; i < n; ++i) {
-      auto [it, ins] = labelIntern.try_emplace(lowerEntity[i], nextBaseId);
+      if (hasPrevEnt && lowerEntity[i] == prevEnt) continue;
+      prevEnt = lowerEntity[i];
+      hasPrevEnt = true;
+      auto [it, ins] = labelIntern.try_emplace(prevEnt, nextBaseId);
       if (ins) {
         if (hasGrammarDelim(lowerEntity[i])) { safeIntWl = false; break; }
         ++nextBaseId;
@@ -1926,10 +2154,13 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
     }
     vector<int> result(n, 0);
     if (safeIntWl) {
+      std::unordered_map<SmallWlKey, uint32_t, SmallWlKeyHash> smallDict[3];
       std::unordered_map<vector<uint32_t>, uint32_t, VecU32Hash> iterDict[3];
+      uint32_t nextWlColor[3] = {0, 0, 0};
       std::unordered_map<InstSig, int, InstSigHash> sigToEntity;
       int nextEid = 0;
       vector<uint32_t> tupBuf;
+      vector<int> atomToNode(n, -1);
       for (size_t ii = 0; ii < instances.size(); ++ii) {
         const vector<int>& members = membersByInst[instances[ii]];
         std::unordered_map<int, int> nodeIdx;
@@ -1950,14 +2181,26 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
         const size_t V = nodes.size();
         vector<uint32_t> baseColors(V, 0);
         vector<uint8_t> hasLabel(V, 0);
+        hasPrevLid = false;
+        int prevNode = -1;
         for (int g : members) {
-          const int k = nodeIdx[lowerId[g]];
+          const int lid = lowerId[g];
+          int k;
+          if (hasPrevLid && lid == prevLid) {
+            k = prevNode;
+          } else {
+            prevLid = lid;
+            hasPrevLid = true;
+            k = nodeIdx[lid];
+            prevNode = k;
+          }
+          atomToNode[g] = k;
           if (!hasLabel[k]) { baseColors[k] = labelIntern[lowerEntity[g]]; hasLabel[k] = 1; }
         }
         vector<vector<int>> adj(V);
         for (size_t k = 0; k < V; ++k) adj[k].push_back((int)k);
         for (const auto& [u, v] : linksByInst[ii]) {
-          const int nu = nodeIdx[lowerId[u]], nv = nodeIdx[lowerId[v]];
+          const int nu = atomToNode[u], nv = atomToNode[v];
           if (nu == nv) continue;
           adj[nu].push_back(nv);
           adj[nv].push_back(nu);
@@ -1972,15 +2215,30 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
         vector<uint32_t> cur = baseColors;
         vector<uint32_t> nxt(V);
         for (int iter = 0; iter < 3; ++iter) {
+          auto& sdict = smallDict[iter];
           auto& dict = iterDict[iter];
+          uint32_t& nxtCol = nextWlColor[iter];
           for (size_t k = 0; k < V; ++k) {
             const auto& nb = adj[k];
-            tupBuf.resize(1 + nb.size());
-            tupBuf[0] = cur[k];
-            for (size_t q = 0; q < nb.size(); ++q) tupBuf[1 + q] = cur[nb[q]];
-            std::sort(tupBuf.begin() + 1, tupBuf.end());
-            auto [it, ins] = dict.try_emplace(tupBuf, (uint32_t)dict.size());
-            nxt[k] = it->second;
+            const size_t deg = nb.size();
+            if (deg <= 4) {
+              SmallWlKey sk;
+              sk.len = (uint8_t)(1 + deg);
+              sk.v[0] = cur[k];
+              for (size_t q = 0; q < deg; ++q) sk.v[1 + q] = cur[nb[q]];
+              sortSmallNb(sk.v + 1, deg);
+              auto [it, ins] = sdict.try_emplace(sk, nxtCol);
+              if (ins) ++nxtCol;
+              nxt[k] = it->second;
+            } else {
+              tupBuf.resize(1 + deg);
+              tupBuf[0] = cur[k];
+              for (size_t q = 0; q < deg; ++q) tupBuf[1 + q] = cur[nb[q]];
+              std::sort(tupBuf.begin() + 1, tupBuf.end());
+              auto [it, ins] = dict.try_emplace(tupBuf, nxtCol);
+              if (ins) ++nxtCol;
+              nxt[k] = it->second;
+            }
           }
           cur.swap(nxt);
         }
@@ -2059,10 +2317,18 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
     if (levelStr) {
       std::unordered_map<std::string_view, vector<int>> membersByInst;
       vector<string> instances;
+      std::string_view prevLvl;
+      vector<int>* prevVec = nullptr;
       for (int i = 0; i < n; ++i) {
-        auto [it, inserted] = membersByInst.try_emplace((*levelStr)[i]);
+        if (prevVec && (*levelStr)[i] == prevLvl) {
+          prevVec->push_back(i);
+          continue;
+        }
+        prevLvl = (*levelStr)[i];
+        auto [it, inserted] = membersByInst.try_emplace(prevLvl);
         if (inserted) instances.push_back((*levelStr)[i]);
-        it->second.push_back(i);
+        prevVec = &it->second;
+        prevVec->push_back(i);
       }
       std::sort(instances.begin(), instances.end());
       instMembers.resize(instances.size());
@@ -2073,10 +2339,19 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
     } else {
       std::unordered_map<int, vector<int>> membersByInst;
       vector<int> instances;
+      int prevLvl = 0;
+      vector<int>* prevVec = nullptr;
       for (int i = 0; i < n; ++i) {
-        auto [it, inserted] = membersByInst.try_emplace((*levelInt)[i]);
-        if (inserted) instances.push_back((*levelInt)[i]);
-        it->second.push_back(i);
+        const int cur = (*levelInt)[i];
+        if (prevVec && cur == prevLvl) {
+          prevVec->push_back(i);
+          continue;
+        }
+        prevLvl = cur;
+        auto [it, inserted] = membersByInst.try_emplace(cur);
+        if (inserted) instances.push_back(cur);
+        prevVec = &it->second;
+        prevVec->push_back(i);
       }
       std::sort(instances.begin(), instances.end());
       instMembers.resize(instances.size());
@@ -2092,32 +2367,51 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
       if (iu >= 0 && iu == instOfAtom[v]) linksByInst[iu].push_back({u, v});
     }
     // lowerEntity is non-negative ints (no grammar delimiters); safe for isomorphic uint32_t WL.
+    std::unordered_map<SmallWlKey, uint32_t, SmallWlKeyHash> smallDict[3];
     std::unordered_map<vector<uint32_t>, uint32_t, VecU32Hash> iterDict[3];
+    uint32_t nextWlColor[3] = {0, 0, 0};
     std::unordered_map<InstSig, int, InstSigHash> sigToEntity;
     int nextEid = 0;
     vector<int> result(n, 0);
     vector<uint32_t> tupBuf;
+    vector<int> atomToNode(n, -1);
     for (size_t ii = 0; ii < nInst; ++ii) {
       const vector<int>& members = instMembers[ii];
       std::unordered_map<std::string_view, int> nodeIdx;
       vector<std::string_view> nodes;
+      std::string_view prevLid;
+      bool hasPrevLid = false;
       for (int g : members) {
-        if (nodeIdx.try_emplace(lowerId[g], 0).second) nodes.push_back(lowerId[g]);
+        if (hasPrevLid && lowerId[g] == prevLid) continue;
+        prevLid = lowerId[g];
+        hasPrevLid = true;
+        if (nodeIdx.try_emplace(prevLid, 0).second) nodes.push_back(prevLid);
       }
       std::sort(nodes.begin(), nodes.end());
       for (size_t k = 0; k < nodes.size(); ++k) nodeIdx[nodes[k]] = (int)k;
       const size_t V = nodes.size();
       vector<uint32_t> baseColors(V, 0);
       vector<uint8_t> hasLabel(V, 0);
+      hasPrevLid = false;
+      int prevNode = -1;
       for (int g : members) {
-        const int k = nodeIdx[lowerId[g]];
+        int k;
+        if (hasPrevLid && lowerId[g] == prevLid) {
+          k = prevNode;
+        } else {
+          prevLid = lowerId[g];
+          hasPrevLid = true;
+          k = nodeIdx[prevLid];
+          prevNode = k;
+        }
+        atomToNode[g] = k;
         if (!hasLabel[k]) { baseColors[k] = (uint32_t)lowerEntity[g]; hasLabel[k] = 1; }
       }
       vector<vector<int>> adj(V);
       for (size_t k = 0; k < V; ++k) adj[k].push_back((int)k);
       vector<string> inter;
       for (const auto& [u, v] : linksByInst[ii]) {
-        const int nu = nodeIdx[lowerId[u]], nv = nodeIdx[lowerId[v]];
+        const int nu = atomToNode[u], nv = atomToNode[v];
         if (nu == nv) continue;
         adj[nu].push_back(nv);
         adj[nv].push_back(nu);
@@ -2137,15 +2431,30 @@ inline Ids computeIds(const AtomSite& a, const vector<Bond>& bonds) {
       vector<uint32_t> cur = baseColors;
       vector<uint32_t> nxt(V);
       for (int iter = 0; iter < 3; ++iter) {
+        auto& sdict = smallDict[iter];
         auto& dict = iterDict[iter];
+        uint32_t& nxtCol = nextWlColor[iter];
         for (size_t k = 0; k < V; ++k) {
           const auto& nb = adj[k];
-          tupBuf.resize(1 + nb.size());
-          tupBuf[0] = cur[k];
-          for (size_t q = 0; q < nb.size(); ++q) tupBuf[1 + q] = cur[nb[q]];
-          std::sort(tupBuf.begin() + 1, tupBuf.end());
-          auto [it, ins] = dict.try_emplace(tupBuf, (uint32_t)dict.size());
-          nxt[k] = it->second;
+          const size_t deg = nb.size();
+          if (deg <= 4) {
+            SmallWlKey sk;
+            sk.len = (uint8_t)(1 + deg);
+            sk.v[0] = cur[k];
+            for (size_t q = 0; q < deg; ++q) sk.v[1 + q] = cur[nb[q]];
+            sortSmallNb(sk.v + 1, deg);
+            auto [it, ins] = sdict.try_emplace(sk, nxtCol);
+            if (ins) ++nxtCol;
+            nxt[k] = it->second;
+          } else {
+            tupBuf.resize(1 + deg);
+            tupBuf[0] = cur[k];
+            for (size_t q = 0; q < deg; ++q) tupBuf[1 + q] = cur[nb[q]];
+            std::sort(tupBuf.begin() + 1, tupBuf.end());
+            auto [it, ins] = dict.try_emplace(tupBuf, nxtCol);
+            if (ins) ++nxtCol;
+            nxt[k] = it->second;
+          }
         }
         cur.swap(nxt);
       }
