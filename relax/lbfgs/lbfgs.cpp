@@ -292,6 +292,9 @@ int lbfgs(
         return LBFGSERR_INVALID_X_SSE;
     }
 #endif/*defined(USE_SSE)*/
+    if (m <= 0) {
+        return LBFGSERR_INVALIDPARAMETERS;
+    }
     if (param.epsilon < 0.) {
         return LBFGSERR_INVALID_EPSILON;
     }
@@ -367,7 +370,7 @@ int lbfgs(
         const size_t n_sz = (size_t)n;
         const size_t elem_sz = sizeof(lbfgsfloatval_t);
         const size_t pad = ((n_sz * elem_sz) % 4096u == 0u) ? 8u : 0u;
-        if (m < 0 || n_sz > SIZE_MAX - pad || (size_t)m > SIZE_MAX / 2u - 6u) {
+        if (n_sz > SIZE_MAX - pad || (size_t)m > SIZE_MAX / 2u - 6u) {
             ret = LBFGSERR_OUTOFMEMORY;
             goto lbfgs_exit;
         }
@@ -378,17 +381,21 @@ int lbfgs(
             goto lbfgs_exit;
         }
         const size_t vec_bytes = n_vecs * stride * elem_sz;
-        const size_t lm_bytes = (size_t)m * sizeof(iteration_data_t);
-        if ((size_t)m > SIZE_MAX / sizeof(iteration_data_t) || lm_bytes > SIZE_MAX - vec_bytes) {
+        /* An odd number of floats can end before the next pointer boundary. */
+        const size_t align = alignof(iteration_data_t);
+        const size_t gap = (align - vec_bytes % align) % align;
+        if (gap > SIZE_MAX - vec_bytes ||
+            (size_t)m > (SIZE_MAX - vec_bytes - gap) / sizeof(iteration_data_t)) {
             ret = LBFGSERR_OUTOFMEMORY;
             goto lbfgs_exit;
         }
-        const size_t pf_bytes = (0 < param.past) ? (size_t)param.past * elem_sz : 0u;
-        if ((0 < param.past && (size_t)param.past > SIZE_MAX / elem_sz) || pf_bytes > SIZE_MAX - (vec_bytes + lm_bytes)) {
+        const size_t lm_offset = vec_bytes + gap;
+        const size_t pf_offset = lm_offset + (size_t)m * sizeof(iteration_data_t);
+        if ((size_t)param.past > (SIZE_MAX - pf_offset) / elem_sz) {
             ret = LBFGSERR_OUTOFMEMORY;
             goto lbfgs_exit;
         }
-        slab = (lbfgsfloatval_t*)vecalloc(vec_bytes + lm_bytes + pf_bytes);
+        slab = (lbfgsfloatval_t*)vecalloc(pf_offset + (size_t)param.past * elem_sz);
         if (slab == NULL) {
             ret = LBFGSERR_OUTOFMEMORY;
             goto lbfgs_exit;
@@ -402,20 +409,17 @@ int lbfgs(
         if (use_owlqn) {
             pg = cur; cur += stride;
         }
-        lbfgsfloatval_t *lm_base = cur;
-        cur += (size_t)m * 2u * stride;
-        if (lm_bytes > 0) {
-            lm = (iteration_data_t*)(void*)cur;
-            for (i = 0; i < m; ++i) {
-                it = &lm[i];
-                it->alpha = 0;
-                it->ys = 0;
-                it->s = lm_base + (size_t)(2 * i) * stride;
-                it->y = lm_base + (size_t)(2 * i + 1) * stride;
-            }
+        unsigned char *base = (unsigned char*)(void*)slab;
+        lm = (iteration_data_t*)(void*)(base + lm_offset);
+        for (i = 0; i < m; ++i) {
+            it = &lm[i];
+            it->alpha = 0;
+            it->ys = 0;
+            it->s = cur; cur += stride;
+            it->y = cur; cur += stride;
         }
-        if (pf_bytes > 0) {
-            pf = (lbfgsfloatval_t*)(void*)((unsigned char*)(void*)cur + lm_bytes);
+        if (param.past > 0) {
+            pf = (lbfgsfloatval_t*)(void*)(base + pf_offset);
         }
     }
 
@@ -605,7 +609,7 @@ int lbfgs(
                     for (t = 0; t < n; ++t) d[t] = (-src[t]) * scale;
                 } else {
                     /* First step: fuse d = -src with first dot(s_j, d). */
-                    j = (end + m - 1) % m;
+                    j = end ? end - 1 : m - 1;
                     it = &lm[j];
                     {
                         const lbfgsfloatval_t *s_cur = it->s;
@@ -619,7 +623,7 @@ int lbfgs(
                     }
                     /* Remaining loop-1 steps: fuse vecadd(d, y_j, -alpha_j) with next dot(s_next, d). */
                     for (i = 1; i < bound; ++i) {
-                        const int j_next = (j + m - 1) % m;
+                        const int j_next = j ? j - 1 : m - 1;
                         iteration_data_t *it_next = &lm[j_next];
                         const lbfgsfloatval_t neg_alpha = -it->alpha;
                         const lbfgsfloatval_t *y_cur = it->y;

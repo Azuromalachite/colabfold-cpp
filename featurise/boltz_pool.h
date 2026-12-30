@@ -1216,8 +1216,10 @@ inline FlatBoltzMsa boltzChainMsaFlat(const std::string& paired, const std::stri
   const auto& up = boltz_detail::upperLut();
   const auto& pLut = boltz_detail::protLut();
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
-  const bool useAvx512 = LF_BOLTZ_AVX512VBMI2 && detail::hasAvx512Vbmi2();
   const bool useAvx2 = detail::hasAvx2();
+#  if LF_BOLTZ_AVX512VBMI2
+  const bool useAvx512 = useAvx2 && detail::hasAvx512Vbmi2();
+#  endif
 #endif
 
   const size_t target = maxSeqs == 0 ? 1 : maxSeqs;
@@ -1272,7 +1274,7 @@ inline FlatBoltzMsa boltzChainMsaFlat(const std::string& paired, const std::stri
       if (useAvx512 && len >= 64)
         return boltz_detail::scanAndTokeniseRowAvx512(s, len, checkWs, fDst, tDst, dDst, up, pLut, ws);
 #  endif
-      if ((useAvx2 || useAvx512) && len >= 32)
+      if (useAvx2 && len >= 32)
         return boltz_detail::scanAndTokeniseRowAvx2(s, len, checkWs, fDst, tDst, dDst, up, pLut, ws);
 #elif LF_BOLTZ_ARM64_NEON
       if (len >= 16)
@@ -1397,7 +1399,7 @@ inline FlatBoltzMsa boltzChainMsaFlat(const std::string& paired, const std::stri
           r = boltz_detail::scanAndTokeniseRowAvx512(s, it.len, it.maybeWs != 0, fDst, tDst, dDst, up, pLut, ws);
         else
 #  endif
-        if ((useAvx2 || useAvx512) && it.len >= 32)
+        if (useAvx2 && it.len >= 32)
           r = boltz_detail::scanAndTokeniseRowAvx2(s, it.len, it.maybeWs != 0, fDst, tDst, dDst, up, pLut, ws);
         else
 #elif LF_BOLTZ_ARM64_NEON
@@ -2014,8 +2016,10 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
 
   const size_t tStride = (size_t)T;
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
-  const bool useAvx512 = LF_BOLTZ_AVX512VBMI2 && detail::hasAvx512Vbmi2();
   const bool useAvx2 = detail::hasAvx2();
+#  if LF_BOLTZ_AVX512VBMI2
+  const bool useAvx512 = useAvx2 && detail::hasAvx512Vbmi2();
+#  endif
 #endif
   if (R > 0) {
     int8_t* mRow = b.msa.data();
@@ -2069,7 +2073,7 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
                 boltz_detail::packRunAvx512(dst, st, sd, avail, baseFlags);
               } else
 #  endif
-              if ((useAvx2 || useAvx512) && avail >= 8) {
+              if (useAvx2 && avail >= 8) {
                 boltz_detail::packRunAvx2(dst, st, sd, avail, baseFlags);
               } else
 #elif LF_BOLTZ_ARM64_NEON
@@ -2227,7 +2231,7 @@ inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, b
               if (srcDel) {
                 const uint8_t* sd = srcDel + col0;
 #if LF_MSA_X86_AVX2 && !defined(__CUDACC__)
-                if ((useAvx2 || useAvx512) && avail >= 32) {
+                if (useAvx2 && avail >= 32) {
                   boltz_detail::accumDelAvx2(colDel, sd, avail, w);
                 } else
 #elif LF_BOLTZ_ARM64_NEON

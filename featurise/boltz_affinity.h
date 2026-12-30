@@ -118,7 +118,10 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
       const float dx = tx - bPtr[i * 3 + 0];
       const float dy = ty - bPtr[i * 3 + 1];
       const float dz = tz - bPtr[i * 3 + 2];
-      const float s = (dx * dx + dy * dy) + dz * dz;
+      float s = 0;
+      s += dx * dx;
+      s += dy * dy;
+      s += dz * dz;
       bestSq = std::min(bestSq, s);
     }
     dist[(size_t)t] = std::sqrt(bestSq);

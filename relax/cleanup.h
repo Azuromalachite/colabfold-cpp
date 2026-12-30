@@ -17,6 +17,7 @@
 #include "lbfgs/lbfgs.h"
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <random>
@@ -200,21 +201,34 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         }
     }
     const int nh = (int)flat.size();
-    const int lutStride = maxNameId + 1;
-    std::vector<int> lut(totalRes * (size_t)std::max(0, lutStride), -1);
+    // nameId is process-wide. Keep common IDs dense and store only the
+    // high IDs present in this call, even in a long-running server.
+    const int lutStride = std::min(maxNameId, 63) + 1;
+    std::vector<int> lut;
+    if (lutStride && totalRes > lut.max_size() / (size_t)lutStride) fail("too many residues");
+    lut.assign(totalRes * (size_t)lutStride, -1);
+    std::unordered_map<std::uint64_t, int> extra;
+    auto key = [](int row, int id) {
+        return (std::uint64_t(row) << 32) | std::uint32_t(id);
+    };
     for (int i = 0; i < nh; i++) {
         const Ref& f = flat[i];
-        int* L = lut.data() + (size_t)resOf[f.c][f.r] * (size_t)lutStride;
+        const int row = resOf[f.c][f.r];
         const int id = atomNameIds[i];
-        if (L[id] >= 0) {
+        int& slot = id < lutStride ? lut[(size_t)row * lutStride + id]
+                                   : extra.emplace(key(row, id), -1).first->second;
+        if (slot >= 0) {
             const Residue& R = s.chains[f.c][f.r];
             fail("duplicate atom " + R.atoms[f.a].name + " in residue " + R.name + " " + R.id);
         }
-        L[id] = i;
+        slot = i;
     }
     auto find = [&](int c, int r, int id) -> int {
-        if (r < 0 || r >= (int)s.chains[c].size() || id < 0 || id >= lutStride) return -1;
-        return lut[(size_t)resOf[c][r] * (size_t)lutStride + (size_t)id];
+        if (r < 0 || r >= (int)s.chains[c].size() || id < 0 || id > maxNameId) return -1;
+        const int row = resOf[c][r];
+        if (id < lutStride) return lut[(size_t)row * lutStride + id];
+        auto it = extra.find(key(row, id));
+        return it == extra.end() ? -1 : it->second;
     };
     auto findName = [&](int c, int r, const std::string& n) { return find(c, r, fastNameId(n)); };
     auto X = [&](int i) -> double* { const Ref& f = flat[i]; return s.chains[f.c][f.r].atoms[f.a].x; };
@@ -451,7 +465,9 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
             const auto& xo = heavyX[bondData[e]];
             for (int m = 0; m < 3; m++) del[m] += xd[m] - xo[m];
         }
-        const double n = std::sqrt(del[0] * del[0] + del[1] * del[1] + del[2] * del[2]);
+        double n = 0;
+        for (int m = 0; m < 3; m++) n += del[m] * del[m];
+        n = std::sqrt(n);
         if (!(n > 0)) return false;
         double h[3], dh[3], l2 = 0;
         for (int m = 0; m < 3; m++) {
