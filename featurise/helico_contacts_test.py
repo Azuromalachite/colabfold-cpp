@@ -165,23 +165,37 @@ CUS OXT O 0 Y 0 0 0
         self.export(self.prepare(job), error="helicoContacts endpoint has no consumed token")
 
     def test_strict_controls_before_export(self):
+        # (every refusal in helico_contacts.h starts "helicoContacts", so asking for that word alone was
+        #  answered by any of them: the object check and the sequencePositions length check could each be
+        #  dropped and their cases were then refused by a later check instead. Each case names its own.)
+        integers = "helicoContacts positions must be positive integers"
         cases = []
-        for value in (True, 1.5, 0, -1, 3):
+        for value in (True, 1.5, 0, -1):
             c = self.contacts(); c["pairs"][0]["residue1"][1] = value
-            cases.append(c)
-        c = self.contacts(); c["pairs"][0]["residue1"][0] = "MISSING"; cases.append(c)
-        c = self.contacts(); c["pairs"][0]["state"] = "unknown"; cases.append(c)
-        c = self.contacts(); c["pairs"][0]["residue1"].append("CA"); cases.append(c)
-        c = self.contacts(); c["pairs"].append(dict(residue1=["X", 2], residue2=["X", 1], state="absent")); cases.append(c)
-        for values in ([1], [2, 1], [1, True], [1, 1.5]):
-            c = self.contacts(); c["sequencePositions"]["X"] = values; cases.append(c)
-        c = self.contacts(); c["sequencePositions"]["MISSING"] = [1, 2]; cases.append(c)
-        c = self.contacts(); c["unexpected"] = 1; cases.append(c)
-        cases += [None, [], {"pairs": None}]
-        for control in cases:
+            cases.append((c, integers))
+        c = self.contacts(); c["pairs"][0]["residue1"][1] = 3
+        cases.append((c, "helicoContacts endpoint is outside its chain"))
+        c = self.contacts(); c["pairs"][0]["residue1"][0] = "MISSING"
+        cases.append((c, "helicoContacts endpoint names absent polymer chain MISSING"))
+        c = self.contacts(); c["pairs"][0]["state"] = "unknown"
+        cases.append((c, "helicoContacts state must be present or absent"))
+        c = self.contacts(); c["pairs"][0]["residue1"].append("CA")
+        cases.append((c, "helicoContacts endpoints must be [chain, position]"))
+        c = self.contacts(); c["pairs"].append(dict(residue1=["X", 2], residue2=["X", 1], state="absent"))
+        cases.append((c, "helicoContacts has contradictory states for a residue pair"))
+        for values, message in (([1], "helicoContacts.sequencePositions length differs from chain X"),
+                                ([2, 1], "helicoContacts.sequencePositions must be strictly increasing"),
+                                ([1, True], integers), ([1, 1.5], integers)):
+            c = self.contacts(); c["sequencePositions"]["X"] = values; cases.append((c, message))
+        c = self.contacts(); c["sequencePositions"]["MISSING"] = [1, 2]
+        cases.append((c, "helicoContacts.sequencePositions names absent polymer chain MISSING"))
+        c = self.contacts(); c["unexpected"] = 1; cases.append((c, "helicoContacts: unsupported field unexpected"))
+        cases += [(None, "helicoContacts requires objects"), ([], "helicoContacts requires objects"),
+                  ({"pairs": None}, "helicoContacts.pairs must be a list")]
+        for control, message in cases:
             with self.subTest(control=control):
                 job = request(); job["helicoContacts"] = control
-                self.prepare(job, error="helicoContacts")
+                self.prepare(job, error=message)
         job = request(); job["helicoContacts"] = dict(pairs=[])
         self.prepare(job, model="protenix2", error="only supported by helico")
 
