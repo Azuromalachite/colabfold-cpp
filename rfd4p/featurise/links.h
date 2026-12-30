@@ -113,8 +113,16 @@ inline vector<std::pair<int, int>> templateBonds(const Comp& c, int k) {
 /** `_leaving_groups_from_topology` (links.js `leavingGroups`). */
 inline Groups leavingGroups(const Comp* comp) {
   Groups out;
-  if (!comp || std::none_of(comp->leaving.begin(), comp->leaving.end(), [](bool b) { return b; })) return out;
-  const int n = (int)comp->names.size();
+  if (!comp) return out;
+  const size_t nSz = comp->names.size();
+  if (comp->leaving.size() != nSz || comp->element.size() != nSz)
+    throw std::invalid_argument("rfd4p::links::leavingGroups: component column lengths do not match names");
+  for (const auto& b : comp->bonds) {
+    if (b[0] < 0 || (size_t)b[0] >= nSz || b[1] < 0 || (size_t)b[1] >= nSz)
+      throw std::out_of_range("rfd4p::links::leavingGroups: bond atom index out of range");
+  }
+  if (std::none_of(comp->leaving.begin(), comp->leaving.end(), [](bool b) { return b; })) return out;
+  const int n = (int)nSz;
   vector<vector<int>> adj(n);
   for (const auto& b : comp->bonds) {
     auto addEdge = [&](int u, int v) {
@@ -515,6 +523,8 @@ struct BondRows {
   }
   long long key(int i, int j) const { return (long long)std::min(i, j) * n + std::max(i, j); }
   void add(int i, int j, int t) {
+    if (i < 0 || i >= n || j < 0 || j >= n)
+      throw std::out_of_range("rfd4p::links::BondRows::add: atom index out of range");
     const int u = std::min(i, j), v = std::max(i, j);
     const long long k = (long long)u * n + v;
     ++version;
@@ -527,7 +537,7 @@ struct BondRows {
         Row& r = entries[(size_t)table[pos].idx];
         const double delta = degreeWeight(t) - degreeWeight(r.t);
         deg[(size_t)r.i] += delta;
-        deg[(size_t)r.j] += delta;
+        if (r.j != r.i) deg[(size_t)r.j] += delta;
         r.t = t;
         return;
       }
@@ -541,9 +551,10 @@ struct BondRows {
     if (v != u) adj[(size_t)v].push(slot);
     const double w = degreeWeight(t);
     deg[(size_t)u] += w;
-    deg[(size_t)v] += w;
+    if (v != u) deg[(size_t)v] += w;
   }
   void remove(int i, int j) {
+    if (i < 0 || i >= n || j < 0 || j >= n) return;
     const int u = std::min(i, j), v = std::max(i, j);
     const long long k = (long long)u * n + v;
     if (table.empty()) return;
@@ -568,7 +579,7 @@ struct BondRows {
         Row& r = entries[(size_t)slot];
         const double w = degreeWeight(r.t);
         deg[(size_t)r.i] -= w;
-        deg[(size_t)r.j] -= w;
+        if (r.j != r.i) deg[(size_t)r.j] -= w;
         r.seq = -1;
         adj[(size_t)u].erase(slot);
         if (v != u) adj[(size_t)v].erase(slot);
@@ -624,7 +635,7 @@ struct BondRows {
     for (const Row& r : entries) {
       if (r.seq < 0) continue;
       d[(size_t)r.i] += degreeWeight(r.t);
-      d[(size_t)r.j] += degreeWeight(r.t);
+      if (r.j != r.i) d[(size_t)r.j] += degreeWeight(r.t);
     }
     return d;
   }
@@ -1202,7 +1213,12 @@ struct LinkState {
     for (int i = 0; i < n; ++i) {
       if (!impacted[i] || !alive[i] || validValence(i)) continue;
       bool completable = false;
-      for (int h = 1; h <= 4 && !completable; ++h) completable = isValidRdkitValence(el(i), charge[i], (int)degree[i] + h);
+      if (degree[i] >= 0.0 && degree[i] <= 16.0) {
+        const int di = (int)degree[i];
+        for (int h = 1; h <= 4 && di + h <= 16 && !completable; ++h) {
+          completable = isValidRdkitValence(el(i), charge[i], di + h);
+        }
+      }
       if (completable) continue;
       char deg[32];
       snprintf(deg, sizeof deg, "%g", degree[i]);
