@@ -26,21 +26,26 @@ inline void applyConstraints(const System& S, std::vector<double>& x, double tol
         if (!std::isfinite(S.mass[c.i]) || S.mass[c.i] <= 0.0 || !std::isfinite(S.mass[c.j]) || S.mass[c.j] <= 0.0)
             fail("non-finite coordinate in SHAKE update");
     }
+    if (S.cons.empty()) return;
     const std::vector<double> ref = x;
+    double* xp = x.data();
+    const double* rp = ref.data();
+    const double* mp = S.mass.data();
     for (int it = 0; it < 1000; it++) {
         double worst = 0;
         for (const Constraint& c : S.cons) {
+            const int i3 = 3 * c.i, j3 = 3 * c.j;
             double d[3], r[3], r2 = 0, dot = 0;
-            for (int m = 0; m < 3; m++) { d[m] = x[3 * c.i + m] - x[3 * c.j + m]; r[m] = ref[3 * c.i + m] - ref[3 * c.j + m]; r2 += d[m] * d[m]; }
+            for (int m = 0; m < 3; m++) { d[m] = xp[i3 + m] - xp[j3 + m]; r[m] = rp[i3 + m] - rp[j3 + m]; r2 += d[m] * d[m]; }
             const double err = std::fabs(std::sqrt(r2) - c.d) / c.d;
             for (int m = 0; m < 3; m++) dot += d[m] * r[m];
             if (!std::isfinite(r2) || !std::isfinite(dot) || !std::isfinite(err) || dot == 0)
                 fail("non-finite or singular constraint in SHAKE");
             worst = std::max(worst, err);
-            const double wi = 1 / S.mass[c.i], wj = 1 / S.mass[c.j], g = (c.d * c.d - r2) / (2 * (wi + wj) * dot);
+            const double wi = 1 / mp[c.i], wj = 1 / mp[c.j], g = (c.d * c.d - r2) / (2 * (wi + wj) * dot);
             for (int m = 0; m < 3; m++) {
-                x[3 * c.i + m] += g * wi * r[m]; x[3 * c.j + m] -= g * wj * r[m];
-                if (!std::isfinite(x[3 * c.i + m]) || !std::isfinite(x[3 * c.j + m])) fail("non-finite coordinate in SHAKE update");
+                xp[i3 + m] += g * wi * r[m]; xp[j3 + m] -= g * wj * r[m];
+                if (!std::isfinite(xp[i3 + m]) || !std::isfinite(xp[j3 + m])) fail("non-finite coordinate in SHAKE update");
             }
         }
         if (worst < tol) return;
@@ -57,12 +62,16 @@ inline double constraintError(const System& S, const double* x, size_t xLen = (s
             (size_t)c.i >= xAtoms || (size_t)c.j >= xAtoms)
             return std::numeric_limits<double>::quiet_NaN();
         if (!std::isfinite(c.d) || c.d <= 0.0) return std::numeric_limits<double>::quiet_NaN();
-        double r2 = 0;
-        for (int m = 0; m < 3; m++) {
-            const double a = x[3 * c.i + m], b = x[3 * c.j + m];
-            if (!std::isfinite(a) || !std::isfinite(b)) return std::numeric_limits<double>::quiet_NaN();
-            r2 += std::pow(a - b, 2);
-        }
+        const int i3 = 3 * c.i, j3 = 3 * c.j;
+        const double a0 = x[i3], b0 = x[j3];
+        const double a1 = x[i3 + 1], b1 = x[j3 + 1];
+        const double a2 = x[i3 + 2], b2 = x[j3 + 2];
+        if (!std::isfinite(a0) || !std::isfinite(b0) ||
+            !std::isfinite(a1) || !std::isfinite(b1) ||
+            !std::isfinite(a2) || !std::isfinite(b2))
+            return std::numeric_limits<double>::quiet_NaN();
+        const double d0 = a0 - b0, d1 = a1 - b1, d2 = a2 - b2;
+        const double r2 = ((d0 * d0) + (d1 * d1)) + (d2 * d2);
         const double err = std::fabs(std::sqrt(r2) - c.d) / c.d;
         if (!std::isfinite(err)) return std::numeric_limits<double>::quiet_NaN();
         worst = std::max(worst, err);
