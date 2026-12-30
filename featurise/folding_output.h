@@ -821,17 +821,6 @@ inline bool canSkipUnusedValidUserCcdBlock(std::string_view text,
 
 // Fast buffered byte-exact CIF serializer matching lf::input::serialize(block, name).
 inline void formatCifLoopRows(const std::vector<const std::string*>& colData, size_t r0, size_t r1, std::string& dst) {
-  static constexpr auto kQuoteFlags = [] {
-    std::array<uint8_t, 256> t{};
-    t[(unsigned char)' '] = 1;
-    t[(unsigned char)'\t'] = 1;
-    t[(unsigned char)'#'] = 1;
-    t[(unsigned char)'\n'] = 1 | 2;
-    t[(unsigned char)'\r'] = 1 | 2;
-    t[(unsigned char)'\''] = 1 | 4;
-    t[(unsigned char)'"'] = 1 | 8;
-    return t;
-  }();
   const size_t ncols = colData.size();
   const std::string* const* cols = colData.data();
   char chunk[65536];
@@ -854,8 +843,7 @@ inline void formatCifLoopRows(const std::vector<const std::string*>& colData, si
         continue;
       }
       const char* const sp = s.data();
-      uint8_t flags = (sp[0] == '_' || sp[0] == ';') ? 1u : 0u;
-      for (size_t k = 0; k < len; ++k) flags |= kQuoteFlags[(unsigned char)sp[k]];
+      const unsigned flags = cifValueQuoteFlags(s);
       const bool maybeReserved = (len >= 5 && sp[4] == '_') || (len == 7 && sp[6] == '_');
       if (flags == 0 && (!maybeReserved || !isCifReservedWord(s))) {
         if (len <= 500) {

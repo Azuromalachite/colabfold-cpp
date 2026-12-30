@@ -853,30 +853,39 @@ inline bool isCifReservedWord(const std::string& s) {
   }
   return false;
 }
-inline void quoteInto(const std::string& s, std::string& out) {
-  const size_t n = s.size();
-  if (n == 0) { out.append("''", 2); return; }
+inline unsigned cifValueQuoteFlags(const std::string& s) {
   // Bit 0: special, bit 1: newline (\n/\r), bit 2: single quote, bit 3: double quote.
   static constexpr std::array<uint8_t, 256> kQuoteClass = [] {
     std::array<uint8_t, 256> t{};
     t[(unsigned char)' '] = 1u;
     t[(unsigned char)'\t'] = 1u;
     t[(unsigned char)'#'] = 1u;
+    t[(unsigned char)'\v'] = 1u;
+    t[(unsigned char)'\f'] = 1u;
+    // Bit 4 means special only at the start of an unquoted value.
+    for (unsigned char c : {'_', ';', '$', '[', ']'}) t[c] = 16u;
     t[(unsigned char)'\n'] = 3u;
     t[(unsigned char)'\r'] = 3u;
     t[(unsigned char)'\''] = 5u;
     t[(unsigned char)'"'] = 9u;
     return t;
   }();
+  if (s.empty()) return 1u;
   const unsigned char* d = reinterpret_cast<const unsigned char*>(s.data());
-  unsigned flags = (d[0] == '_' || d[0] == ';') ? 1u : 0u;
-  for (size_t i = 0; i < n; ++i) flags |= kQuoteClass[d[i]];
+  unsigned flags = kQuoteClass[d[0]] >> 4;
+  for (size_t i = 0; i < s.size(); ++i) flags |= kQuoteClass[d[i]];
+  return flags & 15u;
+}
+inline void quoteInto(const std::string& s, std::string& out) {
+  const size_t n = s.size();
+  if (n == 0) { out.append("''", 2); return; }
+  const unsigned flags = cifValueQuoteFlags(s);
   if (!flags && (n < 5 || !isCifReservedWord(s))) { out.append(s.data(), n); return; }
   if ((flags & 2u) == 0u) {
     if ((flags & 4u) == 0u) { out.push_back('\''); out.append(s.data(), n); out.push_back('\''); return; }
     if ((flags & 8u) == 0u) { out.push_back('"'); out.append(s.data(), n); out.push_back('"'); return; }
   }
-  if (d[0] == ';' || s.find("\n;") != std::string::npos || s.find("\r;") != std::string::npos)
+  if (s[0] == ';' || s.find("\n;") != std::string::npos || s.find("\r;") != std::string::npos)
     throw std::runtime_error("CIF value contains an unrepresentable semicolon delimiter");
   out.append("\n;", 2); out.append(s.data(), n); out.append("\n;\n", 3);
 }

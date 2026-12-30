@@ -879,6 +879,20 @@ void expectThrows(const std::string& label, const std::string& needle, Fn&& fn) 
   throw std::runtime_error(label + ": expected exception containing '" + needle + "'");
 }
 
+void testCifQuoting() {
+  const std::string values[] = {"$var", "[Fe4S4]", "]bracket", "a\vb", "a\fb", "foo[1]", "a$b", "a;b", "x_y", ""};
+  const std::string expected[] = {"'$var'", "'[Fe4S4]'", "']bracket'", "'a\vb'", "'a\fb'", "foo[1]", "a$b", "a;b", "x_y", "''"};
+  std::string rows, want;
+  const size_t count = sizeof(values) / sizeof(values[0]);
+  static_assert(sizeof(expected) == sizeof(values));
+  for (size_t i = 0; i < count; ++i) {
+    check(lf::input::quote(values[i]) == expected[i], "CIF quoting case " + std::to_string(i));
+    want += expected[i] + " \n";
+  }
+  lf::input::out_detail::formatCifLoopRows({values}, 0, count, rows);
+  check(rows == want, "CIF loop quoting");
+}
+
 void testParseResidueId() {
   const std::vector<std::string> cases = {
       "1", "0", "-0", "-5", "01", "42", "2147483647", "-2147483648",
@@ -1750,6 +1764,7 @@ int main(int argc, char** argv) {
       else if (std::strncmp(argv[i], "--rounds=", 9) == 0) rounds = std::max(1, std::atoi(argv[i] + 9));
     }
 
+    testCifQuoting();
     testParseResidueId();
     testUserCcdMergeParity();
     testRestoreAnnotationsAndOxt();
