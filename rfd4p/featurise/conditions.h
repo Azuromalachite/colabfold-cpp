@@ -68,6 +68,9 @@ inline void assertCoordinateGroups(atoms::AtomArray& a, const vector<int>& group
     fprintf(stderr, "%s\n", why);
     exit(1);
   };
+  if (groups.size() != n || old.size() != n) {
+    refuse("Coordinate group annotation length does not match atom count.");
+  }
   auto it = a.ann.floats.find("condition_coordinate_1_atom");
   const vector<double>* absolute = it != a.ann.floats.end() && it->second.size() == n * 3 ? &it->second : nullptr;
   auto finite3 = [](const double* v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); };
@@ -158,7 +161,7 @@ inline void separateCoordinateGroups(vector<atoms::AtomArray>& arrays) {
     auto have = a.ann.ints.find("condition_CoordinateGroup_1_atom");
     auto intcrd = a.ann.floats.find("condition_InternalCoordinate_1_atom");
     const bool hasIntCrd = (intcrd != a.ann.floats.end() && intcrd->second.size() == n * 3);
-    if (have == a.ann.ints.end()) {
+    if (have == a.ann.ints.end() || have->second.size() != n) {
       // defaultCoordinateGroups only produces -1 or 0 (never > 0), so no renumbering occurs.
       if (hasIntCrd) {
         for (size_t i = 0; i < n; ++i) {
