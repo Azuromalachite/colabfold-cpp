@@ -19,7 +19,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <cstring>
 #include <climits>
 #include <filesystem>
 #include <sstream>
@@ -457,41 +460,90 @@ inline int featuriseAndFold(Run& run, const std::function<void(const std::string
 // depth and the templates (a wrong guess warms less and never changes the fold; a job's size is unknown: none)
 inline std::string af2WarmShape(const Args& args) {
   std::string seq = args.option("sequence"), a3m = args.option("a3m");
-  std::string residues;
-  for (char c : seq) if (c != ':') residues += c;
+  size_t residues = 0;
+  for (char c : seq) if (c != ':') ++residues;
   int depth = 1;
   if (!a3m.empty()) {
-    std::string text = readFile(a3m.substr(0, a3m.find(',')));
+    const std::string path = a3m.substr(0, a3m.find(','));
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot read " + path);
+    struct FileGuard {
+      FILE* fp;
+      ~FileGuard() { if (fp) std::fclose(fp); }
+    } guard{f};
     depth = 0;
-    std::string first;
-    for (size_t at = 0; at < text.size();) {
-      size_t end = text.find('\n', at); if (end == std::string::npos) end = text.size();
-      std::string line = text.substr(at, end - at);
-      if (!line.empty() && line[0] == '>') ++depth;
-      else if (depth == 1 && residues.empty()) for (char c : line) if (c >= 'A' && c <= 'Z') first += c;
-      at = end + 1;
+#ifdef _WIN32
+    struct __stat64 st;
+    const bool isDir = _fstat64(_fileno(f), &st) == 0 && (st.st_mode & _S_IFMT) == _S_IFDIR;
+#else
+    struct stat st;
+    const bool isDir = ::fstat(::fileno(f), &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+    if (!isDir) {
+      const bool collectFirst = residues == 0;
+      std::array<char, 65536> buf;
+      bool atLineStart = true, inHeader = false;
+      for (;;) {
+        const size_t got = std::fread(buf.data(), 1, buf.size(), f);
+        if (got < buf.size() && std::ferror(f)) {
+          if (errno != EINTR) throw std::runtime_error("cannot read " + path);
+          std::clearerr(f);
+          if (!got) continue;
+        }
+        if (!got) break;
+        const char* p = buf.data();
+        const char* end = p + got;
+        while (p < end) {
+          if (atLineStart) {
+            atLineStart = false;
+            const char ch = *p++;
+            if (ch == '\n') { atLineStart = true; continue; }
+            if (ch == '>') { ++depth; inHeader = true; continue; }
+            inHeader = false;
+            if (collectFirst && depth == 1 && ch >= 'A' && ch <= 'Z') ++residues;
+            continue;
+          }
+          if (collectFirst && depth == 1 && !inHeader) {
+            const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+            const char* segEnd = nl ? nl : end;
+            for (; p < segEnd; ++p) if (*p >= 'A' && *p <= 'Z') ++residues;
+            if (nl) { p = nl + 1; atLineStart = true; }
+          } else {
+            const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+            if (!nl) break;
+            p = nl + 1;
+            atLineStart = true;
+          }
+        }
+      }
     }
-    if (residues.empty()) residues = first;
   }
-  if (residues.empty()) return "";
+  if (!residues) return "";
   const size_t templates = af2TemplateSpecs(args).size();
   int maxMsa = af2MsaLimit(args, templates || !args.option("template-search-chains").empty());
   int maxExtra = atoi(args.option("max-extra", "1024").c_str());
   if (args.has("search")) depth = maxMsa + maxExtra;          // (a search is usually deep)
   int n = std::min(depth, maxMsa), e = std::max(1, std::min(depth - n, maxExtra));
-  return std::to_string(residues.size()) + "," + std::to_string(n) + "," + std::to_string(e) + "," + std::to_string(templates);
+  return std::to_string(residues) + "," + std::to_string(n) + "," + std::to_string(e) + "," + std::to_string(templates);
 }
 
 // an ef2 warm-up shape: T,A - tokens = residues, atoms = their heavy atoms
 inline std::string ef2WarmShape(const Args& args) {
-  std::string seq = args.option("sequence");
-  static const std::string HEAVY = "A5R11N8D8C6Q9E9G4H10I8L8K9M8F11P7S6T7W14Y12V7";
+  static const auto kHeavy = [] {
+    const std::string heavy = "A5R11N8D8C6Q9E9G4H10I8L8K9M8F11P7S6T7W14Y12V7";
+    std::array<int, 256> t{};
+    for (int i = 0; i < 256; ++i) {
+      const size_t at = heavy.find(static_cast<char>(i));
+      t[i] = at == std::string::npos ? 8 : std::atoi(heavy.c_str() + at + 1);
+    }
+    return t;
+  }();
+  const std::string seq = args.option("sequence");
   int tokens = 0, atoms = 1;
-  for (char c : seq) {
+  for (unsigned char c : seq) {
     if (c == ':') continue;
     ++tokens;
-    size_t at = HEAVY.find(c);
-    atoms += at == std::string::npos ? 8 : atoi(HEAVY.c_str() + at + 1);
+    atoms += kHeavy[c];
   }
   return tokens ? std::to_string(tokens) + "," + std::to_string(atoms) : "";
 }
