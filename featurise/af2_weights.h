@@ -293,6 +293,11 @@ inline std::vector<std::string> leafViewLines(const std::vector<LeafView>& leave
         }
         if (rightTensor.empty()) throw std::runtime_error(std::string(L.path) + " has no right half in the bundle");
         const auto& half = checkedDims(sh, L.tensor);
+        const auto& rHalf = shapes.dims(std::string(rightTensor));
+        if (rHalf != half) {
+          throw std::runtime_error(std::string(L.tensor) + " and " + std::string(rightTensor) +
+                                   " have mismatched shapes for fused projection");
+        }
         if (half.back() < 0 || half.back() > LLONG_MAX / 2)
           throw std::runtime_error(std::string(L.tensor) + ": invalid half projection width");
         const size_t rank = half.size();

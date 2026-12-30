@@ -58,5 +58,24 @@ int main() {
     require(!lines.empty(), "absent structureModule must succeed cleanly");
   }
   std::printf("PASS af2_weights absent structureModule section\n");
+
+  // 3. Fused triangle_multiplication views must reject mismatched rightTensor shape.
+  {
+    lf::weights::Shapes shapes;
+    shapes.shape["lp"] = {128, 64};
+    shapes.shape["rp"] = {1, 1};
+    const std::vector<lf::weights::Af2Leaf> leaves = {
+        {"evoformerStack", "triangle_multiplication_outgoing/left_projection/weights", "lp"},
+        {"evoformerStack", "triangle_multiplication_outgoing/right_projection/weights", "rp"},
+    };
+    bool caught = false;
+    try {
+      (void)lf::weights::af2LeafLines(leaves, shapes, true);
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+    require(caught, "mismatched left/right projection shapes must throw");
+  }
+  std::printf("PASS af2_weights fused right-half shape validation\n");
   return 0;
 }
