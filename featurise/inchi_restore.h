@@ -913,17 +913,24 @@ inline int Z_OF(const std::string& symbol) {
 }  // namespace restore_detail
 
 inline int elementNumber(const std::string& symbol) { return restore_detail::Z_OF(symbol); }   // Z_OF.get ?? 0
-inline std::string elementSymbol(int z) { return kElTable[elTableIndexForZ(z)].sym; }
+inline std::string elementSymbol(int z) {
+  if (z < 1 || z >= kElTableLen - 1) return {};
+  return kElTable[elTableIndexForZ(z)].sym;
+}
 
 namespace restore_detail {
 
 inline int getElValence(int z, int charge, int k) {
-  if (charge < -2 || charge > 2 || k < 0 || k >= 5) return 0;
+  if (z < 1 || z >= kElTableLen - 1 || charge < -2 || charge > 2 || k < 0 || k >= 5) return 0;
   const auto& e = kElTable[elTableIndexForZ(z)];
   return k < e.valLen[charge + 2] ? e.val[charge + 2][k] : 0;   // `?? 0`
 }
-inline bool isMetal(int z) { return (kElTable[elTableIndexForZ(z)].type & 3) != 0; }
-inline int skipAddH(int z) { return kElTable[elTableIndexForZ(z)].doNotAddH; }
+inline bool isMetal(int z) {
+  return z >= 1 && z < kElTableLen - 1 && (kElTable[elTableIndexForZ(z)].type & 3) != 0;
+}
+inline int skipAddH(int z) {
+  return (z >= 1 && z < kElTableLen - 1) ? kElTable[elTableIndexForZ(z)].doNotAddH : 0;
+}
 
 }  // namespace restore_detail
 
