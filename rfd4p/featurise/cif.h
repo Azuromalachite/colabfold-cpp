@@ -1320,7 +1320,7 @@ inline Annotations readAnnotations(const AtomSite& a, const Block& block,
     vector<const vector<string>*> valCols((size_t)spec.cols, nullptr);
     for (int ch = 0; ch < spec.cols; ++ch) valCols[(size_t)ch] = col("val" + std::to_string(ch));
     const bool isInt = std::strcmp(spec.type, "int") == 0;
-    const int fbInt = (int)spec.fallback;
+    const int fbInt = isInt ? (int)spec.fallback : 0;   // (a float column falls back to NaN)
     for (size_t r = 0; r < rows; ++r) {
       const int atomIdx = idx0 ? safeInt((*idx0)[r], -1) : (int)r;
       if (atomIdx < 0 || atomIdx >= (int)a.n) continue;
