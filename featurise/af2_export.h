@@ -3620,6 +3620,14 @@ inline int af2MsaLimit(const Args& args, bool templated) {
   return (int)asked;
 }
 
+inline int af2ExtraLimit(const Args& args) {
+  const std::string raw = args.option("max-extra", "1024");
+  const double v = jsFlagNumberOf(raw);
+  if (!std::isfinite(v) || v < 0 || v > INT32_MAX || v != std::floor(v))
+    throw std::runtime_error("AlphaFold 2 --max-extra=" + raw + ": want a whole number >= 0");
+  return (int)v;
+}
+
 inline std::vector<std::string> af2TemplateSpecs(const Args& args) {
   std::string text;
   // af2-featurise also calls this exporter directly, without the standalone CLI's duplicate-flag check.
@@ -3808,13 +3816,7 @@ inline Af2Export exportAf2(const Args& args) {
   }
   const size_t slotCount = std::max({specs.size(), jobTemplates.size(), size_t(!searchChains.empty())});
   o.maxMsa = af2MsaLimit(args, slotCount != 0);
-  {
-    const std::string raw = args.option("max-extra", "1024");
-    const double v = jsFlagNumberOf(raw);
-    if (!std::isfinite(v) || v < 0 || v > INT32_MAX || v != std::floor(v))
-      throw std::runtime_error("AlphaFold 2 --max-extra=" + raw + ": want a whole number >= 0");
-    o.maxExtra = (int)v;
-  }
+  o.maxExtra = af2ExtraLimit(args);
   if (dropout) {
     o.seed = seed < 0 ? jobSeed : seed;
     out.entries.m("meta/dropout_seed", o.seed);

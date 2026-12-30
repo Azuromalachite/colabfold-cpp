@@ -40,6 +40,7 @@ int main() {
   // Ordinary commands are untouched by the clamp.
   expectShape({}, "4,1,1,0", "no --search");
   expectShape({"--search"}, "4,512,1024,0", "--search with default limits");
+  expectShape({"--search", "--max-extra=1e3"}, "4,512,1000,0", "exponent in integer limit");
   expectShape({"--search", "--max-msa=512", "--max-extra=1024"}, "4,512,1024,0", "explicit default limits");
   expectShape({"--search", "--max-msa=8192", "--max-extra=65536"}, "4,8192,65536,0", "large but summable limits");
   expectShape({"--search", "--max-msa=1", "--max-extra=0"}, "4,1,1,0", "smallest accepted limits");
