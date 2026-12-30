@@ -2,6 +2,7 @@
 import copy
 import json
 import itertools
+import math
 import os
 from pathlib import Path
 import struct
@@ -13,6 +14,15 @@ from af2_topology_test import entries, integers
 
 BINARY = Path(os.environ.get('LOCALFOLD_TEST_NATIVE', Path(__file__).with_name('featurise'))).absolute()
 LINEAGE = ('protenix2', 'mol1', 'opendde', 'opendde_v2')
+
+
+def floats(features, name):
+    kind, data = features[name]
+    if kind != 't':
+        raise ValueError(f'expected float entry for {name!r}, got {kind!r}')
+    if len(data) % 4 != 0:
+        raise ValueError(f'float entry {name!r} byte length {len(data)} is not a multiple of 4')
+    return struct.unpack('<' + 'f' * (len(data) // 4), data)
 
 
 def request(sequence='CC', atoms=('SG', 'SG'), positions=(1, 2), topology=False):
@@ -183,7 +193,10 @@ class Af3BondPolicyTest(unittest.TestCase):
                             self.assertEqual(actual, self.export(plain, family))
                         else:
                             key = 'batch.declaredBondMatrix' if family == 'chai1' else 'batch.bondMatrix'
-                            self.assertTrue(any(actual[key][1]))
+                            values = floats(actual, key)
+                            self.assertTrue(values, f'{key} is empty')
+                            self.assertTrue(all(math.isfinite(v) for v in values), f'{key} has non-finite values')
+                            self.assertTrue(any(v != 0.0 for v in values), f'{key} has no non-zero backbone bonds')
 
     def test_intellifold_connections_and_implicit_backbone(self):
         for topology, reverse in itertools.product((False, True), repeat=2):
@@ -341,9 +354,30 @@ class Af3BondPolicyTest(unittest.TestCase):
                         sequences=[chain(first, 'MKTAYIAKQRQISFV', 5), chain(second, 'GSHMLEDPV', 8)])
         ordered, swapped = self.export(job('A', 'B'), 'rosettafold3'), self.export(job('B', 'A'), 'rosettafold3')
         self.assertNotEqual(integers(ordered, 'batch.features.asymId'), integers(swapped, 'batch.features.asymId'))
-        for name in ('batch.msa', 'batch.msaPacked', 'batch.profile', 'batch.deletionMean', 'batch.msaMask'):
-            if name in ordered:
-                self.assertEqual(ordered[name], swapped[name], name)
+        msa_keys = ('batch.msa', 'batch.msaPacked', 'batch.profile', 'batch.deletionMean', 'batch.msaMask')
+        present_ordered = {name for name in msa_keys if name in ordered}
+        present_swapped = {name for name in msa_keys if name in swapped}
+        self.assertEqual(present_ordered, present_swapped, 'MSA key set mismatch between chain orderings')
+        self.assertTrue(present_ordered, 'no MSA tensors present in RF3 export')
+        self.assertIn('batch.msaPacked', present_ordered)
+        for name in sorted(present_ordered):
+            self.assertEqual(ordered[name], swapped[name], name)
+        tokens = len(integers(ordered, 'batch.features.asymId'))
+        self.assertEqual(tokens, 24)
+        packed = integers(ordered, 'batch.msaPacked')
+        self.assertGreater(len(packed), tokens, 'expected multi-row MSA, not a single query row')
+        self.assertEqual(len(packed) % tokens, 0)
+        rows = len(packed) // tokens
+        query = packed[:tokens]
+        for label, start, stop in (('first', 0, 15), ('second', 15, 24)):
+            has_homolog = any(
+                (packed[r * tokens + col] & (1 << 16))
+                and (packed[r * tokens + col] & 255) != 21
+                and (packed[r * tokens + col] & 255) != (query[col] & 255)
+                for r in range(1, rows)
+                for col in range(start, stop)
+            )
+            self.assertTrue(has_homolog, f'missing non-trivial homolog occupancy on {label} chain')
 
     def test_rf3_sequence_input_units_are_named_A_B(self):
         # A --sequence input names its chains A, B, ... as AtomWorks' chain id

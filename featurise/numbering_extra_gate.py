@@ -54,6 +54,21 @@ def integers(e, key):
     return struct.unpack('<' + 'i' * (len(b) // 4), b)
 
 
+def expected_model_residue_index(port, job):
+    chains = ('LONGA', 'LONGB')
+    if port == 'af2':
+        return tuple(n - 1 for c in chains for n in job['modelResidueNumbering'][c])
+    # BioEmu2 preserves each chain's dense cumulative 0-based origin and applies only within-chain model gaps.
+    expected = []
+    origin = 0
+    for c in chains:
+        nums = job['modelResidueNumbering'][c]
+        first = nums[0]
+        expected.extend(origin + (n - first) for n in nums)
+        origin += len(nums)
+    return tuple(expected)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--featuriser-dir', type=Path, default=Path(__file__).resolve().parent)
@@ -68,15 +83,20 @@ def main(argv=None):
                            {'protein': {'id': 'LONGB', 'sequence': 'AG', 'unpairedMsa': '', 'pairedMsa': '', 'templates': []}}],
                 residueNumbering={'LONGA': [1, 2, 3], 'LONGB': [1, 2]},
                 modelResidueNumbering={'LONGA': [1, 2, 3], 'LONGB': [1, 2]})
+    pdb_letter = {'LONGA': 'A', 'LONGB': 'B'}
     rows = []
     for port in ['af2', 'bioemu2']:
         generated = {}
         for variant in ['dense', 'authored', 'gap']:
             job = copy.deepcopy(base)
+            residue_numbering = {'LONGA': [1, 2, 3], 'LONGB': [1, 2]}
+            model_numbering = {'LONGA': [1, 2, 3], 'LONGB': [1, 2]}
             if variant != 'dense':
-                job['residueNumbering'] = {'LONGA': [9, 15, 21], 'LONGB': [4, 7]}
+                residue_numbering = {'LONGA': [9, 15, 21], 'LONGB': [4, 7]}
+                job['residueNumbering'] = residue_numbering
             if variant == 'gap':
-                job['modelResidueNumbering'] = {'LONGA': [1, 2, 6], 'LONGB': [1, 5]}
+                model_numbering = {'LONGA': [1, 2, 6], 'LONGB': [1, 5]}
+                job['modelResidueNumbering'] = model_numbering
             if port == 'af2':
                 for x in job['sequences']:
                     x['protein'].pop('unpairedMsa')
@@ -94,21 +114,48 @@ def main(argv=None):
             (path / 'log.txt').write_text(p.stdout + p.stderr)
             _check(p.returncode == 0, p.stderr)
             generated[variant] = entries(path)
+            got_res = integers(generated[variant], 'residue_index')
+            want_res = expected_model_residue_index(port, {'modelResidueNumbering': model_numbering})
+            _check(got_res == want_res, (port, variant, 'residue_index mismatch', got_res, want_res))
             if port == 'bioemu2':
                 identity = json.loads((path / 'confidence.template.json').read_text())
-                expected = job['residueNumbering']['LONGA'] + job['residueNumbering']['LONGB']
-                _check(identity['token_res_ids'] == expected, identity)
+                expected_chain_res = [
+                    (c, n) for c in ('LONGA', 'LONGB') for n in residue_numbering[c]
+                ]
+                expected_tokens = [n for _, n in expected_chain_res]
+                _check(identity['token_res_ids'] == expected_tokens, identity)
+                pdb_atom_lines = [
+                    line for line in (path / 'pdb.template').read_text().splitlines()
+                    if line.startswith(('ATOM  ', 'HETATM'))
+                ]
+                _check(len(pdb_atom_lines) > 0, 'bioemu2 pdb.template has no atom records')
+                _check(len(identity['atoms']) == len(pdb_atom_lines), 'bioemu2 atom count mismatch')
+                atom_residues = []
+                for atom, line in zip(identity['atoms'], pdb_atom_lines):
+                    _check(len(atom) >= 3, ('bioemu2 malformed atom metadata', atom))
+                    chain_id, res_id = atom[1], atom[2]
+                    _check(chain_id in pdb_letter, ('bioemu2 unexpected chain id', chain_id))
+                    _check(len(line) >= 26, ('bioemu2 truncated pdb.template line', line))
+                    _check(
+                        line[21] == pdb_letter[chain_id],
+                        ('bioemu2 pdb.template chain letter mismatch', chain_id, line[21], line),
+                    )
+                    pdb_res = int(line[22:26])
+                    _check(
+                        pdb_res == res_id,
+                        ('bioemu2 pdb.template residue number mismatch', chain_id, res_id, pdb_res, line),
+                    )
+                    pair = (chain_id, res_id)
+                    if not atom_residues or atom_residues[-1] != pair:
+                        atom_residues.append(pair)
                 _check(
-                    len(identity['atoms']) == sum(
-                        line.startswith(('ATOM', 'HETATM')) for line in (path / 'pdb.template').read_text().splitlines()
-                    ),
-                    'bioemu2 atom count mismatch',
+                    atom_residues == expected_chain_res,
+                    ('bioemu2 atom/pdb residue sequence mismatch', atom_residues, expected_chain_res),
                 )
-                _check(set(a[1] for a in identity['atoms']) == {'LONGA', 'LONGB'}, 'bioemu2 chain id mismatch')
             else:
                 _check(
                     integers(generated[variant], 'output_residue_index') == tuple(
-                        n - 1 for c in ['LONGA', 'LONGB'] for n in job['residueNumbering'][c]
+                        n - 1 for c in ['LONGA', 'LONGB'] for n in residue_numbering[c]
                     ),
                     'af2 output_residue_index mismatch',
                 )
