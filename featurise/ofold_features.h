@@ -30,6 +30,7 @@
 // Refused, as the JAX port refuses: SMILES ligands, a CCD component stating no coordinates, a cyclic input, an A3M query
 // row with insertions or rows of differing width, a declared bond naming an atom the input lacks.
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -1948,7 +1949,9 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
 }  // namespace ofold
 
 // ---------------------------------------------------------------- the export: model.idx/model.bin, pdb.template, confidence
-inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = false) {
+LF_PART_FN(3) OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = false)
+#if LF_PART_HAS(3)
+{
   OfoldExport out;
   if (!args.has("no-weights")) throw std::runtime_error("the native featuriser writes the input alone: pass --no-weights");
   // the input flags the other AF3-lineage featurisers read and OFold's does not: refused by name rather than dropped. (Its
@@ -2257,6 +2260,9 @@ inline OfoldExport exportOfold(const Args& args, bool streamZeroTemplates = fals
                      + std::to_string(F.chainIds.size()) + " chains");
   return out;
 }
+#else
+;
+#endif
 
 inline void featuriseOfoldInto(const Args& args, const std::string& dir) {
   OfoldExport out = exportOfold(args, /*streamZeroTemplates=*/true);

@@ -1,6 +1,7 @@
 // Annotated CIF and file-backed JSON preparation for the native ports. The
 // product is the existing native job dialect, never a Python/JAX Input object.
 #pragma once
+#include "feat_parts.h"
 #include <array>
 #include <cctype>
 #include <string_view>
@@ -873,7 +874,9 @@ inline std::string structuralReference(const Block& entry, const std::string& co
   return text;
 }
 
-inline std::vector<rfd4p::cif::Bond> structuralBonds(rfd4p::cif::AtomSite& atoms, const Block& source) {
+LF_PART_FN(4) std::vector<rfd4p::cif::Bond> structuralBonds(rfd4p::cif::AtomSite& atoms, const Block& source)
+#if LF_PART_HAS(4)
+{
   auto scIt = source.find("struct_conn");
   if (scIt != source.end()) {
     auto ctIt = scIt->second.find("conn_type_id");
@@ -896,6 +899,9 @@ inline std::vector<rfd4p::cif::Bond> structuralBonds(rfd4p::cif::AtomSite& atoms
   }
   return rfd4p::cif::buildBonds(atoms, source);
 }
+#else
+;
+#endif
 
 // A structure given as a job folds without its waters, as stock AlphaFold 3's from_mmcif
 // (include_water=False) and residue_names.WATER_TYPES have it. A JSON job that names a water as a

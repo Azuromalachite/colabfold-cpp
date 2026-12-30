@@ -1,6 +1,7 @@
 // An AlphaFold 3 job, read as the page reads one: web/job-json.js jobFromJson (both dialects, every refusal in
 // its own words), web/entities.js entitiesProblem / expandEntities / parseBond, web/sequence.js cleanSequence.
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -798,8 +799,10 @@ inline std::string resolveJobPath(const std::string& rawPath, const std::string&
 
 // (maxTemplates: a chain's templates read, the four a fold reads - more only for a training entry, --template-slots;
 // msaBaseDir: non-empty on the CLI job path to resolve unpairedMsaPath/pairedMsaPath relative to the job JSON)
-inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
-                       const std::string& msaBaseDir = "", bool consumeMsa = false) {
+LF_PART_FN(3) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
+                       const std::string& msaBaseDir = "", bool consumeMsa = false)
+#if LF_PART_HAS(3)
+{
   auto checkKeys = [](const Json& body, const auto& allowed, const std::string& where) {
     std::vector<std::string> unknown;
     for (auto& [k, v] : body.o) {
@@ -1454,6 +1457,9 @@ inline Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lift
   }
   return out;
 }
+#else
+;
+#endif
 
 inline Job jobFromJson(const std::string& text, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
                        const std::string& msaBaseDir = "") {

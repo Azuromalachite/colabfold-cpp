@@ -1,6 +1,7 @@
 // The featuriser's data: reference conformers and element symbols (tables.inc), and each family's conventions as the
 // featuriser reads them (FamilyFlags, derived by dialect.h from dialects.inc - the one table - and variants.h).
 #pragma once
+#include "feat_parts.h"
 #include <cctype>
 #include <climits>
 #include <cstdint>

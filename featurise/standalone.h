@@ -16,6 +16,7 @@
 // Input flags (--job, --sequence, --a3m, --search, --template, ...) go to the featuriser and the rest to the fold;
 // a flag both read (af2's --recycles) goes to both. A refusal is the page's own sentence, as `Error: <sentence>`.
 #pragma once
+#include "feat_parts.h"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -59,7 +60,9 @@ inline void writeText(const std::string& path, const std::string& text) {
 // --pair-by=species|taxid with one --a3m a chain: AlphaFold-Multimer's pairing (species_pairing.h) builds each chain's
 // paired and unpaired rows, written beside the input as pair.<n>.paired.a3m / pair.<n>.unpaired.a3m, and the featuriser
 // reads them as --paired-a3m and --a3m - the same path a caller who paired them by hand takes
-inline Args withPairing(const Args& args, const std::string& dir) {
+LF_PART_FN(4) Args withPairing(const Args& args, const std::string& dir)
+#if LF_PART_HAS(4)
+{
   const std::string key = args.option("pair-by");
   if (key.empty()) return args;
   if (!args.option("paired-a3m").empty()) throw std::runtime_error("--pair-by makes the paired rows: give it no --paired-a3m");
@@ -85,6 +88,9 @@ inline Args withPairing(const Args& args, const std::string& dir) {
   printf("paired by %s: %zu rows across %zu chains (AlphaFold-Multimer's pairing)\n", key.c_str(), paired.pairs, paths.size());
   return Args(list);
 }
+#else
+;
+#endif
 
 // chain_ids.txt: the job's chain ids in asym order, which the port's writers name its chains by (structure.h
 // loadChainNames). Always written - empty for a --sequence input - so a reused directory does not keep a job's ids.

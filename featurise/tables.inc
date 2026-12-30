@@ -3354,7 +3354,9 @@ inline const std::vector<RawConformer>& protenixConformers() {
 }
 
 // shared/af3/featurise/boltz2-conformer-sets.js BOLTZ2_CONFORMER_SETS
-inline const std::vector<RawConformerSet>& boltz2ConformerSets() {
+LF_PART_FN(3) const std::vector<RawConformerSet>& boltz2ConformerSets()
+#if LF_PART_HAS(3)
+{
   static const std::vector<RawConformerSet> table = {
     {"ALA", {{{"N", -0.924158, 1.18212, 0.712748}, {"CA", -0.266376, -0.0882789, 0.400851}, {"C", 1.11887, 0.138745, -0.143665}, {"O", 1.28823, 0.80585, -1.20013}, {"CB", -1.11343, -0.89153, -0.587699}, {"OXT", 2.21839, -0.393987, 0.522111}},
       {{"N", -1.06073, 1.1764, -0.338156}, {"CA", -0.4175, 0.121708, 0.447199}, {"C", 1.07961, 0.279266, 0.432892}, {"O", 1.70321, 0.471244, 1.511}, {"CB", -0.81868, -1.2524, -0.0909106}, {"OXT", 1.77877, 0.215037, -0.769331}},
@@ -3659,6 +3661,9 @@ inline const std::vector<RawConformerSet>& boltz2ConformerSets() {
   };
   return table;
 }
+#else
+;
+#endif
 
 // shared/af3/featurise/intellifold2-conformers.js INTELLIFOLD2_CONFORMERS
 inline const std::vector<RawConformer>& intellifold2Conformers() {

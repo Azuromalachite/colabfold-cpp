@@ -6,6 +6,7 @@
 //                 [--max-msa=1024] [--seed=<the job's modelSeeds[0], else 20260831>] [--a3m=<one a chain> [--paired-a3m=...]]
 //                 [--wide-tokens]   (boltz2: keep a modified residue's atoms past 24, for a port that reads any batch.dense)
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -2649,7 +2650,9 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
 #endif
 }
 
-inline Af3Export exportAf3(const Args& args) {
+LF_PART_FN(1) Af3Export exportAf3(const Args& args)
+#if LF_PART_HAS(1)
+{
   Af3Export out;
   Entries& E = out.entries;
   if (!args.has("no-weights")) throw std::runtime_error("the native featuriser writes the input alone: pass --no-weights");
@@ -4331,5 +4334,8 @@ inline Af3Export exportAf3(const Args& args) {
   }
   return out;
 }
+#else
+;
+#endif
 
 }  // namespace lf

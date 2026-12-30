@@ -1,6 +1,7 @@
 // Publish native predictions using the identities and chemistry of their input.
 // This never adds predicted atoms, changes coordinates, or invents model edges.
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -955,7 +956,9 @@ inline std::string fastSerializeCif(const Block& block, const std::string& name 
 
 }  // namespace out_detail
 
-inline void publishCif(Block& predicted, const Json& job, const std::map<std::string,std::string>& chains) {
+LF_PART_FN(4) void publishCif(Block& predicted, const Json& job, const std::map<std::string,std::string>& chains)
+#if LF_PART_HAS(4)
+{
   for (auto& [name, cat] : predicted) for (auto& [key, values] : cat)
     if ((key.size() >= 7 && key.compare(key.size() - 7, 7, "asym_id") == 0) || (name == "struct_asym" && key == "id")) {
       std::string_view lastFrom;
@@ -1345,6 +1348,9 @@ inline void publishCif(Block& predicted, const Json& job, const std::map<std::st
     }
   }
 }
+#else
+;
+#endif
 
 inline Json mean(const std::vector<const Json*>& vals, double scale = 1) {
   if (vals.empty()) return {};
@@ -2604,10 +2610,12 @@ inline void commitPreparedSample(PreparedSample& sample) {
 
 }  // namespace conf_detail
 
-inline conf_detail::PreparedSample prepareFinalizeOne(
+LF_PART_FN(4) conf_detail::PreparedSample prepareFinalizeOne(
     const Json& job, const Block* annotationSource, const Json* bioemuRef,
     const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality",
-    bool allowInnerParallel = true, std::mutex* cifMu = nullptr, bool summaryOnly = false) {
+    bool allowInnerParallel = true, std::mutex* cifMu = nullptr, bool summaryOnly = false)
+#if LF_PART_HAS(4)
+{
   std::string cifRaw = read(output);
   const fs::path stem = output.parent_path() / output.stem();
   const fs::path fullPath = stem.string() + "_confidences.json", summaryPath = stem.string() + "_summary_confidences.json";
@@ -2847,6 +2855,9 @@ inline conf_detail::PreparedSample prepareFinalizeOne(
   if (model == "bioemu2") out.push_back({stem.string() + "_physicality.json", dump(physicality, false)});
   return out;
 }
+#else
+;
+#endif
 
 inline void finalizeOne(const Json& job, const Block* annotationSource, const Json* bioemuRef,
                         const fs::path& output, const std::string& model, const std::string& physicalityMode = "high_quality",
@@ -2911,8 +2922,10 @@ struct PreparedDir {
 
 // Shared prepare-input directory writer used by both `cf-fetch prepare-input`
 // and standalone port commands (`cf-af3 --job=input.cif`).
-inline PreparedDir prepareToDir(const fs::path& source, const fs::path& out, const Args& args,
-                                const std::string& preparedOut = "") {
+LF_PART_FN(4) PreparedDir prepareToDir(const fs::path& source, const fs::path& out, const Args& args,
+                                const std::string& preparedOut = "")
+#if LF_PART_HAS(4)
+{
   auto prepared = prepare(source, args);
   fs::create_directories(out);
   if (!preparedOut.empty()) {
@@ -2968,6 +2981,9 @@ inline PreparedDir prepareToDir(const fs::path& source, const fs::path& out, con
   write(out / "annotation_source.cif", serialize(prepared.source));
   return info;
 }
+#else
+;
+#endif
 
 inline bool isDigits(const std::string& s) {
   return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });

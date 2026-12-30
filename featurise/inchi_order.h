@@ -10,6 +10,7 @@
 // library and RDKit's InchiToMol do; the BioEmu2 names come off RDKit's CanonicalRankAtoms of it (canon_rank.h).
 // Held to the JavaScript by LocalFold's tools/check-inchi-order.mjs --native=<chem-probe> (chem-probe inchi-order).
 #pragma once
+#include "feat_parts.h"
 #include <cstring>
 #include <map>
 #include <string>
@@ -410,7 +411,9 @@ struct RoundTrip {
   BioEmu2Template bioemu2;
 };
 
-inline RoundTrip inchiRoundTrip(const std::string& smiles, const RestoreHooks& hooks = nativeRestoreHooks()) {
+LF_PART_FN(2) RoundTrip inchiRoundTrip(const std::string& smiles, const RestoreHooks& hooks = nativeRestoreHooks())
+#if LF_PART_HAS(2)
+{
   InchiLayers layers = inchiLayers(smiles);
   std::vector<int> layerOrder = std::move(layers.order);
   const Parsed parsed = roundtrip_detail::parsedOfLayersMove(std::move(layers));
@@ -469,6 +472,9 @@ inline RoundTrip inchiRoundTrip(const std::string& smiles, const RestoreHooks& h
   }
   return x;
 }
+#else
+;
+#endif
 
 namespace roundtrip_detail {
 struct JsonBuf {

@@ -8,6 +8,7 @@
 //
 // (--ccd is this side's alone: the worker's offline dictionary. The JavaScript reads the fixtures, then the cache.)
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -737,7 +738,9 @@ inline const std::vector<BxElemInfo>& bxElemTable() {
 
 }  // namespace bioemu2x
 
-inline Bioemu2Export exportBioemu2(const Args& args) {
+LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
+#if LF_PART_HAS(2)
+{
   using namespace bioemu2x;
   Bioemu2Export out;
   std::string jobPath = args.option("job"), sequence = args.option("sequence");
@@ -1351,5 +1354,8 @@ inline Bioemu2Export exportBioemu2(const Args& args) {
            + (!hasX0 ? "" : ", propagating " + jsNumber(propagationSteps) + " step(s)") + " -> " + args.positional;
   return out;
 }
+#else
+;
+#endif
 
 }  // namespace lf

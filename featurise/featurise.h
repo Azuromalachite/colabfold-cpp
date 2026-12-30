@@ -4,6 +4,7 @@
 // order. Float32 values are rounded at the points the JavaScript rounds them (its Float32Array writes), so the
 // result is byte-identical; tools/check-native-featuriser.py holds it to that.
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1087,9 +1088,11 @@ inline void accumProfRow(const int8_t* mRow, const uint8_t* dRow, int tileW,
 }
 }  // namespace detail
 
-inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o,
+LF_PART_FN(3) Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o,
                               std::vector<DeclaredBond>* outputBonds = nullptr,
-                              const std::function<int*(size_t)>& allocPacked = {}) {
+                              const std::function<int*(size_t)>& allocPacked = {})
+#if LF_PART_HAS(3)
+{
   // a coordination bond (metalc) is left out of every model's features but RoseTTAFold3's, which keeps it in its
   // retained bond graph (colabfold-jax _declared_polymer_bonds 'ligand'): not built yet, so refused (featurise.js)
   if (!o.coordinationBonds.empty() && o.declaredPolymerBonds == 3)
@@ -3445,5 +3448,8 @@ inline Batch featuriseProtein(const std::string& sequence, const FeaturiseOption
   }
   return b;
 }
+#else
+;
+#endif
 
 }  // namespace lf

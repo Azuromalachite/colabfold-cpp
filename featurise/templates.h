@@ -4,6 +4,7 @@
 // pseudo-beta distogram, backbone frames, unit vectors - chai's distogram, rf3's CA histogram, boltz2's 109
 // columns) and template-fused-features.js (protenix's 108, and the sparse rows every fused embedder reads).
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -4252,7 +4253,9 @@ inline bool looksLikeCif(const std::string& text) {
 }
 
 inline std::array<int, 3> backboneSlots(int code);
-inline Built buildTemplate(const BuildOptions& o) {
+LF_PART_FN(4) Built buildTemplate(const BuildOptions& o)
+#if LF_PART_HAS(4)
+{
   TemplatePolicy read = o.policy;
   if (o.atom37) read.arginines = false;
   const std::string& srcText = o.sharedText ? *o.sharedText : (o.textPtr ? *o.textPtr : o.text);
@@ -4381,6 +4384,9 @@ inline Built buildTemplate(const BuildOptions& o) {
   b.chain = s.chain;
   return b;
 }
+#else
+;
+#endif
 
 // Merge dense slots. Only resolved atoms claim a token: fragments of one chain can cover complementary residues.
 inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots, bool keepSequence = false) {

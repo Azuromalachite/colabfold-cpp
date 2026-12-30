@@ -7,6 +7,7 @@
 //                 [--a3m=<one or one a chain> [--paired-a3m=...] | --search] [--recycles=3] [--max-msa=512]
 //                 [--max-extra=1024] [--seed=0] [--use-dropout] [--msa-mask=0.15] [--template-pad=zero|gap] [--template=<file>:<chain>[@<chain>][+...][,...]] [--template-search-chains=]
 #pragma once
+#include "feat_parts.h"
 #include <array>
 #include <algorithm>
 #include <atomic>
@@ -3646,7 +3647,9 @@ inline std::vector<std::string> af2TemplateSpecs(const Args& args) {
   return specs;
 }
 
-inline Af2Export exportAf2(const Args& args) {
+LF_PART_FN(4) Af2Export exportAf2(const Args& args)
+#if LF_PART_HAS(4)
+{
   Af2Export out;
   // af2-featurise also runs without the standalone CLI's flag checks.
   const bool dropout = args.has("use-dropout");
@@ -4083,5 +4086,8 @@ inline Af2Export exportAf2(const Args& args) {
                      + " extra, " + std::to_string(F.passes.size()) + " passes -> " + args.positional);
   return out;
 }
+#else
+;
+#endif
 
 }  // namespace lf

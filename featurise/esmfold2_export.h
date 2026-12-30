@@ -6,6 +6,7 @@
 //   ef2-featurise <out dir> (--job=<AF3 job.json> | --sequence=<A:B> [--kinds= --ligands= --smiles= --modify=])
 //                      [--a3m=<one a protein chain>] [--weights=<dir>] [--max-msa=16384]
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -229,7 +230,9 @@ inline void widenU8ToI32(const uint8_t* __restrict__ src, int* __restrict__ dst,
 
 }  // namespace ef2_detail
 
-inline Esmfold2Export exportEsmfold2(const Args& args) {
+LF_PART_FN(2) Esmfold2Export exportEsmfold2(const Args& args)
+#if LF_PART_HAS(2)
+{
   Esmfold2Export out;
   std::string sequence = upper(trimWs(args.option("sequence")));
   if (args.positional.empty() || (sequence.empty() && args.option("job").empty()))
@@ -1222,5 +1225,8 @@ inline Esmfold2Export exportEsmfold2(const Args& args) {
   for (auto& sp : b.modifiedSpans) out.components += std::to_string(sp.from) + " " + std::to_string(sp.count) + " " + sp.code + "\n";
   return out;
 }
+#else
+;
+#endif
 
 }  // namespace lf

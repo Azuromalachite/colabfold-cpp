@@ -6,6 +6,7 @@
 // canon_rank.h (rdkit-view.js and canon-rank.js) is RDKit's molecule and CanonicalRankAtoms over this graph; the
 // component's bond orders are RDKit's perceived types from it.
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -4501,7 +4502,9 @@ namespace lf::chem {
 
 // Shared batch builder for 1+ SMILES ligands: prepares unique graphs in first-appearance order (exact error precedence),
 // then schedules all U * 16 conformer attempts immediately in one flat worker wave with per-ligand earlyStop.
-inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<std::string, std::string>>& items) {
+LF_PART_FN(3) std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<std::string, std::string>>& items)
+#if LF_PART_HAS(3)
+{
   const size_t K = items.size();
   std::vector<Component> out;
   out.reserve(K);
@@ -4709,6 +4712,9 @@ inline std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<
   }
   return out;
 }
+#else
+;
+#endif
 
 inline Component smilesComponent(const std::string& smiles, const std::string& code) {
   return std::move(smilesComponentsBatch({{smiles, code}})[0]);
