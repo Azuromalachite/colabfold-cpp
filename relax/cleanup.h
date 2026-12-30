@@ -500,12 +500,18 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
             if (xd[0] < accMinX - pad || xd[0] > accMaxX + pad ||
                 xd[1] < accMinY - pad || xd[1] > accMaxY + pad ||
                 xd[2] < accMinZ - pad || xd[2] > accMaxZ + pad) return false;
-            const int cx0 = std::max(0, (int)std::floor((xd[0] - pad - accMinX) * accInvCell));
-            const int cx1 = std::min(accNx - 1, (int)std::floor((xd[0] + pad - accMinX) * accInvCell));
-            const int cy0 = std::max(0, (int)std::floor((xd[1] - pad - accMinY) * accInvCell));
-            const int cy1 = std::min(accNy - 1, (int)std::floor((xd[1] + pad - accMinY) * accInvCell));
-            const int cz0 = std::max(0, (int)std::floor((xd[2] - pad - accMinZ) * accInvCell));
-            const int cz1 = std::min(accNz - 1, (int)std::floor((xd[2] + pad - accMinZ) * accInvCell));
+            auto clampCell = [](double v, int lim) -> int {
+                const double f = std::floor(v);
+                if (!(f > 0.0)) return 0;
+                if (f >= (double)lim) return lim;
+                return (int)f;
+            };
+            const int cx0 = clampCell((xd[0] - pad - accMinX) * accInvCell, accNx - 1);
+            const int cx1 = clampCell((xd[0] + pad - accMinX) * accInvCell, accNx - 1);
+            const int cy0 = clampCell((xd[1] - pad - accMinY) * accInvCell, accNy - 1);
+            const int cy1 = clampCell((xd[1] + pad - accMinY) * accInvCell, accNy - 1);
+            const int cz0 = clampCell((xd[2] - pad - accMinZ) * accInvCell, accNz - 1);
+            const int cz1 = clampCell((xd[2] + pad - accMinZ) * accInvCell, accNz - 1);
             for (int cz = cz0; cz <= cz1; cz++) {
                 for (int cy = cy0; cy <= cy1; cy++) {
                     const int rowOff = (cz * accNy + cy) * accNx;
