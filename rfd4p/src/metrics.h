@@ -307,6 +307,19 @@ inline Array designArray(const std::vector<AtomRecord>& rec, const Inputs& in) {
   for (int i = 0; i < a.n; ++i) {
     const AtomRecord& r = rec[i];
     const int t = r.resTok;
+    if (r.token < 0 || (size_t)r.token >= in.chainIid.size() / 4 ||
+        (size_t)r.token >= in.compType.size() / 8 || (size_t)r.token >= in.tok.size() / 3 ||
+        (!in.pnUnit.empty() && (size_t)r.token >= in.pnUnit.size() / 4) ||
+        (!in.tokMol.empty() && (size_t)r.token >= in.tokMol.size() / 2)) {
+      throw std::out_of_range("rfd4p::metrics::designArray: atom token index out of range");
+    }
+    if (t < 0 || (size_t)t >= in.seq.size() / 2 || (size_t)t >= in.seqProb.size() / 28 ||
+        (size_t)t >= in.tok.size() / 3) {
+      throw std::out_of_range("rfd4p::metrics::designArray: atom resTok index out of range");
+    }
+    if (r.condAt >= 0 && (size_t)r.condAt >= in.hot.size()) {
+      throw std::out_of_range("rfd4p::metrics::designArray: atom condAt index out of range");
+    }
     if (r.token != prevTok) {
       prevTok = r.token;
       cachedChainIid = unpackString(&in.chainIid[(size_t)r.token * 4], 4);
@@ -356,6 +369,9 @@ inline Array designArray(const std::vector<AtomRecord>& rec, const Inputs& in) {
     a.molEntity.push_back(in.tokMol.empty() ? 0 : in.tokMol[(size_t)r.token * 2 + 1]);
     auto value = [&](const float* ptr, int at) {
       if (!ptr || at < 0) return std::array<double, 3>{NAN, NAN, NAN};
+      if (in.nTokens <= 0 || (size_t)at >= (size_t)in.nTokens * 37) {
+        throw std::out_of_range("rfd4p::metrics::designArray: atom crdAt/intAt index out of range");
+      }
       return std::array<double, 3>{(double)ptr[(size_t)at * 3], (double)ptr[(size_t)at * 3 + 1], (double)ptr[(size_t)at * 3 + 2]};
     };
     a.crdValue.push_back(value(in.condCoord, r.crdAt));
@@ -424,11 +440,15 @@ inline Values unindexedInsertionMapping(const Array& a, const Inputs& in, const 
   std::map<int, std::string> generated;
   for (const int s : tokenStarts(a)) generated[a.tokenId[s]] = a.resName[s];
   std::map<int, int> target;
-  for (size_t k = 0; k < proposed.source.size(); ++k) {
+  const size_t nProp = std::min(proposed.source.size(), proposed.target.size());
+  for (size_t k = 0; k < nProp; ++k) {
     if (proposed.target[k] >= 0) target[proposed.source[k]] = proposed.target[k];
   }
   int mismatches = 0;
   for (const int u : tokens) {
+    if (u < 0 || (size_t)u >= in.seq.size() / 2 || (size_t)u >= in.resName.size() / 2) {
+      throw std::out_of_range("rfd4p::metrics::unindexedInsertionMapping: token index out of range");
+    }
     if (unpackString(&in.seq[(size_t)u * 2], 2) == MASKED) continue;
     const auto t = target.find(u);
     const auto g = t == target.end() ? generated.end() : generated.find(t->second);
@@ -741,18 +761,19 @@ inline std::vector<bool> extendRegion(const std::vector<bool>& base, const std::
   std::vector<bool> change(n), left(n, false), out(n);
   for (size_t i = 0; i < n; ++i) change[i] = base[i] != (i == 0 ? false : (bool)base[i - 1]);
   for (size_t i = 0; i + 1 < n; ++i) left[i] = change[i + 1] && base[i + 1];
-  for (size_t i = 0; i < n; ++i) out[i] = base[i] || ((left[i] || (change[i] && !base[i])) && ext[i]);
+  for (size_t i = 0; i < n; ++i) out[i] = base[i] || ((left[i] || (change[i] && !base[i])) && i < ext.size() && ext[i]);
   return out;
 }
 inline std::vector<bool> maskRegionsWithContacts(const std::vector<V3>& coord, const std::vector<bool>& cand,
                                                  int minContacts, double minD, double maxD) {
+  const size_t n = std::min(coord.size(), cand.size());
   std::vector<V3> ok;
   ok.reserve(coord.size());
   for (const V3& c : coord) if (!bad3(c)) ok.push_back(c);
-  if (ok.empty()) return std::vector<bool>(cand.size(), false);
-  std::vector<int> contacts(coord.size(), 0);
+  if (ok.empty() || n == 0) return std::vector<bool>(cand.size(), false);
+  std::vector<int> contacts(n, 0);
   const float maxHi = (float)(maxD * 1.0001 + 1e-4);
-  for (size_t i = 0; i < cand.size(); ++i) {
+  for (size_t i = 0; i < n; ++i) {
     if (!cand[i]) continue;
     const V3 ci = coord[i];
     if (bad3(ci)) continue;
@@ -771,9 +792,10 @@ inline std::vector<bool> maskRegionsWithContacts(const std::vector<V3>& coord, c
   }
   std::vector<bool> out(cand.size(), false);
   std::vector<size_t> edges;
-  for (size_t i = 0; i < cand.size(); ++i) if (cand[i] != (i == 0 ? false : (bool)cand[i - 1])) edges.push_back(i);
-  edges.push_back(coord.size());
+  for (size_t i = 0; i < n; ++i) if (cand[i] != (i == 0 ? false : (bool)cand[i - 1])) edges.push_back(i);
+  edges.push_back(n);
   for (size_t r = 0; r + 1 < edges.size(); ++r) {
+    if (!cand[edges[r]]) continue;
     int total = 0;
     for (size_t i = edges[r]; i < edges[r + 1]; ++i) total += contacts[i];
     if (total >= minContacts) for (size_t i = edges[r]; i < edges[r + 1]; ++i) out[i] = true;
@@ -987,6 +1009,9 @@ inline Values sequenceSimilarityToInput(const Array& a, const Inputs& in) {
   for (const int s : residueStarts(a)) if (a.isProtein[s]) generated.push_back(a.resName[s]);
   for (int tk = 0; tk < in.nTokens; ++tk) {
     if (tokenIsUnindexed(in.condIndex, tk)) continue;
+    if ((size_t)tk >= in.tok.size() / 3 || (size_t)tk >= in.resName.size() / 2) {
+      throw std::out_of_range("rfd4p::metrics::sequenceSimilarityToInput: token index out of range");
+    }
     if (!in.tok[(size_t)tk * 3 + 1]) continue;
     given.push_back(unpackString(&in.resName[(size_t)tk * 2], 2));
   }
@@ -1080,7 +1105,11 @@ inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertio
   for (const int t : proposed.target) anyProposed = anyProposed || t >= 0;
   if (anyProposed && !anyUii) return true;
   auto motif = [&](int i) {
-    return a.grafted[i] && (finite3d(a.crdValue[i]) || (in.coordGroup && internalGroup(in.coordGroup[a.condAt[i]])));
+    const int ca = a.condAt[i];
+    const bool hasIntGroup = in.coordGroup && ca >= 0 &&
+                             in.nTokens > 0 && (size_t)ca < (size_t)in.nTokens * 37 &&
+                             internalGroup(in.coordGroup[ca]);
+    return a.grafted[i] && (finite3d(a.crdValue[i]) || hasIntGroup);
   };
   int placed = 0;
   for (int i = 0; i < n; ++i) {
@@ -1143,7 +1172,8 @@ inline Comparison structureComparison(const std::vector<double>& gt, const std::
                                       const std::vector<uint8_t>& gtSubset, const std::vector<uint8_t>& predSubset) {
   auto pick = [](const std::vector<double>& c, const std::vector<uint8_t>& mask) {
     std::vector<int> out;
-    for (size_t i = 0; i < mask.size(); ++i) if (mask[i] && symmetry::finiteAt(c, (int)i)) out.push_back((int)i);
+    const size_t lim = std::min(mask.size(), c.size() / 3);
+    for (size_t i = 0; i < lim; ++i) if (mask[i] && symmetry::finiteAt(c, (int)i)) out.push_back((int)i);
     return out;
   };
   Comparison r;
