@@ -3,6 +3,7 @@
 // Supports --ref-digest <hex> (exits non-zero on mismatch) and --bench.
 #include "nucleo_templates.h"
 #include <algorithm>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -287,11 +288,13 @@ int main(int argc, char** argv) {
   uint64_t digest = 14695981039346656037ULL;
 
   // 1. Verify isRnaTemplateResidueView matches original set for all 1..4-char codes + whitespace/case.
-  const std::vector<std::string> resTests = {
+  std::vector<std::string> resTests = {
     "", " ", ".", "?", "  . ", "A", "C", "G", "U", " a ", "PSU", "OMG", "1MA", "M2G", "DA", "da", "DC", "DG", "DT",
     "DN", "DI", "DU", "ALA", "ala", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS",
     "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL", "UNK", "MSE", "SEC", "PYL", "ALAX", "DA1", "R", "N"
   };
+  resTests.emplace_back("DA\0", 3);
+  resTests.emplace_back("DG\0", 3);
   for (const auto& s : resTests) {
     const bool got = lf::isRnaTemplateResidue(s);
     const bool exp = ref_nucleo::isRnaTemplateResidue(s);
@@ -372,6 +375,33 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "EXCEPTION DIFF: got='%s' exp='%s'\n", gotErr.c_str(), expErr.c_str());
       ++diffs;
     }
+  }
+
+  // 4. Directed-rounding (all 4 IEEE-754 modes) parity for PDB negative decimals, signed zero, and occupancy tie-breaks.
+  {
+    const std::string pdbDirected =
+      "ATOM      1  C1'   A R   1      -1.333  -2.667  -0.100  1.00 15.00           C\n"
+      "ATOM      2  C1'   C R   2      -0.000   0.000  -0.000  1.00 15.00           C\n"
+      "ATOM      3  C1'A  G R   3      -1.333  -0.000  -0.700  0.33 15.00           C\n"
+      "ATOM      4  P  A  G R   3      -2.100  -3.300  -4.700 -0.10 15.00           P\n"
+      "ATOM      5  C1'B  G R   3      -9.333  -0.100  -0.300  0.33 15.00           C\n"
+      "ATOM      6  P  B  G R   3      -2.200  -3.400  -4.800 -0.10 15.00           P\n"
+      "ATOM      7  C1'A  U R   4      -0.000  -1.111  -2.222  0.30 15.00           C\n"
+      "ATOM      8  C1'B  U R   4       0.000   1.111   2.222  0.30 15.00           C\n"
+      "ATOM      9  P  B  U R   4      -0.100  -0.200  -0.300  0.31 15.00           P\n";
+    const int prevRound = std::fegetround();
+    const int modes[4] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    for (int rm : modes) {
+      if (std::fesetround(rm) != 0) continue;
+      const auto got = lf::rnaTemplatePositions(pdbDirected);
+      const auto exp = ref_nucleo::rnaTemplatePositions(pdbDirected);
+      digest = hashPositions(digest, got);
+      if (!equalPositions(got, exp)) {
+        std::fprintf(stderr, "DIRECTED-ROUNDING DIFF (mode=%d)\n", rm);
+        ++diffs;
+      }
+    }
+    std::fesetround(prevRound);
   }
 
   char hexBuf[32];

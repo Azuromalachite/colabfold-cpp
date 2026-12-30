@@ -6,6 +6,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <cfenv>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -71,13 +72,13 @@ inline bool isRnaTemplateResidueView(std::string_view rawResName) noexcept {
   auto up = [](unsigned char c) noexcept -> uint32_t {
     return (c >= 'a' && c <= 'z') ? (uint32_t)(c - 32u) : (uint32_t)c;
   };
-  const uint32_t code = (up((unsigned char)r[0]) << 16) | (up((unsigned char)r[1]) << 8) |
-                        (len == 3 ? up((unsigned char)r[2]) : 0u);
+  const uint32_t code = ((uint32_t)len << 24) | (up((unsigned char)r[0]) << 16) |
+                        (up((unsigned char)r[1]) << 8) | (len == 3 ? up((unsigned char)r[2]) : 0u);
   constexpr auto p2 = [](char a, char b) constexpr noexcept -> uint32_t {
-    return ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8);
+    return (2u << 24) | ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8);
   };
   constexpr auto p3 = [](char a, char b, char c) constexpr noexcept -> uint32_t {
-    return ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8) | (uint32_t)(uint8_t)c;
+    return (3u << 24) | ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8) | (uint32_t)(uint8_t)c;
   };
   switch (code) {
     // 20 standard amino acids + non-canonical/unknown protein residues
@@ -329,6 +330,11 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
   }
   // PDB ATOM records by fixed column (accept atoms before any MODEL or inside the first MODEL,
   // stop recording coordinates once the first ENDMDL or a second MODEL is reached)
+  const bool roundNearest = (std::fegetround() == FE_TONEAREST);
+  auto parsePdbNum = [&](const char* col, size_t colLen, std::string_view trimmed) {
+    return roundNearest ? cif_detail::parsePdbFixedField(col, colLen)
+                        : jsNumberOf(std::string(trimmed));
+  };
   std::vector<C1Candidate> atoms;
   std::vector<AltAtom> alts;
   const char* cur = text.data();
@@ -365,9 +371,9 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
     const std::string_view ys = cif_detail::trimView(std::string_view(p + 38, 8));
     const std::string_view zs = cif_detail::trimView(std::string_view(p + 46, 8));
     if (xs.empty() || ys.empty() || zs.empty()) continue;
-    const double x = cif_detail::parsePdbFixedField(p + 30, 8);
-    const double y = cif_detail::parsePdbFixedField(p + 38, 8);
-    const double z = cif_detail::parsePdbFixedField(p + 46, 8);
+    const double x = parsePdbNum(p + 30, 8, xs);
+    const double y = parsePdbNum(p + 38, 8, ys);
+    const double z = parsePdbNum(p + 46, 8, zs);
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) continue;
     long long residue = 0;
     if (!parseStrictResSeqView(cif_detail::trimView(std::string_view(p + 22, 4)), residue)) continue;
@@ -379,7 +385,7 @@ inline RnaPositions rnaTemplatePositions(const std::string& text) {
       if (len > 54) {
         const size_t occLen = std::min<size_t>(6, len - 54);
         const std::string_view occs = cif_detail::trimView(std::string_view(p + 54, occLen));
-        if (!occs.empty()) occupancy = cif_detail::parsePdbFixedField(p + 54, occLen);
+        if (!occs.empty()) occupancy = parsePdbNum(p + 54, occLen, occs);
       }
       if (!std::isfinite(occupancy)) occupancy = 1.0;
       char numBuf[32];
