@@ -252,7 +252,7 @@ inline std::optional<std::pair<BondRowEnd, BondRowEnd>> parseBond(const std::str
       skipWs();
     }
     if (i != n || overflow || num < 1) return std::nullopt;
-    return BondRowEnd{upperStr(chainSv), (int)num, hasAtom, hasAtom ? upperStr(atomSv) : std::string()};
+    return BondRowEnd{upperStr(chainSv), (int)num, hasAtom, hasAtom ? std::string(atomSv) : std::string()};
   };
   auto from = one(side0), to = one(side1);
   if (!from || !to) return std::nullopt;
