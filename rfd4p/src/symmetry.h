@@ -1175,6 +1175,23 @@ inline std::vector<int> atomPermutation(const std::vector<double>& pred, const s
                                         const std::vector<int>* atomClasses,
                                         const std::vector<uint8_t>* frameMask) {
   const int n = (int)gtMask.size();
+  if (pred.size() / 3 < (size_t)n || gt.size() / 3 < (size_t)n ||
+      (atomClasses && atomClasses->size() < (size_t)n) ||
+      (frameMask && frameMask->size() < (size_t)n)) {
+    throw std::invalid_argument("rfd4p::symmetry::atomPermutation: coordinate or mask buffer smaller than gtMask");
+  }
+  for (const auto& rows : units) {
+    if (rows.empty()) continue;
+    const size_t rowLen = rows[0].size();
+    for (const auto& r : rows) {
+      if (r.size() != rowLen)
+        throw std::invalid_argument("rfd4p::symmetry::atomPermutation: ragged unit permutation row");
+      for (const int idx : r) {
+        if (idx < 0 || idx >= n)
+          throw std::out_of_range("rfd4p::symmetry::atomPermutation: unit atom index out of range");
+      }
+    }
+  }
   std::vector<int> perm(n);
   for (int i = 0; i < n; ++i) perm[i] = i;
   bool anyMulti = false;
@@ -1287,8 +1304,14 @@ inline std::vector<int> atomPermutation(const std::vector<double>& pred, const s
 inline std::vector<double> permuteGtAtoms(const std::vector<double>& pred, const std::vector<double>& gt,
                                           const View& view, const std::vector<int>* atomClasses,
                                           const std::vector<uint8_t>* frameMask) {
+  if (view.n < 0) throw std::invalid_argument("rfd4p::symmetry::permuteGtAtoms: negative View atom count");
   const int n = view.n;
   if (n == 0) return gt;
+  if (pred.size() / 3 < (size_t)n || gt.size() / 3 < (size_t)n ||
+      (atomClasses && atomClasses->size() < (size_t)n) ||
+      (frameMask && frameMask->size() < (size_t)n)) {
+    throw std::invalid_argument("rfd4p::symmetry::permuteGtAtoms: coordinate or mask buffer smaller than view.n");
+  }
   if (atomClasses) {
     // Check if any non-negative class appears at least twice (zero heap alloc for classes in [0, 4096)).
     uint64_t seenBits[64] = {};
@@ -1534,9 +1557,14 @@ struct SubunitGroups {
 };
 
 inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>& classes, int limit) {
+  if (v.n < 0) throw std::invalid_argument("rfd4p::symmetry::extractSubunitGroups: negative View atom count");
   SubunitGroups sg;
   const int n = v.n;
   if (n == 0) return sg;
+  if (v.molIid.size() < (size_t)n || v.molEntity.size() < (size_t)n || v.resName.size() < (size_t)n ||
+      v.atomName.size() < (size_t)n || v.isPolymer.size() < (size_t)n || classes.size() < (size_t)n) {
+    throw std::invalid_argument("rfd4p::symmetry::extractSubunitGroups: View or classes vector shorter than v.n");
+  }
 
   // Pass 1: group atoms by molIid in first-appearance order (fast path for contiguous runs).
   std::vector<int> atomMol(n);
@@ -1777,6 +1805,7 @@ inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>&
 
 /** `_subunit_candidates`. */
 inline std::vector<std::vector<int>> subunitCandidates(const View& v, const std::vector<int>& classes, int limit) {
+  if (v.n < 0) throw std::invalid_argument("rfd4p::symmetry::subunitCandidates: negative View atom count");
   const int n = v.n;
   std::vector<int> identity(n);
   for (int i = 0; i < n; ++i) identity[i] = i;
@@ -1835,7 +1864,12 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
                                              const View& v, const std::vector<uint8_t>& frame,
                                              const std::vector<uint8_t>& score, bool align = true,
                                              int maxPermutations = 720) {
+  if (v.n < 0) throw std::invalid_argument("rfd4p::symmetry::permuteGtSubunits: negative View atom count");
   const int n = v.n;
+  if (pred.size() / 3 < (size_t)n || gt.size() / 3 < (size_t)n ||
+      frame.size() < (size_t)n || score.size() < (size_t)n) {
+    throw std::invalid_argument("rfd4p::symmetry::permuteGtSubunits: coordinate or mask buffer smaller than v.n");
+  }
   std::vector<int> classes(n);
   for (int i = 0; i < n; ++i) classes[i] = (align && frame[i] ? 1 : 0) + 2 * (score[i] ? 1 : 0);
   const detail::SubunitGroups sg = detail::extractSubunitGroups(v, classes, maxPermutations);
