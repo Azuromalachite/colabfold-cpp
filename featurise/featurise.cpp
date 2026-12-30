@@ -535,7 +535,11 @@ static int msaMain(int argc, char** argv) {
   return 0;
 }
 
+#ifdef LF_FEATURISE_TOOLS_OBJECT
+int lfFeaturiseToolMain(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
   std::string self = argv[0];
   self = self.substr(self.rfind('/') == std::string::npos ? 0 : self.rfind('/') + 1);
   // (or the tool as the first argument: `featurise af3-featurise <out dir> ...`)
