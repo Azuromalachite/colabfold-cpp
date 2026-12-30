@@ -24,17 +24,20 @@ constexpr int LBFGS_M = 6;   // liblbfgs's m: the pairs the recursion keeps
 
 template <class Ops> int lbfgsRun(Ops& o, double epsilon, int maxIterations, int& evaluations) {
     if (!std::isfinite(epsilon) || epsilon < 0.0) { o.idle(); return LBFGSERR_INVALID_EPSILON; }
+    if (maxIterations < 0) { o.idle(); return LBFGSERR_INVALIDPARAMETERS; }
     const double ftol = 1e-4, wolfe = 0.9, minStep = 1e-20, maxStep = 1e20; const int maxLinesearch = 40;
     double xnorm, gnorm; double fx = o.start(xnorm, gnorm); evaluations++;
-    if (!std::isfinite(fx) || !std::isfinite(xnorm) || !std::isfinite(gnorm)) { o.idle(); return LBFGSERR_UNKNOWNERROR; }
+    if (!std::isfinite(fx) || !std::isfinite(xnorm) || !std::isfinite(gnorm) || xnorm < 0.0 || gnorm < 0.0) { o.idle(); return LBFGSERR_UNKNOWNERROR; }
     if (xnorm < 1.0) xnorm = 1.0;
     if (gnorm == 0.0 || gnorm / xnorm <= epsilon) { o.idle(); return LBFGS_ALREADY_MINIMIZED; }
-    o.steepest(1.0 / gnorm);   // (d = -g / |g|, so g.d = -|g|)
+    const double invGnorm = 1.0 / gnorm;
+    if (!std::isfinite(invGnorm)) { o.idle(); return LBFGSERR_UNKNOWNERROR; }
+    o.steepest(invGnorm);   // (d = -g / |g|, so g.d = -|g|)
     double dginit = -gnorm, step = 1.0, f1 = 0, dg1 = 0, dg = 0; int k = 1, end = 0; bool first = false;   // (first: the step-1 trial already run)
     for (;;) {
         // the line search (xp, gp: the current point, set by start or the update)
         if (!std::isfinite(dginit)) { if (first) o.revert(); else o.idle(); return LBFGSERR_UNKNOWNERROR; }
-        if (dginit > 0) { if (first) o.revert(); else o.idle(); return LBFGSERR_INCREASEGRADIENT; }
+        if (dginit >= 0.0) { if (first) o.revert(); else o.idle(); return LBFGSERR_INCREASEGRADIENT; }
         if (first) evaluations++;
         const double finit = fx, dgtest = ftol * dginit; int count = 0, ls = 0;
         bool lastNonFinite = false;   // distinguish a search ending on non-finite trials from a finite search limit
@@ -57,7 +60,7 @@ template <class Ops> int lbfgsRun(Ops& o, double epsilon, int maxIterations, int
         // the norms, and (ahead of liblbfgs's tests - taken back if one stops it) the next direction and its first trial
         const int bound = LBFGS_M <= k ? LBFGS_M : k;
         f1 = o.updateTrial(end, bound, xnorm, gnorm, dginit, dg1); first = true;
-        if (!std::isfinite(xnorm) || !std::isfinite(gnorm)) { o.revert(); return LBFGSERR_UNKNOWNERROR; }
+        if (!std::isfinite(xnorm) || !std::isfinite(gnorm) || xnorm < 0.0 || gnorm < 0.0) { o.revert(); return LBFGSERR_UNKNOWNERROR; }
         if (xnorm < 1.0) xnorm = 1.0;
         if (gnorm / xnorm <= epsilon) { o.revert(); return LBFGS_SUCCESS; }
         if (maxIterations != 0 && maxIterations < k + 1) { o.revert(); return LBFGSERR_MAXIMUMITERATION; }
