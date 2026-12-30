@@ -1147,6 +1147,43 @@ inline double radiusIn(const std::map<std::string, double>& t, const std::string
   found = it != t.end();
   return found ? it->second : 0;
 }
+inline double singleRadiusFast(const std::string& s, bool& found) noexcept {
+  found = true;
+  const size_t len = s.size();
+  if (len == 1) {
+    switch (s[0]) {
+      case 'H': return 0.31; case 'B': return 0.84; case 'C': return 0.76; case 'N': return 0.71;
+      case 'O': return 0.66; case 'F': return 0.57; case 'P': return 1.07; case 'S': return 1.05;
+      case 'K': return 2.03; case 'V': return 1.53; case 'Y': return 1.90; case 'I': return 1.39;
+      default: found = false; return 0.0;
+    }
+  }
+  if (len == 2) {
+    const uint16_t k = (uint16_t)(((unsigned char)s[0] << 8) | (unsigned char)s[1]);
+    switch (k) {
+      case ('H' << 8) | 'E': return 0.28; case ('L' << 8) | 'I': return 1.28; case ('B' << 8) | 'E': return 0.96;
+      case ('N' << 8) | 'E': return 0.58; case ('N' << 8) | 'A': return 1.66; case ('M' << 8) | 'G': return 1.41;
+      case ('A' << 8) | 'L': return 1.21; case ('S' << 8) | 'I': return 1.11; case ('C' << 8) | 'L': return 1.02;
+      case ('A' << 8) | 'R': return 1.06; case ('C' << 8) | 'A': return 1.76; case ('S' << 8) | 'C': return 1.70;
+      case ('T' << 8) | 'I': return 1.60; case ('C' << 8) | 'R': return 1.39; case ('M' << 8) | 'N': return 1.39;
+      case ('F' << 8) | 'E': return 1.32; case ('C' << 8) | 'O': return 1.26; case ('N' << 8) | 'I': return 1.24;
+      case ('C' << 8) | 'U': return 1.32; case ('Z' << 8) | 'N': return 1.22; case ('G' << 8) | 'A': return 1.22;
+      case ('G' << 8) | 'E': return 1.20; case ('A' << 8) | 'S': return 1.19; case ('S' << 8) | 'E': return 1.20;
+      case ('B' << 8) | 'R': return 1.20; case ('K' << 8) | 'R': return 1.16; case ('R' << 8) | 'B': return 2.20;
+      case ('S' << 8) | 'R': return 1.95; case ('Z' << 8) | 'R': return 1.75; case ('N' << 8) | 'B': return 1.64;
+      case ('M' << 8) | 'O': return 1.54; case ('T' << 8) | 'C': return 1.47; case ('R' << 8) | 'U': return 1.46;
+      case ('R' << 8) | 'H': return 1.42; case ('P' << 8) | 'D': return 1.39; case ('A' << 8) | 'G': return 1.45;
+      case ('C' << 8) | 'D': return 1.44; case ('I' << 8) | 'N': return 1.42; case ('S' << 8) | 'N': return 1.39;
+      case ('S' << 8) | 'B': return 1.39; case ('T' << 8) | 'E': return 1.38; case ('X' << 8) | 'E': return 1.40;
+      case ('C' << 8) | 'S': return 2.44; case ('B' << 8) | 'A': return 2.15; case ('P' << 8) | 'T': return 1.36;
+      case ('A' << 8) | 'U': return 1.36; case ('H' << 8) | 'G': return 1.32; case ('T' << 8) | 'L': return 1.45;
+      case ('P' << 8) | 'B': return 1.46; case ('B' << 8) | 'I': return 1.48;
+      default: break;
+    }
+  }
+  found = false;
+  return 0.0;
+}
 inline const std::map<std::string, double>& singleRadii() {
   static const std::map<std::string, double> t = {{"H", 0.31}, {"HE", 0.28}, {"LI", 1.28}, {"BE", 0.96}, {"B", 0.84}, {"C", 0.76},
     {"N", 0.71}, {"O", 0.66}, {"F", 0.57}, {"NE", 0.58}, {"NA", 1.66}, {"MG", 1.41}, {"AL", 1.21}, {"SI", 1.11}, {"P", 1.07},
@@ -1159,51 +1196,113 @@ inline const std::map<std::string, double>& singleRadii() {
   return t;
 }
 inline double covalentRadius(const std::string& symbol, double order, bool aromatic) {
-  static const std::map<std::string, double> DOUBLE = {{"B", 0.75}, {"C", 0.67}, {"N", 0.60}, {"O", 0.57}, {"F", 0.59}, {"SI", 1.07},
-    {"P", 1.02}, {"S", 0.94}, {"CL", 0.95}, {"AS", 1.06}, {"SE", 1.07}, {"BR", 1.09}, {"I", 1.25}, {"FE", 1.16}, {"ZN", 1.18}};
-  static const std::map<std::string, double> TRIPLE = {{"B", 0.73}, {"C", 0.60}, {"N", 0.54}, {"O", 0.53}, {"SI", 1.00}, {"P", 0.94},
-    {"S", 0.95}, {"AS", 1.14}, {"SE", 1.07}, {"BR", 1.10}, {"I", 1.25}};
-  bool f;
-  double single = radiusIn(singleRadii(), symbol, f);
+  bool f = false;
+  double single = singleRadiusFast(symbol, f);
   if (!f) return 1.5;
-  double dbl = radiusIn(DOUBLE, symbol, f);
-  if (!f) dbl = single;
+  double dbl = single;
+  const size_t len = symbol.size();
+  if (len == 1) {
+    switch (symbol[0]) {
+      case 'B': dbl = 0.75; break; case 'C': dbl = 0.67; break; case 'N': dbl = 0.60; break;
+      case 'O': dbl = 0.57; break; case 'F': dbl = 0.59; break; case 'P': dbl = 1.02; break;
+      case 'S': dbl = 0.94; break; case 'I': dbl = 1.25; break;
+      default: break;
+    }
+  } else if (len == 2) {
+    const uint16_t k = (uint16_t)(((unsigned char)symbol[0] << 8) | (unsigned char)symbol[1]);
+    switch (k) {
+      case ('S' << 8) | 'I': dbl = 1.07; break; case ('C' << 8) | 'L': dbl = 0.95; break;
+      case ('A' << 8) | 'S': dbl = 1.06; break; case ('S' << 8) | 'E': dbl = 1.07; break;
+      case ('B' << 8) | 'R': dbl = 1.09; break; case ('F' << 8) | 'E': dbl = 1.16; break;
+      case ('Z' << 8) | 'N': dbl = 1.18; break;
+      default: break;
+    }
+  }
   if (aromatic) return (single + dbl) / 2;
-  if (order >= 3) { double t = radiusIn(TRIPLE, symbol, f); return f ? t : dbl; }
+  if (order >= 3) {
+    if (len == 1) {
+      switch (symbol[0]) {
+        case 'B': return 0.73; case 'C': return 0.60; case 'N': return 0.54; case 'O': return 0.53;
+        case 'P': return 0.94; case 'S': return 0.95; case 'I': return 1.25;
+        default: return dbl;
+      }
+    } else if (len == 2) {
+      const uint16_t k = (uint16_t)(((unsigned char)symbol[0] << 8) | (unsigned char)symbol[1]);
+      switch (k) {
+        case ('S' << 8) | 'I': return 1.00; case ('A' << 8) | 'S': return 1.14;
+        case ('S' << 8) | 'E': return 1.07; case ('B' << 8) | 'R': return 1.10;
+        default: return dbl;
+      }
+    }
+    return dbl;
+  }
   if (order >= 2) return dbl;
   if (order > 1) return single + (dbl - single) * (order - 1);
   return single;
 }
 inline std::string isoelectronic(const std::string& symbol, int charge) {
-  if (charge == 0) return symbol;
-  static const std::vector<std::string> PERIOD = {"B", "C", "N", "O", "F"};
-  int at = (int)(std::find(PERIOD.begin(), PERIOD.end(), symbol) - PERIOD.begin());
-  if (at >= (int)PERIOD.size()) return symbol;
-  int moved = at - charge;
-  return moved >= 0 && moved < (int)PERIOD.size() ? PERIOD[moved] : symbol;
+  if (charge == 0 || symbol.size() != 1) return symbol;
+  int at = -1;
+  switch (symbol[0]) {
+    case 'B': at = 0; break; case 'C': at = 1; break; case 'N': at = 2; break; case 'O': at = 3; break; case 'F': at = 4; break;
+    default: return symbol;
+  }
+  static const char PERIOD[5] = {'B', 'C', 'N', 'O', 'F'};
+  const int moved = at - charge;
+  return moved >= 0 && moved < 5 ? std::string(1, PERIOD[moved]) : symbol;
 }
 inline double bondLength(const std::string& a, const std::string& b, double order, bool aromatic, int chargeA, int chargeB) {
-  static const std::map<std::string, double> MEASURED = {{"O-P:s", 1.593}, {"O-P:p", 1.540}, {"O-P:d", 1.491}, {"O-S:s", 1.520},
-    {"O-S:p", 1.470}, {"O-S:d", 1.455}, {"C-O:p", 1.263}, {"C-N:s", 1.429}, {"C-F:s", 1.363}, {"N-O:p", 1.240}, {"C-C:a", 1.398},
-    {"C-N:a", 1.354}, {"C-O:a", 1.367}, {"C-S:a", 1.714}, {"N-N:a", 1.340}, {"C-SE:a", 1.855}};
-  bool charged = chargeA != 0 || chargeB != 0;
-  if (!charged) {
-    std::string pair = a < b ? a + "-" + b : b + "-" + a;
-    std::string bucket = aromatic ? "a" : order < 1.25 ? "s" : order < 1.75 ? "p" : "d";
-    auto it = MEASURED.find(pair + ":" + bucket);
-    if (it != MEASURED.end()) return it->second;
+  if (chargeA == 0 && chargeB == 0) {
+    const std::string& lo = a < b ? a : b;
+    const std::string& hi = a < b ? b : a;
+    const char bk = aromatic ? 'a' : order < 1.25 ? 's' : order < 1.75 ? 'p' : 'd';
+    if (lo.size() == 1) {
+      if (lo[0] == 'C') {
+        if (hi.size() == 1) {
+          if (hi[0] == 'C' && bk == 'a') return 1.398;
+          if (hi[0] == 'F' && bk == 's') return 1.363;
+          if (hi[0] == 'N') { if (bk == 's') return 1.429; if (bk == 'a') return 1.354; }
+          if (hi[0] == 'O') { if (bk == 'p') return 1.263; if (bk == 'a') return 1.367; }
+          if (hi[0] == 'S' && bk == 'a') return 1.714;
+        } else if (hi == "SE" && bk == 'a') {
+          return 1.855;
+        }
+      } else if (lo[0] == 'N' && hi.size() == 1) {
+        if (hi[0] == 'N' && bk == 'a') return 1.340;
+        if (hi[0] == 'O' && bk == 'p') return 1.240;
+      } else if (lo[0] == 'O' && hi.size() == 1) {
+        if (hi[0] == 'P') { if (bk == 's') return 1.593; if (bk == 'p') return 1.540; if (bk == 'd') return 1.491; }
+        if (hi[0] == 'S') { if (bk == 's') return 1.520; if (bk == 'p') return 1.470; if (bk == 'd') return 1.455; }
+      }
+    }
   }
-  std::string ia = isoelectronic(a, chargeA), ib = isoelectronic(b, chargeB);
-  if (ia != a || ib != b) return covalentRadius(ia, order, aromatic) + covalentRadius(ib, order, aromatic);
+  if (chargeA != 0 || chargeB != 0) {
+    const std::string ia = isoelectronic(a, chargeA), ib = isoelectronic(b, chargeB);
+    return covalentRadius(ia, order, aromatic) + covalentRadius(ib, order, aromatic);
+  }
   double sum = covalentRadius(a, order, aromatic) + covalentRadius(b, order, aromatic);
   return sum - 0 * 0;    // POLARITY is 0: sum - 0 * |electronegativity difference|, which is sum exactly
 }
 inline double vanDerWaalsRadius(const std::string& s) {
-  static const std::map<std::string, double> VDW = {{"H", 1.10}, {"C", 1.70}, {"N", 1.55}, {"O", 1.52}, {"F", 1.47}, {"SI", 2.10},
-    {"P", 1.80}, {"S", 1.80}, {"CL", 1.75}, {"SE", 1.90}, {"BR", 1.83}, {"I", 1.98}, {"B", 1.92}, {"NA", 2.27}, {"MG", 1.73},
-    {"K", 2.75}, {"CA", 2.31}, {"ZN", 1.39}, {"FE", 2.00}};
-  auto it = VDW.find(s);
-  return it == VDW.end() ? 1.8 : it->second;
+  const size_t len = s.size();
+  if (len == 1) {
+    switch (s[0]) {
+      case 'H': return 1.10; case 'C': return 1.70; case 'N': return 1.55; case 'O': return 1.52;
+      case 'F': return 1.47; case 'P': return 1.80; case 'S': return 1.80; case 'I': return 1.98;
+      case 'B': return 1.92; case 'K': return 2.75;
+      default: return 1.8;
+    }
+  }
+  if (len == 2) {
+    const uint16_t k = (uint16_t)(((unsigned char)s[0] << 8) | (unsigned char)s[1]);
+    switch (k) {
+      case ('S' << 8) | 'I': return 2.10; case ('C' << 8) | 'L': return 1.75; case ('S' << 8) | 'E': return 1.90;
+      case ('B' << 8) | 'R': return 1.83; case ('N' << 8) | 'A': return 2.27; case ('M' << 8) | 'G': return 1.73;
+      case ('C' << 8) | 'A': return 2.31; case ('Z' << 8) | 'N': return 1.39; case ('F' << 8) | 'E': return 2.00;
+      default: return 1.8;
+    }
+  }
+  return 1.8;
 }
 // pi: 0 false, 1 true, 2 "two"
 inline double idealAngle(int sigmaCount, const std::string& symbol, int pi) {
@@ -1308,32 +1407,87 @@ inline Bounds distanceBounds(const Graph& g) {
     B.upper[at] = newHigh; B.upper[back] = newHigh;
   };
   for (int i = 0; i < n; ++i) { B.lower[(size_t)i * n + i] = 0; B.upper[(size_t)i * n + i] = 0; }
-  // topologicalDistance
-  std::vector<int> hops((size_t)n * n, 1000000);
-  for (int start = 0; start < n; ++start) {
-    hops[(size_t)start * n + start] = 0;
-    std::vector<int> queue = {start};
-    for (size_t head = 0; head < queue.size(); ++head) {
-      int atom = queue[head], next = hops[(size_t)start * n + atom] + 1;
-      for (auto& s : lists[atom]) {
-        if (hops[(size_t)start * n + s.atom] <= next) continue;
-        hops[(size_t)start * n + s.atom] = next;
-        queue.push_back(s.atom);
+  // Depth-3 capped topological neighborhood (exact equivalent of hops[i*n+j] < 4, O(N) with zero per-atom allocs).
+  std::vector<uint8_t> near3((size_t)n * n, 0);
+  {
+    std::vector<int> qCur, qNxt;
+    qCur.reserve(32);
+    qNxt.reserve(32);
+    for (int start = 0; start < n; ++start) {
+      uint8_t* row = near3.data() + (size_t)start * n;
+      row[start] = 1;
+      qCur.clear();
+      qCur.push_back(start);
+      for (int depth = 0; depth < 3 && !qCur.empty(); ++depth) {
+        qNxt.clear();
+        for (int atom : qCur) {
+          for (const auto& s : lists[atom]) {
+            if (!row[s.atom]) {
+              row[s.atom] = 1;
+              if (depth < 2) qNxt.push_back(s.atom);
+            }
+          }
+        }
+        qCur.swap(qNxt);
       }
     }
   }
-  auto key = [](int a, int b) { return a < b ? std::make_pair(a, b) : std::make_pair(b, a); };
-  std::map<std::pair<int, int>, double> bondDistance;
-  for (auto& b : g.bonds) {
+  // Precompute per-atom ring membership (CSR) for O(1) ring queries.
+  std::vector<int> atomRingOff((size_t)n + 1, 0);
+  for (size_t ri = 0; ri < rings.size(); ++ri) {
+    for (int a : rings[ri]) ++atomRingOff[(size_t)a + 1];
+  }
+  for (int i = 0; i < n; ++i) atomRingOff[(size_t)i + 1] += atomRingOff[(size_t)i];
+  std::vector<int> atomRingIds((size_t)atomRingOff[(size_t)n]);
+  {
+    std::vector<int> cur(atomRingOff.begin(), atomRingOff.begin() + n);
+    for (size_t ri = 0; ri < rings.size(); ++ri) {
+      for (int a : rings[ri]) atomRingIds[(size_t)cur[(size_t)a]++] = (int)ri;
+    }
+  }
+  auto smallestSharedRingFast = [&](int centre, int first, int second) -> int {
+    int best = -1;
+    const int beg = atomRingOff[(size_t)centre], end = atomRingOff[(size_t)centre + 1];
+    for (int idx = beg; idx < end; ++idx) {
+      const auto& r = rings[(size_t)atomRingIds[(size_t)idx]];
+      const int sz = (int)r.size();
+      if (best >= 0 && sz >= best) continue;
+      bool hasF = false, hasS = false;
+      for (int a : r) {
+        if (a == first) hasF = true;
+        if (a == second) hasS = true;
+      }
+      if (hasF && hasS) best = sz;
+    }
+    return best;
+  };
+  auto ringBondFast = [&](int a, int b) -> bool {
+    const int beg = atomRingOff[(size_t)a], end = atomRingOff[(size_t)a + 1];
+    for (int idx = beg; idx < end; ++idx) {
+      const auto& r = rings[(size_t)atomRingIds[(size_t)idx]];
+      const int m = (int)r.size();
+      for (int i = 0; i < m; ++i) {
+        if (r[i] == a) {
+          if (r[(i + 1) % m] == b || r[(i - 1 + m) % m] == b) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  std::vector<double> bondLen(g.bonds.size());
+  for (size_t bi = 0; bi < g.bonds.size(); ++bi) {
+    const auto& b = g.bonds[bi];
     double length = bondLength(g.atoms[b.from].symbol, g.atoms[b.to].symbol, b.geo(), b.aromatic, g.atoms[b.from].charge, g.atoms[b.to].charge);
     setBound(b.from, b.to, length - BOND_SLACK, length + BOND_SLACK);
-    bondDistance[key(b.from, b.to)] = length;
+    bondLen[bi] = length;
   }
-  auto distance = [&](int a, int b, double& out) {
-    auto it = bondDistance.find(key(a, b));
-    if (it == bondDistance.end()) return false;
-    out = it->second;
-    return true;
+  auto distance = [&](int a, int b, double& out) -> bool {
+    const auto& nb = lists[a];
+    for (int k = (int)nb.size() - 1; k >= 0; --k) {
+      if (nb[(size_t)k].atom == b) { out = bondLen[(size_t)nb[(size_t)k].bond]; return true; }
+    }
+    return false;
   };
   B.sigma.resize(n); B.pi.resize(n);
   for (int i = 0; i < n; ++i) {
@@ -1351,21 +1505,22 @@ inline Bounds distanceBounds(const Graph& g) {
   const auto& pi = B.pi;
   const auto amides = amideGroups(g, lists);
   for (auto& amide : amides) B.pi[amide[2]] = 1;
-  // cyclicRingAngles: the ring as a cyclic polygon of its own sides
-  std::map<std::pair<int, int>, double> ringAngles;   // (ring size, atom) -> angle, the first ring that sets it
+  // cyclicRingAngles: flat 4*n table for ring sizes 3..6 (the first ring that sets it).
+  std::vector<double> ringAngleVal((size_t)n * 4, 0.0);
+  std::vector<uint8_t> hasRingAngle((size_t)n * 4, 0);
   for (auto& ring : rings) {
     int m = (int)ring.size();
     if (m < 3 || m > 6) continue;
-    std::vector<double> sides;
+    double sides[6];
     bool missing = false;
-    for (int i = 0; i < m; ++i) { double d; if (!distance(ring[i], ring[(i + 1) % m], d)) { missing = true; break; } sides.push_back(d); }
+    for (int i = 0; i < m; ++i) { double d; if (!distance(ring[i], ring[(i + 1) % m], d)) { missing = true; break; } sides[i] = d; }
     if (missing) continue;
     double longest = -INFINITY;
-    for (double s : sides) longest = jmax(longest, s);
+    for (int i = 0; i < m; ++i) longest = jmax(longest, sides[i]);
     double low = longest / 2, high = longest * m;
     auto turn = [&](double radius) {
       double total = 0;
-      for (double side : sides) total = total + 2 * jsmath::asin(jmin(1, side / (2 * radius)));
+      for (int i = 0; i < m; ++i) total = total + 2 * jsmath::asin(jmin(1, sides[i] / (2 * radius)));
       return total;
     };
     if (turn(high) > 2 * M_PI) continue;
@@ -1374,12 +1529,13 @@ inline Bounds distanceBounds(const Graph& g) {
       if (turn(middle) > 2 * M_PI) low = middle; else high = middle;
     }
     double radius = (low + high) / 2;
-    std::vector<double> half;
-    for (double side : sides) half.push_back(jsmath::asin(jmin(1, side / (2 * radius))));
+    double half[6];
+    for (int i = 0; i < m; ++i) half[i] = jsmath::asin(jmin(1, sides[i] / (2 * radius)));
+    const size_t rowOff = (size_t)(m - 3) * (size_t)n;
     for (int i = 0; i < m; ++i) {
       double before = half[(i - 1 + m) % m], after = half[i];
-      auto k = std::make_pair(m, ring[i]);
-      if (!ringAngles.count(k)) ringAngles[k] = M_PI - before - after;
+      const size_t slot = rowOff + (size_t)ring[i];
+      if (!hasRingAngle[slot]) { hasRingAngle[slot] = 1; ringAngleVal[slot] = M_PI - before - after; }
     }
   }
   auto vseprAngle = [&](int centre, int first, int second) {
@@ -1400,7 +1556,50 @@ inline Bounds distanceBounds(const Graph& g) {
   };
   struct Estimate { int first, second; double low, high; int shared; double da, db; };
   std::vector<Estimate> estimates;
-  std::map<std::pair<int, int>, size_t> estimateAt;
+  estimates.reserve((size_t)n * 3);
+  // Flat open-addressed table mapping packed (min(first,second), max(first,second)) -> estimates index.
+  struct PairIdxMap {
+    std::vector<uint64_t> keys;
+    std::vector<size_t> vals;
+    size_t mask = 0, count = 0;
+    static inline uint64_t mix(uint64_t x) noexcept {
+      x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; return x;
+    }
+    void init(size_t expected) {
+      size_t cap = 32;
+      while (cap < expected * 2 + 16) cap <<= 1;
+      keys.assign(cap, UINT64_MAX);
+      vals.assign(cap, 0);
+      mask = cap - 1;
+      count = 0;
+    }
+    void grow() {
+      std::vector<uint64_t> ok = std::move(keys);
+      std::vector<size_t> ov = std::move(vals);
+      const size_t cap = ok.size() * 2;
+      keys.assign(cap, UINT64_MAX);
+      vals.assign(cap, 0);
+      mask = cap - 1;
+      count = 0;
+      for (size_t i = 0; i < ok.size(); ++i) {
+        if (ok[i] == UINT64_MAX) continue;
+        size_t p = (size_t)mix(ok[i]) & mask;
+        while (keys[p] != UINT64_MAX) p = (p + 1) & mask;
+        keys[p] = ok[i]; vals[p] = ov[i]; ++count;
+      }
+    }
+    size_t findOrInsert(uint64_t k, size_t newVal, bool& inserted) {
+      if ((count + 1) * 2 >= keys.size()) grow();
+      size_t p = (size_t)mix(k) & mask;
+      while (keys[p] != UINT64_MAX) {
+        if (keys[p] == k) { inserted = false; return vals[p]; }
+        p = (p + 1) & mask;
+      }
+      keys[p] = k; vals[p] = newVal; ++count; inserted = true; return newVal;
+    }
+  };
+  PairIdxMap estimateAt;
+  estimateAt.init((size_t)n * 3);
   for (int centre = 0; centre < n; ++centre) {
     const auto& nb = lists[centre];
     for (size_t a = 0; a < nb.size(); ++a)
@@ -1408,22 +1607,23 @@ inline Bounds distanceBounds(const Graph& g) {
         int first = nb[a].atom, second = nb[b].atom;
         double da, db;
         if (!distance(centre, first, da) || !distance(centre, second, db)) continue;
-        int shared = smallestSharedRing(rings, centre, first, second);
+        int shared = smallestSharedRingFast(centre, first, second);
         double angle;
         if (shared >= 0 && shared <= 5) {
-          auto it = ringAngles.find({shared, centre});
-          angle = it != ringAngles.end() ? it->second : polygonAngle(shared);
+          const size_t slot = shared >= 3 ? (size_t)(shared - 3) * (size_t)n + (size_t)centre : 0;
+          angle = (shared >= 3 && hasRingAngle[slot]) ? ringAngleVal[slot] : polygonAngle(shared);
         } else {
           angle = vseprAngle(centre, first, second);
         }
         double d = lawOfCosines(da, db, angle);
-        auto pair = key(first, second);
-        auto it = estimateAt.find(pair);
-        if (it == estimateAt.end()) {
-          estimateAt[pair] = estimates.size();
+        const uint32_t u = (uint32_t)(first < second ? first : second);
+        const uint32_t v = (uint32_t)(first < second ? second : first);
+        bool inserted = false;
+        const size_t idx = estimateAt.findOrInsert(((uint64_t)u << 32) | v, estimates.size(), inserted);
+        if (inserted) {
           estimates.push_back({first, second, d, d, shared, da, db});
         } else {
-          Estimate& s = estimates[it->second];
+          Estimate& s = estimates[idx];
           s.low = jmin(s.low, d);
           s.high = jmax(s.high, d);
           s.shared = s.shared < 0 ? shared : shared < 0 ? s.shared : std::min(s.shared, shared);
@@ -1443,9 +1643,20 @@ inline Bounds distanceBounds(const Graph& g) {
     if (linear) setBound(e.first, e.second, e.da + e.db - 2 * BOND_SLACK, e.da + e.db + 2 * BOND_SLACK);
     else setBound(e.first, e.second, spread(e.low, -1), spread(e.high, 1));
   }
+  auto isPlanarRingFast = [&](const std::vector<int>& ring) -> bool {
+    for (int atom : ring) {
+      if (g.atoms[atom].aromatic) continue;
+      int sig = 0;
+      bool hasDouble = false;
+      for (const auto& s : lists[atom]) { ++sig; if (g.bonds[s.bond].geo() >= 2) hasDouble = true; }
+      sig += g.atoms[atom].hasHydrogens ? g.atoms[atom].hydrogens : 0;
+      if (!(sig == 3 && hasDouble)) return false;
+    }
+    return true;
+  };
   for (auto& ring : rings) {
     int m = (int)ring.size();
-    if (m > 7 || !isPlanarRing(g, ring)) continue;
+    if (m > 7 || !isPlanarRingFast(ring)) continue;
     double total = 0;
     bool missing = false;
     for (int i = 0; i < m; ++i) { double d; if (!distance(ring[i], ring[(i + 1) % m], d)) { missing = true; break; } total += d; }
@@ -1460,8 +1671,21 @@ inline Bounds distanceBounds(const Graph& g) {
       }
   }
   auto ringAwareAngle = [&](int centre, int first, int second) {
-    int shared = smallestSharedRing(rings, centre, first, second);
+    int shared = smallestSharedRingFast(centre, first, second);
     return shared >= 0 && shared <= 5 ? polygonAngle(shared) : idealAngle(sigma[centre], g.atoms[centre].symbol, pi[centre]);
+  };
+  const double cos0 = jsmath::cos(0.0), sin0 = jsmath::sin(0.0);
+  const double cosPi = jsmath::cos(M_PI), sinPi = jsmath::sin(M_PI);
+  auto distanceCisTrans = [&](int i, int j, int k, int l, double& cisOut, double& transOut) -> bool {
+    double dij, djk, dkl;
+    if (!distance(i, j, dij) || !distance(j, k, djk) || !distance(k, l, dkl)) return false;
+    double angleIJK = ringAwareAngle(j, i, k), angleJKL = ringAwareAngle(k, j, l);
+    double kp0 = djk;
+    double ip0 = dij * jsmath::cos(angleIJK), ip1 = dij * jsmath::sin(angleIJK), ip2 = 0;
+    double lx = kp0 - dkl * jsmath::cos(angleJKL), radial = dkl * jsmath::sin(angleJKL);
+    cisOut = jsmath::hypot(ip0 - lx, ip1 - radial * cos0, ip2 - radial * sin0);
+    transOut = jsmath::hypot(ip0 - lx, ip1 - radial * cosPi, ip2 - radial * sinPi);
+    return true;
   };
   auto distanceAt = [&](int i, int j, int k, int l, double dihedral, double& out) {
     double dij, djk, dkl;
@@ -1475,16 +1699,15 @@ inline Bounds distanceBounds(const Graph& g) {
     return true;
   };
   for (auto& bond : g.bonds) {
-    bool inRing = ringBond(rings, bond.from, bond.to);
+    bool inRing = ringBondFast(bond.from, bond.to);
     bool rotatable = bond.geo() < 1.5 && !inRing;
-    bool stereo = flatDoubleBond(g, bond) && (!inRing || smallestSharedRing(rings, bond.from, bond.to, bond.to) >= 8);
+    bool stereo = flatDoubleBond(g, bond) && (!inRing || smallestSharedRingFast(bond.from, bond.to, bond.to) >= 8);
     for (auto& first : lists[bond.from]) {
       if (first.atom == bond.to) continue;
       for (auto& second : lists[bond.to]) {
         if (second.atom == bond.from || second.atom == first.atom) continue;
         double cis, trans;
-        if (!distanceAt(first.atom, bond.from, bond.to, second.atom, 0, cis)) continue;
-        if (!distanceAt(first.atom, bond.from, bond.to, second.atom, M_PI, trans)) continue;
+        if (!distanceCisTrans(first.atom, bond.from, bond.to, second.atom, cis, trans)) continue;
         int same = stereo ? g.bonds[first.bond].sideAt(bond.from) * g.bonds[second.bond].sideAt(bond.to) : 0;
         if (same != 0) B.torsions.push_back({first.atom, bond.from, bond.to, second.atom, same});
         if (same > 0) setBound(first.atom, second.atom, cis - ANGLE_SLACK, cis + 4 * ANGLE_SLACK);
@@ -1493,21 +1716,31 @@ inline Bounds distanceBounds(const Graph& g) {
       }
     }
   }
-  for (int i = 0; i < n; ++i)
+  // Precompute per-atom VdW radii once in O(N) and fuse clash + floor passes over upper triangle.
+  std::vector<double> vdw((size_t)n);
+  for (int i = 0; i < n; ++i) vdw[(size_t)i] = vanDerWaalsRadius(g.atoms[i].symbol);
+  for (int i = 0; i < n; ++i) {
+    const double vdwi = vdw[(size_t)i];
+    const uint8_t* nearRow = near3.data() + (size_t)i * n;
+    double* lowRow = B.lower.data() + (size_t)i * n;
+    const double* upRow = B.upper.data() + (size_t)i * n;
     for (int j = i + 1; j < n; ++j) {
-      if (hops[(size_t)i * n + j] < 4) continue;
-      double clash = CLASH_FRACTION * (vanDerWaalsRadius(g.atoms[i].symbol) + vanDerWaalsRadius(g.atoms[j].symbol));
-      double capped = jmin(clash, B.upper[(size_t)i * n + j]);
-      if (capped > B.lower[(size_t)i * n + j]) { B.lower[(size_t)i * n + j] = capped; B.lower[(size_t)j * n + i] = capped; }
+      double lo = lowRow[j];
+      const double up = upRow[j];
+      if (!nearRow[j]) {
+        double clash = CLASH_FRACTION * (vdwi + vdw[(size_t)j]);
+        double capped = jmin(clash, up);
+        if (capped > lo) lo = capped;
+      }
+      if (!(lo > 0.1)) lo = jmin(1.0, up * 0.5);
+      if (lo != lowRow[j]) {
+        lowRow[j] = lo;
+        B.lower[(size_t)j * n + i] = lo;
+      }
     }
-  for (int i = 0; i < n; ++i)
-    for (int j = i + 1; j < n; ++j) {
-      if (B.lower[(size_t)i * n + j] > 0.1) continue;
-      double floor = jmin(1.0, B.upper[(size_t)i * n + j] * 0.5);
-      B.lower[(size_t)i * n + j] = floor; B.lower[(size_t)j * n + i] = floor;
-    }
+  }
   for (auto [o, c, nitrogen] : amides) {     // a secondary amide outside a ring is trans
-    if (lists[nitrogen].size() != 2 || ringBond(rings, c, nitrogen)) continue;
+    if (lists[nitrogen].size() != 2 || ringBondFast(c, nitrogen)) continue;
     int next = lists[nitrogen][lists[nitrogen][0].atom == c].atom;
     double cis;
     if (distanceAt(o, c, nitrogen, next, 0, cis)) setBound(o, next, 0, cis + 2 * ANGLE_SLACK);
