@@ -1793,10 +1793,15 @@ inline bool pxPairedFits(const std::string& query, const std::string& a3m) {
 }
 
 // nucleo/data/msa/msa_utils.py MSAPairingEngine.get_species_ids: UniProt or UniRef100 species id, "" for none
-inline std::string pxSpeciesId(const std::string& desc) {
-  const size_t a = desc.find_first_not_of(" \t\r\n\f\v"), z = desc.find_last_not_of(" \t\r\n\f\v");
-  if (a == std::string::npos) return "";
-  const std::string d = desc.substr(a, z - a + 1);
+inline std::string_view pxSpeciesIdView(std::string_view desc) noexcept {
+  auto isWs = [](unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+  };
+  size_t a = 0, z = desc.size();
+  while (a < z && (unsigned char)desc[a] <= ' ' && isWs((unsigned char)desc[a])) ++a;
+  while (z > a && (unsigned char)desc[z - 1] <= ' ' && isWs((unsigned char)desc[z - 1])) --z;
+  if (a == z) return {};
+  const std::string_view d = desc.substr(a, z - a);
   auto isAlnumUpper = [](unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); };
   auto isDigit = [](unsigned char c) { return c >= '0' && c <= '9'; };
   // (?:tr|sp)\|[A-Z0-9]{6,10}(?:_\d+)?\|(?:[A-Z0-9]{1,10}_)(?P<SpeciesId>[A-Z0-9]{1,5})
@@ -1826,7 +1831,7 @@ inline std::string pxSpeciesId(const std::string& desc) {
     }
   }
   // ^UniRef100_[^_]+_([^_/]+)
-  if (d.compare(0, 10, "UniRef100_") == 0) {
+  if (d.size() >= 10 && d.compare(0, 10, "UniRef100_") == 0) {
     size_t i = 10;
     const size_t u0 = i;
     while (i < d.size() && d[i] != '_') ++i;
@@ -1837,7 +1842,10 @@ inline std::string pxSpeciesId(const std::string& desc) {
       if (i > s0) return d.substr(s0, i - s0);
     }
   }
-  return "";
+  return {};
+}
+inline std::string pxSpeciesId(const std::string& desc) {
+  return std::string(pxSpeciesIdView(desc));
 }
 
 struct PxChain { std::string sequence, kind, paired, unpaired; };
@@ -1904,7 +1912,7 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
         if (ch.kind != "protein" || (int)ch.sequence.size() <= 4 || ch.paired.empty() || !pairedFits[(size_t)c]) continue;
         const PxMsa raw = pxParse(ch.paired);
         for (size_t r = 1; r < raw.descs.size(); ++r)
-          if (!pxSpeciesId(raw.descs[r]).empty()) { nucleoSpeciesPairing = true; break; }
+          if (!pxSpeciesIdView(raw.descs[r]).empty()) { nucleoSpeciesPairing = true; break; }
       }
     }
   }
@@ -2118,47 +2126,50 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
   }
   if (needPairing && nucleoSpeciesPairing) {
     const int maxPerSpecies = 600;
-    std::vector<std::map<std::string, std::vector<int>>> chainSpeciesMap((size_t)C);
-    std::vector<std::string> speciesOrder;
-    std::map<std::string, int> allSpeciesCounts, speciesMinHits;
+    // pairedDescs owns the strings throughout this block. Reuse each source
+    // map for identical chains, counting every copy in the original chain order.
+    std::vector<std::map<std::string_view, std::vector<int>>> chainSpeciesMap((size_t)C);
+    struct Species { std::string_view name; int count, take; };
+    std::vector<Species> speciesOrder;
+    std::map<std::string_view, size_t> speciesIds;
     for (int c = 0; c < C; ++c) {
-      const auto& descs = info[srcChain[c]].pairedDescs;
-      if (descs.size() <= 1) continue;
-      auto& mp = chainSpeciesMap[(size_t)c];
-      for (int r = 1; r < (int)descs.size(); ++r) {
-        std::string sp = pxSpeciesId(descs[(size_t)r]);
-        if (!sp.empty()) mp[std::move(sp)].push_back(r);
-      }
-      if (mp.empty()) continue;
-      for (const auto& [sp, rows] : mp) {
-        if (!allSpeciesCounts.count(sp)) {
-          speciesOrder.push_back(sp);
-          allSpeciesCounts[sp] = 0;
-          speciesMinHits[sp] = maxPerSpecies;
+      const int sc = srcChain[c];
+      auto& mp = chainSpeciesMap[(size_t)sc];
+      if (c == sc) {
+        const auto& descs = info[sc].pairedDescs;
+        for (int r = 1; r < (int)descs.size(); ++r) {
+          const auto sp = pxSpeciesIdView(descs[(size_t)r]);
+          if (sp.empty()) continue;
+          auto& rows = mp[sp];
+          if ((int)rows.size() < maxPerSpecies) rows.push_back(r);
         }
-        allSpeciesCounts[sp] += 1;
-        speciesMinHits[sp] = std::min(speciesMinHits[sp], (int)rows.size());
+      }
+      // Keep lexicographic order within a chain for the stable rank sort.
+      for (const auto& [sp, rows] : mp) {
+        const auto [it, fresh] = speciesIds.try_emplace(sp, speciesOrder.size());
+        if (fresh) speciesOrder.push_back({sp, 0, maxPerSpecies});
+        auto& group = speciesOrder[it->second];
+        ++group.count;
+        group.take = std::min(group.take, (int)rows.size());
       }
     }
-    std::map<int, std::vector<std::string>, std::greater<int>> rankedSpecies;
-    for (const auto& sp : speciesOrder) {
-      if (sp.empty() || allSpeciesCounts[sp] <= 1) continue;
-      rankedSpecies[allSpeciesCounts[sp]].push_back(sp);
+    std::map<int, std::vector<Species>, std::greater<int>> rankedSpecies;
+    for (const auto& group : speciesOrder) {
+      if (group.count > 1) rankedSpecies[group.count].push_back(group);
     }
     std::vector<std::vector<int>> finalIdxs;
     finalIdxs.push_back(std::vector<int>(C, 0));   // always keep Query
     int currentTotal = 0;
     for (const auto& [count, spList] : rankedSpecies) {
       std::vector<std::vector<int>> block;
-      for (const auto& sp : spList) {
-        const int take = speciesMinHits[sp];
-        for (int k = 0; k < take; ++k) {
-          std::vector<int> row(C, -1);
-          for (int c = 0; c < C; ++c) {
-            auto it = chainSpeciesMap[(size_t)c].find(sp);
-            if (it != chainSpeciesMap[(size_t)c].end()) row[c] = it->second[k];
-          }
-          block.push_back(std::move(row));
+      for (const auto& group : spList) {
+        const size_t first = block.size();
+        for (int k = 0; k < group.take; ++k) block.emplace_back(C, -1);
+        for (int c = 0; c < C; ++c) {
+          const auto& mp = chainSpeciesMap[(size_t)srcChain[c]];
+          const auto it = mp.find(group.name);
+          if (it == mp.end()) continue;
+          for (int k = 0; k < group.take; ++k) block[first + k][c] = it->second[k];
         }
       }
       std::vector<double> rank(block.size(), 0.0);
