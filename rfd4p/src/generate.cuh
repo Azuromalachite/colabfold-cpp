@@ -33,7 +33,9 @@ namespace rfd4p {
 #if defined(__CUDACC__) && !defined(RFD4P_GENERATE_HOST_ONLY)
 // x_t into the sequence features: the three CA columns and the thirty-two latent columns.
 __global__ void writeStateK(float* __restrict__ feats, const float* __restrict__ bb,
-                            const float* __restrict__ ll, int n, int fdim, int latent) {
+                            const float* __restrict__ ll, int n, int fdim, int latent)
+#if !defined(LF_KSHARD) || LF_KSHARD == 0   // (defined once: the CUDA port compiles its driver in several parts)
+{
   const int i = blockIdx.x;
   if (i >= n) return;
   float* row = feats + (size_t)i * fdim;
@@ -41,6 +43,9 @@ __global__ void writeStateK(float* __restrict__ feats, const float* __restrict__
     row[c] = c < 3 ? bb[i * 3 + c] : ll[(size_t)i * latent + (c - 3)];
   }
 }
+#else
+;
+#endif
 
 // `xt_bb_ca_pair_dists`: a one-hot over `dim` buckets of the CA-CA distance, bucketed right-open
 // against `limits[k] = min + (max - min) * k / (dim - 2)`, which is `torch.bucketize(right=False)`.
@@ -52,7 +57,9 @@ __global__ void writeStateK(float* __restrict__ feats, const float* __restrict__
 // down rather than discovering on the first padded batch.
 __global__ void pairDistBinsK(float* __restrict__ pair, const float* __restrict__ caNm,
                               const float* __restrict__ mask, int n, int pdim, int dim, float mn,
-                              float mx) {
+                              float mx)
+#if !defined(LF_KSHARD) || LF_KSHARD == 0   // (defined once: the CUDA port compiles its driver in several parts)
+{
   size_t p = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= (size_t)n * n) return;
   const int i = (int)(p / n), j = (int)(p % n);
@@ -67,13 +74,21 @@ __global__ void pairDistBinsK(float* __restrict__ pair, const float* __restrict_
   for (int c = 0; c < dim; ++c) row[c] = 0.f;
   row[bin] = 1.f;
 }
+#else
+;
+#endif
 
 // The emit masks applied to the trunk's two predictions, as `flowEmitMasks` does.
 __global__ void maskEmitK(float* __restrict__ x, const float* __restrict__ emit, size_t rows,
-                          int dim) {
+                          int dim)
+#if !defined(LF_KSHARD) || LF_KSHARD == 0   // (defined once: the CUDA port compiles its driver in several parts)
+{
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < rows * (size_t)dim && emit[i / dim] == 0.f) x[i] = 0.f;
 }
+#else
+;
+#endif
 #endif
 
 struct GenOut {
