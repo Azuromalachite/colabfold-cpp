@@ -906,8 +906,13 @@ inline std::string serialize(const Block& block, const std::string& name = "fold
   out += "data_"; out += name; out += "\n#\n";
   std::vector<const std::vector<std::string>*> colVecs;
   for (const auto& [cat, columns] : block) {
-    if (columns.empty() || columns.begin()->second.empty()) continue;
+    if (columns.empty()) continue;
     const size_t n = columns.begin()->second.size();
+    if (n == 0) {
+      for (const auto& kv : columns)
+        if (!kv.second.empty()) throw std::runtime_error("Ragged CIF category " + cat);
+      continue;
+    }
     // The shared component reader uses scalar chem_comp identifiers. Atom and
     // bond categories remain loops even for a one-atom component.
     if (cat == "chem_comp" && n == 1) {
