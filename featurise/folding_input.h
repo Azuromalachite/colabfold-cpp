@@ -609,6 +609,17 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
     throw std::runtime_error("_bondsAreTopology is reserved for structural prepare-input output");
   resolveFileField(job, "userCCD", "userCCDPath", source, sandboxPaths);
   if (const auto* ccd = job.get("userCCD"); !Json::absent(ccd)) validateCcdReferences(string(ccd, "userCCD"), annotated);
+  if (const auto* nucleoCheck = job.get("nucleo"); !Json::absent(nucleoCheck)) {
+    if (!nucleoCheck->isObject()) throw std::runtime_error("nucleo must be an object");
+    auto& nucleo = field(job, "nucleo");
+    if (const auto* rnaCheck = nucleo.get("templates"); !Json::absent(rnaCheck)) {
+      if (!rnaCheck->isArray()) throw std::runtime_error("nucleo.templates must be a list");
+      for (auto& one : field(nucleo, "templates").a) {
+        if (!one.isObject()) throw std::runtime_error("nucleo.templates entries must be objects");
+        resolveFileField(one, "text", "path", source, sandboxPaths);
+      }
+    }
+  }
   auto& entries = field(job, "sequences");
   if (!entries.isArray() || entries.a.empty()) throw std::runtime_error("No sequences in the folding request");
   std::set<std::string> ids;
@@ -655,7 +666,12 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
         resolveFileField(t, "mmcif", "mmcifPath", source, sandboxPaths);
         const auto text = string(t.get("mmcif"), "template mmcif");
         const auto* target = t.get("coordinateTarget");
-        const bool checkDate = (!target || !target->b) && !cutoff.empty();
+        if (!Json::absent(target)) {
+          if (!annotated) throw std::runtime_error("coordinateTarget is reserved for structural prepare-input output");
+          if (target->kind != Json::Bool) throw std::runtime_error("coordinateTarget must be boolean");
+        }
+        const bool isTarget = !Json::absent(target) && target->b;
+        const bool checkDate = !isTarget && !cutoff.empty();
         bool hasAtomSite = false;
         std::string minDate;
         if (tryValidateTemplateCifFast(text, checkDate, hasAtomSite, minDate)) {
@@ -669,7 +685,7 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
         } else {
           auto block = cif(text);
           if (!block.count("atom_site")) throw std::runtime_error("Template has no atom sites");
-          if (!target || !target->b) templateDate(block, cutoff);
+          if (!isTarget) templateDate(block, cutoff);
         }
         const auto *q = t.get("queryIndices"), *ti = t.get("templateIndices");
         // Match the common reader's AlphaFold < 3.0.4 empty-map compatibility.
@@ -1438,6 +1454,11 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       for (const auto& [key, v] : fields->o) {
         if ((key == "unpairedMsa" || key == "unpairedMsaPath") && block.count("msa_paths_by_chain_id") && block.at("msa_paths_by_chain_id").count(chain))
           throw std::runtime_error("MSA specified in two categories for chain " + chain);
+        if (key == "templates" && v.isArray()) {
+          for (const auto& elem : v.a)
+            if (elem.isObject() && !Json::absent(elem.get("coordinateTarget")))
+              throw std::runtime_error("coordinateTarget is reserved for structural prepare-input output");
+        }
         if (key == "templates" && frames.count(chain) && v.isArray()) {
           auto& list = field(body, key); list.a.insert(list.a.end(), v.a.begin(), v.a.end());
         } else field(body, key) = v;
