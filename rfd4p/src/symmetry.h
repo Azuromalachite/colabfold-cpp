@@ -802,6 +802,8 @@ inline std::vector<double> normalizedBondOrders(const std::vector<std::string>& 
                                                 const std::vector<Bond>& bonds,
                                                 const std::vector<int>& nHeavy) {
   const int n = (int)element.size();
+  if (nHeavy.size() < element.size())
+    throw std::invalid_argument("normalizedBondOrders: nHeavy size smaller than element size");
   const size_t nBonds = bonds.size();
   std::vector<double> raw(nBonds), orders(nBonds);
   for (size_t k = 0; k < nBonds; ++k) raw[k] = orders[k] = bondOrder(bonds[k].type);
@@ -910,7 +912,10 @@ inline std::vector<int> heavyNeighbours(const View& v) {
 }
 
 inline std::vector<int> residueIndex(const View& v) {
-  std::vector<int> idx(v.n, 0);
+  if (v.n < 0) throw std::invalid_argument("residueIndex: negative atom count");
+  if (v.chainId.size() < (size_t)v.n || v.resId.size() < (size_t)v.n || v.insCode.size() < (size_t)v.n)
+    throw std::invalid_argument("residueIndex: residue column shorter than atom count");
+  std::vector<int> idx((size_t)v.n, 0);
   int r = 0;
   for (int i = 1; i < v.n; ++i) {
     if (v.chainId[i] != v.chainId[i - 1] || v.resId[i] != v.resId[i - 1] || v.insCode[i] != v.insCode[i - 1]) ++r;
@@ -970,7 +975,10 @@ inline void bucketUnitBonds(const View& v, UnitPartition& up, const std::vector<
 inline UnitPartition buildUnitPartition(const View& v, bool needBonds = true) {
   UnitPartition up;
   const int n = v.n;
+  if (n < 0) throw std::invalid_argument("buildUnitPartition: negative atom count");
   if (n == 0) return up;
+  if (v.pnUnit.size() < (size_t)n || v.isPolymer.size() < (size_t)n || v.charge.size() < (size_t)n)
+    throw std::invalid_argument("buildUnitPartition: view column shorter than atom count");
   up.heavy = heavyNeighbours(v);
   up.res = residueIndex(v);
 
