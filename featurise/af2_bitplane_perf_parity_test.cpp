@@ -3,8 +3,8 @@
 // column-parallel cluster profiles, and vectorized extra-MSA assembly in featurise/af2_export.h.
 //
 // Compile & run:
-//   g++ -O2 -std=c++20 -Wall -Wextra -D_USE_MATH_DEFINES -D_GLIBCXX_DEBUG -pthread -Ifeaturise featurise/af2_bitplane_perf_parity_test.cpp -o af2_bitplane_test && ./af2_bitplane_test
-//   g++ -O3 -mno-avx2 -DLF_AF2_X86_AVX2=0 -std=c++20 -Wall -Wextra -D_USE_MATH_DEFINES -pthread -Ifeaturise featurise/af2_bitplane_perf_parity_test.cpp -o af2_bitplane_scalar && ./af2_bitplane_scalar
+//   g++ -O2 -std=c++20 -ffp-contract=off -Wall -Wextra -D_USE_MATH_DEFINES -D_GLIBCXX_DEBUG -pthread -Ifeaturise featurise/af2_bitplane_perf_parity_test.cpp -o af2_bitplane_test && ./af2_bitplane_test
+//   g++ -O3 -mno-avx2 -DLF_AF2_X86_AVX2=0 -std=c++20 -ffp-contract=off -Wall -Wextra -D_USE_MATH_DEFINES -pthread -Ifeaturise featurise/af2_bitplane_perf_parity_test.cpp -o af2_bitplane_scalar && ./af2_bitplane_scalar
 #include "af2_export.h"
 
 #include <algorithm>
