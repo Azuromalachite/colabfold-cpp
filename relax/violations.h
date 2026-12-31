@@ -367,14 +367,26 @@ inline ViolationReport findViolations(const Structure& s) {
             }
         }
         const auto& rad = *rf->radii;
+        constexpr double kFltMax = static_cast<double>(std::numeric_limits<float>::max());
         float* qBase = &hx[ri * 56];
         for (int a = 0; a < 14; ++a) {
             float* q = qBase + a * 4;
             if (r.exMask & (1u << a)) {
-                q[0] = static_cast<float>(r.x[a][0]);
-                q[1] = static_cast<float>(r.x[a][1]);
-                q[2] = static_cast<float>(r.x[a][2]);
-                q[3] = rad[a];
+                const bool okFloat = std::isfinite(r.x[a][0]) && std::isfinite(r.x[a][1]) && std::isfinite(r.x[a][2]) &&
+                                     std::fabs(r.x[a][0]) <= kFltMax && std::fabs(r.x[a][1]) <= kFltMax &&
+                                     std::fabs(r.x[a][2]) <= kFltMax;
+                if (okFloat) {
+                    q[0] = static_cast<float>(r.x[a][0]);
+                    q[1] = static_cast<float>(r.x[a][1]);
+                    q[2] = static_cast<float>(r.x[a][2]);
+                    q[3] = rad[a];
+                } else {
+                    bad = 1;
+                    q[0] = 0.f;
+                    q[1] = 0.f;
+                    q[2] = 0.f;
+                    q[3] = -1.f;
+                }
             } else {
                 q[0] = 0.f;
                 q[1] = 0.f;
