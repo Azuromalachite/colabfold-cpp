@@ -390,6 +390,15 @@ static void testAdversarialRejections(const TempDir& tmp, const std::string& ccd
       {"af2_ligand_refused", R"({"name":"l","sequences":[{"protein":{"id":"A","sequence":"ACDE"}},{"ligand":{"id":"B","ccdCodes":["EOH"]}}]})"},
   };
 
+  // The guard each case is named after, as a substring that survives its interpolated parts (the entry index and
+  // chain kind, the residue and chain numbers, the SMILES itself): a case left unnamed passes on any refusal at all.
+  const std::map<std::string, const char*> guardNaming = {
+      {"empty_seq", ": no sequence"},                                       // job.h, the chain's own sequence
+      {"bad_bond_res", "is past the end of chain"},                         // featurise.h, resolving the bond endpoint
+      {"bad_contact_neg", "maxDistance must be a finite positive number"},  // job.h, the constraint's distance
+      {"bad_smiles", "a `(` with no `)`"},                                  // chem.h, parsing the ligand SMILES
+  };
+
   for (const auto& [name, body] : badJobs) {
     const std::string p = tmp.write("bad_" + name + ".json", body);
     if (name == "af2_ligand_refused") {
@@ -399,7 +408,7 @@ static void testAdversarialRejections(const TempDir& tmp, const std::string& ccd
     } else {
       expectThrow("af3_" + name, [&] {
         (void)exportAf3(Args(Flags{"--job=" + p, ccdFlag, "--family=boltz2", "--no-weights"}));
-      });
+      }, guardNaming.count(name) ? guardNaming.at(name) : nullptr);
     }
   }
 
@@ -467,7 +476,7 @@ static void testAdversarialRejections(const TempDir& tmp, const std::string& ccd
 
   // Invalid SMILES syntax
   expectThrow("smiles_unclosed_ring", [] { (void)chem::smilesComponent("C1CCC", "LIG"); });
-  expectThrow("smiles_empty", [] { (void)chem::smilesComponent("", "LIG"); });
+  expectThrow("smiles_empty", [] { (void)chem::smilesComponent("", "LIG"); }, "an empty SMILES");
 }
 
 int main() {
