@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -763,6 +764,14 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
                              const TableVec& tables, bool coversNucleic,
                              const ChaiPrepackAlloc& prepack) {
   const int tokens = b.tokens;
+  if (tokens < 0) throw std::invalid_argument("chai: negative token count");
+  const size_t uTokens = (size_t)tokens;
+  if (b.asymId.size() < uTokens) throw std::invalid_argument("chai: asymId shorter than tokens");
+  if (b.residueIndex.size() < uTokens) throw std::invalid_argument("chai: residueIndex shorter than tokens");
+  if (b.seqMask.size() < uTokens) throw std::invalid_argument("chai: seqMask shorter than tokens");
+  if (b.deletionMean.size() < uTokens) throw std::invalid_argument("chai: deletionMean shorter than tokens");
+  if (uTokens > SIZE_MAX / (size_t)RESTYPES || b.profile.size() < uTokens * (size_t)RESTYPES)
+    throw std::invalid_argument("chai: profile shorter than tokens * RESTYPES");
   const size_t nChains = chains.size();
   std::vector<ChaiCompactContext> contexts(nChains);
   std::vector<std::vector<int>> tokenOf(nChains);
@@ -771,7 +780,7 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
   size_t totalTableRows = 0, heavyAligned = 0;
   for (int t = 0; t < tokens; ++t) {
     const int a = b.asymId[t];
-    if (a >= 1 && a <= (int)nChains) tokenOf[(size_t)(a - 1)].push_back(t);
+    if (a >= 1 && (size_t)(a - 1) < nChains) tokenOf[(size_t)(a - 1)].push_back(t);
   }
   for (size_t c = 0; c < nChains; ++c) {
     contexts[c].width = (int)tokenOf[c].size();
@@ -843,7 +852,7 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
       const bool querySameLen = queryTok.size() == seqLen;
       bool identityCols = (m.width == (int)seqLen);
       for (int k = 0; identityCols && k < m.width; ++k) {
-        if (b.residueIndex[tokenOf[c][k]] - 1 != k) identityCols = false;
+        if ((int64_t)b.residueIndex[tokenOf[c][k]] - 1 != (int64_t)k) identityCols = false;
       }
 
       const bool usePar = intraPar && cells >= (size_t)262144 && m.depth >= 256;
@@ -893,10 +902,10 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
               anyFound.store(1, std::memory_order_relaxed);
             }
             m.rowSource[ru] = rowSrc(idx);
-            const int rowLen = (int)seqLen;
+            const int64_t rowLen = (int64_t)seqLen;
             const size_t base = ru * (size_t)m.width;
             for (int k = 0; k < m.width; ++k) {
-              const int col = std::min(b.residueIndex[tokenOf[c][k]] - 1, rowLen - 1);
+              const int64_t col = std::min((int64_t)b.residueIndex[tokenOf[c][k]] - 1, rowLen - 1);
               tokBase[base + (size_t)k] = col >= 0 ? wTok[(size_t)col] : (uint8_t)MSA_GAP;
               delBase[base + (size_t)k] = col >= 0 ? wDel[(size_t)col] : (uint8_t)0;
             }
@@ -917,11 +926,11 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
       }
       m.rowKey.assign(1, -1);
       m.rowSource.assign(1, (uint8_t)chaiSourceInt("query"));
-      const int rowLen = (int)scratchTok.size();
+      const int64_t rowLen = (int64_t)scratchTok.size();
       uint8_t* tokBase = m.tokens.get();
       uint8_t* delBase = m.deletions.get();
       for (int k = 0; k < m.width; ++k) {
-        const int col = std::min(b.residueIndex[tokenOf[c][k]] - 1, rowLen - 1);
+        const int64_t col = std::min((int64_t)b.residueIndex[tokenOf[c][k]] - 1, rowLen - 1);
         tokBase[(size_t)k] = col >= 0 ? scratchTok[(size_t)col] : (uint8_t)MSA_GAP;
         delBase[(size_t)k] = col >= 0 ? scratchDel[(size_t)col] : (uint8_t)0;
       }
