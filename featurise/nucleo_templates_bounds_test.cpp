@@ -25,12 +25,17 @@ void require(bool cond, const char* msg) {
   }
 }
 
-bool throwsRuntime(const std::function<void()>& fn) {
+// Accepts only a std::runtime_error whose message contains `needle`, so a case
+// cannot be satisfied by a different guard firing for a different reason.
+bool throwsRuntime(const std::function<void()>& fn, const char* needle) {
   try {
     fn();
+    std::cerr << "no exception; expected one naming \"" << needle << "\"\n";
     return false;
-  } catch (const std::runtime_error&) {
-    return true;
+  } catch (const std::runtime_error& e) {
+    if (std::string(e.what()).find(needle) != std::string::npos) return true;
+    std::cerr << "wrong guard: expected \"" << needle << "\", got \"" << e.what() << "\"\n";
+    return false;
   }
 }
 
@@ -52,11 +57,11 @@ int main() {
   {
     require(throwsRuntime([&] {
               (void)lf::mapRnaTemplate(spec, {"AG"}, {"protein", "rna"}, {"A", "B"});
-            }),
+            }, "sequences and kinds size mismatch"),
             "mapRnaTemplate rejects sequences.size() < kinds.size()");
     require(throwsRuntime([&] {
               (void)lf::mapRnaTemplate(spec, {"AG", "CU"}, {"rna"}, {"A"});
-            }),
+            }, "sequences and kinds size mismatch"),
             "mapRnaTemplate rejects sequences.size() > kinds.size()");
   }
 
@@ -71,21 +76,24 @@ int main() {
 
     lf::Batch bNeg;
     bNeg.tokens = -1;
-    require(throwsRuntime([&] { lf::nucleoTemplates(E, said, bNeg, slots); }),
+    require(throwsRuntime([&] { lf::nucleoTemplates(E, said, bNeg, slots); },
+                          "negative batch token count"),
             "nucleoTemplates rejects negative b.tokens");
 
     lf::Batch bShortAsym;
     bShortAsym.tokens = 2;
     bShortAsym.asymId = {1};
     bShortAsym.residueIndex = {1, 2};
-    require(throwsRuntime([&] { lf::nucleoTemplates(E, said, bShortAsym, slots); }),
+    require(throwsRuntime([&] { lf::nucleoTemplates(E, said, bShortAsym, slots); },
+                          "shorter than token count"),
             "nucleoTemplates rejects short b.asymId");
 
     lf::Batch bShortRes;
     bShortRes.tokens = 2;
     bShortRes.asymId = {1, 1};
     bShortRes.residueIndex = {1};
-    require(throwsRuntime([&] { lf::nucleoTemplates(E, said, bShortRes, slots); }),
+    require(throwsRuntime([&] { lf::nucleoTemplates(E, said, bShortRes, slots); },
+                          "shorter than token count"),
             "nucleoTemplates rejects short b.residueIndex");
   }
 
