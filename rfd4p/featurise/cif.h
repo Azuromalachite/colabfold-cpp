@@ -473,7 +473,9 @@ inline Block parseBlock(const string& text, bool strict = false) {
       }
       size_t valCount = 0;
       if (hasCur && !cur.isLoopStop()) {
-        const size_t estRows = estimateLoopRows(pos) + 1;
+        const size_t maxTokens = (n - pos) / 2 + 2;
+        const size_t maxRows = (maxTokens - 1) / ncols + 1;
+        const size_t estRows = std::min(estimateLoopRows(pos) + 1, maxRows);
         vector<string>** const cols = colPtrs.data();
         for (size_t c = 0; c < ncols; ++c) cols[c]->reserve(cols[c]->size() + estRows);
         std::string_view fastRow[64];
