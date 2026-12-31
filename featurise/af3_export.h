@@ -389,6 +389,10 @@ inline void fillEmptySparseRaw(size_t pairs, const std::vector<int>& columns,
 }
 
 inline RawWords fillChaiCoverageMaskRaw(const std::vector<float>& coverage, int tokens) {
+  if (tokens < 0 || coverage.size() < (size_t)tokens)
+    throw std::runtime_error("fillChaiCoverageMaskRaw: invalid token count or short coverage");
+  if (tokens > 0 && (size_t)tokens > std::numeric_limits<size_t>::max() / (size_t)tokens)
+    throw std::runtime_error("fillChaiCoverageMaskRaw: token count squared overflows size_t");
   const size_t pairs = (size_t)tokens * (size_t)tokens;
   RawWords mask(pairs);
   if (pairs == 0) return mask;
@@ -1427,21 +1431,33 @@ inline void validateAlignment(const Alignment& alignment, const std::vector<std:
 }
 
 inline std::vector<int> numberedResidues(const Batch& batch, const ResidueNumbers& byAsym) {
+  const auto& aid = batch.outputAsymId.empty() ? batch.asymId : batch.outputAsymId;
+  if (batch.tokens < 0 || (size_t)batch.tokens > aid.size() || (size_t)batch.tokens > batch.residueIndex.size())
+    throw std::runtime_error("numberedResidues: batch token count exceeds asymId or residueIndex");
   auto numbers = batch.residueIndex;
   if (byAsym.empty()) return numbers;
-  const auto& aid = batch.outputAsymId.empty() ? batch.asymId : batch.outputAsymId;
   const int maxKey = byAsym.rbegin()->first;
   if (byAsym.begin()->first >= 0 && maxKey < 4096) {
     std::vector<const std::vector<int>*> flat((size_t)maxKey + 1, nullptr);
     for (const auto& [k, v] : byAsym) flat[(size_t)k] = &v;
     for (int t = 0; t < batch.tokens; ++t) {
       const int a = aid[t];
-      if (a >= 0 && a <= maxKey && flat[(size_t)a]) numbers[t] = flat[(size_t)a]->at(batch.residueIndex[t] - 1);
+      if (a >= 0 && a <= maxKey && flat[(size_t)a]) {
+        const int r = batch.residueIndex[t];
+        if (r < 1 || (size_t)(r - 1) >= flat[(size_t)a]->size())
+          throw std::runtime_error("numberedResidues: residueIndex out of range");
+        numbers[t] = (*flat[(size_t)a])[(size_t)(r - 1)];
+      }
     }
   } else {
     for (int t = 0; t < batch.tokens; ++t) {
       auto it = byAsym.find(aid[t]);
-      if (it != byAsym.end()) numbers[t] = it->second.at(batch.residueIndex[t] - 1);
+      if (it != byAsym.end()) {
+        const int r = batch.residueIndex[t];
+        if (r < 1 || (size_t)(r - 1) >= it->second.size())
+          throw std::runtime_error("numberedResidues: residueIndex out of range");
+        numbers[t] = it->second[(size_t)(r - 1)];
+      }
     }
   }
   return numbers;
@@ -1843,16 +1859,27 @@ inline void spreadOverCopies(std::vector<std::string>& a3ms, const std::vector<s
                              const std::vector<std::string>& proteins, bool keepGapRows = false,
                              bool alreadyValidated = false) {
   if (a3ms.empty() || held == proteins) return;
+  if (held.empty()) throw std::runtime_error("spreadOverCopies: held chains must not be empty");
+  if (a3ms.size() != 1 && a3ms.size() != held.size())
+    throw std::runtime_error("spreadOverCopies: expected 1 merged A3M or one per held chain");
   std::vector<int> lengths, ids;
   size_t totalCols = 0;
   for (auto& p : held) { lengths.push_back((int)p.size()); ids.push_back((int)lengths.size()); totalCols += p.size(); }
   if (!alreadyValidated && a3ms.size() != held.size()) detail::validateMergedA3m(a3ms[0], totalCols);
   std::vector<std::string> own = a3ms.size() == held.size() ? a3ms : chaiSplitMerged(a3ms[0], lengths, ids, keepGapRows);
+  if (own.size() != held.size())
+    throw std::runtime_error("spreadOverCopies: split alignment count does not match held chains");
   if (!keepGapRows && a3ms.size() != held.size()) {
     for (size_t k = 0; k < own.size(); ++k) own[k] = dropLeadingGapRow(own[k], held[k]);
   }
-  a3ms.clear();
-  for (auto& p : proteins) a3ms.push_back(own[std::find(held.begin(), held.end(), p) - held.begin()]);
+  std::vector<std::string> expanded;
+  expanded.reserve(proteins.size());
+  for (auto& p : proteins) {
+    const auto it = std::find(held.begin(), held.end(), p);
+    if (it == held.end()) throw std::runtime_error("spreadOverCopies: protein chain not found in held chains");
+    expanded.push_back(own[(size_t)(it - held.begin())]);
+  }
+  a3ms = std::move(expanded);
 }
 
 #if LF_PHYS_GUIDE
@@ -2272,8 +2299,10 @@ inline void planarGuidance(const Batch& batch, std::vector<float>& index) {
 inline void vdwGuidance(const Batch& batch, std::vector<float>& radius) {
   radius.clear();
 #if LF_PHYS_GUIDE
+  if (batch.tokens <= 0 || batch.dense <= 0) return;
+  if ((size_t)batch.tokens > std::numeric_limits<size_t>::max() / (size_t)batch.dense) return;
   const size_t slots = (size_t)batch.tokens * (size_t)batch.dense;
-  if (slots == 0 || batch.refElement.size() < slots || batch.refMask.size() < slots) return;
+  if (batch.refElement.size() < slots || batch.refMask.size() < slots) return;
   const auto& table = bioemu2::vdwRadii();
   radius.assign(slots, 0.f);
   for (size_t s = 0; s < slots; ++s) {
