@@ -314,11 +314,13 @@ inline void atomGathers(Batch& b, const std::vector<int>& realAtoms, const std::
       throw std::runtime_error("atomGathers: realAtoms index out of bounds");
   }
   int subsets = std::max(1, (atomCount + QUERIES - 1) / QUERIES);
+  int keys = paddedKeys ? KEYS : std::min(KEYS, atomCount);   // (a centred window is 128 wide however few the atoms)
+  if (keys > 0 && subsets > INT_MAX / keys)
+    throw std::runtime_error("atomGathers: key gather length exceeds int range");
   b.tokenAtomsToQueries = gather(subsets * QUERIES);
   for (int q = 0; q < atomCount; ++q) { b.tokenAtomsToQueries.indices[q] = realAtoms[q]; b.tokenAtomsToQueries.mask[q] = 1; }
   b.queriesToTokenAtoms = gather(tokens * dense);
   for (int q = 0; q < atomCount; ++q) { b.queriesToTokenAtoms.indices[realAtoms[q]] = q; b.queriesToTokenAtoms.mask[realAtoms[q]] = 1; }
-  int keys = paddedKeys ? KEYS : std::min(KEYS, atomCount);   // (a centred window is 128 wide however few the atoms)
   b.queriesToKeys = gather(subsets * keys);
   b.tokensToQueries = gather(subsets * QUERIES);
   b.tokensToKeys = gather(subsets * keys);
