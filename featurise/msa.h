@@ -3221,6 +3221,15 @@ inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool 
                               std::vector<std::string>* backupUnpaired = nullptr) {
   const int pipelineCap = 50000;             // (AF3's data/pipeline.py: its UniProt search's max_sequences)
   const size_t nChains = paired.size();
+  if (unpaired.size() != nChains)
+    throw std::runtime_error("rowAlignBySpecies: unpaired chain count (" + std::to_string(unpaired.size()) +
+                             ") does not match paired chain count (" + std::to_string(nChains) + ")");
+  for (size_t r = 0; r < picked.size(); ++r) {
+    if (picked[r].size() < nChains)
+      throw std::runtime_error("rowAlignBySpecies: picked row " + std::to_string(r) + " has " +
+                               std::to_string(picked[r].size()) + " entries, expected at least " +
+                               std::to_string(nChains));
+  }
   std::vector<detail::RawA3m> al(nChains);
   std::vector<A3m> fallback(nChains);
   std::vector<uint8_t> useFallback(nChains, 0);
@@ -3255,6 +3264,17 @@ inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool 
     }
   }
   if (training ? !mixed && depths.size() < 2 : !mixed || (depths.size() < 2 && *depths.begin() < pipelineCap)) return false;
+  for (size_t c = 0; c < nChains; ++c) {
+    const int d = depthOf(c);
+    if (d < 2) continue;
+    for (size_t r = 0; r < picked.size(); ++r) {
+      const int idx = picked[r][c];
+      if (idx >= d)
+        throw std::runtime_error("rowAlignBySpecies: picked row " + std::to_string(r) + " chain " +
+                                 std::to_string(c) + " index " + std::to_string(idx) +
+                                 " out of range for depth " + std::to_string(d));
+    }
+  }
   if (backupPaired) *backupPaired = paired;
   if (backupUnpaired) *backupUnpaired = unpaired;
   auto rebuildChain = [&](size_t c) {
@@ -3268,7 +3288,7 @@ inline bool rowAlignBySpecies(const std::vector<std::vector<int>>& picked, bool 
       if (idx < 0) pBytes += 3 + (size_t)len + 1;
       else {
         pBytes += 1 + descOf(c, idx).size() + 1 + rawOf(c, idx).size() + 1;
-        if (idx < d) used[(size_t)idx] = 1;
+        used[(size_t)idx] = 1;
       }
     }
     std::string newPaired;
@@ -3373,12 +3393,46 @@ inline int nucleicMsaCode(const std::string& kind, char c) {
   return (c >= 'A' && c <= 'Z') ? 30 : -1;
 }
 
+namespace detail {
+inline void validateA3mMatrix(const A3m& a, const char* caller, bool requireMeta = false) {
+  if (a.length < 0)
+    throw std::runtime_error(std::string(caller) + ": alignment length " + std::to_string(a.length) + " is negative");
+  if (a.depth < 0)
+    throw std::runtime_error(std::string(caller) + ": alignment depth " + std::to_string(a.depth) + " is negative");
+  const size_t d = (size_t)a.depth;
+  const size_t len = (size_t)a.length;
+  if (a.sequences.size() < d)
+    throw std::runtime_error(std::string(caller) + ": sequences has " + std::to_string(a.sequences.size()) +
+                             " rows, expected at least " + std::to_string(a.depth));
+  if (a.deletions.size() < d)
+    throw std::runtime_error(std::string(caller) + ": deletions has " + std::to_string(a.deletions.size()) +
+                             " rows, expected at least " + std::to_string(a.depth));
+  if (requireMeta) {
+    if (a.descriptions.size() < d)
+      throw std::runtime_error(std::string(caller) + ": descriptions has " + std::to_string(a.descriptions.size()) +
+                               " rows, expected at least " + std::to_string(a.depth));
+    if (a.raw.size() < d)
+      throw std::runtime_error(std::string(caller) + ": raw has " + std::to_string(a.raw.size()) +
+                               " rows, expected at least " + std::to_string(a.depth));
+  }
+  for (size_t r = 0; r < d; ++r) {
+    if (a.sequences[r].size() < len)
+      throw std::runtime_error(std::string(caller) + ": sequences[" + std::to_string(r) + "] has length " +
+                               std::to_string(a.sequences[r].size()) + ", expected at least " + std::to_string(a.length));
+    if (a.deletions[r].size() < len)
+      throw std::runtime_error(std::string(caller) + ": deletions[" + std::to_string(r) + "] has length " +
+                               std::to_string(a.deletions[r].size()) + ", expected at least " + std::to_string(a.length));
+  }
+}
+}  // namespace detail
+
 // msa-features.js capMainMsa: EACH CHAIN'S OWN rows (its query, then every row whose segment is not a pad), the first
 // `cap` of them, deduplicated on the aligned segment, the chains stacked side by side again (the block is dense, AF3's
 // layout: a row is not one chain's). Protein and RNA chains; a DNA chain's rows pass through. keepRepeats: the first
 // `cap` as they are - OpenFold3 0.4.5 (openfold3), whose main MSA has no np.unique; 0.5.0 (openbind0) added it
 inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainOfColumn,
                       const std::vector<std::string>* columnKinds = nullptr, bool keepRepeats = false) {
+  detail::validateA3mMatrix(parsed, "capMainMsa");
   // (a chain per column: an alignment wider than the chains it is read against - another query's - would read past
   // the map, and which garbage it read decided the rows kept)
   if (chainOfColumn && (int)chainOfColumn->size() < parsed.length)
@@ -3457,6 +3511,8 @@ inline A3m capMainMsa(const A3m& parsed, int cap, const std::vector<int>* chainO
 inline A3m pairedIntoUnpaired(const A3m* unpaired, const A3m* paired, const std::vector<int>* chainOfColumn,
                               const std::vector<std::string>* columnKinds, int dedupe = 1) {   // 0 none, 1 rows, 2 letters
   if (!unpaired && !paired) return {};
+  if (unpaired) detail::validateA3mMatrix(*unpaired, "pairedIntoUnpaired");
+  if (paired) detail::validateA3mMatrix(*paired, "pairedIntoUnpaired");
   if (unpaired && paired && paired->length != unpaired->length)
     throw std::runtime_error("paired and unpaired alignments have different lengths (" +
                              std::to_string(paired->length) + " vs " + std::to_string(unpaired->length) + ")");
@@ -3552,6 +3608,7 @@ inline A3m pairedIntoUnpaired(const A3m* unpaired, const A3m* paired, const std:
 // msa-features.js pairedByHits: a complex's paired rows as AF3's species pairing keeps them (rows being the species):
 // the query, then rows with a hit in at least two chains, those in more chains first, then in their own order
 inline A3m pairedByHits(const A3m& paired, const std::vector<int>* chainOfColumn) {
+  detail::validateA3mMatrix(paired, "pairedByHits", /*requireMeta=*/true);
   if (chainOfColumn && (int)chainOfColumn->size() < paired.length)
     throw std::runtime_error("the alignment has " + std::to_string(paired.length) + " columns and the chains " +
                              std::to_string(chainOfColumn->size()) + ": it is not this sequence's alignment");
@@ -3592,6 +3649,8 @@ inline A3m pairedByHits(const A3m& paired, const std::vector<int>* chainOfColumn
 template <class KeyOf>
 inline A3m dedupeUnpairedAgainstPaired(const A3m& unpaired, const A3m* paired, const std::vector<int>* chainOfColumn,
                                        KeyOf keyOf, bool keepGapRows = false, int pairedLimit = -1) {
+  detail::validateA3mMatrix(unpaired, "dedupeUnpairedAgainstPaired");
+  if (paired) detail::validateA3mMatrix(*paired, "dedupeUnpairedAgainstPaired");
   if (paired && paired->length != unpaired.length)
     throw std::runtime_error("paired and unpaired alignments have different lengths (" +
                              std::to_string(paired->length) + " vs " + std::to_string(unpaired.length) + ")");
