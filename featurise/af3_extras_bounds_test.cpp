@@ -1,5 +1,7 @@
 // Standalone regression test for bounds validation in featurise/af3_extras.h
 // (af3ContactClasses, appendEsmContext, addChiralCentres).
+// Build and run:
+//   g++ -std=c++17 -O1 -g -ffp-contract=off -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -Ifeaturise featurise/af3_extras_bounds_test.cpp -o /tmp/af3_extras_bounds_test && /tmp/af3_extras_bounds_test
 #include "af3_extras.h"
 
 #include <cmath>
@@ -20,13 +22,23 @@ void check(bool cond, const char* msg) {
   }
 }
 
-void expectThrow(const char* label, const std::function<void()>& fn) {
+// Each case must name the guard it is for. Accepting any std::runtime_error made these
+// cases self-confirming: a negative token count wraps to a huge size_t, so with the guard
+// under test deleted a *later* guard ("token feature arrays shorter than tokens") still
+// threw and the case still passed. Matching the message means deleting the named guard
+// makes the case that names it fail.
+void expectThrow(const char* label, const char* needle, const std::function<void()>& fn) {
   try {
     fn();
-  } catch (const std::runtime_error&) {
+  } catch (const std::runtime_error& ex) {
+    const std::string message = ex.what();
+    if (message.find(needle) != std::string::npos) return;
+    std::fprintf(stderr, "FAIL (%s): expected a throw naming \"%s\", got \"%s\"\n",
+                 label, needle, message.c_str());
+    ++gFailed;
     return;
   }
-  std::fprintf(stderr, "FAIL (%s): expected std::runtime_error but succeeded\n", label);
+  std::fprintf(stderr, "FAIL (%s): expected a throw naming \"%s\" but it succeeded\n", label, needle);
   ++gFailed;
 }
 
@@ -46,22 +58,22 @@ int main() {
 
   // 1. af3ContactClasses bounds & negative ligand span handling.
   {
-    expectThrow("af3ContactClasses negative tokens", [&] {
+    expectThrow("af3ContactClasses negative tokens", "af3ContactClasses: negative token count", [&] {
       Batch b;
       b.tokens = -1;
       (void)af3ContactClasses(b);
     });
-    expectThrow("af3ContactClasses short aatype", [&] {
+    expectThrow("af3ContactClasses short aatype", "af3ContactClasses: token feature arrays shorter than tokens", [&] {
       Batch b = makeSmallBatch(4);
       b.aatype.resize(2);
       (void)af3ContactClasses(b);
     });
-    expectThrow("af3ContactClasses short isDna", [&] {
+    expectThrow("af3ContactClasses short isDna", "af3ContactClasses: token feature arrays shorter than tokens", [&] {
       Batch b = makeSmallBatch(4);
       b.isDna.resize(2);
       (void)af3ContactClasses(b);
     });
-    expectThrow("af3ContactClasses short isRna", [&] {
+    expectThrow("af3ContactClasses short isRna", "af3ContactClasses: token feature arrays shorter than tokens", [&] {
       Batch b = makeSmallBatch(4);
       b.isRna.resize(2);
       (void)af3ContactClasses(b);
@@ -89,7 +101,7 @@ int main() {
     badNeg.residues = {"ALA", "GLY", "SER"};
     badNeg.indices = {-1, 1};
     req.proteinContexts[0] = badNeg;
-    expectThrow("appendEsmContext negative index", [&] {
+    expectThrow("appendEsmContext negative index", "proteinContext index out of range", [&] {
       std::vector<int> ids;
       (void)appendEsmContext(ids, req, 0, 2, true);
     });
@@ -98,7 +110,7 @@ int main() {
     badHigh.residues = {"ALA", "GLY", "SER"};
     badHigh.indices = {0, 3};
     req.proteinContexts[1] = badHigh;
-    expectThrow("appendEsmContext index >= residues.size()", [&] {
+    expectThrow("appendEsmContext index >= residues.size()", "proteinContext index out of range", [&] {
       std::vector<int> ids;
       (void)appendEsmContext(ids, req, 1, 2, true);
     });
@@ -133,7 +145,7 @@ int main() {
     for (int slot = 0; slot < 4; ++slot) {
       Batch bad = b;
       bad.chiralKeys[(size_t)slot] = -1;
-      expectThrow("addChiralCentres negative atom index", [&] {
+      expectThrow("addChiralCentres negative atom index", "addChiralCentres: chiral atom index out of range", [&] {
         Entries e;
         addChiralCentres(e, bad);
       });
@@ -143,7 +155,7 @@ int main() {
     for (int slot = 0; slot < 4; ++slot) {
       Batch bad = b;
       bad.chiralKeys[(size_t)slot] = 4;
-      expectThrow("addChiralCentres oob atom index", [&] {
+      expectThrow("addChiralCentres oob atom index", "addChiralCentres: chiral atom index out of range", [&] {
         Entries e;
         addChiralCentres(e, bad);
       });
@@ -153,7 +165,7 @@ int main() {
     {
       Batch trunc = b;
       trunc.refPos.resize(11);
-      expectThrow("addChiralCentres truncated refPos", [&] {
+      expectThrow("addChiralCentres truncated refPos", "addChiralCentres: chiral atom index out of range", [&] {
         Entries e;
         addChiralCentres(e, trunc);
       });
