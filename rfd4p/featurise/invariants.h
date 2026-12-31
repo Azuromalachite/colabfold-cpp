@@ -80,7 +80,7 @@ inline const vector<double>* floats1(const atoms::AtomArray& a, const string& k)
   return it == a.ann.floats.end() || it->second.size() != a.n() ? nullptr : &it->second;
 }
 inline const string& chainOf(const atoms::AtomArray& a, size_t i) {
-  return a.ids.chainIid.empty() ? a.site.chainId[i] : a.ids.chainIid[i];
+  return a.ids.chainIid.size() == a.n() ? a.ids.chainIid[i] : a.site.chainId[i];
 }
 
 /** atomworks' `get_residue_starts` (the transformation is "1" throughout here). */
@@ -103,6 +103,7 @@ template <class B>
 inline void moleculesOnSeparateChains(Context<B>& c, vector<Violation>& out) {
   std::map<std::string_view, std::set<int>> byChain;
   const size_t n = c.a.n();
+  if (c.a.ids.moleculeIid.size() < n) return;
   std::string_view lastChain;
   std::set<int>* lastSet = nullptr;
   int lastMol = 0;
@@ -226,14 +227,15 @@ template <class B>
 inline void globalTokenIdConsistent(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
   const size_t n = a.n();
-  if (n == 0) return;
+  if (n == 0 || a.tokenId.size() != n) return;
   // The other cached residue starts omit resName. Match cif::residueSegments
   // here, walking its runs directly without allocating another starts vector.
   const auto& ch = a.site.chainId;
   const auto& rid = a.site.resId;
   const auto& rn = a.site.resName;
   const auto& ic = a.site.insCode;
-  const uint8_t* atz = a.atomize.data();
+  const bool hasAtomize = a.atomize.size() == n;
+  const uint8_t* atz = hasAtomize ? a.atomize.data() : nullptr;
   const int* tid = a.tokenId.data();
   long bad = 0;
   int next = 0;
@@ -241,7 +243,7 @@ inline void globalTokenIdConsistent(Context<B>& c, vector<Violation>& out) {
   while (s < n) {
     size_t e = s + 1;
     while (e < n && ch[e] == ch[s] && rid[e] == rid[s] && rn[e] == rn[s] && ic[e] == ic[s]) ++e;
-    if (atz[s]) {
+    if (hasAtomize && atz[s]) {
       for (size_t i = s; i < e; ++i) bad += tid[i] != next++;
     } else {
       for (size_t i = s; i < e; ++i) bad += tid[i] != next;
@@ -382,7 +384,9 @@ inline std::pair<string, string> polymerizationNames(const string& resName, int 
 template <class B>
 inline void bondLengths(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
-  if (a.bonds.empty()) return;
+  const size_t n = a.n();
+  if (a.bonds.empty() || n == 0 || a.site.occupancy.size() < n ||
+      a.site.x.size() < n || a.site.y.size() < n || a.site.z.size() < n) return;
   const vector<int>* segMin = ints(a, "annotation_expsegmin_1_residue");
   const double* const xs = a.site.x.data();
   const double* const ys = a.site.y.data();
@@ -392,7 +396,11 @@ inline void bondLengths(Context<B>& c, vector<Violation>& out) {
     return std::isfinite(xs[i]) && std::isfinite(ys[i]) && std::isfinite(zs[i]) &&
            !(segMin && (*segMin)[i] != -1) && occ[i] > 0;
   };
-  auto tokenType = [&](int i) { return c.b.tokenType[a.tokenId[i]]; };
+  auto tokenType = [&](int i) {
+    if ((size_t)i >= a.tokenId.size()) return -1;
+    const int tid = a.tokenId[(size_t)i];
+    return (tid >= 0 && (size_t)tid < c.b.tokenType.size()) ? c.b.tokenType[(size_t)tid] : -1;
+  };
   auto inter = [&](const cif::Bond& bd) {
     return chainOf(a, bd.u) != chainOf(a, bd.v) || a.site.resId[bd.u] != a.site.resId[bd.v] ||
            a.site.insCode[bd.u] != a.site.insCode[bd.v];
@@ -414,6 +422,7 @@ inline void bondLengths(Context<B>& c, vector<Violation>& out) {
   int shown = 0;
   for (const cif::Bond& bd : a.bonds) {
     const int i = bd.u, j = bd.v;
+    if (i < 0 || (size_t)i >= n || j < 0 || (size_t)j >= n) continue;
     if (!resolved(i) || !resolved(j)) continue;
     const double dx = xs[i] - xs[j], dy = ys[i] - ys[j], dz = zs[i] - zs[j];
     const double d2 = dx * dx + dy * dy + dz * dz;
@@ -481,6 +490,11 @@ inline void unindexedCoordConditioning(Context<B>& c, vector<Violation>& out) {
 
 template <class B>
 inline void conditioning(Context<B>& c, vector<Violation>& out) {
+  if (c.nTok <= 0) return;
+  const size_t uTok = (size_t)c.nTok;
+  if (c.b.conditionSequence.size() < uTok || c.b.tokenType.size() < uTok ||
+      c.b.atom37Mask.size() < uTok * 37 || c.b.condCoord.size() < uTok * 37 * 3 ||
+      c.b.coordGroup.size() < uTok * 37) return;
   const int M = tables::TOKEN_TO_IDX.at("<M>");
   long atomizedNotSeq = 0, nonBb = 0;
   bool anyCandidate = false;
@@ -504,12 +518,20 @@ inline void conditioning(Context<B>& c, vector<Violation>& out) {
                    std::to_string(atomizedNotSeq) + " atomized token(s) lack sequence conditioning", atomizedNotSeq});
   }
   if (!anyCandidate) return;
-  vector<uint8_t> backbone((size_t)c.nTok * 37, 0);
+  vector<uint8_t> backbone(uTok * 37, 0);
   const vector<int> slots = atoms::buildAtom37Slots(c.a);
-  for (size_t i = 0; i < c.a.n(); ++i) {
-    if (slots[i] < 0) continue;
-    backbone[(size_t)c.a.tokenId[i] * 37 + slots[i]] =
-        (c.a.isProteinBackbone[i] || c.a.isRnaBackbone[i] || c.a.isDnaBackbone[i]) ? 1 : 0;
+  const size_t n = c.a.n();
+  const bool hasTokenId = c.a.tokenId.size() == n;
+  const bool hasPbb = c.a.isProteinBackbone.size() == n;
+  const bool hasRbb = c.a.isRnaBackbone.size() == n;
+  const bool hasDbb = c.a.isDnaBackbone.size() == n;
+  for (size_t i = 0; hasTokenId && i < n && i < slots.size(); ++i) {
+    if (slots[i] < 0 || slots[i] >= 37) continue;
+    const int tid = c.a.tokenId[i];
+    if (tid < 0 || tid >= c.nTok) continue;
+    backbone[(size_t)tid * 37 + (size_t)slots[i]] =
+        ((hasPbb && c.a.isProteinBackbone[i]) || (hasRbb && c.a.isRnaBackbone[i]) ||
+         (hasDbb && c.a.isDnaBackbone[i])) ? 1 : 0;
   }
   for (int t = 0; t < c.nTok; ++t) {
     if (c.b.conditionSequence[t] != M) continue;
@@ -544,18 +566,28 @@ inline void atomizedIndexed(Context<B>& c, vector<Violation>& out) {
 template <class B>
 inline void indexGroupConnectivity(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
-  if (c.b.tokenBondPathLength.empty()) return;
+  const size_t n = a.n();
+  if (c.b.tokenBondPathLength.empty() || c.nTok <= 0) return;
+  const size_t nTok = (size_t)c.nTok;
   const vector<int>* groups = ints(a, "condition_index-group_1_token");
   const vector<int>* idx = ints(a, "condition_index_1_residue");
   const vector<int>* segMin = ints(a, "annotation_expsegmin_1_residue");
   auto group = [&](int i) { return groups ? (*groups)[i] : 0; };
-  auto indexed = [&](int i) { return (idx ? (*idx)[i] != 0 : true) && !(a.atomize.size() == a.n() && a.atomize[i]); };
-  auto link = [&](int i) { return polymerizationNames(a.site.resName[i], c.b.tokenType[a.tokenId[i]]); };
+  auto indexed = [&](int i) { return (idx ? (*idx)[i] != 0 : true) && !(a.atomize.size() == n && a.atomize[i]); };
+  auto link = [&](int i) {
+    int tt = -1;
+    if ((size_t)i < a.tokenId.size()) {
+      const int tid = a.tokenId[(size_t)i];
+      if (tid >= 0 && (size_t)tid < c.b.tokenType.size()) tt = c.b.tokenType[(size_t)tid];
+    }
+    return polymerizationNames(a.site.resName[i], tt);
+  };
   auto standsIn = [&](int i) { return segMin && (*segMin)[i] != -1; };
   auto leaving = [&](int i) { return standsIn(i) || a.site.atomName[i] == link(i).first; };
   auto entering = [&](int i) { return standsIn(i) || a.site.atomName[i] == link(i).second; };
   auto offending = [&](const cif::Bond& bd) {
     const int i = bd.u, j = bd.v;
+    if (i < 0 || (size_t)i >= n || j < 0 || (size_t)j >= n) return false;
     if (group(i) == group(j) || !indexed(i) || !indexed(j)) return false;
     return (leaving(i) && entering(j)) || (entering(i) && leaving(j));
   };
@@ -574,10 +606,15 @@ inline void indexGroupConnectivity(Context<B>& c, vector<Violation>& out) {
     }
   }
   const vector<int>& starts = c.tokStarts();
+  if (starts.size() < 2 || a.ids.moleculeIid.size() < n) return;
+  if (nTok > c.b.tokenBondPathLength.size() / nTok) return;
+  const size_t nT = std::min(starts.size() - 1, nTok);
   vector<std::pair<int, int>> pairs;
   std::map<std::pair<int, int>, vector<int>> byGrpMol;
-  for (int t = 0; t < c.nTok; ++t) {
-    byGrpMol[{group(starts[t]), a.ids.moleculeIid[starts[t]]}].push_back(t);
+  for (size_t t = 0; t < nT; ++t) {
+    const int st = starts[t];
+    if (st < 0 || (size_t)st >= n) continue;
+    byGrpMol[{group(st), a.ids.moleculeIid[(size_t)st]}].push_back((int)t);
   }
   for (const auto& [gm, toks] : byGrpMol) {
     (void)gm;
@@ -845,7 +882,8 @@ template <class B>
 inline void centering(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
   const vector<double>* crd = floats3(a, "condition_coordinate_1_atom");
-  if (!crd || a.coordToBeNoisedX.size() != a.n()) return;
+  if (!crd || a.coordToBeNoisedX.size() != a.n() ||
+      a.coordToBeNoisedY.size() != a.n() || a.coordToBeNoisedZ.size() != a.n()) return;
   double sum[3] = {0, 0, 0};
   long count = 0;
   for (size_t i = 0; i < a.n(); ++i) {
@@ -860,9 +898,13 @@ inline void centering(Context<B>& c, vector<Violation>& out) {
   if (!(norm < 1e-3)) {
     out.push_back({"coordinates_not_centered", "Atom-array centroid norm " + fmt("%.2e", norm) + " (threshold 1e-3)", 1});
   }
+  if (c.nTok <= 0) return;
+  const size_t nSlots = (size_t)c.nTok * 37;
+  if (c.b.atom37Mask.size() < nSlots || c.b.condCoord.size() < nSlots * 3 ||
+      c.b.coords.size() < nSlots * 3) return;
   double fsum[3] = {0, 0, 0};
   long fn = 0;
-  for (size_t at = 0; at < (size_t)c.nTok * 37; ++at) {
+  for (size_t at = 0; at < nSlots; ++at) {
     if (!c.b.atom37Mask[at]) continue;
     if (!(std::isfinite(c.b.condCoord[at * 3]) || std::isfinite(c.b.condCoord[at * 3 + 1]) ||
           std::isfinite(c.b.condCoord[at * 3 + 2]))) {
@@ -916,11 +958,14 @@ template <class B>
 inline void noOxtOnLocalLatent(Context<B>& c, vector<Violation>& out) {
   const atoms::AtomArray& a = c.a;
   const size_t n = a.n();
+  if (n == 0 || a.tokenId.size() != n || a.site.chainType.size() < n) return;
+  const size_t maxTok = std::min((size_t)std::max(c.nTok, 0), c.b.supportsLocalLatent.size());
   vector<size_t> oxtCandidates;
   const bool hasAtomize = a.atomize.size() == n;
   for (size_t i = 0; i < n; ++i) {
     if (a.site.atomName[i] != "OXT" || (hasAtomize && a.atomize[i])) continue;
-    if (!c.b.supportsLocalLatent[a.tokenId[i]]) continue;
+    const int tid = a.tokenId[i];
+    if (tid < 0 || (size_t)tid >= maxTok || !c.b.supportsLocalLatent[(size_t)tid]) continue;
     const int ct = a.site.chainType[i];
     if (ct == tables::CT_POLYPEPTIDE_D || ct == tables::CT_POLYPEPTIDE_L || ct == tables::CT_CYCLIC_PSEUDO_PEPTIDE)
       oxtCandidates.push_back(i);
