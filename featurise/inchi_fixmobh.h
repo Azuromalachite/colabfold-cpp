@@ -301,6 +301,9 @@ inline Cmp2mh fillOutCmp2mh(const std::vector<TiGroup>& ti, const std::vector<in
     c.nNumTgMRevrs += g.numMinus;
     c.bHasDifference |= 1;
   }
+  if (rev.atoms.size() < at2.size()) {
+    throw std::out_of_range("inchi-fixmobh: rev.atoms shorter than at2");
+  }
   int j = 0;
   for (size_t a = 0; a < at2.size(); a += 1) {
     const int endptInChI = at2[a].endpoint;
@@ -726,6 +729,10 @@ namespace protons_detail {
 using namespace norm_detail;
 
 inline InpAtom inpAtomOf(const RestoreAtom& a, int sbParity, int pParity) {
+  if (a.valence < 0 || a.valence > MAXVAL ||
+      (size_t)a.valence > a.neighbor.size() || (size_t)a.valence > a.bondType.size()) {
+    throw std::out_of_range("inchi-fixmobh: RestoreAtom valence out of range");
+  }
   InpAtom x;
   x.el_number = a.z;
   x.valence = a.valence;
@@ -743,9 +750,25 @@ inline InpAtom inpAtomOf(const RestoreAtom& a, int sbParity, int pParity) {
   return x;
 }
 
-inline int hasChargedNeighbor(const Atoms& at, int iat) {
-  for (int i = 0; i < at[iat].valence; i += 1) if (at[at[iat].neighbor[i]].charge) return 1;
+inline int hasChargedNeighbor(const Atoms& at, int iat, int numAtoms) {
+  if (iat < 0 || iat >= numAtoms || (size_t)numAtoms > at.size()) {
+    throw std::out_of_range("inchi-fixmobh: atom index out of range");
+  }
+  if (at[iat].valence < 0 || at[iat].valence > MAXVAL) {
+    throw std::out_of_range("inchi-fixmobh: atom valence out of range");
+  }
+  for (int i = 0; i < at[iat].valence; i += 1) {
+    const int nb = at[iat].neighbor[i];
+    if (nb < 0 || nb >= numAtoms) {
+      throw std::out_of_range("inchi-fixmobh: neighbor atom index out of range");
+    }
+    if (at[nb].charge) return 1;
+  }
   return 0;
+}
+
+inline int hasChargedNeighbor(const Atoms& at, int iat) {
+  return hasChargedNeighbor(at, iat, (int)at.size());
 }
 
 }  // namespace protons_detail
@@ -760,6 +783,17 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
   using namespace norm_detail;
   using protons_detail::hasChargedNeighbor;
   using NN = norm_detail::N;
+  for (int i = 0; i < numAtoms; i += 1) {
+    if (at[i].valence < 0 || at[i].valence > MAXVAL) {
+      throw std::out_of_range("inchi-fixmobh: atom valence out of range");
+    }
+    for (int j = 0; j < at[i].valence; j += 1) {
+      const int nb = at[i].neighbor[j];
+      if (nb < 0 || nb >= numAtoms) {
+        throw std::out_of_range("inchi-fixmobh: neighbor atom index out of range");
+      }
+    }
+  }
   std::vector<int> totals(ATTOT_ARRAY_LEN, 0);
   int mask = 0;
   int numSuccess = 0;
@@ -770,10 +804,10 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
   int maxJAr = 0;
   while (ArTypMask[2 * maxJAr]) maxJAr += 1;
 
-  if (numProt < 0 && totals[ATTOT_TOT_CHARGE] - nNumProtAddedByRestr <= 0) {
+  if (numProt < 0 && (int64_t)totals[ATTOT_TOT_CHARGE] - (int64_t)nNumProtAddedByRestr <= 0) {
     for (int i = 0; i < numAtoms && numProt; i += 1) {
       if (at[i].sb_parity[0] || at[i].p_parity || at[i].charge || !at[i].num_H || at[i].radical
-          || hasChargedNeighbor(at, i)) continue;
+          || hasChargedNeighbor(at, i, numAtoms)) continue;
       at[i].charge -= 1; at[i].num_H -= 1;
       type = NN::getAtomChargeType(at, i, nullptr, &mask, 0);
       at[i].charge += 1; at[i].num_H += 1;
@@ -793,10 +827,10 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
     }
   }
 
-  if (numProt < 0 && numTg && totals[ATTOT_TOT_CHARGE] - nNumProtAddedByRestr <= 0) {
+  if (numProt < 0 && numTg && (int64_t)totals[ATTOT_TOT_CHARGE] - (int64_t)nNumProtAddedByRestr <= 0) {
     for (int i = 0; i < numAtoms; i += 1) {
       if (!at[i].endpoint || at[i].sb_parity[0] || at[i].p_parity || at[i].radical || at[i].charge
-          || hasChargedNeighbor(at, i)) continue;
+          || hasChargedNeighbor(at, i, numAtoms)) continue;
       if (at[i].valence != 1 || at[i].bond_type[0] != BOND_TYPE_DOUBLE || at[i].num_H
           || NN::getEndpointValence(at[i].el_number) != 2) continue;
       const int centp = at[i].neighbor[0];
@@ -807,7 +841,7 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
         if (at[endp2].endpoint != at[i].endpoint || !at[endp2].num_H || at[endp2].charge
             || at[endp2].sb_parity[0] || at[endp2].p_parity
             || at[endp2].valence != at[endp2].chem_bonds_valence
-            || at[endp2].chem_bonds_valence + at[endp2].num_H != 3
+            || (int64_t)at[endp2].chem_bonds_valence + (int64_t)at[endp2].num_H != 3
             || NN::getEndpointValence(at[endp2].el_number) != 3) continue;
         int i0 = 0;
         while (i0 < at[centp].valence && i != at[centp].neighbor[i0]) i0 += 1;
@@ -833,9 +867,9 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
   }
 
   if (numProt > 0) {
-    for (int i = 0; i < numAtoms && numProt && totals[ATTOT_TOT_CHARGE] - nNumProtAddedByRestr >= 0; i += 1) {
+    for (int i = 0; i < numAtoms && numProt && (int64_t)totals[ATTOT_TOT_CHARGE] - (int64_t)nNumProtAddedByRestr >= 0; i += 1) {
       if (at[i].sb_parity[0] || at[i].p_parity || at[i].num_H || at[i].charge != -1 || at[i].radical
-          || hasChargedNeighbor(at, i)) continue;
+          || hasChargedNeighbor(at, i, numAtoms)) continue;
       at[i].charge += 1; at[i].num_H += 1;
       type = NN::getAtomChargeType(at, i, nullptr, &mask, 0);
       at[i].charge -= 1; at[i].num_H -= 1;
@@ -855,7 +889,7 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
     }
     for (int i = 0; i < numAtoms && numProt; i += 1) {
       if (at[i].sb_parity[0] || at[i].p_parity || at[i].charge || at[i].radical
-          || hasChargedNeighbor(at, i)) continue;
+          || hasChargedNeighbor(at, i, numAtoms)) continue;
       at[i].num_H += 1; at[i].charge += 1;
       type = NN::getAtomChargeType(at, i, nullptr, &mask, 0);
       const bool ok = (PR_SIMPLE_TYP & type) && (PR_SIMPLE_MSK & mask);
@@ -871,11 +905,11 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
   }
 
   if (numProt < 0 && (bNormalizationFlags & FLAG_PROTON_AC_HARD_ADDED) && numTg == 1
-      && totals[ATTOT_TOT_CHARGE] - nNumProtAddedByRestr <= 0) {
+      && (int64_t)totals[ATTOT_TOT_CHARGE] - (int64_t)nNumProtAddedByRestr <= 0) {
     int acceptors = 0, donors = 0;
     for (int i = 0; i < numAtoms; i += 1) {
       if (!at[i].endpoint || at[i].radical || at[i].sb_parity[0] || at[i].p_parity
-          || hasChargedNeighbor(at, i)) continue;
+          || hasChargedNeighbor(at, i, numAtoms)) continue;
       type = NN::getAtomChargeType(at, i, nullptr, &mask, 0);
       if ((type & AA_HARD_TYP_CO) && (mask & AA_HARD_MSK_CO)) acceptors += 1;
       else if (type == ATT_ATOM_N && mask == ATBIT_NP_H && !at[i].charge
@@ -884,7 +918,7 @@ inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numP
     const int numMax = std::min(acceptors, donors);
     for (int i = 0, done = 0; i < numAtoms && done < numMax && numProt < 0; i += 1) {
       if (!at[i].endpoint || at[i].radical || at[i].sb_parity[0] || at[i].p_parity
-          || hasChargedNeighbor(at, i)) continue;
+          || hasChargedNeighbor(at, i, numAtoms)) continue;
       type = NN::getAtomChargeType(at, i, nullptr, &mask, 0);
       if (type == ATT_ATOM_N && mask == ATBIT_NP_H && !at[i].charge
           && at[i].valence == at[i].chem_bonds_valence) {
@@ -907,7 +941,7 @@ inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector
   if (restored.size() < comps.size() || byRevrs.size() < comps.size()) {
     throw std::invalid_argument("inchi-fixmobh: restored or byRevrs shorter than parsed.components");
   }
-  int numProt = parsed.protons;
+  int64_t numProt = parsed.protons;
   std::vector<norm_detail::ReInchified> info;
   info.reserve(comps.size());
   for (size_t k = 0; k < comps.size(); k += 1) {
@@ -932,11 +966,14 @@ inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector
       r = norm_detail::ReInchified{t.tni.nNumRemovedProtons, t.tni.bNormalizationFlags, t.num_t_groups};
     }
     info.push_back(r);
-    numProt -= r.removedProtons;
+    numProt -= (int64_t)r.removedProtons;
   }
   if (cache) cache->clear();
   if (!numProt) return 0;
-  int box = numProt;
+  if (numProt < INT32_MIN || numProt > INT32_MAX) {
+    throw std::overflow_error("inchi-fixmobh: proton count overflows int32");
+  }
+  int box = (int)numProt;
   for (size_t k = 0; k < comps.size() && box; k += 1) {
     auto& out = restored[k];
     const int n = (int)out.size();
