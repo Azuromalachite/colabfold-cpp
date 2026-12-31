@@ -2402,6 +2402,7 @@ inline FastVal evaluateFast(const Node& node, const atoms::AtomArray& a, int dep
           vector<vector<size_t>> groups;
           if (lv == "chain") {
             const vector<string>& key = a.ids.chainIid.size() == n ? a.ids.chainIid : a.site.chainId;
+            if (key.size() != n) throw Error("no chain_id annotation");
             std::unordered_map<string, size_t> gMap;
             for (size_t i = 0; i < n; ++i) {
               auto [it, ins] = gMap.emplace(key[i], groups.size());
@@ -2440,11 +2441,18 @@ inline FastVal evaluateFast(const Node& node, const atoms::AtomArray& a, int dep
       if (nArgs != 0 || node.keywords) throw Error("Function '" + fn + "' does not accept arguments");
       vector<uint8_t> out(n, 0);
       if (fn == "has_nan_coord") {
+        if (a.site.x.size() != n || a.site.y.size() != n || a.site.z.size() != n)
+          throw Error("has_nan_coord() coordinate columns do not match AtomArray length");
         for (size_t i = 0; i < n; ++i) {
           out[i] = (std::isnan(a.site.x[i]) || std::isnan(a.site.y[i]) || std::isnan(a.site.z[i])) ? 1 : 0;
         }
       } else {
-        for (const cif::Bond& b : a.bonds) { out[b.u] = 1; out[b.v] = 1; }
+        for (const cif::Bond& b : a.bonds) {
+          if (b.u < 0 || (size_t)b.u >= n || b.v < 0 || (size_t)b.v >= n)
+            throw Error("has_bonds() bond endpoint out of range");
+          out[(size_t)b.u] = 1;
+          out[(size_t)b.v] = 1;
+        }
       }
       return FastVal::boolArr(std::move(out));
     }
