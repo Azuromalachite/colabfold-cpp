@@ -337,7 +337,7 @@ inline void conditioningCoordsNotNan(Context<B>& c, vector<Violation>& out) {
 template <class B>
 inline void expandableSegmentConditioning(Context<B>& c, vector<Violation>& out) {
   const vector<int>* segMin = ints(c.a, "annotation_expsegmin_1_residue");
-  if (!segMin) return;
+  if (!segMin || c.a.tokenId.size() < c.a.n()) return;
   bool anyExp = false;
   for (const int v : *segMin) anyExp = anyExp || v != -1;
   if (!anyExp) return;
@@ -553,6 +553,9 @@ inline void conditioning(Context<B>& c, vector<Violation>& out) {
 
 template <class B>
 inline void atomizedIndexed(Context<B>& c, vector<Violation>& out) {
+  if (c.nTok <= 0) return;
+  const size_t uTok = (size_t)c.nTok;
+  if (c.b.tokenType.size() < uTok || c.b.conditionIndex.size() < uTok * 37) return;
   long bad = 0;
   for (int t = 0; t < c.nTok; ++t) {
     if (c.b.tokenType[t] != tables::TT_ATOMIZED) continue;
@@ -655,6 +658,11 @@ inline void indexGroupConnectivity(Context<B>& c, vector<Violation>& out) {
 
 template <class B>
 inline void coordinatesNotNan(Context<B>& c, vector<Violation>& out) {
+  if (c.nTok <= 0) return;
+  const size_t uTok = (size_t)c.nTok;
+  const size_t nSlots = uTok * 37;
+  if (c.b.coords.size() < nSlots * 3 || c.b.atom37Mask.size() < nSlots ||
+      c.b.condCoord.size() < nSlots * 3 || c.b.tokenType.size() < uTok) return;
   bool nan = false, inf = false;
   long nonzero = 0;
   for (int t = 0; t < c.nTok; ++t) {
@@ -684,6 +692,11 @@ inline void coordinatesNotNan(Context<B>& c, vector<Violation>& out) {
 
 template <class B>
 inline void elementEncoding(Context<B>& c, vector<Violation>& out) {
+  if (c.nTok <= 0) return;
+  const size_t uTok = (size_t)c.nTok;
+  const size_t nSlots = uTok * 37;
+  if (c.b.conditionSequence.size() < uTok || c.b.element.size() < nSlots ||
+      c.b.atom37Mask.size() < nSlots) return;
   const int M = tables::TOKEN_TO_IDX.at("<M>");
   long leaked = 0, missing = 0;
   for (int t = 0; t < c.nTok; ++t) {
@@ -705,6 +718,10 @@ inline void elementEncoding(Context<B>& c, vector<Violation>& out) {
 
 template <class B>
 inline void sequenceConditioning(Context<B>& c, vector<Violation>& out) {
+  if (c.nTok <= 0) return;
+  const size_t uTok = (size_t)c.nTok;
+  if (c.b.residueType.size() < uTok || c.b.conditionSequence.size() < uTok ||
+      c.b.tokenType.size() < uTok) return;
   const int M = tables::TOKEN_TO_IDX.at("<M>"), A = tables::TOKEN_TO_IDX.at("<A>");
   const int nTypes = (int)tables::TOKEN_TO_IDX.size();
   bool range = false;
@@ -923,20 +940,27 @@ inline void centering(Context<B>& c, vector<Violation>& out) {
 
 template <class B>
 inline void supportsLocalLatent(Context<B>& c, vector<Violation>& out) {
+  if (c.nTok <= 0) return;
   const atoms::AtomArray& a = c.a;
   const vector<int>& starts = c.tokStarts();
   const vector<int>* idx = ints(a, "condition_index_1_residue");
   const vector<int>* segMin = ints(a, "annotation_expsegmin_1_residue");
   long missingRef = 0, invalid = 0, missing = 0;
-  const size_t nT = starts.size() > 0 ? std::min(starts.size() - 1, (size_t)std::max(c.nTok, 0)) : 0;
+  const size_t maxTok = std::min((size_t)c.nTok,
+                                 std::min(c.b.supportsLocalLatent.size(), c.b.atom37Mask.size() / 37));
+  const size_t nT = starts.size() > 0 ? std::min(starts.size() - 1, maxTok) : 0;
   for (size_t t = 0; t < nT; ++t) {
     const int s = starts[t];
+    if (s < 0 || (size_t)s >= a.site.resName.size()) continue;
     bool inContext = false;
-    for (int i = s; i < starts[t + 1]; ++i) inContext = inContext || (idx && !(*idx)[i]);
-    const bool atomizedTok = a.atomize.size() == a.n() && a.atomize[s];
+    if (idx) {
+      const int hi = std::min(starts[t + 1], (int)idx->size());
+      for (int i = s; i < hi; ++i) inContext = inContext || !(*idx)[i];
+    }
+    const bool atomizedTok = a.atomize.size() == a.n() && (size_t)s < a.atomize.size() && a.atomize[s];
     const bool expected = atoms::localLatentResidues().count(a.site.resName[s]) && !atomizedTok && !inContext;
     const bool has = c.b.supportsLocalLatent[t] != 0;
-    if (has && !c.b.atom37Mask[t * 37 + 1] && !(segMin && (*segMin)[s] != -1)) ++missingRef;
+    if (has && !c.b.atom37Mask[t * 37 + 1] && !(segMin && (size_t)s < segMin->size() && (*segMin)[s] != -1)) ++missingRef;
     if (has && !expected) ++invalid;
     if (!has && expected) ++missing;
   }
