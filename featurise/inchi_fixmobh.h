@@ -241,6 +241,9 @@ inline Cmp2mh fillOutCmp2mh(const std::vector<TiGroup>& ti, const std::vector<in
   c.bHasDifference |= c.nNumTgInChI != c.nNumTgRevrs ? 1 : 0;
   auto count = [&](int side, const std::vector<int>& endpoints) {
     for (int iat : endpoints) {
+      if (iat < 0 || (size_t)iat >= pVA.size() || (size_t)iat >= at2.size()) {
+        throw std::out_of_range("inchi-fixmobh: mobile-H endpoint atom index out of range");
+      }
       const int isN = pVA[iat].cNumValenceElectrons == 5 && pVA[iat].cPeriodicRowNumber == 1 ? 1 : 0;
       const int isO = pVA[iat].cNumValenceElectrons == 6 ? 1 : 0;
       if (isN + isO != 1) throw std::runtime_error("inchi-fixmobh: RI_ERR_SYNTAX (a mobile-H endpoint that is neither N nor O)");
@@ -394,24 +397,32 @@ inline StereoMarksFlags stereoMarks(const ParsedComponent& comp) {
   m.sbParity.assign(n, 0);
   m.pParity.assign(n, 0);
   auto allene = [&](int i) { const auto& s = comp.atoms[i]; return s == "C" || s == "Si" || s == "Ge"; };
-  auto fixedH = [&](int i) { return i < (int)comp.fixedH.size() ? comp.fixedH[i] : INT32_MIN; };
-  auto plus = [](int x, int h) { return h == INT32_MIN || h == INT32_MIN + 1 ? INT32_MIN : x + h; };   // JS NaN
+  auto fixedH = [&](int i) { return i >= 0 && i < (int)comp.fixedH.size() ? comp.fixedH[i] : INT32_MIN; };
+  auto plus = [](int x, int h) -> int64_t {
+    return (h == INT32_MIN || h == INT32_MIN + 1) ? (int64_t)INT32_MIN : (int64_t)x + (int64_t)h;
+  };   // JS NaN
   bool needGraph = false;
   for (const auto& c : comp.stereoCentres) {
+    if (c.atom < 0 || c.atom >= n) throw std::out_of_range("inchi-fixmobh: stereoCentre atom index out of range");
     if (fixedH(c.atom) == 0 && allene(c.atom)) { needGraph = true; break; }
   }
   if (!comp.stereoCentres.empty()) {
     if (!needGraph) {
-      for (const auto& c : comp.stereoCentres) m.pParity[c.atom] = 1;
+      for (const auto& c : comp.stereoCentres) {
+        if (c.atom < 0 || c.atom >= n) throw std::out_of_range("inchi-fixmobh: stereoCentre atom index out of range");
+        m.pParity[c.atom] = 1;
+      }
     } else {
       std::vector<int> valence(n, 0);
       std::vector<std::vector<int>> neighbor(n);
       for (const auto& [a, b] : comp.bonds) {
+        if (a < 0 || a >= n || b < 0 || b >= n) throw std::out_of_range("inchi-fixmobh: bond atom index out of range");
         valence[a] += 1; valence[b] += 1;
         neighbor[a].push_back(b); neighbor[b].push_back(a);
       }
       for (const auto& c : comp.stereoCentres) {
         const int v = c.atom;
+        if (v < 0 || v >= n) throw std::out_of_range("inchi-fixmobh: stereoCentre atom index out of range");
         if (valence[v] == 2 && fixedH(v) == 0 && allene(v)) {
           auto& nb = neighbor[v];
           const int jv = nb[0] < nb[1] ? nb[0] : nb[1];
@@ -427,6 +438,9 @@ inline StereoMarksFlags stereoMarks(const ParsedComponent& comp) {
     }
   }
   for (const auto& sb : comp.stereoBonds) {
+    if (sb.a < 0 || sb.a >= n || sb.b < 0 || sb.b >= n) {
+      throw std::out_of_range("inchi-fixmobh: stereoBond atom index out of range");
+    }
     m.sbParity[sb.a] = 1;
     m.sbParity[sb.b] = 1;
   }
@@ -558,10 +572,12 @@ inline FixedComponent fixMobileHRestoredImpl(const ParsedComponent& comp, std::v
       removeMask(curEdges);
       for (size_t i = 0; i < dbN.size() && !cur; i += 1) {
         const int iat = dbN[i];
-        const int k1 = net.vertices[iat].edges[0];
+        const auto& vEdges = net.vertices[iat].edges;
+        if (vEdges.empty()) continue;
+        const int k1 = vEdges[0];
         int e = NO_VERTEX;
         if (net.edges[k1].flow) e = k1;
-        else if (net.edges[net.vertices[iat].edges[1]].flow) e = net.vertices[iat].edges[1];
+        else if (vEdges.size() > 1 && net.edges[vEdges[1]].flow) e = vEdges[1];
         if (e == NO_VERTEX) continue;
         const int ieMinus = pVA[iat].nCMinusGroupEdge - 1;
         BnsEdge& peMinus = net.edges[ieMinus];
@@ -738,6 +754,9 @@ inline int hasChargedNeighbor(const Atoms& at, int iat) {
 // `mask && AaTypMask[...]` (a logical, not a bitwise, and) is kept
 inline int addRemoveProtonsRestr(norm_detail::Atoms& at, int numAtoms, int& numProt, int nNumProtAddedByRestr,
                                  int bNormalizationFlags, int numTg) {
+  if (numAtoms < 0 || (size_t)numAtoms > at.size()) {
+    throw std::out_of_range("inchi-fixmobh: numAtoms out of range");
+  }
   using namespace norm_detail;
   using protons_detail::hasChargedNeighbor;
   using NN = norm_detail::N;
@@ -885,6 +904,9 @@ inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector
                                    std::vector<int>& byRevrs,
                                    std::vector<fixmobh_detail::ReInchifyCacheEntry>* cache) {
   const auto& comps = parsed.components;
+  if (restored.size() < comps.size() || byRevrs.size() < comps.size()) {
+    throw std::invalid_argument("inchi-fixmobh: restored or byRevrs shorter than parsed.components");
+  }
   int numProt = parsed.protons;
   std::vector<norm_detail::ReInchified> info;
   info.reserve(comps.size());
@@ -928,6 +950,9 @@ inline int restoreProtonsWithCache(const Parsed& parsed, std::vector<std::vector
       at.push_back(protons_detail::inpAtomOf(out[i],
                                              hasStereo && i < (int)marks.sbParity.size() ? marks.sbParity[i] : 0,
                                              hasStereo && i < (int)marks.pParity.size() ? marks.pParity[i] : 0));
+    }
+    if (byRevrs[k] == INT32_MIN) {
+      throw std::overflow_error("inchi-fixmobh: byRevrs negation overflows int32");
     }
     addRemoveProtonsRestr(at, n, box, -byRevrs[k], info[k].flags, info[k].numTGroups);
     for (int i = 0; i < n; i += 1) {
