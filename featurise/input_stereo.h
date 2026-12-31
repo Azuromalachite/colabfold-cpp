@@ -404,6 +404,8 @@ inline bool resonantTerminalOxygens(int centre, const std::vector<int>& z, const
 inline void validateStereo(const Block& block, bool annotated = true) {
   if (const auto found = block.find("chem_comp_bond"); found != block.end()) {
     const auto& bonds = found->second;
+    if (!bonds.count("atom_id_1") || !bonds.count("atom_id_2"))
+      throw std::runtime_error("CCD _chem_comp_bond missing atom_id_1 or atom_id_2");
     if (annotated) for (size_t i = 0; i < bonds.at("atom_id_1").size(); ++i)
       rejectDeclaredCcdMetalBond(upper(at(bonds, "pdbx_metal_coordination_flag", i)),
                                 upper(at(bonds, "pdbx_metal_pi_flag", i)),
@@ -413,6 +415,7 @@ inline void validateStereo(const Block& block, bool annotated = true) {
   const auto atomsIt = block.find("chem_comp_atom");
   if (atomsIt == block.end()) return;
   const auto& atoms = atomsIt->second;
+  if (!atoms.count("atom_id")) throw std::runtime_error("CCD _chem_comp_atom missing atom_id");
   const auto n = atoms.at("atom_id").size();
   std::unordered_map<std::string,int> indices;
   indices.reserve(n * 2 + 1);
@@ -448,9 +451,13 @@ inline void validateStereo(const Block& block, bool annotated = true) {
   const auto bondsIt=block.find("chem_comp_bond");
   if (bondsIt!=block.end()) {
     const auto& bonds=bondsIt->second;
+    std::set<std::pair<int,int>> seenBonds;
     for (size_t i=0;i<bonds.at("atom_id_1").size();++i) {
       const auto left=indices.find(at(bonds,"atom_id_1",i)),right=indices.find(at(bonds,"atom_id_2",i));
       if (left==indices.end() || right==indices.end()) throw std::runtime_error("CCD bond names an absent atom");
+      if (left->second == right->second) throw std::runtime_error("CCD self-bond on " + at(bonds,"atom_id_1",i));
+      if (!seenBonds.insert(std::minmax(left->second, right->second)).second)
+        throw std::runtime_error("Duplicate CCD bond between " + at(bonds,"atom_id_1",i) + " and " + at(bonds,"atom_id_2",i));
       const auto order=upper(at(bonds,"value_order",i));
       double numeric=order=="SING"?1:order=="DOUB"?2:order=="TRIP"?3:order=="QUAD"?4:order=="AROM"?1.5:0;
       if (!numeric) throw std::runtime_error("Cannot validate CCD bond order " + order);
