@@ -470,6 +470,8 @@ inline double distance2(const std::vector<Point>& c, int a, int b) {
 }
 
 inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
+  if (c.size() != p.idx.size())
+    throw std::runtime_error("Physicality coordinates do not match the expected topology");
   int badBackbone = 0, badSidechain = 0, badSulfur = 0, withinClashes = 0, valenceExceeded = 0;
   int isolatedAtoms = 0, sameChainClashes = 0, crossChainClashes = 0, nonFinite = 0;
   auto makeStats = [&]() -> Stats {
@@ -597,6 +599,7 @@ inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
   }
 
   static constexpr double kMaxD2 = 2.25 * 2.25;
+  static constexpr double kGridCell = 2.5;
   static constexpr double kCysMinD2 = 1.8 * 1.8;
   static constexpr double kInferredD2 = 1.9 * 1.9;
   const int* resOfData = p.resOf.data();
@@ -661,9 +664,9 @@ inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
     usedSlots.reserve((size_t)n);
     std::vector<uint32_t> atomSlot(n);
     for (int a = 0; a < n; ++a) {
-      const int64_t cx = (int64_t)std::floor(c[a][0] / 2.25);
-      const int64_t cy = (int64_t)std::floor(c[a][1] / 2.25);
-      const int64_t cz = (int64_t)std::floor(c[a][2] / 2.25);
+      const int64_t cx = (int64_t)std::floor(c[a][0] / kGridCell);
+      const int64_t cy = (int64_t)std::floor(c[a][1] / kGridCell);
+      const int64_t cz = (int64_t)std::floor(c[a][2] / kGridCell);
       CellI64 cell{cx, cy, cz};
       size_t s = hashI64(cx, cy, cz) & mask;
       while (table[s].count && !(table[s].key == cell)) s = (s + 1) & mask;
@@ -744,8 +747,8 @@ inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
     std::vector<Cell> atomCell(n);
     std::vector<int> nextAtom(n, -1);
     for (int a = 0; a < n; ++a) {
-      Cell cell{normZero(std::floor(c[a][0] / 2.25)), normZero(std::floor(c[a][1] / 2.25)),
-                normZero(std::floor(c[a][2] / 2.25))};
+      Cell cell{normZero(std::floor(c[a][0] / kGridCell)), normZero(std::floor(c[a][1] / kGridCell)),
+                normZero(std::floor(c[a][2] / kGridCell))};
       atomCell[a] = cell;
       size_t s = hashCell(cell) & mask;
       while (table[s].used && !(table[s].key == cell)) s = (s + 1) & mask;
