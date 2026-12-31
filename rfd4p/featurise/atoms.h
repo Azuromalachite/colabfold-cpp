@@ -232,11 +232,16 @@ inline void forEachColumnPair(AtomArray& dst, const AtomArray& src, F visit) {
 }
 
 inline AtomArray slice(const AtomArray& a, const vector<int>& indices) {
+  const size_t nOrig = a.n();
+  const size_t nOut = indices.size();
+  for (size_t i = 0; i < nOut; ++i) {
+    const int idx = indices[i];
+    if (idx < 0 || (size_t)idx >= nOrig)
+      throw std::out_of_range("slice: atom index out of range");
+  }
   AtomArray out;
   out.site.noBFactorColumn = a.site.noBFactorColumn;
   out.site.extra = a.site.extra;
-  const size_t nOrig = a.n();
-  const size_t nOut = indices.size();
   const int* idxPtr = indices.data();
   auto take = [&](auto& dst, const auto& src) {
     if (src.size() != nOrig) return;
@@ -331,7 +336,12 @@ inline AtomArray slice(const AtomArray& a, int from, int to) {
 inline AtomArray concat(const vector<AtomArray>& parts) {
   if (parts.empty()) return {};
   size_t total = 0, totalBonds = 0;
-  for (const AtomArray& p : parts) { total += p.n(); totalBonds += p.bonds.size(); }
+  for (const AtomArray& p : parts) {
+    if (p.n() > (size_t)INT32_MAX - total)
+      throw std::runtime_error("concat: total atom count exceeds INT32_MAX");
+    total += p.n();
+    totalBonds += p.bonds.size();
+  }
 
   AtomArray out;
   out.site.extra = parts[0].site.extra;
@@ -400,20 +410,59 @@ inline AtomArray concat(const vector<AtomArray>& parts) {
     }
   }
 
-  forEachColumnPair(out, parts[0], [total](auto& dst, const auto& src) {
-    if (!src.empty()) dst.reserve(total);
-  });
+  std::vector<uint8_t> colPresent;
+  colPresent.reserve(64);
+  forEachColumnPair(out, parts[0], [&](auto&, const auto&) { colPresent.push_back(0); });
   for (const AtomArray& p : parts) {
-    forEachColumnPair(out, p, [](auto& dst, const auto& src) {
-      if (!src.empty()) dst.insert(dst.end(), src.begin(), src.end());
+    size_t colIdx = 0;
+    const size_t pn = p.n();
+    forEachColumnPair(out, p, [&](auto&, const auto& src) {
+      if (!src.empty()) {
+        if (src.size() != pn)
+          throw std::runtime_error("concat: per-atom column size mismatch");
+        colPresent[colIdx] = 1;
+      }
+      ++colIdx;
+    });
+  }
+  {
+    size_t colIdx = 0;
+    forEachColumnPair(out, parts[0], [&](auto& dst, const auto&) {
+      if (colPresent[colIdx]) dst.reserve(total);
+      ++colIdx;
+    });
+  }
+  for (const AtomArray& p : parts) {
+    size_t colIdx = 0;
+    const size_t pn = p.n();
+    forEachColumnPair(out, p, [&](auto& dst, const auto& src) {
+      if (colPresent[colIdx]) {
+        if (!src.empty()) {
+          dst.insert(dst.end(), src.begin(), src.end());
+        } else if (pn > 0) {
+          using Elem = std::decay_t<decltype(dst[0])>;
+          if constexpr (std::is_same_v<Elem, int>) {
+            const int fillVal = (&dst == &out.insertionSourceIdx) ? -1 : 0;
+            dst.insert(dst.end(), pn, fillVal);
+          } else {
+            dst.insert(dst.end(), pn, Elem{});
+          }
+        }
+      }
+      ++colIdx;
     });
   }
 
   out.bonds.reserve(totalBonds);
   int offset = 0;
   for (const AtomArray& p : parts) {
-    for (const cif::Bond& b : p.bonds) out.bonds.push_back({b.u + offset, b.v + offset, b.type});
-    offset += (int)p.n();
+    const size_t pn = p.n();
+    for (const cif::Bond& b : p.bonds) {
+      if (b.u < 0 || (size_t)b.u >= pn || b.v < 0 || (size_t)b.v >= pn)
+        throw std::out_of_range("concat: bond endpoint out of range");
+      out.bonds.push_back({b.u + offset, b.v + offset, b.type});
+    }
+    offset += (int)pn;
   }
   return out;
 }
