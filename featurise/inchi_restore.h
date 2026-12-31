@@ -118,6 +118,21 @@ inline std::vector<std::string> split(const std::string& s, char sep) {   // Str
 
 struct Formula { std::vector<std::string> atoms; int hydrogens = 0; };
 
+inline constexpr int MAX_INCHI_ATOMS = 65536;
+inline constexpr int MAX_INCHI_COMPONENTS = 65536;
+
+inline int checkedAddInt(int a, int b) {
+  const int64_t s = (int64_t)a + (int64_t)b;
+  if (s < INT32_MIN || s > INT32_MAX) throw std::runtime_error("inchi-restore: integer overflow");
+  return (int)s;
+}
+
+inline int checkedSubInt(int a, int b) {
+  const int64_t d = (int64_t)a - (int64_t)b;
+  if (d < INT32_MIN || d > INT32_MAX) throw std::runtime_error("inchi-restore: integer overflow");
+  return (int)d;
+}
+
 // One component's formula: element symbols in written (Hill) order, H counted apart (/([A-Z][a-z]?)(\d*)/g).
 inline Formula parseFormula(const std::string& text) {
   Formula f;
@@ -134,25 +149,38 @@ inline Formula parseFormula(const std::string& text) {
     const std::string count = text.substr(i, j - i);
     i = j;
     const int n = count.empty() ? 1 : jsNumber(count);
-    if (symbol == "H") f.hydrogens += n;
-    else
+    if (n < 0) throw std::runtime_error("inchi-parse: negative atom count");
+    if (symbol == "H") {
+      if ((int64_t)f.hydrogens + (int64_t)n > INT32_MAX)
+        throw std::runtime_error("inchi-parse: hydrogen count overflow");
+      f.hydrogens += n;
+    } else {
+      if ((int64_t)f.atoms.size() + (int64_t)n > MAX_INCHI_ATOMS)
+        throw std::runtime_error("inchi-parse: atom count exceeds limit");
       for (int k = 0; k < n; k += 1) f.atoms.push_back(symbol);
+    }
   }
   return f;
 }
 
 // "2*a;b" style component lists, expanded to `count` entries (absent layer: `count` empty strings).
 inline std::vector<std::string> expandComponents(const std::optional<std::string>& text, int count) {
+  if (count < 0 || count > MAX_INCHI_COMPONENTS)
+    throw std::runtime_error("inchi-parse: component count out of range");
   std::vector<std::string> out;
-  if (!text) return std::vector<std::string>(count, "");
+  if (!text) return std::vector<std::string>((size_t)count, "");
   for (const auto& part : split(*text, ';')) {
     // /^(\d+)\*(.*)$/
     size_t j = 0;
     while (j < part.size() && isDigit(part[j])) j += 1;
     if (j > 0 && j < part.size() && part[j] == '*') {
       const int times = jsNumber(part.substr(0, j));
+      if (times < 0 || (int64_t)out.size() + (int64_t)times > MAX_INCHI_COMPONENTS)
+        throw std::runtime_error("inchi-parse: component multiplier exceeds limit");
       for (int k = 0; k < times; k += 1) out.push_back(part.substr(j + 1));
     } else {
+      if ((int64_t)out.size() + 1 > MAX_INCHI_COMPONENTS)
+        throw std::runtime_error("inchi-parse: component count exceeds limit");
       out.push_back(part);
     }
   }
@@ -346,6 +374,8 @@ inline Parsed parseInchi(const std::string& inchi) {
       while (j < part.size() && isDigit(part[j])) j += 1;
       const bool multiplied = j > 0 && j < part.size() && part[j] >= 'A' && part[j] <= 'Z';
       const int times = multiplied ? jsNumber(part.substr(0, j)) : 1;
+      if (times < 0 || (int64_t)comps.size() + (int64_t)times > MAX_INCHI_COMPONENTS)
+        throw std::runtime_error("inchi-parse: component count exceeds limit");
       const Formula f = parseFormula(multiplied ? part.substr(j) : part);
       for (int k = 0; k < times; k += 1) {
         ParsedComponent c;
@@ -1444,8 +1474,9 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
   int tgroupCharge = 0;
   for (size_t i = 0; i < groups.size(); ++i) {
     const auto& g = groups[i];
-    const int r = registerG(VT_TGROUP, (int)i + 1, g.hydrogens + g.minus, 0, 0, 0, (int)g.endpoints.size());
-    tgroupCharge -= g.minus;
+    const int stCap = parse_detail::checkedAddInt(g.hydrogens, g.minus);
+    const int r = registerG(VT_TGROUP, (int)i + 1, stCap, 0, 0, 0, (int)g.endpoints.size());
+    tgroupCharge = parse_detail::checkedSubInt(tgroupCharge, g.minus);
     if (r > 0) { pTCG[r - 1].tgNumH = g.hydrogens; pTCG[r - 1].tgNumMinus = g.minus; }
   }
   for (int i = 0; i < n; i += 1) {
@@ -1689,7 +1720,8 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
     superConnect(TCG::Plus, {TCG::Plus0, TCG::Plus_C0, TCG::Plus_M0});
     superConnect(TCG::Minus, {TCG::Minus0, TCG::Minus_C0, TCG::Minus_M0});
     const int ret3 = superConnect(-1, {TCG::Plus, TCG::Minus});
-    const int cgCharge = totalCharge - (-tgroupCharge == 0 ? 0 : tgroupCharge) - chargeOnAtoms;
+    const int cgCharge = parse_detail::checkedSubInt(
+        parse_detail::checkedSubInt(totalCharge, tgroupCharge), chargeOnAtoms);
     if (ret3 > 0) {
       const int nPM = (int)net.vertices.size() - 1;
       BnsVertex& vPM = net.vertices[nPM];
@@ -1704,12 +1736,13 @@ inline Built buildRestoreNetwork(std::vector<RestoreAtom>& at, const std::vector
       const int e = ePlus >= 0 ? ePlus : eMinus;
       const int vv = e >= 0 ? (net.edges[e].n12 ^ nPM) : -1;
       if (vv >= 0 && e >= 0) {
-        if (cgCharge > 0) { vPM.cap += cgCharge; vPM.cap0 = vPM.cap; }
+        if (cgCharge > 0) { vPM.cap = parse_detail::checkedAddInt(vPM.cap, cgCharge); vPM.cap0 = vPM.cap; }
         if (cgCharge < 0) {
-          net.vertices[vv].cap -= cgCharge;
+          net.vertices[vv].cap = parse_detail::checkedSubInt(net.vertices[vv].cap, cgCharge);
           net.vertices[vv].cap0 = net.vertices[vv].cap;
           BnsEdge& ed = net.edges[e];
-          if (ed.cap - ed.flow + cgCharge < 0) ed.cap = ed.flow - cgCharge;
+          const int64_t avail = (int64_t)ed.cap - (int64_t)ed.flow + (int64_t)cgCharge;
+          if (avail < 0) ed.cap = parse_detail::checkedSubInt(ed.flow, cgCharge);
         }
         addedCharge = cgCharge;
       }
