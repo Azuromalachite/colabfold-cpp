@@ -501,11 +501,16 @@ inline Values clashMetrics(const Array& a, double threshold = 1.5) {
   const int n = a.n;
   const char* names[] = {"intra_residue_polymer", "intra_residue_ligand", "inter_residue_polymer_polymer",
                          "inter_residue_polymer_ligand", "inter_residue_ligand_ligand"};
-  if (n == 0 || !(threshold > 0.0)) {
-    const double frac = n == 0 ? (double)NAN : 0.0;
+  if (n <= 0 || !(threshold > 0.0)) {
+    const double frac = n <= 0 ? (double)NAN : 0.0;
     Values out = {{"frac_atoms_clashing_1p5A", frac}};
     for (int c = 0; c < 5; ++c) out.push_back({std::string("frac_atoms_clashing_") + names[c] + "_1p5A", frac});
     return out;
+  }
+  const size_t un = (size_t)n;
+  if (a.coord.size() / 3 < un || a.chainIid.size() < un || a.crd.size() < un ||
+      a.isPolymer.size() < un || a.resId.size() < un) {
+    throw std::out_of_range("rfd4p::metrics::clashMetrics: array column shorter than a.n");
   }
 
   // Flat open-addressed hash set of directed bond keys (first, second), matching std::set(a.bonds).
@@ -734,7 +739,18 @@ inline Values clashMetrics(const Array& a, double threshold = 1.5) {
 }
 
 inline Values bondLengthMetrics(const Array& a) {
+  if (a.n < 0)
+    throw std::out_of_range("rfd4p::metrics::bondLengthMetrics: negative atom count");
   if (a.bonds.empty()) return {};
+  const size_t n = (size_t)a.n;
+  if (a.element.size() < n || a.chainIid.size() < n || a.resId.size() < n ||
+      a.isPolymer.size() < n || a.coord.size() / 3 < n) {
+    throw std::out_of_range("rfd4p::metrics::bondLengthMetrics: array column shorter than a.n");
+  }
+  for (const auto& [i, j] : a.bonds) {
+    if (i < 0 || i >= a.n || j < 0 || j >= a.n)
+      throw std::out_of_range("rfd4p::metrics::bondLengthMetrics: bond atom index out of range");
+  }
   auto chno = [](const std::string& e) { return e == "C" || e == "H" || e == "N" || e == "O"; };
   auto chnops = [&](const std::string& e) { return chno(e) || e == "P" || e == "S"; };
   std::vector<bool> longBond;
@@ -1038,6 +1054,7 @@ struct Secondary {
   std::vector<bool> valid;
 };
 inline Secondary secondaryStructure(const Array& a) {
+  if (a.n <= 0) return {};
   const std::vector<int> st = residueStarts(a);
   std::vector<int> sse(st.size(), SSE_NONE);
   std::vector<bool> valid(st.size(), false);
