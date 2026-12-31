@@ -1743,7 +1743,16 @@ inline Applied applyContig(const atoms::AtomArray& in, const string& contigStr) 
     savedLastResName.swap(assembled.site.resName[(size_t)lastExpFinalPos]);
     assembled.site.resName[(size_t)lastExpFinalPos] = lastExpDefaultResName;
 
-    if (atomsAfterLastExp == totalN) {
+    const bool fullIdsPresent =
+        assembled.ids.pnUnitId.size() == totalN &&
+        assembled.ids.chainIid.size() == totalN &&
+        assembled.ids.pnUnitIid.size() == totalN &&
+        assembled.ids.moleculeId.size() == totalN &&
+        assembled.ids.chainEntity.size() == totalN &&
+        assembled.ids.pnUnitEntity.size() == totalN &&
+        assembled.ids.moleculeEntity.size() == totalN &&
+        assembled.ids.moleculeIid.size() == totalN;
+    if (atomsAfterLastExp == totalN || !fullIdsPresent) {
       assembled.ids = cif::computeIds(assembled.site, assembled.bonds);
     } else {
       const size_t m = atomsAfterLastExp;
