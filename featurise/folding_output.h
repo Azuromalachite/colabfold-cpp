@@ -1358,10 +1358,11 @@ LF_PART_FN(4) void publishCif(Block& predicted, const Json& job, const std::map<
 #endif
 
 inline Json mean(const std::vector<const Json*>& vals, double scale = 1) {
-  if (vals.empty()) return {};
+  if (vals.empty() || !std::isfinite(scale) || scale == 0) return {};
   double sum = 0;
-  for (const auto* v : vals) { if (!v->isNumber() || !std::isfinite(v->n)) return {}; sum += v->n; }
-  return number(std::round(sum / vals.size() / scale * 10000) / 10000);
+  for (const auto* v : vals) { if (!v || !v->isNumber() || !std::isfinite(v->n)) return {}; sum += v->n; }
+  const double rounded = std::round(sum / vals.size() / scale * 10000) / 10000;
+  return std::isfinite(rounded) ? number(rounded) : Json{};
 }
 inline void aggregate(Json& summary, const Json& full, bool hasConfidence, bool allowParallel = true) {
   std::vector<std::string> chains;
@@ -1390,8 +1391,9 @@ inline void aggregate(Json& summary, const Json& full, bool hasConfidence, bool 
     if (!pae->a[i].isArray() || pae->a[i].a.size() != nTok)
       throw std::runtime_error("PAE must be a square token array");
   auto finishMean = [](double sum, size_t cnt, bool ok, double scale = 1) -> Json {
-    if (!ok || cnt == 0) return {};
-    return number(std::round(sum / (double)cnt / scale * 10000) / 10000);
+    if (!ok || cnt == 0 || !std::isfinite(scale) || scale == 0) return {};
+    const double rounded = std::round(sum / (double)cnt / scale * 10000) / 10000;
+    return std::isfinite(rounded) ? number(rounded) : Json{};
   };
   {
     double sum = 0; bool ok = true;
@@ -1527,11 +1529,16 @@ inline bool optionalTerminalOxt(const Block& source, size_t row, const Json& job
       }
     const auto selected = std::find(atoms.selected.begin(), atoms.selected.end(), row);
     if (selected == atoms.selected.end()) return false;
-    const int index = (int)(selected - atoms.selected.begin());
+    const size_t uindex = (size_t)(selected - atoms.selected.begin());
+    if (uindex > (size_t)INT32_MAX || uindex >= atoms.atomName.size() ||
+        uindex >= atoms.chainId.size() || uindex >= atoms.resId.size()) return false;
+    const int index = (int)uindex;
     int neighbors = 0;
     for (const auto& bond : bonds) {
       if (bond.u != index && bond.v != index) continue;
       const int other = bond.u == index ? bond.v : bond.u;
+      if (other < 0 || (size_t)other >= atoms.atomName.size() ||
+          (size_t)other >= atoms.chainId.size() || (size_t)other >= atoms.resId.size()) return false;
       if (bond.type != rfd4p::tables::BT_SINGLE || atoms.atomName[other] != "C" ||
           atoms.chainId[other] != atoms.chainId[index] || atoms.resId[other] != atoms.resId[index]) return false;
       ++neighbors;
@@ -1545,6 +1552,7 @@ inline void restoreAnnotations(Block& predicted, const Block& source, const Json
   const auto origIt = source.find("atom_site");
   if (origIt == source.end()) return;
   const auto& original = origIt->second;
+  if (original.empty()) return;
   bool annotated = false;
   for (const auto& [name, vals] : original) { (void)vals; annotated |= designAnnotation(name); }
   for (const auto& [name, category] : source) { (void)category; annotated |= designAnnotation(name); }
@@ -2485,8 +2493,9 @@ inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfide
   if (paeEntry->mat.cols != nTok)
     throw std::runtime_error("PAE must be a square token array");
   auto finishMean = [](double sum, size_t cnt, bool ok, double scale = 1) -> Json {
-    if (!ok || cnt == 0) return {};
-    return number(std::round(sum / (double)cnt / scale * 10000) / 10000);
+    if (!ok || cnt == 0 || !std::isfinite(scale) || scale == 0) return {};
+    const double rounded = std::round(sum / (double)cnt / scale * 10000) / 10000;
+    return std::isfinite(rounded) ? number(rounded) : Json{};
   };
   {
     double sum = 0; bool ok = true;
