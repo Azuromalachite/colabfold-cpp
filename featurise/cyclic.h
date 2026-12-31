@@ -10,7 +10,6 @@
 #include "chai_cyclic.h"
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -46,7 +45,7 @@ struct RingChainState {
 inline std::vector<int> cyclicPeriods(const std::vector<int>& chainOfToken, const std::vector<int>& residueIndex,
                                       const std::vector<char>& cyclic) {
   const size_t nChains = cyclic.size();
-  if (nChains == 0 || std::memchr(cyclic.data(), 1, nChains) == nullptr) return {};
+  if (std::none_of(cyclic.begin(), cyclic.end(), [](char v) { return v != 0; })) return {};
 
   const size_t nTok = chainOfToken.size();
   const int* const cot = chainOfToken.data();
