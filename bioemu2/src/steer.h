@@ -31,6 +31,54 @@
 #include <vector>
 
 #include "../../featurise/jsmath.h"
+#include "../../featurise/simd_detect.h"
+#if !LF_SIMD_X86_AVX2_CAPABLE || defined(__CUDACC__)
+#  undef BE2STEER_X86_AVX2
+#  define BE2STEER_X86_AVX2 0
+#elif !defined(BE2STEER_X86_AVX2)
+#  define BE2STEER_X86_AVX2 1
+#endif
+#if BE2STEER_X86_AVX2
+#  include <immintrin.h>
+#endif
+#if !LF_SIMD_X86_AVX512_CAPABLE || !BE2STEER_X86_AVX2
+#  undef BE2STEER_X86_AVX512F
+#  define BE2STEER_X86_AVX512F 0
+#elif !defined(BE2STEER_X86_AVX512F)
+#  define BE2STEER_X86_AVX512F 1
+#endif
+#if defined(__GNUC__) && !defined(__clang__)
+#  define BE2STEER_NO_FMA_ATTR __attribute__((optimize("fp-contract=off")))
+#  if defined(__AVX2__)
+#    define BE2STEER_AVX2_FN inline __attribute__((optimize("fp-contract=off")))
+#  else
+#    define BE2STEER_AVX2_FN inline __attribute__((target("avx2"), optimize("fp-contract=off"), noinline))
+#  endif
+#  if defined(__AVX512F__)
+#    define BE2STEER_AVX512F_FN inline __attribute__((optimize("fp-contract=off")))
+#  else
+#    define BE2STEER_AVX512F_FN inline __attribute__((target("avx512f"), optimize("fp-contract=off"), noinline))
+#  endif
+#  define BE2STEER_FP_CONTRACT_OFF_BLOCK
+#elif defined(__clang__)
+#  define BE2STEER_NO_FMA_ATTR
+#  if defined(__AVX2__)
+#    define BE2STEER_AVX2_FN inline
+#  else
+#    define BE2STEER_AVX2_FN inline __attribute__((target("avx2"), noinline))
+#  endif
+#  if defined(__AVX512F__)
+#    define BE2STEER_AVX512F_FN inline
+#  else
+#    define BE2STEER_AVX512F_FN inline __attribute__((target("avx512f"), noinline))
+#  endif
+#  define BE2STEER_FP_CONTRACT_OFF_BLOCK _Pragma("clang fp contract(off)")
+#else
+#  define BE2STEER_NO_FMA_ATTR
+#  define BE2STEER_AVX2_FN inline
+#  define BE2STEER_AVX512F_FN inline
+#  define BE2STEER_FP_CONTRACT_OFF_BLOCK
+#endif
 
 namespace be2steer {
 
@@ -610,9 +658,42 @@ inline double evalAngleFast(const double* c, int i, int j, int centre, double lo
 }
 
 // ---- Unconditional O(N) Cell-Packed Half-Shell Spatial Hash & Verlet List -------------------------------------------
+inline int simdLevel() noexcept {
+#if BE2STEER_X86_AVX512F && defined(__AVX512F__)
+  return 2;
+#elif BE2STEER_X86_AVX2
+  static const int level =
+#if BE2STEER_X86_AVX512F
+      lf::detail::hasAvx512F() ? 2 :
+#endif
+#if defined(__AVX2__)
+      1;
+#else
+      (lf::detail::hasAvx2() ? 1 : 0);
+#endif
+  return level;
+#else
+  return 0;
+#endif
+}
+
 struct VdwPair {
   int a3, b3;
   double minD, minD2;
+};
+
+struct VdwPairList {
+  // Level zero uses the original contiguous list, including in CUDA builds.
+  // Leave the other representation empty. Keep the layout uniform across TUs.
+  std::vector<VdwPair> scalar;
+  std::vector<int> a3, b3, rowA3, rowStart;
+  std::vector<double> minD, minD2;
+  void clear() {
+    scalar.clear();
+    a3.clear(); b3.clear(); rowA3.clear(); rowStart.clear(); minD.clear(); minD2.clear();
+  }
+  size_t size() const noexcept { return scalar.size() + b3.size(); }
+  bool empty() const noexcept { return scalar.empty() && b3.empty(); }
 };
 
 struct RawPair {
@@ -631,6 +712,1116 @@ inline uint64_t hashCellKey(int64_t x, int64_t y, int64_t z) {
   h ^= h >> 33;
   return h;
 }
+
+#if BE2STEER_X86_AVX2
+// Non-FMA 4-wide AVX2 half-shell uniform-scale distance screen for buildAndQueryChannels.
+// Preserves exact IEEE-754 non-FMA ((dx*dx) + (dy*dy)) + (dz*dz) < (rsi + RS[j])^2 and ascending-lane hit order.
+BE2STEER_AVX2_FN void queryHalfShellUniformAvx2(
+    bool useDense, int numCells, int sx, int sy,
+    const int* denseGrid, const int* cellGridIdx,
+    const uint64_t* htKey, const int* htCid, size_t htSize, const CellKey* cellKeys,
+    const int* cellStart, const int* cellChain,
+    const double* X, const double* Y, const double* Z, const double* RS,
+    const int* CH, const int* AT, const uint8_t* FL,
+    bool wantInter, bool wantIntra,
+    std::vector<RawPair>& rawInter, std::vector<RawPair>& rawIntra) {
+  BE2STEER_FP_CONTRACT_OFF_BLOCK
+  static constexpr int HALF_OFF[13][3] = {
+      {0, 0, 1}, {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
+      {1, -1, -1}, {1, -1, 0}, {1, -1, 1}, {1, 0, -1}, {1, 0, 0}, {1, 0, 1}, {1, 1, -1}, {1, 1, 0}, {1, 1, 1}
+  };
+  const bool both = wantInter && wantIntra;
+  int off13[13] = {};
+  if (useDense) {
+    for (int d = 0; d < 13; ++d) off13[d] = HALF_OFF[d][0] * sx + HALF_OFF[d][1] * sy + HALF_OFF[d][2];
+  }
+  const uint64_t htMask = useDense ? 0ull : (uint64_t)(htSize - 1);
+
+  for (int cid = 0; cid < numCells; ++cid) {
+    // 1) Self cell scan
+    {
+      const int b0 = cellStart[cid], e0 = cellStart[cid + 1];
+      if (e0 - b0 >= 2 && (wantIntra || cellChain[cid] < 0)) {
+        const bool sameCell = (cellChain[cid] >= 0);
+        for (int i = b0; i < e0; ++i) {
+          const uint8_t fi = both ? FL[i] : 0u;
+          if (both && sameCell && (fi & 2u) == 0) continue;
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int chi = CH[i], ai = AT[i];
+          const __m256d vxi = _mm256_set1_pd(xi), vyi = _mm256_set1_pd(yi);
+          const __m256d vzi = _mm256_set1_pd(zi), vrsi = _mm256_set1_pd(rsi);
+          int j = i + 1;
+          for (; j + 4 <= e0; j += 4) {
+            const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(vrsi, _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ));
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (sameCell) {
+                if (!both || (FL[jj] & 2u)) rawIntra.push_back({ai, AT[jj]});
+              } else if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back({ai, AT[jj]});
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back({ai, AT[jj]});
+              }
+            }
+          }
+          const int rem = e0 - j;
+          if (rem >= 2) {
+            const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(vrsi, _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ))
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (sameCell) {
+                if (!both || (FL[jj] & 2u)) rawIntra.push_back({ai, AT[jj]});
+              } else if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back({ai, AT[jj]});
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back({ai, AT[jj]});
+              }
+            }
+          } else if (rem == 1) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if ((dx * dx + dy * dy) + dz * dz < cut * cut) {
+              if (sameCell) {
+                if (!both || (FL[j] & 2u)) rawIntra.push_back({ai, AT[j]});
+              } else if (chi == CH[j]) {
+                if (wantIntra && (!both || (fi & FL[j] & 2u))) rawIntra.push_back({ai, AT[j]});
+              } else {
+                if (wantInter && (!both || (fi & FL[j] & 1u))) rawInter.push_back({ai, AT[j]});
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2) Half-shell neighbor cell scans
+    const int b1 = cellStart[cid], e1 = cellStart[cid + 1];
+    const int ch1 = cellChain[cid];
+    for (int d = 0; d < 13; ++d) {
+      int nb = -1;
+      if (useDense) {
+        nb = denseGrid[cellGridIdx[cid] + off13[d]];
+      } else {
+        const CellKey& k = cellKeys[cid];
+        const int64_t nx = k.x + HALF_OFF[d][0], ny = k.y + HALF_OFF[d][1], nz = k.z + HALF_OFF[d][2];
+        if (nx < 0 || ny < 0 || nz < 0) continue;
+        const uint64_t want = (((uint64_t)nx << 42) | ((uint64_t)ny << 21) | (uint64_t)nz) + 1ull;
+        uint64_t slot = hashCellKey(nx, ny, nz) & htMask;
+        for (;;) {
+          const uint64_t cur = htKey[slot];
+          if (cur == 0ull) break;
+          if (cur == want) { nb = htCid[slot]; break; }
+          slot = (slot + 1) & htMask;
+        }
+      }
+      if (nb < 0) continue;
+
+      const int ch2 = cellChain[nb];
+      const bool allSame = (ch1 >= 0 && ch1 == ch2);
+      const bool allDiff = (ch1 >= 0 && ch2 >= 0 && ch1 != ch2);
+      if (!wantIntra && allSame) continue;
+      if (!wantInter && allDiff) continue;
+      const int b2 = cellStart[nb], e2 = cellStart[nb + 1];
+
+      if (allSame) {
+        for (int i = b1; i < e1; ++i) {
+          if (both && (FL[i] & 2u) == 0) continue;
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int ai = AT[i];
+          const __m256d vxi = _mm256_set1_pd(xi), vyi = _mm256_set1_pd(yi);
+          const __m256d vzi = _mm256_set1_pd(zi), vrsi = _mm256_set1_pd(rsi);
+          int j = b2;
+          for (; j + 4 <= e2; j += 4) {
+            const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(vrsi, _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ));
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 2u)) {
+                const int aj = AT[jj];
+                rawIntra.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          }
+          const int rem = e2 - j;
+          if (rem >= 2) {
+            const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(vrsi, _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ))
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 2u)) {
+                const int aj = AT[jj];
+                rawIntra.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          } else if (rem == 1) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if ((dx * dx + dy * dy) + dz * dz < cut * cut && (!both || (FL[j] & 2u))) {
+              const int aj = AT[j];
+              rawIntra.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+            }
+          }
+        }
+      } else if (allDiff) {
+        for (int i = b1; i < e1; ++i) {
+          if (both && (FL[i] & 1u) == 0) continue;
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int ai = AT[i];
+          const __m256d vxi = _mm256_set1_pd(xi), vyi = _mm256_set1_pd(yi);
+          const __m256d vzi = _mm256_set1_pd(zi), vrsi = _mm256_set1_pd(rsi);
+          int j = b2;
+          for (; j + 4 <= e2; j += 4) {
+            const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(vrsi, _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ));
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 1u)) {
+                const int aj = AT[jj];
+                rawInter.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          }
+          const int rem = e2 - j;
+          if (rem >= 2) {
+            const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(vrsi, _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ))
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 1u)) {
+                const int aj = AT[jj];
+                rawInter.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          } else if (rem == 1) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if ((dx * dx + dy * dy) + dz * dz < cut * cut && (!both || (FL[j] & 1u))) {
+              const int aj = AT[j];
+              rawInter.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+            }
+          }
+        }
+      } else {
+        for (int i = b1; i < e1; ++i) {
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int chi = CH[i], ai = AT[i];
+          const uint8_t fi = both ? FL[i] : 0u;
+          const __m256d vxi = _mm256_set1_pd(xi), vyi = _mm256_set1_pd(yi);
+          const __m256d vzi = _mm256_set1_pd(zi), vrsi = _mm256_set1_pd(rsi);
+          int j = b2;
+          for (; j + 4 <= e2; j += 4) {
+            const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(vrsi, _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ));
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              const int aj = AT[jj];
+              const RawPair rp = ai < aj ? RawPair{ai, aj} : RawPair{aj, ai};
+              if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back(rp);
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back(rp);
+              }
+            }
+          }
+          const int rem = e2 - j;
+          if (rem >= 2) {
+            const __m256d dx = _mm256_sub_pd(vxi, _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(vyi, _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(vzi, _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(vrsi, _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ))
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              const int aj = AT[jj];
+              const RawPair rp = ai < aj ? RawPair{ai, aj} : RawPair{aj, ai};
+              if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back(rp);
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back(rp);
+              }
+            }
+          } else if (rem == 1) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if ((dx * dx + dy * dy) + dz * dz < cut * cut) {
+              const int aj = AT[j];
+              const RawPair rp = ai < aj ? RawPair{ai, aj} : RawPair{aj, ai};
+              if (chi == CH[j]) {
+                if (wantIntra && (!both || (fi & FL[j] & 2u))) rawIntra.push_back(rp);
+              } else {
+                if (wantInter && (!both || (fi & FL[j] & 1u))) rawInter.push_back(rp);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Non-FMA 4-wide AVX2 Verlet VDW pair-list evaluation (SIMD sqrt/div on hits, ascending-lane scalar accumulation).
+BE2STEER_AVX2_FN double evalVdwPairListAvx2(const double* c, const VdwPairList& pairs, double* grad, double weight) {
+  BE2STEER_FP_CONTRACT_OFF_BLOCK
+  double total = 0.0;
+  const bool doGrad = (grad != nullptr && weight != 0.0);
+  const size_t nPairs = pairs.b3.size();
+  const int* b3 = pairs.b3.data();
+  const double* mD = pairs.minD.data();
+  const double* mD2 = pairs.minD2.data();
+  const __m256d vEps = _mm256_set1_pd(1e-12);
+  const __m256d vZero = _mm256_setzero_pd();
+  if (!pairs.rowA3.empty() && nPairs >= pairs.rowA3.size() * 6) {
+    const size_t nRows = pairs.rowA3.size();
+    const int* rA3 = pairs.rowA3.data();
+    const int* rSt = pairs.rowStart.data();
+    for (size_t r = 0; r < nRows; ++r) {
+      const int ia = rA3[r];
+      const int beg = rSt[r], end = rSt[r + 1];
+      const double ax = c[ia], ay = c[ia + 1], az = c[ia + 2];
+      const __m128d axy = _mm_loadu_pd(c + ia);
+      const __m256d vaz = _mm256_set1_pd(az);
+      double gax = 0.0, gay = 0.0, gaz = 0.0;
+      bool touchedA = false;
+      int k = beg;
+      for (; k + 4 <= end; k += 4) {
+        const int b0 = b3[k], b1 = b3[k + 1], b2 = b3[k + 2], b3i = b3[k + 3];
+        const __m128d r0 = _mm_sub_pd(axy, _mm_loadu_pd(c + b0));
+        const __m128d r1 = _mm_sub_pd(axy, _mm_loadu_pd(c + b1));
+        const __m128d r2 = _mm_sub_pd(axy, _mm_loadu_pd(c + b2));
+        const __m128d r3 = _mm_sub_pd(axy, _mm_loadu_pd(c + b3i));
+        const __m256d p02 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r0), r2, 1);
+        const __m256d p13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r1), r3, 1);
+        const __m256d rx = _mm256_unpacklo_pd(p02, p13);
+        const __m256d ry = _mm256_unpackhi_pd(p02, p13);
+        const __m256d rz = _mm256_sub_pd(vaz, _mm256_set_pd(c[b3i + 2], c[b2 + 2], c[b1 + 2], c[b0 + 2]));
+        const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rx, rx), _mm256_mul_pd(ry, ry)),
+                                         _mm256_mul_pd(rz, rz));
+        unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_loadu_pd(mD2 + k), _CMP_NGE_UQ));
+        if (__builtin_expect(mask != 0, 0)) {
+          const __m256d vd = _mm256_sqrt_pd(_mm256_add_pd(d2, vEps));
+          const __m256d ve = _mm256_sub_pd(_mm256_loadu_pd(mD + k), vd);
+          unsigned hit = mask & (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(ve, vZero, _CMP_NLE_UQ));
+          if (hit) {
+            alignas(32) double eb[4];
+            _mm256_store_pd(eb, ve);
+            if (doGrad) {
+              if (!touchedA) { gax = grad[ia]; gay = grad[ia + 1]; gaz = grad[ia + 2]; touchedA = true; }
+              alignas(32) double rxb[4], ryb[4], rzb[4], db[4];
+              _mm256_store_pd(rxb, rx); _mm256_store_pd(ryb, ry); _mm256_store_pd(rzb, rz);
+              _mm256_store_pd(db, vd);
+              while (hit) {
+                const int lane = __builtin_ctz(hit);
+                hit &= hit - 1;
+                total += eb[lane];
+                const int ib = b3[k + lane];
+                const double d = db[lane];
+                const double fNeg = -weight / d, fPos = weight / d;
+                gax += rxb[lane] * fNeg; gay += ryb[lane] * fNeg; gaz += rzb[lane] * fNeg;
+                grad[ib] += rxb[lane] * fPos; grad[ib + 1] += ryb[lane] * fPos; grad[ib + 2] += rzb[lane] * fPos;
+              }
+            } else {
+              while (hit) {
+                const int lane = __builtin_ctz(hit);
+                hit &= hit - 1;
+                total += eb[lane];
+              }
+            }
+          }
+        }
+      }
+      for (; k < end; ++k) {
+        const int ib = b3[k];
+        const double rx = ax - c[ib], ry = ay - c[ib + 1], rz = az - c[ib + 2];
+        const double d2 = (rx * rx + ry * ry) + rz * rz;
+        if (d2 >= mD2[k]) continue;
+        const double d = std::sqrt(d2 + 1e-12);
+        const double e = mD[k] - d;
+        if (e <= 0.0) continue;
+        total += e;
+        if (doGrad) {
+          if (!touchedA) { gax = grad[ia]; gay = grad[ia + 1]; gaz = grad[ia + 2]; touchedA = true; }
+          const double fNeg = -weight / d, fPos = weight / d;
+          gax += rx * fNeg; gay += ry * fNeg; gaz += rz * fNeg;
+          grad[ib] += rx * fPos; grad[ib + 1] += ry * fPos; grad[ib + 2] += rz * fPos;
+        }
+      }
+      if (touchedA) { grad[ia] = gax; grad[ia + 1] = gay; grad[ia + 2] = gaz; }
+    }
+    return total;
+  }
+
+  const int* a3 = pairs.a3.data();
+  size_t k = 0;
+  for (; k + 4 <= nPairs; k += 4) {
+    const int a0 = a3[k], b0 = b3[k], a1 = a3[k + 1], b1 = b3[k + 1];
+    const int a2 = a3[k + 2], b2 = b3[k + 2], a3i = a3[k + 3], b3i = b3[k + 3];
+    const __m128d r0 = _mm_sub_pd(_mm_loadu_pd(c + a0), _mm_loadu_pd(c + b0));
+    const __m128d r1 = _mm_sub_pd(_mm_loadu_pd(c + a1), _mm_loadu_pd(c + b1));
+    const __m128d r2 = _mm_sub_pd(_mm_loadu_pd(c + a2), _mm_loadu_pd(c + b2));
+    const __m128d r3 = _mm_sub_pd(_mm_loadu_pd(c + a3i), _mm_loadu_pd(c + b3i));
+    const __m256d p02 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r0), r2, 1);
+    const __m256d p13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r1), r3, 1);
+    const __m256d rx = _mm256_unpacklo_pd(p02, p13);
+    const __m256d ry = _mm256_unpackhi_pd(p02, p13);
+    const __m256d rz = _mm256_set_pd(c[a3i + 2] - c[b3i + 2], c[a2 + 2] - c[b2 + 2],
+                                     c[a1 + 2] - c[b1 + 2], c[a0 + 2] - c[b0 + 2]);
+    const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rx, rx), _mm256_mul_pd(ry, ry)),
+                                     _mm256_mul_pd(rz, rz));
+    unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_loadu_pd(mD2 + k), _CMP_NGE_UQ));
+    if (__builtin_expect(mask != 0, 0)) {
+      const __m256d vd = _mm256_sqrt_pd(_mm256_add_pd(d2, vEps));
+      const __m256d ve = _mm256_sub_pd(_mm256_loadu_pd(mD + k), vd);
+      unsigned hit = mask & (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(ve, vZero, _CMP_NLE_UQ));
+      if (hit) {
+        alignas(32) double eb[4];
+        _mm256_store_pd(eb, ve);
+        if (doGrad) {
+          alignas(32) double rxb[4], ryb[4], rzb[4], db[4];
+          _mm256_store_pd(rxb, rx); _mm256_store_pd(ryb, ry); _mm256_store_pd(rzb, rz);
+          _mm256_store_pd(db, vd);
+          while (hit) {
+            const int lane = __builtin_ctz(hit);
+            hit &= hit - 1;
+            total += eb[lane];
+            const size_t idx = k + (size_t)lane;
+            const int ia = a3[idx], ib = b3[idx];
+            const double d = db[lane];
+            const double fNeg = -weight / d, fPos = weight / d;
+            grad[ia] += rxb[lane] * fNeg; grad[ia + 1] += ryb[lane] * fNeg; grad[ia + 2] += rzb[lane] * fNeg;
+            grad[ib] += rxb[lane] * fPos; grad[ib + 1] += ryb[lane] * fPos; grad[ib + 2] += rzb[lane] * fPos;
+          }
+        } else {
+          while (hit) {
+            const int lane = __builtin_ctz(hit);
+            hit &= hit - 1;
+            total += eb[lane];
+          }
+        }
+      }
+    }
+  }
+  for (; k < nPairs; ++k) {
+    const int ia = a3[k], ib = b3[k];
+    const double rx = c[ia] - c[ib], ry = c[ia + 1] - c[ib + 1], rz = c[ia + 2] - c[ib + 2];
+    const double d2 = (rx * rx + ry * ry) + rz * rz;
+    if (d2 >= mD2[k]) continue;
+    const double d = std::sqrt(d2 + 1e-12);
+    const double e = mD[k] - d;
+    if (e <= 0.0) continue;
+    total += e;
+    if (doGrad) {
+      const double fNeg = -weight / d, fPos = weight / d;
+      grad[ia] += rx * fNeg; grad[ia + 1] += ry * fNeg; grad[ia + 2] += rz * fNeg;
+      grad[ib] += rx * fPos; grad[ib + 1] += ry * fPos; grad[ib + 2] += rz * fPos;
+    }
+  }
+  return total;
+}
+
+// Non-FMA 4-wide AVX2 rigidAlignInto coordinate transform + fr() loop.
+BE2STEER_AVX2_FN void rigidAlignTransformAvx2(const double* x, double* out, int atoms,
+                                              const double centre[3], const double r[9],
+                                              const double centreTarget[3]) noexcept {
+  BE2STEER_FP_CONTRACT_OFF_BLOCK
+  const __m256d vZero = _mm256_setzero_pd();
+  const __m256d vcx = _mm256_set1_pd(centre[0]), vcy = _mm256_set1_pd(centre[1]), vcz = _mm256_set1_pd(centre[2]);
+  const __m256d vctx = _mm256_set1_pd(centreTarget[0]), vcty = _mm256_set1_pd(centreTarget[1]),
+                vctz = _mm256_set1_pd(centreTarget[2]);
+  const __m256d vr0 = _mm256_set1_pd(r[0]), vr1 = _mm256_set1_pd(r[1]), vr2 = _mm256_set1_pd(r[2]);
+  const __m256d vr3 = _mm256_set1_pd(r[3]), vr4 = _mm256_set1_pd(r[4]), vr5 = _mm256_set1_pd(r[5]);
+  const __m256d vr6 = _mm256_set1_pd(r[6]), vr7 = _mm256_set1_pd(r[7]), vr8 = _mm256_set1_pd(r[8]);
+  int atom = 0;
+  for (; atom + 4 <= atoms; atom += 4) {
+    const double* xp = x + (size_t)atom * 3;
+    const __m256d v0 = _mm256_loadu_pd(xp + 0);
+    const __m256d v1 = _mm256_loadu_pd(xp + 4);
+    const __m256d v2 = _mm256_loadu_pd(xp + 8);
+    const __m256d p0 = _mm256_permute2f128_pd(v0, v1, 0x30);
+    const __m256d p1 = _mm256_permute2f128_pd(v0, v2, 0x21);
+    const __m256d p2 = _mm256_permute2f128_pd(v1, v2, 0x30);
+    const __m256d dx = _mm256_sub_pd(_mm256_shuffle_pd(p0, p1, 0xA), vcx);
+    const __m256d dy = _mm256_sub_pd(_mm256_shuffle_pd(p0, p2, 0x5), vcy);
+    const __m256d dz = _mm256_sub_pd(_mm256_shuffle_pd(p1, p2, 0xA), vcz);
+
+    const __m256d tx = _mm256_add_pd(
+        _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vZero, _mm256_mul_pd(dx, vr0)), _mm256_mul_pd(dy, vr1)),
+                      _mm256_mul_pd(dz, vr2)),
+        vctx);
+    const __m256d ty = _mm256_add_pd(
+        _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vZero, _mm256_mul_pd(dx, vr3)), _mm256_mul_pd(dy, vr4)),
+                      _mm256_mul_pd(dz, vr5)),
+        vcty);
+    const __m256d tz = _mm256_add_pd(
+        _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(vZero, _mm256_mul_pd(dx, vr6)), _mm256_mul_pd(dy, vr7)),
+                      _mm256_mul_pd(dz, vr8)),
+        vctz);
+    const __m256d ox = _mm256_cvtps_pd(_mm256_cvtpd_ps(tx));
+    const __m256d oy = _mm256_cvtps_pd(_mm256_cvtpd_ps(ty));
+    const __m256d oz = _mm256_cvtps_pd(_mm256_cvtpd_ps(tz));
+
+    const __m256d q0 = _mm256_shuffle_pd(ox, oy, 0x0);
+    const __m256d q1 = _mm256_shuffle_pd(oz, ox, 0xA);
+    const __m256d q2 = _mm256_shuffle_pd(oy, oz, 0xF);
+    double* op = out + (size_t)atom * 3;
+    _mm256_storeu_pd(op + 0, _mm256_permute2f128_pd(q0, q1, 0x20));
+    _mm256_storeu_pd(op + 4, _mm256_permute2f128_pd(q2, q0, 0x30));
+    _mm256_storeu_pd(op + 8, _mm256_permute2f128_pd(q1, q2, 0x31));
+  }
+  for (; atom < atoms; ++atom) {
+    const double dx = x[atom * 3] - centre[0], dy = x[atom * 3 + 1] - centre[1], dz = x[atom * 3 + 2] - centre[2];
+    out[atom * 3] = fr((((0.0 + dx * r[0]) + dy * r[1]) + dz * r[2]) + centreTarget[0]);
+    out[atom * 3 + 1] = fr((((0.0 + dx * r[3]) + dy * r[4]) + dz * r[5]) + centreTarget[1]);
+    out[atom * 3 + 2] = fr((((0.0 + dx * r[6]) + dy * r[7]) + dz * r[8]) + centreTarget[2]);
+  }
+}
+#endif
+
+#if BE2STEER_X86_AVX512F
+// Non-FMA 8-wide AVX-512F half-shell uniform-scale distance screen for buildAndQueryChannels.
+BE2STEER_AVX512F_FN void queryHalfShellUniformAvx512F(
+    bool useDense, int numCells, int sx, int sy,
+    const int* denseGrid, const int* cellGridIdx,
+    const uint64_t* htKey, const int* htCid, size_t htSize, const CellKey* cellKeys,
+    const int* cellStart, const int* cellChain,
+    const double* X, const double* Y, const double* Z, const double* RS,
+    const int* CH, const int* AT, const uint8_t* FL,
+    bool wantInter, bool wantIntra,
+    std::vector<RawPair>& rawInter, std::vector<RawPair>& rawIntra) {
+  BE2STEER_FP_CONTRACT_OFF_BLOCK
+  static constexpr int HALF_OFF[13][3] = {
+      {0, 0, 1}, {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
+      {1, -1, -1}, {1, -1, 0}, {1, -1, 1}, {1, 0, -1}, {1, 0, 0}, {1, 0, 1}, {1, 1, -1}, {1, 1, 0}, {1, 1, 1}
+  };
+  const bool both = wantInter && wantIntra;
+  int off13[13] = {};
+  if (useDense) {
+    for (int d = 0; d < 13; ++d) off13[d] = HALF_OFF[d][0] * sx + HALF_OFF[d][1] * sy + HALF_OFF[d][2];
+  }
+  const uint64_t htMask = useDense ? 0ull : (uint64_t)(htSize - 1);
+
+  for (int cid = 0; cid < numCells; ++cid) {
+    // 1) Self cell scan
+    {
+      const int b0 = cellStart[cid], e0 = cellStart[cid + 1];
+      if (e0 - b0 >= 2 && (wantIntra || cellChain[cid] < 0)) {
+        const bool sameCell = (cellChain[cid] >= 0);
+        for (int i = b0; i < e0; ++i) {
+          const uint8_t fi = both ? FL[i] : 0u;
+          if (both && sameCell && (fi & 2u) == 0) continue;
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int chi = CH[i], ai = AT[i];
+          const __m512d vxi = _mm512_set1_pd(xi), vyi = _mm512_set1_pd(yi);
+          const __m512d vzi = _mm512_set1_pd(zi), vrsi = _mm512_set1_pd(rsi);
+          int j = i + 1;
+          for (; j + 8 <= e0; j += 8) {
+            const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(X + j));
+            const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(Y + j));
+            const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(Z + j));
+            const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                             _mm512_mul_pd(dz, dz));
+            const __m512d cut = _mm512_add_pd(vrsi, _mm512_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_mul_pd(cut, cut), _CMP_LT_OQ);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (sameCell) {
+                if (!both || (FL[jj] & 2u)) rawIntra.push_back({ai, AT[jj]});
+              } else if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back({ai, AT[jj]});
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back({ai, AT[jj]});
+              }
+            }
+          }
+          const int rem = e0 - j;
+          if (rem >= 5) {
+            const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(X + j));
+            const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(Y + j));
+            const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(Z + j));
+            const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                             _mm512_mul_pd(dz, dz));
+            const __m512d cut = _mm512_add_pd(vrsi, _mm512_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_mul_pd(cut, cut), _CMP_LT_OQ)
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (sameCell) {
+                if (!both || (FL[jj] & 2u)) rawIntra.push_back({ai, AT[jj]});
+              } else if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back({ai, AT[jj]});
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back({ai, AT[jj]});
+              }
+            }
+          } else if (rem >= 2) {
+            const __m256d dx = _mm256_sub_pd(_mm512_castpd512_pd256(vxi), _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(_mm512_castpd512_pd256(vyi), _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(_mm512_castpd512_pd256(vzi), _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(_mm512_castpd512_pd256(vrsi), _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ))
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (sameCell) {
+                if (!both || (FL[jj] & 2u)) rawIntra.push_back({ai, AT[jj]});
+              } else if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back({ai, AT[jj]});
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back({ai, AT[jj]});
+              }
+            }
+          } else if (rem == 1) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if ((dx * dx + dy * dy) + dz * dz < cut * cut) {
+              if (sameCell) {
+                if (!both || (FL[j] & 2u)) rawIntra.push_back({ai, AT[j]});
+              } else if (chi == CH[j]) {
+                if (wantIntra && (!both || (fi & FL[j] & 2u))) rawIntra.push_back({ai, AT[j]});
+              } else {
+                if (wantInter && (!both || (fi & FL[j] & 1u))) rawInter.push_back({ai, AT[j]});
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 2) Half-shell neighbor cell scans
+    const int b1 = cellStart[cid], e1 = cellStart[cid + 1];
+    const int ch1 = cellChain[cid];
+    for (int d = 0; d < 13; ++d) {
+      int nb = -1;
+      if (useDense) {
+        nb = denseGrid[cellGridIdx[cid] + off13[d]];
+      } else {
+        const CellKey& k = cellKeys[cid];
+        const int64_t nx = k.x + HALF_OFF[d][0], ny = k.y + HALF_OFF[d][1], nz = k.z + HALF_OFF[d][2];
+        if (nx < 0 || ny < 0 || nz < 0) continue;
+        const uint64_t want = (((uint64_t)nx << 42) | ((uint64_t)ny << 21) | (uint64_t)nz) + 1ull;
+        uint64_t slot = hashCellKey(nx, ny, nz) & htMask;
+        for (;;) {
+          const uint64_t cur = htKey[slot];
+          if (cur == 0ull) break;
+          if (cur == want) { nb = htCid[slot]; break; }
+          slot = (slot + 1) & htMask;
+        }
+      }
+      if (nb < 0) continue;
+
+      const int ch2 = cellChain[nb];
+      const bool allSame = (ch1 >= 0 && ch1 == ch2);
+      const bool allDiff = (ch1 >= 0 && ch2 >= 0 && ch1 != ch2);
+      if (!wantIntra && allSame) continue;
+      if (!wantInter && allDiff) continue;
+      const int b2 = cellStart[nb], e2 = cellStart[nb + 1];
+
+      if (allSame) {
+        for (int i = b1; i < e1; ++i) {
+          if (both && (FL[i] & 2u) == 0) continue;
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int ai = AT[i];
+          const __m512d vxi = _mm512_set1_pd(xi), vyi = _mm512_set1_pd(yi);
+          const __m512d vzi = _mm512_set1_pd(zi), vrsi = _mm512_set1_pd(rsi);
+          int j = b2;
+          for (; j + 8 <= e2; j += 8) {
+            const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(X + j));
+            const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(Y + j));
+            const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(Z + j));
+            const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                             _mm512_mul_pd(dz, dz));
+            const __m512d cut = _mm512_add_pd(vrsi, _mm512_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_mul_pd(cut, cut), _CMP_LT_OQ);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 2u)) {
+                const int aj = AT[jj];
+                rawIntra.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          }
+          const int rem = e2 - j;
+          if (rem >= 5) {
+            const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(X + j));
+            const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(Y + j));
+            const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(Z + j));
+            const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                             _mm512_mul_pd(dz, dz));
+            const __m512d cut = _mm512_add_pd(vrsi, _mm512_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_mul_pd(cut, cut), _CMP_LT_OQ)
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 2u)) {
+                const int aj = AT[jj];
+                rawIntra.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          } else if (rem >= 2) {
+            const __m256d dx = _mm256_sub_pd(_mm512_castpd512_pd256(vxi), _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(_mm512_castpd512_pd256(vyi), _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(_mm512_castpd512_pd256(vzi), _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(_mm512_castpd512_pd256(vrsi), _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ))
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 2u)) {
+                const int aj = AT[jj];
+                rawIntra.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          } else if (rem == 1) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if ((dx * dx + dy * dy) + dz * dz < cut * cut && (!both || (FL[j] & 2u))) {
+              const int aj = AT[j];
+              rawIntra.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+            }
+          }
+        }
+      } else if (allDiff) {
+        for (int i = b1; i < e1; ++i) {
+          if (both && (FL[i] & 1u) == 0) continue;
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int ai = AT[i];
+          const __m512d vxi = _mm512_set1_pd(xi), vyi = _mm512_set1_pd(yi);
+          const __m512d vzi = _mm512_set1_pd(zi), vrsi = _mm512_set1_pd(rsi);
+          int j = b2;
+          for (; j + 8 <= e2; j += 8) {
+            const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(X + j));
+            const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(Y + j));
+            const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(Z + j));
+            const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                             _mm512_mul_pd(dz, dz));
+            const __m512d cut = _mm512_add_pd(vrsi, _mm512_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_mul_pd(cut, cut), _CMP_LT_OQ);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 1u)) {
+                const int aj = AT[jj];
+                rawInter.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          }
+          const int rem = e2 - j;
+          if (rem >= 5) {
+            const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(X + j));
+            const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(Y + j));
+            const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(Z + j));
+            const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                             _mm512_mul_pd(dz, dz));
+            const __m512d cut = _mm512_add_pd(vrsi, _mm512_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_mul_pd(cut, cut), _CMP_LT_OQ)
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 1u)) {
+                const int aj = AT[jj];
+                rawInter.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          } else if (rem >= 2) {
+            const __m256d dx = _mm256_sub_pd(_mm512_castpd512_pd256(vxi), _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(_mm512_castpd512_pd256(vyi), _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(_mm512_castpd512_pd256(vzi), _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(_mm512_castpd512_pd256(vrsi), _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ))
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              if (!both || (FL[jj] & 1u)) {
+                const int aj = AT[jj];
+                rawInter.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+              }
+            }
+          } else if (rem == 1) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if ((dx * dx + dy * dy) + dz * dz < cut * cut && (!both || (FL[j] & 1u))) {
+              const int aj = AT[j];
+              rawInter.push_back(ai < aj ? RawPair{ai, aj} : RawPair{aj, ai});
+            }
+          }
+        }
+      } else {
+        for (int i = b1; i < e1; ++i) {
+          const double xi = X[i], yi = Y[i], zi = Z[i], rsi = RS[i];
+          const int chi = CH[i], ai = AT[i];
+          const uint8_t fi = both ? FL[i] : 0u;
+          const __m512d vxi = _mm512_set1_pd(xi), vyi = _mm512_set1_pd(yi);
+          const __m512d vzi = _mm512_set1_pd(zi), vrsi = _mm512_set1_pd(rsi);
+          int j = b2;
+          for (; j + 8 <= e2; j += 8) {
+            const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(X + j));
+            const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(Y + j));
+            const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(Z + j));
+            const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                             _mm512_mul_pd(dz, dz));
+            const __m512d cut = _mm512_add_pd(vrsi, _mm512_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_mul_pd(cut, cut), _CMP_LT_OQ);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              const int aj = AT[jj];
+              const RawPair rp = ai < aj ? RawPair{ai, aj} : RawPair{aj, ai};
+              if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back(rp);
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back(rp);
+              }
+            }
+          }
+          const int rem = e2 - j;
+          if (rem >= 5) {
+            const __m512d dx = _mm512_sub_pd(vxi, _mm512_loadu_pd(X + j));
+            const __m512d dy = _mm512_sub_pd(vyi, _mm512_loadu_pd(Y + j));
+            const __m512d dz = _mm512_sub_pd(vzi, _mm512_loadu_pd(Z + j));
+            const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)),
+                                             _mm512_mul_pd(dz, dz));
+            const __m512d cut = _mm512_add_pd(vrsi, _mm512_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_mul_pd(cut, cut), _CMP_LT_OQ)
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              const int aj = AT[jj];
+              const RawPair rp = ai < aj ? RawPair{ai, aj} : RawPair{aj, ai};
+              if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back(rp);
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back(rp);
+              }
+            }
+          } else if (rem >= 2) {
+            const __m256d dx = _mm256_sub_pd(_mm512_castpd512_pd256(vxi), _mm256_loadu_pd(X + j));
+            const __m256d dy = _mm256_sub_pd(_mm512_castpd512_pd256(vyi), _mm256_loadu_pd(Y + j));
+            const __m256d dz = _mm256_sub_pd(_mm512_castpd512_pd256(vzi), _mm256_loadu_pd(Z + j));
+            const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                                             _mm256_mul_pd(dz, dz));
+            const __m256d cut = _mm256_add_pd(_mm512_castpd512_pd256(vrsi), _mm256_loadu_pd(RS + j));
+            unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_mul_pd(cut, cut), _CMP_LT_OQ))
+                            & ((1u << rem) - 1u);
+            while (mask) {
+              const int jj = j + __builtin_ctz(mask);
+              mask &= mask - 1;
+              const int aj = AT[jj];
+              const RawPair rp = ai < aj ? RawPair{ai, aj} : RawPair{aj, ai};
+              if (chi == CH[jj]) {
+                if (wantIntra && (!both || (fi & FL[jj] & 2u))) rawIntra.push_back(rp);
+              } else {
+                if (wantInter && (!both || (fi & FL[jj] & 1u))) rawInter.push_back(rp);
+              }
+            }
+          } else if (rem == 1) {
+            const double dx = xi - X[j], dy = yi - Y[j], dz = zi - Z[j];
+            const double cut = rsi + RS[j];
+            if ((dx * dx + dy * dy) + dz * dz < cut * cut) {
+              const int aj = AT[j];
+              const RawPair rp = ai < aj ? RawPair{ai, aj} : RawPair{aj, ai};
+              if (chi == CH[j]) {
+                if (wantIntra && (!both || (fi & FL[j] & 2u))) rawIntra.push_back(rp);
+              } else {
+                if (wantInter && (!both || (fi & FL[j] & 1u))) rawInter.push_back(rp);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Non-FMA 8-wide AVX-512F Verlet VDW pair-list evaluation (SIMD sqrt/div on hits, ascending-lane scalar accumulation).
+BE2STEER_AVX512F_FN double evalVdwPairListAvx512F(const double* c, const VdwPairList& pairs, double* grad,
+                                                  double weight) {
+  BE2STEER_FP_CONTRACT_OFF_BLOCK
+  double total = 0.0;
+  const bool doGrad = (grad != nullptr && weight != 0.0);
+  const size_t nPairs = pairs.b3.size();
+  const int* b3 = pairs.b3.data();
+  const double* mD = pairs.minD.data();
+  const double* mD2 = pairs.minD2.data();
+  const __m512d vEps = _mm512_set1_pd(1e-12);
+  const __m512d vZero = _mm512_setzero_pd();
+  const __m256d vEps4 = _mm256_set1_pd(1e-12);
+  const __m256d vZero4 = _mm256_setzero_pd();
+  if (!pairs.rowA3.empty() && nPairs >= pairs.rowA3.size() * 6) {
+    const size_t nRows = pairs.rowA3.size();
+    const int* rA3 = pairs.rowA3.data();
+    const int* rSt = pairs.rowStart.data();
+    for (size_t r = 0; r < nRows; ++r) {
+      const int ia = rA3[r];
+      const int beg = rSt[r], end = rSt[r + 1];
+      const double ax = c[ia], ay = c[ia + 1], az = c[ia + 2];
+      const __m128d axy = _mm_loadu_pd(c + ia);
+      const __m512d vaz = _mm512_set1_pd(az);
+      double gax = 0.0, gay = 0.0, gaz = 0.0;
+      bool touchedA = false;
+      int k = beg;
+      for (; k + 8 <= end; k += 8) {
+        const int b0 = b3[k], b1 = b3[k + 1], b2 = b3[k + 2], b3i = b3[k + 3];
+        const __m128d r0 = _mm_sub_pd(axy, _mm_loadu_pd(c + b0));
+        const __m128d r1 = _mm_sub_pd(axy, _mm_loadu_pd(c + b1));
+        const __m128d r2 = _mm_sub_pd(axy, _mm_loadu_pd(c + b2));
+        const __m128d r3 = _mm_sub_pd(axy, _mm_loadu_pd(c + b3i));
+        const __m256d p02 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r0), r2, 1);
+        const __m256d p13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r1), r3, 1);
+        const __m256d bz0 = _mm256_set_pd(c[b3i + 2], c[b2 + 2], c[b1 + 2], c[b0 + 2]);
+
+        const int b4 = b3[k + 4], b5 = b3[k + 5], b6 = b3[k + 6], b7 = b3[k + 7];
+        const __m128d r4 = _mm_sub_pd(axy, _mm_loadu_pd(c + b4));
+        const __m128d r5 = _mm_sub_pd(axy, _mm_loadu_pd(c + b5));
+        const __m128d r6 = _mm_sub_pd(axy, _mm_loadu_pd(c + b6));
+        const __m128d r7 = _mm_sub_pd(axy, _mm_loadu_pd(c + b7));
+        const __m256d p46 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r4), r6, 1);
+        const __m256d p57 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r5), r7, 1);
+        const __m256d bz1 = _mm256_set_pd(c[b7 + 2], c[b6 + 2], c[b5 + 2], c[b4 + 2]);
+
+        const __m512d rx = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_unpacklo_pd(p02, p13)),
+                                              _mm256_unpacklo_pd(p46, p57), 1);
+        const __m512d ry = _mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_unpackhi_pd(p02, p13)),
+                                              _mm256_unpackhi_pd(p46, p57), 1);
+        const __m512d rz = _mm512_sub_pd(vaz, _mm512_insertf64x4(_mm512_castpd256_pd512(bz0), bz1, 1));
+        const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(rx, rx), _mm512_mul_pd(ry, ry)),
+                                         _mm512_mul_pd(rz, rz));
+        unsigned mask = (unsigned)_mm512_cmp_pd_mask(d2, _mm512_loadu_pd(mD2 + k), _CMP_NGE_UQ);
+        if (__builtin_expect(mask != 0, 0)) {
+          const __m512d vd = _mm512_sqrt_pd(_mm512_add_pd(d2, vEps));
+          const __m512d ve = _mm512_sub_pd(_mm512_loadu_pd(mD + k), vd);
+          unsigned hit = mask & (unsigned)_mm512_cmp_pd_mask(ve, vZero, _CMP_NLE_UQ);
+          if (hit) {
+            alignas(64) double eb[8];
+            _mm512_store_pd(eb, ve);
+            if (doGrad) {
+              if (!touchedA) { gax = grad[ia]; gay = grad[ia + 1]; gaz = grad[ia + 2]; touchedA = true; }
+              alignas(64) double rxb[8], ryb[8], rzb[8], db[8];
+              _mm512_store_pd(rxb, rx); _mm512_store_pd(ryb, ry); _mm512_store_pd(rzb, rz);
+              _mm512_store_pd(db, vd);
+              while (hit) {
+                const int lane = __builtin_ctz(hit);
+                hit &= hit - 1;
+                total += eb[lane];
+                const int ib = b3[k + lane];
+                const double d = db[lane];
+                const double fNeg = -weight / d, fPos = weight / d;
+                gax += rxb[lane] * fNeg; gay += ryb[lane] * fNeg; gaz += rzb[lane] * fNeg;
+                grad[ib] += rxb[lane] * fPos; grad[ib + 1] += ryb[lane] * fPos; grad[ib + 2] += rzb[lane] * fPos;
+              }
+            } else {
+              while (hit) {
+                const int lane = __builtin_ctz(hit);
+                hit &= hit - 1;
+                total += eb[lane];
+              }
+            }
+          }
+        }
+      }
+      if (k + 4 <= end) {
+        const int b0 = b3[k], b1 = b3[k + 1], b2 = b3[k + 2], b3i = b3[k + 3];
+        const __m128d r0 = _mm_sub_pd(axy, _mm_loadu_pd(c + b0));
+        const __m128d r1 = _mm_sub_pd(axy, _mm_loadu_pd(c + b1));
+        const __m128d r2 = _mm_sub_pd(axy, _mm_loadu_pd(c + b2));
+        const __m128d r3 = _mm_sub_pd(axy, _mm_loadu_pd(c + b3i));
+        const __m256d p02 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r0), r2, 1);
+        const __m256d p13 = _mm256_insertf128_pd(_mm256_castpd128_pd256(r1), r3, 1);
+        const __m256d rx = _mm256_unpacklo_pd(p02, p13);
+        const __m256d ry = _mm256_unpackhi_pd(p02, p13);
+        const __m256d rz = _mm256_sub_pd(_mm512_castpd512_pd256(vaz),
+                                         _mm256_set_pd(c[b3i + 2], c[b2 + 2], c[b1 + 2], c[b0 + 2]));
+        const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(rx, rx), _mm256_mul_pd(ry, ry)),
+                                         _mm256_mul_pd(rz, rz));
+        unsigned mask = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(d2, _mm256_loadu_pd(mD2 + k), _CMP_NGE_UQ));
+        if (__builtin_expect(mask != 0, 0)) {
+          const __m256d vd = _mm256_sqrt_pd(_mm256_add_pd(d2, vEps4));
+          const __m256d ve = _mm256_sub_pd(_mm256_loadu_pd(mD + k), vd);
+          unsigned hit = mask & (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(ve, vZero4, _CMP_NLE_UQ));
+          if (hit) {
+            alignas(32) double eb[4];
+            _mm256_store_pd(eb, ve);
+            if (doGrad) {
+              if (!touchedA) { gax = grad[ia]; gay = grad[ia + 1]; gaz = grad[ia + 2]; touchedA = true; }
+              alignas(32) double rxb[4], ryb[4], rzb[4], db[4];
+              _mm256_store_pd(rxb, rx); _mm256_store_pd(ryb, ry); _mm256_store_pd(rzb, rz);
+              _mm256_store_pd(db, vd);
+              while (hit) {
+                const int lane = __builtin_ctz(hit);
+                hit &= hit - 1;
+                total += eb[lane];
+                const int ib = b3[k + lane];
+                const double d = db[lane];
+                const double fNeg = -weight / d, fPos = weight / d;
+                gax += rxb[lane] * fNeg; gay += ryb[lane] * fNeg; gaz += rzb[lane] * fNeg;
+                grad[ib] += rxb[lane] * fPos; grad[ib + 1] += ryb[lane] * fPos; grad[ib + 2] += rzb[lane] * fPos;
+              }
+            } else {
+              while (hit) {
+                const int lane = __builtin_ctz(hit);
+                hit &= hit - 1;
+                total += eb[lane];
+              }
+            }
+          }
+        }
+        k += 4;
+      }
+      for (; k < end; ++k) {
+        const int ib = b3[k];
+        const double rx = ax - c[ib], ry = ay - c[ib + 1], rz = az - c[ib + 2];
+        const double d2 = (rx * rx + ry * ry) + rz * rz;
+        if (d2 >= mD2[k]) continue;
+        const double d = std::sqrt(d2 + 1e-12);
+        const double e = mD[k] - d;
+        if (e <= 0.0) continue;
+        total += e;
+        if (doGrad) {
+          if (!touchedA) { gax = grad[ia]; gay = grad[ia + 1]; gaz = grad[ia + 2]; touchedA = true; }
+          const double fNeg = -weight / d, fPos = weight / d;
+          gax += rx * fNeg; gay += ry * fNeg; gaz += rz * fNeg;
+          grad[ib] += rx * fPos; grad[ib + 1] += ry * fPos; grad[ib + 2] += rz * fPos;
+        }
+      }
+      if (touchedA) { grad[ia] = gax; grad[ia + 1] = gay; grad[ia + 2] = gaz; }
+    }
+    return total;
+  }
+
+  return evalVdwPairListAvx2(c, pairs, grad, weight);
+}
+
+// Non-FMA 8-wide AVX-512F rigidAlignInto coordinate transform + fr() loop.
+BE2STEER_AVX512F_FN void rigidAlignTransformAvx512F(const double* x, double* out, int atoms,
+                                                    const double centre[3], const double r[9],
+                                                    const double centreTarget[3]) noexcept {
+  BE2STEER_FP_CONTRACT_OFF_BLOCK
+  const __m512d vZero = _mm512_setzero_pd();
+  const __m512d vcx = _mm512_set1_pd(centre[0]), vcy = _mm512_set1_pd(centre[1]), vcz = _mm512_set1_pd(centre[2]);
+  const __m512d vctx = _mm512_set1_pd(centreTarget[0]), vcty = _mm512_set1_pd(centreTarget[1]),
+                vctz = _mm512_set1_pd(centreTarget[2]);
+  const __m512d vr0 = _mm512_set1_pd(r[0]), vr1 = _mm512_set1_pd(r[1]), vr2 = _mm512_set1_pd(r[2]);
+  const __m512d vr3 = _mm512_set1_pd(r[3]), vr4 = _mm512_set1_pd(r[4]), vr5 = _mm512_set1_pd(r[5]);
+  const __m512d vr6 = _mm512_set1_pd(r[6]), vr7 = _mm512_set1_pd(r[7]), vr8 = _mm512_set1_pd(r[8]);
+
+  const __m512i ix01 = _mm512_set_epi64(0, 0, 15, 12, 9, 6, 3, 0);
+  const __m512i ix2  = _mm512_set_epi64(13, 10, 5, 4, 3, 2, 1, 0);
+  const __m512i iy01 = _mm512_set_epi64(0, 0, 0, 13, 10, 7, 4, 1);
+  const __m512i iy2  = _mm512_set_epi64(14, 11, 8, 4, 3, 2, 1, 0);
+  const __m512i iz01 = _mm512_set_epi64(0, 0, 0, 14, 11, 8, 5, 2);
+  const __m512i iz2  = _mm512_set_epi64(15, 12, 9, 4, 3, 2, 1, 0);
+
+  const __m512i io0xy = _mm512_set_epi64(10, 2, 0, 9, 1, 0, 8, 0);
+  const __m512i io0z  = _mm512_set_epi64(7, 6, 9, 4, 3, 8, 1, 0);
+  const __m512i io1xy = _mm512_set_epi64(5, 0, 12, 4, 0, 11, 3, 0);
+  const __m512i io1z  = _mm512_set_epi64(7, 12, 5, 4, 11, 2, 1, 10);
+  const __m512i io2xy = _mm512_set_epi64(0, 15, 7, 0, 14, 6, 0, 13);
+  const __m512i io2z  = _mm512_set_epi64(15, 6, 5, 14, 3, 2, 13, 0);
+
+  int atom = 0;
+  for (; atom + 8 <= atoms; atom += 8) {
+    const double* xp = x + (size_t)atom * 3;
+    const __m512d v0 = _mm512_loadu_pd(xp + 0);
+    const __m512d v1 = _mm512_loadu_pd(xp + 8);
+    const __m512d v2 = _mm512_loadu_pd(xp + 16);
+
+    const __m512d dx = _mm512_sub_pd(_mm512_permutex2var_pd(_mm512_permutex2var_pd(v0, ix01, v1), ix2, v2), vcx);
+    const __m512d dy = _mm512_sub_pd(_mm512_permutex2var_pd(_mm512_permutex2var_pd(v0, iy01, v1), iy2, v2), vcy);
+    const __m512d dz = _mm512_sub_pd(_mm512_permutex2var_pd(_mm512_permutex2var_pd(v0, iz01, v1), iz2, v2), vcz);
+
+    const __m512d tx = _mm512_add_pd(
+        _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(vZero, _mm512_mul_pd(dx, vr0)), _mm512_mul_pd(dy, vr1)),
+                      _mm512_mul_pd(dz, vr2)),
+        vctx);
+    const __m512d ty = _mm512_add_pd(
+        _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(vZero, _mm512_mul_pd(dx, vr3)), _mm512_mul_pd(dy, vr4)),
+                      _mm512_mul_pd(dz, vr5)),
+        vcty);
+    const __m512d tz = _mm512_add_pd(
+        _mm512_add_pd(_mm512_add_pd(_mm512_add_pd(vZero, _mm512_mul_pd(dx, vr6)), _mm512_mul_pd(dy, vr7)),
+                      _mm512_mul_pd(dz, vr8)),
+        vctz);
+    const __m512d ox = _mm512_cvtps_pd(_mm512_cvtpd_ps(tx));
+    const __m512d oy = _mm512_cvtps_pd(_mm512_cvtpd_ps(ty));
+    const __m512d oz = _mm512_cvtps_pd(_mm512_cvtpd_ps(tz));
+
+    double* op = out + (size_t)atom * 3;
+    _mm512_storeu_pd(op + 0, _mm512_permutex2var_pd(_mm512_permutex2var_pd(ox, io0xy, oy), io0z, oz));
+    _mm512_storeu_pd(op + 8, _mm512_permutex2var_pd(_mm512_permutex2var_pd(ox, io1xy, oy), io1z, oz));
+    _mm512_storeu_pd(op + 16, _mm512_permutex2var_pd(_mm512_permutex2var_pd(ox, io2xy, oy), io2z, oz));
+  }
+  for (; atom < atoms; ++atom) {
+    const double dx = x[atom * 3] - centre[0], dy = x[atom * 3 + 1] - centre[1], dz = x[atom * 3 + 2] - centre[2];
+    out[atom * 3] = fr((((0.0 + dx * r[0]) + dy * r[1]) + dz * r[2]) + centreTarget[0]);
+    out[atom * 3 + 1] = fr((((0.0 + dx * r[3]) + dy * r[4]) + dz * r[5]) + centreTarget[1]);
+    out[atom * 3 + 2] = fr((((0.0 + dx * r[6]) + dy * r[7]) + dz * r[8]) + centreTarget[2]);
+  }
+}
+#endif
 
 // Reusable per-thread spatial hash + Verlet workspace (zero per-call heap churn)
 struct SpatialWorkspace {
@@ -664,7 +1855,7 @@ struct SpatialWorkspace {
     bool valid = false;
     double builtS = std::numeric_limits<double>::quiet_NaN();
     double skin = 0.0;
-    std::vector<VdwPair> pairs;
+    VdwPairList pairs;
   };
   std::vector<double> verletRef;   // snapshot coords (3 * nPad) at build time
   std::vector<int> verletAtoms;    // union eligible atoms covered by verletRef
@@ -767,9 +1958,55 @@ struct SpatialWorkspace {
     });
   }
 
+  void canonicalizeAndFilter(int nPad, const std::vector<RawPair>& raw, const std::vector<std::vector<int>>& ex,
+                             const std::vector<double>& radius, double s, VdwPairList& out) {
+    out.clear();
+    if (raw.empty()) return;
+    // SIMD row offsets are int. A larger list can still use the scalar loop.
+    if (simdLevel() == 0 || raw.size() > (size_t)std::numeric_limits<int>::max()) {
+      canonicalizeAndFilter(nPad, raw, ex, radius, s, out.scalar);
+      return;
+    }
+    const size_t cap = raw.size();
+    out.a3.resize(cap);
+    out.b3.resize(cap);
+    out.minD.resize(cap);
+    out.minD2.resize(cap);
+    const size_t rowCap = std::min<size_t>((size_t)std::max(0, nPad), cap) + 1;
+    out.rowA3.reserve(rowCap);
+    out.rowStart.reserve(rowCap);
+    int* pa3 = out.a3.data();
+    int* pb3 = out.b3.data();
+    double* pmD = out.minD.data();
+    double* pmD2 = out.minD2.data();
+    size_t cnt = 0;
+    int prevA3 = -1;
+    forEachCanonicalPair(nPad, raw, &ex, [&](int a, int b) {
+      const int a3 = a * 3;
+      const double minD = (radius[a] + radius[b]) * s;
+      if (a3 != prevA3) {
+        out.rowA3.push_back(a3);
+        out.rowStart.push_back((int)cnt);
+        prevA3 = a3;
+      }
+      pa3[cnt] = a3;
+      pb3[cnt] = b * 3;
+      pmD[cnt] = minD;
+      pmD2[cnt] = safeMin2(minD);
+      ++cnt;
+    });
+    out.a3.resize(cnt);
+    out.b3.resize(cnt);
+    out.minD.resize(cnt);
+    out.minD2.resize(cnt);
+    if (!out.rowA3.empty()) out.rowStart.push_back((int)cnt);
+  }
+
   // Direct canonicalize + exclusion filter + overlapPair evaluation (zero VdwPair buffer traffic for non-Verlet calls!)
+  BE2STEER_NO_FMA_ATTR
   double canonicalizeAndEval(int nPad, const std::vector<RawPair>& raw, const std::vector<std::vector<int>>& ex,
                              const std::vector<double>& radius, double s, const double* c, double* grad, double weight) {
+    BE2STEER_FP_CONTRACT_OFF_BLOCK
     if (raw.empty()) return 0.0;
     double total = 0.0;
     const bool doGrad = (grad != nullptr && weight != 0.0);
@@ -954,6 +2191,7 @@ struct SpatialWorkspace {
 
   // Build spatial index and extract dual-channel (Inter + Intra) VDW candidate pairs in one half-shell pass.
   // Returns average atoms per occupied cell (for adaptive Verlet skin).
+  BE2STEER_NO_FMA_ATTR
   double buildAndQueryChannels(const double* c, const std::vector<int>& atoms,
                                const std::vector<int>& chain, const std::vector<double>& radius,
                                const std::vector<int>& interMask, const std::vector<int>& polyMask,
@@ -998,9 +2236,17 @@ struct SpatialWorkspace {
     const double sUni = wantIntra ? sIntra : sInter;
     const double halfSkinUni = 0.5 * (wantIntra ? skinIntraGuard : skinInterGuard);
 
-    px.resize(M); py.resize(M); pz.resize(M);
+    const int queryLevel = uniformScale ? simdLevel() : 0;
+    const size_t padded = M + (queryLevel ? 8 : 0);
+    px.resize(padded); py.resize(padded); pz.resize(padded);
     pchain.resize(M); patom.resize(M);
-    if (uniformScale) pradS.resize(M); else prad.resize(M);
+    if (uniformScale) pradS.resize(padded); else prad.resize(M);
+    if (queryLevel) {
+      std::fill(px.data() + M, px.data() + padded, 0.0);
+      std::fill(py.data() + M, py.data() + padded, 0.0);
+      std::fill(pz.data() + M, pz.data() + padded, 0.0);
+      std::fill(pradS.data() + M, pradS.data() + padded, 0.0);
+    }
     if (both) pflags.resize(M);
 
     for (size_t i = 0; i < M; ++i) {
@@ -1019,6 +2265,34 @@ struct SpatialWorkspace {
     const double* R = uniformScale ? nullptr : prad.data();
     const int* CH = pchain.data(), *AT = patom.data();
     const uint8_t* FL = both ? pflags.data() : nullptr;
+
+#if BE2STEER_X86_AVX2
+    if (queryLevel) {
+      const int lvl = queryLevel;
+#if BE2STEER_X86_AVX512F
+      if (lvl >= 2) {
+        queryHalfShellUniformAvx512F(
+            g.useDense, g.numCells, g.sx, g.sy,
+            denseGrid.data(), cellGridIdx.data(),
+            htKey.data(), htCid.data(), htKey.size(), cellKeys.data(),
+            cellStart.data(), cellChain.data(),
+            X, Y, Z, RS, CH, AT, FL,
+            wantInter, wantIntra, rawInter, rawIntra);
+        return g.numCells > 0 ? (double)M / (double)g.numCells : 0.0;
+      }
+#endif
+      if (lvl >= 1) {
+        queryHalfShellUniformAvx2(
+            g.useDense, g.numCells, g.sx, g.sy,
+            denseGrid.data(), cellGridIdx.data(),
+            htKey.data(), htCid.data(), htKey.size(), cellKeys.data(),
+            cellStart.data(), cellChain.data(),
+            X, Y, Z, RS, CH, AT, FL,
+            wantInter, wantIntra, rawInter, rawIntra);
+        return g.numCells > 0 ? (double)M / (double)g.numCells : 0.0;
+      }
+    }
+#endif
 
     auto scanGeneric = [&](int b1, int e1, int b2, int e2, bool self) {
       for (int i = b1; i < e1; ++i) {
@@ -1124,6 +2398,43 @@ struct SpatialWorkspace {
 
     forHalfShell(g, scanSelf, scanCross);
     return g.numCells > 0 ? (double)M / (double)g.numCells : 0.0;
+  }
+
+  BE2STEER_NO_FMA_ATTR
+  static double evalVdwPairList(const double* c, const VdwPairList& pairs, double* grad, double weight) {
+    if (pairs.b3.empty()) return evalVdwPairList(c, pairs.scalar, grad, weight);
+#if BE2STEER_X86_AVX2
+    const int lvl = simdLevel();
+#if BE2STEER_X86_AVX512F
+    if (lvl >= 2) return evalVdwPairListAvx512F(c, pairs, grad, weight);
+#endif
+    if (lvl >= 1) return evalVdwPairListAvx2(c, pairs, grad, weight);
+#endif
+    double total = 0.0;
+    const bool doGrad = (grad != nullptr && weight != 0.0);
+    const size_t nPairs = pairs.b3.size();
+    const int* a3 = pairs.a3.data();
+    const int* b3 = pairs.b3.data();
+    const double* mD = pairs.minD.data();
+    const double* mD2 = pairs.minD2.data();
+    for (size_t k = 0; k < nPairs; ++k) {
+      const int ia = a3[k], ib = b3[k];
+      const double rx = c[ia] - c[ib];
+      const double ry = c[ia + 1] - c[ib + 1];
+      const double rz = c[ia + 2] - c[ib + 2];
+      const double d2 = rx * rx + ry * ry + rz * rz;
+      if (d2 >= mD2[k]) continue;
+      const double d = std::sqrt(d2 + 1e-12);
+      const double e = mD[k] - d;
+      if (e <= 0.0) continue;
+      total += e;
+      if (doGrad) {
+        const double fNeg = -weight / d, fPos = weight / d;
+        grad[ia] += rx * fNeg; grad[ia + 1] += ry * fNeg; grad[ia + 2] += rz * fNeg;
+        grad[ib] += rx * fPos; grad[ib + 1] += ry * fPos; grad[ib + 2] += rz * fPos;
+      }
+    }
+    return total;
   }
 
   static double evalVdwPairList(const double* c, const std::vector<VdwPair>& pairs, double* grad, double weight) {
@@ -1901,8 +3212,10 @@ inline void symmetricEigen(const double* m, double values[3], double v[9]) {
   values[0] = a[0]; values[1] = a[4]; values[2] = a[8];
 }
 
+BE2STEER_NO_FMA_ATTR
 inline void rigidAlignInto(const std::vector<double>& x, const std::vector<double>& target, const std::vector<double>& weights,
                            std::vector<double>& out) {
+  BE2STEER_FP_CONTRACT_OFF_BLOCK
   const int atoms = (int)weights.size();
   double total = 0, centre[3] = {0, 0, 0}, centreTarget[3] = {0, 0, 0};
   for (int atom = 0; atom < atoms; ++atom) {
@@ -1993,6 +3306,21 @@ inline void rigidAlignInto(const std::vector<double>& x, const std::vector<doubl
   out.resize(x.size());
   if (x.size() > (size_t)atoms * 3)
     std::fill(out.begin() + (size_t)atoms * 3, out.end(), 0.0);  // (a Float32Array: its untouched tail is 0)
+#if BE2STEER_X86_AVX2
+  if (atoms >= 4) {
+    const int lvl = detail::simdLevel();
+#if BE2STEER_X86_AVX512F
+    if (lvl >= 2 && atoms >= 8) {
+      detail::rigidAlignTransformAvx512F(x.data(), out.data(), atoms, centre, r, centreTarget);
+      return;
+    }
+#endif
+    if (lvl >= 1) {
+      detail::rigidAlignTransformAvx2(x.data(), out.data(), atoms, centre, r, centreTarget);
+      return;
+    }
+  }
+#endif
   for (int atom = 0; atom < atoms; ++atom) {
     const double dx = x[atom * 3] - centre[0], dy = x[atom * 3 + 1] - centre[1], dz = x[atom * 3 + 2] - centre[2];
     out[atom * 3] = fr((((0.0 + dx * r[0]) + dy * r[1]) + dz * r[2]) + centreTarget[0]);
@@ -3012,3 +4340,10 @@ inline Particles fkcSample(const DenoiseGrad& denoiseWithGrad, const Tables& tab
 }
 
 }  // namespace be2steer
+
+#undef BE2STEER_X86_AVX2
+#undef BE2STEER_X86_AVX512F
+#undef BE2STEER_NO_FMA_ATTR
+#undef BE2STEER_AVX2_FN
+#undef BE2STEER_AVX512F_FN
+#undef BE2STEER_FP_CONTRACT_OFF_BLOCK
