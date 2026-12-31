@@ -18,6 +18,7 @@
 #include <exception>
 #include <functional>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -140,10 +141,16 @@ struct Graph {
 struct Step { int atom; double order; int bond; };
 
 inline std::vector<std::vector<Step>> adjacency(const Graph& g) {
-  std::vector<std::vector<Step>> lists(g.atoms.size());
+  const size_t n = g.atoms.size();
+  std::vector<std::vector<Step>> lists(n);
   for (size_t i = 0; i < g.bonds.size(); ++i) {
-    lists[g.bonds[i].from].push_back({g.bonds[i].to, g.bonds[i].order, (int)i});
-    lists[g.bonds[i].to].push_back({g.bonds[i].from, g.bonds[i].order, (int)i});
+    const int from = g.bonds[i].from, to = g.bonds[i].to;
+    if (from < 0 || (size_t)from >= n)
+      throw std::runtime_error("adjacency: bond from index out of range");
+    if (to < 0 || (size_t)to >= n)
+      throw std::runtime_error("adjacency: bond to index out of range");
+    lists[(size_t)from].push_back({to, g.bonds[i].order, (int)i});
+    lists[(size_t)to].push_back({from, g.bonds[i].order, (int)i});
   }
   return lists;
 }
@@ -1834,7 +1841,21 @@ inline void smoothLowerRowAvx2(double* lRow, const double* lkp, const double* uk
 }
 #endif
 
+inline void checkBoundsMatrix(const char* fn, const Bounds& B) {
+  if (B.n < 0)
+    throw std::runtime_error(std::string(fn) + ": negative atom count");
+  const size_t n = (size_t)B.n;
+  if (n > 0 && n > std::numeric_limits<size_t>::max() / n)
+    throw std::runtime_error(std::string(fn) + ": atom pair count overflow");
+  const size_t nn = n * n;
+  if (B.lower.size() < nn)
+    throw std::runtime_error(std::string(fn) + ": lower bounds shorter than n * n");
+  if (B.upper.size() < nn)
+    throw std::runtime_error(std::string(fn) + ": upper bounds shorter than n * n");
+}
+
 inline int smoothBounds(Bounds& B) {
+  checkBoundsMatrix("smoothBounds", B);
   int n = B.n;
   auto& lower = B.lower;
   auto& upper = B.upper;
@@ -2023,7 +2044,11 @@ inline std::vector<std::array<int, 3>> linearTriples(const Graph& g, const std::
 struct Xorshift {
   uint32_t state;
   explicit Xorshift(double seed) {
-    uint32_t s = (uint32_t)(int64_t)std::fmod(std::trunc(seed), 4294967296.0);
+    uint32_t s = 0;
+    if (std::isfinite(seed)) {
+      const double r = std::fmod(std::trunc(seed), 4294967296.0);
+      if (std::isfinite(r)) s = (uint32_t)(int64_t)r;
+    }
     state = s ? s : 1;
   }
   double operator()() {
@@ -4365,7 +4390,39 @@ inline std::vector<double> embedBounds(const Bounds& B, double seed) {
   return coordinates;
 }
 
+inline void checkCoordsAndRestraints(const char* fn, const std::vector<double>& p, const Bounds& B,
+                                     const Restraints* R, const std::vector<double>* gradient) {
+  checkBoundsMatrix(fn, B);
+  const size_t n = (size_t)B.n;
+  if (n > std::numeric_limits<size_t>::max() / 3)
+    throw std::runtime_error(std::string(fn) + ": coordinate buffer size overflow");
+  const size_t coords = n * 3;
+  if (p.size() < coords)
+    throw std::runtime_error(std::string(fn) + ": coordinates shorter than n * 3");
+  if (gradient && gradient->size() < coords)
+    throw std::runtime_error(std::string(fn) + ": gradient shorter than n * 3");
+  if (R) {
+    for (const auto& q : R->planar)
+      for (int k = 0; k < 4; ++k)
+        if (q[k] < 0 || q[k] >= B.n)
+          throw std::runtime_error(std::string(fn) + ": planar restraint atom index out of range");
+    for (const auto& t : B.torsions)
+      for (int k = 0; k < 4; ++k)
+        if (t[k] < 0 || t[k] >= B.n)
+          throw std::runtime_error(std::string(fn) + ": torsion atom index out of range");
+    for (const auto& t : R->linear)
+      for (int k = 0; k < 3; ++k)
+        if (t[k] < 0 || t[k] >= B.n)
+          throw std::runtime_error(std::string(fn) + ": linear restraint atom index out of range");
+    for (const auto& c : R->chiral)
+      for (int k = 0; k < 4; ++k)
+        if (c.neighbours[k] < 0 || c.neighbours[k] >= B.n)
+          throw std::runtime_error(std::string(fn) + ": chiral restraint atom index out of range");
+  }
+}
+
 inline double projectOntoBounds(std::vector<double>& p, const Bounds& B, int rounds) {
+  checkCoordsAndRestraints("projectOntoBounds", p, B, nullptr, nullptr);
   const int n = B.n;
   detail::PackedBounds PB(B);
   detail::RefineWorkspace ws;
@@ -4407,6 +4464,7 @@ inline void addVolumeGradient(const std::vector<double>& p, int a, int b, int c,
 }
 
 inline double boundsError(const std::vector<double>& p, const Bounds& B, const Restraints& R, std::vector<double>* gradient) {
+  checkCoordsAndRestraints("boundsError", p, B, &R, gradient);
   const double PLANARITY_WEIGHT = 0.05, LINEARITY_WEIGHT = 0.5;   // (stiffer planes stall the descent)
   int n = B.n;
   if (gradient) std::fill(gradient->begin(), gradient->end(), 0.0);
@@ -4483,6 +4541,7 @@ inline double boundsError(const std::vector<double>& p, const Bounds& B, const R
 }
 
 inline Refined refineCoordinates(const std::vector<double>& coordinates, const Bounds& B, const Restraints& R) {
+  checkCoordsAndRestraints("refineCoordinates", coordinates, B, &R, nullptr);
   detail::PackedBounds PB(B);
   detail::PreparedRestraints PR(R, B.torsions);
   detail::RefineWorkspace ws;
