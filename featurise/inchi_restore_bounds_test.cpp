@@ -17,6 +17,17 @@
 
 #include "inchi_fixmobh.h"
 
+// (the refusal by the sentence its case is for: buildRestoreNetwork checks the endpoint and the group
+//  ordinal in sequence, so "a runtime_error was thrown" passes with the endpoint guard deleted)
+static bool throwsRuntimeWith(const std::function<void()>& fn, const std::string& reason) {
+  try {
+    fn();
+  } catch (const std::runtime_error& e) {
+    return std::string(e.what()).find(reason) != std::string::npos;
+  }
+  return false;
+}
+
 static bool throwsRuntime(const std::function<void()>& fn) {
   try {
     fn();
@@ -55,7 +66,8 @@ int main(int argc, char** argv) {
   auto runNegEndpoint = [&] {
     auto at = makeEthaneAtoms();
     at[0].endpoint = -1;
-    check(throwsRuntime([&] { (void)buildRestoreNetwork(at, {}, 0); }),
+    check(throwsRuntimeWith([&] { (void)buildRestoreNetwork(at, {}, 0); },
+                            "an endpoint of no tautomeric group"),
           "buildRestoreNetwork rejects negative at[i].endpoint");
   };
 
