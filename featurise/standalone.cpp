@@ -278,6 +278,8 @@ DIAGNOSTICS
   --profile                the GPU's busiest kernels (needs CUPTI, the CUDA toolkit's extras/CUPTI/lib64)
 
 PRECISION
+  --fp8                    request 8-bit kernels where available. On Ampere (CUDA compute capability 8.0 to 8.8)
+                           this enables INT8 on supported paths. These cards otherwise use 16-bit kernels.
   --no-fp8                 on a card with FP8 tensor instructions (CUDA, compute capability 8.9 on), the fast path
                            without its FP8 GEMMs and attention - to match a fold made on a card without them
 
