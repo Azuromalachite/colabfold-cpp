@@ -11,6 +11,7 @@
 #include <fstream>
 #include <mutex>
 #include "run_defaults.h"
+#include "boltz_method.h"
 #include "standalone.h"
 #include "standalone_api.h"
 #include "folding_output.h"
