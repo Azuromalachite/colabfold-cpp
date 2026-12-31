@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -2230,7 +2232,28 @@ inline Rf3Msa rf3EntityMsa(const std::string& paired, const std::string& unpaire
   return rf3EntityMsaFromRecords(P, U, sequence, rna);
 }
 
+inline void validateRf3Msa(const Rf3Msa& m, const char* context = "rf3") {
+  if (m.rows < 0 || m.width < 0)
+    throw std::runtime_error(std::string(context) + ": negative Rf3Msa dimensions");
+  const size_t r = (size_t)m.rows, w = (size_t)m.width;
+  if (r > 0 && w > std::numeric_limits<size_t>::max() / r)
+    throw std::runtime_error(std::string(context) + ": Rf3Msa dimensions overflow");
+  const size_t cells = r * w;
+  if (m.msa.size() != cells || m.ins.size() != cells || m.padded.size() != cells)
+    throw std::runtime_error(std::string(context) + ": Rf3Msa matrix buffer size mismatch");
+  if (m.tax.size() != r)
+    throw std::runtime_error(std::string(context) + ": Rf3Msa tax size mismatch");
+  if (!m.anyPaired.empty() && m.anyPaired.size() != r)
+    throw std::runtime_error(std::string(context) + ": Rf3Msa anyPaired size mismatch");
+}
+
 inline Rf3Msa rf3Join(const Rf3Msa& a, const Rf3Msa& b) {
+  validateRf3Msa(a, "rf3Join");
+  validateRf3Msa(b, "rf3Join");
+  if ((int64_t)a.width + (int64_t)b.width > INT_MAX)
+    throw std::runtime_error("rf3Join: combined width overflows int");
+  if ((int64_t)a.rows + (int64_t)b.rows > INT_MAX)
+    throw std::runtime_error("rf3Join: combined rows overflow int");
   std::vector<std::string_view> taxA, taxB;
   taxA.reserve(a.tax.size());
   taxB.reserve(b.tax.size());
@@ -2262,7 +2285,12 @@ inline Rf3Msa rf3Join(const Rf3Msa& a, const Rf3Msa& b) {
 
   Rf3Msa o;
   o.width = a.width + b.width;
-  o.rows = (int)(ia2.size() + ua.size() + ub.size());
+  const size_t outRowsSz = ia2.size() + ua.size() + ub.size();
+  if (outRowsSz > (size_t)INT_MAX)
+    throw std::runtime_error("rf3Join: output rows overflow int");
+  o.rows = (int)outRowsSz;
+  if (o.rows > 0 && (size_t)o.width > std::numeric_limits<size_t>::max() / (size_t)o.rows)
+    throw std::runtime_error("rf3Join: output cell count overflows size_t");
   const size_t totalCells = (size_t)o.rows * (size_t)o.width;
   o.msa.resize(totalCells);
   o.ins.resize(totalCells);
@@ -2270,6 +2298,7 @@ inline Rf3Msa rf3Join(const Rf3Msa& a, const Rf3Msa& b) {
   o.tax.reserve((size_t)o.rows);
   o.anyPaired.reserve((size_t)o.rows);
   auto put = [&](int to, const Rf3Msa& m, int from, int off) {
+    if (m.width <= 0) return;
     const size_t d = (size_t)to * (size_t)o.width + (size_t)off;
     const size_t s = (size_t)from * (size_t)m.width;
     std::memcpy(o.msa.data() + d, m.msa.data() + s, (size_t)m.width * sizeof(int));
@@ -2277,6 +2306,7 @@ inline Rf3Msa rf3Join(const Rf3Msa& a, const Rf3Msa& b) {
     std::memcpy(o.padded.data() + d, m.padded.data() + s, (size_t)m.width);
   };
   auto fillGap = [&](int to, int off, int len) {
+    if (len <= 0) return;
     const size_t d = (size_t)to * (size_t)o.width + (size_t)off;
     std::fill(o.msa.data() + d, o.msa.data() + d + len, MSA_GAP);
     std::memset(o.ins.data() + d, 0, (size_t)len * sizeof(int));
@@ -2309,8 +2339,11 @@ inline Rf3Msa rf3Join(const Rf3Msa& a, const Rf3Msa& b) {
 // the dense join over the entities, back into each entity's own columns (with its isPaired)
 inline std::vector<Rf3Msa> rf3JoinByTaxId(const std::vector<Rf3Msa>& msas) {
   if (msas.empty()) return {};
+  for (const auto& m : msas) validateRf3Msa(m, "rf3JoinByTaxId");
   const auto plan = rf3_detail::joinEntitiesByIndex(msas, char{}, false);
   const size_t nPaired = plan.pairedRows.size();
+  if (nPaired > (size_t)INT_MAX || plan.depth > (size_t)INT_MAX - nPaired)
+    throw std::runtime_error("rf3JoinByTaxId: output rows overflow int");
   const int outRows = (int)(nPaired + plan.depth);
   std::vector<Rf3Msa> result;
   result.reserve(msas.size());
@@ -2332,42 +2365,46 @@ inline std::vector<Rf3Msa> rf3JoinByTaxId(const std::vector<Rf3Msa>& msas) {
     Rf3Msa m;
     m.width = src.width;
     m.rows = outRows;
+    if (m.rows > 0 && (size_t)m.width > std::numeric_limits<size_t>::max() / (size_t)m.rows)
+      throw std::runtime_error("rf3JoinByTaxId: output cell count overflows size_t");
     const size_t total = (size_t)m.rows * (size_t)m.width;
     m.msa.resize(total);
     m.ins.resize(total);
     m.padded.resize(total);
     m.isPaired.assign(total, 0);
-    int r = 0;
-    for (int32_t p : plan.pairedRows) {
-      const size_t d = (size_t)r * (size_t)m.width;
-      const int32_t sr = col[(size_t)p];
-      if (sr >= 0) {
-        const size_t s = (size_t)sr * (size_t)src.width;
+    if (m.width > 0) {
+      int r = 0;
+      for (int32_t p : plan.pairedRows) {
+        const size_t d = (size_t)r * (size_t)m.width;
+        const int32_t sr = col[(size_t)p];
+        if (sr >= 0) {
+          const size_t s = (size_t)sr * (size_t)src.width;
+          std::memcpy(m.msa.data() + d, src.msa.data() + s, (size_t)m.width * sizeof(int));
+          std::memcpy(m.ins.data() + d, src.ins.data() + s, (size_t)m.width * sizeof(int));
+          std::memcpy(m.padded.data() + d, src.padded.data() + s, (size_t)m.width);
+          rf3_detail::invertBoolBytes(m.isPaired.data() + d, src.padded.data() + s, m.width, use512Inv, use256Inv);
+        } else {
+          std::fill(m.msa.data() + d, m.msa.data() + d + m.width, MSA_GAP);
+          std::memset(m.ins.data() + d, 0, (size_t)m.width * sizeof(int));
+          std::memset(m.padded.data() + d, 1, (size_t)m.width);
+        }
+        ++r;
+      }
+      for (int32_t u : plan.keep[e]) {
+        const size_t d = (size_t)r * (size_t)m.width;
+        const size_t s = (size_t)col[(size_t)u] * (size_t)src.width;
         std::memcpy(m.msa.data() + d, src.msa.data() + s, (size_t)m.width * sizeof(int));
         std::memcpy(m.ins.data() + d, src.ins.data() + s, (size_t)m.width * sizeof(int));
-        std::memcpy(m.padded.data() + d, src.padded.data() + s, (size_t)m.width);
-        rf3_detail::invertBoolBytes(m.isPaired.data() + d, src.padded.data() + s, m.width, use512Inv, use256Inv);
-      } else {
-        std::fill(m.msa.data() + d, m.msa.data() + d + m.width, MSA_GAP);
-        std::memset(m.ins.data() + d, 0, (size_t)m.width * sizeof(int));
-        std::memset(m.padded.data() + d, 1, (size_t)m.width);
+        std::memset(m.padded.data() + d, 0, (size_t)m.width);
+        ++r;
       }
-      ++r;
-    }
-    for (int32_t u : plan.keep[e]) {
-      const size_t d = (size_t)r * (size_t)m.width;
-      const size_t s = (size_t)col[(size_t)u] * (size_t)src.width;
-      std::memcpy(m.msa.data() + d, src.msa.data() + s, (size_t)m.width * sizeof(int));
-      std::memcpy(m.ins.data() + d, src.ins.data() + s, (size_t)m.width * sizeof(int));
-      std::memset(m.padded.data() + d, 0, (size_t)m.width);
-      ++r;
-    }
-    if (r < m.rows) {
-      const size_t d = (size_t)r * (size_t)m.width;
-      const size_t rem = (size_t)(m.rows - r) * (size_t)m.width;
-      std::fill(m.msa.data() + d, m.msa.data() + d + rem, MSA_GAP);
-      std::memset(m.ins.data() + d, 0, rem * sizeof(int));
-      std::memset(m.padded.data() + d, 1, rem);
+      if (r < m.rows) {
+        const size_t d = (size_t)r * (size_t)m.width;
+        const size_t rem = (size_t)(m.rows - r) * (size_t)m.width;
+        std::fill(m.msa.data() + d, m.msa.data() + d + rem, MSA_GAP);
+        std::memset(m.ins.data() + d, 0, rem * sizeof(int));
+        std::memset(m.padded.data() + d, 1, rem);
+      }
     }
     result.push_back(std::move(m));
   }
@@ -2398,6 +2435,7 @@ LF_PART_FN(6) bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequenc
 #if LF_PART_HAS(6)
 {
   const int T = b.tokens;
+  if (T < 0) throw std::runtime_error("applyRf3Msa: negative batch token count");
   using EntKey = std::tuple<std::string_view, std::string_view, std::string_view, std::string_view, std::string_view>;
   std::vector<EntKey> keys;
   std::vector<rf3_detail::CompactMsa> entities;
@@ -2427,6 +2465,11 @@ LF_PART_FN(6) bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequenc
     chainEntity.push_back({(int)c, eIdx});
   }
   if (entitySpecs.empty()) return false;
+  const size_t tSz = (size_t)T;
+  if (b.msa.size() < tSz || b.aatype.size() < tSz || b.asymId.size() < tSz ||
+      b.residueIndex.size() < tSz || b.seqMask.size() < tSz ||
+      b.profile.size() < tSz * RESTYPES || b.deletionMean.size() < tSz)
+    throw std::runtime_error("applyRf3Msa: batch parallel arrays shorter than token count");
   const size_t nEnt = entitySpecs.size();
   {
     std::vector<std::vector<rf3_detail::RecSlice>> entityKept;
@@ -2586,7 +2629,8 @@ LF_PART_FN(6) bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequenc
     int colMax = -1;
     for (int t = 0; t < T; ++t) {
       if (b.seqMask[(size_t)t] > 0 && chainOf[(size_t)t] == c + 1 && !atomised[(size_t)t]) {
-        const int col = b.residueIndex[(size_t)t] - 1;
+        const int64_t col64 = (int64_t)b.residueIndex[(size_t)t] - 1;
+        const int col = (col64 >= 0 && col64 <= INT_MAX) ? (int)col64 : -1;
         sel.push_back(t);
         selCols.push_back(col);
         if (col > colMax) colMax = col;
