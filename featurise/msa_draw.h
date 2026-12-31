@@ -36,7 +36,7 @@ inline std::vector<int> msaDraw(uint64_t seed, int pass, int rows, int count) {
   std::vector<int> order(rows);
   for (int r = 0; r < rows; ++r) order[r] = r;
   if (rows <= count) return order;
-  uint32_t state = msaMix32(msaMix32((uint32_t)seed ^ msaMix32((uint32_t)(seed >> 32))) + (uint32_t)(pass + 1) * 0x9e3779b9u);
+  uint32_t state = msaMix32(msaMix32((uint32_t)seed ^ msaMix32((uint32_t)(seed >> 32))) + ((uint32_t)pass + 1u) * 0x9e3779b9u);
   for (int at = 0; at < count; ++at) {
     state += 0x9e3779b9u;
     uint32_t span = (uint32_t)(rows - at);
@@ -54,7 +54,7 @@ inline uint32_t msaSeedKey(uint64_t seed) { return msaMix32((uint32_t)seed ^ msa
 // - at most cutoff of them (its sample_cutoff; --max-msa)
 inline std::vector<int> msaNativeRows(uint64_t seed, int pass, int rows, int cutoff = INT32_MAX) {
   if (rows <= 0 || cutoff <= 0) return {};
-  uint32_t state = msaMix32(msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u + 0x632be5abu);
+  uint32_t state = msaMix32(msaSeedKey(seed) + ((uint32_t)pass + 1u) * 0x9e3779b9u + 0x632be5abu);
   auto next = [&]() { state += 0x9e3779b9u; return msaMix32(state); };
   const int count = std::min(cutoff, 1 + (int)(((uint64_t)next() * (uint32_t)rows) >> 32));
   std::vector<int> order(rows);
@@ -76,7 +76,7 @@ inline bool mcDropoutApplies(uint64_t seed, double odds) {
   return msaMix32(msaSeedKey(seed) ^ 0x2545f491u) < (uint32_t)std::floor(odds * 4294967296.0);
 }
 inline uint32_t mcDropoutKey(uint64_t seed, int pass) {
-  return msaMix32(msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u + 0x6d2b79f5u);
+  return msaMix32(msaSeedKey(seed) + ((uint32_t)pass + 1u) * 0x9e3779b9u + 0x6d2b79f5u);
 }
 inline uint32_t mcDropoutThreshold(double rate) {
   if (!(rate > 0.0)) return 0u;
@@ -278,13 +278,18 @@ inline void unpackPackedSpan(const int32_t* p, size_t cnt, int* codes, float* de
 inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows, size_t n, const std::vector<int>& chainOf,
                                               int chains) {
   if (rows <= 0 || n == 0 || chains <= 0) return {};
-  std::vector<uint8_t> occ((size_t)rows * (size_t)chains, 0);
+  if (chainOf.size() < n)
+    throw std::out_of_range("msaChainOccupancy: chainOf shorter than n");
+  if (!pool.packed && (!pool.codes || !pool.mask))
+    throw std::invalid_argument("msaChainOccupancy: null pool codes or mask");
   struct Span { int chain; size_t beg, len; };
   Span stackSpans[16];
   std::vector<Span> heapSpans;
   size_t nSpans = 0;
   for (size_t i = 0; i < n;) {
     const int c = chainOf[i];
+    if (c < 0 || c >= chains)
+      throw std::out_of_range("msaChainOccupancy: chain index out of range");
     size_t j = i + 1;
     while (j < n && chainOf[j] == c) ++j;
     if (heapSpans.empty() && nSpans < 16) {
@@ -299,6 +304,7 @@ inline std::vector<uint8_t> msaChainOccupancy(const MsaPoolView& pool, int rows,
     }
     i = j;
   }
+  std::vector<uint8_t> occ((size_t)rows * (size_t)chains, 0);
   const Span* sp = heapSpans.empty() ? stackSpans : heapSpans.data();
   if (pool.packed) {
 #if LF_MSA_DRAW_X86_AVX2
@@ -376,7 +382,7 @@ inline std::vector<int> msaSlotSources(const std::vector<int>& chosen, const std
   std::vector<uint8_t> picked((size_t)rows, 0);
   for (int r : chosen) if (r >= 0 && r < rows) picked[(size_t)r] = 1;
   std::vector<int> donors;
-  const uint32_t seedBase = msaSeedKey(seed) + (uint32_t)(pass + 1) * 0x9e3779b9u;
+  const uint32_t seedBase = msaSeedKey(seed) + ((uint32_t)pass + 1u) * 0x9e3779b9u;
   const uint8_t* const pickedPtr = picked.data();
   const int* const chPtr = chosen.data();
   if (!shuffle) {
@@ -432,15 +438,28 @@ inline std::vector<int> msaSlotSources(const std::vector<int>& chosen, const std
 inline void unpackSlotRow(const MsaPoolView& pool, int row, const int* src, const std::vector<int>& chainOf, int chains,
                           size_t n, int* codes, float* deletion, float* mask, int* tc, float* td, float* tm,
                           int* paired = nullptr) {
-  (void)chains; (void)tc; (void)td; (void)tm;
+  (void)tc; (void)td; (void)tm;
+  if (n == 0) return;
+  if (chains <= 0)
+    throw std::invalid_argument("unpackSlotRow: chains must be positive");
+  if (!src || !codes || !deletion || !mask)
+    throw std::invalid_argument("unpackSlotRow: null src or output buffer");
+  if (chainOf.size() < n)
+    throw std::out_of_range("unpackSlotRow: chainOf shorter than n");
+  if (!pool.packed && (!pool.codes || !pool.deletion || !pool.mask))
+    throw std::invalid_argument("unpackSlotRow: null pool buffer");
   const int* const co = chainOf.data();
   if (pool.packed) {
     const int32_t* const base = pool.packed;
     for (size_t i = 0; i < n;) {
       const int c = co[i];
+      if (c < 0 || c >= chains)
+        throw std::out_of_range("unpackSlotRow: chain index out of range");
+      const int sr = src[c];
+      if (sr < 0)
+        throw std::out_of_range("unpackSlotRow: negative source row");
       size_t j = i + 1;
       while (j < n && co[j] == c) ++j;
-      const int sr = src[c];
       const int32_t* const pRow = base + (size_t)sr * n + i;
       msa_draw_detail::unpackPackedSpan(pRow, j - i, codes + i, deletion + i, mask + i,
                                         paired ? paired + i : nullptr, sr != row);
@@ -450,10 +469,14 @@ inline void unpackSlotRow(const MsaPoolView& pool, int row, const int* src, cons
   }
   for (size_t i = 0; i < n;) {
     const int c = co[i];
+    if (c < 0 || c >= chains)
+      throw std::out_of_range("unpackSlotRow: chain index out of range");
+    const int sr = src[c];
+    if (sr < 0)
+      throw std::out_of_range("unpackSlotRow: negative source row");
     size_t j = i + 1;
     while (j < n && co[j] == c) ++j;
-    const size_t sr = (size_t)src[c];
-    const size_t at = sr * n + i;
+    const size_t at = (size_t)sr * n + i;
     const size_t cnt = j - i;
     std::memcpy(codes + i, pool.codes + at, cnt * sizeof(int));
     std::memcpy(deletion + i, pool.deletion + at, cnt * sizeof(float));
