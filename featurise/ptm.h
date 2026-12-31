@@ -352,6 +352,384 @@ inline void accumBlock(const float* term, int n, int nc, const int* rowIdx, int 
   }
 }
 
+
+// Bit-exact single-precision expf fast path for interfaceTerm softmax (x <= 0):
+// evaluates 2^(n/16) * poly6(r) in IEEE-754 double (~2e-15 rel error) and certifies
+// the double->float rounding distance directly from the low 29 mantissa bits of y
+// (rejecting lanes within +-0.0039 ULP of a float32 midpoint, >1.7x glibc >= 2.27 /
+// Apple libm max 0.5023 ULP error), falling back to scalar std::exp(float) on
+// near-midpoints, subnormals, NaN/Inf, or non-FE_TONEAREST rounding.
+#if (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))) || defined(__APPLE__)
+#define LF_PTM_ZIV_EXPF 1
+#else
+#define LF_PTM_ZIV_EXPF 0
+#endif
+
+#if LF_PTM_ZIV_EXPF && LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+// Keep all the target helpers under the same contraction options as their
+// callers, including the standalone exp checks. Explicit FMAs are intentional.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
+inline bool isRoundNearest() noexcept {
+#if defined(__SSE2__) && !defined(__CUDACC__)
+  return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
+#else
+  return std::fegetround() == FE_TONEAREST;
+#endif
+}
+
+alignas(64) inline constexpr double kExp2Tab16[16] = {
+  0x1.0000000000000p+0, 0x1.0b5586cf9890fp+0, 0x1.172b83c7d517bp+0, 0x1.2387a6e756238p+0,
+  0x1.306fe0a31b715p+0, 0x1.3dea64c123422p+0, 0x1.4bfdad5362a27p+0, 0x1.5ab07dd485429p+0,
+  0x1.6a09e667f3bcdp+0, 0x1.7a11473eb0187p+0, 0x1.8ace5422aa0dbp+0, 0x1.9c49182a3f090p+0,
+  0x1.ae89f995ad3adp+0, 0x1.c199bdd85529cp+0, 0x1.d5818dcfba487p+0, 0x1.ea4afa2a490dap+0,
+};
+inline constexpr double kInvLn2_16 = 0x1.71547652b82fep+4;
+inline constexpr double kLn2_16Hi  = 0x1.62e42fee00000p-5;
+inline constexpr double kLn2_16Lo  = 0x1.a39ef00000000p-37;
+
+inline int expSimdLevel() noexcept {
+  static const int lvl = []() noexcept -> int {
+#if LF_SIMD_X86_AVX512_CAPABLE
+    if (lf::detail::hasAvx512F() && __builtin_cpu_supports("fma") != 0) return 2;
+#endif
+    if (lf::detail::hasAvx2() && __builtin_cpu_supports("fma") != 0) return 1;
+    return 0;
+  }();
+  return lvl;
+}
+
+#if LF_SIMD_X86_AVX512_CAPABLE
+__attribute__((target("avx512f,fma"), always_inline))
+inline float rowMaxAvx512Inline(const float* l, int bins) noexcept {
+  int k = 0;
+  if (bins >= 16) {
+    __m512 vmax = _mm512_set1_ps(-INFINITY);
+    for (; k + 16 <= bins; k += 16) vmax = _mm512_max_ps(_mm512_loadu_ps(l + k), vmax);
+    const __m256 vHi8 = _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(vmax), 1));
+    const __m256 v8 = _mm256_max_ps(vHi8, _mm512_castps512_ps256(vmax));
+    const __m128 v4 = _mm_max_ps(_mm256_extractf128_ps(v8, 1), _mm256_castps256_ps128(v8));
+    const __m128 v2 = _mm_max_ps(_mm_movehl_ps(v4, v4), v4);
+    float mx = _mm_cvtss_f32(_mm_max_ss(_mm_shuffle_ps(v2, v2, 1), v2));
+    for (; k < bins; ++k) mx = std::max(mx, l[k]);
+    return mx;
+  }
+  float mx = -INFINITY;
+  for (; k < bins; ++k) mx = std::max(mx, l[k]);
+  return mx;
+}
+
+__attribute__((target("avx512f,fma"), always_inline))
+inline __m256 exp8Avx512ZivReg(__m256 xf, __m512d tLo, __m512d tHi) noexcept {
+  const __m256 vMinX = _mm256_set1_ps(-87.0f);
+  const __m256 vMaxX = _mm256_set1_ps(0.0f);
+  // Invalid lanes are recomputed below. Keep them out of the polynomial
+  // and integer conversion even when another lane can use the fast path.
+  const __m256 valid = _mm256_and_ps(_mm256_cmp_ps(xf, vMinX, _CMP_GE_OQ),
+                               _mm256_cmp_ps(xf, vMaxX, _CMP_LE_OQ));
+  const int inRangeM = _mm256_movemask_ps(valid);
+  const __m512d xd = _mm512_cvtps_pd(_mm256_and_ps(valid, xf));
+  const __m512d n = _mm512_roundscale_pd(_mm512_mul_pd(xd, _mm512_set1_pd(kInvLn2_16)),
+                                         _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m512d r = _mm512_fnmadd_pd(n, _mm512_set1_pd(kLn2_16Lo),
+                                     _mm512_fnmadd_pd(n, _mm512_set1_pd(kLn2_16Hi), xd));
+  __m512d p = _mm512_fmadd_pd(_mm512_set1_pd(1.0 / 720.0), r, _mm512_set1_pd(1.0 / 120.0));
+  p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 24.0));
+  p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 6.0));
+  p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(0.5));
+  const __m512d vOne = _mm512_set1_pd(1.0);
+  p = _mm512_fmadd_pd(p, r, vOne);
+  p = _mm512_fmadd_pd(p, r, vOne);
+  const __m512i ni = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(n));
+  const __m512i j = _mm512_and_si512(ni, _mm512_set1_epi64(15));
+  const __m512i kShift = _mm512_slli_epi64(_mm512_srai_epi64(ni, 4), 52);
+  const __m512d tab = _mm512_permutex2var_pd(tLo, j, tHi);
+  const __m512d tp = _mm512_mul_pd(tab, p);
+  const __m512i yBits = _mm512_add_epi64(_mm512_castpd_si512(tp), kShift);
+  const __m256 yf = _mm512_cvtpd_ps(_mm512_castsi512_pd(yBits));
+  // Float32 midpoint in double mantissa is low 29 bits == 0x10000000.
+  // Reject lanes inside [0x0FE00000, 0x10200000) (+-0.0039 ULP around midpoint).
+  const __m512i dMid = _mm512_and_si512(_mm512_sub_epi64(yBits, _mm512_set1_epi64(0x0FE00000LL)),
+                                        _mm512_set1_epi64(0x1FFFFFFFLL));
+  const int safeM = (int)_mm512_cmpge_epu64_mask(dMid, _mm512_set1_epi64(0x00400000LL));
+  const int okM = inRangeM & safeM;
+  if (__builtin_expect(okM == 0xFF, 1)) return yf;
+  alignas(32) float xb[8], yb[8];
+  _mm256_store_ps(xb, xf);
+  _mm256_store_ps(yb, yf);
+  unsigned bad = (unsigned)(~okM) & 0xFFu;
+  while (bad) {
+    const int b = __builtin_ctz(bad);
+    bad &= bad - 1u;
+    yb[b] = std::exp(xb[b]);
+  }
+  return _mm256_load_ps(yb);
+}
+
+// Standalone helper for exhaustive verification
+__attribute__((target("avx512f,fma")))
+inline void expSubAvx512Ziv(const float* __restrict__ l, int len, float mx, float* __restrict__ out) noexcept {
+  const __m256 vMx = _mm256_set1_ps(mx);
+  const __m512d tLo = _mm512_load_pd(kExp2Tab16);
+  const __m512d tHi = _mm512_load_pd(kExp2Tab16 + 8);
+  int k = 0;
+  for (; k + 8 <= len; k += 8) {
+    _mm256_storeu_ps(out + k, exp8Avx512ZivReg(_mm256_sub_ps(_mm256_loadu_ps(l + k), vMx), tLo, tHi));
+  }
+  for (; k < len; ++k) out[k] = std::exp(l[k] - mx);
+}
+
+__attribute__((target("avx512f,fma"), always_inline))
+inline void transpose8x8(__m256& r0, __m256& r1, __m256& r2, __m256& r3,
+                         __m256& r4, __m256& r5, __m256& r6, __m256& r7) noexcept {
+  const __m256 t0 = _mm256_unpacklo_ps(r0, r1), t1 = _mm256_unpackhi_ps(r0, r1);
+  const __m256 t2 = _mm256_unpacklo_ps(r2, r3), t3 = _mm256_unpackhi_ps(r2, r3);
+  const __m256 t4 = _mm256_unpacklo_ps(r4, r5), t5 = _mm256_unpackhi_ps(r4, r5);
+  const __m256 t6 = _mm256_unpacklo_ps(r6, r7), t7 = _mm256_unpackhi_ps(r6, r7);
+  const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+  r0 = _mm256_permute2f128_ps(s0, s4, 0x20);
+  r1 = _mm256_permute2f128_ps(s1, s5, 0x20);
+  r2 = _mm256_permute2f128_ps(s2, s6, 0x20);
+  r3 = _mm256_permute2f128_ps(s3, s7, 0x20);
+  r4 = _mm256_permute2f128_ps(s0, s4, 0x31);
+  r5 = _mm256_permute2f128_ps(s1, s5, 0x31);
+  r6 = _mm256_permute2f128_ps(s2, s6, 0x31);
+  r7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+}
+
+// Entire span processed in vertical 8-row SIMD with exact non-FMA w += e * t[k] in k = 0..bins-1 order.
+__attribute__((target("avx512f,fma")))
+inline void interfaceSpanAvx512(const float* __restrict__ logits, size_t rowBase, int bins,
+                                const float* __restrict__ t, int beg, int end,
+                                float* __restrict__ outRow) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d tLo = _mm512_load_pd(kExp2Tab16);
+  const __m512d tHi = _mm512_load_pd(kExp2Tab16 + 8);
+  int j = beg;
+  for (; j + 8 <= end; j += 8) {
+    const float* l0 = logits + (rowBase + (size_t)(j + 0)) * bins;
+    const float* l1 = logits + (rowBase + (size_t)(j + 1)) * bins;
+    const float* l2 = logits + (rowBase + (size_t)(j + 2)) * bins;
+    const float* l3 = logits + (rowBase + (size_t)(j + 3)) * bins;
+    const float* l4 = logits + (rowBase + (size_t)(j + 4)) * bins;
+    const float* l5 = logits + (rowBase + (size_t)(j + 5)) * bins;
+    const float* l6 = logits + (rowBase + (size_t)(j + 6)) * bins;
+    const float* l7 = logits + (rowBase + (size_t)(j + 7)) * bins;
+    const __m256 vMx = _mm256_set_ps(
+        rowMaxAvx512Inline(l7, bins), rowMaxAvx512Inline(l6, bins),
+        rowMaxAvx512Inline(l5, bins), rowMaxAvx512Inline(l4, bins),
+        rowMaxAvx512Inline(l3, bins), rowMaxAvx512Inline(l2, bins),
+        rowMaxAvx512Inline(l1, bins), rowMaxAvx512Inline(l0, bins));
+    __m256 vTot = _mm256_setzero_ps();
+    __m256 vW = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 8 <= bins; k += 8) {
+      __m256 r0 = _mm256_loadu_ps(l0 + k), r1 = _mm256_loadu_ps(l1 + k);
+      __m256 r2 = _mm256_loadu_ps(l2 + k), r3 = _mm256_loadu_ps(l3 + k);
+      __m256 r4 = _mm256_loadu_ps(l4 + k), r5 = _mm256_loadu_ps(l5 + k);
+      __m256 r6 = _mm256_loadu_ps(l6 + k), r7 = _mm256_loadu_ps(l7 + k);
+      transpose8x8(r0, r1, r2, r3, r4, r5, r6, r7);
+      const __m256 e0 = exp8Avx512ZivReg(_mm256_sub_ps(r0, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, e0);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(e0, _mm256_set1_ps(t[k + 0])));
+      const __m256 e1 = exp8Avx512ZivReg(_mm256_sub_ps(r1, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, e1);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(e1, _mm256_set1_ps(t[k + 1])));
+      const __m256 e2 = exp8Avx512ZivReg(_mm256_sub_ps(r2, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, e2);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(e2, _mm256_set1_ps(t[k + 2])));
+      const __m256 e3 = exp8Avx512ZivReg(_mm256_sub_ps(r3, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, e3);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(e3, _mm256_set1_ps(t[k + 3])));
+      const __m256 e4 = exp8Avx512ZivReg(_mm256_sub_ps(r4, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, e4);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(e4, _mm256_set1_ps(t[k + 4])));
+      const __m256 e5 = exp8Avx512ZivReg(_mm256_sub_ps(r5, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, e5);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(e5, _mm256_set1_ps(t[k + 5])));
+      const __m256 e6 = exp8Avx512ZivReg(_mm256_sub_ps(r6, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, e6);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(e6, _mm256_set1_ps(t[k + 6])));
+      const __m256 e7 = exp8Avx512ZivReg(_mm256_sub_ps(r7, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, e7);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(e7, _mm256_set1_ps(t[k + 7])));
+    }
+    for (; k < bins; ++k) {
+      const __m256 rk = _mm256_set_ps(l7[k], l6[k], l5[k], l4[k], l3[k], l2[k], l1[k], l0[k]);
+      const __m256 ek = exp8Avx512ZivReg(_mm256_sub_ps(rk, vMx), tLo, tHi);
+      vTot = _mm256_add_ps(vTot, ek);
+      vW = _mm256_add_ps(vW, _mm256_mul_ps(ek, _mm256_set1_ps(t[k])));
+    }
+    _mm256_storeu_ps(outRow + j, _mm256_div_ps(vW, vTot));
+  }
+  for (; j < end; ++j) {
+    const float* l = logits + (rowBase + (size_t)j) * bins;
+    const float mx = rowMaxAvx512Inline(l, bins);
+    const __m256 vMx = _mm256_set1_ps(mx);
+    float total = 0.f, w = 0.f;
+    int k = 0;
+    alignas(32) float eb[8];
+    for (; k + 8 <= bins; k += 8) {
+      _mm256_store_ps(eb, exp8Avx512ZivReg(_mm256_sub_ps(_mm256_loadu_ps(l + k), vMx), tLo, tHi));
+      for (int m = 0; m < 8; ++m) { const float e = eb[m]; total += e; w += e * t[k + m]; }
+    }
+    for (; k < bins; ++k) { const float e = std::exp(l[k] - mx); total += e; w += e * t[k]; }
+    outRow[j] = w / total;
+  }
+}
+#endif
+
+__attribute__((target("avx2,fma"), always_inline))
+inline float rowMaxAvx2Inline(const float* l, int bins) noexcept {
+  int k = 0;
+  if (bins >= 8) {
+    __m256 vmax = _mm256_set1_ps(-INFINITY);
+    for (; k + 8 <= bins; k += 8) vmax = _mm256_max_ps(_mm256_loadu_ps(l + k), vmax);
+    const __m128 v4 = _mm_max_ps(_mm256_extractf128_ps(vmax, 1), _mm256_castps256_ps128(vmax));
+    const __m128 v2 = _mm_max_ps(_mm_movehl_ps(v4, v4), v4);
+    float mx = _mm_cvtss_f32(_mm_max_ss(_mm_shuffle_ps(v2, v2, 1), v2));
+    for (; k < bins; ++k) mx = std::max(mx, l[k]);
+    return mx;
+  }
+  float mx = -INFINITY;
+  for (; k < bins; ++k) mx = std::max(mx, l[k]);
+  return mx;
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+inline __m128 exp4Avx2ZivReg(__m128 xf) noexcept {
+  const __m128 vMinX = _mm_set1_ps(-87.0f);
+  const __m128 vMaxX = _mm_set1_ps(0.0f);
+  // Invalid lanes are recomputed below. Keep them out of the polynomial
+  // and integer conversion even when another lane can use the fast path.
+  const __m128 valid = _mm_and_ps(_mm_cmp_ps(xf, vMinX, _CMP_GE_OQ),
+                               _mm_cmp_ps(xf, vMaxX, _CMP_LE_OQ));
+  const int inRangeM = _mm_movemask_ps(valid);
+  const __m256d xd = _mm256_cvtps_pd(_mm_and_ps(valid, xf));
+  const __m256d n = _mm256_round_pd(_mm256_mul_pd(xd, _mm256_set1_pd(kInvLn2_16)),
+                                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d r = _mm256_fnmadd_pd(n, _mm256_set1_pd(kLn2_16Lo),
+                                     _mm256_fnmadd_pd(n, _mm256_set1_pd(kLn2_16Hi), xd));
+  __m256d p = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 720.0), r, _mm256_set1_pd(1.0 / 120.0));
+  p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 24.0));
+  p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 6.0));
+  p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(0.5));
+  const __m256d vOne = _mm256_set1_pd(1.0);
+  p = _mm256_fmadd_pd(p, r, vOne);
+  p = _mm256_fmadd_pd(p, r, vOne);
+  const __m128i ni32 = _mm256_cvtpd_epi32(n);
+  const __m128i j32 = _mm_and_si128(ni32, _mm_set1_epi32(15));
+  const __m256i kShift = _mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm_srai_epi32(ni32, 4)), 52);
+  alignas(16) int32_t jarr[4];
+  _mm_store_si128(reinterpret_cast<__m128i*>(jarr), j32);
+  const __m256d tab = _mm256_set_pd(kExp2Tab16[jarr[3]], kExp2Tab16[jarr[2]], kExp2Tab16[jarr[1]], kExp2Tab16[jarr[0]]);
+  const __m256d tp = _mm256_mul_pd(tab, p);
+  const __m256i yBits = _mm256_add_epi64(_mm256_castpd_si256(tp), kShift);
+  const __m128 yf = _mm256_cvtpd_ps(_mm256_castsi256_pd(yBits));
+  // Signed compare on [0, 2^29-1] works identically to unsigned since bit 63 is 0 after & 0x1FFFFFFF.
+  const __m256i dMid = _mm256_and_si256(_mm256_sub_epi64(yBits, _mm256_set1_epi64x(0x0FE00000LL)),
+                                        _mm256_set1_epi64x(0x1FFFFFFFLL));
+  const __m256i safeV = _mm256_cmpgt_epi64(dMid, _mm256_set1_epi64x(0x003FFFFFLL));
+  const int safeM = _mm256_movemask_pd(_mm256_castsi256_pd(safeV));
+  const int okM = inRangeM & safeM;
+  if (__builtin_expect(okM == 0xF, 1)) return yf;
+  alignas(16) float xb[4], yb[4];
+  _mm_store_ps(xb, xf);
+  _mm_store_ps(yb, yf);
+  unsigned bad = (unsigned)(~okM) & 0xFu;
+  while (bad) {
+    const int b = __builtin_ctz(bad);
+    bad &= bad - 1u;
+    yb[b] = std::exp(xb[b]);
+  }
+  return _mm_load_ps(yb);
+}
+
+__attribute__((target("avx2,fma")))
+inline void expSubAvx2Ziv(const float* __restrict__ l, int len, float mx, float* __restrict__ out) noexcept {
+  const __m128 vMx = _mm_set1_ps(mx);
+  int k = 0;
+  for (; k + 4 <= len; k += 4) {
+    _mm_storeu_ps(out + k, exp4Avx2ZivReg(_mm_sub_ps(_mm_loadu_ps(l + k), vMx)));
+  }
+  for (; k < len; ++k) out[k] = std::exp(l[k] - mx);
+}
+
+__attribute__((target("avx2,fma")))
+inline void interfaceSpanAvx2(const float* __restrict__ logits, size_t rowBase, int bins,
+                              const float* __restrict__ t, int beg, int end,
+                              float* __restrict__ outRow) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  int j = beg;
+  for (; j + 4 <= end; j += 4) {
+    const float* l0 = logits + (rowBase + (size_t)(j + 0)) * bins;
+    const float* l1 = logits + (rowBase + (size_t)(j + 1)) * bins;
+    const float* l2 = logits + (rowBase + (size_t)(j + 2)) * bins;
+    const float* l3 = logits + (rowBase + (size_t)(j + 3)) * bins;
+    const __m128 vMx = _mm_set_ps(
+        rowMaxAvx2Inline(l3, bins), rowMaxAvx2Inline(l2, bins),
+        rowMaxAvx2Inline(l1, bins), rowMaxAvx2Inline(l0, bins));
+    __m128 vTot = _mm_setzero_ps();
+    __m128 vW = _mm_setzero_ps();
+    int k = 0;
+    for (; k + 4 <= bins; k += 4) {
+      __m128 r0 = _mm_loadu_ps(l0 + k), r1 = _mm_loadu_ps(l1 + k);
+      __m128 r2 = _mm_loadu_ps(l2 + k), r3 = _mm_loadu_ps(l3 + k);
+      _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+      const __m128 e0 = exp4Avx2ZivReg(_mm_sub_ps(r0, vMx));
+      vTot = _mm_add_ps(vTot, e0);
+      vW = _mm_add_ps(vW, _mm_mul_ps(e0, _mm_set1_ps(t[k + 0])));
+      const __m128 e1 = exp4Avx2ZivReg(_mm_sub_ps(r1, vMx));
+      vTot = _mm_add_ps(vTot, e1);
+      vW = _mm_add_ps(vW, _mm_mul_ps(e1, _mm_set1_ps(t[k + 1])));
+      const __m128 e2 = exp4Avx2ZivReg(_mm_sub_ps(r2, vMx));
+      vTot = _mm_add_ps(vTot, e2);
+      vW = _mm_add_ps(vW, _mm_mul_ps(e2, _mm_set1_ps(t[k + 2])));
+      const __m128 e3 = exp4Avx2ZivReg(_mm_sub_ps(r3, vMx));
+      vTot = _mm_add_ps(vTot, e3);
+      vW = _mm_add_ps(vW, _mm_mul_ps(e3, _mm_set1_ps(t[k + 3])));
+    }
+    for (; k < bins; ++k) {
+      const __m128 rk = _mm_set_ps(l3[k], l2[k], l1[k], l0[k]);
+      const __m128 ek = exp4Avx2ZivReg(_mm_sub_ps(rk, vMx));
+      vTot = _mm_add_ps(vTot, ek);
+      vW = _mm_add_ps(vW, _mm_mul_ps(ek, _mm_set1_ps(t[k])));
+    }
+    _mm_storeu_ps(outRow + j, _mm_div_ps(vW, vTot));
+  }
+  for (; j < end; ++j) {
+    const float* l = logits + (rowBase + (size_t)j) * bins;
+    const float mx = rowMaxAvx2Inline(l, bins);
+    const __m128 vMx = _mm_set1_ps(mx);
+    float total = 0.f, w = 0.f;
+    int k = 0;
+    alignas(16) float eb[4];
+    for (; k + 4 <= bins; k += 4) {
+      _mm_store_ps(eb, exp4Avx2ZivReg(_mm_sub_ps(_mm_loadu_ps(l + k), vMx)));
+      for (int m = 0; m < 4; ++m) { const float e = eb[m]; total += e; w += e * t[k + m]; }
+    }
+    for (; k < bins; ++k) { const float e = std::exp(l[k] - mx); total += e; w += e * t[k]; }
+    outRow[j] = w / total;
+  }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+#endif
+
 }  // namespace detail
 
 // TM-score's d0 for a token count (clipped at 19, as AF3's - below 15 it is undefined)
@@ -453,13 +831,40 @@ inline std::vector<float> tables(const Layout& L, const float* centres, int bins
 
 // the interface term on the host off PAE logits [n x n, bins] (each pair's softmax against its chain pair's table);
 // 0 where either token has no chain. The devices' kernels compute the same (af3 tmChainK, ef2 tmInterfaceK)
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 inline std::vector<float> interfaceTerm(const float* logits, int n, int bins, const Layout& L, const std::vector<float>& tab) {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
   const int nc = L.nc();
   if (n <= 0) return {};
   std::vector<float> out((size_t)n * n, 0.f);
   if (nc <= 0) return out;
   const auto spans = detail::chainSpans(L.of.data(), n, nc);
   if (spans.empty()) return out;
+#if LF_PTM_ZIV_EXPF && LF_PTM_X86_AVX2 && !defined(__CUDACC__)
+  const int simdLvl = (bins >= 4 && detail::isRoundNearest()) ? detail::expSimdLevel() : 0;
+  if (simdLvl > 0) {
+    for (int i = 0; i < n; ++i) {
+      const int a = L.of[i];
+      if (a < 0 || a >= nc) continue;
+      const size_t rowBase = (size_t)i * n;
+      const float* tabRow = tab.data() + (size_t)a * nc * bins;
+      float* outRow = out.data() + rowBase;
+      for (const auto& sp : spans) {
+        const float* t = tabRow + (size_t)sp.chain * bins;
+#if LF_SIMD_X86_AVX512_CAPABLE
+        if (simdLvl == 2) detail::interfaceSpanAvx512(logits, rowBase, bins, t, sp.beg, sp.end, outRow);
+        else
+#endif
+          detail::interfaceSpanAvx2(logits, rowBase, bins, t, sp.beg, sp.end, outRow);
+      }
+    }
+    return out;
+  }
+#endif
   for (int i = 0; i < n; ++i) {
     const int a = L.of[i];
     if (a < 0 || a >= nc) continue;
