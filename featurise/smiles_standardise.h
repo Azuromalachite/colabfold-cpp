@@ -182,6 +182,8 @@ struct RawAdj {
     int pos = 0;
     for (int k = 0; k < (int)g.bonds.size(); ++k) {
       const Bond& b = g.bonds[k];
+      if (b.from < 0 || b.from >= n || b.to < 0 || b.to >= n)
+        throw std::out_of_range("standardise: bond atom index out of range");
       to[pos] = b.to; bond[pos] = k; next[pos] = head[b.from]; head[b.from] = pos++; ++deg[b.from];
       to[pos] = b.from; bond[pos] = k; next[pos] = head[b.to]; head[b.to] = pos++; ++deg[b.to];
     }
@@ -191,12 +193,24 @@ struct RawAdj {
 // ---------------------------------------------------------------- the molecule, as a Graph RDKit's view is read from
 inline int hsOf(const Atom& a) { return a.hasHydrogens ? a.hydrogens : 0; }
 inline void fillBondOrderSums(const Graph& g, double* sums) {
+  const int n = (int)g.atoms.size();
   std::fill_n(sums, g.atoms.size(), 0.0);
-  for (const auto& b : g.bonds) { sums[b.from] += b.order; sums[b.to] += b.order; }
+  for (const auto& b : g.bonds) {
+    if (b.from < 0 || b.from >= n || b.to < 0 || b.to >= n)
+      throw std::out_of_range("standardise: bond atom index out of range");
+    sums[b.from] += b.order;
+    sums[b.to] += b.order;
+  }
 }
 inline std::vector<double> bondOrderSums(const Graph& g) {
+  const int n = (int)g.atoms.size();
   std::vector<double> sums(g.atoms.size(), 0.0);
-  for (const auto& b : g.bonds) { sums[b.from] += b.order; sums[b.to] += b.order; }
+  for (const auto& b : g.bonds) {
+    if (b.from < 0 || b.from >= n || b.to < 0 || b.to >= n)
+      throw std::out_of_range("standardise: bond atom index out of range");
+    sums[b.from] += b.order;
+    sums[b.to] += b.order;
+  }
   return sums;
 }
 inline int kekuleValence(const Graph& g, int i) {
@@ -1773,11 +1787,12 @@ struct Fragment {
   }
 
   static void appendInt(std::string& res, int v) {
-    if (v < 0) { res += '-'; v = -v; }
-    if (v < 10) { res += (char)('0' + v); return; }
+    uint32_t u = (uint32_t)v;
+    if (v < 0) { res += '-'; u = 0u - u; }
+    if (u < 10u) { res += (char)('0' + u); return; }
     char buf[16];
     int k = 0;
-    while (v > 0) { buf[k++] = (char)('0' + (v % 10)); v /= 10; }
+    while (u > 0u) { buf[k++] = (char)('0' + (u % 10u)); u /= 10u; }
     while (k > 0) res += buf[--k];
   }
   void appendAtomSmiles(std::string& res, int a) const {
@@ -1907,6 +1922,7 @@ struct Fragment {
 };
 
 inline std::string fragmentSmiles(const Graph& g) {
+  if (g.atoms.empty()) return "";
   View v = rdkitViewOfGraph(g, nullptr, false, true);   // assignStereochemistry(cleanIt=true), hydrogens as counts
   Fragment f;
   f.ranks = rankMolAtoms(v);
