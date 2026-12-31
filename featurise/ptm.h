@@ -16,6 +16,8 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -818,12 +820,35 @@ inline Layout layout(const int* chainOf, const float* live, int n, const int* co
 // the interface term's weights [nc][nc][bins]: 1 / (1 + centre^2 / d0^2) at d0 of the chain pair's tokens
 // (otherChains: at d0 of the tokens outside the anchor's chain, chai-1's ipTM)
 inline std::vector<float> tables(const Layout& L, const float* centres, int bins, bool otherChains = false) {
+  if (bins < 0) throw std::out_of_range("ptm::tables: negative bins");
+  if (L.ids.size() > (size_t)std::numeric_limits<int>::max())
+    throw std::out_of_range("ptm::tables: chain count exceeds INT_MAX");
   const int nc = L.nc();
-  int total = 0; for (int c : L.count) total += c;
-  std::vector<float> tab((size_t)std::max(nc, 1) * std::max(nc, 1) * bins, 0.f);
+  if (L.count.size() != (size_t)nc)
+    throw std::out_of_range("ptm::tables: L.count size does not match L.nc()");
+  if (nc > 0 && bins > 0 && !centres)
+    throw std::invalid_argument("ptm::tables: null centres pointer");
+  int64_t total = 0;
+  for (int a = 0; a < nc; ++a) {
+    if (L.count[a] < 0) throw std::out_of_range("ptm::tables: negative chain token count");
+    if (total > std::numeric_limits<int64_t>::max() - (int64_t)L.count[a])
+      throw std::overflow_error("ptm::tables: total token count overflow");
+    total += (int64_t)L.count[a];
+  }
+  const size_t dim = (size_t)std::max(nc, 1);
+  if (bins > 0 && (dim > std::numeric_limits<size_t>::max() / dim ||
+                   dim * dim > std::numeric_limits<size_t>::max() / (size_t)bins)) {
+    throw std::overflow_error("ptm::tables: table size overflow");
+  }
+  std::vector<float> tab(dim * dim * (size_t)bins, 0.f);
   for (int a = 0; a < nc; ++a)
     for (int b = 0; b < nc; ++b) {
-      const double d = d0(otherChains ? total - L.count[a] : a == b ? L.count[a] : L.count[a] + L.count[b]);
+      const int64_t pairTokens = otherChains
+          ? total - (int64_t)L.count[a]
+          : (a == b ? (int64_t)L.count[a] : (int64_t)L.count[a] + (int64_t)L.count[b]);
+      if (pairTokens < 0 || pairTokens > std::numeric_limits<int>::max())
+        throw std::overflow_error("ptm::tables: chain pair token count overflow");
+      const double d = d0((int)pairTokens);
       for (int k = 0; k < bins; ++k) tab[((size_t)a * nc + b) * bins + k] = (float)(1 / (1 + (double)centres[k] * centres[k] / (d * d)));
     }
   return tab;
@@ -838,10 +863,28 @@ inline std::vector<float> interfaceTerm(const float* logits, int n, int bins, co
 #if defined(__clang__) && !defined(__CUDACC__)
 #pragma clang fp contract(off)
 #endif
+  if (n < 0) throw std::out_of_range("ptm::interfaceTerm: negative n");
+  if (bins < 0) throw std::out_of_range("ptm::interfaceTerm: negative bins");
+  if (L.ids.size() > (size_t)std::numeric_limits<int>::max())
+    throw std::out_of_range("ptm::interfaceTerm: chain count exceeds INT_MAX");
   const int nc = L.nc();
-  if (n <= 0) return {};
+  if (n == 0) return {};
+  if ((size_t)n > std::numeric_limits<size_t>::max() / (size_t)n)
+    throw std::overflow_error("ptm::interfaceTerm: output size overflow");
   std::vector<float> out((size_t)n * n, 0.f);
   if (nc <= 0) return out;
+  if (L.of.size() < (size_t)n)
+    throw std::out_of_range("ptm::interfaceTerm: L.of shorter than n");
+  if (bins == 0) throw std::out_of_range("ptm::interfaceTerm: bins must be positive");
+  const size_t unc = (size_t)nc;
+  if (unc > std::numeric_limits<size_t>::max() / unc ||
+      unc * unc > std::numeric_limits<size_t>::max() / (size_t)bins) {
+    throw std::overflow_error("ptm::interfaceTerm: table size overflow");
+  }
+  const size_t needTab = unc * unc * (size_t)bins;
+  if (tab.size() < needTab)
+    throw std::out_of_range("ptm::interfaceTerm: tab shorter than nc*nc*bins");
+  if (!logits) throw std::invalid_argument("ptm::interfaceTerm: null logits pointer");
   const auto spans = detail::chainSpans(L.of.data(), n, nc);
   if (spans.empty()) return out;
 #if LF_PTM_ZIV_EXPF && LF_PTM_X86_AVX2 && !defined(__CUDACC__)
@@ -1027,8 +1070,18 @@ inline std::vector<char> frameMask(int n, const int* isLigand, const int* asym, 
 // every live token)
 struct Chains { std::vector<double> pair, ptm, iptm; };
 inline Chains reduceRows(const double* rowSum, int n, const Layout& L, const char* frame) {
+  if (L.ids.size() > (size_t)std::numeric_limits<int>::max())
+    throw std::out_of_range("ptm::reduceRows: chain count exceeds INT_MAX");
   const int nc = L.nc();
   if (!nc) return {};
+  if (n < 0) throw std::out_of_range("ptm::reduceRows: negative n");
+  if (L.count.size() < (size_t)nc)
+    throw std::out_of_range("ptm::reduceRows: L.count shorter than L.nc()");
+  if (n > 0) {
+    if (L.of.size() < (size_t)n)
+      throw std::out_of_range("ptm::reduceRows: L.of shorter than n");
+    if (!rowSum) throw std::invalid_argument("ptm::reduceRows: null rowSum pointer");
+  }
   auto score = [](double x, double y) {
     if (std::isnan(x) || std::isnan(y)) return (double)NAN;
     const double v = std::max(x, y);
@@ -1081,8 +1134,14 @@ inline Chains reduceRows(const double* rowSum, int n, const Layout& L, const cha
 }
 // ...off the whole interface term [n x n]
 inline std::vector<double> rowSums(const float* term, int n, const Layout& L) {
+  if (L.ids.size() > (size_t)std::numeric_limits<int>::max())
+    throw std::out_of_range("ptm::rowSums: chain count exceeds INT_MAX");
+  if (n < 0) throw std::out_of_range("ptm::rowSums: negative n");
   const int nc = L.nc();
-  if (n <= 0 || nc <= 0) return {};
+  if (n == 0 || nc == 0) return {};
+  if (L.of.size() < (size_t)n)
+    throw std::out_of_range("ptm::rowSums: L.of shorter than n");
+  if (!term) throw std::invalid_argument("ptm::rowSums: null term pointer");
   std::vector<double> rows((size_t)n * nc, 0.0);
   const auto spans = detail::chainSpans(L.of.data(), n, nc);
   if (spans.empty()) return rows;
@@ -1121,9 +1180,17 @@ inline std::vector<double> rowSums(const float* term, int n, const Layout& L) {
   return rows;
 }
 inline Chains chainScores(const float* term, int n, const Layout& L, const char* frame) {
+  if (L.ids.size() > (size_t)std::numeric_limits<int>::max())
+    throw std::out_of_range("ptm::chainScores: chain count exceeds INT_MAX");
   const int nc = L.nc();
   if (!nc) return {};
-  if (n <= 0) return reduceRows(nullptr, 0, L, frame);
+  if (n < 0) throw std::out_of_range("ptm::chainScores: negative n");
+  if (L.count.size() < (size_t)nc)
+    throw std::out_of_range("ptm::chainScores: L.count shorter than L.nc()");
+  if (n == 0) return reduceRows(nullptr, 0, L, frame);
+  if (L.of.size() < (size_t)n)
+    throw std::out_of_range("ptm::chainScores: L.of shorter than n");
+  if (!term) throw std::invalid_argument("ptm::chainScores: null term pointer");
   auto score = [](double x, double y) {
     if (std::isnan(x) || std::isnan(y)) return (double)NAN;
     const double v = std::max(x, y);
