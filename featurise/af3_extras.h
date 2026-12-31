@@ -5,8 +5,10 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -380,7 +382,8 @@ inline StructuralLayout structuralLayout(const Batch& b) {
   if (nSlots > std::numeric_limits<size_t>::max() / 4u)
     throw std::runtime_error("structuralLayout: atom name buffer overflow");
   if (b.refMask.size() < nSlots || b.refAtomNameChars.size() < nSlots * 4u ||
-      b.residueOfToken.size() < (size_t)b.tokens)
+      b.residueOfToken.size() < (size_t)b.tokens || b.aatype.size() < (size_t)b.tokens ||
+      b.asymId.size() < (size_t)b.tokens)
     throw std::runtime_error("structuralLayout: Batch buffers shorter than tokens / tokens * dense");
   StructuralLayout L;
   const int dense = b.dense, residueTokens = b.tokens;
@@ -491,7 +494,11 @@ inline StructuralLayout structuralLayout(const Batch& b) {
     }
   }
 
+  if (L.parent.size() > (size_t)INT_MAX)
+    throw std::runtime_error("structuralLayout: structural token count overflow");
   const int n = L.tokens = (int)L.parent.size();
+  if (dense > 0 && (size_t)n > (size_t)INT_MAX / (size_t)dense)
+    throw std::runtime_error("structuralLayout: structural gather index overflow");
   L.twin.assign((size_t)n, -1);
   for (int i = 0; i < n;) {
     int j = i + 1;
@@ -533,9 +540,16 @@ inline void addStructural(Entries& e, const Batch& b) {
   if (b.residueIndex.size() < (size_t)b.tokens || b.asymId.size() < (size_t)b.tokens ||
       b.entityId.size() < (size_t)b.tokens || b.symId.size() < (size_t)b.tokens ||
       b.aatype.size() < (size_t)b.tokens || b.residueOfToken.size() < (size_t)b.tokens ||
-      b.seqMask.size() < (size_t)b.tokens)
+      b.seqMask.size() < (size_t)b.tokens ||
+      (!b.cyclicPeriod.empty() && b.cyclicPeriod.size() < (size_t)b.tokens))
     throw std::runtime_error("addStructural: per-token Batch buffers shorter than tokens");
+  if (dense > 0 && (size_t)n > std::numeric_limits<size_t>::max() / (size_t)dense)
+    throw std::runtime_error("addStructural: structural slot count overflow");
   const size_t size = (size_t)n * (size_t)dense;
+  if (size > std::numeric_limits<size_t>::max() / 4u)
+    throw std::runtime_error("addStructural: structural atom buffer overflow");
+  if (n > 0 && (size_t)n > std::numeric_limits<size_t>::max() / (size_t)n)
+    throw std::runtime_error("addStructural: structural pair matrix overflow");
   Batch s;
   s.tokens = n; s.dense = dense;
   s.refPos.assign(size * 3, 0); s.refMask.assign(size, 0); s.refElement.assign(size, 0); s.refCharge.assign(size, 0);
