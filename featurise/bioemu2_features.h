@@ -190,7 +190,10 @@ inline Template ccdTemplate(const std::string& text, const std::string& code, bo
     if (!singleAtom) for (int a = 0; a < 3; ++a) {
       const std::string& v = colAt(row, cCoord[a]);
       if (!finiteNumber(v)) throw std::runtime_error(code + ": atom " + name + " has no usable coordinates");
-      p[a] = std::strtod(v.c_str(), nullptr);
+      const double coord = std::strtod(v.c_str(), nullptr);
+      if (std::fabs(coord) > (double)FLT_MAX)
+        throw std::runtime_error(code + ": atom " + name + " has out-of-range coordinate " + v);
+      p[a] = coord;
     }
     xyz.push_back(p);
   }
@@ -201,8 +204,13 @@ inline Template ccdTemplate(const std::string& text, const std::string& code, bo
     for (auto& p : xyz) s += p[a];
     mean[a] = s / (double)xyz.size();
   }
-  for (auto& p : xyz)
-    for (int a = 0; a < 3; ++a) t.coords.push_back((float)(p[a] - mean[a]));
+  for (size_t i = 0; i < xyz.size(); ++i)
+    for (int a = 0; a < 3; ++a) {
+      const double centered = xyz[i][a] - mean[a];
+      if (std::fabs(centered) > (double)FLT_MAX)
+        throw std::runtime_error(code + ": atom " + t.names[i] + " centred coordinate overflows float32");
+      t.coords.push_back((float)centered);
+    }
   CifLoop bonds = loopOf(text, "_chem_comp_bond");
   auto b1 = std::find(bonds.columns.begin(), bonds.columns.end(), "atom_id_1") - bonds.columns.begin();
   auto b2 = std::find(bonds.columns.begin(), bonds.columns.end(), "atom_id_2") - bonds.columns.begin();
@@ -216,7 +224,27 @@ inline Template ccdTemplate(const std::string& text, const std::string& code, bo
   return t;
 }
 
+inline void validateTemplate(const Template& t, const std::string& context) {
+  const size_t n = t.names.size();
+  if (t.element.size() < n)
+    throw std::runtime_error(context + ": element count (" + std::to_string(t.element.size()) +
+                             ") is smaller than atom count (" + std::to_string(n) + ")");
+  if (t.charge.size() < n)
+    throw std::runtime_error(context + ": charge count (" + std::to_string(t.charge.size()) +
+                             ") is smaller than atom count (" + std::to_string(n) + ")");
+  if (n > SIZE_MAX / 3 || t.coords.size() < n * 3)
+    throw std::runtime_error(context + ": coordinate count (" + std::to_string(t.coords.size()) +
+                             ") is smaller than required " + std::to_string(n * 3));
+  for (size_t i = 0; i < t.bonds.size(); ++i) {
+    const auto [a, b] = t.bonds[i];
+    if (a < 0 || (size_t)a >= n || b < 0 || (size_t)b >= n)
+      throw std::runtime_error(context + ": bond " + std::to_string(i) + " (" + std::to_string(a) +
+                               ", " + std::to_string(b) + ") out of range for " + std::to_string(n) + " atoms");
+  }
+}
+
 inline Template dropAtoms(const Template& t, const std::vector<std::string>& drop) {
+  validateTemplate(t, "BioEmu2: dropAtoms template");
   Template out;
   std::vector<int> map;
   for (size_t i = 0; i < t.names.size(); ++i) {
@@ -407,7 +435,8 @@ struct Contact { ContactToken a, b; double distance; };
 // A..Z, then AA, AB, ... (shared/bioemu2/featurise.js chainLetterAt)
 inline std::string chainLetterAt(int index) {
   std::string out;
-  for (int n = index + 1; n > 0; n = (n - 1) / 26) out = std::string(1, (char)('A' + (n - 1) % 26)) + out;
+  for (int64_t n = (int64_t)index + 1; n > 0; n = (n - 1) / 26)
+    out = std::string(1, (char)('A' + (n - 1) % 26)) + out;
   return out;
 }
 
@@ -2041,6 +2070,7 @@ inline Features featurise(const Job& job, const CcdReader& ccd, const std::strin
         auto it = smiles.find(chain.id);
         if (it == smiles.end()) throw std::runtime_error("BioEmu2: SMILES chain " + chain.id + " needs a template");
         const Template* tp = &it->second;
+        validateTemplate(*tp, "BioEmu2: SMILES chain " + chain.id + " template");
         rc.residues.push_back({tp, UNK_PROT, -1, true, "UNK"});
         rc.mol = MOL_LIGAND;
         totalAtoms += tp->names.size();
