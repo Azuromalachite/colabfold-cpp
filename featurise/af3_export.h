@@ -641,6 +641,12 @@ inline std::optional<TemplateSlot> buildSingleTemplatePart(
 #endif  // LF_PART_HAS(1) || LF_PART_HAS(5)
 
 inline std::vector<int> unknownMaskedTokens(const Batch& b) {
+  if (b.tokens < 0)
+    throw std::runtime_error("unknownMaskedTokens: negative token count");
+  const size_t T = (size_t)b.tokens;
+  if (b.isLigand.size() < T || b.isModified.size() < T || b.seqMask.size() < T ||
+      b.isRna.size() < T || b.isDna.size() < T || b.aatype.size() < T)
+    throw std::runtime_error("unknownMaskedTokens: token buffers shorter than tokens");
   std::vector<int> out;
   for (int t = 0; t < b.tokens; ++t) {
     if (b.isLigand[t] || b.isModified[t] || b.seqMask[t] == 0) continue;
@@ -652,15 +658,38 @@ inline std::vector<int> unknownMaskedTokens(const Batch& b) {
 // ...and their MSA identity cleared (model_view.py sanitize_masked_external_features): every row GAP but the query's,
 // which keeps its unknown; the profile rebuilt from that column, weighted by msa_mask as there; no deletions
 inline void clearUnknownMsa(Batch& b, const std::vector<int>& masked) {
+  if (b.tokens < 0)
+    throw std::runtime_error("clearUnknownMsa: negative token count");
+  if (b.sequences < 0)
+    throw std::runtime_error("clearUnknownMsa: negative sequence count");
+  if (masked.empty()) return;
   const size_t T = (size_t)b.tokens;
+  const size_t S = (size_t)b.sequences;
+  if (T > std::numeric_limits<size_t>::max() / (size_t)RESTYPES)
+    throw std::runtime_error("clearUnknownMsa: profile buffer size overflow");
+  if (S > 0 && T > std::numeric_limits<size_t>::max() / S)
+    throw std::runtime_error("clearUnknownMsa: msa buffer size overflow");
+  if (b.aatype.size() < T || b.deletionMean.size() < T)
+    throw std::runtime_error("clearUnknownMsa: token buffers shorter than tokens");
+  if (b.profile.size() < T * (size_t)RESTYPES)
+    throw std::runtime_error("clearUnknownMsa: profile shorter than tokens * RESTYPES");
+  const size_t cells = S * T;
+  if (b.msa.size() < cells || b.msaMask.size() < cells || b.deletionMatrix.size() < cells)
+    throw std::runtime_error("clearUnknownMsa: msa buffers shorter than sequences * tokens");
+  for (int t : masked) {
+    if (t < 0 || t >= b.tokens)
+      throw std::runtime_error("clearUnknownMsa: masked token index out of range");
+    if (b.aatype[t] < 0 || b.aatype[t] >= RESTYPES)
+      throw std::runtime_error("clearUnknownMsa: aatype out of range");
+  }
   for (int t : masked) {
     std::vector<float> count(RESTYPES, 0.f);
     float weight = 0;
     for (int row = 0; row < b.sequences; ++row) {
-      size_t at = (size_t)row * T + t;
+      size_t at = (size_t)row * T + (size_t)t;
       b.msa[at] = row == 0 ? (int8_t)b.aatype[t] : (int8_t)MSA_GAP;
       b.deletionMatrix[at] = 0;
-      if (b.msaMask[at]) { count[b.msa[at]] += 1.f; weight += 1.f; }
+      if (b.msaMask[at]) { count[(size_t)b.msa[at]] += 1.f; weight += 1.f; }
     }
     for (int k = 0; k < RESTYPES; ++k) b.profile[(size_t)t * RESTYPES + k] = count[k] / std::max(weight, 1.f);
     b.deletionMean[t] = 0;
@@ -1492,8 +1521,16 @@ inline void applyOutputResidueNumbering(Batch& batch, Expanded& request, const R
   if (byAsym.empty()) return;
   batch.residueIndex = numberedResidues(batch, byAsym);
   for (auto& bond : request.bonds) for (auto* end : {&bond.from, &bond.to}) {
+    if (end->asym == INT32_MAX)
+      throw std::runtime_error("applyOutputResidueNumbering: bond asym overflows int32");
     auto it = byAsym.find(end->asym + 1);
-    if (it != byAsym.end()) end->residue = it->second.at(end->residue - 1);
+    if (it != byAsym.end()) {
+      if (end->residue < 1)
+        throw std::runtime_error("applyOutputResidueNumbering: bond residue must be >= 1");
+      if ((size_t)(end->residue - 1) >= it->second.size())
+        throw std::runtime_error("applyOutputResidueNumbering: bond residue out of range");
+      end->residue = it->second[(size_t)(end->residue - 1)];
+    }
   }
 }
 
@@ -2351,7 +2388,7 @@ inline void symmetricChainGuidance(const Batch& batch, std::vector<float>& index
   index.clear();
 #if LF_PHYS_GUIDE
   const int tokens = batch.tokens;
-  if (tokens <= 0 || (int)batch.asymId.size() < tokens || (int)batch.entityId.size() < tokens) return;
+  if (tokens <= 0 || batch.asymId.size() < (size_t)tokens || batch.entityId.size() < (size_t)tokens) return;
   int minA = batch.asymId[0], maxA = batch.asymId[0];
   for (int t = 1; t < tokens; ++t) {
     const int a = batch.asymId[t];
@@ -2360,18 +2397,22 @@ inline void symmetricChainGuidance(const Batch& batch, std::vector<float>& index
   }
   std::vector<float> first, second;
   if (minA >= 0 && maxA < 4096) {
-    static constexpr int kUnseen = INT32_MIN;
-    std::vector<int> ent((size_t)maxA + 1, kUnseen);
+    std::vector<uint8_t> state((size_t)maxA + 1, 0);   // 0 unseen, 1 seen, 2 conflict
+    std::vector<int> ent((size_t)maxA + 1, 0);
     for (int t = 0; t < tokens; ++t) {
       const int a = batch.asymId[t], e = batch.entityId[t];
-      if (ent[(size_t)a] == kUnseen) ent[(size_t)a] = e;
-      else if (ent[(size_t)a] != e) ent[(size_t)a] = -1;
+      if (state[(size_t)a] == 0) {
+        state[(size_t)a] = 1;
+        ent[(size_t)a] = e;
+      } else if (state[(size_t)a] == 1 && ent[(size_t)a] != e) {
+        state[(size_t)a] = 2;
+      }
     }
     for (int i = minA; i <= maxA; ++i) {
+      if (state[(size_t)i] != 1 || ent[(size_t)i] < 0) continue;
       const int ei = ent[(size_t)i];
-      if (ei < 0) continue;
       for (int j = i + 1; j <= maxA; ++j)
-        if (ent[(size_t)j] == ei) { first.push_back((float)i); second.push_back((float)j); }
+        if (state[(size_t)j] == 1 && ent[(size_t)j] == ei) { first.push_back((float)i); second.push_back((float)j); }
     }
   } else {
     std::map<int, int> entityOf;
