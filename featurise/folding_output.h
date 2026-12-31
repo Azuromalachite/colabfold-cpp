@@ -1058,7 +1058,9 @@ LF_PART_FN(4) void publishCif(Block& predicted, const Json& job, const std::map<
         const auto code = v ? upper(trimWs(v->s)) : "";
         return code == "MSE" || code == "CCD_MSE";
       };
-      for (const auto& entry : job.get("sequences")->a) {
+      if (const auto* seqArr = job.get("sequences"); seqArr && seqArr->isArray())
+      for (const auto& entry : seqArr->a) {
+        if (!entry.isObject() || entry.o.empty()) continue;
         const auto& [kind, body] = entry.o.at(0);
         const auto ids = chainIdsOf(body);
         if (std::find(ids.begin(), ids.end(), chain) == ids.end()) continue;
@@ -1099,6 +1101,7 @@ LF_PART_FN(4) void publishCif(Block& predicted, const Json& job, const std::map<
     size_t estBackbone = 16;
     if (seqArr && seqArr->isArray()) {
       for (const auto& entry : seqArr->a) {
+        if (!entry.isObject() || entry.o.empty()) continue;
         const auto& [kind, body] = entry.o.at(0);
         if (kind != "protein" && kind != "rna" && kind != "dna") continue;
         const auto* seq = body.get("sequence");
@@ -1110,7 +1113,9 @@ LF_PART_FN(4) void publishCif(Block& predicted, const Json& job, const std::map<
     out_detail::FlatEdgeSet backbone(estBackbone);
     const uint32_t aidC = atomIntern.intern("C"), aidN = atomIntern.intern("N");
     const uint32_t aidO3p = atomIntern.intern("O3'"), aidP = atomIntern.intern("P");
+    if (seqArr && seqArr->isArray())
     for (const auto& entry : seqArr->a) {
+      if (!entry.isObject() || entry.o.empty()) continue;
       const auto& [kind, body] = entry.o.at(0);
       if (kind != "protein" && kind != "rna" && kind != "dna") continue;
       const auto* sequence = body.get("sequence");
@@ -1360,7 +1365,10 @@ inline Json mean(const std::vector<const Json*>& vals, double scale = 1) {
 }
 inline void aggregate(Json& summary, const Json& full, bool hasConfidence, bool allowParallel = true) {
   std::vector<std::string> chains;
-  const auto& tokens = full.get("token_chain_ids")->a;
+  const auto* tokVal = full.get("token_chain_ids");
+  if (!tokVal || !tokVal->isArray())
+    throw std::runtime_error("Confidence arrays do not match their atom/token identities");
+  const auto& tokens = tokVal->a;
   for (const auto& c : tokens) if (std::find(chains.begin(), chains.end(), c.s) == chains.end()) chains.push_back(c.s);
   field(summary, "chain_ids") = array();
   for (const auto& c : chains) field(summary, "chain_ids").a.push_back(value(c));
@@ -1369,7 +1377,11 @@ inline void aggregate(Json& summary, const Json& full, bool hasConfidence, bool 
     for (const auto* k : {"chain_pair_pae_min", "chain_pair_iptm", "chain_ptm", "chain_iptm"}) field(summary, k) = {};
     return;
   }
-  const auto &atomChains = full.get("atom_chain_ids")->a, &plddts = full.get("atom_plddts")->a;
+  const auto* atomChainsVal = full.get("atom_chain_ids");
+  const auto* plddtsVal = full.get("atom_plddts");
+  if (!atomChainsVal || !atomChainsVal->isArray() || !plddtsVal || !plddtsVal->isArray())
+    throw std::runtime_error("Confidence arrays do not match their atom/token identities");
+  const auto &atomChains = atomChainsVal->a, &plddts = plddtsVal->a;
   const auto* pae = full.get("pae");
   const size_t nTok = tokens.size();
   if (!pae || !pae->isArray() || pae->a.size() != nTok || plddts.size() != atomChains.size())
@@ -1489,12 +1501,15 @@ inline bool optionalTerminalOxt(const Block& source, size_t row, const Json& job
   const auto aa = aminoAcids().find(at(sites, "label_comp_id", row));
   if (atom != "OXT" || at(sites, "type_symbol", row) != "O" || aa == aminoAcids().end() ||
       !absent(at(sites, "pdbx_PDB_ins_code", row))) return false;
-  for (const auto& entry : job.get("sequences")->a) {
+  const auto* seqArr = job.get("sequences");
+  if (!seqArr || !seqArr->isArray()) throw std::runtime_error("Job is missing a sequences array");
+  for (const auto& entry : seqArr->a) {
     const auto* protein = entry.get("protein");
     if (!protein) continue;
     const auto* id = protein->get("id");
+    if (!id || (!id->isString() && !id->isArray())) throw std::runtime_error("Protein chain lacks id");
     bool matches = id->isString() && id->s == chain;
-    if (id->isArray()) for (const auto& v : id->a) matches |= v.s == chain;
+    if (id->isArray()) for (const auto& v : id->a) matches |= v.isString() && v.s == chain;
     if (!matches) continue;
     const auto sequence = string(protein->get("sequence"), "sequence");
     const int last = (int)sequence.size();
@@ -2444,6 +2459,8 @@ inline void writeFastConfDocStreaming(const FastConfDoc& doc, const fs::path& pa
 
 inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfidence, bool allowParallel) {
   const auto* tokEntry = doc.find("token_chain_ids");
+  if (!tokEntry || tokEntry->isFlat || !tokEntry->val.isArray())
+    throw std::runtime_error("Confidence arrays do not match their atom/token identities");
   const auto& tokens = tokEntry->val.a;
   std::vector<std::string> chains;
   for (const auto& c : tokens) if (std::find(chains.begin(), chains.end(), c.s) == chains.end()) chains.push_back(c.s);
@@ -2454,8 +2471,13 @@ inline void aggregateFlat(Json& summary, const FastConfDoc& doc, bool hasConfide
     for (const auto* k : {"chain_pair_pae_min", "chain_pair_iptm", "chain_ptm", "chain_iptm"}) field(summary, k) = {};
     return;
   }
-  const auto& atomChains = doc.find("atom_chain_ids")->val.a;
-  const auto& plddts = doc.find("atom_plddts")->val.a;
+  const auto* atomChainsEntry = doc.find("atom_chain_ids");
+  const auto* plddtsEntry = doc.find("atom_plddts");
+  if (!atomChainsEntry || atomChainsEntry->isFlat || !atomChainsEntry->val.isArray() ||
+      !plddtsEntry || plddtsEntry->isFlat || !plddtsEntry->val.isArray())
+    throw std::runtime_error("Confidence arrays do not match their atom/token identities");
+  const auto& atomChains = atomChainsEntry->val.a;
+  const auto& plddts = plddtsEntry->val.a;
   const auto* paeEntry = doc.find("pae");
   const size_t nTok = tokens.size();
   if (!paeEntry || !paeEntry->isFlat || paeEntry->mat.rows != nTok || plddts.size() != atomChains.size())
@@ -2654,7 +2676,6 @@ LF_PART_FN(4) conf_detail::PreparedSample prepareFinalizeOne(
     fullDom = JsonReader(fullMapped.view(), true).parse();
     fullMapped.reset();
   }
-  if (summaryOnly) fs::remove(fullPath);
   auto summary = json(read(summaryPath));
   auto& tokens = useFastConf ? fastDoc.fieldJson("token_chain_ids") : field(fullDom, "token_chain_ids");
   if (!tokens.isArray() || tokens.a.empty()) throw std::runtime_error("Native confidence output has no token identities");
@@ -2853,6 +2874,7 @@ LF_PART_FN(4) conf_detail::PreparedSample prepareFinalizeOne(
   }
   out.push_back({summaryPath, std::move(summaryText)});
   if (model == "bioemu2") out.push_back({stem.string() + "_physicality.json", dump(physicality, false)});
+  if (summaryOnly) fs::remove(fullPath);
   return out;
 }
 #else
@@ -2937,22 +2959,36 @@ LF_PART_FN(4) PreparedDir prepareToDir(const fs::path& source, const fs::path& o
   }
   PreparedDir info;
   const bool structural = !prepared.source.empty();
-  for (const auto& s : prepared.job.get("modelSeeds")->a) info.seeds.push_back(integer(s, "model seed"));
+  const auto* seeds = prepared.job.get("modelSeeds");
+  if (!seeds || !seeds->isArray()) throw std::runtime_error("Prepared job lacks modelSeeds array");
+  for (const auto& s : seeds->a) info.seeds.push_back(integer(s, "model seed"));
   if (structural) info.flags.push_back("--annotated-topology");
   if (af2(args.option("family"))) {
     std::vector<std::string> unpaired, paired;
     bool hasPaired = false;
-    for (auto& entry : field(prepared.job, "sequences").a) {
-      if (entry.o[0].first != "protein") throw std::runtime_error("AlphaFold 2 folds protein chains only");
+    auto& seqs = field(prepared.job, "sequences");
+    if (!seqs.isArray()) throw std::runtime_error("Prepared job lacks sequences array");
+    for (auto& entry : seqs.a) {
+      if (!entry.isObject() || entry.o.empty() || entry.o[0].first != "protein")
+        throw std::runtime_error("AlphaFold 2 folds protein chains only");
       auto& body = entry.o[0].second;
       const auto* ids = body.get("id");
+      if (!ids || (!ids->isString() && !ids->isArray()))
+        throw std::runtime_error("Protein chain lacks id");
       const size_t copies = ids->isArray() ? ids->a.size() : 1;
       for (size_t copy = 0; copy < copies; ++copy) {
         const auto index = unpaired.size();
         for (const char* key : {"unpairedMsa", "pairedMsa"}) {
           const auto* msa = body.get(key);
           const bool supplied = msa && msa->isString() && !msa->s.empty();
-          const auto text = supplied ? msa->s : ">query\n" + body.get("sequence")->s + "\n";
+          std::string text;
+          if (supplied) {
+            text = msa->s;
+          } else {
+            const auto* seq = body.get("sequence");
+            if (!seq || !seq->isString()) throw std::runtime_error("Protein chain lacks sequence");
+            text = ">query\n" + seq->s + "\n";
+          }
           const auto path = fs::absolute(out / (std::to_string(index) + "_" + key + ".a3m"));
           write(path, text);
           if (std::string(key) == "unpairedMsa") unpaired.push_back(path.string());
