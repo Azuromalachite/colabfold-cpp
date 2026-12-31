@@ -854,8 +854,13 @@ inline bool applyChaiMsaImpl(Batch& b, const std::vector<ChaiChain>& chains,
         else return tables[c][idx].seq;
       };
       auto rowSrc = [&](size_t idx) -> uint8_t {
-        if constexpr (Flat) return kKnownSourceInt[tables[c].rows[idx].sourceSlot];
-        else return (uint8_t)chaiSourceInt(tables[c][idx].source);
+        if constexpr (Flat) {
+          const uint8_t slot = tables[c].rows[idx].sourceSlot;
+          if (slot >= 6) throw std::out_of_range("chai: sourceSlot out of range");
+          return kKnownSourceInt[slot];
+        } else {
+          return (uint8_t)chaiSourceInt(tables[c][idx].source);
+        }
       };
       if (identityCols) {
         const size_t w = (size_t)m.width;

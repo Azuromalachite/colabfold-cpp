@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1627,6 +1628,8 @@ inline std::string chaiChainHeader(const std::string& header, int chain);
 inline std::vector<std::string> chaiSplitMerged(const std::string& text, const std::vector<int>& lengths,
                                                 const std::vector<int>& chainIds, bool keepGapRows = false) {
   const size_t nChains = lengths.size();
+  if (chainIds.size() < nChains)
+    throw std::invalid_argument("chaiSplitMerged: chainIds shorter than lengths");
   std::vector<std::string> out(nChains);
   if (nChains == 0) return out;
   const auto& cls = chai_detail::splitClassLut();
@@ -1809,6 +1812,7 @@ struct ChaiFlatTable {
 };
 
 inline ChaiFlatTable chaiA3mTableFlat(const std::string& a3m, uint8_t sourceSlot = 5) {
+  if (sourceSlot >= 6) throw std::out_of_range("chaiA3mTableFlat: sourceSlot out of range");
   ChaiFlatTable out;
   if (a3m.empty()) return out;
   const char* const lo = a3m.data();
@@ -2026,6 +2030,7 @@ inline std::vector<ChaiTableRow> chaiServerTable(const std::string& paired, cons
   auto fillRange = [&](size_t lo, size_t hi, size_t) {
     for (size_t k = lo; k < hi; ++k) {
       const ChaiFlatRow& r = flat.rows[k];
+      if (r.sourceSlot >= 6) throw std::out_of_range("chaiServerTable: sourceSlot out of range");
       t[k].seq.assign(r.seq.data(), r.seq.size());
       t[k].source.assign(kKnownNames[r.sourceSlot], kKnownLens[r.sourceSlot]);
       if (r.keyInt >= 0) chai_detail::appendUint(t[k].key, (size_t)r.keyInt);
@@ -2061,7 +2066,11 @@ inline std::vector<long> chaiParseFlatIndices(const std::vector<ChaiFlatRow>& ro
   static constexpr long kKnownQuota[6] = {5000, 1000000, 5000, 1000000, 50000, 10000};
   static constexpr int kKnownPri[6] = {3, 2, 4, -1, 1, 0};
   std::array<std::vector<long>, 6> knownGroups;
-  for (size_t i = 0; i < rows.size(); ++i) knownGroups[rows[i].sourceSlot].push_back((long)i);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    const uint8_t slot = rows[i].sourceSlot;
+    if (slot >= 6) throw std::out_of_range("chaiParseFlatIndices: sourceSlot out of range");
+    knownGroups[slot].push_back((long)i);
+  }
   std::vector<long> q;
   std::vector<int> pri;
   q.reserve(rows.size());
@@ -2562,7 +2571,25 @@ inline void chaiJoinIntoBatch(Batch& b,
                               const std::vector<std::pair<int, int>>& ligSpans = {},
                               const std::vector<std::vector<uint64_t>>* preChainHashes = nullptr) {
   constexpr uint8_t PAD = 31;                // chai's ':' (32) in this port's alphabet, whose gap 21 is chai's 31
+  if (tokens < 0) throw std::invalid_argument("chaiJoinIntoBatch: negative tokens");
   const size_t nChains = chains.size();
+  if (tokenOf.size() < nChains) throw std::invalid_argument("chaiJoinIntoBatch: tokenOf shorter than chains");
+  for (size_t c = 0; c < nChains; ++c) {
+    const ChaiCompactContext& m = chains[c];
+    if (m.depth < 0 || m.width < 0) throw std::invalid_argument("chaiJoinIntoBatch: negative chain dimensions");
+    if (tokenOf[c].size() < (size_t)m.width)
+      throw std::invalid_argument("chaiJoinIntoBatch: tokenOf[c] shorter than chain width");
+    for (int k = 0; k < m.width; ++k) {
+      if (tokenOf[c][(size_t)k] < 0 || tokenOf[c][(size_t)k] >= tokens)
+        throw std::out_of_range("chaiJoinIntoBatch: tokenOf index out of range");
+    }
+    if (m.depth > 0 && m.width > 0) {
+      if (!m.tokens || !m.deletions)
+        throw std::invalid_argument("chaiJoinIntoBatch: null token/deletion buffer");
+      if (m.rowKey.size() < (size_t)m.depth || m.rowSource.size() < (size_t)m.depth)
+        throw std::invalid_argument("chaiJoinIntoBatch: row metadata shorter than chain depth");
+    }
+  }
   std::vector<int> depths(nChains), widths(nChains);
   std::vector<const uint8_t*> tokPtrs(nChains, nullptr);
   std::vector<uint8_t> isContig(nChains, 0);
@@ -2921,7 +2948,24 @@ inline void chaiJoinIntoBatch(Batch& b,
 inline ChaiJoined chaiJoin(const std::vector<ChaiContext>& chains, const std::vector<std::vector<int>>& tokenOf,
                            int tokens) {
   constexpr int PAD = 31;                    // chai's ':' (32) in this port's alphabet, whose gap 21 is chai's 31
+  if (tokens < 0) throw std::invalid_argument("chaiJoin: negative tokens");
   const size_t nChains = chains.size();
+  if (tokenOf.size() < nChains) throw std::invalid_argument("chaiJoin: tokenOf shorter than chains");
+  for (size_t c = 0; c < nChains; ++c) {
+    const ChaiContext& m = chains[c];
+    if (m.depth < 0 || m.width < 0) throw std::invalid_argument("chaiJoin: negative chain dimensions");
+    if (tokenOf[c].size() < (size_t)m.width)
+      throw std::invalid_argument("chaiJoin: tokenOf[c] shorter than chain width");
+    for (int k = 0; k < m.width; ++k) {
+      if (tokenOf[c][(size_t)k] < 0 || tokenOf[c][(size_t)k] >= tokens)
+        throw std::out_of_range("chaiJoin: tokenOf index out of range");
+    }
+    const size_t cells = (size_t)m.depth * (size_t)m.width;
+    if (m.tokens.size() < cells || m.deletions.size() < cells || m.mask.size() < cells ||
+        m.source.size() < cells || m.key.size() < cells) {
+      throw std::invalid_argument("chaiJoin: chain buffers shorter than depth * width");
+    }
+  }
   // Fast path when all chain tokens fit in uint8_t (0..255, always true for amino/gap/pad codes).
   // Fuse range check and narrowing into one pass (parallelized across chains for large inputs).
   std::vector<int> depths(nChains), widths(nChains);
