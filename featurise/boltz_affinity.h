@@ -55,10 +55,20 @@ inline std::vector<int> boltzAffinityCrop(const Batch& b, const std::vector<floa
   const int T = b.tokens, D = b.dense;
   if (T < 0 || D < 0)
     throw std::runtime_error("boltzAffinityCrop: negative batch dimensions");
-  if (coords.size() != (size_t)T * D * 3)
+  if ((size_t)D > 0 && (size_t)T > SIZE_MAX / (size_t)D)
+    throw std::runtime_error("boltzAffinityCrop: token x dense size overflow");
+  const size_t td = (size_t)T * (size_t)D;
+  if (td > SIZE_MAX / 4u)
+    throw std::runtime_error("boltzAffinityCrop: atom buffer size overflow");
+  if (coords.size() != td * 3u)
     throw std::runtime_error("--affinity-coords holds " + std::to_string(coords.size()) + " floats where " +
-                             std::to_string(T) + " tokens x " + std::to_string(D) + " atoms x 3 want " + std::to_string((size_t)T * D * 3));
+                             std::to_string(T) + " tokens x " + std::to_string(D) + " atoms x 3 want " + std::to_string(td * 3u));
   const std::vector<int>& asym = b.outputAsymId.size() == (size_t)T ? b.outputAsymId : b.asymId;
+  if (asym.size() < (size_t)T || b.isLigand.size() < (size_t)T || b.isDna.size() < (size_t)T ||
+      b.isRna.size() < (size_t)T || b.residueIndex.size() < (size_t)T ||
+      (!b.isModified.empty() && b.isModified.size() < (size_t)T) ||
+      b.refMask.size() < td || b.refAtomNameChars.size() < td * 4u)
+    throw std::runtime_error("boltzAffinityCrop: batch buffers shorter than tokens x dense dimensions");
   std::vector<int> binderIdx;
   bool anyReceptor = false;
   for (int t = 0; t < T; ++t) {
