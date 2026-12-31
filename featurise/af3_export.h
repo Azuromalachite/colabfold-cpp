@@ -27,31 +27,36 @@
 #include <vector>
 
 #include "af3_extras.h"
-#include "af3_weights.h"     // (dialectNamed: a family's own msaDepth)
-#include "bioemu2_steering.h"   // (vdwRadii: one radius table, shared with bioemu2's steering)
-#include "pairwise_bounds.h"
-#include "boltz_affinity.h"
 #include "cyclic.h"
 #include "ccd.h"
 #include "entries.h"
 #include "featurise.h"
+#include "job.h"
+#include "msa.h"
+#include "pdb.h"
+#include "tables.h"
+#include "search.h"
+#include "helico_contacts.h"
+#include "annotated_policy.h"
+#include "chai_cyclic.h"
+#include "simd_detect.h"
+#if LF_PART_HAS(1)
+#include "af3_weights.h"     // (dialectNamed: a family's own msaDepth)
+#include "bioemu2_steering.h"   // (vdwRadii: one radius table, shared with bioemu2's steering)
+#include "pairwise_bounds.h"
+#include "boltz_affinity.h"
 #include "chai_msa.h"
 #include "boltz_pool.h"
 #include "rf3_pool.h"
 #include "protenix_pool.h"
-#include "job.h"
-#include "msa.h"
-#include "pdb.h"
 #include "smiles_standardise.h"
-#include "tables.h"
-#include "search.h"
-#include "templates.h"
-#include "helico_contacts.h"
 #include "nucleo_templates.h"
-#include "annotated_policy.h"
-#include "chai_cyclic.h"
-#include "simd_detect.h"
+#endif
+#if LF_PART_HAS(1) || LF_PART_HAS(5)
+#include "templates.h"
+#endif
 
+#if LF_PART_HAS(5)
 #if !LF_SIMD_X86_AVX2_CAPABLE
 #undef LF_AF3_EXPORT_X86_AVX2
 #define LF_AF3_EXPORT_X86_AVX2 0
@@ -67,9 +72,11 @@
 #else
 #define LF_AF3_EXPORT_ARM_NEON 0
 #endif
+#endif
 
 namespace lf {
 
+#if LF_PART_HAS(5)
 namespace af3_export_detail {
 
 #if LF_AF3_EXPORT_X86_AVX2 && !defined(__CUDACC__)
@@ -423,6 +430,7 @@ inline RawWords fillChaiCoverageMaskRaw(const std::vector<float>& coverage, int 
 }
 
 }  // namespace af3_export_detail
+#endif  // LF_PART_HAS(5)
 
 
 struct Args {
@@ -564,6 +572,7 @@ struct TemplatePart { std::string text; std::shared_ptr<const std::string> share
                       int queryChain = 0; std::string label;
                       bool hasMapping = false, coordinateTarget = false; std::vector<std::pair<int, int>> mapping; };
 
+#if LF_PART_HAS(1) || LF_PART_HAS(5)
 struct PrebuiltTemplatePart {
   size_t slotIdx = 0;
   std::optional<TemplateSlot> slot;
@@ -624,6 +633,8 @@ inline std::optional<TemplateSlot> buildSingleTemplatePart(
 }
 // opendde_v2 (variants.h unknownMasked): OpenDDE 2.0.0's masked positions - a protein, RNA or DNA token whose residue
 // is the unknown one (UNK 20, N/DN 30), not a ligand's or a modified residue's (data/inference/featurizer.py)
+#endif  // LF_PART_HAS(1) || LF_PART_HAS(5)
+
 inline std::vector<int> unknownMaskedTokens(const Batch& b) {
   std::vector<int> out;
   for (int t = 0; t < b.tokens; ++t) {
@@ -688,6 +699,7 @@ inline int templateSlots(const Args& args) {
   return std::max(FOLD_SLOTS, (int)asked);
 }
 
+#if LF_PART_HAS(1) || LF_PART_HAS(5)
 LF_PART_FN(5) void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
                          const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found,
                          bool msaMode = false, std::vector<PrebuiltTemplatePart>* prebuiltJobParts = nullptr)
@@ -1239,6 +1251,7 @@ LF_PART_FN(5) void addTemplates(Af3Export& out, const Args& args, const Batch& b
 #else
 ;
 #endif
+#endif  // LF_PART_HAS(1) || LF_PART_HAS(5)
 
 using ResidueNumbers = std::map<int, std::vector<int>>;
 
@@ -1477,6 +1490,7 @@ inline void applyOutputResidueNumbering(Batch& batch, Expanded& request, const R
   }
 }
 
+#if LF_PART_HAS(1)
 namespace detail {
 
 // Validate a merged multi-chain A3M before chaiSplitMerged so ragged rows, interior whitespace,
@@ -2683,6 +2697,8 @@ inline void pairwiseGuidance(const Batch& batch, const ComponentSource& componen
   (void)batch; (void)components;
 #endif
 }
+
+#endif  // LF_PART_HAS(1)
 
 LF_PART_FN(1) Af3Export exportAf3(const Args& args)
 #if LF_PART_HAS(1)

@@ -411,8 +411,8 @@ struct RoundTrip {
   BioEmu2Template bioemu2;
 };
 
-LF_PART_FN(2) RoundTrip inchiRoundTrip(const std::string& smiles, const RestoreHooks& hooks = nativeRestoreHooks())
-#if LF_PART_HAS(2)
+LF_PART_FN(8) RoundTrip inchiRoundTrip(const std::string& smiles, const RestoreHooks& hooks = nativeRestoreHooks())
+#if LF_PART_HAS(8)
 {
   InchiLayers layers = inchiLayers(smiles);
   std::vector<int> layerOrder = std::move(layers.order);

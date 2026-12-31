@@ -38,11 +38,13 @@
 #include <vector>
 
 #include "af2_export.h"
+#if !defined(LF_FEAT_PART) || LF_FEAT_PART != 4
 #include "esmfold2_export.h"
 #include "bioemu2_export.h"
 #include "ofold_features.h"
-#include "fetch.h"
 #include "rank.h"
+#endif
+#include "fetch.h"
 #include "species_pairing.h"
 
 namespace lf {
@@ -92,6 +94,7 @@ LF_PART_FN(4) Args withPairing(const Args& args, const std::string& dir)
 ;
 #endif
 
+#if !defined(LF_FEAT_PART) || LF_FEAT_PART != 4
 // chain_ids.txt: the job's chain ids in asym order, which the port's writers name its chains by (structure.h
 // loadChainNames). Always written - empty for a --sequence input - so a reused directory does not keep a job's ids.
 inline void writeChainIds(const std::string& dir, const std::vector<std::string>& ids) {
@@ -555,4 +558,5 @@ inline std::string ef2WarmShape(const Args& args) {
 }
 
 }  // namespace standalone
+#endif
 }  // namespace lf

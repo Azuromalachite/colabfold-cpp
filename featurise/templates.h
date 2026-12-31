@@ -4253,8 +4253,8 @@ inline bool looksLikeCif(const std::string& text) {
 }
 
 inline std::array<int, 3> backboneSlots(int code);
-LF_PART_FN(4) Built buildTemplate(const BuildOptions& o)
-#if LF_PART_HAS(4)
+LF_PART_FN(5) Built buildTemplate(const BuildOptions& o)
+#if LF_PART_HAS(5)
 {
   TemplatePolicy read = o.policy;
   if (o.atom37) read.arginines = false;

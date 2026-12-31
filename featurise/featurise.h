@@ -1122,10 +1122,10 @@ inline void accumProfRow(const int8_t* mRow, const uint8_t* dRow, int tileW,
 }
 }  // namespace detail
 
-LF_PART_FN(3) Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o,
+LF_PART_FN(6) Batch featuriseProtein(const std::string& sequence, const FeaturiseOptions& o,
                               std::vector<DeclaredBond>* outputBonds = nullptr,
                               const std::function<int*(size_t)>& allocPacked = {})
-#if LF_PART_HAS(3)
+#if LF_PART_HAS(6)
 {
   // a coordination bond (metalc) is left out of every model's features but RoseTTAFold3's, which keeps it in its
   // retained bond graph (colabfold-jax _declared_polymer_bonds 'ligand'): not built yet, so refused (featurise.js)

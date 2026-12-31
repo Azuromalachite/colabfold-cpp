@@ -2,4 +2,3 @@
 #define LF_FEAT_PART 4
 #include "standalone.h"
 #include "folding_output.h"
-#include "inchi_order.h"

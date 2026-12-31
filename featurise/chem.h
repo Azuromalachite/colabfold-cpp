@@ -4502,8 +4502,8 @@ namespace lf::chem {
 
 // Shared batch builder for 1+ SMILES ligands: prepares unique graphs in first-appearance order (exact error precedence),
 // then schedules all U * 16 conformer attempts immediately in one flat worker wave with per-ligand earlyStop.
-LF_PART_FN(3) std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<std::string, std::string>>& items)
-#if LF_PART_HAS(3)
+LF_PART_FN(7) std::vector<Component> smilesComponentsBatch(const std::vector<std::pair<std::string, std::string>>& items)
+#if LF_PART_HAS(7)
 {
   const size_t K = items.size();
   std::vector<Component> out;

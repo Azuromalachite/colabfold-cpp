@@ -804,9 +804,9 @@ inline std::string resolveJobPath(const std::string& rawPath, const std::string&
 
 // (maxTemplates: a chain's templates read, the four a fold reads - more only for a training entry, --template-slots;
 // msaBaseDir: non-empty on the CLI job path to resolve unpairedMsaPath/pairedMsaPath relative to the job JSON)
-LF_PART_FN(3) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
+LF_PART_FN(7) Job jobFromJson(Json& parsed, std::vector<std::vector<JobTemplate>>* lifted = nullptr, size_t maxTemplates = 4,
                        const std::string& msaBaseDir = "", bool consumeMsa = false)
-#if LF_PART_HAS(3)
+#if LF_PART_HAS(7)
 {
   auto checkKeys = [](const Json& body, const auto& allowed, const std::string& where) {
     std::vector<std::string> unknown;
