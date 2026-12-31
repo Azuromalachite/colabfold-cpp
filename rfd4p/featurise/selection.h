@@ -683,18 +683,37 @@ inline const Reduction* reduction(const string& name) {
         return Q::num(m);
       }},
       {"sum", [](const vector<Q>& xs) { double s = 0; for (const Q& x : xs) s += toNumber(x); return Q::num(s); }},
-      {"mean", [](const vector<Q>& xs) { double s = 0; for (const Q& x : xs) s += toNumber(x); return Q::num(s / xs.size()); }},
+      {"mean", [](const vector<Q>& xs) {
+        if (xs.empty()) return Q::num(NAN);
+        double s = 0;
+        for (const Q& x : xs) s += toNumber(x);
+        return Q::num(s / xs.size());
+      }},
   };
   auto it = R.find(name);
   return it == R.end() ? nullptr : &it->second;
 }
 
+inline void validateSegmentStarts(const vector<int>& starts, size_t n, size_t dataSize, const char* where) {
+  if (n > dataSize) throw std::out_of_range(string(where) + ": n exceeds data size");
+  size_t prev = 0;
+  for (size_t s = 0; s < starts.size(); ++s) {
+    if (starts[s] < 0) throw std::out_of_range(string(where) + ": negative segment start");
+    const size_t cur = (size_t)starts[s];
+    if (cur > n) throw std::out_of_range(string(where) + ": segment start exceeds n");
+    if (s > 0 && cur < prev) throw std::out_of_range(string(where) + ": segment starts must be non-decreasing");
+    prev = cur;
+  }
+}
+
 inline vector<Q> spreadSegments(const vector<int>& starts, size_t n, const vector<Q>& values,
                                 const Reduction& reduce) {
+  validateSegmentStarts(starts, n, values.size(), "spreadSegments");
   vector<Q> out(n);
   for (size_t s = 0; s < starts.size(); ++s) {
-    const size_t a = starts[s], b = s + 1 < starts.size() ? starts[s + 1] : n;
-    const Q r = reduce(vector<Q>(values.begin() + a, values.begin() + b));
+    const size_t a = (size_t)starts[s], b = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+    if (a == b) continue;
+    const Q r = reduce(vector<Q>(values.begin() + (std::ptrdiff_t)a, values.begin() + (std::ptrdiff_t)b));
     for (size_t i = a; i < b; ++i) out[i] = r;
   }
   return out;
@@ -1605,9 +1624,11 @@ inline vector<uint8_t> saMaskBool(const atoms::AtomArray& a, const string& name)
 }
 
 inline vector<double> spreadMinDouble(const vector<int>& starts, size_t n, const vector<double>& v) {
+  validateSegmentStarts(starts, n, v.size(), "spreadMinDouble");
   vector<double> out(n);
   for (size_t s = 0; s < starts.size(); ++s) {
     const size_t lo = (size_t)starts[s], hi = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+    if (lo == hi) continue;
     double m = INFINITY;
     for (size_t i = lo; i < hi; ++i) {
       const double x = v[i];
@@ -2090,11 +2111,13 @@ inline FastVal inFast(bool invert, const FastVal& left, const FastVal& right) {
 
 inline FastVal spreadNumericSegments(const vector<int>& starts, size_t n, const FastVal& data, const string& red) {
   auto runTyped = [&](const auto& v) -> FastVal {
+    validateSegmentStarts(starts, n, v.size(), "spreadNumericSegments");
     if (red == "all" || red == "any") {
       const bool isAll = red == "all";
       vector<uint8_t> out(n);
       for (size_t s = 0; s < starts.size(); ++s) {
         const size_t lo = (size_t)starts[s], hi = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+        if (lo == hi) continue;
         bool r = isAll;
         for (size_t i = lo; i < hi; ++i) {
           const bool t = v[i] != 0;
@@ -2108,6 +2131,7 @@ inline FastVal spreadNumericSegments(const vector<int>& starts, size_t n, const 
     vector<double> out(n);
     for (size_t s = 0; s < starts.size(); ++s) {
       const size_t lo = (size_t)starts[s], hi = s + 1 < starts.size() ? (size_t)starts[s + 1] : n;
+      if (lo == hi) continue;
       double r = 0.0;
       if (red == "min") {
         r = INFINITY;
@@ -2134,20 +2158,53 @@ inline FastVal spreadNumericSegments(const vector<int>& starts, size_t n, const 
   };
   switch (data.k) {
     case FastVal::BOOL_ARR: return runTyped(data.bArr);
-    case FastVal::BOOL_REF: return runTyped(*data.bRef);
+    case FastVal::BOOL_REF:
+      if (!data.bRef) throw std::out_of_range("spreadNumericSegments: null bool reference");
+      return runTyped(*data.bRef);
     case FastVal::INT_ARR: return runTyped(data.iArr);
-    case FastVal::INT_REF: return runTyped(*data.iRef);
+    case FastVal::INT_REF:
+      if (!data.iRef) throw std::out_of_range("spreadNumericSegments: null int reference");
+      return runTyped(*data.iRef);
     case FastVal::DBL_ARR: return runTyped(data.dArr);
-    case FastVal::DBL_REF: return runTyped(*data.dRef);
+    case FastVal::DBL_REF:
+      if (!data.dRef) throw std::out_of_range("spreadNumericSegments: null double reference");
+      return runTyped(*data.dRef);
     default: return FastVal::dblArr({});
   }
 }
 
 inline FastVal spreadNumericGroups(const vector<vector<size_t>>& groups, size_t n, const FastVal& data, const string& red) {
+  size_t dataSize = 0;
+  switch (data.k) {
+    case FastVal::BOOL_ARR: dataSize = data.bArr.size(); break;
+    case FastVal::INT_ARR: dataSize = data.iArr.size(); break;
+    case FastVal::DBL_ARR: dataSize = data.dArr.size(); break;
+    case FastVal::BOOL_REF:
+      if (!data.bRef) throw std::out_of_range("spreadNumericGroups: null bool reference");
+      dataSize = data.bRef->size();
+      break;
+    case FastVal::INT_REF:
+      if (!data.iRef) throw std::out_of_range("spreadNumericGroups: null int reference");
+      dataSize = data.iRef->size();
+      break;
+    case FastVal::DBL_REF:
+      if (!data.dRef) throw std::out_of_range("spreadNumericGroups: null double reference");
+      dataSize = data.dRef->size();
+      break;
+    default: dataSize = 0; break;
+  }
+  if (n > dataSize) throw std::out_of_range("spreadNumericGroups: n exceeds data size");
+  for (const auto& idx : groups) {
+    for (const size_t i : idx) {
+      if (i >= n || i >= dataSize)
+        throw std::out_of_range("spreadNumericGroups: group index out of range");
+    }
+  }
   if (red == "all" || red == "any") {
     const bool isAll = red == "all";
     vector<uint8_t> out(n);
     for (const auto& idx : groups) {
+      if (idx.empty()) continue;
       bool r = isAll;
       for (const size_t i : idx) {
         const bool t = data.numAt(i) != 0.0;
@@ -2160,6 +2217,7 @@ inline FastVal spreadNumericGroups(const vector<vector<size_t>>& groups, size_t 
   }
   vector<double> out(n);
   for (const auto& idx : groups) {
+    if (idx.empty()) continue;
     double r = 0.0;
     if (red == "min") {
       r = INFINITY;
