@@ -5799,10 +5799,38 @@ inline int sparseRf3MeanRangeAvx2(size_t lo, size_t hi, int tokens,
 
 struct Geometry { std::vector<int> bin; int bins = 39; std::vector<float> pseudoBetaMask2d, unitVector, backboneMask2d; };
 
+namespace templates_detail {
+inline void checkDenseSlotInputs(const char* fn, const TemplateSlot& t, const std::vector<float>& mask,
+                                 int tokens, bool checkAatype = true) {
+  if (tokens < 0)
+    throw std::runtime_error(std::string(fn) + ": negative token count");
+  const size_t T = (size_t)tokens;
+  if (T > 0 && T > std::numeric_limits<size_t>::max() / T)
+    throw std::runtime_error(std::string(fn) + ": token pair count overflow");
+  if (T > std::numeric_limits<size_t>::max() / ((size_t)NUM_DENSE * 3))
+    throw std::runtime_error(std::string(fn) + ": atom buffer size overflow");
+  if (checkAatype && t.aatype.size() < T)
+    throw std::runtime_error(std::string(fn) + ": aatype shorter than tokens");
+  if (t.atomMask.size() < T * (size_t)NUM_DENSE)
+    throw std::runtime_error(std::string(fn) + ": atomMask shorter than tokens * NUM_DENSE");
+  if (t.atomPositions.size() < T * (size_t)NUM_DENSE * 3)
+    throw std::runtime_error(std::string(fn) + ": atomPositions shorter than tokens * NUM_DENSE * 3");
+  if (mask.size() < T * T)
+    throw std::runtime_error(std::string(fn) + ": mask shorter than tokens * tokens");
+}
+}  // namespace templates_detail
+
 // templateGeometry (dense): each pair's distogram bin (-1 for none), masks and unit vector; chai's own distogram
 template <class GeomSink>
 inline void templateGeometryWithSink(const TemplateSlot& t, const std::vector<float>& multichain, int tokens, bool chai,
                                      bool addFrameEpsilon, GeomSink& sink) {
+  templates_detail::checkDenseSlotInputs("templateGeometryWithSink", t, multichain, tokens);
+  if (chai) {
+    if (t.slots < 0)
+      throw std::runtime_error("templateGeometryWithSink: negative slot count");
+    if (tokens > 0 && (size_t)t.slots > t.atomMask.size() / (size_t)tokens)
+      throw std::runtime_error("templateGeometryWithSink: atomMask shorter than tokens * slots");
+  }
   const int DGRAM_BINS = 39;
   const double DGRAM_MIN = 3.25, DGRAM_MAX = 50.75;
   const geom_detail::SoaFrames f = geom_detail::buildSoaFrames(t, tokens, addFrameEpsilon);
@@ -5983,6 +6011,7 @@ struct FusedRows {
 };
 
 inline FusedRows rosettafold3Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens) {
+  templates_detail::checkDenseSlotInputs("rosettafold3Rows", t, asymMask, tokens);
   std::vector<double> bounds;
   for (int at = 0; at < 30; ++at) bounds.push_back(1.0 + at * 0.1);
   for (int at = 0; at < 33; ++at) bounds.push_back(4.0 + at * 0.5);
@@ -6014,6 +6043,7 @@ inline FusedRows rosettafold3Rows(const TemplateSlot& t, const std::vector<float
 }
 
 inline FusedRows boltz2Rows(const TemplateSlot& t, const std::vector<float>& asymMask, int tokens) {
+  templates_detail::checkDenseSlotInputs("boltz2Rows", t, asymMask, tokens);
   const int BINS = 38, RESTYPES = 33, WIDTH = BINS + 1 + 3 + 1 + RESTYPES * 2, restypeAt = BINS + 1 + 3 + 1;
   auto cb = std::make_shared<std::vector<float>>(), cbMask = std::make_shared<std::vector<float>>();
   pseudoBeta(t.aatype, t.atomPositions, t.atomMask, tokens, *cb, *cbMask);
@@ -6075,6 +6105,14 @@ inline FusedRows boltz2Rows(const TemplateSlot& t, const std::vector<float>& asy
 // protenix's 108: the nine-projection embedder's own features, concatenated
 inline FusedRows protenixRows(const TemplateSlot& t, const std::vector<float>& mask, int tokens, int distogramBins, int restypes, int width) {
   if (distogramBins != 39) throw std::runtime_error("this dialect wants " + std::to_string(distogramBins) + " distogram bins and templateGeometry computes 39");
+  if (restypes < 0)
+    throw std::runtime_error("protenixRows: negative restypes");
+  if (restypes > (INT32_MAX - distogramBins - 5) / 2)
+    throw std::runtime_error("protenixRows: restypes overflows row width");
+  const int minWidth = distogramBins + 1 + 2 * restypes + 4;
+  if (width < minWidth)
+    throw std::runtime_error("protenixRows: width smaller than required feature columns");
+  templates_detail::checkDenseSlotInputs("protenixRows", t, mask, tokens);
   // Protenix and Mol-1 TemplateFeatures.compute_template_unit_vector add epsilon=1e-6 after each norm, matching OpenDDE.
   auto g = std::make_shared<Geometry>(templateGeometry(t, mask, tokens, false, true));
   auto aatype = std::make_shared<std::vector<int>>(t.aatype);
@@ -6110,6 +6148,11 @@ inline FusedRows protenixRows(const TemplateSlot& t, const std::vector<float>& m
 // residue reads its geometry through ALA's slots. Float32 throughout, as the reference computes it. `t` null: an empty
 // slot (no atoms), whose rows are the restype columns of `aatype` alone.
 inline FusedRows hf3Rows(const TemplateSlot* t, const std::vector<int>& aatype, const std::vector<float>& asymMask, int tokens) {
+  if (tokens < 0)
+    throw std::runtime_error("hf3Rows: negative token count");
+  if (aatype.size() < (size_t)tokens)
+    throw std::runtime_error("hf3Rows: aatype shorter than tokens");
+  if (t) templates_detail::checkDenseSlotInputs("hf3Rows", *t, asymMask, tokens, false);
   auto cb = std::make_shared<std::vector<float>>((size_t)tokens * 3, 0.f), cbMask = std::make_shared<std::vector<float>>(tokens, 0.f);
   auto ca = std::make_shared<std::vector<float>>((size_t)tokens * 3, 0.f), rot = std::make_shared<std::vector<float>>((size_t)tokens * 9, 0.f);
   auto frameMask = std::make_shared<std::vector<float>>(tokens, 0.f);
@@ -6171,6 +6214,17 @@ inline FusedRows hf3Rows(const TemplateSlot* t, const std::vector<int>& aatype, 
 }
 
 inline void compactSparseRows(std::vector<int>& idx, std::vector<float>& val, size_t rows, int maxNz, int K) {
+  if (maxNz < 0)
+    throw std::runtime_error("compactSparseRows: negative maxNz");
+  if (K < 0)
+    throw std::runtime_error("compactSparseRows: negative K");
+  if (rows > 0 && (size_t)maxNz > std::numeric_limits<size_t>::max() / rows)
+    throw std::runtime_error("compactSparseRows: rows * maxNz overflow");
+  const size_t required = rows * (size_t)maxNz;
+  if (idx.size() < required)
+    throw std::runtime_error("compactSparseRows: idx shorter than rows * maxNz");
+  if (val.size() < required)
+    throw std::runtime_error("compactSparseRows: val shorter than rows * maxNz");
   if (K < maxNz) {
     int* ip = idx.data();
     float* vp = val.data();
