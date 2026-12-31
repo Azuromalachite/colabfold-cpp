@@ -220,7 +220,7 @@ inline bool parseProtRowAvx2(const char* p, const char* e, const std::array<int8
       if (col >= curW) { outCol = col + 1; return false; }
       mRow[col] = pcode;
       if (lower > 0) {
-        if (!writeIns) { std::memset(iRow, 0, (size_t)col); writeIns = true; }
+        if (!writeIns) { if (col > 0) std::memset(iRow, 0, (size_t)col); writeIns = true; }
         rowHasIns = true;
         iRow[col] = (uint8_t)(lower < 255 ? lower : 255);
         lower = 0;
@@ -493,7 +493,7 @@ inline bool parseProtRowAvx512(const char* p, const char* e, const std::array<in
       if (col >= curW) { outCol = col + 1; return false; }
       mRow[col] = pcode;
       if (lower > 0) {
-        if (!writeIns) { std::memset(iRow, 0, (size_t)col); writeIns = true; }
+        if (!writeIns) { if (col > 0) std::memset(iRow, 0, (size_t)col); writeIns = true; }
         rowHasIns = true;
         iRow[col] = (uint8_t)(lower < 255 ? lower : 255);
         lower = 0;
@@ -761,7 +761,7 @@ inline bool parseProtRowNeon(const char* p, const char* e, const std::array<int8
       if (col >= curW) { outCol = col + 1; return false; }
       mRow[col] = pcode;
       if (lower > 0) {
-        if (!writeIns) { std::memset(iRow, 0, (size_t)col); writeIns = true; }
+        if (!writeIns) { if (col > 0) std::memset(iRow, 0, (size_t)col); writeIns = true; }
         rowHasIns = true;
         iRow[col] = (uint8_t)(lower < 255 ? lower : 255);
         lower = 0;
@@ -1035,7 +1035,7 @@ inline bool parseRowInto(const char* s, const char* e, const std::array<int8_t, 
       mRow[col] = (MsaT)(sameLut ? pcode : tLut[ch]);
       if (lower > 0) {
         if (!writeIns) {
-          std::memset(iRow, 0, (size_t)col * sizeof(InsT));
+          if (col > 0) std::memset(iRow, 0, (size_t)col * sizeof(InsT));
           writeIns = true;
         }
         hasIns = true;
@@ -1184,7 +1184,7 @@ inline void scanEntitiesParallel(const std::vector<EntityScanSpec>& specs,
         const void* hnl = std::memchr(data + firstPos, '\n', total - firstPos);
         if (hnl) {
           size_t s = (size_t)((const char*)hnl - data) + 1;
-          const void* snl = std::memchr(data + s, '\n', total - s);
+          const void* snl = (s < total) ? std::memchr(data + s, '\n', total - s) : nullptr;
           if (snl) firstRecLen = (size_t)((const char*)snl - data) + 1 - firstPos;
         }
       }
@@ -2076,7 +2076,7 @@ inline JoinIndexResult joinEntitiesByIndex(const std::vector<MsaVec>& entities, 
     }
 
     std::vector<uint8_t> newAp((size_t)newRows, 0);
-    std::memset(newAp.data(), 1, (size_t)nPaired);
+    if (nPaired > 0) std::memset(newAp.data(), 1, (size_t)nPaired);
     for (int i = 0; i < nUa; ++i) newAp[(size_t)(nPaired + i)] = st.anyPaired[(size_t)ua[(size_t)i]];
 
     if constexpr (std::is_same_v<TaxMode, uint32_t>) {
