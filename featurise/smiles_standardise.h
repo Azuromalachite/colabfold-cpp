@@ -489,7 +489,7 @@ inline std::vector<Rule> normalizerRules() {
   for (int variant = 0; variant < 2; ++variant) {
     r.push_back({variant ? "Bad amide tautomer2" : "Bad amide tautomer1", [variant](Working& w, bool&) {
       for (size_t k = 0; k < w.g.bonds.size(); ++k) {
-        if (w.type((int)k) != DOUBLE || w.g.bonds[k].ring || w.m.bondRingCount[w.m.rdOf[k]] > 0) continue;
+        if (w.type((int)k) != DOUBLE || w.m.bondRingCount[w.m.rdOf[k]] > 0) continue;
         for (auto [c, n] : {std::make_pair(w.g.bonds[k].from, w.g.bonds[k].to), std::make_pair(w.g.bonds[k].to, w.g.bonds[k].from)}) {
           if (!w.aliphatic(c, 6) || !w.aliphatic(n, 7) || w.hs(n) != (variant ? 0 : 1)) continue;
           int ok = -1;
@@ -668,7 +668,7 @@ inline bool mayMatchNormalizer(const Graph& g) {
     }
   }
   for (const auto& b : g.bonds) {
-    if (b.order == 2 && !b.ring) {
+    if (b.order == 2) {
       const Atom& a = g.atoms[b.from];
       const Atom& c = g.atoms[b.to];
       if (a.element == 6 && c.element == 7 && (hsOf(c) == 0 || hsOf(c) == 1) && hasOH1[b.from]) return true;
