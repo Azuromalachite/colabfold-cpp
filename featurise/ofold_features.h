@@ -225,7 +225,10 @@ inline const std::array<int, NUM_TOKENS>& aliasTable() {
   }();
   return A;
 }
-inline int alias(int t) { return aliasTable()[t]; }
+inline int alias(int t) {
+  if (t < 0 || t >= NUM_TOKENS) throw std::out_of_range("OFold: token index out of range");
+  return aliasTable()[(size_t)t];
+}
 // _DECODE: encode_sequence over all 128 ASCII codes for one monomer type (row 0: every code <unk>)
 inline const std::array<std::array<int, 128>, 4>& decodeTable() {
   static const std::array<std::array<int, 128>, 4> D = [] {
@@ -255,8 +258,9 @@ inline const std::array<std::array<int, 128>, 4>& decodeAliasedTable() {
   return DA;
 }
 inline int decode(int monomer, int letter) {
+  if (monomer < 0 || monomer >= 4) throw std::out_of_range("OFold: monomer type out of range");
   if (letter < 0 || letter >= 128) throw std::runtime_error("OFold: an alignment holds a character outside ASCII");
-  return decodeTable()[monomer][letter];
+  return decodeTable()[(size_t)monomer][(size_t)letter];
 }
 
 // folding_input.h isCifPath, which is downstream of this header
@@ -825,6 +829,11 @@ struct Component {
 // build_component: the kept heavy atoms, CCD order, and the leaving atoms reachable from each port through leaving atoms out
 inline Component buildComponent(const Entry& d, int chainMonomer, const std::vector<std::string>& dropAt) {
   const size_t n = d.names.size();
+  if (d.symbols.size() != n || d.charge.size() != n ||
+      (d.hasRef && d.ref.size() != n) ||
+      (!dropAt.empty() && d.leaving.size() != n)) {
+    throw std::out_of_range("OFold: CCD component " + d.code + " has mismatched atom array sizes");
+  }
   std::vector<int> z(n);
   for (size_t i = 0; i < n; ++i) z[i] = atomicNumber(d.symbols[i], d.code);
   std::unordered_map<std::string_view, int> index;
