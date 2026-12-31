@@ -344,7 +344,7 @@ inline std::vector<std::vector<int>> automorphismsCore(
   if (anyNan) simpleGraph = false;
   for (int i = 0; i < n; ++i) adjOff[(size_t)i + 1] += adjOff[(size_t)i];
 
-  const int totalAdj = adjOff[(size_t)n];
+  int totalAdj = adjOff[(size_t)n];
   std::vector<AdjEdge> adj((size_t)totalAdj);
   scratchCur.assign(adjOff.begin(), adjOff.begin() + n);
   for (size_t k = 0; k < nEdges; ++k) {
@@ -380,6 +380,7 @@ inline std::vector<std::vector<int>> automorphismsCore(
 
   // Only build the N*N matrix before WL for non-simple graphs (duplicate edges overwrite label).
   std::vector<int> edgeId32;
+  std::vector<int> selfLid;
   if (!simpleGraph) {
     edgeId32.assign((size_t)n * (size_t)n, 0);
     for (size_t k = 0; k < nEdges; ++k) {
@@ -387,22 +388,39 @@ inline std::vector<std::vector<int>> automorphismsCore(
       edgeId32[(size_t)u * (size_t)n + (size_t)v] = lid;
       edgeId32[(size_t)v * (size_t)n + (size_t)u] = lid;
     }
+    selfLid.resize((size_t)n);
+    std::vector<int> dedupOff((size_t)n + 1, 0);
+    std::vector<AdjEdge> dedupAdj;
+    dedupAdj.reserve((size_t)totalAdj);
+    std::vector<int> seenStamp((size_t)n, -1);
     for (int i = 0; i < n; ++i) {
       const int* rowI = edgeId32.data() + (size_t)i * (size_t)n;
+      selfLid[(size_t)i] = rowI[i];
       for (int p = adjOff[(size_t)i]; p < adjOff[(size_t)i + 1]; ++p) {
-        adj[(size_t)p].lid = rowI[adj[(size_t)p].nbr];
+        const int nb = adj[(size_t)p].nbr;
+        if (nb == i || seenStamp[(size_t)nb] == i) continue;
+        seenStamp[(size_t)nb] = i;
+        const int lid = rowI[nb];
+        if (lid != 0) dedupAdj.push_back({nb, lid});
       }
+      dedupOff[(size_t)i + 1] = (int)dedupAdj.size();
     }
+    adjOff.swap(dedupOff);
+    adj.swap(dedupAdj);
+    totalAdj = adjOff[(size_t)n];
   }
 
   // Partition-refinement integer Weisfeiler-Lehman (only non-singleton classes, packed uint64_t keys).
-  // Partition equivalence is exact: (cls[i], sorted multiset of (cls[j], edgeId[i,j])).
-  if (numClasses < n && totalAdj > 0) {
+  // Partition equivalence is exact: (cls[i], selfLid[i], sorted multiset of (cls[j], edgeId[i,j])).
+  if (numClasses < n && (totalAdj > 0 || !simpleGraph)) {
     std::vector<uint64_t> nbrBuf((size_t)totalAdj);
     std::vector<ActiveClass> nextActive;
     nextActive.reserve(active.size() * 2);
 
     auto lessNbrSig = [&](int a, int b) -> bool {
+      if (!selfLid.empty() && selfLid[(size_t)a] != selfLid[(size_t)b]) {
+        return selfLid[(size_t)a] < selfLid[(size_t)b];
+      }
       const int oa = adjOff[(size_t)a], ob = adjOff[(size_t)b];
       const int da = adjOff[(size_t)a + 1] - oa, db = adjOff[(size_t)b + 1] - ob;
       if (da != db) return da < db;
@@ -414,6 +432,7 @@ inline std::vector<std::vector<int>> automorphismsCore(
       return false;
     };
     auto eqNbrSig = [&](int a, int b) -> bool {
+      if (!selfLid.empty() && selfLid[(size_t)a] != selfLid[(size_t)b]) return false;
       const int oa = adjOff[(size_t)a], ob = adjOff[(size_t)b];
       const int da = adjOff[(size_t)a + 1] - oa, db = adjOff[(size_t)b + 1] - ob;
       if (da != db) return false;
@@ -574,6 +593,8 @@ inline std::vector<std::vector<int>> automorphismsCore(
     }
     const int* rowV = edgeId32.data() + (size_t)v * (size_t)n;
     const int* rowW = edgeId32.data() + (size_t)w * (size_t)n;
+    const int sv = rowV[v], sw = rowW[w];
+    if (sv < 0 || sw < 0 || sv != sw) return false;
     for (int d = 0; d < depth; ++d) {
       const int u = order[(size_t)d];
       const int ev = rowV[u], ew = rowW[map[u]];
@@ -1586,7 +1607,9 @@ inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>&
   const int n = v.n;
   if (n == 0) return sg;
   if (v.molIid.size() < (size_t)n || v.molEntity.size() < (size_t)n || v.resName.size() < (size_t)n ||
-      v.atomName.size() < (size_t)n || v.isPolymer.size() < (size_t)n || classes.size() < (size_t)n) {
+      v.atomName.size() < (size_t)n || v.element.size() < (size_t)n || v.chainId.size() < (size_t)n ||
+      v.chainIid.size() < (size_t)n || v.resId.size() < (size_t)n || v.insCode.size() < (size_t)n ||
+      v.isPolymer.size() < (size_t)n || classes.size() < (size_t)n) {
     throw std::invalid_argument("rfd4p::symmetry::extractSubunitGroups: View or classes vector shorter than v.n");
   }
 
