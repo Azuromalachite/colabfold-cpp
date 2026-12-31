@@ -20,6 +20,23 @@
 #include <vector>
 
 #include "bioemu2_features.h"
+#include "simd_detect.h"
+
+#if !LF_SIMD_X86_AVX2_CAPABLE
+#undef LF_BIOEMU2_STEERING_X86_AVX2
+#define LF_BIOEMU2_STEERING_X86_AVX2 0
+#elif !defined(LF_BIOEMU2_STEERING_X86_AVX2)
+#define LF_BIOEMU2_STEERING_X86_AVX2 1
+#endif
+#if !LF_SIMD_X86_AVX512_CAPABLE
+#undef LF_BIOEMU2_STEERING_X86_AVX512
+#define LF_BIOEMU2_STEERING_X86_AVX512 0
+#elif !defined(LF_BIOEMU2_STEERING_X86_AVX512)
+#define LF_BIOEMU2_STEERING_X86_AVX512 1
+#endif
+#if (LF_BIOEMU2_STEERING_X86_AVX2 || LF_BIOEMU2_STEERING_X86_AVX512) && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
 
 namespace lf::bioemu2 {
 
@@ -460,12 +477,75 @@ struct Graph {
     if (maxBonds <= 0 || n <= 1) return out;
     const size_t estOut = std::max<size_t>((size_t)n * 4, bonds.size() * 8);
     out.reserve(estOut);
-    std::vector<int> depth((size_t)n, -1), queue, visited, gt;
-    queue.reserve(32);
-    visited.reserve(64);
-    gt.reserve(32);
     const int* head = adjHead.data();
     const int* to = adjTo.data();
+    std::vector<int> gt;
+    gt.reserve(32);
+    auto sortAndEmit = [&](int source) {
+      const size_t m = gt.size();
+      if (m <= 32) {
+        int* g = gt.data();
+        for (size_t k = 1; k < m; ++k) {
+          const int v = g[k];
+          size_t p = k;
+          while (p > 0 && g[p - 1] > v) { g[p] = g[p - 1]; --p; }
+          g[p] = v;
+        }
+      } else {
+        std::sort(gt.begin(), gt.end());
+      }
+      for (int other : gt) out.emplace_back(source, other);
+    };
+    if (maxBonds == 3) {
+      // Generation-stamped 3-hop unrolled expansion avoids depth resets and skips hop-3 <= source touches.
+      std::vector<uint32_t> seen((size_t)n, 0);
+      uint32_t* sp = seen.data();
+      uint32_t stamp = 0;
+      std::vector<int> h1, h2;
+      h1.reserve(16);
+      h2.reserve(32);
+      for (int source = 0; source < n; ++source) {
+        const int sBeg = head[source], sEnd = head[source + 1];
+        if (sBeg == sEnd) continue;
+        if (++stamp == 0) { std::fill(seen.begin(), seen.end(), 0u); stamp = 1; }
+        sp[source] = stamp;
+        gt.clear();
+        h1.clear();
+        h2.clear();
+        for (int e1 = sBeg; e1 < sEnd; ++e1) {
+          const int u = to[e1];
+          if (sp[u] != stamp) {
+            sp[u] = stamp;
+            if (u > source) gt.push_back(u);
+            h1.push_back(u);
+          }
+        }
+        for (int u : h1) {
+          for (int e2 = head[u], e2End = head[u + 1]; e2 < e2End; ++e2) {
+            const int v = to[e2];
+            if (sp[v] != stamp) {
+              sp[v] = stamp;
+              if (v > source) gt.push_back(v);
+              h2.push_back(v);
+            }
+          }
+        }
+        for (int v : h2) {
+          for (int e3 = head[v], e3End = head[v + 1]; e3 < e3End; ++e3) {
+            const int w = to[e3];
+            if (w > source && sp[w] != stamp) {
+              sp[w] = stamp;
+              gt.push_back(w);
+            }
+          }
+        }
+        sortAndEmit(source);
+      }
+      return out;
+    }
+    std::vector<int> depth((size_t)n, -1), queue, visited;
+    queue.reserve(32);
+    visited.reserve(64);
     int* dep = depth.data();
     for (int source = 0; source < n; ++source) {
       if (head[source] == head[source + 1]) continue;
@@ -489,17 +569,7 @@ struct Graph {
         }
       }
       for (int v : visited) dep[v] = -1;
-      if (gt.size() <= 32) {
-        for (size_t k = 1; k < gt.size(); ++k) {
-          const int v = gt[k];
-          size_t p = k;
-          while (p > 0 && gt[p - 1] > v) { gt[p] = gt[p - 1]; --p; }
-          gt[p] = v;
-        }
-      } else {
-        std::sort(gt.begin(), gt.end());
-      }
-      for (int other : gt) out.emplace_back(source, other);
+      sortAndEmit(source);
     }
     return out;
   }
@@ -819,6 +889,364 @@ inline void relaxBoundsDisjoint(double* BIOEMU2_RESTRICT ui, double* BIOEMU2_RES
     li[j] = l > li[j] ? l : li[j];
   }
 }
+
+inline void fillPivotRowK(const double* BIOEMU2_RESTRICT flatU, const double* BIOEMU2_RESTRICT flatL,
+                          double* BIOEMU2_RESTRICT uk, double* BIOEMU2_RESTRICT lk,
+                          int k, int n, int nPad8, int rowStride) noexcept {
+  for (int m = 0; m < k; ++m) {
+    uk[m] = flatU[(size_t)m * (size_t)rowStride + (size_t)k];
+    lk[m] = flatL[(size_t)m * (size_t)rowStride + (size_t)k];
+  }
+  uk[k] = 1000.0;
+  lk[k] = 0.0;
+  if (k + 1 < n) {
+    std::memcpy(uk + k + 1, flatU + (size_t)k * (size_t)rowStride + (size_t)(k + 1),
+                (size_t)(n - k - 1) * sizeof(double));
+    std::memcpy(lk + k + 1, flatL + (size_t)k * (size_t)rowStride + (size_t)(k + 1),
+                (size_t)(n - k - 1) * sizeof(double));
+  }
+  for (int m = n; m < nPad8; ++m) { uk[m] = 1000.0; lk[m] = 0.0; }
+}
+
+// Bit-exact B-chunked register-tiled triangle smoothing for finite non-negative symmetric bounds.
+// Every (i, j) pair sees k = 0, 1, ..., n-1 in exact sequential order with identical IEEE-754 +, -, <, >
+// operations (zero FMA, VMINPD(nu, cu) == (nu < cu ? nu : cu), VMAXPD(b, a) == (a < b ? b : a) even on -0.0).
+// Lower triangle (j <= i) and tail padding [n, nPad8) hold (U=0.0, L=+inf) and are never read or emitted.
+inline void smoothFiniteFlatScalar(double* BIOEMU2_RESTRICT flatU, double* BIOEMU2_RESTRICT flatL,
+                                   double* BIOEMU2_RESTRICT uk, double* BIOEMU2_RESTRICT lk,
+                                   int n, int nPad8, int rowStride) noexcept {
+  for (int k = 0; k < n; ++k) {
+    fillPivotRowK(flatU, flatL, uk, lk, k, n, nPad8, rowStride);
+    for (int i = 0; i < k; ++i) {
+      relaxBoundsDisjoint(flatU + (size_t)i * (size_t)rowStride,
+                          flatL + (size_t)i * (size_t)rowStride,
+                          uk, lk, uk[i], lk[i], i + 1, n);
+    }
+    for (int i = k + 1; i < n - 1; ++i) {
+      relaxBoundsDisjoint(flatU + (size_t)i * (size_t)rowStride,
+                          flatL + (size_t)i * (size_t)rowStride,
+                          uk, lk, uk[i], lk[i], i + 1, n);
+    }
+  }
+}
+
+#if LF_BIOEMU2_STEERING_X86_AVX512 && !defined(__CUDACC__)
+__attribute__((target("avx512f"), noinline))
+inline void smoothFiniteFlatAvx512F(double* BIOEMU2_RESTRICT flatU, double* BIOEMU2_RESTRICT flatL,
+                                    double* BIOEMU2_RESTRICT snapU, double* BIOEMU2_RESTRICT snapL,
+                                    int n, int nPad8, int rowStride) noexcept {
+  constexpr int B = 32;
+  for (int kb = 0; kb < n; kb += B) {
+    const int kEnd = (kb + B < n) ? (kb + B) : n;
+    const int bLen = kEnd - kb;
+    const int jColEnd = (kEnd == n) ? nPad8 : kEnd;
+
+    // Phase 1: advance pivot cross (col band [0,kb)x[kb,kEnd), diag+row band [kb,kEnd)x[i+1,n))
+    // sequentially for k = kb..kEnd-1 while capturing exact (k)-state pivot snapshots.
+    for (int t = 0; t < bLen; ++t) {
+      const int k = kb + t;
+      double* uk = snapU + (size_t)t * (size_t)rowStride;
+      double* lk = snapL + (size_t)t * (size_t)rowStride;
+      fillPivotRowK(flatU, flatL, uk, lk, k, n, nPad8, rowStride);
+
+      for (int i = 0; i < kb; ++i) {
+        double* ui = flatU + (size_t)i * (size_t)rowStride;
+        double* li = flatL + (size_t)i * (size_t)rowStride;
+        const __m512d vu = _mm512_set1_pd(uk[i]);
+        const __m512d vl = _mm512_set1_pd(lk[i]);
+        for (int j = kb; j < jColEnd; j += 8) {
+          const __m512d ukj = _mm512_load_pd(uk + j);
+          const __m512d lkj = _mm512_load_pd(lk + j);
+          _mm512_store_pd(ui + j, _mm512_min_pd(_mm512_add_pd(vu, ukj), _mm512_load_pd(ui + j)));
+          const __m512d nl = _mm512_max_pd(_mm512_sub_pd(lkj, vu), _mm512_sub_pd(vl, ukj));
+          _mm512_store_pd(li + j, _mm512_max_pd(nl, _mm512_load_pd(li + j)));
+        }
+      }
+
+      for (int i = kb; i < kEnd; ++i) {
+        if (i == k) continue;
+        double* ui = flatU + (size_t)i * (size_t)rowStride;
+        double* li = flatL + (size_t)i * (size_t)rowStride;
+        const __m512d vu = _mm512_set1_pd(uk[i]);
+        const __m512d vl = _mm512_set1_pd(lk[i]);
+        const int jStart = (i + 1) & ~7;
+        for (int j = jStart; j < nPad8; j += 8) {
+          const __m512d ukj = _mm512_load_pd(uk + j);
+          const __m512d lkj = _mm512_load_pd(lk + j);
+          _mm512_store_pd(ui + j, _mm512_min_pd(_mm512_add_pd(vu, ukj), _mm512_load_pd(ui + j)));
+          const __m512d nl = _mm512_max_pd(_mm512_sub_pd(lkj, vu), _mm512_sub_pd(vl, ukj));
+          _mm512_store_pd(li + j, _mm512_max_pd(nl, _mm512_load_pd(li + j)));
+        }
+      }
+    }
+
+    // Phase 2: 4x16 register-tiled update across the three non-pivot upper-triangle regions.
+    double uikBuf[4][B], likBuf[4][B];
+    for (int reg = 0; reg < 3; ++reg) {
+      int iBeg, iEnd, jLimLo, jLimHi;
+      if (reg == 0) { iBeg = 0; iEnd = kb; jLimLo = 0; jLimHi = kb; }
+      else if (reg == 1) { if (kEnd >= n) continue; iBeg = 0; iEnd = kb; jLimLo = kEnd; jLimHi = nPad8; }
+      else { if (kEnd >= n - 1) continue; iBeg = kEnd; iEnd = n - 1; jLimLo = kEnd; jLimHi = nPad8; }
+
+      int i = iBeg;
+      for (; i + 4 <= iEnd; i += 4) {
+        for (int t = 0; t < bLen; ++t) {
+          const double* uk = snapU + (size_t)t * (size_t)rowStride + i;
+          const double* lk = snapL + (size_t)t * (size_t)rowStride + i;
+          uikBuf[0][t] = uk[0]; likBuf[0][t] = lk[0];
+          uikBuf[1][t] = uk[1]; likBuf[1][t] = lk[1];
+          uikBuf[2][t] = uk[2]; likBuf[2][t] = lk[2];
+          uikBuf[3][t] = uk[3]; likBuf[3][t] = lk[3];
+        }
+        double* u0 = flatU + (size_t)(i + 0) * (size_t)rowStride;
+        double* u1 = flatU + (size_t)(i + 1) * (size_t)rowStride;
+        double* u2 = flatU + (size_t)(i + 2) * (size_t)rowStride;
+        double* u3 = flatU + (size_t)(i + 3) * (size_t)rowStride;
+        double* l0 = flatL + (size_t)(i + 0) * (size_t)rowStride;
+        double* l1 = flatL + (size_t)(i + 1) * (size_t)rowStride;
+        double* l2 = flatL + (size_t)(i + 2) * (size_t)rowStride;
+        double* l3 = flatL + (size_t)(i + 3) * (size_t)rowStride;
+        int jStart = (i + 1) & ~7;
+        if (jStart < jLimLo) jStart = jLimLo;
+        int j = jStart;
+        for (; j + 16 <= jLimHi; j += 16) {
+          __m512d cu00 = _mm512_load_pd(u0 + j), cu01 = _mm512_load_pd(u0 + j + 8);
+          __m512d cu10 = _mm512_load_pd(u1 + j), cu11 = _mm512_load_pd(u1 + j + 8);
+          __m512d cu20 = _mm512_load_pd(u2 + j), cu21 = _mm512_load_pd(u2 + j + 8);
+          __m512d cu30 = _mm512_load_pd(u3 + j), cu31 = _mm512_load_pd(u3 + j + 8);
+          __m512d cl00 = _mm512_load_pd(l0 + j), cl01 = _mm512_load_pd(l0 + j + 8);
+          __m512d cl10 = _mm512_load_pd(l1 + j), cl11 = _mm512_load_pd(l1 + j + 8);
+          __m512d cl20 = _mm512_load_pd(l2 + j), cl21 = _mm512_load_pd(l2 + j + 8);
+          __m512d cl30 = _mm512_load_pd(l3 + j), cl31 = _mm512_load_pd(l3 + j + 8);
+          for (int t = 0; t < bLen; ++t) {
+            const double* uk = snapU + (size_t)t * (size_t)rowStride;
+            const double* lk = snapL + (size_t)t * (size_t)rowStride;
+            const __m512d ukj0 = _mm512_load_pd(uk + j);
+            const __m512d ukj1 = _mm512_load_pd(uk + j + 8);
+            const __m512d lkj0 = _mm512_load_pd(lk + j);
+            const __m512d lkj1 = _mm512_load_pd(lk + j + 8);
+            #define LF_B2S_512_STEP2(CU0, CU1, CL0, CL1, R) do { \
+              const __m512d vu = _mm512_set1_pd(uikBuf[R][t]); \
+              const __m512d vl = _mm512_set1_pd(likBuf[R][t]); \
+              CU0 = _mm512_min_pd(_mm512_add_pd(vu, ukj0), CU0); \
+              CU1 = _mm512_min_pd(_mm512_add_pd(vu, ukj1), CU1); \
+              CL0 = _mm512_max_pd(_mm512_max_pd(_mm512_sub_pd(lkj0, vu), _mm512_sub_pd(vl, ukj0)), CL0); \
+              CL1 = _mm512_max_pd(_mm512_max_pd(_mm512_sub_pd(lkj1, vu), _mm512_sub_pd(vl, ukj1)), CL1); \
+            } while (0)
+            LF_B2S_512_STEP2(cu00, cu01, cl00, cl01, 0);
+            LF_B2S_512_STEP2(cu10, cu11, cl10, cl11, 1);
+            LF_B2S_512_STEP2(cu20, cu21, cl20, cl21, 2);
+            LF_B2S_512_STEP2(cu30, cu31, cl30, cl31, 3);
+            #undef LF_B2S_512_STEP2
+          }
+          _mm512_store_pd(u0 + j, cu00); _mm512_store_pd(u0 + j + 8, cu01);
+          _mm512_store_pd(u1 + j, cu10); _mm512_store_pd(u1 + j + 8, cu11);
+          _mm512_store_pd(u2 + j, cu20); _mm512_store_pd(u2 + j + 8, cu21);
+          _mm512_store_pd(u3 + j, cu30); _mm512_store_pd(u3 + j + 8, cu31);
+          _mm512_store_pd(l0 + j, cl00); _mm512_store_pd(l0 + j + 8, cl01);
+          _mm512_store_pd(l1 + j, cl10); _mm512_store_pd(l1 + j + 8, cl11);
+          _mm512_store_pd(l2 + j, cl20); _mm512_store_pd(l2 + j + 8, cl21);
+          _mm512_store_pd(l3 + j, cl30); _mm512_store_pd(l3 + j + 8, cl31);
+        }
+        for (; j < jLimHi; j += 8) {
+          __m512d cu0 = _mm512_load_pd(u0 + j), cu1 = _mm512_load_pd(u1 + j);
+          __m512d cu2 = _mm512_load_pd(u2 + j), cu3 = _mm512_load_pd(u3 + j);
+          __m512d cl0 = _mm512_load_pd(l0 + j), cl1 = _mm512_load_pd(l1 + j);
+          __m512d cl2 = _mm512_load_pd(l2 + j), cl3 = _mm512_load_pd(l3 + j);
+          for (int t = 0; t < bLen; ++t) {
+            const double* uk = snapU + (size_t)t * (size_t)rowStride;
+            const double* lk = snapL + (size_t)t * (size_t)rowStride;
+            const __m512d ukj = _mm512_load_pd(uk + j);
+            const __m512d lkj = _mm512_load_pd(lk + j);
+            #define LF_B2S_512_STEP1(CU, CL, R) do { \
+              const __m512d vu = _mm512_set1_pd(uikBuf[R][t]); \
+              const __m512d vl = _mm512_set1_pd(likBuf[R][t]); \
+              CU = _mm512_min_pd(_mm512_add_pd(vu, ukj), CU); \
+              CL = _mm512_max_pd(_mm512_max_pd(_mm512_sub_pd(lkj, vu), _mm512_sub_pd(vl, ukj)), CL); \
+            } while (0)
+            LF_B2S_512_STEP1(cu0, cl0, 0);
+            LF_B2S_512_STEP1(cu1, cl1, 1);
+            LF_B2S_512_STEP1(cu2, cl2, 2);
+            LF_B2S_512_STEP1(cu3, cl3, 3);
+            #undef LF_B2S_512_STEP1
+          }
+          _mm512_store_pd(u0 + j, cu0); _mm512_store_pd(u1 + j, cu1);
+          _mm512_store_pd(u2 + j, cu2); _mm512_store_pd(u3 + j, cu3);
+          _mm512_store_pd(l0 + j, cl0); _mm512_store_pd(l1 + j, cl1);
+          _mm512_store_pd(l2 + j, cl2); _mm512_store_pd(l3 + j, cl3);
+        }
+      }
+      for (; i < iEnd; ++i) {
+        for (int t = 0; t < bLen; ++t) {
+          uikBuf[0][t] = snapU[(size_t)t * (size_t)rowStride + (size_t)i];
+          likBuf[0][t] = snapL[(size_t)t * (size_t)rowStride + (size_t)i];
+        }
+        double* u0 = flatU + (size_t)i * (size_t)rowStride;
+        double* l0 = flatL + (size_t)i * (size_t)rowStride;
+        int jStart = (i + 1) & ~7;
+        if (jStart < jLimLo) jStart = jLimLo;
+        for (int j = jStart; j < jLimHi; j += 8) {
+          __m512d cu0 = _mm512_load_pd(u0 + j);
+          __m512d cl0 = _mm512_load_pd(l0 + j);
+          for (int t = 0; t < bLen; ++t) {
+            const __m512d ukj = _mm512_load_pd(snapU + (size_t)t * (size_t)rowStride + j);
+            const __m512d lkj = _mm512_load_pd(snapL + (size_t)t * (size_t)rowStride + j);
+            const __m512d vu = _mm512_set1_pd(uikBuf[0][t]);
+            const __m512d vl = _mm512_set1_pd(likBuf[0][t]);
+            cu0 = _mm512_min_pd(_mm512_add_pd(vu, ukj), cu0);
+            cl0 = _mm512_max_pd(_mm512_max_pd(_mm512_sub_pd(lkj, vu), _mm512_sub_pd(vl, ukj)), cl0);
+          }
+          _mm512_store_pd(u0 + j, cu0);
+          _mm512_store_pd(l0 + j, cl0);
+        }
+      }
+    }
+  }
+}
+#endif
+
+#if LF_BIOEMU2_STEERING_X86_AVX2 && !defined(__CUDACC__)
+__attribute__((target("avx2"), noinline))
+inline void smoothFiniteFlatAvx2(double* BIOEMU2_RESTRICT flatU, double* BIOEMU2_RESTRICT flatL,
+                                 double* BIOEMU2_RESTRICT snapU, double* BIOEMU2_RESTRICT snapL,
+                                 int n, int nPad8, int rowStride) noexcept {
+  constexpr int B = 32;
+  for (int kb = 0; kb < n; kb += B) {
+    const int kEnd = (kb + B < n) ? (kb + B) : n;
+    const int bLen = kEnd - kb;
+    const int jColEnd = (kEnd == n) ? nPad8 : kEnd;
+
+    for (int t = 0; t < bLen; ++t) {
+      const int k = kb + t;
+      double* uk = snapU + (size_t)t * (size_t)rowStride;
+      double* lk = snapL + (size_t)t * (size_t)rowStride;
+      fillPivotRowK(flatU, flatL, uk, lk, k, n, nPad8, rowStride);
+
+      for (int i = 0; i < kb; ++i) {
+        double* ui = flatU + (size_t)i * (size_t)rowStride;
+        double* li = flatL + (size_t)i * (size_t)rowStride;
+        const __m256d vu = _mm256_set1_pd(uk[i]);
+        const __m256d vl = _mm256_set1_pd(lk[i]);
+        for (int j = kb; j < jColEnd; j += 4) {
+          const __m256d ukj = _mm256_load_pd(uk + j);
+          const __m256d lkj = _mm256_load_pd(lk + j);
+          _mm256_store_pd(ui + j, _mm256_min_pd(_mm256_add_pd(vu, ukj), _mm256_load_pd(ui + j)));
+          const __m256d nl = _mm256_max_pd(_mm256_sub_pd(lkj, vu), _mm256_sub_pd(vl, ukj));
+          _mm256_store_pd(li + j, _mm256_max_pd(nl, _mm256_load_pd(li + j)));
+        }
+      }
+
+      for (int i = kb; i < kEnd; ++i) {
+        if (i == k) continue;
+        double* ui = flatU + (size_t)i * (size_t)rowStride;
+        double* li = flatL + (size_t)i * (size_t)rowStride;
+        const __m256d vu = _mm256_set1_pd(uk[i]);
+        const __m256d vl = _mm256_set1_pd(lk[i]);
+        const int jStart = (i + 1) & ~3;
+        for (int j = jStart; j < nPad8; j += 4) {
+          const __m256d ukj = _mm256_load_pd(uk + j);
+          const __m256d lkj = _mm256_load_pd(lk + j);
+          _mm256_store_pd(ui + j, _mm256_min_pd(_mm256_add_pd(vu, ukj), _mm256_load_pd(ui + j)));
+          const __m256d nl = _mm256_max_pd(_mm256_sub_pd(lkj, vu), _mm256_sub_pd(vl, ukj));
+          _mm256_store_pd(li + j, _mm256_max_pd(nl, _mm256_load_pd(li + j)));
+        }
+      }
+    }
+
+    double uikBuf[2][B], likBuf[2][B];
+    for (int reg = 0; reg < 3; ++reg) {
+      int iBeg, iEnd, jLimLo, jLimHi;
+      if (reg == 0) { iBeg = 0; iEnd = kb; jLimLo = 0; jLimHi = kb; }
+      else if (reg == 1) { if (kEnd >= n) continue; iBeg = 0; iEnd = kb; jLimLo = kEnd; jLimHi = nPad8; }
+      else { if (kEnd >= n - 1) continue; iBeg = kEnd; iEnd = n - 1; jLimLo = kEnd; jLimHi = nPad8; }
+
+      int i = iBeg;
+      for (; i + 2 <= iEnd; i += 2) {
+        for (int t = 0; t < bLen; ++t) {
+          const double* uk = snapU + (size_t)t * (size_t)rowStride + i;
+          const double* lk = snapL + (size_t)t * (size_t)rowStride + i;
+          uikBuf[0][t] = uk[0]; likBuf[0][t] = lk[0];
+          uikBuf[1][t] = uk[1]; likBuf[1][t] = lk[1];
+        }
+        double* u0 = flatU + (size_t)(i + 0) * (size_t)rowStride;
+        double* u1 = flatU + (size_t)(i + 1) * (size_t)rowStride;
+        double* l0 = flatL + (size_t)(i + 0) * (size_t)rowStride;
+        double* l1 = flatL + (size_t)(i + 1) * (size_t)rowStride;
+        int jStart = (i + 1) & ~3;
+        if (jStart < jLimLo) jStart = jLimLo;
+        int j = jStart;
+        for (; j + 8 <= jLimHi; j += 8) {
+          __m256d cu00 = _mm256_load_pd(u0 + j), cu01 = _mm256_load_pd(u0 + j + 4);
+          __m256d cu10 = _mm256_load_pd(u1 + j), cu11 = _mm256_load_pd(u1 + j + 4);
+          __m256d cl00 = _mm256_load_pd(l0 + j), cl01 = _mm256_load_pd(l0 + j + 4);
+          __m256d cl10 = _mm256_load_pd(l1 + j), cl11 = _mm256_load_pd(l1 + j + 4);
+          for (int t = 0; t < bLen; ++t) {
+            const double* uk = snapU + (size_t)t * (size_t)rowStride;
+            const double* lk = snapL + (size_t)t * (size_t)rowStride;
+            const __m256d ukj0 = _mm256_load_pd(uk + j);
+            const __m256d ukj1 = _mm256_load_pd(uk + j + 4);
+            const __m256d lkj0 = _mm256_load_pd(lk + j);
+            const __m256d lkj1 = _mm256_load_pd(lk + j + 4);
+            const __m256d vu0 = _mm256_set1_pd(uikBuf[0][t]), vl0 = _mm256_set1_pd(likBuf[0][t]);
+            cu00 = _mm256_min_pd(_mm256_add_pd(vu0, ukj0), cu00);
+            cu01 = _mm256_min_pd(_mm256_add_pd(vu0, ukj1), cu01);
+            cl00 = _mm256_max_pd(_mm256_max_pd(_mm256_sub_pd(lkj0, vu0), _mm256_sub_pd(vl0, ukj0)), cl00);
+            cl01 = _mm256_max_pd(_mm256_max_pd(_mm256_sub_pd(lkj1, vu0), _mm256_sub_pd(vl0, ukj1)), cl01);
+            const __m256d vu1 = _mm256_set1_pd(uikBuf[1][t]), vl1 = _mm256_set1_pd(likBuf[1][t]);
+            cu10 = _mm256_min_pd(_mm256_add_pd(vu1, ukj0), cu10);
+            cu11 = _mm256_min_pd(_mm256_add_pd(vu1, ukj1), cu11);
+            cl10 = _mm256_max_pd(_mm256_max_pd(_mm256_sub_pd(lkj0, vu1), _mm256_sub_pd(vl1, ukj0)), cl10);
+            cl11 = _mm256_max_pd(_mm256_max_pd(_mm256_sub_pd(lkj1, vu1), _mm256_sub_pd(vl1, ukj1)), cl11);
+          }
+          _mm256_store_pd(u0 + j, cu00); _mm256_store_pd(u0 + j + 4, cu01);
+          _mm256_store_pd(u1 + j, cu10); _mm256_store_pd(u1 + j + 4, cu11);
+          _mm256_store_pd(l0 + j, cl00); _mm256_store_pd(l0 + j + 4, cl01);
+          _mm256_store_pd(l1 + j, cl10); _mm256_store_pd(l1 + j + 4, cl11);
+        }
+        for (; j < jLimHi; j += 4) {
+          __m256d cu0 = _mm256_load_pd(u0 + j), cu1 = _mm256_load_pd(u1 + j);
+          __m256d cl0 = _mm256_load_pd(l0 + j), cl1 = _mm256_load_pd(l1 + j);
+          for (int t = 0; t < bLen; ++t) {
+            const __m256d ukj = _mm256_load_pd(snapU + (size_t)t * (size_t)rowStride + j);
+            const __m256d lkj = _mm256_load_pd(snapL + (size_t)t * (size_t)rowStride + j);
+            const __m256d vu0 = _mm256_set1_pd(uikBuf[0][t]), vl0 = _mm256_set1_pd(likBuf[0][t]);
+            cu0 = _mm256_min_pd(_mm256_add_pd(vu0, ukj), cu0);
+            cl0 = _mm256_max_pd(_mm256_max_pd(_mm256_sub_pd(lkj, vu0), _mm256_sub_pd(vl0, ukj)), cl0);
+            const __m256d vu1 = _mm256_set1_pd(uikBuf[1][t]), vl1 = _mm256_set1_pd(likBuf[1][t]);
+            cu1 = _mm256_min_pd(_mm256_add_pd(vu1, ukj), cu1);
+            cl1 = _mm256_max_pd(_mm256_max_pd(_mm256_sub_pd(lkj, vu1), _mm256_sub_pd(vl1, ukj)), cl1);
+          }
+          _mm256_store_pd(u0 + j, cu0); _mm256_store_pd(u1 + j, cu1);
+          _mm256_store_pd(l0 + j, cl0); _mm256_store_pd(l1 + j, cl1);
+        }
+      }
+      for (; i < iEnd; ++i) {
+        for (int t = 0; t < bLen; ++t) {
+          uikBuf[0][t] = snapU[(size_t)t * (size_t)rowStride + (size_t)i];
+          likBuf[0][t] = snapL[(size_t)t * (size_t)rowStride + (size_t)i];
+        }
+        double* u0 = flatU + (size_t)i * (size_t)rowStride;
+        double* l0 = flatL + (size_t)i * (size_t)rowStride;
+        int jStart = (i + 1) & ~3;
+        if (jStart < jLimLo) jStart = jLimLo;
+        for (int j = jStart; j < jLimHi; j += 4) {
+          __m256d cu0 = _mm256_load_pd(u0 + j);
+          __m256d cl0 = _mm256_load_pd(l0 + j);
+          for (int t = 0; t < bLen; ++t) {
+            const __m256d ukj = _mm256_load_pd(snapU + (size_t)t * (size_t)rowStride + j);
+            const __m256d lkj = _mm256_load_pd(snapL + (size_t)t * (size_t)rowStride + j);
+            const __m256d vu0 = _mm256_set1_pd(uikBuf[0][t]), vl0 = _mm256_set1_pd(likBuf[0][t]);
+            cu0 = _mm256_min_pd(_mm256_add_pd(vu0, ukj), cu0);
+            cl0 = _mm256_max_pd(_mm256_max_pd(_mm256_sub_pd(lkj, vu0), _mm256_sub_pd(vl0, ukj)), cl0);
+          }
+          _mm256_store_pd(u0 + j, cu0);
+          _mm256_store_pd(l0 + j, cl0);
+        }
+      }
+    }
+  }
+}
+#endif
 #undef BIOEMU2_RESTRICT
 }  // namespace detail
 
@@ -938,8 +1366,30 @@ inline ComponentBounds componentBounds(const tier2::Comp& c, bool planarRings = 
     const double cosVal = (u[0] / lu) * (v[0] / lv) + (u[1] / lu) * (v[1] / lv) + (u[2] / lu) * (v[2] / lv);
     return jsmath::acos(std::max(-1.0, std::min(1.0, cosVal)));
   };
+  const int nPad8 = (n + 7) & ~7;
+  const int rowStride = nPad8 + ((nPad8 & 63) == 0 ? 8 : 0);
+  const bool useFlat = n >= 8;
+  std::vector<double> flatBuf;
+  double* flatU = nullptr;
+  double* flatL = nullptr;
+  const double posInf = std::numeric_limits<double>::infinity();
+  if (useFlat) {
+    const size_t matDoubles = (size_t)n * (size_t)rowStride;
+    flatBuf.resize(2 * matDoubles + 16);
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(flatBuf.data());
+    flatU = reinterpret_cast<double*>((raw + 63u) & ~uintptr_t(63u));
+    flatL = flatU + matDoubles;
+    for (int i = 0; i < n; ++i) {
+      double* ui = flatU + (size_t)i * (size_t)rowStride;
+      double* li = flatL + (size_t)i * (size_t)rowStride;
+      for (int j = 0; j <= i; ++j) { ui[j] = 0.0; li[j] = posInf; }
+      for (int j = n; j < nPad8; ++j) { ui[j] = 0.0; li[j] = posInf; }
+    }
+  }
   bool allFinite = true;
-  for (int i = 0; i < n; ++i)
+  for (int i = 0; i < n; ++i) {
+    double* ui = useFlat ? (flatU + (size_t)i * (size_t)rowStride) : nullptr;
+    double* li = useFlat ? (flatL + (size_t)i * (size_t)rowStride) : nullptr;
     for (int j = i + 1; j < n; ++j) {
       double d = dist(c.xyz[i], c.xyz[j]), l, h;
       const int tij = topo[i][j];
@@ -966,36 +1416,98 @@ inline ComponentBounds componentBounds(const tier2::Comp& c, bool planarRings = 
         h = 1000;
       }
       if (!std::isfinite(l) || !std::isfinite(h) || l < 0.0 || h < 0.0) allFinite = false;
-      L[i][j] = L[j][i] = l;
-      U[i][j] = U[j][i] = h;
+      if (useFlat) {
+        li[j] = l;
+        ui[j] = h;
+      } else {
+        L[i][j] = L[j][i] = l;
+        U[i][j] = U[j][i] = h;
+      }
     }
+  }
   if (allFinite) {
-    // Non-negative symmetric finite bounds with diagonal (L=0, U=1000) keep row/col k invariant
-    // at every step k, so relaxing only the upper triangle j > i is bit-identical to the full loop.
-    for (int k = 0; k < n; ++k) {
-      double* uk = U[k].data();
-      double* lk = L[k].data();
-      for (int i = 0; i < k; ++i) { uk[i] = U[i][k]; lk[i] = L[i][k]; }
-      for (int i = 0; i < k; ++i) {
-        double* ui = U[i].data();
-        double* li = L[i].data();
-        const double uik = uk[i], lik = lk[i];
-        detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, i + 1, k);
-        detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, k + 1, n);
+    if (useFlat) {
+#if LF_BIOEMU2_STEERING_X86_AVX512 && !defined(__CUDACC__)
+      const bool useAvx512 = lf::detail::hasAvx512F();
+#else
+      const bool useAvx512 = false;
+#endif
+#if LF_BIOEMU2_STEERING_X86_AVX2 && !defined(__CUDACC__)
+      const bool useAvx2 = !useAvx512 && lf::detail::hasAvx2();
+#else
+      const bool useAvx2 = false;
+#endif
+      const int snapRows = (useAvx512 || useAvx2) ? (n < 32 ? n : 32) : 1;
+      const size_t snapDoubles = (size_t)snapRows * (size_t)rowStride;
+      std::vector<double> snapBuf(2 * snapDoubles + 16);
+      const uintptr_t sRaw = reinterpret_cast<uintptr_t>(snapBuf.data());
+      double* snapU = reinterpret_cast<double*>((sRaw + 63u) & ~uintptr_t(63u));
+      double* snapL = snapU + snapDoubles;
+#if LF_BIOEMU2_STEERING_X86_AVX512 && !defined(__CUDACC__)
+      if (useAvx512) {
+        detail::smoothFiniteFlatAvx512F(flatU, flatL, snapU, snapL, n, nPad8, rowStride);
+      } else
+#endif
+#if LF_BIOEMU2_STEERING_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2) {
+        detail::smoothFiniteFlatAvx2(flatU, flatL, snapU, snapL, n, nPad8, rowStride);
+      } else
+#endif
+      {
+        detail::smoothFiniteFlatScalar(flatU, flatL, snapU, snapL, n, nPad8, rowStride);
       }
-      for (int i = k + 1; i < n; ++i) {
-        double* ui = U[i].data();
-        double* li = L[i].data();
-        const double uik = uk[i], lik = lk[i];
-        detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, i + 1, n);
+      for (int i = 0; i < n; ++i) {
+        const double* ui = flatU + (size_t)i * (size_t)rowStride;
+        const double* li = flatL + (size_t)i * (size_t)rowStride;
+        double* outUi = U[i].data();
+        double* outLi = L[i].data();
+        if (i + 1 < n) {
+          std::memcpy(outUi + i + 1, ui + i + 1, (size_t)(n - i - 1) * sizeof(double));
+          std::memcpy(outLi + i + 1, li + i + 1, (size_t)(n - i - 1) * sizeof(double));
+        }
+        for (int j = i + 1; j < n; ++j) {
+          L[j][i] = li[j];
+          U[j][i] = ui[j];
+        }
+      }
+    } else {
+      // Non-negative symmetric finite bounds with diagonal (L=0, U=1000) keep row/col k invariant
+      // at every step k, so relaxing only the upper triangle j > i is bit-identical to the full loop.
+      for (int k = 0; k < n; ++k) {
+        double* uk = U[k].data();
+        double* lk = L[k].data();
+        for (int i = 0; i < k; ++i) { uk[i] = U[i][k]; lk[i] = L[i][k]; }
+        for (int i = 0; i < k; ++i) {
+          double* ui = U[i].data();
+          double* li = L[i].data();
+          const double uik = uk[i], lik = lk[i];
+          detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, i + 1, k);
+          detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, k + 1, n);
+        }
+        for (int i = k + 1; i < n; ++i) {
+          double* ui = U[i].data();
+          double* li = L[i].data();
+          const double uik = uk[i], lik = lk[i];
+          detail::relaxBoundsDisjoint(ui, li, uk, lk, uik, lik, i + 1, n);
+        }
+      }
+      for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j) {
+          L[j][i] = L[i][j];
+          U[j][i] = U[i][j];
+        }
+    }
+  } else {
+    if (useFlat) {
+      for (int i = 0; i < n; ++i) {
+        const double* ui = flatU + (size_t)i * (size_t)rowStride;
+        const double* li = flatL + (size_t)i * (size_t)rowStride;
+        for (int j = i + 1; j < n; ++j) {
+          L[i][j] = L[j][i] = li[j];
+          U[i][j] = U[j][i] = ui[j];
+        }
       }
     }
-    for (int i = 0; i < n; ++i)
-      for (int j = i + 1; j < n; ++j) {
-        L[j][i] = L[i][j];
-        U[j][i] = U[i][j];
-      }
-  } else {
     for (int k = 0; k < n; ++k)
       for (int i = 0; i < n; ++i)
         for (int j = 0; j < n; ++j) {
@@ -1142,31 +1654,83 @@ struct FastStereoTable {
     Reference ref;
     float lo, hi;
   };
-  struct Bucket {
-    std::vector<std::string_view> keys;
-    std::vector<Entry> vals;
+  struct Slot {
+    uint64_t k0, k1;
+    uint32_t len;
+    int32_t valIdx;
+    const char* ptr;
   };
+  struct Bucket {
+    std::vector<Slot> slots;
+    std::vector<Entry> vals;
+    size_t mask = 0;
+  };
+  static uint64_t packHash(std::string_view key, uint64_t& k0, uint64_t& k1) noexcept {
+    k0 = 0; k1 = 0;
+    const size_t n = key.size();
+    if (n <= 16) {
+      if (n <= 8) {
+        if (n) std::memcpy(&k0, key.data(), n);
+      } else {
+        std::memcpy(&k0, key.data(), 8);
+        std::memcpy(&k1, key.data() + 8, n - 8);
+      }
+      uint64_t h = (k0 * 0x9e3779b97f4a7c15ULL) ^ (k1 * 0xbf58476d1ce4e5b9ULL) ^ (uint64_t)n;
+      return h ^ (h >> 33);
+    }
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char ch : key) { h ^= ch; h *= 1099511628211ULL; }
+    k0 = h;
+    return h ^ (h >> 33);
+  }
   std::unordered_map<std::string_view, Bucket> byRes;
   FastStereoTable(const StereoTable& src, double sigmaTolerance, bool isAngle) {
     byRes.reserve(src.size() * 2 + 8);
     for (const auto& [res, entries] : src) {
       Bucket b;
-      b.keys.reserve(entries.size());
-      b.vals.reserve(entries.size());
-      for (const auto& [k, ref] : entries) {
-        const auto [lo, hi] = geometryBounds(Ref3{ref[0], ref[0], ref[1]}, sigmaTolerance, isAngle);
-        b.keys.push_back(k);
-        b.vals.push_back({ref, lo, hi});
+      const size_t cnt = entries.size();
+      if (cnt > 0) {
+        size_t cap = 8;
+        while (cap < cnt * 2) cap <<= 1;
+        b.mask = cap - 1;
+        b.slots.assign(cap, Slot{0, 0, 0, -1, nullptr});
+        b.vals.reserve(cnt);
+        for (const auto& [k, ref] : entries) {
+          const auto [lo, hi] = geometryBounds(Ref3{ref[0], ref[0], ref[1]}, sigmaTolerance, isAngle);
+          const int32_t idx = (int32_t)b.vals.size();
+          b.vals.push_back({ref, lo, hi});
+          uint64_t k0, k1;
+          size_t pos = (size_t)packHash(k, k0, k1) & b.mask;
+          while (b.slots[pos].valIdx >= 0) pos = (pos + 1) & b.mask;
+          b.slots[pos] = {k0, k1, (uint32_t)k.size(), idx, k.data()};
+        }
       }
       byRes.emplace(res, std::move(b));
     }
   }
   const Bucket* bucket(std::string_view res) const { auto it = byRes.find(res); return it == byRes.end() ? nullptr : &it->second; }
-  static const Entry* findIn(const Bucket* b, std::string_view key) {
-    if (!b || b->keys.empty()) return nullptr;
-    auto it = std::lower_bound(b->keys.begin(), b->keys.end(), key);
-    if (it == b->keys.end() || *it != key) return nullptr;
-    return &b->vals[static_cast<size_t>(it - b->keys.begin())];
+  static const Entry* findIn(const Bucket* b, std::string_view key) noexcept {
+    if (!b || b->slots.empty()) return nullptr;
+    uint64_t k0, k1;
+    const size_t n = key.size();
+    size_t pos = (size_t)packHash(key, k0, k1) & b->mask;
+    const Slot* sl = b->slots.data();
+    const size_t msk = b->mask;
+    if (n <= 16) {
+      while (true) {
+        const Slot& s = sl[pos];
+        if (s.valIdx < 0) return nullptr;
+        if (s.len == (uint32_t)n && s.k0 == k0 && s.k1 == k1) return &b->vals[(size_t)s.valIdx];
+        pos = (pos + 1) & msk;
+      }
+    }
+    while (true) {
+      const Slot& s = sl[pos];
+      if (s.valIdx < 0) return nullptr;
+      if (s.len == (uint32_t)n && s.k0 == k0 && std::memcmp(s.ptr, key.data(), n) == 0)
+        return &b->vals[(size_t)s.valIdx];
+      pos = (pos + 1) & msk;
+    }
   }
   bool pooled(std::string_view key, bool peptide, Ref3& out) const {
     static constexpr std::string_view pep[4] = {"PEPTIDE", "GLY", "PRO_TRANS", "PRO_CIS"};
@@ -1255,20 +1819,8 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   };
   T.ints["symmetric_chain_index"] = rows2(symA, symB);
   auto excl = g.nonbondedExclusions();
-  std::vector<int> cross, ikey;
-  ikey.reserve(excl.size());
-  for (auto [a, b] : excl) {
-    const int64_t key = int64_t(a) * nPad + b;
-    if (key > INT32_MAX) throw std::runtime_error("BioEmu2: bonded pair key exceeds the int32 steering table range");
-    ikey.push_back((int)key);
-    if (chain[a] != chain[b]) cross.push_back((int)key);
-  }
-  T.ints["interchain_bonded_pair_key"] = std::move(cross);
   std::vector<int> interMask(nPad, 0);
   for (int a = 0; a < nPad; ++a) interMask[a] = pad[a] && sizes[chain[a]] > 1 ? 1 : 0;
-  T.ints["atom_pad_mask"] = std::move(pad);
-  T.ints["atom_chain_id"] = std::move(chain);
-  T.ints["interchain_steric_atom_mask"] = std::move(interMask);
   std::vector<int> eligible(nPad, 0);
   for (int a = 0; a < n; ++a) {
     int mol = F.molType[a], rt = F.residueType[a];
@@ -1276,19 +1828,36 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
     bool nucleic = (mol == DNA || mol == RNA) && !detail::nucleicToCcdView(rt).empty();
     eligible[a] = protein || nucleic ? 1 : 0;
   }
-  T.ints["polymer_bonded_pair_key"] = std::move(ikey);
   const size_t nBonds = g.bonds.size();
-  std::vector<int> la, lb;
+  std::vector<int> cross, ikey, la, lb;
+  ikey.reserve(excl.size());
   const size_t estLocal = excl.size() > nBonds ? excl.size() - nBonds : 0;
-  la.reserve(estLocal); lb.reserve(estLocal);
-  for (size_t e = 0, bc = 0; e < excl.size(); ++e) {
-    const auto& p = excl[e];
-    while (bc < nBonds && g.bonds[bc] < p) ++bc;
-    if (bc < nBonds && g.bonds[bc] == p) continue;
-    if (eligible[p.first] && eligible[p.second] && F.residueIdx[p.first] != F.residueIdx[p.second]) { la.push_back(p.first); lb.push_back(p.second); }
+  la.reserve(estLocal * 2);
+  lb.reserve(estLocal);
+  const auto* bondPtr = g.bonds.data();
+  const int* chainPtr = chain.data();
+  const int* eligPtr = eligible.data();
+  const int* resPtr = F.residueIdx.data();
+  size_t bc = 0;
+  for (size_t e = 0, ne = excl.size(); e < ne; ++e) {
+    const auto p = excl[e];
+    const int a = p.first, b = p.second;
+    const int64_t key = int64_t(a) * nPad + b;
+    if (key > INT32_MAX) throw std::runtime_error("BioEmu2: bonded pair key exceeds the int32 steering table range");
+    ikey.push_back((int)key);
+    if (chainPtr[a] != chainPtr[b]) cross.push_back((int)key);
+    while (bc < nBonds && bondPtr[bc] < p) ++bc;
+    if (bc < nBonds && bondPtr[bc] == p) continue;
+    if (eligPtr[a] && eligPtr[b] && resPtr[a] != resPtr[b]) { la.push_back(a); lb.push_back(b); }
   }
+  T.ints["interchain_bonded_pair_key"] = std::move(cross);
+  T.ints["atom_pad_mask"] = std::move(pad);
+  T.ints["atom_chain_id"] = std::move(chain);
+  T.ints["interchain_steric_atom_mask"] = std::move(interMask);
+  T.ints["polymer_bonded_pair_key"] = std::move(ikey);
   T.ints["polymer_steric_atom_mask"] = std::move(eligible);
-  T.ints["polymer_local_clash_index"] = rows2(la, lb);
+  la.insert(la.end(), lb.begin(), lb.end());
+  T.ints["polymer_local_clash_index"] = std::move(la);
 
   const detail::FastStereoTable fBonds(stereo.bonds, sigmaTolerance, false),
       fAngles(stereo.angles, sigmaTolerance, true),
@@ -1319,24 +1888,28 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
     const int i = g.bonds[idx].first, j = g.bonds[idx].second;
     const std::string_view key = detail::joinCanon(g.atomOf(i), {}, g.atomOf(j), false, keyBuf, keyOvf);
     const bool same = g.sameResidue(i, j);
-    std::string_view fol;
-    const bool hasF = g.followingOfEdge(i, j, fol);
     Ref3 r;
     float lo2, hi2;
-    if (g.isOrdinaryX[i] || g.isOrdinaryX[j]) {
-      r = (same || hasF) ? lookupPooled(hasF ? fLinkBonds : fBonds, key, hasF, bondFb) : bondFb;
-      std::tie(lo2, hi2) = geometryBounds(r, sigmaTolerance, false);
-    } else {
-      const detail::FastStereoTable::Entry* ent = nullptr;
-      if (hasF) ent = detail::FastStereoTable::findIn(fol == "GLY" ? lbGly : fol == "PRO" ? lbPro : lbPep, key);
-      else if (g.isNaLinkBond(i, j)) ent = detail::FastStereoTable::findIn(lbNa, key);
-      else if (same) {
-        const std::string_view res = g.resOf(i);
-        if (res != cachedRes) { cachedRes = res; cachedB = fBonds.bucket(res); }
-        ent = detail::FastStereoTable::findIn(cachedB, key);
-      } else if (g.isDisulfide(i, j)) ent = detail::FastStereoTable::findIn(lbPep, key);
+    if (same && !g.isOrdinaryX[i] && !g.isOrdinaryX[j]) {
+      const std::string_view res = g.resOf(i);
+      if (res != cachedRes) { cachedRes = res; cachedB = fBonds.bucket(res); }
+      const detail::FastStereoTable::Entry* ent = detail::FastStereoTable::findIn(cachedB, key);
       if (ent) { r = {ent->ref[0], ent->ref[0], ent->ref[1]}; lo2 = ent->lo; hi2 = ent->hi; }
       else { r = bondFb; lo2 = bondFbB.first; hi2 = bondFbB.second; }
+    } else {
+      std::string_view fol;
+      const bool hasF = !same && g.followingOfEdge(i, j, fol);
+      if (g.isOrdinaryX[i] || g.isOrdinaryX[j]) {
+        r = (same || hasF) ? lookupPooled(hasF ? fLinkBonds : fBonds, key, hasF, bondFb) : bondFb;
+        std::tie(lo2, hi2) = geometryBounds(r, sigmaTolerance, false);
+      } else {
+        const detail::FastStereoTable::Entry* ent = nullptr;
+        if (hasF) ent = detail::FastStereoTable::findIn(fol == "GLY" ? lbGly : fol == "PRO" ? lbPro : lbPep, key);
+        else if (g.isNaLinkBond(i, j)) ent = detail::FastStereoTable::findIn(lbNa, key);
+        else if (g.isDisulfide(i, j)) ent = detail::FastStereoTable::findIn(lbPep, key);
+        if (ent) { r = {ent->ref[0], ent->ref[0], ent->ref[1]}; lo2 = ent->lo; hi2 = ent->hi; }
+        else { r = bondFb; lo2 = bondFbB.first; hi2 = bondFbB.second; }
+      }
     }
     bondRef[idx * 3] = r[0]; bondRef[idx * 3 + 1] = r[1]; bondRef[idx * 3 + 2] = r[2];
     bondLower[idx] = lo2; bondUpper[idx] = hi2;
@@ -1351,28 +1924,33 @@ inline SteeringTables steeringTables(const Features& F, const Stereo& stereo, co
   for (size_t idx = 0; idx < nAngles; ++idx) {
     const int i = g.angles[idx][0], k = g.angles[idx][1], c = g.angles[idx][2];
     const std::string_view key = detail::joinCanon(g.atomOf(i), g.atomOf(c), g.atomOf(k), true, keyBuf, keyOvf);
-    const bool same = g.sameResidue(i, c) && g.sameResidue(c, k);
-    std::string_view fol;
-    const bool pep = (g.sameResidue(c, k) && g.followingOfEdge(i, c, fol)) ||
-                     (g.sameResidue(c, i) && g.followingOfEdge(c, k, fol));
+    const bool sameIC = g.sameResidue(i, c), sameCK = g.sameResidue(c, k);
+    const bool same = sameIC && sameCK;
     Ref3 r;
     float lo2, hi2;
-    if (g.isOrdinaryX[i] || g.isOrdinaryX[c] || g.isOrdinaryX[k]) {
-      r = (same || pep) ? lookupPooled(pep ? fLinkAngles : fAngles, key, pep, angleFb) : angleFb;
-      std::tie(lo2, hi2) = geometryBounds(r, sigmaTolerance, true);
-    } else {
-      const detail::FastStereoTable::Entry* ent = nullptr;
-      bool isDisulf = false;
-      if (pep) ent = detail::FastStereoTable::findIn(fol == "GLY" ? laGly : fol == "PRO" ? laPro : laPep, key);
-      else if (g.isNaLinkAngle(i, c, k)) ent = detail::FastStereoTable::findIn(laNa, key);
-      else if (same) {
-        const std::string_view res = g.resOf(c);
-        if (res != cachedRes) { cachedRes = res; cachedB = fAngles.bucket(res); }
-        ent = detail::FastStereoTable::findIn(cachedB, key);
-      } else if (key == "CB_SG_SG" && (g.isDisulfide(c, i) || g.isDisulfide(c, k))) isDisulf = true;
+    if (same && !g.isOrdinaryX[i] && !g.isOrdinaryX[c] && !g.isOrdinaryX[k]) {
+      const std::string_view res = g.resOf(c);
+      if (res != cachedRes) { cachedRes = res; cachedB = fAngles.bucket(res); }
+      const detail::FastStereoTable::Entry* ent = detail::FastStereoTable::findIn(cachedB, key);
       if (ent) { r = {ent->ref[0], ent->ref[0], ent->ref[1]}; lo2 = ent->lo; hi2 = ent->hi; }
-      else if (isDisulf) { r = {disulfAng[0], disulfAng[0], disulfAng[1]}; lo2 = disulfAngB.first; hi2 = disulfAngB.second; }
       else { r = angleFb; lo2 = angleFbB.first; hi2 = angleFbB.second; }
+    } else {
+      std::string_view fol;
+      const bool pep = !same && ((sameCK && g.followingOfEdge(i, c, fol)) ||
+                                 (sameIC && g.followingOfEdge(c, k, fol)));
+      if (g.isOrdinaryX[i] || g.isOrdinaryX[c] || g.isOrdinaryX[k]) {
+        r = (same || pep) ? lookupPooled(pep ? fLinkAngles : fAngles, key, pep, angleFb) : angleFb;
+        std::tie(lo2, hi2) = geometryBounds(r, sigmaTolerance, true);
+      } else {
+        const detail::FastStereoTable::Entry* ent = nullptr;
+        bool isDisulf = false;
+        if (pep) ent = detail::FastStereoTable::findIn(fol == "GLY" ? laGly : fol == "PRO" ? laPro : laPep, key);
+        else if (g.isNaLinkAngle(i, c, k)) ent = detail::FastStereoTable::findIn(laNa, key);
+        else if (key == "CB_SG_SG" && (g.isDisulfide(c, i) || g.isDisulfide(c, k))) isDisulf = true;
+        if (ent) { r = {ent->ref[0], ent->ref[0], ent->ref[1]}; lo2 = ent->lo; hi2 = ent->hi; }
+        else if (isDisulf) { r = {disulfAng[0], disulfAng[0], disulfAng[1]}; lo2 = disulfAngB.first; hi2 = disulfAngB.second; }
+        else { r = angleFb; lo2 = angleFbB.first; hi2 = angleFbB.second; }
+      }
     }
     angleRef[idx * 3] = r[0]; angleRef[idx * 3 + 1] = r[1]; angleRef[idx * 3 + 2] = r[2];
     angleLower[idx] = lo2; angleUpper[idx] = hi2;
