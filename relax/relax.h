@@ -61,6 +61,9 @@ inline std::string trim(const std::string& s) {
 // chosenAltLocs); the residue takes the kept conformer's name. `tags`: an entry an atom, in the structure's order
 struct AltTag { std::string alt, resName; double occupancy; };
 inline void keepOneAltLoc(Structure& s, const std::vector<AltTag>& tags) {
+    size_t totalAtoms = 0;
+    for (const auto& ch : s.chains) for (const Residue& R : ch) totalAtoms += R.atoms.size();
+    if (tags.size() < totalAtoms) fail("alt-loc tags shorter than structure atom count");
     struct OccAcc { double sum = 0.0, mean = 0.0; int count = 0; };
     size_t at = 0;
     for (auto& ch : s.chains) for (Residue& R : ch) {
@@ -1897,8 +1900,32 @@ inline double evalNbBandBlocked(
 }  // namespace detail
 
 inline Energies energyHost(const System& S, const double* x, double* f, const std::vector<char>& restrain, const std::vector<double>& x0, double kRestraint) {
-    Energies E; std::fill(f, f + 3 * S.n, 0.0);
+    if (S.n < 0) fail("negative atom count in energyHost");
     const int n = S.n;
+    for (const Bond& b : S.bonds) {
+        if (b.i < 0 || b.i >= n || b.j < 0 || b.j >= n) fail("bond atom index out of range");
+    }
+    for (const Angle& a : S.angles) {
+        if (a.i < 0 || a.i >= n || a.j < 0 || a.j >= n || a.l < 0 || a.l >= n) fail("angle atom index out of range");
+    }
+    for (const Torsion& t : S.torsions) {
+        if (t.i < 0 || t.i >= n || t.j < 0 || t.j >= n || t.l < 0 || t.l >= n || t.m < 0 || t.m >= n)
+            fail("torsion atom index out of range");
+    }
+    for (const Exception& e : S.exceptions) {
+        if (e.i < 0 || e.i >= n || e.j < 0 || e.j >= n) fail("exception atom index out of range");
+    }
+    if (n > 1 && (S.q.size() < (size_t)n || S.sig.size() < (size_t)n || S.eps.size() < (size_t)n))
+        fail("nonbonded parameter arrays shorter than atom count");
+    if (restrain.size() < (size_t)n) fail("restrain mask shorter than atom count");
+    for (int a = 0; a < n; a++) {
+        if (restrain[a]) {
+            if (x0.size() < (size_t)n * 3) fail("restraint reference coordinates shorter than 3*n");
+            break;
+        }
+    }
+    Energies E;
+    if (n > 0) std::fill(f, f + (size_t)n * 3, 0.0);
     for (const Bond& b : S.bonds) {
         const double dx = x[3 * b.i] - x[3 * b.j], dy = x[3 * b.i + 1] - x[3 * b.j + 1], dz = x[3 * b.i + 2] - x[3 * b.j + 2];
         const double r = std::sqrt(dx * dx + dy * dy + dz * dz), dr = r - b.r0;
