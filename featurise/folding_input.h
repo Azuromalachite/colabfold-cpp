@@ -666,10 +666,8 @@ inline void resolveJson(Json& job, const fs::path& source, const std::string& mo
         resolveFileField(t, "mmcif", "mmcifPath", source, sandboxPaths);
         const auto text = string(t.get("mmcif"), "template mmcif");
         const auto* target = t.get("coordinateTarget");
-        if (!Json::absent(target)) {
-          if (!annotated) throw std::runtime_error("coordinateTarget is reserved for structural prepare-input output");
-          if (target->kind != Json::Bool) throw std::runtime_error("coordinateTarget must be boolean");
-        }
+        if (!Json::absent(target) && target->kind != Json::Bool)
+          throw std::runtime_error("coordinateTarget must be boolean");
         const bool isTarget = !Json::absent(target) && target->b;
         const bool checkDate = !isTarget && !cutoff.empty();
         bool hasAtomSite = false;
@@ -1454,11 +1452,6 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       for (const auto& [key, v] : fields->o) {
         if ((key == "unpairedMsa" || key == "unpairedMsaPath") && block.count("msa_paths_by_chain_id") && block.at("msa_paths_by_chain_id").count(chain))
           throw std::runtime_error("MSA specified in two categories for chain " + chain);
-        if (key == "templates" && v.isArray()) {
-          for (const auto& elem : v.a)
-            if (elem.isObject() && !Json::absent(elem.get("coordinateTarget")))
-              throw std::runtime_error("coordinateTarget is reserved for structural prepare-input output");
-        }
         if (key == "templates" && frames.count(chain) && v.isArray()) {
           auto& list = field(body, key); list.a.insert(list.a.end(), v.a.begin(), v.a.end());
         } else field(body, key) = v;
