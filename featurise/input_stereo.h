@@ -3,8 +3,10 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <unordered_map>
 #include "input_files.h"
 #include "canon_rank.h"
@@ -36,11 +38,26 @@ class CipRanker {
   struct Neighbour { int atom, order; };
   CipRanker(std::vector<int> z, std::vector<int> mass, std::vector<std::vector<Neighbour>> bonds,
             std::vector<int> duplicateZ2 = {})
-      : z_(std::move(z)), mass_(std::move(mass)), bonds_(std::move(bonds)), duplicateZ2_(std::move(duplicateZ2)) {}
+      : z_(std::move(z)), mass_(std::move(mass)), bonds_(std::move(bonds)), duplicateZ2_(std::move(duplicateZ2)) {
+    const size_t n = z_.size();
+    if (n > (size_t)INT32_MAX) throw std::out_of_range("CIP ranker atom count exceeds int32");
+    if (mass_.size() != n) throw std::invalid_argument("CIP ranker mass length does not match z");
+    if (bonds_.size() != n) throw std::invalid_argument("CIP ranker bonds length does not match z");
+    if (!duplicateZ2_.empty() && duplicateZ2_.size() != n)
+      throw std::invalid_argument("CIP ranker duplicateZ2 length does not match z");
+    for (const auto& adj : bonds_) {
+      for (const auto& nb : adj) {
+        if (nb.atom < 0 || (size_t)nb.atom >= n)
+          throw std::out_of_range("CIP ranker neighbour atom index out of range");
+      }
+    }
+  }
   // The branches from `centre` to `substituents`, highest first. Throws when two tie on Rules 1a, 1b and 2 (a
   // pseudoasymmetric or constitutionally equivalent pair, which Rules 3-5 would be needed for) or the digraph runs past
   // its budget.
   std::vector<int> order(int centre, const std::vector<int>& substituents) {
+    if (centre < 0 || (size_t)centre >= z_.size())
+      throw std::out_of_range("CIP ranker centre atom index out of range");
     nodes_.clear();
     kidPool_.clear();
     queue_.clear();
@@ -236,9 +253,17 @@ inline void kekuliseAromatic(const std::vector<int>& z, const std::vector<int>& 
                              std::vector<std::array<int,3>>& bonds /* from, to, order; 0 = aromatic */,
                              std::vector<int>* duplicateZ2 = nullptr) {
   if (duplicateZ2) duplicateZ2->clear();
+  if (z.size() > (size_t)INT32_MAX / 2)
+    throw std::out_of_range("kekuliseAromatic: atom count exceeds int32");
+  if (charge.size() != z.size())
+    throw std::invalid_argument("kekuliseAromatic: charge length does not match z");
   const int n = (int)z.size();
   std::vector<int> order;
-  for (size_t i = 0; i < bonds.size(); ++i) if (!bonds[i][2]) order.push_back((int)i);
+  for (size_t i = 0; i < bonds.size(); ++i) {
+    if (bonds[i][2] < 0)
+      throw std::invalid_argument("kekuliseAromatic: negative bond order");
+    if (!bonds[i][2]) order.push_back((int)i);
+  }
   if (order.empty()) return;
   std::vector<int64_t> valence(n, 0);
   std::vector<int> aromatic(n, 0);
