@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -365,6 +366,10 @@ struct Dictionary {
 /** `infer_link_order` (links.js `inferLinkOrder`). */
 template <class Site, class Dict>
 int inferLinkOrder(const Site& a, int a1, int a2, Dict& dict, bool allowMissingTemplates) {
+  if (a1 < 0 || a2 < 0 || (size_t)a1 >= a.n || (size_t)a2 >= a.n ||
+      a.resName.size() < a.n || a.atomName.size() < a.n ||
+      a.chainId.size() < a.n || a.resId.size() < a.n || a.insCode.size() < a.n)
+    throw std::out_of_range("rfd4p::links::inferLinkOrder: atom index out of range");
   const std::pair<string, string> partners[2] = {{a.resName[a1], a.atomName[a1]}, {a.resName[a2], a.atomName[a2]}};
   const string show = "[('" + partners[0].first + "', '" + partners[0].second + "'), ('" + partners[1].first + "', '" +
                       partners[1].second + "')]";
@@ -478,7 +483,11 @@ struct BondRows {
   long long next = 0, version = 0;
   int n = 0;
 
-  explicit BondRows(int atoms) : adj((size_t)atoms), deg((size_t)atoms, 0.0), n(atoms) {
+  static size_t checkedAtomCount(int atoms) {
+    if (atoms < 0) throw std::invalid_argument("rfd4p::links::BondRows: negative atom count");
+    return (size_t)atoms;
+  }
+  explicit BondRows(int atoms) : adj(checkedAtomCount(atoms)), deg((size_t)atoms, 0.0), n(atoms) {
     if (atoms > 0) {
       entries.reserve((size_t)atoms + (size_t)atoms / 2 + 16);
       initTable((size_t)atoms * 2 + 16);
@@ -589,6 +598,7 @@ struct BondRows {
     }
   }
   int type(int i, int j) const {
+    if (i < 0 || i >= n || j < 0 || j >= n) return -1;
     const int slot = findSlot(key(i, j));
     return slot < 0 ? -1 : entries[(size_t)slot].t;
   }
@@ -599,6 +609,8 @@ struct BondRows {
     return out;
   }
   vector<Row> rowsOf(int i) const {
+    if (i < 0 || i >= n)
+      throw std::out_of_range("rfd4p::links::BondRows::rowsOf: atom index out of range");
     const auto& slots = adj[(size_t)i];
     vector<Row> out;
     out.reserve((size_t)slots.count);
@@ -609,12 +621,16 @@ struct BondRows {
     return out;
   }
   int bondOrderSum(int i) const {
+    if (i < 0 || i >= n)
+      throw std::out_of_range("rfd4p::links::BondRows::bondOrderSum: atom index out of range");
     int sum = 0;
     adj[(size_t)i].forEach([&](int slot) { sum += bondOrder(entries[(size_t)slot].t); });
     return sum;
   }
   /** `get_bonds(i)`: `{neighbour, type}` in row order. */
   vector<std::pair<int, int>> of(int i) const {
+    if (i < 0 || i >= n)
+      throw std::out_of_range("rfd4p::links::BondRows::of: atom index out of range");
     const vector<Row> rs = rowsOf(i);
     vector<std::pair<int, int>> out;
     out.reserve(rs.size());
@@ -623,6 +639,10 @@ struct BondRows {
   }
   /** `_find_bonded_hydrogens`: the first column's rows first, then the second's. */
   vector<int> hydrogensOf(int i, const vector<string>& element) const {
+    if (i < 0 || i >= n)
+      throw std::out_of_range("rfd4p::links::BondRows::hydrogensOf: atom index out of range");
+    if (element.size() < (size_t)n)
+      throw std::out_of_range("rfd4p::links::BondRows::hydrogensOf: element column shorter than atom count");
     const vector<Row> rs = rowsOf(i);
     vector<int> out;
     for (const Row& r : rs) if (r.i == i && isHydrogen(element[r.j])) out.push_back(r.j);
@@ -659,8 +679,23 @@ struct LinkState {
   vector<bool> alive;
   vector<int> residue;
 
+  static int checkedSiteN(const Site& site) {
+    if (site.n > (size_t)INT_MAX)
+      throw std::invalid_argument("rfd4p::links::LinkState: site.n exceeds INT_MAX");
+    if (site.element.size() < site.n || site.atomName.size() < site.n ||
+        site.resName.size() < site.n || site.chainId.size() < site.n ||
+        site.resId.size() < site.n || site.insCode.size() < site.n ||
+        site.charge.size() < site.n || site.x.size() < site.n ||
+        site.y.size() < site.n || site.z.size() < site.n ||
+        site.chainType.size() < site.n)
+      throw std::invalid_argument("rfd4p::links::LinkState: site column shorter than site.n");
+    return (int)site.n;
+  }
+
   LinkState(const Site& site, Dict& d, const vector<std::array<int, 3>>& rows)
-      : a(site), dict(d), n((int)site.n), bonds((int)site.n), charge(site.charge), alive(site.n, true), residue(site.n, 0) {
+      : a(site), dict(d), n(checkedSiteN(site)), bonds(n),
+        charge(site.charge.begin(), site.charge.begin() + (ptrdiff_t)site.n),
+        alive(site.n, true), residue(site.n, 0) {
     for (const auto& r : rows) bonds.add(r[0], r[1], r[2]);
     int r = 0;
     for (int i = 1; i < n; ++i) {
