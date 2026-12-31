@@ -50,6 +50,23 @@ int main() {
   expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AA","modifications":[{"ptmType":"SEP","ptmPosition":1}]}}]})", "modifies S", "mod_wrong_parent");
   expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AS","modifications":[{"ptmType":"SEP","ptmPosition":2},{"ptmType":"TPO","ptmPosition":2}]}}]})", "two modifications", "mod_dup");
 
+  // The unknown-field refusal itself: before it, a field this reader does not know was dropped without
+  // a word - count: 3 folded one copy, a misspelt "modification" folded the plain residue, and "cyclic"
+  // on a ligand went nowhere. One case per family, since the list is per family.
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AA","count":3}}]})", "count is not a field of this entry", "unknown_protein_count");
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"protein":{"id":"A","sequence":"AS","modification":[]}}]})", "modification is not a field of this entry", "unknown_protein_modification_singular");
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"rna":{"id":"B","sequence":"ACGU","glycans":[]}}]})", "glycans is not a field of this entry", "unknown_rna_glycans");
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"ligand":{"id":"L","ccdCodes":["ATP"],"cyclic":true}}]})", "cyclic is not a field of this entry", "unknown_ligand_cyclic");
+  // proteinContext is a protein's alone, so the same key is taken on one family and refused on another.
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"rna":{"id":"B","sequence":"ACGU","proteinContext":{}}}]})", "proteinContext is not a field of this entry", "unknown_rna_proteincontext");
+  // The sentence names OFold, not AlphaFold 3: on RNA and DNA this reader takes templates and the
+  // alignment fields, which the AlphaFold 3 dialect refuses, so the two lists are not the same.
+  expectThrows(R"({"dialect":"alphafold3","sequences":[{"dna":{"id":"D","sequence":"ACGT","glycans":[]}}]})", "OFold takes", "unknown_names_ofold");
+  // A field the list does hold is still taken, on the family that holds it.
+  const auto rnaTemplatesOk = lf::ofold::inputFromJob(
+      R"({"dialect":"alphafold3","sequences":[{"rna":{"id":"B","sequence":"ACGU","templates":[]}}]})");
+  assert(rnaTemplatesOk.chains.size() == 1);
+
   std::printf("ofold_dropped_fields_test: ok\n");
   return 0;
 }
