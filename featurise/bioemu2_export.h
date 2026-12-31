@@ -783,7 +783,9 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
 
   // the components: the job's userCCD, standard/crosslinkers, fixtures, a local dictionary (--ccd), else RCSB cache
   std::map<std::string, std::string> user = job.userCcd;
-  std::string fixtures = fetch::home() + "/tools/fixtures/ccd", dictionary = args.option("ccd");
+  const char* homeEnv = std::getenv("HOME");
+  std::string fixtures = (homeEnv && *homeEnv) ? std::string(homeEnv) + "/.cache/localfold/tools/fixtures/ccd" : "";
+  std::string dictionary = args.option("ccd");
   std::map<std::string, std::string> cache;
   bioemu2::CcdReader ccd = [user, fixtures, dictionary, cache](const std::string& raw) mutable {
     std::string code = upper(raw);
@@ -793,11 +795,13 @@ LF_PART_FN(2) Bioemu2Export exportBioemu2(const Args& args)
     auto s = standard.find(code);
     if (s != standard.end()) return s->second;
     if (const std::string* bridge = crosslinkerComponent(code)) return *bridge;
+    code = ccdCode(raw);
     auto c = cache.find(code);
     if (c != cache.end()) return c->second;
-    std::string text, path = fixtures + "/" + code + ".cif";
-    if (fetch::exists(path)) text = readFile(path);
-    else text = dictionary.empty() ? ccdText(code) : ccdFileText(dictionary, code);
+    std::string text;
+    if (!dictionary.empty()) text = ccdFileText(dictionary, code);
+    else if (!fixtures.empty() && fetch::exists(fixtures + "/" + code + ".cif")) text = readFile(fixtures + "/" + code + ".cif");
+    else text = ccdText(code);
     cache[code] = text;
     return text;
   };
