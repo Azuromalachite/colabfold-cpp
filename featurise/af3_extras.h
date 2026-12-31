@@ -141,6 +141,10 @@ inline const ProteinContext* appendEsmContext(std::vector<int>& ids, const Expan
 
 // esm2Inputs: each protein chain's [BOS, residues, EOS] in ESM2's vocabulary, and each token's row (-1: none)
 inline void addEsm2Inputs(Entries& e, const Batch& b, const FeaturiseOptions& o, const Expanded& request) {
+  if (b.tokens < 0)
+    throw std::runtime_error("addEsm2Inputs: negative token count");
+  if (b.residueOfToken.size() < (size_t)b.tokens || b.aatype.size() < (size_t)b.tokens)
+    throw std::runtime_error("addEsm2Inputs: residueOfToken or aatype shorter than tokens");
   static constexpr char LETTERS[] = "ARNDCQEGHILKMFPSTWYV";
   const int nChains = (int)b.chainKinds.size();
   const int nRes = (int)b.chainOfResidue.size();
@@ -368,6 +372,16 @@ inline StructuralLayout structuralLayout(const Batch& b) {
   static constexpr uint64_t PYR[] = {packAtomLit("N1"), packAtomLit("C2"), packAtomLit("C6"), packAtomLit("C5"), packAtomLit("C4")};
   static constexpr uint64_t OTH[] = {packAtomLit("C1'"), packAtomLit("C1*"), packAtomLit("N9"), packAtomLit("N1")};
 
+  if (b.tokens < 0 || b.dense < 0)
+    throw std::runtime_error("structuralLayout: negative token or dense count");
+  if (b.dense > 0 && (size_t)b.tokens > std::numeric_limits<size_t>::max() / (size_t)b.dense)
+    throw std::runtime_error("structuralLayout: slot count overflow");
+  const size_t nSlots = (size_t)b.tokens * (size_t)b.dense;
+  if (nSlots > std::numeric_limits<size_t>::max() / 4u)
+    throw std::runtime_error("structuralLayout: atom name buffer overflow");
+  if (b.refMask.size() < nSlots || b.refAtomNameChars.size() < nSlots * 4u ||
+      b.residueOfToken.size() < (size_t)b.tokens)
+    throw std::runtime_error("structuralLayout: Batch buffers shorter than tokens / tokens * dense");
   StructuralLayout L;
   const int dense = b.dense, residueTokens = b.tokens;
   const size_t est = (size_t)std::max(residueTokens, 0) * 2u;
@@ -425,9 +439,13 @@ inline StructuralLayout structuralLayout(const Batch& b) {
     } else {
       if (token >= (int)b.isLigand.size()) throw std::runtime_error("structural tokens: token " + std::to_string(token) + " has no residue and no isLigand");
       if (b.isLigand[(size_t)token]) kind = K_OTHER;
-      else if (b.isDna[(size_t)token]) kind = K_DNA;
-      else if (b.isRna[(size_t)token]) kind = K_RNA;
-      else kind = K_PROTEIN;
+      else {
+        if ((size_t)token >= b.isDna.size() || (size_t)token >= b.isRna.size())
+          throw std::runtime_error("structural tokens: missing isDna/isRna for token " + std::to_string(token));
+        if (b.isDna[(size_t)token]) kind = K_DNA;
+        else if (b.isRna[(size_t)token]) kind = K_RNA;
+        else kind = K_PROTEIN;
+      }
     }
 
     const int restype = b.aatype[(size_t)token];
@@ -507,6 +525,16 @@ inline StructuralLayout structuralLayout(const Batch& b) {
 inline void addStructural(Entries& e, const Batch& b) {
   StructuralLayout L = structuralLayout(b);
   const int dense = b.dense, n = L.tokens;
+  const size_t inSlots = (size_t)b.tokens * (size_t)dense;
+  if (inSlots > std::numeric_limits<size_t>::max() / 3u ||
+      b.refPos.size() < inSlots * 3u || b.refElement.size() < inSlots ||
+      b.refCharge.size() < inSlots || b.refSpaceUid.size() < inSlots)
+    throw std::runtime_error("addStructural: per-atom Batch buffers shorter than tokens * dense");
+  if (b.residueIndex.size() < (size_t)b.tokens || b.asymId.size() < (size_t)b.tokens ||
+      b.entityId.size() < (size_t)b.tokens || b.symId.size() < (size_t)b.tokens ||
+      b.aatype.size() < (size_t)b.tokens || b.residueOfToken.size() < (size_t)b.tokens ||
+      b.seqMask.size() < (size_t)b.tokens)
+    throw std::runtime_error("addStructural: per-token Batch buffers shorter than tokens");
   const size_t size = (size_t)n * (size_t)dense;
   Batch s;
   s.tokens = n; s.dense = dense;
@@ -574,6 +602,9 @@ inline void addStructural(Entries& e, const Batch& b) {
     std::vector<SmallBondRow> bondedJ;
     const bool hasBm = b.hasBonds && !b.bondMatrix.empty();
     if (hasBm) {
+      if (bt > 0 && ((size_t)bt > std::numeric_limits<size_t>::max() / (size_t)bt ||
+                     b.bondMatrix.size() < (size_t)bt * (size_t)bt))
+        throw std::runtime_error("addStructural: bondMatrix shorter than tokens * tokens");
       bondedJ.resize((size_t)bt);
       auto scanBondRows = [&](size_t lo, size_t hi, size_t) {
         for (size_t pi = lo; pi < hi; ++pi) {
