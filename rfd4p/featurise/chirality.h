@@ -883,7 +883,7 @@ inline int classifyDoubleBondPtr(const Vec3* c, size_t n, bool& ok) {
   }
   Vec3 axis{c[1][0] - c[0][0], c[1][1] - c[0][1], c[1][2] - c[0][2]};
   const double len = lf::jsmath::hypot(axis[0], axis[1], axis[2]);
-  if (len < 1e-6) return 0;
+  if (!std::isfinite(len) || !(len >= 1e-6)) return 0;
   for (int k = 0; k < 3; ++k) axis[k] /= len;
   Vec3 sub0{c[2][0] - c[0][0], c[2][1] - c[0][1], c[2][2] - c[0][2]};
   Vec3 sub1{c[3][0] - c[1][0], c[3][1] - c[1][1], c[3][2] - c[1][2]};
@@ -893,9 +893,10 @@ inline int classifyDoubleBondPtr(const Vec3* c, size_t n, bool& ok) {
   for (int k = 0; k < 3; ++k) { p0[k] = sub0[k] - d0 * axis[k]; p1[k] = sub1[k] - d1 * axis[k]; }
   const double l0 = lf::jsmath::hypot(p0[0], p0[1], p0[2]);
   const double l1 = lf::jsmath::hypot(p1[0], p1[1], p1[2]);
-  if (l0 < 1e-6 || l1 < 1e-6) return 0;
-  const double cosine = (p0[0] * p1[0] + p0[1] * p1[1] + p0[2] * p1[2]) / (l0 * l1);
-  if (std::fabs(cosine) < 0.5) return 0;
+  if (!std::isfinite(l0) || !std::isfinite(l1) || !(l0 >= 1e-6) || !(l1 >= 1e-6)) return 0;
+  const double cosine = (p0[0] / l0) * (p1[0] / l1) + (p0[1] / l0) * (p1[1] / l1) +
+                        (p0[2] / l0) * (p1[2] / l1);
+  if (!std::isfinite(cosine) || !(std::fabs(cosine) >= 0.5)) return 0;
   ok = true;
   return cosine > 0 ? 1 : -1;
 }
