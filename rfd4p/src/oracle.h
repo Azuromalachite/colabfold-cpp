@@ -180,6 +180,12 @@ inline std::vector<uint8_t> mask(const Array& a, const std::string& query, const
 
 /** An Array cut to `keep` (bonds among the kept atoms). */
 inline Array subset(const Array& a, const std::vector<int>& keep) {
+  if (a.n < 0) refuse("subset: negative atom count");
+  if (a.coord.size() < (size_t)a.n * 3) refuse("subset: coord shorter than 3*n");
+  if (a.bondType.size() < a.bonds.size()) refuse("subset: bondType shorter than bonds");
+  for (const int i : keep) {
+    if (i < 0 || i >= a.n) refuse("subset: keep index out of range");
+  }
   Array o;
   o.n = (int)keep.size();
   std::map<int, int> at;
@@ -273,6 +279,15 @@ inline std::vector<std::pair<int, int>> residueSpans(const Array& a, const std::
 
 /** A user CCD component for one residue's atoms, as `_build_user_ccd_string` writes it from the design. */
 inline std::string userCcdBlock(const Array& a, const std::vector<int>& atoms) {
+  if (atoms.empty()) refuse("userCcdBlock: empty atom list");
+  if (a.n < 0) refuse("userCcdBlock: negative atom count");
+  if (a.coord.size() < (size_t)a.n * 3 || a.resName.size() < (size_t)a.n || a.compType.size() < (size_t)a.n ||
+      a.atomName.size() < (size_t)a.n || a.element.size() < (size_t)a.n || a.charge.size() < (size_t)a.n)
+    refuse("userCcdBlock: atom array shorter than n");
+  if (a.bondType.size() < a.bonds.size()) refuse("userCcdBlock: bondType shorter than bonds");
+  for (const int i : atoms) {
+    if (i < 0 || i >= a.n) refuse("userCcdBlock: atom index out of range");
+  }
   const std::string& code = a.resName[atoms[0]];
   std::string type = a.compType[atoms[0]];
   if (type.empty() || type == ".") type = "NON-POLYMER";
@@ -405,9 +420,16 @@ inline std::string positionalChain(int k) {
  */
 inline Prepared prepare(const Array& full, const Spec& spec, const std::string& name, uint32_t seed,
                         const std::map<std::string, std::string>& components) {
+  if (full.n < 0) refuse("prepare: negative atom count");
+  for (const auto& [i, j] : full.bonds) {
+    if (i < 0 || i >= full.n || j < 0 || j >= full.n) refuse("prepare: bond endpoint out of range");
+  }
   Prepared p;
   p.design = subset(full, withoutTerminalOxygens(full));
   const Array& d = p.design;
+  for (const auto& [i, j] : d.bonds) {
+    if (i < 0 || i >= d.n || j < 0 || j >= d.n) refuse("prepare: bond endpoint out of range");
+  }
   for (int i = 0; i < d.n; ++i) {
     if (d.resName[i] == "UNL") {
       refuse("Input structure for '" + name + "' contains residues named 'UNL'. AF3 treats 'UNL' as a reserved token "
@@ -1075,9 +1097,14 @@ inline size_t af2Bucket(size_t residues) {
  * of the design with terminal oxygens removed, or empty.
  */
 inline Prepared prepareAf2(const Array& full, const Spec& spec, const std::string& name, const std::vector<double>& cwi) {
+  if (full.n < 0) refuse("prepareAf2: negative atom count");
+  for (const auto& [i, j] : full.bonds) {
+    if (i < 0 || i >= full.n || j < 0 || j >= full.n) refuse("prepareAf2: bond endpoint out of range");
+  }
   Prepared p;
   p.design = subset(full, withoutTerminalOxygens(full));
   const Array& d = p.design;
+  if (!cwi.empty() && cwi.size() < (size_t)d.n * 3) refuse("prepareAf2: cwi shorter than 3*n");
   for (int i = 0; i < d.n; ++i) {
     if (d.resName[i] == "UNL") refuse("Input structure for '" + name + "' contains unsupported residue 'UNL'.");
   }
@@ -1549,6 +1576,10 @@ inline std::vector<double> transfer(const Prepared& p, const std::vector<RefoldA
  * Without staged coordinates-with-insertion, or under three anchors, it stays where AF3 put it.
  */
 inline void alignToInputFrame(const Array& d, const std::vector<double>& cwi, std::vector<double>& coord) {
+  if (d.n < 0) refuse("alignToInputFrame: negative atom count");
+  if (coord.size() < (size_t)d.n * 3) refuse("alignToInputFrame: coord shorter than 3*n");
+  if (!cwi.empty() && cwi.size() < (size_t)d.n * 3) refuse("alignToInputFrame: cwi shorter than 3*n");
+  if (d.coordGroup.size() < (size_t)d.n) refuse("alignToInputFrame: coordGroup shorter than n");
   if (cwi.empty()) return;
   auto valid = [&](int i) {
     return std::isfinite(cwi[(size_t)i * 3]) && std::isfinite(cwi[(size_t)i * 3 + 1]) && std::isfinite(cwi[(size_t)i * 3 + 2]);
@@ -1615,6 +1646,12 @@ inline Values comparison(const Array& d, const std::vector<double>& gtCoord, con
  * molecules of the same residue names are ambiguous, and the answer is NaN, as it is with no ligand.
  */
 inline Values ligandCentroidDistance(const Array& d, const std::vector<double>& gt, const std::vector<double>& pred) {
+  if (d.n < 0) refuse("ligandCentroidDistance: negative atom count");
+  if (gt.size() < (size_t)d.n * 3 || pred.size() < (size_t)d.n * 3)
+    refuse("ligandCentroidDistance: coordinate vector shorter than 3*n");
+  for (const auto& [i, j] : d.bonds) {
+    if (i < 0 || i >= d.n || j < 0 || j >= d.n) refuse("ligandCentroidDistance: bond endpoint out of range");
+  }
   const std::vector<uint8_t> backbone = mask(d, "is_protein_backbone", ""), ligand = mask(d, "is_ligand", "");
   std::vector<int> align;
   for (int i = 0; i < d.n; ++i) {
@@ -1678,10 +1715,15 @@ inline Values refoldingMetrics(const Refold& r, const std::vector<std::string>& 
                                const std::map<std::string, const Refold*>& refolds) {
   const Array& d = r.design;
   const std::vector<double>& cwi = r.cwi;
+  if (d.n < 0) refuse("refoldingMetrics: negative atom count");
+  if (d.coord.size() < (size_t)d.n * 3) refuse("refoldingMetrics: design coord shorter than 3*n");
+  if (!cwi.empty() && cwi.size() < (size_t)d.n * 3) refuse("refoldingMetrics: cwi shorter than 3*n");
   const auto [coi, unambiguous] = chainOfInterestOf(d);
   const std::string c = unambiguous ? coi : "";
   const std::vector<double> gt(d.coord.begin(), d.coord.end());
   Array refold = d;
+  if (r.coord.size() > refold.coord.size())
+    refuse("refoldingMetrics: refold coord exceeds design coord size");
   for (size_t k = 0; k < r.coord.size(); ++k) refold.coord[k] = (float)r.coord[k];
   const std::vector<double> pred(refold.coord.begin(), refold.coord.end());
   const std::vector<std::string> refoldingAny = {
