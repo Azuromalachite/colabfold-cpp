@@ -392,6 +392,8 @@ inline Weights readWeights(const string& dir, const std::set<string>& wanted) {
 // 🔴 AND A PARTIAL RUN TAKES THE TAIL: `fullNsteps` is the run's whole length, the bands are laid
 // over THAT, and the last `nsteps` depths are this run's - upstream's `recycle_depths`.
 inline vector<int> recycleDepths(const string& name, int nsteps, int fullNsteps = -1) {
+  if (nsteps < 0)
+    throw std::runtime_error("recycleDepths: nsteps must be non-negative (got " + std::to_string(nsteps) + ")");
   if (fullNsteps < 0) fullNsteps = nsteps;
   if (!name.empty() && std::all_of(name.begin(), name.end(), [](char c) { return isdigit((unsigned char)c); })) {
     errno = 0;
@@ -527,10 +529,33 @@ inline std::array<double, 9> properRotation(const double* C) {
 inline vector<float> alignedChirality(const Batch& b, const vector<float>& xBb,
                                       bool translate = false) {
   const int n = b.n, S = 6;
-  const int F = n ? (int)(b.chiralFrameAtoms.size() / ((size_t)n * S)) : 0, K = F - 2;
+  if (n < 0)
+    throw std::runtime_error("alignedChirality: batch token count " + std::to_string(n) + " is negative");
+  const size_t nu = (size_t)n;
+  const size_t totalSlots = nu * S;
+  if (b.paddingMask.size() < nu)
+    throw std::runtime_error("alignedChirality: paddingMask has " + std::to_string(b.paddingMask.size()) +
+                             " entries, expected at least " + std::to_string(nu));
+  if (xBb.size() < nu * 3)
+    throw std::runtime_error("alignedChirality: xBb has " + std::to_string(xBb.size()) +
+                             " floats, expected at least " + std::to_string(nu * 3));
+  if (b.chirality.size() < nu * 18)
+    throw std::runtime_error("alignedChirality: chirality has " + std::to_string(b.chirality.size()) +
+                             " floats, expected at least " + std::to_string(nu * 18));
+  if (b.chiralSlotOwner.size() < totalSlots)
+    throw std::runtime_error("alignedChirality: chiralSlotOwner has " + std::to_string(b.chiralSlotOwner.size()) +
+                             " entries, expected at least " + std::to_string(totalSlots));
   vector<float> out(b.chirality.begin(), b.chirality.end());
-  if (F < 2) return out;
-  const size_t totalSlots = (size_t)n * S;
+  if (b.chiralFrameAtoms.empty()) return out;
+  if (totalSlots == 0 || b.chiralFrameAtoms.size() % totalSlots != 0)
+    throw std::runtime_error("alignedChirality: chiralFrameAtoms size (" +
+                             std::to_string(b.chiralFrameAtoms.size()) +
+                             ") must be a multiple of n * 6 (" + std::to_string(totalSlots) + ")");
+  const size_t F = b.chiralFrameAtoms.size() / totalSlots;
+  if (F < 2)
+    throw std::runtime_error("alignedChirality: chiralFrameAtoms frame width (" + std::to_string(F) +
+                             ") must be at least 2");
+  const size_t K = F - 2;
   vector<int> frameIdx(totalSlots, -1);
   vector<std::array<double, 9>> rotations;
   vector<std::array<double, 3>> origins;
@@ -541,17 +566,17 @@ inline vector<float> alignedChirality(const Batch& b, const vector<float>& xBb,
       if (b.chiralFrameAtoms[fr] < 0) continue;
       const int o0 = b.chiralFrameAtoms[fr], o1 = b.chiralFrameAtoms[fr + 1];
       if (o0 < 0 || o0 >= n || o1 < 0 || o1 >= n) continue;
-      const double ox = ((double)xBb[o0 * 3] + xBb[o1 * 3]) / 2;
-      const double oy = ((double)xBb[o0 * 3 + 1] + xBb[o1 * 3 + 1]) / 2;
-      const double oz = ((double)xBb[o0 * 3 + 2] + xBb[o1 * 3 + 2]) / 2;
+      const double ox = ((double)xBb[(size_t)o0 * 3] + xBb[(size_t)o1 * 3]) / 2;
+      const double oy = ((double)xBb[(size_t)o0 * 3 + 1] + xBb[(size_t)o1 * 3 + 1]) / 2;
+      const double oz = ((double)xBb[(size_t)o0 * 3 + 2] + xBb[(size_t)o1 * 3 + 2]) / 2;
       double C[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-      for (int k = 0; k < K; ++k) {
+      for (size_t k = 0; k < K; ++k) {
         const int nb = b.chiralFrameAtoms[fr + 2 + k];
         if (nb < 0 || nb >= n) continue;
         const double sv[3] = {b.chirality[(size_t)nb * 18 + sl * 3],
                               b.chirality[(size_t)nb * 18 + sl * 3 + 1],
                               b.chirality[(size_t)nb * 18 + sl * 3 + 2]};
-        double tx = xBb[nb * 3] - ox, ty = xBb[nb * 3 + 1] - oy, tz = xBb[nb * 3 + 2] - oz;
+        double tx = xBb[(size_t)nb * 3] - ox, ty = xBb[(size_t)nb * 3 + 1] - oy, tz = xBb[(size_t)nb * 3 + 2] - oz;
         const double norm = std::max(lf::jsmath::hypot({tx, ty, tz}), 1e-8);
         tx /= norm;
         ty /= norm;
