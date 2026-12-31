@@ -362,10 +362,25 @@ struct Run {
 // the run's id: rank.h): rank 0 alone featurises - one search, not one a rank - into a directory named by the run, and
 // the others fold from it, waiting for it as --wait-input waits for any featuriser
 inline int mgRank() { return multiGpu().rank; }
+// Three concurrent exports can exhaust a 64 MiB container mount before model.failed can be written.
+// Ranks in one fold construct the same path independently. Free space changes between ranks, so use
+// the mount capacity for those jobs. Independent jobs can also avoid an almost full larger mount.
+inline bool smallInputSpace(const std::filesystem::space_info& space, bool shared) {
+  constexpr auto limit = 64ULL * 1024 * 1024;
+  return space.capacity <= limit || (!shared && space.available <= limit);
+}
+inline std::string inputBase(bool shared) {
+  if (access("/dev/shm", W_OK | X_OK) != 0) return "/tmp";
+  std::error_code ec;
+  const auto shm = std::filesystem::space("/dev/shm", ec);
+  if (ec || !smallInputSpace(shm, shared) || access("/tmp", W_OK | X_OK) != 0) return "/dev/shm";
+  const auto tmp = std::filesystem::space("/tmp", ec);
+  return !ec && !smallInputSpace(tmp, shared) ? "/tmp" : "/dev/shm";
+}
 inline std::string tempDir() {
-  struct stat st;
-  std::string base = stat("/dev/shm", &st) == 0 && access("/dev/shm", W_OK) == 0 ? "/dev/shm" : "/tmp";
-  if (mgRank() >= 0 && !multiGpu().id.empty()) return base + "/localfold-in-mg-" + multiGpu().id + "/in";
+  const bool shared = mgRank() >= 0 && !multiGpu().id.empty();
+  const std::string base = inputBase(shared);
+  if (shared) return base + "/localfold-in-mg-" + multiGpu().id + "/in";
   std::string tmpl = base + "/localfold-in-XXXXXX";
   std::vector<char> buf(tmpl.begin(), tmpl.end()); buf.push_back(0);
   if (!mkdtemp(buf.data())) throw std::runtime_error("cannot make a temporary directory under " + base);
