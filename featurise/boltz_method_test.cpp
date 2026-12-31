@@ -91,8 +91,13 @@ static int mockFold(int argc, char** argv) {
   ++backendCalls;
   Flags flags(argv + 2, argv + argc);
   if (std::string(argv[1]) != "-") {
-    const fs::path index = fs::path(argv[1]) / "model.idx";
-    while (!fs::exists(index)) usleep(1000);
+    const fs::path dir = argv[1];
+    for (;;) {
+      const bool done = lf::standalone::inputMade();
+      if (fs::exists(dir / "model.idx")) break;
+      if (done || fs::exists(dir / "model.failed")) return 1;
+      usleep(1000);
+    }
     checkInput(argv[1], flags);
     return 0;
   }
@@ -218,6 +223,16 @@ int main(int argc, char** argv) {
   assert(cli({"--weights=" + dir.string(), "--sequence=ACDE", "--method=md"}, "ef2") != 0);
 
   assert(backendCalls == callsBeforeRefusals);  // validation must precede any backend/weight-loading call
+
+  // A producer failure must terminate the cold reader without consuming a feature record.
+  expected = {0}; seen = 0;
+  const size_t callsBeforeFailure = backendCalls;
+  assert(cli({"--model=boltz2", "--weights=" + dir.string(),
+              "--job=" + (dir / "missing.json").string(), "--method=md"}) != 0);
+  assert(backendCalls == callsBeforeFailure + 1 && seen == 0);
+  // The next successful job must not inherit the previous producer's completion/failure.
+  assert(cli({"--model=boltz2", "--weights=" + dir.string(), "--sequence=ACDE", "--method=md"}) == 0);
+  assert(seen == expected.size());
 
   // Each line overrides the command's method; an absent line value inherits it.
   const fs::path batch = dir / "batch.txt";
