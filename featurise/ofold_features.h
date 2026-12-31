@@ -317,6 +317,15 @@ inline Input inputFromJob(const std::string& text) {
   Input in;
   if (!Json::absent(job->get("userCCDPath")))
     throw std::runtime_error("OFold: userCCDPath is not read - inline it as userCCD");
+  // (the three fields af3_export.h's readResidueNumbering gate reads, which every other AF3-lineage entrypoint calls
+  //  and this one does not: read as absent, a prepare-input job's own residue numbers were dropped - the port numbered
+  //  its residues 1..n and wrote pdb.template with them - and its backbone links became declared bonds. This reader
+  //  cannot honour them, so it refuses them by name; --annotated-topology and --prepared are refused the same way)
+  for (const char* field : {"residueNumbering", "modelResidueNumbering"})
+    if (!Json::absent(job->get(field)))
+      throw std::runtime_error(std::string("OFold: ") + field + " is not read - this featuriser numbers a chain's residues 1..n");
+  if (!Json::absent(job->get("_bondsAreTopology")))
+    throw std::runtime_error("_bondsAreTopology is reserved for prepare-input; use its featurise-flags.json");
   if (const Json* u = job->get("userCCD"); !Json::absent(u)) {
     if (!u->isString()) throw std::runtime_error("OFold: userCCD must be mmCIF text");
     in.userCcd = u->s;
