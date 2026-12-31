@@ -11,7 +11,13 @@ static int calls = 0;
 static int fold(int argc, char** argv) {
   ++calls;
   assert(argc > 2 && std::string(argv[1]) != "-");
-  while (!std::filesystem::exists(std::string(argv[1]) + "/model.idx")) usleep(1000);
+  const std::filesystem::path dir = argv[1];
+  for (;;) {
+    const bool done = lf::standalone::inputMade();
+    if (std::filesystem::exists(dir / "model.idx")) break;
+    if (done || std::filesystem::exists(dir / "model.failed")) return 1;
+    usleep(1000);
+  }
   int caps = 0;
   for (int i = 2; i < argc; ++i) caps += std::string(argv[i]) == "--max-parallel-samples=5";
   assert(caps == 1);
@@ -58,6 +64,14 @@ int main(int argc, char** argv) {
   const std::vector<std::string> flags = {"--weights=" + dir.string(), "--sequence=ACDE", "--max-parallel-samples=5"};
   assert((cli("af3", flags) == 0) == enabled);
   assert(calls == (enabled ? 1 : 0));
+  if (enabled) {
+    const std::vector<std::string> failed = {"--weights=" + dir.string(),
+        "--job=" + (dir / "missing.json").string(), "--max-parallel-samples=5"};
+    assert(cli("af3", failed) != 0);
+    assert(calls == 2);
+    assert(cli("af3", flags) == 0);  // completion state resets for a healthy subsequent producer
+    assert(calls == 3);
+  }
   assert(cli("ef2", flags) != 0);
   std::filesystem::remove_all(dir);
   std::puts("Sample-cap backend capability and cold forwarding passed");
