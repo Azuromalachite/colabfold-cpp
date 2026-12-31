@@ -199,6 +199,10 @@ struct Graph {
       for (const auto& b : rs[r].bonds) {
         if (b.i < 0 || b.i >= n || b.j < 0 || b.j >= n)
           throw std::runtime_error("linkchem: intra-residue bond index out of range in " + rs[r].code);
+        if (b.i == b.j)
+          throw std::runtime_error("linkchem: self-loop intra-residue bond in " + rs[r].code);
+        if (b.order <= 0)
+          throw std::runtime_error("linkchem: non-positive intra-residue bond order in " + rs[r].code);
         add(off + b.i, off + b.j, b.order, b.aromatic ? AROMATIC : typeOf(b.order));
       }
     }
@@ -209,6 +213,10 @@ struct Graph {
           l.b < 0 || (size_t)l.b >= rs[(size_t)l.rb].names.size())
         throw std::runtime_error("linkchem: LinkBond atom index out of range");
       const int ia = offset[l.ra] + l.a, ib = offset[l.rb] + l.b;
+      if (ia == ib)
+        throw std::runtime_error("linkchem: self-loop LinkBond");
+      if (l.order <= 0)
+        throw std::runtime_error("linkchem: non-positive LinkBond order");
       if (bondIdx.find(packKey(ia, ib)) >= 0) continue;   // (biotite's BondList keeps one bond per atom pair)
       add(ia, ib, l.order, typeOf(l.order));
       inter.emplace_back(ia, ib, l.order);
@@ -280,16 +288,16 @@ struct Graph {
   }
   int degree(int a) const noexcept {
     if (a < 0 || (size_t)a >= alive.size() || !alive[(size_t)a]) return 0;
-    int s = 0;
+    int64_t s = 0;
     const int lo = adjOff[(size_t)a], hi = adjOff[(size_t)a + 1];
     for (int p = lo; p < hi; ++p) {
       const BondRec& b = bondRecs[(size_t)adjIdx[(size_t)p]];
       if (!b.alive) continue;
       const int other = b.u == a ? b.v : b.u;
       if (!alive[(size_t)other]) continue;
-      s += b.order;
+      s += (int64_t)b.order;
     }
-    return s;
+    return s > INT_MAX ? INT_MAX : (s < INT_MIN ? INT_MIN : (int)s);
   }
   bool hasHydrogen(int a) const noexcept {
     if (a < 0 || (size_t)a >= alive.size() || !alive[(size_t)a]) return false;
@@ -422,11 +430,17 @@ struct Graph {
     return (int64_t)deg[(size_t)a] > expected;
   }
   std::vector<int> degrees() const {
-    std::vector<int> out(name.size(), 0);
+    std::vector<int64_t> acc(name.size(), 0);
     for (const BondRec& b : bondRecs) {
       if (!b.alive || !alive[(size_t)b.u] || !alive[(size_t)b.v]) continue;
-      out[(size_t)b.u] += b.order;
-      if (b.v != b.u) out[(size_t)b.v] += b.order;
+      acc[(size_t)b.u] += (int64_t)b.order;
+      if (b.v != b.u) acc[(size_t)b.v] += (int64_t)b.order;
+    }
+    std::vector<int> out(name.size(), 0);
+    for (size_t i = 0; i < acc.size(); ++i) {
+      if (acc[i] < 0 || acc[i] > INT_MAX)
+        throw std::runtime_error("linkchem: atom bond-order sum overflows int");
+      out[i] = (int)acc[i];
     }
     return out;
   }
@@ -445,6 +459,8 @@ inline std::vector<std::vector<int>> residueNeighbours(const LinkResidue& r) {
   for (const auto& b : r.bonds) {
     if (b.i < 0 || b.i >= n || b.j < 0 || b.j >= n)
       throw std::runtime_error("linkchem: residue bond index out of range in " + r.code);
+    if (b.i == b.j)
+      throw std::runtime_error("linkchem: self-loop intra-residue bond in " + r.code);
     nbrs[(size_t)b.i].push_back(b.j);
     nbrs[(size_t)b.j].push_back(b.i);
   }
@@ -515,11 +531,11 @@ inline void removeLeaving(Graph& g, const GroupsCache& groupsOf) {
   const size_t nRes = g.residues->size();
   std::vector<int> linked;
   linked.reserve(g.inter.size() * 2);
-  std::vector<int> displaceable(nAtoms, 0);
+  std::vector<int64_t> displaceable(nAtoms, 0);
   for (const auto& [a, b, o] : g.inter) {
     linked.push_back(a); linked.push_back(b);
-    displaceable[(size_t)a] += o;
-    displaceable[(size_t)b] += o;
+    displaceable[(size_t)a] += (int64_t)o;
+    displaceable[(size_t)b] += (int64_t)o;
   }
   sortUnique(linked);
   std::vector<std::vector<std::string_view>> linkedNames(nRes);
@@ -532,8 +548,8 @@ inline void removeLeaving(Graph& g, const GroupsCache& groupsOf) {
     const auto& lNames = linkedNames[(size_t)r];
     const auto& rNames = (*g.residues)[(size_t)r].names;
     const int off = g.offset[(size_t)r];
-    const int budget = std::max(0, displaceable[(size_t)a]);
-    int taken = 0;
+    const int64_t budget = std::max<int64_t>(0, displaceable[(size_t)a]);
+    int64_t taken = 0;
     for (const auto& grp : *grps) {
       if (taken >= budget) break;
       bool disjoint = true;
@@ -573,26 +589,26 @@ inline void restoreBondOrders(Graph& g, const GroupsCache& groupsOf) {
   const size_t nAtoms = g.name.size();
   std::vector<int> gainedAtoms;
   gainedAtoms.reserve(g.inter.size() * 2);
-  std::vector<int> gained(nAtoms, 0);
+  std::vector<int64_t> gained(nAtoms, 0);
   for (const auto& [a, b, o] : g.inter) {
     gainedAtoms.push_back(a); gainedAtoms.push_back(b);
-    gained[(size_t)a] += o;
-    gained[(size_t)b] += o;
+    gained[(size_t)a] += (int64_t)o;
+    gained[(size_t)b] += (int64_t)o;
   }
   sortUnique(gainedAtoms);
   std::vector<int> degree = g.degrees();
   std::vector<int> removed;
   std::vector<uint8_t> removedMask(nAtoms, 0u);
   for (int a : gainedAtoms) {
-    const int got = gained[(size_t)a];
-    const int lost = leavingBondOrder(g, groupsOf, a);
+    const int64_t got = gained[(size_t)a];
+    const int64_t lost = leavingBondOrder(g, groupsOf, a);
     if (lost <= got) continue;
     const int r = g.res[(size_t)a], local = a - g.offset[(size_t)r];
     const LinkResidue& res = (*g.residues)[(size_t)r];
-    int expected = 0;
-    for (const auto& b : res.bonds) if (b.i == local || b.j == local) expected += b.order;
-    const int rounds = std::min(lost - got, expected - degree[(size_t)a]);
-    for (int round = 0; round < rounds; ++round) {
+    int64_t expected = 0;
+    for (const auto& b : res.bonds) if (b.i == local || b.j == local) expected += (int64_t)b.order;
+    const int64_t rounds = std::min<int64_t>(lost - got, expected - (int64_t)degree[(size_t)a]);
+    for (int64_t round = 0; round < rounds; ++round) {
       struct Cand { std::string_view element; int charge, valence, n; bool hasH; };
       std::vector<Cand> cands;
       g.forEachNeighbour(a, [&](const Neighbour& nb) {
@@ -619,7 +635,7 @@ inline void restoreBondOrders(Graph& g, const GroupsCache& groupsOf) {
       degree[(size_t)a] += 1;
       degree[(size_t)pick->n] += 1 - (int)pick->hasH;
     }
-    if (degree[(size_t)a] < expected)
+    if ((int64_t)degree[(size_t)a] < expected)
       throw std::runtime_error("rosettafold3 (atomworks link chemistry): unsupported bond-order rearrangement at " + g.where(a)
                                + ": the job must state the product bond orders");
   }
@@ -783,8 +799,11 @@ inline std::vector<int> resolveOvervalent(Graph& g) {
       if (!g.overvalent(a, degree)) continue;
       std::vector<int> gone;
       if (el == "C") gone = fixOvervalentCarbon(g, a, degree, removed, removedMask, impacted, impactedMask);
-      else if (el == "N" || el == "O")
-        g.displaceHydrogens(a, degree[(size_t)a] - defaultValence(el) - g.charge[(size_t)a], removed, removedMask, &degree);
+      else if (el == "N" || el == "O") {
+        const int64_t excess = (int64_t)degree[(size_t)a] - (int64_t)defaultValence(el) - (int64_t)g.charge[(size_t)a];
+        const int count = excess > INT_MAX ? INT_MAX : (excess < 0 ? 0 : (int)excess);
+        g.displaceHydrogens(a, count, removed, removedMask, &degree);
+      }
       for (int x : gone) {
         const int lo = g.adjOff[(size_t)x], hi = g.adjOff[(size_t)x + 1];
         for (int p = lo; p < hi; ++p) {
@@ -912,6 +931,10 @@ inline int inferLinkOrder(const LinkResidue& a, const std::string& aName, const 
     for (const auto& bond : res.bonds) {
       if (bond.i < 0 || (size_t)bond.i >= n || bond.j < 0 || (size_t)bond.j >= n)
         throw std::runtime_error("Cannot infer link order: bond index out of range in " + res.code);
+      if (bond.i == bond.j)
+        throw std::runtime_error("Cannot infer link order: self-loop bond in " + res.code);
+      if (bond.order <= 0)
+        throw std::runtime_error("Cannot infer link order: non-positive bond order in " + res.code);
     }
     const auto f = std::find(res.names.begin(), res.names.end(), *nameArr[p]);
     if (f == res.names.end())
@@ -943,7 +966,10 @@ inline int inferLinkOrder(const LinkResidue& a, const std::string& aName, const 
       if (bond.i != i && bond.j != i) continue;
       const int other = bond.i == i ? bond.j : bond.i;
       if (members[(size_t)other] && (bond.order != 1 || bond.aromatic)) {
-        order = std::max(order, bond.aromatic ? bond.order + 4 : bond.order);
+        const int64_t cand = bond.aromatic ? (int64_t)bond.order + 4 : (int64_t)bond.order;
+        if (cand > INT_MAX)
+          throw std::runtime_error("Cannot infer link order: bond order overflows int in " + res.code);
+        order = std::max(order, (int)cand);
         break;
       }
     }
@@ -954,20 +980,23 @@ inline int inferLinkOrder(const LinkResidue& a, const std::string& aName, const 
       const LinkResidue& res = *resArr[p];
       const int i = idxArr[p];
       const auto& leaving = leavingMask[p];
-      int total = 0, retained = 0;
+      int64_t total = 0, retained = 0;
       for (const auto& bond : res.bonds) {
         if (bond.i != i && bond.j != i) continue;
-        total += bond.order;
+        total += (int64_t)bond.order;
         const int other = bond.i == i ? bond.j : bond.i;
         if (!isHydrogen(res.elements[(size_t)other]) && (leaving.empty() || !leaving[(size_t)other]))
-          retained += bond.order;
+          retained += (int64_t)bond.order;
       }
       const std::string& element = res.elements[(size_t)i];
       const RdkitValenceRow* row = findRdkitValenceRow<false>(element);
       if (!row) throw std::runtime_error("Cannot infer link order: RDKit has no element " + element);
-      int capacity = std::max(total, row->defaultValence) - retained;
-      if (capacity < order && rdkitValidValenceView(element, res.charges[(size_t)i], retained + order)) capacity = order;
-      order = std::min(order, capacity);
+      int64_t capacity = std::max<int64_t>(total, row->defaultValence) - retained;
+      const int64_t probeVal = retained + (int64_t)order;
+      if (capacity < (int64_t)order && probeVal <= INT_MAX &&
+          rdkitValidValenceView(element, res.charges[(size_t)i], (int)probeVal))
+        capacity = order;
+      order = capacity < (int64_t)order ? (capacity < 0 ? 0 : (int)capacity) : order;
     }
   }
   if (order < 1)
