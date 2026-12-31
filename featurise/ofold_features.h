@@ -404,6 +404,11 @@ inline Input inputFromJob(const std::string& text) {
         if (cyc->kind != Json::Bool) throw std::runtime_error("OFold: cyclic must be boolean");
         proto.cyclic = cyc->b;
       }
+      // (a cropped chain's full sequence, which this featuriser has no ESM trunk to read: dropped without a word, so a
+      //  job that asked for the context - a malformed one included, which job.h's readProteinContext refuses - was
+      //  featurised as the crop alone. bioemu2_features.h refuses it by name, as here)
+      if (!Json::absent(body.get("proteinContext")))
+        throw std::runtime_error("OFold: proteinContext is not supported");
       // (an alignment named by a path, which job.h reads from beside the job: read as absent here, the chain folded
       //  from its sequence alone and nothing said so - a path to no file passed too. An empty path asks for none, as there)
       for (const std::string field : {std::string("unpairedMsa"), std::string("pairedMsa")})
