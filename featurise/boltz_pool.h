@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -927,6 +928,15 @@ struct PairingPlan {
 template <class GetKeyFn>
 inline PairingPlan buildPairingPlan(const Batch& b, int nMsaChains, const std::vector<int>& msaSizes,
                                     GetKeyFn&& getKey, bool if2) {
+  if (b.tokens < 0) throw std::invalid_argument("boltz_pool: negative token count");
+  if (nMsaChains < 0 || (size_t)nMsaChains > msaSizes.size())
+    throw std::invalid_argument("boltz_pool: nMsaChains out of range");
+  const size_t needT = (size_t)b.tokens;
+  if (b.seqMask.size() < needT || b.asymId.size() < needT ||
+      b.msa.size() < needT || b.residueIndex.size() < needT ||
+      b.profile.size() < needT * (size_t)RESTYPES || b.deletionMean.size() < needT) {
+    throw std::invalid_argument("boltz_pool: Batch token arrays shorter than b.tokens");
+  }
   PairingPlan plan;
   const int T = b.tokens;
   plan.chainIds.reserve(16);
@@ -1966,6 +1976,18 @@ inline bool applyBoltzMsa(Batch& b, const std::vector<std::vector<BoltzSeq>>& ms
 // Flat zero-per-row-alloc twin of applyBoltzMsa: optional direct msaPacked scatter + unique-sequence profile.
 inline bool applyBoltzMsaFlat(Batch& b, const std::vector<FlatBoltzMsa>& msas, bool if2 = false,
                               const std::function<int*(size_t)>& allocPacked = {}) {
+  for (const auto& fm : msas) {
+    if (fm.empty()) continue;
+    if (fm.rowOff.size() < fm.keys.size() + 1)
+      throw std::invalid_argument("applyBoltzMsaFlat: FlatBoltzMsa rowOff shorter than keys + 1");
+    for (size_t s = 0; s < fm.keys.size(); ++s) {
+      const size_t lo = fm.rowOff[s], hi = fm.rowOff[s + 1];
+      if (lo > hi || hi > fm.tokens.size())
+        throw std::invalid_argument("applyBoltzMsaFlat: FlatBoltzMsa rowOff out of bounds");
+      if (if2 && fm.hasDeletions && hi > fm.deletions.size())
+        throw std::invalid_argument("applyBoltzMsaFlat: FlatBoltzMsa deletions shorter than rowOff");
+    }
+  }
   bool any = false;
   for (const auto& m : msas) if (m.size() > 1) any = true;
   if (!any) return false;
