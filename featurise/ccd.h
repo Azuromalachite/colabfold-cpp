@@ -4,6 +4,7 @@
 // fetches it, into a cache (--ccd-dir=<dir>, default ~/.cache/localfold/ccd) - or, given a local CCD file
 // (--ccd=<components.cif[.gz]>, wwPDB's whole dictionary; `fetch-weights ccd` downloads it), read from that alone.
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <cerrno>
 #include <cfloat>
@@ -1724,8 +1725,10 @@ inline bool scanCcdComponentFast(std::string_view text, ChemCompMeta& meta,
 }  // namespace ccd_detail
 
 enum class CcdCoordinates { CentredRounded, RawIdeal };
-inline Component parseCcdComponentView(std::string_view text, bool annotated = false,
-                                       CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
+LF_PART_FN(7) Component parseCcdComponentView(std::string_view text, bool annotated = false,
+                                       CcdCoordinates coordinates = CcdCoordinates::CentredRounded)
+#if LF_PART_HAS(7)
+{
   ChemCompMeta meta;
   CifLoopView atomLoop;
   CifLoopView bondLoop;
@@ -2047,6 +2050,9 @@ inline Component parseCcdComponentView(std::string_view text, bool annotated = f
   c.glycan = meta.glycan;
   return c;
 }
+#else
+;
+#endif
 inline Component parseCcdComponent(const std::string& text, bool annotated = false,
                                    CcdCoordinates coordinates = CcdCoordinates::CentredRounded) {
   return parseCcdComponentView(text, annotated, coordinates);

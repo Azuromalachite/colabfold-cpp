@@ -20,6 +20,7 @@
 // msa_pair_as_unpair: a protein chain's paired rows go AFTER its unpaired ones, and only where no pairing applies
 // (merge_single_protein_paired_msa; its paired_msa_misfit, a paired block that does not fit the query, is dropped).
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1852,9 +1853,11 @@ struct PxChain { std::string sequence, kind, paired, unpaired; };
 
 // replaces the batch's MSA with Protenix's (`nucleo`: Nucleo's); `chains` one per fold chain (polymer chains in order).
 // False, the batch untouched, when `chains` is empty or (non-nucleo) when no protein or RNA chain has an alignment
-inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool nucleo = false,
+LF_PART_FN(6) bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool nucleo = false,
                              const std::function<int*(size_t)>& allocPacked = {},
-                             bool dnaUnknownTo31 = false) {
+                             bool dnaUnknownTo31 = false)
+#if LF_PART_HAS(6)
+{
   const int T = b.tokens, C = (int)chains.size();
   if (C == 0) return false;
   std::vector<detail::PxRawMsa> parsedU(C), parsedP(C);
@@ -2897,6 +2900,9 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
   }
   return true;
 }
+#else
+;
+#endif
 
 // Protenix projections read the DNA unknown from the otherwise unused
 // MSA alphabet slot 31. Class 30 is the RNA unknown.

@@ -5,6 +5,7 @@
 // strings skipped, an object's keys in their insertion order). The index goes last and atomically, since a binary
 // may be waiting for it.
 #pragma once
+#include "feat_parts.h"
 #include <cerrno>
 #include <algorithm>
 #include <cstdio>
@@ -628,11 +629,16 @@ inline void addBatch(Entries& e, const Batch& b, bool withBondMatrix = true) {
 }
 
 // Ownership-transfer twin of addBatch for exportAf3: moves large vectors that no post-addBatch stage reads directly into Entries.
-inline void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bool keepStructural = false,
+LF_PART_FN(7) void addBatchConsume(Entries& e, Batch& b, bool withBondMatrix = true, bool keepStructural = false,
                             std::vector<int>* preallocPacked = nullptr, RawWords* prepackedMsa = nullptr,
-                            RawWords* prepackedSource = nullptr, RawWords* prepackedPaired = nullptr) {
+                            RawWords* prepackedSource = nullptr, RawWords* prepackedPaired = nullptr)
+#if LF_PART_HAS(7)
+{
   entries_detail::addBatchImpl<true>(
       e, b, {withBondMatrix, keepStructural, preallocPacked, prepackedMsa, prepackedSource, prepackedPaired});
 }
+#else
+;
+#endif
 
 }  // namespace lf

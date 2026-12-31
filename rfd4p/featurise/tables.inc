@@ -14,6 +14,21 @@
 namespace rfd4p {
 namespace tables {
 
+// The maps, sets and vectors below have nontrivial initializers. In a split build
+// standalone_part8 owns them. Its other parts and EF2's rescore reader link the same
+// standalone.o. The separate RFD4P program and single-file users stay header-only.
+#if defined(LF_FEAT_PART) || defined(LF_EF2_MAIN_TU)
+#define LF_RFD_TABLE extern
+#if defined(LF_FEAT_PART) && LF_FEAT_PART == 8
+#define LF_RFD_DECLS 0
+#else
+#define LF_RFD_DECLS 1
+#endif
+#else
+#define LF_RFD_TABLE inline
+#define LF_RFD_DECLS 0
+#endif
+
 constexpr int N_TOKENS = 147;
 constexpr int N_ATOM37 = 37;
 constexpr int N_TOKEN_TYPES = 8;
@@ -49,7 +64,10 @@ inline std::unordered_map<std::string, int> stringIndex(
   return std::unordered_map<std::string, int>(rows.begin(), rows.end());
 }
 
-inline const std::unordered_map<std::string, int> TOKEN_TO_IDX = stringIndex({
+#if LF_RFD_DECLS
+extern const std::unordered_map<std::string, int> TOKEN_TO_IDX;
+#else
+LF_RFD_TABLE const std::unordered_map<std::string, int> TOKEN_TO_IDX = stringIndex({
     {"<M>", 0}, {"ALA", 1}, {"ARG", 2}, {"ASN", 3},
     {"ASP", 4}, {"CYS", 5}, {"GLN", 6}, {"GLU", 7},
     {"GLY", 8}, {"HIS", 9}, {"ILE", 10}, {"LEU", 11},
@@ -88,6 +106,7 @@ inline const std::unordered_map<std::string, int> TOKEN_TO_IDX = stringIndex({
     {"BGC", 140}, {"SIA", 141}, {"NDG", 142}, {"XYP", 143},
     {"GLA", 144}, {"A2G", 145}, {"NGA", 146},
 });
+#endif
 
 // `token_group_by_idx`: each token's TOKEN TYPE id, which `convertToProteinaBatch` reads to
 // decide a token's type from its residue name. -1 where the group names no known type.
@@ -464,7 +483,11 @@ enum TokenTypeId : int {
   TT_NCAA = 6,
 };
 
-inline const std::unordered_map<std::string, int> TOKEN_TYPE_IDS = {
+#if LF_RFD_DECLS
+extern const std::unordered_map<std::string, int> TOKEN_TYPE_IDS;
+extern const std::unordered_map<std::string, std::vector<std::string>> RESIDUES_BY_TOKEN_TYPE;
+#else
+LF_RFD_TABLE const std::unordered_map<std::string, int> TOKEN_TYPE_IDS = {
     {"aa", 0},
     {"rna", 1},
     {"dna", 2},
@@ -475,7 +498,7 @@ inline const std::unordered_map<std::string, int> TOKEN_TYPE_IDS = {
     {"mask", 4},
 };
 
-inline const std::unordered_map<std::string, std::vector<std::string>> RESIDUES_BY_TOKEN_TYPE = {
+LF_RFD_TABLE const std::unordered_map<std::string, std::vector<std::string>> RESIDUES_BY_TOKEN_TYPE = {
     {"mask", {"<M>"}},
     {"aa", {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL", "UNK"}},
     {"rna", {"A", "C", "G", "U", "N"}},
@@ -485,6 +508,7 @@ inline const std::unordered_map<std::string, std::vector<std::string>> RESIDUES_
     {"ncaa", {"SEP", "TPO", "CSO", "PTR", "CME", "KCX", "LLP", "CSD", "HIC", "ALY", "HYP", "MLY", "TYS", "M3L", "OCS", "CSS", "CSX", "CAS", "AIB", "0TD", "MLZ", "NLE", "MEQ", "2MR", "4D4", "D2T", "ABA", "YCM", "ORN", "SEC", "MEN", "CGU", "KPI", "PHD", "SMC", "MHS", "TPQ", "NEP", "MK8", "DPP", "ALC", "CAF", "DDE", "CIR", "PHI", "SCH", "DAB", "SCY", "LYR", "NMM", "SNC", "SME", "TYQ", "MHO", "FTR", "TRQ", "EEP", "4HH", "3FG", "TOX", "AGM", "CCS", "NIY", "V5N", "HY3", "OMY", "P1L", "4BF", "MGN", "MP8", "004", "0AF", "5CT", "ASA", "IYR", "TRX", "5OH", "SEB", "DAH", "TBG", "ALO", "DDZ", "KCR", "GLZ", "IIL", "ML3", "PPN", "SLL", "TYI", "CSU", "CYG", "ILX", "OAS", "HRG", "OMT", "PBF", "API", "HIP", "MIS", "ALN"}},
     {"glycan", {"NAG", "BMA", "MAN", "FUC", "GLC", "GAL", "BGC", "SIA", "NDG", "XYP", "GLA", "A2G", "NGA"}},
 };
+#endif
 
 enum ChainType : int {
   CT_CYCLIC_PSEUDO_PEPTIDE = 0,
@@ -514,7 +538,10 @@ enum BondType : int {
 };
 
 // The condition enums, by spec name then by member - what `C_SEC: {HELIX: ...}` resolves to.
-inline const std::unordered_map<std::string, std::unordered_map<std::string, int>> CONDITION_ENUMS = {
+#if LF_RFD_DECLS
+extern const std::unordered_map<std::string, std::unordered_map<std::string, int>> CONDITION_ENUMS;
+#else
+LF_RFD_TABLE const std::unordered_map<std::string, std::unordered_map<std::string, int>> CONDITION_ENUMS = {
     {"RasaEnum", {{"UNSPECIFIED", 0}, {"BURIED", 1}, {"INTERMEDIATE", 2}, {"EXPOSED", 3}}},
     {"HBondEnum", {{"NONE", 0}, {"DONOR", 1}, {"ACCEPTOR", 2}, {"BOTH", 3}}},
     {"PiCationEnum", {{"NONE", 0}, {"AROMATIC", 1}, {"CATION", 2}, {"BOTH", 3}}},
@@ -523,13 +550,27 @@ inline const std::unordered_map<std::string, std::unordered_map<std::string, int
     {"SSEnum", {{"NONE", 0}, {"HELIX", 1}, {"SHEET", 2}, {"STRAND", 2}, {"LOOP", 3}}},
     {"BasePairEnum", {{"UNSPECIFIED", 0}, {"PAIR", 1}, {"LOOP", 2}}},
 };
+#endif
 
 // The 1-body condition registry: a spec key to its batch key, its dtype and its enum.
 struct ConditionSpec {
   const char* fullName; const char* dtype; const char* enumName;
   bool defaultIsNum; double defaultNum; bool defaultIsStr; const char* defaultStr;
 };
-inline const std::unordered_map<std::string, ConditionSpec> CONDITION_REGISTRY = {
+#if LF_RFD_DECLS
+extern const std::unordered_map<std::string, ConditionSpec> CONDITION_REGISTRY;
+extern const std::unordered_map<std::string, int> CATH_C;
+extern const std::unordered_map<std::string, int> CATH_A;
+extern const std::unordered_map<std::string, int> CATH_T;
+extern const std::unordered_map<std::string, int> ELEMENT_TO_ATOMIC_NUMBER;
+extern const std::unordered_set<std::string> METAL_ELEMENTS;
+extern const std::unordered_set<std::string> AA_RESIDUES;
+extern const std::unordered_set<std::string> RNA_RESIDUES;
+extern const std::unordered_set<std::string> DNA_RESIDUES;
+extern const std::unordered_set<std::string> STD_RESIDUE_AROMATIC;
+extern const std::unordered_map<std::string, int> MMCIF_CHAIN_TYPE_MAP;
+#else
+LF_RFD_TABLE const std::unordered_map<std::string, ConditionSpec> CONDITION_REGISTRY = {
     {"C_CRD", {"condition_coordinate_1_atom", "coord", "", false, NAN, false, ""}},
     {"coordinate", {"condition_coordinate_1_atom", "coord", "", false, NAN, false, ""}},
     {"condition_coordinate_1_atom", {"condition_coordinate_1_atom", "coord", "", false, NAN, false, ""}},
@@ -612,10 +653,10 @@ inline const std::unordered_map<std::string, ConditionSpec> CONDITION_REGISTRY =
 // (shared/rfd4p/cath-mapping.js, generated from `data/cath_label_mapping.pkl`). They were a
 // hand-picked subset whose rows disagreed with the checkpoint's - `3.40.50` went in as
 // topology 890 where the model reads 1056.
-inline const std::unordered_map<std::string, int> CATH_C = {
+LF_RFD_TABLE const std::unordered_map<std::string, int> CATH_C = {
     {"1", 0}, {"2", 1}, {"3", 2}, {"4", 3}, {"6", 4},
 };
-inline const std::unordered_map<std::string, int> CATH_A = stringIndex({
+LF_RFD_TABLE const std::unordered_map<std::string, int> CATH_A = stringIndex({
     {"1.10", 0}, {"1.20", 1}, {"1.25", 2}, {"1.40", 3}, {"1.50", 4}, {"2.10", 5},
     {"2.100", 6}, {"2.102", 7}, {"2.105", 8}, {"2.110", 9}, {"2.115", 10}, {"2.120", 11},
     {"2.130", 12}, {"2.140", 13}, {"2.150", 14}, {"2.160", 15}, {"2.170", 16}, {"2.180", 17},
@@ -625,7 +666,7 @@ inline const std::unordered_map<std::string, int> CATH_A = stringIndex({
     {"3.70", 36}, {"3.75", 37}, {"3.80", 38}, {"3.90", 39}, {"4.10", 40}, {"6.10", 41},
     {"6.20", 42},
 });
-inline const std::unordered_map<std::string, int> CATH_T = stringIndex({
+LF_RFD_TABLE const std::unordered_map<std::string, int> CATH_T = stringIndex({
     {"1.10.10", 0}, {"1.10.100", 1}, {"1.10.1000", 2}, {"1.10.101", 3}, {"1.10.1020", 4}, {"1.10.1030", 5},
     {"1.10.1040", 6}, {"1.10.1050", 7}, {"1.10.1060", 8}, {"1.10.1070", 9}, {"1.10.1080", 10}, {"1.10.1090", 11},
     {"1.10.110", 12}, {"1.10.1100", 13}, {"1.10.1130", 14}, {"1.10.1140", 15}, {"1.10.1160", 16}, {"1.10.1170", 17},
@@ -875,7 +916,7 @@ inline const std::unordered_map<std::string, int> CATH_T = stringIndex({
 });
 
 // The chemistry `parseCifToAtomArray` derives from a structure's own columns.
-inline const std::unordered_map<std::string, int> ELEMENT_TO_ATOMIC_NUMBER = stringIndex({
+LF_RFD_TABLE const std::unordered_map<std::string, int> ELEMENT_TO_ATOMIC_NUMBER = stringIndex({
     {"H", 1},
     {"D", 1},
     {"T", 1},
@@ -972,26 +1013,26 @@ inline const std::unordered_map<std::string, int> ELEMENT_TO_ATOMIC_NUMBER = str
     {"U", 92},
 });
 
-inline const std::unordered_set<std::string> METAL_ELEMENTS = {
+LF_RFD_TABLE const std::unordered_set<std::string> METAL_ELEMENTS = {
     "LI", "BE", "NA", "MG", "AL", "K", "CA", "SC", "TI", "V", "CR", "MN", "FE", "CO", "NI", "CU", "ZN", "GA", "RB", "SR", "Y", "ZR", "NB", "MO", "TC", "RU", "RH", "PD", "AG", "CD", "IN", "SN", "CS", "BA", "LA", "CE", "PR", "ND", "PM", "SM", "EU", "GD", "TB", "DY", "HO", "ER", "TM", "YB", "LU", "HF", "TA", "W", "RE", "OS", "IR", "PT", "AU", "HG", "TL", "PB", "BI",
 };
 
-inline const std::unordered_set<std::string> AA_RESIDUES = {
+LF_RFD_TABLE const std::unordered_set<std::string> AA_RESIDUES = {
     "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE",
     "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
     "UNK",
 };
 
-inline const std::unordered_set<std::string> RNA_RESIDUES = {
+LF_RFD_TABLE const std::unordered_set<std::string> RNA_RESIDUES = {
     "A", "C", "G", "U", "N",
 };
 
-inline const std::unordered_set<std::string> DNA_RESIDUES = {
+LF_RFD_TABLE const std::unordered_set<std::string> DNA_RESIDUES = {
     "DA", "DC", "DG", "DT", "DN",
 };
 
 // `<residue>:<atom>` -> the aromatic flag a standard residue carries.
-inline const std::unordered_set<std::string> STD_RESIDUE_AROMATIC = {
+LF_RFD_TABLE const std::unordered_set<std::string> STD_RESIDUE_AROMATIC = {
     "HIS:CG", "HIS:ND1", "HIS:CD2", "HIS:CE1", "HIS:NE2",
     "PHE:CG", "PHE:CD1", "PHE:CD2", "PHE:CE1", "PHE:CE2", "PHE:CZ",
     "TRP:CG", "TRP:CD1", "TRP:CD2", "TRP:NE1", "TRP:CE2", "TRP:CE3", "TRP:CZ2", "TRP:CZ3", "TRP:CH2",
@@ -1003,7 +1044,7 @@ inline const std::unordered_set<std::string> STD_RESIDUE_AROMATIC = {
 };
 
 // `_entity_poly.type` (lowercased) -> the chain type, as the reference maps it.
-inline const std::unordered_map<std::string, int> MMCIF_CHAIN_TYPE_MAP = {
+LF_RFD_TABLE const std::unordered_map<std::string, int> MMCIF_CHAIN_TYPE_MAP = {
     {"cyclic-pseudo-peptide", CT_CYCLIC_PSEUDO_PEPTIDE},
     {"other", CT_OTHER_POLYMER},
     {"peptide nucleic acid", CT_PEPTIDE_NUCLEIC_ACID},
@@ -1017,10 +1058,18 @@ inline const std::unordered_map<std::string, int> MMCIF_CHAIN_TYPE_MAP = {
     {"non-polymer", CT_NON_POLYMER},
     {"water", CT_WATER},
 };
+#endif
 
 // The annotation columns a structure may carry, with the type and default each takes.
 struct AnnotationSpec { const char* type; int cols; double fallback; const char* text; };
-inline const std::unordered_map<std::string, AnnotationSpec> ANNOTATIONS_1BODY = {
+#if LF_RFD_DECLS
+extern const std::unordered_map<std::string, AnnotationSpec> ANNOTATIONS_1BODY;
+extern const std::unordered_map<std::string, std::unordered_map<std::string, int>>
+    STD_RESIDUE_BONDS;
+extern const std::unordered_map<std::string, int> COMP_BOND_ORDER_TO_TYPE;
+extern const std::unordered_map<std::string, int> STRUCT_CONN_ORDER_TO_TYPE;
+#else
+LF_RFD_TABLE const std::unordered_map<std::string, AnnotationSpec> ANNOTATIONS_1BODY = {
     {"annotation_expsegmin_1_residue", {"int", 1, -1, ""}},
     {"annotation_expsegmax_1_residue", {"int", 1, -1, ""}},
     {"annotation_src-component_1_atom", {"str", 1, 0, ""}},
@@ -1055,7 +1104,7 @@ inline const std::unordered_map<std::string, AnnotationSpec> ANNOTATIONS_1BODY =
 };
 
 // A standard residue's own bonds, as `<atom1>:<atom2>` with atom1 < atom2 and the bond type.
-inline const std::unordered_map<std::string, std::unordered_map<std::string, int>>
+LF_RFD_TABLE const std::unordered_map<std::string, std::unordered_map<std::string, int>>
     STD_RESIDUE_BONDS = {
     {"ALA", {{"C:O", 2}, {"C:OXT", 1}, {"C:CA", 1}, {"CA:CB", 1}, {"CA:N", 1}}},
     {"ARG", {{"C:O", 2}, {"C:OXT", 1}, {"C:CA", 1}, {"CA:CB", 1}, {"CB:CG", 1}, {"CD:NE", 1}, {"CD:CG", 1}, {"CZ:NH1", 1}, {"CZ:NH2", 2}, {"CA:N", 1}, {"CZ:NE", 1}}},
@@ -1088,7 +1137,7 @@ inline const std::unordered_map<std::string, std::unordered_map<std::string, int
 };
 
 // `_chem_comp_bond.value_order:pdbx_aromatic_flag` and `_struct_conn.pdbx_value_order`.
-inline const std::unordered_map<std::string, int> COMP_BOND_ORDER_TO_TYPE = {
+LF_RFD_TABLE const std::unordered_map<std::string, int> COMP_BOND_ORDER_TO_TYPE = {
     {"SING:N", BT_SINGLE},
     {"DOUB:N", BT_DOUBLE},
     {"TRIP:N", BT_TRIPLE},
@@ -1100,17 +1149,35 @@ inline const std::unordered_map<std::string, int> COMP_BOND_ORDER_TO_TYPE = {
     {"AROM:N", BT_AROMATIC},
 };
 
-inline const std::unordered_map<std::string, int> STRUCT_CONN_ORDER_TO_TYPE = {
+LF_RFD_TABLE const std::unordered_map<std::string, int> STRUCT_CONN_ORDER_TO_TYPE = {
     {"sing", BT_SINGLE},
     {"doub", BT_DOUBLE},
     {"trip", BT_TRIPLE},
     {"quad", BT_QUADRUPLE},
 };
+#endif
 
 constexpr int MAX_OVERLAPPING_CENTERS = 6;
 
 // `<geometry>:<n>` -> the distinct orderings of its first n ideal directions.
-inline const std::unordered_map<std::string, std::vector<std::vector<std::array<double, 3>>>>
+#if LF_RFD_DECLS
+extern const std::unordered_map<std::string, std::vector<std::vector<std::array<double, 3>>>>
+    STEREOISOMER_TEMPLATES;
+extern const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
+    DOUBLE_BOND_TEMPLATES;
+extern const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
+    IDEAL_POLYHEDRA;
+extern const std::unordered_map<std::string, int> STD_POLYMER_CHIRAL_CENTERS;
+extern const std::unordered_map<std::string, int> CHIRAL_TYPE;
+extern const std::unordered_set<std::string> PROTEIN_BACKBONE_ATOMS;
+extern const std::unordered_set<std::string> RNA_BACKBONE_ATOMS;
+extern const std::unordered_set<std::string> DNA_BACKBONE_ATOMS;
+extern const std::unordered_set<std::string> NA_BACKBONE_ATOMS;
+extern const std::unordered_set<std::string> STANDARD_AA;
+extern const std::unordered_set<std::string> STANDARD_RNA;
+extern const std::unordered_set<std::string> STANDARD_DNA;
+#else
+LF_RFD_TABLE const std::unordered_map<std::string, std::vector<std::vector<std::array<double, 3>>>>
     STEREOISOMER_TEMPLATES = {
     {"tetrahedral:3", {
         {{5.77350269189625842e-1, 5.77350269189625842e-1, 5.77350269189625842e-1}, {5.77350269189625842e-1, -5.77350269189625842e-1, -5.77350269189625842e-1}, {-5.77350269189625842e-1, 5.77350269189625842e-1, -5.77350269189625842e-1}},
@@ -1242,7 +1309,7 @@ inline const std::unordered_map<std::string, std::vector<std::vector<std::array<
 };
 
 // `<side>:<nLeft>:<nRight>` -> the ideal planar arrangement of a stereogenic double bond.
-inline const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
+LF_RFD_TABLE const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
     DOUBLE_BOND_TEMPLATES = {
     {"1:1:1", {{-5.00000000000000000e-1, 0.00000000000000000e+0, 0.00000000000000000e+0}, {5.00000000000000000e-1, 0.00000000000000000e+0, 0.00000000000000000e+0}, {-1.00000000000000000e+0, 8.66025403784438597e-1, 0.00000000000000000e+0}, {1.00000000000000000e+0, 8.66025403784438597e-1, 0.00000000000000000e+0}}},
     {"1:1:2", {{-5.00000000000000000e-1, 0.00000000000000000e+0, 0.00000000000000000e+0}, {5.00000000000000000e-1, 0.00000000000000000e+0, 0.00000000000000000e+0}, {-1.00000000000000000e+0, 8.66025403784438597e-1, 0.00000000000000000e+0}, {1.00000000000000000e+0, 8.66025403784438597e-1, 0.00000000000000000e+0}, {1.00000000000000000e+0, -8.66025403784438597e-1, 0.00000000000000000e+0}}},
@@ -1254,7 +1321,7 @@ inline const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
     {"-1:2:2", {{-5.00000000000000000e-1, 0.00000000000000000e+0, 0.00000000000000000e+0}, {5.00000000000000000e-1, 0.00000000000000000e+0, 0.00000000000000000e+0}, {-1.00000000000000000e+0, 8.66025403784438597e-1, 0.00000000000000000e+0}, {-1.00000000000000000e+0, -8.66025403784438597e-1, 0.00000000000000000e+0}, {1.00000000000000000e+0, -8.66025403784438597e-1, 0.00000000000000000e+0}, {1.00000000000000000e+0, 8.66025403784438597e-1, 0.00000000000000000e+0}}},
 };
 
-inline const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
+LF_RFD_TABLE const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
     IDEAL_POLYHEDRA = {
     {"tetrahedral", {{5.77350269189625842e-1, 5.77350269189625842e-1, 5.77350269189625842e-1}, {5.77350269189625842e-1, -5.77350269189625842e-1, -5.77350269189625842e-1}, {-5.77350269189625842e-1, 5.77350269189625842e-1, -5.77350269189625842e-1}, {-5.77350269189625842e-1, -5.77350269189625842e-1, 5.77350269189625842e-1}}},
     {"square_planar", {{1.00000000000000000e+0, 0.00000000000000000e+0, 0.00000000000000000e+0}, {0.00000000000000000e+0, 1.00000000000000000e+0, 0.00000000000000000e+0}, {-1.00000000000000000e+0, 0.00000000000000000e+0, 0.00000000000000000e+0}, {0.00000000000000000e+0, -1.00000000000000000e+0, 0.00000000000000000e+0}}},
@@ -1263,7 +1330,7 @@ inline const std::unordered_map<std::string, std::vector<std::array<double, 3>>>
 };
 
 // A standard residue's own chiral centres: `<residue>:<atom>` -> the chiral type.
-inline const std::unordered_map<std::string, int> STD_POLYMER_CHIRAL_CENTERS = stringIndex({
+LF_RFD_TABLE const std::unordered_map<std::string, int> STD_POLYMER_CHIRAL_CENTERS = stringIndex({
     {"ALA:CA", 2},
     {"ARG:CA", 2},
     {"ASN:CA", 2},
@@ -1315,7 +1382,7 @@ inline const std::unordered_map<std::string, int> STD_POLYMER_CHIRAL_CENTERS = s
     {"U:C4'", 1},
 });
 
-inline const std::unordered_map<std::string, int> CHIRAL_TYPE = {
+LF_RFD_TABLE const std::unordered_map<std::string, int> CHIRAL_TYPE = {
     {"CHI_UNSPECIFIED", 0},
     {"CHI_TETRAHEDRAL_CW", 1},
     {"CHI_TETRAHEDRAL_CCW", 2},
@@ -1327,33 +1394,34 @@ inline const std::unordered_map<std::string, int> CHIRAL_TYPE = {
     {"CHI_OCTAHEDRAL", 8},
 };
 
-inline const std::unordered_set<std::string> PROTEIN_BACKBONE_ATOMS = {
+LF_RFD_TABLE const std::unordered_set<std::string> PROTEIN_BACKBONE_ATOMS = {
     "N", "CA", "C", "O",
 };
 
-inline const std::unordered_set<std::string> RNA_BACKBONE_ATOMS = {
+LF_RFD_TABLE const std::unordered_set<std::string> RNA_BACKBONE_ATOMS = {
     "P", "OP1", "OP2", "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
 };
 
-inline const std::unordered_set<std::string> DNA_BACKBONE_ATOMS = {
+LF_RFD_TABLE const std::unordered_set<std::string> DNA_BACKBONE_ATOMS = {
     "P", "OP1", "OP2", "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "C1'",
 };
 
-inline const std::unordered_set<std::string> NA_BACKBONE_ATOMS = {
+LF_RFD_TABLE const std::unordered_set<std::string> NA_BACKBONE_ATOMS = {
     "P", "OP1", "OP2", "O5'", "C5'", "C4'", "O4'", "C3'", "O3'", "C2'", "O2'", "C1'",
 };
 
-inline const std::unordered_set<std::string> STANDARD_AA = {
+LF_RFD_TABLE const std::unordered_set<std::string> STANDARD_AA = {
     "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
 };
 
-inline const std::unordered_set<std::string> STANDARD_RNA = {
+LF_RFD_TABLE const std::unordered_set<std::string> STANDARD_RNA = {
     "A", "C", "G", "U",
 };
 
-inline const std::unordered_set<std::string> STANDARD_DNA = {
+LF_RFD_TABLE const std::unordered_set<std::string> STANDARD_DNA = {
     "DA", "DC", "DG", "DT",
 };
+#endif
 
 // [width, depth] bands by name (shared/rfd4p/flow.js RECYCLE_SCHEDULES).
 inline const std::vector<std::pair<std::string, std::vector<std::pair<int, int>>>>& RECYCLE_SCHEDULES() {
@@ -1533,42 +1601,63 @@ inline const std::array<std::vector<int>, 147>& TOKEN_ATOM_ORDER() {
   return t;
 }
 // `ATOMIC_NUMBER_BY_ELEMENT`'s symbols (encoding.js), which `inferElementSymbol` tests against.
-inline const std::unordered_set<std::string> INFER_ELEMENTS = {
+#if LF_RFD_DECLS
+extern const std::unordered_set<std::string> INFER_ELEMENTS;
+extern const std::unordered_set<std::string> Q_PROTEIN_BACKBONE_ATOM_NAMES;
+extern const std::unordered_set<std::string> Q_RNA_BACKBONE_ATOM_NAMES;
+extern const std::unordered_set<std::string> Q_DNA_BACKBONE_ATOM_NAMES;
+extern const std::unordered_set<std::string> Q_NUCLEIC_ACID_BACKBONE_ATOM_NAMES;
+extern const std::unordered_set<std::string> Q_STANDARD_AA;
+extern const std::unordered_set<std::string> Q_STANDARD_RNA;
+extern const std::unordered_set<std::string> Q_STANDARD_DNA;
+extern const std::unordered_set<std::string> Q_PYRIMIDINE_RESIDUES;
+extern const std::unordered_set<std::string> Q_PURINE_RESIDUES;
+extern const std::unordered_set<std::string> Q_CARBOHYDRATE_NAMES;
+extern const std::string Q_UNKNOWN_AA;
+extern const std::string Q_UNKNOWN_RNA;
+extern const std::string Q_UNKNOWN_DNA;
+extern const std::string Q_MASKED;
+extern const std::unordered_set<int> Q_PROTEIN_CHAIN_TYPES;
+extern const std::unordered_set<int> Q_NUCLEIC_CHAIN_TYPES;
+extern const std::unordered_set<int> Q_POLYMER_CHAIN_TYPES;
+extern const std::unordered_set<int> Q_NON_POLYMER_CHAIN_TYPES;
+#else
+LF_RFD_TABLE const std::unordered_set<std::string> INFER_ELEMENTS = {
     "H", "HE", "LI", "BE", "B", "C", "N", "O", "F", "NE", "NA", "MG", "AL", "SI", "P", "S", "CL", "AR", "K", "CA", "SC", "TI", "V", "CR", "MN", "FE", "CO", "NI", "CU", "ZN", "GA", "GE", "AS", "SE", "BR", "KR", "RB", "SR", "Y", "ZR", "MO", "RU", "RH", "PD", "AG", "CD", "SN", "SB", "TE", "I", "XE", "CS", "BA", "W", "RE", "OS", "IR", "PT", "AU", "HG", "PB", "BI",
 };
 
 // 🔴 THE TABLES UPSTREAM'S SELECTION LANGUAGE DERIVES ITS ANNOTATIONS FROM (atomworks' and
 // biotite's constants, through shared/rfd4p/pipeline/query-tables.js - see that file for their
 // BSD notices). `selection.h` reads these and nothing typed.
-inline const std::unordered_set<std::string> Q_PROTEIN_BACKBONE_ATOM_NAMES = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_PROTEIN_BACKBONE_ATOM_NAMES = {
     "N", "CA", "C", "O", "OXT",
 };
-inline const std::unordered_set<std::string> Q_RNA_BACKBONE_ATOM_NAMES = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_RNA_BACKBONE_ATOM_NAMES = {
     "P", "OP1", "OP2", "O5'", "C5'", "C4'", "C3'", "C2'", "C1'", "O4'", "O3'", "O2'",
 };
-inline const std::unordered_set<std::string> Q_DNA_BACKBONE_ATOM_NAMES = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_DNA_BACKBONE_ATOM_NAMES = {
     "P", "OP1", "OP2", "O5'", "C5'", "C4'", "C3'", "C2'", "C1'", "O4'", "O3'",
 };
-inline const std::unordered_set<std::string> Q_NUCLEIC_ACID_BACKBONE_ATOM_NAMES = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_NUCLEIC_ACID_BACKBONE_ATOM_NAMES = {
     "C1'", "C2'", "C3'", "C4'", "C5'", "O2'", "O3'", "O4'", "O5'", "OP1", "OP2", "P",
 };
-inline const std::unordered_set<std::string> Q_STANDARD_AA = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_STANDARD_AA = {
     "ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS",
     "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
 };
-inline const std::unordered_set<std::string> Q_STANDARD_RNA = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_STANDARD_RNA = {
     "A", "C", "G", "U",
 };
-inline const std::unordered_set<std::string> Q_STANDARD_DNA = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_STANDARD_DNA = {
     "DA", "DC", "DG", "DT",
 };
-inline const std::unordered_set<std::string> Q_PYRIMIDINE_RESIDUES = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_PYRIMIDINE_RESIDUES = {
     "C", "U", "DC", "DT",
 };
-inline const std::unordered_set<std::string> Q_PURINE_RESIDUES = {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_PURINE_RESIDUES = {
     "A", "G", "DA", "DG",
 };
-inline const std::unordered_set<std::string> Q_CARBOHYDRATE_NAMES = [] {
+LF_RFD_TABLE const std::unordered_set<std::string> Q_CARBOHYDRATE_NAMES = [] {
   static constexpr const char* raw[] = {
     "045", "05L", "07E", "07Y", "08U", "09X", "0AT", "0BD", "0H0", "0HX", "0LP", "0MK",
     "0NZ", "0TS", "0UB", "0V4", "0WK", "0XY", "0YT", "10M", "12E", "145", "147", "149",
@@ -1671,18 +1760,22 @@ inline const std::unordered_set<std::string> Q_CARBOHYDRATE_NAMES = [] {
   };
   return std::unordered_set<std::string>(raw, raw + sizeof(raw) / sizeof(raw[0]));
 }();
-inline const std::string Q_UNKNOWN_AA = "UNK";
-inline const std::string Q_UNKNOWN_RNA = "N";
-inline const std::string Q_UNKNOWN_DNA = "DN";
-inline const std::string Q_MASKED = "<M>";
-inline const std::unordered_set<int> Q_PROTEIN_CHAIN_TYPES = {0, 5, 6};
-inline const std::unordered_set<int> Q_NUCLEIC_CHAIN_TYPES = {3, 4, 7};
-inline const std::unordered_set<int> Q_POLYMER_CHAIN_TYPES = {0, 1, 2, 3, 4, 5, 6, 7};
-inline const std::unordered_set<int> Q_NON_POLYMER_CHAIN_TYPES = {8, 9, 10, 11};
+LF_RFD_TABLE const std::string Q_UNKNOWN_AA = "UNK";
+LF_RFD_TABLE const std::string Q_UNKNOWN_RNA = "N";
+LF_RFD_TABLE const std::string Q_UNKNOWN_DNA = "DN";
+LF_RFD_TABLE const std::string Q_MASKED = "<M>";
+LF_RFD_TABLE const std::unordered_set<int> Q_PROTEIN_CHAIN_TYPES = {0, 5, 6};
+LF_RFD_TABLE const std::unordered_set<int> Q_NUCLEIC_CHAIN_TYPES = {3, 4, 7};
+LF_RFD_TABLE const std::unordered_set<int> Q_POLYMER_CHAIN_TYPES = {0, 1, 2, 3, 4, 5, 6, 7};
+LF_RFD_TABLE const std::unordered_set<int> Q_NON_POLYMER_CHAIN_TYPES = {8, 9, 10, 11};
+#endif
 inline const int Q_CHAIN_DNA = 3;
 inline const int Q_CHAIN_RNA = 7;
 inline const int Q_CHAIN_POLYPEPTIDE_L = 6;
-inline const std::unordered_map<std::string, std::unordered_set<std::string>> Q_TIP_ATOM_NAMES = {
+#if LF_RFD_DECLS
+extern const std::unordered_map<std::string, std::unordered_set<std::string>> Q_TIP_ATOM_NAMES;
+#else
+LF_RFD_TABLE const std::unordered_map<std::string, std::unordered_set<std::string>> Q_TIP_ATOM_NAMES = {
     {"ALA", {"CB"}},
     {"ARG", {"NH1", "NH2"}},
     {"ASN", {"OD1", "ND2"}},
@@ -1704,6 +1797,7 @@ inline const std::unordered_map<std::string, std::unordered_set<std::string>> Q_
     {"TYR", {"OH"}},
     {"VAL", {"CG1", "CG2"}},
 };
+#endif
 
 // 🔴 THE CCD TEMPLATES A RAW STRUCTURE IS PREPARED FROM (fresh.h), through
 // shared/rfd4p/pipeline/ccd-templates.js: the standard residues, their unknowns, MSE and the
@@ -1711,7 +1805,12 @@ inline const std::unordered_map<std::string, std::unordered_set<std::string>> Q_
 // hydrogens included, which link chemistry counts - and its bonds as [atom, atom, biotite type].
 struct CcdAtom { const char* name; const char* alt; const char* element; int charge; bool leaving; bool aromatic; };
 struct CcdTemplate { const char* type; std::vector<CcdAtom> atoms; std::vector<std::array<int, 3>> bonds; };
-inline const std::unordered_map<std::string, CcdTemplate> CCD_TEMPLATES = {
+#if LF_RFD_DECLS
+extern const std::unordered_map<std::string, CcdTemplate> CCD_TEMPLATES;
+extern const std::vector<std::string> WATER_LIKE_CCDS;
+extern const std::vector<std::string> CRYSTALLIZATION_AIDS;
+#else
+LF_RFD_TABLE const std::unordered_map<std::string, CcdTemplate> CCD_TEMPLATES = {
     {"0BE", {"NON-POLYMER", {{"BE", "BE", "BE", 2, false, false}}, {}}},
     {"3CO", {"NON-POLYMER", {{"CO", "CO", "CO", 3, false, false}}, {}}},
     {"3NI", {"NON-POLYMER", {{"NI", "NI", "NI", 3, false, false}}, {}}},
@@ -1851,7 +1950,11 @@ inline const std::unordered_map<std::string, CcdTemplate> CCD_TEMPLATES = {
     {"ZR", {"NON-POLYMER", {{"ZR", "ZR", "ZR", 4, false, false}}, {}}},
     {"ZTM", {"NON-POLYMER", {{"AC", "AC", "AC", 3, false, false}}, {}}},
 };
-inline const std::vector<std::string> WATER_LIKE_CCDS = {"HOH", "DOD"};
-inline const std::vector<std::string> CRYSTALLIZATION_AIDS = {"ACT", "CD", "DMS", "EDO", "EPE", "FMT", "GOL", "IOD", "MES", "MPD", "PEG", "PG4", "PGE", "PO4", "SO4", "TRS"};
+LF_RFD_TABLE const std::vector<std::string> WATER_LIKE_CCDS = {"HOH", "DOD"};
+LF_RFD_TABLE const std::vector<std::string> CRYSTALLIZATION_AIDS = {"ACT", "CD", "DMS", "EDO", "EPE", "FMT", "GOL", "IOD", "MES", "MPD", "PEG", "PG4", "PGE", "PO4", "SO4", "TRS"};
+#endif
+
+#undef LF_RFD_DECLS
+#undef LF_RFD_TABLE
 }  // namespace tables
 }  // namespace rfd4p

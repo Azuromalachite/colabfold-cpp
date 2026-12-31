@@ -1,6 +1,7 @@
 // The PDB the native writer fills: shared/af3/structure/pdb.js toPdb over a batch, with each atom's dense slot
 // as its x coordinate (the exporter's template.pdb), so the native writer knows which coordinates go where.
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -347,9 +348,11 @@ inline char* writeExactIntPadded8(char* dst, uint32_t v) noexcept {
   return dst + 4;
 }
 
-inline std::string buildPdbText(const Batch& b, const float* positions, bool templateMode,
+LF_PART_FN(7) std::string buildPdbText(const Batch& b, const float* positions, bool templateMode,
                                 const std::vector<DeclaredBond>* links, const std::vector<std::string>* ids,
-                                bool hf3TerminalOnly = false) {
+                                bool hf3TerminalOnly = false)
+#if LF_PART_HAS(7)
+{
   static constexpr const char* THREE_LUT[256] = {
     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
@@ -704,6 +707,9 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   }
   return body;
 }
+#else
+;
+#endif
 
 }  // namespace pdb_detail
 

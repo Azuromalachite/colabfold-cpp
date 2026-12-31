@@ -9,7 +9,9 @@ inline const std::vector<const char*>& dialectFamilies() {
   return f;
 }
 
-inline const std::vector<DialectKey>& dialectKeys() {
+LF_PART_FN(7) const std::vector<DialectKey>& dialectKeys()
+#if LF_PART_HAS(7)
+{
   static const std::vector<DialectKey> k = {
     //                                       alphafold3    openbind0        boltz2      intellifold2    rosettafold3    chai1         protenix2          mol1               opendde
     {"preTrunkQuery",                      {"false",      "false",         "true",     "false",        "true",         "true",       "false",           "false",           "false"}},
@@ -161,3 +163,6 @@ inline const std::vector<DialectKey>& dialectKeys() {
   };
   return k;
 }
+#else
+;
+#endif

@@ -556,7 +556,9 @@ inline void appendChainIds(std::vector<std::string>& ids, size_t count) {
     ids.push_back(std::move(l));
   }
 }
-inline Expanded expandEntities(const std::vector<Entity>& entities) {
+LF_PART_FN(7) Expanded expandEntities(const std::vector<Entity>& entities)
+#if LF_PART_HAS(7)
+{
   if (auto p = entitiesProblem(entities)) throw Refusal(*p);
   Expanded x;
   std::vector<std::pair<std::string, std::string>> smilesCodes;
@@ -711,6 +713,9 @@ inline Expanded expandEntities(const std::vector<Entity>& entities) {
   for (size_t i = 0; i < x.chains.size(); ++i) x.sequence += (i ? ":" : "") + x.chains[i];
   return x;
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- web/job-json.js
 struct Job {

@@ -688,9 +688,11 @@ inline int templateSlots(const Args& args) {
   return std::max(FOLD_SLOTS, (int)asked);
 }
 
-inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
+LF_PART_FN(5) void addTemplates(Af3Export& out, const Args& args, const Batch& batch, const FamilyFlags& D, const std::vector<std::string>& chains,
                          const std::vector<std::vector<JobTemplate>>& jobTemplates, const Expanded* request, const SearchState& found,
-                         bool msaMode = false, std::vector<PrebuiltTemplatePart>* prebuiltJobParts = nullptr) {
+                         bool msaMode = false, std::vector<PrebuiltTemplatePart>* prebuiltJobParts = nullptr)
+#if LF_PART_HAS(5)
+{
   Entries& E = out.entries;
   // (--template-slots=N: a training entry's hits, more than the four slots a fold reads - train-of3 draws its four
   // from them a step; the divisor stays the four slots, N_TEMPLATES)
@@ -1234,6 +1236,9 @@ inline void addTemplates(Af3Export& out, const Args& args, const Batch& batch, c
   E.m("template.featureWidth", width);
   E.flag("template.outerResidual", D.templateStackOuterResidual);
 }
+#else
+;
+#endif
 
 using ResidueNumbers = std::map<int, std::vector<int>>;
 

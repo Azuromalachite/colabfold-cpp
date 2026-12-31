@@ -2,6 +2,7 @@
 // coordinate frame. Export C1' coordinates and a mask in token order so the
 // backend can evaluate the masked distance features without host pair arrays.
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -426,8 +427,10 @@ inline int rnaInteger(const Json& v, const std::string& what) {
   return (int)v.n;
 }
 
-inline RnaTemplateSlot mapRnaTemplate(const RnaTemplateSpec& spec, const std::vector<std::string>& sequences,
-                                      const std::vector<std::string>& kinds, const std::vector<std::string>& ids) {
+LF_PART_FN(7) RnaTemplateSlot mapRnaTemplate(const RnaTemplateSpec& spec, const std::vector<std::string>& sequences,
+                                      const std::vector<std::string>& kinds, const std::vector<std::string>& ids)
+#if LF_PART_HAS(7)
+{
   const Json& o = spec.options;
   const RnaPositions file = rnaTemplatePositions(spec.text);
   if (file.chainOrder.empty()) throw std::runtime_error("RNA template: no RNA chains with C1' atoms found in template");
@@ -540,6 +543,9 @@ inline RnaTemplateSlot mapRnaTemplate(const RnaTemplateSpec& spec, const std::ve
   if (slot.coords.empty()) throw std::runtime_error("RNA template structure mapped 0 tokens; check chain, residue numbering and ranges");
   return slot;
 }
+#else
+;
+#endif
 
 // --template= under nucleo1: <file>[:<chain>][@<query chain>][#<lo>-<hi>[+<lo>-<hi>]], comma-separated slots
 inline std::vector<RnaTemplateSpec> rnaTemplateSpecs(const std::string& arg) {

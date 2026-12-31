@@ -2,6 +2,7 @@
 // shared/af3/featurise/msa-features.js af3MsaFromA3m (the seeded row choice and the profile's rows) and the
 // seeded generator it draws from (shared/af3/random.js uniformFrom).
 #pragma once
+#include "feat_parts.h"
 #include <set>
 #include <map>
 #include <array>
@@ -4526,7 +4527,7 @@ inline const Af3CodeLuts& af3CodeLuts() {
 }  // namespace detail
 
 // Core flat MSA assembly taking already-parsed FlatA3m blocks (used by both af3MsaFromA3mFlat and direct per-chain exportAf3 path).
-inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pairedA,
+LF_PART_FN(6) FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pairedA,
                                            bool unpairedOk, detail::FlatA3m&& unpairedA,
                                            bool profileOk, detail::FlatA3m&& profileA,
                                            const std::vector<std::string>* columnKinds,
@@ -4534,7 +4535,9 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
                                            bool protenixUnpairedMsa = false, bool rf3ProfileMsa = false, bool if2ProfileMsa = false,
                                            int pairing = -1, const std::string* expectedQuery = nullptr,
                                            bool mainMsaKeepRepeats = false, bool dedupeUnpaired = false,
-                                           uint8_t preEncodedMask = 0) {
+                                           uint8_t preEncodedMask = 0)
+#if LF_PART_HAS(6)
+{
   const auto& luts = detail::af3CodeLuts();
   const auto& PROT_LUT = luts.prot;
   const auto& RNA_LUT = luts.rna;
@@ -5057,6 +5060,9 @@ inline FlatMsaRows af3MsaFromPreparsedFlat(bool pairedOk, detail::FlatA3m&& pair
   out.unpairedFrom = nOutUnpaired == 0 ? 0 : unpairedFrom;
   return out;
 }
+#else
+;
+#endif
 
 // Canonical flat AF3/OpenBind-0/Protenix/RF3/IF2/HelixFold3 MSA assembly: stores exact codes and deletions in
 // 4 contiguous arrays (int8 msa, uint8 del, int8 profileMsa, uint8 profileDel8 + sparse overflow) instead of 40k+ vectors.

@@ -15,6 +15,7 @@
 //   the profile and the insertion mean (raw counts) over the unpadded cells only; every row's mask on (padding is not
 //     masked, only left out of the two means); an atomised residue reads no alignment
 #pragma once
+#include "feat_parts.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2390,10 +2391,12 @@ inline std::vector<std::string> rf3ModificationKeys(const Mods& modifications, s
 // replaces the batch's MSA with RoseTTAFold3's (b.msaPaired, packed with the rows); `paired`/`unpaired` one per fold
 // chain. False, the batch untouched, when no protein or RNA chain has an alignment. `modified` is each fold chain's
 // modifications, written as a key (rf3ModificationKeys)
-inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, const std::vector<std::string>& kinds,
+LF_PART_FN(6) bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, const std::vector<std::string>& kinds,
                         const std::vector<std::string>& paired, const std::vector<std::string>& unpaired,
                         const std::vector<std::string>& modified,
-                        const std::function<int*(size_t)>& allocPacked = {}) {
+                        const std::function<int*(size_t)>& allocPacked = {})
+#if LF_PART_HAS(6)
+{
   const int T = b.tokens;
   using EntKey = std::tuple<std::string_view, std::string_view, std::string_view, std::string_view, std::string_view>;
   std::vector<EntKey> keys;
@@ -2915,5 +2918,8 @@ inline bool applyRf3Msa(Batch& b, const std::vector<std::string>& sequences, con
   b.pairedRows = 0;
   return true;
 }
+#else
+;
+#endif
 
 }  // namespace lf
