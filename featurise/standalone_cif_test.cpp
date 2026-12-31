@@ -73,18 +73,24 @@ int main() {
     auto info = prepareToDir(inputJson, tmp / "af3_out", af3Args, nestedPrepared.string());
     if (info.seeds != std::vector<int>({1, 2}) || !fs::exists(nestedPrepared))
       throw std::runtime_error("AF3 multi-seed prepareToDir failed");
-    auto expectPrepareFail = [&](const std::vector<std::string>& flagList, const std::string& label) {
-      bool threw = false;
+    // Each seed case names the sentence that must refuse it: parseSeedToken has two throws and the
+    // stoll catch between them, so "something threw" passes with the token guard deleted.
+    auto expectPrepareFail = [&](const std::vector<std::string>& flagList, const std::string& reason,
+                                 const std::string& label) {
       try { prepareToDir(inputJson, tmp / "bad_out", lf::Args(flagList)); }
-      catch (const std::runtime_error&) { threw = true; }
-      if (!threw) throw std::runtime_error("Expected refusal: " + label);
+      catch (const std::runtime_error& e) {
+        if (std::string(e.what()).find(reason) != std::string::npos) return;
+        throw std::runtime_error("Expected refusal naming \"" + reason + "\" for " + label +
+                                 ", got: " + e.what());
+      }
+      throw std::runtime_error("Expected refusal: " + label);
     };
-    expectPrepareFail({"--family=af2_ptm"}, "AF2 multi-seed");
-    expectPrepareFail({"--family=alphafold3", "--seeds=1, ,2"}, "whitespace seed token");
-    expectPrepareFail({"--family=alphafold3", "--seeds=1,,2"}, "empty seed token");
-    expectPrepareFail({"--family=alphafold3", "--seeds=-1"}, "negative seed");
-    expectPrepareFail({"--family=alphafold3", "--seeds=2,2"}, "duplicate seeds");
-    expectPrepareFail({"--family=alphafold3", "--seed=1", "--seeds=2,3"}, "seed + seeds conflict");
+    expectPrepareFail({"--family=af2_ptm"}, "Give one seed per native fold", "AF2 multi-seed");
+    expectPrepareFail({"--family=alphafold3", "--seeds=1, ,2"}, "seeds must be a whole number >= 0", "whitespace seed token");
+    expectPrepareFail({"--family=alphafold3", "--seeds=1,,2"}, "seeds must be a whole number >= 0", "empty seed token");
+    expectPrepareFail({"--family=alphafold3", "--seeds=-1"}, "seeds must be a whole number >= 0", "negative seed");
+    expectPrepareFail({"--family=alphafold3", "--seeds=2,2"}, "Duplicate model seed", "duplicate seeds");
+    expectPrepareFail({"--family=alphafold3", "--seed=1", "--seeds=2,3"}, "Pass either --seed or --seeds, not both", "seed + seeds conflict");
 
     // 3. finalizeAll publishes main CIF and AF3 sidecars while ignoring unrelated files,
     //    and handles BioEmu2 _sample-<k>.cif sidecars without per-sample confidences JSON.
