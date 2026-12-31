@@ -21,6 +21,33 @@
 #include <vector>
 
 #include "superpose.h"
+#include "../../featurise/simd_detect.h"
+
+#if !defined(RFD4P_SYMMETRY_X86_AVX2)
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && LF_SIMD_X86_AVX2_CAPABLE
+#define RFD4P_SYMMETRY_X86_AVX2 1
+#else
+#define RFD4P_SYMMETRY_X86_AVX2 0
+#endif
+#elif defined(__CUDACC__) || !(defined(__x86_64__) || defined(_M_X64)) || !LF_SIMD_X86_AVX2_CAPABLE
+#undef RFD4P_SYMMETRY_X86_AVX2
+#define RFD4P_SYMMETRY_X86_AVX2 0
+#endif
+
+#if !defined(RFD4P_SYMMETRY_X86_AVX512F)
+#if RFD4P_SYMMETRY_X86_AVX2 && LF_SIMD_X86_AVX512_CAPABLE
+#define RFD4P_SYMMETRY_X86_AVX512F 1
+#else
+#define RFD4P_SYMMETRY_X86_AVX512F 0
+#endif
+#elif !RFD4P_SYMMETRY_X86_AVX2 || !LF_SIMD_X86_AVX512_CAPABLE
+#undef RFD4P_SYMMETRY_X86_AVX512F
+#define RFD4P_SYMMETRY_X86_AVX512F 0
+#endif
+
+#if RFD4P_SYMMETRY_X86_AVX2
+#include <immintrin.h>
+#endif
 
 namespace rfd4p {
 namespace symmetry {
@@ -1606,10 +1633,14 @@ namespace detail {
 
 struct SubunitGroups {
   std::vector<std::vector<std::vector<int>>> groups;  // [g][slot][atom] (only groups with >= 2 copies)
+  std::vector<std::vector<int>> contigBase;           // [g][slot] start index when allSlotsContig
+  std::vector<size_t> groupSlotLen;                   // [g] slot length when allSlotsContig
+  bool allSlotsContig = false;
   int64_t totalCount = 1;
 };
 
-inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>& classes, int limit) {
+inline SubunitGroups extractSubunitGroupsCore(const View& v, const std::vector<int>& classes, int limit,
+                                              bool materializeContigIdx) {
   if (v.n < 0) throw std::invalid_argument("rfd4p::symmetry::extractSubunitGroups: negative View atom count");
   SubunitGroups sg;
   const int n = v.n;
@@ -1621,8 +1652,7 @@ inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>&
     throw std::invalid_argument("rfd4p::symmetry::extractSubunitGroups: View or classes vector shorter than v.n");
   }
 
-  // Pass 1: group atoms by molIid in first-appearance order (fast path for contiguous runs).
-  std::vector<int> atomMol(n);
+  // Pass 1: group atoms by molIid in first-appearance order (fast path for contiguous runs, zero O(N) alloc).
   std::vector<int> molCount;
   std::vector<int> molFirstAtom;
   std::vector<int> molLastAtom;
@@ -1644,7 +1674,6 @@ inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>&
       }
       lastMolIdx = mIdx;
     }
-    atomMol[i] = mIdx;
     if (molCount[(size_t)mIdx] > 0 && i != molLastAtom[(size_t)mIdx] + 1) molContig[(size_t)mIdx] = 0;
     molLastAtom[(size_t)mIdx] = i;
     ++molCount[(size_t)mIdx];
@@ -1707,8 +1736,13 @@ inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>&
     for (size_t m = 0; m < nMols; ++m) {
       if (candMol[m]) molAtoms[m].reserve((size_t)molCount[m]);
     }
+    int curMol = -1;
     for (int i = 0; i < n; ++i) {
-      const size_t m = (size_t)atomMol[i];
+      if (i == 0 || v.molIid[i] != v.molIid[i - 1]) {
+        bool ins = false;
+        curMol = molMap.findOrInsert(v.molIid[i], 0, ins);
+      }
+      const size_t m = (size_t)curMol;
       if (candMol[m]) molAtoms[m].push_back(i);
     }
   }
@@ -1830,6 +1864,7 @@ inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>&
     }
   }
 
+  sg.allSlotsContig = (!anyNonContig && !materializeContigIdx);
   for (const auto& gm : groupMols) {
     for (size_t f = 2; f <= gm.size(); ++f) {
       if (limit <= 0 || sg.totalCount > (int64_t)limit / (int64_t)f) {
@@ -1839,21 +1874,511 @@ inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>&
       sg.totalCount *= (int64_t)f;
     }
     if (gm.size() >= 2) {
-      std::vector<std::vector<int>> grp;
-      grp.reserve(gm.size());
-      for (const size_t m : gm) {
-        if (!anyNonContig) {
-          std::vector<int> idx((size_t)molCount[m]);
-          std::iota(idx.begin(), idx.end(), molFirstAtom[m]);
-          grp.push_back(std::move(idx));
-        } else {
-          grp.push_back(std::move(molAtoms[m]));
+      if (sg.allSlotsContig) {
+        std::vector<int> bases;
+        bases.reserve(gm.size());
+        for (const size_t m : gm) bases.push_back(molFirstAtom[m]);
+        sg.contigBase.push_back(std::move(bases));
+        sg.groupSlotLen.push_back((size_t)molCount[gm[0]]);
+      } else {
+        std::vector<std::vector<int>> grp;
+        grp.reserve(gm.size());
+        for (const size_t m : gm) {
+          if (!anyNonContig) {
+            std::vector<int> idx((size_t)molCount[m]);
+            std::iota(idx.begin(), idx.end(), molFirstAtom[m]);
+            grp.push_back(std::move(idx));
+          } else {
+            grp.push_back(std::move(molAtoms[m]));
+          }
         }
+        sg.groups.push_back(std::move(grp));
       }
-      sg.groups.push_back(std::move(grp));
     }
   }
   return sg;
+}
+
+inline SubunitGroups extractSubunitGroups(const View& v, const std::vector<int>& classes, int limit) {
+  return extractSubunitGroupsCore(v, classes, limit, true);
+}
+
+struct AlignedDoubleBuf {
+  std::vector<double> raw;
+  double* ptr = nullptr;
+
+  void resize(size_t n) {
+    if (n == 0) {
+      ptr = nullptr;
+      return;
+    }
+    raw.resize(n + 8u);
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(raw.data());
+    const uintptr_t aligned = (addr + 63u) & ~uintptr_t(63u);
+    ptr = reinterpret_cast<double*>(aligned);
+  }
+  double* data() noexcept { return ptr; }
+  const double* data() const noexcept { return ptr; }
+};
+
+inline size_t simdStride64(size_t n) noexcept {
+  size_t s = (n + 7u) & ~size_t(7u);
+  if ((s & 63u) == 0u && s > 0u) s += 8u;
+  return s;
+}
+
+inline int symPermuteSimdLevel() noexcept {
+  static const int lvl = []() noexcept -> int {
+#if RFD4P_SYMMETRY_X86_AVX512F
+    if (lf::detail::hasAvx512F()) return 2;
+#endif
+#if RFD4P_SYMMETRY_X86_AVX2
+    if (lf::detail::hasAvx2()) return 1;
+#endif
+    return 0;
+  }();
+  return lvl;
+}
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+
+#if RFD4P_SYMMETRY_X86_AVX2
+__attribute__((target("avx2")))
+inline double hsum256Pd(__m256d v) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  const __m128d lo = _mm256_castpd256_pd128(v);
+  const __m128d hi = _mm256_extractf128_pd(v, 1);
+  const __m128d s2 = _mm_add_pd(lo, hi);
+  const __m128d hi64 = _mm_unpackhi_pd(s2, s2);
+  return _mm_cvtsd_f64(_mm_add_sd(s2, hi64));
+}
+
+__attribute__((target("avx2")))
+inline void accumVMomentsAvx2(const double* vx, const double* vy, const double* vz,
+                              size_t na, double& mu0, double& mu1, double& mu2, double& qsc) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+  __m256d a2 = _mm256_setzero_pd(), aq = _mm256_setzero_pd();
+  size_t p = 0;
+  for (; p + 4 <= na; p += 4) {
+    const __m256d x = _mm256_load_pd(vx + p);
+    const __m256d y = _mm256_load_pd(vy + p);
+    const __m256d z = _mm256_load_pd(vz + p);
+    a0 = _mm256_add_pd(a0, x);
+    a1 = _mm256_add_pd(a1, y);
+    a2 = _mm256_add_pd(a2, z);
+    const __m256d xy = _mm256_add_pd(_mm256_mul_pd(x, x), _mm256_mul_pd(y, y));
+    aq = _mm256_add_pd(aq, _mm256_add_pd(xy, _mm256_mul_pd(z, z)));
+  }
+  double s0 = hsum256Pd(a0), s1 = hsum256Pd(a1), s2 = hsum256Pd(a2), q = hsum256Pd(aq);
+  for (; p < na; ++p) {
+    const double x = vx[p], y = vy[p], z = vz[p];
+    s0 += x; s1 += y; s2 += z;
+    q += (x * x + y * y) + z * z;
+  }
+  mu0 = s0; mu1 = s1; mu2 = s2; qsc = q;
+}
+
+__attribute__((target("avx2")))
+inline void accumCross3x3Avx2(const double* ux, const double* uy, const double* uz,
+                              const double* vx, const double* vy, const double* vz,
+                              size_t na, double M[9]) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  __m256d a00 = _mm256_setzero_pd(), a01 = _mm256_setzero_pd(), a02 = _mm256_setzero_pd();
+  __m256d a10 = _mm256_setzero_pd(), a11 = _mm256_setzero_pd(), a12 = _mm256_setzero_pd();
+  __m256d a20 = _mm256_setzero_pd(), a21 = _mm256_setzero_pd(), a22 = _mm256_setzero_pd();
+  size_t p = 0;
+  for (; p + 4 <= na; p += 4) {
+    const __m256d x = _mm256_load_pd(ux + p);
+    const __m256d y = _mm256_load_pd(uy + p);
+    const __m256d z = _mm256_load_pd(uz + p);
+    const __m256d bx = _mm256_load_pd(vx + p);
+    a00 = _mm256_add_pd(a00, _mm256_mul_pd(x, bx));
+    a10 = _mm256_add_pd(a10, _mm256_mul_pd(y, bx));
+    a20 = _mm256_add_pd(a20, _mm256_mul_pd(z, bx));
+    const __m256d by = _mm256_load_pd(vy + p);
+    a01 = _mm256_add_pd(a01, _mm256_mul_pd(x, by));
+    a11 = _mm256_add_pd(a11, _mm256_mul_pd(y, by));
+    a21 = _mm256_add_pd(a21, _mm256_mul_pd(z, by));
+    const __m256d bz = _mm256_load_pd(vz + p);
+    a02 = _mm256_add_pd(a02, _mm256_mul_pd(x, bz));
+    a12 = _mm256_add_pd(a12, _mm256_mul_pd(y, bz));
+    a22 = _mm256_add_pd(a22, _mm256_mul_pd(z, bz));
+  }
+  double m00 = hsum256Pd(a00), m01 = hsum256Pd(a01), m02 = hsum256Pd(a02);
+  double m10 = hsum256Pd(a10), m11 = hsum256Pd(a11), m12 = hsum256Pd(a12);
+  double m20 = hsum256Pd(a20), m21 = hsum256Pd(a21), m22 = hsum256Pd(a22);
+  for (; p < na; ++p) {
+    const double x = ux[p], y = uy[p], z = uz[p];
+    const double bx = vx[p], by = vy[p], bz = vz[p];
+    m00 += x * bx; m01 += x * by; m02 += x * bz;
+    m10 += y * bx; m11 += y * by; m12 += y * bz;
+    m20 += z * bx; m21 += z * by; m22 += z * bz;
+  }
+  M[0] = m00; M[1] = m01; M[2] = m02;
+  M[3] = m10; M[4] = m11; M[5] = m12;
+  M[6] = m20; M[7] = m21; M[8] = m22;
+}
+
+__attribute__((target("avx2")))
+inline void accumDiag3Avx2(const double* ux, const double* uy, const double* uz,
+                           const double* vx, const double* vy, const double* vz,
+                           size_t na, double& d0, double& d1, double& d2) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd(), a2 = _mm256_setzero_pd();
+  size_t p = 0;
+  for (; p + 4 <= na; p += 4) {
+    a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_load_pd(ux + p), _mm256_load_pd(vx + p)));
+    a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_load_pd(uy + p), _mm256_load_pd(vy + p)));
+    a2 = _mm256_add_pd(a2, _mm256_mul_pd(_mm256_load_pd(uz + p), _mm256_load_pd(vz + p)));
+  }
+  double s0 = hsum256Pd(a0), s1 = hsum256Pd(a1), s2 = hsum256Pd(a2);
+  for (; p < na; ++p) {
+    s0 += ux[p] * vx[p];
+    s1 += uy[p] * vy[p];
+    s2 += uz[p] * vz[p];
+  }
+  d0 = s0; d1 = s1; d2 = s2;
+}
+#endif  // RFD4P_SYMMETRY_X86_AVX2
+
+#if RFD4P_SYMMETRY_X86_AVX512F
+__attribute__((target("avx512f")))
+inline double hsum512Pd(__m512d v) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d lo = _mm512_castpd512_pd256(v);
+  const __m256d hi = _mm512_castpd512_pd256(_mm512_shuffle_f64x2(v, v, 0xEE));
+  const __m256d s4 = _mm256_add_pd(lo, hi);
+  const __m128d s2 = _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd(s4, 1));
+  const __m128d hi64 = _mm_unpackhi_pd(s2, s2);
+  return _mm_cvtsd_f64(_mm_add_sd(s2, hi64));
+}
+
+__attribute__((target("avx512f")))
+inline void accumVMomentsAvx512F(const double* vx, const double* vy, const double* vz,
+                                 size_t na, double& mu0, double& mu1, double& mu2, double& qsc) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+  __m512d a2 = _mm512_setzero_pd(), aq = _mm512_setzero_pd();
+  size_t p = 0;
+  for (; p + 8 <= na; p += 8) {
+    const __m512d x = _mm512_load_pd(vx + p);
+    const __m512d y = _mm512_load_pd(vy + p);
+    const __m512d z = _mm512_load_pd(vz + p);
+    a0 = _mm512_add_pd(a0, x);
+    a1 = _mm512_add_pd(a1, y);
+    a2 = _mm512_add_pd(a2, z);
+    const __m512d xy = _mm512_add_pd(_mm512_mul_pd(x, x), _mm512_mul_pd(y, y));
+    aq = _mm512_add_pd(aq, _mm512_add_pd(xy, _mm512_mul_pd(z, z)));
+  }
+  double s0 = hsum512Pd(a0), s1 = hsum512Pd(a1), s2 = hsum512Pd(a2), q = hsum512Pd(aq);
+  for (; p < na; ++p) {
+    const double x = vx[p], y = vy[p], z = vz[p];
+    s0 += x; s1 += y; s2 += z;
+    q += (x * x + y * y) + z * z;
+  }
+  mu0 = s0; mu1 = s1; mu2 = s2; qsc = q;
+}
+
+__attribute__((target("avx512f")))
+inline void accumCross3x3Avx512F(const double* ux, const double* uy, const double* uz,
+                                 const double* vx, const double* vy, const double* vz,
+                                 size_t na, double M[9]) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  __m512d a00 = _mm512_setzero_pd(), a01 = _mm512_setzero_pd(), a02 = _mm512_setzero_pd();
+  __m512d a10 = _mm512_setzero_pd(), a11 = _mm512_setzero_pd(), a12 = _mm512_setzero_pd();
+  __m512d a20 = _mm512_setzero_pd(), a21 = _mm512_setzero_pd(), a22 = _mm512_setzero_pd();
+  size_t p = 0;
+  for (; p + 8 <= na; p += 8) {
+    const __m512d x = _mm512_load_pd(ux + p);
+    const __m512d y = _mm512_load_pd(uy + p);
+    const __m512d z = _mm512_load_pd(uz + p);
+    const __m512d bx = _mm512_load_pd(vx + p);
+    const __m512d by = _mm512_load_pd(vy + p);
+    const __m512d bz = _mm512_load_pd(vz + p);
+    a00 = _mm512_add_pd(a00, _mm512_mul_pd(x, bx));
+    a01 = _mm512_add_pd(a01, _mm512_mul_pd(x, by));
+    a02 = _mm512_add_pd(a02, _mm512_mul_pd(x, bz));
+    a10 = _mm512_add_pd(a10, _mm512_mul_pd(y, bx));
+    a11 = _mm512_add_pd(a11, _mm512_mul_pd(y, by));
+    a12 = _mm512_add_pd(a12, _mm512_mul_pd(y, bz));
+    a20 = _mm512_add_pd(a20, _mm512_mul_pd(z, bx));
+    a21 = _mm512_add_pd(a21, _mm512_mul_pd(z, by));
+    a22 = _mm512_add_pd(a22, _mm512_mul_pd(z, bz));
+  }
+  double m00 = hsum512Pd(a00), m01 = hsum512Pd(a01), m02 = hsum512Pd(a02);
+  double m10 = hsum512Pd(a10), m11 = hsum512Pd(a11), m12 = hsum512Pd(a12);
+  double m20 = hsum512Pd(a20), m21 = hsum512Pd(a21), m22 = hsum512Pd(a22);
+  for (; p < na; ++p) {
+    const double x = ux[p], y = uy[p], z = uz[p];
+    const double bx = vx[p], by = vy[p], bz = vz[p];
+    m00 += x * bx; m01 += x * by; m02 += x * bz;
+    m10 += y * bx; m11 += y * by; m12 += y * bz;
+    m20 += z * bx; m21 += z * by; m22 += z * bz;
+  }
+  M[0] = m00; M[1] = m01; M[2] = m02;
+  M[3] = m10; M[4] = m11; M[5] = m12;
+  M[6] = m20; M[7] = m21; M[8] = m22;
+}
+
+__attribute__((target("avx512f")))
+inline void accumCross3x3x2Avx512F(const double* ux, const double* uy, const double* uz,
+                                   const double* vx0, const double* vy0, const double* vz0,
+                                   const double* vx1, const double* vy1, const double* vz1,
+                                   size_t na, double M0[9], double M1[9]) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  __m512d a00 = _mm512_setzero_pd(), a01 = _mm512_setzero_pd(), a02 = _mm512_setzero_pd();
+  __m512d a10 = _mm512_setzero_pd(), a11 = _mm512_setzero_pd(), a12 = _mm512_setzero_pd();
+  __m512d a20 = _mm512_setzero_pd(), a21 = _mm512_setzero_pd(), a22 = _mm512_setzero_pd();
+  __m512d b00 = _mm512_setzero_pd(), b01 = _mm512_setzero_pd(), b02 = _mm512_setzero_pd();
+  __m512d b10 = _mm512_setzero_pd(), b11 = _mm512_setzero_pd(), b12 = _mm512_setzero_pd();
+  __m512d b20 = _mm512_setzero_pd(), b21 = _mm512_setzero_pd(), b22 = _mm512_setzero_pd();
+  size_t p = 0;
+  for (; p + 8 <= na; p += 8) {
+    const __m512d x = _mm512_load_pd(ux + p);
+    const __m512d y = _mm512_load_pd(uy + p);
+    const __m512d z = _mm512_load_pd(uz + p);
+    {
+      const __m512d bx = _mm512_load_pd(vx0 + p);
+      const __m512d by = _mm512_load_pd(vy0 + p);
+      const __m512d bz = _mm512_load_pd(vz0 + p);
+      a00 = _mm512_add_pd(a00, _mm512_mul_pd(x, bx));
+      a01 = _mm512_add_pd(a01, _mm512_mul_pd(x, by));
+      a02 = _mm512_add_pd(a02, _mm512_mul_pd(x, bz));
+      a10 = _mm512_add_pd(a10, _mm512_mul_pd(y, bx));
+      a11 = _mm512_add_pd(a11, _mm512_mul_pd(y, by));
+      a12 = _mm512_add_pd(a12, _mm512_mul_pd(y, bz));
+      a20 = _mm512_add_pd(a20, _mm512_mul_pd(z, bx));
+      a21 = _mm512_add_pd(a21, _mm512_mul_pd(z, by));
+      a22 = _mm512_add_pd(a22, _mm512_mul_pd(z, bz));
+    }
+    {
+      const __m512d bx = _mm512_load_pd(vx1 + p);
+      const __m512d by = _mm512_load_pd(vy1 + p);
+      const __m512d bz = _mm512_load_pd(vz1 + p);
+      b00 = _mm512_add_pd(b00, _mm512_mul_pd(x, bx));
+      b01 = _mm512_add_pd(b01, _mm512_mul_pd(x, by));
+      b02 = _mm512_add_pd(b02, _mm512_mul_pd(x, bz));
+      b10 = _mm512_add_pd(b10, _mm512_mul_pd(y, bx));
+      b11 = _mm512_add_pd(b11, _mm512_mul_pd(y, by));
+      b12 = _mm512_add_pd(b12, _mm512_mul_pd(y, bz));
+      b20 = _mm512_add_pd(b20, _mm512_mul_pd(z, bx));
+      b21 = _mm512_add_pd(b21, _mm512_mul_pd(z, by));
+      b22 = _mm512_add_pd(b22, _mm512_mul_pd(z, bz));
+    }
+  }
+  double m00 = hsum512Pd(a00), m01 = hsum512Pd(a01), m02 = hsum512Pd(a02);
+  double m10 = hsum512Pd(a10), m11 = hsum512Pd(a11), m12 = hsum512Pd(a12);
+  double m20 = hsum512Pd(a20), m21 = hsum512Pd(a21), m22 = hsum512Pd(a22);
+  double n00 = hsum512Pd(b00), n01 = hsum512Pd(b01), n02 = hsum512Pd(b02);
+  double n10 = hsum512Pd(b10), n11 = hsum512Pd(b11), n12 = hsum512Pd(b12);
+  double n20 = hsum512Pd(b20), n21 = hsum512Pd(b21), n22 = hsum512Pd(b22);
+  for (; p < na; ++p) {
+    const double x = ux[p], y = uy[p], z = uz[p];
+    const double bx0 = vx0[p], by0 = vy0[p], bz0 = vz0[p];
+    m00 += x * bx0; m01 += x * by0; m02 += x * bz0;
+    m10 += y * bx0; m11 += y * by0; m12 += y * bz0;
+    m20 += z * bx0; m21 += z * by0; m22 += z * bz0;
+    const double bx1 = vx1[p], by1 = vy1[p], bz1 = vz1[p];
+    n00 += x * bx1; n01 += x * by1; n02 += x * bz1;
+    n10 += y * bx1; n11 += y * by1; n12 += y * bz1;
+    n20 += z * bx1; n21 += z * by1; n22 += z * bz1;
+  }
+  M0[0] = m00; M0[1] = m01; M0[2] = m02;
+  M0[3] = m10; M0[4] = m11; M0[5] = m12;
+  M0[6] = m20; M0[7] = m21; M0[8] = m22;
+  M1[0] = n00; M1[1] = n01; M1[2] = n02;
+  M1[3] = n10; M1[4] = n11; M1[5] = n12;
+  M1[6] = n20; M1[7] = n21; M1[8] = n22;
+}
+
+__attribute__((target("avx512f")))
+inline void accumDiag3Avx512F(const double* ux, const double* uy, const double* uz,
+                              const double* vx, const double* vy, const double* vz,
+                              size_t na, double& d0, double& d1, double& d2) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd(), a2 = _mm512_setzero_pd();
+  size_t p = 0;
+  for (; p + 8 <= na; p += 8) {
+    a0 = _mm512_add_pd(a0, _mm512_mul_pd(_mm512_load_pd(ux + p), _mm512_load_pd(vx + p)));
+    a1 = _mm512_add_pd(a1, _mm512_mul_pd(_mm512_load_pd(uy + p), _mm512_load_pd(vy + p)));
+    a2 = _mm512_add_pd(a2, _mm512_mul_pd(_mm512_load_pd(uz + p), _mm512_load_pd(vz + p)));
+  }
+  double s0 = hsum512Pd(a0), s1 = hsum512Pd(a1), s2 = hsum512Pd(a2);
+  for (; p < na; ++p) {
+    s0 += ux[p] * vx[p];
+    s1 += uy[p] * vy[p];
+    s2 += uz[p] * vz[p];
+  }
+  d0 = s0; d1 = s1; d2 = s2;
+}
+#endif  // RFD4P_SYMMETRY_X86_AVX512F
+
+inline void accumVMomentsScalar(const double* vx, const double* vy, const double* vz,
+                                size_t na, double& mu0, double& mu1, double& mu2, double& qsc) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0, q = 0.0;
+  for (size_t p = 0; p < na; ++p) {
+    const double x = vx[p], y = vy[p], z = vz[p];
+    s0 += x; s1 += y; s2 += z;
+    q += (x * x + y * y) + z * z;
+  }
+  mu0 = s0; mu1 = s1; mu2 = s2; qsc = q;
+}
+
+inline void accumCross3x3Scalar(const double* ux, const double* uy, const double* uz,
+                                const double* vx, const double* vy, const double* vz,
+                                size_t na, double M[9]) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  double m00 = 0, m01 = 0, m02 = 0, m10 = 0, m11 = 0, m12 = 0, m20 = 0, m21 = 0, m22 = 0;
+  for (size_t p = 0; p < na; ++p) {
+    const double x = ux[p], y = uy[p], z = uz[p];
+    const double bx = vx[p], by = vy[p], bz = vz[p];
+    m00 += x * bx; m01 += x * by; m02 += x * bz;
+    m10 += y * bx; m11 += y * by; m12 += y * bz;
+    m20 += z * bx; m21 += z * by; m22 += z * bz;
+  }
+  M[0] = m00; M[1] = m01; M[2] = m02;
+  M[3] = m10; M[4] = m11; M[5] = m12;
+  M[6] = m20; M[7] = m21; M[8] = m22;
+}
+
+inline void accumDiag3Scalar(const double* ux, const double* uy, const double* uz,
+                             const double* vx, const double* vy, const double* vz,
+                             size_t na, double& d0, double& d1, double& d2) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+  for (size_t p = 0; p < na; ++p) {
+    s0 += ux[p] * vx[p];
+    s1 += uy[p] * vy[p];
+    s2 += uz[p] * vz[p];
+  }
+  d0 = s0; d1 = s1; d2 = s2;
+}
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#pragma GCC pop_options
+#endif
+
+inline void accumVMoments(int simdLvl, const double* vx, const double* vy, const double* vz,
+                          size_t na, double& mu0, double& mu1, double& mu2, double& qsc) noexcept {
+#if RFD4P_SYMMETRY_X86_AVX512F
+  if (simdLvl >= 2 && na >= 8) { accumVMomentsAvx512F(vx, vy, vz, na, mu0, mu1, mu2, qsc); return; }
+#endif
+#if RFD4P_SYMMETRY_X86_AVX2
+  if (simdLvl >= 1 && na >= 4) { accumVMomentsAvx2(vx, vy, vz, na, mu0, mu1, mu2, qsc); return; }
+#endif
+  (void)simdLvl;
+  accumVMomentsScalar(vx, vy, vz, na, mu0, mu1, mu2, qsc);
+}
+
+inline void accumCross3x3(int simdLvl, const double* ux, const double* uy, const double* uz,
+                          const double* vx, const double* vy, const double* vz,
+                          size_t na, double M[9]) noexcept {
+#if RFD4P_SYMMETRY_X86_AVX512F
+  if (simdLvl >= 2 && na >= 8) { accumCross3x3Avx512F(ux, uy, uz, vx, vy, vz, na, M); return; }
+#endif
+#if RFD4P_SYMMETRY_X86_AVX2
+  if (simdLvl >= 1 && na >= 4) { accumCross3x3Avx2(ux, uy, uz, vx, vy, vz, na, M); return; }
+#endif
+  (void)simdLvl;
+  accumCross3x3Scalar(ux, uy, uz, vx, vy, vz, na, M);
+}
+
+inline void accumDiag3(int simdLvl, const double* ux, const double* uy, const double* uz,
+                       const double* vx, const double* vy, const double* vz,
+                       size_t na, double& d0, double& d1, double& d2) noexcept {
+#if RFD4P_SYMMETRY_X86_AVX512F
+  if (simdLvl >= 2 && na >= 8) { accumDiag3Avx512F(ux, uy, uz, vx, vy, vz, na, d0, d1, d2); return; }
+#endif
+#if RFD4P_SYMMETRY_X86_AVX2
+  if (simdLvl >= 1 && na >= 4) { accumDiag3Avx2(ux, uy, uz, vx, vy, vz, na, d0, d1, d2); return; }
+#endif
+  (void)simdLvl;
+  accumDiag3Scalar(ux, uy, uz, vx, vy, vz, na, d0, d1, d2);
+}
+
+struct PermuteScratch {
+  std::vector<int> classes;
+  std::vector<uint8_t> valid, fit, scored;
+  AlignedDoubleBuf uSoaBuf, vSoaBuf, uScratchBuf, vScratchBuf;
+
+  void trimIfLarge() {
+    constexpr size_t kMaxKeep = 2u * 1024u * 1024u;
+    if (classes.capacity() > kMaxKeep) { std::vector<int>().swap(classes); }
+    if (valid.capacity() > kMaxKeep) { std::vector<uint8_t>().swap(valid); }
+    if (fit.capacity() > kMaxKeep) { std::vector<uint8_t>().swap(fit); }
+    if (scored.capacity() > kMaxKeep) { std::vector<uint8_t>().swap(scored); }
+    if (uSoaBuf.raw.capacity() > kMaxKeep) { std::vector<double>().swap(uSoaBuf.raw); uSoaBuf.ptr = nullptr; }
+    if (vSoaBuf.raw.capacity() > kMaxKeep) { std::vector<double>().swap(vSoaBuf.raw); vSoaBuf.ptr = nullptr; }
+    if (uScratchBuf.raw.capacity() > kMaxKeep) { std::vector<double>().swap(uScratchBuf.raw); uScratchBuf.ptr = nullptr; }
+    if (vScratchBuf.raw.capacity() > kMaxKeep) { std::vector<double>().swap(vScratchBuf.raw); vScratchBuf.ptr = nullptr; }
+  }
+};
+
+inline void packSlotShiftSoA(const double* coord, const double origin[3],
+                             int contigBase, const int* slotIdx,
+                             const size_t* apPtr, size_t na, bool dense,
+                             double* dstX, double* dstY, double* dstZ) noexcept {
+  const double c0 = origin[0], c1 = origin[1], c2 = origin[2];
+  if (contigBase >= 0) {
+    const double* src = coord + (size_t)contigBase * 3u;
+    if (dense) {
+      for (size_t p = 0; p < na; ++p) {
+        dstX[p] = src[p * 3u + 0u] - c0;
+        dstY[p] = src[p * 3u + 1u] - c1;
+        dstZ[p] = src[p * 3u + 2u] - c2;
+      }
+    } else {
+      for (size_t p = 0; p < na; ++p) {
+        const size_t off = apPtr[p] * 3u;
+        dstX[p] = src[off + 0u] - c0;
+        dstY[p] = src[off + 1u] - c1;
+        dstZ[p] = src[off + 2u] - c2;
+      }
+    }
+  } else if (dense) {
+    for (size_t p = 0; p < na; ++p) {
+      const size_t off = (size_t)slotIdx[p] * 3u;
+      dstX[p] = coord[off + 0u] - c0;
+      dstY[p] = coord[off + 1u] - c1;
+      dstZ[p] = coord[off + 2u] - c2;
+    }
+  } else {
+    for (size_t p = 0; p < na; ++p) {
+      const size_t off = (size_t)slotIdx[apPtr[p]] * 3u;
+      dstX[p] = coord[off + 0u] - c0;
+      dstY[p] = coord[off + 1u] - c1;
+      dstZ[p] = coord[off + 2u] - c2;
+    }
+  }
 }
 
 }  // namespace detail
@@ -1925,55 +2450,115 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
       frame.size() < (size_t)n || score.size() < (size_t)n) {
     throw std::invalid_argument("rfd4p::symmetry::permuteGtSubunits: coordinate or mask buffer smaller than v.n");
   }
-  std::vector<int> classes(n);
-  for (int i = 0; i < n; ++i) classes[i] = (align && frame[i] ? 1 : 0) + 2 * (score[i] ? 1 : 0);
-  const detail::SubunitGroups sg = detail::extractSubunitGroups(v, classes, maxPermutations);
+#ifndef __CUDACC__
+  thread_local detail::PermuteScratch scratch;
+#else
+  detail::PermuteScratch scratch;
+#endif
+  struct ScratchGuard {
+    detail::PermuteScratch& s;
+    ~ScratchGuard() { s.trimIfLarge(); }
+  } scratchGuard{scratch};
+
+  auto& classes = scratch.classes;
+  classes.resize((size_t)n);
+  if (align) {
+    for (int i = 0; i < n; ++i) classes[i] = (frame[i] ? 1 : 0) + (score[i] ? 2 : 0);
+  } else {
+    for (int i = 0; i < n; ++i) classes[i] = score[i] ? 2 : 0;
+  }
+  const detail::SubunitGroups sg = detail::extractSubunitGroupsCore(v, classes, maxPermutations, false);
   if (sg.totalCount == 1) return gt;
 
-  std::vector<uint8_t> valid(n), fit(n), scored(n);
+  auto& valid = scratch.valid;
+  auto& fit = scratch.fit;
+  auto& scored = scratch.scored;
+  valid.resize((size_t)n);
+  fit.resize((size_t)n);
+  scored.resize((size_t)n);
   int nScored = 0, nFit = 0;
   int firstFit = -1, firstScored = -1;
   bool sameFitScored = align;
+  bool allGtValid = true;
+  const double* gtPtr = gt.data();
+  const double* predPtr = pred.data();
+  const uint8_t* framePtr = frame.data();
+  const uint8_t* scorePtr = score.data();
   for (int i = 0; i < n; ++i) {
-    valid[i] = finiteAt(gt, i);
-    const bool observed = valid[i] && finiteAt(pred, i);
-    fit[i] = frame[i] && observed;
-    scored[i] = score[i] && observed;
-    if (fit[i]) { if (firstFit < 0) firstFit = i; ++nFit; }
-    if (scored[i]) { if (firstScored < 0) firstScored = i; ++nScored; }
-    if (fit[i] != scored[i]) sameFitScored = false;
+    const size_t o = (size_t)i * 3u;
+    const uint8_t vOk = (std::isfinite(gtPtr[o]) && std::isfinite(gtPtr[o + 1]) && std::isfinite(gtPtr[o + 2])) ? 1 : 0;
+    valid[i] = vOk;
+    if (!vOk) allGtValid = false;
+    const bool needPred = (vOk != 0) && (framePtr[i] != 0 || scorePtr[i] != 0);
+    const bool observed = needPred &&
+        std::isfinite(predPtr[o]) && std::isfinite(predPtr[o + 1]) && std::isfinite(predPtr[o + 2]);
+    const uint8_t fOk = (framePtr[i] && observed) ? 1 : 0;
+    const uint8_t sOk = (scorePtr[i] && observed) ? 1 : 0;
+    fit[i] = fOk;
+    scored[i] = sOk;
+    if (fOk) { if (firstFit < 0) firstFit = i; ++nFit; }
+    if (sOk) { if (firstScored < 0) firstScored = i; ++nScored; }
+    if (fOk != sOk) sameFitScored = false;
   }
   if (nScored == 0 || (align && nFit == 0)) return gt;
 
-  // Partition atoms into permutable slots vs fixed residual atoms.
-  const size_t nGroups = sg.groups.size();
-  std::vector<uint8_t> inSlot(n, 0);
-  for (size_t g = 0; g < nGroups; ++g) {
-    for (const auto& sl : sg.groups[g]) {
-      for (const int idx : sl) inSlot[idx] = 1;
-    }
-  }
+  const size_t nGroups = sg.allSlotsContig ? sg.contigBase.size() : sg.groups.size();
+  auto groupM = [&](size_t g) -> size_t {
+    return sg.allSlotsContig ? sg.contigBase[g].size() : sg.groups[g].size();
+  };
+  auto groupSlLen = [&](size_t g) -> size_t {
+    return sg.allSlotsContig ? sg.groupSlotLen[g] : sg.groups[g][0].size();
+  };
+
+  // Partition atoms into permutable slots vs fixed residual atoms (O(1) skip when all atoms are in slots).
+  size_t totalGroupAtoms = 0;
+  for (size_t g = 0; g < nGroups; ++g) totalGroupAtoms += groupM(g) * groupSlLen(g);
   std::vector<int> fixedAtoms;
-  fixedAtoms.reserve(n);
-  for (int i = 0; i < n; ++i) if (!inSlot[i]) fixedAtoms.push_back(i);
+  if (totalGroupAtoms < (size_t)n) {
+    std::vector<uint8_t> inSlot((size_t)n, 0);
+    if (sg.allSlotsContig) {
+      for (size_t g = 0; g < nGroups; ++g) {
+        const size_t slLen = sg.groupSlotLen[g];
+        for (const int base : sg.contigBase[g]) {
+          std::memset(inSlot.data() + base, 1, slLen);
+        }
+      }
+    } else {
+      for (size_t g = 0; g < nGroups; ++g) {
+        for (const auto& sl : sg.groups[g]) {
+          for (const int idx : sl) inSlot[idx] = 1;
+        }
+      }
+    }
+    fixedAtoms.reserve((size_t)n - totalGroupAtoms);
+    for (int i = 0; i < n; ++i) if (!inSlot[i]) fixedAtoms.push_back(i);
+  }
 
   // Per-group slot validity compatibility matrix: compat[g][a*m + b] == true iff
   // valid[slot[g][b][k]] == valid[slot[g][a][k]] for all k.
   std::vector<std::vector<uint8_t>> compat(nGroups);
   for (size_t g = 0; g < nGroups; ++g) {
-    const auto& grp = sg.groups[g];
-    const size_t m = grp.size();
+    const size_t m = groupM(g);
     compat[g].assign(m * m, 1);
+    if (allGtValid) continue;
+    const size_t slLen = groupSlLen(g);
     for (size_t a = 0; a < m; ++a) {
-      for (size_t b = 0; b < m; ++b) {
-        if (a == b) continue;
-        const auto& sa = grp[a];
-        const auto& sb = grp[b];
+      for (size_t b = a + 1; b < m; ++b) {
         uint8_t ok = 1;
-        for (size_t k = 0; k < sa.size(); ++k) {
-          if (valid[sb[k]] != valid[sa[k]]) { ok = 0; break; }
+        if (sg.allSlotsContig) {
+          if (slLen > 0 && std::memcmp(valid.data() + sg.contigBase[g][a],
+                                       valid.data() + sg.contigBase[g][b], slLen) != 0) {
+            ok = 0;
+          }
+        } else {
+          const auto& sa = sg.groups[g][a];
+          const auto& sb = sg.groups[g][b];
+          for (size_t k = 0; k < slLen; ++k) {
+            if (valid[sb[k]] != valid[sa[k]]) { ok = 0; break; }
+          }
         }
         compat[g][a * m + b] = ok;
+        compat[g][b * m + a] = ok;
       }
     }
   }
@@ -1982,7 +2567,7 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
   std::vector<std::vector<int>> groupPermsFlat(nGroups);
   std::vector<size_t> groupPermCount(nGroups, 0);
   for (size_t g = 0; g < nGroups; ++g) {
-    const size_t m = sg.groups[g].size();
+    const size_t m = groupM(g);
     std::vector<int> p(m);
     std::iota(p.begin(), p.end(), 0);
     size_t fact = 1;
@@ -2008,12 +2593,14 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
       for (size_t g = 0; g < nGroups; ++g) {
         const size_t pi = ((size_t)ci / strides[g]) % groupPermCount[g];
         cur[g] = (int)pi;
-        const size_t m = sg.groups[g].size();
-        const int* p = groupPermsFlat[g].data() + pi * m;
-        for (size_t a = 0; a < m; ++a) {
-          if (!compat[g][a * m + (size_t)p[a]]) { ok = false; break; }
+        if (!allGtValid) {
+          const size_t m = groupM(g);
+          const int* p = groupPermsFlat[g].data() + pi * m;
+          for (size_t a = 0; a < m; ++a) {
+            if (!compat[g][a * m + (size_t)p[a]]) { ok = false; break; }
+          }
+          if (!ok) break;
         }
-        if (!ok) break;
       }
       if (ok) {
         validCandPerms.insert(validCandPerms.end(), cur.begin(), cur.end());
@@ -2029,53 +2616,42 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
   double mSum[3] = {0, 0, 0};
   double gt0[3] = {0, 0, 0};
   if (align) {
-    const double m0[3] = {pred[firstFit * 3], pred[firstFit * 3 + 1], pred[firstFit * 3 + 2]};
+    const double m0[3] = {predPtr[firstFit * 3], predPtr[firstFit * 3 + 1], predPtr[firstFit * 3 + 2]};
+    const double gAnchor[3] = {gtPtr[firstFit * 3], gtPtr[firstFit * 3 + 1], gtPtr[firstFit * 3 + 2]};
+    double mc0 = 0.0, mc1 = 0.0, mc2 = 0.0;
+    double gc0 = 0.0, gc1 = 0.0, gc2 = 0.0;
     for (int i = firstFit; i < n; ++i) {
       if (!fit[i]) continue;
-      for (int k = 0; k < 3; ++k) mobileCenter[k] += pred[i * 3 + k] - m0[k];
+      const size_t o = (size_t)i * 3u;
+      mc0 += predPtr[o + 0] - m0[0];
+      mc1 += predPtr[o + 1] - m0[1];
+      mc2 += predPtr[o + 2] - m0[2];
+      gc0 += gtPtr[o + 0] - gAnchor[0];
+      gc1 += gtPtr[o + 1] - gAnchor[1];
+      gc2 += gtPtr[o + 2] - gAnchor[2];
     }
-    for (int k = 0; k < 3; ++k) mobileCenter[k] = m0[k] + mobileCenter[k] / (double)nFit;
-    // Mean of gt over fit atoms as shift origin gt0 (keeps all shifted values O(diameter)).
-    const double gAnchor[3] = {gt[firstFit * 3], gt[firstFit * 3 + 1], gt[firstFit * 3 + 2]};
-    for (int i = firstFit; i < n; ++i) {
-      if (!fit[i]) continue;
-      for (int k = 0; k < 3; ++k) gt0[k] += gt[i * 3 + k] - gAnchor[k];
-    }
-    for (int k = 0; k < 3; ++k) gt0[k] = gAnchor[k] + gt0[k] / (double)nFit;
+    const double dnFit = (double)nFit;
+    mobileCenter[0] = m0[0] + mc0 / dnFit;
+    mobileCenter[1] = m0[1] + mc1 / dnFit;
+    mobileCenter[2] = m0[2] + mc2 / dnFit;
+    gt0[0] = gAnchor[0] + gc0 / dnFit;
+    gt0[1] = gAnchor[1] + gc1 / dnFit;
+    gt0[2] = gAnchor[2] + gc2 / dnFit;
   } else {
-    const double pAnchor[3] = {pred[firstScored * 3], pred[firstScored * 3 + 1], pred[firstScored * 3 + 2]};
+    const double pAnchor[3] = {predPtr[firstScored * 3], predPtr[firstScored * 3 + 1], predPtr[firstScored * 3 + 2]};
+    double mc0 = 0.0, mc1 = 0.0, mc2 = 0.0;
     for (int i = firstScored; i < n; ++i) {
       if (!scored[i]) continue;
-      for (int k = 0; k < 3; ++k) mobileCenter[k] += pred[i * 3 + k] - pAnchor[k];
+      const size_t o = (size_t)i * 3u;
+      mc0 += predPtr[o + 0] - pAnchor[0];
+      mc1 += predPtr[o + 1] - pAnchor[1];
+      mc2 += predPtr[o + 2] - pAnchor[2];
     }
-    for (int k = 0; k < 3; ++k) mobileCenter[k] = pAnchor[k] + mobileCenter[k] / (double)nScored;
-    for (int k = 0; k < 3; ++k) gt0[k] = mobileCenter[k];
-  }
-
-  // Pre-shift pred and gt once in O(N).
-  std::vector<double> uCoord((size_t)n * 3, 0.0), vCoord((size_t)n * 3, 0.0);
-  double Usum[3] = {0, 0, 0};
-  double Usq = 0.0, UfitSq = 0.0;
-  for (int i = 0; i < n; ++i) {
-    if (fit[i] || scored[i]) {
-      const double ux = pred[i * 3 + 0] - mobileCenter[0];
-      const double uy = pred[i * 3 + 1] - mobileCenter[1];
-      const double uz = pred[i * 3 + 2] - mobileCenter[2];
-      uCoord[i * 3 + 0] = ux; uCoord[i * 3 + 1] = uy; uCoord[i * 3 + 2] = uz;
-      if (fit[i]) {
-        mSum[0] += ux; mSum[1] += uy; mSum[2] += uz;
-        UfitSq += ux * ux + uy * uy + uz * uz;
-      }
-      if (scored[i]) {
-        Usum[0] += ux; Usum[1] += uy; Usum[2] += uz;
-        Usq += ux * ux + uy * uy + uz * uz;
-      }
-    }
-    if (valid[i]) {
-      vCoord[i * 3 + 0] = gt[i * 3 + 0] - gt0[0];
-      vCoord[i * 3 + 1] = gt[i * 3 + 1] - gt0[1];
-      vCoord[i * 3 + 2] = gt[i * 3 + 2] - gt0[2];
-    }
+    const double dnScored = (double)nScored;
+    mobileCenter[0] = pAnchor[0] + mc0 / dnScored;
+    mobileCenter[1] = pAnchor[1] + mc1 / dnScored;
+    mobileCenter[2] = pAnchor[2] + mc2 / dnScored;
+    gt0[0] = mobileCenter[0]; gt0[1] = mobileCenter[1]; gt0[2] = mobileCenter[2];
   }
 
   struct BlockMoments {
@@ -2087,152 +2663,329 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
     double Csc[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   };
 
-  auto accumPair = [&](BlockMoments& bm, int dstAtom, int srcAtom) {
-    const double vx = vCoord[srcAtom * 3 + 0];
-    const double vy = vCoord[srcAtom * 3 + 1];
-    const double vz = vCoord[srcAtom * 3 + 2];
-    if (align && fit[dstAtom]) {
-      const double ux = uCoord[dstAtom * 3 + 0];
-      const double uy = uCoord[dstAtom * 3 + 1];
-      const double uz = uCoord[dstAtom * 3 + 2];
-      bm.muFit[0] += vx; bm.muFit[1] += vy; bm.muFit[2] += vz;
-      bm.Qfit += vx * vx + vy * vy + vz * vz;
-      bm.MFit[0] += ux * vx; bm.MFit[1] += ux * vy; bm.MFit[2] += ux * vz;
-      bm.MFit[3] += uy * vx; bm.MFit[4] += uy * vy; bm.MFit[5] += uy * vz;
-      bm.MFit[6] += uz * vx; bm.MFit[7] += uz * vy; bm.MFit[8] += uz * vz;
+  double Usum[3] = {0, 0, 0};
+  double Usq = 0.0, UfitSq = 0.0;
+
+  // Fixed residual atoms contribution (computed directly from pred/gt without O(N) uCoord/vCoord).
+  BlockMoments fixedBm;
+  for (const int i : fixedAtoms) {
+    const bool fOk = align && (fit[i] != 0);
+    const bool sOk = (scored[i] != 0);
+    if (!fOk && !sOk) continue;
+    const size_t o = (size_t)i * 3u;
+    const double ux = predPtr[o + 0] - mobileCenter[0];
+    const double uy = predPtr[o + 1] - mobileCenter[1];
+    const double uz = predPtr[o + 2] - mobileCenter[2];
+    const double vx = gtPtr[o + 0] - gt0[0];
+    const double vy = gtPtr[o + 1] - gt0[1];
+    const double vz = gtPtr[o + 2] - gt0[2];
+    if (fOk) {
+      if (sameFitScored) {
+        mSum[0] += ux; mSum[1] += uy; mSum[2] += uz;
+        UfitSq += ux * ux + uy * uy + uz * uz;
+      }
+      fixedBm.muFit[0] += vx; fixedBm.muFit[1] += vy; fixedBm.muFit[2] += vz;
+      fixedBm.Qfit += vx * vx + vy * vy + vz * vz;
+      fixedBm.MFit[0] += ux * vx; fixedBm.MFit[1] += ux * vy; fixedBm.MFit[2] += ux * vz;
+      fixedBm.MFit[3] += uy * vx; fixedBm.MFit[4] += uy * vy; fixedBm.MFit[5] += uy * vz;
+      fixedBm.MFit[6] += uz * vx; fixedBm.MFit[7] += uz * vy; fixedBm.MFit[8] += uz * vz;
     }
-    if (scored[dstAtom]) {
-      bm.Qsc += vx * vx + vy * vy + vz * vz;
+    if (sOk) {
+      fixedBm.Qsc += vx * vx + vy * vy + vz * vz;
       if (!sameFitScored) {
-        const double ux = uCoord[dstAtom * 3 + 0];
-        const double uy = uCoord[dstAtom * 3 + 1];
-        const double uz = uCoord[dstAtom * 3 + 2];
-        bm.Vsum[0] += vx; bm.Vsum[1] += vy; bm.Vsum[2] += vz;
+        fixedBm.Vsum[0] += vx; fixedBm.Vsum[1] += vy; fixedBm.Vsum[2] += vz;
         if (align) {
-          bm.Csc[0] += ux * vx; bm.Csc[1] += ux * vy; bm.Csc[2] += ux * vz;
-          bm.Csc[3] += uy * vx; bm.Csc[4] += uy * vy; bm.Csc[5] += uy * vz;
-          bm.Csc[6] += uz * vx; bm.Csc[7] += uz * vy; bm.Csc[8] += uz * vz;
+          fixedBm.Csc[0] += ux * vx; fixedBm.Csc[1] += ux * vy; fixedBm.Csc[2] += ux * vz;
+          fixedBm.Csc[3] += uy * vx; fixedBm.Csc[4] += uy * vy; fixedBm.Csc[5] += uy * vz;
+          fixedBm.Csc[6] += uz * vx; fixedBm.Csc[7] += uz * vy; fixedBm.Csc[8] += uz * vz;
         } else {
-          bm.Csc[0] += ux * vx;
-          bm.Csc[4] += uy * vy;
-          bm.Csc[8] += uz * vz;
+          fixedBm.Csc[0] += ux * vx;
+          fixedBm.Csc[4] += uy * vy;
+          fixedBm.Csc[8] += uz * vz;
         }
       }
     }
-  };
+  }
+  if (!sameFitScored) {
+    for (int i = 0; i < n; ++i) {
+      if (!fit[i] && !scored[i]) continue;
+      const size_t o = (size_t)i * 3u;
+      const double ux = predPtr[o + 0] - mobileCenter[0];
+      const double uy = predPtr[o + 1] - mobileCenter[1];
+      const double uz = predPtr[o + 2] - mobileCenter[2];
+      const double u2 = ux * ux + uy * uy + uz * uz;
+      if (fit[i]) {
+        mSum[0] += ux; mSum[1] += uy; mSum[2] += uz;
+        UfitSq += u2;
+      }
+      if (scored[i]) {
+        Usum[0] += ux; Usum[1] += uy; Usum[2] += uz;
+        Usq += u2;
+      }
+    }
+  }
 
-  // Fixed residual atoms contribution (computed once).
-  BlockMoments fixedBm;
-  for (const int i : fixedAtoms) accumPair(fixedBm, i, i);
-
-  // Precompute O(K^2) slot-pair block moments once in O(K * N_active).
-  // Pack active coordinates per slot contiguously so the inner cross-covariance loop is branch-free.
+  // Precompute O(K^2) slot-pair block moments using 64B-aligned SoA buffers packed & shifted once
+  // per slot (O(m * na)) and runtime-dispatched AVX-512F / AVX2 / scalar non-FMA kernels.
+  const int simdLvl = detail::symPermuteSimdLevel();
   std::vector<std::vector<BlockMoments>> pairBm(nGroups);
+  auto& uSoaBuf = scratch.uSoaBuf;
+  auto& vSoaBuf = scratch.vSoaBuf;
+  auto& uScratchBuf = scratch.uScratchBuf;
+  auto& vScratchBuf = scratch.vScratchBuf;
   for (size_t g = 0; g < nGroups; ++g) {
-    const auto& grp = sg.groups[g];
-    const size_t m = grp.size();
-    const size_t slLen = grp[0].size();
+    const size_t m = groupM(g);
+    const size_t slLen = groupSlLen(g);
     pairBm[g].resize(m * m);
 
-    if (sameFitScored) {
-      // Common fast path (align == true && fit == scored): only positions where slot `a` is fit matter.
-      auto isContiguous = [](const std::vector<int>& sl) -> bool {
-        if (sl.empty()) return true;
-        const int base = sl[0];
-        if (sl.back() - base + 1 != (int)sl.size()) return false;
-        for (size_t k = 1; k < sl.size(); ++k) if (sl[k] != base + (int)k) return false;
-        return true;
-      };
-      std::vector<uint8_t> slotContig(m, 0);
-      std::vector<std::vector<size_t>> activePos(m);
-      std::vector<std::vector<double>> packV(m);
+    auto isContiguous = [](const std::vector<int>& sl) -> bool {
+      if (sl.empty()) return true;
+      const int base = sl[0];
+      if (sl.back() - base + 1 != (int)sl.size()) return false;
+      for (size_t k = 1; k < sl.size(); ++k) if (sl[k] != base + (int)k) return false;
+      return true;
+    };
+    std::vector<int> slotContigBase(m, -1);
+    if (sg.allSlotsContig) {
+      for (size_t a = 0; a < m; ++a) slotContigBase[a] = sg.contigBase[g][a];
+    } else {
       for (size_t a = 0; a < m; ++a) {
-        slotContig[a] = isContiguous(grp[a]) ? 1 : 0;
-        activePos[a].reserve(slLen);
-        for (size_t k = 0; k < slLen; ++k) if (fit[grp[a][k]]) activePos[a].push_back(k);
-        if (!slotContig[a]) {
-          packV[a].resize(slLen * 3);
-          const auto& sb = grp[a];
-          for (size_t k = 0; k < slLen; ++k) {
-            const int idx = sb[k];
-            packV[a][k * 3 + 0] = vCoord[idx * 3 + 0];
-            packV[a][k * 3 + 1] = vCoord[idx * 3 + 1];
-            packV[a][k * 3 + 2] = vCoord[idx * 3 + 2];
+        if (isContiguous(sg.groups[g][a])) slotContigBase[a] = sg.groups[g][a].empty() ? 0 : sg.groups[g][a][0];
+      }
+    }
+    auto slotIdxPtr = [&](size_t s) -> const int* {
+      return sg.allSlotsContig ? nullptr : sg.groups[g][s].data();
+    };
+
+    // Populate one moment set (fit or scored) across all compatible slot pairs (a, b) in group g.
+    // mode: 0 = sameFitScored (muFit, Qsc=Qfit, MFit + accumulate global mSum/UfitSq),
+    //       1 = fitOnly (muFit, Qfit, MFit),
+    //       2 = scoredFull3x3 (Vsum, Qsc, Csc),
+    //       3 = scoredDiagOnly (Vsum, Qsc, Csc[0,4,8]).
+    auto fillMomentsForMask = [&](const std::vector<uint8_t>& maskVec, int mode) {
+      const bool full3x3 = (mode != 3);
+      const bool accumGlobalU = (mode == 0);
+      const uint8_t* mPtr = maskVec.data();
+
+      auto storeMoments = [&](size_t a, size_t b, double mu0, double mu1, double mu2, double q,
+                              const double M[9]) {
+        BlockMoments& bm = pairBm[g][a * m + b];
+        if (mode == 0) {
+          bm.muFit[0] = mu0; bm.muFit[1] = mu1; bm.muFit[2] = mu2;
+          bm.Qsc = q; bm.Qfit = q;
+          for (int k = 0; k < 9; ++k) bm.MFit[k] = M[k];
+        } else if (mode == 1) {
+          bm.muFit[0] = mu0; bm.muFit[1] = mu1; bm.muFit[2] = mu2;
+          bm.Qfit = q;
+          for (int k = 0; k < 9; ++k) bm.MFit[k] = M[k];
+        } else if (mode == 2) {
+          bm.Vsum[0] = mu0; bm.Vsum[1] = mu1; bm.Vsum[2] = mu2;
+          bm.Qsc = q;
+          for (int k = 0; k < 9; ++k) bm.Csc[k] = M[k];
+        } else {
+          bm.Vsum[0] = mu0; bm.Vsum[1] = mu1; bm.Vsum[2] = mu2;
+          bm.Qsc = q;
+          bm.Csc[0] = M[0]; bm.Csc[4] = M[4]; bm.Csc[8] = M[8];
+        }
+      };
+
+      auto runUniformFastPath = [&](const size_t* apPtr, size_t na, bool dense) {
+        if (na == 0) return;
+        const size_t stride = detail::simdStride64(na);
+        uSoaBuf.resize(m * 3u * stride);
+        vSoaBuf.resize(m * 3u * stride);
+        std::vector<double> bMu0(m, 0.0), bMu1(m, 0.0), bMu2(m, 0.0), bQ(m, 0.0);
+        for (size_t s = 0; s < m; ++s) {
+          double* ux = uSoaBuf.data() + (s * 3u + 0u) * stride;
+          double* uy = uSoaBuf.data() + (s * 3u + 1u) * stride;
+          double* uz = uSoaBuf.data() + (s * 3u + 2u) * stride;
+          detail::packSlotShiftSoA(predPtr, mobileCenter, slotContigBase[s], slotIdxPtr(s),
+                                   apPtr, na, dense, ux, uy, uz);
+          if (accumGlobalU) {
+            double su0 = 0.0, su1 = 0.0, su2 = 0.0, uq = 0.0;
+            detail::accumVMoments(simdLvl, ux, uy, uz, na, su0, su1, su2, uq);
+            mSum[0] += su0; mSum[1] += su1; mSum[2] += su2;
+            UfitSq += uq;
+          }
+          double* vx = vSoaBuf.data() + (s * 3u + 0u) * stride;
+          double* vy = vSoaBuf.data() + (s * 3u + 1u) * stride;
+          double* vz = vSoaBuf.data() + (s * 3u + 2u) * stride;
+          detail::packSlotShiftSoA(gtPtr, gt0, slotContigBase[s], slotIdxPtr(s),
+                                   apPtr, na, dense, vx, vy, vz);
+          detail::accumVMoments(simdLvl, vx, vy, vz, na, bMu0[s], bMu1[s], bMu2[s], bQ[s]);
+        }
+
+        std::vector<size_t> compatB;
+        compatB.reserve(m);
+        for (size_t a = 0; a < m; ++a) {
+          const double* ux = uSoaBuf.data() + (a * 3u + 0u) * stride;
+          const double* uy = uSoaBuf.data() + (a * 3u + 1u) * stride;
+          const double* uz = uSoaBuf.data() + (a * 3u + 2u) * stride;
+          compatB.clear();
+          for (size_t b = 0; b < m; ++b) {
+            if (compat[g][a * m + b]) compatB.push_back(b);
+          }
+          size_t bi = 0;
+#if RFD4P_SYMMETRY_X86_AVX512F
+          if (full3x3 && simdLvl >= 2 && na >= 8) {
+            for (; bi + 1 < compatB.size(); bi += 2) {
+              const size_t b0 = compatB[bi], b1 = compatB[bi + 1];
+              const double* vx0 = vSoaBuf.data() + (b0 * 3u + 0u) * stride;
+              const double* vy0 = vSoaBuf.data() + (b0 * 3u + 1u) * stride;
+              const double* vz0 = vSoaBuf.data() + (b0 * 3u + 2u) * stride;
+              const double* vx1 = vSoaBuf.data() + (b1 * 3u + 0u) * stride;
+              const double* vy1 = vSoaBuf.data() + (b1 * 3u + 1u) * stride;
+              const double* vz1 = vSoaBuf.data() + (b1 * 3u + 2u) * stride;
+              double M0[9], M1[9];
+              detail::accumCross3x3x2Avx512F(ux, uy, uz, vx0, vy0, vz0, vx1, vy1, vz1, na, M0, M1);
+              storeMoments(a, b0, bMu0[b0], bMu1[b0], bMu2[b0], bQ[b0], M0);
+              storeMoments(a, b1, bMu0[b1], bMu1[b1], bMu2[b1], bQ[b1], M1);
+            }
+          }
+#endif
+          for (; bi < compatB.size(); ++bi) {
+            const size_t b = compatB[bi];
+            const double* vx = vSoaBuf.data() + (b * 3u + 0u) * stride;
+            const double* vy = vSoaBuf.data() + (b * 3u + 1u) * stride;
+            const double* vz = vSoaBuf.data() + (b * 3u + 2u) * stride;
+            double M[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+            if (full3x3) {
+              detail::accumCross3x3(simdLvl, ux, uy, uz, vx, vy, vz, na, M);
+            } else {
+              detail::accumDiag3(simdLvl, ux, uy, uz, vx, vy, vz, na, M[0], M[4], M[8]);
+            }
+            storeMoments(a, b, bMu0[b], bMu1[b], bMu2[b], bQ[b], M);
           }
         }
+      };
+
+      // Fast contiguous mask check: zero activePos allocation when dense, and single activePos when uniform.
+      bool allSlotsContigLocal = true;
+      for (size_t a = 0; a < m; ++a) if (slotContigBase[a] < 0) { allSlotsContigLocal = false; break; }
+      if (allSlotsContigLocal && slLen > 0) {
+        bool uniformMask = true;
+        const uint8_t* m0 = mPtr + slotContigBase[0];
+        for (size_t a = 1; a < m; ++a) {
+          if (std::memcmp(mPtr + slotContigBase[a], m0, slLen) != 0) { uniformMask = false; break; }
+        }
+        if (uniformMask) {
+          if (std::memchr(m0, 0, slLen) == nullptr) {
+            runUniformFastPath(nullptr, slLen, true);
+            return;
+          }
+          std::vector<size_t> ap0;
+          ap0.reserve(slLen);
+          for (size_t k = 0; k < slLen; ++k) if (m0[k]) ap0.push_back(k);
+          runUniformFastPath(ap0.data(), ap0.size(), false);
+          return;
+        }
       }
-      std::vector<double> packU, packVb;
+
+      std::vector<std::vector<size_t>> activePos(m);
+      bool uniformActive = true;
+      bool anyDense = false;
+      size_t maxNa = 0;
+      for (size_t a = 0; a < m; ++a) {
+        activePos[a].reserve(slLen);
+        if (slotContigBase[a] >= 0) {
+          const uint8_t* sm = mPtr + slotContigBase[a];
+          for (size_t k = 0; k < slLen; ++k) if (sm[k]) activePos[a].push_back(k);
+        } else {
+          const auto& sa = sg.groups[g][a];
+          for (size_t k = 0; k < slLen; ++k) if (mPtr[sa[k]]) activePos[a].push_back(k);
+        }
+        const size_t na = activePos[a].size();
+        if (na == slLen) anyDense = true;
+        if (na > maxNa) maxNa = na;
+        if (a > 0 && activePos[a] != activePos[0]) uniformActive = false;
+      }
+      if (maxNa == 0) return;
+
+      if (uniformActive) {
+        const auto& ap = activePos[0];
+        runUniformFastPath(ap.data(), ap.size(), ap.size() == slLen);
+        return;
+      }
+
+      // Non-uniform active positions across slots (e.g. asymmetric NaNs in pred):
+      // pre-pack full V slots once if any slot is dense; otherwise gather into 64B-aligned scratch.
+      size_t strideFull = 0;
+      std::vector<double> bFullMu0, bFullMu1, bFullMu2, bFullQ;
+      if (anyDense) {
+        strideFull = detail::simdStride64(slLen);
+        vSoaBuf.resize(m * 3u * strideFull);
+        bFullMu0.assign(m, 0.0); bFullMu1.assign(m, 0.0); bFullMu2.assign(m, 0.0); bFullQ.assign(m, 0.0);
+        for (size_t b = 0; b < m; ++b) {
+          double* vx = vSoaBuf.data() + (b * 3u + 0u) * strideFull;
+          double* vy = vSoaBuf.data() + (b * 3u + 1u) * strideFull;
+          double* vz = vSoaBuf.data() + (b * 3u + 2u) * strideFull;
+          detail::packSlotShiftSoA(gtPtr, gt0, slotContigBase[b], slotIdxPtr(b),
+                                   nullptr, slLen, true, vx, vy, vz);
+          detail::accumVMoments(simdLvl, vx, vy, vz, slLen, bFullMu0[b], bFullMu1[b], bFullMu2[b], bFullQ[b]);
+        }
+      }
+
+      const size_t maxStride = detail::simdStride64(maxNa);
+      uScratchBuf.resize(3u * maxStride);
+      vScratchBuf.resize(3u * maxStride);
       for (size_t a = 0; a < m; ++a) {
         const auto& ap = activePos[a];
         const size_t na = ap.size();
         if (na == 0) continue;
         const bool dense = (na == slLen);
-        const double* uPtr = nullptr;
-        if (dense && slotContig[a]) {
-          uPtr = uCoord.data() + (size_t)grp[a][0] * 3;
-        } else {
-          packU.resize(na * 3);
-          const auto& sa = grp[a];
-          for (size_t p = 0; p < na; ++p) {
-            const int idx = sa[ap[p]];
-            packU[p * 3 + 0] = uCoord[idx * 3 + 0];
-            packU[p * 3 + 1] = uCoord[idx * 3 + 1];
-            packU[p * 3 + 2] = uCoord[idx * 3 + 2];
-          }
-          uPtr = packU.data();
+        const size_t stride = detail::simdStride64(na);
+        double* ux = uScratchBuf.data() + 0u * stride;
+        double* uy = uScratchBuf.data() + 1u * stride;
+        double* uz = uScratchBuf.data() + 2u * stride;
+        detail::packSlotShiftSoA(predPtr, mobileCenter, slotContigBase[a], slotIdxPtr(a),
+                                 ap.data(), na, dense, ux, uy, uz);
+        if (accumGlobalU) {
+          double su0 = 0.0, su1 = 0.0, su2 = 0.0, uq = 0.0;
+          detail::accumVMoments(simdLvl, ux, uy, uz, na, su0, su1, su2, uq);
+          mSum[0] += su0; mSum[1] += su1; mSum[2] += su2;
+          UfitSq += uq;
         }
         for (size_t b = 0; b < m; ++b) {
           if (!compat[g][a * m + b]) continue;
-          const double* vPtr = nullptr;
-          if (dense && slotContig[b]) {
-            vPtr = vCoord.data() + (size_t)grp[b][0] * 3;
-          } else if (dense) {
-            vPtr = packV[b].data();
+          const double *vx = nullptr, *vy = nullptr, *vz = nullptr;
+          double mu0 = 0.0, mu1 = 0.0, mu2 = 0.0, q = 0.0;
+          if (dense) {
+            vx = vSoaBuf.data() + (b * 3u + 0u) * strideFull;
+            vy = vSoaBuf.data() + (b * 3u + 1u) * strideFull;
+            vz = vSoaBuf.data() + (b * 3u + 2u) * strideFull;
+            mu0 = bFullMu0[b]; mu1 = bFullMu1[b]; mu2 = bFullMu2[b]; q = bFullQ[b];
           } else {
-            packVb.resize(na * 3);
-            const auto& sb = grp[b];
-            for (size_t p = 0; p < na; ++p) {
-              const int idx = sb[ap[p]];
-              packVb[p * 3 + 0] = vCoord[idx * 3 + 0];
-              packVb[p * 3 + 1] = vCoord[idx * 3 + 1];
-              packVb[p * 3 + 2] = vCoord[idx * 3 + 2];
-            }
-            vPtr = packVb.data();
+            double* svx = vScratchBuf.data() + 0u * stride;
+            double* svy = vScratchBuf.data() + 1u * stride;
+            double* svz = vScratchBuf.data() + 2u * stride;
+            detail::packSlotShiftSoA(gtPtr, gt0, slotContigBase[b], slotIdxPtr(b),
+                                     ap.data(), na, false, svx, svy, svz);
+            detail::accumVMoments(simdLvl, svx, svy, svz, na, mu0, mu1, mu2, q);
+            vx = svx; vy = svy; vz = svz;
           }
-          double mu0 = 0, mu1 = 0, mu2 = 0, qsc = 0;
-          double m00 = 0, m01 = 0, m02 = 0, m10 = 0, m11 = 0, m12 = 0, m20 = 0, m21 = 0, m22 = 0;
-          for (size_t p = 0; p < na; ++p) {
-            const double ux = uPtr[p * 3 + 0], uy = uPtr[p * 3 + 1], uz = uPtr[p * 3 + 2];
-            const double vx = vPtr[p * 3 + 0], vy = vPtr[p * 3 + 1], vz = vPtr[p * 3 + 2];
-            mu0 += vx; mu1 += vy; mu2 += vz;
-            qsc += vx * vx + vy * vy + vz * vz;
-            m00 += ux * vx; m01 += ux * vy; m02 += ux * vz;
-            m10 += uy * vx; m11 += uy * vy; m12 += uy * vz;
-            m20 += uz * vx; m21 += uz * vy; m22 += uz * vz;
+          double M[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+          if (full3x3) {
+            detail::accumCross3x3(simdLvl, ux, uy, uz, vx, vy, vz, na, M);
+          } else {
+            detail::accumDiag3(simdLvl, ux, uy, uz, vx, vy, vz, na, M[0], M[4], M[8]);
           }
-          BlockMoments& bm = pairBm[g][a * m + b];
-          bm.muFit[0] = mu0; bm.muFit[1] = mu1; bm.muFit[2] = mu2;
-          bm.Qsc = qsc;
-          bm.Qfit = qsc;
-          bm.MFit[0] = m00; bm.MFit[1] = m01; bm.MFit[2] = m02;
-          bm.MFit[3] = m10; bm.MFit[4] = m11; bm.MFit[5] = m12;
-          bm.MFit[6] = m20; bm.MFit[7] = m21; bm.MFit[8] = m22;
+          storeMoments(a, b, mu0, mu1, mu2, q, M);
         }
       }
+    };
+
+    if (sameFitScored) {
+      fillMomentsForMask(fit, 0);
+    } else if (align) {
+      fillMomentsForMask(fit, 1);
+      fillMomentsForMask(scored, 2);
     } else {
-      for (size_t a = 0; a < m; ++a) {
-        const auto& sa = grp[a];
-        std::vector<size_t> activePos;
-        activePos.reserve(slLen);
-        for (size_t k = 0; k < slLen; ++k) if (fit[sa[k]] || scored[sa[k]]) activePos.push_back(k);
-        for (size_t b = 0; b < m; ++b) {
-          if (!compat[g][a * m + b]) continue;
-          const auto& sb = grp[b];
-          BlockMoments& bm = pairBm[g][a * m + b];
-          for (const size_t k : activePos) accumPair(bm, sa[k], sb[k]);
-        }
-      }
+      fillMomentsForMask(scored, 3);
     }
+  }
+  if (sameFitScored) {
+    Usum[0] = mSum[0]; Usum[1] = mSum[1]; Usum[2] = mSum[2];
+    Usq = UfitSq;
   }
 
   // Evaluate every valid compact candidate in O(K) via bilinear tensor contraction.
@@ -2255,7 +3008,7 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
 
     const int* candPermRow = validCandPerms.data() + ci * nGroups;
     for (size_t g = 0; g < nGroups; ++g) {
-      const size_t m = sg.groups[g].size();
+      const size_t m = groupM(g);
       const int* p = groupPermsFlat[g].data() + (size_t)candPermRow[g] * m;
       for (size_t a = 0; a < m; ++a) {
         const BlockMoments& bm = pairBm[g][a * m + (size_t)p[a]];
@@ -2341,20 +3094,29 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
       std::iota(candMap.begin(), candMap.end(), 0);
       const int* candPermRow = validCandPerms.data() + ci * nGroups;
       for (size_t g = 0; g < nGroups; ++g) {
-        const auto& grp = sg.groups[g];
-        const size_t m = grp.size();
+        const size_t m = groupM(g);
         const int* p = groupPermsFlat[g].data() + (size_t)candPermRow[g] * m;
-        for (size_t a = 0; a < m; ++a) {
-          const auto& sa = grp[a];
-          const auto& sb = grp[p[a]];
-          for (size_t k = 0; k < sa.size(); ++k) candMap[sa[k]] = sb[k];
+        if (sg.allSlotsContig) {
+          const size_t slLen = sg.groupSlotLen[g];
+          for (size_t a = 0; a < m; ++a) {
+            const int dBase = sg.contigBase[g][a];
+            const int sBase = sg.contigBase[g][(size_t)p[a]];
+            for (size_t k = 0; k < slLen; ++k) candMap[dBase + (int)k] = sBase + (int)k;
+          }
+        } else {
+          const auto& grp = sg.groups[g];
+          for (size_t a = 0; a < m; ++a) {
+            const auto& sa = grp[a];
+            const auto& sb = grp[p[a]];
+            for (size_t k = 0; k < sa.size(); ++k) candMap[sa[k]] = sb[k];
+          }
         }
       }
       for (int i = 0; i < n; ++i) {
         const int s = candMap[i];
-        target[i * 3 + 0] = gt[s * 3 + 0];
-        target[i * 3 + 1] = gt[s * 3 + 1];
-        target[i * 3 + 2] = gt[s * 3 + 2];
+        target[i * 3 + 0] = gtPtr[s * 3 + 0];
+        target[i * 3 + 1] = gtPtr[s * 3 + 1];
+        target[i * 3 + 2] = gtPtr[s * 3 + 2];
       }
       double err = 0;
       if (align) {
@@ -2362,9 +3124,9 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
         const double* R = f.R;
         for (int i = 0; i < n; ++i) {
           if (!scored[i]) continue;
-          const double x = pred[i * 3 + 0] - f.mobileCenter[0];
-          const double y = pred[i * 3 + 1] - f.mobileCenter[1];
-          const double z = pred[i * 3 + 2] - f.mobileCenter[2];
+          const double x = predPtr[i * 3 + 0] - f.mobileCenter[0];
+          const double y = predPtr[i * 3 + 1] - f.mobileCenter[1];
+          const double z = predPtr[i * 3 + 2] - f.mobileCenter[2];
           const double d0 = (x * R[0] + y * R[1] + z * R[2] + f.fixedCenter[0]) - target[i * 3 + 0];
           const double d1 = (x * R[3] + y * R[4] + z * R[5] + f.fixedCenter[1]) - target[i * 3 + 1];
           const double d2 = (x * R[6] + y * R[7] + z * R[8] + f.fixedCenter[2]) - target[i * 3 + 2];
@@ -2373,9 +3135,9 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
       } else {
         for (int i = 0; i < n; ++i) {
           if (!scored[i]) continue;
-          const double d0 = pred[i * 3 + 0] - target[i * 3 + 0];
-          const double d1 = pred[i * 3 + 1] - target[i * 3 + 1];
-          const double d2 = pred[i * 3 + 2] - target[i * 3 + 2];
+          const double d0 = predPtr[i * 3 + 0] - target[i * 3 + 0];
+          const double d1 = predPtr[i * 3 + 1] - target[i * 3 + 1];
+          const double d2 = predPtr[i * 3 + 2] - target[i * 3 + 2];
           err += d0 * d0 + d1 * d1 + d2 * d2;
         }
       }
@@ -2388,18 +3150,28 @@ inline std::vector<double> permuteGtSubunits(const std::vector<double>& pred, co
   if (winner != 0) {
     const int* winnerPermRow = validCandPerms.data() + winner * nGroups;
     for (size_t g = 0; g < nGroups; ++g) {
-      const auto& grp = sg.groups[g];
-      const size_t m = grp.size();
+      const size_t m = groupM(g);
       const int* p = groupPermsFlat[g].data() + (size_t)winnerPermRow[g] * m;
-      for (size_t a = 0; a < m; ++a) {
-        if ((size_t)p[a] == a) continue;
-        const auto& sa = grp[a];
-        const auto& sb = grp[p[a]];
-        for (size_t k = 0; k < sa.size(); ++k) {
-          const int d = sa[k], s = sb[k];
-          out[d * 3 + 0] = gt[s * 3 + 0];
-          out[d * 3 + 1] = gt[s * 3 + 1];
-          out[d * 3 + 2] = gt[s * 3 + 2];
+      if (sg.allSlotsContig) {
+        const size_t slLen = sg.groupSlotLen[g];
+        for (size_t a = 0; a < m; ++a) {
+          if ((size_t)p[a] == a) continue;
+          const size_t dBase = (size_t)sg.contigBase[g][a] * 3u;
+          const size_t sBase = (size_t)sg.contigBase[g][(size_t)p[a]] * 3u;
+          std::memcpy(out.data() + dBase, gtPtr + sBase, slLen * 3u * sizeof(double));
+        }
+      } else {
+        const auto& grp = sg.groups[g];
+        for (size_t a = 0; a < m; ++a) {
+          if ((size_t)p[a] == a) continue;
+          const auto& sa = grp[a];
+          const auto& sb = grp[p[a]];
+          for (size_t k = 0; k < sa.size(); ++k) {
+            const int d = sa[k], s = sb[k];
+            out[d * 3 + 0] = gtPtr[s * 3 + 0];
+            out[d * 3 + 1] = gtPtr[s * 3 + 1];
+            out[d * 3 + 2] = gtPtr[s * 3 + 2];
+          }
         }
       }
     }
