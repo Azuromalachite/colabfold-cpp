@@ -298,7 +298,21 @@ inline void writeAtomName(std::vector<int>& target, int flat, const std::string&
 
 inline void atomGathers(Batch& b, const std::vector<int>& realAtoms, const std::vector<int>& pseudoBetaSlot,
                         bool paddedKeys, bool qblockKeys) {
-  int tokens = b.tokens, dense = b.dense, atomCount = (int)realAtoms.size();
+  int tokens = b.tokens, dense = b.dense;
+  if (tokens < 0 || dense < 0 || (dense == 0 && (!realAtoms.empty() || tokens > 0)))
+    throw std::runtime_error("atomGathers: invalid tokens or dense width");
+  if (tokens > 0 && (size_t)tokens > (size_t)INT_MAX / (size_t)dense)
+    throw std::runtime_error("atomGathers: tokens * dense overflows int");
+  if (realAtoms.size() > (size_t)(INT_MAX - QUERIES))
+    throw std::runtime_error("atomGathers: too many real atoms");
+  if (pseudoBetaSlot.size() < (size_t)tokens)
+    throw std::runtime_error("atomGathers: pseudoBetaSlot shorter than tokens");
+  int atomCount = (int)realAtoms.size();
+  const int totalSlots = tokens * dense;
+  for (int q = 0; q < atomCount; ++q) {
+    if (realAtoms[q] < 0 || realAtoms[q] >= totalSlots)
+      throw std::runtime_error("atomGathers: realAtoms index out of bounds");
+  }
   int subsets = std::max(1, (atomCount + QUERIES - 1) / QUERIES);
   b.tokenAtomsToQueries = gather(subsets * QUERIES);
   for (int q = 0; q < atomCount; ++q) { b.tokenAtomsToQueries.indices[q] = realAtoms[q]; b.tokenAtomsToQueries.mask[q] = 1; }
@@ -343,6 +357,12 @@ inline void atomGathers(Batch& b, const std::vector<int>& realAtoms, const std::
 // protenix's and OpenDDE's leaving groups at the declared bonds (shared/af3/featurise/declared-leaving.js): the atoms
 // (indices into the component) of the first `count` leaving groups at `centre`, within [from, from + length)
 inline std::vector<int> leavingGroups(const Component& c, int from, int length, const std::string& centre, int count) {
+  if (from < 0 || length < 0 || (size_t)from > c.atoms.size() || (size_t)length > c.atoms.size() - (size_t)from)
+    throw std::runtime_error("leavingGroups: atom range out of bounds");
+  for (const auto& b : c.bonds) {
+    if (b.from < 0 || (size_t)b.from >= c.atoms.size() || b.to < 0 || (size_t)b.to >= c.atoms.size())
+      throw std::runtime_error("leavingGroups: bond endpoint out of bounds");
+  }
   int at = -1;
   for (int k = from; k < from + length; ++k) if (c.atoms[k].name == centre) { at = k; break; }
   if (at < 0) return {};
@@ -531,6 +551,12 @@ inline std::vector<Component> declaredBondLeaving(const std::vector<std::string>
 // components alike, checked against stock RF3. Per atom of
 // `atoms` (by name), [from, from + count) (featurise.js twin).
 inline std::vector<char> componentStereoCentres(const CompGraph& graph, const std::vector<CompAtom>& atoms, int from, int count) {
+  if (graph.elements.size() < graph.names.size())
+    throw std::runtime_error("componentStereoCentres: elements shorter than graph names");
+  if (graph.hasConformer && graph.conformer.size() < graph.names.size())
+    throw std::runtime_error("componentStereoCentres: conformer shorter than graph names");
+  if (from < 0 || count < 0 || (size_t)from > atoms.size() || (size_t)count > atoms.size() - (size_t)from)
+    throw std::runtime_error("componentStereoCentres: atom range out of bounds");
   std::vector<char> out(atoms.size(), 0);
   auto isH = [](const std::string& e) { const std::string u = upper(e); return u == "H" || u == "D"; };
   bool heavyOnly = true;   // (as _cif_centres asks it)
@@ -671,7 +697,13 @@ inline bool protenixGeometryMetal(int z) {
 inline std::vector<std::array<int, 4>> chiralKeysOf(const std::vector<CompAtom>& atoms, const std::vector<CompBond>& bonds,
                                                   int from = 0, int count = -1, const std::vector<char>* stereo = nullptr,
                                                   bool protenix = false) {
-  if (count < 0) count = (int)atoms.size();
+  if (from < 0 || (size_t)from > atoms.size())
+    throw std::runtime_error("chiralKeysOf: start offset out of bounds");
+  if (count < 0) count = (int)(atoms.size() - (size_t)from);
+  if ((size_t)count > atoms.size() - (size_t)from)
+    throw std::runtime_error("chiralKeysOf: range exceeds atom count");
+  if (stereo && stereo->size() < (size_t)from + (size_t)count)
+    throw std::runtime_error("chiralKeysOf: stereo mask shorter than atom range");
   if (protenix) for (int c = from; c < from + count; ++c)
     if (protenixGeometryMetal(atoms[c].element)) return {};
   std::map<int, std::vector<int>> nb;
