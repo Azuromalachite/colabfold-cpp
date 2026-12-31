@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -891,21 +892,31 @@ inline ComponentBounds componentBounds(const tier2::Comp& c, bool planarRings = 
       if (at != j) ringAtoms.push_back(at);
       if ((int)ringAtoms.size() > n) return false;                // (a malformed graph)
     }
-    if (ringAtoms.size() < 5) return true;                        // (three or four atoms are always flat)
+    if (ringAtoms.size() < 5) {
+      for (int at : ringAtoms) {
+        const V3& p = c.xyz[(size_t)at];
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) return false;
+      }
+      return true;                                                // (three or four finite atoms are always flat)
+    }
     // Flat: every ring atom close to the plane of the first three.
     const V3 nrm = cross(sub(c.xyz[ringAtoms[1]], c.xyz[ringAtoms[0]]), sub(c.xyz[ringAtoms[2]], c.xyz[ringAtoms[0]]));
     const double len = std::sqrt(dot(nrm, nrm));
-    if (!(len > 0)) return false;
+    if (!(len > 0.0) || !std::isfinite(len)) return false;
     for (int at : ringAtoms) {
       const V3 r = sub(c.xyz[at], c.xyz[ringAtoms[0]]);
-      if (std::fabs(dot(r, nrm) / len) > PLANAR_RING_FLAT) return false;
+      if (!(std::fabs(dot(r, nrm) / len) <= PLANAR_RING_FLAT)) return false;
     }
     return true;
   };
 
   auto angleAt = [&](int i, int j, int k) {
     V3 u = sub(c.xyz[i], c.xyz[j]), v = sub(c.xyz[k], c.xyz[j]);
-    return jsmath::acos(std::max(-1.0, std::min(1.0, dot(u, v) / std::sqrt(dot(u, u) * dot(v, v)))));
+    const double denom = std::sqrt(dot(u, u) * dot(v, v));
+    if (!(denom > 0.0) || !std::isfinite(denom)) return std::numeric_limits<double>::quiet_NaN();
+    const double cosv = dot(u, v) / denom;
+    if (!std::isfinite(cosv)) return std::numeric_limits<double>::quiet_NaN();
+    return jsmath::acos(std::max(-1.0, std::min(1.0, cosv)));
   };
   bool allFinite = true;
   for (int i = 0; i < n; ++i)
