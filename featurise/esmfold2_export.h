@@ -43,7 +43,8 @@ struct Esmfold2Export { Entries entries; std::string pdb, components; std::vecto
 // or O3'-P links between adjacent standard residues are implicit; public JSON bonds are
 // added covalent restraints. JSON endpoints always use sequence positions.
 inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, const Json& raw) {
-  const Json& job = raw.isArray() ? raw.a.at(0) : raw;
+  if (raw.isArray() && raw.a.empty()) throw std::runtime_error("ESMFold2 job JSON array is empty");
+  const Json& job = raw.isArray() ? raw.a[0] : raw;
   const Json* topology = job.get("_bondsAreTopology");
   if (topology && topology->kind != Json::Bool) throw std::runtime_error("_bondsAreTopology must be boolean");
   const bool isTopology = topology && topology->b;
@@ -70,8 +71,8 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
       modSet.insert(((uint64_t)(uint32_t)m.chain << 32) | (uint32_t)m.position);
   }
   auto letter = [&](const BondEnd& e) {
-    return e.asym >= 0 && e.asym < (int)request.chains.size() && e.residue >= 1 &&
-           e.residue <= (int)request.chains[e.asym].size() ? request.chains[e.asym][e.residue - 1] : '\0';
+    return e.asym >= 0 && (size_t)e.asym < request.chains.size() && e.residue >= 1 &&
+           (size_t)e.residue <= request.chains[(size_t)e.asym].size() ? request.chains[(size_t)e.asym][(size_t)(e.residue - 1)] : '\0';
   };
   auto modified = [&](const BondEnd& e) {
     return !modSet.empty() && modSet.count(((uint64_t)(uint32_t)e.asym << 32) | (uint32_t)e.residue) != 0;
@@ -86,9 +87,13 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
       for (auto& c : order) c = (char)std::tolower((unsigned char)c);
       const bool single = order == "sing" && kind == "covale";
       const auto &a = bond.from, &b = bond.to;
-      if (isTopology && single && a.asym == b.asym && letter(a) && letter(b) && a.hasAtom && b.hasAtom &&
-          implicitBackboneLink(request.chainKinds[a.asym], letter(a), letter(b), modified(a), modified(b),
-                               a.residue, a.atom, b.residue, b.atom)) continue;
+      if (isTopology && single && a.asym == b.asym && letter(a) && letter(b) && a.hasAtom && b.hasAtom) {
+        if (a.asym < 0 || (size_t)a.asym >= request.chainKinds.size())
+          throw std::runtime_error("Topology bond chain index " + std::to_string(a.asym) +
+                                   " exceeds request.chainKinds");
+        if (implicitBackboneLink(request.chainKinds[(size_t)a.asym], letter(a), letter(b), modified(a), modified(b),
+                                 a.residue, a.atom, b.residue, b.atom)) continue;
+      }
     }
     retained.push_back(bond);
   }
