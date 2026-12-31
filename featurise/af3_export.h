@@ -47,6 +47,7 @@
 #include "boltz_affinity.h"
 #include "chai_msa.h"
 #include "boltz_pool.h"
+#include "boltz_method.h"
 #include "rf3_pool.h"
 #include "protenix_pool.h"
 #include "smiles_standardise.h"
@@ -2716,6 +2717,7 @@ LF_PART_FN(1) Af3Export exportAf3(const Args& args)
   std::string familyName = args.option("family");
   if (familyName.empty()) throw std::runtime_error("--family=<model> names the dialect (a native export reads no manifest)");
   const FamilyFlags& D = familyFor(familyName);
+  const std::optional<int> methodId = boltzMethodOption(args.list, D.name);
 #if LF_PHYS_GUIDE
   // Only boltz2 and protenix2 ship inference-time guidance. Anywhere else the flag would be taken
   // and do nothing at all - no tables, no banner - so it is refused here, as other flags a model
@@ -4317,6 +4319,10 @@ LF_PART_FN(1) Af3Export exportAf3(const Args& args)
   addBatchConsume(E, batch, !D.chaiTokenEmbedding, D.structuralTokens, nullptr, prepackedMsaPtr,
                   prepackedChaiSource.empty() ? nullptr : &prepackedChaiSource,
                   prepackedChaiPaired.empty() ? nullptr : &prepackedChaiPaired);
+  if (methodId && !affinity) {
+    E.m("batch.method", *methodId);
+    out.said.push_back("Boltz-2 method conditioning: " + args.option("method") + " (id " + std::to_string(*methodId) + ")");
+  }
   if (affinity) {   // the affinity head's own inputs (boltz_affinity.h), and the pass's method: "other"
     std::vector<int> binder(batch.tokens, 0);
     for (int t = 0; t < batch.tokens; ++t) binder[t] = batch.outputAsymId[t] == affinityAsym ? 1 : 0;
