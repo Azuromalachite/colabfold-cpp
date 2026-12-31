@@ -6,6 +6,8 @@
 // Held to RDKit by LocalFold's tools/check-canon-rank.mjs, and to the JavaScript by its --native=<chem-probe> arm.
 // Included by chem.h (its Graph, parseSmiles, smallestRings and writtenNeighbourOrder), before smilesComponent.
 #pragma once
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include "chem.h"
@@ -134,15 +136,15 @@ inline void perceiveAromaticity(RMolecule& m) {
     return false;
   };
   auto incidentMultiple = [&](int i) { return sumOrders(i) != degree(i); };
-  auto countAtomElec = [&](int i) {
+  auto countAtomElec = [&](int i) -> int64_t {
     int z = atoms[i].element;
     int dv = defaultValence(z);
     if (dv <= 1) return -1;
     int deg = degree(i) + atoms[i].hs;
     if (deg > 3) return -1;
-    int nlp = outerElectrons(z) - dv;
-    nlp = std::max(nlp - atoms[i].charge, 0);
-    int res = (dv - deg) + nlp;
+    int64_t nlp = (int64_t)outerElectrons(z) - dv;
+    nlp = std::max<int64_t>(nlp - (int64_t)atoms[i].charge, 0);
+    int64_t res = ((int64_t)dv - deg) + nlp;
     if (res > 1) {
       double unsaturations = explicitValence(i) - degree(i);
       if (unsaturations > 1) res = 1;
@@ -150,7 +152,7 @@ inline void perceiveAromaticity(RMolecule& m) {
     return res;
   };
   auto donorType = [&](int i) {
-    int nelec = countAtomElec(i);
+    int64_t nelec = countAtomElec(i);
     if (nelec < 0) return (int)NONE;
     if (nelec == 0) {
       if (incidentNonCyclicMultiple(i) >= 0) return (int)VACANT;
@@ -174,7 +176,9 @@ inline void perceiveAromaticity(RMolecule& m) {
     if (edon == NONE) return false;
     int dv = defaultValence(z);
     double totalValence = sumOrders(i) + atoms[i].hs;
-    if (dv > 0 && totalValence > defaultValence(z - atoms[i].charge)) return false;
+    const int64_t zEff = (int64_t)z - (int64_t)atoms[i].charge;
+    const int dvEff = (zEff >= INT_MIN && zEff <= INT_MAX) ? defaultValence((int)zEff) : 0;
+    if (dv > 0 && totalValence > dvEff) return false;
     double unsaturations = explicitValence(i) - degree(i);
     if (unsaturations > 1) {
       int multiple = 0;
@@ -620,17 +624,18 @@ inline void iterateCIPRanks(const RMolecule& m, const std::vector<long long>& in
 inline std::vector<int> assignAtomCIPRanks(const RMolecule& m) {
   std::vector<long long> invars;
   for (auto& atom : m.atoms) {
-    long long num = atom.element % 128;
-    int mass = 0;
+    long long num = (long long)atom.element % 128;
+    long long mass = 0;
     if (atom.isotope) {
-      mass = atom.isotope - commonIsotope(atom.element);
+      mass = (long long)atom.isotope - (long long)commonIsotope(atom.element);
       if (mass >= 0) mass += 1;
     }
     mass += 512;
     mass = mass < 0 ? 0 : mass % 1024;
-    int mapnum = atom.map ? atom.map : -1;
-    mapnum = (mapnum + 1) % 1024;
-    invars.push_back(((num * 1024) + mass) * 1024 + mapnum);
+    long long mapnum = atom.map ? (long long)atom.map : -1LL;
+    mapnum = (mapnum + 1LL) % 1024LL;
+    if (mapnum < 0) mapnum += 1024LL;
+    invars.push_back(((num * 1024LL) + mass) * 1024LL + mapnum);
   }
   std::vector<int> ranks(m.atoms.size(), 0);
   iterateCIPRanks(m, invars, ranks, false);
