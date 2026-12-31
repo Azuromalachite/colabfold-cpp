@@ -5,6 +5,7 @@
 #pragma once
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -398,9 +399,10 @@ inline Structure readCif(const std::string& text) {
                     const char q = l[p++];
                     const size_t start = p;
                     while (p < n && !(l[p] == q && (p + 1 == n || l[p + 1] == ' ' || l[p + 1] == '\t'))) ++p;
+                    if (p >= n) fail("mmCIF has an unterminated quoted string");
                     if (rc >= 64) { fastOk = false; break; }
                     rowBuf[rc++] = std::string_view(l + start, p - start);
-                    if (p < n) ++p;
+                    ++p;
                 } else {
                     const size_t start = p;
                     while (p < n && l[p] != ' ' && l[p] != '\t') ++p;
@@ -422,8 +424,9 @@ inline Structure readCif(const std::string& text) {
                 const char q = l[i++];
                 const size_t start = i;
                 while (i < n && !(l[i] == q && (i + 1 == n || l[i + 1] == ' ' || l[i + 1] == '\t'))) ++i;
+                if (i >= n) fail("mmCIF has an unterminated quoted string");
                 feed(std::string_view(l + start, i - start), true);
-                if (i < n) ++i;
+                ++i;
             } else {
                 const size_t start = i;
                 while (i < n && l[i] != ' ' && l[i] != '\t') ++i;
@@ -1900,8 +1903,9 @@ inline double evalNbBandBlocked(
 }  // namespace detail
 
 inline Energies energyHost(const System& S, const double* x, double* f, const std::vector<char>& restrain, const std::vector<double>& x0, double kRestraint) {
-    if (S.n < 0) fail("negative atom count in energyHost");
+    if (S.n < 0 || S.n > INT_MAX / 3) fail("invalid atom count in energyHost");
     const int n = S.n;
+    if (n > 0 && (!x || !f)) fail("null coordinate or force pointer in energyHost");
     for (const Bond& b : S.bonds) {
         if (b.i < 0 || b.i >= n || b.j < 0 || b.j >= n) fail("bond atom index out of range");
     }
@@ -1915,8 +1919,14 @@ inline Energies energyHost(const System& S, const double* x, double* f, const st
     for (const Exception& e : S.exceptions) {
         if (e.i < 0 || e.i >= n || e.j < 0 || e.j >= n) fail("exception atom index out of range");
     }
-    if (n > 1 && (S.q.size() < (size_t)n || S.sig.size() < (size_t)n || S.eps.size() < (size_t)n))
-        fail("nonbonded parameter arrays shorter than atom count");
+    if (n > 1) {
+        if (S.q.size() < (size_t)n || S.sig.size() < (size_t)n || S.eps.size() < (size_t)n)
+            fail("nonbonded parameter arrays shorter than atom count");
+        for (int i = 0; i < n; i++) {
+            if (!std::isfinite(S.eps[i]) || S.eps[i] < 0.0)
+                fail("negative or non-finite nonbonded epsilon in energyHost");
+        }
+    }
     if (restrain.size() < (size_t)n) fail("restrain mask shorter than atom count");
     for (int a = 0; a < n; a++) {
         if (restrain[a]) {
