@@ -428,6 +428,8 @@ inline int rnaInteger(const Json& v, const std::string& what) {
 
 inline RnaTemplateSlot mapRnaTemplate(const RnaTemplateSpec& spec, const std::vector<std::string>& sequences,
                                       const std::vector<std::string>& kinds, const std::vector<std::string>& ids) {
+  if (sequences.size() != kinds.size())
+    throw std::runtime_error("RNA template: sequences and kinds size mismatch");
   const Json& o = spec.options;
   const RnaPositions file = rnaTemplatePositions(spec.text);
   if (file.chainOrder.empty()) throw std::runtime_error("RNA template: no RNA chains with C1' atoms found in template");
@@ -626,17 +628,24 @@ inline std::vector<RnaTemplateSpec> rnaTemplatesFromJob(const Json& job, const s
 
 inline void nucleoTemplates(Entries& E, std::vector<std::string>& said, const Batch& b, const std::vector<RnaTemplateSlot>& slots) {
   if (slots.empty()) return;
+  if (b.tokens < 0)
+    throw std::runtime_error("RNA template: negative batch token count");
+  const size_t T = (size_t)b.tokens;
+  if (b.asymId.size() < T || b.residueIndex.size() < T)
+    throw std::runtime_error("RNA template: batch asymId/residueIndex shorter than token count");
   E.m("batch.rnaTemplates", (double)slots.size());
   for (size_t k = 0; k < slots.size(); ++k) {
     const auto& slot = slots[k];
     for (const auto& w : slot.warnings) said.push_back("warning: RNA template " + std::to_string(k) + ", " + w);
     int covered = 0;
-    std::vector<float> coords((size_t)b.tokens * 3, 0.f), mask(b.tokens, 0.f);
+    std::vector<float> coords(T * 3, 0.f), mask(T, 0.f);
     for (int t = 0; t < b.tokens; ++t) {
-      auto at = slot.coords.find({b.asymId[t] - 1, b.residueIndex[t]});
+      const int64_t chainIdx = (int64_t)b.asymId[(size_t)t] - 1;
+      if (chainIdx < 0 || chainIdx > INT_MAX) continue;
+      auto at = slot.coords.find({(int)chainIdx, b.residueIndex[(size_t)t]});
       if (at == slot.coords.end()) continue;
       for (int d = 0; d < 3; ++d) coords[(size_t)t * 3 + d] = (float)at->second[d];
-      mask[t] = 1.f;
+      mask[(size_t)t] = 1.f;
       ++covered;
     }
     if (!covered) throw std::runtime_error("RNA template has no mapped tokens after featurisation");
