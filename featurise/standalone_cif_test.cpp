@@ -27,7 +27,9 @@ static int batchFold(int argc, char** argv) {
   for (int i = 0; i < 10000; ++i) {
     if (fs::exists(dir / "zzzzzz.job")) return ok ? 0 : 1;
     if (fs::exists(dir / "000000.job")) {
-      ok = read(dir / "000000.job").find("\n--samples=1\n") != std::string::npos;
+      const auto flags = read(dir / "000000.job");
+      ok = flags.find("\n--samples=1\n") != std::string::npos &&
+           flags.find("\n--max-parallel-samples=3\n") != std::string::npos;
       fs::remove(dir / "000000.job");
       write(dir / "000000.done", "0\n");
     }
@@ -37,6 +39,7 @@ static int batchFold(int argc, char** argv) {
 }
 
 int main() {
+  lf::standalone::AF3_SAMPLE_CAP = true;
   using namespace lf::input;
   try {
     // 1. Path and canonical family mapping (including .zst / .xz and double-extension stems).
@@ -282,7 +285,7 @@ int main() {
     expectRefusal("ef2", {"cf-ef2", "--job=" + dummyCif.string(), "--seeds=1,2", "--out=" + (tmp / "out.cif").string()},
                   "--seeds is only supported", "--seeds on ef2");
 
-    write(tmp / "jobs.txt", "fold.cif --sequence=AG --samples=1\r\n");
+    write(tmp / "jobs.txt", "fold.cif --sequence=AG --samples=1 --max-parallel-samples=3\r\n");
     if (runCli("af3", {"cf-af3", "--batch=" + (tmp / "jobs.txt").string(), "--weights=" + tmp.string(),
                        "--ccd=" + (tmp / "empty_ccd.cif").string()}, batchFold) != 0)
       throw std::runtime_error("CRLF batch did not forward --samples=1 intact");

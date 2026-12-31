@@ -213,6 +213,7 @@ TEMPLATES (up to four slots)
 FOLD
   --out=<path>             fold.pdb by default; a .cif name writes mmCIF
 {confidence}  --samples=N              diffusion samples per seed, ranked by AlphaFold 3's ranking score (1)
+{sample-cap}
   --seed=N | --seeds=a,b   the job's modelSeeds, else 42
   --recycles=N             trunk recycles, N+1 passes - N for Chai-1 (3)
   --recycle-tolerance=<A>  stop recycling once the prediction moves less than this
@@ -535,6 +536,12 @@ static std::string manyFoldsHelp(const std::string& port);
 
 static std::string helpFor(const std::string& port, const std::string& cmd) {
   std::string h = port == "af3" ? AF3_HELP : port == "af2" ? AF2_HELP : port == "bioemu2" ? BIOEMU2_HELP : EF2_HELP;
+  if (port == "af3") {
+    const std::string marker = "{sample-cap}\n";
+    h.replace(h.find(marker), marker.size(), AF3_SAMPLE_CAP ?
+      "  --max-parallel-samples=N  optional positive cap on diffusion samples per GPU\n"
+      "                           default: automatic batching; reuses the trunk and prepared denoiser\n" : "");
+  }
   if (port == "af2") h.replace(h.find("{dropout}"), 9, AF2_DROPOUT ?
     "  --use-dropout            monomer inference dropout (off). One --seed=N (uint32) seeds both MSA and dropout\n" : "");
   if (port == "af3" || port == "ef2") h.replace(h.find("{confidence}"), 12, CONFIDENCE_OUTPUT ?
@@ -732,9 +739,13 @@ static void checkConfidence(const std::vector<std::string>& flags, const std::st
 }
 
 static const PortSpec& portSpec(const std::string& port) {
-  auto here = [](std::set<std::string> s) { if (!CONFIDENCE_OUTPUT) s.erase("confidence"); return s; };
+  auto here = [](std::set<std::string> s) {
+    if (!CONFIDENCE_OUTPUT) s.erase("confidence");
+    if (!AF3_SAMPLE_CAP) s.erase("max-parallel-samples");
+    return s;
+  };
   static const PortSpec AF3 = {"af3",
-      here({"seed", "seeds", "samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
+      here({"seed", "seeds", "samples", "max-parallel-samples", "steps", "recycles", "sigma-max", "update", "schedule", "schedule-split", "no-churn",
        "step-scale", "multistep-below", "motif", "motif-until", "defaults", "af3-defaults", "native-sampler", "msa-draw", "recycle-tolerance",
        "save-embeddings", "embeddings-only", "pair-precision", "load-pair-embedding", "load-single-embedding",
        "save-distogram", "save-interchain-embeddings", "save-interchain-distogram", "chai-second-order", "frames",
@@ -1474,6 +1485,8 @@ int main(const char* port, int argc, char** argv, int (*fold)(int, char**)) {
     checkConfidence(run.list, name);
     for (auto& a : run.list) {
       std::string n = flagName(a);
+      if (n == "max-parallel-samples" && (name != "af3" || !AF3_SAMPLE_CAP))
+        throw std::runtime_error("--max-parallel-samples is not supported by this backend");
       if (n == "use-dropout" && (name != "af2" || !AF2_DROPOUT || a != "--use-dropout"))
         throw std::runtime_error(a + ": use --use-dropout with a supporting AF2 monomer backend");
       if (inputFlags().count(n) && !readsInput(name).count(n)) throw std::runtime_error(name + " takes no --" + n);
