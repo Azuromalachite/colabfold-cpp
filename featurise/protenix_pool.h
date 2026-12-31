@@ -1856,6 +1856,7 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
                              const std::function<int*(size_t)>& allocPacked = {},
                              bool dnaUnknownTo31 = false) {
   const int T = b.tokens, C = (int)chains.size();
+  if (T < 0) throw std::runtime_error("applyProtenixMsa: negative batch token count");
   if (C == 0) return false;
   std::vector<detail::PxRawMsa> parsedU(C), parsedP(C);
   struct ParseTask { int c; bool isPaired; };
@@ -1890,6 +1891,11 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
     }
     if (!any) return false;
   }
+  const size_t tSz = (size_t)T;
+  if (b.seqMask.size() < tSz || b.asymId.size() < tSz || b.residueIndex.size() < tSz || b.msa.size() < tSz)
+    throw std::runtime_error("applyProtenixMsa: batch parallel arrays shorter than token count");
+  if (tSz > 0 && (b.profile.size() < tSz * RESTYPES || b.deletionMean.size() < tSz))
+    throw std::runtime_error("applyProtenixMsa: batch profile/deletionMean shorter than token count");
   bool needPairing = false;
   const std::string* firstProt = nullptr;
   for (const auto& c : chains) if (c.kind == "protein") {
@@ -2606,7 +2612,11 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
   // each token's chain and column (the batch's polymer chains in order: asym c + 1)
   std::vector<int> chainOf(T, -1), colOf(T, -1);
   for (int t = 0; t < T; ++t) if (b.seqMask[t] > 0 && b.asymId[t] >= 1 && b.asymId[t] <= C && t < (int)b.residueOfToken.size()
-                                   && b.residueOfToken[t] >= 0) { chainOf[t] = b.asymId[t] - 1; colOf[t] = b.residueIndex[t] - 1; }
+                                   && b.residueOfToken[t] >= 0) {
+    chainOf[t] = b.asymId[t] - 1;
+    const int64_t col = (int64_t)b.residueIndex[t] - 1;
+    colOf[t] = (col >= 0 && col <= INT_MAX) ? (int)col : -1;
+  }
   std::vector<int8_t> query(b.msa.begin(), b.msa.begin() + T);
   const size_t totalCells = (size_t)R * (size_t)T;
   bool allOn = true;
@@ -2688,8 +2698,8 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
   std::vector<std::pair<int, int>> nonProtToks;
   for (int t = 0; t < T; ++t) if (b.seqMask[t] > 0) {
     const int asym = b.asymId[t];
-    const int c = asym - 1;
-    if (c >= 0 && c < C && chains[c].kind == "protein") continue;
+    const int64_t c = (int64_t)asym - 1;
+    if (c >= 0 && c < (int64_t)C && chains[(size_t)c].kind == "protein") continue;
     nonProtToks.emplace_back(asym, t);
   }
   struct NonProtGroup { size_t beg, end; bool anyActive; };
@@ -2902,7 +2912,14 @@ inline bool applyProtenixMsa(Batch& b, const std::vector<PxChain>& chains, bool 
 // MSA alphabet slot 31. Class 30 is the RNA unknown.
 inline void protenixMsaDnaUnknown(Batch& b) {
   const int T = b.tokens, R = b.sequences;
-  if (T <= 0 || R <= 0 || b.msa.empty()) return;
+  if (T < 0 || R < 0)
+    throw std::runtime_error("protenixMsaDnaUnknown: negative batch dimensions");
+  if (T == 0 || R == 0 || b.msa.empty()) return;
+  const size_t tSz = (size_t)T, rSz = (size_t)R;
+  if (b.isDna.size() < tSz || b.residueOfToken.size() < tSz)
+    throw std::runtime_error("protenixMsaDnaUnknown: batch isDna/residueOfToken shorter than token count");
+  if (rSz > b.msa.size() / tSz)
+    throw std::runtime_error("protenixMsaDnaUnknown: batch msa smaller than sequences * tokens");
   struct DnaSpan { int beg, len; };
   std::vector<DnaSpan> spans;
   for (int t = 0; t < T;) {
