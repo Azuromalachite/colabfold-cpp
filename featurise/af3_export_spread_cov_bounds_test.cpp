@@ -22,10 +22,18 @@ void check(bool cond, const char* msg) {
   }
 }
 
-void expectThrow(const char* msg, const std::function<void()>& fn) {
+// Each case names the refusal it is for: a bare throw proved nothing, because with
+// the guard under test removed a negative token count still reached a later guard
+// through (size_t) wraparound and threw there instead.
+void expectThrow(const char* msg, const char* needle, const std::function<void()>& fn) {
   try {
     fn();
-  } catch (const std::runtime_error&) {
+  } catch (const std::runtime_error& e) {
+    const std::string message = e.what();
+    if (message.find(needle) != std::string::npos) return;
+    std::cerr << "FAIL (wrong refusal): " << msg << " :: expected \"" << needle
+              << "\", got \"" << message << "\"\n";
+    ++gFails;
     return;
   }
   std::cerr << "FAIL (expected throw): " << msg << "\n";
@@ -39,7 +47,7 @@ void testSpreadOverCopiesBounds() {
   // Empty held with non-empty proteins
   {
     std::vector<std::string> a3ms = {a3mA};
-    expectThrow("spreadOverCopies rejects empty held", [&] {
+    expectThrow("spreadOverCopies rejects empty held", "held chains must not be empty", [&] {
       lf::spreadOverCopies(a3ms, {}, {"ACDE"}, false);
     });
   }
@@ -47,7 +55,7 @@ void testSpreadOverCopiesBounds() {
   // Wrong a3ms.size() (neither 1 nor held.size())
   {
     std::vector<std::string> a3ms = {a3mA, a3mB};
-    expectThrow("spreadOverCopies rejects a3ms.size() != 1 && != held.size()", [&] {
+    expectThrow("spreadOverCopies rejects a3ms.size() != 1 && != held.size()", "expected 1 merged A3M or one per held chain", [&] {
       lf::spreadOverCopies(a3ms, {"ACDE", "KLMN", "PQRS"}, {"ACDE", "ACDE"}, false);
     });
   }
@@ -55,7 +63,7 @@ void testSpreadOverCopiesBounds() {
   // Protein chain missing from held (previously indexed own[held.size()] OOB)
   {
     std::vector<std::string> a3ms = {a3mA, a3mB};
-    expectThrow("spreadOverCopies rejects protein missing from held", [&] {
+    expectThrow("spreadOverCopies rejects protein missing from held", "protein chain not found in held chains", [&] {
       lf::spreadOverCopies(a3ms, {"ACDE", "KLMN"}, {"ACDE", "ZZZZ"}, false);
     });
     check(a3ms.size() == 2, "spreadOverCopies preserves a3ms on lookup failure");
@@ -71,10 +79,10 @@ void testSpreadOverCopiesBounds() {
 }
 
 void testFillChaiCoverageMaskRawBounds() {
-  expectThrow("fillChaiCoverageMaskRaw rejects negative tokens", [&] {
+  expectThrow("fillChaiCoverageMaskRaw rejects negative tokens", "fillChaiCoverageMaskRaw: negative token count", [&] {
     (void)lf::af3_export_detail::fillChaiCoverageMaskRaw({1.0f, 1.0f}, -1);
   });
-  expectThrow("fillChaiCoverageMaskRaw rejects coverage shorter than tokens", [&] {
+  expectThrow("fillChaiCoverageMaskRaw rejects coverage shorter than tokens", "fillChaiCoverageMaskRaw: coverage shorter than tokens", [&] {
     (void)lf::af3_export_detail::fillChaiCoverageMaskRaw({1.0f}, 3);
   });
 
@@ -99,7 +107,7 @@ void testNumberedResiduesBounds() {
     b.tokens = -1;
     b.asymId = {1};
     b.residueIndex = {1};
-    expectThrow("numberedResidues rejects negative tokens", [&] {
+    expectThrow("numberedResidues rejects negative tokens", "numberedResidues: negative token count", [&] {
       (void)lf::numberedResidues(b, byAsym);
     });
   }
@@ -109,7 +117,7 @@ void testNumberedResiduesBounds() {
     b.tokens = 2;
     b.asymId = {1};
     b.residueIndex = {1, 2};
-    expectThrow("numberedResidues rejects short asymId", [&] {
+    expectThrow("numberedResidues rejects short asymId", "numberedResidues: batch token count exceeds asymId or residueIndex", [&] {
       (void)lf::numberedResidues(b, byAsym);
     });
   }
@@ -119,7 +127,7 @@ void testNumberedResiduesBounds() {
     b.tokens = 2;
     b.asymId = {1, 1};
     b.residueIndex = {1};
-    expectThrow("numberedResidues rejects short residueIndex", [&] {
+    expectThrow("numberedResidues rejects short residueIndex", "numberedResidues: batch token count exceeds asymId or residueIndex", [&] {
       (void)lf::numberedResidues(b, byAsym);
     });
   }
@@ -129,11 +137,11 @@ void testNumberedResiduesBounds() {
     b.tokens = 2;
     b.asymId = {1, 1};
     b.residueIndex = {0, 1};
-    expectThrow("numberedResidues rejects residueIndex < 1 (zero)", [&] {
+    expectThrow("numberedResidues rejects residueIndex < 1 (zero)", "numberedResidues: residueIndex out of range", [&] {
       (void)lf::numberedResidues(b, byAsym);
     });
     b.residueIndex = {INT_MIN, 1};
-    expectThrow("numberedResidues rejects residueIndex == INT_MIN without UB", [&] {
+    expectThrow("numberedResidues rejects residueIndex == INT_MIN without UB", "numberedResidues: residueIndex out of range", [&] {
       (void)lf::numberedResidues(b, byAsym);
     });
   }
@@ -144,7 +152,7 @@ void testNumberedResiduesBounds() {
     b.tokens = 1;
     b.asymId = {5000};
     b.residueIndex = {0};
-    expectThrow("numberedResidues map path rejects residueIndex < 1", [&] {
+    expectThrow("numberedResidues map path rejects residueIndex < 1", "numberedResidues: residueIndex out of range", [&] {
       (void)lf::numberedResidues(b, bigAsym);
     });
   }

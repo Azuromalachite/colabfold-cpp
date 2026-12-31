@@ -396,8 +396,13 @@ inline void fillEmptySparseRaw(size_t pairs, const std::vector<int>& columns,
 }
 
 inline RawWords fillChaiCoverageMaskRaw(const std::vector<float>& coverage, int tokens) {
-  if (tokens < 0 || coverage.size() < (size_t)tokens)
-    throw std::runtime_error("fillChaiCoverageMaskRaw: invalid token count or short coverage");
+  // Named apart on purpose: with the negative-count clause folded into the length
+  // check, a negative count only reached the length check by (size_t) wraparound, so
+  // a test for it could not tell the two refusals apart.
+  if (tokens < 0)
+    throw std::runtime_error("fillChaiCoverageMaskRaw: negative token count");
+  if (coverage.size() < (size_t)tokens)
+    throw std::runtime_error("fillChaiCoverageMaskRaw: coverage shorter than tokens");
   if (tokens > 0 && (size_t)tokens > std::numeric_limits<size_t>::max() / (size_t)tokens)
     throw std::runtime_error("fillChaiCoverageMaskRaw: token count squared overflows size_t");
   const size_t pairs = (size_t)tokens * (size_t)tokens;
@@ -1450,7 +1455,9 @@ inline void validateAlignment(const Alignment& alignment, const std::vector<std:
 
 inline std::vector<int> numberedResidues(const Batch& batch, const ResidueNumbers& byAsym) {
   const auto& aid = batch.outputAsymId.empty() ? batch.asymId : batch.outputAsymId;
-  if (batch.tokens < 0 || (size_t)batch.tokens > aid.size() || (size_t)batch.tokens > batch.residueIndex.size())
+  if (batch.tokens < 0)
+    throw std::runtime_error("numberedResidues: negative token count");
+  if ((size_t)batch.tokens > aid.size() || (size_t)batch.tokens > batch.residueIndex.size())
     throw std::runtime_error("numberedResidues: batch token count exceeds asymId or residueIndex");
   auto numbers = batch.residueIndex;
   if (byAsym.empty()) return numbers;
