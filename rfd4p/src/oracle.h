@@ -20,8 +20,10 @@
 #include "metrics.h"
 #include "../featurise/cif.h"
 #include "../../featurise/json.h"
+#include "../../featurise/simd_detect.h"
 #include <cctype>
 #include <cerrno>
+#include <cfenv>
 #include <charconv>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +39,32 @@
 #include <fstream>
 #include <sstream>
 #include <unistd.h>
+
+#if !LF_SIMD_X86_AVX2_CAPABLE || defined(__CUDACC__)
+#undef LF_ORACLE_X86_AVX2
+#define LF_ORACLE_X86_AVX2 0
+#elif !defined(LF_ORACLE_X86_AVX2)
+#define LF_ORACLE_X86_AVX2 1
+#endif
+
+#if !LF_ORACLE_X86_AVX2 || !LF_SIMD_X86_AVX512_CAPABLE
+#undef LF_ORACLE_X86_AVX512
+#define LF_ORACLE_X86_AVX512 0
+#elif !defined(LF_ORACLE_X86_AVX512)
+#define LF_ORACLE_X86_AVX512 1
+#endif
+
+#if LF_ORACLE_X86_AVX2
+#include <immintrin.h>
+#endif
+
+#if !defined(LF_ORACLE_ZIV_EXPF)
+#if (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))) || defined(__APPLE__)
+#define LF_ORACLE_ZIV_EXPF 1
+#else
+#define LF_ORACLE_ZIV_EXPF 0
+#endif
+#endif
 
 namespace rfd4p {
 namespace oracle {
@@ -1196,10 +1224,514 @@ inline double npRound4(double v) { return std::nearbyint(v * 10000.0) / 10000.0;
 inline double npRound4f(float v) { return (double)(std::nearbyintf(v * 10000.0f) / 10000.0f); }
 
 namespace detail {
-struct TmBins {
-  double tmPerBin[64];
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#pragma GCC push_options
+#pragma GCC optimize ("fp-contract=off")
+#endif
+
+inline bool finiteLogits64Scalar(const float* x) noexcept {
+  uint32_t nonFin = 0;
+  for (int k = 0; k < 64; ++k) { uint32_t u; std::memcpy(&u, x + k, 4); nonFin |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u); }
+  return !nonFin;
+}
+
+inline double tmTermScalar(const float* x, const double* tmPerBin) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  float top = x[0];
+  for (int k = 1; k < 64; ++k) top = std::max(top, x[k]);
+  float e[64];
+  for (int k = 0; k < 64; ++k) e[k] = std::exp(x[k] - top);
+  const float sum = detail::sum64(e);
+  double t[64];
+  for (int k = 0; k < 64; ++k) t[k] = (double)(e[k] / sum) * tmPerBin[k];
+  return detail::sum64(t);
+}
+
+inline bool isRoundNearest() noexcept {
+#if LF_ORACLE_X86_AVX2 && defined(__SSE2__) && !defined(__CUDACC__)
+  return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
+#else
+  return std::fegetround() == FE_TONEAREST;
+#endif
+}
+
+#if LF_ORACLE_X86_AVX2
+alignas(64) inline constexpr double kTmExp2Tab16[16] = {
+  0x1.0000000000000p+0, 0x1.0b5586cf9890fp+0, 0x1.172b83c7d517bp+0, 0x1.2387a6e756238p+0,
+  0x1.306fe0a31b715p+0, 0x1.3dea64c123422p+0, 0x1.4bfdad5362a27p+0, 0x1.5ab07dd485429p+0,
+  0x1.6a09e667f3bcdp+0, 0x1.7a11473eb0187p+0, 0x1.8ace5422aa0dbp+0, 0x1.9c49182a3f090p+0,
+  0x1.ae89f995ad3adp+0, 0x1.c199bdd85529cp+0, 0x1.d5818dcfba487p+0, 0x1.ea4afa2a490dap+0,
+};
+inline constexpr double kTmInvLn2_16 = 0x1.71547652b82fep+4;
+inline constexpr double kTmLn2_16Hi  = 0x1.62e42fee00000p-5;
+inline constexpr double kTmLn2_16Lo  = 0x1.a39ef00000000p-37;
+
+inline int tmSimdLevel() noexcept {
+  static const int lvl = []() noexcept -> int {
+#if LF_ORACLE_X86_AVX512
+    if (lf::detail::hasAvx512F()) return 2;
+#endif
+    if (lf::detail::hasAvx2()) return 1;
+    return 0;
+  }();
+  return lvl;
+}
+
+inline int tmZivSimdLevel() noexcept {
+#if LF_ORACLE_ZIV_EXPF
+  static const int lvl = []() noexcept -> int {
+#if LF_ORACLE_X86_AVX512
+    if (lf::detail::hasAvx512F() && __builtin_cpu_supports("fma") != 0) return 2;
+#endif
+    if (lf::detail::hasAvx2() && __builtin_cpu_supports("fma") != 0) return 1;
+    return 0;
+  }();
+  return lvl;
+#else
+  return 0;
+#endif
+}
+
+// --- Pure AVX2 (no FMA required) helpers ---
+__attribute__((target("avx2"), always_inline))
+inline bool finiteLogits64Avx2Inline(const float* x) noexcept {
+  const __m256i expMask = _mm256_set1_epi32(0x7f800000);
+  __m256i acc = _mm256_setzero_si256();
+  for (int g = 0; g < 8; ++g) {
+    const __m256i v = _mm256_castps_si256(_mm256_loadu_ps(x + g * 8));
+    acc = _mm256_or_si256(acc, _mm256_cmpeq_epi32(_mm256_and_si256(v, expMask), expMask));
+  }
+  return _mm256_testz_si256(acc, acc) != 0;
+}
+
+__attribute__((target("avx2"), always_inline))
+inline float reduce8TreePsAvx2(__m256 vR) noexcept {
+  const __m128 lo = _mm256_castps256_ps128(vR);
+  const __m128 hi = _mm256_extractf128_ps(vR, 1);
+  const __m128 p4 = _mm_add_ps(_mm_shuffle_ps(lo, hi, _MM_SHUFFLE(2, 0, 2, 0)),
+                               _mm_shuffle_ps(lo, hi, _MM_SHUFFLE(3, 1, 3, 1)));
+  const __m128 p2 = _mm_add_ps(_mm_shuffle_ps(p4, p4, _MM_SHUFFLE(2, 0, 2, 0)),
+                               _mm_shuffle_ps(p4, p4, _MM_SHUFFLE(3, 1, 3, 1)));
+  return _mm_cvtss_f32(_mm_add_ss(p2, _mm_shuffle_ps(p2, p2, 1)));
+}
+
+__attribute__((target("avx2"), always_inline))
+inline double reduce8TreePdAvx2(__m256d lo4, __m256d hi4) noexcept {
+  const __m128d lo01 = _mm256_castpd256_pd128(lo4);
+  const __m128d lo23 = _mm256_extractf128_pd(lo4, 1);
+  const __m128d hi45 = _mm256_castpd256_pd128(hi4);
+  const __m128d hi67 = _mm256_extractf128_pd(hi4, 1);
+  const __m128d p01_23 = _mm_add_pd(_mm_unpacklo_pd(lo01, lo23), _mm_unpackhi_pd(lo01, lo23));
+  const __m128d p45_67 = _mm_add_pd(_mm_unpacklo_pd(hi45, hi67), _mm_unpackhi_pd(hi45, hi67));
+  const __m128d s03_47 = _mm_add_pd(_mm_unpacklo_pd(p01_23, p45_67), _mm_unpackhi_pd(p01_23, p45_67));
+  return _mm_cvtsd_f64(_mm_add_sd(s03_47, _mm_unpackhi_pd(s03_47, s03_47)));
+}
+
+__attribute__((target("avx2"), always_inline))
+inline bool finiteAndMax64Avx2(const float* x, float& outTop) noexcept {
+  const __m256i expMask = _mm256_set1_epi32(0x7f800000);
+  __m256 vmax = _mm256_loadu_ps(x);
+  __m256i nf = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(vmax), expMask), expMask);
+  for (int g = 1; g < 8; ++g) {
+    const __m256 v = _mm256_loadu_ps(x + g * 8);
+    nf = _mm256_or_si256(nf, _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), expMask), expMask));
+    vmax = _mm256_max_ps(vmax, v);
+  }
+  if (__builtin_expect(_mm256_testz_si256(nf, nf) == 0, 0)) return false;
+  const __m128 v4 = _mm_max_ps(_mm256_extractf128_ps(vmax, 1), _mm256_castps256_ps128(vmax));
+  const __m128 v2 = _mm_max_ps(_mm_movehl_ps(v4, v4), v4);
+  outTop = _mm_cvtss_f32(_mm_max_ss(_mm_shuffle_ps(v2, v2, 1), v2));
+  return true;
+}
+
+__attribute__((target("avx2"), always_inline))
+inline double finishTermBufAvx2(const float* eb, __m256 vR, const double* tmPerBin) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  const __m256 vSum = _mm256_set1_ps(reduce8TreePsAvx2(vR));
+  __m256d accLo = _mm256_setzero_pd(), accHi = _mm256_setzero_pd();
+  for (int g = 0; g < 8; ++g) {
+    const __m256 pg = _mm256_div_ps(_mm256_load_ps(eb + g * 8), vSum);
+    const __m256d tLo = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(pg)), _mm256_loadu_pd(tmPerBin + g * 8));
+    const __m256d tHi = _mm256_mul_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(pg, 1)), _mm256_loadu_pd(tmPerBin + g * 8 + 4));
+    if (g == 0) { accLo = tLo; accHi = tHi; }
+    else { accLo = _mm256_add_pd(accLo, tLo); accHi = _mm256_add_pd(accHi, tHi); }
+  }
+  return reduce8TreePdAvx2(accLo, accHi);
+}
+
+__attribute__((target("avx2"), always_inline))
+inline double termAvx2NoZivInline(const float* x, const double* tmPerBin) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  float top = 0.0f;
+  if (__builtin_expect(!finiteAndMax64Avx2(x, top), 0)) return tmTermScalar(x, tmPerBin);
+  const __m256 vTop = _mm256_set1_ps(top);
+  alignas(32) float d[64], eb[64];
+  for (int g = 0; g < 8; ++g) _mm256_store_ps(d + g * 8, _mm256_sub_ps(_mm256_loadu_ps(x + g * 8), vTop));
+  for (int k = 0; k < 64; ++k) eb[k] = std::exp(d[k]);
+  __m256 vR = _mm256_load_ps(eb);
+  for (int g = 1; g < 8; ++g) vR = _mm256_add_ps(vR, _mm256_load_ps(eb + g * 8));
+  return finishTermBufAvx2(eb, vR, tmPerBin);
+}
+
+__attribute__((target("avx2")))
+inline bool finiteLogits64Avx2(const float* x) noexcept { return finiteLogits64Avx2Inline(x); }
+
+__attribute__((target("avx2")))
+inline double termAvx2NoZiv(const float* x, const double* tmPerBin) noexcept { return termAvx2NoZivInline(x, tmPerBin); }
+
+__attribute__((target("avx2")))
+inline void collectNonFinite64Avx2(const float* base, size_t count, std::vector<size_t>& special) {
+  for (size_t c = 0; c < count; ++c) {
+    if (!finiteLogits64Avx2Inline(base + c * 64)) special.push_back(c);
+  }
+}
+
+__attribute__((target("avx2")))
+inline void evalTmRowContigAvx2NoZiv(const float* x, size_t count, const double* tmPerBin, double norm, double* out) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  for (size_t c = 0; c < count; ++c) out[c] = termAvx2NoZivInline(x + c * 64, tmPerBin) * norm;
+}
+
+__attribute__((target("avx2")))
+inline void evalTmRowIdxAvx2NoZiv(const float* rowLogits, const int* idx, const int* asym, int ar,
+                                  size_t m, const double* tmPerBin, double normed, double* weighted) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  for (size_t c = 0; c < m; ++c) {
+    const float* x = rowLogits + (size_t)idx[c] * 64;
+    if (asym && ar == asym[c]) {
+      weighted[c] = finiteLogits64Avx2Inline(x) ? 0.0 : (tmTermScalar(x, tmPerBin) * 0.0) * 0.0;
+    } else {
+      weighted[c] = termAvx2NoZivInline(x, tmPerBin) * normed;
+    }
+  }
+}
+
+#if LF_ORACLE_ZIV_EXPF
+// --- AVX2 + FMA + Ziv expf helpers ---
+__attribute__((target("avx2,fma"), always_inline))
+inline __m128 exp4Avx2ZivReg(__m128 xf) noexcept {
+  const __m128 vMinX = _mm_set1_ps(-87.0f);
+  const __m128 vMaxX = _mm_set1_ps(0.0f);
+  const __m128 valid = _mm_and_ps(_mm_cmp_ps(xf, vMinX, _CMP_GE_OQ),
+                                  _mm_cmp_ps(xf, vMaxX, _CMP_LE_OQ));
+  const int inRangeM = _mm_movemask_ps(valid);
+  const __m256d xd = _mm256_cvtps_pd(_mm_and_ps(valid, xf));
+  const __m256d n = _mm256_round_pd(_mm256_mul_pd(xd, _mm256_set1_pd(kTmInvLn2_16)),
+                                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d r = _mm256_fnmadd_pd(n, _mm256_set1_pd(kTmLn2_16Lo),
+                                     _mm256_fnmadd_pd(n, _mm256_set1_pd(kTmLn2_16Hi), xd));
+  __m256d p = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 720.0), r, _mm256_set1_pd(1.0 / 120.0));
+  p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 24.0));
+  p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 6.0));
+  p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(0.5));
+  const __m256d vOne = _mm256_set1_pd(1.0);
+  p = _mm256_fmadd_pd(p, r, vOne);
+  p = _mm256_fmadd_pd(p, r, vOne);
+  const __m128i ni32 = _mm256_cvtpd_epi32(n);
+  const __m128i j32 = _mm_and_si128(ni32, _mm_set1_epi32(15));
+  const __m256i kShift = _mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm_srai_epi32(ni32, 4)), 52);
+  const __m256d tab = _mm256_set_pd(kTmExp2Tab16[_mm_extract_epi32(j32, 3)],
+                                    kTmExp2Tab16[_mm_extract_epi32(j32, 2)],
+                                    kTmExp2Tab16[_mm_extract_epi32(j32, 1)],
+                                    kTmExp2Tab16[_mm_cvtsi128_si32(j32)]);
+  const __m256d tp = _mm256_mul_pd(tab, p);
+  const __m256i yBits = _mm256_add_epi64(_mm256_castpd_si256(tp), kShift);
+  const __m128 yf = _mm256_cvtpd_ps(_mm256_castsi256_pd(yBits));
+  const __m256i dMid = _mm256_and_si256(_mm256_sub_epi64(yBits, _mm256_set1_epi64x(0x0FE00000LL)),
+                                        _mm256_set1_epi64x(0x1FFFFFFFLL));
+  const __m256i safeV = _mm256_cmpgt_epi64(dMid, _mm256_set1_epi64x(0x003FFFFFLL));
+  const int safeM = _mm256_movemask_pd(_mm256_castsi256_pd(safeV));
+  const int okM = inRangeM & safeM;
+  if (__builtin_expect(okM == 0xF, 1)) return yf;
+  alignas(16) float xb[4], yb[4];
+  _mm_store_ps(xb, xf);
+  _mm_store_ps(yb, yf);
+  unsigned bad = (unsigned)(~okM) & 0xFu;
+  while (bad) {
+    const int b = __builtin_ctz(bad);
+    bad &= bad - 1u;
+    yb[b] = std::exp(xb[b]);
+  }
+  return _mm_load_ps(yb);
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+inline __m256 exp8Avx2ZivReg(__m256 xf) noexcept {
+  const __m128 lo = exp4Avx2ZivReg(_mm256_castps256_ps128(xf));
+  const __m128 hi = exp4Avx2ZivReg(_mm256_extractf128_ps(xf, 1));
+  return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+inline double termAvx2ZivInline(const float* x, const double* tmPerBin) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  float top = 0.0f;
+  if (__builtin_expect(!finiteAndMax64Avx2(x, top), 0)) return tmTermScalar(x, tmPerBin);
+  const __m256 vTop = _mm256_set1_ps(top);
+  alignas(32) float eb[64];
+  __m256 vR = _mm256_setzero_ps();
+  for (int g = 0; g < 8; ++g) {
+    const __m256 eg = exp8Avx2ZivReg(_mm256_sub_ps(_mm256_loadu_ps(x + g * 8), vTop));
+    _mm256_store_ps(eb + g * 8, eg);
+    vR = (g == 0) ? eg : _mm256_add_ps(vR, eg);
+  }
+  return finishTermBufAvx2(eb, vR, tmPerBin);
+}
+
+__attribute__((target("avx2,fma")))
+inline double termAvx2Ziv(const float* x, const double* tmPerBin) noexcept { return termAvx2ZivInline(x, tmPerBin); }
+
+__attribute__((target("avx2,fma")))
+inline void evalTmRowContigAvx2Ziv(const float* x, size_t count, const double* tmPerBin, double norm, double* out) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  for (size_t c = 0; c < count; ++c) out[c] = termAvx2ZivInline(x + c * 64, tmPerBin) * norm;
+}
+
+__attribute__((target("avx2,fma")))
+inline void evalTmRowIdxAvx2Ziv(const float* rowLogits, const int* idx, const int* asym, int ar,
+                                size_t m, const double* tmPerBin, double normed, double* weighted) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  for (size_t c = 0; c < m; ++c) {
+    const float* x = rowLogits + (size_t)idx[c] * 64;
+    if (asym && ar == asym[c]) {
+      weighted[c] = finiteLogits64Avx2Inline(x) ? 0.0 : (tmTermScalar(x, tmPerBin) * 0.0) * 0.0;
+    } else {
+      weighted[c] = termAvx2ZivInline(x, tmPerBin) * normed;
+    }
+  }
+}
+#endif  // LF_ORACLE_ZIV_EXPF
+
+#if LF_ORACLE_X86_AVX512
+// --- Pure AVX-512F (no FMA required) helpers ---
+__attribute__((target("avx512f"), always_inline))
+inline bool finiteLogits64Avx512Inline(const float* x) noexcept {
+  const __m512i expMask = _mm512_set1_epi32(0x7f800000);
+  const __mmask16 nf =
+      _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(x + 0)), expMask), expMask) |
+      _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(x + 16)), expMask), expMask) |
+      _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(x + 32)), expMask), expMask) |
+      _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(x + 48)), expMask), expMask);
+  return nf == 0;
+}
+
+__attribute__((target("avx512f"), always_inline))
+inline bool finiteAndMax64Avx512(const float* x, float& outTop) noexcept {
+  const __m512 z0 = _mm512_loadu_ps(x + 0),  z1 = _mm512_loadu_ps(x + 16);
+  const __m512 z2 = _mm512_loadu_ps(x + 32), z3 = _mm512_loadu_ps(x + 48);
+  const __m512i expMask = _mm512_set1_epi32(0x7f800000);
+  const __mmask16 nf =
+      _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(z0), expMask), expMask) |
+      _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(z1), expMask), expMask) |
+      _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(z2), expMask), expMask) |
+      _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(z3), expMask), expMask);
+  if (__builtin_expect(nf != 0, 0)) return false;
+  const __m512 vmax = _mm512_max_ps(_mm512_max_ps(z0, z1), _mm512_max_ps(z2, z3));
+  const __m256 vHi8 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(vmax), 1));
+  const __m256 v8 = _mm256_max_ps(vHi8, _mm512_castps512_ps256(vmax));
+  const __m128 v4 = _mm_max_ps(_mm256_extractf128_ps(v8, 1), _mm256_castps256_ps128(v8));
+  const __m128 v2 = _mm_max_ps(_mm_movehl_ps(v4, v4), v4);
+  outTop = _mm_cvtss_f32(_mm_max_ss(_mm_shuffle_ps(v2, v2, 1), v2));
+  return true;
+}
+
+__attribute__((target("avx512f"), always_inline))
+inline double finishTermBufAvx512(const float* eb, __m256 vR, const double* tmPerBin) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  const __m512 vSum512 = _mm512_set1_ps(reduce8TreePsAvx2(vR));
+  __m512d vT = _mm512_setzero_pd();
+  for (int g = 0; g < 4; ++g) {
+    const __m512 p16 = _mm512_div_ps(_mm512_load_ps(eb + g * 16), vSum512);
+    const __m256 pLo = _mm512_castps512_ps256(p16);
+    const __m256 pHi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(p16), 1));
+    const __m512d tLo = _mm512_mul_pd(_mm512_cvtps_pd(pLo), _mm512_loadu_pd(tmPerBin + g * 16));
+    vT = (g == 0) ? tLo : _mm512_add_pd(vT, tLo);
+    const __m512d tHi = _mm512_mul_pd(_mm512_cvtps_pd(pHi), _mm512_loadu_pd(tmPerBin + g * 16 + 8));
+    vT = _mm512_add_pd(vT, tHi);
+  }
+  return reduce8TreePdAvx2(_mm512_castpd512_pd256(vT), _mm512_extractf64x4_pd(vT, 1));
+}
+
+__attribute__((target("avx512f"), always_inline))
+inline double termAvx512NoZivInline(const float* x, const double* tmPerBin) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  float top = 0.0f;
+  if (__builtin_expect(!finiteAndMax64Avx512(x, top), 0)) return tmTermScalar(x, tmPerBin);
+  const __m512 vTop = _mm512_set1_ps(top);
+  alignas(64) float d[64], eb[64];
+  for (int g = 0; g < 4; ++g) _mm512_store_ps(d + g * 16, _mm512_sub_ps(_mm512_loadu_ps(x + g * 16), vTop));
+  for (int k = 0; k < 64; ++k) eb[k] = std::exp(d[k]);
+  __m256 vR = _mm256_load_ps(eb);
+  for (int g = 1; g < 8; ++g) vR = _mm256_add_ps(vR, _mm256_load_ps(eb + g * 8));
+  return finishTermBufAvx512(eb, vR, tmPerBin);
+}
+
+__attribute__((target("avx512f")))
+inline bool finiteLogits64Avx512(const float* x) noexcept { return finiteLogits64Avx512Inline(x); }
+
+__attribute__((target("avx512f")))
+inline double termAvx512NoZiv(const float* x, const double* tmPerBin) noexcept { return termAvx512NoZivInline(x, tmPerBin); }
+
+__attribute__((target("avx512f")))
+inline void collectNonFinite64Avx512(const float* base, size_t count, std::vector<size_t>& special) {
+  for (size_t c = 0; c < count; ++c) {
+    if (!finiteLogits64Avx512Inline(base + c * 64)) special.push_back(c);
+  }
+}
+
+__attribute__((target("avx512f")))
+inline void evalTmRowContigAvx512NoZiv(const float* x, size_t count, const double* tmPerBin, double norm, double* out) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  for (size_t c = 0; c < count; ++c) out[c] = termAvx512NoZivInline(x + c * 64, tmPerBin) * norm;
+}
+
+__attribute__((target("avx512f")))
+inline void evalTmRowIdxAvx512NoZiv(const float* rowLogits, const int* idx, const int* asym, int ar,
+                                    size_t m, const double* tmPerBin, double normed, double* weighted) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  for (size_t c = 0; c < m; ++c) {
+    const float* x = rowLogits + (size_t)idx[c] * 64;
+    if (asym && ar == asym[c]) {
+      weighted[c] = finiteLogits64Avx512Inline(x) ? 0.0 : (tmTermScalar(x, tmPerBin) * 0.0) * 0.0;
+    } else {
+      weighted[c] = termAvx512NoZivInline(x, tmPerBin) * normed;
+    }
+  }
+}
+
+#if LF_ORACLE_ZIV_EXPF
+// --- AVX-512F + FMA + Ziv expf helpers ---
+__attribute__((target("avx512f,fma"), always_inline))
+inline __m256 exp8Avx512ZivReg(__m256 xf, __m512d tLo, __m512d tHi) noexcept {
+  const __m256 vMinX = _mm256_set1_ps(-87.0f);
+  const __m256 vMaxX = _mm256_set1_ps(0.0f);
+  const __m256 valid = _mm256_and_ps(_mm256_cmp_ps(xf, vMinX, _CMP_GE_OQ),
+                                     _mm256_cmp_ps(xf, vMaxX, _CMP_LE_OQ));
+  const int inRangeM = _mm256_movemask_ps(valid);
+  const __m512d xd = _mm512_cvtps_pd(_mm256_and_ps(valid, xf));
+  const __m512d n = _mm512_roundscale_pd(_mm512_mul_pd(xd, _mm512_set1_pd(kTmInvLn2_16)),
+                                         _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m512d r = _mm512_fnmadd_pd(n, _mm512_set1_pd(kTmLn2_16Lo),
+                                     _mm512_fnmadd_pd(n, _mm512_set1_pd(kTmLn2_16Hi), xd));
+  __m512d p = _mm512_fmadd_pd(_mm512_set1_pd(1.0 / 720.0), r, _mm512_set1_pd(1.0 / 120.0));
+  p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 24.0));
+  p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(1.0 / 6.0));
+  p = _mm512_fmadd_pd(p, r, _mm512_set1_pd(0.5));
+  const __m512d vOne = _mm512_set1_pd(1.0);
+  p = _mm512_fmadd_pd(p, r, vOne);
+  p = _mm512_fmadd_pd(p, r, vOne);
+  const __m512i ni = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(n));
+  const __m512i j = _mm512_and_si512(ni, _mm512_set1_epi64(15));
+  const __m512i kShift = _mm512_slli_epi64(_mm512_srai_epi64(ni, 4), 52);
+  const __m512d tab = _mm512_permutex2var_pd(tLo, j, tHi);
+  const __m512d tp = _mm512_mul_pd(tab, p);
+  const __m512i yBits = _mm512_add_epi64(_mm512_castpd_si512(tp), kShift);
+  const __m256 yf = _mm512_cvtpd_ps(_mm512_castsi512_pd(yBits));
+  const __m512i dMid = _mm512_and_si512(_mm512_sub_epi64(yBits, _mm512_set1_epi64(0x0FE00000LL)),
+                                        _mm512_set1_epi64(0x1FFFFFFFLL));
+  const int safeM = (int)_mm512_cmpge_epu64_mask(dMid, _mm512_set1_epi64(0x00400000LL));
+  const int okM = inRangeM & safeM;
+  if (__builtin_expect(okM == 0xFF, 1)) return yf;
+  alignas(32) float xb[8], yb[8];
+  _mm256_store_ps(xb, xf);
+  _mm256_store_ps(yb, yf);
+  unsigned bad = (unsigned)(~okM) & 0xFFu;
+  while (bad) {
+    const int b = __builtin_ctz(bad);
+    bad &= bad - 1u;
+    yb[b] = std::exp(xb[b]);
+  }
+  return _mm256_load_ps(yb);
+}
+
+__attribute__((target("avx512f,fma"), always_inline))
+inline double termAvx512ZivInline(const float* x, const double* tmPerBin, __m512d tLo, __m512d tHi) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  float top = 0.0f;
+  if (__builtin_expect(!finiteAndMax64Avx512(x, top), 0)) return tmTermScalar(x, tmPerBin);
+  const __m256 vTop = _mm256_set1_ps(top);
+  alignas(64) float eb[64];
+  __m256 vR = _mm256_setzero_ps();
+  for (int g = 0; g < 8; ++g) {
+    const __m256 eg = exp8Avx512ZivReg(_mm256_sub_ps(_mm256_loadu_ps(x + g * 8), vTop), tLo, tHi);
+    _mm256_store_ps(eb + g * 8, eg);
+    vR = (g == 0) ? eg : _mm256_add_ps(vR, eg);
+  }
+  return finishTermBufAvx512(eb, vR, tmPerBin);
+}
+
+__attribute__((target("avx512f,fma")))
+inline double termAvx512Ziv(const float* x, const double* tmPerBin) noexcept {
+  const __m512d tLo = _mm512_load_pd(kTmExp2Tab16);
+  const __m512d tHi = _mm512_load_pd(kTmExp2Tab16 + 8);
+  return termAvx512ZivInline(x, tmPerBin, tLo, tHi);
+}
+
+__attribute__((target("avx512f,fma")))
+inline void evalTmRowContigAvx512Ziv(const float* x, size_t count, const double* tmPerBin, double norm, double* out) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d tLo = _mm512_load_pd(kTmExp2Tab16);
+  const __m512d tHi = _mm512_load_pd(kTmExp2Tab16 + 8);
+  for (size_t c = 0; c < count; ++c) out[c] = termAvx512ZivInline(x + c * 64, tmPerBin, tLo, tHi) * norm;
+}
+
+__attribute__((target("avx512f,fma")))
+inline void evalTmRowIdxAvx512Ziv(const float* rowLogits, const int* idx, const int* asym, int ar,
+                                  size_t m, const double* tmPerBin, double normed, double* weighted) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d tLo = _mm512_load_pd(kTmExp2Tab16);
+  const __m512d tHi = _mm512_load_pd(kTmExp2Tab16 + 8);
+  for (size_t c = 0; c < m; ++c) {
+    const float* x = rowLogits + (size_t)idx[c] * 64;
+    if (asym && ar == asym[c]) {
+      weighted[c] = finiteLogits64Avx512Inline(x) ? 0.0 : (tmTermScalar(x, tmPerBin) * 0.0) * 0.0;
+    } else {
+      weighted[c] = termAvx512ZivInline(x, tmPerBin, tLo, tHi) * normed;
+    }
+  }
+}
+#endif  // LF_ORACLE_ZIV_EXPF
+#endif  // LF_ORACLE_X86_AVX512
+#endif  // LF_ORACLE_X86_AVX2
+
+struct alignas(64) TmBins {
+  alignas(64) double tmPerBin[64];
 
   explicit TmBins(size_t m) {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
     const int clipped = std::max((int)m, 19);
     const double d0 = 1.24 * std::pow((double)(clipped - 15), 1.0 / 3) - 1.8;
     for (int k = 0; k < 64; ++k) {
@@ -1208,23 +1740,116 @@ struct TmBins {
     }
   }
 
-  double term(const float* x) const {
-    float top = x[0];
-    for (int k = 1; k < 64; ++k) top = std::max(top, x[k]);
-    float e[64];
-    for (int k = 0; k < 64; ++k) e[k] = std::exp(x[k] - top);
-    const float sum = detail::sum64(e);
-    double t[64];
-    for (int k = 0; k < 64; ++k) t[k] = (double)(e[k] / sum) * tmPerBin[k];
-    return detail::sum64(t);
+  double termScalar(const float* x) const noexcept { return tmTermScalar(x, tmPerBin); }
+
+  double term(const float* x) const noexcept {
+#if LF_ORACLE_X86_AVX2
+    const int zivLvl = isRoundNearest() ? tmZivSimdLevel() : 0;
+#if LF_ORACLE_ZIV_EXPF
+#if LF_ORACLE_X86_AVX512
+    if (zivLvl == 2) return termAvx512Ziv(x, tmPerBin);
+#endif
+    if (zivLvl == 1) return termAvx2Ziv(x, tmPerBin);
+#else
+    (void)zivLvl;
+#endif
+    const int simdLvl = tmSimdLevel();
+#if LF_ORACLE_X86_AVX512
+    if (simdLvl == 2) return termAvx512NoZiv(x, tmPerBin);
+#endif
+    if (simdLvl == 1) return termAvx2NoZiv(x, tmPerBin);
+#endif
+    return tmTermScalar(x, tmPerBin);
   }
 };
 
-inline bool finiteLogits64(const float* x) {
-  uint32_t nonFin = 0;
-  for (int k = 0; k < 64; ++k) { uint32_t u; std::memcpy(&u, x + k, 4); nonFin |= (uint32_t)((u & 0x7f800000u) == 0x7f800000u); }
-  return !nonFin;
+inline bool finiteLogits64(const float* x) noexcept {
+#if LF_ORACLE_X86_AVX2
+  const int simdLvl = tmSimdLevel();
+#if LF_ORACLE_X86_AVX512
+  if (simdLvl == 2) return finiteLogits64Avx512(x);
+#endif
+  if (simdLvl == 1) return finiteLogits64Avx2(x);
+#endif
+  return finiteLogits64Scalar(x);
 }
+
+inline void collectNonFinite64(const float* base, size_t count, std::vector<size_t>& special, int simdLvl) {
+#if LF_ORACLE_X86_AVX2
+#if LF_ORACLE_X86_AVX512
+  if (simdLvl == 2) { collectNonFinite64Avx512(base, count, special); return; }
+#endif
+  if (simdLvl == 1) { collectNonFinite64Avx2(base, count, special); return; }
+#else
+  (void)simdLvl;
+#endif
+  for (size_t c = 0; c < count; ++c) {
+    if (!finiteLogits64Scalar(base + c * 64)) special.push_back(c);
+  }
+}
+
+inline void evalTmRowContig(const float* x, size_t count, const TmBins& bins, double norm, double* out,
+                            int zivLvl, int simdLvl) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+#if LF_ORACLE_X86_AVX2
+#if LF_ORACLE_ZIV_EXPF
+#if LF_ORACLE_X86_AVX512
+  if (zivLvl == 2) { evalTmRowContigAvx512Ziv(x, count, bins.tmPerBin, norm, out); return; }
+#endif
+  if (zivLvl == 1) { evalTmRowContigAvx2Ziv(x, count, bins.tmPerBin, norm, out); return; }
+#else
+  (void)zivLvl;
+#endif
+#if LF_ORACLE_X86_AVX512
+  if (simdLvl == 2) { evalTmRowContigAvx512NoZiv(x, count, bins.tmPerBin, norm, out); return; }
+#endif
+  if (simdLvl == 1) { evalTmRowContigAvx2NoZiv(x, count, bins.tmPerBin, norm, out); return; }
+#else
+  (void)zivLvl;
+  (void)simdLvl;
+#endif
+  for (size_t c = 0; c < count; ++c) out[c] = bins.termScalar(x + c * 64) * norm;
+}
+
+inline void evalTmRowIndexed(const float* rowLogits, const int* idx, const int* asym, int ar,
+                             size_t m, const TmBins& bins, double normed, double* weighted,
+                             int zivLvl, int simdLvl) noexcept {
+#if defined(__clang__) && !defined(__CUDACC__)
+#pragma clang fp contract(off)
+#endif
+#if LF_ORACLE_X86_AVX2
+#if LF_ORACLE_ZIV_EXPF
+#if LF_ORACLE_X86_AVX512
+  if (zivLvl == 2) { evalTmRowIdxAvx512Ziv(rowLogits, idx, asym, ar, m, bins.tmPerBin, normed, weighted); return; }
+#endif
+  if (zivLvl == 1) { evalTmRowIdxAvx2Ziv(rowLogits, idx, asym, ar, m, bins.tmPerBin, normed, weighted); return; }
+#else
+  (void)zivLvl;
+#endif
+#if LF_ORACLE_X86_AVX512
+  if (simdLvl == 2) { evalTmRowIdxAvx512NoZiv(rowLogits, idx, asym, ar, m, bins.tmPerBin, normed, weighted); return; }
+#endif
+  if (simdLvl == 1) { evalTmRowIdxAvx2NoZiv(rowLogits, idx, asym, ar, m, bins.tmPerBin, normed, weighted); return; }
+#else
+  (void)zivLvl;
+  (void)simdLvl;
+#endif
+  for (size_t c = 0; c < m; ++c) {
+    const float* x = rowLogits + (size_t)idx[c] * 64;
+    if (asym && ar == asym[c]) {
+      weighted[c] = finiteLogits64Scalar(x) ? 0.0 : (bins.termScalar(x) * 0.0) * 0.0;
+    } else {
+      weighted[c] = bins.termScalar(x) * normed;
+    }
+  }
+}
+
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#pragma GCC pop_options
+#endif
+
 }  // namespace detail
 
 /**
@@ -1246,18 +1871,27 @@ inline double predictedTmScore(const std::vector<float>& logits, size_t n, const
   }
   std::unordered_map<int, size_t> freq;
   if (asym) for (size_t c = 0; c < m; ++c) ++freq[(*asym)[c]];
+  bool contigIdx = true;
+  for (size_t c = 1; c < m; ++c) {
+    if (idx[c] != idx[c - 1] + 1) { contigIdx = false; break; }
+  }
+#if LF_ORACLE_X86_AVX2
+  const int zivLvl = detail::isRoundNearest() ? detail::tmZivSimdLevel() : 0;
+  const int simdLvl = detail::tmSimdLevel();
+#else
+  const int zivLvl = 0, simdLvl = 0;
+#endif
   std::vector<double> weighted(m);
   double best = -1.0, ans = 0.0;
   for (size_t r = 0; r < m; ++r) {
     const int ar = asym ? (*asym)[r] : 0;
     const double normed = 1.0 / (1e-8 + (double)(asym ? m - freq[ar] : m));
-    const size_t rowBase = (size_t)idx[r] * n;
-    for (size_t c = 0; c < m; ++c) {
-      const bool pair = !asym || ar != (*asym)[c];
-      const float* x = &logits[(rowBase + (size_t)idx[c]) * 64];
-      if (!pair && detail::finiteLogits64(x)) { weighted[c] = 0.0; continue; }
-      const double term = bins.term(x) * (pair ? 1.0 : 0.0);
-      weighted[c] = term * (pair ? normed : 0.0);
+    const float* rowLogits = &logits[(size_t)idx[r] * n * 64];
+    if (!asym && contigIdx) {
+      detail::evalTmRowContig(rowLogits + (size_t)idx[0] * 64, m, bins, normed, weighted.data(), zivLvl, simdLvl);
+    } else {
+      detail::evalTmRowIndexed(rowLogits, idx.data(), asym ? asym->data() : nullptr, ar, m,
+                               bins, normed, weighted.data(), zivLvl, simdLvl);
     }
     const double score = pairwiseSum(weighted.data(), m);
     if (r == 0) ans = score;
@@ -1281,6 +1915,12 @@ inline void readChainTm(const std::string& path, size_t n, const std::vector<int
   bins.reserve(nc);
   s.pairIptm.assign(nc, std::vector<double>(nc));
   for (size_t b = 0; b < nc; ++b) norm[b] = 1.0 / (1e-8 + (double)lengths[b]);
+#if LF_ORACLE_X86_AVX2
+  const int zivLvl = isRoundNearest() ? tmZivSimdLevel() : 0;
+  const int simdLvl = tmSimdLevel();
+#else
+  const int zivLvl = 0, simdLvl = 0;
+#endif
   for (size_t a = 0; a < nc; ++a) {
     const size_t lenA = (size_t)lengths[a];
     bins.clear();
@@ -1289,19 +1929,18 @@ inline void readChainTm(const std::string& path, size_t n, const std::vector<int
       if (std::fread(row.data(), sizeof(float), row.size(), file.get()) != row.size()) refuse("cannot read " + path);
       const float* self = row.data() + off[a] * 64;
       special.clear();
-      if (nc > 1) for (size_t c = 0; c < lenA; ++c)
-        if (!finiteLogits64(self + c * 64)) special.push_back(c);
+      if (nc > 1) collectNonFinite64(self, lenA, special, simdLvl);
       for (size_t b = 0; b < nc; ++b) {
         const size_t lenB = (size_t)lengths[b], m = a == b ? lenA : lenA + lenB;
         if (a != b) {
           double* masked = weighted.data() + (a < b ? 0 : lenB);
           std::fill_n(masked, lenA, 0.0);
           // A masked softmax with nonfinite inputs may still carry a NaN.
-          for (size_t c : special) masked[c] = (bins[b].term(self + c * 64) * 0.0) * 0.0;
+          for (size_t c : special) masked[c] = (bins[b].termScalar(self + c * 64) * 0.0) * 0.0;
         }
         double* active = weighted.data() + (a < b ? lenA : 0);
         const float* x = row.data() + off[b] * 64;
-        for (size_t c = 0; c < lenB; ++c) active[c] = bins[b].term(x + c * 64) * norm[b];
+        evalTmRowContig(x, lenB, bins[b], norm[b], active, zivLvl, simdLvl);
         const double score = pairwiseSum(weighted.data(), m);
         double& best = s.pairIptm[std::min(a, b)][std::max(a, b)];
         // The first row wins ties and is retained if every row is NaN.
