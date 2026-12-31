@@ -19,10 +19,10 @@
 
 namespace {
 
-// Verbatim reference implementations from origin/faster featurise/cyclic.h.
+// Reference implementations matching nonzero char truthiness for featurise/cyclic.h.
 std::vector<int> refCyclicPeriods(const std::vector<int>& chainOfToken, const std::vector<int>& residueIndex,
                                   const std::vector<char>& cyclic) {
-  if (std::find(cyclic.begin(), cyclic.end(), static_cast<char>(1)) == cyclic.end()) return {};
+  if (std::none_of(cyclic.begin(), cyclic.end(), [](char v) { return v != 0; })) return {};
   std::vector<std::set<int>> residues(cyclic.size());
   for (size_t t = 0; t < chainOfToken.size(); ++t) {
     const int c = chainOfToken[t];
@@ -196,9 +196,10 @@ void runEdgeAndExceptionTests() {
   checkPeriodsParity({0, 1}, {1, 2}, {}, "empty_cyclic");
   checkPeriodsParity({0, 1}, {1, 2}, {0, 0}, "none_cyclic");
   checkPeriodsParity({}, {}, {1}, "empty_tokens_cyclic");
-  // Subtle: cyclic contains truthy 2 but no (char)1 -> must return empty!
+  // Any nonzero char (e.g. 2 or -1) is truthy even without (char)1.
   checkPeriodsParity({0, 1}, {1, 2}, {static_cast<char>(2), 0}, "char2_without_char1");
-  // Subtle: cyclic contains both (char)1 and (char)2 -> BOTH active!
+  checkPeriodsParity({0, 1}, {1, 2}, {static_cast<char>(-1), 0}, "char_neg1_without_char1");
+  // Mixed nonzero flags (1 and 2) both remain active.
   checkPeriodsParity({0, 0, 1, 1}, {1, 2, 10, 20}, {1, static_cast<char>(2)}, "char1_and_char2");
   // Negative and out-of-range chain IDs
   checkPeriodsParity({-1, INT_MIN, 0, 0, 2, INT_MAX}, {100, 200, 5, 5, 300, 400}, {1, 0}, "oob_chain_ids");
@@ -355,7 +356,10 @@ void runRandomizedFuzz() {
     std::vector<char> cyc(static_cast<size_t>(nChains), 0);
     for (int c = 0; c < nChains; ++c) {
       const unsigned r = rng() % 10;
-      cyc[static_cast<size_t>(c)] = (r < 4) ? static_cast<char>(1) : (r == 4 ? static_cast<char>(2) : static_cast<char>(0));
+      cyc[static_cast<size_t>(c)] = (r < 3) ? static_cast<char>(1)
+                                            : (r == 3 ? static_cast<char>(2)
+                                                      : (r == 4 ? static_cast<char>(-1)
+                                                                : (r == 5 ? static_cast<char>(0x80) : static_cast<char>(0))));
     }
     const int mode = iter % 5;  // 0=asc, 1=desc, 2=atomised asc, 3=random, 4=extreme
     std::vector<int> cot(static_cast<size_t>(nTok));
@@ -401,7 +405,11 @@ void runRandomizedFuzz() {
     std::vector<char> cyc(static_cast<size_t>(nChains));
     for (int c = 0; c < nChains; ++c) {
       kinds[static_cast<size_t>(c)] = kKinds[rng() % 4 == 0 ? (rng() % 4) : 0];
-      cyc[static_cast<size_t>(c)] = (rng() % 2 == 0) ? static_cast<char>(1) : static_cast<char>(0);
+      const unsigned r = rng() % 8;
+      cyc[static_cast<size_t>(c)] = (r < 2) ? static_cast<char>(1)
+                                            : (r == 2 ? static_cast<char>(2)
+                                                      : (r == 3 ? static_cast<char>(-1)
+                                                                : (r == 4 ? static_cast<char>(0x80) : static_cast<char>(0))));
     }
     for (int t = 0; t < nTok; ++t) {
       cot[static_cast<size_t>(t)] = (rng() % 8 == 0) ? -1 : static_cast<int>(rng() % static_cast<unsigned>(nChains + 1));
