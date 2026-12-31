@@ -221,3 +221,23 @@ through its own pull request.
 
 Each port's `dev/check_cpp.sh` verifies that the gitlink, checked-out `cpp/` and
 upstream colabfold-cpp main agree and that the shared checkout is clean.
+
+## Optional diffusion sample caps
+
+An AF3 backend implementing `--max-parallel-samples=N` sets
+`lf::standalone::AF3_SAMPLE_CAP = true` before entering the shared CLI. The help and
+per-job allowlist then expose the option, including on batch lines and resident
+requests. Backends that leave the capability unset retain their previous help and
+refuse the option before fetching weights. This capability does not change sampling
+settings or implement batching in the shared C++ code.
+
+After building `standalone.o`, these CPU tests check capability-gated help and cold
+flag forwarding, and the existing CIF/batch regression also checks a cap on a batch line:
+
+```sh
+c++ -std=c++17 -O1 -pthread featurise/standalone_sample_cap_test.cpp standalone.o -ldl -o /tmp/standalone_sample_cap_test
+/tmp/standalone_sample_cap_test disabled
+/tmp/standalone_sample_cap_test enabled
+c++ -std=c++17 -O1 -ffp-contract=off -pthread featurise/standalone_cif_test.cpp standalone.o -ldl -o /tmp/standalone_cif_test
+/tmp/standalone_cif_test
+```
