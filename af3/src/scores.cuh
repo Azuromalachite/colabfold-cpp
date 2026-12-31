@@ -31,14 +31,30 @@
 #if defined(__CUDACC__)
 #undef LF_SCORES_X86_AVX2
 #define LF_SCORES_X86_AVX2 0
-#elif !defined(LF_SCORES_X86_AVX2)
+#undef LF_SCORES_X86_AVX512
+#define LF_SCORES_X86_AVX512 0
+#else
+#if !defined(LF_SCORES_X86_AVX2)
 #if defined(__x86_64__) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
 #define LF_SCORES_X86_AVX2 1
 #else
 #define LF_SCORES_X86_AVX2 0
 #endif
 #endif
-#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+#if !LF_SCORES_X86_AVX2
+#undef LF_SCORES_X86_AVX512
+#define LF_SCORES_X86_AVX512 0
+#elif !defined(LF_SCORES_X86_AVX512)
+#if defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || \
+     (defined(__clang__) && __clang_major__ >= 10))
+#define LF_SCORES_X86_AVX512 1
+#else
+#define LF_SCORES_X86_AVX512 0
+#endif
+#endif
+#endif
+#if (LF_SCORES_X86_AVX2 || LF_SCORES_X86_AVX512) && !defined(__CUDACC__)
 #include <immintrin.h>
 #endif
 
@@ -203,17 +219,17 @@ inline uint32_t hashCell(int64_t x, int64_t y, int64_t z) noexcept {
 struct DsspTables {
   static constexpr int kNumDots = 401;
   static constexpr int kNumPatches = 50;
-  static constexpr int kPadPatches = 56;
+  static constexpr int kPadPatches = 64;
   static constexpr float kWater = 1.4f;
   static constexpr float kRadii[5] = { 1.65f, 1.87f, 1.76f, 1.4f, 1.8f };
 
-  alignas(32) float px[5][408]{};
-  alignas(32) float py[5][408]{};
-  alignas(32) float pz[5][408]{};
-  alignas(32) float patchCx[5][kPadPatches]{};
-  alignas(32) float patchCy[5][kPadPatches]{};
-  alignas(32) float patchCz[5][kPadPatches]{};
-  alignas(32) float patchRad[5][kPadPatches]{};
+  alignas(64) float px[5][416]{};
+  alignas(64) float py[5][416]{};
+  alignas(64) float pz[5][416]{};
+  alignas(64) float patchCx[5][kPadPatches]{};
+  alignas(64) float patchCy[5][kPadPatches]{};
+  alignas(64) float patchCz[5][kPadPatches]{};
+  alignas(64) float patchRad[5][kPadPatches]{};
   float sumWeight[kNumDots + 1]{};
 
   DsspTables() {
@@ -295,10 +311,20 @@ inline const DsspTables& dsspTables() {
 
 struct DsspCand { float x, y, z, r, r2, d2; };
 
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#define LF_SCORES_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
+#else
+#define LF_SCORES_NO_CONTRACT
+#endif
+
+LF_SCORES_NO_CONTRACT
 inline void gatherDsspSliceScalar(const float* ox, const float* oy, const float* oz,
                                   const float* orw, const float* orw2,
                                   int bBeg, int bEnd, float ax, float ay, float az, float arw,
                                   std::vector<DsspCand>& nearC, std::vector<DsspCand>& farC) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   for (int j = bBeg; j < bEnd; ++j) {
     const float ex = ox[j] - ax, ey = oy[j] - ay, ez = oz[j] - az;
     const float d2 = ex * ex + ey * ey + ez * ez;
@@ -308,7 +334,11 @@ inline void gatherDsspSliceScalar(const float* ox, const float* oy, const float*
   }
 }
 
+LF_SCORES_NO_CONTRACT
 inline int countFreeDotsScalar(int radIdx, const DsspCand* cands, int nCands) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   const DsspTables& T = dsspTables();
   if (nCands == 0) return DsspTables::kNumDots;
   const float* dx = T.px[radIdx];
@@ -382,11 +412,14 @@ inline bool scoresHasAvx2() noexcept {
   return yes;
 }
 
-__attribute__((target("avx2")))
+__attribute__((target("avx2"))) LF_SCORES_NO_CONTRACT
 inline void gatherDsspSliceAvx2(const float* ox, const float* oy, const float* oz,
                                 const float* orw, const float* orw2,
                                 int bBeg, int bEnd, float ax, float ay, float az, float arw,
                                 std::vector<DsspCand>& nearC, std::vector<DsspCand>& farC) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   const __m256 vax = _mm256_set1_ps(ax), vay = _mm256_set1_ps(ay), vaz = _mm256_set1_ps(az);
   const __m256 varw = _mm256_set1_ps(arw), vMin = _mm256_set1_ps(0.0001f);
   int j = bBeg;
@@ -417,9 +450,12 @@ inline void gatherDsspSliceAvx2(const float* ox, const float* oy, const float* o
   }
 }
 
-// target("avx2") without FMA ensures mulps + addps matches scalar IEEE-754 rounding bit-for-bit.
-__attribute__((target("avx2")))
+// target("avx2") with fp-contract=off ensures mulps + addps matches scalar IEEE-754 rounding bit-for-bit.
+__attribute__((target("avx2"))) LF_SCORES_NO_CONTRACT
 inline int countFreeDotsAvx2(int radIdx, const DsspCand* cands, int nCands) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   const DsspTables& T = dsspTables();
   if (nCands == 0) return DsspTables::kNumDots;
   const float* dx = T.px[radIdx];
@@ -490,7 +526,169 @@ inline int countFreeDotsAvx2(int radIdx, const DsspCand* cands, int nCands) noex
 }
 #endif
 
-inline int evalDsspCands(uint8_t radIdx, std::vector<DsspCand>& nearC, const std::vector<DsspCand>& farC, bool useAvx2) noexcept {
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+inline bool scoresHasAvx512F() noexcept {
+  static const bool yes = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx512f") != 0;
+  }();
+  return yes;
+}
+
+__attribute__((target("avx512f"))) LF_SCORES_NO_CONTRACT
+inline void gatherDsspSliceAvx512(const float* ox, const float* oy, const float* oz,
+                                  const float* orw, const float* orw2,
+                                  int bBeg, int bEnd, float ax, float ay, float az, float arw,
+                                  std::vector<DsspCand>& nearC, std::vector<DsspCand>& farC) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512 vax = _mm512_set1_ps(ax), vay = _mm512_set1_ps(ay), vaz = _mm512_set1_ps(az);
+  const __m512 varw = _mm512_set1_ps(arw), vMin = _mm512_set1_ps(0.0001f);
+  int j = bBeg;
+  for (; j + 16 <= bEnd; j += 16) {
+    const __m512 ex = _mm512_sub_ps(_mm512_loadu_ps(ox + j), vax);
+    const __m512 ey = _mm512_sub_ps(_mm512_loadu_ps(oy + j), vay);
+    const __m512 ez = _mm512_sub_ps(_mm512_loadu_ps(oz + j), vaz);
+    const __m512 d2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ex, ex), _mm512_mul_ps(ey, ey)), _mm512_mul_ps(ez, ez));
+    const __m512 test = _mm512_add_ps(varw, _mm512_loadu_ps(orw + j));
+    uint32_t m = (uint32_t)(_mm512_cmp_ps_mask(d2, _mm512_mul_ps(test, test), _CMP_LT_OQ) &
+                            _mm512_cmp_ps_mask(d2, vMin, _CMP_GT_OQ));
+    while (m) {
+      const int lane = ctz32(m);
+      m &= m - 1u;
+      const int k = j + lane;
+      const float dx = ox[k] - ax, dy = oy[k] - ay, dz = oz[k] - az;
+      const float dd = dx * dx + dy * dy + dz * dz;
+      (dd < 16.0f ? nearC : farC).push_back({ dx, dy, dz, orw[k], orw2[k], dd });
+    }
+  }
+  const int rem = bEnd - j;
+  if (rem >= 4) {
+    const __mmask16 km = (uint16_t)((1u << rem) - 1u);
+    const __m512 ex = _mm512_sub_ps(_mm512_maskz_loadu_ps(km, ox + j), vax);
+    const __m512 ey = _mm512_sub_ps(_mm512_maskz_loadu_ps(km, oy + j), vay);
+    const __m512 ez = _mm512_sub_ps(_mm512_maskz_loadu_ps(km, oz + j), vaz);
+    const __m512 d2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ex, ex), _mm512_mul_ps(ey, ey)), _mm512_mul_ps(ez, ez));
+    const __m512 test = _mm512_add_ps(varw, _mm512_maskz_loadu_ps(km, orw + j));
+    uint32_t m = (uint32_t)(_mm512_mask_cmp_ps_mask(km, d2, _mm512_mul_ps(test, test), _CMP_LT_OQ) &
+                            _mm512_mask_cmp_ps_mask(km, d2, vMin, _CMP_GT_OQ));
+    while (m) {
+      const int lane = ctz32(m);
+      m &= m - 1u;
+      const int k = j + lane;
+      const float dx = ox[k] - ax, dy = oy[k] - ay, dz = oz[k] - az;
+      const float dd = dx * dx + dy * dy + dz * dz;
+      (dd < 16.0f ? nearC : farC).push_back({ dx, dy, dz, orw[k], orw2[k], dd });
+    }
+    return;
+  }
+  for (; j < bEnd; ++j) {
+    const float dx = ox[j] - ax, dy = oy[j] - ay, dz = oz[j] - az;
+    const float dd = dx * dx + dy * dy + dz * dz;
+    const float test = arw + orw[j];
+    if (dd < test * test && dd > 0.0001f)
+      (dd < 16.0f ? nearC : farC).push_back({ dx, dy, dz, orw[j], orw2[j], dd });
+  }
+}
+
+// 16-wide AVX-512F patch & dot culling using compact 50-byte uint16_t[25] alive masks.
+__attribute__((target("avx512f"))) LF_SCORES_NO_CONTRACT
+inline int countFreeDotsAvx512(int radIdx, const DsspCand* cands, int nCands) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const DsspTables& T = dsspTables();
+  if (nCands == 0) return DsspTables::kNumDots;
+  const float* dx = T.px[radIdx];
+  const float* dy = T.py[radIdx];
+  const float* dz = T.pz[radIdx];
+  const float* pcx = T.patchCx[radIdx];
+  const float* pcy = T.patchCy[radIdx];
+  const float* pcz = T.patchCz[radIdx];
+  const float* prad = T.patchRad[radIdx];
+
+  static_assert(DsspTables::kNumPatches == 50 && DsspTables::kPadPatches == 64 &&
+                DsspTables::kNumDots == 401, "AVX-512 uses 25 dot pairs and one scalar tail");
+  uint16_t alivePair[DsspTables::kNumPatches / 2];
+  std::memset(alivePair, 0xFF, sizeof alivePair);
+  uint64_t active = (1ULL << DsspTables::kNumPatches) - 1ULL;
+  bool tailFree = true;
+  const float tx = dx[400], ty = dy[400], tz = dz[400];
+  const __m512 vZero = _mm512_setzero_ps();
+
+  for (int ci = 0; ci < nCands && (active != 0ULL || tailFree); ++ci) {
+    const DsspCand& c = cands[ci];
+    const float cx = c.x, cy = c.y, cz = c.z, cr = c.r, cr2 = c.r2;
+    if (tailFree) {
+      const float ex = tx - cx, ey = ty - cy, ez = tz - cz;
+      tailFree = cr2 < ex * ex + ey * ey + ez * ez;
+    }
+    if (active == 0ULL) continue;
+    const __m512 vcx = _mm512_set1_ps(cx), vcy = _mm512_set1_ps(cy), vcz = _mm512_set1_ps(cz);
+    const __m512 vcr = _mm512_set1_ps(cr), vcr2 = _mm512_set1_ps(cr2);
+    uint64_t killBits = 0ULL, hitBits = 0ULL;
+    for (int blk = 0; blk < 4; ++blk) {
+      const uint32_t blkAct = (uint32_t)((active >> (blk * 16)) & 0xFFFFu);
+      if (blkAct == 0u) continue;
+      const int g0 = blk * 16;
+      const __m512 ex = _mm512_sub_ps(_mm512_load_ps(pcx + g0), vcx);
+      const __m512 ey = _mm512_sub_ps(_mm512_load_ps(pcy + g0), vcy);
+      const __m512 ez = _mm512_sub_ps(_mm512_load_ps(pcz + g0), vcz);
+      const __m512 dm2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ex, ex), _mm512_mul_ps(ey, ey)), _mm512_mul_ps(ez, ez));
+      const __m512 pr = _mm512_load_ps(prad + g0);
+      const __m512 farR = _mm512_add_ps(vcr, pr);
+      const uint32_t hit = (uint32_t)_mm512_mask_cmp_ps_mask((__mmask16)blkAct, dm2, _mm512_mul_ps(farR, farR), _CMP_LE_OQ);
+      if (hit == 0u) continue;
+      const __m512 nearR = _mm512_max_ps(_mm512_sub_ps(vcr, pr), vZero);
+      const uint32_t kill = (uint32_t)_mm512_mask_cmp_ps_mask((__mmask16)hit, dm2, _mm512_mul_ps(nearR, nearR), _CMP_LT_OQ);
+      killBits |= (uint64_t)kill << (blk * 16);
+      hitBits |= (uint64_t)(hit & ~kill) << (blk * 16);
+    }
+    if (killBits) {
+      active &= ~killBits;
+      uint64_t kb = killBits;
+      while (kb) {
+        const int g = ctz64(kb);
+        kb &= kb - 1ULL;
+        const int p = g >> 1;
+        alivePair[p] &= (g & 1) ? 0x00FFu : 0xFF00u;
+      }
+    }
+    while (hitBits) {
+      const int g = ctz64(hitBits);
+      const int p = g >> 1;
+      hitBits &= ~(3ULL << (p * 2));
+      const int base = p * 16;
+      const __m512 ex = _mm512_sub_ps(_mm512_load_ps(dx + base), vcx);
+      const __m512 ey = _mm512_sub_ps(_mm512_load_ps(dy + base), vcy);
+      const __m512 ez = _mm512_sub_ps(_mm512_load_ps(dz + base), vcz);
+      const __m512 d2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ex, ex), _mm512_mul_ps(ey, ey)), _mm512_mul_ps(ez, ez));
+      const uint16_t prev = alivePair[p];
+      const uint16_t next = (uint16_t)_mm512_mask_cmp_ps_mask((__mmask16)prev, vcr2, d2, _CMP_LT_OQ);
+      alivePair[p] = next;
+      if ((next & 0x00FFu) == 0u) active &= ~(1ULL << (p * 2));
+      if ((next & 0xFF00u) == 0u) active &= ~(1ULL << (p * 2 + 1));
+    }
+  }
+  int freeCount = tailFree ? 1 : 0;
+  uint64_t rem = active;
+  while (rem) {
+    const int g = ctz64(rem);
+    const int p = g >> 1;
+    rem &= ~(3ULL << (p * 2));
+    freeCount += popcnt32((uint32_t)alivePair[p]);
+  }
+  return freeCount;
+}
+#endif
+
+#undef LF_SCORES_NO_CONTRACT
+
+inline int evalDsspCands(uint8_t radIdx, std::vector<DsspCand>& nearC, const std::vector<DsspCand>& farC,
+                         bool useAvx2, bool useAvx512 = false) noexcept {
   // nearest first, as DSSP (partitioned at d2 < 16 so nearest occluders kill buried patches first)
   if (nearC.size() > 1) {
     for (size_t a = 1; a < nearC.size(); ++a) {
@@ -502,6 +700,11 @@ inline int evalDsspCands(uint8_t radIdx, std::vector<DsspCand>& nearC, const std
   }
   nearC.insert(nearC.end(), farC.begin(), farC.end());
   if (nearC.empty()) return DsspTables::kNumDots;
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+  if (useAvx512) return countFreeDotsAvx512(radIdx, nearC.data(), (int)nearC.size());
+#else
+  (void)useAvx512;
+#endif
 #if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
   if (useAvx2) return countFreeDotsAvx2(radIdx, nearC.data(), (int)nearC.size());
 #else
@@ -738,8 +941,13 @@ inline std::vector<int> dsspAccessibility(const std::vector<ScoreAtom>& atoms, c
     minY = std::min(minY, cy); maxY = std::max(maxY, cy);
     minZ = std::min(minZ, cz); maxZ = std::max(maxZ, cz);
   }
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+  const bool useAvx512 = scores_detail::scoresHasAvx512F();
+#else
+  const bool useAvx512 = false;
+#endif
 #if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
-  const bool useAvx2 = scores_detail::scoresHasAvx2();
+  const bool useAvx2 = !useAvx512 && scores_detail::scoresHasAvx2();
 #else
   const bool useAvx2 = false;
 #endif
@@ -800,13 +1008,17 @@ inline std::vector<int> dsspAccessibility(const std::vector<ScoreAtom>& atoms, c
             nearC.clear(); farC.clear();
             const float ax = oxp[p], ay = oyp[p], az = ozp[p], arw = orwp[p];
             for (int s = 0; s < nSlices; ++s) {
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+              if (useAvx512) scores_detail::gatherDsspSliceAvx512(oxp, oyp, ozp, orwp, orw2p, slices[s][0], slices[s][1], ax, ay, az, arw, nearC, farC);
+              else
+#endif
 #if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
               if (useAvx2) scores_detail::gatherDsspSliceAvx2(oxp, oyp, ozp, orwp, orw2p, slices[s][0], slices[s][1], ax, ay, az, arw, nearC, farC);
               else
 #endif
                 scores_detail::gatherDsspSliceScalar(oxp, oyp, ozp, orwp, orw2p, slices[s][0], slices[s][1], ax, ay, az, arw, nearC, farC);
             }
-            const int freeCount = scores_detail::evalDsspCands(orad[p], nearC, farC, useAvx2);
+            const int freeCount = scores_detail::evalDsspCands(orad[p], nearC, farC, useAvx2, useAvx512);
             surface[(size_t)origIdx[p]] = T.sumWeight[freeCount] * arw * arw;
           }
         }
@@ -879,13 +1091,17 @@ inline std::vector<int> dsspAccessibility(const std::vector<ScoreAtom>& atoms, c
             nearC.clear(); farC.clear();
             const float ax = oxp[p], ay = oyp[p], az = ozp[p], arw = orwp[p];
             for (int s = 0; s < nSlices; ++s) {
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+              if (useAvx512) scores_detail::gatherDsspSliceAvx512(oxp, oyp, ozp, orwp, orw2p, slices[s][0], slices[s][1], ax, ay, az, arw, nearC, farC);
+              else
+#endif
 #if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
               if (useAvx2) scores_detail::gatherDsspSliceAvx2(oxp, oyp, ozp, orwp, orw2p, slices[s][0], slices[s][1], ax, ay, az, arw, nearC, farC);
               else
 #endif
                 scores_detail::gatherDsspSliceScalar(oxp, oyp, ozp, orwp, orw2p, slices[s][0], slices[s][1], ax, ay, az, arw, nearC, farC);
             }
-            const int freeCount = scores_detail::evalDsspCands(orad[p], nearC, farC, useAvx2);
+            const int freeCount = scores_detail::evalDsspCands(orad[p], nearC, farC, useAvx2, useAvx512);
             surface[(size_t)origIdx[p]] = T.sumWeight[freeCount] * arw * arw;
           }
         }
@@ -909,7 +1125,7 @@ inline std::vector<int> dsspAccessibility(const std::vector<ScoreAtom>& atoms, c
         if (d2 < test * test && d2 > 0.0001f)
           (d2 < 16.0f ? nearC : farC).push_back({ ex, ey, ez, pts[j].rw, pts[j].rw2, d2 });
       }
-      const int freeCount = scores_detail::evalDsspCands(a.radIdx, nearC, farC, useAvx2);
+      const int freeCount = scores_detail::evalDsspCands(a.radIdx, nearC, farC, useAvx2, useAvx512);
       surface[i] = T.sumWeight[freeCount] * a.rw * a.rw;
     }
   }
