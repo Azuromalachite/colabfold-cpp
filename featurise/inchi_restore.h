@@ -70,22 +70,36 @@ namespace parse_detail {
 
 inline bool isDigit(char c) { return c >= '0' && c <= '9'; }
 
+inline bool isAllDigits(const std::string& s) {
+  if (s.empty()) return false;
+  for (char ch : s) if (!isDigit(ch)) return false;
+  return true;
+}
+
 // JavaScript's Number(text) for the strings this parser hands it: an optional sign and decimal digits, "" -> 0
 inline int jsNumber(const std::string& text) {
   if (text.empty()) return 0;
   size_t i = 0;
-  int sign = 1;
+  bool neg = false;
   if (text[0] == '+' || text[0] == '-') {
-    sign = text[0] == '-' ? -1 : 1;
+    neg = text[0] == '-';
     i = 1;
   }
   if (i == text.size()) throw std::runtime_error("inchi-parse: not a number: " + text);
-  long v = 0;
+  const uint64_t limit = neg ? ((uint64_t)INT32_MAX + 1ULL) : (uint64_t)INT32_MAX;
+  uint64_t v = 0;
   for (; i < text.size(); ++i) {
     if (!isDigit(text[i])) throw std::runtime_error("inchi-parse: not a number: " + text);
-    v = v * 10 + (text[i] - '0');
+    const uint64_t d = (uint64_t)(text[i] - '0');
+    if (v > (limit - d) / 10ULL)
+      throw std::runtime_error("inchi-parse: number out of range: " + text);
+    v = v * 10ULL + d;
   }
-  return (int)(sign * v);
+  if (neg) {
+    if (v == (uint64_t)INT32_MAX + 1ULL) return INT32_MIN;
+    return -(int)v;
+  }
+  return (int)v;
 }
 
 inline std::vector<std::string> split(const std::string& s, char sep) {   // String.prototype.split(sep)
@@ -185,9 +199,21 @@ inline std::vector<int> parseAtomList(const std::string& text) {
     if (dash != std::string::npos && dash > 0 && dash + 1 < part.size()) {
       const int from = jsNumber(part.substr(0, dash));
       const int to = jsNumber(part.substr(dash + 1));
-      for (int k = from; k <= to; k += 1) out.push_back(k - 1);
+      if (to >= from) {
+        const int64_t span = (int64_t)to - (int64_t)from;
+        if (span > 1000000) throw std::runtime_error("inchi-parse: atom range too large: " + part);
+        for (int64_t k = from; k <= (int64_t)to; k += 1) {
+          const int64_t idx = k - 1;
+          if (idx < INT32_MIN || idx > INT32_MAX)
+            throw std::runtime_error("inchi-parse: atom index out of range: " + part);
+          out.push_back((int)idx);
+        }
+      }
     } else {
-      out.push_back(jsNumber(part) - 1);
+      const int64_t idx = (int64_t)jsNumber(part) - 1;
+      if (idx < INT32_MIN || idx > INT32_MAX)
+        throw std::runtime_error("inchi-parse: atom index out of range: " + part);
+      out.push_back((int)idx);
     }
   }
   return out;
@@ -201,6 +227,7 @@ struct Hydrogens { std::vector<int> fixedH; std::vector<MobileGroup> groups; };
 
 // "/h" of one component: fixed H per atom and the mobile groups.
 inline Hydrogens parseHydrogens(const std::string& text, int n) {
+  if (n < 0) throw std::runtime_error("inchi-parse: negative atom count");
   Hydrogens out;
   out.fixedH.assign(n, 0);
   // mobile groups "(H2,3,4)", "(H-,12,17)", "(H3-2,1,2,3)": /\(H(\d*)(-(\d*))?,([0-9,]+)\)/g, removed from the text
@@ -244,7 +271,11 @@ inline Hydrogens parseHydrogens(const std::string& text, int n) {
     MobileGroup g;
     g.hydrogens = h.empty() ? 1 : jsNumber(h);
     g.minus = !minus ? 0 : (m.empty() ? 1 : jsNumber(m));
-    for (const auto& x : split(list, ',')) g.endpoints.push_back(jsNumber(x) - 1);
+    for (const auto& x : split(list, ',')) {
+      if (!isAllDigits(x))
+        throw std::runtime_error("inchi-parse: malformed mobile-H endpoint list: " + list);
+      g.endpoints.push_back(jsNumber(x) - 1);
+    }
     out.groups.push_back(g);
     i = j + 1;
   }
@@ -271,8 +302,21 @@ inline Hydrogens parseHydrogens(const std::string& text, int n) {
       // JS: a negative index is a property no one reads; past the end the array grows with holes, and
       // `undefined + count` is NaN (the formula "H2" has no atoms and an "1H" layer)
       if (a < 0) continue;
-      if (a >= (int)out.fixedH.size()) out.fixedH.resize(a + 1, JS_HOLE);
-      out.fixedH[a] = out.fixedH[a] == JS_HOLE || out.fixedH[a] == JS_NAN ? JS_NAN : out.fixedH[a] + count;
+      const size_t idx = (size_t)a;
+      if (idx >= out.fixedH.size()) {
+        const size_t maxFixedH = std::max<size_t>((size_t)n, 16) + 16;
+        if (idx >= maxFixedH)
+          throw std::runtime_error("inchi-parse: hydrogen atom index out of range");
+        out.fixedH.resize(idx + 1, JS_HOLE);
+      }
+      if (out.fixedH[idx] == JS_HOLE || out.fixedH[idx] == JS_NAN) {
+        out.fixedH[idx] = JS_NAN;
+      } else {
+        const int64_t sum = (int64_t)out.fixedH[idx] + (int64_t)count;
+        if (sum < 0 || sum > INT32_MAX)
+          throw std::runtime_error("inchi-parse: fixed hydrogen count overflow");
+        out.fixedH[idx] = (int)sum;
+      }
     }
     i = k;
   }
@@ -347,11 +391,16 @@ inline Parsed parseInchi(const std::string& inchi) {
       if (x.empty()) continue;
       // /^(\d+)-(\d+)([-+?u])$/
       const size_t dash = x.find('-');
-      if (dash == std::string::npos || x.size() < dash + 3 || !std::strchr(PARITY_CHARS, x.back()))
+      if (dash == std::string::npos || dash == 0 || x.size() < dash + 3 ||
+          !std::strchr(PARITY_CHARS, x.back()))
+        throw std::runtime_error("inchi-parse: a malformed /b entry " + x);
+      const std::string aStr = x.substr(0, dash);
+      const std::string bStr = x.substr(dash + 1, x.size() - dash - 2);
+      if (!isAllDigits(aStr) || !isAllDigits(bStr))
         throw std::runtime_error("inchi-parse: a malformed /b entry " + x);
       ParsedStereoBond s;
-      s.a = jsNumber(x.substr(0, dash)) - 1;
-      s.b = jsNumber(x.substr(dash + 1, x.size() - dash - 2)) - 1;
+      s.a = jsNumber(aStr) - 1;
+      s.b = jsNumber(bStr) - 1;
       s.parity = x.substr(x.size() - 1);
       comp.stereoBonds.push_back(s);
     }
@@ -360,8 +409,11 @@ inline Parsed parseInchi(const std::string& inchi) {
       // /^(\d+)([-+?u])$/
       if (x.size() < 2 || !std::strchr(PARITY_CHARS, x.back()))
         throw std::runtime_error("inchi-parse: a malformed /t entry " + x);
+      const std::string atomStr = x.substr(0, x.size() - 1);
+      if (!isAllDigits(atomStr))
+        throw std::runtime_error("inchi-parse: a malformed /t entry " + x);
       ParsedStereoCentre s;
-      s.atom = jsNumber(x.substr(0, x.size() - 1)) - 1;
+      s.atom = jsNumber(atomStr) - 1;
       s.parity = x.substr(x.size() - 1);
       comp.stereoCentres.push_back(s);
     }
