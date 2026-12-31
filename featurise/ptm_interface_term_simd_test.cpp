@@ -11,7 +11,13 @@
 #include <vector>
 
 namespace {
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
 std::vector<float> refInterfaceTerm(const float* logits, int n, int bins, const ptm::Layout& L, const std::vector<float>& tab) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   const int nc = L.nc();
   std::vector<float> out((size_t)n * n, 0.f);
   for (int i = 0; i < n; ++i)

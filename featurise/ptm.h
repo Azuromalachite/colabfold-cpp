@@ -365,15 +365,38 @@ inline void accumBlock(const float* term, int n, int nc, const int* rowIdx, int 
 #define LF_PTM_ZIV_EXPF 0
 #endif
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+inline void interfaceSpanScalar(const float* __restrict__ logits, size_t rowBase, int bins,
+                                const float* __restrict__ t, int beg, int end,
+                                float* __restrict__ outRow) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  for (int j = beg; j < end; ++j) {
+    const float* l = logits + (rowBase + (size_t)j) * bins;
+    float mx = -INFINITY;
+    for (int k = 0; k < bins; ++k) mx = std::max(mx, l[k]);
+    float total = 0.f, w = 0.f;
+    for (int k = 0; k < bins; ++k) {
+      const float e = std::exp(l[k] - mx);
+      total += e;
+      w += e * t[k];
+    }
+    outRow[j] = w / total;
+  }
+}
+
+#if LF_PTM_ZIV_EXPF && LF_PTM_X86_AVX2 && !defined(__CUDACC__)
 inline bool isRoundNearest() noexcept {
-#if defined(__SSE2__) && !defined(__CUDACC__)
+#if defined(__SSE2__)
   return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
 #else
   return std::fegetround() == FE_TONEAREST;
 #endif
 }
 
-#if LF_PTM_ZIV_EXPF && LF_PTM_X86_AVX2 && !defined(__CUDACC__)
 alignas(64) inline constexpr double kExp2Tab16[16] = {
   0x1.0000000000000p+0, 0x1.0b5586cf9890fp+0, 0x1.172b83c7d517bp+0, 0x1.2387a6e756238p+0,
   0x1.306fe0a31b715p+0, 0x1.3dea64c123422p+0, 0x1.4bfdad5362a27p+0, 0x1.5ab07dd485429p+0,
@@ -396,7 +419,11 @@ inline int expSimdLevel() noexcept {
 }
 
 #if LF_SIMD_X86_AVX512_CAPABLE
-__attribute__((target("avx512f,fma"), always_inline))
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f,fma"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx512f,fma")))
+#endif
 inline float rowMaxAvx512Inline(const float* l, int bins) noexcept {
   int k = 0;
   if (bins >= 16) {
@@ -415,7 +442,11 @@ inline float rowMaxAvx512Inline(const float* l, int bins) noexcept {
   return mx;
 }
 
-__attribute__((target("avx512f,fma"), always_inline))
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f,fma"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx512f,fma")))
+#endif
 inline __m256 exp8Avx512ZivReg(__m256 xf, __m512d tLo, __m512d tHi) noexcept {
   const __m256 vMinX = _mm256_set1_ps(-87.0f);
   const __m256 vMaxX = _mm256_set1_ps(0.0f);
@@ -468,7 +499,11 @@ inline __m256 exp8Avx512ZivReg(__m256 xf, __m512d tLo, __m512d tHi) noexcept {
 }
 
 // Standalone helper for exhaustive verification
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f,fma"), optimize("fp-contract=off")))
+#else
 __attribute__((target("avx512f,fma")))
+#endif
 inline void expSubAvx512Ziv(const float* __restrict__ l, int len, float mx, float* __restrict__ out) noexcept {
   const __m256 vMx = _mm256_set1_ps(mx);
   const __m512d tLo = _mm512_load_pd(kExp2Tab16);
@@ -480,7 +515,11 @@ inline void expSubAvx512Ziv(const float* __restrict__ l, int len, float mx, floa
   for (; k < len; ++k) out[k] = std::exp(l[k] - mx);
 }
 
-__attribute__((target("avx512f,fma"), always_inline))
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f,fma"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx512f,fma")))
+#endif
 inline void transpose8x8(__m256& r0, __m256& r1, __m256& r2, __m256& r3,
                          __m256& r4, __m256& r5, __m256& r6, __m256& r7) noexcept {
   const __m256 t0 = _mm256_unpacklo_ps(r0, r1), t1 = _mm256_unpackhi_ps(r0, r1);
@@ -593,7 +632,11 @@ inline void interfaceSpanAvx512(const float* __restrict__ logits, size_t rowBase
 }
 #endif
 
-__attribute__((target("avx2,fma"), always_inline))
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx2,fma"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx2,fma")))
+#endif
 inline float rowMaxAvx2Inline(const float* l, int bins) noexcept {
   int k = 0;
   if (bins >= 8) {
@@ -610,7 +653,11 @@ inline float rowMaxAvx2Inline(const float* l, int bins) noexcept {
   return mx;
 }
 
-__attribute__((target("avx2,fma"), always_inline))
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx2,fma"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx2,fma")))
+#endif
 inline __m128 exp4Avx2ZivReg(__m128 xf) noexcept {
   const __m128 vMinX = _mm_set1_ps(-87.0f);
   const __m128 vMaxX = _mm_set1_ps(0.0f);
@@ -663,7 +710,11 @@ inline __m128 exp4Avx2ZivReg(__m128 xf) noexcept {
   return _mm_load_ps(yb);
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx2,fma"), optimize("fp-contract=off")))
+#else
 __attribute__((target("avx2,fma")))
+#endif
 inline void expSubAvx2Ziv(const float* __restrict__ l, int len, float mx, float* __restrict__ out) noexcept {
   const __m128 vMx = _mm_set1_ps(mx);
   int k = 0;
@@ -872,16 +923,10 @@ inline std::vector<float> interfaceTerm(const float* logits, int n, int bins, co
     if (a < 0 || a >= nc) continue;
     const size_t rowBase = (size_t)i * n;
     const float* tabRow = tab.data() + (size_t)a * nc * bins;
+    float* outRow = out.data() + rowBase;
     for (const auto& sp : spans) {
       const float* t = tabRow + (size_t)sp.chain * bins;
-      for (int j = sp.beg; j < sp.end; ++j) {
-        const float* l = logits + (rowBase + (size_t)j) * bins;
-        float mx = -INFINITY;
-        for (int k = 0; k < bins; ++k) mx = std::max(mx, l[k]);
-        float total = 0.f, w = 0.f;
-        for (int k = 0; k < bins; ++k) { const float e = std::exp(l[k] - mx); total += e; w += e * t[k]; }
-        out[rowBase + (size_t)j] = w / total;
-      }
+      detail::interfaceSpanScalar(logits, rowBase, bins, t, sp.beg, sp.end, outRow);
     }
   }
   return out;
