@@ -165,7 +165,7 @@ template <class Batch> inline ConstraintTokens constraintTokens(const Batch& bat
     const size_t base = (size_t)i * uDense;
     for (int slot = 0; slot < batch.dense; ++slot) {
       if (batch.refMask[base + (size_t)slot] == 0) continue;
-      if (t.asym[i] < 0) t.asym[i] = batch.asymId[i] - 1;
+      if (t.asym[i] < 0) t.asym[i] = batch.asymId[i] > 0 ? batch.asymId[i] - 1 : -1;
       if (!everyAtom) break;
       // (every real atom, as genuine Boltz-2's constraint features take a token's atom_idx .. atom_idx + atom_num)
       t.atomSlots[i].push_back((int)(base + (size_t)slot));
@@ -183,9 +183,20 @@ template <class Batch> inline ConstraintTokens constraintTokens(const Batch& bat
 inline std::string describeEnd(const ResolvedEnd& e) {
   return "[" + std::to_string(e.asym) + ", " + std::to_string(e.residue) + (e.hasAtom ? ", " + e.atom : "") + "]";
 }
+inline void validateConstraintTokens(const ConstraintTokens& t, bool needLigandAtom, const char* where) {
+  if (t.tokens < 0)
+    throw std::runtime_error(std::string(where) + ": invalid token count");
+  const size_t nTok = (size_t)t.tokens;
+  if (t.asym.size() < nTok || t.residue.size() < nTok)
+    throw std::runtime_error(std::string(where) + ": token metadata shorter than tokens");
+  if (needLigandAtom && t.ligandAtom.size() < nTok)
+    throw std::runtime_error(std::string(where) + ": ligandAtom metadata shorter than tokens");
+}
 inline std::vector<int> boltzTokens(const ConstraintTokens& t, const ResolvedEnd& end, const std::string& where) {
+  const bool ligand = end.asym >= t.polymerChains;
+  validateConstraintTokens(t, ligand, "boltzTokens");
   if (end.asym < 0) throw std::runtime_error(where + " " + describeEnd(end) + " names no token of the input");
-  bool ligand = end.asym >= t.polymerChains, hasAtom = end.hasAtom && !end.atom.empty();
+  const bool hasAtom = end.hasAtom && !end.atom.empty();
   if (ligand && !hasAtom) throw std::runtime_error(where + " " + describeEnd(end) + ": a ligand token is named by its atom");
   if (!ligand && hasAtom)
     throw std::runtime_error(where + " " + describeEnd(end) + ": boltz2 conditions polymer residues, not atoms");
@@ -198,6 +209,7 @@ inline std::vector<int> boltzTokens(const ConstraintTokens& t, const ResolvedEnd
   return hit;
 }
 inline std::vector<int> binderTokens(const ConstraintTokens& t, int binder, const std::string& where) {
+  validateConstraintTokens(t, false, "binderTokens");
   if (binder < 0) throw std::runtime_error(where + ": binder chain " + std::to_string(binder) + " has no token");
   std::vector<int> out;
   for (int i = 0; i < t.tokens; ++i) if (t.asym[i] == binder) out.push_back(i);
@@ -207,8 +219,9 @@ inline std::vector<int> binderTokens(const ConstraintTokens& t, int binder, cons
 // boltz2's contact_conditioning (classes) and contact_threshold, n x n
 inline void boltz2ConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
                                      std::vector<int>& classes, std::vector<float>& threshold) {
+  validateConstraintTokens(t, false, "boltz2ConstraintFeatures");
   int n = t.tokens;
-  if (n < 0 || (n > 0 && (size_t)n > std::vector<int>().max_size() / (size_t)n))
+  if (n > 0 && (size_t)n > std::vector<int>().max_size() / (size_t)n)
     throw std::runtime_error("boltz2ConstraintFeatures: invalid token count");
   classes.assign((size_t)n * n, CC_UNSELECTED);
   threshold.assign((size_t)n * n, 0.f);
@@ -224,6 +237,8 @@ inline void boltz2ConstraintFeatures(const ConstraintTokens& t, const std::vecto
   for (size_t k = 0; k < cs.size(); ++k) {
     if (cs[k].kind != Constraint::Pocket) continue;
     std::string where = "constraints[" + std::to_string(k) + "] pocket";
+    if (!constraintDistanceOk(cs[k].maxDistance))
+      throw std::runtime_error("constraint maxDistance must be a finite positive float");
     auto binder = binderTokens(t, cs[k].binder, where);
     for (auto& end : cs[k].contacts)
       for (int p : boltzTokens(t, end, where))
@@ -231,6 +246,8 @@ inline void boltz2ConstraintFeatures(const ConstraintTokens& t, const std::vecto
   }
   for (size_t k = 0; k < cs.size(); ++k) {
     if (cs[k].kind != Constraint::Contact) continue;
+    if (!constraintDistanceOk(cs[k].maxDistance))
+      throw std::runtime_error("constraint maxDistance must be a finite positive float");
     int i = boltzTokens(t, cs[k].token1, "constraints[" + std::to_string(k) + "] token1")[0];
     int j = boltzTokens(t, cs[k].token2, "constraints[" + std::to_string(k) + "] token2")[0];
     set(i, j, CC_CONTACT, cs[k].maxDistance); set(j, i, CC_CONTACT, cs[k].maxDistance);
@@ -317,8 +334,9 @@ inline void boltz2ForcePairs(const ConstraintTokens& t, const std::vector<Constr
 // chai-1's TokenDistanceRestraint and TokenPairPocketRestraint, n x n, -1 where none
 inline void chai1ConstraintFeatures(const ConstraintTokens& t, const std::vector<Constraint>& cs,
                                     std::vector<float>& contact, std::vector<float>& pocket) {
+  validateConstraintTokens(t, false, "chai1ConstraintFeatures");
   int n = t.tokens;
-  if (n < 0 || (n > 0 && (size_t)n > std::vector<float>().max_size() / (size_t)n))
+  if (n > 0 && (size_t)n > std::vector<float>().max_size() / (size_t)n)
     throw std::runtime_error("chai1ConstraintFeatures: invalid token count");
   static const std::string letters = "ARNDCQEGHILKMFPSTWYVX";
   auto residue = [&](const ResolvedEnd& end, const std::string& where) {
