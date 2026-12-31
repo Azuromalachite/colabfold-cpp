@@ -226,6 +226,11 @@ struct Walk {
     }
   }
 
+  const Slot* findShapedSlot(std::string_view key) const noexcept {
+    const Slot* sl = findSlot(key);
+    return (sl && sl->dims) ? sl : nullptr;
+  }
+
   void buildIndex(const DnOverlay* ov) {
     const size_t n = S.shape.size() + S.appended.size() + (ov ? ov->entries.size() : 0);
     size_t cap = 64;
@@ -253,8 +258,7 @@ struct Walk {
   Walk& operator=(Walk&&) = delete;
 
   bool has(std::string_view n) const noexcept {
-    const Slot* sl = findSlot(n);
-    return sl != nullptr && sl->dims != nullptr;
+    return findShapedSlot(n) != nullptr;
   }
   const std::vector<long long>& dimsFromSlot(const Slot* sl, std::string_view n) const {
     if (!sl || !sl->dims || sl->dims->empty())
@@ -326,7 +330,7 @@ struct Walk {
     wholeSlot(p, path, {}, src, findSlot(src));
   }
   void wholeIfPresent2(std::string_view p, std::string_view path, std::string_view src) {
-    if (const Slot* sl = findSlot(src)) if (sl->dims) wholeSlot(p, path, {}, src, sl);
+    if (const Slot* sl = findShapedSlot(src)) wholeSlot(p, path, {}, src, sl);
   }
   void stackedSlot(std::string_view p, std::string_view mid, std::string_view leaf,
                    std::string_view src, const Slot* sl, long long index, int dimsArg = 1) {
@@ -352,7 +356,7 @@ struct Walk {
   };
   CachedSlot cacheSlot(std::string_view src, int dimsArg = 1) const {
     CachedSlot c;
-    c.slot = findSlot(src);
+    c.slot = findShapedSlot(src);
     if (!c.slot || !c.slot->dims || c.slot->dims->empty()) return c;
     const auto& shape = *c.slot->dims;
     if (dimsArg < 1 || shape.size() < static_cast<size_t>(dimsArg)) return c;
@@ -362,7 +366,8 @@ struct Walk {
       if (shape[0] < 0 || shape[1] < 0 || (shape[0] > 0 && shape[1] > LLONG_MAX / shape[0])) ok = false;
       else count = shape[0] * shape[1];
     } else {
-      count = shape[0];
+      if (shape[0] < 0) ok = false;
+      else count = shape[0];
     }
     long long stride = 1;
     for (size_t k = static_cast<size_t>(dimsArg); ok && k < shape.size(); ++k) {
@@ -395,7 +400,7 @@ struct Walk {
   }
   void stackedIfPresent3(std::string_view p, std::string_view mid, std::string_view leaf,
                          std::string_view src, long long index, int dimsArg = 1) {
-    if (const Slot* sl = findSlot(src)) stackedSlot(p, mid, leaf, src, sl, index, dimsArg);
+    if (const Slot* sl = findShapedSlot(src)) stackedSlot(p, mid, leaf, src, sl, index, dimsArg);
   }
   void sliceLine(std::string_view p, std::string_view path, std::string_view src, long long off, long long stride) {
     LineBuf lb;
@@ -410,7 +415,13 @@ struct Walk {
   // [rows, cols] and the appended record ([2, cols] under the rows, or [rows, 2] beside the columns), as two `p v`
   // views of one tensor
   void appendedWhole(const std::string& p, const std::string& src, const Shapes::Appended& a) {
-    const long long R = a.rows, C = a.cols, n = a.columns ? R * (C + 2) : (R + 2) * C;
+    if (a.rows < 0 || a.cols < 0) throw std::runtime_error("negative dimension in " + p);
+    if (a.columns && a.cols > LLONG_MAX - 2) throw std::runtime_error("shape size overflow in " + p);
+    if (!a.columns && a.rows > LLONG_MAX - 2) throw std::runtime_error("shape size overflow in " + p);
+    const long long R = a.rows, C = a.cols;
+    const long long dstCols = a.columns ? C + 2 : C;
+    const long long n = a.columns ? mulChecked(R, dstCols, p) : mulChecked(R + 2, C, p);
+    const long long rc = mulChecked(R, C, p);
     auto view = [&](long long r, long long c, long long dst, long long dstRow, std::string_view from, long long fromRow) {
       LineBuf lb;
       lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(n);
@@ -419,17 +430,17 @@ struct Walk {
       lb.put(" 1 ", 3); lb.put(from); lb.put(" 0 ", 3); lb.putLL(fromRow); lb.put(" 1", 2);
       lb.finish(lines);
     };
-    if (a.columns) { view(R, C, 0, C + 2, src, C); view(R, 2, C, C + 2, a.dn, 2); }
-    else { view(R, C, 0, C, src, C); view(2, C, R * C, C, a.dn, C); }
+    if (a.columns) { view(R, C, 0, dstCols, src, C); view(R, 2, C, dstCols, a.dn, 2); }
+    else { view(R, C, 0, C, src, C); view(2, C, rc, C, a.dn, C); }
   }
   void stacked(const std::string& p, const std::string& src, long long index, int dimsArg = 1) {
     stackedSlot(p, {}, {}, src, findSlot(src), index, dimsArg);
   }
   void stackedIfPresent(const std::string& p, const std::string& src, long long index, int dimsArg = 1) {
-    if (const Slot* sl = findSlot(src)) if (sl->dims) stackedSlot(p, {}, {}, src, sl, index, dimsArg);
+    if (const Slot* sl = findShapedSlot(src)) stackedSlot(p, {}, {}, src, sl, index, dimsArg);
   }
   void wholeIfPresent(const std::string& p, const std::string& src) {
-    if (const Slot* sl = findSlot(src)) if (sl->dims) wholeSlot(p, {}, {}, src, sl);
+    if (const Slot* sl = findShapedSlot(src)) wholeSlot(p, {}, {}, src, sl);
   }
   void zeros2(std::string_view p, std::string_view path, long long n) {
     LineBuf lb;
@@ -446,8 +457,9 @@ struct Walk {
   void ones(const std::string& p, long long n) { ones2(p, {}, n); }
   // a per-block LayerNorm scale folded into its projection, one block's [C, H]: proj[c, h] * scale[c]
   void fold2(const std::string& p, long long C, long long H, const std::string& scale, long long sOff, const std::string& proj, long long pOff) {
+    const long long ch = mulChecked(C, H, p);
     LineBuf lb;
-    lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(C * H);
+    lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(ch);
     lb.put(" x 2 ", 5); lb.putLL(C); lb.put(' '); lb.putLL(H);
     lb.put(" 0 ", 3); lb.putLL(H); lb.put(" 1 ", 3);
     lb.put(scale); lb.put(' '); lb.putLL(sOff); lb.put(" 1 0 ", 5);
@@ -457,12 +469,15 @@ struct Walk {
   // ...and B blocks of it packed [C, B, H]
   void fold3(const std::string& p, long long C, long long B, long long H, const std::string& scale, long long sOff, const std::string& proj,
              long long pOff) {
+    const long long bh = mulChecked(B, H, p);
+    const long long ch = mulChecked(C, H, p);
+    const long long cbh = mulChecked(C, bh, p);
     LineBuf lb;
-    lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(C * B * H);
+    lb.put("p ", 2); lb.put(p); lb.put(' '); lb.putLL(cbh);
     lb.put(" x 3 ", 5); lb.putLL(C); lb.put(' '); lb.putLL(B); lb.put(' '); lb.putLL(H);
-    lb.put(" 0 ", 3); lb.putLL(B * H); lb.put(' '); lb.putLL(H); lb.put(" 1 ", 3);
+    lb.put(" 0 ", 3); lb.putLL(bh); lb.put(' '); lb.putLL(H); lb.put(" 1 ", 3);
     lb.put(scale); lb.put(' '); lb.putLL(sOff); lb.put(" 1 ", 3); lb.putLL(C); lb.put(" 0 ", 3);
-    lb.put(proj); lb.put(' '); lb.putLL(pOff); lb.put(' '); lb.putLL(H); lb.put(' '); lb.putLL(C * H); lb.put(" 1", 2);
+    lb.put(proj); lb.put(' '); lb.putLL(pOff); lb.put(' '); lb.putLL(H); lb.put(' '); lb.putLL(ch); lb.put(" 1", 2);
     lb.finish(lines);
   }
   void raw(const std::string& line) { lines.push_back(line); }
@@ -532,9 +547,9 @@ inline PairTrackCache buildPairTrackCache(const Walk& w, std::string_view root) 
     }
   }
   key.assign(root.data(), rootLen); key.append("/pair_attention1/q_projection/weights");
-  c.qSlot = w.findSlot(key);
+  c.qSlot = w.findShapedSlot(key);
   c.attention = (c.qSlot != nullptr);
-  if (c.attention && !c.qSlot->dims->empty() && c.qSlot->dims->size() >= 3) {
+  if (c.attention && c.qSlot->dims && !c.qSlot->dims->empty() && c.qSlot->dims->size() >= 3) {
     c.gridHeads = (*c.qSlot->dims)[1];
     c.gridDimension = (*c.qSlot->dims)[2];
     static constexpr std::string_view kAttnDirs[2] = {"pair_attention1/", "pair_attention2/"};
@@ -584,9 +599,9 @@ inline void emitPairTrack(Walk& w, const std::string& p, std::string_view root, 
       w.stackedFast(p, kTriMids[i], kTriOut[j], c.tri[i][j], root, '/', srcLeaves[j], index);
   }
   if (c.attention) {
-    if (c.qSlot->dims->empty() || c.qSlot->dims->size() < 3) {
+    if (!c.qSlot || !c.qSlot->dims || c.qSlot->dims->empty() || c.qSlot->dims->size() < 3) {
       w.keyBuf_.assign(root); w.keyBuf_.append("/pair_attention1/q_projection/weights");
-      if (c.qSlot->dims->empty()) w.dimsFromSlot(c.qSlot, w.keyBuf_);
+      if (!c.qSlot || !c.qSlot->dims || c.qSlot->dims->empty()) w.dimsFromSlot(c.qSlot, w.keyBuf_);
       throw std::runtime_error(w.keyBuf_ + " has rank < 3");
     }
     static constexpr std::string_view kAttnMids[2] = {".pairAttention1.", ".pairAttention2."};
@@ -920,7 +935,10 @@ inline void affinityModuleWeights(Walk& w, const std::string& p, const std::stri
   };
   const auto& ln = w.dims(stack + "/triangle_multiplication_outgoing/left_norm_input/scale");
   const auto& in1 = w.dims(scope + "/s_to_z_prod_in1/weights");
+  if (ln.size() < 2 || in1.size() < 2)
+    throw std::runtime_error(p + ": affinity weight has rank < 2");
   const long long blocks = ln[0];
+  if (blocks < 0) throw std::runtime_error(p + ": negative affinity block count");
   w.numInt2(p, ".pairChannels", ln[1]);
   if (in1[1] != ln[1]) throw std::runtime_error(p + ": s_to_z must project single onto the pair width");
   w.numInt2(p, ".singleChannels", in1[0]);
@@ -1077,6 +1095,7 @@ inline void trunkWeights(Walk& w, const Dialect& d, bool& dialectWritten) {
       }
     }
     const auto& in = w.dims(EVO + "/trunk_pair_in/weights");
+    if (in.size() < 2) throw std::runtime_error(EVO + "/trunk_pair_in/weights has rank < 2");
     w.numInt2("trunk.trunkPairChannels", {}, in[1]);
     w.whole2("trunk.trunkPairIn", {}, EVO + "/trunk_pair_in/weights");
     w.whole2("trunk.trunkPairOut", {}, EVO + "/trunk_pair_out/weights");
@@ -1271,11 +1290,12 @@ inline void pairNormScales(Walk& w, const std::string& p, const PairNorm& n) {
   }
 }
 inline void pairNormProjections(Walk& w, const std::string& p, const PairNorm& n) {
+  const long long ch = n.perBlock ? mulChecked(n.C, n.H, n.projName) : 0;
   std::string q; q.reserve(p.size() + 12); q.assign(p); q.push_back('.');
   const size_t base = q.size();
-  for (int b = 0; b < n.blocks; ++b) {
+  for (long long b = 0; b < n.blocks; ++b) {
     q.resize(base); appendLL(q, b);
-    if (n.perBlock) w.fold2(q, n.C, n.H, n.scaleName, b * n.C, n.projName, b * n.C * n.H); else w.whole(q, n.projName);
+    if (n.perBlock) w.fold2(q, n.C, n.H, n.scaleName, mulChecked(b, n.C, n.scaleName), n.projName, mulChecked(b, ch, n.projName)); else w.whole(q, n.projName);
   }
 }
 
@@ -1305,7 +1325,7 @@ inline void atomBlockWith(Walk& w, const std::string& p, const std::string& root
     key.assign(root.data(), rootLen); key.append("q_projection/weights");
     const auto& q = w.dims(key);
     long long n = 1;
-    for (size_t k = 1; k < q.size(); ++k) n *= q[k];
+    for (size_t k = 1; k < q.size(); ++k) n = mulCheckedSv(n, q[k], key);
     w.zeros2(p, ".gatingQuery", n);
   } else at("gatingQuery", "gating_query/weights");
   maybe("queryLayerNormScale", "query_layer_norm/scale"); maybe("queryLayerNormOffset", "query_layer_norm/offset");
@@ -1328,8 +1348,8 @@ inline void atomBlockWith(Walk& w, const std::string& p, const std::string& root
 }
 
 inline void constantAtomBias(Walk& w, const std::string& p, const std::string& a, const std::string& b) {
-  const Walk::Slot* sa = w.findSlot(a);
-  const Walk::Slot* sb = w.findSlot(b);
+  const Walk::Slot* sa = w.findShapedSlot(a);
+  const Walk::Slot* sb = w.findShapedSlot(b);
   if (sa && sb) throw std::runtime_error("this bundle carries " + a + " and " + b + "; they are the same term and a checkpoint with both is a converter bug, not a sum");
   if (sa) w.wholeSlot(p, {}, {}, a, sa);
   else if (sb) w.wholeSlot(p, {}, {}, b, sb);
@@ -1434,6 +1454,8 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   if (projShape.size() < static_cast<size_t>(perBlockPair ? 4 : 2) || projShape[0] <= 0)
     throw std::runtime_error(projectionName + " has invalid shape for diffusion pair projection");
   const long long superBlocks = projShape[0], projectionStride = w.size(projectionName) / superBlocks;
+  if (superBlocks > (LLONG_MAX - 3) / 4)
+    throw std::runtime_error(projectionName + ": superBlocks overflow");
   const bool chai = d.is("chaiAtomStack");
   const std::string tx = txStackFor(perBlockPair);
   const size_t txLen = tx.size();
@@ -1466,7 +1488,7 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   if (perBlockPair) w.ones2(t, ".pairInputLayerNormScale", foldChannels);
   else w.whole2(t, ".pairInputLayerNormScale", TX + "/pair_input_layer_norm/scale");
   long long chaiGatingN = 1;
-  if (chai) for (size_t k = 2; k < q.size(); ++k) chaiGatingN *= q[k];
+  if (chai) for (size_t k = 2; k < q.size(); ++k) chaiGatingN = mulCheckedSv(chaiGatingN, q[k], tx + "q_projection/weights");
   const long long foldB = perBlockPair ? w.dim(scaleName, 1) : 0;
   const long long foldBC = perBlockPair ? mulCheckedSv(foldB, foldChannels, scaleName) : 0;
   const long long foldH = perBlockPair ? projShape[3] : 0;
@@ -1506,7 +1528,8 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
         w.stackedFast(bp, ".", path, txSlots[slotIdx], tx, 0, kTxLeaves[slotIdx], index, 2);
       };
       auto maybeTx = [&](std::string_view path, int slotIdx) {
-        if (txSlots[slotIdx].slot) w.stackedFast(bp, ".", path, txSlots[slotIdx], tx, 0, kTxLeaves[slotIdx], index, 2);
+        if (txSlots[slotIdx].slot && txSlots[slotIdx].slot->dims)
+          w.stackedFast(bp, ".", path, txSlots[slotIdx], tx, 0, kTxLeaves[slotIdx], index, 2);
       };
       auto opt = [&](std::string_view path, int slotIdx) { if (chai) maybeTx(path, slotIdx); else at(path, slotIdx); };
       opt("SingleCondLayerNormScale", 0); at("SingleCondScaleWeights", 1);
@@ -1538,7 +1561,7 @@ inline void diffusionWeights(Walk& w, const std::string& p, const Dialect& d, bo
   // ATOM_PAIR_COND_SPLIT; a blob without one binds the unsuffixed name)
   auto TEone = [&](std::string_view path, std::string_view name) {
     key.assign(HEAD); key.push_back('/'); key.append(name); key.append("_1/weights");
-    if (const Walk::Slot* sl = w.findSlot(key)) {
+    if (const Walk::Slot* sl = w.findShapedSlot(key)) {
       w.wholeSlot(e, path, {}, key, sl);
     } else {
       key.resize(HEAD.size() + 1 + name.size()); key.append("/weights");
@@ -1699,7 +1722,7 @@ inline void targetFeatureWeights(Walk& w, const std::string& p, const Dialect& d
   };
   auto Wone = [&](std::string_view path, std::string_view leaf) {
     key.assign(root); key.push_back('_'); key.append(leaf); key.append("_1/weights");
-    if (const Walk::Slot* sl = w.findSlot(key)) {
+    if (const Walk::Slot* sl = w.findShapedSlot(key)) {
       w.wholeSlot(p, path, {}, key, sl);
     } else {
       key.resize(root.size() + 1 + leaf.size()); key.append("/weights");
