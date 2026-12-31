@@ -12,10 +12,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -409,6 +411,62 @@ void runBench() {
   }
 }
 
+// Golden FNV-1a digests of the featurised Entries for every parity case above.
+// runParity() only prints these; without this table a changed featuriser output
+// changes the printed digest and the test still passes.
+//
+// These hold for the documented compile command, whose -ffp-contract=off is
+// load-bearing: makeSynthBatch builds refPos as `(float)(rng() % 1000) * 0.01f
+// - 5.f`, which contracts to an FMA when the flag is omitted and moves all
+// three structural_* digests. A structural_* mismatch is therefore a build-flag
+// check first. The digests are otherwise target-independent (ints, strings,
+// memcpy'd floats, and chiral angles quantised to the sign of a double
+// determinant) and were verified identical on arm64 and x86_64.
+//
+// To regenerate after an intended featuriser change, run --dump=<file>: the dump
+// is written before the check below reports the mismatch. Review that diff and
+// paste the new digests here deliberately.
+const std::pair<const char*, const char*> kGoldenParity[] = {
+    {"esmId", "1b78f21da006084e"},
+    {"contact_classes", "f4682a2a9d72b9bd"},
+    {"esm2_inputs", "adf6492d62d470b4"},
+    {"esm2_gapped", "ad6c096d96863d5c"},
+    {"chiral_500", "5a510253e24d1762"},
+    {"chiral_empty", "1fe48383094dce12"},
+    {"structural_nobonds", "b7b8e421266d9184"},
+    {"structural_bonds", "b2bfe21cb402b5f1"},
+    {"structural_nocyclic", "e77aaf48776a62ea"},
+};
+
+// Every golden line must be present with its exact digest, and no parity line may
+// be missing or unexpected: a renamed or dropped case must fail, not pass quietly.
+int checkGoldenParity(const std::string& text) {
+  std::map<std::string, std::string> got;
+  std::istringstream in(text);
+  std::string name, digest;
+  while (in >> name >> digest) got[name] = digest;
+  int bad = 0;
+  for (const auto& [label, want] : kGoldenParity) {
+    auto it = got.find(label);
+    if (it == got.end()) {
+      std::fprintf(stderr, "FAIL parity: no digest emitted for %s\n", label);
+      ++bad;
+      continue;
+    }
+    if (it->second != want) {
+      std::fprintf(stderr, "FAIL parity: %s digest %s, expected %s\n",
+                   label, it->second.c_str(), want);
+      ++bad;
+    }
+    got.erase(it);
+  }
+  for (const auto& [label, digest] : got) {
+    std::fprintf(stderr, "FAIL parity: unexpected digest line %s %s\n", label.c_str(), digest.c_str());
+    ++bad;
+  }
+  return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -419,14 +477,20 @@ int main(int argc, char** argv) {
     if (a == "--bench") bench = true;
     else if (a.rfind("--dump=", 0) == 0) dumpPath = a.substr(7);
   }
-  if (!dumpPath.empty()) {
-    std::ofstream out(dumpPath, std::ios::binary);
-    runParity(out);
-    if (!out) { std::fprintf(stderr, "Failed writing %s\n", dumpPath.c_str()); return 1; }
-  } else {
+  {
     std::ostringstream oss;
     runParity(oss);
-    std::printf("%s", oss.str().c_str());
+    if (!dumpPath.empty()) {
+      std::ofstream out(dumpPath, std::ios::binary);
+      out << oss.str();
+      if (!out) { std::fprintf(stderr, "Failed writing %s\n", dumpPath.c_str()); return 1; }
+    } else {
+      std::printf("%s", oss.str().c_str());
+    }
+    if (const int bad = checkGoldenParity(oss.str())) {
+      std::fprintf(stderr, "af3_extras_perf_parity_test: %d parity digest mismatch(es)\n", bad);
+      return 1;
+    }
   }
   if (bench) {
     std::printf("\n=== BENCHMARKS (med of 11 after 2 warmups) ===\n");
