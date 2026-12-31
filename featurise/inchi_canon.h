@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -2272,6 +2273,10 @@ namespace lf::chem::inchi {
 // shared/chem/inchi-canon.js for the meaning of every field of `comp` and of the result).
 inline Numbering canonicalNumbering(const Comp& comp) {
   using namespace detail;
+  if (comp.atoms.size() > (size_t)MAX_ATOMS ||
+      comp.tgroups.size() > (size_t)MAX_ATOMS - comp.atoms.size()) {
+    throw std::runtime_error("inchi-canon: component exceeds MAX_ATOMS");
+  }
   const int numAtoms = (int)comp.atoms.size();
   const std::vector<CompTGroup>& tgroups = comp.tgroups;
   // GetBaseCanonRanking takes the tautomeric (Base) pass when there are t-groups OR when normalisation moved
@@ -2281,6 +2286,7 @@ inline Numbering canonicalNumbering(const Comp& comp) {
   const int numMax = numAtTg;
   if (numAtoms == 0) return Numbering();
 
+  std::vector<int> seenNeighbor(numAtoms, -1);
   for (int i = 0; i < numAtoms; i += 1) {
     const int g = comp.atoms[i].endpoint;
     if (g < 0 || g > (int)tgroups.size())
@@ -2289,6 +2295,18 @@ inline Numbering canonicalNumbering(const Comp& comp) {
       if (j < 0 || j >= numAtoms || j == i)
         throw std::runtime_error("inchi-canon: atom " + std::to_string(i) + " has invalid neighbor " +
                                  std::to_string(j));
+      if (seenNeighbor[j] == i)
+        throw std::runtime_error("inchi-canon: atom " + std::to_string(i) + " has duplicate neighbor " +
+                                 std::to_string(j));
+      seenNeighbor[j] = i;
+    }
+  }
+  for (int i = 0; i < numAtoms; i += 1) {
+    for (int j : comp.atoms[i].neighbors) {
+      const auto& back = comp.atoms[j].neighbors;
+      if (std::find(back.begin(), back.end(), i) == back.end())
+        throw std::runtime_error("inchi-canon: asymmetric neighbor edge between " + std::to_string(i) +
+                                 " and " + std::to_string(j));
     }
   }
   // nEndpointAtomNumber: each t-group's endpoints by atom index (CountTautomerGroups)
@@ -2299,10 +2317,17 @@ inline Numbering canonicalNumbering(const Comp& comp) {
   }
   for (size_t g = 0; g < tgroups.size(); ++g) {
     const auto& t = tgroups[g];
-    if (t.endpoints && t.endpoints->size() != tgEndpoints[g].size()) {
-      throw std::runtime_error("inchi-canon: t-group " + std::to_string(g + 1) + " lists " +
-                               std::to_string(t.endpoints->size()) + " endpoints, atoms say " +
-                               std::to_string(tgEndpoints[g].size()));
+    if (t.endpoints) {
+      for (int ep : *t.endpoints) {
+        if (ep < 0 || ep >= numAtoms)
+          throw std::runtime_error("inchi-canon: t-group " + std::to_string(g + 1) +
+                                   " has out-of-range endpoint " + std::to_string(ep));
+      }
+      if (t.endpoints->size() != tgEndpoints[g].size()) {
+        throw std::runtime_error("inchi-canon: t-group " + std::to_string(g + 1) + " lists " +
+                                 std::to_string(t.endpoints->size()) + " endpoints, atoms say " +
+                                 std::to_string(tgEndpoints[g].size()));
+      }
     }
   }
 
@@ -7421,7 +7446,10 @@ inline std::vector<HillTerm> hillTerms(const std::vector<std::string>& atoms, in
     return it == keys.end() ? 0 : counts[it - keys.begin()];
   };
   std::vector<HillTerm> terms;
-  const int totalH = numH + countOf("H");
+  const int64_t totalH64 = (int64_t)numH + (int64_t)countOf("H");
+  if (totalH64 < 0 || totalH64 > std::numeric_limits<int>::max())
+    throw std::runtime_error("inchi-canon: hydrogen count overflow");
+  const int totalH = (int)totalH64;
   const bool hasC = std::find(keys.begin(), keys.end(), "C") != keys.end();
   if (hasC) {
     terms.push_back({"C", countOf("C")});
@@ -7445,12 +7473,16 @@ inline std::vector<HillTerm> hillTerms(const std::vector<std::string>& atoms, in
   return terms;
 }
 
-struct HillCompare { int ret = 0, numH1 = 0, numH2 = 0; };
+inline int cmpInt(int a, int b) noexcept { return a < b ? -1 : (a > b ? 1 : 0); }
+inline int cmpI64(int64_t a, int64_t b) noexcept { return a < b ? -1 : (a > b ? 1 : 0); }
+inline int cmpSize(size_t a, size_t b) noexcept { return a < b ? -1 : (a > b ? 1 : 0); }
+
+struct HillCompare { int ret = 0; int64_t numH1 = 0, numH2 = 0; };
 
 // CompareHillFormulasNoH (ichimake.c): returns [ret, numH1, numH2].
 inline HillCompare compareHillFormulasNoH(const std::vector<HillTerm>& t1, const std::vector<HillTerm>& t2) {
-  int numH1 = 0;
-  int numH2 = 0;
+  int64_t numH1 = 0;
+  int64_t numH2 = 0;
   size_t i1 = 0;
   size_t i2 = 0;
   const HillTerm END{"Zzz", 99999};
@@ -7458,19 +7490,19 @@ inline HillCompare compareHillFormulasNoH(const std::vector<HillTerm>& t1, const
     bool end1 = !(i1 < t1.size());
     HillTerm e1 = end1 ? END : t1[i1++];
     if (!end1 && e1.first == "H") {
-      numH1 += e1.second;
+      numH1 += (int64_t)e1.second;
       end1 = !(i1 < t1.size());
       e1 = end1 ? END : t1[i1++];
     }
     bool end2 = !(i2 < t2.size());
     HillTerm e2 = end2 ? END : t2[i2++];
     if (!end2 && e2.first == "H") {
-      numH2 += e2.second;
+      numH2 += (int64_t)e2.second;
       end2 = !(i2 < t2.size());
       e2 = end2 ? END : t2[i2++];
     }
     if (e1.first != e2.first) return HillCompare{e1.first < e2.first ? -1 : 1, numH1, numH2};
-    if (e2.second - e1.second) return HillCompare{e2.second - e1.second, numH1, numH2};
+    if (const int c = cmpInt(e2.second, e1.second)) return HillCompare{c, numH1, numH2};
     if (end1 || end2) return HillCompare{0, numH1, numH2};
   }
 }
@@ -7486,6 +7518,8 @@ struct SortKey {
 
 // The INChI fields CompINChI2 reads, from a component as parseInchi would return it.
 inline SortKey inchiSortKey(const OrderComponent& c) {
+  if (c.atoms.size() >= (size_t)std::numeric_limits<int>::max())
+    throw std::runtime_error("inchi-canon: component atom count overflow");
   const int n = (int)c.atoms.size();
   if (c.fixedH.size() < c.atoms.size())
     throw std::runtime_error("inchi-canon: fixedH shorter than atoms");
@@ -7514,26 +7548,46 @@ inline SortKey inchiSortKey(const OrderComponent& c) {
     for (int x : below) k.ct.push_back(x + 1);
   }
   if (!c.groups.empty()) {
+    if (c.groups.size() > (size_t)std::numeric_limits<int>::max())
+      throw std::runtime_error("inchi-canon: tautomer group count overflow");
     k.taut.push_back((int)c.groups.size());
     for (const auto& g : c.groups) {
+      if (g.endpoints.size() > (size_t)(std::numeric_limits<int>::max() - 2))
+        throw std::runtime_error("inchi-canon: tautomer group endpoint count overflow");
       k.taut.push_back((int)g.endpoints.size() + 2);
       k.taut.push_back(g.hydrogens);
       k.taut.push_back(g.minus);
       Ints eps = g.endpoints;
       std::sort(eps.begin(), eps.end());
-      for (int e : eps) k.taut.push_back(e + 1);
+      for (int e : eps) {
+        if (e < 0 || e == std::numeric_limits<int>::max())
+          throw std::runtime_error("inchi-canon: tautomer endpoint index out of range");
+        k.taut.push_back(e + 1);
+      }
     }
   }
-  int numH = 0;
-  for (int h : c.fixedH) numH += h;
-  for (const auto& g : c.groups) numH += g.hydrogens;
+  int64_t numH = 0;
+  for (int h : c.fixedH) {
+    if (h < 0 || numH > (int64_t)std::numeric_limits<int>::max() - (int64_t)h)
+      throw std::runtime_error("inchi-canon: hydrogen count overflow");
+    numH += (int64_t)h;
+  }
+  for (const auto& g : c.groups) {
+    if (g.hydrogens < 0 || numH > (int64_t)std::numeric_limits<int>::max() - (int64_t)g.hydrogens)
+      throw std::runtime_error("inchi-canon: hydrogen count overflow");
+    numH += (int64_t)g.hydrogens;
+  }
   k.numHPerAtom = c.fixedH;
-  k.hill = hillTerms(c.atoms, numH);
+  k.hill = hillTerms(c.atoms, (int)numH);
   for (const auto& t : c.stereoCentres) {
+    if (t.atom < 0 || t.atom == std::numeric_limits<int>::max())
+      throw std::runtime_error("inchi-canon: stereo centre atom index out of range");
     k.stereo.nNumber.push_back(t.atom + 1);
     k.stereo.t_parity.push_back(stereoParity(t.parity));
   }
   for (const auto& b : c.stereoBonds) {
+    if (b.a < 0 || b.b < 0 || b.a == std::numeric_limits<int>::max() || b.b == std::numeric_limits<int>::max())
+      throw std::runtime_error("inchi-canon: stereo bond atom index out of range");
     k.stereo.nBondAtom1.push_back(std::max(b.a, b.b) + 1);
     k.stereo.nBondAtom2.push_back(std::min(b.a, b.b) + 1);
     k.stereo.b_parity.push_back(stereoParity(b.parity));
@@ -7545,21 +7599,21 @@ inline SortKey inchiSortKey(const OrderComponent& c) {
 
 // CompareInchiStereo (ichimake.c), no relative/racemic flags.
 inline int compareInchiStereo(const SortStereo& s1, const SortStereo& s2) {
-  int num = (int)std::min(s2.b_parity.size(), s1.b_parity.size());
+  size_t num = std::min(s2.b_parity.size(), s1.b_parity.size());
   int ret;
-  for (int i = 0; i < num; i += 1) {
-    if ((ret = s2.nBondAtom1[i] - s1.nBondAtom1[i])) return ret;
-    if ((ret = s2.nBondAtom2[i] - s1.nBondAtom2[i])) return ret;
-    if ((ret = s2.b_parity[i] - s1.b_parity[i])) return ret;
+  for (size_t i = 0; i < num; i += 1) {
+    if ((ret = cmpInt(s2.nBondAtom1[i], s1.nBondAtom1[i]))) return ret;
+    if ((ret = cmpInt(s2.nBondAtom2[i], s1.nBondAtom2[i]))) return ret;
+    if ((ret = cmpInt(s2.b_parity[i], s1.b_parity[i]))) return ret;
   }
-  ret = (int)s2.b_parity.size() - (int)s1.b_parity.size();
+  ret = cmpSize(s2.b_parity.size(), s1.b_parity.size());
   if (ret) return ret;
-  num = (int)std::min(s2.nNumber.size(), s1.nNumber.size());
-  for (int i = 0; i < num; i += 1) {
-    if ((ret = s2.nNumber[i] - s1.nNumber[i])) return ret;
-    if ((ret = s2.t_parity[i] - s1.t_parity[i])) return ret;
+  num = std::min(s2.nNumber.size(), s1.nNumber.size());
+  for (size_t i = 0; i < num; i += 1) {
+    if ((ret = cmpInt(s2.nNumber[i], s1.nNumber[i]))) return ret;
+    if ((ret = cmpInt(s2.t_parity[i], s1.t_parity[i]))) return ret;
   }
-  if ((ret = (int)s2.nNumber.size() - (int)s1.nNumber.size())) return ret;
+  if ((ret = cmpSize(s2.nNumber.size(), s1.nNumber.size()))) return ret;
   return (s2.nCompInv2Abs < 0 ? 1 : 0) - (s1.nCompInv2Abs < 0 ? 1 : 0);
 }
 
@@ -7568,25 +7622,25 @@ inline int compINChI2(const SortKey& i1, const SortKey& i2) {
   const HillCompare h = compareHillFormulasNoH(i1.hill, i2.hill);
   int ret = h.ret;
   if (ret) return ret;
-  if ((ret = i2.n - i1.n)) return ret;
+  if ((ret = cmpInt(i2.n, i1.n))) return ret;
   for (int i = 0; i < i1.n; i += 1)
-    if ((ret = i2.z[i] - i1.z[i])) return ret;
-  if ((ret = (int)i2.ct.size() - (int)i1.ct.size())) return ret;
+    if ((ret = cmpInt(i2.z[i], i1.z[i]))) return ret;
+  if ((ret = cmpSize(i2.ct.size(), i1.ct.size()))) return ret;
   for (size_t i = 0; i < i2.ct.size(); i += 1)
-    if ((ret = i2.ct[i] - i1.ct[i])) return ret;
-  if ((ret = h.numH2 - h.numH1)) return ret;
+    if ((ret = cmpInt(i2.ct[i], i1.ct[i]))) return ret;
+  if ((ret = cmpI64(h.numH2, h.numH1))) return ret;
   for (int i = 0; i < i1.n; i += 1) {
     const int h1 = i1.numHPerAtom[i];
     const int h2 = i2.numHPerAtom[i];
-    if (h2 != h1) return !h2 ? 1 : !h1 ? -1 : h2 - h1;
+    if (h2 != h1) return !h2 ? 1 : !h1 ? -1 : cmpInt(h2, h1);
   }
   // CompareTautNonIsoPartOfINChI
-  if ((ret = (int)i2.taut.size() - (int)i1.taut.size())) return ret;
+  if ((ret = cmpSize(i2.taut.size(), i1.taut.size()))) return ret;
   for (size_t i = 0; i < i1.taut.size(); i += 1)
-    if ((ret = i2.taut[i] - i1.taut[i])) return ret;
+    if ((ret = cmpInt(i2.taut[i], i1.taut[i]))) return ret;
   if ((ret = compareInchiStereo(i1.stereo, i2.stereo))) return ret;
   // isotopic parts: none
-  if (i2.charge && i1.charge) return i1.charge - i2.charge;
+  if (i2.charge && i1.charge) return cmpInt(i1.charge, i2.charge);
   return (i1.charge ? 1 : 0) - (i2.charge ? 1 : 0);
 }
 
