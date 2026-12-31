@@ -826,10 +826,17 @@ struct SpatialGrid3D {
     return h;
   }
 
+  static constexpr double kCellLim = 4.5e18;
+
   template <class GetCoord>
   bool build(size_t count, double cellSize, GetCoord&& getCoord) {
+    table.clear();
+    items.clear();
+    mask = 0;
+    invCell = 0.0;
     if (count == 0 || !(cellSize > 0.0) || !std::isfinite(cellSize)) return false;
     invCell = 1.0 / cellSize;
+    if (!std::isfinite(invCell)) return false;
     std::vector<std::array<int64_t, 3>> cells(count);
     for (size_t i = 0; i < count; ++i) {
       double p[3];
@@ -838,8 +845,14 @@ struct SpatialGrid3D {
           std::fabs(p[0]) > 1e8 || std::fabs(p[1]) > 1e8 || std::fabs(p[2]) > 1e8) {
         return false;
       }
-      cells[i] = {(int64_t)std::floor(p[0] * invCell), (int64_t)std::floor(p[1] * invCell),
-                  (int64_t)std::floor(p[2] * invCell)};
+      const double fx = std::floor(p[0] * invCell);
+      const double fy = std::floor(p[1] * invCell);
+      const double fz = std::floor(p[2] * invCell);
+      if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz) ||
+          std::fabs(fx) > kCellLim || std::fabs(fy) > kCellLim || std::fabs(fz) > kCellLim) {
+        return false;
+      }
+      cells[i] = {(int64_t)fx, (int64_t)fy, (int64_t)fz};
     }
     size_t cap = 64;
     while (cap < count * 2) cap <<= 1;
@@ -879,10 +892,21 @@ struct SpatialGrid3D {
 
   template <class Fn>
   bool forEachNeighbor(double x, double y, double z, Fn&& fn) const {
-    if (std::fabs(x) > 1e8 || std::fabs(y) > 1e8 || std::fabs(z) > 1e8) return false;
-    const int64_t bx = (int64_t)std::floor(x * invCell);
-    const int64_t by = (int64_t)std::floor(y * invCell);
-    const int64_t bz = (int64_t)std::floor(z * invCell);
+    if (table.empty() || !std::isfinite(invCell) ||
+        !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        std::fabs(x) > 1e8 || std::fabs(y) > 1e8 || std::fabs(z) > 1e8) {
+      return false;
+    }
+    const double fx = std::floor(x * invCell);
+    const double fy = std::floor(y * invCell);
+    const double fz = std::floor(z * invCell);
+    if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(fz) ||
+        std::fabs(fx) > kCellLim || std::fabs(fy) > kCellLim || std::fabs(fz) > kCellLim) {
+      return false;
+    }
+    const int64_t bx = (int64_t)fx;
+    const int64_t by = (int64_t)fy;
+    const int64_t bz = (int64_t)fz;
     for (int64_t dx = -1; dx <= 1; ++dx) {
       for (int64_t dy = -1; dy <= 1; ++dy) {
         for (int64_t dz = -1; dz <= 1; ++dz) {
