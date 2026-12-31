@@ -53,7 +53,23 @@
 #include "fetch.h"
 #include "pdb.h"
 #include "search.h"
+#include "simd_detect.h"
 #include "templates.h"
+#if !LF_SIMD_X86_AVX2_CAPABLE
+#undef LF_OFOLD_X86_AVX2
+#define LF_OFOLD_X86_AVX2 0
+#elif !defined(LF_OFOLD_X86_AVX2)
+#define LF_OFOLD_X86_AVX2 1
+#endif
+#if !LF_SIMD_X86_AVX512_CAPABLE
+#undef LF_OFOLD_X86_AVX512
+#define LF_OFOLD_X86_AVX512 0
+#elif !defined(LF_OFOLD_X86_AVX512)
+#define LF_OFOLD_X86_AVX512 1
+#endif
+#if (LF_OFOLD_X86_AVX2 || LF_OFOLD_X86_AVX512) && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
 
 namespace lf {
 
@@ -1204,6 +1220,590 @@ struct Features {
   bool emptyTemplates = false;
 };
 
+namespace detail {
+
+struct ActiveTemplateSoa {
+  std::vector<int> j;
+  std::vector<int> frame;
+  std::vector<double> pbm;
+  std::vector<double> bbm;
+  std::vector<double> pb0, pb1, pb2;
+  std::vector<double> a0, a1, a2;
+
+  void clear() {
+    j.clear();
+    frame.clear();
+    pbm.clear();
+    bbm.clear();
+    pb0.clear();
+    pb1.clear();
+    pb2.clear();
+    a0.clear();
+    a1.clear();
+    a2.clear();
+  }
+
+  void reserve(size_t n) {
+    j.reserve(n);
+    frame.reserve(n);
+    pbm.reserve(n);
+    bbm.reserve(n);
+    pb0.reserve(n);
+    pb1.reserve(n);
+    pb2.reserve(n);
+    a0.reserve(n);
+    a1.reserve(n);
+    a2.reserve(n);
+  }
+};
+
+inline int distogramBinFloat(float d2f, const float lower[39], const float upper[39]) noexcept {
+  if (!(d2f > lower[0] && d2f < upper[38])) return -1;
+  if (d2f > lower[38]) return 38;
+  int lo = 0, hi = 38;
+  int mid = 19; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+  mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+  mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+  mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+  mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
+  if (d2f >= lower[lo + 1]) ++lo;
+  return (d2f > lower[lo] && d2f < upper[lo]) ? lo : -1;
+}
+
+inline void templateGeometryRowScalar(
+    size_t startIdx, size_t nAct, int fi,
+    double ai0, double ai1, double ai2,
+    double pbi0, double pbi1, double pbi2,
+    double pbmi, double bbmi,
+    double r00, double r01, double r02,
+    double r10, double r11, double r12,
+    double r20, double r21, double r22,
+    const int* actJ, const int* actFrame,
+    const double* actPbm, const double* actBbm,
+    const double* actPb0, const double* actPb1, const double* actPb2,
+    const double* actA0, const double* actA1, const double* actA2,
+    const float lower[39], const float upper[39],
+    float* distRow, float* pbmRow, float* bbmRow, float* unitRow) noexcept {
+  for (size_t ajIdx = startIdx; ajIdx < nAct; ++ajIdx) {
+    const size_t j = (size_t)actJ[ajIdx];
+    const bool same = actFrame[ajIdx] == fi;
+    const double pb2 = same ? pbmi * actPbm[ajIdx] : 0.0;
+    const double bb2 = same ? bbmi * actBbm[ajIdx] : 0.0;
+    if (pb2 != 0.0) {
+      pbmRow[j] = (float)pb2;
+      const double dx = pbi0 - actPb0[ajIdx];
+      const double dy = pbi1 - actPb1[ajIdx];
+      const double dz = pbi2 - actPb2[ajIdx];
+      const double d2 = (dx * dx + dy * dy) + dz * dz;
+      const float d2f = (float)d2;
+      const int bin = distogramBinFloat(d2f, lower, upper);
+      if (bin >= 0) distRow[j * 39 + (size_t)bin] = (float)pb2;
+    }
+    const double df0 = actA0[ajIdx] - ai0;
+    const double df1 = actA1[ajIdx] - ai1;
+    const double df2 = actA2[ajIdx] - ai2;
+    const double l0 = (r00 * df0 + r01 * df1) + r02 * df2;
+    const double l1 = (r10 * df0 + r11 * df1) + r12 * df2;
+    const double l2 = (r20 * df0 + r21 * df1) + r22 * df2;
+    float* const u = unitRow + j * 3;
+    if (bb2 != 0.0) {
+      bbmRow[j] = (float)bb2;
+      const double ln = std::sqrt((l0 * l0 + l1 * l1) + l2 * l2) + 1e-06;
+      u[0] = (float)((l0 / ln) * bb2);
+      u[1] = (float)((l1 / ln) * bb2);
+      u[2] = (float)((l2 / ln) * bb2);
+    } else {
+      if (std::signbit(l0)) u[0] = -0.0f;
+      if (std::signbit(l1)) u[1] = -0.0f;
+      if (std::signbit(l2)) u[2] = -0.0f;
+    }
+  }
+}
+
+#if (LF_OFOLD_X86_AVX2 || LF_OFOLD_X86_AVX512) && !defined(__CUDACC__)
+__attribute__((noinline))
+inline void distogramBinFixupScalar(const float* d2a, int* ba, int count, int solved,
+                                    const float lower[39], const float upper[39]) noexcept {
+  for (int k = 0; k < count; ++k) {
+    if (!(solved & (1 << k))) ba[k] = distogramBinFloat(d2a[k], lower, upper);
+  }
+}
+#endif
+
+#if LF_OFOLD_X86_AVX2 && !defined(__CUDACC__)
+__attribute__((always_inline, target("avx2")))
+inline void store4x3InterleavePsAvx2(__m128 fx, __m128 fy, __m128 fz, float* dst) noexcept {
+  const __m128 xy01 = _mm_unpacklo_ps(fx, fy);
+  const __m128 xy23 = _mm_unpackhi_ps(fx, fy);
+  const __m128 z0x1 = _mm_shuffle_ps(fz, fx, _MM_SHUFFLE(1, 1, 0, 0));
+  const __m128 out0 = _mm_shuffle_ps(xy01, z0x1, _MM_SHUFFLE(2, 0, 1, 0));
+  const __m128 y1z1 = _mm_shuffle_ps(fy, fz, _MM_SHUFFLE(1, 1, 1, 1));
+  const __m128 out1 = _mm_shuffle_ps(y1z1, xy23, _MM_SHUFFLE(1, 0, 2, 0));
+  const __m128 z2x3 = _mm_shuffle_ps(fz, fx, _MM_SHUFFLE(3, 3, 2, 2));
+  const __m128 y3z3 = _mm_shuffle_ps(fy, fz, _MM_SHUFFLE(3, 3, 3, 3));
+  const __m128 out2 = _mm_shuffle_ps(z2x3, y3z3, _MM_SHUFFLE(2, 0, 2, 0));
+  _mm_storeu_ps(dst + 0, out0);
+  _mm_storeu_ps(dst + 4, out1);
+  _mm_storeu_ps(dst + 8, out2);
+}
+
+// Exact 0-ULP 4-wide float32 distogram bin lookup (all 4 IEEE rounding modes, zero gather).
+// lower[b] = (3.25 + 1.25*b)^2 and upper[b] = (4.5 + 1.25*b)^2 are exact in binary32 for all b in [0, 37].
+__attribute__((always_inline, target("avx2")))
+inline __m128i ofoldDistogramBin4Avx2(__m128 vd2f, const float lower[39], const float upper[39]) noexcept {
+  const __m128 vLow0 = _mm_set1_ps(10.5625f);
+  const __m128 vLow38 = _mm_set1_ps(2575.5625f);
+  const __m128 vUp38 = _mm_set1_ps(1e8f);
+  const __m128 mInRange = _mm_and_ps(_mm_cmpgt_ps(vd2f, vLow0), _mm_cmplt_ps(vd2f, vUp38));
+  const __m128 mGt38 = _mm_and_ps(_mm_cmpgt_ps(vd2f, vLow38), mInRange);
+  const __m128 mOut = _mm_andnot_ps(mInRange, _mm_castsi128_ps(_mm_set1_epi32(-1)));
+  if (__builtin_expect(_mm_movemask_ps(_mm_or_ps(mGt38, mOut)) == 0xF, 0)) {
+    return _mm_blendv_epi8(_mm_set1_epi32(-1), _mm_set1_epi32(38), _mm_castps_si128(mGt38));
+  }
+  const __m128 vd = _mm_sqrt_ps(vd2f);
+  const __m128i vEst = _mm_cvttps_epi32(_mm_mul_ps(_mm_sub_ps(vd, _mm_set1_ps(3.25f)), _mm_set1_ps(0.8f)));
+  const __m128i vb = _mm_min_epi32(_mm_max_epi32(vEst, _mm_setzero_si128()), _mm_set1_epi32(37));
+  const __m128 vBase = _mm_mul_ps(_mm_cvtepi32_ps(vb), _mm_set1_ps(1.25f));
+  const __m128 vEdgeLo = _mm_add_ps(vBase, _mm_set1_ps(3.25f));
+  const __m128 vEdgeHi = _mm_add_ps(vBase, _mm_set1_ps(4.5f));
+  const __m128 vLo = _mm_mul_ps(vEdgeLo, vEdgeLo);
+  const __m128 vHi = _mm_mul_ps(vEdgeHi, vEdgeHi);
+  const __m128 mIn = _mm_and_ps(_mm_cmpgt_ps(vd2f, vLo), _mm_cmplt_ps(vd2f, vHi));
+  __m128i vRes = _mm_blendv_epi8(vb, _mm_set1_epi32(38), _mm_castps_si128(mGt38));
+  vRes = _mm_blendv_epi8(vRes, _mm_set1_epi32(-1), _mm_castps_si128(mOut));
+  const int solved = _mm_movemask_ps(_mm_or_ps(_mm_or_ps(mIn, mGt38), mOut));
+  if (__builtin_expect(solved != 0xF, 0)) {
+    alignas(16) float d2a[4];
+    alignas(16) int ba[4];
+    _mm_store_ps(d2a, vd2f);
+    _mm_store_si128(reinterpret_cast<__m128i*>(ba), vRes);
+    distogramBinFixupScalar(d2a, ba, 4, solved, lower, upper);
+    return _mm_load_si128(reinterpret_cast<const __m128i*>(ba));
+  }
+  return vRes;
+}
+
+// Exact IEEE-754 double 4-wide AVX2 row kernel for OFold _template_geometry (non-FMA, bit-exact with -ffp-contract=off).
+__attribute__((target("avx2")))
+inline void templateGeometryRowAvx2(
+    size_t nAct, int fi,
+    double ai0, double ai1, double ai2,
+    double pbi0, double pbi1, double pbi2,
+    double pbmi, double bbmi,
+    double r00, double r01, double r02,
+    double r10, double r11, double r12,
+    double r20, double r21, double r22,
+    const int* actJ, const int* actFrame,
+    const double* actPbm, const double* actBbm,
+    const double* actPb0, const double* actPb1, const double* actPb2,
+    const double* actA0, const double* actA1, const double* actA2,
+    const float lower[39], const float upper[39],
+    float* distRow, float* pbmRow, float* bbmRow, float* unitRow) noexcept {
+  const __m128i vFi = _mm_set1_epi32(fi);
+  const __m256d vAi0 = _mm256_set1_pd(ai0), vAi1 = _mm256_set1_pd(ai1), vAi2 = _mm256_set1_pd(ai2);
+  const __m256d vPbi0 = _mm256_set1_pd(pbi0), vPbi1 = _mm256_set1_pd(pbi1), vPbi2 = _mm256_set1_pd(pbi2);
+  const __m256d vPbmi = _mm256_set1_pd(pbmi), vBbmi = _mm256_set1_pd(bbmi);
+  const __m256d vr00 = _mm256_set1_pd(r00), vr01 = _mm256_set1_pd(r01), vr02 = _mm256_set1_pd(r02);
+  const __m256d vr10 = _mm256_set1_pd(r10), vr11 = _mm256_set1_pd(r11), vr12 = _mm256_set1_pd(r12);
+  const __m256d vr20 = _mm256_set1_pd(r20), vr21 = _mm256_set1_pd(r21), vr22 = _mm256_set1_pd(r22);
+  const __m256d vZeroD = _mm256_setzero_pd();
+  const __m256d vOneD = _mm256_set1_pd(1.0);
+  const __m256d vEps = _mm256_set1_pd(1e-06);
+  const __m256d vSignMask = _mm256_set1_pd(-0.0);
+  const __m128 vOneF = _mm_set1_ps(1.0f);
+
+  size_t ajIdx = 0;
+  for (; ajIdx + 4 <= nAct; ajIdx += 4) {
+    const int j0 = actJ[ajIdx];
+    const int j1 = actJ[ajIdx + 1];
+    const int j2 = actJ[ajIdx + 2];
+    const int j3 = actJ[ajIdx + 3];
+    const bool contig = (j3 == j0 + 3);
+    const __m128i mSame32 = _mm_cmpeq_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(actFrame + ajIdx)), vFi);
+    const int sameMask = _mm_movemask_ps(_mm_castsi128_ps(mSame32));
+
+    __m256d vPb2 = vZeroD;
+    __m256d vBb2 = vZeroD;
+    if (sameMask != 0) {
+      if (sameMask == 0xF) {
+        vPb2 = _mm256_mul_pd(vPbmi, _mm256_loadu_pd(actPbm + ajIdx));
+        vBb2 = _mm256_mul_pd(vBbmi, _mm256_loadu_pd(actBbm + ajIdx));
+      } else {
+        const __m256d mSamePd = _mm256_castsi256_pd(_mm256_cvtepi32_epi64(mSame32));
+        vPb2 = _mm256_and_pd(mSamePd, _mm256_mul_pd(vPbmi, _mm256_loadu_pd(actPbm + ajIdx)));
+        vBb2 = _mm256_and_pd(mSamePd, _mm256_mul_pd(vBbmi, _mm256_loadu_pd(actBbm + ajIdx)));
+      }
+      const __m256d mPbNz = _mm256_cmp_pd(vPb2, vZeroD, _CMP_NEQ_UQ);
+      const int pbMask = _mm256_movemask_pd(mPbNz);
+      if (pbMask != 0) {
+        const bool allPbOne = (_mm256_movemask_pd(_mm256_cmp_pd(vPb2, vOneD, _CMP_EQ_OQ)) == 0xF);
+        const __m128 vPb2F = allPbOne ? vOneF : _mm256_cvtpd_ps(_mm256_and_pd(vPb2, mPbNz));
+        if (contig) {
+          _mm_storeu_ps(pbmRow + j0, vPb2F);
+        } else {
+          alignas(16) float pbf[4];
+          _mm_store_ps(pbf, vPb2F);
+          if (pbMask & 1) pbmRow[j0] = pbf[0];
+          if (pbMask & 2) pbmRow[j1] = pbf[1];
+          if (pbMask & 4) pbmRow[j2] = pbf[2];
+          if (pbMask & 8) pbmRow[j3] = pbf[3];
+        }
+        const __m256d dx = _mm256_sub_pd(vPbi0, _mm256_loadu_pd(actPb0 + ajIdx));
+        const __m256d dy = _mm256_sub_pd(vPbi1, _mm256_loadu_pd(actPb1 + ajIdx));
+        const __m256d dz = _mm256_sub_pd(vPbi2, _mm256_loadu_pd(actPb2 + ajIdx));
+        const __m256d vd2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)), _mm256_mul_pd(dz, dz));
+        const __m128i vBins = ofoldDistogramBin4Avx2(_mm256_cvtpd_ps(vd2), lower, upper);
+        const int negMask = _mm_movemask_ps(_mm_castsi128_ps(vBins));
+        if (negMask != 0xF) {
+          if (allPbOne && negMask == 0) {
+            const uint64_t p01 = (uint64_t)_mm_cvtsi128_si64(vBins);
+            const uint64_t p23 = (uint64_t)_mm_extract_epi64(vBins, 1);
+            if (contig) {
+              float* const dBase = distRow + (size_t)j0 * 39;
+              dBase[0 * 39 + (uint32_t)p01] = 1.0f;
+              dBase[1 * 39 + (uint32_t)(p01 >> 32)] = 1.0f;
+              dBase[2 * 39 + (uint32_t)p23] = 1.0f;
+              dBase[3 * 39 + (uint32_t)(p23 >> 32)] = 1.0f;
+            } else {
+              distRow[(size_t)j0 * 39 + (uint32_t)p01] = 1.0f;
+              distRow[(size_t)j1 * 39 + (uint32_t)(p01 >> 32)] = 1.0f;
+              distRow[(size_t)j2 * 39 + (uint32_t)p23] = 1.0f;
+              distRow[(size_t)j3 * 39 + (uint32_t)(p23 >> 32)] = 1.0f;
+            }
+          } else {
+            alignas(16) int bins[4];
+            alignas(16) float pbf[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(bins), vBins);
+            _mm_store_ps(pbf, vPb2F);
+            if ((pbMask & 1) && bins[0] >= 0) distRow[(size_t)j0 * 39 + (size_t)bins[0]] = pbf[0];
+            if ((pbMask & 2) && bins[1] >= 0) distRow[(size_t)j1 * 39 + (size_t)bins[1]] = pbf[1];
+            if ((pbMask & 4) && bins[2] >= 0) distRow[(size_t)j2 * 39 + (size_t)bins[2]] = pbf[2];
+            if ((pbMask & 8) && bins[3] >= 0) distRow[(size_t)j3 * 39 + (size_t)bins[3]] = pbf[3];
+          }
+        }
+      }
+    }
+
+    const __m256d df0 = _mm256_sub_pd(_mm256_loadu_pd(actA0 + ajIdx), vAi0);
+    const __m256d df1 = _mm256_sub_pd(_mm256_loadu_pd(actA1 + ajIdx), vAi1);
+    const __m256d df2 = _mm256_sub_pd(_mm256_loadu_pd(actA2 + ajIdx), vAi2);
+    const __m256d vl0 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr00, df0), _mm256_mul_pd(vr01, df1)), _mm256_mul_pd(vr02, df2));
+    const __m256d vl1 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr10, df0), _mm256_mul_pd(vr11, df1)), _mm256_mul_pd(vr12, df2));
+    const __m256d vl2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vr20, df0), _mm256_mul_pd(vr21, df1)), _mm256_mul_pd(vr22, df2));
+
+    __m128 fx, fy, fz;
+    const __m256d mBbNz = _mm256_cmp_pd(vBb2, vZeroD, _CMP_NEQ_UQ);
+    const int bbMask = _mm256_movemask_pd(mBbNz);
+    if (bbMask == 0) {
+      fx = _mm256_cvtpd_ps(_mm256_and_pd(vl0, vSignMask));
+      fy = _mm256_cvtpd_ps(_mm256_and_pd(vl1, vSignMask));
+      fz = _mm256_cvtpd_ps(_mm256_and_pd(vl2, vSignMask));
+    } else {
+      const bool allBbOne = (_mm256_movemask_pd(_mm256_cmp_pd(vBb2, vOneD, _CMP_EQ_OQ)) == 0xF);
+      const __m256d vln = _mm256_add_pd(
+          _mm256_sqrt_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(vl0, vl0), _mm256_mul_pd(vl1, vl1)), _mm256_mul_pd(vl2, vl2))),
+          vEps);
+      if (allBbOne) {
+        if (contig) {
+          _mm_storeu_ps(bbmRow + j0, vOneF);
+        } else {
+          bbmRow[j0] = 1.0f; bbmRow[j1] = 1.0f; bbmRow[j2] = 1.0f; bbmRow[j3] = 1.0f;
+        }
+        fx = _mm256_cvtpd_ps(_mm256_div_pd(vl0, vln));
+        fy = _mm256_cvtpd_ps(_mm256_div_pd(vl1, vln));
+        fz = _mm256_cvtpd_ps(_mm256_div_pd(vl2, vln));
+      } else {
+        const __m128 vBb2F = _mm256_cvtpd_ps(_mm256_and_pd(vBb2, mBbNz));
+        if (contig) {
+          _mm_storeu_ps(bbmRow + j0, vBb2F);
+        } else {
+          alignas(16) float bbf[4];
+          _mm_store_ps(bbf, vBb2F);
+          if (bbMask & 1) bbmRow[j0] = bbf[0];
+          if (bbMask & 2) bbmRow[j1] = bbf[1];
+          if (bbMask & 4) bbmRow[j2] = bbf[2];
+          if (bbMask & 8) bbmRow[j3] = bbf[3];
+        }
+        const __m256d u0d = _mm256_mul_pd(_mm256_div_pd(vl0, vln), vBb2);
+        const __m256d u1d = _mm256_mul_pd(_mm256_div_pd(vl1, vln), vBb2);
+        const __m256d u2d = _mm256_mul_pd(_mm256_div_pd(vl2, vln), vBb2);
+        if (bbMask == 0xF) {
+          fx = _mm256_cvtpd_ps(u0d);
+          fy = _mm256_cvtpd_ps(u1d);
+          fz = _mm256_cvtpd_ps(u2d);
+        } else {
+          fx = _mm256_cvtpd_ps(_mm256_blendv_pd(_mm256_and_pd(vl0, vSignMask), u0d, mBbNz));
+          fy = _mm256_cvtpd_ps(_mm256_blendv_pd(_mm256_and_pd(vl1, vSignMask), u1d, mBbNz));
+          fz = _mm256_cvtpd_ps(_mm256_blendv_pd(_mm256_and_pd(vl2, vSignMask), u2d, mBbNz));
+        }
+      }
+    }
+    if (contig) {
+      store4x3InterleavePsAvx2(fx, fy, fz, unitRow + (size_t)j0 * 3);
+    } else {
+      alignas(16) float ux[4], uy[4], uz[4];
+      _mm_store_ps(ux, fx);
+      _mm_store_ps(uy, fy);
+      _mm_store_ps(uz, fz);
+      unitRow[(size_t)j0 * 3 + 0] = ux[0]; unitRow[(size_t)j0 * 3 + 1] = uy[0]; unitRow[(size_t)j0 * 3 + 2] = uz[0];
+      unitRow[(size_t)j1 * 3 + 0] = ux[1]; unitRow[(size_t)j1 * 3 + 1] = uy[1]; unitRow[(size_t)j1 * 3 + 2] = uz[1];
+      unitRow[(size_t)j2 * 3 + 0] = ux[2]; unitRow[(size_t)j2 * 3 + 1] = uy[2]; unitRow[(size_t)j2 * 3 + 2] = uz[2];
+      unitRow[(size_t)j3 * 3 + 0] = ux[3]; unitRow[(size_t)j3 * 3 + 1] = uy[3]; unitRow[(size_t)j3 * 3 + 2] = uz[3];
+    }
+  }
+  if (ajIdx < nAct) {
+    templateGeometryRowScalar(
+        ajIdx, nAct, fi, ai0, ai1, ai2, pbi0, pbi1, pbi2, pbmi, bbmi,
+        r00, r01, r02, r10, r11, r12, r20, r21, r22,
+        actJ, actFrame, actPbm, actBbm, actPb0, actPb1, actPb2, actA0, actA1, actA2,
+        lower, upper, distRow, pbmRow, bbmRow, unitRow);
+  }
+}
+#endif
+
+#if LF_OFOLD_X86_AVX512 && !defined(__CUDACC__)
+__attribute__((always_inline, target("avx512f")))
+inline void store4x3InterleavePsAvx512(__m128 fx, __m128 fy, __m128 fz, float* dst) noexcept {
+  const __m128 xy01 = _mm_unpacklo_ps(fx, fy);
+  const __m128 xy23 = _mm_unpackhi_ps(fx, fy);
+  const __m128 z0x1 = _mm_shuffle_ps(fz, fx, _MM_SHUFFLE(1, 1, 0, 0));
+  const __m128 out0 = _mm_shuffle_ps(xy01, z0x1, _MM_SHUFFLE(2, 0, 1, 0));
+  const __m128 y1z1 = _mm_shuffle_ps(fy, fz, _MM_SHUFFLE(1, 1, 1, 1));
+  const __m128 out1 = _mm_shuffle_ps(y1z1, xy23, _MM_SHUFFLE(1, 0, 2, 0));
+  const __m128 z2x3 = _mm_shuffle_ps(fz, fx, _MM_SHUFFLE(3, 3, 2, 2));
+  const __m128 y3z3 = _mm_shuffle_ps(fy, fz, _MM_SHUFFLE(3, 3, 3, 3));
+  const __m128 out2 = _mm_shuffle_ps(z2x3, y3z3, _MM_SHUFFLE(2, 0, 2, 0));
+  _mm_storeu_ps(dst + 0, out0);
+  _mm_storeu_ps(dst + 4, out1);
+  _mm_storeu_ps(dst + 8, out2);
+}
+
+// Exact 0-ULP 8-wide float32 distogram bin lookup (all 4 IEEE rounding modes, zero gather, pure AVX2+AVX512F).
+__attribute__((always_inline, target("avx512f")))
+inline __m256i ofoldDistogramBin8Avx512(__m256 vd2f, const float lower[39], const float upper[39]) noexcept {
+  const __m256 vLow0 = _mm256_set1_ps(10.5625f);
+  const __m256 vLow38 = _mm256_set1_ps(2575.5625f);
+  const __m256 vUp38 = _mm256_set1_ps(1e8f);
+  const __m256 mInRange = _mm256_and_ps(_mm256_cmp_ps(vd2f, vLow0, _CMP_GT_OQ),
+                                        _mm256_cmp_ps(vd2f, vUp38, _CMP_LT_OQ));
+  const __m256 mGt38 = _mm256_and_ps(_mm256_cmp_ps(vd2f, vLow38, _CMP_GT_OQ), mInRange);
+  const __m256 mOut = _mm256_andnot_ps(mInRange, _mm256_castsi256_ps(_mm256_set1_epi32(-1)));
+  if (__builtin_expect(_mm256_movemask_ps(_mm256_or_ps(mGt38, mOut)) == 0xFF, 0)) {
+    return _mm256_blendv_epi8(_mm256_set1_epi32(-1), _mm256_set1_epi32(38), _mm256_castps_si256(mGt38));
+  }
+  const __m256 vd = _mm256_sqrt_ps(vd2f);
+  const __m256i vEst = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(vd, _mm256_set1_ps(3.25f)), _mm256_set1_ps(0.8f)));
+  const __m256i vb = _mm256_min_epi32(_mm256_max_epi32(vEst, _mm256_setzero_si256()), _mm256_set1_epi32(37));
+  const __m256 vBase = _mm256_mul_ps(_mm256_cvtepi32_ps(vb), _mm256_set1_ps(1.25f));
+  const __m256 vEdgeLo = _mm256_add_ps(vBase, _mm256_set1_ps(3.25f));
+  const __m256 vEdgeHi = _mm256_add_ps(vBase, _mm256_set1_ps(4.5f));
+  const __m256 vLo = _mm256_mul_ps(vEdgeLo, vEdgeLo);
+  const __m256 vHi = _mm256_mul_ps(vEdgeHi, vEdgeHi);
+  const __m256 mIn = _mm256_and_ps(_mm256_cmp_ps(vd2f, vLo, _CMP_GT_OQ),
+                                   _mm256_cmp_ps(vd2f, vHi, _CMP_LT_OQ));
+  __m256i vRes = _mm256_blendv_epi8(vb, _mm256_set1_epi32(38), _mm256_castps_si256(mGt38));
+  vRes = _mm256_blendv_epi8(vRes, _mm256_set1_epi32(-1), _mm256_castps_si256(mOut));
+  const int solved = _mm256_movemask_ps(_mm256_or_ps(_mm256_or_ps(mIn, mGt38), mOut));
+  if (__builtin_expect(solved != 0xFF, 0)) {
+    alignas(32) float d2a[8];
+    alignas(32) int ba[8];
+    _mm256_store_ps(d2a, vd2f);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(ba), vRes);
+    distogramBinFixupScalar(d2a, ba, 8, solved, lower, upper);
+    return _mm256_load_si256(reinterpret_cast<const __m256i*>(ba));
+  }
+  return vRes;
+}
+
+// Exact IEEE-754 double 8-wide AVX-512F row kernel for OFold _template_geometry (non-FMA, bit-exact with -ffp-contract=off).
+__attribute__((target("avx512f")))
+inline void templateGeometryRowAvx512(
+    size_t nAct, int fi,
+    double ai0, double ai1, double ai2,
+    double pbi0, double pbi1, double pbi2,
+    double pbmi, double bbmi,
+    double r00, double r01, double r02,
+    double r10, double r11, double r12,
+    double r20, double r21, double r22,
+    const int* actJ, const int* actFrame,
+    const double* actPbm, const double* actBbm,
+    const double* actPb0, const double* actPb1, const double* actPb2,
+    const double* actA0, const double* actA1, const double* actA2,
+    const float lower[39], const float upper[39],
+    float* distRow, float* pbmRow, float* bbmRow, float* unitRow) noexcept {
+  const __m256i vFi = _mm256_set1_epi32(fi);
+  const __m512d vAi0 = _mm512_set1_pd(ai0), vAi1 = _mm512_set1_pd(ai1), vAi2 = _mm512_set1_pd(ai2);
+  const __m512d vPbi0 = _mm512_set1_pd(pbi0), vPbi1 = _mm512_set1_pd(pbi1), vPbi2 = _mm512_set1_pd(pbi2);
+  const __m512d vPbmi = _mm512_set1_pd(pbmi), vBbmi = _mm512_set1_pd(bbmi);
+  const __m512d vr00 = _mm512_set1_pd(r00), vr01 = _mm512_set1_pd(r01), vr02 = _mm512_set1_pd(r02);
+  const __m512d vr10 = _mm512_set1_pd(r10), vr11 = _mm512_set1_pd(r11), vr12 = _mm512_set1_pd(r12);
+  const __m512d vr20 = _mm512_set1_pd(r20), vr21 = _mm512_set1_pd(r21), vr22 = _mm512_set1_pd(r22);
+  const __m512d vZeroD = _mm512_setzero_pd();
+  const __m512d vOneD = _mm512_set1_pd(1.0);
+  const __m512d vEps = _mm512_set1_pd(1e-06);
+  const __m512i vSignMaskI = _mm512_set1_epi64(static_cast<long long>(0x8000000000000000ULL));
+  const __m256 vOneF8 = _mm256_set1_ps(1.0f);
+
+  size_t ajIdx = 0;
+  for (; ajIdx + 8 <= nAct; ajIdx += 8) {
+    const int j0 = actJ[ajIdx];
+    const int j7 = actJ[ajIdx + 7];
+    const bool contig = (j7 == j0 + 7);
+    const __m256i mSame32 = _mm256_cmpeq_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(actFrame + ajIdx)), vFi);
+    const __mmask8 kSame = (__mmask8)_mm256_movemask_ps(_mm256_castsi256_ps(mSame32));
+
+    __m512d vPb2 = vZeroD;
+    __m512d vBb2 = vZeroD;
+    if (kSame != 0) {
+      vPb2 = _mm512_maskz_mul_pd(kSame, vPbmi, _mm512_loadu_pd(actPbm + ajIdx));
+      vBb2 = _mm512_maskz_mul_pd(kSame, vBbmi, _mm512_loadu_pd(actBbm + ajIdx));
+      const __mmask8 kPbNz = _mm512_cmp_pd_mask(vPb2, vZeroD, _CMP_NEQ_UQ);
+      if (kPbNz != 0) {
+        const bool allPbOne = (_mm512_cmp_pd_mask(vPb2, vOneD, _CMP_EQ_OQ) == 0xFF);
+        const __m256 vPb2F = allPbOne ? vOneF8 : _mm512_cvtpd_ps(_mm512_maskz_mov_pd(kPbNz, vPb2));
+        if (contig) {
+          _mm256_storeu_ps(pbmRow + j0, vPb2F);
+        } else {
+          alignas(32) float pbf[8];
+          _mm256_store_ps(pbf, vPb2F);
+          for (int k = 0; k < 8; ++k) {
+            if (kPbNz & (1u << k)) pbmRow[actJ[ajIdx + (size_t)k]] = pbf[k];
+          }
+        }
+        const __m512d dx = _mm512_sub_pd(vPbi0, _mm512_loadu_pd(actPb0 + ajIdx));
+        const __m512d dy = _mm512_sub_pd(vPbi1, _mm512_loadu_pd(actPb1 + ajIdx));
+        const __m512d dz = _mm512_sub_pd(vPbi2, _mm512_loadu_pd(actPb2 + ajIdx));
+        const __m512d vd2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(dx, dx), _mm512_mul_pd(dy, dy)), _mm512_mul_pd(dz, dz));
+        const __m256i vBins = ofoldDistogramBin8Avx512(_mm512_cvtpd_ps(vd2), lower, upper);
+        const int negMask = _mm256_movemask_ps(_mm256_castsi256_ps(vBins));
+        if (negMask != 0xFF) {
+          if (allPbOne && negMask == 0) {
+            const __m128i bLo = _mm256_castsi256_si128(vBins);
+            const __m128i bHi = _mm256_extracti128_si256(vBins, 1);
+            const uint64_t p01 = (uint64_t)_mm_cvtsi128_si64(bLo);
+            const uint64_t p23 = (uint64_t)_mm_extract_epi64(bLo, 1);
+            const uint64_t p45 = (uint64_t)_mm_cvtsi128_si64(bHi);
+            const uint64_t p67 = (uint64_t)_mm_extract_epi64(bHi, 1);
+            if (contig) {
+              float* const dBase = distRow + (size_t)j0 * 39;
+              dBase[0 * 39 + (uint32_t)p01] = 1.0f;
+              dBase[1 * 39 + (uint32_t)(p01 >> 32)] = 1.0f;
+              dBase[2 * 39 + (uint32_t)p23] = 1.0f;
+              dBase[3 * 39 + (uint32_t)(p23 >> 32)] = 1.0f;
+              dBase[4 * 39 + (uint32_t)p45] = 1.0f;
+              dBase[5 * 39 + (uint32_t)(p45 >> 32)] = 1.0f;
+              dBase[6 * 39 + (uint32_t)p67] = 1.0f;
+              dBase[7 * 39 + (uint32_t)(p67 >> 32)] = 1.0f;
+            } else {
+              distRow[(size_t)actJ[ajIdx + 0] * 39 + (uint32_t)p01] = 1.0f;
+              distRow[(size_t)actJ[ajIdx + 1] * 39 + (uint32_t)(p01 >> 32)] = 1.0f;
+              distRow[(size_t)actJ[ajIdx + 2] * 39 + (uint32_t)p23] = 1.0f;
+              distRow[(size_t)actJ[ajIdx + 3] * 39 + (uint32_t)(p23 >> 32)] = 1.0f;
+              distRow[(size_t)actJ[ajIdx + 4] * 39 + (uint32_t)p45] = 1.0f;
+              distRow[(size_t)actJ[ajIdx + 5] * 39 + (uint32_t)(p45 >> 32)] = 1.0f;
+              distRow[(size_t)actJ[ajIdx + 6] * 39 + (uint32_t)p67] = 1.0f;
+              distRow[(size_t)actJ[ajIdx + 7] * 39 + (uint32_t)(p67 >> 32)] = 1.0f;
+            }
+          } else {
+            alignas(32) int bins[8];
+            alignas(32) float pbf[8];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(bins), vBins);
+            _mm256_store_ps(pbf, vPb2F);
+            for (int k = 0; k < 8; ++k) {
+              if ((kPbNz & (1u << k)) && bins[k] >= 0) {
+                distRow[(size_t)actJ[ajIdx + (size_t)k] * 39 + (size_t)bins[k]] = pbf[k];
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const __m512d df0 = _mm512_sub_pd(_mm512_loadu_pd(actA0 + ajIdx), vAi0);
+    const __m512d df1 = _mm512_sub_pd(_mm512_loadu_pd(actA1 + ajIdx), vAi1);
+    const __m512d df2 = _mm512_sub_pd(_mm512_loadu_pd(actA2 + ajIdx), vAi2);
+    const __m512d vl0 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vr00, df0), _mm512_mul_pd(vr01, df1)), _mm512_mul_pd(vr02, df2));
+    const __m512d vl1 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vr10, df0), _mm512_mul_pd(vr11, df1)), _mm512_mul_pd(vr12, df2));
+    const __m512d vl2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vr20, df0), _mm512_mul_pd(vr21, df1)), _mm512_mul_pd(vr22, df2));
+
+    __m256 fx, fy, fz;
+    const __mmask8 kBbNz = _mm512_cmp_pd_mask(vBb2, vZeroD, _CMP_NEQ_UQ);
+    if (kBbNz == 0) {
+      fx = _mm512_cvtpd_ps(_mm512_castsi512_pd(_mm512_and_epi64(_mm512_castpd_si512(vl0), vSignMaskI)));
+      fy = _mm512_cvtpd_ps(_mm512_castsi512_pd(_mm512_and_epi64(_mm512_castpd_si512(vl1), vSignMaskI)));
+      fz = _mm512_cvtpd_ps(_mm512_castsi512_pd(_mm512_and_epi64(_mm512_castpd_si512(vl2), vSignMaskI)));
+    } else {
+      const bool allBbOne = (_mm512_cmp_pd_mask(vBb2, vOneD, _CMP_EQ_OQ) == 0xFF);
+      const __m512d vln = _mm512_add_pd(
+          _mm512_sqrt_pd(_mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(vl0, vl0), _mm512_mul_pd(vl1, vl1)), _mm512_mul_pd(vl2, vl2))),
+          vEps);
+      if (allBbOne) {
+        if (contig) {
+          _mm256_storeu_ps(bbmRow + j0, vOneF8);
+        } else {
+          for (int k = 0; k < 8; ++k) bbmRow[actJ[ajIdx + (size_t)k]] = 1.0f;
+        }
+        fx = _mm512_cvtpd_ps(_mm512_div_pd(vl0, vln));
+        fy = _mm512_cvtpd_ps(_mm512_div_pd(vl1, vln));
+        fz = _mm512_cvtpd_ps(_mm512_div_pd(vl2, vln));
+      } else {
+        const __m256 vBb2F = _mm512_cvtpd_ps(_mm512_maskz_mov_pd(kBbNz, vBb2));
+        if (contig) {
+          _mm256_storeu_ps(bbmRow + j0, vBb2F);
+        } else {
+          alignas(32) float bbf[8];
+          _mm256_store_ps(bbf, vBb2F);
+          for (int k = 0; k < 8; ++k) {
+            if (kBbNz & (1u << k)) bbmRow[actJ[ajIdx + (size_t)k]] = bbf[k];
+          }
+        }
+        const __m512d u0d = _mm512_mul_pd(_mm512_div_pd(vl0, vln), vBb2);
+        const __m512d u1d = _mm512_mul_pd(_mm512_div_pd(vl1, vln), vBb2);
+        const __m512d u2d = _mm512_mul_pd(_mm512_div_pd(vl2, vln), vBb2);
+        if (kBbNz == 0xFF) {
+          fx = _mm512_cvtpd_ps(u0d);
+          fy = _mm512_cvtpd_ps(u1d);
+          fz = _mm512_cvtpd_ps(u2d);
+        } else {
+          const __m512d s0 = _mm512_castsi512_pd(_mm512_and_epi64(_mm512_castpd_si512(vl0), vSignMaskI));
+          const __m512d s1 = _mm512_castsi512_pd(_mm512_and_epi64(_mm512_castpd_si512(vl1), vSignMaskI));
+          const __m512d s2 = _mm512_castsi512_pd(_mm512_and_epi64(_mm512_castpd_si512(vl2), vSignMaskI));
+          fx = _mm512_cvtpd_ps(_mm512_mask_mov_pd(s0, kBbNz, u0d));
+          fy = _mm512_cvtpd_ps(_mm512_mask_mov_pd(s1, kBbNz, u1d));
+          fz = _mm512_cvtpd_ps(_mm512_mask_mov_pd(s2, kBbNz, u2d));
+        }
+      }
+    }
+    if (contig) {
+      store4x3InterleavePsAvx512(_mm256_castps256_ps128(fx), _mm256_castps256_ps128(fy), _mm256_castps256_ps128(fz),
+                                 unitRow + (size_t)j0 * 3);
+      store4x3InterleavePsAvx512(_mm256_extractf128_ps(fx, 1), _mm256_extractf128_ps(fy, 1), _mm256_extractf128_ps(fz, 1),
+                                 unitRow + (size_t)(j0 + 4) * 3);
+    } else {
+      alignas(32) float ux[8], uy[8], uz[8];
+      _mm256_store_ps(ux, fx);
+      _mm256_store_ps(uy, fy);
+      _mm256_store_ps(uz, fz);
+      for (int k = 0; k < 8; ++k) {
+        const size_t jk = (size_t)actJ[ajIdx + (size_t)k];
+        unitRow[jk * 3 + 0] = ux[k];
+        unitRow[jk * 3 + 1] = uy[k];
+        unitRow[jk * 3 + 2] = uz[k];
+      }
+    }
+  }
+  if (ajIdx < nAct) {
+    templateGeometryRowScalar(
+        ajIdx, nAct, fi, ai0, ai1, ai2, pbi0, pbi1, pbi2, pbmi, bbmi,
+        r00, r01, r02, r10, r11, r12, r20, r21, r22,
+        actJ, actFrame, actPbm, actBbm, actPb0, actPb1, actPb2, actA0, actA1, actA2,
+        lower, upper, distRow, pbmRow, bbmRow, unitRow);
+  }
+}
+#endif
+
+}  // namespace detail
+
 inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows, bool skipZeroTemplateBuffers = false) {
   if (maxMsaRows < 1) throw std::runtime_error("OFold: maxMsaRows must be at least 1");
   Features F;
@@ -1883,16 +2483,20 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
   F.pseudoBetaMask.assign((size_t)NT * T * T, 0.f);
   F.unitVector.assign((size_t)NT * T * T * 3, 0.f);
   F.backboneFrameMask.assign((size_t)NT * T * T, 0.f);
-  struct ActiveTok {
-    int j, frame;
-    double pbm, bbm;
-    double pb0, pb1, pb2;
-    double a0, a1, a2;
-  };
   std::vector<int> negJList;
-  std::vector<ActiveTok> activeJ;
+  detail::ActiveTemplateSoa activeJ;
   negJList.reserve(T);
   activeJ.reserve(T);
+#if LF_OFOLD_X86_AVX512 && !defined(__CUDACC__)
+  const bool useAvx512 = lf::detail::hasAvx512F();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_OFOLD_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = !useAvx512 && lf::detail::hasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
   for (int s = 0; s < NT; ++s) {
     if (!slotActive[s]) continue;
     negJList.clear();
@@ -1903,12 +2507,30 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
       if (frameOf[sj] >= 0) {
         const double* const aj = &tpos[(sj * 4 + 1) * 3];
         const double* const pbj = &pb[sj * 3];
-        activeJ.push_back({j, frameOf[sj], pbm[sj], bbm[sj], pbj[0], pbj[1], pbj[2], aj[0], aj[1], aj[2]});
+        activeJ.j.push_back(j);
+        activeJ.frame.push_back(frameOf[sj]);
+        activeJ.pbm.push_back(pbm[sj]);
+        activeJ.bbm.push_back(bbm[sj]);
+        activeJ.pb0.push_back(pbj[0]);
+        activeJ.pb1.push_back(pbj[1]);
+        activeJ.pb2.push_back(pbj[2]);
+        activeJ.a0.push_back(aj[0]);
+        activeJ.a1.push_back(aj[1]);
+        activeJ.a2.push_back(aj[2]);
         if (std::signbit(aj[0]) && std::signbit(aj[1]) && std::signbit(aj[2])) negJList.push_back(j);
       }
     }
-    const size_t nAct = activeJ.size();
-    const ActiveTok* const actPtr = activeJ.data();
+    const size_t nAct = activeJ.j.size();
+    const int* const actJ = activeJ.j.data();
+    const int* const actFrame = activeJ.frame.data();
+    const double* const actPbm = activeJ.pbm.data();
+    const double* const actBbm = activeJ.bbm.data();
+    const double* const actPb0 = activeJ.pb0.data();
+    const double* const actPb1 = activeJ.pb1.data();
+    const double* const actPb2 = activeJ.pb2.data();
+    const double* const actA0 = activeJ.a0.data();
+    const double* const actA1 = activeJ.a1.data();
+    const double* const actA2 = activeJ.a2.data();
     for (int i = 0; i < T; ++i) {
       const size_t si = sBase + i;
       const int fi = frameOf[si];
@@ -1947,52 +2569,32 @@ inline Features featurise(const Input& in, const CcdSource& ccd, int maxMsaRows,
       float* const pbmRow = F.pseudoBetaMask.data() + rowBase;
       float* const bbmRow = F.backboneFrameMask.data() + rowBase;
       float* const unitRow = F.unitVector.data() + rowBase * 3;
-      for (size_t ajIdx = 0; ajIdx < nAct; ++ajIdx) {
-        const ActiveTok& at = actPtr[ajIdx];
-        const size_t j = (size_t)at.j;
-        const bool same = at.frame == fi;
-        const double pb2 = same ? pbmi * at.pbm : 0.0;
-        const double bb2 = same ? bbmi * at.bbm : 0.0;
-        if (pb2 != 0.0) {
-          pbmRow[j] = (float)pb2;
-          const double dx = pbi0 - at.pb0;
-          const double dy = pbi1 - at.pb1;
-          const double dz = pbi2 - at.pb2;
-          const double d2 = dx * dx + dy * dy + dz * dz;
-          if (d2 > (double)lower[0] && d2 < (double)upper[38]) {
-            const float d2f = (float)d2;
-            if (d2f > lower[0] && d2f < upper[38]) {
-              if (d2f > lower[38]) {
-                distRow[j * 39 + 38] = (float)pb2;
-              } else {
-                int lo = 0, hi = 38;
-                int mid = 19; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-                mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-                mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-                mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-                mid = (lo + hi) >> 1; if (d2f >= lower[mid]) lo = mid; else hi = mid;
-                if (d2f >= lower[lo + 1]) ++lo;
-                if (d2f > lower[lo] && d2f < upper[lo]) distRow[j * 39 + lo] = (float)pb2;
-              }
-            }
-          }
-        }
-        const double df0 = at.a0 - ai0, df1 = at.a1 - ai1, df2 = at.a2 - ai2;
-        const double l0 = r00 * df0 + r01 * df1 + r02 * df2;
-        const double l1 = r10 * df0 + r11 * df1 + r12 * df2;
-        const double l2 = r20 * df0 + r21 * df1 + r22 * df2;
-        float* const u = unitRow + j * 3;
-        if (bb2 != 0.0) {
-          bbmRow[j] = (float)bb2;
-          const double ln = std::sqrt(l0 * l0 + l1 * l1 + l2 * l2) + 1e-06;
-          u[0] = (float)(l0 / ln * bb2);
-          u[1] = (float)(l1 / ln * bb2);
-          u[2] = (float)(l2 / ln * bb2);
-        } else {
-          if (std::signbit(l0)) u[0] = -0.0f;
-          if (std::signbit(l1)) u[1] = -0.0f;
-          if (std::signbit(l2)) u[2] = -0.0f;
-        }
+#if LF_OFOLD_X86_AVX512 && !defined(__CUDACC__)
+      if (useAvx512 && nAct >= 8) {
+        detail::templateGeometryRowAvx512(
+            nAct, fi, ai0, ai1, ai2, pbi0, pbi1, pbi2, pbmi, bbmi,
+            r00, r01, r02, r10, r11, r12, r20, r21, r22,
+            actJ, actFrame, actPbm, actBbm, actPb0, actPb1, actPb2, actA0, actA1, actA2,
+            lower, upper, distRow, pbmRow, bbmRow, unitRow);
+      } else
+#endif
+#if LF_OFOLD_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && nAct >= 4) {
+        detail::templateGeometryRowAvx2(
+            nAct, fi, ai0, ai1, ai2, pbi0, pbi1, pbi2, pbmi, bbmi,
+            r00, r01, r02, r10, r11, r12, r20, r21, r22,
+            actJ, actFrame, actPbm, actBbm, actPb0, actPb1, actPb2, actA0, actA1, actA2,
+            lower, upper, distRow, pbmRow, bbmRow, unitRow);
+      } else
+#endif
+      {
+        (void)useAvx512;
+        (void)useAvx2;
+        detail::templateGeometryRowScalar(
+            0, nAct, fi, ai0, ai1, ai2, pbi0, pbi1, pbi2, pbmi, bbmi,
+            r00, r01, r02, r10, r11, r12, r20, r21, r22,
+            actJ, actFrame, actPbm, actBbm, actPb0, actPb1, actPb2, actA0, actA1, actA2,
+            lower, upper, distRow, pbmRow, bbmRow, unitRow);
       }
     }
   }
