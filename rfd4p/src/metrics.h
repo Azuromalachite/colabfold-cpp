@@ -1192,6 +1192,13 @@ inline Values sseAccuracy(const Array& a, const Secondary& ss) {
 }
 
 inline Values hotspotObedience(const Array& a, double limit = 4.5) {
+  if (a.n < 0)
+    throw std::out_of_range("rfd4p::metrics::hotspotObedience: negative atom count");
+  if (a.n == 0) return {{"hotspot_obedience", NAN}};
+  const size_t n = (size_t)a.n;
+  if (a.hot.size() < n || a.chainIid.size() < n || a.crd.size() < n || a.coord.size() / 3 < n) {
+    throw std::out_of_range("rfd4p::metrics::hotspotObedience: array column shorter than a.n");
+  }
   std::unordered_map<std::string_view, std::vector<int>> hotByChain;
   size_t hotCount = 0;
   for (int i = 0; i < a.n; ++i) {
@@ -1281,13 +1288,35 @@ struct FitMap {
 };
 inline FitMap fitOnto(const std::vector<double>& fixed, const std::vector<double>& mobile,
                       const std::vector<int>& fixedIdx, const std::vector<int>& mobileIdx) {
+  if (fixedIdx.size() != mobileIdx.size())
+    throw std::out_of_range("rfd4p::metrics::fitOnto: fixedIdx and mobileIdx sizes differ");
+  const size_t fixedAtoms = fixed.size() / 3;
+  const size_t mobileAtoms = mobile.size() / 3;
   std::vector<double> f, m;
-  for (const int i : fixedIdx) for (int c = 0; c < 3; ++c) f.push_back(fixed[(size_t)i * 3 + c]);
-  for (const int i : mobileIdx) for (int c = 0; c < 3; ++c) m.push_back(mobile[(size_t)i * 3 + c]);
+  f.reserve(fixedIdx.size() * 3);
+  m.reserve(mobileIdx.size() * 3);
+  for (const int i : fixedIdx) {
+    if (i < 0 || (size_t)i >= fixedAtoms)
+      throw std::out_of_range("rfd4p::metrics::fitOnto: fixed atom index out of range");
+    for (int c = 0; c < 3; ++c) f.push_back(fixed[(size_t)i * 3 + c]);
+  }
+  for (const int i : mobileIdx) {
+    if (i < 0 || (size_t)i >= mobileAtoms)
+      throw std::out_of_range("rfd4p::metrics::fitOnto: mobile atom index out of range");
+    for (int c = 0; c < 3; ++c) m.push_back(mobile[(size_t)i * 3 + c]);
+  }
   return FitMap{superpose::superimpose(f, m)};
 }
 
 inline void stageGroup(const Array& a, std::vector<double>& cwi, const std::vector<int>& atoms) {
+  if (a.n < 0)
+    throw std::out_of_range("rfd4p::metrics::stageGroup: negative atom count");
+  const size_t coordAtoms = a.coord.size() / 3;
+  const size_t cwiAtoms = cwi.size() / 3;
+  for (const int i : atoms) {
+    if (i < 0 || i >= a.n || (size_t)i >= coordAtoms || (size_t)i >= a.intCrd.size() || (size_t)i >= cwiAtoms)
+      throw std::out_of_range("rfd4p::metrics::stageGroup: atom index or array column out of range");
+  }
   std::vector<double> f, m;
   f.reserve(atoms.size() * 3);
   m.reserve(atoms.size() * 3);
@@ -1376,10 +1405,28 @@ inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertio
 
 /** `sliceView`. */
 inline symmetry::View sliceView(const Array& a, const std::vector<int>& atoms) {
+  if (a.n < 0)
+    throw std::out_of_range("rfd4p::metrics::sliceView: negative atom count");
+  if (atoms.size() > (size_t)std::numeric_limits<int>::max())
+    throw std::out_of_range("rfd4p::metrics::sliceView: atom selection exceeds INT_MAX");
+  if (a.bondType.size() < a.bonds.size())
+    throw std::out_of_range("rfd4p::metrics::sliceView: bondType shorter than bonds");
+  const size_t n = (size_t)a.n;
+  if (!atoms.empty() &&
+      (a.element.size() < n || a.charge.size() < n || a.isPolymer.size() < n || a.chainId.size() < n ||
+       a.chainIid.size() < n || a.resId.size() < n || a.insCode.size() < n || a.resName.size() < n ||
+       a.atomName.size() < n || a.pnUnit.size() < n || a.molIid.size() < n || a.molEntity.size() < n)) {
+    throw std::out_of_range("rfd4p::metrics::sliceView: array column shorter than a.n");
+  }
   symmetry::View v;
   v.n = (int)atoms.size();
-  std::vector<int> local(a.n, -1);
-  for (size_t k = 0; k < atoms.size(); ++k) local[atoms[k]] = (int)k;
+  std::vector<int> local(n, -1);
+  for (size_t k = 0; k < atoms.size(); ++k) {
+    const int g = atoms[k];
+    if (g < 0 || g >= a.n)
+      throw std::out_of_range("rfd4p::metrics::sliceView: atom index out of range");
+    local[(size_t)g] = (int)k;
+  }
   v.element.reserve(v.n); v.charge.reserve(v.n); v.isPolymer.reserve(v.n);
   v.chainId.reserve(v.n); v.chainIid.reserve(v.n); v.resId.reserve(v.n);
   v.insCode.reserve(v.n); v.resName.reserve(v.n); v.atomName.reserve(v.n);
@@ -1458,6 +1505,12 @@ inline std::vector<int> classesOf(const std::vector<uint8_t>& subset) {
 /** `motifRmsd`. */
 template <class Sel>
 inline Values motifRmsd(const Array& a, const std::vector<double>& cwi, Sel selected) {
+  if (a.n < 0)
+    throw std::out_of_range("rfd4p::metrics::motifRmsd: negative atom count");
+  if (a.n == 0) return {};
+  const size_t n = (size_t)a.n;
+  if (a.coordGroup.size() < n)
+    throw std::out_of_range("rfd4p::metrics::motifRmsd: coordGroup shorter than a.n");
   struct GroupBucket {
     std::vector<int> atoms;
     std::vector<uint8_t> mask;
@@ -1477,6 +1530,12 @@ inline Values motifRmsd(const Array& a, const std::vector<double>& cwi, Sel sele
     if (kv.second.anySelected) active.push_back(&kv.second);
   }
   if (active.empty()) return {};
+  if (a.bondType.size() < a.bonds.size() || a.coord.size() / 3 < n || cwi.size() / 3 < n ||
+      a.element.size() < n || a.charge.size() < n || a.isPolymer.size() < n || a.chainId.size() < n ||
+      a.chainIid.size() < n || a.resId.size() < n || a.insCode.size() < n || a.resName.size() < n ||
+      a.atomName.size() < n || a.pnUnit.size() < n || a.molIid.size() < n || a.molEntity.size() < n) {
+    throw std::out_of_range("rfd4p::metrics::motifRmsd: array column or cwi shorter than a.n");
+  }
 
   std::vector<int> atomGroup((size_t)a.n, -1), atomLocal((size_t)a.n, -1);
   for (size_t gi = 0; gi < active.size(); ++gi) {
