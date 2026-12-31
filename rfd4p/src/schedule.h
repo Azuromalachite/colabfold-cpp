@@ -611,6 +611,7 @@ inline bool canSkipNoiseValidation(const ScheduleGrid& g, const ModalityCfg& c) 
   if (c.gt.clamp && (!std::isfinite(c.gt.clampVal) || !(c.gt.clampVal >= 0.0))) return false;
   const bool isOde = (c.gt.mode == "ode");
   if (!isOde && c.gt.mode != "1/t" && c.gt.mode != "1-t/t" && c.gt.mode != "tan") return false;
+  if (!isOde && !std::isfinite(c.gt.p)) return false;
   if (c.step.mode != "vf_tsr") return true;
   if (!isOde && c.gt.p != 1.0) return false;
   const double tFirst = g.eval(0);
@@ -709,8 +710,20 @@ inline std::vector<double> noiseSchedule(const std::vector<double>& ts, const Gt
   }
 
   validateTsrParams(step);
+  if (!std::isfinite(gtc.p)) {
+    fprintf(stderr, "noiseSchedule gt power p must be finite, got %g\n", gtc.p);
+    exit(1);
+  }
   const bool isTsr = (step.mode == "vf_tsr");
   const double* tp = ts.data();
+  if (!isTsr) {
+    for (size_t i = 0; i < n; ++i) {
+      if (!std::isfinite(tp[i])) {
+        fprintf(stderr, "noiseSchedule time point must be finite at step %zu (t=%g)\n", i, tp[i]);
+        exit(1);
+      }
+    }
+  }
   std::vector<double> g(n);
   double* gp = g.data();
 
