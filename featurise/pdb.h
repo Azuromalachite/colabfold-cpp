@@ -3,9 +3,11 @@
 #pragma once
 #include <algorithm>
 #include <charconv>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -143,6 +145,8 @@ inline std::string toFixed(double v, int digits) {
 // shared/af3/structure/pdb.js linkLine: the LINK record joining two atom records (or their heads) - name 13-16,
 // residue name 18-20, chain 22, residue number 23-26, the second end from column 43
 inline std::string linkLine(const std::string& a, const std::string& b) {
+  if (a.size() < 27 || b.size() < 27)
+    throw std::invalid_argument("linkLine: PDB atom record shorter than 27 columns");
   auto appendEnd = [](std::string& out, const std::string& r) {
     out.append(r, 12, 4);
     out.push_back(' ');
@@ -166,33 +170,33 @@ inline std::vector<std::string> pdbLinkRecords(const std::vector<std::string>& r
                                                const std::vector<std::pair<LinkEnd, LinkEnd>>& bonds) {
   std::vector<std::string> lines;
   if (bonds.empty()) return lines;
-  auto parseIntField = [](const std::string& r) -> int {
-    const size_t avail = r.size() > 22 ? std::min<size_t>(5, r.size() - 22) : 0;
-    const char* p = r.data() + (r.size() > 22 ? 22 : r.size());
-    const char* e = p + avail;
+  auto parseIntField = [](const std::string& r, int& val) -> bool {
+    if (r.size() < 27) return false;
+    const char* p = r.data() + 22;
+    const char* e = p + 5;
     while (p < e && pdb_detail::isAsciiSpace(*p)) ++p;
-    int val = 0;
+    if (p < e && *p == '+' && p + 1 < e && p[1] >= '0' && p[1] <= '9') ++p;
     auto res = std::from_chars(p, e, val);
-    if (res.ec == std::errc{}) return val;
-    return std::stoi(r.substr(22, 5));
+    return res.ec == std::errc{};
   };
   std::unordered_map<std::string, size_t> byAtom;
   byAtom.reserve(records.size() + 4);
   for (size_t idx = 0; idx < records.size(); ++idx) {
     const auto& r = records[idx];
+    if (r.size() < 27) continue;
     if (r.rfind("ATOM", 0) != 0 && r.rfind("HETATM", 0) != 0) continue;
+    int resNum = 0;
+    if (!parseIntField(r, resNum)) continue;
     std::string key;
     key.reserve(16);
-    if (r.size() > 21) key.push_back(r[21]);
-    else key.append(r.substr(21, 1));
+    key.push_back(r[21]);
     key.push_back(':');
     char rbuf[16];
-    const int resNum = parseIntField(r);
     auto [rp, rec] = std::to_chars(rbuf, rbuf + sizeof rbuf, resNum);
     (void)rec;
     key.append(rbuf, (size_t)(rp - rbuf));
     key.push_back(':');
-    size_t na = 12, nz = std::min<size_t>(16, r.size());
+    size_t na = 12, nz = 16;
     while (na < nz && pdb_detail::isAsciiSpace(r[na])) ++na;
     while (nz > na && pdb_detail::isAsciiSpace(r[nz - 1])) --nz;
     key.append(r.data() + na, nz - na);
@@ -347,9 +351,27 @@ inline char* writeExactIntPadded8(char* dst, uint32_t v) noexcept {
   return dst + 4;
 }
 
-inline std::string buildPdbText(const Batch& b, const float* positions, bool templateMode,
+inline std::string buildPdbText(const Batch& b, const float* positions, size_t positionsCount, bool templateMode,
                                 const std::vector<DeclaredBond>* links, const std::vector<std::string>* ids,
                                 bool hf3TerminalOnly = false) {
+  if (b.tokens < 0 || b.dense < 0)
+    throw std::invalid_argument("pdbText: negative token or dense atom count");
+  const size_t nTok = (size_t)b.tokens;
+  const size_t uDense = (size_t)b.dense;
+  if (nTok > 0 && uDense > 0 && nTok > std::numeric_limits<size_t>::max() / uDense)
+    throw std::invalid_argument("pdbText: token * dense overflow");
+  const size_t totalSlots = nTok * uDense;
+  if (b.asymId.size() < nTok || b.residueIndex.size() < nTok || b.residueOfToken.size() < nTok)
+    throw std::invalid_argument("pdbText: token metadata shorter than tokens");
+  if (b.predDenseAtomMask.size() < totalSlots || b.refElement.size() < totalSlots)
+    throw std::invalid_argument("pdbText: dense atom arrays shorter than tokens * dense");
+  if (totalSlots > std::numeric_limits<size_t>::max() / 4 || b.displayAtomNameChars.size() < totalSlots * 4)
+    throw std::invalid_argument("pdbText: displayAtomNameChars shorter than tokens * dense * 4");
+  if (!templateMode) {
+    if (totalSlots > std::numeric_limits<size_t>::max() / 3 || positionsCount < totalSlots * 3 ||
+        (totalSlots > 0 && !positions))
+      throw std::invalid_argument("pdbText: positions shorter than tokens * dense * 3");
+  }
   static constexpr const char* THREE_LUT[256] = {
     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
     nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr,
@@ -370,9 +392,21 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
   const auto& symbols = elementSymbols();
   const size_t symCount = symbols.size();
   const std::string* symData = symbols.data();
-  std::vector<const std::string*> componentOf((size_t)b.tokens, nullptr);
-  for (auto& s : b.ligandSpans) for (int k = 0; k < s.count; ++k) if (s.from + k >= 0 && s.from + k < b.tokens) componentOf[s.from + k] = &s.code;
-  for (auto& s : b.modifiedSpans) if (!s.standard) for (int k = 0; k < s.count; ++k) if (s.from + k >= 0 && s.from + k < b.tokens) componentOf[s.from + k] = &s.code;
+  std::vector<const std::string*> componentOf(nTok, nullptr);
+  for (auto& s : b.ligandSpans) {
+    for (int k = 0; k < s.count; ++k) {
+      const int64_t idx = (int64_t)s.from + k;
+      if (idx >= 0 && idx < b.tokens) componentOf[(size_t)idx] = &s.code;
+    }
+  }
+  for (auto& s : b.modifiedSpans) {
+    if (!s.standard) {
+      for (int k = 0; k < s.count; ++k) {
+        const int64_t idx = (int64_t)s.from + k;
+        if (idx >= 0 && idx < b.tokens) componentOf[(size_t)idx] = &s.code;
+      }
+    }
+  }
 
   // Only index atom heads for (asym, residue) pairs referenced by a non-empty links list.
   const bool hasLinks = links != nullptr && !links->empty();
@@ -443,7 +477,15 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
       const size_t n = std::min<size_t>(3, ligand->size());
       for (size_t k = 0; k < n; ++k) res3[k] = (*ligand)[k];
     } else {
-      const std::string* kind = residue >= 0 ? &b.chainKinds[(int)b.chainOfResidue[residue]] : nullptr;
+      const std::string* kind = nullptr;
+      if (residue >= 0) {
+        if ((size_t)residue >= b.chainOfResidue.size())
+          throw std::out_of_range("pdbText: residueOfToken exceeds chainOfResidue");
+        const int chainIdx = (int)b.chainOfResidue[(size_t)residue];
+        if (chainIdx < 0 || (size_t)chainIdx >= b.chainKinds.size())
+          throw std::out_of_range("pdbText: chainOfResidue exceeds chainKinds");
+        kind = &b.chainKinds[(size_t)chainIdx];
+      }
       const char code = residue >= 0 && residue < (int)b.sequence.size() ? b.sequence[residue] : 0;
       if (kind && (*kind == "dna" || *kind == "rna") && code) {
         if (*kind == "dna") { res3[0] = ' '; res3[1] = 'D'; res3[2] = code; }
@@ -482,7 +524,9 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
       std::memcpy(resColBuf, rbuf, rlen);
       resColLen = rlen;
     }
-    const bool wantLinkHere = collectLinks && linkTargets.count(packLinkTarget(asym - 1, resIdx)) != 0;
+    const int64_t asym0 = (int64_t)asym - 1;
+    const bool wantLinkHere = collectLinks && asym0 >= INT_MIN && asym0 <= INT_MAX &&
+                              linkTargets.count(packLinkTarget((int)asym0, resIdx)) != 0;
     const size_t slotBase = (size_t)token * (size_t)dense;
     auto slotIt = slotSerialsOfToken.empty() ? slotSerialsOfToken.end() : slotSerialsOfToken.find(token);
     int* tokenSlotSerials = slotIt != slotSerialsOfToken.end() ? slotIt->second.data() : nullptr;
@@ -556,7 +600,7 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
         if (wantLinkHere) {
           std::string key;
           key.reserve(24);
-          key += std::to_string(asym - 1);
+          key += std::to_string(asym0);
           key.push_back(':');
           key.append(rbuf, rlen);
           key.push_back(':');
@@ -618,7 +662,7 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
         if (wantLinkHere) {
           std::string key;
           key.reserve(24);
-          key += std::to_string(asym - 1);
+          key += std::to_string(asym0);
           key.push_back(':');
           key.append(rbuf, rlen);
           key.push_back(':');
@@ -651,9 +695,10 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
     std::map<int, std::vector<int>> partners;
     auto bondsOf = [&](int from, const std::vector<CompBond>& bonds) {
       for (auto& bd : bonds) {
-        const int ta = from + bd.from, tc = from + bd.to;
+        const int64_t ta = (int64_t)from + (int64_t)bd.from;
+        const int64_t tc = (int64_t)from + (int64_t)bd.to;
         if (ta < 0 || ta >= b.tokens || tc < 0 || tc >= b.tokens) continue;
-        const int sa = serialOfToken[ta], sc = serialOfToken[tc];
+        const int sa = serialOfToken[(size_t)ta], sc = serialOfToken[(size_t)tc];
         if (sa < 0 || sc < 0) continue;
         partners[sa].push_back(sc);
         partners[sc].push_back(sa);
@@ -709,13 +754,13 @@ inline std::string buildPdbText(const Batch& b, const float* positions, bool tem
 
 inline std::string pdbText(const Batch& b, const std::vector<float>& positions,
                            const std::vector<DeclaredBond>* links = nullptr, const std::vector<std::string>* ids = nullptr) {
-  return pdb_detail::buildPdbText(b, positions.data(), false, links, ids);
+  return pdb_detail::buildPdbText(b, positions.data(), positions.size(), false, links, ids);
 }
 
 // the exporter's template.pdb: each atom's dense slot as its x coordinate
 inline std::string pdbTemplateText(const Batch& b, const std::vector<DeclaredBond>* links = nullptr,
                                    const std::vector<std::string>* ids = nullptr, bool hf3TerminalOnly = false) {
-  return pdb_detail::buildPdbText(b, nullptr, true, links, ids, hf3TerminalOnly);
+  return pdb_detail::buildPdbText(b, nullptr, 0, true, links, ids, hf3TerminalOnly);
 }
 
 // helixfold3's written atoms: of a template.pdb's polymer (ATOM) records, an OXT only at its chain's last residue and an
