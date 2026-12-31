@@ -147,7 +147,8 @@ struct Graph {
     const auto& names = F.names;
     if (names.size() > INT32_MAX || F.residueIdx.size() != names.size())
       throw std::runtime_error("BioEmu2: invalid atom index count");
-    if (F.labels.size() != names.size() || F.molType.size() != names.size() || F.atomAsym.size() != names.size())
+    if (F.labels.size() != names.size() || F.molType.size() != names.size() ||
+        F.atomAsym.size() != names.size() || F.tokenIdxAtAtom.size() != names.size())
       throw std::runtime_error("BioEmu2: feature atom arrays do not match names size");
     const int n = (int)names.size();
     Pairs rawBonds;
@@ -682,7 +683,9 @@ inline double dist(const V3& p, const V3& q) { return jsmath::hypot(p[0] - q[0],
 inline double dihedral(const V3& p0, const V3& p1, const V3& p2, const V3& p3) {
   V3 rij = sub(p0, p1), rkj = sub(p2, p1), rkl = sub(p2, p3);
   V3 n1 = cross(rij, rkj), n2 = cross(rkj, rkl);
-  return jsmath::atan2(dot(rkj, cross(n1, n2)) / std::sqrt(dot(rkj, rkj)), dot(n1, n2));
+  const double rkjNorm = std::sqrt(dot(rkj, rkj));
+  if (rkjNorm == 0.0) return 0.0;
+  return jsmath::atan2(dot(rkj, cross(n1, n2)) / rkjNorm, dot(n1, n2));
 }
 struct Comp {
   std::vector<std::string> names, element;
@@ -913,7 +916,27 @@ inline ComponentBounds componentBounds(const tier2::Comp& c, bool planarRings = 
   auto angleAt = [&](int i, int j, int k) {
     V3 u = sub(c.xyz[i], c.xyz[j]), v = sub(c.xyz[k], c.xyz[j]);
     // (two atoms in one place have no angle: 0/0 is taken as 0 degrees, a NaN limit would reach the potentials)
-    return jsmath::acos(std::max(-1.0, std::min(1.0, dot(u, v) / std::sqrt(dot(u, u) * dot(v, v)))));
+    const double du = dot(u, u), dv = dot(v, v);
+    const double prod = du * dv;
+    if (prod > 0.0 && std::isfinite(prod)) {
+      const double uv = dot(u, v);
+      if (std::isfinite(uv))
+        return jsmath::acos(std::max(-1.0, std::min(1.0, uv / std::sqrt(prod))));
+    }
+    double lu = std::sqrt(du), lv = std::sqrt(dv);
+    if (!std::isfinite(lu) || !std::isfinite(lv) || !(lu > 0.0) || !(lv > 0.0)) {
+      const double su = std::max({std::fabs(u[0]), std::fabs(u[1]), std::fabs(u[2])});
+      const double sv = std::max({std::fabs(v[0]), std::fabs(v[1]), std::fabs(v[2])});
+      if (!(su > 0.0) || !(sv > 0.0) || !std::isfinite(su) || !std::isfinite(sv)) return 0.0;
+      u = {u[0] / su, u[1] / su, u[2] / su};
+      v = {v[0] / sv, v[1] / sv, v[2] / sv};
+      lu = std::sqrt(dot(u, u));
+      lv = std::sqrt(dot(v, v));
+      if (!(lu > 0.0) || !(lv > 0.0)) return 0.0;
+      return jsmath::acos(std::max(-1.0, std::min(1.0, dot(u, v) / (lu * lv))));
+    }
+    const double cosVal = (u[0] / lu) * (v[0] / lv) + (u[1] / lu) * (v[1] / lv) + (u[2] / lu) * (v[2] / lv);
+    return jsmath::acos(std::max(-1.0, std::min(1.0, cosVal)));
   };
   bool allFinite = true;
   for (int i = 0; i < n; ++i)
