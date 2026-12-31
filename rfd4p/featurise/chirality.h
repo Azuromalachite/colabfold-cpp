@@ -43,9 +43,13 @@ struct Edge {
  */
 inline std::map<int, string> wlClasses(const cif::AtomSite& a, const vector<int>& subset,
                                        const vector<vector<Edge>>& adj, int exclude) {
+  if (a.atomicNumber.size() < a.n || a.charge.size() < a.n || a.isAromatic.size() < a.n)
+    throw std::invalid_argument("chirality::wlClasses: AtomSite column shorter than atom count");
   std::map<int, string> labels;
   for (int u : subset) {
     if (u == exclude) continue;
+    if (u < 0 || (size_t)u >= a.n)
+      throw std::out_of_range("chirality::wlClasses: subset atom index out of range");
     int degree = 0;
     if (u >= 0 && (size_t)u < adj.size()) {
       for (const Edge& e : adj[u]) if (e.to != exclude) ++degree;
@@ -76,9 +80,13 @@ inline std::map<int, string> wlClasses(const cif::AtomSite& a, const vector<int>
 
 inline std::map<int, string> wlClasses(const cif::AtomSite& a, const vector<int>& subset,
                                        const std::map<int, vector<Edge>>& adj, int exclude) {
+  if (a.atomicNumber.size() < a.n || a.charge.size() < a.n || a.isAromatic.size() < a.n)
+    throw std::invalid_argument("chirality::wlClasses: AtomSite column shorter than atom count");
   std::map<int, string> labels;
   for (int u : subset) {
     if (u == exclude) continue;
+    if (u < 0 || (size_t)u >= a.n)
+      throw std::out_of_range("chirality::wlClasses: subset atom index out of range");
     int degree = 0;
     auto it = adj.find(u);
     if (it != adj.end()) {
@@ -409,6 +417,12 @@ inline Stereo annotate(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
 
   // Flat CSR adjacency (2 heap allocations instead of O(n) per-atom vectors).
   const auto adjOff = bondOffsets(n, bonds, true);
+  if (a.chainId.size() < a.n || a.resId.size() < a.n || a.resName.size() < a.n ||
+      a.insCode.size() < a.n || a.atomName.size() < a.n ||
+      a.x.size() < a.n || a.y.size() < a.n || a.z.size() < a.n ||
+      a.atomicNumber.size() < a.n || a.charge.size() < a.n || a.isAromatic.size() < a.n ||
+      (atomize.empty() && a.isPolymer.size() < a.n))
+    throw std::invalid_argument("chirality::annotate: AtomSite column shorter than atom count");
   vector<int> adjCur(adjOff.begin(), adjOff.end() - 1);
   vector<Edge> adjEdges((size_t)adjOff[(size_t)n]);
   for (const cif::Bond& b : bonds) {
@@ -948,6 +962,10 @@ inline Features features(const cif::AtomSite& a, const vector<cif::Bond>& bonds,
 
   // Flat CSR adjacency (2 heap allocations instead of O(n) per-atom vectors).
   const auto adjOff = bondOffsets(n, bonds, false);
+  if (a.x.size() < a.n || a.y.size() < a.n || a.z.size() < a.n)
+    throw std::invalid_argument("chirality::features: coordinate column shorter than atom count");
+  if (!tokenIds.empty() && !atomize.empty() && a.isPolymer.size() < a.n)
+    throw std::invalid_argument("chirality::features: isPolymer column shorter than atom count");
   vector<int> adjCur(adjOff.begin(), adjOff.end() - 1);
   vector<int> adjTo((size_t)adjOff[(size_t)n]);
   for (const cif::Bond& b : bonds) {
