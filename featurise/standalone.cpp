@@ -176,6 +176,7 @@ INPUT
                            instead of fetching each from the RCSB; `fetch-weights ccd` downloads one into the weights
                            directory, which is then read by default
   --ccd-dir=<dir>          where components fetched from the RCSB are cached (default ~/.cache/localfold/ccd)
+{boltz-method}
   --contacts=<file>        --model=helico's contact map: cf-mfold's contacts.json (its top L pairs) or text, a pair
                            a line, `i j` or `A:i B:j` [present|absent]; unlisted pairs unknown, |i-j| < 6 dropped
   --contacts-top=N         take the first N pairs of --contacts (a contacts.json: L, the residues)
@@ -537,10 +538,14 @@ static std::string manyFoldsHelp(const std::string& port);
 static std::string helpFor(const std::string& port, const std::string& cmd) {
   std::string h = port == "af3" ? AF3_HELP : port == "af2" ? AF2_HELP : port == "bioemu2" ? BIOEMU2_HELP : EF2_HELP;
   if (port == "af3") {
-    const std::string marker = "{sample-cap}\n";
-    h.replace(h.find(marker), marker.size(), AF3_SAMPLE_CAP ?
+    const std::string capMark = "{sample-cap}\n";
+    h.replace(h.find(capMark), capMark.size(), AF3_SAMPLE_CAP ?
       "  --max-parallel-samples=N  optional positive cap on diffusion samples per GPU\n"
       "                           default: automatic batching; reuses the trunk and prepared denoiser\n" : "");
+    const std::string methodMark = "{boltz-method}\n";
+    h.replace(h.find(methodMark), methodMark.size(), BOLTZ2_METHOD ?
+      "  --method=<name>          Boltz-2 only: md, 'x-ray diffraction' (default), 'solution nmr', etc.\n"
+      "                           Sets the input's conditioning; MD samples have no physical time intervals.\n" : "");
   }
   if (port == "af2") h.replace(h.find("{dropout}"), 9, AF2_DROPOUT ?
     "  --use-dropout            monomer inference dropout (off). One --seed=N (uint32) seeds both MSA and dropout\n" : "");
@@ -627,6 +632,7 @@ static void checkInputFlags(const std::vector<std::string>& flags, bool batch = 
   std::map<std::string, std::string> seen;
   for (auto& a : flags) {
     const std::string n = flagName(a);
+    if (n == "method" && !BOLTZ2_METHOD) throw std::runtime_error("--method is not supported by this backend");
     // These also reach the featuriser. A line override must not hide a duplicate or conflict on the command.
     if (batch && (n == "affinity" || n == "seed" || n == "seeds") && !seen.emplace(n, a).second)
       throw std::runtime_error("--" + n + " is given twice");
@@ -1348,6 +1354,10 @@ static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   manyFoldsChecks(run);
   const PortSpec& p = portSpec("af3");
   if (!run.args.option("server").empty()) return serverClient(run, p);
+  // OFold has its own featuriser and no dialect row. Resolve a family only for an explicit override.
+  if (std::any_of(run.list.begin(), run.list.end(),
+                  [](const std::string& flag) { return flagName(flag) == "method"; }))
+    boltzMethodOption(run.list, run.model == "ofold" ? "ofold" : familyFor(run.model).name);
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && normalizedJob(run.list);
   checkOfoldCif(run.model, cifInput, run.list);   // (before fetching: ofold_features.h)
@@ -1460,7 +1470,7 @@ static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
 // name rather than dropped - a template handed to ESMFold2 must not fold as though it were not there
 static const std::set<std::string>& readsInput(const std::string& port) {
   static const std::set<std::string> AF3 = {"job", "sequence", "a3m", "paired-a3m", "pair-by", "search", "search-templates", "template",
-                                            "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa", "no-span-chains", "ccd",
+                                            "template-search-chains", "kinds", "ligands", "smiles", "modify", "max-msa", "no-span-chains", "ccd", "method",
                                             "contacts", "contacts-top", "mfold", "mfold-weights", "mfold-ensemble", "mfold-out",
 #if LF_PHYS_GUIDE
                                             "physical-guidance",

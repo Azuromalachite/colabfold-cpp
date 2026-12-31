@@ -241,3 +241,37 @@ c++ -std=c++17 -O1 -pthread featurise/standalone_sample_cap_test.cpp standalone.
 c++ -std=c++17 -O1 -ffp-contract=off -pthread featurise/standalone_cif_test.cpp standalone.o -ldl -o /tmp/standalone_cif_test
 /tmp/standalone_cif_test
 ```
+
+## Boltz-2 method conditioning
+
+`--method=md` selects Boltz-2's MD conditioning on an input. Names are case-insensitive
+and follow the method categories in Boltz-2's `boltz/data/const.py`, including
+`x-ray diffraction`, `solution nmr` and `electron microscopy`. Other families refuse
+this option. For example, prepare an MD-conditioned input without downloading weights:
+
+```sh
+featurise af3-featurise input --no-weights --family=boltz2 --sequence=ACDE --method=md
+```
+
+An explicit override is written using the existing `batch.method` metadata: MD is
+0 and X-ray is 1. An absent option writes no new metadata, preserving the backend's
+X-ray default and older inputs. Each batch line or resident request carries its own
+method. Boltz-2's affinity refold always keeps its required `other` method (4), even
+when its first prediction selected MD. These are structural samples with no physical
+time intervals between them.
+
+A backend sets `lf::standalone::BOLTZ2_METHOD = true` before entering the shared CLI
+only when it consumes `batch.method` in its Boltz-2 embedding. Other backends hide
+and refuse `--method`, including on batch lines and resident clients, so they cannot
+silently return default-conditioned predictions for an MD request.
+
+The CPU regression checks parsing, metadata-only feature changes, cyclic inputs,
+affinity overrides, batch-line precedence, MD/X-ray/default/MD request transport,
+and OFold cold/server-start paths plus refusals through its own exporter and resident client:
+
+```sh
+c++ -std=c++17 -O2 -ffp-contract=off -pthread -c featurise/standalone.cpp -o /tmp/method-standalone.o
+c++ -std=c++17 -O1 -ffp-contract=off -pthread featurise/boltz_method_test.cpp /tmp/method-standalone.o -ldl -o /tmp/boltz_method_test
+/tmp/boltz_method_test
+/tmp/boltz_method_test unsupported-backend
+```

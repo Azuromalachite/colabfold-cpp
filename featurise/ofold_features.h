@@ -2616,7 +2616,7 @@ LF_PART_FN(3) OfoldExport exportOfold(const Args& args, bool streamZeroTemplates
   static const std::set<std::string> REFUSED = {"pair-by", "search-templates", "template", "template-search-chains",
       "template-slots", "template-pad", "no-span-chains", "modify", "max-extra", "msa-mask", "contacts", "contacts-top",
       "mfold", "mfold-weights", "mfold-ensemble", "mfold-out", "max-template-date", "physicality", "prepared", "affinity",
-      "affinity-binder", "affinity-coords", "atomize", "annotated-topology", "searched"};
+      "affinity-binder", "affinity-coords", "atomize", "annotated-topology", "searched", "method"};
   for (auto& f : args.list) {
     if (f.compare(0, 2, "--") != 0) continue;
     const std::string n = f.substr(2, f.find('=') == std::string::npos ? std::string::npos : f.find('=') - 2);

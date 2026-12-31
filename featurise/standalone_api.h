@@ -9,6 +9,7 @@ namespace lf::standalone {
 int main(const char* port, int argc, char** argv, int (*fold)(int, char**));
 inline bool AF2_DROPOUT = false;   // set by an AF2 port that implements inference-time dropout
 inline bool AF3_SAMPLE_CAP = false;  // set by an AF3 backend implementing --max-parallel-samples
+inline bool BOLTZ2_METHOD = false;  // set by a backend consuming batch.method in its Boltz-2 embedding
 inline bool WIDE_TOKENS = false;
 // Whether this process's own featuriser has ended. A port waiting for its input asks BEFORE it looks for model.idx and
 // model.failed: ended and neither there, the input was removed, and waiting on would be for ever. False where the input is
