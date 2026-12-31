@@ -1239,6 +1239,7 @@ struct CompiledPlan {
   CsrIncidence incRb, incChiral, incStereo, incPlanar, incClash, incBond, incAngle;
 
   void build(const Tables& t, const std::vector<Spec>& specs, bool buildIncidence) {
+    if (t.nPad < 0) throw std::runtime_error("steer: negative nPad");
     nPad = t.nPad;
     kinds.resize(specs.size());
     for (size_t i = 0; i < specs.size(); ++i) kinds[i] = parseKind(specs[i].kind);
@@ -1266,7 +1267,38 @@ struct CompiledPlan {
     bondBounds.resize(specs.size());
     angleBounds.resize(specs.size());
     for (size_t i = 0; i < specs.size(); ++i) {
-      if (kinds[i] == SK_BOND_LEN) {
+      if (kinds[i] == SK_SYM_COM) {
+        if (!t.pairA.empty()) {
+          if (t.pairB.size() < t.pairA.size())
+            throw std::runtime_error("steer: pairB shorter than pairA");
+          if (t.pad.size() < (size_t)nPad || t.chain.size() < (size_t)nPad)
+            throw std::runtime_error("steer: pad/chain shorter than nPad");
+          const int nChain = (int)t.chainSizes.size();
+          for (int a = 0; a < nPad; ++a) {
+            if (!t.pad[a]) continue;
+            if (t.chain[a] < 0 || t.chain[a] >= nChain)
+              throw std::runtime_error("steer: atom chain index out of bounds");
+          }
+          for (size_t k = 0; k < t.pairA.size(); ++k) {
+            if (t.pairA[k] < 0 || t.pairA[k] >= nChain || t.pairB[k] < 0 || t.pairB[k] >= nChain)
+              throw std::runtime_error("steer: symmetric chain index out of bounds");
+          }
+        }
+      } else if (kinds[i] == SK_POSEBUSTERS) {
+        const size_t K = t.rbI.size();
+        if (K > 0 && (t.rbJ.size() < K || t.rbBond.size() < K || t.rbAngle.size() < K ||
+                      t.rbLower.size() < K || t.rbUpper.size() < K))
+          throw std::runtime_error("steer: PoseBusters parallel tables shorter than rbI");
+      } else if (kinds[i] == SK_CHIRAL) {
+        if (t.chiralOri.size() < t.chiral.size())
+          throw std::runtime_error("steer: chiralOri shorter than chiral");
+      } else if (kinds[i] == SK_STEREO) {
+        if (t.stereoOri.size() < t.stereo.size())
+          throw std::runtime_error("steer: stereoOri shorter than stereo");
+      } else if (kinds[i] == SK_LOCAL_CLASH) {
+        if (t.clashJ.size() < t.clashI.size())
+          throw std::runtime_error("steer: clashJ shorter than clashI");
+      } else if (kinds[i] == SK_BOND_LEN) {
         if (t.bondJ.size() < t.bondI.size())
           throw std::runtime_error("steer: bondJ shorter than bondI");
         auto itLo = t.bondLower.find((int)i);
@@ -1298,8 +1330,11 @@ struct CompiledPlan {
     }
 
     if (buildIncidence) {
-      if (!t.rbI.empty())
+      if (!t.rbI.empty()) {
+        if (t.rbJ.size() < t.rbI.size())
+          throw std::runtime_error("steer: rbJ shorter than rbI");
         incRb.build(nPad, (int)t.rbI.size(), [&](int k, const auto& add) { add(t.rbI[k]); add(t.rbJ[k]); });
+      }
       if (!t.chiral.empty())
         incChiral.build(nPad, (int)t.chiral.size(), [&](int k, const auto& add) {
           for (int q = 0; q < 4; ++q) add(t.chiral[k][q]);
@@ -1312,8 +1347,11 @@ struct CompiledPlan {
         incPlanar.build(nPad, (int)t.planarImp.size(), [&](int k, const auto& add) {
           for (int q = 0; q < 4; ++q) add(t.planarImp[k][q]);
         });
-      if (!t.clashI.empty())
+      if (!t.clashI.empty()) {
+        if (t.clashJ.size() < t.clashI.size())
+          throw std::runtime_error("steer: clashJ shorter than clashI");
         incClash.build(nPad, (int)t.clashI.size(), [&](int k, const auto& add) { add(t.clashI[k]); add(t.clashJ[k]); });
+      }
       if (!t.bondI.empty()) {
         if (t.bondJ.size() < t.bondI.size())
           throw std::runtime_error("steer: bondJ shorter than bondI");
@@ -1484,7 +1522,12 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
   double total = 0.0;
   switch (sk) {
     case SK_SYM_COM: {
+      if (nPad < 0) throw std::runtime_error("steer: negative nPad");
       if (t.pairA.empty()) return 0.0;
+      if (t.pairB.size() < t.pairA.size())
+        throw std::runtime_error("steer: pairB shorter than pairA");
+      if (t.pad.size() < (size_t)nPad || t.chain.size() < (size_t)nPad)
+        throw std::runtime_error("steer: pad/chain shorter than nPad");
       const int nChain = (int)t.chainSizes.size();
       ws.com.assign(nChain * 3, 0.0);
       ws.count.assign(nChain, 0.0);
@@ -1493,6 +1536,8 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
       for (int a = 0; a < nPad; ++a) {
         if (!t.pad[a]) continue;
         const int ch = t.chain[a];
+        if (ch < 0 || ch >= nChain)
+          throw std::runtime_error("steer: atom chain index out of bounds");
         ws.count[ch] += 1.0;
         ws.com[ch * 3] += c[a * 3]; ws.com[ch * 3 + 1] += c[a * 3 + 1]; ws.com[ch * 3 + 2] += c[a * 3 + 2];
       }
@@ -1503,6 +1548,8 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
       const double buffer = fp.buffer;
       for (size_t k = 0; k < t.pairA.size(); ++k) {
         const int pa = t.pairA[k], pb = t.pairB[k];
+        if (pa < 0 || pa >= nChain || pb < 0 || pb >= nChain)
+          throw std::runtime_error("steer: symmetric chain index out of bounds");
         const double rx = ws.com[pa * 3] - ws.com[pb * 3];
         const double ry = ws.com[pa * 3 + 1] - ws.com[pb * 3 + 1];
         const double rz = ws.com[pa * 3 + 2] - ws.com[pb * 3 + 2];
@@ -1533,7 +1580,11 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
     case SK_INTRA_VDW:
       return evalSingleVdw(sk == SK_INTRA_VDW, c, t, fp.buffer, grad, weight, ws);
     case SK_POSEBUSTERS: {
-      if (t.rbI.empty()) return 0.0;
+      const size_t K = t.rbI.size();
+      if (K == 0) return 0.0;
+      if (t.rbJ.size() < K || t.rbBond.size() < K || t.rbAngle.size() < K ||
+          t.rbLower.size() < K || t.rbUpper.size() < K)
+        throw std::runtime_error("steer: PoseBusters parallel tables shorter than rbI");
       const double bb = fr(fp.bondBuffer), ab = fr(fp.angleBuffer), cb = fr(fp.clashBuffer);
       const double mb = std::min(bb, ab);
       const double loFB = fr(1 - bb), hiFB = fr(1 + bb);
@@ -1541,7 +1592,7 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
       const double loFM = fr(1 - mb), hiFM = fr(1 + mb);
       const double loFC = fr(1 - cb);
       bool dummy = false;
-      for (size_t k = 0; k < t.rbI.size(); ++k) {
+      for (size_t k = 0; k < K; ++k) {
         const bool bond = t.rbBond[k] != 0, ang = t.rbAngle[k] != 0;
         const double lo0 = fr(t.rbLower[k]), hi0 = fr(t.rbUpper[k]);
         const double loF = bond && !ang ? loFB : !bond && ang ? loFA : bond && ang ? loFM : loFC;
@@ -1559,6 +1610,10 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
     case SK_PLANAR: {
       const auto& idx = sk == SK_CHIRAL ? t.chiral : sk == SK_STEREO ? t.stereo : t.planarImp;
       if (idx.empty()) return 0.0;
+      if (sk == SK_CHIRAL && t.chiralOri.size() < idx.size())
+        throw std::runtime_error("steer: chiralOri shorter than chiral");
+      if (sk == SK_STEREO && t.stereoOri.size() < idx.size())
+        throw std::runtime_error("steer: stereoOri shorter than stereo");
       const double b = fr(fp.buffer);
       const double negB = -b;
       const double piMinusB = (sk == SK_STEREO) ? fr(fr(M_PI) - b) : 0.0;
@@ -1587,6 +1642,8 @@ inline double evalSpecScalar(SpecKind sk, const std::string& kindStr, int i, con
     }
     case SK_LOCAL_CLASH: {
       if (t.clashI.empty()) return 0.0;
+      if (t.clashJ.size() < t.clashI.size())
+        throw std::runtime_error("steer: clashJ shorter than clashI");
       const double minimum = fp.minDistance;
       const double min2 = safeMin2(minimum);
       bool dummy = false;
@@ -2120,9 +2177,14 @@ inline double evalLocalSpecActive(SpecKind sk, int si, const double* c, const Ta
     case SK_BOND_LEN: {
       const int K = (int)t.bondI.size();
       if (K == 0) return 0.0;
+      if (t.bondJ.size() < (size_t)K)
+        throw std::runtime_error("steer: bondJ shorter than bondI");
       const auto& bb = plan.bondBounds[si];
       const auto& lo = bb.lo ? *bb.lo : t.bondLower.at(si);
       const auto& hi = bb.hi ? *bb.hi : t.bondUpper.at(si);
+      if (lo.size() < (size_t)K || hi.size() < (size_t)K ||
+          bb.lo2Safe.size() < (size_t)K || bb.hi2Safe.size() < (size_t)K)
+        throw std::runtime_error("steer: bond bounds shorter than bondI");
       const auto* bI = t.bondI.data(), *bJ = t.bondJ.data();
       const auto* lo2 = bb.lo2Safe.data(), *hi2 = bb.hi2Safe.data();
       forActiveTerms(K, full, bits, [&](int k) {
@@ -2135,9 +2197,13 @@ inline double evalLocalSpecActive(SpecKind sk, int si, const double* c, const Ta
     case SK_BOND_ANG: {
       const int K = (int)t.angleI.size();
       if (K == 0) return 0.0;
+      if (t.angleJ.size() < (size_t)K || t.angleC.size() < (size_t)K)
+        throw std::runtime_error("steer: angleJ/angleC shorter than angleI");
       const auto& ab = plan.angleBounds[si];
       const auto& lo = ab.lo ? *ab.lo : t.angleLower.at(si);
       const auto& hi = ab.hi ? *ab.hi : t.angleUpper.at(si);
+      if (lo.size() < (size_t)K || hi.size() < (size_t)K || ab.fast.size() < (size_t)K)
+        throw std::runtime_error("steer: angle bounds shorter than angleI");
       const auto* aI = t.angleI.data(), *aJ = t.angleJ.data(), *aC = t.angleC.data();
       const auto* fb = ab.fast.data();
       forActiveTerms(K, full, bits, [&](int k) {
@@ -2150,6 +2216,8 @@ inline double evalLocalSpecActive(SpecKind sk, int si, const double* c, const Ta
     case SK_LOCAL_CLASH: {
       const int K = (int)t.clashI.size();
       if (K == 0) return 0.0;
+      if (t.clashJ.size() < (size_t)K)
+        throw std::runtime_error("steer: clashJ shorter than clashI");
       const double minimum = fp.minDistance, min2 = safeMin2(minimum);
       const auto* cI = t.clashI.data(), *cJ = t.clashJ.data();
       forActiveTerms(K, full, bits, [&](int k) {
@@ -2162,6 +2230,9 @@ inline double evalLocalSpecActive(SpecKind sk, int si, const double* c, const Ta
     case SK_POSEBUSTERS: {
       const int K = (int)t.rbI.size();
       if (K == 0) return 0.0;
+      if (t.rbJ.size() < (size_t)K || rbB.lo.size() < (size_t)K || rbB.hi.size() < (size_t)K ||
+          rbB.lo2Safe.size() < (size_t)K || rbB.hi2Safe.size() < (size_t)K)
+        throw std::runtime_error("steer: PoseBusters bounds shorter than rbI");
       const auto* rI = t.rbI.data(), *rJ = t.rbJ.data();
       forActiveTerms(K, full, bits, [&](int k) {
         bool v = false;
@@ -2176,6 +2247,10 @@ inline double evalLocalSpecActive(SpecKind sk, int si, const double* c, const Ta
       const auto& idx = sk == SK_CHIRAL ? t.chiral : sk == SK_STEREO ? t.stereo : t.planarImp;
       const int K = (int)idx.size();
       if (K == 0) return 0.0;
+      if (sk == SK_CHIRAL && t.chiralOri.size() < (size_t)K)
+        throw std::runtime_error("steer: chiralOri shorter than chiral");
+      if (sk == SK_STEREO && t.stereoOri.size() < (size_t)K)
+        throw std::runtime_error("steer: stereoOri shorter than stereo");
       const double b = fr(fp.buffer);
       const double negB = -b;
       const double piMinusB = (sk == SK_STEREO) ? fr(fr(M_PI) - b) : 0.0;
@@ -2230,6 +2305,9 @@ inline void prepareRbStepBounds(const Tables& t, const CompiledPlan& plan, const
   if (K == 0) return;
   for (size_t i = 0; i < S; ++i) {
     if (plan.kinds[i] != SK_POSEBUSTERS) continue;
+    if (t.rbJ.size() < K || t.rbBond.size() < K || t.rbAngle.size() < K ||
+        t.rbLower.size() < K || t.rbUpper.size() < K)
+      throw std::runtime_error("steer: PoseBusters parallel tables shorter than rbI");
     auto& b = out[i];
     b.lo.resize(K); b.hi.resize(K); b.lo2Safe.resize(K); b.hi2Safe.resize(K);
     const double bb = fr(fps[i].bondBuffer), ab = fr(fps[i].angleBuffer), cb = fr(fps[i].clashBuffer);
