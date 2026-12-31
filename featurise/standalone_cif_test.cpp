@@ -7,6 +7,7 @@
 #include "standalone_api.h"
 #include "standalone.h"
 #include <cstdlib>
+#include <fcntl.h>
 #include <iostream>
 
 static int unusedFold(int, char**) { return 0; }
@@ -204,6 +205,29 @@ int main() {
       argv.push_back(nullptr);
       return lf::standalone::main(port, (int)args.size(), argv.data(), fold);
     };
+    // A refusal is a non-zero exit AND the sentence that names it. The exit code alone pins nothing here: every
+    // command below also fails without its guard - on the weights terms, or on the dummy CIF carrying no
+    // folding_input - so `== 0` would still hold with the guard deleted. Each needle is a fixed literal from
+    // standalone.cpp, never a whole sentence: those messages are built as "--" + flagName + <fixed tail>.
+    auto expectRefusal = [&](const char* port, std::vector<std::string> args, const std::string& needle,
+                             const std::string& label) {
+      const fs::path log = tmp / "refusal.txt";
+      fflush(stderr);
+      const int saved = dup(2);
+      const int fd = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (saved < 0 || fd < 0 || dup2(fd, 2) < 0) throw std::runtime_error("cannot capture stderr for " + label);
+      close(fd);
+      int code = 1;
+      try { code = runCli(port, args); } catch (...) {}
+      fflush(stderr);
+      if (dup2(saved, 2) < 0) throw std::runtime_error("cannot restore stderr after " + label);
+      close(saved);
+      const std::string said = read(log);
+      fs::remove(log);
+      if (code == 0 || said.find(needle) == std::string::npos)
+        throw std::runtime_error(label + ": expected a refusal naming \"" + needle + "\", got exit " +
+                                 std::to_string(code) + " saying: " + said);
+    };
     auto serve = [&](const std::string& mode) {
       return runCli("af3", {"cf-af3", "--serve=" + (tmp / "af3-server").string(), "--weights=" + tmp.string(),
                             "--confidence=" + mode});
@@ -223,16 +247,23 @@ int main() {
     }
     if (serve("none") != 0 || read(tmp / "af3-server/flags") != "--confidence=none\n")
       throw std::runtime_error("Missing server confidence default");
-    if (runCli("ef2", {"cf-ef2", "--job=" + dummyCif.string(), "--confidence=none", "--out=a.cif", "--out=b.cif"}) == 0)
-      throw std::runtime_error("Accepted conflicting CIF destinations");
-    if (runCli("af3", {"cf-af3", "--job=" + dummyCif.string(), "--out=" + (tmp / "out.pdb").string()}) == 0)
-      throw std::runtime_error("Non-.cif --out with CIF --job was not refused");
-    if (runCli("af3", {"cf-af3", "--job=" + dummyCif.string(), "--out=.cif"}) == 0)
-      throw std::runtime_error("Bare --out=.cif with CIF --job was not refused");
-    if (runCli("af3", {"cf-af3", "--job=" + dummyCif.string(), "--sequence=ACDE", "--out=" + (tmp / "out.cif").string()}) == 0)
-      throw std::runtime_error("--sequence with CIF --job was not refused");
-    if (runCli("af3", {"cf-af3", "--job=" + inputJson.string(), "--max-template-date=2025-01-01", "--out=" + (tmp / "out.cif").string()}) == 0)
-      throw std::runtime_error("--max-template-date with JSON --job was not refused");
+    // standalone.cpp: "a CIF --job requires a single --out"
+    expectRefusal("ef2", {"cf-ef2", "--job=" + dummyCif.string(), "--confidence=none", "--out=a.cif", "--out=b.cif"},
+                  "requires a single --out", "Conflicting CIF destinations");
+    // standalone.cpp: "a CIF --job writes a named .cif structure (--out=<name>.cif)" - the suffix half of
+    // structure.h cifPath()
+    expectRefusal("af3", {"cf-af3", "--job=" + dummyCif.string(), "--out=" + (tmp / "out.pdb").string()},
+                  "writes a named .cif structure", "Non-.cif --out with CIF --job");
+    // the same sentence, reached by cifPath()'s size() > 4 half: a suffix with no stem before it
+    expectRefusal("af3", {"cf-af3", "--job=" + dummyCif.string(), "--out=.cif"},
+                  "writes a named .cif structure", "Bare --out=.cif with CIF --job");
+    // standalone.cpp: "--" + n + " cannot be combined with a CIF --job (put controls inside folding_input)"
+    expectRefusal("af3", {"cf-af3", "--job=" + dummyCif.string(), "--sequence=ACDE", "--out=" + (tmp / "out.cif").string()},
+                  "cannot be combined with a CIF --job", "--sequence with CIF --job");
+    // standalone.cpp: "--" + n + " requires a CIF --job or JSON --job with --prepared"
+    expectRefusal("af3", {"cf-af3", "--job=" + inputJson.string(), "--max-template-date=2025-01-01",
+                          "--out=" + (tmp / "out.cif").string()},
+                  "requires a CIF --job or JSON --job with --prepared", "--max-template-date with JSON --job");
     if (runCli("af3", {"cf-af3", "--confidence=summary", "--job=" + inputJson.string(), "--prepared=" + (tmp / "p.cif").string(),
                       "--out=" + (tmp / "out.cif").string(), "--weights=" + tmp.string(),
                       "--ccd=" + (tmp / "empty_ccd.cif").string()}, preparedFold) != 17 || !fs::exists(tmp / "p.cif"))
@@ -241,8 +272,9 @@ int main() {
                       "--serve=" + (tmp / "server").string(), "--recycles=7", "--seed=11"}) != 0 ||
         read(tmp / "server/featurise").find("--recycles=7\n--seed=11\n") == std::string::npos)
       throw std::runtime_error("AF2 resident feature defaults were lost");
-    if (runCli("ef2", {"cf-ef2", "--job=" + dummyCif.string(), "--seeds=1,2", "--out=" + (tmp / "out.cif").string()}) == 0)
-      throw std::runtime_error("--seeds on ef2 was not refused");
+    // standalone.cpp: "--seeds is only supported for af3-family models"
+    expectRefusal("ef2", {"cf-ef2", "--job=" + dummyCif.string(), "--seeds=1,2", "--out=" + (tmp / "out.cif").string()},
+                  "--seeds is only supported", "--seeds on ef2");
 
     write(tmp / "jobs.txt", "fold.cif --sequence=AG --samples=1\r\n");
     if (runCli("af3", {"cf-af3", "--batch=" + (tmp / "jobs.txt").string(), "--weights=" + tmp.string(),
