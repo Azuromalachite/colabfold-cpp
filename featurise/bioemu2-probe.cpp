@@ -193,11 +193,12 @@ int main(int argc, char** argv) {
       auto s = standard.find(code);
       if (s != standard.end()) return s->second;
       if (const std::string* bridge = crosslinkerComponent(code)) return *bridge;
+      const std::string safeCode = ccdCode(raw);
       if (!ccdDir.empty()) {
-        std::string path = ccdDir + "/" + code + ".cif";
+        std::string path = ccdDir + "/" + safeCode + ".cif";
         if (FILE* f = std::fopen(path.c_str(), "r")) { std::fclose(f); return readFile(path); }
       }
-      return ccdText(code);
+      return ccdText(safeCode);
     };
     std::vector<bioemu2::Contact> contacts;
     if (!contactsPath.empty()) contacts = bioemu2::parseContacts(parseJson(readFile(contactsPath)));
