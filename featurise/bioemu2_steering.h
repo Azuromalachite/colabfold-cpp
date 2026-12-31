@@ -146,6 +146,8 @@ struct Graph {
     const auto& names = F.names;
     if (names.size() > INT32_MAX || F.residueIdx.size() != names.size())
       throw std::runtime_error("BioEmu2: invalid atom index count");
+    if (F.labels.size() != names.size() || F.molType.size() != names.size() || F.atomAsym.size() != names.size())
+      throw std::runtime_error("BioEmu2: feature atom arrays do not match names size");
     const int n = (int)names.size();
     Pairs rawBonds;
     rawBonds.reserve((size_t)n + F.bondIndex.size() + 32);
@@ -281,6 +283,11 @@ struct Graph {
     return buildBonds(F, residueSpans(F.residueIdx));
   }
   explicit Graph(const Features& F, bool populateSets = true) {
+    if (F.names.size() > INT32_MAX || F.residueIdx.size() != F.names.size() ||
+        F.labels.size() != F.names.size() || F.molType.size() != F.names.size() ||
+        F.atomAsym.size() != F.names.size() || F.residueType.size() != F.names.size() ||
+        F.tokenIdxAtAtom.size() != F.names.size())
+      throw std::runtime_error("BioEmu2: feature atom arrays do not match names size");
     const auto residues = residueSpans(F.residueIdx);
     bonds = buildBonds(F, residues);
     const auto& names = F.names;
@@ -572,11 +579,18 @@ inline bool pooledOf(const StereoTable& table, const std::vector<std::string>& n
 
 inline Ref3 bondReference(const Graph& g, int i, int j, const Stereo& t, std::map<std::string, std::pair<bool, Ref3>>& pooled) {
   static const Ref3 fallback = {1.1, 2.2, 0.03};
-  std::vector<std::string> names = {g.labels[i].second, g.labels[j].second};
+  const int n = (int)g.residue.size();
+  if (i < 0 || i >= n || j < 0 || j >= n)
+    throw std::runtime_error("BioEmu2: bondReference atom index out of bounds");
+  if (g.mol.size() < (size_t)n || g.isOrdinaryX.size() < (size_t)n ||
+      (g.labels.empty() ? (g.atomNameView.size() < (size_t)n || g.resLabelView.size() < (size_t)n)
+                        : g.labels.size() < (size_t)n))
+    throw std::runtime_error("BioEmu2: incomplete Graph arrays in bondReference");
+  std::vector<std::string> names = {std::string(g.atomOf(i)), std::string(g.atomOf(j))};
   bool same = g.sameResidue(i, j);
   std::string following;
   bool hasF = g.hasFollowing(i, j, following);
-  if (g.ordinaryX.count(i) || g.ordinaryX.count(j)) {
+  if (g.isOrdinaryX[i] != 0 || g.isOrdinaryX[j] != 0) {
     if (same || hasF) {
       std::string k = canonicalKey(names) + "|" + (hasF ? "true" : "false");
       if (!pooled.count(k)) { Ref3 r; bool ok = pooledOf(hasF ? t.linkBonds : t.bonds, names, hasF, r); pooled[k] = {ok, r}; }
@@ -587,18 +601,25 @@ inline Ref3 bondReference(const Graph& g, int i, int j, const Stereo& t, std::ma
   const Reference* ref = nullptr;
   if (hasF) ref = lookup(t.linkBonds, peptideLinkKey(following), names);
   else if (g.isNaLinkBond(i, j)) ref = lookup(t.linkBonds, "NA", names);
-  else if (same) ref = lookup(t.bonds, g.labels[i].first, names);
+  else if (same) ref = lookup(t.bonds, std::string(g.resOf(i)), names);
   else if (g.isDisulfide(i, j)) ref = lookup(t.linkBonds, "PEPTIDE", names);
   return ref ? Ref3{(*ref)[0], (*ref)[0], (*ref)[1]} : fallback;
 }
 
 inline Ref3 angleReference(const Graph& g, int oi, int c, int ok, const Stereo& t, std::map<std::string, std::pair<bool, Ref3>>& pooled) {
   static const Ref3 fallback = {60.0, 180.0, 3.0};
-  std::vector<std::string> names = {g.labels[oi].second, g.labels[c].second, g.labels[ok].second};
+  const int n = (int)g.residue.size();
+  if (oi < 0 || oi >= n || c < 0 || c >= n || ok < 0 || ok >= n)
+    throw std::runtime_error("BioEmu2: angleReference atom index out of bounds");
+  if (g.mol.size() < (size_t)n || g.isOrdinaryX.size() < (size_t)n ||
+      (g.labels.empty() ? (g.atomNameView.size() < (size_t)n || g.resLabelView.size() < (size_t)n)
+                        : g.labels.size() < (size_t)n))
+    throw std::runtime_error("BioEmu2: incomplete Graph arrays in angleReference");
+  std::vector<std::string> names = {std::string(g.atomOf(oi)), std::string(g.atomOf(c)), std::string(g.atomOf(ok))};
   bool same = g.sameResidue(oi, c) && g.sameResidue(c, ok);
   std::string following;
   bool peptide = g.angleFollowing(oi, c, ok, following);
-  if (g.ordinaryX.count(oi) || g.ordinaryX.count(c) || g.ordinaryX.count(ok)) {
+  if (g.isOrdinaryX[oi] != 0 || g.isOrdinaryX[c] != 0 || g.isOrdinaryX[ok] != 0) {
     if (same || peptide) {
       std::string k = canonicalKey(names) + "|" + (peptide ? "true" : "false");
       if (!pooled.count(k)) { Ref3 r; bool ok2 = pooledOf(peptide ? t.linkAngles : t.angles, names, peptide, r); pooled[k] = {ok2, r}; }
@@ -610,7 +631,7 @@ inline Ref3 angleReference(const Graph& g, int oi, int c, int ok, const Stereo& 
   static const Reference disulfide = {104.2, 2.1};
   if (peptide) ref = lookup(t.linkAngles, peptideLinkKey(following), names);
   else if (g.isNaLinkAngle(oi, c, ok)) ref = lookup(t.linkAngles, "NA", names);
-  else if (same) ref = lookup(t.angles, g.labels[c].first, names);
+  else if (same) ref = lookup(t.angles, std::string(g.resOf(c)), names);
   else if (canonicalKey(names) == "CB_SG_SG" && (g.isDisulfide(c, oi) || g.isDisulfide(c, ok))) ref = &disulfide;
   return ref ? Ref3{(*ref)[0], (*ref)[0], (*ref)[1]} : fallback;
 }
@@ -741,6 +762,13 @@ inline Comp component(const std::string& text) {
 }
 inline std::vector<std::vector<int>> topological(const std::vector<std::vector<int>>& nb) {
   const size_t n = nb.size();
+  if (n > (size_t)INT32_MAX) throw std::runtime_error("BioEmu2: too many component atoms");
+  for (size_t s = 0; s < n; ++s) {
+    for (int o : nb[s]) {
+      if (o < 0 || (size_t)o >= n)
+        throw std::runtime_error("BioEmu2: component neighbour index out of bounds");
+    }
+  }
   std::vector<std::vector<int>> out(n);
   std::vector<int> queue; queue.reserve(n);
   for (size_t s = 0; s < n; ++s) {
@@ -804,7 +832,11 @@ inline void relaxBoundsDisjoint(double* BIOEMU2_RESTRICT ui, double* BIOEMU2_RES
 inline ComponentBounds componentBounds(const tier2::Comp& c, bool planarRings = false) {
   using namespace tier2;
   ComponentBounds out;
-  const int n = (int)c.names.size();
+  if (c.names.size() > (size_t)INT32_MAX) throw std::runtime_error("BioEmu2: too many component atoms");
+  const size_t nsz = c.names.size();
+  if (c.element.size() < nsz || c.xyz.size() < nsz || c.neighbours.size() != nsz)
+    throw std::runtime_error("BioEmu2: component arrays do not match names size");
+  const int n = (int)nsz;
   out.topo = topological(c.neighbours);
   const auto& topo = out.topo;
   out.lower.assign(n, std::vector<double>(n, 0.0));
@@ -952,6 +984,9 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
   using namespace tier2;
   LigandTables out;
   const auto& names = F.names;
+  if (names.size() > (size_t)INT32_MAX || F.residueIdx.size() != names.size() ||
+      F.atomAsym.size() != names.size() || F.molType.size() != names.size())
+    throw std::runtime_error("BioEmu2: ligandTables feature atom arrays do not match names size");
   int lo = 0;
   while (lo < (int)names.size()) {
     int hi = lo + 1;
