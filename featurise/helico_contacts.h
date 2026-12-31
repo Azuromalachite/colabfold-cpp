@@ -265,11 +265,18 @@ inline std::string helicoContactPairs(Batch& b, const std::vector<ContactPair>& 
     }
   }
   // each polymer chain's first global residue (residueOfToken counts polymer residues in chain order)
+  if (b.chains.size() > (size_t)INT_MAX)
+    throw std::runtime_error("helicoContactPairs: chain count exceeds INT_MAX");
   const int nChains = (int)b.chains.size();
   std::vector<int> start;
   start.reserve((size_t)nChains);
   int residues = 0;
-  for (const auto& c : b.chains) { start.push_back(residues); residues += (int)c.size(); }
+  for (const auto& c : b.chains) {
+    if (c.size() > (size_t)(INT_MAX - residues))
+      throw std::runtime_error("helicoContactPairs: total residue count exceeds INT_MAX");
+    start.push_back(residues);
+    residues += (int)c.size();
+  }
   std::vector<int> tokenOf((size_t)residues, -1);
   int* const tokOf = tokenOf.data();
   const int* const resOfTok = b.residueOfToken.data();
@@ -278,8 +285,10 @@ inline std::string helicoContactPairs(Batch& b, const std::vector<ContactPair>& 
     if (r >= 0 && r < residues && tokOf[r] < 0) tokOf[r] = t;
   }
   const size_t T = (size_t)b.tokens;
-  b.contactState.assign(T * T, 0.f);
-  float* const cs = b.contactState.data();
+  if (T > 0 && T > b.contactState.max_size() / T)
+    throw std::runtime_error("helicoContactPairs: contactState size overflow");
+  std::vector<float> state(T * T, 0.f);
+  float* const cs = state.data();
   const int* const starts = start.data();
   const std::string* const chainPtr = b.chains.data();
   const std::vector<int>* const posPtr = positions ? positions->data() : nullptr;
@@ -298,7 +307,8 @@ inline std::string helicoContactPairs(Batch& b, const std::vector<ContactPair>& 
     if (p.chainA == p.chainB) {
       const int pa = posPtr ? posPtr[p.chainA][(size_t)(p.resA - 1)] : p.resA;
       const int pb = posPtr ? posPtr[p.chainB][(size_t)(p.resB - 1)] : p.resB;
-      if (std::abs(pa - pb) < HELICO_MIN_SEPARATION) { ++close; continue; }
+      const int64_t sep = (int64_t)pa - (int64_t)pb;
+      if (sep > -HELICO_MIN_SEPARATION && sep < HELICO_MIN_SEPARATION) { ++close; continue; }
     }
     const float st = (float)p.state;
     cs[(size_t)ti * T + (size_t)tj] = st;
@@ -307,6 +317,7 @@ inline std::string helicoContactPairs(Batch& b, const std::vector<ContactPair>& 
     present += (p.state == 2) ? 1 : 0;
   }
   if (outside) throw std::runtime_error(path + ": " + std::to_string(outside) + " pair(s) name a residue the input does not have");
+  b.contactState = std::move(state);
   std::string said = "contacts: " + std::to_string(kept) + " pairs from " + path + " (" +
                      std::to_string(present) + " present, " + std::to_string(kept - present) + " absent";
   if (close) said += "; " + std::to_string(close) + " closer than " + std::to_string(HELICO_MIN_SEPARATION) + " in sequence dropped";
