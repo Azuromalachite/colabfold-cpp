@@ -4216,12 +4216,5 @@ int run(int argc, char** argv) try {
 }  // namespace rfd4p
 
 #ifndef RFD4P_FEATURISE_NO_MAIN
-int main(int argc, char** argv) {
-  try {
-    return rfd4p::featurise::run(argc, argv);
-  } catch (const std::exception& e) {
-    fprintf(stderr, "error: %s\n", e.what());
-    return 1;
-  }
-}
+#include "tool_main.cpp"
 #endif
