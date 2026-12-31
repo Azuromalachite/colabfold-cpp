@@ -51,20 +51,23 @@ lf::Batch makeSmallBatch() {
 }  // namespace
 
 int main() {
-  // 1. Short/malformed ATOM/HETATM records in pdbLinkRecords must be skipped cleanly (no std::out_of_range/invalid_argument).
+  // 1. Short/malformed ATOM/HETATM records in pdbLinkRecords end in an exception, none is dropped unsaid.
   {
     const std::string validA = "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00  0.00           C";
     const std::string validB = "ATOM      2  SG  CYS A   2       4.000   5.000   6.000  1.00  0.00           S";
-    const std::vector<std::string> records = {
-        "ATOM  ",
-        "HETATM   1  C1  LIG",
-        "ATOM      3  N   GLY A      ",
-        validA,
-        validB,
-    };
+    const std::vector<std::string> records = {validA, validB};
     const std::vector<std::pair<lf::LinkEnd, lf::LinkEnd>> bonds = {{{"A", 1, "CA"}, {"A", 2, "SG"}}};
     const auto links = lf::pdbLinkRecords(records, bonds);
-    require(links.size() == 1, "pdbLinkRecords must skip malformed lines and still emit valid LINK");
+    require(links.size() == 1, "pdbLinkRecords must emit the valid LINK");
+    for (const char* bad : {"ATOM  ", "HETATM   1  C1  LIG", "ATOM      3  N   GLY A      "}) {
+      bool threwBad = false;
+      try {
+        (void)lf::pdbLinkRecords({bad, validA, validB}, bonds);
+      } catch (const std::logic_error&) {
+        threwBad = true;
+      }
+      require(threwBad, "pdbLinkRecords on an unreadable atom record must throw");
+    }
     require(links[0] == lf::linkLine(validA, validB), "emitted LINK must match linkLine(validA, validB)");
 
     bool threwShortLink = false;

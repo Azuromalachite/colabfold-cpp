@@ -2,8 +2,8 @@
 //   1. componentBounds(..., planarRings=true): flatInRing must return false when a ring atom has
 //      NaN/Inf coordinates instead of letting std::fabs(NaN) > PLANAR_RING_FLAT evaluate false
 //      and silently tightening 1-4 bounds as planar.
-//   2. componentBounds(...): angleAt must return NaN when bonded atoms are coincident (denom == 0)
-//      or non-finite, instead of collapsing std::min(1.0, NaN) == 1.0 -> acos(1.0) == 0.0.
+//   2. componentBounds(...): two bonded atoms in one place (0/0 in angleAt) keep finite 1-4 bounds,
+//      a NaN one would reach the steering potentials.
 //   3. Positive controls: finite planar benzene tightens para 1-4 bounds under planarRings=true,
 //      and a valid finite 4-atom chain computes tight finite cis/trans 1-4 bounds.
 #include "bioemu2_steering.h"
@@ -78,12 +78,12 @@ int main() {
             "NaN ring 1-4 span must match non-planar cis/trans fallback");
   }
 
-  // 2. Coincident atoms 0 and 1 in 0-1-2-3 chain: angleAt(0,1,2) must return NaN, not acos(1.0)=0.
+  // 2. Coincident atoms 0 and 1 in 0-1-2-3 chain: the limits must stay finite.
   {
     const tier2::Comp cCoinc = makeChain4(/*coincident01=*/true);
     const ComponentBounds cb = componentBounds(cCoinc, /*planarRings=*/false);
-    require(std::isnan(cb.lower[0][3]) && std::isnan(cb.upper[0][3]),
-            "coincident atoms must propagate NaN 1-4 bounds instead of collapsing angleAt to 0");
+    require(std::isfinite(cb.lower[0][3]) && std::isfinite(cb.upper[0][3]),
+            "coincident atoms must keep finite 1-4 bounds");
   }
 
   // 3. 4-membered ring with NaN atom also must not pass flatInRing.

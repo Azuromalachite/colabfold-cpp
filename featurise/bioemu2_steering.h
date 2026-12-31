@@ -912,11 +912,8 @@ inline ComponentBounds componentBounds(const tier2::Comp& c, bool planarRings = 
 
   auto angleAt = [&](int i, int j, int k) {
     V3 u = sub(c.xyz[i], c.xyz[j]), v = sub(c.xyz[k], c.xyz[j]);
-    const double denom = std::sqrt(dot(u, u) * dot(v, v));
-    if (!(denom > 0.0) || !std::isfinite(denom)) return std::numeric_limits<double>::quiet_NaN();
-    const double cosv = dot(u, v) / denom;
-    if (!std::isfinite(cosv)) return std::numeric_limits<double>::quiet_NaN();
-    return jsmath::acos(std::max(-1.0, std::min(1.0, cosv)));
+    // (two atoms in one place have no angle: 0/0 is taken as 0 degrees, a NaN limit would reach the potentials)
+    return jsmath::acos(std::max(-1.0, std::min(1.0, dot(u, v) / std::sqrt(dot(u, u) * dot(v, v)))));
   };
   bool allFinite = true;
   for (int i = 0; i < n; ++i)

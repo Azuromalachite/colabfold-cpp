@@ -171,33 +171,33 @@ inline std::vector<std::string> pdbLinkRecords(const std::vector<std::string>& r
                                                const std::vector<std::pair<LinkEnd, LinkEnd>>& bonds) {
   std::vector<std::string> lines;
   if (bonds.empty()) return lines;
-  auto parseIntField = [](const std::string& r, int& val) -> bool {
-    if (r.size() < 27) return false;
-    const char* p = r.data() + 22;
-    const char* e = p + 5;
+  auto parseIntField = [](const std::string& r) -> int {
+    const size_t avail = r.size() > 22 ? std::min<size_t>(5, r.size() - 22) : 0;
+    const char* p = r.data() + (r.size() > 22 ? 22 : r.size());
+    const char* e = p + avail;
     while (p < e && pdb_detail::isAsciiSpace(*p)) ++p;
-    if (p < e && *p == '+' && p + 1 < e && p[1] >= '0' && p[1] <= '9') ++p;
+    int val = 0;
     auto res = std::from_chars(p, e, val);
-    return res.ec == std::errc{};
+    if (res.ec == std::errc{}) return val;
+    return std::stoi(r.substr(22, 5));
   };
   std::unordered_map<std::string, size_t> byAtom;
   byAtom.reserve(records.size() + 4);
   for (size_t idx = 0; idx < records.size(); ++idx) {
     const auto& r = records[idx];
-    if (r.size() < 27) continue;
     if (r.rfind("ATOM", 0) != 0 && r.rfind("HETATM", 0) != 0) continue;
-    int resNum = 0;
-    if (!parseIntField(r, resNum)) continue;
     std::string key;
     key.reserve(16);
-    key.push_back(r[21]);
+    if (r.size() > 21) key.push_back(r[21]);
+    else key.append(r.substr(21, 1));
     key.push_back(':');
     char rbuf[16];
+    const int resNum = parseIntField(r);
     auto [rp, rec] = std::to_chars(rbuf, rbuf + sizeof rbuf, resNum);
     (void)rec;
     key.append(rbuf, (size_t)(rp - rbuf));
     key.push_back(':');
-    size_t na = 12, nz = 16;
+    size_t na = 12, nz = std::min<size_t>(16, r.size());
     while (na < nz && pdb_detail::isAsciiSpace(r[na])) ++na;
     while (nz > na && pdb_detail::isAsciiSpace(r[nz - 1])) --nz;
     key.append(r.data() + na, nz - na);
