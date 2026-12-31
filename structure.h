@@ -431,7 +431,8 @@ inline void loadChainNames(const std::string& dir) {
 // A chain's label from its asymId (1-based): the input's id, else A ... Z, AA, AB ... - the confidence
 // files' and AF3's
 inline std::string outputChainLabel(int asym, const std::vector<std::string>& names) {
-  if (asym >= 1 && asym <= (int)names.size()) return names[asym - 1];
+  if (asym <= 0) return {};
+  if ((size_t)asym <= names.size()) return names[(size_t)(asym - 1)];
   char buf[16];
   char* p = buf + sizeof(buf);
   for (int at = asym - 1; at >= 0; at = at / 26 - 1) *--p = (char)('A' + at % 26);
@@ -747,28 +748,121 @@ inline std::vector<std::pair<size_t, size_t>> pdbLinks(const std::string& path) 
     pos = nl ? end + 1 : n;
   }
   if (keys.empty()) return {};
-  // Pass 2: match only the sparse set of atom keys referenced by LINK records (bloom-filtered before hash lookup).
+  // Pass 2: match only the sparse set of atom keys referenced by LINK records (bloom-filtered before hash lookup),
+  // mirroring pdbAtoms() record acceptance and per-residue altLoc resolution (with zero overhead when altLoc == ' ').
   size_t index = 0;
+  struct AltBufAtom { char alt; double occ; Match* match; };
+  std::vector<AltBufAtom> resBuf;
+  char bufChain = '\0', bufIcode = '\0';
+  int bufSeq = 0;
+  auto recordMatch = [&](Match* m) {
+    if (m) {
+      if (m->count == 0) m->firstIndex = index;
+      if (m->count < 2) ++m->count;
+    }
+    ++index;
+  };
+  auto flushResBuf = [&]() {
+    if (resBuf.empty()) return;
+    std::map<char, std::pair<double, int>> sum;
+    for (const auto& a : resBuf) {
+      if (a.alt != ' ') {
+        auto& s = sum[a.alt];
+        s.first += a.occ;
+        ++s.second;
+      }
+    }
+    char best = ' ';
+    double top = -INFINITY;
+    bool hasBest = false;
+    for (const auto& [alt, s] : sum) {
+      const double mean = s.first / s.second;
+      if (!hasBest || (std::isnan(top) && !std::isnan(mean)) || mean > top) {
+        best = alt;
+        top = mean;
+        hasBest = true;
+      }
+    }
+    for (const auto& a : resBuf) {
+      if (a.alt != ' ' && a.alt != best) continue;
+      recordMatch(a.match);
+    }
+    resBuf.clear();
+  };
   for (size_t pos = 0; pos < n;) {
     const void* nl = std::memchr(d + pos, '\n', n - pos);
     size_t end = nl ? (size_t)((const char*)nl - d) : n;
     size_t len = end - pos;
     if (len > 0 && d[pos + len - 1] == '\r') --len;
-    if (index > 0 && len >= 6 && std::memcmp(d + pos, "ENDMDL", 6) == 0) break;
+    if ((index > 0 || !resBuf.empty()) && len >= 6 && std::memcmp(d + pos, "ENDMDL", 6) == 0) break;
     if (len >= 54 && (std::memcmp(d + pos, "ATOM  ", 6) == 0 || std::memcmp(d + pos, "HETATM", 6) == 0)) {
-      const auto k = structure_detail::makeLinkKey(d + pos, 12);
-      const size_t hk = keyHash(k);
-      if ((bloom0 & (uint64_t{1} << (hk & 63u))) && (bloom1 & (uint64_t{1} << ((hk >> 6) & 63u)))) {
-        auto it = needed.find(k);
-        if (it != needed.end()) {
-          if (it->second.count == 0) it->second.firstIndex = index;
-          if (it->second.count < 2) ++it->second.count;
+      const char* line = d + pos;
+      double vx = 0.0, vy = 0.0, vz = 0.0;
+      bool coordsOk =
+          structure_detail::tryParsePdbDouble(line + 30, 8, vx) && std::isfinite((float)vx) &&
+          structure_detail::tryParsePdbDouble(line + 38, 8, vy) && std::isfinite((float)vy) &&
+          structure_detail::tryParsePdbDouble(line + 46, 8, vz) && std::isfinite((float)vz);
+      if (!coordsOk) {
+        // template.pdb writes slot >= 10000 as 9+ chars in cols 31..38, shifting y/z right; accept finite slot + y + z.
+        double slotRaw = 0.0;
+        if (structure_detail::tryParsePdbDouble(line + 30, 8, slotRaw) && slotRaw >= 10000.0 &&
+            slotRaw < 4503599627370496.0) {
+          const size_t tailLen = std::min<size_t>(len - 30, 40);
+          char buf[48];
+          std::memcpy(buf, line + 30, tailLen);
+          buf[tailLen] = '\0';
+          char* p1 = nullptr;
+          char* p2 = nullptr;
+          char* p3 = nullptr;
+          errno = 0;
+          const double t0 = std::strtod(buf, &p1);
+          const double t1 = (p1 && p1 != buf && errno == 0) ? std::strtod(p1, &p2) : 0.0;
+          const double t2 = (p2 && p2 != p1 && errno == 0) ? std::strtod(p2, &p3) : 0.0;
+          if (errno == 0 && p3 && p3 != p2 && std::isfinite(t0) && t0 >= 10000.0 &&
+              std::isfinite((float)t1) && std::isfinite((float)t2)) {
+            coordsOk = true;
+          }
         }
       }
-      ++index;
+      int seq = 0;
+      const bool digitIcode = line[26] >= '0' && line[26] <= '9';
+      if (coordsOk && structure_detail::tryParsePdbInt(line + 22, digitIcode ? 5 : 4, seq)) {
+        Match* matchPtr = nullptr;
+        const auto k = structure_detail::makeLinkKey(line, 12);
+        const size_t hk = keyHash(k);
+        if ((bloom0 & (uint64_t{1} << (hk & 63u))) && (bloom1 & (uint64_t{1} << ((hk >> 6) & 63u)))) {
+          auto it = needed.find(k);
+          if (it != needed.end()) matchPtr = &it->second;
+        }
+        const char alt = line[16];
+        const char chain = line[21];
+        const char icode = digitIcode ? ' ' : line[26];
+        if (!resBuf.empty() && (chain != bufChain || seq != bufSeq || icode != bufIcode)) {
+          flushResBuf();
+        }
+        if (alt == ' ' && resBuf.empty()) {
+          recordMatch(matchPtr);
+        } else {
+          if (resBuf.empty()) {
+            bufChain = chain;
+            bufSeq = seq;
+            bufIcode = icode;
+          }
+          double occ = 1.0;
+          if (alt != ' ' && len > 54) {
+            const size_t occLen = std::min<size_t>(6, len - 54);
+            if (!structure_detail::trimPdbWs(line + 54, occLen).empty()) {
+              double parsed = 0.0;
+              occ = structure_detail::tryParsePdbDouble(line + 54, occLen, parsed) ? parsed : 0.0;
+            }
+          }
+          resBuf.push_back({alt, occ, matchPtr});
+        }
+      }
     }
     pos = nl ? end + 1 : n;
   }
+  flushResBuf();
   // never throws: this runs when a finished fold is written, and a link it cannot place (an atom not in the records,
   // or two records sharing a PDB chain letter past 62 chains) costs only that _struct_conn row, not the structure
   std::vector<std::pair<size_t, size_t>> links;
