@@ -862,6 +862,17 @@ static bool readsNoAlignment(const std::string& port, const std::string& model) 
   return port == "ef2" && (model == "ef2-fast-600m" || model == "ef2-fast-300m");
 }
 
+static void checkInterchainExport(const std::string& flag, const PortSpec& p) {
+  const std::string n = flagName(flag);
+  if (n != "save-interchain-embeddings" && n != "save-interchain-distogram") return;
+  if (!p.job.count(n)) throw std::runtime_error(flag + ": not supported by " + p.port);
+  if (flag != "--" + n) throw std::runtime_error(flag + ": --" + n + " takes no value");
+}
+
+static void checkExportOptions(const Run& run, const PortSpec& p) {
+  for (const auto& f : run.list) checkInterchainExport(f, p);
+}
+
 static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::string>& serverArgs,
                        const std::vector<std::string>& extra, int (*fold)(int, char**), const char* argv0) {
   if (!run.args.option("prepared").empty())     // (the command's input flags reach every line: one file for all of them)
@@ -923,6 +934,7 @@ static int servedBatch(Run& run, const PortSpec& p, const std::vector<std::strin
         throw std::runtime_error(where + ": " + w[i] + " is not a flag a line takes (its input's, and " + flagList(own) +
                                  "; the rest go on the command)");
       }
+      checkInterchainExport(w[i], p);
       lineFlags.insert(n);
       l.feat.push_back(w[i]);
       if (p.job.count(n)) l.job.push_back(absoluteFlag(w[i]));
@@ -1354,6 +1366,7 @@ static int runSinglePort(Run& run, const std::string& port, bool cifInput,
 static int af3(Run& run, int (*fold)(int, char**), const char* argv0) {
   manyFoldsChecks(run);
   const PortSpec& p = portSpec("af3");
+  checkExportOptions(run, p);
   if (!run.args.option("server").empty()) return serverClient(run, p);
   // OFold has its own featuriser and no dialect row. Resolve a family only for an explicit override.
   if (std::any_of(run.list.begin(), run.list.end(),
@@ -1386,6 +1399,7 @@ std::string affinityFeaturise(const std::string& first, const std::string& coord
 static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
   manyFoldsChecks(run);
   const PortSpec& p = portSpec("af2");
+  checkExportOptions(run, p);
   if (!run.args.option("server").empty()) return serverClient(run, p);
   if (run.args.has("use-dropout") && run.model.find("multimer") != std::string::npos)
     throw std::runtime_error("--use-dropout is supported only for AF2 monomers");
@@ -1425,6 +1439,7 @@ static int af2(Run& run, int (*fold)(int, char**), const char* argv0) {
 static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
   manyFoldsChecks(run);
   const PortSpec& p = portSpec("ef2");
+  checkExportOptions(run, p);
   if (!run.args.option("server").empty()) return serverClient(run, p);
   if (!run.args.option("a3m").empty() && readsNoAlignment("ef2", run.model))    // (before fetching)
     throw std::runtime_error(run.model + " folds from the sequence alone (it reads no alignment): --a3m is for the released ef2-fast and ef2");
@@ -1450,6 +1465,7 @@ static int ef2(Run& run, int (*fold)(int, char**), const char* argv0) {
 static int bioemu2(Run& run, int (*fold)(int, char**), const char* argv0) {
   manyFoldsChecks(run);
   const PortSpec& p = portSpec("bioemu2");
+  checkExportOptions(run, p);
   if (!run.args.option("server").empty()) return serverClient(run, p);
   const bool many = !run.args.option("serve").empty() || !run.args.option("batch").empty();
   const bool cifInput = !many && normalizedJob(run.list);

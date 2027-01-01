@@ -34,6 +34,7 @@ std::string readText(const fs::path& path) {
 
 std::vector<std::string> seenServerArgs;
 std::vector<std::string> seenJobs;
+bool captureOnly = false;
 
 int fakeServe(int argc, char** argv) {
   std::string serveDir;
@@ -43,7 +44,7 @@ int fakeServe(int argc, char** argv) {
     seenServerArgs.push_back(a);
     if (a.compare(0, 8, "--serve=") == 0) serveDir = a.substr(8);
   }
-  if (serveDir.empty()) return 0;
+  if (serveDir.empty() || captureOnly) return 0;
   for (;;) {
     std::vector<fs::path> jobs;
     for (auto& e : fs::directory_iterator(serveDir))
@@ -59,7 +60,8 @@ int fakeServe(int argc, char** argv) {
     if (body == "quit\n") return 0;
     seenJobs.push_back(body);
     const std::string stem = job.string().substr(0, job.string().size() - 4);
-    writeText(stem + ".done", "0\n");
+    writeText(stem + ".ack", "0\n");
+    fs::rename(stem + ".ack", stem + ".done");
   }
 }
 
@@ -133,6 +135,35 @@ int main() {
         seenJobs[0].find("--embeddings-only\n") != std::string::npos &&
         seenJobs[0].find("--pair-precision=fp32\n") != std::string::npos,
         "af3 batch must forward command-level --embeddings-only/--pair-precision to job");
+
+  // Both interchain switches are bare server defaults, including for loaded pairs.
+  const std::string emb = "--save-interchain-embeddings", dist = "--save-interchain-distogram";
+  const std::string first = "first.pdb --sequence=AG\n";
+  const std::string next = "next.pdb --sequence=AG";
+  check(runBatch("af3", {"--model=openbind0", emb, dist, emb},
+                 first + next + " --load-pair-embedding=rel/pair.npy --load-single-embedding=rel/single.npy\n") == 0 &&
+        seenJobs.size() == 2 && seenJobs[1].find("--load-pair-embedding=" + absPair + "\n") != std::string::npos &&
+        seenJobs[1].find("--load-single-embedding=" + absSingle + "\n") != std::string::npos &&
+        hasArg(seenServerArgs, emb) && hasArg(seenServerArgs, dist),
+        "interchain batch defaults and repeated bare switch");
+  seenServerArgs.clear();
+  captureOnly = true;
+  check(callMain("af3", {"cf", "--model=openbind0", "--weights=.", "--serve=direct", emb, dist}) == 0 &&
+        hasArg(seenServerArgs, emb) && hasArg(seenServerArgs, dist), "explicit interchain server defaults");
+  captureOnly = false;
+
+  // A malformed second row must prevent even the valid first job from starting.
+  for (const auto& flag : {emb, dist}) {
+    check(runBatch("af3", {"--model=openbind0"}, first + next + " " + flag + "\n") == 0 &&
+          seenJobs.size() == 2 && seenJobs[0].find(flag) == std::string::npos &&
+          seenJobs[1].find(flag + "\n") != std::string::npos, "bare second-row switch: " + flag);
+    for (std::string suffix : {"=", "=bad"}) {
+      check(runBatch("af3", {"--model=openbind0", flag + suffix}, first) != 0 &&
+            seenServerArgs.empty() && seenJobs.empty(), "reject command before dispatch: " + flag + suffix);
+      check(runBatch("af3", {"--model=openbind0"}, first + next + " " + flag + suffix + "\n") != 0 &&
+            seenServerArgs.empty() && seenJobs.empty(), "reject line before dispatch: " + flag + suffix);
+    }
+  }
 
   // AF3: command-level --load-pair-embedding (including empty value) and empty --pair-precision= must be rejected on --batch.
   check(runBatch("af3", {"--model=openbind0", "--load-pair-embedding=rel/pair.npy"},
