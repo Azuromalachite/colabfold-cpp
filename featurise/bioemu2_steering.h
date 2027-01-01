@@ -708,13 +708,23 @@ inline Ref3 angleReference(const Graph& g, int oi, int c, int ok, const Stereo& 
   return ref ? Ref3{(*ref)[0], (*ref)[0], (*ref)[1]} : fallback;
 }
 
+inline float checkedSteeringFloat(double v, const char* what) {
+  if (!std::isfinite(v) || std::fabs(v) > (double)std::numeric_limits<float>::max())
+    throw std::runtime_error(std::string("BioEmu2: ") + what + " is non-finite or out of float range");
+  return (float)v;
+}
+
 // geometryBounds, in float32 as the vendor's torch arithmetic
 inline std::pair<float, float> geometryBounds(const Ref3& reference, double tolerance, bool angle) {
   double lo = reference[0], hi = reference[1], sigma = reference[2];
   if (angle) { lo = (lo * M_PI) / 180; hi = (hi * M_PI) / 180; sigma = (sigma * M_PI) / 180; }
-  float width = (float)((double)(float)sigma * (double)(float)tolerance);
-  float lower = (float)((double)(float)lo - (double)width);
-  float upper = (float)((double)(float)hi + (double)width);
+  const float sigmaF = checkedSteeringFloat(sigma, "geometryBounds sigma");
+  const float tolF = checkedSteeringFloat(tolerance, "geometryBounds tolerance");
+  const float width = checkedSteeringFloat((double)sigmaF * (double)tolF, "geometryBounds width");
+  const float loF = checkedSteeringFloat(lo, "geometryBounds lower reference");
+  const float hiF = checkedSteeringFloat(hi, "geometryBounds upper reference");
+  const float lower = checkedSteeringFloat((double)loF - (double)width, "geometryBounds lower bound");
+  const float upper = checkedSteeringFloat((double)hiF + (double)width, "geometryBounds upper bound");
   return {(float)std::max(0.0, (double)lower), (float)std::min(angle ? M_PI : INFINITY, (double)upper)};
 }
 
@@ -1575,7 +1585,8 @@ inline LigandTables ligandTables(const Features& F, const CcdReader& ccd,
             if (map[j] < 0) continue;
             out.boundsI.push_back(map[i]); out.boundsJ.push_back(map[j]);
             out.bondMask.push_back(topo[i][j] == 1); out.angleMask.push_back(topo[i][j] == 2);
-            out.upper.push_back((float)upper[i][j]); out.lower.push_back((float)lower[i][j]);
+            out.upper.push_back(checkedSteeringFloat(upper[i][j], "ligandTables upper bound"));
+            out.lower.push_back(checkedSteeringFloat(lower[i][j], "ligandTables lower bound"));
           }
         }
         auto hydrogenLast = [&](int p, int q) {
