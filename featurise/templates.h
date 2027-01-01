@@ -1707,8 +1707,9 @@ inline TemplateStructure residuesFromCifWithIndex(
       if (fa.hetero) {
         if (fa.resName != "MSE" && !(keepsHetero(fa.resName) && lab)) continue;
       }
+      const double maxF = (double)std::numeric_limits<float>::max();
       if (!std::isfinite(fa.x) || !std::isfinite(fa.y) || !std::isfinite(fa.z) ||
-          !std::isfinite((float)fa.x) || !std::isfinite((float)fa.y) || !std::isfinite((float)fa.z))
+          std::fabs(fa.x) > maxF || std::fabs(fa.y) > maxF || std::fabs(fa.z) > maxF)
         continue;
       if (!haveWanted) {
         haveWanted = true;
@@ -1796,8 +1797,9 @@ inline TemplateStructure residuesFromCifWithIndex(
         const double y = cif_detail::parseCifOptionalDouble(pick(cY, "?"), "Cartn_y");
         const double z = cif_detail::parseCifOptionalDouble(pick(cZ, "?"), "Cartn_z");
         const double rawOcc = cif_detail::parseCifOptionalDouble(pick(cOcc, "1"), "occupancy");
+        const double maxF = (double)std::numeric_limits<float>::max();
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
-            !std::isfinite((float)x) || !std::isfinite((float)y) || !std::isfinite((float)z))
+            std::fabs(x) > maxF || std::fabs(y) > maxF || std::fabs(z) > maxF)
           continue;
         if (!haveWanted) {
           haveWanted = true;
@@ -4133,6 +4135,11 @@ inline const AtomSlotMap* denseSlotMapFor(char code) {
     return &maps[(size_t)(code - 'A')];
   return nullptr;
 }
+inline float checkedTemplateCoord(double v) {
+  if (!std::isfinite(v) || std::fabs(v) > (double)std::numeric_limits<float>::max())
+    throw std::runtime_error("template coordinate is non-finite or out of float range");
+  return (float)v;
+}
 }  // namespace slot_detail
 
 // templateSlot / templateSlotAtom37: each mapped residue's atoms in the layout - dense-24 by the conformer's own atom
@@ -4141,24 +4148,32 @@ inline TemplateSlot buildSlotPairs(const TemplateStructure& s, int tokens,
                                    const std::vector<std::pair<int, int>>& pairs, int offset,
                                    const std::function<int(int)>* tokenOf, bool atom37,
                                    const TemplatePolicy& policy = {}) {
+  if (tokens < 0) throw std::runtime_error("buildSlotPairs: negative token count");
   TemplateSlot t;
   t.slots = atom37 ? 37 : NUM_DENSE;
-  t.aatype.assign(tokens, GAP_AATYPE);
-  t.atomPositions.assign((size_t)tokens * t.slots * 3, 0);
-  t.atomMask.assign((size_t)tokens * t.slots, 0);
+  const size_t tsz = (size_t)tokens;
+  if (tsz > std::numeric_limits<size_t>::max() / ((size_t)t.slots * 3))
+    throw std::runtime_error("buildSlotPairs: token * slot buffer size overflow");
+  t.aatype.assign(tsz, GAP_AATYPE);
+  t.atomPositions.assign(tsz * (size_t)t.slots * 3, 0);
+  t.atomMask.assign(tsz * (size_t)t.slots, 0);
   const auto& a37Map = slot_detail::atom37SlotMap();
   for (const auto& [q, ti] : pairs) {
-    int token = tokenOf ? (*tokenOf)(q) : q + offset;
-    if (token < 0 || token >= tokens || ti < 0 || ti >= (int)s.residues.size()) continue;
+    const int64_t tok64 = tokenOf ? (int64_t)(*tokenOf)(q) : (int64_t)q + (int64_t)offset;
+    if (tok64 < 0 || tok64 >= tokens || ti < 0 || ti >= (int)s.residues.size()) continue;
+    const int token = (int)tok64;
     const TemplateResidue& r = s.residues[ti];
     // (a residue outside the 20 by its raw name, as the model's template policy reads it: template-input.js)
     const bool nonStandard = !atom37 && !r.resName.empty() && !isStandardAmino(r.resName);
     if (nonStandard && policy.modified == 1 && r.resName != "MSE" && r.resName != "UNK") {
       t.aatype[token] = 20;
       if (const auto* n = r.atom("N")) {
+        const float nx = slot_detail::checkedTemplateCoord((*n)[0]);
+        const float ny = slot_detail::checkedTemplateCoord((*n)[1]);
+        const float nz = slot_detail::checkedTemplateCoord((*n)[2]);
         for (int slot = 0; slot < NUM_DENSE; ++slot) {
           size_t base = ((size_t)token * t.slots + slot) * 3;
-          t.atomPositions[base] = (float)(*n)[0]; t.atomPositions[base + 1] = (float)(*n)[1]; t.atomPositions[base + 2] = (float)(*n)[2];
+          t.atomPositions[base] = nx; t.atomPositions[base + 1] = ny; t.atomPositions[base + 2] = nz;
           t.atomMask[(size_t)token * t.slots + slot] = 1;
         }
         ++t.atoms;
@@ -4176,7 +4191,9 @@ inline TemplateSlot buildSlotPairs(const TemplateStructure& s, int tokens,
       for (int k = 0; k < 4; ++k) {
         const auto* p = r.atom(names[k]);
         size_t base = ((size_t)token * t.slots + slots[k]) * 3;
-        t.atomPositions[base] = (float)(*p)[0]; t.atomPositions[base + 1] = (float)(*p)[1]; t.atomPositions[base + 2] = (float)(*p)[2];
+        t.atomPositions[base] = slot_detail::checkedTemplateCoord((*p)[0]);
+        t.atomPositions[base + 1] = slot_detail::checkedTemplateCoord((*p)[1]);
+        t.atomPositions[base + 2] = slot_detail::checkedTemplateCoord((*p)[2]);
         t.atomMask[(size_t)token * t.slots + slots[k]] = 1;
       }
       t.atoms += 4;
@@ -4190,7 +4207,9 @@ inline TemplateSlot buildSlotPairs(const TemplateStructure& s, int tokens,
         const int slot = fastMap->find(name);
         if (slot < 0) continue;
         size_t base = ((size_t)token * t.slots + (size_t)slot) * 3;
-        t.atomPositions[base] = (float)p[0]; t.atomPositions[base + 1] = (float)p[1]; t.atomPositions[base + 2] = (float)p[2];
+        t.atomPositions[base] = slot_detail::checkedTemplateCoord(p[0]);
+        t.atomPositions[base + 1] = slot_detail::checkedTemplateCoord(p[1]);
+        t.atomPositions[base + 2] = slot_detail::checkedTemplateCoord(p[2]);
         t.atomMask[(size_t)token * t.slots + (size_t)slot] = 1;
         ++t.atoms;
       }
@@ -4199,7 +4218,9 @@ inline TemplateSlot buildSlotPairs(const TemplateStructure& s, int tokens,
         const auto* p = r.atom(name);
         if (!p) return;
         size_t base = ((size_t)token * t.slots + slot) * 3;
-        t.atomPositions[base] = (float)(*p)[0]; t.atomPositions[base + 1] = (float)(*p)[1]; t.atomPositions[base + 2] = (float)(*p)[2];
+        t.atomPositions[base] = slot_detail::checkedTemplateCoord((*p)[0]);
+        t.atomPositions[base + 1] = slot_detail::checkedTemplateCoord((*p)[1]);
+        t.atomPositions[base + 2] = slot_detail::checkedTemplateCoord((*p)[2]);
         t.atomMask[(size_t)token * t.slots + slot] = 1;
         ++t.atoms;
       };
@@ -4375,7 +4396,7 @@ LF_PART_FN(5) Built buildTemplate(const BuildOptions& o)
         if (!position && residue.resName == "MSE" && span.atoms[a].name == "SE") position = residue.atom("SD");
         if (!position) continue;
         b.slot.atomMask[(size_t)token * NUM_DENSE + center] = 1;
-        for (int x = 0; x < 3; ++x) b.slot.atomPositions[((size_t)token * NUM_DENSE + center) * 3 + x] = (float)(*position)[x];
+        for (int x = 0; x < 3; ++x) b.slot.atomPositions[((size_t)token * NUM_DENSE + center) * 3 + x] = slot_detail::checkedTemplateCoord((*position)[x]);
       }
     }
   }
@@ -4391,16 +4412,27 @@ LF_PART_FN(5) Built buildTemplate(const BuildOptions& o)
 // Merge dense slots. Only resolved atoms claim a token: fragments of one chain can cover complementary residues.
 inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots, bool keepSequence = false) {
   if (slots.empty()) throw std::runtime_error("no template slots to merge");
-  if (slots.size() == 1) return slots[0];
-  int tokens = (int)slots[0].aatype.size();
-  TemplateSlot m;
-  m.aatype.assign(tokens, GAP_AATYPE);
-  m.atomPositions.assign((size_t)tokens * NUM_DENSE * 3, 0);
-  m.atomMask.assign((size_t)tokens * NUM_DENSE, 0);
-  std::vector<char> taken(tokens, 0);
-  for (auto& s : slots) {
-    if ((int)s.aatype.size() != tokens)
+  if (slots[0].aatype.size() > (size_t)INT_MAX)
+    throw std::runtime_error("mergeTemplateSlots: token count exceeds int range");
+  const size_t tsz = slots[0].aatype.size();
+  const int tokens = (int)tsz;
+  if (tsz > std::numeric_limits<size_t>::max() / ((size_t)NUM_DENSE * 3))
+    throw std::runtime_error("mergeTemplateSlots: token buffer size overflow");
+  const size_t needMask = tsz * (size_t)NUM_DENSE;
+  const size_t needPos = needMask * 3;
+  for (const auto& s : slots) {
+    if (s.aatype.size() != tsz)
       throw std::runtime_error("template slots disagree on token count: " + std::to_string(s.aatype.size()) + " against " + std::to_string(tokens));
+    if (s.atomMask.size() < needMask || s.atomPositions.size() < needPos)
+      throw std::runtime_error("mergeTemplateSlots: template slot buffer shorter than tokens * NUM_DENSE");
+  }
+  if (slots.size() == 1) return slots[0];
+  TemplateSlot m;
+  m.aatype.assign(tsz, GAP_AATYPE);
+  m.atomPositions.assign(needPos, 0);
+  m.atomMask.assign(needMask, 0);
+  std::vector<char> taken(tsz, 0);
+  for (auto& s : slots) {
     for (int t = 0; t < tokens; ++t) {
       bool any = false;
       for (int k = 0; k < NUM_DENSE; ++k) if (s.atomMask[(size_t)t * NUM_DENSE + k] > 0) { any = true; break; }
@@ -4432,11 +4464,21 @@ inline TemplateSlot mergeTemplateSlots(const std::vector<TemplateSlot>& slots, b
 
 // mergeAtom37Templates: the chain parts of one AF2 template slot
 inline TemplateSlot mergeAtom37Templates(const std::vector<Built>& built, int tokens) {
+  if (tokens < 0) throw std::runtime_error("mergeAtom37Templates: negative token count");
+  const size_t tsz = (size_t)tokens;
+  if (tsz > std::numeric_limits<size_t>::max() / 111)
+    throw std::runtime_error("mergeAtom37Templates: token buffer size overflow");
+  const size_t needMask = tsz * 37;
+  const size_t needPos = tsz * 111;
+  for (const auto& b : built) {
+    if (b.slot.aatype.size() < tsz || b.slot.atomMask.size() < needMask || b.slot.atomPositions.size() < needPos)
+      throw std::runtime_error("mergeAtom37Templates: template slot buffer shorter than tokens");
+  }
   TemplateSlot m;
   m.slots = 37;
-  m.aatype.assign(tokens, GAP_AATYPE);
-  m.atomPositions.assign((size_t)tokens * 37 * 3, 0);
-  m.atomMask.assign((size_t)tokens * 37, 0);
+  m.aatype.assign(tsz, GAP_AATYPE);
+  m.atomPositions.assign(needPos, 0);
+  m.atomMask.assign(needMask, 0);
   for (auto& b : built)
     for (int t = 0; t < tokens; ++t) {
       if (b.slot.aatype[t] == GAP_AATYPE) continue;
@@ -4462,9 +4504,16 @@ inline std::array<int, 3> backboneSlots(int code) {
 }
 
 inline std::vector<float> multichainMaskFor(const std::vector<int>& asymId, int tokens, const std::vector<float>* coverage, bool spanChains) {
-  const size_t pairs = (size_t)tokens * (size_t)tokens;
+  if (tokens < 0) throw std::runtime_error("multichainMaskFor: negative token count");
+  if (tokens == 0) return {};
+  const size_t tsz = (size_t)tokens;
+  if (asymId.size() < tsz) throw std::runtime_error("multichainMaskFor: asymId shorter than tokens");
+  if (spanChains && coverage && coverage->size() < tsz)
+    throw std::runtime_error("multichainMaskFor: coverage shorter than tokens");
+  if (tsz > std::numeric_limits<size_t>::max() / tsz)
+    throw std::runtime_error("multichainMaskFor: tokens * tokens overflow");
+  const size_t pairs = tsz * tsz;
   std::vector<float> mask(pairs, 0.0f);
-  if (tokens <= 0) return mask;
   const int* aid = asymId.data();
   const float* cov = (spanChains && coverage) ? coverage->data() : nullptr;
 
@@ -4537,22 +4586,35 @@ inline std::vector<float> multichainMaskFor(const std::vector<int>& asymId, int 
   return mask;
 }
 inline std::vector<float> coverageOf(const TemplateSlot& t, int tokens) {
-  std::vector<float> c(tokens, 0);
+  if (tokens < 0 || t.slots < 0)
+    throw std::runtime_error("coverageOf: negative token or slot count");
+  const size_t tsz = (size_t)tokens, ssz = (size_t)t.slots;
+  if (ssz > 0 && tsz > std::numeric_limits<size_t>::max() / ssz)
+    throw std::runtime_error("coverageOf: token * slot count overflow");
+  if (t.atomMask.size() < tsz * ssz)
+    throw std::runtime_error("coverageOf: atomMask shorter than tokens * slots");
+  std::vector<float> c(tsz, 0);
   for (int token = 0; token < tokens; ++token)
-    for (int k = 0; k < t.slots; ++k) if (t.atomMask[(size_t)token * t.slots + k] > 0) { c[token] = 1; break; }
+    for (int k = 0; k < t.slots; ++k) if (t.atomMask[(size_t)token * ssz + (size_t)k] > 0) { c[(size_t)token] = 1; break; }
   return c;
 }
 
 // pseudoBeta (dense layout): each token's pseudo-beta atom and whether it is there
 inline void pseudoBeta(const std::vector<int>& aatype, const std::vector<float>& positions, const std::vector<float>& mask, int tokens,
                        std::vector<float>& out, std::vector<float>& present) {
-  out.assign((size_t)tokens * 3, 0);
-  present.assign(tokens, 0);
+  if (tokens < 0) throw std::runtime_error("pseudoBeta: negative token count");
+  const size_t tsz = (size_t)tokens;
+  if (tsz > std::numeric_limits<size_t>::max() / ((size_t)NUM_DENSE * 3))
+    throw std::runtime_error("pseudoBeta: token buffer size overflow");
+  if (aatype.size() < tsz || positions.size() < tsz * (size_t)NUM_DENSE * 3 || mask.size() < tsz * (size_t)NUM_DENSE)
+    throw std::runtime_error("pseudoBeta: input buffer shorter than tokens");
+  out.assign(tsz * 3, 0);
+  present.assign(tsz, 0);
   for (int t = 0; t < tokens; ++t) {
-    int slot = pseudoBetaSlot(aatype[t]);
-    size_t base = ((size_t)t * NUM_DENSE + slot) * 3;
-    out[t * 3] = positions[base]; out[t * 3 + 1] = positions[base + 1]; out[t * 3 + 2] = positions[base + 2];
-    present[t] = mask[(size_t)t * NUM_DENSE + slot] > 0 ? 1 : 0;
+    int slot = pseudoBetaSlot(aatype[(size_t)t]);
+    size_t base = ((size_t)t * NUM_DENSE + (size_t)slot) * 3;
+    out[(size_t)t * 3] = positions[base]; out[(size_t)t * 3 + 1] = positions[base + 1]; out[(size_t)t * 3 + 2] = positions[base + 2];
+    present[(size_t)t] = mask[(size_t)t * NUM_DENSE + (size_t)slot] > 0 ? 1 : 0;
   }
 }
 
