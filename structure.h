@@ -132,6 +132,71 @@ inline void appendFixed2(std::string& out, float fv) {
   if (len > 0) out.append(b, std::min<size_t>((size_t)len, sizeof(b) - 1));
 }
 
+// A CIF data value, quoted when writing it bare would not read back as itself: an empty value, one
+// holding whitespace, a quote or a control character, a lone `.`/`?` (CIF's nulls), a leading `_`
+// `;` `$` `[` `]`, a `#` (a comment from there to the end of the line) or a reserved word. A bare
+// empty value writes no token at all and silently drops a column from the row; a bare `'` opens a
+// quoted string that swallows the rest of the file. (CIF 1.1 §14-15.)
+// Every value this writer emits is whitespace-free once quoted, so a `'` inside single quotes is
+// never followed by whitespace and so is never a closing delimiter - single quotes always suffice,
+// and a value that holds whitespace as well as a quote is the only case needing the other mark.
+inline bool cifReservedWordLike(std::string_view s) noexcept {
+  auto eqCI = [](std::string_view a, const char* b, size_t n) {
+    for (size_t k = 0; k < n; ++k) {
+      char c = a[k];
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+      if (c != b[k]) return false;
+    }
+    return true;
+  };
+  const size_t n = s.size();
+  if (n == 7 && eqCI(s, "global_", 7)) return true;
+  if (n < 5 || s[4] != '_') return false;
+  if (eqCI(s, "data_", 5) || eqCI(s, "save_", 5)) return true;
+  return n == 5 && (eqCI(s, "loop_", 5) || eqCI(s, "stop_", 5));
+}
+
+// _struct_conn's atom ids have always been written inside double quotes, and a `"` inside them is
+// not a closing delimiter unless whitespace follows it, so that spelling is kept - including the
+// legal empty token `""` - except where the value holds whitespace or a control character.
+inline void appendCifValue(std::string& out, std::string_view s);
+inline void appendCifDoubleQuoted(std::string& out, std::string_view s) {
+  for (char c : s) {
+    const unsigned char uc = (unsigned char)c;
+    if (uc <= (unsigned char)' ' || uc == 0x7f) { appendCifValue(out, s); return; }
+  }
+  out.push_back('"'); out.append(s.data(), s.size()); out.push_back('"');
+}
+
+inline void appendCifValue(std::string& out, std::string_view s) {
+  if (s.empty()) { out.append("''", 2); return; }
+  bool special = false, squote = false, dquote = false, space = false;
+  for (char c : s) {
+    const unsigned char uc = (unsigned char)c;
+    if (uc <= (unsigned char)' ' || uc == 0x7f) { special = true; space = true; }
+    else if (c == '\'') { special = true; squote = true; }
+    else if (c == '"') { special = true; dquote = true; }
+    else if (c == '#') special = true;
+  }
+  const char f = s.front();
+  if (f == '_' || f == ';' || f == '$' || f == '[' || f == ']') special = true;
+  if (s.size() == 1 && (f == '.' || f == '?')) special = true;
+  if (!special && !cifReservedWordLike(s)) { out.append(s.data(), s.size()); return; }
+  // A value holding whitespace and both marks cannot be written inline at all; the control
+  // characters CIF 1.1 forbids outright stand in as '_', as the data_ name does above.
+  // An apostrophe alone picks the double quote, which is what this writer already did for
+  // label_atom_id and what the PDB itself writes for the ribose primes: "O5'", not 'O5''.
+  // Both are legal CIF 1.1 and both round-trip through this repo's reader, but changing the
+  // spelling would rewrite every nucleic-acid structure this writer emits for no gain.
+  const char q = (squote && !dquote) ? '"' : '\'';
+  out.push_back(q);
+  for (char c : s) {
+    const unsigned char uc = (unsigned char)c;
+    out.push_back(uc < (unsigned char)' ' || uc == 0x7f ? '_' : (space && c == q ? '_' : c));
+  }
+  out.push_back(q);
+}
+
 inline constexpr uint32_t pack3Aa(char a, char b, char c) noexcept {
   return ((uint32_t)(uint8_t)a << 16) | ((uint32_t)(uint8_t)b << 8) | (uint32_t)(uint8_t)c;
 }
@@ -575,12 +640,13 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
       const ScoreAtom& a = atoms[chain.residues[k].atoms[0]];
       structure_detail::appendUInt(out, e + 1); out.push_back(' ');
       structure_detail::appendUInt(out, k + 1); out.push_back(' ');
-      out += a.comp; out += " n\n";
+      structure_detail::appendCifValue(out, a.comp); out += " n\n";
     }
   }
   out += "#\nloop_\n_struct_asym.id\n_struct_asym.entity_id\n";
   for (size_t c = 0; c < chains.size(); ++c) {
-    out += chains[c].id; out.push_back(' '); structure_detail::appendInt(out, entityOf[c]); out.push_back('\n');
+    structure_detail::appendCifValue(out, chains[c].id); out.push_back(' ');
+    structure_detail::appendInt(out, entityOf[c]); out.push_back('\n');
   }
   // each residue's label number beside its authored one (AF3's writer: structure_tables.py), which a reader needs
   // to place an atom whose auth_seq_id is not its label_seq_id
@@ -592,14 +658,15 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
       if (!chains[c].polymer) continue;
       for (size_t k = 0; k < chains[c].residues.size(); ++k) {
         const ScoreAtom& a = atoms[chains[c].residues[k].atoms[0]];
-        out += chains[c].id; out.push_back(' ');
+        structure_detail::appendCifValue(out, chains[c].id); out.push_back(' ');
         structure_detail::appendInt(out, entityOf[c]); out.push_back(' ');
         structure_detail::appendUInt(out, k + 1); out.push_back(' ');
-        out += a.comp; out.push_back(' ');
+        structure_detail::appendCifValue(out, a.comp); out.push_back(' ');
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
-        out += chains[c].id; out.push_back(' ');
-        out.push_back((a.icode == ' ' || a.icode == '\0') ? '.' : a.icode);
+        structure_detail::appendCifValue(out, chains[c].id); out.push_back(' ');
+        if (a.icode == ' ' || a.icode == '\0') out.push_back('.');
+        else structure_detail::appendCifValue(out, std::string_view(&a.icode, 1));
         out += " n\n";
       }
     }
@@ -614,13 +681,14 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
       if (chains[c].polymer) continue;
       for (const auto& r : chains[c].residues) {
         const ScoreAtom& a = atoms[r.atoms[0]];
-        out += chains[c].id; out.push_back(' ');
+        structure_detail::appendCifValue(out, chains[c].id); out.push_back(' ');
         structure_detail::appendInt(out, entityOf[c]); out.push_back(' ');
-        out += a.comp; out.push_back(' ');
+        structure_detail::appendCifValue(out, a.comp); out.push_back(' ');
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
-        out += chains[c].id; out.push_back(' ');
-        out.push_back((a.icode == ' ' || a.icode == '\0') ? '.' : a.icode);
+        structure_detail::appendCifValue(out, chains[c].id); out.push_back(' ');
+        if (a.icode == ' ' || a.icode == '\0') out.push_back('.');
+        else structure_detail::appendCifValue(out, std::string_view(&a.icode, 1));
         out.push_back('\n');
       }
     }
@@ -646,20 +714,21 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
         out += a.het ? "HETATM " : "ATOM ";
         structure_detail::appendUInt(out, serial++);
         out.push_back(' ');
-        if (!a.element.empty()) out += a.element;
-        else if (!a.name.empty()) out.push_back(a.name[0]);
+        if (!a.element.empty()) structure_detail::appendCifValue(out, a.element);
+        else if (!a.name.empty()) structure_detail::appendCifValue(out, std::string_view(a.name.data(), 1));
+        else out.push_back('?');
         out.push_back(' ');
-        if (a.name.find('\'') != std::string::npos) { out.push_back('"'); out += a.name; out.push_back('"'); }
-        else out += a.name;
+        structure_detail::appendCifValue(out, a.name);
         out += " . ";
-        out += a.comp; out.push_back(' ');
-        out += a.chain; out.push_back(' ');
+        structure_detail::appendCifValue(out, a.comp); out.push_back(' ');
+        structure_detail::appendCifValue(out, a.chain); out.push_back(' ');
         structure_detail::appendInt(out, entId); out.push_back(' ');
         const size_t lseq = labelSeqNum[i];
         if (lseq > 0) structure_detail::appendUInt(out, lseq);
         else out.push_back('.');
         out.push_back(' ');
-        out.push_back((a.icode == ' ' || a.icode == '\0') ? '?' : a.icode);
+        if (a.icode == ' ' || a.icode == '\0') out.push_back('?');
+        else structure_detail::appendCifValue(out, std::string_view(&a.icode, 1));
         out.push_back(' ');
         structure_detail::appendFixed3(out, x[a.slot * 3]); out.push_back(' ');
         structure_detail::appendFixed3(out, x[a.slot * 3 + 1]); out.push_back(' ');
@@ -668,7 +737,7 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
         if (bfactors) { out.push_back(' '); structure_detail::appendFixed2(out, bfactors[a.slot]); }
         out.push_back(' ');
         structure_detail::appendInt(out, a.seq); out.push_back(' ');
-        out += a.chain; out += " 1\n";
+        structure_detail::appendCifValue(out, a.chain); out += " 1\n";
       }
     }
   }
@@ -687,11 +756,13 @@ inline std::vector<size_t> writeCif(const std::string& path, const std::vector<f
       for (size_t i : {links[k].first, links[k].second}) {
         const auto& a = atoms.at(i);
         const size_t lseq = labelSeqNum.at(i);
-        out.push_back(' '); out += a.chain; out.push_back(' '); out += a.comp; out.push_back(' ');
+        out.push_back(' '); structure_detail::appendCifValue(out, a.chain);
+        out.push_back(' '); structure_detail::appendCifValue(out, a.comp); out.push_back(' ');
         if (lseq > 0) structure_detail::appendUInt(out, lseq);
         else out.push_back('.');
         out.push_back(' '); structure_detail::appendInt(out, a.seq);
-        out += " \""; out += a.name; out += "\" "; out += a.chain;
+        out += " "; structure_detail::appendCifDoubleQuoted(out, a.name);
+        out.push_back(' '); structure_detail::appendCifValue(out, a.chain);
       }
       out.push_back('\n');
     }
