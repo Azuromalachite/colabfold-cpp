@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <map>
 #include <memory>
@@ -1335,8 +1336,15 @@ inline void stageGroup(const Array& a, std::vector<double>& cwi, const std::vect
 
 template <class Pred>
 inline std::vector<std::vector<int>> groupsBy(const Array& a, Pred keep) {
+  if (a.n < 0)
+    throw std::out_of_range("rfd4p::metrics::groupsBy: negative atom count");
   std::map<int, std::vector<int>> groups;
-  for (int i = 0; i < a.n; ++i) if (keep(i)) groups[a.coordGroup[i]].push_back(i);
+  for (int i = 0; i < a.n; ++i) {
+    if (!keep(i)) continue;
+    if ((size_t)i >= a.coordGroup.size())
+      throw std::out_of_range("rfd4p::metrics::groupsBy: coordGroup shorter than a.n");
+    groups[a.coordGroup[i]].push_back(i);
+  }
   std::vector<std::vector<int>> out;
   for (auto& [g, v] : groups) { (void)g; out.push_back(v); }
   return out;
@@ -1345,9 +1353,21 @@ inline std::vector<std::vector<int>> groupsBy(const Array& a, Pred keep) {
 /** `coordsWithInsertion`: `SA_CWI`, or nothing where upstream stages none. */
 inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertion& proposed,
                                 std::vector<double>& cwi) {
-  const int n = a.n;
+  if (a.n < 0)
+    throw std::out_of_range("rfd4p::metrics::coordsWithInsertion: negative atom count");
+  const size_t n = (size_t)a.n;
+  if (n > std::numeric_limits<size_t>::max() / 3)
+    throw std::out_of_range("rfd4p::metrics::coordsWithInsertion: atom count overflow");
+  if (a.grafted.size() < n)
+    throw std::out_of_range("rfd4p::metrics::coordsWithInsertion: grafted shorter than a.n");
+  bool anyNonGrafted = false;
+  for (int i = 0; i < a.n; ++i) {
+    if (!a.grafted[i]) { anyNonGrafted = true; break; }
+  }
+  if (anyNonGrafted && (a.crd.size() < n || a.internal.size() < n))
+    throw std::out_of_range("rfd4p::metrics::coordsWithInsertion: crd or internal shorter than a.n");
   // The input's unindexed atoms, and how many of them carry a coordinate (flag bits 1 and 16).
-  int unindexedAtoms = 0, expected = 0;
+  size_t unindexedAtoms = 0, expected = 0;
   for (size_t i = 0; i < in.inAtom.size() / IN_ATOM_WORDS; ++i) {
     const int flags = in.inAtom[i * IN_ATOM_WORDS + 1];
     if (flags & 1) continue;
@@ -1357,12 +1377,18 @@ inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertio
   auto ownCrd = [&](int i) { return !a.grafted[i] && a.crd[i]; };
   auto ownInternal = [&](int i) { return !a.grafted[i] && a.internal[i]; };
   bool indexed = false;
-  for (int i = 0; i < n; ++i) indexed = indexed || ownCrd(i) || ownInternal(i);
+  for (int i = 0; i < a.n; ++i) indexed = indexed || ownCrd(i) || ownInternal(i);
   if (!indexed && unindexedAtoms == 0) return false;
-  cwi.assign((size_t)n * 3, NAN);
   if (indexed) {
-    for (int i = 0; i < n * 3; ++i) cwi[i] = a.coord[i];
-    for (int i = 0; i < n; ++i) if (ownCrd(i)) for (int c = 0; c < 3; ++c) cwi[(size_t)i * 3 + c] = a.crdValue[i][c];
+    if (a.coord.size() / 3 < n)
+      throw std::out_of_range("rfd4p::metrics::coordsWithInsertion: coord shorter than 3 * a.n");
+    if (a.crdValue.size() < n || a.intCrd.size() < n || a.coordGroup.size() < n)
+      throw std::out_of_range("rfd4p::metrics::coordsWithInsertion: array column shorter than a.n");
+  }
+  cwi.assign(n * 3, NAN);
+  if (indexed) {
+    for (size_t i = 0; i < n * 3; ++i) cwi[i] = a.coord[i];
+    for (int i = 0; i < a.n; ++i) if (ownCrd(i)) for (int c = 0; c < 3; ++c) cwi[(size_t)i * 3 + c] = a.crdValue[i][c];
     for (const auto& atoms : groupsBy(a, ownInternal)) {
       for (const int i : atoms) {
         if (!finite3d(a.intCrd[i])) {
@@ -1374,10 +1400,16 @@ inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertio
     }
   }
   if (unindexedAtoms == 0) return true;
+  if (a.uii.size() < n)
+    throw std::out_of_range("rfd4p::metrics::coordsWithInsertion: uii shorter than a.n");
   bool anyUii = false, anyProposed = false;
-  for (int i = 0; i < n; ++i) anyUii = anyUii || a.uii[i];
+  for (int i = 0; i < a.n; ++i) anyUii = anyUii || a.uii[i];
   for (const int t : proposed.target) anyProposed = anyProposed || t >= 0;
   if (anyProposed && !anyUii) return true;
+  if (a.condAt.size() < n || a.crdValue.size() < n || a.crdsrc.size() < n ||
+      a.coordGroup.size() < n || a.intCrd.size() < n) {
+    throw std::out_of_range("rfd4p::metrics::coordsWithInsertion: array column shorter than a.n");
+  }
   auto motif = [&](int i) {
     const int ca = a.condAt[i];
     const bool hasIntGroup = in.coordGroup && ca >= 0 &&
@@ -1385,8 +1417,8 @@ inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertio
                              internalGroup(in.coordGroup[ca]);
     return a.grafted[i] && (finite3d(a.crdValue[i]) || hasIntGroup);
   };
-  int placed = 0;
-  for (int i = 0; i < n; ++i) {
+  size_t placed = 0;
+  for (int i = 0; i < a.n; ++i) {
     if (!motif(i)) continue;
     ++placed;
     if (finite3d(a.crdValue[i])) for (int c = 0; c < 3; ++c) cwi[(size_t)i * 3 + c] = a.crdValue[i][c];
@@ -1398,7 +1430,7 @@ inline bool coordsWithInsertion(const Array& a, const Inputs& in, const Insertio
     stageGroup(a, cwi, atoms);
   }
   if (expected > 0 && placed != expected) {
-    for (int i = 0; i < n; ++i) if (motif(i)) for (int c = 0; c < 3; ++c) cwi[(size_t)i * 3 + c] = NAN;
+    for (int i = 0; i < a.n; ++i) if (motif(i)) for (int c = 0; c < 3; ++c) cwi[(size_t)i * 3 + c] = NAN;
   }
   return true;
 }
