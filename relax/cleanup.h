@@ -15,6 +15,8 @@
 #pragma once
 #include "relax_backend.h"   // (the backend's: README.md, "A backend")
 #include "lbfgs/lbfgs.h"
+#include "../featurise/simd_detect.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +25,40 @@
 #include <random>
 #include <string_view>
 #include <unordered_map>
+
+#ifndef OMM_CLEANUP_X86_AVX2
+#  if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && LF_SIMD_X86_AVX2_CAPABLE
+#    define OMM_CLEANUP_X86_AVX2 1
+#  else
+#    define OMM_CLEANUP_X86_AVX2 0
+#  endif
+#endif
+
+#ifndef OMM_CLEANUP_X86_AVX512
+#  if OMM_CLEANUP_X86_AVX2 && LF_SIMD_X86_AVX512_CAPABLE
+#    define OMM_CLEANUP_X86_AVX512 1
+#  else
+#    define OMM_CLEANUP_X86_AVX512 0
+#  endif
+#endif
+
+#if OMM_CLEANUP_X86_AVX2
+#  include <immintrin.h>
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#  define OMM_CLEANUP_NO_FMA_CONTRACT __attribute__((optimize("fp-contract=off")))
+#  define OMM_CLEANUP_RESTRICT __restrict__
+#elif defined(__clang__)
+#  define OMM_CLEANUP_NO_FMA_CONTRACT
+#  define OMM_CLEANUP_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#  define OMM_CLEANUP_NO_FMA_CONTRACT
+#  define OMM_CLEANUP_RESTRICT __restrict
+#else
+#  define OMM_CLEANUP_NO_FMA_CONTRACT
+#  define OMM_CLEANUP_RESTRICT
+#endif
 
 namespace omm_relax {
 
@@ -71,6 +107,404 @@ inline unsigned char elemCode(const std::string& e) {
 inline const std::string& heavyVariantRef(const std::string& rn) {
     static const std::string kHie = "HIE";
     return rn == "HIS" ? kHie : rn;
+}
+
+struct OxtFixedRun { int lo, hi; };
+
+// Standalone noinline probe so CSE cannot reuse d0*d0 or d1*d1 from another expression.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline double probeSoftSumSq2(double d0, double d1) noexcept {
+    return d0 * d0 + d1 * d1;
+}
+
+// Detect whether this translation unit contracts a*b+c to FMA, and if so which
+// operand order it chooses for d0*d0 + d1*d1. Invariant across all 4 IEEE rounding modes.
+inline int detectSoftFmaMode() noexcept {
+    volatile double va = 1.0 + 0x1p-27;
+    volatile double vb = 1.0 + 0x1p-27;
+    volatile double vc = -(1.0 + 0x1p-26);
+    const double a = va, b = vb, c = vc;
+    if ((a * b + c) != 0x1p-54) return 0;
+    static constexpr double kPairs[2][2] = {
+        {1.0 + 0x1p-27, 0x1.4p-27},
+        {1.0 + 0x1.8p-27, 0x1.8p-27}
+    };
+    for (const auto& p : kPairs) {
+        volatile double vd0 = p[0], vd1 = p[1];
+        const double d0 = vd0, d1 = vd1;
+        const double s = probeSoftSumSq2(d0, d1);
+        const double m1 = std::fma(d0, d0, d1 * d1);
+        const double m2 = std::fma(d1, d1, d0 * d0);
+        if (m1 != m2) return (s == m1) ? 1 : 2;
+    }
+    return 1;
+}
+
+inline int oxtSimdLevel() noexcept {
+#if OMM_CLEANUP_X86_AVX512
+    if (lf::detail::hasAvx512F()) return 2;
+#endif
+#if OMM_CLEANUP_X86_AVX2
+    if (lf::detail::hasAvx2()) return 1;
+#endif
+    return 0;
+}
+
+OMM_CLEANUP_NO_FMA_CONTRACT
+inline void oxtFixedRunScalarNoFma(
+    const double* OMM_CLEANUP_RESTRICT px,
+    const double* OMM_CLEANUP_RESTRICT py,
+    const double* OMM_CLEANUP_RESTRICT pz,
+    int lo, int hi,
+    double xo, double yo, double zo,
+    double& E, double& fxo, double& fyo, double& fzo) noexcept {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+    constexpr double inv0016 = 1.0 / 0.0016;
+    double eAcc = E, fxAcc = fxo, fyAcc = fyo, fzAcc = fzo;
+    for (int j = lo; j < hi; ++j) {
+        const double d0 = xo - px[j], d1 = yo - py[j], d2 = zo - pz[j];
+        const double r2 = (d0 * d0 + d1 * d1) + d2 * d2;
+        const double u = (r2 * r2) * inv0016, den = u + 1.0;
+        const double invDen = 1.0 / den;
+        eAcc += invDen;
+        const double c = ((4.0 * (invDen * invDen)) * r2) * inv0016;
+        fxAcc += c * d0; fyAcc += c * d1; fzAcc += c * d2;
+    }
+    E = eAcc; fxo = fxAcc; fyo = fyAcc; fzo = fzAcc;
+}
+
+template <int FmaOrder>
+inline void oxtFixedRunScalarFma(
+    const double* OMM_CLEANUP_RESTRICT px,
+    const double* OMM_CLEANUP_RESTRICT py,
+    const double* OMM_CLEANUP_RESTRICT pz,
+    int lo, int hi,
+    double xo, double yo, double zo,
+    double& E, double& fxo, double& fyo, double& fzo) noexcept {
+    constexpr double inv0016 = 1.0 / 0.0016;
+    double eAcc = E, fxAcc = fxo, fyAcc = fyo, fzAcc = fzo;
+    for (int j = lo; j < hi; ++j) {
+        const double d0 = xo - px[j], d1 = yo - py[j], d2 = zo - pz[j];
+        const double r2xy = (FmaOrder == 1) ? std::fma(d0, d0, d1 * d1) : std::fma(d1, d1, d0 * d0);
+        const double r2 = std::fma(d2, d2, r2xy);
+        const double den = std::fma(r2 * r2, inv0016, 1.0);
+        const double invDen = 1.0 / den;
+        eAcc += invDen;
+        const double c = ((4.0 * (invDen * invDen)) * r2) * inv0016;
+        fxAcc = std::fma(c, d0, fxAcc);
+        fyAcc = std::fma(c, d1, fyAcc);
+        fzAcc = std::fma(c, d2, fzAcc);
+    }
+    E = eAcc; fxo = fxAcc; fyo = fyAcc; fzo = fzAcc;
+}
+
+#if OMM_CLEANUP_X86_AVX2
+// In-register 4x4 transpose of 4 lanes of [invDen, gx, gy, gz] into ordered 4-wide accumulator
+// acc = [E, fxo, fyo, fzo]: adds lane 0, 1, 2, 3 in exact sequential order with 1 vaddpd/atom.
+#define OMM_OXT_REDUCE4_NOFMA(ACC, VE, VX, VY, VZ) do { \
+    const __m256d _t0 = _mm256_unpacklo_pd((VE), (VX)); \
+    const __m256d _t1 = _mm256_unpackhi_pd((VE), (VX)); \
+    const __m256d _t2 = _mm256_unpacklo_pd((VY), (VZ)); \
+    const __m256d _t3 = _mm256_unpackhi_pd((VY), (VZ)); \
+    (ACC) = _mm256_add_pd((ACC), _mm256_permute2f128_pd(_t0, _t2, 0x20)); \
+    (ACC) = _mm256_add_pd((ACC), _mm256_permute2f128_pd(_t1, _t3, 0x20)); \
+    (ACC) = _mm256_add_pd((ACC), _mm256_permute2f128_pd(_t0, _t2, 0x31)); \
+    (ACC) = _mm256_add_pd((ACC), _mm256_permute2f128_pd(_t1, _t3, 0x31)); \
+} while (0)
+
+// FMA ordered reduction into acc = [E, fxo, fyo, fzo]: lane 0 uses fma(1.0, invDen, E) == E + invDen
+// bit-identically in all 4 IEEE rounding modes; lanes 1..3 compute fma(c, d0..2, f_o) in exact order.
+#define OMM_OXT_REDUCE4_FMA(ACC, ONES, VE, VC, VX, VY, VZ) do { \
+    const __m256d _t0 = _mm256_unpacklo_pd((VE), (VX)); \
+    const __m256d _t1 = _mm256_unpackhi_pd((VE), (VX)); \
+    const __m256d _t2 = _mm256_unpacklo_pd((VY), (VZ)); \
+    const __m256d _t3 = _mm256_unpackhi_pd((VY), (VZ)); \
+    const __m256d _c0 = _mm256_blend_pd(_mm256_permute4x64_pd((VC), 0x00), (ONES), 0x1); \
+    const __m256d _c1 = _mm256_blend_pd(_mm256_permute4x64_pd((VC), 0x55), (ONES), 0x1); \
+    const __m256d _c2 = _mm256_blend_pd(_mm256_permute4x64_pd((VC), 0xAA), (ONES), 0x1); \
+    const __m256d _c3 = _mm256_blend_pd(_mm256_permute4x64_pd((VC), 0xFF), (ONES), 0x1); \
+    (ACC) = _mm256_fmadd_pd(_c0, _mm256_permute2f128_pd(_t0, _t2, 0x20), (ACC)); \
+    (ACC) = _mm256_fmadd_pd(_c1, _mm256_permute2f128_pd(_t1, _t3, 0x20), (ACC)); \
+    (ACC) = _mm256_fmadd_pd(_c2, _mm256_permute2f128_pd(_t0, _t2, 0x31), (ACC)); \
+    (ACC) = _mm256_fmadd_pd(_c3, _mm256_permute2f128_pd(_t1, _t3, 0x31), (ACC)); \
+} while (0)
+#endif
+
+#if OMM_CLEANUP_X86_AVX512
+__attribute__((target("avx512f"), noinline)) OMM_CLEANUP_NO_FMA_CONTRACT
+inline void oxtFixedRunsAvx512NoFma(
+    const double* OMM_CLEANUP_RESTRICT px,
+    const double* OMM_CLEANUP_RESTRICT py,
+    const double* OMM_CLEANUP_RESTRICT pz,
+    const OxtFixedRun* runs, size_t nRuns,
+    double xo, double yo, double zo,
+    double& E, double& fxo, double& fyo, double& fzo) noexcept {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+    constexpr double inv0016 = 1.0 / 0.0016;
+    const __m512d vxo = _mm512_set1_pd(xo);
+    const __m512d vyo = _mm512_set1_pd(yo);
+    const __m512d vzo = _mm512_set1_pd(zo);
+    const __m512d vInv = _mm512_set1_pd(inv0016);
+    const __m512d vOne = _mm512_set1_pd(1.0);
+    const __m512d vFour = _mm512_set1_pd(4.0);
+    __m256d acc = _mm256_set_pd(fzo, fyo, fxo, E);
+    for (size_t ri = 0; ri < nRuns; ++ri) {
+        int j = runs[ri].lo;
+        const int hi = runs[ri].hi;
+        for (; j + 8 <= hi; j += 8) {
+            const __m512d d0 = _mm512_sub_pd(vxo, _mm512_loadu_pd(px + j));
+            const __m512d d1 = _mm512_sub_pd(vyo, _mm512_loadu_pd(py + j));
+            const __m512d d2 = _mm512_sub_pd(vzo, _mm512_loadu_pd(pz + j));
+            const __m512d r2 = _mm512_add_pd(
+                _mm512_add_pd(_mm512_mul_pd(d0, d0), _mm512_mul_pd(d1, d1)),
+                _mm512_mul_pd(d2, d2));
+            const __m512d u = _mm512_mul_pd(_mm512_mul_pd(r2, r2), vInv);
+            const __m512d den = _mm512_add_pd(u, vOne);
+            const __m512d invDen = _mm512_div_pd(vOne, den);
+            const __m512d c = _mm512_mul_pd(
+                _mm512_mul_pd(_mm512_mul_pd(vFour, _mm512_mul_pd(invDen, invDen)), r2), vInv);
+            const __m512d gx = _mm512_mul_pd(c, d0);
+            const __m512d gy = _mm512_mul_pd(c, d1);
+            const __m512d gz = _mm512_mul_pd(c, d2);
+            OMM_OXT_REDUCE4_NOFMA(acc, _mm512_castpd512_pd256(invDen), _mm512_castpd512_pd256(gx),
+                                  _mm512_castpd512_pd256(gy), _mm512_castpd512_pd256(gz));
+            OMM_OXT_REDUCE4_NOFMA(acc, _mm512_extractf64x4_pd(invDen, 1), _mm512_extractf64x4_pd(gx, 1),
+                                  _mm512_extractf64x4_pd(gy, 1), _mm512_extractf64x4_pd(gz, 1));
+        }
+        if (j < hi) {
+            alignas(32) double tmp[4];
+            _mm256_store_pd(tmp, acc);
+            for (; j < hi; ++j) {
+                const double d0 = xo - px[j], d1 = yo - py[j], d2 = zo - pz[j];
+                const double r2 = (d0 * d0 + d1 * d1) + d2 * d2;
+                const double u = (r2 * r2) * inv0016, den = u + 1.0;
+                const double invDen = 1.0 / den;
+                tmp[0] += invDen;
+                const double c = ((4.0 * (invDen * invDen)) * r2) * inv0016;
+                tmp[1] += c * d0; tmp[2] += c * d1; tmp[3] += c * d2;
+            }
+            acc = _mm256_load_pd(tmp);
+        }
+    }
+    alignas(32) double out[4];
+    _mm256_store_pd(out, acc);
+    E = out[0]; fxo = out[1]; fyo = out[2]; fzo = out[3];
+}
+
+template <int FmaOrder>
+__attribute__((target("avx512f,fma"), noinline))
+inline void oxtFixedRunsAvx512Fma(
+    const double* OMM_CLEANUP_RESTRICT px,
+    const double* OMM_CLEANUP_RESTRICT py,
+    const double* OMM_CLEANUP_RESTRICT pz,
+    const OxtFixedRun* runs, size_t nRuns,
+    double xo, double yo, double zo,
+    double& E, double& fxo, double& fyo, double& fzo) noexcept {
+    constexpr double inv0016 = 1.0 / 0.0016;
+    const __m512d vxo = _mm512_set1_pd(xo);
+    const __m512d vyo = _mm512_set1_pd(yo);
+    const __m512d vzo = _mm512_set1_pd(zo);
+    const __m512d vInv = _mm512_set1_pd(inv0016);
+    const __m512d vOne = _mm512_set1_pd(1.0);
+    const __m512d vFour = _mm512_set1_pd(4.0);
+    const __m256d ones256 = _mm256_set1_pd(1.0);
+    __m256d acc = _mm256_set_pd(fzo, fyo, fxo, E);
+    for (size_t ri = 0; ri < nRuns; ++ri) {
+        int j = runs[ri].lo;
+        const int hi = runs[ri].hi;
+        for (; j + 8 <= hi; j += 8) {
+            const __m512d d0 = _mm512_sub_pd(vxo, _mm512_loadu_pd(px + j));
+            const __m512d d1 = _mm512_sub_pd(vyo, _mm512_loadu_pd(py + j));
+            const __m512d d2 = _mm512_sub_pd(vzo, _mm512_loadu_pd(pz + j));
+            const __m512d r2xy = (FmaOrder == 1)
+                ? _mm512_fmadd_pd(d0, d0, _mm512_mul_pd(d1, d1))
+                : _mm512_fmadd_pd(d1, d1, _mm512_mul_pd(d0, d0));
+            const __m512d r2 = _mm512_fmadd_pd(d2, d2, r2xy);
+            const __m512d den = _mm512_fmadd_pd(_mm512_mul_pd(r2, r2), vInv, vOne);
+            const __m512d invDen = _mm512_div_pd(vOne, den);
+            const __m512d c = _mm512_mul_pd(
+                _mm512_mul_pd(_mm512_mul_pd(vFour, _mm512_mul_pd(invDen, invDen)), r2), vInv);
+            OMM_OXT_REDUCE4_FMA(acc, ones256, _mm512_castpd512_pd256(invDen), _mm512_castpd512_pd256(c),
+                                _mm512_castpd512_pd256(d0), _mm512_castpd512_pd256(d1), _mm512_castpd512_pd256(d2));
+            OMM_OXT_REDUCE4_FMA(acc, ones256, _mm512_extractf64x4_pd(invDen, 1), _mm512_extractf64x4_pd(c, 1),
+                                _mm512_extractf64x4_pd(d0, 1), _mm512_extractf64x4_pd(d1, 1), _mm512_extractf64x4_pd(d2, 1));
+        }
+        if (j < hi) {
+            alignas(32) double tmp[4];
+            _mm256_store_pd(tmp, acc);
+            for (; j < hi; ++j) {
+                const double d0 = xo - px[j], d1 = yo - py[j], d2 = zo - pz[j];
+                const double r2xy = (FmaOrder == 1) ? std::fma(d0, d0, d1 * d1) : std::fma(d1, d1, d0 * d0);
+                const double r2 = std::fma(d2, d2, r2xy);
+                const double den = std::fma(r2 * r2, inv0016, 1.0);
+                const double invDen = 1.0 / den;
+                tmp[0] += invDen;
+                const double c = ((4.0 * (invDen * invDen)) * r2) * inv0016;
+                tmp[1] = std::fma(c, d0, tmp[1]);
+                tmp[2] = std::fma(c, d1, tmp[2]);
+                tmp[3] = std::fma(c, d2, tmp[3]);
+            }
+            acc = _mm256_load_pd(tmp);
+        }
+    }
+    alignas(32) double out[4];
+    _mm256_store_pd(out, acc);
+    E = out[0]; fxo = out[1]; fyo = out[2]; fzo = out[3];
+}
+#endif
+
+#if OMM_CLEANUP_X86_AVX2
+__attribute__((target("avx2"), noinline)) OMM_CLEANUP_NO_FMA_CONTRACT
+inline void oxtFixedRunsAvx2NoFma(
+    const double* OMM_CLEANUP_RESTRICT px,
+    const double* OMM_CLEANUP_RESTRICT py,
+    const double* OMM_CLEANUP_RESTRICT pz,
+    const OxtFixedRun* runs, size_t nRuns,
+    double xo, double yo, double zo,
+    double& E, double& fxo, double& fyo, double& fzo) noexcept {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+    constexpr double inv0016 = 1.0 / 0.0016;
+    const __m256d vxo = _mm256_set1_pd(xo);
+    const __m256d vyo = _mm256_set1_pd(yo);
+    const __m256d vzo = _mm256_set1_pd(zo);
+    const __m256d vInv = _mm256_set1_pd(inv0016);
+    const __m256d vOne = _mm256_set1_pd(1.0);
+    const __m256d vFour = _mm256_set1_pd(4.0);
+    __m256d acc = _mm256_set_pd(fzo, fyo, fxo, E);
+    for (size_t ri = 0; ri < nRuns; ++ri) {
+        int j = runs[ri].lo;
+        const int hi = runs[ri].hi;
+        for (; j + 4 <= hi; j += 4) {
+            const __m256d d0 = _mm256_sub_pd(vxo, _mm256_loadu_pd(px + j));
+            const __m256d d1 = _mm256_sub_pd(vyo, _mm256_loadu_pd(py + j));
+            const __m256d d2 = _mm256_sub_pd(vzo, _mm256_loadu_pd(pz + j));
+            const __m256d r2 = _mm256_add_pd(
+                _mm256_add_pd(_mm256_mul_pd(d0, d0), _mm256_mul_pd(d1, d1)),
+                _mm256_mul_pd(d2, d2));
+            const __m256d u = _mm256_mul_pd(_mm256_mul_pd(r2, r2), vInv);
+            const __m256d den = _mm256_add_pd(u, vOne);
+            const __m256d invDen = _mm256_div_pd(vOne, den);
+            const __m256d c = _mm256_mul_pd(
+                _mm256_mul_pd(_mm256_mul_pd(vFour, _mm256_mul_pd(invDen, invDen)), r2), vInv);
+            OMM_OXT_REDUCE4_NOFMA(acc, invDen, _mm256_mul_pd(c, d0), _mm256_mul_pd(c, d1), _mm256_mul_pd(c, d2));
+        }
+        if (j < hi) {
+            alignas(32) double tmp[4];
+            _mm256_store_pd(tmp, acc);
+            for (; j < hi; ++j) {
+                const double d0 = xo - px[j], d1 = yo - py[j], d2 = zo - pz[j];
+                const double r2 = (d0 * d0 + d1 * d1) + d2 * d2;
+                const double u = (r2 * r2) * inv0016, den = u + 1.0;
+                const double invDen = 1.0 / den;
+                tmp[0] += invDen;
+                const double c = ((4.0 * (invDen * invDen)) * r2) * inv0016;
+                tmp[1] += c * d0; tmp[2] += c * d1; tmp[3] += c * d2;
+            }
+            acc = _mm256_load_pd(tmp);
+        }
+    }
+    alignas(32) double out[4];
+    _mm256_store_pd(out, acc);
+    E = out[0]; fxo = out[1]; fyo = out[2]; fzo = out[3];
+}
+
+template <int FmaOrder>
+__attribute__((target("avx2,fma"), noinline))
+inline void oxtFixedRunsAvx2Fma(
+    const double* OMM_CLEANUP_RESTRICT px,
+    const double* OMM_CLEANUP_RESTRICT py,
+    const double* OMM_CLEANUP_RESTRICT pz,
+    const OxtFixedRun* runs, size_t nRuns,
+    double xo, double yo, double zo,
+    double& E, double& fxo, double& fyo, double& fzo) noexcept {
+    constexpr double inv0016 = 1.0 / 0.0016;
+    const __m256d vxo = _mm256_set1_pd(xo);
+    const __m256d vyo = _mm256_set1_pd(yo);
+    const __m256d vzo = _mm256_set1_pd(zo);
+    const __m256d vInv = _mm256_set1_pd(inv0016);
+    const __m256d vOne = _mm256_set1_pd(1.0);
+    const __m256d vFour = _mm256_set1_pd(4.0);
+    const __m256d ones256 = _mm256_set1_pd(1.0);
+    __m256d acc = _mm256_set_pd(fzo, fyo, fxo, E);
+    for (size_t ri = 0; ri < nRuns; ++ri) {
+        int j = runs[ri].lo;
+        const int hi = runs[ri].hi;
+        for (; j + 4 <= hi; j += 4) {
+            const __m256d d0 = _mm256_sub_pd(vxo, _mm256_loadu_pd(px + j));
+            const __m256d d1 = _mm256_sub_pd(vyo, _mm256_loadu_pd(py + j));
+            const __m256d d2 = _mm256_sub_pd(vzo, _mm256_loadu_pd(pz + j));
+            const __m256d r2xy = (FmaOrder == 1)
+                ? _mm256_fmadd_pd(d0, d0, _mm256_mul_pd(d1, d1))
+                : _mm256_fmadd_pd(d1, d1, _mm256_mul_pd(d0, d0));
+            const __m256d r2 = _mm256_fmadd_pd(d2, d2, r2xy);
+            const __m256d den = _mm256_fmadd_pd(_mm256_mul_pd(r2, r2), vInv, vOne);
+            const __m256d invDen = _mm256_div_pd(vOne, den);
+            const __m256d c = _mm256_mul_pd(
+                _mm256_mul_pd(_mm256_mul_pd(vFour, _mm256_mul_pd(invDen, invDen)), r2), vInv);
+            OMM_OXT_REDUCE4_FMA(acc, ones256, invDen, c, d0, d1, d2);
+        }
+        if (j < hi) {
+            alignas(32) double tmp[4];
+            _mm256_store_pd(tmp, acc);
+            for (; j < hi; ++j) {
+                const double d0 = xo - px[j], d1 = yo - py[j], d2 = zo - pz[j];
+                const double r2xy = (FmaOrder == 1) ? std::fma(d0, d0, d1 * d1) : std::fma(d1, d1, d0 * d0);
+                const double r2 = std::fma(d2, d2, r2xy);
+                const double den = std::fma(r2 * r2, inv0016, 1.0);
+                const double invDen = 1.0 / den;
+                tmp[0] += invDen;
+                const double c = ((4.0 * (invDen * invDen)) * r2) * inv0016;
+                tmp[1] = std::fma(c, d0, tmp[1]);
+                tmp[2] = std::fma(c, d1, tmp[2]);
+                tmp[3] = std::fma(c, d2, tmp[3]);
+            }
+            acc = _mm256_load_pd(tmp);
+        }
+    }
+    alignas(32) double out[4];
+    _mm256_store_pd(out, acc);
+    E = out[0]; fxo = out[1]; fyo = out[2]; fzo = out[3];
+}
+#undef OMM_OXT_REDUCE4_NOFMA
+#undef OMM_OXT_REDUCE4_FMA
+#endif
+
+inline void oxtFixedRunsEval(
+    int simdLevel, int fmaMode,
+    const double* OMM_CLEANUP_RESTRICT px,
+    const double* OMM_CLEANUP_RESTRICT py,
+    const double* OMM_CLEANUP_RESTRICT pz,
+    const OxtFixedRun* runs, size_t nRuns,
+    double xo, double yo, double zo,
+    double& E, double& fxo, double& fyo, double& fzo) noexcept {
+#if OMM_CLEANUP_X86_AVX512
+    if (simdLevel >= 2) {
+        if (fmaMode == 0) { oxtFixedRunsAvx512NoFma(px, py, pz, runs, nRuns, xo, yo, zo, E, fxo, fyo, fzo); return; }
+        if (fmaMode == 1) { oxtFixedRunsAvx512Fma<1>(px, py, pz, runs, nRuns, xo, yo, zo, E, fxo, fyo, fzo); return; }
+        oxtFixedRunsAvx512Fma<2>(px, py, pz, runs, nRuns, xo, yo, zo, E, fxo, fyo, fzo); return;
+    }
+#endif
+#if OMM_CLEANUP_X86_AVX2
+    if (simdLevel >= 1) {
+        if (fmaMode == 0) { oxtFixedRunsAvx2NoFma(px, py, pz, runs, nRuns, xo, yo, zo, E, fxo, fyo, fzo); return; }
+        if (fmaMode == 1) { oxtFixedRunsAvx2Fma<1>(px, py, pz, runs, nRuns, xo, yo, zo, E, fxo, fyo, fzo); return; }
+        oxtFixedRunsAvx2Fma<2>(px, py, pz, runs, nRuns, xo, yo, zo, E, fxo, fyo, fzo); return;
+    }
+#endif
+    (void)simdLevel;
+    for (size_t ri = 0; ri < nRuns; ++ri) {
+        if (fmaMode == 0) oxtFixedRunScalarNoFma(px, py, pz, runs[ri].lo, runs[ri].hi, xo, yo, zo, E, fxo, fyo, fzo);
+        else if (fmaMode == 1) oxtFixedRunScalarFma<1>(px, py, pz, runs[ri].lo, runs[ri].hi, xo, yo, zo, E, fxo, fyo, fzo);
+        else oxtFixedRunScalarFma<2>(px, py, pz, runs[ri].lo, runs[ri].hi, xo, yo, zo, E, fxo, fyo, fzo);
+    }
 }
 }  // namespace cleanup_detail
 
@@ -316,31 +750,79 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
         }
         if (oxts.empty()) goto softDone;
         {
-        // Precompute non-excluded partner lists and reusable force buffer so soft() does zero heap allocs or std::set lookups.
-        std::vector<char> isMob(nh, 0);
-        for (int o : oxts) isMob[o] = 1;
-        std::vector<int> exclStamp(nh, -1);
-        std::vector<std::vector<int>> fixedPartners(oxts.size()), mobPartners(oxts.size());
+        // Represent each OXT's fixed partners as contiguous [lo, hi) index runs split only at
+        // excluded/mobile atoms, and pack fixed heavy-atom coordinates once into 64B-aligned SoA.
+        std::vector<std::vector<cleanup_detail::OxtFixedRun>> fixedRuns(oxts.size());
+        std::vector<std::vector<int>> mobPartners(oxts.size());
+        std::vector<int> skip, exSorted;
         for (size_t k = 0; k < oxts.size(); k++) {
             const int o = oxts[k];
-            const int stamp = (int)k;
-            for (int e : excl[k]) exclStamp[e] = stamp;
-            fixedPartners[k].reserve((size_t)nh);
-            for (int j = 0; j < nh; j++) {
-                if (exclStamp[j] == stamp || (isMob[j] && j < o)) continue;   // (two OXTs: the pair once)
-                if (isMob[j]) mobPartners[k].push_back(j);
-                else fixedPartners[k].push_back(j);
+            exSorted.assign(excl[k].begin(), excl[k].end());
+            std::sort(exSorted.begin(), exSorted.end());
+            exSorted.erase(std::unique(exSorted.begin(), exSorted.end()), exSorted.end());
+
+            skip.clear();
+            skip.reserve(exSorted.size() + oxts.size());
+            skip.insert(skip.end(), exSorted.begin(), exSorted.end());
+            for (int o2 : oxts) {
+                skip.push_back(o2);
+                if (o2 >= o && !std::binary_search(exSorted.begin(), exSorted.end(), o2))
+                    mobPartners[k].push_back(o2);
             }
+            std::sort(mobPartners[k].begin(), mobPartners[k].end());
+            mobPartners[k].erase(std::unique(mobPartners[k].begin(), mobPartners[k].end()), mobPartners[k].end());
+
+            std::sort(skip.begin(), skip.end());
+            skip.erase(std::unique(skip.begin(), skip.end()), skip.end());
+            fixedRuns[k].reserve(skip.size() + 1);
+            int cur = 0;
+            for (int sIdx : skip) {
+                if (cur < sIdx) fixedRuns[k].push_back({cur, sIdx});
+                cur = sIdx + 1;
+            }
+            if (cur < nh) fixedRuns[k].push_back({cur, nh});
         }
-        std::vector<char> isTouched(nh, 0);
         std::vector<int> touched;
-        auto markTouched = [&](int a) {
-            if (!isTouched[a]) { isTouched[a] = 1; touched.push_back(a); }
+        touched.reserve(oxts.size() + ot.size() * 4);
+        for (int o : oxts) touched.push_back(o);
+        for (const OT& t : ot) for (int a : t.a) touched.push_back(a);
+        std::sort(touched.begin(), touched.end());
+        touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+
+        const size_t soaStride = ((size_t)nh + 7u) & ~size_t(7u);
+        std::vector<double> soaBuf(3 * soaStride + 8u, 0.0);
+        const uintptr_t soaRaw = reinterpret_cast<uintptr_t>(soaBuf.data());
+        double* const allX = reinterpret_cast<double*>((soaRaw + 63u) & ~uintptr_t(63u));
+        double* const allY = allX + soaStride;
+        double* const allZ = allY + soaStride;
+
+        lbfgsfloatval_t* x = lbfgs_malloc(3 * nh); double norm = 0;
+        for (int i = 0; i < nh; i++) {
+            const double px = heavyX[i][0], py = heavyX[i][1], pz = heavyX[i][2];
+            allX[i] = px; allY[i] = py; allZ[i] = pz;
+            x[3 * i] = px; x[3 * i + 1] = py; x[3 * i + 2] = pz;
+            norm += px * px; norm += py * py; norm += pz * pz;
+        }
+        norm /= nh; norm = norm < 1 ? 1 : std::sqrt(norm);
+
+        static const int kOxtSimdLevel = cleanup_detail::oxtSimdLevel();
+        static const int kOxtFmaMode = cleanup_detail::detectSoftFmaMode();
+        struct SD {
+            std::vector<OT>* ot;
+            std::vector<int>* oxts;
+            std::vector<std::vector<cleanup_detail::OxtFixedRun>>* fixedRuns;
+            std::vector<std::vector<int>>* mobPartners;
+            std::vector<int>* touched;
+            const double* allX;
+            const double* allY;
+            const double* allZ;
+            int simdLevel;
+            int fmaMode;
+            lbfgsfloatval_t* lastG;
+            std::vector<double> f;
         };
-        for (int o : oxts) markTouched(o);
-        for (const OT& t : ot) for (int a : t.a) markTouched(a);
-        struct SD { std::vector<OT>* ot; std::vector<int>* oxts; std::vector<std::vector<int>>* fixedPartners; std::vector<std::vector<int>>* mobPartners; std::vector<int>* touched; std::vector<double> f; };
-        SD sd{&ot, &oxts, &fixedPartners, &mobPartners, &touched, std::vector<double>((size_t)3 * nh, 0.0)};
+        SD sd{&ot, &oxts, &fixedRuns, &mobPartners, &touched, allX, allY, allZ,
+              kOxtSimdLevel, kOxtFmaMode, nullptr, std::vector<double>((size_t)3 * nh, 0.0)};
         auto soft = [](void* inst, const lbfgsfloatval_t* x, lbfgsfloatval_t* g, const int n, const lbfgsfloatval_t) -> lbfgsfloatval_t {
             SD& D = *(SD*)inst;
             double* f = D.f.data();
@@ -365,14 +847,11 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
                 const int o = (*D.oxts)[k];
                 const double xo = x[3 * o], yo = x[3 * o + 1], zo = x[3 * o + 2];
                 double fxo = 0.0, fyo = 0.0, fzo = 0.0;
-                for (int j : (*D.fixedPartners)[k]) {
-                    const double d0 = xo - x[3 * j], d1 = yo - x[3 * j + 1], d2 = zo - x[3 * j + 2];
-                    const double r2 = d0 * d0 + d1 * d1 + d2 * d2;
-                    const double u = r2 * r2 * inv0016, den = u + 1.0;
-                    const double invDen = 1.0 / den;
-                    E += invDen;
-                    const double c = 4.0 * (invDen * invDen) * r2 * inv0016;
-                    fxo += c * d0; fyo += c * d1; fzo += c * d2;
+                const auto& runs = (*D.fixedRuns)[k];
+                if (!runs.empty()) {
+                    cleanup_detail::oxtFixedRunsEval(
+                        D.simdLevel, D.fmaMode, D.allX, D.allY, D.allZ,
+                        runs.data(), runs.size(), xo, yo, zo, E, fxo, fyo, fzo);
                 }
                 for (int j : (*D.mobPartners)[k]) {
                     const double d0 = xo - x[3 * j], d1 = yo - x[3 * j + 1], d2 = zo - x[3 * j + 2];
@@ -387,15 +866,15 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
                 }
                 f[3 * o] += fxo; f[3 * o + 1] += fyo; f[3 * o + 2] += fzo;
             }
-            std::fill(g, g + n, 0.0);
+            if (g != D.lastG) {
+                std::fill(g, g + n, 0.0);
+                D.lastG = g;
+            }
             for (int o : *D.oxts) {
                 g[3 * o] = -f[3 * o]; g[3 * o + 1] = -f[3 * o + 1]; g[3 * o + 2] = -f[3 * o + 2];
             }
             return E;
         };
-        lbfgsfloatval_t* x = lbfgs_malloc(3 * nh); double norm = 0;
-        for (int i = 0; i < nh; i++) for (int m = 0; m < 3; m++) { x[3 * i + m] = heavyX[i][m]; norm += heavyX[i][m] * heavyX[i][m]; }
-        norm /= nh; norm = norm < 1 ? 1 : std::sqrt(norm);
         lbfgs_parameter_t prm; lbfgs_parameter_init(&prm); prm.max_iterations = 0; prm.linesearch = LBFGS_LINESEARCH_BACKTRACKING_STRONG_WOLFE; prm.epsilon = 10.0 / norm; prm.xtol = 1e-7;
         lbfgsfloatval_t fx; const int status = lbfgs(3 * nh, x, &fx, soft, nullptr, &sd, &prm);
         for (int o : oxts) for (int m = 0; m < 3; m++) { heavyX[o][m] = x[3 * o + m]; X(o)[m] = x[3 * o + m]; }
