@@ -137,9 +137,6 @@ inline void appendFixed2(std::string& out, float fv) {
 // `;` `$` `[` `]`, a `#` (a comment from there to the end of the line) or a reserved word. A bare
 // empty value writes no token at all and silently drops a column from the row; a bare `'` opens a
 // quoted string that swallows the rest of the file. (CIF 1.1 §14-15.)
-// Every value this writer emits is whitespace-free once quoted, so a `'` inside single quotes is
-// never followed by whitespace and so is never a closing delimiter - single quotes always suffice,
-// and a value that holds whitespace as well as a quote is the only case needing the other mark.
 inline bool cifReservedWordLike(std::string_view s) noexcept {
   auto eqCI = [](std::string_view a, const char* b, size_t n) {
     for (size_t k = 0; k < n; ++k) {
@@ -182,19 +179,20 @@ inline void appendCifValue(std::string& out, std::string_view s) {
   if (f == '_' || f == ';' || f == '$' || f == '[' || f == ']') special = true;
   if (s.size() == 1 && (f == '.' || f == '?')) special = true;
   if (!special && !cifReservedWordLike(s)) { out.append(s.data(), s.size()); return; }
-  // A value holding whitespace and both marks cannot be written inline at all; the control
-  // characters CIF 1.1 forbids outright stand in as '_', as the data_ name does above.
-  // An apostrophe alone picks the double quote, which is what this writer already did for
-  // label_atom_id and what the PDB itself writes for the ribose primes: "O5'", not 'O5''.
-  // Both are legal CIF 1.1 and both round-trip through this repo's reader, but changing the
-  // spelling would rewrite every nucleic-acid structure this writer emits for no gain.
-  const char q = (squote && !dquote) ? '"' : '\'';
-  out.push_back(q);
+  // Preserve the conventional double quotes around a prime (O5'). For mixed
+  // quotes only a mark followed by a space closes an inline token. Other
+  // control bytes including tabs and newlines become '_' below.
+  char q = (squote && !dquote) ? '"' : '\'';
+  if (space && squote && dquote && s.find("' ") != std::string_view::npos)
+    q = s.find("\" ") == std::string_view::npos ? '"' : '\0';
+  if (q) out.push_back(q);
+  else out += "\n;";    // both marks would terminate an inline value
   for (char c : s) {
     const unsigned char uc = (unsigned char)c;
-    out.push_back(uc < (unsigned char)' ' || uc == 0x7f ? '_' : (space && c == q ? '_' : c));
+    out.push_back(uc < (unsigned char)' ' || uc == 0x7f ? '_' : c);
   }
-  out.push_back(q);
+  if (q) out.push_back(q);
+  else out += "\n;";
 }
 
 inline constexpr uint32_t pack3Aa(char a, char b, char c) noexcept {
