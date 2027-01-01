@@ -39,6 +39,15 @@ namespace lf {
 struct Esmfold2Export { Entries entries; std::string pdb, components; std::vector<std::string> said;
                         std::vector<std::string> chainIds; };   // (chain_ids.txt: af3_export.h's)
 
+namespace ef2_detail {
+inline int checkedModPosition(double position) {
+  if (!std::isfinite(position) || std::floor(position) != position ||
+      position < 1.0 || position > (double)INT32_MAX)
+    throw std::runtime_error("ESMFold2 modification position must be an integer in [1, 2147483647]");
+  return (int)position;
+}
+}  // namespace ef2_detail
+
 // Structural topology includes implicit polymer links. Only known single C-N
 // or O3'-P links between adjacent standard residues are implicit; public JSON bonds are
 // added covalent restraints. JSON endpoints always use sequence positions.
@@ -67,8 +76,10 @@ inline std::vector<DeclaredBond> esmfold2DeclaredBonds(const Expanded& request, 
   std::unordered_set<uint64_t> modSet;
   if (isTopology && !request.modifications.empty()) {
     modSet.reserve(request.modifications.size() * 2 + 1);
-    for (const auto& m : request.modifications)
-      modSet.insert(((uint64_t)(uint32_t)m.chain << 32) | (uint32_t)m.position);
+    for (const auto& m : request.modifications) {
+      const int pos = ef2_detail::checkedModPosition(m.position);
+      modSet.insert(((uint64_t)(uint32_t)m.chain << 32) | (uint32_t)pos);
+    }
   }
   auto letter = [&](const BondEnd& e) {
     return e.asym >= 0 && (size_t)e.asym < request.chains.size() && e.residue >= 1 &&
@@ -305,7 +316,8 @@ LF_PART_FN(2) Esmfold2Export exportEsmfold2(const Args& args)
         o.ligands.push_back(ligandChain(parts));
       } else canonicalSmilesLigand(l.smiles, l.code.empty() ? "LIG" : l.code);   // (esm names a SMILES ligand by canonical rank)
     }
-    for (auto& m : request.modifications) o.modifications.push_back({m.chain, (int)m.position, components.get(m.code)});
+    for (auto& m : request.modifications)
+      o.modifications.push_back({m.chain, ef2_detail::checkedModPosition(m.position), components.get(m.code)});
   }
   const std::vector<std::string> cliLigands = splitNonEmpty(args.option("ligands"), ',');
   for (auto& code : cliLigands) o.ligands.push_back(components.get(code));
@@ -334,15 +346,16 @@ LF_PART_FN(2) Esmfold2Export exportEsmfold2(const Args& args)
     const size_t modifyFrom = o.modifications.size();
     for (auto& spec : modifySpecs) {
       const ChainModification m = modifySpec(spec, sequence);
+      const int pos = ef2_detail::checkedModPosition(m.position);
       for (size_t k = modifyFrom; k < o.modifications.size(); ++k)
-        if (o.modifications[k].chain == m.chain && o.modifications[k].position == (int)m.position)
+        if (o.modifications[k].chain == m.chain && o.modifications[k].position == pos)
           throw std::runtime_error("--modify=" + spec + ": two modifications on residue " + jsNumber(m.position)
                                    + " of chain " + std::to_string(m.chain));
       const Component component = components.get(m.code);   // (first: an unknown code keeps ccd.h's own message)
       const std::string kind = (size_t)m.chain < o.chainKinds.size() ? o.chainKinds[m.chain] : "protein";
       if (const auto problem = modificationProblem({m.code, m.position}, chainSeqs[m.chain], modifyUserCodes, kind))
         throw std::runtime_error("--modify=" + spec + ": " + *problem);
-      o.modifications.push_back({m.chain, (int)m.position, component});
+      o.modifications.push_back({m.chain, pos, component});
     }
   }
   if (haveJob) {
