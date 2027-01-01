@@ -1644,6 +1644,14 @@ inline void materializeInternalCoords(AtomArray& a, PipelineRng& prng,
                                       const std::map<int, std::array<std::array<double, 3>, 3>>&
                                           rotations = {}) {
   const size_t n = a.n();
+  if (n > SIZE_MAX / 3)
+    throw std::runtime_error("materializeInternalCoords: atom count overflows coordinate buffer");
+  if (auto it = a.ann.ints.find("condition_CoordinateGroup_1_atom");
+      it != a.ann.ints.end() && it->second.size() < n)
+    throw std::runtime_error("materializeInternalCoords: condition_CoordinateGroup_1_atom shorter than atom count");
+  if (auto it = a.ann.floats.find("condition_InternalCoordinate_1_atom");
+      it != a.ann.floats.end() && it->second.size() < n * 3)
+    throw std::runtime_error("materializeInternalCoords: condition_InternalCoordinate_1_atom shorter than 3 * atom count");
   if (!a.ann.ints.count("condition_CoordinateGroup_1_atom")) {
     auto crdIt = a.ann.floats.find("condition_coordinate_1_atom");
     const vector<double>* crd =
@@ -1703,6 +1711,8 @@ inline void materializeInternalCoords(AtomArray& a, PipelineRng& prng,
   std::set<int> positive;
   for (size_t i = 0; i < n; ++i) if (groups[i] > 0) positive.insert(groups[i]);
   if (positive.empty()) return;
+  if (a.site.x.size() < n || a.site.y.size() < n || a.site.z.size() < n)
+    throw std::runtime_error("materializeInternalCoords: live coordinate columns shorter than atom count");
 
   for (const int gid : positive) {
     vector<int> members;
@@ -1756,12 +1766,14 @@ inline vector<int> defaultIndexGroups(const AtomArray& a) {
   const size_t n = a.n();
   if (n == 0) return {};
   const vector<int>& mol = a.ids.moleculeIid;
+  if (mol.size() < n)
+    throw std::runtime_error("defaultIndexGroups: moleculeIid shorter than atom count");
   auto idxIt = a.ann.ints.find("condition_index_1_residue");
   vector<int> isIndexed(n, 1);
   if (idxIt != a.ann.ints.end() && idxIt->second.size() == n) {
     for (size_t i = 0; i < n; ++i) isIndexed[i] = idxIt->second[i] ? 1 : 0;
   }
-  std::set<int> uniqueMols(mol.begin(), mol.end());
+  std::set<int> uniqueMols(mol.begin(), mol.begin() + (ptrdiff_t)n);
   std::map<int, int> dense;
   for (const int m : uniqueMols) { const int k = (int)dense.size(); dense[m] = k; }
   const int nMolecules = (int)uniqueMols.size();
@@ -1800,8 +1812,17 @@ inline vector<int> defaultIndexGroups(const AtomArray& a) {
  */
 inline void bondFlankingResidues(AtomArray& a, int prevRes, int nextRes,
                                  const vector<int>& bounds) {
-  const int sPrev = bounds[prevRes], ePrev = bounds[prevRes + 1];
-  const int sNext = bounds[nextRes], eNext = bounds[nextRes + 1];
+  if (bounds.size() < 2 || prevRes < 0 || nextRes < 0 ||
+      (size_t)prevRes + 1 >= bounds.size() || (size_t)nextRes + 1 >= bounds.size())
+    throw std::runtime_error("bondFlankingResidues: residue index out of bounds");
+  const int sPrev = bounds[(size_t)prevRes], ePrev = bounds[(size_t)prevRes + 1];
+  const int sNext = bounds[(size_t)nextRes], eNext = bounds[(size_t)nextRes + 1];
+  const size_t n = a.n();
+  if (sPrev < 0 || ePrev <= sPrev || (size_t)ePrev > n ||
+      sNext < 0 || eNext <= sNext || (size_t)eNext > n)
+    throw std::runtime_error("bondFlankingResidues: residue atom span out of bounds");
+  if (a.site.resName.size() < n || a.site.atomName.size() < n || a.site.chainType.size() < n)
+    throw std::runtime_error("bondFlankingResidues: site columns shorter than atom count");
   if (a.atomize.size() == a.n() && (a.atomize[sPrev] || a.atomize[sNext])) return;
   // `token_type` is not set until the batch is built, so both ends take the reference's
   // PROTEIN default and with it the C/N fallback where the residue names say nothing.
@@ -2339,13 +2360,34 @@ inline bool bondTypeIsAromatic(int bt) {
  */
 inline vector<int16_t> computeTokenPathLengths(const vector<int>& tok1, const vector<int>& tok2,
                                                const vector<int>& sources, int cutoff = 64) {
+  if (tok1.size() != tok2.size())
+    throw std::runtime_error("computeTokenPathLengths: tok1 and tok2 length mismatch");
+  if (cutoff < 0 || cutoff >= INT16_MAX)
+    throw std::runtime_error("computeTokenPathLengths: cutoff out of range [0, INT16_MAX - 1]");
   const size_t nSources = sources.size();
+  if (nSources > 0 && nSources > (SIZE_MAX / sizeof(int16_t)) / nSources)
+    throw std::runtime_error("computeTokenPathLengths: sources matrix size overflows");
+  if (nSources > (size_t)INT_MAX)
+    throw std::runtime_error("computeTokenPathLengths: too many sources");
+  if (tok1.size() > (size_t)(INT_MAX / 2))
+    throw std::runtime_error("computeTokenPathLengths: edge count overflows CSR adjacency");
+  int maxNode = 0;
+  for (const int v : tok1) {
+    if (v < 0) throw std::runtime_error("computeTokenPathLengths: negative token index in tok1");
+    maxNode = std::max(maxNode, v);
+  }
+  for (const int v : tok2) {
+    if (v < 0) throw std::runtime_error("computeTokenPathLengths: negative token index in tok2");
+    maxNode = std::max(maxNode, v);
+  }
+  for (const int v : sources) {
+    if (v < 0) throw std::runtime_error("computeTokenPathLengths: negative token index in sources");
+    maxNode = std::max(maxNode, v);
+  }
+  if (maxNode == INT_MAX)
+    throw std::runtime_error("computeTokenPathLengths: token index INT_MAX overflows node count");
   vector<int16_t> dist(nSources * nSources, 0);
   if (nSources == 0 || tok1.empty()) return dist;
-  int maxNode = 0;
-  for (const int v : tok1) maxNode = std::max(maxNode, v);
-  for (const int v : tok2) maxNode = std::max(maxNode, v);
-  for (const int v : sources) maxNode = std::max(maxNode, v);
   const size_t nNodes = (size_t)maxNode + 1;
 
   // Compact CSR adjacency: one flat array, zero per-node heap allocations.
