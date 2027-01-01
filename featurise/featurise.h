@@ -186,6 +186,8 @@ struct FeaturiseOptions {
 // SMILES atoms, and the same spelling can name different atoms in adjacent parts.
 inline void resolveBondAtoms(Expanded& request, int polymerChains, const FeaturiseOptions& o,
                              const std::map<int, std::map<std::string, std::string>>& renames) {
+  if (polymerChains < 0)
+    throw std::runtime_error("resolveBondAtoms: negative polymerChains");
   auto resolve = [&](BondEnd& e) {
     if (!e.hasAtom || e.atom.empty() || e.asym < 0 || e.residue < 1) return;
     const std::string folded = upper(e.atom);
@@ -207,14 +209,17 @@ inline void resolveBondAtoms(Expanded& request, int polymerChains, const Featuri
     }
     int from = 0, count = (int)component->atoms.size();
     if (component->residues.size() > 1) {
-      if (e.residue > (int)component->residues.size()) return;
+      if ((size_t)e.residue > component->residues.size()) return;
       const auto& part = component->residues[e.residue - 1];
       from = part.from;
       count = part.count;
     }
+    if (from < 0 || count < 0 || (size_t)from > component->atoms.size() ||
+        (size_t)count > component->atoms.size() - (size_t)from)
+      throw std::runtime_error("resolveBondAtoms: component residue atom range out of bounds");
     bool fallback = false;
     for (int k = 0; k < count; ++k) {
-      const auto& name = component->atoms[from + k].name;
+      const auto& name = component->atoms[(size_t)from + (size_t)k].name;
       if (name == e.atom) return;
       if (name == folded) fallback = true;
     }
@@ -288,12 +293,15 @@ struct Batch {
 };
 
 inline void writeAtomName(std::vector<int>& target, int flat, const std::string& name, int element, bool elementNames) {
+  if (flat < 0 || (size_t)flat >= target.size() / 4)
+    throw std::runtime_error("writeAtomName: flat atom index out of bounds");
   std::string text = name;
   if (elementNames) {
     const auto& s = elementSymbols();
     text = element >= 1 && element <= (int)s.size() ? s[element - 1] : "C";
   }
-  for (int c = 0; c < 4; ++c) target[flat * 4 + c] = c < (int)text.size() ? (unsigned char)text[c] - 32 : 0;
+  const size_t base = (size_t)flat * 4;
+  for (size_t c = 0; c < 4; ++c) target[base + c] = c < text.size() ? (unsigned char)text[c] - 32 : 0;
 }
 
 inline void atomGathers(Batch& b, const std::vector<int>& realAtoms, const std::vector<int>& pseudoBetaSlot,
@@ -312,6 +320,10 @@ inline void atomGathers(Batch& b, const std::vector<int>& realAtoms, const std::
   for (int q = 0; q < atomCount; ++q) {
     if (realAtoms[q] < 0 || realAtoms[q] >= totalSlots)
       throw std::runtime_error("atomGathers: realAtoms index out of bounds");
+  }
+  for (int t = 0; t < tokens; ++t) {
+    if (pseudoBetaSlot[t] < -1 || pseudoBetaSlot[t] >= dense)
+      throw std::runtime_error("atomGathers: pseudoBetaSlot index out of bounds");
   }
   int subsets = std::max(1, (atomCount + QUERIES - 1) / QUERIES);
   int keys = paddedKeys ? KEYS : std::min(KEYS, atomCount);   // (a centred window is 128 wide however few the atoms)
@@ -467,6 +479,10 @@ inline std::vector<std::set<int>> declaredLigandLeavingAtoms(int chainCount, con
 }
 // Ordinary JSON keeps AF3's O1 rule; authored glycans lose O1 only at a linked anomeric C1.
 inline std::vector<Component> glycanO1Leaving(int chainCount, const std::vector<Component>& ligands, const FeaturiseOptions& o) {
+  if (chainCount < 0)
+    throw std::runtime_error("glycanO1Leaving: negative chainCount");
+  if (ligands.size() > (size_t)(INT_MAX - chainCount))
+    throw std::runtime_error("glycanO1Leaving: chainCount + ligands.size() overflows int");
   std::vector<BondEnd> bonded;
   for (auto& bond : o.bonds)
     for (const BondEnd* e : {&bond.from, &bond.to})
@@ -479,6 +495,10 @@ inline std::vector<Component> glycanO1Leaving(int chainCount, const std::vector<
     if (parts.empty()) parts.push_back({l.code, 0, (int)l.atoms.size(), l.glycan});
     std::set<int> drop;
     for (size_t p = 0; p < parts.size(); ++p) {
+      if (parts[p].from < 0 || parts[p].count < 0 ||
+          (size_t)parts[p].from > l.atoms.size() ||
+          (size_t)parts[p].count > l.atoms.size() - (size_t)parts[p].from)
+        throw std::runtime_error("glycanO1Leaving: residue atom range out of bounds");
       if (!parts[p].glycan) continue;
       bool oxygenBonded = false, carbonBonded = false;
       for (const auto& e : bonded) if (e.asym == asym && (parts.size() == 1 || e.residue == (int)p + 1)) {
@@ -486,7 +506,10 @@ inline std::vector<Component> glycanO1Leaving(int chainCount, const std::vector<
         carbonBonded |= e.atom == "C1";
       }
       if (oxygenBonded || (o.annotated && !carbonBonded)) continue;
-      for (int at = parts[p].from; at < parts[p].from + parts[p].count; ++at) if (l.atoms[at].name == "O1") drop.insert(at);
+      for (size_t idx = 0; idx < (size_t)parts[p].count; ++idx) {
+        const size_t at = (size_t)parts[p].from + idx;
+        if (l.atoms[at].name == "O1") drop.insert((int)at);
+      }
     }
     out.push_back(withoutAtoms(l, drop));
   }
@@ -574,7 +597,7 @@ inline std::vector<char> componentStereoCentres(const CompGraph& graph, const st
     a.hasHydrogens = true; a.hydrogens = 0;
     g.atoms.push_back(a);
   }
-  std::vector<int> valence(g.atoms.size(), 0);
+  std::vector<int64_t> valence(g.atoms.size(), 0);
   for (auto& [x, y, order] : graph.bonds) {
     const auto fx = std::find(graph.names.begin(), graph.names.end(), x), fy = std::find(graph.names.begin(), graph.names.end(), y);
     if (fx == graph.names.end() || fy == graph.names.end()) continue;
@@ -598,7 +621,8 @@ inline std::vector<char> componentStereoCentres(const CompGraph& graph, const st
         const int64_t total = (int64_t)v + shift;
         if (total >= (int64_t)valence[i]) {
           const int64_t hs = total - (int64_t)valence[i];
-          g.atoms[i].hydrogens = hs > INT_MAX ? INT_MAX : (int)hs;
+          constexpr int MAX_IMPLICIT_HYDROGENS = 64;
+          g.atoms[i].hydrogens = hs > MAX_IMPLICIT_HYDROGENS ? MAX_IMPLICIT_HYDROGENS : (int)hs;
           break;
         }
       }
@@ -635,7 +659,7 @@ inline std::vector<char> componentStereoCentres(const CompGraph& graph, const st
     const int h = heavyOf[k];
     if (h < 0) continue;
     const std::vector<int>& n = neighbours[k];
-    const int total = (int)n.size() + (heavyOnly ? g.atoms[h].hydrogens : 0);
+    const int64_t total = (int64_t)n.size() + (heavyOnly ? (int64_t)g.atoms[h].hydrogens : 0);
     const std::string e = upper(graph.elements[k]);
     const bool special = e == "S" || e == "SE" || e == "P" || e == "AS";
     if (n.size() < 3 || total > 4 || (!special && total != 4)) continue;
