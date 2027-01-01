@@ -650,7 +650,12 @@ inline void nucleoTemplates(Entries& E, std::vector<std::string>& said, const Ba
       if (chainIdx < 0 || chainIdx > INT_MAX) continue;
       auto at = slot.coords.find({(int)chainIdx, b.residueIndex[(size_t)t]});
       if (at == slot.coords.end()) continue;
-      for (int d = 0; d < 3; ++d) coords[(size_t)t * 3 + d] = (float)at->second[d];
+      for (int d = 0; d < 3; ++d) {
+        const double v = at->second[d];
+        if (!std::isfinite(v) || std::fabs(v) > (double)std::numeric_limits<float>::max())
+          throw std::runtime_error("RNA template coordinate is non-finite or out of float range");
+        coords[(size_t)t * 3 + d] = (float)v;
+      }
       mask[(size_t)t] = 1.f;
       ++covered;
     }
