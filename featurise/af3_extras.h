@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -33,6 +34,13 @@
 namespace lf {
 
 namespace extras_detail {
+inline int chainIndexFromFloat(float raw, int nChains) noexcept {
+  if (!std::isfinite(raw)) return -1;
+  const double d = (double)raw;
+  if (d < 0.0 || d >= (double)nChains) return -1;
+  return (int)d;
+}
+
 #if LF_AF3_EXTRAS_X86_AVX2 && !defined(__CUDACC__)
 inline bool extrasHasAvx2() noexcept { return lf::detail::hasAvx2(); }
 
@@ -162,16 +170,16 @@ inline void addEsm2Inputs(Entries& e, const Batch& b, const FeaturiseOptions& o,
   // Group residues per chain in O(nRes) instead of scanning chainOfResidue per chain.
   std::vector<int> chainResOff((size_t)nChains + 1, 0);
   for (int r = 0; r < nRes; ++r) {
-    const int ch = (int)b.chainOfResidue[(size_t)r];
-    if (ch >= 0 && ch < nChains) ++chainResOff[(size_t)ch + 1];
+    const int ch = extras_detail::chainIndexFromFloat(b.chainOfResidue[(size_t)r], nChains);
+    if (ch >= 0) ++chainResOff[(size_t)ch + 1];
   }
   for (int ch = 0; ch < nChains; ++ch) chainResOff[(size_t)ch + 1] += chainResOff[(size_t)ch];
   std::vector<int> chainRes((size_t)chainResOff[(size_t)nChains]);
   {
     std::vector<int> cur(chainResOff.begin(), chainResOff.begin() + nChains);
     for (int r = 0; r < nRes; ++r) {
-      const int ch = (int)b.chainOfResidue[(size_t)r];
-      if (ch >= 0 && ch < nChains) chainRes[(size_t)cur[(size_t)ch]++] = r;
+      const int ch = extras_detail::chainIndexFromFloat(b.chainOfResidue[(size_t)r], nChains);
+      if (ch >= 0) chainRes[(size_t)cur[(size_t)ch]++] = r;
     }
   }
   // Bucket modifications per chain in forward order to preserve last-wins semantics in O(M).
@@ -290,8 +298,23 @@ struct StructuralLayout {
 };
 
 inline std::string atomNameAt(const Batch& b, int token, int slot) {
+  if (b.tokens < 0 || b.dense < 0)
+    throw std::runtime_error("atomNameAt: negative batch dimensions");
+  if (token < 0 || token >= b.tokens || slot < 0 || slot >= b.dense)
+    throw std::runtime_error("atomNameAt: token or slot out of range");
+  const size_t maxFlat = b.refAtomNameChars.size() / 4u;
+  const size_t t = (size_t)token, d = (size_t)b.dense, s = (size_t)slot;
+  if (t > maxFlat / d)
+    throw std::runtime_error("atomNameAt: atom name buffer too short");
+  const size_t base = t * d;
+  if (s >= maxFlat - base)
+    throw std::runtime_error("atomNameAt: atom name buffer too short");
+  const size_t off = (base + s) * 4u;
   std::string name;
-  for (int c = 0; c < 4; ++c) { int v = b.refAtomNameChars[(token * b.dense + slot) * 4 + c]; if (v > 0) name += (char)(v + 32); }
+  for (size_t c = 0; c < 4u; ++c) {
+    const int v = b.refAtomNameChars[off + c];
+    if (v > 0) name += (char)(v + 32);
+  }
   return name;
 }
 
@@ -432,7 +455,9 @@ inline StructuralLayout structuralLayout(const Batch& b) {
     Kind kind = K_OTHER;
     const int r = b.residueOfToken[(size_t)token];
     if (r >= 0) {
-      const int chain = r < (int)b.chainOfResidue.size() ? (int)b.chainOfResidue[(size_t)r] : -1;
+      const int chain = r < (int)b.chainOfResidue.size()
+                            ? extras_detail::chainIndexFromFloat(b.chainOfResidue[(size_t)r], (int)b.chainKinds.size())
+                            : -1;
       if (chain < 0 || chain >= (int)b.chainKinds.size())
         throw std::runtime_error("structural tokens: no chain kind for token " + std::to_string(token) + "'s residue " + std::to_string(r));
       const std::string& ks = b.chainKinds[(size_t)chain];
