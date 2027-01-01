@@ -2060,10 +2060,22 @@ inline Component parseCcdComponent(const std::string& text, bool annotated = fal
 
 // several bonded components as ONE ligand chain (a glycan), one residue each
 inline Component ligandChain(const std::vector<Component>& components) {
-  if (components.size() == 1) return components[0];
+  if (components.size() == 1) {
+    const auto& comp = components[0];
+    const size_t nAtoms = comp.atoms.size();
+    for (const auto& b : comp.bonds) {
+      if (b.from < 0 || (size_t)b.from >= nAtoms || b.to < 0 || (size_t)b.to >= nAtoms) {
+        throw std::out_of_range("ligandChain: bond atom index out of range");
+      }
+    }
+    return comp;
+  }
   Component out;
   size_t totalAtoms = 0, totalBonds = 0, totalCodeLen = 0;
   for (const auto& comp : components) {
+    if (comp.atoms.size() > (size_t)INT_MAX - totalAtoms) {
+      throw std::out_of_range("ligandChain: total atom count exceeds INT_MAX");
+    }
     totalAtoms += comp.atoms.size();
     totalBonds += comp.bonds.size();
     totalCodeLen += comp.code.size() + 1;
@@ -2073,10 +2085,16 @@ inline Component ligandChain(const std::vector<Component>& components) {
   out.bonds.reserve(totalBonds);
   out.code.reserve(totalCodeLen);
   for (const auto& comp : components) {
-    int from = (int)out.atoms.size();
-    out.residues.push_back({comp.code, from, (int)comp.atoms.size(), comp.glycan, comp.graph, comp.type, comp.oneLetter, comp.fromUser});
+    const int from = (int)out.atoms.size();
+    const size_t nAtoms = comp.atoms.size();
+    out.residues.push_back({comp.code, from, (int)nAtoms, comp.glycan, comp.graph, comp.type, comp.oneLetter, comp.fromUser});
     out.atoms.insert(out.atoms.end(), comp.atoms.begin(), comp.atoms.end());
-    for (const auto& b : comp.bonds) out.bonds.push_back({b.from + from, b.to + from, b.order, b.stereo});
+    for (const auto& b : comp.bonds) {
+      if (b.from < 0 || (size_t)b.from >= nAtoms || b.to < 0 || (size_t)b.to >= nAtoms) {
+        throw std::out_of_range("ligandChain: bond atom index out of range");
+      }
+      out.bonds.push_back({b.from + from, b.to + from, b.order, b.stereo});
+    }
     if (!out.code.empty()) out.code.push_back('-');
     out.code.append(comp.code);
     out.fromUser |= comp.fromUser;
