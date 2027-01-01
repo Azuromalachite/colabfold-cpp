@@ -713,6 +713,1032 @@ inline int evalDsspCands(uint8_t radIdx, std::vector<DsspCand>& nearC, const std
   return countFreeDotsScalar(radIdx, nearC.data(), (int)nearC.size());
 }
 
+#define LF_SCORES_HASCLASH_SIMD 1
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__CUDACC__)
+#define LF_SCORES_CLASH_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
+#else
+#define LF_SCORES_CLASH_NO_CONTRACT
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
+#define LF_SCORES_CLASH_INLINE __attribute__((always_inline)) inline
+#else
+#define LF_SCORES_CLASH_INLINE inline
+#endif
+
+LF_SCORES_CLASH_NO_CONTRACT
+inline float pdbRoundFallback(float v) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if (!std::isfinite(v) || std::fabs(v) >= 8388608.0f) return v;
+  char b[32];
+  std::snprintf(b, sizeof b, "%.3f", (double)v);
+  return std::strtof(b, nullptr);
+}
+
+LF_SCORES_CLASH_NO_CONTRACT
+inline float pdbRoundScalarFast(float v) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if (!std::isfinite(v) || std::fabs(v) >= 8388608.0f) return v;
+  const double dv = (double)v;
+  if (dv >= -1e6 && dv <= 1e6) {
+    const double scaled = std::fabs(dv) * 1000.0;
+    const double fl = std::floor(scaled);
+    const double frac = scaled - fl;
+    if (std::fabs(frac - 0.5) >= 1e-5) {
+      const double n = frac > 0.5 ? fl + 1.0 : fl;
+      const float r = (float)(n / 1000.0);
+      return std::signbit(dv) ? -r : r;
+    }
+  }
+  char b[32];
+  std::snprintf(b, sizeof b, "%.3f", dv);
+  return std::strtof(b, nullptr);
+}
+
+inline void pdbRoundArrayScalar(float* dst, int n) {
+  for (int i = 0; i < n; ++i) dst[i] = pdbRoundScalarFast(dst[i]);
+}
+
+LF_SCORES_CLASH_NO_CONTRACT
+inline double distSqNoContract(double ax, double ay, double az, float bx, float by, float bz) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const double ex = ax - (double)bx;
+  const double ey = ay - (double)by;
+  const double ez = az - (double)bz;
+  return (ex * ex + ey * ey) + ez * ez;
+}
+
+LF_SCORES_CLASH_NO_CONTRACT
+inline int gridFloorCoordsScalar(const float* px, const float* py, const float* pz, int n, double cellW,
+                                 int64_t* cx, int64_t* cy, int64_t* cz, uint8_t* inGrid,
+                                 std::vector<int>& outliers,
+                                 int64_t& minX, int64_t& maxX,
+                                 int64_t& minY, int64_t& maxY,
+                                 int64_t& minZ, int64_t& maxZ) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  int nGrid = 0;
+  for (int i = 0; i < n; ++i) {
+    if (!std::isfinite(px[i]) || !std::isfinite(py[i]) || !std::isfinite(pz[i])) continue;
+    if (!inGridRange(px[i], py[i], pz[i])) { outliers.push_back(i); continue; }
+    const int64_t x0 = (int64_t)std::floor((double)px[i] / cellW);
+    const int64_t y0 = (int64_t)std::floor((double)py[i] / cellW);
+    const int64_t z0 = (int64_t)std::floor((double)pz[i] / cellW);
+    cx[i] = x0; cy[i] = y0; cz[i] = z0; inGrid[i] = 1; ++nGrid;
+    if (x0 < minX) minX = x0;
+    if (x0 > maxX) maxX = x0;
+    if (y0 < minY) minY = y0;
+    if (y0 > maxY) maxY = y0;
+    if (z0 < minZ) minZ = z0;
+    if (z0 > maxZ) maxZ = z0;
+  }
+  return nGrid;
+}
+
+inline bool recordClashChainPair(uint64_t* close, int nc, const size_t* sizes,
+                                 bool inclusive, int rf3Samples, int a, int b) noexcept {
+  const uint64_t c = ++close[(size_t)a * (size_t)nc + (size_t)b];
+  if (rf3Samples > 0) return c > 100 || (double)c / (rf3Samples + 1e-6) > 0.5;
+  const double ratio = (double)c / (double)std::min(sizes[a], sizes[b]);
+  return inclusive ? (c >= 100 || ratio >= 0.5) : (c > 100 || ratio > 0.5);
+}
+
+LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashSlabScalar(const float* ox, const float* oy, const float* oz,
+                               const int* och, const int* osq,
+                               int bBeg, int bEnd,
+                               double ax, double ay, double az,
+                               int ach, int asq, double R2) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  for (int j = bBeg; j < bEnd; ++j) {
+    if (ach == och[j] && std::abs((int64_t)asq - (int64_t)osq[j]) <= 1) continue;
+    const double ex = ax - (double)ox[j];
+    const double ey = ay - (double)oy[j];
+    const double ez = az - (double)oz[j];
+    if ((ex * ex + ey * ey) + ez * ez <= R2) return true;
+  }
+  return false;
+}
+
+LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashChainPairsSlabScalar(const float* ox, const float* oy, const float* oz,
+                                         const int* och, int bBeg, int bEnd,
+                                         double ax, double ay, double az,
+                                         int ach, double R2,
+                                         uint64_t* close, int nc, const size_t* sizes,
+                                         bool inclusive, int rf3Samples) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  for (int j = bBeg; j < bEnd; ++j) {
+    const int bch = och[j];
+    if (bch <= ach) continue;
+    const double ex = ax - (double)ox[j];
+    const double ey = ay - (double)oy[j];
+    const double ez = az - (double)oz[j];
+    if ((ex * ex + ey * ey) + ez * ez < R2 &&
+        recordClashChainPair(close, nc, sizes, inclusive, rf3Samples, ach, bch))
+      return true;
+  }
+  return false;
+}
+
+LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashDenseScalar(int nx, int ny, int nz, const int* off,
+                                const float* ox, const float* oy, const float* oz,
+                                const int* och, const int* osq,
+                                double R2, size_t* chainClash, const size_t* chainTotal) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  for (int ix = 0; ix < nx; ++ix) {
+    const int x0 = ix > 0 ? ix - 1 : 0, x1 = ix + 1 < nx ? ix + 1 : nx - 1;
+    for (int iy = 0; iy < ny; ++iy) {
+      const int rowBase = (ix * ny + iy) * nz;
+      if (off[rowBase] == off[rowBase + nz]) continue;
+      const int y0 = iy > 0 ? iy - 1 : 0, y1 = iy + 1 < ny ? iy + 1 : ny - 1;
+      for (int iz = 0; iz < nz; ++iz) {
+        const int aBeg = off[rowBase + iz], aEnd = off[rowBase + iz + 1];
+        if (aBeg == aEnd) continue;
+        const int z0 = iz > 0 ? iz - 1 : 0, z1 = iz + 1 < nz ? iz + 1 : nz - 1;
+        int slices[9][2];
+        int nSlices = 0;
+        {
+          const int bBeg = off[rowBase + z0], bEnd = off[rowBase + z1 + 1];
+          if (bBeg < bEnd) { slices[nSlices][0] = bBeg; slices[nSlices][1] = bEnd; ++nSlices; }
+        }
+        for (int jx = x0; jx <= x1; ++jx) {
+          for (int jy = y0; jy <= y1; ++jy) {
+            if (jx == ix && jy == iy) continue;
+            const int bBase = (jx * ny + jy) * nz;
+            const int bBeg = off[bBase + z0], bEnd = off[bBase + z1 + 1];
+            if (bBeg < bEnd) { slices[nSlices][0] = bBeg; slices[nSlices][1] = bEnd; ++nSlices; }
+          }
+        }
+        for (int i = aBeg; i < aEnd; ++i) {
+          const double ax = (double)ox[i], ay = (double)oy[i], az = (double)oz[i];
+          const int ach = och[i], asq = osq[i];
+          bool cl = false;
+          for (int s = 0; s < nSlices; ++s) {
+            if (hasClashSlabScalar(ox, oy, oz, och, osq, slices[s][0], slices[s][1], ax, ay, az, ach, asq, R2)) {
+              cl = true;
+              break;
+            }
+          }
+          if (cl) {
+            const size_t cnt = ++chainClash[(size_t)ach];
+            if (cnt > 100 || (double)cnt / (double)chainTotal[(size_t)ach] > 0.5) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashChainPairsDenseScalar(int nx, int ny, int nz, const int* off,
+                                          const int* cellMinCh, const int* cellMaxCh,
+                                          const float* ox, const float* oy, const float* oz,
+                                          const int* och, double R2,
+                                          uint64_t* close, int nc, const size_t* sizes,
+                                          bool inclusive, int rf3Samples) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  for (int ix = 0; ix < nx; ++ix) {
+    const int x0 = ix > 0 ? ix - 1 : 0, x1 = ix + 1 < nx ? ix + 1 : nx - 1;
+    for (int iy = 0; iy < ny; ++iy) {
+      const int rowBase = (ix * ny + iy) * nz;
+      if (off[rowBase] == off[rowBase + nz]) continue;
+      const int y0 = iy > 0 ? iy - 1 : 0, y1 = iy + 1 < ny ? iy + 1 : ny - 1;
+      for (int iz = 0; iz < nz; ++iz) {
+        const int cell = rowBase + iz;
+        const int aBeg = off[cell], aEnd = off[cell + 1];
+        if (aBeg == aEnd) continue;
+        const int cMinCh = cellMinCh[cell];
+        if (cMinCh >= nc - 1) continue;
+        const int z0 = iz > 0 ? iz - 1 : 0, z1 = iz + 1 < nz ? iz + 1 : nz - 1;
+        int slices[9][3];
+        int nSlices = 0;
+        for (int jx = x0; jx <= x1; ++jx) {
+          for (int jy = y0; jy <= y1; ++jy) {
+            const int bBase = (jx * ny + jy) * nz;
+            const int bBeg = off[bBase + z0], bEnd = off[bBase + z1 + 1];
+            if (bBeg == bEnd) continue;
+            int slabMax = -1;
+            for (int kz = z0; kz <= z1; ++kz) {
+              const int cm = cellMaxCh[bBase + kz];
+              if (cm > slabMax) slabMax = cm;
+            }
+            if (slabMax <= cMinCh) continue;
+            slices[nSlices][0] = bBeg;
+            slices[nSlices][1] = bEnd;
+            slices[nSlices][2] = slabMax;
+            ++nSlices;
+          }
+        }
+        if (nSlices == 0) continue;
+        for (int i = aBeg; i < aEnd; ++i) {
+          const int ach = och[i];
+          if (ach >= nc - 1) continue;
+          const double ax = (double)ox[i], ay = (double)oy[i], az = (double)oz[i];
+          for (int s = 0; s < nSlices; ++s) {
+            if (slices[s][2] <= ach) continue;
+            if (hasClashChainPairsSlabScalar(ox, oy, oz, och, slices[s][0], slices[s][1],
+                                             ax, ay, az, ach, R2, close, nc, sizes, inclusive, rf3Samples))
+              return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+__attribute__((target("avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline void pdbRoundArrayAvx2(float* dst, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vAbs64 = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFLL));
+  const __m256d vMaxFast = _mm256_set1_pd(1e6);
+  const __m256d v1000 = _mm256_set1_pd(1000.0);
+  const __m256d vHalf = _mm256_set1_pd(0.5);
+  const __m256d vEps = _mm256_set1_pd(1e-5);
+  const __m256d vOne = _mm256_set1_pd(1.0);
+  const __m128i vSign32 = _mm_set1_epi32((int)0x80000000u);
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const __m128 vf = _mm_loadu_ps(dst + i);
+    const __m256d dv = _mm256_cvtps_pd(vf);
+    const __m256d absDv = _mm256_and_pd(dv, vAbs64);
+    const __m256d inRange = _mm256_cmp_pd(absDv, vMaxFast, _CMP_LE_OQ);
+    const __m256d scaled = _mm256_mul_pd(absDv, v1000);
+    const __m256d fl = _mm256_floor_pd(scaled);
+    const __m256d frac = _mm256_sub_pd(scaled, fl);
+    const __m256d diffHalf = _mm256_and_pd(_mm256_sub_pd(frac, vHalf), vAbs64);
+    const __m256d fastVec = _mm256_and_pd(inRange, _mm256_cmp_pd(diffHalf, vEps, _CMP_GE_OQ));
+    const uint32_t fast = (uint32_t)_mm256_movemask_pd(fastVec);
+    const __m256d gtHalf = _mm256_cmp_pd(frac, vHalf, _CMP_GT_OQ);
+    const __m256d vn = _mm256_add_pd(fl, _mm256_and_pd(gtHalf, vOne));
+    const __m128 vr = _mm256_cvtpd_ps(_mm256_div_pd(vn, v1000));
+    const __m128i res = _mm_or_si128(_mm_castps_si128(vr), _mm_and_si128(_mm_castps_si128(vf), vSign32));
+    if (fast == 0xFu) {
+      _mm_storeu_ps(dst + i, _mm_castsi128_ps(res));
+    } else {
+      alignas(16) float orig[4];
+      _mm_store_ps(orig, vf);
+      _mm_storeu_ps(dst + i, _mm_castsi128_ps(res));
+      uint32_t slow = (~fast) & 0xFu;
+      while (slow) {
+        const int lane = ctz32(slow);
+        slow &= slow - 1u;
+        dst[i + lane] = pdbRoundFallback(orig[lane]);
+      }
+    }
+  }
+  for (; i < n; ++i) dst[i] = pdbRoundScalarFast(dst[i]);
+}
+
+__attribute__((target("avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline int gridFloorCoordsAvx2(const float* px, const float* py, const float* pz, int n, double cellW,
+                               int64_t* cx, int64_t* cy, int64_t* cz, uint8_t* inGrid,
+                               std::vector<int>& outliers,
+                               int64_t& minX, int64_t& maxX,
+                               int64_t& minY, int64_t& maxY,
+                               int64_t& minZ, int64_t& maxZ) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vAbs64 = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFLL));
+  const __m256d vLim32 = _mm256_set1_pd(1e9);
+  const __m256d vCellW = _mm256_set1_pd(cellW);
+  __m128i vMinX = _mm_set1_epi32(std::numeric_limits<int>::max());
+  __m128i vMaxX = _mm_set1_epi32(std::numeric_limits<int>::min());
+  __m128i vMinY = vMinX, vMaxY = vMaxX, vMinZ = vMinX, vMaxZ = vMaxX;
+  bool anySimd = false;
+  int nGrid = 0;
+  int i = 0;
+  const uint32_t ones4 = 0x01010101u;
+  for (; i + 4 <= n; i += 4) {
+    const __m256d dx = _mm256_cvtps_pd(_mm_loadu_ps(px + i));
+    const __m256d dy = _mm256_cvtps_pd(_mm_loadu_ps(py + i));
+    const __m256d dz = _mm256_cvtps_pd(_mm_loadu_ps(pz + i));
+    const __m256d ok = _mm256_and_pd(
+        _mm256_and_pd(_mm256_cmp_pd(_mm256_and_pd(dx, vAbs64), vLim32, _CMP_LE_OQ),
+                      _mm256_cmp_pd(_mm256_and_pd(dy, vAbs64), vLim32, _CMP_LE_OQ)),
+        _mm256_cmp_pd(_mm256_and_pd(dz, vAbs64), vLim32, _CMP_LE_OQ));
+    if (_mm256_movemask_pd(ok) == 0xF) {
+      const __m128i ix = _mm256_cvttpd_epi32(_mm256_floor_pd(_mm256_div_pd(dx, vCellW)));
+      const __m128i iy = _mm256_cvttpd_epi32(_mm256_floor_pd(_mm256_div_pd(dy, vCellW)));
+      const __m128i iz = _mm256_cvttpd_epi32(_mm256_floor_pd(_mm256_div_pd(dz, vCellW)));
+      vMinX = _mm_min_epi32(vMinX, ix); vMaxX = _mm_max_epi32(vMaxX, ix);
+      vMinY = _mm_min_epi32(vMinY, iy); vMaxY = _mm_max_epi32(vMaxY, iy);
+      vMinZ = _mm_min_epi32(vMinZ, iz); vMaxZ = _mm_max_epi32(vMaxZ, iz);
+      _mm256_storeu_si256((__m256i*)(cx + i), _mm256_cvtepi32_epi64(ix));
+      _mm256_storeu_si256((__m256i*)(cy + i), _mm256_cvtepi32_epi64(iy));
+      _mm256_storeu_si256((__m256i*)(cz + i), _mm256_cvtepi32_epi64(iz));
+      std::memcpy(inGrid + i, &ones4, 4);
+      nGrid += 4;
+      anySimd = true;
+    } else {
+      for (int k = i; k < i + 4; ++k) {
+        if (!std::isfinite(px[k]) || !std::isfinite(py[k]) || !std::isfinite(pz[k])) continue;
+        if (!inGridRange(px[k], py[k], pz[k])) { outliers.push_back(k); continue; }
+        const int64_t x0 = (int64_t)std::floor((double)px[k] / cellW);
+        const int64_t y0 = (int64_t)std::floor((double)py[k] / cellW);
+        const int64_t z0 = (int64_t)std::floor((double)pz[k] / cellW);
+        cx[k] = x0; cy[k] = y0; cz[k] = z0; inGrid[k] = 1; ++nGrid;
+        if (x0 < minX) minX = x0;
+        if (x0 > maxX) maxX = x0;
+        if (y0 < minY) minY = y0;
+        if (y0 > maxY) maxY = y0;
+        if (z0 < minZ) minZ = z0;
+        if (z0 > maxZ) maxZ = z0;
+      }
+    }
+  }
+  if (anySimd) {
+    alignas(16) int tmp[4];
+    _mm_store_si128((__m128i*)tmp, vMinX); for (int k = 0; k < 4; ++k) if (tmp[k] < minX) minX = tmp[k];
+    _mm_store_si128((__m128i*)tmp, vMaxX); for (int k = 0; k < 4; ++k) if (tmp[k] > maxX) maxX = tmp[k];
+    _mm_store_si128((__m128i*)tmp, vMinY); for (int k = 0; k < 4; ++k) if (tmp[k] < minY) minY = tmp[k];
+    _mm_store_si128((__m128i*)tmp, vMaxY); for (int k = 0; k < 4; ++k) if (tmp[k] > maxY) maxY = tmp[k];
+    _mm_store_si128((__m128i*)tmp, vMinZ); for (int k = 0; k < 4; ++k) if (tmp[k] < minZ) minZ = tmp[k];
+    _mm_store_si128((__m128i*)tmp, vMaxZ); for (int k = 0; k < 4; ++k) if (tmp[k] > maxZ) maxZ = tmp[k];
+  }
+  for (; i < n; ++i) {
+    if (!std::isfinite(px[i]) || !std::isfinite(py[i]) || !std::isfinite(pz[i])) continue;
+    if (!inGridRange(px[i], py[i], pz[i])) { outliers.push_back(i); continue; }
+    const int64_t x0 = (int64_t)std::floor((double)px[i] / cellW);
+    const int64_t y0 = (int64_t)std::floor((double)py[i] / cellW);
+    const int64_t z0 = (int64_t)std::floor((double)pz[i] / cellW);
+    cx[i] = x0; cy[i] = y0; cz[i] = z0; inGrid[i] = 1; ++nGrid;
+    if (x0 < minX) minX = x0;
+    if (x0 > maxX) maxX = x0;
+    if (y0 < minY) minY = y0;
+    if (y0 > maxY) maxY = y0;
+    if (z0 < minZ) minZ = z0;
+    if (z0 > maxZ) maxZ = z0;
+  }
+  return nGrid;
+}
+
+__attribute__((target("avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+LF_SCORES_CLASH_INLINE bool hasClashSlabAvx2Impl(const float* ox, const float* oy, const float* oz,
+                                                 const int* och, const int* osq,
+                                                 int bBeg, int bEnd, int safeCap,
+                                                 double ax, double ay, double az,
+                                                 int ach, int asq, double R2, bool safeSeq32 = true) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if (!safeSeq32) return hasClashSlabScalar(ox, oy, oz, och, osq, bBeg, bEnd, ax, ay, az, ach, asq, R2);
+  const __m256d vax = _mm256_set1_pd(ax), vay = _mm256_set1_pd(ay), vaz = _mm256_set1_pd(az);
+  const __m256d vR2 = _mm256_set1_pd(R2);
+  const __m128i vach = _mm_set1_epi32(ach), vasq = _mm_set1_epi32(asq);
+  const __m128i vTwo = _mm_set1_epi32(2);
+  int j = bBeg;
+  for (; j + 4 <= bEnd; j += 4) {
+    const __m128i vch = _mm_loadu_si128((const __m128i*)(och + j));
+    const __m128i vsq = _mm_loadu_si128((const __m128i*)(osq + j));
+    const __m128i same = _mm_cmpeq_epi32(vach, vch);
+    const __m128i adj = _mm_cmpgt_epi32(vTwo, _mm_abs_epi32(_mm_sub_epi32(vasq, vsq)));
+    const uint32_t valid = (~(uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_and_si128(same, adj)))) & 0xFu;
+    if (valid == 0u) continue;
+    const __m256d ex = _mm256_sub_pd(vax, _mm256_cvtps_pd(_mm_loadu_ps(ox + j)));
+    const __m256d ey = _mm256_sub_pd(vay, _mm256_cvtps_pd(_mm_loadu_ps(oy + j)));
+    const __m256d ez = _mm256_sub_pd(vaz, _mm256_cvtps_pd(_mm_loadu_ps(oz + j)));
+    const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ex, ex), _mm256_mul_pd(ey, ey)), _mm256_mul_pd(ez, ez));
+    if (((uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d2, vR2, _CMP_LE_OQ)) & valid) != 0u) return true;
+  }
+  const int rem = bEnd - j;
+  if (rem > 0) {
+    if (j + 4 <= safeCap) {
+      const uint32_t tailMask = (1u << rem) - 1u;
+      const __m128i vch = _mm_loadu_si128((const __m128i*)(och + j));
+      const __m128i vsq = _mm_loadu_si128((const __m128i*)(osq + j));
+      const __m128i same = _mm_cmpeq_epi32(vach, vch);
+      const __m128i adj = _mm_cmpgt_epi32(vTwo, _mm_abs_epi32(_mm_sub_epi32(vasq, vsq)));
+      const uint32_t valid = (~(uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_and_si128(same, adj)))) & tailMask;
+      if (valid != 0u) {
+        const __m256d ex = _mm256_sub_pd(vax, _mm256_cvtps_pd(_mm_loadu_ps(ox + j)));
+        const __m256d ey = _mm256_sub_pd(vay, _mm256_cvtps_pd(_mm_loadu_ps(oy + j)));
+        const __m256d ez = _mm256_sub_pd(vaz, _mm256_cvtps_pd(_mm_loadu_ps(oz + j)));
+        const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ex, ex), _mm256_mul_pd(ey, ey)), _mm256_mul_pd(ez, ez));
+        if (((uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d2, vR2, _CMP_LE_OQ)) & valid) != 0u) return true;
+      }
+      return false;
+    }
+    return hasClashSlabScalar(ox, oy, oz, och, osq, j, bEnd, ax, ay, az, ach, asq, R2);
+  }
+  return false;
+}
+
+__attribute__((target("avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashSlabAvx2(const float* ox, const float* oy, const float* oz,
+                             const int* och, const int* osq,
+                             int bBeg, int bEnd, int safeCap,
+                             double ax, double ay, double az,
+                             int ach, int asq, double R2, bool safeSeq32 = true) noexcept {
+  return hasClashSlabAvx2Impl(ox, oy, oz, och, osq, bBeg, bEnd, safeCap, ax, ay, az, ach, asq, R2, safeSeq32);
+}
+
+__attribute__((target("avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+LF_SCORES_CLASH_INLINE bool hasClashChainPairsSlabAvx2Impl(const float* ox, const float* oy, const float* oz,
+                                                           const int* och, int bBeg, int bEnd, int safeCap,
+                                                           double ax, double ay, double az,
+                                                           int ach, double R2,
+                                                           uint64_t* close, int nc, const size_t* sizes,
+                                                           bool inclusive, int rf3Samples) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vax = _mm256_set1_pd(ax), vay = _mm256_set1_pd(ay), vaz = _mm256_set1_pd(az);
+  const __m256d vR2 = _mm256_set1_pd(R2);
+  const __m128i vach = _mm_set1_epi32(ach);
+  int j = bBeg;
+  for (; j + 4 <= bEnd; j += 4) {
+    const __m128i vch = _mm_loadu_si128((const __m128i*)(och + j));
+    const uint32_t valid = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(vch, vach)));
+    if (valid == 0u) continue;
+    const __m256d ex = _mm256_sub_pd(vax, _mm256_cvtps_pd(_mm_loadu_ps(ox + j)));
+    const __m256d ey = _mm256_sub_pd(vay, _mm256_cvtps_pd(_mm_loadu_ps(oy + j)));
+    const __m256d ez = _mm256_sub_pd(vaz, _mm256_cvtps_pd(_mm_loadu_ps(oz + j)));
+    const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ex, ex), _mm256_mul_pd(ey, ey)), _mm256_mul_pd(ez, ez));
+    uint32_t hit = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d2, vR2, _CMP_LT_OQ)) & valid;
+    while (hit) {
+      const int lane = ctz32(hit);
+      hit &= hit - 1u;
+      if (recordClashChainPair(close, nc, sizes, inclusive, rf3Samples, ach, och[j + lane])) return true;
+    }
+  }
+  const int rem = bEnd - j;
+  if (rem > 0) {
+    if (j + 4 <= safeCap) {
+      const uint32_t tailMask = (1u << rem) - 1u;
+      const __m128i vch = _mm_loadu_si128((const __m128i*)(och + j));
+      const uint32_t valid = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(vch, vach))) & tailMask;
+      if (valid != 0u) {
+        const __m256d ex = _mm256_sub_pd(vax, _mm256_cvtps_pd(_mm_loadu_ps(ox + j)));
+        const __m256d ey = _mm256_sub_pd(vay, _mm256_cvtps_pd(_mm_loadu_ps(oy + j)));
+        const __m256d ez = _mm256_sub_pd(vaz, _mm256_cvtps_pd(_mm_loadu_ps(oz + j)));
+        const __m256d d2 = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ex, ex), _mm256_mul_pd(ey, ey)), _mm256_mul_pd(ez, ez));
+        uint32_t hit = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(d2, vR2, _CMP_LT_OQ)) & valid;
+        while (hit) {
+          const int lane = ctz32(hit);
+          hit &= hit - 1u;
+          if (recordClashChainPair(close, nc, sizes, inclusive, rf3Samples, ach, och[j + lane])) return true;
+        }
+      }
+      return false;
+    }
+    return hasClashChainPairsSlabScalar(ox, oy, oz, och, j, bEnd, ax, ay, az, ach, R2,
+                                        close, nc, sizes, inclusive, rf3Samples);
+  }
+  return false;
+}
+
+__attribute__((target("avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashChainPairsSlabAvx2(const float* ox, const float* oy, const float* oz,
+                                       const int* och, int bBeg, int bEnd, int safeCap,
+                                       double ax, double ay, double az,
+                                       int ach, double R2,
+                                       uint64_t* close, int nc, const size_t* sizes,
+                                       bool inclusive, int rf3Samples) noexcept {
+  return hasClashChainPairsSlabAvx2Impl(ox, oy, oz, och, bBeg, bEnd, safeCap, ax, ay, az, ach, R2,
+                                        close, nc, sizes, inclusive, rf3Samples);
+}
+
+__attribute__((target("avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashDenseAvx2(int nx, int ny, int nz, const int* off,
+                              const float* ox, const float* oy, const float* oz,
+                              const int* och, const int* osq, int safeCap,
+                              double R2, bool safeSeq32,
+                              size_t* chainClash, const size_t* chainTotal) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if (!safeSeq32) return hasClashDenseScalar(nx, ny, nz, off, ox, oy, oz, och, osq, R2, chainClash, chainTotal);
+  for (int ix = 0; ix < nx; ++ix) {
+    const int x0 = ix > 0 ? ix - 1 : 0, x1 = ix + 1 < nx ? ix + 1 : nx - 1;
+    for (int iy = 0; iy < ny; ++iy) {
+      const int rowBase = (ix * ny + iy) * nz;
+      if (off[rowBase] == off[rowBase + nz]) continue;
+      const int y0 = iy > 0 ? iy - 1 : 0, y1 = iy + 1 < ny ? iy + 1 : ny - 1;
+      for (int iz = 0; iz < nz; ++iz) {
+        const int aBeg = off[rowBase + iz], aEnd = off[rowBase + iz + 1];
+        if (aBeg == aEnd) continue;
+        const int z0 = iz > 0 ? iz - 1 : 0, z1 = iz + 1 < nz ? iz + 1 : nz - 1;
+        int slices[9][2];
+        int nSlices = 0;
+        {
+          const int bBeg = off[rowBase + z0], bEnd = off[rowBase + z1 + 1];
+          if (bBeg < bEnd) { slices[nSlices][0] = bBeg; slices[nSlices][1] = bEnd; ++nSlices; }
+        }
+        for (int jx = x0; jx <= x1; ++jx) {
+          for (int jy = y0; jy <= y1; ++jy) {
+            if (jx == ix && jy == iy) continue;
+            const int bBase = (jx * ny + jy) * nz;
+            const int bBeg = off[bBase + z0], bEnd = off[bBase + z1 + 1];
+            if (bBeg < bEnd) { slices[nSlices][0] = bBeg; slices[nSlices][1] = bEnd; ++nSlices; }
+          }
+        }
+        for (int i = aBeg; i < aEnd; ++i) {
+          const double ax = (double)ox[i], ay = (double)oy[i], az = (double)oz[i];
+          const int ach = och[i], asq = osq[i];
+          bool cl = false;
+          for (int s = 0; s < nSlices; ++s) {
+            if (hasClashSlabAvx2Impl(ox, oy, oz, och, osq, slices[s][0], slices[s][1], safeCap,
+                                     ax, ay, az, ach, asq, R2, true)) {
+              cl = true;
+              break;
+            }
+          }
+          if (cl) {
+            const size_t cnt = ++chainClash[(size_t)ach];
+            if (cnt > 100 || (double)cnt / (double)chainTotal[(size_t)ach] > 0.5) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+__attribute__((target("avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashChainPairsDenseAvx2(int nx, int ny, int nz, const int* off,
+                                        const int* cellMinCh, const int* cellMaxCh,
+                                        const float* ox, const float* oy, const float* oz,
+                                        const int* och, int safeCap, double R2,
+                                        uint64_t* close, int nc, const size_t* sizes,
+                                        bool inclusive, int rf3Samples) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  for (int ix = 0; ix < nx; ++ix) {
+    const int x0 = ix > 0 ? ix - 1 : 0, x1 = ix + 1 < nx ? ix + 1 : nx - 1;
+    for (int iy = 0; iy < ny; ++iy) {
+      const int rowBase = (ix * ny + iy) * nz;
+      if (off[rowBase] == off[rowBase + nz]) continue;
+      const int y0 = iy > 0 ? iy - 1 : 0, y1 = iy + 1 < ny ? iy + 1 : ny - 1;
+      for (int iz = 0; iz < nz; ++iz) {
+        const int cell = rowBase + iz;
+        const int aBeg = off[cell], aEnd = off[cell + 1];
+        if (aBeg == aEnd) continue;
+        const int cMinCh = cellMinCh[cell];
+        if (cMinCh >= nc - 1) continue;
+        const int z0 = iz > 0 ? iz - 1 : 0, z1 = iz + 1 < nz ? iz + 1 : nz - 1;
+        int slices[9][3];
+        int nSlices = 0;
+        for (int jx = x0; jx <= x1; ++jx) {
+          for (int jy = y0; jy <= y1; ++jy) {
+            const int bBase = (jx * ny + jy) * nz;
+            const int bBeg = off[bBase + z0], bEnd = off[bBase + z1 + 1];
+            if (bBeg == bEnd) continue;
+            int slabMax = -1;
+            for (int kz = z0; kz <= z1; ++kz) {
+              const int cm = cellMaxCh[bBase + kz];
+              if (cm > slabMax) slabMax = cm;
+            }
+            if (slabMax <= cMinCh) continue;
+            slices[nSlices][0] = bBeg;
+            slices[nSlices][1] = bEnd;
+            slices[nSlices][2] = slabMax;
+            ++nSlices;
+          }
+        }
+        if (nSlices == 0) continue;
+        for (int i = aBeg; i < aEnd; ++i) {
+          const int ach = och[i];
+          if (ach >= nc - 1) continue;
+          const double ax = (double)ox[i], ay = (double)oy[i], az = (double)oz[i];
+          for (int s = 0; s < nSlices; ++s) {
+            if (slices[s][2] <= ach) continue;
+            if (hasClashChainPairsSlabAvx2Impl(ox, oy, oz, och, slices[s][0], slices[s][1], safeCap,
+                                               ax, ay, az, ach, R2, close, nc, sizes, inclusive, rf3Samples))
+              return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+#endif
+
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+__attribute__((target("avx512f,avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline void pdbRoundArrayAvx512(float* dst, int n) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512i vAbs64 = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+  const __m512d vMaxFast = _mm512_set1_pd(1e6);
+  const __m512d v1000 = _mm512_set1_pd(1000.0);
+  const __m512d vHalf = _mm512_set1_pd(0.5);
+  const __m512d vEps = _mm512_set1_pd(1e-5);
+  const __m512d vOne = _mm512_set1_pd(1.0);
+  const __m256i vSign32 = _mm256_set1_epi32((int)0x80000000u);
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m256 vf = _mm256_loadu_ps(dst + i);
+    const __m512d dv = _mm512_cvtps_pd(vf);
+    const __m512d absDv = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dv), vAbs64));
+    const __mmask8 inRange = _mm512_cmp_pd_mask(absDv, vMaxFast, _CMP_LE_OQ);
+    const __m512d scaled = _mm512_mul_pd(absDv, v1000);
+    const __m512d fl = _mm512_roundscale_pd(scaled, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    const __m512d frac = _mm512_sub_pd(scaled, fl);
+    const __m512d diffHalf = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(frac, vHalf)), vAbs64));
+    const __mmask8 fast = _mm512_mask_cmp_pd_mask(inRange, diffHalf, vEps, _CMP_GE_OQ);
+    const __mmask8 gtHalf = _mm512_cmp_pd_mask(frac, vHalf, _CMP_GT_OQ);
+    const __m512d vn = _mm512_mask_add_pd(fl, gtHalf, fl, vOne);
+    const __m256 vr = _mm512_cvtpd_ps(_mm512_div_pd(vn, v1000));
+    const __m256i res = _mm256_or_si256(_mm256_castps_si256(vr), _mm256_and_si256(_mm256_castps_si256(vf), vSign32));
+    if (fast == 0xFFu) {
+      _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(res));
+    } else {
+      alignas(32) float orig[8];
+      _mm256_store_ps(orig, vf);
+      _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(res));
+      uint32_t slow = (~(uint32_t)fast) & 0xFFu;
+      while (slow) {
+        const int lane = ctz32(slow);
+        slow &= slow - 1u;
+        dst[i + lane] = pdbRoundFallback(orig[lane]);
+      }
+    }
+  }
+  for (; i < n; ++i) dst[i] = pdbRoundScalarFast(dst[i]);
+}
+
+__attribute__((target("avx512f,avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline int gridFloorCoordsAvx512(const float* px, const float* py, const float* pz, int n, double cellW,
+                                 int64_t* cx, int64_t* cy, int64_t* cz, uint8_t* inGrid,
+                                 std::vector<int>& outliers,
+                                 int64_t& minX, int64_t& maxX,
+                                 int64_t& minY, int64_t& maxY,
+                                 int64_t& minZ, int64_t& maxZ) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512i vAbs64 = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+  const __m512d vLim32 = _mm512_set1_pd(1e9);
+  const __m512d vCellW = _mm512_set1_pd(cellW);
+  __m256i vMinX = _mm256_set1_epi32(std::numeric_limits<int>::max());
+  __m256i vMaxX = _mm256_set1_epi32(std::numeric_limits<int>::min());
+  __m256i vMinY = vMinX, vMaxY = vMaxX, vMinZ = vMinX, vMaxZ = vMaxX;
+  bool anySimd = false;
+  int nGrid = 0;
+  int i = 0;
+  const uint64_t ones8 = 0x0101010101010101ULL;
+  for (; i + 8 <= n; i += 8) {
+    const __m512d dx = _mm512_cvtps_pd(_mm256_loadu_ps(px + i));
+    const __m512d dy = _mm512_cvtps_pd(_mm256_loadu_ps(py + i));
+    const __m512d dz = _mm512_cvtps_pd(_mm256_loadu_ps(pz + i));
+    const __m512d adx = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dx), vAbs64));
+    const __m512d ady = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dy), vAbs64));
+    const __m512d adz = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(dz), vAbs64));
+    const __mmask8 ok = (uint8_t)(_mm512_cmp_pd_mask(adx, vLim32, _CMP_LE_OQ) &
+                                  _mm512_cmp_pd_mask(ady, vLim32, _CMP_LE_OQ) &
+                                  _mm512_cmp_pd_mask(adz, vLim32, _CMP_LE_OQ));
+    if (ok == 0xFFu) {
+      const __m256i ix = _mm512_cvttpd_epi32(_mm512_roundscale_pd(_mm512_div_pd(dx, vCellW), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+      const __m256i iy = _mm512_cvttpd_epi32(_mm512_roundscale_pd(_mm512_div_pd(dy, vCellW), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+      const __m256i iz = _mm512_cvttpd_epi32(_mm512_roundscale_pd(_mm512_div_pd(dz, vCellW), _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC));
+      vMinX = _mm256_min_epi32(vMinX, ix); vMaxX = _mm256_max_epi32(vMaxX, ix);
+      vMinY = _mm256_min_epi32(vMinY, iy); vMaxY = _mm256_max_epi32(vMaxY, iy);
+      vMinZ = _mm256_min_epi32(vMinZ, iz); vMaxZ = _mm256_max_epi32(vMaxZ, iz);
+      _mm512_storeu_si512((void*)(cx + i), _mm512_cvtepi32_epi64(ix));
+      _mm512_storeu_si512((void*)(cy + i), _mm512_cvtepi32_epi64(iy));
+      _mm512_storeu_si512((void*)(cz + i), _mm512_cvtepi32_epi64(iz));
+      std::memcpy(inGrid + i, &ones8, 8);
+      nGrid += 8;
+      anySimd = true;
+    } else {
+      for (int k = i; k < i + 8; ++k) {
+        if (!std::isfinite(px[k]) || !std::isfinite(py[k]) || !std::isfinite(pz[k])) continue;
+        if (!inGridRange(px[k], py[k], pz[k])) { outliers.push_back(k); continue; }
+        const int64_t x0 = (int64_t)std::floor((double)px[k] / cellW);
+        const int64_t y0 = (int64_t)std::floor((double)py[k] / cellW);
+        const int64_t z0 = (int64_t)std::floor((double)pz[k] / cellW);
+        cx[k] = x0; cy[k] = y0; cz[k] = z0; inGrid[k] = 1; ++nGrid;
+        if (x0 < minX) minX = x0;
+        if (x0 > maxX) maxX = x0;
+        if (y0 < minY) minY = y0;
+        if (y0 > maxY) maxY = y0;
+        if (z0 < minZ) minZ = z0;
+        if (z0 > maxZ) maxZ = z0;
+      }
+    }
+  }
+  if (anySimd) {
+    alignas(32) int tmp[8];
+    _mm256_store_si256((__m256i*)tmp, vMinX); for (int k = 0; k < 8; ++k) if (tmp[k] < minX) minX = tmp[k];
+    _mm256_store_si256((__m256i*)tmp, vMaxX); for (int k = 0; k < 8; ++k) if (tmp[k] > maxX) maxX = tmp[k];
+    _mm256_store_si256((__m256i*)tmp, vMinY); for (int k = 0; k < 8; ++k) if (tmp[k] < minY) minY = tmp[k];
+    _mm256_store_si256((__m256i*)tmp, vMaxY); for (int k = 0; k < 8; ++k) if (tmp[k] > maxY) maxY = tmp[k];
+    _mm256_store_si256((__m256i*)tmp, vMinZ); for (int k = 0; k < 8; ++k) if (tmp[k] < minZ) minZ = tmp[k];
+    _mm256_store_si256((__m256i*)tmp, vMaxZ); for (int k = 0; k < 8; ++k) if (tmp[k] > maxZ) maxZ = tmp[k];
+  }
+  for (; i < n; ++i) {
+    if (!std::isfinite(px[i]) || !std::isfinite(py[i]) || !std::isfinite(pz[i])) continue;
+    if (!inGridRange(px[i], py[i], pz[i])) { outliers.push_back(i); continue; }
+    const int64_t x0 = (int64_t)std::floor((double)px[i] / cellW);
+    const int64_t y0 = (int64_t)std::floor((double)py[i] / cellW);
+    const int64_t z0 = (int64_t)std::floor((double)pz[i] / cellW);
+    cx[i] = x0; cy[i] = y0; cz[i] = z0; inGrid[i] = 1; ++nGrid;
+    if (x0 < minX) minX = x0;
+    if (x0 > maxX) maxX = x0;
+    if (y0 < minY) minY = y0;
+    if (y0 > maxY) maxY = y0;
+    if (z0 < minZ) minZ = z0;
+    if (z0 > maxZ) maxZ = z0;
+  }
+  return nGrid;
+}
+
+__attribute__((target("avx512f,avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+LF_SCORES_CLASH_INLINE bool hasClashSlabAvx512Impl(const float* ox, const float* oy, const float* oz,
+                                                   const int* och, const int* osq,
+                                                   int bBeg, int bEnd, int safeCap,
+                                                   double ax, double ay, double az,
+                                                   int ach, int asq, double R2, bool safeSeq32 = true) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if (!safeSeq32) return hasClashSlabScalar(ox, oy, oz, och, osq, bBeg, bEnd, ax, ay, az, ach, asq, R2);
+  const __m512d vax = _mm512_set1_pd(ax), vay = _mm512_set1_pd(ay), vaz = _mm512_set1_pd(az);
+  const __m512d vR2 = _mm512_set1_pd(R2);
+  const __m256i vach = _mm256_set1_epi32(ach), vasq = _mm256_set1_epi32(asq);
+  const __m256i vTwo = _mm256_set1_epi32(2);
+  int j = bBeg;
+  for (; j + 8 <= bEnd; j += 8) {
+    const __m256i vch = _mm256_loadu_si256((const __m256i*)(och + j));
+    const __m256i vsq = _mm256_loadu_si256((const __m256i*)(osq + j));
+    const __m256i same = _mm256_cmpeq_epi32(vach, vch);
+    const __m256i adj = _mm256_cmpgt_epi32(vTwo, _mm256_abs_epi32(_mm256_sub_epi32(vasq, vsq)));
+    const uint32_t valid = (~(uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_and_si256(same, adj)))) & 0xFFu;
+    if (valid == 0u) continue;
+    const __m512d ex = _mm512_sub_pd(vax, _mm512_cvtps_pd(_mm256_loadu_ps(ox + j)));
+    const __m512d ey = _mm512_sub_pd(vay, _mm512_cvtps_pd(_mm256_loadu_ps(oy + j)));
+    const __m512d ez = _mm512_sub_pd(vaz, _mm512_cvtps_pd(_mm256_loadu_ps(oz + j)));
+    const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(ex, ex), _mm512_mul_pd(ey, ey)), _mm512_mul_pd(ez, ez));
+    if (_mm512_mask_cmp_pd_mask((__mmask8)valid, d2, vR2, _CMP_LE_OQ) != 0) return true;
+  }
+  const int rem = bEnd - j;
+  if (rem > 0) {
+    const uint32_t tailMask = (1u << rem) - 1u;
+    if (j + 8 <= safeCap) {
+      const __m256i vch = _mm256_loadu_si256((const __m256i*)(och + j));
+      const __m256i vsq = _mm256_loadu_si256((const __m256i*)(osq + j));
+      const __m256i same = _mm256_cmpeq_epi32(vach, vch);
+      const __m256i adj = _mm256_cmpgt_epi32(vTwo, _mm256_abs_epi32(_mm256_sub_epi32(vasq, vsq)));
+      const uint32_t valid = (~(uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_and_si256(same, adj)))) & tailMask;
+      if (valid != 0u) {
+        const __m512d ex = _mm512_sub_pd(vax, _mm512_cvtps_pd(_mm256_loadu_ps(ox + j)));
+        const __m512d ey = _mm512_sub_pd(vay, _mm512_cvtps_pd(_mm256_loadu_ps(oy + j)));
+        const __m512d ez = _mm512_sub_pd(vaz, _mm512_cvtps_pd(_mm256_loadu_ps(oz + j)));
+        const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(ex, ex), _mm512_mul_pd(ey, ey)), _mm512_mul_pd(ez, ez));
+        if (_mm512_mask_cmp_pd_mask((__mmask8)valid, d2, vR2, _CMP_LE_OQ) != 0) return true;
+      }
+      return false;
+    }
+    const __mmask16 km16 = (uint16_t)tailMask;
+    const __m256i vch = _mm512_castsi512_si256(_mm512_maskz_loadu_epi32(km16, och + j));
+    const __m256i vsq = _mm512_castsi512_si256(_mm512_maskz_loadu_epi32(km16, osq + j));
+    const __m256i same = _mm256_cmpeq_epi32(vach, vch);
+    const __m256i adj = _mm256_cmpgt_epi32(vTwo, _mm256_abs_epi32(_mm256_sub_epi32(vasq, vsq)));
+    const uint32_t valid = (~(uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_and_si256(same, adj)))) & tailMask;
+    if (valid != 0u) {
+      const __m512d ex = _mm512_sub_pd(vax, _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_maskz_loadu_ps(km16, ox + j))));
+      const __m512d ey = _mm512_sub_pd(vay, _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_maskz_loadu_ps(km16, oy + j))));
+      const __m512d ez = _mm512_sub_pd(vaz, _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_maskz_loadu_ps(km16, oz + j))));
+      const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(ex, ex), _mm512_mul_pd(ey, ey)), _mm512_mul_pd(ez, ez));
+      if (_mm512_mask_cmp_pd_mask((__mmask8)valid, d2, vR2, _CMP_LE_OQ) != 0) return true;
+    }
+  }
+  return false;
+}
+
+__attribute__((target("avx512f,avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashSlabAvx512(const float* ox, const float* oy, const float* oz,
+                               const int* och, const int* osq,
+                               int bBeg, int bEnd, int safeCap,
+                               double ax, double ay, double az,
+                               int ach, int asq, double R2, bool safeSeq32 = true) noexcept {
+  return hasClashSlabAvx512Impl(ox, oy, oz, och, osq, bBeg, bEnd, safeCap, ax, ay, az, ach, asq, R2, safeSeq32);
+}
+
+__attribute__((target("avx512f,avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+LF_SCORES_CLASH_INLINE bool hasClashChainPairsSlabAvx512Impl(const float* ox, const float* oy, const float* oz,
+                                                             const int* och, int bBeg, int bEnd, int safeCap,
+                                                             double ax, double ay, double az,
+                                                             int ach, double R2,
+                                                             uint64_t* close, int nc, const size_t* sizes,
+                                                             bool inclusive, int rf3Samples) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512d vax = _mm512_set1_pd(ax), vay = _mm512_set1_pd(ay), vaz = _mm512_set1_pd(az);
+  const __m512d vR2 = _mm512_set1_pd(R2);
+  const __m256i vach = _mm256_set1_epi32(ach);
+  int j = bBeg;
+  for (; j + 8 <= bEnd; j += 8) {
+    const __m256i vch = _mm256_loadu_si256((const __m256i*)(och + j));
+    const uint32_t valid = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vch, vach)));
+    if (valid == 0u) continue;
+    const __m512d ex = _mm512_sub_pd(vax, _mm512_cvtps_pd(_mm256_loadu_ps(ox + j)));
+    const __m512d ey = _mm512_sub_pd(vay, _mm512_cvtps_pd(_mm256_loadu_ps(oy + j)));
+    const __m512d ez = _mm512_sub_pd(vaz, _mm512_cvtps_pd(_mm256_loadu_ps(oz + j)));
+    const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(ex, ex), _mm512_mul_pd(ey, ey)), _mm512_mul_pd(ez, ez));
+    uint32_t hit = (uint32_t)_mm512_mask_cmp_pd_mask((__mmask8)valid, d2, vR2, _CMP_LT_OQ);
+    while (hit) {
+      const int lane = ctz32(hit);
+      hit &= hit - 1u;
+      if (recordClashChainPair(close, nc, sizes, inclusive, rf3Samples, ach, och[j + lane])) return true;
+    }
+  }
+  const int rem = bEnd - j;
+  if (rem > 0) {
+    const uint32_t tailMask = (1u << rem) - 1u;
+    if (j + 8 <= safeCap) {
+      const __m256i vch = _mm256_loadu_si256((const __m256i*)(och + j));
+      const uint32_t valid = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vch, vach))) & tailMask;
+      if (valid != 0u) {
+        const __m512d ex = _mm512_sub_pd(vax, _mm512_cvtps_pd(_mm256_loadu_ps(ox + j)));
+        const __m512d ey = _mm512_sub_pd(vay, _mm512_cvtps_pd(_mm256_loadu_ps(oy + j)));
+        const __m512d ez = _mm512_sub_pd(vaz, _mm512_cvtps_pd(_mm256_loadu_ps(oz + j)));
+        const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(ex, ex), _mm512_mul_pd(ey, ey)), _mm512_mul_pd(ez, ez));
+        uint32_t hit = (uint32_t)_mm512_mask_cmp_pd_mask((__mmask8)valid, d2, vR2, _CMP_LT_OQ);
+        while (hit) {
+          const int lane = ctz32(hit);
+          hit &= hit - 1u;
+          if (recordClashChainPair(close, nc, sizes, inclusive, rf3Samples, ach, och[j + lane])) return true;
+        }
+      }
+      return false;
+    }
+    const __mmask16 km16 = (uint16_t)tailMask;
+    const __m256i vch = _mm512_castsi512_si256(_mm512_maskz_loadu_epi32(km16, och + j));
+    const uint32_t valid = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vch, vach))) & tailMask;
+    if (valid != 0u) {
+      const __m512d ex = _mm512_sub_pd(vax, _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_maskz_loadu_ps(km16, ox + j))));
+      const __m512d ey = _mm512_sub_pd(vay, _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_maskz_loadu_ps(km16, oy + j))));
+      const __m512d ez = _mm512_sub_pd(vaz, _mm512_cvtps_pd(_mm512_castps512_ps256(_mm512_maskz_loadu_ps(km16, oz + j))));
+      const __m512d d2 = _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(ex, ex), _mm512_mul_pd(ey, ey)), _mm512_mul_pd(ez, ez));
+      uint32_t hit = (uint32_t)_mm512_mask_cmp_pd_mask((__mmask8)valid, d2, vR2, _CMP_LT_OQ);
+      while (hit) {
+        const int lane = ctz32(hit);
+        hit &= hit - 1u;
+        if (recordClashChainPair(close, nc, sizes, inclusive, rf3Samples, ach, och[j + lane])) return true;
+      }
+    }
+  }
+  return false;
+}
+
+__attribute__((target("avx512f,avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashChainPairsSlabAvx512(const float* ox, const float* oy, const float* oz,
+                                         const int* och, int bBeg, int bEnd, int safeCap,
+                                         double ax, double ay, double az,
+                                         int ach, double R2,
+                                         uint64_t* close, int nc, const size_t* sizes,
+                                         bool inclusive, int rf3Samples) noexcept {
+  return hasClashChainPairsSlabAvx512Impl(ox, oy, oz, och, bBeg, bEnd, safeCap, ax, ay, az, ach, R2,
+                                          close, nc, sizes, inclusive, rf3Samples);
+}
+
+__attribute__((target("avx512f,avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashDenseAvx512(int nx, int ny, int nz, const int* off,
+                                const float* ox, const float* oy, const float* oz,
+                                const int* och, const int* osq, int safeCap,
+                                double R2, bool safeSeq32,
+                                size_t* chainClash, const size_t* chainTotal) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  if (!safeSeq32) return hasClashDenseScalar(nx, ny, nz, off, ox, oy, oz, och, osq, R2, chainClash, chainTotal);
+  for (int ix = 0; ix < nx; ++ix) {
+    const int x0 = ix > 0 ? ix - 1 : 0, x1 = ix + 1 < nx ? ix + 1 : nx - 1;
+    for (int iy = 0; iy < ny; ++iy) {
+      const int rowBase = (ix * ny + iy) * nz;
+      if (off[rowBase] == off[rowBase + nz]) continue;
+      const int y0 = iy > 0 ? iy - 1 : 0, y1 = iy + 1 < ny ? iy + 1 : ny - 1;
+      for (int iz = 0; iz < nz; ++iz) {
+        const int aBeg = off[rowBase + iz], aEnd = off[rowBase + iz + 1];
+        if (aBeg == aEnd) continue;
+        const int z0 = iz > 0 ? iz - 1 : 0, z1 = iz + 1 < nz ? iz + 1 : nz - 1;
+        int slices[9][2];
+        int nSlices = 0;
+        {
+          const int bBeg = off[rowBase + z0], bEnd = off[rowBase + z1 + 1];
+          if (bBeg < bEnd) { slices[nSlices][0] = bBeg; slices[nSlices][1] = bEnd; ++nSlices; }
+        }
+        for (int jx = x0; jx <= x1; ++jx) {
+          for (int jy = y0; jy <= y1; ++jy) {
+            if (jx == ix && jy == iy) continue;
+            const int bBase = (jx * ny + jy) * nz;
+            const int bBeg = off[bBase + z0], bEnd = off[bBase + z1 + 1];
+            if (bBeg < bEnd) { slices[nSlices][0] = bBeg; slices[nSlices][1] = bEnd; ++nSlices; }
+          }
+        }
+        for (int i = aBeg; i < aEnd; ++i) {
+          const double ax = (double)ox[i], ay = (double)oy[i], az = (double)oz[i];
+          const int ach = och[i], asq = osq[i];
+          bool cl = false;
+          for (int s = 0; s < nSlices; ++s) {
+            if (hasClashSlabAvx512Impl(ox, oy, oz, och, osq, slices[s][0], slices[s][1], safeCap,
+                                       ax, ay, az, ach, asq, R2, true)) {
+              cl = true;
+              break;
+            }
+          }
+          if (cl) {
+            const size_t cnt = ++chainClash[(size_t)ach];
+            if (cnt > 100 || (double)cnt / (double)chainTotal[(size_t)ach] > 0.5) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+__attribute__((target("avx512f,avx2"))) LF_SCORES_CLASH_NO_CONTRACT
+inline bool hasClashChainPairsDenseAvx512(int nx, int ny, int nz, const int* off,
+                                          const int* cellMinCh, const int* cellMaxCh,
+                                          const float* ox, const float* oy, const float* oz,
+                                          const int* och, int safeCap, double R2,
+                                          uint64_t* close, int nc, const size_t* sizes,
+                                          bool inclusive, int rf3Samples) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  for (int ix = 0; ix < nx; ++ix) {
+    const int x0 = ix > 0 ? ix - 1 : 0, x1 = ix + 1 < nx ? ix + 1 : nx - 1;
+    for (int iy = 0; iy < ny; ++iy) {
+      const int rowBase = (ix * ny + iy) * nz;
+      if (off[rowBase] == off[rowBase + nz]) continue;
+      const int y0 = iy > 0 ? iy - 1 : 0, y1 = iy + 1 < ny ? iy + 1 : ny - 1;
+      for (int iz = 0; iz < nz; ++iz) {
+        const int cell = rowBase + iz;
+        const int aBeg = off[cell], aEnd = off[cell + 1];
+        if (aBeg == aEnd) continue;
+        const int cMinCh = cellMinCh[cell];
+        if (cMinCh >= nc - 1) continue;
+        const int z0 = iz > 0 ? iz - 1 : 0, z1 = iz + 1 < nz ? iz + 1 : nz - 1;
+        int slices[9][3];
+        int nSlices = 0;
+        for (int jx = x0; jx <= x1; ++jx) {
+          for (int jy = y0; jy <= y1; ++jy) {
+            const int bBase = (jx * ny + jy) * nz;
+            const int bBeg = off[bBase + z0], bEnd = off[bBase + z1 + 1];
+            if (bBeg == bEnd) continue;
+            int slabMax = -1;
+            for (int kz = z0; kz <= z1; ++kz) {
+              const int cm = cellMaxCh[bBase + kz];
+              if (cm > slabMax) slabMax = cm;
+            }
+            if (slabMax <= cMinCh) continue;
+            slices[nSlices][0] = bBeg;
+            slices[nSlices][1] = bEnd;
+            slices[nSlices][2] = slabMax;
+            ++nSlices;
+          }
+        }
+        if (nSlices == 0) continue;
+        for (int i = aBeg; i < aEnd; ++i) {
+          const int ach = och[i];
+          if (ach >= nc - 1) continue;
+          const double ax = (double)ox[i], ay = (double)oy[i], az = (double)oz[i];
+          for (int s = 0; s < nSlices; ++s) {
+            if (slices[s][2] <= ach) continue;
+            if (hasClashChainPairsSlabAvx512Impl(ox, oy, oz, och, slices[s][0], slices[s][1], safeCap,
+                                                 ax, ay, az, ach, R2, close, nc, sizes, inclusive, rf3Samples))
+              return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+#endif
+
+#undef LF_SCORES_CLASH_NO_CONTRACT
+#undef LF_SCORES_CLASH_INLINE
+
 }  // namespace scores_detail
 
 // coordinates as the PDB carries them (three decimals), which is what AF3 scores
@@ -741,10 +1767,16 @@ inline float pdbRound(float v) {
 }
 
 inline bool hasClash(const std::vector<ScoreAtom>& atoms, const std::vector<ScoreChain>& chains, const float* x) {
-  struct P { float x, y, z; int chain, seq; };
-  std::vector<P> pts;
-  pts.reserve(atoms.size());
+  std::vector<float> px, py, pz;
+  std::vector<int> pch, psq;
+  px.reserve(atoms.size());
+  py.reserve(atoms.size());
+  pz.reserve(atoms.size());
+  pch.reserve(atoms.size());
+  psq.reserve(atoms.size());
   std::vector<size_t> chainTotal(chains.size(), 0);
+  int minSeq = std::numeric_limits<int>::max();
+  int maxSeq = std::numeric_limits<int>::min();
   for (size_t c = 0; c < chains.size(); ++c) {
     if (!chains[c].polymer) continue;
     size_t cnt = 0;
@@ -752,14 +1784,51 @@ inline bool hasClash(const std::vector<ScoreAtom>& atoms, const std::vector<Scor
       for (size_t i : r.atoms) {
         const ScoreAtom& a = atoms[i];
         const size_t sl = a.slot * 3;
-        pts.push_back({ pdbRound(x[sl]), pdbRound(x[sl + 1]), pdbRound(x[sl + 2]), (int)c, a.seq });
+        px.push_back(x[sl]);
+        py.push_back(x[sl + 1]);
+        pz.push_back(x[sl + 2]);
+        pch.push_back((int)c);
+        psq.push_back(a.seq);
+        if (a.seq < minSeq) minSeq = a.seq;
+        if (a.seq > maxSeq) maxSeq = a.seq;
         ++cnt;
       }
     }
     chainTotal[c] = cnt;
   }
-  const int n = (int)pts.size();
+  const int n = (int)px.size();
   if (n == 0) return false;
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+  const bool useAvx512 = scores_detail::scoresHasAvx512F() && scores_detail::scoresHasAvx2();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = !useAvx512 && scores_detail::scoresHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  (void)useAvx512;
+  (void)useAvx2;
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+  if (useAvx512) {
+    scores_detail::pdbRoundArrayAvx512(px.data(), n);
+    scores_detail::pdbRoundArrayAvx512(py.data(), n);
+    scores_detail::pdbRoundArrayAvx512(pz.data(), n);
+  } else
+#endif
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+  if (useAvx2) {
+    scores_detail::pdbRoundArrayAvx2(px.data(), n);
+    scores_detail::pdbRoundArrayAvx2(py.data(), n);
+    scores_detail::pdbRoundArrayAvx2(pz.data(), n);
+  } else
+#endif
+  {
+    scores_detail::pdbRoundArrayScalar(px.data(), n);
+    scores_detail::pdbRoundArrayScalar(py.data(), n);
+    scores_detail::pdbRoundArrayScalar(pz.data(), n);
+  }
   const float R = 1.1f;
   const double R2 = (double)R * R;
   const double cellW = 2.2;
@@ -769,16 +1838,24 @@ inline bool hasClash(const std::vector<ScoreAtom>& atoms, const std::vector<Scor
   int64_t minX = std::numeric_limits<int64_t>::max(), maxX = std::numeric_limits<int64_t>::min();
   int64_t minY = minX, maxY = maxX, minZ = minX, maxZ = maxX;
   int nGrid = 0;
-  for (int i = 0; i < n; ++i) {
-    if (!std::isfinite(pts[i].x) || !std::isfinite(pts[i].y) || !std::isfinite(pts[i].z)) continue;
-    if (!scores_detail::inGridRange(pts[i].x, pts[i].y, pts[i].z)) { outliers.push_back(i); continue; }
-    const int64_t x0 = (int64_t)std::floor((double)pts[i].x / cellW);
-    const int64_t y0 = (int64_t)std::floor((double)pts[i].y / cellW);
-    const int64_t z0 = (int64_t)std::floor((double)pts[i].z / cellW);
-    cx[i] = x0; cy[i] = y0; cz[i] = z0; inGrid[i] = 1; ++nGrid;
-    minX = std::min(minX, x0); maxX = std::max(maxX, x0);
-    minY = std::min(minY, y0); maxY = std::max(maxY, y0);
-    minZ = std::min(minZ, z0); maxZ = std::max(maxZ, z0);
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+  if (useAvx512) {
+    nGrid = scores_detail::gridFloorCoordsAvx512(px.data(), py.data(), pz.data(), n, cellW,
+                                                 cx.data(), cy.data(), cz.data(), inGrid.data(), outliers,
+                                                 minX, maxX, minY, maxY, minZ, maxZ);
+  } else
+#endif
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+  if (useAvx2) {
+    nGrid = scores_detail::gridFloorCoordsAvx2(px.data(), py.data(), pz.data(), n, cellW,
+                                               cx.data(), cy.data(), cz.data(), inGrid.data(), outliers,
+                                               minX, maxX, minY, maxY, minZ, maxZ);
+  } else
+#endif
+  {
+    nGrid = scores_detail::gridFloorCoordsScalar(px.data(), py.data(), pz.data(), n, cellW,
+                                                 cx.data(), cy.data(), cz.data(), inGrid.data(), outliers,
+                                                 minX, maxX, minY, maxY, minZ, maxZ);
   }
   std::vector<size_t> chainClash(chains.size(), 0);      // chain -> (atoms, clashing)
   auto recordClash = [&](int c) -> bool {
@@ -798,44 +1875,40 @@ inline bool hasClash(const std::vector<ScoreAtom>& atoms, const std::vector<Scor
         ++off[c + 1];
       }
       for (int c = 0; c < nCells; ++c) off[c + 1] += off[c];
-      std::vector<float> ox(nGrid), oy(nGrid), oz(nGrid);
-      std::vector<int> och(nGrid), osq(nGrid);
+      const int safeCap = nGrid + 8;
+      std::vector<float> ox(safeCap, 0.f), oy(safeCap, 0.f), oz(safeCap, 0.f);
+      std::vector<int> och(safeCap, 0), osq(safeCap, 0);
       std::vector<int> cur(off.begin(), off.end() - 1);
       for (int i = 0; i < n; ++i) {
         if (!inGrid[i]) continue;
         const int p = cur[cellOf[i]]++;
-        ox[p] = pts[i].x; oy[p] = pts[i].y; oz[p] = pts[i].z;
-        och[p] = pts[i].chain; osq[p] = pts[i].seq;
+        ox[p] = px[i]; oy[p] = py[i]; oz[p] = pz[i];
+        och[p] = pch[i]; osq[p] = psq[i];
       }
-      for (int ix = 0; ix < nx; ++ix) {
-        const int x0 = ix > 0 ? ix - 1 : 0, x1 = ix + 1 < nx ? ix + 1 : nx - 1;
-        for (int iy = 0; iy < ny; ++iy) {
-          const int y0 = iy > 0 ? iy - 1 : 0, y1 = iy + 1 < ny ? iy + 1 : ny - 1;
-          const int rowBase = (ix * ny + iy) * nz;
-          if (off[rowBase] == off[rowBase + nz]) continue;
-          for (int iz = 0; iz < nz; ++iz) {
-            const int aBeg = off[rowBase + iz], aEnd = off[rowBase + iz + 1];
-            if (aBeg == aEnd) continue;
-            const int z0 = iz > 0 ? iz - 1 : 0, z1 = iz + 1 < nz ? iz + 1 : nz - 1;
-            for (int i = aBeg; i < aEnd; ++i) {
-              const float ax = ox[i], ay = oy[i], az = oz[i];
-              const int ach = och[i], asq = osq[i];
-              bool cl = false;
-              for (int jx = x0; jx <= x1 && !cl; ++jx) {
-                for (int jy = y0; jy <= y1 && !cl; ++jy) {
-                  const int bBase = (jx * ny + jy) * nz;
-                  const int bBeg = off[bBase + z0], bEnd = off[bBase + z1 + 1];
-                  for (int j = bBeg; j < bEnd; ++j) {
-                    if (ach == och[j] && std::abs((int64_t)asq - (int64_t)osq[j]) <= 1) continue;
-                    const double ex = (double)ax - ox[j], ey = (double)ay - oy[j], ez = (double)az - oz[j];
-                    if (ex * ex + ey * ey + ez * ez <= R2) { cl = true; break; }    // query_ball_point: distance <= r
-                  }
-                }
-              }
-              if (cl && recordClash(ach)) return true;
-            }
-          }
-        }
+      const bool safeSeq32 = ((int64_t)maxSeq - (int64_t)minSeq) <= (int64_t)std::numeric_limits<int>::max();
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+      if (useAvx512 && safeSeq32) {
+        if (scores_detail::hasClashDenseAvx512(nx, ny, nz, off.data(), ox.data(), oy.data(), oz.data(),
+                                               och.data(), osq.data(), safeCap, R2, true,
+                                               chainClash.data(), chainTotal.data()))
+          return true;
+      } else
+#endif
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2 && safeSeq32) {
+        if (scores_detail::hasClashDenseAvx2(nx, ny, nz, off.data(), ox.data(), oy.data(), oz.data(),
+                                             och.data(), osq.data(), safeCap, R2, true,
+                                             chainClash.data(), chainTotal.data()))
+          return true;
+      } else
+#endif
+      {
+        (void)safeCap;
+        (void)safeSeq32;
+        if (scores_detail::hasClashDenseScalar(nx, ny, nz, off.data(), ox.data(), oy.data(), oz.data(),
+                                               och.data(), osq.data(), R2,
+                                               chainClash.data(), chainTotal.data()))
+          return true;
       }
     } else {
       size_t hSize = 16;
@@ -853,7 +1926,8 @@ inline bool hasClash(const std::vector<ScoreAtom>& atoms, const std::vector<Scor
       }
       for (int i = 0; i < n; ++i) {
         if (!inGrid[i]) continue;
-        const P& pi = pts[i];
+        const double ax = (double)px[i], ay = (double)py[i], az = (double)pz[i];
+        const int ach = pch[i], asq = psq[i];
         bool cl = false;
         for (int64_t dx = -1; dx <= 1 && !cl; ++dx)
           for (int64_t dy = -1; dy <= 1 && !cl; ++dy)
@@ -863,27 +1937,24 @@ inline bool hasClash(const std::vector<ScoreAtom>& atoms, const std::vector<Scor
               while (keys[h].x != kEmptyX && (keys[h].x != qx || keys[h].y != qy || keys[h].z != qz)) h = (h + 1) & hMask;
               if (keys[h].x == kEmptyX) continue;
               for (int j = head[h]; j != -1; j = next[j]) {
-                const P& pj = pts[j];
-                if (pi.chain == pj.chain && std::abs((int64_t)pi.seq - (int64_t)pj.seq) <= 1) continue;
-                const double ex = (double)pi.x - pj.x, ey = (double)pi.y - pj.y, ez = (double)pi.z - pj.z;
-                if (ex * ex + ey * ey + ez * ez <= R2) { cl = true; break; }    // query_ball_point: distance <= r
+                if (ach == pch[j] && std::abs((int64_t)asq - (int64_t)psq[j]) <= 1) continue;
+                if (scores_detail::distSqNoContract(ax, ay, az, px[j], py[j], pz[j]) <= R2) { cl = true; break; }    // query_ball_point: distance <= r
               }
             }
-        if (cl && recordClash(pi.chain)) return true;
+        if (cl && recordClash(ach)) return true;
       }
     }
   }
   // Exact fallback for extreme finite coordinates outside |coord| <= 1e12.
   for (int i : outliers) {
-    const P& pi = pts[i];
+    const double ax = (double)px[i], ay = (double)py[i], az = (double)pz[i];
+    const int ach = pch[i], asq = psq[i];
     bool cl = false;
     for (int j = 0; j < n; ++j) {
-      const P& pj = pts[j];
-      if (pi.chain == pj.chain && std::abs((int64_t)pi.seq - (int64_t)pj.seq) <= 1) continue;
-      const double ex = (double)pi.x - pj.x, ey = (double)pi.y - pj.y, ez = (double)pi.z - pj.z;
-      if (ex * ex + ey * ey + ez * ez <= R2) { cl = true; break; }
+      if (ach == pch[j] && std::abs((int64_t)asq - (int64_t)psq[j]) <= 1) continue;
+      if (scores_detail::distSqNoContract(ax, ay, az, px[j], py[j], pz[j]) <= R2) { cl = true; break; }
     }
-    if (cl && recordClash(pi.chain)) return true;
+    if (cl && recordClash(ach)) return true;
   }
   return false;
 }
@@ -1220,9 +2291,12 @@ inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::v
   // (the close pairs counted through a grid of 1.1 A cells - each pair of chains' count the same as every-atom-against-every-
   // atom's, the same rounded coordinates and the same double test - where the all-pairs loop was 222 ms a sample at 2,278
   // tokens; merge review R55)
-  struct P { float x, y, z; int chain; };
-  std::vector<P> pts;
-  pts.reserve(atoms.size());
+  std::vector<float> px, py, pz;
+  std::vector<int> pch;
+  px.reserve(atoms.size());
+  py.reserve(atoms.size());
+  pz.reserve(atoms.size());
+  pch.reserve(atoms.size());
   std::vector<size_t> sizes;
   sizes.reserve(chains.size());
   for (const auto& c : chains) {
@@ -1230,13 +2304,49 @@ inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::v
     const int ci = (int)sizes.size(); size_t k = 0;
     for (const auto& r : c.residues) for (size_t i : r.atoms) {
       const size_t sl = atoms[i].slot * 3;
-      pts.push_back({ pdbRound(x[sl]), pdbRound(x[sl + 1]), pdbRound(x[sl + 2]), ci }); ++k;
+      px.push_back(x[sl]);
+      py.push_back(x[sl + 1]);
+      pz.push_back(x[sl + 2]);
+      pch.push_back(ci);
+      ++k;
     }
     sizes.push_back(k);
   }
   const int nc = (int)sizes.size();
   if (nc < 2) return false;
-  const int n = (int)pts.size();
+  const int n = (int)px.size();
+  if (n == 0) return false;
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+  const bool useAvx512 = scores_detail::scoresHasAvx512F() && scores_detail::scoresHasAvx2();
+#else
+  const bool useAvx512 = false;
+#endif
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+  const bool useAvx2 = !useAvx512 && scores_detail::scoresHasAvx2();
+#else
+  const bool useAvx2 = false;
+#endif
+  (void)useAvx512;
+  (void)useAvx2;
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+  if (useAvx512) {
+    scores_detail::pdbRoundArrayAvx512(px.data(), n);
+    scores_detail::pdbRoundArrayAvx512(py.data(), n);
+    scores_detail::pdbRoundArrayAvx512(pz.data(), n);
+  } else
+#endif
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+  if (useAvx2) {
+    scores_detail::pdbRoundArrayAvx2(px.data(), n);
+    scores_detail::pdbRoundArrayAvx2(py.data(), n);
+    scores_detail::pdbRoundArrayAvx2(pz.data(), n);
+  } else
+#endif
+  {
+    scores_detail::pdbRoundArrayScalar(px.data(), n);
+    scores_detail::pdbRoundArrayScalar(py.data(), n);
+    scores_detail::pdbRoundArrayScalar(pz.data(), n);
+  }
   const double R2 = 1.1 * 1.1;
   const double cellW = 2.2;
   std::vector<int64_t> cx(n), cy(n), cz(n);
@@ -1245,74 +2355,74 @@ inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::v
   int64_t minX = std::numeric_limits<int64_t>::max(), maxX = std::numeric_limits<int64_t>::min();
   int64_t minY = minX, maxY = maxX, minZ = minX, maxZ = maxX;
   int nGrid = 0;
-  for (int i = 0; i < n; ++i) {
-    if (!std::isfinite(pts[i].x) || !std::isfinite(pts[i].y) || !std::isfinite(pts[i].z)) continue;
-    if (!scores_detail::inGridRange(pts[i].x, pts[i].y, pts[i].z)) { outliers.push_back(i); continue; }
-    const int64_t x0 = (int64_t)std::floor((double)pts[i].x / cellW);
-    const int64_t y0 = (int64_t)std::floor((double)pts[i].y / cellW);
-    const int64_t z0 = (int64_t)std::floor((double)pts[i].z / cellW);
-    cx[i] = x0; cy[i] = y0; cz[i] = z0; inGrid[i] = 1; ++nGrid;
-    minX = std::min(minX, x0); maxX = std::max(maxX, x0);
-    minY = std::min(minY, y0); maxY = std::max(maxY, y0);
-    minZ = std::min(minZ, z0); maxZ = std::max(maxZ, z0);
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+  if (useAvx512) {
+    nGrid = scores_detail::gridFloorCoordsAvx512(px.data(), py.data(), pz.data(), n, cellW,
+                                                 cx.data(), cy.data(), cz.data(), inGrid.data(), outliers,
+                                                 minX, maxX, minY, maxY, minZ, maxZ);
+  } else
+#endif
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+  if (useAvx2) {
+    nGrid = scores_detail::gridFloorCoordsAvx2(px.data(), py.data(), pz.data(), n, cellW,
+                                               cx.data(), cy.data(), cz.data(), inGrid.data(), outliers,
+                                               minX, maxX, minY, maxY, minZ, maxZ);
+  } else
+#endif
+  {
+    nGrid = scores_detail::gridFloorCoordsScalar(px.data(), py.data(), pz.data(), n, cellW,
+                                                 cx.data(), cy.data(), cz.data(), inGrid.data(), outliers,
+                                                 minX, maxX, minY, maxY, minZ, maxZ);
   }
   std::vector<uint64_t> close((size_t)nc * nc, 0);
-  auto recordPair = [&](int a, int b) -> bool {
-    const uint64_t c = ++close[(size_t)a * nc + b];
-    if (rf3Samples > 0) return c > 100 || (double)c / (rf3Samples + 1e-6) > 0.5;
-    const double ratio = (double)c / (double)std::min(sizes[a], sizes[b]);
-    return inclusive ? c >= 100 || ratio >= 0.5 : c > 100 || ratio > 0.5;    // (each rule only grows with c: the first yes is the verdict)
-  };
   if (nGrid > 0) {
     int nx = 0, ny = 0, nz = 0;
     if (scores_detail::denseBboxFits(minX, maxX, minY, maxY, minZ, maxZ, 131072, nx, ny, nz)) {
       const int nCells = nx * ny * nz;
       std::vector<int> off(nCells + 1, 0);
+      std::vector<int> cellMinCh(nCells, nc), cellMaxCh(nCells, -1);
       std::vector<int> cellOf(n, -1);
       for (int i = 0; i < n; ++i) {
         if (!inGrid[i]) continue;
         const int c = ((int)(cx[i] - minX) * ny + (int)(cy[i] - minY)) * nz + (int)(cz[i] - minZ);
         cellOf[i] = c;
         ++off[c + 1];
+        const int ch = pch[i];
+        if (ch < cellMinCh[c]) cellMinCh[c] = ch;
+        if (ch > cellMaxCh[c]) cellMaxCh[c] = ch;
       }
       for (int c = 0; c < nCells; ++c) off[c + 1] += off[c];
-      std::vector<float> ox(nGrid), oy(nGrid), oz(nGrid);
-      std::vector<int> och(nGrid);
+      const int safeCap = nGrid + 8;
+      std::vector<float> ox(safeCap, 0.f), oy(safeCap, 0.f), oz(safeCap, 0.f);
+      std::vector<int> och(safeCap, 0);
       std::vector<int> cur(off.begin(), off.end() - 1);
       for (int i = 0; i < n; ++i) {
         if (!inGrid[i]) continue;
         const int p = cur[cellOf[i]]++;
-        ox[p] = pts[i].x; oy[p] = pts[i].y; oz[p] = pts[i].z; och[p] = pts[i].chain;
+        ox[p] = px[i]; oy[p] = py[i]; oz[p] = pz[i]; och[p] = pch[i];
       }
-      for (int ix = 0; ix < nx; ++ix) {
-        const int x0 = ix > 0 ? ix - 1 : 0, x1 = ix + 1 < nx ? ix + 1 : nx - 1;
-        for (int iy = 0; iy < ny; ++iy) {
-          const int y0 = iy > 0 ? iy - 1 : 0, y1 = iy + 1 < ny ? iy + 1 : ny - 1;
-          const int rowBase = (ix * ny + iy) * nz;
-          if (off[rowBase] == off[rowBase + nz]) continue;
-          for (int iz = 0; iz < nz; ++iz) {
-            const int aBeg = off[rowBase + iz], aEnd = off[rowBase + iz + 1];
-            if (aBeg == aEnd) continue;
-            const int z0 = iz > 0 ? iz - 1 : 0, z1 = iz + 1 < nz ? iz + 1 : nz - 1;
-            for (int i = aBeg; i < aEnd; ++i) {
-              const int ach = och[i];
-              if (ach == nc - 1) continue;                // (each pair once, chain a before chain b)
-              const float ax = ox[i], ay = oy[i], az = oz[i];
-              for (int jx = x0; jx <= x1; ++jx) {
-                for (int jy = y0; jy <= y1; ++jy) {
-                  const int bBase = (jx * ny + jy) * nz;
-                  const int bBeg = off[bBase + z0], bEnd = off[bBase + z1 + 1];
-                  for (int j = bBeg; j < bEnd; ++j) {
-                    const int bch = och[j];
-                    if (bch <= ach) continue;
-                    const double ex = (double)ax - ox[j], ey = (double)ay - oy[j], ez = (double)az - oz[j];
-                    if (ex * ex + ey * ey + ez * ez < R2 && recordPair(ach, bch)) return true;
-                  }
-                }
-              }
-            }
-          }
-        }
+#if LF_SCORES_X86_AVX512 && !defined(__CUDACC__)
+      if (useAvx512) {
+        if (scores_detail::hasClashChainPairsDenseAvx512(nx, ny, nz, off.data(), cellMinCh.data(), cellMaxCh.data(),
+                                                         ox.data(), oy.data(), oz.data(), och.data(), safeCap, R2,
+                                                         close.data(), nc, sizes.data(), inclusive, rf3Samples))
+          return true;
+      } else
+#endif
+#if LF_SCORES_X86_AVX2 && !defined(__CUDACC__)
+      if (useAvx2) {
+        if (scores_detail::hasClashChainPairsDenseAvx2(nx, ny, nz, off.data(), cellMinCh.data(), cellMaxCh.data(),
+                                                       ox.data(), oy.data(), oz.data(), och.data(), safeCap, R2,
+                                                       close.data(), nc, sizes.data(), inclusive, rf3Samples))
+          return true;
+      } else
+#endif
+      {
+        (void)safeCap;
+        if (scores_detail::hasClashChainPairsDenseScalar(nx, ny, nz, off.data(), cellMinCh.data(), cellMaxCh.data(),
+                                                         ox.data(), oy.data(), oz.data(), och.data(), R2,
+                                                         close.data(), nc, sizes.data(), inclusive, rf3Samples))
+          return true;
       }
     } else {
       size_t hSize = 16;
@@ -1330,8 +2440,9 @@ inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::v
       }
       for (int i = 0; i < n; ++i) {
         if (!inGrid[i]) continue;
-        const P& p = pts[i];
-        if (p.chain == nc - 1) continue;
+        const int ach = pch[i];
+        if (ach == nc - 1) continue;
+        const double ax = (double)px[i], ay = (double)py[i], az = (double)pz[i];
         for (int64_t dx = -1; dx <= 1; ++dx)
           for (int64_t dy = -1; dy <= 1; ++dy)
             for (int64_t dz = -1; dz <= 1; ++dz) {
@@ -1340,10 +2451,11 @@ inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::v
               while (keys[h].x != kEmptyX && (keys[h].x != qx || keys[h].y != qy || keys[h].z != qz)) h = (h + 1) & hMask;
               if (keys[h].x == kEmptyX) continue;
               for (int j = head[h]; j != -1; j = next[j]) {
-                const P& q = pts[j];
-                if (q.chain <= p.chain) continue;                // (each pair once, chain a before chain b)
-                const double ex = (double)p.x - q.x, ey = (double)p.y - q.y, ez = (double)p.z - q.z;
-                if (ex * ex + ey * ey + ez * ez < R2 && recordPair(p.chain, q.chain)) return true;
+                const int bch = pch[j];
+                if (bch <= ach) continue;                // (each pair once, chain a before chain b)
+                if (scores_detail::distSqNoContract(ax, ay, az, px[j], py[j], pz[j]) < R2 &&
+                    scores_detail::recordClashChainPair(close.data(), nc, sizes.data(), inclusive, rf3Samples, ach, bch))
+                  return true;
               }
             }
       }
@@ -1351,16 +2463,18 @@ inline bool hasClashChainPairs(const std::vector<ScoreAtom>& atoms, const std::v
   }
   // Exact fallback for extreme finite coordinates outside |coord| <= 1e12.
   for (int i : outliers) {
-    const P& p = pts[i];
+    const double ax = (double)px[i], ay = (double)py[i], az = (double)pz[i];
+    const int ach = pch[i];
     for (int j = 0; j < n; ++j) {
-      if (!std::isfinite(pts[j].x) || !std::isfinite(pts[j].y) || !std::isfinite(pts[j].z)) continue;
-      if (pts[j].chain == p.chain) continue;
+      if (!std::isfinite(px[j]) || !std::isfinite(py[j]) || !std::isfinite(pz[j])) continue;
+      if (pch[j] == ach) continue;
       // Avoid double-counting pairs between two outliers.
       if (!inGrid[j] && j <= i) continue;
-      const int a = p.chain < pts[j].chain ? p.chain : pts[j].chain;
-      const int b = p.chain < pts[j].chain ? pts[j].chain : p.chain;
-      const double ex = (double)p.x - pts[j].x, ey = (double)p.y - pts[j].y, ez = (double)p.z - pts[j].z;
-      if (ex * ex + ey * ey + ez * ez < R2 && recordPair(a, b)) return true;
+      const int a = ach < pch[j] ? ach : pch[j];
+      const int b = ach < pch[j] ? pch[j] : ach;
+      if (scores_detail::distSqNoContract(ax, ay, az, px[j], py[j], pz[j]) < R2 &&
+          scores_detail::recordClashChainPair(close.data(), nc, sizes.data(), inclusive, rf3Samples, a, b))
+        return true;
     }
   }
   return false;
