@@ -1717,6 +1717,8 @@ inline PxMsa pxParse(const std::string& text) {
 }
 // RawMsa._deduplicate_sequences: a sequence repeating an earlier one, lower-case letters aside, goes
 inline PxMsa pxDedup(const PxMsa& m) {
+  if (m.descs.size() != m.seqs.size())
+    throw std::runtime_error("pxDedup: mismatched seqs and descs counts");
   PxMsa out;
   out.seqs.reserve(m.seqs.size());
   out.descs.reserve(m.descs.size());
