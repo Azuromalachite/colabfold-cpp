@@ -16,6 +16,7 @@
 // ===== common: includes, constants, the element table, every struct the JS builds as an object
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -521,6 +522,17 @@ struct ReInchified { int removedProtons = 0, flags = 0, numTGroups = 0; };
 
 [[noreturn]] inline void fail(const std::string& m) { throw std::runtime_error(m); }
 
+inline int checkedAddInt(int a, int b, const char* what) {
+  int64_t s = static_cast<int64_t>(a) + static_cast<int64_t>(b);
+  if (s < INT_MIN || s > INT_MAX) fail(std::string("inchi-norm: ") + what + " overflow");
+  return static_cast<int>(s);
+}
+inline int checkedSubInt(int a, int b, const char* what) {
+  int64_t d = static_cast<int64_t>(a) - static_cast<int64_t>(b);
+  if (d < INT_MIN || d > INT_MAX) fail(std::string("inchi-norm: ") + what + " overflow");
+  return static_cast<int>(d);
+}
+
 }  // namespace norm_detail
 }  // namespace lf::chem::inchi
 
@@ -801,7 +813,9 @@ static int isotopicMassOf(const NormInputAtom& atom) {
       fail("inchi-norm: unknown element " + (atom.symbol.empty() ? std::to_string(z) : atom.symbol));
     w = kElTable[z > 1 ? z + 1 : 0].mass;
   }
-  return ISOTOPIC_SHIFT_FLAG + atom.isotope - w;
+  int64_t shifted = static_cast<int64_t>(ISOTOPIC_SHIFT_FLAG) + static_cast<int64_t>(atom.isotope) - static_cast<int64_t>(w);
+  if (shifted < INT_MIN || shifted > INT_MAX) fail("inchi-norm: isotope mass overflow");
+  return static_cast<int>(shifted);
 }
 
 static Atoms extractStructure(const NormInputMol& mol) {
@@ -865,20 +879,23 @@ static Atoms extractStructure(const NormInputMol& mol) {
     if (n1 == ERR_ELEM || !n1) fail("inchi-norm: unknown element " + a.elname);
     a.el_number = n1;
     int isoMass = mol.atoms[a1].isoMass ? *mol.atoms[a1].isoMass : isotopicMassOf(mol.atoms[a1]);
+    auto computeIsoDiff = [&](int mass) -> int {
+      int64_t d64;
+      if (ISOTOPIC_SHIFT_FLAG - ISOTOPIC_SHIFT_MAX <= mass && ISOTOPIC_SHIFT_FLAG + ISOTOPIC_SHIFT_MAX >= mass)
+        d64 = static_cast<int64_t>(mass) - ISOTOPIC_SHIFT_FLAG;
+      else
+        d64 = static_cast<int64_t>(mass) - getAtomicMassFromElnum(a.el_number);
+      if (d64 >= 0) d64 += 1;
+      if (d64 < INT_MIN || d64 > INT_MAX) fail("inchi-norm: isotope mass shift overflow");
+      return static_cast<int>(d64);
+    };
     if (n1 == EL_NUMBER_H && !a.iso_atw_diff) {
       if (isoMass >= 1) {
-        int d;
-        if (ISOTOPIC_SHIFT_FLAG - ISOTOPIC_SHIFT_MAX <= isoMass && ISOTOPIC_SHIFT_FLAG + ISOTOPIC_SHIFT_MAX >= isoMass) d = isoMass - ISOTOPIC_SHIFT_FLAG;
-        else d = isoMass - getAtomicMassFromElnum(a.el_number);
-        if (d >= 0) d += 1;
+        int d = computeIsoDiff(isoMass);
         if (d >= 1 && (a.valence != 1 || d <= NUM_H_ISOTOPES)) a.iso_atw_diff = d;
       }
     } else if (isoMass) {
-      int d;
-      if (ISOTOPIC_SHIFT_FLAG - ISOTOPIC_SHIFT_MAX <= isoMass && ISOTOPIC_SHIFT_FLAG + ISOTOPIC_SHIFT_MAX >= isoMass) d = isoMass - ISOTOPIC_SHIFT_FLAG;
-      else d = isoMass - getAtomicMassFromElnum(a.el_number);
-      if (d >= 0) d += 1;
-      a.iso_atw_diff = d;
+      a.iso_atw_diff = computeIsoDiff(isoMass);
     }
     int nh = mol.atoms[a1].implicitH;
     if (nh == -1) a.at_type |= 2;
@@ -926,7 +943,8 @@ static int fixNonUniformDrawnOxoanions(int numAtoms, Atoms& at, int& nc) {
       }
     }
     if (at[i].radical && at[i].radical != RADICAL_SINGLET) continue;
-    int kk = 0, jj = -1, minEn = 999, minIso = 999;
+    int kk = 0, jj = -1, minEn = 999;
+    int64_t minIso = 999;
     for (int k = 0; k < at[i].valence; k += 1) {
       int j = at[i].neighbor[k];
       if (at[j].valence != 1) continue;
@@ -945,10 +963,10 @@ static int fixNonUniformDrawnOxoanions(int numAtoms, Atoms& at, int& nc) {
       if (!ok) continue;
       if (enTerm < minEn) {
         minEn = enTerm; kk = k; jj = j;
-        minIso = at[j].iso_atw_diff > 0 ? at[i].iso_atw_diff - 1 : at[i].iso_atw_diff;
+        minIso = at[j].iso_atw_diff > 0 ? static_cast<int64_t>(at[i].iso_atw_diff) - 1 : static_cast<int64_t>(at[i].iso_atw_diff);
         continue;
       } else if (enTerm == minEn) {
-        int iso = at[j].iso_atw_diff > 0 ? at[i].iso_atw_diff - 1 : at[i].iso_atw_diff;
+        int64_t iso = at[j].iso_atw_diff > 0 ? static_cast<int64_t>(at[i].iso_atw_diff) - 1 : static_cast<int64_t>(at[i].iso_atw_diff);
         if (iso < minIso) { minIso = iso; kk = k; jj = j; continue; }
       }
     }
@@ -1014,12 +1032,12 @@ static int fixOddThings(int numAtoms, Atoms& at, int bFixBug, int bFixNonUniform
     fixNonUniformDrawnAmidiniums(numAtoms, at, nc);
   }
   for (int i1 = 0; i1 < numAtoms; i1 += 1) {
-    if (at[i1].valence == 1 && std::abs(at[i1].charge) == 1
+    if (at[i1].valence == 1 && (at[i1].charge == 1 || at[i1].charge == -1)
         && (at[i1].radical == 0 || at[i1].radical == RADICAL_SINGLET)
         && at[i1].bond_type[0] == BOND_TYPE_SINGLE
         && at[i1].el_number == EL_NUMBER_H && at[i2 = at[i1].neighbor[0]].el_number != EL_NUMBER_H
         && !NUMH(at, i1) && !NUMH(at, i2)) {
-      at[i2].charge += at[i1].charge;
+      at[i2].charge = checkedAddInt(at[i2].charge, at[i1].charge, "charge");
       at[i1].charge = 0;
     }
   }
@@ -1242,7 +1260,7 @@ static int nFindOneOM(const Atoms& at, int atNo, std::vector<int>& ordOM, int nu
   for (int i = 1; i < numOM; i += 1) {
     nOM = at[atNo].neighbor[ordOM[i]];
     int cur = at[nOM].el_number;  // sic: the library compares el_number with iso_atw_diff
-    int diff = cur - bestValue;
+    int64_t diff = static_cast<int64_t>(cur) - static_cast<int64_t>(bestValue);
     if ((!cur && bestValue) || diff < 0) { bestValue = cur; ordOM[0] = ordOM[i]; numBest = 1; }
     else if (diff == 0) ordOM[numBest++] = ordOM[i];
   }
@@ -1556,7 +1574,7 @@ static int removeIonPairs(int numAtoms, Atoms& at) {
             && (j[0] = nNoMetalNeighIndex(at, i)) >= 0
             && at[m[0] = at[i].neighbor[j[0]]].charge
             && (j[1] = nNoMetalOtherNeighIndex(at, i, m[0])) >= 0
-            && at[m[0]].charge + at[m[1] = at[i].neighbor[j[1]]].charge == 0
+            && static_cast<int64_t>(at[m[0]].charge) + static_cast<int64_t>(at[m[1] = at[i].neighbor[j[1]]].charge) == 0
             && nNoMetalBondsValence(at, m[0]) + nNoMetalBondsValence(at, m[1]) <= 5
             && ionElGroup(at[i].el_number) == EL_NUMBER_O) {
           int nN = -1, nC = -1, iC = -1;
@@ -1588,7 +1606,7 @@ static int removeIonPairs(int numAtoms, Atoms& at) {
             && (j[2] = nNoMetalOtherNeighIndex2(at, i, m[0], m[1] = at[i].neighbor[j[1]])) >= 0
             && 1 == (!(c[0] = at[m[0]].charge) ? 1 : 0) + (!(c[1] = at[m[1]].charge) ? 1 : 0)
                     + (!(c[2] = at[m[2] = at[i].neighbor[j[2]]].charge) ? 1 : 0)
-            && c[0] + c[1] + c[2] == 0
+            && static_cast<int64_t>(c[0]) + static_cast<int64_t>(c[1]) + static_cast<int64_t>(c[2]) == 0
             && 2 == ((3 == (c[0] ? at[m[0]].chem_bonds_valence + NUMH(at, m[0]) : 0)) ? 1 : 0)
                     + ((3 == (c[1] ? at[m[1]].chem_bonds_valence + NUMH(at, m[1]) : 0)) ? 1 : 0)
                     + ((3 == (c[2] ? at[m[2]].chem_bonds_valence + NUMH(at, m[2]) : 0)) ? 1 : 0)
@@ -1621,7 +1639,7 @@ static int removeIonPairs(int numAtoms, Atoms& at) {
             && numOfH(at, i) == 0
             && (j[0] = nNoMetalNeighIndex(at, i)) >= 0
             && (j[1] = nNoMetalOtherNeighIndex(at, i, m[0] = at[i].neighbor[j[0]])) >= 0
-            && at[m[0]].charge + at[m[1] = at[i].neighbor[j[1]]].charge == 0
+            && static_cast<int64_t>(at[m[0]].charge) + static_cast<int64_t>(at[m[1] = at[i].neighbor[j[1]]].charge) == 0
             && 6 == (v[0] = at[m[0]].chem_bonds_valence + NUMH(at, m[0])) + (v[1] = at[m[1]].chem_bonds_valence + NUMH(at, m[1]))
             && std::abs(v[0] - v[1]) <= 2
             && ionElGroup(at[i].el_number) == EL_NUMBER_N
@@ -1856,7 +1874,7 @@ static int bNumHeterAtomHasIsotopicH(const Atoms& atom, int numAtoms) {
         break;
       default: continue;
     }
-    if (std::abs(at.charge) > 1 || (at.radical && at.radical != RADICAL_SINGLET)) continue;
+    if (at.charge < -1 || at.charge > 1 || (at.radical && at.radical != RADICAL_SINGLET)) continue;
     int val = -1;
     switch (at.el_number) {
       case EL_NUMBER_N: case EL_NUMBER_P: val = 3 + at.charge; break;
@@ -1952,7 +1970,7 @@ static int disconnectMetalSalt(Atoms& at, int i) {
     at[i].neighbor[k] = 0;
     at[i].bond_stereo[k] = 0;
     at[i].bond_type[k] = 0;
-    at[i].charge += 1;
+    at[i].charge = checkedAddInt(at[i].charge, 1, "charge");
   }
   at[i].valence = 0;
   at[i].chem_bonds_valence = 0;
@@ -1971,7 +1989,7 @@ static AmmoniumSaltInfo ammoniumSaltInfo(const Atoms& at, int i) {
   for (int j = 0; j < val; j += 1) {
     int neigh = at[i].neighbor[j];
     const InpAtom& n = at[neigh];
-    if (n.num_H || (n.charge && (n.el_number != EL_NUMBER_O || n.charge + at[i].charge))
+    if (n.num_H || (n.charge && (n.el_number != EL_NUMBER_O || static_cast<int64_t>(n.charge) + static_cast<int64_t>(at[i].charge) != 0))
         || (n.radical && n.radical != RADICAL_SINGLET)) { bDisconnect = 0; break; }
     if (n.el_number == EL_NUMBER_H && n.valence == 1 && !n.charge && !n.radical) {
       numH += 1;
@@ -2006,7 +2024,7 @@ static AmmoniumSaltInfo ammoniumSaltInfo(const Atoms& at, int i) {
 static int disconnectAmmoniumSalt(Atoms& at, int iN, int iO, int k, const std::array<int, 4>& numExplicitH) {
   int nMoveHIsoDiff = -1;
   int val = at[iN].valence;
-  if (at[iN].charge && !(at[iN].charge + at[iO].charge)) at[iN].charge = at[iO].charge = 0;
+  if (at[iN].charge && (static_cast<int64_t>(at[iN].charge) + static_cast<int64_t>(at[iO].charge) == 0)) at[iN].charge = at[iO].charge = 0;
   int neighPos = at[iO].valence == 2 ? (at[iO].neighbor[1] == iN ? 1 : 0) : 0;
   removeInpAtBond(at, iO, neighPos);
   removeInpAtBond(at, iN, k);
@@ -2018,7 +2036,10 @@ static int disconnectAmmoniumSalt(Atoms& at, int iN, int iO, int k, const std::a
     } else if (isoDiff < NUM_H_ISOTOPES ? at[iN].num_iso_H[isoDiff] : at[iN].iso_atw_diff) {
       // sic: the library indexes num_iso_H[] by the shift itself, and [3] is the next byte, iso_atw_diff
       if (isoDiff < NUM_H_ISOTOPES) { at[iN].num_iso_H[isoDiff] -= 1; at[iO].num_iso_H[isoDiff] += 1; }
-      else { at[iN].iso_atw_diff -= 1; at[iO].iso_atw_diff += 1; }
+      else {
+        at[iN].iso_atw_diff = checkedSubInt(at[iN].iso_atw_diff, 1, "isotope");
+        at[iO].iso_atw_diff = checkedAddInt(at[iO].iso_atw_diff, 1, "isotope");
+      }
       break;
     } else if (numExplicitH[isoDiff]) {
       nMoveHIsoDiff = isoDiff;
@@ -2096,7 +2117,9 @@ static int disconnectOneLigand(Atoms& at, const std::vector<int>& bMetal, int nu
           && at[iLigand].bond_type[0] == at[iLigand].bond_type[1]) {
         // =N(+)= : keep it
       } else {
-        at[iMetal].charge -= newCharge - at[iLigand].charge;
+        int64_t nextCharge = static_cast<int64_t>(at[iMetal].charge) - (static_cast<int64_t>(newCharge) - static_cast<int64_t>(at[iLigand].charge));
+        if (nextCharge < INT_MIN || nextCharge > INT_MAX) fail("inchi-norm: charge overflow");
+        at[iMetal].charge = static_cast<int>(nextCharge);
         at[iLigand].charge = newCharge;
       }
     }
@@ -2175,7 +2198,7 @@ static int removeTerminalHDT(int numAtoms, Atoms& at, int bFixTermHChrg) {
     if (at[0].iso_atw_diff >= at[1].iso_atw_diff) { newOrd[0] = 0; newOrd[1] = 1; }
     else { newOrd[0] = 1; newOrd[1] = 0; }
     if (at[newOrd[1]].charge) {
-      at[newOrd[0]].charge += at[newOrd[1]].charge;
+      at[newOrd[0]].charge = checkedAddInt(at[newOrd[0]].charge, at[newOrd[1]].charge, "charge");
       at[newOrd[1]].charge = 0;
     }
     newAt[newOrd[0]] = cloneAtom(at[0]);
@@ -2189,7 +2212,7 @@ static int removeTerminalHDT(int numAtoms, Atoms& at, int bFixTermHChrg) {
           && ((n = at[i].neighbor[0]) > i || newOrd[n] < numAtoms - numHydrogens)) {
         numHydrogens += 1;
         if (at[i].charge) {
-          at[n].charge += at[i].charge;
+          at[n].charge = checkedAddInt(at[n].charge, at[i].charge, "charge");
           at[i].charge = 0;
           if (bFixTermHChrg && i > n) newAt[newOrd[n]].charge = at[n].charge;
         }
@@ -2205,8 +2228,7 @@ static int removeTerminalHDT(int numAtoms, Atoms& at, int bFixTermHChrg) {
   if (numHydrogens > 1) {
     Atoms tail(newAt.begin() + numOthers, newAt.end());
     std::stable_sort(tail.begin(), tail.end(), [](const InpAtom& a, const InpAtom& b) {
-      int c = (a.iso_atw_diff - b.iso_atw_diff) ? (a.iso_atw_diff - b.iso_atw_diff) : (a.component - b.component);
-      return c < 0;
+      return a.iso_atw_diff != b.iso_atw_diff ? a.iso_atw_diff < b.iso_atw_diff : a.component < b.component;
     });
     for (int i = 0; i < (int)tail.size(); i += 1) newAt[numOthers + i] = tail[i];
   }
@@ -6595,10 +6617,12 @@ static int bCanBeACPoint(const InpAtom& at, int cCharge, int cChangeValence, int
 static int getChargeType(Atoms& atom, int iat, int& sub) {
   const InpAtom& at = atom[iat];
   sub = 0;
-  if (std::abs(at.charge) == 1) {
+  if (at.charge == 1 || at.charge == -1) {
     for (int i = 0; i < at.valence; i += 1) {
       const InpAtom& n = atom[at.neighbor[i]];
-      if (std::abs(n.charge + at.charge) < std::abs(n.charge - at.charge) && !n.endpoint) return -1;
+      const int64_t sum = static_cast<int64_t>(n.charge) + static_cast<int64_t>(at.charge);
+      const int64_t diff = static_cast<int64_t>(n.charge) - static_cast<int64_t>(at.charge);
+      if (std::llabs(sum) < std::llabs(diff) && !n.endpoint) return -1;
     }
   } else if (at.charge) {
     return -1;
@@ -7506,7 +7530,7 @@ static int markAltBondsAndTautGroups(Atoms& at, int numAtoms, TGroupInfo* tgi) {
   if (numAtoms == 1 && at[0].at_type == ATT_PROTON && !tgi->tni.nNumRemovedExplicitH) {
     tgi->tni.nNumRemovedProtons = 1;
     tgi->tni.bNormalizationFlags |= FLAG_PROTON_SINGLE_REMOVED;
-    if (at[0].iso_atw_diff && at[0].iso_atw_diff <= NUM_H_ISOTOPES) tgi->tni.nNumRemovedProtonsIsotopic[at[0].iso_atw_diff - 1] += 1;
+    if (at[0].iso_atw_diff > 0 && at[0].iso_atw_diff <= NUM_H_ISOTOPES) tgi->tni.nNumRemovedProtonsIsotopic[at[0].iso_atw_diff - 1] += 1;
   }
   (void)nChanges;
   return numAtoms;
@@ -7908,9 +7932,10 @@ static NormCompView componentView(const NormRun& r) {
     tg.numMinus = t.num[1];
     v.tgroups.push_back(std::move(tg));
   }
-  int charge = 0;
-  for (const auto& a : v.atoms) charge += a.charge;
-  v.charge = charge;
+  int64_t charge = 0;
+  for (const auto& a : v.atoms) charge += static_cast<int64_t>(a.charge);
+  if (charge < INT_MIN || charge > INT_MAX) fail("inchi-norm: component charge overflow");
+  v.charge = static_cast<int>(charge);
   v.removedH = r.removedH;
   return v;
 }
