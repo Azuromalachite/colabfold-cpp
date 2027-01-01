@@ -13,6 +13,7 @@
 // paired over the chains the crop keeps, as construct_paired_msa pairs over the cropped tokens' chains.
 #pragma once
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -32,8 +33,14 @@ namespace lf {
 // Use this input's ids: the thread's chainNames() may still hold a previous fold. A ligand appended on
 // the command line to a job takes the first label no job chain holds (appendChainIds).
 inline int affinityChainAsym(const std::string& chain, const std::vector<std::string>& ids, int polymers, int ligands) {
+  if (polymers < 0 || ligands < 0)
+    throw std::runtime_error("affinity: negative chain count");
+  if (polymers > INT_MAX - ligands)
+    throw std::runtime_error("affinity: chain count overflow");
+  const int total = polymers + ligands;
   int found = 0;
-  for (int asym = 1; asym <= polymers + ligands; ++asym) {
+  for (int64_t asym64 = 1; asym64 <= total; ++asym64) {
+    const int asym = (int)asym64;
     if (outputChainLabel(asym, ids) != chain) continue;
     if (found) throw std::runtime_error("affinity: ambiguous binder chain " + chain + " (asym " +
                                         std::to_string(found) + " and " + std::to_string(asym) + ")");
@@ -45,8 +52,10 @@ inline int affinityChainAsym(const std::string& chain, const std::vector<std::st
 }
 
 inline std::string atomNameAt(const Batch& b, size_t flat) {
+  if (flat >= b.refAtomNameChars.size() / 4u)
+    throw std::runtime_error("atomNameAt: atom index out of range");
   std::string s;
-  for (int c = 0; c < 4; ++c) { int v = b.refAtomNameChars[flat * 4 + c]; if (v) s += (char)(v + 32); }
+  for (int c = 0; c < 4; ++c) { int v = b.refAtomNameChars[flat * 4u + (size_t)c]; if (v) s += (char)(v + 32); }
   return s;
 }
 
@@ -261,12 +270,21 @@ inline void addBoltzAffinityCyclicChains(const Batch& b, const std::vector<std::
 // Model numbers are strictly increasing in 1..99999. Keep the complete
 // interval even when neither terminal residue survives the affinity crop.
 inline int boltzAffinityCyclicPeriod(int asym, int length, const std::map<int, std::vector<int>>& model) {
+  if (length <= 0)
+    throw std::runtime_error("Boltz-2 affinity: non-positive cyclic chain length");
   auto it = model.find(asym);
   if (it == model.end()) return length;
   const auto& numbers = it->second;
   if (numbers.empty() || numbers.size() != (size_t)length)
     throw std::runtime_error("Boltz-2 affinity: inconsistent cyclic chain numbering");
-  return numbers.back() - numbers.front() + 1;
+  for (size_t i = 1; i < numbers.size(); ++i) {
+    if (numbers[i] <= numbers[i - 1])
+      throw std::runtime_error("Boltz-2 affinity: non-increasing cyclic chain numbering");
+  }
+  const int64_t span = (int64_t)numbers.back() - (int64_t)numbers.front() + 1;
+  if (span > INT_MAX)
+    throw std::runtime_error("Boltz-2 affinity: cyclic chain period overflow");
+  return (int)span;
 }
 
 // the Batch restricted to `keep` (ascending): every token- and atom-indexed field, the bond planes, the MSA's columns,
