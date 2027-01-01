@@ -139,9 +139,13 @@ inline bool isStandardPolymerResidue(const std::string& r) {
 
 /** `get_chain_of_interest`: the designed chain's instance id and whether it is unambiguous. */
 inline std::pair<std::string, bool> chainOfInterestOf(const Array& a) {
-  std::set<std::string> set(a.chainIid.begin(), a.chainIid.end());
+  if (a.n < 0) refuse("chainOfInterestOf: negative atom count");
+  const size_t n = (size_t)a.n;
+  if (a.chainIid.size() < n) refuse("chainOfInterestOf: chainIid shorter than n");
+  std::set<std::string> set(a.chainIid.begin(), a.chainIid.begin() + (std::ptrdiff_t)n);
   std::vector<std::string> chains(set.begin(), set.end());
   if (chains.size() < 2) return {chains.empty() ? std::string() : chains[0], true};
+  if (a.isProtein.size() < n) refuse("chainOfInterestOf: isProtein shorter than n");
   std::vector<std::string> protein;
   for (const auto& ch : chains) {
     bool all = true;
@@ -150,10 +154,11 @@ inline std::pair<std::string, bool> chainOfInterestOf(const Array& a) {
   }
   if (protein.size() == 1) return {protein[0], true};
   if (protein.empty()) return {chains[0], false};
+  if (a.cSeq.size() < n) refuse("chainOfInterestOf: cSeq shorter than n");
   auto mean = [&](const std::string& ch, auto test) {
     int total = 0, hit = 0;
     for (int i = 0; i < a.n; ++i) if (a.chainIid[i] == ch) { ++total; hit += test(i); }
-    return (double)hit / total;
+    return total > 0 ? (double)hit / total : 0.0;
   };
   std::vector<double> seq;
   for (const auto& ch : protein) seq.push_back(mean(ch, [&](int i) { return a.cSeq[i] != metrics::MASKED; }));
@@ -161,6 +166,7 @@ inline std::pair<std::string, bool> chainOfInterestOf(const Array& a) {
   std::vector<std::string> least;
   for (size_t k = 0; k < protein.size(); ++k) if (seq[k] == m) least.push_back(protein[k]);
   if (least.size() == 1) return {least[0], true};
+  if (a.crd.size() < n || a.internal.size() < n) refuse("chainOfInterestOf: crd/internal shorter than n");
   std::vector<double> crd;
   for (const auto& ch : least) {
     crd.push_back(mean(ch, [&](int i) { return (bool)a.crd[i]; }) + mean(ch, [&](int i) { return (bool)a.internal[i]; }));
@@ -768,13 +774,24 @@ inline bool skipJsonValue(lf::JsonReader& r, int depth = 1) {
   return true;
 }
 
+inline bool fitsFloat(double v) {
+  return std::isfinite(v) && std::fabs(v) <= (double)std::numeric_limits<float>::max();
+}
+
+inline float checkedFloat(double v, const std::string& what) {
+  if (!fitsFloat(v)) refuse(what + ": value is non-finite or out of float range");
+  return (float)v;
+}
+
 inline bool parseFloatVec(lf::JsonReader& r, std::vector<float>& out) {
   const char* d = r.text().data();
   const size_t n = r.text().size();
   return parseJsonArray(r, [&] {
     const size_t p = r.pos();
     if (p >= n || (d[p] != '-' && (unsigned)(d[p] - '0') > 9u)) return false;
-    out.push_back((float)r.readNumber());
+    const double v = r.readNumber();
+    if (!fitsFloat(v)) return false;
+    out.push_back((float)v);
     return true;
   });
 }
@@ -953,8 +970,14 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
       }
       return v;
     };
-    const std::vector<double> atomPlddt = numbers(full.get("atom_plddts"));
-    plddt32.assign(atomPlddt.begin(), atomPlddt.end());
+    plddt32.clear();
+    if (const lf::Json* plddtJ = full.get("atom_plddts"); plddtJ && plddtJ->isArray()) {
+      plddt32.reserve(plddtJ->a.size());
+      for (const auto& e : plddtJ->a) {
+        if (!e.isNumber()) plddt32.push_back(NAN);
+        else plddt32.push_back(detail::checkedFloat(e.n, confidencesPath + ": atom_plddts"));
+      }
+    }
     atomChain = strings(full.get("atom_chain_ids"));
     tokenChain = strings(full.get("token_chain_ids"));
     const lf::Json* paeJ = full.get("pae");
@@ -966,7 +989,7 @@ inline Summary af3Summary(const std::string& summaryPath, const std::string& con
         refuse(confidencesPath + ": the pae is not tokens x tokens");
       for (const auto& v : row.a) {
         if (!v.isNumber()) refuse(confidencesPath + ": non-numeric entry in pae");
-        pae32.push_back((float)v.n);
+        pae32.push_back(detail::checkedFloat(v.n, confidencesPath + ": pae"));
       }
     }
   }
@@ -1981,11 +2004,11 @@ inline Summary af2Summary(const std::string& base, const std::vector<std::string
     plddt.reserve(plddtJ->a.size()); pae.reserve(paeJ->a.size());
     for (const auto& v : plddtJ->a) {
       if (!v.isNumber()) refuse(base + "_model_raw_confidences.json: non-numeric entry in plddt");
-      plddt.push_back((float)v.n);
+      plddt.push_back(detail::checkedFloat(v.n, base + "_model_raw_confidences.json: plddt"));
     }
     for (const auto& v : paeJ->a) {
       if (!v.isNumber()) refuse(base + "_model_raw_confidences.json: non-numeric entry in pae");
-      pae.push_back((float)v.n);
+      pae.push_back(detail::checkedFloat(v.n, base + "_model_raw_confidences.json: pae"));
     }
     ptm = ptmJ->n;
     const lf::Json* iptmJ = raw.get("iptm");
@@ -2131,6 +2154,13 @@ inline std::vector<RefoldAtom> readAf2Pdb(const std::string& path, const std::ve
  */
 inline std::vector<double> transfer(const Prepared& p, const std::vector<RefoldAtom>& refold, std::vector<double>& plddt) {
   const Array& d = p.design;
+  if (d.n < 0) refuse("transfer: negative atom count");
+  const size_t n = (size_t)d.n;
+  if (d.coord.size() < n * 3) refuse("transfer: design coord shorter than 3*n");
+  if (p.foldChain.size() < n) refuse("transfer: foldChain shorter than n");
+  if (d.chainId.size() < n || d.resId.size() < n || d.insCode.size() < n ||
+      d.resName.size() < n || d.atomName.size() < n)
+    refuse("transfer: design atom columns shorter than n");
   // Residues of the design all of whose atoms are NaN are not handed over and stay NaN.
   std::vector<uint8_t> missing(d.n, 0);
   {
@@ -2243,6 +2273,11 @@ inline void alignToInputFrame(const Array& d, const std::vector<double>& cwi, st
 
 /** A refolded design as written (upstream's `{example_id}_{oracle_name}_refolded.cif`): the design's atoms, pLDDT as B. */
 inline std::string refoldCif(const Array& d, const std::vector<double>& coord, const std::vector<double>& plddt) {
+  if (d.n < 0) refuse("refoldCif: negative atom count");
+  const size_t n = (size_t)d.n;
+  if (d.atomName.size() < n || d.isPolymer.size() < n || d.element.size() < n ||
+      d.resName.size() < n || d.chainId.size() < n || d.resId.size() < n)
+    refuse("refoldCif: design atom columns shorter than n");
   std::string s = "data_refold\n#\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n_atom_site.label_atom_id\n"
                   "_atom_site.label_alt_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n"
                   "_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n"
@@ -2363,7 +2398,11 @@ inline Values refoldingMetrics(const Refold& r, const std::vector<std::string>& 
   Array refold = d;
   if (r.coord.size() > refold.coord.size())
     refuse("refoldingMetrics: refold coord exceeds design coord size");
-  for (size_t k = 0; k < r.coord.size(); ++k) refold.coord[k] = (float)r.coord[k];
+  for (size_t k = 0; k < r.coord.size(); ++k) {
+    const double v = r.coord[k];
+    if (std::isnan(v)) refold.coord[k] = std::numeric_limits<float>::quiet_NaN();
+    else refold.coord[k] = detail::checkedFloat(v, "refoldingMetrics: refold coord");
+  }
   const std::vector<double> pred(refold.coord.begin(), refold.coord.end());
   const std::vector<std::string> refoldingAny = {
       "unconditional_refolding", "ppi_refolding", "antibody", "dna_refolding", "motif_scaffold_refolding",
@@ -2403,8 +2442,12 @@ inline Values refoldingMetrics(const Refold& r, const std::vector<std::string>& 
       // in order, and a count that differs is no metric.
       {"refolded_apo_holo_rmsd", {{}, {"is_refold:apo", "exists_refold:untransformed"}, {}},
        [&]() -> Values {
-         const Refold& apo = *refolds.at("apo");
-         const Refold& holo = *refolds.at("untransformed");
+         const auto apoIt = refolds.find("apo");
+         const auto holoIt = refolds.find("untransformed");
+         if (apoIt == refolds.end() || !apoIt->second || holoIt == refolds.end() || !holoIt->second)
+           refuse("refolded_apo_holo_rmsd requires non-null 'apo' and 'untransformed' refolds");
+         const Refold& apo = *apoIt->second;
+         const Refold& holo = *holoIt->second;
          const char* q = "is_protein_backbone & ~sa_mask('C_CRD')";
          const std::vector<uint8_t> ga = mask(apo.design, q, ""), pa = mask(holo.design, q, "");
          if (apo.design.n == holo.design.n) return comparison(holo.design, apo.coord, holo.coord, ga, ga);
