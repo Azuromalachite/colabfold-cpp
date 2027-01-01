@@ -4,6 +4,7 @@
 #include "feat_parts.h"
 #include <array>
 #include <cctype>
+#include <climits>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -1308,7 +1309,7 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
     } else {
       codes.a.reserve(rs.size());
     }
-    int modelIndex = 1;
+    int64_t modelIndex = 1;
     const auto& backboneLinks = (kind == "protein") ? proteinBackboneLinks : nucleicBackboneLinks;
     for (size_t p = 0; p < rs.size(); ++p) {
       const auto& r = residues[rs[p]];
@@ -1317,9 +1318,12 @@ inline Prepared structural(const Block& block, const Json& control, const Args& 
       if (p) {
         const auto& prev = residues[rs[p-1]];
         const bool linked = backboneLinks.count(packResPair(rs[p-1], rs[p])) != 0;
-        modelIndex += linked ? 1 : std::max(1, r.label - prev.label);
+        const int64_t step = linked ? 1 : std::max<int64_t>(1, (int64_t)r.label - (int64_t)prev.label);
+        if (modelIndex > (int64_t)INT_MAX - step)
+          throw std::runtime_error("Model residue numbering exceeds 32-bit integer range in chain " + chain);
+        modelIndex += step;
       }
-      models.a.push_back(number(modelIndex));
+      models.a.push_back(number((int)modelIndex));
       if (kind == "ligand") { codes.a.push_back(value(r.code)); continue; }
       char letter = 'X';
       bool modified = true;
