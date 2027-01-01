@@ -41,12 +41,31 @@ class UnknownFlags(unittest.TestCase):
                     self.assertIn(f'unknown flag {name}:', r.stderr)
 
     def test_a_flag_another_port_reads_is_refused(self):
-        for port, flag in (('af2', '--ccd=x'), ('ef2', '--pair-by=species'), ('ef2', '--seed=1'), ('bioemu2', '--template=x'),
+        for port, flag in (('af2', '--ccd=x'), ('af2', '--method=md'), ('ef2', '--pair-by=species'), ('ef2', '--seed=1'),
+                           ('ef2', '--method=md'), ('bioemu2', '--template=x'), ('bioemu2', '--method=md'),
                            ('af3', '--max-extra=4')):
             with self.subTest(port=port, flag=flag):
                 r = self.run_port(port, f'--sequence={SEQUENCE}', *(RUNS[port] or []), flag)
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn('unknown flag ' + flag.split('=')[0] + ':', r.stderr)
+
+    def test_boltz2_method_flag_reaches_af3_exporter(self):
+        with tempfile.TemporaryDirectory() as out:
+            r = subprocess.run([BINARY, 'af3-featurise', out, '--no-weights', '--family=boltz2',
+                                f'--sequence={SEQUENCE}', '--method=md'],
+                               cwd=out, capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn('m batch.method 0', (Path(out) / 'model.idx').read_text().splitlines())
+        for flags, said in ((['--method'], '--method takes a value'),
+                            (['--method=md', '--method=solution nmr'], '--method is given twice')):
+            with self.subTest(flags=flags):
+                r = self.run_port('af3', f'--sequence={SEQUENCE}', '--no-weights', '--family=boltz2', *flags)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(said, r.stderr)
+        r = self.run_port('af3', f'--sequence={SEQUENCE}', *RUNS['af3'], '--method=md')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn('unknown flag', r.stderr)
+        self.assertIn('--method is supported only by Boltz-2', r.stderr)
 
     def test_every_known_name_passes(self):
         # (no sequence and no job: past the names, each stops before it reads a file or searches)

@@ -260,8 +260,9 @@ inline void applyProcessFlags(const Args& args) {
 inline const std::set<std::string>& featuriserFlags(const std::string& port) {
   static const std::map<std::string, std::set<std::string>> s = {
       {"af3", {"a3m", "affinity", "affinity-binder", "affinity-coords", "annotated-topology", "atomize", "ccd", "contacts",
-               "contacts-top", "cyclic-chains", "family", "job", "kinds", "ligands", "max-msa", "mfold", "mfold-ensemble",
-               "mfold-out", "mfold-weights", "modify", "no-span-chains", "no-weights", "pair-by", "paired-a3m",
+               "contacts-top", "cyclic-chains", "family", "job", "kinds", "ligands", "max-msa", "method", "mfold",
+               "mfold-ensemble", "mfold-out", "mfold-weights", "modify", "no-span-chains", "no-weights", "pair-by",
+               "paired-a3m",
 #if LF_PHYS_GUIDE
                "physical-guidance",
 #endif
