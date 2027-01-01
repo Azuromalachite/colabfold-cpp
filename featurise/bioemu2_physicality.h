@@ -11,6 +11,41 @@
 #include <unordered_map>
 #include "bioemu2_steering.h"
 #include "input_files.h"
+#include "simd_detect.h"
+
+#ifndef LF_BIOEMU2_PHYS_X86_AVX2
+#  if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && LF_SIMD_X86_AVX2_CAPABLE
+#    define LF_BIOEMU2_PHYS_X86_AVX2 1
+#  else
+#    define LF_BIOEMU2_PHYS_X86_AVX2 0
+#  endif
+#endif
+
+#ifndef LF_BIOEMU2_PHYS_X86_AVX512
+#  if LF_BIOEMU2_PHYS_X86_AVX2 && LF_SIMD_X86_AVX512_CAPABLE
+#    define LF_BIOEMU2_PHYS_X86_AVX512 1
+#  else
+#    define LF_BIOEMU2_PHYS_X86_AVX512 0
+#  endif
+#endif
+
+#if LF_BIOEMU2_PHYS_X86_AVX2
+#  include <immintrin.h>
+#endif
+
+#if defined(__GNUC__) && !defined(__clang__)
+#  define LF_BIOEMU2_PHYS_NO_FMA_CONTRACT __attribute__((optimize("fp-contract=off")))
+#  define LF_BIOEMU2_PHYS_RESTRICT __restrict__
+#elif defined(__clang__)
+#  define LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+#  define LF_BIOEMU2_PHYS_RESTRICT __restrict__
+#elif defined(_MSC_VER)
+#  define LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+#  define LF_BIOEMU2_PHYS_RESTRICT __restrict
+#else
+#  define LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+#  define LF_BIOEMU2_PHYS_RESTRICT
+#endif
 
 namespace lf::bioemu2::physicality {
 using namespace lf::input;
@@ -469,6 +504,607 @@ inline double distance2(const std::vector<Point>& c, int a, int b) {
   return dx * dx + dy * dy + dz * dz;
 }
 
+namespace detail {
+
+struct PairHit {
+  int u;
+  int v;
+  double d;
+};
+
+using FlushHitsFn = void (*)(void*, const PairHit*, int);
+
+struct CellI64 {
+  int64_t x, y, z;
+  bool operator==(const CellI64& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
+};
+
+struct SlotI64 {
+  CellI64 key{0, 0, 0};
+  int start = 0;
+  int count = 0;
+};
+
+inline size_t hashCellI64(int64_t x, int64_t y, int64_t z) noexcept {
+  uint64_t h = (uint64_t)x * 0x9e3779b97f4a7c15ULL ^
+               ((uint64_t)y * 0xbf58476d1ce4e5b9ULL) ^
+               ((uint64_t)z * 0x94d049bb133111ebULL);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  return (size_t)h;
+}
+
+// Standalone noinline probe so CSE cannot reuse d0*d0 or d1*d1 across expressions.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline double probeDistSumSq2(double d0, double d1) noexcept {
+  return d0 * d0 + d1 * d1;
+}
+
+// Detect whether this translation unit contracts a*b+c to FMA, and which operand
+// order it chooses for dx*dx + dy*dy. Invariant across all 4 IEEE-754 rounding modes.
+inline int detectDistFmaMode() noexcept {
+  volatile double va = 1.0 + 0x1p-27;
+  volatile double vb = 1.0 + 0x1p-27;
+  volatile double vc = -(1.0 + 0x1p-26);
+  const double a = va, b = vb, c = vc;
+  if ((a * b + c) != 0x1p-54) return 0;
+  static constexpr double kPairs[2][2] = {
+      {1.0 + 0x1p-27, 0x1.4p-27},
+      {1.0 + 0x1.8p-27, 0x1.8p-27}};
+  for (const auto& pr : kPairs) {
+    volatile double vd0 = pr[0], vd1 = pr[1];
+    const double d0 = vd0, d1 = vd1;
+    const double s = probeDistSumSq2(d0, d1);
+    const double m1 = std::fma(d0, d0, d1 * d1);
+    const double m2 = std::fma(d1, d1, d0 * d0);
+    if (m1 != m2) return (s == m1) ? 1 : 2;
+  }
+  return 1;
+}
+
+inline int cachedDistFmaMode() noexcept {
+  static const int mode = detectDistFmaMode();
+  return mode;
+}
+
+// Runtime SIMD tier cap override (-1 = auto, 0 = scalar, 1 = AVX2, 2 = AVX-512F).
+// Hardware CPU feature checks are always enforced: capping never enables an unsupported ISA.
+inline int& cellSimdTierOverride() noexcept {
+  static int cap = -1;
+  return cap;
+}
+
+inline bool hasAvx2WithFma() noexcept {
+#if LF_BIOEMU2_PHYS_X86_AVX2
+  return lf::detail::hasAvx2() && (__builtin_cpu_supports("fma") != 0);
+#else
+  return false;
+#endif
+}
+
+inline int cellSimdTier() noexcept {
+  const int cap = cellSimdTierOverride();
+  const int maxTier = (cap >= 0) ? cap : 2;
+#if LF_BIOEMU2_PHYS_X86_AVX512
+  if (maxTier >= 2 && lf::detail::hasAvx512F()) return 2;
+#endif
+#if LF_BIOEMU2_PHYS_X86_AVX2
+  if (maxTier >= 1 && (cachedDistFmaMode() == 0 ? lf::detail::hasAvx2() : hasAvx2WithFma())) return 1;
+#endif
+  (void)maxTier;
+  return 0;
+}
+
+inline const char* activeCellSimdTierName() noexcept {
+  const int t = cellSimdTier();
+  if (t >= 2) return "AVX-512F";
+  if (t == 1) return "AVX2";
+  return "scalar";
+}
+
+static constexpr int kHitBufCap = 512;
+
+static constexpr int kFwd13[13][3] = {
+    {0, 0, 1},
+    {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
+    {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
+    {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
+    {1, 1, -1}, {1, 1, 0}, {1, 1, 1}};
+
+#define LF_B2P_SETUP_U_SCALAR const double ux = gx[i], uy = gy[i], uz = gz[i];
+#define LF_B2P_SLICE_SCALAR_NOFMA(JBEG, JEND) do { \
+  for (int _j = (JBEG); _j < (JEND); ++_j) { \
+    const double _dx = ux - gx[_j], _dy = uy - gy[_j], _dz = uz - gz[_j]; \
+    const double _d = (_dx * _dx + _dy * _dy) + _dz * _dz; \
+    if (_d <= maxD2) { \
+      if (nHits == kHitBufCap) { flush(ctx, hits, nHits); nHits = 0; } \
+      hits[nHits++] = {u, gidx[_j], _d}; \
+    } \
+  } \
+} while (0)
+#define LF_B2P_SLICE_SCALAR_FMA(JBEG, JEND) do { \
+  for (int _j = (JBEG); _j < (JEND); ++_j) { \
+    const double _dx = ux - gx[_j], _dy = uy - gy[_j], _dz = uz - gz[_j]; \
+    const double _d = std::fma(_dz, _dz, (FmaOrder == 1) ? std::fma(_dx, _dx, _dy * _dy) : std::fma(_dy, _dy, _dx * _dx)); \
+    if (_d <= maxD2) { \
+      if (nHits == kHitBufCap) { flush(ctx, hits, nHits); nHits = 0; } \
+      hits[nHits++] = {u, gidx[_j], _d}; \
+    } \
+  } \
+} while (0)
+
+#define LF_B2P_DENSE_GRID_LOOP(SETUP_U, SCREEN_SLICE) do { \
+  PairHit hits[kHitBufCap]; \
+  int nHits = 0; \
+  for (size_t oi = 0; oi < nOcc; ++oi) { \
+    const uint32_t c = occCells[oi]; \
+    const int s0 = cellOff[c], s1 = cellOff[c + 1]; \
+    const int zEnd = cellOff[c + 2]; \
+    for (int i = s0; i < s1; ++i) { \
+      if (i + 1 >= zEnd) break; \
+      const int u = gidx[i]; \
+      SETUP_U \
+      SCREEN_SLICE(i + 1, zEnd); \
+    } \
+    const int rBeg[4] = {cellOff[c + sy - 1], cellOff[c + sx - sy - 1], \
+                         cellOff[c + sx - 1], cellOff[c + sx + sy - 1]}; \
+    const int rEnd[4] = {cellOff[c + sy + 2], cellOff[c + sx - sy + 2], \
+                         cellOff[c + sx + 2], cellOff[c + sx + sy + 2]}; \
+    for (int r = 0; r < 4; ++r) { \
+      const int n0 = rBeg[r], n1 = rEnd[r]; \
+      if (n0 >= n1) continue; \
+      for (int i = s0; i < s1; ++i) { \
+        const int u = gidx[i]; \
+        SETUP_U \
+        SCREEN_SLICE(n0, n1); \
+      } \
+    } \
+  } \
+  if (nHits) flush(ctx, hits, nHits); \
+} while (0)
+
+#define LF_B2P_HASH_GRID_LOOP(SETUP_U, SCREEN_SLICE) do { \
+  PairHit hits[kHitBufCap]; \
+  int nHits = 0; \
+  for (size_t ui = 0; ui < nUsed; ++ui) { \
+    const auto& slot = table[usedSlots[ui]]; \
+    const int s0 = slot.start, s1 = s0 + slot.count; \
+    for (int i = s0; i < s1; ++i) { \
+      if (i + 1 >= s1) break; \
+      const int u = gidx[i]; \
+      SETUP_U \
+      SCREEN_SLICE(i + 1, s1); \
+    } \
+    const int64_t cx = slot.key.x, cy = slot.key.y, cz = slot.key.z; \
+    for (int k = 0; k < 13; ++k) { \
+      const int64_t nx = cx + kFwd13[k][0], ny = cy + kFwd13[k][1], nz = cz + kFwd13[k][2]; \
+      size_t ns = hashCellI64(nx, ny, nz) & mask; \
+      while (table[ns].count && !(table[ns].key.x == nx && table[ns].key.y == ny && table[ns].key.z == nz)) \
+        ns = (ns + 1) & mask; \
+      if (!table[ns].count) continue; \
+      const int n0 = table[ns].start, n1 = n0 + table[ns].count; \
+      for (int i = s0; i < s1; ++i) { \
+        const int u = gidx[i]; \
+        SETUP_U \
+        SCREEN_SLICE(n0, n1); \
+      } \
+    } \
+  } \
+  if (nHits) flush(ctx, hits, nHits); \
+} while (0)
+
+LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenDenseGridScalarNoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const int* LF_BIOEMU2_PHYS_RESTRICT cellOff, const uint32_t* LF_BIOEMU2_PHYS_RESTRICT occCells,
+    size_t nOcc, uint32_t sy, uint32_t sx, double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  LF_B2P_DENSE_GRID_LOOP(LF_B2P_SETUP_U_SCALAR, LF_B2P_SLICE_SCALAR_NOFMA);
+}
+
+template <int FmaOrder>
+inline void screenDenseGridScalarFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const int* LF_BIOEMU2_PHYS_RESTRICT cellOff, const uint32_t* LF_BIOEMU2_PHYS_RESTRICT occCells,
+    size_t nOcc, uint32_t sy, uint32_t sx, double maxD2, FlushHitsFn flush, void* ctx) {
+  LF_B2P_DENSE_GRID_LOOP(LF_B2P_SETUP_U_SCALAR, LF_B2P_SLICE_SCALAR_FMA);
+}
+
+LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenHashGridScalarNoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const SlotI64* LF_BIOEMU2_PHYS_RESTRICT table, size_t mask,
+    const uint32_t* LF_BIOEMU2_PHYS_RESTRICT usedSlots, size_t nUsed,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  LF_B2P_HASH_GRID_LOOP(LF_B2P_SETUP_U_SCALAR, LF_B2P_SLICE_SCALAR_NOFMA);
+}
+
+template <int FmaOrder>
+inline void screenHashGridScalarFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const SlotI64* LF_BIOEMU2_PHYS_RESTRICT table, size_t mask,
+    const uint32_t* LF_BIOEMU2_PHYS_RESTRICT usedSlots, size_t nUsed,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  LF_B2P_HASH_GRID_LOOP(LF_B2P_SETUP_U_SCALAR, LF_B2P_SLICE_SCALAR_FMA);
+}
+
+LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenSliceScalarNoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    int jBeg, int jEnd, double ux, double uy, double uz, int u,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  PairHit hits[kHitBufCap];
+  int nHits = 0;
+  LF_B2P_SLICE_SCALAR_NOFMA(jBeg, jEnd);
+  if (nHits) flush(ctx, hits, nHits);
+}
+
+template <int FmaOrder>
+inline void screenSliceScalarFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    int jBeg, int jEnd, double ux, double uy, double uz, int u,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  PairHit hits[kHitBufCap];
+  int nHits = 0;
+  LF_B2P_SLICE_SCALAR_FMA(jBeg, jEnd);
+  if (nHits) flush(ctx, hits, nHits);
+}
+
+#if LF_BIOEMU2_PHYS_X86_AVX2
+#define LF_B2P_SETUP_U_AVX2 \
+  const __m256d vux = _mm256_set1_pd(gx[i]), vuy = _mm256_set1_pd(gy[i]), vuz = _mm256_set1_pd(gz[i]);
+#define LF_B2P_SLICE_AVX2_IMPL(JBEG, JEND, COMPUTE_VD) do { \
+  for (int _j = (JBEG); _j < (JEND); _j += 4) { \
+    const __m256d _dx = _mm256_sub_pd(vux, _mm256_loadu_pd(gx + _j)); \
+    const __m256d _dy = _mm256_sub_pd(vuy, _mm256_loadu_pd(gy + _j)); \
+    const __m256d _dz = _mm256_sub_pd(vuz, _mm256_loadu_pd(gz + _j)); \
+    const __m256d _vd = (COMPUTE_VD); \
+    unsigned _m = (unsigned)_mm256_movemask_pd(_mm256_cmp_pd(_vd, vMaxD2, _CMP_LE_OQ)); \
+    const int _rem = (JEND) - _j; \
+    if (_rem < 4) _m &= (1u << _rem) - 1u; \
+    if (_m) { \
+      if (nHits > kHitBufCap - 4) { flush(ctx, hits, nHits); nHits = 0; } \
+      alignas(32) double _dbuf[4]; \
+      _mm256_store_pd(_dbuf, _vd); \
+      do { \
+        const int _lane = __builtin_ctz(_m); \
+        _m &= _m - 1u; \
+        hits[nHits++] = {u, gidx[_j + _lane], _dbuf[_lane]}; \
+      } while (_m); \
+    } \
+  } \
+} while (0)
+#define LF_B2P_SLICE_AVX2_NOFMA(JBEG, JEND) LF_B2P_SLICE_AVX2_IMPL( \
+    JBEG, JEND, \
+    _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_dx, _dx), _mm256_mul_pd(_dy, _dy)), _mm256_mul_pd(_dz, _dz)))
+#define LF_B2P_SLICE_AVX2_FMA(JBEG, JEND) LF_B2P_SLICE_AVX2_IMPL( \
+    JBEG, JEND, \
+    _mm256_fmadd_pd(_dz, _dz, \
+                    (FmaOrder == 1) ? _mm256_fmadd_pd(_dx, _dx, _mm256_mul_pd(_dy, _dy)) \
+                                    : _mm256_fmadd_pd(_dy, _dy, _mm256_mul_pd(_dx, _dx))))
+
+__attribute__((target("avx2"), noinline)) LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenDenseGridAvx2NoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const int* LF_BIOEMU2_PHYS_RESTRICT cellOff, const uint32_t* LF_BIOEMU2_PHYS_RESTRICT occCells,
+    size_t nOcc, uint32_t sy, uint32_t sx, double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  const __m256d vMaxD2 = _mm256_set1_pd(maxD2);
+  LF_B2P_DENSE_GRID_LOOP(LF_B2P_SETUP_U_AVX2, LF_B2P_SLICE_AVX2_NOFMA);
+}
+
+template <int FmaOrder>
+__attribute__((target("avx2,fma"), noinline))
+inline void screenDenseGridAvx2Fma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const int* LF_BIOEMU2_PHYS_RESTRICT cellOff, const uint32_t* LF_BIOEMU2_PHYS_RESTRICT occCells,
+    size_t nOcc, uint32_t sy, uint32_t sx, double maxD2, FlushHitsFn flush, void* ctx) {
+  const __m256d vMaxD2 = _mm256_set1_pd(maxD2);
+  LF_B2P_DENSE_GRID_LOOP(LF_B2P_SETUP_U_AVX2, LF_B2P_SLICE_AVX2_FMA);
+}
+
+__attribute__((target("avx2"), noinline)) LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenHashGridAvx2NoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const SlotI64* LF_BIOEMU2_PHYS_RESTRICT table, size_t mask,
+    const uint32_t* LF_BIOEMU2_PHYS_RESTRICT usedSlots, size_t nUsed,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  const __m256d vMaxD2 = _mm256_set1_pd(maxD2);
+  LF_B2P_HASH_GRID_LOOP(LF_B2P_SETUP_U_AVX2, LF_B2P_SLICE_AVX2_NOFMA);
+}
+
+template <int FmaOrder>
+__attribute__((target("avx2,fma"), noinline))
+inline void screenHashGridAvx2Fma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const SlotI64* LF_BIOEMU2_PHYS_RESTRICT table, size_t mask,
+    const uint32_t* LF_BIOEMU2_PHYS_RESTRICT usedSlots, size_t nUsed,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  const __m256d vMaxD2 = _mm256_set1_pd(maxD2);
+  LF_B2P_HASH_GRID_LOOP(LF_B2P_SETUP_U_AVX2, LF_B2P_SLICE_AVX2_FMA);
+}
+
+__attribute__((target("avx2"), noinline)) LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenSliceAvx2NoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    int jBeg, int jEnd, double ux, double uy, double uz, int u,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  PairHit hits[kHitBufCap];
+  int nHits = 0;
+  const __m256d vux = _mm256_set1_pd(ux), vuy = _mm256_set1_pd(uy), vuz = _mm256_set1_pd(uz);
+  const __m256d vMaxD2 = _mm256_set1_pd(maxD2);
+  LF_B2P_SLICE_AVX2_NOFMA(jBeg, jEnd);
+  if (nHits) flush(ctx, hits, nHits);
+}
+
+template <int FmaOrder>
+__attribute__((target("avx2,fma"), noinline))
+inline void screenSliceAvx2Fma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    int jBeg, int jEnd, double ux, double uy, double uz, int u,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  PairHit hits[kHitBufCap];
+  int nHits = 0;
+  const __m256d vux = _mm256_set1_pd(ux), vuy = _mm256_set1_pd(uy), vuz = _mm256_set1_pd(uz);
+  const __m256d vMaxD2 = _mm256_set1_pd(maxD2);
+  LF_B2P_SLICE_AVX2_FMA(jBeg, jEnd);
+  if (nHits) flush(ctx, hits, nHits);
+}
+#endif
+
+#if LF_BIOEMU2_PHYS_X86_AVX512
+#define LF_B2P_SETUP_U_AVX512 \
+  const __m512d vux = _mm512_set1_pd(gx[i]), vuy = _mm512_set1_pd(gy[i]), vuz = _mm512_set1_pd(gz[i]);
+#define LF_B2P_SLICE_AVX512_IMPL(JBEG, JEND, COMPUTE_VD) do { \
+  for (int _j = (JBEG); _j < (JEND); _j += 8) { \
+    const __m512d _dx = _mm512_sub_pd(vux, _mm512_loadu_pd(gx + _j)); \
+    const __m512d _dy = _mm512_sub_pd(vuy, _mm512_loadu_pd(gy + _j)); \
+    const __m512d _dz = _mm512_sub_pd(vuz, _mm512_loadu_pd(gz + _j)); \
+    const __m512d _vd = (COMPUTE_VD); \
+    unsigned _m = (unsigned)_mm512_cmp_pd_mask(_vd, vMaxD2, _CMP_LE_OQ); \
+    const int _rem = (JEND) - _j; \
+    if (_rem < 8) _m &= (1u << _rem) - 1u; \
+    if (_m) { \
+      if (nHits > kHitBufCap - 8) { flush(ctx, hits, nHits); nHits = 0; } \
+      alignas(64) double _dbuf[8]; \
+      _mm512_store_pd(_dbuf, _vd); \
+      do { \
+        const int _lane = __builtin_ctz(_m); \
+        _m &= _m - 1u; \
+        hits[nHits++] = {u, gidx[_j + _lane], _dbuf[_lane]}; \
+      } while (_m); \
+    } \
+  } \
+} while (0)
+#define LF_B2P_SLICE_AVX512_NOFMA(JBEG, JEND) LF_B2P_SLICE_AVX512_IMPL( \
+    JBEG, JEND, \
+    _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(_dx, _dx), _mm512_mul_pd(_dy, _dy)), _mm512_mul_pd(_dz, _dz)))
+#define LF_B2P_SLICE_AVX512_FMA(JBEG, JEND) LF_B2P_SLICE_AVX512_IMPL( \
+    JBEG, JEND, \
+    _mm512_fmadd_pd(_dz, _dz, \
+                    (FmaOrder == 1) ? _mm512_fmadd_pd(_dx, _dx, _mm512_mul_pd(_dy, _dy)) \
+                                    : _mm512_fmadd_pd(_dy, _dy, _mm512_mul_pd(_dx, _dx))))
+
+__attribute__((target("avx512f"), noinline)) LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenDenseGridAvx512NoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const int* LF_BIOEMU2_PHYS_RESTRICT cellOff, const uint32_t* LF_BIOEMU2_PHYS_RESTRICT occCells,
+    size_t nOcc, uint32_t sy, uint32_t sx, double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  const __m512d vMaxD2 = _mm512_set1_pd(maxD2);
+  LF_B2P_DENSE_GRID_LOOP(LF_B2P_SETUP_U_AVX512, LF_B2P_SLICE_AVX512_NOFMA);
+}
+
+template <int FmaOrder>
+__attribute__((target("avx512f"), noinline))
+inline void screenDenseGridAvx512Fma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const int* LF_BIOEMU2_PHYS_RESTRICT cellOff, const uint32_t* LF_BIOEMU2_PHYS_RESTRICT occCells,
+    size_t nOcc, uint32_t sy, uint32_t sx, double maxD2, FlushHitsFn flush, void* ctx) {
+  const __m512d vMaxD2 = _mm512_set1_pd(maxD2);
+  LF_B2P_DENSE_GRID_LOOP(LF_B2P_SETUP_U_AVX512, LF_B2P_SLICE_AVX512_FMA);
+}
+
+__attribute__((target("avx512f"), noinline)) LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenHashGridAvx512NoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const SlotI64* LF_BIOEMU2_PHYS_RESTRICT table, size_t mask,
+    const uint32_t* LF_BIOEMU2_PHYS_RESTRICT usedSlots, size_t nUsed,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  const __m512d vMaxD2 = _mm512_set1_pd(maxD2);
+  LF_B2P_HASH_GRID_LOOP(LF_B2P_SETUP_U_AVX512, LF_B2P_SLICE_AVX512_NOFMA);
+}
+
+template <int FmaOrder>
+__attribute__((target("avx512f"), noinline))
+inline void screenHashGridAvx512Fma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    const SlotI64* LF_BIOEMU2_PHYS_RESTRICT table, size_t mask,
+    const uint32_t* LF_BIOEMU2_PHYS_RESTRICT usedSlots, size_t nUsed,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  const __m512d vMaxD2 = _mm512_set1_pd(maxD2);
+  LF_B2P_HASH_GRID_LOOP(LF_B2P_SETUP_U_AVX512, LF_B2P_SLICE_AVX512_FMA);
+}
+
+__attribute__((target("avx512f"), noinline)) LF_BIOEMU2_PHYS_NO_FMA_CONTRACT
+inline void screenSliceAvx512NoFma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    int jBeg, int jEnd, double ux, double uy, double uz, int u,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+#if defined(__clang__)
+#  pragma clang fp contract(off)
+#endif
+  PairHit hits[kHitBufCap];
+  int nHits = 0;
+  const __m512d vux = _mm512_set1_pd(ux), vuy = _mm512_set1_pd(uy), vuz = _mm512_set1_pd(uz);
+  const __m512d vMaxD2 = _mm512_set1_pd(maxD2);
+  LF_B2P_SLICE_AVX512_NOFMA(jBeg, jEnd);
+  if (nHits) flush(ctx, hits, nHits);
+}
+
+template <int FmaOrder>
+__attribute__((target("avx512f"), noinline))
+inline void screenSliceAvx512Fma(
+    const double* LF_BIOEMU2_PHYS_RESTRICT gx, const double* LF_BIOEMU2_PHYS_RESTRICT gy,
+    const double* LF_BIOEMU2_PHYS_RESTRICT gz, const int* LF_BIOEMU2_PHYS_RESTRICT gidx,
+    int jBeg, int jEnd, double ux, double uy, double uz, int u,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  PairHit hits[kHitBufCap];
+  int nHits = 0;
+  const __m512d vux = _mm512_set1_pd(ux), vuy = _mm512_set1_pd(uy), vuz = _mm512_set1_pd(uz);
+  const __m512d vMaxD2 = _mm512_set1_pd(maxD2);
+  LF_B2P_SLICE_AVX512_FMA(jBeg, jEnd);
+  if (nHits) flush(ctx, hits, nHits);
+}
+#endif
+
+inline void screenDenseGrid(
+    const double* gx, const double* gy, const double* gz, const int* gidx,
+    const int* cellOff, const uint32_t* occCells, size_t nOcc, uint32_t sy, uint32_t sx,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  const int tier = cellSimdTier();
+  const int fma = cachedDistFmaMode();
+#if LF_BIOEMU2_PHYS_X86_AVX512
+  if (tier >= 2) {
+    if (fma == 0) { screenDenseGridAvx512NoFma(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx); return; }
+    if (fma == 1) { screenDenseGridAvx512Fma<1>(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx); return; }
+    screenDenseGridAvx512Fma<2>(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx);
+    return;
+  }
+#endif
+#if LF_BIOEMU2_PHYS_X86_AVX2
+  if (tier == 1) {
+    if (fma == 0) { screenDenseGridAvx2NoFma(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx); return; }
+    if (fma == 1) { screenDenseGridAvx2Fma<1>(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx); return; }
+    screenDenseGridAvx2Fma<2>(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx);
+    return;
+  }
+#endif
+  (void)tier;
+  if (fma == 0) { screenDenseGridScalarNoFma(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx); return; }
+  if (fma == 1) { screenDenseGridScalarFma<1>(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx); return; }
+  screenDenseGridScalarFma<2>(gx, gy, gz, gidx, cellOff, occCells, nOcc, sy, sx, maxD2, flush, ctx);
+}
+
+inline void screenHashGrid(
+    const double* gx, const double* gy, const double* gz, const int* gidx,
+    const SlotI64* table, size_t mask, const uint32_t* usedSlots, size_t nUsed,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  const int tier = cellSimdTier();
+  const int fma = cachedDistFmaMode();
+#if LF_BIOEMU2_PHYS_X86_AVX512
+  if (tier >= 2) {
+    if (fma == 0) { screenHashGridAvx512NoFma(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx); return; }
+    if (fma == 1) { screenHashGridAvx512Fma<1>(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx); return; }
+    screenHashGridAvx512Fma<2>(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx);
+    return;
+  }
+#endif
+#if LF_BIOEMU2_PHYS_X86_AVX2
+  if (tier == 1) {
+    if (fma == 0) { screenHashGridAvx2NoFma(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx); return; }
+    if (fma == 1) { screenHashGridAvx2Fma<1>(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx); return; }
+    screenHashGridAvx2Fma<2>(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx);
+    return;
+  }
+#endif
+  (void)tier;
+  if (fma == 0) { screenHashGridScalarNoFma(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx); return; }
+  if (fma == 1) { screenHashGridScalarFma<1>(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx); return; }
+  screenHashGridScalarFma<2>(gx, gy, gz, gidx, table, mask, usedSlots, nUsed, maxD2, flush, ctx);
+}
+
+// Direct slice screening entry point (requires +8 zeroed tail padding on gx/gy/gz/gidx).
+inline void screenSlice(
+    const double* gx, const double* gy, const double* gz, const int* gidx,
+    int jBeg, int jEnd, double ux, double uy, double uz, int u,
+    double maxD2, FlushHitsFn flush, void* ctx) {
+  if (jBeg >= jEnd) return;
+  const int tier = cellSimdTier();
+  const int fma = cachedDistFmaMode();
+#if LF_BIOEMU2_PHYS_X86_AVX512
+  if (tier >= 2) {
+    if (fma == 0) { screenSliceAvx512NoFma(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx); return; }
+    if (fma == 1) { screenSliceAvx512Fma<1>(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx); return; }
+    screenSliceAvx512Fma<2>(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx);
+    return;
+  }
+#endif
+#if LF_BIOEMU2_PHYS_X86_AVX2
+  if (tier == 1) {
+    if (fma == 0) { screenSliceAvx2NoFma(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx); return; }
+    if (fma == 1) { screenSliceAvx2Fma<1>(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx); return; }
+    screenSliceAvx2Fma<2>(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx);
+    return;
+  }
+#endif
+  (void)tier;
+  if (fma == 0) { screenSliceScalarNoFma(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx); return; }
+  if (fma == 1) { screenSliceScalarFma<1>(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx); return; }
+  screenSliceScalarFma<2>(gx, gy, gz, gidx, jBeg, jEnd, ux, uy, uz, u, maxD2, flush, ctx);
+}
+
+#undef LF_B2P_SETUP_U_SCALAR
+#undef LF_B2P_SLICE_SCALAR_NOFMA
+#undef LF_B2P_SLICE_SCALAR_FMA
+#undef LF_B2P_DENSE_GRID_LOOP
+#undef LF_B2P_HASH_GRID_LOOP
+#ifdef LF_B2P_SETUP_U_AVX2
+#  undef LF_B2P_SETUP_U_AVX2
+#  undef LF_B2P_SLICE_AVX2_IMPL
+#  undef LF_B2P_SLICE_AVX2_NOFMA
+#  undef LF_B2P_SLICE_AVX2_FMA
+#endif
+#ifdef LF_B2P_SETUP_U_AVX512
+#  undef LF_B2P_SETUP_U_AVX512
+#  undef LF_B2P_SLICE_AVX512_IMPL
+#  undef LF_B2P_SLICE_AVX512_NOFMA
+#  undef LF_B2P_SLICE_AVX512_FMA
+#endif
+
+}  // namespace detail
+
 inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
   if (c.size() != p.idx.size())
     throw std::runtime_error("Physicality coordinates do not match the expected topology");
@@ -482,9 +1118,26 @@ inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
             {"cross_chain_residue_clashes", crossChainClashes}, {"non_finite_atoms", nonFinite}};
   };
   bool allSmall = true;
+  double minX = 0.0, maxX = 0.0, minY = 0.0, maxY = 0.0, minZ = 0.0, maxZ = 0.0;
+  bool haveBounds = false;
   for (const auto& xyz : c) {
     if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) ++nonFinite;
-    else if (std::abs(xyz[0]) > 1e14 || std::abs(xyz[1]) > 1e14 || std::abs(xyz[2]) > 1e14) allSmall = false;
+    else {
+      if (std::abs(xyz[0]) > 1e14 || std::abs(xyz[1]) > 1e14 || std::abs(xyz[2]) > 1e14) allSmall = false;
+      if (!haveBounds) {
+        minX = maxX = xyz[0];
+        minY = maxY = xyz[1];
+        minZ = maxZ = xyz[2];
+        haveBounds = true;
+      } else {
+        if (xyz[0] < minX) minX = xyz[0];
+        if (xyz[0] > maxX) maxX = xyz[0];
+        if (xyz[1] < minY) minY = xyz[1];
+        if (xyz[1] > maxY) maxY = xyz[1];
+        if (xyz[2] < minZ) minZ = xyz[2];
+        if (xyz[2] > maxZ) maxZ = xyz[2];
+      }
+    }
   }
   if (nonFinite) return makeStats();
 
@@ -641,91 +1294,117 @@ inline Stats geometry(const Protein& p, const std::vector<Point>& c) {
     }
   };
 
-  if (allSmall) {
-    // Integer-coordinate half-shell cell list: 13 forward neighbor lookups per occupied cell
-    // instead of 27 per atom, visiting every unordered pair exactly once.
-    struct CellI64 {
-      int64_t x, y, z;
-      bool operator==(const CellI64& o) const { return x == o.x && y == o.y && z == o.z; }
+  if (allSmall && n > 0) {
+    struct FlushCtx { decltype(handlePair)* fn; };
+    FlushCtx fctx{&handlePair};
+    const detail::FlushHitsFn flushFn = [](void* raw, const detail::PairHit* hits, int count) {
+      auto& fn = *static_cast<FlushCtx*>(raw)->fn;
+      for (int h = 0; h < count; ++h) fn(hits[h].u, hits[h].v, hits[h].d);
     };
-    auto hashI64 = [](int64_t x, int64_t y, int64_t z) -> size_t {
-      uint64_t h = (uint64_t)x * 0x9e3779b97f4a7c15ULL ^
-                   ((uint64_t)y * 0xbf58476d1ce4e5b9ULL) ^
-                   ((uint64_t)z * 0x94d049bb133111ebULL);
-      h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
-      return (size_t)h;
-    };
-    size_t cap = 16;
-    while (cap < (size_t)n * 2) cap <<= 1;
-    const size_t mask = cap - 1;
-    struct SlotI64 { CellI64 key{0, 0, 0}; int start = 0; int count = 0; };  // count==0 means empty (32 B)
-    std::vector<SlotI64> table(cap);
-    std::vector<uint32_t> usedSlots;
-    usedSlots.reserve((size_t)n);
-    std::vector<uint32_t> atomSlot(n);
-    for (int a = 0; a < n; ++a) {
-      const int64_t cx = (int64_t)std::floor(c[a][0] / kGridCell);
-      const int64_t cy = (int64_t)std::floor(c[a][1] / kGridCell);
-      const int64_t cz = (int64_t)std::floor(c[a][2] / kGridCell);
-      CellI64 cell{cx, cy, cz};
-      size_t s = hashI64(cx, cy, cz) & mask;
-      while (table[s].count && !(table[s].key == cell)) s = (s + 1) & mask;
-      if (!table[s].count) { table[s].key = cell; usedSlots.push_back((uint32_t)s); }
-      atomSlot[a] = (uint32_t)s;
-      ++table[s].count;
-    }
-    int offset = 0;
-    std::vector<int> cur(cap);
-    for (uint32_t s : usedSlots) {
-      table[s].start = offset;
-      cur[s] = offset;
-      offset += table[s].count;
-    }
-    struct AtomXYZ { double x, y, z; int idx; };
-    std::vector<AtomXYZ> cellAtoms(n);
-    for (int a = 0; a < n; ++a) {
-      const int pos = cur[atomSlot[a]]++;
-      cellAtoms[pos] = {c[a][0], c[a][1], c[a][2], a};
-    }
-    const AtomXYZ* caData = cellAtoms.data();
-    static constexpr int kFwd[13][3] = {
-        {0, 0, 1},
-        {0, 1, -1}, {0, 1, 0}, {0, 1, 1},
-        {1, -1, -1}, {1, -1, 0}, {1, -1, 1},
-        {1, 0, -1}, {1, 0, 0}, {1, 0, 1},
-        {1, 1, -1}, {1, 1, 0}, {1, 1, 1}};
-    for (uint32_t s : usedSlots) {
-      const auto& slot = table[s];
-      const int s0 = slot.start, s1 = s0 + slot.count;
-      for (int i = s0; i < s1; ++i) {
-        const double ux = caData[i].x, uy = caData[i].y, uz = caData[i].z;
-        const int u = caData[i].idx;
-        for (int j = i + 1; j < s1; ++j) {
-          const double dx = ux - caData[j].x, dy = uy - caData[j].y, dz = uz - caData[j].z;
-          const double d = dx * dx + dy * dy + dz * dz;
-          if (d <= kMaxD2) handlePair(u, caData[j].idx, d);
-        }
-      }
-      const int64_t cx = slot.key.x, cy = slot.key.y, cz = slot.key.z;
-      for (int k = 0; k < 13; ++k) {
-        const int64_t nx = cx + kFwd[k][0], ny = cy + kFwd[k][1], nz = cz + kFwd[k][2];
-        size_t ns = hashI64(nx, ny, nz) & mask;
-        while (table[ns].count && !(table[ns].key.x == nx && table[ns].key.y == ny && table[ns].key.z == nz))
-          ns = (ns + 1) & mask;
-        if (!table[ns].count) continue;
-        const int n0 = table[ns].start, n1 = n0 + table[ns].count;
-        for (int i = s0; i < s1; ++i) {
-          const double ux = caData[i].x, uy = caData[i].y, uz = caData[i].z;
-          const int u = caData[i].idx;
-          for (int j = n0; j < n1; ++j) {
-            const double dx = ux - caData[j].x, dy = uy - caData[j].y, dz = uz - caData[j].z;
-            const double d = dx * dx + dy * dy + dz * dz;
-            if (d <= kMaxD2) handlePair(u, caData[j].idx, d);
-          }
-        }
+
+    const int64_t minCx = (int64_t)std::floor(minX / kGridCell);
+    const int64_t maxCx = (int64_t)std::floor(maxX / kGridCell);
+    const int64_t minCy = (int64_t)std::floor(minY / kGridCell);
+    const int64_t maxCy = (int64_t)std::floor(maxY / kGridCell);
+    const int64_t minCz = (int64_t)std::floor(minZ / kGridCell);
+    const int64_t maxCz = (int64_t)std::floor(maxZ / kGridCell);
+    const uint64_t gnx = (uint64_t)(maxCx - minCx) + 3ULL;
+    const uint64_t gny = (uint64_t)(maxCy - minCy) + 3ULL;
+    const uint64_t gnz = (uint64_t)(maxCz - minCz) + 3ULL;
+    const uint64_t denseLimit = std::min<uint64_t>(524288ULL, std::max<uint64_t>(4096ULL, (uint64_t)n * 24ULL));
+    bool useDense = false;
+    uint64_t totalCells = 0;
+    if (gnx <= denseLimit && gny <= denseLimit && gnz <= denseLimit) {
+      const uint64_t xy = gnx * gny;
+      if (xy <= denseLimit && xy * gnz <= denseLimit) {
+        totalCells = xy * gnz;
+        useDense = true;
       }
     }
-  } else {
+
+    // Contiguous SoA cell bins with +8 zeroed tail padding for ASan-safe AVX-512F/AVX2 loads.
+    std::vector<double> gx((size_t)n + 8, 0.0);
+    std::vector<double> gy((size_t)n + 8, 0.0);
+    std::vector<double> gz((size_t)n + 8, 0.0);
+    std::vector<int> gidx((size_t)n + 8, 0);
+
+    if (useDense) {
+      const uint32_t sy = (uint32_t)gnz;
+      const uint32_t sx = (uint32_t)(gny * gnz);
+      std::vector<int> cellOff((size_t)totalCells + 1, 0);
+      std::vector<uint32_t> atomCell((size_t)n);
+      for (int a = 0; a < n; ++a) {
+        const int64_t cx = (int64_t)std::floor(c[a][0] / kGridCell);
+        const int64_t cy = (int64_t)std::floor(c[a][1] / kGridCell);
+        const int64_t cz = (int64_t)std::floor(c[a][2] / kGridCell);
+        const uint32_t lin = (uint32_t)(((uint64_t)(cx - minCx) + 1ULL) * sx +
+                                        ((uint64_t)(cy - minCy) + 1ULL) * sy +
+                                        ((uint64_t)(cz - minCz) + 1ULL));
+        atomCell[a] = lin;
+        ++cellOff[(size_t)lin + 1];
+      }
+      std::vector<uint32_t> occCells;
+      occCells.reserve((size_t)n);
+      int acc = 0;
+      for (uint32_t lin = 0; lin < (uint32_t)totalCells; ++lin) {
+        const int cnt = cellOff[(size_t)lin + 1];
+        cellOff[lin] = acc;
+        if (cnt) {
+          occCells.push_back(lin);
+          acc += cnt;
+        }
+      }
+      cellOff[(size_t)totalCells] = acc;
+      std::vector<int> cur(cellOff.begin(), cellOff.begin() + (ptrdiff_t)totalCells);
+      for (int a = 0; a < n; ++a) {
+        const int pos = cur[atomCell[a]]++;
+        gx[pos] = c[a][0];
+        gy[pos] = c[a][1];
+        gz[pos] = c[a][2];
+        gidx[pos] = a;
+      }
+      detail::screenDenseGrid(gx.data(), gy.data(), gz.data(), gidx.data(),
+                              cellOff.data(), occCells.data(), occCells.size(), sy, sx,
+                              kMaxD2, flushFn, &fctx);
+    } else {
+      // Sparse/wide-extent integer-coordinate half-shell cell list with SoA SIMD screening.
+      size_t cap = 16;
+      while (cap < (size_t)n * 2) cap <<= 1;
+      const size_t mask = cap - 1;
+      std::vector<detail::SlotI64> table(cap);
+      std::vector<uint32_t> usedSlots;
+      usedSlots.reserve((size_t)n);
+      std::vector<uint32_t> atomSlot((size_t)n);
+      for (int a = 0; a < n; ++a) {
+        const int64_t cx = (int64_t)std::floor(c[a][0] / kGridCell);
+        const int64_t cy = (int64_t)std::floor(c[a][1] / kGridCell);
+        const int64_t cz = (int64_t)std::floor(c[a][2] / kGridCell);
+        detail::CellI64 cell{cx, cy, cz};
+        size_t s = detail::hashCellI64(cx, cy, cz) & mask;
+        while (table[s].count && !(table[s].key == cell)) s = (s + 1) & mask;
+        if (!table[s].count) { table[s].key = cell; usedSlots.push_back((uint32_t)s); }
+        atomSlot[a] = (uint32_t)s;
+        ++table[s].count;
+      }
+      int offset = 0;
+      std::vector<int> cur(cap);
+      for (uint32_t s : usedSlots) {
+        table[s].start = offset;
+        cur[s] = offset;
+        offset += table[s].count;
+      }
+      for (int a = 0; a < n; ++a) {
+        const int pos = cur[atomSlot[a]]++;
+        gx[pos] = c[a][0];
+        gy[pos] = c[a][1];
+        gz[pos] = c[a][2];
+        gidx[pos] = a;
+      }
+      detail::screenHashGrid(gx.data(), gy.data(), gz.data(), gidx.data(),
+                             table.data(), mask, usedSlots.data(), usedSlots.size(),
+                             kMaxD2, flushFn, &fctx);
+    }
+  } else if (!allSmall) {
     // Exact double-key fallback for extreme finite coordinates (|xyz| > 1e14).
     struct Cell {
       double x, y, z;
